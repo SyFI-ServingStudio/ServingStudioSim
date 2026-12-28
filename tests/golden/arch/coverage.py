@@ -45,9 +45,7 @@ def main() -> None:
             name = f"{tag}: {json.dumps(option['set'], separators=(',', ':'))}"
             how, batches = compared(golden, name)
             if how == "refused":
-                how = "the hand-written arch refuses it"
-            if "dsl_refuses" in option:
-                how += f"; hand-written only, the DSL program refuses it: {option['dsl_refuses']}"
+                how = "the arch refuses it"
             lines.append(f"-\t{name}\toptions/{tag}\t{how}\t{batches}")
     (HERE / "coverage.tsv").write_text("\n".join(lines) + "\n")
     print(f"{len(lines) - 1} rows")

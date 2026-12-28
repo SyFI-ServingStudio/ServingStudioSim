@@ -7,16 +7,14 @@ use std::time::Instant;
 
 use super::*;
 use crate::contract::{SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
-use crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark as original;
 use crate::unison::model::kimi_k31::config::{KimiDsparkCfg, KimiK31ModelCfg, KimiK31Parallel};
-use crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark::KimiK31Model;
 use crate::common::Fabric;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::{CostTree, PerfApiBridge};
 use crate::unison::config_constants::ConfigConstants;
 use crate::unison::compile::LayerFolding;
-use crate::unison::model::arch_comparison::{accepted_or_why, exact_totals, speculative_answers, Evaluated};
+use crate::unison::model::arch_comparison::{accepted_or_why, exact_totals, missing_profile_rows, speculative_answers, Evaluated};
 use crate::unison::model::golden::Golden;
 
 /// The two aligned deployments (`presets/alignment/kimi_k31_pro_nvfp4_*`).
@@ -91,30 +89,21 @@ fn parallel(deployment: &Deployment) -> KimiK31Parallel {
     }
 }
 
-fn build_both(deployment: &Deployment, uses_corpus: bool, bridge: &PerfApiBridge) -> (KimiK31Model, UnisonKimiK31Model) {
+fn build_model(deployment: &Deployment, uses_corpus: bool, bridge: &PerfApiBridge) -> UnisonKimiK31Model {
     let (model, draft) = configs();
-    build_with_draft(deployment, &model, &draft, uses_corpus, bridge)
+    let demand = demand(deployment, &model, uses_corpus);
+    build("kimi".into(), &model, &draft, &parallel(deployment), &demand, &ConfigConstants::default(), LayerFolding::AllIdentical, bridge).unwrap()
 }
 
-fn build_with_draft(deployment: &Deployment, model: &KimiK31ModelCfg, draft: &KimiDsparkCfg, uses_corpus: bool, bridge: &PerfApiBridge)
-    -> (KimiK31Model, UnisonKimiK31Model) {
-    let demand = demand(deployment, model, uses_corpus);
-    let before = original::build("kimi".into(), model, draft, parallel(deployment), &demand, bridge).unwrap();
-    let after = build("kimi".into(), model, draft, &parallel(deployment), &demand, &ConfigConstants::default(), LayerFolding::AllIdentical, bridge).unwrap();
-    (before, after)
-}
-
-/// For both deployments the kernels (kind, config, count), the KV layout and the deployment facts match the golden.
+/// The kernels (kind, config, count), the KV layout and the deployment facts of both deployments.
 #[test]
-fn structure_matches_original_arch() {
+fn structure_matches_golden() {
     let mut golden = Golden::open("kimi_k31/structure_matches_original_arch");
     let bridge = PerfApiBridge::structure_only();
     for deployment in &DEPLOYMENTS {
-        let (before, after) = build_both(deployment, false, &bridge);
-        golden.original_kernels(deployment.name, &before.cost_tree());
-        golden.check_kernels(deployment.name, after.forward_program().tree());
-        golden.original_answer(deployment.name, speculative_answers(&before));
-        golden.check_answer(deployment.name, speculative_answers(&after));
+        let model = build_model(deployment, false, &bridge);
+        golden.check_kernels(deployment.name, model.forward_program().tree());
+        golden.check_answer(deployment.name, speculative_answers(&model));
     }
     golden.finish();
 }
@@ -188,11 +177,11 @@ fn batches(dp_size: u16) -> Vec<(&'static str, SpeculativeArchInput)> {
 
 /// The same inputs are accepted and rejected as in the golden.
 #[test]
-fn check_input_matches_original_arch() {
+fn check_input_matches_golden() {
     let mut golden = Golden::open("kimi_k31/check_input_matches_original_arch");
     let bridge = PerfApiBridge::structure_only();
     for deployment in &DEPLOYMENTS {
-        let (before, after) = build_both(deployment, false, &bridge);
+        let model = build_model(deployment, false, &bridge);
         let decode = |kv_len| SpeculativeDecodeInput { kv_len, query_len: VERIFY, committed_rows: 1 };
         let single = |group: SpeculativeArchGroupInput| iteration(deployment.dp_size, &[group]);
         let mut wrong_rows = single(group(vec![(0, 10)], vec![]));
@@ -210,8 +199,7 @@ fn check_input_matches_original_arch() {
             single(group(vec![], vec![])),
         ];
         let inputs: Vec<_> = batches(deployment.dp_size).into_iter().map(|(_, batch)| batch).chain(rejected).collect();
-        golden.original_answer(deployment.name, accepted_or_why(&inputs, |input| before.check_input(input)));
-        golden.check_answer(deployment.name, accepted_or_why(&inputs, |input| after.check_input(input)));
+        golden.check_answer(deployment.name, accepted_or_why(&inputs, |input| model.check_input(input)));
     }
     golden.finish();
 }
@@ -219,10 +207,10 @@ fn check_input_matches_original_arch() {
 /// The two rank partitions cover the same tokens: each DP group's own rows, and the rows split evenly over the EP ranks.
 #[test]
 fn rank_partitions_share_the_same_rows() {
-    let (_, after) = build_both(&DEPLOYMENTS[1], false, &PerfApiBridge::structure_only());
+    let model = build_model(&DEPLOYMENTS[1], false, &PerfApiBridge::structure_only());
     // 32 + 13 requests: 256 and 104 real rows, padded to 256.
     let input = iteration(2, &[group(vec![], verifies(32, 900)), group(vec![], verifies(13, 900))]);
-    let step = after.batch_rules().iteration_batch(&input).unwrap();
+    let step = model.batch_rules().iteration_batch(&input).unwrap();
     let partition = |name| step.step(crate::unison::batch::BatchStep::Named(name)).rank_batches.iter().map(|rank| rank.padded_token_count).collect::<Vec<_>>();
     assert_eq!(partition(super::batch::ATTENTION_GROUPS), [256, 256]);
     assert_eq!(partition(super::batch::TENSOR_PARALLEL_RANKS), [32; 8]);
@@ -234,20 +222,13 @@ fn rank_partitions_share_the_same_rows() {
 
 /// Neither deployment has a missing row in profile.db (both models are queried; rows are counted, not measured).
 #[test]
-#[ignore = "同 metrics_match_original_arch 的环境"]
+#[ignore = "同 metrics_match_golden 的环境"]
 fn no_profile_rows_are_missing() {
     let (model, draft) = configs();
     for deployment in &DEPLOYMENTS {
         let demand = demand(deployment, &model, true);
-        let missing = |build: &dyn Fn(&PerfApiBridge)| {
-            let bridge = PerfApiBridge::new().unwrap();
-            bridge.enable_dry_run();
-            build(&bridge);
-            bridge.take_dry_run_report().iter().filter(|entry| entry.missing > 0).map(|entry| format!("{} {}/{}", entry.kind, entry.missing, entry.total)).collect::<BTreeSet<_>>()
-        };
-        let before = missing(&|bridge| drop(original::build("kimi".into(), &model, &draft, parallel(deployment), &demand, bridge)));
-        let after = missing(&|bridge| drop(build("kimi".into(), &model, &draft, &parallel(deployment), &demand, &ConfigConstants::default(), LayerFolding::AllIdentical, bridge)));
-        assert!(before.is_empty() && after.is_empty(), "{}: 缺行：原 {before:?}，DSL {after:?}", deployment.name);
+        let missing = missing_profile_rows(|bridge| drop(build("kimi".into(), &model, &draft, &parallel(deployment), &demand, &ConfigConstants::default(), LayerFolding::AllIdentical, bridge)));
+        assert!(missing.is_empty(), "{}: 缺行：{missing:?}", deployment.name);
     }
 }
 
@@ -257,24 +238,22 @@ fn evaluate(model: &dyn SpeculativeUnifiedModel, tree: &CostTree, input: &Specul
 
 #[test]
 #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus：PYTHONPATH=<worktree> cargo test --lib unison::model::kimi_k31 -- --ignored"]
-fn metrics_match_original_arch() {
+fn metrics_match_golden() {
     let mut golden = Golden::open("kimi_k31/metrics_match_original_arch").ignoring_zero_row_inputs_of(&["gemm_fp32_output", "silu_and_mul", "single_gemm"]);
     let bridge = PerfApiBridge::new().unwrap();
     for deployment in &DEPLOYMENTS {
-        let (before, after) = build_both(deployment, true, &bridge);
-        let before_tree = before.cost_tree();
-        let mut never_run: BTreeSet<usize> = (0..after.forward_program().n_slots()).collect();
+        let model = build_model(deployment, true, &bridge);
+        let mut never_run: BTreeSet<usize> = (0..model.forward_program().n_slots()).collect();
         for (batch_name, batch) in batches(deployment.dp_size) {
             let context = format!("{} {batch_name}", deployment.name);
-            let actual = evaluate(&after, after.forward_program().tree(), &batch);
-            golden.original(&context, &evaluate(&before, &before_tree, &batch));
+            let actual = evaluate(&model, model.forward_program().tree(), &batch);
             golden.check(&context, &actual);
             never_run.retain(|&slot| actual.slots[slot].m.time_ms == 0.0);
             let exact_ms = exact_totals(&actual.tree.root, &actual.slots)[0];
-            let scheduled_ms = after.forward_program().schedule_from_slots(&actual.slots).total_ms;
+            let scheduled_ms = model.forward_program().schedule_from_slots(&actual.slots).total_ms;
             assert!((scheduled_ms - exact_ms).abs() <= 1e-12 * exact_ms, "{context}: 按 stream 排 {scheduled_ms} vs cost tree {exact_ms}");
         }
-        let never_run: Vec<&str> = never_run.into_iter().map(|slot| after.forward_program().tree().slots[slot].name.as_str()).collect();
+        let never_run: Vec<&str> = never_run.into_iter().map(|slot| model.forward_program().tree().slots[slot].name.as_str()).collect();
         assert!(never_run.is_empty(), "{}: 批次没有覆盖到 {never_run:?}", deployment.name);
     }
     golden.finish();
@@ -282,8 +261,8 @@ fn metrics_match_original_arch() {
 
 /// Median time per evaluation (run in release).
 #[test]
-#[ignore = "计时：同 metrics_match_original_arch 的环境，加 --release"]
-fn eval_time_against_original_arch() {
+#[ignore = "计时：同 metrics_match_golden 的环境，加 --release"]
+fn eval_time() {
     fn median_us(mut evaluate: impl FnMut()) -> f64 {
         let mut samples: Vec<f64> = (0..4001).map(|_| {
             let start = Instant::now();
@@ -295,16 +274,13 @@ fn eval_time_against_original_arch() {
     }
     let bridge = PerfApiBridge::new().unwrap();
     for deployment in &DEPLOYMENTS {
-        {
-            let (before, after) = build_both(deployment, true, &bridge);
-            for (name, batch) in batches(deployment.dp_size).into_iter().filter(|(name, _)| ["decode_32_long_context", "prefill_4096", "mixed_topk_persistent"].contains(name)) {
-                let (mut slots, mut scratch) = (Vec::new(), Vec::new());
-                let before_us = median_us(|| { std::hint::black_box(before.eval_speculative_iter(&batch, &mut slots, &mut scratch)); });
-                let after_us = median_us(|| { std::hint::black_box(after.eval_speculative_iter(&batch, &mut slots, &mut scratch)); });
-                let batch_us = median_us(|| drop(std::hint::black_box(after.batch_rules().iteration_batch(&batch).unwrap())));
-                println!("{} {name}: slots {} → {}  median {before_us:.2} → {after_us:.2} us（其中构造批次 {batch_us:.2}）",
-                    deployment.name, before.cost_tree().n_slots(), after.forward_program().n_slots());
-            }
+        let model = build_model(deployment, true, &bridge);
+        for (name, batch) in batches(deployment.dp_size).into_iter().filter(|(name, _)| ["decode_32_long_context", "prefill_4096", "mixed_topk_persistent"].contains(name)) {
+            let (mut slots, mut scratch) = (Vec::new(), Vec::new());
+            let eval_us = median_us(|| { std::hint::black_box(model.eval_speculative_iter(&batch, &mut slots, &mut scratch)); });
+            let batch_us = median_us(|| drop(std::hint::black_box(model.batch_rules().iteration_batch(&batch).unwrap())));
+            println!("{} {name}: slots {}  median {eval_us:.2} us（其中构造批次 {batch_us:.2}）",
+                deployment.name, model.forward_program().n_slots());
         }
     }
 }

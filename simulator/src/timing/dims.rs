@@ -3,13 +3,13 @@
 //!
 //! Every per-op fixed shape (a GEMM's `n`/`k`, a norm's `hidden`, an
 //! elementwise's `*_bytes_per_token`) is computed from `ModelCfg` inputs by
-//! straight-line arithmetic in `arch::build_configs` / `worklet::resolve_config`
+//! straight-line arithmetic in the model and its ops
 //! (`(num_qo_heads + 2*num_kv_heads)*head_dim`, `2*intermediate`, `hidden/tp`,
 //! …). Storing those shapes as `Dim` instead of `u32` means the SAME arithmetic
 //! that folds the value ALSO records the formula (operator overloading builds
 //! the tree), so `describe()` / the cost manifest can render
 //! `n=(num_qo_heads+2*num_kv_heads)*head_dim=6144` — value and provenance, for
-//! free. See `arch/README.md`.
+//! free.
 //!
 //! ## Two invariants that keep this cheap and correct
 //!
@@ -22,7 +22,7 @@
 //!   allowed only where a concrete integer must leave the cost-model world: the
 //!   profiler bridge (`enumerate` → `ArgsPayload` → `profile.db`) and resource
 //!   sizing (a worker dividing its memory budget by kv-bytes-per-token). A
-//!   `.get()` inside `arch`/`worklet`/`op` arithmetic is a smell — keep it `Dim`.
+//!   `.get()` inside model or op arithmetic is a smell — keep it `Dim`.
 //!
 //! Backed by `Arc` (not `Rc`): a built model is shared as `Arc<M>` across worker
 //! threads, so `Dim` must be `Send + Sync`. Clone is an `Arc` bump.

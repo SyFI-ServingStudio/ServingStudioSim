@@ -56,7 +56,7 @@ impl DType {
         }
     }
 
-    /// Bytes per element. Used by L3 worklets to size byte-keyed kernels (e.g.
+    /// Bytes per element. Used to size byte-keyed kernels (e.g.
     /// the elementwise activation's per-token I/O footprint). Int4, NVFP4 and MXFP4 are
     /// sub-byte; they round up to 1 (no current model uses either on a
     /// byte-keyed path). Mxfp8E4m3 counts data bytes only (the 1/32 ue8m0

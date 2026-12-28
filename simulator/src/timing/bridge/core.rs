@@ -667,7 +667,7 @@ impl PerfApiBridge {
     }
 
     /// Resolve the current CUDA device's DB `gpu_name` key via the Python
-    /// facade. Source of truth for the `gpu_name` threaded through worklet / op
+    /// facade. Source of truth for the `gpu_name` threaded through model / op
     /// / kernel inputs (L3 INV-13); callers targeting a non-current or remote
     /// GPU should supply the name explicitly rather than calling this.
     pub fn get_current_gpu_name(&self) -> Result<String, PerfApiError> {

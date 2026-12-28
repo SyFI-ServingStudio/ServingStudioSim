@@ -77,8 +77,8 @@ test-all: test-cpu test-presets test-gpu
 update-golden: sync
     uv run --no-sync pytest -m "gpu or bench" --update-golden
 
-# Arch goldens (tests/golden/arch/README.md): the numbers of the hand-written archs, which the DSL
-# programs are held to. The priced ones need profile.db; no GPU. `filter` is part of a test's path.
+# Arch goldens (tests/golden/arch/README.md): frozen kernels, Inputs and costs the model programs are
+# held to. The priced ones need profile.db; no GPU. `filter` is part of a test's path.
 test-arch-golden filter="" workers="16": sync
     LD_LIBRARY_PATH="{{libdir}}:${LD_LIBRARY_PATH:-}" uv run --no-sync python tests/golden/arch/run.py --filter "{{filter}}" --workers {{workers}}
 

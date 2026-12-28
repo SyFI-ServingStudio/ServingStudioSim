@@ -9,14 +9,11 @@ use crate::contract::weight_layout::{
     AttentionDesc, LayerWeights, ModelWeights, WeightComponent, WeightFormat, WeightPlacement,
     WeightRole, WeightTensor,
 };
-use crate::contract::{split_short_appends, UnifiedArchInput};
+use crate::contract::UnifiedArchInput;
 use crate::timing::bridge::DType;
-use crate::timing::BuildError;
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::path::Path;
-
-pub(crate) const ARCH_KIND: &str = "glm53_flash_vllm_fp8_kda_dsa_moe";
 
 /// Sparse page-table width: `round_up(index_topk + index_kpool - 1, 128)`.
 pub(crate) const SELECTED_K: u32 = 2176;
@@ -544,78 +541,8 @@ pub(crate) fn graph_padded_tokens(sorted_sizes: &[u32], tokens: u32) -> u32 {
     }
 }
 
-/// One iteration, as every layer sees it (one TP group, no attention DP).
-pub(crate) struct NormalizedBatch {
-    pub(crate) total_tokens: u32,
-    pub(crate) request_count: u32,
-    pub(crate) kda: Glm53KdaAttnLocalWorkletInput,
-    pub(crate) dsa: Glm53DsaAttnLocalWorkletInput,
-}
-
-/// The KDA and DSA sublayer inputs for one attention group, with each request
-/// classified the way vLLM's attention metadata does
-/// ([`crate::contract::runs_as_decode`]).
-///
-/// A one-token append after a cached prefix runs the decode kernels: KDA's
-/// recurrent step instead of `chunk_kda` (the GDN builder splits at a decode
-/// threshold of 1, `v1/attention/backends/gdn_attn.py`), and the DSA decode
-/// indexer and sparse MLA (the indexer and sparse-MLA builders keep
-/// `treat_short_extends_as_decodes` on without prefill context parallelism).
-///
-/// Under a speculative verify (`verify_width` = `k + 1` > 1) such an append
-/// joins the decodes too (the GLM-5.3 NVFP4 DFlash2 fork splits by query
-/// length: every request with at most `1 + k` query rows is a decode). The
-/// uniform decode launch bills it a whole `verify_width` row group, so its
-/// context is billed at no less than `verify_width` keys, the least a verify
-/// row group can attend: a prompt chunked down to `(2, 1)` by a spent token
-/// budget would otherwise present 8 query rows over 3 keys.
-pub(crate) fn attention_inputs(
-    prefill_chunk_pairs: &[(u32, u32)],
-    decode_kv_lens: &[u32],
-    verify_width: u32,
-) -> (Glm53KdaAttnLocalWorkletInput, Glm53DsaAttnLocalWorkletInput) {
-    let (prefills, appended) = split_short_appends(prefill_chunk_pairs);
-    let mut decodes = decode_kv_lens.to_vec();
-    decodes.extend(
-        appended
-            .into_iter()
-            .map(|context| context.max(verify_width)),
-    );
-    (
-        Glm53KdaAttnLocalWorkletInput {
-            prefill_sequence_lengths: prefills.iter().map(|&(_, append)| append).collect(),
-            decode_batch_size: decodes.len() as u32,
-        },
-        Glm53DsaAttnLocalWorkletInput {
-            prefill_chunk_pairs: prefills,
-            decode_kv_lens: decodes,
-            decode_graph_replay: false,
-        },
-    )
-}
-
-/// Whether vLLM replays a batch of `rows` as one full CUDA graph: a uniform
-/// decode batch (no prefill once short appends join the decodes, see
-/// [`attention_inputs`]) within the largest captured size. vLLM's default
-/// `FULL_AND_PIECEWISE` mode runs any other batch on the piecewise graphs,
-/// attention eager. The DSA indexer's short-context skip is host-side, so it
-/// happens only outside a full replay ([`Glm53DsaAttnLocalWorkletInput`]).
-pub(crate) fn replays_full_graph(
-    sorted_capture_sizes: &[u32],
-    rows: u32,
-    dsa: &Glm53DsaAttnLocalWorkletInput,
-) -> bool {
-    dsa.prefill_chunk_pairs.is_empty()
-        && sorted_capture_sizes
-            .last()
-            .is_some_and(|&largest| rows <= largest)
-}
-
-pub(crate) fn normalize_input(
-    input: &UnifiedArchInput,
-    max_model_len: u32,
-    sorted_capture_sizes: &[u32],
-) -> std::result::Result<NormalizedBatch, String> {
+/// What one iteration of a deployment without attention DP must satisfy.
+pub(crate) fn check_input(input: &UnifiedArchInput, max_model_len: u32) -> std::result::Result<(), String> {
     let [group] = input.groups.as_slice() else {
         return Err(format!(
             "expected exactly one tensor-parallel attention group, got {}",
@@ -669,21 +596,7 @@ pub(crate) fn normalize_input(
     if total_tokens == 0 {
         return Err("an iteration must carry at least one token".into());
     }
-    let (kda, mut dsa) = attention_inputs(&group.prefill_chunk_pairs, &group.decode_kv_lens, 1);
-    dsa.decode_graph_replay = replays_full_graph(sorted_capture_sizes, total_tokens, &dsa);
-    Ok(NormalizedBatch {
-        total_tokens,
-        request_count: group.request_count(),
-        kda,
-        dsa,
-    })
-}
-
-pub(crate) fn fit_failed(reason: impl Into<String>) -> BuildError {
-    BuildError::FitFailed {
-        kind: ARCH_KIND,
-        reason: reason.into(),
-    }
+    Ok(())
 }
 
 /// Fused launches that replace groups of the fork's DSA launches, each priced
@@ -729,22 +642,6 @@ pub struct Glm53DsaFront {
     pub topk_page_table: Option<&'static str>,
 }
 
-/// One iteration's DSA work on this rank.
-#[derive(Clone, Debug, Default)]
-pub struct Glm53DsaAttnLocalWorkletInput {
-    /// `(prefix, append)` per prefill request.
-    pub prefill_chunk_pairs: Vec<(u32, u32)>,
-    /// KV length per decode request, including every query row it presents
-    /// (`decode_next_n` of them, ending at this length).
-    pub decode_kv_lens: Vec<u32>,
-    /// The iteration replays a full CUDA graph (a uniform decode batch within
-    /// the captured sizes). The graph was captured on the decode indexer's
-    /// long path, so a replay runs its MQA logits and top-k at any context;
-    /// an eager or piecewise iteration takes the indexer's host-side
-    /// short-context branch ([`Glm53DsaAttnLocalWorklet::eval`]).
-    pub decode_graph_replay: bool,
-}
-
 /// The fork's CuTe RecoverSSM kernels (`kda.py` `recoverssm_backend = "cute"`):
 /// the conv and the verify in one launch on its `[state_len, dim]` conv pages,
 /// and the commit fold. The default of `conv_verify_backends` and
@@ -773,14 +670,6 @@ pub enum KdaSpecVerify {
     /// reads the last accepted state and stores the state after every
     /// position into that position's slot.
     RecurrentPerPosition,
-}
-
-/// One iteration's KDA work on this rank.
-#[derive(Clone, Debug, Default)]
-pub struct Glm53KdaAttnLocalWorkletInput {
-    /// Appended tokens of each prefill request.
-    pub prefill_sequence_lengths: Vec<u32>,
-    pub decode_batch_size: u32,
 }
 
 /// [`cute_recoverssm`] at bf16 activations, for a caller without the worklet
@@ -1063,7 +952,7 @@ mod tests {
         let kernels = SSENGINE_PREFILL_KERNELS;
         let expected: [(&str, &[&str]); 5] = [
             (".kda.chunk_prefill", kernels.kda_chunk_prefill),
-            (".kda.short_conv_prefill", kernels.kda_conv_prefill),
+            (".kda.short_conv.prefill", kernels.kda_conv_prefill),
             (".attn_mhc_post_pre", kernels.mhc_post_pre),
             (".ffn_mhc_post_pre", kernels.mhc_post_pre),
             (".dsa.indexer.topk_prefill", kernels.dsa_topk_prefill),
@@ -1176,7 +1065,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_splits_the_mixed_capture_shape() {
+    fn check_input_takes_the_mixed_capture_shape() {
         let input = UnifiedArchInput {
             redistributed_prefix_tokens: Vec::new(),
             groups: vec![ArchGroupInput {
@@ -1190,14 +1079,10 @@ mod tests {
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
         };
-        let batch = normalize_input(&input, 8192, &[]).unwrap();
-        assert_eq!((batch.total_tokens, batch.request_count), (2048, 30));
-        assert_eq!(batch.kda.prefill_sequence_lengths, [2019]);
-        assert_eq!(batch.kda.decode_batch_size, 29);
-        assert_eq!(batch.dsa.decode_kv_lens.len(), 29);
+        assert!(check_input(&input, 8192).is_ok());
         let mut bad = input.clone();
         bad.groups[0].decode_kv_lens = vec![9000; 29];
-        assert!(normalize_input(&bad, 8192, &[]).is_err());
+        assert!(check_input(&bad, 8192).is_err());
     }
 
     #[test]

@@ -227,7 +227,7 @@ def check_launches(listing: dict) -> dict[str, int]:
 @pytest.mark.parametrize("batch", BATCHES)
 @pytest.mark.parametrize("name", CASES)
 def test_every_unison_model_is_listed(name, batch, sim_bin, tmp_path):
-    candidate = _config(CASES[name](), tmp_path, unison=True)
+    candidate = _config(CASES[name](), tmp_path)
     case = BATCHES[batch]
     if name in ONE_REQUEST and "decode_count" in case:
         case = {**case, "decode_count": 1}

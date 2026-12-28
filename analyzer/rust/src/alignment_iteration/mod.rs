@@ -2143,19 +2143,17 @@ async fn load_sim_cases(
 
 /// What tells two same-named slots apart, or `None` when the name is unique.
 ///
-/// A worklet is built once and compiled into every tree position that runs it,
-/// so its slot names carry no layer context: Qwen3.6's one MoE worklet appears
-/// under both the GDN layer and the gated-GQA layer, and its fifteen slots each
+/// A slot is named after its call, without the layer: Qwen3.6's MoE appears
+/// under both the GDN layer and the gated-GQA layer, and its slots each
 /// have a twin with a byte-identical name. Ownership resolves by name and is
-/// unaffected — both nodes get the same operation, which is the point of sharing
-/// the worklet — but a reader looking at two identical legend rows has no way to
+/// unaffected — both nodes get the same operation — but a reader looking at two identical legend rows has no way to
 /// tell which segment is which.
 ///
 /// The tree already carries the answer: those twins differ in their chain of
 /// `Labeled` ancestors (`GDN layer` vs `gated-GQA layer`). This returns the
 /// shallowest ancestor label that actually separates one occurrence from the
 /// others with its name, so the qualifier is the shortest one that does the job.
-/// Renaming the slots would do it too, at the cost of splitting one worklet in
+/// Renaming the slots would do it too, at the cost of splitting one call in
 /// two and every labeling rule that claims its suffix with it; this is display,
 /// and stays out of the join key.
 fn slot_contexts(manifest: &Manifest) -> Result<Vec<Option<String>>> {
@@ -3401,7 +3399,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_worklet_slot_is_qualified_by_the_label_that_separates_its_copies() {
+    fn a_repeated_slot_name_is_qualified_by_the_label_that_separates_its_copies() {
         // One `moe.gemm` slot compiled under two labelled layer bodies, plus a
         // `gdn.gemm` that exists once. Shape:
         //   0 Sum <model>

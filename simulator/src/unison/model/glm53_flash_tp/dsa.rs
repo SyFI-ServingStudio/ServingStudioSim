@@ -681,11 +681,7 @@ mod tests {
 
     use super::*;
     use crate::contract::ArchGroupInput;
-    use crate::unison::model::glm53_flash_config::attention_inputs;
-    use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{build_configs, resolve_configs};
-    use crate::timing::expert_demand::ExpertDemand;
-    use crate::timing::routing::RoutingDistribution;
-    use crate::timing::{CostTree, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge};
+    use crate::timing::PerfApiBridge;
     use crate::unison::model::arch_comparison::Evaluated;
     use crate::unison::model::golden::Golden;
     use crate::unison::batch::IterationBatch;
@@ -697,7 +693,6 @@ mod tests {
     };
     use crate::timing::BackendDefaults;
     use crate::unison::dsl::program;
-    use crate::worklet::Glm53DsaAttnLocalWorklet;
 
     fn model() -> Glm53FlashModelCfg {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/glm53_flash.json");
@@ -754,20 +749,10 @@ mod tests {
         CompiledProgram::build(&recording, "forward", "unison", crate::unison::compile::LayerFolding::AdjacentIdentical, &backends, bridge).unwrap()
     }
 
-    fn built_original(bridge: &PerfApiBridge) -> (Glm53DsaAttnLocalWorklet, CostTree) {
-        let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(288), 42);
-        let resolved = resolve_configs(&build_configs(&model(), &parallel(), &demand).unwrap());
-        let worklet = Glm53DsaAttnLocalWorklet::build("original.dsa".into(), resolved.dsa, bridge).unwrap();
-        let mut builder = CostTreeBuilder::new();
-        let root = worklet.compile(&mut builder);
-        (worklet, builder.finish(root))
-    }
-
     #[test]
-    fn slots_match_original_worklet() {
+    fn slots_match_golden() {
         let mut golden = Golden::open("glm53_flash_tp/dsa_slots_match_original_worklet");
         let bridge = PerfApiBridge::structure_only();
-        golden.original_kernels("dsa layer", &built_original(&bridge).1);
         golden.check_kernels("dsa layer", built_dsl(&bridge).tree());
         golden.finish();
     }
@@ -801,19 +786,11 @@ mod tests {
 
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib glm53_flash_tp::dsa -- --ignored"]
-    fn metrics_match_original_worklet() {
+    fn metrics_match_golden() {
         let mut golden = Golden::open("glm53_flash_tp/dsa_metrics_match_original_worklet");
         let bridge = PerfApiBridge::new().unwrap();
-        let (original, original_tree) = built_original(&bridge);
         let unison = built_dsl(&bridge);
         for (batch_name, batch, replays_full_graph) in batches() {
-            golden.original(batch_name, &Evaluated::new(original_tree.clone(), |slots, scratch, inputs| {
-                slots.resize(original_tree.n_slots(), LeafMetrics::ZERO);
-                let mut original_input = attention_inputs(&batch.prefill_chunk_pairs, &batch.decode_kv_lens, 1).1;
-                original_input.decode_graph_replay = replays_full_graph;
-                original.eval(&original_input, &mut Evaluator::with_inputs(slots, inputs));
-                CostTree::aggregate(&original_tree.flatten(), slots, scratch)
-            }));
             let mut iteration = IterationBatch::from_group(&batch).with_short_appends_as_decodes();
             iteration.replays_full_graph = replays_full_graph;
             golden.check(batch_name, &Evaluated::new(unison.tree().clone(), |slots, scratch, inputs| unison.eval_with_inputs(&iteration, slots, scratch, inputs)));

@@ -583,8 +583,8 @@ mod provenance_tests {
     }
 }
 
-/// `unison-kernels`: what the Unison program of a predict config launches for each case, without profile.db. The arch must
-/// have `unison: true`; one that drafts takes the speculative case format.
+/// `unison-kernels`: what the program of a predict config launches for each case, without profile.db. An arch that drafts takes the
+/// speculative case format.
 pub fn list_kernels(config_path: &Path) -> Result<serde_json::Value> {
     let mut cfg: PredictConfig = parse_config_file(config_path)?;
     cfg.arch = match cfg.arch {
@@ -601,7 +601,7 @@ pub fn list_kernels(config_path: &Path) -> Result<serde_json::Value> {
     cases?;
     ensure!(
         !runs.is_empty(),
-        "the case ran no Unison program: the arch block needs `unison: true`"
+        "the cases ran no program"
     );
     let slots: HashSet<&str> = runs
         .iter()

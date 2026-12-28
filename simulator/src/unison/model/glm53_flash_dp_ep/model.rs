@@ -564,7 +564,7 @@ pub(super) fn check_deployment(model_name: &str, model: &Glm53FlashModelCfg, par
     let layout = Glm53FlashDpAttnEpParallel::new(parallel.dp_size, parallel.max_model_len, String::new(), Vec::new(), Default::default());
     let chosen = |parallel: &Glm53FlashDpAttnEpParallel| (parallel.expert_exchange, parallel.kda_tp_gpus, parallel.rank_token_budget, parallel.kda_gate_b_merged,
         parallel.router_gate_once, parallel.moe_input_copy, parallel.moe_combine_add_in_mhc_post, (parallel.dsa_context_parallel, parallel.layer_context_parallel),
-        parallel.mhc_fused_saving_us, parallel.moe_shared_overlap);
+        parallel.moe_shared_overlap);
     if chosen(parallel) != chosen(&layout) {
         return Err(BuildError::InvalidProgram { program: model_name.to_string(), reason: format!("kernel and layout choices are set on the serving path, not on the parallel layout: {parallel:?}") });
     }
@@ -764,9 +764,7 @@ pub(super) mod tests {
 
     use super::*;
     use crate::contract::ArchGroupInput;
-    use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe as original;
     use crate::timing::routing::RoutingDistribution;
-    use crate::timing::{CostNode, CostTree};
     use crate::unison::model::arch_comparison::{hub_file, iterwise_answers, Evaluated};
     use crate::unison::model::golden::Golden;
 
@@ -788,7 +786,7 @@ pub(super) mod tests {
     }
 
     /// The balanced_c32 routing corpus of the public preset.
-    pub(in super::super) fn corpus_path() -> String {
+    fn corpus_path() -> String {
         hub_file("c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm53_flash_fp8/vllm/balanced_c32/capture/20260924/manifest.json")
     }
 
@@ -805,116 +803,22 @@ pub(super) mod tests {
 
     const FOLDINGS: [LayerFolding; 2] = [LayerFolding::AdjacentIdentical, LayerFolding::AllIdentical];
 
-    fn build_both(checkpoint: &str, dp_size: u16, folding: LayerFolding, uses_corpus: bool, bridge: &PerfApiBridge)
-        -> (original::Glm53FlashDpAttnEpModel, UnisonGlm53FlashDpEpModel) {
+    fn build_model(checkpoint: &str, dp_size: u16, folding: LayerFolding, uses_corpus: bool, bridge: &PerfApiBridge) -> UnisonGlm53FlashDpEpModel {
         let model = model_cfg(checkpoint);
-        let parallel = parallel(dp_size);
         let demand = demand(&model, 1, uses_corpus);
-        let configs = original::build_configs(&model, &parallel, &demand).unwrap();
-        let before = original::build("glm".to_string(), original::resolve_configs(&configs), bridge).unwrap();
-        let after = build("glm".to_string(), &model, &parallel, &demand, &ConfigConstants::default(), folding, bridge).unwrap();
-        (before, after)
-    }
-
-    /// Slots of the main-stream section (gate → quantize → dispatch → experts → combine), compiled twice per MoE layer group.
-    struct MainStreamCopies {
-        /// The copy inside the window, beside the aux stream's shared expert.
-        beside_shared: Vec<usize>,
-        /// The shared expert on the aux stream of the same window.
-        aux_stream_shared: Vec<usize>,
-        /// The copy outside the window, priced when no rank uses the aux stream.
-        alone: Vec<usize>,
-    }
-
-    /// Finds the two copies by structure: the next sibling of `Parallel[main stream, shared expert]` is the copy alone. Their tree shapes
-    /// and each slot's (name, kind, config) must be identical, otherwise this fails.
-    fn main_stream_copies(tree: &CostTree) -> Vec<MainStreamCopies> {
-        fn unlabeled(node: &CostNode) -> &CostNode {
-            match node {
-                CostNode::Labeled { child, .. } => unlabeled(child),
-                other => other,
-            }
-        }
-        fn leaves(node: &CostNode, slots: &mut Vec<usize>) {
-            match node {
-                CostNode::Leaf(slot) => slots.push(*slot),
-                CostNode::Sum(children) | CostNode::Max { children, .. } | CostNode::Parallel { children, .. } => children.iter().for_each(|child| leaves(child, slots)),
-                CostNode::Scale { child, .. } | CostNode::Labeled { child, .. } => leaves(child, slots),
-            }
-        }
-        /// The tree shape without labels, each leaf written as (name, kind, config).
-        fn shape(tree: &CostTree, node: &CostNode) -> String {
-            let list = |children: &[CostNode]| children.iter().map(|child| shape(tree, child)).collect::<Vec<_>>().join(", ");
-            match node {
-                CostNode::Leaf(slot) => format!("{:?}", tree.slots[*slot]),
-                CostNode::Sum(children) => format!("Sum[{}]", list(children)),
-                CostNode::Max { overlap, children } => format!("Max{overlap}[{}]", list(children)),
-                CostNode::Parallel { overlap, children } => format!("Parallel{overlap}[{}]", list(children)),
-                CostNode::Scale { n, child } => format!("Scale{n}[{}]", shape(tree, child)),
-                CostNode::Labeled { child, .. } => shape(tree, child),
-            }
-        }
-        fn slots_of(node: &CostNode) -> Vec<usize> {
-            let mut slots = Vec::new();
-            leaves(node, &mut slots);
-            slots
-        }
-        fn walk(tree: &CostTree, node: &CostNode, found: &mut Vec<MainStreamCopies>) {
-            match node {
-                CostNode::Leaf(_) => {}
-                CostNode::Scale { child, .. } | CostNode::Labeled { child, .. } => walk(tree, child, found),
-                CostNode::Max { children, .. } | CostNode::Parallel { children, .. } => children.iter().for_each(|child| walk(tree, child, found)),
-                CostNode::Sum(children) => {
-                    for (index, child) in children.iter().enumerate() {
-                        if let CostNode::Parallel { children: streams, .. } = unlabeled(child) {
-                            let [beside_shared, aux_stream_shared] = streams.as_slice() else { panic!("窗口应有两路，实际 {}", streams.len()) };
-                            let alone = children.get(index + 1).expect("窗口后面应有单独的那份");
-                            assert_eq!(shape(tree, beside_shared), shape(tree, alone), "两份主 stream 不同");
-                            found.push(MainStreamCopies { beside_shared: slots_of(beside_shared), aux_stream_shared: slots_of(aux_stream_shared), alone: slots_of(alone) });
-                        }
-                        walk(tree, child, found);
-                    }
-                }
-            }
-        }
-        let mut found = Vec::new();
-        walk(tree, &tree.root, &mut found);
-        found
-    }
-
-    /// `original`'s tree with the MoE main stream's lone copy counted 0 times: the copies are identical slot by slot
-    /// ([`main_stream_copies`] checks) and exactly one is priced per iteration ([`compare_batch`] checks), while the DSL records one. Other
-    /// differences still fail.
-    fn with_one_main_stream(tree: &CostTree) -> CostTree {
-        fn walk(node: &CostNode, alone: &std::collections::BTreeSet<usize>) -> CostNode {
-            let list = |children: &[CostNode]| children.iter().map(|child| walk(child, alone)).collect::<Vec<_>>();
-            match node {
-                CostNode::Leaf(slot) if alone.contains(slot) => CostNode::Scale { n: 0, child: Box::new(CostNode::Leaf(*slot)) },
-                CostNode::Leaf(slot) => CostNode::Leaf(*slot),
-                CostNode::Sum(children) => CostNode::Sum(list(children)),
-                CostNode::Max { overlap, children } => CostNode::Max { overlap: *overlap, children: list(children) },
-                CostNode::Parallel { overlap, children } => CostNode::Parallel { overlap: *overlap, children: list(children) },
-                CostNode::Scale { n, child } => CostNode::Scale { n: *n, child: Box::new(walk(child, alone)) },
-                CostNode::Labeled { child, .. } => walk(child, alone),
-            }
-        }
-        let copies = main_stream_copies(tree);
-        assert!(!copies.is_empty(), "原 arch 应有编了两份的主 stream");
-        CostTree { root: walk(&tree.root, &copies.into_iter().flat_map(|copies| copies.alone).collect()), slots: tree.slots.clone() }
+        build("glm".to_string(), &model, &parallel(dp_size), &demand, &ConfigConstants::default(), folding, bridge).unwrap()
     }
 
     #[test]
-    fn kernel_counts_match_original_arch() {
+    fn kernel_counts_match_golden() {
         let mut golden = Golden::open("glm53_flash_dp_ep/kernel_counts_match_original_arch");
         let bridge = PerfApiBridge::structure_only();
         for (checkpoint, dp_size) in DEPLOYMENTS {
             for folding in FOLDINGS {
-                let (before, after) = build_both(checkpoint, dp_size, folding, false, &bridge);
+                let model = build_model(checkpoint, dp_size, folding, false, &bridge);
                 let context = format!("{checkpoint} dp={dp_size}");
-                golden.original_kernels(&context, &with_one_main_stream(&before.cost_tree()));
-                golden.check_kernels(&context, after.forward_program().tree());
-                golden.original_answer(&context, iterwise_answers(&before));
-                golden.check_answer(&context, iterwise_answers(&after));
+                golden.check_kernels(&context, model.forward_program().tree());
+                golden.check_answer(&context, iterwise_answers(&model));
             }
         }
         golden.finish();
@@ -965,24 +869,12 @@ pub(super) mod tests {
         }
     }
 
-    /// Evaluates one batch on both sides; returns the DSL side.
-    fn compare_batch(golden: &mut Golden, context: &str, before: &original::Glm53FlashDpAttnEpModel, after: &UnisonGlm53FlashDpEpModel, batch: &UnifiedArchInput) -> Evaluated {
-        let expected = Evaluated::iterwise(before, before.cost_tree(), batch);
-        // Why the counts take one copy only: each time exactly one main-stream copy is priced, the window's if any rank uses the aux
-        // stream.
-        let runs = |slots: &[usize]| slots.iter().any(|&slot| {
-            let metrics = &expected.slots[slot].m;
-            metrics.time_ms != 0.0 || metrics.flops != 0.0 || metrics.bytes != 0.0
-        });
-        for copies in main_stream_copies(&expected.tree) {
-            let aux_stream_runs = runs(&copies.aux_stream_shared);
-            assert_eq!((runs(&copies.beside_shared), runs(&copies.alone)), (aux_stream_runs, !aux_stream_runs), "{context}: 原 arch 的两份主 stream");
-        }
-        golden.original(context, &expected);
-        let actual = Evaluated::iterwise(after, after.forward_program().tree().clone(), batch);
+    /// Evaluates one batch and holds it to the golden file.
+    fn check_batch(golden: &mut Golden, context: &str, model: &UnisonGlm53FlashDpEpModel, batch: &UnifiedArchInput) -> Evaluated {
+        let actual = Evaluated::iterwise(model, model.forward_program().tree().clone(), batch);
         golden.check(context, &actual);
         // The cost tree is a reduction of the per-stream schedule: on the same slots both agree (f32 and f64 sums within 1e-5).
-        let scheduled_ms = after.forward_program().schedule_from_slots(&actual.slots).total_ms;
+        let scheduled_ms = model.forward_program().schedule_from_slots(&actual.slots).total_ms;
         let tree_ms = f64::from(actual.total.m.time_ms);
         assert!((scheduled_ms - tree_ms).abs() <= 1e-5 * tree_ms, "{context} schedule {scheduled_ms} vs cost tree {tree_ms}");
         actual
@@ -990,14 +882,14 @@ pub(super) mod tests {
 
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
-    fn metrics_match_original_arch() {
+    fn metrics_match_golden() {
         let mut golden = Golden::open("glm53_flash_dp_ep/metrics_match_original_arch").ignoring_idle_slots();
         let bridge = PerfApiBridge::new().unwrap();
         for (checkpoint, dp_size) in DEPLOYMENTS {
             for folding in FOLDINGS {
-                let (before, after) = build_both(checkpoint, dp_size, folding, true, &bridge);
+                let model = build_model(checkpoint, dp_size, folding, true, &bridge);
                 for (batch_name, batch) in batches(dp_size) {
-                    compare_batch(&mut golden, &format!("{checkpoint} dp={dp_size} {batch_name}"), &before, &after, &batch);
+                    check_batch(&mut golden, &format!("{checkpoint} dp={dp_size} {batch_name}"), &model, &batch);
                 }
             }
         }
@@ -1021,14 +913,14 @@ pub(super) mod tests {
 
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
-    fn short_decode_metrics_match_original_arch() {
+    fn short_decode_metrics_match_golden() {
         let mut golden = Golden::open("glm53_flash_dp_ep/short_decode_metrics_match_original_arch").ignoring_idle_slots();
         let bridge = PerfApiBridge::new().unwrap();
         for (checkpoint, dp_size) in DEPLOYMENTS {
-            let (before, after) = build_both(checkpoint, dp_size, LayerFolding::AllIdentical, true, &bridge);
+            let model = build_model(checkpoint, dp_size, LayerFolding::AllIdentical, true, &bridge);
             for (batch_name, batch, expected_path) in short_batches(dp_size) {
                 let context = format!("{checkpoint} dp={dp_size} {batch_name}");
-                assert_path(&context, &compare_batch(&mut golden, &context, &before, &after, &batch), &expected_path);
+                assert_path(&context, &check_batch(&mut golden, &context, &model, &batch), &expected_path);
             }
         }
         golden.finish();

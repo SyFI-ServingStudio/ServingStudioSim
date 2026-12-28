@@ -64,7 +64,7 @@ class Deployments:
         self.found: dict[str, dict] = {}
 
     def add(self, source: str, gpu: str, arch: dict, worker: dict | None = None, backends: dict | None = None) -> None:
-        arch = {name: portable(value) for name, value in arch.items() if name != "unison"}
+        arch = {name: portable(value) for name, value in arch.items()}
         defaults = self.defaults[arch["type"]]
         kept = {name: value for name, value in arch.items() if defaults.get(name) != value}
         deployment = {"gpu": gpu, "arch": kept}

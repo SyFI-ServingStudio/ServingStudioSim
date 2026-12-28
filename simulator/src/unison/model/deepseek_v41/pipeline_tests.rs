@@ -7,14 +7,12 @@ use serde_json::json;
 use super::comparison::{active_keys, open_golden};
 use super::pipeline::Pipeline;
 use crate::unison::config_constants::ConfigConstants;
-use crate::unison::model::arch_comparison::{accepted_or_why, comparison_bridge, iterwise_answers, slot_keys, tree_from};
+use crate::unison::model::arch_comparison::{accepted_or_why, comparison_bridge, iterwise_answers, missing_profile_rows, slot_keys, tree_from};
 use super::tests::{corpus_demand, deepinfer_engine, deferred_groups, evaluate, group, groups, input, median_us, model_cfg, uniform_demand, DSPARK_CAPTURE, GPU};
 use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::unison::model::deepseek_v41::engram_fetch::EngramFetch;
 use crate::unison::model::deepseek_v41::data_parallel::DeepInferEngine;
-use crate::arch::deepseek_v41_vllm_pp as pp_arch;
 use crate::unison::model::deepseek_v41::stages::{CutHandoff, DeepseekV41VllmPpParallel};
-use crate::arch::deepseek_v41_vllm_pp::DeepseekV41VllmPpModel;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::PerfApiBridge;
 use crate::unison::model::deepseek_v41::config as deepseek_v41_config;
@@ -73,18 +71,7 @@ fn cases() -> Vec<Case> {
     cases
 }
 
-fn build_original(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> DeepseekV41VllmPpModel {
-    let mut configs = pp_arch::build_configs(&model_cfg(), &case.parallel, demand).unwrap();
-    if !case.fetch.fetches() {
-        configs.engram_prefetch = None;
-    }
-    if case.fetch == EngramFetch::None {
-        configs.stages.iter_mut().flat_map(|stage| stage.layer0.iter_mut().chain(&mut stage.bodies)).filter_map(|body| body.engram.as_mut()).for_each(|engram| engram.consumer = false);
-    }
-    pp_arch::build("v41".into(), pp_arch::resolve_configs(&configs), bridge).unwrap()
-}
-
-fn build_unison(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> Pipeline {
+fn build_model(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> Pipeline {
     Pipeline::build("v41", &model_cfg(), &case.parallel, demand, &ConfigConstants::default(), case.fetch, bridge).unwrap()
 }
 
@@ -109,29 +96,24 @@ fn batches(case: &Case) -> Vec<(String, UnifiedArchInput)> {
 }
 
 #[test]
-fn pipeline_structure_and_hop_bytes_match_original_arch() {
+fn pipeline_structure_and_hop_bytes_match_golden() {
     let mut golden = open_golden("pipeline_structure_and_hop_bytes_match_original_arch");
     let bridge = PerfApiBridge::structure_only();
     let demand = uniform_demand();
     for case in cases() {
-        let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
-        golden.original_answer(&case.name, json!([before.pp_size(), before.fork_accepts(), before.activation_bytes_per_token(), before.pipeline_kv_cache_layout(), format!("{:?}", before.pipeline_kv_shares())]));
-        golden.check_answer(&case.name, json!([after.pp_size(), after.fork_accepts(), after.activation_bytes_per_token(), after.pipeline_kv_cache_layout(), format!("{:?}", after.pipeline_kv_shares())]));
+        let model = build_model(&case, &demand, &bridge);
+        golden.check_answer(&case.name, json!([model.pp_size(), model.fork_accepts(), model.activation_bytes_per_token(), model.pipeline_kv_cache_layout(), format!("{:?}", model.pipeline_kv_shares())]));
         let whole = format!("{} whole", case.name);
-        golden.original_answer(&whole, iterwise_answers(&before));
-        golden.check_answer(&whole, iterwise_answers(&after));
+        golden.check_answer(&whole, iterwise_answers(&model));
         let mut largest = Vec::new();
-        for (index, (expected, actual)) in before.stages().iter().zip(after.stages()).enumerate() {
+        for (index, stage) in model.stages().iter().enumerate() {
             let context = format!("{} stage {index}", case.name);
-            golden.original_kernels(&context, &tree_from(expected.cost_log_manifest()));
-            golden.check_no_other_kernels(&context, &tree_from(actual.cost_log_manifest()));
-            golden.original_answer(&context, iterwise_answers(expected.as_ref()));
-            golden.check_answer(&context, iterwise_answers(actual.as_ref()));
+            golden.check_no_other_kernels(&context, &tree_from(stage.cost_log_manifest()));
+            golden.check_answer(&context, iterwise_answers(stage.as_ref()));
             let mut hops = (0, 0);
             for (name, batch) in batches(&case) {
                 let hop = format!("{context} {name} (send, return) bytes");
-                let bytes = (actual.send_bytes(&batch), actual.return_bytes(&batch));
-                golden.original_answer(&hop, (expected.send_bytes(&batch), expected.return_bytes(&batch)));
+                let bytes = (stage.send_bytes(&batch), stage.return_bytes(&batch));
                 golden.check_answer(&hop, bytes);
                 hops = (hops.0.max(bytes.0.unwrap_or(0)), hops.1.max(bytes.1.unwrap_or(0)));
             }
@@ -139,10 +121,9 @@ fn pipeline_structure_and_hop_bytes_match_original_arch() {
             let few_rows = [group(&[(0, 10)], &[]), group(&[], &[]), group(&[(7, 0)], &[])].map(|group| input(vec![group], None));
             let inputs: Vec<_> = batches(&case).into_iter().map(|(_, batch)| batch).chain(few_rows).collect();
             let check_input = format!("{context} check_input");
-            golden.original_answer(&check_input, accepted_or_why(&inputs, |input| expected.check_input(input)));
-            golden.check_answer(&check_input, accepted_or_why(&inputs, |input| actual.check_input(input)));
+            golden.check_answer(&check_input, accepted_or_why(&inputs, |input| stage.check_input(input)));
         }
-        println!("{}: slots {} → {}；各 stage 最大的（发送, 送回）字节 {largest:?}", case.name, before.cost_log_manifest().slots.len(), after.cost_log_manifest().slots.len());
+        println!("{}: slots {}；各 stage 最大的（发送, 送回）字节 {largest:?}", case.name, model.cost_log_manifest().slots.len());
     }
     golden.finish();
 }
@@ -163,20 +144,19 @@ fn metrics_match(name: &str, selected: impl Fn(&Case) -> bool) {
     let mut golden = open_golden(name);
     let demand = corpus_demand(DSPARK_CAPTURE, 1);
     for case in cases().into_iter().filter(selected) {
-        let bridge = comparison_bridge(&case.name, |bridge| drop(build_original(&case, &demand, bridge)));
-        let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
+        let bridge = comparison_bridge(&case.name, |bridge| drop(build_model(&case, &demand, bridge)));
+        let model = build_model(&case, &demand, &bridge);
         let mut never = BTreeSet::new();
-        let mut models: Vec<(String, &dyn IterwiseUnifiedModel, &dyn IterwiseUnifiedModel)> = vec![("whole".into(), &before, &after)];
-        for (index, (expected, actual)) in before.stages().iter().zip(after.stages()).enumerate() {
-            models.push((format!("stage{index}"), expected.as_ref(), actual.as_ref()));
+        let mut parts: Vec<(String, &dyn IterwiseUnifiedModel)> = vec![("whole".into(), &model)];
+        for (index, stage) in model.stages().iter().enumerate() {
+            parts.push((format!("stage{index}"), stage.as_ref()));
         }
-        for (part, expected, actual) in models {
-            let mut idle: BTreeSet<_> = slot_keys(&tree_from(actual.cost_log_manifest())).into_iter().collect();
+        for (part, part_model) in parts {
+            let mut idle: BTreeSet<_> = slot_keys(&tree_from(part_model.cost_log_manifest())).into_iter().collect();
             let kinds = idle.len();
             for (name, batch) in batches(&case) {
                 let context = format!("{} {part} {name}", case.name);
-                let (expected, actual) = (evaluate(expected, &batch), evaluate(actual, &batch));
-                golden.original(&context, &expected);
+                let actual = evaluate(part_model, &batch);
                 golden.check(&context, &actual);
                 active_keys(&actual).iter().for_each(|key| { idle.remove(key); });
             }
@@ -193,13 +173,7 @@ fn metrics_match(name: &str, selected: impl Fn(&Case) -> bool) {
 fn v41_pipeline_missing_profile_rows() {
     let demand = corpus_demand(DSPARK_CAPTURE, 1);
     for case in cases() {
-        let missing = |build: &dyn Fn(&PerfApiBridge)| {
-            let bridge = PerfApiBridge::new().unwrap();
-            bridge.enable_dry_run();
-            build(&bridge);
-            bridge.take_dry_run_report().iter().filter(|entry| entry.missing > 0).map(|entry| format!("{} {}/{}", entry.kind, entry.missing, entry.total)).collect::<BTreeSet<_>>()
-        };
-        println!("{}: 缺行 原 {:?}  DSL {:?}", case.name, missing(&|bridge| drop(build_original(&case, &demand, bridge))), missing(&|bridge| drop(build_unison(&case, &demand, bridge))));
+        println!("{}: 缺行 {:?}", case.name, missing_profile_rows(|bridge| drop(build_model(&case, &demand, bridge))));
     }
 }
 
@@ -210,12 +184,11 @@ fn v41_pipeline_eval_time() {
     let bridge = PerfApiBridge::new().unwrap();
     let demand = corpus_demand(DSPARK_CAPTURE, 1);
     for case in cases().into_iter().filter(|case| ["pp4_8_6_6_20", "fold30_v3"].contains(&case.name.as_str())) {
-        let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
+        let model = build_model(&case, &demand, &bridge);
         for (name, batch) in batches(&case).into_iter().filter(|(name, _)| ["decode_33_long", "prefill_2048", "deferred_flush"].contains(&name.as_str())) {
             let (mut slots, mut scratch) = (Vec::new(), Vec::new());
-            let before_us = median_us(|| { std::hint::black_box(before.eval_iter(&batch, &mut slots, &mut scratch)); });
-            let after_us = median_us(|| { std::hint::black_box(after.eval_iter(&batch, &mut slots, &mut scratch)); });
-            println!("{} {name}: slots {} → {}  median {before_us:.2} → {after_us:.2} us", case.name, before.cost_log_manifest().slots.len(), after.cost_log_manifest().slots.len());
+            let eval_us = median_us(|| { std::hint::black_box(model.eval_iter(&batch, &mut slots, &mut scratch)); });
+            println!("{} {name}: slots {}  median {eval_us:.2} us", case.name, model.cost_log_manifest().slots.len());
         }
     }
 }

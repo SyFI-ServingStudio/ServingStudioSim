@@ -3,7 +3,7 @@
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
-    P2pInterKernel, P2pInterKernelConfig, P2pIntraKernel, P2pIntraKernelConfig,
+    P2pInterKernelConfig, P2pIntraKernelConfig,
 };
 use crate::timing::routing::RoutingDistribution;
 
@@ -59,14 +59,6 @@ impl MoeNetConfig {
             hidden_bytes: self.h * self.dtype.size_bytes(),
         }
     }
-}
-
-/// One MoE comm op invocation: just the token count `T`. Same shape for both
-/// dispatch and combine (placement is config-time, so only `T` varies at
-/// runtime — the single curve sweep axis).
-#[derive(Clone, Debug, Default)]
-pub struct MoeNetInput {
-    pub tokens: u64,
 }
 
 /// Token-count grid the per-stage bottleneck is sampled on (geometric, covering
@@ -204,12 +196,6 @@ impl NvlLayout {
         self.domain_starts[domain] as u16
     }
 
-    /// The contiguous global-rank range of `domain`.
-    pub fn ranks_in(&self, domain: usize) -> std::ops::Range<u16> {
-        let start = self.domain_starts[domain] as u16;
-        start..(start + self.domain_sizes[domain] as u16)
-    }
-
     pub fn domain_of(&self, rank: u16) -> usize {
         let r = u32::from(rank);
         for (i, &start) in self.domain_starts.iter().enumerate() {
@@ -243,55 +229,6 @@ pub struct BottleneckCurve {
 }
 
 impl BottleneckCurve {
-    /// Interpolate this stage's bottleneck bytes at `tokens` and forward the
-    /// lookup to the matching p2p L1 kernel (intra=NVLink, inter=NIC), recording
-    /// the leaf into `ev`. Shared by both `MoeDispatchOp` and `MoeCombineOp` —
-    /// the curve knows its own tier, so each op just hands over both p2p kernels
-    /// and lets the curve route itself.
-    pub(crate) fn push_to(
-        &self,
-        tokens: u64,
-        p2p_intra: &P2pIntraKernel,
-        p2p_inter: &P2pInterKernel,
-        ev: &mut crate::timing::Evaluator,
-    ) {
-        use crate::timing::kernels::{P2pInterKernelInput, P2pIntraKernelInput};
-        use crate::timing::LeafMetrics;
-        let message_size_bytes = self.bottleneck(tokens);
-        // A zero-byte stage is one that does not occur under this config — e.g.
-        // the inter (NIC) legs when `nvl_num_gpu >= ep_size` (single NVL domain,
-        // no cross-domain hop), or `combine_inter_bcast` / `combine_intra_fanout`
-        // under a single-home placement. The per-token sim assigned it zero
-        // send/recv bytes: NO collective is launched, so the cost is zero. Push a
-        // zero leaf (keeping the slot/taxonomy stable) WITHOUT a p2p lookup — the
-        // p2p curve returns a nonzero launch-overhead floor at size 0, which would
-        // otherwise bill a phantom ~30µs (inter) / ~109µs (intra) per absent stage
-        // across every layer.
-        if message_size_bytes == 0 {
-            match self.tier {
-                P2pTier::IntraDomain => {
-                    let input = P2pIntraKernelInput { message_size_bytes };
-                    ev.push(LeafMetrics::ZERO, || input.clone().into());
-                }
-                P2pTier::InterDomain => {
-                    let input = P2pInterKernelInput { message_size_bytes };
-                    ev.push(LeafMetrics::ZERO, || input.clone().into());
-                }
-            }
-            return;
-        }
-        match self.tier {
-            P2pTier::IntraDomain => {
-                let input = P2pIntraKernelInput { message_size_bytes };
-                ev.push(p2p_intra.eval(&input), || input.clone().into());
-            }
-            P2pTier::InterDomain => {
-                let input = P2pInterKernelInput { message_size_bytes };
-                ev.push(p2p_inter.eval(&input), || input.clone().into());
-            }
-        }
-    }
-
     /// Bytes at `tokens`, linearly interpolated between bracketing grid points
     /// (extrapolated by the end segments' slope outside the grid). The curve
     /// `≈ a·T + b·√T` is smooth, so linear interp on a geometric grid is tight.

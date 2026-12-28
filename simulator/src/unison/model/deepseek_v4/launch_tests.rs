@@ -13,7 +13,7 @@ use crate::timing::PerfApiBridge;
 
 fn model_cfg() -> DeepseekV4ModelCfg {
     let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/deepseek_v4_flash_0731.json");
-    let spec = ModelSpec { model_config: config.to_str().unwrap().into(), num_layers: None, sim_num_layers: None, fp8: true, unison: false };
+    let spec = ModelSpec { model_config: config.to_str().unwrap().into(), num_layers: None, sim_num_layers: None, fp8: true };
     DeepseekV4ModelCfg::from_json(&config, &spec).unwrap()
 }
 

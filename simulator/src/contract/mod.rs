@@ -730,7 +730,7 @@ pub trait SpeculativeUnifiedModel: Send + Sync + 'static {
     /// ms, for its own `prefill_chunk_pairs`, the context-parallel
     /// `segments` it runs (always prefills, never short-append decodes) and
     /// decode requests at `decode_kv_lens` (each presenting the verify
-    /// width), priced by the model's own DSA worklet. Only a model with
+    /// width), priced by the model's own DSA attention. Only a model with
     /// [`Self::dsa_context_parallel`] answers; a load-aware CP split reads it.
     fn dsa_rank_time_ms(
         &self,

@@ -49,55 +49,9 @@ pub(crate) struct NormalizedGroup {
 #[derive(Clone, Debug)]
 pub(crate) struct NormalizedBatch {
     pub(crate) groups: Vec<NormalizedGroup>,
-    pub(crate) total_tokens: u32,
 }
 
 impl NormalizedBatch {
-    /// One query row per request, at that request's KV length advanced by
-    /// `context_advance`.
-    ///
-    /// This is the shape a recurrent draft pass sees: it extends every
-    /// scheduled request by one position, whether that request was prefilling
-    /// or decoding, so a prefill request contributes one endpoint row here just
-    /// like a decode request does.
-    pub(crate) fn request_endpoints(&self, context_advance: u32, max_model_len: u32) -> Self {
-        let groups: Vec<NormalizedGroup> = self
-            .groups
-            .iter()
-            .map(|group| {
-                let context_lens: Vec<u32> = group
-                    .endpoint_context_lens
-                    .iter()
-                    .map(|&context| context.saturating_add(context_advance).min(max_model_len))
-                    .collect();
-                let decode_context = context_lens.iter().copied().max();
-                NormalizedGroup {
-                    batch_tokens: group.request_count,
-                    request_count: group.request_count,
-                    logits_rows: group.request_count,
-                    endpoint_context_lens: context_lens.clone(),
-                    attention_input: VllmGlm52DsaAttnLocalWorkletInput {
-                        num_new_tokens: group.request_count,
-                        prefill_query_cache_pairs: Vec::new(),
-                        decode: decode_context.map(|context_len| {
-                            VllmGlm52DsaAttnLocalDecodeInput {
-                                batch_size: group.request_count,
-                                context_len,
-                                context_lens: Some(context_lens),
-                                requires_padding: false,
-                            }
-                        }),
-                        indexer_logits_pairs: None,
-                    },
-                }
-            })
-            .collect();
-        let total_tokens: u32 = groups.iter().map(|group| group.batch_tokens).sum();
-        Self {
-            groups,
-            total_tokens,
-        }
-    }
 }
 
 pub(crate) fn normalize_input(
@@ -112,10 +66,8 @@ pub(crate) fn normalize_input(
         ));
     }
     let group = normalize_group(0, &input.groups[0], 1, max_model_len)?;
-    let total_tokens = group.batch_tokens;
     Ok(NormalizedBatch {
         groups: vec![group],
-        total_tokens,
     })
 }
 
@@ -330,7 +282,6 @@ pub(crate) fn normalize_speculative_input(
         ));
     }
     let mut groups = Vec::with_capacity(input.groups.len());
-    let mut total_tokens = 0_u32;
     for (group_index, group) in input.groups.iter().enumerate() {
         let mut prefill_tokens = 0_u32;
         let mut prefill_query_cache_pairs = Vec::with_capacity(group.prefill_chunk_pairs.len());
@@ -417,9 +368,6 @@ pub(crate) fn normalize_speculative_input(
         let logits_rows = prefill_request_count
             .checked_add(decode_tokens)
             .ok_or_else(|| format!("group {group_index} logits row count overflows u32"))?;
-        total_tokens = total_tokens
-            .checked_add(batch_tokens)
-            .ok_or_else(|| "pooled token count overflows u32".to_string())?;
         groups.push(NormalizedGroup {
             batch_tokens,
             request_count,
@@ -442,7 +390,6 @@ pub(crate) fn normalize_speculative_input(
     }
     Ok(NormalizedBatch {
         groups,
-        total_tokens,
     })
 }
 
@@ -599,7 +546,7 @@ mod tests {
             back_pass: None,
         };
         let normalized = normalize_input(&input, 4, 8_192).unwrap();
-        assert_eq!(normalized.total_tokens, 7);
+        assert_eq!(normalized.groups[0].batch_tokens, 7);
         assert_eq!(
             normalized.groups[0]
                 .attention_input

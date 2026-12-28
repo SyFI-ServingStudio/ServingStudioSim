@@ -50,7 +50,6 @@ pub(crate) struct NormalizedGroup {
 #[derive(Clone, Debug)]
 pub(crate) struct NormalizedBatch {
     pub(crate) groups: Vec<NormalizedGroup>,
-    pub(crate) total_tokens: u32,
     pub(crate) routed_selections: u32,
 }
 
@@ -85,7 +84,6 @@ impl NormalizedBatch {
             .expect("validated decode-only routed selections must fit u32");
         Self {
             groups,
-            total_tokens,
             routed_selections,
         }
     }
@@ -202,7 +200,6 @@ pub(crate) fn normalize_input(
         .ok_or_else(|| "pooled routed-selection count overflows u32".to_string())?;
     Ok(NormalizedBatch {
         groups,
-        total_tokens,
         routed_selections,
     })
 }
@@ -385,7 +382,7 @@ mod tests {
             back_pass: None,
         };
         let normalized = normalize_input(&input, 2).unwrap();
-        assert_eq!(normalized.total_tokens, 7);
+        assert_eq!(normalized.groups[0].batch_tokens, 7);
         assert_eq!(normalized.routed_selections, 56);
         assert_eq!(
             normalized.groups[0]
@@ -422,7 +419,7 @@ mod tests {
         assert_eq!(normalized.groups[0].request_count, 4);
         assert_eq!(normalized.groups[1].batch_tokens, 0);
         let mtp = normalized.decode_only();
-        assert_eq!(mtp.total_tokens, 2);
+        assert_eq!(mtp.groups[0].batch_tokens, 2);
         assert!(mtp.groups[0]
             .attention_input
             .prefill_query_cache_pairs

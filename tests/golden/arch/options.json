@@ -588,8 +588,6 @@
     {"set": {"kda_spec_verify": "recoverssm"}},
     {"set": {"expert_exchange": "fixed_pattern"}},
     {"set": {"expert_exchange": "mega_moe"}},
-    {"set": {"mhc_fused_saving_us": 2.0}, "dsl_refuses": "mhc_fused_saving_us"},
-    {"set": {"dsa_glue": "placeholder"}, "dsl_refuses": "dsa_glue"},
     {"set": {"dsa_hidden_gemm": "fp32_split_state_writer", "dsa_hidden_gemm_backend": "triton"}},
     {"set": {"dsa_q_lora_gemm": "concat_hadamard_epilogue", "dsa_q_lora_gemm_backend": "triton"}},
     {"set": {"dsa_q_absorb_fp8_backend": "cuda_tcgen05"}},
@@ -602,6 +600,10 @@
     {"set": {"dsa_context_parallel": true}},
     {"set": {"dsa_context_parallel": true, "layer_context_parallel": true}},
     {"set": {"layer_context_parallel": true}}
+   ],
+   "retired": [
+    {"set": {"mhc_fused_saving_us": 2.0}},
+    {"set": {"dsa_glue": "placeholder"}}
    ]
   },
   "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2": {

@@ -56,7 +56,7 @@ impl KernelSpec for GroupedGemmSpec {
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         // grouped_gemm sweeps `global_expert_selections`, which on a per-GPU MoE
-        // expert worklet is often tiny (decode / small batch / skewed routing),
+        // expert batch is often tiny (decode / small batch / skewed routing),
         // so this kernel needs low-end points the shared `token_axis` (starts at
         // 32) lacks. Prepend [1,4,8,16,32,48]; 32 is included only so 48 lands
         // between 32 and 64 in the merged strictly-increasing axis (it dedupes

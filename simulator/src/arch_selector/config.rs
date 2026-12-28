@@ -52,13 +52,6 @@ pub struct ModelSpec {
     /// Use FP8 precision (DeepGEMM / fp8 prefill, halved transfers).
     #[param(cache_key)]
     pub fp8: bool,
-    /// Price the arch with its Unison DSL program (`unison::deployment` maps
-    /// the arch tag to it) instead of the hand-written one. Both answer the
-    /// same worker contract. A tag, or an option of a tag, with no Unison
-    /// program is a build error, never a fallback.
-    #[serde(default)]
-    #[param(default = false, cache_key)]
-    pub unison: bool,
 }
 
 impl ModelSpec {
@@ -95,8 +88,7 @@ pub enum RoutingKind {
 /// The `routing` choices the launcher schema advertises (mirror of [`RoutingKind`]).
 const ROUTING_KINDS: [&str; 4] = ["uniform", "random", "popularity", "corpus"];
 
-// Only the GLM-5.2 NVFP4 and DeepSeek-V4.1 archs read a token corpus so far;
-// the rest advertise the marginal-backed kinds.
+// An arch that cannot read a token corpus advertises the marginal-backed kinds.
 const MARGINAL_ROUTING_KINDS: [&str; 3] = ["uniform", "random", "popularity"];
 
 // AFD FFN selectors do not yet accept popularity files.
@@ -344,20 +336,6 @@ const KDA_STATE_DTYPES: [&str; 2] = ["fp32", "bf16"];
 /// [`crate::unison::model::glm53_flash_config::KdaSpecVerify`]'s serde representation.
 const KDA_SPEC_VERIFIES: [&str; 2] = ["recoverssm", "recurrent_per_position"];
 
-/// How the DSA layers' elementwise glue is priced (`dsa_glue`; see
-/// `DsaGlue`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DsaGluePricing {
-    /// 17 launches of 64 B per token.
-    #[default]
-    Placeholder,
-    /// The vLLM fork's 7 decode launches at their real bytes.
-    ForkLaunchList,
-}
-
-const DSA_GLUE_PRICINGS: [&str; 2] = ["placeholder", "fork_launch_list"];
-
 /// DSA front cut A (`dsa_hidden_gemm`): the GEMMs reading the hidden state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -419,11 +397,6 @@ const fn default_kda_tp_fused_ep_size() -> u16 {
 const fn default_recurrent_per_position() -> crate::unison::model::glm53_flash_config::KdaSpecVerify
 {
     crate::unison::model::glm53_flash_config::KdaSpecVerify::RecurrentPerPosition
-}
-
-/// The fork's DSA decode glue launches.
-const fn default_fork_launch_list() -> DsaGluePricing {
-    DsaGluePricing::ForkLaunchList
 }
 
 /// The engine's DFlash2 draft attention call.
@@ -746,7 +719,7 @@ pub enum IterArchSel {
     /// is modeled; a cut inside a KV-sharing group keeps a copy of the
     /// upstream KV source on the reading stage and forwards its new entries,
     /// and bounded replay spans the stages after layer 20 (see
-    /// `arch/deepseek_v41_vllm_pp.rs`). Runs only under deployment `pp`.
+    /// `unison/model/deepseek_v41/pipeline.rs`). Runs only under deployment `pp`.
     DeepseekV41VllmPp {
         #[serde(flatten)]
         model: ModelSpec,
@@ -1939,17 +1912,6 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(string, default = "measured_allgather", choices = EXPERT_EXCHANGES, cache_key)]
         expert_exchange: crate::unison::model::expert_exchange::ExpertExchange,
-        /// What-if (`extrapolated`): every fused mHC post/pre boundary costs
-        /// vLLM's row less this many us. Absent: vLLM's rows.
-        #[serde(default)]
-        #[param(cache_key)]
-        mhc_fused_saving_us: Option<f64>,
-        /// DSA elementwise glue: `placeholder` (17 launches of 64 B per token)
-        /// or `fork_launch_list` (the fork's 7 decode launches at their real
-        /// bytes).
-        #[serde(default = "default_fork_launch_list")]
-        #[param(string, default = "fork_launch_list", choices = DSA_GLUE_PRICINGS, cache_key)]
-        dsa_glue: DsaGluePricing,
         /// Not a fork path: DSA front cut A ([`DsaHiddenGemmMode`]).
         #[serde(default)]
         #[param(string, default = "separate", choices = DSA_HIDDEN_GEMM_MODES, cache_key)]
@@ -1994,8 +1956,7 @@ pub enum IterArchSel {
         moe_input_copy: bool,
         /// Fold the MoE block's shared + routed add into the next mHC post
         /// (`mhc_fused_sum_post_pre_rms_norm` `vllm_tilelang_post_addend`);
-        /// the add is not billed. Refused beside a nonzero
-        /// `mhc_fused_saving_us`, whose after-MoE share already removes it.
+        /// the add is not billed.
         #[serde(default)]
         #[param(cache_key)]
         moe_combine_add_in_mhc_post: bool,
@@ -3336,8 +3297,7 @@ mod iter_tests {
                 "model_config",
                 "num_layers",
                 "sim_num_layers",
-                "fp8",
-                "unison"
+                "fp8"
             ]
         );
     }

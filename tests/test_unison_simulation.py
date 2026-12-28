@@ -1,10 +1,5 @@
-"""A small simulation of every arch that has a Unison program, priced both ways.
-
-``arch.unison`` only changes how an iteration is priced, so the hand-written and
-the Unison run must schedule alike: the same iterations, and the same time for
-every request up to the float order of the per-iteration sums. The analyzer must
-give both the same optimality ladder, and attribute both to the same semantic rows.
-"""
+"""A small simulation of every arch: it finishes its requests, and the analyzer
+attributes its kernels to the semantic rows of the model."""
 
 from __future__ import annotations
 
@@ -16,7 +11,6 @@ from datetime import datetime
 from functools import cache
 from pathlib import Path
 
-import pyarrow.parquet as pq
 import pytest
 import yaml
 
@@ -43,13 +37,6 @@ REQUESTS = 24
 MAX_REQUEST_TOKENS = 8000
 MAX_OUTPUT_TOKENS = 200
 ACCEPT_RATE = "0.6"
-
-# Relative difference allowed in a request's times: the Unison program adds an
-# iteration's slot times in another order.
-RELATIVE_TOLERANCE = 1e-6
-# `logging_time` is the simulation tick a finished request is written in: a last
-# digit across a tick's edge moves it by one (`workload.tick_dt_us`).
-TICK_MS = 0.1
 
 PUBLIC = [
     "DeepSeek-V4-Flash-0731/deepseek_v4_vllm_chunked_prefill",
@@ -113,7 +100,6 @@ DEEPSEEK_V41_DP_DSPARK = (
 )
 ERGO_DSPARK = "Ergo/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark_speculative"
 GLM52_DP = "GLM-5.2-NVFP4/glm52_vllm_nvfp4_dp_attn_dsa_moe_chunked_prefill"
-GLM52_TP = "GLM-5.2-NVFP4/glm52_vllm_nvfp4_dsa_moe_chunked_prefill"
 GLM52_MTP = "GLM-5.2-NVFP4/glm52_vllm_nvfp4_dsa_moe_speculative"
 GLM53_DFLASH2 = "GLM-5.3-NVFP4/glm53_vllm_nvfp4_dsa_moe_dflash2_speculative"
 GLM53_FLASH_DESIGN = (
@@ -271,8 +257,7 @@ def _llama_dp_decode() -> dict:
     return tree
 
 
-# Wired, but not run here: profile.db lacks some of the rows either build asks for
-# (the same count of specs for both, by `--cache-report`):
+# Wired, but not run here: profile.db lacks some of the rows the build asks for:
 # - deepseek_v41_vllm_pp with engine=deepinfer (EP1 mega MoE);
 # - deepseek_v41_vllm_dp_attn_ep_moe_dspark with engine=deepinfer and
 #   force_load_balance=false (EPLB placement on the measured routes);
@@ -320,8 +305,6 @@ CASES = {
         dp_size=1,
         ep_fabric="nvlink",
     ),
-    # One stage: between stages the Unison program sends the residual in FP32 (6
-    # bytes per hidden element), the hand-written arch counts it as BF16 (4).
     "ergo_pp1": lambda: _ergo(
         "ergo_vllm_mxfp4_pp",
         "pp",
@@ -363,7 +346,7 @@ def _write_trace(path: Path, speculative: bool, decode_only: bool) -> None:
         writer.writerows(rows)
 
 
-def _config(deployment: dict, directory: Path, unison: bool) -> dict:
+def _config(deployment: dict, directory: Path) -> dict:
     tree = {
         "deployment": deployment["deployment"],
         "pools": copy.deepcopy(deployment["pools"]),
@@ -372,7 +355,6 @@ def _config(deployment: dict, directory: Path, unison: bool) -> dict:
         tree["network"] = deployment["network"]
     groups = [group for pool in tree["pools"].values() for group in pool["groups"]]
     for group in groups:
-        group["arch"]["unison"] = unison
         # A miss table written out in the deployment becomes the file the param names.
         if isinstance(table := group["arch"].get("hisparse_miss_table"), dict):
             path = directory / "hisparse_miss_table.json"
@@ -394,7 +376,7 @@ def _config(deployment: dict, directory: Path, unison: bool) -> dict:
         "run_to_end": True,
     }
     tree["io"] = {"log_dir": str(directory / "run"), "log_output_token_times": True, "quiet": True}
-    (config,) = expand_preset(tree, _schema(), "the comparison")
+    (config,) = expand_preset(tree, _schema(), "the simulation")
     return config
 
 
@@ -406,9 +388,8 @@ def _simulator(config: dict, directory: Path, subcommand: str) -> subprocess.Com
     return subprocess.run(argv, cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
 
 
-def _run(tree: dict, directory: Path, unison: bool) -> Path:
-    directory.mkdir()
-    config = _config(tree, directory, unison)
+def _run(tree: dict, directory: Path) -> Path:
+    config = _config(tree, directory)
     result = _simulator(config, directory, "run")
     assert result.returncode == 0, result.stderr[-4000:]
     log_dir = Path(config["io"]["log_dir"])
@@ -417,14 +398,8 @@ def _run(tree: dict, directory: Path, unison: bool) -> Path:
     return log_dir
 
 
-def _iterations(run: Path) -> dict[str, int]:
-    logs = sorted((run / "raw" / "cost_log").glob("*.parquet"))
-    assert logs
-    return {log.stem: pq.read_metadata(log).num_rows for log in logs}
-
-
-# Cases whose workers no location map covers, hand-written or Unison: all of them, or
-# the pools named. Every other Unison worker must be attributed.
+# Cases whose workers no location map covers: all of them, or the pools named. Every
+# other worker must be attributed.
 UNATTRIBUTED: dict[str, tuple[str, ...]] = {
     **dict.fromkeys(
         [
@@ -454,27 +429,6 @@ UNATTRIBUTED: dict[str, tuple[str, ...]] = {
     "glm53_pd_pp4_dp_dflash2_hisparse": ("decode",),
     "llama_dp_decode": ("decode",),
 }
-# Cases whose hand-written ladder is not the reference, and why.
-LADDER_DIFFERS = {
-    # The concurrent shared and routed experts are a rank `Max`, whose balanced time
-    # is their mean; they are two streams of one GPU (`Parallel`).
-    "Kimi-K3.1-Pro-NVFP4/kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark_speculative",
-    # Some zero-row launches of the idle ranks are free by hand and priced by Unison.
-    "deepseek_v41_dp_deepinfer",
-    "deepseek_v41_dp_deepinfer_best",
-    "deepseek_v41_dp_dspark_deepinfer",
-}
-# The hand-written arch lists the shared experts a second time, off the auxiliary
-# stream, as locations without rows: their time is not at the rows' location.
-SECOND_LOCATION = {
-    "Qwen3.8-Flash-Next-NVFP4/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative": (
-        ".shared_serial.",
-        ".shared.",
-    )
-}
-LADDER_TOLERANCE = 1e-6
-
-
 @pytest.fixture(scope="module")
 def analyzer() -> Path:
     assert cargo_build("release"), "the release build failed"
@@ -496,107 +450,19 @@ def _worker_ladders(analyzer: Path, run: Path) -> dict[str, list[dict]]:
     }
 
 
-def _locations(ladder: dict, second: tuple[str, str] = (" ", " ")) -> list[tuple]:
-    """(names without the model's, semantic rows, rungs and necessary work) of each kernel."""
-    locations = []
-    for kernel in ladder["kernels"]:
-        work = kernel.get("necessary_work") or {}
-        names = {name.split(".", 1)[1].replace(*second) for name in kernel["name"].split(" + ")}
-        values = {
-            rung: value or 0.0
-            for rung, value in kernel["rungs"].items()
-            if rung != "necessary_limit"
-        }
-        values |= {field: work.get(field, 0.0) for field in ("min_flops", "min_bytes")}
-        values["necessary_gpu_s"] = work.get("necessary_gpu_s", 0.0)
-        locations.append((names, frozenset(work.get("semantics", ())), values))
-    return locations
-
-
-def _assert_same_attribution(name: str, by_hand: dict, unison: dict) -> None:
-    for mode, ladders in by_hand.items():
-        for expected, found in zip(ladders, unison[mode], strict=True):
-            worker = (name, mode, found["key"])
-            assert found["key"] == expected["key"]
-            if name not in LADDER_DIFFERS:
-                for rung, value in expected["rungs"].items():
-                    if value is not None:
-                        close = pytest.approx(value, rel=LADDER_TOLERANCE)
-                        assert found["rungs"][rung] == close, (*worker, rung)
-            attributed = [location for location in _locations(found) if location[1]]
-            unattributed = UNATTRIBUTED.get(name)
-            pool = found["key"].split("/")[0]
-            covered = unattributed is None or (unattributed != () and pool not in unattributed)
-            assert bool(attributed) == covered, worker
-            hand_locations = _locations(expected, *filter(None, [SECOND_LOCATION.get(name)]))
-            if not any(rows for _, rows, _ in hand_locations):
-                continue  # only the Unison build is attributed
-            rows = [
-                frozenset().union(*(row[1] for row in side))
-                for side in (attributed, hand_locations)
-            ]
-            assert rows[0] == rows[1], worker
-            for names, semantics, values in attributed:
-                # A Unison location can be several of the hand-written ones; the smoke
-                # model's two maps name the same rows differently.
-                parts = [part for part in hand_locations if part[0] <= names]
-                parts = parts or [
-                    part for part in hand_locations if part[1] and part[1] <= semantics
-                ]
-                for field, value in values.items():
-                    total = sum(part[2][field] for part in parts)
-                    close = pytest.approx(total, rel=LADDER_TOLERANCE, abs=1e-12)
-                    assert value == close, (*worker, sorted(names), field)
-
-
 @pytest.mark.parametrize("name", CASES)
-def test_a_unison_run_equals_the_hand_written_one(name, sim_bin, analyzer, tmp_path):
-    tree = CASES[name]()
-    before = _run(tree, tmp_path / "hand_written", False)
-    after = _run(tree, tmp_path / "unison", True)
+def test_a_small_simulation_runs_and_is_attributed(name, sim_bin, analyzer, tmp_path):
+    run = _run(CASES[name](), tmp_path)
 
-    summaries = [json.loads((run / "summary.json").read_text()) for run in (before, after)]
-    assert summaries[0]["requests_finished"] == REQUESTS
-    assert summaries[1]["requests_finished"] == REQUESTS
-    assert _iterations(before) == _iterations(after)
-    tables = [
-        pq.read_table(run / "raw" / "request_slo.parquet").sort_by("request_id")
-        for run in (before, after)
-    ]
-    # Times are stored in f32 and intervals are differences of them.
-    timestamp_step = max(tables[0]["finish_decode_time_ms"].to_pylist()) * 2**-23
-    for column in tables[0].column_names:
-        absolute = 1.001 * TICK_MS if column == "logging_time" else 2 * timestamp_step
-        for expected, found in zip(*(table[column].to_pylist() for table in tables), strict=True):
-            assert found == pytest.approx(expected, rel=RELATIVE_TOLERANCE, abs=absolute), column
-
-    _assert_same_attribution(name, *(_worker_ladders(analyzer, run) for run in (before, after)))
-
-
-# Options of a wired arch that only the hand-written build prices.
-UNSUPPORTED = {
-    "glm52_plain_decode_with_mtp": (
-        lambda: _public_variant(GLM52_TP, {"mtp_mode": "index_share"}),
-        "mtp_mode",
-    ),
-    "glm53_flash_placeholder_glue": (
-        lambda: _public_variant(GLM53_FLASH_FORK, {"dsa_glue": "placeholder"}),
-        "dsa_glue",
-    ),
-    "glm53_flash_mhc_saving": (
-        lambda: _public_variant(GLM53_FLASH_FORK, {"mhc_fused_saving_us": 1.0}),
-        "mhc_fused_saving_us",
-    ),
-}
-
-
-@pytest.mark.parametrize("name", UNSUPPORTED)
-def test_an_option_without_a_unison_program_is_an_error(name, sim_bin, tmp_path):
-    build, option = UNSUPPORTED[name]
-    config = _config(build(), tmp_path, unison=True)
-
-    result = _simulator(config, tmp_path, "dry-run")
-
-    assert result.returncode != 0
-    assert "没有 Unison 程序" in result.stderr
-    assert option in result.stderr
+    assert json.loads((run / "summary.json").read_text())["requests_finished"] == REQUESTS
+    unattributed = UNATTRIBUTED.get(name)
+    for mode, ladders in _worker_ladders(analyzer, run).items():
+        assert ladders, mode
+        for ladder in ladders:
+            pool = ladder["key"].split("/")[0]
+            covered = unattributed is None or (unattributed != () and pool not in unattributed)
+            attributed = any(
+                (kernel.get("necessary_work") or {}).get("semantics")
+                for kernel in ladder["kernels"]
+            )
+            assert attributed == covered, (mode, ladder["key"])

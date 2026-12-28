@@ -147,9 +147,7 @@ pub(crate) fn check_draft(
 pub(crate) struct DraftStep {
     /// Target rows scheduled this step: the context-KV rows.
     pub(crate) context_tokens: u32,
-    /// Requests the draft graph runs (padded to its FULL graph size).
-    pub(crate) requests: u32,
-    /// `draft_tokens x requests`: the backbone's rows.
+    /// `draft_tokens x` the requests the draft graph runs (padded to its FULL graph size): the backbone's rows.
     pub(crate) rows: u32,
     /// `draft_tokens x` live requests: the query rows the DFlash input prep
     /// marks non-padding (`_prepare_dflash_inputs_kernel`); the graph's pad
@@ -237,7 +235,6 @@ pub(crate) fn normalize_dspark_input(
     };
     let draft = DraftStep {
         context_tokens: group.batch_tokens,
-        requests,
         rows,
         scheduled_rows: live.min(requests) * draft_tokens,
         attention: DeepseekV41AttentionTpWorkletInput {
@@ -275,7 +272,6 @@ mod tests {
             num_layers: None,
             sim_num_layers: None,
             fp8: true,
-            unison: false,
         };
         DeepseekV41ModelCfg::from_json(Path::new(CONFIG), &spec).unwrap()
     }
@@ -391,7 +387,7 @@ mod tests {
         assert_eq!(target.logits_rows, 1 + 18);
         assert_eq!(draft.context_tokens, 218);
         // Four requests run the four-request draft graph.
-        assert_eq!((draft.requests, draft.rows), (4, 20));
+        assert_eq!(draft.rows, 20);
         assert_eq!(draft.attention.decode_kv_lens.len(), 20);
         // The plumbing sees the live requests, the padded verify rows and the
         // draft graph's shapes.
@@ -400,11 +396,11 @@ mod tests {
         assert_eq!(plumbing.padded_tokens, target.full.rows);
         assert_eq!((plumbing.draft_requests, plumbing.draft_rows), (4, 20));
         // Five requests pad to the six-request graph (no 5 at q = 6).
-        let (target, _, draft, _) =
+        let (target, _, draft, plumbing) =
             normalize_dspark_input(&graphs(), &step(&[(1000, 6); 5], &[]), 5, 131_072, None)
                 .unwrap();
         assert_eq!(target.full.rows, 36);
-        assert_eq!((draft.requests, draft.rows), (6, 30));
+        assert_eq!((plumbing.draft_requests, draft.rows), (6, 30));
         assert!(
             normalize_dspark_input(&graphs(), &step(&[(1000, 6)], &[]), 4, 131_072, None).is_err()
         );

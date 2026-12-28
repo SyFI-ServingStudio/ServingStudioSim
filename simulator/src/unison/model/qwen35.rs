@@ -388,7 +388,6 @@ mod tests {
 
     use super::*;
     use crate::contract::ArchGroupInput;
-    use crate::arch::qwen35_vllm_nvfp4_gdn_dense as original;
     use crate::unison::model::arch_comparison::{
         call_configs, call_inputs, call_ran, config_file, contexts, group, iteration, missing_profile_rows, ComparedDeployment, Evaluated,
     };
@@ -406,9 +405,7 @@ mod tests {
         let name = format!("公开部署，捕获 {} 种", cudagraph_capture_sizes.len());
         let model = Qwen35ModelCfg::from_json(&config_file("qwen3_8_27b_nvfp4.json")).unwrap();
         let parallel = Qwen35VllmParallel { max_model_len: MAX_MODEL_LEN, gpu_name: "NVIDIA B200".into(), cudagraph_capture_sizes };
-        let before = original::build("qwen35".into(), original::resolve_configs(&original::build_configs(&model, &parallel).unwrap()), bridge).unwrap();
-        let tree = before.cost_tree();
-        ComparedDeployment::new(&name, before, tree, build("qwen35".into(), &model, &parallel, bridge).unwrap())
+        ComparedDeployment::new(&name, build("qwen35".into(), &model, &parallel, bridge).unwrap())
     }
 
     fn capture_sizes() -> Vec<u32> {
@@ -499,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn kernels_and_layouts_match_original_arch() {
+    fn kernels_and_layouts_match_golden() {
         let mut golden = Golden::open("qwen35/kernels_and_layouts_match_original_arch");
         let bridge = PerfApiBridge::structure_only();
         compare(capture_sizes(), &bridge).assert_same_structure(&mut golden);
@@ -508,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_the_inputs_the_original_rejects() {
+    fn rejects_bad_inputs() {
         let mut golden = Golden::open("qwen35/rejects_the_inputs_the_original_rejects");
         compare(capture_sizes(), &PerfApiBridge::structure_only()).assert_same_rejections(&mut golden, MAX_MODEL_LEN);
         golden.finish();
@@ -516,7 +513,7 @@ mod tests {
 
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api"]
-    fn qwen35_metrics_match_original_arch() {
+    fn qwen35_metrics_match_golden() {
         let mut golden = Golden::open("qwen35/qwen35_metrics_match_original_arch");
         let bridge = PerfApiBridge::new().unwrap();
         compare(capture_sizes(), &bridge).assert_same_metrics(&mut golden, &batches());

@@ -14,7 +14,7 @@ disagrees with the code, the code wins — open an issue.
 ## What it exposes / what it requires
 
 **Exposed upward** (re-exported from `crate::timing`, see `mod.rs`) — higher
-layers (L2 ops, L3 worklets, the cost-tree compile) consume these:
+layers (the ops and the cost-tree compile) consume these:
 
 - **Kernel surface:** the `KernelConfig` trait and the `Probe` / `CacheProbe`
   traits (`eval(&Input) -> LeafMetrics`, the per-leaf cost query). Note

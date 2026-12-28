@@ -51,16 +51,6 @@ pub struct DeepInferSampling {
     pub top_logprobs: u32,
 }
 
-/// One rank's step shapes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DflashShape {
-    pub target_rows: u32,
-    pub requests: u32,
-    pub logits_rows: u32,
-    pub draft_requests: u32,
-    pub draft_rows: u32,
-}
-
 /// `DEEPINFER_SAMPLER_FORCE_TOPK` as DeepInfer's benchmark sets it
 /// (`sampler_force_topk 1024` in the capture's results.jsonl).
 pub(crate) const DEEPINFER_SAMPLER_FORCE_TOPK: u32 = 1024;
@@ -122,17 +112,12 @@ pub(crate) fn draft_rules(
 /// One rank's draft call.
 #[derive(Clone, Debug)]
 pub(crate) struct RankDraft {
-    /// Verified rows sampled on this rank (0 on an idle rank).
-    pub(crate) logits_rows: u32,
     /// Decode requests resampled on this rank.
     pub(crate) decode_requests: u32,
     /// Target rows this rank scheduled (the context-KV rows).
     pub(crate) context_tokens: u32,
-    /// Requests the draft graph runs (padded).
-    pub(crate) requests: u32,
     pub(crate) layer: LayerInput,
     pub(crate) plumbing: PlumbingShape,
-    pub(crate) dflash: DflashShape,
 }
 
 /// Split one DP speculative step (one group per rank) into the target's DP
@@ -244,17 +229,8 @@ pub(crate) fn normalize_dp_dspark_input(
                     draft_requests: requests,
                     draft_rows: rows,
                 };
-                let dflash = DflashShape {
-                    target_rows: target_rank.rows,
-                    requests: step.request_count(),
-                    logits_rows: logits,
-                    draft_requests: requests,
-                    draft_rows: rows,
-                };
                 RankDraft {
-                    dflash,
                     plumbing,
-                    logits_rows: logits,
                     decode_requests: step.decode.len() as u32,
                     context_tokens: if step.request_count() == 0 {
                         1
@@ -265,7 +241,6 @@ pub(crate) fn normalize_dp_dspark_input(
                             .map(|&(q, _)| q)
                             .sum()
                     },
-                    requests,
                     layer: LayerInput {
                         rows,
                         // `_prepare_dflash_inputs_kernel` marks each request's query
@@ -379,7 +354,6 @@ mod tests {
             num_layers: None,
             sim_num_layers: None,
             fp8: true,
-            unison: false,
         };
         DeepseekV41ModelCfg::from_json(Path::new(CONFIG), &spec).unwrap()
     }
@@ -456,12 +430,12 @@ mod tests {
         // The draft: every rank at the six-request graph, 30 rows.
         assert!(ranks
             .iter()
-            .all(|rank| rank.requests == 6 && rank.layer.rows == 30));
-        assert_eq!(draft.exchange.collective_tokens, vec![30; 4]);
+            .all(|rank| rank.plumbing.draft_requests == 6 && rank.layer.rows == 30));
+        assert!(draft.ranks.iter().all(|rank| rank.rows == 30));
         assert_eq!(
             ranks
                 .iter()
-                .map(|rank| rank.logits_rows)
+                .map(|rank| rank.plumbing.logits_rows)
                 .collect::<Vec<_>>(),
             vec![30, 6, 0, 12]
         );

@@ -7,20 +7,18 @@ use std::time::Instant;
 use super::model::{DeepseekV4Model, Deployment};
 use crate::arch_selector::config::ModelSpec;
 use crate::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::deepseek_v4_vllm as arch;
 use crate::unison::model::deepseek_v4::config::{DeepseekV4ModelCfg, DeepseekV4VllmParallel};
-use crate::arch::deepseek_v4_vllm::DeepseekV4VllmModel;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::PerfApiBridge;
 use crate::unison::batch::IterationBatch;
 use crate::unison::compile::CompiledProgram;
-use crate::unison::model::arch_comparison::{accepted, exact_totals, iterwise_answers, slot_keys, tree_from, Evaluated};
+use crate::unison::model::arch_comparison::{accepted, exact_totals, iterwise_answers, missing_profile_rows, slot_keys, tree_from, Evaluated};
 use crate::unison::model::golden::Golden;
 use crate::unison::trace::mixed_durations;
 
 fn model_cfg() -> DeepseekV4ModelCfg {
     let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/deepseek_v4_flash_0731.json");
-    let spec = ModelSpec { model_config: config.to_str().unwrap().into(), num_layers: None, sim_num_layers: None, fp8: true, unison: false };
+    let spec = ModelSpec { model_config: config.to_str().unwrap().into(), num_layers: None, sim_num_layers: None, fp8: true };
     DeepseekV4ModelCfg::from_json(&config, &spec).unwrap()
 }
 
@@ -35,11 +33,8 @@ fn cases() -> Vec<(&'static str, DeepseekV4VllmParallel)> {
     ]
 }
 
-fn build_both(parallel: &DeepseekV4VllmParallel, routing: &RoutingDistribution, bridge: &PerfApiBridge) -> (DeepseekV4VllmModel, DeepseekV4Model) {
-    let model = model_cfg();
-    let configs = arch::build_configs(&model, parallel, routing).unwrap();
-    let before = arch::build("v4".into(), arch::resolve_configs(&configs), bridge).unwrap();
-    (before, DeepseekV4Model::build("v4", Deployment::new(&model, parallel, routing).unwrap(), bridge).unwrap())
+fn build_model(parallel: &DeepseekV4VllmParallel, routing: &RoutingDistribution, bridge: &PerfApiBridge) -> DeepseekV4Model {
+    DeepseekV4Model::build("v4", Deployment::new(&model_cfg(), parallel, routing).unwrap(), bridge).unwrap()
 }
 
 fn group(prefill: &[(u32, u32)], decode: &[u32]) -> ArchGroupInput {
@@ -109,16 +104,13 @@ fn check_launches(context: &str, compiled: &CompiledProgram, batch: &IterationBa
 }
 
 #[test]
-fn v4_structure_matches_original_arch() {
+fn v4_structure_matches_golden() {
     let mut golden = Golden::open("deepseek_v4/v4_structure_matches_original_arch");
     let bridge = PerfApiBridge::structure_only();
     for (case, parallel) in cases() {
-        let (before, after) = build_both(&parallel, &RoutingDistribution::uniform(256), &bridge);
-        golden.original_kernels(case, &tree_from(before.cost_log_manifest()));
-        golden.check_kernels(case, &tree_from(after.cost_log_manifest()));
-        println!("{case}: slots {} → {}", before.cost_log_manifest().slots.len(), after.compiled.n_slots());
-        golden.original_answer(case, iterwise_answers(&before));
-        golden.check_answer(case, iterwise_answers(&after));
+        let model = build_model(&parallel, &RoutingDistribution::uniform(256), &bridge);
+        golden.check_kernels(case, &tree_from(model.cost_log_manifest()));
+        golden.check_answer(case, iterwise_answers(&model));
         let mut wrong_rows = input(vec![group(&[(0, 10)], &[]); 4]);
         wrong_rows.groups[0].batch_tokens = 11;
         let rejected = [
@@ -130,8 +122,7 @@ fn v4_structure_matches_original_arch() {
         ];
         let inputs: Vec<_> = batches().into_iter().map(|(_, batch)| batch).chain(rejected).collect();
         let context = format!("{case} check_input");
-        golden.original_answer(&context, accepted(&inputs, |input| before.check_input(input)));
-        golden.check_answer(&context, accepted(&inputs, |input| after.check_input(input)));
+        golden.check_answer(&context, accepted(&inputs, |input| model.check_input(input)));
     }
     golden.finish();
 }
@@ -151,21 +142,20 @@ fn v4_metrics_match() {
     let bridge = PerfApiBridge::new().unwrap();
     let mut golden = Golden::open("deepseek_v4/v4_metrics_match");
     for (case, parallel) in cases() {
-        let (before, after) = build_both(&parallel, &popularity(), &bridge);
-        let mut never: BTreeSet<_> = slot_keys(after.compiled.tree()).into_iter().collect();
+        let model = build_model(&parallel, &popularity(), &bridge);
+        let mut never: BTreeSet<_> = slot_keys(model.compiled.tree()).into_iter().collect();
         for (name, batch) in batches() {
             let context = format!("{case} {name}");
-            let (expected, actual) = (evaluate(&before, &batch), evaluate(&after, &batch));
-            golden.original(&context, &expected);
+            let actual = evaluate(&model, &batch);
             golden.check(&context, &actual);
             let priced = ["decode_64", "decode_65_above_graph", "prefill_2048", "mixed", "mixed_large"].contains(&name).then_some(&bridge);
-            check_launches(&context, &after.compiled, &after.valid_batch(&batch), &actual, priced);
+            check_launches(&context, &model.compiled, &model.valid_batch(&batch), &actual, priced);
             let exact = exact_totals(&actual.tree.root, &actual.slots)[0];
-            let scheduled = after.compiled.schedule_from_slots(&actual.slots).total_ms;
+            let scheduled = model.compiled.schedule_from_slots(&actual.slots).total_ms;
             assert!((scheduled - exact).abs() <= 1e-12 * exact, "{context}: 按 stream 排 {scheduled} vs cost tree {exact}");
             slot_keys(&actual.tree).iter().zip(&actual.slots).filter(|(_, metrics)| metrics.m.time_ms > 0.0).for_each(|(key, _)| { never.remove(key); });
         }
-        println!("{case}: slots {} → {}；批次没走到的 (kind, config) {}：{never:#?}", before.cost_log_manifest().slots.len(), after.compiled.n_slots(), never.len());
+        println!("{case}: slots {}；批次没走到的 (kind, config) {}：{never:#?}", model.compiled.n_slots(), never.len());
     }
     golden.finish();
 }
@@ -174,11 +164,7 @@ fn v4_metrics_match() {
 #[ignore = "同上"]
 fn v4_missing_profile_rows() {
     for (case, parallel) in cases() {
-        let bridge = PerfApiBridge::new().unwrap();
-        bridge.enable_dry_run();
-        drop(build_both(&parallel, &popularity(), &bridge));
-        let missing: BTreeSet<_> = bridge.take_dry_run_report().iter().filter(|entry| entry.missing > 0).map(|entry| format!("{} {}/{}", entry.kind, entry.missing, entry.total)).collect();
-        println!("{case}: 缺行（两边合计）{missing:?}");
+        println!("{case}: 缺行 {:?}", missing_profile_rows(|bridge| drop(build_model(&parallel, &popularity(), bridge))));
     }
 }
 
@@ -196,11 +182,10 @@ fn v4_eval_time() {
         samples[samples.len() / 2]
     }
     let bridge = PerfApiBridge::new().unwrap();
-    let (before, after) = build_both(&cases()[0].1, &popularity(), &bridge);
+    let model = build_model(&cases()[0].1, &popularity(), &bridge);
     for (name, batch) in batches().into_iter().filter(|(name, _)| ["decode_64", "prefill_2048", "mixed"].contains(name)) {
         let (mut slots, mut scratch) = (Vec::new(), Vec::new());
-        let before_us = median_us(|| { std::hint::black_box(before.eval_iter(&batch, &mut slots, &mut scratch)); });
-        let after_us = median_us(|| { std::hint::black_box(after.eval_iter(&batch, &mut slots, &mut scratch)); });
-        println!("{name}: slots {} → {}  median {before_us:.2} → {after_us:.2} us", before.cost_log_manifest().slots.len(), after.compiled.n_slots());
+        let eval_us = median_us(|| { std::hint::black_box(model.eval_iter(&batch, &mut slots, &mut scratch)); });
+        println!("{name}: slots {}  median {eval_us:.2} us", model.compiled.n_slots());
     }
 }

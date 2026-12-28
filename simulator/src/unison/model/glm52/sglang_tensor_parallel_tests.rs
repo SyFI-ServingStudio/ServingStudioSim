@@ -2,7 +2,6 @@
 
 use crate::contract::{ArchGroupInput, IterwiseUnifiedModel};
 use crate::unison::model::glm52::config::Glm52MtpMode;
-use crate::arch::glm52_sglang_nvfp4_tp_dsa_moe as original;
 use crate::unison::model::glm52::sglang_rules::Glm52SglangNvfp4TpDsaMoeParallel;
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
@@ -19,15 +18,12 @@ fn compared(tp_size: u16, max_model_len: u32, mtp_mode: Glm52MtpMode, routing: R
     let model = model_cfg();
     let demand = routing.demand(0..BODY_LAYERS, 1, 1);
     let parallel = Glm52SglangNvfp4TpDsaMoeParallel { tp_size, max_model_len, gpu_name: GPU.to_string() };
-    let configs = original::build_configs(&model, &parallel, &demand, false, mtp_mode).unwrap();
-    let before = original::build("glm".to_string(), original::resolve_configs(&configs), bridge).unwrap();
-    let after = sglang_tensor_parallel::build("glm".to_string(), &model, &parallel, &demand, mtp_mode, LayerFolding::AllIdentical, bridge).unwrap();
-    let tree = before.cost_tree();
-    ComparedDeployment::new(&format!("sglang tp{tp_size} max_model_len={max_model_len} mtp={mtp_mode:?}"), before, tree, after)
+    let program = sglang_tensor_parallel::build("glm".to_string(), &model, &parallel, &demand, mtp_mode, LayerFolding::AllIdentical, bridge).unwrap();
+    ComparedDeployment::new(&format!("sglang tp{tp_size} max_model_len={max_model_len} mtp={mtp_mode:?}"), program)
 }
 
 #[test]
-fn sglang_structure_matches_original() {
+fn sglang_structure_matches_golden() {
     let mut golden = Golden::open("glm52/sglang_structure_matches_original");
     for (tp_size, max_model_len) in [(2, 65_536), (4, 8_192), (4, 1_048_576), (8, 131_072)] {
         MTP_MODES.iter().for_each(|&mode| compared(tp_size, max_model_len, mode, Routing::Uniform, &PerfApiBridge::structure_only()).assert_same_structure(&mut golden));
@@ -37,7 +33,7 @@ fn sglang_structure_matches_original() {
 
 /// SGLang launches once per request: vLLM's logits budget does not apply.
 #[test]
-fn sglang_indexer_launches_match_original() {
+fn sglang_indexer_launches_match_golden() {
     let mut golden = Golden::open("glm52/sglang_indexer_launches_match_original");
     let deployment = compared(4, 1_048_576, Glm52MtpMode::Off, Routing::Uniform, &PerfApiBridge::structure_only());
     let batches: Vec<_> = indexer_split_prefills(1_048_576).into_iter().map(|(name, prefills)| (name, vec![group(&prefills, &[2_000])])).collect();
@@ -56,12 +52,12 @@ fn sglang_rejects_the_same_inputs() {
     deployment.assert_same_acceptance(&mut golden, &groups.map(|group| deployment.batch(&[group])));
     golden.finish();
     // An empty iteration is rejected, as in tensor_parallel.
-    assert!(deployment.after.check_input(&deployment.batch(&[group(&[], &[])])).is_err());
+    assert!(deployment.model.check_input(&deployment.batch(&[group(&[], &[])])).is_err());
 }
 
 #[test]
 #[ignore = "要 profile.db"]
-fn sglang_metrics_match_original() {
+fn sglang_metrics_match_golden() {
     let mut golden = Golden::open("glm52/sglang_metrics_match_original");
     let deployments = [4_u16, 8].into_iter().flat_map(|tp_size| [8_192_u32, 65_536, 131_072, 262_144, 524_288, 1_048_576].map(|max_model_len| (tp_size, max_model_len)));
     for (tp_size, max_model_len) in deployments {

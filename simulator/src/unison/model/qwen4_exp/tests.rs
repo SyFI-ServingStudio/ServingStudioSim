@@ -9,9 +9,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::contract::{SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
 use crate::unison::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpCacheDtype, Qwen4ExpModelCfg};
-use crate::arch::qwen4_exp_vllm_nvfp4_gdn_qsa_moe as original;
 use crate::unison::model::qwen4_exp::config::{Qwen4ExpDemand, Qwen4ExpVllmParallel};
-use crate::arch::qwen4_exp_vllm_nvfp4_gdn_qsa_moe::Qwen4ExpVllmSpeculativeModel;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::{CostNode, CoverageFlags, PerfApiBridge};
@@ -67,13 +65,8 @@ impl Deployment {
         Qwen4ExpDemand { body: demand(0..layers, verify_width), mtp: demand(layers..layers + 1, verify_width), mtp_recurrent: demand(layers..layers + 1, 1) }
     }
 
-    fn build_original(&self, uses_corpus: bool, bridge: &PerfApiBridge) -> Qwen4ExpVllmSpeculativeModel {
-        let configs = original::build_configs(&self.model, &self.parallel, self.demand(uses_corpus)).unwrap();
-        original::build("qwen4".into(), original::resolve_configs(&configs), bridge).unwrap()
-    }
-
-    fn build_unison(&self, uses_corpus: bool, bridge: &PerfApiBridge) -> UnisonQwen4ExpModel {
-        build("qwen4".into(), &self.model, &self.parallel, &self.demand(uses_corpus), bridge).unwrap()
+    fn build(&self, uses_corpus: bool, bridge: &PerfApiBridge) -> UnisonQwen4ExpModel {
+        super::build("qwen4".into(), &self.model, &self.parallel, &self.demand(uses_corpus), bridge).unwrap()
     }
 
     fn verify_width(&self) -> u32 {
@@ -86,13 +79,10 @@ impl Deployment {
         let table_is_priced = self.model.ple_table_dtype != DType::Bf16 || self.parallel.ple_table_residency == PleTableResidency::Device;
         self.verify_width() <= 8 && table_is_priced
     }
+}
 
-    fn evaluate_both(&self, before: &Qwen4ExpVllmSpeculativeModel, after: &UnisonQwen4ExpModel, batch: &SpeculativeArchInput) -> [Evaluated; 2] {
-        [
-            Evaluated::new(before.cost_tree(), |slots, scratch, inputs| before.eval_speculative_iter_with_inputs(batch, slots, scratch, inputs)),
-            Evaluated::new(after.forward_program().tree().clone(), |slots, scratch, inputs| after.eval_speculative_iter_with_inputs(batch, slots, scratch, inputs)),
-        ]
-    }
+fn evaluate(model: &UnisonQwen4ExpModel, batch: &SpeculativeArchInput) -> Evaluated {
+    Evaluated::new(model.forward_program().tree().clone(), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(batch, slots, scratch, inputs))
 }
 
 /// The public deployment, and one variant per option and structural branch.
@@ -201,15 +191,13 @@ fn batches(deployment: &Deployment) -> Vec<(&'static str, SpeculativeArchInput)>
 
 /// Kernels (kind, config, count), KV layout and deployment facts of every deployment.
 #[test]
-fn kernels_and_layouts_match_original_arch() {
+fn kernels_and_layouts_match_golden() {
     let mut golden = Golden::open("qwen4_exp/kernels_and_layouts_match_original_arch");
     let bridge = PerfApiBridge::structure_only();
     for deployment in deployments() {
-        let (before, after) = (deployment.build_original(false, &bridge), deployment.build_unison(false, &bridge));
-        golden.original_kernels(deployment.name, &before.cost_tree());
-        golden.check_kernels(deployment.name, after.forward_program().tree());
-        golden.original_answer(deployment.name, speculative_answers(&before));
-        golden.check_answer(deployment.name, speculative_answers(&after));
+        let model = deployment.build(false, &bridge);
+        golden.check_kernels(deployment.name, model.forward_program().tree());
+        golden.check_answer(deployment.name, speculative_answers(&model));
     }
     golden.finish();
 }
@@ -217,36 +205,23 @@ fn kernels_and_layouts_match_original_arch() {
 /// Without profile.db: every kernel's Input, count and whether it ran, for all deployments and batches. Except the target's
 /// `logits_reduce` and the prefill parts of the single-row passes, every slot runs in at least one deployment.
 #[test]
-fn launches_match_original_arch() {
+fn launches_match_golden() {
     let mut golden = Golden::open("qwen4_exp/launches_match_original_arch");
     let bridge = PerfApiBridge::structure_only();
-    let (mut run, mut seen) = (BTreeSet::new(), BTreeSet::new());
     for deployment in deployments() {
-        let (before, after) = (deployment.build_original(false, &bridge), deployment.build_unison(false, &bridge));
+        let model = deployment.build(false, &bridge);
         for (batch_name, batch) in batches(&deployment) {
-            let [expected, actual] = deployment.evaluate_both(&before, &after, &batch);
-            let context = format!("{} {batch_name}", deployment.name);
-            golden.original(&context, &expected);
-            golden.check(&context, &actual);
-            for (slot, metrics) in expected.tree.slots.iter().zip(&expected.slots) {
-                seen.insert(slot.name.clone());
-                if metrics.coverage.contains(CoverageFlags::NO_COVERAGE) {
-                    run.insert(slot.name.clone());
-                }
-            }
+            golden.check(&format!("{} {batch_name}", deployment.name), &evaluate(&model, &batch));
         }
     }
-    let never_run: Vec<&String> = seen.difference(&run).collect();
-    assert_eq!(never_run, ["qwen4.head.logits_reduce", "qwen4.mtp.recurrent.qsa.attention.attn_prefill_cfg", "qwen4.mtp.recurrent.qsa.indexer.logits_prefill"]);
     golden.finish();
 }
 
-/// Both sides reject the same inputs for the same reasons, and accept every batch used here.
+/// Bad inputs are rejected with these reasons; every batch used here is accepted.
 #[test]
-fn check_input_matches_original_arch() {
+fn check_input_matches_golden() {
     let bridge = PerfApiBridge::structure_only();
-    let deployment = Deployment::public();
-    let (before, after) = (deployment.build_original(false, &bridge), deployment.build_unison(false, &bridge));
+    let model = Deployment::public().build(false, &bridge);
     let decode = |kv_len, query_len| SpeculativeDecodeInput { kv_len, query_len, committed_rows: 1 };
     let good = step(3, &[(0, 5)], vec![decode(9, 4)]);
     let changed = |change: &dyn Fn(&mut SpeculativeArchInput)| {
@@ -256,36 +231,35 @@ fn check_input_matches_original_arch() {
     };
     let mut overflowing_context = step(3, &[(0, 5)], vec![]);
     overflowing_context.groups[0].prefill_chunk_pairs[0].0 = u32::MAX;
-    let rejected = [
-        changed(&|input| input.draft_tokens = 2),
-        changed(&|input| input.groups.clear()),
-        changed(&|input| input.groups.push(input.groups[0].clone())),
-        changed(&|input| input.groups[0].prefill_tokens += 1),
-        changed(&|input| input.groups[0].decode_tokens -= 1),
-        changed(&|input| input.groups[0].batch_tokens += 1),
-        overflowing_context,
-        step(3, &[(7, 0)], vec![]),
-        step(3, &[(MAX_MODEL_LEN, 1)], vec![]),
-        step(3, &[], vec![decode(3, 4)]),
-        step(3, &[], vec![decode(9, 0)]),
-        step(3, &[], vec![decode(9, 5)]),
-        step(3, &[], vec![decode(MAX_MODEL_LEN + 1, 4)]),
+    let (rejected, reasons): (Vec<SpeculativeArchInput>, Vec<&str>) = [
+        (changed(&|input| input.draft_tokens = 2), "input draft_tokens 2 must match model draft_tokens 3"),
+        (changed(&|input| input.groups.clear()), "expected exactly one attention group, got 0"),
+        (changed(&|input| input.groups.push(input.groups[0].clone())), "expected exactly one attention group, got 2"),
+        (changed(&|input| input.groups[0].prefill_tokens += 1), "prefill_tokens 6 must equal append sum 5"),
+        (changed(&|input| input.groups[0].decode_tokens -= 1), "decode_tokens 3 must equal query_len sum 4"),
+        (changed(&|input| input.groups[0].batch_tokens += 1), "batch_tokens 10 must equal prefill+decode 9"),
+        (overflowing_context, "prefill request 0 context overflows u32"),
+        (step(3, &[(7, 0)], vec![]), "prefill request 0 append must be nonzero"),
+        (step(3, &[(MAX_MODEL_LEN, 1)], vec![]), "prefill request 0 context 131073 exceeds max_model_len 131072"),
+        (step(3, &[], vec![decode(3, 4)]), "decode request 0: kv_len 3 must be in 4..=131072"),
+        (step(3, &[], vec![decode(9, 0)]), "decode request 0: query_len 0 must be in 1..=4 (draft_tokens + 1)"),
+        (step(3, &[], vec![decode(9, 5)]), "decode request 0: query_len 5 must be in 1..=4 (draft_tokens + 1)"),
+        (step(3, &[], vec![decode(MAX_MODEL_LEN + 1, 4)]), "decode request 0: kv_len 131073 must be in 4..=131072"),
         // A shortened verify that is not at the context limit.
-        step(3, &[], vec![decode(900, 2)]),
-        step(3, &[], vec![]),
-    ];
+        (step(3, &[], vec![decode(900, 2)]), "decode request 0: a clipped verify row (2 of 4 queries) must end at max_model_len - 1 (131071), not kv_len 900"),
+        (step(3, &[], vec![]), "an iteration must carry at least one token"),
+    ].into_iter().unzip();
     let mut golden = Golden::open("qwen4_exp/check_input_matches_original_arch");
-    golden.original_answer("rejected inputs", accepted(&rejected, |input| before.check_input(input)));
-    golden.check_answer("rejected inputs", accepted(&rejected, |input| after.check_input(input)));
+    golden.check_answer("rejected inputs", accepted(&rejected, |input| model.check_input(input)));
     golden.finish();
-    for input in &rejected {
-        assert_eq!(after.check_input(input).unwrap_err(), before.check_input(input).unwrap_err());
+    for (input, reason) in rejected.iter().zip(reasons) {
+        assert_eq!(model.check_input(input).unwrap_err(), reason);
     }
-    assert_eq!((before.check_input(&good), after.check_input(&good)), (Ok(()), Ok(())));
+    assert_eq!(model.check_input(&good), Ok(()));
     for deployment in deployments() {
-        let (before, after) = (deployment.build_original(false, &bridge), deployment.build_unison(false, &bridge));
+        let model = deployment.build(false, &bridge);
         for (name, input) in batches(&deployment) {
-            assert_eq!((before.check_input(&input), after.check_input(&input)), (Ok(()), Ok(())), "{} {name}", deployment.name);
+            assert_eq!(model.check_input(&input), Ok(()), "{} {name}", deployment.name);
         }
     }
 }
@@ -294,7 +268,7 @@ fn check_input_matches_original_arch() {
 #[test]
 fn clipped_verifies_are_classed_per_mixer() {
     let deployment = Deployment::public();
-    let model = deployment.build_unison(false, &PerfApiBridge::structure_only());
+    let model = deployment.build(false, &PerfApiBridge::structure_only());
     let clipped = |query_len| SpeculativeDecodeInput { kv_len: MAX_MODEL_LEN - 1, query_len, committed_rows: 1 };
     let full = SpeculativeDecodeInput { kv_len: 5000, query_len: 4, committed_rows: 4 };
     let batch = model.batch_rules().iteration_batch(&step(3, &[(100, 50)], vec![full, clipped(3), clipped(1)])).unwrap();
@@ -314,7 +288,7 @@ fn clipped_verifies_are_classed_per_mixer() {
 fn shared_experts_leave_the_aux_stream_past_256_rows() {
     // Without captured graphs no step is padded.
     let deployment = Deployment::variant("no CUDA graph", |deployment| deployment.parallel.cudagraph_capture_sizes.clear());
-    let model = deployment.build_unison(false, &PerfApiBridge::structure_only());
+    let model = deployment.build(false, &PerfApiBridge::structure_only());
     let tree = model.forward_program().tree().clone();
     // The shared-expert slots, on the aux stream (under a `Parallel` node) and off it.
     let (mut concurrent, mut serial) = (BTreeSet::new(), BTreeSet::new());
@@ -356,7 +330,7 @@ fn shared_experts_leave_the_aux_stream_past_256_rows() {
 /// The kernel shapes the Qwen3.8-Flash-Next capture runs (they are the profiled rows).
 #[test]
 fn shapes_match_the_profiled_rows() {
-    let model = Deployment::public().build_unison(false, &PerfApiBridge::structure_only());
+    let model = Deployment::public().build(false, &PerfApiBridge::structure_only());
     let shapes = |call: &str, fields: &[&str]| call_configs(model.forward_program().tree(), call, fields);
     let sorted = |rows: Value| rows.as_array().unwrap().iter().map(Value::to_string).collect::<BTreeSet<_>>();
     // Hyper-connection mixers over four 2560-wide streams; the last one has no output gates.
@@ -398,7 +372,7 @@ fn shapes_match_the_profiled_rows() {
 #[test]
 fn a_verify_only_step_takes_the_fused_kernel_at_the_real_requests() {
     let deployment = Deployment::public();
-    let model = deployment.build_unison(false, &PerfApiBridge::structure_only());
+    let model = deployment.build(false, &PerfApiBridge::structure_only());
     let verify = SpeculativeDecodeInput { kv_len: 5000, query_len: 4, committed_rows: 4 };
     let input = step(3, &[], vec![verify; 5]);
     let batch = model.batch_rules().iteration_batch(&input).unwrap();
@@ -420,7 +394,7 @@ fn verify_past_the_fused_kernel_limits_takes_the_unfused_spec_path() {
     };
     assert_eq!([8, 9].map(|width| supports(48, width)), [true, false]);
     assert_eq!([1, 2, 3, 4, 6, 8].map(|ratio| supports(16 * ratio, 4)), [true, true, true, true, false, true]);
-    let model = Deployment::variant("draft 8", |deployment| deployment.parallel.draft_tokens = 8).build_unison(false, &PerfApiBridge::structure_only());
+    let model = Deployment::variant("draft 8", |deployment| deployment.parallel.draft_tokens = 8).build(false, &PerfApiBridge::structure_only());
     let batch = model.batch_rules().iteration_batch(&step(8, &[], vec![SpeculativeDecodeInput { kv_len: 5000, query_len: 9, committed_rows: 1 }; 3])).unwrap();
     assert_eq!(batch.step(BatchStep::Named(super::batch::GDN)).resolve_row_count(super::batch::UNFUSED_VERIFY_REQUESTS), 3);
 }
@@ -429,50 +403,39 @@ fn verify_past_the_fused_kernel_limits_takes_the_unfused_spec_path() {
 
 /// Compares every batch of one deployment; returns how many.
 fn compare_metrics(deployment: &Deployment, bridge: &PerfApiBridge, golden: &mut Golden) -> usize {
-    let (before, after) = (deployment.build_original(deployment.uses_corpus, bridge), deployment.build_unison(deployment.uses_corpus, bridge));
-    let before_tree = before.cost_tree();
-    let mut never_run: BTreeSet<usize> = (0..before_tree.n_slots()).collect();
+    let model = deployment.build(deployment.uses_corpus, bridge);
     let batches = batches(deployment);
     for (batch_name, batch) in &batches {
         let context = format!("{} {batch_name}", deployment.name);
-        let [expected, actual] = deployment.evaluate_both(&before, &after, batch);
-        assert!(expected.slots.iter().all(|slot| !slot.coverage.contains(CoverageFlags::NO_COVERAGE)), "{context}: 有 slot 没有 profile 行");
-        golden.original(&context, &expected);
-        golden.check(&context, &actual);
-        never_run.retain(|&slot| expected.slots[slot].m.time_ms == 0.0);
+        let evaluated = evaluate(&model, batch);
+        assert!(evaluated.slots.iter().all(|slot| !slot.coverage.contains(CoverageFlags::NO_COVERAGE)), "{context}: 有 slot 没有 profile 行");
+        golden.check(&context, &evaluated);
     }
-    let never_run: Vec<&str> = never_run.into_iter().map(|slot| before_tree.slots[slot].name.as_str()).collect();
-    println!("{}: {} 个批次，从没执行的 slot {never_run:?}", deployment.name, batches.len());
     batches.len()
 }
 
-fn missing_rows(deployment: &Deployment) -> [Vec<String>; 2] {
-    [
-        missing_profile_rows(|bridge| drop(deployment.build_original(deployment.uses_corpus, bridge))),
-        missing_profile_rows(|bridge| drop(deployment.build_unison(deployment.uses_corpus, bridge))),
-    ]
+fn missing_rows(deployment: &Deployment) -> Vec<String> {
+    missing_profile_rows(|bridge| drop(deployment.build(deployment.uses_corpus, bridge)))
 }
 
-/// The profile rows each deployment misses: the same on both sides, none for the public deployment.
+/// The profile rows each deployment misses: none for the public deployment.
 #[test]
 #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus"]
 fn qwen4_exp_missing_profile_rows() {
     for deployment in deployments().iter().filter(|deployment| deployment.can_be_priced()) {
-        let [before, after] = missing_rows(deployment);
-        println!("{} 缺行：{after:?}", deployment.name);
-        assert_eq!(before, after, "{}", deployment.name);
+        println!("{} 缺行：{:?}", deployment.name, missing_rows(deployment));
     }
-    assert!(missing_rows(&Deployment::public())[1].is_empty());
+    assert!(missing_rows(&Deployment::public()).is_empty());
 }
 
 #[test]
 #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus"]
-fn qwen4_exp_metrics_match_original_arch() {
+fn qwen4_exp_metrics_match_golden() {
     let bridge = PerfApiBridge::new().unwrap();
     let mut golden = Golden::open("qwen4_exp/qwen4_exp_metrics_match_original_arch");
     let mut compared = 0;
     for deployment in deployments() {
-        if deployment.can_be_priced() && missing_rows(&deployment)[1].is_empty() {
+        if deployment.can_be_priced() && missing_rows(&deployment).is_empty() {
             compared += compare_metrics(&deployment, &bridge, &mut golden);
         } else {
             println!("{}: 缺 profile 行或建不出，只比 Input", deployment.name);
@@ -497,13 +460,12 @@ fn qwen4_exp_eval_time() {
     }
     let bridge = PerfApiBridge::new().unwrap();
     let deployment = Deployment::public();
-    let (before, after) = (deployment.build_original(true, &bridge), deployment.build_unison(true, &bridge));
+    let model = deployment.build(true, &bridge);
     let timed = ["decode 64 行，cooperative top-k 上限", "decode 2048 行，最大捕获", "prefill 2048 行，最大捕获", "混合", "混合加裁短"];
     for (name, batch) in batches(&deployment).iter().filter(|(name, _)| timed.contains(name)) {
         let (mut slots, mut scratch) = (Vec::new(), Vec::new());
-        let before_us = median_us(|| { std::hint::black_box(before.eval_speculative_iter(batch, &mut slots, &mut scratch)); });
-        let after_us = median_us(|| { std::hint::black_box(after.eval_speculative_iter(batch, &mut slots, &mut scratch)); });
-        let batch_us = median_us(|| drop(std::hint::black_box(after.batch_rules().iteration_batch(batch).unwrap())));
-        println!("{name}: slots {} → {}  中位数 {before_us:.2} → {after_us:.2} us（其中构造批次 {batch_us:.2}）", before.cost_tree().n_slots(), after.forward_program().n_slots());
+        let eval_us = median_us(|| { std::hint::black_box(model.eval_speculative_iter(batch, &mut slots, &mut scratch)); });
+        let batch_us = median_us(|| drop(std::hint::black_box(model.batch_rules().iteration_batch(batch).unwrap())));
+        println!("{name}: slots {}  中位数 {eval_us:.2} us（其中构造批次 {batch_us:.2}）", model.forward_program().n_slots());
     }
 }

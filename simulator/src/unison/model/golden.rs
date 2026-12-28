@@ -1,17 +1,15 @@
-//! Golden files: the numbers the hand-written archs gave, frozen so that the DSL programs can be tested against them.
+//! Golden files: frozen numbers the programs are tested against.
 //!
-//! A test opens one file (`tests/golden/arch/<name>.json.zst`), gives it what each side computed, and finishes it:
+//! A test opens one file (`tests/golden/arch/<name>.json.zst`), gives it what a program computed, and finishes it:
 //!
 //! ```ignore
 //! let mut golden = Golden::open("glm52/tensor_parallel_metrics");
-//! golden.original(&context, &hand_written);   // goes away with the hand-written arch
-//! golden.check(&context, &dsl);
+//! golden.check(&context, &evaluated);
 //! golden.finish();
 //! ```
 //!
-//! [`Golden::original`] holds the hand-written arch to the file and [`Golden::check`] the DSL program, so all three agree. A missing
-//! file, a context the file does not have and a context the test no longer reaches are errors. How to record, and how to read what a
-//! recording changed: `tests/golden/arch/README.md`.
+//! A missing file, a context the file does not have and a context the test no longer reaches are errors. How to record, and how to
+//! read what a recording changed: `tests/golden/arch/README.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -35,7 +33,7 @@ const TOTAL_TOLERANCE: f64 = 1e-13;
 const TOTAL_ROUNDING: f64 = 16.0;
 /// A sum of a few f32 times in another order.
 const F32_SUM_TOLERANCE: f64 = 1e-6;
-/// A kind whose layers the hand-written arch merged into one slot differs by the f32 average it took over them.
+/// A kind stored as a sum was averaged in f32 over its layers when the file was recorded.
 const MERGED_TOLERANCE: f64 = 8.0 * f32::EPSILON as f64;
 
 // ───────────────────────── the file ─────────────────────────
@@ -409,20 +407,20 @@ impl Golden {
         Golden { name: name.to_string(), rules: Rules::default(), stored, recorder: recording.then(Recorder::default), seen: BTreeSet::new(), failures: Vec::new(), most_rounding: 0.0, finished: false }
     }
 
-    /// Leaves out the slots that did not run, for an arch whose placeholder Input there the DSL program does not reproduce.
+    /// Leaves out the slots that did not run: the file has placeholder Inputs there.
     pub fn ignoring_idle_slots(mut self) -> Self {
         self.rules.ignored_idle = IgnoredIdle::All;
         self
     }
 
-    /// Of the slots of these kinds that did not run, leaves out those the hand-written arch gives an Input of zero rows: the DSL
-    /// program gives the rows the branch would have had.
+    /// Of the slots of these kinds that did not run, leaves out those with an Input of zero rows in the file: the program gives the
+    /// rows the branch would have had.
     pub fn ignoring_zero_row_inputs_of(mut self, kinds: &'static [&'static str]) -> Self {
         self.rules.ignored_idle = IgnoredIdle::ZeroRows(kinds);
         self
     }
 
-    /// Compares these kinds by their sum: the hand-written arch merges several layers into one averaged slot, the DSL program does not.
+    /// Compares these kinds by their sum: the file merges several layers into one averaged slot, the program does not.
     pub fn summing(mut self, merged_kinds: &'static [&'static str]) -> Self {
         self.rules.merged_kinds = merged_kinds;
         self
@@ -433,70 +431,63 @@ impl Golden {
         self.recorder.as_ref().map(|recorder| &recorder.document).or(self.stored.as_ref()).unwrap()
     }
 
-    fn report(&mut self, side: &str, context: &str, lines: Vec<String>) {
+    /// Leaves out the contexts of a deployment the simulator no longer builds. A recording drops them.
+    pub fn retired(&mut self, deployment: &str) {
+        let stored = self.stored.iter().flat_map(Document::contexts);
+        self.seen.extend(stored.filter(|context| context.contains(&format!(" of {deployment}"))));
+    }
+
+    fn report(&mut self, context: &str, lines: Vec<String>) {
         if !lines.is_empty() {
-            self.failures.push((format!("{side}: {context}"), lines));
+            self.failures.push((context.to_string(), lines));
         }
     }
 
-    /// Holds one value to the reference. A recording takes the first value given for a context: the hand-written arch's while there
-    /// is one, the DSL program's after.
-    fn hold<T>(&mut self, side: &str, section: &str, context: &str, value: T, stored: impl Fn(&Document) -> Option<T>, record: impl FnOnce(&mut Recorder, &T), differences: impl Fn(&T, &T) -> Vec<String>) {
+    /// Holds one value to the reference. A recording takes the first value given for a context.
+    fn hold<T>(&mut self, section: &str, context: &str, value: T, stored: impl Fn(&Document) -> Option<T>, record: impl FnOnce(&mut Recorder, &T), differences: impl Fn(&T, &T) -> Vec<String>) {
         self.seen.insert(named(section, context));
         match stored(self.reference()) {
-            Some(expected) => self.report(side, context, differences(&expected, &value)),
+            Some(expected) => self.report(context, differences(&expected, &value)),
             None => match &mut self.recorder {
                 Some(recorder) => record(recorder, &value),
-                None => self.report(side, context, vec!["the golden file does not have this context".to_string()]),
+                None => self.report(context, vec!["the golden file does not have this context".to_string()]),
             },
         }
     }
 
-    fn hold_evaluation(&mut self, side: &str, context: &str, evaluated: &Evaluated) {
+    fn hold_evaluation(&mut self, context: &str, evaluated: &Evaluated) {
         let value = evaluation(evaluated, self.rules);
         let rules = self.rules;
-        self.check_f32_total(side, context, &value, evaluated);
-        self.hold(side, EVALUATION, context, value, |document| document.evaluation(context), |recorder, value| recorder.evaluation(context, value), |expected, actual| evaluation_differences(rules, expected, actual));
+        self.check_f32_total(context, &value, evaluated);
+        self.hold(EVALUATION, context, value, |document| document.evaluation(context), |recorder, value| recorder.evaluation(context, value), |expected, actual| evaluation_differences(rules, expected, actual));
     }
 
     /// The f32 total the model returns is the f64 one up to rounding, so the totals of two models are within twice this.
-    fn check_f32_total(&mut self, side: &str, context: &str, value: &Evaluation, evaluated: &Evaluated) {
+    fn check_f32_total(&mut self, context: &str, value: &Evaluation, evaluated: &Evaluated) {
         let returned = [evaluated.total.m.time_ms, evaluated.total.m.flops, evaluated.total.m.bytes].map(f64::from);
         let steps = |index: usize| relative(value.total[index], returned[index]) / f64::from(f32::EPSILON);
         self.most_rounding = (0..3).map(steps).fold(self.most_rounding, f64::max);
         let lines = (0..3).filter(|&index| steps(index) > TOTAL_ROUNDING)
             .map(|index| format!("the returned total [time_ms, flops, bytes][{index}] is {}, its slots add up to {}", returned[index], value.total[index])).collect();
-        self.report(side, context, lines);
+        self.report(context, lines);
     }
 
-    /// What the hand-written arch ran.
-    pub fn original(&mut self, context: &str, evaluated: &Evaluated) {
-        self.hold_evaluation(ORIGINAL, context, evaluated);
-    }
-
-    /// What the DSL program ran.
+    /// What the program ran.
     pub fn check(&mut self, context: &str, evaluated: &Evaluated) {
-        self.hold_evaluation(DSL, context, evaluated);
+        self.hold_evaluation(context, evaluated);
     }
 
-    /// Every kernel the hand-written arch builds, whether or not a batch runs it.
-    pub fn original_kernels(&mut self, context: &str, tree: &CostTree) {
-        let counts = built_kernels(tree);
-        self.hold(ORIGINAL, BUILT, context, counts, |document| document.built(context), |recorder, value| recorder.built(context, value), built_differences);
-    }
-
-    /// Every kernel the DSL program builds: the same ones, as often.
+    /// Every kernel the program builds, whether or not a batch runs it.
     pub fn check_kernels(&mut self, context: &str, tree: &CostTree) {
         let counts = built_kernels(tree);
-        self.hold(DSL, BUILT, context, counts, |document| document.built(context), |recorder, value| recorder.built(context, value), built_differences);
+        self.hold(BUILT, context, counts, |document| document.built(context), |recorder, value| recorder.built(context, value), built_differences);
     }
 
-    /// For a hand-written arch that also builds slots it never runs: the DSL program builds no other kernel. Kinds compared by their sum are
-    /// left out.
+    /// For a file that also lists kernels no batch runs: the program builds no other. Kinds compared by their sum are left out.
     pub fn check_no_other_kernels(&mut self, context: &str, tree: &CostTree) {
         let counts = built_kernels(tree);
         let merged_kinds = self.rules.merged_kinds;
-        self.hold(DSL, BUILT, context, counts, |document| document.built(context), |recorder, value| recorder.built(context, value), |expected, actual| {
+        self.hold(BUILT, context, counts, |document| document.built(context), |recorder, value| recorder.built(context, value), |expected, actual| {
             actual.iter().filter(|(kernel, _)| !merged_kinds.contains(&split_kernel(kernel).0)).filter_map(|(kernel, count)| match expected.get(kernel) {
                 None => Some(format!("extra ×{count}  {}", clip(kernel))),
                 Some(_) => None,
@@ -504,32 +495,24 @@ impl Golden {
         });
     }
 
-    /// Anything else the hand-written arch answers.
-    pub fn original_answer(&mut self, context: &str, answer: impl Serialize) {
-        self.hold_answer(ORIGINAL, context, answer);
-    }
-
+    /// Any other answer of the contract.
     pub fn check_answer(&mut self, context: &str, answer: impl Serialize) {
-        self.hold_answer(DSL, context, answer);
+        self.hold_answer(context, answer);
     }
 
-    fn hold_answer(&mut self, side: &str, context: &str, answer: impl Serialize) {
-        self.hold(side, ANSWER, context, exact_floats(serde_json::to_value(answer).unwrap()), |document| document.answers.get(context).cloned(),
+    fn hold_answer(&mut self, context: &str, answer: impl Serialize) {
+        self.hold(ANSWER, context, exact_floats(serde_json::to_value(answer).unwrap()), |document| document.answers.get(context).cloned(),
             |recorder, value| { recorder.document.answers.insert(context.to_string(), value.clone()); }, answer_differences);
     }
 
     /// Times a model adds up in f32, in its own order.
-    pub fn original_times(&mut self, context: &str, times_ms: &[f64]) {
-        self.hold_times(ORIGINAL, context, times_ms);
-    }
-
     pub fn check_times(&mut self, context: &str, times_ms: &[f64]) {
-        self.hold_times(DSL, context, times_ms);
+        self.hold_times(context, times_ms);
     }
 
-    fn hold_times(&mut self, side: &str, context: &str, times_ms: &[f64]) {
+    fn hold_times(&mut self, context: &str, times_ms: &[f64]) {
         let close = |expected: &Value, actual: &Value| relative(expected.as_f64().unwrap(), actual.as_f64().unwrap()) <= F32_SUM_TOLERANCE;
-        self.hold(side, ANSWER, context, Value::from(times_ms), |document| document.answers.get(context).cloned(),
+        self.hold(ANSWER, context, Value::from(times_ms), |document| document.answers.get(context).cloned(),
             |recorder, value| { recorder.document.answers.insert(context.to_string(), value.clone()); }, |expected, actual| {
                 let same = matches!((expected, actual), (Value::Array(expected), Value::Array(actual)) if expected.len() == actual.len() && expected.iter().zip(actual).all(|(expected, actual)| close(expected, actual)));
                 if same { Vec::new() } else { answer_differences(expected, actual) }
@@ -561,9 +544,6 @@ impl Golden {
         }
     }
 }
-
-const ORIGINAL: &str = "hand-written arch";
-const DSL: &str = "DSL program";
 
 const EVALUATION: &str = "evaluation";
 const BUILT: &str = "kernels";

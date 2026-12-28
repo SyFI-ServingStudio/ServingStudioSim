@@ -23,7 +23,6 @@ use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context};
 
-use crate::arch::build as arch_build;
 use crate::arch_selector::config::IterArchSel;
 use crate::common::{Fabric, SharedRequests};
 use crate::contract::{IterwiseUnifiedModel, SpeculativeUnifiedModel};
@@ -37,7 +36,7 @@ use crate::orchestrator::{
 use crate::timing::kernels::{P2pInterKernel, P2pInterKernelConfig};
 use crate::timing::PerfApiBridge;
 use crate::unison::deployment as unison;
-use crate::worker::config::{PdDecodeSelect, PdEarlyHandoff, WritebackTarget};
+use crate::worker::config::{PdEarlyHandoff, WritebackTarget};
 use crate::worker::kv::{check_handoff_layouts, DRAM_TIER};
 use crate::worker::workers::iter::build_pd_speculative_decode_worker;
 use crate::worker::{
@@ -47,8 +46,7 @@ use crate::worker::{
     PdSpeculativeDecodeWorker, PrefixCacheMode, PrefixCachePolicy, WorkerConfig,
 };
 
-use super::pp::{BuiltPipeline, PipelineVisitor};
-use super::unified::SpeculativeVisitor;
+use super::pp::BuiltPipeline;
 use super::Deployment;
 
 pub struct PdDeployment;
@@ -117,72 +115,16 @@ impl Deployment for PdDeployment {
         // and handed to the flow's shared `GpuCluster`.
         let cost = build_transfer_cost(&dg.gpu, bridge)?;
 
-        // Each side builds under its own pool's backend overrides.
-        let prefill_scope =
-            || bridge.with_backend_overrides("prefill", cfg.backends.get("prefill"));
-        let decode_scope = || bridge.with_backend_overrides("decode", cfg.backends.get("decode"));
-        macro_rules! assemble {
-            ($build_prefill:path, $build_decode:path) => {{
-                let prefill_model = {
-                    let _scope = prefill_scope();
-                    Arc::new($build_prefill(&pg.arch, &pg.gpu, MODEL_NAME, bridge)?)
-                };
-                let decode_model = {
-                    let _scope = decode_scope();
-                    Arc::new($build_decode(&dg.arch, &dg.gpu, MODEL_NAME, bridge)?)
-                };
-                Ok(assemble_pd_flow(
-                    prefill_model,
-                    decode_model,
-                    build_pd_decode_worker as WorkerBuildFn<_, PdDecodeWorker<_>>,
-                    store,
-                    prefill_wc,
-                    decode_wc,
-                    log_dir,
-                    pg.gpu.clone(),
-                    dg.gpu.clone(),
-                    prefill_cfg,
-                    decode_cfg,
-                    cost,
-                ))
-            }};
-        }
-        let unison = pg.arch.model().unison;
-        ensure!(
-            unison == dg.arch.model().unison,
-            "pd: set `unison` alike on the prefill and decode archs (prefill={unison})"
-        );
-
-        // Only the pairs actually exercised are wired (add a new arm when a new
-        // pairing is needed). Each arm builds both pools' concrete models (own
-        // dims/TP) then assembles the flow.
+        // Cross-arch PD: a TP prefill hands off to a DP-attention decode. Same
+        // llama3 weights, only the parallel layout differs (the KV is logically
+        // one tensor, re-sharded across the handoff), so it is a valid pair.
         match (&pg.arch, &dg.arch) {
             (IterArchSel::Llama3DenseTp { .. }, IterArchSel::Llama3DenseTp { .. })
             | (IterArchSel::Llama3DenseTp { .. }, IterArchSel::Llama3DpAttnTpFfn { .. })
             | (
                 IterArchSel::ErgoVllmMxfp4TpAttnEpMoe { .. },
                 IterArchSel::ErgoVllmMxfp4TpAttnEpMoe { .. },
-            ) if unison => {
-                assemble!(unison_iterwise, unison_iterwise)
-            }
-            (IterArchSel::Llama3DenseTp { .. }, IterArchSel::Llama3DenseTp { .. }) => {
-                assemble!(arch_build::dense_tp, arch_build::dense_tp)
-            }
-            // Cross-arch PD: TP prefill hands off to a DP-attention decode. Same
-            // llama3 weights, only the parallel layout differs (the KV is logically
-            // one tensor, re-sharded across the handoff), so it is a valid pair.
-            (IterArchSel::Llama3DenseTp { .. }, IterArchSel::Llama3DpAttnTpFfn { .. }) => {
-                assemble!(arch_build::dense_tp, arch_build::dp_attn_tp_ffn)
-            }
-            (
-                IterArchSel::ErgoVllmMxfp4TpAttnEpMoe { .. },
-                IterArchSel::ErgoVllmMxfp4TpAttnEpMoe { .. },
-            ) => {
-                assemble!(
-                    arch_build::ergo_vllm_mxfp4_tp_attn_ep_moe,
-                    arch_build::ergo_vllm_mxfp4_tp_attn_ep_moe
-                )
-            }
+            ) => {}
             (p, d) => bail!(
                 "pd: unsupported prefill/decode arch pairing \
                  (got prefill={p:?}, decode={d:?}); wired pairs: \
@@ -190,18 +132,29 @@ impl Deployment for PdDeployment {
                  ergo_vllm_mxfp4_tp_attn_ep_moe→ergo_vllm_mxfp4_tp_attn_ep_moe"
             ),
         }
+        // Each side builds under its own pool's backend overrides. No wired
+        // pair sizes its kernels by the scheduler's chunk.
+        let build = |pool: &str, group: &GroupSpec<IterArchSel, IterWorkerSel>| {
+            let _scope = bridge.with_backend_overrides(pool, cfg.backends.get(pool));
+            unison::iterwise(&group.arch, None, &group.gpu, MODEL_NAME, bridge).map(Arc::new)
+        };
+        let prefill_model = build("prefill", pg)?;
+        let decode_model = build("decode", dg)?;
+        Ok(assemble_pd_flow(
+            prefill_model,
+            decode_model,
+            build_pd_decode_worker as WorkerBuildFn<_, PdDecodeWorker<_>>,
+            store,
+            prefill_wc,
+            decode_wc,
+            log_dir,
+            pg.gpu.clone(),
+            dg.gpu.clone(),
+            prefill_cfg,
+            decode_cfg,
+            cost,
+        ))
     }
-}
-
-/// [`unison::iterwise`] in the shape of an `arch::build` builder. No wired pair
-/// sizes its kernels by the scheduler's chunk.
-fn unison_iterwise(
-    sel: &IterArchSel,
-    gpu: &str,
-    name: &str,
-    bridge: &PerfApiBridge,
-) -> anyhow::Result<Arc<dyn IterwiseUnifiedModel>> {
-    unison::iterwise(sel, None, gpu, name, bridge)
 }
 
 // ── pipeline prefill ───────────────────────────────────────────────────────────
@@ -214,7 +167,7 @@ const DECODE_POOL_TAG: &str = "decode";
 /// `pipeline_chunked_prefill` stages and whose decode pool runs the
 /// speculative worker. Any pairing of an arch with a pipeline-parallel stage
 /// model (the ones a `pp` deployment builds, [`super::pp::build_pipeline`])
-/// and a speculative arch ([`super::unified::build_speculative_model`]) is
+/// and a speculative arch ([`unison::speculative`]) is
 /// accepted when both share a `model_config` and the decode's
 /// `handoff_receiver_layout` takes the stages' cache (same per-token bytes,
 /// every sent state kept).
@@ -343,111 +296,6 @@ fn build_pipeline_prefill(
         "pd: decode worker draft_tokens={draft_tokens} must match the arch's \
          draft_tokens={decode_draft_tokens}"
     );
-    let side = PipelinePdSide {
-        cfg,
-        pg,
-        dg,
-        bridge,
-        store,
-        prefill_wc,
-        decode_wc,
-        early,
-    };
-    // The stages' host-tier bytes follow the prefill config's tier options.
-    let stage_config = side.prefill_wc.clone();
-    super::pp::build_pipeline(
-        &pg.arch,
-        &pg.gpu,
-        MODEL_NAME,
-        bridge,
-        &stage_config,
-        || bridge.with_backend_overrides(PREFILL_POOL_TAG, cfg.backends.get(PREFILL_POOL_TAG)),
-        WithDecodeModel { side },
-    )
-}
-
-/// What [`build_pipeline_prefill`] resolved before building the models: the
-/// deployment, both groups and both pools' worker configs.
-struct PipelinePdSide<'a> {
-    cfg: &'a PdConfig,
-    pg: &'a GroupSpec<IterArchSel, IterWorkerSel>,
-    dg: &'a GroupSpec<IterArchSel, IterWorkerSel>,
-    bridge: &'a PerfApiBridge,
-    store: SharedRequests,
-    prefill_wc: WorkerConfig,
-    decode_wc: WorkerConfig,
-    /// `pd_early_handoff` and `pd_decode_select`, if on.
-    early: Option<(PdEarlyHandoff, PdDecodeSelect)>,
-}
-
-/// With the prefill pipeline built, build the decode pool's speculative model.
-struct WithDecodeModel<'a> {
-    side: PipelinePdSide<'a>,
-}
-
-impl PipelineVisitor for WithDecodeModel<'_> {
-    type Out = Box<dyn Flow>;
-
-    fn visit<S: IterwiseUnifiedModel + 'static>(
-        self,
-        pipeline: BuiltPipeline<S>,
-    ) -> anyhow::Result<Box<dyn Flow>> {
-        let PipelinePdSide {
-            cfg, dg, bridge, ..
-        } = self.side;
-        super::unified::build_speculative_model(
-            &dg.arch,
-            &dg.gpu,
-            MODEL_NAME,
-            bridge,
-            || bridge.with_backend_overrides(DECODE_POOL_TAG, cfg.backends.get(DECODE_POOL_TAG)),
-            FinishPipelinePrefill {
-                side: self.side,
-                pipeline,
-            },
-        )
-    }
-}
-
-/// Both models built: wire the pd flow.
-struct FinishPipelinePrefill<'a, S> {
-    side: PipelinePdSide<'a>,
-    pipeline: BuiltPipeline<S>,
-}
-
-impl<S: IterwiseUnifiedModel + 'static> SpeculativeVisitor for FinishPipelinePrefill<'_, S> {
-    type Out = Box<dyn Flow>;
-
-    fn visit<D: SpeculativeUnifiedModel + 'static>(
-        self,
-        decode_model: Arc<D>,
-    ) -> anyhow::Result<Box<dyn Flow>> {
-        finish_pipeline_prefill(self.side, self.pipeline, decode_model)
-    }
-}
-
-/// Check the hand-off layouts, then wire the prefill pipelines, the decode
-/// pool and the network into a [`PpPdFlow`]. Shared by every pipeline
-/// prefill / speculative decode arch pair.
-fn finish_pipeline_prefill<S, D>(
-    side: PipelinePdSide<'_>,
-    pipeline: BuiltPipeline<S>,
-    decode_model: Arc<D>,
-) -> anyhow::Result<Box<dyn Flow>>
-where
-    S: IterwiseUnifiedModel + 'static,
-    D: SpeculativeUnifiedModel + 'static,
-{
-    let PipelinePdSide {
-        cfg,
-        pg,
-        dg,
-        bridge,
-        store,
-        prefill_wc,
-        decode_wc,
-        early,
-    } = side;
     let BuiltPipeline {
         stages,
         layout,
@@ -456,7 +304,17 @@ where
         kv_shares,
         back_probe,
         max_hop_bytes,
-    } = pipeline;
+    } = {
+        let _scope =
+            bridge.with_backend_overrides(PREFILL_POOL_TAG, cfg.backends.get(PREFILL_POOL_TAG));
+        // The stages' host-tier bytes follow the prefill config's tier options.
+        super::pp::build_pipeline(&pg.arch, &pg.gpu, MODEL_NAME, bridge, &prefill_wc)?
+    };
+    let decode_model = {
+        let _scope =
+            bridge.with_backend_overrides(DECODE_POOL_TAG, cfg.backends.get(DECODE_POOL_TAG));
+        Arc::new(unison::speculative(&dg.arch, &dg.gpu, MODEL_NAME, bridge)?)
+    };
     // What crosses the wire is the stages' own cache; the decode must keep the
     // same per-token bytes and every state sent.
     let receiver = decode_model.handoff_receiver_layout();

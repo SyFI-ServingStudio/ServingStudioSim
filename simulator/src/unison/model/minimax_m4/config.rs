@@ -152,40 +152,8 @@ impl MinimaxM4ModelCfg {
         self.num_hidden_layers - self.first_k_dense_replace
     }
 
-    fn attn_params_per_layer(&self) -> u64 {
-        let h = u64::from(self.hidden_size);
-        let q = u64::from(self.num_attention_heads) * u64::from(self.head_dim);
-        let kv = u64::from(self.head_dim);
-        let o = u64::from(self.num_attention_heads) * u64::from(self.v_head_dim);
-        let index = (u64::from(self.index_n_heads) + 1) * u64::from(self.index_head_dim);
-        (q + kv + o + index) * h
-    }
-
     pub(crate) fn expert_params(&self) -> u64 {
         3 * u64::from(self.moe_intermediate_size) * u64::from(self.hidden_size)
-    }
-
-    /// Total parameters (embedding and LM head included).
-    pub fn total_params(&self) -> u64 {
-        let h = u64::from(self.hidden_size);
-        let layers = u64::from(self.num_hidden_layers);
-        let dense = u64::from(self.num_dense_layers()) * 3 * u64::from(self.intermediate_size) * h;
-        let moe = u64::from(self.num_moe_layers())
-            * (u64::from(self.n_routed_experts + self.n_shared_experts) * self.expert_params()
-                + u64::from(self.n_routed_experts) * h);
-        let embed_head = 2 * u64::from(self.vocab_size) * h;
-        layers * self.attn_params_per_layer() + dense + moe + embed_head
-    }
-
-    /// Parameters a token activates, embedding and LM head excluded.
-    pub fn active_params(&self) -> u64 {
-        let h = u64::from(self.hidden_size);
-        let layers = u64::from(self.num_hidden_layers);
-        let dense = u64::from(self.num_dense_layers()) * 3 * u64::from(self.intermediate_size) * h;
-        let moe = u64::from(self.num_moe_layers())
-            * (u64::from(self.num_experts_per_tok + self.n_shared_experts) * self.expert_params()
-                + u64::from(self.n_routed_experts) * h);
-        layers * self.attn_params_per_layer() + dense + moe
     }
 
     /// Resident target weight bytes per GPU under attention/dense TP `tp` and
@@ -222,6 +190,41 @@ impl MinimaxM4ModelCfg {
                 )
                 + u64::from(self.n_routed_experts) * h * 2);
         embed_head + attn + dense + moe
+    }
+}
+
+#[cfg(test)]
+impl MinimaxM4ModelCfg {
+    fn attn_params_per_layer(&self) -> u64 {
+        let h = u64::from(self.hidden_size);
+        let q = u64::from(self.num_attention_heads) * u64::from(self.head_dim);
+        let kv = u64::from(self.head_dim);
+        let o = u64::from(self.num_attention_heads) * u64::from(self.v_head_dim);
+        let index = (u64::from(self.index_n_heads) + 1) * u64::from(self.index_head_dim);
+        (q + kv + o + index) * h
+    }
+
+    /// Total parameters (embedding and LM head included).
+    pub fn total_params(&self) -> u64 {
+        let h = u64::from(self.hidden_size);
+        let layers = u64::from(self.num_hidden_layers);
+        let dense = u64::from(self.num_dense_layers()) * 3 * u64::from(self.intermediate_size) * h;
+        let moe = u64::from(self.num_moe_layers())
+            * (u64::from(self.n_routed_experts + self.n_shared_experts) * self.expert_params()
+                + u64::from(self.n_routed_experts) * h);
+        let embed_head = 2 * u64::from(self.vocab_size) * h;
+        layers * self.attn_params_per_layer() + dense + moe + embed_head
+    }
+
+    /// Parameters a token activates, embedding and LM head excluded.
+    pub fn active_params(&self) -> u64 {
+        let h = u64::from(self.hidden_size);
+        let layers = u64::from(self.num_hidden_layers);
+        let dense = u64::from(self.num_dense_layers()) * 3 * u64::from(self.intermediate_size) * h;
+        let moe = u64::from(self.num_moe_layers())
+            * (u64::from(self.num_experts_per_tok + self.n_shared_experts) * self.expert_params()
+                + u64::from(self.n_routed_experts) * h);
+        layers * self.attn_params_per_layer() + dense + moe
     }
 }
 

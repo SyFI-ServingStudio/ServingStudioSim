@@ -282,7 +282,6 @@ mod tests {
 
     use super::*;
     use crate::contract::ArchGroupInput;
-    use crate::arch::mimo_v2_vllm_fp8_swa_moe as original;
     use crate::timing::routing::RoutingDistribution;
     use crate::unison::model::arch_comparison::{
         call_configs, call_ran, config_file, contexts, group, hub_file, iteration, slot_multipliers, ComparedDeployment, Evaluated,
@@ -298,10 +297,7 @@ mod tests {
     }
 
     fn compare(name: &str, parallel: &MimoV2VllmParallel, demand: &ExpertDemand, bridge: &PerfApiBridge) -> ComparedDeployment {
-        let configs = original::build_configs(&model(), parallel, demand).unwrap();
-        let before = original::build("mimo".into(), original::resolve_configs(&configs), bridge).unwrap();
-        let tree = before.cost_tree();
-        ComparedDeployment::new(name, before, tree, build("mimo".into(), &model(), parallel, demand, bridge).unwrap())
+        ComparedDeployment::new(name, build("mimo".into(), &model(), parallel, demand, bridge).unwrap())
     }
 
     /// Capture sizes of the public preset.
@@ -404,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn kernels_and_layouts_match_original_arch() {
+    fn kernels_and_layouts_match_golden() {
         let mut golden = Golden::open("mimo_v2/kernels_and_layouts_match_original_arch");
         let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(256), 7);
         let bridge = PerfApiBridge::structure_only();
@@ -417,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_the_inputs_the_original_rejects() {
+    fn rejects_bad_inputs() {
         let mut golden = Golden::open("mimo_v2/rejects_the_inputs_the_original_rejects");
         let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(256), 7);
         compare("tp4", &parallel(4, capture_sizes()), &demand, &PerfApiBridge::structure_only()).assert_same_rejections(&mut golden, 131_072);
@@ -426,7 +422,7 @@ mod tests {
 
     #[test]
     #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的语料"]
-    fn mimo_v2_metrics_match_original_arch() {
+    fn mimo_v2_metrics_match_golden() {
         let mut golden = Golden::open("mimo_v2/mimo_v2_metrics_match_original_arch");
         public(&PerfApiBridge::new().unwrap()).assert_same_metrics(&mut golden, &batches());
         golden.finish();

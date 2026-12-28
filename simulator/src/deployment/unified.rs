@@ -17,20 +17,17 @@
 //! erases to `Box<dyn Flow>` — the single `dyn` point (the cost path is
 //! `dyn`-free, L4 §4.1).
 //!
-//! The speculative pair is the one arm whose model does not implement
-//! `IterwiseUnifiedModel` at all — it implements `SpeculativeUnifiedModel`
-//! instead — which is why neither `assemble_flow` nor `UnifiedWorkerFactory`
-//! names an L4 contract on `M`. The recipe each arm passes already does.
+//! An arch that drafts is a `SpeculativeUnifiedModel`, not an `IterwiseUnifiedModel`, which is why neither
+//! `assemble_flow` nor `UnifiedWorkerFactory` names a contract on `M`: each worker recipe does.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{bail, ensure};
 
-use crate::arch::build as arch_build;
 use crate::arch_selector::config::IterArchSel;
 use crate::common::{PoolId, SharedRequests};
-use crate::contract::{IterwiseUnifiedModel, SpeculativeUnifiedModel};
+use crate::contract::IterwiseUnifiedModel;
 use crate::deployment::UnifiedConfig;
 use crate::orchestrator::common::WorkerBuildFn;
 use crate::orchestrator::{
@@ -87,401 +84,46 @@ impl Deployment for UnifiedDeployment {
         let log_dir: Option<PathBuf> = Some(cfg.io.log_dir.clone());
         let gpu_name = g.gpu.clone();
 
-        // Scope the single pool `main` over the whole arch match: one call
-        // activates its backend overrides (run) and tags it for the enumerate walk
-        // (emit). Every arm's `arch_build::*` threads the same `bridge`; the guard
-        // restores both on drop (end of `build`, or an early `?`).
+        // The pool's backend overrides (run) and tag (enumerate walk) hold while
+        // the model is built; the guard restores both.
         let _scope = bridge.with_backend_overrides("main", cfg.backends.get("main"));
 
-        // Arch selected by explicit tag; each arm builds its concrete model via
-        // the shared `arch::build` builders (the same ones the `pd` deployment and
-        // the offline `timing-predict` path use), validates the paired worker
-        // tag, and erases via assemble_flow. dense / dense_tp run on the
-        // single-group barebone worker; the DP-attn / MoE archs run on the
-        // multi-group hp_unified worker (one KV partition state per DP shard).
         ensure_worker(&g.arch, &g.worker)?;
-        if g.arch.model().unison && g.arch.draft_tokens().is_none() {
-            let model = Arc::new(unison::iterwise(
-                &g.arch,
-                chunk_tokens(&g.worker),
-                &gpu_name,
-                MODEL_NAME,
-                bridge,
-            )?);
-            return assemble_iterwise_flow(
-                model,
+        if g.arch.draft_tokens().is_some() {
+            let model = unison::speculative(&g.arch, &gpu_name, MODEL_NAME, bridge)?;
+            return Ok(assemble_flow(
+                Arc::new(model),
                 store,
                 worker_config,
                 log_dir,
                 gpu_name,
                 dp_cfg,
-                &g.worker,
-            );
+                build_speculative_worker,
+            ));
         }
-        match &g.arch {
-            // 30 GDN layers of per-request recurrent state and 10 GQA layers of
-            // per-token KV share one attention budget through the arch's KV
-            // layout.
-            IterArchSel::Qwen36Local { .. } => {
-                let model = Arc::new(arch_build::qwen36_local(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                assemble_iterwise_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    &g.worker,
-                )
-            }
-            // Like Qwen3.6: 34 KDA layers of per-request recurrent state (fp32
-            // SSM + conv window) and 11 DSA layers of per-token MLA latent +
-            // kpool index cache share one attention budget.
-            IterArchSel::Glm53FlashVllmFp8KdaDsaMoe { .. }
-            | IterArchSel::Glm53FlashVllmNvfp4KdaDsaMoe { .. } => {
-                let model = Arc::new(arch_build::glm53_flash_vllm_fp8_kda_dsa_moe(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                assemble_iterwise_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    &g.worker,
-                )
-            }
-            // Same hybrid KV as the TP arch, held per DP rank: each rank's
-            // partition charges its own requests' MLA/kpool KV and KDA state.
-            IterArchSel::Glm53FlashVllmFp8DpAttnEpMoe { .. }
-            | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoe { .. } => {
-                let model = Arc::new(arch_build::glm53_flash_vllm_fp8_dp_attn_ep_moe(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                assemble_iterwise_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    &g.worker,
-                )
-            }
-            IterArchSel::Llama3Dense { .. } => {
-                let model = Arc::new(arch_build::dense(&g.arch, &gpu_name, MODEL_NAME, bridge)?);
-                Ok(assemble_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    build_barebone_worker,
-                ))
-            }
-            IterArchSel::Llama3DenseTp { .. } => {
-                let model = Arc::new(arch_build::dense_tp(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                Ok(assemble_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    build_barebone_worker,
-                ))
-            }
-            IterArchSel::Llama3DpAttnTpFfn { .. } => {
-                let model = Arc::new(arch_build::dp_attn_tp_ffn(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                Ok(assemble_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    build_hp_worker,
-                ))
-            }
-            IterArchSel::Qwen3MoeDpAttnEpFfn { .. } => {
-                let model = Arc::new(arch_build::qwen3_moe(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                Ok(assemble_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    build_hp_worker,
-                ))
-            }
-            IterArchSel::Qwen3MoeFp8DpAttnEpFfn { .. } => {
-                let model = Arc::new(arch_build::qwen3_moe_fp8(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                Ok(assemble_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    build_hp_worker,
-                ))
-            }
-            IterArchSel::Qwen3VllmMoeDpAttnEpFfn { .. } => {
-                let model = Arc::new(arch_build::qwen3_vllm_moe(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                Ok(assemble_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    build_hp_worker,
-                ))
-            }
-            IterArchSel::DeepseekV4Vllm { .. }
-            | IterArchSel::DeepseekV4VllmSerialStreams { .. } => {
-                let model = Arc::new(arch_build::deepseek_v4_vllm(
-                    &g.arch,
-                    chunk_tokens(&g.worker),
-                    &gpu_name,
-                    MODEL_NAME,
-                    bridge,
-                )?);
-                assemble_iterwise_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    &g.worker,
-                )
-            }
-            IterArchSel::DeepseekV41Vllm { .. }
-            | IterArchSel::DeepseekV41VllmSerialStreams { .. } => {
-                let model = Arc::new(arch_build::deepseek_v41_vllm(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                assemble_iterwise_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    &g.worker,
-                )
-            }
-            // One KV partition and scheduler per DP rank, like the GLM DP arms.
-            IterArchSel::DeepseekV41VllmDpAttnEpMoe { .. } => {
-                let model = Arc::new(arch_build::deepseek_v41_vllm_dp_attn_ep_moe(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                assemble_iterwise_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    &g.worker,
-                )
-            }
-            IterArchSel::Glm52VllmDsaMoe { .. } => {
-                let model = Arc::new(arch_build::glm52_vllm_dsa_moe(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                Ok(assemble_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    build_hp_worker,
-                ))
-            }
-            IterArchSel::Glm52VllmNvfp4DsaMoe { .. } => {
-                let model = Arc::new(arch_build::glm52_vllm_nvfp4_dsa_moe(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                assemble_iterwise_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    &g.worker,
-                )
-            }
-            IterArchSel::InklingVllmNvfp4RelAttnMoe { .. } => {
-                let model = Arc::new(arch_build::inkling_vllm_nvfp4_rel_attn_moe(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                assemble_iterwise_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    &g.worker,
-                )
-            }
-            IterArchSel::MimoV2VllmFp8SwaMoe { .. } => {
-                let model = Arc::new(arch_build::mimo_v2_vllm_fp8_swa_moe(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                assemble_iterwise_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    &g.worker,
-                )
-            }
-            IterArchSel::Qwen35VllmNvfp4GdnDense { .. } => {
-                let model = Arc::new(arch_build::qwen35_vllm_nvfp4_gdn_dense(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                assemble_iterwise_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    &g.worker,
-                )
-            }
-            sel @ (IterArchSel::MinimaxM4TpAttnEpMoeDspark {
-                draft_tokens: 0, ..
-            }
-            | IterArchSel::MinimaxM4DpAttnEpMoeDspark {
-                draft_tokens: 0, ..
-            }
-            | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark {
-                draft_tokens: 0, ..
-            }
-            | IterArchSel::MinimaxM4CpPrefillEpMoe { .. }) => {
-                let model = Arc::new(arch_build::minimax_m4_target(
-                    sel, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                Ok(assemble_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    build_chunked_prefill_worker,
-                ))
-            }
-            IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { .. }
-            | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. }
-            | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. }
-            | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. }
-            | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. }
-            | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { .. }
-            | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. }
-            | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { .. }
-            | IterArchSel::DeepseekV41VllmDspark { .. }
-            | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. }
-            | IterArchSel::MinimaxM4TpAttnEpMoeDspark { .. }
-            | IterArchSel::MinimaxM4DpAttnEpMoeDspark { .. }
-            | IterArchSel::MinimaxM4OfficialDcp8 { .. }
-            | IterArchSel::MinimaxM4OfficialTp7Batch { .. }
-            | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { .. } => build_speculative_model(
-                &g.arch,
-                &gpu_name,
-                MODEL_NAME,
-                bridge,
-                || (),
-                AssembleSpeculative {
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name: gpu_name.clone(),
-                    dp_cfg,
-                },
-            ),
-            IterArchSel::ErgoVllmMxfp4TpAttnEpMoe { .. } => {
-                let model = Arc::new(arch_build::ergo_vllm_mxfp4_tp_attn_ep_moe(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                assemble_iterwise_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    &g.worker,
-                )
-            }
-            sel @ IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe { .. } => {
-                let model = Arc::new(arch_build::glm52_vllm_nvfp4_dp_attn_dsa_moe(
-                    sel, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                assemble_iterwise_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    &g.worker,
-                )
-            }
-            IterArchSel::ErgoVllmMxfp4Pp { .. }
-            | IterArchSel::Glm52VllmNvfp4PpDsaMoe { .. }
-            | IterArchSel::DeepseekV41VllmPp { .. }
-            | IterArchSel::MinimaxM4Pp { .. }
-            | IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe { .. }
-            | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe { .. } => {
-                unreachable!("ensure_worker rejects pipeline archs")
-            }
-            IterArchSel::Glm52SglangNvfp4TpDsaMoe { .. } => {
-                let model = Arc::new(arch_build::glm52_sglang_nvfp4_tp_dsa_moe(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                assemble_iterwise_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    &g.worker,
-                )
-            }
-        }
+        let model = unison::iterwise(
+            &g.arch,
+            chunk_tokens(&g.worker),
+            &gpu_name,
+            MODEL_NAME,
+            bridge,
+        )?;
+        assemble_iterwise_flow(
+            Arc::new(model),
+            store,
+            worker_config,
+            log_dir,
+            gpu_name,
+            dp_cfg,
+            &g.worker,
+        )
     }
 }
 
 /// The model's dotted-leaf prefix for this deployment (e.g. `unified.embedding`).
 const MODEL_NAME: &str = "unified";
 
-/// Check that `worker` is a recipe `arch` runs on, whichever way the arch is
-/// priced (hand-written or Unison).
+/// Check that `worker` is a recipe `arch` runs on.
 fn ensure_worker(arch: &IterArchSel, worker: &IterWorkerSel) -> anyhow::Result<()> {
     if let Some(draft_tokens) = arch.draft_tokens() {
         return ensure_speculative(worker, draft_tokens);
@@ -951,172 +593,6 @@ fn ensure_hp_or_chunked_worker(arch_name: &str, worker: &IterWorkerSel) -> anyho
     }
 }
 
-// ── speculative archs ──────────────────────────────────────────────────────────
-
-/// What to do with a built speculative model: generic over it, so a unified
-/// deployment's colocated pool and a pd deployment's decode pool take any
-/// speculative arch alike.
-pub(super) trait SpeculativeVisitor {
-    type Out;
-    fn visit<M: SpeculativeUnifiedModel + 'static>(
-        self,
-        model: Arc<M>,
-    ) -> anyhow::Result<Self::Out>;
-}
-
-/// Build the speculative model of `arch` (one with
-/// [`IterArchSel::draft_tokens`]) and hand it to `visitor`. `scope` is held while the model is
-/// built (a pool's backend overrides) and dropped before `visitor` runs.
-pub(super) fn build_speculative_model<V: SpeculativeVisitor, G>(
-    arch: &IterArchSel,
-    gpu_name: &str,
-    model_name: &str,
-    bridge: &PerfApiBridge,
-    scope: impl FnOnce() -> G,
-    visitor: V,
-) -> anyhow::Result<V::Out> {
-    let guard = scope();
-    if arch.model().unison {
-        let model = Arc::new(unison::speculative(arch, gpu_name, model_name, bridge)?);
-        drop(guard);
-        return visitor.visit(model);
-    }
-    match arch {
-        IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { .. } => {
-            let model = Arc::new(arch_build::glm52_vllm_nvfp4_dsa_moe_speculative(
-                arch, gpu_name, model_name, bridge,
-            )?);
-            {
-                drop(guard);
-                visitor.visit(model)
-            }
-        }
-        IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. } => {
-            let model = Arc::new(arch_build::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark(
-                arch, gpu_name, model_name, bridge,
-            )?);
-            {
-                drop(guard);
-                visitor.visit(model)
-            }
-        }
-        IterArchSel::MinimaxM4TpAttnEpMoeDspark { .. }
-        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { .. }
-        | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { .. } => {
-            let model = Arc::new(arch_build::minimax_m4_ep_moe_dspark(
-                arch, gpu_name, model_name, bridge,
-            )?);
-            {
-                drop(guard);
-                visitor.visit(model)
-            }
-        }
-        IterArchSel::MinimaxM4OfficialDcp8 { .. }
-        | IterArchSel::MinimaxM4OfficialTp7Batch { .. } => {
-            let model = Arc::new(arch_build::minimax_m4_official(
-                arch, gpu_name, model_name, bridge,
-            )?);
-            {
-                drop(guard);
-                visitor.visit(model)
-            }
-        }
-        IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. } => {
-            let model = Arc::new(arch_build::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark(
-                arch, gpu_name, model_name, bridge,
-            )?);
-            {
-                drop(guard);
-                visitor.visit(model)
-            }
-        }
-        IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. } => {
-            let model = Arc::new(arch_build::qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative(
-                arch, gpu_name, model_name, bridge,
-            )?);
-            {
-                drop(guard);
-                visitor.visit(model)
-            }
-        }
-        IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. } => {
-            let model = Arc::new(arch_build::glm53_vllm_nvfp4_dsa_moe_dflash2(
-                arch, gpu_name, model_name, bridge,
-            )?);
-            {
-                drop(guard);
-                visitor.visit(model)
-            }
-        }
-        IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { .. } => {
-            let model = Arc::new(arch_build::glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2(
-                arch, gpu_name, model_name, bridge,
-            )?);
-            {
-                drop(guard);
-                visitor.visit(model)
-            }
-        }
-        IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. }
-        | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { .. } => {
-            let model = Arc::new(arch_build::glm53_flash_nvfp4_dflash2(
-                arch, gpu_name, model_name, bridge,
-            )?);
-            {
-                drop(guard);
-                visitor.visit(model)
-            }
-        }
-        IterArchSel::DeepseekV41VllmDspark { .. } => {
-            let model = Arc::new(arch_build::deepseek_v41_vllm_dspark(
-                arch, gpu_name, model_name, bridge,
-            )?);
-            {
-                drop(guard);
-                visitor.visit(model)
-            }
-        }
-        IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. } => {
-            let model = Arc::new(arch_build::deepseek_v41_vllm_dp_attn_ep_moe_dspark(
-                arch, gpu_name, model_name, bridge,
-            )?);
-            {
-                drop(guard);
-                visitor.visit(model)
-            }
-        }
-        other => bail!("arch {other:?} has no speculative model"),
-    }
-}
-
-/// A unified deployment's colocated pool on a speculative model.
-struct AssembleSpeculative {
-    store: SharedRequests,
-    worker_config: WorkerConfig,
-    log_dir: Option<PathBuf>,
-    gpu_name: String,
-    dp_cfg: SimpleDpConfig,
-}
-
-impl SpeculativeVisitor for AssembleSpeculative {
-    type Out = Box<dyn Flow>;
-
-    fn visit<M: SpeculativeUnifiedModel + 'static>(
-        self,
-        model: Arc<M>,
-    ) -> anyhow::Result<Box<dyn Flow>> {
-        Ok(assemble_flow(
-            model,
-            self.store,
-            self.worker_config,
-            self.log_dir,
-            self.gpu_name,
-            self.dp_cfg,
-            build_speculative_worker,
-        ))
-    }
-}
-
 /// Wrap a built iter-wise model in a `simple_dp` flow. Generic over the concrete
 /// model `M` and worker `W`; `build_fn` is the chosen worker's `new`. The returned
 /// `Box<dyn Flow>` is the only `dyn` erasure point.
@@ -1162,6 +638,7 @@ fn placement_into(p: PlacementPolicy) -> anyhow::Result<DpPlacementPolicy> {
 mod tests {
     use super::*;
     use crate::common::RequestId;
+    use crate::contract::SpeculativeUnifiedModel;
     use crate::unison::model::glm52::config::Glm52MtpMode;
     use crate::worker::{BareboneWorker, ChunkedPrefillWorker, HpUnifiedWorker, WorkerEventCommon};
 

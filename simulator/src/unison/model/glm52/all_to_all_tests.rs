@@ -4,7 +4,6 @@ use crate::arch_selector::routing::resolve_routing_source;
 use crate::arch_selector::config::RoutingKind;
 use crate::contract::ArchGroupInput;
 use crate::unison::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
-use crate::arch::glm52_vllm_dsa_moe as original;
 use crate::unison::model::glm52::all_to_all_rules::Glm52VllmDsaMoeParallel;
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
@@ -23,15 +22,12 @@ fn compared(ep_size: u16, fp8: bool, mtp_mode: Glm52MtpMode, popularity: Option<
     let path = popularity.map(hub_file);
     let routing = resolve_routing_source(kind, None, 256, ep_size, BODY_LAYERS as u32, 8, path.as_deref()).unwrap();
     let parallel = Glm52VllmDsaMoeParallel { ep_size, nvl_num_gpu: ep_size.min(8), gpu_name: "NVIDIA H200".to_string() };
-    let configs = original::build_configs(&model, &parallel, &routing, fp8, mtp_mode).unwrap();
-    let before = original::build("glm".to_string(), original::resolve_configs(&configs), bridge).unwrap();
-    let after = all_to_all::build("glm".to_string(), &model, &parallel, &routing, fp8, mtp_mode, LayerFolding::AllIdentical, bridge).unwrap();
-    let tree = before.cost_tree();
-    ComparedDeployment::new(&format!("a2a ep{ep_size} fp8={fp8} mtp={mtp_mode:?} popularity={}", popularity.is_some()), before, tree, after)
+    let program = all_to_all::build("glm".to_string(), &model, &parallel, &routing, fp8, mtp_mode, LayerFolding::AllIdentical, bridge).unwrap();
+    ComparedDeployment::new(&format!("a2a ep{ep_size} fp8={fp8} mtp={mtp_mode:?} popularity={}", popularity.is_some()), program)
 }
 
 #[test]
-fn all_to_all_structure_matches_original() {
+fn all_to_all_structure_matches_golden() {
     let mut golden = Golden::open("glm52/all_to_all_structure_matches_original");
     for ep_size in [2, 4, 8, 16] {
         for fp8 in [true, false] {
@@ -43,7 +39,7 @@ fn all_to_all_structure_matches_original() {
 }
 
 #[test]
-fn all_to_all_indexer_launches_match_original() {
+fn all_to_all_indexer_launches_match_golden() {
     let mut golden = Golden::open("glm52/all_to_all_indexer_launches_match_original");
     let deployment = compared(8, true, Glm52MtpMode::Off, None, &PerfApiBridge::structure_only());
     let batches: Vec<_> = indexer_split_prefills(1_048_576).into_iter().map(|(name, prefills)| (name, vec![group(&prefills, &[2_000]); 8])).collect();
@@ -75,7 +71,7 @@ fn batches(rank_count: usize) -> Vec<(&'static str, Vec<ArchGroupInput>)> {
 
 #[test]
 #[ignore = "要 profile.db"]
-fn all_to_all_metrics_match_original() {
+fn all_to_all_metrics_match_golden() {
     let mut golden = Golden::open("glm52/all_to_all_metrics_match_original");
     for (fp8, popularity) in [(true, Some(POPULARITY)), (true, None), (false, Some(POPULARITY)), (false, None)] {
         for mode in MTP_MODES {

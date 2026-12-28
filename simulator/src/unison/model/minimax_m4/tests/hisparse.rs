@@ -1,6 +1,5 @@
-//! The K/V cache in host memory (`hisparse_*`) against the hand-written arch's `with_hisparse`: the same kernels, Inputs and results
-//! (bit for bit), the same cache facts, and the same rejections, all held to golden files. The one intended difference is a TP prefill that read prefixes from
-//! the host tiers ([`tier_reads_are_rejected`]), whose hand-written numbers are wrong and not recorded.
+//! The K/V cache in host memory (`hisparse_*`): kernels, Inputs, results (bit for bit), cache facts and rejections, all held to golden
+//! files. A TP prefill that read prefixes from the host tiers is rejected ([`tier_reads_are_rejected`]).
 
 use std::sync::Arc;
 
@@ -41,12 +40,10 @@ fn configs() -> Vec<(&'static str, HisparseConfig)> {
     ]
 }
 
-fn build_offloaded(name: &str, parallel: &MinimaxM4Parallel, config: &HisparseConfig, bridge: &PerfApiBridge) -> (original::MinimaxM4Model, UnisonMinimaxM4Model) {
+fn build_offloaded(name: &str, parallel: &MinimaxM4Parallel, config: &HisparseConfig, bridge: &PerfApiBridge) -> UnisonMinimaxM4Model {
     let (model, draft) = (load_target(), load_draft());
     let demand = report_demand(&model, parallel.ep_size());
-    let before = original::build(name.to_string(), &model, &draft, parallel.clone(), &demand, bridge).unwrap().with_hisparse(&model, config.clone()).unwrap();
-    let after = build(name.to_string(), &model, &draft, parallel.clone(), &demand, Some(config.clone()), LayerFolding::AllIdentical, bridge).unwrap();
-    (before, after)
+    build(name.to_string(), &model, &draft, parallel.clone(), &demand, Some(config.clone()), LayerFolding::AllIdentical, bridge).unwrap()
 }
 
 fn speculative(model: &dyn SpeculativeUnifiedModel, input: &SpeculativeArchInput) -> comparison::Evaluated {
@@ -73,31 +70,24 @@ fn compare(golden: &mut Golden, deployments: Vec<(String, MinimaxM4Parallel)>, c
         batches.push(("prefill_beside_misses", vec![Group { prefills: vec![(200_000, 1), (50_000, 700)], decodes: vec![(300_000, rows)] }]));
         for (config_name, config) in configs {
             let context = format!("{name} k={draft_tokens} {config_name}");
-            let (before, after) = build_offloaded(&name, &parallel, config, bridge);
-            golden.original_answer(&context, speculative_answers(&before));
-            golden.check_answer(&context, speculative_answers(&after));
-            assert!(SpeculativeUnifiedModel::kv_host_offload(&after).is_some(), "{context}");
-            let before_target = (draft_tokens == 0).then(|| MinimaxM4TargetModel(build_offloaded(&name, &parallel, config, bridge).0));
-            if let Some(before) = &before_target {
-                let context = format!("{context} iterwise");
-                golden.original_answer(&context, iterwise_answers(before));
-                golden.check_answer(&context, iterwise_answers(&after));
+            let model = build_offloaded(&name, &parallel, config, bridge);
+            golden.check_answer(&context, speculative_answers(&model));
+            assert!(SpeculativeUnifiedModel::kv_host_offload(&model).is_some(), "{context}");
+            if draft_tokens == 0 {
+                golden.check_answer(&format!("{context} iterwise"), iterwise_answers(&model));
             }
             let mut copied = false;
             for (batch_name, pattern) in &batches {
                 let context = format!("{context} {batch_name}");
                 let groups = groups_of(pattern, parallel.attn_dp_groups());
                 let input = speculative_input(&groups, draft_tokens);
-                let actual = speculative(&after, &input);
+                let actual = speculative(&model, &input);
                 assert_eq!(copies(&actual).len(), usize::from(parallel.attn_dp_groups()));
                 copied |= copies(&actual).iter().any(|copy| copy.m.bytes > 0.0);
-                golden.original(&context, &speculative(&before, &input));
                 golden.check(&context, &actual);
-                if let Some(before) = &before_target {
+                if draft_tokens == 0 {
                     let input = iterwise_input(groups.iter().map(Group::iterwise).collect(), vec![]);
-                    let context = format!("{context} iterwise");
-                    golden.original(&context, &iterwise(before, &input));
-                    golden.check(&context, &iterwise(&after, &input));
+                    golden.check(&format!("{context} iterwise"), &iterwise(&model, &input));
                 }
             }
             assert!(copied, "{context}: no batch misses");
@@ -106,7 +96,7 @@ fn compare(golden: &mut Golden, deployments: Vec<(String, MinimaxM4Parallel)>, c
 }
 
 #[test]
-fn structure_matches_original() {
+fn structure_matches_golden() {
     let mut golden = Golden::open("minimax_m4/hisparse_structure_matches_original");
     let bridge = PerfApiBridge::structure_only();
     for draft_tokens in [0, 3, 7] {
@@ -120,7 +110,7 @@ fn structure_matches_original() {
 fn compare_priced(name: &str, deployments: fn(u32) -> Vec<(String, MinimaxM4Parallel)>, draft_tokens: u32) {
     let mut golden = Golden::open(&format!("minimax_m4/{name}"));
     let (bridge, model, draft) = (PerfApiBridge::new().unwrap(), load_target(), load_draft());
-    // A deployment with missing rows cannot be built on either side.
+    // A deployment with missing rows cannot be built.
     let priced: Vec<_> = deployments(draft_tokens).into_iter().filter(|(name, parallel)| {
         let demand = report_demand(&model, parallel.ep_size());
         let missing = comparison::missing_profile_rows(|bridge| drop(build(name.clone(), &model, &draft, parallel.clone(), &demand, None, LayerFolding::AllIdentical, bridge).unwrap()));
@@ -134,41 +124,41 @@ fn compare_priced(name: &str, deployments: fn(u32) -> Vec<(String, MinimaxM4Para
 
 #[test]
 #[ignore = "needs profile_db"]
-fn tensor_parallel_metrics_match_original_without_draft() {
+fn tensor_parallel_metrics_match_golden_without_draft() {
     compare_priced("hisparse_tensor_parallel_metrics_match_original_without_draft", tensor_parallel_deployments, 0);
 }
 
 #[test]
 #[ignore = "needs profile_db"]
-fn tensor_parallel_metrics_match_original_with_draft() {
+fn tensor_parallel_metrics_match_golden_with_draft() {
     compare_priced("hisparse_tensor_parallel_metrics_match_original_with_draft", tensor_parallel_deployments, 7);
 }
 
 #[test]
 #[ignore = "needs profile_db"]
-fn data_parallel_metrics_match_original_without_draft() {
+fn data_parallel_metrics_match_golden_without_draft() {
     compare_priced("hisparse_data_parallel_metrics_match_original_without_draft", data_parallel_deployments, 0);
 }
 
 #[test]
 #[ignore = "needs profile_db"]
-fn data_parallel_metrics_match_original_with_draft() {
+fn data_parallel_metrics_match_golden_with_draft() {
     compare_priced("hisparse_data_parallel_metrics_match_original_with_draft", data_parallel_deployments, 7);
 }
 
 #[test]
 #[ignore = "needs profile_db"]
-fn owner_metrics_match_original_without_draft() {
+fn owner_metrics_match_golden_without_draft() {
     compare_priced("hisparse_owner_metrics_match_original_without_draft", owner_deployments, 0);
 }
 
 #[test]
 #[ignore = "needs profile_db"]
-fn owner_metrics_match_original_with_draft() {
+fn owner_metrics_match_golden_with_draft() {
     compare_priced("hisparse_owner_metrics_match_original_with_draft", owner_deployments, 7);
 }
 
-/// The `hisparse_*` params of the three tags reach the program: both sides built from the same selector.
+/// The `hisparse_*` params of the three tags reach the program built from the selector.
 #[test]
 fn the_selector_params_reach_the_program() {
     let mut golden = Golden::open("minimax_m4/hisparse_the_selector_params_reach_the_program");
@@ -197,23 +187,16 @@ fn the_selector_params_reach_the_program() {
             fields.extend(options.as_object().unwrap().clone());
             let sel: IterArchSel = serde_json::from_value(arch).unwrap();
             let context = format!("{tag} k={draft_tokens} {options}");
-            let before = crate::arch::build::minimax_m4_ep_moe_dspark(&sel, gpu, "m4", &bridge).unwrap();
-            let groups = groups_of(&[Group { prefills: vec![(9000, 1)], decodes: decodes(3, 60_000, draft_tokens + 1) }, Group::default()], before.num_attn_dp_groups());
+            let groups = |count| groups_of(&[Group { prefills: vec![(9000, 1)], decodes: decodes(3, 60_000, draft_tokens + 1) }, Group::default()], count);
             if draft_tokens == 0 {
-                let after = crate::unison::deployment::iterwise(&sel, None, gpu, "m4", &bridge).unwrap();
-                let before = MinimaxM4TargetModel(before);
-                golden.original_answer(&context, iterwise_answers(&before));
-                golden.check_answer(&context, iterwise_answers(&*after));
-                let input = iterwise_input(groups.iter().map(Group::iterwise).collect(), vec![]);
-                golden.original(&context, &iterwise(&before, &input));
-                golden.check(&context, &iterwise(&*after, &input));
+                let model = crate::unison::deployment::iterwise(&sel, None, gpu, "m4", &bridge).unwrap();
+                golden.check_answer(&context, iterwise_answers(&*model));
+                let input = iterwise_input(groups(model.num_attn_dp_groups()).iter().map(Group::iterwise).collect(), vec![]);
+                golden.check(&context, &iterwise(&*model, &input));
             } else {
-                let after = crate::unison::deployment::speculative(&sel, gpu, "m4", &bridge).unwrap();
-                golden.original_answer(&context, speculative_answers(&before));
-                golden.check_answer(&context, speculative_answers(&*after));
-                let input = speculative_input(&groups, draft_tokens);
-                golden.original(&context, &speculative(&before, &input));
-                golden.check(&context, &speculative(&*after, &input));
+                let model = crate::unison::deployment::speculative(&sel, gpu, "m4", &bridge).unwrap();
+                golden.check_answer(&context, speculative_answers(&*model));
+                golden.check(&context, &speculative(&*model, &speculative_input(&groups(model.num_attn_dp_groups()), draft_tokens)));
             }
         }
     }
@@ -221,11 +204,11 @@ fn the_selector_params_reach_the_program() {
 }
 
 #[test]
-fn rejects_the_configs_the_original_rejects() {
+fn rejects_bad_configs() {
     let mut golden = Golden::open("minimax_m4/hisparse_rejects_the_configs_the_original_rejects");
     let bridge = PerfApiBridge::structure_only();
     let (model, draft) = (load_target(), load_draft());
-    let demand = original::tests::demand(&model);
+    let demand = demand(&model);
     let kernel_model = KernelModel { source: "glm".into(), anchors: 21.0, anchor_const_us: 0.0, anchor_per_request_us: 0.0, anchor_per_miss_row_us: 0.0, follower_alpha_us: 0.0, follower_knee: 0.0 };
     let data_parallel = report(1, 8, 7);
     let configs = [
@@ -244,35 +227,23 @@ fn rejects_the_configs_the_original_rejects() {
         .chain([(decode_context_parallel(DcpExchange::Nccl), config()), (context_parallel(8), config())]);
     for (parallel, config) in deployments {
         let attention = parallel.attention;
-        let before = original::build("m4".into(), &model, &draft, parallel.clone(), &demand, &bridge).unwrap().with_hisparse(&model, config.clone());
-        let after = build("m4".into(), &model, &draft, parallel, &demand, Some(config.clone()), LayerFolding::AllIdentical, &bridge);
-        assert!(after.is_err(), "{config:?}");
+        let built = build("m4".into(), &model, &draft, parallel, &demand, Some(config.clone()), LayerFolding::AllIdentical, &bridge);
+        assert!(built.is_err(), "{config:?}");
         let context = format!("{attention:?} {config:?} is refused");
-        golden.original_answer(&context, before.is_err());
-        golden.check_answer(&context, after.is_err());
+        golden.check_answer(&context, built.is_err());
     }
     golden.finish();
 }
 
-/// Under TP the ranks of a prefill read a prefix from the host tiers in shares and exchange them. The hand-written arch counts the
-/// device buffer in that exchange, a fixed size whatever the prefix, and leaves out the K/V vectors; this program takes no such step.
+/// Under TP the ranks of a prefill read a prefix from the host tiers in shares and exchange them; the program does not model that
+/// exchange with the K/V cache in host memory, and takes no such step.
 #[test]
 fn tier_reads_are_rejected() {
     let bridge = PerfApiBridge::structure_only();
-    let (before, after) = build_offloaded("tp8", &tensor_parallel(8, 0, 8192), &HisparseConfig { prefill: HisparsePrefill::LoadOnce, ..config() }, &bridge);
-    let before = MinimaxM4TargetModel(before);
+    let model = build_offloaded("tp8", &tensor_parallel(8, 0, 8192), &HisparseConfig { prefill: HisparsePrefill::LoadOnce, ..config() }, &bridge);
     let step = |reads: &[u32]| iterwise_input(vec![Group { prefills: vec![(200_000, 4096)], decodes: vec![] }.iterwise()], reads.to_vec());
-    let exchanged = |read: u32| {
-        let evaluated = iterwise(&before, &step(&[read]));
-        let slot = evaluated.tree.slots.iter().position(|slot| slot.name.contains("tier_read_all_gather")).unwrap();
-        evaluated.inputs[slot]["bytes_per_peer"].as_u64().unwrap()
-    };
-    let buffer_share = 8192 * 68 * 256 / 8;
-    // 1 token and 100_000: the buffer is in both, the K/V vectors in neither.
-    assert!((buffer_share..2 * buffer_share).contains(&exchanged(1)));
-    assert!(exchanged(100_000) < 100_000 * 68 * 256 / 8);
-    assert!(IterwiseUnifiedModel::check_input(&after, &step(&[100_000])).unwrap_err().contains("hisparse"));
-    assert_eq!(IterwiseUnifiedModel::check_input(&after, &step(&[])), Ok(()));
+    assert!(IterwiseUnifiedModel::check_input(&model, &step(&[100_000])).unwrap_err().contains("hisparse"));
+    assert_eq!(IterwiseUnifiedModel::check_input(&model, &step(&[])), Ok(()));
 }
 
 /// 68 layers x one 256-d FP8 vector.

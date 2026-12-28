@@ -111,26 +111,6 @@ impl MoeModelCfg {
         }
         self
     }
-
-    /// Candidate implementations for dense single GEMMs. BF16/FP16 evaluates
-    /// both RHS layouts and keeps the faster cache result per runtime shape.
-    pub fn single_gemm_backends(&self) -> Vec<&'static str> {
-        if self.fp8 {
-            vec!["deepgemm"]
-        } else {
-            vec!["torch", "torch_linear"]
-        }
-    }
-
-    /// Grouped expert GEMMs have no `F.linear` analogue; keep their dtype-driven
-    /// backend separate from the dense single-GEMM candidate set.
-    pub fn grouped_gemm_backends(&self) -> Vec<&'static str> {
-        if self.fp8 {
-            vec!["deepgemm"]
-        } else {
-            vec!["torch"]
-        }
-    }
 }
 
 impl MoeModelCfg {

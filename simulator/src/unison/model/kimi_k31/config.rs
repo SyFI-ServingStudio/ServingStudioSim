@@ -184,12 +184,6 @@ impl KimiK31ModelCfg {
     pub fn num_moe_layers(&self) -> u32 {
         self.num_layers - self.first_k_dense_replace
     }
-
-    pub(crate) fn kda_moe_layers(&self) -> Vec<u32> {
-        (self.first_k_dense_replace..self.num_layers)
-            .filter(|l| !self.mla_layers.contains(l))
-            .collect()
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -261,23 +255,6 @@ pub struct KimiK31Parallel {
 }
 
 impl KimiK31Parallel {
-    pub(crate) fn ep_size(&self) -> u16 {
-        self.tp_size * self.dp_size
-    }
-
-    /// The most rows one step runs: the largest captured graph, at least 4096.
-    pub(crate) fn max_step_rows(&self) -> u32 {
-        self.cudagraph_capture_sizes
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(4096)
-            .max(4096)
-    }
-
-    pub(crate) fn sequence_parallel(&self) -> bool {
-        self.dp_size > 1
-    }
 }
 
 /// vLLM's hybrid attention block for Kimi K3 (`_align_hybrid_block_size` ->
@@ -459,7 +436,6 @@ mod tests {
         assert_eq!(m.mla_layers.len(), 24);
         assert_eq!(m.mla_layers[0], 3);
         assert_eq!(*m.mla_layers.last().unwrap(), 92);
-        assert_eq!(m.kda_moe_layers().len(), 68);
         assert_eq!(m.latent_size, 3584);
         assert_eq!(m.num_moe_layers(), 92);
     }

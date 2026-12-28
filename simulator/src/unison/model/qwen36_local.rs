@@ -392,18 +392,15 @@ mod tests {
     use crate::arch_selector::routing::resolve_routing_source;
     use crate::arch_selector::config::{ModelSpec, RoutingKind};
     use crate::contract::ArchGroupInput;
-    use crate::arch::qwen36_local as original;
     use crate::unison::model::arch_comparison::{config_file, contexts, group as unified_group, hub_file, missing_profile_rows, ComparedDeployment};
     use crate::unison::model::golden::Golden;
 
     fn compare(name: &str, num_layers: Option<u32>, routing: &RoutingDistribution, bridge: &PerfApiBridge) -> ComparedDeployment {
         let path = config_file("qwen3_6_35b_a3b_fp8.json");
-        let spec = ModelSpec { model_config: path.to_str().unwrap().into(), num_layers, sim_num_layers: None, fp8: true, unison: false };
+        let spec = ModelSpec { model_config: path.to_str().unwrap().into(), num_layers, sim_num_layers: None, fp8: true };
         let model = Qwen36ModelCfg::from_json(&path, &spec).unwrap();
         let parallel = Qwen36LocalParallel { gpu_name: "NVIDIA H200".into() };
-        let before = original::build("qwen36".into(), original::resolve_configs(&original::build_configs(&model, &parallel, routing)), bridge).unwrap();
-        let tree = before.cost_tree();
-        ComparedDeployment::new(name, before, tree, build("qwen36".into(), &model, &parallel, routing, bridge).unwrap())
+        ComparedDeployment::new(name, build("qwen36".into(), &model, &parallel, routing, bridge).unwrap())
     }
 
     /// The public preset (measured expert popularity from a profile).
@@ -434,7 +431,7 @@ mod tests {
 
     /// Layer prefixes shorter than one period, whole periods, and with a remainder.
     #[test]
-    fn kernels_and_layouts_match_original_arch() {
+    fn kernels_and_layouts_match_golden() {
         let mut golden = Golden::open("qwen36_local/kernels_and_layouts_match_original_arch");
         let bridge = PerfApiBridge::structure_only();
         for num_layers in [Some(2), Some(4), Some(7), None] {
@@ -444,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_the_inputs_the_original_rejects() {
+    fn rejects_bad_inputs() {
         let deployment = compare("全部层", None, &RoutingDistribution::uniform(256), &PerfApiBridge::structure_only());
         let good = deployment.batch(&[group(&[(0, 5)], &[9])]);
         let with_source_ranks = crate::contract::UnifiedArchInput { tokens_per_source_rank: vec![6], ..good.clone() };
@@ -457,7 +454,7 @@ mod tests {
 
     #[test]
     #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 popularity"]
-    fn qwen36_metrics_match_original_arch() {
+    fn qwen36_metrics_match_golden() {
         let mut golden = Golden::open("qwen36_local/qwen36_metrics_match_original_arch");
         public(&PerfApiBridge::new().unwrap()).assert_same_metrics(&mut golden, &batches());
         golden.finish();

@@ -60,14 +60,6 @@ impl Qwen35LinearPrecision {
             other => bail!("Qwen3.5 config: unmodeled quant_algo {other:?}"),
         })
     }
-
-    pub fn gemm_dtype(self) -> DType {
-        match self {
-            Self::Bf16 => DType::Bf16,
-            Self::Fp8Tensor => DType::Fp8E4m3,
-            Self::Nvfp4 => DType::Nvfp4E2m1,
-        }
-    }
 }
 
 /// The precision of each fused linear vLLM runs.

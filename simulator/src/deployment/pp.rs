@@ -20,7 +20,6 @@ use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context};
 
-use crate::arch::build as arch_build;
 use crate::arch_selector::config::IterArchSel;
 use crate::common::{Fabric, SharedRequests};
 use crate::contract::kv_layout::{KvCacheLayout, PipelineKvShares};
@@ -103,30 +102,61 @@ impl Deployment for PpDeployment {
         };
         let _scope =
             bridge.with_backend_overrides(STAGE_POOL_TAG, cfg.backends.get(STAGE_POOL_TAG));
-        build_pipeline(
-            &g.arch,
-            &gpu_name,
-            MODEL_NAME,
-            bridge,
-            &worker_config,
-            || (),
-            AssemblePipelines {
-                store,
-                worker_config: worker_config.clone(),
-                log_dir,
-                gpu_name: gpu_name.clone(),
+        let BuiltPipeline {
+            stages,
+            layout,
+            kv_cache_layout,
+            kv_shares,
+            back_probe,
+            max_hop_bytes,
+            ..
+        } = build_pipeline(&g.arch, &gpu_name, MODEL_NAME, bridge, &worker_config)?;
+        let head_model = Arc::clone(&stages[0]);
+        let head_store = std::rc::Rc::clone(&store);
+        let head_log_dir = log_dir.clone();
+        let head_gpu = gpu_name.clone();
+        let head_config = worker_config.clone();
+        let cost = build_activation_cost(&gpu_name, max_hop_bytes, bridge)?;
+        Ok(assemble_pp_flow(
+            &stages,
+            store,
+            worker_config,
+            log_dir,
+            gpu_name,
+            PpStagePoolConfig {
                 replicas: g.replicas,
+                depth: layout.depth,
                 placement,
-                bridge,
             },
-        )
+            cost,
+            move |id, cluster| {
+                build_pipeline_head_worker(
+                    id,
+                    STAGE_POOL_TAG,
+                    Arc::clone(&head_model),
+                    layout,
+                    &kv_cache_layout,
+                    &kv_shares,
+                    std::rc::Rc::clone(&head_store),
+                    head_config.clone(),
+                    head_log_dir.clone(),
+                    PP_STAGE_POOL,
+                    &head_gpu,
+                    std::rc::Rc::clone(cluster),
+                    back_probe.clone(),
+                )
+            },
+        ))
     }
 }
 
+/// A stage model picked at run time.
+pub(super) type StageModel = Arc<dyn IterwiseUnifiedModel>;
+
 /// A built pipeline, whatever its arch: the stage models, the head's sizing and
 /// each stage's own cache (what a PD hand-off sends).
-pub(super) struct BuiltPipeline<S> {
-    pub(super) stages: Vec<Arc<S>>,
+pub(super) struct BuiltPipeline {
+    pub(super) stages: Vec<Arc<StageModel>>,
     pub(super) layout: PipelineLayout,
     /// Each stage's KV cache layout, in stage order.
     pub(super) stage_layouts: Vec<KvCacheLayout>,
@@ -179,208 +209,44 @@ fn max_hop_bytes<S: IterwiseUnifiedModel>(
         .max()
 }
 
-/// What to do with a [`BuiltPipeline`]: generic over the stage model, so a pp
-/// deployment and a pd deployment's prefill pool take any pipeline arch alike.
-pub(super) trait PipelineVisitor {
-    type Out;
-    fn visit<S: IterwiseUnifiedModel + 'static>(
-        self,
-        pipeline: BuiltPipeline<S>,
-    ) -> anyhow::Result<Self::Out>;
-}
-
-/// The stages and the pipeline's facts as `visitor`s take them, without a
-/// back-pass probe.
-fn built_pipeline<S: IterwiseUnifiedModel>(
-    stages: Vec<Arc<S>>,
-    kv_cache_layout: KvCacheLayout,
-    kv_shares: PipelineKvShares,
-    activation_bytes_per_token: u64,
-    worker_config: &WorkerConfig,
-) -> anyhow::Result<BuiltPipeline<S>> {
-    let stage_layouts: Vec<KvCacheLayout> =
-        stages.iter().map(|stage| stage.kv_cache_layout()).collect();
-    Ok(BuiltPipeline {
-        max_hop_bytes: max_hop_bytes(
-            &stages,
-            activation_bytes_per_token,
-            worker_config.max_batch_tokens,
-        ),
-        layout: PipelineLayout {
-            depth: stages.len() as u16,
-            activation_bytes_per_token,
-            tier_bytes: tier_bytes(
-                stage_layouts.iter().map(TierBytes::of_layout).collect(),
-                &kv_shares.unique,
-                worker_config,
-            )?,
-        },
-        stages,
-        stage_layouts,
-        kv_cache_layout,
-        kv_shares,
-        back_probe: None,
-    })
-}
-
-/// Build the pipeline-parallel stage models of `arch` and hand them to
-/// `visitor`. Fails for an arch with no pipeline-parallel stage model.
-/// `scope` is held while the stages are built (a pool's backend overrides)
-/// and dropped before `visitor` runs.
-pub(super) fn build_pipeline<V: PipelineVisitor, G>(
+/// Build the pipeline-parallel stage models of `arch`. Fails for an arch with
+/// no pipeline-parallel stage model.
+pub(super) fn build_pipeline(
     arch: &IterArchSel,
     gpu_name: &str,
     model_name: &str,
     bridge: &PerfApiBridge,
     worker_config: &WorkerConfig,
-    scope: impl FnOnce() -> G,
-    visitor: V,
-) -> anyhow::Result<V::Out> {
-    let guard = scope();
-    // Every arch whose stages expose `stage_kv_cache_layouts`.
-    macro_rules! visit_pipeline {
-        ($pipeline:expr) => {{
-            let pipeline = $pipeline;
-            drop(guard);
-            visitor.visit(built_pipeline(
-                pipeline.stages().to_vec(),
-                pipeline.pipeline_kv_cache_layout(),
-                pipeline.pipeline_kv_shares(),
-                pipeline.activation_bytes_per_token(),
-                worker_config,
-            )?)
-        }};
-    }
-    if arch.model().unison {
-        let pipeline = unison::pipeline(arch, gpu_name, model_name, bridge)?;
-        let built = built_pipeline(
-            pipeline.stages.into_iter().map(Arc::new).collect(),
-            pipeline.kv_cache_layout,
-            pipeline.kv_shares,
-            pipeline.activation_bytes_per_token,
-            worker_config,
-        )?;
-        drop(guard);
-        // As the hand-written pipelines: only an arch with a back pass probes it.
-        let back_probe = (worker_config.back_batching.is_some()
-            && pipeline.whole.back_pass_window().is_some())
-        .then(|| model_probe(Arc::new(pipeline.whole), 1));
-        return visitor.visit(BuiltPipeline {
-            back_probe,
-            ..built
-        });
-    }
-    match arch {
-        sel @ IterArchSel::MinimaxM4Pp { .. } => {
-            visit_pipeline!(arch_build::minimax_m4_pp(
-                sel, gpu_name, model_name, bridge
-            )?)
-        }
-        sel @ IterArchSel::ErgoVllmMxfp4Pp { .. } => {
-            visit_pipeline!(arch_build::ergo_vllm_mxfp4_pp(
-                sel, gpu_name, model_name, bridge
-            )?)
-        }
-        IterArchSel::Glm52VllmNvfp4PpDsaMoe { .. } => {
-            visit_pipeline!(arch_build::glm52_vllm_nvfp4_pp_dsa_moe(
-                arch, gpu_name, model_name, bridge
-            )?)
-        }
-        IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe { .. }
-        | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe { .. } => {
-            visit_pipeline!(arch_build::glm53_flash_vllm_fp8_pp_kda_dsa_moe(
-                arch, gpu_name, model_name, bridge
-            )?)
-        }
-        IterArchSel::DeepseekV41VllmPp { .. } => {
-            let pipeline = Arc::new(arch_build::deepseek_v41_vllm_pp(
-                arch, gpu_name, model_name, bridge,
-            )?);
-            // Each stage sizes what it sends (`pipeline_send_bytes`); the
-            // per-token size is the hidden-state fallback.
-            let built = built_pipeline(
-                pipeline.stages().to_vec(),
-                pipeline.pipeline_kv_cache_layout(),
-                pipeline.pipeline_kv_shares(),
-                pipeline.activation_bytes_per_token(),
-                worker_config,
-            )?;
-            drop(guard);
-            visitor.visit(BuiltPipeline {
-                back_probe: worker_config
-                    .back_batching
-                    .map(|_| model_probe(Arc::clone(&pipeline), 1)),
-                ..built
-            })
-        }
-        other => bail!("pp: arch {other:?} has no pipeline-parallel stage model"),
-    }
-}
-
-/// A pp deployment's flow: `replicas` pipelines of the built stages, each
-/// head admitting and decoding its own requests.
-struct AssemblePipelines<'a> {
-    store: SharedRequests,
-    worker_config: WorkerConfig,
-    log_dir: Option<PathBuf>,
-    gpu_name: String,
-    replicas: u16,
-    placement: PpPlacement,
-    bridge: &'a PerfApiBridge,
-}
-
-impl PipelineVisitor for AssemblePipelines<'_> {
-    type Out = Box<dyn Flow>;
-
-    fn visit<S: IterwiseUnifiedModel + 'static>(
-        self,
-        pipeline: BuiltPipeline<S>,
-    ) -> anyhow::Result<Box<dyn Flow>> {
-        let BuiltPipeline {
-            stages,
-            layout,
-            kv_cache_layout,
-            kv_shares,
-            back_probe,
-            max_hop_bytes,
-            ..
-        } = pipeline;
-        let head_model = Arc::clone(&stages[0]);
-        let head_store = std::rc::Rc::clone(&self.store);
-        let head_log_dir = self.log_dir.clone();
-        let head_gpu = self.gpu_name.clone();
-        let head_config = self.worker_config.clone();
-        Ok(assemble_pp_flow(
+) -> anyhow::Result<BuiltPipeline> {
+    let pipeline = unison::pipeline(arch, gpu_name, model_name, bridge)?;
+    let stages: Vec<Arc<StageModel>> = pipeline.stages.into_iter().map(Arc::new).collect();
+    let stage_layouts: Vec<KvCacheLayout> =
+        stages.iter().map(|stage| stage.kv_cache_layout()).collect();
+    // Only an arch with a back pass probes it.
+    let back_probe = (worker_config.back_batching.is_some()
+        && pipeline.whole.back_pass_window().is_some())
+    .then(|| model_probe(Arc::new(pipeline.whole), 1));
+    Ok(BuiltPipeline {
+        max_hop_bytes: max_hop_bytes(
             &stages,
-            self.store,
-            self.worker_config,
-            self.log_dir,
-            self.gpu_name.clone(),
-            PpStagePoolConfig {
-                replicas: self.replicas,
-                depth: layout.depth,
-                placement: self.placement,
-            },
-            build_activation_cost(&self.gpu_name, max_hop_bytes, self.bridge)?,
-            move |id, cluster| {
-                build_pipeline_head_worker(
-                    id,
-                    STAGE_POOL_TAG,
-                    Arc::clone(&head_model),
-                    layout,
-                    &kv_cache_layout,
-                    &kv_shares,
-                    std::rc::Rc::clone(&head_store),
-                    head_config.clone(),
-                    head_log_dir.clone(),
-                    PP_STAGE_POOL,
-                    &head_gpu,
-                    std::rc::Rc::clone(cluster),
-                    back_probe.clone(),
-                )
-            },
-        ))
-    }
+            pipeline.activation_bytes_per_token,
+            worker_config.max_batch_tokens,
+        ),
+        layout: PipelineLayout {
+            depth: stages.len() as u16,
+            activation_bytes_per_token: pipeline.activation_bytes_per_token,
+            tier_bytes: tier_bytes(
+                stage_layouts.iter().map(TierBytes::of_layout).collect(),
+                &pipeline.kv_shares.unique,
+                worker_config,
+            )?,
+        },
+        stages,
+        stage_layouts,
+        kv_cache_layout: pipeline.kv_cache_layout,
+        kv_shares: pipeline.kv_shares,
+        back_probe,
+    })
 }
 
 /// What each GPU stores in and reads from a host tier, from every stage's

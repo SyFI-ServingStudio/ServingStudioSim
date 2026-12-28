@@ -58,7 +58,7 @@ Slot index = **fixed traversal visit order** (INV-2). Compile and eval share the
 *same* walk, so the indices line up by construction:
 
 - **`CostTreeBuilder`** (compile): `builder.leaf(name, kind, config)` mints the
-  next slot and returns a `CostNode::Leaf(slot)`. Each layer's hand-written
+  next slot and returns a `CostNode::Leaf(slot)`. Each layer's
   `compile` assembles its `CostNode` subtree around these, mirroring its lookup.
 - **`Evaluator`** (eval): `evaluator.push(metrics, make_input)` writes the next
   leaf's `LeafMetrics` into `buf[cursor]` and advances. `eval` must push leaves in

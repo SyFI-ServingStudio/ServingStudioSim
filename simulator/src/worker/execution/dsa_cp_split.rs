@@ -5,7 +5,7 @@
 //! Water-fill: each rank `r` already carries DSA work `base_r` this step (its
 //! decodes and DP chunks, and the segments of earlier context-parallel
 //! chunks) and would take the chunk at a marginal cost `slope_r` per token,
-//! both priced by the model's DSA worklet. The shares level every rank at one
+//! both priced by the model's DSA attention. The shares level every rank at one
 //! finish `L`: `x_r = max(0, (L - base_r) / slope_r)` with `sum x_r = append`,
 //! found by bisection; shares are floored and the remainder goes to the rank
 //! with the largest share.

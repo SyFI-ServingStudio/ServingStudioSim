@@ -81,7 +81,7 @@ fn selector(tag: &str, model_config: &str, params: &Value) -> IterArchSel {
     let mut arch: Map<String, Value> = schema["arch_common"].as_array().unwrap().iter().chain(own.as_array().unwrap())
         .filter_map(|param| Some((param["name"].as_str()?.to_string(), param.get("default")?.clone()))).collect();
     let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config").join(model_config);
-    arch.extend([("type".into(), tag.into()), ("unison".into(), true.into()), ("model_config".into(), config.to_str().unwrap().into())]);
+    arch.extend([("type".into(), tag.into()), ("model_config".into(), config.to_str().unwrap().into())]);
     arch.extend(params.as_object().unwrap().clone());
     serde_json::from_value(Value::Object(arch)).unwrap_or_else(|error| panic!("{tag} {params}: {error}"))
 }

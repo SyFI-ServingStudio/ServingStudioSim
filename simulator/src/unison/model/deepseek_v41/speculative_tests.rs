@@ -12,19 +12,15 @@ use crate::arch_selector::routing::resolve_routing_source;
 use crate::contract::{SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
 use crate::unison::model::deepseek_v41::deepinfer_dflash::DeepInferSampling;
 use crate::unison::model::deepseek_v41::engram_fetch::EngramFetch;
-use crate::arch::deepseek_v41_vllm as tp_arch;
 use crate::unison::model::deepseek_v41::config::DeepseekV41VllmParallel;
-use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe as dp_arch;
 use crate::unison::model::deepseek_v41::data_parallel::{DeepInferEngine, DeepseekV41VllmDpParallel};
-use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe_dspark as dp_draft_arch;
 use crate::unison::model::deepseek_v41::deepinfer_dflash::DflashDeepInfer;
-use crate::arch::deepseek_v41_vllm_dspark as draft_arch;
 use crate::unison::model::deepseek_v41::dspark::DsparkCfg;
 use crate::arch_selector::config::RoutingKind;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::PerfApiBridge;
 use crate::unison::batch::{BatchStep, RowCountSource};
-use crate::unison::model::arch_comparison::{accepted_or_why, exact_totals, slot_keys, speculative_answers, tree_from, Evaluated};
+use crate::unison::model::arch_comparison::{accepted_or_why, exact_totals, missing_profile_rows, slot_keys, speculative_answers, tree_from, Evaluated};
 use crate::unison::model::deepseek_v41::config as deepseek_v41_config;
 
 const DRAFT_TOKENS: u32 = 5;
@@ -102,29 +98,7 @@ fn cases() -> Vec<Case> {
     ]
 }
 
-fn build_original(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> Box<dyn SpeculativeUnifiedModel> {
-    let (model, dspark, draft) = (model_cfg(), dspark(), draft_demand());
-    match &case.parallel {
-        Parallel::Tensor(parallel) => {
-            let target = tp_arch::build_configs(&model, parallel, demand).unwrap();
-            let configs = draft_arch::build_configs(&model, &dspark, parallel, target, &draft, DRAFT_TOKENS).unwrap();
-            Box::new(draft_arch::build("v41".into(), draft_arch::resolve_configs(configs), bridge).unwrap())
-        }
-        Parallel::Data(parallel, fetch, dflash) => {
-            let mut target = dp_arch::build_configs(&model, parallel, demand).unwrap();
-            if !fetch.fetches() {
-                target.engram_prefetch = None;
-            }
-            if *fetch == EngramFetch::None {
-                std::iter::once(&mut target.layer0).chain(target.bodies.iter_mut()).filter_map(|layer| layer.engram.as_mut()).for_each(|engram| engram.consumer = false);
-            }
-            let configs = dp_draft_arch::build_configs(&model, &dspark, parallel, target, &draft, DRAFT_TOKENS, *dflash).unwrap();
-            Box::new(dp_draft_arch::build("v41".into(), dp_draft_arch::resolve_configs(configs), bridge).unwrap())
-        }
-    }
-}
-
-fn build_unison(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> DeepseekV41SpeculativeModel {
+fn build_model(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> DeepseekV41SpeculativeModel {
     let (model, dspark, draft) = (model_cfg(), dspark(), draft_demand());
     let deployment = match &case.parallel {
         Parallel::Tensor(parallel) => Deployment::tensor_parallel_dspark(&model, parallel, demand, &dspark, &draft, DRAFT_TOKENS),
@@ -212,17 +186,15 @@ fn evaluate(model: &dyn SpeculativeUnifiedModel, input: &SpeculativeArchInput) -
 // ───────────────────────── Structure and batches ─────────────────────────
 
 #[test]
-fn speculative_structure_matches_original_arch() {
+fn speculative_structure_matches_golden() {
     let mut golden = open_golden("speculative_structure_matches_original_arch");
     let bridge = PerfApiBridge::structure_only();
     let demand = uniform_demand();
     for case in cases() {
-        let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
-        golden.original_kernels(case.name, &tree_from(before.cost_log_manifest()));
-        golden.check_no_other_kernels(case.name, after.compiled.tree());
-        golden.original_answer(case.name, speculative_answers(before.as_ref()));
-        golden.check_answer(case.name, speculative_answers(&after));
-        let ranks = before.num_attn_dp_groups() as usize;
+        let model = build_model(&case, &demand, &bridge);
+        golden.check_no_other_kernels(case.name, model.compiled.tree());
+        golden.check_answer(case.name, speculative_answers(&model));
+        let ranks = model.num_attn_dp_groups() as usize;
         let full = |kv_len: u32, query_len: u32| step(vec![group(&[], vec![SpeculativeDecodeInput { kv_len, query_len, committed_rows: 1 }]); ranks]);
         let mut wrong_width = full(900, VERIFY);
         wrong_width.draft_tokens = 4;
@@ -234,8 +206,7 @@ fn speculative_structure_matches_original_arch() {
         let rejected = [wrong_width, missing_group, wrong_rows, full(900, 3), full(900, VERIFY + 1), full(case.max_model_len() + 1, VERIFY)];
         let inputs: Vec<_> = batches(&case).into_iter().map(|(_, batch)| batch).chain(rejected).collect();
         let context = format!("{} check_input", case.name);
-        golden.original_answer(&context, accepted_or_why(&inputs, |input| before.check_input(input)));
-        golden.check_answer(&context, accepted_or_why(&inputs, |input| after.check_input(input)));
+        golden.check_answer(&context, accepted_or_why(&inputs, |input| model.check_input(input)));
     }
     golden.finish();
 }
@@ -244,7 +215,7 @@ fn speculative_structure_matches_original_arch() {
 #[test]
 fn every_request_drafts_a_block_padded_to_the_graph() {
     let case = &cases()[0];
-    let rules = build_unison(case, &uniform_demand(), &PerfApiBridge::structure_only()).deployment.batch_rules();
+    let rules = build_model(case, &uniform_demand(), &PerfApiBridge::structure_only()).deployment.batch_rules();
     // The first request count that needs padding.
     let live = (3..64).find(|&live| rules.graphs.full_decode_requests(live, VERIFY).unwrap() > live).unwrap();
     let padded = rules.graphs.full_decode_requests(live, VERIFY).unwrap();
@@ -270,22 +241,21 @@ fn v41_speculative_metrics_match() {
     let demand = corpus_demand(DSPARK_CAPTURE, VERIFY);
     let mut golden = open_golden("v41_speculative_metrics_match");
     for case in cases().into_iter().filter(|case| case.name != EPLB_CASE) {
-        let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
+        let model = build_model(&case, &demand, &bridge);
         let mut active = BTreeSet::new();
         for (name, batch) in batches(&case) {
             let context = format!("{} {name}", case.name);
-            let (expected, actual) = (evaluate(before.as_ref(), &batch), evaluate(&after, &batch));
-            golden.original(&context, &expected);
+            let actual = evaluate(&model, &batch);
             golden.check(&context, &actual);
             let priced = ["decode_64", "decode_65_above_graph", "prefill_2048", "mixed", "mixed_large"].contains(&name).then_some(&bridge);
-            check_launches(&context, &after.compiled, &after.valid_batch(&batch), &actual, priced);
+            check_launches(&context, &model.compiled, &model.valid_batch(&batch), &actual, priced);
             let exact = exact_totals(&actual.tree.root, &actual.slots)[0];
-            let scheduled = after.compiled.schedule_from_slots(&actual.slots).total_ms;
+            let scheduled = model.compiled.schedule_from_slots(&actual.slots).total_ms;
             assert!((scheduled - exact).abs() <= 1e-12 * exact, "{context}: 按 stream 排 {scheduled} vs cost tree {exact}");
             active.extend(active_keys(&actual));
         }
-        let never: Vec<_> = slot_keys(after.compiled.tree()).into_iter().filter(|key| !active.contains(key)).collect::<BTreeSet<_>>().into_iter().collect();
-        println!("{}: slots {} → {}；批次没走到的 (kind, config) {}：{never:#?}", case.name, before.cost_log_manifest().slots.len(), after.compiled.n_slots(), never.len());
+        let never: Vec<_> = slot_keys(model.compiled.tree()).into_iter().filter(|key| !active.contains(key)).collect::<BTreeSet<_>>().into_iter().collect();
+        println!("{}: slots {}；批次没走到的 (kind, config) {}：{never:#?}", case.name, model.compiled.n_slots(), never.len());
     }
     golden.finish();
 }
@@ -295,13 +265,7 @@ fn v41_speculative_metrics_match() {
 fn v41_speculative_missing_profile_rows() {
     let demand = corpus_demand(DSPARK_CAPTURE, VERIFY);
     for case in cases() {
-        let missing = |build: &dyn Fn(&PerfApiBridge)| {
-            let bridge = PerfApiBridge::new().unwrap();
-            bridge.enable_dry_run();
-            build(&bridge);
-            bridge.take_dry_run_report().iter().filter(|entry| entry.missing > 0).map(|entry| format!("{} {}/{}", entry.kind, entry.missing, entry.total)).collect::<BTreeSet<_>>()
-        };
-        println!("{}: 缺行 原 {:?}  DSL {:?}", case.name, missing(&|bridge| drop(build_original(&case, &demand, bridge))), missing(&|bridge| drop(build_unison(&case, &demand, bridge))));
+        println!("{}: 缺行 {:?}", case.name, missing_profile_rows(|bridge| drop(build_model(&case, &demand, bridge))));
     }
 }
 
@@ -320,12 +284,11 @@ fn v41_speculative_eval_time() {
     let bridge = PerfApiBridge::new().unwrap();
     let demand = corpus_demand(DSPARK_CAPTURE, VERIFY);
     for case in cases().into_iter().filter(|case| ["tp4_dspark", "dp4_dspark", "dp4_dflash"].contains(&case.name)) {
-        let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
+        let model = build_model(&case, &demand, &bridge);
         for (name, batch) in batches(&case).into_iter().filter(|(name, _)| ["decode_43_above_edge", "mixed_large"].contains(name)) {
             let (mut slots, mut scratch) = (Vec::new(), Vec::new());
-            let before_us = median_us(|| { std::hint::black_box(before.eval_speculative_iter(&batch, &mut slots, &mut scratch)); });
-            let after_us = median_us(|| { std::hint::black_box(after.eval_speculative_iter(&batch, &mut slots, &mut scratch)); });
-            println!("{} {name}: slots {} → {}  median {before_us:.2} → {after_us:.2} us", case.name, before.cost_log_manifest().slots.len(), after.compiled.n_slots());
+            let eval_us = median_us(|| { std::hint::black_box(model.eval_speculative_iter(&batch, &mut slots, &mut scratch)); });
+            println!("{} {name}: slots {}  median {eval_us:.2} us", case.name, model.compiled.n_slots());
         }
     }
 }

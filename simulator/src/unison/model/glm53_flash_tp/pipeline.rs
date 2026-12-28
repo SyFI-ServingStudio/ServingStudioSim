@@ -6,7 +6,7 @@
 //! output and mixing coefficients, while the bytes sent are the residual stream's alone.
 
 use crate::contract::UnifiedArchInput;
-use crate::unison::model::glm53_flash_config::{hybrid_block_tokens, hybrid_kv_cache_layout, normalize_input};
+use crate::unison::model::glm53_flash_config::{hybrid_block_tokens, hybrid_kv_cache_layout, check_input};
 use crate::unison::model::glm53_flash_config::Glm53FlashWeightPlacement;
 use crate::unison::model::glm53_flash_config::{Glm53FlashModelCfg, Glm53FlashVllmParallel};
 use crate::timing::bridge::DType;
@@ -30,7 +30,7 @@ pub struct Batches {
 
 impl PipelineBatches for Batches {
     fn iteration_batch(&self, input: &UnifiedArchInput) -> Result<IterationBatch, String> {
-        normalize_input(input, self.max_model_len, &self.cudagraph_capture_sizes)?;
+        check_input(input, self.max_model_len)?;
         Ok(graph_batch(input, &self.cudagraph_capture_sizes))
     }
     fn logs_decode_kv_lens(&self) -> bool {

@@ -21,7 +21,6 @@ use std::sync::Arc;
 
 use anyhow::{ensure, Context};
 
-use crate::arch::build as arch_build;
 use crate::arch_selector::config::FfnArchSel;
 use crate::common::{Fabric, SharedRequests};
 use crate::deployment::config::AfdConfig;
@@ -146,58 +145,35 @@ impl Deployment for AfdDeployment {
             attn_spec.fp8,
             ffn_spec.fp8,
         );
+        let attn_model = {
+            let _scope = bridge.with_backend_overrides("attn", cfg.backends.get("attn"));
+            Arc::new(unison::attention_side(&ag.arch, &ag.gpu, MODEL_NAME, bridge)?)
+        };
+        let ffn_model = {
+            let _scope = bridge.with_backend_overrides("ffn", cfg.backends.get("ffn"));
+            Arc::new(unison::ffn_side(&fg.arch, &fg.gpu, MODEL_NAME, bridge)?)
+        };
+        // The slots are independent micro-batches addressed by index, not tied to
+        // layers, so one layer is enough.
         ensure!(
-            attn_spec.unison == ffn_spec.unison,
-            "afd: set `unison` alike on the attn and ffn archs (attn={}, ffn={})",
-            attn_spec.unison,
-            ffn_spec.unison,
+            crate::contract::AttnLayerwiseModel::num_layers(&*attn_model) >= 1,
+            "afd: model must have ≥1 layer"
         );
-        macro_rules! assemble {
-            ($build_attn:path, $build_ffn:path) => {{
-                let attn_model = {
-                    let _scope = bridge.with_backend_overrides("attn", cfg.backends.get("attn"));
-                    Arc::new($build_attn(&ag.arch, &ag.gpu, MODEL_NAME, bridge)?)
-                };
-                let ffn_model = {
-                    let _scope = bridge.with_backend_overrides("ffn", cfg.backends.get("ffn"));
-                    Arc::new($build_ffn(&fg.arch, &fg.gpu, MODEL_NAME, bridge)?)
-                };
-                // The 3-slot ring needs ≥1 layer; (unlike the plan's ≥3, this M2
-                // design does not assume a slot↔layer bijection — slots are
-                // independent micro-batches addressed by index, so a small num_layers
-                // is fine. Real Qwen3-MoE has dozens.)
-                ensure!(
-                    crate::contract::AttnLayerwiseModel::num_layers(&*attn_model) >= 1,
-                    "afd: model must have ≥1 layer"
-                );
-                Ok(assemble_afd_flow(
-                    attn_model,
-                    ffn_model,
-                    store,
-                    attn_wc,
-                    ffn_wc,
-                    ag.gpu.clone(),
-                    fg.gpu.clone(),
-                    ag.replicas,
-                    fg.replicas,
-                    cost,
-                    // Per-building-block cost_log goes under the run's log_dir, same
-                    // as a colocated run (the workers tag rows `attn` / `ffn`).
-                    Some(cfg.io.log_dir.clone()),
-                ))
-            }};
-        }
-        if attn_spec.unison {
-            return assemble!(unison::attention_side, unison::ffn_side);
-        }
-        match &fg.arch {
-            FfnArchSel::Qwen3FfnMoe { .. } => {
-                assemble!(arch_build::qwen3_attn, arch_build::qwen3_ffn_moe)
-            }
-            FfnArchSel::Qwen3Fp8FfnMoe { .. } => {
-                assemble!(arch_build::qwen3_attn, arch_build::qwen3_fp8_ffn_moe)
-            }
-        }
+        Ok(assemble_afd_flow(
+            attn_model,
+            ffn_model,
+            store,
+            attn_wc,
+            ffn_wc,
+            ag.gpu.clone(),
+            fg.gpu.clone(),
+            ag.replicas,
+            fg.replicas,
+            cost,
+            // Per-building-block cost_log goes under the run's log_dir, same
+            // as a colocated run (the workers tag rows `attn` / `ffn`).
+            Some(cfg.io.log_dir.clone()),
+        ))
     }
 }
 

@@ -1,5 +1,5 @@
 //! Every arch deployment a tracked preset uses (`tests/golden/arch/deployments.json`, written by `deployments.py` beside it), built
-//! through the entries a run builds it with: the hand-written arch with `unison: false`, the DSL program with `unison: true`.
+//! through the entries a run builds it with.
 //!
 //! One golden file and one test per arch type. Each deployment is compared on the kernels it builds, on every answer of its contract,
 //! on which batches it accepts and on what those batches run. Where profile.db lacks rows, the kernels and their Inputs are compared
@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -17,13 +16,11 @@ use super::model::arch_comparison::{
 };
 use super::model::golden::Golden;
 use super::model::qwen3_moe::tests::{compare_attention_side, compare_ffn_side};
-use crate::arch::build;
 use crate::arch_selector::build::{build_attn_model, build_ffn_model, build_iter_model, build_speculative_iter_model, builds_speculative_model};
 use crate::arch_selector::config::IterArchSel;
 use crate::contract::{
     ArchGroupInput, IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel, UnifiedArchInput,
 };
-use crate::contract::kv_layout::{KvCacheLayout, PipelineKvShares};
 use crate::timing::PerfApiBridge;
 use crate::unison::deployment;
 
@@ -39,23 +36,16 @@ struct Deployment {
     arch: Map<String, Value>,
     /// The worker's `max_batch_tokens`, for the archs that size buffers by it.
     step_tokens: Option<u32>,
-    /// Backend overrides by role, whose names start with the model's. A role is a slot of the hand-written arch.
+    /// Backend overrides by role, whose names start with the model's.
     backends: Option<HashMap<String, Vec<String>>>,
-    /// The same overrides by the DSL program's slots.
-    #[serde(skip)]
-    dsl_backends: Option<HashMap<String, Vec<String>>>,
     presets: Vec<String>,
 }
 
 fn listed() -> Listed {
     let mut listed: Listed = golden_input("deployments.json");
-    let mut dsl_backends: HashMap<String, HashMap<String, Vec<String>>> = golden_input("dsl_backends.json");
-    for (name, deployment) in &mut listed.deployments {
+    for deployment in listed.deployments.values_mut() {
         deployment.arch = opened(&deployment.arch, &listed.cudagraph_capture_sizes);
-        deployment.dsl_backends = dsl_backends.remove(name);
-        assert_eq!(deployment.backends.is_some(), deployment.dsl_backends.is_some(), "{name}: dsl_backends.json gives a preset's backend overrides under the DSL program's slot names");
     }
-    assert!(dsl_backends.is_empty(), "dsl_backends.json: no such deployment: {:?}", dsl_backends.keys());
     listed
 }
 
@@ -76,13 +66,14 @@ struct Options {
     arch: Map<String, Value>,
     step_tokens: Option<u32>,
     options: Vec<ArchOption>,
+    /// Options the arch no longer has: the golden file keeps their numbers until it is recorded again.
+    #[serde(default)]
+    retired: Vec<ArchOption>,
 }
 
 #[derive(Deserialize)]
 struct ArchOption {
     set: Map<String, Value>,
-    /// `unison::deployment` has no program for it, and its error names this. Only the hand-written numbers are recorded.
-    dsl_refuses: Option<String>,
 }
 
 /// The params with capture-size lists written out and files as this machine opens them.
@@ -108,7 +99,7 @@ impl Deployment {
     }
 
     /// The selector a run parses: every param the list leaves out at its schema default.
-    fn selector<Selector: serde::de::DeserializeOwned>(&self, unison: bool) -> Selector {
+    fn selector<Selector: serde::de::DeserializeOwned>(&self) -> Selector {
         let schema = crate::schema::list_params();
         let own = ["iter_wise", "layer_wise_attn", "layer_wise_ffn"].iter().find_map(|contract| schema["providers"]["arch"][*contract].get(self.tag())).unwrap();
         let mut arch = Map::new();
@@ -118,7 +109,6 @@ impl Deployment {
             }
         }
         arch.extend(self.arch.clone());
-        arch.insert("unison".into(), unison.into());
         serde_json::from_value(Value::Object(arch)).unwrap()
     }
 
@@ -177,139 +167,64 @@ fn speculative_step(groups: u16, pattern: &[ArchGroupInput], width: u32) -> Spec
 
 // ───────────────────────── one model ─────────────────────────
 
-/// Gives one side of a comparison to the golden file.
-#[derive(Clone, Copy, PartialEq)]
-enum Side {
-    HandWritten,
-    Dsl,
+fn check_steps<Step>(golden: &mut Golden, name: &str, steps: &[(&str, Step)], accepts: impl Fn(&Step) -> bool) {
+    golden.check_answer(&format!("{name} check_input"), steps.iter().map(|(batch, step)| (batch.to_string(), Value::Bool(accepts(step)))).collect::<Map<_, _>>());
 }
 
-impl Side {
-    fn answer(self, golden: &mut Golden, context: &str, answer: Value) {
-        match self {
-            Side::HandWritten => golden.original_answer(context, answer),
-            Side::Dsl => golden.check_answer(context, answer),
-        }
+fn check_iterwise(golden: &mut Golden, name: &str, model: &dyn IterwiseUnifiedModel, longest: u32) {
+    golden.check_answer(name, iterwise_answers(model));
+    golden.check_no_other_kernels(name, &tree_from(model.cost_log_manifest()));
+    let steps: Vec<_> = batches(longest).into_iter().map(|(batch, groups)| (batch, step(model.num_attn_dp_groups(), &groups))).collect();
+    check_steps(golden, name, &steps, |step| model.check_input(step).is_ok());
+    for (batch, step) in steps.iter().filter(|(_, step)| model.check_input(step).is_ok()) {
+        golden.check(&format!("{name} {batch}"), &Evaluated::iterwise(model, tree_from(model.cost_log_manifest()), step));
     }
+}
 
-    fn evaluation(self, golden: &mut Golden, context: &str, evaluated: &Evaluated) {
-        match self {
-            Side::HandWritten => golden.original(context, evaluated),
-            Side::Dsl => golden.check(context, evaluated),
-        }
-    }
-
-    /// Some hand-written archs also build slots no batch runs, so only a kernel of the DSL program's own is an error.
-    fn kernels(self, golden: &mut Golden, context: &str, manifest: crate::timing::CostManifest) {
-        match self {
-            Side::HandWritten => golden.original_kernels(context, &tree_from(manifest)),
-            Side::Dsl => golden.check_no_other_kernels(context, &tree_from(manifest)),
-        }
-    }
-
-    fn iterwise(self, golden: &mut Golden, name: &str, model: &dyn IterwiseUnifiedModel, longest: u32) {
-        self.answer(golden, name, iterwise_answers(model));
-        self.kernels(golden, name, model.cost_log_manifest());
-        let steps: Vec<_> = batches(longest).into_iter().map(|(batch, groups)| (batch, step(model.num_attn_dp_groups(), &groups))).collect();
-        self.answer(golden, &format!("{name} check_input"), steps.iter().map(|(batch, step)| (batch.to_string(), Value::Bool(model.check_input(step).is_ok()))).collect::<Map<_, _>>().into());
-        for (batch, step) in steps.iter().filter(|(_, step)| model.check_input(step).is_ok()) {
-            self.evaluation(golden, &format!("{name} {batch}"), &Evaluated::iterwise(model, tree_from(model.cost_log_manifest()), step));
-        }
-    }
-
-    fn speculative(self, golden: &mut Golden, name: &str, model: &dyn SpeculativeUnifiedModel, draft_tokens: u32) {
-        self.answer(golden, name, speculative_answers(model));
-        self.kernels(golden, name, model.cost_log_manifest());
-        let steps: Vec<_> = batches(model.max_model_len()).into_iter().map(|(batch, groups)| (batch, speculative_step(model.num_attn_dp_groups(), &groups, draft_tokens + 1))).collect();
-        self.answer(golden, &format!("{name} check_input"), steps.iter().map(|(batch, step)| (batch.to_string(), Value::Bool(model.check_input(step).is_ok()))).collect::<Map<_, _>>().into());
-        for (batch, step) in steps.iter().filter(|(_, step)| model.check_input(step).is_ok()) {
-            let evaluated = Evaluated::new(tree_from(model.cost_log_manifest()), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(step, slots, scratch, inputs));
-            self.evaluation(golden, &format!("{name} {batch}"), &evaluated);
-        }
-    }
-
-    fn pipeline(self, golden: &mut Golden, name: &str, pipeline: &PipelineFacts, longest: u32) {
-        let steps: Vec<_> = batches(longest).into_iter().map(|(batch, groups)| (batch, step(pipeline.stages[0].num_attn_dp_groups(), &groups))).collect();
-        self.answer(golden, &format!("{name} pipeline"), json!({
-            "kv_cache_layout": pipeline.kv_cache_layout,
-            "kv_shares": format!("{:?}", pipeline.kv_shares),
-            // The original counts an Ergo row crossing a stage as 4 bytes per hidden value, and at one stage too. The DSL program
-            // corrects it on purpose, and `model::ergo::tests` holds that number.
-            "activation_bytes_per_token": (!name.starts_with("ergo")).then_some(pipeline.activation_bytes_per_token),
-            "stages": pipeline.stages.iter().map(|stage| iterwise_answers(&**stage)).collect::<Vec<_>>(),
-            "send_bytes": pipeline.stages.iter().map(|stage| steps.iter().map(|(batch, step)| (batch.to_string(), json!(stage.pipeline_send_bytes(step)))).collect::<Map<_, _>>()).collect::<Vec<_>>(),
-        }));
+fn check_speculative(golden: &mut Golden, name: &str, model: &dyn SpeculativeUnifiedModel, draft_tokens: u32) {
+    golden.check_answer(name, speculative_answers(model));
+    golden.check_no_other_kernels(name, &tree_from(model.cost_log_manifest()));
+    let steps: Vec<_> = batches(model.max_model_len()).into_iter().map(|(batch, groups)| (batch, speculative_step(model.num_attn_dp_groups(), &groups, draft_tokens + 1))).collect();
+    check_steps(golden, name, &steps, |step| model.check_input(step).is_ok());
+    for (batch, step) in steps.iter().filter(|(_, step)| model.check_input(step).is_ok()) {
+        let evaluated = Evaluated::new(tree_from(model.cost_log_manifest()), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(step, slots, scratch, inputs));
+        golden.check(&format!("{name} {batch}"), &evaluated);
     }
 }
 
 /// What a pipeline deployment asks beyond the iter-wise contract (`deployment::pp`).
-struct PipelineFacts {
-    stages: Vec<Arc<dyn IterwiseUnifiedModel>>,
-    kv_cache_layout: KvCacheLayout,
-    kv_shares: PipelineKvShares,
-    activation_bytes_per_token: u64,
-}
-
-fn hand_written_pipeline(selector: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge) -> Option<PipelineFacts> {
-    macro_rules! facts {
-        ($pipeline:expr) => {{
-            let pipeline = $pipeline.unwrap();
-            PipelineFacts {
-                stages: pipeline.stages().iter().map(|stage| stage.clone() as Arc<dyn IterwiseUnifiedModel>).collect(),
-                kv_cache_layout: pipeline.pipeline_kv_cache_layout(),
-                kv_shares: pipeline.pipeline_kv_shares(),
-                activation_bytes_per_token: pipeline.activation_bytes_per_token(),
-            }
-        }};
-    }
-    Some(match selector {
-        IterArchSel::MinimaxM4Pp { .. } => facts!(build::minimax_m4_pp(selector, gpu, name, bridge)),
-        IterArchSel::ErgoVllmMxfp4Pp { .. } => facts!(build::ergo_vllm_mxfp4_pp(selector, gpu, name, bridge)),
-        IterArchSel::Glm52VllmNvfp4PpDsaMoe { .. } => facts!(build::glm52_vllm_nvfp4_pp_dsa_moe(selector, gpu, name, bridge)),
-        IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe { .. } | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe { .. } => facts!(build::glm53_flash_vllm_fp8_pp_kda_dsa_moe(selector, gpu, name, bridge)),
-        IterArchSel::DeepseekV41VllmPp { .. } => facts!(build::deepseek_v41_vllm_pp(selector, gpu, name, bridge)),
-        _ => return None,
-    })
-}
-
-fn dsl_pipeline(selector: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge) -> PipelineFacts {
-    let pipeline = deployment::pipeline(selector, gpu, name, bridge).unwrap();
-    PipelineFacts {
-        stages: pipeline.stages,
-        kv_cache_layout: pipeline.kv_cache_layout,
-        kv_shares: pipeline.kv_shares,
-        activation_bytes_per_token: pipeline.activation_bytes_per_token,
-    }
+fn check_pipeline(golden: &mut Golden, name: &str, pipeline: &deployment::UnisonPipeline, longest: u32) {
+    let steps: Vec<_> = batches(longest).into_iter().map(|(batch, groups)| (batch, step(pipeline.stages[0].num_attn_dp_groups(), &groups))).collect();
+    golden.check_answer(&format!("{name} pipeline"), json!({
+        "kv_cache_layout": pipeline.kv_cache_layout,
+        "kv_shares": format!("{:?}", pipeline.kv_shares),
+        // The golden files have none for Ergo; `model::ergo::tests` holds that number.
+        "activation_bytes_per_token": (!name.starts_with("ergo")).then_some(pipeline.activation_bytes_per_token),
+        "stages": pipeline.stages.iter().map(|stage| iterwise_answers(&**stage)).collect::<Vec<_>>(),
+        "send_bytes": pipeline.stages.iter().map(|stage| steps.iter().map(|(batch, step)| (batch.to_string(), json!(stage.pipeline_send_bytes(step)))).collect::<Map<_, _>>()).collect::<Vec<_>>(),
+    }));
 }
 
 // ───────────────────────── one deployment ─────────────────────────
 
-/// Builds one side of an iter-wise deployment and gives everything it answers to the golden file. Without a golden file it only builds.
-fn visit(side: Side, name: &str, listed: &Deployment, bridge: &PerfApiBridge, golden: Option<&mut Golden>) {
-    let selector: IterArchSel = listed.selector(side == Side::Dsl);
+/// Builds an iter-wise deployment and gives everything it answers to the golden file. Without a golden file it only builds.
+fn visit(name: &str, listed: &Deployment, bridge: &PerfApiBridge, golden: Option<&mut Golden>) {
+    let selector: IterArchSel = listed.selector();
     let (gpu, model_name) = (&listed.gpu, listed.model_name());
-    let _overrides = bridge.with_backend_overrides("main", if side == Side::Dsl { listed.dsl_backends.as_ref() } else { listed.backends.as_ref() });
+    let _overrides = bridge.with_backend_overrides("main", listed.backends.as_ref());
     if builds_speculative_model(&selector) {
         let (model, draft_tokens) = build_speculative_iter_model(&selector, gpu, &model_name, bridge).unwrap_or_else(|error| panic!("{name}: {error:#}"));
         if let Some(golden) = golden {
-            side.speculative(golden, name, &*model, draft_tokens);
+            check_speculative(golden, name, &*model, draft_tokens);
         }
         return;
     }
-    let model: Box<dyn IterwiseUnifiedModel> = match (listed.step_tokens, side) {
-        (Some(_), Side::HandWritten) => Box::new(build::deepseek_v4_vllm(&selector, listed.step_tokens, gpu, &model_name, bridge).unwrap()),
-        (Some(_), Side::Dsl) => Box::new(deployment::iterwise(&selector, listed.step_tokens, gpu, &model_name, bridge).unwrap()),
-        (None, _) => build_iter_model(&selector, gpu, &model_name, bridge).unwrap_or_else(|error| panic!("{name}: {error:#}")),
-    };
+    let model = deployment::iterwise(&selector, listed.step_tokens, gpu, &model_name, bridge).unwrap_or_else(|error| panic!("{name}: {error:#}"));
     let Some(golden) = golden else { return };
     let longest = selector.max_model_len().unwrap();
-    side.iterwise(golden, name, &*model, longest);
-    let facts = match side {
-        Side::HandWritten => hand_written_pipeline(&selector, gpu, &model_name, bridge),
-        Side::Dsl => is_pipeline(&selector).then(|| dsl_pipeline(&selector, gpu, &model_name, bridge)),
-    };
-    if let Some(facts) = facts {
-        side.pipeline(golden, name, &facts, longest);
+    check_iterwise(golden, name, &*model, longest);
+    if is_pipeline(&selector) {
+        check_pipeline(golden, name, &deployment::pipeline(&selector, gpu, &model_name, bridge).unwrap(), longest);
     }
 }
 
@@ -318,23 +233,17 @@ fn is_pipeline(selector: &IterArchSel) -> bool {
         | IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe { .. } | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe { .. })
 }
 
-/// The rows profile.db lacks for one side, and a bridge to compare on.
-fn bridge_for(golden: &mut Golden, name: &str, with_dsl: bool, build: impl Fn(Side, &PerfApiBridge)) -> PerfApiBridge {
-    let priced = |side| missing_profile_rows(|bridge| build(side, bridge)).is_empty();
-    let hand_written = priced(Side::HandWritten);
-    Side::HandWritten.answer(golden, &format!("{name} priced"), hand_written.into());
-    if with_dsl {
-        Side::Dsl.answer(golden, &format!("{name} priced"), priced(Side::Dsl).into());
-    }
-    if hand_written { PerfApiBridge::new().unwrap() } else { PerfApiBridge::structure_only() }
+/// Whether profile.db has every row the deployment reads, and a bridge to compare on.
+fn bridge_for(golden: &mut Golden, name: &str, build: impl FnOnce(&PerfApiBridge)) -> PerfApiBridge {
+    let priced = missing_profile_rows(build).is_empty();
+    golden.check_answer(&format!("{name} priced"), priced);
+    if priced { PerfApiBridge::new().unwrap() } else { PerfApiBridge::structure_only() }
 }
 
-/// The exceptions of `model/`'s own comparisons: where a branch did not run, some originals write a placeholder Input. Every other
-/// arch is compared on those Inputs too.
+/// What the golden files of some archs do not hold slot by slot.
 fn open_golden(tag: &str, name: &str) -> Golden {
     let golden = Golden::open(name);
     if tag.starts_with("deepseek_v41_vllm") {
-        // The original also prices the layers of a mega MoE kind as one averaged slot.
         golden.ignoring_idle_slots().summing(&["mega_moe"])
     } else if tag.starts_with("glm53_flash") {
         golden.ignoring_idle_slots()
@@ -345,25 +254,22 @@ fn open_golden(tag: &str, name: &str) -> Golden {
     }
 }
 
-/// Holds the hand-written arch, and the DSL program when `with_dsl`, to the golden file.
-fn compare(golden: &mut Golden, name: &str, deployment: &Deployment, with_dsl: bool) {
+/// Holds a deployment to the golden file.
+fn compare(golden: &mut Golden, name: &str, deployment: &Deployment) {
     match deployment.tag() {
         "qwen3_attn_tp" => {
-            let build = |side, bridge: &PerfApiBridge| build_attn_model(&deployment.selector(side == Side::Dsl), &deployment.gpu, "afd", bridge).unwrap();
-            let bridge = bridge_for(golden, name, true, |side, bridge| drop(build(side, bridge)));
-            compare_attention_side(golden, name, [&*build(Side::HandWritten, &bridge), &*build(Side::Dsl, &bridge)]);
+            let build = |bridge: &PerfApiBridge| build_attn_model(&deployment.selector(), &deployment.gpu, "afd", bridge).unwrap();
+            let bridge = bridge_for(golden, name, |bridge| drop(build(bridge)));
+            compare_attention_side(golden, name, &*build(&bridge));
         }
         "qwen3_ffn_moe" | "qwen3_fp8_ffn_moe" => {
-            let build = |side, bridge: &PerfApiBridge| build_ffn_model(&deployment.selector(side == Side::Dsl), &deployment.gpu, "afd", bridge).unwrap();
-            let bridge = bridge_for(golden, name, true, |side, bridge| drop(build(side, bridge)));
-            compare_ffn_side(golden, name, [&*build(Side::HandWritten, &bridge), &*build(Side::Dsl, &bridge)]);
+            let build = |bridge: &PerfApiBridge| build_ffn_model(&deployment.selector(), &deployment.gpu, "afd", bridge).unwrap();
+            let bridge = bridge_for(golden, name, |bridge| drop(build(bridge)));
+            compare_ffn_side(golden, name, &*build(&bridge));
         }
         _ => {
-            let bridge = bridge_for(golden, name, with_dsl, |side, bridge| visit(side, name, deployment, bridge, None));
-            visit(Side::HandWritten, name, deployment, &bridge, Some(golden));
-            if with_dsl {
-                visit(Side::Dsl, name, deployment, &bridge, Some(golden));
-            }
+            let bridge = bridge_for(golden, name, |bridge| visit(name, deployment, bridge, None));
+            visit(name, deployment, &bridge, Some(golden));
         }
     }
 }
@@ -374,7 +280,7 @@ fn compare_type(tag: &str) {
         if deployment.reads_an_unpublished_capture() {
             println!("note: {name}: not built, its capture is not published: {:?}", deployment.presets);
         } else {
-            compare(&mut golden, name, deployment, true);
+            compare(&mut golden, name, deployment);
         }
     }
     golden.finish();
@@ -382,47 +288,37 @@ fn compare_type(tag: &str) {
 
 fn compare_options(tag: &str) {
     let ArchOptions { cudagraph_capture_sizes, mut archs } = golden_input("options.json");
-    let Options { gpu, arch, step_tokens, options } = archs.remove(tag).unwrap();
+    let Options { gpu, arch, step_tokens, options, retired } = archs.remove(tag).unwrap();
     let mut golden = open_golden(tag, &format!("options/{tag}"));
+    for option in retired {
+        golden.retired(&format!("{tag}: {}", Value::Object(option.set)));
+    }
     for option in options {
         let mut params = arch.clone();
         params.extend(option.set.clone());
         if params.get("routing") == Some(&json!("random")) {
             params.remove("expert_popularity_file");
         }
-        let deployment = Deployment { gpu: gpu.clone(), arch: opened(&params, &cudagraph_capture_sizes), step_tokens, backends: None, dsl_backends: None, presets: Vec::new() };
+        let deployment = Deployment { gpu: gpu.clone(), arch: opened(&params, &cudagraph_capture_sizes), step_tokens, backends: None, presets: Vec::new() };
         let name = format!("{tag}: {}", Value::Object(option.set));
-        let [hand_written, dsl] = [false, true].map(|unison| build_error(&deployment, unison));
-        golden.original_answer(&format!("{name} builds"), hand_written.is_none());
-        if let Some(error) = &hand_written {
-            println!("note: {name}: the hand-written arch refuses it: {error}");
-        }
-        match option.dsl_refuses {
-            Some(reason) => {
-                let error = dsl.as_ref().unwrap_or_else(|| panic!("{name}: the DSL program has it now: remove dsl_refuses in options.json to compare it"));
-                assert!(error.contains(&reason), "{name}: {error}");
-                println!("note: {name}: only the hand-written arch is compared, the DSL program refuses it");
-            }
-            None => {
-                golden.check_answer(&format!("{name} builds"), dsl.is_none());
-                assert!(dsl.is_none() || hand_written.is_some(), "{name}: only the DSL program refuses it: {dsl:?}");
-            }
-        }
-        if hand_written.is_none() {
-            compare(&mut golden, &name, &deployment, dsl.is_none());
+        let refused = build_error(&deployment);
+        golden.check_answer(&format!("{name} builds"), refused.is_none());
+        match refused {
+            Some(error) => println!("note: {name}: refused: {error}"),
+            None => compare(&mut golden, &name, &deployment),
         }
     }
     golden.finish();
 }
 
 /// Why a deployment cannot be built, prices aside.
-fn build_error(deployment: &Deployment, unison: bool) -> Option<String> {
+fn build_error(deployment: &Deployment) -> Option<String> {
     let (bridge, gpu) = (PerfApiBridge::structure_only(), &deployment.gpu);
     let error = match deployment.tag() {
-        "qwen3_attn_tp" => build_attn_model(&deployment.selector(unison), gpu, "afd", &bridge).err(),
-        "qwen3_ffn_moe" | "qwen3_fp8_ffn_moe" => build_ffn_model(&deployment.selector(unison), gpu, "afd", &bridge).err(),
+        "qwen3_attn_tp" => build_attn_model(&deployment.selector(), gpu, "afd", &bridge).err(),
+        "qwen3_ffn_moe" | "qwen3_fp8_ffn_moe" => build_ffn_model(&deployment.selector(), gpu, "afd", &bridge).err(),
         _ => {
-            let selector: IterArchSel = deployment.selector(unison);
+            let selector: IterArchSel = deployment.selector();
             if builds_speculative_model(&selector) { build_speculative_iter_model(&selector, gpu, "unified", &bridge).err() } else { build_iter_model(&selector, gpu, "unified", &bridge).err() }
         }
     };
@@ -579,7 +475,7 @@ const MINIMAX_M4_POPULARITY: &str = "model/expert_popularity/minimax_m4_borrowed
 fn minimax_m4_hisparse() {
     let mut golden = Golden::open("deployments/minimax_m4_hisparse");
     for (tag, draft_tokens) in ["minimax_m4_tp_attn_ep_moe_dspark", "minimax_m4_dp_attn_ep_moe_dspark", "minimax_m4_owner_attn_ep_moe_dspark"].into_iter().flat_map(|tag| [(tag, 7), (tag, 0)]) {
-        let mut deployment = Deployment { gpu: "NVIDIA B300".into(), arch: Map::new(), step_tokens: None, backends: None, dsl_backends: None, presets: Vec::new() };
+        let mut deployment = Deployment { gpu: "NVIDIA B300".into(), arch: Map::new(), step_tokens: None, backends: None, presets: Vec::new() };
         for (param, value) in [("type", json!(tag)), ("model_config", local_file(&json!("model/config/minimax_m4.json"))), ("fp8", json!(true)), ("draft_tokens", json!(draft_tokens)), ("routing", json!("popularity")),
             ("expert_popularity_file", local_file(&json!(MINIMAX_M4_POPULARITY)))] {
             deployment.arch.insert(param.into(), value);
@@ -590,7 +486,7 @@ fn minimax_m4_hisparse() {
                 deployment.arch.insert(param.into(), value);
             }
             let name = format!("{tag} k={draft_tokens} prefill={prefill} exposed={exposed_io_fraction}");
-            compare(&mut golden, &name, &deployment, true);
+            compare(&mut golden, &name, &deployment);
         }
     }
     golden.finish();

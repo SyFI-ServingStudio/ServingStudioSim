@@ -1,7 +1,7 @@
 //! Semantic location names for the slots of a recorded (Unison DSL) tree.
 //!
-//! A hand-written arch names its slots after the locations of its location map,
-//! layer kind included (`unified.kda_moe.kda.in_proj`). A recording names a slot
+//! A location map names a location with its layer kind
+//! (`unified.kda_moe.kda.in_proj`). A recording names a slot
 //! `<model>.<call>[.<leaf>]`, and layers priced alike are one slot, so neither the
 //! layer kind nor its semantic rows can be read from the name. The slot's origin
 //! (`CostManifest::slot_origins`) says which layers it stands for, the model

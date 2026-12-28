@@ -1,4 +1,4 @@
-"""`python -m launcher export PRESET --batch CASE` — what a preset's Unison program launches in
+"""`python -m launcher export PRESET --batch CASE` — what a preset's model launches in
 one iteration, call by call in the recorded order.
 
 The preset is expanded as for a run, and one pool's arch goes to the binary's `unison-kernels`,
@@ -44,7 +44,7 @@ def listing_config(candidate: Mapping[str, Any], pool: str | None, group: int = 
         raise ListingError(f"pool {pool!r} runs no model")
     selector = pool if candidate["deployment"] == "afd" and pool in _AFD_POOLS else "iter"
     return {
-        "arch": {selector: {**chosen["arch"], "unison": True}},
+        "arch": {selector: chosen["arch"]},
         "gpu": chosen["gpu"],
         "model_name": candidate["deployment"],
         "backends": {

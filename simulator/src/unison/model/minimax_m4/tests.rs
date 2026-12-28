@@ -7,14 +7,12 @@ use serde_json::{json, Value};
 use super::*;
 use crate::contract::ArchGroupInput;
 use crate::unison::model::minimax_m4::official::config::{OfficialStack, Plan};
-use crate::arch::minimax_m4_ep_moe_dspark as original;
 use crate::contract::kv_layout::PartStorage;
-use crate::timing::routing::RoutingDistribution;
 use crate::unison::model::minimax_m4::config::{expert_placement, nvfp4_expert_bytes, MinimaxM4Backends};
-use crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4TargetModel;
 use crate::timing::expert_placement::SlotPlacement;
+use crate::timing::routing::RoutingDistribution;
 use crate::arch_selector::config::RoutingKind;
-use crate::unison::model::arch_comparison::{call_configs, call_inputs, call_ran, iterwise_answers, priced_or_structure, speculative_answers, tree_from, Evaluated};
+use crate::unison::model::arch_comparison::{call_configs, call_inputs, call_ran, iterwise_answers, median_eval_us, median_us, priced_or_structure, speculative_answers, tree_from, Evaluated};
 use crate::unison::model::golden::Golden;
 use crate::unison::model::minimax_m4::attention::{index_key_bytes, DcpExchange};
 
@@ -125,38 +123,14 @@ fn owner_deployments(draft_tokens: u32) -> Vec<(String, MinimaxM4Parallel)> {
     ]
 }
 
-/// Every kernel config a build asks profile.db for, with the rows of its grid, and how many rows (missing, in total) over its backends.
-fn profile_requests(build: impl FnOnce(&PerfApiBridge)) -> (std::collections::BTreeSet<String>, (usize, usize)) {
-    let bridge = PerfApiBridge::new().unwrap();
-    bridge.enable_dry_run();
-    bridge.enable_config_records();
-    build(&bridge);
-    let report = bridge.take_dry_run_report();
-    let requests = bridge.take_config_records().iter()
-        .map(|record| format!("{} {} {} {} {:?} infeasible={:?}", record.kind, record.profile_kind, record.gpu_name, record.identity, record.grid.cells, record.grid.infeasible))
-        .collect();
-    (requests, (report.iter().map(|kernel| kernel.missing).sum(), report.iter().map(|kernel| kernel.total).sum()))
-}
-
-fn build_both(name: &str, parallel: &MinimaxM4Parallel, folding: LayerFolding, bridge: &PerfApiBridge) -> Option<(original::MinimaxM4Model, UnisonMinimaxM4Model)> {
+/// `None`: profile.db lacks rows of this deployment.
+fn build_model(name: &str, parallel: &MinimaxM4Parallel, folding: LayerFolding, bridge: &PerfApiBridge) -> Option<UnisonMinimaxM4Model> {
     let (model, draft) = (load_target(), load_draft());
     let demand = report_demand(&model, parallel.ep_size());
-    let before = original::build(name.to_string(), &model, &draft, parallel.clone(), &demand, bridge);
-    let after = build(name.to_string(), &model, &draft, parallel.clone(), &demand, None, folding, bridge);
-    match (before, after) {
-        (Ok(before), Ok(after)) => Some((before, after)),
-        // Missing rows in profile_db: neither side can be built, so there are no metrics to compare. The two sides build their kernels in
-        // different orders, so the row each reports first can differ: compare every row they ask for.
-        (Err(BuildError::MissingEntry { kind: expected, backend, spec }), Err(BuildError::MissingEntry { .. })) => {
-            let expected_rows = profile_requests(|bridge| original::build(name.to_string(), &model, &draft, parallel.clone(), &demand, bridge).map(drop).unwrap());
-            let actual_rows = profile_requests(|bridge| build(name.to_string(), &model, &draft, parallel.clone(), &demand, None, folding, bridge).map(drop).unwrap());
-            let differences: Vec<_> = expected_rows.0.symmetric_difference(&actual_rows.0).map(|request| request.chars().take(700).collect::<String>()).collect();
-            assert!(differences.is_empty(), "{name}: the two sides ask for different profile rows:\n{}", differences.join("\n"));
-            assert_eq!(expected_rows.1, actual_rows.1, "{name}: (missing, total) profile rows");
-            println!("{name} k={} 建不出来（原 arch 同）：缺 {expected} / {backend} {spec:?}", parallel.draft_tokens);
-            None
-        }
-        (before, after) => panic!("{name}: 原 {:?} 新 {:?}", before.err(), after.err()),
+    match build(name.to_string(), &model, &draft, parallel.clone(), &demand, None, folding, bridge) {
+        Ok(built) => Some(built),
+        Err(BuildError::MissingEntry { .. }) => None,
+        Err(error) => panic!("{name}: {error:?}"),
     }
 }
 
@@ -623,30 +597,19 @@ fn compare_deployments(golden: &mut Golden, deployments: Vec<(String, MinimaxM4P
     for (name, parallel) in deployments {
         let draft_tokens = parallel.draft_tokens;
         let decode_only = matches!(parallel.attention, AttentionPlacement::DecodeContextParallel { .. });
-        let build = |bridge: &PerfApiBridge| build_both(&name, &parallel, LayerFolding::AllIdentical, bridge);
-        let (before, after) = priced_or_structure(&name, bridge, build);
+        let model = priced_or_structure(&name, bridge, |bridge| build_model(&name, &parallel, LayerFolding::AllIdentical, bridge));
         let context = format!("{name} k={draft_tokens}");
-        golden.original_answer(&context, speculative_answers(&before));
-        golden.check_answer(&context, speculative_answers(&after));
-        let before_target = (draft_tokens == 0).then(|| MinimaxM4TargetModel(priced_or_structure(&name, bridge, build).0));
-        if let Some(before_target) = &before_target {
-            let context = format!("{context} iterwise");
-            golden.original_answer(&context, iterwise_answers(before_target));
-            golden.check_answer(&context, iterwise_answers(&after));
+        golden.check_answer(&context, speculative_answers(&model));
+        if draft_tokens == 0 {
+            golden.check_answer(&format!("{context} iterwise"), iterwise_answers(&model));
         }
         for (batch_name, pattern) in batches(draft_tokens, decode_only) {
             let context = format!("{name} k={draft_tokens} {batch_name}");
             let groups = groups_of(&pattern, parallel.attn_dp_groups());
-            let input = speculative_input(&groups, draft_tokens);
-            let expected = evaluate_speculative(&before, &input);
-            golden.original(&context, &expected);
-            golden.check(&context, &evaluate_speculative(&after, &input));
-            if let Some(before_target) = &before_target {
+            golden.check(&context, &evaluate_speculative(&model, &speculative_input(&groups, draft_tokens)));
+            if draft_tokens == 0 {
                 let input = iterwise_input(groups.iter().map(Group::iterwise).collect(), vec![]);
-                let expected = evaluate_iterwise(before_target, &input);
-                let context = format!("{context} iterwise");
-                golden.original(&context, &expected);
-                golden.check(&context, &evaluate_iterwise(&after, &input));
+                golden.check(&format!("{context} iterwise"), &evaluate_iterwise(&model, &input));
             }
         }
     }
@@ -655,7 +618,7 @@ fn compare_deployments(golden: &mut Golden, deployments: Vec<(String, MinimaxM4P
 // ───────────────────────── Tests ─────────────────────────
 
 #[test]
-fn tensor_parallel_structure_matches_original() {
+fn tensor_parallel_structure_matches_golden() {
     let mut golden = Golden::open("minimax_m4/tensor_parallel_structure_matches_original");
     let bridge = PerfApiBridge::structure_only();
     compare_deployments(&mut golden, tensor_parallel_deployments(0), &bridge);
@@ -666,7 +629,7 @@ fn tensor_parallel_structure_matches_original() {
 
 #[test]
 #[ignore = "需要 profile_db：PYTHONPATH=<worktree> cargo test --lib unison::model::minimax_m4 -- --ignored"]
-fn tensor_parallel_metrics_match_original_without_draft() {
+fn tensor_parallel_metrics_match_golden_without_draft() {
     let mut golden = Golden::open("minimax_m4/tensor_parallel_metrics_match_original_without_draft");
     compare_deployments(&mut golden, tensor_parallel_deployments(0), &PerfApiBridge::new().unwrap());
     golden.finish();
@@ -674,14 +637,14 @@ fn tensor_parallel_metrics_match_original_without_draft() {
 
 #[test]
 #[ignore = "需要 profile_db"]
-fn tensor_parallel_metrics_match_original_with_draft() {
+fn tensor_parallel_metrics_match_golden_with_draft() {
     let mut golden = Golden::open("minimax_m4/tensor_parallel_metrics_match_original_with_draft");
     compare_deployments(&mut golden, tensor_parallel_deployments(7), &PerfApiBridge::new().unwrap());
     golden.finish();
 }
 
 #[test]
-fn data_parallel_structure_matches_original() {
+fn data_parallel_structure_matches_golden() {
     let mut golden = Golden::open("minimax_m4/data_parallel_structure_matches_original");
     let bridge = PerfApiBridge::structure_only();
     compare_deployments(&mut golden, data_parallel_deployments(0), &bridge);
@@ -691,7 +654,7 @@ fn data_parallel_structure_matches_original() {
 
 #[test]
 #[ignore = "需要 profile_db"]
-fn data_parallel_metrics_match_original() {
+fn data_parallel_metrics_match_golden() {
     let mut golden = Golden::open("minimax_m4/data_parallel_metrics_match_original");
     let bridge = PerfApiBridge::new().unwrap();
     compare_deployments(&mut golden, data_parallel_deployments(0), &bridge);
@@ -700,7 +663,7 @@ fn data_parallel_metrics_match_original() {
 }
 
 #[test]
-fn owner_structure_matches_original() {
+fn owner_structure_matches_golden() {
     let mut golden = Golden::open("minimax_m4/owner_structure_matches_original");
     let bridge = PerfApiBridge::structure_only();
     compare_deployments(&mut golden, owner_deployments(0), &bridge);
@@ -710,7 +673,7 @@ fn owner_structure_matches_original() {
 
 #[test]
 #[ignore = "需要 profile_db"]
-fn owner_metrics_match_original() {
+fn owner_metrics_match_golden() {
     let mut golden = Golden::open("minimax_m4/owner_metrics_match_original");
     let bridge = PerfApiBridge::new().unwrap();
     compare_deployments(&mut golden, owner_deployments(0), &bridge);
@@ -724,7 +687,7 @@ fn decode_context_parallel_deployments() -> Vec<(String, MinimaxM4Parallel)> {
 }
 
 #[test]
-fn decode_context_parallel_structure_matches_original() {
+fn decode_context_parallel_structure_matches_golden() {
     let mut golden = Golden::open("minimax_m4/decode_context_parallel_structure_matches_original");
     compare_deployments(&mut golden, decode_context_parallel_deployments(), &PerfApiBridge::structure_only());
     golden.finish();
@@ -732,7 +695,7 @@ fn decode_context_parallel_structure_matches_original() {
 
 #[test]
 #[ignore = "需要 profile_db"]
-fn decode_context_parallel_metrics_match_original() {
+fn decode_context_parallel_metrics_match_golden() {
     let mut golden = Golden::open("minimax_m4/decode_context_parallel_metrics_match_original");
     compare_deployments(&mut golden, decode_context_parallel_deployments(), &PerfApiBridge::new().unwrap());
     golden.finish();
@@ -752,23 +715,18 @@ fn compare_context_parallel(golden: &mut Golden, bridge: &PerfApiBridge) {
         for prologue in [AttentionPrologue::Fused, AttentionPrologue::Separate] {
             let parallel = MinimaxM4Parallel { attention_prologue: prologue, ..context_parallel(tp) };
             let name = format!("cp8_tp{tp}_{prologue:?}");
-            let (before, after) = priced_or_structure(&name, bridge, |bridge| build_both(&name, &parallel, LayerFolding::AllIdentical, bridge));
-            let before = MinimaxM4TargetModel(before);
-            golden.original_answer(&name, iterwise_answers(&before));
-            golden.check_answer(&name, iterwise_answers(&after));
+            let model = priced_or_structure(&name, bridge, |bridge| build_model(&name, &parallel, LayerFolding::AllIdentical, bridge));
+            golden.check_answer(&name, iterwise_answers(&model));
             for (batch_name, prefills, broadcasts) in &inputs {
                 let input = iterwise_input(vec![Group { prefills: prefills.clone(), decodes: vec![] }.iterwise()], broadcasts.clone());
-                let expected = evaluate_iterwise(&before, &input);
-                let context = format!("{name} {batch_name}");
-                golden.original(&context, &expected);
-                golden.check(&context, &evaluate_iterwise(&after, &input));
+                golden.check(&format!("{name} {batch_name}"), &evaluate_iterwise(&model, &input));
             }
         }
     }
 }
 
 #[test]
-fn context_parallel_structure_matches_original() {
+fn context_parallel_structure_matches_golden() {
     let mut golden = Golden::open("minimax_m4/context_parallel_structure_matches_original");
     compare_context_parallel(&mut golden, &PerfApiBridge::structure_only());
     golden.finish();
@@ -776,7 +734,7 @@ fn context_parallel_structure_matches_original() {
 
 #[test]
 #[ignore = "需要 profile_db"]
-fn context_parallel_metrics_match_original() {
+fn context_parallel_metrics_match_golden() {
     let mut golden = Golden::open("minimax_m4/context_parallel_metrics_match_original");
     compare_context_parallel(&mut golden, &PerfApiBridge::new().unwrap());
     golden.finish();
@@ -787,29 +745,26 @@ fn context_parallel_metrics_match_original() {
 fn compare_tier_reads(golden: &mut Golden, bridge: &PerfApiBridge) {
     let deployments = tensor_parallel_deployments(0).into_iter().chain(data_parallel_deployments(0)).chain(owner_deployments(0));
     for (name, parallel) in deployments {
-        let (before, after) = priced_or_structure(&name, bridge, |bridge| build_both(&name, &parallel, LayerFolding::AllIdentical, bridge));
-        let before = MinimaxM4TargetModel(before);
-        golden.original_answer(&name, iterwise_answers(&before));
-        golden.check_answer(&name, iterwise_answers(&after));
+        let model = priced_or_structure(&name, bridge, |bridge| build_model(&name, &parallel, LayerFolding::AllIdentical, bridge));
+        golden.check_answer(&name, iterwise_answers(&model));
         let chunk = Group { prefills: vec![(200_000, 4096)], decodes: vec![] }.iterwise();
         let input = |reads: &[u32]| iterwise_input(vec![chunk.clone(); usize::from(parallel.attn_dp_groups())], reads.to_vec());
-        let redistributes = after.prefix_redistribution() != PrefixRedistribution::None;
+        let redistributes = model.prefix_redistribution() != PrefixRedistribution::None;
         // 200_000 tokens are more than one 2^28-byte piece per rank at TP8 and below.
         let accepted: &[&[u32]] = if redistributes { &[&[], &[100_000], &[200_000], &[200_000, 7, 100_000]] } else { &[&[]] };
         for reads in accepted {
             let context = format!("{name} tier reads {reads:?}");
-            golden.original(&context, &evaluate_iterwise(&before, &input(reads)));
-            golden.check(&context, &evaluate_iterwise(&after, &input(reads)));
+            golden.check(&context, &evaluate_iterwise(&model, &input(reads)));
         }
         let rejected: &[&[u32]] = if redistributes { &[&[200_001], &[7, 200_001]] } else { &[&[0], &[100_000]] };
         for reads in rejected {
-            assert!(before.check_input(&input(reads)).is_err() && IterwiseUnifiedModel::check_input(&after, &input(reads)).is_err(), "{name} {reads:?}");
+            assert!(IterwiseUnifiedModel::check_input(&model, &input(reads)).is_err(), "{name} {reads:?}");
         }
     }
 }
 
 #[test]
-fn tier_reads_match_original() {
+fn tier_reads_match_golden() {
     let mut golden = Golden::open("minimax_m4/tier_reads_match_original");
     compare_tier_reads(&mut golden, &PerfApiBridge::structure_only());
     golden.finish();
@@ -817,7 +772,7 @@ fn tier_reads_match_original() {
 
 #[test]
 #[ignore = "needs profile_db"]
-fn tier_read_metrics_match_original() {
+fn tier_read_metrics_match_golden() {
     let mut golden = Golden::open("minimax_m4/tier_read_metrics_match_original");
     compare_tier_reads(&mut golden, &PerfApiBridge::new().unwrap());
     golden.finish();
@@ -837,43 +792,34 @@ fn compare_pipelines(golden: &mut Golden, bridge: &PerfApiBridge) {
         let name = format!("pp{stage_count}dp{dp}");
         let parallel = MinimaxM4Parallel { max_batch_tokens, ..report(1, dp, 0) };
         let demand = report_demand(&model, dp);
-        let target = original::build(name.clone(), &model, &draft, parallel.clone(), &demand, bridge).unwrap();
-        let before = original::pp::Pipeline::new(target, &model, stage_count).unwrap();
-        let after = pipeline::Pipeline::build(name.clone(), &model, &draft, parallel, &demand, stage_count, LayerFolding::AllIdentical, bridge).unwrap();
-        golden.original_answer(&name, json!([before.pp_size(), before.activation_bytes_per_token(), before.pipeline_kv_cache_layout(), format!("{:?}", before.pipeline_kv_shares())]));
-        golden.check_answer(&name, json!([after.pp_size(), after.activation_bytes_per_token(), after.pipeline_kv_cache_layout(), format!("{:?}", after.pipeline_kv_shares())]));
-        let mut models: Vec<(String, &original::pp::Model, &pipeline::PipelineModel)> = before.stages().iter().zip(after.stages()).enumerate()
-            .map(|(index, (before, after))| (format!("{name} stage{index}"), before.as_ref(), after.as_ref())).collect();
-        models.push((format!("{name} whole"), &before.whole, &after.whole));
-        for (context, before, after) in models {
-            golden.original_answer(&context, iterwise_answers(before));
-            golden.check_answer(&context, iterwise_answers(after));
+        let built = pipeline::Pipeline::build(name.clone(), &model, &draft, parallel, &demand, stage_count, LayerFolding::AllIdentical, bridge).unwrap();
+        golden.check_answer(&name, json!([built.pp_size(), built.activation_bytes_per_token(), built.pipeline_kv_cache_layout(), format!("{:?}", built.pipeline_kv_shares())]));
+        let mut models: Vec<(String, &pipeline::PipelineModel)> = built.stages().iter().enumerate().map(|(index, stage)| (format!("{name} stage{index}"), stage.as_ref())).collect();
+        models.push((format!("{name} whole"), &built.whole));
+        for (context, model) in models {
+            golden.check_answer(&context, iterwise_answers(model));
             if !context.ends_with("whole") {
-                let label = format!("{context} label");
-                golden.original_answer(&label, &before.cost_log_manifest().node_labels[0]);
-                golden.check_answer(&label, &after.cost_log_manifest().node_labels[0]);
+                golden.check_answer(&format!("{context} label"), &model.cost_log_manifest().node_labels[0]);
             }
             for (batch_name, pattern) in &microbatches {
                 let input = iterwise_input((0..usize::from(dp)).map(|index| pattern[index % pattern.len()].clone()).collect(), vec![]);
                 let context = format!("{context} {batch_name}");
-                golden.original_answer(&context, before.pipeline_send_bytes(&input));
-                golden.check_answer(&context, after.pipeline_send_bytes(&input));
-                golden.original(&context, &evaluate_iterwise(before, &input));
-                golden.check(&context, &evaluate_iterwise(after, &input));
+                golden.check_answer(&context, model.pipeline_send_bytes(&input));
+                golden.check(&context, &evaluate_iterwise(model, &input));
             }
             let decode = iterwise_input(vec![Group { prefills: vec![], decodes: vec![(100, 1)] }.iterwise(); usize::from(dp)], vec![]);
             let too_many = iterwise_input(vec![chunks(&[(0, max_batch_tokens + 1)]); usize::from(dp)], vec![]);
             let idle = iterwise_input(vec![ArchGroupInput::default(); usize::from(dp)], vec![]);
             let missing_group = iterwise_input(vec![chunks(&[(0, 9)]); usize::from(dp) + 1], vec![]);
             for rejected in [decode, too_many, idle, missing_group] {
-                assert!(before.check_input(&rejected).is_err() && after.check_input(&rejected).is_err(), "{context}");
+                assert!(model.check_input(&rejected).is_err(), "{context}");
             }
         }
     }
 }
 
 #[test]
-fn pipeline_structure_matches_original() {
+fn pipeline_structure_matches_golden() {
     let mut golden = Golden::open("minimax_m4/pipeline_structure_matches_original");
     compare_pipelines(&mut golden, &PerfApiBridge::structure_only());
     golden.finish();
@@ -881,7 +827,7 @@ fn pipeline_structure_matches_original() {
 
 #[test]
 #[ignore = "需要 profile_db"]
-fn pipeline_metrics_match_original() {
+fn pipeline_metrics_match_golden() {
     let mut golden = Golden::open("minimax_m4/pipeline_metrics_match_original");
     compare_pipelines(&mut golden, &PerfApiBridge::new().unwrap());
     golden.finish();
@@ -906,19 +852,13 @@ fn compare_official(golden: &mut Golden, stack: OfficialStack, bridge: &PerfApiB
         };
         let name = format!("{}_r{max_requests}", stack.name());
         let (target, draft) = (config("model/config/minimax_m4.json"), config("model/config/minimax_m4_dspark.json"));
-        let (before, after) = priced_or_structure(&name, bridge, |bridge| {
-            let before = crate::arch::minimax_m4_official::build(&name, "B300-SXM-288GB", &target, &draft, plan(), 7, bridge);
-            let after = official::build(&name, "B300-SXM-288GB", &target, &draft, plan(), 7, bridge);
-            match (before, after) {
-                (Ok(before), Ok(after)) => Some((before, after)),
-                // Both miss rows; the kernels are built in different orders, so the first missing row can differ.
-                (Err(before), Err(after)) if [&before, &after].iter().all(|error| matches!(error.downcast_ref(), Some(BuildError::MissingEntry { .. }))) => None,
-                (before, after) => panic!("{name}: 原 {:?} 新 {:?}", before.err(), after.err()),
-            }
+        let model = priced_or_structure(&name, bridge, |bridge| match official::build(&name, "B300-SXM-288GB", &target, &draft, plan(), 7, bridge) {
+            Ok(built) => Some(built),
+            Err(error) if matches!(error.downcast_ref(), Some(BuildError::MissingEntry { .. })) => None,
+            Err(error) => panic!("{name}: {error:?}"),
         });
         let name = format!("{name}{}", if popularity { "" } else { "_uniform" });
-        golden.original_answer(&name, speculative_answers(&before));
-        golden.check_answer(&name, speculative_answers(&after));
+        golden.check_answer(&name, speculative_answers(&model));
         let step = |appends: &[u32], decodes: &[(u32, u32, u32)]| {
             let mut group = Group { prefills: appends.iter().map(|&prefix| (prefix, 1)).collect(), decodes: decodes.iter().map(|&(history, rows, _)| (history + rows, rows)).collect() }.speculative();
             group.decode_requests.iter_mut().zip(decodes).for_each(|(request, decode)| request.committed_rows = decode.2);
@@ -942,8 +882,7 @@ fn compare_official(golden: &mut Golden, stack: OfficialStack, bridge: &PerfApiB
         }
         for (batch_name, input) in &inputs {
             let context = format!("{name} {batch_name}");
-            golden.original(&context, &evaluate_speculative(&before, input));
-            golden.check(&context, &evaluate_speculative(&after, input));
+            golden.check(&context, &evaluate_speculative(&model, input));
         }
         let mut prefill = step(&[], &[(5, 8, 1)]);
         prefill.groups[0].prefill_chunk_pairs.push((100, 64));
@@ -953,7 +892,7 @@ fn compare_official(golden: &mut Golden, stack: OfficialStack, bridge: &PerfApiB
         two_groups.groups.push(two_groups.groups[0].clone());
         for rejected in [prefill, wrong_width, two_groups, step(&[], &[]), step(&[0], &[]), step(&[], &[(max_context + 1, 8, 1)]), step(&[], &[(5, 9, 1)]), step(&[], &[(5, 4, 5)]),
             step(&[], &requests(max_requests + 1))] {
-            assert!(before.check_input(&rejected).is_err() && after.check_input(&rejected).is_err());
+            assert!(model.check_input(&rejected).is_err());
         }
     }
 }
@@ -1011,7 +950,7 @@ fn official_draft_graphs_launch_what_the_vendor_compiles() {
 }
 
 #[test]
-fn official_structure_matches_original() {
+fn official_structure_matches_golden() {
     let mut golden = Golden::open("minimax_m4/official_structure_matches_original");
     let bridge = PerfApiBridge::structure_only();
     compare_official(&mut golden, OfficialStack::Dcp8, &bridge);
@@ -1021,7 +960,7 @@ fn official_structure_matches_original() {
 
 #[test]
 #[ignore = "需要 profile_db"]
-fn official_dcp8_metrics_match_original() {
+fn official_dcp8_metrics_match_golden() {
     let mut golden = Golden::open("minimax_m4/official_dcp8_metrics_match_original");
     compare_official(&mut golden, OfficialStack::Dcp8, &PerfApiBridge::new().unwrap());
     golden.finish();
@@ -1029,7 +968,7 @@ fn official_dcp8_metrics_match_original() {
 
 #[test]
 #[ignore = "需要 profile_db"]
-fn official_tp7_metrics_match_original() {
+fn official_tp7_metrics_match_golden() {
     let mut golden = Golden::open("minimax_m4/official_tp7_metrics_match_original");
     compare_official(&mut golden, OfficialStack::Tp7Batch, &PerfApiBridge::new().unwrap());
     golden.finish();
@@ -1041,16 +980,15 @@ fn layer_folding_keeps_the_work() {
     let bridge = PerfApiBridge::structure_only();
     let parallel = tensor_parallel(8, 7, 8192);
     let input = speculative_input(&[Group { prefills: vec![(10, 90)], decodes: decodes(4, 300, 8) }], 7);
-    let (before, adjacent) = build_both("tp8_adjacent", &parallel, LayerFolding::AdjacentIdentical, &bridge).unwrap();
+    let adjacent = build_model("tp8_adjacent", &parallel, LayerFolding::AdjacentIdentical, &bridge).unwrap();
     let mut golden = Golden::open("minimax_m4/layer_folding_keeps_the_work");
-    golden.original("tp8_adjacent", &evaluate_speculative(&before, &input));
     golden.check("tp8_adjacent", &evaluate_speculative(&adjacent, &input));
     golden.finish();
 }
 
 /// Inputs and deployments that must be rejected.
 #[test]
-fn rejects_what_the_original_rejects() {
+fn rejects_bad_inputs_and_deployments() {
     let bridge = PerfApiBridge::structure_only();
     let bad = |group: Group| speculative_input(&[group], 7);
     let good = Group { prefills: vec![], decodes: vec![(100, 8)] };
@@ -1066,13 +1004,13 @@ fn rejects_what_the_original_rejects() {
         speculative_input(&[good.clone(), good.clone()], 7),
         wrong_rows,
     ];
-    let (before, after) = build_both("tp8", &tensor_parallel(8, 7, 8192), LayerFolding::AllIdentical, &bridge).unwrap();
+    let model = build_model("tp8", &tensor_parallel(8, 7, 8192), LayerFolding::AllIdentical, &bridge).unwrap();
     for (index, input) in inputs.iter().enumerate() {
-        assert!(before.check_input(input).is_err() && SpeculativeUnifiedModel::check_input(&after, input).is_err(), "输入 {index}");
+        assert!(SpeculativeUnifiedModel::check_input(&model, input).is_err(), "输入 {index}");
     }
-    let (before, after) = build_both("dcp8", &decode_context_parallel(DcpExchange::Nccl), LayerFolding::AllIdentical, &bridge).unwrap();
+    let model = build_model("dcp8", &decode_context_parallel(DcpExchange::Nccl), LayerFolding::AllIdentical, &bridge).unwrap();
     let prefill = bad(Group { prefills: vec![(0, 9)], decodes: vec![] });
-    assert!(before.check_input(&prefill).is_err() && SpeculativeUnifiedModel::check_input(&after, &prefill).is_err());
+    assert!(SpeculativeUnifiedModel::check_input(&model, &prefill).is_err());
 
     let deployments = [
         MinimaxM4Parallel { tp_size: 0, ..report(1, 1, 7) },
@@ -1089,30 +1027,20 @@ fn rejects_what_the_original_rejects() {
     let (model, draft) = (load_target(), load_draft());
     let demand = demand(&model);
     for (index, parallel) in deployments.into_iter().enumerate() {
-        let before = original::build("m4".into(), &model, &draft, parallel.clone(), &demand, &bridge);
-        let after = build("m4".into(), &model, &draft, parallel, &demand, None, LayerFolding::AllIdentical, &bridge);
-        assert!(before.is_err() && after.is_err(), "部署 {index}: 原 {} 新 {}", before.is_err(), after.is_err());
+        assert!(build("m4".into(), &model, &draft, parallel, &demand, None, LayerFolding::AllIdentical, &bridge).is_err(), "部署 {index}");
     }
 }
 
-/// Time of one evaluation: both sides run alternately, median of each. Run in release:
+/// Time of one evaluation: the median. Run in release:
 /// `cargo test --release --lib unison::model::minimax_m4::tests::evaluation_time -- --ignored --nocapture`.
 #[test]
 #[ignore = "计时，需要 profile_db 和 release"]
 fn evaluation_time() {
-    fn median(mut samples: Vec<f64>) -> f64 {
-        samples.sort_unstable_by(f64::total_cmp);
-        samples[samples.len() / 2]
+    fn print_time(name: &str, slots: usize, median: f64) {
+        println!("TIME {name:16} slots {slots}  median {median:.2} us");
     }
-    fn compare(name: &str, slots: [usize; 2], mut before: impl FnMut(), mut after: impl FnMut()) {
-        let time = |region: &mut dyn FnMut()| {
-            let start = std::time::Instant::now();
-            region();
-            start.elapsed().as_secs_f64() * 1e6
-        };
-        let samples: Vec<(f64, f64)> = (0..2001).map(|_| (time(&mut before), time(&mut after))).collect();
-        println!("TIME {name:16} slots {} → {}  median {:.2} → {:.2} us", slots[0], slots[1], median(samples.iter().map(|sample| sample.0).collect()),
-            median(samples.iter().map(|sample| sample.1).collect()));
+    fn time_speculative(name: &str, slots: usize, model: &dyn SpeculativeUnifiedModel, input: &SpeculativeArchInput) {
+        print_time(name, slots, median_us(|slots, scratch| model.eval_speculative_iter(input, slots, scratch)));
     }
     let bridge = PerfApiBridge::new().unwrap();
     let (model, draft) = (load_target(), load_draft());
@@ -1126,46 +1054,24 @@ fn evaluation_time() {
     ];
     for (name, parallel, group) in speculative {
         let input = speculative_input(&groups_of(&[group], parallel.attn_dp_groups()), 7);
-        let (before, after) = build_both(name, &parallel, LayerFolding::AllIdentical, &bridge).unwrap();
-        let slots = [before.cost_tree().n_slots(), after.forward_program().n_slots()];
-        let mut buffers = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
-        let [first, second] = &mut buffers;
-        compare(name, slots, || { std::hint::black_box(before.eval_speculative_iter(&input, &mut first.0, &mut first.1)); },
-            || { std::hint::black_box(after.eval_speculative_iter(&input, &mut second.0, &mut second.1)); });
+        let built = build_model(name, &parallel, LayerFolding::AllIdentical, &bridge).unwrap();
+        time_speculative(name, built.forward_program().n_slots(), &built, &input);
     }
     let prefill = |groups: usize| iterwise_input(vec![Group { prefills: vec![(100_000, 4096), (0, 2048)], decodes: vec![] }.iterwise(); groups], vec![]);
-    let demand = |ranks: u16| report_demand(&model, ranks);
     for (name, parallel) in [("pf_tp8", MinimaxM4Parallel { indexer_split: IndexerSplit::Rows, ..separate(tensor_parallel(8, 0, 8192)) }), ("pf_cp8", context_parallel(8)), ("pf_cp1", context_parallel(1))] {
-        let (before, after) = build_both(name, &parallel, LayerFolding::AllIdentical, &bridge).unwrap();
-        let (before, input) = (MinimaxM4TargetModel(before), prefill(1));
-        let slots = [before.0.cost_tree().n_slots(), after.forward_program().n_slots()];
-        let mut buffers = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
-        let [first, second] = &mut buffers;
-        compare(name, slots, || { std::hint::black_box(before.eval_iter(&input, &mut first.0, &mut first.1)); }, || { std::hint::black_box(after.eval_iter(&input, &mut second.0, &mut second.1)); });
+        let built = build_model(name, &parallel, LayerFolding::AllIdentical, &bridge).unwrap();
+        print_time(name, built.forward_program().n_slots(), median_eval_us(&built, &prefill(1)));
     }
-    let parallel = report(1, 4, 0);
-    let target = original::build("pp2dp4".into(), &model, &draft, parallel.clone(), &demand(4), &bridge).unwrap();
-    let before = original::pp::Pipeline::new(target, &model, 2).unwrap();
-    let after = pipeline::Pipeline::build("pp2dp4".into(), &model, &draft, parallel, &demand(4), 2, LayerFolding::AllIdentical, &bridge).unwrap();
-    let input = prefill(4);
-    for stage in 0..2 {
-        let (before, after) = (&before.stages()[stage], &after.stages()[stage]);
-        let mut buffers = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
-        let [first, second] = &mut buffers;
-        compare(&format!("pf_pp2dp4 s{stage}"), [before.cost_log_manifest().slots.len(), after.cost_log_manifest().slots.len()],
-            || { std::hint::black_box(before.eval_iter(&input, &mut first.0, &mut first.1)); }, || { std::hint::black_box(after.eval_iter(&input, &mut second.0, &mut second.1)); });
+    let pipeline = pipeline::Pipeline::build("pp2dp4".into(), &model, &draft, report(1, 4, 0), &report_demand(&model, 4), 2, LayerFolding::AllIdentical, &bridge).unwrap();
+    for (index, stage) in pipeline.stages().iter().enumerate() {
+        print_time(&format!("pf_pp2dp4 s{index}"), stage.cost_log_manifest().slots.len(), median_eval_us(&**stage, &prefill(4)));
     }
     for (stack, max_requests, pool_pages, requests) in [(OfficialStack::Dcp8, 1, None, 1), (OfficialStack::Tp7Batch, 64, Some(5125), 1), (OfficialStack::Tp7Batch, 64, Some(5125), 64)] {
         let config = |file: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
-        let plan = || Plan { stack, max_context: 1 << 20, max_requests, pool_pages, router_bias: None, request_block_popularity_file: None };
+        let plan = Plan { stack, max_context: 1 << 20, max_requests, pool_pages, router_bias: None, request_block_popularity_file: None };
         let (target, draft) = (config("model/config/minimax_m4.json"), config("model/config/minimax_m4_dspark.json"));
-        let before = crate::arch::minimax_m4_official::build("official", "B300-SXM-288GB", &target, &draft, plan(), 7, &bridge).unwrap();
-        let after = official::build("official", "B300-SXM-288GB", &target, &draft, plan(), 7, &bridge).unwrap();
-        let input = speculative_input(&[decode(requests)], 7);
-        let mut buffers = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
-        let [first, second] = &mut buffers;
-        compare(&format!("{} b{requests}", stack.name()), [before.cost_log_manifest().slots.len(), after.forward_program().n_slots()],
-            || { std::hint::black_box(before.eval_speculative_iter(&input, &mut first.0, &mut first.1)); }, || { std::hint::black_box(after.eval_speculative_iter(&input, &mut second.0, &mut second.1)); });
+        let built = official::build("official", "B300-SXM-288GB", &target, &draft, plan, 7, &bridge).unwrap();
+        time_speculative(&format!("{} b{requests}", stack.name()), built.forward_program().n_slots(), &built, &speculative_input(&[decode(requests)], 7));
     }
 }
 

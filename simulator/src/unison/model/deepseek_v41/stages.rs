@@ -314,8 +314,6 @@ pub(crate) struct StageRules {
     /// On every stage with a layer at or past the cut, and on the one that writes the cut's KV.
     pub(crate) replay_rule: Option<BoundedReplay>,
     pub(crate) kv_cache_layout: KvCacheLayout,
-    /// Upstream KV sources whose caches this stage keeps a copy of.
-    pub(crate) copied_sources: Vec<(u32, bool)>,
 }
 
 /// What the engine fixes about a pipeline, besides its kernels.
@@ -472,7 +470,6 @@ pub(crate) fn pipeline_rules(
                 }
                 None => stage_kv_cache_layout(model, &held, &copies),
             },
-            copied_sources: copies,
         });
     }
     let kv_cache_layout =
@@ -571,23 +568,24 @@ mod tests {
         assert!(stage_ranges(40, &parallel(&[0, 40])).is_err());
     }
 
+    fn copies_of(stage: &StageRules) -> Vec<(u32, bool)> {
+        let layers: Vec<u32> = stage.layers.iter().flat_map(|&(start, end)| start..end).collect();
+        copied_sources(&model_cfg(), &layers)
+    }
+
     #[test]
     fn a_stage_reading_an_upstream_source_keeps_a_copy() {
         let split = rules(&[5, 7, 6, 22]);
-        let copies: Vec<&[(u32, bool)]> = split
-            .stages
-            .iter()
-            .map(|s| s.copied_sources.as_slice())
-            .collect();
+        let copies: Vec<_> = split.stages.iter().map(copies_of).collect();
         // 5..12 reads 2 (5-7); 12..18 reads 8 (12-13); 18..40 reads 14 (18-19).
         assert_eq!(
             copies,
-            [&[][..], &[(2, false)], &[(8, false)], &[(14, false)]]
+            [vec![], vec![(2, false)], vec![(8, false)], vec![(14, false)]]
         );
         let split = rules(&[8, 6, 6, 4, 16]);
         // 24..40 reads layer 20's compressed KV and, for the index
         // non-owners 24/28/32/36, its index K.
-        assert_eq!(split.stages[4].copied_sources, [(20, true)]);
+        assert_eq!(copies_of(&split.stages[4]), [(20, true)]);
         let own = stage_kv_cache_layout(&model_cfg(), &(24..40).collect::<Vec<_>>(), &[]);
         assert!(split.stages[4].kv_cache_layout.per_token_bytes() > own.per_token_bytes());
     }
@@ -605,8 +603,8 @@ mod tests {
         assert_eq!(kv_writer(&fold.place, Some(20), CutHandoff::V1, 20), 0);
         // KV: GPU0 owns 2, 8, 20 (840 B/token unpadded); GPU1 owns 14 and
         // copies 8's record and 20's record + index K (774).
-        assert!(gpu0.copied_sources.is_empty());
-        assert_eq!(gpu1.copied_sources, [(8, false), (20, true)]);
+        assert!(copies_of(gpu0).is_empty());
+        assert_eq!(copies_of(gpu1), [(8, false), (20, true)]);
         assert!(fold.deferred_only);
         // The back cut is a parameter: 20-28 | 29-39.
         let fold = pipeline_rules(&model, &fold_parallel(29, CutHandoff::V3), &uniform()).unwrap();

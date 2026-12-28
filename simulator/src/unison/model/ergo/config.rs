@@ -95,11 +95,6 @@ impl ErgoModelCfg {
         self.num_hidden_layers - self.num_dense_blocks
     }
 
-    /// SWA MoE layers = total SWA layers minus layer 0 (which is SWA + dense MLP).
-    pub fn num_swa_moe_layers(&self) -> u32 {
-        self.num_swa_layers() - self.num_dense_blocks
-    }
-
     /// Exact per-GPU resident target weight bytes under TP `tp` and EP `ep`.
     /// Matches live `8×B200` capture (`~86.88 GiB/GPU`).
     pub fn per_gpu_weight_bytes(&self, tp: u32, ep: u32) -> u64 {
@@ -329,7 +324,6 @@ mod tests {
         assert_eq!(m.num_dense_blocks, 1);
         assert_eq!(m.num_global_layers(), 16);
         assert_eq!(m.num_swa_layers(), 48);
-        assert_eq!(m.num_swa_moe_layers(), 47);
         assert_eq!(m.num_moe_layers(), 63);
         assert_eq!(
             (

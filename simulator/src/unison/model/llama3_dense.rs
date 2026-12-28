@@ -41,8 +41,6 @@ fn build(model_name: String, model: &ModelCfg, attention_tp: u16, ffn_tp: u16, g
 mod tests {
     use super::*;
     use crate::contract::{ArchGroupInput, IterwiseUnifiedModel};
-    use crate::arch::{llama3_dense, llama3_dp_attn_tp_ffn};
-    use crate::timing::CostTree;
     use crate::unison::model::arch_comparison::{contexts, group, iteration, iterwise_answers, median_eval_us, missing_profile_rows, Evaluated};
     use crate::unison::model::golden::Golden;
 
@@ -54,29 +52,15 @@ mod tests {
         ModelCfg::llama3_8b()
     }
 
-    fn build_local_pair(bridge: &PerfApiBridge) -> (Box<dyn IterwiseUnifiedModel>, CostTree, UnisonIterwiseModel) {
-        let parallel = DenseParallel { gpu_name: GPU.to_string() };
-        let before = llama3_dense::build("llama".to_string(), llama3_dense::resolve_configs(&llama3_dense::build_configs(&model(), &parallel)), bridge).unwrap();
-        let tree = before.cost_tree();
-        (Box::new(before), tree, build_local("llama".to_string(), &model(), &parallel, bridge).unwrap())
-    }
-
-    fn build_dp_pair(attn_tp_size: u16, ffn_tp_size: u16, bridge: &PerfApiBridge) -> (Box<dyn IterwiseUnifiedModel>, CostTree, UnisonIterwiseModel) {
-        let parallel = DpAttnTpFfnParallel { attn_tp_size, ffn_tp_size, gpu_name: GPU.to_string() };
-        let configs = llama3_dp_attn_tp_ffn::build_configs(&model(), &parallel);
-        let before = llama3_dp_attn_tp_ffn::build("llama".to_string(), llama3_dp_attn_tp_ffn::resolve_configs(&configs), bridge).unwrap();
-        let tree = before.cost_tree();
-        (Box::new(before), tree, build_dp_attention_tp_ffn("llama".to_string(), &model(), &parallel, bridge).unwrap())
-    }
-
-    fn pairs(bridge: &PerfApiBridge) -> Vec<(String, Box<dyn IterwiseUnifiedModel>, CostTree, UnisonIterwiseModel)> {
-        let (before, tree, after) = build_local_pair(bridge);
-        let mut pairs = vec![("单卡".to_string(), before, tree, after)];
-        for (attention_tp, ffn_tp) in TP_SIZES {
-            let (before, tree, after) = build_dp_pair(attention_tp, ffn_tp, bridge);
-            pairs.push((format!("attn_tp={attention_tp} ffn_tp={ffn_tp}"), before, tree, after));
+    fn deployments(bridge: &PerfApiBridge) -> Vec<(String, UnisonIterwiseModel)> {
+        let local = build_local("llama".to_string(), &model(), &DenseParallel { gpu_name: GPU.to_string() }, bridge).unwrap();
+        let mut deployments = vec![("单卡".to_string(), local)];
+        for (attn_tp_size, ffn_tp_size) in TP_SIZES {
+            let parallel = DpAttnTpFfnParallel { attn_tp_size, ffn_tp_size, gpu_name: GPU.to_string() };
+            let model = build_dp_attention_tp_ffn("llama".to_string(), &model(), &parallel, bridge).unwrap();
+            deployments.push((format!("attn_tp={attn_tp_size} ffn_tp={ffn_tp_size}"), model));
         }
-        pairs
+        deployments
     }
 
     fn batches() -> Vec<(&'static str, Vec<ArchGroupInput>)> {
@@ -91,28 +75,25 @@ mod tests {
     }
 
     #[test]
-    fn kernels_and_layouts_match_original_arch() {
+    fn kernels_and_layouts_match_golden() {
         let mut golden = Golden::open("llama3_dense/kernels_and_layouts_match_original_arch");
-        for (deployment, before, tree, after) in pairs(&PerfApiBridge::structure_only()) {
-            golden.original_kernels(&deployment, &tree);
-            golden.check_kernels(&deployment, after.forward.tree());
-            golden.original_answer(&deployment, iterwise_answers(&*before));
-            golden.check_answer(&deployment, iterwise_answers(&after));
+        for (deployment, model) in deployments(&PerfApiBridge::structure_only()) {
+            golden.check_kernels(&deployment, model.forward.tree());
+            golden.check_answer(&deployment, iterwise_answers(&model));
         }
         golden.finish();
     }
 
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api"]
-    fn llama3_dense_metrics_match_original_arch() {
+    fn llama3_dense_metrics_match_golden() {
         let mut golden = Golden::open("llama3_dense/llama3_dense_metrics_match_original_arch");
         let bridge = PerfApiBridge::new().unwrap();
-        for (deployment, before, tree, after) in pairs(&bridge) {
+        for (deployment, model) in deployments(&bridge) {
             for (name, groups) in batches() {
-                let batch = iteration(before.num_attn_dp_groups(), &groups);
+                let batch = iteration(model.num_attn_dp_groups(), &groups);
                 let context = format!("{deployment} {name}");
-                golden.original(&context, &Evaluated::iterwise(&*before, tree.clone(), &batch));
-                golden.check(&context, &Evaluated::iterwise(&after, after.forward.tree().clone(), &batch));
+                golden.check(&context, &Evaluated::iterwise(&model, model.forward.tree().clone(), &batch));
             }
         }
         golden.finish();
@@ -121,15 +102,15 @@ mod tests {
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api"]
     fn llama3_dense_missing_profile_rows() {
-        println!("缺行：{:?}", missing_profile_rows(|bridge| drop(pairs(bridge))));
+        println!("缺行：{:?}", missing_profile_rows(|bridge| drop(deployments(bridge))));
     }
 
     #[test]
     #[ignore = "计时，用 --release"]
     fn llama3_dense_eval_time() {
-        for (deployment, before, _, after) in pairs(&PerfApiBridge::new().unwrap()) {
-            let batch = iteration(before.num_attn_dp_groups(), &batches()[2].1);
-            println!("{deployment}: 原 {:.2} us，DSL {:.2} us", median_eval_us(&*before, &batch), median_eval_us(&after, &batch));
+        for (deployment, model) in deployments(&PerfApiBridge::new().unwrap()) {
+            let batch = iteration(model.num_attn_dp_groups(), &batches()[2].1);
+            println!("{deployment}: {:.2} us", median_eval_us(&model, &batch));
         }
     }
 }

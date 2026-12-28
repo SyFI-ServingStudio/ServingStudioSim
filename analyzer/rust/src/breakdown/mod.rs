@@ -16,7 +16,7 @@
 //!
 //! Rendering choices (clean tree, per user):
 //! - **No kernel config/shapes**: leaves show `short_name (kind)`, not the
-//!   `backends=… hidden=… dtype=…` config blob; worklet nodes strip the trailing
+//!   `backends=… hidden=… dtype=…` config blob; labeled nodes strip the trailing
 //!   ` [tp=4; …]` shape bracket off their `node_labels` entry.
 //! - **No `Leaf#N` indices**.
 //! - **Scale passthrough**: a `Scale{n}` stays as one line (`layer ×94`) but the
@@ -289,8 +289,8 @@ fn leaf_short(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
 
-/// Strip a trailing ` [..]` shape bracket off a worklet label
-/// (`unified.attn_block (AttnBlockTpWorklet) [tp=4; …]` → `… (AttnBlockTpWorklet)`).
+/// Strip a trailing ` [..]` shape bracket off a node label
+/// (`unified.attn_block (AttnBlock) [tp=4; …]` → `… (AttnBlock)`).
 fn strip_brackets(label: &str) -> &str {
     label
         .split_once(" [")
@@ -298,9 +298,9 @@ fn strip_brackets(label: &str) -> &str {
         .unwrap_or(label)
 }
 
-/// Strip a trailing ` (Xxx)` parenthetical (the worklet struct name) off a label
-/// (`unified.attn_block (AttnBlockTpWorklet)` → `unified.attn_block`).
-fn strip_worklet(label: &str) -> &str {
+/// Strip a trailing ` (Xxx)` parenthetical off a label
+/// (`unified.attn_block (AttnBlock)` → `unified.attn_block`).
+fn strip_parenthetical(label: &str) -> &str {
     if label.ends_with(')') {
         if let Some((head, _)) = label.rsplit_once(" (") {
             return head;
@@ -309,10 +309,10 @@ fn strip_worklet(label: &str) -> &str {
     label
 }
 
-/// Display-clean a worklet node label: drop both the ` [shape]` bracket and the
-/// ` (WorkletStructName)` parenthetical, leaving just the dotted name.
+/// Display-clean a node label: drop both the ` [shape]` bracket and the
+/// ` (Name)` parenthetical, leaving just the dotted name.
 fn clean_label(label: &str) -> &str {
-    strip_worklet(strip_brackets(label))
+    strip_parenthetical(strip_brackets(label))
 }
 
 fn node_label(m: &Manifest, idx: usize) -> Option<&str> {
@@ -334,7 +334,7 @@ fn us(ns: i64) -> i64 {
 
 /// The clean display label for node `idx`. Root (idx 0) → `total` (the arch
 /// header already names the model). Leaf → `short (kind)` (no config). Sum/Max →
-/// the bracket-stripped worklet label, else the operator. Scale → `{label} ×{n}`.
+/// the bracket-stripped node label, else the operator. Scale → `{label} ×{n}`.
 fn base_label(m: &Manifest, idx: usize) -> String {
     if idx == 0 {
         return "total".to_string();
@@ -883,14 +883,14 @@ mod tests {
     }
 
     #[test]
-    fn clean_label_drops_shape_and_worklet_name() {
-        // Full worklet label → just the dotted name.
+    fn clean_label_drops_shape_and_parenthetical() {
+        // Full label → just the dotted name.
         assert_eq!(
-            clean_label("unified.attn_block (AttnBlockTpWorklet) [tp=4; qo 64→16]"),
+            clean_label("unified.attn_block (AttnBlock) [tp=4; qo 64→16]"),
             "unified.attn_block"
         );
         assert_eq!(
-            clean_label("unified.moe_router (MoeRouterLocalWorklet)"),
+            clean_label("unified.moe_router (MoeRouter)"),
             "unified.moe_router"
         );
         // No parenthetical / no bracket → untouched.

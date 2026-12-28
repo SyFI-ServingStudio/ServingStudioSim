@@ -835,8 +835,8 @@ public_sim/Qwen3.8-Flash-Next-NVFP4/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative
 -	qwen3_moe_fp8_dp_attn_ep_ffn: {"hp_size":2}	options/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
 -	qwen3_moe_fp8_dp_attn_ep_ffn: {"nvl_num_gpu":2}	options/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
 -	qwen3_vllm_moe_dp_attn_ep_ffn: {"routing":"random","routing_seed":7}	options/qwen3_vllm_moe_dp_attn_ep_ffn	structure only: profile.db lacks rows	5
--	qwen3_vllm_moe_dp_attn_ep_ffn: {"attn_tp_size":2}	options/qwen3_vllm_moe_dp_attn_ep_ffn	the hand-written arch refuses it	0
--	qwen3_vllm_moe_dp_attn_ep_ffn: {"hp_size":2}	options/qwen3_vllm_moe_dp_attn_ep_ffn	the hand-written arch refuses it	0
+-	qwen3_vllm_moe_dp_attn_ep_ffn: {"attn_tp_size":2}	options/qwen3_vllm_moe_dp_attn_ep_ffn	the arch refuses it	0
+-	qwen3_vllm_moe_dp_attn_ep_ffn: {"hp_size":2}	options/qwen3_vllm_moe_dp_attn_ep_ffn	the arch refuses it	0
 -	qwen3_vllm_moe_dp_attn_ep_ffn: {"nvl_num_gpu":2}	options/qwen3_vllm_moe_dp_attn_ep_ffn	priced	5
 -	qwen3_vllm_moe_dp_attn_ep_ffn: {"attn_tp_size":2,"ep_size":2,"nvl_num_gpu":2}	options/qwen3_vllm_moe_dp_attn_ep_ffn	structure only: profile.db lacks rows	5
 -	qwen3_ffn_moe: {"attn_tp_size":2}	options/qwen3_ffn_moe	structure only: profile.db lacks rows	15
@@ -918,8 +918,8 @@ public_sim/Qwen3.8-Flash-Next-NVFP4/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative
 -	glm52_vllm_dsa_moe: {"mtp_mode":"index_share"}	options/glm52_vllm_dsa_moe	structure only: profile.db lacks rows	5
 -	glm52_vllm_nvfp4_dsa_moe: {"routing":"random","routing_seed":7}	options/glm52_vllm_nvfp4_dsa_moe	structure only: profile.db lacks rows	5
 -	glm52_vllm_nvfp4_dsa_moe: {"ep_size":8,"nvl_num_gpu":8}	options/glm52_vllm_nvfp4_dsa_moe	structure only: profile.db lacks rows	5
--	glm52_vllm_nvfp4_dsa_moe: {"mtp_mode":"full_index"}	options/glm52_vllm_nvfp4_dsa_moe	the hand-written arch refuses it	0
--	glm52_vllm_nvfp4_dsa_moe: {"mtp_mode":"index_share"}	options/glm52_vllm_nvfp4_dsa_moe	the hand-written arch refuses it	0
+-	glm52_vllm_nvfp4_dsa_moe: {"mtp_mode":"full_index"}	options/glm52_vllm_nvfp4_dsa_moe	the arch refuses it	0
+-	glm52_vllm_nvfp4_dsa_moe: {"mtp_mode":"index_share"}	options/glm52_vllm_nvfp4_dsa_moe	the arch refuses it	0
 -	glm52_vllm_nvfp4_dsa_moe: {"cudagraph_capture_sizes":[1,2,4,8,16,64,128]}	options/glm52_vllm_nvfp4_dsa_moe	structure only: profile.db lacks rows	5
 -	glm52_sglang_nvfp4_tp_dsa_moe: {"routing":"random","routing_seed":7}	options/glm52_sglang_nvfp4_tp_dsa_moe	structure only: profile.db lacks rows	5
 -	glm52_sglang_nvfp4_tp_dsa_moe: {"mtp_mode":"full_index"}	options/glm52_sglang_nvfp4_tp_dsa_moe	structure only: profile.db lacks rows	5
@@ -1015,8 +1015,6 @@ public_sim/Qwen3.8-Flash-Next-NVFP4/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative
 -	glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2: {"kda_spec_verify":"recoverssm"}	options/glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2	structure only: profile.db lacks rows	5
 -	glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2: {"expert_exchange":"fixed_pattern"}	options/glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2	structure only: profile.db lacks rows	5
 -	glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2: {"expert_exchange":"mega_moe"}	options/glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2	structure only: profile.db lacks rows	5
--	glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2: {"mhc_fused_saving_us":2.0}	options/glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2	structure only: profile.db lacks rows; hand-written only, the DSL program refuses it: mhc_fused_saving_us	5
--	glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2: {"dsa_glue":"placeholder"}	options/glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2	structure only: profile.db lacks rows; hand-written only, the DSL program refuses it: dsa_glue	5
 -	glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2: {"dsa_hidden_gemm":"fp32_split_state_writer","dsa_hidden_gemm_backend":"triton"}	options/glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2	structure only: profile.db lacks rows	5
 -	glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2: {"dsa_q_lora_gemm":"concat_hadamard_epilogue","dsa_q_lora_gemm_backend":"triton"}	options/glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2	structure only: profile.db lacks rows	5
 -	glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2: {"dsa_q_absorb_fp8_backend":"cuda_tcgen05"}	options/glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2	structure only: profile.db lacks rows	5
@@ -1028,7 +1026,7 @@ public_sim/Qwen3.8-Flash-Next-NVFP4/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative
 -	glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2: {"draft_attention":"fa4_fp8_nosplit_from16"}	options/glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2	structure only: profile.db lacks rows	5
 -	glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2: {"dsa_context_parallel":true}	options/glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2	structure only: profile.db lacks rows	5
 -	glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2: {"dsa_context_parallel":true,"layer_context_parallel":true}	options/glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2	structure only: profile.db lacks rows	5
--	glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2: {"layer_context_parallel":true}	options/glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2	the hand-written arch refuses it	0
+-	glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2: {"layer_context_parallel":true}	options/glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2	the arch refuses it	0
 -	glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2: {"routing":"random","routing_seed":7}	options/glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2	structure only: profile.db lacks rows	5
 -	glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2: {"kda_tp_gpus":2}	options/glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2	structure only: profile.db lacks rows	5
 -	glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2: {"kda_tp_gpus":4}	options/glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2	structure only: profile.db lacks rows	5
@@ -1042,7 +1040,7 @@ public_sim/Qwen3.8-Flash-Next-NVFP4/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative
 -	inkling_vllm_nvfp4_rel_attn_moe: {"routing":"random","routing_seed":7}	options/inkling_vllm_nvfp4_rel_attn_moe	structure only: profile.db lacks rows	5
 -	inkling_vllm_nvfp4_rel_attn_moe: {"tp_size":4}	options/inkling_vllm_nvfp4_rel_attn_moe	structure only: profile.db lacks rows	5
 -	inkling_vllm_nvfp4_rel_attn_moe: {"enable_expert_parallel":false}	options/inkling_vllm_nvfp4_rel_attn_moe	structure only: profile.db lacks rows	5
--	inkling_vllm_nvfp4_rel_attn_moe: {"tp_size":1}	options/inkling_vllm_nvfp4_rel_attn_moe	the hand-written arch refuses it	0
+-	inkling_vllm_nvfp4_rel_attn_moe: {"tp_size":1}	options/inkling_vllm_nvfp4_rel_attn_moe	the arch refuses it	0
 -	mimo_v2_vllm_fp8_swa_moe: {"routing":"random","routing_seed":7}	options/mimo_v2_vllm_fp8_swa_moe	structure only: profile.db lacks rows	5
 -	mimo_v2_vllm_fp8_swa_moe: {"tp_size":8}	options/mimo_v2_vllm_fp8_swa_moe	structure only: profile.db lacks rows	5
 -	mimo_v2_vllm_fp8_swa_moe: {"max_model_len":32768}	options/mimo_v2_vllm_fp8_swa_moe	structure only: profile.db lacks rows	5

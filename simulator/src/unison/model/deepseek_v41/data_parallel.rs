@@ -14,25 +14,6 @@ use crate::unison::model::deepseek_v41::config::{
     LayerInput,
 };
 
-/// One rank's view of the layer.
-#[derive(Clone, Debug, Default)]
-pub struct DeepseekV41MoeFfnDpRankInput {
-    /// Rows the rank's dense kernels run (graph padding included).
-    pub num_tokens: u32,
-    /// Of those, the scheduled (non-padding) rows.
-    pub scheduled_tokens: u32,
-    /// `mhc_overlap_live(..)` on this rank's rows.
-    pub mhc_overlap: bool,
-}
-
-/// The group-wide exchange: every rank's rows, and what the collectives move.
-#[derive(Clone, Debug, Default)]
-pub struct DeepseekV41MoeFfnDpEpWorkletInput {
-    pub ranks: Vec<DeepseekV41MoeFfnDpRankInput>,
-    /// Rows each rank contributes to the all-gather and receives back.
-    pub collective_tokens: Vec<u32>,
-}
-
 pub(crate) const ARCH_KIND: &str = "deepseek_v41_vllm_dp_attn_ep_moe";
 
 /// DP ranks of the captured deployment (also its EP group); the default of
@@ -411,37 +392,15 @@ pub(crate) fn engine_rules(
     })
 }
 
-pub(crate) fn ffn_rank_input(rank: &LayerInput) -> DeepseekV41MoeFfnDpRankInput {
-    DeepseekV41MoeFfnDpRankInput {
-        num_tokens: rank.rows,
-        scheduled_tokens: rank.scheduled_rows,
-        mhc_overlap: rank.attention.mhc_overlap,
-    }
-}
-
-/// One batch (the whole step, or the replay batch) on every rank, and the
-/// collectives' per-rank inputs.
+/// One batch (the whole step, or the replay batch) on every rank.
 #[derive(Clone, Debug)]
 pub(crate) struct DpLayerInput {
     pub ranks: Vec<LayerInput>,
-    pub exchange: DeepseekV41MoeFfnDpEpWorkletInput,
 }
 
 impl DpLayerInput {
     pub(crate) fn new(ranks: Vec<LayerInput>) -> Self {
-        let ffn: Vec<_> = ranks.iter().map(ffn_rank_input).collect();
-        Self {
-            exchange: DeepseekV41MoeFfnDpEpWorkletInput {
-                collective_tokens: ffn.iter().map(|rank| rank.num_tokens).collect(),
-                ranks: ffn,
-            },
-            ranks,
-        }
-    }
-
-    /// No rank runs a row (an empty deferred back pass).
-    pub(crate) fn idle(&self) -> bool {
-        self.ranks.iter().all(|rank| rank.rows == 0)
+        Self { ranks }
     }
 }
 
@@ -779,7 +738,6 @@ mod tests {
             num_layers: None,
             sim_num_layers: None,
             fp8: true,
-            unison: false,
         };
         DeepseekV41ModelCfg::from_json(Path::new(CONFIG), &spec).unwrap()
     }
@@ -805,6 +763,10 @@ mod tests {
             deepseek_v41_config::MAX_NUM_SEQS,
             &[1],
         )
+    }
+
+    fn rows(layer: &DpLayerInput) -> Vec<u32> {
+        layer.ranks.iter().map(|rank| rank.rows).collect()
     }
 
     fn uniform_demand() -> ExpertDemand {
@@ -922,12 +884,12 @@ mod tests {
         .unwrap();
         assert_eq!(step.mode, GraphMode::Full);
         assert!(step.full.ranks.iter().all(|rank| rank.rows == 16));
-        assert_eq!(step.full.exchange.collective_tokens, vec![16; 4]);
+        assert_eq!(rows(&step.full), vec![16; 4]);
         assert_eq!(step.logits_rows, vec![12, 5, 0, 1]);
         assert_eq!(step.full.ranks[2].attention.decode_kv_lens, vec![1]);
         // FULL graph at 16 rows: aux stream and mHC overlap on every rank.
         assert!(step.full.ranks.iter().all(|r| r.attention.aux_stream_live));
-        assert!(step.full.exchange.ranks.iter().all(|r| r.mhc_overlap));
+        assert!(step.full.ranks.iter().all(|r| r.attention.mhc_overlap));
         // 17 requests on one rank: FULL graph 24 (no overlap above 16 rows).
         let wide = normalize_input(
             &graphs(),
@@ -943,7 +905,7 @@ mod tests {
         .unwrap();
         assert_eq!(wide.mode, GraphMode::Full);
         assert!(wide.full.ranks.iter().all(|rank| rank.rows == 24));
-        assert!(wide.full.exchange.ranks.iter().all(|r| !r.mhc_overlap));
+        assert!(wide.full.ranks.iter().all(|r| !r.attention.mhc_overlap));
 
         // One prefill rank makes the step PIECEWISE: no aux stream, no overlap.
         let mixed = normalize_input(
@@ -965,7 +927,7 @@ mod tests {
             .ranks
             .iter()
             .all(|r| !r.attention.aux_stream_live));
-        assert!(mixed.full.exchange.ranks.iter().all(|r| !r.mhc_overlap));
+        assert!(mixed.full.ranks.iter().all(|r| !r.attention.mhc_overlap));
         assert!(mixed.replay.is_none());
     }
 
@@ -989,7 +951,7 @@ mod tests {
         .unwrap();
         let late = step.replay.as_ref().unwrap();
         assert!(late.ranks.iter().all(|rank| rank.rows == 256));
-        assert_eq!(late.exchange.collective_tokens, vec![256; 4]);
+        assert_eq!(rows(late), vec![256; 4]);
         assert_eq!(
             late.ranks[0].attention.prefill_query_context_pairs,
             vec![(128, 1000)]
@@ -1023,9 +985,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(eager.mode, GraphMode::Eager);
-        assert_eq!(eager.full.exchange.collective_tokens, vec![2100, 5, 1, 1]);
+        assert_eq!(rows(&eager.full), vec![2100, 5, 1, 1]);
         assert_eq!(
-            eager.replay.unwrap().exchange.collective_tokens,
+            rows(&eager.replay.unwrap()),
             vec![128; 4]
         );
     }
@@ -1046,7 +1008,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(step.mode, GraphMode::Eager);
-        assert_eq!(step.full.exchange.collective_tokens, vec![12, 5, 1, 1]);
+        assert_eq!(rows(&step.full), vec![12, 5, 1, 1]);
         let mut parallel = parallel();
         parallel.cudagraph_capture_sizes = Vec::new();
         let rules = engine_rules(&cfg(), &parallel, &uniform_demand()).unwrap();

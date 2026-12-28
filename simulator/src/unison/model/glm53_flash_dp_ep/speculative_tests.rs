@@ -1,4 +1,4 @@
-//! Checks of the speculative deployments: both sides are built from the same selector values and evaluate the same batches; see
+//! Checks of the speculative deployments against their golden files; see
 //! [`arch_comparison`](crate::unison::model::arch_comparison) for the rules.
 //!
 //! The one intended difference: the DSL does not record kernels the deployment never launches (f_b / g_b once merged, glue placeholders
@@ -7,14 +7,11 @@
 
 use std::collections::BTreeSet;
 
-use super::model::tests::{capture_sizes, corpus_path, demand, model_cfg};
+use super::model::tests::{capture_sizes, demand, model_cfg};
 use super::speculative::{build, Dflash2Deployment, UnisonGlm53FlashDflash2Model};
 use super::moe::MoeExchange;
-use crate::arch::build::glm53_flash_nvfp4_dflash2;
-use crate::arch_selector::config::IterArchSel;
 use crate::contract::{DsaCpChunk, DsaCpScope, DsaCpSegment, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
 use crate::unison::model::glm53_flash_dp_ep::config::Glm53FlashDpAttnEpParallel;
-use crate::arch::glm53_flash_vllm_nvfp4_dflash2::Glm53FlashDflash2Model;
 use crate::unison::model::dflash2_draft::{DraftAttention, DraftTopk};
 use crate::timing::bridge::DType;
 use crate::timing::{CostTree, PerfApiBridge};
@@ -28,16 +25,11 @@ const GPU: &str = "NVIDIA B200";
 const DP_SIZE: u16 = 8;
 const MAX_MODEL_LEN: u32 = 1048576;
 
-/// A deployment to check: the same values as selector fields and as the DSL's deployment.
-pub(super) struct Case {
-    pub(super) name: String,
-    pub(super) tag: &'static str,
-    pub(super) selector: serde_json::Value,
-    pub(super) deployment: Dflash2Deployment,
+/// A deployment and its name in the golden files.
+struct Case {
+    name: String,
+    deployment: Dflash2Deployment,
 }
-
-const FORK_TAG: &str = "glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2";
-const DESIGN_TAG: &str = "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2";
 
 fn design_case(kda_tp_gpus: u32, exchange: MoeExchange, draft_tokens: u32, context_parallel: Option<DsaCpScope>) -> Case {
     let exchange_name = match exchange {
@@ -50,9 +42,6 @@ fn design_case(kda_tp_gpus: u32, exchange: MoeExchange, draft_tokens: u32, conte
             Some(DsaCpScope::Dsa) => "_dsa_cp",
             Some(DsaCpScope::Layer) => "_layer_cp",
         }),
-        tag: DESIGN_TAG,
-        selector: serde_json::json!({"kda_tp_gpus": kda_tp_gpus, "expert_exchange": exchange_name, "draft_tokens": draft_tokens,
-            "dsa_context_parallel": context_parallel.is_some(), "layer_context_parallel": context_parallel == Some(DsaCpScope::Layer)}),
         deployment: Dflash2Deployment { context_parallel, ..Dflash2Deployment::fused_design(draft_tokens, kda_tp_gpus, exchange) },
     }
 }
@@ -80,48 +69,22 @@ fn fork_cases() -> Vec<Case> {
     fused_draft.draft_chain.qk_norm_rope_kv_write = true;
     fused_draft.draft_chain.conv_residual_norm = true;
     vec![
-        Case { name: "fork_k7".into(), tag: FORK_TAG, selector: serde_json::json!({}), deployment: Dflash2Deployment::vllm_fork(7) },
-        Case { name: "fork_k3".into(), tag: FORK_TAG, selector: serde_json::json!({"draft_tokens": 3}), deployment: Dflash2Deployment::vllm_fork(3) },
-        Case { name: "recoverssm_fused_conv".into(), tag: FORK_TAG, selector: serde_json::json!({"kda_state_dtype": "bf16", "kda_spec_verify": "recoverssm"}), deployment: recoverssm(DType::Bf16) },
-        Case { name: "recoverssm_separate_conv".into(), tag: FORK_TAG, selector: serde_json::json!({"kda_state_dtype": "fp32", "kda_spec_verify": "recoverssm"}), deployment: recoverssm(DType::Fp32) },
-        Case { name: "merged_gate_up".into(), tag: FORK_TAG, selector: serde_json::json!({"kda_gate_b_merged": true}), deployment: Dflash2Deployment { kda_gate_up_merged: true, ..Dflash2Deployment::vllm_fork(7) } },
-        Case {
-            name: "fused_draft_chain".into(), tag: FORK_TAG,
-            selector: serde_json::json!({"draft_attention": "fa4_fp8_nosplit_from16", "draft_topk": "threshold_small_rows", "draft_context_kv_store": true,
-                "draft_qk_norm_rope_kv_write": true, "draft_conv_residual_norm": true}),
-            deployment: fused_draft,
-        },
+        Case { name: "fork_k7".into(), deployment: Dflash2Deployment::vllm_fork(7) },
+        Case { name: "fork_k3".into(), deployment: Dflash2Deployment::vllm_fork(3) },
+        Case { name: "recoverssm_fused_conv".into(), deployment: recoverssm(DType::Bf16) },
+        Case { name: "recoverssm_separate_conv".into(), deployment: recoverssm(DType::Fp32) },
+        Case { name: "merged_gate_up".into(), deployment: Dflash2Deployment { kda_gate_up_merged: true, ..Dflash2Deployment::vllm_fork(7) } },
+        Case { name: "fused_draft_chain".into(), deployment: fused_draft },
     ]
 }
 
-/// The selector: the defaults plus `overrides`.
-fn selector(tag: &str, overrides: &serde_json::Value, uses_corpus: bool) -> IterArchSel {
-    let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/glm53_flash_nvfp4.json");
-    let mut fields = serde_json::json!({
-        "type": tag, "model_config": config, "fp8": false, "ep_size": DP_SIZE, "max_model_len": MAX_MODEL_LEN, "cudagraph_capture_sizes": capture_sizes(),
-    });
-    let map = fields.as_object_mut().unwrap();
-    if uses_corpus {
-        map.insert("routing".into(), "corpus".into());
-        map.insert("token_corpus_file".into(), corpus_path().into());
-    } else {
-        map.insert("routing".into(), "uniform".into());
-    }
-    map.extend(overrides.as_object().unwrap().clone());
-    serde_json::from_value(fields).unwrap()
-}
-
-pub(super) fn build_unison(case: &Case, folding: LayerFolding, uses_corpus: bool, bridge: &PerfApiBridge) -> UnisonGlm53FlashDflash2Model {
+fn build_model(case: &Case, folding: LayerFolding, uses_corpus: bool, bridge: &PerfApiBridge) -> UnisonGlm53FlashDflash2Model {
     let model = model_cfg("glm53_flash_nvfp4");
     let mut parallel = Glm53FlashDpAttnEpParallel::new(DP_SIZE, MAX_MODEL_LEN, GPU.into(), capture_sizes(), Default::default());
     parallel.kernel_path.mla_layout_copies = false;
     // A request's rows are consecutive tokens, so expert demand is counted over that many rows together.
     let demand = demand(&model, case.deployment.draft_tokens + 1, uses_corpus);
     build("glm".to_string(), &model, &parallel, &case.deployment, &demand, &ConfigConstants::default(), folding, bridge).unwrap()
-}
-
-pub(super) fn build_original(case: &Case, uses_corpus: bool, bridge: &PerfApiBridge) -> Glm53FlashDflash2Model {
-    glm53_flash_nvfp4_dflash2(&selector(case.tag, &case.selector, uses_corpus), GPU, "glm", bridge).unwrap()
 }
 
 /// Decode requests are (context, accepted rows).
@@ -152,7 +115,7 @@ fn iteration(width: u32, pattern: &[SpeculativeArchGroupInput]) -> SpeculativeAr
 
 /// Pure decode, pure prefill, mixed, empty ranks, one-token appends, contexts short enough to skip the indexer, and both sides of each row
 /// threshold.
-pub(super) fn batches(width: u32) -> Vec<(String, SpeculativeArchInput)> {
+fn batches(width: u32) -> Vec<(String, SpeculativeArchInput)> {
     let rank = |prefills: Vec<(u32, u32)>, requests: Vec<(u32, u32)>| rank(width, prefills, requests);
     let decodes = |count, first, step| decodes(width, count, first, step);
     let mut batches = vec![
@@ -233,24 +196,21 @@ fn evaluate(model: &dyn SpeculativeUnifiedModel, tree: &CostTree, batch: &Specul
 /// Without profile.db: the golden has every (kind, config) group of the DSL; KV layout and the speculative interface's answers match; both
 /// reject invalid batches.
 #[test]
-fn structure_and_interface_match_original_arch() {
+fn structure_and_interface_match_golden() {
     let mut golden = Golden::open("glm53_flash_dp_ep/speculative_structure_and_interface_match_original_arch");
     let bridge = PerfApiBridge::structure_only();
     for case in fork_cases().into_iter().chain(design_cases()).chain(context_parallel_cases()) {
-        let before = build_original(&case, false, &bridge);
         for folding in [LayerFolding::AdjacentIdentical, LayerFolding::AllIdentical] {
-            let after = build_unison(&case, folding, false, &bridge);
-            check_interface(&mut golden, &case.name, &before, &after, case.deployment.draft_tokens + 1);
+            let model = build_model(&case, folding, false, &bridge);
+            check_interface(&mut golden, &case.name, &model, case.deployment.draft_tokens + 1);
         }
     }
     golden.finish();
 }
 
-fn check_interface(golden: &mut Golden, name: &str, before: &Glm53FlashDflash2Model, after: &UnisonGlm53FlashDflash2Model, width: u32) {
-    golden.original_kernels(name, &before.cost_tree());
-    golden.check_no_other_kernels(name, after.forward_program().tree());
-    golden.original_answer(name, without_weights(speculative_answers(before)));
-    golden.check_answer(name, without_weights(speculative_answers(after)));
+fn check_interface(golden: &mut Golden, name: &str, model: &UnisonGlm53FlashDflash2Model, width: u32) {
+    golden.check_no_other_kernels(name, model.forward_program().tree());
+    golden.check_answer(name, without_weights(speculative_answers(model)));
 
     let valid = iteration(width, &[rank(width, vec![(0, 100)], decodes(width, 3, 500, 7))]);
     let changed = |change: &dyn Fn(&mut SpeculativeArchInput)| {
@@ -286,14 +246,13 @@ fn check_interface(golden: &mut Golden, name: &str, before: &Glm53FlashDflash2Mo
         ("空迭代", iteration(width, &[rank(width, vec![], vec![])]), false),
     ];
     for (what, batch, accepted) in &cases {
-        assert_eq!(after.check_input(batch).is_ok(), *accepted, "{name} {what}");
+        assert_eq!(model.check_input(batch).is_ok(), *accepted, "{name} {what}");
     }
     // Only the compiled scope is accepted.
     let scopes = [DsaCpScope::Dsa, DsaCpScope::Layer].map(|scope| changed(&|batch| batch.dsa_cp = vec![split_chunk(batch, 0, 0, scope, 0, &[(0, 50), (1, 50)])]));
     let inputs: Vec<_> = cases.into_iter().map(|(_, batch, _)| batch).chain(scopes).collect();
     let context = format!("{name} check_input");
-    golden.original_answer(&context, accepted(&inputs, |input| before.check_input(input)));
-    golden.check_answer(&context, accepted(&inputs, |input| after.check_input(input)));
+    golden.check_answer(&context, accepted(&inputs, |input| model.check_input(input)));
 }
 
 fn compare_cases(golden_name: &str, cases: Vec<Case>) {
@@ -311,22 +270,14 @@ fn compare_cases(golden_name: &str, cases: Vec<Case>) {
         let rank_times = |model: &dyn SpeculativeUnifiedModel| rank_loads.iter()
             .map(|(pairs, segments, contexts)| model.dsa_rank_time_ms(pairs, segments, contexts)).collect::<Vec<_>>();
         let splits_chunks = case.deployment.context_parallel.is_some();
-        let before = build_original(&case, true, &bridge);
-        let before_tree = before.cost_tree();
-        for (batch_name, batch) in &named_batches {
-            golden.original(&format!("{} {batch_name}", case.name), &evaluate(&before, &before_tree, batch));
-        }
         let rank_time_context = format!("{} dsa_rank_time_ms", case.name);
-        if splits_chunks {
-            golden.original_times(&rank_time_context, &rank_times(&before));
-        }
         for folding in [LayerFolding::AllIdentical, LayerFolding::AdjacentIdentical] {
-            let after = build_unison(&case, folding, true, &bridge);
+            let model = build_model(&case, folding, true, &bridge);
             for (batch_name, batch) in &named_batches {
-                golden.check(&format!("{} {batch_name}", case.name), &evaluate(&after, after.forward_program().tree(), batch));
+                golden.check(&format!("{} {batch_name}", case.name), &evaluate(&model, model.forward_program().tree(), batch));
             }
             if splits_chunks {
-                golden.check_times(&rank_time_context, &rank_times(&after));
+                golden.check_times(&rank_time_context, &rank_times(&model));
             }
         }
     }
@@ -335,23 +286,23 @@ fn compare_cases(golden_name: &str, cases: Vec<Case>) {
 
 #[test]
 #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib dflash2_fork_metrics -- --ignored"]
-fn dflash2_fork_metrics_match_original_arch() {
+fn dflash2_fork_metrics_match_golden() {
     compare_cases("dflash2_fork_metrics_match_original_arch", fork_cases());
 }
 
 #[test]
 #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib dflash2_design_metrics -- --ignored"]
-fn dflash2_design_metrics_match_original_arch() {
+fn dflash2_design_metrics_match_golden() {
     compare_cases("dflash2_design_metrics_match_original_arch", design_cases());
 }
 
 #[test]
 #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib dflash2_context_parallel_metrics -- --ignored"]
-fn dflash2_context_parallel_metrics_match_original_arch() {
+fn dflash2_context_parallel_metrics_match_golden() {
     compare_cases("dflash2_context_parallel_metrics_match_original_arch", context_parallel_cases());
 }
 
-/// Time of one evaluation (including turning the scheduler's input into a batch): both sides run in turn, median of each. Prints only,
+/// Time of one evaluation (including turning the scheduler's input into a batch): the median. Prints only,
 /// judges nothing.
 #[test]
 #[ignore = "需要 profile.db，用 release 跑：PYTHONPATH=<worktree> cargo test --release --lib dflash2_eval_time -- --ignored --nocapture"]
@@ -360,29 +311,21 @@ fn dflash2_eval_time() {
     let fork = fork_cases().swap_remove(0);
     for case in [fork, design_case(1, MoeExchange::GatherScatter, 7, None), design_case(4, MoeExchange::GatherScatter, 7, None), design_case(4, MoeExchange::MegaMoe, 7, None),
         design_case(4, MoeExchange::GatherScatter, 7, Some(DsaCpScope::Layer))] {
-        let (before, after) = (build_original(&case, true, &bridge), build_unison(&case, LayerFolding::AllIdentical, true, &bridge));
-        let models: [&dyn SpeculativeUnifiedModel; 2] = [&before, &after];
+        let model = build_model(&case, LayerFolding::AllIdentical, true, &bridge);
         for (batch_name, batch) in batches(case.deployment.draft_tokens + 1).into_iter().filter(|(name, _)| ["decode_balanced", "mixed"].contains(&name.as_str())) {
-            let mut times = [Vec::new(), Vec::new()];
             let (mut slots, mut scratch) = (Vec::new(), Vec::new());
-            for _ in 0..501 {
-                for (model, times) in models.iter().zip(&mut times) {
+            let median_us = |run: &mut dyn FnMut()| {
+                let mut times: Vec<f64> = (0..501).map(|_| {
                     let start = std::time::Instant::now();
-                    std::hint::black_box(model.eval_speculative_iter(&batch, &mut slots, &mut scratch));
-                    times.push(start.elapsed().as_secs_f64() * 1e6);
-                }
-            }
-            let [before_times, after_times] = times;
-            let batch_times = (0..501).map(|_| {
-                let start = std::time::Instant::now();
-                std::hint::black_box(after.iteration_batch(&batch));
-                start.elapsed().as_secs_f64() * 1e6
-            }).collect();
-            let median = [before_times, after_times, batch_times].map(|mut times: Vec<f64>| {
+                    run();
+                    start.elapsed().as_secs_f64() * 1e6
+                }).collect();
                 times.sort_by(f64::total_cmp);
                 times[times.len() / 2]
-            });
-            println!("{:40} {batch_name:16} slots {} → {}  eval 中位数 {:.1} → {:.1} us（其中构造批次 {:.1}）", case.name, before.cost_tree().n_slots(), after.forward_program().n_slots(), median[0], median[1], median[2]);
+            };
+            let eval_us = median_us(&mut || { std::hint::black_box(model.eval_speculative_iter(&batch, &mut slots, &mut scratch)); });
+            let batch_us = median_us(&mut || { std::hint::black_box(model.iteration_batch(&batch)); });
+            println!("{:40} {batch_name:16} slots {}  eval 中位数 {eval_us:.1} us（其中构造批次 {batch_us:.1}）", case.name, model.forward_program().n_slots());
         }
     }
 }

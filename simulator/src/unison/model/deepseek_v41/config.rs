@@ -608,19 +608,6 @@ impl BoundedReplay {
             trim_threshold: DECODER_REPLAY_TRIM_THRESHOLD,
         })
     }
-
-    /// Whether a body runs on the replay batch. A body may not straddle the cut.
-    pub(crate) fn is_late(&self, layers: &[u32]) -> std::result::Result<bool, BuildError> {
-        let late = layers.iter().filter(|&&l| l >= self.cut_layer).count();
-        match late {
-            0 => Ok(false),
-            n if n == layers.len() => Ok(true),
-            _ => Err(fit_failed(format!(
-                "body for layers {layers:?} straddles the replay cut layer {}",
-                self.cut_layer
-            ))),
-        }
-    }
 }
 
 pub(crate) fn fit_failed(reason: impl Into<String>) -> BuildError {
@@ -1474,7 +1461,6 @@ mod tests {
             num_layers: None,
             sim_num_layers: None,
             fp8: true,
-            unison: false,
         }
     }
 
@@ -1986,11 +1972,6 @@ mod tests {
 
     #[test]
     fn bounded_replay_follows_the_fork_preconditions() {
-        let replay = BoundedReplay::from_model(&model_cfg()).unwrap();
-        assert!(replay.is_late(&[19, 20]).is_err());
-        assert_eq!(replay.is_late(&[20, 39]).ok(), Some(true));
-        assert_eq!(replay.is_late(&[1, 19]).ok(), Some(false));
-
         let mut engram = model_cfg();
         engram.engram_layer_ids.push(30);
         assert!(BoundedReplay::from_model(&engram).is_err());

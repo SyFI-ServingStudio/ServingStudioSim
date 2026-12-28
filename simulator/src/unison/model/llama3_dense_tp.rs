@@ -143,40 +143,29 @@ mod tests {
     use crate::unison::batch::IterationBatch;
     use crate::contract::ArchGroupInput;
     use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-    use crate::arch::llama3_dense_tp as original;
     use crate::unison::batch::BatchPredicate;
-    use crate::unison::model::arch_comparison::{iterwise_answers, tree_from, Evaluated};
+    use crate::unison::model::arch_comparison::{iterwise_answers, Evaluated};
     use crate::unison::model::golden::Golden;
 
     const GPU: &str = "NVIDIA H200";
     const TP_SIZES: [u16; 4] = [1, 2, 4, 8];
 
-    fn parallel(tp_size: u16) -> DenseTpParallel {
-        DenseTpParallel { tp_size, gpu_name: GPU.to_string() }
-    }
-
-    fn build_both(tp_size: u16, bridge: &PerfApiBridge) -> (original::Llama3DenseTpModel, UnisonIterwiseModel) {
-        let model = ModelCfg::llama3_8b();
-        let configs = original::build_configs(&model, &parallel(tp_size));
-        let before = original::build("llama".to_string(), original::resolve_configs(&configs), bridge).unwrap();
-        let after = build("llama".to_string(), &model, &parallel(tp_size), bridge).unwrap();
-        (before, after)
+    fn build_tp(tp_size: u16, bridge: &PerfApiBridge) -> UnisonIterwiseModel {
+        let parallel = DenseTpParallel { tp_size, gpu_name: GPU.to_string() };
+        build("llama".to_string(), &ModelCfg::llama3_8b(), &parallel, bridge).unwrap()
     }
 
     #[test]
-    fn slots_match_original_arch() {
+    fn slots_match_golden() {
         let mut golden = Golden::open("llama3_dense_tp/slots_match_original_arch");
         let bridge = PerfApiBridge::structure_only();
         for tp_size in TP_SIZES {
-            let (before, after) = build_both(tp_size, &bridge);
+            let model = build_tp(tp_size, &bridge);
             let context = format!("tp={tp_size}");
-            golden.original_kernels(&context, &tree_from(before.cost_log_manifest()));
-            golden.check_kernels(&context, after.forward.tree());
-            golden.original_answer(&context, iterwise_answers(&before));
-            golden.check_answer(&context, iterwise_answers(&after));
+            golden.check_kernels(&context, model.forward.tree());
+            golden.check_answer(&context, iterwise_answers(&model));
             // Slot by slot, with the names and the formulas behind the config values.
-            golden.original_answer(&format!("{context} slots"), before.cost_log_manifest().slots);
-            golden.check_answer(&format!("{context} slots"), after.cost_log_manifest().slots);
+            golden.check_answer(&format!("{context} slots"), model.cost_log_manifest().slots);
         }
         golden.finish();
     }
@@ -184,8 +173,8 @@ mod tests {
     #[test]
     fn layers_fold_into_one_scale() {
         let bridge = PerfApiBridge::structure_only();
-        let after = build("llama".to_string(), &ModelCfg::llama3_8b(), &parallel(2), &bridge).unwrap();
-        let description = after.forward.tree().describe();
+        let model = build_tp(2, &bridge);
+        let description = model.forward.tree().describe();
         assert!(description.contains("32"), "层应该折叠成 Scale{{32}}：\n{description}");
     }
 
@@ -218,15 +207,14 @@ mod tests {
 
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
-    fn metrics_match_original_arch() {
+    fn metrics_match_golden() {
         let mut golden = Golden::open("llama3_dense_tp/metrics_match_original_arch");
         let bridge = PerfApiBridge::new().unwrap();
         for tp_size in TP_SIZES {
-            let (before, after) = build_both(tp_size, &bridge);
+            let model = build_tp(tp_size, &bridge);
             for (batch_name, batch) in batches() {
                 let context = format!("tp={tp_size} {batch_name}");
-                golden.original(&context, &Evaluated::iterwise(&before, tree_from(before.cost_log_manifest()), &batch));
-                golden.check(&context, &Evaluated::iterwise(&after, after.forward.tree().clone(), &batch));
+                golden.check(&context, &Evaluated::iterwise(&model, model.forward.tree().clone(), &batch));
             }
         }
         golden.finish();
@@ -256,7 +244,7 @@ mod tests {
         let tp_size = 2;
         // A non-empty batch always has more than 0 tokens, so this predicate never holds and its negation always does.
         let never = BatchPredicate::row_count_at_most(RowCountSource::Tokens, 0);
-        let plain = build("llama".to_string(), &ModelCfg::llama3_8b(), &parallel(tp_size), &bridge).unwrap();
+        let plain = build_tp(tp_size, &bridge);
         let (skipped, taken) = (build_under(&never, tp_size, &bridge), build_under(&never.negated(), tp_size, &bridge));
         assert_eq!(skipped.manifest().slots, plain.forward.manifest().slots, "包进 when 不改变 slot");
         let manifest = plain.forward.manifest();

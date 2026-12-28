@@ -1,270 +1,61 @@
-//! Builds a selector's model, either implementation (`ModelSpec::unison`), and what a run records about it: cost trees, KV
-//! cache and weight layouts.
+//! Builds a selector's model, and what a run records about it: cost trees, KV cache and weight layouts.
 
 use crate::arch_selector::config::{AttnArchSel, FfnArchSel, IterArchSel};
 use crate::contract::{
     AttnLayerwiseModel, FfnLayerwiseModel, IterwiseUnifiedModel, SpeculativeUnifiedModel,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::Deserialize;
+use std::sync::Arc;
 
-use crate::arch::build::{
-    deepseek_v41_vllm, deepseek_v41_vllm_dp_attn_ep_moe, deepseek_v41_vllm_dp_attn_ep_moe_dspark,
-    deepseek_v41_vllm_dspark, deepseek_v41_vllm_pp, deepseek_v4_vllm, dense, dense_tp,
-    dp_attn_tp_ffn, ergo_vllm_mxfp4_pp, ergo_vllm_mxfp4_tp_attn_ep_moe,
-    ergo_vllm_mxfp4_tp_attn_ep_moe_dspark, glm52_sglang_nvfp4_tp_dsa_moe, glm52_vllm_dsa_moe,
-    glm52_vllm_nvfp4_dp_attn_dsa_moe, glm52_vllm_nvfp4_dsa_moe,
-    glm52_vllm_nvfp4_dsa_moe_speculative, glm52_vllm_nvfp4_pp_dsa_moe, glm53_flash_nvfp4_dflash2,
-    glm53_flash_vllm_fp8_dp_attn_ep_moe, glm53_flash_vllm_fp8_kda_dsa_moe,
-    glm53_flash_vllm_fp8_pp_kda_dsa_moe, glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2,
-    glm53_vllm_nvfp4_dsa_moe_dflash2, inkling_vllm_nvfp4_rel_attn_moe,
-    kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark, mimo_v2_vllm_fp8_swa_moe, minimax_m4_ep_moe_dspark,
-    minimax_m4_official, minimax_m4_pp, minimax_m4_target, qwen35_vllm_nvfp4_gdn_dense,
-    qwen36_local, qwen3_attn, qwen3_ffn_moe, qwen3_fp8_ffn_moe, qwen3_moe, qwen3_moe_fp8,
-    qwen3_vllm_moe, qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative,
-};
 use crate::contract::kv_layout::KvCacheLayout;
 use crate::contract::weight_layout::WeightLayout;
 use crate::timing::PerfApiBridge;
 use crate::unison::deployment as unison;
 
-/// Build ONE iter-wise arch model from its selector, boxed as `dyn`. The
-/// model-only seam the offline `timing-predict` (iter arch) path uses (it evaluates
-/// [`IterwiseUnifiedModel`] directly, no worker/flow). The deployments do NOT box
-/// — they call the concrete `arch::build` builders to keep their worker
-/// factories monomorphized (L4 §4.1). This single match is the only place
-/// the selector tag picks a builder.
+/// Build one iter-wise arch model from its selector, without a worker: what
+/// offline `timing-predict` evaluates.
 pub fn build_iter_model(
     sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
-) -> Result<Box<dyn IterwiseUnifiedModel>> {
-    if sel.model().unison {
-        return Ok(Box::new(unison::iterwise(sel, None, gpu, name, bridge)?));
-    }
-    Ok(match sel {
-        IterArchSel::Qwen36Local { .. } => Box::new(qwen36_local(sel, gpu, name, bridge)?),
-        IterArchSel::Llama3Dense { .. } => Box::new(dense(sel, gpu, name, bridge)?),
-        IterArchSel::Llama3DenseTp { .. } => Box::new(dense_tp(sel, gpu, name, bridge)?),
-        IterArchSel::Llama3DpAttnTpFfn { .. } => Box::new(dp_attn_tp_ffn(sel, gpu, name, bridge)?),
-        IterArchSel::Qwen3MoeDpAttnEpFfn { .. } => Box::new(qwen3_moe(sel, gpu, name, bridge)?),
-        IterArchSel::Qwen3MoeFp8DpAttnEpFfn { .. } => {
-            Box::new(qwen3_moe_fp8(sel, gpu, name, bridge)?)
-        }
-        IterArchSel::Qwen3VllmMoeDpAttnEpFfn { .. } => {
-            Box::new(qwen3_vllm_moe(sel, gpu, name, bridge)?)
-        }
-        IterArchSel::DeepseekV4Vllm { .. } | IterArchSel::DeepseekV4VllmSerialStreams { .. } => {
-            Box::new(deepseek_v4_vllm(sel, None, gpu, name, bridge)?)
-        }
-        IterArchSel::DeepseekV41Vllm { .. } | IterArchSel::DeepseekV41VllmSerialStreams { .. } => {
-            Box::new(deepseek_v41_vllm(sel, gpu, name, bridge)?)
-        }
-        IterArchSel::DeepseekV41VllmPp { .. } => {
-            Box::new(deepseek_v41_vllm_pp(sel, gpu, name, bridge)?)
-        }
-        IterArchSel::DeepseekV41VllmDpAttnEpMoe { .. } => {
-            Box::new(deepseek_v41_vllm_dp_attn_ep_moe(sel, gpu, name, bridge)?)
-        }
-        IterArchSel::Glm52VllmDsaMoe { .. } => {
-            Box::new(glm52_vllm_dsa_moe(sel, gpu, name, bridge)?)
-        }
-        IterArchSel::Glm52VllmNvfp4DsaMoe { .. } => {
-            Box::new(glm52_vllm_nvfp4_dsa_moe(sel, gpu, name, bridge)?)
-        }
-        sel @ IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe { .. } => {
-            Box::new(glm52_vllm_nvfp4_dp_attn_dsa_moe(sel, gpu, name, bridge)?)
-        }
-        IterArchSel::Glm52VllmNvfp4PpDsaMoe { .. } => {
-            Box::new(glm52_vllm_nvfp4_pp_dsa_moe(sel, gpu, name, bridge)?)
-        }
-        IterArchSel::Glm52SglangNvfp4TpDsaMoe { .. } => {
-            Box::new(glm52_sglang_nvfp4_tp_dsa_moe(sel, gpu, name, bridge)?)
-        }
-        IterArchSel::Glm53FlashVllmFp8KdaDsaMoe { .. }
-        | IterArchSel::Glm53FlashVllmNvfp4KdaDsaMoe { .. } => {
-            Box::new(glm53_flash_vllm_fp8_kda_dsa_moe(sel, gpu, name, bridge)?)
-        }
-        IterArchSel::InklingVllmNvfp4RelAttnMoe { .. } => {
-            Box::new(inkling_vllm_nvfp4_rel_attn_moe(sel, gpu, name, bridge)?)
-        }
-        IterArchSel::MimoV2VllmFp8SwaMoe { .. } => {
-            Box::new(mimo_v2_vllm_fp8_swa_moe(sel, gpu, name, bridge)?)
-        }
-        IterArchSel::Qwen35VllmNvfp4GdnDense { .. } => {
-            Box::new(qwen35_vllm_nvfp4_gdn_dense(sel, gpu, name, bridge)?)
-        }
-        IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe { .. }
-        | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe { .. } => {
-            Box::new(glm53_flash_vllm_fp8_pp_kda_dsa_moe(sel, gpu, name, bridge)?)
-        }
-        IterArchSel::Glm53FlashVllmFp8DpAttnEpMoe { .. }
-        | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoe { .. } => {
-            Box::new(glm53_flash_vllm_fp8_dp_attn_ep_moe(sel, gpu, name, bridge)?)
-        }
-        sel @ IterArchSel::ErgoVllmMxfp4Pp { .. } => {
-            Box::new(ergo_vllm_mxfp4_pp(sel, gpu, name, bridge)?)
-        }
-        sel @ IterArchSel::ErgoVllmMxfp4TpAttnEpMoe { .. } => {
-            Box::new(ergo_vllm_mxfp4_tp_attn_ep_moe(sel, gpu, name, bridge)?)
-        }
-        sel @ IterArchSel::MinimaxM4Pp { .. } => {
-            Box::new(minimax_m4_pp(sel, gpu, name, bridge)?.whole)
-        }
-        sel @ (IterArchSel::MinimaxM4TpAttnEpMoeDspark {
-            draft_tokens: 0, ..
-        }
-        | IterArchSel::MinimaxM4DpAttnEpMoeDspark {
-            draft_tokens: 0, ..
-        }
-        | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark {
-            draft_tokens: 0, ..
-        }
-        | IterArchSel::MinimaxM4CpPrefillEpMoe { .. }) => {
-            Box::new(minimax_m4_target(sel, gpu, name, bridge)?)
-        }
-        IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { .. }
-        | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. }
-        | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { .. }
-        | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. }
-        | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { .. }
-        | IterArchSel::DeepseekV41VllmDspark { .. }
-        | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. }
-        | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. }
-        | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. }
-        | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. }
-        | IterArchSel::MinimaxM4OfficialDcp8 { .. }
-        | IterArchSel::MinimaxM4OfficialTp7Batch { .. }
-        | IterArchSel::MinimaxM4TpAttnEpMoeDspark { .. }
-        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { .. }
-        | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { .. } => {
-            bail!("timing-predict: use arch.speculative_iter for a speculative model")
-        }
-    })
+) -> Result<Arc<dyn IterwiseUnifiedModel>> {
+    unison::iterwise(sel, None, gpu, name, bridge)
 }
 
-/// Build the speculative query contract without an L5 worker.
+/// [`build_iter_model`] of an arch that drafts, with its `draft_tokens`.
 pub fn build_speculative_iter_model(
     selector: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
-) -> Result<(Box<dyn SpeculativeUnifiedModel>, u32)> {
-    if selector.model().unison {
-        let draft_tokens = selector
-            .draft_tokens()
-            .context("timing-predict speculative_iter requires a speculative architecture")?;
-        let model = unison::speculative(selector, gpu, name, bridge)?;
-        return Ok((Box::new(model), draft_tokens));
-    }
-    match selector {
-        IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { draft_tokens, .. } => Ok((
-            Box::new(glm52_vllm_nvfp4_dsa_moe_speculative(
-                selector, gpu, name, bridge,
-            )?),
-            *draft_tokens,
-        )),
-        IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { draft_tokens, .. } => Ok((
-            Box::new(glm53_vllm_nvfp4_dsa_moe_dflash2(
-                selector, gpu, name, bridge,
-            )?),
-            *draft_tokens,
-        )),
-        IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. } => Ok((
-            Box::new(glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2(
-                selector, gpu, name, bridge,
-            )?),
-            *draft_tokens,
-        )),
-        IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
-        | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. } => Ok((
-            Box::new(glm53_flash_nvfp4_dflash2(selector, gpu, name, bridge)?),
-            *draft_tokens,
-        )),
-        IterArchSel::DeepseekV41VllmDspark { draft_tokens, .. } => Ok((
-            Box::new(deepseek_v41_vllm_dspark(selector, gpu, name, bridge)?),
-            *draft_tokens,
-        )),
-        IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { draft_tokens, .. } => Ok((
-            Box::new(deepseek_v41_vllm_dp_attn_ep_moe_dspark(
-                selector, gpu, name, bridge,
-            )?),
-            *draft_tokens,
-        )),
-        IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { draft_tokens, .. } => Ok((
-            Box::new(qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative(
-                selector, gpu, name, bridge,
-            )?),
-            *draft_tokens,
-        )),
-        IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { draft_tokens, .. } => Ok((
-            Box::new(kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark(
-                selector, gpu, name, bridge,
-            )?),
-            *draft_tokens,
-        )),
-        IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. } => Ok((
-            Box::new(ergo_vllm_mxfp4_tp_attn_ep_moe_dspark(
-                selector, gpu, name, bridge,
-            )?),
-            *draft_tokens,
-        )),
-        IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens, .. }
-        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. }
-        | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens, .. }
-            if *draft_tokens > 0 =>
-        {
-            Ok((
-                Box::new(minimax_m4_ep_moe_dspark(selector, gpu, name, bridge)?),
-                *draft_tokens,
-            ))
-        }
-        IterArchSel::MinimaxM4OfficialDcp8 { draft_tokens, .. }
-        | IterArchSel::MinimaxM4OfficialTp7Batch { draft_tokens, .. } => Ok((
-            Box::new(minimax_m4_official(selector, gpu, name, bridge)?),
-            *draft_tokens,
-        )),
-        _ => bail!("timing-predict speculative_iter requires a speculative architecture"),
-    }
+) -> Result<(Arc<dyn SpeculativeUnifiedModel>, u32)> {
+    let draft_tokens = selector
+        .draft_tokens()
+        .context("timing-predict speculative_iter requires a speculative architecture")?;
+    let model = unison::speculative(selector, gpu, name, bridge)?;
+    Ok((model, draft_tokens))
 }
 
-/// Build ONE AFD attn-side model from its selector, boxed as `dyn` — the
-/// [`build_iter_model`] counterpart for the attn arch. The model-only seam the
-/// offline `timing-predict` (attn arch) path uses: it drives [`AttnLayerwiseModel`]
-/// directly, no worker/flow. The `afd` deployment does NOT box — it calls the
-/// concrete [`qwen3_attn`] builder to keep its worker factory monomorphized.
-/// Returning `Box<dyn>` (not `impl`) lets another implemented attention arch be
-/// added without a signature break.
+/// [`build_iter_model`] of an AFD attention side.
 pub fn build_attn_model(
     sel: &AttnArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Box<dyn AttnLayerwiseModel>> {
-    if sel.model().unison {
-        return Ok(Box::new(unison::attention_side(sel, gpu, name, bridge)?));
-    }
-    Ok(match sel {
-        AttnArchSel::Qwen3AttnTp { .. } => Box::new(qwen3_attn(sel, gpu, name, bridge)?),
-    })
+    Ok(Box::new(unison::attention_side(sel, gpu, name, bridge)?))
 }
 
-/// Build ONE AFD ffn-side model from its selector, boxed as `dyn` — the ffn
-/// counterpart to [`build_attn_model`].
+/// [`build_iter_model`] of an AFD FFN side.
 pub fn build_ffn_model(
     sel: &FfnArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Box<dyn FfnLayerwiseModel>> {
-    if sel.model().unison {
-        return Ok(Box::new(unison::ffn_side(sel, gpu, name, bridge)?));
-    }
-    Ok(match sel {
-        FfnArchSel::Qwen3FfnMoe { .. } => Box::new(qwen3_ffn_moe(sel, gpu, name, bridge)?),
-        FfnArchSel::Qwen3Fp8FfnMoe { .. } => Box::new(qwen3_fp8_ffn_moe(sel, gpu, name, bridge)?),
-    })
+    Ok(Box::new(unison::ffn_side(sel, gpu, name, bridge)?))
 }
 
 /// One arch block on one GPU, built structure-only.
@@ -704,7 +495,6 @@ mod tests {
             num_layers: None,
             sim_num_layers: None,
             fp8: false,
-            unison: true,
         }
     }
 
@@ -756,7 +546,6 @@ mod tests {
     fn arch_block(gpu: &str, tag: &str, model: &str, params: serde_json::Value) -> ArchBlock {
         let mut arch = params.as_object().cloned().unwrap_or_default();
         arch.insert("type".into(), tag.into());
-        arch.insert("unison".into(), true.into());
         arch.insert(
             "model_config".into(),
             Path::new(env!("CARGO_MANIFEST_DIR"))

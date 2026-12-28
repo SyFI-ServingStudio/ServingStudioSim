@@ -106,8 +106,7 @@ pub fn speculative_answers(model: &dyn SpeculativeUnifiedModel) -> Value {
     })
 }
 
-/// For models built below `arch::build` and `unison::deployment`, which attach the weights: those are compared where the selectors
-/// are (`unison::deployment_tests`).
+/// For models built below `unison::deployment`, which attaches the weights: those are compared in `unison::deployment_tests`.
 pub fn without_weights(mut answers: Value) -> Value {
     answers.as_object_mut().unwrap().remove("weight_layout");
     answers
@@ -123,38 +122,32 @@ pub fn accepted_or_why<Input: std::fmt::Debug>(inputs: &[Input], check_input: im
     inputs.iter().map(|input| (format!("{input:?}"), check_input(input).err().map_or(Value::Bool(true), Value::String))).collect::<serde_json::Map<_, _>>().into()
 }
 
-/// Both sides of one deployment: `before`, which records the golden, and the DSL's `after`.
+/// An iter-wise deployment held to its golden file.
 pub struct ComparedDeployment {
     pub name: String,
-    pub before: Box<dyn IterwiseUnifiedModel>,
-    before_tree: CostTree,
-    pub after: UnisonIterwiseModel,
+    pub model: UnisonIterwiseModel,
 }
 
 impl ComparedDeployment {
-    pub fn new(name: &str, before: impl IterwiseUnifiedModel + 'static, before_tree: CostTree, after: UnisonIterwiseModel) -> Self {
-        ComparedDeployment { name: name.to_string(), before: Box::new(before), before_tree, after }
+    pub fn new(name: &str, model: UnisonIterwiseModel) -> Self {
+        ComparedDeployment { name: name.to_string(), model }
     }
 
     /// Same kernels (kind, config, count), KV layout and deployment facts.
     pub fn assert_same_structure(&self, golden: &mut Golden) {
-        golden.original_kernels(&self.name, &self.before_tree);
-        golden.check_kernels(&self.name, self.after.forward.tree());
-        golden.original_answer(&self.name, iterwise_answers(&*self.before));
-        golden.check_answer(&self.name, iterwise_answers(&self.after));
+        golden.check_kernels(&self.name, self.model.forward.tree());
+        golden.check_answer(&self.name, iterwise_answers(&self.model));
     }
 
     /// Bit-exact kernels for every batch; the Inputs recorded for slots that did not run match too.
     pub fn assert_same_metrics(&self, golden: &mut Golden, batches: &[(&str, Vec<ArchGroupInput>)]) {
         for (batch_name, groups) in batches {
-            let batch = self.batch(groups);
-            let context = format!("{} {batch_name}", self.name);
-            golden.original(&context, &Evaluated::iterwise(&*self.before, self.before_tree.clone(), &batch));
-            golden.check(&context, &Evaluated::iterwise(&self.after, self.after.forward.tree().clone(), &batch));
+            let evaluated = Evaluated::iterwise(&self.model, self.model.forward.tree().clone(), &self.batch(groups));
+            golden.check(&format!("{} {batch_name}", self.name), &evaluated);
         }
     }
 
-    /// Single-group deployments: both sides reject the same bad inputs.
+    /// Bad inputs of a deployment with one group.
     pub fn assert_same_rejections(&self, golden: &mut Golden, max_model_len: u32) {
         let good = group(&[(0, 5)], &[9]);
         let wrong_total = ArchGroupInput { batch_tokens: 7, ..good.clone() };
@@ -168,22 +161,18 @@ impl ComparedDeployment {
     }
 
     pub fn assert_same_acceptance(&self, golden: &mut Golden, inputs: &[UnifiedArchInput]) {
-        let context = format!("{} check_input", self.name);
-        golden.original_answer(&context, accepted(inputs, |input| self.before.check_input(input)));
-        golden.check_answer(&context, accepted(inputs, |input| self.after.check_input(input)));
+        golden.check_answer(&format!("{} check_input", self.name), accepted(inputs, |input| self.model.check_input(input)));
     }
 
     pub fn print_eval_time(&self, batches: &[&(&str, Vec<ArchGroupInput>)]) {
         for (batch_name, groups) in batches {
-            let batch = self.batch(groups);
-            println!("{} {batch_name}: slots {} → {} 原 {:.2} us，DSL {:.2} us", self.name, self.before_tree.n_slots(), self.after.forward.n_slots(),
-                median_eval_us(&*self.before, &batch), median_eval_us(&self.after, &batch));
+            println!("{} {batch_name}: {} slots, {:.2} us", self.name, self.model.forward.n_slots(), median_eval_us(&self.model, &self.batch(groups)));
         }
     }
 
     /// A deployment with one group has no source ranks (some models require the field to be empty).
     pub fn batch(&self, groups: &[ArchGroupInput]) -> UnifiedArchInput {
-        let mut batch = iteration(self.before.num_attn_dp_groups(), groups);
+        let mut batch = iteration(self.model.num_attn_dp_groups(), groups);
         if batch.groups.len() == 1 {
             batch.tokens_per_source_rank.clear();
         }
@@ -225,8 +214,8 @@ pub fn comparison_bridge(deployment: &str, build: impl FnOnce(&PerfApiBridge)) -
     PerfApiBridge::structure_only()
 }
 
-/// `build` on `bridge`; `None` means that neither side could be built because profile.db lacks rows. Then without it: the kernels
-/// and their Inputs are still compared, and the golden file says `coverage=no_coverage`.
+/// `build` on `bridge`; `None` means that it could not be built because profile.db lacks rows. Then without it: the kernels and their
+/// Inputs are still compared, and the golden file says `coverage=no_coverage`.
 pub fn priced_or_structure<Sides>(deployment: &str, bridge: &PerfApiBridge, build: impl Fn(&PerfApiBridge) -> Option<Sides>) -> Sides {
     build(bridge).unwrap_or_else(|| {
         println!("{deployment}: profile.db lacks rows, only the structure and the Inputs are compared");

@@ -4,8 +4,6 @@ use serde_json::json;
 
 use crate::contract::ArchGroupInput;
 use crate::unison::model::glm53_flash_config::Glm53FlashKernelPath;
-use crate::arch::glm53_flash_vllm_fp8_pp_kda_dsa_moe as original;
-use crate::arch::glm53_flash_vllm_fp8_pp_kda_dsa_moe::Glm53FlashVllmFp8PpModel;
 use crate::unison::model::glm53_flash_tp::pipeline::Glm53FlashVllmFp8PpParallel;
 use crate::unison::model::glm53_flash_config::Glm53FlashModelCfg;
 use crate::timing::expert_demand::ExpertDemand;
@@ -45,35 +43,27 @@ fn deployments() -> Vec<(&'static str, Glm53FlashVllmFp8PpParallel)> {
     ]
 }
 
-fn build_pair(config: &str, parallel: &Glm53FlashVllmFp8PpParallel, demand: &ExpertDemand, bridge: &PerfApiBridge) -> (Glm53FlashVllmFp8PpModel, Pipeline<Batches>) {
+fn build(config: &str, parallel: &Glm53FlashVllmFp8PpParallel, demand: &ExpertDemand, bridge: &PerfApiBridge) -> Pipeline<Batches> {
     let model = Glm53FlashModelCfg::from_json(&config_file(config)).unwrap();
-    let configs = original::build_configs(&model, parallel, demand).unwrap();
-    let before = original::build("glm".to_string(), original::resolve_configs(&configs), bridge).unwrap();
-    (before, pipeline::build("glm".to_string(), &model, parallel, demand, &ConfigConstants::default(), LayerFolding::AllIdentical, bridge).unwrap())
+    pipeline::build("glm".to_string(), &model, parallel, demand, &ConfigConstants::default(), LayerFolding::AllIdentical, bridge).unwrap()
 }
 
 #[test]
-fn structure_matches_original() {
+fn structure_matches_golden() {
     let mut golden = Golden::open("glm53_flash_tp/pipeline_structure_matches_original");
     let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(288), 1);
     for config in ["glm53_flash.json", "glm53_flash_nvfp4.json"] {
         for (name, parallel) in deployments() {
-            let (before, after) = build_pair(config, &parallel, &demand, &PerfApiBridge::structure_only());
+            let model = build(config, &parallel, &demand, &PerfApiBridge::structure_only());
             let context = format!("{config} {name}");
-            golden.original_kernels(&context, &before.cost_tree());
-            golden.check_kernels(&context, after.cost_tree());
-            golden.original_answer(&context, without_weights(iterwise_answers(&before)));
-            golden.check_answer(&context, without_weights(iterwise_answers(&after)));
+            golden.check_kernels(&context, model.cost_tree());
+            golden.check_answer(&context, without_weights(iterwise_answers(&model)));
             let handoff = format!("{context} handoff");
-            golden.original_answer(&handoff, json!([before.activation_bytes_per_token(), format!("{:?}", before.pipeline_kv_shares())]));
-            golden.check_answer(&handoff, json!([after.activation_bytes_per_token(), format!("{:?}", after.pipeline_kv_shares())]));
-            assert_eq!(before.stages().len(), after.stages().len());
-            for (index, (before, after)) in before.stages().iter().zip(after.stages()).enumerate() {
+            golden.check_answer(&handoff, json!([model.activation_bytes_per_token(), format!("{:?}", model.pipeline_kv_shares())]));
+            for (index, stage) in model.stages().iter().enumerate() {
                 let context = format!("{config} {name} stage {index}");
-                golden.original_kernels(&context, &before.cost_tree());
-                golden.check_kernels(&context, after.forward.tree());
-                golden.original_answer(&context, without_weights(iterwise_answers(&**before)));
-                golden.check_answer(&context, without_weights(iterwise_answers(&**after)));
+                golden.check_kernels(&context, stage.forward.tree());
+                golden.check_answer(&context, without_weights(iterwise_answers(&**stage)));
             }
         }
     }
@@ -98,21 +88,19 @@ fn batches() -> Vec<(&'static str, ArchGroupInput)> {
 /// Inputs of slots that did not run are not compared.
 #[test]
 #[ignore = "要 profile.db"]
-fn metrics_match_original() {
+fn metrics_match_golden() {
     let mut golden = Golden::open("glm53_flash_tp/pipeline_metrics_match_original").ignoring_zero_row_inputs_of(&["gemm_fp32_output", "elementwise", "fp8_per_token_group_quant", "nvfp4_quant", "nvfp4_fused_moe"]);
     let demand = ExpertDemand::corpus(&hub_file(FP8_CORPUS), 1, 0..42).unwrap();
     for (name, parallel) in deployments() {
-        let bridge = comparison_bridge(name, |bridge| drop(build_pair("glm53_flash.json", &parallel, &demand, bridge)));
-        let (before, after) = build_pair("glm53_flash.json", &parallel, &demand, &bridge);
+        let bridge = comparison_bridge(name, |bridge| drop(build("glm53_flash.json", &parallel, &demand, bridge)));
+        let model = build("glm53_flash.json", &parallel, &demand, &bridge);
         for (batch_name, group) in batches() {
             let batch = iteration(1, &[group]);
             let context = format!("flash {name} {batch_name}");
-            golden.original(&context, &Evaluated::iterwise(&before, before.cost_tree(), &batch));
-            golden.check(&context, &Evaluated::iterwise(&after, after.cost_tree().clone(), &batch));
-            for (index, (before, after)) in before.stages().iter().zip(after.stages()).enumerate() {
+            golden.check(&context, &Evaluated::iterwise(&model, model.cost_tree().clone(), &batch));
+            for (index, stage) in model.stages().iter().enumerate() {
                 let context = format!("{context} stage {index}");
-                golden.original(&context, &Evaluated::iterwise(&**before, before.cost_tree(), &batch));
-                golden.check(&context, &Evaluated::iterwise(&**after, after.forward.tree().clone(), &batch));
+                golden.check(&context, &Evaluated::iterwise(&**stage, stage.forward.tree().clone(), &batch));
             }
         }
     }
@@ -125,10 +113,10 @@ fn eval_time() {
     let demand = ExpertDemand::corpus(&hub_file(FP8_CORPUS), 1, 0..42).unwrap();
     let bridge = PerfApiBridge::new().unwrap();
     for (name, parallel) in deployments() {
-        let (before, after) = build_pair("glm53_flash.json", &parallel, &demand, &bridge);
+        let model = build("glm53_flash.json", &parallel, &demand, &bridge);
         for (batch_name, group) in [batches().swap_remove(0), batches().swap_remove(5)] {
             let batch = iteration(1, &[group]);
-            println!("flash {name} {batch_name}: 原 {:.2} us，DSL {:.2} us", median_eval_us(&before, &batch), median_eval_us(&after, &batch));
+            println!("flash {name} {batch_name}: {:.2} us", median_eval_us(&model, &batch));
         }
     }
 }

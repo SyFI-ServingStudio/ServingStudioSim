@@ -71,9 +71,7 @@ fn selector(block: serde_json::Value) -> IterArchSel {
         }
     }
     arch.extend(block.as_object().unwrap().clone());
-    arch.insert("unison".into(), true.into());
     let selector: IterArchSel = serde_json::from_value(serde_json::Value::Object(arch)).unwrap();
-    assert!(selector.model().unison);
     selector
 }
 

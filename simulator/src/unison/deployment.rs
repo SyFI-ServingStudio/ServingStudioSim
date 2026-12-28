@@ -13,9 +13,8 @@ use anyhow::{bail, ensure, Context, Result};
 
 use crate::arch_selector::inputs as arch_build;
 use crate::arch_selector::inputs::{ArchInputs, Glm53Dflash2Draft};
-use crate::arch_selector::config::{AttnArchSel, DsaGluePricing, FfnArchSel, IterArchSel};
+use crate::arch_selector::config::{AttnArchSel, FfnArchSel, IterArchSel};
 use crate::contract::{DsaCpScope, IterwiseUnifiedModel, SpeculativeUnifiedModel};
-use crate::unison::model::glm52::config::Glm52MtpMode;
 use crate::unison::model::expert_exchange::ExpertExchange;
 use crate::unison::model::glm53_flash_dp_ep::config::Glm53FlashDpAttnEpParallel;
 use crate::contract::kv_layout::{KvCacheLayout, PipelineKvShares};
@@ -78,7 +77,7 @@ pub fn iterwise(sel: &IterArchSel, step_tokens: Option<u32>, gpu: &str, name: &s
         }
         IterArchSel::InklingVllmNvfp4RelAttnMoe { .. } => {
             let ArchInputs { model, parallel, demand, .. } = arch_build::inkling_inputs(sel, gpu)?;
-            ensure!(parallel.tp_size >= 2, "unison: true：Inkling 的 Unison 程序只有 tp_size >= 2 的融合边界");
+            ensure!(parallel.tp_size >= 2, "Inkling needs tp_size >= 2: only its fused tensor-parallel boundaries are modelled");
             Arc::new(inkling::build(name, &model, &parallel, &demand, bridge).context(BUILD_CONTEXT)?)
         }
         IterArchSel::MimoV2VllmFp8SwaMoe { .. } => {
@@ -119,8 +118,7 @@ pub fn iterwise(sel: &IterArchSel, step_tokens: Option<u32>, gpu: &str, name: &s
         }
         IterArchSel::Glm52VllmNvfp4DsaMoe { .. } => {
             let ArchInputs { model, parallel, demand, .. } = arch_build::glm52_nvfp4_inputs(sel, gpu)?;
-            ensure!(demand.mtp_mode == Glm52MtpMode::Off, "unison: true：glm52_vllm_nvfp4_dsa_moe 在普通解码里多跑一层 MTP（mtp_mode）没有 Unison 程序");
-            Arc::new(glm52::tensor_parallel::build(name, &model, &parallel, &demand.body, FOLDING, bridge).context(BUILD_CONTEXT)?)
+            Arc::new(glm52::tensor_parallel::build(name, &model, &parallel, &demand, FOLDING, bridge).context(BUILD_CONTEXT)?)
         }
         IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe { .. } => Arc::new(glm52_data_parallel(sel, None, gpu, name, bridge)?),
         IterArchSel::Glm52SglangNvfp4TpDsaMoe { .. } => {
@@ -137,7 +135,7 @@ pub fn iterwise(sel: &IterArchSel, step_tokens: Option<u32>, gpu: &str, name: &s
         | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens: 0, .. }
         | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens: 0, .. }
         | IterArchSel::MinimaxM4CpPrefillEpMoe { .. } => Arc::new(minimax_m4(sel, gpu, name, bridge)?),
-        other => bail!(no_program(other)),
+        other => bail!(not_built(other, "iter-wise model (one that drafts builds as a speculative model)")),
     })
 }
 
@@ -201,7 +199,7 @@ pub fn speculative(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBri
             let ArchInputs { model, parallel, demand, .. } = arch_build::qwen4_exp_inputs(sel, gpu)?;
             Arc::new(qwen4_exp::build(name, &model, &parallel, &demand, bridge).context(BUILD_CONTEXT)?)
         }
-        other => bail!(no_program(other)),
+        other => bail!(not_built(other, "speculative model")),
     })
 }
 
@@ -249,7 +247,7 @@ pub fn pipeline(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge
             let ArchInputs { model, parallel, demand, .. } = arch_build::glm53_flash_pp_inputs(sel, gpu)?;
             parts!(glm53_flash_tp::pipeline::build(name, &model, &parallel, &demand, &constants(sel)?, FOLDING, bridge).context(BUILD_CONTEXT)?)
         }
-        other => bail!(no_program(other)),
+        other => bail!(not_built(other, "pipeline-parallel stage model")),
     })
 }
 
@@ -283,7 +281,7 @@ fn minimax_m4(sel: &IterArchSel, gpu: &str, name: String, bridge: &PerfApiBridge
 }
 
 fn minimax_m4_pipeline(sel: &IterArchSel, gpu: &str, name: String, bridge: &PerfApiBridge) -> Result<minimax_m4::pipeline::Pipeline> {
-    let IterArchSel::MinimaxM4Pp { pp_size, .. } = sel else { bail!(no_program(sel)) };
+    let IterArchSel::MinimaxM4Pp { pp_size, .. } = sel else { bail!(not_built(sel, "pipeline-parallel stage model")) };
     let ArchInputs { model: (model, draft), parallel, demand, .. } = arch_build::minimax_m4_inputs(sel, gpu)?;
     minimax_m4::pipeline::Pipeline::build(name, &model, &draft, parallel, &demand, *pp_size, FOLDING, bridge).context(BUILD_CONTEXT)
 }
@@ -307,8 +305,6 @@ fn dflash2_deployment(draft: Glm53Dflash2Draft) -> glm52::tensor_parallel::Dflas
 fn glm53_flash_dflash2(sel: &IterArchSel, gpu: &str, name: String, bridge: &PerfApiBridge) -> Result<glm53_flash_dp_ep::speculative::UnisonGlm53FlashDflash2Model> {
     let ArchInputs { model, parallel, demand, weights } = arch_build::glm53_flash_dflash2_inputs(sel, gpu)?;
     let target = parallel.target;
-    ensure!(target.mhc_fused_saving_us.is_none(), "unison: true：mhc_fused_saving_us（按边界扣的拟合时间）没有 Unison 程序");
-    ensure!(parallel.dsa_glue == DsaGluePricing::ForkLaunchList, "unison: true：dsa_glue: placeholder 没有 Unison 程序，投机验证只有逐个发射的计价");
     let exchange = match target.expert_exchange {
         ExpertExchange::MeasuredAllgather | ExpertExchange::FixedPattern => MoeExchange::GatherScatter,
         ExpertExchange::MegaMoe => MoeExchange::MegaMoe,
@@ -346,6 +342,6 @@ fn glm53_flash_dflash2(sel: &IterArchSel, gpu: &str, name: String, bridge: &Perf
     Ok(built)
 }
 
-fn no_program(sel: &IterArchSel) -> String {
-    format!("unison: true：这个 arch 在这种部署下没有 Unison 程序（映射见 unison::deployment），去掉开关才用手写 arch：{sel:?}")
+fn not_built(sel: &IterArchSel, kind: &str) -> String {
+    format!("this arch has no {kind}: {sel:?}")
 }

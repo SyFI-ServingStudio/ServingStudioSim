@@ -66,20 +66,21 @@ traces), not on the 8 h configuration.
 
 ## Backends that differ from the vLLM defaults
 
-`b200_pp4_prefill.backends.yaml` sets all 111 kernel roles of the PP arch. Against the defaults the launcher emits
-for this preset (`uv run python -m launcher presets/tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.yaml --no-gpu
---emit-backends FILE`, which ignores `backends_file`), 14 roles differ, the same on every layer kind that has them:
+`b200_pp4_prefill.backends.yaml` sets all 310 kernel roles of the PP arch (88 distinct ones; each stage has its own).
+Against the defaults the launcher emits for this preset (`uv run python -m launcher
+presets/tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.yaml --no-gpu --emit-backends FILE`, which ignores
+`backends_file`), five differ, on every stage:
 
-| Role (layer kinds) | vLLM default | This preset |
+| Role (`stage/pp.stage<n>.`) | vLLM default | This preset |
 | --- | --- | --- |
-| `kda.chunk_prefill` (first_kda_dense, kda_dense, kda_moe) | `vllm_triton` | `flashinfer_cute_persistent` |
-| `kda.short_conv_prefill` (first_kda_dense, kda_dense, kda_moe) | `vllm_triton` | `dao_channellast` |
-| `attn_mhc_post_pre` (kda_dense, kda_moe, dsa_moe) | `vllm_tilelang` | `deepgemm_mega_nonshifted` |
-| `ffn_mhc_post_pre` (first_kda_dense, kda_dense, kda_moe, dsa_moe) | `vllm_tilelang` | `deepgemm_mega_nonshifted` |
-| `dsa.indexer.topk_prefill` (dsa_moe) | `vllm_cuda` | `[deep_select, vllm_cuda]` (the faster per launch) |
+| `kda.chunk_prefill` | `vllm_triton` | `flashinfer_cute_persistent` |
+| `kda.short_conv.prefill` | `vllm_triton` | `dao_channellast` |
+| `attn_mhc_post_pre` | `vllm_tilelang` | `deepgemm_mega_nonshifted` |
+| `ffn_mhc_post_pre` | `vllm_tilelang` | `deepgemm_mega_nonshifted` |
+| `dsa.indexer.topk_prefill` | `vllm_cuda` | `[deep_select, vllm_cuda]` (the faster per launch) |
 
-The other 97 roles are at their defaults (`first_kda_dense.attn_mhc_pre` stays `vllm_tilelang`, the only option the
-emitted skeleton lists for it).
+The other roles are at their defaults, among them the boundaries without a fused post and pre: the first `attn_mhc_pre`
+and `final_mhc_post`, whose price is the fused kernel's minus the pre kernel's, both `vllm_tilelang`.
 
 The results in this file predate four default changes that the backends file now follows: `kda.gated_norm`
 (`vllm_fla_triton`), `dsa.q_fp8_quant` (`vllm_cuda`), `dsa.indexer.q_fwht_quant` (`vllm_triton`) and

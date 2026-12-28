@@ -102,23 +102,9 @@ pools:
         gpu_time_multiplier: 1.0
         max_batch_tokens: 8192
 
-# SSEngine's prefill kernels; the roles set to null are named under `backends`.
+# SSEngine's prefill kernels. Decode roles keep their defaults.
 backends_file:
   path: tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.backends.yaml
   rename:
     stage/pp.: prefill/pd.
-    stage/pp.dsa_moe.dsa.indexer.kpool_decode_update: null
-    stage/pp.dsa_moe.dsa.indexer.q_fwht_quant: null
-    stage/pp.dsa_moe.dsa.q_fp8_quant: null
-    stage/pp.first_kda_dense.kda.gated_norm: null
-    stage/pp.kda_dense.kda.gated_norm: null
-    stage/pp.kda_moe.kda.gated_norm: null
     stage/pp_activation_transfer: null
-
-backends:
-  prefill/pd.dsa_moe.dsa.indexer.kpool_decode_update: [vllm_fork_triton]
-  prefill/pd.dsa_moe.dsa.indexer.q_fwht_quant: [vllm_triton]
-  prefill/pd.dsa_moe.dsa.q_fp8_quant: [vllm_cuda]
-  prefill/pd.first_kda_dense.kda.gated_norm: [vllm_fla_triton]
-  prefill/pd.kda_dense.kda.gated_norm: [vllm_fla_triton]
-  prefill/pd.kda_moe.kda.gated_norm: [vllm_fla_triton]

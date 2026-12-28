@@ -524,7 +524,6 @@ mod tests {
             num_layers: None,
             sim_num_layers: None,
             fp8: true,
-            unison: false,
         };
         DeepseekV4ModelCfg::from_json(Path::new(path), &spec).unwrap()
     }

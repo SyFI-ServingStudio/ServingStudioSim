@@ -6,16 +6,14 @@ use serde_json::json;
 
 use super::*;
 use crate::contract::{ArchGroupInput, SpeculativeArchGroupInput, SpeculativeDecodeInput};
-use crate::arch::ergo_vllm_mxfp4_pp as original_pp;
 use crate::unison::model::ergo::pipeline::ErgoPpParallel;
-use crate::arch::ergo_vllm_mxfp4_pp::ErgoVllmMxfp4PpStageModel;
-use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark as original;
 use crate::unison::model::ergo::config::{DEFAULT_FUSED_AG_MIN_ROWS, DEFAULT_FUSED_RS_MIN_ROWS, ErgoBackends};
 use crate::common::Fabric;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::CostNode;
-use crate::unison::model::arch_comparison::{iterwise_answers, priced_or_structure, speculative_answers, tree_from, Evaluated};
+use crate::unison::model::arch_comparison::{iterwise_answers, median_eval_us, median_us, priced_or_structure, speculative_answers, tree_from, Evaluated};
 use crate::unison::model::golden::Golden;
+use crate::unison::model::pipeline::pp_indices;
 
 const MAX_MODEL_LEN: u32 = 1 << 20;
 
@@ -79,16 +77,15 @@ fn speculative_deployments() -> Vec<(String, ErgoParallel)> {
     deployments(8).into_iter().chain([("tp8_draft_nccl".to_string(), nccl_only)]).collect()
 }
 
-/// Builds both; when both fail on rows missing from profile_db, prints what is missing, since there is nothing to compare.
-fn both<Before, After>(name: &str, before: Result<Before, BuildError>, after: Result<After, BuildError>) -> Option<(Before, After)> {
-    match (before, after) {
-        (Ok(before), Ok(after)) => Some((before, after)),
-        (Err(BuildError::MissingEntry { kind: expected, backend, spec }), Err(BuildError::MissingEntry { kind: actual, .. })) => {
-            assert_eq!(expected, actual, "{name}: 两边缺的 kernel 不同");
-            println!("{name} 建不出来（原 arch 同）：缺 {expected} / {backend} {spec:?}");
+/// The model, or `None` after printing the row when profile_db lacks one it needs.
+fn unless_rows_are_missing<Model>(name: &str, built: Result<Model, BuildError>) -> Option<Model> {
+    match built {
+        Ok(model) => Some(model),
+        Err(BuildError::MissingEntry { kind, backend, spec }) => {
+            println!("{name} 建不出来：缺 {kind} / {backend} {spec:?}");
             None
         }
-        (before, after) => panic!("{name}: 原 {:?} 新 {:?}", before.err(), after.err()),
+        Err(error) => panic!("{name}: {error:?}"),
     }
 }
 
@@ -189,44 +186,38 @@ fn evaluate_speculative(model: &dyn SpeculativeUnifiedModel, input: &Speculative
 }
 
 fn compare_without_draft(golden: &mut Golden, bridge: &PerfApiBridge, demand: &ExpertDemand) {
-    let model = load_target();
+    let target = load_target();
     for (name, parallel) in deployments(0) {
-        let (before, after) = priced_or_structure(&name, bridge, |bridge| both(&name, original::build_nospec(name.clone(), &model, parallel.clone(), demand, bridge),
-            build(name.clone(), &model, None, parallel.clone(), demand, LayerFolding::AllIdentical, bridge)));
-        let after: &dyn IterwiseUnifiedModel = &after;
-        golden.original_answer(&name, iterwise_answers(&before));
-        golden.check_answer(&name, iterwise_answers(after));
+        let model = priced_or_structure(&name, bridge, |bridge| unless_rows_are_missing(&name, build(name.clone(), &target, None, parallel.clone(), demand, LayerFolding::AllIdentical, bridge)));
+        let model: &dyn IterwiseUnifiedModel = &model;
+        golden.check_answer(&name, iterwise_answers(model));
         for (batch_name, pattern) in batches(1) {
             let input = iterwise_input(groups_of(&pattern, parallel.dp_size).iter().map(Group::iterwise).collect());
             let context = format!("{name} k=0 {batch_name}");
-            golden.original(&context, &evaluate_iterwise(&before, &input));
-            golden.check(&context, &evaluate_iterwise(after, &input));
+            golden.check(&context, &evaluate_iterwise(model, &input));
         }
     }
 }
 
 fn compare_with_draft(golden: &mut Golden, label: &str, deployments: Vec<(String, ErgoParallel)>, draft: &DsparkConfig, bridge: &PerfApiBridge, demand: &ExpertDemand) {
-    let model = load_target();
+    let target = load_target();
     for (name, parallel) in deployments {
         let name = format!("{label} {name}");
         let draft_tokens = parallel.draft_tokens;
-        let (before, after) = priced_or_structure(&name, bridge, |bridge| both(&name, original::build(name.clone(), &model, draft, parallel.clone(), demand, bridge),
-            build(name.clone(), &model, Some(draft), parallel.clone(), demand, LayerFolding::AllIdentical, bridge)));
-        let after: &dyn SpeculativeUnifiedModel = &after;
-        golden.original_answer(&name, speculative_answers(&before));
-        golden.check_answer(&name, speculative_answers(after));
+        let model = priced_or_structure(&name, bridge, |bridge| unless_rows_are_missing(&name, build(name.clone(), &target, Some(draft), parallel.clone(), demand, LayerFolding::AllIdentical, bridge)));
+        let model: &dyn SpeculativeUnifiedModel = &model;
+        golden.check_answer(&name, speculative_answers(model));
         for (batch_name, pattern) in batches(draft_tokens + 1) {
             let input = speculative_input(&groups_of(&pattern, parallel.dp_size), draft_tokens);
             let context = format!("{name} k={draft_tokens} {batch_name}");
-            golden.original(&context, &evaluate_speculative(&before, &input));
-            golden.check(&context, &evaluate_speculative(after, &input));
+            golden.check(&context, &evaluate_speculative(model, &input));
         }
     }
 }
 
 /// Every stage and the whole pipeline. Bytes sent per token are asserted here, not in the golden: see [`pipeline`].
 fn compare_pipelines(golden: &mut Golden, bridge: &PerfApiBridge, demand: &ExpertDemand) {
-    let model = load_target();
+    let target = load_target();
     for (stage_count, cudagraph_capture_sizes) in [(8, vec![]), (1, vec![]), (3, vec![]), (5, vec![8, 64, 256, 508])] {
         let name = format!("pp{stage_count}");
         let parallel = ErgoPpParallel {
@@ -237,33 +228,30 @@ fn compare_pipelines(golden: &mut Golden, bridge: &PerfApiBridge, demand: &Exper
             cudagraph_capture_sizes,
             backends: ErgoBackends::default(),
         };
-        let (before, after) = priced_or_structure(&name, bridge, |bridge| both(&name, original_pp::build(name.clone(), &model, parallel.clone(), demand, bridge),
-            pipeline::Pipeline::build(name.clone(), &model, parallel.clone(), demand, LayerFolding::AllIdentical, bridge)));
-        golden.original_answer(&name, json!([before.pp_size(), before.pipeline_kv_cache_layout(), format!("{:?}", before.pipeline_kv_shares())]));
-        golden.check_answer(&name, json!([after.pp_size(), after.pipeline_kv_cache_layout(), format!("{:?}", after.pipeline_kv_shares())]));
-        let hidden = u64::from(model.hidden_size);
-        assert_eq!(before.activation_bytes_per_token(), hidden * (2 + 2));
-        assert_eq!(after.activation_bytes_per_token(), if stage_count == 1 { 0 } else { hidden * (4 + 2) });
+        let pipeline = priced_or_structure(&name, bridge, |bridge|
+            unless_rows_are_missing(&name, pipeline::Pipeline::build(name.clone(), &target, parallel.clone(), demand, LayerFolding::AllIdentical, bridge)));
+        golden.check_answer(&name, json!([pipeline.pp_size(), pipeline.pipeline_kv_cache_layout(), format!("{:?}", pipeline.pipeline_kv_shares())]));
+        // The residual stream goes to the next stage in fp32 beside a bf16 tensor of the same width.
+        let hidden = u64::from(target.hidden_size);
+        assert_eq!(pipeline.activation_bytes_per_token(), if stage_count == 1 { 0 } else { hidden * (4 + 2) });
 
-        let mut models: Vec<(String, &dyn IterwiseUnifiedModel, &dyn IterwiseUnifiedModel)> = Vec::new();
-        for (index, (before, after)) in before.stages().iter().zip(after.stages()).enumerate() {
-            assert_eq!(root_label(&ErgoVllmMxfp4PpStageModel::cost_tree(before).root), root_label(&after.cost_tree().root));
-            models.push((format!("{name} stage{index}"), before.as_ref(), after.as_ref()));
+        let mut models: Vec<(String, &dyn IterwiseUnifiedModel)> = Vec::new();
+        let layer_ranges = pp_indices(target.num_hidden_layers, stage_count);
+        for (index, (stage, (start, end))) in pipeline.stages().iter().zip(layer_ranges).enumerate() {
+            assert_eq!(root_label(&stage.cost_tree().root), format!("{name}.stage_{index} [layers {start}..{end}; TP1/EP1]"));
+            models.push((format!("{name} stage{index}"), stage.as_ref()));
         }
-        models.push((format!("{name} whole"), &before, &after));
-        for (context, before, after) in models {
-            golden.original_answer(&context, iterwise_answers(before));
-            golden.check_answer(&context, iterwise_answers(after));
+        models.push((format!("{name} whole"), &pipeline));
+        for (context, model) in models {
+            golden.check_answer(&context, iterwise_answers(model));
             for (batch_name, pattern) in batches(1) {
                 let input = iterwise_input(vec![pattern[0].iterwise()]);
                 let context = format!("{context} {batch_name}");
-                golden.original_answer(&context, before.pipeline_send_bytes(&input));
-                golden.check_answer(&context, after.pipeline_send_bytes(&input));
-                golden.original(&context, &evaluate_iterwise(before, &input));
-                golden.check(&context, &evaluate_iterwise(after, &input));
+                golden.check_answer(&context, model.pipeline_send_bytes(&input));
+                golden.check(&context, &evaluate_iterwise(model, &input));
             }
             for rejected in rejected_iterwise_inputs() {
-                assert!(before.check_input(&rejected).is_err() && after.check_input(&rejected).is_err(), "{context}");
+                assert!(model.check_input(&rejected).is_err(), "{context}");
             }
         }
     }
@@ -293,7 +281,7 @@ fn rejected_iterwise_inputs() -> Vec<UnifiedArchInput> {
 // ───────────────────────── Tests ─────────────────────────
 
 #[test]
-fn structure_matches_original_without_draft() {
+fn structure_matches_golden_without_draft() {
     let mut golden = Golden::open("ergo/structure_matches_original_without_draft");
     compare_without_draft(&mut golden, &PerfApiBridge::structure_only(), &uniform_demand(&load_target()));
     golden.finish();
@@ -301,14 +289,14 @@ fn structure_matches_original_without_draft() {
 
 #[test]
 #[ignore = "需要 profile_db 和录制的路由：HF_HUB_CACHE=<hub> PYTHONPATH=<worktree> cargo test --lib unison::model::ergo -- --ignored"]
-fn metrics_match_original_without_draft() {
+fn metrics_match_golden_without_draft() {
     let mut golden = Golden::open("ergo/metrics_match_original_without_draft");
     compare_without_draft(&mut golden, &PerfApiBridge::new().unwrap(), &uniform_demand(&load_target()));
     golden.finish();
 }
 
 #[test]
-fn structure_matches_original_with_draft() {
+fn structure_matches_golden_with_draft() {
     let mut golden = Golden::open("ergo/structure_matches_original_with_draft");
     let (bridge, demand) = (PerfApiBridge::structure_only(), uniform_demand(&load_target()));
     compare_with_draft(&mut golden, "spec k=8", speculative_deployments(), &load_draft(), &bridge, &demand);
@@ -321,7 +309,7 @@ fn structure_matches_original_with_draft() {
 
 #[test]
 #[ignore = "需要 profile_db"]
-fn metrics_match_original_with_draft() {
+fn metrics_match_golden_with_draft() {
     let mut golden = Golden::open("ergo/metrics_match_original_with_draft");
     let bridge = PerfApiBridge::new().unwrap();
     compare_with_draft(&mut golden, "corpus", speculative_deployments(), &load_draft(), &bridge, &corpus_demand(&load_target(), 9));
@@ -330,7 +318,7 @@ fn metrics_match_original_with_draft() {
 }
 
 #[test]
-fn pipeline_structure_matches_original() {
+fn pipeline_structure_matches_golden() {
     let mut golden = Golden::open("ergo/pipeline_structure_matches_original");
     compare_pipelines(&mut golden, &PerfApiBridge::structure_only(), &uniform_demand(&load_target()));
     golden.finish();
@@ -338,7 +326,7 @@ fn pipeline_structure_matches_original() {
 
 #[test]
 #[ignore = "需要 profile_db"]
-fn pipeline_metrics_match_original() {
+fn pipeline_metrics_match_golden() {
     let mut golden = Golden::open("ergo/pipeline_metrics_match_original");
     compare_pipelines(&mut golden, &PerfApiBridge::new().unwrap(), &uniform_demand(&load_target()));
     golden.finish();
@@ -346,39 +334,33 @@ fn pipeline_metrics_match_original() {
 
 /// Inputs and deployments that must be rejected.
 #[test]
-fn rejects_what_the_original_rejects() {
+fn rejects_invalid_inputs_and_deployments() {
     let bridge = PerfApiBridge::structure_only();
-    let (model, draft) = (load_target(), load_draft());
-    let demand = uniform_demand(&model);
+    let (target, draft) = (load_target(), load_draft());
+    let demand = uniform_demand(&target);
     let folding = LayerFolding::AllIdentical;
 
-    let before = original::build_nospec("ergo".into(), &model, parallel(8, 1, 0), &demand, &bridge).unwrap();
-    let after = build("ergo".into(), &model, None, parallel(8, 1, 0), &demand, folding, &bridge).unwrap();
+    let model = build("ergo".into(), &target, None, parallel(8, 1, 0), &demand, folding, &bridge).unwrap();
     for (index, input) in rejected_iterwise_inputs().iter().enumerate() {
-        assert!(before.check_input(input).is_err() && IterwiseUnifiedModel::check_input(&after, input).is_err(), "输入 {index}");
+        assert!(IterwiseUnifiedModel::check_input(&model, input).is_err(), "输入 {index}");
     }
-    let before = original::build("ergo".into(), &model, &draft, parallel(8, 1, 8), &demand, &bridge).unwrap();
-    let after = build("ergo".into(), &model, Some(&draft), parallel(8, 1, 8), &demand, folding, &bridge).unwrap();
+    let model = build("ergo".into(), &target, Some(&draft), parallel(8, 1, 8), &demand, folding, &bridge).unwrap();
     let wrong_depth = speculative_input(&[Group { prefills: vec![], decodes: vec![(100, 8)] }], 7);
     for (index, input) in rejected_groups().iter().map(|groups| speculative_input(groups, 8)).chain([wrong_depth]).enumerate() {
-        assert!(before.check_input(&input).is_err() && SpeculativeUnifiedModel::check_input(&after, &input).is_err(), "投机输入 {index}");
+        assert!(SpeculativeUnifiedModel::check_input(&model, &input).is_err(), "投机输入 {index}");
     }
 
     for (tp, dp) in [(0, 1), (1, 0), (3, 1), (16, 1), (1, 3)] {
-        assert!(original::build_nospec("ergo".into(), &model, parallel(tp, dp, 0), &demand, &bridge).is_err(), "原 tp{tp} dp{dp}");
-        assert!(build("ergo".into(), &model, None, parallel(tp, dp, 0), &demand, folding, &bridge).is_err(), "tp{tp} dp{dp}");
+        assert!(build("ergo".into(), &target, None, parallel(tp, dp, 0), &demand, folding, &bridge).is_err(), "tp{tp} dp{dp}");
     }
-    assert!(original::build_nospec("ergo".into(), &model, parallel(8, 1, 8), &demand, &bridge).is_err());
-    assert!(build("ergo".into(), &model, None, parallel(8, 1, 8), &demand, folding, &bridge).is_err());
+    assert!(build("ergo".into(), &target, None, parallel(8, 1, 8), &demand, folding, &bridge).is_err());
     let unsupported_dtype = DsparkConfig { layer_dtype: DType::Fp8E4m3, ..load_draft() };
     for (draft, draft_tokens) in [(&draft, 0), (&draft, 9), (&unsupported_dtype, 8)] {
-        assert!(original::build("ergo".into(), &model, draft, parallel(8, 1, draft_tokens), &demand, &bridge).is_err(), "原 k={draft_tokens}");
-        assert!(build("ergo".into(), &model, Some(draft), parallel(8, 1, draft_tokens), &demand, folding, &bridge).is_err(), "k={draft_tokens}");
+        assert!(build("ergo".into(), &target, Some(draft), parallel(8, 1, draft_tokens), &demand, folding, &bridge).is_err(), "k={draft_tokens}");
     }
     for pp_size in [0, 65] {
         let parallel = ErgoPpParallel { pp_size, gpu_name: "NVIDIA B200".into(), max_model_len: 4096, max_batch_tokens: 4096, cudagraph_capture_sizes: vec![], backends: ErgoBackends::default() };
-        assert!(original_pp::build("ergo".into(), &model, parallel.clone(), &demand, &bridge).is_err());
-        assert!(pipeline::Pipeline::build("ergo".into(), &model, parallel, &demand, folding, &bridge).is_err());
+        assert!(pipeline::Pipeline::build("ergo".into(), &target, parallel, &demand, folding, &bridge).is_err());
     }
 }
 
@@ -386,53 +368,30 @@ fn rejects_what_the_original_rejects() {
 #[test]
 #[ignore = "计时，需要 profile_db 和 release"]
 fn evaluation_time() {
-    fn median(mut samples: Vec<f64>) -> f64 {
-        samples.sort_unstable_by(f64::total_cmp);
-        samples[samples.len() / 2]
-    }
-    fn compare(name: &str, slots: [usize; 2], mut before: impl FnMut(), mut after: impl FnMut()) {
-        let time = |region: &mut dyn FnMut()| {
-            let start = std::time::Instant::now();
-            region();
-            start.elapsed().as_secs_f64() * 1e6
-        };
-        let samples: Vec<(f64, f64)> = (0..2001).map(|_| (time(&mut before), time(&mut after))).collect();
-        println!("TIME {name:16} slots {} → {}  median {:.2} → {:.2} us", slots[0], slots[1],
-            median(samples.iter().map(|sample| sample.0).collect()), median(samples.iter().map(|sample| sample.1).collect()));
-    }
-    fn compare_iterwise(name: &str, before: &dyn IterwiseUnifiedModel, after: &dyn IterwiseUnifiedModel, input: &UnifiedArchInput) {
-        let slots = [before.cost_log_manifest().slots.len(), after.cost_log_manifest().slots.len()];
-        let mut buffers = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
-        let [first, second] = &mut buffers;
-        compare(name, slots, || { std::hint::black_box(before.eval_iter(input, &mut first.0, &mut first.1)); }, || { std::hint::black_box(after.eval_iter(input, &mut second.0, &mut second.1)); });
+    fn print_iterwise(name: &str, model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInput) {
+        println!("TIME {name:16} slots {}  median {:.2} us", model.cost_log_manifest().slots.len(), median_eval_us(model, input));
     }
     let bridge = PerfApiBridge::new().unwrap();
-    let (model, draft) = (load_target(), load_draft());
-    let demand = uniform_demand(&model);
+    let (target, draft) = (load_target(), load_draft());
+    let demand = uniform_demand(&target);
     let folding = LayerFolding::AllIdentical;
     let mixed = |rows: u32| Group { prefills: vec![(40_000, 1000)], decodes: decodes(32, 60_000, rows) };
     for (name, tp, dp) in [("tp8", 8, 1), ("tp4_dp2", 4, 2), ("tp1_dp8", 1, 8)] {
-        let groups = groups_of(&[mixed(1)], dp);
-        let built = both(name, original::build_nospec(name.into(), &model, parallel(tp, dp, 0), &demand, &bridge), build(name.into(), &model, None, parallel(tp, dp, 0), &demand, folding, &bridge));
-        if let Some((before, after)) = built {
-            compare_iterwise(name, &before, &after, &iterwise_input(groups.iter().map(Group::iterwise).collect()));
+        if let Some(model) = unless_rows_are_missing(name, build(name.into(), &target, None, parallel(tp, dp, 0), &demand, folding, &bridge)) {
+            print_iterwise(name, &model, &iterwise_input(groups_of(&[mixed(1)], dp).iter().map(Group::iterwise).collect()));
         }
-        let built = both(name, original::build(name.into(), &model, &draft, parallel(tp, dp, 8), &demand, &bridge), build(name.into(), &model, Some(&draft), parallel(tp, dp, 8), &demand, folding, &bridge));
-        if let Some((before, after)) = built {
+        if let Some(model) = unless_rows_are_missing(name, build(name.into(), &target, Some(&draft), parallel(tp, dp, 8), &demand, folding, &bridge)) {
             let input = speculative_input(&groups_of(&[mixed(9)], dp), 8);
-            let mut buffers = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
-            let [first, second] = &mut buffers;
-            compare(&format!("{name}_dspark"), [before.cost_tree().n_slots(), after.forward_program().n_slots()],
-                || { std::hint::black_box(before.eval_speculative_iter(&input, &mut first.0, &mut first.1)); }, || { std::hint::black_box(after.eval_speculative_iter(&input, &mut second.0, &mut second.1)); });
+            println!("TIME {:16} slots {}  median {:.2} us", format!("{name}_dspark"), model.forward_program().n_slots(),
+                median_us(|slots, scratch| model.eval_speculative_iter(&input, slots, scratch)));
         }
     }
     let parallel = ErgoPpParallel { pp_size: 8, gpu_name: "NVIDIA B200".into(), max_model_len: MAX_MODEL_LEN, max_batch_tokens: 8192, cudagraph_capture_sizes: vec![], backends: ErgoBackends::default() };
-    let built = both("pp8", original_pp::build("pp8".into(), &model, parallel.clone(), &demand, &bridge), pipeline::Pipeline::build("pp8".into(), &model, parallel, &demand, folding, &bridge));
-    if let Some((before, after)) = built {
+    if let Some(pipeline) = unless_rows_are_missing("pp8", pipeline::Pipeline::build("pp8".into(), &target, parallel, &demand, folding, &bridge)) {
         let input = iterwise_input(vec![mixed(1).iterwise()]);
         for stage in [0, 1, 7] {
-            compare_iterwise(&format!("pp8 stage{stage}"), before.stages()[stage].as_ref(), after.stages()[stage].as_ref(), &input);
+            print_iterwise(&format!("pp8 stage{stage}"), pipeline.stages()[stage].as_ref(), &input);
         }
-        compare_iterwise("pp8 whole", &before, &after, &input);
+        print_iterwise("pp8 whole", &pipeline, &input);
     }
 }

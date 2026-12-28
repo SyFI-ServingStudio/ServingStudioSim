@@ -166,13 +166,6 @@ impl<'a> Evaluator<'a> {
         self.cursor
     }
 
-    /// Zero every slot written since `start` (a [`Self::filled`] mark): a
-    /// section that runs no rows this step was walked with a placeholder
-    /// input to keep the slot order, and costs nothing.
-    pub fn zero_from(&mut self, start: usize) {
-        self.zero_range(start..self.cursor);
-    }
-
     /// Zero the already-written slots `range` (marks from [`Self::filled`]).
     pub fn zero_range(&mut self, range: Range<usize>) {
         assert!(range.end <= self.cursor, "zeroing unwritten slots");

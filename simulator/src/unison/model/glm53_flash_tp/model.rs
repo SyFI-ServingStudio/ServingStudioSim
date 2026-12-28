@@ -13,7 +13,7 @@
 use std::ops::Range;
 
 use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::unison::model::glm53_flash_config::{EAGER_TORCH_BACKENDS, hybrid_block_tokens, hybrid_kv_cache_layout, normalize_input};
+use crate::unison::model::glm53_flash_config::{EAGER_TORCH_BACKENDS, hybrid_block_tokens, hybrid_kv_cache_layout, check_input};
 use crate::contract::kv_layout::{KvCacheLayout, KvPrecision};
 use crate::contract::weight_layout::WeightLayout;
 use crate::unison::model::glm53_flash_config::{Glm53FlashModelCfg, Glm53FlashQuant, Glm53FlashVllmParallel};
@@ -477,7 +477,7 @@ impl UnisonGlm53FlashTpModel {
     }
 
     fn iteration_batch(&self, batch: &UnifiedArchInput) -> IterationBatch {
-        normalize_input(batch, self.max_model_len, &self.cudagraph_capture_sizes).unwrap_or_else(|reason| panic!("invalid GLM-5.3 input: {reason}"));
+        check_input(batch, self.max_model_len).unwrap_or_else(|reason| panic!("invalid GLM-5.3 input: {reason}"));
         let iteration = graph_batch(batch, &self.cudagraph_capture_sizes);
         match &self.query_shard_rule {
             Some(rule) => rule.attach_share_and_rows(iteration),
@@ -496,7 +496,7 @@ pub(super) fn graph_batch(batch: &UnifiedArchInput, cudagraph_capture_sizes: &[u
 
 impl IterwiseUnifiedModel for UnisonGlm53FlashTpModel {
     fn check_input(&self, batch: &UnifiedArchInput) -> Result<(), String> {
-        normalize_input(batch, self.max_model_len, &self.cudagraph_capture_sizes).map(|_| ())
+        check_input(batch, self.max_model_len)
     }
 
     fn kv_cache_layout(&self) -> KvCacheLayout {
@@ -541,7 +541,6 @@ mod tests {
 
     use super::*;
     use crate::contract::ArchGroupInput;
-    use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe as original;
     use crate::timing::routing::RoutingDistribution;
     use crate::unison::model::arch_comparison::{hub_file, iterwise_answers, Evaluated};
     use crate::unison::model::golden::Golden;
@@ -585,27 +584,20 @@ mod tests {
 
     const FOLDINGS: [LayerFolding; 2] = [LayerFolding::AdjacentIdentical, LayerFolding::AllIdentical];
 
-    fn build_both(tp_size: u16, expert_parallel: bool, folding: LayerFolding, uses_corpus: bool, bridge: &PerfApiBridge) -> (original::Glm53FlashVllmModel, UnisonGlm53FlashTpModel) {
-        let model = model_cfg();
-        let parallel = parallel(tp_size, expert_parallel);
-        let configs = original::build_configs(&model, &parallel, &demand(uses_corpus)).unwrap();
-        let before = original::build("glm".to_string(), original::resolve_configs(&configs), bridge).unwrap();
-        let after = build("glm".to_string(), &model, &parallel, &demand(uses_corpus), &ConfigConstants::default(), folding, bridge).unwrap();
-        (before, after)
+    fn build_model(tp_size: u16, expert_parallel: bool, folding: LayerFolding, uses_corpus: bool, bridge: &PerfApiBridge) -> UnisonGlm53FlashTpModel {
+        build("glm".to_string(), &model_cfg(), &parallel(tp_size, expert_parallel), &demand(uses_corpus), &ConfigConstants::default(), folding, bridge).unwrap()
     }
 
     #[test]
-    fn kernel_counts_match_original_arch() {
+    fn kernel_counts_match_golden() {
         let mut golden = Golden::open("glm53_flash_tp/kernel_counts_match_original_arch");
         let bridge = PerfApiBridge::structure_only();
         for (tp_size, expert_parallel) in DEPLOYMENTS {
             for folding in FOLDINGS {
-                let (before, after) = build_both(tp_size, expert_parallel, folding, false, &bridge);
+                let model = build_model(tp_size, expert_parallel, folding, false, &bridge);
                 let context = format!("tp={tp_size} ep={expert_parallel}");
-                golden.original_kernels(&context, &before.cost_tree());
-                golden.check_kernels(&context, after.forward_program().tree());
-                golden.original_answer(&context, iterwise_answers(&before));
-                golden.check_answer(&context, iterwise_answers(&after));
+                golden.check_kernels(&context, model.forward_program().tree());
+                golden.check_answer(&context, iterwise_answers(&model));
             }
         }
         golden.finish();
@@ -652,13 +644,12 @@ mod tests {
         }
     }
 
-    /// Evaluates one batch on both sides; returns the DSL side.
-    fn compare_batch(golden: &mut Golden, context: &str, before: &original::Glm53FlashVllmModel, after: &UnisonGlm53FlashTpModel, batch: &UnifiedArchInput) -> Evaluated {
-        golden.original(context, &Evaluated::iterwise(before, before.cost_tree(), batch));
-        let actual = Evaluated::iterwise(after, after.forward_program().tree().clone(), batch);
+    /// Checks one batch and returns its evaluation.
+    fn compare_batch(golden: &mut Golden, context: &str, model: &UnisonGlm53FlashTpModel, batch: &UnifiedArchInput) -> Evaluated {
+        let actual = Evaluated::iterwise(model, model.forward_program().tree().clone(), batch);
         golden.check(context, &actual);
         // The cost tree is a reduction of the per-stream schedule: on the same slots both agree (f32 and f64 sums within 1e-5).
-        let scheduled_ms = after.forward_program().schedule_from_slots(&actual.slots).total_ms;
+        let scheduled_ms = model.forward_program().schedule_from_slots(&actual.slots).total_ms;
         let tree_ms = f64::from(actual.total.m.time_ms);
         assert!((scheduled_ms - tree_ms).abs() <= 1e-5 * tree_ms, "{context} schedule {scheduled_ms} vs cost tree {tree_ms}");
         actual
@@ -666,14 +657,14 @@ mod tests {
 
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
-    fn metrics_match_original_arch() {
+    fn metrics_match_golden() {
         let mut golden = Golden::open("glm53_flash_tp/metrics_match_original_arch").ignoring_idle_slots();
         let bridge = PerfApiBridge::new().unwrap();
         for (tp_size, expert_parallel) in DEPLOYMENTS {
           for folding in FOLDINGS {
-            let (before, after) = build_both(tp_size, expert_parallel, folding, true, &bridge);
+            let model = build_model(tp_size, expert_parallel, folding, true, &bridge);
             for (batch_name, batch) in batches() {
-                compare_batch(&mut golden, &format!("tp={tp_size} ep={expert_parallel} {batch_name}"), &before, &after, &batch);
+                compare_batch(&mut golden, &format!("tp={tp_size} ep={expert_parallel} {batch_name}"), &model, &batch);
             }
           }
         }
@@ -702,14 +693,14 @@ mod tests {
 
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
-    fn short_decode_metrics_match_original_arch() {
+    fn short_decode_metrics_match_golden() {
         let mut golden = Golden::open("glm53_flash_tp/short_decode_metrics_match_original_arch").ignoring_idle_slots();
         let bridge = PerfApiBridge::new().unwrap();
         for (tp_size, expert_parallel) in DEPLOYMENTS {
-            let (before, after) = build_both(tp_size, expert_parallel, LayerFolding::AllIdentical, true, &bridge);
+            let model = build_model(tp_size, expert_parallel, LayerFolding::AllIdentical, true, &bridge);
             for (batch_name, batch, expected_path) in short_batches() {
                 let context = format!("tp={tp_size} ep={expert_parallel} {batch_name}");
-                assert_path(&context, &compare_batch(&mut golden, &context, &before, &after, &batch), &expected_path);
+                assert_path(&context, &compare_batch(&mut golden, &context, &model, &batch), &expected_path);
             }
         }
         golden.finish();

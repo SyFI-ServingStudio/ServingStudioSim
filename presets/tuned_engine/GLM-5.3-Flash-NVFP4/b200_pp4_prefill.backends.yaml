@@ -5,264 +5,313 @@
 # The bring-up and study presets of this deployment (local branch `artifact-glm-5.3-flash-prefill`) use this file
 # too, and their timing-predict config carries the same choices under the `unified.` roles.
 backends:
-  stage/pp.first_kda_dense.attn_mhc_pre:
-  - vllm_tilelang
-  stage/pp.first_kda_dense.kda.in_proj:
-  - torch_linear_vllm
-  stage/pp.first_kda_dense.kda.f_b_proj:
-  - torch_linear_vllm
-  stage/pp.first_kda_dense.kda.g_b_proj:
-  - torch_linear_vllm
-  stage/pp.first_kda_dense.kda.short_conv_prefill:
-  - dao_channellast
-  stage/pp.first_kda_dense.kda.short_conv_decode:
-  - vllm_triton
-  stage/pp.first_kda_dense.kda.prefill_glue:
-  - triton
-  stage/pp.first_kda_dense.kda.state_gather:
-  - triton
-  stage/pp.first_kda_dense.kda.chunk_prefill:
-  - flashinfer_cute_persistent
-  stage/pp.first_kda_dense.kda.recurrent_decode:
-  - vllm_triton
-  stage/pp.first_kda_dense.kda.state_scatter:
-  - triton
-  stage/pp.first_kda_dense.kda.gated_norm:
-  - vllm_fla_triton
-  stage/pp.first_kda_dense.kda.o_proj:
-  - torch_linear_vllm
-  stage/pp.first_kda_dense.dense_ffn.gate_up_input_quant:
-  - vllm_cuda
-  stage/pp.first_kda_dense.dense_ffn.gate_up:
-  - flashinfer_cutedsl
-  stage/pp.first_kda_dense.dense_ffn.act_and_mul:
-  - triton
-  stage/pp.first_kda_dense.dense_ffn.down_input_quant:
-  - vllm_cuda
-  stage/pp.first_kda_dense.dense_ffn.down:
-  - flashinfer_cutedsl
-  stage/pp.first_kda_dense.ffn_mhc_post_pre:
-  - deepgemm_mega_nonshifted
-  stage/pp.kda_dense.attn_mhc_post_pre:
-  - deepgemm_mega_nonshifted
-  stage/pp.kda_dense.kda.in_proj:
-  - torch_linear_vllm
-  stage/pp.kda_dense.kda.f_b_proj:
-  - torch_linear_vllm
-  stage/pp.kda_dense.kda.g_b_proj:
-  - torch_linear_vllm
-  stage/pp.kda_dense.kda.short_conv_prefill:
-  - dao_channellast
-  stage/pp.kda_dense.kda.short_conv_decode:
-  - vllm_triton
-  stage/pp.kda_dense.kda.prefill_glue:
-  - triton
-  stage/pp.kda_dense.kda.state_gather:
-  - triton
-  stage/pp.kda_dense.kda.chunk_prefill:
-  - flashinfer_cute_persistent
-  stage/pp.kda_dense.kda.recurrent_decode:
-  - vllm_triton
-  stage/pp.kda_dense.kda.state_scatter:
-  - triton
-  stage/pp.kda_dense.kda.gated_norm:
-  - vllm_fla_triton
-  stage/pp.kda_dense.kda.o_proj:
-  - torch_linear_vllm
-  stage/pp.kda_dense.dense_ffn.gate_up_input_quant:
-  - vllm_cuda
-  stage/pp.kda_dense.dense_ffn.gate_up:
-  - flashinfer_cutedsl
-  stage/pp.kda_dense.dense_ffn.act_and_mul:
-  - triton
-  stage/pp.kda_dense.dense_ffn.down_input_quant:
-  - vllm_cuda
-  stage/pp.kda_dense.dense_ffn.down:
-  - flashinfer_cutedsl
-  stage/pp.kda_dense.ffn_mhc_post_pre:
-  - deepgemm_mega_nonshifted
-  stage/pp.dsa_moe.attn_mhc_post_pre:
-  - deepgemm_mega_nonshifted
-  stage/pp.dsa_moe.dsa.fused_qkv_a:
-  - torch_linear_vllm
-  stage/pp.dsa_moe.dsa.q_kv_a_norm:
-  - vllm_triton
-  stage/pp.dsa_moe.dsa.q_b_proj:
-  - torch_linear_vllm
-  stage/pp.dsa_moe.dsa.indexer.wq_b:
-  - torch_linear_vllm
-  stage/pp.dsa_moe.dsa.indexer.wk_weights:
-  - torch_linear_vllm
-  stage/pp.dsa_moe.dsa.indexer.head_weights:
-  - torch_cublas
-  stage/pp.dsa_moe.dsa.indexer.k_norm:
-  - triton
-  stage/pp.dsa_moe.dsa.indexer.q_fwht_quant:
-  - vllm_triton
-  stage/pp.dsa_moe.dsa.indexer.weight_scale:
-  - triton
-  stage/pp.dsa_moe.dsa.indexer.kpool_gate_score:
-  - torch_linear_vllm
-  stage/pp.dsa_moe.dsa.indexer.prefill_gather:
-  - triton
-  stage/pp.dsa_moe.dsa.indexer.kpool_decode_update:
-  - vllm_fork_triton
-  stage/pp.dsa_moe.dsa.indexer.kpool_prefill_write:
-  - triton
-  stage/pp.dsa_moe.dsa.indexer.kpool_tail_seed:
-  - triton
-  stage/pp.dsa_moe.dsa.indexer.mqa_logits_decode:
-  - deepgemm_fp8
-  stage/pp.dsa_moe.dsa.indexer.topk_decode:
-  - vllm_cuda
-  stage/pp.dsa_moe.dsa.indexer.mqa_logits_prefill:
-  - deepgemm_fp8
-  stage/pp.dsa_moe.dsa.indexer.topk_prefill:
-  - deep_select
-  - vllm_cuda
-  stage/pp.dsa_moe.dsa.indexer.prefill_expand_pools:
-  - triton
-  stage/pp.dsa_moe.dsa.indexer.expand_pools:
-  - triton
-  stage/pp.dsa_moe.dsa.q_absorb:
-  - torch_mla_q_absorb_no_rope
-  stage/pp.dsa_moe.dsa.q_concat:
-  - triton
-  stage/pp.dsa_moe.dsa.q_fp8_quant:
-  - vllm_cuda
-  stage/pp.dsa_moe.dsa.sparse_mla.mla_cache_append:
-  - vllm_cuda
-  stage/pp.dsa_moe.dsa.sparse_mla.index_remap:
-  - vllm_triton
-  stage/pp.dsa_moe.dsa.sparse_mla.prefill:
-  - flashinfer_trtllm_fp8
-  stage/pp.dsa_moe.dsa.sparse_mla.decode:
-  - flashinfer_trtllm_fp8
-  stage/pp.dsa_moe.dsa.output_copy:
-  - triton
-  stage/pp.dsa_moe.dsa.v_up:
-  - torch_mla_v_up_unpadded
-  stage/pp.dsa_moe.dsa.o_proj:
-  - torch_linear_vllm
-  stage/pp.dsa_moe.dsa.glue.hidden_fp32_cast:
-  - torch_vllm
-  stage/pp.dsa_moe.dsa.prefill_glue.row_arange:
-  - triton
-  stage/pp.dsa_moe.dsa.prefill_glue.pool_mask_compares:
-  - triton
-  stage/pp.dsa_moe.dsa.prefill_glue.pool_mask_and:
-  - triton
-  stage/pp.dsa_moe.dsa.prefill_glue.pool_offsets_arange:
-  - triton
-  stage/pp.dsa_moe.dsa.prefill_glue.pool_first_row:
-  - triton
-  stage/pp.dsa_moe.dsa.prefill_glue.pool_rows:
-  - triton
-  stage/pp.dsa_moe.dsa.glue.topk_buffer_fill:
-  - torch_vllm
-  stage/pp.dsa_moe.dsa.prefill_glue.pool_key_gather:
-  - triton
-  stage/pp.dsa_moe.dsa.prefill_glue.row_pool_counts:
-  - triton
-  stage/pp.dsa_moe.dsa.prefill_glue.row_starts:
-  - triton
-  stage/pp.dsa_moe.dsa.prefill_glue.pool_ids_to_int64:
-  - torch_vllm
-  stage/pp.dsa_moe.dsa.prefill_glue.positions_to_int32:
-  - torch_vllm
-  stage/pp.dsa_moe.dsa.prefill_glue.seq_lens_plus_one:
-  - torch_vllm
-  stage/pp.dsa_moe.dsa.prefill_glue.topk_buffer_copy:
-  - torch_vllm
-  stage/pp.dsa_moe.dsa.prefill_glue.short_positions_to_int32:
-  - torch_vllm
-  stage/pp.dsa_moe.dsa.prefill_glue.short_causal_fill:
-  - torch_vllm
-  stage/pp.dsa_moe.dsa.glue.positions_to_int32:
-  - torch_vllm
-  stage/pp.dsa_moe.dsa.glue.pool_ids_to_int64:
-  - torch_vllm
-  stage/pp.dsa_moe.dsa.glue.seq_lens_plus_one:
-  - torch_vllm
-  stage/pp.dsa_moe.dsa.glue.topk_buffer_copy:
-  - torch_vllm
-  stage/pp.dsa_moe.dsa.glue.short_decode_causal_fill:
-  - torch_vllm
-  stage/pp.dsa_moe.moe.router.gate:
-  - torch_cublas
-  stage/pp.dsa_moe.moe.router.gate_recompute:
-  - torch_cublas
-  stage/pp.dsa_moe.moe.shared_expert.gate_up:
-  - torch_linear_vllm
-  stage/pp.dsa_moe.moe.shared_expert.act_and_mul:
-  - triton
-  stage/pp.dsa_moe.moe.shared_expert.down:
-  - torch_linear_vllm
-  stage/pp.dsa_moe.moe.routed_rank0.input_quant:
-  - vllm_cuda
-  stage/pp.dsa_moe.moe.routed_rank0.fused_moe:
-  - flashinfer_trtllm_sm100
-  stage/pp.dsa_moe.moe.combine_glue:
-  - triton
-  stage/pp.dsa_moe.ffn_mhc_post_pre:
-  - deepgemm_mega_nonshifted
-  stage/pp.kda_moe.attn_mhc_post_pre:
-  - deepgemm_mega_nonshifted
-  stage/pp.kda_moe.kda.in_proj:
-  - torch_linear_vllm
-  stage/pp.kda_moe.kda.f_b_proj:
-  - torch_linear_vllm
-  stage/pp.kda_moe.kda.g_b_proj:
-  - torch_linear_vllm
-  stage/pp.kda_moe.kda.short_conv_prefill:
-  - dao_channellast
-  stage/pp.kda_moe.kda.short_conv_decode:
-  - vllm_triton
-  stage/pp.kda_moe.kda.prefill_glue:
-  - triton
-  stage/pp.kda_moe.kda.state_gather:
-  - triton
-  stage/pp.kda_moe.kda.chunk_prefill:
-  - flashinfer_cute_persistent
-  stage/pp.kda_moe.kda.recurrent_decode:
-  - vllm_triton
-  stage/pp.kda_moe.kda.state_scatter:
-  - triton
-  stage/pp.kda_moe.kda.gated_norm:
-  - vllm_fla_triton
-  stage/pp.kda_moe.kda.o_proj:
-  - torch_linear_vllm
-  stage/pp.kda_moe.moe.router.gate:
-  - torch_cublas
-  stage/pp.kda_moe.moe.router.gate_recompute:
-  - torch_cublas
-  stage/pp.kda_moe.moe.shared_expert.gate_up:
-  - torch_linear_vllm
-  stage/pp.kda_moe.moe.shared_expert.act_and_mul:
-  - triton
-  stage/pp.kda_moe.moe.shared_expert.down:
-  - torch_linear_vllm
-  stage/pp.kda_moe.moe.routed_rank0.input_quant:
-  - vllm_cuda
-  stage/pp.kda_moe.moe.routed_rank0.fused_moe:
-  - flashinfer_trtllm_sm100
-  stage/pp.kda_moe.moe.combine_glue:
-  - triton
-  stage/pp.kda_moe.ffn_mhc_post_pre:
-  - deepgemm_mega_nonshifted
-  stage/pp.embedding:
-  - triton
-  stage/pp.hc_expand:
-  - triton
-  stage/pp.final_mhc_post.fused_reference:
-  - vllm_tilelang
-  stage/pp.final_mhc_post.pre_reference:
-  - vllm_tilelang
-  stage/pp.hc_contract_mean:
-  - triton
-  stage/pp.final_norm:
-  - vllm_cuda
-  stage/pp.lm_head:
-  - torch_linear_vllm
-  stage/pp_activation_transfer:
-  - nccl
+  stage/pp.stage0.embedding: [triton]
+  stage/pp.stage0.hc_expand: [triton]
+  stage/pp.stage0.attn_mhc_pre: [vllm_tilelang]
+  stage/pp.stage0.kda.in_proj: [torch_linear_vllm]
+  stage/pp.stage0.kda.f_b_proj: [torch_linear_vllm]
+  stage/pp.stage0.kda.g_b_proj: [torch_linear_vllm]
+  stage/pp.stage0.kda.short_conv.prefill: [dao_channellast]
+  stage/pp.stage0.kda.short_conv.decode: [vllm_triton]
+  stage/pp.stage0.kda.prefill_glue: [triton]
+  stage/pp.stage0.kda.state_gather: [triton]
+  stage/pp.stage0.kda.chunk_prefill: [flashinfer_cute_persistent]
+  stage/pp.stage0.kda.recurrent_decode: [vllm_triton]
+  stage/pp.stage0.kda.state_scatter: [triton]
+  stage/pp.stage0.kda.gated_norm: [vllm_fla_triton]
+  stage/pp.stage0.kda.o_proj: [torch_linear_vllm]
+  stage/pp.stage0.ffn_mhc_post_pre: [deepgemm_mega_nonshifted]
+  stage/pp.stage0.dense_ffn.gate_up_input_quant: [vllm_cuda]
+  stage/pp.stage0.dense_ffn.gate_up: [flashinfer_cutedsl]
+  stage/pp.stage0.dense_ffn.act_and_mul: [triton]
+  stage/pp.stage0.dense_ffn.down_input_quant: [vllm_cuda]
+  stage/pp.stage0.dense_ffn.down: [flashinfer_cutedsl]
+  stage/pp.stage0.attn_mhc_post_pre: [deepgemm_mega_nonshifted]
+  stage/pp.stage0.dsa.fused_qkv_a: [torch_linear_vllm]
+  stage/pp.stage0.dsa.q_kv_a_norm: [vllm_triton]
+  stage/pp.stage0.dsa.q_b_proj: [torch_linear_vllm]
+  stage/pp.stage0.dsa.indexer.wq_b: [torch_linear_vllm]
+  stage/pp.stage0.dsa.indexer.wk_weights: [torch_linear_vllm]
+  stage/pp.stage0.dsa.glue.hidden_fp32_cast: [torch_vllm]
+  stage/pp.stage0.dsa.indexer.head_weights: [torch_cublas]
+  stage/pp.stage0.dsa.indexer.k_norm: [triton]
+  stage/pp.stage0.dsa.indexer.q_fwht_quant: [vllm_triton]
+  stage/pp.stage0.dsa.indexer.weight_scale: [triton]
+  stage/pp.stage0.dsa.indexer.kpool_gate_score: [torch_linear_vllm]
+  stage/pp.stage0.dsa.prefill_glue.row_arange: [triton]
+  stage/pp.stage0.dsa.prefill_glue.pool_mask_compares: [triton]
+  stage/pp.stage0.dsa.prefill_glue.pool_mask_and: [triton]
+  stage/pp.stage0.dsa.prefill_glue.pool_offsets_arange: [triton]
+  stage/pp.stage0.dsa.prefill_glue.pool_first_row: [triton]
+  stage/pp.stage0.dsa.prefill_glue.pool_rows: [triton]
+  stage/pp.stage0.dsa.indexer.prefill_gather: [triton]
+  stage/pp.stage0.dsa.indexer.kpool_prefill_write: [triton]
+  stage/pp.stage0.dsa.indexer.kpool_tail_seed: [triton]
+  stage/pp.stage0.dsa.glue.topk_buffer_fill: [torch_vllm]
+  stage/pp.stage0.dsa.prefill_glue.pool_key_gather: [triton]
+  stage/pp.stage0.dsa.prefill_glue.row_pool_counts: [triton]
+  stage/pp.stage0.dsa.prefill_glue.row_starts: [triton]
+  stage/pp.stage0.dsa.indexer.mqa_logits_prefill: [deepgemm_fp8]
+  stage/pp.stage0.dsa.indexer.topk_prefill: [deep_select, vllm_cuda]
+  stage/pp.stage0.dsa.prefill_glue.pool_ids_to_int64: [torch_vllm]
+  stage/pp.stage0.dsa.prefill_glue.positions_to_int32: [torch_vllm]
+  stage/pp.stage0.dsa.prefill_glue.seq_lens_plus_one: [torch_vllm]
+  stage/pp.stage0.dsa.indexer.prefill_expand_pools: [triton]
+  stage/pp.stage0.dsa.prefill_glue.topk_buffer_copy: [torch_vllm]
+  stage/pp.stage0.dsa.prefill_glue.short_positions_to_int32: [torch_vllm]
+  stage/pp.stage0.dsa.prefill_glue.short_causal_fill: [torch_vllm]
+  stage/pp.stage0.dsa.glue.positions_to_int32: [torch_vllm]
+  stage/pp.stage0.dsa.indexer.kpool_decode_update: [vllm_fork_triton]
+  stage/pp.stage0.dsa.indexer.mqa_logits_decode: [deepgemm_fp8]
+  stage/pp.stage0.dsa.indexer.topk_decode: [vllm_cuda]
+  stage/pp.stage0.dsa.glue.pool_ids_to_int64: [torch_vllm]
+  stage/pp.stage0.dsa.glue.seq_lens_plus_one: [torch_vllm]
+  stage/pp.stage0.dsa.indexer.expand_pools: [triton]
+  stage/pp.stage0.dsa.glue.topk_buffer_copy: [torch_vllm]
+  stage/pp.stage0.dsa.glue.short_decode_causal_fill: [torch_vllm]
+  stage/pp.stage0.dsa.sparse_mla.mla_cache_append: [vllm_cuda]
+  stage/pp.stage0.dsa.q_absorb: [torch_mla_q_absorb_no_rope]
+  stage/pp.stage0.dsa.q_concat: [triton]
+  stage/pp.stage0.dsa.q_fp8_quant: [vllm_cuda]
+  stage/pp.stage0.dsa.sparse_mla.index_remap: [vllm_triton]
+  stage/pp.stage0.dsa.sparse_mla.prefill: [flashinfer_trtllm_fp8]
+  stage/pp.stage0.dsa.sparse_mla.decode: [flashinfer_trtllm_fp8]
+  stage/pp.stage0.dsa.output_copy: [triton]
+  stage/pp.stage0.dsa.v_up: [torch_mla_v_up_unpadded]
+  stage/pp.stage0.dsa.o_proj: [torch_linear_vllm]
+  stage/pp.stage0.moe.router.gate: [torch_cublas]
+  stage/pp.stage0.moe.shared_expert.gate_up: [torch_linear_vllm]
+  stage/pp.stage0.moe.shared_expert.act_and_mul: [triton]
+  stage/pp.stage0.moe.shared_expert.down: [torch_linear_vllm]
+  stage/pp.stage0.moe.router.gate_recompute: [torch_cublas]
+  stage/pp.stage0.moe.routed_rank0.input_quant: [vllm_cuda]
+  stage/pp.stage0.moe.routed_rank0.fused_moe: [flashinfer_trtllm_sm100]
+  stage/pp.stage0.moe.combine_glue: [triton]
+  stage/pp.stage1.attn_mhc_post_pre: [deepgemm_mega_nonshifted]
+  stage/pp.stage1.kda.in_proj: [torch_linear_vllm]
+  stage/pp.stage1.kda.f_b_proj: [torch_linear_vllm]
+  stage/pp.stage1.kda.g_b_proj: [torch_linear_vllm]
+  stage/pp.stage1.kda.short_conv.prefill: [dao_channellast]
+  stage/pp.stage1.kda.short_conv.decode: [vllm_triton]
+  stage/pp.stage1.kda.prefill_glue: [triton]
+  stage/pp.stage1.kda.state_gather: [triton]
+  stage/pp.stage1.kda.chunk_prefill: [flashinfer_cute_persistent]
+  stage/pp.stage1.kda.recurrent_decode: [vllm_triton]
+  stage/pp.stage1.kda.state_scatter: [triton]
+  stage/pp.stage1.kda.gated_norm: [vllm_fla_triton]
+  stage/pp.stage1.kda.o_proj: [torch_linear_vllm]
+  stage/pp.stage1.ffn_mhc_post_pre: [deepgemm_mega_nonshifted]
+  stage/pp.stage1.moe.router.gate: [torch_cublas]
+  stage/pp.stage1.moe.shared_expert.gate_up: [torch_linear_vllm]
+  stage/pp.stage1.moe.shared_expert.act_and_mul: [triton]
+  stage/pp.stage1.moe.shared_expert.down: [torch_linear_vllm]
+  stage/pp.stage1.moe.router.gate_recompute: [torch_cublas]
+  stage/pp.stage1.moe.routed_rank0.input_quant: [vllm_cuda]
+  stage/pp.stage1.moe.routed_rank0.fused_moe: [flashinfer_trtllm_sm100]
+  stage/pp.stage1.moe.combine_glue: [triton]
+  stage/pp.stage1.dsa.fused_qkv_a: [torch_linear_vllm]
+  stage/pp.stage1.dsa.q_kv_a_norm: [vllm_triton]
+  stage/pp.stage1.dsa.q_b_proj: [torch_linear_vllm]
+  stage/pp.stage1.dsa.indexer.wq_b: [torch_linear_vllm]
+  stage/pp.stage1.dsa.indexer.wk_weights: [torch_linear_vllm]
+  stage/pp.stage1.dsa.glue.hidden_fp32_cast: [torch_vllm]
+  stage/pp.stage1.dsa.indexer.head_weights: [torch_cublas]
+  stage/pp.stage1.dsa.indexer.k_norm: [triton]
+  stage/pp.stage1.dsa.indexer.q_fwht_quant: [vllm_triton]
+  stage/pp.stage1.dsa.indexer.weight_scale: [triton]
+  stage/pp.stage1.dsa.indexer.kpool_gate_score: [torch_linear_vllm]
+  stage/pp.stage1.dsa.prefill_glue.row_arange: [triton]
+  stage/pp.stage1.dsa.prefill_glue.pool_mask_compares: [triton]
+  stage/pp.stage1.dsa.prefill_glue.pool_mask_and: [triton]
+  stage/pp.stage1.dsa.prefill_glue.pool_offsets_arange: [triton]
+  stage/pp.stage1.dsa.prefill_glue.pool_first_row: [triton]
+  stage/pp.stage1.dsa.prefill_glue.pool_rows: [triton]
+  stage/pp.stage1.dsa.indexer.prefill_gather: [triton]
+  stage/pp.stage1.dsa.indexer.kpool_prefill_write: [triton]
+  stage/pp.stage1.dsa.indexer.kpool_tail_seed: [triton]
+  stage/pp.stage1.dsa.glue.topk_buffer_fill: [torch_vllm]
+  stage/pp.stage1.dsa.prefill_glue.pool_key_gather: [triton]
+  stage/pp.stage1.dsa.prefill_glue.row_pool_counts: [triton]
+  stage/pp.stage1.dsa.prefill_glue.row_starts: [triton]
+  stage/pp.stage1.dsa.indexer.mqa_logits_prefill: [deepgemm_fp8]
+  stage/pp.stage1.dsa.indexer.topk_prefill: [deep_select, vllm_cuda]
+  stage/pp.stage1.dsa.prefill_glue.pool_ids_to_int64: [torch_vllm]
+  stage/pp.stage1.dsa.prefill_glue.positions_to_int32: [torch_vllm]
+  stage/pp.stage1.dsa.prefill_glue.seq_lens_plus_one: [torch_vllm]
+  stage/pp.stage1.dsa.indexer.prefill_expand_pools: [triton]
+  stage/pp.stage1.dsa.prefill_glue.topk_buffer_copy: [torch_vllm]
+  stage/pp.stage1.dsa.prefill_glue.short_positions_to_int32: [torch_vllm]
+  stage/pp.stage1.dsa.prefill_glue.short_causal_fill: [torch_vllm]
+  stage/pp.stage1.dsa.glue.positions_to_int32: [torch_vllm]
+  stage/pp.stage1.dsa.indexer.kpool_decode_update: [vllm_fork_triton]
+  stage/pp.stage1.dsa.indexer.mqa_logits_decode: [deepgemm_fp8]
+  stage/pp.stage1.dsa.indexer.topk_decode: [vllm_cuda]
+  stage/pp.stage1.dsa.glue.pool_ids_to_int64: [torch_vllm]
+  stage/pp.stage1.dsa.glue.seq_lens_plus_one: [torch_vllm]
+  stage/pp.stage1.dsa.indexer.expand_pools: [triton]
+  stage/pp.stage1.dsa.glue.topk_buffer_copy: [torch_vllm]
+  stage/pp.stage1.dsa.glue.short_decode_causal_fill: [torch_vllm]
+  stage/pp.stage1.dsa.sparse_mla.mla_cache_append: [vllm_cuda]
+  stage/pp.stage1.dsa.q_absorb: [torch_mla_q_absorb_no_rope]
+  stage/pp.stage1.dsa.q_concat: [triton]
+  stage/pp.stage1.dsa.q_fp8_quant: [vllm_cuda]
+  stage/pp.stage1.dsa.sparse_mla.index_remap: [vllm_triton]
+  stage/pp.stage1.dsa.sparse_mla.prefill: [flashinfer_trtllm_fp8]
+  stage/pp.stage1.dsa.sparse_mla.decode: [flashinfer_trtllm_fp8]
+  stage/pp.stage1.dsa.output_copy: [triton]
+  stage/pp.stage1.dsa.v_up: [torch_mla_v_up_unpadded]
+  stage/pp.stage1.dsa.o_proj: [torch_linear_vllm]
+  stage/pp.stage2.attn_mhc_post_pre: [deepgemm_mega_nonshifted]
+  stage/pp.stage2.dsa.fused_qkv_a: [torch_linear_vllm]
+  stage/pp.stage2.dsa.q_kv_a_norm: [vllm_triton]
+  stage/pp.stage2.dsa.q_b_proj: [torch_linear_vllm]
+  stage/pp.stage2.dsa.indexer.wq_b: [torch_linear_vllm]
+  stage/pp.stage2.dsa.indexer.wk_weights: [torch_linear_vllm]
+  stage/pp.stage2.dsa.glue.hidden_fp32_cast: [torch_vllm]
+  stage/pp.stage2.dsa.indexer.head_weights: [torch_cublas]
+  stage/pp.stage2.dsa.indexer.k_norm: [triton]
+  stage/pp.stage2.dsa.indexer.q_fwht_quant: [vllm_triton]
+  stage/pp.stage2.dsa.indexer.weight_scale: [triton]
+  stage/pp.stage2.dsa.indexer.kpool_gate_score: [torch_linear_vllm]
+  stage/pp.stage2.dsa.prefill_glue.row_arange: [triton]
+  stage/pp.stage2.dsa.prefill_glue.pool_mask_compares: [triton]
+  stage/pp.stage2.dsa.prefill_glue.pool_mask_and: [triton]
+  stage/pp.stage2.dsa.prefill_glue.pool_offsets_arange: [triton]
+  stage/pp.stage2.dsa.prefill_glue.pool_first_row: [triton]
+  stage/pp.stage2.dsa.prefill_glue.pool_rows: [triton]
+  stage/pp.stage2.dsa.indexer.prefill_gather: [triton]
+  stage/pp.stage2.dsa.indexer.kpool_prefill_write: [triton]
+  stage/pp.stage2.dsa.indexer.kpool_tail_seed: [triton]
+  stage/pp.stage2.dsa.glue.topk_buffer_fill: [torch_vllm]
+  stage/pp.stage2.dsa.prefill_glue.pool_key_gather: [triton]
+  stage/pp.stage2.dsa.prefill_glue.row_pool_counts: [triton]
+  stage/pp.stage2.dsa.prefill_glue.row_starts: [triton]
+  stage/pp.stage2.dsa.indexer.mqa_logits_prefill: [deepgemm_fp8]
+  stage/pp.stage2.dsa.indexer.topk_prefill: [deep_select, vllm_cuda]
+  stage/pp.stage2.dsa.prefill_glue.pool_ids_to_int64: [torch_vllm]
+  stage/pp.stage2.dsa.prefill_glue.positions_to_int32: [torch_vllm]
+  stage/pp.stage2.dsa.prefill_glue.seq_lens_plus_one: [torch_vllm]
+  stage/pp.stage2.dsa.indexer.prefill_expand_pools: [triton]
+  stage/pp.stage2.dsa.prefill_glue.topk_buffer_copy: [torch_vllm]
+  stage/pp.stage2.dsa.prefill_glue.short_positions_to_int32: [torch_vllm]
+  stage/pp.stage2.dsa.prefill_glue.short_causal_fill: [torch_vllm]
+  stage/pp.stage2.dsa.glue.positions_to_int32: [torch_vllm]
+  stage/pp.stage2.dsa.indexer.kpool_decode_update: [vllm_fork_triton]
+  stage/pp.stage2.dsa.indexer.mqa_logits_decode: [deepgemm_fp8]
+  stage/pp.stage2.dsa.indexer.topk_decode: [vllm_cuda]
+  stage/pp.stage2.dsa.glue.pool_ids_to_int64: [torch_vllm]
+  stage/pp.stage2.dsa.glue.seq_lens_plus_one: [torch_vllm]
+  stage/pp.stage2.dsa.indexer.expand_pools: [triton]
+  stage/pp.stage2.dsa.glue.topk_buffer_copy: [torch_vllm]
+  stage/pp.stage2.dsa.glue.short_decode_causal_fill: [torch_vllm]
+  stage/pp.stage2.dsa.sparse_mla.mla_cache_append: [vllm_cuda]
+  stage/pp.stage2.dsa.q_absorb: [torch_mla_q_absorb_no_rope]
+  stage/pp.stage2.dsa.q_concat: [triton]
+  stage/pp.stage2.dsa.q_fp8_quant: [vllm_cuda]
+  stage/pp.stage2.dsa.sparse_mla.index_remap: [vllm_triton]
+  stage/pp.stage2.dsa.sparse_mla.prefill: [flashinfer_trtllm_fp8]
+  stage/pp.stage2.dsa.sparse_mla.decode: [flashinfer_trtllm_fp8]
+  stage/pp.stage2.dsa.output_copy: [triton]
+  stage/pp.stage2.dsa.v_up: [torch_mla_v_up_unpadded]
+  stage/pp.stage2.dsa.o_proj: [torch_linear_vllm]
+  stage/pp.stage2.ffn_mhc_post_pre: [deepgemm_mega_nonshifted]
+  stage/pp.stage2.moe.router.gate: [torch_cublas]
+  stage/pp.stage2.moe.shared_expert.gate_up: [torch_linear_vllm]
+  stage/pp.stage2.moe.shared_expert.act_and_mul: [triton]
+  stage/pp.stage2.moe.shared_expert.down: [torch_linear_vllm]
+  stage/pp.stage2.moe.router.gate_recompute: [torch_cublas]
+  stage/pp.stage2.moe.routed_rank0.input_quant: [vllm_cuda]
+  stage/pp.stage2.moe.routed_rank0.fused_moe: [flashinfer_trtllm_sm100]
+  stage/pp.stage2.moe.combine_glue: [triton]
+  stage/pp.stage2.kda.in_proj: [torch_linear_vllm]
+  stage/pp.stage2.kda.f_b_proj: [torch_linear_vllm]
+  stage/pp.stage2.kda.g_b_proj: [torch_linear_vllm]
+  stage/pp.stage2.kda.short_conv.prefill: [dao_channellast]
+  stage/pp.stage2.kda.short_conv.decode: [vllm_triton]
+  stage/pp.stage2.kda.prefill_glue: [triton]
+  stage/pp.stage2.kda.state_gather: [triton]
+  stage/pp.stage2.kda.chunk_prefill: [flashinfer_cute_persistent]
+  stage/pp.stage2.kda.recurrent_decode: [vllm_triton]
+  stage/pp.stage2.kda.state_scatter: [triton]
+  stage/pp.stage2.kda.gated_norm: [vllm_fla_triton]
+  stage/pp.stage2.kda.o_proj: [torch_linear_vllm]
+  stage/pp.stage3.attn_mhc_post_pre: [deepgemm_mega_nonshifted]
+  stage/pp.stage3.kda.in_proj: [torch_linear_vllm]
+  stage/pp.stage3.kda.f_b_proj: [torch_linear_vllm]
+  stage/pp.stage3.kda.g_b_proj: [torch_linear_vllm]
+  stage/pp.stage3.kda.short_conv.prefill: [dao_channellast]
+  stage/pp.stage3.kda.short_conv.decode: [vllm_triton]
+  stage/pp.stage3.kda.prefill_glue: [triton]
+  stage/pp.stage3.kda.state_gather: [triton]
+  stage/pp.stage3.kda.chunk_prefill: [flashinfer_cute_persistent]
+  stage/pp.stage3.kda.recurrent_decode: [vllm_triton]
+  stage/pp.stage3.kda.state_scatter: [triton]
+  stage/pp.stage3.kda.gated_norm: [vllm_fla_triton]
+  stage/pp.stage3.kda.o_proj: [torch_linear_vllm]
+  stage/pp.stage3.ffn_mhc_post_pre: [deepgemm_mega_nonshifted]
+  stage/pp.stage3.moe.router.gate: [torch_cublas]
+  stage/pp.stage3.moe.shared_expert.gate_up: [torch_linear_vllm]
+  stage/pp.stage3.moe.shared_expert.act_and_mul: [triton]
+  stage/pp.stage3.moe.shared_expert.down: [torch_linear_vllm]
+  stage/pp.stage3.moe.router.gate_recompute: [torch_cublas]
+  stage/pp.stage3.moe.routed_rank0.input_quant: [vllm_cuda]
+  stage/pp.stage3.moe.routed_rank0.fused_moe: [flashinfer_trtllm_sm100]
+  stage/pp.stage3.moe.combine_glue: [triton]
+  stage/pp.stage3.dsa.fused_qkv_a: [torch_linear_vllm]
+  stage/pp.stage3.dsa.q_kv_a_norm: [vllm_triton]
+  stage/pp.stage3.dsa.q_b_proj: [torch_linear_vllm]
+  stage/pp.stage3.dsa.indexer.wq_b: [torch_linear_vllm]
+  stage/pp.stage3.dsa.indexer.wk_weights: [torch_linear_vllm]
+  stage/pp.stage3.dsa.glue.hidden_fp32_cast: [torch_vllm]
+  stage/pp.stage3.dsa.indexer.head_weights: [torch_cublas]
+  stage/pp.stage3.dsa.indexer.k_norm: [triton]
+  stage/pp.stage3.dsa.indexer.q_fwht_quant: [vllm_triton]
+  stage/pp.stage3.dsa.indexer.weight_scale: [triton]
+  stage/pp.stage3.dsa.indexer.kpool_gate_score: [torch_linear_vllm]
+  stage/pp.stage3.dsa.prefill_glue.row_arange: [triton]
+  stage/pp.stage3.dsa.prefill_glue.pool_mask_compares: [triton]
+  stage/pp.stage3.dsa.prefill_glue.pool_mask_and: [triton]
+  stage/pp.stage3.dsa.prefill_glue.pool_offsets_arange: [triton]
+  stage/pp.stage3.dsa.prefill_glue.pool_first_row: [triton]
+  stage/pp.stage3.dsa.prefill_glue.pool_rows: [triton]
+  stage/pp.stage3.dsa.indexer.prefill_gather: [triton]
+  stage/pp.stage3.dsa.indexer.kpool_prefill_write: [triton]
+  stage/pp.stage3.dsa.indexer.kpool_tail_seed: [triton]
+  stage/pp.stage3.dsa.glue.topk_buffer_fill: [torch_vllm]
+  stage/pp.stage3.dsa.prefill_glue.pool_key_gather: [triton]
+  stage/pp.stage3.dsa.prefill_glue.row_pool_counts: [triton]
+  stage/pp.stage3.dsa.prefill_glue.row_starts: [triton]
+  stage/pp.stage3.dsa.indexer.mqa_logits_prefill: [deepgemm_fp8]
+  stage/pp.stage3.dsa.indexer.topk_prefill: [deep_select, vllm_cuda]
+  stage/pp.stage3.dsa.prefill_glue.pool_ids_to_int64: [torch_vllm]
+  stage/pp.stage3.dsa.prefill_glue.positions_to_int32: [torch_vllm]
+  stage/pp.stage3.dsa.prefill_glue.seq_lens_plus_one: [torch_vllm]
+  stage/pp.stage3.dsa.indexer.prefill_expand_pools: [triton]
+  stage/pp.stage3.dsa.prefill_glue.topk_buffer_copy: [torch_vllm]
+  stage/pp.stage3.dsa.prefill_glue.short_positions_to_int32: [torch_vllm]
+  stage/pp.stage3.dsa.prefill_glue.short_causal_fill: [torch_vllm]
+  stage/pp.stage3.dsa.glue.positions_to_int32: [torch_vllm]
+  stage/pp.stage3.dsa.indexer.kpool_decode_update: [vllm_fork_triton]
+  stage/pp.stage3.dsa.indexer.mqa_logits_decode: [deepgemm_fp8]
+  stage/pp.stage3.dsa.indexer.topk_decode: [vllm_cuda]
+  stage/pp.stage3.dsa.glue.pool_ids_to_int64: [torch_vllm]
+  stage/pp.stage3.dsa.glue.seq_lens_plus_one: [torch_vllm]
+  stage/pp.stage3.dsa.indexer.expand_pools: [triton]
+  stage/pp.stage3.dsa.glue.topk_buffer_copy: [torch_vllm]
+  stage/pp.stage3.dsa.glue.short_decode_causal_fill: [torch_vllm]
+  stage/pp.stage3.dsa.sparse_mla.mla_cache_append: [vllm_cuda]
+  stage/pp.stage3.dsa.q_absorb: [torch_mla_q_absorb_no_rope]
+  stage/pp.stage3.dsa.q_concat: [triton]
+  stage/pp.stage3.dsa.q_fp8_quant: [vllm_cuda]
+  stage/pp.stage3.dsa.sparse_mla.index_remap: [vllm_triton]
+  stage/pp.stage3.dsa.sparse_mla.prefill: [flashinfer_trtllm_fp8]
+  stage/pp.stage3.dsa.sparse_mla.decode: [flashinfer_trtllm_fp8]
+  stage/pp.stage3.dsa.output_copy: [triton]
+  stage/pp.stage3.dsa.v_up: [torch_mla_v_up_unpadded]
+  stage/pp.stage3.dsa.o_proj: [torch_linear_vllm]
+  stage/pp.stage3.final_mhc_post.fused_reference: [vllm_tilelang]
+  stage/pp.stage3.final_mhc_post.pre_reference: [vllm_tilelang]
+  stage/pp.stage3.hc_contract_mean: [triton]
+  stage/pp.stage3.final_norm: [vllm_cuda]
+  stage/pp.stage3.lm_head: [torch_linear_vllm]
+  stage/pp_activation_transfer: [nccl]

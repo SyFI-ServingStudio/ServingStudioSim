@@ -10,21 +10,19 @@ use super::model::{DeepseekV41Model, Deployment};
 use crate::arch_selector::config::ModelSpec;
 use crate::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
 use crate::unison::model::deepseek_v41::engram_fetch::EngramFetch;
-use crate::arch::deepseek_v41_vllm as tp_arch;
 use crate::unison::model::deepseek_v41::config::{DeepseekV41ModelCfg, DeepseekV41VllmParallel};
-use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe as dp_arch;
 use crate::unison::model::deepseek_v41::data_parallel::{DeepInferEngine, DeepseekV41VllmDpParallel};
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::PerfApiBridge;
 use crate::unison::batch::{BatchStep, RowCountSource};
-use crate::unison::model::arch_comparison::{accepted_or_why, exact_totals, iterwise_answers, slot_keys, tree_from, Evaluated};
+use crate::unison::model::arch_comparison::{accepted_or_why, exact_totals, iterwise_answers, missing_profile_rows, slot_keys, tree_from, Evaluated};
 use crate::unison::model::deepseek_v41::config as deepseek_v41_config;
 
 pub(super) const GPU: &str = "NVIDIA B200";
 
 pub(super) fn model_cfg() -> DeepseekV41ModelCfg {
     let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/deepseek_v41_flash.json");
-    let spec = ModelSpec { model_config: config.to_str().unwrap().into(), num_layers: None, sim_num_layers: None, fp8: true, unison: false };
+    let spec = ModelSpec { model_config: config.to_str().unwrap().into(), num_layers: None, sim_num_layers: None, fp8: true };
     DeepseekV41ModelCfg::from_json(&config, &spec).unwrap()
 }
 
@@ -110,27 +108,7 @@ fn data_parallel_cases() -> Vec<Case> {
     ]
 }
 
-fn build_original(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> Box<dyn IterwiseUnifiedModel> {
-    let model = model_cfg();
-    match &case.parallel {
-        Parallel::Tensor(parallel) => {
-            let configs = tp_arch::build_configs(&model, parallel, demand).unwrap();
-            Box::new(tp_arch::build("v41".into(), tp_arch::resolve_configs(&configs), bridge).unwrap())
-        }
-        Parallel::Data(parallel, fetch) => {
-            let mut configs = dp_arch::build_configs(&model, parallel, demand).unwrap();
-            if !fetch.fetches() {
-                configs.engram_prefetch = None;
-            }
-            if *fetch == EngramFetch::None {
-                std::iter::once(&mut configs.layer0).chain(configs.bodies.iter_mut()).filter_map(|layer| layer.engram.as_mut()).for_each(|engram| engram.consumer = false);
-            }
-            Box::new(dp_arch::build("v41".into(), dp_arch::resolve_configs(&configs), bridge).unwrap())
-        }
-    }
-}
-
-fn build_unison(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> DeepseekV41Model {
+fn build_model(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> DeepseekV41Model {
     let model = model_cfg();
     let deployment = match &case.parallel {
         Parallel::Tensor(parallel) => Deployment::tensor_parallel(&model, parallel, demand),
@@ -239,17 +217,15 @@ pub(super) fn evaluate(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInpu
 
 /// Every slot's (kind, config) is in the golden; accepted and rejected inputs, KV layout and rank counts are the same.
 #[test]
-fn structure_matches_original_arch() {
+fn structure_matches_golden() {
     let mut golden = open_golden("structure_matches_original_arch");
     let bridge = PerfApiBridge::structure_only();
     let demand = uniform_demand();
     for case in tensor_parallel_cases().into_iter().chain(data_parallel_cases()) {
-        let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
-        golden.original_kernels(case.name, &tree_from(before.cost_log_manifest()));
-        golden.check_no_other_kernels(case.name, after.compiled.tree());
-        golden.original_answer(case.name, iterwise_answers(before.as_ref()));
-        golden.check_answer(case.name, iterwise_answers(&after));
-        let ranks = before.num_attn_dp_groups() as usize;
+        let model = build_model(&case, &demand, &bridge);
+        golden.check_no_other_kernels(case.name, model.compiled.tree());
+        golden.check_answer(case.name, iterwise_answers(&model));
+        let ranks = model.num_attn_dp_groups() as usize;
         let mut missing_group = input(vec![group(&[(0, 10)], &[]); ranks], None);
         missing_group.groups.pop();
         let mut wrong_rows = input(vec![group(&[(0, 10)], &[]); ranks], None);
@@ -263,8 +239,7 @@ fn structure_matches_original_arch() {
         ];
         let inputs: Vec<_> = batches(&case).into_iter().map(|(_, batch)| batch).chain(rejected).collect();
         let context = format!("{} check_input", case.name);
-        golden.original_answer(&context, accepted_or_why(&inputs, |input| before.check_input(input)));
-        golden.check_answer(&context, accepted_or_why(&inputs, |input| after.check_input(input)));
+        golden.check_answer(&context, accepted_or_why(&inputs, |input| model.check_input(input)));
     }
     golden.finish();
 }
@@ -273,7 +248,7 @@ fn structure_matches_original_arch() {
 
 fn rules(parallel: Parallel) -> BatchRules {
     let case = Case { name: "rules", parallel, capture: "" };
-    build_unison(&case, &uniform_demand(), &PerfApiBridge::structure_only()).deployment.batch_rules()
+    build_model(&case, &uniform_demand(), &PerfApiBridge::structure_only()).deployment.batch_rules()
 }
 
 /// Past the cut each request keeps its last 128 rows: rows and contexts of two prefills and the decodes, and the head's scatter.
@@ -340,22 +315,21 @@ fn metrics_match(name: &str, cases: Vec<Case>) {
     let bridge = PerfApiBridge::new().unwrap();
     for case in cases {
         let demand = corpus_demand(case.capture, 1);
-        let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
+        let model = build_model(&case, &demand, &bridge);
         let mut active = BTreeSet::new();
         for (name, batch) in batches(&case) {
             let context = format!("{} {name}", case.name);
-            let (expected, actual) = (evaluate(before.as_ref(), &batch), evaluate(&after, &batch));
-            golden.original(&context, &expected);
+            let actual = evaluate(&model, &batch);
             golden.check(&context, &actual);
             let priced = ["decode_64", "decode_65_above_graph", "prefill_2048", "mixed", "mixed_large"].contains(&name.as_str()).then_some(&bridge);
-            check_launches(&context, &after.compiled, &after.rules().iteration_batch(&batch).unwrap(), &actual, priced);
+            check_launches(&context, &model.compiled, &model.rules().iteration_batch(&batch).unwrap(), &actual, priced);
             let exact = exact_totals(&actual.tree.root, &actual.slots)[0];
-            let scheduled = after.compiled.schedule_from_slots(&actual.slots).total_ms;
+            let scheduled = model.compiled.schedule_from_slots(&actual.slots).total_ms;
             assert!((scheduled - exact).abs() <= 1e-12 * exact, "{context}: 按 stream 排 {scheduled} vs cost tree {exact}");
             active.extend(active_keys(&actual));
         }
-        let never: Vec<_> = slot_keys(after.compiled.tree()).into_iter().filter(|key| !active.contains(key)).collect::<BTreeSet<_>>().into_iter().collect();
-        println!("{}: slots {} → {}；批次没走到的 (kind, config) {}：{never:#?}", case.name, before.cost_log_manifest().slots.len(), after.compiled.n_slots(), never.len());
+        let never: Vec<_> = slot_keys(model.compiled.tree()).into_iter().filter(|key| !active.contains(key)).collect::<BTreeSet<_>>().into_iter().collect();
+        println!("{}: slots {}；批次没走到的 (kind, config) {}：{never:#?}", case.name, model.compiled.n_slots(), never.len());
         assert!(never.is_empty(), "{}: 批次没有覆盖 {never:#?}", case.name);
     }
     golden.finish();
@@ -379,13 +353,7 @@ fn v41_data_parallel_metrics_match() {
 fn v41_missing_profile_rows() {
     for case in tensor_parallel_cases().into_iter().chain(data_parallel_cases()) {
         let demand = corpus_demand(case.capture, 1);
-        let missing = |build: &dyn Fn(&PerfApiBridge)| {
-            let bridge = PerfApiBridge::new().unwrap();
-            bridge.enable_dry_run();
-            build(&bridge);
-            bridge.take_dry_run_report().iter().filter(|entry| entry.missing > 0).map(|entry| format!("{} {}/{}", entry.kind, entry.missing, entry.total)).collect::<BTreeSet<_>>()
-        };
-        println!("{}: 缺行 原 {:?}  DSL {:?}", case.name, missing(&|bridge| drop(build_original(&case, &demand, bridge))), missing(&|bridge| drop(build_unison(&case, &demand, bridge))));
+        println!("{}: 缺行 {:?}", case.name, missing_profile_rows(|bridge| drop(build_model(&case, &demand, bridge))));
     }
 }
 
@@ -406,14 +374,13 @@ fn v41_eval_time() {
     let bridge = PerfApiBridge::new().unwrap();
     for case in [tensor_parallel_cases()[0].clone(), data_parallel_cases()[0].clone(), data_parallel_cases()[2].clone()] {
         let demand = corpus_demand(case.capture, 1);
-        let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
+        let model = build_model(&case, &demand, &bridge);
         for (name, batch) in batches(&case).into_iter().filter(|(name, _)| ["decode_33_long", "prefill_2048", "mixed_large"].contains(&name.as_str())) {
             let (mut slots, mut scratch) = (Vec::new(), Vec::new());
-            let before_us = median_us(|| { std::hint::black_box(before.eval_iter(&batch, &mut slots, &mut scratch)); });
-            let after_us = median_us(|| { std::hint::black_box(after.eval_iter(&batch, &mut slots, &mut scratch)); });
-            let batch_us = median_us(|| drop(std::hint::black_box(after.rules().iteration_batch(&batch).unwrap())));
-            println!("{} {name}: slots {} → {}  median {before_us:.2} → {after_us:.2} us（其中构造批次 {batch_us:.2}）",
-                case.name, before.cost_log_manifest().slots.len(), after.compiled.n_slots());
+            let eval_us = median_us(|| { std::hint::black_box(model.eval_iter(&batch, &mut slots, &mut scratch)); });
+            let batch_us = median_us(|| drop(std::hint::black_box(model.rules().iteration_batch(&batch).unwrap())));
+            println!("{} {name}: slots {}  median {eval_us:.2} us（其中构造批次 {batch_us:.2}）",
+                case.name, model.compiled.n_slots());
         }
     }
 }

@@ -20,7 +20,7 @@ pub(super) const GPU: &str = "NVIDIA B200";
 
 pub(super) fn model_cfg() -> DeepseekV41ModelCfg {
     let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/deepseek_v41_flash.json");
-    let spec = ModelSpec { model_config: config.to_str().unwrap().into(), num_layers: None, sim_num_layers: None, fp8: true, unison: false };
+    let spec = ModelSpec { model_config: config.to_str().unwrap().into(), num_layers: None, sim_num_layers: None, fp8: true };
     DeepseekV41ModelCfg::from_json(&config, &spec).unwrap()
 }
 

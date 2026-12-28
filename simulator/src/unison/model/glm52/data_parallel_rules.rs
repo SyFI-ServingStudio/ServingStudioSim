@@ -3,7 +3,6 @@
 use crate::contract::UnifiedArchInput;
 use crate::unison::model::expert_exchange::ExpertExchange;
 use crate::unison::model::glm52::vllm_rules::{normalize_group, NormalizedGroup};
-use crate::unison::op::hisparse::HisparseRankStep;
 
 /// One engine's scheduler budget (vLLM's default `max_num_batched_tokens`).
 /// It bounds the collective grids at `ep_size` times this many gathered
@@ -107,10 +106,6 @@ pub(crate) struct DpBatch {
     /// Every token the routed experts see on each rank; zero only when no
     /// rank has work.
     pub(crate) gathered_tokens: u32,
-    /// Each rank's HiSparse miss copy; empty without HiSparse.
-    pub(crate) hisparse: Vec<HisparseRankStep>,
-    /// Each rank's sharded indexer query rows (empty without sharding).
-    pub(crate) shard_rows: Vec<u32>,
 }
 
 /// vLLM's DP step agreement (`vllm/v1/worker/dp_utils.py`
@@ -182,8 +177,6 @@ pub(crate) fn normalize_input(
         rows,
         collective_tokens,
         gathered_tokens,
-        hisparse: Vec::new(),
-        shard_rows: Vec::new(),
     })
 }
 

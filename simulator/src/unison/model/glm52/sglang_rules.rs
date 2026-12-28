@@ -36,7 +36,6 @@ pub(crate) struct NormalizedGroup {
 #[derive(Clone, Debug)]
 pub(crate) struct NormalizedBatch {
     pub(crate) group: NormalizedGroup,
-    pub(crate) total_tokens: u32,
 }
 
 impl NormalizedBatch {
@@ -67,7 +66,6 @@ impl NormalizedBatch {
             },
         };
         Self {
-            total_tokens: group.batch_tokens,
             group,
         }
     }
@@ -139,7 +137,6 @@ pub(crate) fn normalize_input(
         u32::try_from(source.prefill_chunk_pairs.len() + source.decode_kv_lens.len())
             .map_err(|_| "request count exceeds u32".to_string())?;
     Ok(NormalizedBatch {
-        total_tokens: batch_tokens,
         group: NormalizedGroup {
             batch_tokens,
             decode_tokens,
@@ -220,7 +217,7 @@ mod tests {
             back_pass: None,
         };
         let normalized = normalize_input(&input, 8_192).unwrap();
-        assert_eq!(normalized.total_tokens, 7);
+        assert_eq!(normalized.group.batch_tokens, 7);
         assert_eq!(
             normalized.group.attention_input.prefill_query_cache_pairs,
             vec![(2, 5), (3, 3)]
@@ -233,7 +230,7 @@ mod tests {
         assert_eq!(normalized.group.request_count, 4);
 
         let mtp = normalized.decode_only();
-        assert_eq!(mtp.total_tokens, 2);
+        assert_eq!(mtp.group.batch_tokens, 2);
         assert!(mtp
             .group
             .attention_input

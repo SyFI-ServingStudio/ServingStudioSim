@@ -271,10 +271,6 @@ impl ErgoStageLayerCounts {
     pub fn moe_layers(&self) -> u32 {
         self.swa_moe + self.global_moe
     }
-
-    pub fn total_layers(&self) -> u32 {
-        self.dense_swa + self.dense_global + self.swa_moe + self.global_moe
-    }
 }
 
 /// Pool 0 KV cache layout for one Ergo PP stage (`TP=1`, 32-token blocks,

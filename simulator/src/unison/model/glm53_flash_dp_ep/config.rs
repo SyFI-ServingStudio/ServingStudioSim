@@ -32,10 +32,6 @@ pub struct Glm53FlashDpAttnEpParallel {
     /// KDA `f_b` / `g_b` as one batched GEMM (worklet
     /// `Glm53KdaAttnLocalWorkletConfig::merge_gate_b`).
     pub kda_gate_b_merged: bool,
-    /// What-if: every fused mHC post/pre boundary (all but layer 0's pre and
-    /// the terminal post) costs vLLM's row less this many us (the leaf keeps
-    /// its per-row part and is flagged extrapolated). `None` is vLLM's rows.
-    pub mhc_fused_saving_us: Option<f64>,
     /// Compute the router gate once per MoE layer (the fork since #55736)
     /// instead of twice (the 2026-09 alignment capture's line).
     pub router_gate_once: bool,
@@ -90,7 +86,6 @@ impl Glm53FlashDpAttnEpParallel {
             kda_tp_gpus: 1,
             rank_token_budget: RANK_TOKEN_BUDGET,
             kda_gate_b_merged: false,
-            mhc_fused_saving_us: None,
             router_gate_once: false,
             moe_input_copy: true,
             moe_combine_add_in_mhc_post: false,

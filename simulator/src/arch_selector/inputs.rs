@@ -1,5 +1,5 @@
 //! What an arch selector resolves to: `<family>_inputs` gives the model config, the parallel layout, the expert demand and the
-//! weights a builder takes. The DSL programs and the hand-written builders start from the same function.
+//! weights a builder takes.
 
 use std::path::Path;
 
@@ -7,7 +7,7 @@ use crate::unison::model::deepseek_v41::engram_fetch::EngramFetch;
 use anyhow::{bail, ensure, Context, Result};
 
 use crate::arch_selector::config::{
-    AttnArchSel, DsaGluePricing, FfnArchSel, IterArchSel, ModelSpec, RoutingKind,
+    AttnArchSel, FfnArchSel, IterArchSel, ModelSpec, RoutingKind,
 };
 use crate::arch_selector::config::{DsaHiddenGemmMode, DsaQLoraGemmMode, KdaStateDtype};
 use crate::arch_selector::routing::{resolve_routing, resolve_routing_source, ExpertDemandSource};
@@ -120,9 +120,7 @@ fn ensure_glm52_model_spec(model_spec: &ModelSpec) -> Result<()> {
     Ok(())
 }
 
-/// What an arch selector expands to before any kernel is priced: the
-/// hand-written arch and its Unison program (`unison::deployment`) are built
-/// from the same one.
+/// What an arch selector expands to before any kernel is priced.
 pub(crate) struct ArchInputs<Model, Parallel, Demand = ()> {
     /// The model config, with the drafter's beside it for a drafting arch.
     pub model: Model,
@@ -898,20 +896,10 @@ pub(crate) fn glm52_all_to_all_inputs(
     })
 }
 
-/// The routed demand of a `glm52_vllm_nvfp4_dsa_moe` deployment.
-pub(crate) struct Glm52Nvfp4Demand {
-    pub body: ExpertDemand,
-    pub mtp_mode: Glm52MtpMode,
-    /// Only when the layer exists: a marginal has no layer axis left to slice,
-    /// so resolving one for an `mtp_mode: off` build could only fail on
-    /// evidence that build never reads.
-    pub mtp: Option<ExpertDemand>,
-}
-
 pub(crate) fn glm52_nvfp4_inputs(
     sel: &IterArchSel,
     gpu: &str,
-) -> Result<ArchInputs<Glm52ModelCfg, Glm52VllmNvfp4DsaMoeParallel, Glm52Nvfp4Demand>> {
+) -> Result<ArchInputs<Glm52ModelCfg, Glm52VllmNvfp4DsaMoeParallel, ExpertDemand>> {
     let IterArchSel::Glm52VllmNvfp4DsaMoe {
         model: model_spec,
         ep_size,
@@ -926,6 +914,11 @@ pub(crate) fn glm52_nvfp4_inputs(
     else {
         bail!("{sel:?} is not glm52_vllm_nvfp4_dsa_moe");
     };
+    ensure!(
+        *mtp_mode == Glm52MtpMode::Off,
+        "glm52_vllm_nvfp4_dsa_moe runs no MTP layer: mtp_mode must be off \
+         (glm52_vllm_nvfp4_dsa_moe_speculative runs one)"
+    );
     let model = glm52_nvfp4_model_cfg(model_spec)?;
     let source = ExpertDemandSource {
         kind: *routing,
@@ -939,14 +932,7 @@ pub(crate) fn glm52_nvfp4_inputs(
     };
     // Ordinary decode submits one row per request, so a verify block is one
     // token wide and a contiguous draw is a single draw.
-    let body = num_sparse_layers(&model) as usize;
-    let demand = Glm52Nvfp4Demand {
-        body: source.demand(0..body, 1)?,
-        mtp_mode: *mtp_mode,
-        mtp: (*mtp_mode != Glm52MtpMode::Off)
-            .then(|| source.demand(body..body + 1, 1))
-            .transpose()?,
-    };
+    let demand = source.demand(0..num_sparse_layers(&model) as usize, 1)?;
     let parallel = Glm52VllmNvfp4DsaMoeParallel {
         ep_size: *ep_size,
         nvl_num_gpu: *nvl_num_gpu,
@@ -1714,7 +1700,6 @@ pub(crate) struct Glm53FlashDflash2Parallel {
     pub draft_tokens: u32,
     pub kda_state_dtype: DType,
     pub kda_spec_verify: KdaSpecVerify,
-    pub dsa_glue: DsaGluePricing,
     pub dsa_front: Glm53DsaFront,
     pub draft_chain: Dflash2DraftChain,
     pub kernels: Glm53FlashDflash2Kernels,
@@ -1763,8 +1748,6 @@ pub(crate) fn glm53_flash_dflash2_knobs(
         kda_state_dtype,
         kda_spec_verify,
         expert_exchange,
-        mhc_fused_saving_us,
-        dsa_glue,
         dsa_hidden_gemm,
         dsa_hidden_gemm_backend,
         dsa_q_lora_gemm,
@@ -1794,16 +1777,6 @@ pub(crate) fn glm53_flash_dflash2_knobs(
     let checkpoint = &GLM53_FLASH_DFLASH2;
     ensure_dflash2_depth(checkpoint, *draft_tokens)?;
     let verify_width = draft_tokens + 1;
-    if let Some(us) = mhc_fused_saving_us {
-        anyhow::ensure!(*us >= 0.0, "mhc_fused_saving_us must be >= 0, got {us}");
-        anyhow::ensure!(
-            !(*moe_combine_add_in_mhc_post && *us > 0.0),
-            "moe_combine_add_in_mhc_post with a {us} us per-boundary saving: that saving was \
-             measured as the one-launch kernel (with the shared add) against vLLM's add + \
-             TileLang, so its after-MoE share already removes this add; use the saving only \
-             where it is 0"
-        );
-    }
     let backend = |param: &str, backend: &Option<String>| match backend.as_deref() {
         Some("") => bail!("{param}: empty backend name"),
         other => Ok(other.map(intern_backend)),
@@ -1864,7 +1837,6 @@ pub(crate) fn glm53_flash_dflash2_knobs(
     parallel.kda_tp_gpus = *kda_tp_gpus;
     parallel.rank_token_budget = *rank_token_budget;
     parallel.kda_gate_b_merged = *kda_gate_b_merged;
-    parallel.mhc_fused_saving_us = *mhc_fused_saving_us;
     parallel.router_gate_once = *router_gate_once;
     parallel.moe_input_copy = *moe_input_copy;
     parallel.moe_combine_add_in_mhc_post = *moe_combine_add_in_mhc_post;
@@ -1887,7 +1859,6 @@ pub(crate) fn glm53_flash_dflash2_knobs(
             draft_tokens: *draft_tokens,
             kda_state_dtype: kda_state_dtype.dtype(),
             kda_spec_verify: *kda_spec_verify,
-            dsa_glue: *dsa_glue,
             dsa_front: front,
             draft_chain: chain,
             kernels,
@@ -2251,7 +2222,7 @@ mod tests {
     fn glm53_flash_tags_reject_the_other_checkpoint() {
         let build = |arch: &str, config: &str, fp8: bool| {
             let raw = format!(
-                r#"{{"type":"{arch}","model_config":"{}","fp8":{fp8},"unison":true}}"#,
+                r#"{{"type":"{arch}","model_config":"{}","fp8":{fp8}}}"#,
                 Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join(format!("model/config/{config}.json"))
                     .display()
@@ -2280,7 +2251,6 @@ mod tests {
             num_layers: None,
             sim_num_layers: None,
             fp8: false,
-            unison: false,
         }
     }
 
@@ -2939,8 +2909,6 @@ pub fn target_selector(sel: &IterArchSel) -> Result<IterArchSel> {
         kda_state_dtype: KdaStateDtype::Bf16,
         kda_spec_verify: KdaSpecVerify::Recoverssm,
         expert_exchange: *expert_exchange,
-        mhc_fused_saving_us: None,
-        dsa_glue: DsaGluePricing::ForkLaunchList,
         dsa_hidden_gemm: DsaHiddenGemmMode::Fp32SplitStateWriter,
         dsa_hidden_gemm_backend: Some("triton".into()),
         dsa_q_lora_gemm: DsaQLoraGemmMode::ConcatHadamardEpilogue,
