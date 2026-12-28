@@ -443,3 +443,42 @@ impl SingleKernelOp for InvRopeFp8Quant {
         InvRopeFp8QuantKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use language::batch::DecodeRequest;
+
+    /// `launches` finds out without listing the rows whether there are any.
+    #[test]
+    fn the_compressor_launches_exactly_when_it_has_rows() {
+        let config = KvCompressStoreKernelConfig {
+            backends: Vec::new(),
+            gpu_name: "NVIDIA B200".into(),
+            compress_ratio: 4,
+            num_kv_heads: 1,
+            head_dim: Dim::lit(512),
+            rope_head_dim: Dim::lit(64),
+            logical_block_size: 16,
+            state_dtype: DType::Fp32,
+            norm_dtype: DType::Bf16,
+            kv_dtype: DType::Fp8E4m3,
+            cache_dtype: "fp8_ds_mla".into(),
+            cache_layout: CACHE_LAYOUT.into(),
+            scale_format: "ue8m0".into(),
+        };
+        let store = KvCompressStore { config };
+        let decode = DecodeRequest { kv_len: 100, query_len: 0, committed_rows: 0 };
+        for (decode_requests, prefill_chunk_pairs, expected) in [
+            (vec![], vec![], false),
+            (vec![DecodeRequest::single(100)], vec![], true),
+            (vec![], vec![(0, 64)], true),
+            (vec![], vec![(32, 0)], false),
+            (vec![decode], vec![(32, 0), (0, 1)], true),
+            (vec![decode], vec![], false),
+        ] {
+            let batch = IterationBatch { decode_requests, prefill_chunk_pairs, ..IterationBatch::default() };
+            assert_eq!((store.launches(&batch), !store.input(&batch).row_positions.is_empty()), (expected, expected), "{batch:?}");
+        }
+    }
+}

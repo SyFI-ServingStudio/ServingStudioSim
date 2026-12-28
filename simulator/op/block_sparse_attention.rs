@@ -12,12 +12,11 @@ use crate::compound::deepseek_v41_deepinfer_indexer::{chunk_plan, chunk_rows};
 use crate::compound::deepseek_v41_indexer::byte_rate_placeholder_shape;
 use kernel::bridge::DType;
 use kernel::kernels::{
-    CompressStatePrefillKernel, CompressStatePrefillKernelConfig, CompressStatePrefillKernelInput, CompressStatePrefillSpec, DeepSelectTopkKernelConfig, DeepSelectTopkKernelInput, DeepSelectTopkSpec, ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
+    CompressStatePrefillKernelConfig, CompressStatePrefillKernelInput, CompressStatePrefillSpec, DeepSelectTopkKernelConfig, DeepSelectTopkKernelInput, DeepSelectTopkSpec, ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
     ElementwiseSpec, FusedBlockIndexerDecodeKernel, FusedBlockIndexerDecodeKernelConfig, FusedBlockIndexerDecodeKernelInput,
     FusedBlockIndexerDecodeSpec, FusedBlockIndexerPrefillKernel, FusedBlockIndexerPrefillKernelConfig, FusedBlockIndexerPrefillKernelInput,
-    FusedBlockIndexerPrefillSpec, FusedNormRopeCastKernel, FusedNormRopeCastKernelConfig, FusedNormRopeCastKernelInput, FusedNormRopeCastSpec,
-    QkNormRopeFp8KvWriteKernel, QkNormRopeFp8KvWriteKernelConfig, QkNormRopeFp8KvWriteKernelInput, QkNormRopeFp8KvWritePooledIndexKernel,
-    QkNormRopeFp8KvWritePooledIndexKernelConfig, QkNormRopeFp8KvWritePooledIndexKernelInput, QkNormRopeFp8KvWritePooledIndexSpec,
+    FusedBlockIndexerPrefillSpec, FusedNormRopeCastKernelConfig, FusedNormRopeCastKernelInput, FusedNormRopeCastSpec,
+    QkNormRopeFp8KvWriteKernelConfig, QkNormRopeFp8KvWriteKernelInput, QkNormRopeFp8KvWritePooledIndexKernelConfig, QkNormRopeFp8KvWritePooledIndexKernelInput, QkNormRopeFp8KvWritePooledIndexSpec,
     QkNormRopeFp8KvWriteSpec, SparseSharedKvMqaAttentionKernel, SparseSharedKvMqaAttentionKernelConfig, SparseSharedKvMqaAttentionKernelInput,
     SparseSharedKvMqaAttentionSpec,
 };
@@ -74,7 +73,7 @@ fn final_context(kv_len: u32, rows_per_request: u32) -> u32 {
 /// is written to the paged cache as FP8. Returns the FP8 query, as wide as query.
 pub fn shared_kv_norm_rope_write(name: &str, query: Tensor, shared_kv: Tensor, geometry: &SharedKvGeometry) -> Tensor {
     let query_info = dsl::tensor_info(query);
-    let description = QkNormRopeKvWriteOpDescription {
+    let description = QkNormRopeKvWrite {
         config: QkNormRopeFp8KvWriteKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -94,20 +93,24 @@ pub fn shared_kv_norm_rope_write(name: &str, query: Tensor, shared_kv: Tensor, g
 }
 
 /// Used for both separate and shared KV (told apart by the config's shared_kv).
-struct QkNormRopeKvWriteOpDescription {
+#[derive(Clone, Debug)]
+struct QkNormRopeKvWrite {
     config: QkNormRopeFp8KvWriteKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for QkNormRopeKvWriteOpDescription {
-    fn fold_key(&self) -> String {
-        format!("qk_norm_rope_fp8_kv_write {:?} row_count_source={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for QkNormRopeKvWrite {
+    type Spec = QkNormRopeFp8KvWriteSpec;
+
+    fn config(&self) -> &QkNormRopeFp8KvWriteKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<QkNormRopeFp8KvWriteSpec>(call_name, config.compute_dtype())?;
-        let kernel = QkNormRopeFp8KvWriteKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltQkNormRopeKvWriteOp { name, kernel, row_count_source: self.row_count_source }))
+    fn input(&self, batch: &IterationBatch) -> QkNormRopeFp8KvWriteKernelInput {
+        let num_tokens = batch.resolve_row_count(self.row_count_source);
+        QkNormRopeFp8KvWriteKernelInput { num_tokens }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        batch.resolve_row_count(self.row_count_source) > 0
     }
 }
 
@@ -115,7 +118,7 @@ impl OpDescription for QkNormRopeKvWriteOpDescription {
 /// value into the paged cache. qkv has parts "query", "key" and "value"; returns the FP8 query [rows, query_heads·head_dim].
 pub fn qk_norm_rope_fp8_kv_write(name: &str, qkv: Tensor, query_norm_weight: Tensor, key_norm_weight: Tensor, heads: &AttentionHeads, page_tokens: u32) -> Tensor {
     let qkv_info = dsl::tensor_info(qkv);
-    let description = QkNormRopeKvWriteOpDescription {
+    let description = QkNormRopeKvWrite {
         config: QkNormRopeFp8KvWriteKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -134,26 +137,10 @@ pub fn qk_norm_rope_fp8_kv_write(name: &str, qkv: Tensor, query_norm_weight: Ten
     dsl::record_op(name, Box::new(description), vec![qkv, query_norm_weight, key_norm_weight], vec![output], vec![])[0]
 }
 
-struct BuiltQkNormRopeKvWriteOp {
-    name: String,
-    kernel: QkNormRopeFp8KvWriteKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltQkNormRopeKvWriteOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let num_tokens = batch.resolve_row_count(self.row_count_source);
-        eval_atomic_op(&self.kernel, QkNormRopeFp8KvWriteKernelInput { num_tokens }, active && num_tokens > 0, evaluator);
-    }
-}
-
 /// Like [`shared_kv_norm_rope_write`], and the same launch also pools and quantizes index_key and writes it to the index cache.
 pub fn shared_kv_norm_rope_write_with_index(name: &str, query: Tensor, shared_kv: Tensor, index_key: Tensor, geometry: &SharedKvGeometry, indexer: &BlockIndexer) -> Tensor {
     let query_info = dsl::tensor_info(query);
-    let description = SharedKvIndexWriteOpDescription {
+    let description = SharedKvIndexWrite {
         config: QkNormRopeFp8KvWritePooledIndexKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -176,39 +163,27 @@ pub fn shared_kv_norm_rope_write_with_index(name: &str, query: Tensor, shared_kv
     dsl::record_op(name, Box::new(description), vec![query, shared_kv, index_key], vec![output], vec![])[0]
 }
 
-struct SharedKvIndexWriteOpDescription {
+#[derive(Clone, Debug)]
+struct SharedKvIndexWrite {
     config: QkNormRopeFp8KvWritePooledIndexKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for SharedKvIndexWriteOpDescription {
-    fn fold_key(&self) -> String {
-        format!("qk_norm_rope_fp8_kv_write_pooled_index {:?} row_count_source={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<QkNormRopeFp8KvWritePooledIndexSpec>(call_name, config.compute_dtype())?;
-        let kernel = QkNormRopeFp8KvWritePooledIndexKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltSharedKvIndexWriteOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for SharedKvIndexWrite {
+    type Spec = QkNormRopeFp8KvWritePooledIndexSpec;
 
-struct BuiltSharedKvIndexWriteOp {
-    name: String,
-    kernel: QkNormRopeFp8KvWritePooledIndexKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltSharedKvIndexWriteOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &QkNormRopeFp8KvWritePooledIndexKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> QkNormRopeFp8KvWritePooledIndexKernelInput {
         let num_tokens = batch.resolve_row_count(self.row_count_source);
         // Rows padded for the graph belong to no request; every request has at least one row.
         let requests = batch.decode_request_count() + batch.prefill_chunk_pairs.len() as u32;
         let input = QkNormRopeFp8KvWritePooledIndexKernelInput { num_tokens, num_requests: requests.clamp(1, num_tokens.max(1)) };
-        eval_atomic_op(&self.kernel, input, active && num_tokens > 0, evaluator);
+        input
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        batch.resolve_row_count(self.row_count_source) > 0
     }
 }
 
@@ -216,7 +191,7 @@ impl BuiltOp for BuiltSharedKvIndexWriteOp {
 /// state kept per request (incomplete window plus rows verify may roll back). Writes zero without prefill rows.
 pub fn index_key_compress_prefill(name: &str, index_key: Tensor, state_tokens: u32, max_rows: u32, indexer: &BlockIndexer) {
     const WIDEST_PROFILED_POOL: u32 = 2;
-    let description = IndexKeyCompressPrefillOpDescription {
+    let description = IndexKeyCompressPrefill {
         config: CompressStatePrefillKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -229,34 +204,23 @@ pub fn index_key_compress_prefill(name: &str, index_key: Tensor, state_tokens: u
     dsl::record_op(name, Box::new(description), vec![index_key], vec![], vec![]);
 }
 
-struct IndexKeyCompressPrefillOpDescription {
+#[derive(Clone, Debug)]
+struct IndexKeyCompressPrefill {
     config: CompressStatePrefillKernelConfig,
 }
 
-impl OpDescription for IndexKeyCompressPrefillOpDescription {
-    fn fold_key(&self) -> String {
-        format!("compress_state_prefill {:?}", self.config)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<CompressStatePrefillSpec>(call_name, config.compute_dtype())?;
-        let kernel = CompressStatePrefillKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltIndexKeyCompressPrefillOp { name, kernel }))
-    }
-}
+impl SingleKernelOp for IndexKeyCompressPrefill {
+    type Spec = CompressStatePrefillSpec;
 
-struct BuiltIndexKeyCompressPrefillOp {
-    name: String,
-    kernel: CompressStatePrefillKernel,
-}
-
-impl BuiltOp for BuiltIndexKeyCompressPrefillOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &CompressStatePrefillKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> CompressStatePrefillKernelInput {
         let num_tokens = batch.prefill_token_count();
-        eval_atomic_op(&self.kernel, CompressStatePrefillKernelInput { num_tokens }, active && num_tokens > 0, evaluator);
+        CompressStatePrefillKernelInput { num_tokens }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        batch.prefill_token_count() > 0
     }
 }
 
@@ -313,7 +277,10 @@ impl BuiltOp for BuiltIndexKeyCompressDecodeOp {
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let num_tokens = batch.decode_request_count() * self.rows_per_request;
-        eval_atomic_op(&self.kernel, ElementwiseKernelInput { num_tokens }, active && num_tokens > 0, evaluator);
+        eval_atomic_op(&self.kernel, ElementwiseKernelInput { num_tokens }, active && self.launches_slot(batch, 0), evaluator);
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        !batch.decode_requests.is_empty()
     }
 }
 
@@ -321,7 +288,7 @@ impl BuiltOp for BuiltIndexKeyCompressDecodeOp {
 /// Rows rejected by verify are rolled back with their state, so windows completed by all rows count. Writes zero when no window completes.
 pub fn index_key_store(name: &str, index_key: Tensor, rows_per_request: u32, max_rows: u32, indexer: &BlockIndexer) {
     const PROFILED_PAGE_KEYS: u32 = 64;
-    let description = IndexKeyStoreOpDescription {
+    let description = IndexKeyStore {
         config: FusedNormRopeCastKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -341,42 +308,29 @@ pub fn index_key_store(name: &str, index_key: Tensor, rows_per_request: u32, max
     dsl::record_op(name, Box::new(description), vec![index_key], vec![], vec![]);
 }
 
-struct IndexKeyStoreOpDescription {
+#[derive(Clone, Debug)]
+struct IndexKeyStore {
     config: FusedNormRopeCastKernelConfig,
     rows_per_request: u32,
     indexer: BlockIndexer,
 }
 
-impl OpDescription for IndexKeyStoreOpDescription {
-    fn fold_key(&self) -> String {
-        format!("fused_norm_rope_cast {:?} rows_per_request={:?} indexer={:?}", self.config, self.rows_per_request, self.indexer)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<FusedNormRopeCastSpec>(call_name, config.compute_dtype())?;
-        let kernel = FusedNormRopeCastKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltIndexKeyStoreOp { name, kernel, rows_per_request: self.rows_per_request, indexer: self.indexer.clone() }))
-    }
-}
+impl SingleKernelOp for IndexKeyStore {
+    type Spec = FusedNormRopeCastSpec;
 
-struct BuiltIndexKeyStoreOp {
-    name: String,
-    kernel: FusedNormRopeCastKernel,
-    rows_per_request: u32,
-    indexer: BlockIndexer,
-}
-
-impl BuiltOp for BuiltIndexKeyStoreOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &FusedNormRopeCastKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> FusedNormRopeCastKernelInput {
         let prefill: u32 = batch.prefill_chunk_pairs.iter().map(|&(prefix, append)| self.indexer.completed_keys(prefix, append)).sum();
         let decode: u32 = batch.decode_requests.iter()
             .map(|request| self.indexer.completed_keys(final_context(request.kv_len, self.rows_per_request) - self.rows_per_request, self.rows_per_request))
             .sum();
         let num_tokens = prefill + decode;
-        eval_atomic_op(&self.kernel, FusedNormRopeCastKernelInput { num_tokens }, active && num_tokens > 0, evaluator);
+        FusedNormRopeCastKernelInput { num_tokens }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        self.input(batch).num_tokens > 0
     }
 }
 
@@ -442,6 +396,9 @@ impl BuiltOp for BuiltBlockIndexerPrefillOp {
         }
         evaluator.push(total, || launches().next().unwrap_or(FusedBlockIndexerPrefillKernelInput { num_queries: 0, context_len: 0 }).into());
     }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        !batch.prefill_chunk_pairs.is_empty()
+    }
 }
 
 /// Block selection for decode rows: one launch for all decode requests, priced at the mean context of their last rows. max_requests is the
@@ -497,7 +454,10 @@ impl BuiltOp for BuiltBlockIndexerDecodeOp {
         let batch_size = batch.decode_request_count();
         let contexts = batch.decode_requests.iter().map(|request| u64::from(final_context(request.kv_len, self.rows_per_request))).sum::<u64>();
         let context_len = if batch_size == 0 { 0 } else { contexts.div_ceil(u64::from(batch_size)) as u32 };
-        eval_atomic_op(&self.kernel, FusedBlockIndexerDecodeKernelInput { batch_size, context_len }, active && batch_size > 0, evaluator);
+        eval_atomic_op(&self.kernel, FusedBlockIndexerDecodeKernelInput { batch_size, context_len }, active && self.launches_slot(batch, 0), evaluator);
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        !batch.decode_requests.is_empty()
     }
 }
 
@@ -605,7 +565,10 @@ impl BuiltOp for BuiltSparseAttentionDecodeOp {
             num_rows: requests as u32 * self.rows_per_request,
             context_len: if requests == 0 { 0 } else { contexts.div_ceil(requests) as u32 },
         };
-        eval_atomic_op(&self.kernel, input, active && requests > 0, evaluator);
+        eval_atomic_op(&self.kernel, input, active && self.launches_slot(batch, 0), evaluator);
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        !batch.decode_requests.is_empty()
     }
 }
 
@@ -652,5 +615,8 @@ impl BuiltOp for BuiltSparseAttentionPrefillOp {
             let longest = batch.prefill_chunk_pairs.iter().map(|&(prefix, append)| prefix + append).max().unwrap_or(0);
             SparseSharedKvMqaAttentionKernelInput { num_rows: batch.prefill_token_count(), context_len: longest }.into()
         });
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        !batch.prefill_chunk_pairs.is_empty()
     }
 }

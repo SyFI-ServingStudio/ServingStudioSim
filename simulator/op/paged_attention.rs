@@ -5,15 +5,15 @@
 
 use kernel::bridge::DType;
 use kernel::kernels::{
-    PagedAttnBatchDecodeKernel, PagedAttnBatchDecodeKernelConfig,
-    PagedAttnBatchDecodeKernelInput, PagedAttnBatchDecodeSpec, PagedAttnBatchPrefillKernel, PagedAttnBatchPrefillKernelConfig,
+    PagedAttnBatchDecodeKernelConfig,
+    PagedAttnBatchDecodeKernelInput, PagedAttnBatchDecodeSpec, PagedAttnBatchPrefillKernelConfig,
     PagedAttnBatchPrefillKernelInput, PagedAttnBatchPrefillSpec, QkRmsNormRopeGateKernelConfig,
     QkRmsNormRopeGateKernelInput, QkRmsNormRopeGateSpec,
 };
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
+use kernel::Dim;
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, NewOutput, Tensor};
-use crate::{eval_atomic_op, AttentionHeads, BuiltOp, OpDescription, SingleKernelOp};
+use crate::{AttentionHeads, SingleKernelOp};
 
 /// One launch for the current batch's decode requests, rows_per_request query rows each. sliding_window includes the query's own
 /// row, so a request reads at most `sliding_window + rows_per_request − 1` keys. output is the attention output of all rows
@@ -21,7 +21,7 @@ use crate::{eval_atomic_op, AttentionHeads, BuiltOp, OpDescription, SingleKernel
 /// the launched request count: above the real count when the deployment pads to a capture size, None without padding.
 pub fn paged_batch_decode(name: &str, query: Tensor, kv_dtype: DType, output: Tensor, rows_per_request: u32, sliding_window: Option<u32>, launched_requests: Option<RowCountSource>, heads: &AttentionHeads) {
     let (query_dtype, output_dtype) = check_query(name, query, output, heads);
-    let description = PagedBatchDecodeOpDescription {
+    let description = PagedBatchDecode {
         config: PagedAttnBatchDecodeKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -47,44 +47,31 @@ fn check_query(name: &str, query: Tensor, output: Tensor, heads: &AttentionHeads
     (query_info.dtype, output.dtype())
 }
 
-struct PagedBatchDecodeOpDescription {
+#[derive(Clone, Debug)]
+struct PagedBatchDecode {
     config: PagedAttnBatchDecodeKernelConfig,
     /// The most keys one request reads.
     longest_read: u32,
     launched_requests: Option<RowCountSource>,
 }
 
-impl OpDescription for PagedBatchDecodeOpDescription {
-    fn fold_key(&self) -> String {
-        format!("paged_attn_batch_decode {:?} longest_read={} launched={:?}", self.config, self.longest_read, self.launched_requests)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<PagedAttnBatchDecodeSpec>(call_name, config.compute_dtype())?;
-        let kernel = PagedAttnBatchDecodeKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltPagedBatchDecodeOp { name, kernel, longest_read: self.longest_read, launched_requests: self.launched_requests }))
-    }
-}
+impl SingleKernelOp for PagedBatchDecode {
+    type Spec = PagedAttnBatchDecodeSpec;
 
-struct BuiltPagedBatchDecodeOp {
-    name: String,
-    kernel: PagedAttnBatchDecodeKernel,
-    longest_read: u32,
-    launched_requests: Option<RowCountSource>,
-}
-
-impl BuiltOp for BuiltPagedBatchDecodeOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &PagedAttnBatchDecodeKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> PagedAttnBatchDecodeKernelInput {
         let reads = || batch.decode_requests.iter().map(|request| request.kv_len.min(self.longest_read));
         let input = PagedAttnBatchDecodeKernelInput {
             batch_size: self.launched_requests.map_or_else(|| batch.decode_request_count(), |rows| batch.resolve_row_count(rows)),
             max_kv_len: reads().max().unwrap_or(0),
             total_kv_len: reads().map(|read| u64::from(read.max(1))).sum(),
         };
-        eval_atomic_op(&self.kernel, input, active && !batch.decode_requests.is_empty(), evaluator);
+        input
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        !batch.decode_requests.is_empty()
     }
 }
 
@@ -92,7 +79,7 @@ impl BuiltOp for BuiltPagedBatchDecodeOp {
 /// `sliding_window − 1` prefix keys are read. output is as in [`paged_batch_decode`]. Writes zero without prefill requests.
 pub fn paged_batch_prefill(name: &str, query: Tensor, kv_dtype: DType, output: Tensor, sliding_window: Option<u32>, heads: &AttentionHeads) {
     let (query_dtype, output_dtype) = check_query(name, query, output, heads);
-    let description = PagedBatchPrefillOpDescription {
+    let description = PagedBatchPrefill {
         config: PagedAttnBatchPrefillKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -109,37 +96,25 @@ pub fn paged_batch_prefill(name: &str, query: Tensor, kv_dtype: DType, output: T
     dsl::record_op(name, Box::new(description), vec![query], vec![], vec![output]);
 }
 
-struct PagedBatchPrefillOpDescription {
+#[derive(Clone, Debug)]
+struct PagedBatchPrefill {
     config: PagedAttnBatchPrefillKernelConfig,
     /// The most cached keys one request reads.
     longest_prefix: u32,
 }
 
-impl OpDescription for PagedBatchPrefillOpDescription {
-    fn fold_key(&self) -> String {
-        format!("paged_attn_batch_prefill {:?} longest_prefix={}", self.config, self.longest_prefix)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<PagedAttnBatchPrefillSpec>(call_name, config.compute_dtype())?;
-        let kernel = PagedAttnBatchPrefillKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltPagedBatchPrefillOp { name, kernel, longest_prefix: self.longest_prefix }))
-    }
-}
+impl SingleKernelOp for PagedBatchPrefill {
+    type Spec = PagedAttnBatchPrefillSpec;
 
-struct BuiltPagedBatchPrefillOp {
-    name: String,
-    kernel: PagedAttnBatchPrefillKernel,
-    longest_prefix: u32,
-}
-
-impl BuiltOp for BuiltPagedBatchPrefillOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &PagedAttnBatchPrefillKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> PagedAttnBatchPrefillKernelInput {
         let requests = batch.prefill_chunk_pairs.iter().map(|&(prefix, append)| (prefix.min(self.longest_prefix), append)).collect();
-        eval_atomic_op(&self.kernel, PagedAttnBatchPrefillKernelInput { requests }, active && !batch.prefill_chunk_pairs.is_empty(), evaluator);
+        PagedAttnBatchPrefillKernelInput { requests }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        !batch.prefill_chunk_pairs.is_empty()
     }
 }
 

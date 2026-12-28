@@ -6,11 +6,13 @@
 //! - entries by call name in the deployment's [`BackendDefaults`] match only the composite's name; ops inside go by kind / dtype.
 
 use std::cell::OnceCell;
+use std::ops::Range;
 
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, CoverageFlags, Evaluator, LeafMetrics, PerfApiBridge, SlotInput};
 use language::batch::{BatchPredicate, IterationBatch};
 use language::dsl::{self, Approximation, RecordedCall, Tensor};
-use crate::{BuiltOp, OpDescription};
+use language::workspace::{Workspace, WorkspaceQuery};
+use crate::{BuiltOp, OpDescription, SlotLaunches};
 
 /// Tensors the composite reads from outside (not what it produced itself, nor a part or some rows of that) and tensors it writes.
 fn external_access<'a>(calls: impl Iterator<Item = &'a RecordedCall>) -> (Vec<Tensor>, Vec<Tensor>) {
@@ -34,23 +36,41 @@ fn approximations_of(ops: &[RecordedCall]) -> Vec<(String, Approximation)> {
     ops.iter().flat_map(|op| op.approximations.clone()).collect()
 }
 
-/// The built ops, in order; slot names are `{composite slot name}.{op name}`.
-fn build_ops(name: &str, ops: &[RecordedCall], backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Vec<Box<dyn BuiltOp>>, BuildError> {
+/// An op inside a composite, and which of the composite's slots are its own.
+struct InnerOp {
+    op: Box<dyn BuiltOp>,
+    slots: Range<usize>,
+}
+
+/// The built ops, in order; slot names are `{composite slot name}.{op name}`. `counting` has the slots of the ops before them: an op's
+/// slot count is known only after its slots are created, so they are created on this temporary builder.
+fn build_ops(name: &str, ops: &[RecordedCall], backend_defaults: &BackendDefaults, bridge: &PerfApiBridge, counting: &mut CostTreeBuilder) -> Result<Vec<InnerOp>, BuildError> {
     ops.iter()
-        .filter_map(|op| op.op_description.as_ref().map(|description| description.build(format!("{name}.{}", op.name), &op.name, backend_defaults, bridge)))
+        .filter_map(|op| op.op_description.as_ref().map(|description| {
+            let built = description.build(format!("{name}.{}", op.name), &op.name, backend_defaults, bridge)?;
+            let first_slot = counting.n_slots();
+            built.compile(counting);
+            Ok(InnerOp { op: built, slots: first_slot..counting.n_slots() })
+        }))
         .collect()
+}
+
+/// The op that has the composite's slot number `slot`, and that slot's number within the op.
+fn op_of_slot<'a>(ops: impl IntoIterator<Item = &'a InnerOp>, slot: usize) -> (&'a dyn BuiltOp, usize) {
+    let inner = ops.into_iter().find(|inner| inner.slots.contains(&slot)).expect("every slot of a composite belongs to one of its ops");
+    (&*inner.op, slot - inner.slots.start)
 }
 
 fn fold_keys(ops: &[RecordedCall]) -> Vec<String> {
     ops.iter().filter_map(|op| op.op_description.as_ref().map(|description| format!("{} {}", op.name, description.fold_key()))).collect()
 }
 
-/// How many slots an op created. [`fastest`] adds slot times directly, so an op's subtree can only be a sum of leaves.
-fn slot_count(node: &CostNode) -> usize {
+/// [`fastest`] adds slot times directly, so an op's subtree can only be a sum of leaves.
+fn assert_in_series(node: &CostNode) {
     match node {
-        CostNode::Leaf(_) => 1,
-        CostNode::Sum(children) => children.iter().map(slot_count).sum(),
-        CostNode::Labeled { child, .. } => slot_count(child),
+        CostNode::Leaf(_) => {}
+        CostNode::Sum(children) => children.iter().for_each(assert_in_series),
+        CostNode::Labeled { child, .. } => assert_in_series(child),
         CostNode::Scale { .. } | CostNode::Max { .. } | CostNode::Parallel { .. } => panic!("a fastest candidate can only be slots added in series"),
     }
 }
@@ -138,20 +158,17 @@ impl OpDescription for FastestOpDescription {
         Some(Approximation::Undefined("keeps whichever path is priced fastest; the condition on which the engine switches is not recorded"))
     }
     fn build(&self, name: String, _call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        // A candidate's slot count is known only after its slots are created, so count on a temporary builder.
         let mut counting = CostTreeBuilder::new();
-        let mut first_slot = 0;
         let candidates = self.candidates.iter()
             .map(|candidate| {
-                let ops = build_ops(&name, &candidate.ops, candidate.backends.as_ref().unwrap_or(backend_defaults), bridge)?;
-                let slots = ops.iter().map(|op| slot_count(&op.compile(&mut counting))).sum::<usize>();
-                let built = BuiltCandidate { ops, only_if: candidate.only_if.clone(), slots: first_slot..first_slot + slots };
-                first_slot += slots;
-                Ok(built)
+                let first_slot = counting.n_slots();
+                let ops = build_ops(&name, &candidate.ops, candidate.backends.as_ref().unwrap_or(backend_defaults), bridge, &mut counting)?;
+                Ok(BuiltCandidate { ops, only_if: candidate.only_if.clone(), slots: first_slot..counting.n_slots() })
             })
             .collect::<Result<Vec<_>, BuildError>>()?;
-        assert!(first_slot <= MAX_FASTEST_SLOTS, "{name}: fastest has {first_slot} slots, more than {MAX_FASTEST_SLOTS}");
-        Ok(Box::new(BuiltFastestOp { candidates, slot_count: first_slot }))
+        let slot_count = counting.n_slots();
+        assert!(slot_count <= MAX_FASTEST_SLOTS, "{name}: fastest has {slot_count} slots, more than {MAX_FASTEST_SLOTS}");
+        Ok(Box::new(BuiltFastestOp { candidates, slot_count }))
     }
 }
 
@@ -159,10 +176,16 @@ impl OpDescription for FastestOpDescription {
 const MAX_FASTEST_SLOTS: usize = 16;
 
 struct BuiltCandidate {
-    ops: Vec<Box<dyn BuiltOp>>,
+    ops: Vec<InnerOp>,
     only_if: Option<BatchPredicate>,
     /// Range within this composite's slots.
-    slots: std::ops::Range<usize>,
+    slots: Range<usize>,
+}
+
+impl BuiltCandidate {
+    fn competes(&self, batch: &IterationBatch) -> bool {
+        self.only_if.as_ref().is_none_or(|predicate| predicate.is_met(batch))
+    }
 }
 
 struct BuiltFastestOp {
@@ -183,26 +206,28 @@ impl BuiltFastestOp {
     fn inputs(&self, batch: &IterationBatch) -> Vec<SlotInput> {
         let (mut slots, mut inputs) = ([LeafMetrics::ZERO; MAX_FASTEST_SLOTS], Vec::new());
         let mut recorder = Evaluator::with_inputs(&mut slots, &mut inputs);
-        self.candidates.iter().flat_map(|candidate| &candidate.ops).for_each(|op| op.eval(batch, false, &mut recorder));
+        self.candidates.iter().flat_map(|candidate| &candidate.ops).for_each(|inner| inner.op.eval(batch, false, &mut recorder));
         inputs
     }
 }
 
 impl BuiltOp for BuiltFastestOp {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        CostNode::Sum(self.candidates.iter().flat_map(|candidate| &candidate.ops).map(|op| op.compile(builder)).collect())
+        let children: Vec<CostNode> = self.candidates.iter().flat_map(|candidate| &candidate.ops).map(|inner| inner.op.compile(builder)).collect();
+        children.iter().for_each(assert_in_series);
+        CostNode::Sum(children)
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let mut slots = [LeafMetrics::ZERO; MAX_FASTEST_SLOTS];
         if active {
             let mut best: Option<(usize, (bool, f32))> = None;
             for (index, candidate) in self.candidates.iter().enumerate() {
-                if candidate.only_if.as_ref().is_some_and(|predicate| !predicate.is_met(batch)) {
+                if !candidate.competes(batch) {
                     continue;
                 }
                 let own_slots = &mut slots[candidate.slots.clone()];
                 let mut own_evaluator = Evaluator::new(own_slots);
-                candidate.ops.iter().for_each(|op| op.eval(batch, true, &mut own_evaluator));
+                candidate.ops.iter().for_each(|inner| inner.op.eval(batch, true, &mut own_evaluator));
                 let price = missing_and_time(own_slots);
                 match best {
                     Some((loser, best_price)) if beats(price, best_price) => {
@@ -220,6 +245,20 @@ impl BuiltOp for BuiltFastestOp {
         for (index, metrics) in slots[..self.slot_count].iter().enumerate() {
             evaluator.push(*metrics, || inputs.get_or_init(|| self.inputs(batch))[index].clone());
         }
+    }
+    /// Which of several competing candidates runs depends on their prices, which are not known here: all of them count as launching.
+    fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
+        let candidate = self.candidates.iter().find(|candidate| candidate.slots.contains(&slot)).expect("every slot belongs to a candidate");
+        let (op, own_slot) = op_of_slot(&candidate.ops, slot);
+        candidate.competes(batch) && op.launches_slot(batch, own_slot)
+    }
+    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<SlotLaunches> {
+        let (op, own_slot) = op_of_slot(self.candidates.iter().flat_map(|candidate| &candidate.ops), slot);
+        op.slot_launches(batch, own_slot)
+    }
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        let (op, own_slot) = op_of_slot(self.candidates.iter().flat_map(|candidate| &candidate.ops), query.slot);
+        op.workspace(&WorkspaceQuery { slot: own_slot, ..*query })
     }
 }
 
@@ -248,22 +287,34 @@ impl OpDescription for RepeatOpDescription {
         format!("repeat {} {:?}", self.count, fold_keys(&self.ops))
     }
     fn build(&self, name: String, _call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        Ok(Box::new(BuiltRepeatOp { count: self.count, ops: build_ops(&name, &self.ops, backend_defaults, bridge)? }))
+        Ok(Box::new(BuiltRepeatOp { count: self.count, ops: build_ops(&name, &self.ops, backend_defaults, bridge, &mut CostTreeBuilder::new())? }))
     }
 }
 
 struct BuiltRepeatOp {
     count: u32,
-    ops: Vec<Box<dyn BuiltOp>>,
+    ops: Vec<InnerOp>,
 }
 
 impl BuiltOp for BuiltRepeatOp {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        let children = self.ops.iter().map(|op| op.compile(builder)).collect();
+        let children = self.ops.iter().map(|inner| inner.op.compile(builder)).collect();
         CostNode::Scale { n: self.count, child: Box::new(CostNode::Sum(children)) }
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        self.ops.iter().for_each(|op| op.eval(batch, active, evaluator));
+        self.ops.iter().for_each(|inner| inner.op.eval(batch, active, evaluator));
+    }
+    fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
+        let (op, own_slot) = op_of_slot(&self.ops, slot);
+        op.launches_slot(batch, own_slot)
+    }
+    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<SlotLaunches> {
+        let (op, own_slot) = op_of_slot(&self.ops, slot);
+        op.slot_launches(batch, own_slot)
+    }
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        let (op, own_slot) = op_of_slot(&self.ops, query.slot);
+        op.workspace(&WorkspaceQuery { slot: own_slot, ..*query })
     }
 }
 

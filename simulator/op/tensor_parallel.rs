@@ -290,7 +290,7 @@ pub enum MessageRows {
 pub fn fixed_collective(name: &str, operation: FixedCollectiveOp, sent: &[Tensor], message_rows: MessageRows, group: CommunicationGroup, extra_bytes_per_peer: Vec<u64>) -> Vec<Tensor> {
     let sent_info: Vec<dsl::TensorInfo> = sent.iter().map(|&tensor| dsl::tensor_info(tensor)).collect();
     let row_bytes = |info: &dsl::TensorInfo| info.shape[1..].iter().map(|extent| u64::from(extent.fixed().get())).product::<u64>() * u64::from(info.dtype.size_bytes());
-    let description = FixedCollectiveOpDescription {
+    let description = FixedCollective {
         config: FixedCollectiveKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -316,38 +316,25 @@ fn message_bytes(row_bytes: &[(RowCountSource, u64)], message_rows: MessageRows,
     }
 }
 
-struct FixedCollectiveOpDescription {
+#[derive(Clone, Debug)]
+struct FixedCollective {
     config: FixedCollectiveKernelConfig,
     row_bytes: Vec<(RowCountSource, u64)>,
     message_rows: MessageRows,
 }
 
-impl OpDescription for FixedCollectiveOpDescription {
-    fn fold_key(&self) -> String {
-        format!("fixed_collective {:?} row_bytes={:?} message_rows={:?}", self.config, self.row_bytes, self.message_rows)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<FixedCollectiveSpec>(call_name, config.compute_dtype())?;
-        let kernel = FixedCollectiveKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltFixedCollectiveOp { name, kernel, row_bytes: self.row_bytes.clone(), message_rows: self.message_rows }))
-    }
-}
+impl SingleKernelOp for FixedCollective {
+    type Spec = FixedCollectiveSpec;
 
-struct BuiltFixedCollectiveOp {
-    name: String,
-    kernel: FixedCollectiveKernel,
-    row_bytes: Vec<(RowCountSource, u64)>,
-    message_rows: MessageRows,
-}
-
-impl BuiltOp for BuiltFixedCollectiveOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &FixedCollectiveKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> FixedCollectiveKernelInput {
         let bytes_per_peer = message_bytes(&self.row_bytes, self.message_rows, batch);
-        eval_atomic_op(&self.kernel, FixedCollectiveKernelInput { bytes_per_peer }, active && bytes_per_peer > 0, evaluator);
+        FixedCollectiveKernelInput { bytes_per_peer }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        message_bytes(&self.row_bytes, self.message_rows, batch) > 0
     }
 }
 
@@ -429,6 +416,9 @@ impl BuiltOp for BuiltCopyPrefixesOp {
             let bytes_per_peer = batch.prefill_chunk_pairs.iter().map(|&(prefix_tokens, _)| bytes(prefix_tokens)).sum();
             FixedCollectiveKernelInput { bytes_per_peer }.into()
         });
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        batch.prefill_chunk_pairs.iter().any(|&(prefix_tokens, _)| self.cache_parts.iter().any(|part| part.one_copy_bytes_at(u64::from(prefix_tokens)) > 0))
     }
 }
 
@@ -585,6 +575,12 @@ struct BuiltTensorParallelAllReduceOp {
     row_count_source: RowCountSource,
 }
 
+impl BuiltTensorParallelAllReduceOp {
+    fn uses_fused(&self, rows: u32) -> bool {
+        self.fused.is_some() && (rows <= self.max_fused_rows || self.nccl.is_none())
+    }
+}
+
 impl BuiltOp for BuiltTensorParallelAllReduceOp {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         let mut leaves = Vec::new();
@@ -595,13 +591,18 @@ impl BuiltOp for BuiltTensorParallelAllReduceOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let rows = batch.resolve_row_count(self.row_count_source);
         let active = active && rows > 0;
-        let use_fused = self.fused.is_some() && (rows <= self.max_fused_rows || self.nccl.is_none());
+        let use_fused = self.uses_fused(rows);
         if let Some(kernel) = &self.fused {
             eval_atomic_op(kernel, AllReduceFusionKernelInput { num_tokens: rows }, active && use_fused, evaluator);
         }
         if let Some(kernel) = &self.nccl {
             eval_atomic_op(kernel, AllReduceKernelInput { message_size_bytes: u64::from(rows) * self.bytes_per_row }, active && !use_fused, evaluator);
         }
+    }
+    fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
+        let rows = batch.resolve_row_count(self.row_count_source);
+        let is_fused_slot = self.fused.is_some() && slot == 0;
+        rows > 0 && is_fused_slot == self.uses_fused(rows)
     }
     /// The fused kernel's, see [`mnnvl_all_reduce_workspace`]; NCCL's own buffers are not known.
     fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {

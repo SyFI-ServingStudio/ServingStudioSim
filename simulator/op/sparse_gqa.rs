@@ -148,17 +148,23 @@ struct BuiltSparseGqaIndexerOp {
     launched_requests: RowCountSource,
 }
 
+impl BuiltSparseGqaIndexerOp {
+    fn input(&self, batch: &IterationBatch) -> SparseGqaIndexerOpInput {
+        SparseGqaIndexerOpInput {
+            num_rows: batch.resolve_row_count(self.row_count_source),
+            decode_requests: batch.resolve_row_count(self.launched_requests),
+            decode_kv_lens: batch.decode_kv_lens(),
+            prefill_chunks: batch.prefill_chunk_pairs.clone(),
+        }
+    }
+}
+
 impl BuiltOp for BuiltSparseGqaIndexerOp {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         self.op.compile(builder)
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let input = SparseGqaIndexerOpInput {
-            num_rows: batch.resolve_row_count(self.row_count_source),
-            decode_requests: batch.resolve_row_count(self.launched_requests),
-            decode_kv_lens: batch.decode_kv_lens(),
-            prefill_chunks: batch.prefill_chunk_pairs.clone(),
-        };
+        let input = self.input(batch);
         if active {
             return self.op.eval(&input, evaluator);
         }
@@ -177,6 +183,20 @@ impl BuiltOp for BuiltSparseGqaIndexerOp {
             });
         }
         evaluator.push(LeafMetrics::ZERO, || SparseIndexExpandKernelInput { num_rows: plan.rows }.into());
+    }
+    fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
+        let has_cooperative_topk = self.resolved.cooperative_topk_decode.is_some();
+        let plan = indexer_plan(&self.resolved, &self.input(batch), has_cooperative_topk);
+        let runs_topk = |backend| plan.decode_topk.as_ref().is_some_and(|(chosen, _)| *chosen == backend)
+            || plan.prefill_topk.as_ref().is_some_and(|(chosen, cells)| *chosen == backend && !cells.is_empty());
+        match slot {
+            1 => plan.logits_decode.is_some(),
+            2 => !plan.prefill_chunks.is_empty(),
+            3 if has_cooperative_topk => runs_topk(TopkBackend::Cooperative),
+            _ if slot == 3 + usize::from(has_cooperative_topk) => runs_topk(TopkBackend::Persistent),
+            // The first and the last, prepare and expand.
+            _ => plan.rows > 0,
+        }
     }
 }
 
@@ -213,19 +233,25 @@ struct BuiltSparseGqaAttentionOp {
     output_rows: RowCountSource,
 }
 
-impl BuiltOp for BuiltSparseGqaAttentionOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        self.op.compile(builder)
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+impl BuiltSparseGqaAttentionOp {
+    fn input(&self, batch: &IterationBatch) -> SparseGqaAttentionOpInput {
         let rows = batch.resolve_row_count(self.row_count_source);
-        let input = SparseGqaAttentionOpInput {
+        SparseGqaAttentionOpInput {
             output_rows: batch.resolve_row_count(self.output_rows),
             append_rows: rows,
             attention_rows: rows,
             prefill_chunks: batch.prefill_chunk_pairs.clone(),
             decode_kv_lens: batch.decode_kv_lens(),
-        };
+        }
+    }
+}
+
+impl BuiltOp for BuiltSparseGqaAttentionOp {
+    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
+        self.op.compile(builder)
+    }
+    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+        let input = self.input(batch);
         if active {
             return self.op.eval(&input, evaluator);
         }
@@ -235,6 +261,15 @@ impl BuiltOp for BuiltSparseGqaAttentionOp {
         evaluator.push(LeafMetrics::ZERO, || ElementwiseKernelInput { num_tokens: output_rows }.into());
         for _launch_table in ["uniform", "prefill"] {
             evaluator.push(LeafMetrics::ZERO, || SparseGqaAttentionLog { num_rows: attention_rows, context_groups }.into());
+        }
+    }
+    fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
+        let plan = attention_plan(&self.resolved, &self.input(batch));
+        match slot {
+            0 => plan.append_rows > 0,
+            1 => plan.output_rows > 0,
+            2 => plan.attention_rows > 0 && !plan.prefill_config,
+            _ => plan.attention_rows > 0 && plan.prefill_config,
         }
     }
 }

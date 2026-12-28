@@ -142,4 +142,7 @@ impl BuiltOp for BuiltMoeP2pOp {
             }
         }
     }
+    fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
+        self.steps[slot].1.bottleneck(u64::from(batch.resolve_row_count(RowCountSource::Tokens))) > 0
+    }
 }

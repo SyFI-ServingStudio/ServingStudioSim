@@ -165,11 +165,13 @@ debug = true
 
 # For the arch goldens (`tests/golden/arch/run.py`): they run for seconds, so the build matters more than the
 # speed of the code. A first build takes 130 s, against 280 s with full optimization.
+# Debug assertions check that each op's price and its launch answer agree (`language/compile`).
 [profile.golden]
 inherits = "release"
 lto = "off"
 opt-level = 1
 debug = false
+debug-assertions = true
 
 # Optimize dependencies even in dev/test builds so unoptimized deps don't
 # dominate the tick loop during `cargo test`.

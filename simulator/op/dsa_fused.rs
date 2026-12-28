@@ -113,7 +113,10 @@ impl BuiltOp for BuiltFp32RowSplitLayerNormOp {
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let num_tokens = batch.prefill_token_count();
-        eval_atomic_op(&self.kernel, Fp32RowSplitLayerNormKernelInput { num_tokens }, active && num_tokens > 0, evaluator);
+        eval_atomic_op(&self.kernel, Fp32RowSplitLayerNormKernelInput { num_tokens }, active && self.launches_slot(batch, 0), evaluator);
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        batch.prefill_token_count() > 0
     }
 }
 
@@ -182,7 +185,10 @@ impl BuiltOp for BuiltFp32SplitStateUpdateOp {
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let num_requests = batch.decode_request_count();
-        eval_atomic_op(&self.kernel, DsaFp32SplitStateUpdateKernelInput { num_requests }, active && num_requests > 0, evaluator);
+        eval_atomic_op(&self.kernel, DsaFp32SplitStateUpdateKernelInput { num_requests }, active && self.launches_slot(batch, 0), evaluator);
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        !batch.decode_requests.is_empty()
     }
 }
 
@@ -357,6 +363,9 @@ impl BuiltOp for BuiltPooledTopkPageTableOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let batch_size = batch.decode_request_count();
         let context_len = decode_pool_count(batch.longest_decode_context().unwrap_or(0), self.tokens_per_pool);
-        eval_atomic_op(&self.kernel, DsaPooledTopkPageTableKernelInput { batch_size, context_len }, active && batch_size > 0, evaluator);
+        eval_atomic_op(&self.kernel, DsaPooledTopkPageTableKernelInput { batch_size, context_len }, active && self.launches_slot(batch, 0), evaluator);
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        !batch.decode_requests.is_empty()
     }
 }

@@ -297,6 +297,9 @@ impl BuiltOp for BuiltGatherPrefillIndexKeysOp {
         }
         evaluator.push(metrics, || DsaIndexerPrefillLog { prefill_query_key_pairs: launches.iter().map(|launch| (launch.rows, launch.gathered_keys)).collect() }.into());
     }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        prefill_launches(batch, self.prefill_budget.as_ref()).iter().any(|launch| launch.gathered_keys > 0)
+    }
 }
 
 /// Prefill indexer scoring: one launch per request, its appended rows against the whole context (causal tail), summed. Returns
@@ -370,6 +373,9 @@ impl BuiltOp for BuiltCausalTailLogitsPrefillOp {
             LaunchLog::First => launches.first().map_or(DsaMqaLogitsPrefillKernelInput { num_queries: 0, num_keys: 0 }, input).into(),
             LaunchLog::All => prefill_launch_log(&launches).into(),
         });
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        !batch.prefill_chunk_pairs.is_empty()
     }
 }
 
@@ -447,6 +453,9 @@ impl BuiltOp for BuiltCausalTailTopkPrefillOp {
                 .into(),
             LaunchLog::All => prefill_launch_log(&launches).into(),
         });
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        !batch.prefill_chunk_pairs.is_empty()
     }
 }
 
@@ -651,12 +660,15 @@ impl BuiltOp for BuiltSparseMlaPrefillOp {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let runs = active && !batch.prefill_chunk_pairs.is_empty();
+        let runs = active && self.launches_slot(batch, 0);
         let input = || DsaSparseMlaPrefillKernelInput {
             query_context_pairs: batch.prefill_chunk_pairs.iter().map(|&(prefix_tokens, appended_tokens)| (appended_tokens, prefix_tokens + appended_tokens)).collect(),
         };
         let metrics = if runs { self.kernel.eval(&input()) } else { LeafMetrics::ZERO };
         evaluator.push(metrics, || input().into());
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        !batch.prefill_chunk_pairs.is_empty()
     }
 }
 
@@ -724,6 +736,9 @@ impl BuiltOp for BuiltSparseMlaCausalTailPrefillOp {
         }
         evaluator.push(metrics, || DsaSparseMlaPrefillLog { prefill_query_cache_pairs: pairs().collect() }.into());
     }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        !batch.prefill_chunk_pairs.is_empty()
+    }
 }
 
 /// The decode requests' sparse MLA in one launch: verify_width rows per request, each with the valid token count of its own
@@ -781,13 +796,16 @@ impl BuiltOp for BuiltSparseMlaSpecVerifyOp {
             SparseDecodeContext::MeanPlusDeviation => mean_plus_deviation_context(batch),
         };
         let input = DsaSparseMlaAttentionKernelInput { num_queries: batch.decode_request_count() * self.verify_width, num_cache_tokens };
-        let metrics = if active && !batch.decode_requests.is_empty() { self.kernel.eval(&input) } else { LeafMetrics::ZERO };
+        let metrics = if active && self.launches_slot(batch, 0) { self.kernel.eval(&input) } else { LeafMetrics::ZERO };
         evaluator.push(metrics, || match self.context {
             SparseDecodeContext::Total => input.into(),
             SparseDecodeContext::MeanPlusDeviation => {
                 DsaSparseMlaDecodeLog { context_lens: batch.decode_kv_lens(), decode_next_n: self.verify_width, projected_context: num_cache_tokens }.into()
             }
         });
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        !batch.decode_requests.is_empty()
     }
 }
 
@@ -859,7 +877,10 @@ impl BuiltOp for BuiltSparseIndexRemapOp {
             .map(|&(prefix_tokens, appended_tokens)| capped_span_total(appended_tokens, prefix_tokens + appended_tokens, self.selected_k)).sum();
         let num_queries = batch.decode_request_count() * self.verify_width + batch.prefill_token_count();
         let input = DsaSparseIndexRemapKernelInput { num_queries, total_valid_count: decode_valid + prefill_valid, workspace_query_rows: 0 };
-        eval_atomic_op(&self.kernel, input, active && num_queries > 0, evaluator);
+        eval_atomic_op(&self.kernel, input, active && self.launches_slot(batch, 0), evaluator);
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        batch.decode_request_count() * self.verify_width + batch.prefill_token_count() > 0
     }
 }
 

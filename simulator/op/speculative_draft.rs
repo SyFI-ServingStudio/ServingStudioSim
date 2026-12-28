@@ -109,6 +109,9 @@ impl BuiltOp for BuiltSlidingWindowBlockAttentionOp {
             BlockQueryKv::ContextPerRequest => Dflash2DraftAttnLog { rectangles: request_contexts(batch).map(|context| (self.block_len, context.min(self.sliding_window))).collect() }.into(),
         });
     }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        one_launch_input(batch, self.block_len, self.sliding_window, self.kv).num_requests > 0
+    }
 }
 
 /// DSpark's Markov head → the composite L2 op `DsparkMarkovStepOp` (four slots: gather, w2 GEMM, bias add, argmax). Positions

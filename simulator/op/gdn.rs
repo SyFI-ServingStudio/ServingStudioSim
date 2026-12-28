@@ -4,14 +4,14 @@
 //! out, zeroing and writing back per-request recurrent state, and selecting and writing back token rows → `indexed_row_copy`.
 
 use kernel::kernels::{
-    GdnCausalConvDecodeKernel, GdnCausalConvDecodeKernelConfig, GdnCausalConvDecodeKernelInput, GdnCausalConvDecodeSpec, GdnGatedRmsNormKernelConfig, GdnGatedRmsNormKernelInput, GdnGatedRmsNormSpec, GdnRecurrentDecodeKernelConfig, GdnRecurrentDecodeKernelInput, GdnRecurrentDecodeSpec, IndexedRowCopyKernelConfig, IndexedRowCopyKernelInput, IndexedRowCopySpec,
+    GdnCausalConvDecodeKernelConfig, GdnCausalConvDecodeKernelInput, GdnCausalConvDecodeSpec, GdnGatedRmsNormKernelConfig, GdnGatedRmsNormKernelInput, GdnGatedRmsNormSpec, GdnRecurrentDecodeKernelConfig, GdnRecurrentDecodeKernelInput, GdnRecurrentDecodeSpec, IndexedRowCopyKernelConfig, IndexedRowCopyKernelInput, IndexedRowCopySpec,
 };
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
+use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use crate::kda::ShortConvWeight;
 use language::math::OpMath;
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SingleKernelOp};
+use crate::{BuiltOp, OpDescription, OperandNames, SingleKernelOp};
 use crate::compound::gdn_prefill::{GdnPrefillOp, GdnPrefillOpConfig, GdnPrefillOpInput};
 use kernel::kernels::{GdnCausalConvPrefillKernelConfig, GdnCausalConvPrefillSpec, GdnChunkDeltaRuleKernelConfig, GdnChunkDeltaRuleKernelInput, GdnChunkDeltaRuleSpec};
 use kernel::kernels::{GdnPrefillPostConvKernelConfig, GdnPrefillPostConvKernelInput, GdnPrefillPostConvSpec};
@@ -121,7 +121,7 @@ pub fn gdn_causal_conv_decode(name: &str, qkv: Tensor, conv: &ShortConvWeight, c
     let info = dsl::tensor_info(qkv);
     conv.check(name, info.last_fixed_dimension(), &kernel_size);
     let (row_count_source, tokens_per_request) = decode_launch(info.row_count_source(), verify);
-    let op_description = GdnCausalConvDecodeOpDescription {
+    let op_description = GdnCausalConvDecode {
         config: GdnCausalConvDecodeKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -279,41 +279,32 @@ impl BuiltOp for BuiltGdnPrefillOp {
         evaluator.push(LeafMetrics::ZERO, || GdnPrefillPostConvKernelInput { num_tokens }.into());
         evaluator.push(LeafMetrics::ZERO, || GdnChunkDeltaRuleKernelInput { num_tokens, max_sequence_length }.into());
     }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        batch.prefill_token_count() > 0
+    }
 }
 
-struct GdnCausalConvDecodeOpDescription {
+#[derive(Clone, Debug)]
+struct GdnCausalConvDecode {
     config: GdnCausalConvDecodeKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for GdnCausalConvDecodeOpDescription {
-    fn fold_key(&self) -> String {
-        format!("gdn_causal_conv_decode {:?} batch_size={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for GdnCausalConvDecode {
+    type Spec = GdnCausalConvDecodeSpec;
+
+    fn config(&self) -> &GdnCausalConvDecodeKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> GdnCausalConvDecodeKernelInput {
+        let rows = batch.resolve_row_count(self.row_count_source);
+        GdnCausalConvDecodeKernelInput { batch_size: rows }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        batch.resolve_row_count(self.row_count_source) > 0
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["qkv", "weight", "conv_state"], writes: &["output", "conv_state"] }
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<GdnCausalConvDecodeSpec>(call_name, config.compute_dtype())?;
-        let kernel = GdnCausalConvDecodeKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltGdnCausalConvDecodeOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
-
-struct BuiltGdnCausalConvDecodeOp {
-    name: String,
-    kernel: GdnCausalConvDecodeKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltGdnCausalConvDecodeOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let rows = batch.resolve_row_count(self.row_count_source);
-        eval_atomic_op(&self.kernel, GdnCausalConvDecodeKernelInput { batch_size: rows }, active && rows > 0, evaluator);
     }
 }
 

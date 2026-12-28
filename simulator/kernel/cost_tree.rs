@@ -166,6 +166,11 @@ impl<'a> Evaluator<'a> {
         self.cursor
     }
 
+    /// The already-written slots from `first` on (a mark from [`Self::filled`]).
+    pub fn written_since(&self, first: usize) -> &[LeafMetrics] {
+        &self.buf[first..self.cursor]
+    }
+
     /// Zero the already-written slots `range` (marks from [`Self::filled`]).
     pub fn zero_range(&mut self, range: Range<usize>) {
         assert!(range.end <= self.cursor, "zeroing unwritten slots");

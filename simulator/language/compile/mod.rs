@@ -32,6 +32,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use kernel::{BackendDefaults, BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode, LeafMetrics, PerfApiBridge, SlotInput, SlotOrigin};
+#[cfg(debug_assertions)]
+use kernel::kernels::engine::kernel_evals;
 use crate::batch::{BatchPath, BatchPredicate, IterationBatch, RowCountSource};
 use crate::compile::blocks::{BlockPlan, ProgramBlocks, TreeScope};
 pub use crate::compile::blocks::{ScheduleResult, ScheduledCall, StreamSummary};
@@ -238,7 +240,11 @@ impl CompiledProgram {
             }
             let batch = batches[op_call.batch_index];
             let active = op_call.predicates.iter().all(|(predicate, batch_index)| predicate.is_met(batches[*batch_index]));
+            #[cfg(debug_assertions)]
+            let (first_slot, evals_before) = (evaluator.filled(), kernel_evals());
             op_call.built_op.eval(batch, active, evaluator);
+            #[cfg(debug_assertions)]
+            check_launches(&self.tree.slots[first_slot].name, &*op_call.built_op, batch, active, evaluator.written_since(first_slot), kernel_evals() > evals_before);
         }
         assert_eq!(evaluator.filled(), self.n_slots(), "evaluation must fill every slot");
     }
@@ -589,6 +595,24 @@ fn reject_unknown_backend_calls(recording: &Recording, backend_defaults: &Backen
         reason: format!("the deployment's BackendDefaults has entries for call names {}, but no such call is recorded (call names have no layer number, e.g. \"dsa.q_absorb\")",
             unknown.join(", ")),
     })
+}
+
+/// Panics if what an op prices and what it says it launches disagree: the export and the timeline would list launches that never run,
+/// or miss some. An op that hands its input on ([`BuiltOp::forwards_input`]) is left out: it keeps a price, which the cost tree counts
+/// zero times.
+#[cfg(debug_assertions)]
+fn check_launches(name: &str, built_op: &dyn BuiltOp, batch: &IterationBatch, active: bool, slots: &[LeafMetrics], evaluated_a_kernel: bool) {
+    if built_op.forwards_input() {
+        return;
+    }
+    let has_price = |metrics: &LeafMetrics| !metrics.coverage.is_empty() || [metrics.m.time_ms, metrics.m.flops, metrics.m.bytes].iter().any(|&value| value != 0.0);
+    let launches: Vec<bool> = (0..slots.len()).map(|slot| active && built_op.launches_slot(batch, slot)).collect();
+    for (slot, metrics) in slots.iter().enumerate() {
+        assert!(launches[slot] || !has_price(metrics), "{name}, slot {slot}: priced, but launches_slot says it does not launch");
+    }
+    // A kernel may cost nothing, and a copy may be priced without a kernel.
+    let priced = evaluated_a_kernel || slots.iter().any(has_price);
+    assert_eq!(launches.contains(&true), priced, "{name}: launches_slot says whether it launches, and its price disagrees");
 }
 
 /// Fails when a call counts rows by a name the deployment did not declare with [`dsl::provide_row_counts`]: evaluation would only

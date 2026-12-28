@@ -103,6 +103,9 @@ impl BuiltOp for BuiltRowScatterGatherOp {
             .filter(|input| input.peer_tokens.iter().any(|&rows| rows > 0));
         eval_sequence(&self.kernel, calls, RowScatterGatherKernelInput { peer_tokens: Vec::new() }, active, evaluator);
     }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        batch.rank_batches.iter().any(|root| root.rank_batches.iter().any(|peer| peer.token_count > 0))
+    }
 }
 
 // ───────────────────────── Cache of an existing prefix ─────────────────────────
@@ -160,6 +163,10 @@ impl BuiltOp for BuiltNcclBroadcastPrefixesOp {
             .filter(|input| input.message_size_bytes > 0);
         eval_sequence(&self.kernel, calls, NcclBroadcastKernelInput { message_size_bytes: 0 }, active, evaluator);
     }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        batch.rank_batches.iter().flat_map(|root| &root.prefill_chunk_pairs)
+            .any(|&(prefix, _)| prefix > 0 && self.parts.iter().any(|part| part.one_copy_bytes_at(u64::from(prefix)) > 0))
+    }
 }
 
 // ───────────────────────── KDA recurrent state ─────────────────────────
@@ -210,6 +217,9 @@ impl BuiltOp for BuiltKdaStateScanOp {
         let input = || KdaCpStateExchangeKernelInput { num_heads: self.num_heads };
         eval_sequence(&self.kernel, (0..batch.resolve_row_count(self.exchanges)).map(|_| input()), input(), active, evaluator);
     }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        batch.resolve_row_count(self.exchanges) > 0
+    }
 }
 
 /// Sends a request's state point to point from one rank to another → L1 `p2p_intra`, one request at a time, sends times.
@@ -254,5 +264,8 @@ impl BuiltOp for BuiltSendRequestStateOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let input = || P2pIntraKernelInput { message_size_bytes: self.bytes_per_request };
         eval_sequence(&self.kernel, (0..batch.resolve_row_count(self.sends)).map(|_| input()), input(), active, evaluator);
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        batch.resolve_row_count(self.sends) > 0
     }
 }

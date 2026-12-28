@@ -10,16 +10,15 @@
 use kernel::bridge::DType;
 use kernel::kernels::gdn_causal_conv_prefill::launches_per_sequence;
 use kernel::kernels::{
-    KdaRecoverSSMCommitKernel, KdaRecoverSSMCommitKernelConfig, KdaRecoverSSMCommitKernelInput, KdaRecoverSSMCommitSpec, KdaRecoverSSMConvVerifyKernel,
-    KdaRecoverSSMConvVerifyKernelConfig, KdaRecoverSSMConvVerifyKernelInput, KdaRecoverSSMConvVerifySpec,
-    GdnCausalConvPrefillKernel, GdnCausalConvPrefillKernelConfig, GdnCausalConvPrefillKernelInput, GdnCausalConvPrefillSpec, KdaRecoverSSMVerifyKernel, KdaRecoverSSMVerifyKernelConfig, KdaRecoverSSMVerifyKernelInput, KdaRecoverSSMVerifySpec, KdaChunkPrefillKernel, KdaChunkPrefillKernelConfig, KdaChunkPrefillKernelInput, KdaChunkPrefillSpec,
+    KdaRecoverSSMCommitKernelConfig, KdaRecoverSSMCommitKernelInput, KdaRecoverSSMCommitSpec, KdaRecoverSSMConvVerifyKernelConfig, KdaRecoverSSMConvVerifyKernelInput, KdaRecoverSSMConvVerifySpec,
+    GdnCausalConvPrefillKernel, GdnCausalConvPrefillKernelConfig, GdnCausalConvPrefillKernelInput, GdnCausalConvPrefillSpec, KdaRecoverSSMVerifyKernelConfig, KdaRecoverSSMVerifyKernelInput, KdaRecoverSSMVerifySpec, KdaChunkPrefillKernelConfig, KdaChunkPrefillKernelInput, KdaChunkPrefillSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, GdnCausalConvPrefillLog, KernelConfig, LeafMetrics, PerfApiBridge, Probe};
 use language::batch::IterationBatch;
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use crate::kda::{state_heads, KdaDecay, ShortConvWeight};
 use language::math::OpMath;
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
+use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SingleKernelOp};
 
 // ───────────────────────── Causal convolution ─────────────────────────
 
@@ -81,7 +80,7 @@ impl BuiltOp for BuiltShortConvPackedPrefillOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         if !self.per_sequence {
             let sequence_length = batch.prefill_token_count();
-            return eval_atomic_op(&self.kernel, GdnCausalConvPrefillKernelInput { batch_size: 1, sequence_length }, active && sequence_length > 0, evaluator);
+            return eval_atomic_op(&self.kernel, GdnCausalConvPrefillKernelInput { batch_size: 1, sequence_length }, active && self.launches_slot(batch, 0), evaluator);
         }
         let mut metrics = LeafMetrics::ZERO;
         if active {
@@ -94,6 +93,9 @@ impl BuiltOp for BuiltShortConvPackedPrefillOp {
             decode_rows: 0,
         }.into());
     }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        !batch.prefill_chunk_pairs.is_empty()
+    }
 }
 
 // ───────────────────────── Recurrence ─────────────────────────
@@ -105,7 +107,7 @@ pub fn kda_recoverssm_verify(name: &str, qkv: Tensor, beta: Tensor, gate: Tensor
     decay.check(name, &heads, &head_dim);
     let qkv_info = dsl::tensor_info(qkv);
     assert_eq!(qkv_info.last_fixed_dimension().get(), 3 * heads.get() * head_dim.get(), "{name}: qkv must be 3·heads·head_dim wide");
-    let op_description = KdaRecoverSsmVerifyOpDescription {
+    let op_description = KdaRecoverSsmVerify {
         config: KdaRecoverSSMVerifyKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -120,37 +122,26 @@ pub fn kda_recoverssm_verify(name: &str, qkv: Tensor, beta: Tensor, gate: Tensor
     dsl::record_op_with_math(name, Box::new(op_description), decay.math(), vec![qkv, beta, gate, decay.a_log, decay.dt_bias, state], vec![output], vec![])[0]
 }
 
-struct KdaRecoverSsmVerifyOpDescription {
+#[derive(Clone, Debug)]
+struct KdaRecoverSsmVerify {
     config: KdaRecoverSSMVerifyKernelConfig,
 }
 
-impl OpDescription for KdaRecoverSsmVerifyOpDescription {
-    fn fold_key(&self) -> String {
-        format!("kda_recoverssm_verify {:?}", self.config)
+impl SingleKernelOp for KdaRecoverSsmVerify {
+    type Spec = KdaRecoverSSMVerifySpec;
+
+    fn config(&self) -> &KdaRecoverSSMVerifyKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> KdaRecoverSSMVerifyKernelInput {
+        let batch_size = batch.decode_request_count();
+        KdaRecoverSSMVerifyKernelInput { batch_size }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        !batch.decode_requests.is_empty()
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["qkv", "beta", "gate", "a_log", "dt_bias", "state"], writes: &["output"] }
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<KdaRecoverSSMVerifySpec>(call_name, config.compute_dtype())?;
-        let kernel = KdaRecoverSSMVerifyKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltKdaRecoverSsmVerifyOp { name, kernel }))
-    }
-}
-
-struct BuiltKdaRecoverSsmVerifyOp {
-    name: String,
-    kernel: KdaRecoverSSMVerifyKernel,
-}
-
-impl BuiltOp for BuiltKdaRecoverSsmVerifyOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let batch_size = batch.decode_request_count();
-        eval_atomic_op(&self.kernel, KdaRecoverSSMVerifyKernelInput { batch_size }, active && batch_size > 0, evaluator);
     }
 }
 
@@ -163,7 +154,7 @@ pub fn kda_recoverssm_conv_verify(name: &str, qkv: Tensor, beta: Tensor, gate: T
     let qkv_info = dsl::tensor_info(qkv);
     assert_eq!(qkv_info.last_fixed_dimension().get(), 3 * num_heads.get() * head_dim.get(), "{name}: qkv must be 3·heads·head_dim wide");
     let output = NewOutput { name: format!("{name}.output"), shape: vec![qkv_info.shape[0].clone(), Extent::Fixed(num_heads.clone() * head_dim.clone())], dtype: qkv_info.dtype };
-    let op_description = KdaRecoverSsmConvVerifyOpDescription {
+    let op_description = KdaRecoverSsmConvVerify {
         config: KdaRecoverSSMConvVerifyKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -179,37 +170,26 @@ pub fn kda_recoverssm_conv_verify(name: &str, qkv: Tensor, beta: Tensor, gate: T
     dsl::record_op_with_math(name, Box::new(op_description), math, reads, vec![output], vec![conv_state])[0]
 }
 
-struct KdaRecoverSsmConvVerifyOpDescription {
+#[derive(Clone, Debug)]
+struct KdaRecoverSsmConvVerify {
     config: KdaRecoverSSMConvVerifyKernelConfig,
 }
 
-impl OpDescription for KdaRecoverSsmConvVerifyOpDescription {
-    fn fold_key(&self) -> String {
-        format!("kda_recoverssm_conv_verify {:?}", self.config)
+impl SingleKernelOp for KdaRecoverSsmConvVerify {
+    type Spec = KdaRecoverSSMConvVerifySpec;
+
+    fn config(&self) -> &KdaRecoverSSMConvVerifyKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> KdaRecoverSSMConvVerifyKernelInput {
+        let batch_size = batch.decode_request_count();
+        KdaRecoverSSMConvVerifyKernelInput { batch_size }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        !batch.decode_requests.is_empty()
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["qkv", "beta", "gate", "a_log", "dt_bias", "state", "conv_weight", "conv_state"], writes: &["output", "conv_state"] }
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<KdaRecoverSSMConvVerifySpec>(call_name, config.compute_dtype())?;
-        let kernel = KdaRecoverSSMConvVerifyKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltKdaRecoverSsmConvVerifyOp { name, kernel }))
-    }
-}
-
-struct BuiltKdaRecoverSsmConvVerifyOp {
-    name: String,
-    kernel: KdaRecoverSSMConvVerifyKernel,
-}
-
-impl BuiltOp for BuiltKdaRecoverSsmConvVerifyOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let batch_size = batch.decode_request_count();
-        eval_atomic_op(&self.kernel, KdaRecoverSSMConvVerifyKernelInput { batch_size }, active && batch_size > 0, evaluator);
     }
 }
 
@@ -220,7 +200,7 @@ pub fn kda_recoverssm_commit(name: &str, states: &[Tensor], activation_dtype: DT
     for &state in states {
         dsl::expect_shape(name, state, &states[0].shape());
     }
-    let op_description = KdaRecoverSsmCommitOpDescription {
+    let op_description = KdaRecoverSsmCommit {
         config: KdaRecoverSSMCommitKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -235,36 +215,25 @@ pub fn kda_recoverssm_commit(name: &str, states: &[Tensor], activation_dtype: DT
     dsl::record_op(name, Box::new(op_description), states.to_vec(), vec![], states.to_vec());
 }
 
-struct KdaRecoverSsmCommitOpDescription {
+#[derive(Clone, Debug)]
+struct KdaRecoverSsmCommit {
     config: KdaRecoverSSMCommitKernelConfig,
 }
 
-impl OpDescription for KdaRecoverSsmCommitOpDescription {
-    fn fold_key(&self) -> String {
-        format!("kda_recoverssm_commit {:?}", self.config)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<KdaRecoverSSMCommitSpec>(call_name, config.compute_dtype())?;
-        let kernel = KdaRecoverSSMCommitKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltKdaRecoverSsmCommitOp { name, kernel }))
-    }
-}
+impl SingleKernelOp for KdaRecoverSsmCommit {
+    type Spec = KdaRecoverSSMCommitSpec;
 
-struct BuiltKdaRecoverSsmCommitOp {
-    name: String,
-    kernel: KdaRecoverSSMCommitKernel,
-}
-
-impl BuiltOp for BuiltKdaRecoverSsmCommitOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &KdaRecoverSSMCommitKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> KdaRecoverSSMCommitKernelInput {
         let batch_size = batch.decode_request_count();
         let committed_rows: u32 = batch.decode_requests.iter().map(|request| request.committed_rows).sum();
         let mean_commit_len = if batch_size == 0 { 1.0 } else { f64::from(committed_rows) / f64::from(batch_size) };
-        eval_atomic_op(&self.kernel, KdaRecoverSSMCommitKernelInput { batch_size, mean_commit_len }, active && batch_size > 0, evaluator);
+        KdaRecoverSSMCommitKernelInput { batch_size, mean_commit_len }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        !batch.decode_requests.is_empty()
     }
 }
 
@@ -275,7 +244,7 @@ pub fn kda_packed_prefill(name: &str, qkv: Tensor, beta: Tensor, gate: Tensor, d
     decay.check(name, &heads, &head_dim);
     let qkv_info = dsl::tensor_info(qkv);
     assert_eq!(qkv_info.last_fixed_dimension().get(), 3 * heads.get() * head_dim.get(), "{name}: qkv must be 3·heads·head_dim wide");
-    let op_description = KdaPackedPrefillOpDescription {
+    let op_description = KdaPackedPrefill {
         config: KdaChunkPrefillKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -289,39 +258,28 @@ pub fn kda_packed_prefill(name: &str, qkv: Tensor, beta: Tensor, gate: Tensor, d
     dsl::record_op_with_math(name, Box::new(op_description), decay.math(), vec![qkv, beta, gate, decay.a_log, decay.dt_bias, state], vec![], vec![output, state]);
 }
 
-struct KdaPackedPrefillOpDescription {
+#[derive(Clone, Debug)]
+struct KdaPackedPrefill {
     config: KdaChunkPrefillKernelConfig,
 }
 
-impl OpDescription for KdaPackedPrefillOpDescription {
-    fn fold_key(&self) -> String {
-        format!("kda_chunk_prefill num_decode_sequences=0 {:?}", self.config)
-    }
-    fn operand_names(&self) -> OperandNames {
-        OperandNames { reads: &["qkv", "beta", "gate", "a_log", "dt_bias", "state"], writes: &["output", "state"] }
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<KdaChunkPrefillSpec>(call_name, config.compute_dtype())?;
-        let kernel = KdaChunkPrefillKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltKdaPackedPrefillOp { name, kernel }))
-    }
-}
+impl SingleKernelOp for KdaPackedPrefill {
+    type Spec = KdaChunkPrefillSpec;
 
-struct BuiltKdaPackedPrefillOp {
-    name: String,
-    kernel: KdaChunkPrefillKernel,
-}
-
-impl BuiltOp for BuiltKdaPackedPrefillOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &KdaChunkPrefillKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> KdaChunkPrefillKernelInput {
         let num_tokens = batch.prefill_token_count();
         let max_sequence_length = batch.prefill_chunk_pairs.iter().map(|&(_, appended_tokens)| appended_tokens).max().unwrap_or(0);
         let input = KdaChunkPrefillKernelInput { num_tokens, max_sequence_length, num_decode_sequences: 0 };
-        eval_atomic_op(&self.kernel, input, active && num_tokens > 0, evaluator);
+        input
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        batch.prefill_token_count() > 0
+    }
+    fn operand_names(&self) -> OperandNames {
+        OperandNames { reads: &["qkv", "beta", "gate", "a_log", "dt_bias", "state"], writes: &["output", "state"] }
     }
 }
 

@@ -40,6 +40,9 @@ impl BuiltOp for HostKvMissCopy {
         // Nothing is copied when inactive: zero time and bytes, but request count and missing rows are still recorded.
         push_rank_step(if active { step } else { HisparseRankStep { io_bytes: 0.0, exposed_ms: 0.0, ..step } }, evaluator);
     }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        self.config.rank_step(&batch.decode_kv_lens(), self.verify_width, self.row_bytes, self.layers).io_bytes > 0.0
+    }
     /// The Input of the copy that runs: the one `eval` records when inactive has no bytes.
     fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<SlotLaunches> {
         let (mut metrics, mut inputs) = ([LeafMetrics::ZERO], Vec::new());

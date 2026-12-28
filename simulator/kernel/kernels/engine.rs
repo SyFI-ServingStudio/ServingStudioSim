@@ -411,6 +411,18 @@ impl<S: KernelSpec> ConfiguredSpec for Configured<'_, S> {
     }
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    static KERNEL_EVALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has priced a kernel ([`Kernel::eval`]). Debug builds check with it that an op prices a kernel exactly when
+/// it says it launches one; a price of zero cannot tell, as a launch may cost nothing.
+#[cfg(debug_assertions)]
+pub fn kernel_evals() -> u64 {
+    KERNEL_EVALS.with(std::cell::Cell::get)
+}
+
 /// Generic kernel struct. Per-kernel files export
 /// `pub type FooKernel = Kernel<FooSpec>;`.
 pub struct Kernel<S: KernelSpec> {
@@ -472,6 +484,8 @@ impl<S: KernelSpec> Kernel<S> {
     /// Each backend answers an input past its grid as its spec's
     /// [`KernelSpec::off_grid`] says.
     pub fn eval(&self, input: &S::Input) -> LeafMetrics {
+        #[cfg(debug_assertions)]
+        KERNEL_EVALS.with(|count| count.set(count.get() + 1));
         let coords = S::cache_coords(&self.config, input);
         let leaf =
             self.caches.best_of(|index, backend_cache| {

@@ -66,8 +66,8 @@ pub trait BuiltOp: Send + Sync {
     /// constructs each slot's Input by the same rules (see `attention.rs`, `mhc.rs`, `dsa.rs`).
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator);
     /// When the predicate holds, whether slot number `slot` in `compile`'s order really launches in this iteration (for timelines
-    /// and the export, which need it without evaluating). True by default; a composite op that dispatches by request (prefill or
-    /// decode) overrides it to match its eval.
+    /// and the export, which need it without evaluating). True by default. An op whose eval skips a kernel for some batches
+    /// overrides it to say so; debug builds check the two against each other whenever a program is evaluated.
     fn launches_slot(&self, _batch: &IterationBatch, _slot: usize) -> bool {
         true
     }

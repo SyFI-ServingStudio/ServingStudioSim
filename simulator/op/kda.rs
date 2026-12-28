@@ -6,7 +6,7 @@ use kernel::kernels::kda_chunk_prefill::takes_beta_logits;
 use kernel::kernels::{
     GdnCausalConvDecodeKernel, GdnCausalConvDecodeKernelConfig, GdnCausalConvDecodeKernelInput, GdnCausalConvPrefillKernel,
     GdnCausalConvPrefillKernelConfig, GdnCausalConvPrefillKernelInput, KdaChunkPrefillKernelConfig,
-    KdaChunkPrefillKernelInput, KdaRecurrentDecodeKernel, KdaRecurrentDecodeKernelConfig, KdaRecurrentDecodeKernelInput,
+    KdaChunkPrefillKernelInput, KdaRecurrentDecodeKernelConfig, KdaRecurrentDecodeKernelInput,
     KernelConfig,
 };
 use kernel::kernels::{
@@ -212,7 +212,7 @@ pub fn kda_recurrent_decode(name: &str, query: Tensor, key: Tensor, value: Tenso
     };
     let output = NewOutput { name: format!("{name}.output"), shape: query_info.shape.clone(), dtype: query_info.dtype };
     let reads = vec![query, key, value, beta, gate, decay.a_log, decay.dt_bias, state];
-    dsl::record_op_with_math(name, Box::new(KdaRecurrentDecodeOpDescription { config }), decay.math(), reads, vec![output], vec![state])[0]
+    dsl::record_op_with_math(name, Box::new(KdaRecurrentDecode { config }), decay.math(), reads, vec![output], vec![state])[0]
 }
 
 /// The iteration's prefill sequence lengths (tokens each prefill request appends).
@@ -406,40 +406,30 @@ impl SingleKernelOp for KdaChunkPrefill {
     }
 }
 
-struct KdaRecurrentDecodeOpDescription {
+#[derive(Clone, Debug)]
+struct KdaRecurrentDecode {
     config: KdaRecurrentDecodeKernelConfig,
 }
 
-impl OpDescription for KdaRecurrentDecodeOpDescription {
-    fn fold_key(&self) -> String {
-        format!("kda_recurrent_decode {:?}", self.config)
+impl SingleKernelOp for KdaRecurrentDecode {
+    type Spec = KdaRecurrentDecodeSpec;
+
+    fn config(&self) -> &KdaRecurrentDecodeKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> KdaRecurrentDecodeKernelInput {
+        let batch_size = decode_count(batch);
+        KdaRecurrentDecodeKernelInput { batch_size }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        !batch.decode_requests.is_empty()
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["query", "key", "value", "beta", "gate", "a_log", "dt_bias", "state"], writes: &["output", "state"] }
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<KdaRecurrentDecodeSpec>(call_name, config.compute_dtype())?;
-        let kernel = KdaRecurrentDecodeKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltKdaRecurrentDecodeOp { name, kernel }))
-    }
-}
-
-struct BuiltKdaRecurrentDecodeOp {
-    name: String,
-    kernel: KdaRecurrentDecodeKernel,
-}
-
-impl BuiltOp for BuiltKdaRecurrentDecodeOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let batch_size = decode_count(batch);
-        eval_atomic_op(&self.kernel, KdaRecurrentDecodeKernelInput { batch_size }, active && batch_size > 0, evaluator);
     }
     /// vLLM `models/glm5next/nvidia/ops/third_party/kda/kernels.py`: the state is updated in place, the output is the caller's.
     fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
         (query.backend == "vllm_triton").then(Vec::new)
     }
 }
+

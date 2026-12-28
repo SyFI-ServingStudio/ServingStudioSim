@@ -2,11 +2,10 @@
 //! query block at once) → L1 `flashinfer_attn_rect`.
 
 use kernel::bridge::DType;
-use kernel::kernels::{FlashinferAttnRectKernel, FlashinferAttnRectKernelConfig, FlashinferAttnRectKernelInput, FlashinferAttnRectSpec};
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Evaluator, KernelConfig, PerfApiBridge, Probe};
+use kernel::kernels::{FlashinferAttnRectKernelConfig, FlashinferAttnRectKernelInput, FlashinferAttnRectSpec};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::SingleKernelOp;
 use crate::AttentionHeads;
 
 /// Each request of the current batch has rows_per_request query rows over a KV of length kv_len (the L1 Input has a single length;
@@ -16,7 +15,7 @@ pub fn rectangular_attention(name: &str, query: Tensor, key: Tensor, value: Tens
     let output_width = heads.query_heads.clone() * heads.head_dim.clone();
     assert_eq!(query_info.last_fixed_dimension().get(), output_width.get(), "{name}: {} must be query_heads·head_dim wide", query_info.name);
     let dtype: DType = query_info.dtype;
-    let description = RectangularAttentionOpDescription {
+    let description = RectangularAttention {
         config: FlashinferAttnRectKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -34,38 +33,26 @@ pub fn rectangular_attention(name: &str, query: Tensor, key: Tensor, value: Tens
     dsl::record_op(name, Box::new(description), vec![query, key, value], vec![output], vec![])[0]
 }
 
-struct RectangularAttentionOpDescription {
+#[derive(Clone, Debug)]
+struct RectangularAttention {
     config: FlashinferAttnRectKernelConfig,
     rows_per_request: u32,
     kv_len: RowCountSource,
 }
 
-impl OpDescription for RectangularAttentionOpDescription {
-    fn fold_key(&self) -> String {
-        format!("flashinfer_attn_rect {:?} rows_per_request={:?} kv_len={:?}", self.config, self.rows_per_request, self.kv_len)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<FlashinferAttnRectSpec>(call_name, config.compute_dtype())?;
-        let kernel = FlashinferAttnRectKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltRectangularAttentionOp { name, kernel, rows_per_request: self.rows_per_request, kv_len: self.kv_len }))
-    }
-}
+impl SingleKernelOp for RectangularAttention {
+    type Spec = FlashinferAttnRectSpec;
 
-struct BuiltRectangularAttentionOp {
-    name: String,
-    kernel: FlashinferAttnRectKernel,
-    rows_per_request: u32,
-    kv_len: RowCountSource,
-}
-
-impl BuiltOp for BuiltRectangularAttentionOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &FlashinferAttnRectKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> FlashinferAttnRectKernelInput {
         let num_requests = batch.request_count;
         let input = FlashinferAttnRectKernelInput { num_requests, q_len: self.rows_per_request, kv_len: batch.resolve_row_count(self.kv_len) };
-        eval_atomic_op(&self.kernel, input, active && num_requests > 0, evaluator);
+        input
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        batch.request_count > 0
     }
 }
+

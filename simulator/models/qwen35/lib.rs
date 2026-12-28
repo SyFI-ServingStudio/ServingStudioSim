@@ -470,6 +470,22 @@ mod tests {
         assert_eq!(inputs("gdn.mixed_decode_recurrent", "batch_size"), BTreeSet::from(["4".to_string()]));
     }
 
+    /// The launches the export lists: attention of each kind only with requests of that kind.
+    #[test]
+    fn attention_launches_only_with_its_requests() {
+        let model = build_config("qwen3_8_27b_nvfp4.json", &PerfApiBridge::structure_only()).unwrap();
+        for (prefills, decodes) in [(&[][..], &[100][..]), (&[(0, 64)], &[]), (&[(0, 64)], &[100])] {
+            let batch = (model.batch_rule)(&iteration(1, &[group(prefills, decodes)])).unwrap();
+            let launches = model.forward.slot_launches(&batch);
+            let launched = |call: &str| {
+                let slots = model.forward.tree().slots.iter().zip(&launches).filter(|(slot, _)| slot.name.ends_with(call));
+                slots.map(|(_, launches)| launches.is_some()).collect::<BTreeSet<_>>()
+            };
+            assert_eq!(launched("gqa.prefill_attention"), BTreeSet::from([!prefills.is_empty()]), "{prefills:?} {decodes:?}");
+            assert_eq!(launched("gqa.decode_attention"), BTreeSet::from([!decodes.is_empty()]), "{prefills:?} {decodes:?}");
+        }
+    }
+
     #[test]
     fn refuses_bad_steps() {
         assert_refuses_bad_steps(&build_config("qwen3_8_27b_nvfp4.json", &PerfApiBridge::structure_only()).unwrap(), MAX_MODEL_LEN);
