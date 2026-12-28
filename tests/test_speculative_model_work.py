@@ -203,10 +203,10 @@ def test_dflash2_geometry_needs_its_arch(tmp_path):
 
 def test_default_draft_depths_match_the_simulator_serde_defaults():
     """params.json omits a defaulted ``draft_tokens``; floors must resolve it to
-    the depth the simulator ran, so the hand copy tracks ``arch/config.rs``."""
+    the depth the simulator ran, so the hand copy tracks ``arch_selector/config.rs``."""
     import re
 
-    source = (ROOT / "simulator/src/arch/config.rs").read_text()
+    source = (ROOT / "simulator/src/arch_selector/config.rs").read_text()
     defaults = {
         name: int(value.replace("_", ""))
         for name, value in re.findall(r"const fn (\w+)\(\) -> u32 \{\s*([\d_]+)\s*\}", source)

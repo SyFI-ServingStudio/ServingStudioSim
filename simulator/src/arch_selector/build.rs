@@ -31,8 +31,8 @@ use crate::unison::deployment as unison;
 /// Build ONE iter-wise arch model from its selector, boxed as `dyn`. The
 /// model-only seam the offline `timing-predict` (iter arch) path uses (it evaluates
 /// [`IterwiseUnifiedModel`] directly, no worker/flow). The deployments do NOT box
-/// — they call the concrete `dense` / `dense_tp` / … builders above to keep their
-/// worker factories monomorphized (L4 §4.1). This single match is the only place
+/// — they call the concrete `arch::build` builders to keep their worker
+/// factories monomorphized (L4 §4.1). This single match is the only place
 /// the selector tag picks a builder.
 pub fn build_iter_model(
     sel: &IterArchSel,
@@ -704,7 +704,7 @@ mod tests {
             num_layers: None,
             sim_num_layers: None,
             fp8: false,
-            unison: false,
+            unison: true,
         }
     }
 
@@ -732,18 +732,31 @@ mod tests {
 
         assert_eq!(built.gpus_per_replica(), 4);
         assert_eq!(built.max_model_len(), 8_192);
-        // The target alone is 474 slots. A speculative iteration bills those
-        // plus five draft passes, so its cost log is a different shape and no
-        // consumer can read one as the other.
-        assert!(built.cost_log_manifest().slots.len() > 474);
+        // A speculative iteration bills the target's slots plus five draft
+        // passes, so its cost log is a different shape and no consumer can
+        // read one as the other.
+        let target = IterArchSel::Glm52VllmNvfp4DsaMoe {
+            model: glm52_model_spec(),
+            ep_size: 4,
+            nvl_num_gpu: 4,
+            max_model_len: 8192,
+            routing: RoutingKind::Uniform,
+            routing_seed: None,
+            mtp_mode: Glm52MtpMode::Off,
+            expert_popularity_file: None,
+            token_corpus_file: None,
+        };
+        let target = build_iter_model(&target, "NVIDIA B200", "test", &bridge).unwrap();
+        assert!(built.cost_log_manifest().slots.len() > target.cost_log_manifest().slots.len());
         assert_eq!(built.num_attn_shards(), 4);
     }
 
-    /// An arch block on `gpu` with `params`, its model config a `model/config/`
+    /// A DSL arch block on `gpu` with `params`, its model config a `model/config/`
     /// file named by stem.
     fn arch_block(gpu: &str, tag: &str, model: &str, params: serde_json::Value) -> ArchBlock {
         let mut arch = params.as_object().cloned().unwrap_or_default();
         arch.insert("type".into(), tag.into());
+        arch.insert("unison".into(), true.into());
         arch.insert(
             "model_config".into(),
             Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -4,6 +4,8 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
+use serde_json::{json, Value};
+
 use super::*;
 use crate::contract::{SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
 use crate::unison::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpCacheDtype, Qwen4ExpModelCfg};
@@ -12,9 +14,9 @@ use crate::unison::model::qwen4_exp::config::{Qwen4ExpDemand, Qwen4ExpVllmParall
 use crate::arch::qwen4_exp_vllm_nvfp4_gdn_qsa_moe::Qwen4ExpVllmSpeculativeModel;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::routing::RoutingDistribution;
-use crate::timing::{CoverageFlags, PerfApiBridge};
+use crate::timing::{CostNode, CoverageFlags, PerfApiBridge};
 use crate::unison::batch::BatchStep;
-use crate::unison::model::arch_comparison::{accepted, config_file, contexts, hub_file, missing_profile_rows, speculative_answers, Evaluated};
+use crate::unison::model::arch_comparison::{accepted, call_configs, call_inputs, call_ran, config_file, contexts, hub_file, missing_profile_rows, speculative_answers, Evaluated};
 use crate::unison::model::golden::Golden;
 
 const MAX_MODEL_LEN: u32 = 131_072;
@@ -304,6 +306,123 @@ fn clipped_verifies_are_classed_per_mixer() {
     let endpoints = batch.step(BatchStep::Named(super::batch::ENDPOINTS));
     assert_eq!(endpoints.decode_kv_lens(), [152, 5002, MAX_MODEL_LEN, MAX_MODEL_LEN]);
     assert_eq!((endpoints.token_count, endpoints.request_count, endpoints.replays_full_graph), (4, 4, true));
+}
+
+/// The shared experts run beside the routed ones up to 256 rows and after them above. vLLM fork: envs.py:299
+/// `VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD` = 256, compared with the padded rows in runner/shared_experts.py:104-116.
+#[test]
+fn shared_experts_leave_the_aux_stream_past_256_rows() {
+    // Without captured graphs no step is padded.
+    let deployment = Deployment::variant("no CUDA graph", |deployment| deployment.parallel.cudagraph_capture_sizes.clear());
+    let model = deployment.build_unison(false, &PerfApiBridge::structure_only());
+    let tree = model.forward_program().tree().clone();
+    // The shared-expert slots, on the aux stream (under a `Parallel` node) and off it.
+    let (mut concurrent, mut serial) = (BTreeSet::new(), BTreeSet::new());
+    let mut nodes = vec![(&tree.root, false)];
+    while let Some((node, on_stream)) = nodes.pop() {
+        match node {
+            CostNode::Leaf(slot) => {
+                let name = &tree.slots[*slot].name;
+                if name.contains(".moe.shared.") {
+                    if on_stream { &mut concurrent } else { &mut serial }.insert(*slot);
+                }
+            }
+            CostNode::Parallel { children, .. } => nodes.extend(children.iter().map(|child| (child, true))),
+            CostNode::Sum(children) | CostNode::Max { children, .. } => nodes.extend(children.iter().map(|child| (child, on_stream))),
+            CostNode::Scale { child, .. } | CostNode::Labeled { child, .. } => nodes.push((child, on_stream)),
+        }
+    }
+    assert!(!concurrent.is_empty() && concurrent.len() == serial.len(), "{concurrent:?} {serial:?}");
+    for rows in [1, 256, 257, 8192] {
+        let batch = step(3, &[(0, rows)], vec![]);
+        let evaluated = Evaluated::new(tree.clone(), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(&batch, slots, scratch, inputs));
+        let mut slots_at_all_rows = 0;
+        for (on_stream, slots) in [(true, &concurrent), (false, &serial)] {
+            for &slot in slots {
+                // The later MTP passes run one row per request, whatever the target runs.
+                let input = &evaluated.inputs[slot];
+                let slot_rows = input.get("m").unwrap_or_else(|| &input["num_tokens"]).as_u64().unwrap();
+                assert!(slot_rows == 1 || slot_rows == u64::from(rows), "{input}");
+                slots_at_all_rows += usize::from(slot_rows == u64::from(rows));
+                // On this bridge a kernel that ran is a flagged miss.
+                let ran = evaluated.slots[slot].coverage.contains(CoverageFlags::NO_COVERAGE);
+                assert_eq!(ran, on_stream == (slot_rows <= 256), "{} on_stream={on_stream} at {slot_rows} rows", tree.slots[slot].name);
+            }
+        }
+        assert!(slots_at_all_rows > 0, "{rows} rows");
+    }
+}
+
+/// The kernel shapes the Qwen3.8-Flash-Next capture runs (they are the profiled rows).
+#[test]
+fn shapes_match_the_profiled_rows() {
+    let model = Deployment::public().build_unison(false, &PerfApiBridge::structure_only());
+    let shapes = |call: &str, fields: &[&str]| call_configs(model.forward_program().tree(), call, fields);
+    let sorted = |rows: Value| rows.as_array().unwrap().iter().map(Value::to_string).collect::<BTreeSet<_>>();
+    // Hyper-connection mixers over four 2560-wide streams; the last one has no output gates.
+    assert_eq!(shapes("attn_hc.down", &["n", "k"]), json!([[336, 10240]]));
+    assert_eq!(shapes("mlp_hc.down", &["n", "k"]), json!([[336, 10240]]));
+    assert_eq!(shapes("final_mixer.down", &["n", "k"]), json!([[320, 10240]]));
+    assert_eq!(shapes("hidden_repeat", &["output_bytes_per_token"]), json!([[20480]]));
+    assert_eq!(shapes("head.lm_head", &["n", "k"]), json!([[248320, 2560]]));
+    assert_eq!(shapes("moe.routed", &["routing_method"]), json!([["renormalize_naive"]]));
+
+    // GDN: q and k 16 x 128, v and z 48 x 128; the state is 48 x 128 x 128.
+    assert_eq!(shapes("gdn.qkvz_proj", &["n", "k", "dtype"]), json!([[16384, 2560, "bf16"]]));
+    assert_eq!(shapes("gdn.ba_proj", &["n", "k"]), json!([[96, 2560]]));
+    assert_eq!(shapes("gdn.out_proj", &["n", "k"]), json!([[2560, 6144]]));
+    for (copy, elements) in [("verify_qkv_select", 10240), ("verify_beta_select", 48), ("verify_output_index_copy", 6144), ("state_gather", 786_432)] {
+        assert_eq!(shapes(&format!("gdn.{copy}"), &["row_elements"]), json!([[elements]]), "{copy}");
+    }
+    assert_eq!(shapes("gdn.output_gate_copy", &["input_bytes_per_token"]), json!([[12288]]));
+    assert_eq!(shapes("gdn.fused_verify.recurrent_norm", &["tokens_per_request"]), json!([[4]]));
+
+    // QSA. The target verifies four rows per request; the later draft passes decode one.
+    assert_eq!(shapes("qsa.qkv_proj", &["n", "k"]), json!([[13312, 2560]]));
+    assert_eq!(shapes("qsa.index_qk_proj", &["n", "k"]), json!([[640, 2560]]));
+    assert_eq!(shapes("qsa.o_proj", &["n", "k"]), json!([[2560, 6144]]));
+    assert_eq!(shapes("qsa.indexer.prepare", &["ring_size"]), json!([[8]]));
+    assert_eq!(shapes("qsa.attention.kv_append", &["block_size"]), json!([[3200]]));
+    assert_eq!(sorted(shapes("qsa.indexer.logits_decode", &["next_n"])), sorted(json!([[4], [1]])));
+
+    // PLE: 16 FP8 lookups 160 wide, a convolution over the 10240 stream channels.
+    assert_eq!(shapes("ple.lookup", &["num_heads", "head_dim", "table_rows", "weight_dtype"]), json!([[16, 160, 320_001_536, "fp8_e4m3"]]));
+    assert_eq!(shapes("ple.kv_proj", &["n", "k"]), json!([[12800, 2560]]));
+    assert_eq!(shapes("ple.conv_spec", &["channels", "dilation"]), json!([[10240, 3]]));
+    assert_eq!(shapes("ple.gate", &["hc_mult"]), json!([[4]]));
+    assert_eq!(shapes("ple.finalize_copy", &["input_bytes_per_token"]), json!([[2560]]));
+    assert_eq!(shapes("ple.dequant_cast", &["output_bytes_per_token"]), json!([[5120]]));
+}
+
+/// 5 requests x 4 rows replay the 24-row graph: the fused kernel skips the padded rows, the attention launches over 24 / 4 requests.
+#[test]
+fn a_verify_only_step_takes_the_fused_kernel_at_the_real_requests() {
+    let deployment = Deployment::public();
+    let model = deployment.build_unison(false, &PerfApiBridge::structure_only());
+    let verify = SpeculativeDecodeInput { kv_len: 5000, query_len: 4, committed_rows: 4 };
+    let input = step(3, &[], vec![verify; 5]);
+    let batch = model.batch_rules().iteration_batch(&input).unwrap();
+    assert_eq!((batch.token_count, batch.padded_token_count, batch.resolve_row_count(super::batch::LAUNCHED_DECODES)), (20, 24, 6));
+    let gdn = batch.step(BatchStep::Named(super::batch::GDN));
+    let rows = [super::batch::VERIFY_REQUESTS, super::batch::VERIFY_ROWS, super::batch::UNFUSED_VERIFY_REQUESTS, super::batch::PREFILL_REQUESTS];
+    assert_eq!(rows.map(|rows| gdn.resolve_row_count(rows)), [5, 20, 0, 0]);
+    let evaluated = Evaluated::new(model.forward_program().tree().clone(), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(&input, slots, scratch, inputs));
+    assert!(call_inputs(&evaluated, "gdn.fused_verify.recurrent_norm", "batch_size").iter().all(|requests| requests == 5));
+    assert!(call_ran(&evaluated, "gdn.fused_verify.recurrent_norm") && !call_ran(&evaluated, "gdn.verify.recurrent"));
+}
+
+/// vLLM's `_can_use_fused_gdn_mtp_decode`: at most 8 rows per request, and the value / key head ratios the kernel is compiled for.
+#[test]
+fn verify_past_the_fused_kernel_limits_takes_the_unfused_spec_path() {
+    let deployment = Deployment::public();
+    let supports = |value_heads: u32, verify_width: u32| {
+        super::gdn::supports_fused_verify(&Qwen4ExpModelCfg { gdn_value_heads: value_heads, gdn_key_heads: 16, ..deployment.model.clone() }, verify_width)
+    };
+    assert_eq!([8, 9].map(|width| supports(48, width)), [true, false]);
+    assert_eq!([1, 2, 3, 4, 6, 8].map(|ratio| supports(16 * ratio, 4)), [true, true, true, true, false, true]);
+    let model = Deployment::variant("draft 8", |deployment| deployment.parallel.draft_tokens = 8).build_unison(false, &PerfApiBridge::structure_only());
+    let batch = model.batch_rules().iteration_batch(&step(8, &[], vec![SpeculativeDecodeInput { kv_len: 5000, query_len: 9, committed_rows: 1 }; 3])).unwrap();
+    assert_eq!(batch.step(BatchStep::Named(super::batch::GDN)).resolve_row_count(super::batch::UNFUSED_VERIFY_REQUESTS), 3);
 }
 
 // ───────────────────────── 数值 ─────────────────────────

@@ -13,6 +13,8 @@ mod ffn;
 mod model;
 pub mod pipeline;
 #[cfg(test)]
+mod launch_tests;
+#[cfg(test)]
 mod tests;
 
 use std::ops::Range;

@@ -522,3 +522,306 @@ pub(crate) fn kv_cache_layout(attn_tp: u16, mtp_mode: Glm52MtpMode) -> KvCacheLa
         model,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
+
+    #[test]
+    fn state_and_topology_contracts_are_exact() {
+        // 78 latents of 576 B and 21 index keys of 132 B per rank, plus one
+        // of each for the MTP layer in either MTP mode.
+        let bytes = |mode| kv_cache_layout(4, mode).per_token_bytes();
+        assert_eq!(bytes(Glm52MtpMode::Off), 4 * (78 * 576 + 21 * 132));
+        assert_eq!(bytes(Glm52MtpMode::FullIndex), 4 * (79 * 576 + 22 * 132));
+        assert_eq!(
+            bytes(Glm52MtpMode::IndexShare),
+            bytes(Glm52MtpMode::FullIndex)
+        );
+    }
+
+    /// The fork's (892da082) "GPU KV cache size" and "Maximum concurrency for
+    /// N tokens per request" at TP4, without and with five MTP drafts. An
+    /// older vLLM gave every layer an index key (55,224 B per rank and token);
+    /// this one gives it only to the layers that compute top-k.
+    #[test]
+    fn kv_cache_layout_reproduces_vllms_logged_concurrency() {
+        use crate::worker::kv::{KvAccounting, KvAccountingOptions};
+        for (gib_per_rank, max_model_len, mtp_mode, logged_tokens, logged) in [
+            (41.58, 131_072, Glm52MtpMode::Off, 935_872, 7.14),
+            (35.26, 131_072, Glm52MtpMode::Off, 793_600, 6.05),
+            (34.49, 131_072, Glm52MtpMode::FullIndex, 764_992, 5.84),
+            (11.89, 8192, Glm52MtpMode::FullIndex, 263_616, 32.18),
+        ] {
+            let layout = kv_cache_layout(4, mtp_mode);
+            let budget = (gib_per_rank * f64::from(1u32 << 30)) as u64 * 4;
+            let tokens = budget / layout.per_token_bytes();
+            assert!(
+                (tokens as f64 / f64::from(logged_tokens) - 1.0).abs() < 0.005,
+                "{gib_per_rank} GiB {mtp_mode:?}: {tokens} vs {logged_tokens} tokens"
+            );
+            let options = KvAccountingOptions {
+                prefix_caching: true,
+                ..Default::default()
+            };
+            let accounting = KvAccounting::resolve(&layout, options, budget).unwrap();
+            let concurrency = accounting.concurrency_at(max_model_len);
+            assert!(
+                (concurrency / logged - 1.0).abs() < 0.005,
+                "{gib_per_rank} GiB {mtp_mode:?}: {concurrency} vs {logged}"
+            );
+            // `kv_cache.json` reports the same two numbers.
+            let report = accounting.report(Some(max_model_len as u32)).result;
+            assert_eq!(report.capacity_tokens, Some(tokens));
+            assert_eq!(report.max_concurrency_at_max_model_len, Some(concurrency));
+        }
+    }
+
+    fn group(prefill_tokens: u32, decode_lens: Vec<u32>, pairs: Vec<(u32, u32)>) -> ArchGroupInput {
+        let decode_tokens = decode_lens.len() as u32;
+        ArchGroupInput {
+            batch_tokens: prefill_tokens + decode_tokens,
+            prefill_tokens,
+            decode_tokens,
+            prefill_chunk_pairs: pairs,
+            decode_kv_lens: decode_lens,
+            total_kv_len: 0,
+        }
+    }
+
+    #[test]
+    fn input_lowering_preserves_each_prefill_request_boundary() {
+        let input = UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            groups: vec![group(5, vec![64, 91], vec![(3, 2), (0, 3)])],
+            tokens_per_source_rank: Vec::new(),
+            back_pass: None,
+        };
+        let normalized = normalize_input(&input, 4, 8_192).unwrap();
+        assert_eq!(normalized.total_tokens, 7);
+        assert_eq!(
+            normalized.groups[0]
+                .attention_input
+                .prefill_query_cache_pairs,
+            vec![(2, 5), (3, 3)]
+        );
+        let decode = normalized.groups[0]
+            .attention_input
+            .decode
+            .as_ref()
+            .unwrap();
+        assert_eq!(decode.batch_size, 2);
+        assert_eq!(decode.context_len, 91);
+        assert_eq!(decode.context_lens.as_deref(), Some(&[64, 91][..]));
+        assert!(!decode.requires_padding);
+        assert_eq!(normalized.groups[0].request_count, 4);
+        // Without speculation the sampler scores one row per request.
+        assert_eq!(normalized.groups[0].logits_rows, 4);
+        assert_eq!(
+            normalized.groups[0].endpoint_context_lens,
+            vec![5, 3, 64, 91]
+        );
+    }
+
+    fn speculative_input(
+        draft_tokens: u32,
+        prefill_chunk_pairs: Vec<(u32, u32)>,
+        decode_kv_lens: Vec<u32>,
+    ) -> SpeculativeArchInput {
+        let verify_width = draft_tokens + 1;
+        let prefill_tokens: u32 = prefill_chunk_pairs.iter().map(|&(_, append)| append).sum();
+        let decode_tokens = decode_kv_lens.len() as u32 * verify_width;
+        SpeculativeArchInput {
+            draft_tokens,
+            groups: vec![SpeculativeArchGroupInput {
+                batch_tokens: prefill_tokens + decode_tokens,
+                prefill_tokens,
+                decode_tokens,
+                prefill_chunk_pairs,
+                decode_requests: decode_kv_lens
+                    .iter()
+                    .map(|&kv_len| SpeculativeDecodeInput {
+                        kv_len,
+                        query_len: verify_width,
+                        committed_rows: verify_width,
+                    })
+                    .collect(),
+                total_kv_len: decode_kv_lens
+                    .iter()
+                    .map(|length| length.saturating_sub(verify_width))
+                    .sum(),
+            }],
+            tokens_per_source_rank: Vec::new(),
+            dsa_cp: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_verify_step_scores_every_drafted_row_not_one_row_per_request() {
+        // Two prefill requests and two decode requests, each verifying six
+        // rows. Billing the output head one row per request -- which is right
+        // when a decode step produces one token -- would undercount it by ten.
+        let input = speculative_input(5, vec![(3, 2), (0, 3)], vec![64, 91]);
+        let normalized =
+            normalize_speculative_input(&input, 5, 8_192, VerifyDecodeSplit::UniformQueryLength)
+                .unwrap();
+        let group = &normalized.groups[0];
+
+        assert_eq!(group.batch_tokens, 5 + 12);
+        assert_eq!(group.request_count, 4);
+        assert_eq!(group.logits_rows, 2 + 12);
+
+        // The attention section still sees two decode requests, at their own
+        // KV lengths: the verify width multiplies query rows, not requests.
+        let decode = group.attention_input.decode.as_ref().unwrap();
+        assert_eq!(decode.batch_size, 2);
+        assert_eq!(decode.context_lens.as_deref(), Some(&[64, 91][..]));
+        assert_eq!(group.attention_input.num_new_tokens, 17);
+    }
+
+    #[test]
+    fn a_verify_clipped_at_the_model_limit_runs_its_rows_on_the_prefill_path() {
+        // vLLM clips a request at the context limit to the rows that leave its
+        // sampled position inside max_model_len. The ragged row bills exactly
+        // its queries and every one is scored, but it leaves the uniform
+        // decode launch to the full-width requests.
+        let mut input = speculative_input(5, vec![], vec![64, 91]);
+        let group = &mut input.groups[0];
+        group.decode_requests.push(SpeculativeDecodeInput {
+            kv_len: 8_191,
+            query_len: 2,
+            committed_rows: 2,
+        });
+        group.decode_tokens += 2;
+        group.batch_tokens += 2;
+        group.total_kv_len += 8_189;
+        let normalized =
+            normalize_speculative_input(&input, 5, 8_192, VerifyDecodeSplit::UniformQueryLength)
+                .unwrap();
+        let group = &normalized.groups[0];
+
+        assert_eq!(group.batch_tokens, 14);
+        assert_eq!(group.request_count, 3);
+        assert_eq!(group.logits_rows, 14);
+        assert_eq!(group.endpoint_context_lens, vec![64, 91, 8_191]);
+        assert_eq!(
+            group.attention_input.prefill_query_cache_pairs,
+            vec![(2, 8_191)]
+        );
+        let decode = group.attention_input.decode.as_ref().unwrap();
+        assert_eq!(decode.batch_size, 2);
+        assert_eq!(decode.context_lens.as_deref(), Some(&[64, 91][..]));
+        assert_eq!(group.attention_input.num_new_tokens, 14);
+    }
+
+    #[test]
+    fn speculative_input_must_match_the_depth_the_tree_was_compiled_for() {
+        let input = speculative_input(5, vec![], vec![64]);
+        assert!(normalize_speculative_input(
+            &input,
+            3,
+            8_192,
+            VerifyDecodeSplit::UniformQueryLength
+        )
+        .is_err());
+
+        // A ragged verify row away from max_model_len is not a shape the
+        // scheduler produces.
+        let mut ragged = speculative_input(5, vec![], vec![64, 91]);
+        ragged.groups[0].decode_requests[1].query_len = 4;
+        ragged.groups[0].decode_tokens = 10;
+        ragged.groups[0].batch_tokens = 10;
+        assert!(normalize_speculative_input(
+            &ragged,
+            5,
+            8_192,
+            VerifyDecodeSplit::UniformQueryLength
+        )
+        .is_err());
+
+        // A request cannot verify further back than it has KV for.
+        let mut short = speculative_input(5, vec![], vec![64]);
+        short.groups[0].decode_requests[0].kv_len = 5;
+        assert!(normalize_speculative_input(
+            &short,
+            5,
+            8_192,
+            VerifyDecodeSplit::UniformQueryLength
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn input_validation_rejects_wrong_group_count_and_context() {
+        let too_many_groups = UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            groups: vec![ArchGroupInput::default(); 2],
+            tokens_per_source_rank: Vec::new(),
+            back_pass: None,
+        };
+        assert!(normalize_input(&too_many_groups, 4, 8_192).is_err());
+
+        let bad_prefill = UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            groups: vec![group(1, vec![], vec![(0, 2)])],
+            tokens_per_source_rank: Vec::new(),
+            back_pass: None,
+        };
+        assert!(normalize_input(&bad_prefill, 4, 8_192).is_err());
+
+        let too_long = UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            groups: vec![group(0, vec![8_193], vec![])],
+            tokens_per_source_rank: Vec::new(),
+            back_pass: None,
+        };
+        assert!(normalize_input(&too_long, 4, 8_192).is_err());
+    }
+
+    #[test]
+    fn a_batch_fits_one_sparse_attention_launch_or_is_rejected() {
+        // 65535 rows run: one prefill of 65000 plus 535 decodes.
+        let fits = UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            groups: vec![group(65_000, vec![100_000; 535], vec![(0, 65_000)])],
+            tokens_per_source_rank: Vec::new(),
+            back_pass: None,
+        };
+        assert!(normalize_input(&fits, 4, 202_752).is_ok());
+
+        let over = UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            groups: vec![group(65_000, vec![100_000; 536], vec![(0, 65_000)])],
+            tokens_per_source_rank: Vec::new(),
+            back_pass: None,
+        };
+        let reason = normalize_input(&over, 4, 202_752).unwrap_err();
+        assert!(reason.contains("65536 token rows"), "{reason}");
+    }
+
+    /// Catches a one-token append after a cached prefix (a full prefix hit or
+    /// a P/D-transferred request) billed as a prefill, which runs the DSA
+    /// prefill indexer over its whole context.
+    #[test]
+    fn a_one_token_append_after_a_prefix_runs_as_a_decode() {
+        let plain = attention_input(vec![(1, 70_001), (1, 1), (64, 564)], vec![9_000], 1, true);
+        assert_eq!(plain.prefill_query_cache_pairs, [(1, 1), (64, 564)]);
+        let decode = plain.decode.unwrap();
+        assert_eq!(decode.batch_size, 2);
+        assert_eq!(decode.context_len, 70_001);
+        assert_eq!(decode.context_lens, Some(vec![9_000, 70_001]));
+        assert_eq!(plain.num_new_tokens, 1 + 64 + 2);
+
+        // A varlen verify bills the admitted request a whole uniform row group.
+        let verify = attention_input(vec![(1, 70_001)], vec![9_000], 4, true);
+        assert!(verify.prefill_query_cache_pairs.is_empty());
+        assert_eq!(verify.decode.unwrap().batch_size, 2);
+        assert_eq!(verify.num_new_tokens, 8);
+
+        // A uniform-length verify keeps it a prefill.
+        let uniform = attention_input(vec![(1, 70_001)], vec![9_000], 4, false);
+        assert_eq!(uniform.prefill_query_cache_pairs, [(1, 70_001)]);
+        assert_eq!(uniform.num_new_tokens, 1 + 4);
+    }
+}

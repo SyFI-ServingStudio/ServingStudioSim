@@ -3,7 +3,7 @@
     python -m profiling.program_exec.coverage [--json]
 
 一个 op 是一个 ``OpDescription``；它的 ``build`` 建出的 L1 kernel 就是它可能发射的 kind。直接建的和
-经 ``crate::op`` 的复合 op 建的都算。它的 kind 全都由适配器覆盖才算能执行；几个 kind 合成的适配器
+经 ``unison/op/compound`` 的复合 op 建的都算。它的 kind 全都由适配器覆盖才算能执行；几个 kind 合成的适配器
 只在 op 有这全部几个 kind 时才算。只有 ``elementwise`` 的 op 另算：它执行的是字节数相同的占位，除非
 case 的替换表给出真实 kernel。
 
@@ -47,9 +47,9 @@ def kernel_kinds() -> dict[str, str]:
 
 
 def _composite_ops() -> dict[str, str]:
-    """``crate::op`` 的复合 op 名 → 它全部 impl 块的源码。"""
+    """``unison/op/compound`` 的复合 op 名 → 它全部 impl 块的源码。"""
     sources: dict[str, str] = {}
-    for path in sorted((SOURCE / "op").rglob("*.rs")):
+    for path in sorted((SOURCE / "unison" / "op" / "compound").rglob("*.rs")):
         for head, body in _blocks(path.read_text(encoding="utf-8")):
             name = re.search(r"(?:for )?(\w+)$", head).group(1)
             sources[name] = sources.get(name, "") + body

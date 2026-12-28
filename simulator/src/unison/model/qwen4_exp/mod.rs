@@ -16,6 +16,8 @@ mod moe;
 mod qsa;
 mod residual;
 #[cfg(test)]
+mod mixer_tests;
+#[cfg(test)]
 mod tests;
 
 pub use model::{build, UnisonQwen4ExpModel};

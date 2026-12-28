@@ -228,3 +228,28 @@ pub fn split_balanced_decode(kv_lens: &[u32]) -> (Vec<u32>, Vec<u32>, Vec<u32>) 
         .collect();
     (main, tier0, tier1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn balanced_decode_splits_skewed_global_batches_only() {
+        // Uniform batch: no row > 2 * mean -> all stay in main.
+        let (main, t0, t1) = split_balanced_decode(&[4096; 16]);
+        assert_eq!(main.len(), 16);
+        assert!(t0.is_empty());
+        assert!(t1.is_empty());
+
+        // Skewed batch: 4 very long requests among 16 short ones.
+        let mut skewed = vec![512u32; 16];
+        skewed[2] = 65536;
+        skewed[5] = 40000;
+        skewed[9] = 35000;
+        skewed[12] = 30000;
+        let (main, t0, t1) = split_balanced_decode(&skewed);
+        assert_eq!(t0, vec![65536]);
+        assert_eq!(t1, vec![40000, 35000, 30000]);
+        assert_eq!(main.len(), 12);
+    }
+}

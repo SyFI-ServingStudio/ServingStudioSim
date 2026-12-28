@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use crate::contract::{ArchGroupInput, IterwiseUnifiedModel, SpeculativeUnifiedModel, UnifiedArchInput};
 use crate::unison::model::golden::Golden;
 use crate::unison::model::iterwise::UnisonIterwiseModel;
-use crate::timing::{CostManifest, CostNode, CostTree, FlatCostNode, LeafMetrics, PerfApiBridge, SlotInput};
+use crate::timing::{CostManifest, CostNode, CostTree, CoverageFlags, FlatCostNode, LeafMetrics, PerfApiBridge, SlotInput};
 
 /// 一边的一次求值。
 pub struct Evaluated {
@@ -71,7 +71,7 @@ pub fn section_evaluated(manifest: &CostManifest, eval: impl FnOnce(&mut Vec<Lea
     Evaluated { tree, slots, inputs: inputs.iter().map(|input| serde_json::to_value(input).unwrap()).collect(), total }
 }
 
-/// Every answer of the iter-wise contract that takes no batch (`arch::contract::IterwiseUnifiedModel`). The report has the weights'
+/// Every answer of the iter-wise contract that takes no batch (`contract::IterwiseUnifiedModel`). The report has the weights'
 /// placement and bytes; the manifest and the evaluations are compared on their own.
 pub fn iterwise_answers(model: &dyn IterwiseUnifiedModel) -> Value {
     json!({
@@ -318,4 +318,42 @@ pub fn exact_totals(node: &CostNode, slots: &[LeafMetrics]) -> [f64; 3] {
         CostNode::Scale { n, child } => exact_totals(child, slots).map(|total| total * f64::from(*n)),
         CostNode::Labeled { child, .. } => exact_totals(child, slots),
     }
+}
+
+/// Whether a slot belongs to the call: its name is the call's, after the model prefix.
+fn is_slot_of(slot_name: &str, call: &str) -> bool {
+    slot_name.strip_suffix(call).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+}
+
+/// These fields of the kernel configs of one call, Dims as plain numbers: one row per different config, in slot order.
+pub fn call_configs(tree: &CostTree, call: &str, fields: &[&str]) -> Value {
+    let mut rows: Vec<Value> = Vec::new();
+    for slot in tree.slots.iter().filter(|slot| is_slot_of(&slot.name, call)) {
+        let config = config_values(&slot.kernel_config);
+        let row: Value = fields.iter().map(|&field| config.get(field).unwrap_or_else(|| panic!("{call} has no config field {field}")).clone()).collect();
+        if !rows.contains(&row) {
+            rows.push(row);
+        }
+    }
+    assert!(!rows.is_empty(), "no slot of call {call}");
+    rows.into()
+}
+
+/// One Input field of every slot of one call that ran (at least one must), in slot order.
+pub fn call_inputs(evaluated: &Evaluated, call: &str, field: &str) -> Vec<Value> {
+    let values: Vec<Value> =
+        ran_slots(evaluated, call).map(|index| evaluated.inputs[index].get(field).unwrap_or_else(|| panic!("{call} has no Input field {field}")).clone()).collect();
+    assert!(!values.is_empty(), "{call} did not run");
+    values
+}
+
+/// Whether any slot of the call ran. Without a profile.db a slot that ran takes no time but is marked as not covered.
+pub fn call_ran(evaluated: &Evaluated, call: &str) -> bool {
+    ran_slots(evaluated, call).next().is_some()
+}
+
+fn ran_slots<'a>(evaluated: &'a Evaluated, call: &'a str) -> impl Iterator<Item = usize> + 'a {
+    assert!(evaluated.tree.slots.iter().any(|slot| is_slot_of(&slot.name, call)), "no slot of call {call}");
+    let ran = |metrics: &LeafMetrics| metrics.m.time_ms > 0.0 || metrics.coverage.contains(CoverageFlags::NO_COVERAGE);
+    (0..evaluated.slots.len()).filter(move |&index| is_slot_of(&evaluated.tree.slots[index].name, call) && ran(&evaluated.slots[index]))
 }

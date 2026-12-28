@@ -350,3 +350,70 @@ fn name(source: RowCountSource) -> &'static str {
         other => panic!("{other:?} 不是部署给的行数"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::unison::batch::BatchStep;
+    use crate::unison::model::minimax_m4::tests::parallel;
+
+    fn rules(tensor_parallel_size: u16, draft_tokens: u32) -> BatchRules {
+        let parallel = MinimaxM4Parallel { draft_tokens, ..parallel(tensor_parallel_size, 1) };
+        BatchRules { parallel, block_tokens: 16, selected_blocks: 128, index_pool_tokens: 4, draft_window: 2048, kv_in_host_memory: false }
+    }
+
+    fn decodes(contexts: &[u32]) -> Vec<DecodeRequest> {
+        contexts.iter().map(|&context| DecodeRequest::single(context)).collect()
+    }
+
+    /// Segments tile each chunk in order, never split a compressor window, and start one rank later per request.
+    #[test]
+    fn chunks_split_on_index_windows_and_rotate_over_the_ranks() {
+        let ranks: Vec<_> = rules(8, 0).split_chunks(&[(100, 64), (6, 17), (40, 1)], 8).into_iter().map(|step| step.batch).collect();
+        assert_eq!(ranks[0].prefill_chunk_pairs, [(100, 8), (20, 3)]);
+        assert_eq!(ranks[7].prefill_chunk_pairs, [(156, 8), (16, 4)]);
+        // The one-row chunk is its last segment.
+        assert_eq!(ranks[1].prefill_chunk_pairs.last(), Some(&(40, 1)));
+        assert_eq!(ranks.iter().map(|rank| rank.token_count).sum::<u32>(), 64 + 17 + 1);
+        assert_eq!(ranks.iter().map(|rank| rank.request_count).collect::<Vec<_>>(), [1, 1, 0, 0, 0, 0, 0, 1]);
+        let mut second: Vec<(u32, u32)> = ranks.iter().flat_map(|rank| rank.prefill_chunk_pairs.iter().copied()).filter(|chunk| (6..23).contains(&chunk.0)).collect();
+        second.sort_unstable();
+        let mut next = 6;
+        for (start, rows) in second {
+            assert_eq!(start, next);
+            assert!(start == 6 || start % 4 == 0);
+            next = start + rows;
+        }
+        assert_eq!(next, 6 + 17);
+    }
+
+    /// The last rank's slice reaches the end of every chunk and takes the longest decode request of each round.
+    #[test]
+    fn rows_split_prices_the_last_slice_at_full_context() {
+        // ceil(100 / 8) = 13 rows up to context 1100, and one of the 5 rows up to context 5.
+        let chunks = IterationBatch { prefill_chunk_pairs: vec![(1000, 100), (0, 5)], ..IterationBatch::default() };
+        let batch = rules(8, 0).with_indexer_slice(chunks);
+        assert_eq!(batch.step(BatchStep::Named(INDEXER_SLICE)).prefill_chunk_pairs, [(1087, 13), (4, 1)]);
+        assert_eq!(batch.resolve_row_count(INDEXER_SLICE_ROWS), 14);
+        // Five requests of two rows on four ranks: the last rank takes the longest and, one round later, the shortest.
+        let batch = rules(4, 1).with_indexer_slice(IterationBatch { decode_requests: decodes(&[10, 50, 30, 20, 40]), ..IterationBatch::default() });
+        assert_eq!(batch.step(BatchStep::Named(INDEXER_SLICE)).decode_kv_lens(), [50, 10]);
+        assert_eq!(batch.resolve_row_count(INDEXER_SLICE_ROWS), 4);
+        // One rank keeps the whole step.
+        let batch = rules(1, 0).with_indexer_slice(IterationBatch { prefill_chunk_pairs: vec![(7, 64)], ..IterationBatch::default() });
+        assert_eq!(batch.step(BatchStep::Named(INDEXER_SLICE)).prefill_chunk_pairs, [(7, 64)]);
+    }
+
+    /// 262144 tokens = 16384 blocks, 2048 per rank; top-128 spreads 16 selected blocks (256 tokens) per rank. A 640-token context: 40
+    /// blocks, 5 per rank, all selected.
+    #[test]
+    fn local_shares_follow_the_block_sharding() {
+        let batch = rules(8, 7).with_context_shards(IterationBatch { decode_requests: decodes(&[262_144, 640]), padded_token_count: 16, ..IterationBatch::default() });
+        let contexts = |name| batch.step(BatchStep::Named(name)).decode_kv_lens();
+        assert_eq!(contexts(LOCAL_CONTEXTS), [32_768, 80]);
+        assert_eq!(contexts(ATTENDED_CONTEXTS), [256, 80]);
+        // The merge sees 8 lists of min(2048, 128) candidates.
+        assert_eq!(batch.resolve_row_count(MERGED_CANDIDATES), 1024);
+        assert_eq!(batch.resolve_row_count(OWN_CACHE_ROWS), 2);
+    }
+}

@@ -170,7 +170,7 @@ pub struct GroupInputLog {
     /// Raw speculative request geometry, absent for ordinary execution.
     pub speculative_geometry: Option<SpeculativeGeometryLog>,
     /// Per decode request KV length, logged only for models that opt in
-    /// ([`IterwiseUnifiedModel::logs_decode_kv_lens`](crate::arch::IterwiseUnifiedModel::logs_decode_kv_lens)).
+    /// ([`IterwiseUnifiedModel::logs_decode_kv_lens`](crate::contract::IterwiseUnifiedModel::logs_decode_kv_lens)).
     pub decode_kv_lens: Option<Vec<u32>>,
 }
 

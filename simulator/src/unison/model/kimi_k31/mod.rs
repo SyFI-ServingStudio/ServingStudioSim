@@ -19,6 +19,8 @@ mod mla;
 mod model;
 mod moe;
 #[cfg(test)]
+mod launch_tests;
+#[cfg(test)]
 mod tests;
 
 pub use model::{build, UnisonKimiK31Model};

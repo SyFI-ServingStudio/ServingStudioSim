@@ -143,7 +143,7 @@ pub struct Dflash2DraftAttnLog {
 }
 
 /// SGLang HiSparse's analytic host -> device miss copy for one attention DP
-/// rank in one step (`arch::hisparse`): the rank's decode requests, how many
+/// rank in one step (`unison::op::hisparse`): the rank's decode requests, how many
 /// overflow the device buffer, their summed context, the misses per layer
 /// summed over requests, and the bytes copied over all layers. The slot's time
 /// is the exposed share of that copy.
@@ -408,4 +408,33 @@ log_inputs! {
     NcclReduce  => NcclReduceKernelInput,
     RowScatterGather => RowScatterGatherKernelInput,
     KdaCpStateExchange => KdaCpStateExchangeKernelInput,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_prefill_log_serializes_the_complete_pair_vector() {
+        let slot: SlotInput = DsaIndexerPrefillLog {
+            prefill_query_key_pairs: vec![(1, 1), (128, 2049)],
+        }
+        .into();
+        assert_eq!(
+            serde_json::to_value(slot).unwrap(),
+            serde_json::json!({"prefill_query_key_pairs":[[1,1],[128,2049]]})
+        );
+    }
+
+    #[test]
+    fn aggregate_prefill_slot_input_serializes_the_complete_pair_vector() {
+        let slot: SlotInput = DsaSparseMlaPrefillLog {
+            prefill_query_cache_pairs: vec![(1, 1), (128, 2049)],
+        }
+        .into();
+        assert_eq!(
+            serde_json::to_value(slot).unwrap(),
+            serde_json::json!({"prefill_query_cache_pairs":[[1,1],[128,2049]]})
+        );
+    }
 }

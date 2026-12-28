@@ -8,5 +8,7 @@ pub mod moe;
 pub mod speculative;
 #[cfg(test)]
 mod speculative_tests;
+#[cfg(test)]
+mod tests;
 
 pub use model::{build, UnisonGlm53FlashDpEpModel};

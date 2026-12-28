@@ -48,7 +48,7 @@
 //! A decode request's keys are `floor(context / ratio)` of its rows' mean
 //! context; the kernels take the request count and that key window.
 //!
-//! Not priced here (the KV worklet's, [`crate::worklet::deepseek_v41_deepinfer_kv`]):
+//! Not priced here (the KV path's):
 //! `_get_candidate_compact_lens_kernel` (once per step, first consumer),
 //! `restore_candidate_indices_inplace` (after each consumer top-k) and
 //! `convert_kv_index`.

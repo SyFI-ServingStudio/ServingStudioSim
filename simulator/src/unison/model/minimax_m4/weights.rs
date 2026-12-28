@@ -362,7 +362,7 @@ pub fn dspark_draft_weights(draft: &DsparkConfig, tp: u32, dp: u32) -> ModelWeig
 
 #[cfg(test)]
 mod tests {
-    use crate::arch::minimax_m4_ep_moe_dspark::tests::{load_draft, load_target};
+    use crate::unison::model::minimax_m4::tests::{load_draft, load_target};
     use crate::unison::model::minimax_m4::weights::*;
 
     fn report(layout: &WeightLayout) -> serde_json::Value {

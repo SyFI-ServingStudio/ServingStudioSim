@@ -34,3 +34,13 @@ mod pipeline_tests;
 mod all_to_all_tests;
 #[cfg(test)]
 mod sglang_tensor_parallel_tests;
+#[cfg(test)]
+mod tensor_parallel_program_tests;
+#[cfg(test)]
+mod data_parallel_program_tests;
+#[cfg(test)]
+mod pipeline_program_tests;
+#[cfg(test)]
+mod sglang_program_tests;
+#[cfg(test)]
+mod all_to_all_program_tests;

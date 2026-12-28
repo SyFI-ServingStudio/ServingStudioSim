@@ -342,3 +342,129 @@ pub(crate) fn deepinfer_target_graph(
     target.replay = None;
     target.deferred = false;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch_selector::config::ModelSpec;
+    use crate::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
+    use crate::unison::model::deepseek_v41::config::{
+        kv_cache_layout, vllm_default_cudagraph_capture_sizes, DeepseekV41ModelCfg, MAX_NUM_SEQS,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn graph_sizes_follow_deepinfer() {
+        // build_graph_batch_sizes(384, 32) and (64, 8).
+        let target = graph_sizes(384, 32);
+        assert_eq!(&target[..6], &[1, 2, 4, 8, 16, 32]);
+        assert_eq!(target.last(), Some(&384));
+        assert_eq!(graph_for(&target, 380), Some(384));
+        assert_eq!(graph_for(&target, 33), Some(64));
+        assert_eq!(graph_for(&target, 385), None);
+        let draft = graph_sizes(64, 8);
+        assert_eq!(draft, vec![1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64]);
+        // interval past max collapses to the max.
+        assert_eq!(graph_sizes(6, 8), vec![1, 2, 4, 6]);
+    }
+
+    const CONFIG: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/model/config/deepseek_v41_flash.json"
+    );
+
+    fn model_cfg() -> DeepseekV41ModelCfg {
+        let spec = ModelSpec {
+            model_config: CONFIG.into(),
+            num_layers: None,
+            sim_num_layers: None,
+            fp8: true,
+            unison: false,
+        };
+        DeepseekV41ModelCfg::from_json(Path::new(CONFIG), &spec).unwrap()
+    }
+
+    /// The DP4 DSpark capture's per-rank pool: 493,892 blocks of the TP1
+    /// stride logged 270.92x at 131,072 tokens (35,510,374 tokens).
+    #[test]
+    fn kv_cache_layout_reproduces_the_dp4_dspark_pool() {
+        use crate::worker::kv::{KvAccounting, KvAccountingOptions};
+        let dspark = DsparkCfg::from_json(Path::new(CONFIG)).unwrap();
+        let layout = kv_cache_layout(&model_cfg(), 1, dspark.num_draft_layers);
+        let block = layout.engine.fixed_device_bytes;
+        let options = KvAccountingOptions {
+            max_in_flight_tokens: Some(2 * 2048),
+            ..Default::default()
+        };
+        let accounting = KvAccounting::resolve(&layout, options, 493_892 * block).unwrap();
+        let concurrency = accounting.concurrency_at(131_072);
+        assert!(
+            (concurrency / 270.92 - 1.0).abs() < 0.005,
+            "{concurrency} vs 270.92"
+        );
+    }
+
+    fn group(decode: &[(u32, u32)]) -> SpeculativeArchGroupInput {
+        let decode_tokens = decode.iter().map(|&(_, q)| q).sum();
+        SpeculativeArchGroupInput {
+            batch_tokens: decode_tokens,
+            prefill_tokens: 0,
+            decode_tokens,
+            prefill_chunk_pairs: Vec::new(),
+            decode_requests: decode
+                .iter()
+                .map(|&(kv_len, query_len)| SpeculativeDecodeInput {
+                    kv_len,
+                    query_len,
+                    committed_rows: query_len,
+                })
+                .collect(),
+            total_kv_len: 0,
+        }
+    }
+
+    #[test]
+    fn ranks_pad_the_draft_to_the_busiest_rank_and_idle_ranks_run_the_dummy() {
+        let input = SpeculativeArchInput {
+            draft_tokens: 5,
+            groups: vec![
+                group(&[(1000, 6); 5]),
+                group(&[(2000, 6)]),
+                group(&[]),
+                group(&[(3000, 6); 2]),
+            ],
+            tokens_per_source_rank: Vec::new(),
+            dsa_cp: Vec::new(),
+        };
+        let (target, ranks, draft) = normalize_dp_dspark_input(
+            &DeepseekV41CudaGraphs::new(
+                &vllm_default_cudagraph_capture_sizes(2048),
+                MAX_NUM_SEQS,
+                &[6],
+            ),
+            None,
+            &input,
+            5,
+            131_072,
+            None,
+        )
+        .unwrap();
+        // The target: the idle rank's dummy is one verify-width request, so
+        // the step stays a FULL graph at the busiest rank's six requests.
+        assert_eq!(target.mode, GraphMode::Full);
+        assert!(target.full.ranks.iter().all(|rank| rank.rows == 36));
+        // The draft: every rank at the six-request graph, 30 rows.
+        assert!(ranks
+            .iter()
+            .all(|rank| rank.requests == 6 && rank.layer.rows == 30));
+        assert_eq!(draft.exchange.collective_tokens, vec![30; 4]);
+        assert_eq!(
+            ranks
+                .iter()
+                .map(|rank| rank.logits_rows)
+                .collect::<Vec<_>>(),
+            vec![30, 6, 0, 12]
+        );
+        assert_eq!(ranks[2].layer.attention.decode_kv_lens.len(), 5);
+    }
+}

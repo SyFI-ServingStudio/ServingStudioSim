@@ -254,3 +254,159 @@ pub(crate) fn normalize_dspark_input(
     };
     Ok((target, step.decode.len() as u32, draft, plumbing))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch_selector::config::ModelSpec;
+    use crate::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
+    use crate::unison::model::deepseek_v41::config::{
+        kv_cache_layout, kv_groups, vllm_default_cudagraph_capture_sizes, MAX_NUM_SEQS,
+    };
+
+    const CONFIG: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/model/config/deepseek_v41_flash.json"
+    );
+
+    fn model_cfg() -> DeepseekV41ModelCfg {
+        let spec = ModelSpec {
+            model_config: CONFIG.into(),
+            num_layers: None,
+            sim_num_layers: None,
+            fp8: true,
+            unison: false,
+        };
+        DeepseekV41ModelCfg::from_json(Path::new(CONFIG), &spec).unwrap()
+    }
+
+    fn dspark() -> DsparkCfg {
+        DsparkCfg::from_json(Path::new(CONFIG)).unwrap()
+    }
+
+    fn uniform(experts: usize, layers: usize) -> ExpertDemand {
+        ExpertDemand::Popularity {
+            layerwise_global_ppm: vec![vec![1_000_000 / experts as u32; experts]; layers],
+        }
+    }
+
+    #[test]
+    fn checkpoint_dspark_fields_load() {
+        assert_eq!(
+            dspark(),
+            DsparkCfg {
+                num_draft_layers: 3,
+                block_size: 5,
+                target_layer_ids: vec![37, 38, 39],
+                markov_rank: 256,
+                num_experts: 128,
+                top_k: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn draft_tokens_must_be_the_dspark_block() {
+        assert!(check_draft(&dspark(), &uniform(128, 1), 5).is_ok());
+        assert!(check_draft(&dspark(), &uniform(128, 1), 4).is_err());
+    }
+
+    #[test]
+    fn kv_groups_follow_the_captured_groups() {
+        // vLLM logs `kv cache group sizes (32 x6, 128, 8)`: six SWA groups,
+        // one packed full group, one compressor-ring group.
+        let groups = kv_groups(&model_cfg(), dspark().num_draft_layers);
+        assert_eq!((groups.swa, groups.full, groups.ring), (6, 1, 1));
+    }
+
+    /// The TP4 DSpark capture's KV pool: 566,723 blocks per rank of
+    /// 152,064 B logged "GPU KV cache size: 40,746,855 tokens, Maximum
+    /// concurrency for 131,072 tokens per request: 310.87x". The draft adds three SWA layers
+    /// to the target's 40 (six 32-token SWA groups instead of five).
+    #[test]
+    fn kv_cache_layout_reproduces_the_dspark_capture_pool() {
+        use crate::worker::kv::{KvAccounting, KvAccountingOptions};
+        let layout = kv_cache_layout(&model_cfg(), 4, dspark().num_draft_layers);
+        let block = 152_064_u64;
+        assert_eq!(layout.engine.fixed_device_bytes, 4 * block);
+        let options = KvAccountingOptions {
+            max_in_flight_tokens: Some(2 * 2048),
+            ..Default::default()
+        };
+        let budget = 4 * 566_723 * block;
+        let accounting = KvAccounting::resolve(&layout, options, budget).unwrap();
+        let concurrency = accounting.concurrency_at(131_072);
+        let logged = 310.87;
+        assert!(
+            (concurrency / logged - 1.0).abs() < 0.005,
+            "{concurrency} vs {logged}"
+        );
+    }
+
+    fn step(decode: &[(u32, u32)], prefill: &[(u32, u32)]) -> SpeculativeArchInput {
+        let decode_requests: Vec<_> = decode
+            .iter()
+            .map(|&(kv_len, query_len)| SpeculativeDecodeInput {
+                kv_len,
+                query_len,
+                committed_rows: query_len,
+            })
+            .collect();
+        let prefill_tokens = prefill.iter().map(|&(_, a)| a).sum();
+        let decode_tokens = decode.iter().map(|&(_, q)| q).sum();
+        SpeculativeArchInput {
+            draft_tokens: 5,
+            groups: vec![SpeculativeArchGroupInput {
+                batch_tokens: prefill_tokens + decode_tokens,
+                prefill_tokens,
+                decode_tokens,
+                prefill_chunk_pairs: prefill.to_vec(),
+                decode_requests,
+                total_kv_len: 0,
+            }],
+            tokens_per_source_rank: Vec::new(),
+            dsa_cp: Vec::new(),
+        }
+    }
+
+    fn graphs() -> DeepseekV41CudaGraphs {
+        DeepseekV41CudaGraphs::new(
+            &vllm_default_cudagraph_capture_sizes(2048),
+            MAX_NUM_SEQS,
+            &[6],
+        )
+    }
+
+    #[test]
+    fn draft_runs_five_rows_per_padded_request_and_context_kv_every_target_row() {
+        let (target, decode, draft, plumbing) = normalize_dspark_input(
+            &graphs(),
+            &step(&[(1000, 6); 3], &[(0, 200)]),
+            5,
+            131_072,
+            None,
+        )
+        .unwrap();
+        assert_eq!(decode, 3);
+        assert_eq!(target.logits_rows, 1 + 18);
+        assert_eq!(draft.context_tokens, 218);
+        // Four requests run the four-request draft graph.
+        assert_eq!((draft.requests, draft.rows), (4, 20));
+        assert_eq!(draft.attention.decode_kv_lens.len(), 20);
+        // The plumbing sees the live requests, the padded verify rows and the
+        // draft graph's shapes.
+        assert_eq!(plumbing.requests, 4);
+        assert_eq!(plumbing.contexts, vec![200, 1000, 1000, 1000]);
+        assert_eq!(plumbing.padded_tokens, target.full.rows);
+        assert_eq!((plumbing.draft_requests, plumbing.draft_rows), (4, 20));
+        // Five requests pad to the six-request graph (no 5 at q = 6).
+        let (target, _, draft, _) =
+            normalize_dspark_input(&graphs(), &step(&[(1000, 6); 5], &[]), 5, 131_072, None)
+                .unwrap();
+        assert_eq!(target.full.rows, 36);
+        assert_eq!((draft.requests, draft.rows), (6, 30));
+        assert!(
+            normalize_dspark_input(&graphs(), &step(&[(1000, 6)], &[]), 4, 131_072, None).is_err()
+        );
+    }
+}

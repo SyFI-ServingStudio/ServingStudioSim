@@ -345,7 +345,7 @@ const KDA_STATE_DTYPES: [&str; 2] = ["fp32", "bf16"];
 const KDA_SPEC_VERIFIES: [&str; 2] = ["recoverssm", "recurrent_per_position"];
 
 /// How the DSA layers' elementwise glue is priced (`dsa_glue`; see
-/// [`crate::worklet::DsaGlue`]).
+/// `DsaGlue`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DsaGluePricing {
@@ -706,7 +706,7 @@ pub enum IterArchSel {
         yoco_keep_tokens: u32,
         /// How Engram rows reach the GPU: `uva` (vLLM's host-UVA lookup; under
         /// `engine: deepinfer` an approximation, see
-        /// `arch::deepseek_v41_engram_fetch`), `off` (the fetch priced out,
+        /// `unison::model::deepseek_v41::engram_fetch`), `off` (the fetch priced out,
         /// the Engram blocks' compute stays) or `none` (Engram fully off).
         /// `true`/`false` read as uva/off.
         #[serde(default)]
@@ -1159,7 +1159,7 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         indexer_shard_candidates: Option<u32>,
-        /// SGLang HiSparse KV offload (`arch::hisparse`), enabled by setting
+        /// SGLang HiSparse KV offload (`unison::op::hisparse`), enabled by setting
         /// `hisparse_buffer_tokens` (the per-request LRU device buffer, latent
         /// token slots per layer). Absent: the whole cache stays on the GPU.
         #[serde(default)]
@@ -1203,7 +1203,7 @@ pub enum IterArchSel {
         #[param(cache_key)]
         hisparse_kernel_model: Option<String>,
         /// How a prefill chunk reads a host-resident prefix: `none` (default)
-        /// or `load_once` (`arch::hisparse::HisparsePrefill`).
+        /// or `load_once` (`unison::op::hisparse::HisparsePrefill`).
         #[serde(default)]
         #[param(cache_key)]
         hisparse_prefill: Option<String>,
@@ -1277,7 +1277,7 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         indexer_shard_candidates: Option<u32>,
-        /// SGLang HiSparse KV offload (`arch::hisparse`), enabled by setting
+        /// SGLang HiSparse KV offload (`unison::op::hisparse`), enabled by setting
         /// `hisparse_buffer_tokens` (the per-request LRU device buffer, latent
         /// token slots per layer). Absent: the whole cache stays on the GPU.
         #[serde(default)]
@@ -1321,7 +1321,7 @@ pub enum IterArchSel {
         #[param(cache_key)]
         hisparse_kernel_model: Option<String>,
         /// How a prefill chunk reads a host-resident prefix: `none` (default)
-        /// or `load_once` (`arch::hisparse::HisparsePrefill`).
+        /// or `load_once` (`unison::op::hisparse::HisparsePrefill`).
         #[serde(default)]
         #[param(cache_key)]
         hisparse_prefill: Option<String>,
@@ -2552,14 +2552,14 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         hisparse_exposed_io_fraction: Option<f64>,
-        /// Replay-measured miss table (JSON, `arch::hisparse::MissTable`) of
+        /// Replay-measured miss table (JSON, `unison::op::hisparse::MissTable`) of
         /// M4 MSA2 block selections at top_k = 2048 tokens; required with
         /// HiSparse.
         #[serde(default)]
         #[param(cache_key)]
         hisparse_miss_table: Option<String>,
         /// How a prefill chunk reads a host-resident prefix: `none` (default)
-        /// or `load_once` (`arch::hisparse::HisparsePrefill`).
+        /// or `load_once` (`unison::op::hisparse::HisparsePrefill`).
         #[serde(default)]
         #[param(cache_key)]
         hisparse_prefill: Option<String>,
@@ -2639,14 +2639,14 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         hisparse_exposed_io_fraction: Option<f64>,
-        /// Replay-measured miss table (JSON, `arch::hisparse::MissTable`) of
+        /// Replay-measured miss table (JSON, `unison::op::hisparse::MissTable`) of
         /// M4 MSA2 block selections at top_k = 2048 tokens; required with
         /// HiSparse.
         #[serde(default)]
         #[param(cache_key)]
         hisparse_miss_table: Option<String>,
         /// How a prefill chunk reads a host-resident prefix: `none` (default)
-        /// or `load_once` (`arch::hisparse::HisparsePrefill`).
+        /// or `load_once` (`unison::op::hisparse::HisparsePrefill`).
         #[serde(default)]
         #[param(cache_key)]
         hisparse_prefill: Option<String>,
@@ -2760,14 +2760,14 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         hisparse_exposed_io_fraction: Option<f64>,
-        /// Replay-measured miss table (JSON, `arch::hisparse::MissTable`) of
+        /// Replay-measured miss table (JSON, `unison::op::hisparse::MissTable`) of
         /// M4 MSA2 block selections at top_k = 2048 tokens; required with
         /// HiSparse.
         #[serde(default)]
         #[param(cache_key)]
         hisparse_miss_table: Option<String>,
         /// How a prefill chunk reads a host-resident prefix: `none` (default)
-        /// or `load_once` (`arch::hisparse::HisparsePrefill`).
+        /// or `load_once` (`unison::op::hisparse::HisparsePrefill`).
         #[serde(default)]
         #[param(cache_key)]
         hisparse_prefill: Option<String>,

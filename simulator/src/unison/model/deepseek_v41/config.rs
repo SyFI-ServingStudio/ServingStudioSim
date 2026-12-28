@@ -1453,3 +1453,629 @@ pub(crate) fn replay_rows(
             .sum::<u32>();
     Some((graphs.replay_rows(kept, rule.window), prefill))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::ArchGroupInput;
+
+    /// The GPU of the capture the profile rows were measured for.
+    const GPU_NAME: &str = "NVIDIA B200";
+    /// The capture's `--max-model-len`, which its profile rows are keyed on.
+    const CAPTURED_MAX_MODEL_LEN: u32 = 131_072;
+    const CONFIG: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/model/config/deepseek_v41_flash.json"
+    );
+
+    fn spec() -> ModelSpec {
+        ModelSpec {
+            model_config: CONFIG.into(),
+            num_layers: None,
+            sim_num_layers: None,
+            fp8: true,
+            unison: false,
+        }
+    }
+
+    fn model_cfg() -> DeepseekV41ModelCfg {
+        DeepseekV41ModelCfg::from_json(Path::new(CONFIG), &spec()).unwrap()
+    }
+
+    fn raw_json() -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(CONFIG).unwrap()).unwrap()
+    }
+
+    fn parallel() -> DeepseekV41VllmParallel {
+        DeepseekV41VllmParallel {
+            tp_size: 4,
+            ep_size: 4,
+            gpu_name: GPU_NAME.into(),
+            serialize_streams: false,
+            decoder_swa_bounded_replay: true,
+            max_model_len: CAPTURED_MAX_MODEL_LEN,
+            max_num_batched_tokens: MAX_BATCHED_TOKENS,
+            cudagraph_capture_sizes: vllm_default_cudagraph_capture_sizes(2048),
+        }
+    }
+
+    fn uniform_demand() -> ExpertDemand {
+        ExpertDemand::Popularity {
+            layerwise_global_ppm: vec![vec![1_000_000 / 384; 384]; 40],
+        }
+    }
+
+    #[test]
+    fn checkpoint_config_loads_with_the_exact_v41_identity() {
+        let cfg = model_cfg();
+        assert_eq!(cfg.num_layers, 40);
+        assert_eq!(cfg.hidden_size, 5120);
+        assert_eq!(
+            (cfg.num_experts, cfg.top_k, cfg.moe_intermediate_size),
+            (384, 6, 2304)
+        );
+        assert_eq!(
+            (cfg.q_lora_rank, cfg.index_num_heads, cfg.index_topk),
+            (1280, 32, 512)
+        );
+        assert_eq!(cfg.compress_ratios.len(), 40);
+        assert_eq!(cfg.engram_hash_heads, 24);
+        assert_eq!(cfg.engram_layer_ids, [1, 14]);
+    }
+
+    #[test]
+    fn config_drift_is_rejected() {
+        for (field, value) in [
+            ("hidden_size", serde_json::json!(4096)),
+            ("num_hidden_layers", serde_json::json!(43)),
+            ("n_routed_experts", serde_json::json!(256)),
+            ("index_n_heads", serde_json::json!(64)),
+            ("num_hash_layers", serde_json::json!(3)),
+            ("kv_source_layer_ids", serde_json::json!([2, 8, 14])),
+            ("index_source_layer_ids", serde_json::json!([2, 8, 14, 20])),
+            ("candidate_source_layer_id", serde_json::json!(24)),
+            ("engram_layer_ids", serde_json::json!([1])),
+            ("engram_n_heads", serde_json::json!(4)),
+        ] {
+            let mut json = raw_json();
+            json[field] = value;
+            let raw: JsonDeepseekV41Config = serde_json::from_value(json).unwrap();
+            assert!(
+                DeepseekV41ModelCfg::from_raw(raw).is_err(),
+                "{field} drift must be rejected"
+            );
+        }
+        let mut json = raw_json();
+        json["compress_ratios"][5] = serde_json::json!(1);
+        let raw: JsonDeepseekV41Config = serde_json::from_value(json).unwrap();
+        assert!(DeepseekV41ModelCfg::from_raw(raw).is_err());
+        let mut truncated = spec();
+        truncated.num_layers = Some(4);
+        assert!(DeepseekV41ModelCfg::from_json(Path::new(CONFIG), &truncated).is_err());
+    }
+
+    /// Layers whose attention entry is the Engram's non-fused pre.
+    const ENGRAM_LAYERS: [u32; 2] = [1, 14];
+    /// Layers that own a compressor and the compressed KV cache.
+    const KV_SOURCE_LAYERS: [u32; 4] = [2, 8, 14, 20];
+    /// Layers that score the indexer. The first four own their index K cache;
+    /// 24/28/32/36 share layer 20's.
+    const INDEX_SOURCE_LAYERS: [u32; 8] = [2, 8, 14, 20, 24, 28, 32, 36];
+    const CANDIDATE_WRITER_LAYER: u32 = 20;
+
+    /// The DeepSeek-V4.1-Flash checkpoint's 40-layer schedule: layers 0-1 ratio 0,
+    /// 2-19 ratio 2, 20-39 ratio 1.
+    fn production_layer(layer: u32) -> DeepseekV41AttentionLayer {
+        assert!(
+            layer < 40,
+            "DeepSeek-V4.1-Flash has 40 body layers, got {layer}"
+        );
+        let kv_source = KV_SOURCE_LAYERS.contains(&layer);
+        let index_source = INDEX_SOURCE_LAYERS.contains(&layer);
+        DeepseekV41AttentionLayer {
+            entry: if layer == 0 {
+                DeepseekV41AttentionEntry::Layer0Pre
+            } else if ENGRAM_LAYERS.contains(&layer) {
+                DeepseekV41AttentionEntry::AfterEngram
+            } else {
+                DeepseekV41AttentionEntry::FusedPostPre
+            },
+            compress_ratio: match layer {
+                0..=1 => 0,
+                2..=19 => 2,
+                _ => 1,
+            },
+            kv_source,
+            index: match (index_source, kv_source) {
+                (false, _) => DeepseekV41IndexRole::None,
+                (true, true) => DeepseekV41IndexRole::Owner,
+                (true, false) => DeepseekV41IndexRole::NonOwner,
+            },
+            candidate: if layer == CANDIDATE_WRITER_LAYER {
+                DeepseekV41CandidateRole::Writer
+            } else if index_source && !kv_source {
+                DeepseekV41CandidateRole::Consumer
+            } else {
+                DeepseekV41CandidateRole::None
+            },
+        }
+    }
+
+    #[test]
+    fn production_schedule_matches_the_checkpoint_layer_types() {
+        let ratio: Vec<u32> = (0..40)
+            .map(|l| production_layer(l).compress_ratio)
+            .collect();
+        assert_eq!(ratio.iter().filter(|&&r| r == 0).count(), 2);
+        assert_eq!(ratio.iter().filter(|&&r| r == 2).count(), 18);
+        assert_eq!(ratio.iter().filter(|&&r| r == 1).count(), 20);
+        assert_eq!(
+            production_layer(0).entry,
+            DeepseekV41AttentionEntry::Layer0Pre
+        );
+        assert_eq!(
+            production_layer(14).entry,
+            DeepseekV41AttentionEntry::AfterEngram
+        );
+        assert_eq!(production_layer(14).index, DeepseekV41IndexRole::Owner);
+        assert_eq!(
+            production_layer(20).candidate,
+            DeepseekV41CandidateRole::Writer
+        );
+        assert_eq!(production_layer(28).index, DeepseekV41IndexRole::NonOwner);
+        assert_eq!(
+            production_layer(28).candidate,
+            DeepseekV41CandidateRole::Consumer
+        );
+        assert_eq!(production_layer(21).index, DeepseekV41IndexRole::None);
+    }
+
+    #[test]
+    fn config_layer_kinds_match_the_worklet_production_schedule() {
+        let cfg = model_cfg();
+        for layer in 0..40 {
+            let kind = cfg.layer_kind(layer);
+            assert_eq!(kind.attention, production_layer(layer), "layer {layer}");
+            assert_eq!(kind.engram, [1, 14].contains(&layer), "layer {layer}");
+        }
+    }
+
+    /// The replay cut layer (20: ratio 1, KV source, index owner, candidate
+    /// writer) shares its kind with no other tail layer, so no fold puts it in
+    /// a body with another one.
+    #[test]
+    fn the_replay_cut_layer_kind_is_unique_in_the_tail() {
+        let cfg = model_cfg();
+        let cut = BoundedReplay::from_model(&cfg).unwrap().cut_layer;
+        assert_eq!(cut, 20);
+        for layer in (1..40).filter(|&layer| layer != cut) {
+            assert_ne!(cfg.layer_kind(layer), cfg.layer_kind(cut), "layer {layer}");
+        }
+    }
+
+    #[test]
+    fn kv_cache_layout_reproduces_vllms_packed_groups() {
+        use crate::worker::kv::{KvAccounting, KvAccountingOptions};
+        let layout = kv_cache_layout(&model_cfg(), 4, 0);
+        let part = |name: &str| {
+            layout
+                .parts
+                .iter()
+                .find(|part| part.name == name)
+                .unwrap()
+                .clone()
+        };
+        let padded = |name: &str| part(name).overhead.padded_bytes_per_entry.unwrap();
+        // vLLM block of 128 tokens: 3 x (18432 + 8704) + (36864 + 16896)
+        // = 135168 B per rank packs the groups; the MXFP8 stride alignment
+        // lcm(528, 288, 512) = 50688 B rounds the block to 152064 B
+        // (1188 B/token), replicated on 4 ranks.
+        let (anchor, stride) = (135_168, 152_064);
+        assert_eq!(layout.engine.fixed_device_bytes, 4 * stride);
+        assert_eq!(
+            padded("c2_kv") / 2 + padded("c2_indexer") / 2 + padded("c1_kv") + padded("c1_indexer"),
+            4 * stride / 128
+        );
+        // Five SWA groups of eight layers (by the unaligned anchor), each
+        // paying the aligned stride per 32-token block.
+        assert_eq!(anchor / (32 * 528), 8);
+        assert_eq!(padded("swa"), 4 * 5 * stride / 32);
+        assert_eq!(part("swa").bytes_per_entry, 4 * 40 * 528);
+        // Three compressor rings of 32 KiB share one block per request.
+        assert_eq!(
+            (
+                part("compressor_ring").bytes_per_entry,
+                padded("compressor_ring")
+            ),
+            (4 * 3 * 32_768, 4 * stride)
+        );
+        assert!(!part("swa").prefix_reusable && !part("compressor_ring").prefix_reusable);
+
+        // The DSpark drafter's three SWA layers make 43: six SWA groups.
+        let dspark = kv_cache_layout(&model_cfg(), 4, 3);
+        let dspark_swa = dspark
+            .parts
+            .iter()
+            .find(|part| part.name == "swa")
+            .unwrap()
+            .clone();
+        assert_eq!(dspark_swa.bytes_per_entry, 4 * 43 * 528);
+        assert_eq!(
+            dspark_swa.overhead.padded_bytes_per_entry.unwrap(),
+            4 * 6 * stride / 32
+        );
+        // TP4 + DSpark capture (fork 5629b26146, 1017 checkpoint): 566,723
+        // blocks (80.26 GiB) per rank logged "GPU KV cache size: 40,746,855
+        // tokens, Maximum concurrency for 131,072 tokens per request: 310.87x".
+        let options = KvAccountingOptions {
+            max_in_flight_tokens: Some(2 * 2048),
+            ..Default::default()
+        };
+        let accounting = KvAccounting::resolve(&dspark, options, 4 * 566_723 * stride).unwrap();
+        let concurrency = accounting.concurrency_at(131_072);
+        assert!(
+            (concurrency / 310.87 - 1.0).abs() < 0.005,
+            "{concurrency} vs 310.87"
+        );
+    }
+
+    #[test]
+    fn build_configs_threads_the_deployment_and_rejects_others() {
+        let cfg = model_cfg();
+        let rules = engine_rules(&cfg, &parallel(), &uniform_demand()).unwrap();
+        // Three ratio-2 sources with their indexers and one ratio-1 source,
+        // replicated on 4 ranks.
+        assert_eq!(
+            rules.kv_cache_layout.per_token_bytes(),
+            (3 * (288 + 132) / 2 + 288 + 132) * 4
+        );
+        // Bounded replay is on by default, cut at the last KV source.
+        assert_eq!(rules.replay.unwrap().cut_layer, 20);
+
+        // No GPU pin; only a GPU vLLM's FlashInfer all-reduce has no budget for.
+        let mut b300 = parallel();
+        b300.gpu_name = "NVIDIA B300".into();
+        assert!(engine_rules(&cfg, &b300, &uniform_demand()).is_ok());
+        let mut a100 = parallel();
+        a100.gpu_name = "NVIDIA A100".into();
+        assert!(engine_rules(&cfg, &a100, &uniform_demand()).is_err());
+        let mut ep8 = parallel();
+        ep8.ep_size = 8;
+        assert!(engine_rules(&cfg, &ep8, &uniform_demand()).is_err());
+        let narrow = ExpertDemand::Popularity {
+            layerwise_global_ppm: vec![vec![1_000_000 / 256; 256]],
+        };
+        assert!(engine_rules(&cfg, &parallel(), &narrow).is_err());
+    }
+
+    fn group(prefill: Vec<(u32, u32)>, decode: Vec<u32>) -> ArchGroupInput {
+        let prefill_tokens = prefill.iter().map(|&(_, a)| a).sum::<u32>();
+        let decode_tokens = decode.len() as u32;
+        ArchGroupInput {
+            batch_tokens: prefill_tokens + decode_tokens,
+            prefill_tokens,
+            decode_tokens,
+            prefill_chunk_pairs: prefill,
+            total_kv_len: decode.iter().sum(),
+            decode_kv_lens: decode,
+        }
+    }
+
+    #[test]
+    fn input_pads_to_the_graph_size_and_gates_the_aux_stream() {
+        let normalize = |prefill, decode| normalize_input(&one_group(prefill, decode), None);
+        let decode = normalize(vec![], vec![1000; 48]).unwrap();
+        assert_eq!(decode.mode, GraphMode::Full);
+        assert_eq!((decode.full.rows, decode.logits_rows), (48, 48));
+        assert!(decode.full.attention.aux_stream_live && decode.full.attention.full_graph);
+        assert!(!decode.full.attention.mhc_overlap);
+        // The decode segment sees each row's resident KV.
+        assert_eq!(decode.full.attention.decode_kv_lens, vec![1000; 48]);
+
+        let mixed = normalize(vec![(512, 126)], vec![900; 48]).unwrap();
+        assert_eq!(mixed.mode, GraphMode::Piecewise);
+        assert_eq!((mixed.full.rows, mixed.logits_rows), (176, 49));
+        assert!(!mixed.full.attention.aux_stream_live && !mixed.full.attention.full_graph);
+        assert_eq!(
+            mixed.full.attention.prefill_query_context_pairs,
+            [(126, 638)]
+        );
+
+        // 65 decodes exceed max_num_seqs: no FULL graph holds them.
+        let big_decode = normalize(vec![], vec![10; 65]).unwrap();
+        assert_eq!(big_decode.mode, GraphMode::Piecewise);
+        assert_eq!(big_decode.full.rows, 72);
+        assert!(!big_decode.full.attention.aux_stream_live);
+
+        let eager = normalize(vec![(0, 2049)], vec![]).unwrap();
+        assert_eq!((eager.mode, eager.full.rows), (GraphMode::Eager, 2049));
+
+        assert!(normalize_input(
+            &UnifiedArchInput {
+                redistributed_prefix_tokens: Vec::new(),
+                groups: vec![ArchGroupInput::default(), ArchGroupInput::default()],
+                tokens_per_source_rank: vec![],
+                back_pass: None,
+            },
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn full_decode_graphs_are_keyed_by_request_count() {
+        // Server log `decode_cudagraph_capture_request_sizes` (TP4 + DSpark).
+        assert_eq!(
+            graphs(&[6]).decode_request_sizes(6),
+            [
+                1, 2, 3, 4, 6, 7, 8, 10, 11, 12, 14, 15, 16, 18, 19, 20, 22, 23, 24, 26, 27, 28,
+                30, 31, 32, 34, 35, 36, 38, 39, 40, 42, 43, 46, 48, 51, 54, 56, 59, 62, 64
+            ]
+        );
+        let plain = graphs(&[1]);
+        assert_eq!(
+            plain.decode_request_sizes(1),
+            [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64]
+        );
+        assert_eq!(plain.full_decode_requests(65, 1), None);
+        assert_eq!(plain.full_decode_requests(0, 1), None);
+        assert_eq!(plain.full_decode_requests(5, 1), Some(8));
+
+        let spec = graphs(&[6]);
+        // A verify batch of 5 requests x 6 rows replays the 6-request graph.
+        assert_eq!(spec.step_graph(&[6; 5], 6), (GraphMode::Full, 36));
+        // A clipped request breaks uniformity: PIECEWISE by tokens.
+        assert_eq!(spec.step_graph(&[6, 6, 4], 6), (GraphMode::Piecewise, 16));
+        assert_eq!(plain.step_graph(&[1; 3], 1), (GraphMode::Full, 4));
+        assert_eq!(plain.step_graph(&[2049], 1), (GraphMode::Eager, 2049));
+
+        // The sizes follow the configured list: every 128 up to 8192 (the
+        // alignment pack's chunk-8192 capture) makes 8192 tokens PIECEWISE,
+        // and max_num_seqs bounds the FULL graphs.
+        let wide: Vec<u32> = (1..=64).map(|i| i * 128).collect();
+        let wide = DeepseekV41CudaGraphs::new(&wide, 64, &[1, 6]);
+        assert_eq!(wide.max_tokens(), 8192);
+        assert_eq!(wide.step_graph(&[8000], 1), (GraphMode::Piecewise, 8064));
+        // One request-count list serves every query length (`config/vllm.py`).
+        assert_eq!(wide.decode_request_sizes(1), [22, 43, 64]);
+        assert_eq!(wide.full_decode_requests(3, 6), Some(22));
+        assert_eq!(wide.decode_request_sizes(6), [22, 43, 64]);
+        let narrow =
+            DeepseekV41CudaGraphs::new(&vllm_default_cudagraph_capture_sizes(2048), 16, &[1]);
+        assert_eq!(narrow.full_decode_requests(17, 1), None);
+        assert_eq!(narrow.full_decode_requests(9, 1), Some(16));
+        // Nothing captured: every step runs eager.
+        let eager = DeepseekV41CudaGraphs::new(&[], 64, &[1]);
+        assert_eq!(eager.step_graph(&[1; 8], 1), (GraphMode::Eager, 8));
+    }
+
+    #[test]
+    fn replay_graphs_step_by_the_window_up_to_the_bound() {
+        let default = graphs(&[1]);
+        assert_eq!(default.replay_rows(1, 128), 128);
+        assert_eq!(default.replay_rows(264, 128), 384);
+        assert_eq!(default.replay_rows(2048, 128), 2048);
+        assert_eq!(default.replay_rows(2049, 128), 2049);
+        // Past 2048 the steps widen to 1/8 of the power-of-two interval
+        // (256 in [2048, 4096)); the bound is max_num_seqs x window = 8192.
+        let wide: Vec<u32> = (1..=64).map(|i| i * 128).collect();
+        let wide = DeepseekV41CudaGraphs::new(&wide, 64, &[1]);
+        assert_eq!(wide.replay_rows(2049, 128), 2304);
+        assert_eq!(wide.replay_rows(4097, 128), 4608);
+        assert_eq!(wide.replay_rows(8192, 128), 8192);
+        assert_eq!(wide.replay_rows(8193, 128), 8193);
+    }
+
+    #[test]
+    fn verify_rows_flatten_and_small_full_graphs_take_the_mhc_overlap() {
+        let step = DeepseekV41Step {
+            prefill: vec![],
+            decode: vec![(6, 106), (6, 10)],
+        };
+        let input = normalize_step(&graphs(&[6]), &step, 6, 12, None, None);
+        assert_eq!((input.mode, input.full.rows), (GraphMode::Full, 12));
+        assert_eq!(
+            input.full.attention.decode_kv_lens,
+            [100, 101, 102, 103, 104, 105, 4, 5, 6, 7, 8, 9]
+        );
+        assert!(input.full.attention.mhc_overlap && input.full.attention.aux_stream_live);
+        // 3 requests pad to the 3-request graph, 18 rows: past the overlap.
+        let three = DeepseekV41Step {
+            prefill: vec![],
+            decode: vec![(6, 50); 3],
+        };
+        let input = normalize_step(&graphs(&[6]), &three, 6, 18, None, None);
+        assert_eq!(input.full.rows, 18);
+        assert!(!input.full.attention.mhc_overlap);
+        // PIECEWISE steps never take it.
+        let mixed = normalize_input(&one_group(vec![(0, 4)], vec![9; 4]), None).unwrap();
+        assert_eq!((mixed.mode, mixed.full.rows), (GraphMode::Piecewise, 8));
+        assert!(!mixed.full.attention.mhc_overlap);
+        let small = normalize_input(&one_group(vec![], vec![9; 16]), None).unwrap();
+        assert!(small.full.attention.mhc_overlap);
+    }
+
+    /// `max_model_len` defaults to the checkpoint's 1M positions, refuses more,
+    /// and bounds each prefill request's context.
+    #[test]
+    fn max_model_len_defaults_to_the_positions_and_bounds_requests() {
+        let cfg = model_cfg();
+        assert_eq!(cfg.max_position_embeddings, 1_048_576);
+        let default = resolve_max_model_len(None, cfg.max_position_embeddings).unwrap();
+        assert_eq!(default, 1_048_576);
+        assert_eq!(
+            resolve_max_model_len(Some(131_072), cfg.max_position_embeddings).unwrap(),
+            131_072
+        );
+        for bad in [0, 1_048_577] {
+            assert!(resolve_max_model_len(Some(bad), cfg.max_position_embeddings).is_err());
+            let over = DeepseekV41VllmParallel {
+                max_model_len: bad,
+                ..parallel()
+            };
+            assert!(engine_rules(&cfg, &over, &uniform_demand()).is_err());
+        }
+        // A request whose context is exactly max_model_len is served; one
+        // token more is refused.
+        let last_chunk = one_group(vec![(default - 2048, 2048)], vec![]);
+        assert!(DeepseekV41Step::from_unified(&last_chunk, default).is_ok());
+        let past = one_group(vec![(default - 2047, 2048)], vec![]);
+        let error = DeepseekV41Step::from_unified(&past, default).err().unwrap();
+        assert!(error.contains("max_model_len 1048576"), "{error}");
+        // The capture's pin refuses what the default serves.
+        assert!(DeepseekV41Step::from_unified(&last_chunk, CAPTURED_MAX_MODEL_LEN).is_err());
+    }
+
+    fn no_replay_parallel() -> DeepseekV41VllmParallel {
+        DeepseekV41VllmParallel {
+            decoder_swa_bounded_replay: false,
+            ..parallel()
+        }
+    }
+
+    fn one_group(prefill: Vec<(u32, u32)>, decode: Vec<u32>) -> UnifiedArchInput {
+        UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            groups: vec![group(prefill, decode)],
+            tokens_per_source_rank: vec![],
+            back_pass: None,
+        }
+    }
+
+    fn normalize_input(
+        batch: &UnifiedArchInput,
+        replay: Option<&BoundedReplay>,
+    ) -> std::result::Result<NormalizedInput, String> {
+        let step = DeepseekV41Step::from_unified(batch, CAPTURED_MAX_MODEL_LEN)?;
+        Ok(normalize_step(
+            &graphs(&[1]),
+            &step,
+            1,
+            step.request_count(),
+            replay,
+            None,
+        ))
+    }
+
+    fn graphs(decode_query_lens: &[u32]) -> DeepseekV41CudaGraphs {
+        DeepseekV41CudaGraphs::new(
+            &vllm_default_cudagraph_capture_sizes(2048),
+            MAX_NUM_SEQS,
+            decode_query_lens,
+        )
+    }
+
+    #[test]
+    fn bounded_replay_cuts_at_the_last_kv_source() {
+        let cfg = model_cfg();
+        let replay = |parallel| {
+            engine_rules(&cfg, &parallel, &uniform_demand())
+                .unwrap()
+                .replay
+        };
+        assert!(replay(no_replay_parallel()).is_none());
+        assert_eq!(
+            replay(parallel()).unwrap(),
+            BoundedReplay {
+                cut_layer: 20,
+                window: 128,
+                trim_threshold: 768,
+            }
+        );
+    }
+
+    #[test]
+    fn bounded_replay_follows_the_fork_preconditions() {
+        let replay = BoundedReplay::from_model(&model_cfg()).unwrap();
+        assert!(replay.is_late(&[19, 20]).is_err());
+        assert_eq!(replay.is_late(&[20, 39]).ok(), Some(true));
+        assert_eq!(replay.is_late(&[1, 19]).ok(), Some(false));
+
+        let mut engram = model_cfg();
+        engram.engram_layer_ids.push(30);
+        assert!(BoundedReplay::from_model(&engram).is_err());
+        let mut no_sources = model_cfg();
+        no_sources.kv_source_layer_ids.clear();
+        assert!(BoundedReplay::from_model(&no_sources).is_err());
+        let mut compressing_cut = model_cfg();
+        compressing_cut.compress_ratios[20] = 2;
+        assert!(BoundedReplay::from_model(&compressing_cut).is_err());
+        let mut last = model_cfg();
+        last.kv_source_layer_ids.push(39);
+        assert!(BoundedReplay::from_model(&last).is_err());
+        // A later last source moves the cut with it.
+        let mut later = model_cfg();
+        later.kv_source_layer_ids.push(24);
+        assert_eq!(BoundedReplay::from_model(&later).unwrap().cut_layer, 24);
+    }
+
+    #[test]
+    fn replay_trims_eager_and_large_piecewise_steps_only() {
+        let rule = BoundedReplay::from_model(&model_cfg()).unwrap();
+        let reduce = |prefill, decode| normalize_input(&one_group(prefill, decode), Some(&rule));
+
+        // A full 2048-token chunk: PIECEWISE 2048 >= 768 -> 128 replay rows.
+        let cold = reduce(vec![(0, 2048)], vec![]).unwrap();
+        assert_eq!((cold.mode, cold.full.rows), (GraphMode::Piecewise, 2048));
+        let late = cold.replay.as_ref().unwrap();
+        assert_eq!(late.rows, 128);
+        assert_eq!(late.attention.prefill_query_context_pairs, [(128, 2048)]);
+        assert!(!late.attention.aux_stream_live && !late.attention.mhc_overlap);
+
+        // Mixed at 2048 rows: 45 decodes + 128 + 91 = 264 kept -> 384 rows.
+        let mixed = reduce(vec![(0, 1912), (4005, 91)], vec![300; 45]).unwrap();
+        let late = mixed.replay.as_ref().unwrap();
+        assert_eq!((mixed.full.rows, late.rows), (2048, 384));
+        assert_eq!(
+            late.attention.prefill_query_context_pairs,
+            [(128, 1912), (91, 4096)]
+        );
+        assert_eq!(late.attention.decode_kv_lens, vec![300; 45]);
+
+        // Forced at the threshold even with nothing to trim: 768 rows of
+        // decodes and short chunks keep every row (768 -> 768).
+        let forced = reduce(vec![(0, 100); 7], vec![50; 68]).unwrap();
+        assert_eq!(forced.full.rows, 768);
+        assert_eq!(forced.replay.as_ref().unwrap().rows, 768);
+
+        // Under the threshold the whole batch runs.
+        assert!(reduce(vec![(0, 700)], vec![]).unwrap().replay.is_none());
+        // FULL decode graphs never replay.
+        assert!(reduce(vec![], vec![1000; 48]).unwrap().replay.is_none());
+
+        // Eager steps replay only when a prefilling request exceeds the window.
+        let eager = reduce(vec![(0, 4096)], vec![]).unwrap();
+        assert_eq!(eager.mode, GraphMode::Eager);
+        assert_eq!(eager.replay.as_ref().unwrap().rows, 128);
+        let short = reduce(vec![(0, 100); 21], vec![]).unwrap();
+        assert_eq!(short.mode, GraphMode::Eager);
+        assert!(short.replay.is_none());
+        // A replay batch past the replay graphs runs eager at its size.
+        let many = reduce(vec![(0, 200); 17], vec![]).unwrap();
+        assert_eq!(many.replay.as_ref().unwrap().rows, 17 * 128);
+    }
+
+    #[test]
+    fn piecewise_rows_follow_the_capture_sizes() {
+        let default = graphs(&[1]);
+        assert_eq!(
+            vllm_default_cudagraph_capture_sizes(2048).len(),
+            147,
+            "the logged prefill_cudagraph_capture_token_sizes"
+        );
+        let sizes = [
+            (1, Some(1)),
+            (3, Some(4)),
+            (5, Some(8)),
+            (48, Some(48)),
+            (49, Some(56)),
+            (174, Some(176)),
+            (257, Some(272)),
+            (2048, Some(2048)),
+            (2049, None),
+        ];
+        for (tokens, rows) in sizes {
+            assert_eq!(default.piecewise_rows(tokens), rows, "{tokens}");
+        }
+    }
+}

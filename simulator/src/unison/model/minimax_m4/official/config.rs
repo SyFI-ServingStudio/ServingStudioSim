@@ -146,3 +146,40 @@ pub(crate) fn graph_requests(group: &SpeculativeArchGroupInput) -> Vec<GraphRequ
     });
     appends.chain(decodes).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::contract::SpeculativeDecodeInput;
+    use crate::unison::model::minimax_m4::official::config::*;
+
+    #[test]
+    fn a_requests_first_step_is_the_graph_at_its_resident_prefix() {
+        let group = SpeculativeArchGroupInput {
+            batch_tokens: 9,
+            prefill_tokens: 1,
+            decode_tokens: 8,
+            prefill_chunk_pairs: vec![(900, 1)],
+            decode_requests: vec![SpeculativeDecodeInput {
+                kv_len: 5008,
+                query_len: 8,
+                committed_rows: 3,
+            }],
+            total_kv_len: 5000,
+        };
+        assert_eq!(
+            graph_requests(&group),
+            [
+                GraphRequest {
+                    history: 900,
+                    committed: 1,
+                    previous_commit: 0,
+                },
+                GraphRequest {
+                    history: 5000,
+                    committed: 3,
+                    previous_commit: 3,
+                },
+            ]
+        );
+    }
+}

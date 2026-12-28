@@ -275,11 +275,17 @@ pub fn build(model_name: String, model: &MimoV2ModelCfg, parallel: &MimoV2VllmPa
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::{json, Value};
+
     use super::*;
     use crate::contract::ArchGroupInput;
     use crate::arch::mimo_v2_vllm_fp8_swa_moe as original;
     use crate::timing::routing::RoutingDistribution;
-    use crate::unison::model::arch_comparison::{config_file, contexts, group, hub_file, ComparedDeployment};
+    use crate::unison::model::arch_comparison::{
+        call_configs, call_ran, config_file, contexts, group, hub_file, iteration, slot_multipliers, ComparedDeployment, Evaluated,
+    };
     use crate::unison::model::golden::Golden;
 
     fn model() -> MimoV2ModelCfg {
@@ -323,6 +329,77 @@ mod tests {
             ("融合上限 4096", vec![group(&[(0, 4090)], &contexts(6, 2000))]),
             ("融合上限 +1", vec![group(&[(0, 4091)], &contexts(6, 2000))]),
         ]
+    }
+
+    fn build_tp4() -> UnisonIterwiseModel {
+        let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(256), 7);
+        build("mimo".into(), &model(), &parallel(4, capture_sizes()), &demand, &PerfApiBridge::structure_only()).unwrap()
+    }
+
+    /// Shapes of the capture the public preset replays, at TP4.
+    #[test]
+    fn tp4_shapes_match_the_capture() {
+        let model = build_tp4();
+        let shapes = |call: &str, fields: &[&str]| call_configs(model.forward.tree(), call, fields);
+        // 256 / 4 experts per rank, MXFP4 weights in groups of 32, activations not quantized.
+        for rank in 0..4 {
+            let fields = ["num_local_experts", "activation_format", "group_size"];
+            assert_eq!(shapes(&format!("moe.routed_rank{rank}"), &fields), json!([[64, "bf16", 32]]));
+        }
+        // Layer 0's dense MLP: 16384 / 4 = 4096 per rank, an FP8 block with quantized inputs.
+        assert_eq!(shapes("ffn.gate_up", &["n", "k", "dtype"]), json!([[8192, 4096, "fp8_e4m3"]]));
+        assert_eq!(shapes("ffn.down", &["n", "k", "dtype"]), json!([[4096, 4096, "fp8_e4m3"]]));
+        assert_eq!(shapes("ffn.gate_up_input_quant", &["hidden_size"]), json!([[4096]]));
+        assert_eq!(shapes("ffn.down_input_quant", &["hidden_size"]), json!([[4096]]));
+        assert_eq!(shapes("lm_head", &["n"]), json!([[38144]]));
+        assert_eq!(shapes("moe.router", &["n", "k"]), json!([[256, 4096]]));
+        // 4096 hidden bf16 columns next to an int32 token id and an int64 row index.
+        assert_eq!(shapes("mimo.embed", &["input_bytes_per_token"]), json!([[8196]]));
+        assert_eq!(shapes("logits_select", &["input_bytes_per_token"]), json!([[8200]]));
+
+        // 16 query heads per rank. Global layers keep one of four KV heads (16*192 + 192 + 128 = 3392), window layers two of eight.
+        let sorted = |rows: Value| rows.as_array().unwrap().iter().map(Value::to_string).collect::<BTreeSet<_>>();
+        assert_eq!(sorted(shapes("attn.qkv_proj.gemm", &["n", "k"])), sorted(json!([[3392, 4096], [3712, 4096]])));
+        assert_eq!(shapes("attn.o_proj", &["n", "k"]), json!([[4096, 2048]]));
+        // RoPE and the V scale read the packed row, an int64 position and a 64-wide bf16 cos/sin row.
+        assert_eq!(sorted(shapes("attn.rope", &["input_bytes_per_token", "output_bytes_per_token"])), sorted(json!([[6920, 6784], [7560, 7424]])));
+        let cache = shapes("attn.kv_append", &["num_kv_heads", "block_size", "head_dim_v"]);
+        assert_eq!(sorted(cache), sorted(json!([[1, 32, 128], [2, 16, 128]])));
+        let attention = shapes("attn.attention", &["num_kv_heads", "page_size", "window", "sinks", "cuda_graph"]);
+        assert_eq!(sorted(attention), sorted(json!([[1, 32, 0, false, true], [2, 16, 128, true, true]])));
+    }
+
+    /// All-reduce, residual add and norm are one kernel up to FlashInfer's 4096 rows, and three steps above it.
+    #[test]
+    fn reduce_and_norm_fuse_up_to_4096_rows() {
+        let model = build_tp4();
+        let tree = model.forward.tree();
+        // The embedding boundary and both sublayer boundaries of each of the 48 layers.
+        let fused = |name: &str| name.ends_with(".ar_norm.fused");
+        let multipliers = slot_multipliers(tree);
+        assert_eq!(tree.slots.iter().zip(multipliers).filter(|(slot, _)| fused(&slot.name)).map(|(_, times)| times).sum::<u64>(), 1 + 2 * 48);
+        // Outside the kernel the norm reads the reduced row and the residual; at the embedding there is no residual.
+        for (boundary, input_bytes) in [("embed", 8192), ("attn", 16384), ("ffn", 16384)] {
+            assert_eq!(call_configs(tree, &format!("mimo.{boundary}.ar_norm.norm"), &["input_bytes_per_token"]), json!([[input_bytes]]));
+        }
+        for (rows, runs_fused) in [(4096, true), (4097, false)] {
+            let evaluated = Evaluated::iterwise(&model, tree.clone(), &iteration(1, &[group(&[(0, rows)], &[])]));
+            for boundary in ["embed", "attn", "ffn"] {
+                let ran = ["fused", "all_reduce", "norm"].map(|part| call_ran(&evaluated, &format!("mimo.{boundary}.ar_norm.{part}")));
+                assert_eq!(ran, [runs_fused, !runs_fused, !runs_fused], "{boundary} at {rows} rows");
+            }
+        }
+    }
+
+    #[test]
+    fn full_graph_decode_launches_attention_over_the_capture_size() {
+        let model = build_tp4();
+        let rows = |group: ArchGroupInput| (model.batch_rule)(&iteration(1, &[group])).unwrap().resolve_row_count(UNIFORM_DECODE_ROWS);
+        // The capture's sizes: 1, 2, 4, the steps of 8 up to 200, and max_num_seqs 100.
+        assert_eq!([97, 3].map(|decodes| rows(group(&[], &vec![400; decodes]))), [100, 4]);
+        assert_eq!(rows(group(&[(0, 50)], &[400; 7])), 0);
+        // Past the largest captured size a step runs eagerly, unpadded.
+        assert_eq!(rows(group(&[], &[400; 201])), 201);
     }
 
     #[test]

@@ -16,6 +16,7 @@ mod gqa_blocks;
 pub mod iterwise;
 pub mod glm52;
 pub mod glm53_flash_config;
+mod glm53_flash_weights;
 mod grouped_experts;
 pub mod glm53_flash_dp_ep;
 pub mod glm53_flash_tp;

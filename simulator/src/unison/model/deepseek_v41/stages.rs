@@ -500,3 +500,221 @@ pub(crate) fn pipeline_rules(
         unique_kv_cache_layout,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch_selector::config::ModelSpec;
+    use crate::timing::routing::RoutingDistribution;
+    use crate::unison::model::deepseek_v41::config::mark_deepinfer_schedules;
+    use std::path::Path;
+
+    const CONFIG: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/model/config/deepseek_v41_flash.json"
+    );
+
+    fn model_cfg() -> DeepseekV41ModelCfg {
+        let spec: ModelSpec =
+            serde_json::from_str(&format!(r#"{{"model_config":"{CONFIG}","fp8":true}}"#)).unwrap();
+        DeepseekV41ModelCfg::from_json(Path::new(CONFIG), &spec).unwrap()
+    }
+
+    fn parallel(partition: &[u32]) -> DeepseekV41VllmPpParallel {
+        DeepseekV41VllmPpParallel {
+            pp_size: partition.len() as u16,
+            layer_partition: partition.to_vec(),
+            gpu_name: "NVIDIA B200".into(),
+            max_model_len: 1_048_576,
+            decoder_swa_bounded_replay: true,
+            max_num_batched_tokens: 8192,
+            cudagraph_capture_sizes: Vec::new(),
+            stage_layers: Vec::new(),
+            cut_handoff: CutHandoff::V1,
+            deepinfer: None,
+        }
+    }
+
+    /// GPU0 `[0, 10) + [20, back)`, GPU1 `[10, 20) + [back, 40)`.
+    fn fold_parallel(back: u32, handoff: CutHandoff) -> DeepseekV41VllmPpParallel {
+        DeepseekV41VllmPpParallel {
+            stage_layers: vec![vec![(0, 10), (20, back)], vec![(10, 20), (back, 40)]],
+            cut_handoff: handoff,
+            ..parallel(&[20, 20])
+        }
+    }
+
+    fn uniform() -> ExpertDemand {
+        ExpertDemand::popularity(&RoutingDistribution::uniform(384), 1)
+    }
+
+    fn rules(partition: &[u32]) -> PipelineRules {
+        pipeline_rules(&model_cfg(), &parallel(partition), &uniform()).unwrap()
+    }
+
+    #[test]
+    fn fork_accepts_only_cuts_between_kv_sharing_groups() {
+        let model = model_cfg();
+        let accepts = |p: &[u32]| {
+            fork_accepts_lists(&model, &stage_layer_lists(40, &parallel(p)).unwrap(), true)
+        };
+        assert!(accepts(&[8, 6, 6, 20]));
+        assert!(accepts(&[1, 1, 6, 6, 6, 20]));
+        assert!(accepts(&[8, 12, 20]));
+        // Starts at 5, 12, 18: inside [2, 7], [8, 13] and [14, 19].
+        assert!(!accepts(&[5, 7, 6, 22]));
+        // Layer 24 reads layer 20's cache from another stage.
+        assert!(!accepts(&[8, 6, 6, 4, 16]));
+        // Any partition with positive counts builds.
+        assert!(pipeline_rules(&model, &parallel(&[5, 7, 6, 22]), &uniform()).is_ok());
+        assert!(pipeline_rules(&model, &parallel(&[1, 2, 4, 3, 4, 3, 7, 16]), &uniform()).is_ok());
+        assert!(stage_ranges(40, &parallel(&[0, 40])).is_err());
+    }
+
+    #[test]
+    fn a_stage_reading_an_upstream_source_keeps_a_copy() {
+        let split = rules(&[5, 7, 6, 22]);
+        let copies: Vec<&[(u32, bool)]> = split
+            .stages
+            .iter()
+            .map(|s| s.copied_sources.as_slice())
+            .collect();
+        // 5..12 reads 2 (5-7); 12..18 reads 8 (12-13); 18..40 reads 14 (18-19).
+        assert_eq!(
+            copies,
+            [&[][..], &[(2, false)], &[(8, false)], &[(14, false)]]
+        );
+        let split = rules(&[8, 6, 6, 4, 16]);
+        // 24..40 reads layer 20's compressed KV and, for the index
+        // non-owners 24/28/32/36, its index K.
+        assert_eq!(split.stages[4].copied_sources, [(20, true)]);
+        let own = stage_kv_cache_layout(&model_cfg(), &(24..40).collect::<Vec<_>>(), &[]);
+        assert!(split.stages[4].kv_cache_layout.per_token_bytes() > own.per_token_bytes());
+    }
+
+    #[test]
+    fn a_fold_places_ranges_copies_and_the_v3_cut() {
+        let model = model_cfg();
+        let fold = pipeline_rules(&model, &fold_parallel(30, CutHandoff::V3), &uniform()).unwrap();
+        let (gpu0, gpu1) = (&fold.stages[0], &fold.stages[1]);
+        assert_eq!(gpu0.layers, [(0, 10), (20, 30)]);
+        assert_eq!(gpu1.layers, [(10, 20), (30, 40)]);
+        assert!(!fold.fork_accepts);
+        // V3: write_kv on GPU1, the stage of layer 19.
+        assert_eq!(kv_writer(&fold.place, Some(20), CutHandoff::V3, 20), 1);
+        assert_eq!(kv_writer(&fold.place, Some(20), CutHandoff::V1, 20), 0);
+        // KV: GPU0 owns 2, 8, 20 (840 B/token unpadded); GPU1 owns 14 and
+        // copies 8's record and 20's record + index K (774).
+        assert!(gpu0.copied_sources.is_empty());
+        assert_eq!(gpu1.copied_sources, [(8, false), (20, true)]);
+        assert!(fold.deferred_only);
+        // The back cut is a parameter: 20-28 | 29-39.
+        let fold = pipeline_rules(&model, &fold_parallel(29, CutHandoff::V3), &uniform()).unwrap();
+        assert_eq!(fold.stages[1].layers, [(10, 20), (29, 40)]);
+        // Front layers out of stage order are refused.
+        let bad = DeepseekV41VllmPpParallel {
+            stage_layers: vec![vec![(10, 20), (20, 30)], vec![(0, 10), (30, 40)]],
+            ..fold_parallel(30, CutHandoff::V3)
+        };
+        assert!(pipeline_rules(&model, &bad, &uniform()).is_err());
+    }
+
+    #[test]
+    fn deepinfer_stages_keep_yoco_rows() {
+        let engine = DeepInferEngine {
+            num_redundant_experts: 0,
+            yoco_keep_tokens: Some(140),
+            engram_fetch: false,
+            force_load_balance: false,
+            prefill_chunk_tokens: None,
+            max_num_seqs: 256,
+        };
+        let fold = DeepseekV41VllmPpParallel {
+            deepinfer: Some(engine),
+            ..fold_parallel(30, CutHandoff::V3)
+        };
+        let rules = pipeline_rules(&model_cfg(), &fold, &uniform()).unwrap();
+        assert_eq!(rules.window, 140);
+        // Each stage's back segment is its own forward: its first candidate
+        // consumer builds the sparse schedule (24 on GPU0, 32 on GPU1).
+        let metadata: Vec<Vec<u32>> = rules
+            .stages
+            .iter()
+            .map(|stage| {
+                let held = stage.layers.iter().flat_map(|&(start, end)| start..end);
+                let mut kinds: Vec<_> = held.map(|l| (l, model_cfg().layer_kind(l))).collect();
+                mark_deepinfer_schedules(&mut kinds);
+                kinds.retain(|(_, kind)| kind.candidate_metadata);
+                kinds.into_iter().map(|(layer, _)| layer).collect()
+            })
+            .collect();
+        assert_eq!(metadata, [vec![24], vec![32]]);
+        // DeepInfer's cache per stage: the KV sources a stage's layers read
+        // (2, 8, 20 on GPU0; 14 and copies of 8 and 20 on GPU1): two ratio-2
+        // and one ratio-1 source, 178 + 178 + 356 B per token each; GPU1 also
+        // holds the MTP layers' windows.
+        let stage_bytes: Vec<u64> = rules
+            .stages
+            .iter()
+            .map(|stage| stage.kv_cache_layout.per_token_bytes())
+            .collect();
+        assert_eq!(stage_bytes, [712, 712]);
+        assert!(
+            rules.stages[1].kv_cache_layout.engine.fixed_device_bytes
+                > rules.stages[0].kv_cache_layout.engine.fixed_device_bytes
+        );
+        // Redundant slots have no meaning when one GPU holds every expert.
+        let redundant = DeepseekV41VllmPpParallel {
+            deepinfer: Some(DeepInferEngine {
+                num_redundant_experts: 32,
+                ..engine
+            }),
+            ..fold_parallel(30, CutHandoff::V3)
+        };
+        assert!(pipeline_rules(&model_cfg(), &redundant, &uniform()).is_err());
+    }
+
+    fn refusal(parallel: &DeepseekV41VllmPpParallel) -> String {
+        match pipeline_rules(&model_cfg(), parallel, &uniform()) {
+            Err(BuildError::FitFailed { reason, .. }) => reason,
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("the split was accepted"),
+        }
+    }
+
+    /// Both need three stages: with two, the only earlier stage is the first.
+    #[test]
+    fn a_return_to_a_stage_other_than_the_first_is_refused() {
+        let split = |stage_layers, cut_handoff| DeepseekV41VllmPpParallel {
+            stage_layers,
+            cut_handoff,
+            ..parallel(&[1; 3])
+        };
+        // Layer 19 on stage 2, the cut layer 20 on stage 1.
+        let cut_on_1 = vec![
+            vec![(0, 10)],
+            vec![(10, 15), (20, 30)],
+            vec![(15, 20), (30, 40)],
+        ];
+        let reason = refusal(&split(cut_on_1, CutHandoff::V1));
+        assert!(
+            reason.contains("only a return to the first stage is modeled"),
+            "{reason}"
+        );
+        // Under V3 stage 2 (layer 19's) writes source 20, which stage 1 reads
+        // for layers 30-34. Under V1 the cut layer's stage 0 writes it.
+        let reads_on_1 = vec![
+            vec![(0, 10), (20, 30)],
+            vec![(10, 15), (30, 35)],
+            vec![(15, 20), (35, 40)],
+        ];
+        let reason = refusal(&split(reads_on_1.clone(), CutHandoff::V3));
+        assert!(
+            reason
+                .contains("KV source 20 is read on a stage after the first but before its writer"),
+            "{reason}"
+        );
+        let v1 = split(reads_on_1, CutHandoff::V1);
+        assert!(pipeline_rules(&model_cfg(), &v1, &uniform()).is_ok());
+    }
+}

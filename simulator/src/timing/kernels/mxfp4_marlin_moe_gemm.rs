@@ -238,4 +238,12 @@ mod tests {
         // 0.9 * 32 * 8 / 6 = 38.4: the 8 -> 16 transition sits at 39 tokens.
         assert!(axis.contains(&38.0) && axis.contains(&39.0));
     }
+
+    /// 768 routed rows: over 32 local experts 24 each, more than 0.9 x 16;
+    /// over 64 experts 12 each.
+    #[test]
+    fn block_size_uses_the_local_expert_count() {
+        assert_eq!(marlin_block_size_m(128, 6, 32), 32);
+        assert_eq!(marlin_block_size_m(128, 6, 64), 16);
+    }
 }

@@ -366,12 +366,16 @@ pub fn build(model_name: String, model: &InklingModelCfg, parallel: &InklingVllm
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::{json, Value};
+
     use super::*;
     use crate::contract::ArchGroupInput;
     use crate::arch::inkling_vllm_nvfp4_rel_attn_moe as original;
     use crate::timing::expert_demand::ExpertDemand;
     use crate::timing::routing::RoutingDistribution;
-    use crate::unison::model::arch_comparison::{config_file, contexts, group, hub_file, missing_profile_rows, ComparedDeployment};
+    use crate::unison::model::arch_comparison::{call_configs, config_file, contexts, group, hub_file, iteration, missing_profile_rows, ComparedDeployment};
     use crate::unison::model::golden::Golden;
 
     const MAX_MODEL_LEN: u32 = 131_072;
@@ -428,6 +432,71 @@ mod tests {
             ("短 append", vec![group(&[(6000, 1), (9000, 3)], &contexts(9, 2000))]),
             ("超过最大捕获 2049", vec![group(&[(0, 2040)], &contexts(9, 2000))]),
         ]
+    }
+
+    fn build_small_tp4(cudagraph_capture_sizes: Vec<u32>) -> UnisonIterwiseModel {
+        let parallel = parallel(4, true, cudagraph_capture_sizes);
+        build("inkling".into(), &model("inkling_small_nvfp4.json"), &parallel, &uniform(), &PerfApiBridge::structure_only()).unwrap()
+    }
+
+    /// Shapes of the Inkling-Small capture at TP4 (`PUBLIC_DEPLOYMENTS`).
+    #[test]
+    fn tp4_shapes_match_the_capture() {
+        let model = build_small_tp4(capture_sizes());
+        let shapes = |call: &str, fields: &[&str]| call_configs(model.forward.tree(), call, fields);
+        // Dense FFN: 16384 / 4 = 4096 per rank, gate and up in one product; then the global scale over one bf16 hidden row.
+        assert_eq!(shapes("ffn.gate_up", &["n", "k", "dtype"]), json!([[8192, 4096, "bf16"]]));
+        assert_eq!(shapes("ffn.down", &["n", "k", "dtype"]), json!([[4096, 4096, "bf16"]]));
+        assert_eq!(shapes("ffn.global_scale", &["input_bytes_per_token"]), json!([[8192]]));
+        // Two sinks x 2048 / 4 = 1024 per rank.
+        assert_eq!(shapes("moe.sinks.gate_up", &["n", "k"]), json!([[2048, 4096]]));
+        assert_eq!(shapes("moe.sinks.down", &["n", "k"]), json!([[4096, 1024]]));
+        assert_eq!(shapes("lm_head", &["n", "k"]), json!([[50256, 4096]]));
+        // q 1024 | k 256 | v 256 | r 128.
+        assert_eq!(shapes("attn.qkvr_proj", &["n", "k"]), json!([[1664, 4096]]));
+        assert_eq!(shapes("attn.o_proj", &["n", "k"]), json!([[4096, 1024]]));
+        // Only the global layers, with the longer relative extent, scale by the log of the context.
+        let sorted = |rows: Value| rows.as_array().unwrap().iter().map(Value::to_string).collect::<BTreeSet<_>>();
+        assert_eq!(sorted(shapes("attn.qkvr_prep", &["rel_extent", "apply_log_scaling"])), sorted(json!([[512, false], [1024, true]])));
+        assert_eq!(sorted(shapes("attn.rel_attention", &["rel_extent", "is_local"])), sorted(json!([[512, true], [1024, false]])));
+        // The sinks' output joins the reduce after an MoE block, not the one after attention.
+        assert_eq!(shapes("attn.rs_sconv_ag_norm", &["has_shared"]), json!([[false]]));
+        assert_eq!(sorted(shapes("ffn.rs_sconv_ag_norm", &["has_shared"])), sorted(json!([[false], [true]])));
+        // Every rank runs the routed experts of both precisions, 256 / 4 of them.
+        for rank in 0..4 {
+            let call = format!("inkling.moe.routed_rank{rank}.fused_moe");
+            let kinds: BTreeSet<_> = model.forward.tree().slots.iter().filter(|slot| slot.name == call).map(|slot| slot.kind.as_str()).collect();
+            assert_eq!(kinds, BTreeSet::from(["bf16_fused_moe", "nvfp4_fused_moe"]));
+            assert_eq!(shapes(&call, &["num_local_experts"]), json!([[64]]));
+        }
+    }
+
+    #[test]
+    fn sinks_overlap_on_full_graph_decode_or_eager_steps_up_to_the_threshold() {
+        let overlaps = |sizes: Vec<u32>, group: ArchGroupInput| (build_small_tp4(sizes).batch_rule)(&iteration(1, &[group])).unwrap().flag(SINKS_ON_AUX_STREAM);
+        // Pure decode replays a FULL graph: sinks on the aux stream.
+        assert!(overlaps(capture_sizes(), group(&[], &[300; 28])));
+        assert!(overlaps(capture_sizes(), group(&[], &[2086])));
+        // A prefill chunk replays a breakable piecewise graph, captured with the sinks inline, even at T <= 256 (the capture: T 56..152).
+        assert!(!overlaps(capture_sizes(), group(&[(0, 50)], &[400; 7])));
+        assert!(!overlaps(capture_sizes(), group(&[(0, 128)], &[])));
+        // Above the threshold (256 rows) the fork never passes the aux stream.
+        assert!(!overlaps(capture_sizes(), group(&[], &[400; 300])));
+        assert!(!overlaps(capture_sizes(), group(&[(0, 2020)], &[400; 8])));
+        // A step above the largest captured size runs eagerly: the aux stream is back while it stays within the threshold.
+        assert!(overlaps(vec![1, 2, 4, 8, 16, 32], group(&[(0, 40)], &[])));
+    }
+
+    #[test]
+    fn full_graph_decode_launches_attention_over_the_capture_size() {
+        // The FULL graph pads seq_lens to the capture size, and FlashAttention-4 takes its split count from it.
+        let model = build_small_tp4(vec![1, 2, 4, 8, 16, 24, 32]);
+        let rows = |group: ArchGroupInput| (model.batch_rule)(&iteration(1, &[group])).unwrap().resolve_row_count(UNIFORM_DECODE_ROWS);
+        assert_eq!([9, 8, 3].map(|decodes| rows(group(&[], &vec![400; decodes]))), [16, 8, 4]);
+        // A prefill chunk runs piecewise over the real requests.
+        assert_eq!(rows(group(&[(0, 50)], &[400; 7])), 0);
+        // Past the largest captured size the step runs eagerly, unpadded.
+        assert_eq!(rows(group(&[], &[400; 33])), 33);
     }
 
     #[test]

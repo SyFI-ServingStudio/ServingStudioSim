@@ -3,7 +3,7 @@
 //! 接一个新 arch：在对应契约的 `match` 里加一行。模型只要实现 worker 的契约（[`IterwiseUnifiedModel`] /
 //! [`SpeculativeUnifiedModel`]），不需要改部署、worker 或 selector。没有对应程序的 tag 或选项是构建错误，不退回手写 arch。
 //!
-//! 两边的共同输入（模型 config、并行布局、专家热度、权重布局）来自 `arch::build` 的 `*_inputs`，手写 arch 用的是同一份。
+//! 两边的共同输入（模型 config、并行布局、专家热度、权重布局）来自 `arch_selector::inputs` 的 `*_inputs`，手写 arch 用的是同一份。
 //! 批次检查（`check_input`）和 KV 布局由 Unison 模型自己给。
 
 use std::path::Path;

@@ -12,6 +12,8 @@ pub mod attention;
 pub mod config;
 pub mod model;
 #[cfg(test)]
+mod launch_tests;
+#[cfg(test)]
 mod tests;
 
 pub use model::{DeepseekV4Model, Deployment};

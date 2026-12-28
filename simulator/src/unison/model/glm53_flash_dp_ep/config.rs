@@ -106,9 +106,7 @@ pub(crate) const DSA_COPY_PARTS: [&str; 3] = ["mla", "indexer", "kpool_tail"];
 
 /// The kernels a GLM-5.3-Flash NVFP4 DFlash2 graph runs where its worklets
 /// take a backend choice. Each arch fixes its own set: [`VLLM_FORK_KERNELS`]
-/// here, the design's in
-/// [`crate::arch::glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2`]. A
-/// run config's `backends` map still overrides any role.
+/// here, the design's in [`DESIGN_KERNELS`]. A run config's `backends` map still overrides any role.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Glm53FlashDflash2Kernels {
     /// The MoE router gate GEMM (`moe.router.gate`).
@@ -267,5 +265,73 @@ pub fn design_kernels(draft_tokens: u32) -> Glm53FlashDflash2Kernels {
     Glm53FlashDflash2Kernels {
         kda_conv_verify,
         ..DESIGN_KERNELS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
+
+    #[test]
+    fn each_verify_request_reaches_the_target_once_at_its_final_context() {
+        // Two decodes at width 4 beside one prefill chunk: the target sees two
+        // decode requests at their final KV lengths, and eight decode tokens.
+        let input = SpeculativeArchInput {
+            draft_tokens: 3,
+            groups: vec![SpeculativeArchGroupInput {
+                batch_tokens: 16 + 8,
+                prefill_tokens: 16,
+                decode_tokens: 8,
+                prefill_chunk_pairs: vec![(100, 16)],
+                decode_requests: vec![
+                    SpeculativeDecodeInput {
+                        kv_len: 10,
+                        query_len: 4,
+                        committed_rows: 2,
+                    },
+                    SpeculativeDecodeInput {
+                        kv_len: 50,
+                        query_len: 4,
+                        committed_rows: 4,
+                    },
+                ],
+                total_kv_len: 6 + 46,
+            }],
+            tokens_per_source_rank: vec![24],
+            dsa_cp: Vec::new(),
+        };
+        let target = verify_batch(&input);
+        let group = &target.groups[0];
+        assert_eq!(group.decode_kv_lens, vec![10, 50]);
+        assert_eq!(group.decode_tokens, 8);
+        assert_eq!(group.prefill_tokens, 16);
+        assert_eq!(group.batch_tokens, 24);
+        assert_eq!(group.prefill_chunk_pairs, vec![(100, 16)]);
+        assert_eq!(group.total_kv_len, 52);
+        assert_eq!(target.tokens_per_source_rank, vec![24]);
+    }
+
+    /// Catches a draft depth priced on the vendored conv + verify at a
+    /// window it has no build for.
+    #[test]
+    fn depths_without_a_wy_mma_build_verify_on_the_fork_kernel() {
+        for k in 1..=7 {
+            let kernels = design_kernels(k);
+            let expected = if k == 3 || k == 7 {
+                DESIGN_KERNELS.kda_conv_verify
+            } else {
+                crate::unison::model::glm53_flash_config::RECOVERSSM_CUTE_BACKENDS
+            };
+            assert_eq!(kernels.kda_conv_verify, expected, "k {k}");
+            assert_eq!(
+                Glm53FlashDflash2Kernels {
+                    kda_conv_verify: DESIGN_KERNELS.kda_conv_verify,
+                    ..kernels
+                },
+                DESIGN_KERNELS,
+                "k {k}"
+            );
+        }
     }
 }

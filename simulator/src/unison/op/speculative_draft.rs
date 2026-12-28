@@ -78,26 +78,33 @@ struct BuiltSlidingWindowBlockAttentionOp {
     kv: BlockQueryKv,
 }
 
+/// Each request's context at its end, with every row of this iteration. Prefill requests come first.
+fn request_contexts(batch: &IterationBatch) -> impl Iterator<Item = u32> + '_ {
+    batch.prefill_chunk_pairs.iter().map(|&(prefix_tokens, appended_tokens)| prefix_tokens + appended_tokens)
+        .chain(batch.decode_requests.iter().map(|request| request.kv_len))
+}
+
+/// The one launch the whole batch is packed into.
+fn one_launch_input(batch: &IterationBatch, block_len: u32, sliding_window: u32, kv: BlockQueryKv) -> FlashinferAttnRectKernelInput {
+    let num_requests = request_contexts(batch).count() as u32;
+    let requests = u64::from(num_requests.max(1));
+    let kv_len = match kv {
+        BlockQueryKv::MeanContextAndBlock => ((request_contexts(batch).map(u64::from).sum::<u64>() / requests) as u32).min(sliding_window) + block_len,
+        BlockQueryKv::ContextPerRequest => request_contexts(batch).map(|context| u64::from(context.min(sliding_window))).sum::<u64>().div_ceil(requests) as u32,
+    };
+    FlashinferAttnRectKernelInput { num_requests, q_len: block_len, kv_len }
+}
+
 impl BuiltOp for BuiltSlidingWindowBlockAttentionOp {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        // prefill 请求在前；末尾的上下文含这一迭代的全部行。
-        let contexts = || batch.prefill_chunk_pairs.iter().map(|&(prefix_tokens, appended_tokens)| prefix_tokens + appended_tokens)
-            .chain(batch.decode_requests.iter().map(|request| request.kv_len));
-        let in_window = || contexts().map(|context| context.min(self.sliding_window));
-        let num_requests = contexts().count() as u32;
-        let requests = u64::from(num_requests.max(1));
-        let kv_len = match self.kv {
-            BlockQueryKv::MeanContextAndBlock => ((contexts().map(u64::from).sum::<u64>() / requests) as u32).min(self.sliding_window) + self.block_len,
-            BlockQueryKv::ContextPerRequest => in_window().map(u64::from).sum::<u64>().div_ceil(requests) as u32,
-        };
-        let input = FlashinferAttnRectKernelInput { num_requests, q_len: self.block_len, kv_len };
-        let metrics = if active && num_requests > 0 { self.kernel.eval(&input) } else { LeafMetrics::ZERO };
+        let input = one_launch_input(batch, self.block_len, self.sliding_window, self.kv);
+        let metrics = if active && input.num_requests > 0 { self.kernel.eval(&input) } else { LeafMetrics::ZERO };
         evaluator.push(metrics, || match self.kv {
             BlockQueryKv::MeanContextAndBlock => input.into(),
-            BlockQueryKv::ContextPerRequest => Dflash2DraftAttnLog { rectangles: in_window().map(|kv_len| (self.block_len, kv_len)).collect() }.into(),
+            BlockQueryKv::ContextPerRequest => Dflash2DraftAttnLog { rectangles: request_contexts(batch).map(|context| (self.block_len, context.min(self.sliding_window))).collect() }.into(),
         });
     }
 }
@@ -151,5 +158,26 @@ impl BuiltOp for BuiltDsparkMarkovStepsOp {
         evaluator.push(LeafMetrics::ZERO, || SingleGemmKernelInput { m: num_requests }.into());
         evaluator.push(LeafMetrics::ZERO, || ElementwiseKernelInput { num_tokens: num_requests }.into());
         evaluator.push(LeafMetrics::ZERO, || ElementwiseKernelInput { num_tokens: num_requests }.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::unison::batch::DecodeRequest;
+
+    #[test]
+    fn a_batch_of_blocks_is_priced_at_its_mean_window() {
+        let launch = |contexts: &[u32]| {
+            let batch = IterationBatch { decode_requests: contexts.iter().map(|&context| DecodeRequest::single(context)).collect(), ..Default::default() };
+            let input = one_launch_input(&batch, 8, 2_048, BlockQueryKv::ContextPerRequest);
+            (input.num_requests, input.q_len, input.kv_len)
+        };
+        assert_eq!(launch(&[100]), (1, 8, 100));
+        // The mean 200.5, rounded up.
+        assert_eq!(launch(&[100, 301]), (2, 8, 201));
+        // 5000 is cut to the window before the mean: (100 + 2048) / 2.
+        assert_eq!(launch(&[100, 5_000]), (2, 8, 1_074));
+        assert_eq!(launch(&[]).0, 0);
     }
 }

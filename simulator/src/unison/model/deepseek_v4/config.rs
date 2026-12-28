@@ -454,3 +454,146 @@ pub struct DeepseekV4AttentionLocalWorkletInput {
     /// Resident KV length before each one-token decode row.
     pub decode_kv_lens: Vec<u32>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::ArchGroupInput;
+
+    #[test]
+    fn ragged_dp_input_preserves_collective_topology_and_lowers_only_the_busiest_attention_rank() {
+        let groups = vec![
+            ArchGroupInput {
+                batch_tokens: 4,
+                prefill_tokens: 4,
+                decode_tokens: 0,
+                prefill_chunk_pairs: vec![(8, 4)],
+                decode_kv_lens: vec![],
+                total_kv_len: 0,
+            },
+            ArchGroupInput {
+                batch_tokens: 2,
+                prefill_tokens: 0,
+                decode_tokens: 2,
+                prefill_chunk_pairs: vec![],
+                decode_kv_lens: vec![31, 63],
+                total_kv_len: 94,
+            },
+            ArchGroupInput::default(),
+            ArchGroupInput {
+                batch_tokens: 3,
+                prefill_tokens: 3,
+                decode_tokens: 0,
+                prefill_chunk_pairs: vec![(0, 3)],
+                decode_kv_lens: vec![],
+                total_kv_len: 0,
+            },
+        ];
+        let normalized = normalize_input(
+            &UnifiedArchInput {
+                redistributed_prefix_tokens: Vec::new(),
+                groups,
+                tokens_per_source_rank: vec![4, 2, 0, 3],
+                back_pass: None,
+            },
+            4,
+        )
+        .unwrap();
+        assert_eq!(normalized.per_rank_tokens, [4, 2, 0, 3]);
+        assert_eq!(normalized.gathered_tokens, 9);
+        assert_eq!(normalized.local_tokens, 4);
+        assert_eq!(normalized.attention.prefill_query_context_pairs, [(4, 12)]);
+    }
+
+    #[test]
+    fn popularity_selects_one_real_contiguous_shard_without_reordering_experts() {
+        let mut ppm = vec![1; 256];
+        ppm[128] = 100;
+        ppm[191] = 50;
+        assert_eq!(critical_contiguous_shard(&ppm, 4), ppm[128..192]);
+        assert_eq!(critical_contiguous_shard(&ppm, 8), ppm[128..160]);
+    }
+
+    fn model_cfg() -> DeepseekV4ModelCfg {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/model/config/deepseek_v4_flash_0731.json"
+        );
+        let spec = ModelSpec {
+            model_config: path.to_string(),
+            num_layers: None,
+            sim_num_layers: None,
+            fp8: true,
+            unison: false,
+        };
+        DeepseekV4ModelCfg::from_json(Path::new(path), &spec).unwrap()
+    }
+
+    fn parallel(ep_size: u16, gpu_name: &str) -> DeepseekV4VllmParallel {
+        DeepseekV4VllmParallel {
+            ep_size,
+            nvl_num_gpu: ep_size,
+            gpu_name: gpu_name.to_string(),
+            serialize_streams: false,
+            max_num_batched_tokens: 8192,
+        }
+    }
+
+    #[test]
+    fn kv_cache_layout_reproduces_vllms_packed_groups() {
+        use crate::worker::kv::{KvAccounting, KvAccountingOptions};
+        let layout = kv_cache_layout(&model_cfg());
+        let padded = |name: &str| {
+            let part = layout.parts.iter().find(|part| part.name == name).unwrap();
+            (
+                part.bytes_per_entry,
+                part.overhead.padded_bytes_per_entry.unwrap(),
+            )
+        };
+        // The full group's page is the pool's block: 3,915 B per token.
+        assert_eq!(layout.engine.fixed_device_bytes, 1_002_240);
+        assert_eq!(
+            layout.per_token_bytes(),
+            (21 * 584 + 21 * 132) / 4 + 20 * 584 / 128
+        );
+        assert_eq!(padded("c4_kv"), (21 * 584, 21 * 585));
+        assert_eq!(padded("c4_indexer"), (21 * 132, 21 * 135));
+        assert_eq!(padded("c128_kv"), (20 * 584, 20 * 864));
+        // Two SWA groups of 64-token blocks, one C4-state group of 4-token
+        // blocks, one C128-state group of 8-token blocks.
+        assert_eq!(padded("swa"), (43 * 584, 2 * 1_002_240 / 64));
+        assert_eq!(
+            padded("c4_compressor_state"),
+            (21 * (8192 + 2048), 1_002_240 / 4)
+        );
+        assert_eq!(padded("c128_compressor_state"), (20 * 4096, 1_002_240 / 8));
+
+        // The fork's "Maximum concurrency for 1,048,576 tokens per request" at
+        // 82.36 GiB per rank: 8.19x with async scheduling (two batches of 8192
+        // tokens in flight), 11.84x without.
+        let budget = (82.36 * f64::from(1u32 << 30)) as u64;
+        for (in_flight, logged) in [(2 * 8192, 8.19), (8192, 11.84)] {
+            let options = KvAccountingOptions {
+                max_in_flight_tokens: Some(in_flight),
+                ..Default::default()
+            };
+            let accounting = KvAccounting::resolve(&layout, options, budget).unwrap();
+            let concurrency = accounting.concurrency_at(1 << 20);
+            assert!(
+                (concurrency / logged - 1.0).abs() < 0.005,
+                "{concurrency} vs {logged}"
+            );
+        }
+    }
+
+    #[test]
+    fn ep_groups_without_collectives_uneven_shards_or_off_nvlink_fail() {
+        let routing = RoutingDistribution::uniform(NUM_EXPERTS);
+        for ep_size in [0, 1, 3, 6] {
+            assert!(check_deployment(&parallel(ep_size, "NVIDIA H200"), &routing).is_err());
+        }
+        let mut multi_node = parallel(8, "NVIDIA H200");
+        multi_node.nvl_num_gpu = 4;
+        assert!(check_deployment(&multi_node, &routing).is_err());
+    }
+}

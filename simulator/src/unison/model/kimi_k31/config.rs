@@ -441,3 +441,83 @@ impl Default for KimiK31Backends {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model() -> KimiK31ModelCfg {
+        let root = env!("CARGO_MANIFEST_DIR");
+        KimiK31ModelCfg::from_json(&Path::new(root).join("model/config/kimi_k31_pro_nvfp4.json"))
+            .unwrap()
+    }
+
+    #[test]
+    fn checkpoint_parses_to_the_hybrid_schedule() {
+        let m = model();
+        assert_eq!(m.num_layers, 93);
+        assert_eq!(m.mla_layers.len(), 24);
+        assert_eq!(m.mla_layers[0], 3);
+        assert_eq!(*m.mla_layers.last().unwrap(), 92);
+        assert_eq!(m.kda_moe_layers().len(), 68);
+        assert_eq!(m.latent_size, 3584);
+        assert_eq!(m.num_moe_layers(), 92);
+    }
+
+    #[test]
+    fn routed_experts_take_the_checkpoint_situ() {
+        // config.json: hidden_act = "situ", activation_situ_beta = 4.0,
+        // activation_situ_linear_beta = 25.0; vLLM passes them to the TRT-LLM
+        // NVFP4 experts as gemm1_alpha / gemm1_beta (ActivationType.Situ).
+        assert_eq!(
+            model().routed_gated_activation.as_deref(),
+            Some("situ:beta=4,linear_beta=25")
+        );
+        let mut v: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/kimi_k31_pro_nvfp4.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let cfg = v.get_mut("text_config").unwrap();
+        cfg["hidden_act"] = Value::from("silu");
+        assert_eq!(routed_gated_activation(cfg).unwrap(), None);
+        cfg["hidden_act"] = Value::from("gelu");
+        assert!(routed_gated_activation(cfg).is_err());
+    }
+
+    #[test]
+    fn draft_config_parses() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let d = KimiDsparkCfg::from_json(
+            &Path::new(root).join("model/config/kimi_k31_pro_dspark.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                d.num_layers,
+                d.hidden,
+                d.num_heads,
+                d.num_kv_heads,
+                d.head_dim
+            ),
+            (5, 7168, 96, 16, 64)
+        );
+        assert_eq!((d.block_size, d.markov_rank, d.num_aux_layers), (7, 512, 5));
+    }
+
+    #[test]
+    fn hybrid_block_matches_the_logged_attention_block_size() {
+        // vLLM: "Setting attention block size to 768 tokens" on GB200 TP16 and
+        // "... 1536 tokens" on B200 TP8 (DP2), both with DSpark k=7.
+        let root = env!("CARGO_MANIFEST_DIR");
+        let d = KimiDsparkCfg::from_json(
+            &Path::new(root).join("model/config/kimi_k31_pro_dspark.json"),
+        )
+        .unwrap();
+        let m = model();
+        assert_eq!(hybrid_block_tokens(&m, &d, 16), 768);
+        assert_eq!(hybrid_block_tokens(&m, &d, 8), 1536);
+    }
+}

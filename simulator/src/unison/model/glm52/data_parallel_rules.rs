@@ -244,3 +244,210 @@ fn graph_padded_tokens(sorted_sizes: &[u32], tokens: u32) -> u32 {
         Err(index) => sorted_sizes.get(index).copied().unwrap_or(tokens),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::ArchGroupInput;
+
+    /// vLLM's default capture grid up to `max`
+    /// (`vllm/config/vllm.py` `_set_cudagraph_sizes`).
+    fn vllm_capture_sizes(max: u32) -> Vec<u32> {
+        [1, 2, 4]
+            .into_iter()
+            .chain((8..256.min(max + 1)).step_by(8))
+            .chain((256..=max).step_by(16))
+            .filter(|&size| size <= max)
+            .collect()
+    }
+
+    fn group(prefill: &[(u32, u32)], decode: &[u32]) -> ArchGroupInput {
+        let prefill_tokens = prefill.iter().map(|&(_, append)| append).sum();
+        ArchGroupInput {
+            batch_tokens: prefill_tokens + decode.len() as u32,
+            prefill_tokens,
+            decode_tokens: decode.len() as u32,
+            prefill_chunk_pairs: prefill.to_vec(),
+            decode_kv_lens: decode.to_vec(),
+            total_kv_len: decode.iter().sum(),
+        }
+    }
+
+    fn input(groups: Vec<ArchGroupInput>) -> UnifiedArchInput {
+        UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(),
+            groups,
+            back_pass: None,
+        }
+    }
+
+    /// A verify group: each decode request presents `width` rows.
+    fn verify_group(decode: &[u32], width: u32) -> ArchGroupInput {
+        let decode_tokens = decode.len() as u32 * width;
+        ArchGroupInput {
+            batch_tokens: decode_tokens,
+            prefill_tokens: 0,
+            decode_tokens,
+            prefill_chunk_pairs: Vec::new(),
+            decode_kv_lens: decode.to_vec(),
+            total_kv_len: decode.iter().map(|&kv| kv.saturating_sub(width)).sum(),
+        }
+    }
+
+    /// Catches a verify target that bills a request's `k + 1` rows as `k + 1`
+    /// requests, scores only one logit per request, or pads the request count
+    /// rather than its rows.
+    #[test]
+    fn a_verify_step_lowers_each_request_once_with_its_rows() {
+        let sizes = vllm_capture_sizes(2_048);
+        let batch = normalize_input(
+            &input(vec![
+                verify_group(&[100, 2_000, 300], 4),
+                verify_group(&[50], 4),
+                group(&[], &[]),
+                verify_group(&[], 4),
+            ]),
+            4,
+            4,
+            131_072,
+            &sizes,
+        )
+        .unwrap();
+        let busy = &batch.groups[0];
+        assert_eq!(busy.batch_tokens, 12);
+        assert_eq!(busy.request_count, 3);
+        assert_eq!(busy.logits_rows, 12);
+        let decode = busy.attention_input.decode.as_ref().unwrap();
+        assert_eq!(busy.attention_input.num_new_tokens, 12);
+        assert_eq!(decode.batch_size, 3);
+        assert_eq!(decode.context_len, 2_000);
+        // Twelve rows replay the 16-token graph on every rank.
+        assert_eq!(batch.rows, vec![16; 4]);
+        assert_eq!(batch.collective_tokens, vec![16; 4]);
+
+        let ragged = |group: ArchGroupInput| {
+            normalize_input(&input(vec![group; 4]), 4, 4, 131_072, &sizes).is_err()
+        };
+        // A decode request must present exactly the verify width ...
+        assert!(ragged(group(&[], &[100, 200])));
+        // ... at a context that holds it.
+        assert!(ragged(verify_group(&[3], 4)));
+    }
+
+    #[test]
+    fn idle_ranks_join_the_exchange_with_one_dummy_token() {
+        let busy = normalize_input(
+            &input(vec![
+                group(&[(0, 4_096)], &[]),
+                group(&[], &[]),
+                group(&[(1_024, 2_048)], &[512, 900]),
+                group(&[], &[]),
+            ]),
+            4,
+            1,
+            131_072,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(busy.collective_tokens, vec![4_096, 1, 2_050, 1]);
+        assert_eq!(busy.rows, vec![4_096, 0, 2_050, 0]);
+        assert_eq!(busy.gathered_tokens, 6_148);
+        assert_eq!(busy.groups[2].batch_tokens, 2_050);
+
+        let idle = normalize_input(&input(vec![group(&[], &[]); 4]), 4, 1, 131_072, &[]).unwrap();
+        assert_eq!(idle.collective_tokens, vec![0; 4]);
+        assert_eq!(idle.gathered_tokens, 0);
+    }
+
+    #[test]
+    fn graph_steps_pad_every_rank_to_the_busiest_ranks_graph() {
+        let sizes = vllm_capture_sizes(2_048);
+        assert_eq!(sizes.len(), 147);
+        assert_eq!(sizes[..5], [1, 2, 4, 8, 16]);
+        assert_eq!(sizes.last(), Some(&2_048));
+        let step = |groups: Vec<ArchGroupInput>| {
+            normalize_input(&input(groups), 4, 1, 131_072, &sizes).unwrap()
+        };
+
+        // One 1000-token prompt: the busy rank's graph is 1008, and the three
+        // idle ranks' dummy batches pad to it too.
+        let one = step(vec![
+            group(&[(0, 1_000)], &[]),
+            group(&[], &[]),
+            group(&[], &[]),
+            group(&[], &[]),
+        ]);
+        assert_eq!(one.rows, vec![1_008; 4]);
+        assert_eq!(one.collective_tokens, vec![1_008; 4]);
+        assert_eq!(one.gathered_tokens, 4_032);
+        assert_eq!(one.groups[0].batch_tokens, 1_000);
+        assert_eq!(one.groups[1].batch_tokens, 0);
+
+        // Small decode batches pad to the busiest rank's bucket.
+        let decode = step(vec![
+            group(&[], &[100, 200, 300]),
+            group(&[], &[400]),
+            group(&[], &[]),
+            group(&[], &[50; 9]),
+        ]);
+        assert_eq!(decode.rows, vec![16; 4]);
+        assert_eq!(decode.gathered_tokens, 64);
+
+        // The largest captured size itself still replays a graph.
+        let edge = step(vec![
+            group(&[(0, 2_048)], &[]),
+            group(&[(0, 8)], &[]),
+            group(&[], &[]),
+            group(&[], &[]),
+        ]);
+        assert_eq!(edge.collective_tokens, vec![2_048; 4]);
+
+        // Past the largest graph the busy rank runs eager, so every rank does
+        // and the counts stay ragged.
+        let eager = step(vec![
+            group(&[(0, 2_049)], &[]),
+            group(&[(0, 8)], &[]),
+            group(&[], &[]),
+            group(&[], &[]),
+        ]);
+        assert_eq!(eager.rows, vec![2_049, 8, 0, 0]);
+        assert_eq!(eager.collective_tokens, vec![2_049, 8, 1, 1]);
+        assert_eq!(eager.gathered_tokens, 2_059);
+
+        let idle = step(vec![group(&[], &[]); 4]);
+        assert_eq!(idle.rows, vec![0; 4]);
+        assert_eq!(idle.gathered_tokens, 0);
+    }
+
+    /// Catches a sharded chunk missing a rank's indexer pairs, or the
+    /// sparse MLA seeing peers' chunks.
+    #[test]
+    fn a_long_prefix_chunk_shards_its_indexer_over_every_rank() {
+        let mut groups = vec![group(&[], &[]); 8];
+        groups[1] = group(&[(100_000, 2_048), (0, 4_000)], &[]);
+        groups[2] = group(&[(30_000, 4_096)], &[]);
+        let batch = input(groups);
+        let mut normalized = normalize_input(&batch, 8, 1, 131_072, &[]).unwrap();
+        let rows = shard_indexer(&mut normalized.groups, 32_768, 2_048);
+        // Only the 100k-prefix chunk qualifies (the 30k one is below the
+        // threshold and under 7x its append).
+        assert_eq!(rows, vec![0, 2_048, 0, 0, 0, 0, 0, 0]);
+        let shard = (2_048, 102_048_u32.div_ceil(8));
+        for (rank, group) in normalized.groups.iter().enumerate() {
+            let pairs = group.attention_input.indexer_logits_pairs.clone().unwrap();
+            assert!(pairs.contains(&shard), "rank {rank}");
+            // The sparse MLA still sees the rank's own chunks only.
+            assert_eq!(
+                group.attention_input.prefill_query_cache_pairs.len(),
+                [0, 2, 1, 0, 0, 0, 0, 0][rank]
+            );
+        }
+        let owner = normalized.groups[1]
+            .attention_input
+            .indexer_logits_pairs
+            .clone()
+            .unwrap();
+        assert_eq!(owner, vec![(2_048, 8 * 2_048), (4_000, 4_000), shard]);
+    }
+}

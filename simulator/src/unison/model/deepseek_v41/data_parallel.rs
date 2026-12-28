@@ -759,3 +759,442 @@ pub(crate) fn normalize_ranks(
     let logits_rows = steps.iter().map(DeepseekV41Step::request_count).collect();
     Ok(normalize_dp_steps(graphs, &steps, 1, logits_rows, replay))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch_selector::config::ModelSpec;
+    use crate::unison::model::deepseek_v41::config::{mark_deepinfer_schedules, LayerKind};
+    use crate::unison::op::compound::deepseek_v41_indexer::DeepseekV41CandidateRole;
+    use std::path::Path;
+
+    const CONFIG: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/model/config/deepseek_v41_flash.json"
+    );
+
+    fn cfg() -> DeepseekV41ModelCfg {
+        let spec = ModelSpec {
+            model_config: CONFIG.into(),
+            num_layers: None,
+            sim_num_layers: None,
+            fp8: true,
+            unison: false,
+        };
+        DeepseekV41ModelCfg::from_json(Path::new(CONFIG), &spec).unwrap()
+    }
+
+    fn parallel() -> DeepseekV41VllmDpParallel {
+        DeepseekV41VllmDpParallel {
+            gpu_name: "NVIDIA B200".into(),
+            max_model_len: 131_072,
+            decoder_swa_bounded_replay: true,
+            max_num_batched_tokens: 2048,
+            cudagraph_capture_sizes: deepseek_v41_config::vllm_default_cudagraph_capture_sizes(
+                2048,
+            ),
+            deepinfer: None,
+            dp_size: DP_SIZE,
+        }
+    }
+
+    fn graphs() -> DeepseekV41CudaGraphs {
+        let p = parallel();
+        DeepseekV41CudaGraphs::new(
+            &p.cudagraph_capture_sizes,
+            deepseek_v41_config::MAX_NUM_SEQS,
+            &[1],
+        )
+    }
+
+    fn uniform_demand() -> ExpertDemand {
+        ExpertDemand::Popularity {
+            layerwise_global_ppm: vec![vec![1_000_000 / 384; 384]; 40],
+        }
+    }
+
+    fn group(prefill: &[(u32, u32)], decode: &[u32]) -> ArchGroupInput {
+        let prefill_tokens: u32 = prefill.iter().map(|&(_, append)| append).sum();
+        ArchGroupInput {
+            prefill_chunk_pairs: prefill.to_vec(),
+            decode_kv_lens: decode.to_vec(),
+            prefill_tokens,
+            decode_tokens: decode.len() as u32,
+            batch_tokens: prefill_tokens + decode.len() as u32,
+            ..Default::default()
+        }
+    }
+
+    fn input(groups: Vec<ArchGroupInput>) -> UnifiedArchInput {
+        UnifiedArchInput {
+            groups,
+            ..Default::default()
+        }
+    }
+
+    fn normalize_input(
+        graphs: &DeepseekV41CudaGraphs,
+        input: &UnifiedArchInput,
+        max_model_len: u32,
+        replay: Option<&BoundedReplay>,
+    ) -> std::result::Result<DpStep, String> {
+        normalize_ranks(graphs, input, DP_SIZE as usize, max_model_len, replay)
+    }
+
+    fn engine(num_redundant_experts: u32) -> DeepInferEngine {
+        DeepInferEngine {
+            num_redundant_experts,
+            yoco_keep_tokens: Some(140),
+            engram_fetch: false,
+            force_load_balance: false,
+            prefill_chunk_tokens: None,
+            max_num_seqs: 256,
+        }
+    }
+
+    #[test]
+    fn deepinfer_replays_its_kept_rows_and_needs_even_expert_slots() {
+        let mut p = parallel();
+        p.deepinfer = Some(engine(32));
+        let rules = engine_rules(&cfg(), &p, &uniform_demand()).unwrap();
+        assert_eq!(rules.replay.unwrap().window, 140);
+        // 384 + 30 slots do not split over 4 ranks.
+        p.deepinfer = Some(engine(30));
+        assert!(engine_rules(&cfg(), &p, &uniform_demand()).is_err());
+    }
+
+    /// Catches the sparse candidate schedule priced on every consumer: they
+    /// share one folded body unless the first one is its own kind.
+    #[test]
+    fn deepinfer_builds_the_candidate_schedule_on_the_first_consumer_only() {
+        let model = cfg();
+        let mut layers: Vec<_> = (0..40).map(|l| (l, model.layer_kind(l))).collect();
+        assert!(layers.iter().all(|(_, kind)| !kind.candidate_metadata));
+        mark_deepinfer_schedules(&mut layers);
+        let with = |test: &dyn Fn(&LayerKind) -> bool| -> Vec<u32> {
+            let held = layers.iter().filter(|(_, kind)| test(kind));
+            held.map(|&(layer, _)| layer).collect()
+        };
+        assert_eq!(with(&|kind| kind.candidate_metadata), [24]);
+        assert_eq!(
+            with(&|kind| kind.attention.candidate == DeepseekV41CandidateRole::Consumer),
+            [24, 28, 32, 36]
+        );
+    }
+
+    #[test]
+    fn kv_layout_is_one_rank_of_the_tp_layout() {
+        use crate::worker::kv::{KvAccounting, KvAccountingOptions};
+        let rules = engine_rules(&cfg(), &parallel(), &uniform_demand()).unwrap();
+        let stride = 152_064;
+        // Nothing replicated: one rank's packed block and null block.
+        assert_eq!(rules.kv_cache_layout.engine.fixed_device_bytes, stride);
+        // DP4/EP4 + DSpark capture (fork 5629b26146, 1017 checkpoint): rank 0
+        // fit 493,892 blocks and logged "GPU KV cache size: 35,510,374 tokens,
+        // Maximum concurrency for 131,072 tokens per request: 270.92x".
+        let dspark = deepseek_v41_config::kv_cache_layout(&cfg(), 1, 3);
+        let options = KvAccountingOptions {
+            max_in_flight_tokens: Some(2 * 2048),
+            ..Default::default()
+        };
+        let accounting = KvAccounting::resolve(&dspark, options, 493_892 * stride).unwrap();
+        let concurrency = accounting.concurrency_at(131_072);
+        assert!(
+            (concurrency / 270.92 - 1.0).abs() < 0.005,
+            "{concurrency} vs 270.92"
+        );
+    }
+
+    #[test]
+    fn idle_ranks_join_with_a_dummy_token_and_graph_steps_pad_to_the_busiest() {
+        // Decode-only: ranks of 12, 5, 0 and 1 requests pad to graph 16.
+        let step = normalize_input(
+            &graphs(),
+            &input(vec![
+                group(&[], &[100; 12]),
+                group(&[], &[200; 5]),
+                group(&[], &[]),
+                group(&[], &[300]),
+            ]),
+            131_072,
+            None,
+        )
+        .unwrap();
+        assert_eq!(step.mode, GraphMode::Full);
+        assert!(step.full.ranks.iter().all(|rank| rank.rows == 16));
+        assert_eq!(step.full.exchange.collective_tokens, vec![16; 4]);
+        assert_eq!(step.logits_rows, vec![12, 5, 0, 1]);
+        assert_eq!(step.full.ranks[2].attention.decode_kv_lens, vec![1]);
+        // FULL graph at 16 rows: aux stream and mHC overlap on every rank.
+        assert!(step.full.ranks.iter().all(|r| r.attention.aux_stream_live));
+        assert!(step.full.exchange.ranks.iter().all(|r| r.mhc_overlap));
+        // 17 requests on one rank: FULL graph 24 (no overlap above 16 rows).
+        let wide = normalize_input(
+            &graphs(),
+            &input(vec![
+                group(&[], &[100; 17]),
+                group(&[], &[200; 5]),
+                group(&[], &[]),
+                group(&[], &[300]),
+            ]),
+            131_072,
+            None,
+        )
+        .unwrap();
+        assert_eq!(wide.mode, GraphMode::Full);
+        assert!(wide.full.ranks.iter().all(|rank| rank.rows == 24));
+        assert!(wide.full.exchange.ranks.iter().all(|r| !r.mhc_overlap));
+
+        // One prefill rank makes the step PIECEWISE: no aux stream, no overlap.
+        let mixed = normalize_input(
+            &graphs(),
+            &input(vec![
+                group(&[(0, 1000)], &[100; 3]),
+                group(&[], &[200; 5]),
+                group(&[], &[]),
+                group(&[], &[300]),
+            ]),
+            131_072,
+            None,
+        )
+        .unwrap();
+        assert_eq!(mixed.mode, GraphMode::Piecewise);
+        assert!(mixed.full.ranks.iter().all(|r| r.rows == 1008));
+        assert!(mixed
+            .full
+            .ranks
+            .iter()
+            .all(|r| !r.attention.aux_stream_live));
+        assert!(mixed.full.exchange.ranks.iter().all(|r| !r.mhc_overlap));
+        assert!(mixed.replay.is_none());
+    }
+
+    #[test]
+    fn ranks_replay_together_padded_to_the_busiest_replay_graph() {
+        let rule = BoundedReplay::from_model(&cfg()).unwrap();
+        // One 1000-row prefill pads every rank to PIECEWISE 1008 >= 768, so
+        // the step replays: rank 0 keeps 128 + 3 rows, the others their decode
+        // rows (the dummy its one row at q = 1); all pad to the 256-row replay graph.
+        let step = normalize_input(
+            &graphs(),
+            &input(vec![
+                group(&[(0, 1000)], &[100; 3]),
+                group(&[], &[200; 5]),
+                group(&[], &[]),
+                group(&[], &[300]),
+            ]),
+            131_072,
+            Some(&rule),
+        )
+        .unwrap();
+        let late = step.replay.as_ref().unwrap();
+        assert!(late.ranks.iter().all(|rank| rank.rows == 256));
+        assert_eq!(late.exchange.collective_tokens, vec![256; 4]);
+        assert_eq!(
+            late.ranks[0].attention.prefill_query_context_pairs,
+            vec![(128, 1000)]
+        );
+        assert_eq!(late.ranks[2].attention.decode_kv_lens, vec![1]);
+        // A small PIECEWISE step does not replay on any rank.
+        let small = normalize_input(
+            &graphs(),
+            &input(vec![
+                group(&[(0, 500)], &[100; 3]),
+                group(&[], &[200; 5]),
+                group(&[], &[]),
+                group(&[], &[300]),
+            ]),
+            131_072,
+            Some(&rule),
+        )
+        .unwrap();
+        assert!(small.replay.is_none());
+        // Eager: only rank 0 has a > 128-row prefill, yet every rank replays.
+        let eager = normalize_input(
+            &graphs(),
+            &input(vec![
+                group(&[(0, 2100)], &[]),
+                group(&[], &[200; 5]),
+                group(&[], &[]),
+                group(&[], &[300]),
+            ]),
+            131_072,
+            Some(&rule),
+        )
+        .unwrap();
+        assert_eq!(eager.mode, GraphMode::Eager);
+        assert_eq!(eager.full.exchange.collective_tokens, vec![2100, 5, 1, 1]);
+        assert_eq!(
+            eager.replay.unwrap().exchange.collective_tokens,
+            vec![128; 4]
+        );
+    }
+
+    #[test]
+    fn no_captured_graphs_run_every_rank_eager() {
+        let eager = DeepseekV41CudaGraphs::new(&[], deepseek_v41_config::MAX_NUM_SEQS, &[1]);
+        let step = normalize_input(
+            &eager,
+            &input(vec![
+                group(&[], &[100; 12]),
+                group(&[], &[200; 5]),
+                group(&[], &[]),
+                group(&[], &[300]),
+            ]),
+            131_072,
+            None,
+        )
+        .unwrap();
+        assert_eq!(step.mode, GraphMode::Eager);
+        assert_eq!(step.full.exchange.collective_tokens, vec![12, 5, 1, 1]);
+        let mut parallel = parallel();
+        parallel.cudagraph_capture_sizes = Vec::new();
+        let rules = engine_rules(&cfg(), &parallel, &uniform_demand()).unwrap();
+        assert_eq!(rules.graphs.max_tokens(), 0);
+    }
+
+    #[test]
+    fn a_spec_dummy_is_one_uniform_request_and_keeps_the_full_graph() {
+        let spec = DeepseekV41CudaGraphs::new(
+            &deepseek_v41_config::vllm_default_cudagraph_capture_sizes(2048),
+            deepseek_v41_config::MAX_NUM_SEQS,
+            &[6],
+        );
+        let busy = DeepseekV41Step {
+            prefill: Vec::new(),
+            decode: vec![(6, 1000); 5],
+        };
+        let idle = DeepseekV41Step::default();
+        let step = normalize_dp_steps(
+            &spec,
+            &[busy.clone(), busy.clone(), idle, busy],
+            6,
+            vec![30, 30, 0, 30],
+            None,
+        );
+        assert_eq!(step.mode, GraphMode::Full);
+        let padded = spec.full_decode_requests(5, 6).unwrap() * 6;
+        assert!(step.full.ranks.iter().all(|rank| rank.rows == padded));
+        assert_eq!(
+            step.full.ranks[2].attention.decode_kv_lens,
+            vec![1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    #[test]
+    fn invalid_inputs_are_refused() {
+        assert!(normalize_input(&graphs(), &input(vec![group(&[], &[1])]), 131_072, None).is_err());
+        let idle = vec![group(&[], &[]); 4];
+        assert!(normalize_input(&graphs(), &input(idle), 131_072, None).is_err());
+        let too_long = vec![
+            group(&[(131_000, 1000)], &[]),
+            group(&[], &[1]),
+            group(&[], &[1]),
+            group(&[], &[1]),
+        ];
+        assert!(normalize_input(&graphs(), &input(too_long), 131_072, None).is_err());
+    }
+
+    /// DeepInfer's own layout on the 1017 config (`examples/benchmark.py`
+    /// env: YoCo keep 140): `cache_engine.py` logs a 114,048 B block and a
+    /// 9,213,600 B state slot (77 slots at max_num_seqs 64, 149 at 124), and
+    /// the DP4 B200 captures size 633,898 / 567,746 blocks from what the
+    /// memory rule leaves (`base.py`: kv_cache_size after 2 x the slots).
+    #[test]
+    fn deepinfer_layout_matches_the_engine_log() {
+        let model = cfg();
+        let engine = |max_num_seqs| DeepInferEngine {
+            num_redundant_experts: 32,
+            yoco_keep_tokens: Some(140),
+            engram_fetch: false,
+            force_load_balance: false,
+            prefill_chunk_tokens: None,
+            max_num_seqs,
+        };
+        const BLOCK: u64 = 114_048;
+        const SLOT: u64 = 9_213_600;
+        for (max_num_seqs, slots, blocks) in [(64u32, 77u64, 633_898u64), (124, 149, 567_746)] {
+            let layout = deepinfer_kv_cache_layout(
+                &model,
+                &model.kv_source_layer_ids,
+                &[],
+                u64::from(model.num_layers),
+                u64::from(deepseek_v41_config::MTP_LAYERS),
+                &engine(max_num_seqs),
+            );
+            // 890 B per token of pages, 891 with the 128 B stride rounding.
+            assert_eq!(layout.per_token_bytes(), 890);
+            assert_eq!(padded_per_token(&layout), BLOCK / 128);
+            assert_eq!(layout.engine.block_tokens, Some(128));
+            assert_eq!(layout.engine.fixed_device_bytes, 2 * slots * SLOT + BLOCK);
+            // The budget the engine had: its blocks plus both state copies.
+            let budget = blocks * BLOCK + 2 * slots * SLOT;
+            let usable = (budget - layout.engine.fixed_device_bytes) / BLOCK;
+            assert_eq!(usable, blocks - 1, "one block is the engine's");
+            // The slot's contents are the model's parts, kept in the slots:
+            // the pool charges them only as the fixed bytes above.
+            let slotted: Vec<_> = layout
+                .parts
+                .iter()
+                .filter(|part| !part.in_shared_pool())
+                .map(|part| (part.name, part.model, part.overhead.stored_in))
+                .collect();
+            assert_eq!(
+                slotted,
+                [
+                    (
+                        "swa",
+                        ModelRole::TargetAndDraft,
+                        PartStorage::PreallocatedSlots
+                    ),
+                    (
+                        "compressor_ring",
+                        ModelRole::Target,
+                        PartStorage::PreallocatedSlots
+                    ),
+                ]
+            );
+            assert!(layout.pool_parts().all(|part| matches!(
+                part.growth,
+                crate::contract::kv_layout::KvGrowth::PerToken { .. }
+            )));
+        }
+        // Without YoCo the window holds only window + backtracking rows.
+        let plain = DeepInferEngine {
+            yoco_keep_tokens: None,
+            ..engine(64)
+        };
+        let layout = deepinfer_kv_cache_layout(
+            &model,
+            &model.kv_source_layer_ids,
+            &[],
+            u64::from(model.num_layers),
+            u64::from(deepseek_v41_config::MTP_LAYERS),
+            &plain,
+        );
+        assert_eq!(layout.engine.fixed_device_bytes, 2 * 77 * 3_128_928 + BLOCK);
+        // The DP deployment carries it under engine: deepinfer.
+        let mut p = parallel();
+        p.deepinfer = Some(engine(64));
+        let rules = engine_rules(&model, &p, &uniform_demand()).unwrap();
+        assert_eq!(padded_per_token(&rules.kv_cache_layout), BLOCK / 128);
+    }
+
+    /// Charged bytes per token: each per-token part's padded entry over its
+    /// tokens per entry.
+    fn padded_per_token(layout: &KvCacheLayout) -> u64 {
+        layout
+            .parts
+            .iter()
+            .map(|part| match part.growth {
+                crate::contract::kv_layout::KvGrowth::PerToken { tokens_per_entry } => {
+                    part.overhead
+                        .padded_bytes_per_entry
+                        .unwrap_or(part.bytes_per_entry)
+                        / u64::from(tokens_per_entry)
+                }
+                _ => 0,
+            })
+            .sum()
+    }
+}

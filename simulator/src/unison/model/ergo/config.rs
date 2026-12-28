@@ -293,3 +293,142 @@ pub fn kv_cache_layout(model: &ErgoModelCfg, draft: &DsparkConfig, tp_size: u16)
 pub fn kv_cache_layout_nospec(model: &ErgoModelCfg, tp_size: u16) -> KvCacheLayout {
     kv_cache_layout_for(model, tp_size)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo_root() -> &'static Path {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn load_target() -> ErgoModelCfg {
+        ErgoModelCfg::from_json(&repo_root().join("model/config/ergo_mxfp4.json")).unwrap()
+    }
+
+    fn load_draft() -> DsparkConfig {
+        DsparkConfig::from_json(&repo_root().join("model/config/ergo_dspark.json")).unwrap()
+    }
+
+    /// vLLM gives each TP rank `max(1, kv_heads // tp)` draft KV heads.
+    #[test]
+    fn draft_kv_heads_replicate_when_tp_exceeds_them() {
+        let mut d = load_draft();
+        assert_eq!(d.kv_heads_per_rank(8), Some(1));
+        assert_eq!(d.kv_heads_per_rank(2), Some(4));
+        d.num_key_value_heads = 1;
+        assert_eq!(d.kv_heads_per_rank(8), Some(1));
+        d.num_key_value_heads = 3;
+        assert_eq!(d.kv_heads_per_rank(8), None);
+    }
+
+    #[test]
+    fn configs_parse_exact_ergo_and_dspark_geometry() {
+        let m = load_target();
+        assert_eq!(m.num_hidden_layers, 64);
+        assert_eq!(m.num_dense_blocks, 1);
+        assert_eq!(m.num_global_layers(), 16);
+        assert_eq!(m.num_swa_layers(), 48);
+        assert_eq!(m.num_swa_moe_layers(), 47);
+        assert_eq!(m.num_moe_layers(), 63);
+        assert_eq!(
+            (
+                m.hidden_size,
+                m.num_attention_heads,
+                m.num_key_value_heads,
+                m.head_dim
+            ),
+            (8192, 64, 8, 128)
+        );
+        assert_eq!(
+            (
+                m.num_experts,
+                m.num_experts_per_tok,
+                m.moe_intermediate_size,
+                m.shared_intermediate_size
+            ),
+            (256, 8, 4096, 8192)
+        );
+
+        let d = load_draft();
+        assert_eq!(
+            (d.num_hidden_layers, d.hidden_size, d.intermediate_size),
+            (5, 8192, 16384)
+        );
+        assert_eq!(
+            (d.num_attention_heads, d.num_key_value_heads, d.head_dim),
+            (64, 8, 128)
+        );
+        assert_eq!(
+            (
+                d.sliding_window,
+                d.block_size,
+                d.num_aux_layers,
+                d.markov_rank,
+                d.vocab_size
+            ),
+            (32768, 8, 5, 256, 262144)
+        );
+    }
+
+    #[test]
+    fn per_gpu_weight_bytes_match_live_capture() {
+        let m = load_target();
+        let d = load_draft();
+        let gib = (1u64 << 30) as f64;
+        let target_gib = m.per_gpu_weight_bytes(8, 8) as f64 / gib;
+        let draft_gib = d.per_gpu_weight_bytes(8) as f64 / gib;
+        let total_gib = target_gib + draft_gib;
+        assert!(
+            (target_gib - 86.88).abs() < 0.6,
+            "expected target weights ~86.88 GiB/GPU, got {target_gib:.2} GiB"
+        );
+        assert!(
+            (draft_gib - 1.41).abs() < 0.15,
+            "expected draft weights ~1.41 GiB/GPU (markov_w2 TP-sharded), got {draft_gib:.2} GiB"
+        );
+        assert!(
+            (total_gib - 88.29).abs() < 0.6,
+            "expected total weights ~88.29 GiB/GPU, got {total_gib:.2} GiB"
+        );
+    }
+
+    #[test]
+    fn kv_cache_layout_matches_swa_bf16_and_global_fp8() {
+        let m = load_target();
+        let d = load_draft();
+        let layout = kv_cache_layout(&m, &d, 8);
+        // Pool 0 holds target_global + target_swa only; dspark_draft is listed
+        // but kept in its own Pool 1.
+        assert_eq!(
+            layout
+                .pool_parts()
+                .map(|part| part.name)
+                .collect::<Vec<_>>(),
+            ["target_global", "target_swa"]
+        );
+        let draft = &layout.parts[2];
+        assert_eq!(draft.name, "dspark_draft");
+        assert_eq!(draft.overhead.stored_in, PartStorage::OwnPool);
+        // Global: 16 layers x 2 x 1 KV head/GPU x 128 x 1B = 4,096 B/tok/GPU
+        assert_eq!(layout.parts[0].name, "target_global");
+        assert_eq!(layout.parts[0].per_gpu_bytes_per_entry(), 4096.0);
+        // SWA-512: 48 layers x 2 x 1 KV head/GPU x 128 x 2B BF16 = 24,576 B/tok/GPU
+        assert_eq!(layout.parts[1].name, "target_swa");
+        assert_eq!(layout.parts[1].per_gpu_bytes_per_entry(), 24_576.0);
+        // Pool 0 page geometry: 32 tokens/block, 1 null block = 256 KiB/GPU * TP.
+        assert_eq!(layout.engine.block_tokens, Some(32));
+        assert_eq!(layout.engine.fixed_device_bytes, 262_144 * 8);
+
+        // Non-speculative layout scales cleanly with TP.
+        let nospec_tp1 = kv_cache_layout_nospec(&m, 1);
+        assert_eq!(nospec_tp1.parts.len(), 2);
+        assert_eq!(nospec_tp1.parts[0].per_gpu_bytes_per_entry(), 4096.0 * 8.0);
+        assert_eq!(
+            nospec_tp1.parts[1].per_gpu_bytes_per_entry(),
+            24_576.0 * 8.0
+        );
+        assert_eq!(nospec_tp1.engine.block_tokens, Some(32));
+        assert_eq!(nospec_tp1.engine.fixed_device_bytes, 262_144);
+    }
+}

@@ -11,3 +11,5 @@ pub(crate) use model::{declare_layer_mhc, with_strided_copy_backends, MHC_STREAM
 pub use model::{build, build_layer_range, KernelPaths, UnisonGlm53FlashTpModel, LAYER_RANGE_PROGRAM};
 #[cfg(test)]
 mod pipeline_tests;
+#[cfg(test)]
+mod tests;

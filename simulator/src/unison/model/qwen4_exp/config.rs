@@ -548,6 +548,76 @@ mod tests {
         root["text_config"]["ple_layer_ids"] = serde_json::json!([2, 5]);
         assert!(Qwen4ExpModelCfg::from_value(&root).is_err());
     }
+
+    fn parallel() -> Qwen4ExpVllmParallel {
+        Qwen4ExpVllmParallel {
+            max_model_len: 131072,
+            gpu_name: "NVIDIA B200".into(),
+            cudagraph_capture_sizes: Vec::new(),
+            draft_tokens: 3,
+            kv_cache_dtype: Qwen4ExpCacheDtype::Fp8,
+            indexer_kv_dtype: Qwen4ExpCacheDtype::Fp8,
+            ple_table_residency: PleTableResidency::HostUva,
+        }
+    }
+
+    #[test]
+    fn kv_cache_layout_reproduces_the_logged_hybrid_block() {
+        let (layout, block) = kv_cache_layout(&flash_next(), &parallel());
+        assert_eq!(block, 3200);
+        // 13 QSA layers (12 + MTP) at 1024 B/token FP8 KV plus 32 B/token index.
+        assert_eq!(layout.per_token_bytes(), 13 * (1024 + 32));
+        let gdn = layout.parts.iter().find(|p| p.name == "gdn_state").unwrap();
+        assert_eq!(gdn.bytes_per_entry, 36 * 3_268_608);
+        assert_eq!(gdn.overhead.padded_bytes_per_entry, Some(3 * 43_929_600));
+        let ring = layout.parts.iter().find(|p| p.name == "qsa_ring").unwrap();
+        assert_eq!(ring.bytes_per_entry, 26_624);
+        assert!(!ring.prefix_reusable);
+        let ple = layout.parts.iter().find(|p| p.name == "ple_conv").unwrap();
+        assert_eq!(ple.bytes_per_entry, 245_760);
+        // "Padding mamba page size by 0.25%".
+        let padding = 100.0 * (f64::from(3200 * 1024) / 3_268_608.0 - 1.0);
+        assert!((padding - 0.25).abs() < 0.005, "{padding}");
+    }
+
+    /// vLLM's logged pools at chunk 2048, prefix caching on: 79.80 GiB gives
+    /// 1950 blocks and "31.45x" (4,122,425 tokens) at 131,072 tokens; the
+    /// smoke's 78.57 GiB gives 30.97x. The estimate charges one request 41 KV
+    /// blocks, 3 x 5 GDN, 5 PLE and 1 ring block (62); a running request holds
+    /// 3 x 4 GDN and 4 PLE, so a short one holds 18 of the 1950.
+    #[test]
+    fn kv_cache_layout_reproduces_vllms_logged_concurrency() {
+        use crate::worker::kv::{KvAccounting, KvAccountingOptions};
+        let (layout, _) = kv_cache_layout(&flash_next(), &parallel());
+        for (gib, logged) in [(79.80, 4_122_425.0 / 131_072.0), (78.57, 30.97)] {
+            let options = KvAccountingOptions {
+                max_in_flight_tokens: Some(2 * 2048),
+                prefix_caching: true,
+                ..Default::default()
+            };
+            let budget = (gib * f64::from(1u32 << 30)) as u64;
+            let accounting = KvAccounting::resolve(&layout, options, budget).unwrap();
+            let concurrency = accounting.concurrency_at(131072);
+            assert!(
+                (concurrency / logged - 1.0).abs() < 0.005,
+                "{gib} GiB: {concurrency} vs {logged}"
+            );
+        }
+        // At 79.80 GiB the pool is 1950 strides, and a running request under
+        // one block holds 18 of them: 108 at once, the captures' peak.
+        let stride = 43_929_600;
+        let budget = (79.80 * f64::from(1u32 << 30)) as u64;
+        let options = KvAccountingOptions {
+            max_in_flight_tokens: Some(2 * 2048),
+            prefix_caching: true,
+            ..Default::default()
+        };
+        let accounting = KvAccounting::resolve(&layout, options, budget).unwrap();
+        let unit = accounting.bytes_per_unit();
+        assert_eq!(accounting.capacity_units() * unit / stride, 1950);
+        assert_eq!(accounting.held_while_running(256, 1) * unit, 18 * stride);
+        assert_eq!(accounting.needed_to_admit(256) * unit, 18 * stride);
+    }
 }
 
 pub(crate) const ACTIVATION_DTYPE: DType = DType::Bf16;

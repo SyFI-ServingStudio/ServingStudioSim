@@ -185,3 +185,67 @@ pub(crate) fn kv_cache_layout(tp_size: u16, mtp_mode: Glm52MtpMode) -> KvCacheLa
         model(mtp_index),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::ArchGroupInput;
+
+    #[test]
+    fn topology_state_and_mtp_modes_are_exact() {
+        let bytes = |mode| kv_cache_layout(4, mode).per_token_bytes();
+        assert_eq!(bytes(Glm52MtpMode::Off), 220_896);
+        assert_eq!(bytes(Glm52MtpMode::FullIndex), 223_728);
+        assert_eq!(bytes(Glm52MtpMode::IndexShare), 223_200);
+    }
+
+    fn group(prefill_tokens: u32, decode_lens: Vec<u32>, pairs: Vec<(u32, u32)>) -> ArchGroupInput {
+        let decode_tokens = decode_lens.len() as u32;
+        ArchGroupInput {
+            batch_tokens: prefill_tokens + decode_tokens,
+            prefill_tokens,
+            decode_tokens,
+            prefill_chunk_pairs: pairs,
+            decode_kv_lens: decode_lens,
+            total_kv_len: 0,
+        }
+    }
+
+    #[test]
+    fn input_lowering_preserves_exact_request_shapes_without_padding() {
+        let input = UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            groups: vec![group(5, vec![64, 91], vec![(3, 2), (0, 3)])],
+            tokens_per_source_rank: Vec::new(),
+            back_pass: None,
+        };
+        let normalized = normalize_input(&input, 8_192).unwrap();
+        assert_eq!(normalized.total_tokens, 7);
+        assert_eq!(
+            normalized.group.attention_input.prefill_query_cache_pairs,
+            vec![(2, 5), (3, 3)]
+        );
+        let decode = normalized.group.attention_input.decode.as_ref().unwrap();
+        assert_eq!(decode.batch_size, 2);
+        assert_eq!(decode.context_len, 91);
+        assert_eq!(decode.context_lens.as_deref(), Some(&[64, 91][..]));
+        assert!(!decode.requires_padding);
+        assert_eq!(normalized.group.request_count, 4);
+
+        let mtp = normalized.decode_only();
+        assert_eq!(mtp.total_tokens, 2);
+        assert!(mtp
+            .group
+            .attention_input
+            .prefill_query_cache_pairs
+            .is_empty());
+        assert_eq!(
+            mtp.group
+                .attention_input
+                .decode
+                .as_ref()
+                .and_then(|value| value.context_lens.as_deref()),
+            Some(&[64, 91][..])
+        );
+    }
+}

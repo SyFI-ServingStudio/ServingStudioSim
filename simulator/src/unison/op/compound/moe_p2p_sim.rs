@@ -1,4 +1,4 @@
-//! `op/moe/sim` — the unified "simulate-as-model" core: one per-token routing +
+//! The unified "simulate-as-model" core: one per-token routing +
 //! placement realization that prices ALL SIX MoE network stages' per-GPU bytes,
 //! sampling each stage's realized bottleneck on a token-count grid into a
 //! [`BottleneckCurve`].
@@ -776,7 +776,7 @@ mod tests {
 
     // ── Eval: balanced case vs ref's analytic expected-copies baseline ───────
     //   uv run cargo test --release --lib \
-    //     op::moe::sim::tests::eval_balanced_vs_ref -- --ignored --nocapture
+    //     unison::op::compound::moe_p2p_sim::tests::eval_balanced_vs_ref -- --ignored --nocapture
     //
     // Validates our per-token sim against ref `moesim-rs/workload/moe_net.rs`'s
     // closed-form `expected_*_plan` (the distribution-blind dense baseline) in the
@@ -976,7 +976,7 @@ mod tests {
 
     // ── Eval: HP-replicated case vs ref's ReplicatedAcrossHeadParallel ───────
     //   uv run cargo test --release --lib \
-    //     op::moe::sim::tests::eval_hp_vs_ref -- --ignored --nocapture
+    //     unison::op::compound::moe_p2p_sim::tests::eval_hp_vs_ref -- --ignored --nocapture
     //
     // Validates `Placement::ReplicatedHeadParallel` against ref `moe_net.rs`'s
     // `expected_source_aware_dispatch_plan` + `expected_sparse_tree_combine_plan`
@@ -1162,7 +1162,7 @@ mod tests {
 
     // ── Eval: prebuilt curve interp vs per-T routing truth ───────────────────
     //   uv run cargo test --release --lib \
-    //     op::moe::sim::tests::eval_ -- --ignored --nocapture
+    //     unison::op::compound::moe_p2p_sim::tests::eval_ -- --ignored --nocapture
     //
     // Validates the simulate-as-model design for ALL SIX stages: build per-stage
     // E[max] bottleneck curves ONCE (grid × trials), interpolate at runtime T.

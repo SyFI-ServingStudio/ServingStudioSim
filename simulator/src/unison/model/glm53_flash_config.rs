@@ -1026,3 +1026,275 @@ pub fn dflash2_draft_weights(
         shares_target: vec![WeightRole::Embedding, WeightRole::LmHead],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::weight_layout::WeightLayout;
+    use crate::contract::ArchGroupInput;
+
+    fn config(name: &str) -> Glm53FlashModelCfg {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("model/config/{name}.json"));
+        Glm53FlashModelCfg::from_json(&path).unwrap()
+    }
+
+    fn model_cfg() -> Glm53FlashModelCfg {
+        config("glm53_flash")
+    }
+
+    fn nvfp4_model_cfg() -> Glm53FlashModelCfg {
+        config("glm53_flash_nvfp4")
+    }
+
+    fn report(layout: &WeightLayout) -> Value {
+        layout.check_placement().unwrap();
+        serde_json::to_value(layout.report()).unwrap()
+    }
+
+    /// `SSENGINE_PREFILL_KERNELS` is the tuned SSEngine preset's backends file
+    /// on the roles it names, on every layer kind that has the role.
+    #[test]
+    fn ssengine_prefill_kernels_match_the_tuned_engine_file() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("presets/tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.backends.yaml");
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let backends = doc["backends"].as_mapping().unwrap();
+        let kernels = SSENGINE_PREFILL_KERNELS;
+        let expected: [(&str, &[&str]); 5] = [
+            (".kda.chunk_prefill", kernels.kda_chunk_prefill),
+            (".kda.short_conv_prefill", kernels.kda_conv_prefill),
+            (".attn_mhc_post_pre", kernels.mhc_post_pre),
+            (".ffn_mhc_post_pre", kernels.mhc_post_pre),
+            (".dsa.indexer.topk_prefill", kernels.dsa_topk_prefill),
+        ];
+        for (suffix, want) in expected {
+            let rows: Vec<Vec<String>> = backends
+                .iter()
+                .filter(|(key, _)| key.as_str().unwrap().ends_with(suffix))
+                .map(|(_, value)| serde_yaml::from_value(value.clone()).unwrap())
+                .collect();
+            assert!(!rows.is_empty(), "no {suffix} role in {}", path.display());
+            for row in rows {
+                assert_eq!(row, want, "{suffix}");
+            }
+        }
+    }
+
+    #[test]
+    fn graph_padding_rounds_up_to_the_next_captured_size() {
+        let sizes = [1, 2, 4, 8, 16, 24];
+        let padded: Vec<u32> = [1, 3, 5, 16, 17, 24, 25]
+            .iter()
+            .map(|&t| graph_padded_tokens(&sizes, t))
+            .collect();
+        assert_eq!(padded, [1, 4, 8, 16, 24, 24, 25]);
+        assert_eq!(graph_padded_tokens(&[], 7), 7);
+    }
+
+    #[test]
+    fn checkpoint_config_parses_to_the_hybrid_schedule() {
+        let cfg = model_cfg();
+        assert_eq!((cfg.hidden, cfg.num_layers), (4096, 45));
+        assert_eq!(cfg.kda_layers.len(), 34);
+        assert_eq!(cfg.num_dsa_layers(), 11);
+        assert_eq!(cfg.num_moe_layers(), 42);
+        assert_eq!(cfg.routed_scaling, (5, 2));
+        assert_eq!((cfg.index_topk, cfg.index_kpool), (2048, 4));
+    }
+
+    #[test]
+    fn hybrid_block_size_follows_vllms_alignment_at_each_tp() {
+        // TP1 / TP2 / TP4 / TP8 KDA pages, as the fork's server log derives them.
+        assert_eq!(hybrid_block_tokens(4_341_760, 512), 8_576);
+        assert_eq!(hybrid_block_tokens(4_341_760 / 2, 512), 4_352);
+        assert_eq!(hybrid_block_tokens(4_341_760 / 4, 512), 2_176);
+        assert_eq!(hybrid_block_tokens(4_341_760 / 8, 512), 1_152);
+    }
+
+    /// The shipped NVFP4 config with its `quantization_config` edited.
+    fn nvfp4_config_with(edit: impl FnOnce(&mut Value)) -> Result<Glm53FlashModelCfg> {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/glm53_flash_nvfp4.json");
+        let mut root: Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        edit(root.get_mut("quantization_config").unwrap());
+        Glm53FlashModelCfg::from_value(&root)
+    }
+
+    fn ignore_list(quant: &mut Value) -> &mut Vec<Value> {
+        quant["ignore"].as_array_mut().unwrap()
+    }
+
+    #[test]
+    fn nvfp4_ignore_list_must_match_the_modeled_bf16_set() {
+        let error = |edit: fn(&mut Value)| nvfp4_config_with(edit).unwrap_err().to_string();
+        assert!(nvfp4_config_with(|_| {}).is_ok());
+        // One layer's attention converted to FP4 is not modeled.
+        let msg = error(|q| {
+            ignore_list(q).retain(|e| e != "model.language_model.layers.7.self_attn*");
+        });
+        assert!(msg.contains("layer 7 self_attn*"), "{msg}");
+        // Nor one MoE layer's shared expert.
+        let msg = error(|q| {
+            ignore_list(q).retain(|e| e != "model.language_model.layers.30.mlp.shared_experts*");
+        });
+        assert!(msg.contains("layer 30 mlp.gate"), "{msg}");
+        // A whole body layer left BF16, or a dense layer's FFN, is refused.
+        for entry in [
+            "model.language_model.layers.0*",
+            "model.language_model.layers.1.mlp*",
+            "model.language_model.layers.12.mlp.experts*",
+            "model.language_model.layers.1.mlp.gate",
+        ] {
+            let msg = nvfp4_config_with(|q| ignore_list(q).push(entry.into()))
+                .unwrap_err()
+                .to_string();
+            assert!(msg.contains(entry), "{entry}: {msg}");
+        }
+        // MTP layers past num_hidden_layers may be ignored whole.
+        assert!(nvfp4_config_with(|q| ignore_list(q).push("model.layers.46*".into())).is_ok());
+        let msg = error(|q| q["config_groups"]["group_0"]["weights"]["group_size"] = 32.into());
+        assert!(msg.contains("16-element groups"), "{msg}");
+        let msg = error(|q| q["kv_cache_scheme"]["num_bits"] = 16.into());
+        assert!(msg.contains("8-bit KV cache"), "{msg}");
+    }
+
+    #[test]
+    fn nvfp4_checkpoint_runs_fp4_dense_and_routed_and_a_bf16_shared_expert() {
+        let model = nvfp4_model_cfg();
+        assert_eq!(model.quant, Glm53FlashQuant::Nvfp4);
+        assert_eq!(model_cfg().quant, Glm53FlashQuant::Fp8Block);
+        // Same graph dimensions: only quantization_config differs.
+        assert_eq!(
+            Glm53FlashModelCfg {
+                quant: Glm53FlashQuant::Fp8Block,
+                ..model.clone()
+            },
+            model_cfg()
+        );
+    }
+
+    #[test]
+    fn normalize_splits_the_mixed_capture_shape() {
+        let input = UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            groups: vec![ArchGroupInput {
+                batch_tokens: 2048,
+                prefill_tokens: 2019,
+                decode_tokens: 29,
+                prefill_chunk_pairs: vec![(0, 2019)],
+                decode_kv_lens: vec![3000; 29],
+                total_kv_len: 0,
+            }],
+            tokens_per_source_rank: Vec::new(),
+            back_pass: None,
+        };
+        let batch = normalize_input(&input, 8192, &[]).unwrap();
+        assert_eq!((batch.total_tokens, batch.request_count), (2048, 30));
+        assert_eq!(batch.kda.prefill_sequence_lengths, [2019]);
+        assert_eq!(batch.kda.decode_batch_size, 29);
+        assert_eq!(batch.dsa.decode_kv_lens.len(), 29);
+        let mut bad = input.clone();
+        bad.groups[0].decode_kv_lens = vec![9000; 29];
+        assert!(normalize_input(&bad, 8192, &[]).is_err());
+    }
+
+    #[test]
+    fn a_bf16_sm100_verify_runs_the_fused_conv_verify_and_others_fall_back() {
+        // can_use_cute_recoverssm: SM10x, bf16 state and activations, a
+        // window up to 8. Anything else keeps the Triton conv + verify.
+        let model = model_cfg();
+        let serves = |gpu_name: &str, window: u32, state_dtype: DType| {
+            cute_recoverssm_serves(
+                gpu_name,
+                model.kda_head_dim,
+                model.short_conv_kernel_size,
+                window,
+                state_dtype,
+            )
+        };
+        assert!(serves("NVIDIA B200", 8, DType::Bf16));
+        assert!(!serves("NVIDIA B200", 8, DType::Fp32));
+        assert!(!serves("NVIDIA H100 80GB HBM3", 8, DType::Bf16));
+        assert!(!serves("NVIDIA B200", 9, DType::Bf16));
+    }
+
+    #[test]
+    fn every_placement_holds_the_same_model() {
+        let model = model_cfg();
+        let mut stages = vec![0; 12];
+        stages.extend([1; 11].iter().chain(&[2; 11]).chain(&[3; 11]));
+        for placement in [
+            Glm53FlashWeightPlacement::tensor_parallel(4, true),
+            Glm53FlashWeightPlacement::tensor_parallel(4, false),
+            Glm53FlashWeightPlacement::data_parallel(8, 2),
+            Glm53FlashWeightPlacement::pipeline(stages.clone()),
+        ] {
+            let summary = &report(&model.weight_layout(&placement))["models"][0]["summary"];
+            // model.work's count of the same checkpoint (MTP layer excluded).
+            assert_eq!(summary["params"], 313_326_811_966u64, "{placement:?}");
+            assert_eq!(summary["active_params_per_token"], 17_376_721_726u64);
+        }
+    }
+
+    #[test]
+    fn expert_tp_slices_each_expert_and_ep_splits_the_bank() {
+        let model = model_cfg();
+        let bank = |placement| {
+            report(&model.weight_layout(&placement))["models"][0]["decode_reads"]["expert_banks"][0]
+                .clone()
+        };
+        let ep = bank(Glm53FlashWeightPlacement::tensor_parallel(4, true));
+        let tp = bank(Glm53FlashWeightPlacement::tensor_parallel(4, false));
+        assert_eq!(
+            (ep["experts_per_gpu"].clone(), tp["experts_per_gpu"].clone()),
+            (72.into(), 288.into())
+        );
+        let ratio = ep["bytes_per_expert_per_gpu"].as_f64().unwrap()
+            / tp["bytes_per_expert_per_gpu"].as_f64().unwrap();
+        assert_eq!(ratio, 4.0);
+        assert_eq!(ep["layers"], 42);
+    }
+
+    #[test]
+    fn layers_name_their_mechanism_and_the_dense_prefix() {
+        let model = nvfp4_model_cfg();
+        let report = report(&model.weight_layout(&Glm53FlashWeightPlacement::data_parallel(8, 1)));
+        let layers = &report["models"][0]["layers"];
+        assert_eq!(report["models"][0]["summary"]["majority_kind"], "kda+moe");
+        assert_eq!(layers[0]["kind"], "kda+dense_mlp");
+        assert_eq!(layers[3]["kind"], "dsa+moe");
+        assert_eq!(layers[3]["attention"]["indexer"]["top_k"], 2048);
+        assert_eq!(
+            layers[3]["differs_from_majority"][0],
+            "attention dsa (majority kda)"
+        );
+        assert_eq!(layers[4]["differs_from_majority"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn the_dflash2_draft_shares_the_targets_vocabulary_tables() {
+        let model = nvfp4_model_cfg();
+        let draft = dflash2_draft_weights(
+            &crate::unison::model::dflash2_draft::checkpoint::GLM53_FLASH_DFLASH2,
+            8,
+            "fp8_e4m3",
+        );
+        let layout = model
+            .weight_layout(&Glm53FlashWeightPlacement::data_parallel(8, 1))
+            .with_draft(draft);
+        let report = report(&layout);
+        let draft = &report["models"][1];
+        assert_eq!(
+            draft["shares_target"],
+            serde_json::json!(["embedding", "lm_head"])
+        );
+        assert_eq!(draft["summary"]["layers"], 5);
+        assert!(draft["by_role"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["role"] != "embedding" && row["role"] != "lm_head"));
+    }
+}

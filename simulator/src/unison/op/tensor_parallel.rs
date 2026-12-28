@@ -633,3 +633,51 @@ impl BuiltOp for BuiltTensorParallelAllReduceOp {
         self.fused.as_ref().filter(|_| query.slot == 0).and_then(|kernel| mnnvl_all_reduce_workspace(&kernel.config, query.backend))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::timing::{CoverageFlags, Metrics4};
+
+    /// 0.001 ms per row summed over the ranks; records every input it is asked for.
+    #[derive(Default)]
+    struct RowCost {
+        seen: Mutex<Vec<Vec<u32>>>,
+    }
+
+    impl Probe for RowCost {
+        type Input = MoeEpCollectiveKernelInput;
+        fn eval(&self, input: &MoeEpCollectiveKernelInput) -> LeafMetrics {
+            self.seen.lock().unwrap().push(input.per_rank_tokens.clone());
+            let time_ms = input.per_rank_tokens.iter().sum::<u32>() as f32 * 0.001;
+            LeafMetrics { m: Metrics4 { time_ms, flops: 0.0, bytes: 0.0, energy_j: 0.0 }, coverage: CoverageFlags::EMPTY, backend_index: 0, routing_imbalance_ms: 0.0 }
+        }
+        fn kind(&self) -> &'static str {
+            "row_all_gather"
+        }
+        fn describe_config(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+    }
+
+    /// L1 has at most 8192 rows per rank (`MAX_RANK_TOKENS`): 20000 rows are 3 launches of 6667, each billed; the logged input stays whole.
+    #[test]
+    fn rows_past_the_measured_limit_split_into_launches() {
+        let launch = |rows: &[u32]| {
+            let kernel = RowCost::default();
+            let (mut slots, mut inputs) = ([LeafMetrics::MISS], Vec::new());
+            eval_in_launches(&kernel, MoeEpCollectiveKernelInput { per_rank_tokens: rows.to_vec() }, Some(8192), true, &mut Evaluator::with_inputs(&mut slots, &mut inputs));
+            let logged = serde_json::to_value(&inputs[0]).unwrap()["per_rank_tokens"].clone();
+            (kernel.seen.into_inner().unwrap(), slots[0].m.time_ms, logged)
+        };
+        let (seen, time_ms, logged) = launch(&[20000, 100, 0]);
+        assert_eq!(seen, [[6667, 34, 0]]);
+        assert!((time_ms - 3.0 * 6.701).abs() < 1e-3, "{time_ms}");
+        assert_eq!(logged, serde_json::json!([20000, 100, 0]));
+        let (seen, time_ms, _) = launch(&[8192, 0]);
+        assert_eq!(seen, [[8192, 0]]);
+        assert!((time_ms - 8.192).abs() < 1e-4, "{time_ms}");
+    }
+}

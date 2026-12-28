@@ -280,3 +280,200 @@ pub(crate) fn kv_cache_layout(mtp_mode: Glm52MtpMode) -> KvCacheLayout {
             .held_by(model),
         )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::ArchGroupInput;
+
+    const NUM_EXPERTS: u32 = 256;
+
+    #[test]
+    fn a_token_reaches_fewer_ranks_than_it_picks_experts() {
+        // GLM-5.2: 8 picks out of 256 slots over 8 ranks collide often enough
+        // that a token crosses the wire ~5.3 times, not 8. Using top_k here
+        // would over-count the transfer by 1.5x.
+        let glm = destinations_per_token(8, ROUTER_TOP_K, NUM_EXPERTS);
+        assert!(
+            (glm - 5.2947).abs() < 1e-3,
+            "expected ~5.2947 destinations per token, got {glm}"
+        );
+        assert!(glm < f64::from(ROUTER_TOP_K));
+
+        // The two degenerate ends are exact, not approximated.
+        assert_eq!(destinations_per_token(8, 1, 256), 1.0);
+        assert_eq!(destinations_per_token(8, 256, 256), 8.0);
+        // Wider groups fan out further at the same top_k.
+        assert!(destinations_per_token(16, 8, 256) > destinations_per_token(4, 8, 256));
+    }
+
+    #[test]
+    fn a_live_transfer_never_rounds_down_to_no_rows() {
+        assert_eq!(rows_from_tokens(0, 5.29), 0);
+        // One token still crosses the wire even if the rate rounds below 1.
+        assert_eq!(rows_from_tokens(1, 0.4), 1);
+        assert_eq!(rows_from_tokens(1_024, 5.2947), 5_422);
+    }
+
+    #[test]
+    fn the_two_transfer_axes_agree_on_a_balanced_batch_and_split_on_a_skewed_one() {
+        // Balanced: `ep_size` DP groups of equal size against a uniform
+        // popularity shard must land on the diagonal, because every row one rank
+        // sends is a row another rank receives and nothing breaks the symmetry.
+        let ep_size = 8_u32;
+        let tokens_per_group = 1_024_u32;
+        let rows_per_token = destinations_per_token(ep_size, ROUTER_TOP_K, NUM_EXPERTS);
+        let send = rows_from_tokens(tokens_per_group, rows_per_token);
+
+        let selections = tokens_per_group * ep_size * ROUTER_TOP_K;
+        let uniform_ppm = vec![1_000_000 / NUM_EXPERTS; (NUM_EXPERTS / ep_size) as usize];
+        let recv = rows_from_tokens(
+            rows_for_rank(selections, &uniform_ppm),
+            rows_per_token / f64::from(ROUTER_TOP_K),
+        );
+        let drift = (f64::from(send) - f64::from(recv)).abs() / f64::from(send);
+        assert!(
+            drift < 0.01,
+            "balanced batch should be on the diagonal: {send} vs {recv}"
+        );
+
+        // A hot shard pulls the receive side up without touching the send side.
+        let mut skewed_ppm = uniform_ppm.clone();
+        skewed_ppm[0] *= 4;
+        let skewed_recv = rows_from_tokens(
+            rows_for_rank(selections, &skewed_ppm),
+            rows_per_token / f64::from(ROUTER_TOP_K),
+        );
+        assert!(
+            skewed_recv > recv,
+            "a hotter shard must receive more rows: {skewed_recv} vs {recv}"
+        );
+        // ...and the pair stays inside what conservation allows, which is what
+        // the kernel's `infeasible_mask` strips from the grid.
+        assert!(f64::from(skewed_recv) <= f64::from(send) * f64::from(ep_size));
+    }
+
+    #[test]
+    fn state_and_topology_contracts_are_exact() {
+        let bytes = |mode| kv_cache_layout(mode).per_token_bytes();
+        assert_eq!(bytes(Glm52MtpMode::Off), 92_628);
+        assert_eq!(bytes(Glm52MtpMode::FullIndex), 93_912);
+        assert_eq!(bytes(Glm52MtpMode::IndexShare), 93_912);
+    }
+
+    fn group(prefill_tokens: u32, decode_lens: Vec<u32>, pairs: Vec<(u32, u32)>) -> ArchGroupInput {
+        let decode_tokens = decode_lens.len() as u32;
+        ArchGroupInput {
+            batch_tokens: prefill_tokens + decode_tokens,
+            prefill_tokens,
+            decode_tokens,
+            prefill_chunk_pairs: pairs,
+            decode_kv_lens: decode_lens,
+            total_kv_len: 0,
+        }
+    }
+
+    #[test]
+    fn input_lowering_handles_prefill_decode_mixed_and_empty_groups() {
+        let input = UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            groups: vec![
+                group(5, vec![64, 91], vec![(3, 2), (0, 3)]),
+                ArchGroupInput::default(),
+            ],
+            tokens_per_source_rank: Vec::new(),
+            back_pass: None,
+        };
+        let normalized = normalize_input(&input, 2).unwrap();
+        assert_eq!(normalized.total_tokens, 7);
+        assert_eq!(normalized.routed_selections, 56);
+        assert_eq!(
+            normalized.groups[0]
+                .attention_input
+                .prefill_query_cache_pairs,
+            vec![(2, 5), (3, 3)]
+        );
+        assert_eq!(
+            normalized.groups[0]
+                .attention_input
+                .decode
+                .as_ref()
+                .unwrap()
+                .batch_size,
+            2
+        );
+        assert_eq!(
+            normalized.groups[0]
+                .attention_input
+                .decode
+                .as_ref()
+                .unwrap()
+                .context_len,
+            91
+        );
+        assert!(
+            !normalized.groups[0]
+                .attention_input
+                .decode
+                .as_ref()
+                .unwrap()
+                .requires_padding
+        );
+        assert_eq!(normalized.groups[0].request_count, 4);
+        assert_eq!(normalized.groups[1].batch_tokens, 0);
+        let mtp = normalized.decode_only();
+        assert_eq!(mtp.total_tokens, 2);
+        assert!(mtp.groups[0]
+            .attention_input
+            .prefill_query_cache_pairs
+            .is_empty());
+    }
+
+    #[test]
+    fn input_validation_rejects_group_count_counts_context_and_overflow() {
+        let empty = UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            groups: vec![ArchGroupInput::default(); 2],
+            tokens_per_source_rank: Vec::new(),
+            back_pass: None,
+        };
+        assert!(normalize_input(&empty, 2).is_ok());
+        assert!(normalize_input(&empty, 1).is_err());
+
+        let bad_prefill = UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            groups: vec![group(1, vec![], vec![(0, 2)])],
+            tokens_per_source_rank: Vec::new(),
+            back_pass: None,
+        };
+        assert!(normalize_input(&bad_prefill, 1).is_err());
+        let bad_decode = UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            groups: vec![group(0, vec![0], vec![])],
+            tokens_per_source_rank: Vec::new(),
+            back_pass: None,
+        };
+        assert!(normalize_input(&bad_decode, 1).is_err());
+        let too_long = UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            groups: vec![group(0, vec![TIMING_MAX_MODEL_LEN + 1], vec![])],
+            tokens_per_source_rank: Vec::new(),
+            back_pass: None,
+        };
+        assert!(normalize_input(&too_long, 1).is_err());
+        let overflow = UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            groups: vec![ArchGroupInput {
+                batch_tokens: u32::MAX,
+                prefill_tokens: u32::MAX,
+                decode_tokens: 1,
+                prefill_chunk_pairs: vec![(0, u32::MAX)],
+                decode_kv_lens: vec![1],
+                total_kv_len: 0,
+            }],
+            tokens_per_source_rank: Vec::new(),
+            back_pass: None,
+        };
+        assert!(normalize_input(&overflow, 1).is_err());
+    }
+}

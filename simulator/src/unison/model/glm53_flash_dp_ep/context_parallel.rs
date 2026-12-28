@@ -338,6 +338,9 @@ pub fn indexer_entries(prefix: u32, tokens: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contract::DsaCpSegment;
+    use crate::unison::model::glm53_flash_dp_ep::model::verify_rank_batches;
+    use crate::unison::model::glm53_flash_dp_ep::tests::verify_input;
 
     #[test]
     fn a_segment_carries_the_indexer_entries_its_tokens_touch() {
@@ -346,5 +349,76 @@ mod tests {
         assert_eq!(indexer_entries(3, 2), 2);
         assert_eq!(indexer_entries(4, 4), 1);
         assert_eq!(indexer_entries(1000, 513), 129);
+    }
+
+    /// Rank 1 owns (8192, 4096) and splits it 1000 / 1000 / 1000 / 1096 over ranks 0..4; rank 2 decodes one request.
+    fn split_input(owner_pairs: Vec<(u32, u32)>, scope: DsaCpScope, lengths: &[u32]) -> SpeculativeArchInput {
+        let mut input = verify_input(1, [(vec![], vec![]), (owner_pairs, vec![]), (vec![], vec![5000]), (vec![], vec![])]);
+        let mut next = 8192;
+        let segments = lengths.iter().enumerate().map(|(rank, &tokens)| {
+            next += tokens;
+            DsaCpSegment { rank: rank as u16, prefix: next - tokens, tokens }
+        }).collect();
+        input.dsa_cp = vec![DsaCpChunk { owner: 1, pair_index: 0, segments, broadcast_prefix_tokens: 8192, scope }];
+        check_chunks(&input, Some(DsaCpScope::Layer)).unwrap();
+        input
+    }
+
+    fn split_iteration(input: &SpeculativeArchInput, kda_group_size: u32) -> IterationBatch {
+        iteration_batch(verify_rank_batches(input, 1, &[], true), input, kda_group_size, Some(DsaCpScope::Layer))
+    }
+
+    const EVEN: [u32; 4] = [1000, 1000, 1000, 1096];
+
+    /// Hand counts: one indexer entry per 4 tokens; every token of the chunk is computed once.
+    #[test]
+    fn split_chunks_move_the_counted_rows() {
+        let rows = |iteration: &IterationBatch, source| iteration.rank_batches.iter().map(|rank| rank.resolve_row_count(source)).collect::<Vec<_>>();
+        let of_ranks = |iteration: &IterationBatch, name: &'static str| iteration.rank_batches.iter().map(|rank| rank.step(BatchStep::Named(name)).clone()).collect::<Vec<_>>();
+        let count = |iteration: &IterationBatch, name| iteration.resolve_row_count(RowCountSource::Named(name));
+        let owner_pairs = vec![(8192, 4096), (0, 64)];
+
+        // Only the DSA is split: KDA, the experts and the logits keep the owner's rows.
+        let input = split_input(owner_pairs.clone(), DsaCpScope::Dsa, &EVEN);
+        let whole = SpeculativeArchInput { dsa_cp: Vec::new(), ..input.clone() };
+        let split = split_iteration(&input, 1);
+        assert_eq!(rows(&split, RowCountSource::PaddedTokens), [1, 4160, 1, 1]);
+        assert_eq!(rows(&split_iteration(&whole, 1), RowCountSource::PaddedTokens), [1, 4160, 1, 1]);
+        let dsa = of_ranks(&split, DSA_REDISTRIBUTED);
+        assert_eq!(dsa.iter().map(|batch| batch.prefill_chunk_pairs.clone()).collect::<Vec<_>>(),
+            [vec![(8192, 1000)], vec![(0, 64), (9192, 1000)], vec![(10192, 1000)], vec![(11192, 1096)]]);
+        assert_eq!(dsa[2].decode_kv_lens(), [5000]);
+        assert_eq!(rows(&split, RowCountSource::Named(LATENT_ROWS)), EVEN);
+        assert_eq!(rows(&split, RowCountSource::Named(INDEXER_ROWS)), [250, 250, 250, 274]);
+        // The owner scatters hidden rows to the three other ranks.
+        let roots = &split.step(BatchStep::Named(DSA_ROOTS)).rank_batches;
+        assert_eq!(roots.len(), 1);
+        assert_eq!(rows(&roots[0], RowCountSource::Tokens), [1000, 1000, 1096]);
+
+        // Whole layers are split: the rows move too, 4096 + 64 + 1 in all.
+        let split = split_iteration(&split_input(owner_pairs.clone(), DsaCpScope::Layer, &EVEN), 1);
+        assert_eq!(rows(&split, RowCountSource::PaddedTokens), [1000, 1064, 1001, 1096]);
+        assert_eq!(split.padded_token_count, 4161);
+        assert_eq!(of_ranks(&split, KDA_SEGMENTS).iter().map(|batch| batch.token_count).collect::<Vec<_>>(), EVEN);
+        assert_eq!(rows(&split, RowCountSource::Named(LATENT_ROWS)), EVEN);
+        assert_eq!(rows(&split, RowCountSource::Named(INDEXER_ROWS)), [250, 250, 250, 274]);
+        assert!(split.step(BatchStep::Named(DSA_ROOTS)).rank_batches.is_empty());
+        assert_eq!(of_ranks(&split, ATTENTION_BATCH).iter().map(|batch| batch.flag(HAS_OWN_KDA_ROWS)).collect::<Vec<_>>(), [false, true, true, false]);
+        // One state scan; the final state goes back unless the last segment ran on the owner.
+        assert_eq!((count(&split, STATE_SCANS), count(&split, STATE_RETURNS)), (1, 1));
+        let ends_on_owner = split_iteration(&split_input(owner_pairs, DsaCpScope::Layer, &[1000, 3096]), 1);
+        assert_eq!((count(&ends_on_owner, STATE_SCANS), count(&ends_on_owner, STATE_RETURNS)), (1, 0));
+
+        // A KDA group with segments only has no head-split KDA to run: its members bring no rows.
+        let grouped = split_iteration(&split_input(vec![(8192, 4096)], DsaCpScope::Layer, &EVEN), 2);
+        let groups = &grouped.step(BatchStep::Named(KDA_GROUPS)).rank_batches;
+        assert_eq!(groups.iter().map(|group| rows(group, RowCountSource::Tokens)).collect::<Vec<_>>(), [[0, 0], [1, 0]]);
+        assert_eq!(groups.iter().map(|group| group.flag(HAS_OWN_KDA_ROWS)).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(groups[1].decode_request_count(), 1);
+
+        // A one-token segment is part of a chunk, not a one-token append: it stays a prefill row.
+        let one_token = dsa_batch(&[], [(3, 1)].into_iter(), std::iter::empty(), 1);
+        assert_eq!(one_token.prefill_chunk_pairs, [(3, 1)]);
+        assert!(one_token.decode_requests.is_empty());
     }
 }

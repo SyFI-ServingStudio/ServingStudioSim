@@ -348,6 +348,40 @@ mod tests {
         let error = Qwen35ModelCfg::from_value(&root).unwrap_err().to_string();
         assert!(error.contains("mlp.up_proj"), "{error}");
     }
+
+    #[test]
+    fn kv_cache_layout_reproduces_the_logged_hybrid_block() {
+        let layout = kv_cache_layout(&qwen38());
+        assert_eq!(layout.per_token_bytes(), 16 * 2048);
+        assert_eq!(layout.engine.block_tokens, Some(1568));
+        let gdn = layout.parts.iter().find(|part| part.name == "gdn").unwrap();
+        assert_eq!(gdn.bytes_per_entry, 48 * 3_207_168);
+        assert_eq!(gdn.overhead.padded_bytes_per_entry, Some(48 * 1568 * 2048));
+        // "Padding mamba page size by 0.13%".
+        let padding = 100.0 * (f64::from(1568 * 2048) / 3_207_168.0 - 1.0);
+        assert!((padding - 0.13).abs() < 0.005, "{padding}");
+    }
+
+    /// "Maximum concurrency for 131,072 tokens per request: 29.14x" from the
+    /// capture's 125.52 GiB pool at chunk 2048, prefix caching on (align mode's
+    /// estimate counts one more state block per request).
+    #[test]
+    fn kv_cache_layout_reproduces_vllms_logged_concurrency() {
+        use crate::worker::kv::{KvAccounting, KvAccountingOptions};
+        let layout = kv_cache_layout(&qwen38());
+        let options = KvAccountingOptions {
+            max_in_flight_tokens: Some(2 * 2048),
+            prefix_caching: true,
+            ..Default::default()
+        };
+        let budget = (125.52 * f64::from(1u32 << 30)) as u64;
+        let accounting = KvAccounting::resolve(&layout, options, budget).unwrap();
+        let concurrency = accounting.concurrency_at(131072);
+        assert!(
+            (concurrency / 29.14 - 1.0).abs() < 0.005,
+            "{concurrency} vs 29.14"
+        );
+    }
 }
 
 pub(crate) const ACTIVATION_DTYPE: DType = DType::Bf16;

@@ -93,7 +93,7 @@ pub struct Glm52DsaAttnLocalInput {
     pub prefill_query_cache_pairs: Vec<(u32, u32)>,
     pub decode: Option<Glm52DsaAttnLocalDecodeInput>,
     /// The indexer's prefill gather / logits / top-k pairs when they differ
-    /// from `prefill_query_cache_pairs` ([`crate::op::attention::DsaIndexerInput::logits_pairs`]).
+    /// from `prefill_query_cache_pairs`.
     pub indexer_logits_pairs: Option<Vec<(u32, u32)>>,
 }
 
@@ -104,3 +104,29 @@ pub type VllmGlm52DsaAttnLocalWorkletInput = Glm52DsaAttnLocalInput;
 pub type SglangGlm52DsaAttnLocalDecodeInput = Glm52DsaAttnLocalDecodeInput;
 
 pub type SglangGlm52DsaAttnLocalWorkletInput = Glm52DsaAttnLocalInput;
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{speculative_group, speculative_iteration};
+    use super::super::vllm_rules::{normalize_speculative_input, VerifyDecodeSplit};
+    use super::*;
+    use crate::unison::batch::BatchStep;
+
+    /// The third draft pass (two proposed tokens appended) runs one row for every request, the prefilling one included, and stops at
+    /// max_model_len.
+    #[test]
+    fn request_endpoints_advance_and_stop_at_the_limit() {
+        let input = speculative_iteration(5, vec![speculative_group(&[(3, 2)], &[(64, 6)])]);
+        let normalized = normalize_speculative_input(&input, 5, 8_192, VerifyDecodeSplit::UniformQueryLength).unwrap();
+        let group = &normalized.groups[0];
+        assert_eq!(group.endpoint_context_lens, [5, 64]);
+        for (max_model_len, contexts) in [(8_192, [7, 66]), (65, [7, 65])] {
+            let batch = request_endpoint_batch(group, 2, max_model_len);
+            assert_eq!((batch.token_count, batch.request_count, batch.resolve_row_count(LOGITS_ROWS)), (2, 2, 2));
+            let attention = batch.step(BatchStep::Named(ATTENTION));
+            assert_eq!(attention.decode_requests.iter().map(|request| (request.kv_len, request.query_len)).collect::<Vec<_>>(), contexts.map(|context| (context, 1)));
+            assert!(attention.prefill_chunk_pairs.is_empty());
+            assert!(attention.step(BatchStep::Named(INDEXER_PREFILL)).prefill_chunk_pairs.is_empty());
+        }
+    }
+}

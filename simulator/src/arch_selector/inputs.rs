@@ -1,14 +1,5 @@
-//! Build an iter-wise arch model from its [`IterArchSel`] selector — the single
-//! home for the per-arch `build_configs → resolve_configs → build` chain, the
-//! `ModelSpec`→cfg layer-count override, and MoE routing resolution.
-//!
-//! Every caller that needs a built model goes through here: the `unified` and
-//! `pd` deployments call the per-arch [`dense`] / [`dense_tp`] / … builders and
-//! keep the *concrete* type for their dyn-free worker factories (the cost hot
-//! path stays monomorphized, L4 §4.1); the offline `timing-predict` path
-//! calls [`build_iter_model`], which boxes one as `dyn` (off the hot path). The
-//! caller supplies `name` — the model's dotted-leaf prefix (`"unified"` / `"pd"`)
-//! — so each deployment's cost manifests read naturally.
+//! What an arch selector resolves to: `<family>_inputs` gives the model config, the parallel layout, the expert demand and the
+//! weights a builder takes. The DSL programs and the hand-written builders start from the same function.
 
 use std::path::Path;
 
@@ -2260,7 +2251,7 @@ mod tests {
     fn glm53_flash_tags_reject_the_other_checkpoint() {
         let build = |arch: &str, config: &str, fp8: bool| {
             let raw = format!(
-                r#"{{"type":"{arch}","model_config":"{}","fp8":{fp8}}}"#,
+                r#"{{"type":"{arch}","model_config":"{}","fp8":{fp8},"unison":true}}"#,
                 Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join(format!("model/config/{config}.json"))
                     .display()
@@ -2321,6 +2312,30 @@ mod tests {
                 .to_string()
                 .contains("rejects num_layers/sim_num_layers"));
         }
+    }
+
+    /// Catches a group size the EP group cannot split into and a tag with no
+    /// routing (it has no synthetic default).
+    #[test]
+    fn the_tag_rejects_what_it_cannot_build() {
+        let selector = |kda_tp_gpus: u16| {
+            serde_json::json!({
+                "type": ARCH_TAG,
+                "model_config": Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("model/config/glm53_flash_nvfp4.json"),
+                "fp8": false,
+                "kda_tp_gpus": kda_tp_gpus,
+                "routing": "uniform",
+            })
+        };
+        let sel: IterArchSel = serde_json::from_value(selector(3)).unwrap();
+        assert!(target_selector(&sel)
+            .unwrap_err()
+            .to_string()
+            .contains("must divide ep_size 8"));
+        let mut no_routing = selector(8);
+        no_routing.as_object_mut().unwrap().remove("routing");
+        assert!(serde_json::from_value::<IterArchSel>(no_routing).is_err());
     }
 }
 

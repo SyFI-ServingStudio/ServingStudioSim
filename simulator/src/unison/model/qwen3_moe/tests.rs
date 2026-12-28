@@ -351,3 +351,29 @@ fn qwen3_layerwise_eval_time() {
     let attention = attention_pair(true, 4, &bridge).map(|model| median(&mut || { std::hint::black_box(model.attn_cost(0, &attention_batch, &mut slots, &mut scratch)); }));
     println!("AFD fp8 tp4 ep8：post_attn 原 {:.2} us，DSL {:.2} us；attn 原 {:.2} us，DSL {:.2} us", ffn[0], ffn[1], attention[0], attention[1]);
 }
+
+/// Bytes an AFD pair moves per token at attention TP4: the attention output one way, the next layer's QKV back, and the KV cache.
+#[test]
+fn afd_transfers_match_hand_counted_bytes() {
+    let bridge = PerfApiBridge::structure_only();
+    let (attn_tp_size, ep_size, nvl_num_gpu, gpu_name) = (4, 8, 8, GPU.to_string());
+    let attention = |model: &MoeModelCfg| {
+        let parallel = qwen3_moe_config::Qwen3AttnParallel { attn_tp_size, gpu_name: gpu_name.clone() };
+        let attention = layerwise::build_attention("qwen".into(), model, &parallel, &bridge).unwrap();
+        (attention.attn_to_ffn_bytes_per_token(), attention.kv_cache_layout().per_token_bytes())
+    };
+    // The formulas of moesim-rs standard_moe.rs. Qwen3-235B: 64 query heads, 4 KV heads, head_dim 128, 94 layers.
+    let bf16 = model(false);
+    // 64 * 128 = 8192 output elements; KV (4 + 4) * 128 = 1024 elements on 94 layers.
+    assert_eq!(attention(&bf16), (16_384, 192_512));
+    let parallel = qwen3_moe_config::Qwen3FfnMoeParallel { attn_tp_size, ep_size, nvl_num_gpu, gpu_name: gpu_name.clone() };
+    let ffn = layerwise::build_ffn_bf16("qwen".into(), &bf16, &parallel, &uniform(&bf16), &bridge).unwrap();
+    // 64 * 128 + 2 * 4 * 128 = 9216 QKV elements.
+    assert_eq!(ffn.ffn_to_attn_bytes_per_token(), 18_432);
+
+    let fp8 = model(true);
+    assert_eq!(attention(&fp8), (8_192, 96_256));
+    let parallel = qwen3_moe_config::Qwen3Fp8FfnMoeParallel { attn_tp_size, ep_size, nvl_num_gpu, gpu_name };
+    let ffn = layerwise::build_ffn_fp8("qwen".into(), &fp8, &parallel, &uniform(&fp8), &bridge).unwrap();
+    assert_eq!(ffn.ffn_to_attn_bytes_per_token(), 9_216);
+}

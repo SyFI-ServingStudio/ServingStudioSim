@@ -1161,13 +1161,14 @@ fn placement_into(p: PlacementPolicy) -> anyhow::Result<DpPlacementPolicy> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::{
-        Glm52VllmDsaMoeModel, Glm52VllmNvfp4DsaMoeModel, Glm52VllmNvfp4DsaMoeSpeculativeModel,
-        Glm53FlashVllmModel, Qwen36LocalModel,
-    };
     use crate::common::RequestId;
     use crate::unison::model::glm52::config::Glm52MtpMode;
     use crate::worker::{BareboneWorker, ChunkedPrefillWorker, HpUnifiedWorker, WorkerEventCommon};
+
+    /// What `unison::iterwise` and `unison::speculative` hand a worker, for
+    /// every arch.
+    type IterwiseModel = Arc<dyn IterwiseUnifiedModel>;
+    type SpeculativeModel = Arc<dyn SpeculativeUnifiedModel>;
 
     fn hp_worker() -> IterWorkerSel {
         IterWorkerSel::HpUnified {
@@ -1233,20 +1234,20 @@ mod tests {
 
     #[test]
     fn glm52_hp_unified_pair_satisfies_the_iter_worker_contract() {
-        assert_iter_worker_contract::<HpUnifiedWorker<Glm52VllmDsaMoeModel>>();
+        assert_iter_worker_contract::<HpUnifiedWorker<IterwiseModel>>();
         ensure_hp_unified(&hp_worker()).expect("GLM accepts hp_unified");
     }
 
     #[test]
     fn glm52_nvfp4_chunked_prefill_pair_satisfies_the_iter_worker_contract() {
-        assert_iter_worker_contract::<ChunkedPrefillWorker<Glm52VllmNvfp4DsaMoeModel>>();
+        assert_iter_worker_contract::<ChunkedPrefillWorker<IterwiseModel>>();
         ensure_hp_or_chunked_worker("GLM-4.5 NVFP4", &chunked_prefill_worker())
             .expect("GLM NVFP4 accepts the dedicated chunked-prefill worker");
     }
 
     #[test]
     fn qwen36_local_barebone_pair_satisfies_the_iter_worker_contract() {
-        assert_iter_worker_contract::<BareboneWorker<Qwen36LocalModel>>();
+        assert_iter_worker_contract::<BareboneWorker<IterwiseModel>>();
         ensure_barebone(&barebone_worker()).expect("Qwen3.6 local accepts barebone");
         let error = ensure_barebone(&hp_worker()).unwrap_err().to_string();
         assert!(error.contains("requires worker `barebone`"));
@@ -1255,9 +1256,8 @@ mod tests {
     /// Both recurrent-state archs run under either lifecycle.
     #[test]
     fn recurrent_state_archs_pair_with_barebone_or_chunked_prefill() {
-        assert_iter_worker_contract::<BareboneWorker<Glm53FlashVllmModel>>();
-        assert_iter_worker_contract::<ChunkedPrefillWorker<Glm53FlashVllmModel>>();
-        assert_iter_worker_contract::<ChunkedPrefillWorker<Qwen36LocalModel>>();
+        assert_iter_worker_contract::<BareboneWorker<IterwiseModel>>();
+        assert_iter_worker_contract::<ChunkedPrefillWorker<IterwiseModel>>();
         for worker in [barebone_worker(), chunked_prefill_worker()] {
             ensure_barebone_or_chunked_worker("GLM-5.3-Flash", &worker).expect("hybrid lifecycle");
         }
@@ -1419,9 +1419,7 @@ pools:
 
     #[test]
     fn the_speculative_pair_satisfies_the_iter_worker_contract() {
-        assert_iter_worker_contract::<
-            crate::worker::SpeculativeWorker<Glm52VllmNvfp4DsaMoeSpeculativeModel>,
-        >();
+        assert_iter_worker_contract::<crate::worker::SpeculativeWorker<SpeculativeModel>>();
         ensure_speculative(&speculative_worker(3), 3).expect("matching widths pair");
     }
 

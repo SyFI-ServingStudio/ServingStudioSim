@@ -637,7 +637,7 @@ impl UnisonGlm53FlashDpEpModel {
 
     /// 各 rank 的批次：没有请求的 rank 是 dummy 批次（一个 KV 长 1 的 decode token，没有要采样的请求）；
     /// 最忙的 rank 放得进最大捕获尺寸时所有 rank 补齐到同一个图尺寸，否则 eager、用真实行。
-    fn iteration_batch(&self, input: &UnifiedArchInput) -> IterationBatch {
+    pub(super) fn iteration_batch(&self, input: &UnifiedArchInput) -> IterationBatch {
         check(input, self.dp_size, self.max_model_len, 1).unwrap_or_else(|reason| panic!("invalid GLM-5.3 DP input: {reason}"));
         let rank_batches = input.groups.iter()
             .map(|group| match group.batch_tokens {

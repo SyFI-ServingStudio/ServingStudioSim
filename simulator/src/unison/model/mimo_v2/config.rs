@@ -311,6 +311,45 @@ mod tests {
         let error = MimoV2ModelCfg::from_value(&root).unwrap_err();
         assert!(error.to_string().contains("o_proj"), "{error}");
     }
+
+    #[test]
+    fn kv_cache_layout_reproduces_vllms_logged_concurrency() {
+        use crate::worker::kv::{KvAccounting, KvAccountingOptions};
+        // "Maximum concurrency for 131,072 tokens per request" at TP4 with two
+        // async batches of 2048 tokens in flight: the draft capture (110.52
+        // GiB per rank) and the fused-all-reduce capture 6264 (110.07 GiB).
+        let layout = kv_cache_layout(&cfg(), 4).unwrap();
+        for (gib_per_rank, logged) in [(110.52, 118.76), (110.07, 118.28)] {
+            let budget = (gib_per_rank * f64::from(1u32 << 30)) as u64 * 4;
+            let options = KvAccountingOptions {
+                max_in_flight_tokens: Some(2 * 2048),
+                ..Default::default()
+            };
+            let accounting = KvAccounting::resolve(&layout, options, budget).unwrap();
+            let concurrency = accounting.concurrency_at(131072);
+            assert!(
+                (concurrency / logged - 1.0).abs() < 0.005,
+                "{gib_per_rank} GiB: {concurrency} vs {logged}"
+            );
+        }
+    }
+
+    #[test]
+    fn kv_layout_pads_the_window_layers_to_whole_groups() {
+        // 9 global layers x 4 KV heads and 39 window layers x 8 KV heads, each
+        // head 192 + 128 bf16 channels; the window layers fill five groups of
+        // nine.
+        let layout = kv_cache_layout(&cfg(), 4).unwrap();
+        let [global, swa] = layout.parts.as_slice() else {
+            panic!("two parts expected");
+        };
+        assert_eq!(global.bytes_per_entry, 9 * 4 * 320 * 2);
+        assert_eq!(global.overhead.padded_bytes_per_entry, None);
+        assert_eq!(swa.bytes_per_entry, 39 * 8 * 320 * 2);
+        assert_eq!(swa.overhead.padded_bytes_per_entry, Some(45 * 8 * 320 * 2));
+        assert_eq!(kv_page_sizes(&cfg(), 4).unwrap(), (32, 16));
+        assert_eq!(kv_group_size(&[12, 13]), 13);
+    }
 }
 
 pub(crate) const ARCH_KIND: &str = "mimo_v2_vllm_fp8_swa_moe";

@@ -29,4 +29,10 @@ mod pipeline_tests;
 #[cfg(test)]
 mod speculative_tests;
 #[cfg(test)]
+mod launch_tests;
+#[cfg(test)]
+mod hop_tests;
+#[cfg(test)]
+mod draft_tests;
+#[cfg(test)]
 mod tests;

@@ -382,13 +382,24 @@ pub fn build(model_name: String, model: &Qwen35ModelCfg, parallel: &Qwen35VllmPa
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::{json, Value};
+
     use super::*;
     use crate::contract::ArchGroupInput;
     use crate::arch::qwen35_vllm_nvfp4_gdn_dense as original;
-    use crate::unison::model::arch_comparison::{config_file, contexts, group, missing_profile_rows, ComparedDeployment};
+    use crate::unison::model::arch_comparison::{
+        call_configs, call_inputs, call_ran, config_file, contexts, group, iteration, missing_profile_rows, ComparedDeployment, Evaluated,
+    };
     use crate::unison::model::golden::Golden;
 
     const MAX_MODEL_LEN: u32 = 131_072;
+
+    fn build_config(config: &str) -> Result<UnisonIterwiseModel, BuildError> {
+        let parallel = Qwen35VllmParallel { max_model_len: MAX_MODEL_LEN, gpu_name: "NVIDIA B200".into(), cudagraph_capture_sizes: capture_sizes() };
+        build("qwen35".into(), &Qwen35ModelCfg::from_json(&config_file(config)).unwrap(), &parallel, &PerfApiBridge::structure_only())
+    }
 
     /// 公开 preset 的部署；整图尺寸另给。
     fn compare(cudagraph_capture_sizes: Vec<u32>, bridge: &PerfApiBridge) -> ComparedDeployment {
@@ -417,6 +428,74 @@ mod tests {
             ("正好最大捕获 2048", vec![group(&[(0, 2039)], &contexts(9, 2000))]),
             ("超过最大捕获 2049", vec![group(&[(0, 2040)], &contexts(9, 2000))]),
         ]
+    }
+
+    /// The kernel shapes the Qwen3.8-27B capture runs (they are the profiled rows).
+    #[test]
+    fn shapes_match_the_capture() {
+        let model = build_config("qwen3_8_27b_nvfp4.json").unwrap();
+        let shapes = |call: &str, fields: &[&str]| call_configs(model.forward.tree(), call, fields);
+        let sorted = |rows: Value| rows.as_array().unwrap().iter().map(Value::to_string).collect::<BTreeSet<_>>();
+        // The capture's five norms: each stores only what its readers read. The first layer has no residual to add; a GDN layer also
+        // reads the bf16 row (its beta/gate projection is bf16), a GQA layer only the FP8 one.
+        let norm = ["num_addends", "store_sum", "store_normed", "store_fp8"];
+        assert_eq!(sorted(shapes("input_norm", &norm)), sorted(json!([[1, false, true, true], [3, true, true, true], [3, true, false, true]])));
+        assert_eq!(shapes("post_attention_norm", &norm), json!([[2, false, true, false]]));
+        assert_eq!(shapes("final_norm", &norm), json!([[3, false, true, false]]));
+        assert_eq!(shapes("lm_head", &["n", "k", "dtype"]), json!([[248320, 5120, "nvfp4_e2m1"]]));
+
+        // GDN: q and k 16 x 128, v and z 48 x 128; the state is 48 x 128 x 128.
+        assert_eq!(shapes("gdn.qkvz_proj", &["n", "k"]), json!([[16384, 5120]]));
+        assert_eq!(shapes("gdn.ba_proj", &["n", "k"]), json!([[96, 5120]]));
+        assert_eq!(shapes("gdn.out_proj", &["n", "k"]), json!([[5120, 6144]]));
+        assert_eq!(shapes("gdn.prefill.causal_conv", &["channels"]), json!([[10240]]));
+        assert_eq!(shapes("gdn.state_gather", &["row_elements"]), json!([[786_432]]));
+        assert_eq!(shapes("gdn.out_quant", &["hidden_dim"]), json!([[6144]]));
+        assert_eq!(shapes("gdn.core_output_zero", &["output_bytes_per_token"]), json!([[12288]]));
+        assert_eq!(shapes("gdn.decode_qkv_cat", &["input_bytes_per_token"]), json!([[20480]]));
+
+        // GQA: 24 query heads, 4 KV heads and the output gate, 256 wide.
+        assert_eq!(shapes("gqa.qkv_proj", &["n", "k"]), json!([[14336, 5120]]));
+        assert_eq!(shapes("gqa.o_proj", &["n", "k"]), json!([[5120, 6144]]));
+        assert_eq!(shapes("gqa.query_quant", &["hidden_dim", "gated"]), json!([[6144, false]]));
+        assert_eq!(shapes("gqa.gate_quant", &["hidden_dim", "gated"]), json!([[6144, true]]));
+        assert_eq!(shapes("gqa.decode_attention", &["q_dtype"]), json!([["fp8_e4m3"]]));
+    }
+
+    /// Qwen3.6-27B is all bf16; this network runs the NVFP4 checkpoint's kernels.
+    #[test]
+    fn an_unmodeled_precision_mix_is_refused() {
+        assert!(matches!(build_config("qwen3_6_27b.json"), Err(BuildError::FitFailed { .. })));
+    }
+
+    /// The padded rows of a FULL graph exit the recurrence on PAD_SLOT_ID; the core's output buffer is still copied at the padded rows.
+    #[test]
+    fn a_full_graph_decode_prices_the_packed_core_at_the_real_rows() {
+        let model = build_config("qwen3_8_27b_nvfp4.json").unwrap();
+        let input = iteration(1, &[group(&[], &[400; 5])]);
+        let batch = (model.batch_rule)(&input).unwrap();
+        assert_eq!([PACKED_DECODES, CORE_ROWS, MIXED_DECODES, PREFILL_REQUESTS].map(|rows| batch.resolve_row_count(rows)), [5, 8, 0, 0]);
+        assert_eq!(batch.padded_token_count, 8);
+        let evaluated = Evaluated::iterwise(&model, model.forward.tree().clone(), &input);
+        assert!(call_inputs(&evaluated, "gdn.decode.recurrent", "batch_size").iter().all(|rows| rows == 5));
+        assert!(!call_ran(&evaluated, "gdn.prefill.causal_conv") && !call_ran(&evaluated, "gdn.mixed_decode_recurrent"));
+    }
+
+    /// The piecewise graph pads only the rows inside the graph; the decode rows go through the prefill convolution, one token each.
+    #[test]
+    fn a_mixed_step_convolves_the_decode_rows_with_the_prefills() {
+        let model = build_config("qwen3_8_27b_nvfp4.json").unwrap();
+        let input = iteration(1, &[group(&[(0, 629), (0, 805)], &[400; 4])]);
+        let batch = (model.batch_rule)(&input).unwrap();
+        assert_eq!([PACKED_DECODES, MIXED_DECODES, PREFILL_REQUESTS, PREFILL_TOKENS].map(|rows| batch.resolve_row_count(rows)), [0, 4, 2, 629 + 805]);
+        assert_eq!([MIXED_ROWS, CORE_ROWS].map(|rows| batch.resolve_row_count(rows)), [1438, 1438]);
+        assert_eq!(batch.padded_token_count, 1440);
+        let evaluated = Evaluated::iterwise(&model, model.forward.tree().clone(), &input);
+        assert!(call_ran(&evaluated, "gdn.prefill.causal_conv") && !call_ran(&evaluated, "gdn.decode.recurrent"));
+        let inputs = |call: &str, field: &str| call_inputs(&evaluated, call, field).into_iter().map(|value| value.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(inputs("gdn.prefill.causal_conv", "sequence_lengths"), BTreeSet::from(["[629,805]".to_string()]));
+        assert_eq!(inputs("gdn.prefill.causal_conv", "decode_rows"), BTreeSet::from(["4".to_string()]));
+        assert_eq!(inputs("gdn.mixed_decode_recurrent", "batch_size"), BTreeSet::from(["4".to_string()]));
     }
 
     #[test]

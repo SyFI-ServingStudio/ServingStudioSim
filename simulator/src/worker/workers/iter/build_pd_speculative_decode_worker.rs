@@ -89,7 +89,6 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::arch::glm53_flash_vllm_nvfp4_dflash2::Glm53FlashDflash2Model;
     use crate::common::{AcceptanceProfile, DecodingStrategy, RequestId, Time};
     use crate::test_helpers::{prefilled_store, FakeSpeculativeModel};
     use crate::worker::admission::HandoffQueue;
@@ -104,10 +103,10 @@ mod tests {
     #[test]
     fn the_recipe_speaks_the_pd_decode_protocol() {
         // Compile-time proof: `PdFlow`'s decode bound accepts the tuple, for the
-        // fake and for the GLM-5.3-Flash DFlash2 arch it will deploy.
+        // fake and for the DSL models `unison::deployment::speculative` builds.
         fn assert_pd_decode<W: IterWorker<Msg = PdDecodeMsg, Event = PdDecodeEvent>>() {}
         assert_pd_decode::<PdSpeculativeDecodeWorker<FakeSpeculativeModel>>();
-        assert_pd_decode::<PdSpeculativeDecodeWorker<Glm53FlashDflash2Model>>();
+        assert_pd_decode::<PdSpeculativeDecodeWorker<Arc<dyn SpeculativeUnifiedModel>>>();
     }
 
     /// 100 bytes per ms per link: a one-byte-per-token context of `t` tokens

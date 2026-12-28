@@ -205,3 +205,192 @@ impl StageLayerCounts {
         self.kda + self.dsa
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::contract::kv_layout::KvCacheLayout;
+    use crate::contract::{ArchGroupInput, IterwiseUnifiedModel};
+    use crate::timing::routing::RoutingDistribution;
+
+    fn model_cfg() -> Glm53FlashModelCfg {
+        Glm53FlashModelCfg::from_json(&Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/glm53_flash.json")).unwrap()
+    }
+
+    fn parallel(pp_size: u16) -> Glm53FlashVllmFp8PpParallel {
+        Glm53FlashVllmFp8PpParallel {
+            pp_size,
+            max_model_len: 131_072,
+            gpu_name: "NVIDIA B200".to_string(),
+            cudagraph_capture_sizes: Vec::new(),
+            layer_partition: Vec::new(),
+            kernel_path: Default::default(),
+        }
+    }
+
+    fn built(pp_size: u16) -> Pipeline<Batches> {
+        let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(288), 1);
+        build("unified".into(), &model_cfg(), &parallel(pp_size), &demand, &ConfigConstants::default(), LayerFolding::AllIdentical, &PerfApiBridge::structure_only()).unwrap()
+    }
+
+    fn sizes(pp_size: u16) -> Vec<u32> {
+        pp_indices(45, pp_size)
+            .into_iter()
+            .map(|(start, end)| end - start)
+            .collect()
+    }
+
+    #[test]
+    fn stages_follow_vllm_get_pp_indices_over_45_layers() {
+        assert_eq!(sizes(4), [11, 11, 12, 11]);
+        assert_eq!(sizes(8), [5, 5, 6, 6, 6, 6, 6, 5]);
+        assert_eq!(sizes(9), [5; 9]);
+        assert_eq!(sizes(11), [4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 4]);
+        assert_eq!(sizes(15), [3; 15]);
+    }
+
+    #[test]
+    fn stage_layer_kinds_follow_the_hybrid_schedule() {
+        let model = model_cfg();
+        let counts = |range| StageLayerCounts::of(&model, range);
+        let kinds = |c: StageLayerCounts| (c.kda, c.dsa, c.dense_ffn);
+        // PP4: DSA layers 3, 7 | 11, 15, 19 | 23, 27, 31 | 35, 39, 43.
+        let pp4: Vec<_> = pp_indices(45, 4)
+            .into_iter()
+            .map(|range| kinds(counts(range)))
+            .collect();
+        assert_eq!(pp4, [(9, 2, 3), (8, 3, 0), (9, 3, 0), (8, 3, 0)]);
+        assert_eq!(kinds(counts((0, 45))), (34, 11, 3));
+        // One layer per stage: a stage is either a KDA or a DSA layer.
+        assert_eq!(kinds(counts((3, 4))), (0, 1, 0));
+        assert_eq!(kinds(counts((2, 3))), (1, 0, 1));
+    }
+
+    #[test]
+    fn each_stage_caches_only_its_own_layers() {
+        let model = built(4);
+        let kda_state = 64 * 128 * 128 * 4 + 3 * 8192 * 3 * 2;
+        let state_bytes = |layout: &KvCacheLayout| {
+            layout
+                .parts
+                .iter()
+                .find(|part| part.name == "kda")
+                .map_or(0, |part| part.bytes_per_entry)
+        };
+        let block_bytes = |dsa: u64| 8_576 * dsa * 545;
+        for stage in model.stages() {
+            let counts = StageLayerCounts::of(&model_cfg(), (stage.layers.start, stage.layers.end));
+            let layout = &stage.kv_cache_layout;
+            assert_eq!(layout.per_token_bytes(), u64::from(counts.dsa) * 545);
+            assert_eq!(state_bytes(layout), u64::from(counts.kda) * kda_state);
+            // The null block is one block of this stage's DSA layers.
+            assert_eq!(
+                layout.engine.fixed_device_bytes,
+                block_bytes(u64::from(counts.dsa))
+            );
+        }
+        // The stages add up to the whole model at TP1.
+        let whole = model.kv_cache_layout();
+        assert_eq!(whole.per_token_bytes(), 11 * 545);
+        assert_eq!(state_bytes(&whole), 34 * kda_state);
+        assert_eq!(whole.engine.fixed_device_bytes, block_bytes(11));
+        assert_eq!(model.activation_bytes_per_token(), 4 * 4096 * 2);
+    }
+
+    #[test]
+    fn kda_groups_and_block_size_follow_vllms_hybrid_manager() {
+        let model = model_cfg();
+        let groups: Vec<_> = [2_u16, 3, 4, 5, 8, 9, 11]
+            .into_iter()
+            .map(|pp_size| kda_group_count(&model, &pp_indices(45, pp_size)).unwrap())
+            .collect();
+        assert_eq!(groups, [4, 4, 5, 4, 5, 4, 4]);
+        let pp4 = built(4);
+        let pipeline = pp4.pipeline_kv_cache_layout();
+        assert_eq!(pipeline.per_token_bytes(), 3 * 545);
+        // A request holds one block per KDA group plus the kpool tail.
+        let block_bytes = 8_576 * 3 * 545;
+        let padded = |name: &str| {
+            pipeline
+                .parts
+                .iter()
+                .find(|part| part.name == name)
+                .and_then(|part| part.overhead.padded_bytes_per_entry)
+        };
+        assert_eq!(padded("kda"), Some(5 * block_bytes));
+        assert_eq!(padded("kpool_tail"), Some(block_bytes));
+        for stage in pp4.stages() {
+            assert_eq!(stage.kv_cache_layout.engine.block_tokens, Some(8_576));
+        }
+        assert_eq!(
+            built(8).pipeline_kv_cache_layout().per_token_bytes(),
+            2 * 545
+        );
+    }
+
+    #[test]
+    fn layer_partition_overrides_the_default_split() {
+        let mut balanced = parallel(4);
+        balanced.layer_partition = vec![12, 11, 11, 11];
+        assert_eq!(
+            stage_ranges(45, &balanced).unwrap(),
+            [(0, 12), (12, 23), (23, 34), (34, 45)]
+        );
+        assert_eq!(stage_ranges(45, &parallel(4)).unwrap(), pp_indices(45, 4));
+        for bad in [vec![12, 11, 11], vec![12, 11, 11, 12], vec![0, 15, 15, 15]] {
+            let mut wrong = parallel(4);
+            wrong.layer_partition = bad;
+            let error = stage_ranges(45, &wrong).unwrap_err();
+            assert!(error.to_string().contains("layer_partition"), "{error}");
+        }
+        // A stage of only dense KDA layers has no DSA layer to hold their state.
+        let mut no_dsa = parallel(4);
+        no_dsa.layer_partition = vec![3, 14, 14, 14];
+        let error = kda_group_count(&model_cfg(), &stage_ranges(45, &no_dsa).unwrap()).unwrap_err();
+        assert!(error.to_string().contains("no DSA layer"), "{error}");
+    }
+
+    #[test]
+    fn invalid_pipelines_fail_closed() {
+        let model = model_cfg();
+        for pp_size in [0_u16, 46] {
+            let error = stage_ranges(45, &parallel(pp_size)).unwrap_err();
+            assert!(error.to_string().contains("pp_size"), "{error}");
+        }
+        // From PP12 stage 0 (layers 0-2 or fewer) has KDA layers and no DSA.
+        for pp_size in [12_u16, 15, 45] {
+            let error = kda_group_count(&model, &stage_ranges(45, &parallel(pp_size)).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("no DSA layer"), "{error}");
+        }
+    }
+
+    #[test]
+    fn input_validation_matches_the_tp_graph() {
+        let model = built(4);
+        let group = |pairs: Vec<(u32, u32)>| ArchGroupInput {
+            batch_tokens: pairs.iter().map(|&(_, append)| append).sum(),
+            prefill_tokens: pairs.iter().map(|&(_, append)| append).sum(),
+            decode_tokens: 0,
+            prefill_chunk_pairs: pairs,
+            decode_kv_lens: Vec::new(),
+            total_kv_len: 0,
+        };
+        let one = UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            groups: vec![group(vec![(0, 4_096)])],
+            tokens_per_source_rank: Vec::new(),
+            back_pass: None,
+        };
+        assert!(model.check_input(&one).is_ok());
+        assert!(model.stages()[2].check_input(&one).is_ok());
+        let too_long = UnifiedArchInput {
+            redistributed_prefix_tokens: Vec::new(),
+            groups: vec![group(vec![(131_000, 4_096)])],
+            tokens_per_source_rank: Vec::new(),
+            back_pass: None,
+        };
+        assert!(model.check_input(&too_long).is_err());
+    }
+}

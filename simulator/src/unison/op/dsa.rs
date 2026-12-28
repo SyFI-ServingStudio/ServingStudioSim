@@ -1730,3 +1730,158 @@ pub(crate) fn list_schedule_ms(
         .map(|&bits| f64::from_bits(bits))
         .fold(0.0, f64::max)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::unison::batch::DecodeRequest;
+
+    /// Catches a decode top-k that prices a batch past one wave at its longest
+    /// row (each slot then holds one row) or at the total work over the slots
+    /// (ignoring that one long row bounds the makespan).
+    #[test]
+    fn decode_topk_list_schedules_rows_onto_slots() {
+        let row_ms = |pools: u32| f64::from(pools);
+        // Two slots, two rows per request: each slot takes 10, 1, 1.
+        assert_eq!(list_schedule_ms([10, 1, 1].into_iter(), 2, 2, row_ms), 12.0);
+        // One long request on its own slot bounds the makespan.
+        assert_eq!(
+            list_schedule_ms([1, 1, 1, 20].into_iter(), 1, 2, row_ms),
+            21.0
+        );
+        assert_eq!(list_schedule_ms(std::iter::empty(), 4, 148, row_ms), 0.0);
+    }
+
+    /// The winner tree matches a heap of f64 slots (the previous
+    /// implementation) bit for bit, ties and one slot included.
+    #[test]
+    fn decode_topk_list_schedule_matches_a_heap() {
+        use std::collections::BinaryHeap;
+        struct Free(f64);
+        impl Ord for Free {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                other.0.total_cmp(&self.0)
+            }
+        }
+        impl PartialOrd for Free {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl PartialEq for Free {
+            fn eq(&self, other: &Self) -> bool {
+                self.cmp(other).is_eq()
+            }
+        }
+        impl Eq for Free {}
+        let heap_ms = |pools: &[u32], next_n: u32, slots: u32, row_ms: &dyn Fn(u32) -> f64| {
+            let mut heap: BinaryHeap<Free> = (0..slots).map(|_| Free(0.0)).collect();
+            for &pools in pools {
+                let cost = row_ms(pools);
+                for _ in 0..next_n {
+                    heap.peek_mut().unwrap().0 += cost;
+                }
+            }
+            heap.into_iter().map(|free| free.0).fold(0.0, f64::max)
+        };
+        let row_ms = |pools: u32| (f64::from(pools) * 0.0137 + 0.001).max(0.0);
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for case in 0..400u32 {
+            let slots = [1, 2, 3, 7, 64, 148, 170][case as usize % 7];
+            let next_n = 1 + case % 8;
+            let len = (case * 37) % 900;
+            let pools: Vec<u32> = (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    // Few distinct values, so slots tie often.
+                    (state % 40) as u32 * if case % 3 == 0 { 1 } else { 97 }
+                })
+                .collect();
+            let tree = list_schedule_ms(pools.iter().copied(), next_n, slots, row_ms);
+            let heap = heap_ms(&pools, next_n, slots, &row_ms);
+            assert_eq!(tree.to_bits(), heap.to_bits(), "case {case}");
+        }
+    }
+
+    /// vLLM's 512 MiB logits budget for GLM-5.3-Flash (index_topk 2048, one key per 4 tokens): (rows, keys, one request, gathered pools).
+    #[test]
+    fn prefill_indexer_chunks_follow_vllm() {
+        let plan = PrefillIndexerPlan { index_topk: 2048, tokens_per_pool: 4, max_model_len: 1 << 20, max_logits_bytes: 512 << 20, scores_every_prefill: false };
+        let chunks = |pairs: &[(u32, u32)]| indexer_chunks(&IterationBatch { prefill_chunk_pairs: pairs.to_vec(), ..Default::default() }, &plan)
+            .iter().map(|chunk| (chunk.query_count, chunk.key_count, chunk.single_request, chunk.gathered_pools)).collect::<Vec<_>>();
+        let rows = |pairs: &[(u32, u32)]| chunks(pairs).iter().map(|&(rows, _, single_request, _)| (rows, single_request)).collect::<Vec<_>>();
+        // Every token fits the top-k: nothing to score.
+        assert_eq!(chunks(&[(0, 2019)]), []);
+        assert_eq!(chunks(&[(2000, 100)]), [(100, 525, true, 525)]);
+        // One long context sends the short prompt through the indexer too; together they pass 2^27 logits.
+        assert_eq!(chunks(&[(0, 1000), (261_120, 1048)]), [(1000, 250, true, 250), (1048, 65_542, true, 65_542)]);
+        assert_eq!(chunks(&[(2048, 2048)]), [(2048, 1024, true, 1024)]);
+        // 245760 pools leave 2^27 / 245760 = 546 rows a launch: the 31 logits + 31 top-k launches measured on B200. Keys gathered once.
+        let sliced = chunks(&[(983_040 - 16_384, 16_384)]);
+        assert_eq!(sliced.len(), 31);
+        assert!(sliced[..30].iter().all(|chunk| chunk.0 == 546));
+        assert_eq!((sliced[30].0, sliced[0].1, sliced[30].1), (4, 241_801, 245_760));
+        assert_eq!(sliced[0].3, 245_760);
+        assert!(sliced[1..].iter().all(|chunk| chunk.3 == 0));
+        // Short requests share a launch, with row starts.
+        assert_eq!(rows(&[(7000, 1000); 3]), [(3000, false)]);
+        // A pack closes before the request that would overflow it. A request with no complete pool never launches alone.
+        assert_eq!(rows(&[(118_000, 2000), (118_000, 2000), (0, 3)]), [(2000, true), (2003, false)]);
+        let trailing = rows(&[(983_040 + 576, 16_384), (0, 3)]);
+        assert_eq!(trailing.iter().map(|&(rows, _)| rows).sum::<u32>(), 16_384);
+        assert!(trailing.iter().all(|&(_, single_request)| single_request));
+    }
+
+    /// A verify request's rows read its index keys once, over its complete pools.
+    #[test]
+    fn decode_rows_of_one_request_share_its_pools() {
+        let batch = |contexts: [u32; 2], query_len| IterationBatch {
+            decode_requests: contexts.map(|kv_len| DecodeRequest { kv_len, query_len, committed_rows: 1 }).to_vec(),
+            ..Default::default()
+        };
+        let verify = batch([1000, 4001], 8);
+        assert_eq!(verify.decode_row_count(), 16);
+        assert_eq!(decode_shape(&verify, 4), (2, 1000));
+        // (250 + 1000) / 2: the partial pool of 4001 is not scored.
+        assert_eq!(mean_decode_pools(&verify, 4), 625);
+        assert_eq!(decode_row_contexts(&batch([10, 50], 4)), [7, 8, 9, 10, 47, 48, 49, 50]);
+    }
+
+    /// The fork's auto chain: cooperative top-k up to 64 rows ahead of its own long-row kernels, on the GPUs it supports.
+    #[test]
+    fn cooperative_topk_only_precedes_an_auto_chain_kernel() {
+        const COOPERATIVE: &[&str] = &["vllm_cuda_cooperative"];
+        let cooperative_backends = |gpu_name: &str, long_row: &'static [&'static str], cooperative| {
+            let bridge = PerfApiBridge::structure_only();
+            let description = PersistentTopkDecodeOpDescription {
+                config: DsaPersistentTopkDecodeKernelConfig {
+                    backends: Vec::new(),
+                    gpu_name: gpu_name.into(),
+                    next_n: 1,
+                    max_model_len: 8192.into(),
+                    top_k: 512,
+                    logits_row_stride: 8192.into(),
+                    logits_dtype: DType::Fp32,
+                    index_dtype: "int32".into(),
+                    context_mode: "uniform_measured".into(),
+                },
+                tokens_per_pool: 4,
+                index_topk: 2048,
+                pricing: DecodeIndexerPricing::PerRequest { cooperative },
+            };
+            let defaults = BackendDefaults::new().kind::<DsaPersistentTopkDecodeSpec>(long_row);
+            let built = description.build("topk".into(), "topk", &defaults, &bridge).unwrap();
+            let mut builder = CostTreeBuilder::new();
+            let root = built.compile(&mut builder);
+            assert_eq!(builder.finish(root).n_slots(), 1);
+            bridge.take_enum_report().into_iter().find(|leaf| leaf.name.ends_with(".cooperative")).map(|leaf| leaf.backends)
+        };
+        assert_eq!(cooperative_backends("NVIDIA B200", &["vllm_cuda"], Some(COOPERATIVE)).unwrap(), COOPERATIVE);
+        assert!(cooperative_backends("NVIDIA B200", &["deep_select"], Some(COOPERATIVE)).is_some());
+        assert!(cooperative_backends("NVIDIA B200", &["torch"], Some(COOPERATIVE)).is_none());
+        assert!(cooperative_backends("A100-SXM4-80GB", &["vllm_cuda"], Some(COOPERATIVE)).is_none());
+        assert!(cooperative_backends("NVIDIA B200", &["vllm_cuda"], None).is_none());
+    }
+}

@@ -958,3 +958,20 @@ impl BuiltOp for BuiltSparseMlaShardExchangeOp {
         eval_atomic_op(&self.kernel, SparseMlaShardQKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capped_span_total_matches_the_row_by_row_sum() {
+        for cap in [1, 64, 2_048] {
+            for first in [1, 2, 63, 64, 65, 2_047, 2_048, 2_049, 5_000] {
+                for rows in [1, 2, 3, 100, 4_096] {
+                    let by_row: u64 = (first..first + rows).map(|position: u32| u64::from(position.min(cap))).sum();
+                    assert_eq!(capped_span_total(rows, first + rows - 1, cap), by_row, "cap {cap}, rows {first}..{}", first + rows);
+                }
+            }
+        }
+    }
+}

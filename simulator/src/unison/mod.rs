@@ -31,3 +31,7 @@ pub mod op;
 pub mod report;
 pub mod trace;
 pub mod trace_case;
+#[cfg(test)]
+mod weight_crosscheck;
+#[cfg(test)]
+mod work_map_tests;

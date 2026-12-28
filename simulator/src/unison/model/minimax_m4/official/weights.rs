@@ -113,7 +113,7 @@ fn place_target(c: WeightComponent, heads: u64, stack: OfficialStack) -> Vec<Wei
 
 #[cfg(test)]
 mod tests {
-    use crate::arch::minimax_m4_ep_moe_dspark::tests::{load_draft, load_target};
+    use crate::unison::model::minimax_m4::tests::{load_draft, load_target};
     use crate::unison::model::minimax_m4::official::weights::*;
 
     /// Placement moves bytes between ranks, never parameters.
