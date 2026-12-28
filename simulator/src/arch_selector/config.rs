@@ -33,7 +33,7 @@ use schema_derive::ProviderSchema;
 pub use engine::model::spec::{ModelSpec, RoutingKind};
 use engine::model::spec::{ArchParams, MARGINAL_ROUTING_KINDS, ROUTING_KINDS};
 
-use crate::model::{glm52, qwen35};
+use crate::model::{deepseek_v4, glm52, qwen35};
 use crate::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpCacheDtype};
 
 // ── iter-wise contract (unified, pd) ────────────────────────────────────────
@@ -454,37 +454,8 @@ pub enum IterArchSel {
         #[param(cache_key)]
         expert_popularity_file: Option<String>,
     },
-    /// DeepSeek-V4-Flash-0731 at vLLM's physical kernel boundaries. EP4 and
-    /// local attention DP4 are checkpoint/deployment invariants.
-    DeepseekV4Vllm {
-        #[serde(flatten)]
-        model: ModelSpec,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-    },
-    /// The same physical DeepSeek kernels with each source-level parallel
-    /// region serialized. This is an explicit alignment counterfactual, not a
-    /// hidden runtime knob on the production selector.
-    DeepseekV4VllmSerialStreams {
-        #[serde(flatten)]
-        model: ModelSpec,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-    },
+    DeepseekV4Vllm(deepseek_v4::archs::DeepseekV4Vllm),
+    DeepseekV4VllmSerialStreams(deepseek_v4::archs::DeepseekV4VllmSerialStreams),
     /// DeepSeek-V4.1-Flash at vLLM's physical kernel boundaries on B200: TP4
     /// attention and EP4 experts over the same four ranks (deployment
     /// invariants). Routed demand normally comes from the capture's token
@@ -2429,6 +2400,8 @@ impl IterArchSel {
             Self::Glm52VllmNvfp4DpAttnDsaMoe(arch) => arch.model(),
             Self::Glm53VllmNvfp4DpAttnEpMoeDflash2(arch) => arch.model(),
             Self::Glm53VllmNvfp4DsaMoeDflash2(arch) => arch.model(),
+            Self::DeepseekV4Vllm(arch) => arch.model(),
+            Self::DeepseekV4VllmSerialStreams(arch) => arch.model(),
             Self::Qwen36Local { model, .. }
             | Self::Llama3Dense { model }
             | Self::Llama3DenseTp { model, .. }
@@ -2436,8 +2409,6 @@ impl IterArchSel {
             | Self::Qwen3MoeDpAttnEpFfn { model, .. }
             | Self::Qwen3MoeFp8DpAttnEpFfn { model, .. }
             | Self::Qwen3VllmMoeDpAttnEpFfn { model, .. }
-            | Self::DeepseekV4Vllm { model, .. }
-            | Self::DeepseekV4VllmSerialStreams { model, .. }
             | Self::DeepseekV41Vllm { model, .. }
             | Self::DeepseekV41VllmSerialStreams { model, .. }
             | Self::DeepseekV41VllmDspark { model, .. }
@@ -2539,15 +2510,15 @@ impl IterArchSel {
                 *max_model_len,
                 model.max_position_embeddings()?,
             ),
+            Self::DeepseekV4Vllm(arch) => arch.max_model_len(),
+            Self::DeepseekV4VllmSerialStreams(arch) => arch.max_model_len(),
             Self::Qwen36Local { model, .. }
             | Self::Llama3Dense { model }
             | Self::Llama3DenseTp { model, .. }
             | Self::Llama3DpAttnTpFfn { model, .. }
             | Self::Qwen3MoeDpAttnEpFfn { model, .. }
             | Self::Qwen3MoeFp8DpAttnEpFfn { model, .. }
-            | Self::Qwen3VllmMoeDpAttnEpFfn { model, .. }
-            | Self::DeepseekV4Vllm { model, .. }
-            | Self::DeepseekV4VllmSerialStreams { model, .. } => model.max_position_embeddings(),
+            | Self::Qwen3VllmMoeDpAttnEpFfn { model, .. } => model.max_position_embeddings(),
         }
     }
 }

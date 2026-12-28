@@ -22,7 +22,6 @@ use crate::contract::kv_layout::{KvCacheLayout, PipelineKvShares};
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
 use crate::unison::config_constants::ConfigConstants;
-use crate::model::deepseek_v4::{self, DeepseekV4Model};
 use crate::model::deepseek_v41::{self, model::{DeepseekV41Model, DeepseekV41SpeculativeModel}};
 use crate::model::glm53_flash::dp_ep::moe::{MoeExchange, MoeKernelPath};
 use crate::model::iterwise::UnisonIterwiseModel;
@@ -96,10 +95,8 @@ pub fn iterwise(sel: &IterArchSel, step_tokens: Option<u32>, gpu: &str, name: &s
             let ArchInputs { model, parallel, demand, .. } = arch_build::ergo_inputs(sel, gpu)?;
             Arc::new(ergo::build(name, &model, None, parallel, &demand, FOLDING, bridge).context(BUILD_CONTEXT)?)
         }
-        IterArchSel::DeepseekV4Vllm { .. } | IterArchSel::DeepseekV4VllmSerialStreams { .. } => {
-            let ArchInputs { model, parallel, demand, .. } = arch_build::deepseek_v4_inputs(sel, step_tokens, gpu)?;
-            Arc::new(DeepseekV4Model::build(&name, deepseek_v4::Deployment::new(&model, &parallel, &demand)?.with_constants(constants(sel)?), bridge).context(BUILD_CONTEXT)?)
-        }
+        IterArchSel::DeepseekV4Vllm(arch) => Arc::new(arch.build(name, step_tokens, gpu, bridge)?),
+        IterArchSel::DeepseekV4VllmSerialStreams(arch) => Arc::new(arch.build(name, step_tokens, gpu, bridge)?),
         IterArchSel::DeepseekV41Vllm { .. } | IterArchSel::DeepseekV41VllmSerialStreams { .. } => {
             let ArchInputs { model, parallel, demand, .. } = arch_build::deepseek_v41_inputs(sel, gpu)?;
             Arc::new(DeepseekV41Model::build(&name, deepseek_v41::model::Deployment::tensor_parallel(&model, &parallel, &demand)?.with_constants(constants(sel)?), bridge).context(BUILD_CONTEXT)?)

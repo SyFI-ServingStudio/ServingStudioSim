@@ -16,7 +16,6 @@ use crate::contract::weight_layout::WeightLayout;
 use crate::timing::bridge::DType;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::ExpertDemand;
-use crate::model::deepseek_v4::config::{DeepseekV4ModelCfg, DeepseekV4VllmParallel};
 use crate::model::deepseek_v41::config as deepseek_v41_config;
 use crate::model::deepseek_v41::config::{DeepseekV41ModelCfg, DeepseekV41VllmParallel};
 use crate::model::deepseek_v41::data_parallel;
@@ -341,58 +340,6 @@ pub(crate) fn qwen3_vllm_moe_inputs(
         parallel,
         demand,
         weights,
-    })
-}
-
-/// The one expert-parallel width the DeepSeek V4 selectors model, over one
-/// NVLink domain of as many GPUs: the selectors take no `ep_size`, and routing
-/// and the parallel layout both read it from here.
-const DEEPSEEK_V4_EP_SIZE: u16 = 4;
-
-/// Routing goes through the same profile loader Qwen and GLM use.
-pub(crate) fn deepseek_v4_inputs(
-    sel: &IterArchSel,
-    step_tokens: Option<u32>,
-    gpu: &str,
-) -> Result<ArchInputs<DeepseekV4ModelCfg, DeepseekV4VllmParallel, RoutingDistribution>> {
-    let (IterArchSel::DeepseekV4Vllm {
-        model: model_spec,
-        routing,
-        routing_seed,
-        expert_popularity_file,
-    }
-    | IterArchSel::DeepseekV4VllmSerialStreams {
-        model: model_spec,
-        routing,
-        routing_seed,
-        expert_popularity_file,
-    }) = sel
-    else {
-        bail!("{sel:?} is not a DeepSeek V4 arch");
-    };
-    let model = DeepseekV4ModelCfg::from_json(Path::new(&model_spec.model_config), model_spec)
-        .context("loading exact DeepSeek V4 model config")?;
-    let demand = resolve_routing_source(
-        *routing,
-        *routing_seed,
-        model.num_experts.get(),
-        DEEPSEEK_V4_EP_SIZE,
-        model.num_layers,
-        model.top_k,
-        expert_popularity_file.as_deref(),
-    )?;
-    let parallel = DeepseekV4VllmParallel {
-        ep_size: DEEPSEEK_V4_EP_SIZE,
-        nvl_num_gpu: DEEPSEEK_V4_EP_SIZE,
-        gpu_name: gpu.to_string(),
-        serialize_streams: matches!(sel, IterArchSel::DeepseekV4VllmSerialStreams { .. }),
-        max_num_batched_tokens: step_tokens.unwrap_or(model.max_model_len),
-    };
-    Ok(ArchInputs {
-        model,
-        parallel,
-        demand,
-        weights: None,
     })
 }
 
