@@ -62,6 +62,24 @@ impl Metrics4 {
         }
     }
 
+    /// The answer beyond a grid whose extended form gives `self` and whose nearest point measured `edge`.
+    ///
+    /// `larger_only`: no coordinate lies below the grid. A larger shape never costs less than the edge, so a form that falls there
+    /// (a noisy last segment, a product with a negative cross term) holds the edge, metric by metric. A shape below the grid may
+    /// cost less, but not nothing: a time extended to zero or below takes the edge's.
+    pub(crate) fn beyond_edge(self, edge: Metrics4, larger_only: bool) -> Metrics4 {
+        if larger_only {
+            return Metrics4 {
+                time_ms: self.time_ms.max(edge.time_ms),
+                flops: self.flops.max(edge.flops),
+                bytes: self.bytes.max(edge.bytes),
+                energy_j: self.energy_j.max(edge.energy_j),
+            };
+        }
+        let time_ms = if self.time_ms > 0.0 { self.time_ms } else { edge.time_ms };
+        Metrics4 { time_ms, ..self }
+    }
+
     /// `self += other * weight`, field-wise (the 2D bilinear accumulation).
     pub fn add_scaled(&mut self, other: Metrics4, weight: f32) {
         self.time_ms += other.time_ms * weight;

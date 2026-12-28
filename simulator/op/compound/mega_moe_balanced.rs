@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use kernel::kernels::{MegaMoeKernel, MegaMoeKernelConfig, MegaMoeKernelInput};
-use kernel::{BuildError, LeafMetrics, PerfApiBridge};
+use kernel::{BuildError, CoverageFlags, LeafMetrics, PerfApiBridge};
 
 /// The call under forced-balance routing; `None` when the routed configs
 /// already route that way, so such a run logs exactly what it did.
@@ -60,7 +60,12 @@ impl MegaMoeBalancedReference {
 /// Report a routed call's time above its balanced reference. When the
 /// reference is no faster (a skewed router can touch fewer experts and read
 /// fewer weights), routing cost nothing and the leaf is left as priced.
+/// A reference without data says nothing about routing, and must not spoil the
+/// price of the call it only explains.
 fn with_balanced_reference(routed: &mut LeafMetrics, balanced: LeafMetrics) {
+    if balanced.coverage.contains(CoverageFlags::NO_COVERAGE) {
+        return;
+    }
     let excess_ms = routed.m.time_ms - balanced.m.time_ms;
     if excess_ms > 0.0 {
         routed.routing_imbalance_ms = excess_ms;
@@ -87,6 +92,15 @@ mod tests {
             backend_index: 0,
             routing_imbalance_ms: 0.0,
         }
+    }
+
+    #[test]
+    fn a_reference_without_data_leaves_the_routed_price() {
+        let mut routed = leaf(2.0, 30.0, 40.0);
+        with_balanced_reference(&mut routed, LeafMetrics::MISS);
+        assert_eq!((routed.m.time_ms, routed.m.flops, routed.m.bytes), (2.0, 30.0, 40.0));
+        assert_eq!(routed.routing_imbalance_ms, 0.0);
+        assert!(routed.coverage.is_empty());
     }
 
     /// A slower routed call keeps its own time and energy, reports the excess,

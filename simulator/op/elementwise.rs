@@ -3,7 +3,6 @@
 //!
 //! Each signature is written out separately: how many bytes a row reads and writes differs, and should be visible in the signature.
 
-use crate::compound::deepseek_v41_indexer::byte_rate_placeholder_shape;
 use kernel::bridge::DType;
 use kernel::kernels::{ElementwiseKernelConfig, ElementwiseKernelInput};
 use kernel::kernels::ElementwiseSpec;
@@ -12,6 +11,23 @@ use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::{OpMath, GATHER_STATE_KERNEL, SCATTER_STATE_KERNEL};
 use crate::SingleKernelOp;
+
+/// Largest input:output byte ratio a byte placeholder keeps as written.
+const MAX_PLACEHOLDER_FAN_IN: u32 = 8;
+
+/// The (input, output) bytes per token an `elementwise` byte placeholder is profiled at.
+///
+/// A placeholder stands for a launch by the bytes it streams. The `triton` runner is a fan-in reduce: one lane per output byte loops over
+/// input / output inputs, so a launch with a tiny output (a 4 KiB logit tile feeding a top-k) runs on a handful of CTAs and measures loop
+/// latency, not bandwidth. Above [`MAX_PLACEHOLDER_FAN_IN`] the same total bytes are split evenly between read and write.
+pub(crate) fn byte_rate_placeholder_shape(input: u32, output: u32) -> (u32, u32) {
+    if output > 0 && input > MAX_PLACEHOLDER_FAN_IN * output {
+        let half = (input + output).div_ceil(2);
+        (half, half)
+    } else {
+        (input, output)
+    }
+}
 
 /// Embedding lookup: each token reads one row of table and writes one. Priced as an elementwise byte placeholder
 /// (reads hidden·bytes, writes hidden·bytes).
@@ -508,4 +524,16 @@ pub fn row_stream(name: &str, rows: RowCountSource, reads: &[Tensor], outputs: &
         dtype: *dtype,
     }).collect();
     dsl::record_op(name, Box::new(op_description), reads.to_vec(), new_outputs, vec![])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::byte_rate_placeholder_shape;
+
+    #[test]
+    fn a_high_fan_in_placeholder_streams_the_same_bytes_evenly() {
+        assert_eq!(byte_rate_placeholder_shape(4096, 4), (2050, 2050));
+        assert_eq!(byte_rate_placeholder_shape(8256, 4224), (8256, 4224));
+        assert_eq!(byte_rate_placeholder_shape(4, 10240), (4, 10240));
+    }
 }

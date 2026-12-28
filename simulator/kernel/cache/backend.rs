@@ -56,7 +56,7 @@ struct Reach {
 /// Below the first point they hold the edge (the near field is a
 /// launch-overhead plateau, where a far-field slope would run the time to
 /// zero). The other kinds keep their own form: `Cache1DLinear` already extends
-/// its edge segments, `Cache2DLinear(Product | Weighted)` their physics or
+/// its edge segments (over the points it kept, so it does this itself), `Cache2DLinear(Product | Weighted)` their physics or
 /// fitted slopes, `Cache1DDirect` scales through the origin.
 pub(crate) fn extends_last_segment(kind: CacheKind) -> bool {
     matches!(kind, CacheKind::Cache3DLinear | CacheKind::Cache2DLinear(Extrapolation::Clamp))
@@ -244,12 +244,12 @@ impl BackendCache {
             {
                 format!("{kind:?}: each axis's last measured segment extended above the grid, the edge held below")
             }
-            CacheKind::Cache1DLinear => "Cache1DLinear: the edge segment extended".into(),
+            CacheKind::Cache1DLinear => "Cache1DLinear: the edge segment extended, never below the last point above the grid".into(),
             CacheKind::Cache1DDirect => {
                 "Cache1DDirect: through the origin above, the first bucket held below".into()
             }
             CacheKind::Cache2DLinear(Extrapolation::Product) => {
-                "Cache2DLinear(Product): the bilinear form extended".into()
+                "Cache2DLinear(Product): the bilinear form extended, never below the edge above the grid".into()
             }
             CacheKind::Cache2DLinear(Extrapolation::Weighted) => {
                 "Cache2DLinear(Weighted): the edge plus the fitted top-band slope per axis".into()

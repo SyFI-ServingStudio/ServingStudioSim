@@ -35,10 +35,11 @@
 //!
 //! A long prefill context sizes the prefill placeholders past the elementwise
 //! sweep (65536 tokens: a 2048-token chunk at a 128K-key context already
-//! streams 134K tiles). Past it they hold the edge's bandwidth, see
-//! [`held_at_grid_edge`].
+//! streams 134K tiles). Past it `elementwise` holds the edge's bandwidth.
 
 use std::sync::Arc;
+
+use crate::elementwise::byte_rate_placeholder_shape;
 
 use kernel::bridge::DType;
 use kernel::kernels::{
@@ -48,7 +49,7 @@ use kernel::kernels::{
     ElementwiseKernelInput,
 };
 use kernel::{
-    BuildError, CostNode, CostTreeBuilder, CoverageFlags, Dim, Evaluator, LeafMetrics,
+    BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics,
     PerfApiBridge, Probe, SlotInput,
 };
 
@@ -58,29 +59,6 @@ pub const LOGIT_TILE_BYTES: u32 = 4096;
 /// write is already folded into the tile count; the `elementwise` runner
 /// rejects a zero-byte output, so these tiles write one int32.
 pub const READ_TILE_OUTPUT_BYTES: u32 = 4;
-/// Largest input:output byte ratio a V4.1 placeholder keeps as written.
-pub const MAX_PLACEHOLDER_FAN_IN: u32 = 8;
-
-/// The `(input, output)` bytes per token a V4.1 elementwise placeholder is
-/// profiled at.
-///
-/// A placeholder stands for a launch by the bytes it streams. The `triton`
-/// elementwise runner is a fan-in reduce: one lane per output byte loops over
-/// `input / output` inputs, so a launch with a tiny output (a 4 KiB logit tile
-/// feeding a top-k, the hc-prenorm's 96-byte mix) runs on a handful of CTAs
-/// and measures loop latency, not bandwidth (72 us for 48 hc-prenorm rows,
-/// ~180 us per decode top-k in the first B200 prediction). Above
-/// [`MAX_PLACEHOLDER_FAN_IN`] the same total bytes are split evenly between
-/// read and write, which keeps the byte count and restores full-grid
-/// streaming.
-pub fn byte_rate_placeholder_shape(input: u32, output: u32) -> (u32, u32) {
-    if output > 0 && input > MAX_PLACEHOLDER_FAN_IN * output {
-        let half = (input + output).div_ceil(2);
-        (half, half)
-    } else {
-        (input, output)
-    }
-}
 /// One index-cache key: 128 FP8 bytes plus one fp32 scale.
 const INDEX_KEY_BYTES: u32 = 132;
 /// fp32 logits one prefill logits call may hold: vLLM's
@@ -333,32 +311,9 @@ fn push(kernel: &ElementwiseKernel, input: ElementwiseKernelInput, ev: &mut Eval
     let metrics = if input.num_tokens == 0 {
         LeafMetrics::ZERO
     } else {
-        held_at_grid_edge(input.num_tokens, |num_tokens| {
-            kernel.eval(&ElementwiseKernelInput { num_tokens })
-        })
+        kernel.eval(&input)
     };
     ev.push(metrics, || SlotInput::from(input));
-}
-
-/// The last token count of the `elementwise` sweep (`Axis::token_axis`).
-const ELEMENTWISE_GRID_EDGE: u32 = 65_536;
-
-/// A placeholder of `tokens` tiles or keys. Past the elementwise grid the
-/// kind's cache extends its last segment, and at these few-microsecond sizes
-/// that slope is launch-bound noise: the 132 B/key gather rows rise only
-/// 2.50 -> 2.85 us from 32768 to 65536 keys (a 25 TB/s marginal rate), so a
-/// 526336-key gather came out at 7.7 us, 18 TB/s, past B200's HBM. These
-/// placeholders only stream bytes, so they hold the edge's bandwidth instead
-/// (6.1 TB/s for that gather), as `compressed_sparse_mla_*` do past their
-/// grids: the edge's metrics scaled by `tokens / edge`, flagged extrapolated.
-fn held_at_grid_edge(tokens: u32, eval: impl Fn(u32) -> LeafMetrics) -> LeafMetrics {
-    if tokens <= ELEMENTWISE_GRID_EDGE {
-        return eval(tokens);
-    }
-    let mut metrics = eval(ELEMENTWISE_GRID_EDGE);
-    metrics.scale(tokens as f32 / ELEMENTWISE_GRID_EDGE as f32);
-    metrics.coverage |= CoverageFlags::EXTRAPOLATED;
-    metrics
 }
 
 /// Per-call shapes of the six leaves.
@@ -529,38 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn placeholders_past_the_elementwise_grid_hold_the_edge_bandwidth() {
-        use kernel::sweep::Axis;
-        use kernel::Metrics4;
-        assert_eq!(
-            Axis::token_axis().last().copied(),
-            Some(f64::from(ELEMENTWISE_GRID_EDGE))
-        );
-        // A stand-in cache: 1 us per 1000 tokens plus a 2 us floor.
-        let eval = |tokens: u32| LeafMetrics {
-            m: Metrics4 {
-                time_ms: 0.002 + tokens as f32 * 1e-6,
-                flops: 0.0,
-                bytes: tokens as f32,
-                energy_j: 0.0,
-            },
-            ..LeafMetrics::ZERO
-        };
-        let inside = held_at_grid_edge(4096, eval);
-        assert_eq!(inside.m.bytes, 4096.0);
-        assert!(inside.coverage.is_empty());
-        let past = held_at_grid_edge(4 * ELEMENTWISE_GRID_EDGE, eval);
-        assert_eq!(past.m.bytes, 4.0 * 65_536.0);
-        assert!((past.m.time_ms - 4.0 * eval(ELEMENTWISE_GRID_EDGE).m.time_ms).abs() < 1e-6);
-        assert!(past.coverage.contains(CoverageFlags::EXTRAPOLATED));
-    }
-
-    #[test]
     fn high_fan_in_placeholders_stream_the_same_bytes_evenly() {
-        assert_eq!(byte_rate_placeholder_shape(4096, 4), (2050, 2050));
-        assert_eq!(byte_rate_placeholder_shape(40960, 96), (20528, 20528));
-        assert_eq!(byte_rate_placeholder_shape(8256, 4224), (8256, 4224));
-        assert_eq!(byte_rate_placeholder_shape(4, 10240), (4, 10240));
         let r = DeepseekV41IndexerOp::resolve(&cfg(2, DeepseekV41CandidateRole::None));
         assert_eq!(r.decode_topk.input_bytes_per_token.get(), 2050);
         assert_eq!(r.decode_topk.output_bytes_per_token.get(), 2050);

@@ -881,6 +881,8 @@ impl BuiltPersistentTopkDecodeOp {
         let wave_requests = (TOPK_WAVE_ROWS / verify_width).max(1);
         let fixed = self.kernel.eval(&input(wave_requests, self.index_topk / self.tokens_per_pool));
         let fixed_ms = f64::from(fixed.m.time_ms);
+        // Every price the schedule reads counts: a row without data must not hide behind the mean's coverage below.
+        let mut coverage = fixed.coverage;
         let mut cache = self.row_time_ms.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let row_ms = |pools: u32| {
             let index = pools as usize;
@@ -889,6 +891,7 @@ impl BuiltPersistentTopkDecodeOp {
             }
             let one_wave = self.kernel.eval(&input(wave_requests, pools));
             let row_ms = (f64::from(one_wave.m.time_ms) - fixed_ms).max(0.0);
+            coverage |= one_wave.coverage;
             if one_wave.coverage == CoverageFlags::EMPTY && fixed.coverage == CoverageFlags::EMPTY {
                 if cache.len() <= index {
                     cache.resize(index + 1, f64::NAN);
@@ -906,6 +909,7 @@ impl BuiltPersistentTopkDecodeOp {
         if scale.is_finite() {
             metrics.m.energy_j *= scale;
         }
+        metrics.coverage |= coverage;
         metrics
     }
 }

@@ -489,7 +489,9 @@ impl BuiltOp for BuiltInKernelExchangeOp {
         let mut metrics = LeafMetrics::ZERO;
         if active {
             metrics = self.kernel.eval(&gather(rows_per_rank));
-            let (full_ms, launch_ms) = (metrics.m.time_ms, self.kernel.eval(&gather(1)).m.time_ms);
+            let one_row = self.kernel.eval(&gather(1));
+            metrics.coverage |= one_row.coverage;
+            let (full_ms, launch_ms) = (metrics.m.time_ms, one_row.m.time_ms);
             let time_ms = (full_ms - launch_ms).max(0.0) + self.sync_ms;
             if full_ms > 0.0 {
                 metrics.m.energy_j = metrics.m.energy_j * time_ms / full_ms;

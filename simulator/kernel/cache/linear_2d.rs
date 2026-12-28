@@ -334,20 +334,25 @@ impl Cache2DLinear {
     }
 
     /// Bilinear inside the grid; outside, whatever this cache's
-    /// [`Extrapolation`] says. `Product` runs the historical path — the bilinear
-    /// weights themselves carry `t` past `[0,1]`. The other two evaluate at the
+    /// [`Extrapolation`] says. `Product` extends the bilinear form — its weights
+    /// carry `t` past `[0,1]` — within [`Metrics4::beyond_edge`]. The other two evaluate at the
     /// clamped coordinates (a point that is always inside the grid, so the four
     /// corners are real measurements) and then add the policy's increment, which
     /// is zero on the boundary and therefore continuous with the table. `None`
     /// when the bracketing cell kept no finite corner.
     fn lookup(&self, x0: f32, x1: f32) -> Option<(Metrics4, bool)> {
-        if let Extrapolation::Product = self.extrapolation {
-            return self.interpolate_cell(x0, x1);
-        }
         let lo0 = self.xs0[0];
         let hi0 = self.xs0[self.xs0.len() - 1];
         let lo1 = self.xs1[0];
         let hi1 = self.xs1[self.xs1.len() - 1];
+        if let Extrapolation::Product = self.extrapolation {
+            let (extended, partial) = self.interpolate_cell(x0, x1)?;
+            if (lo0..=hi0).contains(&x0) && (lo1..=hi1).contains(&x1) {
+                return Some((extended, partial));
+            }
+            let (edge, _) = self.interpolate_cell(x0.clamp(lo0, hi0), x1.clamp(lo1, hi1))?;
+            return Some((extended.beyond_edge(edge, x0 >= lo0 && x1 >= lo1), true));
+        }
         let clamped0 = x0.clamp(lo0, hi0);
         let clamped1 = x1.clamp(lo1, hi1);
         let outside = clamped0 != x0 || clamped1 != x1;
@@ -495,6 +500,17 @@ mod tests {
         let mut m = sample(0.0);
         m.time_ms = f64::NAN;
         m
+    }
+
+    /// Both axes rise, yet the cross term is negative: the bare product form gives 1 + 4 + 4 - 0.75 * 16 = -3 at (5, 5).
+    #[test]
+    fn product_never_prices_a_larger_shape_below_the_edge() {
+        let grid = SweepGrid::new(vec![vec![1.0, 2.0], vec![1.0, 2.0]]);
+        let samples = [1.0, 2.0, 2.0, 2.25].map(sample);
+        let (cache, _) = Cache2DLinear::from_samples_with(&grid, &samples, Extrapolation::Product);
+        let leaf = cache.eval(&[5.0, 5.0]);
+        assert_eq!(leaf.m.time_ms, 2.25);
+        assert!(leaf.coverage.contains(CoverageFlags::EXTRAPOLATED));
     }
 
     /// The exact pre-refactor `interpolate_cell` algorithm, operating on the

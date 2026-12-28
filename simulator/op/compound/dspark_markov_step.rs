@@ -34,7 +34,7 @@ use kernel::kernels::{
 };
 use kernel::{BuildError, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge};
 use kernel::{LeafMetrics, Probe, SlotInput};
-use crate::compound::deepseek_v41_indexer::byte_rate_placeholder_shape;
+use crate::elementwise::byte_rate_placeholder_shape;
 use crate::compound::Op;
 
 /// Token ids are int64 in the speculator's buffers.

@@ -9,7 +9,7 @@
 //! A decode request always runs rows_per_request rows (full-width even when verify is shortened); the model passes this kernel parameter.
 
 use crate::compound::deepseek_v41_deepinfer_indexer::{chunk_plan, chunk_rows};
-use crate::compound::deepseek_v41_indexer::byte_rate_placeholder_shape;
+use crate::elementwise::byte_rate_placeholder_shape;
 use kernel::bridge::DType;
 use kernel::kernels::{
     CompressStatePrefillKernelConfig, CompressStatePrefillKernelInput, CompressStatePrefillSpec, DeepSelectTopkKernelConfig, DeepSelectTopkKernelInput, DeepSelectTopkSpec, ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
@@ -200,6 +200,7 @@ pub fn index_key_compress_prefill(name: &str, index_key: Tensor, state_tokens: u
             state_size: state_tokens,
             max_tokens_per_rank: max_rows,
         },
+        pool_tokens: indexer.pool_tokens,
     };
     dsl::record_op(name, Box::new(description), vec![index_key], vec![], vec![]);
 }
@@ -207,6 +208,8 @@ pub fn index_key_compress_prefill(name: &str, index_key: Tensor, state_tokens: u
 #[derive(Clone, Debug)]
 struct IndexKeyCompressPrefill {
     config: CompressStatePrefillKernelConfig,
+    /// The engine's window; `config` has the one it is priced at.
+    pool_tokens: u32,
 }
 
 impl SingleKernelOp for IndexKeyCompressPrefill {
@@ -218,6 +221,9 @@ impl SingleKernelOp for IndexKeyCompressPrefill {
     fn input(&self, batch: &IterationBatch) -> CompressStatePrefillKernelInput {
         let num_tokens = batch.prefill_token_count();
         CompressStatePrefillKernelInput { num_tokens }
+    }
+    fn approximation(&self) -> Option<dsl::Approximation> {
+        (self.pool_tokens != self.config.compress_ratio).then_some(dsl::Approximation::PriceOnly("a wide pooling window, priced at 2:1, the widest measured"))
     }
     fn launches(&self, batch: &IterationBatch) -> bool {
         batch.prefill_token_count() > 0
@@ -284,10 +290,10 @@ impl BuiltOp for BuiltIndexKeyCompressDecodeOp {
     }
 }
 
-/// Norm, RoPE and quantize completed pooling windows into the index cache, priced by the only format L1 measured: MXFP4, 64 keys per page.
+/// Norm, RoPE and quantize completed pooling windows into the index cache. Priced as MXFP4 at 64 keys per page, the one cache format
+/// L1 measured; any other format is marked as an approximation.
 /// Rows rejected by verify are rolled back with their state, so windows completed by all rows count. Writes zero when no window completes.
 pub fn index_key_store(name: &str, index_key: Tensor, rows_per_request: u32, max_rows: u32, indexer: &BlockIndexer) {
-    const PROFILED_PAGE_KEYS: u32 = 64;
     let description = IndexKeyStore {
         config: FusedNormRopeCastKernelConfig {
             backends: Vec::new(),
@@ -307,6 +313,8 @@ pub fn index_key_store(name: &str, index_key: Tensor, rows_per_request: u32, max
     };
     dsl::record_op(name, Box::new(description), vec![index_key], vec![], vec![]);
 }
+
+const PROFILED_PAGE_KEYS: u32 = 64;
 
 #[derive(Clone, Debug)]
 struct IndexKeyStore {
@@ -331,6 +339,11 @@ impl SingleKernelOp for IndexKeyStore {
     }
     fn launches(&self, batch: &IterationBatch) -> bool {
         self.input(batch).num_tokens > 0
+    }
+    fn approximation(&self) -> Option<dsl::Approximation> {
+        let page_keys = self.indexer.page_tokens / self.indexer.pool_tokens;
+        (self.indexer.key_dtype != DType::Mxfp4E2m1 || page_keys != PROFILED_PAGE_KEYS)
+            .then_some(dsl::Approximation::PriceOnly("the index cache's own format is not measured, priced as MXFP4 at 64 keys per page"))
     }
 }
 
