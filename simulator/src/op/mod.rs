@@ -78,7 +78,7 @@ mod varlen_attention;
 pub use all_reduce_norm::{all_reduce_residual_rms_norm, all_reduce_then_norm, fused_all_reduce_norm_max_rows, AllReduceNormNames};
 pub use attention::{attention, AttentionHeads, PagedKvCache};
 pub use communication::{
-    all_gather, all_gather_as_all_reduce, all_gather_parameters, all_reduce, all_reduce_counted_as, all_reduce_fixed_shape, all_reduce_gradients, all_reduce_scalars, copy_to_tensor_parallel_region,
+    all_gather, all_gather_as_all_reduce, all_gather_parameters, all_reduce, all_reduce_fixed_shape, all_reduce_gradients, all_reduce_scalars, copy_to_tensor_parallel_region,
     fusion_or_nccl_all_reduce, fusion_or_nccl_all_reduce_up_to, fusion_or_nccl_all_reduce_with_fused_limit, reduce_scatter, reduce_scatter_gradients, reshard_parameters, CommunicationGroup,
 };
 pub use communication_across_nodes::{

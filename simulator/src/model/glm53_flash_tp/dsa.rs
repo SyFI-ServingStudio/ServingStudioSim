@@ -281,7 +281,7 @@ impl DsaAttentionBlock {
             dense: (path.short_prefill_attention == ShortPrefillAttention::AttendAll).then(|| {
                 let width = heads.clone() * (qk_nope_head_dim.clone() + v_head_dim.clone());
                 let dense_heads = DenseAttentionHeads { heads: heads.clone(), key_dim: qk_nope_head_dim.clone(), value_dim: v_head_dim.clone(), max_key_tokens: model.index_topk };
-                (dequantized("kv_b_proj", vec![width, kv_lora_rank.clone()]), dense_heads)
+                (weight("kv_b_proj", vec![width, kv_lora_rank.clone()]), dense_heads)
             }),
             v_up: weight("v_up", vec![heads.clone(), v_head_dim.clone(), kv_lora_rank.clone()]),
             hidden_width: hidden.clone(),

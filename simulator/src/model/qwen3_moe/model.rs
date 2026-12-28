@@ -1,6 +1,6 @@
 //! One Qwen3 MoE layer and the two ends of the model, in stages that can be called alone: the whole-iteration program and the layerwise
-//! programs of AFD are both built from them. Modeling decisions: embedding and local_reduce are `elementwise` byte placeholders in the
-//! compute dtype (1 byte per element for an fp8 model); RoPE, residual additions and the top-k selection are not priced; routing gives
+//! programs of AFD are both built from them. Modeling decisions: embedding and local_reduce are `elementwise` byte placeholders that
+//! read and write one hidden row per token; RoPE, residual additions and the top-k selection are not priced; routing gives
 //! only each expert's average share; lm_head runs only on each request's last token.
 
 use std::sync::Arc;
@@ -20,8 +20,6 @@ pub struct Deployment {
     /// Attention TP inside one DP group.
     pub attention_parallel: CommunicationGroup,
     pub attention_dp_groups: u32,
-    /// The dtype that sizes the attention output's all-reduce message.
-    pub all_reduce_dtype: DType,
     /// EP dispatch / combine.
     pub exchange: Arc<PointToPointExchange>,
     pub experts: ExpertPlacement,
@@ -41,6 +39,13 @@ pub struct Qwen3MoeLayer {
     post_attention_norm: Tensor,
     router: Linear,
     experts: Vec<Experts>,
+}
+
+/// The residual stream, and its normalized copy that the next sublayer reads.
+#[derive(Clone, Copy)]
+pub struct NormedHidden {
+    pub residual: Tensor,
+    pub normed: Tensor,
 }
 
 pub fn attention_shape(model: &MoeModelCfg, tensor_parallel_size: u32) -> GqaShape {
@@ -72,9 +77,9 @@ impl<'a> Qwen3Moe<'a> {
         }
     }
 
-    /// Weight of the norm that follows layer layer_index: the next layer's input_norm, or final_norm after the last layer.
-    pub fn norm_after_layer(&self, layer_index: usize) -> Tensor {
-        self.layers.get(layer_index + 1).map_or(self.final_norm, |layer| layer.attention.input_norm)
+    /// Weight of layer layer_index's input_norm, or of final_norm after the last layer.
+    pub fn norm_before_layer(&self, layer_index: usize) -> Tensor {
+        self.layers.get(layer_index).map_or(self.final_norm, |layer| layer.attention.input_norm)
     }
 
     /// Every DP group runs the region on its own tokens; the wall time is the slowest group's.
@@ -82,9 +87,9 @@ impl<'a> Qwen3Moe<'a> {
         dsl::per_rank_with_local_batch(self.deployment.attention_dp_groups, region)
     }
 
-    /// Placeholder kernel that reads and writes one hidden row per token, in bytes of the compute dtype.
+    /// Placeholder kernel that reads and writes one hidden row per token. Activations are bf16 also with fp8 weights.
     fn hidden_row_placeholder(&self, name: &str, reads: &[Tensor]) -> Tensor {
-        let row_bytes = self.model.hidden.clone() * Dim::param("bytes", self.model.compute_dtype().size_bytes());
+        let row_bytes = self.model.hidden.clone() * Dim::param("bytes", self.model.dtype.size_bytes());
         op::elementwise_with_bytes(name, reads, RowCountSource::Tokens, row_bytes.clone(), row_bytes, self.model.hidden.clone(), self.model.dtype)
     }
 
@@ -102,12 +107,18 @@ impl<'a> Qwen3Moe<'a> {
         output
     }
 
+    /// The input of vLLM's first layer; the later layers' norm is part of the all-reduce before them.
+    pub fn first_input_norm(&self, embedded: Tensor) -> NormedHidden {
+        NormedHidden { residual: embedded, normed: op::rms_norm("first_input_norm", embedded, self.norm_before_layer(0), None) }
+    }
+
     /// vLLM's attention sublayer: all-reduce, residual and the norm before the FFN are one fused kernel, split above its row limit.
-    pub fn attention_with_fused_norm(&self, layer: &Qwen3MoeLayer, hidden: Tensor) -> Tensor {
-        let partial = layer.attention.forward("attn_block", hidden);
+    pub fn attention_with_fused_norm(&self, layer: &Qwen3MoeLayer, hidden: NormedHidden) -> NormedHidden {
+        let partial = layer.attention.forward_normed("attn_block", hidden.normed);
         let names = AllReduceNormNames { all_reduce: "attn_block.tp_allreduce", fused: Some("attn_block.tp_allreduce_residual_norm") };
-        op::all_reduce_then_norm(&names, partial, hidden, layer.post_attention_norm, self.deployment.attention_parallel, None,
-            |summed| op::rms_norm("attn_block.tp_allreduce_fallback_norm", summed, layer.post_attention_norm, None)).1
+        let (residual, normed) = op::all_reduce_then_norm(&names, partial, hidden.residual, layer.post_attention_norm, self.deployment.attention_parallel, None,
+            |summed| op::rms_norm("attn_block.tp_allreduce_fallback_norm", summed, layer.post_attention_norm, None));
+        NormedHidden { residual, normed }
     }
 
     /// AFD: what the FFN side runs before attention, the norm and the QKV projection.
@@ -122,7 +133,7 @@ impl<'a> Qwen3Moe<'a> {
     }
 
     fn sum_attention_output(&self, name: &str, partial: Tensor) -> Tensor {
-        op::all_reduce_counted_as(name, partial, self.deployment.all_reduce_dtype, self.deployment.attention_parallel)
+        op::all_reduce(name, partial, self.deployment.attention_parallel)
     }
 
     /// The norm before the FFN and the router GEMM, for one DP group. Returns the normed activation.
@@ -154,10 +165,9 @@ impl<'a> Qwen3Moe<'a> {
         op::moe_p2p_combine("moe_combine", &reduced, &self.deployment.exchange, self.deployment.attention_dp_groups)
     }
 
-    /// Combine for vLLM without DP: every EP rank sums its weighted outputs into a partial sum, then the EP group all-reduces them. Within
-    /// the fused kernel's row limit, the all-reduce, residual and next layer's norm are one launch. The next layer still launches its own
-    /// input_norm after that; above the limit no extra norm is priced here.
-    pub fn finalize_and_all_reduce(&self, layer: &Qwen3MoeLayer, expert_outputs: &[Tensor], residual: Tensor, next_input_norm: Tensor) -> Tensor {
+    /// Combine for vLLM without DP: every EP rank sums its weighted outputs into a partial sum, then the EP group all-reduces them.
+    /// All-reduce, residual and the next norm are one fused kernel, split above its row limit.
+    pub fn finalize_and_all_reduce(&self, layer: &Qwen3MoeLayer, expert_outputs: &[Tensor], residual: Tensor, next_norm: Tensor) -> NormedHidden {
         let partials = dsl::on_batch(EXPERT_RANKS, || {
             dsl::per_rank_with_local_batch(self.deployment.experts.rank_count(), |rank| {
                 layer.experts[rank as usize].finalize("moe_finalize", expert_outputs[rank as usize])
@@ -165,11 +175,16 @@ impl<'a> Qwen3Moe<'a> {
         });
         let group = CommunicationGroup { rank_count: self.deployment.experts.rank_count(), fabric: self.deployment.exchange.config.intra_fabric };
         let names = AllReduceNormNames { all_reduce: "moe_combine_allreduce", fused: Some("moe_combine_allreduce_residual_norm") };
-        op::all_reduce_then_norm(&names, dsl::own_rank("moe_ranks", partials), residual, next_input_norm, group, None, |summed| summed).0
+        let (residual, normed) = op::all_reduce_then_norm(&names, dsl::own_rank("moe_ranks", partials), residual, next_norm, group, None,
+            |summed| op::rms_norm("moe_combine_fallback_norm", summed, next_norm, None));
+        NormedHidden { residual, normed }
     }
 
     pub fn final_norm_and_lm_head(&self, hidden: Tensor, logit_rows: RowCountSource) -> Tensor {
-        let normed = op::rms_norm("final_norm", hidden, self.final_norm, None);
+        self.lm_head(op::rms_norm("final_norm", hidden, self.final_norm, None), logit_rows)
+    }
+
+    pub fn lm_head(&self, normed: Tensor, logit_rows: RowCountSource) -> Tensor {
         self.lm_head.forward("lm_head", dsl::view_with_rows(normed, logit_rows, "logit_rows"))
     }
 }

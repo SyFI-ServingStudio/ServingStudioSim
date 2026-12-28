@@ -332,8 +332,9 @@ fn afd_transfers_match_hand_counted_bytes() {
     assert_eq!(ffn.ffn_to_attn_bytes_per_token(), 18_432);
 
     let fp8 = model(true);
-    assert_eq!(attention(&fp8), (8_192, 96_256));
+    // With fp8 weights the activations are still bf16; the KV cache is fp8.
+    assert_eq!(attention(&fp8), (16_384, 96_256));
     let parallel = Qwen3Fp8FfnMoeParallel { attn_tp_size, ep_size, nvl_num_gpu, gpu_name };
     let ffn = layerwise::build_ffn_fp8("qwen".into(), &fp8, &parallel, &uniform(&fp8), &bridge).unwrap();
-    assert_eq!(ffn.ffn_to_attn_bytes_per_token(), 9_216);
+    assert_eq!(ffn.ffn_to_attn_bytes_per_token(), 18_432);
 }

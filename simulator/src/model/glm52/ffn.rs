@@ -18,6 +18,7 @@ pub const SHARED_EXPERTS_STREAM: AsyncStream = AsyncStream::new("shared_experts"
 pub const NVFP4_GROUP: u32 = 16;
 
 /// SwiGLU MLP: gate‖up → SiLU·mul → down. With fp8 weights the activation is quantized before each gemm.
+#[derive(Clone)]
 pub struct SwigluMlp {
     name: String,
     gate_up: Tensor,
@@ -80,6 +81,7 @@ pub enum ExpertSplit {
     ByWidth { rank_count: u32 },
 }
 
+#[derive(Clone)]
 pub struct MoeWeights {
     pub router: Tensor,
     pub shared_experts: SwigluMlp,

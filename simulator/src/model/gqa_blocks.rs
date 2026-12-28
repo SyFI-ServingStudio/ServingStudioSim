@@ -96,7 +96,10 @@ impl GqaAttentionBlock {
     }
 
     pub fn normalize_and_project(&self, prefix: &str, hidden: Tensor) -> QueryKeyValue {
-        let normed = op::rms_norm(&format!("{prefix}.input_norm"), hidden, self.input_norm, None);
+        self.project(prefix, op::rms_norm(&format!("{prefix}.input_norm"), hidden, self.input_norm, None))
+    }
+
+    fn project(&self, prefix: &str, normed: Tensor) -> QueryKeyValue {
         let qkv = self.qkv_proj.forward(&format!("{prefix}.qkv_proj"), normed);
         dsl::define_parts(qkv, &[("query", self.shape.query_width()), ("key", self.shape.kv_width()), ("value", self.shape.kv_width())]);
         QueryKeyValue { query: dsl::part(qkv, "query"), key: dsl::part(qkv, "key"), value: dsl::part(qkv, "value") }
@@ -113,7 +116,12 @@ impl GqaAttentionBlock {
 
     /// The whole sublayer: norm, QKV, attention, o_proj. Returns the partial sum.
     pub fn forward(&self, prefix: &str, hidden: Tensor) -> Tensor {
-        let qkv = self.normalize_and_project(prefix, hidden);
+        self.forward_normed(prefix, op::rms_norm(&format!("{prefix}.input_norm"), hidden, self.input_norm, None))
+    }
+
+    /// [`forward`](Self::forward) for an input that is already normalized (as part of the previous sublayer's all-reduce).
+    pub fn forward_normed(&self, prefix: &str, normed: Tensor) -> Tensor {
+        let qkv = self.project(prefix, normed);
         let attention = self.attend(&format!("{prefix}.attn"), qkv);
         self.project_output(prefix, attention)
     }

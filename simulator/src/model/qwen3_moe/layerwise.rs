@@ -53,7 +53,7 @@ pub fn build_attention(model_name: String, model: &MoeModelCfg, parallel: &Qwen3
         num_layers: model.num_layers,
         attn_tp_size: parallel.attn_tp_size,
         kv_cache_layout: gqa_kv_cache_layout(model.num_layers, model.num_kv_heads.get(), model.head_dim.get(), model.kv_dtype, parallel.attn_tp_size),
-        attn_to_ffn_bytes_per_token: u64::from(model.num_qo_heads.get() * model.head_dim.get() * model.compute_dtype().size_bytes()),
+        attn_to_ffn_bytes_per_token: u64::from(model.num_qo_heads.get() * model.head_dim.get() * model.dtype.size_bytes()),
     })
 }
 
@@ -189,17 +189,17 @@ fn build_ffn(model_name: String, model: &MoeModelCfg, (attn_tp_size, ep_size, nv
     assert!(ep_size % attn_tp_size == 0, "ep {ep_size} should be a multiple of attention tp {attn_tp_size}");
     assert_eq!(routing.num_experts(), model.num_experts.get(), "the routing distribution and the model have different expert counts");
     let expert_count = model.num_experts.get();
-    // The exchange follows the routing, but the experts' load is always priced with a uniform distribution.
-    let uniform_ppm = vec![RoutingDistribution::TOTAL_PPM / expert_count; expert_count as usize];
+    // Equal shares differ by 1 ppm when rounded to the total; with a single value, all ranks have the same expert kernels.
+    let is_uniform = routing.ppm().iter().max().unwrap() - routing.ppm().iter().min().unwrap() <= 1;
+    let expert_ppm = if is_uniform { vec![RoutingDistribution::TOTAL_PPM / expert_count; expert_count as usize] } else { routing.ppm().to_vec() };
     let dp_groups = ep_size / attn_tp_size;
     let deployment = Deployment {
         attention_parallel: CommunicationGroup { rank_count: u32::from(attn_tp_size), fabric: Fabric::Nvlink },
         attention_dp_groups: u32::from(dp_groups),
-        all_reduce_dtype: model.compute_dtype(),
         exchange: PointToPointExchange::new(MoeNetConfig {
             backends: Vec::new(),
             gpu_name: String::new(),
-            dtype: model.compute_dtype(),
+            dtype: model.dtype,
             intra_fabric: Fabric::Nvlink,
             inter_fabric: Fabric::Infiniband,
             ep_size: u32::from(ep_size),
@@ -209,7 +209,7 @@ fn build_ffn(model_name: String, model: &MoeModelCfg, (attn_tp_size, ep_size, nv
             routing: routing.clone(),
             placement: Placement::ReplicatedHeadParallel { hp_size: u32::from(attn_tp_size) },
         }),
-        experts: ExpertPlacement::new(&uniform_ppm, ep_size, model.top_k, ExpertKernels::GroupedGemm),
+        experts: ExpertPlacement::new(&expert_ppm, ep_size, model.top_k, ExpertKernels::GroupedGemm),
     };
     let recording = dsl::record(gpu_name, || {
         dsl::provide_row_counts(&[super::experts::ROUTED_ROWS]);
@@ -234,7 +234,7 @@ fn build_ffn(model_name: String, model: &MoeModelCfg, (attn_tp_size, ep_size, nv
         num_layers: model.num_layers,
         ep_size,
         dp_groups,
-        ffn_to_attn_bytes_per_token: u64::from(qkv_heads * model.head_dim.get() * model.compute_dtype().size_bytes()),
+        ffn_to_attn_bytes_per_token: u64::from(qkv_heads * model.head_dim.get() * model.dtype.size_bytes()),
     })
 }
 

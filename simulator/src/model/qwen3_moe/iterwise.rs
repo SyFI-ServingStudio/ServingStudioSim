@@ -15,7 +15,7 @@ use crate::timing::routing::RoutingDistribution;
 use crate::timing::{BackendDefaults, BuildError, PerfApiBridge};
 use crate::unison::batch::RowCountSource;
 use crate::unison::compile::{CompiledProgram, LayerFolding};
-use crate::unison::dsl::{self, program, Approximation, Extent};
+use crate::unison::dsl::{self, program, Approximation, Extent, Tensor};
 use crate::model::iterwise::{gqa_kv_cache_layout, one_batch_per_group, UnisonIterwiseModel};
 use crate::model::grouped_experts::ExpertKernels;
 use crate::model::qwen3_moe::experts::ExpertPlacement;
@@ -95,32 +95,44 @@ struct Forward<'a> {
 impl Forward<'_> {
     #[program("forward")]
     fn forward(&self) {
+        let embedded = self.network.embed();
+        let logits = match self.engine {
+            Engine::PointToPoint => self.point_to_point(embedded),
+            Engine::Vllm => self.vllm(embedded),
+        };
+        dsl::output_port("logits", vec![logits]);
+    }
+
+    fn point_to_point(&self, embedded: Tensor) -> Tensor {
         let network = &self.network;
-        let embedded = network.embed();
         // Each DP group's own rows, after the rows of the groups before it.
         let mut hidden = network.each_dp_group(|_| dsl::view_with_rows(embedded, RowCountSource::Tokens, "embedding.group_rows"));
         for (index, layer) in network.layers.iter().enumerate() {
-            hidden = dsl::in_layer(index, || match self.engine {
-                Engine::PointToPoint => {
-                    let attended = network.each_dp_group(|group| network.attention(layer, hidden[group as usize]));
-                    let routed = network.each_dp_group(|group| network.normalize_and_route("moe_router", layer, attended[group as usize]));
-                    let expert_outputs = network.run_experts(layer, &routed);
-                    network.combine_point_to_point(&expert_outputs)
-                }
-                Engine::Vllm => {
-                    let normed = network.each_dp_group(|group| network.attention_with_fused_norm(layer, hidden[group as usize]));
-                    let routed = network.each_dp_group(|group| network.route("moe_router", layer, normed[group as usize]));
-                    let expert_outputs = network.run_experts(layer, &routed);
-                    // There is only one DP group.
-                    vec![network.finalize_and_all_reduce(layer, &expert_outputs, hidden[0], network.norm_after_layer(index))]
-                }
+            hidden = dsl::in_layer(index, || {
+                let attended = network.each_dp_group(|group| network.attention(layer, hidden[group as usize]));
+                let routed = network.each_dp_group(|group| network.normalize_and_route("moe_router", layer, attended[group as usize]));
+                let expert_outputs = network.run_experts(layer, &routed);
+                network.combine_point_to_point(&expert_outputs)
             });
         }
         let every_group = vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(hidden[0].last_dim())];
         let hidden = op::approximate_view("dp_group", hidden[0], every_group, hidden[0].dtype(),
             Approximation::PriceOnly("every DP group runs its own final norm and lm_head; they are priced once on the rows of all groups"));
-        let logits = network.final_norm_and_lm_head(hidden, RowCountSource::Requests);
-        dsl::output_port("logits", vec![logits]);
+        network.final_norm_and_lm_head(hidden, RowCountSource::Requests)
+    }
+
+    /// There is one DP group, on all rows. Each all-reduce also normalizes for what comes next, so only the first layer has a norm of its own.
+    fn vllm(&self, embedded: Tensor) -> Tensor {
+        let network = &self.network;
+        let mut hidden = network.first_input_norm(embedded);
+        for (index, layer) in network.layers.iter().enumerate() {
+            hidden = dsl::in_layer(index, || {
+                let attended = network.attention_with_fused_norm(layer, hidden);
+                let expert_outputs = network.run_experts(layer, &[network.route("moe_router", layer, attended.normed)]);
+                network.finalize_and_all_reduce(layer, &expert_outputs, attended.residual, network.norm_before_layer(index + 1))
+            });
+        }
+        network.lm_head(hidden.normed, RowCountSource::Requests)
     }
 }
 
@@ -136,11 +148,10 @@ fn build(model_name: String, model: &MoeModelCfg, parallel: &Parallel, routing: 
     let deployment = Deployment {
         attention_parallel: CommunicationGroup { rank_count: u32::from(parallel.attn_tp_size), fabric: Fabric::Nvlink },
         attention_dp_groups: u32::from(attention_dp_groups),
-        all_reduce_dtype: model.dtype,
         exchange: PointToPointExchange::new(MoeNetConfig {
             backends: Vec::new(),
             gpu_name: String::new(),
-            dtype: DType::Bf16,
+            dtype: model.dtype,
             intra_fabric: Fabric::Nvlink,
             inter_fabric: Fabric::Infiniband,
             ep_size: u32::from(parallel.ep_size),

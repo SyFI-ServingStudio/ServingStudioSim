@@ -189,13 +189,27 @@ struct MtpPass {
 }
 
 impl MtpPass {
-    fn new(layer: usize, model: &Glm52ModelCfg, rank_count: u32, demand: &ExpertDemand, computes_index: bool, path: &AttentionPath, target: &Target) -> Self {
+    /// The first pass, with the MTP layer's weights.
+    fn new(layer: usize, model: &Glm52ModelCfg, rank_count: u32, demand: &ExpertDemand, path: &AttentionPath, target: &Target) -> Self {
         MtpPass {
             ends: MtpEnds::new(layer, model, target.embedding, target.lm_head),
             layer: DecoderLayer {
-                attention: SparseMlaBlock::new(layer, model, computes_index, path),
+                attention: SparseMlaBlock::new(layer, model, true, path),
                 post_attention_norm: DecoderLayer::norm_weight(layer, model),
                 feed_forward: FeedForward::Moe(MoeWeights::new(layer, model, routing(model, demand), ExpertSplit::ByExpert { rank_count }, rank_count, DType::Bf16, DType::Bf16)),
+            },
+        }
+    }
+
+    /// A recurrent pass of the same layer: the checkpoint has one MTP layer, and the engine runs it for every draft token.
+    fn recurrent(&self, model: &Glm52ModelCfg, demand: &ExpertDemand, computes_index: bool) -> Self {
+        let FeedForward::Moe(moe) = &self.layer.feed_forward else { unreachable!("the MTP layer is sparse") };
+        MtpPass {
+            ends: self.ends.clone(),
+            layer: DecoderLayer {
+                attention: self.layer.attention.one_row_pass(computes_index),
+                post_attention_norm: self.layer.post_attention_norm,
+                feed_forward: FeedForward::Moe(MoeWeights { routing: routing(model, demand), ..moe.clone() }),
             },
         }
     }
@@ -212,8 +226,10 @@ impl MtpPass {
 struct MtpDraft {
     /// Runs first, on all rows of the iteration.
     first: MtpPass,
-    /// Then one row per request. They differ only by a few tokens of context, so all are priced at the mean and compile into one fold.
-    recurrent: Vec<MtpPass>,
+    /// Then one row per request, for each further draft token. They differ only by a few tokens of context, so all are priced at the mean
+    /// and compile into one fold.
+    recurrent: MtpPass,
+    draft_tokens: u32,
 }
 
 /// The target model: 78 layers and the output head.
@@ -321,8 +337,8 @@ impl Glm52 {
             let hidden = last_rows(hidden, "mtp.last_hidden");
             let first = selected.expect("the first MTP pass computes its own top-k");
             let mut selected = Some(SelectedTokens { indices: dsl::on_batch(ATTENTION, || last_rows(first.indices, "mtp.last_selected_tokens")), ..first });
-            draft.recurrent.iter().enumerate().fold(hidden, |hidden, (step, pass)| {
-                dsl::in_layer(first_layer + 1 + step, || pass.forward(&tensor_parallel, hidden, &mut selected))
+            (1..draft.draft_tokens as usize).fold(hidden, |hidden, step| {
+                dsl::in_layer(first_layer + step, || draft.recurrent.forward(&tensor_parallel, hidden, &mut selected))
             })
         });
     }
@@ -446,15 +462,13 @@ fn build_program(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4D
     let recording = dsl::record(&parallel.gpu_name, || {
         dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
         let target = Target::new(model, rank_count, demand, &path);
-        let first_layer = model.num_layers as usize;
         let draft = match proposer {
             Proposer::None => Draft::None,
-            Proposer::Mtp(mtp) => Draft::Mtp(MtpDraft {
-            first: MtpPass::new(first_layer, model, rank_count, &mtp.first_demand, true, &path, &target),
-            recurrent: (1..mtp.draft_tokens).map(|step| {
-                MtpPass::new(first_layer + step as usize, model, rank_count, &mtp.recurrent_demand, mtp.mode == Glm52MtpMode::FullIndex, &attention_path(parallel, 1), &target)
-            }).collect(),
-            }),
+            Proposer::Mtp(mtp) => {
+                let first = MtpPass::new(model.num_layers as usize, model, rank_count, &mtp.first_demand, &path, &target);
+                let recurrent = first.recurrent(model, &mtp.recurrent_demand, mtp.mode == Glm52MtpMode::FullIndex);
+                Draft::Mtp(MtpDraft { first, recurrent, draft_tokens })
+            }
             Proposer::Dflash2(dflash2) => {
                 let draft = Dflash2Draft::new(&GLM53_DFLASH2, target.tensor_parallel.group, dflash2.draft_tokens, dflash2.sliding_window, &dflash2.chain);
                 // vLLM allocates the draft's layers as full attention from the same pool; the window only limits what a query reads.

@@ -760,7 +760,7 @@ afd_smoke.yaml	qwen3_attn_tp: model_config=qwen3_235b	deployments/qwen3_attn_tp	
 predict_afd_attn.json	qwen3_attn_tp: model_config=qwen3_235b	deployments/qwen3_attn_tp	priced	6
 predict_qwen3_235b_attn.json	qwen3_attn_tp: model_config=qwen3_235b	deployments/qwen3_attn_tp	priced	6
 public/Qwen3-235B-A22B/qwen3_attn_tp.yaml	qwen3_attn_tp: model_config=qwen3_235b	deployments/qwen3_attn_tp	priced	6
-public/Qwen3-235B-A22B/qwen3_ffn_moe.yaml	qwen3_ffn_moe: routing=random routing_seed=1	deployments/qwen3_ffn_moe	priced	15
+public/Qwen3-235B-A22B/qwen3_ffn_moe.yaml	qwen3_ffn_moe: routing=random routing_seed=1	deployments/qwen3_ffn_moe	structure only: profile.db lacks rows	15
 afd_8attn_2ffn_144g_bf16_samecode.json	qwen3_ffn_moe: only	deployments/qwen3_ffn_moe	priced	15
 afd_8attn_2ffn_144g_rerun.json	qwen3_ffn_moe: only	deployments/qwen3_ffn_moe	priced	15
 afd_aime.yaml	qwen3_ffn_moe: only	deployments/qwen3_ffn_moe	priced	15
@@ -842,7 +842,7 @@ public_sim/Qwen3.8-Flash-Next-NVFP4/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative
 -	qwen3_ffn_moe: {"attn_tp_size":2}	options/qwen3_ffn_moe	structure only: profile.db lacks rows	15
 -	qwen3_ffn_moe: {"ep_size":4,"nvl_num_gpu":4}	options/qwen3_ffn_moe	structure only: profile.db lacks rows	15
 -	qwen3_ffn_moe: {"nvl_num_gpu":4}	options/qwen3_ffn_moe	priced	15
--	qwen3_fp8_ffn_moe: {"routing":"random","routing_seed":7}	options/qwen3_fp8_ffn_moe	priced	15
+-	qwen3_fp8_ffn_moe: {"routing":"random","routing_seed":7}	options/qwen3_fp8_ffn_moe	structure only: profile.db lacks rows	15
 -	deepseek_v4_vllm: {"routing":"random","routing_seed":7}	options/deepseek_v4_vllm	structure only: profile.db lacks rows	5
 -	deepseek_v4_vllm_serial_streams: {"routing":"random","routing_seed":7}	options/deepseek_v4_vllm_serial_streams	structure only: profile.db lacks rows	5
 -	deepseek_v41_vllm: {"decoder_swa_bounded_replay":false}	options/deepseek_v41_vllm	priced	5

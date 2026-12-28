@@ -32,11 +32,6 @@ pub struct CommunicationGroup {
 /// Sum within the group; every rank gets the full sum. The message is all of input's bytes (rows × last dimension × dtype).
 /// With one rank it returns input and launches no kernel (Megatron also returns directly at world size 1).
 pub fn all_reduce(name: &str, input: Tensor, group: CommunicationGroup) -> Tensor {
-    all_reduce_counted_as(name, input, dsl::tensor_info(input).dtype, group)
-}
-
-/// Like [`all_reduce`], but the message counts message_dtype bytes (an fp8 model's activations sent as 1 byte). Output dtype is unchanged.
-pub fn all_reduce_counted_as(name: &str, input: Tensor, message_dtype: DType, group: CommunicationGroup) -> Tensor {
     if group.rank_count == 1 {
         return input;
     }
@@ -49,7 +44,7 @@ pub fn all_reduce_counted_as(name: &str, input: Tensor, message_dtype: DType, gr
             fabric: group.fabric,
         },
         row_count_source: input_info.row_count_source(),
-        bytes_per_row: u64::from(input_info.last_fixed_dimension().get()) * u64::from(message_dtype.size_bytes()),
+        bytes_per_row: u64::from(input_info.last_fixed_dimension().get()) * u64::from(input_info.dtype.size_bytes()),
     };
     let output = NewOutput { name: format!("{name}.output"), shape: input_info.shape.clone(), dtype: input_info.dtype };
     dsl::record_op(name, Box::new(op_description), vec![input], vec![output], vec![])[0]

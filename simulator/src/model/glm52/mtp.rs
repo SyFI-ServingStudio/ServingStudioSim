@@ -10,6 +10,7 @@ use crate::op::{self, GemmOutput};
 
 use super::tensor_parallel::Hidden;
 
+#[derive(Clone)]
 pub struct MtpEnds {
     embedding: Tensor,
     embedding_norm: Tensor,

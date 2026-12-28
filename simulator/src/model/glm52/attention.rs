@@ -56,6 +56,7 @@ pub struct AttentionPath {
     pub prefill_rows_follow_decode: bool,
 }
 
+#[derive(Clone, Copy)]
 struct IndexerWeights {
     q_proj: Tensor,
     key_and_weights: Tensor,
@@ -81,6 +82,7 @@ struct Projected {
     rope_key: Tensor,
 }
 
+#[derive(Clone)]
 pub struct SparseMlaBlock {
     pub input_norm: Tensor,
     fused_qkv_a: Tensor,
@@ -163,6 +165,15 @@ impl SparseMlaBlock {
             rope,
             max_position: model.max_context.clone(),
             path: path.clone(),
+        }
+    }
+
+    /// The same weights for a pass that launches one row per decode request, with its own top-k or sharing an earlier pass's.
+    pub fn one_row_pass(&self, computes_index: bool) -> Self {
+        SparseMlaBlock {
+            indexer_weights: self.indexer_weights.filter(|_| computes_index),
+            path: AttentionPath { verify_width: 1, ..self.path.clone() },
+            ..self.clone()
         }
     }
 

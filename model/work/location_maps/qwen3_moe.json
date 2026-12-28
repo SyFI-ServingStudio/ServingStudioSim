@@ -17,11 +17,11 @@
     {"calls": ["lm_head"], "semantics": ["lm_head"]}
   ],
   "no_work": [
-    "attn_block.input_norm",
     "attn_block.o_proj.input_quant",
     "attn_block.qkv_proj.input_quant",
     "attn_block.tp_allreduce_fallback_norm",
-    "final_norm",
+    "first_input_norm",
+    "moe_combine_fallback_norm",
     "moe_expert_compute.activation",
     "moe_expert_compute.down.input_quant",
     "moe_expert_compute.gate_up.input_quant",
