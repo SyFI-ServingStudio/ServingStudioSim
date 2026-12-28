@@ -58,7 +58,7 @@ pub const ENGRAM_FETCH_CHOICES: [&str; 3] = ["uva", "off", "none"];
 
 #[cfg(test)]
 mod tests {
-    use crate::engram_fetch::*;
+    use crate::rules::engram_fetch::*;
 
     #[test]
     fn none_is_its_own_spelling_and_fetches_nothing() {

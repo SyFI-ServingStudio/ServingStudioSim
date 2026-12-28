@@ -1,10 +1,10 @@
 //! The bytes a pipeline's stages send each other.
 
-use super::config::vllm_default_cudagraph_capture_sizes;
-use super::engram_fetch::EngramFetch;
-use super::launch_tests::{group, input, model_cfg, uniform_demand, GPU};
-use super::pipeline::Pipeline;
-use super::stages::{CutHandoff, DeepseekV41VllmPpParallel};
+use crate::programs::pipeline::Pipeline;
+use crate::programs::whole_model::launch_tests::{group, input, model_cfg, uniform_demand, GPU};
+use crate::rules::engram_fetch::EngramFetch;
+use crate::rules::pipeline::{CutHandoff, DeepseekV41VllmPpParallel};
+use crate::rules::vllm::vllm_default_cudagraph_capture_sizes;
 use engine::contract::IterwiseUnifiedModel;
 use engine::timing::PerfApiBridge;
 use engine::unison::config_constants::ConfigConstants;

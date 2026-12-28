@@ -1,17 +1,19 @@
 //! What the stages of a pipeline refuse. The bytes between stages are in [`hop_tests`](super::hop_tests), the numbers in
 //! `tests/golden/arch/deployments/deepseek_v41_vllm_pp`.
 
-use super::pipeline::Pipeline;
+use crate::programs::pipeline::Pipeline;
+use crate::programs::whole_model::tests::{
+    corpus_demand, deepinfer_engine, deferred_groups, group, groups, input, median_us, model_cfg, uniform_demand, DSPARK_CAPTURE, GPU,
+};
+use crate::rules::vllm;
+use crate::rules::data_parallel::DeepInferEngine;
+use crate::rules::engram_fetch::EngramFetch;
+use crate::rules::pipeline::{CutHandoff, DeepseekV41VllmPpParallel};
 use engine::unison::config_constants::ConfigConstants;
 use model_testing::test_support::missing_profile_rows;
-use super::tests::{corpus_demand, deepinfer_engine, deferred_groups, group, groups, input, median_us, model_cfg, uniform_demand, DSPARK_CAPTURE, GPU};
 use engine::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::engram_fetch::EngramFetch;
-use crate::data_parallel::DeepInferEngine;
-use crate::stages::{CutHandoff, DeepseekV41VllmPpParallel};
 use engine::timing::expert_demand::ExpertDemand;
 use engine::timing::PerfApiBridge;
-use crate::config as deepseek_v41_config;
 
 struct Case {
     name: String,
@@ -27,7 +29,7 @@ fn contiguous(partition: &[u32]) -> DeepseekV41VllmPpParallel {
         max_model_len: 1_048_576,
         decoder_swa_bounded_replay: true,
         max_num_batched_tokens: 8192,
-        cudagraph_capture_sizes: deepseek_v41_config::vllm_default_cudagraph_capture_sizes(2048),
+        cudagraph_capture_sizes: vllm::vllm_default_cudagraph_capture_sizes(2048),
         stage_layers: Vec::new(),
         cut_handoff: CutHandoff::V1,
         deepinfer: None,

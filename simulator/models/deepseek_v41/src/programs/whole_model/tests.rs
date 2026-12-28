@@ -4,34 +4,35 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use super::batch::{BatchRules, EVERY_ROW, HEAD_POST_ROWS, HEAD_ROWS, LATE, RUNS, SCATTERS, SPLITS_AT_CUT};
-use super::test_support::{active_keys, check_launches};
-use super::model::{DeepseekV41Model, Deployment};
+use crate::config::DeepseekV41ModelCfg;
+use crate::programs::whole_model::{DeepseekV41Model, Deployment};
+use crate::programs::whole_model::test_support::{active_keys, check_launches};
+use crate::rules::vllm;
+use crate::rules::batch::{BatchRules, EVERY_ROW, HEAD_POST_ROWS, HEAD_ROWS, LATE, RUNS, SCATTERS, SPLITS_AT_CUT};
+use crate::rules::data_parallel::{DeepInferEngine, DeepseekV41VllmDpParallel};
+use crate::rules::engram_fetch::EngramFetch;
+use crate::rules::vllm::DeepseekV41VllmParallel;
 use engine::model::spec::ModelSpec;
 use engine::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
-use crate::engram_fetch::EngramFetch;
-use crate::config::{DeepseekV41ModelCfg, DeepseekV41VllmParallel};
-use crate::data_parallel::{DeepInferEngine, DeepseekV41VllmDpParallel};
 use engine::timing::expert_demand::ExpertDemand;
 use engine::timing::PerfApiBridge;
 use engine::unison::batch::{BatchStep, RowCountSource};
 use model_testing::test_support::{config_file, exact_totals, missing_profile_rows, slot_keys, tree_from, Evaluated};
-use crate::config as deepseek_v41_config;
 
-pub(super) const GPU: &str = "NVIDIA B200";
+pub(crate) const GPU: &str = "NVIDIA B200";
 
-pub(super) fn model_cfg() -> DeepseekV41ModelCfg {
+pub(crate) fn model_cfg() -> DeepseekV41ModelCfg {
     let config = config_file("deepseek_v41_flash.json");
     let spec = ModelSpec { model_config: config.to_str().unwrap().into(), num_layers: None, sim_num_layers: None, fp8: true };
     DeepseekV41ModelCfg::from_json(&config, &spec).unwrap()
 }
 
-pub(super) fn uniform_demand() -> ExpertDemand {
+pub(crate) fn uniform_demand() -> ExpertDemand {
     ExpertDemand::Popularity { layerwise_global_ppm: vec![vec![1_000_000 / 384; 384]; 40] }
 }
 
 /// The routing corpus the public presets use, from the local HF cache.
-pub(super) fn corpus_demand(capture: &str, verify_width: u32) -> ExpertDemand {
+pub(crate) fn corpus_demand(capture: &str, verify_width: u32) -> ExpertDemand {
     let hub_cache = std::env::var("HF_HUB_CACHE")
         .or_else(|_| std::env::var("HF_HOME").map(|home| format!("{home}/hub")))
         .unwrap_or_else(|_| format!("{}/.cache/huggingface/hub", std::env::var("HOME").unwrap()));
@@ -39,8 +40,8 @@ pub(super) fn corpus_demand(capture: &str, verify_width: u32) -> ExpertDemand {
     ExpertDemand::corpus(&path, verify_width, 0..40).unwrap_or_else(|error| panic!("cannot read the routing corpus {path}: {error:#}"))
 }
 
-pub(super) const TARGET_CAPTURE: &str = "c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/deepseek_v41_flash/vllm/diverse_100/capture/20260924";
-pub(super) const DSPARK_CAPTURE: &str = "9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106";
+pub(crate) const TARGET_CAPTURE: &str = "c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/deepseek_v41_flash/vllm/diverse_100/capture/20260924";
+pub(crate) const DSPARK_CAPTURE: &str = "9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106";
 
 // ───────────────────────── Deployments ─────────────────────────
 
@@ -66,7 +67,7 @@ fn tensor(serialize_streams: bool, replay: bool, max_model_len: u32) -> Parallel
         decoder_swa_bounded_replay: replay,
         max_model_len,
         max_num_batched_tokens: 2048,
-        cudagraph_capture_sizes: deepseek_v41_config::vllm_default_cudagraph_capture_sizes(2048),
+        cudagraph_capture_sizes: vllm::vllm_default_cudagraph_capture_sizes(2048),
     })
 }
 
@@ -77,13 +78,13 @@ fn data(replay: bool, deepinfer: Option<DeepInferEngine>, fetch: EngramFetch) ->
         max_model_len: if is_deepinfer { 1_048_576 } else { 131_072 },
         decoder_swa_bounded_replay: replay,
         max_num_batched_tokens: if is_deepinfer { 16_384 } else { 2048 },
-        cudagraph_capture_sizes: deepseek_v41_config::vllm_default_cudagraph_capture_sizes(2048),
+        cudagraph_capture_sizes: vllm::vllm_default_cudagraph_capture_sizes(2048),
         deepinfer,
         dp_size: 4,
     }, fetch)
 }
 
-pub(super) fn deepinfer_engine(yoco_keep_tokens: Option<u32>, engram_fetch: bool, force_load_balance: bool) -> DeepInferEngine {
+pub(crate) fn deepinfer_engine(yoco_keep_tokens: Option<u32>, engram_fetch: bool, force_load_balance: bool) -> DeepInferEngine {
     DeepInferEngine { num_redundant_experts: 32, yoco_keep_tokens, engram_fetch, force_load_balance, prefill_chunk_tokens: None, max_num_seqs: 64 }
 }
 
@@ -119,7 +120,7 @@ fn build_model(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> De
 
 // ───────────────────────── Batches ─────────────────────────
 
-pub(super) fn group(prefill: &[(u32, u32)], decode: &[u32]) -> ArchGroupInput {
+pub(crate) fn group(prefill: &[(u32, u32)], decode: &[u32]) -> ArchGroupInput {
     let prefill_tokens: u32 = prefill.iter().map(|&(_, append)| append).sum();
     ArchGroupInput {
         prefill_chunk_pairs: prefill.to_vec(),
@@ -131,12 +132,12 @@ pub(super) fn group(prefill: &[(u32, u32)], decode: &[u32]) -> ArchGroupInput {
     }
 }
 
-pub(super) fn contexts(count: u32, first: u32) -> Vec<u32> {
+pub(crate) fn contexts(count: u32, first: u32) -> Vec<u32> {
     (0..count).map(|index| first + 397 * index % 40_000).collect()
 }
 
 /// One group's batches. Row thresholds: swap-AB 16, shared experts 256, projections 1024, replay 768 (window 128), largest capture 2048.
-pub(super) fn groups() -> Vec<(&'static str, ArchGroupInput)> {
+pub(crate) fn groups() -> Vec<(&'static str, ArchGroupInput)> {
     vec![
         ("decode_1", group(&[], &contexts(1, 900))),
         ("decode_16_swapab_edge", group(&[], &contexts(16, 3000))),
@@ -163,13 +164,13 @@ pub(super) fn groups() -> Vec<(&'static str, ArchGroupInput)> {
 }
 
 /// One group's stash in the back pass: (prefix, rows).
-pub(super) type Stash = Vec<(u32, u32)>;
+pub(crate) type Stash = Vec<(u32, u32)>;
 
-pub(super) fn input(groups: Vec<ArchGroupInput>, back_pass: Option<Vec<Stash>>) -> UnifiedArchInput {
+pub(crate) fn input(groups: Vec<ArchGroupInput>, back_pass: Option<Vec<Stash>>) -> UnifiedArchInput {
     UnifiedArchInput { groups, back_pass, ..Default::default() }
 }
 
-pub(super) fn deferred_groups() -> Vec<(&'static str, ArchGroupInput, Stash)> {
+pub(crate) fn deferred_groups() -> Vec<(&'static str, ArchGroupInput, Stash)> {
     vec![
         ("deferred_front_only", group(&[(0, 1500)], &[]), vec![]),
         ("deferred_front_and_decode", group(&[(0, 1500)], &contexts(8, 6000)), vec![]),
@@ -209,7 +210,7 @@ fn batches(case: &Case) -> Vec<(String, UnifiedArchInput)> {
     batches
 }
 
-pub(super) fn evaluate(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInput) -> Evaluated {
+pub(crate) fn evaluate(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInput) -> Evaluated {
     Evaluated::iterwise(model, tree_from(model.cost_log_manifest()), input)
 }
 
@@ -283,7 +284,7 @@ fn deferred_back_pass_runs_only_the_stash_past_the_cut() {
     let flush = rules.iteration_batch(&input(vec![group(&[(0, 1500)], &[900])], Some(vec![vec![(20_000, 128), (4000, 70)]]))).unwrap();
     let late = flush.step(BatchStep::Named(LATE));
     assert_eq!((late.token_count, late.prefill_chunk_pairs.clone()), (199, vec![(20_000, 128), (4000, 70)]));
-    assert_eq!(flush.resolve_row_count(super::batch::LOGITS_ROWS), 3);
+    assert_eq!(flush.resolve_row_count(crate::rules::batch::LOGITS_ROWS), 3);
     assert!(!flush.flag(SCATTERS));
     // No stash and no decode: the later layers have no rows, but the cut layer still writes KV.
     let front_only = rules.iteration_batch(&input(vec![group(&[(0, 1500)], &[])], Some(vec![vec![]]))).unwrap();
@@ -350,7 +351,7 @@ fn v41_missing_profile_rows() {
     }
 }
 
-pub(super) fn median_us(mut evaluate: impl FnMut()) -> f64 {
+pub(crate) fn median_us(mut evaluate: impl FnMut()) -> f64 {
     let mut samples: Vec<f64> = (0..4001).map(|_| {
         let start = Instant::now();
         evaluate();

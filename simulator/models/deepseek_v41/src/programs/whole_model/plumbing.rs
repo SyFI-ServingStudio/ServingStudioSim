@@ -2,18 +2,20 @@
 //! vLLM: fork MRV2 call sites, `logs/20261106_0_dsv41_dspark_capture`. DeepInfer a679bb8 + CPU-Engram patches: `layers/sampler.py`,
 //! `models/mtp/dflash.py` (in `model_executor/`), Slurm job 24554 (`logs/20261120_0_deepinfer_decode_nsys`).
 
-use crate::config::{DeepseekV41ModelCfg, KV_BLOCK_SIZE, SWA_BLOCK_SIZE};
+use crate::config::DeepseekV41ModelCfg;
+use crate::kv_layout::{KV_BLOCK_SIZE, SWA_BLOCK_SIZE};
+use crate::layers::attention::{Geometry, ROWS};
+use crate::programs::whole_model::draft::DeepInferSampler;
+use crate::rules::batch::{
+    DraftGroups, has_rows, BATCH_CAPACITY_ROWS, BLOCK_TABLE_ENTRIES, KV_SLOT_ROWS, REQUEST_OFFSETS, SAMPLED_ROWS, SEQUENCE_SLOTS,
+    STEP_REQUESTS, TARGET_ROWS, UNFILLED_ROWS,
+};
 use engine::timing::bridge::DType;
 use engine::timing::Dim;
 use engine::unison::batch::RowCountSource;
 use engine::unison::dsl::{self, Extent};
 use engine::op;
 
-use super::attention::{Geometry, ROWS};
-use super::batch::{
-    has_rows, DraftGroups, BATCH_CAPACITY_ROWS, BLOCK_TABLE_ENTRIES, KV_SLOT_ROWS, REQUEST_OFFSETS, SAMPLED_ROWS, SEQUENCE_SLOTS, STEP_REQUESTS, TARGET_ROWS, UNFILLED_ROWS,
-};
-use super::draft::DeepInferSampler;
 
 const I32: u32 = 4;
 const I64: u32 = 8;
@@ -129,16 +131,4 @@ pub fn deepinfer(geometry: &Geometry, page_tokens: u32, sampler: &DeepInferSampl
         ("token_scatter", draft_tokens, DRAFT_REQUESTS, I64, I32),
         ("store_mtp_info", 1, ROWS, I64, kept * (FP32 + I32)),
     ]);
-}
-
-/// One step's sizes the plumbing reads.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PlumbingShape {
-    pub padded_tokens: u32,
-    pub requests: u32,
-    /// Context length of each scheduled request (its KV after this step).
-    pub contexts: Vec<u32>,
-    pub logits_rows: u32,
-    pub draft_requests: u32,
-    pub draft_rows: u32,
 }

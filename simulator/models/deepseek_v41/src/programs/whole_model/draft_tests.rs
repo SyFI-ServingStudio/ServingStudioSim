@@ -1,9 +1,9 @@
 //! The DSpark draft's kernels beside a TP4 target.
 
-use super::batch::DRAFT;
-use super::dspark::DsparkCfg;
-use super::launch_tests::{launches, model_cfg, tensor, uniform_demand, Parallel};
-use super::model::{DeepseekV41SpeculativeModel, Deployment};
+use crate::programs::whole_model::{DeepseekV41SpeculativeModel, Deployment};
+use crate::programs::whole_model::launch_tests::{Parallel, launches, model_cfg, tensor, uniform_demand};
+use crate::rules::batch::DRAFT;
+use crate::rules::dspark::DsparkCfg;
 use engine::contract::{SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput};
 use engine::timing::expert_demand::ExpertDemand;
 use engine::timing::routing::RoutingDistribution;

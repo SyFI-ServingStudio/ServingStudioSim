@@ -7,11 +7,11 @@ use engine::contract::{ArchGroupInput, UnifiedArchInput};
 use engine::timing::bridge::DType;
 use engine::timing::expert_demand::ExpertDemand;
 use engine::timing::BuildError;
-use crate::config as deepseek_v41_config;
-use crate::config::{
-    layer_input, prefill_pairs, replay_rows, BoundedReplay, DeepseekV41AttentionEntry,
-    DeepseekV41CudaGraphs, DeepseekV41ModelCfg, DeepseekV41Step, EngineRules, GraphMode,
-    LayerInput,
+use crate::{config, kv_layout};
+use crate::config::{DeepseekV41AttentionEntry, DeepseekV41ModelCfg};
+use crate::rules::vllm;
+use crate::rules::vllm::{
+    BoundedReplay, DeepseekV41CudaGraphs, DeepseekV41Step, EngineRules, GraphMode, LayerInput, layer_input, prefill_pairs, replay_rows,
 };
 
 pub(crate) const ARCH_KIND: &str = "deepseek_v41_vllm_dp_attn_ep_moe";
@@ -36,7 +36,7 @@ pub(crate) fn fit_failed(reason: impl Into<String>) -> BuildError {
 #[derive(Clone, Debug)]
 pub struct DeepseekV41VllmDpParallel {
     pub gpu_name: String,
-    /// Resolved `--max-model-len` ([`tp_arch::resolve_max_model_len`]).
+    /// Resolved `--max-model-len` ([`crate::rules::vllm::resolve_max_model_len`]).
     pub max_model_len: u32,
     /// vLLM's decoder SWA bounded replay ([`BoundedReplay`], on by default).
     pub decoder_swa_bounded_replay: bool,
@@ -379,14 +379,14 @@ pub fn engine_rules(
                 &[],
                 // DeepInfer keeps a window slot for each MTP layer too.
                 u64::from(model.num_layers),
-                u64::from(deepseek_v41_config::MTP_LAYERS),
+                u64::from(config::MTP_LAYERS),
                 engine,
             ),
-            None => deepseek_v41_config::kv_cache_layout(model, 1, 0),
+            None => kv_layout::kv_cache_layout(model, 1, 0),
         },
         graphs: DeepseekV41CudaGraphs::new(
             &parallel.cudagraph_capture_sizes,
-            deepseek_v41_config::MAX_NUM_SEQS,
+            vllm::MAX_NUM_SEQS,
             &[1],
         ),
     })
@@ -416,7 +416,7 @@ pub(crate) struct DpStep {
     pub replay: Option<DpLayerInput>,
     pub logits_rows: Vec<u32>,
     /// The replay batch is a deferred back pass (see
-    /// [`tp_arch::NormalizedInput::deferred`]).
+    /// [`crate::rules::vllm::NormalizedInput::deferred`]).
     pub deferred: bool,
 }
 
@@ -693,7 +693,7 @@ pub(crate) fn normalize_ranks(
         Some(groups) if groups.len() == dp => Some(
             groups
                 .iter()
-                .map(|entries| deepseek_v41_config::back_pairs(entries, max_model_len))
+                .map(|entries| vllm::back_pairs(entries, max_model_len))
                 .collect::<std::result::Result<Vec<_>, _>>()?,
         ),
         Some(groups) => {
@@ -724,7 +724,7 @@ mod tests {
     use super::*;
     use model_testing::test_support::config_file;
     use engine::model::spec::ModelSpec;
-    use crate::config::{mark_deepinfer_schedules, LayerKind};
+    use crate::config::{LayerKind, mark_deepinfer_schedules};
     use engine::op::compound::deepseek_v41_indexer::DeepseekV41CandidateRole;
 
     const CONFIG: &str = "deepseek_v41_flash.json";
@@ -745,7 +745,7 @@ mod tests {
             max_model_len: 131_072,
             decoder_swa_bounded_replay: true,
             max_num_batched_tokens: 2048,
-            cudagraph_capture_sizes: deepseek_v41_config::vllm_default_cudagraph_capture_sizes(
+            cudagraph_capture_sizes: vllm::vllm_default_cudagraph_capture_sizes(
                 2048,
             ),
             deepinfer: None,
@@ -757,7 +757,7 @@ mod tests {
         let p = parallel();
         DeepseekV41CudaGraphs::new(
             &p.cudagraph_capture_sizes,
-            deepseek_v41_config::MAX_NUM_SEQS,
+            vllm::MAX_NUM_SEQS,
             &[1],
         )
     }
@@ -968,7 +968,7 @@ mod tests {
 
     #[test]
     fn no_captured_graphs_run_every_rank_eager() {
-        let eager = DeepseekV41CudaGraphs::new(&[], deepseek_v41_config::MAX_NUM_SEQS, &[1]);
+        let eager = DeepseekV41CudaGraphs::new(&[], vllm::MAX_NUM_SEQS, &[1]);
         let step = normalize_input(
             &eager,
             &input(vec![
@@ -992,8 +992,8 @@ mod tests {
     #[test]
     fn a_spec_dummy_is_one_uniform_request_and_keeps_the_full_graph() {
         let spec = DeepseekV41CudaGraphs::new(
-            &deepseek_v41_config::vllm_default_cudagraph_capture_sizes(2048),
-            deepseek_v41_config::MAX_NUM_SEQS,
+            &vllm::vllm_default_cudagraph_capture_sizes(2048),
+            vllm::MAX_NUM_SEQS,
             &[6],
         );
         let busy = DeepseekV41Step {
@@ -1055,7 +1055,7 @@ mod tests {
                 &model.kv_source_layer_ids,
                 &[],
                 u64::from(model.num_layers),
-                u64::from(deepseek_v41_config::MTP_LAYERS),
+                u64::from(config::MTP_LAYERS),
                 &engine(max_num_seqs),
             );
             // 890 B per token of pages, 891 with the 128 B stride rounding.
@@ -1105,7 +1105,7 @@ mod tests {
             &model.kv_source_layer_ids,
             &[],
             u64::from(model.num_layers),
-            u64::from(deepseek_v41_config::MTP_LAYERS),
+            u64::from(config::MTP_LAYERS),
             &plain,
         );
         assert_eq!(layout.engine.fixed_device_bytes, 2 * 77 * 3_128_928 + BLOCK);

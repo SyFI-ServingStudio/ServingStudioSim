@@ -13,14 +13,13 @@
 //! The rules are normalization functions in `config`, `data_parallel`, `dspark`, `deepinfer_dflash`; their results become batches here.
 
 use engine::contract::{SpeculativeArchInput, UnifiedArchInput};
-use crate::config::{
-    BoundedReplay, DeepseekV41CudaGraphs, DeepseekV41Step, LayerInput, NormalizedInput, group_back_pairs, normalize_step,
+use crate::kv_layout::{DeepseekV41KvGroups, KV_BLOCK_SIZE, SWA_BLOCK_SIZE};
+use crate::rules::data_parallel::{DpStep, normalize_ranks};
+use crate::rules::deepinfer_dflash::normalize_dp_dspark_input;
+use crate::rules::dspark::{PlumbingShape, normalize_dspark_input};
+use crate::rules::vllm::{
+    BoundedReplay, DeepseekV41CudaGraphs, DeepseekV41Step, LayerInput, NormalizedInput, group_back_pairs, normalize_step, MAX_NUM_SEQS,
 };
-use crate::data_parallel::{DpStep, normalize_ranks};
-use crate::plumbing::PlumbingShape;
-use crate::config::{DeepseekV41KvGroups, KV_BLOCK_SIZE, MAX_NUM_SEQS, SWA_BLOCK_SIZE};
-use crate::deepinfer_dflash::normalize_dp_dspark_input;
-use crate::dspark::normalize_dspark_input;
 use engine::unison::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 
 /// Rows of the cut layer and the layers after it.

@@ -3,16 +3,26 @@
 use engine::contract::SpeculativeArchInput;
 use engine::timing::expert_demand::ExpertDemand;
 use engine::timing::BuildError;
-use crate::config::{
-    normalize_step, prefill_pairs, BoundedReplay, DeepseekV41AttentionEntry,
-    DeepseekV41AttentionLayer, DeepseekV41AttentionInput, DeepseekV41CudaGraphs,
-    DeepseekV41IndexRole, DeepseekV41ModelCfg, DeepseekV41Step, LayerKind, NormalizedInput,
+use crate::config::{DeepseekV41AttentionEntry, DeepseekV41AttentionLayer, DeepseekV41IndexRole, DeepseekV41ModelCfg, LayerKind};
+use crate::rules::vllm::{
+    BoundedReplay, DeepseekV41AttentionInput, DeepseekV41CudaGraphs, DeepseekV41Step, NormalizedInput, normalize_step, prefill_pairs,
 };
-use crate::plumbing::PlumbingShape;
 use engine::op::compound::deepseek_v41_indexer::DeepseekV41CandidateRole;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::path::Path;
+
+/// One step's sizes the plumbing reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlumbingShape {
+    pub padded_tokens: u32,
+    pub requests: u32,
+    /// Context length of each scheduled request (its KV after this step).
+    pub contexts: Vec<u32>,
+    pub logits_rows: u32,
+    pub draft_requests: u32,
+    pub draft_rows: u32,
+}
 
 /// The draft layers' compress ratio: SWA only.
 pub(crate) const DRAFT_COMPRESS_RATIO: u32 = 0;
@@ -256,9 +266,8 @@ mod tests {
     use model_testing::test_support::config_file;
     use engine::model::spec::ModelSpec;
     use engine::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
-    use crate::config::{
-        kv_groups, vllm_default_cudagraph_capture_sizes, MAX_NUM_SEQS,
-    };
+    use crate::kv_layout::kv_groups;
+    use crate::rules::vllm::{vllm_default_cudagraph_capture_sizes, MAX_NUM_SEQS};
 
     const CONFIG: &str = "deepseek_v41_flash.json";
 
