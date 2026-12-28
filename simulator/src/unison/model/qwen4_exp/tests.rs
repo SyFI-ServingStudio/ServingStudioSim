@@ -1,5 +1,5 @@
 //! Golden checks: every kernel's kind, config, launch count, Input and bit-exact result (and the Input recorded for slots that did not
-//! run); iteration totals are compared in f64. The rules are in `arch_comparison`.
+//! run); iteration totals are compared in f64. The rules are in `test_support`.
 
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -14,7 +14,7 @@ use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::{CostNode, CoverageFlags, PerfApiBridge};
 use crate::unison::batch::BatchStep;
-use crate::unison::model::arch_comparison::{accepted, call_configs, call_inputs, call_ran, config_file, contexts, hub_file, missing_profile_rows, speculative_answers, Evaluated};
+use crate::unison::model::test_support::{accepted, call_configs, call_inputs, call_ran, config_file, contexts, hub_file, missing_profile_rows, speculative_answers, Evaluated};
 use crate::unison::model::golden::Golden;
 
 const MAX_MODEL_LEN: u32 = 131_072;
@@ -192,7 +192,7 @@ fn batches(deployment: &Deployment) -> Vec<(&'static str, SpeculativeArchInput)>
 /// Kernels (kind, config, count), KV layout and deployment facts of every deployment.
 #[test]
 fn kernels_and_layouts_match_golden() {
-    let mut golden = Golden::open("qwen4_exp/kernels_and_layouts_match_original_arch");
+    let mut golden = Golden::open("qwen4_exp/kernels_and_layouts");
     let bridge = PerfApiBridge::structure_only();
     for deployment in deployments() {
         let model = deployment.build(false, &bridge);
@@ -206,7 +206,7 @@ fn kernels_and_layouts_match_golden() {
 /// `logits_reduce` and the prefill parts of the single-row passes, every slot runs in at least one deployment.
 #[test]
 fn launches_match_golden() {
-    let mut golden = Golden::open("qwen4_exp/launches_match_original_arch");
+    let mut golden = Golden::open("qwen4_exp/launches");
     let bridge = PerfApiBridge::structure_only();
     for deployment in deployments() {
         let model = deployment.build(false, &bridge);
@@ -249,7 +249,7 @@ fn check_input_matches_golden() {
         (step(3, &[], vec![decode(900, 2)]), "decode request 0: a clipped verify row (2 of 4 queries) must end at max_model_len - 1 (131071), not kv_len 900"),
         (step(3, &[], vec![]), "an iteration must carry at least one token"),
     ].into_iter().unzip();
-    let mut golden = Golden::open("qwen4_exp/check_input_matches_original_arch");
+    let mut golden = Golden::open("qwen4_exp/check_input");
     golden.check_answer("rejected inputs", accepted(&rejected, |input| model.check_input(input)));
     golden.finish();
     for (input, reason) in rejected.iter().zip(reasons) {
@@ -432,7 +432,7 @@ fn qwen4_exp_missing_profile_rows() {
 #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus"]
 fn qwen4_exp_metrics_match_golden() {
     let bridge = PerfApiBridge::new().unwrap();
-    let mut golden = Golden::open("qwen4_exp/qwen4_exp_metrics_match_original_arch");
+    let mut golden = Golden::open("qwen4_exp/qwen4_exp_metrics");
     let mut compared = 0;
     for deployment in deployments() {
         if deployment.can_be_priced() && missing_rows(&deployment).is_empty() {

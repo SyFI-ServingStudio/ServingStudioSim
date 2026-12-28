@@ -65,12 +65,6 @@ pub struct DeepseekV41AttentionTpWorkletInput {
     pub full_graph: bool,
     /// `mhc_overlap_live(..)`: the entry takes the mHC overlap path.
     pub mhc_overlap: bool,
-    /// Only the KV-writing launches run (the bounded-replay cut layer's
-    /// `write_kv` over every row).
-    pub write_kv_only: bool,
-    /// The cut layer's `write_kv` already stored this layer's main and index
-    /// KV this step (DeepInfer `store_kv=not yoco_full_kv_stored`).
-    pub kv_written: bool,
 }
 
 /// `MHC_OVERLAP_MAX_TOKENS` (fork `models/deepseek_v41/nvidia/ops/mhc.py:36`):
@@ -1317,8 +1311,6 @@ pub(crate) fn layer_input(
             aux_stream_live: full_graph && rows > 0,
             full_graph,
             mhc_overlap: mhc_overlap_live(full_graph, rows),
-            write_kv_only: false,
-            kv_written: false,
         },
     }
 }

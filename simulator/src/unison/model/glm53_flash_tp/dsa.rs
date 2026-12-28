@@ -682,7 +682,7 @@ mod tests {
     use super::*;
     use crate::contract::ArchGroupInput;
     use crate::timing::PerfApiBridge;
-    use crate::unison::model::arch_comparison::Evaluated;
+    use crate::unison::model::test_support::Evaluated;
     use crate::unison::model::golden::Golden;
     use crate::unison::batch::IterationBatch;
     use crate::unison::compile::CompiledProgram;
@@ -751,7 +751,7 @@ mod tests {
 
     #[test]
     fn slots_match_golden() {
-        let mut golden = Golden::open("glm53_flash_tp/dsa_slots_match_original_worklet");
+        let mut golden = Golden::open("glm53_flash_tp/dsa_slots");
         let bridge = PerfApiBridge::structure_only();
         golden.check_kernels("dsa layer", built_dsl(&bridge).tree());
         golden.finish();
@@ -787,7 +787,7 @@ mod tests {
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib glm53_flash_tp::dsa -- --ignored"]
     fn metrics_match_golden() {
-        let mut golden = Golden::open("glm53_flash_tp/dsa_metrics_match_original_worklet");
+        let mut golden = Golden::open("glm53_flash_tp/dsa_metrics");
         let bridge = PerfApiBridge::new().unwrap();
         let unison = built_dsl(&bridge);
         for (batch_name, batch, replays_full_graph) in batches() {

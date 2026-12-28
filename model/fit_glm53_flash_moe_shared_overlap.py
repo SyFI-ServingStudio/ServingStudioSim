@@ -1,8 +1,7 @@
 """Fit the GLM-5.3-Flash DP-attention / EP MoE aux-stream shared-expert overlap.
 
-The two DFlash2 kernel sets (`VLLM_FORK_KERNELS` in
-`simulator/src/arch/glm53_flash_vllm_nvfp4_dflash2.rs`, `DESIGN_KERNELS` in
-`simulator/src/arch/glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2.rs`)
+The two DFlash2 kernel sets (`VLLM_FORK_KERNELS` and `DESIGN_KERNELS` in
+`simulator/src/unison/model/glm53_flash_dp_ep/config.rs`)
 each state one `moe_shared_overlap`: the `Parallel{overlap}` of the aux-stream
 shared expert S beside the routed chain R (gate, top-k select, dispatch quant,
 dispatch, routed experts, combine). The simulator prices the pair as

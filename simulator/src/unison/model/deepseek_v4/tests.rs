@@ -1,4 +1,4 @@
-//! Compares the model with its goldens; the method is in [`arch_comparison`](crate::unison::model::arch_comparison).
+//! Compares the model with its goldens; the method is in [`test_support`](crate::unison::model::test_support).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -12,7 +12,7 @@ use crate::timing::routing::RoutingDistribution;
 use crate::timing::PerfApiBridge;
 use crate::unison::batch::IterationBatch;
 use crate::unison::compile::CompiledProgram;
-use crate::unison::model::arch_comparison::{accepted, exact_totals, iterwise_answers, missing_profile_rows, slot_keys, tree_from, Evaluated};
+use crate::unison::model::test_support::{accepted, exact_totals, iterwise_answers, missing_profile_rows, slot_keys, tree_from, Evaluated};
 use crate::unison::model::golden::Golden;
 use crate::unison::trace::mixed_durations;
 
@@ -105,7 +105,7 @@ fn check_launches(context: &str, compiled: &CompiledProgram, batch: &IterationBa
 
 #[test]
 fn v4_structure_matches_golden() {
-    let mut golden = Golden::open("deepseek_v4/v4_structure_matches_original_arch");
+    let mut golden = Golden::open("deepseek_v4/v4_structure");
     let bridge = PerfApiBridge::structure_only();
     for (case, parallel) in cases() {
         let model = build_model(&parallel, &RoutingDistribution::uniform(256), &bridge);

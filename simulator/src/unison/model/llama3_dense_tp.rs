@@ -144,7 +144,7 @@ mod tests {
     use crate::contract::ArchGroupInput;
     use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
     use crate::unison::batch::BatchPredicate;
-    use crate::unison::model::arch_comparison::{iterwise_answers, Evaluated};
+    use crate::unison::model::test_support::{iterwise_answers, Evaluated};
     use crate::unison::model::golden::Golden;
 
     const GPU: &str = "NVIDIA H200";
@@ -157,7 +157,7 @@ mod tests {
 
     #[test]
     fn slots_match_golden() {
-        let mut golden = Golden::open("llama3_dense_tp/slots_match_original_arch");
+        let mut golden = Golden::open("llama3_dense_tp/slots");
         let bridge = PerfApiBridge::structure_only();
         for tp_size in TP_SIZES {
             let model = build_tp(tp_size, &bridge);
@@ -208,7 +208,7 @@ mod tests {
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
     fn metrics_match_golden() {
-        let mut golden = Golden::open("llama3_dense_tp/metrics_match_original_arch");
+        let mut golden = Golden::open("llama3_dense_tp/metrics");
         let bridge = PerfApiBridge::new().unwrap();
         for tp_size in TP_SIZES {
             let model = build_tp(tp_size, &bridge);

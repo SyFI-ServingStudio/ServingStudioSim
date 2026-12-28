@@ -50,7 +50,7 @@ BACKEND = "flashmla_mega"
 GPU = "NVIDIA B200"
 MAX_MODEL_LEN = 1_048_576
 
-# The V4.1 attention config, as the arch builds it (simulator/src/arch/deepseek_v41_vllm.rs).
+# The V4.1 attention config, as the arch builds it (simulator/src/unison/model/deepseek_v41/).
 _DIMS = {
     "window_size": 128,
     "index_topk": 512,

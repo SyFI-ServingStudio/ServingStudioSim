@@ -10,7 +10,7 @@ use crate::arch_selector::config::IterArchSel;
 use crate::unison::op::hisparse::{DEVICE_BUFFER_PART, HISPARSE_H2D_IO_KIND, HisparseConfig, HisparsePrefill, KernelModel, MissTable, MissTableBuffer};
 use crate::contract::kv_layout::{KvCachePart, KvGrowth};
 use crate::unison::listing;
-use crate::unison::model::arch_comparison as comparison;
+use crate::unison::model::test_support as support;
 use crate::unison::op::workspace::WorkspaceParams;
 
 /// Made-up misses: uneven in context, width and buffer, so that a wrong lookup gives another number.
@@ -46,17 +46,17 @@ fn build_offloaded(name: &str, parallel: &MinimaxM4Parallel, config: &HisparseCo
     build(name.to_string(), &model, &draft, parallel.clone(), &demand, Some(config.clone()), LayerFolding::AllIdentical, bridge).unwrap()
 }
 
-fn speculative(model: &dyn SpeculativeUnifiedModel, input: &SpeculativeArchInput) -> comparison::Evaluated {
+fn speculative(model: &dyn SpeculativeUnifiedModel, input: &SpeculativeArchInput) -> support::Evaluated {
     assert_eq!(model.check_input(input), Ok(()));
-    comparison::Evaluated::new(comparison::tree_from(model.cost_log_manifest()), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(input, slots, scratch, inputs))
+    support::Evaluated::new(support::tree_from(model.cost_log_manifest()), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(input, slots, scratch, inputs))
 }
 
-fn iterwise(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInput) -> comparison::Evaluated {
-    comparison::Evaluated::iterwise(model, comparison::tree_from(model.cost_log_manifest()), input)
+fn iterwise(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInput) -> support::Evaluated {
+    support::Evaluated::iterwise(model, support::tree_from(model.cost_log_manifest()), input)
 }
 
 /// What the host copies of one step are priced at, one slot per attention DP group.
-fn copies(evaluated: &comparison::Evaluated) -> Vec<LeafMetrics> {
+fn copies(evaluated: &support::Evaluated) -> Vec<LeafMetrics> {
     evaluated.tree.slots.iter().zip(&evaluated.slots).filter(|(slot, _)| slot.kind == HISPARSE_H2D_IO_KIND).map(|(_, metrics)| *metrics).collect()
 }
 
@@ -97,7 +97,7 @@ fn compare(golden: &mut Golden, deployments: Vec<(String, MinimaxM4Parallel)>, c
 
 #[test]
 fn structure_matches_golden() {
-    let mut golden = Golden::open("minimax_m4/hisparse_structure_matches_original");
+    let mut golden = Golden::open("minimax_m4/hisparse_structure");
     let bridge = PerfApiBridge::structure_only();
     for draft_tokens in [0, 3, 7] {
         let deployments = [tensor_parallel_deployments(draft_tokens).remove(0), tensor_parallel_deployments(draft_tokens).remove(5),
@@ -113,7 +113,7 @@ fn compare_priced(name: &str, deployments: fn(u32) -> Vec<(String, MinimaxM4Para
     // A deployment with missing rows cannot be built.
     let priced: Vec<_> = deployments(draft_tokens).into_iter().filter(|(name, parallel)| {
         let demand = report_demand(&model, parallel.ep_size());
-        let missing = comparison::missing_profile_rows(|bridge| drop(build(name.clone(), &model, &draft, parallel.clone(), &demand, None, LayerFolding::AllIdentical, bridge).unwrap()));
+        let missing = support::missing_profile_rows(|bridge| drop(build(name.clone(), &model, &draft, parallel.clone(), &demand, None, LayerFolding::AllIdentical, bridge).unwrap()));
         println!("{name} k={draft_tokens}: missing profile rows {missing:?}");
         missing.is_empty()
     }).collect();
@@ -125,37 +125,37 @@ fn compare_priced(name: &str, deployments: fn(u32) -> Vec<(String, MinimaxM4Para
 #[test]
 #[ignore = "needs profile_db"]
 fn tensor_parallel_metrics_match_golden_without_draft() {
-    compare_priced("hisparse_tensor_parallel_metrics_match_original_without_draft", tensor_parallel_deployments, 0);
+    compare_priced("hisparse_tensor_parallel_metrics_without_draft", tensor_parallel_deployments, 0);
 }
 
 #[test]
 #[ignore = "needs profile_db"]
 fn tensor_parallel_metrics_match_golden_with_draft() {
-    compare_priced("hisparse_tensor_parallel_metrics_match_original_with_draft", tensor_parallel_deployments, 7);
+    compare_priced("hisparse_tensor_parallel_metrics_with_draft", tensor_parallel_deployments, 7);
 }
 
 #[test]
 #[ignore = "needs profile_db"]
 fn data_parallel_metrics_match_golden_without_draft() {
-    compare_priced("hisparse_data_parallel_metrics_match_original_without_draft", data_parallel_deployments, 0);
+    compare_priced("hisparse_data_parallel_metrics_without_draft", data_parallel_deployments, 0);
 }
 
 #[test]
 #[ignore = "needs profile_db"]
 fn data_parallel_metrics_match_golden_with_draft() {
-    compare_priced("hisparse_data_parallel_metrics_match_original_with_draft", data_parallel_deployments, 7);
+    compare_priced("hisparse_data_parallel_metrics_with_draft", data_parallel_deployments, 7);
 }
 
 #[test]
 #[ignore = "needs profile_db"]
 fn owner_metrics_match_golden_without_draft() {
-    compare_priced("hisparse_owner_metrics_match_original_without_draft", owner_deployments, 0);
+    compare_priced("hisparse_owner_metrics_without_draft", owner_deployments, 0);
 }
 
 #[test]
 #[ignore = "needs profile_db"]
 fn owner_metrics_match_golden_with_draft() {
-    compare_priced("hisparse_owner_metrics_match_original_with_draft", owner_deployments, 7);
+    compare_priced("hisparse_owner_metrics_with_draft", owner_deployments, 7);
 }
 
 /// The `hisparse_*` params of the three tags reach the program built from the selector.
@@ -205,7 +205,7 @@ fn the_selector_params_reach_the_program() {
 
 #[test]
 fn rejects_bad_configs() {
-    let mut golden = Golden::open("minimax_m4/hisparse_rejects_the_configs_the_original_rejects");
+    let mut golden = Golden::open("minimax_m4/hisparse_rejected_configs");
     let bridge = PerfApiBridge::structure_only();
     let (model, draft) = (load_target(), load_draft());
     let demand = demand(&model);
@@ -376,7 +376,7 @@ fn an_owner_step_without_misses_is_the_plain_step() {
     let plain = evaluate_speculative(&build_structure(owner(8, 1, 7)), &input);
     let offloaded = evaluate_speculative(&build_structure_offloaded(owner(8, 1, 7), 0.0), &input);
     assert_eq!(offloaded.total.m.time_ms, plain.total.m.time_ms);
-    let kernels = |evaluated: &comparison::Evaluated| -> Vec<(String, Value, f32)> {
+    let kernels = |evaluated: &support::Evaluated| -> Vec<(String, Value, f32)> {
         evaluated.tree.slots.iter().zip(&evaluated.inputs).zip(&evaluated.slots).filter(|((slot, _), _)| slot.kind != HISPARSE_H2D_IO_KIND)
             .map(|((slot, input), metrics)| (slot.name.clone(), input.clone(), metrics.m.time_ms)).collect()
     };

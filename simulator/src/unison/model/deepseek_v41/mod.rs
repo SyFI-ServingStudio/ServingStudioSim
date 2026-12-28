@@ -23,7 +23,7 @@ pub mod pipeline;
 pub mod plumbing;
 pub mod stages;
 #[cfg(test)]
-mod comparison;
+mod test_support;
 #[cfg(test)]
 mod pipeline_tests;
 #[cfg(test)]

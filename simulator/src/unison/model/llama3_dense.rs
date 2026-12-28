@@ -41,7 +41,7 @@ fn build(model_name: String, model: &ModelCfg, attention_tp: u16, ffn_tp: u16, g
 mod tests {
     use super::*;
     use crate::contract::{ArchGroupInput, IterwiseUnifiedModel};
-    use crate::unison::model::arch_comparison::{contexts, group, iteration, iterwise_answers, median_eval_us, missing_profile_rows, Evaluated};
+    use crate::unison::model::test_support::{contexts, group, iteration, iterwise_answers, median_eval_us, missing_profile_rows, Evaluated};
     use crate::unison::model::golden::Golden;
 
     /// The public preset deploys 4 / 8; the others are edge cases of the same shape.
@@ -76,7 +76,7 @@ mod tests {
 
     #[test]
     fn kernels_and_layouts_match_golden() {
-        let mut golden = Golden::open("llama3_dense/kernels_and_layouts_match_original_arch");
+        let mut golden = Golden::open("llama3_dense/kernels_and_layouts");
         for (deployment, model) in deployments(&PerfApiBridge::structure_only()) {
             golden.check_kernels(&deployment, model.forward.tree());
             golden.check_answer(&deployment, iterwise_answers(&model));
@@ -87,7 +87,7 @@ mod tests {
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api"]
     fn llama3_dense_metrics_match_golden() {
-        let mut golden = Golden::open("llama3_dense/llama3_dense_metrics_match_original_arch");
+        let mut golden = Golden::open("llama3_dense/llama3_dense_metrics");
         let bridge = PerfApiBridge::new().unwrap();
         for (deployment, model) in deployments(&bridge) {
             for (name, groups) in batches() {

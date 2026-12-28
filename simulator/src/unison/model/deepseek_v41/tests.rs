@@ -1,11 +1,11 @@
-//! The two non-speculative deployments against their goldens. Method and intended differences: [`comparison`](super::comparison).
+//! The two non-speculative deployments against their goldens. Method and intended differences: [`test_support`](super::test_support).
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Instant;
 
 use super::batch::{BatchRules, EVERY_ROW, HEAD_POST_ROWS, HEAD_ROWS, LATE, RUNS, SCATTERS, SPLITS_AT_CUT};
-use super::comparison::{active_keys, check_launches, open_golden};
+use super::test_support::{active_keys, check_launches, open_golden};
 use super::model::{DeepseekV41Model, Deployment};
 use crate::arch_selector::config::ModelSpec;
 use crate::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
@@ -15,7 +15,7 @@ use crate::unison::model::deepseek_v41::data_parallel::{DeepInferEngine, Deepsee
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::PerfApiBridge;
 use crate::unison::batch::{BatchStep, RowCountSource};
-use crate::unison::model::arch_comparison::{accepted_or_why, exact_totals, iterwise_answers, missing_profile_rows, slot_keys, tree_from, Evaluated};
+use crate::unison::model::test_support::{accepted_or_why, exact_totals, iterwise_answers, missing_profile_rows, slot_keys, tree_from, Evaluated};
 use crate::unison::model::deepseek_v41::config as deepseek_v41_config;
 
 pub(super) const GPU: &str = "NVIDIA B200";
@@ -218,7 +218,7 @@ pub(super) fn evaluate(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInpu
 /// Every slot's (kind, config) is in the golden; accepted and rejected inputs, KV layout and rank counts are the same.
 #[test]
 fn structure_matches_golden() {
-    let mut golden = open_golden("structure_matches_original_arch");
+    let mut golden = open_golden("structure");
     let bridge = PerfApiBridge::structure_only();
     let demand = uniform_demand();
     for case in tensor_parallel_cases().into_iter().chain(data_parallel_cases()) {

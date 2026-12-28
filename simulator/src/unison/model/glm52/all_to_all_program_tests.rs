@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::{BuildError, PerfApiBridge};
 use crate::unison::compile::LayerFolding;
-use crate::unison::model::arch_comparison::{config_file, config_values};
+use crate::unison::model::test_support::{config_file, config_values};
 use crate::unison::model::iterwise::UnisonIterwiseModel;
 
 use super::all_to_all;

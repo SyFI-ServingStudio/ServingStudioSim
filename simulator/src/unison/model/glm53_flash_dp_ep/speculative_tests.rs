@@ -1,5 +1,5 @@
 //! Checks of the speculative deployments against their golden files; see
-//! [`arch_comparison`](crate::unison::model::arch_comparison) for the rules.
+//! [`test_support`](crate::unison::model::test_support) for the rules.
 //!
 //! The one intended difference: the DSL does not record kernels the deployment never launches (f_b / g_b once merged, glue placeholders
 //! when the fork's launches are listed one by one, launches a fused kernel replaces, the MoE main stream's second copy), while the golden
@@ -15,7 +15,7 @@ use crate::unison::model::glm53_flash_dp_ep::config::Glm53FlashDpAttnEpParallel;
 use crate::unison::model::dflash2_draft::{DraftAttention, DraftTopk};
 use crate::timing::bridge::DType;
 use crate::timing::{CostTree, PerfApiBridge};
-use crate::unison::model::arch_comparison::{accepted, speculative_answers, without_weights, Evaluated};
+use crate::unison::model::test_support::{accepted, speculative_answers, without_weights, Evaluated};
 use crate::unison::model::golden::Golden;
 use crate::unison::config_constants::ConfigConstants;
 use crate::unison::compile::LayerFolding;
@@ -197,7 +197,7 @@ fn evaluate(model: &dyn SpeculativeUnifiedModel, tree: &CostTree, batch: &Specul
 /// reject invalid batches.
 #[test]
 fn structure_and_interface_match_golden() {
-    let mut golden = Golden::open("glm53_flash_dp_ep/speculative_structure_and_interface_match_original_arch");
+    let mut golden = Golden::open("glm53_flash_dp_ep/speculative_structure_and_interface");
     let bridge = PerfApiBridge::structure_only();
     for case in fork_cases().into_iter().chain(design_cases()).chain(context_parallel_cases()) {
         for folding in [LayerFolding::AdjacentIdentical, LayerFolding::AllIdentical] {
@@ -287,19 +287,19 @@ fn compare_cases(golden_name: &str, cases: Vec<Case>) {
 #[test]
 #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib dflash2_fork_metrics -- --ignored"]
 fn dflash2_fork_metrics_match_golden() {
-    compare_cases("dflash2_fork_metrics_match_original_arch", fork_cases());
+    compare_cases("dflash2_fork_metrics", fork_cases());
 }
 
 #[test]
 #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib dflash2_design_metrics -- --ignored"]
 fn dflash2_design_metrics_match_golden() {
-    compare_cases("dflash2_design_metrics_match_original_arch", design_cases());
+    compare_cases("dflash2_design_metrics", design_cases());
 }
 
 #[test]
 #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib dflash2_context_parallel_metrics -- --ignored"]
 fn dflash2_context_parallel_metrics_match_golden() {
-    compare_cases("dflash2_context_parallel_metrics_match_original_arch", context_parallel_cases());
+    compare_cases("dflash2_context_parallel_metrics", context_parallel_cases());
 }
 
 /// Time of one evaluation (including turning the scheduler's input into a batch): the median. Prints only,

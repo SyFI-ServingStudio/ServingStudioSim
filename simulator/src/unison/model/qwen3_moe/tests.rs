@@ -10,7 +10,7 @@ use crate::contract::{ArchGroupInput, AttnArchInput, AttnLayerwiseModel, FfnArch
 use crate::arch_selector::config::RoutingKind;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::{CostManifestDoc, PerfApiBridge};
-use crate::unison::model::arch_comparison::{comparison_bridge, contexts, group, hub_file, iteration, iterwise_answers, median_eval_us, missing_profile_rows, section_evaluated, tree_from, Evaluated};
+use crate::unison::model::test_support::{golden_bridge, contexts, group, hub_file, iteration, iterwise_answers, median_eval_us, missing_profile_rows, section_evaluated, tree_from, Evaluated};
 use crate::unison::model::golden::Golden;
 use crate::unison::model::iterwise::UnisonIterwiseModel;
 use crate::unison::model::qwen3_moe::config::{MoeModelCfg, Qwen3AttnParallel, Qwen3FfnMoeParallel, Qwen3Fp8FfnMoeParallel, Qwen3MoeFp8Parallel, Qwen3MoeParallel, Qwen3VllmMoeParallel};
@@ -99,7 +99,7 @@ fn batches_around_the_fused_limit() -> Vec<(String, Vec<ArchGroupInput>)> {
 
 #[test]
 fn iterwise_kernels_and_layouts_match_golden() {
-    let mut golden = Golden::open("qwen3_moe/iterwise_kernels_and_layouts_match_original_arch");
+    let mut golden = Golden::open("qwen3_moe/iterwise_kernels_and_layouts");
     for (name, model) in deployments(false, &PerfApiBridge::structure_only()) {
         golden.check_kernels(&name, model.forward.tree());
         golden.check_answer(&name, iterwise_answers(&model));
@@ -110,7 +110,7 @@ fn iterwise_kernels_and_layouts_match_golden() {
 #[test]
 #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 popularity"]
 fn qwen3_moe_metrics_match_golden() {
-    let mut golden = Golden::open("qwen3_moe/qwen3_moe_metrics_match_original_arch");
+    let mut golden = Golden::open("qwen3_moe/qwen3_moe_metrics");
     for (name, model) in deployments(true, &PerfApiBridge::new().unwrap()) {
         let mut batches: Vec<(String, Vec<ArchGroupInput>)> = batches().into_iter().map(|(batch_name, groups)| (batch_name.to_string(), groups)).collect();
         if model.num_attn_dp_groups() == 1 {
@@ -200,7 +200,7 @@ fn compare_sections(golden: &mut Golden, context: &str, document: &CostManifestD
 
 #[test]
 fn layerwise_kernels_and_transfers_match_golden() {
-    let mut golden = Golden::open("qwen3_moe/layerwise_kernels_and_transfers_match_original_arch");
+    let mut golden = Golden::open("qwen3_moe/layerwise_kernels_and_transfers");
     let bridge = PerfApiBridge::structure_only();
     for (fp8, tp) in ATTENTION_DEPLOYMENTS {
         let model = attention_model(fp8, tp, &bridge);
@@ -220,7 +220,7 @@ fn layerwise_kernels_and_transfers_match_golden() {
 #[test]
 #[ignore = "需要 profile.db 和 Python perf_api"]
 fn qwen3_layerwise_metrics_match_golden() {
-    let mut golden = Golden::open("qwen3_moe/qwen3_layerwise_metrics_match_original_arch");
+    let mut golden = Golden::open("qwen3_moe/qwen3_layerwise_metrics");
     let bridge = PerfApiBridge::new().unwrap();
     for (fp8, tp) in ATTENTION_DEPLOYMENTS {
         let model = attention_model(fp8, tp, &bridge);
@@ -236,7 +236,7 @@ fn qwen3_layerwise_metrics_match_golden() {
     for (fp8, tp, ep) in FFN_DEPLOYMENTS {
         for random_routing in [false, true] {
             let deployment = format!("ffn fp8={fp8} tp{tp} ep{ep} random={random_routing}");
-            let bridge = comparison_bridge(&deployment, |bridge| drop(ffn_model(fp8, tp, ep, random_routing, bridge)));
+            let bridge = golden_bridge(&deployment, |bridge| drop(ffn_model(fp8, tp, ep, random_routing, bridge)));
             let model = ffn_model(fp8, tp, ep, random_routing, &bridge);
             let document = model.cost_log_manifest();
             let last = model.num_layers() as usize - 1;

@@ -256,8 +256,6 @@ pub(crate) fn normalize_dp_dspark_input(
                             full_graph: in_graph,
                             // Draft layers have no `mhc_stream` (`dspark.py:128-138`).
                             mhc_overlap: false,
-                            write_kv_only: false,
-                            kv_written: false,
                         },
                     },
                 }

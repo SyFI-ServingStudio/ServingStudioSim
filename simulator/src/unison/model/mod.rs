@@ -7,7 +7,7 @@ pub mod dspark_draft;
 pub mod ergo;
 pub mod expert_exchange;
 #[cfg(test)]
-pub(super) mod arch_comparison;
+pub(super) mod test_support;
 #[cfg(test)]
 mod coupling_tests;
 #[cfg(test)]

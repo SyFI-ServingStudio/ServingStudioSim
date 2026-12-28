@@ -765,7 +765,7 @@ pub(super) mod tests {
     use super::*;
     use crate::contract::ArchGroupInput;
     use crate::timing::routing::RoutingDistribution;
-    use crate::unison::model::arch_comparison::{hub_file, iterwise_answers, Evaluated};
+    use crate::unison::model::test_support::{hub_file, iterwise_answers, Evaluated};
     use crate::unison::model::golden::Golden;
 
     pub(in super::super) fn model_cfg(name: &str) -> Glm53FlashModelCfg {
@@ -811,7 +811,7 @@ pub(super) mod tests {
 
     #[test]
     fn kernel_counts_match_golden() {
-        let mut golden = Golden::open("glm53_flash_dp_ep/kernel_counts_match_original_arch");
+        let mut golden = Golden::open("glm53_flash_dp_ep/kernel_counts");
         let bridge = PerfApiBridge::structure_only();
         for (checkpoint, dp_size) in DEPLOYMENTS {
             for folding in FOLDINGS {
@@ -883,7 +883,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
     fn metrics_match_golden() {
-        let mut golden = Golden::open("glm53_flash_dp_ep/metrics_match_original_arch").ignoring_idle_slots();
+        let mut golden = Golden::open("glm53_flash_dp_ep/metrics").ignoring_idle_slots();
         let bridge = PerfApiBridge::new().unwrap();
         for (checkpoint, dp_size) in DEPLOYMENTS {
             for folding in FOLDINGS {
@@ -914,7 +914,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
     fn short_decode_metrics_match_golden() {
-        let mut golden = Golden::open("glm53_flash_dp_ep/short_decode_metrics_match_original_arch").ignoring_idle_slots();
+        let mut golden = Golden::open("glm53_flash_dp_ep/short_decode_metrics").ignoring_idle_slots();
         let bridge = PerfApiBridge::new().unwrap();
         for (checkpoint, dp_size) in DEPLOYMENTS {
             let model = build_model(checkpoint, dp_size, LayerFolding::AllIdentical, true, &bridge);

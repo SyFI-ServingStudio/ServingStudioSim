@@ -7,7 +7,7 @@ use crate::contract::kv_layout::KvCacheLayout;
 use crate::contract::SpeculativeUnifiedModel;
 use crate::timing::{BuildError, CostTree, PerfApiBridge};
 use crate::unison::compile::LayerFolding;
-use crate::unison::model::arch_comparison::{config_values, group, iteration, slot_multipliers, Evaluated};
+use crate::unison::model::test_support::{config_values, group, iteration, slot_multipliers, Evaluated};
 use crate::unison::model::dflash2_draft::Dflash2DraftChain;
 
 use super::config::Glm52MtpMode;

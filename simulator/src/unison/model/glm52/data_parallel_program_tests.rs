@@ -5,7 +5,7 @@ use serde_json::json;
 use crate::contract::{IterwiseUnifiedModel, SpeculativeUnifiedModel};
 use crate::timing::{BuildError, PerfApiBridge};
 use crate::unison::compile::LayerFolding;
-use crate::unison::model::arch_comparison::{group, iteration, Evaluated};
+use crate::unison::model::test_support::{group, iteration, Evaluated};
 use crate::unison::model::expert_exchange::ExpertExchange;
 use crate::unison::op::hisparse::HisparseConfig;
 

@@ -1,4 +1,4 @@
-//! Tests against the golden, by the rules in [`arch_comparison`](crate::unison::model::arch_comparison). The Input of slots that did not
+//! Tests against the golden, by the rules in [`test_support`](crate::unison::model::test_support). The Input of slots that did not
 //! run is not compared for the shared experts and the router: the golden has 0 rows there, the DSL logs the rows a run would use.
 
 use std::collections::BTreeSet;
@@ -14,7 +14,7 @@ use crate::timing::routing::RoutingDistribution;
 use crate::timing::{CostTree, PerfApiBridge};
 use crate::unison::config_constants::ConfigConstants;
 use crate::unison::compile::LayerFolding;
-use crate::unison::model::arch_comparison::{accepted_or_why, exact_totals, missing_profile_rows, speculative_answers, Evaluated};
+use crate::unison::model::test_support::{accepted_or_why, exact_totals, missing_profile_rows, speculative_answers, Evaluated};
 use crate::unison::model::golden::Golden;
 
 /// The two aligned deployments (`presets/alignment/kimi_k31_pro_nvfp4_*`).
@@ -98,7 +98,7 @@ fn build_model(deployment: &Deployment, uses_corpus: bool, bridge: &PerfApiBridg
 /// The kernels (kind, config, count), the KV layout and the deployment facts of both deployments.
 #[test]
 fn structure_matches_golden() {
-    let mut golden = Golden::open("kimi_k31/structure_matches_original_arch");
+    let mut golden = Golden::open("kimi_k31/structure");
     let bridge = PerfApiBridge::structure_only();
     for deployment in &DEPLOYMENTS {
         let model = build_model(deployment, false, &bridge);
@@ -178,7 +178,7 @@ fn batches(dp_size: u16) -> Vec<(&'static str, SpeculativeArchInput)> {
 /// The same inputs are accepted and rejected as in the golden.
 #[test]
 fn check_input_matches_golden() {
-    let mut golden = Golden::open("kimi_k31/check_input_matches_original_arch");
+    let mut golden = Golden::open("kimi_k31/check_input");
     let bridge = PerfApiBridge::structure_only();
     for deployment in &DEPLOYMENTS {
         let model = build_model(deployment, false, &bridge);
@@ -239,7 +239,7 @@ fn evaluate(model: &dyn SpeculativeUnifiedModel, tree: &CostTree, input: &Specul
 #[test]
 #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus：PYTHONPATH=<worktree> cargo test --lib unison::model::kimi_k31 -- --ignored"]
 fn metrics_match_golden() {
-    let mut golden = Golden::open("kimi_k31/metrics_match_original_arch").ignoring_zero_row_inputs_of(&["gemm_fp32_output", "silu_and_mul", "single_gemm"]);
+    let mut golden = Golden::open("kimi_k31/metrics").ignoring_zero_row_inputs_of(&["gemm_fp32_output", "silu_and_mul", "single_gemm"]);
     let bridge = PerfApiBridge::new().unwrap();
     for deployment in &DEPLOYMENTS {
         let model = build_model(deployment, true, &bridge);

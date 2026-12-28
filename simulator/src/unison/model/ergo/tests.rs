@@ -1,4 +1,4 @@
-//! Compares with the goldens by the rules in [`arch_comparison`](crate::unison::model::arch_comparison), Inputs of idle slots included.
+//! Compares with the goldens by the rules in [`test_support`](crate::unison::model::test_support), Inputs of idle slots included.
 
 use std::path::Path;
 
@@ -11,7 +11,7 @@ use crate::unison::model::ergo::config::{DEFAULT_FUSED_AG_MIN_ROWS, DEFAULT_FUSE
 use crate::common::Fabric;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::CostNode;
-use crate::unison::model::arch_comparison::{iterwise_answers, median_eval_us, median_us, priced_or_structure, speculative_answers, tree_from, Evaluated};
+use crate::unison::model::test_support::{iterwise_answers, median_eval_us, median_us, priced_or_structure, speculative_answers, tree_from, Evaluated};
 use crate::unison::model::golden::Golden;
 use crate::unison::model::pipeline::pp_indices;
 
@@ -282,7 +282,7 @@ fn rejected_iterwise_inputs() -> Vec<UnifiedArchInput> {
 
 #[test]
 fn structure_matches_golden_without_draft() {
-    let mut golden = Golden::open("ergo/structure_matches_original_without_draft");
+    let mut golden = Golden::open("ergo/structure_without_draft");
     compare_without_draft(&mut golden, &PerfApiBridge::structure_only(), &uniform_demand(&load_target()));
     golden.finish();
 }
@@ -290,14 +290,14 @@ fn structure_matches_golden_without_draft() {
 #[test]
 #[ignore = "需要 profile_db 和录制的路由：HF_HUB_CACHE=<hub> PYTHONPATH=<worktree> cargo test --lib unison::model::ergo -- --ignored"]
 fn metrics_match_golden_without_draft() {
-    let mut golden = Golden::open("ergo/metrics_match_original_without_draft");
+    let mut golden = Golden::open("ergo/metrics_without_draft");
     compare_without_draft(&mut golden, &PerfApiBridge::new().unwrap(), &uniform_demand(&load_target()));
     golden.finish();
 }
 
 #[test]
 fn structure_matches_golden_with_draft() {
-    let mut golden = Golden::open("ergo/structure_matches_original_with_draft");
+    let mut golden = Golden::open("ergo/structure_with_draft");
     let (bridge, demand) = (PerfApiBridge::structure_only(), uniform_demand(&load_target()));
     compare_with_draft(&mut golden, "spec k=8", speculative_deployments(), &load_draft(), &bridge, &demand);
     // A block that is not full, and MXFP8 draft layers.
@@ -310,7 +310,7 @@ fn structure_matches_golden_with_draft() {
 #[test]
 #[ignore = "需要 profile_db"]
 fn metrics_match_golden_with_draft() {
-    let mut golden = Golden::open("ergo/metrics_match_original_with_draft");
+    let mut golden = Golden::open("ergo/metrics_with_draft");
     let bridge = PerfApiBridge::new().unwrap();
     compare_with_draft(&mut golden, "corpus", speculative_deployments(), &load_draft(), &bridge, &corpus_demand(&load_target(), 9));
     compare_with_draft(&mut golden, "uniform", speculative_deployments(), &load_draft(), &bridge, &uniform_demand(&load_target()));
@@ -319,7 +319,7 @@ fn metrics_match_golden_with_draft() {
 
 #[test]
 fn pipeline_structure_matches_golden() {
-    let mut golden = Golden::open("ergo/pipeline_structure_matches_original");
+    let mut golden = Golden::open("ergo/pipeline_structure");
     compare_pipelines(&mut golden, &PerfApiBridge::structure_only(), &uniform_demand(&load_target()));
     golden.finish();
 }
@@ -327,7 +327,7 @@ fn pipeline_structure_matches_golden() {
 #[test]
 #[ignore = "需要 profile_db"]
 fn pipeline_metrics_match_golden() {
-    let mut golden = Golden::open("ergo/pipeline_metrics_match_original");
+    let mut golden = Golden::open("ergo/pipeline_metrics");
     compare_pipelines(&mut golden, &PerfApiBridge::new().unwrap(), &uniform_demand(&load_target()));
     golden.finish();
 }

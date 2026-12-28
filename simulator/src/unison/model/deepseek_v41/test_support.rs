@@ -6,7 +6,7 @@
 use crate::timing::{LeafMetrics, PerfApiBridge, SlotInput};
 use crate::unison::batch::IterationBatch;
 use crate::unison::compile::CompiledProgram;
-use crate::unison::model::arch_comparison::{slot_keys, Evaluated};
+use crate::unison::model::test_support::{slot_keys, Evaluated};
 use crate::unison::model::golden::Golden;
 use crate::unison::trace::mixed_durations;
 

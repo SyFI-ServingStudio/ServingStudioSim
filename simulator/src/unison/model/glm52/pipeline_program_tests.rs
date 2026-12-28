@@ -3,7 +3,7 @@
 use crate::contract::IterwiseUnifiedModel;
 use crate::timing::{BuildError, CostTree, LeafMetrics, PerfApiBridge};
 use crate::unison::compile::LayerFolding;
-use crate::unison::model::arch_comparison::{group, iteration};
+use crate::unison::model::test_support::{group, iteration};
 use crate::unison::model::pipeline::Pipeline;
 
 use super::pipeline::{self, Batches, Glm52VllmNvfp4PpParallel};

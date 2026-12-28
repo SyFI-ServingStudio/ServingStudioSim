@@ -245,8 +245,6 @@ pub(crate) fn normalize_dspark_input(
             full_graph: graph.is_some(),
             // Draft layers have no `mhc_stream` (`dspark.py:128-138`).
             mhc_overlap: false,
-            write_kv_only: false,
-            kv_written: false,
         },
     };
     Ok((target, step.decode.len() as u32, draft, plumbing))

@@ -1,11 +1,11 @@
-//! TP + DSpark, DP + DSpark (vLLM) and DP + DFlash (DeepInfer) against their goldens. See [`comparison`](super::comparison).
+//! TP + DSpark, DP + DSpark (vLLM) and DP + DFlash (DeepInfer) against their goldens. See [`test_support`](super::test_support).
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Instant;
 
 use super::batch::{CONTEXT_ROWS, DRAFT, LATE, REJECTION_ROWS, SAMPLED_ROWS, STEP_REQUESTS, TARGET_ROWS};
-use super::comparison::{active_keys, check_launches, open_golden};
+use super::test_support::{active_keys, check_launches, open_golden};
 use super::model::{DeepseekV41SpeculativeModel, Deployment};
 use super::tests::{corpus_demand, deepinfer_engine, model_cfg, uniform_demand, DSPARK_CAPTURE, GPU};
 use crate::arch_selector::routing::resolve_routing_source;
@@ -20,7 +20,7 @@ use crate::arch_selector::config::RoutingKind;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::PerfApiBridge;
 use crate::unison::batch::{BatchStep, RowCountSource};
-use crate::unison::model::arch_comparison::{accepted_or_why, exact_totals, missing_profile_rows, slot_keys, speculative_answers, tree_from, Evaluated};
+use crate::unison::model::test_support::{accepted_or_why, exact_totals, missing_profile_rows, slot_keys, speculative_answers, tree_from, Evaluated};
 use crate::unison::model::deepseek_v41::config as deepseek_v41_config;
 
 const DRAFT_TOKENS: u32 = 5;
@@ -187,7 +187,7 @@ fn evaluate(model: &dyn SpeculativeUnifiedModel, input: &SpeculativeArchInput) -
 
 #[test]
 fn speculative_structure_matches_golden() {
-    let mut golden = open_golden("speculative_structure_matches_original_arch");
+    let mut golden = open_golden("speculative_structure");
     let bridge = PerfApiBridge::structure_only();
     let demand = uniform_demand();
     for case in cases() {

@@ -1,4 +1,4 @@
-//! Checks of the pipeline-parallel deployments against the golden files; see `arch_comparison` for the rules.
+//! Checks of the pipeline-parallel deployments against the golden files; see `test_support` for the rules.
 
 use serde_json::json;
 
@@ -11,7 +11,7 @@ use crate::timing::routing::RoutingDistribution;
 use crate::timing::PerfApiBridge;
 use crate::unison::config_constants::ConfigConstants;
 use crate::unison::compile::LayerFolding;
-use crate::unison::model::arch_comparison::{comparison_bridge, config_file, contexts, group, hub_file, iteration, iterwise_answers, median_eval_us, without_weights, Evaluated};
+use crate::unison::model::test_support::{golden_bridge, config_file, contexts, group, hub_file, iteration, iterwise_answers, median_eval_us, without_weights, Evaluated};
 use crate::unison::model::golden::Golden;
 use crate::unison::model::pipeline::Pipeline;
 
@@ -50,7 +50,7 @@ fn build(config: &str, parallel: &Glm53FlashVllmFp8PpParallel, demand: &ExpertDe
 
 #[test]
 fn structure_matches_golden() {
-    let mut golden = Golden::open("glm53_flash_tp/pipeline_structure_matches_original");
+    let mut golden = Golden::open("glm53_flash_tp/pipeline_structure");
     let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(288), 1);
     for config in ["glm53_flash.json", "glm53_flash_nvfp4.json"] {
         for (name, parallel) in deployments() {
@@ -89,10 +89,10 @@ fn batches() -> Vec<(&'static str, ArchGroupInput)> {
 #[test]
 #[ignore = "要 profile.db"]
 fn metrics_match_golden() {
-    let mut golden = Golden::open("glm53_flash_tp/pipeline_metrics_match_original").ignoring_zero_row_inputs_of(&["gemm_fp32_output", "elementwise", "fp8_per_token_group_quant", "nvfp4_quant", "nvfp4_fused_moe"]);
+    let mut golden = Golden::open("glm53_flash_tp/pipeline_metrics").ignoring_zero_row_inputs_of(&["gemm_fp32_output", "elementwise", "fp8_per_token_group_quant", "nvfp4_quant", "nvfp4_fused_moe"]);
     let demand = ExpertDemand::corpus(&hub_file(FP8_CORPUS), 1, 0..42).unwrap();
     for (name, parallel) in deployments() {
-        let bridge = comparison_bridge(name, |bridge| drop(build("glm53_flash.json", &parallel, &demand, bridge)));
+        let bridge = golden_bridge(name, |bridge| drop(build("glm53_flash.json", &parallel, &demand, bridge)));
         let model = build("glm53_flash.json", &parallel, &demand, &bridge);
         for (batch_name, group) in batches() {
             let batch = iteration(1, &[group]);

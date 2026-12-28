@@ -1,13 +1,13 @@
-//! Pipelines against their goldens: slots, totals, bytes between stages, input checks, KV layout. See [`comparison`](super::comparison).
+//! Pipelines against their goldens: slots, totals, bytes between stages, input checks, KV layout. See [`test_support`](super::test_support).
 
 use std::collections::BTreeSet;
 
 use serde_json::json;
 
-use super::comparison::{active_keys, open_golden};
+use super::test_support::{active_keys, open_golden};
 use super::pipeline::Pipeline;
 use crate::unison::config_constants::ConfigConstants;
-use crate::unison::model::arch_comparison::{accepted_or_why, comparison_bridge, iterwise_answers, missing_profile_rows, slot_keys, tree_from};
+use crate::unison::model::test_support::{accepted_or_why, golden_bridge, iterwise_answers, missing_profile_rows, slot_keys, tree_from};
 use super::tests::{corpus_demand, deepinfer_engine, deferred_groups, evaluate, group, groups, input, median_us, model_cfg, uniform_demand, DSPARK_CAPTURE, GPU};
 use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::unison::model::deepseek_v41::engram_fetch::EngramFetch;
@@ -97,7 +97,7 @@ fn batches(case: &Case) -> Vec<(String, UnifiedArchInput)> {
 
 #[test]
 fn pipeline_structure_and_hop_bytes_match_golden() {
-    let mut golden = open_golden("pipeline_structure_and_hop_bytes_match_original_arch");
+    let mut golden = open_golden("pipeline_structure_and_hop_bytes");
     let bridge = PerfApiBridge::structure_only();
     let demand = uniform_demand();
     for case in cases() {
@@ -144,7 +144,7 @@ fn metrics_match(name: &str, selected: impl Fn(&Case) -> bool) {
     let mut golden = open_golden(name);
     let demand = corpus_demand(DSPARK_CAPTURE, 1);
     for case in cases().into_iter().filter(selected) {
-        let bridge = comparison_bridge(&case.name, |bridge| drop(build_model(&case, &demand, bridge)));
+        let bridge = golden_bridge(&case.name, |bridge| drop(build_model(&case, &demand, bridge)));
         let model = build_model(&case, &demand, &bridge);
         let mut never = BTreeSet::new();
         let mut parts: Vec<(String, &dyn IterwiseUnifiedModel)> = vec![("whole".into(), &model)];

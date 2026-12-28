@@ -242,8 +242,7 @@ fn a_call_spelled_several_ways() {
     );
 }
 
-/// A hand-written arch lists an alternative apart (the same kernels off the auxiliary
-/// stream); the recording has no other name for it, or does not run it.
+/// A location no call reaches, and that carries no rows, is dropped.
 #[test]
 fn an_unreached_location_without_rows_is_dropped() {
     let rules = map(&[

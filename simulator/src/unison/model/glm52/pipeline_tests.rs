@@ -6,7 +6,7 @@ use crate::contract::IterwiseUnifiedModel;
 use crate::unison::model::glm52::pipeline::Glm52VllmNvfp4PpParallel;
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
-use crate::unison::model::arch_comparison::{comparison_bridge, iteration, iterwise_answers, median_eval_us, Evaluated};
+use crate::unison::model::test_support::{golden_bridge, iteration, iterwise_answers, median_eval_us, Evaluated};
 use crate::unison::model::golden::Golden;
 use crate::unison::model::pipeline::Pipeline;
 
@@ -25,7 +25,7 @@ fn build(pp_size: u16, max_model_len: u32, routing: Routing, bridge: &PerfApiBri
 
 #[test]
 fn pipeline_structure_matches_golden() {
-    let mut golden = Golden::open("glm52/pipeline_structure_matches_original");
+    let mut golden = Golden::open("glm52/pipeline_structure");
     for pp_size in [2, 4, 5, 8, 26, 78] {
         let model = build(pp_size, 131_072, Routing::Uniform, &PerfApiBridge::structure_only());
         let context = format!("pp{pp_size}");
@@ -50,11 +50,11 @@ fn pipeline_structure_matches_golden() {
 #[test]
 #[ignore = "要 profile.db"]
 fn pipeline_metrics_match_golden() {
-    let mut golden = Golden::open("glm52/pipeline_metrics_match_original");
+    let mut golden = Golden::open("glm52/pipeline_metrics");
     for (pp_size, max_model_len) in [(4, 8_192), (4, 131_072), (8, 131_072), (8, 1_048_576)] {
         let routing = Routing::Popularity(POPULARITY);
         let deployment = format!("pp{pp_size} max_model_len={max_model_len}");
-        let bridge = comparison_bridge(&deployment, |bridge| drop(build(pp_size, max_model_len, routing, bridge)));
+        let bridge = golden_bridge(&deployment, |bridge| drop(build(pp_size, max_model_len, routing, bridge)));
         let model = build(pp_size, max_model_len, routing, &bridge);
         for (batch_name, group) in batches(max_model_len) {
             let batch = iteration(1, &[group]);

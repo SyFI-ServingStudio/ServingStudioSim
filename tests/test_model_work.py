@@ -4234,7 +4234,7 @@ def test_inkling_location_map_consumes_every_semantic_once(
     assert location_map["arch_types"] == ["inkling_vllm_nvfp4_rel_attn_moe"]
     # The set is checked against the compiled tree by the Rust test
     # `necessary_work_map_covers_the_compiled_locations` in
-    # `simulator/src/arch/inkling_vllm_nvfp4_rel_attn_moe.rs`.
+    # `simulator/src/unison/model/inkling.rs`.
     locations = [row["location"] for row in location_map["locations"]]
     mapped = [semantic for row in location_map["locations"] for semantic in row["semantics"]]
     assert len(locations) == len(set(locations)) == location_count

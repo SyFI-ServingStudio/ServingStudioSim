@@ -7,7 +7,7 @@ use super::*;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::PerfApiBridge;
-use crate::unison::model::arch_comparison::config_file;
+use crate::unison::model::test_support::config_file;
 
 /// The mixer's down projection makes the 320 low-rank columns and, when a sublayer output is still to be injected, one logit per
 /// stream (4) padded to 16; the last mixer has nothing to inject.

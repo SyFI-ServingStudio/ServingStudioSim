@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 /// Modules every model may use. They must not reference a model themselves.
 const SHARED: [&str; 14] = [
-    "arch_comparison", "coupling_tests", "dflash2_draft", "dspark_draft", "expert_exchange", "glm53_flash_config", "glm53_flash_weights", "golden", "gqa_blocks", "grouped_experts",
+    "test_support", "coupling_tests", "dflash2_draft", "dspark_draft", "expert_exchange", "glm53_flash_config", "glm53_flash_weights", "golden", "gqa_blocks", "grouped_experts",
     "iterwise", "llama3_config", "pipeline", "query_shard",
 ];
 

@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::arch_comparison::{config_values, exact_totals, slot_multipliers, Evaluated};
+use super::test_support::{config_values, exact_totals, slot_multipliers, Evaluated};
 use crate::timing::{CostTree, CoverageFlags, LeafMetrics};
 
 /// Records instead of checking. Only an explicit `just update-arch-golden` sets it.
@@ -154,7 +154,7 @@ fn write(name: &str, document: &Document) {
     std::fs::write(path(name), encoder.finish().unwrap()).unwrap();
 }
 
-// ───────────────────────── one side of the comparison ─────────────────────────
+// ───────────────────────── what a program computed ─────────────────────────
 
 /// A kernel without a profile row runs too: its result is zero, flagged as not covered.
 fn ran(metrics: &LeafMetrics) -> bool {

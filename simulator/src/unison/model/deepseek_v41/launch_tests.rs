@@ -14,7 +14,7 @@ use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::PerfApiBridge;
 use crate::unison::batch::IterationBatch;
 use crate::unison::compile::CompiledProgram;
-use crate::unison::model::arch_comparison::{config_values, slot_multipliers};
+use crate::unison::model::test_support::{config_values, slot_multipliers};
 
 pub(super) const GPU: &str = "NVIDIA B200";
 

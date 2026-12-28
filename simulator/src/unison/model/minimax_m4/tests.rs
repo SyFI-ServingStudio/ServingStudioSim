@@ -1,4 +1,4 @@
-//! Golden tests, by the rules in [`arch_comparison`](crate::unison::model::arch_comparison); slots that did not run log the same Input.
+//! Golden tests, by the rules in [`test_support`](crate::unison::model::test_support); slots that did not run log the same Input.
 
 use std::path::Path;
 
@@ -12,7 +12,7 @@ use crate::unison::model::minimax_m4::config::{expert_placement, nvfp4_expert_by
 use crate::timing::expert_placement::SlotPlacement;
 use crate::timing::routing::RoutingDistribution;
 use crate::arch_selector::config::RoutingKind;
-use crate::unison::model::arch_comparison::{call_configs, call_inputs, call_ran, iterwise_answers, median_eval_us, median_us, priced_or_structure, speculative_answers, tree_from, Evaluated};
+use crate::unison::model::test_support::{call_configs, call_inputs, call_ran, iterwise_answers, median_eval_us, median_us, priced_or_structure, speculative_answers, tree_from, Evaluated};
 use crate::unison::model::golden::Golden;
 use crate::unison::model::minimax_m4::attention::{index_key_bytes, DcpExchange};
 
@@ -619,7 +619,7 @@ fn compare_deployments(golden: &mut Golden, deployments: Vec<(String, MinimaxM4P
 
 #[test]
 fn tensor_parallel_structure_matches_golden() {
-    let mut golden = Golden::open("minimax_m4/tensor_parallel_structure_matches_original");
+    let mut golden = Golden::open("minimax_m4/tensor_parallel_structure");
     let bridge = PerfApiBridge::structure_only();
     compare_deployments(&mut golden, tensor_parallel_deployments(0), &bridge);
     compare_deployments(&mut golden, tensor_parallel_deployments(7), &bridge);
@@ -630,7 +630,7 @@ fn tensor_parallel_structure_matches_golden() {
 #[test]
 #[ignore = "需要 profile_db：PYTHONPATH=<worktree> cargo test --lib unison::model::minimax_m4 -- --ignored"]
 fn tensor_parallel_metrics_match_golden_without_draft() {
-    let mut golden = Golden::open("minimax_m4/tensor_parallel_metrics_match_original_without_draft");
+    let mut golden = Golden::open("minimax_m4/tensor_parallel_metrics_without_draft");
     compare_deployments(&mut golden, tensor_parallel_deployments(0), &PerfApiBridge::new().unwrap());
     golden.finish();
 }
@@ -638,14 +638,14 @@ fn tensor_parallel_metrics_match_golden_without_draft() {
 #[test]
 #[ignore = "需要 profile_db"]
 fn tensor_parallel_metrics_match_golden_with_draft() {
-    let mut golden = Golden::open("minimax_m4/tensor_parallel_metrics_match_original_with_draft");
+    let mut golden = Golden::open("minimax_m4/tensor_parallel_metrics_with_draft");
     compare_deployments(&mut golden, tensor_parallel_deployments(7), &PerfApiBridge::new().unwrap());
     golden.finish();
 }
 
 #[test]
 fn data_parallel_structure_matches_golden() {
-    let mut golden = Golden::open("minimax_m4/data_parallel_structure_matches_original");
+    let mut golden = Golden::open("minimax_m4/data_parallel_structure");
     let bridge = PerfApiBridge::structure_only();
     compare_deployments(&mut golden, data_parallel_deployments(0), &bridge);
     compare_deployments(&mut golden, data_parallel_deployments(7), &bridge);
@@ -655,7 +655,7 @@ fn data_parallel_structure_matches_golden() {
 #[test]
 #[ignore = "需要 profile_db"]
 fn data_parallel_metrics_match_golden() {
-    let mut golden = Golden::open("minimax_m4/data_parallel_metrics_match_original");
+    let mut golden = Golden::open("minimax_m4/data_parallel_metrics");
     let bridge = PerfApiBridge::new().unwrap();
     compare_deployments(&mut golden, data_parallel_deployments(0), &bridge);
     compare_deployments(&mut golden, data_parallel_deployments(7), &bridge);
@@ -664,7 +664,7 @@ fn data_parallel_metrics_match_golden() {
 
 #[test]
 fn owner_structure_matches_golden() {
-    let mut golden = Golden::open("minimax_m4/owner_structure_matches_original");
+    let mut golden = Golden::open("minimax_m4/owner_structure");
     let bridge = PerfApiBridge::structure_only();
     compare_deployments(&mut golden, owner_deployments(0), &bridge);
     compare_deployments(&mut golden, owner_deployments(7), &bridge);
@@ -674,7 +674,7 @@ fn owner_structure_matches_golden() {
 #[test]
 #[ignore = "需要 profile_db"]
 fn owner_metrics_match_golden() {
-    let mut golden = Golden::open("minimax_m4/owner_metrics_match_original");
+    let mut golden = Golden::open("minimax_m4/owner_metrics");
     let bridge = PerfApiBridge::new().unwrap();
     compare_deployments(&mut golden, owner_deployments(0), &bridge);
     compare_deployments(&mut golden, owner_deployments(7), &bridge);
@@ -688,7 +688,7 @@ fn decode_context_parallel_deployments() -> Vec<(String, MinimaxM4Parallel)> {
 
 #[test]
 fn decode_context_parallel_structure_matches_golden() {
-    let mut golden = Golden::open("minimax_m4/decode_context_parallel_structure_matches_original");
+    let mut golden = Golden::open("minimax_m4/decode_context_parallel_structure");
     compare_deployments(&mut golden, decode_context_parallel_deployments(), &PerfApiBridge::structure_only());
     golden.finish();
 }
@@ -696,7 +696,7 @@ fn decode_context_parallel_structure_matches_golden() {
 #[test]
 #[ignore = "需要 profile_db"]
 fn decode_context_parallel_metrics_match_golden() {
-    let mut golden = Golden::open("minimax_m4/decode_context_parallel_metrics_match_original");
+    let mut golden = Golden::open("minimax_m4/decode_context_parallel_metrics");
     compare_deployments(&mut golden, decode_context_parallel_deployments(), &PerfApiBridge::new().unwrap());
     golden.finish();
 }
@@ -727,7 +727,7 @@ fn compare_context_parallel(golden: &mut Golden, bridge: &PerfApiBridge) {
 
 #[test]
 fn context_parallel_structure_matches_golden() {
-    let mut golden = Golden::open("minimax_m4/context_parallel_structure_matches_original");
+    let mut golden = Golden::open("minimax_m4/context_parallel_structure");
     compare_context_parallel(&mut golden, &PerfApiBridge::structure_only());
     golden.finish();
 }
@@ -735,7 +735,7 @@ fn context_parallel_structure_matches_golden() {
 #[test]
 #[ignore = "需要 profile_db"]
 fn context_parallel_metrics_match_golden() {
-    let mut golden = Golden::open("minimax_m4/context_parallel_metrics_match_original");
+    let mut golden = Golden::open("minimax_m4/context_parallel_metrics");
     compare_context_parallel(&mut golden, &PerfApiBridge::new().unwrap());
     golden.finish();
 }
@@ -765,7 +765,7 @@ fn compare_tier_reads(golden: &mut Golden, bridge: &PerfApiBridge) {
 
 #[test]
 fn tier_reads_match_golden() {
-    let mut golden = Golden::open("minimax_m4/tier_reads_match_original");
+    let mut golden = Golden::open("minimax_m4/tier_reads");
     compare_tier_reads(&mut golden, &PerfApiBridge::structure_only());
     golden.finish();
 }
@@ -773,7 +773,7 @@ fn tier_reads_match_golden() {
 #[test]
 #[ignore = "needs profile_db"]
 fn tier_read_metrics_match_golden() {
-    let mut golden = Golden::open("minimax_m4/tier_read_metrics_match_original");
+    let mut golden = Golden::open("minimax_m4/tier_read_metrics");
     compare_tier_reads(&mut golden, &PerfApiBridge::new().unwrap());
     golden.finish();
 }
@@ -820,7 +820,7 @@ fn compare_pipelines(golden: &mut Golden, bridge: &PerfApiBridge) {
 
 #[test]
 fn pipeline_structure_matches_golden() {
-    let mut golden = Golden::open("minimax_m4/pipeline_structure_matches_original");
+    let mut golden = Golden::open("minimax_m4/pipeline_structure");
     compare_pipelines(&mut golden, &PerfApiBridge::structure_only());
     golden.finish();
 }
@@ -828,7 +828,7 @@ fn pipeline_structure_matches_golden() {
 #[test]
 #[ignore = "需要 profile_db"]
 fn pipeline_metrics_match_golden() {
-    let mut golden = Golden::open("minimax_m4/pipeline_metrics_match_original");
+    let mut golden = Golden::open("minimax_m4/pipeline_metrics");
     compare_pipelines(&mut golden, &PerfApiBridge::new().unwrap());
     golden.finish();
 }
@@ -951,7 +951,7 @@ fn official_draft_graphs_launch_what_the_vendor_compiles() {
 
 #[test]
 fn official_structure_matches_golden() {
-    let mut golden = Golden::open("minimax_m4/official_structure_matches_original");
+    let mut golden = Golden::open("minimax_m4/official_structure");
     let bridge = PerfApiBridge::structure_only();
     compare_official(&mut golden, OfficialStack::Dcp8, &bridge);
     compare_official(&mut golden, OfficialStack::Tp7Batch, &bridge);
@@ -961,7 +961,7 @@ fn official_structure_matches_golden() {
 #[test]
 #[ignore = "需要 profile_db"]
 fn official_dcp8_metrics_match_golden() {
-    let mut golden = Golden::open("minimax_m4/official_dcp8_metrics_match_original");
+    let mut golden = Golden::open("minimax_m4/official_dcp8_metrics");
     compare_official(&mut golden, OfficialStack::Dcp8, &PerfApiBridge::new().unwrap());
     golden.finish();
 }
@@ -969,7 +969,7 @@ fn official_dcp8_metrics_match_golden() {
 #[test]
 #[ignore = "需要 profile_db"]
 fn official_tp7_metrics_match_golden() {
-    let mut golden = Golden::open("minimax_m4/official_tp7_metrics_match_original");
+    let mut golden = Golden::open("minimax_m4/official_tp7_metrics");
     compare_official(&mut golden, OfficialStack::Tp7Batch, &PerfApiBridge::new().unwrap());
     golden.finish();
 }

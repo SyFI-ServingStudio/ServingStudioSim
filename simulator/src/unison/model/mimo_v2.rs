@@ -283,8 +283,8 @@ mod tests {
     use super::*;
     use crate::contract::ArchGroupInput;
     use crate::timing::routing::RoutingDistribution;
-    use crate::unison::model::arch_comparison::{
-        call_configs, call_ran, config_file, contexts, group, hub_file, iteration, slot_multipliers, ComparedDeployment, Evaluated,
+    use crate::unison::model::test_support::{
+        call_configs, call_ran, config_file, contexts, group, hub_file, iteration, slot_multipliers, GoldenDeployment, Evaluated,
     };
     use crate::unison::model::golden::Golden;
 
@@ -296,8 +296,8 @@ mod tests {
         MimoV2VllmParallel { tp_size, max_model_len: 131_072, gpu_name: "NVIDIA B200".into(), cudagraph_capture_sizes }
     }
 
-    fn compare(name: &str, parallel: &MimoV2VllmParallel, demand: &ExpertDemand, bridge: &PerfApiBridge) -> ComparedDeployment {
-        ComparedDeployment::new(name, build("mimo".into(), &model(), parallel, demand, bridge).unwrap())
+    fn compare(name: &str, parallel: &MimoV2VllmParallel, demand: &ExpertDemand, bridge: &PerfApiBridge) -> GoldenDeployment {
+        GoldenDeployment::new(name, build("mimo".into(), &model(), parallel, demand, bridge).unwrap())
     }
 
     /// Capture sizes of the public preset.
@@ -306,7 +306,7 @@ mod tests {
     }
 
     /// The public preset (tp4, real routing from the corpus).
-    fn public(bridge: &PerfApiBridge) -> ComparedDeployment {
+    fn public(bridge: &PerfApiBridge) -> GoldenDeployment {
         let corpus = hub_file("18506fd7afbaf925da2d31821287d079fffba5a6/mimo_v26_flash_rl/vllm/diverse_100/capture/20261007/manifest.json");
         let demand = ExpertDemand::corpus(&corpus, 1, 0..model().num_moe_layers() as usize).unwrap();
         compare("公开 tp4 corpus", &parallel(4, capture_sizes()), &demand, bridge)
@@ -401,7 +401,7 @@ mod tests {
 
     #[test]
     fn kernels_and_layouts_match_golden() {
-        let mut golden = Golden::open("mimo_v2/kernels_and_layouts_match_original_arch");
+        let mut golden = Golden::open("mimo_v2/kernels_and_layouts");
         let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(256), 7);
         let bridge = PerfApiBridge::structure_only();
         for tp_size in [1, 2, 4, 8] {
@@ -414,7 +414,7 @@ mod tests {
 
     #[test]
     fn rejects_bad_inputs() {
-        let mut golden = Golden::open("mimo_v2/rejects_the_inputs_the_original_rejects");
+        let mut golden = Golden::open("mimo_v2/rejected_inputs");
         let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(256), 7);
         compare("tp4", &parallel(4, capture_sizes()), &demand, &PerfApiBridge::structure_only()).assert_same_rejections(&mut golden, 131_072);
         golden.finish();
@@ -423,7 +423,7 @@ mod tests {
     #[test]
     #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的语料"]
     fn mimo_v2_metrics_match_golden() {
-        let mut golden = Golden::open("mimo_v2/mimo_v2_metrics_match_original_arch");
+        let mut golden = Golden::open("mimo_v2/mimo_v2_metrics");
         public(&PerfApiBridge::new().unwrap()).assert_same_metrics(&mut golden, &batches());
         golden.finish();
     }
@@ -431,7 +431,7 @@ mod tests {
     #[test]
     #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的语料"]
     fn mimo_v2_missing_profile_rows() {
-        println!("公开部署缺行：{:?}", crate::unison::model::arch_comparison::missing_profile_rows(|bridge| drop(public(bridge))));
+        println!("公开部署缺行：{:?}", crate::unison::model::test_support::missing_profile_rows(|bridge| drop(public(bridge))));
     }
 
     #[test]

@@ -376,7 +376,7 @@ mod tests {
     use crate::contract::ArchGroupInput;
     use crate::timing::expert_demand::ExpertDemand;
     use crate::timing::routing::RoutingDistribution;
-    use crate::unison::model::arch_comparison::{call_configs, config_file, contexts, group, hub_file, iteration, missing_profile_rows, ComparedDeployment};
+    use crate::unison::model::test_support::{call_configs, config_file, contexts, group, hub_file, iteration, missing_profile_rows, GoldenDeployment};
     use crate::unison::model::golden::Golden;
 
     const MAX_MODEL_LEN: u32 = 131_072;
@@ -385,8 +385,8 @@ mod tests {
         InklingModelCfg::from_json(&config_file(config)).unwrap()
     }
 
-    fn compare(name: &str, model: &InklingModelCfg, parallel: &InklingVllmParallel, demand: &InklingExpertDemand, bridge: &PerfApiBridge) -> ComparedDeployment {
-        ComparedDeployment::new(name, build("inkling".into(), model, parallel, demand, bridge).unwrap())
+    fn compare(name: &str, model: &InklingModelCfg, parallel: &InklingVllmParallel, demand: &InklingExpertDemand, bridge: &PerfApiBridge) -> GoldenDeployment {
+        GoldenDeployment::new(name, build("inkling".into(), model, parallel, demand, bridge).unwrap())
     }
 
     fn uniform() -> InklingExpertDemand {
@@ -408,7 +408,7 @@ mod tests {
     ];
 
     /// The public preset (measured routing from the corpus); the full-graph capture sizes are an argument.
-    fn public(index: usize, cudagraph_capture_sizes: Vec<u32>, bridge: &PerfApiBridge) -> ComparedDeployment {
+    fn public(index: usize, cudagraph_capture_sizes: Vec<u32>, bridge: &PerfApiBridge) -> GoldenDeployment {
         let (config, tp_size, corpus) = PUBLIC_DEPLOYMENTS[index];
         let (model, corpus) = (model(config), hub_file(&format!("a6959f415133a183260ecba335fbdb0fb12c3db8/{corpus}")));
         let demand = |precision| model.moe_layer_range(precision).unwrap().map(|layers| ExpertDemand::corpus(&corpus, 1, layers).unwrap());
@@ -498,7 +498,7 @@ mod tests {
 
     #[test]
     fn kernels_and_layouts_match_golden() {
-        let mut golden = Golden::open("inkling/kernels_and_layouts_match_original_arch");
+        let mut golden = Golden::open("inkling/kernels_and_layouts");
         let bridge = PerfApiBridge::structure_only();
         for config in ["inkling_small_nvfp4.json", "inkling_nvfp4.json"] {
             let model = model(config);
@@ -516,7 +516,7 @@ mod tests {
 
     #[test]
     fn rejects_bad_inputs() {
-        let mut golden = Golden::open("inkling/rejects_the_inputs_the_original_rejects");
+        let mut golden = Golden::open("inkling/rejected_inputs");
         let deployment = compare("tp4", &model("inkling_small_nvfp4.json"), &parallel(4, true, capture_sizes()), &uniform(), &PerfApiBridge::structure_only());
         deployment.assert_same_rejections(&mut golden, MAX_MODEL_LEN);
         golden.finish();
@@ -525,7 +525,7 @@ mod tests {
     #[test]
     #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的语料"]
     fn inkling_metrics_match_golden() {
-        let mut golden = Golden::open("inkling/inkling_metrics_match_original_arch");
+        let mut golden = Golden::open("inkling/inkling_metrics");
         let bridge = PerfApiBridge::new().unwrap();
         (0..PUBLIC_DEPLOYMENTS.len()).for_each(|index| public(index, capture_sizes(), &bridge).assert_same_metrics(&mut golden, &batches()));
         golden.finish();
@@ -535,7 +535,7 @@ mod tests {
     #[test]
     #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的语料"]
     fn inkling_eager_metrics_match_golden() {
-        let mut golden = Golden::open("inkling/inkling_eager_metrics_match_original_arch");
+        let mut golden = Golden::open("inkling/inkling_eager_metrics");
         public(0, Vec::new(), &PerfApiBridge::new().unwrap()).assert_same_metrics(&mut golden, &batches());
         golden.finish();
     }

@@ -13,7 +13,7 @@ use crate::unison::model::golden::Golden;
 use crate::unison::model::iterwise::UnisonIterwiseModel;
 use crate::timing::{CostManifest, CostNode, CostTree, CoverageFlags, FlatCostNode, LeafMetrics, PerfApiBridge, SlotInput};
 
-/// One side's evaluation.
+/// One evaluation of a model.
 pub struct Evaluated {
     pub tree: CostTree,
     pub slots: Vec<LeafMetrics>,
@@ -123,14 +123,14 @@ pub fn accepted_or_why<Input: std::fmt::Debug>(inputs: &[Input], check_input: im
 }
 
 /// An iter-wise deployment held to its golden file.
-pub struct ComparedDeployment {
+pub struct GoldenDeployment {
     pub name: String,
     pub model: UnisonIterwiseModel,
 }
 
-impl ComparedDeployment {
+impl GoldenDeployment {
     pub fn new(name: &str, model: UnisonIterwiseModel) -> Self {
-        ComparedDeployment { name: name.to_string(), model }
+        GoldenDeployment { name: name.to_string(), model }
     }
 
     /// Same kernels (kind, config, count), KV layout and deployment facts.
@@ -203,9 +203,9 @@ pub fn missing_profile_rows(build: impl FnOnce(&PerfApiBridge)) -> Vec<String> {
     missing
 }
 
-/// Bridge for a comparison: queries profile.db if it has every row. Otherwise it compares only which kernels run, their Inputs and counts,
+/// Bridge for a golden test: queries profile.db if it has every row. Otherwise the test checks only which kernels run, their Inputs and counts,
 /// and prints the missing rows.
-pub fn comparison_bridge(deployment: &str, build: impl FnOnce(&PerfApiBridge)) -> PerfApiBridge {
+pub fn golden_bridge(deployment: &str, build: impl FnOnce(&PerfApiBridge)) -> PerfApiBridge {
     let missing = missing_profile_rows(build);
     if missing.is_empty() {
         return PerfApiBridge::new().unwrap();
