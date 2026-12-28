@@ -15,18 +15,18 @@ use crate::arch_selector::inputs as arch_build;
 use crate::arch_selector::inputs::{ArchInputs, Glm53Dflash2Draft};
 use crate::arch_selector::config::{AttnArchSel, FfnArchSel, IterArchSel};
 use crate::contract::{DsaCpScope, IterwiseUnifiedModel, SpeculativeUnifiedModel};
-use crate::unison::model::expert_exchange::ExpertExchange;
-use crate::unison::model::glm53_flash_dp_ep::config::Glm53FlashDpAttnEpParallel;
+use crate::model::expert_exchange::ExpertExchange;
+use crate::model::glm53_flash_dp_ep::config::Glm53FlashDpAttnEpParallel;
 use crate::contract::kv_layout::{KvCacheLayout, PipelineKvShares};
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
 use crate::unison::config_constants::ConfigConstants;
-use crate::unison::model::deepseek_v4::{self, DeepseekV4Model};
-use crate::unison::model::deepseek_v41::{self, model::{DeepseekV41Model, DeepseekV41SpeculativeModel}};
-use crate::unison::model::glm53_flash_dp_ep::moe::{MoeExchange, MoeKernelPath};
-use crate::unison::model::iterwise::UnisonIterwiseModel;
-use crate::unison::model::qwen3_moe::layerwise::{UnisonQwen3AttnLayerwiseModel, UnisonQwen3FfnLayerwiseModel};
-use crate::unison::model::{
+use crate::model::deepseek_v4::{self, DeepseekV4Model};
+use crate::model::deepseek_v41::{self, model::{DeepseekV41Model, DeepseekV41SpeculativeModel}};
+use crate::model::glm53_flash_dp_ep::moe::{MoeExchange, MoeKernelPath};
+use crate::model::iterwise::UnisonIterwiseModel;
+use crate::model::qwen3_moe::layerwise::{UnisonQwen3AttnLayerwiseModel, UnisonQwen3FfnLayerwiseModel};
+use crate::model::{
     ergo, glm52, glm53_flash_dp_ep, glm53_flash_tp, inkling, kimi_k31, llama3_dense, llama3_dense_tp, mimo_v2, minimax_m4, qwen35, qwen36_local, qwen3_moe,
     qwen4_exp,
 };

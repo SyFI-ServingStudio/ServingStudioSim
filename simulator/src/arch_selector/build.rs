@@ -483,7 +483,7 @@ pub(crate) fn slot_configs(
 mod tests {
     use super::*;
     use crate::arch_selector::config::{ModelSpec, RoutingKind};
-    use crate::unison::model::glm52::config::Glm52MtpMode;
+    use crate::model::glm52::config::Glm52MtpMode;
     use std::path::Path;
 
     fn glm52_model_spec() -> ModelSpec {

@@ -1,4 +1,4 @@
-//! DSL core: tensors and storage, programs and ports, recorded calls. The op signatures in `unison::op` record with these primitives.
+//! DSL core: tensors and storage, programs and ports, recorded calls. The op signatures in `op` record with these primitives.
 //!
 //! The recording is thread-local, started by `record(gpu_name, || …)`: components and op functions pass no builder. A program is a
 //! method marked `#[program(…)]` (see `unison-derive`). Recording a call outside `record` or outside a program panics.
@@ -15,8 +15,8 @@ use cost_tree::StreamContention;
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::{BatchPath, BatchPredicate, BatchStep, IterationBatch, RowCountSource};
-use crate::unison::op::math::OpMath;
-use crate::unison::op::OpDescription;
+use crate::op::math::OpMath;
+use crate::op::OpDescription;
 
 /// A tensor of the recording: its index in [`Recording::tensors`], free to copy. Shape, dtype and the rest are only in that table,
 /// since `define_parts`, views and gradient marks change them later. Models use the methods below, the framework [`tensor_info`].

@@ -1,0 +1,122 @@
+//! Checks of the pipeline-parallel deployments against the golden files; see `test_support` for the rules.
+
+use serde_json::json;
+
+use crate::contract::ArchGroupInput;
+use crate::model::glm53_flash_config::Glm53FlashKernelPath;
+use crate::model::glm53_flash_tp::pipeline::Glm53FlashVllmFp8PpParallel;
+use crate::model::glm53_flash_config::Glm53FlashModelCfg;
+use crate::timing::expert_demand::ExpertDemand;
+use crate::timing::routing::RoutingDistribution;
+use crate::timing::PerfApiBridge;
+use crate::unison::config_constants::ConfigConstants;
+use crate::unison::compile::LayerFolding;
+use crate::model::test_support::{golden_bridge, config_file, contexts, group, hub_file, iteration, iterwise_answers, median_eval_us, without_weights, Evaluated};
+use crate::model::golden::Golden;
+use crate::model::pipeline::Pipeline;
+
+use super::pipeline::{self, Batches};
+
+const FP8_CORPUS: &str = "c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm53_flash_fp8/vllm/balanced_c32/capture/20260924/manifest.json";
+
+fn parallel(pp_size: u16, layer_partition: Vec<u32>, padded: bool, kernel_path: Glm53FlashKernelPath) -> Glm53FlashVllmFp8PpParallel {
+    let capture_sizes = [1, 2, 4].into_iter().chain((8..256).step_by(8)).chain((256..=2048).step_by(16)).collect();
+    Glm53FlashVllmFp8PpParallel {
+        pp_size,
+        max_model_len: 65_536,
+        gpu_name: "NVIDIA B200".to_string(),
+        cudagraph_capture_sizes: if padded { capture_sizes } else { Vec::new() },
+        layer_partition,
+        kernel_path,
+    }
+}
+
+fn deployments() -> Vec<(&'static str, Glm53FlashVllmFp8PpParallel)> {
+    let vllm = Glm53FlashKernelPath::default;
+    vec![
+        ("pp1", parallel(1, vec![], true, vllm())),
+        ("pp4", parallel(4, vec![], true, vllm())),
+        ("pp8", parallel(8, vec![], true, vllm())),
+        ("pp4 不补齐", parallel(4, vec![], false, vllm())),
+        ("pp4 按 12/11/11/11 切", parallel(4, vec![12, 11, 11, 11], true, vllm())),
+        ("pp4 没有 MLA 复制、logits 分块 128 MB", parallel(4, vec![], true, Glm53FlashKernelPath { mla_layout_copies: false, indexer_max_logits_mb: 128, ..vllm() })),
+    ]
+}
+
+fn build(config: &str, parallel: &Glm53FlashVllmFp8PpParallel, demand: &ExpertDemand, bridge: &PerfApiBridge) -> Pipeline<Batches> {
+    let model = Glm53FlashModelCfg::from_json(&config_file(config)).unwrap();
+    pipeline::build("glm".to_string(), &model, parallel, demand, &ConfigConstants::default(), LayerFolding::AllIdentical, bridge).unwrap()
+}
+
+#[test]
+fn structure_matches_golden() {
+    let mut golden = Golden::open("glm53_flash_tp/pipeline_structure");
+    let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(288), 1);
+    for config in ["glm53_flash.json", "glm53_flash_nvfp4.json"] {
+        for (name, parallel) in deployments() {
+            let model = build(config, &parallel, &demand, &PerfApiBridge::structure_only());
+            let context = format!("{config} {name}");
+            golden.check_kernels(&context, model.cost_tree());
+            golden.check_answer(&context, without_weights(iterwise_answers(&model)));
+            let handoff = format!("{context} handoff");
+            golden.check_answer(&handoff, json!([model.activation_bytes_per_token(), format!("{:?}", model.pipeline_kv_shares())]));
+            for (index, stage) in model.stages().iter().enumerate() {
+                let context = format!("{config} {name} stage {index}");
+                golden.check_kernels(&context, stage.forward.tree());
+                golden.check_answer(&context, without_weights(iterwise_answers(&**stage)));
+            }
+        }
+    }
+    golden.finish();
+}
+
+fn batches() -> Vec<(&'static str, ArchGroupInput)> {
+    vec![
+        ("decode ×37", group(&[], &contexts(37, 900))),
+        ("decode ×300", group(&[], &contexts(300, 2_000))),
+        ("短上下文 decode", group(&[], &contexts(20, 40))),
+        ("prefill", group(&[(0, 3_000), (0, 1_000)], &[])),
+        ("prefill 8192", group(&[(0, 8_192)], &[])),
+        ("混合", group(&[(20_000, 1_024), (0, 200)], &contexts(60, 4_000))),
+        ("短 append", group(&[(6_000, 1), (0, 1)], &contexts(9, 4_000))),
+        ("只有短 append", group(&[(6_000, 1)], &[])),
+    ]
+}
+
+/// The routed experts (with the second gate and the scale transpose) have two branches, overlapping the shared expert or in series; an
+/// iteration takes one. The branch not taken records 0 rows on one side and the rows it would use on the other. Both write zero, so the
+/// Inputs of slots that did not run are not compared.
+#[test]
+#[ignore = "needs profile.db"]
+fn metrics_match_golden() {
+    let mut golden = Golden::open("glm53_flash_tp/pipeline_metrics").ignoring_zero_row_inputs_of(&["gemm_fp32_output", "elementwise", "fp8_per_token_group_quant", "nvfp4_quant", "nvfp4_fused_moe"]);
+    let demand = ExpertDemand::corpus(&hub_file(FP8_CORPUS), 1, 0..42).unwrap();
+    for (name, parallel) in deployments() {
+        let bridge = golden_bridge(name, |bridge| drop(build("glm53_flash.json", &parallel, &demand, bridge)));
+        let model = build("glm53_flash.json", &parallel, &demand, &bridge);
+        for (batch_name, group) in batches() {
+            let batch = iteration(1, &[group]);
+            let context = format!("flash {name} {batch_name}");
+            golden.check(&context, &Evaluated::iterwise(&model, model.cost_tree().clone(), &batch));
+            for (index, stage) in model.stages().iter().enumerate() {
+                let context = format!("{context} stage {index}");
+                golden.check(&context, &Evaluated::iterwise(&**stage, stage.forward.tree().clone(), &batch));
+            }
+        }
+    }
+    golden.finish();
+}
+
+#[test]
+#[ignore = "needs profile.db, run with --release"]
+fn eval_time() {
+    let demand = ExpertDemand::corpus(&hub_file(FP8_CORPUS), 1, 0..42).unwrap();
+    let bridge = PerfApiBridge::new().unwrap();
+    for (name, parallel) in deployments() {
+        let model = build("glm53_flash.json", &parallel, &demand, &bridge);
+        for (batch_name, group) in [batches().swap_remove(0), batches().swap_remove(5)] {
+            let batch = iteration(1, &[group]);
+            println!("flash {name} {batch_name}: {:.2} us", median_eval_us(&model, &batch));
+        }
+    }
+}

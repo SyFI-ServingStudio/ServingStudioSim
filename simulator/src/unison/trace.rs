@@ -383,7 +383,7 @@ mod tests {
     use crate::unison::batch::{IterationBatch, RowCountSource};
     use crate::unison::compile::{CompiledProgram, LayerFolding};
     use crate::unison::dsl::{self, program, Extent, Recording, Tensor};
-    use crate::unison::op::{self, GemmOutput};
+    use crate::op::{self, GemmOutput};
 
     #[program("forward")]
     fn forward(weight: Tensor) {

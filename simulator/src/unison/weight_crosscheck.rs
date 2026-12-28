@@ -15,8 +15,8 @@ use crate::contract::{
 use crate::timing::bridge::PerfApiBridge;
 use crate::timing::cache::interp::CoverageFlags;
 use crate::timing::{LeafMetrics, SlotInput};
-use crate::unison::model::dspark_draft::DsparkConfig;
-use crate::unison::model::minimax_m4::config::MinimaxM4ModelCfg;
+use crate::model::dspark_draft::DsparkConfig;
+use crate::model::minimax_m4::config::MinimaxM4ModelCfg;
 use serde_json::{json, Value};
 use std::path::Path;
 

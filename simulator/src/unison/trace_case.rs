@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
-use crate::unison::model::glm53_flash_train::{self, Glm53FlashTrainDeployment};
+use crate::model::glm53_flash_train::{self, Glm53FlashTrainDeployment};
 use crate::unison::report;
 use crate::unison::trace::{self, DurationSource};
 

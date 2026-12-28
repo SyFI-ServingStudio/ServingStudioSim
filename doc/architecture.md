@@ -89,8 +89,8 @@ standalone crate.
 |---|---|---|
 | `profiling/` | L1 (Python) | Kernel runners + `profile.db` + the `perf_api` facade; the only source of measured numbers. |
 | `simulator/src/timing/`, `simulator/cost-tree/` | L1 (Rust) | Kernel caches, the PyO3 bridge, and the cost tree. |
-| `simulator/src/unison/op/` | L2 | Op functions and the kernels behind them; multi-kernel cost math in `op/compound/`. |
-| `simulator/src/unison/model/`, `dsl.rs`, `batch.rs` | L3 | The model programs, the recording language, and the batch symbols. |
+| `simulator/src/op/` | L2 | Op functions and the kernels behind them; multi-kernel cost math in `op/compound/`. |
+| `simulator/src/model/`; `dsl.rs`, `batch.rs` in `simulator/src/unison/` | L3 | The model programs, the recording language, and the batch symbols. |
 | `simulator/src/unison/` (the rest) | L4 | Compiler, block DAG, listing, memory, traces, and `deployment.rs`, which maps a selector to a program. |
 | `simulator/src/arch_selector/` | L4 | The `arch:` block: selector tags, their parameters, and the inputs they resolve to. |
 | `simulator/src/contract/` | L4/L5 seam | What a worker asks a model: cost traits, KV cache layout, weight layout. |

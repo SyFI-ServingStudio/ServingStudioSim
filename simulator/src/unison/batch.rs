@@ -14,7 +14,7 @@
 //! refer to values the deployment names ([`RowCountSource::Named`], [`BatchPredicate::flag`]).
 
 use crate::contract::{ArchGroupInput, SpeculativeArchGroupInput, split_short_appends};
-use crate::unison::model::query_shard::QueryShardRule;
+use crate::model::query_shard::QueryShardRule;
 
 /// A row count that changes per iteration.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

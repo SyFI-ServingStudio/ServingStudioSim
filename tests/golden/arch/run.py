@@ -16,6 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 # Timing printouts and trace exports compare nothing; `eval_*` are manual evaluations of the exchange model.
+MODULES = ("unison::", "op::", "model::")
 SKIPPED = ("time", "export", "::eval_")
 # Of a failing test's output: some tests print whole kernel configs.
 MOST_LINES, LONGEST_LINE = 200, 600
@@ -43,8 +44,8 @@ def main() -> None:
     if args.record:
         env["UPDATE_ARCH_GOLDEN"] = "1"
     binary = build()
-    listed = subprocess.run([binary, "--list", "unison::"], cwd=ROOT, env=env, capture_output=True, text=True, check=True).stdout
-    tests = [name for name in re.findall(r"^(\S+): test$", listed, re.M) if args.filter in name and not any(word in name for word in SKIPPED)]
+    listed = subprocess.run([binary, "--list"], cwd=ROOT, env=env, capture_output=True, text=True, check=True).stdout
+    tests = [name for name in re.findall(r"^(\S+): test$", listed, re.M) if name.startswith(MODULES) and args.filter in name and not any(word in name for word in SKIPPED)]
     # The slowest first, so that they do not run alone at the end.
     tests.sort(key=lambda name: "deployment_tests" not in name)
 

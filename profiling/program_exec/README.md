@@ -73,7 +73,7 @@ The case sets `call_backends` to `kda.chunk_prefill=flashkda`, so a range withou
 | `measure.py` | the timings: isolated, serial, and serial with a synchronization or an L2 clear before each segment |
 | `report.py` | the comparison table |
 | `static_executor.py`, `static_run.py` | [static-address execution](#static-address-execution) |
-| `coverage.py` | reads the source of `simulator/src/unison/op/` and counts the ops and kinds that have an adapter |
+| `coverage.py` | reads the source of `simulator/src/op/` and counts the ops and kinds that have an adapter |
 | `cases/*.json` | one deployment: export parameters, profiler environment, substitution table (empty for GLM-5.3-Flash) |
 | `CALLING.md` | how to call each GLM-5.3-Flash kernel: import path, layouts, in-place writes, weight preparation, tuning |
 

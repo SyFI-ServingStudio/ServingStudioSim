@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use crate::unison::model::deepseek_v41::engram_fetch::EngramFetch;
+use crate::model::deepseek_v41::engram_fetch::EngramFetch;
 use anyhow::{bail, ensure, Context, Result};
 
 use crate::arch_selector::config::{
@@ -16,57 +16,57 @@ use crate::contract::weight_layout::WeightLayout;
 use crate::timing::bridge::DType;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::ExpertDemand;
-use crate::unison::model::deepseek_v4::config::{DeepseekV4ModelCfg, DeepseekV4VllmParallel};
-use crate::unison::model::deepseek_v41::config as deepseek_v41_config;
-use crate::unison::model::deepseek_v41::config::{DeepseekV41ModelCfg, DeepseekV41VllmParallel};
-use crate::unison::model::deepseek_v41::data_parallel;
-use crate::unison::model::deepseek_v41::deepinfer_dflash;
-use crate::unison::model::deepseek_v41::dspark::DsparkCfg;
-use crate::unison::model::deepseek_v41::stages;
-use crate::unison::model::dflash2_draft::checkpoint::{
+use crate::model::deepseek_v4::config::{DeepseekV4ModelCfg, DeepseekV4VllmParallel};
+use crate::model::deepseek_v41::config as deepseek_v41_config;
+use crate::model::deepseek_v41::config::{DeepseekV41ModelCfg, DeepseekV41VllmParallel};
+use crate::model::deepseek_v41::data_parallel;
+use crate::model::deepseek_v41::deepinfer_dflash;
+use crate::model::deepseek_v41::dspark::DsparkCfg;
+use crate::model::deepseek_v41::stages;
+use crate::model::dflash2_draft::checkpoint::{
     Dflash2Checkpoint, GLM53_DFLASH2, GLM53_FLASH_DFLASH2,
 };
-use crate::unison::model::dflash2_draft::Dflash2DraftChain;
-use crate::unison::model::dflash2_draft::{DraftAttention, DraftTopk};
-use crate::unison::model::expert_exchange::ExpertExchange;
-use crate::unison::model::glm52::all_to_all_rules::Glm52VllmDsaMoeParallel;
-use crate::unison::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
-use crate::unison::model::glm52::data_parallel_rules::Glm52VllmNvfp4DpAttnParallel;
-use crate::unison::model::glm52::pipeline::Glm52VllmNvfp4PpParallel;
-use crate::unison::model::glm52::sglang_rules::Glm52SglangNvfp4TpDsaMoeParallel;
-use crate::unison::model::glm52::vllm_rules::Glm52VllmNvfp4DsaMoeParallel;
-use crate::unison::model::glm53_flash_config::Glm53DsaFront;
-use crate::unison::model::glm53_flash_config::Glm53FlashWeightPlacement;
-use crate::unison::model::glm53_flash_config::KdaSpecVerify;
-use crate::unison::model::glm53_flash_config::{
+use crate::model::dflash2_draft::Dflash2DraftChain;
+use crate::model::dflash2_draft::{DraftAttention, DraftTopk};
+use crate::model::expert_exchange::ExpertExchange;
+use crate::model::glm52::all_to_all_rules::Glm52VllmDsaMoeParallel;
+use crate::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
+use crate::model::glm52::data_parallel_rules::Glm52VllmNvfp4DpAttnParallel;
+use crate::model::glm52::pipeline::Glm52VllmNvfp4PpParallel;
+use crate::model::glm52::sglang_rules::Glm52SglangNvfp4TpDsaMoeParallel;
+use crate::model::glm52::vllm_rules::Glm52VllmNvfp4DsaMoeParallel;
+use crate::model::glm53_flash_config::Glm53DsaFront;
+use crate::model::glm53_flash_config::Glm53FlashWeightPlacement;
+use crate::model::glm53_flash_config::KdaSpecVerify;
+use crate::model::glm53_flash_config::{
     Glm53FlashKernelPath, Glm53FlashModelCfg, Glm53FlashQuant, Glm53FlashVllmParallel,
 };
-use crate::unison::model::glm53_flash_dp_ep::config as glm53_flash_dp_ep_config;
-use crate::unison::model::glm53_flash_dp_ep::config::Glm53FlashDflash2Kernels;
-use crate::unison::model::glm53_flash_tp::pipeline;
-use crate::unison::model::glm53_flash_tp::pipeline::Glm53FlashVllmFp8PpParallel;
-use crate::unison::model::inkling::config::{InklingExpertDemand, InklingVllmParallel};
-use crate::unison::model::inkling::config::{InklingExpertPrecision, InklingModelCfg};
-use crate::unison::model::llama3_config::DenseParallel;
-use crate::unison::model::llama3_config::DenseTpParallel;
-use crate::unison::model::llama3_config::DpAttnTpFfnParallel;
-use crate::unison::model::llama3_config::{DenseWeightPlacement, ModelCfg};
-use crate::unison::model::mimo_v2::config::MimoV2ModelCfg;
-use crate::unison::model::mimo_v2::config::MimoV2VllmParallel;
-use crate::unison::model::qwen35::config::Qwen35ModelCfg;
-use crate::unison::model::qwen35::config::Qwen35VllmParallel;
-use crate::unison::model::qwen36_local::config::{Qwen36LocalParallel, Qwen36ModelCfg};
-use crate::unison::model::qwen3_moe::config::MoeModelCfg;
-use crate::unison::model::qwen3_moe::config::Qwen3AttnParallel;
-use crate::unison::model::qwen3_moe::config::Qwen3FfnMoeParallel;
-use crate::unison::model::qwen3_moe::config::Qwen3Fp8FfnMoeParallel;
-use crate::unison::model::qwen3_moe::config::Qwen3MoeFp8Parallel;
-use crate::unison::model::qwen3_moe::config::Qwen3MoeParallel;
-use crate::unison::model::qwen3_moe::config::Qwen3VllmMoeParallel;
-use crate::unison::model::qwen4_exp::config as qwen4_exp_config;
-use crate::unison::model::qwen4_exp::config::Qwen4ExpModelCfg;
-use crate::unison::model::qwen4_exp::config::Qwen4ExpVllmParallel;
-use crate::unison::op::hisparse::HisparseConfig;
+use crate::model::glm53_flash_dp_ep::config as glm53_flash_dp_ep_config;
+use crate::model::glm53_flash_dp_ep::config::Glm53FlashDflash2Kernels;
+use crate::model::glm53_flash_tp::pipeline;
+use crate::model::glm53_flash_tp::pipeline::Glm53FlashVllmFp8PpParallel;
+use crate::model::inkling::config::{InklingExpertDemand, InklingVllmParallel};
+use crate::model::inkling::config::{InklingExpertPrecision, InklingModelCfg};
+use crate::model::llama3_config::DenseParallel;
+use crate::model::llama3_config::DenseTpParallel;
+use crate::model::llama3_config::DpAttnTpFfnParallel;
+use crate::model::llama3_config::{DenseWeightPlacement, ModelCfg};
+use crate::model::mimo_v2::config::MimoV2ModelCfg;
+use crate::model::mimo_v2::config::MimoV2VllmParallel;
+use crate::model::qwen35::config::Qwen35ModelCfg;
+use crate::model::qwen35::config::Qwen35VllmParallel;
+use crate::model::qwen36_local::config::{Qwen36LocalParallel, Qwen36ModelCfg};
+use crate::model::qwen3_moe::config::MoeModelCfg;
+use crate::model::qwen3_moe::config::Qwen3AttnParallel;
+use crate::model::qwen3_moe::config::Qwen3FfnMoeParallel;
+use crate::model::qwen3_moe::config::Qwen3Fp8FfnMoeParallel;
+use crate::model::qwen3_moe::config::Qwen3MoeFp8Parallel;
+use crate::model::qwen3_moe::config::Qwen3MoeParallel;
+use crate::model::qwen3_moe::config::Qwen3VllmMoeParallel;
+use crate::model::qwen4_exp::config as qwen4_exp_config;
+use crate::model::qwen4_exp::config::Qwen4ExpModelCfg;
+use crate::model::qwen4_exp::config::Qwen4ExpVllmParallel;
+use crate::op::hisparse::HisparseConfig;
 
 /// `ModelSpec` → dense [`ModelCfg`], applying the `sim_num_layers` / `num_layers`
 /// override that truncates layer COUNT before `build_configs` (per-layer shape
@@ -754,7 +754,7 @@ pub(crate) fn deepseek_v41_dp_dspark_inputs(
         *deepinfer_max_num_seqs,
         *deepinfer_graph_interval,
         *deepinfer_draft_graph_interval,
-        crate::unison::model::deepseek_v41::deepinfer_dflash::DeepInferSampling {
+        crate::model::deepseek_v41::deepinfer_dflash::DeepInferSampling {
             top_p: *sampler_top_p,
             top_k: *sampler_top_k,
             top_logprobs: *sampler_top_logprobs,
@@ -1713,7 +1713,7 @@ pub(crate) fn glm53_flash_dflash2_inputs(
     sel: &IterArchSel,
     gpu: &str,
 ) -> Result<Glm53FlashDflash2Inputs> {
-    use crate::unison::model::glm53_flash_dp_ep::config::design_kernels;
+    use crate::model::glm53_flash_dp_ep::config::design_kernels;
     let IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. } = sel else {
         let kernels = glm53_flash_dp_ep_config::VLLM_FORK_KERNELS;
         return glm53_flash_dflash2_knobs(sel, kernels, gpu);
@@ -1847,7 +1847,7 @@ pub(crate) fn glm53_flash_dflash2_knobs(
         kda_state_dtype: kda_state_dtype.dtype().as_str(),
         ..Glm53FlashWeightPlacement::data_parallel(u32::from(*ep_size), u32::from(*kda_tp_gpus))
     });
-    let draft_weights = crate::unison::model::glm53_flash_config::dflash2_draft_weights(
+    let draft_weights = crate::model::glm53_flash_config::dflash2_draft_weights(
         checkpoint,
         u32::from(*ep_size),
         "fp8_e4m3",
@@ -2119,12 +2119,12 @@ pub fn glm53_flash_quant(sel: &IterArchSel) -> Glm53FlashQuant {
 pub(crate) struct MinimaxM4OfficialInputs {
     pub target_config: String,
     pub draft_config: String,
-    pub plan: crate::unison::model::minimax_m4::official::config::Plan,
+    pub plan: crate::model::minimax_m4::official::config::Plan,
     pub draft_tokens: u32,
 }
 
 pub(crate) fn minimax_m4_official_inputs(sel: &IterArchSel) -> Result<MinimaxM4OfficialInputs> {
-    use crate::unison::model::minimax_m4::official::config::{OfficialStack, Plan};
+    use crate::model::minimax_m4::official::config::{OfficialStack, Plan};
     let (model, draft, draft_tokens, plan) = match sel {
         IterArchSel::MinimaxM4OfficialDcp8 {
             model,
@@ -2315,14 +2315,14 @@ pub(crate) fn kimi_k31_inputs(
 ) -> Result<
     ArchInputs<
         (
-            crate::unison::model::kimi_k31::config::KimiK31ModelCfg,
-            crate::unison::model::kimi_k31::config::KimiDsparkCfg,
+            crate::model::kimi_k31::config::KimiK31ModelCfg,
+            crate::model::kimi_k31::config::KimiDsparkCfg,
         ),
-        crate::unison::model::kimi_k31::config::KimiK31Parallel,
+        crate::model::kimi_k31::config::KimiK31Parallel,
         ExpertDemand,
     >,
 > {
-    use crate::unison::model::kimi_k31::config as kimi;
+    use crate::model::kimi_k31::config as kimi;
     let IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark {
         model: model_spec,
         draft_config,
@@ -2404,14 +2404,14 @@ pub(crate) fn ergo_dspark_inputs(
 ) -> Result<
     ArchInputs<
         (
-            crate::unison::model::ergo::config::ErgoModelCfg,
-            crate::unison::model::dspark_draft::DsparkConfig,
+            crate::model::ergo::config::ErgoModelCfg,
+            crate::model::dspark_draft::DsparkConfig,
         ),
-        crate::unison::model::ergo::config::ErgoParallel,
+        crate::model::ergo::config::ErgoParallel,
         ExpertDemand,
     >,
 > {
-    use crate::unison::model::ergo::config as ergo;
+    use crate::model::ergo::config as ergo;
     let IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark {
         model: model_spec,
         draft_config,
@@ -2436,7 +2436,7 @@ pub(crate) fn ergo_dspark_inputs(
         bail!("Ergo rejects num_layers/sim_num_layers overrides: the hybrid schedule is fixed");
     }
     let model = ergo::ErgoModelCfg::from_json(Path::new(&model_spec.model_config))?;
-    let draft = crate::unison::model::dspark_draft::DsparkConfig::from_json(Path::new(
+    let draft = crate::model::dspark_draft::DsparkConfig::from_json(Path::new(
         draft_config
             .as_deref()
             .unwrap_or("model/config/ergo_dspark.json"),
@@ -2490,12 +2490,12 @@ pub(crate) fn ergo_inputs(
     gpu: &str,
 ) -> Result<
     ArchInputs<
-        crate::unison::model::ergo::config::ErgoModelCfg,
-        crate::unison::model::ergo::config::ErgoParallel,
+        crate::model::ergo::config::ErgoModelCfg,
+        crate::model::ergo::config::ErgoParallel,
         ExpertDemand,
     >,
 > {
-    use crate::unison::model::ergo::config as ergo;
+    use crate::model::ergo::config as ergo;
     let IterArchSel::ErgoVllmMxfp4TpAttnEpMoe {
         model: model_spec,
         tp_size,
@@ -2562,13 +2562,13 @@ pub(crate) fn ergo_pp_inputs(
     gpu: &str,
 ) -> Result<
     ArchInputs<
-        crate::unison::model::ergo::config::ErgoModelCfg,
-        crate::unison::model::ergo::pipeline::ErgoPpParallel,
+        crate::model::ergo::config::ErgoModelCfg,
+        crate::model::ergo::pipeline::ErgoPpParallel,
         ExpertDemand,
     >,
 > {
-    use crate::unison::model::ergo::config::ErgoModelCfg;
-    use crate::unison::model::ergo::pipeline as ergo_pp;
+    use crate::model::ergo::config::ErgoModelCfg;
+    use crate::model::ergo::pipeline as ergo_pp;
     let IterArchSel::ErgoVllmMxfp4Pp {
         model: model_spec,
         pp_size,
@@ -2624,16 +2624,16 @@ pub(crate) fn minimax_m4_inputs(
 ) -> Result<
     ArchInputs<
         (
-            crate::unison::model::minimax_m4::config::MinimaxM4ModelCfg,
-            crate::unison::model::dspark_draft::DsparkConfig,
+            crate::model::minimax_m4::config::MinimaxM4ModelCfg,
+            crate::model::dspark_draft::DsparkConfig,
         ),
-        crate::unison::model::minimax_m4::config::MinimaxM4Parallel,
+        crate::model::minimax_m4::config::MinimaxM4Parallel,
         ExpertDemand,
     >,
 > {
-    use crate::unison::model::dspark_draft::DsparkConfig;
-    use crate::unison::model::minimax_m4::attention::IndexerSplit;
-    use crate::unison::model::minimax_m4::config as m4;
+    use crate::model::dspark_draft::DsparkConfig;
+    use crate::model::minimax_m4::attention::IndexerSplit;
+    use crate::model::minimax_m4::config as m4;
     let mut parallel = m4::MinimaxM4Parallel {
         tp_size: 1,
         dp_size: 1,

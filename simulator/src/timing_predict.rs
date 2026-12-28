@@ -63,7 +63,7 @@ use crate::timing::bridge::{
 };
 use crate::timing::{CostManifestDoc, PerfApiBridge};
 use crate::unison::listing;
-use crate::unison::op::workspace::WorkspaceParams;
+use crate::op::workspace::WorkspaceParams;
 use crate::worker::CostBuffers;
 
 /// The AFD deployment's dotted-leaf prefix (see `deployment/afd.rs`). Predicting

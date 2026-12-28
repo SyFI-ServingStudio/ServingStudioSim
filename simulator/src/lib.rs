@@ -9,6 +9,8 @@ pub mod contract;
 pub mod deployment;
 pub mod introspect;
 pub mod log;
+pub mod model;
+pub mod op;
 pub mod orchestrator;
 pub mod schema;
 pub mod sim;

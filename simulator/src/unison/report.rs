@@ -744,7 +744,7 @@ mod tests {
     use crate::timing::Dim;
     use crate::unison::batch::RowCountSource;
     use crate::unison::dsl::{self, program, Extent, Tensor};
-    use crate::unison::op::{self, GemmOutput};
+    use crate::op::{self, GemmOutput};
 
     struct Tiny {
         norm_weight: Tensor,

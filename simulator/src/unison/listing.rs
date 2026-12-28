@@ -18,9 +18,9 @@ use crate::unison::batch::{BatchPath, BatchPredicate, BatchStep, IterationBatch}
 use crate::unison::compile::CompiledProgram;
 use crate::unison::dsl::{async_scope_of, Approximation, AttachedBuffer, CallKind, Extent, RankChoice, RecordedCall, Recording, Scope, Tensor, TensorInfo, TensorKind};
 use crate::unison::export::approximations_json;
-use crate::unison::model::query_shard;
-use crate::unison::op::math::OpMath;
-use crate::unison::op::workspace::{Workspace, WorkspaceParams};
+use crate::model::query_shard;
+use crate::op::math::OpMath;
+use crate::op::workspace::{Workspace, WorkspaceParams};
 use crate::unison::report;
 
 struct Collector {
@@ -544,7 +544,7 @@ mod tests {
     use crate::unison::batch::RowCountSource;
     use crate::unison::compile::LayerFolding;
     use crate::unison::dsl;
-    use crate::unison::op::{self, GemmOutput};
+    use crate::op::{self, GemmOutput};
 
     fn build(program: &str) -> CompiledProgram {
         let recording = dsl::record("NVIDIA B200", || {

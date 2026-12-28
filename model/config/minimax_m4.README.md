@@ -5,7 +5,7 @@ its M4 inference kernels: github.com/MiniMax-AI/MSA, branch `nv_dev`, commit 8d4
 `inference/high_tps/msa_v2/E2E_DEFINITIONS.md` (cited below as **E2E**; §1.1 target, §1.2 dense FFN,
 §1.3 DSpark draft, §1.4 NVFP4 routed experts). Fields E2E does not state come from the MiniMax-M4 tech
 report (§2.1 MSA2, §2.4 MoE/QAT/DSpark/RoPE, §4.2 config) or are ASSUMED below. No HF `config.json`
-was released; field names are ours. Model: `simulator/src/unison/model/minimax_m4/`.
+was released; field names are ours. Model: `simulator/src/model/minimax_m4/`.
 
 ## Target (`minimax_m4.json`), stated by E2E §1.1
 hidden 7168; 68 layers, every layer sparse attention, layers 0-3 dense FFN, 4-67 MoE; 128 q heads, 1 KV

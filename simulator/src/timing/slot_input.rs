@@ -143,7 +143,7 @@ pub struct Dflash2DraftAttnLog {
 }
 
 /// SGLang HiSparse's analytic host -> device miss copy for one attention DP
-/// rank in one step (`unison::op::hisparse`): the rank's decode requests, how many
+/// rank in one step (`op::hisparse`): the rank's decode requests, how many
 /// overflow the device buffer, their summed context, the misses per layer
 /// summed over requests, and the bytes copied over all layers. The slot's time
 /// is the exposed share of that copy.

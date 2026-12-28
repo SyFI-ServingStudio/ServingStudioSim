@@ -11,11 +11,11 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::model::test_support::{
+use crate::model::test_support::{
     contexts, group, hub_file, iteration, iterwise_answers, missing_profile_rows, speculative_answers, tree_from, Evaluated,
 };
-use super::model::golden::Golden;
-use super::model::qwen3_moe::tests::{compare_attention_side, compare_ffn_side};
+use crate::model::golden::Golden;
+use crate::model::qwen3_moe::tests::{compare_attention_side, compare_ffn_side};
 use crate::arch_selector::build::{build_attn_model, build_ffn_model, build_iter_model, build_speculative_iter_model, builds_speculative_model};
 use crate::arch_selector::config::IterArchSel;
 use crate::contract::{

@@ -1,7 +1,7 @@
 ---
 name: impl-compose-arch
 description: >-
-  Write the program of a model under simulator/src/unison/model/ from existing ops:
+  Write the program of a model under simulator/src/model/ from existing ops:
   its blocks, partition, batch rule, backends, and KV layout. Not for writing an op
   (impl-compose-op) or making the model selectable (impl-wire-new-arch).
 ---
@@ -219,7 +219,7 @@ selects. `PerfApiBridge::structure_only()` builds a model without `profile.db`.
 `impl-wire-new-arch` adds the goldens.
 
 ```bash
-uv run cargo test --release -p simulator --lib unison::model::<name>
+uv run cargo test --release -p simulator --lib model::<name>
 ```
 
 ## Done when

@@ -639,7 +639,7 @@ mod tests {
     use super::*;
     use crate::common::RequestId;
     use crate::contract::SpeculativeUnifiedModel;
-    use crate::unison::model::glm52::config::Glm52MtpMode;
+    use crate::model::glm52::config::Glm52MtpMode;
     use crate::worker::{BareboneWorker, ChunkedPrefillWorker, HpUnifiedWorker, WorkerEventCommon};
 
     /// What `unison::iterwise` and `unison::speculative` hand a worker, for
@@ -860,7 +860,7 @@ pools:
         assert_eq!((*ep_size, *nvl_num_gpu), (8, 8));
         assert_eq!(
             *mtp_mode,
-            crate::unison::model::glm52::config::Glm52MtpMode::Off
+            crate::model::glm52::config::Glm52MtpMode::Off
         );
         ensure_hp_unified(&group.worker).expect("GLM hp_unified pairing is accepted");
     }

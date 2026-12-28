@@ -30,8 +30,8 @@ use serde::Deserialize;
 
 use schema_derive::{ParamStruct, ProviderSchema};
 
-use crate::unison::model::glm52::config::Glm52MtpMode;
-use crate::unison::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpCacheDtype};
+use crate::model::glm52::config::Glm52MtpMode;
+use crate::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpCacheDtype};
 
 /// Model identity + layer controls. Flattened into every arch tag (§4), so it
 /// carries no `deny_unknown_fields` (the flattened struct must let the arch's
@@ -57,9 +57,9 @@ pub struct ModelSpec {
 impl ModelSpec {
     /// The checkpoint's `max_position_embeddings`, the longest request an arch
     /// without its own `max_model_len` serves (see
-    /// [`model_cfg::max_position_embeddings`](crate::unison::model::llama3_config::max_position_embeddings)).
+    /// [`model_cfg::max_position_embeddings`](crate::model::llama3_config::max_position_embeddings)).
     pub fn max_position_embeddings(&self) -> anyhow::Result<u32> {
-        crate::unison::model::llama3_config::max_position_embeddings(std::path::Path::new(
+        crate::model::llama3_config::max_position_embeddings(std::path::Path::new(
             &self.model_config,
         ))
     }
@@ -125,11 +125,11 @@ pub fn deepseek_v41_dp_engine(
     engine: DeepseekV41Engine,
     num_redundant_experts: u32,
     yoco_keep_tokens: u32,
-    engram_fetch: crate::unison::model::deepseek_v41::engram_fetch::EngramFetch,
+    engram_fetch: crate::model::deepseek_v41::engram_fetch::EngramFetch,
     force_load_balance: bool,
     prefill_chunk_tokens: u32,
     max_num_seqs: u32,
-) -> anyhow::Result<Option<crate::unison::model::deepseek_v41::data_parallel::DeepInferEngine>> {
+) -> anyhow::Result<Option<crate::model::deepseek_v41::data_parallel::DeepInferEngine>> {
     let engram_fetch = engram_fetch.fetches();
     match engine {
         DeepseekV41Engine::Vllm => {
@@ -144,7 +144,7 @@ pub fn deepseek_v41_dp_engine(
             Ok(None)
         }
         DeepseekV41Engine::Deepinfer => Ok(Some(
-            crate::unison::model::deepseek_v41::data_parallel::DeepInferEngine {
+            crate::model::deepseek_v41::data_parallel::DeepInferEngine {
                 num_redundant_experts,
                 yoco_keep_tokens: (yoco_keep_tokens > 0).then_some(yoco_keep_tokens),
                 engram_fetch,
@@ -164,16 +164,16 @@ pub fn deepseek_v41_dp_dspark_engine(
     num_redundant_experts: u32,
     draft_num_redundant_experts: u32,
     yoco_keep_tokens: u32,
-    engram_fetch: crate::unison::model::deepseek_v41::engram_fetch::EngramFetch,
+    engram_fetch: crate::model::deepseek_v41::engram_fetch::EngramFetch,
     force_load_balance: bool,
     max_num_seqs: u32,
     graph_interval: u32,
     draft_graph_interval: u32,
-    sampling: crate::unison::model::deepseek_v41::deepinfer_dflash::DeepInferSampling,
+    sampling: crate::model::deepseek_v41::deepinfer_dflash::DeepInferSampling,
 ) -> anyhow::Result<
     Option<(
-        crate::unison::model::deepseek_v41::data_parallel::DeepInferEngine,
-        crate::unison::model::deepseek_v41::deepinfer_dflash::DflashDeepInfer,
+        crate::model::deepseek_v41::data_parallel::DeepInferEngine,
+        crate::model::deepseek_v41::deepinfer_dflash::DflashDeepInfer,
     )>,
 > {
     if engine == DeepseekV41Engine::Vllm {
@@ -202,7 +202,7 @@ pub fn deepseek_v41_dp_dspark_engine(
     .map(|engine| {
         (
             engine,
-            crate::unison::model::deepseek_v41::deepinfer_dflash::DflashDeepInfer {
+            crate::model::deepseek_v41::deepinfer_dflash::DflashDeepInfer {
                 draft_num_redundant_experts,
                 graph_interval,
                 draft_graph_interval,
@@ -221,12 +221,12 @@ const fn default_deepinfer_graph_interval() -> u32 {
 }
 
 const fn default_deepseek_v41_max_num_batched_tokens() -> u32 {
-    crate::unison::model::deepseek_v41::config::MAX_BATCHED_TOKENS
+    crate::model::deepseek_v41::config::MAX_BATCHED_TOKENS
 }
 
 fn default_deepseek_v41_cudagraph_capture_sizes() -> Vec<u32> {
-    crate::unison::model::deepseek_v41::config::vllm_default_cudagraph_capture_sizes(
-        crate::unison::model::deepseek_v41::config::MAX_BATCHED_TOKENS,
+    crate::model::deepseek_v41::config::vllm_default_cudagraph_capture_sizes(
+        crate::model::deepseek_v41::config::MAX_BATCHED_TOKENS,
     )
 }
 
@@ -283,7 +283,7 @@ const fn default_glm53_flash_mla_layout_copies() -> bool {
 }
 
 const fn default_glm53_flash_indexer_max_logits_mb() -> u32 {
-    crate::unison::op::compound::vllm_prefill_chunks::VLLM_INDEXER_MAX_LOGITS_MB
+    crate::op::compound::vllm_prefill_chunks::VLLM_INDEXER_MAX_LOGITS_MB
 }
 
 /// A speculative GLM must actually run its MTP layer, so unlike the ordinary
@@ -333,7 +333,7 @@ impl KdaStateDtype {
 
 /// [`KdaStateDtype`]'s serde representation.
 const KDA_STATE_DTYPES: [&str; 2] = ["fp32", "bf16"];
-/// [`crate::unison::model::glm53_flash_config::KdaSpecVerify`]'s serde representation.
+/// [`crate::model::glm53_flash_config::KdaSpecVerify`]'s serde representation.
 const KDA_SPEC_VERIFIES: [&str; 2] = ["recoverssm", "recurrent_per_position"];
 
 /// DSA front cut A (`dsa_hidden_gemm`): the GEMMs reading the hidden state.
@@ -343,7 +343,7 @@ pub enum DsaHiddenGemmMode {
     /// The fork's separate projections.
     #[default]
     Separate,
-    /// [`crate::unison::model::glm53_flash_config::Glm53DsaFront::hidden_split_state_writer`], priced by
+    /// [`crate::model::glm53_flash_config::Glm53DsaFront::hidden_split_state_writer`], priced by
     /// `dsa_hidden_gemm_backend`.
     Fp32SplitStateWriter,
 }
@@ -357,18 +357,18 @@ pub enum DsaQLoraGemmMode {
     /// The fork's separate `q_b_proj` and indexer `wq_b`.
     #[default]
     Separate,
-    /// [`crate::unison::model::glm53_flash_config::Glm53DsaFront::q_lora_hadamard_epilogue`], priced by
+    /// [`crate::model::glm53_flash_config::Glm53DsaFront::q_lora_hadamard_epilogue`], priced by
     /// `dsa_q_lora_gemm_backend`.
     ConcatHadamardEpilogue,
 }
 
 const DSA_Q_LORA_GEMM_MODES: [&str; 2] = ["separate", "concat_hadamard_epilogue"];
 
-const EXPERT_EXCHANGES: [&str; 3] = crate::unison::model::expert_exchange::EXPERT_EXCHANGES;
+const EXPERT_EXCHANGES: [&str; 3] = crate::model::expert_exchange::EXPERT_EXCHANGES;
 const GLM52_DSA_TOPK_DECODES: [&str; 4] =
-    crate::unison::model::glm52::data_parallel_rules::DSA_TOPK_DECODES;
-const DRAFT_ATTENTIONS: [&str; 3] = crate::unison::model::dflash2_draft::DRAFT_ATTENTIONS;
-const DRAFT_TOPKS: [&str; 2] = crate::unison::model::dflash2_draft::DRAFT_TOPKS;
+    crate::model::glm52::data_parallel_rules::DSA_TOPK_DECODES;
+const DRAFT_ATTENTIONS: [&str; 3] = crate::model::dflash2_draft::DRAFT_ATTENTIONS;
+const DRAFT_TOPKS: [&str; 2] = crate::model::dflash2_draft::DRAFT_TOPKS;
 
 const fn default_true() -> bool {
     true
@@ -385,8 +385,8 @@ const fn default_rank_token_budget() -> u32 {
 /// The KDA-TP design's one-node EP group.
 const KDA_TP_FUSED_EXPERT_EXCHANGES: [&str; 2] = ["fixed_pattern", "mega_moe"];
 
-const fn default_fixed_pattern() -> crate::unison::model::expert_exchange::ExpertExchange {
-    crate::unison::model::expert_exchange::ExpertExchange::FixedPattern
+const fn default_fixed_pattern() -> crate::model::expert_exchange::ExpertExchange {
+    crate::model::expert_exchange::ExpertExchange::FixedPattern
 }
 
 const fn default_kda_tp_fused_ep_size() -> u16 {
@@ -394,14 +394,14 @@ const fn default_kda_tp_fused_ep_size() -> u16 {
 }
 
 /// The vLLM fork's GLM-5.3-Flash speculative verify.
-const fn default_recurrent_per_position() -> crate::unison::model::glm53_flash_config::KdaSpecVerify
+const fn default_recurrent_per_position() -> crate::model::glm53_flash_config::KdaSpecVerify
 {
-    crate::unison::model::glm53_flash_config::KdaSpecVerify::RecurrentPerPosition
+    crate::model::glm53_flash_config::KdaSpecVerify::RecurrentPerPosition
 }
 
 /// The engine's DFlash2 draft attention call.
-const fn default_fa4_fp8_split32() -> crate::unison::model::dflash2_draft::DraftAttention {
-    crate::unison::model::dflash2_draft::DraftAttention::Fa4Fp8Split32
+const fn default_fa4_fp8_split32() -> crate::model::dflash2_draft::DraftAttention {
+    crate::model::dflash2_draft::DraftAttention::Fa4Fp8Split32
 }
 
 /// Iteration-wise arch provider. Sharding parameters live only on the variants
@@ -679,12 +679,12 @@ pub enum IterArchSel {
         yoco_keep_tokens: u32,
         /// How Engram rows reach the GPU: `uva` (vLLM's host-UVA lookup; under
         /// `engine: deepinfer` an approximation, see
-        /// `unison::model::deepseek_v41::engram_fetch`), `off` (the fetch priced out,
+        /// `model::deepseek_v41::engram_fetch`), `off` (the fetch priced out,
         /// the Engram blocks' compute stays) or `none` (Engram fully off).
         /// `true`/`false` read as uva/off.
         #[serde(default)]
-        #[param(string, default = "uva", choices = crate::unison::model::deepseek_v41::engram_fetch::ENGRAM_FETCH_CHOICES, cache_key)]
-        engram_fetch: crate::unison::model::deepseek_v41::engram_fetch::EngramFetch,
+        #[param(string, default = "uva", choices = crate::model::deepseek_v41::engram_fetch::ENGRAM_FETCH_CHOICES, cache_key)]
+        engram_fetch: crate::model::deepseek_v41::engram_fetch::EngramFetch,
         /// DeepInfer only: `max_num_seqs` (EngineArgs default 256). It sizes
         /// the per-sequence state slots DeepInfer reserves out of the KV budget
         /// (`cache_engine.py`), so it moves the token capacity.
@@ -719,7 +719,7 @@ pub enum IterArchSel {
     /// is modeled; a cut inside a KV-sharing group keeps a copy of the
     /// upstream KV source on the reading stage and forwards its new entries,
     /// and bounded replay spans the stages after layer 20 (see
-    /// `unison/model/deepseek_v41/pipeline.rs`). Runs only under deployment `pp`.
+    /// `model/deepseek_v41/pipeline.rs`). Runs only under deployment `pp`.
     DeepseekV41VllmPp {
         #[serde(flatten)]
         model: ModelSpec,
@@ -774,7 +774,7 @@ pub enum IterArchSel {
         /// hop).
         #[serde(default)]
         #[param(string, default = "v1", choices = ["v1", "v2", "v3"], cache_key)]
-        cut_handoff: crate::unison::model::deepseek_v41::stages::CutHandoff,
+        cut_handoff: crate::model::deepseek_v41::stages::CutHandoff,
         /// Serving engine whose kernels run each stage, as for
         /// `deepseek_v41_vllm_dp_attn_ep_moe` (`deepinfer`: DeepGEMM mega MoE
         /// over the GPU's own 384 experts, DeepGEMM MXFP8 linears, YoCo).
@@ -787,8 +787,8 @@ pub enum IterArchSel {
         yoco_keep_tokens: u32,
         /// How Engram rows reach the GPU, as for `deepseek_v41_vllm_dp_attn_ep_moe`.
         #[serde(default)]
-        #[param(string, default = "uva", choices = crate::unison::model::deepseek_v41::engram_fetch::ENGRAM_FETCH_CHOICES, cache_key)]
-        engram_fetch: crate::unison::model::deepseek_v41::engram_fetch::EngramFetch,
+        #[param(string, default = "uva", choices = crate::model::deepseek_v41::engram_fetch::ENGRAM_FETCH_CHOICES, cache_key)]
+        engram_fetch: crate::model::deepseek_v41::engram_fetch::EngramFetch,
         /// DeepInfer only: `max_num_seqs` (EngineArgs default 256). It sizes
         /// the per-sequence state slots DeepInfer reserves out of the KV budget
         /// (`cache_engine.py`), so it moves the token capacity.
@@ -954,8 +954,8 @@ pub enum IterArchSel {
         yoco_keep_tokens: u32,
         /// How Engram rows reach the GPU, as for `deepseek_v41_vllm_dp_attn_ep_moe`.
         #[serde(default)]
-        #[param(string, default = "uva", choices = crate::unison::model::deepseek_v41::engram_fetch::ENGRAM_FETCH_CHOICES, cache_key)]
-        engram_fetch: crate::unison::model::deepseek_v41::engram_fetch::EngramFetch,
+        #[param(string, default = "uva", choices = crate::model::deepseek_v41::engram_fetch::ENGRAM_FETCH_CHOICES, cache_key)]
+        engram_fetch: crate::model::deepseek_v41::engram_fetch::EngramFetch,
         /// DeepInfer only: `max_num_seqs`; sizes the state slots and the
         /// largest CUDA graphs (`max_num_seqs x (1 + draft_tokens)` target
         /// rows, `max_num_seqs` draft requests).
@@ -1112,16 +1112,16 @@ pub enum IterArchSel {
         /// one kernel; a what-if, vLLM runs GLM mega MoE only in MXFP8).
         #[serde(default)]
         #[param(string, default = "measured_allgather", choices = EXPERT_EXCHANGES, cache_key)]
-        expert_exchange: crate::unison::model::expert_exchange::ExpertExchange,
+        expert_exchange: crate::model::expert_exchange::ExpertExchange,
         /// DSA decode top-k: `vllm_cuda` (vLLM's persistent_topk),
         /// `best_of_deep_select` (the faster of DeepSelect and persistent_topk
         /// at each shape), or either priced on `uniform_measured` logits
         /// (`*_measured`).
         #[serde(default)]
         #[param(string, default = "vllm_cuda", choices = GLM52_DSA_TOPK_DECODES, cache_key)]
-        dsa_topk_decode: crate::unison::model::glm52::data_parallel_rules::DsaTopkDecode,
+        dsa_topk_decode: crate::model::glm52::data_parallel_rules::DsaTopkDecode,
         /// Sequence-sharded indexer what-if
-        /// ([`crate::unison::model::glm52::data_parallel_rules::Glm52VllmNvfp4DpAttnParallel::indexer_shard_min_context`]):
+        /// ([`crate::model::glm52::data_parallel_rules::Glm52VllmNvfp4DpAttnParallel::indexer_shard_min_context`]):
         /// the least context before a prefill chunk whose indexer is sharded
         /// over the ranks. Absent: off.
         #[serde(default)]
@@ -1132,7 +1132,7 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         indexer_shard_candidates: Option<u32>,
-        /// SGLang HiSparse KV offload (`unison::op::hisparse`), enabled by setting
+        /// SGLang HiSparse KV offload (`op::hisparse`), enabled by setting
         /// `hisparse_buffer_tokens` (the per-request LRU device buffer, latent
         /// token slots per layer). Absent: the whole cache stays on the GPU.
         #[serde(default)]
@@ -1176,7 +1176,7 @@ pub enum IterArchSel {
         #[param(cache_key)]
         hisparse_kernel_model: Option<String>,
         /// How a prefill chunk reads a host-resident prefix: `none` (default)
-        /// or `load_once` (`unison::op::hisparse::HisparsePrefill`).
+        /// or `load_once` (`op::hisparse::HisparsePrefill`).
         #[serde(default)]
         #[param(cache_key)]
         hisparse_prefill: Option<String>,
@@ -1230,16 +1230,16 @@ pub enum IterArchSel {
         /// one kernel; a what-if, vLLM runs GLM mega MoE only in MXFP8).
         #[serde(default)]
         #[param(string, default = "measured_allgather", choices = EXPERT_EXCHANGES, cache_key)]
-        expert_exchange: crate::unison::model::expert_exchange::ExpertExchange,
+        expert_exchange: crate::model::expert_exchange::ExpertExchange,
         /// DSA decode top-k: `vllm_cuda` (vLLM's persistent_topk),
         /// `best_of_deep_select` (the faster of DeepSelect and persistent_topk
         /// at each shape), or either priced on `uniform_measured` logits
         /// (`*_measured`).
         #[serde(default)]
         #[param(string, default = "vllm_cuda", choices = GLM52_DSA_TOPK_DECODES, cache_key)]
-        dsa_topk_decode: crate::unison::model::glm52::data_parallel_rules::DsaTopkDecode,
+        dsa_topk_decode: crate::model::glm52::data_parallel_rules::DsaTopkDecode,
         /// Sequence-sharded indexer what-if
-        /// ([`crate::unison::model::glm52::data_parallel_rules::Glm52VllmNvfp4DpAttnParallel::indexer_shard_min_context`]):
+        /// ([`crate::model::glm52::data_parallel_rules::Glm52VllmNvfp4DpAttnParallel::indexer_shard_min_context`]):
         /// the least context before a prefill chunk whose indexer is sharded
         /// over the ranks. Absent: off.
         #[serde(default)]
@@ -1250,7 +1250,7 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         indexer_shard_candidates: Option<u32>,
-        /// SGLang HiSparse KV offload (`unison::op::hisparse`), enabled by setting
+        /// SGLang HiSparse KV offload (`op::hisparse`), enabled by setting
         /// `hisparse_buffer_tokens` (the per-request LRU device buffer, latent
         /// token slots per layer). Absent: the whole cache stays on the GPU.
         #[serde(default)]
@@ -1294,7 +1294,7 @@ pub enum IterArchSel {
         #[param(cache_key)]
         hisparse_kernel_model: Option<String>,
         /// How a prefill chunk reads a host-resident prefix: `none` (default)
-        /// or `load_once` (`unison::op::hisparse::HisparsePrefill`).
+        /// or `load_once` (`op::hisparse::HisparsePrefill`).
         #[serde(default)]
         #[param(cache_key)]
         hisparse_prefill: Option<String>,
@@ -1310,15 +1310,15 @@ pub enum IterArchSel {
         #[param(default = 2048, cache_key)]
         draft_sliding_window: u32,
         /// DFlash2 draft attention leaf
-        /// ([`crate::unison::model::dflash2_draft::DraftAttention`]).
+        /// ([`crate::model::dflash2_draft::DraftAttention`]).
         #[serde(default)]
         #[param(string, default = "fa2_bf16", choices = DRAFT_ATTENTIONS, cache_key)]
-        draft_attention: crate::unison::model::dflash2_draft::DraftAttention,
+        draft_attention: crate::model::dflash2_draft::DraftAttention,
         /// DFlash2 draft vocabulary top-k
-        /// ([`crate::unison::model::dflash2_draft::DraftTopk`]).
+        /// ([`crate::model::dflash2_draft::DraftTopk`]).
         #[serde(default)]
         #[param(string, default = "flashinfer", choices = DRAFT_TOPKS, cache_key)]
-        draft_topk: crate::unison::model::dflash2_draft::DraftTopk,
+        draft_topk: crate::model::dflash2_draft::DraftTopk,
         /// DFlash2 context K/V in one launch (`layered_kv_norm_rope_cache_write`).
         #[serde(default)]
         #[param(cache_key)]
@@ -1903,7 +1903,7 @@ pub enum IterArchSel {
         /// commit, one state per request).
         #[serde(default = "default_recurrent_per_position")]
         #[param(string, default = "recurrent_per_position", choices = KDA_SPEC_VERIFIES, cache_key)]
-        kda_spec_verify: crate::unison::model::glm53_flash_config::KdaSpecVerify,
+        kda_spec_verify: crate::model::glm53_flash_config::KdaSpecVerify,
         /// Expert exchange: `measured_allgather` (vLLM's all-gatherv and
         /// reduce-scatterv), `fixed_pattern` (the fixed-pattern MNNVL
         /// exchange as measured; NVFP4 EP 8) or `mega_moe` (DeepGEMM's NVFP4
@@ -1911,7 +1911,7 @@ pub enum IterArchSel {
         /// kernel; a what-if, vLLM runs GLM mega MoE only in MXFP8).
         #[serde(default)]
         #[param(string, default = "measured_allgather", choices = EXPERT_EXCHANGES, cache_key)]
-        expert_exchange: crate::unison::model::expert_exchange::ExpertExchange,
+        expert_exchange: crate::model::expert_exchange::ExpertExchange,
         /// Not a fork path: DSA front cut A ([`DsaHiddenGemmMode`]).
         #[serde(default)]
         #[param(string, default = "separate", choices = DSA_HIDDEN_GEMM_MODES, cache_key)]
@@ -1931,14 +1931,14 @@ pub enum IterArchSel {
         #[param(cache_key)]
         dsa_q_lora_gemm_backend: Option<String>,
         /// Not a fork path: DSA front cut C, `q_absorb` with the fp8 quant in
-        /// its epilogue ([`crate::unison::model::glm53_flash_config::Glm53DsaFront::q_absorb_fp8`]), on
+        /// its epilogue ([`crate::model::glm53_flash_config::Glm53DsaFront::q_absorb_fp8`]), on
         /// this backend.
         #[serde(default)]
         #[param(cache_key)]
         dsa_q_absorb_fp8_backend: Option<String>,
         /// Not a fork path: DSA indexer cut E, the decode rows' selected pools
         /// to the final page table in one launch
-        /// ([`crate::unison::model::glm53_flash_config::Glm53DsaFront::topk_page_table`]), on this
+        /// ([`crate::model::glm53_flash_config::Glm53DsaFront::topk_page_table`]), on this
         /// backend.
         #[serde(default)]
         #[param(cache_key)]
@@ -1961,15 +1961,15 @@ pub enum IterArchSel {
         #[param(cache_key)]
         moe_combine_add_in_mhc_post: bool,
         /// DFlash2 draft attention leaf
-        /// ([`crate::unison::model::dflash2_draft::DraftAttention`]).
+        /// ([`crate::model::dflash2_draft::DraftAttention`]).
         #[serde(default = "default_fa4_fp8_split32")]
         #[param(string, default = "fa4_fp8_split32", choices = DRAFT_ATTENTIONS, cache_key)]
-        draft_attention: crate::unison::model::dflash2_draft::DraftAttention,
+        draft_attention: crate::model::dflash2_draft::DraftAttention,
         /// DFlash2 draft vocabulary top-k
-        /// ([`crate::unison::model::dflash2_draft::DraftTopk`]).
+        /// ([`crate::model::dflash2_draft::DraftTopk`]).
         #[serde(default)]
         #[param(string, default = "flashinfer", choices = DRAFT_TOPKS, cache_key)]
-        draft_topk: crate::unison::model::dflash2_draft::DraftTopk,
+        draft_topk: crate::model::dflash2_draft::DraftTopk,
         /// DFlash2 context K/V: one launch normalizes, rotates and writes every
         /// draft layer's cache (`layered_kv_norm_rope_cache_write`).
         #[serde(default)]
@@ -1986,14 +1986,14 @@ pub enum IterArchSel {
         #[param(cache_key)]
         draft_conv_residual_norm: bool,
         /// Compile the DSA context-parallel shape
-        /// ([`crate::unison::model::glm53_flash_dp_ep::config::Glm53FlashDpAttnEpParallel::dsa_context_parallel`]);
+        /// ([`crate::model::glm53_flash_dp_ep::config::Glm53FlashDpAttnEpParallel::dsa_context_parallel`]);
         /// the speculative worker's `dsa_cp` needs it. Off compiles nothing
         /// new.
         #[serde(default)]
         #[param(cache_key)]
         dsa_context_parallel: bool,
         /// Also compile the whole-layer context-parallel shape
-        /// ([`crate::unison::model::glm53_flash_dp_ep::config::Glm53FlashDpAttnEpParallel::layer_context_parallel`]);
+        /// ([`crate::model::glm53_flash_dp_ep::config::Glm53FlashDpAttnEpParallel::layer_context_parallel`]);
         /// the worker's `dsa_cp_scope: layer` needs it. Needs
         /// `dsa_context_parallel`; off compiles nothing new.
         #[serde(default)]
@@ -2066,7 +2066,7 @@ pub enum IterArchSel {
         /// one launch).
         #[serde(default = "default_fixed_pattern")]
         #[param(string, default = "fixed_pattern", choices = KDA_TP_FUSED_EXPERT_EXCHANGES, cache_key)]
-        expert_exchange: crate::unison::model::expert_exchange::ExpertExchange,
+        expert_exchange: crate::model::expert_exchange::ExpertExchange,
         /// See the same field of
         /// [`Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2`].
         #[serde(default)]
@@ -2513,14 +2513,14 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         hisparse_exposed_io_fraction: Option<f64>,
-        /// Replay-measured miss table (JSON, `unison::op::hisparse::MissTable`) of
+        /// Replay-measured miss table (JSON, `op::hisparse::MissTable`) of
         /// M4 MSA2 block selections at top_k = 2048 tokens; required with
         /// HiSparse.
         #[serde(default)]
         #[param(cache_key)]
         hisparse_miss_table: Option<String>,
         /// How a prefill chunk reads a host-resident prefix: `none` (default)
-        /// or `load_once` (`unison::op::hisparse::HisparsePrefill`).
+        /// or `load_once` (`op::hisparse::HisparsePrefill`).
         #[serde(default)]
         #[param(cache_key)]
         hisparse_prefill: Option<String>,
@@ -2600,14 +2600,14 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         hisparse_exposed_io_fraction: Option<f64>,
-        /// Replay-measured miss table (JSON, `unison::op::hisparse::MissTable`) of
+        /// Replay-measured miss table (JSON, `op::hisparse::MissTable`) of
         /// M4 MSA2 block selections at top_k = 2048 tokens; required with
         /// HiSparse.
         #[serde(default)]
         #[param(cache_key)]
         hisparse_miss_table: Option<String>,
         /// How a prefill chunk reads a host-resident prefix: `none` (default)
-        /// or `load_once` (`unison::op::hisparse::HisparsePrefill`).
+        /// or `load_once` (`op::hisparse::HisparsePrefill`).
         #[serde(default)]
         #[param(cache_key)]
         hisparse_prefill: Option<String>,
@@ -2721,14 +2721,14 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         hisparse_exposed_io_fraction: Option<f64>,
-        /// Replay-measured miss table (JSON, `unison::op::hisparse::MissTable`) of
+        /// Replay-measured miss table (JSON, `op::hisparse::MissTable`) of
         /// M4 MSA2 block selections at top_k = 2048 tokens; required with
         /// HiSparse.
         #[serde(default)]
         #[param(cache_key)]
         hisparse_miss_table: Option<String>,
         /// How a prefill chunk reads a host-resident prefix: `none` (default)
-        /// or `load_once` (`unison::op::hisparse::HisparsePrefill`).
+        /// or `load_once` (`op::hisparse::HisparsePrefill`).
         #[serde(default)]
         #[param(cache_key)]
         hisparse_prefill: Option<String>,
@@ -2931,7 +2931,7 @@ pub enum IterArchSel {
 impl IterArchSel {
     /// The `hisparse_*` params as one config, `None` unless
     /// `hisparse_buffer_tokens` is set (on an arch that takes them).
-    pub fn hisparse(&self) -> Result<Option<crate::unison::op::hisparse::HisparseConfig>, String> {
+    pub fn hisparse(&self) -> Result<Option<crate::op::hisparse::HisparseConfig>, String> {
         let (Self::Glm52VllmNvfp4DpAttnDsaMoe {
             hisparse_buffer_tokens,
             hisparse_top_k,
@@ -2964,8 +2964,8 @@ impl IterArchSel {
         let Some(buffer_tokens) = *hisparse_buffer_tokens else {
             return Ok(None);
         };
-        let defaults = crate::unison::op::hisparse::HisparseConfig::default();
-        let config = crate::unison::op::hisparse::HisparseConfig {
+        let defaults = crate::op::hisparse::HisparseConfig::default();
+        let config = crate::op::hisparse::HisparseConfig {
             buffer_tokens,
             top_k: hisparse_top_k.unwrap_or(defaults.top_k),
             host_dram_gb_per_node: hisparse_host_dram_gb_per_node
@@ -2978,17 +2978,17 @@ impl IterArchSel {
             miss_table: match hisparse_miss_table {
                 None => None,
                 Some(path) => Some(std::sync::Arc::new(
-                    crate::unison::op::hisparse::MissTable::load(path)?,
+                    crate::op::hisparse::MissTable::load(path)?,
                 )),
             },
             kernel_model: match hisparse_kernel_model {
                 None => None,
-                Some(path) => Some(crate::unison::op::hisparse::KernelModel::load(
+                Some(path) => Some(crate::op::hisparse::KernelModel::load(
                     path,
                     buffer_tokens,
                 )?),
             },
-            prefill: crate::unison::op::hisparse::HisparsePrefill::parse(
+            prefill: crate::op::hisparse::HisparsePrefill::parse(
                 hisparse_prefill.as_deref(),
             )?,
         };
@@ -3003,7 +3003,7 @@ impl IterArchSel {
     /// cannot price (no miss table, no `gpus_per_node`).
     pub fn minimax_m4_hisparse(
         &self,
-    ) -> Result<Option<crate::unison::op::hisparse::HisparseConfig>, String> {
+    ) -> Result<Option<crate::op::hisparse::HisparseConfig>, String> {
         let (Self::MinimaxM4TpAttnEpMoeDspark {
             hisparse_buffer_tokens,
             hisparse_host_dram_gb_per_node,
@@ -3040,8 +3040,8 @@ impl IterArchSel {
         let Some(buffer_tokens) = *hisparse_buffer_tokens else {
             return Ok(None);
         };
-        let defaults = crate::unison::op::hisparse::HisparseConfig::default();
-        Ok(Some(crate::unison::op::hisparse::HisparseConfig {
+        let defaults = crate::op::hisparse::HisparseConfig::default();
+        Ok(Some(crate::op::hisparse::HisparseConfig {
             buffer_tokens,
             host_dram_gb_per_node: hisparse_host_dram_gb_per_node
                 .unwrap_or(defaults.host_dram_gb_per_node),
@@ -3052,10 +3052,10 @@ impl IterArchSel {
             miss_table: match hisparse_miss_table {
                 None => None,
                 Some(path) => Some(std::sync::Arc::new(
-                    crate::unison::op::hisparse::MissTable::load(path)?,
+                    crate::op::hisparse::MissTable::load(path)?,
                 )),
             },
-            prefill: crate::unison::op::hisparse::HisparsePrefill::parse(
+            prefill: crate::op::hisparse::HisparsePrefill::parse(
                 hisparse_prefill.as_deref(),
             )?,
             ..defaults
@@ -3207,7 +3207,7 @@ impl IterArchSel {
                 model,
                 max_model_len,
                 ..
-            } => crate::unison::model::deepseek_v41::config::resolve_max_model_len(
+            } => crate::model::deepseek_v41::config::resolve_max_model_len(
                 *max_model_len,
                 model.max_position_embeddings()?,
             ),
@@ -3870,7 +3870,7 @@ const fn default_kimi_k31_draft_tokens() -> u32 {
 }
 
 const fn default_sparse_mla_shard_q_min_tokens() -> u32 {
-    crate::unison::model::query_shard::DEFAULT_MIN_PREFILL_TOKENS
+    crate::model::query_shard::DEFAULT_MIN_PREFILL_TOKENS
 }
 
 fn default_ergo_tp_size() -> u16 {

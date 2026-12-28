@@ -1130,7 +1130,7 @@ impl KvCacheStore {
         }
     }
 
-    /// HiSparse `load_once` prefill (`unison::op::hisparse::HisparsePrefill`): a
+    /// HiSparse `load_once` prefill (`op::hisparse::HisparsePrefill`): a
     /// prefilling request holds its whole context's latent,
     /// `bytes_per_token` a token, on the GPU from admission until its prefill
     /// ends (its footprint and any tier read's hold carry it; the resident

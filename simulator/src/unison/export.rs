@@ -5,7 +5,7 @@
 //! - `tensors`: each tensor's shape (symbols, and values in this iteration), dtype (plus the checkpoint's if loading converts it), kind
 //!   and view (the tensor underneath and the offset in the last dimension; for a select, the side this iteration takes);
 //! - `calls`: in recording order, with the parameter name of each tensor read or written
-//!   ([`OpDescription::operand_names`](crate::unison::op::OpDescription::operand_names)), the stream, whether it runs in this iteration,
+//!   ([`OpDescription::operand_names`](crate::op::OpDescription::operand_names)), the stream, whether it runs in this iteration,
 //!   and its slots. `math` is the formula and constants ([`OpMath`]), `note` what is easy to get wrong beyond the formula; null if not
 //!   stated;
 //! - `slots`: L1 kind, config, Input and whether it runs. One that runs also has the chosen backend, its `launches` ([`SlotLaunches`]:
@@ -27,8 +27,8 @@ use std::path::PathBuf;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::unison::model::glm53_flash_config::Glm53FlashKernelPath;
-use crate::unison::model::glm53_flash_config::{Glm53FlashModelCfg, Glm53FlashVllmParallel};
+use crate::model::glm53_flash_config::Glm53FlashKernelPath;
+use crate::model::glm53_flash_config::{Glm53FlashModelCfg, Glm53FlashVllmParallel};
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::engine::KernelQueryEntry;
 use crate::timing::PerfApiBridge;
@@ -38,11 +38,11 @@ use crate::unison::dsl::{async_scope_of, Approximation, CallKind, Extent, FirstR
 use crate::unison::listing;
 use crate::unison::report;
 use crate::unison::config_constants::ConfigConstants;
-use crate::unison::model::glm53_flash_tp::{self, dsa::{DsaKernelPath, PrefillQuerySharding, ShortPrefillAttention}, ffn::MoeKernelPath, KernelPaths};
-use crate::unison::model::query_shard;
-use crate::unison::op::math::OpMath;
-use crate::unison::op::workspace::WorkspaceParams;
-use crate::unison::op::SlotLaunches;
+use crate::model::glm53_flash_tp::{self, dsa::{DsaKernelPath, PrefillQuerySharding, ShortPrefillAttention}, ffn::MoeKernelPath, KernelPaths};
+use crate::model::query_shard;
+use crate::op::math::OpMath;
+use crate::op::workspace::WorkspaceParams;
+use crate::op::SlotLaunches;
 use crate::unison::trace::{self, DurationSource, MixedDurations};
 
 /// Version of the IR; the executor accepts only its own.
@@ -658,7 +658,7 @@ mod program_tests {
     use crate::timing::{BackendDefaults, Dim, PerfApiBridge};
     use crate::unison::compile::LayerFolding;
     use crate::unison::dsl;
-    use crate::unison::op::{self, GemmOutput};
+    use crate::op::{self, GemmOutput};
     use crate::unison::report;
 
     /// Records `body(input [Tokens, 64], weight [64, 64])`; its results are the outputs.

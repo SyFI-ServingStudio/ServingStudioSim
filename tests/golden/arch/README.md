@@ -85,4 +85,4 @@ golden.finish();
 ```
 
 `check_kernels` compares what the model builds and `check_answer` one answer of the contract. `finish` reports the differences; a test that
-never calls it fails. Record the file with `just update-arch-golden <test>`. The API is in `simulator/src/unison/model/golden.rs`.
+never calls it fails. Record the file with `just update-arch-golden <test>`. The API is in `simulator/src/model/golden.rs`.

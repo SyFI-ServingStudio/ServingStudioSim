@@ -31,8 +31,8 @@ use crate::unison::blocks::{BlockPlan, ProgramBlocks, TreeScope};
 pub use crate::unison::blocks::{ScheduleResult, ScheduledCall, StreamSummary};
 use crate::unison::dsl::{self, async_scope_of, CallKind, Extent, Recording, Scope};
 use crate::unison::listing::{self, ProgramListing};
-use crate::unison::op::workspace::{Workspace, WorkspaceParams, WorkspaceQuery};
-use crate::unison::op::{BuiltOp, SlotLaunches};
+use crate::op::workspace::{Workspace, WorkspaceParams, WorkspaceQuery};
+use crate::op::{BuiltOp, SlotLaunches};
 
 /// Which identical layers merge into one `Scale{n}`. Changes only the cost tree's shape (slot count, names, order), not the price: a Sum
 /// does not depend on order.
@@ -692,7 +692,7 @@ mod tests {
     use crate::timing::{BackendDefaults, BuildError, CostNode, Dim, LeafMetrics, PerfApiBridge};
     use crate::unison::batch::{BatchPredicate, IterationBatch, RowCountSource};
     use crate::unison::dsl::{self, program, Approximation, AsyncStream, Extent, Recording, Tensor};
-    use crate::unison::op::{self, GemmOutput};
+    use crate::op::{self, GemmOutput};
 
     fn backend_defaults() -> BackendDefaults {
         BackendDefaults::new().kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["transformer_engine"])

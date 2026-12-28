@@ -12,18 +12,18 @@ Design: [L2 op](../../../doc/detailed_design/L2.md), [L3 model program](../../..
 |---|---|
 | `dsl.rs` | Tensors, dimensions, `record`, and the primitives a program may use |
 | `batch.rs` | Row-count symbols, predicates, and the `IterationBatch` that gives them values |
-| `op/` | One file per op family; `op/mod.rs` exports what a model may call |
-| `op/compound/` | Cost math of the ops that need several kernels |
-| `model/` | One file or directory per model family, plus blocks that several models share |
-| `model/iterwise.rs` | The model that puts a compiled program behind `IterwiseUnifiedModel` |
-| `model/pipeline.rs` | What pipeline stages share |
+| [`../op/`](../op/) | One file per op family; `op/mod.rs` exports what a model may call |
+| `../op/compound/` | Cost math of the ops that need several kernels |
+| [`../model/`](../model/) | One file or directory per model family, plus blocks that several models share |
+| `../model/iterwise.rs` | The model that puts a compiled program behind `IterwiseUnifiedModel` |
+| `../model/pipeline.rs` | What pipeline stages share |
 | `deployment.rs` | Selector tag to model, with the kernel backends of each deployment |
 | `compile.rs`, `blocks.rs` | Recording to cost tree and block DAG; schedule of the streams |
 | `listing.rs` | What one iteration launches, for the program or for one rank |
 | `report.rs` | Program checks and memory over time |
 | `trace.rs`, `trace_case.rs` | Perfetto timeline of a training step |
 | `export.rs` | Execution IR for `profiling/program_exec` |
-| `config_constants.rs` | Constants of a config that no price depends on, for the formulas of `op/math.rs` |
+| `config_constants.rs` | Constants of a config that no price depends on, for the formulas of `../op/math.rs` |
 
 ## A model directory
 

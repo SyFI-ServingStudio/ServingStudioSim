@@ -6,9 +6,9 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::unison::op::math::RoutingRule;
+use crate::op::math::RoutingRule;
 
-/// Only fills [`OpMath`](crate::unison::op::math::OpMath). A field missing in the JSON is None; `default()` is for a model without a
+/// Only fills [`OpMath`](crate::op::math::OpMath). A field missing in the JSON is None; `default()` is for a model without a
 /// config.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConfigConstants {

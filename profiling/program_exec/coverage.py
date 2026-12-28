@@ -1,9 +1,9 @@
-"""How many ops in ``simulator/src/unison/op/`` can run on a GPU. CPU only, reads the source:
+"""How many ops in ``simulator/src/op/`` can run on a GPU. CPU only, reads the source:
 
     python -m profiling.program_exec.coverage [--json]
 
 An op is an ``OpDescription``; the L1 kernels its ``build`` constructs, directly or through a
-composite op of ``unison/op/compound``, are the kinds it may launch. It is executable when
+composite op of ``op/compound``, are the kinds it may launch. It is executable when
 adapters cover all its kinds; an adapter for several kinds counts only when the op has all of
 them. Ops with only ``elementwise`` are counted apart: they run a placeholder of the same byte
 size unless the case's substitution table names a real kernel.
@@ -48,9 +48,9 @@ def kernel_kinds() -> dict[str, str]:
 
 
 def _composite_ops() -> dict[str, str]:
-    """Composite ops of ``unison/op/compound``: name → the source of all its impl blocks."""
+    """Composite ops of ``op/compound``: name → the source of all its impl blocks."""
     sources: dict[str, str] = {}
-    for path in sorted((SOURCE / "unison" / "op" / "compound").rglob("*.rs")):
+    for path in sorted((SOURCE / "op" / "compound").rglob("*.rs")):
         for head, body in _blocks(path.read_text(encoding="utf-8")):
             name = re.search(r"(?:for )?(\w+)$", head).group(1)
             sources[name] = sources.get(name, "") + body
@@ -76,7 +76,7 @@ def op_kinds() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
         return found, unknown
 
     ops, unresolved = {}, {}
-    for path in sorted((SOURCE / "unison" / "op").glob("*.rs")):
+    for path in sorted((SOURCE / "op").glob("*.rs")):
         for head, body in _blocks(path.read_text(encoding="utf-8")):
             if "OpDescription for" not in head:
                 continue

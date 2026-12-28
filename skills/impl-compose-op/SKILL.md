@@ -1,7 +1,7 @@
 ---
 name: impl-compose-op
 description: >-
-  Write an L2 op under simulator/src/unison/op/ over L1 kernels that already build.
+  Write an L2 op under simulator/src/op/ over L1 kernels that already build.
   Not for adding the kernel (top-add-kernel) or the model program (impl-compose-arch).
 ---
 
@@ -16,8 +16,8 @@ Read `doc/detailed_design/L2.md` first.
 ## 1. Look for an existing op
 
 ```bash
-grep -n "pub use" simulator/src/unison/op/mod.rs
-grep -rln "<KernelName>Kernel" simulator/src/unison/op/
+grep -n "pub use" simulator/src/op/mod.rs
+grep -rln "<KernelName>Kernel" simulator/src/op/
 ```
 
 Use an existing op when it launches the same kernels with the same Input. A
@@ -37,7 +37,7 @@ If no kernel measures the launch, stop and run `top-add-kernel`.
 
 ## 2. Write an atomic op
 
-Copy `simulator/src/unison/op/silu_and_mul.rs`. It has three parts.
+Copy `simulator/src/op/silu_and_mul.rs`. It has three parts.
 
 **The function the model calls**, `silu_and_mul(name, gate_up, intermediate)`:
 
@@ -82,8 +82,8 @@ A kernel whose Input type no op has used also needs a line in `log_inputs!` in
 
 ## 3. Write a compound op
 
-Use `simulator/src/unison/op/attention.rs` with
-`simulator/src/unison/op/compound/flashinfer_attention.rs` as the example. The first
+Use `simulator/src/op/attention.rs` with
+`simulator/src/op/compound/flashinfer_attention.rs` as the example. The first
 records the call and looks up the backends. The second holds the kernels and the
 cost math, with its own `build`, `compile` and `eval`.
 
@@ -101,7 +101,7 @@ because the engine never writes the score matrix.
 
 ## 4. Register it
 
-In `simulator/src/unison/op/mod.rs` add `mod <name>;` and
+In `simulator/src/op/mod.rs` add `mod <name>;` and
 `pub use <name>::<function>;`. A compound file also gets a `pub mod` line in
 `op/compound/mod.rs`.
 
@@ -112,7 +112,7 @@ Add the kernel kind and backend to `alignment/kernel_names.yaml` if they are mis
 
 ```bash
 uv run cargo check -p simulator --tests
-uv run cargo test --release -p simulator --lib unison::op
+uv run cargo test --release -p simulator --lib op
 ```
 
 - Test the Input math against numbers worked out by hand, including an empty batch

@@ -100,7 +100,7 @@ dhat-heap = ["dep:dhat"]
 # (benches/cache_lookup.rs). `default-features = false` drops the plotters/rayon
 # pulls; we only need the sampling + confidence-interval estimates.
 criterion = { version = "0.5", default-features = false }
-# Golden files of the unison model tests (simulator/src/unison/model/golden.rs).
+# Golden files of the unison model tests (simulator/src/model/golden.rs).
 zstd = "0.13"
 
 # Hot-path cache-lookup microbenchmark (1D linear / 1D direct / 2D bilinear over

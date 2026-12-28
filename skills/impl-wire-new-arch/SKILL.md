@@ -129,7 +129,7 @@ A field value that no preset uses goes in `tests/golden/arch/options.json`, with
 tag in `options!`.
 
 **Cases of your own**, in the model's tests: partitions, or batches at the edge of a
-path. Use `Golden` from `simulator/src/unison/model/golden.rs`:
+path. Use `Golden` from `simulator/src/model/golden.rs`:
 
 ```rust
 let mut golden = Golden::open("<model>/<test name>");

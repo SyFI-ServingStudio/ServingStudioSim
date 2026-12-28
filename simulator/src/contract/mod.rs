@@ -30,7 +30,7 @@ use crate::timing::{CostManifest, CostManifestDoc, LeafMetrics, SlotInput};
 pub struct KvHostOffload {
     /// Fixed GPU bytes one request holds whatever its context: the device
     /// buffer the sparse attention reads from. The arch's layout carries it
-    /// as its [`crate::unison::op::hisparse::DEVICE_BUFFER_PART`] part.
+    /// as its [`crate::op::hisparse::DEVICE_BUFFER_PART`] part.
     pub device_bytes_per_request: u64,
     /// Host bytes one context token occupies.
     pub host_bytes_per_token: u64,
