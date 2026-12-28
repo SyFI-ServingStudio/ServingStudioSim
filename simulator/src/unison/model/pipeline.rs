@@ -25,6 +25,9 @@ pub trait PipelineBatches: Send + Sync + 'static {
 pub struct PipelineStage<Batches> {
     batches: Arc<Batches>,
     pub layers: Range<u32>,
+    /// Root label of the stage's tree. The analyzer reads the stage's place and layers from it
+    /// (`analyzer/rust/src/optimality/pipeline.rs`).
+    label: String,
     pub forward: CompiledProgram,
     pub kv_cache_layout: KvCacheLayout,
 }
@@ -40,6 +43,21 @@ pub struct Pipeline<Batches> {
     pub weights: Option<WeightLayout>,
     tree: CostTree,
     flat_cost_nodes: Vec<FlatCostNode>,
+}
+
+/// vLLM's default `get_pp_indices`: the `[start, end)` layers of every stage. The remainder goes one layer each to the
+/// stages before the last, from the second-to-last backwards. The caller checks `1 <= stage_count <= layer_count`.
+pub fn pp_indices(layer_count: u32, stage_count: u16) -> Vec<(u32, u32)> {
+    let stages = u32::from(stage_count);
+    assert!((1..=layer_count).contains(&stages), "stage_count {stages} must be in 1..={layer_count}");
+    let (share, remainder) = (layer_count / stages, layer_count % stages);
+    let mut start = 0;
+    (0..stages).map(|stage| {
+        // The last `remainder` stages before the final one.
+        let takes_extra = stage + 1 < stages && stage + 1 + remainder >= stages;
+        let end = start + share + u32::from(takes_extra);
+        (std::mem::replace(&mut start, end), end)
+    }).collect()
 }
 
 /// 拼接几棵树时，第二棵起的 slot 编号往后移。
@@ -59,14 +77,17 @@ impl<Batches: PipelineBatches> Pipeline<Batches> {
     /// stages 是每段的 (层的范围, 程序, 这一段的 cache)，按顺序。activation_bytes_per_token 是一个 token 送给下一段多少字节。
     pub fn new(name: String, batches: Batches, stages: Vec<(Range<u32>, CompiledProgram, KvCacheLayout)>, kv_cache_layout: KvCacheLayout, activation_bytes_per_token: u64) -> Self {
         let batches = Arc::new(batches);
-        let stages: Vec<_> = stages.into_iter()
-            .map(|(layers, forward, kv_cache_layout)| Arc::new(PipelineStage { batches: batches.clone(), layers, forward, kv_cache_layout }))
+        let stage_count = stages.len();
+        let stages: Vec<_> = stages.into_iter().enumerate()
+            .map(|(index, (layers, forward, kv_cache_layout))| {
+                let label = format!("{name} pipeline stage {index} of {stage_count} [layers {}..{}]", layers.start, layers.end);
+                Arc::new(PipelineStage { batches: batches.clone(), layers, label, forward, kv_cache_layout })
+            })
             .collect();
         let (mut slots, mut children) = (Vec::new(), Vec::new());
-        for (index, stage) in stages.iter().enumerate() {
+        for stage in &stages {
             let tree = stage.forward.tree();
-            let label = format!("{name} pipeline stage {index} of {} [layers {}..{}]", stages.len(), stage.layers.start, stage.layers.end);
-            children.push(CostNode::Labeled { label, child: Box::new(with_slot_offset(&tree.root, slots.len())) });
+            children.push(CostNode::Labeled { label: stage.label.clone(), child: Box::new(with_slot_offset(&tree.root, slots.len())) });
             slots.extend(tree.slots.iter().cloned());
         }
         let label = format!("{name} [PP{}; stages in sequence, no transfer]", stages.len());
@@ -137,7 +158,8 @@ impl<Batches: PipelineBatches> IterwiseUnifiedModel for Pipeline<Batches> {
         self.eval_stages(input, slots, scratch, Some(inputs))
     }
     fn cost_log_manifest(&self) -> CostManifest {
-        self.tree.manifest()
+        let slot_origins = self.stages.iter().flat_map(|stage| stage.forward.slot_origins()).cloned().collect();
+        self.tree.manifest().with_slot_origins(slot_origins)
     }
     fn logs_decode_kv_lens(&self) -> bool {
         self.batches.logs_decode_kv_lens()
@@ -171,7 +193,7 @@ impl<Batches: PipelineBatches> IterwiseUnifiedModel for PipelineStage<Batches> {
         self.forward.eval_with_inputs(&self.batches.iteration_batch(input).expect("输入不合部署的规则"), slots, scratch, inputs)
     }
     fn cost_log_manifest(&self) -> CostManifest {
-        self.forward.manifest()
+        self.forward.labeled_manifest(&self.label)
     }
     fn logs_decode_kv_lens(&self) -> bool {
         self.batches.logs_decode_kv_lens()
@@ -187,5 +209,24 @@ impl<Batches: PipelineBatches> IterwiseUnifiedModel for PipelineStage<Batches> {
     }
     fn num_attn_shards(&self) -> u16 {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pp_indices;
+
+    #[test]
+    fn pp_indices_follow_vllm() {
+        assert_eq!(pp_indices(78, 4), [(0, 19), (19, 39), (39, 59), (59, 78)]);
+        let sizes = |layers, stages| pp_indices(layers, stages).into_iter().map(|(start, end)| end - start).collect::<Vec<_>>();
+        assert_eq!(sizes(78, 8), [9, 10, 10, 10, 10, 10, 10, 9]);
+        assert_eq!(sizes(11, 4), [3, 3, 3, 2]);
+        assert_eq!(sizes(13, 4), [3, 3, 4, 3]);
+        assert_eq!(sizes(5, 1), [5]);
+        for stages in 1..=78 {
+            let ranges = pp_indices(78, stages);
+            assert!(ranges.windows(2).all(|pair| pair[0].1 == pair[1].0) && ranges[0].0 == 0 && ranges.last().unwrap().1 == 78);
+        }
     }
 }

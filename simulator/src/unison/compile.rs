@@ -21,11 +21,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::timing::{BackendDefaults, BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode, LeafMetrics, PerfApiBridge, SlotInput};
-use crate::unison::batch::{BatchPath, BatchPredicate, IterationBatch};
+use crate::timing::{BackendDefaults, BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode, LeafMetrics, PerfApiBridge, SlotInput, SlotOrigin};
+use crate::unison::batch::{BatchPath, BatchPredicate, IterationBatch, RowCountSource};
 use crate::unison::blocks::{BlockPlan, ProgramBlocks, TreeScope};
 pub use crate::unison::blocks::{ScheduleResult, ScheduledCall, StreamSummary};
-use crate::unison::dsl::{async_scope_of, CallKind, Recording, Scope};
+use crate::unison::dsl::{self, async_scope_of, CallKind, Extent, RecordedCall, Recording, Scope};
+use crate::unison::listing::{self, ProgramListing};
+use crate::unison::op::workspace::{Workspace, WorkspaceParams, WorkspaceQuery};
 use crate::unison::op::{BuiltOp, SlotLaunches};
 
 /// 哪些同构层合并成一个 `Scale{n}`。只影响 cost tree 的形状（slot 数、名字、顺序），不影响计价：Sum 与顺序无关。
@@ -39,16 +41,21 @@ pub enum LayerFolding {
 
 /// 编译好的程序：建好的 op（按 slot 顺序）和铺平的 cost tree。
 pub struct CompiledProgram {
+    element_count_checks: Vec<CompiledElementCountCheck>,
     op_calls: Vec<CompiledOpCall>,
     /// 调用和谓词用到的批次路径，去重。
     batch_paths: Vec<BatchPath>,
     tree: CostTree,
     flat_cost_nodes: Vec<FlatCostNode>,
+    /// The recorded calls each slot prices, by slot.
+    slot_origins: Vec<SlotOrigin>,
     program_name: String,
     /// 不折叠的块级 DAG，树的叶子是同一批 slot。
     blocks: ProgramBlocks,
     /// 折叠的一棵 cost tree 不能表示这个程序的时间时：原因。这时总时间由 `blocks` 求。
     needs_blocks: Option<String>,
+    /// Only in a program built inside `listing::collect`.
+    listing: Option<ProgramListing>,
 }
 
 struct CompiledOpCall {
@@ -108,6 +115,7 @@ impl CompiledProgram {
         bridge: &PerfApiBridge) -> Result<Self, BuildError> {
         let program_index = recording.program_index(program);
         reject_unknown_backend_calls(recording, backend_defaults, program)?;
+        reject_undeclared_row_counts(recording, program_index, program)?;
         let block_plan = BlockPlan::new(recording, program_index)
             .map_err(|reason| BuildError::InvalidProgram { program: program.to_string(), reason })?;
         let (tree_scopes, needs_blocks) = match block_plan.tree_scopes(recording) {
@@ -122,11 +130,14 @@ impl CompiledProgram {
             .map(|(call_index, _)| call_index)
             .collect();
         let children = compiler.compile_folding_layers(&op_call_indices, 0)?;
+        let element_count_checks = compiler.element_count_checks(program_index);
         let root = CostNode::Labeled { label: format!("{model_name} [{program}]"), child: Box::new(CostNode::Sum(children)) };
         let tree = compiler.builder.finish(root);
         let flat_cost_nodes = tree.flatten();
         let blocks = block_plan.lower(&compiler.call_nodes);
-        Ok(CompiledProgram { op_calls: compiler.op_calls, batch_paths: compiler.batch_paths, tree, flat_cost_nodes, program_name: program.to_string(), blocks, needs_blocks })
+        let slot_origins = slot_origins(recording, &op_call_indices, &blocks.call_slot_indices(), tree.n_slots());
+        Ok(CompiledProgram { element_count_checks, op_calls: compiler.op_calls, batch_paths: compiler.batch_paths, tree, flat_cost_nodes, slot_origins, program_name: program.to_string(), blocks, needs_blocks,
+            listing: listing::is_collecting().then(|| ProgramListing::new(recording, program_index, model_name)) })
     }
 
     pub fn tree(&self) -> &CostTree {
@@ -138,7 +149,18 @@ impl CompiledProgram {
         if let Some(reason) = &self.needs_blocks {
             panic!("{} 的总时间由块级 DAG 求，一棵树的 manifest 重算不出来：{reason}", self.program_name);
         }
-        self.tree.manifest()
+        self.tree.manifest().with_slot_origins(self.slot_origins.clone())
+    }
+
+    /// [`manifest`](Self::manifest) under a root label of the deployment's own.
+    pub fn labeled_manifest(&self, label: &str) -> CostManifest {
+        let mut manifest = self.manifest();
+        manifest.node_labels[0] = Some(label.to_string());
+        manifest
+    }
+
+    pub fn slot_origins(&self) -> &[SlotOrigin] {
+        &self.slot_origins
     }
 
     pub fn n_slots(&self) -> usize {
@@ -147,6 +169,9 @@ impl CompiledProgram {
 
     /// 一次迭代：按 slot 顺序求每个 op（谓词不成立的写零），再按 cost tree 汇总；多个块的程序，时间由块级 DAG 求。
     pub fn eval(&self, batch: &IterationBatch, slots: &mut Vec<LeafMetrics>, scratch: &mut Vec<LeafMetrics>) -> LeafMetrics {
+        if self.listing.is_some() {
+            return self.eval_with_inputs(batch, slots, scratch, &mut Vec::new());
+        }
         slots.clear();
         slots.resize(self.n_slots(), LeafMetrics::ZERO);
         let mut evaluator = Evaluator::new(slots);
@@ -160,6 +185,9 @@ impl CompiledProgram {
         slots.resize(self.n_slots(), LeafMetrics::ZERO);
         let mut evaluator = Evaluator::with_inputs(slots, inputs);
         self.eval_op_calls(batch, &mut evaluator);
+        if let Some(listing) = &self.listing {
+            listing.add_run(self, batch, inputs);
+        }
         self.aggregate(slots, scratch)
     }
 
@@ -178,6 +206,7 @@ impl CompiledProgram {
 
     fn eval_op_calls(&self, batch: &IterationBatch, evaluator: &mut Evaluator) {
         let batches = self.resolve_batches(batch);
+        self.element_count_checks.iter().for_each(|check| check.run(&batches));
         for op_call in &self.op_calls {
             if let Some(slots) = &op_call.same_as_slots {
                 evaluator.push_copy(slots.clone());
@@ -223,8 +252,30 @@ impl CompiledProgram {
         let mut listed = Vec::with_capacity(self.n_slots());
         let (inputs, executed) = self.visit_slots(batch, |built_op, batch, slot| listed.push(slot.and_then(|slot| built_op.slot_launches(batch, slot))));
         listed.into_iter().zip(inputs).zip(executed)
-            .map(|((launches, input), executed)| executed.then(|| launches.unwrap_or_else(|| SlotLaunches { inputs: vec![input], repeat: 1 })))
+            .map(|((launches, input), executed)| executed.then(|| launches.unwrap_or_else(|| SlotLaunches { inputs: vec![input], repeat: 1, restricted_backends: Vec::new() })))
             .collect()
+    }
+
+    /// What each launched slot needs beside its operands ([`BuiltOp::workspace`]). None: it does not launch, or its op does not say, or
+    /// not the same for every backend it may run on.
+    pub(crate) fn slot_workspaces(&self, batch: &IterationBatch, params: WorkspaceParams) -> Vec<Option<Vec<Workspace>>> {
+        let mut listed = Vec::with_capacity(self.n_slots());
+        self.visit_slots(batch, |built_op, batch, slot| {
+            let candidates = self.tree().slots[listed.len()].kernel_config["backends"].as_array();
+            listed.push(slot.and_then(|slot| {
+                let mut stated = candidates?.iter().map(|backend| built_op.workspace(&WorkspaceQuery { batch, slot, backend: backend.as_str()?, params }));
+                let first = stated.next()??;
+                stated.all(|other| other.as_ref() == Some(&first)).then_some(first)
+            }));
+        });
+        listed
+    }
+
+    /// Whether the op of each slot lists its launches itself (`BuiltOp::slot_launches`), instead of the default "once".
+    pub(crate) fn slots_with_stated_launches(&self, batch: &IterationBatch) -> Vec<bool> {
+        let mut stated = Vec::with_capacity(self.n_slots());
+        self.visit_slots(batch, |built_op, batch, slot| stated.push(slot.is_some_and(|slot| built_op.slot_launches(batch, slot).is_some())));
+        stated
     }
 
     /// 每个 slot 所在的 op 是不是从不发射、直接把输入交给下游（[`BuiltOp::forwards_input`]）。
@@ -262,6 +313,49 @@ impl CompiledProgram {
     }
 }
 
+/// The recorded calls each slot prices: a representative call and every call folded onto it. Folding only merges calls
+/// that agree on everything but their layer, so the first one describes them all.
+fn slot_origins(recording: &Recording, op_call_indices: &[usize], call_slots: &HashMap<usize, Vec<usize>>, slot_count: usize) -> Vec<SlotOrigin> {
+    let mut first_calls = vec![None; slot_count];
+    let mut origins = vec![SlotOrigin::default(); slot_count];
+    for &call_index in op_call_indices {
+        let call = &recording.calls[call_index];
+        let slots = call_slots.get(&call_index).unwrap_or_else(|| panic!("call {} prices no slot", call.name));
+        for (position, &slot) in slots.iter().enumerate() {
+            // A leaf the call's own subtree names twice is still one call.
+            if slots[..position].contains(&slot) {
+                continue;
+            }
+            let origin = &mut origins[slot];
+            let first_call = *first_calls[slot].get_or_insert(call_index);
+            if first_call == call_index {
+                origin.call = call.name.clone();
+                origin.ranks = call.scopes.iter().filter_map(|scope| match scope {
+                    Scope::Rank { rank_index, .. } => Some(*rank_index),
+                    Scope::Async { .. } => None,
+                }).collect();
+                origin.stream = async_scope_of(call).map(|(_, stream)| stream.to_string());
+                origin.excluded = !call.include_in_total;
+            }
+            debug_assert_eq!(folded_identity(&recording.calls[first_call]), folded_identity(call), "one slot, two different calls");
+            origin.layers.extend(call.layer_index.map(|layer| layer as u32));
+            origin.calls += 1;
+        }
+    }
+    assert!(origins.iter().all(|origin| origin.calls > 0), "a slot no recorded call mints");
+    origins
+}
+
+/// Everything two calls folded onto one slot share.
+fn folded_identity(call: &RecordedCall) -> impl PartialEq + std::fmt::Debug {
+    let ranks: Vec<u32> = call.scopes.iter().filter_map(|scope| match scope {
+        Scope::Rank { rank_index, .. } => Some(*rank_index),
+        Scope::Async { .. } => None,
+    }).collect();
+    (call.name.clone(), call.op_description.as_ref().map(|op| op.fold_key()), format!("{:?}", call.predicates), call.batch_path.clone(),
+        ranks, async_scope_of(call).map(|(_, stream)| stream.to_string()), call.include_in_total)
+}
+
 /// 每个调用所在的 per_rank 区域（由外到内）。
 fn rank_scopes(recording: &Recording) -> Vec<Vec<TreeScope>> {
     recording.calls.iter().map(|call| rank_scopes_of(&call.scopes)).collect()
@@ -278,6 +372,26 @@ fn rank_scopes_of(scopes: &[Scope]) -> Vec<TreeScope> {
 
 impl Compiler<'_> {
     /// 路径在 `batch_paths` 里的下标，没有就加上。
+    /// Layers record the same check once each; one is enough.
+    fn element_count_checks(&mut self, program_index: usize) -> Vec<CompiledElementCountCheck> {
+        let recording = self.recording;
+        let mut distinct: Vec<&dsl::ElementCountCheck> = Vec::new();
+        for check in recording.element_count_checks.iter().filter(|check| check.program_index == program_index) {
+            let same_shapes = |existing: &dsl::ElementCountCheck| existing.shapes.iter().zip(&check.shapes)
+                .all(|(left, right)| left.len() == right.len() && left.iter().zip(right).all(|(extent, other)| extent.same_on_every_batch(other)));
+            if !distinct.iter().any(|existing| existing.predicates == check.predicates && same_shapes(existing)) {
+                distinct.push(check);
+            }
+        }
+        distinct.into_iter().map(|check| CompiledElementCountCheck {
+            name: check.name.clone(),
+            predicates: check.predicates.iter().map(|(predicate, path)| (predicate.clone(), self.batch_index(path))).collect(),
+            shapes: check.shapes.clone().map(|shape| shape.into_iter().map(|extent| {
+                let batch_index = if let Extent::BatchRowsOn(_, path) = &extent { self.batch_index(path) } else { 0 };
+                (extent, batch_index)
+            }).collect()),
+        }).collect()
+    }
     fn batch_index(&mut self, path: &BatchPath) -> usize {
         self.batch_paths.iter().position(|existing| existing == path).unwrap_or_else(|| {
             self.batch_paths.push(path.clone());
@@ -448,6 +562,73 @@ fn reject_unknown_backend_calls(recording: &Recording, backend_defaults: &Backen
     })
 }
 
+/// Fails when a call counts rows by a name the deployment did not declare with [`dsl::provide_row_counts`]: evaluation would only
+/// panic once a batch comes in.
+fn reject_undeclared_row_counts(recording: &Recording, program_index: usize, program: &str) -> Result<(), BuildError> {
+    let named_rows = |extents: &[Extent]| extents.iter().filter_map(|extent| match extent {
+        Extent::BatchRows(RowCountSource::Named(name)) | Extent::BatchRowsOn(RowCountSource::Named(name), _) => Some(name.to_string()),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let mut undeclared: BTreeMap<String, String> = BTreeMap::new();
+    let mut check = |names: Vec<String>, user: &str| for name in names {
+        if !recording.provided_row_counts.contains(name.as_str()) {
+            undeclared.entry(name).or_insert_with(|| user.to_string());
+        }
+    };
+    for call in recording.calls.iter().filter(|call| call.program_index == program_index) {
+        for &tensor in call.reads.iter().chain(&call.writes) {
+            check(named_rows(&recording.tensor_info(tensor).shape), &call.name);
+        }
+        // Predicates and fold keys print every row count that evaluating them looks up.
+        call.predicates.iter().for_each(|(predicate, _)| check(named_row_counts_in(&format!("{predicate:?}")), &call.name));
+        check(call.op_description.as_ref().map_or_else(Vec::new, |description| named_row_counts_in(&description.fold_key())), &call.name);
+    }
+    for element_counts in recording.element_count_checks.iter().filter(|check| check.program_index == program_index) {
+        element_counts.shapes.iter().for_each(|shape| check(named_rows(shape), &element_counts.name));
+    }
+    if undeclared.is_empty() {
+        return Ok(());
+    }
+    let undeclared: Vec<String> = undeclared.iter().map(|(name, call)| format!("\"{name}\" (used by {call})")).collect();
+    Err(BuildError::InvalidProgram {
+        program: program.to_string(),
+        reason: format!("no batch promises the row counts {}: list them in the deployment's dsl::provide_row_counts (declared: {:?})",
+            undeclared.join(", "), recording.provided_row_counts),
+    })
+}
+
+/// Every `x` in a debug print's `Named("x")`; fold keys nested in a composite op's print have their quotes escaped.
+fn named_row_counts_in(text: &str) -> Vec<String> {
+    text.split("Named(").skip(1)
+        .filter_map(|rest| {
+            let rest = rest.trim_start_matches('\\').strip_prefix('"')?;
+            Some(rest[..rest.find(['"', '\\'])?].to_string())
+        })
+        .collect()
+}
+
+/// An [`ElementCountCheck`](dsl::ElementCountCheck) with its batch paths looked up.
+struct CompiledElementCountCheck {
+    name: String,
+    predicates: Vec<(BatchPredicate, usize)>,
+    /// Each dimension with the batch that gives its rows (unused for a fixed one).
+    shapes: [Vec<(Extent, usize)>; 2],
+}
+
+impl CompiledElementCountCheck {
+    fn run(&self, batches: &[&IterationBatch]) {
+        if !self.predicates.iter().all(|(predicate, batch_index)| predicate.is_met(batches[*batch_index])) {
+            return;
+        }
+        let [left, right] = self.shapes.each_ref().map(|shape| shape.iter().map(|(extent, batch_index)| match extent {
+            Extent::BatchRows(source) | Extent::BatchRowsOn(source, _) => u64::from(batches[*batch_index].resolve_row_count(*source)),
+            Extent::Fixed(dim) => u64::from(dim.get()),
+        }).product::<u64>());
+        let label = |shape: &[(Extent, usize)]| dsl::shape_label(&shape.iter().map(|(extent, _)| extent.clone()).collect::<Vec<_>>());
+        assert_eq!(left, right, "{}: in this batch {} and {} hold different numbers of elements", self.name, label(&self.shapes[0]), label(&self.shapes[1]));
+    }
+}
+
 /// 发射 kernel 的调用不全在同一层（同一个 micro-batch）里的 per_rank 区域。
 fn regions_spanning_layers(recording: &Recording, tree_scopes: &[Vec<TreeScope>], program_index: usize) -> BTreeSet<usize> {
     let mut region_layers: BTreeMap<usize, BTreeSet<(Option<usize>, Option<usize>)>> = BTreeMap::new();
@@ -489,7 +670,7 @@ mod tests {
     use crate::timing::kernels::{ElementwiseSpec, RmsNormSpec, SingleGemmSpec};
     use crate::timing::{BackendDefaults, BuildError, CostNode, Dim, LeafMetrics, PerfApiBridge};
     use crate::unison::batch::{BatchPredicate, IterationBatch, RowCountSource};
-    use crate::unison::dsl::{self, program, AsyncStream, Extent, Recording, Tensor};
+    use crate::unison::dsl::{self, program, Approximation, AsyncStream, Extent, Recording, Tensor};
     use crate::unison::op::{self, GemmOutput};
 
     fn backend_defaults() -> BackendDefaults {
@@ -609,6 +790,85 @@ mod tests {
         assert_eq!(tree_time_ms(&compiled, &slots_with(&[1.0, 2.0, 5.0])), 6.0);
     }
 
+    fn compile_all_identical(recording: &Recording) -> CompiledProgram {
+        CompiledProgram::build(recording, "forward", "test", LayerFolding::AllIdentical, &backend_defaults(), &PerfApiBridge::structure_only()).unwrap()
+    }
+
+    /// Slots of two layer kinds share a name; their origins tell them apart and lose no call.
+    #[test]
+    fn slot_origins_name_the_calls_each_slot_prices() {
+        let recording = record(|input, weight| {
+            projection("before", input, weight);
+            (0..5).map(|layer| dsl::in_layer(layer, || {
+                if layer % 2 == 1 {
+                    overlapped(0.9, input, weight);
+                }
+                let shared = dsl::per_rank(2, |_| projection("shared", input, weight));
+                dsl::include_cost_if(false, || projection("proxy", input, weight));
+                shared[0]
+            })).collect()
+        });
+        let manifest = compile_all_identical(&recording).manifest();
+        let rows: Vec<_> = manifest.slots.iter().zip(&manifest.slot_origins)
+            .map(|(slot, origin)| {
+                assert_eq!(slot.name, format!("test.{}", origin.call));
+                (origin.call.as_str(), origin.layers.clone(), origin.calls, origin.ranks.clone(), origin.stream.as_deref(), origin.excluded)
+            })
+            .collect();
+        assert_eq!(rows, [
+            ("before", vec![], 1, vec![], None, false),
+            ("shared", vec![0, 2, 4], 3, vec![0], None, false),
+            ("shared", vec![0, 2, 4], 3, vec![1], None, false),
+            ("proxy", vec![0, 2, 4], 3, vec![], None, true),
+            ("first", vec![1, 3], 2, vec![], Some("aux"), false),
+            ("second", vec![1, 3], 2, vec![], None, false),
+            ("shared", vec![1, 3], 2, vec![0], None, false),
+            ("shared", vec![1, 3], 2, vec![1], None, false),
+            ("proxy", vec![1, 3], 2, vec![], None, true),
+        ]);
+        let priced: u32 = manifest.slot_origins.iter().map(|origin| origin.calls).sum();
+        assert_eq!(priced as usize, recording.calls.iter().filter(|call| call.op_description.is_some()).count());
+        // The fold already multiplies by the calls: the origin's count must not.
+        assert_eq!(tree_time_ms(&compile_all_identical(&recording), &slots_with(&[0.0, 1.0, 1.0, 9.0, 0.0, 0.0, 1.0, 1.0, 9.0])), 5.0);
+    }
+
+    /// Whatever changes a call's weight in the total keeps its layer apart, so one slot never mixes two weights.
+    #[test]
+    fn layers_that_weigh_a_call_differently_do_not_share_its_slot() {
+        type Layer<'a> = &'a dyn Fn(Tensor, Tensor);
+        let has_prefill = BatchPredicate::has_prefill();
+        let plain: Layer = &|input, weight| { projection("work", input, weight); };
+        let variants: [(&str, Layer); 5] = [
+            ("predicate", &|input, weight| { dsl::when(&has_prefill, || projection("work", input, weight)); }),
+            ("excluded", &|input, weight| { dsl::include_cost_if(false, || projection("work", input, weight)); }),
+            ("rank", &|input, weight| { dsl::per_rank(2, |_| projection("work", input, weight)); }),
+            ("batch", &|input, weight| { dsl::on_batch("other", || projection("work", input, weight)); }),
+            ("stream", &|input, weight| {
+                let (handle, _) = dsl::start_async(AsyncStream { name: "aux", overlap: 0.9 }, || projection("work", input, weight));
+                dsl::wait(handle);
+            }),
+        ];
+        for (reason, variant) in variants {
+            let recording = record(|input, weight| {
+                dsl::in_layer(0, || plain(input, weight));
+                dsl::in_layer(1, || variant(input, weight));
+                dsl::in_layer(2, || plain(input, weight));
+                vec![input]
+            });
+            let compiled = compile_all_identical(&recording);
+            assert_eq!(compiled.slot_origins()[0].layers, [0, 2], "{reason}");
+            assert!(compiled.slot_origins()[1..].iter().all(|origin| origin.layers == [1]), "{reason}");
+        }
+        // The same layer in two ranks of a region spanning layers: each rank folds its own.
+        let recording = record(|input, weight| {
+            dsl::per_rank(2, |_| (0..3).for_each(|layer| dsl::in_layer(layer, || plain(input, weight))));
+            vec![input]
+        });
+        let compiled = compile_all_identical(&recording);
+        let rows: Vec<_> = compiled.slot_origins().iter().map(|origin| (origin.ranks.clone(), origin.layers.clone())).collect();
+        assert_eq!(rows, [(vec![0], vec![0, 1, 2]), (vec![1], vec![0, 1, 2])]);
+    }
+
     #[test]
     fn async_inside_each_layer_becomes_parallel() {
         let recording = record(|input, weight| (0..2).flat_map(|layer| dsl::in_layer(layer, || overlapped(0.5, input, weight))).collect());
@@ -716,10 +976,101 @@ mod tests {
     #[test]
     fn named_rows_come_from_the_deployment() {
         let recording = record(|input, weight| {
+            // A declared row count that no call uses is fine.
+            dsl::provide_row_counts(&[RowCountSource::Named("logits"), RowCountSource::Named("unused")]);
             vec![projection("lm_head", dsl::view_with_rows(input, RowCountSource::Named("logits"), "logits_input"), weight)]
         });
         let compiled = compile(&recording, &backend_defaults()).unwrap();
         assert_eq!(slot_rows(&compiled, &tokens(1000).with_row_count("logits", 7)), [(7, true)]);
+    }
+
+    fn build_error(region: impl FnOnce(Tensor, Tensor) -> Vec<Tensor>) -> String {
+        match compile(&record(region), &backend_defaults()) {
+            Ok(_) => panic!("the program must not build"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn undeclared_row_counts_fail_when_the_program_is_built() {
+        let logits = RowCountSource::Named("logits");
+        // As an operand's rows, and the name and the call are in the message.
+        let error = build_error(|input, weight| vec![projection("lm_head", dsl::view_with_rows(input, logits, "logits_input"), weight)]);
+        assert!(error.contains("\"logits\"") && error.contains("lm_head"), "{error}");
+        // Only in a predicate.
+        let error = build_error(|input, weight| vec![dsl::when(&BatchPredicate::row_count_at_most(logits, 4), || projection("guarded", input, weight))]);
+        assert!(error.contains("\"logits\"") && error.contains("guarded"), "{error}");
+        // Only inside a merged call.
+        let error = build_error(|input, weight| vec![op::repeat("twice", 2, || op::elementwise_with_bytes("inner", &[input, weight], logits, 8.into(), 8.into(), 4.into(), DType::Bf16))]);
+        assert!(error.contains("\"logits\"") && error.contains("twice"), "{error}");
+        // Another name does not help.
+        let error = build_error(|input, weight| {
+            dsl::provide_row_counts(&[RowCountSource::Named("logit")]);
+            vec![projection("lm_head", dsl::view_with_rows(input, logits, "logits_input"), weight)]
+        });
+        assert!(error.contains("\"logits\"") && error.contains("{\"logit\"}"), "{error}");
+    }
+
+    #[test]
+    fn element_counts_that_depend_on_the_batch_are_checked_in_every_batch() {
+        let grouped = RowCountSource::Named("grouped");
+        let recording = record(|input, weight| {
+            dsl::provide_row_counts(&[grouped]);
+            let groups = dsl::when(&BatchPredicate::has_prefill().negated(), || op::reshape("groups", input,
+                vec![Extent::BatchRows(grouped), Extent::Fixed(input.last_dim() / 2_u32)]));
+            let _ = groups;
+            vec![projection("proj", input, weight)]
+        });
+        let compiled = compile(&recording, &backend_defaults()).unwrap();
+        let eval = |batch: &IterationBatch| compiled.eval(batch, &mut Vec::new(), &mut Vec::new());
+        eval(&tokens(10).with_row_count("grouped", 20));
+        // The reshape does not run in this batch.
+        eval(&IterationBatch { prefill_chunk_pairs: vec![(0, 10)], ..tokens(10).with_row_count("grouped", 3) });
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eval(&tokens(10).with_row_count("grouped", 19)))).unwrap_err();
+        let message = panicked.downcast_ref::<String>().unwrap();
+        assert!(message.contains("groups") && message.contains("Named(\"grouped\")"), "{message}");
+    }
+
+    #[test]
+    fn own_rank_is_always_recorded_and_marked_unless_the_ranks_match() {
+        let marks = |region: fn(Tensor, Tensor) -> Vec<Tensor>| {
+            let recording = record(|input, weight| vec![dsl::own_rank("ranks", region(input, weight))]);
+            // Marked or not, it builds and runs.
+            let batch = IterationBatch::from_rank_batches(vec![tokens(7), tokens(8)]);
+            compile(&recording, &backend_defaults()).unwrap().eval(&batch, &mut Vec::new(), &mut Vec::new());
+            let choice = recording.calls.iter().find(|call| call.name == "ranks").unwrap();
+            assert_eq!(choice.rank_choice, Some(dsl::RankChoice::Own));
+            choice.approximations.len()
+        };
+        assert_eq!(marks(|input, weight| dsl::per_rank(2, |_| projection("proj", input, weight))), 0);
+        let own_rows = |input: Tensor, weight: Tensor| dsl::per_rank_with_local_batch(2, |_| {
+            projection("proj", dsl::view_with_rows(input, RowCountSource::Tokens, "own_rows"), weight)
+        });
+        assert_eq!(marks(own_rows), 1);
+        assert_eq!(marks(|input, weight| dsl::per_rank(2, |rank| if rank == 0 { projection("proj", input, weight) } else { input })), 1);
+    }
+
+    #[test]
+    fn approximations_stay_on_their_own_call_and_survive_merging() {
+        let borrowed = Approximation::PriceOnly("borrowed");
+        let recording = record(|input, weight| {
+            let marked = projection("marked", input, weight).approximated(borrowed);
+            let plain = projection("plain", input, weight);
+            let merged = op::repeat("merged", 2, || projection("inner", input, weight).approximated(borrowed));
+            let by_price = op::fastest("by_price", vec![
+                op::Candidate::new(|| vec![projection("left", input, weight)]), op::Candidate::new(|| vec![projection("right", input, weight)])])[0];
+            let few_rows = BatchPredicate::row_count_at_most(RowCountSource::Tokens, 4);
+            let by_rule = op::fastest("by_rule", vec![op::Candidate::new(|| vec![projection("left", input, weight)]).only_if(few_rows.clone()),
+                op::Candidate::new(|| vec![projection("right", input, weight)]).only_if(few_rows.negated())])[0];
+            let bytes = op::elementwise("bytes", &[input], vec![input.last_dim()], input.dtype());
+            vec![marked, plain, merged, by_price, by_rule, bytes]
+        });
+        let of = |name: &str| recording.calls.iter().find(|call| call.name == name).unwrap().approximations.clone();
+        assert_eq!(of("marked"), [("marked".to_string(), borrowed)]);
+        assert_eq!(of("merged"), [("inner".to_string(), borrowed)]);
+        assert!(of("plain").is_empty() && of("by_rule").is_empty());
+        assert!(matches!(of("by_price")[..], [(_, Approximation::Undefined(_))]));
+        assert_eq!(of("bytes"), [("bytes".to_string(), dsl::ONLY_BYTES_KNOWN)]);
     }
 
     #[test]

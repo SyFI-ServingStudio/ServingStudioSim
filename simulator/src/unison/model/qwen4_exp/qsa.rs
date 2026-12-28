@@ -81,7 +81,7 @@ impl SparseAttention {
         let selection = op::sparse_gqa_indexer("qsa.indexer", dsl::view_with_rows(index_query_key, EAGER_ROWS, "qsa.eager_index_query_key"), self.raw_key_ring, &self.indexer, decode);
         let [query, key, value] = ["query", "key", "value"].map(|part| dsl::view_with_rows(dsl::part(rotated, part), EAGER_ROWS, &format!("qsa.eager_{part}")));
         let attended = op::sparse_gqa_attention("qsa.attention", query, key, value, selection, &self.heads, &self.cache, self.indexer.compress_ratio, RowCountSource::PaddedTokens, decode);
-        // 输出乘门没有单独的 kernel：原 arch 同样没有计这一步。
+        dsl::omitted_launch("qsa.output_gate", &[attended, dsl::part(rotated, "gate")], "the engine multiplies the attention output by the gate; the multiplication is not recorded");
         op::gemm("qsa.o_proj", attended, self.o_proj.transposed(), GemmOutput::New)
     }
 }

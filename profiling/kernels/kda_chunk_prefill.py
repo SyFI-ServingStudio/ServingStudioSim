@@ -56,7 +56,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg
+from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg, optional_arg
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -79,6 +79,13 @@ class KdaChunkPrefillArgs(KernelArgs):
     num_heads: int = arg(unit="heads", doc="Heads, each with its own query, key, value and state.")
     head_dim: int = arg(unit="elements", doc="Features in each query, key and value head.")
     dtype: DType = arg(doc="Element type of queries, keys, values, gate input and output.")
+    strided_qkv: bool | None = optional_arg(
+        absent=False,
+        doc=(
+            "Whether FlashKDA reads the row-strided q, k and v views directly; absent means "
+            "each is first copied to a contiguous tensor. Only flashkda takes it."
+        ),
+    )
 
 
 DOC = KernelDoc(
@@ -90,7 +97,8 @@ DOC = KernelDoc(
     description=(
         "KDA is a gated delta rule like Gated DeltaNet, but its decay gate has "
         "one value per key channel instead of one per head. In prefill vLLM "
-        "makes one call: it copies the strided q, k and v views, L2-normalizes "
+        "makes one call: it copies the strided q, k and v views (unless "
+        "strided_qkv), L2-normalizes "
         "q and k, computes the gate from the raw projection, and writes every "
         "token's output and each sequence's final state. The vllm_triton "
         "backend is FLA's chunked Triton kernels (chunk_kda_with_fused_gate); "
@@ -286,7 +294,8 @@ register(
         doc=BackendDoc(
             summary=(
                 "FlashKDA (vLLM's _flashkda_C), as vLLM's _flashkda_prefill calls it: "
-                "q, k and v copies, then one fwd that transposes beta, runs a "
+                "q, k and v copies (vLLM before 602811546b; strided_qkv leaves them out, "
+                "as later versions do), then one fwd that transposes beta, runs a "
                 "prepare kernel (L2 norms, gate, 16-token chunk factors) and a "
                 "recurrence kernel. Only head_dim 128. Unlike vllm_triton, it "
                 "takes raw beta logits and applies the sigmoid inside the call, "

@@ -4,7 +4,7 @@
 use crate::arch::contract::UnifiedArchInput;
 use crate::arch::glm52_model_cfg::{Glm52ModelCfg, Glm52MtpMode};
 use crate::arch::glm52_vllm_nvfp4_dsa_moe::{kv_cache_layout, mla_dsa_kv_cache_layout, normalize_input, Glm52VllmNvfp4DsaMoeParallel};
-use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::{pp_indices, Glm52VllmNvfp4PpParallel};
+use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::Glm52VllmNvfp4PpParallel;
 use crate::arch::kv_layout::ModelRole;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
@@ -12,7 +12,7 @@ use crate::timing::{BuildError, PerfApiBridge};
 use crate::unison::batch::IterationBatch;
 use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::dsl;
-use crate::unison::model::pipeline::{Pipeline, PipelineBatches};
+use crate::unison::model::pipeline::{pp_indices, Pipeline, PipelineBatches};
 
 use super::batch::group_batch;
 use super::tensor_parallel::{attention_path, single_gpu_backends, Target};
@@ -40,7 +40,10 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4PpPar
     }
     let single_gpu = Glm52VllmNvfp4DsaMoeParallel { ep_size: 1, nvl_num_gpu: 1, max_model_len: parallel.max_model_len, gpu_name: parallel.gpu_name.clone() };
     let stages = pp_indices(model.num_layers, parallel.pp_size).into_iter().enumerate().map(|(index, (start, end))| {
-        let recording = dsl::record(&parallel.gpu_name, || Target::new(model, 1, demand, &attention_path(&single_gpu, 1)).stage(start as usize..end as usize));
+        let recording = dsl::record(&parallel.gpu_name, || {
+            dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
+            Target::new(model, 1, demand, &attention_path(&single_gpu, 1)).stage(start as usize..end as usize);
+        });
         let has_moe = (start..end).any(|layer| model.mlp_layer_types[layer as usize] != "dense");
         let forward = CompiledProgram::build(&recording, "stage", &format!("{name}.stage{index}"), folding, &single_gpu_backends(has_moe), bridge)?;
         let index_layers = (start..end).filter(|layer| model.full_index_layers.contains(layer)).count() as u32;

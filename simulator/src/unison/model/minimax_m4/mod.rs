@@ -16,14 +16,13 @@ mod model;
 pub mod official;
 pub mod pipeline;
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 
 use std::ops::Range;
 
 use crate::arch::contract::{
     IterwiseUnifiedModel, PrefixRedistribution, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel, UnifiedArchInput,
 };
-use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{ErgoBackends, ErgoDsparkCfg};
 use crate::arch::kv_layout::{KvCacheLayout, KvGrowth, ModelRole};
 use crate::arch::minimax_m4_ep_moe_dspark::{kv_cache_layout_placed, AttentionPlacement, AttentionPrologue, MinimaxM4ModelCfg, MinimaxM4Parallel};
 use crate::arch::minimax_m4_weights::{dspark_draft_weights, MinimaxM4WeightPlacement};
@@ -40,7 +39,7 @@ use crate::timing::{BackendDefaults, BuildError, CostManifest, LeafMetrics, Perf
 use crate::unison::batch::IterationBatch;
 use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::dsl;
-use crate::unison::model::dspark_draft::{check_draft, DsparkDraft};
+use crate::unison::model::dspark_draft::{check_draft, DsparkConfig, DsparkDraft};
 use crate::unison::op::AllReducePath;
 use crate::worklet::minimax_m4_attn_tp::IndexerSplit;
 
@@ -51,7 +50,6 @@ use self::model::{Deployment, MinimaxM4};
 /// `samples`：录的这段层后面有采样（流水线只有最后一个 stage 有）。
 fn backend_defaults(parallel: &MinimaxM4Parallel, samples: bool) -> BackendDefaults {
     let backends = &parallel.backends;
-    let draft = ErgoBackends::default();
     let mut defaults = BackendDefaults::new()
         .kind_with_dtype::<SingleGemmSpec>(DType::Mxfp8E4m3, &backends.mxfp8_gemm)
         .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &backends.bf16_gemm)
@@ -75,9 +73,9 @@ fn backend_defaults(parallel: &MinimaxM4Parallel, samples: bool) -> BackendDefau
         .kind::<MegaGateSpec>(&backends.mega_gate)
         .kind::<MegaMoeSpec>(&backends.mega_moe_nvfp4)
         .kind::<RmsNormSpec>(&backends.norm)
-        .kind::<FlashinferAttnRectSpec>(&draft.draft_attn)
-        .kind::<AllReduceFusionSpec>(&draft.draft_ar_fusion)
-        .kind::<AllReduceSpec>(&draft.draft_ar_large);
+        .kind::<FlashinferAttnRectSpec>(&["vllm_fa4_split32"])
+        .kind::<AllReduceFusionSpec>(&["flashinfer_mnnvl"])
+        .kind::<AllReduceSpec>(&["nccl"]);
     if samples {
         defaults = defaults.call("final_norm", &backends.norm).call("batch_sharded_sample", &["torch_vllm"]);
     }
@@ -105,7 +103,7 @@ pub struct UnisonMinimaxM4Model {
     forward: CompiledProgram,
 }
 
-pub fn build(name: String, model: &MinimaxM4ModelCfg, draft_config: &ErgoDsparkCfg, parallel: MinimaxM4Parallel, demand: &ExpertDemand, folding: LayerFolding,
+pub fn build(name: String, model: &MinimaxM4ModelCfg, draft_config: &DsparkConfig, parallel: MinimaxM4Parallel, demand: &ExpertDemand, folding: LayerFolding,
     bridge: &PerfApiBridge) -> Result<UnisonMinimaxM4Model, BuildError> {
     check_deployment(model, draft_config, &parallel, demand).map_err(|reason| BuildError::InvalidProgram { program: name.clone(), reason })?;
     let deployment = Deployment::new(model, &parallel);
@@ -135,23 +133,25 @@ pub fn build(name: String, model: &MinimaxM4ModelCfg, draft_config: &ErgoDsparkC
 
 /// 录制并编译网络的一段层：第 0 层前面的 embedding、最后一层后面的采样和 draft 跟着它们的层走。
 #[allow(clippy::too_many_arguments)]
-fn compile_layers(name: &str, deployment: &Deployment, draft_config: &ErgoDsparkCfg, demand: &ExpertDemand, layers: Range<u32>, kv_cache_layout: &KvCacheLayout,
+fn compile_layers(name: &str, deployment: &Deployment, draft_config: &DsparkConfig, demand: &ExpertDemand, layers: Range<u32>, kv_cache_layout: &KvCacheLayout,
     folding: LayerFolding, bridge: &PerfApiBridge) -> Result<CompiledProgram, BuildError> {
     let parallel = &deployment.parallel;
     let samples = layers.end == deployment.model.num_hidden_layers;
     let recording = dsl::record(&parallel.gpu_name, || {
+        dsl::provide_row_counts(batch::PROVIDED_ROW_COUNTS);
+        dsl::provide_row_counts(crate::unison::model::dspark_draft::PROVIDED_ROW_COUNTS);
         let draft = (parallel.draft_tokens > 0).then(|| {
             let path = if parallel.draft_nccl_all_reduce { AllReducePath::Nccl } else { AllReducePath::FusionThenNccl { max_rows: parallel.max_step_rows() } };
             DsparkDraft::new(draft_config, parallel.draft_tokens, deployment.group(), path)
         });
-        let broadcast_cache = (parallel.attention == AttentionPlacement::ContextParallel).then(|| kv_cache_layout.parts.clone());
-        MinimaxM4::new(deployment.clone(), demand, layers, draft_config.num_aux_layers, draft, broadcast_cache).forward();
+        let redistributed_cache = (parallel.prefix_redistribution() != PrefixRedistribution::None).then(|| kv_cache_layout.parts.clone());
+        MinimaxM4::new(deployment.clone(), demand, layers, draft_config.num_aux_layers, draft, redistributed_cache).forward();
     });
     CompiledProgram::build(&recording, "forward", name, folding, &backend_defaults(parallel, samples), bridge)
 }
 
 /// 拒绝的部署与原 arch 的 `build` 相同。
-fn check_deployment(model: &MinimaxM4ModelCfg, draft: &ErgoDsparkCfg, parallel: &MinimaxM4Parallel, demand: &ExpertDemand) -> Result<(), String> {
+fn check_deployment(model: &MinimaxM4ModelCfg, draft: &DsparkConfig, parallel: &MinimaxM4Parallel, demand: &ExpertDemand) -> Result<(), String> {
     let (tp, dp) = (u32::from(parallel.tp_size), u32::from(parallel.dp_size));
     if tp == 0 || dp == 0 {
         return Err(format!("tp_size ({tp}) and dp_size ({dp}) must be >= 1"));
@@ -224,7 +224,7 @@ impl UnisonMinimaxM4Model {
         if self.rules.parallel.attention == AttentionPlacement::ContextParallel {
             return self.rules.context_parallel(input);
         }
-        self.rules.speculative(&without_drafts(input))
+        self.rules.with_tier_reads(&without_drafts(input), &input.redistributed_prefix_tokens)
     }
 }
 
@@ -242,7 +242,7 @@ impl IterwiseUnifiedModel for UnisonMinimaxM4Model {
     }
 
     fn prefix_redistribution(&self) -> PrefixRedistribution {
-        if self.rules.parallel.attention == AttentionPlacement::ContextParallel { PrefixRedistribution::WholePrefix } else { PrefixRedistribution::None }
+        self.rules.parallel.prefix_redistribution()
     }
 
     /// 选块的上限和填满的 index 窗口让必要工作量随每个请求的上下文变化。

@@ -5,7 +5,18 @@ from __future__ import annotations
 import dataclasses
 
 from profiling.db.args import DType
-from profiling.program_exec.adapters.base import BF16, FP8, FP32, Adapter, Launch, Value, register
+from profiling.program_exec.adapters.base import (
+    BF16,
+    FP8,
+    FP32,
+    Adapter,
+    Launch,
+    Value,
+    output_address,
+    output_buffer,
+    register,
+    workspace_buffer,
+)
 from profiling.program_exec.ir import ProgramError
 
 # ───── GEMM ─────
@@ -28,8 +39,16 @@ class TorchLinear(Adapter):
         )
 
         def run(inputs, segment):
-            launch = LinearLaunch(inputs["input"].tensor, inputs["weight"].tensor)
-            return {"output": Value(segment("", launch.run))}
+            source, weight = inputs["input"].tensor, inputs["weight"].tensor
+            out = output_address("output", (source.shape[0], weight.shape[0]), source.dtype)
+            if out is None:
+                launch = LinearLaunch(source, weight).run
+            else:  # F.linear 就是这个函数，没有露出 out=
+
+                def launch():
+                    return torch._C._nn.linear(source, weight, out=out)
+
+            return {"output": Value(segment("", launch))}
 
         # randn 权重会让输出放大 sqrt(k) 倍；缩小它，让激活在整层里保持有限。
         return Launch(run, owned={"weight": Value(own.weight.mul_(args["k"] ** -0.5))})
@@ -58,7 +77,7 @@ class DeepGemmFp8(Adapter):
                 own,
                 a_fp8=(source.tensor, source.aux["scale"]),
                 b_fp8=(inputs["weight"].tensor, inputs["weight"].aux["scale"]),
-                out=torch.empty_like(own.out),
+                out=output_buffer("output", torch.empty_like(own.out)),
             )
             return {"output": Value(segment("", bound.run))}
 
@@ -85,7 +104,15 @@ class GemmFp32Output(Adapter):
         def run(inputs, segment):
             source, weight = inputs["input"].tensor, inputs["weight"].tensor.T
             bound = dataclasses.replace(own, input_tensor=source, weight_transposed=weight)
-            return {"output": Value(segment("", bound.run))}
+            launch = bound.run
+            shape = (source.shape[0], weight.shape[1])
+            out = output_address("output", shape, torch.float32)
+            if out is not None:
+
+                def launch():
+                    return torch.mm(source, weight, out_dtype=torch.float32, out=out)
+
+            return {"output": Value(segment("", launch))}
 
         return Launch(run, owned={"weight": Value(own.weight_transposed.T)})
 
@@ -123,6 +150,8 @@ class Fp8GroupQuant(Adapter):
                 group_size=group,
                 scale_format=scale_format,
             )
+            data = output_buffer("output", data)
+            scale = output_buffer("output", scale, "scale")
             source = inputs["input"].tensor
             segment(
                 "", lambda: runner._launch_quant(quant, source, data, scale, group, scale_format)
@@ -241,26 +270,41 @@ class Fp8BlockFusedMoe(Adapter):
 
         def run(inputs, segment):
             source = inputs["quantized"]
-            expect_scale(source, "ue8m0_row_major")
-            scale = segment("scale_transpose", lambda: source.aux["scale"].t().contiguous())
+            scale = source.aux["scale"].t()
+            if (
+                not scale.is_contiguous()
+            ):  # 上游按列写 scale 时（vLLM 如此）转置就是连续的，不发 kernel
+                expect_scale(source, "ue8m0_row_major")
+                scale = segment("scale_transpose", scale.contiguous)
             bound = {
                 **own,
                 "hidden_states": source.tensor,
                 "hidden_states_scale": scale,
                 "gemm1_weights": inputs["gate_up"].tensor,
+                "gemm1_weights_scale": inputs["gate_up"].aux["scale"],
                 "gemm2_weights": inputs["down"].tensor,
+                "gemm2_weights_scale": inputs["down"].aux["scale"],
                 "routing_bias": inputs["score_bias"].tensor,
             }
+            out = output_address("output", source.tensor.shape, torch.bfloat16)
+            if out is not None:
+                bound["output"] = out
+            if (workspace := workspace_buffer("trtllm_moe")) is not None:
+                bound["workspace_buffer"] = workspace
             output = segment("", lambda: runner._call(bound))
             return {"output": Value(output[0] if isinstance(output, (list, tuple)) else output)}
 
         shapes = self.shapes(args)
         # runner 对同一形状只造一份权重；每层拷一份，连续执行多层时各读各的显存。
         owned = {
-            "gate_up": Value(own["gemm1_weights"].clone(), ir_shape=shapes["gate_up"][0]),
-            "down": Value(own["gemm2_weights"].clone(), ir_shape=shapes["down"][0]),
-            "score_bias": Value(own["routing_bias"]),
+            name: Value(
+                own[f"{weights}_weights"].clone(),
+                {"scale": own[f"{weights}_weights_scale"].clone()},
+                ir_shape=shapes[name][0],
+            )
+            for name, weights in (("gate_up", "gemm1"), ("down", "gemm2"))
         }
+        owned["score_bias"] = Value(own["routing_bias"])
         return Launch(run, owned=owned)
 
 
@@ -287,7 +331,7 @@ class ClampedSwiglu(Adapter):
         def run(inputs, segment):
             bound = dataclasses.replace(
                 own,
-                output_tensor=torch.empty_like(own.output_tensor),
+                output_tensor=output_buffer("output", torch.empty_like(own.output_tensor)),
                 input_tensor=inputs["input"].tensor,
             )
             segment("", bound.run)
@@ -315,7 +359,8 @@ class TorchAdd(Adapter):
     def prepare(self, torch, args):
         def run(inputs, segment):
             left, right = inputs["left"].tensor, inputs["right"].tensor
-            return {"output": Value(segment("", lambda: left + right))}
+            out = output_address("output", left.shape, left.dtype)
+            return {"output": Value(segment("", lambda: torch.add(left, right, out=out)))}
 
         return Launch(run)
 
@@ -334,7 +379,10 @@ class TensorToFp32(Adapter):
 
     def prepare(self, torch, args):
         def run(inputs, segment):
-            return {"output": Value(segment("", inputs["input"].tensor.float))}
+            source = inputs["input"].tensor
+            out = output_address("output", source.shape, torch.float32)
+            launch = source.float if out is None else lambda: out.copy_(source)
+            return {"output": Value(segment("", launch))}
 
         return Launch(run)
 

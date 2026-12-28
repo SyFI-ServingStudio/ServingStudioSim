@@ -24,7 +24,7 @@ use crate::timing::kernels::{
 use crate::timing::{BackendDefaults, CostManifest, Dim, LeafMetrics, PerfApiBridge, SlotInput};
 use crate::unison::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use crate::unison::compile::{CompiledProgram, LayerFolding};
-use crate::unison::dsl::{self, program, Extent, NewOutput, Tensor};
+use crate::unison::dsl::{self, program, Approximation, Extent, NewOutput, Tensor};
 use crate::unison::op;
 use crate::unison::op::official_decode_graph::{official_dspark, official_target_attention, official_target_moe, official_verify_head, CapturedSegment, OfficialMoeLayers};
 use crate::worklet::official_target_attention_tp::{official_target_ia_roles, OfficialTargetAttentionTpWorklet, OfficialTargetAttentionTpWorkletConfig};
@@ -37,6 +37,10 @@ const BATCHED_DRAFT: &str = "batched_draft";
 /// draft 批次里：commit 退役的行、窗口裁过的上下文，都是全部请求之和。
 const RETIRED_ROWS: RowCountSource = RowCountSource::Named("retired_rows");
 const DRAFT_CONTEXT: RowCountSource = RowCountSource::Named("draft_context");
+/// Row counts the batches built here give (some only the named batch they are counted on).
+const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
+    RETIRED_ROWS, DRAFT_CONTEXT,
+];
 
 struct BatchRules {
     stack: OfficialStack,
@@ -138,7 +142,8 @@ impl RankGraph<'_> {
         let mut tokens = self.head("head_finish_pdl", 1, vec![logits], token_ids(), DType::Fp32);
         if self.is_dcp() {
             tokens = self.head("advance_emit_next_anchor", 1, vec![tokens], token_ids(), DType::Fp32);
-            let next = dsl::on_batch(SINGLE_REQUEST_DRAFT, || self.draft("dcp8", hidden));
+            // 唯一的请求这一步接受的行，是它的验证行里开头的几行。
+            let next = dsl::on_batch(SINGLE_REQUEST_DRAFT, || self.draft("dcp8", dsl::view_leading_rows(hidden, RETIRED_ROWS, "dcp8.accepted_hidden")));
             dsl::output_port(&format!("rank{}.draft_tokens", self.rank), vec![next]);
         }
         dsl::output_port(&format!("rank{}.tokens", self.rank), vec![tokens]);
@@ -163,18 +168,21 @@ impl RankGraph<'_> {
 
     /// verify 的输入：把 draft 的 token 拼进来，查 embedding。
     fn embed(&self, request_tokens: Tensor, proposals: Vec<Tensor>) -> Tensor {
-        let (hidden, mut tokens) = (rows_of(self.hidden_size()), vec![request_tokens]);
-        tokens.extend(proposals);
+        let hidden = rows_of(self.hidden_size());
         if self.is_dcp() {
-            let accepted = self.head("inject_acceptance", 1, tokens, token_ids(), DType::Fp32);
+            let accepted = self.head("inject_acceptance", 1, vec![request_tokens], token_ids(), DType::Fp32);
             return self.head("embedding_gather", 1, vec![accepted], hidden, DType::Bf16);
         }
-        if self.config.plan.max_requests > 1 {
-            // 只有批量图有这次发射。
+        let mut drafted = proposals[0];
+        if let Some(&batched_draft) = proposals.get(1) {
+            // 只有批量图有 gather_tokens；一个请求时直接读单请求图选的 token。
             let batched = BatchPredicate::row_count_at_most(RowCountSource::Requests, 1).negated();
-            tokens.push(dsl::when(&batched, || self.head("gather_tokens", 2, tokens.clone(), token_ids(), DType::Fp32)));
+            let gathered = dsl::when(&batched, || self.head("gather_tokens", 2, vec![request_tokens, batched_draft], token_ids(), DType::Fp32));
+            let paged = dsl::when(&batched.negated(), || op::approximate_view("paged_tokens", drafted, token_ids(), DType::Fp32,
+                Approximation::Undefined("the paged graph's picks, one row fewer than the verify rows: the first row is the request's own token")));
+            drafted = dsl::select(&batched, gathered, paged, "drafted_tokens");
         }
-        self.head("gather_embeddings", 1, tokens, hidden, DType::Bf16)
+        self.head("gather_embeddings", 1, vec![request_tokens, drafted], hidden, DType::Bf16)
     }
 
     /// verify head 的一次发射。`first_request_count` 是第一份捕获从几个请求开始。
@@ -356,7 +364,10 @@ pub fn build(name: &str, gpu_name: &str, target: &std::path::Path, draft: &std::
     for (weight_format, tail) in [(DType::Mxfp8E4m3, false), (DType::Nvfp4E2m1, false), (DType::Nvfp4E2m1, true)] {
         config.routing.grid(stack.name(), weight_format, tail)?;
     }
-    let recording = dsl::record(gpu_name, || OfficialGraph { config: &config }.forward());
+    let recording = dsl::record(gpu_name, || {
+        dsl::provide_row_counts(PROVIDED_ROW_COUNTS);
+        OfficialGraph { config: &config }.forward();
+    });
     let backend_defaults = BackendDefaults::new()
         .kind::<OfficialTargetAttentionSpec>(&[BACKEND])
         .kind::<OfficialTargetMoeSpec>(&[BACKEND])

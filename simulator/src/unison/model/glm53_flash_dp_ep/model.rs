@@ -39,7 +39,7 @@ use crate::unison::op::{self, ExpertRouting, GemmOutput, MhcBoundary, MhcMix};
 use crate::unison::model::glm53_flash_tp::dsa::{DsaAttentionBlock, DsaKernelPath};
 use crate::unison::model::glm53_flash_tp::ffn::{MlpBlock, WeightPrecision};
 use crate::unison::model::glm53_flash_tp::kda::{kda_verify_batch, KdaAttentionBlock, KdaVerify};
-use crate::unison::model::glm53_flash_tp::{declare_layer_mhc, with_moe_call_backends, MHC_STREAM_UPDATE};
+use crate::unison::model::glm53_flash_tp::{declare_layer_mhc, with_strided_copy_backends, MHC_STREAM_UPDATE};
 
 use super::context_parallel::{self, ContextParallelExchange, KdaGroup, RankWork};
 use super::moe::{ExpertParallelMoeBlock, FeedForwardOutput, MoeKernelPath, MoeRankInputs, SCHEDULED_ROWS};
@@ -326,7 +326,7 @@ impl RankFeedForwardResult {
 /// 投机验证时 rank 批次里 attention 用的那份：短 append 的请求也补成 verify_width 行，所以行数可能比 rank 调度的多。
 pub(super) const ATTENTION_BATCH: &str = "attention";
 /// 投机验证时要算 logits 的行：每个 prefill 请求一行，每个 decode 请求全部验证行。
-const LOGITS_ROWS: &str = "logits";
+pub(super) const LOGITS_ROWS: &str = "logits";
 
 /// target 前向的输出，各 DP rank 一份。
 pub(super) struct TargetOutputs {
@@ -387,15 +387,16 @@ impl Glm53FlashDpEp {
             swiglu_limit: constants.swiglu_limit,
         };
         let context_parallel_exchange = || ContextParallelExchange { rank_count: dp_size, rank_token_budget: path.moe.rank_token_budget };
+        let strided_qkv = !parallel.kernel_path.kda_qkv_copies;
         let kda_group_size = Dim::param("kda_group", path.kda_group_size);
         let layers = (0..model.num_layers)
             .map(|layer| {
                 let index = layer as usize;
                 let attention = if model.is_kda(layer) {
                     Attention::Kda(if path.kda_group_size > 1 {
-                        KdaAttentionBlock::sharing_requests(index, model, &kda_group_size, path.kda_verify, constants)
+                        KdaAttentionBlock::sharing_requests(index, model, &kda_group_size, path.kda_verify, strided_qkv, constants)
                     } else {
-                        KdaAttentionBlock::with_verify(index, model, &tensor_parallel_size, path.kda_verify, constants)
+                        KdaAttentionBlock::with_verify(index, model, &tensor_parallel_size, path.kda_verify, strided_qkv, constants)
                     })
                 } else {
                     Attention::Dsa(DsaAttentionBlock::with_kernel_path(index, model, &rank_local, path.dsa))
@@ -546,7 +547,7 @@ pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53Fla
         kv_cache_layout = Some(network.kv_cache_layout(model));
         network.forward();
     });
-    let forward = CompiledProgram::build(&recording, "forward", &model_name, folding, &with_moe_call_backends(path.backends.clone(), &recording), bridge)?;
+    let forward = CompiledProgram::build(&recording, "forward", &model_name, folding, &with_strided_copy_backends(path.backends.clone(), &recording), bridge)?;
     Ok(UnisonGlm53FlashDpEpModel {
         name: model_name,
         dp_size: parallel.dp_size,

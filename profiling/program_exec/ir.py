@@ -322,6 +322,9 @@ def parse(document: Mapping[str, Any]) -> Program:
 
 
 def _parse_slot(entry: Mapping[str, Any]) -> Slot:
+    if entry["backend"] is None:
+        backends = sorted({launch["backend"] for launch in entry["launches"]})
+        raise ProgramError(f"{entry['name']}: launches of one slot use different backends {backends}, which the adapters do not run")
     launches = tuple(
         {key: value for key, value in launch["args"].items() if key != "backend"}
         for launch in entry["launches"]

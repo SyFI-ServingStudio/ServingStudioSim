@@ -4,7 +4,7 @@ use crate::arch::deepseek_v4_vllm::DeepseekV4ModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;
-use crate::unison::dsl::{self, AsyncStream, Extent, Tensor};
+use crate::unison::dsl::{self, Approximation, AsyncStream, Extent, Tensor};
 use crate::unison::op::{self, CompressedEntry, CompressedIndexer, DecodeContext, DecodeIndexing, GemmOutput, PagedIndexCache, StepLimits, TokenIndexer, WindowedLatentAttention};
 
 pub const ROWS: RowCountSource = RowCountSource::Tokens;
@@ -109,7 +109,8 @@ impl AttentionBlock {
         let indexer_inputs = self.indexer.as_ref().map(|weights| {
             // 权重投影吃主投影量化好的输入，量化不另计价（原 arch 的约定）。
             let head_weights = issue(self.streams_on, INDEXER_WEIGHTS_STREAM, || {
-                let quantized = op::quantized_by_producer("attn.indexer.input", input, DType::Fp8E4m3);
+                let quantized = op::approximate_dtype("attn.indexer.input", input, DType::Fp8E4m3,
+                    Approximation::PriceOnly("reuses the quantized input of attn.q_a_kv, whose price includes the quantization"));
                 op::gemm("attn.indexer.head_weights", quantized, weights.head_weights.transposed(), GemmOutput::New)
             });
             (head_weights, issue(self.streams_on, INDEXER_COMPRESSOR_STREAM, || op::gemm_fp32_output("attn.indexer.compressor", input, weights.compressor)))
@@ -120,7 +121,8 @@ impl AttentionBlock {
 
         // 原 arch 给 norm 的 q 宽度是整个打包的输出（q 加 kv），kv 又另算一份；照搬。
         let query_width = model.q_lora_rank.clone() + model.head_dim.clone();
-        let norm_input = op::viewed_as("attn.norm_input", packed, vec![Extent::BatchRows(ROWS), Extent::Fixed(query_width.clone() + model.head_dim.clone())], DType::Bf16);
+        let norm_input = op::approximate_view("attn.norm_input", packed, vec![Extent::BatchRows(ROWS), Extent::Fixed(query_width.clone() + model.head_dim.clone())], DType::Bf16,
+            Approximation::PriceOnly("the norm reads attn.q_a_kv's output, [q_lora_rank | head_dim] wide; it is priced head_dim wider"));
         dsl::define_parts(norm_input, &[("q", query_width), ("kv", model.head_dim.clone())]);
         let normed = op::dsa::q_kv_rms_norm("attn.q_kv_norm", norm_input, Some(self.latent_norms), NORM_EPSILON);
         dsl::define_parts(normed, &[("latent_query", model.q_lora_rank.clone()), ("key_value", model.head_dim.clone())]);
@@ -153,9 +155,9 @@ impl AttentionBlock {
         let output = self.attend(query, indices);
         let rotated = op::inverse_rope_fp8_quant("attn.inverse_rope_quant", output);
         let grouped = vec![Extent::BatchRows(PROJECTION_GROUP_ROWS), Extent::Fixed(model.num_attention_heads.clone() * model.head_dim.clone() / model.o_groups.clone())];
-        let latent = op::gemm("attn.o_a", op::viewed_as("attn.output_groups", rotated, grouped, DType::Fp8E4m3), self.output_down.transposed(), GemmOutput::New);
+        let latent = op::gemm("attn.o_a", op::reshape("attn.output_groups", rotated, grouped), self.output_down.transposed(), GemmOutput::New);
         let joined = vec![Extent::BatchRows(ROWS), Extent::Fixed(model.o_groups.clone() * model.o_lora_rank.clone())];
-        fp8_linear("attn.o_b", op::viewed_as("attn.output_latent", latent, joined, DType::Bf16), self.output_up)
+        fp8_linear("attn.o_b", op::reshape("attn.output_latent", latent, joined), self.output_up)
     }
 
     /// 每行从压缩 KV 里选 top-k 条：index key 写进 cache（和 query 的投影同时跑），再打分、选。
@@ -189,6 +191,7 @@ impl AttentionBlock {
                 append_scale_format: "fp32_per_token",
                 cache_format: "fp8_e4m3_ue8m0",
             },
+            prefill_budget: None,
         };
         // 两个 kernel 都按最长的上下文计价。
         let decode = DecodeIndexing {

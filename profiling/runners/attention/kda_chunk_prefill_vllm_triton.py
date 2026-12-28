@@ -304,6 +304,12 @@ def check_correctness(
     return o_err, state_err
 
 
+def reject_strided_qkv(backend: str, strided_qkv: bool | None) -> None:
+    """Only FlashKDA has caller-side q/k/v copies to leave out."""
+    if strided_qkv:
+        raise ValueError(f"{backend} has no strided_qkv form; only flashkda takes it")
+
+
 def profile_kda_chunk_prefill_vllm_triton(
     num_tokens: int,
     max_sequence_length: int,
@@ -311,8 +317,10 @@ def profile_kda_chunk_prefill_vllm_triton(
     num_heads: int,
     head_dim: int,
     dtype: DType | str,
+    strided_qkv: bool | None = None,
 ) -> ComputeMetrics:
     """Profile one GLM-5.3-Flash KDA chunked-prefill call."""
+    reject_strided_qkv(_BACKEND, strided_qkv)
     shape = validate_args(
         num_tokens, max_sequence_length, num_decode_sequences, num_heads, head_dim, dtype
     )
@@ -392,9 +400,10 @@ def row_provenance(
     num_heads: int,
     head_dim: int,
     dtype: DType | str,
+    strided_qkv: bool | None = None,
 ) -> str | None:
     """The autotune note for a row this worker just measured (registry hook)."""
-    del num_tokens, max_sequence_length, num_decode_sequences
+    del num_tokens, max_sequence_length, num_decode_sequences, strided_qkv
     return _PIN.note((num_heads, head_dim, DType.from_value(dtype).value))
 
 
@@ -434,6 +443,7 @@ __all__ = [
     "anchor_shape",
     "pin_autotune",
     "profile_kda_chunk_prefill_vllm_triton",
+    "reject_strided_qkv",
     "row_provenance",
     "semantic_flops",
     "sequence_boundaries",

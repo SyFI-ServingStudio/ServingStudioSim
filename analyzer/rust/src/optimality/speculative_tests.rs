@@ -124,6 +124,7 @@ async fn speculative_exact_iteration_handoff_reconciles_r6_r7() {
             let attribution = catalog
                 .attribute_ladder(
                     "main",
+                    0,
                     &locations,
                     &mut ladder,
                     &label,

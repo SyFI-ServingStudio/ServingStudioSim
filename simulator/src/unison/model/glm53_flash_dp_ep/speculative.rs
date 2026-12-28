@@ -11,7 +11,6 @@ use crate::arch::glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2::design_k
 use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::Glm53FlashDpAttnEpParallel;
 use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::kda_cache_group_layers;
 use crate::arch::glm53_flash_vllm_nvfp4_dflash2::{verify_batch, Glm53FlashDflash2Kernels, VLLM_FORK_KERNELS};
-use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{Dflash2DraftChain, DraftAttention, DraftTopk};
 use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
 use crate::arch::weight_layout::WeightLayout;
 use crate::arch::Glm53FlashModelCfg;
@@ -23,14 +22,15 @@ use crate::timing::kernels::{
     KdaRecoverSSMConvVerifySpec, KdaRecoverSSMVerifySpec, MegaMoeSpec, MhcFusedPostPreRmsNormSpec, MhcFusedSumPostPreRmsNormSpec, Nvfp4FusedMoeSpec,
 };
 use crate::timing::{BackendDefaults, BuildError, CostManifest, LeafMetrics, PerfApiBridge, SlotInput};
-use crate::unison::batch::IterationBatch;
+use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::config_constants::ConfigConstants;
 use crate::unison::dsl::{self, program};
 use crate::common::Fabric;
 use crate::unison::op::CommunicationGroup;
-use crate::unison::model::dflash2_draft::{draft_batches, Dflash2Draft};
-use crate::unison::model::glm53_flash_tp::dsa::{DsaKernelPath, ShortPrefillAttention};
+use crate::unison::model::dflash2_draft::{draft_batches, Dflash2Draft, Dflash2DraftChain, DraftAttention, DraftTopk};
+use crate::unison::model::query_shard::DEFAULT_MIN_PREFILL_TOKENS;
+use crate::unison::model::glm53_flash_tp::dsa::{DsaKernelPath, PrefillQuerySharding, ShortPrefillAttention};
 use crate::unison::model::glm53_flash_tp::kda::{KdaAttentionBlock, KdaVerify, KdaVerifyMethod};
 use crate::unison::op::dsa::DecodeIndexerPricing;
 use crate::worklet::dflash2_checkpoint::GLM53_FLASH_DFLASH2;
@@ -38,8 +38,8 @@ use crate::worklet::glm53_kda_attn_local::cute_recoverssm_serves;
 use crate::worklet::{Glm53DsaFront, KdaSpecVerify};
 
 use super::context_parallel::{self, check_chunks};
-use super::model::{check, check_deployment, shared_backends, sorted_capture_sizes, verify_rank_batches, Glm53FlashDpEp, ServingPath, Q_ABSORB_BACKENDS};
-use super::moe::{MoeExchange, MoeKernelPath};
+use super::model::{check, check_deployment, shared_backends, sorted_capture_sizes, verify_rank_batches, Glm53FlashDpEp, ServingPath, LOGITS_ROWS, Q_ABSORB_BACKENDS};
+use super::moe::{MoeExchange, MoeKernelPath, SCHEDULED_ROWS};
 
 /// 这一迭代调度的 decode 请求和它们接受的行数，RecoverSSM 的提交按它计价（attention 批次还含并进来的短 append）。
 const COMMIT_BATCH: &str = "commit";
@@ -140,6 +140,8 @@ impl Dflash2Deployment {
             absorb_quantizes: front.q_absorb_fp8.is_some(),
             fused_page_table: front.topk_page_table.is_some(),
             short_prefill_attention: ShortPrefillAttention::SparseSelected,
+            prefill_query_sharding: PrefillQuerySharding::ByHeads,
+            shard_q_min_tokens: DEFAULT_MIN_PREFILL_TOKENS,
         }
     }
 
@@ -285,6 +287,10 @@ pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53Fla
     let mut kv_cache_layout = None;
     let mut copy_layout = None;
     let recording = dsl::record(&parallel.gpu_name, || {
+        dsl::provide_row_counts(&[RowCountSource::Named(SCHEDULED_ROWS), RowCountSource::Named(LOGITS_ROWS)]);
+        if path.context_parallel.is_some() {
+            dsl::provide_row_counts(context_parallel::PROVIDED_ROW_COUNTS);
+        }
         let network = Glm53FlashDflash2 {
             target: Glm53FlashDpEp::new(model, parallel, demand, constants, &path),
             draft: Dflash2Draft::new(checkpoint, CommunicationGroup { rank_count: 1, fabric: Fabric::Nvlink }, draft_tokens, checkpoint.sliding_window, &deployment.draft_chain),

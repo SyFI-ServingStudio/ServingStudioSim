@@ -16,8 +16,8 @@ use crate::timing::kernels::{AllReduceSpec, ElementwiseSpec, FlashinferAttnDecod
 use crate::timing::{BackendDefaults, BuildError, Dim, PerfApiBridge};
 use crate::unison::batch::RowCountSource;
 use crate::unison::compile::{CompiledProgram, LayerFolding};
-use crate::unison::dsl::{self, program, Extent, Tensor};
-use crate::unison::model::gqa_blocks::{paged_kv_cache, GqaAttentionBlock, GqaShape, SwigluMlpBlock};
+use crate::unison::dsl::{self, Approximation, program, Extent, Tensor};
+use crate::unison::model::gqa_blocks::{paged_kv_cache, GqaAttentionBlock, GqaShape, SwigluMlpBlock, RESIDUAL_NOT_ADDED};
 use crate::unison::model::iterwise::{gqa_kv_cache_layout, one_batch_per_group, UnisonIterwiseModel};
 use crate::unison::op::{self, CommunicationGroup, GemmOutput};
 
@@ -96,9 +96,18 @@ impl Llama3Dense {
                 let attended = match self.attention_dp_groups {
                     1 => self.attention(attention_block, hidden),
                     // 各 DP 组在自己的 token 上跑，之后 FFN 在全部 token 上跑。
-                    groups => dsl::per_rank_with_local_batch(groups, |_| self.attention(attention_block, hidden))[0],
+                    groups => {
+                        // 一组的行排在前面各组的行之后，起始行没有录下来。
+                        let attended = dsl::per_rank_with_local_batch(groups, |_| self.attention(attention_block, dsl::view_with_rows(hidden, RowCountSource::Tokens, "attn_block.group_rows")));
+                        dsl::one_rank_for_all("attention_group", attended[0], Approximation::Undefined("the FFN reads the rows of every DP group; only group 0's are read here"));
+                        op::approximate_view("attention_to_ffn_rows", attended[0], hidden.shape(), hidden.dtype(),
+                            Approximation::Undefined("the FFN reads the rows of every DP group; the exchange that brings them together is not recorded"))
+                    }
                 };
-                mlp_block.forward("mlp_block", attended)
+                dsl::omitted_launch("attn_residual_add", &[hidden, attended], RESIDUAL_NOT_ADDED);
+                let output = mlp_block.forward("mlp_block", attended);
+                dsl::omitted_launch("mlp_residual_add", &[attended, output], RESIDUAL_NOT_ADDED);
+                output
             });
         }
         let normed = op::rms_norm("final_norm", hidden, self.final_norm, None);

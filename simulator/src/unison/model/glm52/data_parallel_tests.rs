@@ -8,14 +8,14 @@ use crate::arch::glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2::{self as original_dfla
 use crate::arch::hisparse::{HisparseConfig, HisparsePrefill};
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
-use crate::unison::model::arch_comparison::{assert_same, assert_same_kernels, contexts, group, iteration, median_eval_us, median_us, comparison_bridge, Evaluated};
+use crate::unison::model::arch_comparison::{assert_same, assert_same_kernels, assert_same_launches, contexts, group, iteration, median_eval_us, median_us, comparison_bridge, Evaluated};
 use crate::worklet::dflash2_checkpoint::GLM53_DFLASH2;
 
 use super::data_parallel::{self, DataParallelOptions, UnisonGlm52DpModel};
 use super::tensor_parallel::Dflash2Deployment;
 use super::tests::{
     assert_same_facts, assert_same_speculative_facts, draft_chains, evaluate_speculative, model_cfg, speculative_group, speculative_iteration, Routing, BODY_LAYERS, DFLASH2_CORPUS, GPU,
-    POPULARITY_DIVERSE, POPULARITY_LONG,
+    indexer_split_prefills, POPULARITY_DIVERSE, POPULARITY_LONG,
 };
 
 /// vLLM 默认的捕获尺寸。
@@ -92,6 +92,32 @@ fn data_parallel_structure_matches_original() {
     }
 }
 
+/// The prefills vLLM's logits budget packs or slices, on one busy rank and spread over the ranks; with the sharded indexer the budget
+/// applies to each rank's shard.
+fn indexer_split_batches(rank_count: u16, max_model_len: u32) -> Vec<(&'static str, Vec<ArchGroupInput>)> {
+    let cases = indexer_split_prefills(max_model_len);
+    let spread = (0..rank_count.into()).map(|rank| group(&cases[rank % cases.len()].1, &[2_000])).collect();
+    let mut batches: Vec<_> = cases.iter().map(|(name, prefills)| {
+        let mut groups = vec![group(&[], &[]); rank_count.into()];
+        groups[1] = group(prefills, &[]);
+        (*name, groups)
+    }).collect();
+    batches.push(("indexer splits on every rank", spread));
+    batches
+}
+
+#[test]
+fn data_parallel_indexer_launches_match_original() {
+    for (name, parallel, hisparse) in deployments() {
+        let (before, after) = build_pair(&parallel, &hisparse, Routing::Uniform, &PerfApiBridge::structure_only());
+        for (batch_name, groups) in indexer_split_batches(parallel.ep_size, parallel.max_model_len) {
+            let batch = iteration(parallel.ep_size.into(), &groups);
+            assert_same_launches(&format!("{name} {batch_name}"), &Evaluated::iterwise(&before, before.cost_tree(), &batch),
+                &Evaluated::iterwise(&after, after.forward.tree().clone(), &batch));
+        }
+    }
+}
+
 /// 各 rank 的组循环填满全部 rank；空 rank、补齐阈值和共享专家阈值两侧、超过最大捕获尺寸、长前缀（indexer 分片的条件两侧）。
 fn batches(rank_count: u16) -> Vec<(&'static str, Vec<ArchGroupInput>)> {
     let fill = |groups: Vec<ArchGroupInput>| groups.into_iter().cycle().take(rank_count.into()).collect::<Vec<_>>();
@@ -125,7 +151,7 @@ fn data_parallel_metrics_match_original() {
         let deployment = format!("{name} {}", popularity.split('/').nth(2).unwrap());
         let bridge = comparison_bridge(&deployment, |bridge| drop(build_pair(&parallel, &hisparse, routing, bridge)));
         let (before, after) = build_pair(&parallel, &hisparse, routing, &bridge);
-        for (batch_name, groups) in batches(parallel.ep_size) {
+        for (batch_name, groups) in batches(parallel.ep_size).into_iter().chain(indexer_split_batches(parallel.ep_size, parallel.max_model_len)) {
             let batch = iteration(parallel.ep_size.into(), &groups);
             let context = format!("{deployment} {batch_name}");
             let idle = assert_same(&context, &Evaluated::iterwise(&before, before.cost_tree(), &batch), &Evaluated::iterwise(&after, after.forward.tree().clone(), &batch));

@@ -85,6 +85,7 @@ fn parallel(deployment: &Deployment) -> KimiK31Parallel {
         max_model_len: 131072,
         cudagraph_capture_sizes: deployment.capture_sizes.to_vec(),
         draft_tokens: DRAFT_TOKENS,
+        shard_q_min_tokens: 1024,
         backends: Default::default(),
     }
 }
@@ -194,6 +195,9 @@ fn batches(dp_size: u16) -> Vec<(&'static str, SpeculativeArchInput)> {
         ("prefill_short_no_shard", it(&[group(vec![(0, 700)], vec![])])),
         ("prefill_1023_no_shard", it(&[group(vec![(5000, 1023)], vec![])])),
         ("prefill_1024_shard", it(&[group(vec![(5000, 1024)], vec![])])),
+        ("prefill_1023_and_short_append_no_shard", it(&[group(vec![(5000, 1023), (6000, VERIFY)], vec![])])),
+        ("prefill_9_row_chunks", it(&[group(vec![(5000, 9); 114], vec![])])),
+        ("prefill_16_row_chunks_shard", it(&[group(vec![(5000, 16); 64], vec![])])),
         ("prefill_within_topk_no_shard", it(&[group(vec![(0, 1024), (0, 900)], vec![])])),
         ("prefill_4096", it(&[group(vec![(20_000, 4096)], vec![])])),
         ("prefill_many", it(&[group(vec![(0, 300), (8192, 1500), (512, 77), (60_000, 1001)], vec![])])),

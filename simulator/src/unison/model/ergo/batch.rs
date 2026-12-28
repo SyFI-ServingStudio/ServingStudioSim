@@ -41,6 +41,11 @@ pub const LOGITS_ROWS: RowCountSource = RowCountSource::Named("logits_rows");
 /// 采样按 batch 切到组内各 rank：最忙的 rank 采的行、汇报的请求。
 pub const SAMPLED_ROWS: RowCountSource = RowCountSource::Named("sampled_rows");
 pub const SAMPLED_REQUESTS: RowCountSource = RowCountSource::Named("sampled_requests");
+/// Row counts the batches built here give (some only the named batch they are counted on).
+pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
+    SHARD_ROWS, GATHERED_SHARD_ROWS, GATHERED_ROWS, FUSED_GATHER_ROWS, SCATTERED_ROWS, SCATTERED_SHARD_ROWS, FUSED_SCATTER_ROWS,
+    CACHED_PREFIX_ROWS, LOGITS_ROWS, SAMPLED_ROWS, SAMPLED_REQUESTS,
+];
 
 /// 当前批次有行（没有请求的组、没走的路整段写零）。
 pub fn has_rows(rows: RowCountSource) -> BatchPredicate {
@@ -111,7 +116,10 @@ impl BatchRules {
 
         let cached_prefix_rows = batch.prefill_chunk_pairs.iter().fold(0_u32, |sum, &(prefix, _)| sum.saturating_add(prefix));
         let (main, longest, long) = split_balanced_decode(&batch.decode_kv_lens());
-        let launch = |contexts: Vec<u32>| IterationBatch { decode_requests: contexts.into_iter().map(DecodeRequest::single).collect(), ..IterationBatch::default() };
+        let launch = |contexts: Vec<u32>| {
+            let rows = contexts.len() as u32 * (parallel.draft_tokens + 1);
+            IterationBatch { token_count: rows, padded_token_count: rows, decode_requests: contexts.into_iter().map(DecodeRequest::single).collect(), ..IterationBatch::default() }
+        };
         let sampled_requests = if logits_rows == 0 { 0 } else { batch.request_count.div_ceil(ranks).max(1) };
         let batch = batch
             .with_row_count("shard_rows", shard_rows)

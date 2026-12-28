@@ -72,9 +72,8 @@ impl BuiltOp for BuiltBroadcastRowsOp {
 
 /// 各 rank 对全组的行算出的部分和相加，每个 rank 取回自己的行 [shard_rows, width]。partial 代表各 rank 的那份（形状相同）。
 pub fn reduce_rows(name: &str, partial: Tensor, shard_rows: RowCountSource, group: CommunicationGroup) -> Vec<Tensor> {
-    let mut shape = partial.shape();
-    shape[0] = Extent::BatchRows(shard_rows);
-    let outputs = (0..group.rank_count).map(|rank| NewOutput { name: format!("{name}.output.dp_rank{rank}"), shape: shape.clone(), dtype: partial.dtype() }).collect();
+    let rank_shape = |rank: u32| std::iter::once(dsl::rank_rows(shard_rows, rank)).chain(partial.shape().into_iter().skip(1)).collect();
+    let outputs = (0..group.rank_count).map(|rank| NewOutput { name: format!("{name}.output.dp_rank{rank}"), shape: rank_shape(rank), dtype: partial.dtype() }).collect();
     let description = ReduceRowsOpDescription {
         config: NcclReduceKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric },
         rows: RowsPerRank::RankBatches(shard_rows),

@@ -145,6 +145,13 @@ enum Cmd {
     /// 参数和 profile.db 预测）到 `--output`，给 `profiling/program_exec` 在 GPU
     /// 上逐个发射真实 kernel。环境要求同 `unison-trace`。
     UnisonExport(simulator::unison::export::ExportCase),
+    /// List what an arch's Unison program launches for each case of a
+    /// timing-predict config, call by call, as JSON. Reads no profile.db;
+    /// `python -m launcher export` drives it from a preset.
+    UnisonKernels {
+        #[arg(value_name = "CONFIG")]
+        config: PathBuf,
+    },
 }
 
 #[derive(Args)]
@@ -428,6 +435,10 @@ fn dispatch(cmd: Cmd) -> Result<()> {
         Cmd::UnisonExport(case) => {
             let summary = simulator::unison::export::generate(&case).map_err(anyhow::Error::msg)?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+        Cmd::UnisonKernels { config } => {
+            println!("{}", simulator::timing_predict::list_kernels(&config)?);
             Ok(())
         }
         Cmd::UnisonTrace(case) => {

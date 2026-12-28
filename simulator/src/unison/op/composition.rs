@@ -9,15 +9,15 @@ use std::cell::OnceCell;
 
 use crate::timing::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, CoverageFlags, Evaluator, LeafMetrics, PerfApiBridge, SlotInput};
 use crate::unison::batch::{BatchPredicate, IterationBatch};
-use crate::unison::dsl::{self, RecordedCall, Tensor};
+use crate::unison::dsl::{self, Approximation, RecordedCall, Tensor};
 use crate::unison::op::{BuiltOp, OpDescription};
 
-/// 组合对外读的张量（里面自己产生的不算）和写的张量。
+/// 组合对外读的张量（里面自己产生的不算，读它的一段或一部分行也不算）和写的张量。
 fn external_access<'a>(calls: impl Iterator<Item = &'a RecordedCall>) -> (Vec<Tensor>, Vec<Tensor>) {
     let (mut reads, mut writes): (Vec<Tensor>, Vec<Tensor>) = (Vec::new(), Vec::new());
     for call in calls {
         for &read in &call.reads {
-            if !writes.contains(&read) && !reads.contains(&read) {
+            if !writes.contains(&read) && !writes.contains(&dsl::storage_of(read)) && !reads.contains(&read) {
                 reads.push(read);
             }
         }
@@ -28,6 +28,10 @@ fn external_access<'a>(calls: impl Iterator<Item = &'a RecordedCall>) -> (Vec<Te
         }
     }
     (reads, writes)
+}
+
+fn approximations_of(ops: &[RecordedCall]) -> Vec<(String, Approximation)> {
+    ops.iter().flat_map(|op| op.approximations.clone()).collect()
 }
 
 /// 建好的一串 op：slot 名是 `{组合的 slot 名}.{op 名}`。
@@ -101,7 +105,9 @@ pub fn fastest(name: &str, candidates: Vec<Candidate<'_>>) -> Vec<Tensor> {
         collected.push(CollectedCandidate { ops, only_if: candidate.only_if, backends: candidate.backends });
     }
     let (reads, writes) = external_access(collected.iter().flat_map(|candidate| &candidate.ops));
+    let approximations = collected.iter().flat_map(|candidate| approximations_of(&candidate.ops)).collect();
     dsl::record_op(name, Box::new(FastestOpDescription { candidates: collected }), reads, vec![], writes);
+    dsl::inherit_approximations(approximations);
     chosen_outputs.expect("至少两条路")
 }
 
@@ -121,6 +127,15 @@ impl OpDescription for FastestOpDescription {
             .map(|candidate| format!("{:?} only_if={:?} backends={:?}", fold_keys(&candidate.ops), candidate.only_if, candidate.backends))
             .collect();
         format!("fastest {candidates:?}")
+    }
+    fn approximation(&self) -> Option<Approximation> {
+        // Two paths under opposite predicates: the predicate is the engine's rule, nothing is chosen by price.
+        if let [first, second] = &self.candidates[..] {
+            if first.only_if.is_some() && first.only_if == second.only_if.as_ref().map(BatchPredicate::negated) {
+                return None;
+            }
+        }
+        Some(Approximation::Undefined("keeps whichever path is priced fastest; the condition on which the engine switches is not recorded"))
     }
     fn build(&self, name: String, _call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         // 每条路的 slot 数要等铸 slot 才知道；铸在一个临时的 builder 上数。
@@ -217,7 +232,9 @@ impl BuiltOp for BuiltFastestOp {
 pub fn repeat<Output>(name: &str, count: u32, region: impl FnOnce() -> Output) -> Output {
     let (output, ops) = dsl::take_calls(name, region);
     let (reads, writes) = external_access(ops.iter());
+    let approximations = approximations_of(&ops);
     dsl::record_op(name, Box::new(RepeatOpDescription { count, ops }), reads, vec![], writes);
+    dsl::inherit_approximations(approximations);
     output
 }
 
@@ -252,7 +269,29 @@ impl BuiltOp for BuiltRepeatOp {
 
 #[cfg(test)]
 mod tests {
-    use super::beats;
+    use super::{beats, repeat};
+    use crate::timing::bridge::DType;
+    use crate::unison::batch::RowCountSource;
+    use crate::unison::dsl::{self, Extent};
+
+    /// 读里面写出的张量的一段，不是读外面的；没在里面写过的那一段仍然是。
+    #[test]
+    fn a_part_of_what_the_composite_wrote_is_not_read_from_outside() {
+        let recording = dsl::record("NVIDIA B200", || {
+            dsl::begin_program("forward".into());
+            let row = vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(8.into())];
+            let outside = dsl::input_port("outside", row.clone(), DType::Bf16, false);
+            dsl::define_parts(outside, &[("left", 4.into()), ("right", 4.into())]);
+            repeat("twice", 2, || {
+                let made = dsl::omitted_writer("made", &[dsl::part(outside, "left")], row, DType::Bf16, "test");
+                dsl::define_parts(made, &[("left", 4.into()), ("right", 4.into())]);
+                dsl::omitted_launch("read", &[dsl::part(made, "right"), dsl::part(outside, "right")], "test");
+            });
+            dsl::end_program();
+        });
+        let reads: Vec<&str> = recording.calls[0].reads.iter().map(|&read| recording.tensor_info(read).name.as_str()).collect();
+        assert_eq!(reads, ["outside.left", "outside.right"]);
+    }
 
     /// 缺覆盖的路不能靠 0 ms 赢；一样快留前面的；前面的缺覆盖时后面的赢。
     #[test]

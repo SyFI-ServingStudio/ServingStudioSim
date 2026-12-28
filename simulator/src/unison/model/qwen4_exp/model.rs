@@ -226,7 +226,7 @@ impl<'a> Qwen4Exp<'a> {
     fn draft(&self, streams: Tensor) {
         let first_pass = self.layers.len();
         let streams = dsl::in_layer(first_pass, || self.mtp_pass(streams, self.draft_tokens + 1, &self.demand.mtp));
-        let mut streams = dsl::view_with_rows(streams, RowCountSource::PaddedTokens, "mtp.endpoint_streams");
+        let mut streams = dsl::on_batch(ENDPOINTS, || dsl::view_with_rows(streams, RowCountSource::PaddedTokens, "mtp.endpoint_streams"));
         for pass in 1..self.draft_tokens as usize {
             streams = dsl::in_layer(first_pass + pass, || dsl::on_batch(ENDPOINTS, || self.mtp_pass(streams, 1, &self.demand.mtp_recurrent)));
         }
@@ -242,9 +242,9 @@ impl<'a> Qwen4Exp<'a> {
         let embedded = op::gemm("mtp.embedding_proj", embedded, mtp.embedding_proj.transposed(), GemmOutput::New);
         let normed = op::rms_norm("mtp.streams_norm", streams, mtp.streams_norm, None);
         // 每路各过一次同一个投影。
-        let per_stream = op::viewed_as("mtp.per_stream", normed, vec![Extent::BatchRows(STREAM_ROWS), Extent::Fixed(self.hidden.clone())], ACTIVATION);
+        let per_stream = op::reshape("mtp.per_stream", normed, vec![Extent::BatchRows(STREAM_ROWS), Extent::Fixed(self.hidden.clone())]);
         let projected = op::gemm("mtp.streams_proj", per_stream, mtp.streams_proj.transposed(), GemmOutput::New);
-        let streams = op::viewed_as("mtp.streams", projected, streams_shape, ACTIVATION);
+        let streams = op::reshape("mtp.streams", projected, streams_shape);
         // embedding 以系数 1 加进每一路。
         let residual = ResidualStreams { streams, pending: Some(PendingCombine { sublayer_output: embedded, injection: None }) };
         let residual = mtp.attention_input.around(residual, |input| mtp.attention.forward(input, query_len));
@@ -284,7 +284,11 @@ pub fn build(name: String, model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmPara
         return Err(refused(format!("{} MTP layers; the modeled drafter cycles one", model.mtp_layers)));
     }
     let (kv_cache_layout, kv_block_size) = kv_cache_layout(model, parallel);
-    let recording = dsl::record(&parallel.gpu_name, || Qwen4Exp::new(model, parallel, demand, kv_block_size).forward());
+    let recording = dsl::record(&parallel.gpu_name, || {
+        dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
+        super::batch::SHORT_CONV_CLASSES.iter().for_each(|class| dsl::provide_row_counts(&[class.requests(), class.tokens_per_request()]));
+        Qwen4Exp::new(model, parallel, demand, kv_block_size).forward();
+    });
     let forward = CompiledProgram::build(&recording, "forward", &name, LayerFolding::AllIdentical, &backend_defaults(model, parallel), bridge)?;
     let rules = BatchRules {
         draft_tokens: parallel.draft_tokens,

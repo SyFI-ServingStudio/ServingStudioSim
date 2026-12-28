@@ -136,7 +136,7 @@ impl BuiltOp for BuiltPagedTokenIndexerOp {
         !self.launches(batch)[slot].is_empty()
     }
     fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<SlotLaunches> {
-        Some(SlotLaunches { inputs: self.launches(batch).swap_remove(slot), repeat: 1 })
+        Some(SlotLaunches { inputs: self.launches(batch).swap_remove(slot), repeat: 1, restricted_backends: Vec::new() })
     }
 }
 
@@ -249,6 +249,6 @@ impl BuiltOp for BuiltChunkedTokenIndexerOp {
         !self.launches(batch)[slot].is_empty()
     }
     fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<SlotLaunches> {
-        Some(SlotLaunches { inputs: self.launches(batch).swap_remove(slot), repeat: 1 })
+        Some(SlotLaunches { inputs: self.launches(batch).swap_remove(slot), repeat: 1, restricted_backends: Vec::new() })
     }
 }

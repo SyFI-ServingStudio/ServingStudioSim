@@ -38,7 +38,7 @@ pub fn moe_p2p_dispatch(name: &str, inputs: &[Tensor], exchange: &Arc<PointToPoi
     record(name, inputs, exchange, Direction::Dispatch, exchange.config.ep_size)
 }
 
-/// 把各 EP rank 的部分输出送回并归约。返回每个 DP 组的输出，共 output_count 份。
+/// 把各 EP rank 的部分输出送回并归约。返回每个 DP 组的输出 [这个组的 Tokens, hidden]，共 output_count 份。
 pub fn moe_p2p_combine(name: &str, inputs: &[Tensor], exchange: &Arc<PointToPointExchange>, output_count: u32) -> Vec<Tensor> {
     record(name, inputs, exchange, Direction::Combine, output_count)
 }
@@ -52,9 +52,14 @@ fn record(name: &str, inputs: &[Tensor], exchange: &Arc<PointToPointExchange>, d
         gpu_name: dsl::gpu_name(),
         direction,
     };
+    // dispatch 之后每个 EP rank 手里是全部 token；combine 之后每个 DP 组只有自己的。
+    let rows = |index: u32| match direction {
+        Direction::Dispatch => Extent::BatchRows(RowCountSource::Tokens),
+        Direction::Combine => dsl::rank_rows(RowCountSource::Tokens, index),
+    };
     let outputs = (0..output_count).map(|index| NewOutput {
         name: format!("{name}.output.{index}"),
-        shape: vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(hidden.clone())],
+        shape: vec![rows(index), Extent::Fixed(hidden.clone())],
         dtype: input_info.dtype,
     }).collect();
     dsl::record_op(name, Box::new(op_description), inputs.to_vec(), outputs, vec![])

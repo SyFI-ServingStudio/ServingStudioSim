@@ -3,6 +3,7 @@
     "model": "glm53-flash-tp",
     "tp_size": 1,
     "mla_layout_copies": "false",
+    "kda_qkv_copies": "false",
     "router_gate_once": "true",
     "moe_input_copy": "false",
     "call_backends": "kda.chunk_prefill=flashkda",

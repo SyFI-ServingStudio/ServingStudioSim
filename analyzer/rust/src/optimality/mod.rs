@@ -72,12 +72,15 @@
 //!   level/report JSON.
 //! - `kernel.rs` — the kernel tier: per-location bars, per-worker kernel ladders,
 //!   and analyzer-owned pool/cluster ladder rollups.
+//! - `call_locations.rs` — names a recorded (Unison DSL) tree's slots by the locations
+//!   of the semantic location map, from the slots' origins.
 //! - `grid_peaks.rs` — the R3 grid-peak ceiling sidecar.
 //! - `achievable.rs` — the R4b best-measured GEMM / large-copy ceiling sidecar.
 //! - `spec.rs` — the R5 GPU-spec compute/bandwidth ceilings and the R4a
 //!   sustained rates.
 
 mod achievable;
+mod call_locations;
 mod compute_dtype;
 mod floors;
 mod fold;

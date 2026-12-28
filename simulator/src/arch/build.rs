@@ -3084,6 +3084,7 @@ fn glm53_flash_dflash2_knobs(
         token_corpus_file,
         cudagraph_capture_sizes,
         mla_layout_copies: _,
+        kda_qkv_copies: _,
         indexer_max_logits_mb: _,
         draft_tokens,
         kda_state_dtype,
@@ -3682,42 +3683,49 @@ pub(crate) fn qwen3_fp8_ffn_moe_inputs(
 
 /// The vLLM code path a GLM-5.3-Flash arch tag's layers follow.
 pub fn glm53_flash_kernel_path(sel: &IterArchSel) -> Result<Glm53FlashKernelPath> {
-    let (mla_layout_copies, indexer_max_logits_mb) = match sel {
+    let (mla_layout_copies, kda_qkv_copies, indexer_max_logits_mb) = match sel {
         IterArchSel::Glm53FlashVllmFp8KdaDsaMoe {
             mla_layout_copies,
+            kda_qkv_copies,
             indexer_max_logits_mb,
             ..
         }
         | IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe {
             mla_layout_copies,
+            kda_qkv_copies,
             indexer_max_logits_mb,
             ..
         }
         | IterArchSel::Glm53FlashVllmFp8DpAttnEpMoe {
             mla_layout_copies,
+            kda_qkv_copies,
             indexer_max_logits_mb,
             ..
         }
         | IterArchSel::Glm53FlashVllmNvfp4KdaDsaMoe {
             mla_layout_copies,
+            kda_qkv_copies,
             indexer_max_logits_mb,
             ..
         }
         | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe {
             mla_layout_copies,
+            kda_qkv_copies,
             indexer_max_logits_mb,
             ..
         }
         | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoe {
             mla_layout_copies,
+            kda_qkv_copies,
             indexer_max_logits_mb,
             ..
         }
         | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 {
             mla_layout_copies,
+            kda_qkv_copies,
             indexer_max_logits_mb,
             ..
-        } => (*mla_layout_copies, *indexer_max_logits_mb),
+        } => (*mla_layout_copies, *kda_qkv_copies, *indexer_max_logits_mb),
         other => unreachable!("{other:?} is not a GLM-5.3-Flash arch tag"),
     };
     if indexer_max_logits_mb == 0 {
@@ -3725,6 +3733,7 @@ pub fn glm53_flash_kernel_path(sel: &IterArchSel) -> Result<Glm53FlashKernelPath
     }
     Ok(Glm53FlashKernelPath {
         mla_layout_copies,
+        kda_qkv_copies,
         indexer_max_logits_mb,
     })
 }
@@ -4501,7 +4510,7 @@ mod tests {
     #[test]
     fn glm53_flash_kernel_path_reads_the_layout_params() {
         // Kernel backends are no longer arch params (the run config's
-        // `backends` override picks them); only the two layout params remain.
+        // `backends` override picks them); only the layout params remain.
         let sel = |extra: &str| -> IterArchSel {
             serde_json::from_str(&format!(
                 r#"{{"type": "glm53_flash_vllm_nvfp4_pp_kda_dsa_moe",
@@ -4516,6 +4525,8 @@ mod tests {
         );
         let current = glm53_flash_kernel_path(&sel(r#", "mla_layout_copies": false"#)).unwrap();
         assert!(!current.mla_layout_copies);
+        let copying = glm53_flash_kernel_path(&sel(r#", "kda_qkv_copies": true"#)).unwrap();
+        assert!(copying.kda_qkv_copies && !current.kda_qkv_copies);
         assert!(glm53_flash_kernel_path(&sel(r#", "indexer_max_logits_mb": 0"#)).is_err());
     }
 
@@ -5819,6 +5830,7 @@ pub(crate) fn kimi_k31_inputs(
         ep_fabric,
         max_model_len,
         draft_tokens,
+        sparse_mla_shard_q_min_tokens,
         routing,
         routing_seed,
         expert_popularity_file,
@@ -5843,6 +5855,10 @@ pub(crate) fn kimi_k31_inputs(
         *draft_tokens == draft.block_size,
         "DSpark drafts its whole block: draft_tokens must be {}, got {draft_tokens}",
         draft.block_size
+    );
+    anyhow::ensure!(
+        *sparse_mla_shard_q_min_tokens >= 1,
+        "sparse_mla_shard_q_min_tokens must be >= 1"
     );
     let ep_fabric: Fabric = match ep_fabric.as_deref().unwrap_or("nvlink") {
         "nvlink" => Fabric::Nvlink,
@@ -5870,6 +5886,7 @@ pub(crate) fn kimi_k31_inputs(
         max_model_len: *max_model_len,
         cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
         draft_tokens: *draft_tokens,
+        shard_q_min_tokens: *sparse_mla_shard_q_min_tokens,
         backends: Default::default(),
     };
     Ok(ArchInputs {

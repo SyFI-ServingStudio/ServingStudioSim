@@ -7,6 +7,8 @@ pub mod dspark_draft;
 pub mod ergo;
 #[cfg(test)]
 mod arch_comparison;
+#[cfg(test)]
+mod coupling_tests;
 mod gqa_blocks;
 pub mod iterwise;
 pub mod glm52;
@@ -20,6 +22,7 @@ pub mod llama3_dense;
 pub mod llama3_dense_tp;
 pub mod llama3_dense_tp_train;
 pub mod minimax_m4;
+pub mod query_shard;
 pub mod mimo_v2;
 pub mod qwen35;
 pub mod qwen36_local;

@@ -6,7 +6,7 @@ use crate::timing::Dim;
 use crate::arch::kv_layout::{KvElements, KvPrecision};
 use crate::unison::batch::{BatchPredicate, IterationBatch, RowCountSource};
 use crate::unison::config_constants::ConfigConstants;
-use crate::unison::dsl::{self, Extent, Tensor};
+use crate::unison::dsl::{self, Approximation, Extent, Tensor};
 use crate::unison::op::math::FUSED_RMS_NORM_GATED_EPS;
 use crate::unison::op::{self, GdnVerifyLaunch, GemmOutput, KdaDecay, ShortConvWeight, StateCopy};
 
@@ -48,6 +48,12 @@ pub fn kda_verify_batch(attention: IterationBatch) -> IterationBatch {
         ..IterationBatch::default()
     };
     attention.with_named_batch(PREFILL_BATCH, prefill)
+}
+
+/// 一个 rank 的 attention 批次里 [`PREFILL_BATCH`] 的行：排在 decode 行之后。在 attention 批次上调用。
+pub(super) fn prefill_rows(value: Tensor, name: &str) -> Tensor {
+    let after_decode = dsl::view_rows_after(value, RowCountSource::DecodeRows, RowCountSource::PrefillTokens, &format!("{name}.after_decode"));
+    dsl::on_batch(PREFILL_BATCH, || dsl::view_leading_rows(after_decode, RowCountSource::Tokens, name))
 }
 
 /// 一个 rank 替自己的请求保留的状态。
@@ -101,37 +107,39 @@ pub struct KdaAttentionBlock {
     gate_up_proj: Option<Tensor>,
     conv_kernel_size: Dim,
     verify: Option<KdaVerify>,
+    /// 引擎把有间隔的 q/k/v 直接交给 FlashKDA（没有部署选项 `kda_qkv_copies`）。
+    strided_qkv: bool,
     num_heads: Dim,
     value_width: Dim,
     gate_rank: Dim,
 }
 
 impl KdaAttentionBlock {
-    pub fn new(layer: usize, model: &Glm53FlashModelCfg, tensor_parallel_size: &Dim, constants: &ConfigConstants) -> Self {
-        Self::with_verify(layer, model, tensor_parallel_size, None, constants)
+    pub fn new(layer: usize, model: &Glm53FlashModelCfg, tensor_parallel_size: &Dim, strided_qkv: bool, constants: &ConfigConstants) -> Self {
+        Self::with_verify(layer, model, tensor_parallel_size, None, strided_qkv, constants)
     }
 
     /// 几个 DP rank 合成一组，把组里全部请求的头切开算（每个 rank heads / group_size 个头）；请求的状态仍整份归它所在的 rank，
     /// 所以 cache 布局和提交都按全部头算。
-    pub fn sharing_requests(layer: usize, model: &Glm53FlashModelCfg, group_size: &Dim, verify: Option<KdaVerify>, constants: &ConfigConstants) -> Self {
+    pub fn sharing_requests(layer: usize, model: &Glm53FlashModelCfg, group_size: &Dim, verify: Option<KdaVerify>, strided_qkv: bool, constants: &ConfigConstants) -> Self {
         let prefix = format!("layers.{layer}.kda");
         let states = KdaRequestStates::new(&prefix, model, &Dim::param("kda_heads", model.kda_num_heads), verify);
-        Self::assemble(&prefix, model, group_size, verify, states, constants)
+        Self::assemble(&prefix, model, group_size, verify, states, strided_qkv, constants)
     }
 
     /// 同一层、同一份请求状态，不切头的那套权重：整层 context parallel 的一段在一个 rank 上算全部头。
     pub fn whole_heads(&self, layer: usize, model: &Glm53FlashModelCfg, constants: &ConfigConstants) -> Self {
-        Self::assemble(&format!("layers.{layer}.kda.whole_heads"), model, &Dim::lit(1), self.verify, self.states, constants)
+        Self::assemble(&format!("layers.{layer}.kda.whole_heads"), model, &Dim::lit(1), self.verify, self.states, self.strided_qkv, constants)
     }
 
-    pub fn with_verify(layer: usize, model: &Glm53FlashModelCfg, tensor_parallel_size: &Dim, verify: Option<KdaVerify>, constants: &ConfigConstants) -> Self {
+    pub fn with_verify(layer: usize, model: &Glm53FlashModelCfg, tensor_parallel_size: &Dim, verify: Option<KdaVerify>, strided_qkv: bool, constants: &ConfigConstants) -> Self {
         let prefix = format!("layers.{layer}.kda");
         let states = KdaRequestStates::new(&prefix, model, &(Dim::param("kda_heads", model.kda_num_heads) / tensor_parallel_size.clone()), verify);
-        Self::assemble(&prefix, model, tensor_parallel_size, verify, states, constants)
+        Self::assemble(&prefix, model, tensor_parallel_size, verify, states, strided_qkv, constants)
     }
 
     fn assemble(prefix: &str, model: &Glm53FlashModelCfg, tensor_parallel_size: &Dim, verify: Option<KdaVerify>, states: KdaRequestStates,
-        constants: &ConfigConstants) -> Self {
+        strided_qkv: bool, constants: &ConfigConstants) -> Self {
         assert!(model.kda_num_heads % tensor_parallel_size.get() == 0, "KDA 头数 {} 不能被 tp {} 整除", model.kda_num_heads, tensor_parallel_size.get());
         let hidden = Dim::param("hidden", model.hidden);
         // 头按 TP 切分；head_dim 和 gate 的低秩宽度（= head_dim）不切。
@@ -158,6 +166,7 @@ impl KdaAttentionBlock {
             }),
             conv_kernel_size,
             verify,
+            strided_qkv,
             num_heads,
             value_width,
             gate_rank,
@@ -190,18 +199,27 @@ impl KdaAttentionBlock {
         KvPrecision::mixed(&tensors)
     }
 
+    /// 头切给一组 rank、请求的状态整份归其中一个。
+    fn shares_requests(&self) -> bool {
+        dsl::tensor_info(self.states.ssm).shape[1].fixed().get() != self.num_heads.get()
+    }
+
     /// 这个 rank 算的那些头的 (递推状态, 卷积窗口)。状态整份归请求所在的 rank、头切给一组 rank 时，是其中一段：段怎么到各 rank
     /// 手里原 arch 不计价。
+    /// 状态是当前批次里那些请求的。
     fn head_states(&self) -> (Tensor, Tensor) {
         let KdaRequestStates { ssm, conv, .. } = self.states;
         let (ssm_info, conv_info) = (dsl::tensor_info(ssm), dsl::tensor_info(conv));
-        if ssm_info.shape[1].fixed().get() == self.num_heads.get() {
+        if !self.shares_requests() {
             return (ssm, conv);
         }
         let (mut ssm_shape, mut conv_shape) = (ssm_info.shape, conv_info.shape);
+        ssm_shape[0] = Extent::BatchRows(ssm_shape[0].row_count_source());
+        conv_shape[0] = Extent::BatchRows(conv_shape[0].row_count_source());
         ssm_shape[1] = Extent::Fixed(self.num_heads.clone());
         conv_shape[1] = Extent::Fixed(3 * self.value_width.clone());
-        (op::viewed_as("kda.ssm_state_heads", ssm, ssm_shape, ssm_info.dtype), op::viewed_as("kda.conv_state_heads", conv, conv_shape, conv_info.dtype))
+        let slice = Approximation::Undefined("this rank's heads of the request state; how the slices reach the ranks is not recorded");
+        (op::approximate_view("kda.ssm_state_heads", ssm, ssm_shape, ssm_info.dtype, slice), op::approximate_view("kda.conv_state_heads", conv, conv_shape, conv_info.dtype, slice))
     }
 
     /// 整层 context parallel 的一段（批次里只有这个 rank 的各段，都是 prefill）：在这个 rank 上算全部头。chunk prefill 跑三遍：
@@ -243,7 +261,7 @@ impl KdaAttentionBlock {
         let prefill_output = dsl::when(&has_prefill, || {
             let beta = op::kda_beta_sigmoid("kda.prefill_glue", beta_logits, "kda.chunk_prefill", query);
             op::copy_request_state("kda.state_gather", ssm_state, StateCopy::Gather, STATE_TRANSFER_UNIT_BYTES);
-            op::kda_chunk_prefill("kda.chunk_prefill", query, key, value, beta, forget_gate, &self.decay, ssm_state)
+            op::kda_chunk_prefill("kda.chunk_prefill", query, key, value, beta, forget_gate, &self.decay, ssm_state, self.strided_qkv)
         });
         let decode_output = dsl::when(&has_prefill.negated(), || {
             op::kda_recurrent_decode("kda.recurrent_decode", query, key, value, beta_logits, forget_gate, &self.decay, ssm_state, 1)
@@ -260,9 +278,8 @@ impl KdaAttentionBlock {
         let (forget_gate, output_gate) = match self.gate_up_proj {
             Some(weight) => {
                 // f_a 和 g_a 在 in_proj 的输出里相邻，两个低秩输入一次 batched gemm 展开。
-                let gates_input = op::viewed_as("kda.gate_a", dsl::part(projected, "f_a"),
-                    vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(2 * self.gate_rank.clone())], projected.dtype());
-                let gates = op::dsa::batched_gemm("kda.gate_b_proj", gates_input, weight);
+                dsl::define_parts(projected, &[("qkv", 3 * self.value_width.clone()), ("beta", self.num_heads.clone()), ("gate_a", 2 * self.gate_rank.clone())]);
+                let gates = op::dsa::batched_gemm("kda.gate_b_proj", dsl::part(projected, "gate_a"), weight);
                 dsl::define_parts(gates, &[("forget", self.value_width.clone()), ("output", self.value_width.clone())]);
                 (dsl::part(gates, "forget"), dsl::part(gates, "output"))
             }
@@ -279,19 +296,30 @@ impl KdaAttentionBlock {
         };
         let (ssm_state, conv_state) = self.head_states();
         let has_prefill = BatchPredicate::has_prefill();
+        let prefill = |value: Tensor, name: &str| if self.shares_requests() {
+            // 收齐的行先按 rank 排，每个 rank 里各有 decode 行和 prefill 行：prefill 行不相连。
+            dsl::on_batch(PREFILL_BATCH, || dsl::view_with_rows(value, RowCountSource::Tokens, name))
+        } else {
+            prefill_rows(value, name)
+        };
+        let (prefill_qkv, prefill_beta, prefill_forget) = (prefill(qkv, "kda.prefill_qkv"), prefill(beta_logits, "kda.prefill_beta"), prefill(forget_gate, "kda.prefill_forget"));
         let prefill_output = dsl::on_batch(PREFILL_BATCH, || dsl::when(&has_prefill, || {
+            let (qkv, beta_logits, forget_gate) = (prefill_qkv, prefill_beta, prefill_forget);
+            let (ssm_state, _) = self.head_states();
             let convolved = dsl::uninitialized_activation("kda.prefill_convolved", qkv.shape(), qkv.dtype(), false);
             op::short_conv_packed_prefill("kda.short_conv_prefill", qkv, &self.conv, convolved, self.conv_kernel_size.clone());
             let (query, key, value) = split(convolved);
             let beta = op::kda_beta_sigmoid("kda.prefill_glue", beta_logits, "kda.chunk_prefill", query);
             op::copy_request_state("kda.state_gather", ssm_state, StateCopy::Gather, STATE_TRANSFER_UNIT_BYTES);
-            let output = op::kda_chunk_prefill("kda.chunk_prefill", query, key, value, beta, forget_gate, &self.decay, ssm_state);
+            let output = op::kda_chunk_prefill("kda.chunk_prefill", query, key, value, beta, forget_gate, &self.decay, ssm_state, self.strided_qkv);
             for pass in extra_chunk_passes {
-                op::kda_chunk_prefill(pass, query, key, value, beta, forget_gate, &self.decay, ssm_state);
+                op::kda_chunk_prefill(pass, query, key, value, beta, forget_gate, &self.decay, ssm_state, self.strided_qkv);
             }
             op::copy_request_state("kda.state_scatter", ssm_state, StateCopy::Scatter, STATE_TRANSFER_UNIT_BYTES);
             output
         }));
+        // 后面按整批的行读它，其中只有 prefill 行有值。
+        let prefill_output = dsl::view_with_rows(prefill_output, RowCountSource::Tokens, "kda.prefill_output");
         let conv_decode = || op::gdn_causal_conv_decode("kda.short_conv_decode", qkv, &self.conv, conv_state, self.conv_kernel_size.clone(),
             Some(&GdnVerifyLaunch { requests: RowCountSource::DecodeRequests, tokens_per_request: verify.width.into() }));
         let decode_output = dsl::variant("kda.verify", verify.method, [

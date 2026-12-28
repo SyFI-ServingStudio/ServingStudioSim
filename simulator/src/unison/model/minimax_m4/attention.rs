@@ -10,7 +10,7 @@ use crate::timing::bridge::DType;
 use crate::timing::kernels::{FixedCollectiveOp, FusedBlockIndexerDecodeSpec};
 use crate::timing::{BackendDefaults, Dim};
 use crate::unison::batch::{BatchPredicate, RowCountSource};
-use crate::unison::dsl::{self, Extent, Tensor};
+use crate::unison::dsl::{self, Approximation, Extent, Tensor};
 use crate::unison::op::block_sparse_attention::{self as sparse, BlockIndexer, SharedKvGeometry};
 use crate::unison::op::{self, Candidate, CommunicationGroup, GemmOutput, MessageRows, NormCastOutputs, RowsPerRank};
 use crate::worklet::minimax_m4_attn_dcp_tp::DcpExchange;
@@ -21,6 +21,12 @@ use super::batch::{
     SHARD_ROWS,
 };
 use super::model::{Deployment, GroupStream};
+
+/// L1 has no price for the quantization in front of a projection.
+pub const QUANTIZATION_NOT_PRICED: Approximation =
+    Approximation::PriceOnly("the quantization is taken as fused into the kernel that writes these rows, whose measured price does not include it");
+const SCALES_NOT_EXCHANGED: Approximation =
+    Approximation::PriceOnly("the attention launch already wrote MXFP8; the exchange is priced on the data bytes without the scales");
 
 /// 一层 MSA2 attention。
 pub struct Msa2AttentionBlock {
@@ -132,10 +138,10 @@ impl Msa2AttentionBlock {
         op::residual_rms_norm("in_norm", stream.sublayer_output, stream.residual, self.in_norm)
     }
 
-    /// 组内各 rank 的行收齐，量化成投影的 MXFP8 输入（L1 没有单独计价的量化：当作并在产生它的 kernel 里）。
+    /// 组内各 rank 的行收齐，量化成投影的 MXFP8 输入。
     fn gather_rows(&self, normed: Tensor) -> Tensor {
         let gathered = op::row_all_gather("ag", &[normed], self.rows_per_rank(), RowCountSource::PaddedTokens, &self.deployment.row_group);
-        op::quantized_by_producer("ag_mxfp8", gathered, DType::Mxfp8E4m3)
+        op::approximate_dtype("ag_mxfp8", gathered, DType::Mxfp8E4m3, QUANTIZATION_NOT_PRICED)
     }
 
     /// 投影输出里 cache 和 indexer 的三段。
@@ -264,9 +270,9 @@ impl Msa2AttentionBlock {
         let deployment = &self.deployment;
         let rows = self.gather_rows(self.input_norm(stream));
         let query = op::gemm("q_proj", rows, query_projection.transposed(), GemmOutput::New);
-        // 每个 rank 把各 owner 的行里自己这几个头的 q 发过去：流量同 reduce-scatter，按它计价（kernel 里的求和是多算的，偏高）。
-        let query = op::quantized_by_producer("q_fp8", query, DType::Fp8E4m3);
-        let own_heads = op::row_reduce_scatter("q_to_owner", query, self.rows_per_rank(), SHARD_ROWS, &deployment.row_group);
+        let query = op::approximate_dtype("q_fp8", query, DType::Fp8E4m3, QUANTIZATION_NOT_PRICED);
+        let own_heads = op::row_reduce_scatter("q_to_owner", query, self.rows_per_rank(), SHARD_ROWS, &deployment.row_group)
+            .approximated(Approximation::Undefined("the engine runs an all-to-all: each rank sends every owner the owner's rows of the heads it projected; recorded as a reduce-scatter, whose sum is extra work"));
         let attended = dsl::per_rank_with_local_batch(deployment.tensor_parallel_size, |_owner| {
             dsl::when(&has_rows(RowCountSource::PaddedTokens), || {
                 let own_rows = dsl::view_with_rows(rows, RowCountSource::PaddedTokens, "own_rows");
@@ -277,22 +283,25 @@ impl Msa2AttentionBlock {
             })
         });
         // 每个 owner 把自己行里各 rank 的头发给它们：流量同 all-gather。
-        let shard = dsl::view_with_rows(attended[0], SHARD_ROWS, "attended_rows");
+        let shard = dsl::view_with_rows(dsl::own_rank("owner", attended), SHARD_ROWS, "attended_rows");
         let one_ranks_heads = self.one_ranks_heads(shard);
         let rows = op::row_all_gather("o_to_heads", &[one_ranks_heads], self.rows_per_rank(), RowCountSource::PaddedTokens, &deployment.row_group);
-        self.project_output_and_scatter(op::quantized_by_producer("attention_mxfp8", rows, DType::Mxfp8E4m3))
+        self.project_output_and_scatter(op::approximate_dtype("attention_mxfp8", rows, DType::Mxfp8E4m3, SCALES_NOT_EXCHANGED))
     }
 
     /// 从各 rank 收到的 q 拼成这个 rank 自己行上的全部头（投影输出的 bf16 布局进 prologue）。
     fn all_heads(&self, received: Tensor) -> Tensor {
         let width = Dim::param("heads", self.deployment.model.num_attention_heads) * self.cache.head_dim.clone();
-        op::viewed_as("all_heads", received, vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(width)], DType::Bf16)
+        op::approximate_view("all_heads", received, vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(width)], DType::Bf16,
+            Approximation::Undefined("stands for the heads received from every rank side by side; the exchange before records one rank's heads"))
     }
 
     /// 全部头的 attention 输出里，发给一个 rank 的那几个头。
     fn one_ranks_heads(&self, attended: Tensor) -> Tensor {
         let width = self.deployment.heads_per_rank.clone() * self.cache.value_dim.clone();
-        op::viewed_as("one_ranks_heads", attended, vec![attended.shape()[0].clone(), Extent::Fixed(width)], attended.dtype())
+        let other_ranks = attended.last_dim() - width.clone();
+        dsl::define_parts(attended, &[("one_ranks_heads", width), ("other_ranks_heads", other_ranks)]);
+        dsl::part(attended, "one_ranks_heads")
     }
 
     // ───── decode：每个请求的 cache 按块切在组内各 rank 上 ─────
@@ -306,35 +315,42 @@ impl Msa2AttentionBlock {
         let heads = deployment.heads_per_rank.clone();
         let normed = self.input_norm(stream);
         let query = op::gemm("q_proj", self.gather_rows(normed), query_projection.transposed(), GemmOutput::New);
-        let own_rows = op::quantized_by_producer("own_rows_mxfp8", normed, DType::Mxfp8E4m3);
+        let own_rows = op::approximate_dtype("own_rows_mxfp8", normed, DType::Mxfp8E4m3, QUANTIZATION_NOT_PRICED);
         let projected = op::gemm("kv_index_proj", own_rows, cache_and_index.transposed(), GemmOutput::New);
         let inputs = self.define_projection_parts(projected, None);
         // RoPE 和写 cache 只在自己的行上（全部头）。
-        let own_query = self.with_width(query, "own_query", OWN_CACHE_ROWS, self.deployment.model.num_attention_heads * self.cache.head_dim.get(), DType::Bf16);
+        let own_query = self.with_width(query, "own_query", OWN_CACHE_ROWS, self.deployment.model.num_attention_heads * self.cache.head_dim.get(), DType::Bf16,
+            Approximation::PriceOnly("the prologue takes this rank's query heads on all rows; it is priced as all heads on this rank's own rows"));
         let own_query = sparse::shared_kv_norm_rope_write("prologue", own_query, dsl::view_with_rows(inputs.shared_kv, OWN_CACHE_ROWS, "own_shared_kv"), &self.cache);
         let key_bytes = index_key_bytes(self.indexer.head_dim);
         let cache_row_bytes = self.indexer.heads * key_bytes + self.cache.head_dim.get() + key_bytes;
-        let new_keys = self.with_width(projected, "new_kv_and_index", SHARD_ROWS, cache_row_bytes, DType::Fp8E4m3);
+        let new_keys = self.with_width(projected, "new_kv_and_index", SHARD_ROWS, cache_row_bytes, DType::Fp8E4m3,
+            Approximation::Undefined("stands for the NVFP4 index queries, the FP8 K/V row and the NVFP4 index key of this rank's rows; the buffer that holds them is not recorded"));
         self.exchange("kv_index_all_gather", new_keys, FixedCollectiveOp::AllGather, exchange);
-        let query_rows = self.with_width(own_query, "query_rows", RowCountSource::PaddedTokens, (heads.clone() * self.cache.head_dim.clone()).get(), DType::Fp8E4m3);
+        let query_rows = self.with_width(own_query, "query_rows", RowCountSource::PaddedTokens, (heads.clone() * self.cache.head_dim.clone()).get(), DType::Fp8E4m3,
+            Approximation::PriceOnly("this rank's query heads on all rows, which the prologue is priced on as all heads on its own rows"));
         let gathered_query = self.exchange("q_all_gather", query_rows, FixedCollectiveOp::AllGather, exchange);
-        let all_heads = self.with_width(gathered_query, "all_heads", RowCountSource::PaddedTokens, self.deployment.model.num_attention_heads * self.cache.head_dim.get(), DType::Fp8E4m3);
+        let all_heads = self.with_width(gathered_query, "all_heads", RowCountSource::PaddedTokens, self.deployment.model.num_attention_heads * self.cache.head_dim.get(), DType::Fp8E4m3,
+            Approximation::PriceOnly("the exchange before records what one rank sends; this is what it receives from all of them"));
         let local_blocks = dsl::on_batch(LOCAL_CONTEXTS, || {
             self.write_index_keys(inputs.index_key);
             sparse::block_indexer_prefill("indexer_prefill", inputs.index_query, &self.indexer);
             self.select_decode_blocks(inputs.index_query)
         });
         // 一个候选：4 字节分数和 4 字节块号。
-        let candidates = self.with_width(local_blocks, "candidates", RowCountSource::PaddedTokens, self.indexer.selected_blocks * 2, DType::Fp32);
+        let candidates = self.with_width(local_blocks, "candidates", RowCountSource::PaddedTokens, self.indexer.selected_blocks * 2, DType::Fp32,
+            Approximation::PriceOnly("the indexer writes the score next to each block id; its recorded output has only the ids"));
         let candidates = self.exchange("candidate_all_gather", candidates, FixedCollectiveOp::AllGather, exchange);
         let max_candidates = self.indexer.max_context.div_ceil(self.indexer.block_tokens);
         let blocks = sparse::merge_topk("candidate_merge", candidates, MERGED_CANDIDATES, max_candidates, &self.indexer);
         let attended = dsl::on_batch(ATTENDED_CONTEXTS, || self.attend(all_heads, blocks));
         // 每个头的部分输出：bf16 分子和一个 fp32 的 log-sum-exp。
         let partial_bytes = (heads.clone() * (self.cache.value_dim.clone() * 2_u32 + DType::Fp32.size_bytes())).get();
-        let partial = self.with_width(attended, "partial_output", RowCountSource::PaddedTokens, partial_bytes, DType::Fp8E4m3);
+        let partial = self.with_width(attended, "partial_output", RowCountSource::PaddedTokens, partial_bytes, DType::Fp8E4m3,
+            Approximation::Undefined("stands for one rank's heads of the partial output, bf16, and their fp32 log-sum-exp; the attention records only its FP8 output"));
         let received = self.exchange("partial_all_to_all", partial, FixedCollectiveOp::AllToAll, exchange);
-        let received = self.with_width(received, "partials_of_all_ranks", RowCountSource::PaddedTokens, ranks * partial_bytes, DType::Fp8E4m3);
+        let received = self.with_width(received, "partials_of_all_ranks", RowCountSource::PaddedTokens, ranks * partial_bytes, DType::Fp8E4m3,
+            Approximation::PriceOnly("the exchange before records what one rank sends; this is what it receives from all of them"));
         // 合并的 kernel L1 没有这么宽的 config：折成 index key 状态那次读写的份大小计价。
         let state_bytes = 2 * self.indexer.head_dim * DType::Fp32.size_bytes();
         let combined = op::elementwise_in_units("combine", &[received], vec![heads * self.cache.value_dim.clone()], DType::Mxfp8E4m3, (state_bytes, state_bytes));
@@ -354,8 +370,8 @@ impl Msa2AttentionBlock {
         }
     }
 
-    fn with_width(&self, input: Tensor, name: &str, rows: RowCountSource, width: u32, dtype: DType) -> Tensor {
-        op::viewed_as(name, input, vec![Extent::BatchRows(rows), Extent::Fixed(Dim::lit(width))], dtype)
+    fn with_width(&self, input: Tensor, name: &str, rows: RowCountSource, width: u32, dtype: DType, approximation: Approximation) -> Tensor {
+        op::approximate_view(name, input, vec![Extent::BatchRows(rows), Extent::Fixed(Dim::lit(width))], dtype, approximation)
     }
 
     // ───── prefill：一个请求的行切给全部 rank ─────
@@ -371,7 +387,7 @@ impl Msa2AttentionBlock {
                 let normed = self.input_norm(streams[group as usize]);
                 let (rows, received_query, packed) = match self.projections {
                     Projections::Packed(projection) => {
-                        let rows = dsl::view_with_rows(op::quantized_by_producer("rows_mxfp8", normed, DType::Mxfp8E4m3), RowCountSource::PaddedTokens, "group_rows");
+                        let rows = dsl::view_with_rows(op::approximate_dtype("rows_mxfp8", normed, DType::Mxfp8E4m3, QUANTIZATION_NOT_PRICED), RowCountSource::PaddedTokens, "group_rows");
                         let projected = op::gemm("qkv_index_proj", rows, projection.transposed(), GemmOutput::New);
                         (rows, None, Some(projected))
                     }
@@ -379,7 +395,7 @@ impl Msa2AttentionBlock {
                         let rows = self.gather_rows(normed);
                         let query = op::gemm("q_proj", rows, query.transposed(), GemmOutput::New);
                         // 每个 rank 把别人行里自己这几个头的 FP8 q 发回去；NCCL 的每块补齐到最忙的 rank。
-                        let query = dsl::view_with_rows(op::quantized_by_producer("q_fp8", query, DType::Fp8E4m3), SHARD_ROWS, "query_block");
+                        let query = dsl::view_with_rows(op::approximate_dtype("q_fp8", query, DType::Fp8E4m3, QUANTIZATION_NOT_PRICED), SHARD_ROWS, "query_block");
                         (rows, Some(op::fixed_collective("q_to_rows", FixedCollectiveOp::AllToAll, &[query], MessageRows::ThisBatch, self.group(), vec![])[0]), None)
                     }
                 };
@@ -403,7 +419,7 @@ impl Msa2AttentionBlock {
                 })
             })
         });
-        self.gather_new_cache(prepared[0][0].2);
+        self.gather_new_cache(dsl::own_rank("new_cache_rank", prepared.iter().flatten().map(|(_, _, new_cache)| *new_cache).collect()));
         dsl::per_rank_with_local_batch(groups, |group| {
             dsl::when(&has_group_rows, || {
                 let attended = dsl::per_rank_with_local_batch(deployment.tensor_parallel_size, |rank| {
@@ -421,9 +437,9 @@ impl Msa2AttentionBlock {
                     let output = op::gemm("o_proj", rows, self.output_projection.transposed(), GemmOutput::New);
                     return self.normalize_output(stream, dsl::view_with_rows(output, SHARD_ROWS, "attention_output"));
                 }
-                let block = dsl::view_with_rows(self.one_ranks_heads(attended[0]), SHARD_ROWS, "output_block");
+                let block = dsl::view_with_rows(self.one_ranks_heads(dsl::own_rank("block_rank", attended)), SHARD_ROWS, "output_block");
                 let received = op::fixed_collective("o_to_heads", FixedCollectiveOp::AllToAll, &[block], MessageRows::ThisBatch, self.group(), vec![])[0];
-                let rows = dsl::view_with_rows(op::quantized_by_producer("attention_mxfp8", received, DType::Mxfp8E4m3), RowCountSource::PaddedTokens, "gathered_heads");
+                let rows = dsl::view_with_rows(op::approximate_dtype("attention_mxfp8", received, DType::Mxfp8E4m3, SCALES_NOT_EXCHANGED), RowCountSource::PaddedTokens, "gathered_heads");
                 self.normalize_output(stream, self.project_output_and_scatter(rows))
             })
         })
@@ -433,14 +449,15 @@ impl Msa2AttentionBlock {
     fn gather_new_cache(&self, shared_kv: Tensor) {
         // 每 rank 不少于 2^6 行时，2 的幂行数的消息直接测（标准网格的插值在这里不准）。
         const MIN_EXACT_ROWS_LOG2: u32 = 6;
+        const JUST_WRITTEN: Approximation = Approximation::Undefined("stands for the cache rows this rank just wrote; the prologue does not record them");
         let deployment = &self.deployment;
         let key_bytes = index_key_bytes(self.indexer.head_dim);
         let bytes = |rows: u32| u64::from(rows) * u64::from(self.cache.head_dim.get()) + u64::from(rows / self.indexer.pool_tokens) * u64::from(key_bytes);
         let rank_budget = deployment.row_group.max_total_tokens.div_ceil(deployment.tensor_parallel_size);
         let exact_messages = (MIN_EXACT_ROWS_LOG2..u32::BITS).map(|power| 1_u32 << power).take_while(|&rows| rows <= rank_budget).map(bytes).collect();
         dsl::on_batch(EXPERT_RANKS, || {
-            let new_kv = self.with_width(shared_kv, "new_kv", RowCountSource::PaddedTokens, self.cache.head_dim.get(), DType::Fp8E4m3);
-            let new_keys = self.with_width(shared_kv, "new_index_keys", INDEX_KEYS, key_bytes, DType::Fp8E4m3);
+            let new_kv = self.with_width(shared_kv, "new_kv", RowCountSource::PaddedTokens, self.cache.head_dim.get(), DType::Fp8E4m3, JUST_WRITTEN);
+            let new_keys = self.with_width(shared_kv, "new_index_keys", INDEX_KEYS, key_bytes, DType::Fp8E4m3, JUST_WRITTEN);
             let all_ranks = CommunicationGroup { rank_count: deployment.expert_parallel_size, fabric: deployment.row_group.fabric };
             op::fixed_collective("new_kv_all_gather", FixedCollectiveOp::AllGather, &[new_kv, new_keys], MessageRows::BusiestRank, all_ranks, exact_messages);
         });

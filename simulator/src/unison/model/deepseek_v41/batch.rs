@@ -83,6 +83,13 @@ pub const KV_SLOT_ROWS: RowCountSource = RowCountSource::Named("kv_slot_rows");
 pub const SEQUENCE_SLOTS: RowCountSource = RowCountSource::Named("sequence_slots");
 /// 这一步的请求一共占多少个 KV 块。
 pub const BLOCK_TABLE_ENTRIES: RowCountSource = RowCountSource::Named("block_table_entries");
+/// Row counts the batches built here give (some only the named batch they are counted on).
+pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
+    DECODE_LAUNCH_ROWS, DECODE_SEGMENT_ROWS, PREFILL_ROWS, SEGMENT_ROWS, WINDOW_KEYS, HEAD_POST_ROWS, HEAD_ROWS, LOGITS_ROWS, CONTEXT_ROWS,
+    TARGET_ROWS, SAMPLED_ROWS, REJECTION_ROWS, RESAMPLED_REQUESTS, STEP_REQUESTS, REQUEST_OFFSETS, BATCH_CAPACITY_ROWS, UNFILLED_ROWS,
+    KV_SLOT_ROWS, SEQUENCE_SLOTS, BLOCK_TABLE_ENTRIES, RowCountSource::Named("stored_keys_ratio1"),
+    RowCountSource::Named("stored_keys_ratio2"), RowCountSource::Named("loaded_keys_ratio1"), RowCountSource::Named("loaded_keys_ratio2"),
+];
 
 /// 这一步新写的压缩 KV 条数：每个 prefill 块凑满几条写几条（至少一条），decode 行在它的位置凑满一条时写一条。
 pub fn stored_keys(compress_ratio: u32) -> RowCountSource {
@@ -259,6 +266,7 @@ impl BatchRules {
             replays_full_graph: attention.full_graph,
             rank_batches: Vec::new(),
             named_batches: Vec::new(),
+            query_shard: None,
             named_row_counts: vec![
                 ("decode_launch_rows", if attention.full_graph { layer.rows } else { live_decode_rows }),
                 ("decode_segment_rows", decode_segment_rows),

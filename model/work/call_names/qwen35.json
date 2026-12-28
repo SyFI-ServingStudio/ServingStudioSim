@@ -1,0 +1,16 @@
+{
+  "arch_types": [
+    "qwen35_vllm_nvfp4_gdn_dense"
+  ],
+  "calls": {
+    "gdn.qkvz_proj": "gdn.qkvz",
+    "gdn.ba_proj": "gdn.ba",
+    "gdn.ba_contiguous.beta": "gdn.ba_contiguous",
+    "gdn.ba_contiguous.gate": "gdn.ba_contiguous",
+    "gdn.decode_qk_copy.query": "gdn.decode_qk_copy",
+    "gdn.decode_qk_copy.key": "gdn.decode_qk_copy",
+    "gdn.prefill_index_copy.0": "gdn.prefill_index_copy",
+    "gdn.prefill_index_copy.1": "gdn.prefill_index_copy",
+    "gdn.prefill_index_copy.2": "gdn.prefill_index_copy"
+  }
+}

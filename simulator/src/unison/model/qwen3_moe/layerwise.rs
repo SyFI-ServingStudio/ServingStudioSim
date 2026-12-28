@@ -98,6 +98,7 @@ struct FfnPrograms<'a> {
 }
 
 impl FfnPrograms<'_> {
+    /// 收到的一块激活，一个 DP 组自己的行（在组的区域里调用）。
     fn received(&self, name: &str, width: crate::timing::Dim) -> Tensor {
         dsl::input_port(name, vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(width)], self.attention_shape.activation_dtype, false)
     }
@@ -110,20 +111,21 @@ impl FfnPrograms<'_> {
 
     #[program("pre_attn")]
     fn pre_attention(&self) {
-        let hidden = self.received("hidden", self.attention_shape.hidden.clone());
-        self.normalize_and_project(hidden);
+        let hidden = self.network.each_dp_group(|_| self.received("hidden", self.attention_shape.hidden.clone()));
+        self.normalize_and_project(&hidden);
     }
 
     /// 激活留在 FFN 侧，只把 q、k、v 传给 attention 侧。
-    fn normalize_and_project(&self, hidden: Tensor) {
-        let qkv = self.network.each_dp_group(|_| self.network.pre_attention(&self.network.layers[0], hidden));
+    fn normalize_and_project(&self, hidden: &[Tensor]) {
+        let qkv = self.network.each_dp_group(|group| self.network.pre_attention(&self.network.layers[0], hidden[group as usize]));
         dsl::output_port("query_key_value", qkv.iter().flat_map(|qkv| [qkv.query, qkv.key, qkv.value]).collect());
     }
 
-    fn ffn_after_attention(&self) -> Tensor {
+    /// 返回每个 DP 组自己的行。
+    fn ffn_after_attention(&self) -> Vec<Tensor> {
         let (network, layer) = (&self.network, &self.network.layers[0]);
-        let attention = self.received("attention_output", self.attention_shape.query_width());
         let routed = network.each_dp_group(|_| {
+            let attention = self.received("attention_output", self.attention_shape.query_width());
             let summed = network.project_attention_output(layer, attention);
             network.normalize_and_route("post_attn.moe_router", layer, summed)
         });
@@ -133,20 +135,22 @@ impl FfnPrograms<'_> {
     #[program("post_attn")]
     fn post_attention(&self) {
         let hidden = self.ffn_after_attention();
-        self.normalize_and_project(hidden);
+        self.normalize_and_project(&hidden);
     }
 
     #[program("post_attn_last")]
     fn post_attention_last(&self) {
         let hidden = self.ffn_after_attention();
-        dsl::output_port("hidden", vec![hidden]);
+        dsl::output_port("hidden", hidden);
     }
 
     /// 每个 token 都算 logits（不只最后一个），照搬原 arch。
     #[program("epilogue")]
     fn epilogue(&self) {
-        let hidden = self.received("hidden", self.attention_shape.hidden.clone());
-        let logits = self.network.each_dp_group(|_| self.network.final_norm_and_lm_head(hidden, RowCountSource::Tokens));
+        let logits = self.network.each_dp_group(|_| {
+            let hidden = self.received("hidden", self.attention_shape.hidden.clone());
+            self.network.final_norm_and_lm_head(hidden, RowCountSource::Tokens)
+        });
         dsl::output_port("logits", logits);
     }
 }
@@ -208,6 +212,7 @@ fn build_ffn(model_name: String, model: &MoeModelCfg, (attn_tp_size, ep_size, nv
         experts: ExpertPlacement::new(&uniform_ppm, ep_size, model.top_k, ExpertKernels::GroupedGemm),
     };
     let recording = dsl::record(gpu_name, || {
+        dsl::provide_row_counts(&[super::experts::ROUTED_ROWS]);
         let programs = FfnPrograms { network: Qwen3Moe::new(model, &deployment, 1), attention_shape: attention_shape(model, u32::from(attn_tp_size)) };
         programs.prologue();
         programs.pre_attention();

@@ -18,9 +18,8 @@ use crate::timing::{BackendDefaults, BuildError, Dim, PerfApiBridge};
 use crate::unison::batch::RowCountSource;
 use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::dsl::{self, program, Extent, Tensor};
-use crate::unison::model::glm53_flash_tp::ffn::{MlpBlock, WeightPrecision};
 use crate::unison::model::iterwise::{single_group, sorted_capture_sizes, with_uniform_decode_rows, UnisonIterwiseModel, UNIFORM_DECODE_ROWS};
-use crate::unison::op::math::RoutingRule;
+use crate::unison::op::math::{BlockScaleLayout, RoutingRule};
 use crate::unison::op::{self, AllReduceNormNames, CommunicationGroup, ExpertRouting, ExpertWeights, GemmOutput, PagedKvCache, VarlenAttentionHeads, VarlenKvCache};
 
 const ACTIVATION: DType = DType::Bf16;
@@ -64,6 +63,31 @@ struct Layer {
 enum Ffn {
     Dense(MlpBlock),
     Moe { router: Tensor, experts: Vec<ExpertWeights> },
+}
+
+/// Dense FFN with 128x128 block FP8 weights; each gemm's input is quantized first.
+struct MlpBlock {
+    gate_up: Tensor,
+    down: Tensor,
+    intermediate: Dim,
+}
+
+impl MlpBlock {
+    fn new(layer: u32, hidden: &Dim, intermediate: Dim) -> Self {
+        let weight = |name: &str, output: Dim, input: Dim| dsl::parameter(&format!("layers.{layer}.ffn.{name}.weight"), vec![output, input], DType::Fp8E4m3);
+        MlpBlock {
+            gate_up: weight("gate_up", 2 * intermediate.clone(), hidden.clone()),
+            down: weight("down", hidden.clone(), intermediate.clone()),
+            intermediate,
+        }
+    }
+
+    fn forward(&self, hidden: Tensor) -> Tensor {
+        let quantize = |name: &str, input: Tensor| op::fp8_quant_with_scale_layout(name, input, 128, "ue8m0_packed_int32", BlockScaleLayout::PackedUe8m0);
+        let gate_up = op::gemm("ffn.gate_up", quantize("ffn.gate_up_input_quant", hidden), self.gate_up.transposed(), GemmOutput::New);
+        let activated = op::clamped_swiglu_by_bytes("ffn.act_and_mul", gate_up, self.intermediate.clone(), None);
+        op::gemm("ffn.down", quantize("ffn.down_input_quant", activated), self.down.transposed(), GemmOutput::New)
+    }
 }
 
 /// 一个 rank 的 attention：QKV 是 fp8 linear，rope 只转每个头的前 rotary_dim 维，value 的头宽和 query/key 不同。
@@ -129,7 +153,7 @@ impl<'a> MimoV2<'a> {
         };
         let ffn = |layer: u32| {
             if !model.is_moe(layer) {
-                return Ffn::Dense(MlpBlock::new(layer as usize, "ffn", &hidden, per_rank("intermediate_size", model.dense_intermediate_size), WeightPrecision::Fp8Block, None));
+                return Ffn::Dense(MlpBlock::new(layer, &hidden, per_rank("intermediate_size", model.dense_intermediate_size)));
             }
             let (local_experts, intermediate) = (per_rank("n_routed_experts", model.n_routed_experts), Dim::from(model.moe_intermediate_size));
             let expert_weight = |rank: u32, name: &str, rows: Dim, columns: Dim| {
@@ -192,9 +216,9 @@ impl<'a> MimoV2<'a> {
             Ffn::Moe { router, experts } => {
                 let router_logits = op::gemm_fp32_output("moe.router", normed, *router);
                 // 权重是 MXFP4，激活不量化。墙钟取负载最重的 EP rank。
-                dsl::per_rank(experts.len() as u32, |rank| {
+                dsl::own_rank("moe.ranks", dsl::per_rank(experts.len() as u32, |rank| {
                     op::fused_moe(&format!("moe.routed_rank{rank}"), normed, normed, self.model.mxfp4_block_size, router_logits, experts[rank as usize], &self.routing, rank)
-                })[0]
+                }))
             }
         }
     }
@@ -223,9 +247,12 @@ impl<'a> MimoV2<'a> {
 
 pub fn build(model_name: String, model: &MimoV2ModelCfg, parallel: &MimoV2VllmParallel, demand: &ExpertDemand, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel, BuildError> {
     let mut refused = None;
-    let recording = dsl::record(&parallel.gpu_name, || match MimoV2::new(model, parallel, demand) {
-        Ok(network) => network.forward(),
-        Err(error) => refused = Some(error),
+    let recording = dsl::record(&parallel.gpu_name, || {
+        dsl::provide_row_counts(&[UNIFORM_DECODE_ROWS]);
+        match MimoV2::new(model, parallel, demand) {
+            Ok(network) => network.forward(),
+            Err(error) => refused = Some(error),
+        }
     });
     if let Some(error) = refused {
         return Err(error);

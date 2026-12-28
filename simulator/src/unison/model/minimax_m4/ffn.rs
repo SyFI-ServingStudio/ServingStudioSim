@@ -4,10 +4,10 @@ use crate::timing::bridge::DType;
 use crate::timing::kernels::{MegaMoeSpec, RmsNormMxfp8Spec};
 use crate::timing::{BackendDefaults, Dim};
 use crate::unison::batch::RowCountSource;
-use crate::unison::dsl::{self, Tensor};
+use crate::unison::dsl::{self, Approximation, Tensor};
 use crate::unison::op::{self, Candidate, ExpertGroup, FusedSharedExperts, GemmOutput, MegaMoeRankInputs, NormCastOutputs, RowsPerRank};
 
-use super::attention::at_least;
+use super::attention::{at_least, QUANTIZATION_NOT_PRICED};
 use super::batch::{has_rows, EVEN_GROUP_ROWS, EXPERT_RANKS, SHARD_ROWS};
 use super::model::{Deployment, GroupStream};
 
@@ -41,7 +41,7 @@ impl DenseMlpBlock {
         let deployment = &self.deployment;
         let (parallel, group) = (&deployment.parallel, &deployment.row_group);
         let gate_up_weight = self.gate_up.transposed();
-        let quantized = |rows: Tensor| op::quantized_by_producer("mlp_rows_mxfp8", rows, DType::Mxfp8E4m3);
+        let quantized = |rows: Tensor| op::approximate_dtype("mlp_rows_mxfp8", rows, DType::Mxfp8E4m3, QUANTIZATION_NOT_PRICED);
         // 这一段的通信每个 rank 补齐到最忙的 rank（即使各 rank 的行不同）。
         let even = RowsPerRank::Even(SHARD_ROWS);
         let gather = || {
@@ -60,7 +60,7 @@ impl DenseMlpBlock {
                     .only_if(at_least(EVEN_GROUP_ROWS, parallel.fused_ag_min_rows)),
             ])[0]
         };
-        let activated = op::quantized_by_producer("activated_mxfp8", op::silu_and_mul("silu_and_mul", gate_up, self.intermediate.clone()), DType::Mxfp8E4m3);
+        let activated = op::approximate_dtype("activated_mxfp8", op::silu_and_mul("silu_and_mul", gate_up, self.intermediate.clone()), DType::Mxfp8E4m3, QUANTIZATION_NOT_PRICED);
         let down = || op::gemm("down", activated, self.down.transposed(), GemmOutput::New);
         if deployment.tensor_parallel_size == 1 {
             return dsl::view_with_rows(down(), SHARD_ROWS, "mlp_output");
@@ -123,9 +123,12 @@ impl MegaMoeBlock {
     pub fn forward(&self, streams: &[GroupStream]) -> Vec<Tensor> {
         let output = dsl::on_batch(EXPERT_RANKS, || {
             dsl::when(&has_rows(RowCountSource::PaddedTokens), || {
-                // 各 rank 做同样的事，第 0 组的张量代表行最多的那个 rank。
+                let stream = streams[0];
+                for value in [stream.sublayer_output, stream.residual] {
+                    dsl::one_rank_for_all("moe_rank", value, Approximation::PriceOnly("every EP rank runs this on its own rows; the one with the most rows is priced"));
+                }
                 let busiest = |tensor: Tensor, local: &str| dsl::view_with_rows(tensor, RowCountSource::PaddedTokens, local);
-                self.moe(busiest(streams[0].sublayer_output, "moe_attention_output"), busiest(streams[0].residual, "moe_residual"))
+                self.moe(busiest(stream.sublayer_output, "moe_attention_output"), busiest(stream.residual, "moe_residual"))
             })
         });
         streams.iter().map(|_| dsl::view_with_rows(output, SHARD_ROWS, "moe_output")).collect()
@@ -150,9 +153,9 @@ impl MegaMoeBlock {
                 let routed = self.routed("mega_moe", normed.nvfp4.expect("要了 NVFP4"), selected, None);
                 let gate_up = op::gemm("shared_gate_up", normed.mxfp8, self.shared_gate_up.transposed(), GemmOutput::New);
                 let activated = op::silu_and_mul("shared_silu_and_mul", gate_up, self.shared_intermediate.clone());
-                let activated = op::quantized_by_producer("shared_activated_mxfp8", activated, DType::Mxfp8E4m3);
-                // 两份输出的相加没有单独计价（原 arch 同）。
-                op::gemm("shared_down", activated, self.shared_down.transposed(), GemmOutput::New);
+                let activated = op::approximate_dtype("shared_activated_mxfp8", activated, DType::Mxfp8E4m3, QUANTIZATION_NOT_PRICED);
+                let shared = op::gemm("shared_down", activated, self.shared_down.transposed(), GemmOutput::New);
+                dsl::omitted_launch("add_shared", &[routed, shared], "the engine adds the shared experts' output to the routed output; the addition is not recorded");
                 vec![routed]
             }),
             Candidate::new(|| {

@@ -77,7 +77,7 @@ impl KdaAttentionBlock {
             op::short_conv_packed_prefill("kda.conv_prefill", dsl::part(projected, "qkv"), &self.conv, convolved, self.conv_kernel_size.clone());
             op::elementwise_with_bytes("kda.state_io", &[self.ssm_state], PREFILL_REQUESTS, STATE_UNIT_BYTES.into(), STATE_UNIT_BYTES.into(), (STATE_UNIT_BYTES / 4).into(), DType::Fp32);
             op::kda_packed_prefill("kda.chunk_prefill", convolved, beta, decay_gate, &self.decay, self.ssm_state, attended, self.heads.clone(), self.head_dim.clone());
-            let prefill_rows = dsl::view_with_rows(attended, PREFILL_TOKENS, "kda.prefill_rows");
+            let prefill_rows = dsl::view_rows_after(attended, RowCountSource::DecodeRows, PREFILL_TOKENS, "kda.prefill_rows");
             op::elementwise("kda.prefill_glue", &[prefill_rows], vec![value.clone()], DType::Bf16);
         });
         let normed = op::sigmoid_gated_rms_norm("kda.gated_norm", attended, dsl::part(projected, "output_gate"), self.output_norm, Some(FUSED_RMS_NORM_GATED_EPS));

@@ -11,8 +11,12 @@
 //! different launch shapes, which decides how a caller prices a ragged batch:
 //!
 //! - `vllm_triton` (vLLM `causal_conv1d_fn`) runs the whole varlen batch in one
-//!   launch, program grid `Σ ceil(L_i / 8)`. Its cost tracks total tokens, so a
-//!   caller that issues it once over T tokens prices `(1, T)`.
+//!   launch, program grid `Σ ceil(L_i / 8)`. Between sequences of 8 tokens and
+//!   up its cost tracks total tokens, so a caller that issues it once over T
+//!   tokens prices `(1, T)`. That is low when many one-token decode sequences
+//!   share the launch: each is a program of its own that also moves the
+//!   3-token state (512 decodes + a 4096-token prefill at 24,576 channels on
+//!   B200: 165 us priced, 226-235 us in the layer).
 //! - `dao_channellast` (Dao-AILab causal-conv1d) has no varlen form that keeps
 //!   final states, so it launches once per sequence and its `(B, L)` row is B
 //!   launches. A ragged batch is the sum of `(1, L_i)` rows.

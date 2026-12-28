@@ -9,6 +9,7 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, NewOutput, Tensor};
 use crate::unison::op::math::{FusedMoeMath, OpMath, RouterMath, RoutingRule};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
+use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 
 /// 路由：模型给的 top-k 规则和部署给的专家负载分布。
 ///
@@ -136,6 +137,46 @@ impl OpDescription for FusedMoeOpDescription {
     }
 }
 
+/// The tensors one launch of FlashInfer's FP8 fused MoE allocates (`trtllm_fused_moe_kernel_launcher.cu`,
+/// `Fp8BlockScaleLauncher`; `fused_moe/runner.h` for the padded row counts), each from a 256-byte boundary on. Its rows are
+/// padded to whole tiles per expert, so without the tile the size is unknown.
+///
+/// A buffer given as `workspace_buffer=` that is too small is not an error: the engine silently allocates its own. Measured with
+/// 1 MiB less than this at 512 rows (Slurm job 33484, FlashInfer 0.7.3): it allocated again, with the same output.
+pub(super) fn trtllm_moe_workspace(config: &Nvfp4FusedMoeKernelConfig, query: &WorkspaceQuery, tokens: u32) -> Option<Vec<Workspace>> {
+    if query.backend != "flashinfer_trtllm_fp8_block_sm100" {
+        return None;
+    }
+    let tile = u64::from(query.params.moe_tile_tokens?);
+    let [hidden, intermediate, experts] = [&config.hidden_size, &config.intermediate_size, &config.num_experts].map(|dim| u64::from(dim.get()));
+    let expanded = u64::from(tokens) * u64::from(config.top_k);
+    let filled_experts = experts.min(expanded);
+    let tiles = filled_experts + (expanded - filled_experts) / tile;
+    let padded = tiles * tile;
+    // Each GEMM's output holds at least 128 KiB.
+    let rows_of = |width: u64, bits: u64| padded.max((128 * 1024 * 8_u64).div_ceil(width * bits));
+    let (gate_up_rows, down_rows) = (rows_of(intermediate, 8), rows_of(hidden, 16));
+    let tensors = [
+        experts * 4,                               // num_tokens_per_expert
+        4,                                         // total_num_padded_tokens
+        expanded * 4,                              // expanded_idx_to_permuted_idx
+        (padded + 1) * 4,                          // permuted_idx_to_token_idx
+        expanded * 4,                              // expert_indexes
+        (2 * experts).max(512) * 4,                // expert_count_histogram
+        tiles * 4,                                 // cta_idx_xy_to_batch_idx
+        tiles * 4,                                 // cta_idx_xy_to_mn_limit
+        4,                                         // num_non_exiting_ctas
+        expanded * 2,                              // expert_weights
+        gate_up_rows * 2 * intermediate,           // gemm1_output
+        2 * intermediate / 128 * padded * 4,       // gemm1_output_scale
+        gate_up_rows * intermediate,               // activation_output
+        intermediate / 128 * gate_up_rows * 4,     // activation_output_scale
+        down_rows * hidden * 2,                    // gemm2_output
+    ];
+    let bytes = tensors.into_iter().fold(0_u64, |used, tensor| used.next_multiple_of(256) + tensor);
+    Some(vec![Workspace::during_launch("trtllm_moe", bytes)])
+}
+
 struct BuiltFusedMoeOp {
     name: String,
     kernel: Nvfp4FusedMoeKernel,
@@ -148,6 +189,10 @@ impl BuiltOp for BuiltFusedMoeOp {
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         eval_atomic_op(&self.kernel, Nvfp4FusedMoeKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    }
+    /// See [`trtllm_moe_workspace`].
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        trtllm_moe_workspace(&self.kernel.config, query, query.batch.resolve_row_count(self.row_count_source))
     }
 }
 

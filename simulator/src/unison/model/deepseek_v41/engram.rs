@@ -26,12 +26,17 @@ pub fn lookup(layer: u32, geometry: &Geometry, hash_ids: Tensor, table_rows: u64
     op::engram_lookup(&format!("engram.lookup.layer{layer}"), hash_ids, &table)
 }
 
-/// 没有建模查表的部署（DeepInfer 从 host 走 RDMA 取）里，查到的条目当作已经在显存里。
-pub fn fetched_elsewhere(layer: u32, geometry: &Geometry) -> Tensor {
+/// 没有给查表计价的部署：条目由没录的发射写。consumed：后面读不读这些条目。
+pub fn fetch_not_priced(layer: u32, geometry: &Geometry, hash_ids: Tensor, consumed: bool) -> Tensor {
     let model = &geometry.model;
     let heads = model.engram_hash_heads / geometry.tensor_parallel.rank_count;
-    dsl::uninitialized_activation(&format!("engram.entries.layer{layer}"),
-        vec![Extent::BatchRows(ROWS), Extent::Fixed(heads.into()), Extent::Fixed(model.engram_head_dim.into())], DType::Bf16, false)
+    let what = if consumed {
+        "looks the entries up in the host's table and copies them to the GPU; this deployment does not price the lookup"
+    } else {
+        "this deployment runs without Engram: nothing looks the entries up, and the projection that would read them is not recorded either"
+    };
+    dsl::omitted_writer(&format!("engram.fetch.layer{layer}"), &[hash_ids],
+        vec![Extent::BatchRows(ROWS), Extent::Fixed(heads.into()), Extent::Fixed(model.engram_head_dim.into())], DType::Bf16, what)
 }
 
 /// 一个 Engram 层里 attention 前面的一块。
@@ -57,7 +62,7 @@ impl EngramBlock {
         stream.streams = geometry.standalone_post("engram.mhc_post", ROWS, stream);
         let width = self.key_value.last_dim();
         let ranks = geometry.tensor_parallel.rank_count;
-        let local = op::viewed_as("engram.local_entries", entries, geometry.row(width.clone() / ranks), entries.dtype());
+        let local = op::reshape("engram.local_entries", entries, geometry.row(width.clone() / ranks));
         let entries = if ranks == 1 {
             local
         } else {
@@ -67,7 +72,7 @@ impl EngramBlock {
             op::row_stream("engram.gather_copy", ROWS, &[gathered], &[("entries", vec![width], gathered.dtype())])[0]
         };
         if self.consumed {
-            let quantized = op::quantized_by_producer("engram.entries.mxfp8", entries, DType::Mxfp8E4m3);
+            let quantized = geometry.gemm_input("engram.entries.mxfp8", entries);
             let key_value = op::gemm("engram.wkv", quantized, self.key_value.transposed(), GemmOutput::New);
             if geometry.vllm().is_some() {
                 stream.streams = op::row_stream("engram.post_wkv", ROWS, &[key_value, stream.streams], &[("streams", geometry.stream_row(), stream.streams.dtype())])[0];

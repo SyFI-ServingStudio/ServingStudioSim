@@ -517,6 +517,16 @@ mod tests {
         build("llama_train".to_string(), &ModelCfg::llama3_8b(), &parallel, SEQUENCE_LENGTH, policy, LayerFolding::AllIdentical, bridge).unwrap()
     }
 
+    #[test]
+    fn the_kernels_of_a_step_are_listed() {
+        let (_, runs) = crate::unison::listing::collect(None, Default::default(), || {
+            let model = build_with(RecomputePolicy::FullLayer, &PerfApiBridge::structure_only());
+            let batch = model.micro_batch(1);
+            [&model.forward, &model.backward, &model.optimizer].map(|program| program.eval(&batch, &mut Vec::new(), &mut Vec::new()))
+        });
+        crate::unison::listing::assert_lists(&runs, &["forward", "backward", "optimizer"]);
+    }
+
     /// 每个 slot 在一次执行里算几次：外层所有 Scale 的乘积。
     fn slot_multipliers(tree: &CostTree) -> Vec<u32> {
         fn walk(node: &CostNode, factor: u32, multipliers: &mut Vec<u32>) {
@@ -654,9 +664,9 @@ mod tests {
             let model = build_with(policy, &bridge);
             let recording = model.recording();
             let stash = model.stash();
-            stash_bytes.push(report::storage_bytes(recording, &stash.tensor_ids(), &batch));
+            stash_bytes.push(report::storage_bytes(recording, &stash.tensor_ids(), &batch).unwrap());
             forward_peaks.push(report::program_memory(recording, recording.program_index("forward"), &batch).peak);
-            layer_stash_bytes.push(report::storage_bytes(recording, &stash.layer_value_ids(5), &batch));
+            layer_stash_bytes.push(report::storage_bytes(recording, &stash.layer_value_ids(5), &batch).unwrap());
             let backward = report::program_memory(recording, recording.program_index("backward"), &batch);
             println!("{policy:?}：每层 stash {:.2} MiB，整个 stash {:.0} MiB，forward 峰值 {:.0} MiB，backward 峰值 {:.0} MiB（在 {}；{}）",
                 report::mib(*layer_stash_bytes.last().unwrap()), report::mib(*stash_bytes.last().unwrap()),

@@ -4,6 +4,7 @@
 //! 残差流是 [rows, hc_mult, hidden]。pre 从流里混出子层输入并做 RMSNorm；fused 先把上一个子层的输出写回流（post），
 //! 再为下一个子层混出输入（pre）。
 
+use crate::common::gpu::sm_count;
 use crate::op::mhc::terminal_post::SPLIT_POST_MIN_TOKENS;
 use crate::op::mhc::{MhcTerminalPostConfig, MhcTerminalPostInput, MhcTerminalPostOp};
 use crate::timing::bridge::DType;
@@ -13,10 +14,11 @@ use crate::timing::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTre
 use crate::timing::Dim;
 use crate::unison::batch::{BatchPredicate, IterationBatch, RowCountSource};
 use crate::unison::config_constants::ConfigConstants;
-use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
+use crate::unison::dsl::{self, Approximation, Extent, NewOutput, Tensor};
 use crate::unison::op::math::{MhcMath, OpMath, MHC_POST_MULTIPLIER};
 use crate::unison::op::single_launch::{LaunchRule, Rows, SingleLaunch};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
+use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 
 /// post 把子层输出加回残差流时，新的流写在哪。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +229,7 @@ pub fn mhc_terminal_sum_post(name: &str, partials: &[Tensor], shared: Tensor, re
 fn record_terminal_post(name: &str, op_description: MhcTerminalPostOpDescription, reads: Vec<Tensor>, residual_stream: Tensor, stream_update: StreamUpdate) -> Tensor {
     let (new_stream, in_place) = stream_update.outputs(name, residual_stream);
     let outputs = dsl::record_op_with_math(name, Box::new(op_description), OpMath::MhcPost, reads, new_stream, in_place);
+    dsl::approximate_last_call(Approximation::PriceOnly("the engine launches one post kernel; its price is the fused post+pre kernel minus the pre kernel"));
     outputs.first().copied().unwrap_or(residual_stream)
 }
 
@@ -285,6 +288,17 @@ impl OpDescription for MhcPreRmsNormOpDescription {
     }
 }
 
+/// vLLM `model_executor/kernels/mhc/tilelang.py`, `_hc_prenorm_gemm_outputs`: per split of the inner dimension, the mixing
+/// logits [rows, hc·(hc+2)] and the sum of squares [rows], fp32. The splits spread the kernel over the GPU's SMs
+/// (`compute_num_split(64, hc·hidden, ceil(rows / 64))`).
+pub(super) fn split_k_workspace(config: &MhcRmsNormKernelConfig, rows: u32) -> Option<Vec<Workspace>> {
+    let inner = u64::from(config.hc_mult) * u64::from(config.hidden_size.get());
+    let most_splits = (inner.div_ceil(64) / 4).max(1);
+    let splits = (u64::from(sm_count(&config.gpu_name)?) / u64::from(rows.div_ceil(64).max(1))).clamp(1, most_splits);
+    let outputs = u64::from(config.hc_mult * (config.hc_mult + 2));
+    Some(vec![Workspace::during_launch("split_k", splits * u64::from(rows) * (outputs + 1) * 4)])
+}
+
 struct BuiltMhcPreRmsNormOp {
     name: String,
     kernel: MhcPreRmsNormKernel,
@@ -297,6 +311,11 @@ impl BuiltOp for BuiltMhcPreRmsNormOp {
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         eval_atomic_op(&self.kernel, MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    }
+    /// See [`split_k_workspace`].
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        let rows = query.batch.resolve_row_count(self.row_count_source);
+        (query.backend == "vllm_tilelang").then(|| split_k_workspace(&self.kernel.config, rows)).flatten()
     }
 }
 
@@ -335,6 +354,11 @@ impl BuiltOp for BuiltMhcFusedPostPreRmsNormOp {
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         eval_atomic_op(&self.kernel, MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    }
+    /// See [`split_k_workspace`]. Up to 32 rows vLLM runs another kernel, which is not read yet.
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        let rows = query.batch.resolve_row_count(self.row_count_source);
+        (query.backend == "vllm_tilelang" && rows > 32).then(|| split_k_workspace(&self.kernel.config, rows)).flatten()
     }
 }
 
@@ -441,10 +465,10 @@ impl BuiltOp for BuiltMhcTerminalPostOp {
 // ───────────────────────── 单独的 post / pre 和写量化输出的 fused ─────────────────────────
 
 /// 单独一次发射的 post：把 sublayer_output 写回流 → L1 `mhc_post`（和 [`mhc_terminal_post`] 的差值计价不同，这个 kind 是直接测的）。
-/// 残差流的行数就是发射的行数。
-pub fn mhc_post(name: &str, sublayer_output: Tensor, residual_stream: Tensor) {
+/// 残差流的行数就是发射的行数。mixes 是上一次 pre 算出的系数，读其中的 post 和 res。
+pub fn mhc_post(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mixes: Tensor) {
     let (config, row_count_source) = config(residual_stream);
-    dsl::record_op(name, Box::new(MhcPostOpDescription { config, row_count_source }), vec![sublayer_output, residual_stream], vec![], vec![residual_stream]);
+    dsl::record_op(name, Box::new(MhcPostOpDescription { config, row_count_source }), vec![sublayer_output, residual_stream, mixes], vec![], vec![residual_stream]);
 }
 
 struct MhcPostOpDescription {
@@ -479,11 +503,12 @@ impl BuiltOp for BuiltMhcPostOp {
     }
 }
 
-/// 单独一次发射的 pre，不含 norm：从流混出子层输入 [rows, hidden] → L1 `mhc_shifted_pre`。
-pub fn mhc_shifted_pre(name: &str, residual_stream: Tensor) -> Tensor {
+/// 单独一次发射的 pre，不含 norm：从流混出子层输入 [rows, hidden] → L1 `mhc_shifted_pre`。用 mixes 里上一次的 pre 系数混，再把这一次的
+/// 系数原地写进去。
+pub fn mhc_shifted_pre(name: &str, residual_stream: Tensor, mixes: Tensor) -> Tensor {
     let (config, row_count_source) = config(residual_stream);
     let output = sublayer_input(name, residual_stream);
-    dsl::record_op(name, Box::new(MhcShiftedPreOpDescription { config, row_count_source }), vec![residual_stream], vec![output], vec![])[0]
+    dsl::record_op(name, Box::new(MhcShiftedPreOpDescription { config, row_count_source }), vec![residual_stream, mixes], vec![output], vec![mixes])[0]
 }
 
 struct MhcShiftedPreOpDescription {
@@ -519,7 +544,8 @@ impl BuiltOp for BuiltMhcShiftedPreOp {
 }
 
 /// post + pre + norm，并把下一个子层的输入另写一份 MXFP8（scale 按 scale_layout 排）→ L1 `mega_mhc`。返回 (bf16, MXFP8)。
-pub fn mega_mhc(name: &str, sublayer_output: Tensor, residual_stream: Tensor, scale_layout: &str) -> (Tensor, Tensor) {
+/// 读 mixes 里上一次的系数，原地换成这一次的。
+pub fn mega_mhc(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mixes: Tensor, scale_layout: &str) -> (Tensor, Tensor) {
     let (mhc, row_count_source) = config(residual_stream);
     let description = MegaMhcOpDescription {
         config: MegaMhcKernelConfig {
@@ -534,7 +560,7 @@ pub fn mega_mhc(name: &str, sublayer_output: Tensor, residual_stream: Tensor, sc
     };
     let bf16 = sublayer_input(name, residual_stream);
     let quantized = NewOutput { name: format!("{name}.mxfp8"), shape: bf16.shape.clone(), dtype: DType::Mxfp8E4m3 };
-    let written = dsl::record_op(name, Box::new(description), vec![sublayer_output, residual_stream], vec![bf16, quantized], vec![residual_stream]);
+    let written = dsl::record_op(name, Box::new(description), vec![sublayer_output, residual_stream, mixes], vec![bf16, quantized], vec![residual_stream, mixes]);
     (written[0], written[1])
 }
 

@@ -109,6 +109,7 @@ async fn handoff(
     let attribution = catalog
         .attribute_ladder(
             "main",
+            0,
             &locations,
             &mut ladder,
             &label,

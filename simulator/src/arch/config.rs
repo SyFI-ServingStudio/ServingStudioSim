@@ -1543,6 +1543,14 @@ pub enum IterArchSel {
         #[serde(default = "default_glm53_flash_mla_layout_copies")]
         #[param(default = true, cache_key)]
         mla_layout_copies: bool,
+        /// Where the KDA prefill runs FlashKDA: whether vLLM first copies each of
+        /// q, k and v to a contiguous tensor. GLM-5.3-Flash did so from its first
+        /// FlashKDA version (b443c1cc4e) until 602811546b (2026-10-31), which
+        /// hands over the row-strided views; the captured 3f667d7 has only the
+        /// Triton path. No other backend reads this.
+        #[serde(default)]
+        #[param(default = false, cache_key)]
+        kda_qkv_copies: bool,
         /// vLLM `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`: the prefill indexer splits
         /// its queries so each MQA-logits call's fp32 `[rows, pools]` matrix
         /// fits this many MiB, and runs logits and top-k once per piece.
@@ -1600,6 +1608,10 @@ pub enum IterArchSel {
         #[serde(default = "default_glm53_flash_mla_layout_copies")]
         #[param(default = true, cache_key)]
         mla_layout_copies: bool,
+        /// FlashKDA's q/k/v copies, as for the TP graph.
+        #[serde(default)]
+        #[param(default = false, cache_key)]
+        kda_qkv_copies: bool,
         /// vLLM `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`: the prefill indexer splits
         /// its queries so each MQA-logits call's fp32 `[rows, pools]` matrix
         /// fits this many MiB, and runs logits and top-k once per piece.
@@ -1654,6 +1666,10 @@ pub enum IterArchSel {
         #[serde(default = "default_glm53_flash_mla_layout_copies")]
         #[param(default = true, cache_key)]
         mla_layout_copies: bool,
+        /// FlashKDA's q/k/v copies, as for the TP graph.
+        #[serde(default)]
+        #[param(default = false, cache_key)]
+        kda_qkv_copies: bool,
         /// vLLM `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`: the prefill indexer splits
         /// its queries so each MQA-logits call's fp32 `[rows, pools]` matrix
         /// fits this many MiB, and runs logits and top-k once per piece.
@@ -1711,6 +1727,10 @@ pub enum IterArchSel {
         #[serde(default = "default_glm53_flash_mla_layout_copies")]
         #[param(default = true, cache_key)]
         mla_layout_copies: bool,
+        /// FlashKDA's q/k/v copies, as for the TP graph.
+        #[serde(default)]
+        #[param(default = false, cache_key)]
+        kda_qkv_copies: bool,
         /// vLLM `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`: the prefill indexer splits
         /// its queries so each MQA-logits call's fp32 `[rows, pools]` matrix
         /// fits this many MiB, and runs logits and top-k once per piece.
@@ -1763,6 +1783,10 @@ pub enum IterArchSel {
         #[serde(default = "default_glm53_flash_mla_layout_copies")]
         #[param(default = true, cache_key)]
         mla_layout_copies: bool,
+        /// FlashKDA's q/k/v copies, as for the TP graph.
+        #[serde(default)]
+        #[param(default = false, cache_key)]
+        kda_qkv_copies: bool,
         /// vLLM `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`: the prefill indexer splits
         /// its queries so each MQA-logits call's fp32 `[rows, pools]` matrix
         /// fits this many MiB, and runs logits and top-k once per piece.
@@ -1814,6 +1838,10 @@ pub enum IterArchSel {
         #[serde(default = "default_glm53_flash_mla_layout_copies")]
         #[param(default = true, cache_key)]
         mla_layout_copies: bool,
+        /// FlashKDA's q/k/v copies, as for the TP graph.
+        #[serde(default)]
+        #[param(default = false, cache_key)]
+        kda_qkv_copies: bool,
         /// vLLM `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`: the prefill indexer splits
         /// its queries so each MQA-logits call's fp32 `[rows, pools]` matrix
         /// fits this many MiB, and runs logits and top-k once per piece.
@@ -1877,6 +1905,10 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(default = false, cache_key)]
         mla_layout_copies: bool,
+        /// FlashKDA's q/k/v copies, as for the TP graph.
+        #[serde(default)]
+        #[param(default = false, cache_key)]
+        kda_qkv_copies: bool,
         #[serde(default = "default_glm53_flash_indexer_max_logits_mb")]
         #[param(default = 512, cache_key)]
         indexer_max_logits_mb: u32,
@@ -2852,6 +2884,12 @@ pub enum IterArchSel {
         #[serde(default = "default_kimi_k31_draft_tokens")]
         #[param(default = 7, cache_key)]
         draft_tokens: u32,
+        /// vLLM `attention_config.sparse_mla_shard_q_min_tokens`: the fewest
+        /// prefill tokens in a step whose sparse MLA queries are sharded by
+        /// token.
+        #[serde(default = "default_sparse_mla_shard_q_min_tokens")]
+        #[param(default = 1024)]
+        sparse_mla_shard_q_min_tokens: u32,
         #[serde(default)]
         #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
         routing: RoutingKind,
@@ -3863,6 +3901,10 @@ fn default_kimi_k31_max_model_len() -> u32 {
 
 const fn default_kimi_k31_draft_tokens() -> u32 {
     7
+}
+
+const fn default_sparse_mla_shard_q_min_tokens() -> u32 {
+    crate::unison::model::query_shard::DEFAULT_MIN_PREFILL_TOKENS
 }
 
 fn default_ergo_tp_size() -> u16 {

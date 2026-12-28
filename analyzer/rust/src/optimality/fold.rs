@@ -874,6 +874,7 @@ mod routing_imbalance_tests {
             ],
             node_labels: vec![None; 5],
             contention_rule: cost_tree::ContentionRule::CURRENT,
+            slot_origins: Vec::new(),
         };
         let doc = ManifestDoc {
             sections: vec![ManifestSection {

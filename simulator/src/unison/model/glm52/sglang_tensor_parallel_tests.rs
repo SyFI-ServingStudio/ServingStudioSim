@@ -8,7 +8,7 @@ use crate::unison::compile::LayerFolding;
 use crate::unison::model::arch_comparison::{contexts, group, comparison_bridge, ComparedDeployment};
 
 use super::sglang_tensor_parallel;
-use super::tests::{batches, model_cfg, Routing, BODY_LAYERS, GPU};
+use super::tests::{batches, indexer_split_prefills, model_cfg, Routing, BODY_LAYERS, GPU};
 
 const POPULARITY: &str = "glm52_nvfp4/sglang/diverse_100/capture/20260829/popularity.json";
 const MTP_MODES: [Glm52MtpMode; 3] = [Glm52MtpMode::Off, Glm52MtpMode::FullIndex, Glm52MtpMode::IndexShare];
@@ -29,6 +29,14 @@ fn sglang_structure_matches_original() {
     for (tp_size, max_model_len) in [(2, 65_536), (4, 8_192), (4, 1_048_576), (8, 131_072)] {
         MTP_MODES.iter().for_each(|&mode| compared(tp_size, max_model_len, mode, Routing::Uniform, &PerfApiBridge::structure_only()).assert_same_structure());
     }
+}
+
+/// SGLang launches once per request: vLLM's logits budget does not apply.
+#[test]
+fn sglang_indexer_launches_match_original() {
+    let deployment = compared(4, 1_048_576, Glm52MtpMode::Off, Routing::Uniform, &PerfApiBridge::structure_only());
+    let batches: Vec<_> = indexer_split_prefills(1_048_576).into_iter().map(|(name, prefills)| (name, vec![group(&prefills, &[2_000])])).collect();
+    deployment.assert_same_launches(&batches);
 }
 
 #[test]

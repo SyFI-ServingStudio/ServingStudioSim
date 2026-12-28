@@ -95,8 +95,8 @@ impl Proposer {
         names.iter().map(|name| dsl::part(context_kv, name)).collect()
     }
 
-    fn quantized(name: &str, value: Tensor) -> Tensor {
-        op::quantized_by_producer(&format!("{name}.mxfp8"), value, DType::Mxfp8E4m3)
+    fn quantized(&self, name: &str, value: Tensor) -> Tensor {
+        self.spec.geometry.gemm_input(&format!("{name}.mxfp8"), value)
     }
 
     /// vLLM 的拒绝采样：验证的每行按 8192 宽的块求最大值和指数和，每个请求再按 1024 宽的块重采一行。
@@ -106,9 +106,11 @@ impl Proposer {
         let vocab = self.spec.geometry.model.vocab_size;
         dsl::when(&has_rows(REJECTION_ROWS), || {
             // 每块一个 fp32 最大值和一个 fp32 指数和。
-            op::row_stream("sample.rejection_logits_stats", REJECTION_ROWS, &[logits], &[("stats", vec![Dim::lit(2 * vocab.div_ceil(STATS_BLOCK))], DType::Fp32)]);
+            let verified = dsl::view_with_rows(logits, REJECTION_ROWS, "sample.verified_logits");
+            op::row_stream("sample.rejection_logits_stats", REJECTION_ROWS, &[verified], &[("stats", vec![Dim::lit(2 * vocab.div_ceil(STATS_BLOCK))], DType::Fp32)]);
             // 每块一个 int64 下标和一个 fp32 最大值。
-            op::row_stream("sample.resample", RESAMPLED_REQUESTS, &[logits], &[("block_max", vec![Dim::lit(3 * vocab.div_ceil(RESAMPLE_BLOCK))], DType::Fp32)]);
+            let resampled = dsl::view_with_rows(logits, RESAMPLED_REQUESTS, "sample.resampled_logits");
+            op::row_stream("sample.resample", RESAMPLED_REQUESTS, &[resampled], &[("block_max", vec![Dim::lit(3 * vocab.div_ceil(RESAMPLE_BLOCK))], DType::Fp32)]);
         });
     }
 
@@ -119,9 +121,9 @@ impl Proposer {
         let joined = [("output", vec![hidden.clone() * sources.len() as u32], DType::Bf16)];
         let collapsed = op::row_stream("context_kv.aux_hc_mean", CONTEXT_ROWS, sources, &joined)[0];
         let concatenated = op::row_stream("context_kv.aux_concat", CONTEXT_ROWS, &[collapsed], &joined)[0];
-        let projected = op::gemm("context_kv.main_proj", Self::quantized("context_kv.concatenated", concatenated), self.weights.projection.transposed(), GemmOutput::New);
+        let projected = op::gemm("context_kv.main_proj", self.quantized("context_kv.concatenated", concatenated), self.weights.projection.transposed(), GemmOutput::New);
         let normed = op::row_stream("context_kv.main_norm", CONTEXT_ROWS, &[projected, self.weights.projection_norm], &[("output", vec![hidden], DType::Bf16)])[0];
-        let kv = op::gemm("context_kv.wkv_proj", Self::quantized("context_kv.normed", normed), self.weights.context_kv.transposed(), GemmOutput::New);
+        let kv = op::gemm("context_kv.wkv_proj", self.quantized("context_kv.normed", normed), self.weights.context_kv.transposed(), GemmOutput::New);
         for layer_kv in self.split_by_layer(kv) {
             let normed = op::row_stream("context_kv.layer.kv_norm", CONTEXT_ROWS, &[layer_kv, self.weights.kv_norm], &[("output", vec![layer_kv.last_dim()], DType::Bf16)])[0];
             op::q_pad_kv_rope_mxfp8_insert("context_kv.layer.kv_insert", None, normed, layout.padded_heads, layout.padded_heads, layout.swa_page_rows);
@@ -129,10 +131,11 @@ impl Proposer {
     }
 
     /// DeepInfer：target 的每行（含补齐）写一份 draft KV。流已经在 target 里合并、存成 [rows, 层数·hidden]。
-    fn write_main_cache(&self, layout: &DeepInferLayout) {
+    fn write_main_cache(&self, sources: &[Tensor], layout: &DeepInferLayout) {
         let geometry = &self.spec.geometry;
         let shape = vec![Extent::BatchRows(TARGET_ROWS), Extent::Fixed(geometry.hidden.clone() * self.spec.dspark.target_layer_ids.len() as u32)];
-        let stored = dsl::uninitialized_activation("dflash.main_cache.stored_hidden", shape, DType::Mxfp8E4m3, false);
+        let stored = dsl::omitted_writer("dflash.main_cache.stored_hidden", sources, shape, DType::Mxfp8E4m3,
+            "each of these target layers averages its residual paths and stores the row; priced as dflash.main_cache.dflash_input_store, recorded after this");
         let max_rows = geometry.max_rank_rows;
         dsl::when(&has_rows(TARGET_ROWS), || {
             let projected = op::gemm("dflash.main_cache.projection", stored, self.weights.projection.transposed(), GemmOutput::New);
@@ -160,8 +163,10 @@ impl Proposer {
     /// DeepInfer 的 Markov 头：每个位置把 w2 的修正加到 base logits 上，再取候选、采样。
     fn markov_loop(&self, sampler: &DeepInferSampler) {
         let row = |width: Dim| vec![Extent::BatchRows(RowCountSource::Requests), Extent::Fixed(width)];
-        let base_logits = dsl::uninitialized_activation("dflash.markov.base_logits", row(Dim::lit(self.spec.geometry.model.vocab_size)), DType::Fp32, false);
-        let previous = dsl::uninitialized_activation("dflash.markov.w1_row", row(self.weights.markov_w2.last_dim()), DType::Bf16, false);
+        let base_logits = dsl::omitted_writer("dflash.markov.base_logits", &[], row(Dim::lit(self.spec.geometry.model.vocab_size)), DType::Fp32,
+            "the position's rows of draft.head.lm_head's output; the loop runs after the draft's forward and is recorded before it");
+        let previous = dsl::omitted_writer("dflash.markov.w1_row", &[self.weights.markov_w1], row(self.weights.markov_w2.last_dim()), DType::Bf16,
+            "looks the previous token up in markov_w1; priced as dflash.markov.markov_w1_gather, recorded after this");
         op::repeat("dflash.markov.positions", self.spec.draft_tokens, || {
             op::gemm_fp32_accumulate("dflash.markov.w2", previous, self.weights.markov_w2, base_logits);
             let kept = op::select_logits_topk("dflash.markov.topk", base_logits, sampler.kept_logits, false);
@@ -186,17 +191,18 @@ impl DeepseekV41 {
                 }
                 (EngineLayout::DeepInfer(layout), Some(sampler)) => {
                     proposer.verify(logits[rank], sampler);
-                    proposer.write_main_cache(layout);
+                    proposer.write_main_cache(&sources[rank], layout);
                     // Markov 循环在 draft 的 forward 之后；它是各 rank 自己的发射，原 arch 把它和采样、准备放在同一次等齐之前，这里相同。
                     proposer.markov_loop(sampler);
                     plumbing::deepinfer(geometry, layout.kv_page_tokens, sampler, spec.dspark.num_draft_layers, spec.draft_tokens, spec.dspark.markov_rank);
                 }
                 (EngineLayout::DeepInfer(_), None) => panic!("DeepInfer 的 draft 要给采样器"),
             }
-            let token_ids = dsl::uninitialized_activation("draft.token_ids", geometry.row(1), DType::Fp32, false);
+            let token_ids = dsl::omitted_writer("draft.prepare_token_ids", &[], geometry.row(1), DType::Fp32,
+                "writes each request's block of draft inputs: the token just sampled, then noise tokens");
             let embedded = dsl::when(&runs, || self.embed("draft", token_ids));
             // 第一层把它铺成 hc 路。
-            ResidualStream { streams: embedded, mixes: embedded, pending: embedded }
+            ResidualStream { streams: embedded, mixes: embedded, pending: embedded, selected_index: None }
         });
         for (index, (attention, ffn)) in proposer.layers.iter().enumerate() {
             // 接在 target 的层后面编号。

@@ -29,6 +29,7 @@
 
 use crate::op::Op;
 use crate::timing::bridge::DType;
+use crate::unison::model::query_shard::QueryShardRule;
 use crate::timing::kernels::{
     BatchedGemmKernel, BatchedGemmKernelConfig, BatchedGemmKernelInput, DsaIndexCacheAppendKernel,
     DsaIndexCacheAppendKernelConfig, DsaIndexCacheAppendKernelInput, DsaMqaLogitsPrefillKernel,
@@ -328,6 +329,8 @@ impl KimiKdaAttnLocal {
                     num_heads: cfg.num_heads.into(),
                     head_dim: cfg.head_dim.into(),
                     dtype: bf16,
+                    many_decodes: false,
+                    strided_qkv: false,
                 },
                 KdaChunkPrefillKernel::build,
                 bridge,
@@ -820,13 +823,16 @@ impl KimiMlaAttnLocal {
         let decodes = input.decode_kv_lens.len() as u32;
         let decode_rows = decodes * self.verify_width;
         let prefill_tokens = input.prefill_tokens();
-        // vLLM `build_shardq_split`: TP > 1, enough prefill tokens, a prefill
-        // longer than the top-k, and every rank owning a zigzag chunk.
         let shard_tp = self.shardq.as_ref().filter(|sq| {
-            prefill_tokens > 0
-                && prefill_tokens >= sq.min_tokens
-                && input.prefill_chunks.iter().any(|&(_, kv)| kv > self.index_topk)
-                && input.prefill_chunks.iter().map(|&(q, _)| q).max().unwrap_or(0) >= 2 * sq.tp
+            let rule = QueryShardRule {
+                tp_size: sq.tp,
+                index_topk: self.index_topk,
+                min_prefill_tokens: sq.min_tokens,
+                max_decode_rows: self.verify_width,
+            };
+            let prefix_and_append: Vec<(u32, u32)> =
+                input.prefill_chunks.iter().map(|&(q, kv)| (kv - q, q)).collect();
+            rule.applies(&prefix_and_append)
         }).map(|sq| sq.tp);
         // Under ShardQ a rank runs the prefill indexer and attention on its
         // zigzag 1/tp of each chunk's queries. The zigzag keeps the mean

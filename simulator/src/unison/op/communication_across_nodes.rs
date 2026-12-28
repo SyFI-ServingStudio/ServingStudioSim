@@ -36,7 +36,7 @@ pub const DEFAULT_CROSS_NODE_PROFILE_GPU: &str = "NVIDIA H200";
 fn fixed_bytes(name: &str, shape: &[Extent], dtype: DType) -> u64 {
     let elements: u64 = shape.iter().map(|extent| match extent {
         Extent::Fixed(dim) => u64::from(dim.get()),
-        Extent::BatchRows(source) => panic!("{name}: 跨节点训练通信的消息应是常数 shape，这一维是每迭代的 {source:?}"),
+        Extent::BatchRows(source) | Extent::BatchRowsOn(source, _) => panic!("{name}: 跨节点训练通信的消息应是常数 shape，这一维是每迭代的 {source:?}"),
     }).product();
     elements * u64::from(dtype.size_bytes())
 }

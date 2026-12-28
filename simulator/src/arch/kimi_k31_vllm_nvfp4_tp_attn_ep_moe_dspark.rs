@@ -333,6 +333,8 @@ pub struct KimiK31Parallel {
     /// share one token grid here).
     pub cudagraph_capture_sizes: Vec<u32>,
     pub draft_tokens: u32,
+    /// vLLM `attention_config.sparse_mla_shard_q_min_tokens`.
+    pub shard_q_min_tokens: u32,
     pub backends: KimiK31Backends,
 }
 
@@ -1082,8 +1084,7 @@ pub fn build(
         max_model_len: parallel.max_model_len,
         cache_block_size: 64,
         tp_size: tp,
-        // vLLM `attention_config.sparse_mla_shard_q_min_tokens` default.
-        shard_q_min_tokens: 1024,
+        shard_q_min_tokens: parallel.shard_q_min_tokens,
         backends: b.clone(),
     };
     let dense = KimiMlpLocalConfig {

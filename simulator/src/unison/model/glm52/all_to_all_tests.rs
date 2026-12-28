@@ -10,7 +10,7 @@ use crate::unison::compile::LayerFolding;
 use crate::unison::model::arch_comparison::{config_file, contexts, group, hub_file, comparison_bridge, ComparedDeployment};
 
 use super::all_to_all;
-use super::tests::BODY_LAYERS;
+use super::tests::{indexer_split_prefills, BODY_LAYERS};
 
 const POPULARITY: &str = "c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm52_fp8/vllm/ctx8k_out1k/capture/20260803/popularity.json";
 const MTP_MODES: [Glm52MtpMode; 3] = [Glm52MtpMode::Off, Glm52MtpMode::FullIndex, Glm52MtpMode::IndexShare];
@@ -36,6 +36,13 @@ fn all_to_all_structure_matches_original() {
         }
     }
     MTP_MODES.iter().for_each(|&mode| compared(8, true, mode, Some(POPULARITY), &PerfApiBridge::structure_only()).assert_same_structure());
+}
+
+#[test]
+fn all_to_all_indexer_launches_match_original() {
+    let deployment = compared(8, true, Glm52MtpMode::Off, None, &PerfApiBridge::structure_only());
+    let batches: Vec<_> = indexer_split_prefills(1_048_576).into_iter().map(|(name, prefills)| (name, vec![group(&prefills, &[2_000]); 8])).collect();
+    deployment.assert_same_launches(&batches);
 }
 
 /// 各 rank 不同、有空 rank、纯 prefill、混合、短 append、上下文到顶、整个迭代为空。

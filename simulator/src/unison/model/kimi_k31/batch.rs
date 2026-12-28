@@ -5,6 +5,7 @@ use crate::arch::contract::{SpeculativeArchGroupInput, SpeculativeArchInput};
 use crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark::{KimiDsparkCfg, KimiK31ModelCfg, KimiK31Parallel, SHARED_STREAM_TOKENS};
 use crate::timing::kernels::sparse_indexer_topk::COOPERATIVE_MAX_ROWS;
 use crate::unison::batch::{fits_capture, BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
+use crate::unison::model::query_shard::QueryShardRule;
 
 /// 每个 DP 组一份：token_count 是真实行，padded_token_count 是进 attention 的行（补齐、按 TP 取整之后）。
 pub const ATTENTION_GROUPS: &str = "attention_groups";
@@ -14,8 +15,8 @@ pub const TENSOR_PARALLEL_RANKS: &str = "tensor_parallel_ranks";
 pub const EXPERT_RANKS: &str = "expert_ranks";
 /// 每个 DP 组一份 draft 批次。
 pub const DRAFT: &str = "draft";
-/// DP 组批次里：这个 rank 分到的 prefill 块。没有 ShardQ 时就是组里的全部 prefill 块。
-pub const PREFILL_SHARE: &str = "prefill_share";
+/// DP 组批次里：这个 rank 分到的 prefill 块（没有 ShardQ 时就是组里的全部 prefill 块），和这一迭代走不走 ShardQ。
+pub use crate::unison::model::query_shard::{shard_q, PREFILL_SHARE};
 
 /// DP 组批次里的行数。
 pub const PREFILL_TOKENS: RowCountSource = RowCountSource::Named("prefill_tokens");
@@ -25,9 +26,12 @@ pub const LOGITS_ROWS: RowCountSource = RowCountSource::Named("logits_rows");
 /// draft 批次里的行数：这一步目标模型新算的行（要写进 draft 的 KV），以及它加上 draft 块的行。
 pub const CONTEXT_ROWS: RowCountSource = RowCountSource::Named("context_rows");
 pub const CONTEXT_AND_BLOCK_ROWS: RowCountSource = RowCountSource::Named("context_and_block_rows");
+/// Row counts the batches built here give (some only the named batch they are counted on).
+pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
+    PREFILL_TOKENS, PREFILL_REQUESTS, LOGITS_ROWS, CONTEXT_ROWS, CONTEXT_AND_BLOCK_ROWS,
+];
 
 const SHARED_EXPERTS_ON_AUX_STREAM: &str = "shared_experts_on_aux_stream";
-const SHARD_Q: &str = "shard_q";
 const COOPERATIVE_TOPK: &str = "cooperative_topk";
 const PERSISTENT_TOPK: &str = "persistent_topk";
 const GRAPH_TOPK: &str = "graph_topk";
@@ -35,11 +39,6 @@ const GRAPH_TOPK: &str = "graph_topk";
 /// 共享专家在 aux stream 上和 routed 一路并行（行数不超过 [`SHARED_STREAM_TOKENS`]）。
 pub fn shared_experts_on_aux_stream() -> BatchPredicate {
     BatchPredicate::flag(SHARED_EXPERTS_ON_AUX_STREAM)
-}
-
-/// prefill 的 query 按 token 重新分片（vLLM `sparse_mla_shard_q`）。
-pub fn shard_q() -> BatchPredicate {
-    BatchPredicate::flag(SHARD_Q)
 }
 
 pub fn cooperative_topk() -> BatchPredicate {
@@ -58,9 +57,6 @@ pub fn has_rows(row_count_source: RowCountSource) -> BatchPredicate {
     BatchPredicate::row_count_at_most(row_count_source, 0).negated()
 }
 
-/// vLLM `attention_config.sparse_mla_shard_q_min_tokens` 的默认值。
-const SHARD_Q_MIN_TOKENS: u32 = 1024;
-
 /// 构造批次要用的部署参数。
 pub struct BatchRules {
     pub tp_size: u32,
@@ -70,6 +66,8 @@ pub struct BatchRules {
     /// 升序、无重复。
     pub capture_sizes: Vec<u32>,
     pub index_topk: u32,
+    /// `attention_config.sparse_mla_shard_q_min_tokens`。
+    pub shard_q_min_tokens: u32,
     /// draft 每个请求的块长。
     pub draft_block: u32,
 }
@@ -86,6 +84,7 @@ impl BatchRules {
             max_model_len: parallel.max_model_len,
             capture_sizes,
             index_topk: model.index_topk,
+            shard_q_min_tokens: parallel.shard_q_min_tokens,
             draft_block: draft.block_size,
         }
     }
@@ -163,47 +162,17 @@ impl BatchRules {
         batch.replays_full_graph = replays_full_graph;
         let prefill_tokens = batch.prefill_token_count();
         let prefill_requests = batch.prefill_chunk_pairs.len() as u32;
-        let shard_q = self.uses_shard_q(&batch);
-        let prefill_share = self.prefill_share(&batch, shard_q);
         // vLLM `indexer_topk.py`：按发射的 verify 行数选 kernel；图里重放的 persistent top-k 是捕获时的 max_seq_len。
         let verify_rows = batch.decode_request_count() * self.verify_width();
         let above_cooperative = verify_rows > COOPERATIVE_MAX_ROWS;
         let logits_rows = batch.decode_row_count() + prefill_requests;
-        batch
+        QueryShardRule { tp_size: self.tp_size, index_topk: self.index_topk, min_prefill_tokens: self.shard_q_min_tokens, max_decode_rows: self.verify_width() }.attach_share_and_rows(batch)
             .with_row_count("prefill_tokens", prefill_tokens)
             .with_row_count("prefill_requests", prefill_requests)
             .with_row_count("logits_rows", logits_rows)
-            .with_named_batch(PREFILL_SHARE, prefill_share)
-            .with_flag(SHARD_Q, shard_q)
             .with_flag(COOPERATIVE_TOPK, verify_rows > 0 && !above_cooperative)
             .with_flag(PERSISTENT_TOPK, above_cooperative && !replays_full_graph)
             .with_flag(GRAPH_TOPK, above_cooperative && replays_full_graph)
-    }
-
-    /// vLLM `build_shardq_split`：prefill token 够多、有请求的上下文超过 top-k、最长的块够每个 rank 分到 zigzag 的两段。
-    fn uses_shard_q(&self, batch: &IterationBatch) -> bool {
-        let pairs = &batch.prefill_chunk_pairs;
-        self.tp_size > 1
-            && batch.prefill_token_count() >= SHARD_Q_MIN_TOKENS
-            && pairs.iter().any(|&(prefix_tokens, appended_tokens)| prefix_tokens + appended_tokens > self.index_topk)
-            && pairs.iter().any(|&(_, appended_tokens)| appended_tokens >= 2 * self.tp_size)
-    }
-
-    /// 这个 rank 分到的 prefill 块。ShardQ 时每块的 query 按 zigzag 分给各 rank，平均因果跨度不变（`上下文 − append/2`），
-    /// 所以一个 rank 的那份等价于 `q' = ceil(append / tp)` 个 query、结尾在 `上下文 − append/2 + q'/2` 的一块。
-    fn prefill_share(&self, batch: &IterationBatch, shard_q: bool) -> IterationBatch {
-        let prefill_chunk_pairs: Vec<(u32, u32)> = batch.prefill_chunk_pairs.iter()
-            .map(|&(prefix_tokens, appended_tokens)| {
-                if !shard_q {
-                    return (prefix_tokens, appended_tokens);
-                }
-                let share = appended_tokens.div_ceil(self.tp_size);
-                let context = (prefix_tokens + appended_tokens - appended_tokens / 2 + share / 2).max(share);
-                (context - share, share)
-            })
-            .collect();
-        let token_count = prefill_chunk_pairs.iter().map(|&(_, appended_tokens)| appended_tokens).sum();
-        IterationBatch { token_count, padded_token_count: token_count, request_count: batch.request_count, prefill_chunk_pairs, ..Default::default() }
     }
 
     /// 每个请求（prefill 的也算）draft 一整块；kv_len 是这一步之后目标模型的上下文。

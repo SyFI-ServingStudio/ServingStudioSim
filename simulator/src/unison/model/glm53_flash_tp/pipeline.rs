@@ -19,7 +19,7 @@ use crate::unison::dsl;
 use crate::unison::model::pipeline::{Pipeline, PipelineBatches};
 
 use super::dsa::DsaKernelPath;
-use super::model::{backend_defaults_for, with_moe_call_backends, graph_batch, Glm53Flash, KernelPaths};
+use super::model::{backend_defaults_for, with_strided_copy_backends, graph_batch, Glm53Flash, KernelPaths};
 
 pub struct Batches {
     max_model_len: u32,
@@ -60,7 +60,7 @@ pub fn build(name: String, model: &Glm53FlashModelCfg, parallel: &Glm53FlashVllm
             network.stage(start as usize..end as usize);
         });
         let has_dsa = (start..end).any(|layer| !model.is_kda(layer));
-        programs.push(CompiledProgram::build(&recording, "stage", &format!("{name}.stage{index}"), folding, &with_moe_call_backends(backend_defaults_for(model.quant, has_dsa.then_some(&DsaKernelPath::default())), &recording), bridge)?);
+        programs.push(CompiledProgram::build(&recording, "stage", &format!("{name}.stage{index}"), folding, &with_strided_copy_backends(backend_defaults_for(model.quant, has_dsa.then_some(&DsaKernelPath::default())), &recording), bridge)?);
     }
     let (state_bytes, state_precision) = kda_state.expect("至少一个 stage");
     let block_tokens = hybrid_block_tokens(state_bytes, u64::from(model.kv_lora_rank));

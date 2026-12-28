@@ -21,7 +21,7 @@ use crate::session::{register_cost_log, require_columns, COST_LOG_TABLE};
 use super::compute_dtype::ComputeDtypeFields;
 use super::ladder::NecessaryWorkPolicy;
 use super::spec::{self, GpuSpec};
-use super::{achievable, floors, fold, grid_peaks, kernel, levels, location, prepare};
+use super::{achievable, call_locations, floors, fold, grid_peaks, kernel, levels, location, prepare};
 use super::{
     bucket_keys, ms_to_s, ratio, rung_keys, BUCKET_KEYS, FLOORS_TARGET_SAMPLED_ITERS,
     FLOORS_TARGET_SAMPLED_PREFILL_ITERS, KERNEL_RUNG_KEYS, RUNG_KEYS,
@@ -54,7 +54,7 @@ pub async fn run_optimality(
         ));
     }
     require_columns(ctx, COST_LOG_TABLE, COST_COLS).await?;
-    let manifests_by_worker = match read_cost_manifests(log_dir) {
+    let mut manifests_by_worker = match read_cost_manifests(log_dir) {
         Ok(manifests_by_worker) => manifests_by_worker,
         Err(error) => {
             let reason =
@@ -98,6 +98,12 @@ pub async fn run_optimality(
     // Model configs, location maps, and `gpu/spec.json` belong to the checkout
     // that produced this run, which the service's own cwd need not be.
     let repository_root = owning_repo_root(log_dir).ok();
+    // Everything below keys kernels by location name.
+    let call_maps = call_locations::name_call_locations(
+        repository_root.as_deref(),
+        log_dir,
+        &mut manifests_by_worker,
+    );
     let matched_gpu_spec = repository_root
         .as_deref()
         .and_then(|root| spec::load_gpu_spec(root, &gpu_name));
@@ -330,7 +336,8 @@ pub async fn run_optimality(
         let catalog = repository_root
             .as_deref()
             .context("repo root unavailable for semantic-location maps")
-            .and_then(|repository_root| location::LocationCatalog::load(repository_root, log_dir));
+            .and_then(|repository_root| location::LocationCatalog::load(repository_root, log_dir))
+            .map(|catalog| catalog.with_call_maps(call_maps));
         match catalog {
             Ok(catalog) => {
                 for ladder in &mut worker_kernel_ladders {
@@ -358,6 +365,7 @@ pub async fn run_optimality(
                             .unwrap_or(1.0);
                         catalog.attribute_composed_ladder(
                             &pool_tag,
+                            worker_id,
                             locations,
                             ladder,
                             composition,

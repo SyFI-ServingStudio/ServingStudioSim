@@ -445,7 +445,7 @@ impl DeepseekV41 {
                 self.keep_draft_sources(layer, &states, &mut draft_sources);
             });
         }
-        let logits = self.on_ranks(|rank| self.head(states[rank].stream));
+        let logits = self.on_ranks(|rank| self.head(states[rank].stream, &draft_sources[rank]));
         if let Some(proposer) = &self.proposer {
             dsl::on_batch(DRAFT, || self.propose(proposer, &logits, &draft_sources));
         }
@@ -454,10 +454,10 @@ impl DeepseekV41 {
 
     /// 第一层，前面是 embedding 和 n-gram 哈希，交换之前把 Engram 表查完（和主路径争同一块 GPU，所以串行）。
     pub(super) fn first_layer(&self) -> Vec<RankState> {
-        let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(ROWS), Extent::Fixed(Dim::lit(1))], DType::Fp32, false);
         let runs = BatchPredicate::flag(RUNS);
         dsl::in_layer(0, || {
             let ranks = self.on_ranks(|_| dsl::when(&runs, || {
+                let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(ROWS), Extent::Fixed(Dim::lit(1))], DType::Fp32, false);
                 let embedded = self.embed("prologue", token_ids);
                 let hash_ids = self.holds_engram().then(|| self.engram_hash());
                 let mut state = RankState { stream: self.deployment.geometry.open_stream(embedded), engram: Vec::new() };
@@ -509,7 +509,8 @@ impl DeepseekV41 {
     pub(super) fn engram_hash(&self) -> Tensor {
         let geometry = &self.deployment.geometry;
         let model = &geometry.model;
-        let window = dsl::uninitialized_activation("prologue.ngram_window", geometry.row(model.engram_lookback_depth + 1), DType::Fp32, false);
+        // 引擎在模型前备好（DeepInfer 的 gather_engram_tokens 在准备输入时跑，投机的部署里记在 plumbing）。
+        let window = dsl::input_port("prologue.ngram_window", geometry.row(model.engram_lookback_depth + 1), DType::Fp32, false);
         op::row_stream("prologue.engram_hash", ROWS, &[window], &[("ids", vec![Dim::lit(2 * model.engram_hash_heads)], DType::Fp32)])[0]
     }
 
@@ -526,7 +527,7 @@ impl DeepseekV41 {
         let geometry = &self.deployment.geometry;
         geometry.model.engram_layer_ids.iter().filter(|&&layer| self.layers.contains_key(&(layer as usize))).map(|&layer| (layer, match self.deployment.engram_table_rows {
             Some(table_rows) => engram::lookup(layer, geometry, hash_ids, table_rows),
-            None => engram::fetched_elsewhere(layer, geometry),
+            None => engram::fetch_not_priced(layer, geometry, hash_ids, self.deployment.engram_consumed),
         })).collect()
     }
 
@@ -548,8 +549,12 @@ impl DeepseekV41 {
         let gathered = dsl::when(&splits, || {
             dsl::on_batch(EVERY_ROW, || dsl::when(&runs, || attention.write_kv(stream)));
             // 每行另有一个 int64 位置和一个 int32 token ID。
-            let position_and_id = dsl::uninitialized_activation("replay.position_and_id", geometry.row(3), DType::Fp32, false);
-            let moved = [stream.pending, stream.streams, stream.mixes, position_and_id];
+            let position_and_id = dsl::input_port("replay.position_and_id", geometry.row(3), DType::Fp32, false);
+            // 每个请求留最后 window 行：在 cut 之前的行里不相连。
+            let last_rows = |value: Tensor, name: &str| dsl::view_with_rows(value, ROWS, name);
+            let moved = [
+                last_rows(stream.pending, "replay.last_pending"), last_rows(stream.streams, "replay.last_streams"), last_rows(stream.mixes, "replay.last_mixes"), position_and_id,
+            ];
             let outputs = [
                 ("pending", vec![geometry.hidden.clone()], DType::Bf16),
                 ("streams", geometry.stream_row(), DType::Bf16),
@@ -567,43 +572,52 @@ impl DeepseekV41 {
                 geometry.define_mix_parts(mixes);
                 mixes
             },
+            // cut 层自己选下标，留下的行不用 cut 之前的。
+            selected_index: None,
         }
     }
 
-    /// 写回最后一个 FFN、合并 hc 路、norm、lm_head。replay 的行先写回整个批次。
-    pub(super) fn head(&self, last: ResidualStream) -> Tensor {
+    /// 写回最后一个 FFN、合并 hc 路、norm、lm_head。replay 的行先写回整个批次。draft_sources 是给 draft 的那几层之后的残差流。
+    pub(super) fn head(&self, last: ResidualStream, draft_sources: &[Tensor]) -> Tensor {
         let geometry = &self.deployment.geometry;
+        // 最后一层跑的行：replay 时是 cut 之后留下的那些，否则是全部行。
+        let late_rows = |value: Tensor, name: &str| dsl::view_with_rows(value, HEAD_POST_ROWS, name);
+        let last = ResidualStream { streams: late_rows(last.streams, "head.late_streams"), pending: late_rows(last.pending, "head.late_pending"), ..last };
+        let pre = late_rows(dsl::part(last.mixes, "pre"), "head.late_pre");
         let mut streams = dsl::when(&has_rows(HEAD_POST_ROWS), || geometry.standalone_post("head.mhc_post", HEAD_POST_ROWS, &last));
+        let mut joined_pre = dsl::view_with_rows(pre, HEAD_ROWS, "head.pre");
         if self.deployment.replay.is_some() {
             let scatters = BatchPredicate::flag(SCATTERS);
-            let mut moved = vec![streams, dsl::part(last.mixes, "pre")];
+            let mut moved = vec![streams, pre];
             let mut outputs = vec![("streams", geometry.stream_row(), DType::Bf16), ("pre", vec![Dim::lit(geometry.model.hc_mult)], DType::Fp32)];
             if let Some(speculation) = &self.deployment.speculation {
                 // 给 draft 的那几层都在 cut 之后：合并好的 hidden 也要写回整个批次，每层一行。
                 let row = vec![Dim::lit(speculation.dspark.target_layer_ids.len() as u32), geometry.hidden.clone()];
                 let shape = std::iter::once(Extent::BatchRows(ROWS)).chain(row.iter().cloned().map(Extent::Fixed)).collect();
-                moved.push(dsl::uninitialized_activation("replay.draft_hidden", shape, DType::Bf16, false));
+                moved.push(dsl::omitted_writer("replay.draft_hidden", draft_sources, shape, DType::Bf16,
+                    "each of these layers averages its residual paths on the rows that ran, before they are scattered; the averaging is priced later, on the draft's rows"));
                 outputs.push(("draft_hidden", row, DType::Bf16));
             }
-            let scattered = dsl::when(&scatters, || op::row_stream("replay.scatter", ROWS, &moved, &outputs))[0];
+            let scattered = dsl::when(&scatters, || op::row_stream("replay.scatter", ROWS, &moved, &outputs));
             let kept = dsl::view_with_rows(streams, ROWS, "head.streams");
-            streams = dsl::select(&scatters, scattered, kept, "head.joined_streams");
+            streams = dsl::select(&scatters, scattered[0], kept, "head.joined_streams");
+            joined_pre = dsl::select(&scatters, scattered[1], dsl::view_with_rows(pre, ROWS, "head.kept_pre"), "head.joined_pre");
         }
-        self.logits("head", streams, last.mixes)
+        self.logits("head", streams, joined_pre)
     }
 
     /// draft 用同一个头，每行都要 logits。
     pub(super) fn draft_head(&self, last: ResidualStream) -> Tensor {
         let streams = self.deployment.geometry.standalone_post("draft.head.mhc_post", HEAD_POST_ROWS, &last);
-        self.logits("draft.head", streams, last.mixes)
+        self.logits("draft.head", streams, dsl::part(last.mixes, "pre"))
     }
 
-    fn logits(&self, prefix: &str, streams: Tensor, mixes: Tensor) -> Tensor {
+    fn logits(&self, prefix: &str, streams: Tensor, pre: Tensor) -> Tensor {
         let geometry = &self.deployment.geometry;
         let weights = self.head.as_ref().expect("含最后一层的程序才有头");
         let normed = dsl::when(&has_rows(HEAD_ROWS), || {
             let output = [("output", vec![geometry.hidden.clone()], DType::Bf16)];
-            let collapsed = op::row_stream(&format!("{prefix}.hc_collapse"), HEAD_ROWS, &[streams, dsl::part(mixes, "pre")], &output)[0];
+            let collapsed = op::row_stream(&format!("{prefix}.hc_collapse"), HEAD_ROWS, &[streams, pre], &output)[0];
             op::row_stream(&format!("{prefix}.final_norm"), HEAD_ROWS, &[collapsed, weights.final_norm], &output)[0]
         });
         dsl::when(&has_rows(LOGITS_ROWS), || {
@@ -653,7 +667,10 @@ pub struct DeepseekV41Model {
 
 impl DeepseekV41Model {
     pub fn build(name: &str, deployment: Deployment, bridge: &PerfApiBridge) -> Result<Self, BuildError> {
-        let recording = dsl::record(&deployment.gpu_name, || DeepseekV41::new(deployment.clone()).forward());
+        let recording = dsl::record(&deployment.gpu_name, || {
+            dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
+            DeepseekV41::new(deployment.clone()).forward();
+        });
         let compiled = CompiledProgram::build(&recording, "forward", name, LayerFolding::AllIdentical, &deployment.backend_defaults(&recording), bridge)?;
         Ok(DeepseekV41Model { rules: deployment.batch_rules(), deployment, compiled })
     }

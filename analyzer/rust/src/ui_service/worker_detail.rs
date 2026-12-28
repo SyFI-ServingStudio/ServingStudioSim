@@ -1263,6 +1263,7 @@ mod tests {
             ],
             node_labels: vec![Some("parallel".to_owned()), None, None],
             contention_rule: cost_tree::ContentionRule::CURRENT,
+            slot_origins: Vec::new(),
         };
 
         let row = row("post_attn", 1);
@@ -1307,6 +1308,7 @@ mod tests {
             ],
             node_labels: vec![None; 6],
             contention_rule: cost_tree::ContentionRule::CURRENT,
+            slot_origins: Vec::new(),
         };
         let mut row = row("iter", -1);
         row.slot_time_ms = vec![2.0, 1.0, 4.0];

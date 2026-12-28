@@ -1,4 +1,4 @@
-//! 对照原 arch，比较方法见 [`comparison`](crate::unison::model::deepseek_v41::comparison)。
+//! 对照原 arch，比较方法见 [`arch_comparison`](crate::unison::model::arch_comparison)。
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -10,7 +10,10 @@ use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInp
 use crate::arch::deepseek_v4_vllm::{self as arch, DeepseekV4ModelCfg, DeepseekV4VllmModel, DeepseekV4VllmParallel};
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::PerfApiBridge;
-use crate::unison::model::deepseek_v41::comparison::{active_keys, check_launches, compare, exact_totals, slot_keys, tree_from, Evaluated};
+use crate::unison::batch::IterationBatch;
+use crate::unison::compile::CompiledProgram;
+use crate::unison::model::arch_comparison::{assert_same, exact_totals, slot_keys, tree_from, Evaluated};
+use crate::unison::trace::mixed_durations;
 
 fn model_cfg() -> DeepseekV4ModelCfg {
     let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/deepseek_v4_flash_0731.json");
@@ -77,9 +80,29 @@ fn batches() -> Vec<(&'static str, UnifiedArchInput)> {
 }
 
 fn evaluate(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInput) -> Evaluated {
-    let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
-    let total = model.eval_iter_with_inputs(input, &mut slots, &mut scratch, &mut inputs);
-    Evaluated { tree: tree_from(model.cost_log_manifest()), slots, inputs, total }
+    Evaluated::iterwise(model, tree_from(model.cost_log_manifest()), input)
+}
+
+/// The launches an op reports agree with its evaluation: exactly the slots with time launch, a single launch has the recorded Input,
+/// and with a bridge the launches priced one by one add up to the evaluated time. Elementwise calls past the profiled grid are
+/// extrapolated by bandwidth in the evaluation, so their per-launch prices are not compared.
+fn check_launches(context: &str, compiled: &CompiledProgram, batch: &IterationBatch, evaluated: &Evaluated, bridge: Option<&PerfApiBridge>) {
+    const ELEMENTWISE_GRID_EDGE: u64 = 65_536;
+    let launches = compiled.slot_launches(batch);
+    let summed = bridge.map(|bridge| mixed_durations(compiled, batch, bridge, |_| 0.0));
+    for (index, slot) in compiled.tree().slots.iter().enumerate() {
+        let time = evaluated.slots[index].m.time_ms;
+        assert_eq!(launches[index].is_some(), time > 0.0, "{context} {}: launched {}, time {time}", slot.name, launches[index].is_some());
+        let Some(launched) = &launches[index] else { continue };
+        let recorded = &evaluated.inputs[index];
+        if let [only] = &launched.inputs[..] {
+            assert_eq!(&serde_json::to_value(only).unwrap(), recorded, "{context} {}", slot.name);
+        }
+        let past_grid = slot.kind == "elementwise" && recorded["num_tokens"].as_u64().unwrap() > ELEMENTWISE_GRID_EDGE;
+        if let Some(summed) = summed.as_ref().filter(|_| !past_grid) {
+            assert_eq!(summed.slots[index].m.time_ms, time, "{context} {}: sum of the launches", slot.name);
+        }
+    }
 }
 
 #[test]
@@ -131,16 +154,15 @@ fn v4_metrics_match() {
         for (name, batch) in batches() {
             let context = format!("{case} {name}");
             let (expected, actual) = (evaluate(&before, &batch), evaluate(&after, &batch));
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compare(&context, &expected, &actual))) {
-                Ok(line) => println!("{line}"),
-                Err(_) => failures.push(context.clone()),
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| assert_same(&context, &expected, &actual))).is_err() {
+                failures.push(context.clone());
             }
             let priced = ["decode_64", "decode_65_above_graph", "prefill_2048", "mixed", "mixed_large"].contains(&name).then_some(&bridge);
             check_launches(&context, &after.compiled, &after.valid_batch(&batch), &actual, priced);
             let exact = exact_totals(&actual.tree.root, &actual.slots)[0];
             let scheduled = after.compiled.schedule_from_slots(&actual.slots).total_ms;
             assert!((scheduled - exact).abs() <= 1e-12 * exact, "{context}: 按 stream 排 {scheduled} vs cost tree {exact}");
-            active_keys(&actual).iter().for_each(|key| { never.remove(key); });
+            slot_keys(&actual.tree).iter().zip(&actual.slots).filter(|(_, metrics)| metrics.m.time_ms > 0.0).for_each(|(key, _)| { never.remove(key); });
         }
         println!("{case}: slots {} → {}；批次没走到的 (kind, config) {}：{never:#?}", before.cost_log_manifest().slots.len(), after.compiled.n_slots(), never.len());
     }

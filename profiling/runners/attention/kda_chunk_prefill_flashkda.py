@@ -12,9 +12,11 @@ the alignment fork's upstream base) and registers it as
 op positionally, exactly as ``_flashkda_prefill`` does:
 
 - q/k/v are row-strided ``[1,T,H,K]`` views into one ``[T, 3*H*K]`` short-conv
-  output, as in the vllm_triton runner, so their ``.contiguous()`` calls are
-  three real copies. ``g`` is the contiguous bf16 ``f_b_proj`` output, so its
-  ``.contiguous()`` is a no-op, as in production.
+  output, as in the vllm_triton runner. By default they go through
+  ``.contiguous()``, three real copies, as vLLM did until 602811546b; with
+  ``strided_qkv`` the op reads the views, as vLLM does since.
+  ``g`` is the contiguous bf16 ``f_b_proj`` output, so its ``.contiguous()`` is a
+  no-op, as in production.
 - ``beta`` is the raw bf16 logit column of the merged ``in_proj_qkvbfg_a``
   output, ``[1,T,H]`` with the merged row stride. FlashKDA transposes it to
   ``[H,T]`` (one copy launch inside ``fwd``) and applies the sigmoid in-kernel.
@@ -27,9 +29,10 @@ op positionally, exactly as ``_flashkda_prefill`` does:
 - ``cu_seqlens`` is int32, scale is ``head_dim**-0.5``, lower bound ``-5.0``.
 
 Timing is the CUPTI sum over every launch of one call (``kernel_name=None``):
-the three q/k/v copies, the beta transpose, FlashKDA's prepare kernel (K1) and
-its recurrence kernel (K2). FlashKDA has no autotuning; K2's V-split choice is
-a fixed function of ``H``, ``N`` and the SM count.
+the three q/k/v copies (none with ``strided_qkv``), the beta transpose,
+FlashKDA's prepare kernel (K1) and its recurrence kernel (K2). FlashKDA has no
+autotuning; K2's V-split choice is a fixed function of ``H``, ``N`` and the SM
+count.
 
 FLOPs and bytes are the kind's semantic logical counts, shared with the
 vllm_triton row so the two backends' TFLOPS compare directly.
@@ -180,12 +183,11 @@ def build_operands(
     )
 
 
-def invoke(fwd: Any, operands: _Operands, head_dim: int) -> None:
+def invoke(fwd: Any, operands: _Operands, head_dim: int, *, strided_qkv: bool = False) -> None:
     """The positional call ``_flashkda_prefill`` makes, checkpointing off."""
+    qkv = (operands.q, operands.k, operands.v)
     fwd(
-        operands.q.contiguous(),
-        operands.k.contiguous(),
-        operands.v.contiguous(),
+        *(qkv if strided_qkv else (part.contiguous() for part in qkv)),
         operands.g.contiguous(),
         operands.beta,
         head_dim**-0.5,
@@ -203,7 +205,12 @@ def invoke(fwd: Any, operands: _Operands, head_dim: int) -> None:
 
 
 def check_correctness(
-    torch: Any, fwd: Any, operands: _Operands, shape: KdaChunkPrefillShape
+    torch: Any,
+    fwd: Any,
+    operands: _Operands,
+    shape: KdaChunkPrefillShape,
+    *,
+    strided_qkv: bool = False,
 ) -> tuple[float, float]:
     """Compare one call against the naive oracle; return (o, state) RMSE ratios."""
     from profiling.runners.attention.kda_chunk_prefill_reference import (
@@ -217,7 +224,7 @@ def check_correctness(
     }
     operands.out.fill_(float("nan"))
     operands.final_state.fill_(float("nan"))
-    invoke(fwd, operands, shape.head_dim)
+    invoke(fwd, operands, shape.head_dim, strided_qkv=strided_qkv)
     torch.cuda.synchronize()
     output, final_state = operands.out, operands.final_state
     if not (torch.isfinite(output).all() and torch.isfinite(final_state).all()):
@@ -256,8 +263,10 @@ def profile_kda_chunk_prefill_flashkda(
     num_heads: int,
     head_dim: int,
     dtype: DType | str,
+    strided_qkv: bool | None = None,
 ) -> ComputeMetrics:
     """Profile one GLM-5.3-Flash KDA chunked-prefill call through FlashKDA."""
+    strided_qkv = bool(strided_qkv)
     shape = validate_args(
         num_tokens, max_sequence_length, num_decode_sequences, num_heads, head_dim, dtype
     )
@@ -270,14 +279,18 @@ def profile_kda_chunk_prefill_flashkda(
         device = torch.device("cuda", torch.cuda.current_device())
         guard = guard_shape(shape)
         check_correctness(
-            torch, fwd, build_operands(torch, guard, get_workspace_size, device=device), guard
+            torch,
+            fwd,
+            build_operands(torch, guard, get_workspace_size, device=device),
+            guard,
+            strided_qkv=strided_qkv,
         )
         operands = build_operands(torch, shape, get_workspace_size, device=device)
 
         def kernel() -> None:
-            invoke(fwd, operands, shape.head_dim)
+            invoke(fwd, operands, shape.head_dim, strided_qkv=strided_qkv)
 
-        # Each call makes fresh q/k/v copies and overwrites out, final_state and
+        # Each call makes any q/k/v copies afresh and overwrites out, final_state and
         # the workspace; nothing it reads is written, so no reset is needed.
         time_ms = Timer.cupti(kernel, warmup=5, kernel_name=None)
         energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
@@ -304,9 +317,11 @@ def row_provenance(
     num_heads: int,
     head_dim: int,
     dtype: DType | str,
+    strided_qkv: bool | None = None,
 ) -> str | None:
     """The vLLM build, whose CMake pins the FlashKDA commit (registry hook)."""
     del num_tokens, max_sequence_length, num_decode_sequences, num_heads, head_dim, dtype
+    del strided_qkv
     try:
         return f"vllm {importlib.metadata.version(_PACKAGE)} _flashkda_C"
     except importlib.metadata.PackageNotFoundError:

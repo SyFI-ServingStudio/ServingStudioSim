@@ -41,8 +41,8 @@ impl Evaluated {
             // 不查库的 kernel（structure_only）执行了也是零，但标着没有覆盖。
             let executed = bits(metrics) != [0; 3] || !metrics.coverage.is_empty();
             let input = if include_idle_inputs || executed { self.inputs[index].to_string() } else { "没执行".to_string() };
-            let key = format!("{} {} input={input} time={} flops={} bytes={} backend={:?}", slot.kind, config_values(&slot.kernel_config), metrics.m.time_ms, metrics.m.flops,
-                metrics.m.bytes, metrics.backend_index);
+            // f32 Debug output round-trips, so equal text means equal bits.
+            let key = format!("{} {} input={input} {metrics:?}", slot.kind, config_values(&slot.kernel_config));
             *counts.entry(key).or_insert(0) += multipliers[index];
         }
         counts
@@ -92,6 +92,26 @@ pub fn assert_same_launches(context: &str, before: &Evaluated, after: &Evaluated
     expected.iter().filter(|(key, count)| actual.get(*key) != Some(count)).for_each(|(key, count)| lines.push(format!("原 ×{count} {key}")));
     actual.iter().filter(|(key, count)| expected.get(*key) != Some(count)).for_each(|(key, count)| lines.push(format!("DSL ×{count} {key}")));
     assert!(lines.is_empty(), "{context}: 发射不同：\n{}", lines.join("\n"));
+}
+
+/// Rebuilds the cost tree from a manifest, for models that only expose the manifest.
+pub fn tree_from(manifest: CostManifest) -> CostTree {
+    fn node(manifest: &CostManifest, index: usize) -> CostNode {
+        let children = |range: &std::ops::Range<usize>| range.clone().map(|child| node(manifest, child)).collect::<Vec<_>>();
+        match &manifest.nodes[index] {
+            FlatCostNode::Leaf(slot) => CostNode::Leaf(*slot),
+            FlatCostNode::Sum { children: range } => CostNode::Sum(children(range)),
+            FlatCostNode::Max { overlap, children: range } => CostNode::Max { overlap: *overlap, children: children(range) },
+            FlatCostNode::Parallel { overlap, children: range } => CostNode::Parallel { overlap: *overlap, children: children(range) },
+            FlatCostNode::Scale { n, children: range } => CostNode::Scale { n: *n, child: Box::new(CostNode::Sum(children(range))) },
+        }
+    }
+    CostTree { root: node(&manifest, 0), slots: manifest.slots }
+}
+
+/// (kind, config values) of every slot.
+pub fn slot_keys(tree: &CostTree) -> Vec<String> {
+    tree.slots.iter().map(|slot| format!("{} {}", slot.kind, config_values(&slot.kernel_config))).collect()
 }
 
 /// 不查库：每个 kernel 的 (kind、config) → 次数相同。
@@ -154,6 +174,15 @@ impl ComparedDeployment {
         }
     }
 
+    /// Without a profile: every batch launches the same kernels on the same Inputs.
+    pub fn assert_same_launches(&self, batches: &[(&str, Vec<ArchGroupInput>)]) {
+        for (batch_name, groups) in batches {
+            let batch = self.batch(groups);
+            let before = Evaluated::iterwise(&*self.before, self.before_tree.clone(), &batch);
+            assert_same_launches(&format!("{} {batch_name}", self.name), &before, &Evaluated::iterwise(&self.after, self.after.forward.tree().clone(), &batch));
+        }
+    }
+
     /// 单组部署：两边拒绝同样的坏输入。
     pub fn assert_same_rejections(&self, max_model_len: u32) {
         let good = group(&[(0, 5)], &[9]);
@@ -180,7 +209,7 @@ impl ComparedDeployment {
         }
     }
 
-    /// 只有一个组的部署没有源 rank（qwen36_local 要求这一项为空）。
+    /// 只有一个组的部署没有源 rank（有的 arch 要求这一项为空）。
     pub fn batch(&self, groups: &[ArchGroupInput]) -> UnifiedArchInput {
         let mut batch = iteration(self.before.num_attn_dp_groups(), groups);
         if batch.groups.len() == 1 {
@@ -320,7 +349,7 @@ fn bits(metrics: &LeafMetrics) -> [u32; 3] {
 }
 
 /// cost tree 用 f64 汇总出的 [time, flops, bytes]，规则同 `CostTree::aggregate`。
-fn exact_totals(node: &CostNode, slots: &[LeafMetrics]) -> [f64; 3] {
+pub fn exact_totals(node: &CostNode, slots: &[LeafMetrics]) -> [f64; 3] {
     let sum = |children: &[CostNode]| children.iter().map(|child| exact_totals(child, slots)).fold([0.0; 3], |sum, child| [0, 1, 2].map(|index| sum[index] + child[index]));
     match node {
         CostNode::Leaf(slot) => [slots[*slot].m.time_ms, slots[*slot].m.flops, slots[*slot].m.bytes].map(f64::from),

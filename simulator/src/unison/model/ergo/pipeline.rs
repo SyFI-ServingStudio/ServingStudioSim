@@ -9,11 +9,10 @@ use std::sync::Arc;
 use super::*;
 use crate::arch::ergo_vllm_mxfp4_pp::{stage_kv_cache_layout, ErgoPpParallel, ErgoStageLayerCounts};
 use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{DEFAULT_FUSED_AG_MIN_ROWS, DEFAULT_FUSED_RS_MIN_ROWS};
-use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::pp_indices;
 use crate::arch::kv_layout::PipelineKvShares;
 use crate::common::Fabric;
 use crate::timing::{CostNode, CostTree, FlatCostNode};
-use crate::unison::model::pipeline::with_slot_offset;
+use crate::unison::model::pipeline::{pp_indices, with_slot_offset};
 
 /// 一个 stage。
 pub struct PipelineStage {
@@ -156,7 +155,8 @@ impl IterwiseUnifiedModel for Pipeline {
     }
 
     fn cost_log_manifest(&self) -> CostManifest {
-        self.tree.manifest()
+        let slot_origins = self.stages.iter().flat_map(|stage| stage.model.forward.slot_origins()).cloned().collect();
+        self.tree.manifest().with_slot_origins(slot_origins)
     }
 
     fn kv_cache_layout(&self) -> KvCacheLayout {
@@ -198,7 +198,7 @@ impl IterwiseUnifiedModel for PipelineStage {
     }
 
     fn cost_log_manifest(&self) -> CostManifest {
-        self.cost_tree().manifest()
+        self.model.forward.labeled_manifest(&self.label)
     }
 
     fn kv_cache_layout(&self) -> KvCacheLayout {

@@ -286,6 +286,9 @@ struct IndexKeyCompressDecodeOpDescription {
 }
 
 impl OpDescription for IndexKeyCompressDecodeOpDescription {
+    fn approximation(&self) -> Option<dsl::Approximation> {
+        Some(dsl::ONLY_BYTES_KNOWN)
+    }
     fn fold_key(&self) -> String {
         format!("elementwise index_key_compress_decode {:?} rows_per_request={:?} launches={:?}", self.config, self.rows_per_request, self.launches)
     }

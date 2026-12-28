@@ -17,7 +17,7 @@
 //! bridge 在 `PerfApiBridge::new()` 下关着 JIT profiling：缺行时 `get_times` 报 MissingEntry，`Kernel::build` 返回错误，
 //! 不会去测（见 `timing/bridge/core.rs` 的 `disable_jit_profiling`）；这里不改 bridge。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -66,8 +66,8 @@ pub enum DurationSource {
 pub struct MixedDurations {
     pub slots: Vec<LeafMetrics>,
     pub sources: Vec<DurationSource>,
-    /// 实测 slot 选中的 backend（多个候选时是 best-of 选出的那个）。
-    pub measured_backends: Vec<Option<String>>,
+    /// The fastest backend of each launch of a measured slot. Launches of one slot can differ; empty when not measured.
+    pub measured_backends: Vec<Vec<String>>,
     /// 用了占位的 (kind, 原因) → slot 数。原因是 kernel 建不出来时错误信息的第一行，或 "查到的点没有覆盖"。
     pub placeholder_reasons: BTreeMap<(String, String), usize>,
 }
@@ -79,7 +79,7 @@ impl MixedDurations {
         let mut durations = MixedDurations {
             slots: Vec::with_capacity(compiled.n_slots()),
             sources: Vec::with_capacity(compiled.n_slots()),
-            measured_backends: vec![None; compiled.n_slots()],
+            measured_backends: vec![Vec::new(); compiled.n_slots()],
             placeholder_reasons: BTreeMap::new(),
         };
         for (slot, slot_executed) in compiled.tree().slots.iter().zip(executed) {
@@ -113,45 +113,49 @@ pub fn mixed_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridg
         let Some(launches) = launches else {
             durations.slots.push(LeafMetrics::ZERO);
             durations.sources.push(DurationSource::NotExecuted);
-            durations.measured_backends.push(None);
+            durations.measured_backends.push(Vec::new());
             continue;
         };
-        let kernel = kernels.entry(format!("{} {}", slot.kind, slot.kernel_config)).or_insert_with(|| {
+        let build = |config: &Value| {
             let entry = inventory::iter::<KernelQueryEntry>.into_iter().find(|entry| entry.kind == slot.kind)
                 .ok_or_else(|| format!("kernel 注册表里没有 kind {}", slot.kind))?;
             // 原因只留第一行、去掉缺的那个 spec 的明细（每个 spec 不同，留着会把同一种原因拆成很多条）。
-            (entry.build)(slot.kernel_config.clone(), bridge).map_err(|error| {
+            (entry.build)(config.clone(), bridge).map_err(|error| {
                 let message = error.to_string();
                 let first_line = message.lines().next().unwrap_or("");
                 first_line.split(" spec ArgsPayload").next().unwrap_or(first_line).to_string()
             })
-        });
-        let measured = match kernel {
-            // 一个 slot 发射几次时逐次查、求和；`repeat` 已经在 cost tree 的 Scale 里。
-            Ok(kernel) => launches.inputs.iter().try_fold(LeafMetrics::ZERO, |mut sum, input| {
-                let input = serde_json::to_value(input).map_err(|error| error.to_string())?;
-                let metrics = kernel.eval_json(&input).map_err(|error| error.to_string())?;
-                if metrics.coverage.contains(CoverageFlags::NO_COVERAGE) || !metrics.m.time_ms.is_finite() || metrics.m.time_ms <= 0.0 {
-                    return Err("查到的点没有覆盖".to_string());
-                }
-                sum.add_fanin(metrics);
-                Ok(sum)
-            }),
-            Err(reason) => Err(reason.clone()),
         };
+        let mut backends = Vec::with_capacity(launches.inputs.len());
+        // 一个 slot 发射几次时逐次查、求和；`repeat` 已经在 cost tree 的 Scale 里。
+        let measured = launches.inputs.iter().enumerate().try_fold(LeafMetrics::ZERO, |mut sum, (launch, input)| {
+            let mut config = slot.kernel_config.clone();
+            if let Some(backends) = launches.restricted_to(launch) {
+                config["backends"] = json!(backends);
+            }
+            let kernel = kernels.entry(format!("{} {config}", slot.kind)).or_insert_with(|| build(&config)).as_ref().map_err(String::clone)?;
+            let input = serde_json::to_value(input).map_err(|error| error.to_string())?;
+            let metrics = kernel.eval_json(&input).map_err(|error| error.to_string())?;
+            if metrics.coverage.contains(CoverageFlags::NO_COVERAGE) || !metrics.m.time_ms.is_finite() || metrics.m.time_ms <= 0.0 {
+                return Err("查到的点没有覆盖".to_string());
+            }
+            let backend = config["backends"].get(usize::from(metrics.backend_index)).and_then(Value::as_str);
+            backends.push(backend.ok_or("no backend for a covered launch")?.to_string());
+            sum.add_fanin(metrics);
+            Ok(sum)
+        });
         match measured {
             Ok(metrics) => {
-                let backend = slot.kernel_config["backends"].get(usize::from(metrics.backend_index)).and_then(Value::as_str).map(str::to_string);
                 durations.slots.push(metrics);
                 durations.sources.push(DurationSource::Measured);
-                durations.measured_backends.push(backend);
+                durations.measured_backends.push(backends);
             }
             Err(reason) => {
                 let mut metrics = LeafMetrics::ZERO;
                 metrics.m.time_ms = placeholder_time_ms(&slot.kind);
                 durations.slots.push(metrics);
                 durations.sources.push(DurationSource::Placeholder);
-                durations.measured_backends.push(None);
+                durations.measured_backends.push(Vec::new());
                 *durations.placeholder_reasons.entry((slot.kind.clone(), reason)).or_insert(0) += 1;
             }
         }
@@ -270,7 +274,7 @@ pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledPro
                     "name": tree.slots[*slot].name,
                     "kind": tree.slots[*slot].kind,
                     "backends": tree.slots[*slot].kernel_config["backends"],
-                    "measured_backend": durations.measured_backends[*slot],
+                    "measured_backends": durations.measured_backends[*slot].iter().collect::<BTreeSet<_>>(),
                     "duration_source": format!("{:?}", durations.sources[*slot]).to_lowercase(),
                     "time_ms": durations.slots[*slot].m.time_ms,
                 })).collect();

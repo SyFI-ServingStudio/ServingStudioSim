@@ -7,7 +7,7 @@
 //! - 残差流是 4 路 mHC：第 0 层的 attention 前是 mhc_pre，之后每个子层边界是一个 fused post+pre，
 //!   最后一个 post 单独跑，再做 hc_contract mean 和 final RMSNorm。
 //! - CUDA graph 之内的 kernel 按补齐后的行数（`RowCountSource::PaddedTokens`）发射；attention 在 graph 外，读真实行。
-//! - lm_head 只算每个请求的最后一个 token，vocab 按 TP 切（不计 all-gather，同原 arch）。
+//! - lm_head 只算每个请求的最后一个 token，vocab 按 TP 切；切了就再 all-gather 成完整的 logits。引擎每步开头给 attention 建元数据的几个小 kernel 不计。
 //!
 //! 与原 arch 的结构差别：只有相邻的同构层折叠成 `Scale`（原 arch 把不相邻的同构层也归成一组），
 //! 所以 slot 数和名字不同，总和与每个 kernel 的计价相同。
@@ -28,20 +28,24 @@ use crate::timing::kernels::{
     AllReduceFusionSpec, AllReduceSpec, DsaMqaLogitsPrefillSpec, DsaPagedMqaLogitsDecodeSpec, DsaPersistentTopkDecodeSpec, DsaPooledIndexCacheUpdateSpec, DsaSparseIndexRemapSpec,
     DsaSparseMlaAttentionSpec, DsaTopkPrefillSpec, ElementwiseSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec,
     GemmFp32OutputSpec, HadamardFp8QuantSpec, KdaChunkPrefillSpec, KdaRecurrentDecodeSpec, MhcFusedPostPreRmsNormSpec, MhcPreRmsNormSpec, MlaCacheAppendSpec,
-    Nvfp4FusedMoeSpec, Nvfp4QuantSpec, QKvRmsNormSpec, RmsNormSpec, SigmoidGatedRmsNormSpec, SingleGemmSpec, StaticFp8QuantSpec,
+    Nvfp4FusedMoeSpec, Nvfp4QuantSpec, QKvRmsNormSpec, RmsNormSpec, SigmoidGatedRmsNormSpec, SingleGemmSpec, SparseMlaShardQSpec, StaticFp8QuantSpec,
 };
 use crate::timing::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics, PerfApiBridge, SlotInput};
-use crate::unison::batch::{fits_capture, IterationBatch, RowCountSource};
+use crate::unison::batch::{fits_capture, BatchPredicate, IterationBatch, RowCountSource};
 use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::config_constants::ConfigConstants;
-use crate::unison::dsl::{self, program, Extent, Recording, Tensor};
-use crate::unison::op::{self, CommunicationGroup, ExpertRouting, GemmOutput, MhcBoundary, MhcMix, StreamUpdate};
+use crate::unison::model::query_shard::{self, QueryShardRule};
+use crate::unison::dsl::{self, program, Extent, NewOutput, Recording, Tensor};
+use crate::unison::op::dsa::{launch, RowwiseOpCost, RowwiseOpRowCount};
+use crate::unison::op::math::OpMath;
+use crate::unison::op::{self, CommunicationGroup, ExpertRouting, GemmOutput, MhcBoundary, MhcMix, OperandNames, StreamUpdate};
 
-use super::dsa::{DsaAttentionBlock, DsaKernelPath, ShortPrefillAttention};
+use super::dsa::{DsaAttentionBlock, DsaKernelPath, PrefillQuerySharding, ShortPrefillAttention, COPY_PRICED_ROW_BYTES};
 use super::ffn::{MlpBlock, MoeBlock, MoeKernelPath, MoePartition, WeightPrecision, SCALE_TRANSPOSE_CALL};
 use super::kda::KdaAttentionBlock;
 
 /// 部署：每个 kernel 的默认候选 backend（与原 arch 的常量相同）。
+#[cfg(test)]
 fn backend_defaults(quant: Glm53FlashQuant) -> BackendDefaults {
     backend_defaults_for(quant, Some(&DsaKernelPath::default()))
 }
@@ -59,6 +63,10 @@ pub(super) fn backend_defaults_for(quant: Glm53FlashQuant, dsa: Option<&DsaKerne
 fn with_dsa_call_backends(defaults: BackendDefaults, dsa: &DsaKernelPath) -> BackendDefaults {
     let defaults = defaults.call("dsa.q_absorb", &["torch_mla_q_absorb_no_rope"]).call("dsa.v_up", &["torch_mla_v_up_unpadded"]);
     let defaults = dsa.eager_torch_calls().into_iter().fold(defaults, |defaults, call| defaults.call(call, EAGER_TORCH_BACKENDS));
+    let defaults = match dsa.prefill_query_sharding {
+        PrefillQuerySharding::ByHeads => defaults,
+        PrefillQuerySharding::ByTokens => defaults.kind::<SparseMlaShardQSpec>(&["vllm_symm_mem"]),
+    };
     if dsa.short_prefill_attention == ShortPrefillAttention::SparseSelected {
         return defaults;
     }
@@ -73,12 +81,14 @@ pub struct KernelPaths {
     pub dsa: DsaKernelPath,
 }
 
-/// scale 的转置是一次 torch 的跨步拷贝。只有 FP8 专家、量化没有直接写成转置布局的程序才录这次调用。
-pub(crate) fn with_moe_call_backends(defaults: BackendDefaults, recording: &Recording) -> BackendDefaults {
-    if recording.calls.iter().any(|call| call.name == SCALE_TRANSPOSE_CALL) {
-        return defaults.call(SCALE_TRANSPOSE_CALL, &["torch_strided_copy"]);
-    }
-    defaults
+/// all-gather 之后把 logits 拷成每行连续的那次调用。
+const LOGITS_LAYOUT_COPY_CALL: &str = "logits_layout_copy";
+
+/// 几次 torch 的跨步拷贝。scale 的转置只有 FP8 专家、量化没有直接写成转置布局的程序才录；logits 的拷贝只有切了词表、含 lm_head 的程序才录。
+pub(crate) fn with_strided_copy_backends(defaults: BackendDefaults, recording: &Recording) -> BackendDefaults {
+    [SCALE_TRANSPOSE_CALL, LOGITS_LAYOUT_COPY_CALL].into_iter()
+        .filter(|copy| recording.calls.iter().any(|call| call.name == *copy))
+        .fold(defaults, |defaults, copy| defaults.call(copy, &["torch_strided_copy"]))
 }
 
 fn backend_defaults_by_kind(quant: Glm53FlashQuant) -> BackendDefaults {
@@ -251,7 +261,7 @@ impl Glm53Flash {
             .map(|layer| {
                 let index = layer as usize;
                 let attention = if model.is_kda(layer) {
-                    Attention::Kda(KdaAttentionBlock::new(index, model, &tensor_parallel_size, constants))
+                    Attention::Kda(KdaAttentionBlock::new(index, model, &tensor_parallel_size, !parallel.kernel_path.kda_qkv_copies, constants))
                 } else {
                     Attention::Dsa(DsaAttentionBlock::with_kernel_path(index, model, parallel, paths.dsa))
                 };
@@ -362,7 +372,29 @@ impl Glm53Flash {
         let normed = op::rms_norm("final_norm", contracted, self.final_norm, self.rms_norm_eps);
         let last_tokens = dsl::view_with_rows(normed, RowCountSource::Requests, "last_tokens");
         let logits = op::gemm("lm_head", last_tokens, self.lm_head.transposed(), GemmOutput::New);
-        dsl::output_port("logits", vec![logits]);
+        dsl::output_port("logits", vec![self.gather_logits(logits)]);
+    }
+
+    /// 各 rank 的一段词表收成完整的 logits，每个 rank 都有一份。
+    ///
+    /// 出处（vLLM 5629b2614）：`model_executor/layers/logits_processor.py` 的 `_gather_logits`、`distributed/device_communicators/cuda_communicator.py` 的 `all_gather`。
+    fn gather_logits(&self, shard: Tensor) -> Tensor {
+        if self.tensor_parallel.rank_count == 1 {
+            return shard;
+        }
+        let gathered = op::all_gather_as_all_reduce("logits_all_gather", shard, self.tensor_parallel);
+        let several_rows = BatchPredicate::row_count_at_most(RowCountSource::Requests, 1).negated();
+        let copied = dsl::when(&several_rows, || {
+            let row_bytes = gathered.last_dim().get() * gathered.dtype().size_bytes();
+            let cost = RowwiseOpCost {
+                input_bytes_per_row: COPY_PRICED_ROW_BYTES, output_bytes_per_row: COPY_PRICED_ROW_BYTES, launch_count: 1, kernel_runs: true,
+                rows: RowwiseOpRowCount::Repacked { rows: RowCountSource::Requests, row_bytes, priced_row_bytes: COPY_PRICED_ROW_BYTES },
+            };
+            let output = NewOutput { name: format!("{LOGITS_LAYOUT_COPY_CALL}.output"), shape: gathered.shape(), dtype: gathered.dtype() };
+            let math = OpMath::GatheredRanksToRows { rank_count: self.tensor_parallel.rank_count };
+            launch(LOGITS_LAYOUT_COPY_CALL, math, OperandNames { reads: &["input"], writes: &["output"] }, &[gathered], vec![output], &[], cost)[0]
+        });
+        dsl::select(&several_rows, copied, gathered, "logits")
     }
 }
 
@@ -373,6 +405,7 @@ pub struct UnisonGlm53FlashTpModel {
     pub tp_size: u16,
     max_model_len: u32,
     cudagraph_capture_sizes: Vec<u32>,
+    query_shard_rule: Option<QueryShardRule>,
     kv_cache_layout: KvCacheLayout,
     /// 部署给的权重布局（`unison::deployment` 填）；只用于报告，不参与计时。
     pub weight_layout: Option<WeightLayout>,
@@ -381,17 +414,25 @@ pub struct UnisonGlm53FlashTpModel {
 
 pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53FlashVllmParallel, demand: &ExpertDemand, constants: &ConfigConstants, folding: LayerFolding, bridge: &PerfApiBridge)
     -> Result<UnisonGlm53FlashTpModel, BuildError> {
+    build_with_paths(model_name, model, parallel, demand, constants, KernelPaths::default(), folding, bridge)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_with_paths(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53FlashVllmParallel, demand: &ExpertDemand, constants: &ConfigConstants, paths: KernelPaths,
+    folding: LayerFolding, bridge: &PerfApiBridge)
+    -> Result<UnisonGlm53FlashTpModel, BuildError> {
     let tensor_parallel_size = u32::from(parallel.tp_size);
     if let Some(reason) = fused_all_reduce_refusal(&["flashinfer_mnnvl"], &parallel.gpu_name, tensor_parallel_size) {
         return Err(BuildError::InvalidProgram { program: model_name, reason: format!("tp_size {tensor_parallel_size}: {reason}") });
     }
     let (mut kda_state_bytes, mut kda_state_precision) = (0, KvPrecision::FP32);
     let recording = dsl::record(&parallel.gpu_name, || {
-        let network = Glm53Flash::new(model, parallel, demand, constants, KernelPaths::default());
+        dsl::provide_row_counts(query_shard::PROVIDED_ROW_COUNTS);
+        let network = Glm53Flash::new(model, parallel, demand, constants, paths);
         (kda_state_bytes, kda_state_precision) = network.kda_state();
         network.forward();
     });
-    let forward = CompiledProgram::build(&recording, "forward", &model_name, folding, &with_moe_call_backends(backend_defaults(model.quant), &recording), bridge)?;
+    let forward = CompiledProgram::build(&recording, "forward", &model_name, folding, &with_strided_copy_backends(backend_defaults_for(model.quant, Some(&paths.dsa)), &recording), bridge)?;
     // KV cache 还没进 DSL 的张量里：布局沿用原 arch 的函数，KDA 每请求状态字节取自 DSL 的状态张量。
     let dsa_layers = model.num_dsa_layers();
     let kda_layers = model.kda_layers.len() as u32;
@@ -400,7 +441,8 @@ pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53Fla
     let mut cudagraph_capture_sizes = parallel.cudagraph_capture_sizes.clone();
     cudagraph_capture_sizes.sort_unstable();
     cudagraph_capture_sizes.dedup();
-    Ok(UnisonGlm53FlashTpModel { name: model_name, tp_size: parallel.tp_size, max_model_len: parallel.max_model_len, cudagraph_capture_sizes, kv_cache_layout, weight_layout: None, forward })
+    Ok(UnisonGlm53FlashTpModel { name: model_name, tp_size: parallel.tp_size, max_model_len: parallel.max_model_len, cudagraph_capture_sizes,
+        query_shard_rule: paths.dsa.query_shard_rule(model, tensor_parallel_size), kv_cache_layout, weight_layout: None, forward })
 }
 
 /// 一段连续层的程序的名字（[`Glm53Flash::layer_range`]）。
@@ -415,8 +457,11 @@ pub fn build_layer_range(model: &Glm53FlashModelCfg, parallel: &Glm53FlashVllmPa
     if layers.is_empty() || layers.end > model.num_layers {
         return Err(BuildError::InvalidProgram { program: LAYER_RANGE_PROGRAM.to_string(), reason: format!("模型有 {} 层，不能取第 {layers:?} 层", model.num_layers) });
     }
-    let recording = dsl::record(&parallel.gpu_name, || Glm53Flash::new(model, parallel, demand, constants, paths).layer_range(layers.start as usize..layers.end as usize));
-    let mut backends = with_moe_call_backends(backend_defaults_for(model.quant, layers.clone().any(|layer| !model.is_kda(layer)).then_some(&paths.dsa)), &recording);
+    let recording = dsl::record(&parallel.gpu_name, || {
+        dsl::provide_row_counts(query_shard::PROVIDED_ROW_COUNTS);
+        Glm53Flash::new(model, parallel, demand, constants, paths).layer_range(layers.start as usize..layers.end as usize)
+    });
+    let mut backends = with_strided_copy_backends(backend_defaults_for(model.quant, layers.clone().any(|layer| !model.is_kda(layer)).then_some(&paths.dsa)), &recording);
     for &(call, backend) in call_backends {
         backends = backends.call(call, &[backend]);
     }
@@ -431,7 +476,11 @@ impl UnisonGlm53FlashTpModel {
 
     fn iteration_batch(&self, batch: &UnifiedArchInput) -> IterationBatch {
         normalize_input(batch, self.max_model_len, &self.cudagraph_capture_sizes).unwrap_or_else(|reason| panic!("invalid GLM-5.3 input: {reason}"));
-        graph_batch(batch, &self.cudagraph_capture_sizes)
+        let iteration = graph_batch(batch, &self.cudagraph_capture_sizes);
+        match &self.query_shard_rule {
+            Some(rule) => rule.attach_share_and_rows(iteration),
+            None => iteration,
+        }
     }
 }
 
@@ -493,7 +542,6 @@ mod tests {
     use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe as original;
     use crate::timing::routing::RoutingDistribution;
     use crate::timing::{CostNode, CostTree};
-    use crate::unison::batch::BatchPredicate;
     use crate::unison::report;
 
     fn model_cfg() -> Glm53FlashModelCfg {
@@ -733,6 +781,33 @@ mod tests {
                 let context = format!("tp={tp_size} ep={expert_parallel} {batch_name}");
                 assert_path(&context, &compare_batch(&context, &before, &after, &batch), &expected_path);
             }
+        }
+    }
+
+    /// 按 token 分 prefill query：条件成立的迭代多出两次交换、稀疏 attention 按全部头算；不成立的迭代和 ByHeads 逐项相同。
+    #[test]
+    #[ignore = "需要 profile.db（含 TP4、每 rank 16 头的 sparse_mla_shard_q 行）和 Python perf_api"]
+    fn sharding_the_prefill_query_shortens_long_prefills() {
+        let bridge = PerfApiBridge::new().unwrap();
+        let (model, mut parallel) = (model_cfg(), parallel(4, true));
+        parallel.kernel_path.mla_layout_copies = false;
+        let built = |prefill_query_sharding| {
+            let paths = KernelPaths { dsa: DsaKernelPath { prefill_query_sharding, ..Default::default() }, ..Default::default() };
+            build_with_paths("glm".into(), &model, &parallel, &demand(), &ConfigConstants::default(), paths, LayerFolding::AllIdentical, &bridge).unwrap()
+        };
+        let (by_heads, by_tokens) = (built(PrefillQuerySharding::ByHeads), built(PrefillQuerySharding::ByTokens));
+        let long_contexts = |count: usize| vec![3000; count];
+        for (name, batch, sharded) in [
+            ("prefill", group(vec![(2048, 2048)], vec![]), true),
+            ("mixed", group(vec![(2112, 1984)], long_contexts(64)), true),
+            ("short_prefill", group(vec![(0, 1024), (0, 1024)], vec![]), false),
+            ("decode", group(vec![], long_contexts(64)), false),
+        ] {
+            let (mut slots, mut scratch) = (Vec::new(), Vec::new());
+            let before = by_heads.eval_iter(&batch, &mut slots, &mut scratch).m.time_ms;
+            let after = by_tokens.eval_iter(&batch, &mut slots, &mut scratch).m.time_ms;
+            println!("{name:14} by_heads {before:.4} ms  by_tokens {after:.4} ms");
+            if sharded { assert!(after < before, "{name}") } else { assert!(close(f64::from(before), f64::from(after)), "{name}: {before} vs {after}") }
         }
     }
 

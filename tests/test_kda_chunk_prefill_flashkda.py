@@ -8,14 +8,17 @@ runner, and its evidence comes from the Slurm smoke.
 from __future__ import annotations
 
 import inspect
-from dataclasses import fields
+from dataclasses import fields, replace
 
 import pytest
 import torch
 
+from profiling.db.args import DType, canonical_args
 from profiling.db.registry import find_kernel_profiler_spec
 from profiling.kernels.kda_chunk_prefill import KdaChunkPrefillArgs
+from profiling.runners.attention import kda_chunk_prefill_flashinfer as flashinfer
 from profiling.runners.attention import kda_chunk_prefill_flashkda as runner
+from profiling.runners.attention import kda_chunk_prefill_vllm_triton as vllm_triton
 
 _CAPTURE = dict(
     num_tokens=2048,
@@ -107,6 +110,36 @@ def test_invoke_reproduces_vllms_flashkda_prefill_call() -> None:
     assert bool(h0[:4].abs().sum(dim=(1, 2, 3)).gt(0).all()) and bool(h0[4:].eq(0).all())
     assert cu.dtype is torch.int32 and cu.tolist() == [0, 1, 2, 3, 4, 70]
     assert cs is None and co is None
+
+
+def test_strided_qkv_hands_over_the_views_without_a_copy() -> None:
+    # Defect: a row keyed strided_qkv that still pays the three copy launches,
+    # or that changes any other argument of the call.
+    shape = runner.validate_args(**{**_CAPTURE, "num_heads": 2})
+    operands = runner.build_operands(torch, shape, lambda *_: 64, device=torch.device("cpu"))
+    copied: list = []
+    strided: list = []
+    runner.invoke(lambda *args: copied.extend(args), operands, shape.head_dim)
+    runner.invoke(lambda *args: strided.extend(args), operands, shape.head_dim, strided_qkv=True)
+    assert all(
+        passed is view
+        for passed, view in zip(strided[:3], (operands.q, operands.k, operands.v), strict=True)
+    )
+    assert all(torch.equal(a, b) for a, b in zip(copied[:3], strided[:3], strict=True))
+    assert all(a is b or a == b for a, b in zip(copied[3:], strided[3:], strict=True))
+
+
+def test_strided_qkv_rekeys_nothing_and_other_backends_refuse_it() -> None:
+    # Defect: spelling out the copying form missing the rows measured before the
+    # field existed, or filing an identical Triton/FlashInfer row a second time.
+    copying = KdaChunkPrefillArgs(**{**_CAPTURE, "dtype": DType.BF16})
+    assert canonical_args(replace(copying, strided_qkv=False)) == copying
+    for profile in (
+        vllm_triton.profile_kda_chunk_prefill_vllm_triton,
+        flashinfer.profile_kda_chunk_prefill_flashinfer_cute_persistent,
+    ):
+        with pytest.raises(ValueError, match="only flashkda takes it"):
+            profile(**_CAPTURE, strided_qkv=True)
 
 
 def test_runs_vllms_own_flashkda_build() -> None:

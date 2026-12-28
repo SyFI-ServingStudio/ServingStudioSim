@@ -13,6 +13,9 @@
 //! 走哪条路径（哪个 top-k kernel、要不要 ShardQ）和 ShardQ 下每个 rank 分到的 prefill 块都由部署算好：模型用 `dsl::when` 选路径，
 //! 用 `dsl::on_batch` 换到分到的那份批次。这里的 op 只看自己所在批次的请求，没有对应请求的迭代写零。
 
+use std::sync::Arc;
+
+use crate::op::attention::vllm_prefill_chunks::{build_packed_topk, eval_chunk_topk, plan_prefill_chunks, PrefillChunk, VllmPrefillBudget};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::dsa_sparse_mla_attention::ValidCountsPattern;
 use crate::timing::slot_input::{DsaIndexerPrefillLog, DsaSparseMlaDecodeLog, DsaSparseMlaPrefillLog};
@@ -23,7 +26,8 @@ use crate::timing::kernels::{
 use crate::timing::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge, Probe};
 use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
-use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::unison::op::math::OpMath;
+use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
 
 /// 分页 cache 里 indexer key 的物理约定。
 #[derive(Clone, Copy, Debug)]
@@ -43,6 +47,8 @@ pub struct TokenIndexer {
     pub top_k: u32,
     pub max_model_len: u32,
     pub cache: PagedIndexCache,
+    /// vLLM's logits budget, which packs and slices the prefill launches. None: one launch per prefill request.
+    pub prefill_budget: Option<VllmPrefillBudget>,
 }
 
 /// 分页 index cache 上的 decode 打分和 top-k 怎么发射、怎么计价。
@@ -247,40 +253,60 @@ impl BuiltOp for BuiltMlaCacheAppendOp {
 
 // ───────────────────────── prefill indexer ─────────────────────────
 
-/// 每个 prefill 请求的 (query, key)。
-fn prefill_launch_log(batch: &IterationBatch) -> DsaIndexerPrefillLog {
-    DsaIndexerPrefillLog { prefill_query_key_pairs: batch.prefill_chunk_pairs.iter().map(|&(prefix_tokens, appended_tokens)| (appended_tokens, prefix_tokens + appended_tokens)).collect() }
+/// The prefill indexer's launches: packed and sliced by the logits budget, or one per prefill request without one.
+fn prefill_launches(batch: &IterationBatch, budget: Option<&VllmPrefillBudget>) -> Vec<PrefillChunk> {
+    match budget {
+        Some(budget) => plan_prefill_chunks(&batch.prefill_chunk_pairs, budget).unwrap_or_else(|reason| panic!("invalid prefill indexer batch: {reason}")),
+        None => batch.prefill_chunk_pairs.iter()
+            .map(|&(prefix_tokens, appended_tokens)| {
+                let keys = prefix_tokens + appended_tokens;
+                PrefillChunk { rows: appended_tokens, keys, gathered_keys: keys, single_request: true }
+            })
+            .collect(),
+    }
+}
+
+/// The (query, key) of every launch.
+fn prefill_launch_log(launches: &[PrefillChunk]) -> DsaIndexerPrefillLog {
+    DsaIndexerPrefillLog { prefill_query_key_pairs: launches.iter().map(|launch| (launch.rows, launch.keys)).collect() }
 }
 
 /// prefill 打分之前把每个请求分散在 cache 页里的 key 收成连续的一段：每个请求一次发射，行数是它的上下文长度，各次相加。
+/// With a logits budget it runs once per request pack, before the pack's first slice.
 /// 每行读 fp8 key、它的 fp32 scale 和一个 4 字节槽号，写 key 和 scale（cache 不是 DSL 的张量，没有输入输出）。
 pub fn gather_prefill_index_keys(name: &str, indexer: &TokenIndexer) {
     let key_row_bytes = indexer.head_dim.clone() * indexer.cache.cache_dtype.size_bytes() + DType::Fp32.size_bytes();
     let op_description = GatherPrefillIndexKeysOpDescription {
         config: ElementwiseKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), input_bytes_per_token: key_row_bytes.clone() + 4, output_bytes_per_token: key_row_bytes },
+        prefill_budget: indexer.prefill_budget,
     };
     dsl::record_op(name, Box::new(op_description), vec![], vec![], vec![]);
 }
 
 struct GatherPrefillIndexKeysOpDescription {
     config: ElementwiseKernelConfig,
+    prefill_budget: Option<VllmPrefillBudget>,
 }
 
 impl OpDescription for GatherPrefillIndexKeysOpDescription {
+    fn approximation(&self) -> Option<dsl::Approximation> {
+        Some(dsl::ONLY_BYTES_KNOWN)
+    }
     fn fold_key(&self) -> String {
-        format!("elementwise one_launch_per_prefill rows=context {:?}", self.config)
+        format!("elementwise one_launch_per_prefill rows=context {:?} {:?}", self.config, self.prefill_budget)
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<ElementwiseSpec>(call_name, config.compute_dtype())?;
         let kernel = ElementwiseKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltGatherPrefillIndexKeysOp { name, kernel }))
+        Ok(Box::new(BuiltGatherPrefillIndexKeysOp { name, kernel, prefill_budget: self.prefill_budget }))
     }
 }
 
 struct BuiltGatherPrefillIndexKeysOp {
     name: String,
     kernel: ElementwiseKernel,
+    prefill_budget: Option<VllmPrefillBudget>,
 }
 
 impl BuiltOp for BuiltGatherPrefillIndexKeysOp {
@@ -288,17 +314,18 @@ impl BuiltOp for BuiltGatherPrefillIndexKeysOp {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+        let mut launches = prefill_launches(batch, self.prefill_budget.as_ref());
+        launches.retain(|launch| launch.gathered_keys > 0);
         let mut metrics = LeafMetrics::ZERO;
         if active {
-            for &(prefix_tokens, appended_tokens) in &batch.prefill_chunk_pairs {
-                metrics.add_fanin(self.kernel.eval(&ElementwiseKernelInput { num_tokens: prefix_tokens + appended_tokens }));
-            }
+            launches.iter().for_each(|launch| metrics.add_fanin(self.kernel.eval(&ElementwiseKernelInput { num_tokens: launch.gathered_keys })));
         }
-        evaluator.push(metrics, || prefill_launch_log(batch).into());
+        evaluator.push(metrics, || DsaIndexerPrefillLog { prefill_query_key_pairs: launches.iter().map(|launch| (launch.rows, launch.gathered_keys)).collect() }.into());
     }
 }
 
 /// prefill 的 indexer 打分：每个请求一次发射，append 行对整个上下文（causal tail），各次相加。返回 logits [rows, max_model_len]。
+/// A logits budget ([`TokenIndexer::prefill_budget`]) packs and slices these launches and the top-k's.
 pub fn causal_tail_mqa_logits(name: &str, query: Tensor, weights: Tensor, indexer: &TokenIndexer) -> Tensor {
     causal_tail_mqa_logits_with(name, query, weights, indexer, LaunchLog::First)
 }
@@ -322,24 +349,26 @@ pub fn causal_tail_mqa_logits_with(name: &str, query: Tensor, weights: Tensor, i
             queries_per_key: None,
         },
         log,
+        prefill_budget: indexer.prefill_budget,
     };
-    dsl::record_op(name, Box::new(op_description), vec![query, weights], vec![logits_output(name, query, indexer)], vec![])[0]
+    dsl::record_op(name, Box::new(op_description), vec![query, weights], vec![logits_output(name, query, indexer, 1)], vec![])[0]
 }
 
 struct CausalTailLogitsPrefillOpDescription {
     config: DsaMqaLogitsPrefillKernelConfig,
     log: LaunchLog,
+    prefill_budget: Option<VllmPrefillBudget>,
 }
 
 impl OpDescription for CausalTailLogitsPrefillOpDescription {
     fn fold_key(&self) -> String {
-        format!("dsa_mqa_logits_prefill one_launch_per_prefill {:?} {:?}", self.config, self.log)
+        format!("dsa_mqa_logits_prefill one_launch_per_prefill {:?} {:?} {:?}", self.config, self.log, self.prefill_budget)
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<DsaMqaLogitsPrefillSpec>(call_name, config.compute_dtype())?;
         let kernel = DsaMqaLogitsPrefillKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltCausalTailLogitsPrefillOp { name, kernel, log: self.log }))
+        Ok(Box::new(BuiltCausalTailLogitsPrefillOp { name, kernel, log: self.log, prefill_budget: self.prefill_budget }))
     }
 }
 
@@ -347,6 +376,7 @@ struct BuiltCausalTailLogitsPrefillOp {
     name: String,
     kernel: DsaMqaLogitsPrefillKernel,
     log: LaunchLog,
+    prefill_budget: Option<VllmPrefillBudget>,
 }
 
 impl BuiltOp for BuiltCausalTailLogitsPrefillOp {
@@ -354,26 +384,28 @@ impl BuiltOp for BuiltCausalTailLogitsPrefillOp {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let launches = || batch.prefill_chunk_pairs.iter()
-            .map(|&(prefix_tokens, appended_tokens)| DsaMqaLogitsPrefillKernelInput { num_queries: appended_tokens, num_keys: prefix_tokens + appended_tokens });
+        let launches = prefill_launches(batch, self.prefill_budget.as_ref());
+        let input = |launch: &PrefillChunk| DsaMqaLogitsPrefillKernelInput { num_queries: launch.rows, num_keys: launch.keys };
         let mut metrics = LeafMetrics::ZERO;
         if active {
-            launches().for_each(|input| metrics.add_fanin(self.kernel.eval(&input)));
+            launches.iter().for_each(|launch| metrics.add_fanin(self.kernel.eval(&input(launch))));
         }
         evaluator.push(metrics, || match self.log {
-            LaunchLog::First => launches().next().unwrap_or(DsaMqaLogitsPrefillKernelInput { num_queries: 0, num_keys: 0 }).into(),
-            LaunchLog::All => prefill_launch_log(batch).into(),
+            LaunchLog::First => launches.first().map_or(DsaMqaLogitsPrefillKernelInput { num_queries: 0, num_keys: 0 }, input).into(),
+            LaunchLog::All => prefill_launch_log(&launches).into(),
         });
     }
 }
 
-/// prefill 的 top-k：每个请求一次发射，各次相加。返回选中的 token 下标 [rows, top_k]（int32，借 Fp32 表示 4 字节）。
-pub fn causal_tail_topk(name: &str, logits: Tensor, indexer: &TokenIndexer) -> Tensor {
-    causal_tail_topk_with(name, logits, indexer, LaunchLog::First)
+/// prefill 的 top-k：每个请求一次发射，各次相加。选中的 token 下标写进 indices（[rows, top_k]，int32，借 Fp32 表示 4 字节）：整批的下标缓冲里
+/// 这些行。
+pub fn causal_tail_topk(name: &str, logits: Tensor, indices: Tensor, indexer: &TokenIndexer) {
+    causal_tail_topk_with(name, logits, indices, indexer, LaunchLog::First)
 }
 
 /// 同 [`causal_tail_topk`]，cost_log 的写法由部署定。
-pub fn causal_tail_topk_with(name: &str, logits: Tensor, indexer: &TokenIndexer, log: LaunchLog) -> Tensor {
+pub fn causal_tail_topk_with(name: &str, logits: Tensor, indices: Tensor, indexer: &TokenIndexer, log: LaunchLog) {
+    assert_eq!((indices.last_dim().get(), indices.dtype()), (indexer.top_k, DType::Fp32), "{name}: 下标缓冲应是 [rows, top_k]，每个 4 字节");
     let op_description = CausalTailTopkPrefillOpDescription {
         config: DsaTopkPrefillKernelConfig {
             backends: Vec::new(),
@@ -386,31 +418,41 @@ pub fn causal_tail_topk_with(name: &str, logits: Tensor, indexer: &TokenIndexer,
             queries_per_key: None,
         },
         log,
+        prefill_budget: indexer.prefill_budget,
     };
-    dsl::record_op(name, Box::new(op_description), vec![logits], vec![indices_output(name, logits, indexer.top_k)], vec![])[0]
+    dsl::record_op(name, Box::new(op_description), vec![logits], vec![], vec![indices]);
 }
 
 struct CausalTailTopkPrefillOpDescription {
     config: DsaTopkPrefillKernelConfig,
     log: LaunchLog,
+    prefill_budget: Option<VllmPrefillBudget>,
 }
 
 impl OpDescription for CausalTailTopkPrefillOpDescription {
     fn fold_key(&self) -> String {
-        format!("dsa_topk_prefill one_launch_per_prefill {:?} {:?}", self.config, self.log)
+        format!("dsa_topk_prefill one_launch_per_prefill {:?} {:?} {:?}", self.config, self.log, self.prefill_budget)
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<DsaTopkPrefillSpec>(call_name, config.compute_dtype())?;
         let kernel = DsaTopkPrefillKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltCausalTailTopkPrefillOp { name, kernel, log: self.log }))
+        // Only a budget packs several requests into one launch.
+        let packed_kernel = match self.prefill_budget {
+            Some(_) => build_packed_topk(&kernel, &name, bridge)?,
+            None => None,
+        };
+        Ok(Box::new(BuiltCausalTailTopkPrefillOp { name, kernel, packed_kernel, log: self.log, prefill_budget: self.prefill_budget }))
     }
 }
 
 struct BuiltCausalTailTopkPrefillOp {
     name: String,
     kernel: DsaTopkPrefillKernel,
+    /// The backends that take several requests in one launch; None when all of `kernel`'s do.
+    packed_kernel: Option<Arc<DsaTopkPrefillKernel>>,
     log: LaunchLog,
+    prefill_budget: Option<VllmPrefillBudget>,
 }
 
 impl BuiltOp for BuiltCausalTailTopkPrefillOp {
@@ -418,26 +460,25 @@ impl BuiltOp for BuiltCausalTailTopkPrefillOp {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let launches = || batch.prefill_chunk_pairs.iter()
-            .map(|&(prefix_tokens, appended_tokens)| DsaTopkPrefillKernelInput { num_queries: appended_tokens, num_keys: prefix_tokens + appended_tokens });
+        let launches = prefill_launches(batch, self.prefill_budget.as_ref());
         let mut metrics = LeafMetrics::ZERO;
         if active {
-            launches().for_each(|input| metrics.add_fanin(self.kernel.eval(&input)));
+            launches.iter().for_each(|launch| metrics.add_fanin(eval_chunk_topk(&self.kernel, self.packed_kernel.as_deref(), launch)));
         }
         evaluator.push(metrics, || match self.log {
-            LaunchLog::First => launches().next().unwrap_or(DsaTopkPrefillKernelInput { num_queries: 0, num_keys: 0 }).into(),
-            LaunchLog::All => prefill_launch_log(batch).into(),
+            LaunchLog::First => launches.first()
+                .map_or(DsaTopkPrefillKernelInput { num_queries: 0, num_keys: 0 }, |launch| DsaTopkPrefillKernelInput { num_queries: launch.rows, num_keys: launch.keys })
+                .into(),
+            LaunchLog::All => prefill_launch_log(&launches).into(),
         });
     }
 }
 
-fn logits_output(name: &str, query: Tensor, indexer: &TokenIndexer) -> NewOutput {
+/// One column per key of the longest context, each key standing for `tokens_per_key` tokens.
+fn logits_output(name: &str, query: Tensor, indexer: &TokenIndexer, tokens_per_key: u32) -> NewOutput {
     let max_model_len = Dim::param("max_model_len", indexer.max_model_len);
-    NewOutput { name: format!("{name}.logits"), shape: vec![dsl::tensor_info(query).shape[0].clone(), Extent::Fixed(max_model_len)], dtype: DType::Fp32 }
-}
-
-fn indices_output(name: &str, logits: Tensor, top_k: u32) -> NewOutput {
-    NewOutput { name: format!("{name}.indices"), shape: vec![dsl::tensor_info(logits).shape[0].clone(), Extent::Fixed(Dim::param("index_topk", top_k))], dtype: DType::Fp32 }
+    let keys = if tokens_per_key == 1 { max_model_len } else { max_model_len / Dim::param("tokens_per_key", tokens_per_key) };
+    NewOutput { name: format!("{name}.logits"), shape: vec![dsl::tensor_info(query).shape[0].clone(), Extent::Fixed(keys)], dtype: DType::Fp32 }
 }
 
 // ───────────────────────── decode indexer（投机验证）─────────────────────────
@@ -466,7 +507,7 @@ pub fn paged_index_logits_decode(name: &str, query: Tensor, weights: Tensor, ind
         tokens_per_key: decode.tokens_per_key,
         context: decode.logits_context,
     };
-    dsl::record_op(name, Box::new(op_description), vec![query, weights], vec![logits_output(name, query, indexer)], vec![])[0]
+    dsl::record_op(name, Box::new(op_description), vec![query, weights], vec![logits_output(name, query, indexer, decode.tokens_per_key)], vec![])[0]
 }
 
 struct PagedIndexLogitsDecodeOpDescription {
@@ -509,7 +550,7 @@ impl BuiltOp for BuiltPagedIndexLogitsDecodeOp {
 }
 
 /// decode 请求的 top-k：一次发射，每请求 rows_per_request 行。引擎按行数和 graph 模式
-/// 换 kernel 实现，每种实现一个调用、各在自己的 `dsl::when` 里，backend 由部署按调用名给。结果写进 indices（[`causal_tail_topk`]
+/// 换 kernel 实现，每种实现一个调用、各在自己的 `dsl::when` 里，backend 由部署按调用名给。结果写进 indices（和 [`causal_tail_topk`]
 /// 的输出里 decode 的行）。
 pub fn paged_index_topk_decode(name: &str, logits: Tensor, indices: Tensor, indexer: &TokenIndexer, decode: &DecodeIndexing) {
     let op_description = PagedIndexTopkDecodeOpDescription {
@@ -846,7 +887,8 @@ impl BuiltOp for BuiltSparseIndexRemapOp {
 // ───────────────────────── ShardQ ─────────────────────────
 
 /// ShardQ 的一次跨 rank 换分片（all-to-all）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum QueryShardExchange {
     /// 按头分片的 query [T, heads/tp, 宽] → 按 token 分片、头齐全 [T/tp, heads, 宽]。
     HeadsToTokens,
@@ -878,7 +920,8 @@ pub fn sparse_mla_shard_exchange(name: &str, input: Tensor, exchange: QueryShard
         row_count_source: exchanged_tokens,
     };
     let output = NewOutput { name: format!("{name}.output"), shape: vec![Extent::BatchRows(output_rows), Extent::Fixed(output_heads * head_width)], dtype: input_info.dtype };
-    dsl::record_op(name, Box::new(op_description), vec![input], vec![output], vec![])[0]
+    let math = OpMath::QueryShardExchange { direction: exchange, rank_count, heads_per_rank: heads_per_rank.get(), blocks_per_request: 2 * rank_count };
+    dsl::record_op_with_math(name, Box::new(op_description), math, vec![input], vec![output], vec![])[0]
 }
 
 struct SparseMlaShardExchangeOpDescription {
@@ -889,6 +932,9 @@ struct SparseMlaShardExchangeOpDescription {
 impl OpDescription for SparseMlaShardExchangeOpDescription {
     fn fold_key(&self) -> String {
         format!("sparse_mla_shard_q {:?} num_tokens={:?}", self.config, self.row_count_source)
+    }
+    fn operand_names(&self) -> OperandNames {
+        OperandNames { reads: &["input"], writes: &["output"] }
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut config = self.config.clone();

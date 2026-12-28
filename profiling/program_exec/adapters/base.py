@@ -82,6 +82,53 @@ class Launch:
     watched: Mapping[str, Any] = field(default_factory=dict)
 
 
+class Addresses:
+    """静态地址执行时（``static_executor.py``）当前调用的输出和 workspace 放在哪。"""
+
+    def output(self, operand: str, shape: Any, stride: Any, dtype: Any, part: str) -> Any:
+        """这个输出在静态地址上的视图。"""
+        raise NotImplementedError
+
+    def workspace(self, name: str) -> Any | None:
+        """这个调用声明的 workspace（uint8）；清单里没有这个名字时是 None。"""
+        raise NotImplementedError
+
+
+_addresses: Addresses | None = None
+
+
+def use_addresses(addresses: Addresses | None) -> None:
+    """之后的 ``run`` 都把输出写到 ``addresses`` 给的地方；None 恢复成各自分配。"""
+    global _addresses
+    _addresses = addresses
+
+
+def output_buffer(operand: str, template: Any, part: str = "") -> Any:
+    """引擎里由调用者分配的输出：平时就是 ``template``，静态执行时是形状和 stride 相同的静态视图。
+
+    ``part`` 是伴随数据的名字（``Value.aux`` 的键）。
+    """
+    if _addresses is None:
+        return template
+    return _addresses.output(operand, template.shape, template.stride(), template.dtype, part)
+
+
+def output_address(operand: str, shape: Any, dtype: Any) -> Any | None:
+    """引擎函数自己分配输出、但也接受 ``out=`` 时用：静态执行时是连续的静态视图，平时是 None。"""
+    if _addresses is None:
+        return None
+    stride = [1] * len(shape)
+    for axis in reversed(range(len(shape) - 1)):
+        stride[axis] = stride[axis + 1] * shape[axis + 1]
+    return _addresses.output(operand, shape, stride, dtype, "")
+
+
+def workspace_buffer(name: str, template: Any = None) -> Any:
+    """调用者给的 workspace：静态执行时是声明的那块静态地址，否则是 ``template``。"""
+    buffer = None if _addresses is None else _addresses.workspace(name)
+    return template if buffer is None else buffer
+
+
 def only_launch(call: Call) -> Mapping[str, Any]:
     """只有一个 slot、只发射一次的调用的参数。"""
     if len(call.slots) != 1 or len(call.slots[0].launches) != 1 or call.slots[0].repeat != 1:

@@ -1,6 +1,7 @@
 //! 部署：把一次迭代的输入变成 forward 用的批次。检查输入、短 append 归到哪边、被裁短的 verify 怎么跑都用原 arch 的
 //! `normalize_*`（`arch/glm52_vllm_nvfp4_dsa_moe.rs`），这里只换成 [`IterationBatch`]。
 
+use crate::arch::contract::{ArchGroupInput, SpeculativeArchInput, UnifiedArchInput};
 use crate::arch::glm52_vllm_nvfp4_dsa_moe::NormalizedGroup;
 use crate::unison::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use crate::worklet::vllm_glm52_dsa_attn_local::VllmGlm52DsaAttnLocalWorkletInput;
@@ -11,6 +12,10 @@ pub const ATTENTION: &str = "attention";
 pub const LOGITS_ROWS: RowCountSource = RowCountSource::Named("logits_rows");
 /// attention 批次里：decode 请求行数不齐、要先拼成等长再打分的行数；行数齐时为 0。
 pub const PADDED_DECODE_ROWS: RowCountSource = RowCountSource::Named("padded_decode_rows");
+/// Row counts the batches built here give (some only the named batch they are counted on).
+pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
+    LOGITS_ROWS, PADDED_DECODE_ROWS,
+];
 
 /// attention 批次里：indexer 的 prefill 那几步（取 key、打分、top-k）跑的 (前缀, 行数)。indexer 按上下文分片时和这个 rank 自己的
 /// prefill 请求不同，没有请求的 rank 也有活。
@@ -59,4 +64,17 @@ pub(crate) fn request_endpoint_batch(group: &NormalizedGroup, context_advance: u
     rows(group.request_count, group.request_count)
         .with_row_count("logits_rows", group.request_count)
         .with_named_batch(ATTENTION, attention.with_row_count("padded_decode_rows", 0).with_named_batch(INDEXER_PREFILL, IterationBatch::default()))
+}
+
+/// The verify pass as the target sees it: one decode entry per request, at its final KV length.
+pub(super) fn verify_batch(input: &SpeculativeArchInput) -> UnifiedArchInput {
+    let groups = input.groups.iter().map(|group| ArchGroupInput {
+        batch_tokens: group.batch_tokens,
+        prefill_tokens: group.prefill_tokens,
+        decode_tokens: group.decode_tokens,
+        prefill_chunk_pairs: group.prefill_chunk_pairs.clone(),
+        decode_kv_lens: group.decode_requests.iter().map(|request| request.kv_len).collect(),
+        total_kv_len: group.total_kv_len,
+    }).collect();
+    UnifiedArchInput { redistributed_prefix_tokens: Vec::new(), groups, tokens_per_source_rank: input.tokens_per_source_rank.clone(), back_pass: None }
 }

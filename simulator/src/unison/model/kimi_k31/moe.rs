@@ -124,9 +124,9 @@ impl LatentMoeBlock {
             MoeExchange::TensorParallel(_) => {
                 let (latent, quantized) = self.quantized_latent(input);
                 // 每个 rank 的部分和由后面的 all-reduce 相加；墙钟取最慢的 rank。
-                dsl::per_rank(rank_count, |rank| {
+                dsl::own_rank("moe.ranks", dsl::per_rank(rank_count, |rank| {
                     op::fused_moe(&format!("moe.routed_rank{rank}"), latent, quantized, NVFP4_GROUP, router_logits, self.experts[rank as usize], &self.routing, rank)
-                })[0]
+                }))
             }
             MoeExchange::ExpertParallel(group) => {
                 // 单组 top-k：读一行 logits，写 top_k 个 fp32 权重和 int32 ID（借 Fp32 表示 4 字节）。

@@ -60,6 +60,16 @@ fn kind_counts(tree: &CostTree) -> BTreeMap<String, (u32, u32)> {
 }
 
 #[test]
+fn the_kernels_of_a_step_are_listed() {
+    let (_, runs) = crate::unison::listing::collect(None, Default::default(), || {
+        let model = build_with(4, 16, SEQUENCE_LENGTHS[0], LayerFolding::AdjacentIdentical, &PerfApiBridge::structure_only());
+        let batch = model.micro_batch();
+        [model.forward_program(), model.backward_program(), model.optimizer_program()].map(|program| program.eval(&batch, &mut Vec::new(), &mut Vec::new()))
+    });
+    crate::unison::listing::assert_lists(&runs, &["forward", "backward", "optimizer"]);
+}
+
+#[test]
 fn records_and_compiles_both_expert_grids() {
     let bridge = PerfApiBridge::structure_only();
     for (expert_fsdp_size, expert_parallel_size) in EXPERT_GRIDS {
@@ -474,7 +484,7 @@ fn stash_is_layer_inputs_only() {
         let batch = model.micro_batch();
         let tokens = u64::from(batch.token_count);
         assert_eq!(tokens, u64::from(sequence_length / 8), "每 rank 的 token 数是 序列长度 / cp");
-        let layer_stash = report::storage_bytes(model.recording(), &model.stash().layer_value_ids(), &batch);
+        let layer_stash = report::storage_bytes(model.recording(), &model.stash().layer_value_ids(), &batch).unwrap();
         assert!(within_one_percent(layer_stash, 45 * 4 * 4096 * 2 * tokens), "序列 {sequence_length}：层 stash {layer_stash}");
     }
 }
@@ -541,7 +551,7 @@ fn print_memory_and_communication_summary() {
             let scheduled_step = report::scheduled_memory(recording, train_step, &batch, &fake_schedule(model.train_step_program(), 1.0));
             assert_eq!(scheduled_step.accuracy, report::MemoryAccuracy::Reliable);
             assert!(scheduled_backward.peak >= backward.peak, "按时间的峰值不应小于按顺序的峰值");
-            let stash = report::storage_bytes(recording, &model.stash().tensor_ids(), &batch);
+            let stash = report::storage_bytes(recording, &model.stash().tensor_ids(), &batch).unwrap();
             let (_, _, first_forward, first_backward) = FIRST_VERSION_PEAKS.iter()
                 .find(|(grid, length, _, _)| *grid == (expert_fsdp_size, expert_parallel_size) && *length == sequence_length).unwrap();
             println!("({expert_fsdp_size},{expert_parallel_size}){:<5} {:>7} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>8.2} {:>8.2} {:>7.2} {:>7.2} {:>6}", "",

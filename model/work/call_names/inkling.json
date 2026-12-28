@@ -1,0 +1,20 @@
+{
+  "arch_types": [
+    "inkling_vllm_nvfp4_rel_attn_moe"
+  ],
+  "calls": {
+    "log_scaling_tau.0": "log_scaling_tau",
+    "log_scaling_tau.1": "log_scaling_tau",
+    "log_scaling_tau.2": "log_scaling_tau",
+    "log_scaling_tau.3": "log_scaling_tau",
+    "log_scaling_tau.4": "log_scaling_tau",
+    "log_scaling_tau.5": "log_scaling_tau",
+    "log_scaling_tau.6": "log_scaling_tau",
+    "ffn.rs_sconv_ag_norm": "rs_sconv_ag_norm",
+    "moe.topk_weights_copy": "moe.topk_copy",
+    "moe.topk_ids_copy": "moe.topk_copy",
+    "moe.sinks.gate_up": "moe.sink.gate_up",
+    "moe.sinks.act_and_mul": "moe.sink.act_and_mul",
+    "moe.sinks.down": "moe.sink.down"
+  }
+}

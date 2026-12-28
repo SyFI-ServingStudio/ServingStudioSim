@@ -5,7 +5,7 @@ use crate::arch::glm52_model_cfg::Glm52ModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;
-use crate::unison::dsl::{self, Extent, Tensor};
+use crate::unison::dsl::{self, Approximation, Extent, Tensor};
 use crate::unison::op::{self, GemmOutput};
 
 use super::tensor_parallel::Hidden;
@@ -20,9 +20,8 @@ pub struct MtpEnds {
     hidden: Dim,
 }
 
-/// fp8 权重的输入：量化没有单独计价（同原 arch）。
 fn linear(name: &str, input: Tensor, weight: Tensor) -> Tensor {
-    let input = if weight.dtype() == input.dtype() { input } else { op::quantized_by_producer(&format!("{name}_input"), input, weight.dtype()) };
+    let input = op::approximate_dtype(&format!("{name}_input"), input, weight.dtype(), Approximation::PriceOnly("the quantization of this input is not priced"));
     op::gemm(name, input, weight.transposed(), GemmOutput::New)
 }
 
@@ -46,9 +45,10 @@ impl MtpEnds {
     pub fn combine_inputs(&self, previous_hidden: Tensor) -> Tensor {
         let row = |width: Dim| vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(width)];
         // token id 和位置各 8 字节；id 不计价来源，借 Fp32 表示 4 字节。
-        let token_ids = dsl::uninitialized_activation("mtp.token_ids", row(Dim::lit(2)), DType::Fp32, false);
+        // vLLM 的 speculator 在每一遍前发射一次，写好这一遍的 id 和位置；它读的上一遍采样的 token 没录。
+        let token_ids = dsl::omitted_writer("mtp.prepare_token_ids", &[], row(Dim::lit(2)), DType::Fp32, "writes this pass's input ids: the tokens the target or the previous pass sampled");
         let embedded = op::embedding_with_token_ids("mtp.token_embedding", token_ids, self.embedding);
-        let positions = dsl::uninitialized_activation("mtp.positions", row(Dim::lit(2)), DType::Fp32, false);
+        let positions = dsl::omitted_writer("mtp.prepare_positions", &[], row(Dim::lit(2)), DType::Fp32, "writes this pass's positions, in the launch that writes its input ids");
         let embedded = op::elementwise("mtp.position_zero_mask", &[embedded, positions], vec![self.hidden.clone()], DType::Bf16);
         let embedded = op::rms_norm("mtp.embedding_norm", embedded, self.embedding_norm, None);
         let previous = op::rms_norm("mtp.previous_hidden_norm", previous_hidden, self.previous_hidden_norm, None);

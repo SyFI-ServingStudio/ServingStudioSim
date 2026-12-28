@@ -1,16 +1,16 @@
-//! 对照原 arch，比较的办法同 [`minimax_m4::tests`](crate::unison::model::minimax_m4::tests)：两边每个 slot 按 (L1 kind, config 的值,
-//! Input) 归类，指标逐位相同、次数相同，再比较总和。
+//! 对照原 arch：两边每个 slot 按 (L1 kind, config 的值, Input) 归类，指标逐位相同、次数相同，再比较总和
+//! （[`arch_comparison`](crate::unison::model::arch_comparison)）。
 
 use std::path::Path;
 
 use super::*;
-use crate::arch::contract::ArchGroupInput;
+use crate::arch::contract::{ArchGroupInput, SpeculativeArchGroupInput, SpeculativeDecodeInput};
 use crate::arch::ergo_vllm_mxfp4_pp::{self as original_pp, ErgoPpParallel, ErgoVllmMxfp4PpStageModel};
 use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{self as original, ErgoBackends, DEFAULT_FUSED_AG_MIN_ROWS, DEFAULT_FUSED_RS_MIN_ROWS};
 use crate::common::Fabric;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::CostNode;
-use crate::unison::model::minimax_m4::tests::{assert_same, decodes, evaluate_iterwise, evaluate_speculative, groups_of, iterwise_input, speculative_input, Group};
+use crate::unison::model::arch_comparison::{self, tree_from, Evaluated};
 
 const MAX_MODEL_LEN: u32 = 1 << 20;
 
@@ -18,8 +18,8 @@ fn load_target() -> ErgoModelCfg {
     ErgoModelCfg::from_json(&Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/ergo_mxfp4.json")).unwrap()
 }
 
-fn load_draft() -> ErgoDsparkCfg {
-    ErgoDsparkCfg::from_json(&Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/ergo_dspark.json")).unwrap()
+fn load_draft() -> DsparkConfig {
+    DsparkConfig::from_json(&Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/ergo_dspark.json")).unwrap()
 }
 
 fn uniform_demand(model: &ErgoModelCfg) -> ExpertDemand {
@@ -88,6 +88,56 @@ fn both<Before, After>(name: &str, before: Result<Before, BuildError>, after: Re
 
 // ───────────────────────── 批次 ─────────────────────────
 
+/// One attention DP group: prefill chunks, and decode requests as (context, verify rows).
+#[derive(Clone, Default)]
+struct Group {
+    prefills: Vec<(u32, u32)>,
+    decodes: Vec<(u32, u32)>,
+}
+
+impl Group {
+    fn speculative(&self) -> SpeculativeArchGroupInput {
+        let prefill_tokens = self.prefills.iter().map(|chunk| chunk.1).sum();
+        let decode_tokens = self.decodes.iter().map(|decode| decode.1).sum();
+        SpeculativeArchGroupInput {
+            batch_tokens: prefill_tokens + decode_tokens,
+            prefill_tokens,
+            decode_tokens,
+            prefill_chunk_pairs: self.prefills.clone(),
+            decode_requests: self.decodes.iter().map(|&(kv_len, query_len)| SpeculativeDecodeInput { kv_len, query_len, committed_rows: 1 }).collect(),
+            total_kv_len: self.decodes.iter().map(|decode| decode.0).sum(),
+        }
+    }
+    fn iterwise(&self) -> ArchGroupInput {
+        let group = self.speculative();
+        ArchGroupInput {
+            batch_tokens: group.batch_tokens,
+            prefill_tokens: group.prefill_tokens,
+            decode_tokens: group.decode_tokens,
+            prefill_chunk_pairs: group.prefill_chunk_pairs,
+            decode_kv_lens: self.decodes.iter().map(|decode| decode.0).collect(),
+            total_kv_len: group.total_kv_len,
+        }
+    }
+}
+
+fn decodes(count: u32, first_context: u32, rows: u32) -> Vec<(u32, u32)> {
+    (0..count).map(|index| (first_context + 1009 * index, rows)).collect()
+}
+
+/// The pattern repeated over `count` groups.
+fn groups_of(pattern: &[Group], count: u16) -> Vec<Group> {
+    pattern.iter().cycle().take(count.into()).cloned().collect()
+}
+
+fn speculative_input(groups: &[Group], draft_tokens: u32) -> SpeculativeArchInput {
+    SpeculativeArchInput { draft_tokens, groups: groups.iter().map(Group::speculative).collect(), tokens_per_source_rank: vec![], dsa_cp: Vec::new() }
+}
+
+fn iterwise_input(groups: Vec<ArchGroupInput>) -> UnifiedArchInput {
+    UnifiedArchInput { redistributed_prefix_tokens: vec![], back_pass: None, tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups }
+}
+
 /// 纯 decode、纯 prefill、混合、空组、短 append、门槛和捕获尺寸两侧的行数、倾斜的全局 decode、被裁短的验证。
 fn batches(rows: u32) -> Vec<(String, Vec<Group>)> {
     let decode = |count: u32, first: u32| Group { prefills: vec![], decodes: decodes(count, first, rows) };
@@ -115,6 +165,31 @@ fn batches(rows: u32) -> Vec<(String, Vec<Group>)> {
 
 // ───────────────────────── 对照 ─────────────────────────
 
+/// The evaluation without inputs must give the same total.
+fn evaluate_iterwise(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInput) -> Evaluated {
+    let evaluated = Evaluated::iterwise(model, tree_from(model.cost_log_manifest()), input);
+    let plain = model.eval_iter(input, &mut Vec::new(), &mut Vec::new());
+    assert_eq!(format!("{plain:?}"), format!("{:?}", evaluated.total));
+    evaluated
+}
+
+fn evaluate_speculative(model: &dyn SpeculativeUnifiedModel, input: &SpeculativeArchInput) -> Evaluated {
+    model.check_input(input).unwrap();
+    let evaluated = Evaluated::new(tree_from(model.cost_log_manifest()), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(input, slots, scratch, inputs));
+    let plain = model.eval_speculative_iter(input, &mut Vec::new(), &mut Vec::new());
+    assert_eq!(format!("{plain:?}"), format!("{:?}", evaluated.total));
+    evaluated
+}
+
+/// Inputs of idle slots must match too.
+fn assert_same(context: &str, before: &Evaluated, after: &Evaluated, priced: bool) {
+    let idle = arch_comparison::assert_same(context, before, after);
+    assert!(idle.is_empty(), "{context}: 没执行的 slot 记的 Input 不同：{idle:?}");
+    if priced {
+        assert!(before.total.m.time_ms > 0.0, "{context}: 没有计到时间");
+    }
+}
+
 fn compare_without_draft(bridge: &PerfApiBridge, demand: &ExpertDemand, priced: bool) {
     let model = load_target();
     let mut compared = 0;
@@ -127,7 +202,7 @@ fn compare_without_draft(bridge: &PerfApiBridge, demand: &ExpertDemand, priced: 
         assert_eq!(format!("{:?}", before.kv_cache_layout()), format!("{:?}", after.kv_cache_layout()), "{name}");
         assert_eq!((before.gpus_per_replica(), before.num_attn_dp_groups(), before.num_attn_shards()), (after.gpus_per_replica(), after.num_attn_dp_groups(), after.num_attn_shards()));
         for (batch_name, pattern) in batches(1) {
-            let input = iterwise_input(groups_of(&pattern, parallel.dp_size).iter().map(Group::iterwise).collect(), vec![]);
+            let input = iterwise_input(groups_of(&pattern, parallel.dp_size).iter().map(Group::iterwise).collect());
             assert_same(&format!("{name} k=0 {batch_name}"), &evaluate_iterwise(&before, &input), &evaluate_iterwise(after, &input), priced);
         }
     }
@@ -135,7 +210,7 @@ fn compare_without_draft(bridge: &PerfApiBridge, demand: &ExpertDemand, priced: 
     assert!(compared > 0, "profile_db 缺行，一个部署都没比到");
 }
 
-fn compare_with_draft(deployments: Vec<(String, ErgoParallel)>, draft: &ErgoDsparkCfg, bridge: &PerfApiBridge, demand: &ExpertDemand, priced: bool) {
+fn compare_with_draft(deployments: Vec<(String, ErgoParallel)>, draft: &DsparkConfig, bridge: &PerfApiBridge, demand: &ExpertDemand, priced: bool) {
     let model = load_target();
     let mut compared = 0;
     for (name, parallel) in deployments {
@@ -192,7 +267,7 @@ fn compare_pipelines(bridge: &PerfApiBridge, demand: &ExpertDemand, priced: bool
             assert_eq!(format!("{:?}", before.kv_cache_layout()), format!("{:?}", after.kv_cache_layout()), "{context}");
             assert_eq!((before.gpus_per_replica(), before.num_attn_dp_groups(), before.num_attn_shards()), (after.gpus_per_replica(), after.num_attn_dp_groups(), after.num_attn_shards()));
             for (batch_name, pattern) in batches(1) {
-                let input = iterwise_input(vec![pattern[0].iterwise()], vec![]);
+                let input = iterwise_input(vec![pattern[0].iterwise()]);
                 assert_eq!(before.pipeline_send_bytes(&input), after.pipeline_send_bytes(&input), "{context}");
                 assert_same(&format!("{context} {batch_name}"), &evaluate_iterwise(before, &input), &evaluate_iterwise(after, &input), priced);
             }
@@ -222,8 +297,8 @@ fn rejected_groups() -> Vec<Vec<Group>> {
 fn rejected_iterwise_inputs() -> Vec<UnifiedArchInput> {
     let mut wrong_rows = ArchGroupInput { decode_kv_lens: vec![9], ..Group { prefills: vec![], decodes: vec![(9, 1)] }.iterwise() };
     wrong_rows.batch_tokens += 1;
-    rejected_groups().iter().map(|groups| iterwise_input(groups.iter().map(Group::iterwise).collect(), vec![]))
-        .chain([iterwise_input(vec![wrong_rows], vec![])]).collect()
+    rejected_groups().iter().map(|groups| iterwise_input(groups.iter().map(Group::iterwise).collect()))
+        .chain([iterwise_input(vec![wrong_rows])]).collect()
 }
 
 // ───────────────────────── 测试 ─────────────────────────
@@ -245,7 +320,7 @@ fn structure_matches_original_with_draft() {
     compare_with_draft(speculative_deployments(), &load_draft(), &bridge, &demand, false);
     // 不出满整块，和 MXFP8 的 draft 层。
     compare_with_draft(deployments(3), &load_draft(), &bridge, &demand, false);
-    let quantized = ErgoDsparkCfg { layer_dtype: DType::Mxfp8E4m3, ..load_draft() };
+    let quantized = DsparkConfig { layer_dtype: DType::Mxfp8E4m3, ..load_draft() };
     compare_with_draft(deployments(8), &quantized, &bridge, &demand, false);
 }
 
@@ -296,7 +371,7 @@ fn rejects_what_the_original_rejects() {
     }
     assert!(original::build_nospec("ergo".into(), &model, parallel(8, 1, 8), &demand, &bridge).is_err());
     assert!(build("ergo".into(), &model, None, parallel(8, 1, 8), &demand, folding, &bridge).is_err());
-    let unsupported_dtype = ErgoDsparkCfg { layer_dtype: DType::Fp8E4m3, ..load_draft() };
+    let unsupported_dtype = DsparkConfig { layer_dtype: DType::Fp8E4m3, ..load_draft() };
     for (draft, draft_tokens) in [(&draft, 0), (&draft, 9), (&unsupported_dtype, 8)] {
         assert!(original::build("ergo".into(), &model, draft, parallel(8, 1, draft_tokens), &demand, &bridge).is_err(), "原 k={draft_tokens}");
         assert!(build("ergo".into(), &model, Some(draft), parallel(8, 1, draft_tokens), &demand, folding, &bridge).is_err(), "k={draft_tokens}");
@@ -341,7 +416,7 @@ fn evaluation_time() {
         let groups = groups_of(&[mixed(1)], dp);
         let built = both(name, original::build_nospec(name.into(), &model, parallel(tp, dp, 0), &demand, &bridge), build(name.into(), &model, None, parallel(tp, dp, 0), &demand, folding, &bridge));
         if let Some((before, after)) = built {
-            compare_iterwise(name, &before, &after, &iterwise_input(groups.iter().map(Group::iterwise).collect(), vec![]));
+            compare_iterwise(name, &before, &after, &iterwise_input(groups.iter().map(Group::iterwise).collect()));
         }
         let built = both(name, original::build(name.into(), &model, &draft, parallel(tp, dp, 8), &demand, &bridge), build(name.into(), &model, Some(&draft), parallel(tp, dp, 8), &demand, folding, &bridge));
         if let Some((before, after)) = built {
@@ -355,7 +430,7 @@ fn evaluation_time() {
     let parallel = ErgoPpParallel { pp_size: 8, gpu_name: "NVIDIA B200".into(), max_model_len: MAX_MODEL_LEN, max_batch_tokens: 8192, cudagraph_capture_sizes: vec![], backends: ErgoBackends::default() };
     let built = both("pp8", original_pp::build("pp8".into(), &model, parallel.clone(), &demand, &bridge), pipeline::Pipeline::build("pp8".into(), &model, parallel, &demand, folding, &bridge));
     if let Some((before, after)) = built {
-        let input = iterwise_input(vec![mixed(1).iterwise()], vec![]);
+        let input = iterwise_input(vec![mixed(1).iterwise()]);
         for stage in [0, 1, 7] {
             compare_iterwise(&format!("pp8 stage{stage}"), before.stages()[stage].as_ref(), after.stages()[stage].as_ref(), &input);
         }

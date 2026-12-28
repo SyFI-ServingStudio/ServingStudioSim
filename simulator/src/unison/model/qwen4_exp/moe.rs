@@ -8,11 +8,12 @@ use crate::unison::batch::{BatchPredicate, RowCountSource};
 use crate::unison::dsl::{self, AsyncStream, Tensor};
 use crate::unison::op::math::RoutingRule;
 use crate::unison::op::{self, ExpertRouting, ExpertWeights, GemmOutput};
-use crate::worklet::deepseek_v41_common::SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD;
 
 use super::{linear_weight, ACTIVATION};
 
 const SHARED_EXPERTS_STREAM: AsyncStream = AsyncStream::new("shared_experts");
+/// vLLM's default: the shared experts overlap the routed ones up to this many rows.
+const SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: u32 = 256;
 /// `RoutingMethodType.Renormalize`，权重在 top-k 里重新归一化。
 const ROUTING_METHOD: &str = "renormalize_naive";
 

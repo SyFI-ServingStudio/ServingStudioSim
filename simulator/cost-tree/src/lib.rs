@@ -18,5 +18,5 @@ pub mod node;
 pub use attribution::{Attribution, TieBreak};
 pub use dag::{Block, BlockDag, BlockTimes};
 pub use fold::{aggregate, subtree_value, Duration, NodeValue, RankFold, Slowest};
-pub use manifest::{CostManifest, CostManifestDoc, CostManifestSection, LeafDesc};
+pub use manifest::{CostManifest, CostManifestDoc, CostManifestSection, LeafDesc, SlotOrigin};
 pub use node::{ContentionRule, CostNode, FlatCostNode};

@@ -4,11 +4,13 @@ use crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark::KimiK31ModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;
-use crate::unison::dsl::{self, Tensor};
+use crate::unison::dsl::{self, Approximation, Extent, Tensor};
 use crate::unison::op::{self, dsa::batched_gemm, DecodeContext, DecodeIndexing, GemmOutput, PagedIndexCache, QueryShardExchange, SparseLatentAttention, TokenIndexer};
 
 use super::batch::{cooperative_topk, graph_topk, persistent_topk, shard_q, PREFILL_SHARE, PREFILL_TOKENS};
+use crate::unison::model::query_shard::SHARED_PREFILL_ROWS;
 
+const FP8_SCORING: Approximation = Approximation::PriceOnly("the query is MXFP4; only the scoring kernels of an fp8 query are measured");
 const CACHE_BLOCK_SIZE: u32 = 64;
 
 /// vLLM `trtllm_gen_query_heads`：trtllm-gen 的 MLA 不收 64 到 128 之间的头数，补零到 128。
@@ -38,6 +40,11 @@ pub struct MlaAttentionBlock {
     sparse: SparseLatentAttention,
     tensor_parallel_size: u32,
     verify_width: u32,
+}
+
+/// 在 [`PREFILL_SHARE`] 上：这个 rank 分到的 prefill 行。ShardQ 时每个请求按 zigzag 分块，不是连续的一段。
+fn shared_rows(value: Tensor, name: &str) -> Tensor {
+    dsl::view_with_rows(value, RowCountSource::PaddedTokens, name)
 }
 
 impl MlaAttentionBlock {
@@ -74,6 +81,7 @@ impl MlaAttentionBlock {
                     append_scale_format: "ue8m0",
                     cache_format: "page_planar_fp8_fp32_scale",
                 },
+                prefill_budget: None,
             },
             sparse: SparseLatentAttention {
                 latent_dim: kv_lora.clone(),
@@ -127,14 +135,16 @@ impl MlaAttentionBlock {
         let weights = dsl::part(key_and_weights, "weights");
         let query = op::gemm("mla.index_wq", q_a, self.index_wq.transposed(), GemmOutput::New);
         op::dsa_index_cache_append("mla.index_cache_append", dsl::part(key_and_weights, "key"), indexer.cache);
-        // MXFP4 query：e2m1 每元素半字节，每 32 个元素一个 ue8m0 scale。下面的打分 kernel 用 fp8 的行代替。
+        // MXFP4 query：e2m1 每元素半字节，每 32 个元素一个 ue8m0 scale。
         let quantized_width = indexer.heads.clone() * (indexer.head_dim.clone() / 2 + indexer.head_dim.clone() / 32);
         let query = op::elementwise("mla.index_q_quant", &[query], vec![quantized_width], DType::Fp8E4m3);
-        let indices = dsl::on_batch(PREFILL_SHARE, || {
-            let logits = op::causal_tail_mqa_logits("mla.index_prefill_logits", query, weights, indexer);
-            op::causal_tail_topk("mla.index_prefill_topk", logits, indexer)
+        let indices = dsl::uninitialized_activation("mla.token_indices", vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(Dim::param("index_topk", indexer.top_k))], DType::Fp32, false);
+        dsl::on_batch(PREFILL_SHARE, || {
+            let logits = op::causal_tail_mqa_logits("mla.index_prefill_logits", shared_rows(query, "mla.shared_index_query"), shared_rows(weights, "mla.shared_index_weights"), indexer)
+                .approximated(FP8_SCORING);
+            op::causal_tail_topk("mla.index_prefill_topk", logits, shared_rows(indices, "mla.shared_indices"), indexer);
         });
-        let logits = op::paged_index_logits_decode("mla.index_decode_logits", query, weights, indexer, &self.decode_indexing());
+        let logits = op::paged_index_logits_decode("mla.index_decode_logits", query, weights, indexer, &self.decode_indexing()).approximated(FP8_SCORING);
         for (name, runs) in [("mla.index_decode_topk", cooperative_topk()), ("mla.index_decode_topk_persistent", persistent_topk()), ("mla.index_decode_topk_graph", graph_topk())] {
             dsl::when(&runs, || op::paged_index_topk_decode(name, logits, indices, indexer, &self.decode_indexing()));
         }
@@ -160,16 +170,18 @@ impl MlaAttentionBlock {
         let by_tokens = dsl::when(&shard_q(), || {
             let rank_count = self.tensor_parallel_size;
             let all_heads_query = op::sparse_mla_shard_exchange("mla.shard_q", query, QueryShardExchange::HeadsToTokens, rank_count, self.heads.clone(),
-                latent_width.clone(), PREFILL_TOKENS, RowCountSource::Tokens);
+                latent_width.clone(), PREFILL_TOKENS, SHARED_PREFILL_ROWS);
             let gathered_heads = self.heads.clone() * rank_count;
             let padded_heads = trtllm_gen_query_heads(&gathered_heads);
             let all_heads_output = dsl::on_batch(PREFILL_SHARE, || {
+                // 换过来的就是这个 rank 的行，从头排起。
+                let all_heads_query = dsl::view_leading_rows(all_heads_query, RowCountSource::Tokens, "mla.shared_query");
                 let padded_query = if padded_heads == gathered_heads {
                     all_heads_query
                 } else {
                     op::elementwise("mla.shard_q_pad_heads", &[all_heads_query], vec![padded_heads.clone() * latent_width.clone()], DType::Fp8E4m3)
                 };
-                op::sparse_mla_prefill("mla.sparse_prefill_shard_q", padded_query, indices, padded_heads.clone(), &self.sparse)
+                op::sparse_mla_prefill("mla.sparse_prefill_shard_q", padded_query, shared_rows(indices, "mla.shared_slots"), padded_heads.clone(), &self.sparse)
             });
             op::sparse_mla_shard_exchange("mla.unshard_out", all_heads_output, QueryShardExchange::TokensToHeads, rank_count, self.heads.clone(),
                 self.kv_lora.clone(), PREFILL_TOKENS, RowCountSource::PaddedTokens)

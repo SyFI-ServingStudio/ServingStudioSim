@@ -280,6 +280,8 @@ pub fn kda_packed_prefill(name: &str, qkv: Tensor, beta: Tensor, gate: Tensor, d
             num_heads: heads,
             head_dim,
             dtype: qkv_info.dtype,
+            many_decodes: false,
+            strided_qkv: false,
         },
     };
     dsl::record_op_with_math(name, Box::new(op_description), decay.math(), vec![qkv, beta, gate, decay.a_log, decay.dt_bias, state], vec![], vec![output, state]);

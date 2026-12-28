@@ -5,14 +5,14 @@
 //! 调用前缀：`op::` 发射 L1 kernel；`dsl::` 是这里的零成本原语。
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Debug;
 
 pub use unison_derive::{program, Stash};
 
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
-use crate::unison::batch::{BatchPath, BatchPredicate, BatchStep, RowCountSource};
+use crate::unison::batch::{BatchPath, BatchPredicate, BatchStep, IterationBatch, RowCountSource};
 use crate::unison::op::math::OpMath;
 use crate::unison::op::OpDescription;
 
@@ -39,27 +39,63 @@ impl Tensor {
 }
 
 /// shape 的一维：每迭代变化的行数（符号），或带公式来源的常数。
-#[derive(Clone, PartialEq, Eq, Debug)]
+///
+/// A row dimension belongs to the batch in use where it was written. Making a tensor turns `BatchRows` into `BatchRowsOn`
+/// that batch, and an op that copies a dimension from its input copies the batch with it.
+#[derive(Clone, Eq, Debug)]
 pub enum Extent {
+    /// Rows of the batch in use here.
     BatchRows(RowCountSource),
+    /// Rows of the batch at this path; the form in every recorded shape.
+    BatchRowsOn(RowCountSource, BatchPath),
     Fixed(Dim),
 }
+/// Two row dimensions are equal when they name the same count, whichever batch it is taken from.
+impl PartialEq for Extent {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Extent::Fixed(dim), Extent::Fixed(other)) => dim == other,
+            (Extent::Fixed(_), _) | (_, Extent::Fixed(_)) => false,
+            _ => self.row_count_source() == other.row_count_source(),
+        }
+    }
+}
 impl Extent {
+    /// The size in this iteration, or None when the deployment did not give this row count.
+    pub fn resolve(&self, batch: &IterationBatch) -> Option<u32> {
+        match self {
+            Extent::BatchRows(source) => batch.find_row_count(*source),
+            Extent::BatchRowsOn(source, path) => batch.find_at_path(path)?.find_row_count(*source),
+            Extent::Fixed(dim) => Some(dim.get()),
+        }
+    }
+    /// Equal, and rows are taken from the same batch.
+    pub fn same_on_every_batch(&self, other: &Extent) -> bool {
+        let batch_path = |extent: &Extent| if let Extent::BatchRowsOn(_, path) = extent { Some(path.clone()) } else { None };
+        self == other && batch_path(self) == batch_path(other)
+    }
+
+    fn on_batch_in_use(self, path: &BatchPath) -> Extent {
+        match self {
+            Extent::BatchRows(source) => Extent::BatchRowsOn(source, path.clone()),
+            recorded => recorded,
+        }
+    }
     pub fn label(&self) -> String {
         match self {
-            Extent::BatchRows(source) => format!("{source:?}"),
+            Extent::BatchRows(source) | Extent::BatchRowsOn(source, _) => format!("{source:?}"),
             Extent::Fixed(dim) => dim.get().to_string(),
         }
     }
     pub fn fixed(&self) -> &Dim {
         match self {
             Extent::Fixed(dim) => dim,
-            Extent::BatchRows(source) => panic!("维度是每迭代的 {source:?}，不是常数"),
+            Extent::BatchRows(source) | Extent::BatchRowsOn(source, _) => panic!("维度是每迭代的 {source:?}，不是常数"),
         }
     }
     pub fn row_count_source(&self) -> RowCountSource {
         match self {
-            Extent::BatchRows(source) => *source,
+            Extent::BatchRows(source) | Extent::BatchRowsOn(source, _) => *source,
             Extent::Fixed(dim) => panic!("维度是常数 {dim}，不是每迭代的行数"),
         }
     }
@@ -95,6 +131,16 @@ impl TensorKind {
     }
 }
 
+/// Which row of its base a [`View::WithRows`] starts at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FirstRow {
+    /// The model does not say, and the rows may not be consecutive (the last token of each request).
+    Unstated,
+    Zero,
+    /// After this many rows.
+    After(Extent),
+}
+
 /// 视图：不分配存储，读视图等于读它底下的存储。
 #[derive(Clone, Debug)]
 pub enum View {
@@ -103,9 +149,9 @@ pub enum View {
     /// 同一块存储的另一个名字。
     Alias { base: Tensor },
     /// 同一块存储按另一种行数看（每个请求的最后一个 token、CUDA graph 补齐的行），不计价。
-    WithRows { base: Tensor },
-    /// 两个条件分支的汇合：谓词成立时是 when_true，否则是 when_false。
-    Select { when_true: Tensor, when_false: Tensor },
+    WithRows { base: Tensor, first_row: FirstRow },
+    /// 两个条件分支的汇合：谓词在 batch_path 那份批次上成立时是 when_true，否则是 when_false。
+    Select { predicate: BatchPredicate, batch_path: BatchPath, when_true: Tensor, when_false: Tensor },
 }
 
 #[derive(Clone, Debug)]
@@ -138,6 +184,20 @@ impl TensorInfo {
     pub fn fixed_element_count(&self) -> u64 {
         self.shape.iter().map(|extent| u64::from(extent.fixed().get())).product()
     }
+}
+
+/// A buffer the engine allocates beside a tensor and hands on with it, such as the scales of a quantized one. No call names it as an
+/// operand; it lives with the tensor, or until the next one attached to that tensor replaces it.
+#[derive(Clone, Debug)]
+pub struct AttachedBuffer {
+    pub tensor: Tensor,
+    pub name: String,
+    /// The recorded call that writes it. None: it is loaded with the tensor.
+    pub call: Option<usize>,
+    /// None: not known.
+    pub bytes_per_row: Option<u64>,
+    /// The tensor's rows are rounded up to a multiple of this.
+    pub row_multiple: u32,
 }
 
 /// 调用的种类。
@@ -173,6 +233,13 @@ pub struct RecordedCall {
     pub op_description: Option<Box<dyn OpDescription>>,
     /// 算的是什么、常数是多少；只有导出读它。op 没说明的是 None。
     pub math: Option<OpMath>,
+    /// What the blueprint may not copy from this call: (call name, how it differs from the engine). More than one only when the call
+    /// was merged from several (`op::repeat`).
+    pub approximations: Vec<(String, Approximation)>,
+    /// Something the reader must know although the step is exact, e.g. which launch converts the dtype.
+    pub note: Option<&'static str>,
+    /// Set on the call [`own_rank`] or [`one_rank_for_all`] records.
+    pub rank_choice: Option<RankChoice>,
     pub layer_index: Option<usize>,
     /// 所在 `dsl::in_micro_batch` 的 micro-batch 编号。
     pub micro_batch_index: Option<usize>,
@@ -184,6 +251,23 @@ pub struct RecordedCall {
     pub include_in_total: bool,
     /// 求值时用哪份批次：外面各层 `dsl::per_rank_with_local_batch` / [`on_batch`] 连成的路径。
     pub batch_path: BatchPath,
+}
+
+/// The outputs [`own_rank`] was given, by rank: the program goes on with the first rank's, rank r with `ranks[r]`.
+#[derive(Clone, Debug)]
+pub struct OwnOutputs {
+    /// The rank regions the call was in, outermost first.
+    pub enclosing_regions: Vec<usize>,
+    pub ranks: Vec<Vec<Tensor>>,
+}
+
+/// What the first rank's tensors stand for when the program goes on outside a rank region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RankChoice {
+    /// Every rank goes on with its own tensors: rank 3 reads what rank 3 wrote.
+    Own,
+    /// One rank is priced in place of all of them.
+    Representative,
 }
 
 /// 一个程序：独立编译出 cost tree 和内存时间线。程序之间只通过输出端口传张量。
@@ -204,6 +288,24 @@ pub struct SegmentVariant {
     pub layer_index: Option<usize>,
 }
 
+/// How a recorded call differs from what the engine runs. Set on one call: by its op, or with [`Tensor::approximated`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Approximation {
+    /// The engine runs this step as written; only its price is borrowed from another kernel, estimated or left out.
+    PriceOnly(&'static str),
+    /// The recording does not say what the engine runs here. Nobody can write the step from the blueprint.
+    Undefined(&'static str),
+}
+
+/// Two element counts that only the batch can compare, checked on every evaluated iteration in which `predicates` hold.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ElementCountCheck {
+    pub name: String,
+    pub program_index: usize,
+    pub predicates: Vec<(BatchPredicate, BatchPath)>,
+    pub shapes: [Vec<Extent>; 2],
+}
+
 /// 录制结果：所有张量、调用和程序。
 pub struct Recording {
     /// 部署的 GPU：op 签名写进 L1 config 的 `gpu_name`。候选 backend 不在录制里，编译时由
@@ -212,6 +314,9 @@ pub struct Recording {
     pub tensors: Vec<TensorInfo>,
     pub calls: Vec<RecordedCall>,
     pub programs: Vec<Program>,
+    /// Row counts the deployment promises to give with every batch ([`provide_row_counts`]).
+    pub provided_row_counts: BTreeSet<&'static str>,
+    pub element_count_checks: Vec<ElementCountCheck>,
     current_program: Option<usize>,
     current_layer: Option<usize>,
     current_micro_batch: Option<usize>,
@@ -222,6 +327,9 @@ pub struct Recording {
     regions: usize,
     /// 每个 [`variant`] 段选了哪条，按录制次序。
     pub segment_variants: Vec<SegmentVariant>,
+    /// Of every [`own_rank`]; other than the listing, nothing reads the later ranks' tensors.
+    pub own_outputs: Vec<OwnOutputs>,
+    pub attached_buffers: Vec<AttachedBuffer>,
     part_cache: HashMap<(Tensor, String), Tensor>,
     parameter_gradient_buffers: HashMap<Tensor, Tensor>,
 }
@@ -230,11 +338,33 @@ impl Recording {
     pub fn tensor_info(&self, id: Tensor) -> &TensorInfo {
         &self.tensors[id.0]
     }
+    /// A copy without what the ops say (config, Input), only their math: enough for the accounts of `report` and `listing`.
+    pub(crate) fn without_ops(&self) -> Recording {
+        let calls = self.calls.iter().map(|call| RecordedCall {
+            kind: call.kind, name: call.name.clone(), reads: call.reads.clone(), writes: call.writes.clone(), op_description: None, math: call.math.clone(),
+            approximations: call.approximations.clone(), note: call.note, rank_choice: call.rank_choice, layer_index: call.layer_index, micro_batch_index: call.micro_batch_index, program_index: call.program_index, scopes: call.scopes.clone(),
+            predicates: call.predicates.clone(), include_in_total: call.include_in_total, batch_path: call.batch_path.clone(),
+        }).collect();
+        Recording {
+            gpu_name: self.gpu_name.clone(), tensors: self.tensors.clone(), calls, programs: self.programs.clone(),
+            current_program: None, current_layer: None, current_micro_batch: None, current_scopes: Vec::new(), current_predicates: Vec::new(),
+            excluded_depth: 0, current_batch_path: Vec::new(), regions: self.regions, segment_variants: self.segment_variants.clone(), own_outputs: self.own_outputs.clone(), attached_buffers: self.attached_buffers.clone(),
+            part_cache: HashMap::new(), parameter_gradient_buffers: HashMap::new(),
+            element_count_checks: Vec::new(), provided_row_counts: self.provided_row_counts.clone(),
+        }
+    }
+    /// What a view shows on this batch: its base, or the side of a select that `batch` takes. None for a storage.
+    pub(crate) fn viewed_on(&self, id: Tensor, batch: &IterationBatch) -> Option<Tensor> {
+        self.tensor_info(id).view.as_ref().map(|view| match view {
+            View::Part { base } | View::Alias { base } | View::WithRows { base, .. } => *base,
+            View::Select { predicate, batch_path, when_true, when_false } => if predicate.is_met(batch.at_path(batch_path)) { *when_true } else { *when_false },
+        })
+    }
     /// 视图底下真正占存储的张量。
     pub fn storage_of(&self, id: Tensor) -> Tensor {
         match &self.tensor_info(id).view {
             None => id,
-            Some(View::Part { base }) | Some(View::Alias { base }) | Some(View::WithRows { base }) => self.storage_of(*base),
+            Some(View::Part { base }) | Some(View::Alias { base }) | Some(View::WithRows { base, .. }) => self.storage_of(*base),
             // 两个分支写不同的存储；汇合张量本身不分配，按 when_true 一侧计。
             Some(View::Select { when_true, .. }) => self.storage_of(*when_true),
         }
@@ -252,6 +382,13 @@ thread_local! {
 
 /// 录制 region 里的一切，返回录制结果。`gpu_name` 是部署的 GPU。
 pub fn record(gpu_name: &str, region: impl FnOnce()) -> Recording {
+    /// Clears the recording when `region` panics, so the thread can record again.
+    struct ClearOnExit;
+    impl Drop for ClearOnExit {
+        fn drop(&mut self) {
+            RECORDING.with(|recording| recording.borrow_mut().take());
+        }
+    }
     RECORDING.with(|recording| {
         let mut slot = recording.borrow_mut();
         assert!(slot.is_none(), "record 不能嵌套");
@@ -260,6 +397,8 @@ pub fn record(gpu_name: &str, region: impl FnOnce()) -> Recording {
             tensors: Vec::new(),
             calls: Vec::new(),
             programs: Vec::new(),
+            provided_row_counts: BTreeSet::new(),
+            element_count_checks: Vec::new(),
             current_program: None,
             current_layer: None,
             current_micro_batch: None,
@@ -269,10 +408,13 @@ pub fn record(gpu_name: &str, region: impl FnOnce()) -> Recording {
             current_batch_path: Vec::new(),
             regions: 0,
             segment_variants: Vec::new(),
+            own_outputs: Vec::new(),
+            attached_buffers: Vec::new(),
             part_cache: HashMap::new(),
             parameter_gradient_buffers: HashMap::new(),
         });
     });
+    let _clear = ClearOnExit;
     region();
     RECORDING.with(|recording| recording.borrow_mut().take().unwrap())
 }
@@ -336,12 +478,23 @@ impl<Inner: Stash> Stash for Vec<Inner> {
         self.iter().flat_map(Stash::tensor_ids).collect()
     }
 }
+impl Stash for () {
+    fn tensor_ids(&self) -> Vec<Tensor> {
+        Vec::new()
+    }
+}
+impl<First: Stash, Second: Stash> Stash for (First, Second) {
+    fn tensor_ids(&self) -> Vec<Tensor> {
+        [self.0.tensor_ids(), self.1.tensor_ids()].concat()
+    }
+}
 
 // ───── 张量 ─────
 
 fn new_tensor(name: &str, shape: Vec<Extent>, dtype: DType, kind: TensorKind) -> Tensor {
     with_recording(|recording| {
         let program_index = if kind.is_resident() { None } else { recording.current_program };
+        let shape = shape.into_iter().map(|extent| extent.on_batch_in_use(&recording.current_batch_path)).collect();
         recording.tensors.push(TensorInfo { name: name.to_string(), shape, dtype, checkpoint_dtype: None, kind, view: None, parts: Vec::new(), is_gradient: false, program_index });
         Tensor(recording.tensors.len() - 1)
     })
@@ -422,12 +575,27 @@ pub fn alias(base: Tensor, local: &str) -> Tensor {
 /// 同一块存储按另一种行数看（零成本视图，不计价）：lm_head 只取每个请求的最后一个 token（`RowCountSource::Requests`）；
 /// CUDA graph 里补齐的行（`RowCountSource::PaddedTokens`）进出 graph 之外的 attention 时取真实行（`RowCountSource::Tokens`）。
 pub fn view_with_rows(base: Tensor, row_count_source: RowCountSource, local: &str) -> Tensor {
+    view_of_rows(base, row_count_source, FirstRow::Unstated, local)
+}
+
+/// The first rows of `base`: the decode rows, or the used part of a buffer.
+pub fn view_leading_rows(base: Tensor, row_count_source: RowCountSource, local: &str) -> Tensor {
+    view_of_rows(base, row_count_source, FirstRow::Zero, local)
+}
+
+/// The rows of `base` after its first `skipped` rows: the prefill rows, after the decode rows.
+pub fn view_rows_after(base: Tensor, skipped: RowCountSource, row_count_source: RowCountSource, local: &str) -> Tensor {
+    let skipped = with_recording(|recording| Extent::BatchRowsOn(skipped, recording.current_batch_path.clone()));
+    view_of_rows(base, row_count_source, FirstRow::After(skipped), local)
+}
+
+fn view_of_rows(base: Tensor, row_count_source: RowCountSource, first_row: FirstRow, local: &str) -> Tensor {
     let base_info = tensor_info(base);
     let mut shape = base_info.shape.clone();
     shape[0] = Extent::BatchRows(row_count_source);
     let id = new_tensor(&layer_qualified_name(local), shape, base_info.dtype, base_info.kind);
     with_recording(|recording| {
-        recording.tensors[id.0].view = Some(View::WithRows { base });
+        recording.tensors[id.0].view = Some(View::WithRows { base, first_row });
         recording.tensors[id.0].is_gradient = base_info.is_gradient;
     });
     id
@@ -438,6 +606,11 @@ pub fn view_with_rows(base: Tensor, row_count_source: RowCountSource, local: &st
 pub fn view_row_chunk(base: Tensor, chunk_tokens: u32, local: &str) -> Tensor {
     assert_eq!(tensor_info(base).row_count_source(), RowCountSource::Tokens, "{local}: 只能按块看 Tokens 行的张量");
     view_with_rows(base, RowCountSource::TokenChunk { chunk_tokens }, local)
+}
+
+/// [`Recording::storage_of`] of the recording under way.
+pub fn storage_of(id: Tensor) -> Tensor {
+    with_recording(|recording| recording.storage_of(id))
 }
 
 /// 一块先建名字、之后由调用原地写满的激活（例如分块 dgrad 一块块写进的完整输入梯度）。不录调用：内存账里它在第一个写它的
@@ -531,7 +704,8 @@ pub fn select(predicate: &BatchPredicate, when_true: Tensor, when_false: Tensor,
     assert_eq!(true_info.dtype, false_info.dtype, "{local}: 两个分支的 dtype 不同");
     let id = new_tensor(&layer_qualified_name(local), true_info.shape, true_info.dtype, TensorKind::Activation);
     with_recording(|recording| {
-        recording.tensors[id.0].view = Some(View::Select { when_true, when_false });
+        let batch_path = recording.current_batch_path.clone();
+        recording.tensors[id.0].view = Some(View::Select { predicate: predicate.clone(), batch_path, when_true, when_false });
         recording.tensors[id.0].is_gradient = true_info.is_gradient || false_info.is_gradient;
     });
     id
@@ -567,6 +741,14 @@ pub fn per_rank_with_local_batch<Output>(ranks: u32, mut region: impl FnMut(u32)
     }).collect()
 }
 
+/// The rows of rank `rank_index`'s own batch, for an op that runs once on the whole batch and writes one tensor per rank.
+/// Inside `per_rank_with_local_batch`, `BatchRows` already means the same.
+pub fn rank_rows(row_count_source: RowCountSource, rank_index: u32) -> Extent {
+    let mut path = with_recording(|recording| recording.current_batch_path.clone());
+    path.push(BatchStep::Rank(rank_index));
+    Extent::BatchRowsOn(row_count_source, path)
+}
+
 /// region 里的调用在部署给的另一份批次上求值（[`IterationBatch::with_named_batch`](crate::unison::batch::IterationBatch::with_named_batch)）：
 /// 只换行数、请求列表和条件，不改变先后和并行关系。名字相对当前批次找，所以写在 rank 区域里取的是这个 rank 的那份。
 pub fn on_batch<Output>(name: &'static str, region: impl FnOnce() -> Output) -> Output {
@@ -578,6 +760,136 @@ fn with_batch_step<Output>(step: BatchStep, region: impl FnOnce() -> Output) -> 
     let output = region();
     with_recording(|recording| recording.current_batch_path.pop());
     output
+}
+
+// ───── Leaving a rank region ─────
+
+/// Every rank goes on with its own output of the region: `outputs[rank]` on that rank. The program is written once, so the returned
+/// tensors are rank 0's; they never mean that the other ranks read rank 0. Every rank is priced in its own `per_rank` branch. If the
+/// shapes are not provably the same (they differ, or each rank counts rows on its own batch), the step is marked as an approximation.
+pub fn own_rank<Output: Stash>(name: &str, outputs: Vec<Output>) -> Output {
+    let same_tensor = |(left, right): (Tensor, Tensor)| {
+        let (left, right) = (tensor_info(left), tensor_info(right));
+        left.dtype == right.dtype && left.shape.len() == right.shape.len()
+            && left.shape.iter().zip(&right.shape).all(|(extent, other)| extent.same_on_every_batch(other))
+    };
+    let same_shapes = outputs.windows(2).all(|pair| {
+        let (left, right) = (pair[0].tensor_ids(), pair[1].tensor_ids());
+        left.len() == right.len() && left.into_iter().zip(right).all(same_tensor)
+    });
+    let ranks: Vec<Vec<Tensor>> = outputs.iter().map(Stash::tensor_ids).collect();
+    let own = outputs.into_iter().next().expect("at least one rank");
+    with_recording(|recording| {
+        let enclosing_regions = recording.current_scopes.iter().filter_map(|scope| match scope {
+            Scope::Rank { region_id, .. } => Some(*region_id),
+            Scope::Async { .. } => None,
+        }).collect();
+        recording.own_outputs.push(OwnOutputs { enclosing_regions, ranks });
+    });
+    record_rank_choice(name, own.tensor_ids(), RankChoice::Own);
+    if !same_shapes {
+        approximate_last_call(Approximation::PriceOnly("the ranks' tensors are not provably the same shape; the next step is priced on the first rank's"));
+    }
+    own
+}
+
+/// Goes on with one rank's tensor although the ranks differ or only one of them is priced. Marked with the reason.
+pub fn one_rank_for_all(name: &str, representative: Tensor, approximation: Approximation) -> Tensor {
+    record_rank_choice(name, vec![representative], RankChoice::Representative);
+    approximate_last_call(approximation);
+    representative
+}
+
+fn record_rank_choice(name: &str, tensors: Vec<Tensor>, choice: RankChoice) {
+    record_call(CallKind::Identity, name, tensors, Vec::new(), None);
+    with_recording(|recording| recording.calls.last_mut().expect("a call was just recorded").rank_choice = Some(choice));
+}
+
+// ───── Approximations ─────
+
+impl Tensor {
+    /// Marks the call that wrote this tensor ([`Approximation`]); replaces the mark its op set.
+    pub fn approximated(self, approximation: Approximation) -> Tensor {
+        with_recording(|recording| {
+            let storage = recording.storage_of(self);
+            let writer = recording.calls.iter().rposition(|call| call.writes.iter().any(|&written| recording.storage_of(written) == storage));
+            mark(&mut recording.calls[writer.expect("no call writes this tensor")], approximation);
+        });
+        self
+    }
+}
+
+/// [`Tensor::approximated`] for the call just recorded, when it has no output to hang it on.
+pub fn approximate_last_call(approximation: Approximation) {
+    with_recording(|recording| mark(recording.calls.last_mut().expect("a call was just recorded"), approximation));
+}
+
+fn mark(call: &mut RecordedCall, approximation: Approximation) {
+    let (Approximation::PriceOnly(reason) | Approximation::Undefined(reason)) = approximation;
+    assert!(!reason.trim().is_empty(), "{}: an approximation needs a reason", call.name);
+    call.approximations.retain(|(name, _)| *name != call.name);
+    call.approximations.push((call.name.clone(), approximation));
+}
+
+/// What the recording says about a kernel priced by the bytes it reads and writes: with [`OpMath`] or a signature that says what it
+/// computes only the price is an estimate, otherwise nothing but the bytes is known.
+pub const PRICED_BY_BYTES: Approximation = Approximation::PriceOnly("priced by the bytes it reads and writes per row, the kernel itself is not measured");
+pub const ONLY_BYTES_KNOWN: Approximation = Approximation::Undefined("only the bytes read and written per row are recorded, not what the kernel computes");
+
+/// A launch the engine runs here and the recording leaves out, with what it does. `reads` place it in the data flow; it has no slot.
+pub fn omitted_launch(name: &str, reads: &[Tensor], what: &'static str) {
+    record_call(CallKind::Identity, name, reads.to_vec(), Vec::new(), None);
+    approximate_last_call(Approximation::Undefined(what));
+}
+
+/// [`omitted_launch`] whose output a recorded call reads: a new tensor, with where the engine gets it in `what`. For what the engine
+/// hands to the program use [`input_port`].
+pub fn omitted_writer(name: &str, reads: &[Tensor], shape: Vec<Extent>, dtype: DType, what: &'static str) -> Tensor {
+    let output = uninitialized_activation(&format!("{name}.output"), shape, dtype, false);
+    record_call(CallKind::Identity, name, reads.to_vec(), vec![output], None);
+    approximate_last_call(Approximation::Undefined(what));
+    output
+}
+
+/// The call just recorded replaces calls that carried these approximations (`op::fastest`, `op::repeat`).
+pub fn inherit_approximations(approximations: Vec<(String, Approximation)>) {
+    with_recording(|recording| recording.calls.last_mut().expect("a call was just recorded").approximations.extend(approximations));
+}
+
+pub fn set_note(note: &'static str) {
+    with_recording(|recording| recording.calls.last_mut().expect("a call was just recorded").note = Some(note));
+}
+
+// ───── Checks that need the batch ─────
+
+/// The deployment promises that every batch gives these row counts where they are used. Building a program that uses a
+/// [`RowCountSource::Named`] not listed here fails; listing one that no call uses is fine.
+pub fn provide_row_counts(row_counts: &[RowCountSource]) {
+    let names = row_counts.iter().filter_map(|source| if let RowCountSource::Named(name) = source { Some(*name) } else { None });
+    with_recording(|recording| recording.provided_row_counts.extend(names));
+}
+
+/// Compares two shapes' element counts whenever a batch is evaluated (see [`ElementCountCheck`]).
+pub fn check_element_count_per_batch(name: &str, shapes: [Vec<Extent>; 2]) {
+    with_recording(|recording| {
+        let shapes = shapes.map(|shape| shape.into_iter().map(|extent| extent.on_batch_in_use(&recording.current_batch_path)).collect());
+        let check = ElementCountCheck {
+            name: layer_qualified(recording, name),
+            program_index: recording.current_program.expect("a check belongs to a program"),
+            predicates: recording.current_predicates.clone(),
+            shapes,
+        };
+        recording.element_count_checks.push(check);
+    });
+}
+
+/// `[Tokens, heads*head_dim=8192]`.
+pub fn shape_label(shape: &[Extent]) -> String {
+    let labels: Vec<String> = shape.iter().map(|extent| match extent {
+        Extent::BatchRows(source) | Extent::BatchRowsOn(source, _) => format!("{source:?}"),
+        Extent::Fixed(dim) => format!("{dim:?}"),
+    }).collect();
+    format!("[{}]", labels.join(", "))
 }
 
 // ───── 异步 stream ─────
@@ -661,15 +973,23 @@ pub fn record_op(name: &str, op_description: Box<dyn OpDescription>, reads: Vec<
         .collect();
     let mut writes = new_output_ids.clone();
     writes.extend(in_place_writes);
+    let approximation = op_description.approximation();
     record_call(CallKind::Op, name, reads, writes, Some(op_description));
+    if let Some(approximation) = approximation {
+        approximate_last_call(approximation);
+    }
     new_output_ids
 }
 
 /// 同 [`record_op`]，另外记下算的是什么（[`OpMath`]）。
 pub fn record_op_with_math(name: &str, op_description: Box<dyn OpDescription>, math: OpMath, reads: Vec<Tensor>, new_outputs: Vec<NewOutput>,
     in_place_writes: Vec<Tensor>) -> Vec<Tensor> {
+    let by_bytes = op_description.approximation() == Some(ONLY_BYTES_KNOWN);
     let outputs = record_op(name, op_description, reads, new_outputs, in_place_writes);
     with_recording(|recording| recording.calls.last_mut().expect("刚记录了一次").math = Some(math));
+    if by_bytes {
+        approximate_last_call(PRICED_BY_BYTES);
+    }
     outputs
 }
 
@@ -684,6 +1004,9 @@ pub fn record_call(kind: CallKind, name: &str, reads: Vec<Tensor>, writes: Vec<T
             writes,
             op_description,
             math: None,
+            approximations: Vec::new(),
+            note: None,
+            rank_choice: None,
             layer_index: recording.current_layer,
             micro_batch_index: recording.current_micro_batch,
             program_index,
@@ -696,6 +1019,23 @@ pub fn record_call(kind: CallKind, name: &str, reads: Vec<Tensor>, writes: Vec<T
     });
 }
 
+/// The call recorded last writes an [`AttachedBuffer`] of `tensor`, named `{tensor}.{suffix}`.
+pub fn attach_buffer(tensor: Tensor, suffix: &str, bytes_per_row: Option<u64>, row_multiple: u32) {
+    with_recording(|recording| {
+        let name = format!("{}.{suffix}", recording.tensors[tensor.0].name);
+        let call = Some(recording.calls.len() - 1);
+        recording.attached_buffers.push(AttachedBuffer { tensor, name, call, bytes_per_row, row_multiple });
+    });
+}
+
+/// An [`AttachedBuffer`] loaded with the parameter it belongs to, such as the scales of an FP8 weight.
+pub fn attach_loaded_buffer(parameter: Tensor, suffix: &str, bytes_per_row: u64, row_multiple: u32) {
+    with_recording(|recording| {
+        let name = format!("{}.{suffix}", recording.tensors[parameter.0].name);
+        recording.attached_buffers.push(AttachedBuffer { tensor: parameter, name, call: None, bytes_per_row: Some(bytes_per_row), row_multiple });
+    });
+}
+
 /// 运行 region，把它录制的调用从录制里取走，和 region 的结果一起返回：由别的 op 组成的 op（`op::fastest`、`op::repeat`）用。
 /// region 里的调用必须和外面在同一个区域、批次和谓词下，因为取走后整段合成一次调用。
 pub fn take_calls<Output>(name: &str, region: impl FnOnce() -> Output) -> (Output, Vec<RecordedCall>) {
@@ -703,6 +1043,9 @@ pub fn take_calls<Output>(name: &str, region: impl FnOnce() -> Output) -> (Outpu
     let output = region();
     let calls = with_recording(|recording| {
         let calls = recording.calls.split_off(first);
+        for attached in &mut recording.attached_buffers {
+            attached.call = attached.call.map(|call| call.min(first));
+        }
         for call in &calls {
             let same_context = call.scopes == recording.current_scopes && call.predicates == recording.current_predicates
                 && call.batch_path == recording.current_batch_path && call.layer_index == recording.current_layer;
@@ -715,16 +1058,18 @@ pub fn take_calls<Output>(name: &str, region: impl FnOnce() -> Output) -> (Outpu
 
 /// 层内的张量名加上层前缀。
 pub fn layer_qualified_name(local: &str) -> String {
-    with_recording(|recording| {
-        let in_layer = match recording.current_layer {
-            Some(layer_index) => format!("layers.{layer_index}.{local}"),
-            None => local.to_string(),
-        };
-        match recording.current_micro_batch {
-            Some(micro_batch_index) => format!("micro_batch.{micro_batch_index}.{in_layer}"),
-            None => in_layer,
-        }
-    })
+    with_recording(|recording| layer_qualified(recording, local))
+}
+
+fn layer_qualified(recording: &Recording, local: &str) -> String {
+    let in_layer = match recording.current_layer {
+        Some(layer_index) => format!("layers.{layer_index}.{local}"),
+        None => local.to_string(),
+    };
+    match recording.current_micro_batch {
+        Some(micro_batch_index) => format!("micro_batch.{micro_batch_index}.{in_layer}"),
+        None => in_layer,
+    }
 }
 
 pub fn expect_shape(name: &str, id: Tensor, expected: &[Extent]) {
@@ -740,4 +1085,16 @@ pub fn strip_layer_prefix(name: &str) -> String {
         }
     }
     name.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_while_recording_does_not_block_the_next_record() {
+        let failed = std::panic::catch_unwind(|| record("NVIDIA H200", || panic!("deliberate")));
+        assert!(failed.is_err());
+        assert!(record("NVIDIA H200", || {}).calls.is_empty());
+    }
 }

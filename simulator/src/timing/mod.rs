@@ -23,7 +23,7 @@ pub use cache::interp::{CoverageFlags, LeafMetrics, Metrics4};
 pub use cache::PeakRates;
 pub use cost_tree::{
     ContentionRule, CostManifest, CostManifestDoc, CostManifestSection, CostNode, CostTree,
-    CostTreeBuilder, Evaluator, FlatCostNode, LeafDesc,
+    CostTreeBuilder, Evaluator, FlatCostNode, LeafDesc, SlotOrigin,
 };
 pub use dims::Dim;
 pub use expert_demand::ExpertDemand;

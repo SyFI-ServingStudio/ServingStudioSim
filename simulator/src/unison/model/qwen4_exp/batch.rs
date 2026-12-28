@@ -63,6 +63,11 @@ pub const PREFILL_REQUESTS: RowCountSource = RowCountSource::Named("prefill_requ
 /// 打包序列的边界数：请求数 + 1。
 pub const PREFILL_BOUNDARIES: RowCountSource = RowCountSource::Named("prefill_boundaries");
 pub const PREFILL_ROWS: RowCountSource = RowCountSource::Named("prefill_rows");
+/// Row counts the batches built here give (some only the named batch they are counted on).
+pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
+    EAGER_ROWS, LAUNCHED_DECODES, STREAM_ROWS, LOGITS_ROWS, NGRAM_REQUESTS, VERIFY_REQUESTS, UNFUSED_VERIFY_REQUESTS, VERIFY_ROWS,
+    PREFILL_REQUESTS, PREFILL_BOUNDARIES, PREFILL_ROWS,
+];
 
 const FUSED_VERIFY: &str = "fused_verify";
 const UNFUSED_VERIFY: &str = "unfused_verify";

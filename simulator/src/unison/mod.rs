@@ -9,6 +9,7 @@
 //! - [`config_constants`]：config.json 里不影响计价的数学常数，写进录制和执行 IR。
 //! - [`deployment`]：arch selector 的 `unison` 开关打开时，tag 到 Unison 模型的映射（部署和 worker 从这里拿模型）。
 //! - [`export`]：编译好的程序 + 一次迭代 → 执行 IR（JSON），`profiling/program_exec` 按它在 GPU 上逐个发射真实 kernel。
+//! - [`listing`]: what a program launches in one iteration, call by call (`simulator unison-kernels`).
 //! - [`report`]：录制结果的一致性检查（训练的梯度写入、stash）和内存账。
 //! - [`trace`]：每个调用的起止时间导出成 Chrome trace（Perfetto 打开，nsys 式泳道），实测 / 占位混合时长。
 //! - [`trace_case`]：`simulator unison-trace` 的生成入口：一个 case 的参数 → trace JSON + 摘要。
@@ -22,6 +23,7 @@ pub mod config_constants;
 pub mod deployment;
 pub mod dsl;
 pub mod export;
+pub mod listing;
 pub mod model;
 pub mod op;
 pub mod report;

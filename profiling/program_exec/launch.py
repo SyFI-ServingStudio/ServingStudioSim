@@ -2,11 +2,14 @@
 
     python -m profiling.program_exec.launch export CASE.json --output DIR [--set NAME=VALUE ...]
     python -m profiling.program_exec.launch run DIR --mode smoke|layer
+    python -m profiling.program_exec.launch static DIR compare [moe] [propagate] [counterexample]
     python -m profiling.program_exec.launch report DIR
 
 ``export``（CPU）建 simulator，每个 rank 写一份 ``DIR/ir.rank<r>.json``，并做不碰 GPU 的检查；
 ``run``（Slurm 作业里）在 case 指定的 profiler 镜像里执行（每个 rank 一个进程、一张卡），写
-``DIR/<mode>.json``；``report``（CPU）写 ``DIR/comparison.{json,md}``。
+``DIR/<mode>.json``；``static``（同样在作业里，单卡）按静态地址执行并和普通分配逐位比较
+（``static_run.py``），写 ``DIR/static.<阶段>.json``；``report``（CPU）写
+``DIR/comparison.{json,md}``。
 实测只写到 DIR，不进 profile_db。
 """
 
@@ -39,12 +42,19 @@ def export(case_path: Path, directory: Path, overrides: dict[str, str]) -> None:
     if not cargo_build("release", build_analyzer=False):
         raise SystemExit("simulator 编译失败")
     binary, environment = binary_path("release"), _build_subprocess_env()
-    for stale in directory.glob("ir.rank*.json"):
+    for stale in (*directory.glob("ir.rank*.json"), *directory.glob("listing.rank*.json")):
         stale.unlink()
     for rank in range(int(options["tp_size"])):
         output = directory / f"ir.rank{rank}.json"
         subprocess.run(
-            [binary, "unison-export", *arguments, f"--rank={rank}", f"--output={output}"],
+            [
+                binary,
+                "unison-export",
+                *arguments,
+                f"--rank={rank}",
+                f"--output={output}",
+                f"--listing={directory / f'listing.rank{rank}.json'}",
+            ],
             cwd=REPO_ROOT,
             env=environment,
             check=True,
@@ -112,7 +122,13 @@ def _needs_imex_channel(program: program_ir.Program) -> bool:
     )
 
 
-def run(directory: Path, mode: str, iterations: int, isolated_repeats: int) -> None:
+def _in_container(
+    directory: Path,
+    module: str,
+    request: Mapping[str, Any],
+    output_name: str,
+) -> int:
+    """在 case 指定的镜像里跑一个 worker 模块，结果写到 ``directory/output_name``；返回退出码。"""
     from profiling.exec.env import ContainerProfileEnv, resolve_profile_env
     from profiling.exec.local import _container_worker_command
 
@@ -127,9 +143,7 @@ def run(directory: Path, mode: str, iterations: int, isolated_repeats: int) -> N
     request = {
         "irs": [json.loads(path.read_text(encoding="utf-8")) for path in _ir_paths(directory)],
         "substitutions": case["substitutions"],
-        "mode": mode,
-        "iterations": iterations,
-        "isolated_repeats": isolated_repeats,
+        **request,
     }
     with tempfile.TemporaryDirectory(dir=directory) as exchange:
         (Path(exchange) / "input.json").write_text(json.dumps(request), encoding="utf-8")
@@ -141,7 +155,7 @@ def run(directory: Path, mode: str, iterations: int, isolated_repeats: int) -> N
             imex_channel=_needs_imex_channel(programs[0]),
             worker_arguments=(
                 "-m",
-                "profiling.program_exec.worker",
+                module,
                 "--input",
                 "/io/input.json",
                 "--output",
@@ -154,11 +168,24 @@ def run(directory: Path, mode: str, iterations: int, isolated_repeats: int) -> N
         if output.exists():
             result = json.loads(output.read_text(encoding="utf-8"))
             result["environment"]["image"] = environment.image
-            (directory / f"{mode}.json").write_text(
+            (directory / output_name).write_text(
                 json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8"
             )
-    if completed.returncode:
-        raise SystemExit(completed.returncode)
+    return completed.returncode
+
+
+def run(directory: Path, mode: str, iterations: int, isolated_repeats: int) -> None:
+    request = {"mode": mode, "iterations": iterations, "isolated_repeats": isolated_repeats}
+    if code := _in_container(directory, "profiling.program_exec.worker", request, f"{mode}.json"):
+        raise SystemExit(code)
+
+
+def static(directory: Path, stages: list[str]) -> None:
+    listing = json.loads((directory / "listing.rank0.json").read_text(encoding="utf-8"))
+    request = {"listing": listing, "stages": stages}
+    name = f"static.{'-'.join(stages)}.json"
+    if code := _in_container(directory, "profiling.program_exec.static_run", request, name):
+        raise SystemExit(code)
 
 
 def report(directory: Path) -> None:
@@ -189,6 +216,14 @@ def main() -> None:
     run_parser.add_argument("--mode", choices=("smoke", "layer"), required=True)
     run_parser.add_argument("--iterations", type=int, default=140)
     run_parser.add_argument("--isolated-repeats", type=int, default=3)
+    static_parser = commands.add_parser("static")
+    static_parser.add_argument("directory", type=Path)
+    static_parser.add_argument(
+        "stages",
+        nargs="+",
+        choices=("compare", "moe", "propagate", "counterexample"),
+        help="见 static_run.py",
+    )
     report_parser = commands.add_parser("report")
     report_parser.add_argument("directory", type=Path)
     arguments = parser.parse_args()
@@ -203,6 +238,8 @@ def main() -> None:
                 arguments.iterations,
                 arguments.isolated_repeats,
             )
+        case "static":
+            static(arguments.directory.resolve(), arguments.stages)
         case "report":
             report(arguments.directory.resolve())
 

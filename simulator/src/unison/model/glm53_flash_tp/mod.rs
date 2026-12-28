@@ -7,7 +7,7 @@ pub(crate) mod kda;
 mod model;
 pub mod pipeline;
 
-pub(crate) use model::{declare_layer_mhc, with_moe_call_backends, MHC_STREAM_UPDATE};
+pub(crate) use model::{declare_layer_mhc, with_strided_copy_backends, MHC_STREAM_UPDATE};
 pub use model::{build, build_layer_range, KernelPaths, UnisonGlm53FlashTpModel, LAYER_RANGE_PROGRAM};
 #[cfg(test)]
 mod pipeline_tests;

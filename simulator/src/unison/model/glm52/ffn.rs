@@ -12,6 +12,8 @@ use crate::unison::op::math::RoutingRule;
 use crate::unison::op::{self, ExpertRouting, ExpertWeights, GemmOutput};
 
 /// 共享专家在 aux stream 上和 routed experts 重叠的行数上限（vLLM `shared_experts.py`）。
+/// Why no call adds the shared experts to the routed ones.
+pub const SHARED_EXPERTS_NOT_ADDED: &str = "the engine adds the shared experts' output to the routed output; the addition is not recorded";
 const SHARED_EXPERTS_STREAM_MAX_ROWS: u32 = 256;
 /// 不建模两条 stream 的争用（同原 arch 的 overlap = 1）。
 pub const SHARED_EXPERTS_STREAM: AsyncStream = AsyncStream::new("shared_experts");
@@ -123,7 +125,7 @@ impl MoeWeights {
     }
 
     /// 一个 EP rank 在自己有全部行时的专家：共享专家（行数少时在 aux stream 上与 routed 重叠，否则排在后面）和它那份 routed experts。
-    /// 返回 routed 的输出。两者相加没有单独的 kernel（原 arch 也不计），后面的 all-reduce 直接读这个张量。
+    /// 返回 routed 的输出。两者相加不在录制里，后面的 all-reduce 直接读这个张量。
     pub fn shared_and_routed(&self, input: Tensor, router_logits: Tensor, rank: u32) -> Tensor {
         let overlap = Self::shared_experts_overlap(RowCountSource::Tokens);
         let (shared_done, _) = dsl::start_async(SHARED_EXPERTS_STREAM, || dsl::when(&overlap, || self.shared_experts.forward(input)));
@@ -136,6 +138,7 @@ impl MoeWeights {
         };
         dsl::wait(shared_done);
         dsl::when(&overlap.negated(), || self.shared_experts.forward(input));
+        dsl::omitted_launch("moe.add_shared", &[routed], SHARED_EXPERTS_NOT_ADDED);
         routed
     }
 }

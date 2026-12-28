@@ -152,7 +152,7 @@ pub fn mega_moe(name: &str, ranks: &[MegaMoeRankInputs<'_>], routed_rows: RowCou
     let mut reads: Vec<Tensor> = ranks.iter().flat_map(|rank| [rank.activations].into_iter().chain(rank.selected.iter().copied()).chain(rank.experts.iter().copied())).collect();
     reads.extend(shared.into_iter().flat_map(|shared| shared.weights));
     let output_name = |rank: usize| if ranks.len() == 1 { format!("{name}.output") } else { format!("{name}.output.dp_rank{rank}") };
-    let outputs = (0..ranks.len()).map(|rank| NewOutput { name: output_name(rank), shape: activation_info.shape.clone(), dtype: DType::Bf16 }).collect();
+    let outputs = ranks.iter().enumerate().map(|(rank, inputs)| NewOutput { name: output_name(rank), shape: inputs.activations.shape(), dtype: DType::Bf16 }).collect();
     dsl::record_op_with_math(name, Box::new(description), OpMath::MegaMoe { swiglu_limit: experts.swiglu_limit }, reads, outputs, vec![])
 }
 

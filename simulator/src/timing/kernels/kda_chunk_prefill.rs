@@ -54,6 +54,16 @@ pub struct KdaChunkPrefillKernelConfig {
     pub head_dim: Dim,
     #[compute_dtype]
     pub dtype: DType,
+    /// The engine schedules hundreds of decode sequences beside a prefill:
+    /// sweep `D` to 512 ([`many_decodes_grid`]). It keys no row, so the grids
+    /// share theirs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub many_decodes: bool,
+    /// The engine passes FlashKDA its row-strided q/k/v without the three
+    /// `.contiguous()` copies. Keys `flashkda` rows only: `vllm_triton` copies
+    /// inside its own call, and the `flashinfer_*` backends take dense planes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strided_qkv: bool,
 }
 
 /// The physical caller shape of the non-spec varlen call: `num_tokens` counts
@@ -116,7 +126,10 @@ impl KernelSpec for KdaChunkPrefillSpec {
 
     const KIND: KernelKind = "kda_chunk_prefill";
 
-    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
+    fn sweep_grid(config: &Self::Config) -> SweepGrid {
+        if config.many_decodes {
+            return many_decodes_grid();
+        }
         SweepGrid::new(vec![
             // L = 2 anchors the sub-chunk regime (chunks = R + D); from one
             // chunk (64) up, powers of two to a 16,384-token sequence.
@@ -141,13 +154,14 @@ impl KernelSpec for KdaChunkPrefillSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
+        let strided_qkv = config.strided_qkv && backend == "flashkda";
         grid.expand(|coordinates| {
             let max_sequence_length = coordinates[0].round() as u64;
             let num_decode_sequences = coordinates[2].round() as u64;
             let num_tokens = prefill_tokens(coordinates[0], coordinates[1])
                 .checked_add(num_decode_sequences)
                 .expect("KDA token total must fit u64");
-            ArgsPayload::new()
+            let payload = ArgsPayload::new()
                 .with("backend", backend)
                 .with(
                     "num_tokens",
@@ -163,9 +177,25 @@ impl KernelSpec for KdaChunkPrefillSpec {
                 )
                 .with("num_heads", config.num_heads.get())
                 .with("head_dim", config.head_dim.get())
-                .with("dtype", config.dtype.as_str())
+                .with("dtype", config.dtype.as_str());
+            if strided_qkv {
+                payload.with("strided_qkv", true)
+            } else {
+                payload
+            }
         })
     }
+}
+
+/// The grid of a [`KdaChunkPrefillKernelConfig::many_decodes`] deployment:
+/// `D` reaches 512 on the powers of four that hold the lines in between, and
+/// `R` stops at 256, which keeps the sweep under 500 cells per backend.
+fn many_decodes_grid() -> SweepGrid {
+    SweepGrid::new(vec![
+        Axis::chain([vec![2.0], Axis::pow2(6, 14)]),
+        Axis::pow2(0, 8),
+        Axis::values([0, 1, 4, 16, 64, 128, 256, 512]),
+    ])
 }
 
 fn prefill_tokens(max_sequence_length: f64, full_sequences: f64) -> u64 {
@@ -197,6 +227,8 @@ mod tests {
             num_heads: 16.into(),
             head_dim: 128.into(),
             dtype: DType::Bf16,
+            many_decodes: false,
+            strided_qkv: false,
         }
     }
 
@@ -277,6 +309,52 @@ mod tests {
             assert_eq!(prefill % length, 0);
             // Boundary: 64x512 and 16384x2 (P = 32768) stay profiled.
             assert_eq!(masked, prefill > MAX_PREFILL_TOKENS);
+        }
+    }
+
+    /// Every `D <= 64` and `R <= 256` cell of the many-decodes grid is a cell of
+    /// the default grid, so it reads the same row.
+    #[test]
+    fn many_decodes_grid_reaches_512_decodes_in_496_cells() {
+        let cfg = KdaChunkPrefillKernelConfig { many_decodes: true, ..config() };
+        let grid = KdaChunkPrefillSpec::sweep_grid(&cfg);
+        assert_eq!(grid.axes()[1].last(), Some(&256.0));
+        assert_eq!(
+            grid.axes()[2],
+            vec![0.0, 1.0, 4.0, 16.0, 64.0, 128.0, 256.0, 512.0]
+        );
+        let feasible = |cfg: &KdaChunkPrefillKernelConfig| -> BTreeSet<String> {
+            let grid = KdaChunkPrefillSpec::sweep_grid(cfg);
+            let mask = KdaChunkPrefillSpec::infeasible_mask(cfg, &grid);
+            KdaChunkPrefillSpec::enumerate(cfg, &grid, "vllm_triton")
+                .iter()
+                .zip(mask)
+                .filter(|(_, masked)| !masked)
+                .map(|(payload, _)| serde_json::to_string(payload.fields()).unwrap())
+                .collect()
+        };
+        let (many, default) = (feasible(&cfg), feasible(&config()));
+        // 62 (L, R) pairs x 8 D; the three new D lines are the only new cells.
+        assert_eq!(many.len(), 496);
+        assert_eq!(many.difference(&default).count(), 62 * 3);
+    }
+
+    /// Only FlashKDA has a copy to leave out; the flag must not rekey the other
+    /// backends' rows, nor the rows of an engine that copies.
+    #[test]
+    fn strided_qkv_keys_flashkda_rows_only() {
+        for (strided_qkv, backend, keyed) in [
+            (true, "flashkda", true),
+            (false, "flashkda", false),
+            (true, "vllm_triton", false),
+            (true, "flashinfer_cute_persistent", false),
+        ] {
+            let cfg = KdaChunkPrefillKernelConfig { strided_qkv, ..config() };
+            let grid = KdaChunkPrefillSpec::sweep_grid(&cfg);
+            for payload in KdaChunkPrefillSpec::enumerate(&cfg, &grid, backend) {
+                let expected = keyed.then_some(serde_json::Value::Bool(true));
+                assert_eq!(payload.fields().get("strided_qkv"), expected.as_ref(), "{backend}");
+            }
         }
     }
 

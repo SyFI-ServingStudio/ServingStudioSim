@@ -38,6 +38,15 @@ non-communication location. An empty semantic list means that location has zero
 minimum under the cross-leaf-fusion convention. The mapping never derives
 minimum work from simulator shapes.
 
+A worker recorded by the Unison DSL names its slots by call, not by layer kind
+(`unified.kda.in_proj`), and its manifest states which checkpoint layers each slot
+prices (`slot_origins`). The analyzer finds such a slot's location by the end of the
+location's name and by the layers of the location's semantic rows, then uses the same
+map (`analyzer/rust/src/optimality/call_locations.rs`). `call_names/<family>.json`
+lists only the calls whose name differs from the location's. A stack should therefore
+declare its `layers`. A call that no location fits, or a location that no call
+reaches, leaves the worker without attribution and with the reason in `caveats`.
+
 One arch type needs one map. `glm52_vllm_dsa_moe_unified.json` (166 locations)
 and `glm52_vllm_nvfp4_dsa_moe_unified.json` (114) share all 82 semantic rows.
 Their different precision and decompositions split the same necessary work into

@@ -12,6 +12,7 @@ use crate::timing::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTre
 use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::math::{OpMath, ROUTER_GATE_LOW_LATENCY_KERNEL, ROUTER_GATE_LOW_LATENCY_MAX_ROWS};
+use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
 
 /// GEMM 的一个操作数：张量本身（直接传 Tensor），或它的转置（`value.transposed()`）。
@@ -231,6 +232,12 @@ impl BuiltOp for BuiltGemmFp32OutputOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         eval_atomic_op(&self.kernel, GemmFp32OutputKernelInput { m: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
     }
+    /// No memory beside the operands, measured on a B200 with vLLM 5629b2614 (Slurm job 33484, 512, 768 and 1024 rows): 0 bytes above
+    /// the output in torch's allocator, no change outside it at the driver's 2 MiB steps. cuBLAS
+    /// itself takes 71,303,168 bytes once per process, at its first call.
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        (query.backend == "torch_cublas").then(Vec::new)
+    }
 }
 
 /// 输出累加到已有的 fp32 张量上的 GEMM（`accumulated += input @ weight`）→ `gemm_fp32_accumulate`。
@@ -317,6 +324,12 @@ impl BuiltOp for BuiltGemmOp {
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         eval_atomic_op(&self.kernel, SingleGemmKernelInput { m: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    }
+    /// No memory beside the operands, measured on a B200 with vLLM 5629b2614 (Slurm job 33484, 512, 768 and 1024 rows): 0 bytes above
+    /// the output in torch's allocator, no change outside it at the driver's 2 MiB steps. DeepGEMM
+    /// has no allocator of its own to hide any: its library (`third_party/deep_gemm/_C_extension.abi3.so`) names no CUDA allocation call.
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        matches!(query.backend, "torch_linear_vllm" | "deepgemm").then(Vec::new)
     }
 }
 

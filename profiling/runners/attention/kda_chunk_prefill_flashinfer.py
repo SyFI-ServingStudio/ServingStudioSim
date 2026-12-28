@@ -325,8 +325,10 @@ def profile_kda_chunk_prefill_flashinfer_tirx(
     num_heads: int,
     head_dim: int,
     dtype: DType | str,
+    strided_qkv: bool | None = None,
 ) -> ComputeMetrics:
     """Profile one ``recurrent_kda(backend="tirx")`` prefill call."""
+    _layout.reject_strided_qkv("kda_chunk_prefill:flashinfer_tirx", strided_qkv)
     return _profile(
         TIRX, num_tokens, max_sequence_length, num_decode_sequences, num_heads, head_dim, dtype
     )
@@ -339,8 +341,10 @@ def profile_kda_chunk_prefill_flashinfer_cute_persistent(
     num_heads: int,
     head_dim: int,
     dtype: DType | str,
+    strided_qkv: bool | None = None,
 ) -> ComputeMetrics:
     """Profile one ``recurrent_kda(backend="cute-dsl-persistent")`` prefill call."""
+    _layout.reject_strided_qkv("kda_chunk_prefill:flashinfer_cute_persistent", strided_qkv)
     return _profile(
         CUTE_PERSISTENT,
         num_tokens,

@@ -6,11 +6,12 @@ use crate::arch::config::RoutingKind;
 use crate::arch::contract::{SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
 use crate::arch::glm52_model_cfg::{Glm52ModelCfg, Glm52MtpMode};
 use crate::arch::glm52_vllm_nvfp4_dsa_moe::{self as original, Glm52VllmNvfp4DsaMoeParallel};
-use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{self as original_dflash2, Dflash2DraftChain, DraftAttention, DraftTopk, Glm53VllmNvfp4DsaMoeDflash2Model};
+use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{self as original_dflash2, Glm53VllmNvfp4DsaMoeDflash2Model};
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
-use crate::unison::model::arch_comparison::{assert_same, assert_same_kernels, config_file, contexts, group, hub_file, iteration, median_eval_us, median_us, comparison_bridge, Evaluated};
+use crate::unison::model::arch_comparison::{assert_same, assert_same_kernels, assert_same_launches, config_file, contexts, group, hub_file, iteration, median_eval_us, median_us, comparison_bridge, Evaluated};
+use crate::unison::model::dflash2_draft::{Dflash2DraftChain, DraftAttention, DraftTopk};
 use crate::worklet::dflash2_checkpoint::GLM53_DFLASH2;
 
 use super::tensor_parallel::{self, Dflash2Deployment, MtpDeployment, UnisonGlm52TpModel};
@@ -78,11 +79,37 @@ fn tensor_parallel_structure_matches_original() {
     }
 }
 
+/// Prefills `(prefix, append)` on both sides of vLLM's 512 MB indexer logits budget (2^27 rows x keys): requests packed into one
+/// launch, one request run in row slices, and a pack on each side of a sliced request.
+pub(super) fn indexer_split_prefills(max_model_len: u32) -> Vec<(&'static str, Vec<(u32, u32)>)> {
+    let cases = vec![
+        ("indexer packs", vec![(3_000, 1_000), (900, 700), (4_000, 2_000)]),
+        ("indexer packs twice", vec![(3_000, 1_000), (20_000, 2_000), (60_000, 1_500), (500, 300)]),
+        ("indexer fills the budget", vec![(63_488, 2_048)]),
+        ("indexer slices one request", vec![(232_311, 32_768)]),
+        ("indexer slices between packs", vec![(500, 300), (260_000, 4_000), (7_000, 1_000), (100, 50)]),
+    ];
+    cases.into_iter().filter(|(_, prefills)| prefills.iter().all(|&(prefix, append)| prefix + append <= max_model_len)).collect()
+}
+
+#[test]
+fn tensor_parallel_indexer_launches_match_original() {
+    for max_model_len in [8_192, 131_072, 1_048_576] {
+        let (before, after) = build_iterwise(4, max_model_len, Routing::Uniform, &PerfApiBridge::structure_only());
+        for (batch_name, prefills) in indexer_split_prefills(max_model_len) {
+            let batch = iteration(1, &[group(&prefills, &[2_000])]);
+            assert_same_launches(&format!("tp4 max_model_len={max_model_len} {batch_name}"), &Evaluated::iterwise(&before, before.cost_tree(), &batch),
+                &Evaluated::iterwise(&after, after.forward.tree().clone(), &batch));
+        }
+    }
+}
+
 /// 纯 decode、纯 prefill、混合、一个 token 的短 append、all-reduce 融合上限和共享专家阈值两侧。
 pub(super) fn batches(max_model_len: u32) -> Vec<(&'static str, crate::arch::contract::ArchGroupInput)> {
     let context = |value: u32| value.min(max_model_len);
     let decode = |count: u32| contexts(count, 3_000).into_iter().map(context).collect::<Vec<_>>();
-    vec![
+    let indexer_splits = indexer_split_prefills(max_model_len).into_iter().map(|(name, prefills)| (name, group(&prefills, &[])));
+    let mut batches = vec![
         ("decode ×1", group(&[], &[context(2_000)])),
         ("decode ×32", group(&[], &decode(32))),
         ("decode ×256（共享专家重叠）", group(&[], &decode(256))),
@@ -94,7 +121,9 @@ pub(super) fn batches(max_model_len: u32) -> Vec<(&'static str, crate::arch::con
         ("短 append", group(&[(5_000, 1), (0, 1)], &decode(7))),
         ("只有短 append", group(&[(5_000, 1)], &[])),
         ("上下文到顶", group(&[(max_model_len - 9, 9)], &[max_model_len, 1])),
-    ]
+    ];
+    batches.extend(indexer_splits);
+    batches
 }
 
 #[test]

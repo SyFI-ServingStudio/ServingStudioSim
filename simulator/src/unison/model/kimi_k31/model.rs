@@ -242,8 +242,11 @@ impl KimiK31 {
                 let input = self.attention_residual("ffn_res", output, &mut accumulator);
                 output = match (&layer.ffn, &self.boundary) {
                     (Ffn::Dense(mlp), AttentionBoundary::TensorParallel(group)) => group.all_reduce("ffn_all_reduce", mlp.forward(input)),
-                    // 照搬原 arch：序列并行时 dense FFN 之后没有计价任何通信。
-                    (Ffn::Dense(mlp), AttentionBoundary::SequenceParallel(_)) => mlp.forward(input),
+                    (Ffn::Dense(mlp), AttentionBoundary::SequenceParallel(_)) => {
+                        let output = mlp.forward(input);
+                        dsl::omitted_launch("ffn_exchange", &[output], "no communication after the dense FFN is recorded under sequence parallelism; what the engine does here is not known");
+                        output
+                    }
                     (Ffn::Moe(moe), _) => moe.forward(input),
                 };
             });
@@ -274,7 +277,7 @@ impl KimiK31 {
             dsl::on_batch(ATTENTION_GROUPS, || dsl::per_rank_with_local_batch(self.dp_size, |_| attention.forward(input)))
         };
         match &self.boundary {
-            AttentionBoundary::TensorParallel(group) => group.all_reduce("attn_all_reduce", on_every_group(input)[0]),
+            AttentionBoundary::TensorParallel(group) => group.all_reduce("attn_all_reduce", dsl::own_rank("attention.groups", on_every_group(input))),
             AttentionBoundary::SequenceParallel(group) => {
                 let rows_per_rank = RowsPerRank::RankBatches(RowCountSource::PaddedTokens);
                 let group_input = dsl::on_batch(TENSOR_PARALLEL_RANKS, || {
@@ -324,7 +327,11 @@ pub fn build(model_name: String, model: &KimiK31ModelCfg, draft: &KimiDsparkCfg,
     bridge: &PerfApiBridge) -> Result<UnisonKimiK31Model, BuildError> {
     check_partition(model, draft, parallel).map_err(|reason| BuildError::InvalidProgram { program: model_name.clone(), reason })?;
     let rules = BatchRules::new(model, draft, parallel);
-    let recording = dsl::record(&parallel.gpu_name, || KimiK31::new(model, draft, parallel, &rules, demand, constants).forward());
+    let recording = dsl::record(&parallel.gpu_name, || {
+        dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
+        dsl::provide_row_counts(crate::unison::model::query_shard::PROVIDED_ROW_COUNTS);
+        KimiK31::new(model, draft, parallel, &rules, demand, constants).forward();
+    });
     let forward = CompiledProgram::build(&recording, "forward", &model_name, folding, &backend_defaults(parallel), bridge)?;
     Ok(UnisonKimiK31Model { name: model_name, rules, kv_cache_layout: kv_cache_layout(model, draft, parallel), forward })
 }

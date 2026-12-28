@@ -7,7 +7,7 @@ use crate::timing::kernels::compressed_sparse_mla_rope_cast::prefill_chunk_plan;
 use crate::timing::kernels::{CompressedSparseMlaRopeCastKernel, CompressedSparseMlaRopeCastKernelConfig, CompressedSparseMlaRopeCastKernelInput, CompressedSparseMlaRopeCastSpec, SparseMlaNormRopeCastPrefillKernel, SparseMlaNormRopeCastPrefillKernelConfig, SparseMlaNormRopeCastPrefillKernelInput, SparseMlaNormRopeCastPrefillSpec};
 use crate::timing::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge, Probe};
 use crate::unison::batch::IterationBatch;
-use crate::unison::dsl::{self, NewOutput, Tensor};
+use crate::unison::dsl::{self, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, SlotLaunches};
 
 /// 注意力的几何和两份 cache 的格式。头数由 query 的宽度推出。
@@ -43,11 +43,12 @@ fn heads(name: &str, query: Tensor, attention: &WindowedSparseMla) -> Dim {
     width / attention.head_dim.clone()
 }
 
-fn attention_output(name: &str, query: Tensor, dtype: DType) -> NewOutput {
-    NewOutput { name: format!("{name}.output"), shape: dsl::tensor_info(query).shape, dtype }
+fn check_output(name: &str, query: Tensor, attention: &WindowedSparseMla, output: Tensor) {
+    assert_eq!((output.shape(), output.dtype()), (query.shape(), attention.output_dtype), "{name}: 输出应和 query 同 shape");
 }
 
-fn record(name: &str, mode: &str, query: Tensor, index: Option<Tensor>, attention: &WindowedSparseMla, planner: Option<PrefillChunkPlanner>) -> Tensor {
+fn record(name: &str, mode: &str, query: Tensor, index: Option<Tensor>, attention: &WindowedSparseMla, planner: Option<PrefillChunkPlanner>, output: Tensor) {
+    check_output(name, query, attention, output);
     let description = CompressedSparseMlaOpDescription {
         config: CompressedSparseMlaRopeCastKernelConfig {
             backends: Vec::new(),
@@ -68,17 +69,18 @@ fn record(name: &str, mode: &str, query: Tensor, index: Option<Tensor>, attentio
     };
     let mut reads = vec![query];
     reads.extend(index);
-    dsl::record_op(name, Box::new(description), reads, vec![attention_output(name, query, attention.output_dtype)], vec![])[0]
+    dsl::record_op(name, Box::new(description), reads, vec![], vec![output]);
 }
 
 /// 当前批次的 prefill 请求：引擎按 planner 切成几次发射，时间相加。query 是 [rows, 头数·head_dim]，index 是每行的 top-k（ratio 0 没有）。
-pub fn compressed_sparse_mla_prefill(name: &str, query: Tensor, index: Option<Tensor>, attention: &WindowedSparseMla, planner: PrefillChunkPlanner) -> Tensor {
-    record(name, "prefill", query, index, attention, Some(planner))
+/// output 是整批共用的输出，这里写 prefill 请求的行。
+pub fn compressed_sparse_mla_prefill(name: &str, query: Tensor, index: Option<Tensor>, attention: &WindowedSparseMla, planner: PrefillChunkPlanner, output: Tensor) {
+    record(name, "prefill", query, index, attention, Some(planner), output);
 }
 
-/// 当前批次的 decode 请求：每行是一个 (1, 上下文) 的请求，一次发射。
-pub fn compressed_sparse_mla_decode(name: &str, query: Tensor, index: Option<Tensor>, attention: &WindowedSparseMla) -> Tensor {
-    record(name, "decode", query, index, attention, None)
+/// 当前批次的 decode 请求：每行是一个 (1, 上下文) 的请求，一次发射，写 output 里 decode 请求的行。
+pub fn compressed_sparse_mla_decode(name: &str, query: Tensor, index: Option<Tensor>, attention: &WindowedSparseMla, output: Tensor) {
+    record(name, "decode", query, index, attention, None, output);
 }
 
 struct CompressedSparseMlaOpDescription {
@@ -142,14 +144,15 @@ impl BuiltOp for BuiltCompressedSparseMlaOp {
         !self.requests(batch).is_empty()
     }
     fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<SlotLaunches> {
-        Some(SlotLaunches { inputs: self.launches(batch).map(Into::into).collect(), repeat: 1 })
+        Some(SlotLaunches { inputs: self.launches(batch).map(Into::into).collect(), repeat: 1, restricted_backends: Vec::new() })
     }
 }
 
 /// 当前批次的 prefill 请求，一次发射；滑窗和压缩的 kv 都是已经读到连续内存里的 bf16。index 是 [rows, 滑窗 + top-k]。
-/// value_groups 是输出投影按几组做（L1 的 `n_wv_group`）。
+/// value_groups 是输出投影按几组做（L1 的 `n_wv_group`）。output 是整批共用的输出，这里写 prefill 请求的行。
 pub fn sparse_mla_norm_rope_cast_prefill(name: &str, query: Tensor, kv: &[Tensor], index: Option<Tensor>, attention: &WindowedSparseMla, value_groups: u32,
-    max_rows: u32, max_context: u32) -> Tensor {
+    max_rows: u32, max_context: u32, output: Tensor) {
+    check_output(name, query, attention, output);
     let description = SparseMlaNormRopeCastPrefillOpDescription {
         config: SparseMlaNormRopeCastPrefillKernelConfig {
             backends: Vec::new(),
@@ -172,7 +175,7 @@ pub fn sparse_mla_norm_rope_cast_prefill(name: &str, query: Tensor, kv: &[Tensor
     let mut reads = vec![query];
     reads.extend_from_slice(kv);
     reads.extend(index);
-    dsl::record_op(name, Box::new(description), reads, vec![attention_output(name, query, attention.output_dtype)], vec![])[0]
+    dsl::record_op(name, Box::new(description), reads, vec![], vec![output]);
 }
 
 struct SparseMlaNormRopeCastPrefillOpDescription {

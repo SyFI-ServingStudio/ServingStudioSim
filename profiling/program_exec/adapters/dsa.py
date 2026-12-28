@@ -8,6 +8,7 @@ indexer 的写入和打分共用一块池 cache 和同一张页表（:class:`_In
 from __future__ import annotations
 
 import dataclasses
+import functools
 import inspect
 import math
 
@@ -21,7 +22,10 @@ from profiling.program_exec.adapters.base import (
     Value,
     check_shapes,
     only_launch,
+    output_address,
+    output_buffer,
     register,
+    workspace_buffer,
 )
 from profiling.program_exec.ir import ProgramError
 
@@ -173,6 +177,7 @@ class _MlaBmm(Adapter):
         def run(inputs, segment):
             lhs = _split_heads(inputs["input"].tensor, heads).transpose(0, 1)
             output = torch.empty((rows, heads, n), dtype=own.out.dtype, device="cuda")
+            output = output_buffer("output", output)
             segment("", lambda: torch.bmm(lhs, inputs["weight"].tensor, out=output.transpose(0, 1)))
             return {"output": Value(output.reshape(rows, heads * n))}
 
@@ -226,7 +231,8 @@ class StaticFp8Quant(Adapter):
 
         def run(inputs, segment):
             source = inputs["input"].tensor
-            output, _ = segment("", lambda: vops.scaled_fp8_quant(source, scale))
+            out = output_address("output", source.shape, torch.float8_e4m3fn)
+            output, _ = segment("", lambda: vops.scaled_fp8_quant(source, scale, output=out))
             return {"output": Value(output)}
 
         return Launch(run)
@@ -519,13 +525,18 @@ class KpoolTailSeed(_TorchOp):
 # ───── indexer：打分和 top-k ─────
 
 
+def _pool_columns(call, args):
+    """打分的输出有几列：最长的上下文有几个池。"""
+    return args["max_model_len"] // call.math["tokens_per_pool"]
+
+
 @register
 class PagedMqaLogitsDecode(Adapter):
     kind, backend = "dsa_paged_mqa_logits_decode", "deepgemm_fp8"
     supplies = ("页表和调度元数据",)
     notes = (
         "只读 query / weights 的 decode 行",
-        "logits 宽度按仿真参数是 max_model_len；vLLM 传的是池数上限",
+        "logits 一列一个池，宽度同 IR 和 vLLM；仿真参数里的 max_model_len 只是 L1 profile 的键",
     )
 
     def check_call(self, call, operands, batch):
@@ -536,7 +547,7 @@ class PagedMqaLogitsDecode(Adapter):
         expected = {
             "query": ((rows, heads * args["head_dim"]), args["q_dtype"]),
             "weights": ((rows, heads), args["weight_dtype"]),
-            "logits": ((rows, args["max_model_len"]), args["output_dtype"]),
+            "logits": ((rows, _pool_columns(call, args)), args["output_dtype"]),
         }
         _check_pool_cache(operands, batch, args["head_dim"])
         check_shapes(expected, {name: operands[name] for name in operands if name != "pool_cache"})
@@ -552,7 +563,7 @@ class PagedMqaLogitsDecode(Adapter):
             raise ProgramError("只支持 SM100 的 varlen MX 形式")
         shape = {name: args[name] for name in ("num_heads", "head_dim", "block_size", "next_n")}
         sms = runner._check_deepgemm_launch_bounds(torch, **shape)
-        requests, limit = args["batch_size"], args["max_model_len"]
+        requests, limit = args["batch_size"], _pool_columns(call, args)
         lengths = torch.full((requests, 1), args["context_len"], dtype=torch.int32, device="cuda")
         owners = torch.arange(requests, dtype=torch.int32, device="cuda")
         metadata = deep_gemm.get_paged_mqa_logits_metadata(
@@ -598,7 +609,7 @@ class PersistentTopkDecode(Adapter):
         if args["next_n"] != 1 or args["batch_size"] != batch.decode_rows:
             raise ProgramError("只支持每请求 1 个 token，且请求数等于 decode 行数")
         expected = {
-            "logits": ((batch.tokens, args["max_model_len"]), args["logits_dtype"]),
+            "logits": ((batch.tokens, operands["logits"].shape[1]), args["logits_dtype"]),
             "indices": ((batch.tokens, args["top_k"]), FP32),
         }
         check_shapes(expected, operands)
@@ -616,7 +627,10 @@ class PersistentTopkDecode(Adapter):
 
         def run(inputs, segment):
             bound = dataclasses.replace(
-                own, logits=inputs["logits"].tensor, out=torch.empty_like(own.out)
+                own,
+                logits=inputs["logits"].tensor,
+                out=output_buffer("indices", torch.empty_like(own.out)),
+                workspace=workspace_buffer("vllm_scratch", own.workspace),
             )
             length = args["context_len"]
             segment(
@@ -774,18 +788,23 @@ class PoolIdsToInt64(_TorchOp):
     kind, backend = "pool_ids_to_int64", "torch"
 
     def check(self, args, operands):
-        shape = operands["input"].shape
-        check_shapes(dict.fromkeys(("input", "output"), (shape, FP32)), operands)
+        # IR 里一个 int64 借两列 fp32 表示。
+        rows, width = operands["input"].shape
+        check_shapes(
+            {"input": ((rows, width), FP32), "output": ((rows, 2 * width), FP32)}, operands
+        )
 
     def derive_args(self, operands, given):
         return {**super().derive_args(operands, given), "width": operands["input"].shape[1]}
 
     def prepare_call(self, torch, call, batch):
         args = only_launch(call)
-        shape, partial = (batch.tokens, args["width"]), _partial(batch, args["rows"])
+        shape, partial = (batch.tokens, 2 * args["width"]), _partial(batch, args["rows"])
 
         def run(inputs, segment):
-            wide = segment("", lambda: inputs["input"].tensor.to(torch.int64))
+            source = inputs["input"].tensor
+            out = output_address("output", source.shape, torch.int64)
+            wide = segment("", lambda: source.to(torch.int64) if out is None else out.copy_(source))
             return {"output": Value(wide, ir_shape=shape, partial=partial)}
 
         return Launch(run)
@@ -799,9 +818,9 @@ class ExpandPools(_TorchOp):
     supplies = ("每行的长度（位置 + 1）",)
 
     def check(self, args, operands):
-        rows, pools = operands["pools"].shape
-        width = pools * args["tokens_per_pool"] + args["tokens_per_pool"] - 1
-        check_shapes({"pools": ((rows, pools), FP32), "output": ((rows, width), FP32)}, operands)
+        rows, columns = operands["pools"].shape  # int64 的池号，一个占两列
+        width = columns // 2 * args["tokens_per_pool"] + args["tokens_per_pool"] - 1
+        check_shapes({"pools": ((rows, columns), FP32), "output": ((rows, width), FP32)}, operands)
 
     def prepare_call(self, torch, call, batch):
         from vllm.models.glm5next.nvidia.ops.kpool_compress import expand_pools_and_append_tail
@@ -837,8 +856,9 @@ class TokenIndicesClear(_TorchOp):
         buffer = torch.empty(args["shape"], dtype=torch.int32, device="cuda")
 
         def run(inputs, segment):
-            segment("", lambda: buffer.fill_(args["value"]))
-            return {"token_indices": Value(buffer)}
+            target = output_buffer("token_indices", buffer)
+            segment("", lambda: target.fill_(args["value"]))
+            return {"token_indices": Value(target)}
 
         return Launch(run)
 
@@ -893,6 +913,10 @@ class TokenIndicesCausalFill(_TorchOp):
 
 
 # ───── 稀疏 attention ─────
+
+
+def _aligned_bytes(size, alignment=256):
+    return -(-size // alignment) * alignment
 
 
 def _mla_page_table(torch, batch, block, columns=None):
@@ -1022,26 +1046,42 @@ class SparseMla(Adapter):
 
         def run(inputs, segment):
             cache, indices = inputs["cache"].tensor, inputs["token_indices"].tensor
+            convert = triton_convert_req_index_to_global_index
+            if (scratch := workspace_buffer("page_table")) is not None:
+                split = _aligned_bytes(4 * indices.numel())
+                convert = functools.partial(
+                    convert,
+                    out=scratch[: 4 * indices.numel()].view(torch.int32).view(indices.shape),
+                    valid_counts_out=scratch[split : split + 4 * rows].view(torch.int32),
+                )
             tables, counts = segment(
                 "dsa_sparse_index_remap",
                 lambda: remap_runner._launch_vllm_triton(
-                    triton_convert_req_index_to_global_index,
+                    convert,
                     dataclasses.replace(remap_operands, token_indices=indices),
                     validated,
                 ),
             )
+            query = inputs["query"].tensor.reshape(rows, 1, heads, latent)
+            attend = trtllm_batch_decode_with_kv_cache_mla
+            if (out := output_address("output", query.shape, torch.bfloat16)) is not None:
+                attend = functools.partial(attend, out=out)
+                counters = workspace_buffer("multi_cta_counters")
+                if counters is not None:
+                    # FlashInfer 要求进 kernel 时全是 0；声明里标了，拿到的已经清过。
+                    attend = functools.partial(attend, multi_ctas_kv_counter_buffer=counters)
             operands = attention_runner._TrtllmFp8Operands(
-                query=inputs["query"].tensor.reshape(rows, 1, heads, latent),
+                query=query,
                 cache=cache.view(-1, 1, attention_runner._TRTLLM_PAGE_SIZE, latent),
                 block_tables=tables.unsqueeze(1),
                 seq_lens=counts,
-                workspace=workspace,
+                workspace=workspace_buffer("fi_sparse_mla", workspace),
                 top_k_lens=counts,
             )
             output = segment(
                 "dsa_sparse_mla_attention",
                 lambda: attention_runner._launch_trtllm_fp8(
-                    trtllm_batch_decode_with_kv_cache_mla,
+                    attend,
                     operands,
                     softmax_scale=attention["softmax_scale"],
                     selected_k=selected_k,

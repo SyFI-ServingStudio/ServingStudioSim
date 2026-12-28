@@ -157,13 +157,28 @@
    "after": "lm_head"
   },
   {
-   "operation": "sample.logits.tp_allgather",
+   "operation": "logits_all_gather",
    "name": "ncclDevKernel_AllGather_RING_LL",
-   "status": "unmapped",
+   "type": "collective",
+   "role": "vocab-parallel logits all-gather",
+   "slot_suffixes": [
+    "logits_all_gather"
+   ],
+   "source_experiment": "logs/20260924_0_glm53_flash_b200_tp4_ep4_nsys",
    "cross_rank": "synchronizing",
+   "phase": "sample"
+  },
+  {
+   "operation": "logits_layout_copy",
+   "name": "at::native::elementwise_kernel",
+   "type": "model",
+   "role": "strided copy of the gathered logits into row-major order (absent at one row)",
+   "slot_suffixes": [
+    "logits_layout_copy"
+   ],
+   "source_experiment": "logs/20260924_0_glm53_flash_b200_tp4_ep4_nsys",
    "phase": "sample",
-   "note": "vocab-parallel logits all-gather before sampling; the unified CostTree has no sampling leaf",
-   "source_experiment": "logs/20260924_0_glm53_flash_b200_tp4_ep4_nsys"
+   "after": "logits_all_gather"
   },
   {
    "operation": "kda.in_proj",

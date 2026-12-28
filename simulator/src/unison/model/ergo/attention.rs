@@ -105,17 +105,25 @@ impl AttentionBlock {
     /// decode 和 prefill 请求分开发射，各写输出里自己的行。
     fn attend(&self, query: Tensor) -> Tensor {
         let attended = dsl::uninitialized_activation("attended", query.shape(), DType::Bf16, false);
-        let decode = |name: &str| op::paged_batch_decode(name, query, self.cache.dtype, attended, self.deployment.rows_per_request, self.sliding_window, None, &self.heads);
+        let decode = |name: &str, query: Tensor, attended: Tensor| {
+            op::paged_batch_decode(name, query, self.cache.dtype, attended, self.deployment.rows_per_request, self.sliding_window, None, &self.heads)
+        };
         if self.sliding_window.is_some() {
-            decode("attn_decode");
+            decode("attn_decode", query, attended);
         } else {
-            dsl::on_batch(DECODE_MAIN, || decode("attn_decode"));
-            dsl::on_batch(DECODE_LONGEST, || decode("attn_decode_tier0"));
-            dsl::on_batch(DECODE_LONG, || decode("attn_decode_tier1"));
+            // 请求按上下文长短分到三次发射，每次的行不相连。
+            let launch = |batch: &'static str, name: &str| dsl::on_batch(batch, || {
+                let rows = |value: Tensor, local: &str| dsl::view_with_rows(value, RowCountSource::PaddedTokens, &format!("{name}.{local}"));
+                decode(name, rows(query, "query"), rows(attended, "attended"));
+            });
+            launch(DECODE_MAIN, "attn_decode");
+            launch(DECODE_LONGEST, "attn_decode_tier0");
+            launch(DECODE_LONG, "attn_decode_tier1");
             // prefill 的 kernel 只读 bf16：先把已缓存的 FP8 前缀还原。
             dsl::when(&has_rows(CACHED_PREFIX_ROWS), || {
                 let cached_width = self.heads.kv_heads.clone() * self.heads.head_dim.clone() * 2;
-                let cached = dsl::uninitialized_activation("cached_prefix", vec![Extent::BatchRows(CACHED_PREFIX_ROWS), Extent::Fixed(cached_width.clone())], self.cache.dtype, false);
+                // 之前的迭代写在 KV cache 里。
+                let cached = dsl::input_port("cached_prefix", vec![Extent::BatchRows(CACHED_PREFIX_ROWS), Extent::Fixed(cached_width.clone())], self.cache.dtype, false);
                 op::elementwise("prefill_kv_dequant", &[cached], vec![cached_width], DType::Bf16);
             });
         }

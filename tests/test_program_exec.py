@@ -285,3 +285,172 @@ def test_comparison_keeps_simulator_and_real_kernel_predictions_apart(document):
     assert comparison["totals"]["serial_ms"] == pytest.approx(0.042)
     assert comparison["comparable_calls"] == ["linear"]
     assert "gate + copy" in report.render(comparison)
+
+
+# ───── 静态地址执行（CPU 上用小程序） ─────
+
+
+@pytest.fixture
+def static_case(monkeypatch):
+    """y = x·w；z = y + y；out = z + y。加法直接写到位，乘法跑完拷贝。"""
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from profiling.program_exec import static_executor as static
+    from profiling.program_exec.adapters.base import Launch, Value, output_address
+
+    monkeypatch.setattr(static, "DEVICE", "cpu")
+    rows, width = 8, 128
+    kinds = {0: "input_port", 1: "parameter", 2: "activation", 3: "activation", 4: "activation"}
+    shapes = {index: (rows, width) for index in kinds} | {1: (width, width)}
+    names = ["x", "w", "y", "z", "out"]
+    tensors = {
+        index: ir.TensorSpec(index, names[index], kind, "fp32", shapes[index], None)
+        for index, kind in kinds.items()
+    }
+    slot = ir.Slot("real", "torch", ({},), 1, {})
+
+    def call(index, reads, output):
+        return ir.Call(index, names[output], None, reads, (("output", output),), (slot,))
+
+    calls = (
+        call(0, (("a", 0), ("w", 1)), 2),
+        call(1, (("a", 2), ("b", 2)), 3),
+        call(2, (("a", 3), ("b", 2)), 4),
+    )
+    program = ir.Program("p", "cpu", 0, ir.Batch(rows, (), ()), tensors, calls, (("output", (4,)),))
+
+    def multiply(inputs, segment):
+        return {"output": Value(segment("", lambda: inputs["a"].tensor @ inputs["w"].tensor))}
+
+    def add(inputs, segment):
+        left, right = inputs["a"].tensor, inputs["b"].tensor
+        out = output_address("output", left.shape, left.dtype)
+        return {"output": Value(segment("", lambda: torch.add(left, right, out=out)))}
+
+    from profiling.program_exec.executor import Executor
+
+    launches = list(zip(calls, map(Launch, (multiply, add, add)), strict=True))
+    weight, x = torch.randn(shapes[1]), torch.randn(shapes[0])
+    executor = Executor(program, launches, {0: Value(x)}, {1: Value(weight)})
+    used = {0: [0], 1: [0], 2: [0, 1, 2], 3: [1, 2], 4: [2]}
+    storages = [
+        {
+            "id": index, "storage": names[index], "kind": kinds[index].replace("_", " "),
+            "bytes": tensors[index].elements * 4, "attached_to": None, "calls": used[index],
+            "first_write": index - 2 if index > 1 else None, "in_place_writes": [],
+            "held_by": ["output port output"] if index == 4 else [],
+        }
+        for index in kinds
+    ]  # fmt: skip
+
+    def listed(entry):
+        return {
+            "name": entry.name, "kind": "op", "layer": None, "launched": True, "stream": None,
+            "async_handle": None, "conditions": [], "not_launched_because": None, "kernels": [],
+            "reads": [{"storage_id": tensor} for _, tensor in entry.reads],
+            "writes": [{"storage_id": tensor} for _, tensor in entry.writes],
+        }  # fmt: skip
+
+    run = {"rank": [0], "calls": [listed(entry) for entry in calls], "storages": storages}
+    document = {"calls": [{"name": entry.name, "index": entry.index} for entry in calls]}
+    listing = static.Listing.of(run, document)
+    layout = static.memory_layout.lay_out(*static.memory_layout.buffers_of(run))
+    return SimpleNamespace(static=static, executor=executor, listing=listing, layout=layout)
+
+
+def _static_differences(case, layout, reference, **options):
+    memory = case.static.StaticMemory.allocate(case.executor, case.listing, layout)
+    resident = {
+        storage: memory.place(storage, value)[0]
+        for storage, value in case.executor.resident.items()
+    }
+    differences = []
+    options = {"pattern": 0xFF, **options}
+    observe = reference.comparison(differences)
+    ran = case.static.run_static(case.executor, memory, resident, {}, observe=observe, **options)
+    return differences, ran
+
+
+def test_static_addresses_give_the_same_bits(static_case):
+    from profiling.program_exec import static_run
+
+    case, reference = static_case, static_run.Reference()
+    values = case.static.run_plain(case.executor, {}, pattern=0, observe=reference.record)
+    final = static_run.final_values(case.executor, values)
+    case.static.memory_layout.check(case.layout)
+    for options in ({}, {"pattern": 0}, {"poison_dead": True}):
+        differences, ran = _static_differences(case, case.layout, reference, **options)
+        assert differences == []
+        assert ran.copied == {"y": ["output:output"]}
+        at_the_end = static_run.final_values(case.executor, ran.values)
+        assert static_run.compare_final(final, at_the_end) == {"port output[0]": 0}
+
+
+def test_a_workspace_that_must_be_zero_is_cleared_for_each_call(static_case):
+    case = static_case
+    kernel = {
+        "slot": "first", "launches": [{}],
+        "workspaces": [
+            {"name": "counters", "share_key": None}, {"name": "scratch", "share_key": None}
+        ],
+    }  # fmt: skip
+    case.listing.run["calls"][0]["kernels"] = [kernel]
+    pool = case.static.memory_layout.POOL
+    buffers = [
+        case.static.memory_layout.Buffer(f"#0 first {name}", pool, 64, 0, 0, name == "counters")
+        for name in ("counters", "scratch")
+    ]
+    layout = case.static.memory_layout.lay_out(buffers)
+    memory = case.static.StaticMemory.allocate(case.executor, case.listing, layout)
+    memory.regions[pool].fill_(0xFF)
+    memory.call = case.executor.launches[0][0]
+    assert memory.workspace("counters").unique().tolist() == [0]
+    assert memory.workspace("scratch").unique().tolist() == [0xFF]
+
+
+def test_a_difference_is_followed_or_replaced(static_case):
+    import dataclasses
+
+    from profiling.program_exec import static_run
+    from profiling.program_exec.adapters.base import Launch, Value
+
+    case, reference = static_case, static_run.Reference()
+    values = case.static.run_plain(case.executor, {}, pattern=0, observe=reference.record)
+    final = static_run.final_values(case.executor, values)
+    (call, launch), *others = case.executor.launches
+
+    def other_output(inputs, segment):
+        return {"output": Value(launch.run(inputs, segment)["output"].tensor + 1)}
+
+    executor = dataclasses.replace(case.executor, launches=[(call, Launch(other_output)), *others])
+    for replaced, calls, same in ((True, 1, True), (False, 3, False)):
+        differences = []
+        observe = reference.comparison(differences, replace=replaced)
+        values = case.static.run_plain(executor, {}, pattern=0, observe=observe)
+        assert len(differences) == calls
+        at_the_end = static_run.compare_final(final, static_run.final_values(executor, values))
+        assert (at_the_end == {"port output[0]": 0}) is same
+
+
+def test_an_overlap_or_a_short_lifetime_is_found(static_case):
+    import dataclasses
+
+    from profiling.program_exec import static_run
+
+    case, reference = static_case, static_run.Reference()
+    case.static.run_plain(case.executor, {}, pattern=0, observe=reference.record)
+    overlap = dataclasses.replace(
+        case.layout, offsets={**case.layout.offsets, "z": case.layout.offsets["y"]}
+    )
+    with pytest.raises(case.static.memory_layout.LayoutError):
+        case.static.memory_layout.check(overlap)
+    differences, _ = _static_differences(case, overlap, reference)
+    assert [entry["call"] for entry in differences] == ["out"]
+
+    short = tuple(
+        dataclasses.replace(b, last=1) if b.name == "y" else b for b in case.layout.buffers
+    )
+    layout = dataclasses.replace(case.layout, buffers=short)
+    differences, _ = _static_differences(case, layout, reference, poison_dead=True)
+    assert [entry["call"] for entry in differences] == ["out"]

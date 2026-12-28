@@ -2682,6 +2682,74 @@ def test_glm53_request_geometry_rebuilds_the_exact_causal_workload(glm53):
         work_floors._aggregate_workload({**totals, "decode_kv": 6000})
 
 
+def test_layer_stacks_name_the_decoder_layers_of_each_row_prefix(tmp_path):
+    configs = {
+        "main": ("glm53_flash_vllm_fp8_kda_dsa_moe", GLM53),
+        "missing": ("glm53_flash_vllm_fp8_kda_dsa_moe", GLM53.with_name("no_such_config.json")),
+    }
+    pools = {
+        pool: {
+            "groups": [
+                {
+                    "gpu": "NVIDIA B200",
+                    "arch": {"type": arch_type, "model_config": str(config), "fp8": True},
+                }
+            ]
+        }
+        for pool, (arch_type, config) in configs.items()
+    }
+    (tmp_path / "raw").mkdir()
+    (tmp_path / "raw" / "params.json").write_text(json.dumps({"pools": pools}))
+    result = work_floors.layer_stacks(tmp_path, ["main", "missing"])
+    stacks = {stack["tag"]: stack for stack in result["main"]["stacks"]}
+    assert not any(stack["staged"] for stack in stacks.values())
+    assert stacks["dsa_moe"]["layers"] == list(range(3, 44, 4))
+    # Every decoder layer belongs to exactly one stack.
+    num_layers = json.loads(GLM53.read_text())["num_hidden_layers"]
+    covered = sorted(layer for stack in stacks.values() for layer in stack["layers"])
+    assert covered == list(range(num_layers))
+    assert "error" in result["missing"]
+
+
+def test_layer_stacks_count_mtp_passes_past_the_decoder_layers(tmp_path):
+    def stacks(draft_tokens):
+        arch = {
+            "type": "glm52_vllm_nvfp4_dsa_moe_speculative",
+            "model_config": str(GLM53.with_name("glm52_nvfp4.json")),
+            "mtp_mode": "full_index",
+            "draft_tokens": draft_tokens,
+        }
+        pools = {"main": {"groups": [{"gpu": "NVIDIA B200", "arch": arch}]}}
+        (tmp_path / "raw").mkdir(exist_ok=True)
+        (tmp_path / "raw" / "params.json").write_text(json.dumps({"pools": pools}))
+        result = work_floors.layer_stacks(tmp_path, ["main"])["main"]["stacks"]
+        return {stack["tag"]: stack["layers"] for stack in result if stack["staged"]}
+
+    assert stacks(5) == {"mtp_first_index": [78], "mtp_recurrent": [79, 80, 81, 82]}
+    # One draft token runs no recurrent pass.
+    assert stacks(1) == {"mtp_first_index": [78]}
+
+
+def test_call_names_point_at_locations_of_their_arch_types():
+    root = GLM53.parents[1] / "work"
+    maps = [json.loads(path.read_text()) for path in (root / "location_maps").glob("*.json")]
+    named: list[str] = []
+    for path in sorted((root / "call_names").glob("*.json")):
+        document = json.loads(path.read_text())
+        assert set(document) == {"arch_types", "calls"}, path
+        named += document["arch_types"]
+        locations = [
+            row["location"]
+            for mapping in maps
+            if set(mapping["arch_types"]) & set(document["arch_types"])
+            for row in mapping["locations"]
+        ]
+        for call, ending in document["calls"].items():
+            assert call != ending, f"{path}: {call} needs no entry"
+            assert any(location.endswith("." + ending) for location in locations), (path, ending)
+    assert len(named) == len(set(named)), "an arch type has one list of call names"
+
+
 def test_glm53_locked_floor_uses_the_served_fp8_mla_cache(tmp_path):
     (tmp_path / "raw").mkdir()
     (tmp_path / "raw" / "params.json").write_text(
@@ -2909,7 +2977,7 @@ def test_glm53_location_map_consumes_every_semantic_row_once():
     assert mapping["schema_version"] == 1
     assert mapping["arch_types"] == ["glm53_flash_vllm_fp8_kda_dsa_moe"]
     rules = {row["location"]: row["semantics"] for row in mapping["locations"]}
-    assert len(rules) == len(mapping["locations"]) == 146
+    assert len(rules) == len(mapping["locations"]) == 147
     mapped = [semantic for semantics in rules.values() for semantic in semantics]
     assert len(mapped) == len(set(mapped))
     model = work_floors._model_for_spec(

@@ -36,7 +36,7 @@ fn deployments() -> Vec<(&'static str, Glm53FlashVllmFp8PpParallel)> {
         ("pp8", parallel(8, vec![], true, vllm())),
         ("pp4 不补齐", parallel(4, vec![], false, vllm())),
         ("pp4 按 12/11/11/11 切", parallel(4, vec![12, 11, 11, 11], true, vllm())),
-        ("pp4 没有 MLA 复制、logits 分块 128 MB", parallel(4, vec![], true, Glm53FlashKernelPath { mla_layout_copies: false, indexer_max_logits_mb: 128 })),
+        ("pp4 没有 MLA 复制、logits 分块 128 MB", parallel(4, vec![], true, Glm53FlashKernelPath { mla_layout_copies: false, indexer_max_logits_mb: 128, ..vllm() })),
     ]
 }
 

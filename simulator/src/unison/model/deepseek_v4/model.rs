@@ -11,7 +11,7 @@ use crate::timing::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics,
 use crate::unison::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::config_constants::ConfigConstants;
-use crate::unison::dsl::{self, program, Tensor};
+use crate::unison::dsl::{self, Approximation, program, Tensor};
 use crate::unison::op::{self, ExpertBlockRows, ExpertParallelGroup, GemmOutput, LocalExperts, MhcBoundary, MhcHeadWeights, MhcMix, StepLimits, StreamUpdate};
 
 use super::attention::{fp8_linear, AttentionBlock, LayerRole, ROWS};
@@ -226,8 +226,12 @@ impl DeepseekV4 {
         let every_rank = |tensor: Tensor| vec![tensor; deployment.ranks as usize];
         // 有 rank 有活才跑（最忙的 rank 没有行就是全都没有）。
         let runs = BatchPredicate::row_count_at_most(ROWS, 0).negated();
-        // embedding 之后的残差流（原 arch 不给 embedding 计价）。
-        let streams = dsl::input_port("residual_streams", op::residual_stream_shape(ROWS, Dim::lit(model.hc_mult), model.hidden_size.clone()), DType::Bf16, false);
+        // embedding 之后的残差流。
+        let streams = dsl::on_batch(CRITICAL_RANK, || {
+            let streams = dsl::input_port("residual_streams", op::residual_stream_shape(ROWS, Dim::lit(model.hc_mult), model.hidden_size.clone()), DType::Bf16, false);
+            dsl::omitted_launch("embedding", &[streams], "looks the token ids up in the embedding table and expands them to the residual streams; not recorded");
+            streams
+        });
 
         // (上一个子层的输出, 写回流时用的混合系数)。
         let mut pending: Option<(Tensor, MhcMix)> = None;
@@ -245,11 +249,13 @@ impl DeepseekV4 {
                     let (_, input, mix) = op::mhc_fused_post_pre_rms_norm("ffn.mhc_post_pre", attended, streams, mix, &layer.ffn_mhc);
                     (input, mix, op::router_gate("ffn.gate", input, layer.ffn.gate))
                 });
+                let ffn_input = dsl::one_rank_for_all("busiest_rank", ffn_input, Approximation::PriceOnly("every rank runs its own attention and FFN input; only the busiest rank is priced"));
                 let (gathered, gathered_logits) = op::moe_ep_all_gather("ffn.dispatch", &every_rank(ffn_input), &every_rank(router_logits), &group);
                 let shared = dsl::on_batch(CRITICAL_RANK, || layer.ffn.shared_experts(ffn_input));
                 let partial = layer.ffn.routed_experts(gathered, gathered_logits, deployment);
                 let routed = op::moe_ep_reduce_scatter("ffn.combine", &every_rank(partial), ROWS, &group)[0];
-                (dsl::on_batch(CRITICAL_RANK, || op::add("ffn.add_shared", shared, routed)), mix)
+                // combine 的输出每个 rank 一份，取的这份代表最忙的 rank 自己的行。
+                (dsl::on_batch(CRITICAL_RANK, || op::add("ffn.add_shared", shared, dsl::view_with_rows(routed, ROWS, "ffn.routed_rows"))), mix)
             })));
         }
 
@@ -275,7 +281,10 @@ pub struct DeepseekV4Model {
 
 impl DeepseekV4Model {
     pub fn build(name: &str, deployment: Deployment, bridge: &PerfApiBridge) -> Result<Self, BuildError> {
-        let recording = dsl::record(&deployment.gpu_name, || DeepseekV4::new(deployment.clone()).forward());
+        let recording = dsl::record(&deployment.gpu_name, || {
+            dsl::provide_row_counts(&[LOGITS_ROWS, ROUTED_ROWS, super::attention::PROJECTION_GROUP_ROWS]);
+            DeepseekV4::new(deployment.clone()).forward();
+        });
         let compiled = CompiledProgram::build(&recording, "forward", name, LayerFolding::AllIdentical, &deployment.backend_defaults(), bridge)?;
         Ok(DeepseekV4Model { kv_cache_layout: arch::kv_cache_layout(&deployment.model), deployment, compiled })
     }

@@ -18,7 +18,7 @@ use crate::arch::config::IterArchSel;
 use crate::arch::contract::{DsaCpChunk, DsaCpScope, DsaCpSegment, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
 use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::Glm53FlashDpAttnEpParallel;
 use crate::arch::glm53_flash_vllm_nvfp4_dflash2::Glm53FlashDflash2Model;
-use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{DraftAttention, DraftTopk};
+use crate::unison::model::dflash2_draft::{DraftAttention, DraftTopk};
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::routing::RoutingDistribution;

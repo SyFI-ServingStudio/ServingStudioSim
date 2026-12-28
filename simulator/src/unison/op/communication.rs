@@ -4,6 +4,7 @@
 //! 训练里这些通信的消息大小都不随批次变（参数、梯度、全序列的 KV、KDA 段末状态都是常数 shape），所以 Input 是
 //! 录制时定下的常数字节。
 
+use crate::common::gpu::compute_capability;
 use crate::common::Fabric;
 use crate::timing::kernels::{
     AllReduceFusionKernel, AllReduceFusionKernelConfig, AllReduceFusionKernelInput, AllReduceFusionSpec, AllReduceKernel,
@@ -16,8 +17,10 @@ use crate::timing::kernels::{
 use crate::timing::bridge::DType;
 use crate::timing::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge, Probe};
 use crate::unison::batch::{BatchPredicate, IterationBatch, RowCountSource};
-use crate::unison::dsl::{self, CallKind, Extent, NewOutput, Tensor};
+use crate::unison::dsl::{self, Approximation, CallKind, Extent, NewOutput, Tensor};
+use crate::unison::op::math::OpMath;
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
+use crate::unison::op::workspace::{Workspace, WorkspaceKind, WorkspaceQuery};
 
 /// 一个通信组：多少个 rank、走什么互联。部署决定。
 #[derive(Clone, Copy, Debug)]
@@ -68,7 +71,9 @@ pub fn all_gather_as_all_reduce(name: &str, shard: Tensor, group: CommunicationG
         bytes_per_row: full_bytes_per_row / 2,
     };
     let output = NewOutput { name: format!("{name}.output"), shape: vec![shard_info.shape[0].clone(), Extent::Fixed(full_width)], dtype: shard_info.dtype };
-    dsl::record_op(name, Box::new(op_description), vec![shard], vec![output], vec![])[0]
+    let math = OpMath::AllGatherColumns { rank_count: group.rank_count };
+    dsl::record_op_with_math(name, Box::new(op_description), math, vec![shard], vec![output], vec![])[0]
+        .approximated(Approximation::PriceOnly("an all-gather, priced as an all-reduce of half the gathered bytes"))
 }
 
 /// Megatron 的 f（`copy_to_tensor_parallel_region`）：forward 恒等，记一个恒等调用和一个别名，不发射 kernel、不分配。
@@ -186,6 +191,7 @@ fn fusion_or_nccl(name: &str, input: Tensor, group: CommunicationGroup, max_rows
         };
         let output = NewOutput { name: format!("{large_name}.output"), shape: input_info.shape.clone(), dtype: input_info.dtype };
         dsl::record_op(&large_name, Box::new(op_description), vec![input], vec![output], vec![])[0]
+            .approximated(Approximation::PriceOnly("the engine's other all-reduce, for messages that do not fit the FlashInfer workspace; priced on NCCL's curve"))
     });
     dsl::select(&fits, small, large, &format!("{name}.reduced"))
 }
@@ -210,6 +216,22 @@ impl OpDescription for AllReduceFusionOpDescription {
     }
 }
 
+/// FlashInfer `comm/trtllm_mnnvl_ar.py`: three buffers used in turn, whose state is kept across calls, each with two stages of
+/// the most tokens vLLM reduces through FlashInfer. vLLM sizes them once per process from the hidden width
+/// (`distributed/device_communicators/flashinfer_all_reduce.py`). The allocation is rounded up to the GPU's own
+/// granularity, which is not counted.
+pub(super) fn mnnvl_all_reduce_workspace(config: &AllReduceFusionKernelConfig, backend: &str) -> Option<Vec<Workspace>> {
+    // `FI_MNNVL_ALLREDUCE_MAX_SIZE_MB` has its own limit for these, larger than the one the kernel config knows.
+    let has_tuned_limit = matches!((compute_capability(&config.gpu_name)?, config.num_gpus), ((10, 0) | (10, 3), 8) | ((10, 3), 4 | 16));
+    if backend != "flashinfer_mnnvl" || has_tuned_limit || config.fused_token_limit.is_some() {
+        return None;
+    }
+    let ranks = u64::from(config.num_gpus);
+    let tokens = u64::from(AllReduceFusionSpec::max_fused_tokens(config));
+    let buffer = 2 * tokens.next_multiple_of(ranks) * u64::from(config.hidden_dim) * u64::from(config.dtype.size_bytes());
+    Some(vec![Workspace::shared("fi_allreduce", 3 * buffer.next_multiple_of(32), WorkspaceKind::Persistent)])
+}
+
 struct BuiltAllReduceFusionOp {
     name: String,
     kernel: AllReduceFusionKernel,
@@ -222,6 +244,10 @@ impl BuiltOp for BuiltAllReduceFusionOp {
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         eval_atomic_op(&self.kernel, AllReduceFusionKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    }
+    /// See [`mnnvl_all_reduce_workspace`].
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        mnnvl_all_reduce_workspace(&self.kernel.config, query.backend)
     }
 }
 
@@ -269,7 +295,7 @@ impl BuiltOp for BuiltAllReduceOp {
 fn fixed_bytes(name: &str, shape: &[Extent], dtype: DType) -> u64 {
     let elements: u64 = shape.iter().map(|extent| match extent {
         Extent::Fixed(dim) => u64::from(dim.get()),
-        Extent::BatchRows(source) => panic!("{name}: 训练通信的消息应是常数 shape，这一维是每迭代的 {source:?}"),
+        Extent::BatchRows(source) | Extent::BatchRowsOn(source, _) => panic!("{name}: 训练通信的消息应是常数 shape，这一维是每迭代的 {source:?}"),
     }).product();
     elements * u64::from(dtype.size_bytes())
 }
@@ -277,7 +303,7 @@ fn fixed_bytes(name: &str, shape: &[Extent], dtype: DType) -> u64 {
 fn element_count(shape: &[Extent]) -> Option<u64> {
     shape.iter().map(|extent| match extent {
         Extent::Fixed(dim) => Some(u64::from(dim.get())),
-        Extent::BatchRows(_) => None,
+        Extent::BatchRows(_) | Extent::BatchRowsOn(..) => None,
     }).product()
 }
 

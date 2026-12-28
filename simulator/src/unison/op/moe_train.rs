@@ -8,7 +8,6 @@
 //! 节点内 NVLink 转发）；现有 `moe_alltoall` 是 FlashInfer MNNVL 的单层 all-to-all，跨节点的曲线要另测。
 
 use crate::timing::bridge::DType;
-use crate::arch::glm52_vllm_dsa_moe::destinations_per_token;
 use crate::timing::kernels::moe_alltoall::MoeAlltoallDirection;
 use crate::timing::kernels::{
     GroupedGemmKernelConfig, GroupedGemmWgradKernel, GroupedGemmWgradKernelConfig,
@@ -34,7 +33,18 @@ pub struct ExpertParallelTraining {
 impl ExpertParallelTraining {
     /// 一个 token 平均发往几个不同的 EP rank（top_k 个专家无放回地从 num_experts 里选，每个 rank 有 num_experts / ep_size 个）。
     pub fn destinations_per_token(&self) -> f64 {
-        destinations_per_token(self.group.rank_count, self.top_k, self.num_experts)
+        let (rank_count, num_experts) = (self.group.rank_count, self.num_experts);
+        // Same formula as `_destinations_per_token` in `profiling/runners/moe/flashinfer_mnnvl_alltoall.py`.
+        let experts_elsewhere = i64::from(num_experts - num_experts / rank_count);
+        let mut miss = 1.0_f64;
+        for pick in 0..self.top_k {
+            let remaining = experts_elsewhere - i64::from(pick);
+            if remaining <= 0 {
+                return f64::from(rank_count);
+            }
+            miss *= remaining as f64 / f64::from(num_experts - pick);
+        }
+        f64::from(rank_count) * (1.0 - miss)
     }
 
     /// 一次 all-to-all 线上的行数：每个 (token, 不同的目标 rank) 一行。均衡时最忙的发送方和接收方相同。
@@ -87,7 +97,7 @@ pub(crate) const TRAINING_MAX_ALLTOALL_ROWS: u32 = 1 << 18;
 fn expert_rows(name: &str, value: Tensor) -> (RowCountSource, u32, Dim) {
     let tensor_info = dsl::tensor_info(value);
     match tensor_info.shape.as_slice() {
-        [Extent::BatchRows(source), Extent::Fixed(top_k), Extent::Fixed(width)] => (*source, top_k.get(), width.clone()),
+        [Extent::BatchRows(source) | Extent::BatchRowsOn(source, _), Extent::Fixed(top_k), Extent::Fixed(width)] => (*source, top_k.get(), width.clone()),
         _ => panic!("{name}: {} 应为 [Tokens, top_k, 宽]", tensor_info.name),
     }
 }

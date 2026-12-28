@@ -16,10 +16,11 @@ use crate::timing::kernels::{
 use crate::timing::LeafMetrics;
 use crate::timing::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use crate::unison::batch::{IterationBatch, RowCountSource};
-use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
-use crate::unison::op::communication::CommunicationGroup;
+use crate::unison::dsl::{self, Approximation, Extent, NewOutput, Tensor};
+use crate::unison::op::communication::{mnnvl_all_reduce_workspace, CommunicationGroup};
 use crate::unison::op::moe_ep::ExpertParallelGroup;
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 
 /// 一次通信里各 rank 贡献多少行。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -380,12 +381,25 @@ impl BuiltOp for BuiltFixedCollectiveOp {
 /// 把请求已有前缀的 cache 从一个 rank 广播到组里其他 rank：当前批次的每个 `(prefix, _)` 一次广播，消息是 cache 各部分
 /// 这么多 token 的一份字节。一个 slot 记全部广播之和。
 pub fn broadcast_prefixes(name: &str, cache_parts: &[KvCachePart], group: CommunicationGroup) {
-    let description = BroadcastPrefixesOpDescription {
+    copy_prefixes(name, FixedCollectiveOp::Broadcast, cache_parts, group);
+}
+
+/// The largest share an all-gather of a prefix moves at once: the top of the all-gather's measured sizes ([`FixedCollectiveKernel`]'s grid).
+const MAX_ALL_GATHER_BYTES: u64 = 1 << 28;
+
+/// Like [`broadcast_prefixes`] for prefixes the ranks hold once between them: each rank sends its equal share, in pieces of at most
+/// [`MAX_ALL_GATHER_BYTES`]. The slot logs one rank's bytes over all prefixes.
+pub fn all_gather_prefixes(name: &str, cache_parts: &[KvCachePart], group: CommunicationGroup) {
+    copy_prefixes(name, FixedCollectiveOp::AllGather, cache_parts, group);
+}
+
+fn copy_prefixes(name: &str, operation: FixedCollectiveOp, cache_parts: &[KvCachePart], group: CommunicationGroup) {
+    let description = CopyPrefixesOpDescription {
         config: FixedCollectiveKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
             num_gpus: group.rank_count,
-            operation: FixedCollectiveOp::Broadcast,
+            operation,
             fabric: group.fabric,
             extra_bytes_per_peer: Vec::new(),
         },
@@ -394,39 +408,48 @@ pub fn broadcast_prefixes(name: &str, cache_parts: &[KvCachePart], group: Commun
     dsl::record_op(name, Box::new(description), vec![], vec![], vec![]);
 }
 
-struct BroadcastPrefixesOpDescription {
+struct CopyPrefixesOpDescription {
     config: FixedCollectiveKernelConfig,
     cache_parts: Vec<KvCachePart>,
 }
 
-impl OpDescription for BroadcastPrefixesOpDescription {
+impl OpDescription for CopyPrefixesOpDescription {
     fn fold_key(&self) -> String {
-        format!("fixed_collective broadcast_prefixes {:?} cache_parts={:?}", self.config, self.cache_parts)
+        format!("fixed_collective copy_prefixes {:?} cache_parts={:?}", self.config, self.cache_parts)
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<FixedCollectiveSpec>(call_name, config.compute_dtype())?;
         let kernel = FixedCollectiveKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltBroadcastPrefixesOp { name, kernel, cache_parts: self.cache_parts.clone() }))
+        Ok(Box::new(BuiltCopyPrefixesOp { name, kernel, cache_parts: self.cache_parts.clone() }))
     }
 }
 
-struct BuiltBroadcastPrefixesOp {
+struct BuiltCopyPrefixesOp {
     name: String,
     kernel: FixedCollectiveKernel,
     cache_parts: Vec<KvCachePart>,
 }
 
-impl BuiltOp for BuiltBroadcastPrefixesOp {
+impl BuiltOp for BuiltCopyPrefixesOp {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let bytes = |prefix_tokens: u32| self.cache_parts.iter().map(|part| part.one_copy_bytes_at(u64::from(prefix_tokens))).sum::<u64>();
+        let (ranks_sharing, piece) = match self.kernel.config.operation {
+            FixedCollectiveOp::AllGather => (u64::from(self.kernel.config.num_gpus), MAX_ALL_GATHER_BYTES),
+            _ => (1, u64::MAX),
+        };
+        let bytes = |prefix_tokens: u32| self.cache_parts.iter().map(|part| part.one_copy_bytes_at(u64::from(prefix_tokens))).sum::<u64>().div_ceil(ranks_sharing);
         let mut total = LeafMetrics::ZERO;
         if active {
             for &(prefix_tokens, _) in &batch.prefill_chunk_pairs {
-                total.add_fanin(self.kernel.eval(&FixedCollectiveKernelInput { bytes_per_peer: bytes(prefix_tokens) }));
+                let mut left = bytes(prefix_tokens);
+                while left > 0 {
+                    let bytes_per_peer = left.min(piece);
+                    total.add_fanin(self.kernel.eval(&FixedCollectiveKernelInput { bytes_per_peer }));
+                    left -= bytes_per_peer;
+                }
             }
         }
         evaluator.push(total, || {
@@ -459,6 +482,7 @@ pub fn in_kernel_exchange(name: &str, sent: Tensor, gather_width: Dim, sync_ms: 
     };
     let output = NewOutput { name: format!("{name}.output"), shape: sent_info.shape.clone(), dtype: sent_info.dtype };
     dsl::record_op(name, Box::new(description), vec![sent], vec![output], vec![])[0]
+        .approximated(Approximation::PriceOnly("peer writes inside the neighbouring kernel, no launch of their own; priced at an all-gather's rate plus a measured wait"))
 }
 
 struct InKernelExchangeOpDescription {
@@ -603,5 +627,9 @@ impl BuiltOp for BuiltTensorParallelAllReduceOp {
         if let Some(kernel) = &self.nccl {
             eval_atomic_op(kernel, AllReduceKernelInput { message_size_bytes: u64::from(rows) * self.bytes_per_row }, active && !use_fused, evaluator);
         }
+    }
+    /// The fused kernel's, see [`mnnvl_all_reduce_workspace`]; NCCL's own buffers are not known.
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        self.fused.as_ref().filter(|_| query.slot == 0).and_then(|kernel| mnnvl_all_reduce_workspace(&kernel.config, query.backend))
     }
 }

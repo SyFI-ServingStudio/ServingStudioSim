@@ -49,6 +49,10 @@ const PREFILL_REQUESTS: RowCountSource = RowCountSource::Named("prefill_requests
 const PREFILL_TOKENS: RowCountSource = RowCountSource::Named("prefill_tokens");
 /// decode attention 发射的 batch：纯 decode 重放整图时补齐。
 const DECODE_ATTENTION_ROWS: RowCountSource = RowCountSource::Named("decode_attention_rows");
+/// Row counts the batches built here give (some only the named batch they are counted on).
+const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
+    CORE_ROWS, PACKED_DECODES, MIXED_DECODES, MIXED_ROWS, PREFILL_REQUESTS, PREFILL_TOKENS, DECODE_ATTENTION_ROWS,
+];
 const IS_MIXED: &str = "mixed";
 
 /// 每个 kernel 的默认候选 backend，与原 arch 的常量相同。
@@ -181,10 +185,10 @@ impl GatedDeltaNet {
         let prefilled = op::gdn_prefill("gdn.prefill", qkv, &self.conv, beta_gate, self.state, &self.heads, self.conv_kernel_size.into(), true);
         let mixed = BatchPredicate::flag(IS_MIXED);
         let decoded = dsl::when(&mixed, || self.mixed_decode(qkv, beta_gate));
-        // 请求边界、状态行号等三个下标张量搬到 GPU 上。
+        // 请求边界、状态行号等三个 int64 下标张量搬到 GPU 上；一个 int64 借两列 Fp32 表示。
         for index in 0..3 {
-            let ids = dsl::input_port(&format!("gdn.prefill_index.{index}"), vec![Extent::BatchRows(PREFILL_REQUESTS)], DType::Fp32, false);
-            op::elementwise_with_bytes(&format!("gdn.prefill_index_copy.{index}"), &[ids], PREFILL_REQUESTS, INDEX_BYTES.into(), INDEX_BYTES.into(), 1.into(), DType::Fp32);
+            let ids = dsl::input_port(&format!("gdn.prefill_index.{index}"), vec![Extent::BatchRows(PREFILL_REQUESTS), Extent::Fixed(Dim::lit(2))], DType::Fp32, false);
+            op::elementwise_with_bytes(&format!("gdn.prefill_index_copy.{index}"), &[ids], PREFILL_REQUESTS, INDEX_BYTES.into(), INDEX_BYTES.into(), 2.into(), DType::Fp32);
         }
         // 递推状态：取出、把新请求的清零、写回。
         for (name, operation) in [("state_gather", "gather"), ("state_zero", "masked_zero"), ("state_scatter", "scatter")] {
@@ -321,8 +325,8 @@ impl Qwen35 {
 
     #[program("forward")]
     fn forward(&self) {
-        // embedding 不计价（原 arch 同样不计）。
         let embedded = dsl::input_port("token_embeddings", vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(self.hidden.clone())], ACTIVATION, false);
+        dsl::omitted_launch("embedding", &[embedded], "looks the token ids up in the embedding table and writes this port; the lookup is not recorded");
         let mut addends = vec![embedded];
         for (index, layer) in self.layers.iter().enumerate() {
             addends = dsl::in_layer(index, || self.layer(layer, &addends));
@@ -356,7 +360,10 @@ pub fn build(model_name: String, model: &Qwen35ModelCfg, parallel: &Qwen35VllmPa
     if model.precisions != PRECISIONS {
         return Err(BuildError::FitFailed { kind: "qwen35_vllm_nvfp4_gdn_dense", reason: format!("线性层精度 {:?} 不是建模的组合 {PRECISIONS:?}", model.precisions) });
     }
-    let recording = dsl::record(&parallel.gpu_name, || Qwen35::new(model).forward());
+    let recording = dsl::record(&parallel.gpu_name, || {
+        dsl::provide_row_counts(PROVIDED_ROW_COUNTS);
+        Qwen35::new(model).forward();
+    });
     let forward = CompiledProgram::build(&recording, "forward", &model_name, LayerFolding::AllIdentical, &backend_defaults(model), bridge)?;
     let (capture_sizes, max_model_len) = (sorted_capture_sizes(&parallel.cudagraph_capture_sizes), parallel.max_model_len);
     Ok(UnisonIterwiseModel {

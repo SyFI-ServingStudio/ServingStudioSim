@@ -3,7 +3,6 @@
 //!
 //! 子层输出的 reduce-scatter、短卷积、all-gather、残差、下一个 norm 是一个 kernel（lamport），所以没有单独的 all-reduce 和 norm。
 
-use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD;
 use crate::arch::inkling_model_cfg::{InklingExpertPrecision, InklingModelCfg};
 use crate::arch::inkling_vllm_nvfp4_rel_attn_moe::{kv_cache_layout, InklingExpertDemand, InklingVllmParallel};
 use crate::common::Fabric;
@@ -16,7 +15,6 @@ use crate::timing::{BackendDefaults, BuildError, Dim, PerfApiBridge};
 use crate::unison::batch::{fits_capture, BatchPredicate, IterationBatch, RowCountSource};
 use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::dsl::{self, program, AsyncStream, Extent, Tensor};
-use crate::unison::model::glm53_flash_tp::ffn::{MlpBlock, WeightPrecision};
 use crate::unison::model::iterwise::{is_uniform_decode, single_group, sorted_capture_sizes, with_uniform_decode_rows, UnisonIterwiseModel, UNIFORM_DECODE_ROWS};
 use crate::unison::op::math::RoutingRule;
 use crate::unison::op::{self, CommunicationGroup, ExpertRouting, ExpertWeights, GemmOutput, RelativeFeature, VarlenAttentionHeads, VarlenKvCache};
@@ -24,6 +22,8 @@ use crate::unison::op::{self, CommunicationGroup, ExpertRouting, ExpertWeights, 
 const ACTIVATION: DType = DType::Bf16;
 const PAGE_SIZE: u32 = 32;
 const NVFP4_GROUP: u32 = 16;
+/// vLLM's default: the sink experts overlap the routed ones up to this many padded rows.
+const SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: u32 = 256;
 /// 每次迭代为全局层的 log scaling 系数发射的小 kernel 数。
 const LOG_SCALING_TAU_LAUNCHES: u32 = 7;
 /// sink 专家的 aux stream；overlap 照搬原 arch 的测量值。
@@ -51,6 +51,33 @@ struct Layer {
 enum Ffn {
     Dense { mlp: MlpBlock, scales_output: bool },
     Moe(MoeBlock),
+}
+
+/// bf16 SwiGLU MLP: the dense FFN and the sink experts.
+struct MlpBlock {
+    name_prefix: &'static str,
+    gate_up: Tensor,
+    down: Tensor,
+    intermediate: Dim,
+}
+
+impl MlpBlock {
+    fn new(layer: u32, name_prefix: &'static str, hidden: &Dim, intermediate: Dim) -> Self {
+        let weight = |name: &str, output: Dim, input: Dim| dsl::parameter(&format!("layers.{layer}.{name_prefix}.{name}.weight"), vec![output, input], ACTIVATION);
+        MlpBlock {
+            name_prefix,
+            gate_up: weight("gate_up", 2 * intermediate.clone(), hidden.clone()),
+            down: weight("down", hidden.clone(), intermediate.clone()),
+            intermediate,
+        }
+    }
+
+    fn forward(&self, hidden: Tensor) -> Tensor {
+        let name_prefix = self.name_prefix;
+        let gate_up = op::gemm(&format!("{name_prefix}.gate_up"), hidden, self.gate_up.transposed(), GemmOutput::New);
+        let activated = op::clamped_swiglu_by_bytes(&format!("{name_prefix}.act_and_mul"), gate_up, self.intermediate.clone(), None);
+        op::gemm(&format!("{name_prefix}.down"), activated, self.down.transposed(), GemmOutput::New)
+    }
 }
 
 struct AttentionBlock {
@@ -102,7 +129,7 @@ impl MoeBlock {
             [("moe.topk_weights_copy", weights), ("moe.topk_ids_copy", expert_ids)].map(|(name, tensor)| op::elementwise(name, &[tensor], vec![tensor.last_dim()], tensor.dtype()))
         });
         let overlapped = BatchPredicate::flag(SINKS_ON_AUX_STREAM);
-        dsl::per_rank(self.experts.len() as u32, |rank| {
+        dsl::own_rank("moe.ranks", dsl::per_rank(self.experts.len() as u32, |rank| {
             let (concurrent_sinks, concurrent_routed) = dsl::when(&overlapped, || {
                 let (sinks_done, sinks) = dsl::start_async(SINK_STREAM, || self.sinks.forward(normed));
                 let routed = self.routed_experts(rank, normed, selected[1]);
@@ -111,7 +138,7 @@ impl MoeBlock {
             });
             let (serial_routed, serial_sinks) = dsl::when(&overlapped.negated(), || (self.routed_experts(rank, normed, selected[1]), self.sinks.forward(normed)));
             (dsl::select(&overlapped, concurrent_routed, serial_routed, &format!("moe.rank{rank}.routed")), dsl::select(&overlapped, concurrent_sinks, serial_sinks, &format!("moe.rank{rank}.sinks")))
-        })[0]
+        }))
     }
 
     fn routed_experts(&self, rank: u32, normed: Tensor, expert_ids: Tensor) -> Tensor {
@@ -174,7 +201,7 @@ impl<'a> Inkling<'a> {
                 router: dsl::parameter(&format!("layers.{layer}.moe.router.weight"), vec![model.router_logits_width().into(), hidden.clone()], ACTIVATION),
                 score_bias: model.use_gate_bias.then(|| dsl::parameter(&format!("layers.{layer}.moe.gate_bias"), vec![model.n_routed_experts.into()], DType::Fp32)),
                 global_scale: model.use_global_scale.then(|| dsl::parameter(&format!("layers.{layer}.moe.global_scale"), vec![1.into()], DType::Fp32)),
-                sinks: MlpBlock::new(layer as usize, "moe.sinks", &hidden, per_rank("sink 专家宽度", model.intermediate_size * model.n_shared_experts), WeightPrecision::Bf16, None),
+                sinks: MlpBlock::new(layer, "moe.sinks", &hidden, per_rank("sink 专家宽度", model.intermediate_size * model.n_shared_experts)),
                 precision,
                 routing: ExpertRouting {
                     num_experts: model.n_routed_experts.into(),
@@ -212,7 +239,7 @@ impl<'a> Inkling<'a> {
                 attention_boundary: boundary(layer, "attn"),
                 ffn: match model.expert_precision(layer) {
                     None => Ffn::Dense {
-                        mlp: MlpBlock::new(layer as usize, "ffn", &hidden, per_rank("dense_intermediate_size", model.dense_intermediate_size), WeightPrecision::Bf16, None),
+                        mlp: MlpBlock::new(layer, "ffn", &hidden, per_rank("dense_intermediate_size", model.dense_intermediate_size)),
                         scales_output: model.use_global_scale,
                     },
                     Some(precision) => Ffn::Moe(moe(layer, precision)),
@@ -261,7 +288,7 @@ impl<'a> Inkling<'a> {
         for (index, layer) in self.layers.iter().enumerate() {
             (residual, normed) = dsl::in_layer(index, || self.layer(layer, residual, normed));
         }
-        // 取每个请求的最后一行不计价（原 arch 同样不计）。
+        dsl::omitted_launch("select_last_tokens", &[normed], "the engine copies each request's last row before lm_head; the copy is not recorded");
         let last_tokens = dsl::view_with_rows(normed, RowCountSource::Requests, "last_tokens");
         let logits = op::gemm("lm_head", last_tokens, self.lm_head.transposed(), GemmOutput::New);
         dsl::output_port("logits", vec![op::all_gather_as_all_reduce("logits_all_gather", logits, self.tensor_parallel)]);
@@ -312,6 +339,7 @@ pub fn build(model_name: String, model: &InklingModelCfg, parallel: &InklingVllm
     assert!(parallel.tp_size >= 2, "子层边界的融合 kernel 至少要 2 个 rank");
     let mut backends = BackendDefaults::new();
     let recording = dsl::record(&parallel.gpu_name, || {
+        dsl::provide_row_counts(&[UNIFORM_DECODE_ROWS]);
         let network = Inkling::new(model, parallel, demand);
         network.forward();
         backends = network.backend_defaults();

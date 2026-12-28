@@ -94,6 +94,7 @@ use crate::timing::{
     LeafMetrics, PerfApiBridge, Probe, SlotInput,
 };
 use crate::worklet::glm53_common::push_or_zero;
+use crate::worklet::deepseek_v41_common::all_gather_as_all_reduce_bytes;
 use crate::worklet::{
     DsaGlue, Glm53DsaAttnLocalWorklet, Glm53DsaAttnLocalWorkletConfig,
     Glm53DsaAttnLocalWorkletInput, Glm53DsaAttnLocalWorkletResolved, Glm53KdaAttnLocalWorklet,
@@ -129,7 +130,11 @@ const ELEMENTWISE_BACKENDS: &[&str] = &["triton"];
 /// The fork runs the DSA index plumbing as eager torch ops.
 pub const EAGER_TORCH_BACKENDS: &[&str] = &["torch_vllm"];
 /// `a1q_scale.t().contiguous()` is a strided torch copy.
-const SCALE_TRANSPOSE_BACKENDS: &[&str] = &["torch_strided_copy"];
+const SCALE_TRANSPOSE_BACKENDS: &[&str] = STRIDED_COPY_BACKENDS;
+const STRIDED_COPY_BACKENDS: &[&str] = &["torch_strided_copy"];
+/// Row width the logits copy is priced at: elementwise rows are keyed by total
+/// bytes, and this width is profiled for the strided copy.
+const LOGITS_COPY_PRICED_ROW_BYTES: u32 = 4096;
 const FP8_QUANT_GROUP_SIZE: u32 = 128;
 pub(crate) const MHC_BACKENDS: &[&str] = &["vllm_tilelang"];
 const RMS_NORM_BACKENDS: &[&str] = &["vllm_cuda"];
@@ -501,6 +506,8 @@ pub struct Glm53FlashKernelPath {
     /// Whether the DSA layers pay the fork's `q_concat` and output
     /// `masked_fill_` copies.
     pub mla_layout_copies: bool,
+    /// Whether a FlashKDA prefill pays the q/k/v `.contiguous()` copies.
+    pub kda_qkv_copies: bool,
     /// vLLM `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`.
     pub indexer_max_logits_mb: u32,
 }
@@ -510,6 +517,9 @@ impl Default for Glm53FlashKernelPath {
     fn default() -> Self {
         Self {
             mla_layout_copies: true,
+            // The capture has no FlashKDA path to copy for; no copy is what
+            // vLLM does since 602811546b.
+            kda_qkv_copies: false,
             indexer_max_logits_mb: 512,
         }
     }
@@ -646,6 +656,12 @@ pub struct Glm53FlashVllmConfigs {
     pub hc_contract_mean: ElementwiseKernelConfig,
     pub final_norm: RmsNormKernelConfig,
     pub lm_head: SingleGemmKernelConfig,
+    /// vLLM gathers the vocab shards on every rank
+    /// (`cuda_communicator.py`, `all_gather`, 5629b2614): an NCCL all-gather
+    /// priced as an all-reduce of half the gathered bytes, then a strided copy
+    /// into row-major logits (`movedim(..).reshape(..)`), absent at one row.
+    pub logits_all_gather: AllReduceKernelConfig,
+    pub logits_layout_copy: ElementwiseKernelConfig,
 }
 
 pub fn build_configs(
@@ -772,6 +788,7 @@ pub fn build_configs(
             decode_query_len: 1,
             spec_verify: crate::worklet::KdaSpecVerify::Recoverssm,
             merge_gate_b: false,
+            strided_qkv: !parallel.kernel_path.kda_qkv_copies,
         },
         dsa: Glm53DsaAttnLocalWorkletConfig {
             hidden: model.hidden.into(),
@@ -876,6 +893,18 @@ pub fn build_configs(
             n: Dim::param("vocab_per_rank", divide("vocab_size", model.vocab_size)?),
             k: model.hidden.into(),
             dtype: ACTIVATION_DTYPE,
+        },
+        logits_all_gather: AllReduceKernelConfig {
+            backends: LARGE_ALL_REDUCE_BACKENDS.to_vec(),
+            gpu_name: parallel.gpu_name.clone(),
+            num_gpus: tp,
+            fabric: Fabric::Nvlink,
+        },
+        logits_layout_copy: ElementwiseKernelConfig {
+            backends: STRIDED_COPY_BACKENDS.to_vec(),
+            gpu_name: parallel.gpu_name.clone(),
+            input_bytes_per_token: LOGITS_COPY_PRICED_ROW_BYTES.into(),
+            output_bytes_per_token: LOGITS_COPY_PRICED_ROW_BYTES.into(),
         },
         model: model.clone(),
         parallel: parallel.clone(),
@@ -1347,6 +1376,10 @@ pub struct Glm53FlashVllmModel {
     hc_contract_mean: Op<ElementwiseKernel>,
     final_norm: Op<RmsNormKernel>,
     lm_head: Op<SingleGemmKernel>,
+    logits_all_gather: Op<AllReduceKernel>,
+    logits_layout_copy: Op<ElementwiseKernel>,
+    /// One row of gathered logits.
+    logits_row_bytes: u64,
     kv_cache_layout: KvCacheLayout,
     cost_flat: Vec<FlatCostNode>,
     n_slots: usize,
@@ -1428,6 +1461,22 @@ pub fn build(
             SingleGemmKernel::build,
             bridge,
         )?,
+        logits_all_gather: atomic(
+            n,
+            "logits_all_gather",
+            cfg.logits_all_gather.clone(),
+            AllReduceKernel::build,
+            bridge,
+        )?,
+        logits_layout_copy: atomic(
+            n,
+            "logits_layout_copy",
+            cfg.logits_layout_copy.clone(),
+            ElementwiseKernel::build,
+            bridge,
+        )?,
+        logits_row_bytes: u64::from(cfg.model.vocab_size)
+            * u64::from(ACTIVATION_DTYPE.size_bytes()),
         tp_size: cfg.parallel.tp_size,
         enable_expert_parallel: cfg.parallel.enable_expert_parallel,
         max_model_len: cfg.parallel.max_model_len,
@@ -1649,6 +1698,8 @@ impl Glm53FlashVllmModel {
             self.hc_contract_mean.compile(&mut builder),
             self.final_norm.compile(&mut builder),
             self.lm_head.compile(&mut builder),
+            self.logits_all_gather.compile(&mut builder),
+            self.logits_layout_copy.compile(&mut builder),
         ]);
         let layout = if self.enable_expert_parallel {
             format!("TP=EP{}", self.tp_size)
@@ -1698,6 +1749,22 @@ impl Glm53FlashVllmModel {
             },
             ev,
         );
+        let gathered_bytes = u64::from(batch.request_count) * self.logits_row_bytes;
+        push(
+            &self.logits_all_gather,
+            AllReduceKernelInput {
+                message_size_bytes: all_gather_as_all_reduce_bytes(gathered_bytes),
+            },
+            ev,
+        );
+        let copy = ElementwiseKernelInput {
+            num_tokens: gathered_bytes.div_ceil(u64::from(LOGITS_COPY_PRICED_ROW_BYTES)) as u32,
+        };
+        if batch.request_count > 1 {
+            push(&self.logits_layout_copy, copy, ev);
+        } else {
+            ev.push(LeafMetrics::ZERO, || copy.into());
+        }
     }
 
     fn eval_checked(
@@ -2291,7 +2358,7 @@ mod tests {
         assert_eq!((ep8.gpus_per_replica(), ep8.num_attn_shards()), (8, 8));
         let moe = |ranks: usize| 2 + ranks * 18;
         let kda_dense = 6 + 12 + 5;
-        let total = |ranks| 4 + 2 * kda_dense + (6 + 52 + moe(ranks)) + (6 + 12 + moe(ranks)) + 4;
+        let total = |ranks| 4 + 2 * kda_dense + (6 + 52 + moe(ranks)) + (6 + 12 + moe(ranks)) + 6;
         assert_eq!(ep8.n_slots, total(8));
         assert_eq!(built_with(layout(4, false)).n_slots, total(1));
         assert_eq!(built_with(layout(8, false)).n_slots, total(1));
@@ -2412,7 +2479,7 @@ mod tests {
         let kda_dense = 6 + 12 + 5;
         let dsa_moe = 6 + 52 + 74;
         let kda_moe = 6 + 12 + 74;
-        assert_eq!(model.n_slots, 4 + 2 * kda_dense + dsa_moe + kda_moe + 4);
+        assert_eq!(model.n_slots, 4 + 2 * kda_dense + dsa_moe + kda_moe + 6);
         assert_eq!(model.cost_log_manifest().slots.len(), model.n_slots);
     }
 
@@ -2434,17 +2501,17 @@ mod tests {
                     include_str!(
                         "../../../model/work/location_maps/glm53_flash_vllm_fp8_kda_dsa_moe_unified.json"
                     ),
-                    146,
+                    147,
                 ),
                 (
                     layout(8, true),
                     include_str!(
                         "../../../model/work/location_maps/glm53_flash_vllm_fp8_kda_dsa_moe_unified_ep8.json"
                     ),
-                    162,
+                    163,
                 ),
-                (layout(4, false), moe_tp, 134),
-                (layout(8, false), moe_tp, 134),
+                (layout(4, false), moe_tp, 135),
+                (layout(8, false), moe_tp, 135),
             ],
         );
     }
@@ -2465,17 +2532,17 @@ mod tests {
                     include_str!(
                         "../../../model/work/location_maps/glm53_flash_vllm_nvfp4_kda_dsa_moe_unified.json"
                     ),
-                    140,
+                    141,
                 ),
                 (
                     layout(8, true),
                     include_str!(
                         "../../../model/work/location_maps/glm53_flash_vllm_nvfp4_kda_dsa_moe_unified_ep8.json"
                     ),
-                    156,
+                    157,
                 ),
-                (layout(4, false), moe_tp, 128),
-                (layout(8, false), moe_tp, 128),
+                (layout(4, false), moe_tp, 129),
+                (layout(8, false), moe_tp, 129),
             ],
         );
     }

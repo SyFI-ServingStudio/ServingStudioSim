@@ -14,6 +14,7 @@
 //! （[`RowCountSource::Named`]、[`BatchPredicate::flag`]）。
 
 use crate::arch::contract::{split_short_appends, ArchGroupInput, SpeculativeArchGroupInput};
+use crate::unison::model::query_shard::QueryShardRule;
 
 /// 每迭代变化的行数。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -26,6 +27,8 @@ pub enum RowCountSource {
     Requests,
     /// decode 请求数（混合批次里 prefill 请求不算）。
     DecodeRequests,
+    /// The decode requests' rows: more than the requests when a request verifies draft tokens.
+    DecodeRows,
     /// prefill（含 chunked）请求这一迭代的新 token 数。
     PrefillTokens,
     /// prefill 请求已经在 cache 里的前文 token 数之和。
@@ -93,6 +96,9 @@ pub struct IterationBatch {
     /// 部署给的行数和条件，按名字取。
     pub named_row_counts: Vec<(&'static str, u32)>,
     pub flags: Vec<(&'static str, bool)>,
+    /// How the prefill queries of this iteration are sharded over the ranks. The batch holds one priced share for all ranks;
+    /// `query_shard::batch_of_rank` gives the rows of each.
+    pub query_shard: Option<QueryShardRule>,
 }
 
 impl IterationBatch {
@@ -149,6 +155,14 @@ impl IterationBatch {
 
     pub fn at_path(&self, path: &[BatchStep]) -> &IterationBatch {
         path.iter().fold(self, |batch, &step| batch.step(step))
+    }
+
+    /// [`Self::at_path`], or None when the deployment did not give one of the batches on the way.
+    pub fn find_at_path(&self, path: &[BatchStep]) -> Option<&IterationBatch> {
+        path.iter().try_fold(self, |batch, &step| match step {
+            BatchStep::Rank(rank_index) => batch.rank_batches.get(rank_index as usize),
+            BatchStep::Named(name) => find_named(&batch.named_batches, name),
+        })
     }
 
     pub fn flag(&self, name: &str) -> bool {
@@ -222,32 +236,48 @@ impl IterationBatch {
     }
 
     pub fn resolve_row_count(&self, source: RowCountSource) -> u32 {
-        match source {
+        self.find_row_count(source).unwrap_or_else(|| match source {
+            RowCountSource::Named(name) => not_given(&self.named_row_counts, name, "行数"),
+            _ => panic!("{source:?} 只在带各 rank 批次的迭代里有值"),
+        })
+    }
+
+    /// [`Self::resolve_row_count`], or None when this batch does not have that count.
+    pub fn find_row_count(&self, source: RowCountSource) -> Option<u32> {
+        Some(match source {
             RowCountSource::Tokens => self.token_count,
             RowCountSource::PaddedTokens => self.padded_token_count,
             RowCountSource::Requests => self.request_count,
             RowCountSource::DecodeRequests => self.decode_request_count(),
+            RowCountSource::DecodeRows => self.decode_row_count(),
             RowCountSource::PrefillTokens => self.prefill_token_count(),
             RowCountSource::PrefillPrefixTokens => self.prefill_chunk_pairs.iter().map(|&(prefix_tokens, _)| prefix_tokens).sum(),
             RowCountSource::GatheredTokens => {
-                assert!(!self.rank_batches.is_empty(), "GatheredTokens 只在带各 rank 批次的迭代里有值");
+                if self.rank_batches.is_empty() {
+                    return None;
+                }
                 self.rank_batches.iter().map(|rank_batch| rank_batch.padded_token_count).sum()
             }
             RowCountSource::TokenChunk { chunk_tokens } => chunk_tokens.min(self.token_count),
-            RowCountSource::Named(name) => *named(&self.named_row_counts, name, "行数"),
-        }
+            RowCountSource::Named(name) => *find_named(&self.named_row_counts, name)?,
+        })
     }
 }
 
 /// 按名字取部署给的值。表很短，线性找。名字几乎总是同一个常量，所以先比地址：每个 slot 每迭代都要取行数，按内容比较更慢。
+fn find_named<'a, Value>(table: &'a [(&'static str, Value)], name: &str) -> Option<&'a Value> {
+    table.iter().find(|(existing, _)| std::ptr::eq(*existing, name))
+        .or_else(|| table.iter().find(|(existing, _)| *existing == name))
+        .map(|(_, value)| value)
+}
+
 fn named<'a, Value>(table: &'a [(&'static str, Value)], name: &str, kind: &str) -> &'a Value {
-    if let Some((_, value)) = table.iter().find(|(existing, _)| std::ptr::eq(*existing, name)) {
-        return value;
-    }
-    table.iter().find(|(existing, _)| *existing == name).map(|(_, value)| value).unwrap_or_else(|| {
-        let given: Vec<&str> = table.iter().map(|(existing, _)| *existing).collect();
-        panic!("部署没有给{kind} {name}（给了 {given:?}）")
-    })
+    find_named(table, name).unwrap_or_else(|| not_given(table, name, kind))
+}
+
+fn not_given<Value>(table: &[(&'static str, Value)], name: &str, kind: &str) -> ! {
+    let given: Vec<&str> = table.iter().map(|(existing, _)| *existing).collect();
+    panic!("部署没有给{kind} {name}（给了 {given:?}）")
 }
 
 /// token 数放得进最大的捕获尺寸（`sorted_sizes` 升序）。

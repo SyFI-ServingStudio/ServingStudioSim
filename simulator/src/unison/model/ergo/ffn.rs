@@ -4,7 +4,7 @@
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;
-use crate::unison::dsl::{self, Tensor};
+use crate::unison::dsl::{self, Approximation, Tensor};
 use crate::unison::op::{self, ExpertGroup, GemmOutput, Relu2SharedExperts, RowsPerRank};
 
 use super::batch::{EXPERT_RANK, SHARD_ROWS};
@@ -88,9 +88,10 @@ impl MegaMoeBlock {
 
     pub fn forward(&self, streams: &[GroupStream]) -> Vec<GroupStream> {
         let output = dsl::on_batch(EXPERT_RANK, || {
-            // 各 rank 做同样的事，第 0 组的张量代表任一 EP rank。
+            let stream = streams[0];
+            dsl::one_rank_for_all("moe_rank", stream.hidden, Approximation::PriceOnly("every EP rank runs this on its own rows; one rank is priced"));
             let own_rows = |tensor: Tensor, local: &str| dsl::view_with_rows(tensor, RowCountSource::PaddedTokens, local);
-            self.moe(GroupStream { residual: own_rows(streams[0].residual, "moe_residual"), hidden: own_rows(streams[0].hidden, "moe_input") })
+            self.moe(GroupStream { residual: own_rows(stream.residual, "moe_residual"), hidden: own_rows(stream.hidden, "moe_input") })
         });
         streams.iter()
             .map(|_| GroupStream {
@@ -104,8 +105,9 @@ impl MegaMoeBlock {
         let logits = op::gemm_fp32_output("router", stream.hidden, self.router);
         // logits 是 fp32；L1 的 top-k 只测了 bf16 的，按它计价（原 arch 同）。
         let selected = op::moe_fused_topk("topk", logits, self.experts.experts_per_token, DType::Bf16);
-        // 量化成 MXFP8 没有单独计价（原 arch 同）；共享专家读没量化的那份。
-        let quantized = op::quantized_by_producer("moe_input_mxfp8", stream.hidden, DType::Mxfp8E4m3);
+        dsl::approximate_last_call(Approximation::PriceOnly("the logits are fp32; the top-k is only measured on bf16"));
+        // 共享专家读没量化的那份。
+        let quantized = op::approximate_dtype("moe_input_mxfp8", stream.hidden, DType::Mxfp8E4m3, Approximation::PriceOnly("the quantization to MXFP8 is not priced"));
         let output = op::mega_moe_relu2_postnorm("mega_moe", quantized, stream.hidden, selected, self.experts_weight, self.output_norm, &self.shared, &self.experts);
         self.norm.forward("post_ffn_norm", GroupStream { hidden: output, ..stream })
     }

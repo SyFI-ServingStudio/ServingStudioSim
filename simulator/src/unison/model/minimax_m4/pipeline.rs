@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use super::*;
 use crate::arch::kv_layout::PipelineKvShares;
-use crate::timing::CostNode;
 
 /// 一个 stage（或作为 [`Pipeline::whole`]，全部层在一次迭代里依次跑完）。
 pub struct PipelineModel {
@@ -42,7 +41,7 @@ fn activation_bytes_per_token(hidden_size: u32) -> u64 {
 
 impl Pipeline {
     #[allow(clippy::too_many_arguments)]
-    pub fn build(name: String, model: &MinimaxM4ModelCfg, draft_config: &ErgoDsparkCfg, parallel: MinimaxM4Parallel, demand: &ExpertDemand, stage_count: u16,
+    pub fn build(name: String, model: &MinimaxM4ModelCfg, draft_config: &DsparkConfig, parallel: MinimaxM4Parallel, demand: &ExpertDemand, stage_count: u16,
         folding: LayerFolding, bridge: &PerfApiBridge) -> Result<Self, BuildError> {
         let invalid = |reason: &str| BuildError::InvalidProgram { program: name.clone(), reason: reason.to_string() };
         if stage_count == 0 || u32::from(stage_count) > model.num_hidden_layers {
@@ -132,11 +131,10 @@ impl IterwiseUnifiedModel for PipelineModel {
     }
 
     fn cost_log_manifest(&self) -> CostManifest {
-        let mut tree = self.model.forward.tree().clone();
-        if let Some(label) = &self.label {
-            tree.root = CostNode::Labeled { label: label.clone(), child: Box::new(tree.root) };
+        match &self.label {
+            Some(label) => self.model.forward.labeled_manifest(label),
+            None => self.model.forward.manifest(),
         }
-        tree.manifest()
     }
 
     fn logs_decode_kv_lens(&self) -> bool {

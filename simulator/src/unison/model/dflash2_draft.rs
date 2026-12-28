@@ -12,7 +12,6 @@
 //! target 不同，部署表里按 draft 的调用名给（[`Dflash2Draft::add_backends`]）。
 
 use crate::arch::contract::SpeculativeArchGroupInput;
-use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::Dflash2DraftChain;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     FlashinferAttnRectSpec, GroupedConvResidualRmsNormSpec, KvCacheAppendSpec, LayeredKvNormRopeCacheWriteSpec, LogitsTopkSpec,
@@ -20,10 +19,13 @@ use crate::timing::kernels::{
 };
 use crate::timing::{BackendDefaults, Dim};
 use crate::unison::batch::{BatchPredicate, IterationBatch, RowCountSource};
-use crate::unison::dsl::{self, Extent, Tensor};
+use crate::unison::dsl::{self, Approximation, Extent, Tensor};
 use crate::unison::op::block_sparse_attention::qk_norm_rope_fp8_kv_write;
 use crate::unison::op::{self, AttentionHeads, CommunicationGroup, BlockGroupedConv, BlockQueryKv, Candidate, GemmOutput, PagedKvCache, VarlenAttentionHeads};
 use crate::worklet::dflash2_checkpoint::Dflash2Checkpoint;
+
+/// The draft's kernel choices, shared by every target. Defined in the hand-written arch until that is removed.
+pub use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{Dflash2DraftChain, DraftAttention, DraftTopk};
 
 const DTYPE: DType = DType::Bf16;
 /// 融合的 KV 写入 kernel 按多大的页测的（逐层写入按 cache 的块大小）。
@@ -180,15 +182,23 @@ impl Dflash2Draft {
     pub fn forward(&self, target_hidden: Tensor) -> Tensor {
         let has_rows = BatchPredicate::row_count_at_most(RowCountSource::Tokens, 0).negated();
         let rows = |width: Dim| vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(width)];
-        let aux_hidden = op::viewed_as("dflash2.aux_hidden", target_hidden, rows(self.num_aux_layers * self.hidden.clone()), DTYPE);
-        dsl::on_batch(CONTEXT_BATCH, || dsl::when(&has_rows, || self.write_context_kv(aux_hidden)));
+        let aux_hidden = dsl::on_batch(CONTEXT_BATCH, || {
+            let aux_hidden = op::approximate_view("dflash2.aux_hidden", target_hidden, rows(self.num_aux_layers * self.hidden.clone()), DTYPE,
+                Approximation::Undefined("the draft reads the hidden states of several target layers side by side; only the dependency on the target is recorded"));
+            dsl::when(&has_rows, || self.write_context_kv(aux_hidden));
+            aux_hidden
+        });
         // 块的输入：bonus token 和 mask 的 embedding，不单独计价（同原 arch）。
-        let query = dsl::uninitialized_activation("dflash2.query", rows(self.hidden.clone()), DTYPE, false);
-        let hidden = op::viewed_as("dflash2.query_embedding", aux_hidden, query.shape(), DTYPE);
-        let hidden = dsl::on_batch(QUERY_BATCH, || dsl::when(&has_rows, || {
-            (0..self.layers.len()).fold(hidden, |hidden, index| dsl::in_layer(index, || self.draft_layer(index, hidden)))
-        }));
-        dsl::on_batch(SELECTOR_BATCH, || dsl::when(&has_rows, || self.select_candidates(hidden)))
+        let hidden = dsl::on_batch(QUERY_BATCH, || {
+            let hidden = op::approximate_view("dflash2.query_embedding", aux_hidden, rows(self.hidden.clone()), DTYPE,
+                Approximation::Undefined("the block starts from the embeddings of the bonus token and the mask tokens; that lookup is not recorded"));
+            dsl::when(&has_rows, || (0..self.layers.len()).fold(hidden, |hidden, index| dsl::in_layer(index, || self.draft_layer(index, hidden))))
+        });
+        // 每个块少一行：只有要猜的位置选候选。
+        dsl::on_batch(SELECTOR_BATCH, || {
+            let selected = dsl::view_with_rows(hidden, RowCountSource::Tokens, "dflash2.selected_rows");
+            dsl::when(&has_rows, || self.select_candidates(selected))
+        })
     }
 
     fn write_context_kv(&self, aux_hidden: Tensor) {
@@ -239,12 +249,13 @@ impl Dflash2Draft {
         } else {
             let query = op::per_head_rms_norm("dflash2.q_norm", dsl::part(qkv, "query"), layer.q_norm);
             let key = op::per_head_rms_norm("dflash2.k_norm", dsl::part(qkv, "key"), layer.k_norm);
-            let query_key = op::viewed_as("dflash2.query_key", query, vec![query.shape()[0].clone(), Extent::Fixed(query_width + kv_width.clone())], DTYPE);
-            let rotated = op::elementwise("dflash2.rope", &[query_key, query_key], vec![query_key.last_dim()], DTYPE);
+            // 每行读 query、key 和同样宽的 cos / sin。
+            let rotated = op::elementwise("dflash2.rope", &[query, key, query, key], vec![query_width.clone() + kv_width.clone()], DTYPE);
+            dsl::define_parts(rotated, &[("query", query_width), ("key", kv_width)]);
             // 每个块把自己的 key / value 也写进 cache，attention 从 cache 里读。
-            self.append_kv("dflash2.query_kv_append", key, dsl::part(qkv, "value"));
+            self.append_kv("dflash2.query_kv_append", dsl::part(rotated, "key"), dsl::part(qkv, "value"));
             // FA4 读 fp8 的 query；那次量化原 arch 不计价。
-            op::viewed_as("dflash2.attention_query", rotated, query.shape(), attention_dtype)
+            op::approximate_dtype("dflash2.attention_query", dsl::part(rotated, "query"), attention_dtype, Approximation::PriceOnly("the quantization of the query is not priced"))
         };
         let attended = self.block_attention(query);
         let output = self.reduce("attn_all_reduce", op::gemm("dflash2.o_proj", attended, layer.o_proj.transposed(), GemmOutput::New));
@@ -313,15 +324,16 @@ impl Dflash2Draft {
         };
         // 每个 rank 只在自己那段词表里选；各 rank 的候选收到一起（那次 all-gather 原 arch 不计）再选一次。
         let candidate_ids = if self.tensor_parallel.rank_count == 1 { candidates[1] } else {
-            let gathered = op::viewed_as("dflash2.gathered_candidates", candidates[0],
-                vec![dsl::tensor_info(candidates[0]).shape[0].clone(), Extent::Fixed(Dim::lit(top_k * self.tensor_parallel.rank_count))], DTYPE);
+            let gathered = op::approximate_view("dflash2.gathered_candidates", candidates[0],
+                vec![dsl::tensor_info(candidates[0]).shape[0].clone(), Extent::Fixed(Dim::lit(top_k * self.tensor_parallel.rank_count))], DTYPE,
+                Approximation::Undefined("the all-gather of every rank's candidates, scores and ids, is not recorded"));
             op::logits_topk("dflash2.candidate_topk_merge", gathered, top_k).1
         };
         let projected = op::gemm("dflash2.hidden_projection", hidden, self.hidden_projection.transposed(), GemmOutput::New);
         // 每个候选取前驱、后继两行码本，每行 rank 宽。读写的字节数相同。
-        let codebook_row = vec![Dim::lit(2 * top_k * rank)];
-        let candidate_rows = op::viewed_as("dflash2.candidate_codebook_rows", candidate_ids, vec![projected.shape()[0].clone(), Extent::Fixed(codebook_row[0].clone())], DTYPE);
-        let gathered = op::elementwise("dflash2.codebook_gather", &[candidate_rows], codebook_row, DTYPE);
+        let codebook_row = Dim::lit(2 * top_k * rank);
+        let row_bytes = codebook_row.clone() * DTYPE.size_bytes();
+        let gathered = op::elementwise_with_bytes("dflash2.codebook_gather", &[candidate_ids], projected.shape()[0].row_count_source(), row_bytes.clone(), row_bytes, codebook_row, DTYPE);
         op::pairwise_candidate_scores("dflash2.edge_scores", gathered, projected, top_k, rank)
     }
 }

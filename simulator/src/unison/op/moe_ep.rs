@@ -22,8 +22,11 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::tensor_parallel::{RowReduceScatterOpDescription, RowsPerRank};
 use crate::unison::op::math::OpMath;
+use crate::unison::op::quant::record_scale;
+use crate::unison::op::moe::trtllm_moe_workspace;
 use crate::unison::op::{ExpertRouting, ExpertWeights};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
+use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 
 /// 各自持有不同行的一组 rank（EP 的 DP rank，或者按行切开残差流的 TP rank）：rank 数、互联、profile 的 token 网格上限
 /// （所有 rank 合计）。部署决定。
@@ -97,6 +100,7 @@ pub fn moe_ep_all_gather(name: &str, activations: &[Tensor], router_logits: &[Te
     reads.extend_from_slice(router_logits);
     let outputs = vec![gathered_output(format!("{name}.activations"), activations[0]), gathered_output(format!("{name}.router_logits"), router_logits[0])];
     let gathered = dsl::record_op(name, Box::new(op_description), reads, outputs, vec![]);
+    record_scale(gathered[0], 128, "ue8m0_row_major");
     (gathered[0], gathered[1])
 }
 
@@ -205,7 +209,7 @@ impl BuiltOp for BuiltMoeEpQuantizedAllGatherOp {
 // ───────────────────────── combine ─────────────────────────
 
 /// combine：每个 EP rank 对收齐 token 的部分输出 [GatheredTokens, hidden] 求和，按 DP rank 切回去。
-/// 返回每个 DP rank 的输出 [rank_row_count_source, hidden]（rank_row_count_source 是 dispatch 前各 rank 的行数符号）。
+/// 返回每个 DP rank 的输出 [rank_row_count_source, hidden]（rank_row_count_source 是 dispatch 前各 rank 的行数符号，各取自己批次上的）。
 /// 和 [`row_reduce_scatter`](crate::unison::op::row_reduce_scatter) 是同一次发射，那边只写出一个 rank 的行。
 pub fn moe_ep_reduce_scatter(name: &str, partial_outputs: &[Tensor], rank_row_count_source: RowCountSource, group: &ExpertParallelGroup) -> Vec<Tensor> {
     let partial_info = dsl::tensor_info(partial_outputs[0]);
@@ -227,7 +231,7 @@ pub fn moe_ep_reduce_scatter(name: &str, partial_outputs: &[Tensor], rank_row_co
     let outputs = (0..group.rank_count)
         .map(|rank| NewOutput {
             name: format!("{name}.output.dp_rank{rank}"),
-            shape: vec![Extent::BatchRows(rank_row_count_source), Extent::Fixed(partial_info.last_fixed_dimension().clone())],
+            shape: vec![dsl::rank_rows(rank_row_count_source, rank), Extent::Fixed(partial_info.last_fixed_dimension().clone())],
             dtype: partial_info.dtype,
         })
         .collect();
@@ -326,6 +330,10 @@ impl BuiltOp for BuiltGatheredFusedMoeOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         eval_atomic_op(&self.kernel, Nvfp4FusedMoeKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
     }
+    /// See [`trtllm_moe_workspace`].
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        trtllm_moe_workspace(&self.kernel.config, query, query.batch.resolve_row_count(self.row_count_source))
+    }
 }
 
 // ───────────────────────── NVFP4 dispatch 前的 top-k ─────────────────────────
@@ -365,6 +373,9 @@ struct GroupedTopkSelectOpDescription {
 }
 
 impl OpDescription for GroupedTopkSelectOpDescription {
+    fn approximation(&self) -> Option<dsl::Approximation> {
+        Some(dsl::ONLY_BYTES_KNOWN)
+    }
     fn fold_key(&self) -> String {
         format!("elementwise {:?} num_tokens={:?}", self.config, self.row_count_source)
     }
@@ -391,5 +402,29 @@ impl BuiltOp for BuiltGroupedTopkSelectOp {
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         eval_atomic_op(&self.kernel, ElementwiseKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::unison::dsl::program;
+
+    #[program("combine")]
+    fn combine() -> Vec<Tensor> {
+        let row = vec![Extent::BatchRows(RowCountSource::GatheredTokens), Extent::Fixed(Dim::lit(64))];
+        let partial = dsl::uninitialized_activation("partial", row, DType::Bf16, false);
+        moe_ep_reduce_scatter("combine", &[partial; 2], RowCountSource::PaddedTokens, &ExpertParallelGroup::new(2, Fabric::Nvlink, 256))
+    }
+
+    /// The launch covers every rank's rows; each output holds only its own rank's.
+    #[test]
+    fn each_output_has_its_own_ranks_rows() {
+        let rank = |rows: u32| IterationBatch { token_count: rows, padded_token_count: rows, ..IterationBatch::default() };
+        let batch = IterationBatch::from_rank_batches(vec![rank(100), rank(30)]);
+        dsl::record("NVIDIA H200", || {
+            let rows: Vec<_> = combine().iter().map(|output| output.shape()[0].resolve(&batch)).collect();
+            assert_eq!(rows, [Some(100), Some(30)]);
+        });
     }
 }

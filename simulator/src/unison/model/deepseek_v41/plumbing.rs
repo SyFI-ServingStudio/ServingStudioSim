@@ -27,7 +27,8 @@ pub fn launch(phase: &str, launches: &[Launch]) {
     for &(local, count, rows, reads, writes) in launches.iter().filter(|(_, count, ..)| *count > 0) {
         let name = format!("{phase}.{local}");
         let once = || {
-            let read = (reads > 0).then(|| dsl::uninitialized_activation(&format!("{name}.read"), vec![Extent::BatchRows(rows), Extent::Fixed(Dim::lit(reads))], DType::Int8, false));
+            let read = (reads > 0).then(|| dsl::omitted_writer(&format!("{name}.read"), &[], vec![Extent::BatchRows(rows), Extent::Fixed(Dim::lit(reads))], DType::Int8,
+                "only how many bytes the next launch reads per row is recorded, not which tensors they are"));
             op::row_stream(&name, rows, read.as_slice(), &[("written", vec![Dim::lit(writes)], DType::Int8)]);
         };
         dsl::when(&has_rows(rows), || if count == 1 { once() } else { op::repeat(&name, count, once) });

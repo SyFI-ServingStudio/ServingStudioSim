@@ -19,6 +19,7 @@ mod dense_latent_attention;
 pub mod dsa;
 pub mod dsa_fused;
 pub mod dsa_train;
+pub mod workspace;
 mod communication;
 mod communication_across_nodes;
 mod composition;
@@ -97,7 +98,7 @@ pub use dense_latent_attention::{dense_attention, gather_latent_cache, merge_att
 pub use engram::{engram_gate, engram_lookup, EngramTable};
 pub use host_kv::host_kv_miss_copy;
 pub use moe_alltoall::{moe_alltoall_prepare, moe_alltoall_with_rows, ExpertAlltoall};
-pub use identity::{quantized_by_producer, viewed_as};
+pub use identity::{approximate_dtype, approximate_view, packed, quantized_by_consumer, quantized_by_producer, reshape};
 pub use gdn::{
     gdn_causal_conv_decode, gdn_gated_rms_norm, gdn_prefill, gdn_recurrent_decode, gdn_recurrent_decode_gated_norm, indexed_row_copy, GdnHeads, GdnState,
     GdnVerifyLaunch, RowCopyOutput,
@@ -124,7 +125,7 @@ pub use moe_ep::{gathered_fused_moe, grouped_topk_select, moe_ep_all_gather, moe
 pub use moe_p2p::{moe_p2p_combine, moe_p2p_dispatch, PointToPointExchange};
 pub use moe_select::{moe_align_block_size, moe_sink_gate_select, ExpertBlockRows};
 pub use paged_attention::{paged_batch_decode, paged_batch_prefill, qk_rms_norm_rope_gate};
-pub use quant::{fp8_quant_with_scale_layout, fp8_per_token_group_quant, gated_static_fp8_quant, hadamard_fp8_quant, nvfp4_quant, static_fp8_quant, transpose_block_scale};
+pub use quant::{attach_expert_weight_scale, attach_packed_weight_scale, fp8_quant_with_scale_layout, fp8_per_token_group_quant, gated_static_fp8_quant, hadamard_fp8_quant, nvfp4_quant, static_fp8_quant, transpose_block_scale};
 pub use rectangular_attention::rectangular_attention;
 pub use residual_norm::{
     residual_rms_norm, residual_rms_norm_cast, rms_norm_cast, sandwich_gated_residual_rms_norm, NormCast, NormCastOutputs, SandwichNormWeights,
@@ -135,7 +136,7 @@ pub use swa_kv::{
     paged_kv_cache_store, q_pad_kv_rope_mxfp8_insert, CandidateBlocks, NormRopeCast,
 };
 pub use tensor_parallel::{
-    broadcast_prefixes, fixed_collective, fused_all_gather_gemm, fused_gemm_reduce_scatter, in_kernel_exchange, row_all_gather, row_reduce_scatter,
+    all_gather_prefixes, broadcast_prefixes, fixed_collective, fused_all_gather_gemm, fused_gemm_reduce_scatter, in_kernel_exchange, row_all_gather, row_reduce_scatter,
     tensor_parallel_all_reduce, AllReducePath, MessageRows, RowsPerRank,
 };
 pub use elementwise::{
@@ -158,6 +159,8 @@ pub use speculative_draft::{dspark_markov_steps, sliding_window_block_attention,
 
 use crate::timing::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge, Probe, SlotInput};
 use crate::unison::batch::IterationBatch;
+use crate::unison::dsl::Approximation;
+use workspace::{Workspace, WorkspaceQuery};
 
 /// 一个 op 的形参名，和 `RecordedCall.reads` / `writes` 逐位对应。原地写的张量在两边用同一个名字。
 #[derive(Clone, Copy, Debug, Default)]
@@ -172,16 +175,29 @@ pub struct OperandNames {
 pub struct SlotLaunches {
     pub inputs: Vec<SlotInput>,
     pub repeat: u32,
+    /// (index in `inputs`, its candidate backends) of the launches that can run on only some of the slot's candidates.
+    pub restricted_backends: Vec<(usize, Vec<&'static str>)>,
+}
+
+impl SlotLaunches {
+    /// The candidate backends of one launch, when fewer than the slot's.
+    pub fn restricted_to(&self, launch: usize) -> Option<&[&'static str]> {
+        self.restricted_backends.iter().find(|(index, _)| *index == launch).map(|(_, backends)| backends.as_slice())
+    }
 }
 
 /// 录制时的 op 描述：还没查 profile.db。
-pub trait OpDescription {
+pub trait OpDescription: Send + Sync {
     /// 折叠用的键：L1 kind、config（带公式来源）、Input 表达式都相同的两个调用算同一个 kernel。
     fn fold_key(&self) -> String;
     /// `RecordedCall.reads` / `writes` 各位置的形参名，给导出（[`crate::unison::export`]）用：执行器按名字绑定张量。
     /// 不写时为空，导出用 `read_{i}` / `write_{i}`；不定个数输入的 op（elementwise）就是这样。
     fn operand_names(&self) -> OperandNames {
         OperandNames::default()
+    }
+    /// Set by ops whose price or meaning is never the engine's own, such as kernels priced by bytes.
+    fn approximation(&self) -> Option<Approximation> {
+        None
     }
     /// 建出 L1 kernel。`name` 是 cost tree 里的 slot 名前缀，`call_name` 是不带层号的调用名（`RecordedCall.name`）。
     /// 每个 kernel 的候选 backend 按 (call_name, L1 kind, config 的 compute dtype) 查 `backend_defaults`；
@@ -216,6 +232,11 @@ pub trait BuiltOp: Send + Sync {
     /// 第 `slot` 个 slot 发射的每一次 launch。`None`（默认）：正好一次，Input 就是 slot 记录的那个。一个 slot 汇总几次发射
     /// （按请求 / 分块求和，或 `Scale{n}`）的 op 要覆盖它；只在 `launches_slot` 为真时问。
     fn slot_launches(&self, _batch: &IterationBatch, _slot: usize) -> Option<SlotLaunches> {
+        None
+    }
+    /// 一个 slot 的一次发射在操作数之外要的内存，照引擎源码按 backend 写。空列表：读过源码，确实没有；`None`（默认）：不知道。
+    /// 只问 `launches_slot` 为真的 slot；计价不读它。
+    fn workspace(&self, _query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
         None
     }
 }

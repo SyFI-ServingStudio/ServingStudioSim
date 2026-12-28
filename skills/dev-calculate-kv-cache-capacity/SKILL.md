@@ -47,7 +47,10 @@ often not the weight dtype.
 1. **Budget.** Prefer vLLM's logged "Available KV cache memory" from a capture.
    Without one, use the per-GPU HBM (`operate-gpu-spec`) times
    `gpu_memory_utilization`, minus the weights (mind their dtype), activations
-   and CUDA graphs. Say which reserves you assumed.
+   and CUDA graphs. Say which reserves you assumed. An engine that shards sparse
+   MLA queries by token (vLLM `sparse_mla_shard_q`, TP > 1) also holds its
+   exchange buffers: the IR's `query_sharding.exchange_buffers` gives their
+   shapes, and a logged budget already excludes them.
 2. **Parts.** Classify each tensor that persists between decode steps into one
    part, listing its layers and its bytes per entry **stored once** (the whole
    model, every head once):

@@ -462,7 +462,7 @@ impl BuiltOp for BuiltCandidateIndexRestoreOp {
         self.launches(batch).next().is_some()
     }
     fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<SlotLaunches> {
-        Some(SlotLaunches { inputs: self.launches(batch).map(Into::into).collect(), repeat: 1 })
+        Some(SlotLaunches { inputs: self.launches(batch).map(Into::into).collect(), repeat: 1, restricted_backends: Vec::new() })
     }
 }
 

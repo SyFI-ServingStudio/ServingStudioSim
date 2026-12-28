@@ -28,7 +28,7 @@ use crate::unison::dsl::{self, program, Extent, Tensor, TensorInfo};
 use crate::unison::report::value_bytes;
 
 use super::attention::{AttentionBlock, ResidualStream, ROWS};
-use super::batch::{BatchRules, HEAD_POST_ROWS, LATE, RUNS};
+use super::batch::{BatchRules, EVERY_ROW, HEAD_POST_ROWS, LATE, RUNS};
 use super::model::{DeepseekV41, Deployment, RankState};
 
 // ───────────────────────── stage 之间传什么 ─────────────────────────
@@ -145,14 +145,25 @@ struct StageProgram {
 }
 
 impl StageProgram {
-    /// 从别的 stage 收到的残差流：hc 路的流和 pre 系数。发送方已经写回最后一个子层，pending 只为融合计价而在。
-    fn incoming(&self, name: &str) -> RankState {
+    /// 从别的 stage 收到的残差流：hc 路的流和 pre 系数。发送方已经写回最后一个子层，pending 只为融合计价而在。next 是接着跑的第一层，
+    /// 它自己不选下标时，前面选好的也一起送来（[`Self::incoming_index`]）。
+    fn incoming(&self, name: &str, next: usize) -> RankState {
         let geometry = &self.model.deployment.geometry;
         let row = |dims: Vec<Dim>| std::iter::once(Extent::BatchRows(ROWS)).chain(dims.into_iter().map(Extent::Fixed)).collect::<Vec<_>>();
         let streams = dsl::input_port(&format!("{name}.streams"), row(geometry.stream_row()), DType::Bf16, false);
-        dsl::input_port(&format!("{name}.pre"), row(vec![geometry.hc.clone()]), DType::Fp32, false);
-        let pending = dsl::uninitialized_activation(&format!("{name}.pending"), geometry.row(geometry.hidden.clone()), DType::Bf16, false);
-        RankState { stream: ResidualStream { streams, mixes: geometry.unwritten_mixes(), pending }, engram: Vec::new() }
+        let pre = dsl::input_port(&format!("{name}.pre"), row(vec![geometry.hc.clone()]), DType::Fp32, false);
+        let pending = dsl::omitted_writer(&format!("{name}.pending"), &[], geometry.row(geometry.hidden.clone()), DType::Bf16,
+            "no such tensor: the sender has already added its last sublayer's output; the first launch here is priced as the fused one that adds it");
+        let mixes = geometry.omitted_mixes(&format!("{name}.mixes"), &[pre],
+            "only the pre coefficients are sent; post and res belong to the sender's last sublayer, whose output it has already added");
+        RankState { stream: ResidualStream { streams, mixes, pending, selected_index: self.incoming_index(name, next) }, engram: Vec::new() }
+    }
+
+    fn incoming_index(&self, name: &str, next: usize) -> Option<Tensor> {
+        let geometry = &self.model.deployment.geometry;
+        let model = &geometry.model;
+        let reuses_index = model.compress_ratios[next] > 0 && !model.index_source_layer_ids.contains(&(next as u32));
+        reuses_index.then(|| dsl::input_port(&format!("{name}.selected_index"), geometry.row(model.index_topk), DType::Fp32, false))
     }
 
     #[program("forward")]
@@ -162,7 +173,7 @@ impl StageProgram {
             Some(model.first_layer())
         } else {
             let entries = if model.holds_engram() { dsl::when(&BatchPredicate::flag(RUNS), || model.engram_entries(model.engram_hash())) } else { Vec::new() };
-            (!self.front.is_empty()).then(|| vec![RankState { engram: entries, ..self.incoming("front") }])
+            (!self.front.is_empty()).then(|| vec![RankState { engram: entries, ..self.incoming("front", self.front[0]) }])
         };
         for &layer in self.front.iter().filter(|&&layer| layer > 0) {
             front = front.map(|states| model.layer(layer, &states, None));
@@ -173,16 +184,24 @@ impl StageProgram {
             dsl::on_batch(LATE, || {
                 let mut remaining = self.late.as_slice();
                 late = Some(match &self.cut_attention {
-                    None => vec![self.incoming("late")],
+                    None => vec![self.incoming("late", self.late[0])],
                     Some((cut, elsewhere)) => {
                         // cut 前一层不在这里时，它的输出是传来的。
-                        let input = if self.front.contains(&(cut - 1)) { front.clone().unwrap() } else { vec![self.incoming("cut_input")] };
+                        let input = if self.front.contains(&(cut - 1)) { front.clone().unwrap() } else {
+                            // cut 之前那份行的状态。V2 只传来接着跑的行的，其余的行只有合并后的 hidden；计价都按完整的一份。
+                            vec![dsl::on_batch(EVERY_ROW, || self.incoming("cut_input", *cut))]
+                        };
                         match elsewhere {
                             None => {
                                 remaining = &remaining[1..];
                                 model.layer(*cut, &input, Some(&model.layers[cut].attention))
                             }
-                            Some(attention) => dsl::in_layer(*cut, || vec![RankState { stream: model.cut(attention, input[0].stream), engram: Vec::new() }]),
+                            Some(attention) => {
+                                let mut stream = dsl::in_layer(*cut, || model.cut(attention, input[0].stream));
+                                // cut 层在别的 stage 上选下标。
+                                stream.selected_index = remaining.first().and_then(|&next| self.incoming_index("late", next));
+                                vec![RankState { stream, engram: Vec::new() }]
+                            }
                         }
                     }
                 });
@@ -195,7 +214,7 @@ impl StageProgram {
         let stream = |states: &Option<Vec<RankState>>| states.as_ref().map(|states| states[0].stream);
         let (front, late) = (stream(&front), stream(&late));
         if model.has_head() {
-            dsl::output_port("logits", vec![model.head(late.or(front).expect("最后一个 stage 有层"))]);
+            dsl::output_port("logits", vec![model.head(late.or(front).expect("最后一个 stage 有层"), &[])]);
         }
         for (port, hop) in [("to_next", &self.to_next), ("to_first", &self.to_first)] {
             if let Some(hop) = hop {
@@ -311,7 +330,7 @@ impl StageModel {
     fn port_bytes(&self, port: &Option<Vec<TensorInfo>>, input: &UnifiedArchInput) -> Option<u64> {
         let values = port.as_ref()?;
         let batch = self.valid_batch(input);
-        Some(values.iter().map(|value| value_bytes(value, &batch)).sum())
+        Some(values.iter().map(|value| value_bytes(value, &batch).unwrap_or_else(|| panic!("{}: no row count", value.name))).sum())
     }
 
     /// 送给下一个 stage 的字节；最后一个 stage 没有。
@@ -350,7 +369,7 @@ impl IterwiseUnifiedModel for StageModel {
     }
 
     fn cost_log_manifest(&self) -> CostManifest {
-        self.cost_tree().manifest()
+        self.compiled.labeled_manifest(&self.label)
     }
 
     fn kv_cache_layout(&self) -> KvCacheLayout {
@@ -417,6 +436,8 @@ impl Pipeline {
             let (front, late): (Vec<u32>, Vec<u32>) = segments.iter().cloned().flatten().partition(|&layer| placement.is_front(layer));
             let indices = |layers: Vec<u32>| layers.into_iter().map(|layer| layer as usize).collect::<Vec<_>>();
             let recording = dsl::record(&parallel.gpu_name, || {
+                dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
+                dsl::provide_row_counts(&[CONTINUING_ROWS, ENDING_ROWS, WINDOW_RECORDS, new_entries(1), new_entries(2)]);
                 let cut_attention = cut.filter(|_| placement.cut_writer() == Some(index as u16)).map(|cut| {
                     let elsewhere = (!late.contains(&cut)).then(|| AttentionBlock::new(&format!("layers.{cut}.attention"), &deployment.geometry, model.layer_kind(cut), false));
                     (cut as usize, elsewhere)
@@ -502,7 +523,8 @@ impl IterwiseUnifiedModel for Pipeline {
     }
 
     fn cost_log_manifest(&self) -> CostManifest {
-        self.tree.manifest()
+        let slot_origins = self.stages.iter().flat_map(|stage| stage.compiled.slot_origins()).cloned().collect();
+        self.tree.manifest().with_slot_origins(slot_origins)
     }
 
     fn kv_cache_layout(&self) -> KvCacheLayout {

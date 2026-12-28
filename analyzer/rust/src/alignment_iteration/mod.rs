@@ -3357,6 +3357,7 @@ mod tests {
             ],
             node_labels: vec![None; 6],
             contention_rule: cost_tree::ContentionRule::CURRENT,
+            slot_origins: Vec::new(),
         };
 
         // Root = 4 + 2 * (max(6, 10) / 2) = 14. Only c is critical.
@@ -3380,6 +3381,7 @@ mod tests {
             ],
             node_labels: vec![None; 3],
             contention_rule: cost_tree::ContentionRule::CURRENT,
+            slot_origins: Vec::new(),
         };
 
         assert_eq!(
@@ -3430,6 +3432,7 @@ mod tests {
                 None,
             ],
             contention_rule: cost_tree::ContentionRule::CURRENT,
+            slot_origins: Vec::new(),
         };
 
         assert_eq!(

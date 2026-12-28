@@ -23,7 +23,7 @@ use crate::timing::routing::RoutingDistribution;
 use crate::timing::{BackendDefaults, BuildError, Dim, PerfApiBridge};
 use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::compile::{CompiledProgram, LayerFolding};
-use crate::unison::dsl::{self, program, Extent, Tensor};
+use crate::unison::dsl::{self, Approximation, program, Extent, Tensor};
 use crate::unison::model::grouped_experts::{ExpertKernels, Experts};
 use crate::unison::model::iterwise::UnisonIterwiseModel;
 use crate::unison::op::{self, ExpertAlltoall, ExpertLoad, GemmOutput};
@@ -79,8 +79,10 @@ impl Glm52AllToAll {
 
     #[program("forward")]
     fn forward(&self) {
-        let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::lit(2))], DType::Fp32, false);
-        let embedded = self.each_rank(|_| op::embedding_with_token_ids("embedding", token_ids, self.embedding));
+        let embedded = self.each_rank(|_| {
+            let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::lit(2))], DType::Fp32, false);
+            op::embedding_with_token_ids("embedding", token_ids, self.embedding)
+        });
         let mut hidden: Vec<Hidden> = embedded.into_iter().map(|embedded| Hidden { sublayer_output: embedded, residual: embedded }).collect();
         let mut selected = vec![None; hidden.len()];
         for (index, layer) in self.layers.iter().enumerate() {
@@ -98,14 +100,16 @@ impl Glm52AllToAll {
     }
 
     fn draft(&self, mtp: &Mtp, previous_hidden: &[Tensor]) {
-        let combined = self.each_rank(|rank| mtp.ends.combine_inputs(previous_hidden[rank]));
+        let combined = self.each_rank(|rank| {
+            // decode 请求的行，排在 prefill 行之前。
+            mtp.ends.combine_inputs(dsl::view_leading_rows(previous_hidden[rank], RowCountSource::Tokens, "mtp.previous_hidden"))
+        });
         let hidden: Vec<Hidden> = combined.into_iter().map(|combined| Hidden { sublayer_output: combined, residual: combined }).collect();
         // IndexShare：用这个请求第一次 MTP 前向选好的下标，那次前向不在这一迭代里。
-        let shared_index = (!mtp.layer.attention.computes_index()).then(|| SelectedTokens {
+        let mut selected = dsl::per_rank_with_local_batch(self.exchange.ep_size, |_| (!mtp.layer.attention.computes_index()).then(|| SelectedTokens {
             indices: dsl::input_port("mtp.selected_tokens", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::param("index_topk", self.index_top_k))], DType::Fp32, false),
             indexer_query: None,
-        });
-        let mut selected = vec![shared_index; hidden.len()];
+        }));
         let hidden = self.layer(&mtp.layer, &hidden, &mut selected);
         dsl::output_port("draft_logits", self.each_rank(|rank| mtp.ends.logits(hidden[rank])));
     }
@@ -125,10 +129,13 @@ impl Glm52AllToAll {
                     (normed, self.select_experts(normed, *router))
                 });
                 let (normed, topk_ids): (Vec<Tensor>, Vec<Tensor>) = routed.into_iter().unzip();
-                let combined = dsl::when(&has_rows(BUSIEST_RANK_ROWS), || self.exchange_and_run(experts, &normed, &topk_ids));
-                // 共享专家排在 routed 后面。两者相加原 arch 不计。
+                let combined = dsl::one_rank_for_all("moe.busiest_rank",
+                    dsl::when(&has_rows(BUSIEST_RANK_ROWS), || self.exchange_and_run(experts, &normed, &topk_ids)),
+                    Approximation::PriceOnly("every rank sends and combines its own rows; the exchange and the combine are priced once, on the busiest rank's"));
+                // 共享专家排在 routed 后面。
                 self.each_rank(|rank| {
-                    shared_experts.forward(normed[rank]);
+                    let shared = shared_experts.forward(normed[rank]);
+                    dsl::omitted_launch("moe.add_shared", &[combined, shared], super::ffn::SHARED_EXPERTS_NOT_ADDED);
                     dsl::view_with_rows(combined, RowCountSource::Tokens, "moe.output_rows")
                 })
             }
@@ -139,8 +146,8 @@ impl Glm52AllToAll {
     /// 路由打分并选 top-k 个专家。返回 (权重, 下标)。
     fn select_experts(&self, normed: Tensor, router: Tensor) -> Tensor {
         let cast = op::elementwise("moe.router.fp32_cast", &[normed], vec![normed.last_dim()], DType::Fp32);
-        // 打分是 fp32；原 arch 用 checkpoint 精度的同形状 gemm 代替计价。
-        let logits = op::gemm("moe.router.gemm", op::viewed_as("moe.router.gemm_input", cast, cast.shape(), router.dtype()), router.transposed(), GemmOutput::New);
+        let logits = op::gemm("moe.router.gemm", op::approximate_dtype("moe.router.gemm_input", cast, router.dtype(),
+            Approximation::PriceOnly("the router scores in fp32; it is priced as a gemm of the same shape in the checkpoint dtype")), router.transposed(), GemmOutput::New);
         // 读打分和 sigmoid 之后的分数各一遍，写每个选中的专家一个 fp32 权重和一个 int32 下标。
         let read_bytes = 2 * router.shape()[0].fixed().clone() * DType::Fp32.size_bytes();
         let selected = 2 * Dim::param("top_k", self.exchange.experts_per_token);
@@ -238,6 +245,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmDsaMoePara
         kernels: AttentionKernels::FlashMlaBf16,
         // 32 头的打分没有测过，原 arch 用 64 头的行。
         scoring_heads: Some(64),
+        prefill_rows_follow_decode: true,
     };
     let sparse_layer = |layer: usize, computes_index: bool| Layer {
         attention: SparseMlaBlock::new(layer, model, computes_index, &path),
@@ -250,6 +258,8 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmDsaMoePara
         },
     };
     let recording = dsl::record(&parallel.gpu_name, || {
+        dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
+        dsl::provide_row_counts(&[ROUTED_ROWS, BUSIEST_RANK_ROWS, BUSIEST_SENDER_ROWS, BUSIEST_RECEIVER_ROWS]);
         let vocab_by_hidden = || vec![model.vocab_size.clone(), model.hidden_dim.clone()];
         let layers = (0..model.num_layers as usize).map(|layer| {
             let computes_index = model.full_index_layers.contains(&(layer as u32));

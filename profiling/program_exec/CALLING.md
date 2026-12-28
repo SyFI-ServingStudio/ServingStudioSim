@@ -2,7 +2,7 @@
 
 Unison 的 IR 说清算什么；这里只写它不管的调用细节：import 路径、参数布局、是否接受不连续的输入、是否原地、权重怎么预处理、调优结果从哪来。
 
-- 源码出处都相对 5629b2614 的 `vllm/`，写成 `文件:行`。`实测` 指 `experiments/unison_l4` 里同一镜像的对照：第 4 层的写法和参考引擎逐位相同（Slurm 33166、33261），
+- 源码出处都相对 5629b2614 的 `vllm/`，写成 `文件:行`。`实测` 指同一镜像的对照：第 4 层的写法和参考引擎逐位相同（Slurm 33166、33261），
   第 3 层是引擎真实调用的参数形状和 stride（33261，`logs/l4/33261.ref3.log`）。没有出处的写“未验证”。
 - 引擎每 token 张量都是 [rows, …]，行序是 decode 在前、prefill 在后（`models/glm5next/nvidia/sparse_indexer.py:244`）。
 - 张量的 shape、公式、常数和次序看 IR：`calls` 按引擎发射的次序排，`math` 是公式，`note` 是公式之外容易写错的地方。IR 的 dtype 没有整数，下标张量（int32、int64）都记成 fp32。
@@ -49,8 +49,8 @@ Unison 的 IR 说清算什么；这里只写它不管的调用细节：import �
   （`models/glm5next/common/kda.py:400-450`）。最后两个是前缀 checkpoint，不用时 None。
 - q、k、v [1, rows, 64, 128] bf16 **接受按行不连续**：引擎直接传卷积输出里的三段，注释写明 “passed without a copy”；去掉拷贝后逐位相同（实测）。g、initial_state、cu_seqlens 引擎调了 `.contiguous()`，它们本来就连续，不多发 kernel。
 - beta 是没过 sigmoid 的 bf16 logits；A_log [64]、dt_bias [64, 128] fp32；out、final_state 由调用者分配；workspace 大小用 `torch.ops._flashkda_C.get_workspace_size(rows, heads, sequences)`。
-- 和本仓库 runner 的差别：`profiling/runners/attention/kda_chunk_prefill_flashkda.py:186-188` 对 q、k、v 调 `.contiguous()`，runner 的三段在同一个 [rows, 3·H·K] 里，所以是三次真拷贝，引擎没有。
-  runner 量到的时间因此偏大；改它会影响已测的行，所以没改。
+- 拷不拷贝由引擎版本定：GLM 从 `b443c1cc4e`（2026-09-14，第一个有 FlashKDA 的版本）起先对 q、k、v 各调 `.contiguous()`，`602811546b`（2026-10-31）去掉；
+  `3f667d7eb` 的 GLM 没有 FlashKDA 这条路。runner 用 `strided_qkv` 区分：有这个键的行不拷贝，没有的行含三次真拷贝；部署选项是 `kda_qkv_copies`，默认不拷贝。
 - Triton 那条路是 `chunk_kda_with_fused_gate`，要先对 beta 做一次 sigmoid（同文件 `:742`）；GLM-5.3-Flash 在这个版本用哪条由 `kda_prefill_backend` 定。
 - 和 `kda_chunk_prefill_vllm_triton.py:141-149` 报错文字的差别：它说长度 1 的序列一律是 decode，到不了 prefill。引擎里只有**有旧状态**的长度 1 序列才是 decode；新请求只有一个 token 时算 prefill，好屏蔽
   slot 里的旧状态（`v1/attention/backends/gdn_attn.py:376-398`）。Unison 的 `one_token_prompt` 和引擎一致，报错文字不对。
@@ -157,7 +157,25 @@ Unison 的 IR 说清算什么；这里只写它不管的调用细节：import �
 - 另有一条 masked MHA（上下文更长也走 `forward_mha`，`mla_attention.py:1297`），只在 KV cache 不量化时才可能用（`sparse_mla_attention.py:101`）；本部署的 cache 是 fp8，走不到，IR 没有写。
 - 没有续接时结果 `output.copy_()` 进输出缓冲的 prefill 行。
 
+### 按 token 分 prefill query（ShardQ，`--prefill-query-sharding by-tokens`）
+- 每步怎么分、交换缓冲的大小和寿命、哪两个对象要标 `use_shardq`，看 IR 顶层的 `query_sharding`；每次调用的接口（返回什么、行号从哪数起、请求号怎么重排）看它的 `note`。这里只写 IR 里没有的。
+- 引擎 TP>1 默认开（`attention_config.sparse_mla_shard_q`，`config/attention.py:150`）；IR 默认导出 by-heads，和关掉它的引擎一样。开关之外的条件在 `sparse_mla_attention.py:771-780`：FlashInfer 支持 sparse MLA、不用 HiSparse、DCP、PCP 都是 1、cudagraph 不是 FULL。
+- 每步再判断一次（`v1/attention/ops/shardq.py:92-143`）：条件是 `query_sharding.rule` 那四条，下限是引擎参数 `sparse_mla_shard_q_min_tokens`（默认 1024，导出用 `--shard-q-min-tokens`）。只算这一步行数多于 1 + num_speculative_tokens 的请求：
+  更短的，包括 1 行的续接，引擎算 decode。不成立时整步按头分，和关掉时相同；成立时不走普通 attention 那条路。
+- 元数据由两个 builder 各建一次：`sparse_mla_attention.py:297-300, 483-486`（latent cache）和 `v1/attention/backends/mla/indexer.py:1000-1012, 1552-1590`（池 cache）。原版引擎在建 attention 层时标这两个对象（`mla_attention.py:612-631`）。
+- indexer（`models/glm5next/nvidia/sparse_indexer.py:325-483`）：量化后的 query、每头权重、position 用 `x[row_ids]` 取“全部 decode 行 + 本 rank 的 prefill 行”，只给这些 prefill 行打分、选池、展开，结果从下标缓冲的 decode 行之后紧接着写。
+  key 的 gather 仍是请求的全部池；写池、写 latent cache、q 吸收、量化、v up 都是全部行。行重排之后每行的 ks、ke 要跟着它原来的请求走。
+- `shardq.shard_q`（`:279`）：fp8 query [rows, heads/tp, 512] → [本 rank 行, heads, 512]；`shardq.unshard_out`（`:325`）：bf16 [本 rank 行, heads, 512] → 写回 [rows, heads/tp, 512] 里 prefill 行的原位。
+  直接写其他 rank 的 NVLink 对称内存，写之前、写之后各一次 barrier（各是一个 kernel）。所有 rank 要按同样次序执行到这里。没有对称内存时引擎改用 NCCL all-to-all，IR 没有写。
+- 有 decode 行时，decode 行先单独按头跑一次稀疏 attention（heads/tp 个头），再用全部头跑本 rank 的 prefill 行（`sparse_mla_attention.py:177-207, 838-856`）；两次读同一份 MLA cache。decode 的输出最后拷回输出缓冲开头，引擎里是一次连续 memcpy。
+- 每步还有一次给这条路建行号等元数据的小 kernel（多 8 个，约 22 µs，实测），IR 没有写。
+
 ## TP
 
 ### all-reduce
 - 适配器直接用注册的 runner（`adapters/comm.py`）。引擎的调用没有在本实验里核对：未验证。
+
+### logits 的 all-gather（`logits_all_gather`、`logits_layout_copy`）
+- **是 all-gather，不是 all-reduce**：slot 的 kind 写 `all_reduce`、大小写一半，只是借它的行计价；要照 `math`（`all_gather_columns`）执行，别把 `adapters/comm.py` 的 `nccl` all-reduce 用在这里。
+- 引擎：`logits_processor.py:122-133, 180-206` → `cuda_communicator.py:487-524`。每个 rank 的 [rows, 38720] bf16 按 rank 收进 [tp·rows, 38720]，再 `reshape([tp, rows, 38720]).movedim(0, 1).reshape([rows, 154880])`；行数大于 1 时最后的 reshape 要拷贝一次。
+  词表先补到 64 的倍数再切，收完切回原宽；154880 本来就整除，没有补。

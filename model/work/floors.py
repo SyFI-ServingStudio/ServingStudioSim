@@ -43,6 +43,10 @@ shape/iteration contract and expose whether any fallback was required.
 An independent row that cannot be labeled is returned as ``{"error": ...}``;
 other rows in the same batch remain available.
 
+A request ``{"layer_stacks": ["<pool_tag>", ...]}`` asks for no floor but for which
+decoder layers the rows of each stack belong to (:func:`layer_stacks`): Rust matches
+the calls of a recorded worklet to location maps by layer number.
+
 **Pipeline parallelism.** Either request may carry ``"pipeline_stages":
 {"<pool_tag>/<worker_id>": [start, end], ...}`` — every stage worker of every
 pipelined pool and the ``[start, end)`` decoder layers it runs, read by Rust from
@@ -1732,12 +1736,49 @@ def _compose_locked(
     ]
 
 
+def layer_stacks(log_dir: Path, pools: list[str]) -> dict[str, dict]:
+    """Which layers each semantic row prefix covers, per pool.
+
+    A row is named ``<stack tag>.<row>``; ``layers`` are that stack's checkpoint
+    layers. An MTP proposer's pass ``p`` counts as layer ``num_layers + p``, the number
+    a recording gives it. ``layers`` is null for a stack that names none: another
+    proposer's, or a model's that does not declare them. A stage the deployment never
+    runs (recurrent passes at one draft token) is left out.
+    """
+    from .speculative import DRAFT_FIRST_STAGE, DRAFT_RECURRENT_STAGE
+
+    pool_specs = _pool_specs(log_dir)
+    out: dict[str, dict] = {}
+    for pool_tag in pools:
+        try:
+            spec = pool_specs[pool_tag]
+            model = _model_for_spec(spec)
+            passes = range(model.num_layers, model.num_layers + (spec.get("draft_tokens") or 0))
+            stage_layers = {DRAFT_FIRST_STAGE: passes[:1], DRAFT_RECURRENT_STAGE: passes[1:]}
+            stacks = []
+            for stack in model.layers:
+                staged = stack.stage is not None
+                layers = list(stage_layers.get(stack.stage, stack.layers))
+                idle = stack.stage in stage_layers and not layers
+                if not stack.tag or idle or (staged and not _runs_speculatively(spec)):
+                    continue
+                stacks.append({"tag": stack.tag, "staged": staged, "layers": layers or None})
+            out[pool_tag] = {"stacks": stacks}
+        except Exception as error:  # noqa: BLE001 - isolate independent pools
+            out[pool_tag] = {"error": f"{type(error).__name__}: {error}"}
+    return out
+
+
 def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) != 1:
         raise SystemExit("usage: python -m model.work.floors <log_dir>  (scalars on stdin)")
     log_dir = Path(argv[0])
     request = json.load(sys.stdin)
+    if "layer_stacks" in request:
+        json.dump({"pools": layer_stacks(log_dir, request["layer_stacks"])}, sys.stdout)
+        sys.stdout.write("\n")
+        return
     pipeline_stages = request.get("pipeline_stages")
     if "locked_compositions" in request:
         floors = compute_locked_compositions(

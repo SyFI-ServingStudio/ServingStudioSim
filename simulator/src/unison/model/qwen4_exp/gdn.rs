@@ -132,7 +132,7 @@ impl GatedDeltaNet {
             let qkv = select("qkv", qkv);
             let [beta, gate] = ["beta", "gate"].map(|part| select(part, dsl::part(beta_gate, part)));
             // beta 和 gate 之后一直成对读，看成一个打包张量。
-            (qkv, op::viewed_as(&format!("gdn.{class}_beta_gate"), beta, vec![beta.shape()[0].clone(), Extent::Fixed(beta.last_dim() + gate.last_dim())], ACTIVATION))
+            (qkv, op::packed(&format!("gdn.{class}_beta_gate"), &[beta, gate], 1))
         });
         let whole = |tensor: Tensor, name: &str| dsl::view_with_rows(tensor, rows, &format!("gdn.{class}_all_{name}"));
         let qkv = dsl::select(&mixed, selected_qkv, whole(qkv, "qkv"), &format!("gdn.{class}_qkv"));
@@ -159,7 +159,7 @@ impl GatedDeltaNet {
         for (name, operation) in [("state_gather", "gather"), ("state_zero", "masked_zero"), ("state_scatter", "scatter")] {
             op::indexed_row_copy(&format!("gdn.{name}"), self.state.recurrent, PREFILL_REQUESTS, operation, RowCopyOutput::Into(self.state.recurrent));
         }
-        op::elementwise_with_bytes("gdn.sequence_bounds_cast", &[], PREFILL_BOUNDARIES, INDEX_BYTES.into(), INDEX_BYTES.into(), 1.into(), DType::Fp32);
+        op::elementwise_with_bytes("gdn.sequence_bounds_cast", &[], PREFILL_BOUNDARIES, INDEX_BYTES.into(), INDEX_BYTES.into(), 2.into(), DType::Fp32);
         let value_heads = self.heads.value_heads.clone();
         let gate_bytes = value_heads.clone() * DType::Fp32.size_bytes();
         op::elementwise_with_bytes("gdn.g_exp", &[dsl::part(beta_gate, "gate")], PREFILL_ROWS, gate_bytes.clone(), gate_bytes, value_heads, DType::Fp32);

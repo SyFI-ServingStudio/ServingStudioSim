@@ -8,7 +8,7 @@ use crate::unison::op::ExpertLoad;
 
 /// 部署给的批次：第 r 份是 EP rank r 的，token_count 是全部 DP 组的 token，[`ROUTED_ROWS`] 是落到它的 (token, 专家) 行数。
 pub const EXPERT_RANKS: &str = "expert_ranks";
-const ROUTED_ROWS: &str = "routed_rows";
+pub const ROUTED_ROWS: RowCountSource = RowCountSource::Named("routed_rows");
 
 /// 各 EP rank 的专家负载：全部专家的分配比例按编号连续切给各 rank。
 #[derive(Clone)]
@@ -35,7 +35,7 @@ impl ExpertPlacement {
             local_ppm: self.rank_ppm[rank_index as usize].clone(),
             experts_per_token: self.experts_per_token,
             token_rows: RowCountSource::Tokens,
-            routed_rows: RowCountSource::Named(ROUTED_ROWS),
+            routed_rows: ROUTED_ROWS,
         }
     }
 
@@ -48,7 +48,7 @@ impl ExpertPlacement {
         let token_count = batch.token_count;
         let selections = token_count * self.experts_per_token;
         let ranks = self.rank_ppm.iter().map(|local_ppm| {
-            IterationBatch { token_count, ..Default::default() }.with_row_count(ROUTED_ROWS, self.routed_rows(selections, local_ppm))
+            IterationBatch { token_count, ..Default::default() }.with_row_count("routed_rows", self.routed_rows(selections, local_ppm))
         }).collect();
         batch.with_named_batch(EXPERT_RANKS, IterationBatch::from_rank_batches(ranks))
     }

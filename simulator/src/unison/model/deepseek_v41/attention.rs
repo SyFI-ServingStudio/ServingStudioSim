@@ -11,7 +11,7 @@ use crate::timing::kernels::mega_mhc::SF_LAYOUT_GEMM;
 use crate::timing::Dim;
 use crate::unison::batch::{BatchPredicate, RowCountSource};
 use crate::unison::config_constants::ConfigConstants;
-use crate::unison::dsl::{self, AsyncStream, Extent, Tensor};
+use crate::unison::dsl::{self, Approximation, AsyncStream, Extent, Tensor};
 use crate::unison::op::{
     self, AllReducePath, CandidateBlocks, ChunkedIndexerSchedule, CommunicationGroup, CompressedTokenIndexer, GemmOutput, NormRopeCast, PrefillChunkPlanner,
     WindowedSparseMla, MhcBoundary, MhcMix, StreamUpdate,
@@ -86,6 +86,12 @@ impl Geometry {
         }
     }
 
+    /// rows as a GEMM's MXFP8 input: vLLM's linear quantizes them itself, DeepInfer's takes what the kernel before wrote.
+    pub fn gemm_input(&self, name: &str, rows: Tensor) -> Tensor {
+        let quantized = if self.vllm().is_some() { op::quantized_by_consumer } else { op::quantized_by_producer };
+        quantized(name, rows, DType::Mxfp8E4m3)
+    }
+
     pub fn row(&self, width: impl Into<Dim>) -> Vec<Extent> {
         vec![Extent::BatchRows(ROWS), Extent::Fixed(width.into())]
     }
@@ -127,6 +133,8 @@ pub struct ResidualStream {
     pub streams: Tensor,
     pub mixes: Tensor,
     pub pending: Tensor,
+    /// 最近的 index source 层选出的下标，后面不自己选的压缩层都读它。
+    pub selected_index: Option<Tensor>,
 }
 
 /// 子层的输入：bf16，和 DeepInfer 的边界 kernel 同时写出的 MXFP8。
@@ -139,7 +147,7 @@ pub struct SublayerInput {
 impl SublayerInput {
     /// vLLM：量化并在下游的 GEMM 里。
     pub fn quantized_downstream(name: &str, bf16: Tensor) -> Self {
-        SublayerInput { bf16, mxfp8: op::quantized_by_producer(&format!("{name}.mxfp8"), bf16, DType::Mxfp8E4m3) }
+        SublayerInput { bf16, mxfp8: op::quantized_by_consumer(&format!("{name}.mxfp8"), bf16, DType::Mxfp8E4m3) }
     }
 }
 
@@ -160,12 +168,25 @@ impl Geometry {
     /// embedding 的输出铺成 hc 路。
     pub fn open_stream(&self, embedded: Tensor) -> ResidualStream {
         let streams = op::row_stream("attn.entry.hc_expand", ROWS, &[embedded], &[("streams", self.stream_row(), embedded.dtype())])[0];
-        ResidualStream { streams, mixes: self.unwritten_mixes(), pending: embedded }
+        let mixes = match self.engine {
+            // 第一层自己的 pre 写它（[`Self::standalone_pre`]）。
+            EngineLayout::Vllm(_) => self.unwritten_mixes(),
+            EngineLayout::DeepInfer(_) => self.omitted_mixes("attn.entry.first_mixes", &[embedded],
+                "fills the pre coefficients the first layer mixes with: one for path 0, zero for the others"),
+        };
+        ResidualStream { streams, mixes, pending: embedded, selected_index: None }
     }
 
     /// 混合系数由边界 kernel 原地写；融合的 kernel 里它不单独列成输出。
     pub fn unwritten_mixes(&self) -> Tensor {
         let mixes = dsl::uninitialized_activation("mhc.mixes", self.row(self.mix_width()), DType::Fp32, false);
+        self.define_mix_parts(mixes);
+        mixes
+    }
+
+    /// 系数由一次没录的发射写。
+    pub fn omitted_mixes(&self, name: &str, reads: &[Tensor], what: &'static str) -> Tensor {
+        let mixes = dsl::omitted_writer(name, reads, self.row(self.mix_width()), DType::Fp32, what);
         self.define_mix_parts(mixes);
         mixes
     }
@@ -181,7 +202,7 @@ impl Geometry {
             EngineLayout::Vllm(_) => op::row_stream(name, rows, &[stream.streams, stream.pending], &[("streams", self.stream_row(), stream.streams.dtype())])[0],
             EngineLayout::DeepInfer(_) => {
                 let streams = dsl::view_with_rows(stream.streams, rows, &format!("{name}.streams"));
-                op::mhc_post(name, stream.pending, streams);
+                op::mhc_post(name, stream.pending, streams, dsl::view_with_rows(stream.mixes, rows, &format!("{name}.mixes")));
                 streams
             }
         }
@@ -197,7 +218,7 @@ impl Geometry {
                 SublayerInput::quantized_downstream(prefix, normed)
             }
             EngineLayout::DeepInfer(_) => {
-                let mixed = op::mhc_shifted_pre(&format!("{prefix}.mhc_shifted_pre"), stream.streams);
+                let mixed = op::mhc_shifted_pre(&format!("{prefix}.mhc_shifted_pre"), stream.streams, stream.mixes);
                 let weight = norm_weight.expect("DeepInfer 的 pre 之后单独做 norm");
                 let (mxfp8, bf16) = op::rms_norm_cast(&format!("{prefix}.attn_norm"), mixed, weight, true, max_rows);
                 SublayerInput { bf16: bf16.expect("要了 bf16"), mxfp8 }
@@ -209,7 +230,7 @@ impl Geometry {
     /// 下一次的混合系数（[`next_mixes`](Self::next_mixes)）在旁边的 stream 上和整个子层同时算。
     pub fn enter(&self, prefix: &str, stream: &mut ResidualStream, boundary: &MhcBoundary, scale_layout: &str) -> SublayerInput {
         if self.vllm().is_none() {
-            let (bf16, mxfp8) = op::mega_mhc(&format!("{prefix}.entry.mega_mhc"), stream.pending, stream.streams, scale_layout);
+            let (bf16, mxfp8) = op::mega_mhc(&format!("{prefix}.entry.mega_mhc"), stream.pending, stream.streams, stream.mixes, scale_layout);
             return SublayerInput { bf16, mxfp8 };
         }
         let overlap = BatchPredicate::flag(MHC_OVERLAP);
@@ -334,7 +355,9 @@ impl AttentionBlock {
 
     /// 这个子层。after_engram 是 Engram 块已经混好的输入（那种层没有自己的入口）。输出留在 stream.pending。
     pub fn forward(&self, stream: &mut ResidualStream, after_engram: Option<SublayerInput>, is_cut: bool) {
-        stream.pending = self.with_entry(stream, after_engram, |input| self.attend(input, is_cut));
+        let mut selected_index = stream.selected_index;
+        stream.pending = self.with_entry(stream, after_engram, |input| self.attend(input, is_cut, &mut selected_index));
+        stream.selected_index = selected_index;
     }
 
     /// cut 层对全部行只写 KV：入口、投影、写 cache，不做 attention。残差流不往下走。
@@ -357,20 +380,49 @@ impl AttentionBlock {
         }
     }
 
-    fn attend(&self, input: SublayerInput, is_cut: bool) -> Tensor {
+    /// shared_index 是前面的层选出的下标；自己选的层换成自己的。
+    fn attend(&self, input: SublayerInput, is_cut: bool, shared_index: &mut Option<Tensor>) -> Tensor {
         let attended = match self.geometry.engine {
-            EngineLayout::Vllm(layout) => self.vllm_attention(&layout, input),
-            EngineLayout::DeepInfer(layout) => self.deepinfer_attention(&layout, input, is_cut),
+            EngineLayout::Vllm(layout) => self.vllm_attention(&layout, input, shared_index),
+            EngineLayout::DeepInfer(layout) => self.deepinfer_attention(&layout, input, is_cut, shared_index),
         };
-        let live_width = self.attention.head_dim.clone() * self.heads;
-        let live = op::viewed_as("attn.live_heads", attended, self.geometry.row(live_width), DType::Mxfp8E4m3);
+        // attention 的 epilogue 写出 MXFP8。
+        let live = op::quantized_by_producer("attn.output.mxfp8", self.live_heads(attended), DType::Mxfp8E4m3);
         let grouped = op::dsa::batched_gemm("attn.wo_a", live, self.output_down);
         let output = op::gemm("attn.wo_b", grouped, self.output_up.transposed(), GemmOutput::New);
         self.geometry.all_reduce("attn.tp_all_reduce", output)
     }
 
+    /// 补齐到 padded_heads 的一行里，前面 heads 个真实的头。
+    fn live_heads(&self, padded: Tensor) -> Tensor {
+        let live_width = self.head_dim() * self.heads;
+        if padded.last_dim() == live_width {
+            return padded;
+        }
+        dsl::define_parts(padded, &[("live_heads", live_width.clone()), ("padding", padded.last_dim() - live_width)]);
+        dsl::part(padded, "live_heads")
+    }
+
     fn head_dim(&self) -> Dim {
         self.attention.head_dim.clone()
+    }
+
+    /// 压缩层读的下标：自己选的，或前面最近的 index source 层选的（整步共用的一块缓冲）。
+    fn topk_index(&self, selected: Option<Tensor>, shared_index: &mut Option<Tensor>) -> Option<Tensor> {
+        if selected.is_some() {
+            *shared_index = selected;
+        }
+        (self.attention.compress_ratio > 0).then(|| shared_index.expect("压缩层前面要有 index source 层"))
+    }
+
+    /// prefill 和 decode 的请求各写自己的行。
+    fn output_buffer(&self, query: Tensor) -> Tensor {
+        dsl::uninitialized_activation("attn.output", query.shape(), self.attention.output_dtype, false)
+    }
+
+    /// 每行选中的下标所在的块的表项。引擎在模型前备好；投机的部署里那次发射记在 `plumbing.preprocess.gather_block_tables`。
+    fn block_table_entries(&self) -> Tensor {
+        dsl::input_port("attn.block_table_entries", self.geometry.row(self.attention.index_topk), DType::Fp32, false)
     }
 
     /// 投影：fused_wqa_wkv；行少时 compressor 的 kv_score 和 indexer 的每头权重各在一条 stream 上和它同时跑。两个引擎都这样排
@@ -424,7 +476,8 @@ impl AttentionBlock {
             op::q_pad_kv_rope_mxfp8_insert("attn.kv_insert", query, kv, self.heads, layout.padded_heads, layout.swa_page_rows)
         });
         let insert_compressed = |suffix: &str| {
-            let compressed = op::viewed_as("attn.compressor.compressed", state[0], self.geometry.row(self.head_dim()), DType::Bf16);
+            let compressed = op::approximate_view("attn.compressor.compressed", state[0], self.geometry.row(self.head_dim()), DType::Bf16,
+                Approximation::Undefined("the insert reads one pooled bf16 K/V row per compressed entry; what pools the saved state is not recorded"));
             let record = [("record", vec![Dim::lit(COMPRESSED_RECORD_BYTES / ratio)], DType::Fp8E4m3)];
             op::row_stream(&format!("attn.compressor.insert{suffix}"), ROWS, &[compressed], &record)[0]
         };
@@ -444,7 +497,7 @@ impl AttentionBlock {
         Projected { query, index_query: index_query.map(|(query, _)| query), index_weights: index_query.map(|(_, weights)| weights), window_kv: kv }
     }
 
-    fn vllm_attention(&self, layout: &VllmLayout, input: SublayerInput) -> Tensor {
+    fn vllm_attention(&self, layout: &VllmLayout, input: SublayerInput, shared_index: &mut Option<Tensor>) -> Tensor {
         let geometry = &self.geometry;
         let projected = self.vllm_projections(layout, input, false);
         let query = projected.query.expect("attention 要 query");
@@ -454,35 +507,34 @@ impl AttentionBlock {
             op::paged_token_indexer("attn.indexer", projected.index_query.unwrap(), projected.index_weights.unwrap(), indexer, kv_block / indexer.compress_ratio)
         });
         let has_decode = BatchPredicate::flag(HAS_DECODE);
-        let index = (self.attention.compress_ratio > 0).then(|| {
-            // 不是 index source 的压缩层用上一个 source 选出的下标（整步共用的一块缓冲）。
-            let local_index = selected.unwrap_or_else(|| dsl::uninitialized_activation("attn.shared_topk_index", geometry.row(top_k), DType::Fp32, false));
+        let index = self.topk_index(selected, shared_index);
+        if let Some(local_index) = index {
             // 局部下标加它们的块表项 → 全局槽位号，每行另写一个长度。
-            let block_entries = dsl::uninitialized_activation("attn.block_table_entries", geometry.row(top_k), DType::Fp32, false);
+            let block_entries = self.block_table_entries();
             dsl::when(&has_decode, || {
                 op::row_stream("attn.global_topk_remap", DECODE_LAUNCH_ROWS, &[local_index, block_entries], &[("slots", vec![Dim::lit(top_k)], DType::Fp32), ("length", vec![Dim::lit(1)], DType::Fp32)]);
             });
-            local_index
-        });
+        }
         let planner = PrefillChunkPlanner {
             max_model_len: geometry.max_model_len,
             max_num_batched_tokens: geometry.max_num_batched_tokens,
             prefill_chunk_size: layout.prefill_chunk_size,
         };
-        let prefilled = dsl::when(&BatchPredicate::has_prefill(), || op::compressed_sparse_mla_prefill("attn.prefill", query, index, &self.attention, planner));
-        let decode = |name: &str, query: Tensor| op::compressed_sparse_mla_decode(name, query, index, &self.attention);
+        let attended = self.output_buffer(query);
+        dsl::when(&BatchPredicate::has_prefill(), || op::compressed_sparse_mla_prefill("attn.prefill", query, index, &self.attention, planner, attended));
+        let decode = |name: &str, query: Tensor, output: Tensor| op::compressed_sparse_mla_decode(name, query, index, &self.attention, output);
         // 压缩层、query 真有补齐的头时，行数少的 decode 换成 swap-AB 的 kernel，它只算真实的头。
         if self.attention.compress_ratio == 0 || self.heads == layout.padded_heads {
-            dsl::when(&has_decode, || decode("attn.decode", query));
-            return prefilled;
+            dsl::when(&has_decode, || decode("attn.decode", query, attended));
+            return attended;
         }
         let few_rows = BatchPredicate::row_count_at_most(DECODE_LAUNCH_ROWS, SWAPAB_MAX_TOKENS);
         dsl::when(&has_decode, || {
-            dsl::when(&few_rows.negated(), || decode("attn.decode", query));
-            let live_query = op::viewed_as("attn.live_query", query, geometry.row(self.head_dim() * self.heads), query.dtype());
-            dsl::when(&few_rows, || decode("attn.decode_swapab", live_query));
+            dsl::when(&few_rows.negated(), || decode("attn.decode", query, attended));
+            let (live_query, live_output) = (self.live_heads(query), self.live_heads(attended));
+            dsl::when(&few_rows, || decode("attn.decode_swapab", live_query, live_output));
         });
-        prefilled
+        attended
     }
 
     // ───── DeepInfer ─────
@@ -516,8 +568,7 @@ impl AttentionBlock {
             let index_width = self.index_query.map(|weight| weight.shape()[0].fixed().clone());
             let up_weight = match &index_width {
                 None => self.query_up,
-                Some(index_width) => op::viewed_as("attn.wq_b.fused_weight", self.query_up,
-                    vec![Extent::Fixed(attention_width.clone() + index_width.clone()), Extent::Fixed(latent_query.last_dim())], DType::Mxfp8E4m3),
+                Some(_) => op::packed("attn.wq_b.fused_weight", &[self.query_up, self.index_query.unwrap()], 0),
             };
             let raised = op::gemm("attn.wq_b", latent_query, up_weight.transposed(), GemmOutput::New);
             query = Some(match index_width {
@@ -556,7 +607,8 @@ impl AttentionBlock {
                 // decode：每行一对 fp32 [kv, score] 进、更新状态，写满的一条出，两次发射。
                 dsl::when(&has_decode, || op::repeat("attn.kv.compress_decode", 2, || {
                     let pair = [("state", vec![2 * self.head_dim()], DType::Fp32)];
-                    let kv_and_score = op::viewed_as("attn.kv.kv_score_pair", kv_score, self.geometry.row(2 * self.head_dim()), DType::Fp32);
+                    let kv_and_score = op::approximate_view("attn.kv.kv_score_pair", kv_score, self.geometry.row(2 * self.head_dim()), DType::Fp32,
+                        Approximation::Undefined("the update reads one fp32 [K/V, score] pair per row; what puts the pair together is not recorded"));
                     op::row_stream("attn.kv.compress_decode.update", DECODE_SEGMENT_ROWS, &[kv_and_score], &pair);
                 }));
             }
@@ -574,7 +626,7 @@ impl AttentionBlock {
         Projected { query, index_query, index_weights, window_kv }
     }
 
-    fn deepinfer_attention(&self, layout: &DeepInferLayout, input: SublayerInput, is_cut: bool) -> Tensor {
+    fn deepinfer_attention(&self, layout: &DeepInferLayout, input: SublayerInput, is_cut: bool, shared_index: &mut Option<Tensor>) -> Tensor {
         let geometry = &self.geometry;
         let model = &geometry.model;
         let (max_rows, max_context) = (geometry.max_rank_rows, geometry.max_model_len);
@@ -621,28 +673,27 @@ impl AttentionBlock {
             op::candidate_index_restore("attn.kv.candidate_restore", index, PREFILL_ROWS, DECODE_SEGMENT_ROWS, blocks, chunk_rows, max_rows)
         });
 
+        let index = self.topk_index(selected, shared_index);
+        let attended = self.output_buffer(query);
+
         // prefill：读出每个请求的滑窗、写回新的行，拼好索引，一次 attention。
-        let index_shape = || geometry.row(self.attention.index_topk);
-        let prefilled = dsl::when(&has_prefill, || {
+        dsl::when(&has_prefill, || {
             let copied = op::row_stream("attn.kv.window_copy", PREFILL_ROWS, &[projected.window_kv], &[("kv", vec![self.head_dim()], DType::Bf16)])[0];
             prefill_kv.push(op::paged_kv_cache_load("attn.kv.window_load", WINDOW_KEYS, self.head_dim(), layout.swa_ring_rows, window, "mxfp8", max_context));
             op::paged_kv_cache_store("attn.kv.window_ring_store", copied, PREFILL_ROWS, layout.swa_ring_rows, "mxfp8", max_rows);
             if self.builds_window_index {
                 op::expand_swa_index("attn.kv.window_index", PREFILL_ROWS, window, max_rows);
             }
-            let index = (ratio > 0).then(|| {
-                let selected = selected.unwrap_or_else(|| dsl::uninitialized_activation("attn.shared_topk_index", index_shape(), DType::Fp32, false));
-                op::kv_index_cat("attn.kv.index_cat", selected, PREFILL_ROWS, window, max_rows)
-            });
-            op::sparse_mla_norm_rope_cast_prefill("attn.prefill", query, &prefill_kv, index, &self.attention, self.output_groups, max_rows, max_context)
+            let index = index.map(|index| op::kv_index_cat("attn.kv.index_cat", index, PREFILL_ROWS, window, max_rows));
+            op::sparse_mla_norm_rope_cast_prefill("attn.prefill", query, &prefill_kv, index, &self.attention, self.output_groups, max_rows, max_context, attended);
         });
         dsl::when(&has_decode, || {
             if let Some(index) = selected {
-                let block_entries = dsl::uninitialized_activation("attn.block_table_entries", index_shape(), DType::Fp32, false);
+                let block_entries = self.block_table_entries();
                 op::row_stream("attn.kv.convert_index", DECODE_SEGMENT_ROWS, &[index, block_entries], &[("slots", vec![Dim::lit(self.attention.index_topk)], DType::Fp32)]);
             }
-            op::compressed_sparse_mla_decode("attn.decode", query, selected, &self.attention)
+            op::compressed_sparse_mla_decode("attn.decode", query, index, &self.attention, attended);
         });
-        prefilled
+        attended
     }
 }

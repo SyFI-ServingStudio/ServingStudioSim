@@ -214,6 +214,19 @@ fn owner_deployments(draft_tokens: u32) -> Vec<(String, MinimaxM4Parallel)> {
     ]
 }
 
+/// Every kernel config a build asks profile.db for, with the rows of its grid, and how many rows (missing, in total) over its backends.
+fn profile_requests(build: impl FnOnce(&PerfApiBridge)) -> (std::collections::BTreeSet<String>, (usize, usize)) {
+    let bridge = PerfApiBridge::new().unwrap();
+    bridge.enable_dry_run();
+    bridge.enable_config_records();
+    build(&bridge);
+    let report = bridge.take_dry_run_report();
+    let requests = bridge.take_config_records().iter()
+        .map(|record| format!("{} {} {} {} {:?} infeasible={:?}", record.kind, record.profile_kind, record.gpu_name, record.identity, record.grid.cells, record.grid.infeasible))
+        .collect();
+    (requests, (report.iter().map(|kernel| kernel.missing).sum(), report.iter().map(|kernel| kernel.total).sum()))
+}
+
 fn build_both(name: &str, parallel: &MinimaxM4Parallel, folding: LayerFolding, bridge: &PerfApiBridge) -> Option<(original::MinimaxM4Model, UnisonMinimaxM4Model)> {
     let (model, draft) = (load_target(), load_draft());
     let demand = report_demand(&model, parallel.ep_size());
@@ -221,9 +234,14 @@ fn build_both(name: &str, parallel: &MinimaxM4Parallel, folding: LayerFolding, b
     let after = build(name.to_string(), &model, &draft, parallel.clone(), &demand, folding, bridge);
     match (before, after) {
         (Ok(before), Ok(after)) => Some((before, after)),
-        // profile_db 缺行：原 arch 也建不出来，没有可对照的数。两边缺的 kind 要相同。
-        (Err(BuildError::MissingEntry { kind: expected, backend, spec }), Err(BuildError::MissingEntry { kind: actual, .. })) => {
-            assert_eq!(expected, actual, "{name}: 两边缺的 kernel 不同");
+        // profile_db 缺行：原 arch 也建不出来，没有可对照的数。The two sides build their kernels in different orders, so the row each
+        // reports first can differ: compare every row they ask for.
+        (Err(BuildError::MissingEntry { kind: expected, backend, spec }), Err(BuildError::MissingEntry { .. })) => {
+            let expected_rows = profile_requests(|bridge| original::build(name.to_string(), &model, &draft, parallel.clone(), &demand, bridge).map(drop).unwrap());
+            let actual_rows = profile_requests(|bridge| build(name.to_string(), &model, &draft, parallel.clone(), &demand, folding, bridge).map(drop).unwrap());
+            let differences: Vec<_> = expected_rows.0.symmetric_difference(&actual_rows.0).map(|request| request.chars().take(700).collect::<String>()).collect();
+            assert!(differences.is_empty(), "{name}: the two sides ask for different profile rows:\n{}", differences.join("\n"));
+            assert_eq!(expected_rows.1, actual_rows.1, "{name}: (missing, total) profile rows");
             println!("{name} k={} 建不出来（原 arch 同）：缺 {expected} / {backend} {spec:?}", parallel.draft_tokens);
             None
         }
@@ -464,6 +482,40 @@ fn context_parallel_structure_matches_original() {
 #[ignore = "需要 profile_db"]
 fn context_parallel_metrics_match_original() {
     compare_context_parallel(&PerfApiBridge::new().unwrap(), true);
+}
+
+/// Prefixes read from the host tiers: every target-only deployment declares the original's redistribution, gathers the same bytes
+/// in the same pieces, and rejects the same reads.
+fn compare_tier_reads(bridge: &PerfApiBridge, priced: bool) {
+    let deployments = tensor_parallel_deployments(0).into_iter().chain(data_parallel_deployments(0)).chain(owner_deployments(0));
+    for (name, parallel) in deployments {
+        let Some((before, after)) = build_both(&name, &parallel, LayerFolding::AllIdentical, bridge) else { continue };
+        let before = MinimaxM4TargetModel(before);
+        assert_eq!(before.prefix_redistribution(), after.prefix_redistribution(), "{name}");
+        let chunk = Group { prefills: vec![(200_000, 4096)], decodes: vec![] }.iterwise();
+        let input = |reads: &[u32]| iterwise_input(vec![chunk.clone(); usize::from(parallel.attn_dp_groups())], reads.to_vec());
+        let redistributes = before.prefix_redistribution() != PrefixRedistribution::None;
+        // 200_000 tokens are more than one 2^28-byte piece per rank at TP8 and below.
+        let accepted: &[&[u32]] = if redistributes { &[&[], &[100_000], &[200_000], &[200_000, 7, 100_000]] } else { &[&[]] };
+        for reads in accepted {
+            assert_same(&format!("{name} tier reads {reads:?}"), &evaluate_iterwise(&before, &input(reads)), &evaluate_iterwise(&after, &input(reads)), priced);
+        }
+        let rejected: &[&[u32]] = if redistributes { &[&[200_001], &[7, 200_001]] } else { &[&[0], &[100_000]] };
+        for reads in rejected {
+            assert!(before.check_input(&input(reads)).is_err() && IterwiseUnifiedModel::check_input(&after, &input(reads)).is_err(), "{name} {reads:?}");
+        }
+    }
+}
+
+#[test]
+fn tier_reads_match_original() {
+    compare_tier_reads(&PerfApiBridge::structure_only(), false);
+}
+
+#[test]
+#[ignore = "needs profile_db"]
+fn tier_read_metrics_match_original() {
+    compare_tier_reads(&PerfApiBridge::new().unwrap(), true);
 }
 
 /// 流水线：每个 stage 和整条流水线。报告的部署是 pp1dp8、pp2dp4、pp4dp2、pp8dp1、pp1dp1；pp3 有除不尽的层。

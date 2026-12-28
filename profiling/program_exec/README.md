@@ -9,14 +9,16 @@ uv run python -m profiling.program_exec.launch export profiling/program_exec/cas
     --output logs/program_exec/l3_mixed --set layer=3 --set requests=512 --set prefill_tokens=4096
 # GPU：每个目录依次冒烟 → 计时 → 对照表（Slurm）；一个失败不挡住其他的
 sbatch --time=00:10:00 profiling/program_exec/run.sbatch logs/program_exec/l3_mixed [更多目录 ...]
+# GPU：按静态地址执行一层，和普通分配逐位比较（在 Slurm 作业里跑）
+uv run python -m profiling.program_exec.launch static logs/program_exec/l3 compare moe propagate counterexample
 # 哪些 op 有适配器
 uv run python -m profiling.program_exec.coverage
 ```
 
 `export` 参数：`layer` 起始层，`layer_count` 连续几层，`requests` decode 请求数，`context_length` 它们的上下文长度，`prefill_tokens` /
 `prefill_prefix` 一个 prefill chunk 的 token 数和已在 cache 里的 token 数，`tp_size` 大于 1 时给作业同样多的卡（`--gres=gpu:N`）。
-`mla_layout_copies`、`moe_input_copy`、`router_gate_once` 和 `call_backends`（`调用名=backend`，逗号分隔）要和被测镜像的 vLLM 走同一条路径：这个 case 对应 5629b2614，
-它没有那两次拷贝，也没有 `moe.routed_scale_transpose`（fused MoE 之前的 scale 转置；程序里没有时由 fused MoE 的适配器自己发射），router gate 每层只算一次，KDA prefill 走 FlashKDA；程序里没有 KDA 层时把 `call_backends` 设成空。实测只写到输出目录，不进 profile_db。
+`mla_layout_copies`、`kda_qkv_copies`、`moe_input_copy`、`router_gate_once` 和 `call_backends`（`调用名=backend`，逗号分隔）要和被测镜像的 vLLM 走同一条路径：这个 case 对应 5629b2614，
+它没有那两次拷贝，FlashKDA 之前也不拷贝 q/k/v，也没有 `moe.routed_scale_transpose`（fused MoE 之前的 scale 转置；程序里没有时由 fused MoE 的适配器自己发射），router gate 每层只算一次，KDA prefill 走 FlashKDA；程序里没有 KDA 层时把 `call_backends` 设成空。实测只写到输出目录，不进 profile_db。
 
 ## 各文件
 
@@ -27,6 +29,7 @@ uv run python -m profiling.program_exec.coverage
 | `adapters/` | 每个 (kind, backend)，或复合 op 的一组 kind，一个适配器，复用 `profiling/runners` 的准备和发射代码：`base.py` 接口，`common.py` GEMM、量化、mHC、MoE，`kda.py`，`dsa.py`，`comm.py` all-reduce |
 | `executor.py` | 张量绑定和执行：端口每次重来，参数和请求状态跨执行保留，层间的激活按 IR 传 |
 | `group.py` | TP 组：同步、交换结果、共用的通信 workspace |
+| `static_executor.py`、`static_run.py` | 按 `launcher/memory_layout.py` 排的地址执行，和普通分配逐位比较；见下面"静态地址执行" |
 | `measure.py` | 孤立、串行、串行但每段前清 L2 三种计时 |
 | `report.py` | 对照表 |
 | `coverage.py` | 按源码统计 `simulator/src/unison/op/` 里有适配器的 op 和 kind |
@@ -67,6 +70,73 @@ Rust 侧 `BuiltOp::launches_slot` 说这一迭代哪些 slot 真的发射，`Bui
   all-reduce 会把各 rank host 的快慢也算进去。逐段清 L2 / 逐段同步的 all-reduce 列仍含各 rank 发射时刻的差别，不能当通信时间。
 - all-reduce 的仿真和孤立列是注册 runner 的口径（MNNVL 是 CUDA graph 回放的平均时间，取最慢的 rank），不是 CUPTI 单次时间。
 - 每个 rank 一份 `comparison.rank<r>.*`；`comparison.*` 按层、按通信与否汇总各 rank。
+
+## 静态地址执行
+
+`export` 同时写 `listing.rank0.json`（每个张量的字节和寿命、每个 kernel 的 workspace，编号和 IR 相同）。`launch static` 用它排地址，
+分三个区：长期（权重、请求状态、内容要保留的 workspace）、固定（地址不能变、内容可丢）、池（激活和单次发射的 workspace，寿命错开的共用）。
+单 rank，导出时用 `--set moe_tile_tokens=N` 给出 fused MoE 的 tile（FlashInfer 自动调优选的，随形状变）。
+
+实测（Slurm 33484，B200，GLM-5.3-Flash 第 3 层 DSA 和第 4 层 KDA，纯 decode 512 / 768 / 1024 行，vLLM 5629b2614，FlashInfer 0.7.3）：
+池填 0xFF、填 0x00、每块用完再填 0xFF 三种情况下，最后的 hidden 和请求状态与普通分配 0 字节不同；让一块压住另一块还活着的，比较会失败。
+
+一层的大小（字节；请求状态用 33484 实际建的大小，其余来自清单；池的峰值等于下界）：
+
+| 层 | 行数 | 长期 | 固定 | 池 |
+|---|---:|---:|---:|---:|
+| 3（DSA） | 512 | 8,744,568,076 | 414,187,520 | 217,272,832 |
+| 3 | 768 | 9,351,464,204 | 414,187,520 | 261,035,008 |
+| 3 | 1024 | 9,958,360,332 | 414,187,520 | 438,258,176 |
+| 4（KDA） | 512 | 9,783,413,260 | 0 | 217,272,832 |
+| 4 | 768 | 10,894,903,820 | 0 | 261,035,008 |
+| 4 | 1024 | 12,006,394,380 | 0 | 438,258,176 |
+
+### 照这张图写框架代码时要注意
+
+- **标着"每次发射前必须清零"的 workspace**（`--memory`、`--layout` 都会印，JSON 里是 `zero_on_entry`）：稀疏 MLA 的 `multi_cta_counters`。
+  它在池里，前一个用它的 kernel 会留下别的内容。其余外面给的 workspace（`fi_sparse_mla`、`vllm_scratch`、`page_table`、`trtllm_moe`）
+  填 0xFF 或 0x00 结果相同，不用清。
+- **fused MoE 的 workspace 给小了不报错**：512 行时少给 1 MiB，引擎自己又分配了 106,692,608 字节，结果相同。所以要核对大小，
+  不能靠报错发现。大小由 tile 定，512 / 768 / 1024 行选中的 tile 是 32 / 32 / 64，需要 189,313,536 / 219,096,064 / 382,339,584 字节，和声明一致。
+- **`block_table`** 引擎只有一张，池 cache、MLA cache 和各层共用；清单按批次的请求数算行数，引擎按请求上限（`max_num_reqs`）分配。
+  这里的 MLA 适配器另造一张自己的页表，用普通分配，不在三个区里。
+- **int64** 在 IR 里借两列 fp32 表示，字节数是对的。
+- **`dsa.glue.positions_to_int32`、`dsa.glue.seq_lens_plus_one`** 没有 IR 张量，清单里没有它们的输出（各是每行 4 字节的 int32），执行时跳过，workspace 未知。
+  它们读写的是批次元数据（位置、长度），IR 用批次描述，不当张量传；接上就要给读它的 kernel 加操作数。
+- 请求状态的大小由引擎定，清单里是未知；执行时按实际建的大小排。
+
+### 只能拷贝到位的输出
+
+引擎函数自己分配输出，没有 `out` 参数，所以跑完再拷到静态地址。要省掉这些拷贝得改引擎：
+
+| 调用 | 引擎函数 |
+|---|---|
+| `attn_mhc_post_pre`、`ffn_mhc_post_pre`（4 个输出） | `mhc_fused_post_pre_tilelang`；另有一个可以把 `residual` 原地覆盖的版本，其余 3 个输出仍自己分配 |
+| `dsa.q_kv_a_norm`（2 段） | `fused_q_kv_rmsnorm` |
+| `dsa.indexer.k_norm`、`dsa.indexer.weight_scale` | `_fused_indexer_k_norm`、`_fused_indexer_weight_scale`（`torch.compile` 的函数） |
+| `dsa.indexer.q_fwht_quant`（数据和 scale） | `fwht128_quant_fp8` |
+| `dsa.indexer.mqa_logits_decode` | DeepGEMM `fp8_fp4_paged_mqa_logits` |
+| `dsa.indexer.expand_pools` | `expand_pools_and_append_tail` |
+| `kda` 的 gated norm | `rms_norm_gated`：写回输入那块存储，不另分配；IR 把输出记成新张量，所以这里要拷一次 |
+
+其余输出都直接写到静态地址。
+
+### workspace 声明的依据
+
+声明成"没有"的 kernel，三个行数上第二遍起 torch 分配器里超出输出的峰值都是 0，torch 之外的已用显存也没变（驱动按 2 MiB 报，更小的变化看不出来）。
+DeepGEMM 的库里没有 CUDA 分配函数的名字，它要显存只能经过 torch。没在这两层跑到的 kernel 保持未知。
+
+只在第一遍出现、不算进声明的：第一次 cuBLAS 矩阵乘在 torch 之外多占 71,303,168 字节，每个进程一次；`dsa.indexer.head_weights`（768 行）和
+`dsa.indexer.q_fwht_quant`（512、1024 行）各有一次 2 MiB；`dsa.indexer.k_norm` 在 512 行时第一遍有 53 次小分配，第一次静态执行时峰值
+132,644,864 字节，之后都是 0（多半是 `torch.compile` 在编译，没有验证）。
+
+### top-k 的下标次序
+
+`dsa.indexer.topk_decode` 每次跑选出的下标次序不同，每行选中的集合相同。次序会影响结果：普通分配自己跑两遍，稀疏 attention 按不同
+次序求和，后面各调用的浮点尾数跟着变（作业 33485，512 行：attention 输出 33,554,432 字节里 676,708 字节不同，层输出 4,194,304 字节里
+2,111,243 字节不同）。这是引擎自己的不确定性，和地址怎么排无关。
+
+所以比较静态地址时，这个调用的输出换回第 1 遍的，后面的调用才能逐位比较。`propagate` 阶段不换回，列出差别传到了哪些调用。
 
 ## 加一个适配器
 

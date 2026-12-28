@@ -13,7 +13,6 @@ use std::ops::Range;
 use crate::arch::contract::{IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
 use crate::arch::glm52_model_cfg::{Glm52ModelCfg, Glm52MtpMode};
 use crate::arch::glm52_vllm_nvfp4_dsa_moe::{kv_cache_layout, normalize_input, normalize_speculative_input, Glm52VllmNvfp4DsaMoeParallel, NormalizedBatch, VerifyDecodeSplit};
-use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::Dflash2DraftChain;
 use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
@@ -28,7 +27,7 @@ use crate::timing::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics,
 use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::dsl::{self, program, Extent, Tensor};
-use crate::unison::model::dflash2_draft::{draft_batches, Dflash2Draft};
+use crate::unison::model::dflash2_draft::{draft_batches, Dflash2Draft, Dflash2DraftChain};
 use crate::unison::op::{self, AllReduceNormNames, CommunicationGroup, GemmOutput};
 use crate::worklet::dflash2_checkpoint::GLM53_DFLASH2;
 
@@ -146,8 +145,8 @@ impl TensorParallel {
     }
 
     /// 每个 rank 做同样的事，返回一个 rank 的输出。
-    fn each_rank<Output>(&self, mut region: impl FnMut(u32) -> Output) -> Output {
-        dsl::per_rank(self.rank_count(), &mut region).swap_remove(0)
+    fn each_rank<Output: dsl::Stash>(&self, region: impl FnMut(u32) -> Output) -> Output {
+        dsl::own_rank("tensor_parallel_ranks", dsl::per_rank(self.rank_count(), region))
     }
 
     /// 一个 rank 时没有集合通信。
@@ -310,9 +309,16 @@ impl Glm52 {
         let (tensor_parallel, first_layer) = (self.target.tensor_parallel, self.target.layers.len());
         let mut selected = None;
         let hidden = dsl::in_layer(first_layer, || draft.first.forward(&tensor_parallel, hidden, &mut selected));
-        dsl::on_batch(RECURRENT_DRAFT, || draft.recurrent.iter().enumerate().fold(hidden, |hidden, (step, pass)| {
-            dsl::in_layer(first_layer + 1 + step, || pass.forward(&tensor_parallel, hidden, &mut selected))
-        }));
+        dsl::on_batch(RECURRENT_DRAFT, || {
+            // 每个请求只接着跑它的最后一行；共享的下标也取那一行。
+            let last_rows = |value: Tensor, name: &str| dsl::view_with_rows(value, RowCountSource::Tokens, name);
+            let hidden = last_rows(hidden, "mtp.last_hidden");
+            let first = selected.expect("第一次 MTP 前向自己算 top-k");
+            let mut selected = Some(SelectedTokens { indices: dsl::on_batch(ATTENTION, || last_rows(first.indices, "mtp.last_selected_tokens")), ..first });
+            draft.recurrent.iter().enumerate().fold(hidden, |hidden, (step, pass)| {
+                dsl::in_layer(first_layer + 1 + step, || pass.forward(&tensor_parallel, hidden, &mut selected))
+            })
+        });
     }
 }
 
@@ -363,6 +369,7 @@ pub fn attention_path(parallel: &Glm52VllmNvfp4DsaMoeParallel, verify_width: u32
         decode_topk_measured: false,
         kernels: AttentionKernels::TrtllmFp8,
         scoring_heads: None,
+        prefill_rows_follow_decode: true,
     }
 }
 
@@ -426,6 +433,7 @@ fn build_program(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4D
     let mtp_mode = if let Proposer::Mtp(mtp) = proposer { mtp.mode } else { Glm52MtpMode::Off };
     let mut layout = kv_cache_layout(parallel.ep_size, mtp_mode);
     let recording = dsl::record(&parallel.gpu_name, || {
+        dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
         let target = Target::new(model, rank_count, demand, &path);
         let lm_head = target.lm_head;
         let first_layer = model.num_layers as usize;

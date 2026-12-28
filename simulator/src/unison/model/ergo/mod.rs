@@ -17,7 +17,7 @@ mod tests;
 use std::ops::Range;
 
 use crate::arch::contract::{IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
-use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{kv_cache_layout, kv_cache_layout_nospec, ErgoDsparkCfg, ErgoModelCfg, ErgoParallel};
+use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{kv_cache_layout, kv_cache_layout_nospec, ErgoModelCfg, ErgoParallel};
 use crate::arch::kv_layout::KvCacheLayout;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
@@ -30,7 +30,7 @@ use crate::timing::{BackendDefaults, BuildError, CostManifest, LeafMetrics, Perf
 use crate::unison::batch::IterationBatch;
 use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::dsl::{self, Recording};
-use crate::unison::model::dspark_draft::{check_draft, DsparkDraft};
+use crate::unison::model::dspark_draft::{check_draft, DsparkConfig, DsparkDraft};
 use crate::unison::op::AllReducePath;
 
 use self::batch::BatchRules;
@@ -77,7 +77,7 @@ pub struct UnisonErgoModel {
 
 /// `draft` 为 None 时不投机，要求 `parallel.draft_tokens == 0`。
 #[allow(clippy::too_many_arguments)]
-pub fn build(name: String, model: &ErgoModelCfg, draft: Option<&ErgoDsparkCfg>, parallel: ErgoParallel, demand: &ExpertDemand, folding: LayerFolding,
+pub fn build(name: String, model: &ErgoModelCfg, draft: Option<&DsparkConfig>, parallel: ErgoParallel, demand: &ExpertDemand, folding: LayerFolding,
     bridge: &PerfApiBridge) -> Result<UnisonErgoModel, BuildError> {
     check_deployment(model, draft, &parallel).map_err(|reason| BuildError::InvalidProgram { program: name.clone(), reason })?;
     let recording = record_layers(model, draft, &parallel, demand, 0..model.num_hidden_layers);
@@ -91,9 +91,11 @@ pub fn build(name: String, model: &ErgoModelCfg, draft: Option<&ErgoDsparkCfg>, 
 }
 
 /// 录制网络的一段层：第 0 层前面的 embedding、最后一层后面的采样和 draft 跟着它们的层走。
-fn record_layers(model: &ErgoModelCfg, draft: Option<&ErgoDsparkCfg>, parallel: &ErgoParallel, demand: &ExpertDemand, layers: Range<u32>) -> Recording {
+fn record_layers(model: &ErgoModelCfg, draft: Option<&DsparkConfig>, parallel: &ErgoParallel, demand: &ExpertDemand, layers: Range<u32>) -> Recording {
     let deployment = Deployment::new(model, parallel);
     dsl::record(&parallel.gpu_name, || {
+        dsl::provide_row_counts(batch::PROVIDED_ROW_COUNTS);
+        dsl::provide_row_counts(crate::unison::model::dspark_draft::PROVIDED_ROW_COUNTS);
         let draft = draft.map(|config| {
             // 没有融合 all-reduce 的 backend：全走 NCCL。
             let path = if parallel.backends.draft_ar_fusion.is_empty() { AllReducePath::Nccl } else { AllReducePath::FusionThenNccl { max_rows: parallel.max_step_rows() } };
@@ -104,7 +106,7 @@ fn record_layers(model: &ErgoModelCfg, draft: Option<&ErgoDsparkCfg>, parallel: 
 }
 
 /// 拒绝的部署与原 arch 的 `build` / `build_nospec` 相同。
-fn check_deployment(model: &ErgoModelCfg, draft: Option<&ErgoDsparkCfg>, parallel: &ErgoParallel) -> Result<(), String> {
+fn check_deployment(model: &ErgoModelCfg, draft: Option<&DsparkConfig>, parallel: &ErgoParallel) -> Result<(), String> {
     let (tp, dp) = (u32::from(parallel.tp_size), u32::from(parallel.dp_size));
     if tp == 0 || dp == 0 {
         return Err(format!("tp_size ({tp}) and dp_size ({dp}) must be >= 1"));

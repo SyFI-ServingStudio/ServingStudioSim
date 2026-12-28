@@ -209,6 +209,7 @@ pub fn target_selector(sel: &IterArchSel) -> Result<IterArchSel> {
         token_corpus_file: token_corpus_file.clone(),
         cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
         mla_layout_copies: false,
+        kda_qkv_copies: false,
         indexer_max_logits_mb: *indexer_max_logits_mb,
         draft_tokens: *draft_tokens,
         kda_state_dtype: KdaStateDtype::Bf16,

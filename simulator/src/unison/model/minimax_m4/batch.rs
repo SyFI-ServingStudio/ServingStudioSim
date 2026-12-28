@@ -5,17 +5,17 @@
 //! 整个迭代
 //! ├─ rank_batches[g]      第 g 个投影组（head-parallel 时就是一个 DP 组）；组里各 rank 行不同的部署再带 rank_batches[r]
 //! ├─ EXPERT_RANKS         MoE 看的划分：rank_batches 是全部 EP rank，自己的 PaddedTokens 是行最多的 rank
-//! └─ PREFIX_BROADCAST     context-parallel prefill：要广播的前缀
+//! └─ REDISTRIBUTED_PREFIXES  prefixes copied to every rank: broadcast (context-parallel prefill) or read from the host tiers (TP prefill)
 //! ```
 
-use crate::arch::contract::{split_short_appends, SpeculativeArchInput, UnifiedArchInput};
+use crate::arch::contract::{split_short_appends, PrefixRedistribution, SpeculativeArchInput, UnifiedArchInput};
 use crate::arch::minimax_m4_ep_moe_dspark::{AttentionPlacement, MinimaxM4Parallel};
 use crate::unison::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use crate::unison::model::dspark_draft::with_draft_rows;
 
 // ───── 批次名 ─────
 pub const EXPERT_RANKS: &str = "expert_ranks";
-pub const PREFIX_BROADCAST: &str = "prefix_broadcast";
+pub const REDISTRIBUTED_PREFIXES: &str = "redistributed_prefixes";
 /// 组批次里：按 rank 切 indexer 行时，活最重的那个 rank 的请求。
 pub const INDEXER_SLICE: &str = "indexer_slice";
 /// 组批次里：decode context parallel 时，一个 rank 自己那片 cache 看到的上下文 / attention 实际读的块。
@@ -39,6 +39,11 @@ pub const OWN_CACHE_ROWS: RowCountSource = RowCountSource::Named("own_cache_rows
 pub const MERGED_CANDIDATES: RowCountSource = RowCountSource::Named("merged_candidates");
 /// EP rank 批次里：这个 rank 这次填满的 index key。
 pub const INDEX_KEYS: RowCountSource = RowCountSource::Named("index_keys");
+/// Row counts the batches built here give (some only the named batch they are counted on).
+pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
+    SHARD_ROWS, EVEN_GROUP_ROWS, LOGITS_ROWS, SAMPLED_ROWS, SAMPLED_REQUESTS, INDEXER_SLICE_ROWS, OWN_CACHE_ROWS, MERGED_CANDIDATES,
+    INDEX_KEYS,
+];
 
 /// 当前批次有行（没有请求的组整段写零）。
 pub fn has_rows(rows: RowCountSource) -> BatchPredicate {
@@ -73,6 +78,21 @@ impl BatchRules {
 
     /// 投机解码（或 draft_tokens = 0）的一次迭代。拒绝的输入与原 arch 的 `normalize` 相同。
     pub fn speculative(&self, input: &SpeculativeArchInput) -> Result<IterationBatch, String> {
+        self.with_tier_reads(input, &[])
+    }
+
+    /// [`Self::speculative`] of a step that also read these prefixes (tokens) from the host tiers.
+    pub fn with_tier_reads(&self, input: &SpeculativeArchInput, reads: &[u32]) -> Result<IterationBatch, String> {
+        let batch = self.groups(input)?;
+        let longest = input.groups.iter().flat_map(|group| &group.prefill_chunk_pairs).map(|&(prefix, _)| prefix).max().unwrap_or(0);
+        let redistributes = self.parallel.prefix_redistribution() != PrefixRedistribution::None;
+        if let Some(read) = reads.iter().find(|&&read| !redistributes || read > longest) {
+            return Err(format!("a tier read of {read} tokens fits no request's prefix, or this layout redistributes none"));
+        }
+        Ok(batch.with_named_batch(REDISTRIBUTED_PREFIXES, prefixes(reads)))
+    }
+
+    fn groups(&self, input: &SpeculativeArchInput) -> Result<IterationBatch, String> {
         let parallel = &self.parallel;
         if input.draft_tokens != parallel.draft_tokens {
             return Err(format!("built for {} draft tokens, got {}", parallel.draft_tokens, input.draft_tokens));
@@ -248,11 +268,7 @@ impl BatchRules {
             })
             .collect();
         let groups = into_chunks(ranks, usize::from(parallel.tp_size)).into_iter().map(|ranks| self.finish_group(merge_ranks(ranks))).collect();
-        let broadcast = IterationBatch {
-            prefill_chunk_pairs: input.redistributed_prefix_tokens.iter().map(|&prefix| (prefix, 0)).collect(),
-            ..IterationBatch::default()
-        };
-        Ok(iteration(groups, expert_ranks).with_named_batch(PREFIX_BROADCAST, broadcast))
+        Ok(iteration(groups, expert_ranks).with_named_batch(REDISTRIBUTED_PREFIXES, prefixes(&input.redistributed_prefix_tokens)))
     }
 
     /// 每个 chunk 切成 rank_count 段连续的行，边界向下对齐到 index key 的汇聚窗口（一个窗口不跨 rank）；第 i 个请求从第 i 个
@@ -297,6 +313,10 @@ fn into_chunks(steps: Vec<Step>, size: usize) -> Vec<Vec<Step>> {
         chunks.push(steps.by_ref().take(size).collect());
     }
     chunks
+}
+
+fn prefixes(tokens: &[u32]) -> IterationBatch {
+    IterationBatch { prefill_chunk_pairs: tokens.iter().map(|&prefix| (prefix, 0)).collect(), ..IterationBatch::default() }
 }
 
 fn expert_rank(rows: u32) -> IterationBatch {

@@ -113,6 +113,9 @@ Identity lives **only** in compile-time products, never in `FlatCostNode`, the
 - **`LeafDesc`** (`slots[i]`) — the dotted leaf `name` + kernel `kind` and
   structured `kernel_config`, captured at compile for downstream cache queries;
   presentation derives any human-readable summary from that JSON.
+- **`SlotOrigin`** (`slot_origins[i]`, recorded trees only) — the calls slot `i`
+  prices: call name, checkpoint layers, count, ranks, stream, and whether it is left
+  out of the total. The count explains the tree's `Scale`; never multiply by it again.
 - **`CostManifest`** — the per-worker
   `cost_manifest/worker_<pool_tag>_<worker_id>.json` sidecar: `slots` + the
   flat `nodes` + `node_labels` (index-aligned to `nodes`; recovers the

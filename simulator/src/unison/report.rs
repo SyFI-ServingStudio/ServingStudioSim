@@ -22,20 +22,31 @@
 //! 活着的张量正好叠加。不再依赖录制顺序，所以对只有顺序调用和 start_async / wait 的程序记为可靠；PyTorch caching
 //! allocator 的碎片和按 stream 分池（`record_stream`）不计。
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use crate::unison::batch::IterationBatch;
 use crate::unison::compile::ScheduleResult;
 use crate::unison::dsl::{async_scope_of, strip_layer_prefix, CallKind, Extent, RecordedCall, Recording, Scope, Tensor, TensorInfo, TensorKind, View};
 
-/// 一个张量在这个批次下的字节数。
-pub fn value_bytes(value: &TensorInfo, batch: &IterationBatch) -> u64 {
-    let elements: u64 = value.shape.iter().map(|extent| match extent {
-        Extent::BatchRows(source) => u64::from(batch.resolve_row_count(*source)),
-        Extent::Fixed(dim) => u64::from(dim.get()),
-    }).product();
-    elements * u64::from(value.dtype.size_bytes())
+/// The bytes of a tensor that owns its storage, or None when the deployment did not give its row count.
+pub fn value_bytes(value: &TensorInfo, batch: &IterationBatch) -> Option<u64> {
+    let elements: u64 = value.shape.iter().map(|extent| extent.resolve(batch).map(u64::from)).product::<Option<u64>>()?;
+    Some(elements * u64::from(value.dtype.size_bytes()))
+}
+
+/// The bytes of each storage, and the names of those with an unknown row count (sorted).
+fn known_bytes<'a>(recording: &Recording, storages: impl Iterator<Item = &'a Tensor>, batch: &IterationBatch) -> (HashMap<Tensor, u64>, Vec<String>) {
+    let (mut bytes, mut unknown) = (HashMap::new(), Vec::new());
+    for &storage in storages {
+        let value = recording.tensor_info(storage);
+        match value_bytes(value, batch) {
+            Some(size) => { bytes.insert(storage, size); }
+            None => unknown.push(value.name.clone()),
+        }
+    }
+    unknown.sort();
+    (bytes, unknown)
 }
 
 // ───────────────────────── 程序之间的关系 ─────────────────────────
@@ -279,12 +290,26 @@ fn scheduled_memory_accuracy(recording: &Recording, program: usize) -> MemoryAcc
     }
 }
 
+impl MemoryAccuracy {
+    fn with_unknown_sizes(self, unknown: &[String]) -> Self {
+        if unknown.is_empty() {
+            return self;
+        }
+        let mut reasons = match self {
+            MemoryAccuracy::Reliable => Vec::new(),
+            MemoryAccuracy::Approximate { reasons } => reasons,
+        };
+        reasons.push(format!("{} 个张量的行数在这个批次上没有给，没有计入：{}", unknown.len(), unknown.join("、")));
+        MemoryAccuracy::Approximate { reasons }
+    }
+}
+
 /// 这个张量本身或它底下的某层视图是不是 select 的汇合张量。
 fn passes_through_select(recording: &Recording, id: Tensor) -> bool {
     match &recording.tensor_info(id).view {
         None => false,
         Some(View::Select { .. }) => true,
-        Some(View::Part { base }) | Some(View::Alias { base }) | Some(View::WithRows { base }) => passes_through_select(recording, *base),
+        Some(View::Part { base }) | Some(View::Alias { base }) | Some(View::WithRows { base, .. }) => passes_through_select(recording, *base),
     }
 }
 
@@ -304,7 +329,7 @@ pub struct ProgramMemory {
 pub fn program_memory(recording: &Recording, program: usize, batch: &IterationBatch) -> ProgramMemory {
     let timeline = usage_timeline(recording, program, batch);
     let (peak_position, _) = timeline.usage.iter().copied().enumerate().max_by_key(|(_, bytes)| *bytes).unwrap();
-    memory_at(recording, program, batch, &timeline, peak_position)
+    memory_at(recording, program, &timeline, peak_position)
 }
 
 /// 同 [`program_memory`] 的时间线，但峰值只在第 layer_index 层的调用里找（例如看 FSDP prefetch 时层内同时活着几层的完整权重；
@@ -315,14 +340,14 @@ pub fn layer_memory(recording: &Recording, program: usize, layer_index: usize, b
         .filter(|(position, _)| recording.calls[timeline.calls[*position]].layer_index == Some(layer_index))
         .max_by_key(|(_, bytes)| *bytes)
         .unwrap_or_else(|| panic!("程序 {} 里没有第 {layer_index} 层的调用", recording.programs[program].name));
-    memory_at(recording, program, batch, &timeline, peak_position)
+    memory_at(recording, program, &timeline, peak_position)
 }
 
 /// 调用 call_index（`recording.calls` 的下标）处在用的存储，(名字, 字节, 是否来自别的程序)，按字节从大到小。
 pub fn live_at_call(recording: &Recording, program: usize, call_index: usize, batch: &IterationBatch) -> Vec<(String, u64, bool)> {
     let timeline = usage_timeline(recording, program, batch);
     let position = timeline.calls.iter().position(|index| *index == call_index).expect("调用不在这个程序里");
-    memory_at(recording, program, batch, &timeline, position).live_at_peak
+    memory_at(recording, program, &timeline, position).live_at_peak
 }
 
 struct UsageTimeline {
@@ -330,33 +355,84 @@ struct UsageTimeline {
     calls: Vec<usize>,
     start: HashMap<Tensor, usize>,
     end: HashMap<Tensor, usize>,
+    bytes: HashMap<Tensor, u64>,
+    /// 行数不知道的张量，不在上面三张表里。
+    unknown: Vec<String>,
     /// 每个调用处在用的字节。
     usage: Vec<u64>,
+}
+
+/// An operand of a call whose row count is another number on the batch the op runs on.
+pub struct RowMismatch {
+    pub operand: Tensor,
+    pub tensor_rows: u32,
+    pub op_rows: u32,
+}
+
+/// The operands whose rows the op does not launch. A count the op's own batch does not have is not compared.
+pub fn row_mismatches(recording: &Recording, call: &RecordedCall, batch: &IterationBatch) -> Vec<RowMismatch> {
+    let Some(op_batch) = batch.find_at_path(&call.batch_path) else { return Vec::new() };
+    let operands: BTreeSet<Tensor> = call.reads.iter().chain(&call.writes).copied().collect();
+    operands.into_iter().filter_map(|operand| {
+        let info = recording.tensor_info(operand);
+        let rows = info.shape.first().filter(|extent| matches!(extent, Extent::BatchRowsOn(..)) && info.kind != TensorKind::RequestState)?;
+        let (tensor_rows, op_rows) = (rows.resolve(batch)?, op_batch.find_row_count(rows.row_count_source())?);
+        (tensor_rows != op_rows).then_some(RowMismatch { operand, tensor_rows, op_rows })
+    }).collect()
+}
+
+/// How the calls of one program use one storage, resident ones included.
+pub struct StorageUse {
+    pub storage: Tensor,
+    /// The other names the program reads or writes it by: views, and the select results that are this storage.
+    pub aliases: BTreeSet<Tensor>,
+    /// The first call that touches it only reads it, so something outside the program wrote it.
+    pub is_read_first: bool,
+    /// Every position in the program's calls that touches it, in recorded order.
+    pub calls: Vec<usize>,
+    /// The positions that write it; the second and later ones write it in place.
+    pub writes: Vec<usize>,
+    /// The last position that touches it on each stream (None: the default one).
+    pub last_use: BTreeMap<Option<String>, usize>,
+}
+
+/// Every storage these calls touch, by first touch. Each call comes with its position. `storage_of`: the name a
+/// tensor goes by and its storage, or None for one to leave out.
+pub fn storage_uses<'a>(calls: impl IntoIterator<Item = (usize, &'a RecordedCall)>, storage_of: impl Fn(Tensor) -> Option<(Tensor, Tensor)>) -> Vec<StorageUse> {
+    let mut uses: Vec<StorageUse> = Vec::new();
+    let mut index: HashMap<Tensor, usize> = HashMap::new();
+    for (position, call) in calls {
+        let stream = async_scope_of(call).map(|(_, stream)| stream.to_string());
+        for (tensor, is_write) in call.reads.iter().map(|read| (*read, false)).chain(call.writes.iter().map(|written| (*written, true))) {
+            let Some((tensor, storage)) = storage_of(tensor) else { continue };
+            let slot = *index.entry(storage).or_insert_with(|| {
+                uses.push(StorageUse { storage, aliases: BTreeSet::new(), is_read_first: !is_write, calls: Vec::new(), writes: Vec::new(), last_use: BTreeMap::new() });
+                uses.len() - 1
+            });
+            if tensor != storage {
+                uses[slot].aliases.insert(tensor);
+            }
+            if uses[slot].calls.last() != Some(&position) {
+                uses[slot].calls.push(position);
+            }
+            if is_write && uses[slot].writes.last() != Some(&position) {
+                uses[slot].writes.push(position);
+            }
+            uses[slot].last_use.insert(stream.clone(), position);
+        }
+    }
+    uses
 }
 
 fn usage_timeline(recording: &Recording, program: usize, batch: &IterationBatch) -> UsageTimeline {
     let calls: Vec<usize> = (0..recording.calls.len()).filter(|index| recording.calls[*index].program_index == program).collect();
     let mut start: HashMap<Tensor, usize> = HashMap::new();
     let mut end: HashMap<Tensor, usize> = HashMap::new();
-    let tracked = |id: Tensor| {
-        let value = recording.tensor_info(id);
-        value.view.is_none() && matches!(value.kind, TensorKind::Activation | TensorKind::InputPort)
-    };
-    for (position, call_index) in calls.iter().enumerate() {
-        let call = &recording.calls[*call_index];
-        for read in &call.reads {
-            let storage = recording.storage_of(*read);
-            if tracked(storage) {
-                start.entry(storage).or_insert(0);
-                end.insert(storage, position);
-            }
-        }
-        for written in &call.writes {
-            let storage = recording.storage_of(*written);
-            if tracked(storage) {
-                start.entry(storage).or_insert(position);
-                end.entry(storage).or_insert(position);
-            }
+    let program_calls = recording.calls.iter().filter(|call| call.program_index == program).enumerate();
+    for usage in storage_uses(program_calls, |tensor| Some((tensor, recording.storage_of(tensor)))) {
+        if matches!(recording.tensor_info(usage.storage).kind, TensorKind::Activation | TensorKind::InputPort) {
+            start.insert(usage.storage, if usage.is_read_first { 0 } else { usage.writes[0] });
+            end.insert(usage.storage, *usage.last_use.values().max().unwrap());
         }
     }
     for storage in output_storages(recording, program, None) {
@@ -364,26 +440,28 @@ fn usage_timeline(recording: &Recording, program: usize, batch: &IterationBatch)
             end.insert(storage, calls.len() - 1);
         }
     }
+    let (bytes, unknown) = known_bytes(recording, start.keys(), batch);
+    start.retain(|storage, _| bytes.contains_key(storage));
     let mut usage = vec![0u64; calls.len()];
     for (storage, first) in &start {
         for position in *first..=end[storage] {
-            usage[position] += value_bytes(recording.tensor_info(*storage), batch);
+            usage[position] += bytes[storage];
         }
     }
-    UsageTimeline { calls, start, end, usage }
+    UsageTimeline { calls, start, end, bytes, unknown, usage }
 }
 
-fn memory_at(recording: &Recording, program: usize, batch: &IterationBatch, timeline: &UsageTimeline, position: usize) -> ProgramMemory {
+fn memory_at(recording: &Recording, program: usize, timeline: &UsageTimeline, position: usize) -> ProgramMemory {
     let mut live: Vec<(String, u64, bool)> = timeline.start
         .iter()
         .filter(|(storage, first)| **first <= position && timeline.end[*storage] >= position)
         .map(|(storage, _)| {
             let value = recording.tensor_info(*storage);
-            (value.name.clone(), value_bytes(value, batch), value.program_index != Some(program))
+            (value.name.clone(), timeline.bytes[storage], value.program_index != Some(program))
         })
         .collect();
     live.sort_by(|first, second| second.1.cmp(&first.1).then(first.0.cmp(&second.0)));
-    ProgramMemory { accuracy: memory_accuracy(recording, program), peak: timeline.usage[position], peak_call: timeline.calls[position], live_at_peak: live }
+    ProgramMemory { accuracy: memory_accuracy(recording, program).with_unknown_sizes(&timeline.unknown), peak: timeline.usage[position], peak_call: timeline.calls[position], live_at_peak: live }
 }
 
 // ───────────────────────── 按时间的内存账 ─────────────────────────
@@ -405,9 +483,12 @@ pub struct ScheduledMemory {
 struct ScheduledLifetimes {
     start: HashMap<Tensor, f64>,
     end: HashMap<Tensor, f64>,
+    bytes: HashMap<Tensor, u64>,
+    /// 行数不知道的张量，不在上面三张表里。
+    unknown: Vec<String>,
 }
 
-fn scheduled_lifetimes(recording: &Recording, program: usize, schedule: &ScheduleResult) -> ScheduledLifetimes {
+fn scheduled_lifetimes(recording: &Recording, program: usize, batch: &IterationBatch, schedule: &ScheduleResult) -> ScheduledLifetimes {
     let mut start: HashMap<Tensor, f64> = HashMap::new();
     let mut end: HashMap<Tensor, f64> = HashMap::new();
     let tracked = |id: Tensor| {
@@ -439,7 +520,9 @@ fn scheduled_lifetimes(recording: &Recording, program: usize, schedule: &Schedul
             end.insert(storage, schedule.total_ms);
         }
     }
-    ScheduledLifetimes { start, end }
+    let (bytes, unknown) = known_bytes(recording, start.keys(), batch);
+    start.retain(|storage, _| bytes.contains_key(storage));
+    ScheduledLifetimes { start, end, bytes, unknown }
 }
 
 /// 整个程序按时间的内存峰值。
@@ -476,11 +559,11 @@ fn scheduled_peak(recording: &Recording, program: usize, batch: &IterationBatch,
     const FREE: u8 = 0;
     const ALLOCATE: u8 = 1;
     const FREE_ZERO_LENGTH: u8 = 2;
-    let lifetimes = scheduled_lifetimes(recording, program, schedule);
+    let lifetimes = scheduled_lifetimes(recording, program, batch, schedule);
     let mut events: Vec<(f64, u8, u64)> = Vec::new();
     for (storage, value_start) in &lifetimes.start {
         let value_end = lifetimes.end[storage];
-        let bytes = value_bytes(recording.tensor_info(*storage), batch);
+        let bytes = lifetimes.bytes[storage];
         events.push((*value_start, ALLOCATE, bytes));
         events.push((value_end, if value_end > *value_start { FREE } else { FREE_ZERO_LENGTH }, bytes));
     }
@@ -516,7 +599,7 @@ fn scheduled_peak(recording: &Recording, program: usize, batch: &IterationBatch,
         })
         .map(|(storage, _)| {
             let value = recording.tensor_info(*storage);
-            (value.name.clone(), value_bytes(value, batch), value.program_index != Some(program))
+            (value.name.clone(), lifetimes.bytes[storage], value.program_index != Some(program))
         })
         .collect();
     live_at_peak.sort_by(|first, second| second.1.cmp(&first.1).then(first.0.cmp(&second.0)));
@@ -527,20 +610,21 @@ fn scheduled_peak(recording: &Recording, program: usize, batch: &IterationBatch,
         .or_else(|| schedule.calls.iter().rev().find(|scheduled| scheduled.start_ms <= peak_time_ms))
         .map(|scheduled| scheduled.call_index)
         .unwrap_or(schedule.calls[0].call_index);
-    ScheduledMemory { accuracy: scheduled_memory_accuracy(recording, program), peak, peak_time_ms, peak_call, live_at_peak }
+    ScheduledMemory { accuracy: scheduled_memory_accuracy(recording, program).with_unknown_sizes(&lifetimes.unknown), peak, peak_time_ms, peak_call, live_at_peak }
 }
 
 /// 按时间的激活内存曲线（时间线的 counter 用）：每个有分配 / 释放的时刻之后的占用（字节），按时间排。常驻的张量不在里面。
 /// 规则同 [`scheduled_memory`]：同一时刻先释放、再分配，记一个点；零长度的张量（只在这一刻活着）释放之后再记一个点。
+/// 行数不知道的张量不在曲线里，[`scheduled_memory`] 的 accuracy 列出它们。
 pub fn scheduled_memory_curve(recording: &Recording, program: usize, batch: &IterationBatch, schedule: &ScheduleResult) -> Vec<(f64, u64)> {
     const FREE: u8 = 0;
     const ALLOCATE: u8 = 1;
     const FREE_ZERO_LENGTH: u8 = 2;
-    let lifetimes = scheduled_lifetimes(recording, program, schedule);
+    let lifetimes = scheduled_lifetimes(recording, program, batch, schedule);
     let mut events: Vec<(f64, u8, u64)> = Vec::new();
     for (storage, value_start) in &lifetimes.start {
         let value_end = lifetimes.end[storage];
-        let bytes = value_bytes(recording.tensor_info(*storage), batch);
+        let bytes = lifetimes.bytes[storage];
         events.push((*value_start, ALLOCATE, bytes));
         events.push((value_end, if value_end > *value_start { FREE } else { FREE_ZERO_LENGTH }, bytes));
     }
@@ -571,8 +655,8 @@ pub fn scheduled_memory_curve(recording: &Recording, program: usize, batch: &Ite
     curve
 }
 
-/// 一组张量实际占用的存储字节（视图按底层存储算，同一存储只算一次）。
-pub fn storage_bytes(recording: &Recording, values: &[Tensor], batch: &IterationBatch) -> u64 {
+/// 一组张量实际占用的存储字节（视图按底层存储算，同一存储只算一次）。有一个行数不知道就是 None。
+pub fn storage_bytes(recording: &Recording, values: &[Tensor], batch: &IterationBatch) -> Option<u64> {
     let storages: BTreeSet<Tensor> = values.iter().map(|value| recording.storage_of(*value)).collect();
     storages.iter().map(|storage| value_bytes(recording.tensor_info(*storage), batch)).sum()
 }
@@ -580,6 +664,10 @@ pub fn storage_bytes(recording: &Recording, values: &[Tensor], batch: &Iteration
 pub fn describe_call(recording: &Recording, call_index: usize) -> String {
     let call = &recording.calls[call_index];
     format!("{} {}", recording.programs[call.program_index].name, describe_call_name(call))
+}
+
+fn mib_or_unknown(bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| "未知".to_string(), |bytes| format!("{:.2}", mib(bytes)))
 }
 
 /// 某层 stash 的明细：每块存储、字节、backward 里第一个读它的调用。
@@ -598,10 +686,10 @@ pub fn print_layer_stash(recording: &Recording, values: &[Tensor], backward_prog
             .unwrap_or_else(|| "（没有）".to_string());
         let shape: Vec<String> = info.shape.iter().map(Extent::label).collect();
         let via_view = if storage != *value { format!("（经视图 {}）", strip_layer_prefix(&recording.tensor_info(*value).name)) } else { String::new() };
-        println!("    {:<30} [{:>8}] {:<5} {:>7.2} MiB  首个读者 {}{}", strip_layer_prefix(&info.name), shape.join(", "),
-            format!("{:?}", info.dtype), mib(value_bytes(info, batch)), first_reader, via_view);
+        println!("    {:<30} [{:>8}] {:<5} {:>7} MiB  首个读者 {}{}", strip_layer_prefix(&info.name), shape.join(", "),
+            format!("{:?}", info.dtype), mib_or_unknown(value_bytes(info, batch)), first_reader, via_view);
     }
-    println!("    {:<30} {:>27.2} MiB", "合计", mib(storage_bytes(recording, values, batch)));
+    println!("    {:<30} {:>27} MiB", "合计", mib_or_unknown(storage_bytes(recording, values, batch)));
 }
 
 /// 常驻字节 [参数, 梯度缓冲, optimizer 状态]：这组程序读写到的（按各自实际 shape，切分后的只算本 rank 那一片）。

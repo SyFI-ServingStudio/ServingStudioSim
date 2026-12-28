@@ -41,11 +41,17 @@ pub struct MlpBlock {
 impl MlpBlock {
     /// name_prefix 是 slot 路径前缀（"dense_ffn"、"moe.shared_expert"）；intermediate 是这个 rank 的宽度。
     pub fn new(layer: usize, name_prefix: &str, hidden: &Dim, intermediate: Dim, precision: WeightPrecision, swiglu_limit: Option<f64>) -> Self {
-        let dtype = precision.weight_dtype();
+        let weight = |name: &str, shape: Vec<Dim>| {
+            let weight = dsl::parameter(&format!("layers.{layer}.{name_prefix}.{name}.weight"), shape, precision.weight_dtype());
+            if precision == WeightPrecision::Fp8Block {
+                op::attach_packed_weight_scale(weight);
+            }
+            weight
+        };
         MlpBlock {
             name_prefix: name_prefix.to_string(),
-            gate_up: dsl::parameter(&format!("layers.{layer}.{name_prefix}.gate_up.weight"), vec![2 * intermediate.clone(), hidden.clone()], dtype),
-            down: dsl::parameter(&format!("layers.{layer}.{name_prefix}.down.weight"), vec![hidden.clone(), intermediate.clone()], dtype),
+            gate_up: weight("gate_up", vec![2 * intermediate.clone(), hidden.clone()]),
+            down: weight("down", vec![hidden.clone(), intermediate.clone()]),
             intermediate,
             precision,
             swiglu_limit,
@@ -69,6 +75,15 @@ impl MlpBlock {
         let activated = op::clamped_swiglu_by_bytes(&format!("{name_prefix}.act_and_mul"), gate_up, self.intermediate.clone(), self.swiglu_limit);
         op::gemm(&format!("{name_prefix}.down"), quantize("down_input_quant", activated), self.down.transposed(), GemmOutput::New)
     }
+}
+
+/// 专家权重 [专家, 输出, 输入]；FP8 的另带 block scale。
+pub fn expert_weight(name: &str, shape: Vec<Dim>, precision: WeightPrecision) -> Tensor {
+    let weight = dsl::parameter(name, shape, precision.weight_dtype());
+    if precision == WeightPrecision::Fp8Block {
+        op::attach_expert_weight_scale(weight);
+    }
+    weight
 }
 
 /// 一个 EP rank 的 routed experts：量化激活，然后一次 fused MoE。
@@ -149,17 +164,16 @@ pub fn declare_score_bias(layer: usize, routing: &ExpertRouting) -> Tensor {
 impl MoeBlock {
     pub fn new(layer: usize, hidden: &Dim, partition: &MoePartition, routing: ExpertRouting, routed_precision: WeightPrecision, shared_precision: WeightPrecision,
         path: MoeKernelPath) -> Self {
-        let dtype = routed_precision.weight_dtype();
         let score_bias = declare_score_bias(layer, &routing);
         let routed_experts_per_rank = (0..partition.ep_size)
             .map(|rank| {
                 let name_prefix = format!("moe.routed_rank{rank}");
                 RoutedExpertsBlock {
                     weights: ExpertWeights {
-                        gate_up: dsl::parameter(&format!("layers.{layer}.{name_prefix}.gate_up.weight"),
-                            vec![partition.local_expert_count.clone(), 2 * partition.routed_intermediate_width.clone(), hidden.clone()], dtype),
-                        down: dsl::parameter(&format!("layers.{layer}.{name_prefix}.down.weight"),
-                            vec![partition.local_expert_count.clone(), hidden.clone(), partition.routed_intermediate_width.clone()], dtype),
+                        gate_up: expert_weight(&format!("layers.{layer}.{name_prefix}.gate_up.weight"),
+                            vec![partition.local_expert_count.clone(), 2 * partition.routed_intermediate_width.clone(), hidden.clone()], routed_precision),
+                        down: expert_weight(&format!("layers.{layer}.{name_prefix}.down.weight"),
+                            vec![partition.local_expert_count.clone(), hidden.clone(), partition.routed_intermediate_width.clone()], routed_precision),
                         score_bias: Some(score_bias),
                     },
                     name_prefix,
@@ -213,7 +227,7 @@ impl MoeBlock {
              dsl::select(&overlapped, concurrent_routed, serial_routed, "moe.routed_output"))
         });
         // rank 按负载排名，不对应具体 GPU；合并读这个 rank 的输出，取最忙的位置代表。
-        let (shared_output, routed_output) = rank_outputs[0];
+        let (shared_output, routed_output) = dsl::own_rank("moe.ranks", rank_outputs);
         op::add("moe.combine_glue", shared_output, routed_output)
     }
 }

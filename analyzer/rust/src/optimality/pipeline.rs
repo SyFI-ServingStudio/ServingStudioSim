@@ -105,7 +105,7 @@ pub(super) fn pipeline_stages(
 }
 
 /// The stage a worker's manifest declares, from its sections' root labels.
-fn manifest_stage(manifest_doc: &ManifestDoc) -> Result<Option<PipelineStage>> {
+pub(super) fn manifest_stage(manifest_doc: &ManifestDoc) -> Result<Option<PipelineStage>> {
     let mut found = None;
     for section in &manifest_doc.sections {
         let Some(Some(root_label)) = section.manifest.node_labels.first() else {
@@ -169,6 +169,7 @@ mod tests {
                     nodes: Vec::new(),
                     node_labels: vec![Some(root_label.to_string())],
                     contention_rule: cost_tree::ContentionRule::CURRENT,
+                    slot_origins: Vec::new(),
                 },
             }],
         }

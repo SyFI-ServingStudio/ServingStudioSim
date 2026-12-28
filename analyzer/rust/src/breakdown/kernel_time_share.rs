@@ -800,6 +800,7 @@ mod tests {
             ],
             node_labels: vec![None; 6],
             contention_rule: cost_tree::ContentionRule::CURRENT,
+            slot_origins: Vec::new(),
         }
     }
 
@@ -871,6 +872,7 @@ mod tests {
             ],
             node_labels: vec![None; 3],
             contention_rule: cost_tree::ContentionRule::CURRENT,
+            slot_origins: Vec::new(),
         };
         let mut plan = SectionPlan::new(&manifest, vec![0, 1]).unwrap();
         let first = plan.position_shares(&[5.0, 5.0]).unwrap().to_vec();

@@ -147,6 +147,12 @@ def _timing_predict(argv: list[str]) -> int:
     return timing_predict.main(argv)
 
 
+def _export(argv: list[str]) -> int:
+    from . import kernel_listing
+
+    return kernel_listing.main(argv)
+
+
 def _kernel_profile(argv: list[str]) -> int:
     from profiling.cli import main
 
@@ -195,6 +201,8 @@ SUBCOMMANDS: dict[str, Subcommand] = {
     "timing-predict": Subcommand(
         "timing-predict CONFIG.yaml|json [...]", _timing_predict, remote=True
     ),
+    # What a preset's Unison program launches in one iteration. Structure only.
+    "export": Subcommand("export PRESET --batch CASE [--rank R] [--call NAME]", _export),
     # L1 profiling stays owned by profiling.cli; this is the same command.
     "kernel-profile": Subcommand(
         "kernel-profile {list,query,count-missing,run,measure,merge-db,audit-provenance} ...",

@@ -53,6 +53,8 @@ op("mhc.boundary", "mHC boundary: mhc_post, tf32 hc_prenorm GEMM and fused pre/R
 op("hc_contract_mean", "hyper-connection contract x.mean(dim=1)", ["hc_contract_mean"])
 op("final_norm", "final RMSNorm", ["final_norm"])
 op("lm_head", "tensor-parallel language-model head projection", ["lm_head"])
+op("logits_all_gather", "vocab-parallel logits all-gather", ["logits_all_gather"], "collective")
+op("logits_layout_copy", "strided copy of the gathered logits into row-major order (absent at one row)", ["logits_layout_copy"])
 
 M("embedding", "vocab_parallel_embedding_kernel", phase="forward")
 # NCCL ring: the diverse_100 8k-budget capture (20260925_0) falls back to it at large T.
@@ -65,10 +67,8 @@ M("hc_contract_mean", "at::native::reduce_kernel", phase="forward", after="mhc.b
 M("final_norm", "vllm::rms_norm_kernel", phase="forward")
 M("lm_head", NVJ, phase="sample")
 M("lm_head", SKR, phase="sample", after="lm_head")
-rules.append({"operation": "sample.logits.tp_allgather", "name": "ncclDevKernel_AllGather_RING_LL",
-              "status": "unmapped", "cross_rank": "synchronizing", "phase": "sample",
-              "note": "vocab-parallel logits all-gather before sampling; the unified CostTree has no sampling leaf",
-              "source_experiment": SRC})
+M("logits_all_gather", "ncclDevKernel_AllGather_RING_LL", phase="sample")
+M("logits_layout_copy", EW, phase="sample", after="logits_all_gather")
 
 # ---------------- KDA ----------------
 K = "kda."

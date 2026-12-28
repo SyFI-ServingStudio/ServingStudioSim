@@ -17,7 +17,6 @@ use crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::{
     MAX_RANK_BATCH_TOKENS,
 };
 use crate::arch::glm52_vllm_nvfp4_dsa_moe::{kv_cache_layout, mla_bytes_per_layer_token, MLA_LATENT_PART};
-use crate::arch::glm53_flash_vllm_nvfp4_dflash2::verify_batch;
 use crate::arch::hisparse::{HisparseConfig, DEVICE_BUFFER_PART};
 use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
 use crate::common::Fabric;
@@ -31,13 +30,13 @@ use crate::timing::kernels::{
 use crate::timing::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics, PerfApiBridge, SlotInput};
 use crate::unison::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use crate::unison::compile::{CompiledProgram, LayerFolding};
-use crate::unison::dsl::{self, program, Extent, Tensor};
+use crate::unison::dsl::{self, Approximation, program, Extent, Tensor};
 use crate::unison::model::dflash2_draft::{draft_batches, Dflash2Draft};
 use crate::unison::op::{self, CommunicationGroup, ExpertGroup, ExpertParallelGroup, FusedSharedExperts, GemmOutput, MegaMoeRankInputs, RowsPerRank};
 use crate::worklet::dflash2_checkpoint::GLM53_DFLASH2;
 
 use super::attention::{AttentionKernels, AttentionPath, SelectedTokens};
-use super::batch::{group_batch, has_rows, ATTENTION, LOGITS_ROWS};
+use super::batch::{group_batch, has_rows, verify_batch, ATTENTION, LOGITS_ROWS};
 use super::ffn::{MoeWeights, NVFP4_GROUP, SHARED_EXPERTS_STREAM};
 use super::tensor_parallel::{check_dflash2, common_backends, DecoderLayer, Dflash2Deployment, FeedForward, Hidden};
 
@@ -91,8 +90,8 @@ impl Glm52DataParallel {
     #[program("forward")]
     fn forward(&self) {
         let has_graph_rows = has_rows(GRAPH_ROWS);
-        let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(GRAPH_ROWS), Extent::Fixed(Dim::lit(2))], DType::Fp32, false);
         let mut hidden: Vec<Hidden> = self.each_rank(|_| {
+            let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(GRAPH_ROWS), Extent::Fixed(Dim::lit(2))], DType::Fp32, false);
             let embedded = dsl::when(&has_graph_rows, || op::embedding_with_token_ids("embedding", token_ids, self.embedding));
             Hidden { sublayer_output: embedded, residual: embedded }
         });
@@ -135,7 +134,7 @@ impl Glm52DataParallel {
                 self.exchange_sharded_index(layer, selected);
                 let inputs: Vec<ExpertInputs> = locals.iter().map(|&(_, inputs)| inputs).collect();
                 let outputs = if self.mega_moe { self.mega_moe(moe, &inputs) } else { self.exchange_and_combine(moe, &inputs) };
-                locals.iter().zip(outputs).map(|(&(residual, _), output)| Hidden { sublayer_output: with_rows(output, GRAPH_ROWS, "ffn.output_rows"), residual }).collect()
+                self.each_rank(|rank| Hidden { sublayer_output: with_rows(outputs[rank as usize], GRAPH_ROWS, "ffn.output_rows"), residual: locals[rank as usize].0 })
             }
         }
     }
@@ -157,7 +156,8 @@ impl Glm52DataParallel {
         let selected: Vec<SelectedTokens> = selected.iter().map(|rank| rank.expect("这一层刚算过")).collect();
         let exchange = |name: &str, rows: RowCountSource, payload: Vec<Tensor>| {
             let shape = vec![Extent::BatchRows(rows), Extent::Fixed(Dim::lit(INDEXER_SHARD_ROW_VALUES))];
-            let shards: Vec<Tensor> = payload.into_iter().map(|value| op::viewed_as(&format!("{name}_payload"), value, shape.clone(), DType::Bf16)).collect();
+            let shards: Vec<Tensor> = payload.into_iter().map(|value| op::approximate_view(&format!("{name}_payload"), value, shape.clone(), DType::Bf16,
+                Approximation::PriceOnly("the tensor is sent as it is; its bytes are counted in rows of the width the all-gather was measured at"))).collect();
             op::row_all_gather(name, &shards, RowsPerRank::RankBatches(rows), RowCountSource::GatheredTokens, &self.group);
         };
         dsl::when(&BatchPredicate::flag(INDEXER_SHARDED), || {
@@ -170,8 +170,7 @@ impl Glm52DataParallel {
     fn before_exchange(&self, moe: &MoeWeights, normed: Tensor) -> ExpertInputs {
         dsl::when(&has_rows(GRAPH_ROWS), || {
             let logits = moe.router_logits(normed);
-            // 打分是 fp32；转换并在 router 里，没有单独计价（同原 arch）。
-            let logits = op::viewed_as("moe.router_scores", logits, logits.shape(), DType::Fp32);
+            let logits = op::approximate_dtype("moe.router_scores", logits, DType::Fp32, Approximation::PriceOnly("the router scores in fp32; it is priced as a bf16 gemm"));
             let (topk_weights, topk_ids) = op::grouped_topk_select("moe.router_select", logits, self.score_bias, &moe.routing);
             if !self.mega_moe {
                 dsl::when(&shared_experts_overlap().negated(), || moe.shared_experts.forward(normed));
@@ -187,7 +186,7 @@ impl Glm52DataParallel {
             dsl::when(&has_rows(GRAPH_ROWS), || dsl::when(&shared_experts_overlap(), || moe.shared_experts.forward(inputs[rank as usize].normed)))
         }));
         let entered = |name: &str, value: fn(&ExpertInputs) -> Tensor| -> Vec<Tensor> {
-            inputs.iter().map(|rank| with_rows(value(rank), RowCountSource::PaddedTokens, name)).collect()
+            self.each_rank(|rank| with_rows(value(&inputs[rank as usize]), RowCountSource::PaddedTokens, name))
         };
         let (quantized, weights, ids) = (entered("moe.entered_activations", |rank| rank.quantized), entered("moe.entered_weights", |rank| rank.topk_weights),
             entered("moe.entered_ids", |rank| rank.topk_ids));
@@ -205,11 +204,9 @@ impl Glm52DataParallel {
     fn mega_moe(&self, moe: &MoeWeights, inputs: &[ExpertInputs]) -> Vec<Tensor> {
         let selected: Vec<[Tensor; 2]> = inputs.iter().map(|rank| [rank.topk_weights, rank.topk_ids]).collect();
         let weights: Vec<[Tensor; 2]> = moe.experts.iter().map(|experts| [experts.gate_up, experts.down]).collect();
-        let ranks: Vec<MegaMoeRankInputs> = inputs.iter().zip(&selected).zip(&weights).map(|((rank, selected), experts)| MegaMoeRankInputs {
-            activations: with_rows(rank.quantized, RowCountSource::PaddedTokens, "moe.entered_activations"),
-            selected,
-            experts,
-        }).collect();
+        let entered = self.each_rank(|rank| with_rows(inputs[rank as usize].quantized, RowCountSource::PaddedTokens, "moe.entered_activations"));
+        let ranks: Vec<MegaMoeRankInputs> = entered.into_iter().zip(&selected).zip(&weights)
+            .map(|((activations, selected), experts)| MegaMoeRankInputs { activations, selected, experts }).collect();
         let experts = ExpertGroup {
                 swiglu_limit: None,
             rank_count: self.rank_count(),
@@ -273,11 +270,14 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DpAtt
         decode_topk_measured: parallel.dsa_topk_decode.context_mode().is_some(),
         kernels: AttentionKernels::TrtllmFp8,
         scoring_heads: None,
+        prefill_rows_follow_decode: parallel.indexer_shard_min_context.is_none(),
     };
     let host_offload = options.hisparse.as_ref()
         .map(|hisparse| hisparse.kv_host_offload(u64::from(model.num_layers) * mla_bytes_per_layer_token(), 0, parallel.nvl_num_gpu, 1));
     let mut layout = target_kv_layout(host_offload);
     let recording = dsl::record(&parallel.gpu_name, || {
+        dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
+        dsl::provide_row_counts(&[GRAPH_ROWS, SHARD_QUERY_ROWS, SHARD_CANDIDATE_ROWS]);
         let hidden = model.hidden_dim.clone();
         let draft = options.dflash2.as_ref().map(|dflash2| {
             let single = CommunicationGroup { rank_count: 1, fabric: Fabric::Nvlink };

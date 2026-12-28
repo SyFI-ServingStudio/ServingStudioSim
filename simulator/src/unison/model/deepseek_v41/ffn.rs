@@ -124,13 +124,13 @@ impl MoeBlock {
         let hidden = self.geometry.hidden.clone();
         let written = [("data", vec![hidden.clone()], DType::Fp8E4m3), ("scales", vec![hidden / MX_GROUP], DType::Fp8E4m3)];
         let quantized = op::row_stream("ffn.routed.input_quant", ROWS, &[input.bf16], &written)[0];
-        (selected, op::viewed_as("ffn.routed.quantized", quantized, quantized.shape(), DType::Mxfp8E4m3))
+        (selected, op::quantized_by_producer("ffn.routed.quantized", quantized, DType::Mxfp8E4m3))
     }
 
     fn shared(&self, input: SublayerInput, suffix: &str) -> Tensor {
         let gate_up = op::gemm(&format!("ffn.shared.gate_up{suffix}"), input.mxfp8, self.shared_gate_up.transposed(), GemmOutput::New);
         let activated = op::row_stream(&format!("ffn.shared.act{suffix}"), ROWS, &[gate_up], &[("output", vec![self.shared_down.last_dim()], DType::Bf16)])[0];
-        let quantized = op::quantized_by_producer("ffn.shared.act.mxfp8", activated, DType::Mxfp8E4m3);
+        let quantized = self.geometry.gemm_input("ffn.shared.act.mxfp8", activated);
         op::gemm(&format!("ffn.shared.down{suffix}"), quantized, self.shared_down.transposed(), GemmOutput::New)
     }
 

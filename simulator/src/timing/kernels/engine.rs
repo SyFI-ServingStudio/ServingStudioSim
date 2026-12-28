@@ -7,6 +7,7 @@
 //! all the same shape here — variations live in each per-kernel `KernelSpec`.
 
 use std::any::{Any, TypeId};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,6 +19,23 @@ use crate::timing::lookup_warn::{self, FireContext, LookupSite, SiteInfo};
 use crate::timing::result::CacheProbe;
 use crate::timing::sweep::{SweepCoords, SweepGrid};
 use crate::timing::{BuildError, Coords, DType, Probe};
+
+thread_local! {
+    static ANSWERS_MISSES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `run` with the structure-only kernels of this thread answering a
+/// [`LeafMetrics::MISS`] when evaluated; outside it they panic.
+pub fn answering_misses<Out>(run: impl FnOnce() -> Out) -> Out {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ANSWERS_MISSES.set(self.0);
+        }
+    }
+    let _restore = Restore(ANSWERS_MISSES.replace(true));
+    run()
+}
 
 /// Per-kernel `*KernelConfig` contract: identity (`Hash + Eq`) + the required
 /// `backends: Vec<&'static str>` field exposed via `backends()`. The proc-macro
@@ -814,6 +832,8 @@ impl<S: KernelSpec> Kernel<S> {
             // else an empty cache is a bug.
             #[cfg(test)]
             [] => LeafMetrics::MISS,
+            #[cfg(not(test))]
+            [] if ANSWERS_MISSES.get() => LeafMetrics::MISS,
             #[cfg(not(test))]
             [] => panic!("kernel config validation must create at least one backend cache"),
             [backend_cache] => {

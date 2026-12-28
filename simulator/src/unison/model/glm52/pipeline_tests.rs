@@ -1,5 +1,6 @@
 //! 流水线并行部署对照手写 arch，规则同 [`super::tests`]。
 
+use crate::arch::contract::IterwiseUnifiedModel;
 use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::{self as original, Glm52VllmNvfp4PpDsaMoeModel, Glm52VllmNvfp4PpParallel};
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
@@ -34,6 +35,9 @@ fn pipeline_structure_matches_original() {
             assert_eq!(before.layer_range(), (after.layers.start, after.layers.end));
             assert_same_kernels(&format!("pp{pp_size} stage {index}"), &before.cost_tree(), after.forward.tree());
             assert_same_facts(&**before, &**after);
+            // The analyzer reads the stage's place and layers from this label.
+            let place = format!("glm pipeline stage {index} of {pp_size} [layers {}..{}]", after.layers.start, after.layers.end);
+            assert_eq!(IterwiseUnifiedModel::cost_log_manifest(&**after).node_labels[0].as_ref(), Some(&place));
         }
     }
 }

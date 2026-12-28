@@ -16,8 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
+use super::call_locations::CallMaps;
 use super::floors::{Floors, IterationLabel, SemanticWork, WorkerComposition};
 use super::ladder::{
     KernelContribution, KernelLadder, KernelNecessaryWork, KernelRungs, NecessaryWorkPolicy,
@@ -26,18 +28,19 @@ use super::pipeline::read_pipeline_stages;
 use super::prepare::KernelLocation;
 use super::spec::GpuSpec;
 
-#[derive(Clone, Deserialize)]
-struct LocationMap {
-    schema_version: u64,
-    mapping_id: String,
-    arch_types: Vec<String>,
-    locations: Vec<LocationRule>,
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct LocationMap {
+    pub(super) schema_version: u64,
+    pub(super) mapping_id: String,
+    pub(super) arch_types: Vec<String>,
+    pub(super) locations: Vec<LocationRule>,
 }
 
-#[derive(Clone, Deserialize)]
-struct LocationRule {
-    location: String,
-    semantics: Vec<String>,
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct LocationRule {
+    pub(super) location: String,
+    /// The semantic rows it covers; empty states that it covers none.
+    pub(super) semantics: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +80,8 @@ pub(super) struct LocationCatalog {
     pool_specs: BTreeMap<String, PoolModelSpec>,
     /// Pools whose workers are pipeline stages ([`super::pipeline`]).
     pipelined_pools: BTreeSet<String>,
+    /// The maps of workers whose tree was recorded, already joined with it.
+    call_maps: CallMaps,
 }
 
 pub(super) struct LocationAttribution {
@@ -119,19 +124,7 @@ impl LocationCatalog {
         }
 
         let directory = repo_root.join("model/work/location_maps");
-        let mut maps = Vec::new();
-        for entry in std::fs::read_dir(&directory)
-            .with_context(|| format!("read location-map directory {}", directory.display()))?
-        {
-            let path = entry?.path();
-            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
-                continue;
-            }
-            maps.push(
-                serde_json::from_slice(&std::fs::read(&path)?)
-                    .with_context(|| format!("parse {}", path.display()))?,
-            );
-        }
+        let mut maps = read_json_directory(&directory)?;
         maps.sort_by(|left: &LocationMap, right: &LocationMap| {
             left.mapping_id.cmp(&right.mapping_id)
         });
@@ -143,7 +136,27 @@ impl LocationCatalog {
             maps,
             pool_specs,
             pipelined_pools,
+            call_maps: CallMaps::default(),
         })
+    }
+
+    pub(super) fn with_call_maps(self, call_maps: CallMaps) -> Self {
+        Self { call_maps, ..self }
+    }
+
+    /// A pool's arch type and every map written for it.
+    pub(super) fn maps_of_pool(&self, pool_tag: &str) -> Result<(&str, Vec<&LocationMap>)> {
+        let pool_spec = self
+            .pool_specs
+            .get(pool_tag)
+            .with_context(|| format!("semantic attribution missing pool {pool_tag:?}"))?;
+        let arch_type = pool_spec.arch_type.as_str();
+        let maps = self
+            .maps
+            .iter()
+            .filter(|map| map.arch_types.iter().any(|name| name == arch_type))
+            .collect();
+        Ok((arch_type, maps))
     }
 
     /// Add R6/R7 and per-location work to one typed ladder. The semantic label
@@ -154,6 +167,7 @@ impl LocationCatalog {
     pub(super) fn attribute_ladder(
         &self,
         pool_tag: &str,
+        worker_id: u16,
         kernel_locations: &[KernelLocation],
         ladder: &mut KernelLadder,
         label: &IterationLabel,
@@ -163,6 +177,7 @@ impl LocationCatalog {
     ) -> Result<LocationAttribution> {
         self.attribute_label_refs(
             pool_tag,
+            worker_id,
             kernel_locations,
             ladder,
             &[(label, 1)],
@@ -179,6 +194,7 @@ impl LocationCatalog {
     pub(super) fn attribute_composed_ladder(
         &self,
         pool_tag: &str,
+        worker_id: u16,
         kernel_locations: &[KernelLocation],
         ladder: &mut KernelLadder,
         composition: &WorkerComposition,
@@ -193,6 +209,7 @@ impl LocationCatalog {
             .collect();
         self.attribute_label_refs(
             pool_tag,
+            worker_id,
             kernel_locations,
             ladder,
             &label_refs,
@@ -206,6 +223,7 @@ impl LocationCatalog {
     fn attribute_label_refs(
         &self,
         pool_tag: &str,
+        worker_id: u16,
         kernel_locations: &[KernelLocation],
         ladder: &mut KernelLadder,
         labels: &[(&IterationLabel, u64)],
@@ -220,12 +238,15 @@ impl LocationCatalog {
             .pool_specs
             .get(pool_tag)
             .with_context(|| format!("semantic attribution missing pool {pool_tag:?}"))?;
-        let location_map = &select_location_map(
-            &self.maps,
-            &pool_spec.arch_type,
-            kernel_locations,
-            self.pipelined_pools.contains(pool_tag),
-        )?;
+        let location_map = &match self.call_maps.get(pool_tag, worker_id) {
+            Some(call_map) => call_map?.clone(),
+            None => select_location_map(
+                &self.maps,
+                &pool_spec.arch_type,
+                kernel_locations,
+                self.pipelined_pools.contains(pool_tag),
+            )?,
+        };
         let bandwidth_gbps = gpu_spec.mem_bandwidth_gbps;
         if bandwidth_gbps <= 0.0 {
             bail!("GPU spec lacks positive memory bandwidth");
@@ -389,6 +410,24 @@ impl LocationCatalog {
     }
 }
 
+/// Every `*.json` of a directory.
+pub(super) fn read_json_directory<T: DeserializeOwned>(directory: &Path) -> Result<Vec<T>> {
+    let mut documents = Vec::new();
+    for entry in std::fs::read_dir(directory)
+        .with_context(|| format!("read directory {}", directory.display()))?
+    {
+        let path = entry?.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        documents.push(
+            serde_json::from_slice(&std::fs::read(&path)?)
+                .with_context(|| format!("parse {}", path.display()))?,
+        );
+    }
+    Ok(documents)
+}
+
 /// The one map of `arch_type` whose locations are exactly the worker's
 /// non-communication locations. A pipeline stage instead takes the one map whose
 /// locations include all of its own, restricted to those rows.
@@ -445,7 +484,7 @@ fn select_location_map(
     }
 }
 
-fn validate_mapping(
+pub(super) fn validate_mapping(
     location_map: &LocationMap,
     kernel_locations: &[KernelLocation],
     segments: &[SemanticWork],
@@ -617,6 +656,7 @@ mod tests {
                 },
             )]),
             pipelined_pools: BTreeSet::new(),
+            call_maps: CallMaps::default(),
         };
         let rungs_gpu_ms = BaseRungs {
             real: 10_000.0,
@@ -646,6 +686,7 @@ mod tests {
         catalog
             .attribute_ladder(
                 "unified",
+                0,
                 &[location("unified.fused")],
                 &mut ladder,
                 &label,
@@ -701,6 +742,7 @@ mod tests {
                 },
             )]),
             pipelined_pools: BTreeSet::new(),
+            call_maps: CallMaps::default(),
         };
         let kernel = |name: &str, hardware_ms: f64, routed: RoutedWork| KernelContribution {
             name: name.to_string(),
@@ -739,6 +781,7 @@ mod tests {
         catalog
             .attribute_ladder(
                 "unified",
+                0,
                 &[location("moe.router"), location("moe.experts")],
                 &mut ladder,
                 &label,

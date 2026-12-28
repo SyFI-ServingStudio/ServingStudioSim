@@ -20,6 +20,7 @@ use crate::unison::config_constants::ConfigConstants;
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::math::{OpMath, ShortConvMath};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SlotLaunches};
+use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 
 /// KDA 递推状态 [行, heads, head_dim, head_dim] 的 (头数, head_dim)：KDA kernel 的 config 从这里取，
 /// 因为 query / key / value 是扁平的 [Tokens, heads·head_dim]，宽度拆不出两个因子。
@@ -168,8 +169,9 @@ pub fn kda_beta_sigmoid(name: &str, beta_logits: Tensor, chunk_prefill_call: &st
 /// chunk 形式的 KDA（有 prefill 的迭代用；同一次发射也处理这一迭代的 decode 序列）：读 query/key/value
 /// [Tokens, heads·head_dim]、beta [Tokens, heads]、gate 和每请求的递推状态 [Requests, heads, head_dim, head_dim]，
 /// 原地更新状态，返回 [Tokens, heads·head_dim]。头数和 head_dim 取自状态的 shape。gate 是还没过遗忘门的 logits。
+/// strided_qkv：引擎把卷积输出里按行有间隔的 q/k/v 直接交给 FlashKDA，不先各拷贝成连续的；只影响 `flashkda` 的行。
 #[allow(clippy::too_many_arguments)]
-pub fn kda_chunk_prefill(name: &str, query: Tensor, key: Tensor, value: Tensor, beta: Tensor, gate: Tensor, decay: &KdaDecay, state: Tensor) -> Tensor {
+pub fn kda_chunk_prefill(name: &str, query: Tensor, key: Tensor, value: Tensor, beta: Tensor, gate: Tensor, decay: &KdaDecay, state: Tensor, strided_qkv: bool) -> Tensor {
     let (num_heads, head_dim) = state_heads(name, state);
     decay.check(name, &num_heads, &head_dim);
     check_core_inputs(name, &[query, key, value], beta, &num_heads, &head_dim);
@@ -180,6 +182,8 @@ pub fn kda_chunk_prefill(name: &str, query: Tensor, key: Tensor, value: Tensor, 
         num_heads,
         head_dim,
         dtype: query_info.dtype,
+        many_decodes: true,
+        strided_qkv,
     };
     let output = NewOutput { name: format!("{name}.output"), shape: query_info.shape.clone(), dtype: query_info.dtype };
     let reads = vec![query, key, value, beta, gate, decay.a_log, decay.dt_bias, state];
@@ -231,6 +235,9 @@ struct KdaBetaSigmoidOpDescription {
 }
 
 impl OpDescription for KdaBetaSigmoidOpDescription {
+    fn approximation(&self) -> Option<dsl::Approximation> {
+        Some(dsl::ONLY_BYTES_KNOWN)
+    }
     fn fold_key(&self) -> String {
         format!("kda_beta_sigmoid {:?} num_tokens={:?} chunk_prefill={} {:?}", self.config, self.row_count_source, self.chunk_prefill_call, self.chunk_prefill_dtype)
     }
@@ -363,7 +370,12 @@ impl BuiltOp for BuiltShortConvOp {
         (slot == 0 && self.per_sequence).then(|| SlotLaunches {
             inputs: prefill_lengths(batch).into_iter().map(|sequence_length| GdnCausalConvPrefillKernelInput { batch_size: 1, sequence_length }.into()).collect(),
             repeat: 1,
+            restricted_backends: Vec::new(),
         })
+    }
+    /// Decode: vLLM `model_executor/layers/mamba/ops/causal_conv1d.py`, `causal_conv1d_update` updates in place.
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        (query.slot == 1 && query.backend == "vllm_triton").then(Vec::new)
     }
 }
 
@@ -436,5 +448,9 @@ impl BuiltOp for BuiltKdaRecurrentDecodeOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let batch_size = decode_count(batch);
         eval_atomic_op(&self.kernel, KdaRecurrentDecodeKernelInput { batch_size }, active && batch_size > 0, evaluator);
+    }
+    /// vLLM `models/glm5next/nvidia/ops/third_party/kda/kernels.py`: the state is updated in place, the output is the caller's.
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        (query.backend == "vllm_triton").then(Vec::new)
     }
 }

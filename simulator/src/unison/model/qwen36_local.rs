@@ -39,6 +39,10 @@ const ROUTED_ROWS: RowCountSource = RowCountSource::Named("routed_rows");
 const GATE_UP_QUANT_ROWS: RowCountSource = RowCountSource::Named("gate_up_quant_rows");
 /// 激活 kernel 的行数：按分配比例之和向上取整，不经过逐专家取整。
 const ACTIVATION_ROWS: RowCountSource = RowCountSource::Named("activation_rows");
+/// Row counts the batches built here give (some only the named batch they are counted on).
+const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
+    DECODES, PREFILL_STATE_UNITS, FRESH_STATE_UNITS, CORE_COPY_ROWS, ROUTED_ROWS, GATE_UP_QUANT_ROWS, ACTIVATION_ROWS,
+];
 const HAS_DECODE: &str = "has_decode";
 
 /// 每个 kernel 的默认候选 backend，与原 arch 的常量相同。
@@ -150,6 +154,8 @@ impl GatedDeltaNet {
             let convolved = op::gdn_causal_conv_decode("gdn.decode.causal_conv", qkv, &self.conv, self.state.conv, self.conv_kernel_size.clone(), None);
             op::gdn_recurrent_decode("gdn.decode.recurrent", convolved, beta_gate, self.state.recurrent, &self.heads, None)
         });
+        // 没有 decode 请求时只抄 prefill 的行。
+        let decoded = dsl::select(&BatchPredicate::flag(HAS_DECODE), decoded, dsl::view_with_rows(prefilled, DECODES, "gdn.no_decode_rows"), "gdn.decoded_or_none");
         op::elementwise_with_bytes("gdn.core_output_copy", &[prefilled, decoded], CORE_COPY_ROWS, value_bytes.clone(), value_bytes, value_width, dtype);
 
         // 上一行抄进清零的 core_output。
@@ -293,8 +299,8 @@ impl Qwen36 {
     #[program("forward")]
     fn forward(&self) {
         let hidden_bytes = self.hidden.clone() * self.activation.size_bytes();
-        // token id 是 int64，借 Fp32 声明，字节在 embedding 里按 8 计。
-        let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(ROWS)], DType::Fp32, false);
+        // token id 是 int64，借两列 Fp32 声明，字节在 embedding 里按 8 计。
+        let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(ROWS), Extent::Fixed(Dim::lit(2))], DType::Fp32, false);
         let embedded = op::elementwise_with_bytes("embedding", &[token_ids, self.embedding], ROWS, hidden_bytes.clone() + 8, hidden_bytes, self.hidden.clone(), self.activation);
         // 每个 norm 顺便加上一个子层的输出。第一层没有上一个子层，发射的仍是同一个 kernel（原 arch 的建模）。
         let (mut residual, mut output) = (embedded, embedded);
@@ -310,7 +316,7 @@ impl Qwen36 {
             });
         }
         let normed = op::residual_rms_norm("final_add_norm", output, residual, self.final_norm);
-        // 取每个请求的最后一行不计价（原 arch 同样不计）。
+        dsl::omitted_launch("select_last_tokens", &[normed], "the engine copies each request's last row before lm_head; the copy is not recorded");
         let logits = self.lm_head.forward("lm_head", dsl::view_with_rows(normed, RowCountSource::Requests, "last_tokens"));
         dsl::output_port("logits", vec![logits]);
     }
@@ -349,7 +355,10 @@ pub fn build(model_name: String, model: &Qwen36ModelCfg, parallel: &Qwen36LocalP
     let state_bytes = model.linear_num_value_heads.get() * model.linear_key_head_dim.get() * model.linear_value_head_dim.get() * model.ssm_state_dtype.size_bytes();
     assert_eq!(state_bytes % STATE_UNIT_BYTES, 0, "每请求递推状态 {state_bytes} 字节应是 {STATE_UNIT_BYTES} 的整数倍");
     let rows = DeploymentRows { experts_per_token: model.top_k, expert_ppm: expert_ppm.to_vec(), state_units_per_request: state_bytes / STATE_UNIT_BYTES };
-    let recording = dsl::record(&parallel.gpu_name, || Qwen36::new(model, expert_ppm).forward());
+    let recording = dsl::record(&parallel.gpu_name, || {
+        dsl::provide_row_counts(PROVIDED_ROW_COUNTS);
+        Qwen36::new(model, expert_ppm).forward();
+    });
     let forward = CompiledProgram::build(&recording, "forward", &model_name, LayerFolding::AllIdentical, &backend_defaults(), bridge)?;
     Ok(UnisonIterwiseModel {
         name: model_name,

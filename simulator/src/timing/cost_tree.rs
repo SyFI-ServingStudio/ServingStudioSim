@@ -24,7 +24,7 @@ use std::ops::Range;
 
 pub use cost_tree::{
     ContentionRule, CostManifest, CostManifestDoc, CostManifestSection, CostNode, FlatCostNode,
-    LeafDesc,
+    LeafDesc, SlotOrigin,
 };
 use cost_tree::{NodeValue, RankFold, Slowest};
 

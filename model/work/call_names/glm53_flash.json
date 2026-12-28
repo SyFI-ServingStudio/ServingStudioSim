@@ -1,0 +1,14 @@
+{
+  "arch_types": [
+    "glm53_flash_vllm_fp8_kda_dsa_moe",
+    "glm53_flash_vllm_nvfp4_kda_dsa_moe",
+    "glm53_flash_vllm_fp8_dp_attn_ep_moe",
+    "glm53_flash_vllm_nvfp4_dp_attn_ep_moe",
+    "glm53_flash_vllm_fp8_pp_kda_dsa_moe",
+    "glm53_flash_vllm_nvfp4_pp_kda_dsa_moe"
+  ],
+  "calls": {
+    "kda.short_conv.prefill": "kda.short_conv_prefill",
+    "kda.short_conv.decode": "kda.short_conv_decode"
+  }
+}

@@ -5,6 +5,8 @@
 
 use serde::Serialize;
 
+use crate::unison::op::QueryShardExchange;
+
 /// mHC 的 post multiplier：checkpoint 和 config 都没有，引擎里写死。
 /// 出处（vLLM 5629b2614）：`models/glm5next/common/model.py` 的 `_MHC_POST_MULT_VALUE`，
 /// `models/deepseek_v4/nvidia/model.py`、`models/deepseek_v41/nvidia/model.py` 的 `hc_post_alpha`。
@@ -104,7 +106,7 @@ pub enum OpMath {
     WriteLatentCache { cache_scale: f64 },
     /// 输出 = softmax(query · kᵀ · softmax_scale) · v，k 和 v 都是 cache 里同一份 latent，只看 token_indices 里不是 −1 的位置；没有 rope。
     /// 读出来的 k、v 乘 cache_scale。这一迭代的 latent 已由前面的 [`OpMath::WriteLatentCache`] 写进去。
-    SparseMla { softmax_scale: f64, cache_scale: f64 },
+    SparseMla { softmax_scale: f64, cache_scale: f64, rows: SparseMlaRows },
     /// 每个 prefill 请求的稠密 attention：softmax(q · kᵀ · softmax_scale) · v。keys 说明看哪些 key；returns_lse 时另外给出每个 (行, 头) 的 logsumexp。
     DenseAttention { softmax_scale: f64, keys: DenseAttentionKeys, returns_lse: bool },
     /// 把 prefill 请求已经在 MLA cache 里的前文按请求拷成连续的 [前文 token 数之和, latent]，fp8 乘 cache_scale 还原成激活的 dtype。
@@ -113,6 +115,17 @@ pub enum OpMath {
     MergeByLogsumexp,
     /// 把输入写进输出的同一段行，数值不变。
     CopyRows,
+    /// 取这个 rank 要算的行：输出先是全部 decode 行，再是 ShardQ 分给这个 rank 的 prefill 行（[`OpMath::QueryShardExchange`] 的分法，行号升序）。
+    SelectShardRows { rank_count: u32, blocks_per_request: u32 },
+    /// ShardQ 的跨 rank 换分片，只换 prefill 行。每个 prefill 请求这一段的 len 个 token 切成 blocks_per_request = 2 · rank_count 块，第 b 块是
+    /// [⌊b · len / 块数⌋, ⌊(b + 1) · len / 块数⌋)，归第 min(b, 块数 − 1 − b) 个 rank。
+    /// - HeadsToTokens：每个 rank 有全部 prefill 行、自己的 heads_per_rank 个头 → 自己分到的行（行号升序）、全部头（第 r · heads_per_rank 个头起是 rank r 的）；
+    /// - TokensToHeads：反过来，每行写回它原来的行号。
+    QueryShardExchange { direction: QueryShardExchange, rank_count: u32, heads_per_rank: u32, blocks_per_request: u32 },
+    /// 各 rank 的 [rows, shard] 收到每个 rank：输出的第 r · shard 列起是 rank r 的。
+    AllGatherColumns { rank_count: u32 },
+    /// all-gather 收来的是一个 rank 接一个 rank 的 [rank_count, rows, shard]：拷成每行连续的 [rows, rank_count · shard]，数值不变。
+    GatheredRanksToRows { rank_count: u32 },
     /// x / scale 转成 fp8；None 是没有核对过这个模型的 scale。
     StaticFp8Quant { scale: Option<f64> },
     /// RMSNorm 再乘 sigmoid(gate)，每个头一行。
@@ -146,6 +159,17 @@ pub enum RowGroup {
     Prefill,
 }
 
+/// 一次稀疏 attention 算这一迭代的哪些行。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SparseMlaRows {
+    /// decode 行，接着 prefill 行。
+    All,
+    Decode,
+    /// ShardQ 分给这个 rank 的 prefill 行，行号升序（见 [`OpMath::QueryShardExchange`]）。
+    PrefillShard,
+}
+
 /// 稠密 attention 的一行看哪些 key。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -165,6 +189,14 @@ pub enum ReductionKernel {
 }
 
 impl OpMath {
+    /// The kernel that computes this allocates nothing beside its outputs. Measured for vLLM 5629b2614 on a B200 (Slurm job 33484,
+    /// 512, 768 and 1024 decode rows, second and later runs): the peak above the outputs was 0 bytes in torch's allocator, and the
+    /// memory outside it, which the driver gives in steps of 2 MiB, did not change. False where that was not run.
+    pub fn uses_operands_only(&self) -> bool {
+        matches!(self, OpMath::Add | OpMath::ClampedSwiglu { .. } | OpMath::ToFp32 | OpMath::LayerNorm { .. } | OpMath::IndexerWeightScale { .. }
+            | OpMath::ToInt64 { .. } | OpMath::ExpandPools { .. } | OpMath::ClearTokenIndices { .. } | OpMath::WriteTokenIndices { .. })
+    }
+
     /// 只看公式容易写错的地方。和 `math` 一起导出（调用的 `note`）。
     pub fn note(&self) -> Option<&'static str> {
         Some(match self {
@@ -183,12 +215,33 @@ impl OpMath {
                 "先写 tail_cache 再判断是否凑满一池。只有 1 个 token 的新请求在 DSA 里也算 decode 行，走这里；在 KDA 里它算 prefill 行。\
                  pools_per_page 是计价用的页大小；引擎每页多少个池看 pool_cache 的第二维（block_size / tokens_per_pool）",
             OpMath::ClearTokenIndices { .. } => "每次迭代都要重填：缓冲由各层轮流用",
-            OpMath::ToInt64 { .. } => "IR 的 dtype 没有整数：输入 int32、输出 int64，都借 fp32 表示",
+            OpMath::ToInt64 { .. } => "IR 的 dtype 没有整数，借 fp32 表示：输入 int32 一个数一列，输出 int64 一个数两列",
             OpMath::WriteCausalIndices { .. } => "四次发射：arange(列数)；广播拷进每一行；mask = 列号 > 位置；mask 处填 −1",
             OpMath::DenseAttention { returns_lse: true, .. } =>
                 "vLLM 的 logsumexp 存成 [heads, 行]，和 IR 的 [行, heads] 转置。没有前文的请求在 CachedPrefix 那次里 key 数是 0，logsumexp 是 −inf",
             OpMath::GatherLatentCache { .. } => "输出把各请求的前文首尾相接，请求次序同 prefill_chunk_pairs；前文的 key 和 value 由同一个 kv_b_proj 现算，cache 里只有 latent",
             OpMath::MergeByLogsumexp => "引擎把 +inf 的 logsumexp 当 −inf（空的 key 集合）；两边都是 −inf 时输出 0",
+            OpMath::SelectShardRows { .. } =>
+                "行数按每个请求 ⌈len / rank_count⌉ 给，是各 rank 里最多的；真实行数是自己两块之和，照 query_shard_exchange 的 math 算。\
+                 每行所属的请求、请求的 query 起止、每行的位置也要按选出的行重算：引擎先用原来的 query 起止给每个选出的行查出请求，\
+                 位置 = 行号 + 请求的上下文长度 − 请求最后一行的行号 − 1，再按选出的行给每个请求重算起止。key 仍是请求的全部池，不分片",
+            OpMath::SparseMla { rows: SparseMlaRows::PrefillShard, .. } =>
+                "把选中的 token 换成 cache 下标时，每行的请求号要取这个 rank 的行：req_id_per_token[decode 行数 + 本 rank 的行号]，行号从第一个 prefill 行数起\
+                 （顶层 query_sharding 的 rows_by_rank）。照抄整批前几行的请求号会读到别的请求的 cache，不报错。page table 仍是整批请求的，不重排；\
+                 token_indices 已经按本 rank 的行排好，从下标缓冲的第（decode 行数）行起",
+            OpMath::QueryShardExchange { direction: QueryShardExchange::HeadsToTokens, .. } =>
+                "引擎的 shard_q(q, metadata) 收整批的 query，返回两个：decode 行的 query（q 开头的视图，仍按头分片）和这里的输出。\
+                 metadata.token_ids 和 local_token_ids 从第一个 prefill 行数起，不是整批的行号。\
+                 输出是各层共用的交换缓冲的视图，下一次同方向的交换会覆盖它，要留到以后就先拷走（缓冲见顶层 query_sharding.exchange_buffers）。\
+                 对称内存上的一个 kernel，前后各一次 barrier（计价的那一行含两次 barrier），发送方直接写进对方的缓冲。没有对称内存时引擎退回 NCCL all-to-all",
+            OpMath::QueryShardExchange { direction: QueryShardExchange::TokensToHeads, .. } =>
+                "引擎的 unshard_out(out, metadata, decode_out)：out 是本 rank 的 prefill 行，第三个参数是 decode 行那次稀疏 attention 的输出，没有 decode 行时传 None。\
+                 它返回整批的行，decode 行在前；decode_out 的拷贝也在它里面做，IR 把那次拷贝单列成后面的 decode_output_copy，直接调 unshard_out 时不要再拷一次。\
+                 这里的输出在那次拷贝之前只有 prefill 行有内容。输出同样是共用缓冲的视图，下一次同方向的交换会覆盖。也含前后两次 barrier",
+            OpMath::AllGatherColumns { .. } =>
+                "引擎发射的是 NCCL all-gather（dist.all_gather_into_tensor）。计价没有它的行，用消息减半的 all_reduce 代替，所以 slot 的 kind 是 all_reduce：不要照着发 all-reduce。\
+                 收来的内存次序是一个 rank 接一个 rank，超过一行时要再拷一次才是这里写的 shape",
+            OpMath::GatheredRanksToRows { .. } => "引擎的 movedim(0, 1).reshape(…)：源不连续，是一次 bf16 的跨步拷贝；只有一行时 reshape 不拷贝，不发射",
             OpMath::WriteLatentCache { .. } => "在 q 吸收之前发射，decode 和 prefill 行一次写完；稀疏 attention 会读到这一迭代写的行",
             _ => return None,
         })

@@ -160,6 +160,9 @@ pub struct Glm53KdaAttnLocalWorkletConfig {
     /// launch instead of two). Their two leaves then bill zero and the
     /// `gate_b_proj` leaf bills the batched call.
     pub merge_gate_b: bool,
+    /// Hand FlashKDA the row-strided q/k/v views; false pays vLLM's three
+    /// `.contiguous()` copies ([`KdaChunkPrefillKernelConfig::strided_qkv`]).
+    pub strided_qkv: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -338,6 +341,8 @@ impl Glm53KdaAttnLocalWorklet {
                 num_heads: cfg.num_heads.clone(),
                 head_dim: cfg.head_dim.clone(),
                 dtype: cfg.activation_dtype,
+                many_decodes: true,
+                strided_qkv: cfg.strided_qkv,
             },
             recurrent_decode: (!recoverssm).then(|| KdaRecurrentDecodeKernelConfig {
                 backends: cfg.core_backends.clone(),
@@ -855,6 +860,7 @@ mod tests {
             decode_query_len: 1,
             spec_verify: KdaSpecVerify::Recoverssm,
             merge_gate_b: false,
+            strided_qkv: true,
         }
     }
 

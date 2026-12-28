@@ -19,7 +19,7 @@ use crate::timing::kernels::moe_ep_all_gather::MAX_RANK_TOKENS;
 use crate::timing::kernels::MoeEpReduceScatterSpec;
 use crate::timing::BackendDefaults;
 use crate::unison::batch::{BatchPredicate, BatchStep, IterationBatch, RowCountSource};
-use crate::unison::dsl::{self, Extent, Tensor};
+use crate::unison::dsl::{self, Approximation, Extent, Tensor};
 use crate::unison::model::glm53_flash_tp::kda::{kda_verify_batch, KdaAttentionBlock};
 use crate::unison::op::{self, Candidate, CommunicationGroup, ExpertParallelGroup, RowsPerRank};
 
@@ -41,6 +41,9 @@ const INDEXER_ROWS: &str = "dsa_cp_indexer_rows";
 /// 整层拆开的 chunk 数，以及其中最后一段不在 root 上、要把末尾状态发回去的。
 const STATE_SCANS: &str = "kda_cp_state_scans";
 const STATE_RETURNS: &str = "kda_cp_state_returns";
+/// Row counts [`with_context_parallel`] gives.
+pub(super) const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[RowCountSource::Named(REDISTRIBUTED_ROWS), RowCountSource::Named(LATENT_ROWS),
+    RowCountSource::Named(INDEXER_ROWS), RowCountSource::Named(STATE_SCANS), RowCountSource::Named(STATE_RETURNS)];
 
 // ───────────────────────── 图 ─────────────────────────
 
@@ -123,7 +126,8 @@ impl ContextParallelExchange {
         });
         // 新写的 cache 行不在录制里，用 attention 的输出表示先后。
         let new_entries = |rows: &'static str, values: u32| -> Vec<Tensor> {
-            attended.iter().map(|&output| op::viewed_as(rows, output, vec![Extent::BatchRows(RowCountSource::Named(rows)), Extent::Fixed(values.into())], DType::Bf16)).collect()
+            attended.iter().map(|&output| op::approximate_view(rows, output, vec![Extent::BatchRows(RowCountSource::Named(rows)), Extent::Fixed(values.into())], DType::Bf16,
+                Approximation::Undefined("stands for the cache rows this rank just wrote; the attention does not record them"))).collect()
         };
         let total_rows = self.rank_count * self.rank_token_budget;
         let gather_entries = |name: &str, rows: &'static str, values: u32, max_total_rows: u32| {

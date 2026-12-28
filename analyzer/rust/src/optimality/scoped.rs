@@ -27,10 +27,12 @@ use crate::trace::manifest::{
 };
 
 use super::achievable;
+use super::call_locations;
 use super::compute_dtype::ComputeDtypeFields;
 use super::floors::{self, SemanticWork};
 use super::fold;
 use super::grid_peaks;
+use super::location::LocationMap;
 use super::pipeline;
 use super::prepare::{self, is_communication_kind, SectionFoldPlan};
 use super::spec::{load_gpu_spec, GpuSpec};
@@ -163,20 +165,6 @@ struct ArchParams {
 struct PoolSpec {
     arch_type: String,
     dtype: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct LocationMap {
-    schema_version: u64,
-    mapping_id: String,
-    arch_types: Vec<String>,
-    locations: Vec<LocationRule>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct LocationRule {
-    location: String,
-    semantics: Vec<String>,
 }
 
 /// `[R0, R1, R2, R3, R4a, R4b, R5]`, the whole-run ladder's rungs.
@@ -1271,6 +1259,8 @@ async fn compute_semantic_floors(
         .context("raw/params.json is required to prove semantic model.work scope")?;
     let root = repo_root().context("repository root is required for location maps")?;
     let maps = load_location_maps(&root)?;
+    let mut manifests = manifests.clone();
+    let call_maps = call_locations::name_call_locations(Some(&root), log_dir, &mut manifests);
     // R6/R7 label the same workload the run-level ladder of this mode does:
     // unlocked rungs R3..R5 assume a saturated batch, so the replicated workload
     // (weight reads amortised); locked rungs keep each iteration, so the
@@ -1289,7 +1279,7 @@ async fn compute_semantic_floors(
     };
     // A pipeline stage's label is its own share of the model, mapped through its
     // part of the whole-pipeline map.
-    let stages = pipeline::pipeline_stages(manifests)?;
+    let stages = pipeline::pipeline_stages(&manifests)?;
 
     let mut mapping_ids = BTreeSet::new();
     let mut semantic_names = BTreeSet::new();
@@ -1316,12 +1306,16 @@ async fn compute_semantic_floors(
                 )
             })?;
         let manifest_doc = &manifests[&occurrence.worker];
-        let map = select_location_map(
-            &maps,
-            &pool_spec.arch_type,
-            manifest_doc,
-            stages.contains_key(&occurrence.worker),
-        )?;
+        let (pool_tag, worker_id) = &occurrence.worker;
+        let map = match call_maps.get(pool_tag, *worker_id) {
+            Some(call_map) => call_map?,
+            None => select_location_map(
+                &maps,
+                &pool_spec.arch_type,
+                manifest_doc,
+                stages.contains_key(&occurrence.worker),
+            )?,
+        };
         mapping_ids.insert(map.mapping_id.clone());
         let hardware_key = (
             pool_spec.arch_type.clone(),
@@ -1651,6 +1645,7 @@ mod tests {
                 Some("k".to_owned()),
             ],
             contention_rule: cost_tree::ContentionRule::CURRENT,
+            slot_origins: Vec::new(),
         }
     }
 

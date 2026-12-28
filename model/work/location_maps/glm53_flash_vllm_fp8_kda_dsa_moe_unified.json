@@ -815,6 +815,10 @@
       "semantics": [
         "lm_head"
       ]
+    },
+    {
+      "location": "unified.logits_layout_copy",
+      "semantics": []
     }
   ]
 }

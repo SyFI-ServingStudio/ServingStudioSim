@@ -77,7 +77,8 @@ impl Glm52Sglang {
     }
 
     fn draft(&self, mtp: &Mtp, previous_hidden: Tensor) {
-        let combined = mtp.ends.combine_inputs(previous_hidden);
+        // decode 请求的行。SGLang 把它们排在批次的哪里没有核对过。
+        let combined = mtp.ends.combine_inputs(dsl::view_with_rows(previous_hidden, RowCountSource::Tokens, "mtp.previous_hidden"));
         // IndexShare：用这个请求第一次 MTP 前向选好的下标，那次前向不在这一迭代里。
         let mut selected = (!mtp.layer.attention.computes_index()).then(|| SelectedTokens {
             indices: dsl::input_port("mtp.selected_tokens", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::param("index_topk", self.index_top_k))], DType::Fp32, false),
@@ -190,6 +191,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52SglangNvfp4TpD
         decode_topk_measured: false,
         kernels: AttentionKernels::SglangFp8,
         scoring_heads: None,
+        prefill_rows_follow_decode: false,
     };
     let decoder_layer = |layer: usize, computes_index: bool, dense: bool| DecoderLayer {
         attention: SparseMlaBlock::new(layer, model, computes_index, &path),
@@ -201,6 +203,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52SglangNvfp4TpD
         },
     };
     let recording = dsl::record(&parallel.gpu_name, || {
+        dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
         let (hidden, mtp_layer) = (model.hidden_dim.clone(), model.num_layers as usize);
         let layers = (0..mtp_layer).map(|layer| decoder_layer(layer, model.full_index_layers.contains(&(layer as u32)), model.mlp_layer_types[layer] == "dense")).collect();
         let lm_head = dsl::parameter("lm_head.weight", vec![model.vocab_size.clone() / Dim::param("tp", tp_size), hidden.clone()], DType::Bf16);

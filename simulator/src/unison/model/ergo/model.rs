@@ -9,7 +9,7 @@ use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::expert_placement::SlotPlacement;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;
-use crate::unison::dsl::{self, program, Extent, Tensor};
+use crate::unison::dsl::{self, Approximation, program, Extent, Tensor};
 use crate::unison::model::dspark_draft::DsparkDraft;
 use crate::unison::op::{self, CommunicationGroup, ExpertGroup, ExpertParallelGroup, GemmOutput, RowsPerRank, SandwichNormWeights};
 
@@ -209,16 +209,15 @@ impl Ergo {
         let group = &self.deployment.row_group;
         let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(Dim::lit(2))], DType::Fp32, false);
         let embedded = op::embedding_with_token_ids("embed_lookup", token_ids, prologue.embedding);
-        // 原 arch 按 bf16 给这次 reduce-scatter 和输入 norm 计价（L1 只测了 bf16），这里照搬；实际搬的是 fp32。
-        let priced_as_bf16 = |name: &str, rows: Tensor| op::quantized_by_producer(name, rows, DType::Bf16);
-        let embedded = priced_as_bf16("embedded", embedded);
+        let priced_as_bf16 = Approximation::PriceOnly("no conversion happens: embed_rs and l0_in_norm work on fp32 rows, but only bf16 is measured");
+        let embedded = op::approximate_dtype("embedded", embedded, DType::Bf16, priced_as_bf16);
         let shard = if group.rank_count == 1 {
             dsl::view_with_rows(embedded, SHARD_ROWS, "embedded_shard")
         } else {
             op::row_reduce_scatter("embed_rs", embedded, RowsPerRank::Even(SHARD_ROWS), SHARD_ROWS, group)
         };
         GroupStream {
-            residual: op::viewed_as("residual", shard, shard.shape(), DType::Fp32),
+            residual: op::approximate_dtype("residual", shard, DType::Fp32, priced_as_bf16),
             hidden: op::rms_norm("l0_in_norm", shard, prologue.input_norm, None),
         }
     }
@@ -226,14 +225,15 @@ impl Ergo {
     /// draft 读的几层残差流，舍入到 bf16 后收齐到组里每个 rank：[Tokens, num_aux_layers·hidden]。
     fn gather_aux_hidden(&self, stream: GroupStream) -> Tensor {
         let group = &self.deployment.row_group;
-        let rounded = op::quantized_by_producer("aux_residual", stream.residual, DType::Bf16);
+        let rounded = op::approximate_dtype("aux_residual", stream.residual, DType::Bf16, Approximation::PriceOnly("the rounding to bf16 is not priced"));
         let gathered = if group.rank_count == 1 {
             rounded
         } else {
             op::repeat("aux_gather", self.num_aux_layers, || op::row_all_gather("row_all_gather", &[rounded], RowsPerRank::Even(SHARD_ROWS), RowCountSource::PaddedTokens, group))
         };
         let all_layers = self.deployment.hidden.clone() * self.num_aux_layers;
-        op::viewed_as("aux_hidden", gathered, vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(all_layers)], DType::Bf16)
+        op::approximate_view("aux_hidden", gathered, vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(all_layers)], DType::Bf16,
+            Approximation::Undefined("stands for the rows of num_aux_layers different layers side by side; the recording gathers one layer that many times"))
     }
 
     /// 按词表切的 LM head，再按 batch 切的采样：all-to-all 把 [L, V/tp] 换成 [L/tp, V]，各自采样，收齐 token id。
@@ -251,7 +251,13 @@ impl Ergo {
             let logits = op::gemm("lm_head", dsl::view_with_rows(rows, LOGITS_ROWS, "logits_input"), lm_head.transposed(), GemmOutput::New);
             let sharded = if has_tensor_parallel { op::elementwise("batch_sharded_all_to_all", &[logits], vec![logits.last_dim()], DType::Bf16) } else { logits };
             let vocab = Dim::param("vocab", deployment.model.vocab_size);
-            let own_logits = op::viewed_as("own_logits", sharded, vec![Extent::BatchRows(SAMPLED_ROWS), Extent::Fixed(vocab)], DType::Bf16);
+            let own_shape = vec![Extent::BatchRows(SAMPLED_ROWS), Extent::Fixed(vocab)];
+            let own_logits = if has_tensor_parallel {
+                op::approximate_view("own_logits", sharded, own_shape, DType::Bf16,
+                    Approximation::Undefined("batch_sharded_all_to_all turns [logit rows, vocab / tp] into [logit rows / tp, vocab]; it is recorded as a copy of its own rows"))
+            } else {
+                op::reshape("own_logits", sharded, own_shape)
+            };
             // 一个 int64 token id：两个 4 字节的列。
             let sampled = op::elementwise("batch_sharded_sample", &[own_logits], vec![Dim::lit(2)], DType::Fp32);
             if !has_tensor_parallel {
@@ -259,7 +265,8 @@ impl Ergo {
             }
             // 每个请求汇报 k + 1 个 token id 和两个计数，都是 int64。
             let report_width = Dim::lit(2 * (deployment.rows_per_request + 2));
-            let report = op::viewed_as("request_report", sampled, vec![Extent::BatchRows(SAMPLED_REQUESTS), Extent::Fixed(report_width.clone())], DType::Fp32);
+            let report = op::approximate_view("request_report", sampled, vec![Extent::BatchRows(SAMPLED_REQUESTS), Extent::Fixed(report_width.clone())], DType::Fp32,
+                Approximation::Undefined("each request reports its accepted tokens and two counts; how they are made from the sampled ids is not recorded"));
             op::elementwise("batch_sharded_gather", &[report], vec![report_width], DType::Fp32)
         })
     }

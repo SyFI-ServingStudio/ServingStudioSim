@@ -7,6 +7,9 @@ use crate::unison::batch::RequestSet;
 use crate::unison::dsl::{self, Tensor};
 use crate::unison::op::{self, AttentionHeads, CommunicationGroup, GemmOutput, PagedKvCache};
 
+/// What the engine does with each sublayer's output, for `dsl::omitted_launch`.
+pub const RESIDUAL_NOT_ADDED: &str = "the engine adds the sublayer's output to its input; the addition is not recorded and the next call reads the output alone";
+
 /// 一个 linear：weight [n, k]。weight 是 fp8 时，先发射激活量化（每 128 个元素一个 scale）再乘，slot 是 `{name}.input_quant` 和
 /// `{name}.gemm`；否则只有 `{name}`。
 pub struct Linear {
@@ -118,6 +121,7 @@ impl GqaAttentionBlock {
 
 /// 写 KV cache，再对每个请求做 prefill 或 decode。
 pub fn attend(name: &str, qkv: QueryKeyValue, shape: &GqaShape) -> Tensor {
+    dsl::omitted_launch("rope", &[qkv.query, qkv.key], "the engine applies RoPE to the query and the key; it is not recorded");
     op::attention(name, qkv.query, qkv.key, qkv.value, &shape.heads, &shape.kv_cache, RequestSet::All)
 }
 

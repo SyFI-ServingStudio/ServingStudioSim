@@ -461,6 +461,7 @@ mod tests {
                     ],
                     node_labels: vec![None; 4],
                     contention_rule: cost_tree::ContentionRule::CURRENT,
+                    slot_origins: Vec::new(),
                 },
             }],
         };

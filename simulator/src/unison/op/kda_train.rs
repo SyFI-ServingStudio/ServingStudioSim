@@ -121,6 +121,8 @@ pub fn kda_chunk_train_forward(name: &str, query: Tensor, key: Tensor, value: Te
             num_heads: num_heads.clone(),
             head_dim: head_dim.clone(),
             dtype: query_info.dtype,
+            many_decodes: false,
+            strided_qkv: false,
         },
         row_count_source: query_info.row_count_source(),
         segments_per_rank,
@@ -228,6 +230,9 @@ struct KdaRowwiseOpDescription {
 }
 
 impl OpDescription for KdaRowwiseOpDescription {
+    fn approximation(&self) -> Option<dsl::Approximation> {
+        Some(dsl::ONLY_BYTES_KNOWN)
+    }
     fn fold_key(&self) -> String {
         format!("elementwise {:?} num_tokens={:?}", self.config, self.row_count_source)
     }

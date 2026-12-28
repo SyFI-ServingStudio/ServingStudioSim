@@ -15,12 +15,12 @@ use crate::timing::routing::RoutingDistribution;
 use crate::timing::{BackendDefaults, BuildError, PerfApiBridge};
 use crate::unison::batch::RowCountSource;
 use crate::unison::compile::{CompiledProgram, LayerFolding};
-use crate::unison::dsl::{self, program};
+use crate::unison::dsl::{self, program, Approximation, Extent};
 use crate::unison::model::iterwise::{gqa_kv_cache_layout, one_batch_per_group, UnisonIterwiseModel};
 use crate::unison::model::grouped_experts::ExpertKernels;
 use crate::unison::model::qwen3_moe::experts::ExpertPlacement;
 use crate::unison::model::qwen3_moe::model::{Deployment, Qwen3Moe};
-use crate::unison::op::{CommunicationGroup, PointToPointExchange};
+use crate::unison::op::{self, CommunicationGroup, PointToPointExchange};
 
 /// 每个 kernel 的默认候选 backend，与原 arch 的常量相同。通信的 backend 由部署给。
 pub fn backend_defaults(communication: &[&'static str]) -> BackendDefaults {
@@ -96,23 +96,29 @@ impl Forward<'_> {
     #[program("forward")]
     fn forward(&self) {
         let network = &self.network;
-        let mut hidden = network.embed();
+        let embedded = network.embed();
+        // 每个 DP 组自己的行，排在前面各组的行之后。
+        let mut hidden = network.each_dp_group(|_| dsl::view_with_rows(embedded, RowCountSource::Tokens, "embedding.group_rows"));
         for (index, layer) in network.layers.iter().enumerate() {
             hidden = dsl::in_layer(index, || match self.engine {
                 Engine::PointToPoint => {
-                    let attended = network.each_dp_group(|_| network.attention(layer, hidden));
+                    let attended = network.each_dp_group(|group| network.attention(layer, hidden[group as usize]));
                     let routed = network.each_dp_group(|group| network.normalize_and_route("moe_router", layer, attended[group as usize]));
                     let expert_outputs = network.run_experts(layer, &routed);
                     network.combine_point_to_point(&expert_outputs)
                 }
                 Engine::Vllm => {
-                    let normed = network.each_dp_group(|_| network.attention_with_fused_norm(layer, hidden));
+                    let normed = network.each_dp_group(|group| network.attention_with_fused_norm(layer, hidden[group as usize]));
                     let routed = network.each_dp_group(|group| network.route("moe_router", layer, normed[group as usize]));
                     let expert_outputs = network.run_experts(layer, &routed);
-                    network.finalize_and_all_reduce(layer, &expert_outputs, hidden, network.norm_after_layer(index))
+                    // 只有一个 DP 组。
+                    vec![network.finalize_and_all_reduce(layer, &expert_outputs, hidden[0], network.norm_after_layer(index))]
                 }
             });
         }
+        let every_group = vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(hidden[0].last_dim())];
+        let hidden = op::approximate_view("dp_group", hidden[0], every_group, hidden[0].dtype(),
+            Approximation::PriceOnly("every DP group runs its own final norm and lm_head; they are priced once on the rows of all groups"));
         let logits = network.final_norm_and_lm_head(hidden, RowCountSource::Requests);
         dsl::output_port("logits", vec![logits]);
     }
@@ -146,7 +152,10 @@ fn build(model_name: String, model: &MoeModelCfg, parallel: &Parallel, routing: 
         }),
         experts: ExpertPlacement::new(routing.ppm(), parallel.ep_size, model.top_k, expert_kernels),
     };
-    let recording = dsl::record(parallel.gpu_name, || Forward { network: Qwen3Moe::new(model, &deployment, model.num_layers), engine }.forward());
+    let recording = dsl::record(parallel.gpu_name, || {
+        dsl::provide_row_counts(&[super::experts::ROUTED_ROWS]);
+        Forward { network: Qwen3Moe::new(model, &deployment, model.num_layers), engine }.forward();
+    });
     let mut backends = backend_defaults(&["nvshmem"]);
     if engine == Engine::Vllm {
         // vLLM 的 EP 求和走 NCCL，attention 的 TP 求和按 nvshmem 计。

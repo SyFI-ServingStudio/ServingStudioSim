@@ -17,7 +17,7 @@ pub mod model;
 pub mod pipeline;
 pub mod plumbing;
 #[cfg(test)]
-pub(crate) mod comparison;
+mod comparison;
 #[cfg(test)]
 mod pipeline_tests;
 #[cfg(test)]

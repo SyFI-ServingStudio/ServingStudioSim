@@ -91,6 +91,33 @@ impl LeafDesc {
     }
 }
 
+/// Which recorded calls one slot prices. Slots of a tree compiled from a recording
+/// carry it; a call that mints several leaves appears on each of them, and the
+/// slot's name holds the leaf's role: `<model>.<call>[.<leaf>]`.
+///
+/// Layers are numbers only. Which kind of layer a number is belongs to the model
+/// definition (`model/work`), not to how the compiler folded them. Rows of
+/// `cost_log` and the tree's `Scale` already cover every call: `calls` explains the
+/// `Scale` and must never be multiplied in again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotOrigin {
+    pub call: String,
+    /// Layers the calls ran in, in recording order; empty outside any layer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<u32>,
+    /// Recorded calls folded into this slot.
+    pub calls: u32,
+    /// Rank index in each enclosing rank region, outermost first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranks: Vec<u32>,
+    /// CUDA stream, when it is not the default one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
+    /// Priced but left out of the total (`Scale{0}` in the tree).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub excluded: bool,
+}
+
 /// Serializable description of one compiled cost tree. Pairs the ordered leaf
 /// [`slots`](Self::slots) (the position→name/kind/config map for the parquet
 /// `slot_*` list columns) with the flattened aggregation [`nodes`](Self::nodes), so
@@ -112,6 +139,9 @@ pub struct CostManifest {
     /// 写这份日志的 simulator 用的争用规则。没有这个字段的是旧日志，按旧规则重算。
     #[serde(default)]
     pub contention_rule: ContentionRule,
+    /// Per slot, the recorded calls it prices; empty for a hand-written tree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slot_origins: Vec<SlotOrigin>,
 }
 
 impl CostManifest {
@@ -123,7 +153,13 @@ impl CostManifest {
             nodes,
             node_labels,
             contention_rule: ContentionRule::CURRENT,
+            slot_origins: Vec::new(),
         }
+    }
+
+    pub fn with_slot_origins(self, slot_origins: Vec<SlotOrigin>) -> Self {
+        assert!(slot_origins.is_empty() || slot_origins.len() == self.slots.len());
+        CostManifest { slot_origins, ..self }
     }
 
     /// 没有编译出树的模型。
@@ -133,6 +169,7 @@ impl CostManifest {
             nodes: Vec::new(),
             node_labels: Vec::new(),
             contention_rule: ContentionRule::CURRENT,
+            slot_origins: Vec::new(),
         }
     }
 

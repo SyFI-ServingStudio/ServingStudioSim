@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import importlib
 import itertools
 
@@ -18,6 +19,8 @@ from profiling.program_exec.adapters.base import (
     Value,
     check_shapes,
     only_launch,
+    output_address,
+    output_buffer,
     register,
 )
 from profiling.program_exec.ir import ProgramError
@@ -75,7 +78,12 @@ class CausalConvDecode(Adapter):
             bound = dataclasses.replace(
                 own, x=inputs["input"].tensor, weight=inputs["weight"].tensor, state=state.tensor
             )
-            output = segment("", lambda: runner._invoke_fused(fused, bound))
+            source = bound.x
+            launch = fused
+            # 引擎不给 out，结果写回输入；静态执行写到 IR 的输出，输入不动。
+            if (out := output_address("output", source.shape, source.dtype)) is not None:
+                launch = functools.partial(fused, out=out)
+            output = segment("", lambda: runner._invoke_fused(launch, bound))
             return {"output": Value(output), "conv_state": state}
 
         owned = {
@@ -133,7 +141,7 @@ class KdaRecurrentDecode(Adapter):
                 a_log=inputs["a_log"].tensor,
                 dt_bias=inputs["dt_bias"].tensor,
                 state_pool=state.tensor,
-                out=torch.empty_like(own.out),
+                out=output_buffer("output", torch.empty_like(own.out)),
             )
             output, _ = segment("", lambda: runner.invoke(callable_, bound))
             return {"output": Value(output.reshape(shape.batch_size, -1)), "state": state}
@@ -434,8 +442,8 @@ class KdaChunkPrefillFlashKda(_KdaChunkPrefill):
     beta_dtype = BF16
     supplies = ("A_log、dt_bias 的值", "每个序列的边界", "FlashKDA 的 workspace 和新状态的缓冲")
     notes = (
-        "照 vLLM 5629b2614 的 _flashkda_prefill 直接传按行有间隔的 q/k/v；"
-        "注册的 runner 先各做一次 .contiguous()，多三次拷贝",
+        "q/k/v 按 IR 的 strided_qkv 传：真时照 vLLM 5629b2614 直接传按行有间隔的视图，"
+        "没有时先各拷贝成连续的",
     )
 
     def check_call(self, call, operands, batch):
@@ -446,7 +454,9 @@ class KdaChunkPrefillFlashKda(_KdaChunkPrefill):
     def prepare_call(self, torch, call, batch):
         from profiling.runners.attention import kda_chunk_prefill_flashkda as runner
 
-        shape = runner.validate_args(**only_launch(call))
+        args = dict(only_launch(call))
+        strided_qkv = args.pop("strided_qkv", False)
+        shape = runner.validate_args(**args)
         fwd, workspace_size = runner.load_fwd(torch)
         device = torch.device("cuda", torch.cuda.current_device())
         own = runner.build_operands(torch, shape, workspace_size, device=device)
@@ -481,7 +491,7 @@ class KdaChunkPrefillFlashKda(_KdaChunkPrefill):
                 None,
             )
 
-        # 有间隔的输入和 runner 量的连续拷贝要算出同样的结果。
+        # 有间隔的输入和连续的拷贝要算出同样的结果。
         initial_state = torch.zeros(state, dtype=torch.float32, device=device)
         results = []
         for q, k, v in (
@@ -499,7 +509,13 @@ class KdaChunkPrefillFlashKda(_KdaChunkPrefill):
             views = self._views(inputs, heads)
             beta = inputs["beta"].tensor.unsqueeze(0)
             decay = [inputs[name].tensor for name in ("a_log", "dt_bias")]
-            segment("", lambda: launch(*views, beta, *decay, pool.aux["initial_state"], output))
+            state = pool.aux["initial_state"]
+
+            def prefill():
+                qkv = views[:3] if strided_qkv else [part.contiguous() for part in views[:3]]
+                launch(*qkv, views[3], beta, *decay, state, output)
+
+            segment("", prefill)
             return {
                 "output": Value(output.reshape(shape.num_tokens, -1)),
                 "state": dataclasses.replace(pool, aux={"final_state": final_state}),

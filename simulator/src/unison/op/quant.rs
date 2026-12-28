@@ -13,6 +13,7 @@ use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::math::{BlockScaleLayout, OpMath, BLOCK_FP8_QUANT, INDEX_FP8_QUANT};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
 use crate::unison::op::elementwise::record_in_place_elementwise;
+use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 
 /// 逐 token、每 group_size 个元素一个 scale 的 FP8 (e4m3) 量化。scale_format 选计价查的那种 scale 布局。
 pub fn fp8_per_token_group_quant(name: &str, input: Tensor, group_size: u32, scale_format: &str) -> Tensor {
@@ -38,18 +39,48 @@ fn record_block_quant(name: &str, input: Tensor, group_size: u32, scale_format: 
         row_count_source: input_info.row_count_source(),
     };
     let output = NewOutput { name: format!("{name}.output"), shape: input_info.shape.clone(), dtype: DType::Fp8E4m3 };
-    match math {
+    let quantized = match math {
         Some(math) => dsl::record_op_with_math(name, Box::new(op_description), math, vec![input], vec![output], vec![])[0],
         None => dsl::record_op(name, Box::new(op_description), vec![input], vec![output], vec![])[0],
-    }
+    };
+    record_scale(quantized, group_size, scale_format);
+    quantized
+}
+
+/// The 128×128 block scales a dense FP8 weight [out, in] is loaded with, in DeepGEMM's packed layout: a UE8M0 byte per output row and
+/// block of 128 inputs, four to an int32, the rows padded to a multiple of 4 (vLLM `deepgemm_post_process_weight_scale_block`).
+pub fn attach_packed_weight_scale(weight: Tensor) {
+    let blocks = u64::from(weight.last_dim().get().div_ceil(128));
+    dsl::attach_loaded_buffer(weight, "scale", blocks.next_multiple_of(4), 4);
+}
+
+/// The 128×128 block scales of the experts' FP8 weights [experts, out, in], as the fused MoE kernel reads them: fp32
+/// [experts, out / 128, in / 128].
+pub fn attach_expert_weight_scale(weight: Tensor) {
+    let shape = weight.shape();
+    let blocks = |extent: &Extent| u64::from(extent.fixed().get().div_ceil(128));
+    dsl::attach_loaded_buffer(weight, "scale", blocks(&shape[1]) * blocks(&shape[2]) * 4, 1);
+}
+
+/// The scales the call just recorded writes beside `quantized`, one per row and group. The packed format is one byte each, four to an
+/// int32, with the rows padded to a multiple of 4 (vLLM `per_token_group_quant_fp8_packed_for_deepgemm`); the others are fp32.
+pub(super) fn record_scale(quantized: Tensor, group_size: u32, scale_format: &str) {
+    let groups = u64::from(quantized.last_dim().get() / group_size);
+    let (bytes_per_row, row_multiple) = match scale_format {
+        "ue8m0_row_major" | "ue8m0_column_major" => (Some(groups * 4), 1),
+        "ue8m0_packed_int32" => (Some(groups.next_multiple_of(4)), 4),
+        _ => (None, 1),
+    };
+    dsl::attach_buffer(quantized, "scale", bytes_per_row, row_multiple);
 }
 
 /// 把 [`fp8_per_token_group_quant`] 按行写的 scale 转置成 [groups, rows]：[rows, hidden / group_size] 个 fp32 读一遍写一遍。
-/// scale 跟着量化结果走，不是单独的张量，所以记成原地改写 quantized（真实引擎里新开一块 scale，显存差每行
-/// hidden / group_size · 4 字节）。
+/// scale 跟着量化结果走，不是单独的操作数，所以调用记成原地改写 quantized；真实引擎新开的那块 scale 另记成 [`dsl::AttachedBuffer`]。
 pub fn transpose_block_scale(name: &str, quantized: Tensor, group_size: u32) {
     let scale_bytes = quantized.last_dim() / Dim::lit(group_size) * DType::Fp32.size_bytes();
+    let bytes_per_row = u64::from(scale_bytes.get());
     record_in_place_elementwise(name, quantized, scale_bytes);
+    dsl::attach_buffer(quantized, "transposed_scale", Some(bytes_per_row), 1);
 }
 
 /// NVFP4 (e2m1，每 group_size 个元素一个 fp8 scale) 量化。
@@ -153,6 +184,10 @@ impl BuiltOp for BuiltFp8PerTokenGroupQuantOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         eval_atomic_op(&self.kernel, Fp8PerTokenGroupQuantKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
     }
+    /// vLLM `quantization/utils/fp8_utils.py`: it allocates its outputs only, the scales among them ([`record_scale`]).
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        (query.backend == "vllm_cuda").then(Vec::new)
+    }
 }
 
 struct Nvfp4QuantOpDescription {
@@ -229,6 +264,10 @@ impl BuiltOp for BuiltStaticFp8QuantOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         eval_atomic_op(&self.kernel, StaticFp8QuantKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
     }
+    /// vLLM `csrc/quantization/w8a8/fp8/common.cu`, `static_scaled_fp8_quant`: one launch on its operands.
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        (query.backend == "vllm_cuda").then(Vec::new)
+    }
 }
 
 struct HadamardFp8QuantOpDescription {
@@ -266,5 +305,9 @@ impl BuiltOp for BuiltHadamardFp8QuantOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let num_rows = batch.resolve_row_count(self.row_count_source) * self.heads_per_row;
         eval_atomic_op(&self.kernel, HadamardFp8QuantKernelInput { num_rows }, active, evaluator);
+    }
+    /// vLLM `models/glm5next/nvidia/ops/kpool_compress.py`: it allocates its outputs only.
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        (query.backend == "vllm_triton").then(Vec::new)
     }
 }

@@ -1,0 +1,15 @@
+{
+  "arch_types": [
+    "minimax_m4_cp_prefill_ep_moe",
+    "minimax_m4_dp_attn_ep_moe_dspark",
+    "minimax_m4_owner_attn_ep_moe_dspark",
+    "minimax_m4_pp",
+    "minimax_m4_tp_attn_ep_moe_dspark"
+  ],
+  "calls": {
+    "prologue": "attn.qk_norm_rope_fp8_kv_write_pooled_index",
+    "indexer_prefill": "attn.indexer.prefill_fused",
+    "indexer_decode.official": "attn.indexer.decode_fused",
+    "indexer_decode.persistent": "attn.indexer.decode_stream"
+  }
+}

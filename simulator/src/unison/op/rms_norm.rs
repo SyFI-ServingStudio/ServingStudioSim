@@ -11,6 +11,7 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::math::OpMath;
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
+use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 
 /// 推理的 RMSNorm：output = input / rms(input) · weight。hidden 和 dtype 取自 input。
 /// eps 只写进录制，不影响计价；None 是还没从模型的 config 接进来。
@@ -202,6 +203,10 @@ impl BuiltOp for BuiltRmsNormOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         eval_atomic_op(&self.kernel, RmsNormKernelInput { m: batch.resolve_row_count(self.row_count_source) * self.heads_per_row }, active, evaluator);
     }
+    /// vLLM `csrc/layernorm_kernels.cu`, `rms_norm`: one launch on its operands (only an input strided along its last dimension is copied first).
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        (query.backend == "vllm_cuda").then(Vec::new)
+    }
 }
 
 struct SigmoidGatedRmsNormOpDescription {
@@ -239,5 +244,10 @@ impl BuiltOp for BuiltSigmoidGatedRmsNormOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let m = batch.resolve_row_count(self.row_count_source) * self.heads_per_row;
         eval_atomic_op(&self.kernel, SigmoidGatedRmsNormKernelInput { m }, active, evaluator);
+    }
+    /// vLLM `third_party/flash_linear_attention/ops/kda.py`: `rstd`, one fp32 per row and head.
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        let rows = u64::from(query.batch.resolve_row_count(self.row_count_source) * self.heads_per_row);
+        (query.backend == "vllm_fla_triton").then(|| vec![Workspace::during_launch("rstd", rows * 4)])
     }
 }

@@ -10,7 +10,7 @@ use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;
 use crate::unison::dsl::{self, Extent, Tensor};
-use crate::unison::model::gqa_blocks::{paged_kv_cache, GqaAttentionBlock, GqaShape, Linear, QueryKeyValue};
+use crate::unison::model::gqa_blocks::{paged_kv_cache, GqaAttentionBlock, GqaShape, Linear, QueryKeyValue, RESIDUAL_NOT_ADDED};
 use crate::unison::model::grouped_experts::Experts;
 use crate::unison::model::qwen3_moe::experts::{ExpertPlacement, EXPERT_RANKS};
 use crate::unison::op::{self, AllReduceNormNames, CommunicationGroup, PointToPointExchange};
@@ -97,7 +97,9 @@ impl<'a> Qwen3Moe<'a> {
     /// attention 子层（一个 DP 组），输出已在 TP 组内求和。
     pub fn attention(&self, layer: &Qwen3MoeLayer, hidden: Tensor) -> Tensor {
         let partial = layer.attention.forward("attn_block", hidden);
-        self.sum_attention_output("attn_block.tp_allreduce", partial)
+        let output = self.sum_attention_output("attn_block.tp_allreduce", partial);
+        dsl::omitted_launch("attn_residual_add", &[hidden, output], RESIDUAL_NOT_ADDED);
+        output
     }
 
     /// vLLM 的 attention 子层：求和、加残差、FFN 前的 norm 是一个融合 kernel，行数超过它的上限时拆开。
@@ -145,10 +147,11 @@ impl<'a> Qwen3Moe<'a> {
         })
     }
 
-    /// 本地归约，再把各 EP rank 的部分输出送回各 DP 组。
-    pub fn combine_point_to_point(&self, expert_outputs: &[Tensor]) -> Tensor {
+    /// 本地归约，再把各 EP rank 的部分输出送回各 DP 组。返回每个 DP 组自己的行。
+    pub fn combine_point_to_point(&self, expert_outputs: &[Tensor]) -> Vec<Tensor> {
         let reduced = self.each_dp_group(|_| self.hidden_row_placeholder("moe_local_reduce", expert_outputs));
-        op::moe_p2p_combine("moe_combine", &reduced, &self.deployment.exchange, self.deployment.attention_dp_groups)[0]
+        dsl::omitted_launch("moe_residual_add", &reduced, RESIDUAL_NOT_ADDED);
+        op::moe_p2p_combine("moe_combine", &reduced, &self.deployment.exchange, self.deployment.attention_dp_groups)
     }
 
     /// vLLM 没有 DP 时的 combine：各 EP rank 加权加回自己的部分和，再在 EP 组内求和；行数在融合 kernel 上限内时，
@@ -162,7 +165,7 @@ impl<'a> Qwen3Moe<'a> {
         });
         let group = CommunicationGroup { rank_count: self.deployment.experts.rank_count(), fabric: self.deployment.exchange.config.intra_fabric };
         let names = AllReduceNormNames { all_reduce: "moe_combine_allreduce", fused: Some("moe_combine_allreduce_residual_norm") };
-        op::all_reduce_then_norm(&names, partials[0], residual, next_input_norm, group, None, |summed| summed).0
+        op::all_reduce_then_norm(&names, dsl::own_rank("moe_ranks", partials), residual, next_input_norm, group, None, |summed| summed).0
     }
 
     pub fn final_norm_and_lm_head(&self, hidden: Tensor, logit_rows: RowCountSource) -> Tensor {

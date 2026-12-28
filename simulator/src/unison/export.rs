@@ -28,22 +28,33 @@ use crate::timing::kernels::engine::KernelQueryEntry;
 use crate::timing::PerfApiBridge;
 use crate::unison::batch::{DecodeRequest, IterationBatch, RowCountSource};
 use crate::unison::compile::CompiledProgram;
-use crate::unison::dsl::{async_scope_of, CallKind, Extent, RecordedCall, Recording, Scope, Tensor, TensorKind, View, DEFAULT_STREAM};
+use crate::unison::dsl::{async_scope_of, Approximation, CallKind, Extent, FirstRow, RankChoice, RecordedCall, Recording, Scope, Tensor, TensorKind, View, DEFAULT_STREAM};
+use crate::unison::listing;
+use crate::unison::report;
 use crate::unison::config_constants::ConfigConstants;
-use crate::unison::model::glm53_flash_tp::{self, dsa::{DsaKernelPath, ShortPrefillAttention}, ffn::MoeKernelPath, KernelPaths};
+use crate::unison::model::glm53_flash_tp::{self, dsa::{DsaKernelPath, PrefillQuerySharding, ShortPrefillAttention}, ffn::MoeKernelPath, KernelPaths};
+use crate::unison::model::query_shard;
 use crate::unison::op::math::OpMath;
+use crate::unison::op::workspace::WorkspaceParams;
 use crate::unison::op::SlotLaunches;
 use crate::unison::trace::{self, DurationSource, MixedDurations};
 
 /// IR 的版本：执行器只认识同一个版本。
 pub const IR_VERSION: u32 = 4;
 
-/// 程序 `program` 在 `batch` 上第 `rank` 个 rank 的执行 IR。`durations` 是每个 slot 的预测（[`trace::mixed_durations`]，或测试用的
+/// 程序 `program` 在 `batch` 上第 `rank` 个 rank 的执行 IR。`predict` 给出每个 slot 在一份批次上的预测（[`trace::mixed_durations`]，或测试用的
 /// [`MixedDurations::placeholder_only`]）。
-pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, batch: &IterationBatch, durations: &MixedDurations, rank: u32) -> Result<Value, String> {
+pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, batch: &IterationBatch, predict: impl Fn(&IterationBatch) -> MixedDurations, rank: u32)
+    -> Result<Value, String> {
     if !batch.rank_batches.is_empty() {
         return Err("执行 IR 只支持各 rank 批次相同的程序".to_string());
     }
+    // Shapes, launches and backends are this rank's own; the time is the priced one, which gives every rank the same rows.
+    let priced_inputs = compiled.slot_inputs(batch).0;
+    let priced = predict(batch);
+    let own_batch = query_shard::batch_of_rank(batch, rank);
+    let own_predictions = own_batch.as_ref().map(&predict);
+    let (batch, durations) = (own_batch.as_ref().unwrap_or(batch), own_predictions.as_ref().unwrap_or(&priced));
     let program_index = recording.program_index(program);
     let (inputs, slot_executed) = compiled.slot_inputs(batch);
     let launches = compiled.slot_launches(batch);
@@ -59,8 +70,14 @@ pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, 
                 "executed": slot_executed[index],
             });
             if slot_executed[index] {
-                let launch = launches_of(index, &slot.kind, &slot.kernel_config, launches[index].as_ref().unwrap(), durations).map_err(|error| format!("slot {}: {error}", slot.name))?;
+                let launch = launches_of(index, &slot.kind, &slot.kernel_config, launches[index].as_ref().unwrap(), durations, &priced).map_err(|error| format!("slot {}: {error}", slot.name))?;
                 exported.as_object_mut().unwrap().extend(launch.as_object().unwrap().clone());
+                let priced_input = serde_json::to_value(&priced_inputs[index]).map_err(|error| error.to_string())?;
+                if priced_input != exported["input"] {
+                    exported["prediction"]["approximation"] = json!({ "effect": "price_only", "priced_input": priced_input,
+                        "reason": "every rank is priced with the same share of the sharded rows; this rank launches its own" });
+                    exported["prediction"]["exact_row"] = json!(false);
+                }
             }
             Ok(exported)
         })
@@ -81,13 +98,19 @@ pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, 
         .filter(|&&(index, call)| forwards(index) && predicates_met(call))
         .map(|(_, call)| (call.writes[0], rank_view.on_this_rank(call.reads[0])))
         .collect();
-    let views = ViewResolver { recording, program_calls: &program_calls, executed: &executed, rank_view: &rank_view, forwarded };
+    let written = program_calls.iter().filter(|(_, call)| predicates_met(call)).flat_map(|(_, call)| call.writes.iter())
+        .map(|&tensor| recording.storage_of(tensor)).collect();
+    let views = ViewResolver { recording, program_calls: &program_calls, batch, written, rank_view: &rank_view, forwarded };
 
     let mut used: BTreeSet<Tensor> = BTreeSet::new();
     let mut calls = Vec::new();
     for &(index, call) in &program_calls {
         call.reads.iter().chain(&call.writes).for_each(|&tensor| collect_with_bases(recording, &rank_view, tensor, &mut used));
         let mut exported = export_call(index, call, &rank_view, executed[&index], call_slots.get(&index).cloned().unwrap_or_default())?;
+        let row_mismatches = if executed[&index] { views.row_mismatches(call) } else { Vec::new() };
+        if !row_mismatches.is_empty() {
+            exported["row_mismatches"] = json!(row_mismatches);
+        }
         if forwards(index) {
             exported["kind"] = json!("identity");
         }
@@ -99,7 +122,7 @@ pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, 
             json!({ "name": name, "tensors": tensors.iter().map(|&tensor| rank_view.on_this_rank(tensor).0).collect::<Vec<_>>() })
         })
         .collect();
-    let tensors = used.iter().map(|&tensor| export_tensor(recording, tensor, batch, &views)).collect::<Result<Vec<_>, String>>()?;
+    let tensors = used.iter().map(|&tensor| export_tensor(recording, tensor, &views)).collect::<Result<Vec<_>, String>>()?;
 
     Ok(json!({
         "version": IR_VERSION,
@@ -122,25 +145,27 @@ pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, 
     }))
 }
 
-/// 一个执行的 slot：backend、逐次发射的参数和预测。
-fn launches_of(index: usize, kind: &str, config: &Value, launches: &SlotLaunches, durations: &MixedDurations) -> Result<Value, String> {
+/// 一个执行的 slot：逐次发射的 backend 和参数，和预测。`backend` 是各次共同的那个，各次不同时是 null。时间取自 `priced`。
+fn launches_of(index: usize, kind: &str, config: &Value, launches: &SlotLaunches, durations: &MixedDurations, priced: &MixedDurations) -> Result<Value, String> {
     let entry = inventory::iter::<KernelQueryEntry>.into_iter().find(|entry| entry.kind == kind).ok_or_else(|| format!("kernel 注册表里没有 kind {kind}"))?;
-    let backend = match &durations.measured_backends[index] {
-        Some(backend) => backend.clone(),
-        None => config["backends"][0].as_str().ok_or("config 没有候选 backend")?.to_string(),
+    let first_candidate = config["backends"][0].as_str().ok_or("config 没有候选 backend")?;
+    let backends: Vec<&str> = match durations.measured_backends[index].as_slice() {
+        [] => (0..launches.inputs.len()).map(|launch| launches.restricted_to(launch).map_or(first_candidate, |backends| backends[0])).collect(),
+        measured => measured.iter().map(String::as_str).collect(),
     };
-    let exported = launches.inputs.iter().map(|input| {
+    let exported = launches.inputs.iter().zip(&backends).map(|(input, backend)| {
         let input = serde_json::to_value(input).map_err(|error| error.to_string())?;
-        launch_of(entry, config, &backend, &input)
+        launch_of(entry, config, backend, &input)
     }).collect::<Result<Vec<Value>, String>>()?;
     let all_launches = |field: &str, expected: bool| exported.iter().all(|launch| launch[field] == expected);
-    let measured = durations.sources[index] == DurationSource::Measured;
+    let measured = priced.sources[index] == DurationSource::Measured;
+    let common_backend = backends.first().filter(|first| backends.iter().all(|backend| backend == *first));
     Ok(json!({
-        "backend": backend,
+        "backend": common_backend,
         "profile_kind": (entry.profile_kind)(),
         "repeat": launches.repeat,
         "prediction": {
-            "time_ms": measured.then(|| f64::from(durations.slots[index].m.time_ms) * f64::from(launches.repeat)),
+            "time_ms": measured.then(|| f64::from(priced.slots[index].m.time_ms) * f64::from(launches.repeat)),
             "exact_row": all_launches("exact_row", true),
             "extrapolated": !all_launches("extrapolated", false),
         },
@@ -160,7 +185,7 @@ fn launch_of(entry: &KernelQueryEntry, config: &Value, backend: &str, input: &Va
         return Err("网格点上的参数和预测读的那一行不同".to_string());
     }
     Ok(json!({
-        "args": args, "exact_row": exact_row, "extrapolated": extrapolated,
+        "backend": backend, "args": args, "exact_row": exact_row, "extrapolated": extrapolated,
         "rows_read": row_indices.iter().map(|&row| rows["rows"][row]["coords"].clone()).collect::<Vec<_>>(),
     }))
 }
@@ -196,8 +221,26 @@ fn export_call(index: usize, call: &RecordedCall, rank_view: &RankView, executed
         "slots": slots,
         "math": call.math,
         // 公式之外容易写错的地方。
-        "note": call.math.as_ref().and_then(OpMath::note),
+        "note": call.math.as_ref().and_then(OpMath::note).or(call.note),
+        // Set where the program leaves a rank region: "own" (every rank goes on with its own tensor, not rank 0's) or "representative".
+        "rank_choice": call.rank_choice.map(|choice| match choice {
+            RankChoice::Own => "own",
+            RankChoice::Representative => "representative",
+        }),
+        // Where the call is not what the engine runs: "price_only" (the step is real, its price is borrowed from the call's slots) or
+        // "undefined" (do not write engine code from it).
+        "approximations": approximations_json(call),
     }))
+}
+
+pub(crate) fn approximations_json(call: &RecordedCall) -> Vec<Value> {
+    call.approximations.iter().map(|(name, approximation)| {
+        let (kind, reason) = match approximation {
+            Approximation::PriceOnly(reason) => ("price_only", reason),
+            Approximation::Undefined(reason) => ("undefined", reason),
+        };
+        json!({ "call": name, "kind": kind, "reason": reason })
+    }).collect()
 }
 
 fn collect_with_bases(recording: &Recording, rank_view: &RankView, tensor: Tensor, used: &mut BTreeSet<Tensor>) {
@@ -207,8 +250,8 @@ fn collect_with_bases(recording: &Recording, rank_view: &RankView, tensor: Tenso
     }
     match recording.tensor_info(tensor).view {
         None => {}
-        Some(View::Part { base }) | Some(View::Alias { base }) | Some(View::WithRows { base }) => collect_with_bases(recording, rank_view, base, used),
-        Some(View::Select { when_true, when_false }) => {
+        Some(View::Part { base }) | Some(View::Alias { base }) | Some(View::WithRows { base, .. }) => collect_with_bases(recording, rank_view, base, used),
+        Some(View::Select { when_true, when_false, .. }) => {
             collect_with_bases(recording, rank_view, when_true, used);
             collect_with_bases(recording, rank_view, when_false, used);
         }
@@ -262,63 +305,93 @@ impl RankView {
     }
 }
 
-/// 条件汇合这一迭代取哪一支：`View::Select` 不带谓词，看哪一支的写入调用执行了。
+/// What this iteration makes of the views and the row counts: which side a select takes, and every tensor's size.
 struct ViewResolver<'a> {
     recording: &'a Recording,
     program_calls: &'a [(usize, &'a RecordedCall)],
-    executed: &'a BTreeMap<usize, bool>,
+    batch: &'a IterationBatch,
+    /// The storages written by calls whose predicates hold.
+    written: BTreeSet<Tensor>,
     rank_view: &'a RankView,
     /// 没有 kernel 的 op 的输出 → 它的输入。
     forwarded: BTreeMap<Tensor, Tensor>,
 }
 
 impl ViewResolver<'_> {
-    /// 这个张量这一迭代有没有内容：端口和常驻的张量总有；激活要有一个执行了的调用写它。
-    fn is_produced(&self, tensor: Tensor) -> bool {
+    /// 这个张量这一迭代有没有内容：端口和常驻的张量总有；激活要有一个谓词成立的调用写它。
+    fn is_produced(&self, tensor: Tensor) -> Result<bool, String> {
         let tensor = self.rank_view.on_this_rank(tensor);
         if let Some(&source) = self.forwarded.get(&tensor) {
             return self.is_produced(source);
         }
         let info = self.recording.tensor_info(tensor);
         match info.view {
-            Some(View::Part { base }) | Some(View::Alias { base }) | Some(View::WithRows { base }) => self.is_produced(base),
-            Some(View::Select { when_true, when_false }) => self.is_produced(when_true) || self.is_produced(when_false),
-            None => info.kind != TensorKind::Activation || self.program_calls.iter().any(|(index, call)| self.executed[index] && call.writes.iter().any(|&written| self.storage_of(written) == tensor)),
+            Some(View::Part { base }) | Some(View::Alias { base }) | Some(View::WithRows { base, .. }) => self.is_produced(base),
+            Some(View::Select { .. }) => self.is_produced(self.selected(tensor)?),
+            None => Ok(info.kind != TensorKind::Activation || self.written.contains(&tensor)),
         }
     }
 
-    /// 按行或按段看的视图底下的那块存储。
-    fn storage_of(&self, tensor: Tensor) -> Tensor {
-        match self.recording.tensor_info(tensor).view {
-            Some(View::Part { base }) | Some(View::Alias { base }) | Some(View::WithRows { base }) => self.storage_of(base),
-            _ => self.rank_view.on_this_rank(tensor),
+    /// The side a select takes: its predicate on the batch in use where the select was written.
+    fn selected(&self, select: Tensor) -> Result<Tensor, String> {
+        let info = self.recording.tensor_info(select);
+        let Some(View::Select { predicate, batch_path, when_true, when_false }) = &info.view else { unreachable!("{} is not a select", info.name) };
+        let batch = self.batch.find_at_path(batch_path).ok_or_else(|| format!("{}：批次里没有 {batch_path:?}", info.name))?;
+        let chosen = if predicate.is_met(batch) { *when_true } else { *when_false };
+        if !self.is_produced(chosen)? {
+            return Err(format!("{}：条件汇合取 {}，但这一迭代没有调用写它（{predicate:?}）", info.name, self.recording.tensor_info(chosen).name));
         }
+        Ok(chosen)
     }
 
-    fn selected(&self, name: &str, when_true: Tensor, when_false: Tensor) -> Result<Tensor, String> {
-        match (self.is_produced(when_true), self.is_produced(when_false)) {
-            (true, false) => Ok(when_true),
-            (false, true) => Ok(when_false),
-            (both, _) => Err(format!("{name}：条件汇合的两支{}", if both { "都执行了" } else { "都没执行" })),
+    /// The shape in this iteration; None is a row count the deployment did not give. A select has the shape of the side it
+    /// takes. A request state outlives the iteration, so its rows are the requests of the first call that touches it.
+    fn shape(&self, tensor: Tensor) -> Result<Vec<Option<u32>>, String> {
+        let info = self.recording.tensor_info(tensor);
+        if let Some(View::Select { .. }) = info.view {
+            return self.shape(self.rank_view.on_this_rank(self.selected(tensor)?));
         }
+        if info.kind == TensorKind::RequestState {
+            let state = self.recording.storage_of(tensor);
+            let touches = |call: &RecordedCall| call.reads.iter().chain(&call.writes).any(|&operand| self.recording.storage_of(operand) == state);
+            if let Some((_, call)) = self.program_calls.iter().find(|(_, call)| touches(call)) {
+                let batch = self.batch.find_at_path(&call.batch_path);
+                return Ok(info.shape.iter().map(|extent| match extent {
+                    Extent::Fixed(dim) => Some(dim.get()),
+                    rows => batch?.find_row_count(rows.row_count_source()),
+                }).collect());
+            }
+        }
+        Ok(info.shape.iter().map(|extent| extent.resolve(self.batch)).collect())
+    }
+
+    fn row_mismatches(&self, call: &RecordedCall) -> Vec<Value> {
+        report::row_mismatches(self.recording, call, self.batch).into_iter().map(|mismatch| json!({
+            "tensor": self.rank_view.on_this_rank(mismatch.operand).0, "rows": self.recording.tensor_info(mismatch.operand).shape[0].label(),
+            "tensor_rows": mismatch.tensor_rows, "op_batch_rows": mismatch.op_rows,
+        })).collect()
     }
 }
 
-fn export_tensor(recording: &Recording, tensor: Tensor, batch: &IterationBatch, views: &ViewResolver) -> Result<Value, String> {
+fn export_tensor(recording: &Recording, tensor: Tensor, views: &ViewResolver) -> Result<Value, String> {
     let info = recording.tensor_info(tensor);
-    let shape: Vec<u32> = info.shape.iter().map(|extent| match extent {
-        Extent::BatchRows(source) => batch.resolve_row_count(*source),
-        Extent::Fixed(dim) => dim.get(),
-    }).collect();
+    // An unknown size is null.
+    let shape = views.shape(tensor)?;
     let on_this_rank = |tensor: Tensor| views.rank_view.on_this_rank(tensor).0;
     let view = match &info.view {
         None => views.forwarded.get(&tensor).map_or(Value::Null, |source| json!({ "kind": "alias", "base": source.0 })),
         Some(View::Alias { base }) => json!({ "kind": "alias", "base": on_this_rank(*base) }),
-        // 从 base 的第 first_row 行开始的 shape[0] 行：prefill 的行排在 decode 的后面。
-        Some(View::WithRows { base }) => {
-            let base_rows = &recording.tensor_info(*base).shape[0];
-            let prefill_of_all = info.shape[0] == Extent::BatchRows(RowCountSource::PrefillTokens) && *base_rows == Extent::BatchRows(RowCountSource::Tokens);
-            let first_row = if prefill_of_all { batch.token_count - batch.prefill_token_count() } else { 0 };
+        // shape[0] rows of the base from row first_row on; null is a start the model does not state. Padding goes after the
+        // real rows, so a view between the two starts at 0.
+        Some(View::WithRows { base, first_row }) => {
+            let first_row = match first_row {
+                FirstRow::Zero => Some(0),
+                FirstRow::After(skipped) => skipped.resolve(views.batch),
+                FirstRow::Unstated => {
+                    let rows = [&info.shape[0], &recording.tensor_info(*base).shape[0]];
+                    rows.iter().all(|rows| matches!(rows.row_count_source(), RowCountSource::Tokens | RowCountSource::PaddedTokens)).then_some(0)
+                }
+            };
             json!({ "kind": "with_rows", "base": on_this_rank(*base), "first_row": first_row })
         }
         Some(View::Part { base }) => {
@@ -328,8 +401,8 @@ fn export_tensor(recording: &Recording, tensor: Tensor, batch: &IterationBatch, 
             let offset: u32 = base_info.parts[..position].iter().map(|(_, width)| width.get()).sum();
             json!({ "kind": "part", "base": on_this_rank(*base), "part": part, "offset": offset })
         }
-        Some(View::Select { when_true, when_false }) => {
-            json!({ "kind": "select", "base": on_this_rank(views.selected(&info.name, *when_true, *when_false)?), "when_true": on_this_rank(*when_true), "when_false": on_this_rank(*when_false) })
+        Some(View::Select { when_true, when_false, .. }) => {
+            json!({ "kind": "select", "base": on_this_rank(views.selected(tensor)?), "when_true": on_this_rank(*when_true), "when_false": on_this_rank(*when_false) })
         }
     };
     let kind = match info.kind {
@@ -370,6 +443,9 @@ pub struct ExportCase {
     /// vLLM 在 absorb 之后和 attention 输出处各多一次拷贝：3f667d7eb 有，5629b2614 没有。
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub mla_layout_copies: bool,
+    /// FlashKDA 之前把 q/k/v 各拷贝成连续的：b443c1cc4e 到 602811546b 之前有；3f667d7eb 的 GLM 不走 FlashKDA，5629b2614 不拷贝。
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub kda_qkv_copies: bool,
     /// router gate 每层只算一次：fork 提交 1768273c13 起如此，3f667d7eb 算两次。
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub router_gate_once: bool,
@@ -380,6 +456,13 @@ pub struct ExportCase {
     /// 导出的 IR 里那几个 slot 没有预测（列在摘要的 no_prediction）。
     #[arg(long, value_enum, default_value = "sparse-selected")]
     pub short_prefill_attention: ShortPrefillAttention,
+    /// 稀疏 MLA 的 prefill query 怎么分给 TP 组。vLLM 的 TP 默认是 by-tokens（`attention_config.sparse_mla_shard_q`）；要 tp_size > 1 和
+    /// `--mla-layout-copies false`。
+    #[arg(long, value_enum, default_value = "by-heads")]
+    pub prefill_query_sharding: PrefillQuerySharding,
+    /// by-tokens 时一次迭代至少要有这么多 prefill 行才按 token 分：vLLM 的 `attention_config.sparse_mla_shard_q_min_tokens`。
+    #[arg(long, default_value_t = query_shard::DEFAULT_MIN_PREFILL_TOKENS, value_parser = clap::value_parser!(u32).range(1..))]
+    pub shard_q_min_tokens: u32,
     /// 换掉几个调用的默认 backend：`调用名=backend`，逗号分隔；空字符串不换。
     #[arg(long, value_delimiter = ',')]
     pub call_backends: Vec<String>,
@@ -410,6 +493,14 @@ pub struct ExportCase {
     #[arg(long)]
     #[serde(skip)]
     pub output: PathBuf,
+    /// 同一个程序的清单（`unison-kernels` 的一个 run，张量编号和 IR 相同）写到哪：`launcher/memory_layout.py` 用它排静态地址。
+    #[arg(long)]
+    #[serde(skip)]
+    pub listing: Option<PathBuf>,
+    /// 清单里 fused MoE 的 workspace 按 FlashInfer 选的这个 tile 算；不给就是未知。
+    #[arg(long, requires = "listing")]
+    #[serde(skip)]
+    pub moe_tile_tokens: Option<u32>,
 }
 
 /// public preset 的 CUDA graph 捕获尺寸。
@@ -418,38 +509,104 @@ fn capture_sizes() -> Vec<u32> {
 }
 
 impl ExportCase {
+    fn kernel_path(&self) -> Glm53FlashKernelPath {
+        Glm53FlashKernelPath { mla_layout_copies: self.mla_layout_copies, kda_qkv_copies: self.kda_qkv_copies, ..Default::default() }
+    }
+
     fn kernel_paths(&self) -> KernelPaths {
         KernelPaths {
             moe: MoeKernelPath { router_gate_once: self.router_gate_once, input_copy: self.moe_input_copy },
-            dsa: DsaKernelPath { short_prefill_attention: self.short_prefill_attention, ..Default::default() },
+            dsa: DsaKernelPath { short_prefill_attention: self.short_prefill_attention, prefill_query_sharding: self.prefill_query_sharding,
+                shard_q_min_tokens: self.shard_q_min_tokens, ..Default::default() },
         }
     }
+
+    /// 按 token 分 prefill query 的程序另要这个 rank 分到的那份批次。
+    fn with_query_shard(&self, batch: IterationBatch, model: &Glm53FlashModelCfg) -> IterationBatch {
+        match self.kernel_paths().dsa.query_shard_rule(model, u32::from(self.tp_size)) {
+            Some(rule) => rule.attach_share_and_rows(batch),
+            None => batch,
+        }
+    }
+
+    /// IR 顶层的 `query_sharding`：这一迭代按 token 怎么分，和引擎里不在哪一次调用里的约定（开关、交换缓冲）。by-heads 是 null。
+    ///
+    /// 出处（vLLM 5629b2614）：`v1/attention/ops/shardq.py`；`model_executor/layers/attention/` 的 `mla_attention.py:612-631`、`sparse_mla_attention.py:297-300, 483-486`；
+    /// `v1/attention/backends/mla/indexer.py:1000-1012, 1552-1590`。
+    fn query_sharding(&self, batch: &IterationBatch, model: &Glm53FlashModelCfg) -> Value {
+        let tp_size = u32::from(self.tp_size);
+        let Some(rule) = self.kernel_paths().dsa.query_shard_rule(model, tp_size) else { return Value::Null };
+        let applies = query_shard::shard_q().is_met(batch);
+        let (heads, latent) = (model.num_attention_heads, model.kv_lora_rank);
+        json!({
+            "applies": applies,
+            // 四条都成立才按 token 分；只算这一步行数多于 max_decode_rows 的请求。
+            "rule": {
+                "max_decode_rows": rule.max_decode_rows, "min_prefill_tokens": rule.min_prefill_tokens, "longest_context_above": rule.index_topk, "min_rows_per_rank": 1,
+            },
+            "blocks_per_request": rule.blocks_per_request(),
+            // 每个 rank 真正分到的行；first_row 从第一个 prefill 行数起。各 rank 首尾相接就是引擎的 token_ids，每个 rank 的行数累加就是 rank_offsets。
+            // 张量的 shape 和发射参数用这个 rank 的行数；计价每个 rank 都按 ⌈len / tp⌉ 行。
+            "rows_by_rank": applies.then(|| rule.rows_by_rank(&batch.prefill_chunk_pairs)),
+            // 引擎每步只看这两个对象的 use_shardq 建元数据。插件换掉 attention 层时这两个对象都要自己标，漏一个就缺一半。
+            "engine_flags": [
+                { "object": "static_forward_context[<attention 层名>]", "attribute": "use_shardq", "builds": "latent cache 的 metadata.shardq：交换和稀疏 attention 用的行号、请求号" },
+                { "object": "static_forward_context[<indexer 的 k_cache 名>]", "attribute": "use_shardq", "builds": "池 cache 的 metadata：indexer 要算的行号、位置、重排后的 query 起止" },
+            ],
+            // 每个 ubatch 一份，各层共用；维度里的字符串按引擎的 scheduler_config 和 parallel_config 算。
+            "exchange_buffers": {
+                "buffers": [
+                    { "name": "q", "written_by": "heads_to_tokens", "dtype": "fp8_e4m3",
+                      "shape": ["max(num_ubatches, 1)", format!("ceil(max_num_batched_tokens / {tp_size}) + 2 * max_num_seqs"), heads, latent] },
+                    { "name": "out", "written_by": "tokens_to_heads", "dtype": "bf16", "shape": ["max(num_ubatches, 1)", "max_num_batched_tokens", heads / tp_size, latent] },
+                ],
+                "allocate": "建 attention 层时调一次 allocate_shardq_buffers，在 KV cache 定大小之前；它是集体操作（对称内存），TP 组的各 rank 要一起调。已经分配过就直接返回",
+                "lifetime": "shard_q 和 unshard_out 返回缓冲的视图，下一次同方向的交换（通常是下一个 DSA 层）覆盖它",
+                "memory": "每个 rank 各占这么多，从能给 KV cache 的显存里出。引擎按启动前后的空闲显存定 KV 大小，已含这块；用 kv_cache_memory_bytes 直接指定时不含，要自己留。Sim 的 KV 容量取配置的 attn_gpu_memory_gb，不会自动减去它",
+            },
+        })
+    }
 }
+
 
 /// 录制、编译、查预测、写 IR；返回摘要。
 pub fn generate(case: &ExportCase) -> Result<Value, String> {
     let sizes = capture_sizes();
+    if case.prefill_query_sharding == PrefillQuerySharding::ByTokens && (case.tp_size == 1 || case.mla_layout_copies) {
+        return Err("--prefill-query-sharding by-tokens 要 --tp-size 大于 1 和 --mla-layout-copies false".to_string());
+    }
     let batch = iteration_batch(case, &sizes)?;
     let ExportModel::Glm53FlashTp = case.model;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/glm53_flash.json");
     let model = Glm53FlashModelCfg::from_json(&path).map_err(|error| format!("读 {} 失败：{error:?}", path.display()))?;
+    let batch = case.with_query_shard(batch, &model);
     let constants = ConfigConstants::from_json(&path).map_err(|error| format!("{error:#}"))?;
     let parallel = Glm53FlashVllmParallel {
         tp_size: case.tp_size, enable_expert_parallel: case.tp_size > 1, max_model_len: 65536, gpu_name: case.gpu_name.clone(),
-        cudagraph_capture_sizes: sizes.clone(), kernel_path: Glm53FlashKernelPath { mla_layout_copies: case.mla_layout_copies, ..Default::default() },
+        cudagraph_capture_sizes: sizes.clone(), kernel_path: case.kernel_path(),
     };
     let demand = ExpertDemand::corpus(&case.token_corpus_file, 1, 0..model.num_moe_layers() as usize).map_err(|error| format!("读路由 corpus 失败：{error:#}"))?;
     let layers = case.layer..case.layer + case.layer_count;
     let call_backends = case.call_backends.iter().filter(|entry| !entry.is_empty())
         .map(|entry| entry.split_once('=').map(|(call, backend)| (call, &*backend.to_string().leak())).ok_or_else(|| format!("--call-backends 要写成 调用名=backend，收到 {entry}")))
         .collect::<Result<Vec<(&str, &'static str)>, String>>()?;
-    let (recording, compiled) = glm53_flash_tp::build_layer_range(&model, &parallel, &demand, &constants, case.kernel_paths(), layers, &call_backends, &PerfApiBridge::structure_only())
-        .map_err(|error| format!("建程序失败：{error}"))?;
+    let build = || glm53_flash_tp::build_layer_range(&model, &parallel, &demand, &constants, case.kernel_paths(), layers.clone(), &call_backends, &PerfApiBridge::structure_only())
+        .map_err(|error| format!("建程序失败：{error}"));
+    let (recording, compiled) = build()?;
     let bridge = PerfApiBridge::new().map_err(|error| format!("Python perf_api bridge 起不来（检查 PYO3_PYTHON / LD_LIBRARY_PATH / PYTHONPATH）：{error}"))?;
-    let durations = trace::mixed_durations(&compiled, &batch, &bridge, |_| 0.0);
-    let mut ir = export(&recording, glm53_flash_tp::LAYER_RANGE_PROGRAM, &compiled, &batch, &durations, case.rank)?;
+    let predict = |batch: &IterationBatch| trace::mixed_durations(&compiled, batch, &bridge, |_| 0.0);
+    let mut ir = export(&recording, glm53_flash_tp::LAYER_RANGE_PROGRAM, &compiled, &batch, predict, case.rank)?;
+    let durations = predict(&batch);
+    ir["query_sharding"] = case.query_sharding(&batch, &model);
     ir["case"] = serde_json::to_value(case).map_err(|error| error.to_string())?;
     std::fs::write(&case.output, serde_json::to_string_pretty(&ir).map_err(|error| error.to_string())?).map_err(|error| format!("写 {} 失败：{error}", case.output.display()))?;
+    if let Some(path) = &case.listing {
+        let params = WorkspaceParams { moe_tile_tokens: case.moe_tile_tokens };
+        let (evaluated, runs) = listing::collect(Some(vec![case.rank]), params, || build().map(|(_, compiled)| compiled.eval(&batch, &mut Vec::new(), &mut Vec::new())));
+        evaluated?;
+        let [run] = &runs[..] else { return Err(format!("清单应当只有一个程序，得到 {}", runs.len())) };
+        std::fs::write(path, serde_json::to_string(run).map_err(|error| error.to_string())?).map_err(|error| format!("写 {} 失败：{error}", path.display()))?;
+    }
     Ok(json!({
         "ir_path": case.output.display().to_string(),
         "calls": ir["calls"].as_array().unwrap().iter().filter(|call| call["executed"] == true).count(),
@@ -477,6 +634,117 @@ fn iteration_batch(case: &ExportCase, capture_sizes: &[u32]) -> Result<Iteration
     Ok(batch)
 }
 
+/// Exports of small hand-written programs.
+#[cfg(test)]
+mod program_tests {
+    use super::*;
+    use crate::timing::bridge::DType;
+    use crate::timing::kernels::SingleGemmSpec;
+    use crate::timing::{BackendDefaults, Dim, PerfApiBridge};
+    use crate::unison::compile::LayerFolding;
+    use crate::unison::dsl;
+    use crate::unison::op::{self, GemmOutput};
+    use crate::unison::report;
+
+    /// Records `body(input [Tokens, 64], weight [64, 64])`; its results are the outputs.
+    fn program(body: impl FnOnce(Tensor, Tensor) -> Vec<Tensor>) -> Recording {
+        dsl::record("NVIDIA H200", || {
+            let weight = dsl::parameter("weight", vec![Dim::lit(64), Dim::lit(64)], DType::Bf16);
+            dsl::begin_program("forward".into());
+            let input = dsl::input_port("input", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::lit(64))], DType::Bf16, false);
+            dsl::provide_row_counts(&[KEPT_ROWS]);
+            dsl::output_port("outputs", body(input, weight));
+            dsl::end_program();
+        })
+    }
+
+    fn proj(name: &str, input: Tensor, weight: Tensor) -> Tensor {
+        op::gemm(name, input, weight.transposed(), GemmOutput::New)
+    }
+
+    fn tokens(count: u32) -> IterationBatch {
+        IterationBatch { token_count: count, padded_token_count: count, request_count: 1, ..Default::default() }
+    }
+
+    fn exported(recording: &Recording, batch: &IterationBatch) -> Result<Value, String> {
+        let defaults = BackendDefaults::new().kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["transformer_engine"]);
+        let compiled = CompiledProgram::build(recording, "forward", "test", LayerFolding::AllIdentical, &defaults, &PerfApiBridge::structure_only()).unwrap();
+        export(recording, "forward", &compiled, batch, |batch| MixedDurations::placeholder_only(&compiled, batch, |_| 1.0), 0)
+    }
+
+    fn shape(ir: &Value, name: &str) -> Value {
+        ir["tensors"].as_array().unwrap().iter().find(|tensor| tensor["name"] == name).unwrap_or_else(|| panic!("no tensor {name}"))["shape"].clone()
+    }
+
+    const KEPT_ROWS: RowCountSource = RowCountSource::Named("kept_rows");
+
+    fn call<'a>(ir: &'a Value, name: &str) -> &'a Value {
+        ir["calls"].as_array().unwrap().iter().find(|call| call["name"] == name).unwrap()
+    }
+
+    /// A row dimension is counted on the batch it was written on, and an op's output takes it from the input.
+    #[test]
+    fn rows_are_counted_on_the_batch_they_were_written_on() {
+        let recording = program(|input, weight| {
+            let own = dsl::on_batch("late", || {
+                let port = dsl::input_port("late_input", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::lit(64))], DType::Bf16, false);
+                proj("own", port, weight)
+            });
+            let kept = dsl::view_rows_after(input, KEPT_ROWS, KEPT_ROWS, "kept");
+            let kept = dsl::on_batch("late", || proj("kept_proj", kept, weight));
+            let whole = dsl::on_batch("late", || proj("unselected", input, weight));
+            vec![proj("whole", input, weight), own, kept, whole]
+        });
+        let batch = tokens(1000).with_row_count("kept_rows", 100).with_named_batch("late", tokens(128).with_row_count("kept_rows", 100));
+        let ir = exported(&recording, &batch).unwrap();
+        let rows = ["whole.output", "own.output", "kept_proj.output", "unselected.output"].map(|name| shape(&ir, name)[0].clone());
+        assert_eq!(rows, [json!(1000), json!(128), json!(100), json!(1000)]);
+        let kept = ir["tensors"].as_array().unwrap().iter().find(|tensor| tensor["name"] == "kept").unwrap();
+        assert_eq!(kept["view"]["first_row"], 100);
+        // An op that runs on 128 rows but is given 1000 is reported, not resolved.
+        let mismatches = call(&ir, "unselected")["row_mismatches"].as_array().unwrap();
+        assert!(mismatches.iter().all(|mismatch| (&mismatch["tensor_rows"], &mismatch["op_batch_rows"]) == (&json!(1000), &json!(128))) && mismatches.len() == 2);
+        assert!(["whole", "own", "kept_proj"].iter().all(|name| call(&ir, name)["row_mismatches"].is_null()));
+
+        let memory = report::program_memory(&recording, 0, &batch);
+        let bytes = |name: &str| memory.live_at_peak.iter().find(|(live, ..)| live == name).unwrap().1;
+        assert_eq!((bytes("own.output"), bytes("kept_proj.output")), (128 * 64 * 2, 100 * 64 * 2));
+    }
+
+    /// A row count the deployment does not give is unknown in the export and named by the memory report.
+    #[test]
+    fn a_missing_row_count_is_unknown() {
+        let recording = program(|input, weight| {
+            dsl::view_with_rows(input, KEPT_ROWS, "kept");
+            let made = dsl::uninitialized_activation("made", vec![Extent::BatchRows(KEPT_ROWS), Extent::Fixed(Dim::lit(64))], DType::Bf16, false);
+            let output = proj("proj", input, weight);
+            dsl::record_call(CallKind::Identity, "fill", vec![output], vec![made], None);
+            vec![output, made]
+        });
+        let ir = exported(&recording, &tokens(10)).unwrap();
+        assert_eq!(shape(&ir, "made"), json!([null, 64]));
+        let memory = report::program_memory(&recording, 0, &tokens(10));
+        assert!(memory.accuracy.to_string().contains("made"), "{}", memory.accuracy);
+        assert!(memory.live_at_peak.iter().all(|(name, ..)| name != "made"));
+    }
+
+    /// One branch may be a value that exists either way: "project if needed, else keep the input".
+    #[test]
+    fn a_select_may_keep_its_input() {
+        let predicate = crate::unison::batch::BatchPredicate::flag("projects");
+        let recording = program(|input, weight| {
+            let projected = dsl::when(&predicate, || proj("proj", input, weight));
+            vec![proj("next", dsl::select(&predicate, projected, input, "joined"), weight)]
+        });
+        for (flag, expected) in [(true, "proj.output"), (false, "input")] {
+            let ir = exported(&recording, &tokens(100).with_flag("projects", flag)).unwrap();
+            let tensors = ir["tensors"].as_array().unwrap();
+            let joined = tensors.iter().find(|tensor| tensor["name"] == "joined").unwrap();
+            assert_eq!(tensors.iter().find(|tensor| tensor["id"] == joined["view"]["base"]).unwrap()["name"], expected);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,8 +761,10 @@ mod tests {
 
     fn case(tp_size: u16, rank: u32, layer: u32, layer_count: u32, requests: u32, prefill_tokens: u32) -> ExportCase {
         ExportCase {
-            model: ExportModel::Glm53FlashTp, tp_size, rank, mla_layout_copies: true, router_gate_once: false, moe_input_copy: true, short_prefill_attention: ShortPrefillAttention::SparseSelected, call_backends: Vec::new(), layer, layer_count,
+            model: ExportModel::Glm53FlashTp, tp_size, rank, mla_layout_copies: true, kda_qkv_copies: false, router_gate_once: false, moe_input_copy: true, short_prefill_attention: ShortPrefillAttention::SparseSelected,
+            prefill_query_sharding: PrefillQuerySharding::ByHeads, shard_q_min_tokens: 1024, call_backends: Vec::new(), layer, layer_count,
             requests, context_length: 4096, prefill_tokens, prefill_prefix: 0, token_corpus_file: String::new(), gpu_name: "NVIDIA B200".into(), output: PathBuf::new(),
+            listing: None, moe_tile_tokens: None,
         }
     }
 
@@ -508,14 +778,16 @@ mod tests {
         let constants = ConfigConstants::from_json(&path).unwrap();
         let parallel = Glm53FlashVllmParallel {
             tp_size: case.tp_size, enable_expert_parallel: case.tp_size > 1, max_model_len: 65536, gpu_name: "NVIDIA B200".into(), cudagraph_capture_sizes: capture_sizes(),
-            kernel_path: Default::default(),
+            kernel_path: case.kernel_path(),
         };
         let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(288), 42);
         let (recording, compiled) = glm53_flash_tp::build_layer_range(&model, &parallel, &demand, &constants, case.kernel_paths(), case.layer..case.layer + case.layer_count, call_backends,
             &PerfApiBridge::structure_only()).unwrap();
-        let batch = iteration_batch(&case, &capture_sizes()).unwrap();
-        let durations = MixedDurations::placeholder_only(&compiled, &batch, |_| 1.0);
-        export(&recording, glm53_flash_tp::LAYER_RANGE_PROGRAM, &compiled, &batch, &durations, case.rank).unwrap()
+        let batch = case.with_query_shard(iteration_batch(&case, &capture_sizes()).unwrap(), &model);
+        let predict = |batch: &IterationBatch| MixedDurations::placeholder_only(&compiled, batch, |_| 1.0);
+        let mut ir = export(&recording, glm53_flash_tp::LAYER_RANGE_PROGRAM, &compiled, &batch, predict, case.rank).unwrap();
+        ir["query_sharding"] = case.query_sharding(&batch, &model);
+        ir
     }
 
     fn executed_calls(ir: &Value) -> Vec<&str> {
@@ -548,11 +820,11 @@ mod tests {
         assert_eq!(executed_calls(&ir), [
             "attn_mhc_post_pre", "kda.in_proj", "kda.f_b_proj", "kda.g_b_proj", "kda.short_conv", "kda.recurrent_decode", "kda.gated_norm", "kda.o_proj",
             "ffn_mhc_post_pre", "moe.router.gate", "moe.shared_expert.gate_up_input_quant", "moe.shared_expert.gate_up", "moe.shared_expert.act_and_mul", "moe.shared_expert.down_input_quant",
-            "moe.shared_expert.down", "moe.router.gate_recompute", "moe.routed_rank0.input_quant", "moe.routed_scale_transpose", "moe.routed_rank0.fused_moe", "moe.combine_glue",
+            "moe.shared_expert.down", "moe.router.gate_recompute", "moe.routed_rank0.input_quant", "moe.routed_scale_transpose", "moe.routed_rank0.fused_moe", "moe.ranks", "moe.combine_glue",
         ]);
         assert!(ir["calls"].as_array().unwrap().iter().filter(|call| call["executed"] == true).all(|call| call["stream"] == DEFAULT_STREAM));
-        // 每个执行的调用正好一个执行的 slot，slot 的 num_tokens 就是批次。
-        for call in ir["calls"].as_array().unwrap().iter().filter(|call| call["executed"] == true) {
+        // 除了离开 rank 区域的标记，每个执行的调用正好一个执行的 slot，slot 的 num_tokens 就是批次。
+        for call in ir["calls"].as_array().unwrap().iter().filter(|call| call["executed"] == true && call["rank_choice"].is_null()) {
             let executed = call["slots"].as_array().unwrap().iter().filter(|slot| ir["slots"][slot.as_u64().unwrap() as usize]["executed"] == true).count();
             assert_eq!(executed, 1, "{}", call["name"]);
         }
@@ -664,6 +936,17 @@ mod tests {
 
     /// Triton 的 chunk kernel 前面有一次 sigmoid；FlashKDA 自己做 sigmoid，它读的 beta 就是 in_proj 输出里的那一段。
     #[test]
+    fn approximations_reach_the_exported_calls() {
+        let ir = layer_ir(3, 512);
+        let kind = |name: &str| find(&ir, name)["approximations"].as_array().unwrap().iter()
+            .inspect(|mark| assert!(!mark["reason"].as_str().unwrap().is_empty()))
+            .map(|mark| mark["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(kind("moe.shared_expert.act_and_mul"), ["price_only"]);
+        assert_eq!(kind("dsa.q_concat"), ["undefined"]);
+        assert!(kind("dsa.o_proj").is_empty());
+    }
+
+    #[test]
     fn chunk_kernel_reads_beta_logits_when_it_applies_the_sigmoid() {
         for (backends, runs_sigmoid) in [(&[][..], true), (&[("kda.chunk_prefill", "flashkda")][..], false)] {
             let ir = rank_ir(1, 0, 4, 1, 0, 4096, backends);
@@ -676,6 +959,16 @@ mod tests {
             } else {
                 assert_eq!((&view["kind"], &tensor(&ir, &view["base"])["view"]["part"]), (&json!("alias"), &json!("beta")));
             }
+        }
+    }
+
+    /// 部署选项 `kda_qkv_copies` 决定 FlashKDA 查带拷贝还是不带拷贝的行；Triton 的行没有这个键。
+    #[test]
+    fn flashkda_rows_follow_the_copy_option() {
+        for (backend, kda_qkv_copies, strided) in [("flashkda", false, json!(true)), ("flashkda", true, Value::Null), ("vllm_triton", false, Value::Null)] {
+            let ir = case_ir(ExportCase { kda_qkv_copies, ..case(1, 0, 4, 1, 0, 4096) }, &[("kda.chunk_prefill", backend)]);
+            let slot = ir["slots"].as_array().unwrap().iter().find(|slot| slot["kind"] == "kda_chunk_prefill").unwrap();
+            assert_eq!(slot["launches"][0]["args"]["strided_qkv"], strided, "{backend} kda_qkv_copies={kda_qkv_copies}");
         }
     }
 
@@ -815,7 +1108,7 @@ mod tests {
             (&prefill, "dsa.indexer.prefill_expand_pools", json!({ "op": "expand_pools", "tokens_per_pool": 4, "rows": "prefill" })),
             (&decode, "dsa.sparse_mla.mla_cache_append", json!({ "op": "write_latent_cache", "cache_scale": 1.0 })),
             (&decode, "dsa.q_fp8_quant", json!({ "op": "static_fp8_quant", "scale": 1.0 })),
-            (&decode, "dsa.sparse_mla", json!({ "op": "sparse_mla", "softmax_scale": 0.0625, "cache_scale": 1.0 })),
+            (&decode, "dsa.sparse_mla", json!({ "op": "sparse_mla", "softmax_scale": 0.0625, "cache_scale": 1.0, "rows": "all" })),
             (&prefill, "dsa.indexer.prefill_gather", json!({ "op": "gather_pools", "tokens_per_pool": 4 })),
             (&prefill, "dsa.indexer.kpool_prefill_write", write),
             (&prefill, "dsa.indexer.kpool_tail_seed", json!({ "op": "seed_pool_tail", "tokens_per_pool": 4 })),
@@ -842,6 +1135,87 @@ mod tests {
     }
 
     /// 短上下文的普通 attention：只有整批 prefill 都够短时 prefill 行才走它，续接的请求多算一次前文再合并；decode 行仍是稀疏 MLA，写进同一块输出。
+    fn sharded_ir(rank: u32, requests: u32, prefill_prefix: u32, prefill_tokens: u32) -> Value {
+        case_ir(ExportCase { prefill_query_sharding: PrefillQuerySharding::ByTokens, mla_layout_copies: false, prefill_prefix, ..case(4, rank, 3, 1, requests, prefill_tokens) }, &[])
+    }
+
+    /// 按 token 分 prefill query：交换前后的行和头、每次取的行、decode 行的位置都写在 IR 里。
+    #[test]
+    fn sharded_prefill_scores_and_attends_to_this_ranks_rows() {
+        let ir = sharded_ir(0, 64, 2048, 1984);
+        let calls = executed_calls(&ir);
+        let from = calls.iter().position(|name| *name == "dsa.shard_q.row_ids_to_int64").unwrap();
+        // 引擎发射的次序（33300 的 full_shardq，混合批次）。
+        assert_eq!(calls[from..].iter().copied().take_while(|name| *name != "dsa.v_up").collect::<Vec<_>>(), [
+            "dsa.shard_q.row_ids_to_int64", "dsa.shard_q.query_rows", "dsa.shard_q.weight_rows", "dsa.shard_q.position_rows", "dsa.prefill_glue.pool_key_gather",
+            "dsa.prefill_glue.row_pool_counts", "dsa.prefill_glue.row_starts", "dsa.indexer", "dsa.prefill_glue.pool_ids_to_int64", "dsa.prefill_glue.positions_to_int32",
+            "dsa.prefill_glue.seq_lens_plus_one", "dsa.indexer.prefill_expand_pools", "dsa.prefill_glue.topk_buffer_copy", "dsa.glue.positions_to_int32",
+            "dsa.indexer.kpool_decode_update", "dsa.indexer.mqa_logits_decode", "dsa.indexer.topk_decode", "dsa.glue.pool_ids_to_int64", "dsa.glue.seq_lens_plus_one",
+            "dsa.indexer.expand_pools", "dsa.glue.topk_buffer_copy", "dsa.sparse_mla.mla_cache_append", "dsa.q_absorb", "dsa.q_fp8_quant", "dsa.shard_q.shard_q",
+            "dsa.shard_q.decode_sparse_mla", "dsa.shard_q.prefill_sparse_mla", "dsa.shard_q.unshard_out", "dsa.shard_q.decode_output_copy",
+        ]);
+        let tensor = |name: &str| ir["tensors"].as_array().unwrap().iter().find(|tensor| tensor["name"].as_str().unwrap().ends_with(name)).unwrap_or_else(|| panic!("没有 {name}"));
+        assert_eq!(tensor("dsa.shard_q.query_rows.output")["shape"], json!([64 + 496, 32 * 128]));
+        assert_eq!(tensor("dsa.shard_q.shard_q.output")["shape"], json!([496, 64 * 512]));
+        assert_eq!(tensor("dsa.shard_q.unshard_out.output")["shape"], json!([2048, 16 * 512]));
+        let indices = tensor("dsa.shard_q.prefill_token_indices");
+        assert_eq!((&indices["shape"], &indices["view"]["first_row"]), (&json!([496, 2176]), &json!(64)));
+        let args = |slot: &str| ir["slots"].as_array().unwrap().iter().find(|entry| entry["name"].as_str().unwrap().ends_with(slot) && entry["executed"] == true)
+            .unwrap_or_else(|| panic!("没有 {slot}"))["launches"][0]["args"].clone();
+        assert_eq!((args("shard_q.prefill_sparse_mla.prefill")["num_heads"].clone(), args("shard_q.prefill_sparse_mla.prefill")["num_queries"].clone()), (json!(64), json!(496)));
+        assert_eq!((args("shard_q.decode_sparse_mla.decode")["num_heads"].clone(), args("shard_q.decode_sparse_mla.decode")["num_queries"].clone()), (json!(16), json!(64)));
+        assert_eq!(args("dsa.indexer.topk_prefill")["num_queries"], 496);
+        let exchange = ir["calls"].as_array().unwrap().iter().find(|call| call["name"] == "dsa.shard_q.shard_q").unwrap();
+        assert_eq!(exchange["math"], json!({ "op": "query_shard_exchange", "direction": "heads_to_tokens", "rank_count": 4, "heads_per_rank": 16, "blocks_per_request": 8 }));
+        assert!(exchange["note"].as_str().unwrap().contains("barrier"));
+    }
+
+    /// 条件不成立的迭代和 ByHeads 发射同样的调用。折算过的上下文不超过 top-k 时，分到的行仍要打分。
+    #[test]
+    fn sharding_only_changes_iterations_the_engine_shards() {
+        let by_heads = |requests, prefill_prefix, prefill_tokens| case_ir(ExportCase { mla_layout_copies: false, prefill_prefix, ..case(4, 0, 3, 1, requests, prefill_tokens) }, &[]);
+        for (requests, prefill_prefix, prefill_tokens) in [(64, 0, 0), (64, 4096, 960), (0, 0, 2048)] {
+            let (sharded, plain) = (sharded_ir(0, requests, prefill_prefix, prefill_tokens), by_heads(requests, prefill_prefix, prefill_tokens));
+            assert_eq!(executed_calls(&sharded), executed_calls(&plain), "{requests} {prefill_prefix} {prefill_tokens}");
+        }
+        let barely_long = sharded_ir(0, 0, 16, 2048);
+        let barely_long = executed_calls(&barely_long);
+        assert!(barely_long.contains(&"dsa.shard_q.shard_q") && barely_long.contains(&"dsa.indexer"), "{barely_long:?}");
+        assert!(!barely_long.contains(&"dsa.shard_q.decode_sparse_mla"));
+    }
+
+    /// 引擎接口里照公式看不出来的约定都在 IR 里：两个开关、交换缓冲、decode 行的走法、请求号的重排。
+    #[test]
+    fn sharded_ir_states_the_engine_contract() {
+        let ir = sharded_ir(0, 64, 2048, 1984);
+        let sharding = &ir["query_sharding"];
+        assert_eq!(sharding["applies"], true);
+        assert_eq!(sharding["rule"], json!({ "max_decode_rows": 1, "min_prefill_tokens": 1024, "longest_context_above": 2048, "min_rows_per_rank": 1 }));
+        // 1984 行切 8 块，每块 248 行：rank 0 是第一块和最后一块。
+        let ranks = sharding["rows_by_rank"].as_array().unwrap();
+        assert_eq!((ranks.len(), &ranks[0]), (4, &json!([{ "request": 0, "first_row": 0, "rows": 248 }, { "request": 0, "first_row": 1736, "rows": 248 }])));
+        assert_eq!(sharding["engine_flags"].as_array().unwrap().iter().filter(|flag| flag["attribute"] == "use_shardq").count(), 2);
+        let buffers = &sharding["exchange_buffers"]["buffers"];
+        assert_eq!(buffers[0]["shape"], json!(["max(num_ubatches, 1)", "ceil(max_num_batched_tokens / 4) + 2 * max_num_seqs", 64, 512]));
+        assert_eq!(buffers[1]["shape"], json!(["max(num_ubatches, 1)", "max_num_batched_tokens", 16, 512]));
+
+        let note = |name: &str| find(&ir, name)["note"].as_str().unwrap().to_string();
+        assert!(note("dsa.shard_q.shard_q").contains("token_ids") && note("dsa.shard_q.unshard_out").contains("decode_out"));
+        assert!(note("dsa.shard_q.prefill_sparse_mla").contains("req_id_per_token"));
+        let rows = |name: &str| find(&ir, name)["math"]["rows"].clone();
+        assert_eq!((rows("dsa.shard_q.decode_sparse_mla"), rows("dsa.shard_q.prefill_sparse_mla")), (json!("decode"), json!("prefill_shard")));
+        assert_eq!(range_ir(3, 1, 64, 4096)["query_sharding"], Value::Null, "by-heads");
+    }
+
+    #[test]
+    fn the_token_threshold_is_a_deployment_option() {
+        let ir = |shard_q_min_tokens| case_ir(ExportCase { prefill_query_sharding: PrefillQuerySharding::ByTokens, mla_layout_copies: false, shard_q_min_tokens, prefill_prefix: 4096,
+            ..case(4, 0, 3, 1, 0, 960) }, &[]);
+        let applies = |ir: &Value| (ir["query_sharding"]["applies"].clone(), executed_calls(ir).contains(&"dsa.shard_q.shard_q"));
+        assert_eq!((applies(&ir(1024)), applies(&ir(960))), ((json!(false), false), (json!(true), true)));
+        assert_eq!(ir(1024)["query_sharding"]["rows_by_rank"], Value::Null);
+    }
+
     #[test]
     fn attend_all_takes_only_short_prefill_rows() {
         let ir = |requests: u32, prefill_tokens: u32, prefill_prefix: u32| {
@@ -856,7 +1230,7 @@ mod tests {
         }
         let fresh = ir(0, 2048, 0);
         assert_eq!((dense(&fresh), sparse_launches(&fresh)), (vec!["kv_b_proj".into(), "attention".into(), "output_copy".into()], (None, None)));
-        assert_eq!(fresh["segment_variants"][0], json!({ "segment": "dsa.short_prefill_attention", "layer": 3, "chosen": "AttendAll", "options": ["SparseSelected", "AttendAll"] }));
+        assert_eq!(fresh["segment_variants"][1], json!({ "segment": "dsa.short_prefill_attention", "layer": 3, "chosen": "AttendAll", "options": ["SparseSelected", "AttendAll"] }));
 
         let mixed = ir(64, 1024, 1024);
         assert_eq!(dense(&mixed), ["kv_b_proj", "new_tokens_attention", "prefix_gather", "prefix_kv_b_proj", "prefix_attention", "merge"]);

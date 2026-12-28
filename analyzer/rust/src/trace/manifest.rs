@@ -102,6 +102,7 @@ mod tests {
             ],
             node_labels: Vec::new(),
             contention_rule: ContentionRule::CURRENT,
+            slot_origins: Vec::new(),
         };
         let slot_ns = [10i64, 20, 5];
         let mut contribution = [0.0f64; 3];
@@ -144,6 +145,7 @@ mod tests {
             ],
             node_labels: Vec::new(),
             contention_rule: ContentionRule::CURRENT,
+            slot_origins: Vec::new(),
         };
         // Rung 0: stream A (slot 0) = 8 is slower than B (1+2 = 3).
         // Rung 1: A drops to 1, so B (3) becomes the critical stream.

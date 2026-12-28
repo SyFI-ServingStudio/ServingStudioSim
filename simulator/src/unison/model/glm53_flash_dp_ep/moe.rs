@@ -20,7 +20,7 @@ use crate::timing::Dim;
 use crate::unison::batch::{BatchPredicate, RowCountSource};
 use crate::unison::dsl::{self, Tensor};
 use crate::unison::op::{self, ExpertGroup, ExpertParallelGroup, ExpertRouting, ExpertWeights, FusedSharedExperts, MegaMoeRankInputs};
-use crate::unison::model::glm53_flash_tp::ffn::{declare_score_bias, MlpBlock, WeightPrecision, SCALE_TRANSPOSE_CALL, SHARED_EXPERTS_STREAM, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD};
+use crate::unison::model::glm53_flash_tp::ffn::{declare_score_bias, expert_weight, MlpBlock, WeightPrecision, SCALE_TRANSPOSE_CALL, SHARED_EXPERTS_STREAM, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD};
 
 /// 每个 rank 调度的行数：CUDA graph 补齐的行和空 rank 的 dummy 行不算。
 pub(super) const SCHEDULED_ROWS: &str = "scheduled_rows";
@@ -122,17 +122,16 @@ pub struct ExpertParallelMoeBlock {
 impl ExpertParallelMoeBlock {
     pub fn new(layer: usize, hidden: &Dim, dp_size: u32, routing: ExpertRouting, moe_intermediate: &Dim, shared_expert_count: u32,
         routed_precision: WeightPrecision, shared_precision: WeightPrecision, path: MoeKernelPath) -> Self {
-        let dtype = routed_precision.weight_dtype();
         let data_parallel_size = Dim::param("dp", dp_size);
         let local_experts = routing.num_experts.clone() / data_parallel_size;
         let score_bias = declare_score_bias(layer, &routing);
         let routes_in_kernel = routed_precision == WeightPrecision::Fp8Block;
         let experts = (0..dp_size)
             .map(|rank| ExpertWeights {
-                gate_up: dsl::parameter(&format!("layers.{layer}.moe.routed_rank{rank}.gate_up.weight"),
-                    vec![local_experts.clone(), 2 * moe_intermediate.clone(), hidden.clone()], dtype),
-                down: dsl::parameter(&format!("layers.{layer}.moe.routed_rank{rank}.down.weight"),
-                    vec![local_experts.clone(), hidden.clone(), moe_intermediate.clone()], dtype),
+                gate_up: expert_weight(&format!("layers.{layer}.moe.routed_rank{rank}.gate_up.weight"),
+                    vec![local_experts.clone(), 2 * moe_intermediate.clone(), hidden.clone()], routed_precision),
+                down: expert_weight(&format!("layers.{layer}.moe.routed_rank{rank}.down.weight"),
+                    vec![local_experts.clone(), hidden.clone(), moe_intermediate.clone()], routed_precision),
                 score_bias: routes_in_kernel.then_some(score_bias),
             })
             .collect();

@@ -13,12 +13,13 @@ use crate::io::{read_cost_manifests, read_run_meta, read_worker_gpu_counts, SCHE
 use crate::kernel_query::owning_repo_root;
 use crate::session::{build_session, register_cost_log, require_columns, COST_LOG_TABLE};
 
+use super::call_locations::CallMaps;
 use super::compute_dtype::ComputeDtypeFields;
 use super::ladder::{KernelLadder, NecessaryWorkPolicy};
 use super::run::COST_COLS;
 use super::spec::{self, GpuSpec};
 use super::{
-    achievable, floors, fold, grid_peaks, kernel, levels, location, prepare,
+    achievable, call_locations, floors, fold, grid_peaks, kernel, levels, location, prepare,
     UNLOCKED_ITERATION_REPLICATION_FACTOR,
 };
 
@@ -40,6 +41,7 @@ struct ExactIterationFold {
     gpu_count: f64,
     folded_rows: u64,
     kernel_locations: Vec<prepare::KernelLocation>,
+    call_maps: CallMaps,
     gpu_spec: GpuSpec,
     /// Inputs the fold fell back on.
     caveats: Vec<String>,
@@ -128,8 +130,10 @@ async fn iteration_kernel_ladder_with_gpu(
             let catalog = owning_repo_root(log_dir)
                 .and_then(|repo_root| location::LocationCatalog::load(&repo_root, log_dir));
             match catalog.and_then(|catalog| {
-                catalog.attribute_ladder(
+                let call_maps = std::mem::take(&mut analysis.exact.call_maps);
+                catalog.with_call_maps(call_maps).attribute_ladder(
                     pool_tag,
+                    worker_id,
                     &analysis.exact.kernel_locations,
                     &mut analysis.exact.ladder,
                     label,
@@ -363,7 +367,7 @@ async fn fold_exact_iteration(
     let manifest = manifests_by_worker
         .remove(&worker_key)
         .with_context(|| format!("cost manifest missing for worker {pool_tag}/{worker_id}"))?;
-    let manifests_by_worker = BTreeMap::from([(worker_key.clone(), manifest)]);
+    let mut manifests_by_worker = BTreeMap::from([(worker_key.clone(), manifest)]);
 
     let discovered_gpu_count = read_worker_gpu_counts(log_dir)
         .unwrap_or_default()
@@ -382,6 +386,11 @@ async fn fold_exact_iteration(
     let gpu_count = gpu_count as f64;
     // `gpu/spec.json` is read from the checkout that produced this run.
     let repo_root = owning_repo_root(log_dir).ok();
+    let call_maps = call_locations::name_call_locations(
+        repo_root.as_deref(),
+        log_dir,
+        &mut manifests_by_worker,
+    );
     let (gpu_spec_matched, gpu_spec) = repo_root
         .as_deref()
         .and_then(|repo_root| spec::load_gpu_spec(repo_root, &gpu_name))
@@ -465,6 +474,7 @@ async fn fold_exact_iteration(
         gpu_count,
         folded_rows,
         kernel_locations,
+        call_maps,
         gpu_spec,
         caveats,
         routed_experts_known,

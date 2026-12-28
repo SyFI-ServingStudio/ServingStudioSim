@@ -30,7 +30,7 @@ pub fn embedding(name: &str, token_ids: Tensor, table: Tensor) -> Tensor {
         row_count_source,
     };
     let output = NewOutput { name: format!("{name}.output"), shape: vec![Extent::BatchRows(row_count_source), Extent::Fixed(hidden)], dtype: table_info.dtype };
-    dsl::record_op(name, Box::new(op_description), vec![token_ids, table], vec![output], vec![])[0]
+    dsl::record_op(name, Box::new(op_description), vec![token_ids, table], vec![output], vec![])[0].approximated(dsl::PRICED_BY_BYTES)
 }
 
 /// 同 [`embedding`]，另外计入读 token id 的字节：token_ids 是 [rows, id 宽]，每行读 id 和 table 的一行、写一行。
@@ -48,7 +48,7 @@ pub fn embedding_with_token_ids(name: &str, token_ids: Tensor, table: Tensor) ->
         row_count_source: id_info.row_count_source(),
     };
     let output = NewOutput { name: format!("{name}.output"), shape: vec![id_info.shape[0].clone(), Extent::Fixed(hidden)], dtype: table_info.dtype };
-    dsl::record_op(name, Box::new(op_description), vec![token_ids, table], vec![output], vec![])[0]
+    dsl::record_op(name, Box::new(op_description), vec![token_ids, table], vec![output], vec![])[0].approximated(dsl::PRICED_BY_BYTES)
 }
 
 /// 同 [`elementwise`]，但总字节数折成固定 (读, 写) 字节一份的若干份来计价：L1 没有测每行这么宽的 config 时，用一个测过的
@@ -86,6 +86,9 @@ struct ElementwiseInUnitsOpDescription {
 }
 
 impl OpDescription for ElementwiseInUnitsOpDescription {
+    fn approximation(&self) -> Option<dsl::Approximation> {
+        Some(dsl::ONLY_BYTES_KNOWN)
+    }
     fn fold_key(&self) -> String {
         format!("elementwise in_units {:?} row_count_source={:?} bytes_per_row={:?} bytes_per_unit={:?}", self.config, self.row_count_source, self.bytes_per_row, self.bytes_per_unit)
     }
@@ -150,7 +153,7 @@ pub fn swiglu(name: &str, gate_up: Tensor, intermediate: Dim) -> Tensor {
         row_count_source: gate_up_info.row_count_source(),
     };
     let output = NewOutput { name: format!("{name}.output"), shape: vec![Extent::BatchRows(gate_up_info.row_count_source()), Extent::Fixed(intermediate)], dtype: gate_up_info.dtype };
-    dsl::record_op(name, Box::new(op_description), vec![gate_up], vec![output], vec![])[0]
+    dsl::record_op(name, Box::new(op_description), vec![gate_up], vec![output], vec![])[0].approximated(dsl::PRICED_BY_BYTES)
 }
 
 /// 逐行 glue（cast、mean、加和、sigmoid 这类没有专门 L1 kind 的小 kernel）：每行读 reads 各自的一行、写一行
@@ -271,6 +274,7 @@ pub fn rope_backward(name: &str, packed_gradient: Tensor, rotated_parts: &[&str]
     let reads: Vec<Tensor> = rotated_parts.iter().map(|part| dsl::part(packed_gradient, part)).collect();
     let output = dsl::alias(packed_gradient, &format!("{name}.output"));
     dsl::record_op(name, Box::new(op_description), reads, vec![], vec![output]);
+    dsl::approximate_last_call(dsl::PRICED_BY_BYTES);
     output
 }
 
@@ -295,6 +299,7 @@ pub fn embedding_backward(name: &str, output_grad: Tensor, token_ids: Tensor, ta
         row_count_source: gradient_info.row_count_source(),
     };
     dsl::record_op(name, Box::new(op_description), vec![output_grad, token_ids, table_gradient], vec![], vec![table_gradient]);
+    dsl::approximate_last_call(dsl::PRICED_BY_BYTES);
 }
 
 /// 训练的 embedding backward（FSDP：表是 all-gather 来的临时张量）：把输出梯度按 token id 散加进新分配的 fp32 完整表梯度
@@ -317,7 +322,7 @@ pub fn embedding_backward_new_gradient(name: &str, output_grad: Tensor, token_id
         row_count_source: gradient_info.row_count_source(),
     };
     let table_gradient = NewOutput { name: format!("{name}.output"), shape: table_shape.into_iter().map(Extent::Fixed).collect(), dtype: DType::Fp32 };
-    dsl::record_op(name, Box::new(op_description), vec![output_grad, token_ids], vec![table_gradient], vec![])[0]
+    dsl::record_op(name, Box::new(op_description), vec![output_grad, token_ids], vec![table_gradient], vec![])[0].approximated(dsl::PRICED_BY_BYTES)
 }
 
 /// 训练的 cross entropy forward（每 rank 一段 vocab）：读 logits 和 labels，新输出每 token 的 loss（[rows] fp32）和
@@ -343,6 +348,7 @@ pub fn cross_entropy(name: &str, logits: Tensor, labels: Tensor) -> (Tensor, Ten
     let loss = NewOutput { name: format!("{name}.loss"), shape: vec![logits_info.shape[0].clone()], dtype: DType::Fp32 };
     let softmax = NewOutput { name: format!("{name}.softmax"), shape: logits_info.shape.clone(), dtype: DType::Fp32 };
     let outputs = dsl::record_op(name, Box::new(op_description), vec![logits, labels], vec![loss, softmax], vec![]);
+    dsl::approximate_last_call(dsl::PRICED_BY_BYTES);
     (outputs[0], outputs[1])
 }
 
@@ -368,7 +374,7 @@ pub fn cross_entropy_backward(name: &str, loss_grad: Tensor, softmax: Tensor, la
         row_count_source: softmax_info.row_count_source(),
     };
     let logits_grad = NewOutput { name: format!("{name}.output"), shape: softmax_info.shape.clone(), dtype: DType::Bf16 };
-    dsl::record_op(name, Box::new(op_description), vec![loss_grad, softmax, labels], vec![logits_grad], vec![])[0]
+    dsl::record_op(name, Box::new(op_description), vec![loss_grad, softmax, labels], vec![logits_grad], vec![])[0].approximated(dsl::PRICED_BY_BYTES)
 }
 
 /// 分块 cross entropy 的一块 forward（Liger 的 fused linear cross entropy 那种：logits 一块一块算，不存 softmax）：读这一块的
@@ -394,6 +400,7 @@ pub fn cross_entropy_chunk_forward(name: &str, logits: Tensor, labels: Tensor) -
     let loss = NewOutput { name: format!("{name}.loss"), shape: vec![logits_info.shape[0].clone()], dtype: DType::Fp32 };
     let logsumexp = NewOutput { name: format!("{name}.logsumexp"), shape: vec![logits_info.shape[0].clone()], dtype: DType::Fp32 };
     let outputs = dsl::record_op(name, Box::new(op_description), vec![logits, labels], vec![loss, logsumexp], vec![]);
+    dsl::approximate_last_call(dsl::PRICED_BY_BYTES);
     (outputs[0], outputs[1])
 }
 
@@ -418,7 +425,7 @@ pub fn cross_entropy_chunk_backward(name: &str, loss_grad: Tensor, logits: Tenso
         row_count_source: logits_info.row_count_source(),
     };
     let logits_grad = NewOutput { name: format!("{name}.output"), shape: logits_info.shape.clone(), dtype: DType::Bf16 };
-    dsl::record_op(name, Box::new(op_description), vec![loss_grad, logits, logsumexp, labels], vec![logits_grad], vec![])[0]
+    dsl::record_op(name, Box::new(op_description), vec![loss_grad, logits, logsumexp, labels], vec![logits_grad], vec![])[0].approximated(dsl::PRICED_BY_BYTES)
 }
 
 struct CopyRequestStateOpDescription {
@@ -427,6 +434,9 @@ struct CopyRequestStateOpDescription {
 }
 
 impl OpDescription for CopyRequestStateOpDescription {
+    fn approximation(&self) -> Option<dsl::Approximation> {
+        Some(dsl::ONLY_BYTES_KNOWN)
+    }
     fn fold_key(&self) -> String {
         format!("elementwise {:?} num_tokens=Requests×{}", self.config, self.units_per_request)
     }
@@ -460,6 +470,9 @@ struct ElementwiseOpDescription {
 }
 
 impl OpDescription for ElementwiseOpDescription {
+    fn approximation(&self) -> Option<dsl::Approximation> {
+        Some(dsl::ONLY_BYTES_KNOWN)
+    }
     fn fold_key(&self) -> String {
         format!("elementwise {:?} num_tokens={:?}", self.config, self.row_count_source)
     }

@@ -37,6 +37,7 @@
 //! optional per-role backend policy + a log dir + a batched cases file. No
 //! workload / pools / io — those belong to `run`.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -61,6 +62,8 @@ use crate::timing::bridge::{
     dry_run_document, fill_missing_profiles, print_dry_run, write_dry_run_report,
 };
 use crate::timing::{CostManifestDoc, PerfApiBridge};
+use crate::unison::listing;
+use crate::unison::op::workspace::WorkspaceParams;
 use crate::worker::CostBuffers;
 
 /// The AFD deployment's dotted-leaf prefix (see `deployment/afd.rs`). Predicting
@@ -163,10 +166,25 @@ struct PredictConfig {
     /// Absent keeps the arch-declared defaults for standalone predict configs.
     #[serde(default)]
     backends: BackendOverrides,
+    /// The slot-name prefix `backends` is written with, when not the one this tool uses.
+    #[serde(default)]
+    model_name: Option<String>,
+    /// `unison-kernels` only: list this rank's own program ([`listing::collect`]).
+    #[serde(default)]
+    listed_rank: Option<Vec<u32>>,
+    /// `unison-kernels` only: tokens per tile of the fused MoE kernel, for its workspace.
+    #[serde(default)]
+    moe_tile_tokens: Option<u32>,
     log_dir: PathBuf,
     /// Path to the batched cases JSON/YAML (a top-level array of [`PredictCase`]).
     /// Resolved relative to this config file's directory when not absolute.
     cases_file: PathBuf,
+}
+
+impl PredictConfig {
+    fn model_name<'a>(&'a self, default: &'a str) -> &'a str {
+        self.model_name.as_deref().unwrap_or(default)
+    }
 }
 
 /// One predicted case: a list of attention-DP shards. The expected count depends
@@ -479,7 +497,7 @@ pub fn run_timing_predict(
     if mode == PredictMode::DryRun {
         let bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
         bridge.enable_dry_run();
-        let (num_cases, gpu_count) = predict_cases(&cfg, config_path, &bridge, None)?;
+        let (num_cases, gpu_count) = predict_cases(&cfg, config_path, &bridge, CaseRun::Check)?;
         let report = bridge.take_dry_run_report();
         println!(
             "timing-predict dry run: {num_cases} case(s) valid, {gpu_count} GPU(s) per replica"
@@ -492,10 +510,11 @@ pub fn run_timing_predict(
     }
 
     fill_missing_profiles(|collect_bridge| {
-        predict_cases(&cfg, config_path, collect_bridge, None).map(|_| ())
+        predict_cases(&cfg, config_path, collect_bridge, CaseRun::Check).map(|_| ())
     })?;
     let bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
-    let (num_cases, gpu_count) = predict_cases(&cfg, config_path, &bridge, Some(&cfg.log_dir))?;
+    let (num_cases, gpu_count) =
+        predict_cases(&cfg, config_path, &bridge, CaseRun::Log(&cfg.log_dir))?;
     write_prediction_provenance(&cfg.log_dir, &cfg.gpu, gpu_count)?;
     let lookup_warnings = crate::timing::lookup_warn::log_summary();
     crate::timing::lookup_warn::write_json(&cfg.log_dir, &lookup_warnings)?;
@@ -564,67 +583,140 @@ mod provenance_tests {
     }
 }
 
+/// `unison-kernels`: what the Unison program of a predict config launches for each case, without profile.db. The arch must
+/// have `unison: true`; one that drafts takes the speculative case format.
+pub fn list_kernels(config_path: &Path) -> Result<serde_json::Value> {
+    let mut cfg: PredictConfig = parse_config_file(config_path)?;
+    cfg.arch = match cfg.arch {
+        PredictArchSel::Iter(sel) if sel.draft_tokens().is_some() => {
+            PredictArchSel::SpeculativeIter(sel)
+        }
+        arch => arch,
+    };
+    let bridge = PerfApiBridge::structure_only();
+    let (cases, runs) =
+        listing::collect(cfg.listed_rank.clone(), WorkspaceParams { moe_tile_tokens: cfg.moe_tile_tokens }, || {
+            predict_cases(&cfg, config_path, &bridge, CaseRun::List)
+        });
+    cases?;
+    ensure!(
+        !runs.is_empty(),
+        "the case ran no Unison program: the arch block needs `unison: true`"
+    );
+    let slots: HashSet<&str> = runs
+        .iter()
+        .flat_map(|run| run["slots"].as_array().unwrap())
+        .filter_map(|slot| slot.as_str())
+        .collect();
+    let mut unused: Vec<&String> = cfg
+        .backends
+        .values()
+        .flat_map(|roles| roles.keys())
+        .filter(|role| !slots.contains(role.as_str()))
+        .collect();
+    unused.sort();
+    Ok(serde_json::json!({ "unused_backend_overrides": unused, "runs": runs }))
+}
+
+/// What [`predict_cases`] does with the checked cases.
+#[derive(Clone, Copy)]
+enum CaseRun<'a> {
+    /// Nothing more: the collect walk and the dry run, whose bridge has no
+    /// fitted caches to evaluate.
+    Check,
+    /// Cost each case into this log dir.
+    Log(&'a Path),
+    /// Evaluate each case for `listing::collect`; the times are misses.
+    List,
+}
+
 /// Build the configured arch on `bridge`, load the cases, and check every one
-/// against the model. With `cost_log_dir` set, also cost each case into that
-/// log dir; without it, only build and validate — the collect walk and the dry
-/// run, whose bridge has no fitted caches to evaluate. Returns the case count
+/// against the model, then do with them what `run` says. Returns the case count
 /// and the model's GPUs per replica.
 fn predict_cases(
     cfg: &PredictConfig,
     config_path: &Path,
     bridge: &PerfApiBridge,
-    cost_log_dir: Option<&Path>,
+    run: CaseRun,
 ) -> Result<(usize, u16)> {
     // Cases are loaded per arch family — each arch owns its own case type, so we do
     // not assume a shared shape: iter/attn take the attention-shaped [`PredictCase`];
     // ffn takes [`FfnArchInput`] itself (token counts only), which rejects the
     // attention vocabulary the ffn cost never reads.
+    let (mut slots, mut scratch) = (Vec::new(), Vec::new());
     Ok(match &cfg.arch {
         PredictArchSel::Iter(sel) => {
             let _scope = bridge.with_backend_overrides("main", cfg.backends.get("main"));
-            let model = build_iter_model(sel, &cfg.gpu, UNIFIED_MODEL_NAME, bridge)
+            let model = build_iter_model(sel, &cfg.gpu, cfg.model_name(UNIFIED_MODEL_NAME), bridge)
                 .context("building the iter-wise arch model")?;
             let cases: Vec<PredictCase> = load_cases(&cfg.cases_file, config_path)?;
             let inputs = iter_inputs(&*model, sel.max_model_len()?, cases)?;
             let case_count = inputs.len();
-            if let Some(log_dir) = cost_log_dir {
-                run_iter_cases(&*model, inputs, log_dir);
+            match run {
+                CaseRun::Check => {}
+                CaseRun::Log(log_dir) => run_iter_cases(&*model, inputs, log_dir),
+                CaseRun::List => inputs.iter().for_each(|input| {
+                    model.eval_iter(input, &mut slots, &mut scratch);
+                }),
             }
             (case_count, model.gpus_per_replica())
         }
         PredictArchSel::SpeculativeIter(sel) => {
             let _scope = bridge.with_backend_overrides("main", cfg.backends.get("main"));
-            let (model, draft_tokens) =
-                build_speculative_iter_model(sel, &cfg.gpu, UNIFIED_MODEL_NAME, bridge)
-                    .context("building the speculative iter-wise model")?;
+            let (model, draft_tokens) = build_speculative_iter_model(
+                sel,
+                &cfg.gpu,
+                cfg.model_name(UNIFIED_MODEL_NAME),
+                bridge,
+            )
+            .context("building the speculative iter-wise model")?;
             let cases: Vec<SpeculativePredictCase> = load_cases(&cfg.cases_file, config_path)?;
             let inputs =
                 speculative_iter_inputs(&*model, draft_tokens, sel.max_model_len()?, cases)?;
             let case_count = inputs.len();
-            if let Some(log_dir) = cost_log_dir {
-                run_speculative_iter_cases(&*model, inputs, log_dir);
+            match run {
+                CaseRun::Check => {}
+                CaseRun::Log(log_dir) => run_speculative_iter_cases(&*model, inputs, log_dir),
+                CaseRun::List => inputs.iter().for_each(|input| {
+                    model.eval_speculative_iter(input, &mut slots, &mut scratch);
+                }),
             }
             (case_count, model.gpus_per_replica())
         }
         PredictArchSel::Attn(sel) => {
             let _scope = bridge.with_backend_overrides("attn", cfg.backends.get("attn"));
-            let model = build_attn_model(sel, &cfg.gpu, AFD_MODEL_NAME, bridge)?;
+            let model = build_attn_model(sel, &cfg.gpu, cfg.model_name(AFD_MODEL_NAME), bridge)?;
             let cases: Vec<PredictCase> = load_cases(&cfg.cases_file, config_path)?;
             let inputs = attn_inputs(&*model, sel.max_model_len()?, cases)?;
             let case_count = inputs.len();
-            if let Some(log_dir) = cost_log_dir {
-                run_attn_cases(&*model, inputs, log_dir);
+            match run {
+                CaseRun::Check => {}
+                CaseRun::Log(log_dir) => run_attn_cases(&*model, inputs, log_dir),
+                CaseRun::List => inputs.iter().for_each(|input| {
+                    model.attn_cost(0, input, &mut slots, &mut scratch);
+                }),
             }
             (case_count, model.gpus_per_replica())
         }
         PredictArchSel::Ffn(sel) => {
             let _scope = bridge.with_backend_overrides("ffn", cfg.backends.get("ffn"));
-            let model = build_ffn_model(sel, &cfg.gpu, AFD_MODEL_NAME, bridge)?;
+            let model = build_ffn_model(sel, &cfg.gpu, cfg.model_name(AFD_MODEL_NAME), bridge)?;
             let cases: Vec<FfnArchInput> = load_cases(&cfg.cases_file, config_path)?;
             check_ffn_cases(&*model, &cases)?;
             let case_count = cases.len();
-            if let Some(log_dir) = cost_log_dir {
-                run_ffn_cases(&*model, cases, log_dir);
+            match run {
+                CaseRun::Check => {}
+                CaseRun::Log(log_dir) => run_ffn_cases(&*model, cases, log_dir),
+                CaseRun::List => cases.iter().for_each(|input| {
+                    let last = model.num_layers().saturating_sub(1) as usize;
+                    model.prologue_cost(input, &mut slots, &mut scratch);
+                    model.pre_attn_cost(0, input, &mut slots, &mut scratch);
+                    if last > 0 {
+                        model.post_attn_cost(last / 2, input, &mut slots, &mut scratch);
+                    }
+                    model.post_attn_cost(last, input, &mut slots, &mut scratch);
+                    model.epilogue_cost(input, &mut slots, &mut scratch);
+                }),
             }
             (case_count, model.gpus_per_replica())
         }
