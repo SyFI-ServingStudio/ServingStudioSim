@@ -28,17 +28,17 @@ impl BackendDefaults {
 
     /// Entry for an L1 kind. Each kind may appear once.
     pub fn kind<Spec: KernelSpec>(mut self, backends: &[&'static str]) -> Self {
-        assert!(!backends.is_empty(), "{} 的默认 backend 不能为空", Spec::KIND);
-        assert!(self.by_kind.iter().all(|(kind, _)| *kind != Spec::KIND), "{} 的 kind 条目写了两次", Spec::KIND);
+        assert!(!backends.is_empty(), "the default backends of {} are empty", Spec::KIND);
+        assert!(self.by_kind.iter().all(|(kind, _)| *kind != Spec::KIND), "{} has two kind entries", Spec::KIND);
         self.by_kind.push((Spec::KIND, backends.to_vec()));
         self
     }
 
     /// Entry for an L1 kind and the config's compute dtype. Each (kind, dtype) pair may appear once.
     pub fn kind_with_dtype<Spec: KernelSpec>(mut self, dtype: DType, backends: &[&'static str]) -> Self {
-        assert!(!backends.is_empty(), "{}/{} 的默认 backend 不能为空", Spec::KIND, dtype.as_str());
+        assert!(!backends.is_empty(), "the default backends of {}/{} are empty", Spec::KIND, dtype.as_str());
         assert!(self.by_kind_and_dtype.iter().all(|(kind, entry_dtype, _)| (*kind, *entry_dtype) != (Spec::KIND, dtype)),
-            "{}/{} 的条目写了两次", Spec::KIND, dtype.as_str());
+            "{}/{} has two entries", Spec::KIND, dtype.as_str());
         self.by_kind_and_dtype.push((Spec::KIND, dtype, backends.to_vec()));
         self
     }
@@ -46,8 +46,8 @@ impl BackendDefaults {
     /// Entry for a call name (`RecordedCall.name`, without the layer number). Each name may appear once.
     /// Compiling a program fails when the name matches no call in the recording, which catches typos.
     pub fn call(mut self, call_name: &str, backends: &[&'static str]) -> Self {
-        assert!(!backends.is_empty(), "调用 {call_name} 的默认 backend 不能为空");
-        assert!(self.by_call.iter().all(|(name, _)| name != call_name), "调用 {call_name} 的条目写了两次");
+        assert!(!backends.is_empty(), "the default backends of call {call_name} are empty");
+        assert!(self.by_call.iter().all(|(name, _)| name != call_name), "call {call_name} has two entries");
         self.by_call.push((call_name.to_string(), backends.to_vec()));
         self
     }

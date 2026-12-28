@@ -194,14 +194,14 @@ pub struct DsaAttentionBlock {
 impl DsaAttentionBlock {
     pub fn with_kernel_path(layer: usize, model: &Glm53FlashModelCfg, parallel: &Glm53FlashVllmParallel, path: DsaKernelPath) -> Self {
         let tp_size = u32::from(parallel.tp_size);
-        assert!(path.short_prefill_attention == ShortPrefillAttention::SparseSelected || path.verify_width == 1, "短上下文的普通 attention 还没有接投机验证：decode 行按每请求一行算");
+        assert!(path.short_prefill_attention == ShortPrefillAttention::SparseSelected || path.verify_width == 1, "dense attention for short contexts does not support speculative verify yet: it takes one row per decode request");
         if path.prefill_query_sharding == PrefillQuerySharding::ByTokens {
             let one_launch_per_step = !path.fused_hidden_projection && !path.fused_query_projection && !path.absorb_quantizes && !path.fused_page_table;
-            assert!(tp_size > 1, "TP1 没有别的 rank 可以分 token");
+            assert!(tp_size > 1, "TP1 has no other rank to split tokens with");
             assert!(path.verify_width == 1 && one_launch_per_step && !parallel.kernel_path.mla_layout_copies,
-                "按 token 分 prefill query 只接了普通解码、逐个发射、没有 MLA layout copy 的路径（vLLM 5629b2614）");
+                "splitting prefill queries by token supports only plain decoding, launched one by one, without MLA layout copies (vLLM 5629b2614)");
         }
-        assert!(model.num_attention_heads % tp_size == 0, "attention heads {} 不能被 TP {tp_size} 整除", model.num_attention_heads);
+        assert!(model.num_attention_heads % tp_size == 0, "attention heads {} must be divisible by TP {tp_size}", model.num_attention_heads);
         // MLA heads are split by TP; every rank has all indexer heads. hidden is not split.
         let heads = Dim::param("num_attention_heads", model.num_attention_heads) / Dim::param("tp", tp_size);
         let hidden = Dim::param("hidden", model.hidden);
@@ -306,12 +306,12 @@ impl DsaAttentionBlock {
         // Indexer: per-head weights and key; the query gets a Hadamard rotation and is quantized.
         let (index_key, head_weights) = match (&self.hidden_projection, &fused_rows) {
             (HiddenProjection::Separate { wk_weights, head_weights, .. }, _) => self.index_key_and_weights(hidden, *wk_weights, *head_weights),
-            (HiddenProjection::Fused { .. }, rows) => rows.as_ref().map(|rows| (rows.index_key, rows.head_weights)).expect("融合投影给出各段"),
+            (HiddenProjection::Fused { .. }, rows) => rows.as_ref().map(|rows| (rows.index_key, rows.head_weights)).expect("the fused projection gives the parts"),
         };
         let (quantized_query, index_weights) = self.quantize_index_query(index_query, head_weights);
         let gate_score = match (&self.hidden_projection, &fused_rows) {
             (HiddenProjection::Separate { gate_score, .. }, _) => op::gemm("dsa.indexer.kpool_gate_score", hidden, gate_score.transposed(), GemmOutput::New),
-            (HiddenProjection::Fused { .. }, rows) => rows.as_ref().map(|rows| rows.gate_score).expect("融合投影给出各段"),
+            (HiddenProjection::Fused { .. }, rows) => rows.as_ref().map(|rows| rows.gate_score).expect("the fused projection gives the parts"),
         };
 
         // Select pools: the token positions each row attends to are written into token_indices.
@@ -427,7 +427,7 @@ impl DsaAttentionBlock {
     /// Causal attention among the iteration's new tokens; continued requests also attend to the cached prefix, merged by logsumexp. Writes
     /// into output.
     fn dense_prefill_attention(&self, query: Tensor, latent_kv: Tensor, output: Tensor) {
-        let (kv_b_proj, heads) = self.dense.as_ref().expect("AttendAll 声明了 kv_b_proj");
+        let (kv_b_proj, heads) = self.dense.as_ref().expect("AttendAll declares kv_b_proj");
         let new_keys_and_values = op::gemm("dsa.short_prefill.kv_b_proj", latent_kv, kv_b_proj.transposed(), GemmOutput::New);
         let continues = BatchPredicate::has_prefill_prefix();
         dsl::when(&continues.negated(), || {
@@ -441,7 +441,7 @@ impl DsaAttentionBlock {
             let prefix_latents = op::gather_latent_cache("dsa.short_prefill.prefix_gather", self.mla_cache, CACHE_BLOCK_SIZE, LATENT_FP8_SCALE, ACTIVATION_DTYPE);
             let prefix_keys_and_values = op::gemm("dsa.short_prefill.prefix_kv_b_proj", prefix_latents, kv_b_proj.transposed(), GemmOutput::New);
             let prefix = op::dense_attention("dsa.short_prefill.prefix_attention", query, prefix_keys_and_values, heads, DenseAttentionKeys::CachedPrefix, true);
-            let with_lse = |(output, lse): (Tensor, Option<Tensor>)| (output, lse.expect("要了 logsumexp"));
+            let with_lse = |(output, lse): (Tensor, Option<Tensor>)| (output, lse.expect("logsumexp was requested"));
             op::merge_attention_states("dsa.short_prefill.merge", with_lse(prefix), with_lse(suffix), heads, output);
         });
     }
@@ -451,15 +451,15 @@ impl DsaAttentionBlock {
         let (index_dim, tokens_per_pool) = (self.index_head_dim.get(), self.indexer.tokens_per_pool);
         let prefill = RowwiseOpRowCount::PrefillTokens;
         let helper = |name: &str, formula: &'static str, cost: RowwiseOpCost| dsa::helper_launch(&format!("dsa.prefill_glue.{name}"), formula, cost);
-        helper("row_arange", "row = arange(prefill 行数)，int64", launch_cost(prefill, 0, 8));
-        helper("pool_mask_compares", "两次比较：completes = pool_slot >= 0；inside = row >= tokens_per_pool - 1。pool_slot 是这一行结束的那个池在 pool_cache 里的格子，不结束一池的行是 -1",
+        helper("row_arange", "row = arange(prefill rows), int64", launch_cost(prefill, 0, 8));
+        helper("pool_mask_compares", "two compares: completes = pool_slot >= 0; inside = row >= tokens_per_pool - 1. pool_slot is the pool_cache slot of the pool this row completes, -1 if it completes none",
             RowwiseOpCost { launch_count: 2, ..launch_cost(prefill, 8, 1) });
         // Each row reads 2 bytes and writes 1: priced with four rows as one.
-        helper("pool_mask_and", "write_mask = completes & inside（bool，每行 1 字节；计价把 4 行合成一行）", launch_cost(RowwiseOpRowCount::PrefillTokensDividedBy(4), 8, 4));
-        helper("pool_offsets_arange", "offset = arange(tokens_per_pool)，int64", launch_cost(RowwiseOpRowCount::FixedWithPrefill(tokens_per_pool), 0, 8));
-        helper("pool_first_row", "两次：first = row - (tokens_per_pool - 1)；first = clamp_min(first, 0)", RowwiseOpCost { launch_count: 2, ..launch_cost(prefill, 8, 8) });
+        helper("pool_mask_and", "write_mask = completes & inside (bool, 1 byte per row; priced with 4 rows as one)", launch_cost(RowwiseOpRowCount::PrefillTokensDividedBy(4), 8, 4));
+        helper("pool_offsets_arange", "offset = arange(tokens_per_pool), int64", launch_cost(RowwiseOpRowCount::FixedWithPrefill(tokens_per_pool), 0, 8));
+        helper("pool_first_row", "two launches: first = row - (tokens_per_pool - 1); first = clamp_min(first, 0)", RowwiseOpCost { launch_count: 2, ..launch_cost(prefill, 8, 8) });
         // The broadcast operand counts at its broadcast size.
-        helper("pool_rows", "members = first[:, None] + offset[None, :]，[prefill 行数, tokens_per_pool] int64：gather_pools 的下标", launch_cost(prefill, 8 * tokens_per_pool, 8 * tokens_per_pool));
+        helper("pool_rows", "members = first[:, None] + offset[None, :], [prefill rows, tokens_per_pool] int64: the indices of gather_pools", launch_cost(prefill, 8 * tokens_per_pool, 8 * tokens_per_pool));
 
         // One gather for the key and one for gate_score.
         let pools = dsa::gather_pools("dsa.indexer.prefill_gather", index_key, gate_score, &self.indexer,
@@ -474,7 +474,7 @@ impl DsaAttentionBlock {
         let pool_keys = self.gather_prefill_pool_keys();
         self.score_and_expand_prefill(query, weights, pool_keys, token_indices, &self.indexer);
 
-        dsa::helper_launch("dsa.prefill_glue.short_positions_to_int32", "position.to(int32)，全部 prefill 行", launch_cost(short, 8, 4));
+        dsa::helper_launch("dsa.prefill_glue.short_positions_to_int32", "position.to(int32), all prefill rows", launch_cost(short, 8, 4));
         dsa::write_causal_indices("dsa.prefill_glue.short_causal_fill", token_indices, RowGroup::Prefill, causal_fill_cost(short));
     }
 
@@ -484,7 +484,7 @@ impl DsaAttentionBlock {
     fn select_shared_prefill(&self, query: Tensor, weights: Tensor, token_indices: Tensor) {
         let rows = RowwiseOpRowCount::Repacked { rows: DECODE_AND_SHARED_ROWS, row_bytes: 1, priced_row_bytes: 1 };
         let (index_heads, index_dim) = (self.index_heads.get(), self.index_head_dim.get());
-        dsa::helper_launch("dsa.shard_q.row_ids_to_int64", "row_ids.to(int64)，row_ids 是要取的行号（int32）。三次：下面每次按行取数之前各一次",
+        dsa::helper_launch("dsa.shard_q.row_ids_to_int64", "row_ids.to(int64), row_ids are the rows to take (int32). Three launches: one before each take by row below",
             RowwiseOpCost { launch_count: 3, ..launch_cost(RowwiseOpRowCount::Repacked { rows: DECODE_AND_SHARED_ROWS, row_bytes: 4, priced_row_bytes: INT64_CAST_PRICED_ROW_BYTES }, INT64_CAST_PRICED_ROW_BYTES, 2 * INT64_CAST_PRICED_ROW_BYTES) });
         let take = |name: &str, input: Tensor, cost: RowwiseOpCost| {
             let math = OpMath::SelectShardRows { rank_count: self.tensor_parallel_size, blocks_per_request: 2 * self.tensor_parallel_size };
@@ -495,7 +495,7 @@ impl DsaAttentionBlock {
         };
         let query = take("dsa.shard_q.query_rows", query, launch_cost(rows, index_heads * index_dim, index_heads * index_dim));
         let weights = take("dsa.shard_q.weight_rows", weights, repacked(DECODE_AND_SHARED_ROWS, 4 * index_heads));
-        dsa::helper_launch("dsa.shard_q.position_rows", "position[row_ids]，int64：下面的 position 都是取出来的这份", launch_cost(rows, 8, 8));
+        dsa::helper_launch("dsa.shard_q.position_rows", "position[row_ids], int64: every position below is this taken copy", launch_cost(rows, 8, 8));
         let pool_keys = self.gather_prefill_pool_keys();
         let indexer = KpoolIndexer { scores_every_prefill: true, ..self.indexer.clone() };
         dsl::on_batch(PREFILL_SHARE, || self.score_and_expand_prefill(query, weights, pool_keys, token_indices, &indexer));
@@ -511,12 +511,12 @@ impl DsaAttentionBlock {
     fn score_and_expand_prefill(&self, query: Tensor, weights: Tensor, pool_keys: Tensor, token_indices: Tensor, indexer: &KpoolIndexer) {
         let chunks = RowwiseOpRowCount::PrefillIndexerChunks(indexer.prefill_plan());
         let selected_pools = indexer.index_topk / indexer.tokens_per_pool;
-        dsa::helper_launch("dsa.prefill_glue.row_pool_counts", "visible = last_key - first_key：每行看得到的池数 (位置 + 1) // tokens_per_pool，int32", launch_cost(chunks, 8, 4));
-        dsa::helper_launch("dsa.prefill_glue.row_starts", "zeros_like(visible)：top-k 从每行 logits 的第 0 列看起。发射在打分之后、top-k 之前", launch_cost(chunks, 0, 4));
+        dsa::helper_launch("dsa.prefill_glue.row_pool_counts", "visible = last_key - first_key: the pools each row sees, (position + 1) // tokens_per_pool, int32", launch_cost(chunks, 8, 4));
+        dsa::helper_launch("dsa.prefill_glue.row_starts", "zeros_like(visible): top-k reads each row's logits from column 0. Launched after the scoring and before top-k", launch_cost(chunks, 0, 4));
         let pools = dsa::prefill_indexer("dsa.indexer", query, weights, pool_keys, indexer);
         let pools = dsa::pool_ids_to_int64("dsa.prefill_glue.pool_ids_to_int64", pools, RowGroup::Prefill, indexer, launch_cost(chunks, 4 * selected_pools, 8 * selected_pools));
-        dsa::helper_launch("dsa.prefill_glue.positions_to_int32", "position.to(int32)，这次打分的行", launch_cost(chunks, 8, 4));
-        dsa::helper_launch("dsa.prefill_glue.seq_lens_plus_one", "长度 = position + 1，int32：下面展开用", launch_cost(chunks, 4, 4));
+        dsa::helper_launch("dsa.prefill_glue.positions_to_int32", "position.to(int32), the rows scored here", launch_cost(chunks, 8, 4));
+        dsa::helper_launch("dsa.prefill_glue.seq_lens_plus_one", "length = position + 1, int32: for the expansion below", launch_cost(chunks, 4, 4));
         let expanded = dsa::expand_pools("dsa.indexer.prefill_expand_pools", pools, RowGroup::Prefill, indexer, self.expand_cost(chunks));
         dsa::write_token_indices("dsa.prefill_glue.topk_buffer_copy", expanded, token_indices, RowGroup::Prefill, self.buffer_copy_cost(chunks));
     }
@@ -532,7 +532,7 @@ impl DsaAttentionBlock {
 
         // With the fused projection the split launch has already written the decode rows into the indexer cache, reading int64 positions.
         let position_casts = if self.path.fused_hidden_projection { 1 } else { 2 };
-        dsa::helper_launch("dsa.glue.positions_to_int32", "position.to(int32)，decode 行。两次：一次给 kpool_decode_update，一次给展开（或写因果下标）；前者融合掉时只有后一次",
+        dsa::helper_launch("dsa.glue.positions_to_int32", "position.to(int32), decode rows. Two launches: one for kpool_decode_update, one for the expansion (or the causal indices); only the second when the update is fused",
             RowwiseOpCost { launch_count: position_casts, ..launch_cost(decode, 8, 4) });
         if !self.path.fused_hidden_projection {
             dsa::pooled_index_cache_update("dsa.indexer.kpool_decode_update", index_key, gate_score, &self.index_pools, indexer);
@@ -543,7 +543,7 @@ impl DsaAttentionBlock {
             Some(dsa_fused::pooled_topk_page_table("dsa.indexer.topk_page_table", pools, indexer, SELECTED_K))
         } else {
             let pools = dsa::pool_ids_to_int64("dsa.glue.pool_ids_to_int64", pools, RowGroup::Decode, indexer, launch_cost(selected, 4 * selected_pools, 8 * selected_pools));
-            dsa::helper_launch("dsa.glue.seq_lens_plus_one", "长度 = position + 1，int32：下面展开用", launch_cost(selected, 4, 4));
+            dsa::helper_launch("dsa.glue.seq_lens_plus_one", "length = position + 1, int32: for the expansion below", launch_cost(selected, 4, 4));
             let expanded = dsa::expand_pools("dsa.indexer.expand_pools", pools, RowGroup::Decode, indexer, self.expand_cost(selected));
             dsa::write_token_indices("dsa.glue.topk_buffer_copy", expanded, token_indices, RowGroup::Decode, self.buffer_copy_cost(selected));
             None
@@ -668,7 +668,7 @@ fn causal_fill_cost(rows: RowwiseOpRowCount) -> RowwiseOpCost {
 
 fn integer_sqrt(value: u32) -> u32 {
     let root = f64::from(value).sqrt().round() as u32;
-    assert_eq!(root * root, value, "softmax scale 需要平方数的 head dim");
+    assert_eq!(root * root, value, "the softmax scale needs a head dim that is a perfect square");
     root
 }
 
@@ -783,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib glm53_flash_tp::dsa -- --ignored"]
+    #[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib glm53_flash_tp::dsa -- --ignored"]
     fn metrics_match_golden() {
         let mut golden = Golden::open("glm53_flash_tp/dsa_metrics");
         let bridge = PerfApiBridge::new().unwrap();

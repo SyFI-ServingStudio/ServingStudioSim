@@ -126,7 +126,7 @@ fn parse(recording: &Recording, call_indices: &[usize], depth: usize) -> Vec<Ite
             Scope::Rank { region_id, .. } => {
                 let rank_of = |index: &usize| match recording.calls[*index].scopes[depth] {
                     Scope::Rank { rank_index, .. } => rank_index,
-                    Scope::Async { .. } => unreachable!("同一个区域里都是 rank"),
+                    Scope::Async { .. } => unreachable!("one region holds only ranks"),
                 };
                 let ranks = region.chunk_by(|left, right| rank_of(left) == rank_of(right)).map(|rank| parse(recording, rank, depth + 1)).collect();
                 Item::Ranks { region_id: *region_id, ranks }
@@ -281,19 +281,19 @@ impl Classifier<'_> {
         for item in items {
             let Item::Async { handle_id, stream, .. } = item else { continue };
             if stream.overlap != 1.0 && !windows.iter().any(|window| window.handle_id == *handle_id) {
-                contended_and_cut = Some((*handle_id, *stream, "没有在同一层 per_rank 里 wait".to_string()));
+                contended_and_cut = Some((*handle_id, *stream, "is not waited for at the same per_rank level".to_string()));
             }
         }
         if let Some((handle_id, stream, reason)) = contended_and_cut {
-            return Err(format!("stream {} 上从 {} 开始的 async 窗口有争用（overlap = {}），必须自成一体，但它{reason}。\
-                块之间不表示争用：把发出点和 wait 移到能嵌套的位置，或者用 overlap 为 1 的 stream", stream.name, self.first_call_name(handle_id), stream.overlap));
+            return Err(format!("the async window on stream {} that starts with {} has contention (overlap = {}) and must be self-contained, but it {reason}. \
+                Blocks have no contention between them: move the start and the wait so that the windows nest, or use a stream with overlap 1", stream.name, self.first_call_name(handle_id), stream.overlap));
         }
         Ok(items.iter().any(|item| self.is_cut(item)))
     }
 
     fn first_call_name(&self, handle_id: usize) -> &str {
         let first = self.recording.calls.iter().find(|call| async_scope_of(call).is_some_and(|(id, _)| id == handle_id));
-        &first.expect("async 区域至少有一个调用").name
+        &first.expect("an async region has at least one call").name
     }
 
     /// The windows that both start and complete in this list.
@@ -354,13 +354,13 @@ impl Classifier<'_> {
         for item in &items[window.issue_position + 1..window.wait_position] {
             match item {
                 Item::Ranks { region_id, .. } if self.split_regions.contains(region_id) => {
-                    return Some("跨过的 dsl::per_rank 区域里有跨越区域边界的发出或 wait".to_string());
+                    return Some("spans a dsl::per_rank region with a start or wait that crosses the region's boundary".to_string());
                 }
                 Item::Async { handle_id, .. } if verdict_of(*handle_id) != Some(true) => {
-                    return Some(format!("和从 {} 开始的 async 窗口交叉（重叠但不嵌套）", self.first_call_name(*handle_id)));
+                    return Some(format!("crosses the async window that starts with {} (overlaps without nesting)", self.first_call_name(*handle_id)));
                 }
                 Item::Wait { call_index, handle_id } if self.pending.completes[call_index].iter().any(|completed| verdict_of(*completed) != Some(true)) => {
-                    return Some(format!("和从 {} 开始的 async 窗口交叉（重叠但不嵌套）", self.first_call_name(*handle_id)));
+                    return Some(format!("crosses the async window that starts with {} (overlaps without nesting)", self.first_call_name(*handle_id)));
                 }
                 _ => {}
             }
@@ -371,11 +371,11 @@ impl Classifier<'_> {
                 let name = self.first_call_name(other.handle_id);
                 let (contended, other_contended) = (window.stream.overlap != 1.0, other.stream.overlap != 1.0);
                 if !window.contains(other) && !other.contains(window) {
-                    Some(format!("和从 {name} 开始的 async 窗口交叉（重叠但不嵌套）"))
+                    Some(format!("crosses the async window that starts with {name} (overlaps without nesting)"))
                 } else if window.stream.name == other.stream.name && !(window.same_beats(other) && window.stream.overlap == other.stream.overlap) {
-                    Some(format!("和从 {name} 开始的 async 窗口在同一条 stream 上重叠"))
+                    Some(format!("overlaps the async window that starts with {name} on the same stream"))
                 } else if window.same_beats(other) && contended && other_contended && window.stream.overlap != other.stream.overlap {
-                    Some(format!("和从 {name} 开始的 async 窗口同时发出、同时 wait，overlap 却不同"))
+                    Some(format!("starts and ends together with the async window that starts with {name}, but with another overlap"))
                 } else {
                     None
                 }
@@ -388,7 +388,7 @@ impl Classifier<'_> {
         let window = &windows[index];
         self.pending.backlog[&window.handle_id].iter()
             .find(|earlier| !windows.iter().zip(in_tree).any(|(other, verdict)| other.handle_id == **earlier && verdict.is_ok() && other.same_beats(window)))
-            .map(|earlier| format!("发出时同一条 stream 上还有从 {} 开始的工作没有等过", self.first_call_name(*earlier)))
+            .map(|earlier| format!("starts while its stream still has work, starting with {}, that was not waited for", self.first_call_name(*earlier)))
     }
 
     fn is_cut(&self, item: &Item) -> bool {
@@ -462,12 +462,12 @@ impl Classifier<'_> {
                 }
                 Item::Call(call_index) => TreePlan::Call(*call_index),
                 Item::Ranks { region_id, ranks } => TreePlan::Ranks { region_id: *region_id, ranks: ranks.iter().map(|rank| self.plan_tree(rank)).collect() },
-                Item::Wait { .. } => unreachable!("wait 在上面处理"),
+                Item::Wait { .. } => unreachable!("waits are handled above"),
             };
             open.last_mut().map_or(&mut finished, |window| &mut window.plan.main).push(plan);
         }
         Self::close_windows(waits.take(), &mut open, &mut finished);
-        assert!(open.is_empty(), "没有切口的一段里，窗口都应该结束");
+        assert!(open.is_empty(), "every window ends within a stretch without cuts");
         finished
     }
 
@@ -578,7 +578,7 @@ impl BlockPlan {
         match self.steps.as_slice() {
             [] => {}
             [PlannedStep::Stretch(tree)] => collect_scopes(recording, tree, &mut Vec::new(), &mut scopes)?,
-            _ => return Err("有 async 窗口不自成一体（没有 wait、交叉、跨 per_rank 边界，或同一条 stream 上有积压），程序不止一个块".to_string()),
+            _ => return Err("an async window is not self-contained (no wait, crossing, across a per_rank boundary, or behind a backlog on its stream), so the program has more than one block".to_string()),
         }
         Ok(scopes)
     }
@@ -623,7 +623,7 @@ fn collect_scopes(recording: &Recording, tree: &[TreePlan], path: &mut Vec<TreeS
                 kernel_calls(recording, std::slice::from_ref(plan), &mut calls);
                 let layer_of = |call_index: usize| (recording.calls[call_index].layer_index, recording.calls[call_index].micro_batch_index);
                 if let Some(&elsewhere) = calls.iter().find(|&&call_index| layer_of(call_index) != layer_of(calls[0])) {
-                    return Err(format!("stream {} 上从 {} 开始的 async 窗口跨层（{} 在另一层）", window.branches[0].0, recording.calls[calls[0]].name,
+                    return Err(format!("the async window on stream {} that starts with {} spans layers ({} is in another layer)", window.branches[0].0, recording.calls[calls[0]].name,
                         recording.calls[elsewhere].name));
                 }
                 let region_id = window.branches[0].1[0].0;
@@ -661,7 +661,7 @@ impl Classifier<'_> {
                     None => PlannedStep::Issue { handle_id: *handle_id, stream: stream.name, body: self.plan_tree(body) },
                     Some(window) => {
                         let main = self.plan_tree(&items[position..window.wait_position]);
-                        let Item::Wait { call_index, .. } = &items[window.wait_position] else { unreachable!("窗口在 wait 处结束") };
+                        let Item::Wait { call_index, .. } = &items[window.wait_position] else { unreachable!("a window ends at a wait") };
                         position = window.wait_position + 1;
                         let branches = vec![(stream.name, vec![(*handle_id, self.plan_tree(body))])];
                         PlannedStep::BackloggedWindow { stream: stream.name,
@@ -670,7 +670,7 @@ impl Classifier<'_> {
                 },
                 Item::Wait { call_index, handle_id } => PlannedStep::Wait { call_index: *call_index, handle_id: *handle_id },
                 Item::Ranks { ranks, .. } => PlannedStep::Ranks(ranks.iter().map(|rank| self.plan_steps(rank)).collect()),
-                Item::Call(_) => unreachable!("调用不是切口"),
+                Item::Call(_) => unreachable!("a call is not a cut"),
             });
         }
         steps
@@ -764,7 +764,7 @@ impl Lowering<'_> {
     }
 
     fn stream_index(&self, stream: &str) -> usize {
-        self.stream_names.iter().position(|name| name == stream).expect("stream 名都登记过")
+        self.stream_names.iter().position(|name| name == stream).expect("every stream name is registered")
     }
 
     /// Returns (block, the index of its tree's root among the DAG's nodes).

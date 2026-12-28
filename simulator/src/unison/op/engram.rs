@@ -77,7 +77,7 @@ impl BuiltOp for BuiltEngramLookupOp {
 /// to the residual stream [rows, hc_mult, hidden].
 pub fn engram_gate(name: &str, key_value: Tensor, residual_stream: Tensor, max_rows: u32) {
     let stream_info = dsl::tensor_info(residual_stream);
-    let [_, hc_mult, hidden] = stream_info.shape.as_slice() else { panic!("{name}: 残差流应为 [rows, hc_mult, hidden]") };
+    let [_, hc_mult, hidden] = stream_info.shape.as_slice() else { panic!("{name}: residual stream should be [rows, hc_mult, hidden]") };
     let description = EngramGateOpDescription {
         config: EngramGateKernelConfig {
             backends: Vec::new(),

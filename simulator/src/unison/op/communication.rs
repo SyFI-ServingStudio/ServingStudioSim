@@ -64,7 +64,7 @@ pub fn all_gather_as_all_reduce(name: &str, shard: Tensor, group: CommunicationG
     let shard_info = dsl::tensor_info(shard);
     let full_width = shard_info.last_fixed_dimension().clone() * group.rank_count;
     let full_bytes_per_row = u64::from(full_width.get()) * u64::from(shard_info.dtype.size_bytes());
-    assert!(full_bytes_per_row % 2 == 0, "{name}: 每行 {full_bytes_per_row} 字节不能平分");
+    assert!(full_bytes_per_row % 2 == 0, "{name}: {full_bytes_per_row} bytes per row cannot be halved");
     let op_description = AllReduceOpDescription {
         config: AllReduceKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric },
         row_count_source: shard_info.row_count_source(),
@@ -293,7 +293,7 @@ impl BuiltOp for BuiltAllReduceOp {
 fn fixed_bytes(name: &str, shape: &[Extent], dtype: DType) -> u64 {
     let elements: u64 = shape.iter().map(|extent| match extent {
         Extent::Fixed(dim) => u64::from(dim.get()),
-        Extent::BatchRows(source) | Extent::BatchRowsOn(source, _) => panic!("{name}: 训练通信的消息应是常数 shape，这一维是每迭代的 {source:?}"),
+        Extent::BatchRows(source) | Extent::BatchRowsOn(source, _) => panic!("{name}: a training message should have a constant shape, but this dimension is the per-iteration {source:?}"),
     }).product();
     elements * u64::from(dtype.size_bytes())
 }
@@ -311,7 +311,7 @@ fn element_count(shape: &[Extent]) -> Option<u64> {
 pub fn all_gather(name: &str, local: Tensor, full_shape: Vec<Extent>, group: CommunicationGroup) -> Tensor {
     let local_info = dsl::tensor_info(local);
     if let (Some(local_elements), Some(full_elements)) = (element_count(&local_info.shape), element_count(&full_shape)) {
-        assert_eq!(local_elements * u64::from(group.rank_count), full_elements, "{name}: {} 的元素数 × {} 个 rank 应等于完整的元素数", local_info.name, group.rank_count);
+        assert_eq!(local_elements * u64::from(group.rank_count), full_elements, "{name}: elements of {} × {} ranks should equal the full element count", local_info.name, group.rank_count);
     }
     let op_description = AllGatherOpDescription {
         config: AllGatherKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric },
@@ -325,14 +325,14 @@ pub fn all_gather(name: &str, local: Tensor, full_shape: Vec<Extent>, group: Com
 /// [elements / rank count]; returns the full weights in order (new temporaries, the shard's dtype). One kernel per call; the message is the
 /// sum of their bytes. Shard elements × rank count must equal the full shape's (divisibility is checked before build).
 pub fn all_gather_parameters(name: &str, shards: &[(Tensor, Vec<Dim>)], group: CommunicationGroup) -> Vec<Tensor> {
-    assert!(!shards.is_empty(), "{name}: 至少一个分片");
+    assert!(!shards.is_empty(), "{name}: needs at least one shard");
     let mut message_size_bytes = 0;
     let mut outputs = Vec::new();
     for (shard, full_shape) in shards {
         let shard_info = dsl::tensor_info(*shard);
         let full_elements: u64 = full_shape.iter().map(|dim| u64::from(dim.get())).product();
         assert_eq!(shard_info.fixed_element_count() * u64::from(group.rank_count), full_elements,
-            "{name}: {} 的元素数 × {} 个 rank 应等于完整 shape {:?} 的元素数", shard_info.name, group.rank_count, full_shape);
+            "{name}: elements of {} × {} ranks should equal the elements of the full shape {:?}", shard_info.name, group.rank_count, full_shape);
         message_size_bytes += full_elements * u64::from(shard_info.dtype.size_bytes());
         let local_name = dsl::strip_layer_prefix(&shard_info.name).trim_end_matches(".shard").to_string();
         outputs.push(NewOutput { name: format!("{name}.{local_name}"), shape: full_shape.iter().cloned().map(Extent::Fixed).collect(), dtype: shard_info.dtype });
@@ -368,17 +368,17 @@ pub fn reduce_scatter(name: &str, full: Tensor, local_shape: Vec<Extent>, group:
 /// shards[i]; this rank's part of the sum is added into shards[i]'s resident fp32 gradient buffer (accumulated over micro-batches, so the
 /// old value is read too). The message is the sum of all full gradients' bytes.
 pub fn reduce_scatter_gradients(name: &str, full_gradients: &[Tensor], shards: &[Tensor], group: CommunicationGroup) {
-    assert_eq!(full_gradients.len(), shards.len(), "{name}: 每个分片一个完整梯度");
-    assert!(!shards.is_empty(), "{name}: 至少一个分片");
+    assert_eq!(full_gradients.len(), shards.len(), "{name}: needs one full gradient per shard");
+    assert!(!shards.is_empty(), "{name}: needs at least one shard");
     let mut message_size_bytes = 0;
     let mut reads = Vec::new();
     let mut writes = Vec::new();
     for (full_gradient, shard) in full_gradients.iter().zip(shards) {
         let full_info = dsl::tensor_info(*full_gradient);
         let buffer = dsl::parameter_gradient_buffer(*shard);
-        assert_eq!(full_info.dtype, DType::Fp32, "{name}: 完整梯度 {} 应是 fp32", full_info.name);
+        assert_eq!(full_info.dtype, DType::Fp32, "{name}: full gradient {} should be fp32", full_info.name);
         assert_eq!(full_info.fixed_element_count(), dsl::tensor_info(buffer).fixed_element_count() * u64::from(group.rank_count),
-            "{name}: {} 的元素数应是分片的 {} 倍", full_info.name, group.rank_count);
+            "{name}: {} should have the shard's element count × {}", full_info.name, group.rank_count);
         message_size_bytes += fixed_bytes(name, &full_info.shape, full_info.dtype);
         reads.extend([*full_gradient, buffer]);
         writes.push(buffer);
@@ -411,7 +411,7 @@ pub fn all_reduce_gradients(name: &str, gradient_buffers: &[Tensor], group: Comm
 /// scalars × 4 bytes.
 pub fn all_reduce_scalars(name: &str, scalars: &[Tensor], group: CommunicationGroup) -> Tensor {
     for scalar in scalars {
-        assert_eq!(dsl::tensor_info(*scalar).fixed_element_count(), 1, "{name}: {} 不是标量", dsl::tensor_info(*scalar).name);
+        assert_eq!(dsl::tensor_info(*scalar).fixed_element_count(), 1, "{name}: {} is not a scalar", dsl::tensor_info(*scalar).name);
     }
     let op_description = AllReduceFixedShapeOpDescription {
         config: AllReduceKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric },

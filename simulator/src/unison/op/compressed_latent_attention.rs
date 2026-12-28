@@ -89,7 +89,7 @@ pub enum CompressedEntry {
 /// tensor, so there is no output.
 pub fn kv_compress_store(name: &str, projected: Tensor, entry: CompressedEntry, compress_ratio: u32, head_dim: Dim, rope_dim: Dim, block_size: u32) {
     let info = dsl::tensor_info(projected);
-    assert_eq!(info.last_fixed_dimension().get() % head_dim.get(), 0, "{name}: 投影宽度应为 head_dim 的整数倍");
+    assert_eq!(info.last_fixed_dimension().get() % head_dim.get(), 0, "{name}: projection width should be a multiple of head_dim");
     let (cache_dtype, scale_format) = match entry {
         CompressedEntry::Latent => ("fp8_ds_mla", "ue8m0"),
         CompressedEntry::IndexKey => ("fp8_indexer", "fp32_per_token"),

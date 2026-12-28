@@ -59,7 +59,7 @@ pub fn build_attention(model_name: String, model: &MoeModelCfg, parallel: &Qwen3
 
 impl UnisonQwen3AttnLayerwiseModel {
     fn batch(&self, input: &AttnArchInput) -> IterationBatch {
-        assert_eq!(input.groups.len(), 1, "{}: 一个 attention 副本只有一个组", self.name);
+        assert_eq!(input.groups.len(), 1, "{}: an attention replica has exactly one group", self.name);
         IterationBatch::from_group(&input.groups[0])
     }
 }
@@ -173,21 +173,21 @@ pub struct UnisonQwen3FfnLayerwiseModel {
 /// bf16.
 pub fn build_ffn_bf16(model_name: String, model: &MoeModelCfg, parallel: &Qwen3FfnMoeParallel, routing: &RoutingDistribution, bridge: &PerfApiBridge)
     -> Result<UnisonQwen3FfnLayerwiseModel, BuildError> {
-    assert!(!model.fp8, "bf16 部署不接受 fp8 权重");
+    assert!(!model.fp8, "the bf16 deployment does not take fp8 weights");
     build_ffn(model_name, model, (parallel.attn_tp_size, parallel.ep_size, parallel.nvl_num_gpu), &parallel.gpu_name, routing, bridge)
 }
 
 /// fp8.
 pub fn build_ffn_fp8(model_name: String, model: &MoeModelCfg, parallel: &Qwen3Fp8FfnMoeParallel, routing: &RoutingDistribution, bridge: &PerfApiBridge)
     -> Result<UnisonQwen3FfnLayerwiseModel, BuildError> {
-    assert!(model.fp8, "fp8 部署要求 fp8 权重");
+    assert!(model.fp8, "the fp8 deployment needs fp8 weights");
     build_ffn(model_name, model, (parallel.attn_tp_size, parallel.ep_size, parallel.nvl_num_gpu), &parallel.gpu_name, routing, bridge)
 }
 
 fn build_ffn(model_name: String, model: &MoeModelCfg, (attn_tp_size, ep_size, nvl_num_gpu): (u16, u16, u16), gpu_name: &str, routing: &RoutingDistribution, bridge: &PerfApiBridge)
     -> Result<UnisonQwen3FfnLayerwiseModel, BuildError> {
-    assert!(ep_size % attn_tp_size == 0, "ep {ep_size} 应是 attention tp {attn_tp_size} 的整数倍");
-    assert_eq!(routing.num_experts(), model.num_experts.get(), "路由分布和模型的专家数不同");
+    assert!(ep_size % attn_tp_size == 0, "ep {ep_size} should be a multiple of attention tp {attn_tp_size}");
+    assert_eq!(routing.num_experts(), model.num_experts.get(), "the routing distribution and the model have different expert counts");
     let expert_count = model.num_experts.get();
     // The exchange follows the routing, but the experts' load is always priced with a uniform distribution.
     let uniform_ppm = vec![RoutingDistribution::TOTAL_PPM / expert_count; expert_count as usize];
@@ -241,7 +241,7 @@ fn build_ffn(model_name: String, model: &MoeModelCfg, (attn_tp_size, ep_size, nv
 impl UnisonQwen3FfnLayerwiseModel {
     fn eval(&self, program: &CompiledProgram, input: &FfnArchInput, slots: &mut Vec<LeafMetrics>, scratch: &mut Vec<LeafMetrics>, inputs: Option<&mut Vec<SlotInput>>)
         -> LeafMetrics {
-        assert_eq!(input.tokens_per_group.len(), usize::from(self.dp_groups), "{}: 组数不对", self.name);
+        assert_eq!(input.tokens_per_group.len(), usize::from(self.dp_groups), "{}: wrong number of groups", self.name);
         let groups = input.tokens_per_group.iter().map(|&token_count| IterationBatch { token_count, padded_token_count: token_count, ..Default::default() }).collect();
         let batch = self.experts.with_expert_ranks(IterationBatch::from_rank_batches(groups));
         match inputs {

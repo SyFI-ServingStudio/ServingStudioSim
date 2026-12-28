@@ -36,7 +36,7 @@ pub fn dense_attention(name: &str, query: Tensor, keys_and_values: Tensor, heads
     let rows = Extent::BatchRows(RowCountSource::PrefillTokens);
     dsl::expect_shape(name, query, &[rows.clone(), Extent::Fixed(heads.heads.clone() * heads.key_dim.clone())]);
     let key_value_width = heads.heads.get() * (heads.key_dim.get() + heads.value_dim.get());
-    assert_eq!(keys_and_values.last_dim().get(), key_value_width, "{name}: 每行应是逐头的 key ‖ value");
+    assert_eq!(keys_and_values.last_dim().get(), key_value_width, "{name}: each row should be key ‖ value per head");
     let op_description = DenseAttentionOpDescription {
         config: ContiguousVarlenAttentionKernelConfig {
             backends: Vec::new(),

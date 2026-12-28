@@ -25,7 +25,7 @@ use crate::unison::op::kda::{check_core_inputs, state_heads};
 /// Tokens per segment: local tokens / segments (the two zigzag blocks are equally long).
 fn segment_length(batch: &IterationBatch, row_count_source: RowCountSource, segments_per_rank: u32) -> u32 {
     let tokens = batch.resolve_row_count(row_count_source);
-    assert_eq!(tokens % segments_per_rank, 0, "本地 {tokens} 个 token 不能平分成 {segments_per_rank} 段");
+    assert_eq!(tokens % segments_per_rank, 0, "{tokens} local tokens cannot be split evenly into {segments_per_rank} segments");
     tokens / segments_per_rank
 }
 
@@ -113,7 +113,7 @@ pub fn kda_chunk_train_forward(name: &str, query: Tensor, key: Tensor, value: Te
     let query_info = dsl::tensor_info(query);
     let num_heads = beta.last_dim();
     let width = query.last_dim();
-    assert_eq!(width.get() % num_heads.get(), 0, "{name}: query 宽度 {} 不是头数 {} 的整数倍", width.get(), num_heads.get());
+    assert_eq!(width.get() % num_heads.get(), 0, "{name}: query width {} is not a multiple of the head count {}", width.get(), num_heads.get());
     let head_dim = width / num_heads.clone();
     check_core_inputs(name, &[query, key, value, gate], beta, &num_heads, &head_dim);
     let op_description = KdaChunkTrainForwardOpDescription {

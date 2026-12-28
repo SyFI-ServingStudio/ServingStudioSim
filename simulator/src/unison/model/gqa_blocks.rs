@@ -44,8 +44,8 @@ impl GqaShape {
     /// Column-parallel QKV: each rank holds query_heads/tp query heads and kv_heads/tp KV heads; hidden is not sharded.
     pub fn sharded_heads(query_heads: &Dim, kv_heads: &Dim, head_dim: &Dim, tensor_parallel_size: &Dim) -> AttentionHeads {
         let tp_size = tensor_parallel_size.get();
-        assert!(query_heads.get() % tp_size == 0, "query 头数 {query_heads} 不能被 tp {tp_size} 整除");
-        assert!(kv_heads.get() % tp_size == 0, "KV 头数 {kv_heads} 不能被 tp {tp_size} 整除");
+        assert!(query_heads.get() % tp_size == 0, "{query_heads} query heads are not divisible by tp {tp_size}");
+        assert!(kv_heads.get() % tp_size == 0, "{kv_heads} KV heads are not divisible by tp {tp_size}");
         AttentionHeads {
             query_heads: query_heads.clone() / tensor_parallel_size.clone(),
             kv_heads: kv_heads.clone() / tensor_parallel_size.clone(),
@@ -136,7 +136,7 @@ pub struct SwigluMlpBlock {
 
 impl SwigluMlpBlock {
     pub fn new(weight_prefix: &str, hidden: &Dim, intermediate: &Dim, dtype: DType, tensor_parallel_size: &Dim, tensor_parallel: CommunicationGroup) -> Self {
-        assert!(intermediate.get() % tensor_parallel_size.get() == 0, "intermediate {intermediate} 不能被 tp {} 整除", tensor_parallel_size.get());
+        assert!(intermediate.get() % tensor_parallel_size.get() == 0, "intermediate {intermediate} is not divisible by tp {}", tensor_parallel_size.get());
         let intermediate = intermediate.clone() / tensor_parallel_size.clone();
         SwigluMlpBlock {
             post_norm: dsl::parameter(&format!("{weight_prefix}.post_norm.weight"), vec![hidden.clone()], dtype),

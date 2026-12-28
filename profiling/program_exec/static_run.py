@@ -83,7 +83,9 @@ def without_unnamed_launches(program: Program) -> tuple[Program, list[str]]:
         if not call.is_placeholder:
             continue
         if call.reads or call.writes:
-            raise program_ir.ProgramError(f"{call.label} 有操作数，但没有真实 kernel 的适配器")
+            raise program_ir.ProgramError(
+                f"{call.label} has operands, but no adapter for its real kernel"
+            )
         skipped.append(call.label)
     calls = tuple(call for call in program.calls if not call.is_placeholder)
     return dataclasses.replace(program, calls=calls), skipped
@@ -415,7 +417,7 @@ def run(request: Mapping[str, Any], save: Callable[[dict[str, Any]], None]) -> b
     program, skipped = without_unnamed_launches(engine_scale_layout(program))
     listing = static.Listing.of(request["listing"], document)
     if torch.cuda.get_device_name() != program.gpu_name:
-        raise RuntimeError(f"IR 是给 {program.gpu_name} 导出的")
+        raise RuntimeError(f"the IR was exported for {program.gpu_name}")
     torch.zeros(1, device="cuda")
     result: dict[str, Any] = {
         "environment": _environment(torch), "rows": program.batch.tokens,
@@ -611,7 +613,7 @@ def main() -> None:
         raise SystemExit(1) from None
     _log(f"ok={ok}")
     if not ok:
-        raise SystemExit("有核对没通过，见输出")
+        raise SystemExit("a check failed, see the output")
 
 
 if __name__ == "__main__":

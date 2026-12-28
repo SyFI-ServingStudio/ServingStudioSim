@@ -71,9 +71,9 @@ pub fn marlin_expert_fc2(name: &str, activated: Tensor, blocks: Tensor, weight: 
 
 fn marlin_gemm(name: &str, fc_role: Mxfp4MarlinMoeFcRole, weight: Tensor, input_width: &Dim, dtype: DType, rows: RowCountSource, experts: &LocalExperts) -> SingleLaunch<Mxfp4MarlinMoeGemmSpec, Rows> {
     let weight_info = dsl::tensor_info(weight);
-    let [local_experts, n, k] = weight_info.shape.as_slice() else { panic!("{name}: {} 应为 [专家, n, k]", weight_info.name) };
-    assert_eq!(local_experts.fixed().get() as usize, experts.popularity_ppm.len(), "{name}: 权重的专家数和热度的长度不同");
-    assert_eq!(k.fixed(), input_width, "{name}: 内维不匹配");
+    let [local_experts, n, k] = weight_info.shape.as_slice() else { panic!("{name}: {} must be [experts, n, k]", weight_info.name) };
+    assert_eq!(local_experts.fixed().get() as usize, experts.popularity_ppm.len(), "{name}: the weight's expert count differs from the popularity's length");
+    assert_eq!(k.fixed(), input_width, "{name}: inner dimensions do not match");
     SingleLaunch {
         config: Mxfp4MarlinMoeGemmKernelConfig {
             backends: Vec::new(),
@@ -98,7 +98,7 @@ impl LaunchRule<Mxfp4MarlinMoeGemmSpec> for Rows {
 /// Clamped SwiGLU: gate_up [rows, 2·intermediate] → [rows, intermediate].
 pub fn clamped_swiglu(name: &str, gate_up: Tensor, intermediate: Dim, limit: Option<f64>) -> Tensor {
     let info = dsl::tensor_info(gate_up);
-    assert_eq!(info.last_fixed_dimension().get(), 2 * intermediate.get(), "{name}: {} 的宽度应为 2·intermediate", info.name);
+    assert_eq!(info.last_fixed_dimension().get(), 2 * intermediate.get(), "{name}: {} must be 2·intermediate wide", info.name);
     let description = SingleLaunch::<ClampedSwigluSpec, _> {
         config: ClampedSwigluKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), hidden_dim: intermediate.clone(), dtype: info.dtype },
         rule: Rows(info.row_count_source()),
@@ -116,7 +116,7 @@ impl LaunchRule<ClampedSwigluSpec> for Rows {
 /// Weighted sum of each row's top_k outputs: [rows, top_k, hidden] → [rows, hidden].
 pub fn sum_expert_outputs(name: &str, expert_outputs: Tensor, weights: Tensor) -> Tensor {
     let info = dsl::tensor_info(expert_outputs);
-    let [rows, top_k, hidden] = info.shape.as_slice() else { panic!("{name}: {} 应为 [rows, top_k, hidden]", info.name) };
+    let [rows, top_k, hidden] = info.shape.as_slice() else { panic!("{name}: {} must be [rows, top_k, hidden]", info.name) };
     let description = SingleLaunch::<MoeSumSpec, _> {
         config: MoeSumKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), top_k: top_k.fixed().get(), hidden_dim: hidden.fixed().clone(), dtype: info.dtype },
         rule: Rows(rows.row_count_source()),

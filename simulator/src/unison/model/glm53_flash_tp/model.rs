@@ -234,11 +234,11 @@ impl Glm53Flash {
         let num_experts = Dim::param("routed_experts", model.n_routed_experts);
         let moe_intermediate = Dim::param("moe_intermediate", model.moe_intermediate_size);
         let moe_partition = if parallel.enable_expert_parallel {
-            assert!(model.n_routed_experts % tp_size == 0, "专家数 {} 不能被 EP {tp_size} 整除", model.n_routed_experts);
+            assert!(model.n_routed_experts % tp_size == 0, "experts {} must be divisible by EP {tp_size}", model.n_routed_experts);
             MoePartition { ep_size: tp_size, local_expert_count: num_experts.clone() / tensor_parallel_size.clone(), routed_intermediate_width: moe_intermediate.clone(),
                 shared_intermediate_width: moe_intermediate.clone() * model.n_shared_experts / tensor_parallel_size.clone() }
         } else {
-            assert!(model.moe_intermediate_size % tp_size == 0, "moe intermediate {} 不能被 TP {tp_size} 整除", model.moe_intermediate_size);
+            assert!(model.moe_intermediate_size % tp_size == 0, "moe intermediate {} must be divisible by TP {tp_size}", model.moe_intermediate_size);
             MoePartition { ep_size: 1, local_expert_count: num_experts.clone(), routed_intermediate_width: moe_intermediate.clone() / tensor_parallel_size.clone(),
                 shared_intermediate_width: moe_intermediate.clone() * model.n_shared_experts / tensor_parallel_size.clone() }
         };
@@ -274,7 +274,7 @@ impl Glm53Flash {
                 DecoderLayerBlock { attention_mhc, attention, ffn_mhc, ffn }
             })
             .collect();
-        assert!(model.vocab_size % tp_size == 0, "vocab {} 不能被 TP {tp_size} 整除", model.vocab_size);
+        assert!(model.vocab_size % tp_size == 0, "vocab {} must be divisible by TP {tp_size}", model.vocab_size);
         Glm53Flash {
             embedding: dsl::parameter("embedding.weight", vec![Dim::param("vocab", model.vocab_size) / tensor_parallel_size.clone(), hidden.clone()], DType::Bf16),
             layers,
@@ -364,7 +364,7 @@ impl Glm53Flash {
             residual_stream = next_residual_stream;
             previous = Some(output);
         }
-        (residual_stream, previous.expect("至少一层"))
+        (residual_stream, previous.expect("at least one layer"))
     }
 
     fn output_head(&self, residual_stream: Tensor, PendingPost { output, mix }: PendingPost) {
@@ -456,7 +456,7 @@ pub fn build_layer_range(model: &Glm53FlashModelCfg, parallel: &Glm53FlashVllmPa
     call_backends: &[(&str, &'static str)], bridge: &PerfApiBridge)
     -> Result<(Recording, CompiledProgram), BuildError> {
     if layers.is_empty() || layers.end > model.num_layers {
-        return Err(BuildError::InvalidProgram { program: LAYER_RANGE_PROGRAM.to_string(), reason: format!("模型有 {} 层，不能取第 {layers:?} 层", model.num_layers) });
+        return Err(BuildError::InvalidProgram { program: LAYER_RANGE_PROGRAM.to_string(), reason: format!("the model has {} layers, cannot take layers {layers:?}", model.num_layers) });
     }
     let recording = dsl::record(&parallel.gpu_name, || {
         dsl::provide_row_counts(query_shard::PROVIDED_ROW_COUNTS);
@@ -639,7 +639,7 @@ mod tests {
     fn assert_path(context: &str, evaluated: &Evaluated, expected: &ExpectedPath) {
         for (kind, runs) in [("dsa_paged_mqa_logits_decode", expected.decode_indexer), ("dsa_persistent_topk_decode", expected.decode_indexer),
             ("kda_chunk_prefill", expected.chunk_prefill), ("kda_recurrent_decode", expected.recurrent_decode)] {
-            assert_eq!(evaluated.kind_ran(kind), runs, "{context}: {kind} 应{}", if runs { "发射" } else { "写零" });
+            assert_eq!(evaluated.kind_ran(kind), runs, "{context}: {kind} should {}", if runs { "launch" } else { "write zero" });
         }
     }
 
@@ -655,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
+    #[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
     fn metrics_match_golden() {
         let mut golden = Golden::open("glm53_flash_tp/metrics").ignoring_idle_slots();
         let bridge = PerfApiBridge::new().unwrap();
@@ -691,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
+    #[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
     fn short_decode_metrics_match_golden() {
         let mut golden = Golden::open("glm53_flash_tp/short_decode_metrics").ignoring_idle_slots();
         let bridge = PerfApiBridge::new().unwrap();
@@ -708,7 +708,7 @@ mod tests {
     /// Splitting prefill queries by token: where the rule applies the iteration gains two exchanges and sparse attention runs all heads;
     /// elsewhere it equals ByHeads.
     #[test]
-    #[ignore = "需要 profile.db（含 TP4、每 rank 16 头的 sparse_mla_shard_q 行）和 Python perf_api"]
+    #[ignore = "needs profile.db (with sparse_mla_shard_q rows for TP4, 16 heads per rank) and the Python perf_api"]
     fn sharding_the_prefill_query_shortens_long_prefills() {
         let bridge = PerfApiBridge::new().unwrap();
         let (model, mut parallel) = (model_cfg(), parallel(4, true));
@@ -754,7 +754,7 @@ mod tests {
     /// Predicate false: every slot is there with zero metrics, one recorded Input per slot equal to the executed one, and zeros also
     /// without recording Inputs. Predicate true: slot by slot the same as without the when.
     #[test]
-    #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
+    #[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
     fn compound_ops_under_when() {
         let bridge = PerfApiBridge::new().unwrap();
         let backend_defaults = backend_defaults(model_cfg().quant);
@@ -765,9 +765,9 @@ mod tests {
         let skipped = compile(&record_network(Some(&never)));
         let taken = compile(&record_network(Some(&never.negated())));
         let manifest = plain.manifest();
-        assert_eq!(skipped.manifest().slots, manifest.slots, "包进 when 不改变 slot");
+        assert_eq!(skipped.manifest().slots, manifest.slots, "wrapping in when does not change the slots");
         for compound_slot in ["dsa.sparse_mla.prefill", "dsa.indexer.topk_prefill", "final_mhc_post"] {
-            assert!(manifest.slots.iter().any(|slot| slot.name.ends_with(compound_slot)), "程序里应有 {compound_slot}");
+            assert!(manifest.slots.iter().any(|slot| slot.name.ends_with(compound_slot)), "the program should have {compound_slot}");
         }
         for (batch_name, batch) in batches() {
             let batch = IterationBatch::from_group(&batch.groups[0]).with_graph_padding(&capture_sizes());
@@ -776,18 +776,18 @@ mod tests {
 
             let (mut skipped_slots, mut skipped_inputs) = (Vec::new(), Vec::new());
             let skipped_total = skipped.eval_with_inputs(&batch, &mut skipped_slots, &mut scratch, &mut skipped_inputs);
-            assert_eq!(skipped_inputs.len(), skipped.n_slots(), "{batch_name}: 记录模式下每个 slot 一个 Input");
+            assert_eq!(skipped_inputs.len(), skipped.n_slots(), "{batch_name}: one recorded Input per slot");
             for (index, metrics) in skipped_slots.iter().enumerate() {
-                assert!(metrics.m.time_ms == 0.0 && metrics.m.flops == 0.0 && metrics.m.bytes == 0.0, "{batch_name} slot {index} {} 应为零", manifest.slots[index].name);
+                assert!(metrics.m.time_ms == 0.0 && metrics.m.flops == 0.0 && metrics.m.bytes == 0.0, "{batch_name} slot {index} {} should be zero", manifest.slots[index].name);
             }
-            assert_eq!(skipped_total.m.time_ms, 0.0, "{batch_name} 总时间");
+            assert_eq!(skipped_total.m.time_ms, 0.0, "{batch_name} total time");
             for (index, (expected, actual)) in plain_inputs.iter().zip(&skipped_inputs).enumerate() {
                 assert_eq!(serde_json::to_string(expected).unwrap(), serde_json::to_string(actual).unwrap(),
-                    "{batch_name} slot {index} {}: 不成立时记录的 Input 应与执行时相同", manifest.slots[index].name);
+                    "{batch_name} slot {index} {}: the Input recorded when the predicate is false should equal the executed one", manifest.slots[index].name);
             }
             let mut unrecorded_slots = Vec::new();
             skipped.eval(&batch, &mut unrecorded_slots, &mut scratch);
-            assert!(unrecorded_slots.iter().all(|metrics| metrics.m.time_ms == 0.0 && metrics.m.flops == 0.0 && metrics.m.bytes == 0.0), "{batch_name}: 不记录 Input 时也写零");
+            assert!(unrecorded_slots.iter().all(|metrics| metrics.m.time_ms == 0.0 && metrics.m.flops == 0.0 && metrics.m.bytes == 0.0), "{batch_name}: writes zero without recording Inputs too");
 
             let (mut taken_slots, mut taken_inputs) = (Vec::new(), Vec::new());
             let taken_total = taken.eval_with_inputs(&batch, &mut taken_slots, &mut scratch, &mut taken_inputs);
@@ -796,9 +796,9 @@ mod tests {
                 assert_eq!((expected.m.time_ms, expected.m.flops, expected.m.bytes, expected.backend_index),
                     (actual.m.time_ms, actual.m.flops, actual.m.bytes, actual.backend_index), "{context}");
             }
-            assert_eq!(serde_json::to_string(&taken_inputs).unwrap(), serde_json::to_string(&plain_inputs).unwrap(), "{batch_name}: 成立时 Input 与不包 when 相同");
-            assert_eq!(plain_total.m.time_ms, taken_total.m.time_ms, "{batch_name} 总时间");
-            println!("{batch_name:12} {} slots  when 成立 {:.4} ms  不成立 {:.4} ms", skipped.n_slots(), taken_total.m.time_ms, skipped_total.m.time_ms);
+            assert_eq!(serde_json::to_string(&taken_inputs).unwrap(), serde_json::to_string(&plain_inputs).unwrap(), "{batch_name}: with a true predicate the Inputs equal those without when");
+            assert_eq!(plain_total.m.time_ms, taken_total.m.time_ms, "{batch_name} total time");
+            println!("{batch_name:12} {} slots  when true {:.4} ms  false {:.4} ms", skipped.n_slots(), taken_total.m.time_ms, skipped_total.m.time_ms);
         }
     }
 
@@ -808,11 +808,11 @@ mod tests {
         let recording = record_network(None);
         let batch = IterationBatch::from_group(&batches()[0].1.groups[0]).with_graph_padding(&capture_sizes());
         let memory = report::program_memory(&recording, recording.program_index("forward"), &batch);
-        let report::MemoryAccuracy::Approximate { reasons } = &memory.accuracy else { panic!("GLM TP 的内存时间线应标为近似") };
+        let report::MemoryAccuracy::Approximate { reasons } = &memory.accuracy else { panic!("the GLM TP memory timeline should be marked approximate") };
         for structure in ["dsl::when", "dsl::select", "dsl::start_async", "dsl::per_rank"] {
-            assert!(reasons.iter().any(|reason| reason.contains(structure)), "原因里应有 {structure}：{reasons:?}");
+            assert!(reasons.iter().any(|reason| reason.contains(structure)), "the reasons should have {structure}: {reasons:?}");
         }
-        println!("GLM TP forward 峰值 {:.0} MiB，{}", report::mib(memory.peak), memory.accuracy);
+        println!("GLM TP forward peak {:.0} MiB, {}", report::mib(memory.peak), memory.accuracy);
     }
 
 }

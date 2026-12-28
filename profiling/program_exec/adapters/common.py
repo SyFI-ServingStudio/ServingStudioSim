@@ -57,7 +57,10 @@ class TorchLinear(Adapter):
 @register
 class DeepGemmFp8(Adapter):
     kind, backend = "single_gemm", "deepgemm"
-    supplies = ("输入的 packed UE8M0 scale（由上游量化 kernel 产生）", "权重的 128×128 block scale")
+    supplies = (
+        "the input's packed UE8M0 scale (from the upstream quantization kernel)",
+        "the weight's 128×128 block scale",
+    )
 
     def shapes(self, args):
         m, n, k = args["m"], args["n"], args["k"]
@@ -123,14 +126,14 @@ class GemmFp32Output(Adapter):
 def expect_scale(value: Value, scale_format: str) -> None:
     if value.aux.get("scale_format") != scale_format:
         raise ProgramError(
-            f"要 {scale_format} 的 scale，上游给的是 {value.aux.get('scale_format')}"
+            f"needs a {scale_format} scale, upstream gives {value.aux.get('scale_format')}"
         )
 
 
 @register
 class Fp8GroupQuant(Adapter):
     kind, backend = "fp8_per_token_group_quant", "vllm_cuda"
-    supplies = ("量化 scale 输出（IR 只有量化后的数据）",)
+    supplies = ("the quantization scale output (the IR has only the quantized data)",)
 
     def shapes(self, args):
         shape = (args["num_tokens"], args["hidden_size"])
@@ -168,10 +171,13 @@ class Fp8GroupQuant(Adapter):
 class MhcFusedPostPre(Adapter):
     kind, backend = "mhc_fused_post_pre_rms_norm", "vllm_tilelang"
     supplies = (
-        "程序开头那一份 post mix / comb mix（用参考实现算）",
-        "mHC 的 fn、hc_scale、hc_base 参数和 RMSNorm 权重的值",
+        "the first post mix / comb mix of the program (from the reference implementation)",
+        "values of mHC's fn, hc_scale, hc_base and of the RMSNorm weight",
     )
-    notes = ("eps、sinkhorn 次数用 runner 的常数（norm eps 1e-6），不是 IR 的 math；只影响数值",)
+    notes = (
+        "eps and sinkhorn iterations are the runner's constants (norm eps 1e-6), not the IR's "
+        "math; this affects only values",
+    )
 
     def shapes(self, args):
         tokens, hidden, dtype = args["num_tokens"], args["hidden_size"], args["hidden_dtype"]
@@ -238,12 +244,13 @@ class Fp8BlockFusedMoe(Adapter):
     kind, backend = "nvfp4_fused_moe", "flashinfer_trtllm_fp8_block_sm100"
     interval_union = frozenset({""})
     supplies = (
-        "输入的 row-major UE8M0 scale（由上游量化 kernel 产生）和它的转置拷贝",
-        "专家权重的 128×128 block scale",
-        "路由 bias 的值（全 0）和 SwiGLU clamp",
-        "路由 logits 的值：强制成预测用的专家分布（gate 照常发射，它的输出不用）",
+        "the input's row-major UE8M0 scale (from upstream quantization) and its transposed copy",
+        "the expert weights' 128×128 block scale",
+        "values of the routing bias (all 0) and the SwiGLU clamp",
+        "router logits, forced to the expert distribution of the prediction "
+        "(the gate still launches, its output is not used)",
     )
-    notes = ("专家权重是 TRT-LLM 打乱后的 BlockMajorK 布局，元素个数与 IR 相同",)
+    notes = ("expert weights: TRT-LLM's shuffled BlockMajorK layout, element count as in the IR",)
 
     def shapes(self, args):
         tokens, hidden, inner = args["num_tokens"], args["hidden_size"], args["intermediate_size"]
@@ -311,7 +318,7 @@ class Fp8BlockFusedMoe(Adapter):
 @register
 class ClampedSwiglu(Adapter):
     kind, backend = "clamped_swiglu", "vllm_inductor"
-    notes = ("截断值用 runner 的常数，不是 IR 的 math；只影响数值",)
+    notes = ("the clamp is the runner's constant, not the IR's math; affects only values",)
 
     def derive_args(self, operands, given):
         rows, hidden = operands["output"].shape
@@ -392,15 +399,16 @@ class TensorToFp32(Adapter):
 
 class _ElementwisePlaceholder(Adapter):
     kind = "elementwise"
-    supplies = ("一块连续的 uint8 输入缓冲", "一份有限的输出数据，给下游读")
+    supplies = ("a contiguous uint8 input buffer", "finite output data for downstream reads")
     notes = (
-        "占位：只发射仿真计价用的那么多字节的 uint8 elementwise，不读 IR 的输入张量，结果没有语义；"
-        "字节数是仿真的常数，可以和 IR 张量的大小不同",
+        "placeholder: launches only a uint8 elementwise of the bytes the simulator prices, does "
+        "not read the IR's input tensors, and its result means nothing; "
+        "the bytes are a simulator constant and can differ from the IR tensors' size",
     )
 
     def check_call(self, call, operands, batch):
         if len(call.slots) != 1 or len(call.slots[0].launches) != 1:
-            raise ProgramError("占位只支持一个 slot、一种参数")
+            raise ProgramError("a placeholder supports only one slot with one set of args")
 
     def byte_launch(self, torch, input_size_bytes, output_size_bytes):
         """The same single launch as the registered runner."""

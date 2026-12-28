@@ -51,7 +51,7 @@ fn slot_count(node: &CostNode) -> usize {
         CostNode::Leaf(_) => 1,
         CostNode::Sum(children) => children.iter().map(slot_count).sum(),
         CostNode::Labeled { child, .. } => slot_count(child),
-        CostNode::Scale { .. } | CostNode::Max { .. } | CostNode::Parallel { .. } => panic!("fastest 的一条路只能是串行相加的 slot"),
+        CostNode::Scale { .. } | CostNode::Max { .. } | CostNode::Parallel { .. } => panic!("a fastest candidate can only be slots added in series"),
     }
 }
 
@@ -89,17 +89,17 @@ impl<'a> Candidate<'a> {
 ///
 /// Returns the first candidate's outputs, standing for the result of whichever candidate the iteration took.
 pub fn fastest(name: &str, candidates: Vec<Candidate<'_>>) -> Vec<Tensor> {
-    assert!(candidates.len() >= 2, "{name}: fastest 至少两条路");
+    assert!(candidates.len() >= 2, "{name}: fastest needs at least two candidates");
     let mut chosen_outputs: Option<Vec<Tensor>> = None;
     let mut collected = Vec::new();
     for candidate in candidates {
         let (outputs, ops) = dsl::take_calls(name, candidate.region);
-        assert!(!ops.is_empty(), "{name}: 有一条路没有 op");
+        assert!(!ops.is_empty(), "{name}: a candidate has no op");
         match &chosen_outputs {
             None => chosen_outputs = Some(outputs),
             Some(expected) => {
                 let shapes = |tensors: &[Tensor]| tensors.iter().map(|tensor| tensor.shape()).collect::<Vec<_>>();
-                assert_eq!(shapes(expected), shapes(&outputs), "{name}: 各条路的输出 shape 不同");
+                assert_eq!(shapes(expected), shapes(&outputs), "{name}: candidates have different output shapes");
             }
         }
         collected.push(CollectedCandidate { ops, only_if: candidate.only_if, backends: candidate.backends });
@@ -108,7 +108,7 @@ pub fn fastest(name: &str, candidates: Vec<Candidate<'_>>) -> Vec<Tensor> {
     let approximations = collected.iter().flat_map(|candidate| approximations_of(&candidate.ops)).collect();
     dsl::record_op(name, Box::new(FastestOpDescription { candidates: collected }), reads, vec![], writes);
     dsl::inherit_approximations(approximations);
-    chosen_outputs.expect("至少两条路")
+    chosen_outputs.expect("at least two candidates")
 }
 
 struct CollectedCandidate {
@@ -150,7 +150,7 @@ impl OpDescription for FastestOpDescription {
                 Ok(built)
             })
             .collect::<Result<Vec<_>, BuildError>>()?;
-        assert!(first_slot <= MAX_FASTEST_SLOTS, "{name}: fastest 的 {first_slot} 个 slot 超过 {MAX_FASTEST_SLOTS}");
+        assert!(first_slot <= MAX_FASTEST_SLOTS, "{name}: fastest has {first_slot} slots, more than {MAX_FASTEST_SLOTS}");
         Ok(Box::new(BuiltFastestOp { candidates, slot_count: first_slot }))
     }
 }
@@ -213,7 +213,7 @@ impl BuiltOp for BuiltFastestOp {
                     None => best = Some((index, price)),
                 }
             }
-            assert!(best.is_some(), "fastest 这一迭代没有一条路的条件成立");
+            assert!(best.is_some(), "fastest: no candidate's condition holds in this iteration");
         }
         // Inputs are built only when recording, all slots at once.
         let inputs = OnceCell::new();

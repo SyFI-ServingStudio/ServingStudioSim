@@ -90,7 +90,7 @@ impl KdaTrainBlock {
     }
 
     pub fn weights_from(&self, gathered: &mut impl Iterator<Item = Tensor>) -> KdaWeights {
-        let mut next = || gathered.next().expect("all-gather 的输出少于分片数");
+        let mut next = || gathered.next().expect("all-gather returned fewer tensors than there are shards");
         KdaWeights { in_proj: next(), f_b_proj: next(), g_b_proj: next(), o_proj: next() }
     }
 

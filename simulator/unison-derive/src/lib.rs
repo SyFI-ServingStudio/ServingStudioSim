@@ -97,7 +97,7 @@ pub fn derive_stash(input: TokenStream) -> TokenStream {
             (tensor_ids, select)
         }
         Data::Union(_) => {
-            return syn::Error::new_spanned(name, "Stash 不能用在 union 上").to_compile_error().into();
+            return syn::Error::new_spanned(name, "Stash cannot be derived for a union").to_compile_error().into();
         }
     };
     let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();

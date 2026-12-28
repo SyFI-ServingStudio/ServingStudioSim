@@ -140,7 +140,7 @@ pub struct Glm53FlashTrainDeployment {
 /// The repository's GLM-5.3-Flash model config (`model/config/glm53_flash.json`, relative to the crate directory at compile time).
 pub fn repository_model_cfg() -> Result<Glm53FlashModelCfg, String> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/glm53_flash.json");
-    Glm53FlashModelCfg::from_json(&path).map_err(|error| format!("读 {} 失败：{error:?}", path.display()))
+    Glm53FlashModelCfg::from_json(&path).map_err(|error| format!("failed to read {}: {error:?}", path.display()))
 }
 
 impl Glm53FlashTrainDeployment {
@@ -221,25 +221,25 @@ impl Glm53FlashTrainDeployment {
     fn validate(&self, model: &Glm53FlashModelCfg) -> Result<(), String> {
         let expert_world = self.expert_fsdp_size * self.expert_parallel_size;
         if expert_world != self.world_size() {
-            return Err(format!("专家网格 {} × {} = {expert_world} 与稠密网格 {} × {} × {} = {} 的 rank 数不同", self.expert_fsdp_size,
+            return Err(format!("expert grid {} × {} = {expert_world} has a different rank count from dense grid {} × {} × {} = {}", self.expert_fsdp_size,
                 self.expert_parallel_size, self.dense_replicate_size, self.dense_fsdp_size, self.context_parallel_size, self.world_size()));
         }
         if model.n_routed_experts % self.expert_parallel_size != 0 {
-            return Err(format!("{} 个专家不能被 EP {} 整除", model.n_routed_experts, self.expert_parallel_size));
+            return Err(format!("{} experts are not divisible by EP {}", model.n_routed_experts, self.expert_parallel_size));
         }
         let zigzag_chunks = self.context_parallel_size * super::kda::SEGMENTS_PER_RANK;
         if self.sequence_length % zigzag_chunks != 0 {
-            return Err(format!("序列长度 {} 不能被 CP zigzag 的 {zigzag_chunks} 段整除", self.sequence_length));
+            return Err(format!("sequence length {} is not divisible by the {zigzag_chunks} CP zigzag segments", self.sequence_length));
         }
         if self.sequence_length % model.index_kpool != 0 {
-            return Err(format!("序列长度 {} 不能被 indexer 的池大小 {} 整除", self.sequence_length, model.index_kpool));
+            return Err(format!("sequence length {} is not divisible by the indexer pool size {}", self.sequence_length, model.index_kpool));
         }
         if self.micro_batch_count == 0 {
-            return Err("一个 step 至少一个 micro-batch".to_string());
+            return Err("a step needs at least one micro-batch".to_string());
         }
         let chunk_tokens = self.cross_entropy_chunk_tokens(model);
         if chunk_tokens == 0 || self.tokens_per_rank() % chunk_tokens != 0 {
-            return Err(format!("每 rank 的 {} 个 token 不能按 cross entropy 的块大小 {chunk_tokens} 整除", self.tokens_per_rank()));
+            return Err(format!("the {} tokens per rank are not divisible by the cross entropy chunk size {chunk_tokens}", self.tokens_per_rank()));
         }
         Ok(())
     }
@@ -388,7 +388,7 @@ impl TrainLayer {
             FfnTrain::Dense(mlp) => FfnWeights::Dense(mlp.weights_from(&mut dense)),
             FfnTrain::Moe(moe) => FfnWeights::Moe(moe.weights_from(&mut dense, &mut experts)),
         };
-        assert!(dense.next().is_none() && experts.next().is_none(), "all-gather 的输出多于权重");
+        assert!(dense.next().is_none() && experts.next().is_none(), "all-gather returned more tensors than there are weights");
         LayerWeights { attention, ffn }
     }
 
@@ -412,7 +412,7 @@ impl TrainLayer {
                 let (output, saved) = block.forward(weights, attention_input);
                 (output, AttentionSaved::Dsa(saved))
             }
-            _ => unreachable!("attention 的权重与组件不配"),
+            _ => unreachable!("attention weights do not match the block"),
         };
         // mHC post, byte placeholder: per token reads output (hidden·2) and streams (hc_mult·hidden·2), writes new streams (not in place).
         let after_attention = op::elementwise("attn_mhc_post", &[attention_output, stream], vec![self.hc_mult.clone(), self.hidden.clone()], DType::Bf16);
@@ -426,7 +426,7 @@ impl TrainLayer {
                 let (output, saved) = block.forward(weights, ffn_input);
                 (output, FfnSaved::Moe(saved))
             }
-            _ => unreachable!("FFN 的权重与组件不配"),
+            _ => unreachable!("FFN weights do not match the block"),
         };
         // Byte placeholder with the same reads and writes as attn_mhc_post.
         let output = op::elementwise("ffn_mhc_post", &[ffn_output, after_attention], vec![self.hc_mult.clone(), self.hidden.clone()], DType::Bf16);
@@ -450,7 +450,7 @@ impl TrainLayer {
                 (input_grad, gradients, Vec::new())
             }
             (FfnTrain::Moe(block), FfnWeights::Moe(weights), FfnSaved::Moe(saved)) => block.backward(weights, saved, ffn_output_grad),
-            _ => unreachable!("FFN 的权重与组件不配"),
+            _ => unreachable!("FFN weights do not match the block"),
         };
         // mHC pre (mixing + RMSNorm) backward, byte placeholder: per token reads the sublayer input gradient (hidden·2), the forward
         // streams and their direct gradient (hc_mult·hidden·2 each), writes the stream gradient (hc_mult·hidden·2).
@@ -463,7 +463,7 @@ impl TrainLayer {
         let (attention_input_grad, attention_grads) = match (&self.attention, &weights.attention, &saved.attention) {
             (AttentionTrain::Kda(block), AttentionWeights::Kda(weights), AttentionSaved::Kda(saved)) => block.backward(weights, saved, attention_output_grad),
             (AttentionTrain::Dsa(block), AttentionWeights::Dsa(weights), AttentionSaved::Dsa(saved)) => block.backward(weights, saved, attention_output_grad),
-            _ => unreachable!("attention 的权重与组件不配"),
+            _ => unreachable!("attention weights do not match the block"),
         };
         let input_grad = op::elementwise("attn_mhc_pre.backward", &[attention_input_grad, layer_input, input_direct_grad], stream_shape, DType::Bf16);
         let mut gradients = attention_grads;
@@ -635,7 +635,7 @@ impl Glm53FlashTrain {
             }
         }
 
-        let (head_handle, head_weights) = head_gather.expect("最后一层发出了 head 的 all-gather");
+        let (head_handle, head_weights) = head_gather.expect("the last layer starts the head's all-gather");
         dsl::wait(head_handle);
         let (final_norm, lm_head) = (head_weights[0], head_weights[1]);
         // Merge the 4 streams into one, byte placeholder: per token reads hc_mult·hidden·2, writes hidden·2.
@@ -704,7 +704,7 @@ impl Glm53FlashTrain {
                 Some(gradient) => op::gemm("lm_head.wgrad", logits_grad.transposed(), normed_chunk, GemmOutput::AccumulateInto(gradient)),
             });
         }
-        let lm_head_grad = lm_head_grad.expect("至少一块");
+        let lm_head_grad = lm_head_grad.expect("at least one chunk");
         let (contracted_grad, final_norm_grad) = op::rms_norm_backward_new_gradient("final_norm.backward", normed_grad, head.contracted, head.rstd, final_norm);
         op::reshard_parameters("head.reshard", &[final_norm, lm_head]);
         let (head_reduce_scatter, ()) = dsl::start_async(REDUCE_SCATTER_STREAM, || {
@@ -771,7 +771,7 @@ impl Glm53FlashTrain {
             });
             last_handles = Some(handles);
         }
-        let mut handles = last_handles.expect("至少一个 micro-batch");
+        let mut handles = last_handles.expect("at least one micro-batch");
         let head_gradients_ready = if self.replicate_group.rank_count > 1 {
             handles.layers[0] = self.replica_all_reduce("replica_grad_all_reduce", &self.layers[0].trained_dense_shards());
             self.replica_all_reduce("head.replica_grad_all_reduce", &[&self.head.embedding, &self.head.final_norm, &self.head.lm_head])
@@ -809,7 +809,7 @@ struct AdamChunk {
 impl AdamChunk {
     fn new(prefix: &str, parameters: Vec<Tensor>) -> Self {
         let elements: u64 = parameters.iter().map(|parameter| parameter.element_count()).sum();
-        let elements = u32::try_from(elements).unwrap_or_else(|_| panic!("{prefix}：{elements} 个参数超过 Dim（u32）的范围"));
+        let elements = u32::try_from(elements).unwrap_or_else(|_| panic!("{prefix}: {elements} parameters exceed the range of Dim (u32)"));
         let optimizer_states = ["master", "exp_avg", "exp_avg_sq"].iter()
             .map(|name| dsl::optimizer_state(&format!("{prefix}optimizer.{name}"), Dim::lit(elements)))
             .collect();
@@ -961,9 +961,9 @@ pub fn build(model_name: String, model: &Glm53FlashModelCfg, deployment: &Glm53F
     if !sharding_errors.is_empty() {
         let shown: Vec<&str> = sharding_errors.iter().take(3).map(String::as_str).collect();
         return Err(BuildError::InvalidProgram { program: model_name,
-            reason: format!("FSDP 切分不整除（{} 个参数）：{} 等", sharding_errors.len(), shown.join("；")) });
+            reason: format!("uneven FSDP shards ({} parameters): {}, ...", sharding_errors.len(), shown.join("; ")) });
     }
-    let (stash, layer_communication) = recorded.into_inner().expect("录制走完了");
+    let (stash, layer_communication) = recorded.into_inner().expect("the recording ran to the end");
     let backend_defaults = backend_defaults();
     let forward = CompiledProgram::build(&recording, "forward", &model_name, folding, &backend_defaults, bridge)?;
     let backward = CompiledProgram::build(&recording, "backward", &model_name, folding, &backend_defaults, bridge)?;

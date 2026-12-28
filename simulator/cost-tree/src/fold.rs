@@ -216,7 +216,7 @@ fn combine<V: NodeValue>(
 ) -> V {
     let mut total = V::ZERO;
     match node {
-        FlatCostNode::Leaf(_) => unreachable!("叶子没有孩子"),
+        FlatCostNode::Leaf(_) => unreachable!("a leaf has no children"),
         FlatCostNode::Sum { .. } => children.for_each(|child| total.add(child)),
         FlatCostNode::Scale { n, .. } => {
             children.for_each(|child| total.add(child));

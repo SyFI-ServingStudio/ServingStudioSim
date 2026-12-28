@@ -149,7 +149,7 @@ impl AttentionBlock {
                 inserted.into_iter().chain(stored).for_each(dsl::wait);
                 (query, Some(indices))
             }
-            _ => unreachable!("有 indexer 的层一定有 compressor"),
+            _ => unreachable!("a layer with an indexer has a compressor"),
         };
 
         let output = self.attend(query, indices);

@@ -67,7 +67,7 @@ class Value:
             if (offset, piece.shape[-1]) == (start, width):
                 return Value(piece)
             offset += piece.shape[-1]
-        raise ProgramError(f"分块输出里没有 [{start}, {start + width})")
+        raise ProgramError(f"the split output has no piece [{start}, {start + width})")
 
 
 @dataclass(frozen=True)
@@ -133,19 +133,19 @@ def workspace_buffer(name: str, template: Any = None) -> Any:
 def only_launch(call: Call) -> Mapping[str, Any]:
     """Args of a call with one slot that launches once."""
     if len(call.slots) != 1 or len(call.slots[0].launches) != 1 or call.slots[0].repeat != 1:
-        raise ProgramError(f"{call.label}：这个适配器只支持一次发射")
+        raise ProgramError(f"{call.label}: this adapter supports only one launch")
     return call.slots[0].launches[0]
 
 
 def check_shapes(expected: Shapes, operands: Mapping[str, TensorSpec]) -> None:
     if set(expected) != set(operands):
-        raise ProgramError(f"操作数是 {sorted(operands)}，适配器要 {sorted(expected)}")
+        raise ProgramError(f"operands are {sorted(operands)}, the adapter needs {sorted(expected)}")
     for name, (shape, dtype) in expected.items():
         tensor = operands[name]
         if (tensor.shape, tensor.dtype) != (shape, dtype):
             raise ProgramError(
-                f"{name}（{tensor.name}）在 IR 里是 {tensor.shape} {tensor.dtype}，"
-                f"kernel 参数要 {shape} {dtype}"
+                f"{name} ({tensor.name}) is {tensor.shape} {tensor.dtype} in the IR, "
+                f"the kernel args need {shape} {dtype}"
             )
 
 
@@ -177,7 +177,7 @@ class Adapter:
     def derive_args(
         self, operands: Mapping[str, TensorSpec], given: Mapping[str, Any]
     ) -> dict[str, Any]:
-        raise ProgramError(f"{self.key} 不能用来替换占位")
+        raise ProgramError(f"{self.key} cannot replace a placeholder")
 
     def check(self, args: Mapping[str, Any], operands: Mapping[str, TensorSpec]) -> None:
         check_shapes(self.shapes(args), operands)
@@ -206,4 +206,4 @@ def find_adapter(key: tuple[tuple[str, str], ...]) -> Adapter:
         return ADAPTERS[key]
     except KeyError:
         names = sorted(" + ".join(f"{kind}/{backend}" for kind, backend in k) for k in ADAPTERS)
-        raise ProgramError(f"没有 {key} 的适配器；已有 {names}") from None
+        raise ProgramError(f"no adapter for {key}; there are {names}") from None

@@ -169,7 +169,7 @@ struct ResidualState {
 
 impl ResidualState {
     fn mix(&self) -> MhcMix {
-        self.mix.expect("上一个子层的 mHC pre 给了混合系数")
+        self.mix.expect("the previous sublayer's mHC pre gives the mixing coefficients")
     }
 }
 
@@ -332,9 +332,9 @@ pub(super) struct Glm53FlashDpEp {
 
 impl Glm53FlashDpEp {
     pub(super) fn new(model: &Glm53FlashModelCfg, parallel: &Glm53FlashDpAttnEpParallel, demand: &ExpertDemand, constants: &ConfigConstants, path: &ServingPath) -> Self {
-        assert_eq!(path.dsa.verify_width, path.verify_width(), "DSA 和 KDA 的验证宽度不同");
+        assert_eq!(path.dsa.verify_width, path.verify_width(), "DSA and KDA have different verify widths");
         let dp_size = u32::from(parallel.dp_size);
-        assert!(dp_size >= 2 && model.n_routed_experts % dp_size == 0, "DP {dp_size} 至少为 2 且整除 {} 个专家", model.n_routed_experts);
+        assert!(dp_size >= 2 && model.n_routed_experts % dp_size == 0, "DP {dp_size} must be at least 2 and divide {} experts", model.n_routed_experts);
         // The rank-local sublayers are all TP 1, so attention is described by a TP deployment with tp_size 1.
         let rank_local = Glm53FlashVllmParallel {
             tp_size: 1,
@@ -447,7 +447,7 @@ impl Glm53FlashDpEp {
         let attention = self.layers.iter().find_map(|layer| match &layer.attention {
             Attention::Dsa(attention) => Some(attention),
             Attention::Kda(_) => None,
-        }).expect("模型有 DSA 层");
+        }).expect("the model has DSA layers");
         dsl::output_port("attended", vec![attention.forward(hidden)]);
     }
 
@@ -484,7 +484,7 @@ impl Glm53FlashDpEp {
             residual_streams = next_residual_streams;
             previous_outputs = Some(outputs);
         }
-        let previous_outputs = previous_outputs.expect("至少一层");
+        let previous_outputs = previous_outputs.expect("at least one layer");
         // A dummy rank has no requests: lm_head writes zero (its Input has m=0).
         let has_requests = BatchPredicate::row_count_at_most(self.logits_rows, 0).negated();
         let (hidden, logits) = dsl::per_rank_with_local_batch(self.dp_size, |rank| {
@@ -533,7 +533,7 @@ pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53Fla
         dp_size: parallel.dp_size,
         max_model_len: parallel.max_model_len,
         cudagraph_capture_sizes: sorted_capture_sizes(parallel),
-        kv_cache_layout: kv_cache_layout.expect("录制时算好"),
+        kv_cache_layout: kv_cache_layout.expect("computed while recording"),
         weight_layout: None,
         forward,
     })
@@ -845,7 +845,7 @@ pub(super) mod tests {
     fn assert_path(context: &str, evaluated: &Evaluated, expected: &ExpectedPath) {
         for (kind, runs) in [("dsa_paged_mqa_logits_decode", expected.decode_indexer), ("dsa_persistent_topk_decode", expected.decode_indexer),
             ("kda_chunk_prefill", expected.chunk_prefill), ("kda_recurrent_decode", expected.recurrent_decode)] {
-            assert_eq!(evaluated.kind_ran(kind), runs, "{context}: {kind} 应{}", if runs { "发射" } else { "写零" });
+            assert_eq!(evaluated.kind_ran(kind), runs, "{context}: {kind} should {}", if runs { "launch" } else { "write zero" });
         }
     }
 
@@ -861,7 +861,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
+    #[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
     fn metrics_match_golden() {
         let mut golden = Golden::open("glm53_flash_dp_ep/metrics").ignoring_idle_slots();
         let bridge = PerfApiBridge::new().unwrap();
@@ -892,7 +892,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
+    #[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
     fn short_decode_metrics_match_golden() {
         let mut golden = Golden::open("glm53_flash_dp_ep/short_decode_metrics").ignoring_idle_slots();
         let bridge = PerfApiBridge::new().unwrap();

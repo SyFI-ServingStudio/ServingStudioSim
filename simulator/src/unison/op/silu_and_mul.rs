@@ -10,7 +10,7 @@ use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 /// gate_up is the packed input [rows, 2·intermediate]; the output is silu(gate)·up, [rows, intermediate].
 pub fn silu_and_mul(name: &str, gate_up: Tensor, intermediate: Dim) -> Tensor {
     let gate_up_info = dsl::tensor_info(gate_up);
-    assert_eq!(gate_up_info.last_fixed_dimension().get(), 2 * intermediate.get(), "{name}: {} 的宽度应为 2·intermediate", gate_up_info.name);
+    assert_eq!(gate_up_info.last_fixed_dimension().get(), 2 * intermediate.get(), "{name}: {} must be 2·intermediate wide", gate_up_info.name);
     let description = SiluAndMulOpDescription {
         config: SiluAndMulKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), hidden_dim: intermediate.clone(), dtype: gate_up_info.dtype },
         row_count_source: gate_up_info.row_count_source(),

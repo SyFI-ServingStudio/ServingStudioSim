@@ -85,11 +85,11 @@ fn drop_multi_node_specs(work_path: &Path) -> Vec<(String, usize)> {
 }
 
 #[test]
-#[ignore = "需要 Python perf_api 和 VIBESIM_COLLECT_EXPORT（写工作清单，不测）：见模块注释"]
+#[ignore = "needs Python perf_api and VIBESIM_COLLECT_EXPORT (writes a work list, measures nothing): see the module docs"]
 fn export_missing_profile_work() {
     // Do not run when unset: issue_collected would then measure. A full run with `--include-ignored` gets here.
     let Ok(work_path) = std::env::var("VIBESIM_COLLECT_EXPORT") else {
-        println!("没设 VIBESIM_COLLECT_EXPORT，跳过导出（见模块注释）");
+        println!("VIBESIM_COLLECT_EXPORT is not set, skipping the export (see the module docs)");
         return;
     };
     let work_path = Path::new(&work_path);
@@ -107,7 +107,7 @@ fn export_missing_profile_work() {
         for sequence_length in SEQUENCE_LENGTHS {
             let model = build("glm53_train".to_string(), &model_cfg(), &deployment(expert_fsdp_size, expert_parallel_size, sequence_length),
                 LayerFolding::AllIdentical, &structure_bridge)
-                .unwrap_or_else(|error| panic!("({expert_fsdp_size}, {expert_parallel_size}) 序列 {sequence_length} 构建失败：{error:?}"));
+                .unwrap_or_else(|error| panic!("({expert_fsdp_size}, {expert_parallel_size}) sequence {sequence_length}: build failed: {error:?}"));
             // The recording holds every call of the forward / backward / optimizer / train_step programs.
             for call in &model.recording().calls {
                 let Some(op_description) = &call.op_description else { continue };
@@ -126,12 +126,12 @@ fn export_missing_profile_work() {
     bridge.issue_collected(missing).unwrap();
     let dropped = drop_multi_node_specs(work_path);
 
-    println!("{} 个不同的 op；Python 已注册、profile.db 缺行的 kernel {} 个：", seen_fold_keys.len(), report.len());
+    println!("{} distinct ops; {} kernels registered in Python with rows missing in profile.db:", seen_fold_keys.len(), report.len());
     for row in report.iter().filter(|kernel| kernel.missing > 0) {
         println!("{row}");
     }
-    println!("清单 {}，去掉单节点测不了的 spec（kind，个数）：{dropped:?}", work_path.display());
-    println!("Python 侧没有注册 profiler spec 的（{} 个）：", unregistered.len());
+    println!("work list {}, dropped specs that one node cannot measure (kind, count): {dropped:?}", work_path.display());
+    println!("no profiler spec registered in Python ({}):", unregistered.len());
     for line in &unregistered {
         println!("{line}");
     }

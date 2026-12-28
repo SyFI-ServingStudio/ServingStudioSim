@@ -68,7 +68,7 @@ impl Pipeline {
             let samples = end == model.num_hidden_layers;
             if !samples {
                 let sent = output_bytes_per_row(&recording);
-                assert!(sent_bytes_per_token == 0 || sent_bytes_per_token == sent, "各 stage 送的端口相同");
+                assert!(sent_bytes_per_token == 0 || sent_bytes_per_token == sent, "every stage sends the same ports");
                 sent_bytes_per_token = sent;
             }
             let stage_name = format!("{name}.stage_{index}");

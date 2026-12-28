@@ -180,9 +180,9 @@ enum LayerStash {
 impl TrainLayerBlock {
     fn new(layer: usize, model: &ModelCfg, tensor_parallel_size: &Dim, tensor_parallel: CommunicationGroup, sequence_length: u32) -> Self {
         let tp_size = tensor_parallel_size.get();
-        assert!(model.num_qo_heads.get() % tp_size == 0, "num_qo_heads {} 不能被 tp {tp_size} 整除", model.num_qo_heads);
-        assert!(model.num_kv_heads.get() % tp_size == 0, "num_kv_heads {} 不能被 tp {tp_size} 整除", model.num_kv_heads);
-        assert!(model.intermediate.get() % tp_size == 0, "intermediate {} 不能被 tp {tp_size} 整除", model.intermediate);
+        assert!(model.num_qo_heads.get() % tp_size == 0, "num_qo_heads {} is not divisible by tp {tp_size}", model.num_qo_heads);
+        assert!(model.num_kv_heads.get() % tp_size == 0, "num_kv_heads {} is not divisible by tp {tp_size}", model.num_kv_heads);
+        assert!(model.intermediate.get() % tp_size == 0, "intermediate {} is not divisible by tp {tp_size}", model.intermediate);
         // Column-parallel qkv_proj, up_gate_proj: a rank gets 1/tp of heads and intermediate, the input of row-parallel o_proj, down_proj.
         let query_heads = model.num_qo_heads.clone() / tensor_parallel_size.clone();
         let kv_heads = model.num_kv_heads.clone() / tensor_parallel_size.clone();
@@ -333,7 +333,7 @@ impl Llama3DenseTpTrain {
     fn new(model: &ModelCfg, tp_size: u16, sequence_length: u32, policy: RecomputePolicy) -> Self {
         let tensor_parallel_size = Dim::param("tp", u32::from(tp_size));
         let tensor_parallel = CommunicationGroup { rank_count: u32::from(tp_size), fabric: TENSOR_PARALLEL_FABRIC };
-        assert!(model.vocab.get() % u32::from(tp_size) == 0, "vocab {} 不能被 tp {tp_size} 整除", model.vocab);
+        assert!(model.vocab.get() % u32::from(tp_size) == 0, "vocab {} is not divisible by tp {tp_size}", model.vocab);
         // Vocab parallel: each rank holds vocab/tp rows of embedding and lm_head.
         let vocab = model.vocab.clone() / tensor_parallel_size.clone();
         Llama3DenseTpTrain {
@@ -418,7 +418,7 @@ impl AdamOptimizerBlock {
     fn new(model: &Llama3DenseTpTrain) -> Self {
         let parameters = model.parameters();
         let elements: u64 = parameters.iter().map(|parameter| parameter.element_count()).sum();
-        let elements = u32::try_from(elements).unwrap_or_else(|_| panic!("每 rank {elements} 个参数超过 Dim（u32）的范围"));
+        let elements = u32::try_from(elements).unwrap_or_else(|_| panic!("{elements} parameters per rank exceed the range of Dim (u32)"));
         let optimizer_states = ["master", "exp_avg", "exp_avg_sq"].iter()
             .map(|name| dsl::optimizer_state(&format!("optimizer.{name}"), Dim::lit(elements)))
             .collect();
@@ -472,7 +472,7 @@ pub fn build(model_name: String, model: &ModelCfg, parallel: &DenseTpParallel, s
         sequence_length,
         recompute_policy,
         recording,
-        stash: recorded_stash.expect("forward 返回了 stash"),
+        stash: recorded_stash.expect("forward returned the stash"),
         forward,
         backward,
         optimizer,
@@ -614,9 +614,9 @@ mod tests {
             assert_eq!(kind_counts(model.optimizer_program().tree()), expected(&OPTIMIZER), "{policy:?} optimizer");
             // forward: 5 outside layers + 13 per layer; backward: 6 outside layers + 17 / 18 / 30 per layer; optimizer: 3.
             let backward_layer_slots = match policy { RecomputePolicy::None => 17, RecomputePolicy::MlpActivation => 18, RecomputePolicy::FullLayer => 30 };
-            assert_eq!(model.forward_program().n_slots(), 5 + 13, "{policy:?} forward slot 数");
-            assert_eq!(model.backward_program().n_slots(), 6 + backward_layer_slots, "{policy:?} backward slot 数");
-            assert_eq!(model.optimizer_program().n_slots(), 3, "{policy:?} optimizer slot 数");
+            assert_eq!(model.forward_program().n_slots(), 5 + 13, "{policy:?} forward slots");
+            assert_eq!(model.backward_program().n_slots(), 6 + backward_layer_slots, "{policy:?} backward slots");
+            assert_eq!(model.optimizer_program().n_slots(), 3, "{policy:?} optimizer slots");
         }
     }
 
@@ -626,8 +626,8 @@ mod tests {
         for policy in POLICIES {
             let model = build_with(policy, &bridge);
             let result = report::check(model.recording());
-            assert!(result.errors.is_empty(), "{policy:?} 错误：{:#?}", result.errors);
-            assert!(result.warnings.is_empty(), "{policy:?} 警告：{:#?}", result.warnings);
+            assert!(result.errors.is_empty(), "{policy:?} errors: {:#?}", result.errors);
+            assert!(result.warnings.is_empty(), "{policy:?} warnings: {:#?}", result.warnings);
         }
     }
 
@@ -647,8 +647,8 @@ mod tests {
         let programs: Vec<usize> = ["forward", "backward", "optimizer"].iter().map(|name| recording.program_index(name)).collect();
         assert_eq!(report::parameter_count(recording, &[recording.program_index("forward")]), PARAMETERS_PER_RANK);
         let [parameters, gradients, optimizer_states] = report::resident_bytes(recording, &programs);
-        assert_eq!(parameters, PARAMETERS_PER_RANK * 2, "bf16 参数");
-        assert_eq!(gradients, PARAMETERS_PER_RANK * 4, "fp32 梯度缓冲");
+        assert_eq!(parameters, PARAMETERS_PER_RANK * 2, "bf16 parameters");
+        assert_eq!(gradients, PARAMETERS_PER_RANK * 4, "fp32 gradient buffers");
         assert_eq!(optimizer_states, PARAMETERS_PER_RANK * 3 * 4, "fp32 master + exp_avg + exp_avg_sq");
     }
 
@@ -668,14 +668,14 @@ mod tests {
             forward_peaks.push(report::program_memory(recording, recording.program_index("forward"), &batch).peak);
             layer_stash_bytes.push(report::storage_bytes(recording, &stash.layer_value_ids(5), &batch).unwrap());
             let backward = report::program_memory(recording, recording.program_index("backward"), &batch);
-            println!("{policy:?}：每层 stash {:.2} MiB，整个 stash {:.0} MiB，forward 峰值 {:.0} MiB，backward 峰值 {:.0} MiB（在 {}；{}）",
+            println!("{policy:?}: stash per layer {:.2} MiB, whole stash {:.0} MiB, forward peak {:.0} MiB, backward peak {:.0} MiB (at {}; {})",
                 report::mib(*layer_stash_bytes.last().unwrap()), report::mib(*stash_bytes.last().unwrap()),
                 report::mib(*forward_peaks.last().unwrap()), report::mib(backward.peak), report::describe_call(recording, backward.peak_call),
                 backward.accuracy);
         }
         // The less is saved, the smaller the stash and the forward peak: None > MlpActivation > FullLayer.
         assert!(stash_bytes[0] > stash_bytes[1] && stash_bytes[1] > stash_bytes[2], "stash {stash_bytes:?}");
-        assert!(forward_peaks[0] > forward_peaks[1] && forward_peaks[1] > forward_peaks[2], "forward 峰值 {forward_peaks:?}");
+        assert!(forward_peaks[0] > forward_peaks[1] && forward_peaks[1] > forward_peaks[2], "forward peaks {forward_peaks:?}");
         // MlpActivation saves one tensor less per layer, the SwiGLU output [tokens, 7168] bf16.
         assert_eq!(layer_stash_bytes[0] - layer_stash_bytes[1], tokens * 7168 * 2);
         // FullLayer saves only the layer input [tokens, 4096] bf16.
@@ -697,7 +697,7 @@ mod tests {
             let recording = model.recording();
             for program in ["forward", "backward", "optimizer"] {
                 let memory = report::program_memory(recording, recording.program_index(program), &batch);
-                assert_eq!(memory.accuracy, report::MemoryAccuracy::Reliable, "{policy:?} {program}：{}", memory.accuracy);
+                assert_eq!(memory.accuracy, report::MemoryAccuracy::Reliable, "{policy:?} {program}: {}", memory.accuracy);
             }
         }
     }
@@ -706,7 +706,7 @@ mod tests {
     /// every kernel used. Compiling a whole program would fail at the first (kind, backend) not registered in Python, so each distinct op
     /// (by fold key) builds separately: registered ones go into the dry-run report (missing rows), unregistered ones are listed apart.
     #[test]
-    #[ignore = "需要 Python perf_api（读 profile.db）：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
+    #[ignore = "needs Python perf_api (reads profile.db): PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
     fn dry_run_lists_missing_profile_rows() {
         let structure_bridge = PerfApiBridge::structure_only();
         let bridge = PerfApiBridge::new().unwrap();
@@ -728,12 +728,12 @@ mod tests {
             }
         }
         let report = bridge.take_dry_run_report();
-        println!("Llama-3-8B TP2 训练（序列长度 {SEQUENCE_LENGTH}），{} 个不同的 op：", seen_fold_keys.len());
-        println!("Python 已注册、profile.db 缺行的（{} 个）：", report.len());
+        println!("Llama-3-8B TP2 training (sequence length {SEQUENCE_LENGTH}), {} distinct ops:", seen_fold_keys.len());
+        println!("registered in Python, rows missing in profile.db ({}):", report.len());
         for row in &report {
             println!("{row}");
         }
-        println!("Python 侧没有注册 profiler spec 的（{} 个）：", unregistered.len());
+        println!("no profiler spec registered in Python ({}):", unregistered.len());
         for line in &unregistered {
             println!("{line}");
         }

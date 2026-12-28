@@ -75,7 +75,7 @@ class Executor:
                 if spec.kind not in ("parameter", "request_state"):
                     continue
                 if spec.id not in self.resident:
-                    raise ProgramError(f"{call.name}.{operand}（{spec.name}）没有适配器造它")
+                    raise ProgramError(f"no adapter builds {call.name}.{operand} ({spec.name})")
                 self._check_value(call, operand, spec, self.resident[spec.id])
 
     def _check_value(self, call: Call, operand: str, spec: TensorSpec, value: Value) -> None:
@@ -86,19 +86,20 @@ class Executor:
             dtypes |= {torch.int32, torch.int64}
         if value.shape != spec.shape or actual.dtype not in dtypes:
             raise ProgramError(
-                f"{call.label}.{operand}（{spec.name}）：IR 是 {spec.shape} {spec.dtype}，"
-                f"实际是 {value.shape} {actual.dtype}"
+                f"{call.label}.{operand} ({spec.name}): the IR has {spec.shape} {spec.dtype}, "
+                f"the tensor is {value.shape} {actual.dtype}"
             )
         if tuple(actual.shape) != spec.shape:
             if value.elements < spec.elements and value.partial is None:
                 raise ProgramError(
-                    f"{call.label}.{operand}：只有 {value.elements} 个元素，IR 要 {spec.elements}"
+                    f"{call.label}.{operand}: only {value.elements} elements, "
+                    f"the IR needs {spec.elements}"
                 )
             pieces = value.pieces or (actual,)
             shapes = " + ".join(str(tuple(piece.shape)) for piece in pieces)
-            note = f"{spec.name}: IR {spec.shape}，实际张量 {shapes}"
+            note = f"{spec.name}: IR {spec.shape}, actual tensors {shapes}"
             if value.partial:
-                note += f"，{value.partial}"
+                note += f", {value.partial}"
             if note not in self.layout_differences:
                 self.layout_differences.append(note)
 

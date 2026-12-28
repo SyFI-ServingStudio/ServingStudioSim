@@ -137,7 +137,7 @@ fn popularity() -> RoutingDistribution {
 }
 
 #[test]
-#[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的热度文件"]
+#[ignore = "needs profile.db, Python perf_api and the popularity file in the local HF cache"]
 fn v4_metrics_match() {
     let bridge = PerfApiBridge::new().unwrap();
     let mut golden = Golden::open("deepseek_v4/v4_metrics_match");
@@ -152,25 +152,25 @@ fn v4_metrics_match() {
             check_launches(&context, &model.compiled, &model.valid_batch(&batch), &actual, priced);
             let exact = exact_totals(&actual.tree.root, &actual.slots)[0];
             let scheduled = model.compiled.schedule_from_slots(&actual.slots).total_ms;
-            assert!((scheduled - exact).abs() <= 1e-12 * exact, "{context}: 按 stream 排 {scheduled} vs cost tree {exact}");
+            assert!((scheduled - exact).abs() <= 1e-12 * exact, "{context}: scheduled by stream {scheduled} vs cost tree {exact}");
             slot_keys(&actual.tree).iter().zip(&actual.slots).filter(|(_, metrics)| metrics.m.time_ms > 0.0).for_each(|(key, _)| { never.remove(key); });
         }
-        println!("{case}: slots {}；批次没走到的 (kind, config) {}：{never:#?}", model.compiled.n_slots(), never.len());
+        println!("{case}: slots {}; (kind, config) no batch reached {}: {never:#?}", model.compiled.n_slots(), never.len());
     }
     golden.finish();
 }
 
 #[test]
-#[ignore = "同上"]
+#[ignore = "needs profile.db, Python perf_api and the popularity file in the local HF cache"]
 fn v4_missing_profile_rows() {
     for (case, parallel) in cases() {
-        println!("{case}: 缺行 {:?}", missing_profile_rows(|bridge| drop(build_model(&parallel, &popularity(), bridge))));
+        println!("{case}: missing rows {:?}", missing_profile_rows(|bridge| drop(build_model(&parallel, &popularity(), bridge))));
     }
 }
 
 /// Median time per evaluation (release).
 #[test]
-#[ignore = "计时：同上，加 --release"]
+#[ignore = "timing; needs profile.db, Python perf_api and the popularity file in the local HF cache, and --release"]
 fn v4_eval_time() {
     fn median_us(mut evaluate: impl FnMut()) -> f64 {
         let mut samples: Vec<f64> = (0..4001).map(|_| {

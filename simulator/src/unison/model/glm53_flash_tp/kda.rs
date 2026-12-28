@@ -140,7 +140,7 @@ impl KdaAttentionBlock {
 
     fn assemble(prefix: &str, model: &Glm53FlashModelCfg, tensor_parallel_size: &Dim, verify: Option<KdaVerify>, states: KdaRequestStates,
         strided_qkv: bool, constants: &ConfigConstants) -> Self {
-        assert!(model.kda_num_heads % tensor_parallel_size.get() == 0, "KDA 头数 {} 不能被 tp {} 整除", model.kda_num_heads, tensor_parallel_size.get());
+        assert!(model.kda_num_heads % tensor_parallel_size.get() == 0, "KDA heads {} must be divisible by tp {}", model.kda_num_heads, tensor_parallel_size.get());
         let hidden = Dim::param("hidden", model.hidden);
         // The heads are split by TP; head_dim and the gates' low rank (= head_dim) are not.
         let num_heads = Dim::param("kda_heads", model.kda_num_heads) / tensor_parallel_size.clone();
@@ -225,7 +225,7 @@ impl KdaAttentionBlock {
     /// Chunk prefill runs three times: outputs from a zero state, the segments' state maps, and the correction once the earlier segments'
     /// states are known.
     pub fn forward_segments(&self, hidden: Tensor) -> Tensor {
-        self.verify.expect("整层 context parallel 只有投机验证的部署有");
+        self.verify.expect("whole-layer context parallelism needs speculative verify");
         self.forward_with(hidden, &["kda.chunk_prefill_map", "kda.chunk_prefill_correction"])
     }
 
@@ -339,7 +339,7 @@ impl KdaAttentionBlock {
 
     /// Folds the accepted rows into the state after RecoverSSM verify; `layers` are the layers of one KV cache group, in one launch.
     pub fn commit(name: &str, layers: &[&KdaAttentionBlock]) {
-        let verify = layers[0].verify.expect("只有投机验证要提交");
+        let verify = layers[0].verify.expect("only speculative verify commits");
         let states: Vec<Tensor> = layers.iter().map(|layer| layer.states.ssm).collect();
         op::kda_recoverssm_commit(name, &states, layers[0].states.conv.dtype(), verify.width);
     }

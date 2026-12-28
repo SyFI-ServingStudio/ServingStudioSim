@@ -219,9 +219,9 @@ impl Geometry {
             }
             EngineLayout::DeepInfer(_) => {
                 let mixed = op::mhc_shifted_pre(&format!("{prefix}.mhc_shifted_pre"), stream.streams, stream.mixes);
-                let weight = norm_weight.expect("DeepInfer 的 pre 之后单独做 norm");
+                let weight = norm_weight.expect("DeepInfer runs the norm separately after pre");
                 let (mxfp8, bf16) = op::rms_norm_cast(&format!("{prefix}.attn_norm"), mixed, weight, true, max_rows);
-                SublayerInput { bf16: bf16.expect("要了 bf16"), mxfp8 }
+                SublayerInput { bf16: bf16.expect("bf16 was requested"), mxfp8 }
             }
         }
     }
@@ -375,7 +375,7 @@ impl AttentionBlock {
                 let input = self.geometry.standalone_pre("attn.entry", stream, Some(self.mhc.norm), self.geometry.max_rank_rows);
                 body(input)
             }
-            DeepseekV41AttentionEntry::AfterEngram => body(after_engram.expect("Engram 层的输入由 Engram 块给")),
+            DeepseekV41AttentionEntry::AfterEngram => body(after_engram.expect("the Engram block gives an Engram layer its input")),
             DeepseekV41AttentionEntry::FusedPostPre => self.geometry.boundary("attn", stream, &self.mhc, SF_LAYOUT_GEMM, body),
         }
     }
@@ -412,7 +412,7 @@ impl AttentionBlock {
         if selected.is_some() {
             *shared_index = selected;
         }
-        (self.attention.compress_ratio > 0).then(|| shared_index.expect("压缩层前面要有 index source 层"))
+        (self.attention.compress_ratio > 0).then(|| shared_index.expect("a compressed layer needs an index source layer before it"))
     }
 
     /// Prefill and decode requests each write their own rows.
@@ -501,7 +501,7 @@ impl AttentionBlock {
     fn vllm_attention(&self, layout: &VllmLayout, input: SublayerInput, shared_index: &mut Option<Tensor>) -> Tensor {
         let geometry = &self.geometry;
         let projected = self.vllm_projections(layout, input, false);
-        let query = projected.query.expect("attention 要 query");
+        let query = projected.query.expect("attention needs a query");
         let top_k = self.attention.index_topk;
         let selected = self.indexer.as_ref().map(|indexer| {
             let kv_block = if indexer.compress_ratio == 1 { layout.ratio1_index_page_keys } else { layout.kv_block_size };
@@ -636,7 +636,7 @@ impl AttentionBlock {
         let has_decode = BatchPredicate::flag(HAS_DECODE);
         let has_prefill = BatchPredicate::has_prefill();
         let projected = self.deepinfer_projections(layout, input, false, is_cut);
-        let query = projected.query.expect("attention 要 query");
+        let query = projected.query.expect("attention needs a query");
 
         // Prefill loads the context's compressed KV (and index keys) from the paged cache into one block; layers sharing it reuse it.
         let page = layout.kv_page_tokens / ratio.max(1);

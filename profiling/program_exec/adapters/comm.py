@@ -14,7 +14,7 @@ def _group(num_gpus):
     group = tp_group.current()
     size = 1 if group is None else group.world_size
     if size != num_gpus:
-        raise ProgramError(f"all-reduce 要 {num_gpus} 个 rank，这个组有 {size} 个")
+        raise ProgramError(f"the all-reduce needs {num_gpus} ranks, this group has {size}")
     return group
 
 
@@ -22,10 +22,10 @@ def _group(num_gpus):
 class MnnvlAllReduce(Adapter):
     kind, backend = "all_reduce_fusion", "flashinfer_mnnvl"
     collective = True
-    supplies = ("MNNVL 的 workspace（大小按 vLLM 对这个 TP 的字节预算，各层共用）",)
+    supplies = ("the MNNVL workspace (vLLM's byte budget for this TP, shared by all layers)",)
     notes = (
-        "注册的行是 CUDA graph 回放的平均时间、取最慢的 rank；"
-        "这里是一次发射的 CUPTI 时间，包含等其他 rank 到达",
+        "the registered row is the mean of CUDA graph replays on the slowest rank; "
+        "this is the CUPTI time of one launch, waiting for the other ranks included",
     )
 
     def shapes(self, args):
@@ -54,7 +54,7 @@ class MnnvlAllReduce(Adapter):
                 group=group.cpu_group,
             )
             if not getattr(workspace, "mc_ptr", 0):
-                raise ProgramError("FlashInfer 的 MNNVL multicast 用不了")
+                raise ProgramError("FlashInfer's MNNVL multicast is not available")
             group.workspaces[key] = workspace
         workspace = group.workspaces[key]
         complete_at_end = args["num_tokens"] > runner.PDL_ADVANCE_LAUNCH_TOKENS
@@ -80,7 +80,7 @@ class MnnvlAllReduce(Adapter):
 class NcclAllReduce(Adapter):
     kind, backend = "all_reduce", "nccl"
     collective = True
-    notes = ("原地求和，输出就是输入那块存储；IR 记成新张量",)
+    notes = ("sums in place, the output is the input's storage; the IR records a new tensor",)
 
     def check_call(self, call, operands, batch):
         (slot,) = call.slots
@@ -89,7 +89,7 @@ class NcclAllReduce(Adapter):
         check_shapes(dict.fromkeys(("input", "output"), (source.shape, source.dtype)), operands)
         size = math.prod(source.shape) * DType.from_value(source.dtype).size_bytes()
         if size != args["message_size_bytes"]:
-            raise ProgramError(f"消息是 {args['message_size_bytes']} 字节，输入有 {size} 字节")
+            raise ProgramError(f"message: {args['message_size_bytes']} bytes, input: {size} bytes")
 
     def prepare(self, torch, args):
         import torch.distributed as dist

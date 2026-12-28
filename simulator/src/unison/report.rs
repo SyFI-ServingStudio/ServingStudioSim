@@ -91,7 +91,7 @@ pub fn check(recording: &Recording) -> CheckResult {
                 if producer != call.program_index {
                     read_by_other_program.insert(storage);
                     if !output_storages(recording, producer, None).contains(&storage) {
-                        errors.push(format!("程序 {} 的 {} 读了程序 {} 的 {}，但它不在那个程序的输出端口里",
+                        errors.push(format!("program {}: {} reads, from program {}, {}, which is not in that program's output ports",
                             recording.programs[call.program_index].name, call.name, recording.programs[producer].name,
                             recording.tensor_info(storage).name));
                     }
@@ -121,7 +121,7 @@ pub fn check(recording: &Recording) -> CheckResult {
         for parameter in &parameters {
             let count = gradient_write_count.get(parameter).copied().unwrap_or(0);
             if count != 1 {
-                errors.push(format!("{}：参数 {} 有 {count} 次梯度写入（应为 1）", recording.programs[backward].name, recording.tensor_info(*parameter).name));
+                errors.push(format!("{}: parameter {} has {count} gradient writes (expected 1)", recording.programs[backward].name, recording.tensor_info(*parameter).name));
             }
         }
     }
@@ -138,7 +138,7 @@ pub fn check(recording: &Recording) -> CheckResult {
                 && !call.reads.iter().any(|read| recording.tensor_info(*read).is_gradient)
         });
         if has_gradient_port && forward_of(recording, program).is_none() && !has_own_forward {
-            errors.push(format!("程序 {} 有梯度输入，但没读任何 forward 的 stash", recording.programs[program].name));
+            errors.push(format!("program {} has gradient inputs but reads no forward's stash", recording.programs[program].name));
         }
     }
 
@@ -149,7 +149,7 @@ pub fn check(recording: &Recording) -> CheckResult {
         if value.is_gradient && value.view.is_none() && value.kind == TensorKind::Activation
             && !read_storages.contains(&id) && !all_outputs.contains(&id)
         {
-            errors.push(format!("梯度 {} 没有被任何调用读到", value.name));
+            errors.push(format!("gradient {} is not read by any call", value.name));
         }
     }
 
@@ -178,8 +178,8 @@ pub fn check(recording: &Recording) -> CheckResult {
                         let storage = recording.storage_of(*read);
                         if let Some((handle_id, stream)) = pending_writer.get(&storage) {
                             if !waited.contains(handle_id) {
-                                errors.push(format!("程序 {} 的 {}（默认 stream）读了 {}，它由 stream {stream} 上的 async 调用写（handle #{handle_id}），\
-                                    之前没有 wait 这个 handle", recording.programs[program].name, describe_call_name(call),
+                                errors.push(format!("program {}: {} (default stream) reads {}, written by an async call on stream {stream} (handle #{handle_id}), \
+                                    without an earlier wait for this handle", recording.programs[program].name, describe_call_name(call),
                                     recording.tensor_info(storage).name));
                             }
                         }
@@ -199,7 +199,7 @@ pub fn check(recording: &Recording) -> CheckResult {
             }
         }
         for (handle_id, stream) in issued.iter().filter(|(handle_id, _)| !waited.contains(handle_id)) {
-            warnings.push(format!("程序 {} 结束时 stream {stream} 上的 handle #{handle_id} 还没有 wait", recording.programs[program].name));
+            warnings.push(format!("program {} ends without a wait on stream {stream} for handle #{handle_id}", recording.programs[program].name));
         }
     }
 
@@ -207,7 +207,7 @@ pub fn check(recording: &Recording) -> CheckResult {
     for program in 0..recording.programs.len() {
         for storage in output_storages(recording, program, Some("stash")) {
             if !read_by_other_program.contains(&storage) {
-                warnings.push(format!("{} 的 stash 里有 {}，但 backward 没读它", recording.programs[program].name, recording.tensor_info(storage).name));
+                warnings.push(format!("the stash of {} has {}, but backward does not read it", recording.programs[program].name, recording.tensor_info(storage).name));
             }
         }
     }
@@ -247,8 +247,8 @@ pub enum MemoryAccuracy {
 impl fmt::Display for MemoryAccuracy {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MemoryAccuracy::Reliable => write!(formatter, "可靠（顺序程序，或按 stream 排时间）"),
-            MemoryAccuracy::Approximate { reasons } => write!(formatter, "近似：{}", reasons.join("；")),
+            MemoryAccuracy::Reliable => write!(formatter, "reliable (a sequential program, or scheduled by stream)"),
+            MemoryAccuracy::Approximate { reasons } => write!(formatter, "approximate: {}", reasons.join("; ")),
         }
     }
 }
@@ -264,16 +264,16 @@ pub fn memory_accuracy(recording: &Recording, program: usize) -> MemoryAccuracy 
     let has_async = calls.iter().any(|call| async_scope_of(call).is_some());
     let mut reasons = Vec::new();
     if has_when {
-        reasons.push("含 dsl::when：互斥分支的调用都排进时间线，两个分支的张量同时计入".to_string());
+        reasons.push("uses dsl::when: the calls of exclusive branches are all on the timeline, so the tensors of both branches count".to_string());
     }
     if has_select {
-        reasons.push("含 dsl::select：汇合张量的存储只沿 when_true 一侧找，when_false 一侧的张量在汇合后不计".to_string());
+        reasons.push("uses dsl::select: the join's storage is looked up only on the when_true side, so the when_false tensors do not count after it".to_string());
     }
     if has_per_rank {
-        reasons.push("含 dsl::per_rank：各 rank 的调用排在同一条时间线上，不是单块 GPU 的内存".to_string());
+        reasons.push("uses dsl::per_rank: all ranks' calls share one timeline, which is not the memory of one GPU".to_string());
     }
     if has_async {
-        reasons.push("含 dsl::start_async：async stream 的调用按录制顺序排在计算中间，与计算同时活着的张量没有叠加；用 scheduled_memory".to_string());
+        reasons.push("uses dsl::start_async: calls on async streams sit between compute calls in recording order, and tensors alive at the same time as compute are not added up; use scheduled_memory".to_string());
     }
     if reasons.is_empty() { MemoryAccuracy::Reliable } else { MemoryAccuracy::Approximate { reasons } }
 }
@@ -285,7 +285,7 @@ fn scheduled_memory_accuracy(recording: &Recording, program: usize) -> MemoryAcc
         MemoryAccuracy::Reliable => MemoryAccuracy::Reliable,
         MemoryAccuracy::Approximate { reasons } => {
             let kept: Vec<String> = reasons.into_iter()
-                .filter(|reason| !reason.starts_with("含 dsl::start_async"))
+                .filter(|reason| !reason.starts_with("uses dsl::start_async"))
                 .collect();
             if kept.is_empty() { MemoryAccuracy::Reliable } else { MemoryAccuracy::Approximate { reasons: kept } }
         }
@@ -301,7 +301,7 @@ impl MemoryAccuracy {
             MemoryAccuracy::Reliable => Vec::new(),
             MemoryAccuracy::Approximate { reasons } => reasons,
         };
-        reasons.push(format!("{} 个张量的行数在这个批次上没有给，没有计入：{}", unknown.len(), unknown.join("、")));
+        reasons.push(format!("{} tensors have no row count on this batch and are not counted: {}", unknown.len(), unknown.join(", ")));
         MemoryAccuracy::Approximate { reasons }
     }
 }
@@ -341,14 +341,14 @@ pub fn layer_memory(recording: &Recording, program: usize, layer_index: usize, b
     let (peak_position, _) = timeline.usage.iter().copied().enumerate()
         .filter(|(position, _)| recording.calls[timeline.calls[*position]].layer_index == Some(layer_index))
         .max_by_key(|(_, bytes)| *bytes)
-        .unwrap_or_else(|| panic!("程序 {} 里没有第 {layer_index} 层的调用", recording.programs[program].name));
+        .unwrap_or_else(|| panic!("program {} has no calls in layer {layer_index}", recording.programs[program].name));
     memory_at(recording, program, &timeline, peak_position)
 }
 
 /// Storage in use at call call_index (an index into `recording.calls`): (name, bytes, whether from another program), largest first.
 pub fn live_at_call(recording: &Recording, program: usize, call_index: usize, batch: &IterationBatch) -> Vec<(String, u64, bool)> {
     let timeline = usage_timeline(recording, program, batch);
-    let position = timeline.calls.iter().position(|index| *index == call_index).expect("调用不在这个程序里");
+    let position = timeline.calls.iter().position(|index| *index == call_index).expect("the call is not in this program");
     memory_at(recording, program, &timeline, position).live_at_peak
 }
 
@@ -500,7 +500,7 @@ fn scheduled_lifetimes(recording: &Recording, program: usize, batch: &IterationB
     };
     for scheduled in &schedule.calls {
         let call = &recording.calls[scheduled.call_index];
-        assert_eq!(call.program_index, program, "schedule 不是这个程序的");
+        assert_eq!(call.program_index, program, "the schedule is of another program");
         for read in &call.reads {
             let storage = recording.storage_of(*read);
             if tracked(storage) {
@@ -544,7 +544,7 @@ pub fn scheduled_layer_memory(recording: &Recording, program: usize, micro_batch
             scheduled.stream_index == 0 && call.layer_index == Some(layer_index) && call.micro_batch_index == micro_batch_index
         })
         .collect();
-    assert!(!layer_calls.is_empty(), "程序 {} 里没有第 {layer_index} 层的调用", recording.programs[program].name);
+    assert!(!layer_calls.is_empty(), "program {} has no calls in layer {layer_index}", recording.programs[program].name);
     let window_start = layer_calls.iter().map(|scheduled| scheduled.start_ms).fold(f64::INFINITY, f64::min);
     let window_end = layer_calls.iter().map(|scheduled| scheduled.end_ms).fold(f64::NEG_INFINITY, f64::max);
     scheduled_peak(recording, program, batch, schedule, (window_start, window_end))
@@ -672,7 +672,7 @@ pub fn describe_call(recording: &Recording, call_index: usize) -> String {
 }
 
 fn mib_or_unknown(bytes: Option<u64>) -> String {
-    bytes.map_or_else(|| "未知".to_string(), |bytes| format!("{:.2}", mib(bytes)))
+    bytes.map_or_else(|| "unknown".to_string(), |bytes| format!("{:.2}", mib(bytes)))
 }
 
 /// A layer's stash in detail: each storage, its bytes, and the first call of the backward that reads it.
@@ -688,13 +688,13 @@ pub fn print_layer_stash(recording: &Recording, values: &[Tensor], backward_prog
             .find(|index| recording.calls[*index].program_index == backward_program
                 && recording.calls[*index].reads.iter().any(|read| recording.storage_of(*read) == storage))
             .map(|index| describe_call(recording, index))
-            .unwrap_or_else(|| "（没有）".to_string());
+            .unwrap_or_else(|| "(none)".to_string());
         let shape: Vec<String> = info.shape.iter().map(Extent::label).collect();
-        let via_view = if storage != *value { format!("（经视图 {}）", strip_layer_prefix(&recording.tensor_info(*value).name)) } else { String::new() };
-        println!("    {:<30} [{:>8}] {:<5} {:>7} MiB  首个读者 {}{}", strip_layer_prefix(&info.name), shape.join(", "),
+        let via_view = if storage != *value { format!(" (through view {})", strip_layer_prefix(&recording.tensor_info(*value).name)) } else { String::new() };
+        println!("    {:<30} [{:>8}] {:<5} {:>7} MiB  first reader {}{}", strip_layer_prefix(&info.name), shape.join(", "),
             format!("{:?}", info.dtype), mib_or_unknown(value_bytes(info, batch)), first_reader, via_view);
     }
-    println!("    {:<30} {:>27} MiB", "合计", mib_or_unknown(storage_bytes(recording, values, batch)));
+    println!("    {:<30} {:>27} MiB", "total", mib_or_unknown(storage_bytes(recording, values, batch)));
 }
 
 /// Resident bytes [parameters, gradient buffers, optimizer state] these programs read or write, in actual shapes (only this rank's
@@ -802,7 +802,7 @@ mod tests {
             let input_grad = norm_backward(tiny, normed_grad);
             dsl::output_port("input_grad", vec![input_grad]);
         });
-        assert!(errors.iter().any(|error| error.contains("proj.weight 有 0 次梯度写入")), "{errors:?}");
+        assert!(errors.iter().any(|error| error.contains("proj.weight has 0 gradient writes")), "{errors:?}");
     }
 
     #[test]
@@ -811,7 +811,7 @@ mod tests {
             let normed_grad = dgrad(tiny, output_grad);
             dsl::output_port("normed_grad", vec![normed_grad]);
         });
-        assert!(errors.iter().any(|error| error.contains("没读任何 forward 的 stash")), "{errors:?}");
+        assert!(errors.iter().any(|error| error.contains("reads no forward's stash")), "{errors:?}");
     }
 
     #[test]
@@ -821,7 +821,7 @@ mod tests {
             wgrad(tiny, output_grad);
             norm_backward(tiny, normed_grad); // computes the input gradient but does not hand it on
         });
-        assert!(errors.iter().any(|error| error.contains("没有被任何调用读到")), "{errors:?}");
+        assert!(errors.iter().any(|error| error.contains("is not read by any call")), "{errors:?}");
     }
 
     #[test]
@@ -833,7 +833,7 @@ mod tests {
             let misuse = op::elementwise("uses_forward_output", &[tiny.output, tiny.output], vec![Dim::lit(8)], DType::Bf16);
             dsl::output_port("input_grad", vec![input_grad, misuse]);
         });
-        assert!(errors.iter().any(|error| error.contains("不在那个程序的输出端口里")), "{errors:?}");
+        assert!(errors.iter().any(|error| error.contains("not in that program's output ports")), "{errors:?}");
     }
 
     // ───── Async streams: missing waits and memory by time ─────
@@ -863,9 +863,9 @@ mod tests {
     fn missing_wait_is_reported() {
         let missing = dsl::record("NVIDIA H200", || async_combine(false));
         let result = check(&missing);
-        assert!(result.errors.iter().any(|error| error.contains("combine") && error.contains("communication.output") && error.contains("没有 wait")),
+        assert!(result.errors.iter().any(|error| error.contains("combine") && error.contains("communication.output") && error.contains("without an earlier wait")),
             "{:?}", result.errors);
-        assert!(result.warnings.iter().any(|warning| warning.contains("还没有 wait")), "{:?}", result.warnings);
+        assert!(result.warnings.iter().any(|warning| warning.contains("ends without a wait")), "{:?}", result.warnings);
         let waited = dsl::record("NVIDIA H200", || async_combine(true));
         let result = check(&waited);
         assert!(result.errors.is_empty() && result.warnings.is_empty(), "{:?} {:?}", result.errors, result.warnings);

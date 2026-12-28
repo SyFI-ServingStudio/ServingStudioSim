@@ -408,7 +408,7 @@ fn compare_metrics(deployment: &Deployment, bridge: &PerfApiBridge, golden: &mut
     for (batch_name, batch) in &batches {
         let context = format!("{} {batch_name}", deployment.name);
         let evaluated = evaluate(&model, batch);
-        assert!(evaluated.slots.iter().all(|slot| !slot.coverage.contains(CoverageFlags::NO_COVERAGE)), "{context}: 有 slot 没有 profile 行");
+        assert!(evaluated.slots.iter().all(|slot| !slot.coverage.contains(CoverageFlags::NO_COVERAGE)), "{context}: a slot has no profile row");
         golden.check(&context, &evaluated);
     }
     batches.len()
@@ -420,16 +420,16 @@ fn missing_rows(deployment: &Deployment) -> Vec<String> {
 
 /// The profile rows each deployment misses: none for the public deployment.
 #[test]
-#[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus"]
+#[ignore = "needs profile.db, the Python perf_api and the corpus in the local HF cache"]
 fn qwen4_exp_missing_profile_rows() {
     for deployment in deployments().iter().filter(|deployment| deployment.can_be_priced()) {
-        println!("{} 缺行：{:?}", deployment.name, missing_rows(deployment));
+        println!("{} missing rows: {:?}", deployment.name, missing_rows(deployment));
     }
     assert!(missing_rows(&Deployment::public()).is_empty());
 }
 
 #[test]
-#[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus"]
+#[ignore = "needs profile.db, the Python perf_api and the corpus in the local HF cache"]
 fn qwen4_exp_metrics_match_golden() {
     let bridge = PerfApiBridge::new().unwrap();
     let mut golden = Golden::open("qwen4_exp/qwen4_exp_metrics");
@@ -438,16 +438,16 @@ fn qwen4_exp_metrics_match_golden() {
         if deployment.can_be_priced() && missing_rows(&deployment).is_empty() {
             compared += compare_metrics(&deployment, &bridge, &mut golden);
         } else {
-            println!("{}: 缺 profile 行或建不出，只比 Input", deployment.name);
+            println!("{}: missing profile rows or cannot be built; only Inputs are compared", deployment.name);
         }
     }
     golden.finish();
-    println!("共 {compared} 次迭代");
+    println!("{compared} iterations in total");
 }
 
 /// Median time of one evaluation (us), `before` and `after`.
 #[test]
-#[ignore = "计时，用 --release"]
+#[ignore = "timing; run with --release"]
 fn qwen4_exp_eval_time() {
     fn median_us(mut evaluate: impl FnMut()) -> f64 {
         let mut samples: Vec<f64> = (0..4001).map(|_| {
@@ -466,6 +466,6 @@ fn qwen4_exp_eval_time() {
         let (mut slots, mut scratch) = (Vec::new(), Vec::new());
         let eval_us = median_us(|| { std::hint::black_box(model.eval_speculative_iter(batch, &mut slots, &mut scratch)); });
         let batch_us = median_us(|| drop(std::hint::black_box(model.batch_rules().iteration_batch(batch).unwrap())));
-        println!("{name}: slots {}  中位数 {eval_us:.2} us（其中构造批次 {batch_us:.2}）", model.forward_program().n_slots());
+        println!("{name}: slots {}  median {eval_us:.2} us (building the batch {batch_us:.2})", model.forward_program().n_slots());
     }
 }

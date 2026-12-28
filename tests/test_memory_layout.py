@@ -143,7 +143,8 @@ def test_workspaces() -> None:
     assert buffers_of(run)[1] == [("#2 c workspace", "k/b does not declare one")]
     lines, unknown = kernel_listing.workspace_lines(run)
     assert unknown == 1
-    assert lines[-1] == "workspace 合计: ① 最大一次 100 B, ② 700 B, ③ 40 B；还有 1 个未知"
+    total = "workspace total: (1) largest launch 100 B, (2) 700 B, (3) 40 B; 1 more unknown"
+    assert lines[-1] == total
 
 
 def test_a_workspace_that_must_be_zero_says_so() -> None:
@@ -154,11 +155,12 @@ def test_a_workspace_that_must_be_zero_says_so() -> None:
     layout = lay_out(*buffers_of(run))
     zeroed = {b["name"] for b in layout_json(layout)["buffers"] if b["zero_on_entry"]}
     assert zeroed == {"#0 a counters", "s"}
-    marked = [line for line in layout_text(run, layout).splitlines() if "必须清零" in line]
+    marked = [line for line in layout_text(run, layout).splitlines() if "must be zeroed" in line]
     assert len(marked) == 2
     lines, _ = kernel_listing.workspace_lines(run)
-    assert "counters 100（每次发射前必须清零）" in lines[0]
-    assert "s  ③ 内容要保留，共用一份，每次发射前必须清零" in lines[1]
+    assert "counters 100 (must be zeroed before every launch)" in lines[0]
+    kept = "s  (3) contents must be kept, shared, must be zeroed before every launch"
+    assert kept in lines[1]
 
 
 def test_an_unknown_size_is_named_or_given() -> None:
@@ -167,7 +169,7 @@ def test_an_unknown_size_is_named_or_given() -> None:
     buffers, unplaced, _ = buffers_of(run)
     assert not buffers
     assert [name for name, _ in unplaced] == ["cache", "x"]
-    assert "还有 2 个未知" in layout_text(run, lay_out(buffers, unplaced))
+    assert "2 more unknown" in layout_text(run, lay_out(buffers, unplaced))
     assert _spans(run, sizes={"cache": 64, "x": 32}) == {
         "cache": (HELD, 64, 0, 0),
         "x": (POOL, 32, 0, 0),

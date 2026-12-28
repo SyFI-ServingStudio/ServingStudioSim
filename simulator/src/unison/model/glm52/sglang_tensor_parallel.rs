@@ -162,13 +162,13 @@ fn check_partition(model: &Glm52ModelCfg, parallel: &Glm52SglangNvfp4TpDsaMoePar
     let tp_size = u32::from(parallel.tp_size);
     // The fused all-reduce has been measured at a few TP sizes only; the others have no row in profile.db.
     if let Some(reason) = fused_all_reduce_refusal(FUSED_ALL_REDUCE_BACKENDS, &parallel.gpu_name, tp_size) {
-        return Err(format!("tp_size {tp_size}：{reason}"));
+        return Err(format!("tp_size {tp_size}: {reason}"));
     }
     if model.moe_intermediate_dim.get() % tp_size != 0 || model.num_attention_heads.get() % tp_size != 0 {
-        return Err(format!("专家宽度 {} 或 attention 头 {} 不能按 tp_size {tp_size} 切", model.moe_intermediate_dim.get(), model.num_attention_heads.get()));
+        return Err(format!("expert width {} or attention heads {} not divisible by tp_size {tp_size}", model.moe_intermediate_dim.get(), model.num_attention_heads.get()));
     }
     if parallel.max_model_len == 0 || parallel.max_model_len > model.max_context.get() {
-        return Err(format!("max_model_len {} 超出 checkpoint 的范围", parallel.max_model_len));
+        return Err(format!("max_model_len {} is outside the checkpoint's range", parallel.max_model_len));
     }
     Ok(())
 }
@@ -230,7 +230,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52SglangNvfp4TpD
             let normalized = normalize_input(input, max_model_len)?;
             // An empty iteration does not run (TP has a single group, so no empty rank has to run along).
             if normalized.group.batch_tokens == 0 {
-                return Err("一次迭代至少一个 token".to_string());
+                return Err("an iteration needs at least one token".to_string());
             }
             let batch = iteration_batch(&normalized);
             Ok(if drafts { batch.with_named_batch(MTP_DECODES, iteration_batch(&normalized.decode_only())) } else { batch })

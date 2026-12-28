@@ -59,7 +59,7 @@ pub fn elementwise_in_units(name: &str, reads: &[Tensor], output_row: Vec<Dim>, 
     let read_bytes: u64 = reads.iter()
         .map(|&read| {
             let read_info = dsl::tensor_info(read);
-            assert_eq!(read_info.shape[0], rows, "{name}: 读的张量行数不同");
+            assert_eq!(read_info.shape[0], rows, "{name}: the tensors read have different row counts");
             u64::from(row_elements(read_info.shape[1..].iter().map(|extent| extent.fixed().clone())).get()) * u64::from(read_info.dtype.size_bytes())
         })
         .sum();
@@ -142,7 +142,7 @@ pub fn row_reduction(name: &str, input: Tensor, output_width: Dim, output_dtype:
 /// Each token reads 2·intermediate·bytes and writes intermediate·bytes.
 pub fn swiglu(name: &str, gate_up: Tensor, intermediate: Dim) -> Tensor {
     let gate_up_info = dsl::tensor_info(gate_up);
-    assert_eq!(gate_up_info.last_fixed_dimension().get(), 2 * intermediate.get(), "{name}: {} 的宽度应为 2·intermediate", gate_up_info.name);
+    assert_eq!(gate_up_info.last_fixed_dimension().get(), 2 * intermediate.get(), "{name}: width of {} should be 2·intermediate", gate_up_info.name);
     let bytes = Dim::param("bytes", gate_up_info.dtype.size_bytes());
     let op_description = ElementwiseOpDescription {
         config: ElementwiseKernelConfig {
@@ -176,7 +176,7 @@ fn describe_elementwise(name: &str, reads: &[Tensor], output_row: Vec<Dim>, outp
     let mut input_bytes: Option<Dim> = None;
     for &read in reads {
         let read_info = dsl::tensor_info(read);
-        assert_eq!(read_info.shape[0], first_input_info.shape[0], "{name}: {} 和 {} 的行数不同", first_input_info.name, read_info.name);
+        assert_eq!(read_info.shape[0], first_input_info.shape[0], "{name}: {} and {} have different row counts", first_input_info.name, read_info.name);
         let row_bytes = row_elements(read_info.shape[1..].iter().map(|extent| extent.fixed().clone())) * read_info.dtype.size_bytes();
         input_bytes = Some(match input_bytes { None => row_bytes, Some(sum) => sum + row_bytes });
     }
@@ -187,7 +187,7 @@ fn describe_elementwise(name: &str, reads: &[Tensor], output_row: Vec<Dim>, outp
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
-            input_bytes_per_token: input_bytes.expect("elementwise 至少读一个张量"),
+            input_bytes_per_token: input_bytes.expect("elementwise reads at least one tensor"),
             output_bytes_per_token: output_bytes,
         },
         row_count_source: first_input_info.row_count_source(),
@@ -199,7 +199,7 @@ fn describe_elementwise(name: &str, reads: &[Tensor], output_row: Vec<Dim>, outp
 /// Elementwise sum of two tensors of the same shape and dtype; the result [rows, …] keeps the dtype. Priced by bytes as [`elementwise`].
 pub fn add(name: &str, left: Tensor, right: Tensor) -> Tensor {
     dsl::expect_shape(name, right, &left.shape());
-    assert_eq!(left.dtype(), right.dtype(), "{name}: 两个加数的 dtype 不同");
+    assert_eq!(left.dtype(), right.dtype(), "{name}: the addends have different dtypes");
     let row = left.shape()[1..].iter().map(|extent| extent.fixed().clone()).collect();
     elementwise_with_math(name, OpMath::Add, &[left, right], row, left.dtype())
 }
@@ -221,12 +221,12 @@ pub fn mean_of_streams(name: &str, streams: Tensor) -> Tensor {
 /// `swiglu_limit` (None: not wired yet) and does not affect the price. gate_up is the packed input [rows, 2·intermediate] (gate first);
 /// output [rows, intermediate]. Priced as [`elementwise`].
 pub fn clamped_swiglu_by_bytes(name: &str, gate_up: Tensor, intermediate: Dim, limit: Option<f64>) -> Tensor {
-    assert_eq!(gate_up.last_dim().get(), 2 * intermediate.get(), "{name}: 输入宽度应为 2·intermediate");
+    assert_eq!(gate_up.last_dim().get(), 2 * intermediate.get(), "{name}: input width should be 2·intermediate");
     elementwise_with_math(name, OpMath::ClampedSwiglu { limit }, &[gate_up], vec![intermediate], gate_up.dtype())
 }
 
 fn row_elements(dims: impl Iterator<Item = Dim>) -> Dim {
-    dims.reduce(|product, dim| product * dim).expect("一行至少有一维")
+    dims.reduce(|product, dim| product * dim).expect("a row has at least one dimension")
 }
 
 /// Whether [`copy_request_state`] takes state out of the pool or writes it back; both have the same price.
@@ -240,7 +240,7 @@ pub enum StateCopy {
 /// units that read and write unit_bytes each; units = requests × state bytes per request / unit_bytes. Reads and writes state in place.
 pub fn copy_request_state(name: &str, state: Tensor, direction: StateCopy, unit_bytes: u32) -> Tensor {
     let bytes_per_request = dsl::bytes_per_request(state);
-    assert_eq!(bytes_per_request % u64::from(unit_bytes), 0, "{name}: 每请求状态 {bytes_per_request} 字节不是 {unit_bytes} 的整数倍");
+    assert_eq!(bytes_per_request % u64::from(unit_bytes), 0, "{name}: state of {bytes_per_request} bytes per request is not a multiple of {unit_bytes}");
     let op_description = CopyRequestStateOpDescription {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
@@ -264,7 +264,7 @@ pub fn copy_request_state(name: &str, state: Tensor, direction: StateCopy, unit_
 pub fn rope_backward(name: &str, packed_gradient: Tensor, rotated_parts: &[&str]) -> Tensor {
     let packed_info = dsl::tensor_info(packed_gradient);
     let rotated_width = rotated_parts.iter().map(|part| packed_info.part_width(part).clone()).reduce(|sum, width| sum + width)
-        .expect("rope_backward 至少旋转一段");
+        .expect("rope_backward rotates at least one part");
     let bytes = Dim::param("bytes", packed_info.dtype.size_bytes());
     let op_description = ElementwiseOpDescription {
         config: ElementwiseKernelConfig {
@@ -289,8 +289,8 @@ pub fn embedding_backward(name: &str, output_grad: Tensor, token_ids: Tensor, ta
     let gradient_info = dsl::tensor_info(output_grad);
     let table_info = dsl::tensor_info(table_gradient);
     let hidden = table_info.last_fixed_dimension().clone();
-    assert_eq!(gradient_info.last_fixed_dimension(), &hidden, "{name}: 输出梯度宽度与表不符");
-    assert_eq!(gradient_info.shape[0], dsl::tensor_info(token_ids).shape[0], "{name}: 输出梯度和 token id 的行数不同");
+    assert_eq!(gradient_info.last_fixed_dimension(), &hidden, "{name}: output gradient width does not match the table");
+    assert_eq!(gradient_info.shape[0], dsl::tensor_info(token_ids).shape[0], "{name}: output gradient and token ids have different row counts");
     let gradient_bytes = Dim::param("bytes", gradient_info.dtype.size_bytes());
     let buffer_bytes = Dim::param("buffer_bytes", table_info.dtype.size_bytes());
     let op_description = ElementwiseOpDescription {
@@ -312,9 +312,9 @@ pub fn embedding_backward(name: &str, output_grad: Tensor, token_ids: Tensor, ta
 /// independent of token count) is not priced. Returns that gradient.
 pub fn embedding_backward_new_gradient(name: &str, output_grad: Tensor, token_ids: Tensor, table_shape: Vec<Dim>) -> Tensor {
     let gradient_info = dsl::tensor_info(output_grad);
-    let hidden = table_shape.last().expect("表是二维").clone();
-    assert_eq!(gradient_info.last_fixed_dimension(), &hidden, "{name}: 输出梯度宽度与表不符");
-    assert_eq!(gradient_info.shape[0], dsl::tensor_info(token_ids).shape[0], "{name}: 输出梯度和 token id 的行数不同");
+    let hidden = table_shape.last().expect("the table is 2-D").clone();
+    assert_eq!(gradient_info.last_fixed_dimension(), &hidden, "{name}: output gradient width does not match the table");
+    assert_eq!(gradient_info.shape[0], dsl::tensor_info(token_ids).shape[0], "{name}: output gradient and token ids have different row counts");
     let gradient_bytes = Dim::param("bytes", gradient_info.dtype.size_bytes());
     let buffer_bytes = Dim::param("buffer_bytes", DType::Fp32.size_bytes());
     let op_description = ElementwiseOpDescription {
@@ -336,7 +336,7 @@ pub fn embedding_backward_new_gradient(name: &str, output_grad: Tensor, token_id
 pub fn cross_entropy(name: &str, logits: Tensor, labels: Tensor) -> (Tensor, Tensor) {
     let logits_info = dsl::tensor_info(logits);
     let labels_info = dsl::tensor_info(labels);
-    assert_eq!(logits_info.shape[0], labels_info.shape[0], "{name}: logits 和 labels 的行数不同");
+    assert_eq!(logits_info.shape[0], labels_info.shape[0], "{name}: logits and labels have different row counts");
     let vocab = logits_info.last_fixed_dimension().clone();
     let logits_bytes = Dim::param("bytes", logits_info.dtype.size_bytes());
     let label_bytes = Dim::param("label_bytes", labels_info.dtype.size_bytes());
@@ -388,7 +388,7 @@ pub fn cross_entropy_backward(name: &str, loss_grad: Tensor, softmax: Tensor, la
 pub fn cross_entropy_chunk_forward(name: &str, logits: Tensor, labels: Tensor) -> (Tensor, Tensor) {
     let logits_info = dsl::tensor_info(logits);
     let labels_info = dsl::tensor_info(labels);
-    assert_eq!(logits_info.shape[0], labels_info.shape[0], "{name}: logits 和 labels 的行数不同");
+    assert_eq!(logits_info.shape[0], labels_info.shape[0], "{name}: logits and labels have different row counts");
     let vocab = logits_info.last_fixed_dimension().clone();
     let logits_bytes = Dim::param("bytes", logits_info.dtype.size_bytes());
     let label_bytes = Dim::param("label_bytes", labels_info.dtype.size_bytes());

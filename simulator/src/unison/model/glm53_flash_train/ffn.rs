@@ -70,7 +70,7 @@ impl MlpTrainBlock {
     }
 
     pub fn weights_from(&self, gathered: &mut impl Iterator<Item = Tensor>) -> MlpWeights {
-        let mut next = || gathered.next().expect("all-gather 的输出少于分片数");
+        let mut next = || gathered.next().expect("all-gather returned fewer tensors than there are shards");
         MlpWeights { gate_up: next(), down: next() }
     }
 
@@ -188,9 +188,9 @@ impl MoeTrainBlock {
     }
 
     pub fn weights_from(&self, dense: &mut impl Iterator<Item = Tensor>, experts: &mut impl Iterator<Item = Tensor>) -> MoeWeights {
-        let router = dense.next().expect("all-gather 的输出少于分片数");
+        let router = dense.next().expect("all-gather returned fewer tensors than there are shards");
         let shared_expert = self.shared_expert.weights_from(dense);
-        let mut next_expert = || experts.next().expect("专家 all-gather 的输出少于分片数");
+        let mut next_expert = || experts.next().expect("expert all-gather returned fewer tensors than there are shards");
         MoeWeights { router, shared_expert, experts_gate_up: next_expert(), experts_down: next_expert() }
     }
 

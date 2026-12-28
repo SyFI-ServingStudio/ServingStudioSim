@@ -117,7 +117,7 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(names, expected);
         assert_eq!(fields.get("num_local_experts"), Some(&Value::from(2_u32)));
-        let batches = fields.get("per_group_batches").and_then(Value::as_array).expect("per_group_batches 是数组");
+        let batches = fields.get("per_group_batches").and_then(Value::as_array).expect("per_group_batches is an array");
         assert_eq!(batches.len(), 2);
         assert_eq!(payloads[0].backend(), Some("placeholder"));
     }

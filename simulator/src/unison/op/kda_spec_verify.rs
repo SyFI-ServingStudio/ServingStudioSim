@@ -104,7 +104,7 @@ impl BuiltOp for BuiltShortConvPackedPrefillOp {
 pub fn kda_recoverssm_verify(name: &str, qkv: Tensor, beta: Tensor, gate: Tensor, decay: &KdaDecay, state: Tensor, heads: Dim, head_dim: Dim, verify_width: u32) -> Tensor {
     decay.check(name, &heads, &head_dim);
     let qkv_info = dsl::tensor_info(qkv);
-    assert_eq!(qkv_info.last_fixed_dimension().get(), 3 * heads.get() * head_dim.get(), "{name}: qkv 的宽度应为 3·heads·head_dim");
+    assert_eq!(qkv_info.last_fixed_dimension().get(), 3 * heads.get() * head_dim.get(), "{name}: qkv must be 3·heads·head_dim wide");
     let op_description = KdaRecoverSsmVerifyOpDescription {
         config: KdaRecoverSSMVerifyKernelConfig {
             backends: Vec::new(),
@@ -161,7 +161,7 @@ pub fn kda_recoverssm_conv_verify(name: &str, qkv: Tensor, beta: Tensor, gate: T
     let (num_heads, head_dim) = state_heads(name, state);
     decay.check(name, &num_heads, &head_dim);
     let qkv_info = dsl::tensor_info(qkv);
-    assert_eq!(qkv_info.last_fixed_dimension().get(), 3 * num_heads.get() * head_dim.get(), "{name}: qkv 的宽度应为 3·heads·head_dim");
+    assert_eq!(qkv_info.last_fixed_dimension().get(), 3 * num_heads.get() * head_dim.get(), "{name}: qkv must be 3·heads·head_dim wide");
     let output = NewOutput { name: format!("{name}.output"), shape: vec![qkv_info.shape[0].clone(), Extent::Fixed(num_heads.clone() * head_dim.clone())], dtype: qkv_info.dtype };
     let op_description = KdaRecoverSsmConvVerifyOpDescription {
         config: KdaRecoverSSMConvVerifyKernelConfig {
@@ -274,7 +274,7 @@ impl BuiltOp for BuiltKdaRecoverSsmCommitOp {
 pub fn kda_packed_prefill(name: &str, qkv: Tensor, beta: Tensor, gate: Tensor, decay: &KdaDecay, state: Tensor, output: Tensor, heads: Dim, head_dim: Dim) {
     decay.check(name, &heads, &head_dim);
     let qkv_info = dsl::tensor_info(qkv);
-    assert_eq!(qkv_info.last_fixed_dimension().get(), 3 * heads.get() * head_dim.get(), "{name}: qkv 的宽度应为 3·heads·head_dim");
+    assert_eq!(qkv_info.last_fixed_dimension().get(), 3 * heads.get() * head_dim.get(), "{name}: qkv must be 3·heads·head_dim wide");
     let op_description = KdaPackedPrefillOpDescription {
         config: KdaChunkPrefillKernelConfig {
             backends: Vec::new(),

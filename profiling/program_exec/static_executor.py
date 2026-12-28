@@ -129,7 +129,7 @@ class Listing:
     def of(cls, run: Mapping[str, Any], document: Mapping[str, Any]) -> Listing:
         calls = document["calls"]
         if [entry["name"] for entry in calls] != [entry["name"] for entry in run["calls"]]:
-            raise ProgramError("清单和 IR 不是同一个程序")
+            raise ProgramError("the listing and the IR are not the same program")
         storages = memory_layout.named_storages(run)
         names = {entry["id"]: entry["storage"] for entry in storages if entry["id"] is not None}
         attached: dict[int, str] = {}
@@ -137,7 +137,7 @@ class Listing:
             if entry["attached_to"] is None:
                 continue
             if entry["attached_to"] in attached:
-                raise ProgramError(f"{entry['storage']}：一个张量只支持一块附属缓冲")
+                raise ProgramError(f"{entry['storage']}: only one attached buffer per tensor")
             attached[entry["attached_to"]] = entry["storage"]
         positions = {entry["index"]: position for position, entry in enumerate(calls)}
         return cls(run, positions, names, attached)
@@ -232,7 +232,7 @@ class StaticMemory(Addresses):
             memory.regions[region] = torch.empty(size, dtype=torch.uint8, device=DEVICE)
             aligned = memory.regions[region].data_ptr() % memory_layout.ALIGNMENT == 0
             if DEVICE == "cuda" and not aligned:
-                raise ProgramError("torch 给的缓冲没有对齐")
+                raise ProgramError("the buffer from torch is not aligned")
         return memory
 
     @property
@@ -241,7 +241,7 @@ class StaticMemory(Addresses):
 
     def buffer(self, name: str) -> Any:
         if (buffer := self.buffers.get(name)) is None:
-            raise ProgramError(f"{name} 没有静态地址")
+            raise ProgramError(f"{name} has no static address")
         start = self.layout.offsets[name]
         return self.regions[buffer.region][start : start + buffer.bytes]
 
@@ -250,7 +250,9 @@ class StaticMemory(Addresses):
         size = span_elements(shape, stride) * torch.empty(0, dtype=dtype).element_size()
         buffer = self.buffer(name)
         if offset + size > buffer.numel():
-            raise ProgramError(f"{name} 有 {buffer.numel()} 字节，{tuple(shape)} {dtype} 放不下")
+            raise ProgramError(
+                f"{name} has {buffer.numel()} bytes, too small for {tuple(shape)} {dtype}"
+            )
         return buffer[offset : offset + size].view(dtype).as_strided(tuple(shape), tuple(stride))
 
     def _name(self, storage: int, part: str) -> str:
@@ -280,7 +282,7 @@ class StaticMemory(Addresses):
                 target.copy_(tensor)
                 copied.append(part or "output")
             elif target.stride() != tensor.stride():
-                raise ProgramError(f"{name}：写到位了，但 stride 不同")
+                raise ProgramError(f"{name}: written in place, but the stride differs")
             if isinstance(
                 tensor, torch.nn.Parameter
             ):  # inductor compiles a different kernel for a Parameter
@@ -330,7 +332,7 @@ def outputs_of(executor: Executor, call: Call, outputs: Mapping[str, Value]) -> 
     found = []
     for operand, storage in written.items():
         if operand not in outputs:
-            raise ProgramError(f"{call.label}.{operand} 没有输出（占位？）")
+            raise ProgramError(f"{call.label}.{operand} has no output (a placeholder?)")
         found.append((operand, storage, outputs[operand]))
     for operand, tensor in call.reads:
         if operand in outputs and operand not in written:

@@ -169,7 +169,7 @@ impl BatchRules {
 
     /// A speculative step: the target verifies, then the draft runs.
     pub fn speculative_batch(&self, input: &SpeculativeArchInput) -> Result<IterationBatch, String> {
-        let speculation = self.speculation.as_ref().expect("部署没有投机");
+        let speculation = self.speculation.as_ref().expect("the deployment has no speculation");
         if self.data_parallel.is_none() {
             let (target, resampled_requests, draft, shape) = normalize_dspark_input(&self.graphs, input, speculation.draft_tokens, self.max_model_len, self.replay.as_ref())?;
             let layer = LayerInput { rows: draft.rows, scheduled_rows: draft.scheduled_rows, attention: draft.attention };

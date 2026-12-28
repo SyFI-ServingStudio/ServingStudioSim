@@ -149,7 +149,7 @@ impl DsaTrainBlock {
     }
 
     pub fn weights_from(&self, gathered: &mut impl Iterator<Item = Tensor>) -> DsaWeights {
-        let mut next = || gathered.next().expect("all-gather 的输出少于分片数");
+        let mut next = || gathered.next().expect("all-gather returned fewer tensors than there are shards");
         DsaWeights {
             fused_qkv_a: next(),
             q_b_proj: next(),
@@ -236,6 +236,6 @@ impl DsaTrainBlock {
 
 fn integer_sqrt(value: u32) -> u32 {
     let root = f64::from(value).sqrt().round() as u32;
-    assert_eq!(root * root, value, "softmax scale 需要平方数的 head dim");
+    assert_eq!(root * root, value, "softmax scale needs a head dim that is a perfect square");
     root
 }

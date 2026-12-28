@@ -153,7 +153,7 @@ impl CompiledProgram {
     /// The cost_log manifest, which recomputes the total from slot times over this tree. Only for programs whose time one tree can give.
     pub fn manifest(&self) -> CostManifest {
         if let Some(reason) = &self.needs_blocks {
-            panic!("{} 的总时间由块级 DAG 求，一棵树的 manifest 重算不出来：{reason}", self.program_name);
+            panic!("the total time of {} comes from the DAG of blocks, and a one-tree manifest cannot recompute it: {reason}", self.program_name);
         }
         self.tree.manifest().with_slot_origins(self.slot_origins.clone())
     }
@@ -223,7 +223,7 @@ impl CompiledProgram {
             let active = op_call.predicates.iter().all(|(predicate, batch_index)| predicate.is_met(batches[*batch_index]));
             op_call.built_op.eval(batch, active, evaluator);
         }
-        assert_eq!(evaluator.filled(), self.n_slots(), "求值必须写满每个 slot");
+        assert_eq!(evaluator.filled(), self.n_slots(), "evaluation must fill every slot");
     }
 
     /// The start and end of every call: evaluates the ops in slot order as [`eval`](Self::eval) does, then schedules over the DAG of
@@ -240,7 +240,7 @@ impl CompiledProgram {
     /// its subtree gives for its own slots; identity calls, calls in `include_cost_if(false)` (`Scale{0}`) and calls whose `dsl::when`
     /// fails (zeros) last zero.
     pub fn schedule_from_slots(&self, slots: &[LeafMetrics]) -> ScheduleResult {
-        assert_eq!(slots.len(), self.n_slots(), "slot 指标的个数应等于 slot 数");
+        assert_eq!(slots.len(), self.n_slots(), "there must be one metric per slot");
         self.blocks.schedule(slots)
     }
 
@@ -314,7 +314,7 @@ impl CompiledProgram {
                 visit(&*op_call.built_op, batch, launches.then_some(slot));
             }
         }
-        assert_eq!(evaluator.filled(), self.n_slots(), "求值必须写满每个 slot");
+        assert_eq!(evaluator.filled(), self.n_slots(), "evaluation must fill every slot");
         (inputs, executed)
     }
 
@@ -510,7 +510,7 @@ impl Compiler<'_> {
 
     fn compile_op_call(&mut self, call_index: usize) -> Result<CostNode, BuildError> {
         let call = &self.recording.calls[call_index];
-        let op_description = call.op_description.as_ref().expect("op 调用一定有 op_description");
+        let op_description = call.op_description.as_ref().expect("an op call has an op_description");
         let built_op = match self.built_ops.entry((call.name.clone(), op_description.fold_key())) {
             Entry::Occupied(built) => built.get().clone(),
             Entry::Vacant(vacant) => {
@@ -568,8 +568,8 @@ fn reject_unknown_backend_calls(recording: &Recording, backend_defaults: &Backen
     }
     Err(BuildError::InvalidProgram {
         program: program.to_string(),
-        reason: format!("部署的 BackendDefaults 有调用名条目 {}，录制里没有这样的调用（调用名不带层号，例如 \"dsa.q_absorb\"）",
-            unknown.join("、")),
+        reason: format!("the deployment's BackendDefaults has entries for call names {}, but no such call is recorded (call names have no layer number, e.g. \"dsa.q_absorb\")",
+            unknown.join(", ")),
     })
 }
 
@@ -712,8 +712,8 @@ mod tests {
     fn invalid_program_error(recording: &Recording, backend_defaults: &BackendDefaults) -> String {
         match compile(recording, backend_defaults) {
             Err(error @ BuildError::InvalidProgram { .. }) => error.to_string(),
-            Err(other) => panic!("应是 InvalidProgram，实际 {other}"),
-            Ok(_) => panic!("应在构建时报错"),
+            Err(other) => panic!("expected InvalidProgram, got {other}"),
+            Ok(_) => panic!("the build should fail"),
         }
     }
 
@@ -762,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "ffn: 没有实现 \"unknown\"，可选 [\"\\\"split\\\"\"")]
+    #[should_panic(expected = "ffn: no implementation \"unknown\", options [\"\\\"split\\\"\"")]
     fn variant_rejects_an_unknown_choice() {
         one_or_two_projections("unknown");
     }
@@ -1084,7 +1084,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "部署没有给批次 late")]
+    #[should_panic(expected = "the deployment did not give batch late")]
     fn a_batch_the_deployment_did_not_give_is_rejected() {
         let recording = record(|input, weight| vec![dsl::on_batch("late", || projection("proj", input, weight))]);
         compile(&recording, &backend_defaults()).unwrap().slot_inputs(&tokens(1000).with_named_batch("draft", tokens(8)));
@@ -1155,8 +1155,8 @@ mod tests {
         });
         match compile(&recording, &backend_defaults()) {
             Err(BuildError::MissingBackendDefaults { call, kind: "rms_norm", compute_dtype: Some(DType::Bf16) }) => assert_eq!(call, "norm"),
-            Err(other) => panic!("应是 MissingBackendDefaults，实际 {other}"),
-            Ok(_) => panic!("缺条目应在构建时报错"),
+            Err(other) => panic!("expected MissingBackendDefaults, got {other}"),
+            Ok(_) => panic!("a missing entry should fail the build"),
         }
         assert!(compile(&recording, &backend_defaults().kind::<RmsNormSpec>(&["flashinfer"])).is_ok());
     }
@@ -1204,7 +1204,7 @@ mod tests {
         assert!(close(schedule.exposed_wait_ms, 1.0), "{schedule:?}");
         assert_eq!(schedule.streams.iter().map(|stream| stream.name.as_str()).collect::<Vec<_>>(), vec!["default", "communication_stream"]);
         assert!(close(schedule.streams[0].busy_ms, 12.0) && close(schedule.streams[1].busy_ms, 3.0));
-        assert_eq!(compiled.n_slots(), 1 + 2 + 1, "序言 1 个 + 层 0、1 折叠成一组（通信、计算各 1）+ 层 2（只有计算）");
+        assert_eq!(compiled.n_slots(), 1 + 2 + 1, "prologue 1 + layers 0 and 1 folded (communication and compute, 1 each) + layer 2 (compute only)");
     }
 
     #[test]
@@ -1337,7 +1337,7 @@ mod tests {
         assert!((tree_time_ms(&compiled, &slots) - 7.5).abs() < 1e-5);
         assert!(close(compiled.schedule_from_slots(&slots).exposed_wait_ms, 2.0));
         assert!((compiled.schedule_from_slots(&slots).total_ms - 7.5).abs() < 1e-6);
-        assert_eq!(tree_time_ms(&compiled, &slots_with(&[0.0, 0.0, 4.0])), 4.0, "只有一路有活");
+        assert_eq!(tree_time_ms(&compiled, &slots_with(&[0.0, 0.0, 4.0])), 4.0, "only one branch has work");
     }
 
     #[test]
@@ -1382,7 +1382,7 @@ mod tests {
     #[test]
     fn crossing_windows_are_rejected_only_when_contended() {
         let message = invalid_program_error(&crossing_windows(0.9), &backend_defaults());
-        assert!(message.contains("stream left") && message.contains("first") && message.contains("交叉"), "{message}");
+        assert!(message.contains("stream left") && message.contains("first") && message.contains("crosses"), "{message}");
         let recording = crossing_windows(1.0);
         let compiled = compile(&recording, &backend_defaults()).unwrap();
         // first 4; compute 1; second from 1 to 7; compute 1 to 2; wait for first until 4; compute 1 to 5; wait for second until 7.
@@ -1410,6 +1410,6 @@ mod tests {
         });
         let compiled = compile(&recording, &backend_defaults()).unwrap();
         let dag = compiled.blocks().dag();
-        assert_eq!((dag.blocks().len(), dag.tree_count()), (8 + 8, 2), "计算一棵，通信一棵");
+        assert_eq!((dag.blocks().len(), dag.tree_count()), (8 + 8, 2), "one tree for compute, one for communication");
     }
 }

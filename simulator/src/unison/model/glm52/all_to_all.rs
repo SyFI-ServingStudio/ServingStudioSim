@@ -229,7 +229,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmDsaMoePara
     let (ep_size, num_experts) = (u32::from(parallel.ep_size), model.num_experts.get());
     let nodes_fill = parallel.nvl_num_gpu > 0 && parallel.nvl_num_gpu <= parallel.ep_size && parallel.ep_size % parallel.nvl_num_gpu == 0;
     if ep_size == 0 || num_experts % ep_size != 0 || !nodes_fill || routing.num_experts() != num_experts {
-        return Err(BuildError::InvalidProgram { program: name, reason: format!("{num_experts} 个专家不能按 ep_size {ep_size}、每节点 {} 个 GPU 切，或路由分布的专家数 {} 不对",
+        return Err(BuildError::InvalidProgram { program: name, reason: format!("{num_experts} experts cannot be split over ep_size {ep_size} with {} GPUs per node, or the routing distribution's expert count {} differs",
             parallel.nvl_num_gpu, routing.num_experts()) });
     }
     let shards = ExpertShards {

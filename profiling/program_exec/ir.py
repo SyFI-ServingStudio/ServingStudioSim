@@ -254,7 +254,7 @@ class Program:
 
 def parse(document: Mapping[str, Any]) -> Program:
     if document.get("version") != IR_VERSION:
-        raise ProgramError(f"只认识 IR 版本 {IR_VERSION}，收到 {document.get('version')}")
+        raise ProgramError(f"only IR version {IR_VERSION} works, got {document.get('version')}")
     tensors = {
         entry["id"]: TensorSpec(
             entry["id"],
@@ -276,14 +276,16 @@ def parse(document: Mapping[str, Any]) -> Program:
             skipped += [write["tensor"] for write in entry["writes"]]
             continue
         if entry["kind"] == "wait" or entry["stream"] != "default":
-            raise ProgramError(f"{entry['name']}：执行器只支持单 stream 的串行程序")
+            raise ProgramError(
+                f"{entry['name']}: the executor supports only serial programs on a single stream"
+            )
         slots = tuple(
             _parse_slot(document["slots"][slot])
             for slot in entry["slots"]
             if document["slots"][slot]["executed"]
         )
         if not slots:
-            raise ProgramError(f"{entry['name']}：标成执行，但没有执行的 slot")
+            raise ProgramError(f"{entry['name']}: marked as executed, but no slot is")
         calls.append(
             Call(
                 index=entry["index"],
@@ -324,7 +326,10 @@ def parse(document: Mapping[str, Any]) -> Program:
 def _parse_slot(entry: Mapping[str, Any]) -> Slot:
     if entry["backend"] is None:
         backends = sorted({launch["backend"] for launch in entry["launches"]})
-        raise ProgramError(f"{entry['name']}: launches of one slot use different backends {backends}, which the adapters do not run")
+        raise ProgramError(
+            f"{entry['name']}: launches of one slot use different backends {backends}, "
+            "which the adapters do not run"
+        )
     launches = tuple(
         {key: value for key, value in launch["args"].items() if key != "backend"}
         for launch in entry["launches"]
@@ -344,7 +349,7 @@ def _check_data_flow(program: Program) -> None:
         for operand, tensor in call.reads:
             if program.storage_of(tensor) not in written:
                 raise ProgramError(
-                    f"{call.name}.{operand} 读了还没写过的 {program.tensors[tensor].name}"
+                    f"{call.name}.{operand} reads {program.tensors[tensor].name}, not written yet"
                 )
         written.update(program.storage_of(tensor) for _, tensor in call.writes)
 
@@ -371,9 +376,11 @@ def substitute(program: Program, substitutions: Mapping[str, Mapping[str, Any]])
             calls.append(call)
             continue
         if not call.is_placeholder:
-            raise ProgramError(f"{call.name} 已经是真实 kernel {call.key}，不替换")
+            raise ProgramError(f"{call.name} is already the real kernel {call.key}")
         if len(entry["reads"]) != len(call.reads) or len(entry["writes"]) != len(call.writes):
-            raise ProgramError(f"{call.name}：替换表的形参个数和调用的操作数个数不同")
+            raise ProgramError(
+                f"{call.name}: the table's parameter count differs from the call's operand count"
+            )
         (placeholder,) = call.slots
         renamed = replace(
             call,
@@ -404,7 +411,7 @@ def validate(program: Program) -> None:
         try:
             find_adapter(call.key).check_call(call, operands, program.batch)
         except ProgramError as error:
-            raise ProgramError(f"{call.label}（{call.key}）：{error}") from None
+            raise ProgramError(f"{call.label} ({call.key}): {error}") from None
 
 
 def validate_group(programs: Sequence[Program]) -> None:
@@ -417,22 +424,25 @@ def validate_group(programs: Sequence[Program]) -> None:
 
     ranks = [program.rank for program in programs]
     if ranks != list(range(len(programs))):
-        raise ProgramError(f"rank 应依次是 0 到 {len(programs) - 1}，实际是 {ranks}")
+        raise ProgramError(f"ranks must be 0 to {len(programs) - 1} in order, got {ranks}")
     first = programs[0]
     for program in programs[1:]:
         if [call.key for call in program.calls] != [call.key for call in first.calls]:
-            raise ProgramError(f"rank {program.rank} 和 rank 0 执行的 kernel 序列不同")
+            raise ProgramError(f"rank {program.rank} and rank 0 run different kernel sequences")
         if program.batch != first.batch:
-            raise ProgramError(f"rank {program.rank} 和 rank 0 的批次不同")
+            raise ProgramError(f"rank {program.rank} and rank 0 have different batches")
     for steps in zip(*(program.calls for program in programs), strict=True):
         if not find_adapter(steps[0].key).collective:
             continue
         launches = [slot.launches for slot in steps[0].slots]
         for rank, call in enumerate(steps):
             if [slot.launches for slot in call.slots] != launches:
-                raise ProgramError(f"{call.label}：rank {rank} 和 rank 0 的通信参数不同")
+                raise ProgramError(
+                    f"{call.label}: the communication args of rank {rank} and rank 0 differ"
+                )
         size = launches[0][0]["num_gpus"]
         if size != len(programs):
             raise ProgramError(
-                f"{steps[0].label}：通信组有 {size} 个 rank，程序有 {len(programs)} 个"
+                f"{steps[0].label}: the communication group has {size} ranks, "
+                f"there are {len(programs)} programs"
             )

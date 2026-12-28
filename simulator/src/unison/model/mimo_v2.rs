@@ -127,7 +127,7 @@ impl<'a> MimoV2<'a> {
         let tp = Dim::param("tp", u32::from(parallel.tp_size));
         let hidden = Dim::param("hidden", model.hidden);
         let per_rank = |what: &str, value: u32| {
-            assert!(value % tp.get() == 0, "{what} {value} 不能被 tp {} 整除", tp.get());
+            assert!(value % tp.get() == 0, "{what} {value} not divisible by tp {}", tp.get());
             Dim::from(value) / tp.clone()
         };
         let (global_page_size, window_page_size) = kv_page_sizes(model, tp.get())?;
@@ -135,7 +135,7 @@ impl<'a> MimoV2<'a> {
         let attention = |layer: u32| -> Result<AttentionBlock, BuildError> {
             let (shape, window, page_size): (&MimoV2AttnShape, u32, u32) = if model.is_swa(layer) { (&model.swa_attn, model.sliding_window_size, window_page_size) } else { (&model.global_attn, 0, global_page_size) };
             let heads = VarlenAttentionHeads {
-                query_heads: per_rank("query 头数", shape.num_attention_heads),
+                query_heads: per_rank("query heads", shape.num_attention_heads),
                 kv_heads: kv_heads_per_rank(shape, tp.get())?.into(),
                 head_dim: shape.head_dim.into(),
                 value_head_dim: shape.v_head_dim.into(),
@@ -421,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的语料"]
+    #[ignore = "needs profile.db, the Python perf_api and the corpus in the local HF cache"]
     fn mimo_v2_metrics_match_golden() {
         let mut golden = Golden::open("mimo_v2/mimo_v2_metrics");
         public(&PerfApiBridge::new().unwrap()).assert_same_metrics(&mut golden, &batches());
@@ -429,13 +429,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的语料"]
+    #[ignore = "needs profile.db, Python perf_api and the corpus in the local HF cache"]
     fn mimo_v2_missing_profile_rows() {
-        println!("公开部署缺行：{:?}", crate::unison::model::test_support::missing_profile_rows(|bridge| drop(public(bridge))));
+        println!("public deployment's missing rows: {:?}", crate::unison::model::test_support::missing_profile_rows(|bridge| drop(public(bridge))));
     }
 
     #[test]
-    #[ignore = "计时，用 --release"]
+    #[ignore = "timing; run with --release"]
     fn mimo_v2_eval_time() {
         public(&PerfApiBridge::new().unwrap()).print_eval_time(&[&batches()[0], &batches()[6]]);
     }

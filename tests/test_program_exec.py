@@ -120,7 +120,7 @@ def test_math_in_the_ir_names_the_real_kernel(document):
 
 def test_substitution_refuses_real_kernels_and_reports_unused_entries(document):
     program = ir.parse(document)
-    with pytest.raises(ir.ProgramError, match="已经是真实 kernel"):
+    with pytest.raises(ir.ProgramError, match="already the real kernel"):
         ir.substitute(program, {"linear": GATE["gate"]})
     table = {**GATE, "missing": GATE["gate"]}
     assert ir.unused_substitutions(ir.substitute(program, table), table) == ["missing"]
@@ -128,7 +128,7 @@ def test_substitution_refuses_real_kernels_and_reports_unused_entries(document):
 
 def test_validate_names_the_operand_whose_shape_disagrees(document):
     document["slots"][0]["launches"][0]["args"]["m"] = T + 1
-    with pytest.raises(ir.ProgramError, match=r"linear.*input（x）"):
+    with pytest.raises(ir.ProgramError, match=r"linear.*input \(x\)"):
         ir.validate(ir.parse(document))
 
 
@@ -136,14 +136,14 @@ def test_only_placeholders_may_launch_repeatedly(document):
     document["slots"][1]["repeat"] = 17
     ir.validate(ir.parse(document))
     document["slots"][0]["repeat"] = 2
-    with pytest.raises(ir.ProgramError, match="一次发射"):
+    with pytest.raises(ir.ProgramError, match="only one launch"):
         ir.validate(ir.parse(document))
 
 
 def test_reading_unwritten_storage_is_an_error(document):
     broken = copy.deepcopy(document)
     broken["calls"][1]["reads"][0]["tensor"] = 8
-    with pytest.raises(ir.ProgramError, match="还没写过"):
+    with pytest.raises(ir.ProgramError, match="not written yet"):
         ir.parse(broken)
 
 
@@ -171,7 +171,7 @@ def test_composite_segments_are_named_by_slot_kind(document):
 
 def test_async_streams_are_refused(document):
     document["calls"][1]["stream"] = "shared_experts"
-    with pytest.raises(ir.ProgramError, match="单 stream"):
+    with pytest.raises(ir.ProgramError, match="single stream"):
         ir.parse(document)
 
 
@@ -208,15 +208,15 @@ def _group(documents):
 def test_a_group_runs_the_same_collectives_on_every_rank(document):
     documents = _all_reduce_ranks(document)
     _group(documents)
-    with pytest.raises(ir.ProgramError, match="rank 应依次是"):
+    with pytest.raises(ir.ProgramError, match="ranks must be"):
         _group(documents[::-1])
     documents[1]["slots"][3]["launches"][0]["args"]["fabric"] = "nvlink_c2c"
-    with pytest.raises(ir.ProgramError, match="通信参数不同"):
+    with pytest.raises(ir.ProgramError, match="communication args"):
         _group(documents)
 
 
 def test_group_size_must_match_the_collectives(document):
-    with pytest.raises(ir.ProgramError, match="通信组有 4 个 rank，程序有 2 个"):
+    with pytest.raises(ir.ProgramError, match="group has 4 ranks, there are 2 programs"):
         _group(_all_reduce_ranks(document, num_gpus=4))
 
 

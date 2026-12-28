@@ -155,7 +155,7 @@ impl Glm52DataParallel {
         if !self.shards_indexer || !layer.attention.computes_index() {
             return;
         }
-        let selected: Vec<SelectedTokens> = selected.iter().map(|rank| rank.expect("这一层刚算过")).collect();
+        let selected: Vec<SelectedTokens> = selected.iter().map(|rank| rank.expect("this layer just computed it")).collect();
         let exchange = |name: &str, rows: RowCountSource, payload: Vec<Tensor>| {
             let shape = vec![Extent::BatchRows(rows), Extent::Fixed(Dim::lit(INDEXER_SHARD_ROW_VALUES))];
             let shards: Vec<Tensor> = payload.into_iter().map(|value| op::approximate_view(&format!("{name}_payload"), value, shape.clone(), DType::Bf16,
@@ -163,7 +163,7 @@ impl Glm52DataParallel {
             op::row_all_gather(name, &shards, RowsPerRank::RankBatches(rows), RowCountSource::GatheredTokens, &self.group);
         };
         dsl::when(&BatchPredicate::flag(INDEXER_SHARDED), || {
-            exchange("indexer.shard_query_all_gather", SHARD_QUERY_ROWS, selected.iter().map(|rank| rank.indexer_query.expect("这一层刚算过")).collect());
+            exchange("indexer.shard_query_all_gather", SHARD_QUERY_ROWS, selected.iter().map(|rank| rank.indexer_query.expect("this layer just computed it")).collect());
             exchange("indexer.shard_candidate_exchange", SHARD_CANDIDATE_ROWS, selected.iter().map(|rank| rank.indices).collect());
         });
     }
@@ -313,13 +313,13 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DpAtt
 fn check_parallel(model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DpAttnParallel) -> Result<(), String> {
     let sizes = &parallel.cudagraph_capture_sizes;
     if !matches!(parallel.ep_size, 2 | 4 | 8) || parallel.nvl_num_gpu != parallel.ep_size {
-        return Err(format!("ep_size {} 应为 2、4 或 8，且整组在一个 NVLink 节点里（{} 个 GPU）", parallel.ep_size, parallel.nvl_num_gpu));
+        return Err(format!("ep_size {} must be 2, 4 or 8, with the whole group in one NVLink node ({} GPUs)", parallel.ep_size, parallel.nvl_num_gpu));
     }
     if parallel.max_model_len == 0 || parallel.max_model_len > model.max_context.get() {
-        return Err(format!("max_model_len {} 超出 checkpoint 的范围", parallel.max_model_len));
+        return Err(format!("max_model_len {} is outside the checkpoint's range", parallel.max_model_len));
     }
     if sizes.first() == Some(&0) || sizes.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err(format!("CUDA graph 捕获尺寸 {sizes:?} 应为正数、升序、无重复"));
+        return Err(format!("CUDA graph capture sizes {sizes:?} must be positive, ascending and unique"));
     }
     Ok(())
 }
@@ -360,7 +360,7 @@ pub struct UnisonGlm52DpModel {
 impl UnisonGlm52DpModel {
     fn normalize(&self, input: &UnifiedArchInput) -> Result<DpBatch, String> {
         let batch = normalize_input(input, self.parallel.ep_size, self.draft_tokens + 1, self.parallel.max_model_len, &self.parallel.cudagraph_capture_sizes)?;
-        if batch.gathered_tokens == 0 { Err("一次迭代至少一个 token".to_string()) } else { Ok(batch) }
+        if batch.gathered_tokens == 0 { Err("an iteration needs at least one token".to_string()) } else { Ok(batch) }
     }
 
     /// Each rank's batch. Padding, dummy tokens and shards come from the deployment rules.
@@ -393,7 +393,7 @@ impl UnisonGlm52DpModel {
 
     fn speculative_batch(&self, input: &SpeculativeArchInput) -> IterationBatch {
         SpeculativeUnifiedModel::check_input(self, input).unwrap_or_else(|reason| panic!("{}: {reason}", self.name));
-        let rank_batches = self.rank_batches(&verify_batch(input)).expect("check_input 查过");
+        let rank_batches = self.rank_batches(&verify_batch(input)).expect("check_input has checked it");
         self.iteration_batch(rank_batches.into_iter().zip(&input.groups).map(|(rank_batch, group)| draft_batches(rank_batch, group, self.draft_tokens)).collect())
     }
 }
@@ -432,12 +432,12 @@ impl IterwiseUnifiedModel for UnisonGlm52DpModel {
 impl SpeculativeUnifiedModel for UnisonGlm52DpModel {
     fn check_input(&self, input: &SpeculativeArchInput) -> Result<(), String> {
         if input.draft_tokens != self.draft_tokens {
-            return Err(format!("draft_tokens {} 和部署的 {} 不同", input.draft_tokens, self.draft_tokens));
+            return Err(format!("draft_tokens {} differs from the deployment's {}", input.draft_tokens, self.draft_tokens));
         }
         let width = self.draft_tokens + 1;
         let bad = |decode: &&crate::contract::SpeculativeDecodeInput| decode.query_len != width || decode.kv_len < width || !(1..=width).contains(&decode.committed_rows);
         if let Some(decode) = input.groups.iter().flat_map(|group| &group.decode_requests).find(bad) {
-            return Err(format!("verify 请求 {decode:?} 应为 {width} 行、上下文不短于它、提交 1..={width} 行"));
+            return Err(format!("verify request {decode:?} must have {width} rows, a context at least that long, and commit 1..={width} rows"));
         }
         self.normalize(&verify_batch(input)).map(drop)
     }

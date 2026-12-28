@@ -51,7 +51,7 @@ pub(super) struct Llama3Dense {
 
 impl Llama3Dense {
     pub(super) fn new(model: &ModelCfg, attention_tp: &Dim, ffn_tp: &Dim) -> Self {
-        assert!(ffn_tp.get() % attention_tp.get() == 0, "FFN 的 tp {ffn_tp} 应是 attention 的 tp {attention_tp} 的整数倍");
+        assert!(ffn_tp.get() % attention_tp.get() == 0, "FFN tp {ffn_tp} should be a multiple of attention tp {attention_tp}");
         let group = |tp: &Dim| CommunicationGroup { rank_count: tp.get(), fabric: TENSOR_PARALLEL_FABRIC };
         let shape = GqaShape {
             hidden: model.hidden.clone(),
@@ -175,7 +175,7 @@ mod tests {
         let bridge = PerfApiBridge::structure_only();
         let model = build_tp(2, &bridge);
         let description = model.forward.tree().describe();
-        assert!(description.contains("32"), "层应该折叠成 Scale{{32}}：\n{description}");
+        assert!(description.contains("32"), "the layers should fold into Scale{{32}}:\n{description}");
     }
 
     fn group(prefill_chunk_pairs: Vec<(u32, u32)>, decode_kv_lens: Vec<u32>) -> UnifiedArchInput {
@@ -206,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
+    #[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
     fn metrics_match_golden() {
         let mut golden = Golden::open("llama3_dense_tp/metrics");
         let bridge = PerfApiBridge::new().unwrap();
@@ -238,7 +238,7 @@ mod tests {
     /// Predicate false: every slot is there with zero metrics (also when Inputs are not recorded), and one Input per slot is recorded,
     /// equal to the one recorded when it runs. Predicate true: every slot equals the program without `when`.
     #[test]
-    #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
+    #[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
     fn compound_attention_under_when() {
         let bridge = PerfApiBridge::new().unwrap();
         let tp_size = 2;
@@ -246,9 +246,9 @@ mod tests {
         let never = BatchPredicate::row_count_at_most(RowCountSource::Tokens, 0);
         let plain = build_tp(tp_size, &bridge);
         let (skipped, taken) = (build_under(&never, tp_size, &bridge), build_under(&never.negated(), tp_size, &bridge));
-        assert_eq!(skipped.manifest().slots, plain.forward.manifest().slots, "包进 when 不改变 slot");
+        assert_eq!(skipped.manifest().slots, plain.forward.manifest().slots, "wrapping in `when` must not change the slots");
         let manifest = plain.forward.manifest();
-        assert!(manifest.slots.iter().any(|slot| slot.kind == "flashinfer_attn_prefill"), "程序里应有 FlashInfer attention");
+        assert!(manifest.slots.iter().any(|slot| slot.kind == "flashinfer_attn_prefill"), "the program should contain FlashInfer attention");
         for (batch_name, batch) in batches() {
             let batch = IterationBatch::from_group(&batch.groups[0]);
             let (mut plain_slots, mut plain_inputs, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
@@ -256,15 +256,15 @@ mod tests {
 
             let (mut skipped_slots, mut skipped_inputs) = (Vec::new(), Vec::new());
             let skipped_total = skipped.eval_with_inputs(&batch, &mut skipped_slots, &mut scratch, &mut skipped_inputs);
-            assert_eq!(skipped_inputs.len(), skipped.n_slots(), "{batch_name}: 记录模式下每个 slot 一个 Input");
+            assert_eq!(skipped_inputs.len(), skipped.n_slots(), "{batch_name}: recording gives one Input per slot");
             for (index, metrics) in skipped_slots.iter().enumerate() {
-                assert!(metrics.m.time_ms == 0.0 && metrics.m.flops == 0.0 && metrics.m.bytes == 0.0, "{batch_name} slot {index} {} 应为零", manifest.slots[index].name);
+                assert!(metrics.m.time_ms == 0.0 && metrics.m.flops == 0.0 && metrics.m.bytes == 0.0, "{batch_name} slot {index} {} should be zero", manifest.slots[index].name);
             }
-            assert_eq!(skipped_total.m.time_ms, 0.0, "{batch_name} 总时间");
-            assert_eq!(serde_json::to_string(&skipped_inputs).unwrap(), serde_json::to_string(&plain_inputs).unwrap(), "{batch_name}: 不成立时记录的 Input 应与执行时相同");
+            assert_eq!(skipped_total.m.time_ms, 0.0, "{batch_name} total time");
+            assert_eq!(serde_json::to_string(&skipped_inputs).unwrap(), serde_json::to_string(&plain_inputs).unwrap(), "{batch_name}: a skipped call should record the same Input as when it runs");
             let mut unrecorded_slots = Vec::new();
             skipped.eval(&batch, &mut unrecorded_slots, &mut scratch);
-            assert!(unrecorded_slots.iter().all(|metrics| metrics.m.time_ms == 0.0 && metrics.m.flops == 0.0 && metrics.m.bytes == 0.0), "{batch_name}: 不记录 Input 时也写零");
+            assert!(unrecorded_slots.iter().all(|metrics| metrics.m.time_ms == 0.0 && metrics.m.flops == 0.0 && metrics.m.bytes == 0.0), "{batch_name}: zeros are written without recording Inputs too");
 
             let (mut taken_slots, mut taken_inputs) = (Vec::new(), Vec::new());
             let taken_total = taken.eval_with_inputs(&batch, &mut taken_slots, &mut scratch, &mut taken_inputs);
@@ -273,9 +273,9 @@ mod tests {
                 assert_eq!((expected.m.time_ms, expected.m.flops, expected.m.bytes, expected.backend_index),
                     (actual.m.time_ms, actual.m.flops, actual.m.bytes, actual.backend_index), "{context}");
             }
-            assert_eq!(serde_json::to_string(&taken_inputs).unwrap(), serde_json::to_string(&plain_inputs).unwrap(), "{batch_name}: 成立时 Input 与不包 when 相同");
-            assert_eq!(plain_total.m.time_ms, taken_total.m.time_ms, "{batch_name} 总时间");
-            println!("{batch_name:8} {} slots  when 成立 {:.4} ms  不成立 {:.4} ms", skipped.n_slots(), taken_total.m.time_ms, skipped_total.m.time_ms);
+            assert_eq!(serde_json::to_string(&taken_inputs).unwrap(), serde_json::to_string(&plain_inputs).unwrap(), "{batch_name}: a taken `when` records the same Inputs as no `when`");
+            assert_eq!(plain_total.m.time_ms, taken_total.m.time_ms, "{batch_name} total time");
+            println!("{batch_name:8} {} slots  when taken {:.4} ms  skipped {:.4} ms", skipped.n_slots(), taken_total.m.time_ms, skipped_total.m.time_ms);
         }
     }
 }

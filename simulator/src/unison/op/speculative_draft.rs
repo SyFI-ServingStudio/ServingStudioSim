@@ -33,7 +33,7 @@ pub fn sliding_window_block_attention(name: &str, reads: &[Tensor], heads: &Atte
     sliding_window: u32, kv: BlockQueryKv) -> Tensor {
     let query_info = dsl::tensor_info(reads[0]);
     let output_width = heads.query_heads.clone() * heads.head_dim.clone();
-    assert!(query_info.last_fixed_dimension().get() >= output_width.get(), "{name}: {} 的宽度不够 query_heads·head_dim", query_info.name);
+    assert!(query_info.last_fixed_dimension().get() >= output_width.get(), "{name}: {} is narrower than query_heads·head_dim", query_info.name);
     let op_description = SlidingWindowBlockAttentionOpDescription {
         config: FlashinferAttnRectKernelConfig {
             backends: Vec::new(),

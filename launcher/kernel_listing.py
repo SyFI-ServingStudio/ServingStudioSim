@@ -121,7 +121,7 @@ def _read_text(tensor: Mapping[str, Any], calls: Sequence[Mapping[str, Any]] | N
     source = tensor["from_rank"]
     if calls is not None:
         if tensor["recorded_as"]:
-            text += f" (本 rank 自己的，录制里写的是 {tensor['recorded_as']})"
+            text += f" (this rank's own; the recording names {tensor['recorded_as']})"
         if tensor["written_by"] is not None:
             text += f" ← {_where(calls, tensor['written_by'])}"
         elif tensor["held_outside"]:
@@ -129,14 +129,14 @@ def _read_text(tensor: Mapping[str, Any], calls: Sequence[Mapping[str, Any]] | N
         elif source and source["stands_for"] == "named":
             text += f" ← rank {source['rank']}"
         elif not source:
-            text += " ← 缺口: 本批次没有调用写它"
+            text += " ← gap: no call writes it in this batch"
     if source and source["stands_for"] != "named":
         meaning = {
-            "own": "每个 rank 读自己的",
-            "representative": f"一个 rank 代表全部: {source['reason']}",
-            "undeclared": "含义未声明",
+            "own": "each rank reads its own",
+            "representative": f"one rank stands for all: {source['reason']}",
+            "undeclared": "meaning not declared",
         }[source["stands_for"]]
-        text += f" (录的是 rank {source['rank']} 的输出；{meaning})"
+        text += f" (recorded: the output of rank {source['rank']}; {meaning})"
     return text
 
 
@@ -152,20 +152,22 @@ def call_lines(entry: dict, calls: Sequence[Mapping[str, Any]] | None = None) ->
     lines = [f"  {'+' if entry['launched'] else '-'} {head}" + (f" — {why}" if why else "")]
     if entry["internals_unknown"]:
         lines.append(
-            "      内部未知: a composite op; it does not state which of these kernels launch"
+            "      internals unknown: "
+            "a composite op; it does not state which of these kernels launch"
         )
     for mark in entry["approximations"]:
-        what = {"price_only": "近似，只借用计价", "undefined": "未定义，不能照着写引擎"}[
-            mark["kind"]
-        ]
+        what = {
+            "price_only": "approximation, only the price is borrowed",
+            "undefined": "undefined, do not write an engine from it",
+        }[mark["kind"]]
         name = "" if mark["call"] == entry["name"] else f"{mark['call']}: "
         lines.append(f"      {what}: {name}{mark['reason']}")
     if entry["note"]:
-        lines.append(f"      注意: {entry['note']}")
+        lines.append(f"      note: {entry['note']}")
     for condition in entry["conditions"]:
         lines.append(f"      when {condition['when']}: {'yes' if condition['met'] else 'NO'}")
     mismatches = [
-        f"      行数不一致: {mismatch['tensor']} has {mismatch['tensor_rows']} rows, "
+        f"      row counts differ: {mismatch['tensor']} has {mismatch['tensor_rows']} rows, "
         f"the op's batch {mismatch['op_batch_rows']}"
         for mismatch in entry["row_mismatches"]
     ]
@@ -209,7 +211,7 @@ def run_text(run: dict, calls: list[dict]) -> str:
         folded.setdefault(key, ([], lines))[0].append(place)
     lines = [f"== {run['model']} [{run['program']}]"]
     if run["variants"]:
-        lines.append("配置选择")
+        lines.append("configuration choices")
         lines += [
             f"   {variant['segment']} = {variant['chosen']}  ({' | '.join(variant['options'])})"
             for variant in run["variants"]
@@ -229,7 +231,7 @@ def run_text(run: dict, calls: list[dict]) -> str:
         lines.append(f"-- {title}" + (f" (×{len(places)})" if len(places) > 1 else ""))
         lines += block
     if run["rank"] is not None:
-        lines.append(f"-- 缺口: {len(run['gaps'])}")
+        lines.append(f"-- gaps: {len(run['gaps'])}")
         lines += [f"   {line}" for line in gap_lines(run)]
     return "\n".join(lines)
 
@@ -270,25 +272,29 @@ def workspace_lines(run: dict) -> tuple[list[str], int]:
             if own:
                 names = ", ".join(
                     f"{w['name']} {w['bytes']}"
-                    + (f"（{memory_layout.ZERO_ON_ENTRY}）" if w["zero_on_entry"] else "")
+                    + (f" ({memory_layout.ZERO_ON_ENTRY})" if w["zero_on_entry"] else "")
                     for w in own
                 )
                 size = sum(w["bytes"] for w in own)
                 per_launch.append((size, f"{_where(calls, position)} {kernel['kind']}: {names}"))
-    kinds = {"fixed_address": "② 固定地址，内容可丢", "persistent": "③ 内容要保留"}
-    lines = [f"{size} B  {text}  ① 只在发射期间" for size, text in per_launch]
+    kinds = {
+        "fixed_address": "(2) fixed address, contents may be lost",
+        "persistent": "(3) contents must be kept",
+    }
+    lines = [f"{size} B  {text}  (1) only during the launch" for size, text in per_launch]
     lines += [
-        f"{size} B  {key}  {kinds[kind]}，共用一份"
-        + (f"，{memory_layout.ZERO_ON_ENTRY}" if key in zeroed else "")
+        f"{size} B  {key}  {kinds[kind]}, shared"
+        + (f", {memory_layout.ZERO_ON_ENTRY}" if key in zeroed else "")
         for (kind, key), size in shared.items()
     ]
-    lines += [f"未知 B  {name} ×{count}" for name, count in sorted(unknown.items())]
+    lines += [f"unknown B  {name} ×{count}" for name, count in sorted(unknown.items())]
     totals = {kind: sum(size for (k, _), size in shared.items() if k == kind) for kind in kinds}
     missing = sum(unknown.values())
     lines.append(
-        f"workspace 合计: ① 最大一次 {max((size for size, _ in per_launch), default=0)} B, "
-        f"② {totals['fixed_address']} B, ③ {totals['persistent']} B"
-        + (f"；还有 {missing} 个未知" if missing else "")
+        "workspace total: "
+        f"(1) largest launch {max((size for size, _ in per_launch), default=0)} B, "
+        f"(2) {totals['fixed_address']} B, (3) {totals['persistent']} B"
+        + (f"; {missing} more unknown" if missing else "")
     )
     return lines, missing
 
@@ -306,7 +312,7 @@ def memory_text(run: dict) -> str:
         "   #n: the call's place in recorded order. A use on a stream ends at the wait for it.",
     ]
     for storage in run["storages"]:
-        size = "未知" if storage["bytes"] is None else str(storage["bytes"])
+        size = "unknown" if storage["bytes"] is None else str(storage["bytes"])
         uses = ", ".join(
             where(use["call"]) + (f" (stream {use['stream']})" if use["stream"] else "")
             for use in storage["last_use"]
@@ -320,15 +326,15 @@ def memory_text(run: dict) -> str:
         if storage["aliases"]:
             line += f"  also named {', '.join(storage['aliases'])}"
         if not memory_layout.touching_calls(run, storage):
-            line += "  这一批没有 kernel 碰它，不计入合计"
+            line += "  no kernel touches it in this batch; not in the total"
         lines.append(line)
     # Where only calls without a kernel in this batch touch it, it needs no memory.
     sizes = [s["bytes"] for s in run["storages"] if memory_layout.touching_calls(run, s)]
     lines.append(
-        f"storage 合计: {sum(size or 0 for size in sizes)} B"
-        + (f"；还有 {sizes.count(None)} 个未知" if None in sizes else "")
+        f"storage total: {sum(size or 0 for size in sizes)} B"
+        + (f"; {sizes.count(None)} more unknown" if None in sizes else "")
     )
-    lines.append("-- kernel 内部的 workspace")
+    lines.append("-- workspaces inside the kernels")
     lines += workspace_lines(run)[0]
     return "\n".join(lines)
 

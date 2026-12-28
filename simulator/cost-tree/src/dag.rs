@@ -67,10 +67,10 @@ impl BlockDag {
     pub fn add_block(&mut self, tree: usize, mut after: Vec<usize>) -> usize {
         after.sort_unstable();
         after.dedup();
-        assert!(tree < self.roots.len(), "没有第 {tree} 棵树");
+        assert!(tree < self.roots.len(), "no tree {tree}");
         assert!(
             after.last().is_none_or(|last| *last < self.blocks.len()),
-            "块只能等已经放进来的块"
+            "a block can only wait for blocks already added"
         );
         self.blocks.push(Block { tree, after });
         self.blocks.len() - 1

@@ -118,7 +118,7 @@ impl QueryShardRule {
     pub fn attach_share_and_rows(&self, batch: IterationBatch) -> IterationBatch {
         let decode_rows = batch.decode_row_count();
         let batch = self.attach_share(batch);
-        let shared_rows = batch.named_batches.iter().find(|(name, _)| *name == PREFILL_SHARE).expect("刚加的").1.token_count;
+        let shared_rows = batch.named_batches.iter().find(|(name, _)| *name == PREFILL_SHARE).expect("just added").1.token_count;
         batch.with_row_count("shared_prefill_rows", shared_rows).with_row_count("decode_and_shared_rows", decode_rows + shared_rows)
     }
 }
@@ -181,11 +181,11 @@ mod tests {
     fn applies_only_to_large_prefills_past_the_top_k() {
         assert!(RULE.applies(&[(2048, 2048)]));
         assert!(RULE.applies(&[(2048, 1024)]));
-        assert!(!RULE.applies(&[(2048, 1023)]), "少于 1024 行");
-        assert!(!RULE.applies(&[(0, 2048)]), "上下文不超过 top-k");
-        assert!(!RULE.applies(&[]), "没有 prefill");
+        assert!(!RULE.applies(&[(2048, 1023)]), "fewer than 1024 rows");
+        assert!(!RULE.applies(&[(0, 2048)]), "context within top-k");
+        assert!(!RULE.applies(&[]), "no prefill");
         assert!(!QueryShardRule { tp_size: 1, ..RULE }.applies(&[(2048, 2048)]), "TP1");
-        assert!(!shard_q().is_met(&RULE.attach_share_and_rows(batch(vec![(2048, 1023)], 64))), "decode 行不算");
+        assert!(!shard_q().is_met(&RULE.attach_share_and_rows(batch(vec![(2048, 1023)], 64))), "decode rows do not count");
         assert!(QueryShardRule { min_prefill_tokens: 512, ..RULE }.applies(&[(2048, 512)]));
         assert!(!QueryShardRule { min_prefill_tokens: 2049, ..RULE }.applies(&[(2048, 2048)]));
     }
@@ -196,7 +196,7 @@ mod tests {
     fn short_chunks_apply_when_every_rank_owns_a_row() {
         let chunks = |rows: u32| vec![(3000, rows); 1024_u32.div_ceil(rows) as usize];
         for (rows, expected) in [(2, false), (3, false), (4, true), (5, false), (6, true), (7, true), (8, true)] {
-            assert_eq!(RULE.applies(&chunks(rows)), expected, "{rows} 行");
+            assert_eq!(RULE.applies(&chunks(rows)), expected, "{rows} rows");
         }
         // Exactly 1024 rows in total, and one chunk less.
         assert!(RULE.applies(&vec![(3000, 4); 256]) && !RULE.applies(&vec![(3000, 4); 255]));
@@ -212,7 +212,7 @@ mod tests {
             let pairs: Vec<(u32, u32)> = chunk_rows.iter().map(|&rows| (0, rows)).collect();
             let mut owners = vec![u32::MAX; chunk_rows.iter().sum::<u32>() as usize];
             for (rank, segments) in rule.rows_by_rank(&pairs).iter().enumerate() {
-                assert!(segments.windows(2).all(|pair| pair[0].first_row + pair[0].rows <= pair[1].first_row), "行号升序");
+                assert!(segments.windows(2).all(|pair| pair[0].first_row + pair[0].rows <= pair[1].first_row), "rows in ascending order");
                 for segment in segments {
                     owners[segment.first_row as usize..(segment.first_row + segment.rows) as usize].fill(rank as u32);
                 }
@@ -224,9 +224,9 @@ mod tests {
     /// Requests with at most max_decode_rows rows are decodes in the engine: neither their rows nor their long contexts count.
     #[test]
     fn requests_short_enough_to_decode_do_not_count() {
-        assert!(!RULE.applies(&[(5000, 1), (2048, 1023)]), "1023 + 1 行的续接");
-        assert!(!RULE.applies(&[(2048, 1023), (0, 1)]), "1 个 token 的新请求也一样");
-        assert!(!RULE.applies(&[(5000, 1), (0, 2048)]), "只有那个续接的上下文超过 top-k");
+        assert!(!RULE.applies(&[(5000, 1), (2048, 1023)]), "1023 rows + a 1-row continuation");
+        assert!(!RULE.applies(&[(2048, 1023), (0, 1)]), "the same for a new one-token request");
+        assert!(!RULE.applies(&[(5000, 1), (0, 2048)]), "only the continued request's context exceeds top-k");
         assert!(RULE.applies(&[(5000, 1), (2048, 1024)]));
         // 7 draft tokens: up to 8 rows is a decode.
         let speculative = QueryShardRule { max_decode_rows: 8, ..RULE };

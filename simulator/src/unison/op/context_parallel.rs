@@ -49,7 +49,7 @@ pub fn gather_rows(name: &str, rank_rows: &[Tensor], output_rows: RowCountSource
 }
 
 fn record_scatter_gather(name: &str, rank_rows: &[Tensor], output_rows: RowCountSource, group: &ExpertParallelGroup, direction: RowScatterGatherDirection) -> Vec<Tensor> {
-    assert_eq!(rank_rows.len(), group.rank_count as usize, "{name}: 每个 rank 一个张量");
+    assert_eq!(rank_rows.len(), group.rank_count as usize, "{name}: needs one tensor per rank");
     let info = dsl::tensor_info(rank_rows[0]);
     let config = RowScatterGatherKernelConfig {
         backends: Vec::new(),

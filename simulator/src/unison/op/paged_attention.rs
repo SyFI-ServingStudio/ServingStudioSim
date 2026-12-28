@@ -42,7 +42,7 @@ pub fn paged_batch_decode(name: &str, query: Tensor, kv_dtype: DType, output: Te
 
 fn check_query(name: &str, query: Tensor, output: Tensor, heads: &AttentionHeads) -> (DType, DType) {
     let query_info = dsl::tensor_info(query);
-    assert_eq!(query_info.last_fixed_dimension().get(), heads.query_heads.get() * heads.head_dim.get(), "{name}: {} 的宽度应为 query_heads·head_dim", query_info.name);
+    assert_eq!(query_info.last_fixed_dimension().get(), heads.query_heads.get() * heads.head_dim.get(), "{name}: {} must be query_heads·head_dim wide", query_info.name);
     dsl::expect_shape(name, output, &query_info.shape);
     (query_info.dtype, output.dtype())
 }
@@ -149,7 +149,7 @@ impl BuiltOp for BuiltPagedBatchPrefillOp {
 pub fn qk_rms_norm_rope_gate(name: &str, packed: Tensor, heads: &AttentionHeads, rotary_dim: Dim, mrope: bool) -> Tensor {
     let info = dsl::tensor_info(packed);
     let width = 2 * (heads.query_heads.get() + heads.kv_heads.get()) * heads.head_dim.get();
-    assert_eq!(info.last_fixed_dimension().get(), width, "{name}: 输入宽度应为 2·query + 2·kv");
+    assert_eq!(info.last_fixed_dimension().get(), width, "{name}: the input must be 2·query + 2·kv wide");
     let op_description = QkRmsNormRopeGateOpDescription {
         config: QkRmsNormRopeGateKernelConfig {
             backends: Vec::new(),

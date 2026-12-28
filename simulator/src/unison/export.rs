@@ -53,7 +53,7 @@ pub const IR_VERSION: u32 = 4;
 pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, batch: &IterationBatch, predict: impl Fn(&IterationBatch) -> MixedDurations, rank: u32)
     -> Result<Value, String> {
     if !batch.rank_batches.is_empty() {
-        return Err("执行 IR 只支持各 rank 批次相同的程序".to_string());
+        return Err("the execution IR only supports programs with the same batch on every rank".to_string());
     }
     // Shapes, launches and backends are this rank's own; the time is the priced one, which gives every rank the same rows.
     let priced_inputs = compiled.slot_inputs(batch).0;
@@ -154,8 +154,8 @@ pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, 
 /// A slot that runs: backend and arguments of each launch, and the prediction. `backend` is the one all launches share, or null. The time
 /// comes from `priced`.
 fn launches_of(index: usize, kind: &str, config: &Value, launches: &SlotLaunches, durations: &MixedDurations, priced: &MixedDurations) -> Result<Value, String> {
-    let entry = inventory::iter::<KernelQueryEntry>.into_iter().find(|entry| entry.kind == kind).ok_or_else(|| format!("kernel 注册表里没有 kind {kind}"))?;
-    let first_candidate = config["backends"][0].as_str().ok_or("config 没有候选 backend")?;
+    let entry = inventory::iter::<KernelQueryEntry>.into_iter().find(|entry| entry.kind == kind).ok_or_else(|| format!("the kernel registry has no kind {kind}"))?;
+    let first_candidate = config["backends"][0].as_str().ok_or("the config has no candidate backend")?;
     let backends: Vec<&str> = match durations.measured_backends[index].as_slice() {
         [] => (0..launches.inputs.len()).map(|launch| launches.restricted_to(launch).map_or(first_candidate, |backends| backends[0])).collect(),
         measured => measured.iter().map(String::as_str).collect(),
@@ -189,7 +189,7 @@ fn launch_of(entry: &KernelQueryEntry, config: &Value, backend: &str, input: &Va
     let extrapolated = read["extrapolated"].as_bool().unwrap();
     let exact_row = !extrapolated && row_indices.len() == 1;
     if exact_row && rows["rows"][row_indices[0]]["args"] != args {
-        return Err("网格点上的参数和预测读的那一行不同".to_string());
+        return Err("the arguments on a grid point differ from the row the prediction read".to_string());
     }
     Ok(json!({
         "backend": backend, "args": args, "exact_row": exact_row, "extrapolated": extrapolated,
@@ -201,7 +201,7 @@ fn export_call(index: usize, call: &RecordedCall, rank_view: &RankView, executed
     let names = call.op_description.as_ref().map(|description| description.operand_names()).unwrap_or_default();
     let bind = |tensors: &[Tensor], names: &[&str], fallback: &str| -> Result<Vec<Value>, String> {
         if !names.is_empty() && names.len() != tensors.len() {
-            return Err(format!("{}：{} 个操作数，形参名却有 {} 个（{names:?}）", call.name, tensors.len(), names.len()));
+            return Err(format!("{}: {} operands but {} parameter names ({names:?})", call.name, tensors.len(), names.len()));
         }
         Ok(tensors.iter().enumerate()
             .map(|(position, &tensor)| json!({ "name": names.get(position).map_or_else(|| format!("{fallback}_{position}"), |name| name.to_string()), "tensor": rank_view.on_this_rank(tensor).0 }))
@@ -283,18 +283,18 @@ impl RankView {
             });
             if let Some((region, rank_index)) = ranks.next() {
                 if ranks.next().is_some() {
-                    return Err(format!("{}：执行 IR 不支持嵌套的 per_rank", call.name));
+                    return Err(format!("{}: the execution IR does not support nested per_rank", call.name));
                 }
                 regions.entry(region).or_default().entry(rank_index).or_default().push(call);
             }
         }
         let mut counterparts = BTreeMap::new();
         for ranks in regions.values() {
-            let own = ranks.get(&rank).ok_or_else(|| format!("per_rank 区域有 {} 个 rank，没有第 {rank} 个", ranks.len()))?;
+            let own = ranks.get(&rank).ok_or_else(|| format!("the per_rank region has {} ranks, no rank {rank}", ranks.len()))?;
             for other in ranks.values() {
                 let same_shape = own.len() == other.len() && own.iter().zip(other).all(|(own, other)| own.writes.len() == other.writes.len());
                 if !same_shape {
-                    return Err(format!("{}：per_rank 的各 rank 录的调用不同，对应不起来", own[0].name));
+                    return Err(format!("{}: the ranks of per_rank recorded different calls and cannot be matched", own[0].name));
                 }
                 for (own, other) in own.iter().zip(other) {
                     counterparts.extend(other.writes.iter().copied().zip(own.writes.iter().copied()));
@@ -345,10 +345,10 @@ impl ViewResolver<'_> {
     fn selected(&self, select: Tensor) -> Result<Tensor, String> {
         let info = self.recording.tensor_info(select);
         let Some(View::Select { predicate, batch_path, when_true, when_false }) = &info.view else { unreachable!("{} is not a select", info.name) };
-        let batch = self.batch.find_at_path(batch_path).ok_or_else(|| format!("{}：批次里没有 {batch_path:?}", info.name))?;
+        let batch = self.batch.find_at_path(batch_path).ok_or_else(|| format!("{}: the batch has no {batch_path:?}", info.name))?;
         let chosen = if predicate.is_met(batch) { *when_true } else { *when_false };
         if !self.is_produced(chosen)? {
-            return Err(format!("{}：条件汇合取 {}，但这一迭代没有调用写它（{predicate:?}）", info.name, self.recording.tensor_info(chosen).name));
+            return Err(format!("{}: the select takes {}, but no call writes it in this iteration ({predicate:?})", info.name, self.recording.tensor_info(chosen).name));
         }
         Ok(chosen)
     }
@@ -405,8 +405,8 @@ fn export_tensor(recording: &Recording, tensor: Tensor, views: &ViewResolver) ->
         }
         Some(View::Part { base }) => {
             let base_info = recording.tensor_info(*base);
-            let part = info.name.strip_prefix(&format!("{}.", base_info.name)).ok_or_else(|| format!("{}：段名应以 {} 开头", info.name, base_info.name))?;
-            let position = base_info.parts.iter().position(|(name, _)| name == part).ok_or_else(|| format!("{} 没有名为 {part} 的段", base_info.name))?;
+            let part = info.name.strip_prefix(&format!("{}.", base_info.name)).ok_or_else(|| format!("{}: the part name must start with {}", info.name, base_info.name))?;
+            let position = base_info.parts.iter().position(|(name, _)| name == part).ok_or_else(|| format!("{} has no part named {part}", base_info.name))?;
             let offset: u32 = base_info.parts[..position].iter().map(|(_, width)| width.get()).sum();
             json!({ "kind": "part", "base": on_this_rank(*base), "part": part, "offset": offset })
         }
@@ -565,8 +565,8 @@ impl ExportCase {
             // Each step the engine builds metadata only from use_shardq of these two objects. A plugin that replaces the attention layer
             // must set both; missing one loses half the metadata.
             "engine_flags": [
-                { "object": "static_forward_context[<attention 层名>]", "attribute": "use_shardq", "builds": "latent cache 的 metadata.shardq：交换和稀疏 attention 用的行号、请求号" },
-                { "object": "static_forward_context[<indexer 的 k_cache 名>]", "attribute": "use_shardq", "builds": "池 cache 的 metadata：indexer 要算的行号、位置、重排后的 query 起止" },
+                { "object": "static_forward_context[<attention layer name>]", "attribute": "use_shardq", "builds": "metadata.shardq of the latent cache: the row and request ids for the exchange and sparse attention" },
+                { "object": "static_forward_context[<name of the indexer's k_cache>]", "attribute": "use_shardq", "builds": "metadata of the pool cache: the row ids and positions the indexer computes, and the query starts and ends after reordering" },
             ],
             // One per ubatch, shared by all layers; strings in the dimensions follow the engine's scheduler_config and parallel_config.
             "exchange_buffers": {
@@ -575,9 +575,9 @@ impl ExportCase {
                       "shape": ["max(num_ubatches, 1)", format!("ceil(max_num_batched_tokens / {tp_size}) + 2 * max_num_seqs"), heads, latent] },
                     { "name": "out", "written_by": "tokens_to_heads", "dtype": "bf16", "shape": ["max(num_ubatches, 1)", "max_num_batched_tokens", heads / tp_size, latent] },
                 ],
-                "allocate": "建 attention 层时调一次 allocate_shardq_buffers，在 KV cache 定大小之前；它是集体操作（对称内存），TP 组的各 rank 要一起调。已经分配过就直接返回",
-                "lifetime": "shard_q 和 unshard_out 返回缓冲的视图，下一次同方向的交换（通常是下一个 DSA 层）覆盖它",
-                "memory": "每个 rank 各占这么多，从能给 KV cache 的显存里出。引擎按启动前后的空闲显存定 KV 大小，已含这块；用 kv_cache_memory_bytes 直接指定时不含，要自己留。Sim 的 KV 容量取配置的 attn_gpu_memory_gb，不会自动减去它",
+                "allocate": "call allocate_shardq_buffers once when the attention layer is built, before the KV cache is sized. It is a collective operation (symmetric memory): all ranks of the TP group call it together. Returns at once if already allocated",
+                "lifetime": "shard_q and unshard_out return views of the buffers; the next exchange in the same direction (usually the next DSA layer) overwrites them",
+                "memory": "every rank holds this much, taken from the memory available to the KV cache. The engine sizes the KV cache from free memory before and after startup, which accounts for it; kv_cache_memory_bytes set directly does not, so leave room for it. The simulator's KV capacity is the configured attn_gpu_memory_gb and does not subtract it",
             },
         })
     }
@@ -588,39 +588,39 @@ impl ExportCase {
 pub fn generate(case: &ExportCase) -> Result<Value, String> {
     let sizes = capture_sizes();
     if case.prefill_query_sharding == PrefillQuerySharding::ByTokens && (case.tp_size == 1 || case.mla_layout_copies) {
-        return Err("--prefill-query-sharding by-tokens 要 --tp-size 大于 1 和 --mla-layout-copies false".to_string());
+        return Err("--prefill-query-sharding by-tokens needs --tp-size above 1 and --mla-layout-copies false".to_string());
     }
     let batch = iteration_batch(case, &sizes)?;
     let ExportModel::Glm53FlashTp = case.model;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/glm53_flash.json");
-    let model = Glm53FlashModelCfg::from_json(&path).map_err(|error| format!("读 {} 失败：{error:?}", path.display()))?;
+    let model = Glm53FlashModelCfg::from_json(&path).map_err(|error| format!("cannot read {}: {error:?}", path.display()))?;
     let batch = case.with_query_shard(batch, &model);
     let constants = ConfigConstants::from_json(&path).map_err(|error| format!("{error:#}"))?;
     let parallel = Glm53FlashVllmParallel {
         tp_size: case.tp_size, enable_expert_parallel: case.tp_size > 1, max_model_len: 65536, gpu_name: case.gpu_name.clone(),
         cudagraph_capture_sizes: sizes.clone(), kernel_path: case.kernel_path(),
     };
-    let demand = ExpertDemand::corpus(&case.token_corpus_file, 1, 0..model.num_moe_layers() as usize).map_err(|error| format!("读路由 corpus 失败：{error:#}"))?;
+    let demand = ExpertDemand::corpus(&case.token_corpus_file, 1, 0..model.num_moe_layers() as usize).map_err(|error| format!("cannot read the routing corpus: {error:#}"))?;
     let layers = case.layer..case.layer + case.layer_count;
     let call_backends = case.call_backends.iter().filter(|entry| !entry.is_empty())
-        .map(|entry| entry.split_once('=').map(|(call, backend)| (call, &*backend.to_string().leak())).ok_or_else(|| format!("--call-backends 要写成 调用名=backend，收到 {entry}")))
+        .map(|entry| entry.split_once('=').map(|(call, backend)| (call, &*backend.to_string().leak())).ok_or_else(|| format!("--call-backends takes call_name=backend, got {entry}")))
         .collect::<Result<Vec<(&str, &'static str)>, String>>()?;
     let build = || glm53_flash_tp::build_layer_range(&model, &parallel, &demand, &constants, case.kernel_paths(), layers.clone(), &call_backends, &PerfApiBridge::structure_only())
-        .map_err(|error| format!("建程序失败：{error}"));
+        .map_err(|error| format!("cannot build the program: {error}"));
     let (recording, compiled) = build()?;
-    let bridge = PerfApiBridge::new().map_err(|error| format!("Python perf_api bridge 起不来（检查 PYO3_PYTHON / LD_LIBRARY_PATH / PYTHONPATH）：{error}"))?;
+    let bridge = PerfApiBridge::new().map_err(|error| format!("the Python perf_api bridge does not start (check PYO3_PYTHON / LD_LIBRARY_PATH / PYTHONPATH): {error}"))?;
     let predict = |batch: &IterationBatch| trace::mixed_durations(&compiled, batch, &bridge, |_| 0.0);
     let mut ir = export(&recording, glm53_flash_tp::LAYER_RANGE_PROGRAM, &compiled, &batch, predict, case.rank)?;
     let durations = predict(&batch);
     ir["query_sharding"] = case.query_sharding(&batch, &model);
     ir["case"] = serde_json::to_value(case).map_err(|error| error.to_string())?;
-    std::fs::write(&case.output, serde_json::to_string_pretty(&ir).map_err(|error| error.to_string())?).map_err(|error| format!("写 {} 失败：{error}", case.output.display()))?;
+    std::fs::write(&case.output, serde_json::to_string_pretty(&ir).map_err(|error| error.to_string())?).map_err(|error| format!("cannot write {}: {error}", case.output.display()))?;
     if let Some(path) = &case.listing {
         let params = WorkspaceParams { moe_tile_tokens: case.moe_tile_tokens };
         let (evaluated, runs) = listing::collect(Some(vec![case.rank]), params, || build().map(|(_, compiled)| compiled.eval(&batch, &mut Vec::new(), &mut Vec::new())));
         evaluated?;
-        let [run] = &runs[..] else { return Err(format!("清单应当只有一个程序，得到 {}", runs.len())) };
-        std::fs::write(path, serde_json::to_string(run).map_err(|error| error.to_string())?).map_err(|error| format!("写 {} 失败：{error}", path.display()))?;
+        let [run] = &runs[..] else { return Err(format!("the listing should have exactly one program, got {}", runs.len())) };
+        std::fs::write(path, serde_json::to_string(run).map_err(|error| error.to_string())?).map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     }
     Ok(json!({
         "ir_path": case.output.display().to_string(),
@@ -641,10 +641,10 @@ fn iteration_batch(case: &ExportCase, capture_sizes: &[u32]) -> Result<Iteration
         replays_full_graph: case.prefill_tokens == 0, ..Default::default()
     }.with_graph_padding(capture_sizes);
     if batch.token_count == 0 || batch.prefill_chunk_pairs.iter().any(|&(_, tokens)| tokens == 1) {
-        return Err("批次为空，或 prefill chunk 只有 1 个 token（那按 decode 跑，用 requests）".to_string());
+        return Err("the batch is empty, or the prefill chunk has 1 token (that runs as a decode; use requests)".to_string());
     }
     if batch.padded_token_count != batch.token_count {
-        return Err(format!("{} 个 token 会被 CUDA graph 补齐到 {}；取捕获尺寸，或大于最大的捕获尺寸", batch.token_count, batch.padded_token_count));
+        return Err(format!("{} tokens would be padded to {} by the CUDA graph; use a capture size, or more than the largest one", batch.token_count, batch.padded_token_count));
     }
     Ok(batch)
 }
@@ -813,12 +813,12 @@ mod tests {
     }
 
     fn find(ir: &Value, name: &str) -> Value {
-        ir["calls"].as_array().unwrap().iter().find(|call| call["name"] == name && call["executed"] == true).unwrap_or_else(|| panic!("没有执行 {name}")).clone()
+        ir["calls"].as_array().unwrap().iter().find(|call| call["name"] == name && call["executed"] == true).unwrap_or_else(|| panic!("{name} did not run")).clone()
     }
 
     /// An operand's (kind, dtype, dtype in the checkpoint, shape).
     fn operand(ir: &Value, call: &Value, side: &str, name: &str) -> Value {
-        let operand = call[side].as_array().unwrap().iter().find(|operand| operand["name"] == name).unwrap_or_else(|| panic!("{} 没有操作数 {name}", call["name"]));
+        let operand = call[side].as_array().unwrap().iter().find(|operand| operand["name"] == name).unwrap_or_else(|| panic!("{} has no operand {name}", call["name"]));
         let info = tensor(ir, &operand["tensor"]);
         json!([info["kind"], info["dtype"], info["checkpoint_dtype"], info["shape"]])
     }
@@ -940,11 +940,11 @@ mod tests {
         let first_of = |layer: u64| calls.iter().find(|call| call["layer"] == layer && call["name"] == "attn_mhc_post_pre").unwrap();
         let last_output = |layer: u64| calls.iter().filter(|call| call["layer"] == layer && call["name"] == "moe.combine_glue" && call["executed"] == true).next_back().unwrap()["writes"][0]["tensor"].clone();
         for layer in 4..6 {
-            assert_eq!(first_of(layer)["reads"][0]["tensor"], last_output(layer - 1), "第 {layer} 层");
+            assert_eq!(first_of(layer)["reads"][0]["tensor"], last_output(layer - 1), "layer {layer}");
             let mix = |call: &Value, side: &str, name: &str| call[side].as_array().unwrap().iter().find(|operand| operand["name"] == name).unwrap()["tensor"].clone();
             let previous = calls.iter().find(|call| call["layer"] == layer - 1 && call["name"] == "ffn_mhc_post_pre").unwrap();
             for name in ["post_mix", "comb_mix"] {
-                assert_eq!(mix(first_of(layer), "reads", name), mix(previous, "writes", &format!("next_{name}")), "第 {layer} 层的 {name}");
+                assert_eq!(mix(first_of(layer), "reads", name), mix(previous, "writes", &format!("next_{name}")), "{name}, layer {layer}");
             }
         }
         let ports: Vec<&str> = ir["tensors"].as_array().unwrap().iter().filter(|tensor| tensor["kind"] == "input_port").map(|tensor| tensor["name"].as_str().unwrap()).collect();
@@ -1138,7 +1138,7 @@ mod tests {
         ] {
             assert_eq!(find(ir, name)["math"], expected, "{name}");
         }
-        // head_dim^-0.5 · n_head^-0.5 = 1/64。
+        // head_dim^-0.5 · n_head^-0.5 = 1/64.
         let weight_scale = find(&decode, "dsa.indexer.weight_scale")["math"].clone();
         assert_eq!(weight_scale["op"], "indexer_weight_scale");
         assert!((weight_scale["scale"].as_f64().unwrap() - 1.0 / 64.0).abs() < 1e-12);
@@ -1149,7 +1149,7 @@ mod tests {
     fn dsa_calls_follow_the_engine_order() {
         let mixed = range_ir(3, 1, 64, 4096);
         let calls = executed_calls(&mixed);
-        let position = |name: &str| calls.iter().position(|call| *call == name).unwrap_or_else(|| panic!("{name} 没有执行"));
+        let position = |name: &str| calls.iter().position(|call| *call == name).unwrap_or_else(|| panic!("{name} did not run"));
         let order = ["dsa.indexer.kpool_prefill_write", "dsa.glue.topk_buffer_fill", "dsa.indexer", "dsa.indexer.prefill_expand_pools", "dsa.prefill_glue.topk_buffer_copy",
             "dsa.indexer.kpool_decode_update", "dsa.indexer.topk_decode", "dsa.indexer.expand_pools", "dsa.glue.topk_buffer_copy",
             "dsa.sparse_mla.mla_cache_append", "dsa.q_absorb", "dsa.q_fp8_quant", "dsa.sparse_mla", "dsa.v_up", "dsa.o_proj"];
@@ -1177,14 +1177,14 @@ mod tests {
             "dsa.indexer.expand_pools", "dsa.glue.topk_buffer_copy", "dsa.sparse_mla.mla_cache_append", "dsa.q_absorb", "dsa.q_fp8_quant", "dsa.shard_q.shard_q",
             "dsa.shard_q.decode_sparse_mla", "dsa.shard_q.prefill_sparse_mla", "dsa.shard_q.unshard_out", "dsa.shard_q.decode_output_copy",
         ]);
-        let tensor = |name: &str| ir["tensors"].as_array().unwrap().iter().find(|tensor| tensor["name"].as_str().unwrap().ends_with(name)).unwrap_or_else(|| panic!("没有 {name}"));
+        let tensor = |name: &str| ir["tensors"].as_array().unwrap().iter().find(|tensor| tensor["name"].as_str().unwrap().ends_with(name)).unwrap_or_else(|| panic!("no {name}"));
         assert_eq!(tensor("dsa.shard_q.query_rows.output")["shape"], json!([64 + 496, 32 * 128]));
         assert_eq!(tensor("dsa.shard_q.shard_q.output")["shape"], json!([496, 64 * 512]));
         assert_eq!(tensor("dsa.shard_q.unshard_out.output")["shape"], json!([2048, 16 * 512]));
         let indices = tensor("dsa.shard_q.prefill_token_indices");
         assert_eq!((&indices["shape"], &indices["view"]["first_row"]), (&json!([496, 2176]), &json!(64)));
         let args = |slot: &str| ir["slots"].as_array().unwrap().iter().find(|entry| entry["name"].as_str().unwrap().ends_with(slot) && entry["executed"] == true)
-            .unwrap_or_else(|| panic!("没有 {slot}"))["launches"][0]["args"].clone();
+            .unwrap_or_else(|| panic!("no {slot}"))["launches"][0]["args"].clone();
         assert_eq!((args("shard_q.prefill_sparse_mla.prefill")["num_heads"].clone(), args("shard_q.prefill_sparse_mla.prefill")["num_queries"].clone()), (json!(64), json!(496)));
         assert_eq!((args("shard_q.decode_sparse_mla.decode")["num_heads"].clone(), args("shard_q.decode_sparse_mla.decode")["num_queries"].clone()), (json!(16), json!(64)));
         assert_eq!(args("dsa.indexer.topk_prefill")["num_queries"], 496);

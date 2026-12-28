@@ -3,10 +3,10 @@
     python -m profiling.program_exec.coverage [--json]
 
 An op is an ``OpDescription``; the L1 kernels its ``build`` constructs, directly or through a
-composite op of ``unison/op/compound``, are the kinds it may launch. It is executable when adapters cover all
-its kinds; an adapter for several kinds counts only when the op has all of them. Ops with only
-``elementwise`` are counted apart: they run a placeholder of the same byte size unless the case's
-substitution table names a real kernel.
+composite op of ``unison/op/compound``, are the kinds it may launch. It is executable when
+adapters cover all its kinds; an adapter for several kinds counts only when the op has all of
+them. Ops with only ``elementwise`` are counted apart: they run a placeholder of the same byte
+size unless the case's substitution table names a real kernel.
 
 This is an upper bound: an adapter for any backend covers a kind, and it can still reject a shape
 (such as multi-token decode). The executable backends of each kind are listed separately.
@@ -131,26 +131,26 @@ def main() -> None:
         print(json.dumps(result, ensure_ascii=False, indent=1))
         return
     covered, total = len(result["kinds_with_adapter"]), len(used)
-    print(f"kind：{covered} / {total}（{covered / total:.0%}）有适配器")
+    print(f"kinds: {covered} / {total} ({covered / total:.0%}) have an adapter")
     print(
-        f"op：{len(executable)} / {len(ops)}（{len(executable) / len(ops):.0%}）的 kind 全都有；"
-        f"另有 {len(placeholders)} 个只有 elementwise 占位"
+        f"ops: {len(executable)} / {len(ops)} ({len(executable) / len(ops):.0%}) have every kind; "
+        f"{len(placeholders)} more have only an elementwise placeholder"
     )
-    print("能执行的 op：" + ", ".join(executable))
-    print("只有占位的 op：" + ", ".join(placeholders))
-    print("有适配器的 kind（有适配器的 backend 数 / 注册的 backend 数）：")
+    print("executable ops: " + ", ".join(executable))
+    print("ops with only a placeholder: " + ", ".join(placeholders))
+    print("kinds with an adapter (backends with one / registered backends):")
     for kind, backends in result["backends"].items():
         names = ", ".join(backends["with_adapter"])
         print(
-            f"  {kind}: {len(backends['with_adapter'])} / {len(backends['registered'])}（{names}）"
+            f"  {kind}: {len(backends['with_adapter'])} / {len(backends['registered'])} ({names})"
         )
-    print("没有适配器的 kind（用到它的 op）：")
+    print("kinds without an adapter (ops that use them):")
     for kind, users in result["kinds_without_adapter"].items():
         print(f"  {kind}: {', '.join(users)}")
     if unresolved:
-        print("读源码认不出全部 kind 的 op：")
+        print("ops whose kinds the source does not all reveal:")
         for name, names in result["unresolved"].items():
-            print(f"  {name}: {', '.join(names) or '没找到 kernel 的 build'}")
+            print(f"  {name}: {', '.join(names) or 'no kernel build found'}")
 
 
 if __name__ == "__main__":

@@ -160,7 +160,7 @@ impl<'a> Inkling<'a> {
         let tp = Dim::param("tp", u32::from(parallel.tp_size));
         let hidden = Dim::param("hidden", model.hidden);
         let per_rank = |what: &str, value: u32| {
-            assert!(value % tp.get() == 0, "{what} {value} 不能被 tp {} 整除", tp.get());
+            assert!(value % tp.get() == 0, "{what} {value} is not divisible by tp {}", tp.get());
             Dim::from(value) / tp.clone()
         };
         let norm = |name: String| dsl::parameter(&name, vec![hidden.clone()], ACTIVATION);
@@ -173,7 +173,7 @@ impl<'a> Inkling<'a> {
             } else {
                 (model.num_attention_heads, model.num_key_value_heads, model.head_dim, model.rel_extent)
             };
-            let heads = VarlenAttentionHeads { query_heads: per_rank("query 头数", query_heads), kv_heads: per_rank("KV 头数", kv_heads), head_dim: head_dim.into(), value_head_dim: head_dim.into() };
+            let heads = VarlenAttentionHeads { query_heads: per_rank("query head count", query_heads), kv_heads: per_rank("KV head count", kv_heads), head_dim: head_dim.into(), value_head_dim: head_dim.into() };
             let query_width = heads.query_heads.clone() * heads.head_dim.clone();
             let qkvr_width = query_width.clone() + 2 * heads.kv_heads.clone() * heads.head_dim.clone() + heads.query_heads.clone() * model.d_rel;
             AttentionBlock {
@@ -202,7 +202,7 @@ impl<'a> Inkling<'a> {
                 router: dsl::parameter(&format!("layers.{layer}.moe.router.weight"), vec![model.router_logits_width().into(), hidden.clone()], ACTIVATION),
                 score_bias: model.use_gate_bias.then(|| dsl::parameter(&format!("layers.{layer}.moe.gate_bias"), vec![model.n_routed_experts.into()], DType::Fp32)),
                 global_scale: model.use_global_scale.then(|| dsl::parameter(&format!("layers.{layer}.moe.global_scale"), vec![1.into()], DType::Fp32)),
-                sinks: MlpBlock::new(layer, "moe.sinks", &hidden, per_rank("sink 专家宽度", model.intermediate_size * model.n_shared_experts)),
+                sinks: MlpBlock::new(layer, "moe.sinks", &hidden, per_rank("sink expert width", model.intermediate_size * model.n_shared_experts)),
                 precision,
                 routing: ExpertRouting {
                     num_experts: model.n_routed_experts.into(),
@@ -212,7 +212,7 @@ impl<'a> Inkling<'a> {
                     scaling_numerator: model.route_scale.0,
                     scaling_denominator: model.route_scale.1,
                     method: "minimax2".to_string(),
-                    demand: demand.clone().unwrap_or_else(|| panic!("没有给 {precision:?} MoE 层的专家负载")),
+                    demand: demand.clone().unwrap_or_else(|| panic!("no expert load given for the {precision:?} MoE layers")),
                     gated_activation: None,
                     extra_token_points: Vec::new(),
                     rule: RoutingRule::default(),
@@ -338,7 +338,7 @@ fn sinks_on_aux_stream(batch: &IterationBatch, capture_sizes: &[u32]) -> bool {
 }
 
 pub fn build(model_name: String, model: &InklingModelCfg, parallel: &InklingVllmParallel, demand: &InklingExpertDemand, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel, BuildError> {
-    assert!(parallel.tp_size >= 2, "子层边界的融合 kernel 至少要 2 个 rank");
+    assert!(parallel.tp_size >= 2, "the fused kernel between sublayers needs at least 2 ranks");
     let mut backends = BackendDefaults::new();
     let recording = dsl::record(&parallel.gpu_name, || {
         dsl::provide_row_counts(&[UNIFORM_DECODE_ROWS]);
@@ -521,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的语料"]
+    #[ignore = "needs profile.db, the Python perf_api and the corpus in the local HF cache"]
     fn inkling_metrics_match_golden() {
         let mut golden = Golden::open("inkling/inkling_metrics");
         let bridge = PerfApiBridge::new().unwrap();
@@ -531,7 +531,7 @@ mod tests {
 
     /// Without any captured full graph (all eager), another set of conditions holds.
     #[test]
-    #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的语料"]
+    #[ignore = "needs profile.db, the Python perf_api and the corpus in the local HF cache"]
     fn inkling_eager_metrics_match_golden() {
         let mut golden = Golden::open("inkling/inkling_eager_metrics");
         public(0, Vec::new(), &PerfApiBridge::new().unwrap()).assert_same_metrics(&mut golden, &batches());
@@ -539,15 +539,15 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的语料"]
+    #[ignore = "needs profile.db, the Python perf_api and the corpus in the local HF cache"]
     fn inkling_missing_profile_rows() {
         for index in 0..PUBLIC_DEPLOYMENTS.len() {
-            println!("{} 缺行：{:?}", PUBLIC_DEPLOYMENTS[index].0, missing_profile_rows(|bridge| drop(public(index, capture_sizes(), bridge))));
+            println!("{} missing rows: {:?}", PUBLIC_DEPLOYMENTS[index].0, missing_profile_rows(|bridge| drop(public(index, capture_sizes(), bridge))));
         }
     }
 
     #[test]
-    #[ignore = "计时，用 --release"]
+    #[ignore = "timing; run with --release"]
     fn inkling_eval_time() {
         let bridge = PerfApiBridge::new().unwrap();
         (0..PUBLIC_DEPLOYMENTS.len()).for_each(|index| public(index, capture_sizes(), &bridge).print_eval_time(&[&batches()[0], &batches()[5]]));

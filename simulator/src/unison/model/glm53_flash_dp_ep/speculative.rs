@@ -245,7 +245,7 @@ impl Glm53FlashDflash2 {
         let group_count = self.commit_groups.len();
         for (index, &group_layers) in self.commit_groups.iter().enumerate() {
             let members: Vec<&KdaAttentionBlock> = layers.iter().copied().skip(index).step_by(group_count).collect();
-            assert_eq!(members.len() as u32, group_layers, "KDA cache 组 {index} 的层数");
+            assert_eq!(members.len() as u32, group_layers, "layers in KDA cache group {index}");
             KdaAttentionBlock::commit(&format!("kda_recoverssm_commit_group{index}"), &members);
         }
     }
@@ -320,7 +320,7 @@ pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53Fla
     let forward = CompiledProgram::build(&recording, "forward", &model_name, folding, &path.backends, bridge)?;
     let context_parallel = path.context_parallel.map(|scope| Ok::<_, BuildError>(ContextParallelModel {
         scope,
-        copy_layout: copy_layout.expect("录制时算好"),
+        copy_layout: copy_layout.expect("computed while recording"),
         dsa_layer: CompiledProgram::build(&recording, "dsa_layer", &format!("{model_name}.dsa_layer"), folding, &path.backends, bridge)?,
     })).transpose()?;
     Ok(UnisonGlm53FlashDflash2Model {
@@ -330,7 +330,7 @@ pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53Fla
         draft_tokens,
         cudagraph_capture_sizes: sorted_capture_sizes(parallel),
         kda_group_size: deployment.kda_group_size,
-        kv_cache_layout: kv_cache_layout.expect("录制时算好"),
+        kv_cache_layout: kv_cache_layout.expect("computed while recording"),
         weight_layout: None,
         context_parallel,
         forward,
@@ -387,7 +387,7 @@ impl SpeculativeUnifiedModel for UnisonGlm53FlashDflash2Model {
     }
 
     fn dsa_rank_time_ms(&self, prefill_chunk_pairs: &[(u32, u32)], segments: &[(u32, u32)], decode_kv_lens: &[u32]) -> f64 {
-        let model = self.context_parallel.as_ref().expect("dsa_rank_time_ms 只在编译了 context parallel 时用");
+        let model = self.context_parallel.as_ref().expect("dsa_rank_time_ms needs context parallelism compiled");
         if prefill_chunk_pairs.is_empty() && segments.is_empty() && decode_kv_lens.is_empty() {
             return 0.0;
         }

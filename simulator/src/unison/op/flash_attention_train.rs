@@ -18,9 +18,9 @@ use crate::unison::op::{eval_atomic_op, AttentionHeads, BuiltOp, OpDescription};
 fn check_widths(name: &str, query: Tensor, key: Tensor, value: Tensor, heads: &AttentionHeads) {
     let query_width = heads.query_heads.get() * heads.head_dim.get();
     let kv_width = heads.kv_heads.get() * heads.head_dim.get();
-    assert_eq!(dsl::tensor_info(query).last_fixed_dimension().get(), query_width, "{name}: query 的宽度应为 query_heads·head_dim");
-    assert_eq!(dsl::tensor_info(key).last_fixed_dimension().get(), kv_width, "{name}: key 的宽度应为 kv_heads·head_dim");
-    assert_eq!(dsl::tensor_info(value).last_fixed_dimension().get(), kv_width, "{name}: value 的宽度应为 kv_heads·head_dim");
+    assert_eq!(dsl::tensor_info(query).last_fixed_dimension().get(), query_width, "{name}: query width should be query_heads·head_dim");
+    assert_eq!(dsl::tensor_info(key).last_fixed_dimension().get(), kv_width, "{name}: key width should be kv_heads·head_dim");
+    assert_eq!(dsl::tensor_info(value).last_fixed_dimension().get(), kv_width, "{name}: value width should be kv_heads·head_dim");
 }
 
 /// Forward: reads query / key / value ([tokens, heads·head_dim]); outputs output [tokens, query_heads·head_dim] and the logsumexp of each

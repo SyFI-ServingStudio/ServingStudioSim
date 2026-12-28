@@ -87,7 +87,7 @@ fn batches() -> Vec<(&'static str, ArchGroupInput)> {
 /// iteration takes one. The branch not taken records 0 rows on one side and the rows it would use on the other. Both write zero, so the
 /// Inputs of slots that did not run are not compared.
 #[test]
-#[ignore = "要 profile.db"]
+#[ignore = "needs profile.db"]
 fn metrics_match_golden() {
     let mut golden = Golden::open("glm53_flash_tp/pipeline_metrics").ignoring_zero_row_inputs_of(&["gemm_fp32_output", "elementwise", "fp8_per_token_group_quant", "nvfp4_quant", "nvfp4_fused_moe"]);
     let demand = ExpertDemand::corpus(&hub_file(FP8_CORPUS), 1, 0..42).unwrap();
@@ -108,7 +108,7 @@ fn metrics_match_golden() {
 }
 
 #[test]
-#[ignore = "要 profile.db，用 --release 跑"]
+#[ignore = "needs profile.db, run with --release"]
 fn eval_time() {
     let demand = ExpertDemand::corpus(&hub_file(FP8_CORPUS), 1, 0..42).unwrap();
     let bridge = PerfApiBridge::new().unwrap();

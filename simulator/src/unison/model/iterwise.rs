@@ -63,37 +63,37 @@ impl IterwiseUnifiedModel for UnisonIterwiseModel {
 /// One batch per DP group; a wrong group count is a wiring error.
 pub fn one_batch_per_group(input: &UnifiedArchInput, group_count: u16) -> Result<IterationBatch, String> {
     if input.groups.len() != usize::from(group_count) {
-        return Err(format!("应有 {group_count} 个组，给了 {}", input.groups.len()));
+        return Err(format!("expected {group_count} groups, got {}", input.groups.len()));
     }
     Ok(IterationBatch::from_rank_batches(input.groups.iter().map(IterationBatch::from_group).collect()))
 }
 
 /// Deployments with one TP group: checks that the input is consistent and no context exceeds max_model_len, and returns the batch.
 pub fn single_group(input: &UnifiedArchInput, max_model_len: u32) -> Result<IterationBatch, String> {
-    let [group] = input.groups.as_slice() else { return Err(format!("应有 1 个组，给了 {}", input.groups.len())) };
+    let [group] = input.groups.as_slice() else { return Err(format!("expected 1 group, got {}", input.groups.len())) };
     let mut prefill_tokens = 0_u32;
     for (request, &(prefix_tokens, appended_tokens)) in group.prefill_chunk_pairs.iter().enumerate() {
         if appended_tokens == 0 {
-            return Err(format!("prefill 请求 {request} 没有追加 token"));
+            return Err(format!("prefill request {request} appends no tokens"));
         }
-        let context = prefix_tokens.checked_add(appended_tokens).ok_or_else(|| format!("prefill 请求 {request} 的上下文超出 u32"))?;
+        let context = prefix_tokens.checked_add(appended_tokens).ok_or_else(|| format!("the context of prefill request {request} overflows u32"))?;
         if context > max_model_len {
-            return Err(format!("prefill 请求 {request} 的上下文 {context} 超过 {max_model_len}"));
+            return Err(format!("prefill request {request} has context {context}, above {max_model_len}"));
         }
-        prefill_tokens = prefill_tokens.checked_add(appended_tokens).ok_or("prefill token 数超出 u32")?;
+        prefill_tokens = prefill_tokens.checked_add(appended_tokens).ok_or("the prefill token count overflows u32")?;
     }
     if let Some((request, context)) = group.decode_kv_lens.iter().enumerate().find(|(_, context)| !(1..=max_model_len).contains(*context)) {
-        return Err(format!("decode 请求 {request} 的上下文 {context} 应在 1..={max_model_len}"));
+        return Err(format!("decode request {request} has context {context}, outside 1..={max_model_len}"));
     }
     let given = (group.prefill_tokens, group.decode_tokens, group.batch_tokens);
     let decode_tokens = group.decode_kv_lens.len() as u32;
-    let batch_tokens = prefill_tokens.checked_add(decode_tokens).ok_or("token 数超出 u32")?;
+    let batch_tokens = prefill_tokens.checked_add(decode_tokens).ok_or("the token count overflows u32")?;
     let expected = (prefill_tokens, decode_tokens, batch_tokens);
     if given != expected {
-        return Err(format!("(prefill, decode, 合计) token 数 {given:?} 与请求列表的 {expected:?} 不符"));
+        return Err(format!("(prefill, decode, total) token counts {given:?} do not match the request lists' {expected:?}"));
     }
     if batch_tokens == 0 {
-        return Err("一次迭代至少一个 token".to_string());
+        return Err("an iteration needs at least one token".to_string());
     }
     Ok(IterationBatch::from_group(group))
 }

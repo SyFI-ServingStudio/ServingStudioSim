@@ -262,7 +262,7 @@ impl DeepseekV4 {
         // Only the last row of each request is computed.
         let logits = dsl::when(&BatchPredicate::row_count_at_most(LOGITS_ROWS, 0).negated(), || {
             let last = |tensor: Tensor, local: &str| dsl::view_with_rows(tensor, LOGITS_ROWS, local);
-            let (output, mix) = pending.expect("模型有层");
+            let (output, mix) = pending.expect("the model has layers");
             let mix = MhcMix { post: last(mix.post, "head.post_mix"), comb: last(mix.comb, "head.comb_mix") };
             let hidden = op::mhc_terminal_head("head.mhc", last(output, "head.pending"), last(streams, "head.streams"), mix, &self.head, &deployment.constants);
             op::gemm("head.lm_head", hidden, self.lm_head.transposed(), GemmOutput::New)

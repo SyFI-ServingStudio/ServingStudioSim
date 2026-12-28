@@ -26,7 +26,7 @@ impl Evaluated {
     pub fn new(tree: CostTree, eval: impl FnOnce(&mut Vec<LeafMetrics>, &mut Vec<LeafMetrics>, &mut Vec<SlotInput>) -> LeafMetrics) -> Self {
         let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
         let total = eval(&mut slots, &mut scratch, &mut inputs);
-        assert_eq!((slots.len(), inputs.len()), (tree.n_slots(), tree.n_slots()), "slot 数、Input 数和 cost tree 不一致");
+        assert_eq!((slots.len(), inputs.len()), (tree.n_slots(), tree.n_slots()), "slot count, Input count and cost tree disagree");
         Evaluated { tree, slots, inputs: inputs.iter().map(|input| serde_json::to_value(input).unwrap()).collect(), total }
     }
 
@@ -210,7 +210,7 @@ pub fn golden_bridge(deployment: &str, build: impl FnOnce(&PerfApiBridge)) -> Pe
     if missing.is_empty() {
         return PerfApiBridge::new().unwrap();
     }
-    println!("缺 profile 行，只比结构和 Input：{deployment} {missing:?}");
+    println!("profile.db lacks rows, only the structure and the Inputs are compared: {deployment} {missing:?}");
     PerfApiBridge::structure_only()
 }
 

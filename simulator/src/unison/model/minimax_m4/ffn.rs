@@ -152,7 +152,7 @@ impl MegaMoeBlock {
         op::fastest("moe", vec![
             Candidate::new(|| {
                 let normed = norm("post_norm", None);
-                let routed = self.routed("mega_moe", normed.nvfp4.expect("要了 NVFP4"), selected, None);
+                let routed = self.routed("mega_moe", normed.nvfp4.expect("NVFP4 was requested"), selected, None);
                 let gate_up = op::gemm("shared_gate_up", normed.mxfp8, self.shared_gate_up.transposed(), GemmOutput::New);
                 let activated = op::silu_and_mul("shared_silu_and_mul", gate_up, self.shared_intermediate.clone());
                 let activated = op::approximate_dtype("shared_activated_mxfp8", activated, DType::Mxfp8E4m3, QUANTIZATION_NOT_PRICED);
@@ -163,7 +163,7 @@ impl MegaMoeBlock {
             Candidate::new(|| {
                 let normed = norm("post_norm_fused_shared", Some("mega_moe"));
                 let shared = FusedSharedExperts { count: self.shared_count, weights: vec![self.shared_gate_up, self.shared_down] };
-                let activations = normed.nvfp4.expect("要了 NVFP4");
+                let activations = normed.nvfp4.expect("NVFP4 was requested");
                 vec![self.routed("mega_moe_fused_shared", activations, selected, Some(shared))]
             })
             .with_backends(self.fused_backends.clone()),

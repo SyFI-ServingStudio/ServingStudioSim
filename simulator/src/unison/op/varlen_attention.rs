@@ -24,9 +24,9 @@ pub struct VarlenAttentionHeads {
 pub fn kv_cache_append(name: &str, key: Tensor, value: Tensor, heads: &VarlenAttentionHeads, cache: &PagedKvCache) {
     let key_info = dsl::tensor_info(key);
     let value_info = dsl::tensor_info(value);
-    assert_eq!(key_info.last_fixed_dimension().get(), heads.kv_heads.get() * heads.head_dim.get(), "{name}: key 的宽度应为 kv_heads·head_dim");
-    assert_eq!(value_info.last_fixed_dimension().get(), heads.kv_heads.get() * heads.value_head_dim.get(), "{name}: value 的宽度应为 kv_heads·value_head_dim");
-    assert_eq!(key_info.shape[0], value_info.shape[0], "{name}: key 和 value 的行数应相同");
+    assert_eq!(key_info.last_fixed_dimension().get(), heads.kv_heads.get() * heads.head_dim.get(), "{name}: key must be kv_heads·head_dim wide");
+    assert_eq!(value_info.last_fixed_dimension().get(), heads.kv_heads.get() * heads.value_head_dim.get(), "{name}: value must be kv_heads·value_head_dim wide");
+    assert_eq!(key_info.shape[0], value_info.shape[0], "{name}: key and value must have the same row count");
     let op_description = KvCacheAppendOpDescription {
         config: KvCacheAppendKernelConfig {
             backends: Vec::new(),
@@ -60,7 +60,7 @@ pub struct VarlenKvCache {
 pub fn varlen_attention(name: &str, query: Tensor, heads: &VarlenAttentionHeads, cache: &VarlenKvCache, window: u32, sinks: bool, cuda_graph: bool,
     uniform_decode_rows: RowCountSource) -> Tensor {
     let query_info = dsl::tensor_info(query);
-    assert_eq!(query_info.last_fixed_dimension().get(), heads.query_heads.get() * heads.head_dim.get(), "{name}: query 的宽度应为 query_heads·head_dim");
+    assert_eq!(query_info.last_fixed_dimension().get(), heads.query_heads.get() * heads.head_dim.get(), "{name}: query must be query_heads·head_dim wide");
     let op_description = Fa4VarlenAttentionOpDescription {
         config: Fa4VarlenAttentionKernelConfig {
             backends: Vec::new(),
@@ -91,8 +91,8 @@ pub fn varlen_attention(name: &str, query: Tensor, heads: &VarlenAttentionHeads,
 pub fn rel_bias_attention(name: &str, query: Tensor, relative: Tensor, heads: &VarlenAttentionHeads, cache: &VarlenKvCache, is_local: bool, relative_extent: u32,
     uniform_decode_rows: RowCountSource) -> Tensor {
     let query_info = dsl::tensor_info(query);
-    assert_eq!(query_info.last_fixed_dimension().get(), heads.query_heads.get() * heads.head_dim.get(), "{name}: query 的宽度应为 query_heads·head_dim");
-    assert_eq!(heads.value_head_dim.get(), heads.head_dim.get(), "{name}: 这个 kernel 的 value 头宽和 key 相同");
+    assert_eq!(query_info.last_fixed_dimension().get(), heads.query_heads.get() * heads.head_dim.get(), "{name}: query must be query_heads·head_dim wide");
+    assert_eq!(heads.value_head_dim.get(), heads.head_dim.get(), "{name}: this kernel's value heads are as wide as its key heads");
     let op_description = RelBiasAttentionOpDescription {
         config: RelBiasAttentionKernelConfig {
             backends: Vec::new(),

@@ -85,7 +85,7 @@ pub struct TraceCase {
 pub fn generate(case: &TraceCase) -> Result<Value, String> {
     match case.model {
         TraceModel::Glm53FlashTrain => generate_glm53_flash_train(case),
-        TraceModel::Llama3DenseTpTrain => Err("llama3_dense_tp_train 还没接到 unison-trace（目前只支持 glm53_flash_train）".to_string()),
+        TraceModel::Llama3DenseTpTrain => Err("llama3_dense_tp_train is not connected to unison-trace yet (only glm53_flash_train is supported)".to_string()),
     }
 }
 
@@ -102,19 +102,19 @@ fn generate_glm53_flash_train(case: &TraceCase) -> Result<Value, String> {
     // real bridge.
     let structure_bridge = PerfApiBridge::structure_only();
     let model = glm53_flash_train::build("glm53_train".to_string(), &model_config, &deployment, case.layer_folding.layer_folding(), &structure_bridge)
-        .map_err(|error| format!("部署不合法：{error}"))?;
-    let bridge = PerfApiBridge::new().map_err(|error| format!("Python perf_api bridge 起不来（检查 PYO3_PYTHON / LD_LIBRARY_PATH / PYTHONPATH）：{error}"))?;
+        .map_err(|error| format!("invalid deployment: {error}"))?;
+    let bridge = PerfApiBridge::new().map_err(|error| format!("the Python perf_api bridge does not start (check PYO3_PYTHON / LD_LIBRARY_PATH / PYTHONPATH): {error}"))?;
     let recording = model.recording();
     let compiled = model.train_step_program();
     let batch = model.micro_batch();
     let durations = trace::mixed_durations(compiled, &batch, &bridge, trace::placeholder_kind_time_ms);
     let title = format!(
-        "GLM-5.3-Flash train_step，64 × B200，EP{} × eFSDP{}，CP{}，序列 {}，{} 个 micro-batch（每 rank 视角）",
+        "GLM-5.3-Flash train_step, 64 × B200, EP{} × eFSDP{}, CP{}, sequence {}, {} micro-batches (one rank)",
         case.expert_parallel_size, case.expert_fsdp_size, deployment.context_parallel_size, case.sequence_length, case.micro_batch_count,
     );
     let (trace_json, schedule, summary) = trace::chrome_trace(recording, "train_step", compiled, &batch, &durations, &title)
-        .map_err(|error| format!("排时间失败：{error}"))?;
-    trace::write_chrome_trace(&case.output, &trace_json).map_err(|error| format!("写 {} 失败：{error}", case.output.display()))?;
+        .map_err(|error| format!("cannot schedule: {error}"))?;
+    trace::write_chrome_trace(&case.output, &trace_json).map_err(|error| format!("cannot write {}: {error}", case.output.display()))?;
 
     // Memory: the activation peak by time (without resident tensors); resident = parameters + gradient buffers + optimizer state.
     let program_index = recording.program_index("train_step");

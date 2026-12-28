@@ -22,7 +22,7 @@ pub fn q_pad_kv_rope_mxfp8_insert(name: &str, query: Option<Tensor>, kv: Tensor,
     let head_dim = kv_info.last_fixed_dimension().clone();
     let rows = kv_info.row_count_source();
     if let Some(query) = query {
-        assert_eq!(query.last_dim().get(), heads * head_dim.get(), "{name}: query 宽度应为 heads·head_dim");
+        assert_eq!(query.last_dim().get(), heads * head_dim.get(), "{name}: query must be heads·head_dim wide");
     }
     let description = QPadKvRopeMxfp8InsertOpDescription {
         config: QPadKvRopeMxfp8InsertKernelConfig {

@@ -56,7 +56,7 @@ def compare(program: Program, measured: Mapping[str, Any], database_dir: Path) -
                 {
                     "call": call.label + (f" + {name}" if name else ""),
                     "layer": call.layer,
-                    "kernel": f"{slot.kind}/{slot.backend}" if slot else "IR 外的发射",
+                    "kernel": f"{slot.kind}/{slot.backend}" if slot else "launch not in the IR",
                     "status": _status(call) if slot else "extra",
                     "collective": find_adapter(call.key).collective,
                     "launches": len(segment["kernels"]),
@@ -143,8 +143,8 @@ def _times(sim: str, row: Mapping[str, Any]) -> list[str]:
 
 def render(comparison: Mapping[str, Any]) -> str:
     """Markdown table, in µs."""
-    header = ("调用", "kernel", "状态", "发射", "仿真", "DB 行", "孤立", "串行", "串行+清 L2")
-    header += ("孤立/DB", "串行/孤立")
+    header = ("call", "kernel", "status", "launches", "predicted", "DB row", "isolated", "serial")
+    header += ("serial, L2 cleared", "isolated/DB", "serial/isolated")
     table = [list(header), ["---"] * 3 + ["---:"] * 8]
     for row in comparison["rows"]:
         interpolated = row["sim_ms"] is not None and not row["sim_exact_row"]
@@ -153,20 +153,20 @@ def render(comparison: Mapping[str, Any]) -> str:
             [row["call"], row["kernel"], row["status"], str(row["launches"]), *_times(sim, row)]
         )
     totals = comparison["totals"]
-    table.append(["**合计**", "", "", "", _us(totals["sim_ms"])])
+    table.append(["**total**", "", "", "", _us(totals["sim_ms"])])
     table[-1] += [_us(totals[column]) for column in _TIME_COLUMNS] + ["", ""]
     count = len(comparison["comparable_calls"])
-    label = f"**合计（DB、孤立、串行都有的 {count} 行）**"
+    label = f"**total (the {count} rows with DB, isolated and serial)**"
     table.append([label, "", "", "", *_times("—", comparison["comparable"])])
     lines = ["| " + " | ".join(cells) + " |" for cells in table]
-    lines.append("\n`*`：Input 不在网格点上，预测是插值或外推。")
+    lines.append("\n`*`: Input off the grid; the prediction is interpolated or extrapolated.")
     if layer := comparison["layer"]:
         total, active, span = (
             _us(layer[name]["mean_ms"]) for name in ("kernel_sum", "gpu_active", "span")
         )
         lines.append(
-            f"背靠背执行：kernel 时间和 {total} µs，GPU 忙 {active} µs，"
-            f"含 kernel 间空隙 {span} µs（{layer['kernels_per_run']} 个 kernel）。"
+            f"Back-to-back execution: kernel time sum {total} µs, GPU busy {active} µs, "
+            f"with the gaps between kernels {span} µs ({layer['kernels_per_run']} kernels)."
         )
     return "\n".join(lines)
 
@@ -230,20 +230,24 @@ def _ranks_us(values: Sequence[float | None]) -> str:
 
 def render_group(comparison: Mapping[str, Any]) -> str:
     """Markdown, in µs; "a / b / …" are ranks 0, 1, …"""
-    lines = ["| 层 | 部分 | 仿真（各 rank） | 串行（各 rank） |", "| --- | --- | ---: | ---: |"]
+    lines = [
+        "| layer | part | predicted (per rank) | serial (per rank) |",
+        "| --- | --- | ---: | ---: |",
+    ]
     for total in comparison["totals"]:
-        layer = "全部" if total["layer"] is None else f"L{total['layer']}"
-        part = "all-reduce" if total["collective"] else "其余 kernel"
-        missing = "（有调用没有预测）" if total["without_prediction"] else ""
+        layer = "all" if total["layer"] is None else f"L{total['layer']}"
+        part = "all-reduce" if total["collective"] else "other kernels"
+        missing = " (some calls have no prediction)" if total["without_prediction"] else ""
         lines.append(
             f"| {layer} | {part} | {_ranks_us(total['sim_ms'])}{missing} | "
             f"{_ranks_us(total['serial_ms'])} |"
         )
     lines += [
         "",
-        f"整段从第一个 kernel 到下一遍的第一个：{_ranks_us(comparison['spans_ms'])} µs。",
+        "The whole segment, from the first kernel to the next run's first: "
+        f"{_ranks_us(comparison['spans_ms'])} µs.",
         "",
-        "| 调用 | kernel | 仿真 | 孤立 | 串行 | 串行+清 L2 |",
+        "| call | kernel | predicted | isolated | serial | serial, L2 cleared |",
         "| --- | --- | ---: | ---: | ---: | ---: |",
     ]
     for row in comparison["rows"]:

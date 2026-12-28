@@ -19,7 +19,7 @@ use crate::unison::op::AttentionHeads;
 pub fn layered_kv_norm_rope_cache_write(name: &str, key_value: Tensor, key_norm_weight: Tensor, num_layers: u32, heads: &AttentionHeads, kv_dtype: DType,
     page_tokens: u32) {
     let key_value_info = dsl::tensor_info(key_value);
-    assert_eq!(key_value_info.last_fixed_dimension().get(), num_layers * 2 * heads.kv_heads.get() * heads.head_dim.get(), "{name}: 宽度应为 层数·2·kv_heads·head_dim");
+    assert_eq!(key_value_info.last_fixed_dimension().get(), num_layers * 2 * heads.kv_heads.get() * heads.head_dim.get(), "{name}: width should be num_layers·2·kv_heads·head_dim");
     let op_description = LayeredKvNormRopeCacheWriteOpDescription {
         config: LayeredKvNormRopeCacheWriteKernelConfig {
             backends: Vec::new(),
@@ -183,7 +183,7 @@ impl BuiltOp for BuiltLogitsTopkOp {
 /// with the same n, k and multiply-add count → L1 `single_gemm`. codebook_rows [rows, 2·top_k·rank]; returns [rows, top_k·top_k].
 pub fn pairwise_candidate_scores(name: &str, codebook_rows: Tensor, projected: Tensor, top_k: u32, rank: u32) -> Tensor {
     let codebook_info = dsl::tensor_info(codebook_rows);
-    assert_eq!(codebook_info.last_fixed_dimension().get(), 2 * top_k * rank, "{name}: 码本行的宽度应为 2·top_k·rank");
+    assert_eq!(codebook_info.last_fixed_dimension().get(), 2 * top_k * rank, "{name}: codebook row width should be 2·top_k·rank");
     let op_description = PairwiseCandidateScoresOpDescription {
         config: SingleGemmKernelConfig {
             backends: Vec::new(),

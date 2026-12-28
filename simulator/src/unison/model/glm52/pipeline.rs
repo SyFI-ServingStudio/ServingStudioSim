@@ -23,7 +23,7 @@ pub struct Batches {
 impl PipelineBatches for Batches {
     fn iteration_batch(&self, input: &UnifiedArchInput) -> Result<IterationBatch, String> {
         let group = normalize_input(input, 1, self.max_model_len)?.groups.swap_remove(0);
-        if group.batch_tokens == 0 { Err("一次迭代至少一个 token".to_string()) } else { Ok(group_batch(&group, 1)) }
+        if group.batch_tokens == 0 { Err("an iteration needs at least one token".to_string()) } else { Ok(group_batch(&group, 1)) }
     }
 }
 
@@ -32,10 +32,10 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4PpPar
     -> Result<Pipeline<Batches>, BuildError> {
     let invalid = |reason: String| Err(BuildError::InvalidProgram { program: name.clone(), reason });
     if parallel.pp_size < 2 || u32::from(parallel.pp_size) > model.num_layers {
-        return invalid(format!("pp_size {} 应在 2..={}", parallel.pp_size, model.num_layers));
+        return invalid(format!("pp_size {} must be in 2..={}", parallel.pp_size, model.num_layers));
     }
     if parallel.max_model_len == 0 || parallel.max_model_len > model.max_context.get() {
-        return invalid(format!("max_model_len {} 超出 checkpoint 的范围", parallel.max_model_len));
+        return invalid(format!("max_model_len {} is outside the checkpoint's range", parallel.max_model_len));
     }
     let single_gpu = Glm52VllmNvfp4DsaMoeParallel { ep_size: 1, nvl_num_gpu: 1, max_model_len: parallel.max_model_len, gpu_name: parallel.gpu_name.clone() };
     let stages = pp_indices(model.num_layers, parallel.pp_size).into_iter().enumerate().map(|(index, (start, end))| {

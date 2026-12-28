@@ -135,10 +135,10 @@ fn record_batched_gemm(name: &str, input: Tensor, weight: Tensor, existing_outpu
     let weight_info = dsl::tensor_info(weight);
     let [heads, output_columns, inner_dimension] = match weight_info.shape.as_slice() {
         [heads, output_columns, inner_dimension] => [heads.fixed().clone(), output_columns.fixed().clone(), inner_dimension.fixed().clone()],
-        _ => panic!("{name}: {} 应为 [heads, n, k]", weight_info.name),
+        _ => panic!("{name}: {} should be [heads, n, k]", weight_info.name),
     };
-    assert_eq!(input_info.last_fixed_dimension().get(), heads.get() * inner_dimension.get(), "{name}: {} 的宽度应为 heads·k", input_info.name);
-    assert_eq!(input_info.dtype, weight_info.dtype, "{name}: 两个操作数 dtype 不同");
+    assert_eq!(input_info.last_fixed_dimension().get(), heads.get() * inner_dimension.get(), "{name}: width of {} should be heads·k", input_info.name);
+    assert_eq!(input_info.dtype, weight_info.dtype, "{name}: the operands have different dtypes");
     let op_description = BatchedGemmOpDescription {
         config: BatchedGemmKernelConfig {
             backends: Vec::new(),
@@ -209,7 +209,7 @@ pub fn indexer_head_weights(name: &str, hidden: Tensor, weight: Tensor) -> Tenso
     let hidden_info = dsl::tensor_info(hidden);
     let weight_info = dsl::tensor_info(weight);
     let inner_dimension = hidden_info.last_fixed_dimension().clone();
-    assert_eq!(weight_info.shape[1].fixed(), &inner_dimension, "{name}: 内维不匹配");
+    assert_eq!(weight_info.shape[1].fixed(), &inner_dimension, "{name}: inner dimensions do not match");
     let output_columns = weight_info.shape[0].clone();
     let op_description = IndexerHeadWeightsOpDescription {
         config: GemmFp32OutputKernelConfig {
@@ -306,7 +306,7 @@ impl RowwiseOpRowCount {
             RowwiseOpRowCount::Tokens => vec![batch.resolve_row_count(RowCountSource::Tokens)],
             RowwiseOpRowCount::Repacked { rows, row_bytes, priced_row_bytes } => {
                 let bytes = u64::from(batch.resolve_row_count(rows)) * u64::from(row_bytes);
-                vec![u32::try_from(bytes.div_ceil(u64::from(priced_row_bytes))).expect("Repacked 的行数超出 u32")]
+                vec![u32::try_from(bytes.div_ceil(u64::from(priced_row_bytes))).expect("Repacked row count exceeds u32")]
             }
             RowwiseOpRowCount::PrefillTokens => vec![prefill_tokens],
             RowwiseOpRowCount::PrefillTokensDividedBy(divisor) => vec![prefill_tokens.div_ceil(divisor)],
@@ -646,7 +646,7 @@ pub fn cast_to_fp32(name: &str, input: Tensor, cost: RowwiseOpCost) -> Tensor {
 /// place. `verify_width` tokens per request; the tail ring is priced as exactly one pool long. Writes zero without decode.
 pub fn pooled_index_cache_update(name: &str, index_key: Tensor, gate_score: Tensor, pools: &IndexPools, indexer: &KpoolIndexer) {
     let key_info = dsl::tensor_info(index_key);
-    assert_eq!(key_info.last_fixed_dimension(), &indexer.index_head_dim, "{name}: {} 的宽度应为 index_head_dim", key_info.name);
+    assert_eq!(key_info.last_fixed_dimension(), &indexer.index_head_dim, "{name}: width of {} should be index_head_dim", key_info.name);
     let op_description = PooledIndexCacheUpdateOpDescription {
         config: DsaPooledIndexCacheUpdateKernelConfig {
             backends: Vec::new(),
@@ -1342,9 +1342,9 @@ impl BuiltOp for BuiltKpoolMlaCacheAppendOp {
 /// pass decode_page_table too. query is fp8 [rows, heads·latent]; the output has its shape in output_dtype. When query has only decode rows
 /// ([`RowCountSource::DecodeRequests`]), only those are computed even in a mixed batch.
 pub fn kpool_sparse_mla(name: &str, query: Tensor, token_indices: Tensor, decode_page_table: Option<Tensor>, cache: Tensor, output_dtype: DType, attention: &KpoolSparseMla) -> Tensor {
-    assert_eq!(decode_page_table.is_some(), attention.decode_remap_elsewhere, "{name}: decode_page_table 和 decode_remap_elsewhere 不一致");
+    assert_eq!(decode_page_table.is_some(), attention.decode_remap_elsewhere, "{name}: decode_page_table and decode_remap_elsewhere disagree");
     let query_info = dsl::tensor_info(query);
-    assert_eq!(query_info.last_fixed_dimension().get(), attention.heads.get() * attention.latent_dim.get(), "{name}: query 宽度应为 heads·latent");
+    assert_eq!(query_info.last_fixed_dimension().get(), attention.heads.get() * attention.latent_dim.get(), "{name}: query width should be heads·latent");
     let op_description = KpoolSparseMlaOpDescription {
         config: Glm53KpoolSparseMlaConfig {
             sparse_attention_backends: Vec::new(),

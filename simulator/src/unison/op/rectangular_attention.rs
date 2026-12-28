@@ -14,7 +14,7 @@ use crate::unison::op::AttentionHeads;
 pub fn rectangular_attention(name: &str, query: Tensor, key: Tensor, value: Tensor, rows_per_request: u32, kv_len: RowCountSource, heads: &AttentionHeads) -> Tensor {
     let (query_info, key_info) = (dsl::tensor_info(query), dsl::tensor_info(key));
     let output_width = heads.query_heads.clone() * heads.head_dim.clone();
-    assert_eq!(query_info.last_fixed_dimension().get(), output_width.get(), "{name}: {} 的宽度应为 query_heads·head_dim", query_info.name);
+    assert_eq!(query_info.last_fixed_dimension().get(), output_width.get(), "{name}: {} must be query_heads·head_dim wide", query_info.name);
     let dtype: DType = query_info.dtype;
     let description = RectangularAttentionOpDescription {
         config: FlashinferAttnRectKernelConfig {

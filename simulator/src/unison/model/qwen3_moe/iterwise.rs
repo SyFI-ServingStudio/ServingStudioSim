@@ -48,7 +48,7 @@ pub fn backend_defaults(communication: &[&'static str]) -> BackendDefaults {
 /// bf16.
 pub fn build_bf16(model_name: String, model: &MoeModelCfg, parallel: &Qwen3MoeParallel, routing: &RoutingDistribution, bridge: &PerfApiBridge)
     -> Result<UnisonIterwiseModel, BuildError> {
-    assert!(!model.fp8, "bf16 部署不接受 fp8 权重");
+    assert!(!model.fp8, "the bf16 deployment does not take fp8 weights");
     let Qwen3MoeParallel { attn_tp_size, ep_size, hp_size, nvl_num_gpu, gpu_name } = parallel;
     build(model_name, model, &Parallel { attn_tp_size: *attn_tp_size, ep_size: *ep_size, hp_size: *hp_size, nvl_num_gpu: *nvl_num_gpu, gpu_name }, routing, Engine::PointToPoint, bridge)
 }
@@ -56,7 +56,7 @@ pub fn build_bf16(model_name: String, model: &MoeModelCfg, parallel: &Qwen3MoePa
 /// fp8 with DeepGEMM kernels.
 pub fn build_fp8(model_name: String, model: &MoeModelCfg, parallel: &Qwen3MoeFp8Parallel, routing: &RoutingDistribution, bridge: &PerfApiBridge)
     -> Result<UnisonIterwiseModel, BuildError> {
-    assert!(model.fp8, "fp8 部署要求 fp8 权重");
+    assert!(model.fp8, "the fp8 deployment needs fp8 weights");
     let Qwen3MoeFp8Parallel { attn_tp_size, ep_size, hp_size, nvl_num_gpu, gpu_name } = parallel;
     build(model_name, model, &Parallel { attn_tp_size: *attn_tp_size, ep_size: *ep_size, hp_size: *hp_size, nvl_num_gpu: *nvl_num_gpu, gpu_name }, routing, Engine::PointToPoint, bridge)
 }
@@ -64,9 +64,9 @@ pub fn build_fp8(model_name: String, model: &MoeModelCfg, parallel: &Qwen3MoeFp8
 /// vLLM's fp8, without DP.
 pub fn build_vllm_fp8(model_name: String, model: &MoeModelCfg, parallel: &Qwen3VllmMoeParallel, routing: &RoutingDistribution, bridge: &PerfApiBridge)
     -> Result<UnisonIterwiseModel, BuildError> {
-    assert!(model.fp8, "vLLM 的部署要求 fp8 权重");
+    assert!(model.fp8, "the vLLM deployment needs fp8 weights");
     let Qwen3VllmMoeParallel { attn_tp_size, ep_size, hp_size, nvl_num_gpu, gpu_name } = parallel;
-    assert_eq!((attn_tp_size, *hp_size), (ep_size, 1), "vLLM 没有 DP：attention 组就是 EP 组，hp=1");
+    assert_eq!((attn_tp_size, *hp_size), (ep_size, 1), "vLLM has no DP: the attention group is the EP group, and hp=1");
     build(model_name, model, &Parallel { attn_tp_size: *attn_tp_size, ep_size: *ep_size, hp_size: *hp_size, nvl_num_gpu: *nvl_num_gpu, gpu_name }, routing, Engine::Vllm, bridge)
 }
 
@@ -130,8 +130,8 @@ fn build(model_name: String, model: &MoeModelCfg, parallel: &Parallel, routing: 
         Engine::PointToPoint => ExpertKernels::GroupedGemm,
         Engine::Vllm => ExpertKernels::BlockScaleFp8,
     };
-    assert!(parallel.ep_size % parallel.attn_tp_size == 0, "ep {} 应是 attention tp {} 的整数倍", parallel.ep_size, parallel.attn_tp_size);
-    assert_eq!(routing.num_experts(), model.num_experts.get(), "路由分布和模型的专家数不同");
+    assert!(parallel.ep_size % parallel.attn_tp_size == 0, "ep {} should be a multiple of attention tp {}", parallel.ep_size, parallel.attn_tp_size);
+    assert_eq!(routing.num_experts(), model.num_experts.get(), "the routing distribution and the model have different expert counts");
     let attention_dp_groups = parallel.ep_size / parallel.attn_tp_size;
     let deployment = Deployment {
         attention_parallel: CommunicationGroup { rank_count: u32::from(parallel.attn_tp_size), fabric: Fabric::Nvlink },

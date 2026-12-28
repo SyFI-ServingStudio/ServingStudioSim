@@ -26,7 +26,7 @@ from typing import Any
 ALIGNMENT = 256
 
 #: Said beside such a workspace wherever it is printed.
-ZERO_ON_ENTRY = "每次发射前必须清零"
+ZERO_ON_ENTRY = "must be zeroed before every launch"
 
 HELD, FIXED, POOL = "held", "fixed", "pool"
 REGIONS = (HELD, FIXED, POOL)
@@ -400,13 +400,13 @@ def layout_text(run: Mapping[str, Any], layout: Layout) -> str:
     ratio = f"{peak / bound:.4f}" if bound else "-"
     rank = "" if run["rank"] is None else f" rank {'/'.join(map(str, run['rank']))}"
     lines = [
-        f"== {run['model']} [{run['program']}]{rank} 静态地址，对齐 {ALIGNMENT} B",
-        f"长期 {layout.peak(HELD)} B  固定共用 {layout.peak(FIXED)} B  "
-        f"可复用池 {peak} B  合计 {total} B"
-        + (f"  还有 {len(layout.unplaced)} 个未知，没有算进去" if layout.unplaced else ""),
-        f"池的下界 {bound} B（#{position} 处同时存活的字节）  峰值/下界 {ratio}",
-        f"本 rank 图的缺口: {len(run['gaps'])}",
-        f"这一批没有 kernel 碰、不占内存的张量: {len(layout.untouched)}",
+        f"== {run['model']} [{run['program']}]{rank} static addresses, aligned to {ALIGNMENT} B",
+        f"long-lived {layout.peak(HELD)} B  fixed shared {layout.peak(FIXED)} B  "
+        f"reusable pool {peak} B  total {total} B"
+        + (f"  {len(layout.unplaced)} more unknown, not counted" if layout.unplaced else ""),
+        f"lower bound of the pool {bound} B (bytes live at #{position})  peak/bound {ratio}",
+        f"gaps in this rank's graph: {len(run['gaps'])}",
+        f"tensors no kernel touches in this batch, using no memory: {len(layout.untouched)}",
     ]
     for region in REGIONS:
         lines.append(f"-- {region}")
@@ -420,7 +420,7 @@ def layout_text(run: Mapping[str, Any], layout: Layout) -> str:
                 f"{buffer.name}{span}{zeroed}"
             )
     if layout.unplaced:
-        lines.append(f"-- 没有地址: {len(layout.unplaced)}")
+        lines.append(f"-- without an address: {len(layout.unplaced)}")
         folded: dict[tuple[str, str], list[str]] = {}
         for name, why in layout.unplaced:
             plain = re.sub(r"^#\d+ ", "", re.sub(r"\blayers\.\d+\.", "layers.N.", name))

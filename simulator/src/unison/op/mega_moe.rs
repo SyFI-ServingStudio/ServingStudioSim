@@ -124,7 +124,7 @@ pub struct MegaMoeRankInputs<'a> {
 pub fn mega_moe(name: &str, ranks: &[MegaMoeRankInputs<'_>], routed_rows: RowCountSource, shared: Option<FusedSharedExperts>, shared_dtype: DType,
     experts: &ExpertGroup, report_routing_imbalance: bool) -> Vec<Tensor> {
     let activation_info = dsl::tensor_info(ranks[0].activations);
-    assert!(ranks.len() == 1 || ranks.len() == experts.rank_count as usize, "{name}: 给一个 rank 的输入，或组里每个 rank 各一份");
+    assert!(ranks.len() == 1 || ranks.len() == experts.rank_count as usize, "{name}: pass one rank's inputs, or one set per rank of the group");
     ranks.iter().for_each(|rank| dsl::expect_shape(name, rank.activations, &activation_info.shape));
     let description = MegaMoeOpDescription {
         config: MegaMoeKernelConfig {
@@ -191,7 +191,7 @@ impl BuiltOp for BuiltMegaMoeOp {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        assert_eq!(batch.rank_batches.len().max(1), self.rank_count as usize, "MegaMoE 要在带各 EP rank 批次的迭代里求值");
+        assert_eq!(batch.rank_batches.len().max(1), self.rank_count as usize, "MegaMoE must be evaluated in an iteration that has every EP rank's batch");
         // With one GPU in the EP group the batch may have no ranks: its rows are the group's rows.
         let ranks = if batch.rank_batches.is_empty() { std::slice::from_ref(batch) } else { &batch.rank_batches[..] };
         let rows = |source| ranks.iter().map(|rank_batch| rank_batch.resolve_row_count(source)).collect::<Vec<u32>>();

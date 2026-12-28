@@ -43,12 +43,18 @@ def _owned_decay(own, shape):
 @register
 class CausalConvDecode(Adapter):
     kind, backend = "gdn_causal_conv_decode", "vllm_triton"
-    supplies = ("卷积权重的值", "状态池的 slot 索引和 NULL slot 0")
-    notes = ("vLLM 的卷积原地覆盖输入（IR 的 math.decode_writes_input）；IR 的输出仍是新张量",)
+    supplies = (
+        "values of the convolution weight",
+        "slot indices of the state pool and NULL slot 0",
+    )
+    notes = (
+        "vLLM's convolution overwrites its input (math.decode_writes_input in the IR); "
+        "the IR's output is still a new tensor",
+    )
 
     def shapes(self, args):
         if args.get("num_tokens") not in (None, args["batch_size"]):
-            raise ProgramError("只支持每请求 1 个 token")
+            raise ProgramError("supports only 1 token per request")
         rows = (args["batch_size"], args["channels"])
         return {
             "input": (rows, args["dtype"]),
@@ -96,11 +102,15 @@ class CausalConvDecode(Adapter):
 @register
 class KdaRecurrentDecode(Adapter):
     kind, backend = "kda_recurrent_decode", "vllm_triton"
-    supplies = ("A_log、dt_bias 的值", "状态池的 slot 索引和 NULL slot 0", "cu_seqlens")
+    supplies = (
+        "values of A_log and dt_bias",
+        "slot indices of the state pool and NULL slot 0",
+        "cu_seqlens",
+    )
 
     def shapes(self, args):
         if args.get("num_tokens") not in (None, args["batch_size"]):
-            raise ProgramError("只支持每请求 1 个 token")
+            raise ProgramError("supports only 1 token per request")
         batch, heads, dim, dtype = (
             args["batch_size"],
             args["num_heads"],
@@ -156,17 +166,20 @@ class KdaRecurrentDecode(Adapter):
 @register
 class SigmoidGatedRmsNorm(Adapter):
     kind, backend = "sigmoid_gated_rms_norm", "vllm_fla_triton"
-    notes = ("kernel 按 [行·heads, head_dim] 归一化，输出写回输入那块存储；IR 记成新张量",)
+    notes = (
+        "the kernel normalizes [rows·heads, head_dim] and writes the output over its input; "
+        "the IR records a new tensor",
+    )
 
     def check(self, args, operands):
         if set(operands) != {"input", "gate", "weight", "output"}:
-            raise ProgramError(f"操作数是 {sorted(operands)}")
+            raise ProgramError(f"the operands are {sorted(operands)}")
         if operands["weight"].shape != (args["hidden"],):
-            raise ProgramError(f"weight 应是 [{args['hidden']}]")
+            raise ProgramError(f"weight must be [{args['hidden']}]")
         elements = args["m"] * args["hidden"]
         for name in ("input", "gate", "output"):
             if (operands[name].elements, operands[name].dtype) != (elements, args["dtype"]):
-                raise ProgramError(f"{name} 应有 {elements} 个 {args['dtype']}")
+                raise ProgramError(f"{name} must have {elements} elements of {args['dtype']}")
 
     def prepare(self, torch, args):
         from vllm.third_party.flash_linear_attention.ops.kda import rms_norm_gated
@@ -210,13 +223,14 @@ def _state_slots(torch, batch):
 class CausalConvPrefill(Adapter):
     kind, backend = "gdn_causal_conv_prefill", "vllm_triton"
     supplies = (
-        "卷积权重的值",
-        "状态池的 slot 索引和 NULL slot 0",
-        "每个序列的边界、有没有旧窗口和分块元数据（按这次迭代的请求）",
+        "values of the convolution weight",
+        "slot indices of the state pool and NULL slot 0",
+        "each sequence's bounds, whether it has an old window, and chunk metadata "
+        "(from this iteration's requests)",
     )
     notes = (
-        "一次发射处理整个批次，每个 decode 请求是长 1 的序列；"
-        "注册的 runner 把同样多的行当成一个序列",
+        "one launch handles the whole batch, each decode request a sequence of length 1; "
+        "the registered runner treats as many rows as one sequence",
     )
 
     def shapes(self, args):
@@ -315,7 +329,7 @@ class KdaStateGather(_StateCopy):
     """Gather the recurrent states for the chunk kernel into one buffer, 0 for new requests."""
 
     kind, backend = "kda_state_gather", "vllm_triton"
-    supplies = ("状态池的 slot 索引、NULL slot 0 和每个请求有没有旧状态",)
+    supplies = ("slot indices of the state pool, NULL slot 0, whether each request has old state",)
 
     def prepare_call(self, torch, call, batch):
         from vllm.model_executor.layers.mamba.ops.gather_initial_states import (
@@ -347,7 +361,7 @@ class KdaStateScatter(_StateCopy):
     """Write the chunk kernel's new states back to the state pool."""
 
     kind, backend = "kda_state_scatter", "vllm_triton"
-    supplies = ("状态池的 slot 索引",)
+    supplies = ("slot indices of the state pool",)
 
     def prepare_call(self, torch, call, batch):
         from vllm.model_executor.layers.mamba.ops.scatter_states import scatter_states
@@ -391,8 +405,11 @@ class _KdaChunkPrefill(Adapter):
 class KdaChunkPrefillTriton(_KdaChunkPrefill):
     backend = "vllm_triton"
     beta_dtype = FP32
-    supplies = ("A_log、dt_bias 的值", "每个序列的边界")
-    notes = ("chunk kernel 自己分配输出，vLLM 再拷进层的输出缓冲（merge_copy 段，不在 IR 里）",)
+    supplies = ("values of A_log and dt_bias", "the bounds of each sequence")
+    notes = (
+        "the chunk kernel allocates its output and vLLM copies it into the layer's output buffer "
+        "(segment merge_copy, not in the IR)",
+    )
 
     def prepare_call(self, torch, call, batch):
         from profiling.runners.attention import kda_chunk_prefill_vllm_triton as runner
@@ -440,10 +457,14 @@ class KdaChunkPrefillTriton(_KdaChunkPrefill):
 class KdaChunkPrefillFlashKda(_KdaChunkPrefill):
     backend = "flashkda"
     beta_dtype = BF16
-    supplies = ("A_log、dt_bias 的值", "每个序列的边界", "FlashKDA 的 workspace 和新状态的缓冲")
+    supplies = (
+        "values of A_log and dt_bias",
+        "the bounds of each sequence",
+        "FlashKDA's workspace and the buffer for the new states",
+    )
     notes = (
-        "q/k/v 按 IR 的 strided_qkv 传：真时照 vLLM 5629b2614 直接传按行有间隔的视图，"
-        "没有时先各拷贝成连续的",
+        "q/k/v follow the IR's strided_qkv: when true, views strided by row are passed directly, "
+        "as in vLLM 5629b2614; when absent, each is first copied to a contiguous tensor",
     )
 
     def check_call(self, call, operands, batch):
@@ -501,7 +522,7 @@ class KdaChunkPrefillFlashKda(_KdaChunkPrefill):
             launch(q, k, v, own.g, own.beta, own.a_log, own.dt_bias, initial_state, own.out)
             results.append((own.out.clone(), final_state.clone()))
         if not all(torch.equal(left, right) for left, right in zip(*results, strict=True)):
-            raise ProgramError("FlashKDA 对有间隔的 q/k/v 和连续的 q/k/v 结果不同")
+            raise ProgramError("FlashKDA gives different results for strided and contiguous q/k/v")
 
         def run(inputs, segment):
             pool = inputs["state"]

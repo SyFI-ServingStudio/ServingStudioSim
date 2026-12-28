@@ -48,7 +48,7 @@ fn pipeline_structure_matches_golden() {
 }
 
 #[test]
-#[ignore = "要 profile.db"]
+#[ignore = "needs profile.db"]
 fn pipeline_metrics_match_golden() {
     let mut golden = Golden::open("glm52/pipeline_metrics");
     for (pp_size, max_model_len) in [(4, 8_192), (4, 131_072), (8, 131_072), (8, 1_048_576)] {
@@ -70,7 +70,7 @@ fn pipeline_metrics_match_golden() {
 }
 
 #[test]
-#[ignore = "要 profile.db，用 --release 跑"]
+#[ignore = "needs profile.db; run with --release"]
 fn pipeline_eval_time() {
     let model = build(4, 131_072, Routing::Popularity(POPULARITY), &PerfApiBridge::new().unwrap());
     for (batch_name, group) in [batches(131_072).swap_remove(1), batches(131_072).swap_remove(7)] {

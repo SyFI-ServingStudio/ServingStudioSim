@@ -196,7 +196,7 @@ impl DeepseekV41 {
                     proposer.markov_loop(sampler);
                     plumbing::deepinfer(geometry, layout.kv_page_tokens, sampler, spec.dspark.num_draft_layers, spec.draft_tokens, spec.dspark.markov_rank);
                 }
-                (EngineLayout::DeepInfer(_), None) => panic!("DeepInfer 的 draft 要给采样器"),
+                (EngineLayout::DeepInfer(_), None) => panic!("a DeepInfer draft needs a sampler"),
             }
             let token_ids = dsl::omitted_writer("draft.prepare_token_ids", &[], geometry.row(1), DType::Fp32,
                 "writes each request's block of draft inputs: the token just sampled, then noise tokens");

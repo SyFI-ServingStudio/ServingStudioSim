@@ -48,7 +48,7 @@ pub fn moe_sink_gate_select(name: &str, router_logits: Tensor, routed_experts: u
     -> (Tensor, Tensor) {
     let info = dsl::tensor_info(router_logits);
     let logits_row_stride = info.last_fixed_dimension().get();
-    assert!(logits_row_stride >= routed_experts + shared_experts, "{name}: logits 每行应放得下全部专家");
+    assert!(logits_row_stride >= routed_experts + shared_experts, "{name}: a logits row must hold every expert");
     let op_description = MoeSinkGateSelectOpDescription {
         config: MoeSinkGateSelectKernelConfig {
             backends: Vec::new(),

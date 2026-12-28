@@ -122,7 +122,7 @@ pub(super) fn batches(max_model_len: u32) -> Vec<(&'static str, crate::contract:
 }
 
 #[test]
-#[ignore = "要 profile.db"]
+#[ignore = "needs profile.db"]
 fn tensor_parallel_metrics_match_golden() {
     let mut golden = Golden::open("glm52/tensor_parallel_metrics");
     let popularity = [(4, 8_192), (4, 65_536), (4, 131_072), (4, 262_144), (4, 524_288), (4, 1_048_576), (8, 131_072), (8, 1_048_576)];
@@ -225,7 +225,7 @@ fn mtp_structure_matches_golden() {
 }
 
 #[test]
-#[ignore = "要 profile.db"]
+#[ignore = "needs profile.db"]
 fn mtp_metrics_match_golden() {
     let mut golden = Golden::open("glm52/mtp_metrics");
     let full = Glm52MtpMode::FullIndex;
@@ -308,7 +308,7 @@ fn dflash2_structure_matches_golden() {
 }
 
 #[test]
-#[ignore = "要 profile.db"]
+#[ignore = "needs profile.db"]
 fn dflash2_metrics_match_golden() {
     let mut golden = Golden::open("glm52/dflash2_metrics");
     let mut deployments: Vec<_> = [8_192, 16_384, 131_072, 1_048_576].map(|max_model_len| (max_model_len, Dflash2DraftChain::default())).to_vec();
@@ -329,7 +329,7 @@ fn dflash2_metrics_match_golden() {
 }
 
 #[test]
-#[ignore = "要 profile.db，用 --release 跑"]
+#[ignore = "needs profile.db; run with --release"]
 fn eval_time() {
     let bridge = PerfApiBridge::new().unwrap();
     let model = build_iterwise(4, 131_072, Routing::Popularity(POPULARITY_LONG), &bridge);

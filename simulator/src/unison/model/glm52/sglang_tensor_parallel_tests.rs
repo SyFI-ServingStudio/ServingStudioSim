@@ -56,7 +56,7 @@ fn sglang_rejects_the_same_inputs() {
 }
 
 #[test]
-#[ignore = "要 profile.db"]
+#[ignore = "needs profile.db"]
 fn sglang_metrics_match_golden() {
     let mut golden = Golden::open("glm52/sglang_metrics");
     let deployments = [4_u16, 8].into_iter().flat_map(|tp_size| [8_192_u32, 65_536, 131_072, 262_144, 524_288, 1_048_576].map(|max_model_len| (tp_size, max_model_len)));
@@ -82,7 +82,7 @@ fn all_batches(max_model_len: u32) -> Vec<(&'static str, Vec<ArchGroupInput>)> {
 }
 
 #[test]
-#[ignore = "要 profile.db，用 --release 跑"]
+#[ignore = "needs profile.db; run with --release"]
 fn sglang_eval_time() {
     let batches = all_batches(131_072);
     deployment(4, 131_072, Glm52MtpMode::Off, Routing::Popularity(POPULARITY), &PerfApiBridge::new().unwrap()).print_eval_time(&[&batches[1], &batches[7]]);

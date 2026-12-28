@@ -113,7 +113,7 @@ impl<Batches: PipelineBatches> Pipeline<Batches> {
 
     /// The cache of the tightest stage: the one with the most bytes per token.
     pub fn pipeline_kv_cache_layout(&self) -> KvCacheLayout {
-        self.stage_kv_cache_layouts().max_by_key(|layout| layout.per_token_bytes()).expect("至少一个 stage").clone()
+        self.stage_kv_cache_layouts().max_by_key(|layout| layout.per_token_bytes()).expect("at least one stage").clone()
     }
 
     pub fn pipeline_kv_shares(&self) -> PipelineKvShares {
@@ -186,11 +186,11 @@ impl<Batches: PipelineBatches> IterwiseUnifiedModel for PipelineStage<Batches> {
         self.batches.iteration_batch(input).map(drop)
     }
     fn eval_iter(&self, input: &UnifiedArchInput, slots: &mut Vec<LeafMetrics>, scratch: &mut Vec<LeafMetrics>) -> LeafMetrics {
-        self.forward.eval(&self.batches.iteration_batch(input).expect("输入不合部署的规则"), slots, scratch)
+        self.forward.eval(&self.batches.iteration_batch(input).expect("the input breaks the deployment's rules"), slots, scratch)
     }
     fn eval_iter_with_inputs(&self, input: &UnifiedArchInput, slots: &mut Vec<LeafMetrics>, scratch: &mut Vec<LeafMetrics>, inputs: &mut Vec<SlotInput>) -> LeafMetrics {
         inputs.clear();
-        self.forward.eval_with_inputs(&self.batches.iteration_batch(input).expect("输入不合部署的规则"), slots, scratch, inputs)
+        self.forward.eval_with_inputs(&self.batches.iteration_batch(input).expect("the input breaks the deployment's rules"), slots, scratch, inputs)
     }
     fn cost_log_manifest(&self) -> CostManifest {
         self.forward.labeled_manifest(&self.label)

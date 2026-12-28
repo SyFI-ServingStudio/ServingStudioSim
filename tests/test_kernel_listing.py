@@ -91,9 +91,10 @@ def test_a_read_out_of_a_rank_region_says_what_it_stands_for() -> None:
         call = _call("add", reads=[{**_tensor("routed"), "from_rank": source}])
         return "\n".join(kernel_listing.call_lines(call))
 
-    assert "每个 rank 读自己的" in text("own")
-    assert "一个 rank 代表全部: only one is priced" in text("representative", "only one is priced")
-    assert "含义未声明" in text("undeclared")
+    assert "each rank reads its own" in text("own")
+    representative = text("representative", "only one is priced")
+    assert "one rank stands for all: only one is priced" in representative
+    assert "meaning not declared" in text("undeclared")
     assert "rank" not in text("named")
 
 
@@ -103,10 +104,10 @@ def test_one_rank_is_a_graph_with_its_gaps() -> None:
     gaps = [{"call": "add", "layer": n, "tensor": f"layers.{n}.x", "why": "lost"} for n in (0, 1)]
     text = kernel_listing.run_text({**_run(calls), "rank": [1], "gaps": gaps}, calls)
     assert (
-        "rank1.routed[8×4] bf16 (本 rank 自己的，录制里写的是 rank0.routed) ← #0 L0.expert@r1"
-        in text
+        "rank1.routed[8×4] bf16 (this rank's own; the recording names rank0.routed) "
+        "← #0 L0.expert@r1" in text
     )
-    assert "缺口: 2" in text and "add (layer 0-1) reads layers.N.x: lost" in text
+    assert "gaps: 2" in text and "add (layer 0-1) reads layers.N.x: lost" in text
 
 
 def test_approximations_are_printed_one_by_one() -> None:
@@ -115,7 +116,8 @@ def test_approximations_are_printed_one_by_one() -> None:
         {"call": "norm", "kind": "undefined", "reason": "no such kernel"},
     ]
     text = "\n".join(kernel_listing.call_lines(_call("add", approximations=marks)))
-    assert "近似，只借用计价: borrowed" in text and "不能照着写引擎: norm: no such kernel" in text
+    assert "only the price is borrowed: borrowed" in text
+    assert "do not write an engine from it: norm: no such kernel" in text
 
 
 # ── every model ──

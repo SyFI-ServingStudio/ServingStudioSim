@@ -76,10 +76,10 @@ impl ShardingPlan {
     fn sharded(&self, name: &str, full_shape: Vec<Dim>, shard_count: u32) -> ShardedParameter {
         let elements: u64 = full_shape.iter().map(|dim| u64::from(dim.get())).product();
         if elements % u64::from(shard_count) != 0 {
-            self.errors.borrow_mut().push(format!("{name}：{elements} 个元素不能被 {shard_count} 个分片整除"));
+            self.errors.borrow_mut().push(format!("{name}: {elements} elements are not divisible by {shard_count} shards"));
         }
         let shard_elements = u32::try_from(elements / u64::from(shard_count))
-            .unwrap_or_else(|_| panic!("{name}：分片 {} 个元素超过 Dim（u32）的范围", elements / u64::from(shard_count)));
+            .unwrap_or_else(|_| panic!("{name}: a shard of {} elements exceeds the range of Dim (u32)", elements / u64::from(shard_count)));
         let shard = dsl::parameter(&format!("{name}.shard"), vec![Dim::lit(shard_elements)], DType::Bf16);
         ShardedParameter { shard, full_shape }
     }

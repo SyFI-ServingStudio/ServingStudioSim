@@ -58,7 +58,7 @@ pub fn hc_gate_mix(name: &str, normed_streams: Tensor, gate: Tensor, stream_coun
 pub fn grouped_rms_norm(name: &str, input: Tensor, weight: Tensor) -> Tensor {
     let info = dsl::tensor_info(input);
     let (group_count, group_width) = weight_groups(weight);
-    assert_eq!(info.last_fixed_dimension().get(), group_count * group_width.get(), "{name}: 输入宽度应为段数·段宽");
+    assert_eq!(info.last_fixed_dimension().get(), group_count * group_width.get(), "{name}: the input must be group count · group width wide");
     let op_description = GroupedRmsNormOpDescription {
         config: GroupedRmsNormKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), hidden_size: group_width, num_groups: group_count, hidden_dtype: info.dtype },
         row_count_source: info.row_count_source(),
@@ -80,7 +80,7 @@ pub fn scaled_silu(name: &str, input: Tensor) -> Tensor {
 
 fn weight_groups(weight: Tensor) -> (u32, Dim) {
     let info = dsl::tensor_info(weight);
-    let [group_count, group_width] = info.shape.as_slice() else { panic!("{} 应为 [段数, 段宽]", info.name) };
+    let [group_count, group_width] = info.shape.as_slice() else { panic!("{} must be [group count, group width]", info.name) };
     (group_count.fixed().get(), group_width.fixed().clone())
 }
 
@@ -95,7 +95,7 @@ impl<Spec> StreamOpDescription<Spec> {
     fn new(name: &str, streams: Tensor, stream_count: u32) -> Self {
         let info = dsl::tensor_info(streams);
         let width = info.last_fixed_dimension().clone();
-        assert_eq!(width.get() % stream_count, 0, "{name}: 流的宽度 {} 不是路数 {stream_count} 的整数倍", width.get());
+        assert_eq!(width.get() % stream_count, 0, "{name}: stream width {} is not a multiple of the stream count {stream_count}", width.get());
         StreamOpDescription {
             config: MhcRmsNormKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), hidden_size: width / stream_count, hc_mult: stream_count, hidden_dtype: info.dtype },
             row_count_source: info.row_count_source(),

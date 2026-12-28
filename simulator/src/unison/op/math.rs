@@ -220,48 +220,62 @@ impl OpMath {
     pub fn note(&self) -> Option<&'static str> {
         Some(match self {
             OpMath::LayerNorm { reduction: ReductionKernel::Persistent, .. } =>
-                "persistent reduction：weight 和 bias 传 torch.nn.Parameter，否则 torch.compile 生成循环 reduction，末位不同。XBLOCK 由自动调优选（候选 1、8、32），\
-                 引擎的结果等价于 XBLOCK=1，8 和 32 差末位",
-            OpMath::CopyStreams { .. } => "mHC 的展开：每份都是同一个词向量，没有权重，也不除以份数",
-            OpMath::MeanOfStreams { .. } => "mHC 的收缩：几路取算术平均，没有权重",
-            OpMath::GatherPools { .. } => "这一迭代的 prefill 行数少于 tokens_per_pool 时，引擎不发射这次取数，也不写池",
+                "persistent reduction: pass weight and bias as torch.nn.Parameter, otherwise torch.compile generates a looping reduction that differs in the \
+                 last bits. Autotuning picks XBLOCK (candidates 1, 8, 32); the engine's result equals XBLOCK=1, and 8 and 32 differ in the last bits",
+            OpMath::CopyStreams { .. } => "mHC's expansion: every copy is the same token embedding, without weights and without dividing by the number of copies",
+            OpMath::MeanOfStreams { .. } => "mHC's contraction: the arithmetic mean of the streams, without weights",
+            OpMath::GatherPools { .. } => "when the iteration has fewer prefill rows than tokens_per_pool, the engine launches neither this gather nor the pool write",
             OpMath::WritePools(_) =>
-                "只写整池都在这一段里的池。续接的 chunk 起点不在池边界上时，跨过起点的那个池不写，也不会用 tail_cache 里的旧 key 补；引擎假定 chunk 起点对齐到池边界。\
-                 pools_per_page 是计价用的页大小；引擎每页多少个池看 pool_cache 的第二维（block_size / tokens_per_pool）",
+                "writes only pools that lie entirely in this chunk. When a continued chunk does not start on a pool boundary, the pool across its start is not \
+                 written, nor completed from old keys in tail_cache; the engine assumes chunks start on pool boundaries. \
+                 pools_per_page is the page size used for pricing; the engine's pools per page is pool_cache's second dimension (block_size / tokens_per_pool)",
             OpMath::SeedPoolTail { .. } =>
-                "按请求写，不管 chunk 起点是否对齐。只有 1 个 token 的新请求在 DSA 里算 decode 行（走 update_pools），在 KDA 里算 prefill 行",
+                "written per request, whether or not the chunk start is aligned. A new request with only 1 token is a decode row in DSA (update_pools handles \
+                 it) and a prefill row in KDA",
             OpMath::UpdatePools(_) =>
-                "先写 tail_cache 再判断是否凑满一池。只有 1 个 token 的新请求在 DSA 里也算 decode 行，走这里；在 KDA 里它算 prefill 行。\
-                 pools_per_page 是计价用的页大小；引擎每页多少个池看 pool_cache 的第二维（block_size / tokens_per_pool）",
-            OpMath::ClearTokenIndices { .. } => "每次迭代都要重填：缓冲由各层轮流用",
-            OpMath::ToInt64 { .. } => "IR 的 dtype 没有整数，借 fp32 表示：输入 int32 一个数一列，输出 int64 一个数两列",
-            OpMath::WriteCausalIndices { .. } => "四次发射：arange(列数)；广播拷进每一行；mask = 列号 > 位置；mask 处填 −1",
+                "writes tail_cache first, then checks whether a pool is full. A new request with only 1 token is also a decode row in DSA and is handled here; \
+                 in KDA it is a prefill row. \
+                 pools_per_page is the page size used for pricing; the engine's pools per page is pool_cache's second dimension (block_size / tokens_per_pool)",
+            OpMath::ClearTokenIndices { .. } => "refilled in every iteration: the layers take turns using the buffer",
+            OpMath::ToInt64 { .. } => "the IR's dtypes have no integers, so fp32 stands in: the int32 input has one column per number, the int64 output two",
+            OpMath::WriteCausalIndices { .. } => "four launches: arange(columns); broadcast copy to every row; mask = column index > position; fill −1 where mask is set",
             OpMath::DenseAttention { returns_lse: true, .. } =>
-                "vLLM 的 logsumexp 存成 [heads, 行]，和 IR 的 [行, heads] 转置。没有前文的请求在 CachedPrefix 那次里 key 数是 0，logsumexp 是 −inf",
-            OpMath::GatherLatentCache { .. } => "输出把各请求的前文首尾相接，请求次序同 prefill_chunk_pairs；前文的 key 和 value 由同一个 kv_b_proj 现算，cache 里只有 latent",
-            OpMath::MergeByLogsumexp => "引擎把 +inf 的 logsumexp 当 −inf（空的 key 集合）；两边都是 −inf 时输出 0",
+                "vLLM stores the logsumexp as [heads, rows], the transpose of the IR's [rows, heads]. In the CachedPrefix launch a request without a prefix has \
+                 0 keys and its logsumexp is −inf",
+            OpMath::GatherLatentCache { .. } => "the output joins the requests' prefixes end to end, in the order of prefill_chunk_pairs; the prefix keys and values are computed from it by the same \
+                 kv_b_proj, because the cache only holds latents",
+            OpMath::MergeByLogsumexp => "the engine treats a logsumexp of +inf as −inf (an empty key set); when both sides are −inf the output is 0",
             OpMath::SelectShardRows { .. } =>
-                "行数按每个请求 ⌈len / rank_count⌉ 给，是各 rank 里最多的；真实行数是自己两块之和，照 query_shard_exchange 的 math 算。\
-                 每行所属的请求、请求的 query 起止、每行的位置也要按选出的行重算：引擎先用原来的 query 起止给每个选出的行查出请求，\
-                 位置 = 行号 + 请求的上下文长度 − 请求最后一行的行号 − 1，再按选出的行给每个请求重算起止。key 仍是请求的全部池，不分片",
+                "the row count is ⌈len / rank_count⌉ per request, the most of any rank; the real count is the sum of the rank's two blocks, as in \
+                 query_shard_exchange's math. Each row's request, each request's query start and end, and each row's position must also be recomputed for the \
+                 selected rows: the engine first uses the old query starts and ends to find each selected row's request, with \
+                 position = row index + the request's context length − the row index of the request's last row − 1, then recomputes each request's start and end \
+                 over the selected rows. The keys are still all of the request's pools, not sharded",
             OpMath::SparseMla { rows: SparseMlaRows::PrefillShard, .. } =>
-                "把选中的 token 换成 cache 下标时，每行的请求号要取这个 rank 的行：req_id_per_token[decode 行数 + 本 rank 的行号]，行号从第一个 prefill 行数起\
-                 （顶层 query_sharding 的 rows_by_rank）。照抄整批前几行的请求号会读到别的请求的 cache，不报错。page table 仍是整批请求的，不重排；\
-                 token_indices 已经按本 rank 的行排好，从下标缓冲的第（decode 行数）行起",
+                "when mapping selected tokens to cache indices, take each row's request index from this rank's rows: req_id_per_token[decode rows + this rank's \
+                 row index], where the row index counts from the first prefill row (rows_by_rank in the top-level query_sharding). Using the request indices of \
+                 the batch's first rows reads other requests' cache without an error. The page table is still the whole batch's, not reordered; \
+                 token_indices is already ordered by this rank's rows, starting at row (decode rows) of the index buffer",
             OpMath::QueryShardExchange { direction: QueryShardExchange::HeadsToTokens, .. } =>
-                "引擎的 shard_q(q, metadata) 收整批的 query，返回两个：decode 行的 query（q 开头的视图，仍按头分片）和这里的输出。\
-                 metadata.token_ids 和 local_token_ids 从第一个 prefill 行数起，不是整批的行号。\
-                 输出是各层共用的交换缓冲的视图，下一次同方向的交换会覆盖它，要留到以后就先拷走（缓冲见顶层 query_sharding.exchange_buffers）。\
-                 对称内存上的一个 kernel，前后各一次 barrier（计价的那一行含两次 barrier），发送方直接写进对方的缓冲。没有对称内存时引擎退回 NCCL all-to-all",
+                "the engine's shard_q(q, metadata) takes the whole batch's query and returns two tensors: the decode rows' query (a view of the start of q, still \
+                 sharded by head) and the output here. metadata.token_ids and local_token_ids count from the first prefill row, not from the batch's first row. \
+                 The output is a view of an exchange buffer all layers share, and the next exchange in the same direction overwrites it: copy it first to keep \
+                 it (for the buffers see the top-level query_sharding.exchange_buffers). It is one kernel on symmetric memory with a barrier before and after \
+                 (the row used for pricing includes both barriers); the sender writes directly into the peer's buffer. Without symmetric memory the engine \
+                 falls back to an NCCL all-to-all",
             OpMath::QueryShardExchange { direction: QueryShardExchange::TokensToHeads, .. } =>
-                "引擎的 unshard_out(out, metadata, decode_out)：out 是本 rank 的 prefill 行，第三个参数是 decode 行那次稀疏 attention 的输出，没有 decode 行时传 None。\
-                 它返回整批的行，decode 行在前；decode_out 的拷贝也在它里面做，IR 把那次拷贝单列成后面的 decode_output_copy，直接调 unshard_out 时不要再拷一次。\
-                 这里的输出在那次拷贝之前只有 prefill 行有内容。输出同样是共用缓冲的视图，下一次同方向的交换会覆盖。也含前后两次 barrier",
+                "the engine's unshard_out(out, metadata, decode_out): out is this rank's prefill rows; the third argument is the output of the decode rows' \
+                 sparse attention, or None without decode rows. It returns the whole batch's rows, decode rows first, and also copies decode_out itself. The IR \
+                 lists that copy separately as the later decode_output_copy, so do not copy again when calling unshard_out directly. Before that copy, only the \
+                 prefill rows of the output here have content. The output is also a view of a shared buffer that the next exchange in the same direction \
+                 overwrites. It also includes the barriers before and after",
             OpMath::AllGatherColumns { .. } =>
-                "引擎发射的是 NCCL all-gather（dist.all_gather_into_tensor）。计价没有它的行，用消息减半的 all_reduce 代替，所以 slot 的 kind 是 all_reduce：不要照着发 all-reduce。\
-                 收来的内存次序是一个 rank 接一个 rank，超过一行时要再拷一次才是这里写的 shape",
-            OpMath::GatheredRanksToRows { .. } => "引擎的 movedim(0, 1).reshape(…)：源不连续，是一次 bf16 的跨步拷贝；只有一行时 reshape 不拷贝，不发射",
-            OpMath::WriteLatentCache { .. } => "在 q 吸收之前发射，decode 和 prefill 行一次写完；稀疏 attention 会读到这一迭代写的行",
+                "the engine launches an NCCL all-gather (dist.all_gather_into_tensor). Pricing has no row for it and uses an all_reduce with half the message \
+                 instead, which is why the slot's kind is all_reduce: do not launch an all-reduce because of it. The data arrives in memory one rank after \
+                 another; with more than one row, another copy is needed to get the shape written here",
+            OpMath::GatheredRanksToRows { .. } => "the engine's movedim(0, 1).reshape(…): the source is not contiguous, so this is one strided bf16 copy; with a single row reshape does not copy \
+                 and nothing launches",
+            OpMath::WriteLatentCache { .. } => "launches before q's absorption and writes decode and prefill rows together; the sparse attention reads the rows written in this iteration",
             _ => return None,
         })
     }

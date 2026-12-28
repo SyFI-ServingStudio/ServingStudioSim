@@ -34,9 +34,9 @@ pub fn attention(name: &str, query: Tensor, key: Tensor, value: Tensor, heads: &
     let query_info = dsl::tensor_info(query);
     let query_width = heads.query_heads.get() * heads.head_dim.get();
     let kv_width = heads.kv_heads.get() * heads.head_dim.get();
-    assert_eq!(query_info.last_fixed_dimension().get(), query_width, "{name}: {} 的宽度应为 query_heads·head_dim", query_info.name);
-    assert_eq!(dsl::tensor_info(key).last_fixed_dimension().get(), kv_width, "{name}: key 的宽度应为 kv_heads·head_dim");
-    assert_eq!(dsl::tensor_info(value).last_fixed_dimension().get(), kv_width, "{name}: value 的宽度应为 kv_heads·head_dim");
+    assert_eq!(query_info.last_fixed_dimension().get(), query_width, "{name}: width of {} should be query_heads·head_dim", query_info.name);
+    assert_eq!(dsl::tensor_info(key).last_fixed_dimension().get(), kv_width, "{name}: key width should be kv_heads·head_dim");
+    assert_eq!(dsl::tensor_info(value).last_fixed_dimension().get(), kv_width, "{name}: value width should be kv_heads·head_dim");
     let is_fp8_cache = matches!(cache.dtype, DType::Fp8E4m3 | DType::Fp8E5m2);
     let op_description = AttentionOpDescription {
         config: FlashInferAttentionConfig {
@@ -79,7 +79,7 @@ impl OpDescription for AttentionOpDescription {
         if prefill_backends != decode_backends {
             return Err(BuildError::InvalidProgram {
                 program: name,
-                reason: format!("FlashInfer attention 的 prefill 和 decode 共用一组候选 backend，部署给的不同：prefill {prefill_backends:?}，decode {decode_backends:?}"),
+                reason: format!("FlashInfer attention shares one list of candidate backends between prefill and decode, but the deployment gives different ones: prefill {prefill_backends:?}, decode {decode_backends:?}"),
             });
         }
         config.backends = prefill_backends;

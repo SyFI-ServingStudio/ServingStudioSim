@@ -32,7 +32,7 @@ fn uniform_demand(model: &ErgoModelCfg) -> ExpertDemand {
 /// The recorded routing of the public presets (`presets/public/Ergo`). MegaMoE rows in profile_db: k = 8, at most 1024 rows per rank, were
 /// measured with it; k = 0 with uniform popularity. rows_per_request is k + 1.
 fn corpus_demand(model: &ErgoModelCfg, rows_per_request: u32) -> ExpertDemand {
-    let hub = std::env::var("HF_HUB_CACHE").expect("HF_HUB_CACHE 指向存着 UW-SyFI/servingstudio-workload 的 hub cache");
+    let hub = std::env::var("HF_HUB_CACHE").expect("HF_HUB_CACHE must point to a hub cache with UW-SyFI/servingstudio-workload");
     let manifest = Path::new(&hub).join("datasets--UW-SyFI--servingstudio-workload/snapshots/e4bdbd1ecbea4b5b962b3a2b9f5a5da6e235de2b")
         .join("ergo_mxfp4/vllm_dspark_k8/diverse_100/capture/20261202/manifest.json");
     ExpertDemand::corpus(manifest.to_str().unwrap(), rows_per_request, 0..model.num_moe_layers() as usize).unwrap()
@@ -82,7 +82,7 @@ fn unless_rows_are_missing<Model>(name: &str, built: Result<Model, BuildError>) 
     match built {
         Ok(model) => Some(model),
         Err(BuildError::MissingEntry { kind, backend, spec }) => {
-            println!("{name} 建不出来：缺 {kind} / {backend} {spec:?}");
+            println!("{name} cannot be built: missing {kind} / {backend} {spec:?}");
             None
         }
         Err(error) => panic!("{name}: {error:?}"),
@@ -260,7 +260,7 @@ fn compare_pipelines(golden: &mut Golden, bridge: &PerfApiBridge, demand: &Exper
 fn root_label(root: &CostNode) -> &str {
     match root {
         CostNode::Labeled { label, .. } => label,
-        _ => panic!("树根没有标签"),
+        _ => panic!("the tree's root has no label"),
     }
 }
 
@@ -288,7 +288,7 @@ fn structure_matches_golden_without_draft() {
 }
 
 #[test]
-#[ignore = "需要 profile_db 和录制的路由：HF_HUB_CACHE=<hub> PYTHONPATH=<worktree> cargo test --lib unison::model::ergo -- --ignored"]
+#[ignore = "needs profile_db and the recorded routing: HF_HUB_CACHE=<hub> PYTHONPATH=<worktree> cargo test --lib unison::model::ergo -- --ignored"]
 fn metrics_match_golden_without_draft() {
     let mut golden = Golden::open("ergo/metrics_without_draft");
     compare_without_draft(&mut golden, &PerfApiBridge::new().unwrap(), &uniform_demand(&load_target()));
@@ -308,7 +308,7 @@ fn structure_matches_golden_with_draft() {
 }
 
 #[test]
-#[ignore = "需要 profile_db"]
+#[ignore = "needs profile_db"]
 fn metrics_match_golden_with_draft() {
     let mut golden = Golden::open("ergo/metrics_with_draft");
     let bridge = PerfApiBridge::new().unwrap();
@@ -325,7 +325,7 @@ fn pipeline_structure_matches_golden() {
 }
 
 #[test]
-#[ignore = "需要 profile_db"]
+#[ignore = "needs profile_db"]
 fn pipeline_metrics_match_golden() {
     let mut golden = Golden::open("ergo/pipeline_metrics");
     compare_pipelines(&mut golden, &PerfApiBridge::new().unwrap(), &uniform_demand(&load_target()));
@@ -342,12 +342,12 @@ fn rejects_invalid_inputs_and_deployments() {
 
     let model = build("ergo".into(), &target, None, parallel(8, 1, 0), &demand, folding, &bridge).unwrap();
     for (index, input) in rejected_iterwise_inputs().iter().enumerate() {
-        assert!(IterwiseUnifiedModel::check_input(&model, input).is_err(), "输入 {index}");
+        assert!(IterwiseUnifiedModel::check_input(&model, input).is_err(), "input {index}");
     }
     let model = build("ergo".into(), &target, Some(&draft), parallel(8, 1, 8), &demand, folding, &bridge).unwrap();
     let wrong_depth = speculative_input(&[Group { prefills: vec![], decodes: vec![(100, 8)] }], 7);
     for (index, input) in rejected_groups().iter().map(|groups| speculative_input(groups, 8)).chain([wrong_depth]).enumerate() {
-        assert!(SpeculativeUnifiedModel::check_input(&model, &input).is_err(), "投机输入 {index}");
+        assert!(SpeculativeUnifiedModel::check_input(&model, &input).is_err(), "speculative input {index}");
     }
 
     for (tp, dp) in [(0, 1), (1, 0), (3, 1), (16, 1), (1, 3)] {
@@ -366,7 +366,7 @@ fn rejects_invalid_inputs_and_deployments() {
 
 /// Time of one evaluation: the two alternate and each takes its median. Run with release.
 #[test]
-#[ignore = "计时，需要 profile_db 和 release"]
+#[ignore = "timing; needs profile_db and --release"]
 fn evaluation_time() {
     fn print_iterwise(name: &str, model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInput) {
         println!("TIME {name:16} slots {}  median {:.2} us", model.cost_log_manifest().slots.len(), median_eval_us(model, input));

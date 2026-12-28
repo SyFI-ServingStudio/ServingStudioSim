@@ -52,16 +52,16 @@ impl ExpertParallelGroup {
 
 /// All ranks' row counts must be the same symbol (one tensor per rank, with equal shapes).
 fn rank_rows(name: &str, per_rank: &[Tensor], group: &ExpertParallelGroup) -> RowCountSource {
-    assert_eq!(per_rank.len(), group.rank_count as usize, "{name}: 每个 DP rank 一个张量");
+    assert_eq!(per_rank.len(), group.rank_count as usize, "{name}: pass one tensor per DP rank");
     let row_count_source = dsl::tensor_info(per_rank[0]).row_count_source();
     for &value in per_rank {
-        assert_eq!(dsl::tensor_info(value).shape, dsl::tensor_info(per_rank[0]).shape, "{name}: 各 rank 的张量形状不同");
+        assert_eq!(dsl::tensor_info(value).shape, dsl::tensor_info(per_rank[0]).shape, "{name}: the ranks' tensors have different shapes");
     }
     row_count_source
 }
 
 fn per_rank_tokens(batch: &IterationBatch, row_count_source: RowCountSource) -> MoeEpCollectiveKernelInput {
-    assert!(!batch.rank_batches.is_empty(), "EP 通信要在带各 rank 批次的迭代里求值");
+    assert!(!batch.rank_batches.is_empty(), "EP communication must be evaluated in an iteration that has every rank's batch");
     MoeEpCollectiveKernelInput {
         per_rank_tokens: batch.rank_batches.iter().map(|rank_batch| rank_batch.resolve_row_count(row_count_source)).collect(),
     }
@@ -81,7 +81,7 @@ fn gathered_output(name: String, like: Tensor) -> NewOutput {
 /// fp32 router logits [rows, experts] to every rank. Returns (gathered activations, gathered logits), both [GatheredTokens, …].
 pub fn moe_ep_all_gather(name: &str, activations: &[Tensor], router_logits: &[Tensor], group: &ExpertParallelGroup) -> (Tensor, Tensor) {
     let row_count_source = rank_rows(name, activations, group);
-    assert_eq!(rank_rows(name, router_logits, group), row_count_source, "{name}: 激活和 logits 的行数不同");
+    assert_eq!(rank_rows(name, router_logits, group), row_count_source, "{name}: activations and logits have different row counts");
     let (activation_info, logits_info) = (dsl::tensor_info(activations[0]), dsl::tensor_info(router_logits[0]));
     let op_description = MoeEpAllGatherOpDescription {
         config: MoeEpAllGatherKernelConfig {
@@ -144,11 +144,11 @@ impl BuiltOp for BuiltMoeEpAllGatherOp {
 pub fn moe_ep_quantized_all_gather(name: &str, activations: &[Tensor], topk_weights: &[Tensor], topk_ids: &[Tensor],
     group: &ExpertParallelGroup) -> (Tensor, Tensor, Tensor) {
     let row_count_source = rank_rows(name, activations, group);
-    assert_eq!(rank_rows(name, topk_weights, group), row_count_source, "{name}: 激活和 top-k 权重的行数不同");
-    assert_eq!(rank_rows(name, topk_ids, group), row_count_source, "{name}: 激活和 top-k ID 的行数不同");
+    assert_eq!(rank_rows(name, topk_weights, group), row_count_source, "{name}: activations and top-k weights have different row counts");
+    assert_eq!(rank_rows(name, topk_ids, group), row_count_source, "{name}: activations and top-k IDs have different row counts");
     let activation_info = dsl::tensor_info(activations[0]);
     let top_k = dsl::tensor_info(topk_weights[0]).last_fixed_dimension().clone();
-    assert_eq!(dsl::tensor_info(topk_ids[0]).last_fixed_dimension(), &top_k, "{name}: top-k 权重和 ID 的宽度不同");
+    assert_eq!(dsl::tensor_info(topk_ids[0]).last_fixed_dimension(), &top_k, "{name}: top-k weights and IDs have different widths");
     let op_description = MoeEpQuantizedAllGatherOpDescription {
         config: MoeEpQuantizedAllGatherKernelConfig {
             backends: Vec::new(),
@@ -214,7 +214,7 @@ impl BuiltOp for BuiltMoeEpQuantizedAllGatherOp {
 /// own batch). The same launch as [`row_reduce_scatter`](crate::unison::op::row_reduce_scatter), which returns only one rank's rows.
 pub fn moe_ep_reduce_scatter(name: &str, partial_outputs: &[Tensor], rank_row_count_source: RowCountSource, group: &ExpertParallelGroup) -> Vec<Tensor> {
     let partial_info = dsl::tensor_info(partial_outputs[0]);
-    assert_eq!(partial_info.row_count_source(), RowCountSource::GatheredTokens, "{name}: 部分输出应为收齐的行");
+    assert_eq!(partial_info.row_count_source(), RowCountSource::GatheredTokens, "{name}: the partial outputs must have the gathered rows");
     let op_description = RowReduceScatterOpDescription {
         config: MoeEpReduceScatterKernelConfig {
             backends: Vec::new(),
@@ -256,15 +256,15 @@ pub fn gathered_fused_moe(name: &str, quantized: Tensor, activation_dtype: DType
     let hidden = quantized_info.last_fixed_dimension().clone();
     let gate_up_info = dsl::tensor_info(weights.gate_up);
     let down_info = dsl::tensor_info(weights.down);
-    let [local_experts, double_intermediate, weight_hidden] = gate_up_info.shape.as_slice() else { panic!("{name}: gate_up 应为三维") };
-    assert_eq!(weight_hidden.fixed(), &hidden, "{name}: gate_up 的 hidden 与输入不符");
+    let [local_experts, double_intermediate, weight_hidden] = gate_up_info.shape.as_slice() else { panic!("{name}: gate_up must have three dimensions") };
+    assert_eq!(weight_hidden.fixed(), &hidden, "{name}: gate_up's hidden differs from the input's");
     let intermediate = down_info.shape[2].fixed().clone();
-    assert_eq!(double_intermediate.fixed().get(), 2 * intermediate.get(), "{name}: gate_up 宽度应为 2·intermediate");
+    assert_eq!(double_intermediate.fixed().get(), 2 * intermediate.get(), "{name}: gate_up must be 2·intermediate wide");
     for &routing_input in routing_inputs {
         let routing_info = dsl::tensor_info(routing_input);
-        assert_eq!(routing_info.row_count_source(), row_count_source, "{name}: 路由输入的行数与激活不同");
+        assert_eq!(routing_info.row_count_source(), row_count_source, "{name}: the routing input's row count differs from the activation's");
         let width = routing_info.last_fixed_dimension().get();
-        assert!(width == routing.num_experts.get() || width == routing.top_k, "{name}: 路由输入宽度应为专家数（logits）或 top_k（预选）");
+        assert!(width == routing.num_experts.get() || width == routing.top_k, "{name}: the routing input must be as wide as the expert count (logits) or top_k (already selected)");
     }
     let op_description = GatheredFusedMoeOpDescription {
         config: Nvfp4FusedMoeKernelConfig {
@@ -347,7 +347,7 @@ pub fn grouped_topk_select(name: &str, router_logits: Tensor, score_bias: Tensor
     let top_k = Dim::param("top_k", routing.top_k);
     let logits_info = dsl::tensor_info(router_logits);
     let bias_info = dsl::tensor_info(score_bias);
-    assert_eq!(bias_info.shape.as_slice(), &[Extent::Fixed(logits_info.last_fixed_dimension().clone())], "{name}: bias 应为 [experts]");
+    assert_eq!(bias_info.shape.as_slice(), &[Extent::Fixed(logits_info.last_fixed_dimension().clone())], "{name}: bias must be [experts]");
     let logits_row_bytes = logits_info.last_fixed_dimension().clone() * logits_info.dtype.size_bytes();
     let bias_row_bytes = bias_info.shape[0].fixed().clone() * bias_info.dtype.size_bytes();
     let (weight_bytes, id_bytes) = (DType::Fp32.size_bytes(), 4);

@@ -36,7 +36,7 @@ pub(super) fn corpus_demand(capture: &str, verify_width: u32) -> ExpertDemand {
         .or_else(|_| std::env::var("HF_HOME").map(|home| format!("{home}/hub")))
         .unwrap_or_else(|_| format!("{}/.cache/huggingface/hub", std::env::var("HOME").unwrap()));
     let path = format!("{hub_cache}/datasets--UW-SyFI--servingstudio-workload/snapshots/{capture}/manifest.json");
-    ExpertDemand::corpus(&path, verify_width, 0..40).unwrap_or_else(|error| panic!("读不到路由 corpus {path}：{error:#}"))
+    ExpertDemand::corpus(&path, verify_width, 0..40).unwrap_or_else(|error| panic!("cannot read the routing corpus {path}: {error:#}"))
 }
 
 pub(super) const TARGET_CAPTURE: &str = "c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/deepseek_v41_flash/vllm/diverse_100/capture/20260924";
@@ -325,35 +325,35 @@ fn metrics_match(name: &str, cases: Vec<Case>) {
             check_launches(&context, &model.compiled, &model.rules().iteration_batch(&batch).unwrap(), &actual, priced);
             let exact = exact_totals(&actual.tree.root, &actual.slots)[0];
             let scheduled = model.compiled.schedule_from_slots(&actual.slots).total_ms;
-            assert!((scheduled - exact).abs() <= 1e-12 * exact, "{context}: 按 stream 排 {scheduled} vs cost tree {exact}");
+            assert!((scheduled - exact).abs() <= 1e-12 * exact, "{context}: scheduled by stream {scheduled} vs cost tree {exact}");
             active.extend(active_keys(&actual));
         }
         let never: Vec<_> = slot_keys(model.compiled.tree()).into_iter().filter(|key| !active.contains(key)).collect::<BTreeSet<_>>().into_iter().collect();
-        println!("{}: slots {}；批次没走到的 (kind, config) {}：{never:#?}", case.name, model.compiled.n_slots(), never.len());
-        assert!(never.is_empty(), "{}: 批次没有覆盖 {never:#?}", case.name);
+        println!("{}: slots {}; (kind, config) no batch reached {}: {never:#?}", case.name, model.compiled.n_slots(), never.len());
+        assert!(never.is_empty(), "{}: no batch covers {never:#?}", case.name);
     }
     golden.finish();
 }
 
 #[test]
-#[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus"]
+#[ignore = "needs profile.db, Python perf_api and the corpus in the local HF cache"]
 fn v41_tensor_parallel_metrics_match() {
     metrics_match("v41_tensor_parallel_metrics_match", tensor_parallel_cases());
 }
 
 #[test]
-#[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus"]
+#[ignore = "needs profile.db, Python perf_api and the corpus in the local HF cache"]
 fn v41_data_parallel_metrics_match() {
     metrics_match("v41_data_parallel_metrics_match", data_parallel_cases());
 }
 
 /// Which rows profile.db lacks (counted, not measured).
 #[test]
-#[ignore = "同上"]
+#[ignore = "needs profile.db, Python perf_api and the corpus in the local HF cache"]
 fn v41_missing_profile_rows() {
     for case in tensor_parallel_cases().into_iter().chain(data_parallel_cases()) {
         let demand = corpus_demand(case.capture, 1);
-        println!("{}: 缺行 {:?}", case.name, missing_profile_rows(|bridge| drop(build_model(&case, &demand, bridge))));
+        println!("{}: missing rows {:?}", case.name, missing_profile_rows(|bridge| drop(build_model(&case, &demand, bridge))));
     }
 }
 
@@ -369,7 +369,7 @@ pub(super) fn median_us(mut evaluate: impl FnMut()) -> f64 {
 
 /// Median time per evaluation (release).
 #[test]
-#[ignore = "计时：同上，加 --release"]
+#[ignore = "timing; needs profile.db, Python perf_api and the corpus in the local HF cache, and --release"]
 fn v41_eval_time() {
     let bridge = PerfApiBridge::new().unwrap();
     for case in [tensor_parallel_cases()[0].clone(), data_parallel_cases()[0].clone(), data_parallel_cases()[2].clone()] {
@@ -379,7 +379,7 @@ fn v41_eval_time() {
             let (mut slots, mut scratch) = (Vec::new(), Vec::new());
             let eval_us = median_us(|| { std::hint::black_box(model.eval_iter(&batch, &mut slots, &mut scratch)); });
             let batch_us = median_us(|| drop(std::hint::black_box(model.rules().iteration_batch(&batch).unwrap())));
-            println!("{} {name}: slots {}  median {eval_us:.2} us（其中构造批次 {batch_us:.2}）",
+            println!("{} {name}: slots {}  median {eval_us:.2} us (building the batch {batch_us:.2})",
                 case.name, model.compiled.n_slots());
         }
     }

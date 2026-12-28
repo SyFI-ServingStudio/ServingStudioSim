@@ -40,7 +40,7 @@ def export(case_path: Path, directory: Path, overrides: dict[str, str]) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     arguments = [f"--{name.replace('_', '-')}={value}" for name, value in options.items()]
     if not cargo_build("release", build_analyzer=False):
-        raise SystemExit("simulator 编译失败")
+        raise SystemExit("the simulator build failed")
     binary, environment = binary_path("release"), _build_subprocess_env()
     for stale in (*directory.glob("ir.rank*.json"), *directory.glob("listing.rank*.json")):
         stale.unlink()
@@ -65,9 +65,9 @@ def export(case_path: Path, directory: Path, overrides: dict[str, str]) -> None:
     program = _programs(directory)[0]
     for call in program.calls:
         kernels = " + ".join(f"{slot.kind}/{slot.backend}" for slot in call.slots)
-        print(f"{call.label:44s} {kernels}{'  [占位]' if call.is_placeholder else ''}")
+        print(f"{call.label:44s} {kernels}{'  [placeholder]' if call.is_placeholder else ''}")
     if unused := program_ir.unused_substitutions(program, case["substitutions"]):
-        print(f"替换表里这个程序没用到的：{', '.join(unused)}")
+        print(f"substitutions this program does not use: {', '.join(unused)}")
 
 
 def _ir_paths(directory: Path) -> list[Path]:
@@ -104,7 +104,8 @@ def worker_environment(program: program_ir.Program) -> dict[str, str]:
             for name, value in dict(spec.worker_env or ()).items():
                 if environment.setdefault(name, value) != value:
                     raise ValueError(
-                        f"{call.label}：worker 环境 {name} 冲突（{environment[name]} / {value}）"
+                        f"{call.label}: conflicting worker environment {name} "
+                        f"({environment[name]} / {value})"
                     )
     return environment
 
@@ -133,12 +134,14 @@ def _in_container(
     from profiling.exec.local import _container_worker_command
 
     if "SLURM_JOB_ID" not in os.environ:
-        raise SystemExit("run 要在 Slurm 作业里执行")
+        raise SystemExit("run must be inside a Slurm job")
     case: Mapping[str, Any] = json.loads((directory / "case.json").read_text(encoding="utf-8"))
     programs = _programs(directory)
     environment = resolve_profile_env(case["profile_env"])
     if not isinstance(environment, ContainerProfileEnv):
-        raise SystemExit(f"{case['profile_env']} 解析成宿主机环境；这里只在 profiler 镜像里跑")
+        raise SystemExit(
+            f"{case['profile_env']} resolves to a host environment; only a profiler image works"
+        )
     environment.validate()
     request = {
         "irs": [json.loads(path.read_text(encoding="utf-8")) for path in _ir_paths(directory)],
@@ -209,7 +212,11 @@ def main() -> None:
     export_parser.add_argument("case", type=Path)
     export_parser.add_argument("--output", type=Path, required=True)
     export_parser.add_argument(
-        "--set", action="append", default=[], metavar="NAME=VALUE", help="覆盖 case 的 export 参数"
+        "--set",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="override an export option of the case",
     )
     run_parser = commands.add_parser("run")
     run_parser.add_argument("directory", type=Path)
@@ -222,7 +229,7 @@ def main() -> None:
         "stages",
         nargs="+",
         choices=("compare", "moe", "propagate", "counterexample"),
-        help="见 static_run.py",
+        help="see static_run.py",
     )
     report_parser = commands.add_parser("report")
     report_parser.add_argument("directory", type=Path)

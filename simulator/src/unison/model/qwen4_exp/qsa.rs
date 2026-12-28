@@ -32,7 +32,7 @@ pub struct SparseAttention {
 impl SparseAttention {
     /// `weights` prefixes the weight names; `kv_block_size` is the page size set by the hybrid KV allocator.
     pub fn new(weights: &str, model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmParallel, kv_block_size: u32) -> Self {
-        assert_eq!(model.indexer_kv_heads, 1, "indexer 的 kernel 只有一个 key 头");
+        assert_eq!(model.indexer_kv_heads, 1, "the indexer kernels have only one key head");
         let hidden = Dim::param("hidden", model.hidden);
         let heads = AttentionHeads {
             query_heads: Dim::param("qsa_heads", model.qsa_heads),

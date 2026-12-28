@@ -105,9 +105,9 @@ pub fn residual_rms_norm_cast(name: &str, sublayer_output: Tensor, residual: Ten
     new_outputs.extend(outputs.nvfp4.then(|| output("nvfp4", DType::Nvfp4E2m1)));
     let mut written = dsl::record_op(name, Box::new(description), vec![sublayer_output, residual, weight], new_outputs, vec![residual]).into_iter();
     NormCast {
-        mxfp8: written.next().expect("MXFP8 输出总是写"),
-        bf16: outputs.bf16.then(|| written.next().expect("要了 bf16")),
-        nvfp4: outputs.nvfp4.then(|| written.next().expect("要了 NVFP4")),
+        mxfp8: written.next().expect("the MXFP8 output is always written"),
+        bf16: outputs.bf16.then(|| written.next().expect("bf16 was requested")),
+        nvfp4: outputs.nvfp4.then(|| written.next().expect("NVFP4 was requested")),
     }
 }
 
@@ -115,7 +115,7 @@ pub fn residual_rms_norm_cast(name: &str, sublayer_output: Tensor, residual: Ten
 pub fn rms_norm_cast(name: &str, input: Tensor, weight: Tensor, return_bf16: bool, max_rows: u32) -> (Tensor, Option<Tensor>) {
     let input_info = dsl::tensor_info(input);
     let hidden = input_info.last_fixed_dimension();
-    assert_eq!(dsl::tensor_info(weight).shape[0].fixed(), hidden, "{name}: norm weight 宽度与输入不符");
+    assert_eq!(dsl::tensor_info(weight).shape[0].fixed(), hidden, "{name}: the norm weight's width differs from the input's");
     let description = RmsNormMxfp8OpDescription {
         config: RmsNormMxfp8KernelConfig {
             backends: Vec::new(),

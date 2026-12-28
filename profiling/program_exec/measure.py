@@ -56,7 +56,7 @@ def capture_segments(
 
         def segment(label: str, launch: Callable[[], Any]) -> Any:
             if label in used:
-                raise RuntimeError(f"{call.label}：段 {label!r} 执行了两次")
+                raise RuntimeError(f"{call.label}: segment {label!r} ran twice")
             used.add(label)
             results = []
 
@@ -69,7 +69,7 @@ def capture_segments(
             records = profiler.capture_once(measured, clear_l2_before_run=clear_l2)
             for record in _ordered_records(records):
                 kept = counted.get(label, "") in record.name
-                key = label if kept else f"{label}（runner 不计的 kernel）"
+                key = label if kept else f"{label} (kernels the runner does not count)"
                 captured.append(((call.index, key), record))
             return results[0]
 
@@ -182,20 +182,22 @@ def measure_serial(
     for _ in range(captures):
         records = _ordered_records(profiler.capture_once(burst, clear_l2_before_run=False))
         if [record.name for record in records[: len(stall_names)]] != stall_names:
-            raise RuntimeError("占住 GPU 的 kernel 和单独捕获时不一样")
+            raise RuntimeError("the stall kernels differ from those captured alone")
         records = records[len(stall_names) :]
         if len(records) != repeats * len(expected):
             extra = Counter(record.name for record in records)
             extra.subtract({name: repeats * n for name, n in names.items()})
             raise RuntimeError(
-                f"一次捕获有 {len(records)} 个 kernel，应为 {repeats} × {len(expected)}；"
-                f"相差 { {name: n for name, n in extra.items() if n} }"
+                f"a capture has {len(records)} kernels, expected {repeats} × {len(expected)}; "
+                f"difference { {name: n for name, n in extra.items() if n} }"
             )
         for repeat in range(1, repeats):
             window = records[repeat * len(expected) : (repeat + 1) * len(expected)]
             for (key, name), record in zip(expected, window, strict=True):
                 if record.name != name:
-                    raise RuntimeError(f"{calls[key[0]].label}：应是 {name}，捕获到 {record.name}")
+                    raise RuntimeError(
+                        f"{calls[key[0]].label}: expected {name}, captured {record.name}"
+                    )
             split = _grouped((key, r) for (key, _), r in zip(expected, window, strict=True))
             for key, group in split.items():
                 samples[key].append(segment_ms(calls[key[0]], key[1], group))

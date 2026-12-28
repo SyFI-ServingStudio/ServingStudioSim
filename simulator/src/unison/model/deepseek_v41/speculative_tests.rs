@@ -235,7 +235,7 @@ fn every_request_drafts_a_block_padded_to_the_graph() {
 // ───────────────────────── Metrics ─────────────────────────
 
 #[test]
-#[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus"]
+#[ignore = "needs profile.db, Python perf_api and the corpus in the local HF cache"]
 fn v41_speculative_metrics_match() {
     let bridge = PerfApiBridge::new().unwrap();
     let demand = corpus_demand(DSPARK_CAPTURE, VERIFY);
@@ -251,26 +251,26 @@ fn v41_speculative_metrics_match() {
             check_launches(&context, &model.compiled, &model.valid_batch(&batch), &actual, priced);
             let exact = exact_totals(&actual.tree.root, &actual.slots)[0];
             let scheduled = model.compiled.schedule_from_slots(&actual.slots).total_ms;
-            assert!((scheduled - exact).abs() <= 1e-12 * exact, "{context}: 按 stream 排 {scheduled} vs cost tree {exact}");
+            assert!((scheduled - exact).abs() <= 1e-12 * exact, "{context}: scheduled by stream {scheduled} vs cost tree {exact}");
             active.extend(active_keys(&actual));
         }
         let never: Vec<_> = slot_keys(model.compiled.tree()).into_iter().filter(|key| !active.contains(key)).collect::<BTreeSet<_>>().into_iter().collect();
-        println!("{}: slots {}；批次没走到的 (kind, config) {}：{never:#?}", case.name, model.compiled.n_slots(), never.len());
+        println!("{}: slots {}; (kind, config) no batch reached {}: {never:#?}", case.name, model.compiled.n_slots(), never.len());
     }
     golden.finish();
 }
 
 #[test]
-#[ignore = "同上"]
+#[ignore = "needs profile.db, Python perf_api and the corpus in the local HF cache"]
 fn v41_speculative_missing_profile_rows() {
     let demand = corpus_demand(DSPARK_CAPTURE, VERIFY);
     for case in cases() {
-        println!("{}: 缺行 {:?}", case.name, missing_profile_rows(|bridge| drop(build_model(&case, &demand, bridge))));
+        println!("{}: missing rows {:?}", case.name, missing_profile_rows(|bridge| drop(build_model(&case, &demand, bridge))));
     }
 }
 
 #[test]
-#[ignore = "计时：同上，加 --release"]
+#[ignore = "timing; needs profile.db, Python perf_api and the corpus in the local HF cache, and --release"]
 fn v41_speculative_eval_time() {
     fn median_us(mut evaluate: impl FnMut()) -> f64 {
         let mut samples: Vec<f64> = (0..4001).map(|_| {

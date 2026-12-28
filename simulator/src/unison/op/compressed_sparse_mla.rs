@@ -39,12 +39,12 @@ fn query_context_pairs(batch: &IterationBatch) -> Vec<(u32, u32)> {
 
 fn heads(name: &str, query: Tensor, attention: &WindowedSparseMla) -> Dim {
     let width = dsl::tensor_info(query).last_fixed_dimension().clone();
-    assert_eq!(width.get() % attention.head_dim.get(), 0, "{name}: query 宽度应为 头数·head_dim");
+    assert_eq!(width.get() % attention.head_dim.get(), 0, "{name}: query width should be heads·head_dim");
     width / attention.head_dim.clone()
 }
 
 fn check_output(name: &str, query: Tensor, attention: &WindowedSparseMla, output: Tensor) {
-    assert_eq!((output.shape(), output.dtype()), (query.shape(), attention.output_dtype), "{name}: 输出应和 query 同 shape");
+    assert_eq!((output.shape(), output.dtype()), (query.shape(), attention.output_dtype), "{name}: output should have the query's shape and the attention's output dtype");
 }
 
 fn record(name: &str, mode: &str, query: Tensor, index: Option<Tensor>, attention: &WindowedSparseMla, planner: Option<PrefillChunkPlanner>, output: Tensor) {

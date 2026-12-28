@@ -32,7 +32,7 @@ pub fn check_launches(context: &str, compiled: &CompiledProgram, batch: &Iterati
     let summed = bridge.map(|bridge| mixed_durations(compiled, batch, bridge, |_| 0.0));
     for (index, slot) in compiled.tree().slots.iter().enumerate() {
         let time = evaluated.slots[index].m.time_ms;
-        assert_eq!(launches[index].is_some(), time > 0.0, "{context} {}: 报告发射 {}，时间 {time}", slot.name, launches[index].is_some());
+        assert_eq!(launches[index].is_some(), time > 0.0, "{context} {}: launched {}, time {time}", slot.name, launches[index].is_some());
         let Some(launched) = &launches[index] else { continue };
         let json = |input: &SlotInput| serde_json::to_value(input).unwrap();
         let recorded = &evaluated.inputs[index];
@@ -41,7 +41,7 @@ pub fn check_launches(context: &str, compiled: &CompiledProgram, batch: &Iterati
         }
         let past_grid = slot.kind == "elementwise" && recorded["num_tokens"].as_u64().unwrap() > ELEMENTWISE_GRID_EDGE;
         if let Some(summed) = summed.as_ref().filter(|_| !past_grid) {
-            assert_eq!(summed.slots[index].m.time_ms, time, "{context} {}: 逐次查价的和", slot.name);
+            assert_eq!(summed.slots[index].m.time_ms, time, "{context} {}: sum of the launches", slot.name);
         }
     }
 }

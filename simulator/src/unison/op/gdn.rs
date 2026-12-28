@@ -75,7 +75,7 @@ fn decode_launch(rows: RowCountSource, verify: Option<&GdnVerifyLaunch>) -> (Row
 #[allow(clippy::too_many_arguments)]
 pub fn gdn_prefill(name: &str, qkv: Tensor, conv: &ShortConvWeight, beta_gate: Tensor, state: GdnState, heads: &GdnHeads, conv_kernel_size: Dim, conv_runs_decode_rows: bool) -> Tensor {
     let qkv_info = dsl::tensor_info(qkv);
-    assert_eq!(qkv_info.last_fixed_dimension().get(), heads.conv_channels().get(), "{name}: 输入宽度应为 2·key + value");
+    assert_eq!(qkv_info.last_fixed_dimension().get(), heads.conv_channels().get(), "{name}: input width should be 2·key + value");
     conv.check(name, &heads.conv_channels(), &conv_kernel_size);
     let dtype = qkv_info.dtype;
     let op_description = GdnPrefillOpDescription {
@@ -143,7 +143,7 @@ pub fn gdn_causal_conv_decode(name: &str, qkv: Tensor, conv: &ShortConvWeight, c
 pub fn gdn_recurrent_decode(name: &str, qkv: Tensor, beta_gate: Tensor, recurrent_state: Tensor, heads: &GdnHeads, verify: Option<&GdnVerifyLaunch>) -> Tensor {
     let info = dsl::tensor_info(qkv);
     let (row_count_source, tokens_per_request) = decode_launch(info.row_count_source(), verify);
-    assert_eq!(info.last_fixed_dimension().get(), heads.conv_channels().get(), "{name}: 输入宽度应为 2·key + value");
+    assert_eq!(info.last_fixed_dimension().get(), heads.conv_channels().get(), "{name}: input width should be 2·key + value");
     let op_description = GdnRecurrentDecodeOpDescription {
         config: GdnRecurrentDecodeKernelConfig {
             backends: Vec::new(),
@@ -167,7 +167,7 @@ pub fn gdn_recurrent_decode(name: &str, qkv: Tensor, beta_gate: Tensor, recurren
 pub fn gdn_recurrent_decode_gated_norm(name: &str, qkv: Tensor, beta_gate: Tensor, output_gate: Tensor, norm_weight: Tensor, recurrent_state: Tensor,
     heads: &GdnHeads, verify: &GdnVerifyLaunch) -> Tensor {
     let info = dsl::tensor_info(qkv);
-    assert_eq!(info.last_fixed_dimension().get(), heads.conv_channels().get(), "{name}: 输入宽度应为 2·key + value");
+    assert_eq!(info.last_fixed_dimension().get(), heads.conv_channels().get(), "{name}: input width should be 2·key + value");
     dsl::expect_shape(name, output_gate, &[info.shape[0].clone(), Extent::Fixed(heads.value_width())]);
     let op_description = GdnRecurrentDecodeGatedNormOpDescription {
         config: GdnRecurrentDecodeGatedNormKernelConfig {
@@ -215,7 +215,7 @@ pub enum RowCopyOutput {
 /// tensor.
 pub fn indexed_row_copy(name: &str, source: Tensor, rows: RowCountSource, operation: &str, output: RowCopyOutput) -> Tensor {
     let info = dsl::tensor_info(source);
-    let row_elements = info.shape[1..].iter().map(|extent| extent.fixed().clone()).reduce(|product, extent| product * extent).expect("至少两维");
+    let row_elements = info.shape[1..].iter().map(|extent| extent.fixed().clone()).reduce(|product, extent| product * extent).expect("at least two dimensions");
     let op_description = IndexedRowCopyOpDescription {
         config: IndexedRowCopyKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), row_elements, dtype: info.dtype, operation: operation.to_string() },
         row_count_source: rows,
@@ -226,7 +226,7 @@ pub fn indexed_row_copy(name: &str, source: Tensor, rows: RowCountSource, operat
             dsl::record_op(name, Box::new(op_description), vec![source], vec![NewOutput { name: format!("{name}.output"), shape, dtype: info.dtype }], vec![])[0]
         }
         RowCopyOutput::Into(destination) => {
-            assert_eq!(dsl::tensor_info(destination).shape[1..], info.shape[1..], "{name}: 两边的行宽不同");
+            assert_eq!(dsl::tensor_info(destination).shape[1..], info.shape[1..], "{name}: source and destination rows have different widths");
             dsl::record_op(name, Box::new(op_description), vec![source], vec![], vec![destination]);
             destination
         }

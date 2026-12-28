@@ -124,7 +124,7 @@ fn latent_cache_layout(query_dtype: DType) -> &'static str {
     match query_dtype {
         DType::Fp8E4m3 => PAGED_LATENT_ROPE_LAYOUT,
         DType::Bf16 => "token_major_mqa_bf16_latent_rope",
-        other => panic!("稀疏 MLA 没有 {other:?} 的 latent cache"),
+        other => panic!("sparse MLA has no {other:?} latent cache"),
     }
 }
 
@@ -411,7 +411,7 @@ pub fn causal_tail_topk(name: &str, logits: Tensor, indices: Tensor, indexer: &T
 
 /// [`causal_tail_topk`] with the cost_log form chosen by the deployment.
 pub fn causal_tail_topk_with(name: &str, logits: Tensor, indices: Tensor, indexer: &TokenIndexer, log: LaunchLog) {
-    assert_eq!((indices.last_dim().get(), indices.dtype()), (indexer.top_k, DType::Fp32), "{name}: 下标缓冲应是 [rows, top_k]，每个 4 字节");
+    assert_eq!((indices.last_dim().get(), indices.dtype()), (indexer.top_k, DType::Fp32), "{name}: the index buffer must be [rows, top_k] with 4 bytes per element");
     let op_description = CausalTailTopkPrefillOpDescription {
         config: DsaTopkPrefillKernelConfig {
             backends: Vec::new(),
@@ -623,7 +623,7 @@ impl BuiltOp for BuiltPagedIndexTopkDecodeOp {
 fn check_query(name: &str, query: Tensor, heads: &Dim, attention: &SparseLatentAttention) -> dsl::TensorInfo {
     let query_info = dsl::tensor_info(query);
     assert_eq!(query_info.last_fixed_dimension().get(), heads.get() * (attention.latent_dim.get() + attention.rope_dim.get()),
-        "{name}: query 的宽度应为 heads·(latent + rope)");
+        "{name}: query must be heads·(latent + rope) wide");
     query_info
 }
 
@@ -915,7 +915,7 @@ pub fn sparse_mla_shard_exchange(name: &str, input: Tensor, exchange: QueryShard
         QueryShardExchange::HeadsToTokens => ("shard_q", heads_per_rank.clone(), gathered_heads),
         QueryShardExchange::TokensToHeads => ("unshard_out", gathered_heads, heads_per_rank.clone()),
     };
-    assert!(input_info.last_fixed_dimension().get() >= input_heads.get() * head_width.get(), "{name}: 输入宽度小于 头数·每头宽");
+    assert!(input_info.last_fixed_dimension().get() >= input_heads.get() * head_width.get(), "{name}: the input is narrower than head count · head width");
     let op_description = SparseMlaShardExchangeOpDescription {
         config: SparseMlaShardQKernelConfig {
             backends: Vec::new(),

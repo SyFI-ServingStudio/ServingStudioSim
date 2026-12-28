@@ -71,7 +71,7 @@ impl MoeBlock {
                 ..group.clone()
             }),
             MoeExchange::MegaMoe(group) => MoeExchange::MegaMoe(ExpertGroup {
-                demand: group.demand.layer(layer as usize).expect("构建部署时已检查每层的专家分布"),
+                demand: group.demand.layer(layer as usize).expect("the deployment build checked every layer's expert distribution"),
                 ..group.clone()
             }),
             other => other.clone(),
@@ -152,7 +152,7 @@ impl MoeBlock {
 
     /// TP: the whole sublayer runs on its own GPU.
     pub fn forward(&self, stream: &mut ResidualStream) {
-        let MoeExchange::TensorParallel { demand, .. } = &self.exchange else { panic!("跨 rank 的 MoE 分成 rank_local 和 exchange 两段") };
+        let MoeExchange::TensorParallel { demand, .. } = &self.exchange else { panic!("a MoE across ranks runs as rank_local and exchange") };
         let geometry = &self.geometry;
         let output = geometry.boundary("ffn", stream, &self.mhc, SF_LAYOUT_MEGA_MOE, |input| {
             let shared = |suffix: &str| self.shared(input, suffix);
@@ -185,7 +185,7 @@ impl MoeBlock {
     /// The part the whole group runs together. Sets each stream's pending to its rank's output.
     pub fn exchange(&self, locals: &[RankLocal], streams: &mut [ResidualStream]) {
         match &self.exchange {
-            MoeExchange::TensorParallel { .. } => panic!("TP 没有跨 rank 的交换"),
+            MoeExchange::TensorParallel { .. } => panic!("TP has no exchange across ranks"),
             MoeExchange::MegaMoe(group) => {
                 let shared = FusedSharedExperts { count: self.geometry.model.num_shared_experts, weights: vec![self.shared_gate_up, self.shared_down] };
                 let experts = [self.experts.gate_up, self.experts.down];

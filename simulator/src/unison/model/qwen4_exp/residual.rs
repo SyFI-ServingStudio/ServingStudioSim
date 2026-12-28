@@ -71,7 +71,7 @@ impl HyperConnection {
 
     /// The last module: mixes the streams into one hidden.
     pub fn merge(&self, residual: ResidualStreams) -> Tensor {
-        assert!(!self.injects, "{}: 后面没有子层", self.name);
+        assert!(!self.injects, "{}: no sublayer follows this module", self.name);
         self.mix(residual).0
     }
 }
@@ -90,8 +90,8 @@ impl NgramEmbedding {
         let hidden = Dim::param("hidden", model.hidden);
         let streams = hidden.clone() * model.hc_count;
         let heads = (model.ngram_size - 1) * model.heads_per_ngram;
-        assert_eq!(model.ple_embed_dim % heads, 0, "ple_embed_dim {} 应能分给 {heads} 个头", model.ple_embed_dim);
-        let table_rows = u32::try_from(model.ple_table_rows).expect("n-gram 表的行数超出 u32");
+        assert_eq!(model.ple_embed_dim % heads, 0, "ple_embed_dim {} should be divisible by {heads} heads", model.ple_embed_dim);
+        let table_rows = u32::try_from(model.ple_table_rows).expect("the n-gram table's row count overflows u32");
         let state_shape = vec![Extent::BatchRows(RowCountSource::Requests), Extent::Fixed(streams.clone()), Extent::Fixed(model.ple_conv_state_len().into())];
         NgramEmbedding {
             table: RowGatherTable {

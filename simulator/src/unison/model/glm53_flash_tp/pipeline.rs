@@ -41,7 +41,7 @@ impl PipelineBatches for Batches {
 pub fn build(name: String, model: &Glm53FlashModelCfg, parallel: &Glm53FlashVllmFp8PpParallel, demand: &ExpertDemand, constants: &ConfigConstants, folding: LayerFolding, bridge: &PerfApiBridge)
     -> Result<Pipeline<Batches>, BuildError> {
     if parallel.max_model_len == 0 {
-        return Err(BuildError::InvalidProgram { program: name, reason: "max_model_len 应大于 0".to_string() });
+        return Err(BuildError::InvalidProgram { program: name, reason: "max_model_len must be greater than 0".to_string() });
     }
     let ranges = stage_ranges(model.num_layers, parallel)?;
     let kda_groups = kda_group_count(model, &ranges)?;
@@ -64,7 +64,7 @@ pub fn build(name: String, model: &Glm53FlashModelCfg, parallel: &Glm53FlashVllm
         let has_dsa = (start..end).any(|layer| !model.is_kda(layer));
         programs.push(CompiledProgram::build(&recording, "stage", &format!("{name}.stage{index}"), folding, &with_strided_copy_backends(backend_defaults_for(model.quant, has_dsa.then_some(&DsaKernelPath::default())), &recording), bridge)?);
     }
-    let (state_bytes, state_precision) = kda_state.expect("至少一个 stage");
+    let (state_bytes, state_precision) = kda_state.expect("at least one stage");
     let block_tokens = hybrid_block_tokens(state_bytes, u64::from(model.kv_lora_rank));
     // The stages have different numbers of layers per KDA cache group; the group count is what the tightest stage needs.
     let layout = |dsa_layers: u32, kda_layers: u32| hybrid_kv_cache_layout(model, state_bytes, state_precision.clone(), dsa_layers, kda_layers, kda_groups, 1, block_tokens, 1);

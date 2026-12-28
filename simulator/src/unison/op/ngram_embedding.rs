@@ -24,7 +24,7 @@ pub struct RowGatherTable {
 /// For each token, gathers `heads` rows from the table by row_ids [rows, heads] and concatenates them unchanged to [rows, heads·head_dim].
 pub fn embedding_row_gather(name: &str, row_ids: Tensor, source: &RowGatherTable) -> Tensor {
     let (id_info, table_info) = (dsl::tensor_info(row_ids), dsl::tensor_info(source.table));
-    assert_eq!(id_info.last_fixed_dimension().get(), source.heads, "{name}: 每个 token 应有 {} 个行号", source.heads);
+    assert_eq!(id_info.last_fixed_dimension().get(), source.heads, "{name}: every token must have {} row indices", source.heads);
     let head_dim = table_info.last_fixed_dimension().clone();
     let op_description = EmbeddingRowGatherOpDescription {
         config: EmbeddingRowGatherKernelConfig {
@@ -61,7 +61,7 @@ pub fn ple_ngram_ids(name: &str, token_ids: Tensor, requests: RowCountSource, co
 pub fn ple_gate(name: &str, key: Tensor, value: Tensor, streams: Tensor, stream_count: u32) -> Tensor {
     let (info, hidden) = (dsl::tensor_info(streams), value.last_dim());
     dsl::expect_shape(name, key, &info.shape);
-    assert_eq!(info.last_fixed_dimension().get(), stream_count * hidden.get(), "{name}: 流的宽度应为路数·hidden");
+    assert_eq!(info.last_fixed_dimension().get(), stream_count * hidden.get(), "{name}: the streams must be stream_count·hidden wide");
     let op_description = PleGateOpDescription {
         config: PleGateKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), hidden_size: hidden.get(), hc_mult: stream_count, dtype: info.dtype },
         row_count_source: info.row_count_source(),
@@ -84,7 +84,7 @@ pub struct PleShortConvRequests {
 pub fn ple_short_conv(name: &str, input: Tensor, streams: Tensor, state: Tensor, dilation: u32, launch: PleShortConvRequests) {
     let info = dsl::tensor_info(input);
     let state_length = state.last_dim().get();
-    assert_eq!(state_length % dilation, 0, "{name}: 历史长度 {state_length} 应为 (kernel_size-1)·dilation");
+    assert_eq!(state_length % dilation, 0, "{name}: history length {state_length} must be (kernel_size-1)·dilation");
     let op_description = PleShortConvOpDescription {
         config: PleShortConvKernelConfig {
             backends: Vec::new(),

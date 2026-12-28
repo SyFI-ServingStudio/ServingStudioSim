@@ -104,7 +104,7 @@ fn expert_rows(name: &str, value: Tensor) -> (RowCountSource, u32, Dim) {
     let tensor_info = dsl::tensor_info(value);
     match tensor_info.shape.as_slice() {
         [Extent::BatchRows(source) | Extent::BatchRowsOn(source, _), Extent::Fixed(top_k), Extent::Fixed(width)] => (*source, top_k.get(), width.clone()),
-        _ => panic!("{name}: {} 应为 [Tokens, top_k, 宽]", tensor_info.name),
+        _ => panic!("{name}: {} must be [Tokens, top_k, width]", tensor_info.name),
     }
 }
 
@@ -113,7 +113,7 @@ fn expert_weight_dims(name: &str, weight: Tensor) -> (u32, Dim, Dim) {
     let weight_info = dsl::tensor_info(weight);
     match weight_info.shape.as_slice() {
         [experts, rows, columns] => (experts.fixed().get(), rows.fixed().clone(), columns.fixed().clone()),
-        _ => panic!("{name}: {} 应为 [本地专家数, n, k]", weight_info.name),
+        _ => panic!("{name}: {} must be [local experts, n, k]", weight_info.name),
     }
 }
 
@@ -123,8 +123,8 @@ fn expert_weight_dims(name: &str, weight: Tensor) -> (u32, Dim, Dim) {
 pub fn grouped_gemm(name: &str, input: Tensor, weight: Tensor, expert_parallel: &ExpertParallelTraining) -> Tensor {
     let (row_count_source, top_k, input_width) = expert_rows(name, input);
     let (experts, weight_rows, weight_columns) = expert_weight_dims(name, weight);
-    assert_eq!(input_width, weight_columns, "{name}: 输入宽度应为 weight 的列数");
-    assert_eq!(experts as usize, expert_parallel.local_ppm.len(), "{name}: weight 的专家数应等于本地专家数");
+    assert_eq!(input_width, weight_columns, "{name}: the input must be as wide as weight's column count");
+    assert_eq!(experts as usize, expert_parallel.local_ppm.len(), "{name}: weight's expert count must equal the local expert count");
     let dtype = dsl::tensor_info(weight).dtype;
     let op_description = GroupedGemmOpDescription {
         config: GroupedGemmKernelConfig {
@@ -152,8 +152,8 @@ pub fn grouped_gemm(name: &str, input: Tensor, weight: Tensor, expert_parallel: 
 pub fn grouped_gemm_dgrad(name: &str, output_grad: Tensor, weight: Tensor, expert_parallel: &ExpertParallelTraining) -> Tensor {
     let (row_count_source, top_k, gradient_width) = expert_rows(name, output_grad);
     let (experts, weight_rows, weight_columns) = expert_weight_dims(name, weight);
-    assert_eq!(gradient_width, weight_rows, "{name}: 输出梯度宽度应为 weight 的行数");
-    assert_eq!(experts as usize, expert_parallel.local_ppm.len(), "{name}: weight 的专家数应等于本地专家数");
+    assert_eq!(gradient_width, weight_rows, "{name}: the output gradient must be as wide as weight's row count");
+    assert_eq!(experts as usize, expert_parallel.local_ppm.len(), "{name}: weight's expert count must equal the local expert count");
     let dtype = dsl::tensor_info(weight).dtype;
     let op_description = GroupedGemmOpDescription {
         config: GroupedGemmKernelConfig {
@@ -182,7 +182,7 @@ pub fn grouped_gemm_dgrad(name: &str, output_grad: Tensor, weight: Tensor, exper
 pub fn grouped_gemm_wgrad(name: &str, output_grad: Tensor, input: Tensor, expert_parallel: &ExpertParallelTraining) -> Tensor {
     let (row_count_source, _, output_width) = expert_rows(name, output_grad);
     let (input_row_count_source, _, input_width) = expert_rows(name, input);
-    assert_eq!(row_count_source, input_row_count_source, "{name}: 输出梯度和输入的行数不同");
+    assert_eq!(row_count_source, input_row_count_source, "{name}: the output gradient and the input have different row counts");
     let dtype = dsl::tensor_info(input).dtype;
     let local_experts = expert_parallel.local_ppm.len() as u32;
     let op_description = GroupedGemmWgradOpDescription {

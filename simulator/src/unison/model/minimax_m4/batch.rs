@@ -349,7 +349,7 @@ fn iteration(groups: Vec<IterationBatch>, expert_ranks: Vec<IterationBatch>) -> 
 fn name(source: RowCountSource) -> &'static str {
     match source {
         RowCountSource::Named(name) => name,
-        other => panic!("{other:?} 不是部署给的行数"),
+        other => panic!("{other:?} is not a row count the deployment provides"),
     }
 }
 

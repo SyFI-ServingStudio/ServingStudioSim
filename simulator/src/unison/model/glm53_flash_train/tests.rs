@@ -28,7 +28,7 @@ fn deployment(expert_fsdp_size: u32, expert_parallel_size: u32, sequence_length:
 fn build_with(expert_fsdp_size: u32, expert_parallel_size: u32, sequence_length: u32, folding: LayerFolding, bridge: &PerfApiBridge)
     -> UnisonGlm53FlashTrainModel {
     build("glm53_train".to_string(), &model_cfg(), &deployment(expert_fsdp_size, expert_parallel_size, sequence_length), folding, bridge)
-        .unwrap_or_else(|error| panic!("({expert_fsdp_size}, {expert_parallel_size}) 序列 {sequence_length} 构建失败：{error:?}"))
+        .unwrap_or_else(|error| panic!("({expert_fsdp_size}, {expert_parallel_size}) sequence {sequence_length}: build failed: {error:?}"))
 }
 
 /// How often each slot counts in one execution: the product of all enclosing Scales.
@@ -77,7 +77,7 @@ fn records_and_compiles_both_expert_grids() {
             for folding in [LayerFolding::AdjacentIdentical, LayerFolding::AllIdentical] {
                 let model = build_with(expert_fsdp_size, expert_parallel_size, sequence_length, folding, &bridge);
                 for (program, compiled) in [("forward", model.forward_program()), ("backward", model.backward_program()), ("optimizer", model.optimizer_program())] {
-                    assert!(compiled.n_slots() > 0, "({expert_fsdp_size}, {expert_parallel_size}) {sequence_length} {folding:?} {program} 没有 slot");
+                    assert!(compiled.n_slots() > 0, "({expert_fsdp_size}, {expert_parallel_size}) {sequence_length} {folding:?} {program} has no slot");
                 }
             }
         }
@@ -170,7 +170,7 @@ fn p2p_inter_counts(expert_fsdp_size: u32, expert_parallel_size: u32) -> ((u32, 
 
 fn assert_counts(actual: &BTreeMap<String, (u32, u32)>, expected: &[(&str, u32, u32)], context: &str) {
     for (kind, slots, executions) in expected {
-        assert_eq!(actual.get(*kind).copied().unwrap_or((0, 0)), (*slots, *executions), "{context} {kind}（slot 数, 执行次数）");
+        assert_eq!(actual.get(*kind).copied().unwrap_or((0, 0)), (*slots, *executions), "{context} {kind} (slots, executions)");
     }
 }
 
@@ -184,10 +184,10 @@ fn slot_counts_per_kind() {
         assert_counts(&kind_counts(model.backward_program().tree()), &BACKWARD, &format!("{context} backward"));
         let optimizer = kind_counts(model.optimizer_program().tree());
         assert_counts(&optimizer, &OPTIMIZER, &format!("{context} optimizer"));
-        assert_eq!(optimizer.len(), OPTIMIZER.len(), "{context} optimizer 只有这四种 kind");
+        assert_eq!(optimizer.len(), OPTIMIZER.len(), "{context} optimizer has only these four kinds");
         let (forward_p2p, backward_p2p) = p2p_inter_counts(expert_fsdp_size, expert_parallel_size);
-        assert_eq!(kind_counts(model.forward_program().tree())["p2p_inter"], forward_p2p, "{context} forward p2p_inter（slot 数, 执行次数）");
-        assert_eq!(kind_counts(model.backward_program().tree())["p2p_inter"], backward_p2p, "{context} backward p2p_inter（slot 数, 执行次数）");
+        assert_eq!(kind_counts(model.forward_program().tree())["p2p_inter"], forward_p2p, "{context} forward p2p_inter (slots, executions)");
+        assert_eq!(kind_counts(model.backward_program().tree())["p2p_inter"], backward_p2p, "{context} backward p2p_inter (slots, executions)");
     }
 }
 
@@ -201,7 +201,7 @@ fn executions_do_not_depend_on_folding() {
     assert_eq!(executions(all.forward_program().tree()), executions(adjacent.forward_program().tree()));
     assert_eq!(executions(all.backward_program().tree()), executions(adjacent.backward_program().tree()));
     assert_eq!(executions(all.optimizer_program().tree()), executions(adjacent.optimizer_program().tree()));
-    println!("forward slot：AllIdentical {}，AdjacentIdentical {}；backward slot：{}，{}", all.forward_program().n_slots(),
+    println!("forward slots: AllIdentical {}, AdjacentIdentical {}; backward slots: {}, {}", all.forward_program().n_slots(),
         adjacent.forward_program().n_slots(), all.backward_program().n_slots(), adjacent.backward_program().n_slots());
 }
 
@@ -216,14 +216,14 @@ fn consistency_check_reports_only_indexer_parameters() {
     assert_eq!(dsa_layers.len(), 11);
     let expected: BTreeSet<String> = dsa_layers.iter()
         .flat_map(|layer| ["wq_b", "wk_weights", "head_weights", "kpool_gate_score"].map(|name|
-            format!("backward：参数 layers.{layer}.dsa.indexer.{name}.weight.shard 有 0 次梯度写入（应为 1）")))
+            format!("backward: parameter layers.{layer}.dsa.indexer.{name}.weight.shard has 0 gradient writes (expected 1)")))
         .collect();
     for (expert_fsdp_size, expert_parallel_size) in EXPERT_GRIDS {
         let model = build_with(expert_fsdp_size, expert_parallel_size, 131072, LayerFolding::AllIdentical, &bridge);
         let result = report::check(model.recording());
         let errors: BTreeSet<String> = result.errors.iter().cloned().collect();
         assert_eq!(errors, expected, "({expert_fsdp_size}, {expert_parallel_size})");
-        assert!(result.warnings.is_empty(), "警告：{:#?}", result.warnings);
+        assert!(result.warnings.is_empty(), "warnings: {:#?}", result.warnings);
     }
 }
 
@@ -279,9 +279,9 @@ fn resident_memory_matches_hand_count() {
         let trained = trained_parameters_per_rank();
         // bf16 parameters (with indexer) ≈ 10.93 GiB; fp32 gradient buffers (trained only) ≈ 21.82 GiB; fp32 master + exp_avg + exp_avg_sq
         // ≈ 65.45 GiB.
-        assert!(within_one_percent(parameters, (trained + indexer_parameters_per_rank()) * 2), "{context} bf16 参数 {parameters}");
-        assert!(within_one_percent(gradients, trained * 4), "{context} fp32 梯度缓冲 {gradients}");
-        assert!(within_one_percent(optimizer_states, trained * 3 * 4), "{context} fp32 Adam 状态 {optimizer_states}");
+        assert!(within_one_percent(parameters, (trained + indexer_parameters_per_rank()) * 2), "{context} bf16 parameters {parameters}");
+        assert!(within_one_percent(gradients, trained * 4), "{context} fp32 gradient buffers {gradients}");
+        assert!(within_one_percent(optimizer_states, trained * 3 * 4), "{context} fp32 Adam states {optimizer_states}");
     }
 }
 
@@ -346,9 +346,9 @@ fn forward_layer_peak_holds_two_full_layers_of_weights() {
         let layer_weights = (KDA_PARAMETERS + MOE_DENSE_PARAMETERS) * 2 + u64::from(288 / expert_parallel_size) * 25_165_824 * 2;
         assert_eq!(model.layer_communication[5].dense_gather_bytes + model.layer_communication[5].expert_gather_bytes, layer_weights);
         let context = format!("({expert_fsdp_size}, {expert_parallel_size})");
-        assert!(within_one_percent(gathered_weights, 2 * layer_weights), "{context} 第 5 层峰值处的完整权重 {gathered_weights}，应为两层 {}", 2 * layer_weights);
+        assert!(within_one_percent(gathered_weights, 2 * layer_weights), "{context} full weights at the peak of layer 5: {gathered_weights}, expected two layers: {}", 2 * layer_weights);
         let whole = report::scheduled_memory(recording, forward, &batch, &schedule);
-        println!("{context} forward 第 5 层峰值 {:.2} GiB（{:.1} ms，在 {}），其中完整权重 {:.2} GiB；整个 forward 的峰值 {:.2} GiB（在 {}）",
+        println!("{context} forward layer 5 peak {:.2} GiB ({:.1} ms, at {}), full weights {:.2} GiB; peak of the whole forward {:.2} GiB (at {})",
             report::gib(layer_peak.peak), layer_peak.peak_time_ms, report::describe_call(recording, layer_peak.peak_call), report::gib(gathered_weights),
             report::gib(whole.peak), report::describe_call(recording, whole.peak_call));
     }
@@ -374,18 +374,18 @@ fn backward_layer_peak_holds_weights_and_concurrent_gradients() {
             let schedule = fake_schedule(model.backward_program(), communication_scale);
             let layer_peak = report::scheduled_layer_memory(recording, backward, None, 5, &batch, &schedule);
             let gathered_weights = gathered_weight_bytes(&layer_peak.live_at_peak);
-            assert!(within_one_percent(gathered_weights, 2 * layer_weights), "{context} 通信×{communication_scale} backward 第 5 层峰值处的完整权重 \
-                {gathered_weights}，应为两层 {}", 2 * layer_weights);
+            assert!(within_one_percent(gathered_weights, 2 * layer_weights), "{context} communication ×{communication_scale} full weights at the peak of backward layer 5: \
+                {gathered_weights}, expected two layers: {}", 2 * layer_weights);
             let gradients = full_gradients(recording, &layer_peak.live_at_peak);
             let gradient_bytes: u64 = gradients.iter().map(|(_, bytes, _)| bytes).sum();
             let from_layer = |layer: usize| gradients.iter().filter(|(name, _, _)| name.starts_with(&format!("layers.{layer}."))).map(|(_, bytes, _)| bytes).sum::<u64>();
-            assert!(from_layer(5) > 0, "{context} 峰值处应有本层的完整梯度");
+            assert!(from_layer(5) > 0, "{context} this layer's full gradients should be alive at the peak");
             if communication_scale > 1.0 {
-                assert!(from_layer(6) > 0, "{context} 通信慢时第 6 层的完整梯度应还在 reduce-scatter 上");
-                assert!(layer_peak.peak > sequential_peak, "{context} 按时间的峰值应高于按顺序的");
+                assert!(from_layer(6) > 0, "{context} with slow communication layer 6's full gradients should still be in reduce-scatter");
+                assert!(layer_peak.peak > sequential_peak, "{context} the peak by time should exceed the one in recording order");
             }
-            println!("{context} 通信×{communication_scale} backward 第 5 层峰值 {:.2} GiB（顺序时间线 {:.2}；{:.1} ms，在 {}）：完整权重 {:.2} GiB，\
-                完整 fp32 梯度 {:.2} GiB（第 5 层 {:.2}，第 6 层 {:.2}）", report::gib(layer_peak.peak), report::gib(sequential_peak), layer_peak.peak_time_ms,
+            println!("{context} communication ×{communication_scale} backward layer 5 peak {:.2} GiB (recording order {:.2}; {:.1} ms, at {}): full weights {:.2} GiB, \
+                full fp32 gradients {:.2} GiB (layer 5 {:.2}, layer 6 {:.2})", report::gib(layer_peak.peak), report::gib(sequential_peak), layer_peak.peak_time_ms,
                 report::describe_call(recording, layer_peak.peak_call), report::gib(gathered_weights), report::gib(gradient_bytes),
                 report::gib(from_layer(5)), report::gib(from_layer(6)));
         }
@@ -407,12 +407,12 @@ fn train_step_folds_micro_batches() {
             build("glm53_train".to_string(), &model_cfg(), &deployment, LayerFolding::AllIdentical, &bridge).unwrap()
         };
         let (single, four) = (build_steps(1), build_steps(4));
-        assert_eq!(single.train_step_program().n_slots(), four.train_step_program().n_slots(), "{context} slot 数应与 micro-batch 数无关");
+        assert_eq!(single.train_step_program().n_slots(), four.train_step_program().n_slots(), "{context} slots should not depend on the micro-batch count");
         let (single_counts, four_counts) = (kind_counts(single.train_step_program().tree()), kind_counts(four.train_step_program().tree()));
         assert_eq!(single_counts.keys().collect::<Vec<_>>(), four_counts.keys().collect::<Vec<_>>());
         for (kind, (slots, executions)) in &single_counts {
             let (four_slots, four_executions) = four_counts[kind];
-            assert_eq!(*slots, four_slots, "{context} {kind} slot 数");
+            assert_eq!(*slots, four_slots, "{context} {kind} slots");
             let expected = match kind.as_str() {
                 // Once per step: the two optimizer kernels and the gradient norm all-reduce.
                 "multi_tensor_adam" | "multi_tensor_l2norm" | "all_reduce" => *executions,
@@ -421,9 +421,9 @@ fn train_step_folds_micro_batches() {
                 "p2p_inter" => 4 * (executions - REPLICA_ALL_REDUCE_STEPS) + REPLICA_ALL_REDUCE_STEPS,
                 _ => 4 * executions,
             };
-            assert_eq!(four_executions, expected, "{context} {kind} 执行次数（1 个 micro-batch {executions} 次）");
+            assert_eq!(four_executions, expected, "{context} {kind} executions (1 micro-batch: {executions})");
         }
-        assert_eq!(single_counts["all_reduce"].1, 1, "{context} 只有梯度范数的 all-reduce（跨副本的在 p2p_inter 里）");
+        assert_eq!(single_counts["all_reduce"].1, 1, "{context} only the gradient norm all-reduce (the one over replicas is in p2p_inter)");
         // With one micro-batch, train_step = the forward + backward + optimizer programs, except that the separate optimizer program does
         // the all-reduce over replicas in one call.
         let separate: BTreeMap<String, u32> = [single.forward_program(), single.backward_program(), single.optimizer_program()].iter()
@@ -435,9 +435,9 @@ fn train_step_folds_micro_batches() {
         for (kind, (_, executions)) in &single_counts {
             // The optimizer program's single all-reduce over replicas is 14 steps; train_step makes 46 calls, one per layer plus head.
             let expected = if kind == "p2p_inter" { separate[kind] - 14 + REPLICA_ALL_REDUCE_STEPS } else { separate[kind] };
-            assert_eq!(*executions, expected, "{context} {kind}：train_step(1) 与三个程序之和");
+            assert_eq!(*executions, expected, "{context} {kind}: train_step(1) against the sum of the three programs");
         }
-        println!("{context} train_step slot 数 {}（micro_batch_count 1 和 4 相同）；forward + backward + optimizer 三个程序共 {} 个 slot",
+        println!("{context} train_step slots {} (same for micro_batch_count 1 and 4); forward + backward + optimizer slots {}",
             single.train_step_program().n_slots(),
             single.forward_program().n_slots() + single.backward_program().n_slots() + single.optimizer_program().n_slots());
     }
@@ -448,9 +448,9 @@ fn train_step_folds_micro_batches() {
 #[test]
 fn print_schedule_with_fake_durations() {
     let bridge = PerfApiBridge::structure_only();
-    println!("假时长（ms，每个 kind 一个固定值，见 fake_kind_time_ms）下的 step；通信倍率乘在 FSDP 的 all-gather / reduce-scatter / 跨副本 all-reduce 上");
-    println!("{:<10} {:>4} {:>6} {:>10} {:>10} {:>12} {:>12} {:>10} {:>10}", "(eFSDP,EP)", "mb", "通信×", "step ms", "计算忙", "all-gather忙",
-        "RS+AR 忙", "暴露通信", "串行和");
+    println!("step with fake durations (ms, one fixed value per kind, see fake_kind_time_ms); the communication scale applies to the FSDP all-gather / reduce-scatter / all-reduce over replicas");
+    println!("{:<10} {:>4} {:>6} {:>10} {:>10} {:>12} {:>12} {:>10} {:>10}", "(eFSDP,EP)", "mb", "comm×", "step ms", "compute", "all-gather",
+        "RS+AR", "exposed", "serial sum");
     for (expert_fsdp_size, expert_parallel_size) in EXPERT_GRIDS {
         for micro_batch_count in [1, 4] {
             let deployment = Glm53FlashTrainDeployment { micro_batch_count, ..deployment(expert_fsdp_size, expert_parallel_size, 131072) };
@@ -467,8 +467,8 @@ fn print_schedule_with_fake_durations() {
                     schedule.total_ms, busy("default"), busy("fsdp_all_gather"), busy("fsdp_reduce_scatter"), schedule.exposed_wait_ms, serial_sum);
                 exposed_by_scale.push((schedule.exposed_wait_ms, schedule.total_ms));
             }
-            assert!(exposed_by_scale[1].0 > exposed_by_scale[0].0, "通信加倍，暴露的通信应增加：{exposed_by_scale:?}");
-            assert!(exposed_by_scale[1].1 >= exposed_by_scale[0].1, "通信加倍，step 时间不应减少：{exposed_by_scale:?}");
+            assert!(exposed_by_scale[1].0 > exposed_by_scale[0].0, "doubling communication should increase the exposed communication: {exposed_by_scale:?}");
+            assert!(exposed_by_scale[1].1 >= exposed_by_scale[0].1, "doubling communication should not shorten the step: {exposed_by_scale:?}");
         }
     }
 }
@@ -481,9 +481,9 @@ fn stash_is_layer_inputs_only() {
         let model = build_with(4, 16, sequence_length, LayerFolding::AllIdentical, &bridge);
         let batch = model.micro_batch();
         let tokens = u64::from(batch.token_count);
-        assert_eq!(tokens, u64::from(sequence_length / 8), "每 rank 的 token 数是 序列长度 / cp");
+        assert_eq!(tokens, u64::from(sequence_length / 8), "tokens per rank are sequence length / cp");
         let layer_stash = report::storage_bytes(model.recording(), &model.stash().layer_value_ids(), &batch).unwrap();
-        assert!(within_one_percent(layer_stash, 45 * 4 * 4096 * 2 * tokens), "序列 {sequence_length}：层 stash {layer_stash}");
+        assert!(within_one_percent(layer_stash, 45 * 4 * 4096 * 2 * tokens), "sequence {sequence_length}: layer stash {layer_stash}");
     }
 }
 
@@ -493,8 +493,8 @@ fn invalid_deployments_are_rejected() {
     let model_config = model_cfg();
     let invalid = |deployment: Glm53FlashTrainDeployment| match build("glm53_train".into(), &model_config, &deployment, LayerFolding::AllIdentical, &bridge) {
         Err(BuildError::InvalidProgram { reason, .. }) => reason,
-        Err(other) => panic!("应是 InvalidProgram：{other:?}"),
-        Ok(_) => panic!("{deployment:?} 应被拒绝"),
+        Err(other) => panic!("expected InvalidProgram: {other:?}"),
+        Ok(_) => panic!("{deployment:?} should be rejected"),
     };
     // 288 experts are not divisible by EP64.
     println!("{}", invalid(deployment(1, 64, 131072)));
@@ -502,7 +502,7 @@ fn invalid_deployments_are_rejected() {
     println!("{}", invalid(deployment(2, 16, 131072)));
     // CP3: the dense group has 3 ranks, which cannot split KDA in_proj and most dense parameters (the 36 local experts of grid (3, 8) can).
     let reason = invalid(Glm53FlashTrainDeployment { context_parallel_size: 3, expert_fsdp_size: 3, sequence_length: 6 * 1024, ..deployment(3, 8, 131072) });
-    assert!(reason.contains("FSDP 切分不整除") && reason.contains("不能被 3 个分片整除"), "{reason}");
+    assert!(reason.contains("uneven FSDP shards") && reason.contains("not divisible by 3 shards"), "{reason}");
     println!("{reason}");
 }
 
@@ -522,11 +522,11 @@ const FIRST_VERSION_PEAKS: [((u32, u32), u32, f64, f64); 4] = [
 #[test]
 fn print_memory_and_communication_summary() {
     let bridge = PerfApiBridge::structure_only();
-    println!("GLM-5.3-Flash 训练，64 × B200，CP8，稠密 (replicate, fsdp, cp) = (8, 1, 8)；每 rank，激活峰值 GiB（不含常驻）：");
-    println!("  第一版 = parallel + 顺序时间线 + fp32 softmax；顺序 = 现在的程序按录制顺序（含 async，近似）；按时间 = schedule（假时长）排出的峰值");
-    println!("  bwd 慢通信 = 通信×10 的按时间峰值；CE 段 = forward 分块 cross entropy 那段时间里的按时间峰值");
-    println!("{:<10} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8} {:>7} {:>7} {:>6}", "(eFSDP,EP)", "序列", "常驻", "第一版fwd", "顺序fwd", "按时间fwd",
-        "第一版bwd", "顺序bwd", "按时间bwd", "bwd慢通信", "step按时间", "CE段", "stash", "CE块");
+    println!("GLM-5.3-Flash training, 64 × B200, CP8, dense (replicate, fsdp, cp) = (8, 1, 8); per rank, activation peaks in GiB (without resident memory):");
+    println!("  v1 = parallel + recording order + fp32 softmax; order = this program in recording order (with async, approximate); time = peak from the schedule (fake durations)");
+    println!("  bwd slow = peak by time with communication ×10; CE = peak by time during the chunked cross entropy of forward");
+    println!("{:<10} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8} {:>7} {:>7} {:>6}", "(eFSDP,EP)", "seq", "resid", "v1 fwd", "ord fwd", "t fwd",
+        "v1 bwd", "ord bwd", "t bwd", "bwd slow", "t step", "CE", "stash", "chunk");
     for (expert_fsdp_size, expert_parallel_size) in EXPERT_GRIDS {
         for sequence_length in SEQUENCE_LENGTHS {
             let model = build_with(expert_fsdp_size, expert_parallel_size, sequence_length, LayerFolding::AllIdentical, &bridge);
@@ -548,7 +548,7 @@ fn print_memory_and_communication_summary() {
             let train_step = recording.program_index("train_step");
             let scheduled_step = report::scheduled_memory(recording, train_step, &batch, &fake_schedule(model.train_step_program(), 1.0));
             assert_eq!(scheduled_step.accuracy, report::MemoryAccuracy::Reliable);
-            assert!(scheduled_backward.peak >= backward.peak, "按时间的峰值不应小于按顺序的峰值");
+            assert!(scheduled_backward.peak >= backward.peak, "the peak by time should not be below the one in recording order");
             let stash = report::storage_bytes(recording, &model.stash().tensor_ids(), &batch).unwrap();
             let (_, _, first_forward, first_backward) = FIRST_VERSION_PEAKS.iter()
                 .find(|(grid, length, _, _)| *grid == (expert_fsdp_size, expert_parallel_size) && *length == sequence_length).unwrap();
@@ -556,15 +556,15 @@ fn print_memory_and_communication_summary() {
                 sequence_length, report::gib(resident), first_forward, report::gib(forward.peak), report::gib(scheduled_forward.peak), first_backward,
                 report::gib(backward.peak), report::gib(scheduled_backward.peak), report::gib(slow_backward.peak), report::gib(scheduled_step.peak),
                 report::gib(cross_entropy.peak), report::gib(stash), model.cross_entropy_chunk_tokens());
-            println!("    按时间的峰值在：fwd {}，bwd {}，step {}", report::describe_call(recording, scheduled_forward.peak_call),
+            println!("    peak by time at: fwd {}, bwd {}, step {}", report::describe_call(recording, scheduled_forward.peak_call),
                 report::describe_call(recording, scheduled_backward.peak_call), report::describe_call(recording, scheduled_step.peak_call));
-            println!("    step 峰值时刻最大的几块：{}", scheduled_step.live_at_peak.iter().take(4)
-                .map(|(name, bytes, _)| format!("{name} {:.2} GiB", report::gib(*bytes))).collect::<Vec<_>>().join("，"));
+            println!("    largest tensors at the step peak: {}", scheduled_step.live_at_peak.iter().take(4)
+                .map(|(name, bytes, _)| format!("{name} {:.2} GiB", report::gib(*bytes))).collect::<Vec<_>>().join(", "));
         }
     }
-    println!("每层每个 micro-batch 的通信（每 rank，MiB）：all-gather 是 bf16 完整权重（forward、backward 各一次），reduce-scatter 是 fp32 完整梯度，");
-    println!("all-to-all 是一次 dispatch / combine 的线上字节（行数 = 本地 token × 每 token 的不同目标 rank 数，每行 4096·2 字节；forward 2 次，backward 重算 2 + 反向 2 次）");
-    println!("{:<10} {:>7} {:<10} {:>12} {:>12} {:>12} {:>12} {:>14}", "(eFSDP,EP)", "序列", "层", "AG 稠密", "AG 专家", "RS 稠密", "RS 专家", "A2A 每次");
+    println!("communication per layer and micro-batch (per rank, MiB): all-gather is full bf16 weights (once in forward, once in backward), reduce-scatter is full fp32 gradients,");
+    println!("all-to-all is the wire bytes of one dispatch / combine (rows = local tokens × distinct target ranks per token, 4096·2 bytes per row; forward 2, backward 2 recomputed + 2 backward)");
+    println!("{:<10} {:>7} {:<10} {:>12} {:>12} {:>12} {:>12} {:>14}", "(eFSDP,EP)", "seq", "layer", "AG dense", "AG experts", "RS dense", "RS experts", "A2A per call");
     for (expert_fsdp_size, expert_parallel_size) in EXPERT_GRIDS {
         for sequence_length in SEQUENCE_LENGTHS {
             let model = build_with(expert_fsdp_size, expert_parallel_size, sequence_length, LayerFolding::AllIdentical, &bridge);
@@ -586,7 +586,7 @@ fn print_memory_and_communication_summary() {
 /// first (kind, backend) not registered in Python, so each distinct op (by fold key) builds separately: registered ones go into the
 /// dry-run report (missing rows), unregistered ones are listed apart.
 #[test]
-#[ignore = "需要 Python perf_api（读 profile.db）：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
+#[ignore = "needs Python perf_api (reads profile.db): PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
 fn dry_run_lists_missing_profile_rows() {
     let structure_bridge = PerfApiBridge::structure_only();
     let bridge = PerfApiBridge::new().unwrap();
@@ -610,12 +610,12 @@ fn dry_run_lists_missing_profile_rows() {
         }
     }
     let report = bridge.take_dry_run_report();
-    println!("GLM-5.3-Flash 训练（两种专家网格 × 序列 131072 / 262144），{} 个不同的 op：", seen_fold_keys.len());
-    println!("Python 已注册、profile.db 缺行的（{} 个）：", report.len());
+    println!("GLM-5.3-Flash training (two expert grids × sequence 131072 / 262144), {} distinct ops:", seen_fold_keys.len());
+    println!("registered in Python, rows missing in profile.db ({}):", report.len());
     for row in &report {
         println!("{row}");
     }
-    println!("Python 侧没有注册 profiler spec 的（{} 个）：", unregistered.len());
+    println!("no profiler spec registered in Python ({}):", unregistered.len());
     for line in &unregistered {
         println!("{line}");
     }
@@ -649,7 +649,7 @@ fn hand_p2p_inter_ms(message_size_bytes: u64) -> f64 {
 /// - all-reduce over replicas: head, 79.3 MB per step, +1.6%; layers, 9.0–18.0 MB per step, +8% to +10% (bandwidth still ramps up there:
 ///   the 16 MB row reaches only 41 GB/s, so the hand count at 48.7 GB/s is optimistic).
 #[test]
-#[ignore = "需要 Python perf_api（读 profile.db）：PYTHONPATH=<worktree> cargo test --lib glm53_flash_train::tests::export_train_step_traces -- --ignored --nocapture"]
+#[ignore = "needs Python perf_api (reads profile.db): PYTHONPATH=<worktree> cargo test --lib glm53_flash_train::tests::export_train_step_traces -- --ignored --nocapture"]
 fn export_train_step_traces() {
     let structure_bridge = PerfApiBridge::structure_only();
     let bridge = PerfApiBridge::new().unwrap();
@@ -661,29 +661,29 @@ fn export_train_step_traces() {
         let compiled = model.train_step_program();
         let batch = model.micro_batch();
         let durations = trace::mixed_durations(compiled, &batch, &bridge, trace::placeholder_kind_time_ms);
-        let title = format!("GLM-5.3-Flash train_step，64 × B200，EP{expert_parallel_size} × eFSDP{expert_fsdp_size}，CP8，序列 131072，2 个 micro-batch（每 rank 视角）");
+        let title = format!("GLM-5.3-Flash train_step, 64 × B200, EP{expert_parallel_size} × eFSDP{expert_fsdp_size}, CP8, sequence 131072, 2 micro-batches (one rank)");
         let (trace_json, schedule, summary) = trace::chrome_trace(recording, "train_step", compiled, &batch, &durations, &title).unwrap();
         let file_name = if expert_parallel_size == 16 { "glm53_train_step.json".to_string() } else { format!("glm53_train_step_ep{expert_parallel_size}_efsdp{expert_fsdp_size}.json") };
         let path = directory.join(file_name);
         trace::write_chrome_trace(&path, &trace_json).unwrap();
 
         println!("\n=== {title}");
-        println!("写到 {}（{:.1} MB）", path.display(), std::fs::metadata(&path).unwrap().len() as f64 / 1e6);
+        println!("wrote {} ({:.1} MB)", path.display(), std::fs::metadata(&path).unwrap().len() as f64 / 1e6);
         let measured_slots = durations.sources.iter().filter(|source| **source == trace::DurationSource::Measured).count();
-        println!("slot：{} 个，实测 {measured_slots}，占位 {}", durations.sources.len(), durations.sources.len() - measured_slots);
+        println!("slots: {}, measured {measured_slots}, placeholder {}", durations.sources.len(), durations.sources.len() - measured_slots);
         let mut measured_kinds: BTreeMap<String, usize> = BTreeMap::new();
         for (slot, source) in compiled.tree().slots.iter().zip(&durations.sources) {
             if *source == trace::DurationSource::Measured {
                 *measured_kinds.entry(slot.kind.clone()).or_insert(0) += 1;
             }
         }
-        println!("实测的 slot 按 kind：{measured_kinds:?}");
-        println!("占位的原因（kind，原因 → slot 数）：");
+        println!("measured slots by kind: {measured_kinds:?}");
+        println!("why placeholders are used (kind, slots, reason):");
         for ((kind, reason), count) in &durations.placeholder_reasons {
             println!("  {kind:<32} {count:>4}  {}", reason.chars().take(110).collect::<String>());
         }
-        println!("step {:.1} ms，暴露的通信（compute 因 wait 空等）{:.1} ms", summary.total_ms, summary.exposed_wait_ms);
-        println!("{:<22} {:>10} {:>10} {:>10} {:>8}", "stream", "忙 ms", "实测 ms", "占位 ms", "实测占比");
+        println!("step {:.1} ms, exposed communication (compute idle in a wait) {:.1} ms", summary.total_ms, summary.exposed_wait_ms);
+        println!("{:<22} {:>10} {:>10} {:>10} {:>8}", "stream", "busy ms", "meas. ms", "plh. ms", "meas. %");
         for stream in &summary.streams {
             println!("{:<22} {:>10.1} {:>10.1} {:>10.1} {:>7.1}%", stream.name, stream.busy_ms, stream.measured_ms, stream.placeholder_ms,
                 100.0 * stream.measured_ms / stream.busy_ms.max(1e-9));
@@ -692,8 +692,8 @@ fn export_train_step_traces() {
         // Prices of cross-node communication, one line per p2p_inter slot.
         let (inputs, _) = compiled.slot_inputs(&batch);
         let call_slots = compiled.call_slot_indices();
-        println!("跨节点通信（p2p_inter，H200 nccl 曲线）：一次调用的计价与手算");
-        println!("{:<52} {:>6} {:>12} {:>10} {:>10} {:>10} {:>8}", "调用", "步数", "每步 MB", "每步 ms", "调用 ms", "手算 ms", "误差");
+        println!("communication across nodes (p2p_inter, H200 nccl curve): price of one call against the hand count");
+        println!("{:<52} {:>6} {:>12} {:>10} {:>10} {:>10} {:>8}", "call", "steps", "MB/step", "ms/step", "call ms", "hand ms", "error");
         let mut printed = BTreeSet::new();
         for scheduled in &schedule.calls {
             let call = &recording.calls[scheduled.call_index];
@@ -730,10 +730,10 @@ fn export_train_step_traces() {
                 let hand = f64::from(steps) * hand_p2p_inter_ms(message_size_bytes);
                 println!("{description:<52} {steps:>6} {:>12.1} {step_ms:>10.3} {priced:>10.2} {hand:>10.2} {:>7.1}%", message_size_bytes as f64 / 1e6,
                     100.0 * (priced - hand) / hand);
-                assert_eq!(durations.sources[*slot], trace::DurationSource::Measured, "{description}：p2p_inter 应查到 H200 的实测曲线");
+                assert_eq!(durations.sources[*slot], trace::DurationSource::Measured, "{description}: p2p_inter should hit the measured H200 curve");
             }
         }
     }
-    println!("\n打开方式：https://ui.perfetto.dev → Open trace file（或 chrome://tracing → Load）选上面的 JSON。泳道：layers（层区间）、compute、\
-        fsdp_all_gather、fsdp_reduce_scatter；名字前有 \"~ \" 的调用含占位时长；下方两条 counter 是激活和常驻内存（GiB）。");
+    println!("\nTo view: https://ui.perfetto.dev → Open trace file (or chrome://tracing → Load) and pick the JSON above. Lanes: layers (layer spans), compute, \
+        fsdp_all_gather, fsdp_reduce_scatter; calls prefixed with \"~ \" include placeholder durations; the two counters below are activation and resident memory (GiB).");
 }

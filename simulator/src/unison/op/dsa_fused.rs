@@ -49,8 +49,8 @@ pub struct SplitRows {
 fn split_outputs(name: &str, packed: Tensor, columns: &SplitRowColumns) -> Vec<NewOutput> {
     let packed_info = dsl::tensor_info(packed);
     let width = columns.q_lora.get() + columns.kv_lora.get() + 2 * columns.index_dim.get() + columns.index_heads.get();
-    assert_eq!(packed_info.last_fixed_dimension().get(), width, "{name}: {} 的宽度与各列之和不符", packed_info.name);
-    assert_eq!(packed_info.dtype, DType::Fp32, "{name}: 融合投影应是 fp32");
+    assert_eq!(packed_info.last_fixed_dimension().get(), width, "{name}: width of {} is not the sum of the columns", packed_info.name);
+    assert_eq!(packed_info.dtype, DType::Fp32, "{name}: the fused projection should be fp32");
     let output = |suffix: &str, width: Dim, dtype: DType| NewOutput { name: format!("{name}.{suffix}"), shape: vec![packed_info.shape[0].clone(), Extent::Fixed(width)], dtype };
     vec![
         output("latents", columns.q_lora.clone() + columns.kv_lora.clone(), DType::Bf16),
@@ -61,7 +61,7 @@ fn split_outputs(name: &str, packed: Tensor, columns: &SplitRowColumns) -> Vec<N
 }
 
 fn split_rows(outputs: Vec<Tensor>, columns: &SplitRowColumns) -> SplitRows {
-    let [latents, index_key, gate_score, head_weights] = outputs[..] else { unreachable!("四个输出") };
+    let [latents, index_key, gate_score, head_weights] = outputs[..] else { unreachable!("four outputs") };
     dsl::define_parts(latents, &[("q", columns.q_lora.clone()), ("kv", columns.kv_lora.clone())]);
     SplitRows { latents, index_key, gate_score, head_weights }
 }
@@ -194,7 +194,7 @@ pub fn hadamard_fp8_quant_weight_scale(name: &str, packed: Tensor, head_weights:
     let packed_info = dsl::tensor_info(packed);
     let index_heads = head_weights.last_dim();
     let query_width = packed_info.part_width("index_query").clone();
-    assert_eq!(query_width.get(), index_heads.get() * index_head_dim.get(), "{name}: indexer query 的宽度应为 heads·head_dim");
+    assert_eq!(query_width.get(), index_heads.get() * index_head_dim.get(), "{name}: indexer query width should be heads·head_dim");
     let op_description = HadamardFp8QuantWeightScaleOpDescription {
         config: HadamardFp8QuantWeightScaleKernelConfig {
             backends: Vec::new(),
@@ -253,7 +253,7 @@ pub fn batched_gemm_static_fp8_quant(name: &str, input: Tensor, weight: Tensor, 
     let input_info = dsl::tensor_info(input);
     let weight_shape = weight.shape();
     let [heads, output_columns, inner_dimension] = [0, 1, 2].map(|axis| weight_shape[axis].fixed().clone());
-    assert_eq!(input_info.last_fixed_dimension().get(), heads.get() * inner_dimension.get(), "{name}: {} 的宽度应为 heads·k", input_info.name);
+    assert_eq!(input_info.last_fixed_dimension().get(), heads.get() * inner_dimension.get(), "{name}: width of {} should be heads·k", input_info.name);
     let op_description = BatchedGemmStaticFp8QuantOpDescription {
         config: BatchedGemmStaticFp8QuantKernelConfig {
             backends: Vec::new(),

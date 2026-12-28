@@ -188,7 +188,7 @@ impl SparseMlaBlock {
         if let Some(weights) = &self.indexer_weights {
             *selected = Some(self.select_tokens(weights, projected.input, projected.q_a));
         }
-        let indices = selected.expect("第一层自己算 top-k").indices;
+        let indices = selected.expect("the first layer computes its own top-k").indices;
         dsl::when(&has_rows(RowCountSource::Tokens), || self.attend(&projected, indices))
     }
 
@@ -236,7 +236,7 @@ impl SparseMlaBlock {
         }
         op::mla_cache_append("attention.mla_cache_append", latent, rope_key, latent_dtype, CACHE_BLOCK_SIZE, "plain");
         let (slots, attended) = match self.path.kernels {
-            AttentionKernels::SglangFp8 => unreachable!("拼 query 和换槽号都并进了别的发射"),
+            AttentionKernels::SglangFp8 => unreachable!("query concat and index remap are part of other launches"),
             AttentionKernels::TrtllmFp8 => {
                 let slots = op::sparse_index_remap("attention.index_remap", indices, self.path.max_model_len, CACHE_BLOCK_SIZE, self.path.verify_width);
                 (slots, op::sparse_mla_prefill("attention.sparse_prefill", query, slots, self.heads.clone(), &self.sparse))

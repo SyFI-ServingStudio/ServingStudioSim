@@ -78,12 +78,12 @@ pub fn fused_moe(name: &str, hidden: Tensor, quantized: Tensor, group_size: u32,
     let hidden_info = dsl::tensor_info(hidden);
     let gate_up_info = dsl::tensor_info(weights.gate_up);
     let down_info = dsl::tensor_info(weights.down);
-    let [local_experts, double_intermediate, weight_hidden] = gate_up_info.shape.as_slice() else { panic!("{name}: gate_up 应为三维") };
-    assert_eq!(weight_hidden.fixed(), hidden_info.last_fixed_dimension(), "{name}: gate_up 的 hidden 与输入不符");
+    let [local_experts, double_intermediate, weight_hidden] = gate_up_info.shape.as_slice() else { panic!("{name}: gate_up must have three dimensions") };
+    assert_eq!(weight_hidden.fixed(), hidden_info.last_fixed_dimension(), "{name}: gate_up's hidden differs from the input's");
     let intermediate = down_info.shape[2].fixed().clone();
-    assert_eq!(double_intermediate.fixed().get(), 2 * intermediate.get(), "{name}: gate_up 宽度应为 2·intermediate");
+    assert_eq!(double_intermediate.fixed().get(), 2 * intermediate.get(), "{name}: gate_up must be 2·intermediate wide");
     let routing_width = routing_input.last_dim().get();
-    assert!(routing_width == routing.num_experts.get() || routing_width == routing.top_k, "{name}: 路由输入宽度应为专家数（logits）或 top_k（预选）");
+    assert!(routing_width == routing.num_experts.get() || routing_width == routing.top_k, "{name}: the routing input must be as wide as the expert count (logits) or top_k (already selected)");
     let quantized_info = dsl::tensor_info(quantized);
     let op_description = FusedMoeOpDescription {
         config: Nvfp4FusedMoeKernelConfig {
@@ -203,8 +203,8 @@ pub fn bf16_fused_moe(name: &str, hidden: Tensor, routing_input: Tensor, weights
     let hidden_info = dsl::tensor_info(hidden);
     let gate_up_info = dsl::tensor_info(weights.gate_up);
     let intermediate = dsl::tensor_info(weights.down).shape[2].fixed().clone();
-    assert_eq!((gate_up_info.dtype, gate_up_info.shape[1].fixed().get()), (hidden_info.dtype, 2 * intermediate.get()), "{name}: gate_up 应与激活同 dtype，宽 2·intermediate");
-    assert!(routing.gated_activation.is_none() && routing.extra_token_points.is_empty(), "{name}: 这个 kernel 只有 SwiGLU 和公共网格");
+    assert_eq!((gate_up_info.dtype, gate_up_info.shape[1].fixed().get()), (hidden_info.dtype, 2 * intermediate.get()), "{name}: gate_up must have the activation's dtype and be 2·intermediate wide");
+    assert!(routing.gated_activation.is_none() && routing.extra_token_points.is_empty(), "{name}: this kernel only has SwiGLU and the common grid");
     let op_description = Bf16FusedMoeOpDescription {
         config: Bf16FusedMoeKernelConfig {
             backends: Vec::new(),

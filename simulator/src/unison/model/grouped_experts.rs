@@ -29,7 +29,7 @@ pub struct Experts {
 impl Experts {
     pub fn new(weight_prefix: &str, hidden: &Dim, intermediate: &Dim, dtype: DType, load: ExpertLoad, kernels: ExpertKernels) -> Self {
         let local_experts = Dim::param("local_experts", load.local_ppm.len() as u32);
-        assert!(kernels == ExpertKernels::GroupedGemm || dtype == DType::Fp8E4m3, "block-scale 的专家 kernel 要求 fp8 权重");
+        assert!(kernels == ExpertKernels::GroupedGemm || dtype == DType::Fp8E4m3, "the block-scale expert kernels need fp8 weights");
         Experts {
             gate_up: dsl::parameter(&format!("{weight_prefix}.gate_up.weight"), vec![local_experts.clone(), 2 * intermediate.clone(), hidden.clone()], dtype),
             down: dsl::parameter(&format!("{weight_prefix}.down.weight"), vec![local_experts, hidden.clone(), intermediate.clone()], dtype),

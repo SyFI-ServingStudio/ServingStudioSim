@@ -90,13 +90,13 @@ impl Extent {
     pub fn fixed(&self) -> &Dim {
         match self {
             Extent::Fixed(dim) => dim,
-            Extent::BatchRows(source) | Extent::BatchRowsOn(source, _) => panic!("维度是每迭代的 {source:?}，不是常数"),
+            Extent::BatchRows(source) | Extent::BatchRowsOn(source, _) => panic!("the dimension is {source:?}, which changes per iteration, not a constant"),
         }
     }
     pub fn row_count_source(&self) -> RowCountSource {
         match self {
             Extent::BatchRows(source) | Extent::BatchRowsOn(source, _) => *source,
-            Extent::Fixed(dim) => panic!("维度是常数 {dim}，不是每迭代的行数"),
+            Extent::Fixed(dim) => panic!("the dimension is the constant {dim}, not a per-iteration row count"),
         }
     }
 }
@@ -175,10 +175,10 @@ impl TensorInfo {
         self.shape[0].row_count_source()
     }
     pub fn last_fixed_dimension(&self) -> &Dim {
-        self.shape.last().expect("标量没有最后一维").fixed()
+        self.shape.last().expect("a scalar has no last dimension").fixed()
     }
     pub fn part_width(&self, part: &str) -> &Dim {
-        &self.parts.iter().find(|(name, _)| name == part).unwrap_or_else(|| panic!("{} 没有名为 {part} 的段", self.name)).1
+        &self.parts.iter().find(|(name, _)| name == part).unwrap_or_else(|| panic!("{} has no part named {part}", self.name)).1
     }
     /// The element count of a tensor with a constant shape (a parameter, optimizer state).
     pub fn fixed_element_count(&self) -> u64 {
@@ -370,7 +370,7 @@ impl Recording {
         }
     }
     pub fn program_index(&self, name: &str) -> usize {
-        self.programs.iter().position(|program| program.name == name).unwrap_or_else(|| panic!("没有程序 {name}"))
+        self.programs.iter().position(|program| program.name == name).unwrap_or_else(|| panic!("no program {name}"))
     }
 }
 
@@ -391,7 +391,7 @@ pub fn record(gpu_name: &str, region: impl FnOnce()) -> Recording {
     }
     RECORDING.with(|recording| {
         let mut slot = recording.borrow_mut();
-        assert!(slot.is_none(), "record 不能嵌套");
+        assert!(slot.is_none(), "record cannot be nested");
         *slot = Some(Recording {
             gpu_name: gpu_name.to_string(),
             tensors: Vec::new(),
@@ -421,7 +421,7 @@ pub fn record(gpu_name: &str, region: impl FnOnce()) -> Recording {
 
 /// Runs action on the current recording. The borrow lasts only for this call and never spans user code.
 fn with_recording<Output>(action: impl FnOnce(&mut Recording) -> Output) -> Output {
-    RECORDING.with(|recording| action(recording.borrow_mut().as_mut().expect("不在 record 里")))
+    RECORDING.with(|recording| action(recording.borrow_mut().as_mut().expect("not inside record")))
 }
 
 pub fn tensor_info(id: Tensor) -> TensorInfo {
@@ -437,7 +437,7 @@ pub fn gpu_name() -> String {
 /// Called by the expansion of #[program].
 pub fn begin_program(name: String) {
     with_recording(|recording| {
-        assert!(recording.current_program.is_none(), "程序 {name} 开始时，上一个程序还没结束");
+        assert!(recording.current_program.is_none(), "program {name} starts before the previous one has ended");
         recording.programs.push(Program { name, output_ports: Vec::new() });
         recording.current_program = Some(recording.programs.len() - 1);
     });
@@ -454,7 +454,7 @@ pub fn input_port(name: &str, shape: Vec<Extent>, dtype: DType, is_gradient: boo
 
 pub fn output_port(name: &str, values: Vec<Tensor>) {
     with_recording(|recording| {
-        let program = recording.current_program.expect("output_port 必须在程序里");
+        let program = recording.current_program.expect("output_port must be in a program");
         recording.programs[program].output_ports.push((name.to_string(), values));
     });
 }
@@ -545,7 +545,7 @@ pub fn parameter_gradient_buffer(parameter: Tensor) -> Tensor {
 
 /// State each request keeps across iterations. The first dimension is `RowCountSource::Requests`.
 pub fn request_state(name: &str, shape: Vec<Extent>, dtype: DType) -> Tensor {
-    assert_eq!(shape.first(), Some(&Extent::BatchRows(RowCountSource::Requests)), "{name}: 请求状态的第一维应是 Requests");
+    assert_eq!(shape.first(), Some(&Extent::BatchRows(RowCountSource::Requests)), "{name}: the first dimension of a request state must be Requests");
     new_tensor(name, shape, dtype, TensorKind::RequestState)
 }
 
@@ -625,7 +625,7 @@ fn view_of_rows(base: Tensor, row_count_source: RowCountSource, first_row: First
 /// One chunk of rows of the same storage (a zero-cost view, not priced): chunked cross entropy reads the lm_head input and labels one
 /// `RowCountSource::TokenChunk` at a time. Like [`view_with_rows`] a `View::WithRows`; the chunk's position is not recorded.
 pub fn view_row_chunk(base: Tensor, chunk_tokens: u32, local: &str) -> Tensor {
-    assert_eq!(tensor_info(base).row_count_source(), RowCountSource::Tokens, "{local}: 只能按块看 Tokens 行的张量");
+    assert_eq!(tensor_info(base).row_count_source(), RowCountSource::Tokens, "{local}: only a tensor with Tokens rows can be viewed in chunks");
     view_with_rows(base, RowCountSource::TokenChunk { chunk_tokens }, local)
 }
 
@@ -657,7 +657,7 @@ pub fn in_layer<Output>(layer_index: usize, region: impl FnOnce() -> Output) -> 
 /// that for calls outside layers. Cannot be nested.
 pub fn in_micro_batch<Output>(micro_batch_index: usize, region: impl FnOnce() -> Output) -> Output {
     let previous = with_recording(|recording| recording.current_micro_batch.replace(micro_batch_index));
-    assert!(previous.is_none(), "in_micro_batch 不能嵌套");
+    assert!(previous.is_none(), "in_micro_batch cannot be nested");
     let output = region();
     with_recording(|recording| recording.current_micro_batch = previous);
     output
@@ -715,14 +715,14 @@ pub fn include_cost_if<Output>(include: bool, region: impl FnOnce() -> Output) -
 pub fn variant<Choice: PartialEq + Debug, Output, const COUNT: usize>(segment: &str, chosen: Choice, implementations: [(Choice, &dyn Fn() -> Output); COUNT]) -> Output {
     let options: Vec<String> = implementations.iter().map(|(choice, _)| format!("{choice:?}")).collect();
     let mut matching = implementations.iter().filter(|(choice, _)| *choice == chosen);
-    let (_, implementation) = matching.next().unwrap_or_else(|| panic!("{segment}: 没有实现 {chosen:?}，可选 {options:?}"));
-    assert!(matching.next().is_none(), "{segment}: {chosen:?} 写了两次");
+    let (_, implementation) = matching.next().unwrap_or_else(|| panic!("{segment}: no implementation {chosen:?}, options {options:?}"));
+    assert!(matching.next().is_none(), "{segment}: {chosen:?} appears twice");
     with_recording(|recording| {
         let entry = SegmentVariant {
             segment: segment.to_string(),
             chosen: format!("{chosen:?}"),
             options,
-            program_index: recording.current_program.expect("variant 要写在程序里"),
+            program_index: recording.current_program.expect("variant must be in a program"),
             layer_index: recording.current_layer,
         };
         // Recorded once although the segment repeats on every rank and micro-batch.
@@ -737,8 +737,8 @@ pub fn variant<Choice: PartialEq + Debug, Output, const COUNT: usize>(segment: &
 /// whole branches; use it directly only when other calls sit between the branches or their conditions are not each other's opposite.
 pub fn select(predicate: &BatchPredicate, when_true: Tensor, when_false: Tensor, local: &str) -> Tensor {
     let (true_info, false_info) = (tensor_info(when_true), tensor_info(when_false));
-    assert_eq!(true_info.shape, false_info.shape, "{local}: 两个分支的 shape 不同（谓词 {predicate:?}）");
-    assert_eq!(true_info.dtype, false_info.dtype, "{local}: 两个分支的 dtype 不同");
+    assert_eq!(true_info.shape, false_info.shape, "{local}: the two branches have different shapes (predicate {predicate:?})");
+    assert_eq!(true_info.dtype, false_info.dtype, "{local}: the two branches have different dtypes");
     let id = new_tensor(&layer_qualified_name(local), true_info.shape, true_info.dtype, TensorKind::Activation);
     with_recording(|recording| {
         let batch_path = recording.current_batch_path.clone();
@@ -964,9 +964,9 @@ pub struct AsyncHandle {
 /// Runs the calls of region on stream, starting where they are recorded: the communication cannot start before compute on the GPU
 /// gets here. Returns the handle and region's output. Cannot be nested, and cannot use the default stream's name.
 pub fn start_async<Output>(stream: AsyncStream, region: impl FnOnce() -> Output) -> (AsyncHandle, Output) {
-    assert_ne!(stream.name, DEFAULT_STREAM, "start_async 的 stream 不能是默认 stream");
+    assert_ne!(stream.name, DEFAULT_STREAM, "start_async cannot use the default stream");
     let nested = with_recording(|recording| recording.current_scopes.iter().any(|scope| matches!(scope, Scope::Async { .. })));
-    assert!(!nested, "start_async（stream {}）不能嵌套在另一个 start_async 里", stream.name);
+    assert!(!nested, "start_async (stream {}) cannot be nested in another start_async", stream.name);
     let handle_id = new_region();
     let output = in_scope(Scope::Async { handle_id, stream }, region);
     (AsyncHandle { handle_id }, output)
@@ -976,7 +976,7 @@ pub fn start_async<Output>(stream: AsyncStream, region: impl FnOnce() -> Output)
 /// only allowed on the default stream, outside start_async.
 pub fn wait(handle: AsyncHandle) {
     let in_async = with_recording(|recording| recording.current_scopes.iter().any(|scope| matches!(scope, Scope::Async { .. })));
-    assert!(!in_async, "wait 只能录在默认 stream 上，不能在 start_async 里");
+    assert!(!in_async, "wait can only be recorded on the default stream, not inside start_async");
     record_call(CallKind::Wait { handle_id: handle.handle_id }, "wait", Vec::new(), Vec::new(), None);
 }
 
@@ -1025,7 +1025,7 @@ pub fn record_op_with_math(name: &str, op_description: Box<dyn OpDescription>, m
     in_place_writes: Vec<Tensor>) -> Vec<Tensor> {
     let by_bytes = op_description.approximation() == Some(ONLY_BYTES_KNOWN);
     let outputs = record_op(name, op_description, reads, new_outputs, in_place_writes);
-    with_recording(|recording| recording.calls.last_mut().expect("刚记录了一次").math = Some(math));
+    with_recording(|recording| recording.calls.last_mut().expect("a call was just recorded").math = Some(math));
     if by_bytes {
         approximate_last_call(PRICED_BY_BYTES);
     }
@@ -1034,7 +1034,7 @@ pub fn record_op_with_math(name: &str, op_description: Box<dyn OpDescription>, m
 
 pub fn record_call(kind: CallKind, name: &str, reads: Vec<Tensor>, writes: Vec<Tensor>, op_description: Option<Box<dyn OpDescription>>) {
     with_recording(|recording| {
-        let program_index = recording.current_program.unwrap_or_else(|| panic!("{name}：调用必须在程序里"));
+        let program_index = recording.current_program.unwrap_or_else(|| panic!("{name}: a call must be in a program"));
         let call = RecordedCall {
             kind,
             name: name.to_string(),
@@ -1087,7 +1087,7 @@ pub fn take_calls<Output>(name: &str, region: impl FnOnce() -> Output) -> (Outpu
         for call in &calls {
             let same_context = call.scopes == recording.current_scopes && call.predicates == recording.current_predicates
                 && call.batch_path == recording.current_batch_path && call.layer_index == recording.current_layer;
-            assert!(same_context, "{name}: 组合里的 {} 不能写在 dsl::when / on_batch / per_rank / start_async 里，把它们写在组合外面", call.name);
+            assert!(same_context, "{name}: {} cannot be in a dsl::when / on_batch / per_rank / start_async inside the combined op; put those outside it", call.name);
         }
         calls
     });
@@ -1112,7 +1112,7 @@ fn layer_qualified(recording: &Recording, local: &str) -> String {
 
 pub fn expect_shape(name: &str, id: Tensor, expected: &[Extent]) {
     let actual_info = tensor_info(id);
-    assert_eq!(actual_info.shape.as_slice(), expected, "{name}: {} 的 shape 是 {:?}，应为 {:?}", actual_info.name, actual_info.shape, expected);
+    assert_eq!(actual_info.shape.as_slice(), expected, "{name}: {} has shape {:?}, expected {:?}", actual_info.name, actual_info.shape, expected);
 }
 
 /// Strips the "layers.N." prefix.

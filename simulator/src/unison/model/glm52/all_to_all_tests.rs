@@ -70,7 +70,7 @@ fn batches(rank_count: usize) -> Vec<(&'static str, Vec<ArchGroupInput>)> {
 }
 
 #[test]
-#[ignore = "要 profile.db"]
+#[ignore = "needs profile.db"]
 fn all_to_all_metrics_match_golden() {
     let mut golden = Golden::open("glm52/all_to_all_metrics");
     for (fp8, popularity) in [(true, Some(POPULARITY)), (true, None), (false, Some(POPULARITY)), (false, None)] {
@@ -85,7 +85,7 @@ fn all_to_all_metrics_match_golden() {
 }
 
 #[test]
-#[ignore = "要 profile.db，用 --release 跑"]
+#[ignore = "needs profile.db; run with --release"]
 fn all_to_all_eval_time() {
     let batches = batches(8);
     let batch = |name: &str| batches.iter().find(|(batch_name, _)| batch_name.starts_with(name)).unwrap();

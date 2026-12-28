@@ -36,13 +36,13 @@ pub const DEFAULT_CROSS_NODE_PROFILE_GPU: &str = "NVIDIA H200";
 fn fixed_bytes(name: &str, shape: &[Extent], dtype: DType) -> u64 {
     let elements: u64 = shape.iter().map(|extent| match extent {
         Extent::Fixed(dim) => u64::from(dim.get()),
-        Extent::BatchRows(source) | Extent::BatchRowsOn(source, _) => panic!("{name}: 跨节点训练通信的消息应是常数 shape，这一维是每迭代的 {source:?}"),
+        Extent::BatchRows(source) | Extent::BatchRowsOn(source, _) => panic!("{name}: a cross-node training message should have a constant shape, but this dimension is the per-iteration {source:?}"),
     }).product();
     elements * u64::from(dtype.size_bytes())
 }
 
 fn p2p_inter_config(group: CommunicationGroup, cross_node_profile_gpu: &str) -> P2pInterKernelConfig {
-    assert_eq!(group.fabric, Fabric::Infiniband, "跨节点的 op 只用于跨节点（infiniband）的组");
+    assert_eq!(group.fabric, Fabric::Infiniband, "cross-node ops are only for groups across nodes (infiniband)");
     P2pInterKernelConfig { backends: Vec::new(), gpu_name: cross_node_profile_gpu.to_string(), fabric: group.fabric }
 }
 
@@ -53,14 +53,14 @@ fn p2p_inter_config(group: CommunicationGroup, cross_node_profile_gpu: &str) -> 
 /// Priced as a ring: message = the sum of all full weights' bytes, time = (N−1) × p2p_inter(message / N).
 pub fn all_gather_parameters_across_nodes(name: &str, shards: &[(Tensor, Vec<Dim>)], group: CommunicationGroup, cross_node_profile_gpu: &str)
     -> Vec<Tensor> {
-    assert!(!shards.is_empty(), "{name}: 至少一个分片");
+    assert!(!shards.is_empty(), "{name}: needs at least one shard");
     let mut message_size_bytes = 0;
     let mut outputs = Vec::new();
     for (shard, full_shape) in shards {
         let shard_info = dsl::tensor_info(*shard);
         let full_elements: u64 = full_shape.iter().map(|dim| u64::from(dim.get())).product();
         assert_eq!(shard_info.fixed_element_count() * u64::from(group.rank_count), full_elements,
-            "{name}: {} 的元素数 × {} 个 rank 应等于完整 shape {:?} 的元素数", shard_info.name, group.rank_count, full_shape);
+            "{name}: elements of {} × {} ranks should equal the elements of the full shape {:?}", shard_info.name, group.rank_count, full_shape);
         message_size_bytes += full_elements * u64::from(shard_info.dtype.size_bytes());
         let local_name = dsl::strip_layer_prefix(&shard_info.name).trim_end_matches(".shard").to_string();
         outputs.push(NewOutput { name: format!("{name}.{local_name}"), shape: full_shape.iter().cloned().map(Extent::Fixed).collect(), dtype: shard_info.dtype });
@@ -80,17 +80,17 @@ pub fn all_gather_parameters_across_nodes(name: &str, shards: &[(Tensor, Vec<Dim
 /// Priced as a ring: message = the sum of all full fp32 gradients' bytes, time = (N−1) × p2p_inter(message / N); the adds are not priced.
 pub fn reduce_scatter_gradients_across_nodes(name: &str, full_gradients: &[Tensor], shards: &[Tensor], group: CommunicationGroup,
     cross_node_profile_gpu: &str) {
-    assert_eq!(full_gradients.len(), shards.len(), "{name}: 每个分片一个完整梯度");
-    assert!(!shards.is_empty(), "{name}: 至少一个分片");
+    assert_eq!(full_gradients.len(), shards.len(), "{name}: needs one full gradient per shard");
+    assert!(!shards.is_empty(), "{name}: needs at least one shard");
     let mut message_size_bytes = 0;
     let mut reads = Vec::new();
     let mut writes = Vec::new();
     for (full_gradient, shard) in full_gradients.iter().zip(shards) {
         let full_info = dsl::tensor_info(*full_gradient);
         let buffer = dsl::parameter_gradient_buffer(*shard);
-        assert_eq!(full_info.dtype, DType::Fp32, "{name}: 完整梯度 {} 应是 fp32", full_info.name);
+        assert_eq!(full_info.dtype, DType::Fp32, "{name}: full gradient {} should be fp32", full_info.name);
         assert_eq!(full_info.fixed_element_count(), dsl::tensor_info(buffer).fixed_element_count() * u64::from(group.rank_count),
-            "{name}: {} 的元素数应是分片的 {} 倍", full_info.name, group.rank_count);
+            "{name}: {} should have the shard's element count × {}", full_info.name, group.rank_count);
         message_size_bytes += fixed_bytes(name, &full_info.shape, full_info.dtype);
         reads.extend([*full_gradient, buffer]);
         writes.push(buffer);
@@ -177,10 +177,13 @@ impl BuiltOp for BuiltRingOverP2pInterOp {
 /// Combine is the mirror: first merge the outputs of a node's experts into one row (NVLink), then send it back by node (RDMA); same bytes.
 ///
 /// Bytes each GPU sends through its NIC in the cross-node segment (uniform routing, deduplicated by node; node count G = ep / GPUs per
-/// node, experts per node E_node = experts E / G, top_k = k): probability that a token selects a given remote node p = 1 − Π_{i=0}^{k−1} (E
-/// − E_node − i) / (E − i) (complement of all k experts, drawn without replacement, missing that node), mean remote nodes per token = (G −
-/// 1) · p, bytes B = local tokens · (G − 1) · p · hidden · 2 (bf16). Time = p2p_inter(B): rows to all G − 1 remote nodes go through the
-/// same NIC, so they count as one send of B bytes (NIC-bound).
+/// node, experts per node E_node = experts E / G, top_k = k):
+/// - probability that a token selects a given remote node: p = 1 − Π_{i=0}^{k−1} (E − E_node − i) / (E − i)
+///   (complement of all k experts, drawn without replacement, missing that node);
+/// - mean remote nodes per token = (G − 1) · p;
+/// - bytes B = local tokens · (G − 1) · p · hidden · 2 (bf16).
+///
+/// Time = p2p_inter(B): rows to all G − 1 remote nodes go through the same NIC, so they count as one send of B bytes (NIC-bound).
 ///
 /// The in-node segment uses L1 `moe_alltoall` (NVLink, ep_size = GPUs per node, slot_count = E_node). Rows each GPU forwards = local tokens
 /// × distinct target GPUs per token in the whole EP group ([`ExpertParallelTraining::wire_rows`]: on each node a token reaches, the
@@ -194,7 +197,7 @@ impl BuiltOp for BuiltRingOverP2pInterOp {
 pub fn moe_alltoall_across_nodes(name: &str, input: Tensor, routing: Tensor, output_shape: Vec<Extent>, direction: MoeAlltoallDirection,
     expert_parallel: &ExpertParallelTraining, gpus_per_node: u32, cross_node_profile_gpu: &str) -> Tensor {
     let ep_size = expert_parallel.group.rank_count;
-    assert!(ep_size > gpus_per_node && ep_size % gpus_per_node == 0, "{name}: EP {ep_size} 应跨整数个节点（每节点 {gpus_per_node} 块 GPU）");
+    assert!(ep_size > gpus_per_node && ep_size % gpus_per_node == 0, "{name}: EP {ep_size} should span a whole number of nodes, more than one ({gpus_per_node} GPUs per node)");
     let node_count = ep_size / gpus_per_node;
     let experts_per_node = expert_parallel.num_experts / node_count;
     let input_info = dsl::tensor_info(input);

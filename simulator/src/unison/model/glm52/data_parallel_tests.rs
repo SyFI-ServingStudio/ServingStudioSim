@@ -138,7 +138,7 @@ fn batches(rank_count: u16) -> Vec<(&'static str, Vec<ArchGroupInput>)> {
 }
 
 #[test]
-#[ignore = "要 profile.db"]
+#[ignore = "needs profile.db"]
 fn data_parallel_metrics_match_golden() {
     let mut golden = Golden::open("glm52/data_parallel_metrics");
     let mut cases: Vec<_> = deployments().into_iter().map(|(name, parallel, hisparse)| (name, parallel, hisparse, POPULARITY_LONG)).collect();
@@ -199,7 +199,7 @@ fn speculative_batches(rank_count: u16) -> Vec<(&'static str, Vec<SpeculativeArc
 }
 
 #[test]
-#[ignore = "要 profile.db"]
+#[ignore = "needs profile.db"]
 fn data_parallel_dflash2_metrics_match_golden() {
     let mut golden = Golden::open("glm52/data_parallel_dflash2_metrics");
     let mut cases: Vec<_> = deployments().into_iter().map(|(name, parallel, hisparse)| (name, parallel, hisparse, draft_chains()[0])).collect();
@@ -220,7 +220,7 @@ fn data_parallel_dflash2_metrics_match_golden() {
 }
 
 #[test]
-#[ignore = "要 profile.db，用 --release 跑"]
+#[ignore = "needs profile.db; run with --release"]
 fn data_parallel_eval_time() {
     let bridge = PerfApiBridge::new().unwrap();
     let model = build_iterwise(&parallel(8), &None, Routing::Popularity(POPULARITY_LONG), &bridge);

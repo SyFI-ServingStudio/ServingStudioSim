@@ -217,7 +217,7 @@ impl Msa2AttentionBlock {
 
     /// A DP group's heads are split over tp ranks; every rank has a whole copy of the KV and the index cache.
     fn head_parallel(&self, stream: GroupStream) -> Tensor {
-        let Projections::Packed(projection) = self.projections else { panic!("head-parallel 的投影是一个 GEMM") };
+        let Projections::Packed(projection) = self.projections else { panic!("the head-parallel projection is one GEMM") };
         let projected = self.project_rows(stream, projection);
         let inputs = self.define_projection_parts(projected, Some(self.deployment.heads_per_rank.clone() * self.cache.head_dim.clone()));
         let query = self.write_caches(dsl::part(projected, "query"), &inputs);
@@ -277,7 +277,7 @@ impl Msa2AttentionBlock {
     /// Each rank has its own requests (report §3.3.1): their KV, index cache, indexer and all-head attention are on that rank; only the q
     /// and o projections are split over the group.
     fn request_owned(&self, stream: GroupStream) -> Tensor {
-        let Projections::Split { query: query_projection, cache_and_index } = self.projections else { panic!("owner attention 的投影是分开的") };
+        let Projections::Split { query: query_projection, cache_and_index } = self.projections else { panic!("owner attention has split projections") };
         let deployment = &self.deployment;
         let rows = self.gather_rows(self.input_norm(stream));
         let query = op::gemm("q_proj", rows, query_projection.transposed(), GemmOutput::New);
@@ -323,7 +323,7 @@ impl Msa2AttentionBlock {
     /// global top-k it attends only to its own blocks among them. The partial outputs (numerator and log-sum-exp) then go back by head
     /// and are combined.
     fn decode_context_parallel(&self, stream: GroupStream, exchange: DcpExchange) -> Tensor {
-        let Projections::Split { query: query_projection, cache_and_index } = self.projections else { panic!("DCP 的投影是分开的") };
+        let Projections::Split { query: query_projection, cache_and_index } = self.projections else { panic!("DCP has split projections") };
         let deployment = &self.deployment;
         let ranks = deployment.tensor_parallel_size;
         let heads = deployment.heads_per_rank.clone();
@@ -420,10 +420,10 @@ impl Msa2AttentionBlock {
                             (Projections::Split { cache_and_index, .. }, _) => {
                                 let own_rows = dsl::view_with_rows(rows, RowCountSource::PaddedTokens, "own_rows");
                                 let projected = op::gemm("kv_index_proj", own_rows, cache_and_index.transposed(), GemmOutput::New);
-                                (self.all_heads(received_query.expect("投影组有几个 rank 时收过 q")), self.define_projection_parts(projected, None))
+                                (self.all_heads(received_query.expect("q was received when the projection group has several ranks")), self.define_projection_parts(projected, None))
                             }
                             (Projections::Packed(_), projected) => {
-                                let projected = projected.expect("一个 rank 的投影组一次投影出全部");
+                                let projected = projected.expect("a one-rank projection group projects everything at once");
                                 let inputs = self.define_projection_parts(projected, Some(deployment.heads_per_rank.clone() * self.cache.head_dim.clone()));
                                 (dsl::part(projected, "query"), inputs)
                             }

@@ -299,7 +299,7 @@ impl RankGraph<'_> {
             stack: stack.into(),
             rank_role: rank_role.into(),
             tail,
-            routing_grid: self.config.routing.grid(stack, weight_format, tail).expect("build 已检查过测量网格"),
+            routing_grid: self.config.routing.grid(stack, weight_format, tail).expect("build has checked the measured grid"),
         };
         let range = layers.start as usize..layers.end as usize;
         let distinct_experts = (1..=plan.max_requests as usize).map(|requests| self.config.routing.demand(requests)[range.clone()].to_vec()).collect();

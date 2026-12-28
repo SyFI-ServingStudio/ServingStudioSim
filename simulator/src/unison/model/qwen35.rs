@@ -313,13 +313,13 @@ impl Qwen35 {
         let stores = MultiAddNormStores { sum: sums, normed: matches!(layer.mixer, Mixer::Gdn(_)), fp8: true };
         let input = op::multi_add_rms_norm("input_norm", addends, layer.input_norm, stores);
         let residual = input.sum.unwrap_or(addends[0]);
-        let quantized = input.fp8.expect("要了 fp8 输出");
+        let quantized = input.fp8.expect("the fp8 output was requested");
         let mixed = match &layer.mixer {
-            Mixer::Gdn(gdn) => gdn.forward(input.normed.expect("GDN 要了 bf16 输出"), quantized),
+            Mixer::Gdn(gdn) => gdn.forward(input.normed.expect("GDN requested the bf16 output"), quantized),
             Mixer::Gqa(gqa) => gqa.forward(quantized),
         };
         let stores = MultiAddNormStores { sum: false, normed: true, fp8: false };
-        let normed = op::multi_add_rms_norm("post_attention_norm", &[residual, mixed], layer.post_attention_norm, stores).normed.expect("要了 bf16 输出");
+        let normed = op::multi_add_rms_norm("post_attention_norm", &[residual, mixed], layer.post_attention_norm, stores).normed.expect("the bf16 output was requested");
         vec![residual, mixed, layer.mlp.forward(normed)]
     }
 
@@ -332,7 +332,7 @@ impl Qwen35 {
             addends = dsl::in_layer(index, || self.layer(layer, &addends));
         }
         let stores = MultiAddNormStores { sum: false, normed: true, fp8: false };
-        let normed = op::multi_add_rms_norm("final_norm", &addends, self.final_norm, stores).normed.expect("要了 bf16 输出");
+        let normed = op::multi_add_rms_norm("final_norm", &addends, self.final_norm, stores).normed.expect("the bf16 output was requested");
         let hidden_bytes = self.hidden.clone() * ACTIVATION.size_bytes();
         let last_tokens = op::elementwise_with_bytes("logits_select", &[normed], RowCountSource::Requests, hidden_bytes.clone() + INDEX_BYTES, hidden_bytes, self.hidden.clone(), ACTIVATION);
         dsl::output_port("logits", vec![nvfp4_linear("lm_head", last_tokens, self.lm_head)]);
@@ -358,7 +358,7 @@ fn deployment_batch(batch: IterationBatch, capture_sizes: &[u32]) -> IterationBa
 
 pub fn build(model_name: String, model: &Qwen35ModelCfg, parallel: &Qwen35VllmParallel, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel, BuildError> {
     if model.precisions != PRECISIONS {
-        return Err(BuildError::FitFailed { kind: "qwen35_vllm_nvfp4_gdn_dense", reason: format!("线性层精度 {:?} 不是建模的组合 {PRECISIONS:?}", model.precisions) });
+        return Err(BuildError::FitFailed { kind: "qwen35_vllm_nvfp4_gdn_dense", reason: format!("linear layer precisions {:?} are not the modeled combination {PRECISIONS:?}", model.precisions) });
     }
     let recording = dsl::record(&parallel.gpu_name, || {
         dsl::provide_row_counts(PROVIDED_ROW_COUNTS);
@@ -510,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "需要 profile.db 和 Python perf_api"]
+    #[ignore = "needs profile.db and the Python perf_api"]
     fn qwen35_metrics_match_golden() {
         let mut golden = Golden::open("qwen35/qwen35_metrics");
         let bridge = PerfApiBridge::new().unwrap();
@@ -520,13 +520,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "需要 profile.db 和 Python perf_api"]
+    #[ignore = "needs profile.db and the Python perf_api"]
     fn qwen35_missing_profile_rows() {
-        println!("公开部署缺行：{:?}", missing_profile_rows(|bridge| drop(compare(capture_sizes(), bridge))));
+        println!("public deployment, missing rows: {:?}", missing_profile_rows(|bridge| drop(compare(capture_sizes(), bridge))));
     }
 
     #[test]
-    #[ignore = "计时，用 --release"]
+    #[ignore = "timing; run with --release"]
     fn qwen35_eval_time() {
         compare(capture_sizes(), &PerfApiBridge::new().unwrap()).print_eval_time(&[&batches()[0], &batches()[5]]);
     }

@@ -121,7 +121,7 @@ pub fn mixed_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridg
         };
         let build = |config: &Value| {
             let entry = inventory::iter::<KernelQueryEntry>.into_iter().find(|entry| entry.kind == slot.kind)
-                .ok_or_else(|| format!("kernel 注册表里没有 kind {}", slot.kind))?;
+                .ok_or_else(|| format!("the kernel registry has no kind {}", slot.kind))?;
             // Only the first line, without the missing spec: specs differ, and keeping them would split one reason into many entries.
             (entry.build)(config.clone(), bridge).map_err(|error| {
                 let message = error.to_string();
@@ -140,7 +140,7 @@ pub fn mixed_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridg
             let input = serde_json::to_value(input).map_err(|error| error.to_string())?;
             let metrics = kernel.eval_json(&input).map_err(|error| error.to_string())?;
             if metrics.coverage.contains(CoverageFlags::NO_COVERAGE) || !metrics.m.time_ms.is_finite() || metrics.m.time_ms <= 0.0 {
-                return Err("查到的点没有覆盖".to_string());
+                return Err("the point is not covered".to_string());
             }
             let backend = config["backends"].get(usize::from(metrics.backend_index)).and_then(Value::as_str);
             backends.push(backend.ok_or("no backend for a covered launch")?.to_string());
@@ -218,7 +218,7 @@ pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledPro
 
     let mut events = Vec::new();
     events.push(json!({"name": "process_name", "ph": "M", "pid": PROCESS_ID, "args": {"name": title}}));
-    events.push(json!({"name": "thread_name", "ph": "M", "pid": PROCESS_ID, "tid": LAYER_LANE, "args": {"name": "layers (NVTX 式区间)"}}));
+    events.push(json!({"name": "thread_name", "ph": "M", "pid": PROCESS_ID, "tid": LAYER_LANE, "args": {"name": "layers (NVTX-style ranges)"}}));
     events.push(json!({"name": "thread_sort_index", "ph": "M", "pid": PROCESS_ID, "tid": LAYER_LANE, "args": {"sort_index": 0}}));
     for (stream_index, stream) in schedule.streams.iter().enumerate() {
         let lane_name = if stream_index == 0 { COMPUTE_STREAM } else { stream.name.as_str() };
@@ -237,7 +237,7 @@ pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledPro
         .collect();
 
     for (scheduled, measured) in schedule.calls.iter().zip(&measured_schedule.calls) {
-        assert_eq!(scheduled.call_index, measured.call_index, "两次排时间的调用顺序相同");
+        assert_eq!(scheduled.call_index, measured.call_index, "both schedules have the calls in the same order");
         let call = &recording.calls[scheduled.call_index];
         let duration_ms = scheduled.end_ms - scheduled.start_ms;
         let tid = 1 + scheduled.stream_index as u32;
@@ -358,7 +358,7 @@ pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledPro
             "resident_gib": report::gib(resident),
             "streams": summary.streams.iter().map(|stream| json!({"name": stream.name, "busy_ms": stream.busy_ms,
                 "measured_ms": stream.measured_ms, "placeholder_ms": stream.placeholder_ms})).collect::<Vec<_>>(),
-            "duration_note": "名字前有 \"~ \" 的调用至少一个 slot 用占位时长（unison::trace::placeholder_kind_time_ms），args.duration_source 写明",
+            "duration_note": "a call whose name starts with \"~ \" has at least one slot with a placeholder duration (unison::trace::placeholder_kind_time_ms); see args.duration_source",
         },
     });
     Ok((trace, schedule, summary))
@@ -369,7 +369,7 @@ pub fn write_chrome_trace(path: &Path, trace: &Value) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, serde_json::to_string(trace).expect("trace 能序列化"))
+    std::fs::write(path, serde_json::to_string(trace).expect("the trace serializes"))
 }
 
 /// The timeline's format: lanes, call events, wait events, layer ranges and memory counters, on a made-up 3-layer prefetch program with
@@ -431,9 +431,9 @@ mod tests {
         assert!((summary.streams[0].placeholder_ms - 6.0).abs() < 1e-9 && summary.streams[0].measured_ms == 0.0, "{summary:?}");
         let events = trace["traceEvents"].as_array().unwrap();
         let lane_names: Vec<&str> = events.iter().filter(|event| event["name"] == "thread_name").map(|event| event["args"]["name"].as_str().unwrap()).collect();
-        assert_eq!(lane_names, vec!["layers (NVTX 式区间)", "compute", "communication_stream"]);
+        assert_eq!(lane_names, vec!["layers (NVTX-style ranges)", "compute", "communication_stream"]);
         let calls: Vec<&serde_json::Value> = events.iter().filter(|event| event["ph"] == "X" && event["cat"] == "placeholder").collect();
-        assert_eq!(calls.len(), 3 + 3, "3 次计算 + 3 次通信");
+        assert_eq!(calls.len(), 3 + 3, "3 computes + 3 communications");
         assert!(calls.iter().all(|event| event["name"].as_str().unwrap().starts_with("~ ")));
         assert_eq!(calls.iter().find(|event| event["args"]["call"] == "layers.1.compute").unwrap()["args"]["layer"], 1);
         // Idle: 5 in the prologue + 5 − 2 in each of two layers = 11, in three wait events.

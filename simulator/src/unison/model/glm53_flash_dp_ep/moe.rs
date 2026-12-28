@@ -169,7 +169,7 @@ impl ExpertParallelMoeBlock {
         let quantized = match self.precision {
             WeightPrecision::Fp8Block => op::fp8_per_token_group_quant("moe.dispatch_quant", hidden, 128, "ue8m0_row_major"),
             WeightPrecision::Nvfp4 => op::nvfp4_quant("moe.dispatch_quant", hidden, 16, "linear_e4m3"),
-            WeightPrecision::Bf16 => panic!("GLM-5.3-Flash 的 routed experts 是 FP8 block 或 NVFP4"),
+            WeightPrecision::Bf16 => panic!("GLM-5.3-Flash's routed experts are FP8 block or NVFP4"),
         };
         DispatchInputs { quantized, routing }
     }
@@ -199,7 +199,7 @@ impl ExpertParallelMoeBlock {
             WeightPrecision::Fp8Block => {
                 let logits: Vec<Tensor> = dispatch_inputs.iter().map(|rank_dispatch| match rank_dispatch.routing {
                     RankRouting::Logits(logits) => logits,
-                    RankRouting::Selected { .. } => unreachable!("FP8 在 fused MoE 里路由"),
+                    RankRouting::Selected { .. } => unreachable!("FP8 routes inside the fused MoE"),
                 }).collect();
                 let (gathered, gathered_logits) = op::moe_ep_all_gather("moe.dispatch_all_gather", &quantized, &logits, &self.group);
                 (gathered, vec![gathered_logits], 128)
@@ -207,7 +207,7 @@ impl ExpertParallelMoeBlock {
             WeightPrecision::Nvfp4 => {
                 let (weights, ids): (Vec<Tensor>, Vec<Tensor>) = dispatch_inputs.iter().map(|rank_dispatch| match rank_dispatch.routing {
                     RankRouting::Selected { weights, ids } => (weights, ids),
-                    RankRouting::Logits(_) => unreachable!("NVFP4 在 dispatch 前选好 top-k"),
+                    RankRouting::Logits(_) => unreachable!("NVFP4 selects its top-k before the dispatch"),
                 }).unzip();
                 let (gathered, gathered_weights, gathered_ids) =
                     op::moe_ep_quantized_all_gather("moe.dispatch_all_gather", &quantized, &weights, &ids, &self.group);
@@ -227,7 +227,7 @@ impl ExpertParallelMoeBlock {
         dsl::wait(shared_done);
         dsl::per_rank_with_local_batch(self.group.rank_count, |rank| {
             let index = rank as usize;
-            let serial_shared = rank_inputs[index].serial_shared.expect("before_exchange 给了主 stream 上的共享专家");
+            let serial_shared = rank_inputs[index].serial_shared.expect("before_exchange gives the main stream's shared expert");
             let shared = dsl::select(&Self::overlapped(), concurrent_shared[index], serial_shared, "moe.shared_output");
             let routed = routed_outputs[index];
             if self.path.sum_in_next_post {
@@ -239,11 +239,11 @@ impl ExpertParallelMoeBlock {
 
     /// Each rank's gate, top-k and quantization, then one MegaMoE launch for the whole group.
     fn mega_moe(&self, rank_inputs: &[MoeRankInputs]) -> Vec<Tensor> {
-        assert_eq!(self.precision, WeightPrecision::Nvfp4, "MegaMoE 只有 NVFP4 checkpoint 的版本");
+        assert_eq!(self.precision, WeightPrecision::Nvfp4, "MegaMoE exists only for the NVFP4 checkpoint");
         let dispatch_inputs = dsl::per_rank_with_local_batch(self.group.rank_count, |rank| self.before_dispatch(rank_inputs[rank as usize].hidden));
         let routing: Vec<[Tensor; 2]> = dispatch_inputs.iter().map(|rank_dispatch| match rank_dispatch.routing {
             RankRouting::Selected { weights, ids } => [weights, ids],
-            RankRouting::Logits(_) => unreachable!("NVFP4 在 dispatch 前选好 top-k"),
+            RankRouting::Logits(_) => unreachable!("NVFP4 selects its top-k before the dispatch"),
         }).collect();
         let weights: Vec<[Tensor; 2]> = self.experts.iter().map(|experts| [experts.gate_up, experts.down]).collect();
         let ranks: Vec<MegaMoeRankInputs> = dispatch_inputs.iter().zip(&routing).zip(&weights)

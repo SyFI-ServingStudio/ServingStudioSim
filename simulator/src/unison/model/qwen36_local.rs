@@ -353,9 +353,9 @@ impl DeploymentRows {
 
 pub fn build(model_name: String, model: &Qwen36ModelCfg, parallel: &Qwen36LocalParallel, routing: &RoutingDistribution, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel, BuildError> {
     let expert_ppm = routing.ppm();
-    assert_eq!(expert_ppm.len(), model.num_experts.get() as usize, "路由分布的专家数应等于模型的专家数");
+    assert_eq!(expert_ppm.len(), model.num_experts.get() as usize, "the routing distribution and the model have different expert counts");
     let state_bytes = model.linear_num_value_heads.get() * model.linear_key_head_dim.get() * model.linear_value_head_dim.get() * model.ssm_state_dtype.size_bytes();
-    assert_eq!(state_bytes % STATE_UNIT_BYTES, 0, "每请求递推状态 {state_bytes} 字节应是 {STATE_UNIT_BYTES} 的整数倍");
+    assert_eq!(state_bytes % STATE_UNIT_BYTES, 0, "the recurrent state per request, {state_bytes} bytes, should be a multiple of {STATE_UNIT_BYTES}");
     let rows = DeploymentRows { experts_per_token: model.top_k, expert_ppm: expert_ppm.to_vec(), state_units_per_request: state_bytes / STATE_UNIT_BYTES };
     let recording = dsl::record(&parallel.gpu_name, || {
         dsl::provide_row_counts(PROVIDED_ROW_COUNTS);
@@ -369,11 +369,11 @@ pub fn build(model_name: String, model: &Qwen36ModelCfg, parallel: &Qwen36LocalP
         batch_rule: Box::new(move |input| {
             let batch = single_group(input, u32::MAX)?;
             if !input.tokens_per_source_rank.is_empty() {
-                return Err("单卡部署没有源 rank，tokens_per_source_rank 应为空".to_string());
+                return Err("a one-GPU deployment has no source ranks; tokens_per_source_rank should be empty".to_string());
             }
             let decode_context: u64 = input.groups[0].decode_kv_lens.iter().copied().map(u64::from).sum();
             if u64::from(input.groups[0].total_kv_len) != decode_context {
-                return Err(format!("total_kv_len {} 应等于 decode 上下文之和 {decode_context}", input.groups[0].total_kv_len));
+                return Err(format!("total_kv_len {} should equal the sum of the decode contexts, {decode_context}", input.groups[0].total_kv_len));
             }
             Ok(rows.apply(batch))
         }),
@@ -452,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 popularity"]
+    #[ignore = "needs profile.db, the Python perf_api and the popularity in the local HF cache"]
     fn qwen36_metrics_match_golden() {
         let mut golden = Golden::open("qwen36_local/qwen36_metrics");
         public(&PerfApiBridge::new().unwrap()).assert_same_metrics(&mut golden, &batches());
@@ -460,13 +460,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 popularity"]
+    #[ignore = "needs profile.db, the Python perf_api and the popularity in the local HF cache"]
     fn qwen36_missing_profile_rows() {
-        println!("公开部署缺行：{:?}", missing_profile_rows(|bridge| drop(public(bridge))));
+        println!("public deployment, missing rows: {:?}", missing_profile_rows(|bridge| drop(public(bridge))));
     }
 
     #[test]
-    #[ignore = "计时，用 --release"]
+    #[ignore = "timing; run with --release"]
     fn qwen36_eval_time() {
         public(&PerfApiBridge::new().unwrap()).print_eval_time(&[&batches()[0], &batches()[6]]);
     }

@@ -56,7 +56,7 @@ pub struct SparseGqaIndexer {
 /// indices [rows, token_topk] (int32, held as Fp32 for their 4 bytes).
 pub fn sparse_gqa_indexer(name: &str, query_key: Tensor, raw_key_ring: Tensor, indexer: &SparseGqaIndexer, decode: SparseGqaDecode) -> Tensor {
     let info = dsl::tensor_info(query_key);
-    assert_eq!(info.last_fixed_dimension().get(), (indexer.query_heads + 1) * indexer.head_dim, "{name}: 输入宽度应为 (query_heads + 1)·head_dim");
+    assert_eq!(info.last_fixed_dimension().get(), (indexer.query_heads + 1) * indexer.head_dim, "{name}: the input must be (query_heads + 1)·head_dim wide");
     let resolved = SparseGqaIndexerOp::resolve_config(&SparseGqaIndexerOpConfig {
         gpu_name: dsl::gpu_name(),
         num_heads: indexer.query_heads,
@@ -90,7 +90,7 @@ pub fn sparse_gqa_attention(name: &str, query: Tensor, key: Tensor, value: Tenso
     let info = dsl::tensor_info(query);
     let query_width = heads.query_heads.clone() * heads.head_dim.clone();
     let kv_width = heads.kv_heads.get() * heads.head_dim.get();
-    assert_eq!((query.last_dim().get(), key.last_dim().get(), value.last_dim().get()), (query_width.get(), kv_width, kv_width), "{name}: query / key / value 的宽度应为头数·head_dim");
+    assert_eq!((query.last_dim().get(), key.last_dim().get(), value.last_dim().get()), (query_width.get(), kv_width, kv_width), "{name}: query / key / value must be head count · head_dim wide");
     let resolved = SparseGqaAttentionOp::resolve_config(&SparseGqaAttentionOpConfig {
         gpu_name: dsl::gpu_name(),
         num_q_heads: heads.query_heads.get(),
@@ -107,7 +107,7 @@ pub fn sparse_gqa_attention(name: &str, query: Tensor, key: Tensor, value: Tenso
         zero_fill_backends: Vec::new(),
         attention_backends: Vec::new(),
     });
-    assert_eq!((&resolved.kv_append.cache_layout, &resolved.kv_append.scale_granularity), (&cache.layout, &cache.scale_granularity), "{name}: 这个 L2 op 只有一种 KV cache 布局");
+    assert_eq!((&resolved.kv_append.cache_layout, &resolved.kv_append.scale_granularity), (&cache.layout, &cache.scale_granularity), "{name}: this L2 op supports only one KV cache layout");
     let op_description = SparseGqaAttentionOpDescription { resolved, row_count_source: info.row_count_source(), output_rows };
     let output = NewOutput { name: format!("{name}.output"), shape: vec![Extent::BatchRows(output_rows), Extent::Fixed(query_width)], dtype: info.dtype };
     dsl::record_op(name, Box::new(op_description), vec![query, key, value, selection], vec![output], vec![])[0]

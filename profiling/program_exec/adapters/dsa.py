@@ -30,8 +30,8 @@ from profiling.program_exec.adapters.base import (
 )
 from profiling.program_exec.ir import ProgramError
 
-DECODE_ONLY = "只有 decode 行"
-PREFILL_ONLY = "只有 prefill 行"
+DECODE_ONLY = "decode rows only"
+PREFILL_ONLY = "prefill rows only"
 
 
 class _IndexPages:
@@ -72,7 +72,7 @@ class _IndexPages:
         return Value(
             cache.view(torch.float8_e4m3fn),
             aux={"page_table": self.table},
-            partial="只有批次用到的页，随机的 key",
+            partial="only the pages the batch uses, random keys",
             checked=keys,
         )
 
@@ -82,7 +82,7 @@ def _check_pool_cache(operands, batch, dim):
     requests = len(batch.decode_contexts) + len(batch.prefill_chunks)
     cache = operands["pool_cache"]
     if (cache.shape[0], cache.shape[2], cache.dtype) != (requests, dim + 4, FP8):
-        raise ProgramError(f"pool_cache 是 {cache.shape} {cache.dtype}")
+        raise ProgramError(f"pool_cache is {cache.shape} {cache.dtype}")
 
 
 def _tail_shape(batch, pool_size, dim):
@@ -108,7 +108,7 @@ def _launch_args(call, kind):
     """Args of one slot of a composite op, which must launch only once."""
     (slot,) = (slot for slot in call.slots if slot.kind == kind)
     if len(slot.launches) != 1 or slot.repeat != 1:
-        raise ProgramError(f"{kind} 发射 {len(slot.launches)} 次，适配器只支持一次")
+        raise ProgramError(f"{kind} has {len(slot.launches)} launches, the adapter supports one")
     return slot.launches[0]
 
 
@@ -118,8 +118,8 @@ def _launch_args(call, kind):
 @register
 class QKvRmsNorm(Adapter):
     kind, backend = "q_kv_rms_norm", "vllm_triton"
-    supplies = ("q 和 kv 的 RMSNorm 权重的值（全 1）",)
-    notes = ("kernel 把 q 段和 kv 段写成两个张量；IR 记成一个张量的两段",)
+    supplies = ("values of the q and kv RMSNorm weights (all 1)",)
+    notes = ("the kernel writes q and kv as two tensors; the IR records two parts of one",)
 
     def shapes(self, args):
         shape = (args["num_tokens"], args["q_dim"] + args["kv_dim"])
@@ -190,8 +190,9 @@ class _MlaBmm(Adapter):
 class QAbsorb(_MlaBmm):
     backend = "torch_mla_q_absorb_no_rope"
     notes = (
-        "输出按 vLLM 5629b2614 直接写成 [行, 头, latent]（mla_attention.py 的 forward_mqa）；"
-        "注册的 runner 写 [头, 行, latent]，所以孤立和串行的输出布局不同",
+        "writes [rows, heads, latent] directly, as vLLM 5629b2614 does (forward_mqa in "
+        "mla_attention.py); the registered runner writes [heads, rows, latent], so the isolated "
+        "and serial output layouts differ",
     )
 
     def operands(self, torch, **shape):
@@ -215,11 +216,11 @@ class VUp(_MlaBmm):
 @register
 class StaticFp8Quant(Adapter):
     kind, backend = "static_fp8_quant", "vllm_cuda"
-    supplies = ("量化 scale（常数）",)
+    supplies = ("the quantization scale (a constant)",)
 
     def shapes(self, args):
         if args["gated"]:
-            raise ProgramError("vllm_cuda 没有带 gate 的版本")
+            raise ProgramError("vllm_cuda has no gated version")
         shape = (args["num_tokens"], args["hidden_dim"])
         return {"input": (shape, args["dtype"]), "output": (shape, FP8)}
 
@@ -251,7 +252,7 @@ class HadamardFp8Quant(Adapter):
         sizes = {"input": (rows * dim, BF16), "output": (rows * dim, FP8), "scale": (rows, FP32)}
         actual = {name: (tensor.elements, tensor.dtype) for name, tensor in operands.items()}
         if actual != sizes:
-            raise ProgramError(f"操作数是 {actual}，要 {sizes}")
+            raise ProgramError(f"the operands are {actual}, needed {sizes}")
 
     def prepare(self, torch, args):
         import importlib
@@ -285,7 +286,7 @@ class _TorchOp(Adapter):
 @register
 class IndexerKeyNorm(_TorchOp):
     kind, backend = "indexer_key_norm", "vllm_glm5next"
-    supplies = ("LayerNorm 的 weight 和 bias 的值",)
+    supplies = ("values of LayerNorm's weight and bias",)
 
     def derive_args(self, operands, given):
         return {"dim": operands["weight"].elements, "eps": given["eps"]}
@@ -341,16 +342,16 @@ class IndexerWeightScale(_TorchOp):
 @register
 class PooledIndexCacheUpdate(Adapter):
     kind, backend = "dsa_pooled_index_cache_update", "vllm_fork_triton"
-    supplies = ("slot 映射、token 位置；position_bias 的值（全 0）",)
-    notes = ("只读 key / gate_score 的 decode 行",)
+    supplies = ("slot mapping, token positions; values of position_bias (all 0)",)
+    notes = ("reads only the decode rows of key / gate_score",)
 
     def check_call(self, call, operands, batch):
         args = _launch_args(call, self.kind)
         if args["next_n"] != 1 or args["num_requests"] != batch.decode_rows:
-            raise ProgramError("只支持每请求 1 个 token，且请求数等于 decode 行数")
+            raise ProgramError("supports only 1 token per request, one request per decode row")
         pool, dim = args["pool_size"], args["index_dim"]
         if args["tail_ring"] != pool:
-            raise ProgramError("只支持正好一池长的尾部环")
+            raise ProgramError("supports only a tail ring exactly one pool long")
         rows = ((batch.tokens, dim), args["input_dtype"])
         expected = {
             "key": rows,
@@ -405,7 +406,7 @@ class PrefillPoolGather(_TorchOp):
     """For each prefill token, gather the pool of keys and gate scores that ends at it."""
 
     kind, backend = "prefill_pool_gather", "torch_index"
-    supplies = ("取数的下标",)
+    supplies = ("the gather indices",)
 
     def check_call(self, call, operands, batch):
         pool = only_launch(call)["tokens_per_pool"]
@@ -434,12 +435,12 @@ class PrefillPoolGather(_TorchOp):
 @register
 class KpoolPrefillWrite(_TorchOp):
     kind, backend = "kpool_prefill_write", "vllm_glm5next"
-    supplies = ("slot 映射、写掩码；position_bias 的值（全 0）",)
+    supplies = ("slot mapping, write mask; values of position_bias (all 0)",)
 
     def check_call(self, call, operands, batch):
         pool, dim = operands["position_bias"].shape
         if pool != only_launch(call)["tokens_per_pool"]:
-            raise ProgramError(f"position_bias 有 {pool} 行")
+            raise ProgramError(f"position_bias has {pool} rows")
         pools = ((batch.prefill_rows, pool, dim), BF16)
         expected = {
             "key_pools": pools,
@@ -486,7 +487,7 @@ class KpoolPrefillWrite(_TorchOp):
 @register
 class KpoolTailSeed(_TorchOp):
     kind, backend = "kpool_tail_seed", "vllm_glm5next"
-    supplies = ("slot 映射",)
+    supplies = ("slot mapping",)
 
     def check_call(self, call, operands, batch):
         pool, rows = only_launch(call)["tokens_per_pool"], operands["key"].shape
@@ -534,16 +535,17 @@ def _pool_columns(call, args):
 @register
 class PagedMqaLogitsDecode(Adapter):
     kind, backend = "dsa_paged_mqa_logits_decode", "deepgemm_fp8"
-    supplies = ("页表和调度元数据",)
+    supplies = ("page table and schedule metadata",)
     notes = (
-        "只读 query / weights 的 decode 行",
-        "logits 一列一个池，宽度同 IR 和 vLLM；仿真参数里的 max_model_len 只是 L1 profile 的键",
+        "reads only the decode rows of query / weights",
+        "logits have one column per pool, as wide as in the IR and vLLM; max_model_len in the "
+        "simulator's args is only a key of the L1 profile",
     )
 
     def check_call(self, call, operands, batch):
         args = _launch_args(call, self.kind)
         if args["next_n"] != 1 or args["batch_size"] != batch.decode_rows:
-            raise ProgramError("只支持每请求 1 个 token，且请求数等于 decode 行数")
+            raise ProgramError("supports only 1 token per request, one request per decode row")
         heads, rows = args["num_heads"], batch.tokens
         expected = {
             "query": ((rows, heads * args["head_dim"]), args["q_dtype"]),
@@ -561,7 +563,7 @@ class PagedMqaLogitsDecode(Adapter):
         _, deep_gemm = runner._load_deepgemm_backend()
         entry_point = runner._paged_mqa_logits_entry_point(deep_gemm)
         if "indices" not in inspect.signature(entry_point).parameters:
-            raise ProgramError("只支持 SM100 的 varlen MX 形式")
+            raise ProgramError("supports only SM100's varlen MX form")
         shape = {name: args[name] for name in ("num_heads", "head_dim", "block_size", "next_n")}
         sms = runner._check_deepgemm_launch_bounds(torch, **shape)
         requests, limit = args["batch_size"], _pool_columns(call, args)
@@ -603,12 +605,12 @@ class PagedMqaLogitsDecode(Adapter):
 @register
 class PersistentTopkDecode(Adapter):
     kind, backend = "dsa_persistent_topk_decode", "vllm_cuda"
-    supplies = ("每行长度和 1 MiB 工作区",)
+    supplies = ("row lengths and a 1 MiB workspace",)
 
     def check_call(self, call, operands, batch):
         args = _launch_args(call, self.kind)
         if args["next_n"] != 1 or args["batch_size"] != batch.decode_rows:
-            raise ProgramError("只支持每请求 1 个 token，且请求数等于 decode 行数")
+            raise ProgramError("supports only 1 token per request, one request per decode row")
         expected = {
             "logits": ((batch.tokens, operands["logits"].shape[1]), args["logits_dtype"]),
             "indices": ((batch.tokens, args["top_k"]), FP32),
@@ -647,15 +649,16 @@ class PersistentTopkDecode(Adapter):
 @register
 class PrefillIndexer(Adapter):
     slots = (("dsa_mqa_logits_prefill", "deepgemm_fp8"), ("dsa_topk_prefill", "vllm_cuda"))
-    supplies = ("每行能看到的池数",)
+    supplies = ("the pools each row can see",)
     notes = (
-        "请求不在池边界上结束时，仿真的 num_keys 按同样多的 (行, 池) 对取整，可能和真实池数差 1",
+        "when a request does not end on a pool boundary, the simulator rounds num_keys to the same "
+        "number of (row, pool) pairs, which can be 1 off the real pool count",
     )
 
     def check_call(self, call, operands, batch):
         logits, topk = (_launch_args(call, kind) for kind, _ in self.slots)
         if len(batch.prefill_chunks) != 1 or logits["num_queries"] != batch.prefill_rows:
-            raise ProgramError("只支持一个 prefill 请求、一次打分")
+            raise ProgramError("supports only one prefill request and one scoring launch")
         rows, heads = batch.tokens, logits["num_heads"]
         expected = {
             "query": ((rows, heads * logits["head_dim"]), logits["q_dtype"]),
@@ -741,15 +744,15 @@ class PoolKeyGather(_TorchOp):
     """Gather the prefill request's pool keys and scales from pages into two contiguous buffers."""
 
     kind, backend = "pool_key_gather", "vllm_cuda"
-    supplies = ("页表",)
+    supplies = ("page table",)
 
     def check_call(self, call, operands, batch):
         only_launch(call)
         if len(batch.prefill_chunks) != 1:
-            raise ProgramError("只支持一个 prefill 请求")
+            raise ProgramError("supports only one prefill request")
         cache, keys = operands["pool_cache"], operands["pool_keys"]
         if (cache.shape, cache.dtype) != (keys.shape, keys.dtype):
-            raise ProgramError(f"pool_keys 是 {keys.shape} {keys.dtype}")
+            raise ProgramError(f"pool_keys is {keys.shape} {keys.dtype}")
 
     def derive_args(self, operands, given):
         shape = operands["pool_cache"].shape
@@ -777,7 +780,10 @@ class PoolKeyGather(_TorchOp):
                 ),
             )
             value = Value(
-                key, {"scale": scale}, ir_shape=shape, partial="只有 prefill 请求已有的池，连续存放"
+                key,
+                {"scale": scale},
+                ir_shape=shape,
+                partial="only the prefill request's existing pools, contiguous",
             )
             return {"pool_keys": value}
 
@@ -816,7 +822,7 @@ class ExpandPools(_TorchOp):
     """Expand the decode or prefill rows' selected pools into token indices, plus the open pool."""
 
     kind, backend = "expand_pools_and_append_tail", "vllm_glm5next"
-    supplies = ("每行的长度（位置 + 1）",)
+    supplies = ("the length of each row (position + 1)",)
 
     def check(self, args, operands):
         rows, columns = operands["pools"].shape  # int64 pool ids, two columns each
@@ -873,7 +879,7 @@ class TokenIndicesWrite(_TorchOp):
     def check(self, args, operands):
         (rows, width), buffer = operands["indices"].shape, operands["token_indices"].shape
         if buffer[0] != rows or buffer[1] < width:
-            raise ProgramError(f"缓冲是 {buffer}，放不下 {(rows, width)}")
+            raise ProgramError(f"the buffer is {buffer}, too small for {(rows, width)}")
 
     def prepare_call(self, torch, call, batch):
         rows = _rows_of(batch, only_launch(call)["rows"])
@@ -891,7 +897,7 @@ class TokenIndicesCausalFill(_TorchOp):
     """Without scoring, each row writes itself and all earlier positions. Launches four kernels."""
 
     kind, backend = "token_indices_causal_fill", "torch"
-    supplies = ("每行的位置（int32；引擎里那次转换是 IR 的另一次发射）",)
+    supplies = ("each row's position (int32; the engine's conversion is another launch in the IR)",)
 
     def check(self, args, operands):
         shape = operands["token_indices"].shape
@@ -941,18 +947,18 @@ class MlaCacheAppend(Adapter):
     """Write this iteration's latent KV into the cache, which this adapter builds."""
 
     kind, backend = "mla_cache_append", "vllm_cuda"
-    supplies = ("页表和每行写入的位置",)
-    notes = ("cache 里除这次写入的 token 外是随机的历史",)
+    supplies = ("page table and the place each row is written to",)
+    notes = ("the cache is random history except for the tokens written here",)
 
     def check_call(self, call, operands, batch):
         args, cache = only_launch(call), operands["cache"]
         if args["num_tokens"] != batch.tokens:
-            raise ProgramError("只支持整个批次一次写完")
+            raise ProgramError("supports only one write of the whole batch")
         latent = ((batch.tokens, args["kv_lora_rank"]), args["input_dtype"])
         check_shapes({"latent_kv": latent}, {"latent_kv": operands["latent_kv"]})
         requests = len(batch.decode_contexts) + len(batch.prefill_chunks)
         if (cache.shape[0], cache.shape[2], cache.dtype) != (requests, args["kv_lora_rank"], FP8):
-            raise ProgramError(f"cache 是 {cache.shape} {cache.dtype}")
+            raise ProgramError(f"cache is {cache.shape} {cache.dtype}")
 
     def prepare_call(self, torch, call, batch):
         from vllm import _custom_ops as ops
@@ -982,7 +988,7 @@ class MlaCacheAppend(Adapter):
             )
             return {"cache": inputs["cache"]}
 
-        history = Value(cache, partial="每请求只建真实的页数，随机的历史")
+        history = Value(cache, partial="only each request's real pages, random history")
         return Launch(run, owned={"cache": history})
 
 
@@ -994,31 +1000,34 @@ class SparseMla(Adapter):
     )
     interval_union = frozenset({"dsa_sparse_index_remap"})
     counted_kernel = {"dsa_sparse_mla_attention": "fmhaSm100"}
-    supplies = ("页表、每行的请求号",)
+    supplies = ("page table, the request id of each row",)
     notes = (
-        "页表按批次里真实的请求建；仿真给下标换算计价时把所有行当成一个请求",
-        "一次发射算全部行",
+        "the page table has the batch's real requests; the simulator prices the index conversion "
+        "with all rows as one request",
+        "one launch computes all rows",
     )
 
     def check_call(self, call, operands, batch):
         remap, attention = (_launch_args(call, kind) for kind, _ in self.slots)
         rows, heads, latent = batch.tokens, attention["num_heads"], attention["latent_dim"]
         if attention["rope_dim"] or remap["workspace_partition"] != "none":
-            raise ProgramError("只支持没有 rope、没有 prefill 工作区的布局")
+            raise ProgramError("supports only layouts without rope and without a prefill workspace")
         counts = {remap["num_queries"], attention["num_queries"]}
         if counts != {rows}:
-            raise ProgramError(f"两个 slot 的行数是 {counts}，批次有 {rows} 行")
+            raise ProgramError(f"the two slots have {counts} rows, the batch {rows}")
         shapes = {
             "query": ((rows, heads * latent), attention["q_dtype"]),
             "output": ((rows, heads * attention["value_dim"]), attention["output_dtype"]),
         }
         indices = operands["token_indices"]
         if indices.shape[0] != rows or indices.shape[1] != remap["selected_k"]:
-            raise ProgramError(f"token_indices 是 {indices.shape}，要 {rows} 行、宽 selected_k")
+            raise ProgramError(
+                f"token_indices is {indices.shape}, needed {rows} rows of width selected_k"
+            )
         cache = operands["cache"]
         requests = len(batch.decode_contexts) + len(batch.prefill_chunks)
         if (cache.shape[0], cache.shape[2], cache.dtype) != (requests, latent, FP8):
-            raise ProgramError(f"cache 是 {cache.shape} {cache.dtype}")
+            raise ProgramError(f"cache is {cache.shape} {cache.dtype}")
         checked = ("token_indices", "cache")
         check_shapes(shapes, {name: operands[name] for name in operands if name not in checked})
 

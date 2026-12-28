@@ -319,7 +319,7 @@ impl Glm52 {
             // Only each request's last row goes on; the shared indices are taken at that row too.
             let last_rows = |value: Tensor, name: &str| dsl::view_with_rows(value, RowCountSource::Tokens, name);
             let hidden = last_rows(hidden, "mtp.last_hidden");
-            let first = selected.expect("第一次 MTP 前向自己算 top-k");
+            let first = selected.expect("the first MTP pass computes its own top-k");
             let mut selected = Some(SelectedTokens { indices: dsl::on_batch(ATTENTION, || last_rows(first.indices, "mtp.last_selected_tokens")), ..first });
             draft.recurrent.iter().enumerate().fold(hidden, |hidden, (step, pass)| {
                 dsl::in_layer(first_layer + 1 + step, || pass.forward(&tensor_parallel, hidden, &mut selected))
@@ -381,11 +381,11 @@ pub fn attention_path(parallel: &Glm52VllmNvfp4DsaMoeParallel, verify_width: u32
 
 fn check_partition(name: &str, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DsaMoeParallel) -> Result<(), BuildError> {
     let rank_count = u32::from(parallel.ep_size);
-    let divisions = [("专家", model.num_experts.get()), ("attention 头", model.num_attention_heads.get()), ("vocab", model.vocab_size.get()),
-        ("dense 宽度", model.dense_intermediate_dim.get()), ("共享专家宽度", model.moe_intermediate_dim.get() * model.num_shared_experts)];
+    let divisions = [("experts", model.num_experts.get()), ("attention heads", model.num_attention_heads.get()), ("vocab", model.vocab_size.get()),
+        ("dense width", model.dense_intermediate_dim.get()), ("shared expert width", model.moe_intermediate_dim.get() * model.num_shared_experts)];
     let reason = match divisions.iter().find(|(_, value)| rank_count < 2 || value % rank_count != 0) {
-        Some((what, value)) => format!("{what} {value} 不能按 ep_size {rank_count} 切（至少 2）"),
-        None if parallel.max_model_len == 0 || parallel.max_model_len > model.max_context.get() => format!("max_model_len {} 超出 checkpoint 的范围", parallel.max_model_len),
+        Some((what, value)) => format!("{what} {value} cannot be split over ep_size {rank_count} (at least 2)"),
+        None if parallel.max_model_len == 0 || parallel.max_model_len > model.max_context.get() => format!("max_model_len {} is outside the checkpoint's range", parallel.max_model_len),
         // The fused all-reduce has been measured at a few TP sizes only; the others have no row in profile.db.
         None => match fused_all_reduce_refusal(FUSED_ALL_REDUCE_BACKENDS, &parallel.gpu_name, rank_count) {
             Some(reason) => reason,
@@ -405,7 +405,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DsaMo
 pub fn build_speculative(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DsaMoeParallel, demand: &ExpertDemand, mtp: &MtpDeployment, folding: LayerFolding,
     bridge: &PerfApiBridge) -> Result<UnisonGlm52TpModel, BuildError> {
     if mtp.draft_tokens == 0 || mtp.mode == Glm52MtpMode::Off {
-        return Err(BuildError::InvalidProgram { program: name, reason: "MTP 投机要 draft_tokens > 0 且开着 MTP 层".to_string() });
+        return Err(BuildError::InvalidProgram { program: name, reason: "MTP speculation needs draft_tokens > 0 and the MTP layer enabled".to_string() });
     }
     build_program(name, model, parallel, demand, Proposer::Mtp(mtp), folding, bridge)
 }
@@ -420,7 +420,7 @@ pub fn build_dflash2(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNv
 /// draft_tokens may exceed the checkpoint's block length.
 pub fn check_dflash2(name: &str, dflash2: &Dflash2Deployment) -> Result<(), BuildError> {
     let reason = if dflash2.draft_tokens == 0 || dflash2.sliding_window == 0 {
-        "DFlash2 的 draft_tokens 和 sliding_window 都要大于 0".to_string()
+        "DFlash2 needs draft_tokens and sliding_window above 0".to_string()
     } else {
         match dflash2.chain.validate() {
             Err(reason) => reason.to_string(),
@@ -493,8 +493,8 @@ pub struct UnisonGlm52TpModel {
 
 /// An empty iteration does not run (TP has a single group, so no empty rank has to run along).
 fn only_group(batch: NormalizedBatch) -> Result<crate::unison::model::glm52::vllm_rules::NormalizedGroup, String> {
-    let group = batch.groups.into_iter().next().expect("normalize 检查过只有一个组");
-    if group.batch_tokens == 0 { Err("一次迭代至少一个 token".to_string()) } else { Ok(group) }
+    let group = batch.groups.into_iter().next().expect("normalize has checked that there is one group");
+    if group.batch_tokens == 0 { Err("an iteration needs at least one token".to_string()) } else { Ok(group) }
 }
 
 impl UnisonGlm52TpModel {

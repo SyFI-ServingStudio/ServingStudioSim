@@ -123,19 +123,19 @@ fn pipeline_structure_and_hop_bytes_match_golden() {
             let check_input = format!("{context} check_input");
             golden.check_answer(&check_input, accepted_or_why(&inputs, |input| stage.check_input(input)));
         }
-        println!("{}: slots {}；各 stage 最大的（发送, 送回）字节 {largest:?}", case.name, model.cost_log_manifest().slots.len());
+        println!("{}: slots {}; largest (sent, returned) bytes over the stages {largest:?}", case.name, model.cost_log_manifest().slots.len());
     }
     golden.finish();
 }
 
 #[test]
-#[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus"]
+#[ignore = "needs profile.db, Python perf_api and the corpus in the local HF cache"]
 fn v41_pipeline_metrics_match() {
     metrics_match("v41_pipeline_metrics_match", |case| case.parallel.deepinfer.is_none());
 }
 
 #[test]
-#[ignore = "同上；profile.db 里缺 EP1 mega_moe 在 num_tokens=192 的行，这时只比 Input 和次数"]
+#[ignore = "needs profile.db, perf_api and the corpus; without the EP1 mega_moe row at num_tokens=192 only Inputs and counts compare"]
 fn v41_pipeline_deepinfer_metrics_match() {
     metrics_match("v41_pipeline_deepinfer_metrics_match", |case| case.parallel.deepinfer.is_some());
 }
@@ -160,26 +160,26 @@ fn metrics_match(name: &str, selected: impl Fn(&Case) -> bool) {
                 golden.check(&context, &actual);
                 active_keys(&actual).iter().for_each(|key| { idle.remove(key); });
             }
-            assert!(idle.len() < kinds, "{} {part}: 没有批次执行过任何 kernel，什么也没比到", case.name);
+            assert!(idle.len() < kinds, "{} {part}: no batch ran any kernel, so nothing was compared", case.name);
             never.extend(idle.into_iter().map(|key| format!("{part}: {key}")));
         }
-        println!("{}: 批次没走到的 (stage, kind, config) {}：{never:#?}", case.name, never.len());
+        println!("{}: (stage, kind, config) no batch reached {}: {never:#?}", case.name, never.len());
     }
     golden.finish();
 }
 
 #[test]
-#[ignore = "同上"]
+#[ignore = "needs profile.db, Python perf_api and the corpus in the local HF cache"]
 fn v41_pipeline_missing_profile_rows() {
     let demand = corpus_demand(DSPARK_CAPTURE, 1);
     for case in cases() {
-        println!("{}: 缺行 {:?}", case.name, missing_profile_rows(|bridge| drop(build_model(&case, &demand, bridge))));
+        println!("{}: missing rows {:?}", case.name, missing_profile_rows(|bridge| drop(build_model(&case, &demand, bridge))));
     }
 }
 
 /// Median time of one evaluation of the whole pipeline (release).
 #[test]
-#[ignore = "计时：同上，加 --release"]
+#[ignore = "timing; needs profile.db, Python perf_api and the corpus in the local HF cache, and --release"]
 fn v41_pipeline_eval_time() {
     let bridge = PerfApiBridge::new().unwrap();
     let demand = corpus_demand(DSPARK_CAPTURE, 1);

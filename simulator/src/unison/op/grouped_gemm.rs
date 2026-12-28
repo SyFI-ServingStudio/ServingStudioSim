@@ -30,8 +30,8 @@ pub struct ExpertLoad {
 /// (n, k) of the expert weight [local experts, n, k].
 fn expert_weight_dims(name: &str, weight: Tensor, load: &ExpertLoad) -> (Dim, Dim) {
     let weight_info = dsl::tensor_info(weight);
-    let [experts, rows, columns] = weight_info.shape.as_slice() else { panic!("{name}: {} 应为 [本地专家数, n, k]", weight_info.name) };
-    assert_eq!(experts.fixed().get() as usize, load.local_ppm.len(), "{name}: weight 的专家数应等于本地专家数");
+    let [experts, rows, columns] = weight_info.shape.as_slice() else { panic!("{name}: {} should be [local experts, n, k]", weight_info.name) };
+    assert_eq!(experts.fixed().get() as usize, load.local_ppm.len(), "{name}: weight should have as many experts as this rank");
     (rows.fixed().clone(), columns.fixed().clone())
 }
 
@@ -44,7 +44,7 @@ fn routed_output(name: &str, load: &ExpertLoad, width: Dim, dtype: DType) -> New
 pub fn grouped_gemm(name: &str, input: Tensor, weight: Tensor, load: &ExpertLoad) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let (n, k) = expert_weight_dims(name, weight, load);
-    assert_eq!(input_info.last_fixed_dimension(), &k, "{name}: 输入宽度应为 weight 的列数");
+    assert_eq!(input_info.last_fixed_dimension(), &k, "{name}: input width should be weight's column count");
     let op_description = GroupedGemmOpDescription {
         config: GroupedGemmKernelConfig {
             backends: Vec::new(),
@@ -155,7 +155,7 @@ pub fn fp8_blockscale_grouped_gemm(name: &str, input: Tensor, weight: Tensor, lo
     let (n, k) = expert_weight_dims(name, weight, load);
     let (input_info, weight_info) = (dsl::tensor_info(input), dsl::tensor_info(weight));
     dsl::expect_shape(name, input, &[Extent::BatchRows(load.routed_rows), Extent::Fixed(k.clone())]);
-    assert_eq!(input_info.dtype, weight_info.dtype, "{name}: 先量化输入");
+    assert_eq!(input_info.dtype, weight_info.dtype, "{name}: quantize the input first");
     let op_description = Fp8BlockscaleGroupedGemmOpDescription {
         config: Fp8BlockscaleGroupedGemmKernelConfig {
             backends: Vec::new(),
@@ -215,7 +215,7 @@ pub enum FusedMoeLaunch {
 pub fn vllm_fused_moe(name: &str, input: Tensor, weight: Tensor, load: &ExpertLoad, launch: FusedMoeLaunch, block_size: u32) -> Tensor {
     let (n, k) = expert_weight_dims(name, weight, load);
     let (input_info, weight_info) = (dsl::tensor_info(input), dsl::tensor_info(weight));
-    assert_eq!((input_info.last_fixed_dimension(), input_info.dtype), (&k, weight_info.dtype), "{name}: 输入应先量化，宽度应为 weight 的列数");
+    assert_eq!((input_info.last_fixed_dimension(), input_info.dtype), (&k, weight_info.dtype), "{name}: input should be quantized first, with weight's column count as its width");
     let op_description = VllmFusedMoeOpDescription {
         config: VllmFusedMoeKernelConfig {
             backends: Vec::new(),

@@ -72,7 +72,7 @@ fn demand(deployment: &Deployment, model: &KimiK31ModelCfg, uses_corpus: bool) -
     if !uses_corpus {
         return ExpertDemand::popularity(&RoutingDistribution::uniform(model.num_experts), 42);
     }
-    ExpertDemand::corpus(&corpus_path(deployment), VERIFY, 0..model.num_moe_layers() as usize).unwrap_or_else(|error| panic!("{}: 读不到路由 corpus：{error:#}", deployment.name))
+    ExpertDemand::corpus(&corpus_path(deployment), VERIFY, 0..model.num_moe_layers() as usize).unwrap_or_else(|error| panic!("{}: cannot read the routing corpus: {error:#}", deployment.name))
 }
 
 fn parallel(deployment: &Deployment) -> KimiK31Parallel {
@@ -222,13 +222,13 @@ fn rank_partitions_share_the_same_rows() {
 
 /// Neither deployment has a missing row in profile.db (both models are queried; rows are counted, not measured).
 #[test]
-#[ignore = "同 metrics_match_golden 的环境"]
+#[ignore = "same environment as metrics_match_golden"]
 fn no_profile_rows_are_missing() {
     let (model, draft) = configs();
     for deployment in &DEPLOYMENTS {
         let demand = demand(deployment, &model, true);
         let missing = missing_profile_rows(|bridge| drop(build("kimi".into(), &model, &draft, &parallel(deployment), &demand, &ConfigConstants::default(), LayerFolding::AllIdentical, bridge)));
-        assert!(missing.is_empty(), "{}: 缺行：{missing:?}", deployment.name);
+        assert!(missing.is_empty(), "{}: missing rows: {missing:?}", deployment.name);
     }
 }
 
@@ -237,7 +237,7 @@ fn evaluate(model: &dyn SpeculativeUnifiedModel, tree: &CostTree, input: &Specul
 }
 
 #[test]
-#[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus：PYTHONPATH=<worktree> cargo test --lib unison::model::kimi_k31 -- --ignored"]
+#[ignore = "needs profile.db, Python perf_api and the corpus in the local HF cache: PYTHONPATH=<worktree> cargo test --lib unison::model::kimi_k31 -- --ignored"]
 fn metrics_match_golden() {
     let mut golden = Golden::open("kimi_k31/metrics").ignoring_zero_row_inputs_of(&["gemm_fp32_output", "silu_and_mul", "single_gemm"]);
     let bridge = PerfApiBridge::new().unwrap();
@@ -251,17 +251,17 @@ fn metrics_match_golden() {
             never_run.retain(|&slot| actual.slots[slot].m.time_ms == 0.0);
             let exact_ms = exact_totals(&actual.tree.root, &actual.slots)[0];
             let scheduled_ms = model.forward_program().schedule_from_slots(&actual.slots).total_ms;
-            assert!((scheduled_ms - exact_ms).abs() <= 1e-12 * exact_ms, "{context}: 按 stream 排 {scheduled_ms} vs cost tree {exact_ms}");
+            assert!((scheduled_ms - exact_ms).abs() <= 1e-12 * exact_ms, "{context}: scheduled by stream {scheduled_ms} vs cost tree {exact_ms}");
         }
         let never_run: Vec<&str> = never_run.into_iter().map(|slot| model.forward_program().tree().slots[slot].name.as_str()).collect();
-        assert!(never_run.is_empty(), "{}: 批次没有覆盖到 {never_run:?}", deployment.name);
+        assert!(never_run.is_empty(), "{}: no batch runs {never_run:?}", deployment.name);
     }
     golden.finish();
 }
 
 /// Median time per evaluation (run in release).
 #[test]
-#[ignore = "计时：同 metrics_match_golden 的环境，加 --release"]
+#[ignore = "timing: same environment as metrics_match_golden, with --release"]
 fn eval_time() {
     fn median_us(mut evaluate: impl FnMut()) -> f64 {
         let mut samples: Vec<f64> = (0..4001).map(|_| {
@@ -279,7 +279,7 @@ fn eval_time() {
             let (mut slots, mut scratch) = (Vec::new(), Vec::new());
             let eval_us = median_us(|| { std::hint::black_box(model.eval_speculative_iter(&batch, &mut slots, &mut scratch)); });
             let batch_us = median_us(|| drop(std::hint::black_box(model.batch_rules().iteration_batch(&batch).unwrap())));
-            println!("{} {name}: slots {}  median {eval_us:.2} us（其中构造批次 {batch_us:.2}）",
+            println!("{} {name}: slots {}  median {eval_us:.2} us (building the batch {batch_us:.2})",
                 deployment.name, model.forward_program().n_slots());
         }
     }

@@ -108,7 +108,7 @@ fn iterwise_kernels_and_layouts_match_golden() {
 }
 
 #[test]
-#[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 popularity"]
+#[ignore = "needs profile.db, the Python perf_api and the popularity in the local HF cache"]
 fn qwen3_moe_metrics_match_golden() {
     let mut golden = Golden::open("qwen3_moe/qwen3_moe_metrics");
     for (name, model) in deployments(true, &PerfApiBridge::new().unwrap()) {
@@ -126,17 +126,17 @@ fn qwen3_moe_metrics_match_golden() {
 }
 
 #[test]
-#[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 popularity"]
+#[ignore = "needs profile.db, the Python perf_api and the popularity in the local HF cache"]
 fn qwen3_moe_missing_profile_rows() {
-    println!("整迭代缺行：{:?}", missing_profile_rows(|bridge| drop(deployments(true, bridge))));
-    println!("逐层缺行：{:?}", missing_profile_rows(|bridge| {
+    println!("whole iterations, missing rows: {:?}", missing_profile_rows(|bridge| drop(deployments(true, bridge))));
+    println!("layerwise, missing rows: {:?}", missing_profile_rows(|bridge| {
         ATTENTION_DEPLOYMENTS.iter().for_each(|&(fp8, tp)| drop(attention_model(fp8, tp, bridge)));
         FFN_DEPLOYMENTS.iter().for_each(|&(fp8, tp, ep)| drop(ffn_model(fp8, tp, ep, true, bridge)));
     }));
 }
 
 #[test]
-#[ignore = "计时，用 --release"]
+#[ignore = "timing; run with --release"]
 fn qwen3_moe_eval_time() {
     for (name, model) in deployments(false, &PerfApiBridge::new().unwrap()) {
         for index in [0, 2] {
@@ -218,7 +218,7 @@ fn layerwise_kernels_and_transfers_match_golden() {
 }
 
 #[test]
-#[ignore = "需要 profile.db 和 Python perf_api"]
+#[ignore = "needs profile.db and the Python perf_api"]
 fn qwen3_layerwise_metrics_match_golden() {
     let mut golden = Golden::open("qwen3_moe/qwen3_layerwise_metrics");
     let bridge = PerfApiBridge::new().unwrap();
@@ -290,7 +290,7 @@ pub(in crate::unison) fn compare_ffn_side(golden: &mut Golden, context: &str, mo
 
 /// One round trip of a layer: post_attn (FFN side) and attention.
 #[test]
-#[ignore = "计时，用 --release"]
+#[ignore = "timing; run with --release"]
 fn qwen3_layerwise_eval_time() {
     let bridge = PerfApiBridge::new().unwrap();
     let median = |eval: &mut dyn FnMut()| {
@@ -309,7 +309,7 @@ fn qwen3_layerwise_eval_time() {
     let attention_batch = AttnArchInput { groups: batches()[2].1[..1].to_vec() };
     let attention_model = attention_model(true, 4, &bridge);
     let attention_us = median(&mut || { std::hint::black_box(attention_model.attn_cost(0, &attention_batch, &mut slots, &mut scratch)); });
-    println!("AFD fp8 tp4 ep8：post_attn {ffn_us:.2} us；attn {attention_us:.2} us");
+    println!("AFD fp8 tp4 ep8: post_attn {ffn_us:.2} us; attn {attention_us:.2} us");
 }
 
 /// Bytes an AFD pair moves per token at attention TP4: the attention output one way, the next layer's QKV back, and the KV cache.

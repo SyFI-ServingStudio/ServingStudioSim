@@ -42,7 +42,7 @@ pub struct GatedDeltaNet {
 
 impl GatedDeltaNet {
     pub fn new(layer: usize, model: &Qwen4ExpModelCfg, verify_width: u32) -> Self {
-        assert_eq!(model.gdn_value_heads % model.gdn_key_heads, 0, "GDN 的 value 头数应是 key 头数的整数倍");
+        assert_eq!(model.gdn_value_heads % model.gdn_key_heads, 0, "GDN value heads should be a multiple of its key heads");
         let hidden = Dim::param("hidden", model.hidden);
         let heads = GdnHeads {
             key_heads: Dim::param("gdn_key_heads", model.gdn_key_heads),

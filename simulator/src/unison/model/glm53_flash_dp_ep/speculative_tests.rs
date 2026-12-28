@@ -219,31 +219,31 @@ fn check_interface(golden: &mut Golden, name: &str, model: &UnisonGlm53FlashDfla
         batch
     };
     let cases = [
-        ("合法", valid.clone(), true),
+        ("valid", valid.clone(), true),
         // Near the maximum context the verify window is shortened, which is rejected.
-        ("验证行被裁短", changed(&|batch| {
+        ("shortened verify rows", changed(&|batch| {
             batch.groups[1].decode_requests[0].query_len = width - 1;
             batch.groups[1].decode_requests[0].committed_rows = 1;
             batch.groups[1].decode_tokens -= 1;
             batch.groups[1].batch_tokens -= 1;
             batch.tokens_per_source_rank[1] -= 1;
         }), false),
-        ("上下文比验证行短", changed(&|batch| batch.groups[0].decode_requests[1].kv_len = width - 1), false),
-        ("没有接受行", changed(&|batch| batch.groups[0].decode_requests[1].committed_rows = 0), false),
-        ("接受行太多", changed(&|batch| batch.groups[0].decode_requests[1].committed_rows = width + 1), false),
-        ("draft 数不同", changed(&|batch| batch.draft_tokens += 1), false),
-        ("少一个组", changed(&|batch| { batch.groups.pop(); batch.tokens_per_source_rank.pop(); }), false),
-        ("token 数不符", changed(&|batch| batch.groups[2].batch_tokens += 1), false),
-        ("上下文超长", changed(&|batch| batch.groups[2].decode_requests[0].kv_len = MAX_MODEL_LEN + 1), false),
-        ("拆开没有的 chunk", changed(&|batch| batch.dsa_cp = vec![DsaCpChunk { owner: 0, pair_index: 9, ..DsaCpChunk::default() }]), false),
-        ("段不连续", changed(&|batch| {
+        ("context shorter than the verify rows", changed(&|batch| batch.groups[0].decode_requests[1].kv_len = width - 1), false),
+        ("no accepted rows", changed(&|batch| batch.groups[0].decode_requests[1].committed_rows = 0), false),
+        ("too many accepted rows", changed(&|batch| batch.groups[0].decode_requests[1].committed_rows = width + 1), false),
+        ("different draft count", changed(&|batch| batch.draft_tokens += 1), false),
+        ("one group missing", changed(&|batch| { batch.groups.pop(); batch.tokens_per_source_rank.pop(); }), false),
+        ("wrong token count", changed(&|batch| batch.groups[2].batch_tokens += 1), false),
+        ("context too long", changed(&|batch| batch.groups[2].decode_requests[0].kv_len = MAX_MODEL_LEN + 1), false),
+        ("splits a chunk that does not exist", changed(&|batch| batch.dsa_cp = vec![DsaCpChunk { owner: 0, pair_index: 9, ..DsaCpChunk::default() }]), false),
+        ("segments not contiguous", changed(&|batch| {
             let mut chunk = split_chunk(batch, 0, 0, DsaCpScope::Dsa, 0, &[(0, 50), (1, 50)]);
             chunk.segments[1].prefix += 1;
             batch.dsa_cp = vec![chunk];
         }), false),
-        ("段没盖满", changed(&|batch| batch.dsa_cp = vec![split_chunk(batch, 0, 0, DsaCpScope::Dsa, 0, &[(0, 50), (1, 49)])]), false),
-        ("同一个 chunk 拆两次", changed(&|batch| batch.dsa_cp = vec![split_chunk(batch, 0, 0, DsaCpScope::Dsa, 0, &[(0, 50), (1, 50)]); 2]), false),
-        ("空迭代", iteration(width, &[rank(width, vec![], vec![])]), false),
+        ("segments do not cover the chunk", changed(&|batch| batch.dsa_cp = vec![split_chunk(batch, 0, 0, DsaCpScope::Dsa, 0, &[(0, 50), (1, 49)])]), false),
+        ("same chunk split twice", changed(&|batch| batch.dsa_cp = vec![split_chunk(batch, 0, 0, DsaCpScope::Dsa, 0, &[(0, 50), (1, 50)]); 2]), false),
+        ("empty iteration", iteration(width, &[rank(width, vec![], vec![])]), false),
     ];
     for (what, batch, accepted) in &cases {
         assert_eq!(model.check_input(batch).is_ok(), *accepted, "{name} {what}");
@@ -285,19 +285,19 @@ fn compare_cases(golden_name: &str, cases: Vec<Case>) {
 }
 
 #[test]
-#[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib dflash2_fork_metrics -- --ignored"]
+#[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib dflash2_fork_metrics -- --ignored"]
 fn dflash2_fork_metrics_match_golden() {
     compare_cases("dflash2_fork_metrics", fork_cases());
 }
 
 #[test]
-#[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib dflash2_design_metrics -- --ignored"]
+#[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib dflash2_design_metrics -- --ignored"]
 fn dflash2_design_metrics_match_golden() {
     compare_cases("dflash2_design_metrics", design_cases());
 }
 
 #[test]
-#[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib dflash2_context_parallel_metrics -- --ignored"]
+#[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib dflash2_context_parallel_metrics -- --ignored"]
 fn dflash2_context_parallel_metrics_match_golden() {
     compare_cases("dflash2_context_parallel_metrics", context_parallel_cases());
 }
@@ -305,7 +305,7 @@ fn dflash2_context_parallel_metrics_match_golden() {
 /// Time of one evaluation (including turning the scheduler's input into a batch): the median. Prints only,
 /// judges nothing.
 #[test]
-#[ignore = "需要 profile.db，用 release 跑：PYTHONPATH=<worktree> cargo test --release --lib dflash2_eval_time -- --ignored --nocapture"]
+#[ignore = "needs profile.db, run in release: PYTHONPATH=<worktree> cargo test --release --lib dflash2_eval_time -- --ignored --nocapture"]
 fn dflash2_eval_time() {
     let bridge = PerfApiBridge::new().unwrap();
     let fork = fork_cases().swap_remove(0);
@@ -325,7 +325,7 @@ fn dflash2_eval_time() {
             };
             let eval_us = median_us(&mut || { std::hint::black_box(model.eval_speculative_iter(&batch, &mut slots, &mut scratch)); });
             let batch_us = median_us(&mut || { std::hint::black_box(model.iteration_batch(&batch)); });
-            println!("{:40} {batch_name:16} slots {}  eval 中位数 {eval_us:.1} us（其中构造批次 {batch_us:.1}）", case.name, model.forward_program().n_slots());
+            println!("{:40} {batch_name:16} slots {}  eval median {eval_us:.1} us (building the batch {batch_us:.1})", case.name, model.forward_program().n_slots());
         }
     }
 }

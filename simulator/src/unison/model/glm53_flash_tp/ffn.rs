@@ -109,7 +109,7 @@ impl RoutedExpertsBlock {
                 (quantized, 128)
             }
             WeightPrecision::Nvfp4 => (op::nvfp4_quant(&format!("{name_prefix}.input_quant"), hidden, 16, "linear_e4m3"), 16),
-            WeightPrecision::Bf16 => panic!("GLM-5.3-Flash 的 routed experts 是 FP8 block 或 NVFP4"),
+            WeightPrecision::Bf16 => panic!("GLM-5.3-Flash's routed experts are FP8 block or NVFP4"),
         };
         op::fused_moe(&format!("{name_prefix}.fused_moe"), hidden, quantized, group_size, router_logits, self.weights, routing, self.rank_by_load)
     }

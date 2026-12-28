@@ -21,7 +21,7 @@ pub struct ExpertPlacement {
 impl ExpertPlacement {
     pub fn new(expert_ppm: &[u32], ep_size: u16, experts_per_token: u32, kernels: ExpertKernels) -> Self {
         let ep_size = usize::from(ep_size);
-        assert!(expert_ppm.len() % ep_size == 0, "专家数 {} 不能被 ep {ep_size} 整除", expert_ppm.len());
+        assert!(expert_ppm.len() % ep_size == 0, "{} experts are not divisible by ep {ep_size}", expert_ppm.len());
         let rank_ppm = expert_ppm.chunks(expert_ppm.len() / ep_size).map(<[u32]>::to_vec).collect();
         ExpertPlacement { rank_ppm, experts_per_token, kernels }
     }

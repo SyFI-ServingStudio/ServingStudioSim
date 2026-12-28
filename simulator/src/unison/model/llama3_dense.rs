@@ -85,7 +85,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "需要 profile.db 和 Python perf_api"]
+    #[ignore = "needs profile.db and the Python perf_api"]
     fn llama3_dense_metrics_match_golden() {
         let mut golden = Golden::open("llama3_dense/llama3_dense_metrics");
         let bridge = PerfApiBridge::new().unwrap();
@@ -100,13 +100,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "需要 profile.db 和 Python perf_api"]
+    #[ignore = "needs profile.db and the Python perf_api"]
     fn llama3_dense_missing_profile_rows() {
-        println!("缺行：{:?}", missing_profile_rows(|bridge| drop(deployments(bridge))));
+        println!("missing rows: {:?}", missing_profile_rows(|bridge| drop(deployments(bridge))));
     }
 
     #[test]
-    #[ignore = "计时，用 --release"]
+    #[ignore = "timing; run with --release"]
     fn llama3_dense_eval_time() {
         for (deployment, model) in deployments(&PerfApiBridge::new().unwrap()) {
             let batch = iteration(model.num_attn_dp_groups(), &batches()[2].1);

@@ -210,7 +210,7 @@ impl Deployment {
             (Some(deepinfer), Some(dflash), Some(rules)) => {
                 // A target decode request is the whole verify width of rows; the draft still has one row per request.
                 deployment.geometry.engine = deepinfer_layout(model, draft_tokens + 1);
-                draft.max_rank_rows = parallel.max_num_batched_tokens.max(*rules.target_graph_sizes.last().expect("graph 尺寸不会是空的"));
+                draft.max_rank_rows = parallel.max_num_batched_tokens.max(*rules.target_graph_sizes.last().expect("graph sizes are not empty"));
                 deployment.deepinfer_graphs = Some((rules.target_graph_sizes, rules.draft_graph_sizes));
                 // The draft never forces balance: every row follows the real routing, and EPLB places the redundant experts.
                 let draft_engine = DeepInferEngine { num_redundant_experts: dflash.draft_num_redundant_experts, force_load_balance: false, ..*deepinfer };
@@ -525,7 +525,7 @@ impl DeepseekV41 {
     pub(super) fn embed(&self, prefix: &str, token_ids: Tensor) -> Tensor {
         let geometry = &self.deployment.geometry;
         let output = [("output", vec![geometry.hidden.clone()], DType::Bf16)];
-        let embedded = op::row_stream(&format!("{prefix}.embedding"), ROWS, &[token_ids, self.embedding.expect("含第一层的程序才有 embedding")], &output)[0];
+        let embedded = op::row_stream(&format!("{prefix}.embedding"), ROWS, &[token_ids, self.embedding.expect("only the program with the first layer has the embedding")], &output)[0];
         geometry.all_reduce(&format!("{prefix}.embedding_all_reduce"), embedded)
     }
 
@@ -542,7 +542,7 @@ impl DeepseekV41 {
     fn before_exchange(&self, layer: usize, state: &mut RankState, is_cut: bool) -> Option<RankLocal> {
         let block = &self.layers[&layer];
         let after_engram = block.engram.as_ref().map(|engram| {
-            let entries = state.engram.iter().find(|(owner, _)| *owner as usize == layer).expect("Engram 层的条目在第一层查好").1;
+            let entries = state.engram.iter().find(|(owner, _)| *owner as usize == layer).expect("the first layer looks up the Engram layers' entries").1;
             engram.forward(&self.deployment.geometry, &mut state.stream, entries)
         });
         sublayers(&block.attention, &block.ffn, &mut state.stream, after_engram, is_cut)
@@ -615,7 +615,7 @@ impl DeepseekV41 {
 
     fn logits(&self, prefix: &str, streams: Tensor, pre: Tensor) -> Tensor {
         let geometry = &self.deployment.geometry;
-        let weights = self.head.as_ref().expect("含最后一层的程序才有头");
+        let weights = self.head.as_ref().expect("only the program with the last layer has the head");
         let normed = dsl::when(&has_rows(HEAD_ROWS), || {
             let output = [("output", vec![geometry.hidden.clone()], DType::Bf16)];
             let collapsed = op::row_stream(&format!("{prefix}.hc_collapse"), HEAD_ROWS, &[streams, pre], &output)[0];
@@ -731,7 +731,7 @@ pub struct DeepseekV41SpeculativeModel {
 
 impl DeepseekV41SpeculativeModel {
     pub fn build(name: &str, deployment: Deployment, bridge: &PerfApiBridge) -> Result<Self, BuildError> {
-        assert!(deployment.speculation.is_some(), "部署没有投机");
+        assert!(deployment.speculation.is_some(), "the deployment has no speculation");
         let DeepseekV41Model { deployment, rules, compiled } = DeepseekV41Model::build(name, deployment, bridge)?;
         Ok(DeepseekV41SpeculativeModel { deployment, rules, compiled })
     }

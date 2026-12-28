@@ -628,7 +628,7 @@ fn tensor_parallel_structure_matches_golden() {
 }
 
 #[test]
-#[ignore = "需要 profile_db：PYTHONPATH=<worktree> cargo test --lib unison::model::minimax_m4 -- --ignored"]
+#[ignore = "needs profile_db: PYTHONPATH=<worktree> cargo test --lib unison::model::minimax_m4 -- --ignored"]
 fn tensor_parallel_metrics_match_golden_without_draft() {
     let mut golden = Golden::open("minimax_m4/tensor_parallel_metrics_without_draft");
     compare_deployments(&mut golden, tensor_parallel_deployments(0), &PerfApiBridge::new().unwrap());
@@ -636,7 +636,7 @@ fn tensor_parallel_metrics_match_golden_without_draft() {
 }
 
 #[test]
-#[ignore = "需要 profile_db"]
+#[ignore = "needs profile_db"]
 fn tensor_parallel_metrics_match_golden_with_draft() {
     let mut golden = Golden::open("minimax_m4/tensor_parallel_metrics_with_draft");
     compare_deployments(&mut golden, tensor_parallel_deployments(7), &PerfApiBridge::new().unwrap());
@@ -653,7 +653,7 @@ fn data_parallel_structure_matches_golden() {
 }
 
 #[test]
-#[ignore = "需要 profile_db"]
+#[ignore = "needs profile_db"]
 fn data_parallel_metrics_match_golden() {
     let mut golden = Golden::open("minimax_m4/data_parallel_metrics");
     let bridge = PerfApiBridge::new().unwrap();
@@ -672,7 +672,7 @@ fn owner_structure_matches_golden() {
 }
 
 #[test]
-#[ignore = "需要 profile_db"]
+#[ignore = "needs profile_db"]
 fn owner_metrics_match_golden() {
     let mut golden = Golden::open("minimax_m4/owner_metrics");
     let bridge = PerfApiBridge::new().unwrap();
@@ -694,7 +694,7 @@ fn decode_context_parallel_structure_matches_golden() {
 }
 
 #[test]
-#[ignore = "需要 profile_db"]
+#[ignore = "needs profile_db"]
 fn decode_context_parallel_metrics_match_golden() {
     let mut golden = Golden::open("minimax_m4/decode_context_parallel_metrics");
     compare_deployments(&mut golden, decode_context_parallel_deployments(), &PerfApiBridge::new().unwrap());
@@ -733,7 +733,7 @@ fn context_parallel_structure_matches_golden() {
 }
 
 #[test]
-#[ignore = "需要 profile_db"]
+#[ignore = "needs profile_db"]
 fn context_parallel_metrics_match_golden() {
     let mut golden = Golden::open("minimax_m4/context_parallel_metrics");
     compare_context_parallel(&mut golden, &PerfApiBridge::new().unwrap());
@@ -826,7 +826,7 @@ fn pipeline_structure_matches_golden() {
 }
 
 #[test]
-#[ignore = "需要 profile_db"]
+#[ignore = "needs profile_db"]
 fn pipeline_metrics_match_golden() {
     let mut golden = Golden::open("minimax_m4/pipeline_metrics");
     compare_pipelines(&mut golden, &PerfApiBridge::new().unwrap());
@@ -959,7 +959,7 @@ fn official_structure_matches_golden() {
 }
 
 #[test]
-#[ignore = "需要 profile_db"]
+#[ignore = "needs profile_db"]
 fn official_dcp8_metrics_match_golden() {
     let mut golden = Golden::open("minimax_m4/official_dcp8_metrics");
     compare_official(&mut golden, OfficialStack::Dcp8, &PerfApiBridge::new().unwrap());
@@ -967,7 +967,7 @@ fn official_dcp8_metrics_match_golden() {
 }
 
 #[test]
-#[ignore = "需要 profile_db"]
+#[ignore = "needs profile_db"]
 fn official_tp7_metrics_match_golden() {
     let mut golden = Golden::open("minimax_m4/official_tp7_metrics");
     compare_official(&mut golden, OfficialStack::Tp7Batch, &PerfApiBridge::new().unwrap());
@@ -1006,7 +1006,7 @@ fn rejects_bad_inputs_and_deployments() {
     ];
     let model = build_model("tp8", &tensor_parallel(8, 7, 8192), LayerFolding::AllIdentical, &bridge).unwrap();
     for (index, input) in inputs.iter().enumerate() {
-        assert!(SpeculativeUnifiedModel::check_input(&model, input).is_err(), "输入 {index}");
+        assert!(SpeculativeUnifiedModel::check_input(&model, input).is_err(), "input {index}");
     }
     let model = build_model("dcp8", &decode_context_parallel(DcpExchange::Nccl), LayerFolding::AllIdentical, &bridge).unwrap();
     let prefill = bad(Group { prefills: vec![(0, 9)], decodes: vec![] });
@@ -1027,14 +1027,14 @@ fn rejects_bad_inputs_and_deployments() {
     let (model, draft) = (load_target(), load_draft());
     let demand = demand(&model);
     for (index, parallel) in deployments.into_iter().enumerate() {
-        assert!(build("m4".into(), &model, &draft, parallel, &demand, None, LayerFolding::AllIdentical, &bridge).is_err(), "部署 {index}");
+        assert!(build("m4".into(), &model, &draft, parallel, &demand, None, LayerFolding::AllIdentical, &bridge).is_err(), "deployment {index}");
     }
 }
 
 /// Time of one evaluation: the median. Run in release:
 /// `cargo test --release --lib unison::model::minimax_m4::tests::evaluation_time -- --ignored --nocapture`.
 #[test]
-#[ignore = "计时，需要 profile_db 和 release"]
+#[ignore = "timing; needs profile_db and --release"]
 fn evaluation_time() {
     fn print_time(name: &str, slots: usize, median: f64) {
         println!("TIME {name:16} slots {slots}  median {median:.2} us");

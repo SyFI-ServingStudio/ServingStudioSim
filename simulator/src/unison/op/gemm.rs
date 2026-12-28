@@ -41,7 +41,7 @@ impl GemmOperand {
         let operand_info = dsl::tensor_info(self.value);
         let [rows, columns] = match operand_info.shape.as_slice() {
             [rows, columns] => [rows.clone(), columns.clone()],
-            _ => panic!("{} 不是二维", operand_info.name),
+            _ => panic!("{} is not 2-D", operand_info.name),
         };
         if self.transposed { [columns, rows] } else { [rows, columns] }
     }
@@ -71,9 +71,9 @@ pub fn gemm(name: &str, left: impl Into<GemmOperand>, right: impl Into<GemmOpera
     let [right_inner_dimension, output_columns] = right.dims();
     let left_info = dsl::tensor_info(left.value);
     let right_info = dsl::tensor_info(right.value);
-    assert_eq!(left_inner_dimension, right_inner_dimension, "{name}: 内维不匹配：{} 的 shape 是 {:?}，{} 的 shape 是 {:?}",
+    assert_eq!(left_inner_dimension, right_inner_dimension, "{name}: inner dimensions do not match: {} has shape {:?}, {} has shape {:?}",
         left_info.name, left_info.shape, right_info.name, right_info.shape);
-    assert_eq!(left_info.dtype, right_info.dtype, "{name}: {} 是 {:?}，{} 是 {:?}：先量化输入", left_info.name, left_info.dtype, right_info.name, right_info.dtype);
+    assert_eq!(left_info.dtype, right_info.dtype, "{name}: {} is {:?}, {} is {:?}: quantize the input first", left_info.name, left_info.dtype, right_info.name, right_info.dtype);
     let dtype = right_info.dtype;
     match (left.transposed, right.transposed, write) {
         // NT: forward linear.
@@ -111,7 +111,7 @@ pub fn gemm(name: &str, left: impl Into<GemmOperand>, right: impl Into<GemmOpera
         (true, false, GemmOutput::AccumulateInto(gradient_buffer)) => {
             let buffer_info = dsl::tensor_info(gradient_buffer);
             dsl::expect_shape(name, gradient_buffer, &[output_rows.clone(), output_columns.clone()]);
-            assert_eq!(buffer_info.dtype, DType::Fp32, "{name}: 梯度缓冲 {} 应是 fp32", buffer_info.name);
+            assert_eq!(buffer_info.dtype, DType::Fp32, "{name}: gradient buffer {} should be fp32", buffer_info.name);
             let op_description = GemmWgradOpDescription {
                 config: GemmWgradKernelConfig {
                     backends: Vec::new(),
@@ -126,7 +126,7 @@ pub fn gemm(name: &str, left: impl Into<GemmOperand>, right: impl Into<GemmOpera
             dsl::record_op(name, Box::new(op_description), vec![left.value, right.value, gradient_buffer], vec![], vec![gradient_buffer]);
             gradient_buffer
         }
-        (left_transposed, right_transposed, _) => panic!("{name}: 布局 {}{} 和这种输出写法没有对应的 L1 kind",
+        (left_transposed, right_transposed, _) => panic!("{name}: no L1 kind for layout {}{} with this output mode",
             if left_transposed { 'T' } else { 'N' }, if right_transposed { 'T' } else { 'N' }),
     }
 }
@@ -140,13 +140,13 @@ pub fn gemm_wgrad_new_gradient(name: &str, output_grad: Tensor, input: Tensor) -
     let input_info = dsl::tensor_info(input);
     let ([gradient_rows, output_columns], [input_rows, input_columns]) = (match gradient_info.shape.as_slice() {
         [rows, columns] => [rows.clone(), columns.clone()],
-        _ => panic!("{name}: {} 不是二维", gradient_info.name),
+        _ => panic!("{name}: {} is not 2-D", gradient_info.name),
     }, match input_info.shape.as_slice() {
         [rows, columns] => [rows.clone(), columns.clone()],
-        _ => panic!("{name}: {} 不是二维", input_info.name),
+        _ => panic!("{name}: {} is not 2-D", input_info.name),
     });
-    assert_eq!(gradient_rows, input_rows, "{name}: 输出梯度和输入的行数不同");
-    assert_eq!(gradient_info.dtype, input_info.dtype, "{name}: 两个操作数 dtype 不同");
+    assert_eq!(gradient_rows, input_rows, "{name}: output gradient and input have different row counts");
+    assert_eq!(gradient_info.dtype, input_info.dtype, "{name}: the operands have different dtypes");
     let op_description = GemmWgradOpDescription {
         config: GemmWgradKernelConfig {
             backends: Vec::new(),
@@ -177,7 +177,7 @@ fn record_gemm_fp32_output(name: &str, input: Tensor, weight: Tensor, math: Opti
     let input_info = dsl::tensor_info(input);
     let weight_info = dsl::tensor_info(weight);
     let inner_dimension = input_info.last_fixed_dimension().clone();
-    assert_eq!(weight_info.shape[1].fixed(), &inner_dimension, "{name}: 内维不匹配");
+    assert_eq!(weight_info.shape[1].fixed(), &inner_dimension, "{name}: inner dimensions do not match");
     let output_columns = weight_info.shape[0].clone();
     let op_description = GemmFp32OutputOpDescription {
         config: GemmFp32OutputKernelConfig {
@@ -248,8 +248,8 @@ impl BuiltOp for BuiltGemmFp32OutputOp {
 pub fn gemm_fp32_accumulate(name: &str, input: Tensor, weight: Tensor, accumulated: Tensor) {
     let (input_info, weight_info) = (dsl::tensor_info(input), dsl::tensor_info(weight));
     let (n, k) = (weight_info.shape[0].fixed().clone(), input_info.last_fixed_dimension().clone());
-    assert_eq!(weight_info.shape[1].fixed(), &k, "{name}: 内维不匹配");
-    assert_eq!((accumulated.last_dim().get(), accumulated.dtype()), (n.get(), DType::Fp32), "{name}: 累加的张量应为 [rows, n] fp32");
+    assert_eq!(weight_info.shape[1].fixed(), &k, "{name}: inner dimensions do not match");
+    assert_eq!((accumulated.last_dim().get(), accumulated.dtype()), (n.get(), DType::Fp32), "{name}: the accumulated tensor should be [rows, n] fp32");
     let op_description = GemmFp32AccumulateOpDescription {
         config: GemmFp32AccumulateKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), n, k, input_dtype: input_info.dtype },
         row_count_source: input_info.row_count_source(),
@@ -408,8 +408,8 @@ impl BuiltOp for BuiltGemmWgradOp {
 pub fn gemm_quantizing_input(name: &str, input: Tensor, weight: Tensor) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let weight_info = dsl::tensor_info(weight);
-    assert_eq!(weight_info.shape[1].fixed(), input_info.last_fixed_dimension(), "{name}: 内维不匹配");
-    assert_ne!(input_info.dtype, weight_info.dtype, "{name}: 两边 dtype 相同，用 gemm");
+    assert_eq!(weight_info.shape[1].fixed(), input_info.last_fixed_dimension(), "{name}: inner dimensions do not match");
+    assert_ne!(input_info.dtype, weight_info.dtype, "{name}: both operands have the same dtype, use gemm");
     let op_description = GemmOpDescription {
         config: SingleGemmKernelConfig {
             backends: Vec::new(),

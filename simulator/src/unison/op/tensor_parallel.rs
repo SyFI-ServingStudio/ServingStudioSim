@@ -36,7 +36,7 @@ impl RowsPerRank {
         let per_rank_tokens = match self {
             RowsPerRank::Even(source) => vec![batch.resolve_row_count(source); rank_count as usize],
             RowsPerRank::RankBatches(source) => {
-                assert_eq!(batch.rank_batches.len(), rank_count as usize, "通信组有 {rank_count} 个 rank");
+                assert_eq!(batch.rank_batches.len(), rank_count as usize, "the communication group has {rank_count} ranks");
                 batch.rank_batches.iter().map(|rank_batch| rank_batch.resolve_row_count(source)).collect()
             }
         };
@@ -70,7 +70,7 @@ fn with_rows(shape: &[Extent], row_count_source: RowCountSource) -> Vec<Extent> 
 /// Quantized rows (FP8) are priced as bf16 with the same bytes (L1 only measured bf16): half the width.
 pub fn row_all_gather(name: &str, shards: &[Tensor], rows_per_rank: RowsPerRank, gathered_rows: RowCountSource, group: &ExpertParallelGroup) -> Tensor {
     let shard_info = dsl::tensor_info(shards[0]);
-    assert!(shards.len() == 1 || shards.len() == group.rank_count as usize, "{name}: 给一个 rank 的行，或组里每个 rank 各一份");
+    assert!(shards.len() == 1 || shards.len() == group.rank_count as usize, "{name}: pass one rank's rows, or one set per rank of the group");
     shards.iter().for_each(|&shard| dsl::expect_shape(name, shard, &shard_info.shape));
     let description = RowAllGatherOpDescription {
         config: RowAllGatherKernelConfig {
@@ -96,10 +96,10 @@ fn bf16_equivalent_width(name: &str, info: &dsl::TensorInfo) -> Dim {
     match info.dtype.size_bytes() {
         2 => width.clone(),
         1 => {
-            assert_eq!(width.get() % 2, 0, "{name}: 一行 {width} 字节不是整数个 bf16");
+            assert_eq!(width.get() % 2, 0, "{name}: a row of {width} bytes is not a whole number of bf16 elements");
             Dim::lit(width.get() / 2)
         }
-        bytes => panic!("{name}: 每元素 {bytes} 字节的行没有对应的 bf16 通信"),
+        bytes => panic!("{name}: rows with {bytes} bytes per element have no equivalent bf16 communication"),
     }
 }
 
@@ -200,8 +200,8 @@ impl BuiltOp for BuiltRowReduceScatterOp {
 /// Output [gathered_rows, n].
 pub fn fused_all_gather_gemm(name: &str, shard: Tensor, weight: Tensor, padded_rows: RowCountSource, gathered_rows: RowCountSource, group: &ExpertParallelGroup) -> Tensor {
     let (shard_info, weight_info) = (dsl::tensor_info(shard), dsl::tensor_info(weight));
-    let [output_width, input_width] = weight_info.shape.as_slice() else { panic!("{name}: weight 应为 [n, k]") };
-    assert_eq!(input_width.fixed(), shard_info.last_fixed_dimension(), "{name}: 内维不匹配");
+    let [output_width, input_width] = weight_info.shape.as_slice() else { panic!("{name}: weight must be [n, k]") };
+    assert_eq!(input_width.fixed(), shard_info.last_fixed_dimension(), "{name}: inner dimensions do not match");
     let description = FusedAllGatherGemmOpDescription {
         config: FusedAgGemmKernelConfig {
             backends: Vec::new(),
@@ -254,8 +254,8 @@ impl BuiltOp for BuiltFusedAllGatherGemmOp {
 /// [shard_rows, n]. Priced by the padded total row count padded_rows.
 pub fn fused_gemm_reduce_scatter(name: &str, input: Tensor, weight: Tensor, padded_rows: RowCountSource, shard_rows: RowCountSource, group: &ExpertParallelGroup) -> Tensor {
     let (input_info, weight_info) = (dsl::tensor_info(input), dsl::tensor_info(weight));
-    let [output_width, input_width] = weight_info.shape.as_slice() else { panic!("{name}: weight 应为 [n, k]") };
-    assert_eq!(input_width.fixed(), input_info.last_fixed_dimension(), "{name}: 内维不匹配");
+    let [output_width, input_width] = weight_info.shape.as_slice() else { panic!("{name}: weight must be [n, k]") };
+    assert_eq!(input_width.fixed(), input_info.last_fixed_dimension(), "{name}: inner dimensions do not match");
     let description = FusedGemmReduceScatterOpDescription {
         config: CuteGemmRsKernelConfig {
             backends: Vec::new(),
@@ -342,7 +342,7 @@ fn message_bytes(row_bytes: &[(RowCountSource, u64)], message_rows: MessageRows,
     let bytes = |batch: &IterationBatch| row_bytes.iter().map(|&(rows, bytes)| u64::from(batch.resolve_row_count(rows)) * bytes).sum::<u64>();
     match message_rows {
         MessageRows::ThisBatch => bytes(batch),
-        MessageRows::BusiestRank => batch.rank_batches.iter().map(bytes).max().expect("BusiestRank 要有各 rank 的批次"),
+        MessageRows::BusiestRank => batch.rank_batches.iter().map(bytes).max().expect("BusiestRank needs every rank's batch"),
     }
 }
 

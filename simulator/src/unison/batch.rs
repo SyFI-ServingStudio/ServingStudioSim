@@ -129,19 +129,19 @@ impl IterationBatch {
     }
 
     pub fn with_named_batch(mut self, name: &'static str, batch: IterationBatch) -> Self {
-        assert!(self.named_batches.iter().all(|(existing, _)| *existing != name), "批次 {name} 给了两次");
+        assert!(self.named_batches.iter().all(|(existing, _)| *existing != name), "batch {name} is given twice");
         self.named_batches.push((name, batch));
         self
     }
 
     pub fn with_row_count(mut self, name: &'static str, row_count: u32) -> Self {
-        assert!(self.named_row_counts.iter().all(|(existing, _)| *existing != name), "行数 {name} 给了两次");
+        assert!(self.named_row_counts.iter().all(|(existing, _)| *existing != name), "row count {name} is given twice");
         self.named_row_counts.push((name, row_count));
         self
     }
 
     pub fn with_flag(mut self, name: &'static str, value: bool) -> Self {
-        assert!(self.flags.iter().all(|(existing, _)| *existing != name), "条件 {name} 给了两次");
+        assert!(self.flags.iter().all(|(existing, _)| *existing != name), "flag {name} is given twice");
         self.flags.push((name, value));
         self
     }
@@ -150,7 +150,7 @@ impl IterationBatch {
     pub fn step(&self, step: BatchStep) -> &IterationBatch {
         match step {
             BatchStep::Rank(rank_index) => self.batch_for_rank(rank_index),
-            BatchStep::Named(name) => named(&self.named_batches, name, "批次"),
+            BatchStep::Named(name) => named(&self.named_batches, name, "batch"),
         }
     }
 
@@ -167,7 +167,7 @@ impl IterationBatch {
     }
 
     pub fn flag(&self, name: &str) -> bool {
-        *named(&self.flags, name, "条件")
+        *named(&self.flags, name, "flag")
     }
 
     pub fn decode_request_count(&self) -> u32 {
@@ -210,7 +210,7 @@ impl IterationBatch {
     /// The batch of one rank inside a `dsl::per_rank_with_local_batch` region.
     pub fn batch_for_rank(&self, rank_index: u32) -> &IterationBatch {
         self.rank_batches.get(rank_index as usize)
-            .unwrap_or_else(|| panic!("批次只有 {} 个 rank，没有 rank {rank_index}", self.rank_batches.len()))
+            .unwrap_or_else(|| panic!("the batch has only {} ranks, no rank {rank_index}", self.rank_batches.len()))
     }
 
     /// Only decode requests.
@@ -237,8 +237,8 @@ impl IterationBatch {
 
     pub fn resolve_row_count(&self, source: RowCountSource) -> u32 {
         self.find_row_count(source).unwrap_or_else(|| match source {
-            RowCountSource::Named(name) => not_given(&self.named_row_counts, name, "行数"),
-            _ => panic!("{source:?} 只在带各 rank 批次的迭代里有值"),
+            RowCountSource::Named(name) => not_given(&self.named_row_counts, name, "row count"),
+            _ => panic!("{source:?} only has a value in an iteration with per-rank batches"),
         })
     }
 
@@ -278,7 +278,7 @@ fn named<'a, Value>(table: &'a [(&'static str, Value)], name: &str, kind: &str) 
 
 fn not_given<Value>(table: &[(&'static str, Value)], name: &str, kind: &str) -> ! {
     let given: Vec<&str> = table.iter().map(|(existing, _)| *existing).collect();
-    panic!("部署没有给{kind} {name}（给了 {given:?}）")
+    panic!("the deployment did not give {kind} {name} (gave {given:?})")
 }
 
 /// Whether the token count fits the largest capture size (`sorted_sizes` ascends).

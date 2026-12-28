@@ -113,7 +113,7 @@ impl MhcMix {
 /// The config for streams [rows, hc_mult, hidden]. backends stays empty; the build fills in the deployment default by kind.
 fn config(residual_stream: Tensor) -> (MhcRmsNormKernelConfig, RowCountSource) {
     let residual_stream_info = dsl::tensor_info(residual_stream);
-    let [row_extent, hc_mult, hidden] = residual_stream_info.shape.as_slice() else { panic!("{} 应为 [rows, hc_mult, hidden]", residual_stream_info.name) };
+    let [row_extent, hc_mult, hidden] = residual_stream_info.shape.as_slice() else { panic!("{} must be [rows, hc_mult, hidden]", residual_stream_info.name) };
     let config = MhcRmsNormKernelConfig {
         backends: Vec::new(),
         gpu_name: dsl::gpu_name(),
@@ -163,7 +163,7 @@ pub fn mhc_pre_rms_norm_without_weights(name: &str, residual_stream: Tensor) -> 
 /// mixes the next sublayer's input. Returns (streams, next sublayer input, new mix coefficients).
 pub fn mhc_fused_post_pre_rms_norm(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mix: MhcMix, boundary: &MhcBoundary) -> (Tensor, Tensor, MhcMix) {
     let (config, row_count_source) = config(residual_stream);
-    assert_eq!(dsl::tensor_info(sublayer_output).shape[1], dsl::tensor_info(residual_stream).shape[2], "{name}: 子层输出宽度应为 hidden");
+    assert_eq!(dsl::tensor_info(sublayer_output).shape[1], dsl::tensor_info(residual_stream).shape[2], "{name}: the sublayer output must be hidden wide");
     let reads = [sublayer_output, residual_stream, mix.post, mix.comb].into_iter().chain(boundary.weights()).collect();
     record_post_pre(name, Box::new(MhcFusedPostPreRmsNormOpDescription { config, row_count_source }), reads, residual_stream, boundary)
 }
@@ -186,7 +186,7 @@ fn record_post_pre(name: &str, op_description: Box<dyn OpDescription>, reads: Ve
 
 fn sum_config(name: &str, mhc: MhcRmsNormKernelConfig, partials: &[Tensor], shared: Tensor, residual_stream: Tensor) -> MhcFusedSumKernelConfig {
     for &addend in partials.iter().chain([&shared]) {
-        assert_eq!(dsl::tensor_info(addend).shape[1], dsl::tensor_info(residual_stream).shape[2], "{name}: 加数宽度应为 hidden");
+        assert_eq!(dsl::tensor_info(addend).shape[1], dsl::tensor_info(residual_stream).shape[2], "{name}: every addend must be hidden wide");
     }
     MhcFusedSumKernelConfig {
         backends: Vec::new(),

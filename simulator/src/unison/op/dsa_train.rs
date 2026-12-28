@@ -61,7 +61,7 @@ fn indexer_launch(batch: &IterationBatch, row_count_source: RowCountSource, inde
     let query_count = u64::from(batch.resolve_row_count(row_count_source));
     let pairs_per_rank = pool_prefix_sum(indexer.sequence_length, indexer.tokens_per_pool) / u64::from(indexer.context_parallel_size);
     let key_count = (2 * pairs_per_rank + query_count * (query_count - 1)).div_ceil(2 * query_count);
-    (query_count as u32, u32::try_from(key_count.max(query_count)).expect("indexer key 数超过 u32"))
+    (query_count as u32, u32::try_from(key_count.max(query_count)).expect("indexer key count exceeds u32"))
 }
 
 /// The training indexer (forward, no gradient): local queries [Tokens, heads·head_dim] and per-head weights [Tokens, heads] fp32 score the
@@ -192,7 +192,7 @@ impl TrainSparseMla {
 /// logsumexp [Tokens, heads] fp32, kept for backward).
 pub fn sparse_mla_train_forward(name: &str, query: Tensor, gathered_kv: Tensor, token_indices: Tensor, attention: &TrainSparseMla) -> (Tensor, Tensor) {
     let query_info = dsl::tensor_info(query);
-    assert_eq!(query_info.last_fixed_dimension().get(), attention.heads.get() * attention.latent_dim.get(), "{name}: query 宽度应为 heads·latent");
+    assert_eq!(query_info.last_fixed_dimension().get(), attention.heads.get() * attention.latent_dim.get(), "{name}: query width should be heads·latent");
     let kv_info = dsl::tensor_info(gathered_kv);
     let op_description = SparseMlaTrainForwardOpDescription {
         config: DsaSparseMlaAttentionKernelConfig {
@@ -343,10 +343,10 @@ pub fn batched_gemm_backward(name: &str, output_grad: Tensor, input: Tensor, wei
     let weight_info = dsl::tensor_info(weight);
     let [heads, output_columns, inner_dimension] = match weight_info.shape.as_slice() {
         [heads, output_columns, inner_dimension] => [heads.fixed().clone(), output_columns.fixed().clone(), inner_dimension.fixed().clone()],
-        _ => panic!("{name}: {} 应为 [heads, n, k]", weight_info.name),
+        _ => panic!("{name}: {} should be [heads, n, k]", weight_info.name),
     };
-    assert_eq!(gradient_info.last_fixed_dimension().get(), heads.get() * output_columns.get(), "{name}: 输出梯度的宽度应为 heads·n");
-    assert_eq!(dsl::tensor_info(input).last_fixed_dimension().get(), heads.get() * inner_dimension.get(), "{name}: 输入的宽度应为 heads·k");
+    assert_eq!(gradient_info.last_fixed_dimension().get(), heads.get() * output_columns.get(), "{name}: output gradient width should be heads·n");
+    assert_eq!(dsl::tensor_info(input).last_fixed_dimension().get(), heads.get() * inner_dimension.get(), "{name}: input width should be heads·k");
     let row_count_source = gradient_info.row_count_source();
     let dgrad = BatchedGemmDgradOpDescription {
         config: BatchedGemmKernelConfig {

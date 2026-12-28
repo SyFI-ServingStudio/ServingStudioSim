@@ -119,9 +119,9 @@ fn record_static_fp8_quant(name: &str, inputs: &[Tensor], gate: Option<Tensor>, 
     let first_info = dsl::tensor_info(inputs[0]);
     let width = inputs.iter().map(|&input| {
         let input_info = dsl::tensor_info(input);
-        assert_eq!((&input_info.shape[0], input_info.dtype), (&first_info.shape[0], first_info.dtype), "{name}: 各段的行数和 dtype 应相同");
+        assert_eq!((&input_info.shape[0], input_info.dtype), (&first_info.shape[0], first_info.dtype), "{name}: all inputs must have the same row count and dtype");
         input_info.last_fixed_dimension().clone()
-    }).reduce(|sum, width| sum + width).expect("至少一段输入");
+    }).reduce(|sum, width| sum + width).expect("at least one input");
     let op_description = StaticFp8QuantOpDescription {
         config: StaticFp8QuantKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), hidden_dim: width.clone(), gated: gate.is_some(), dtype: first_info.dtype },
         row_count_source: first_info.row_count_source(),
@@ -135,7 +135,7 @@ fn record_static_fp8_quant(name: &str, inputs: &[Tensor], gate: Option<Tensor>, 
 /// Returns (quantized [rows, heads·head_dim] fp8, per-head scale [rows, heads] fp32).
 pub fn hadamard_fp8_quant(name: &str, input: Tensor, heads: Dim, head_dim: Dim) -> (Tensor, Tensor) {
     let input_info = dsl::tensor_info(input);
-    assert_eq!(input_info.last_fixed_dimension().get(), heads.get() * head_dim.get(), "{name}: {} 的宽度应为 heads·head_dim", input_info.name);
+    assert_eq!(input_info.last_fixed_dimension().get(), heads.get() * head_dim.get(), "{name}: {} must be heads·head_dim wide", input_info.name);
     let op_description = HadamardFp8QuantOpDescription {
         config: HadamardFp8QuantKernelConfig {
             backends: Vec::new(),

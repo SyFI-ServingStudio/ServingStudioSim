@@ -194,7 +194,7 @@ def _measure_rank(program: program_ir.Program, request: dict[str, Any]) -> dict[
     set_energy_enabled(False)
     if torch.cuda.get_device_name() != program.gpu_name:
         raise RuntimeError(
-            f"IR 是给 {program.gpu_name} 导出的，这里是 {torch.cuda.get_device_name()}"
+            f"the IR was exported for {program.gpu_name}, this is {torch.cuda.get_device_name()}"
         )
     output: dict[str, Any] = {"rank": program.rank, "environment": _environment(torch)}
     if request["mode"] == "smoke":
@@ -265,7 +265,7 @@ def main() -> None:
     arguments.output.write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
     _log(f"wrote {arguments.output}")
     if not all(entry["ok"] for rank in result["ranks"] for entry in rank.get("smoke", ())):
-        raise SystemExit("有适配器冒烟失败，见输出的 smoke")
+        raise SystemExit("an adapter failed the smoke test, see smoke in the output")
 
 
 if __name__ == "__main__":

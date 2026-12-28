@@ -34,8 +34,8 @@ pub fn sconv_qkvr_prep(name: &str, packed: Tensor, conv_state: Tensor, heads: &V
     let info = dsl::tensor_info(packed);
     let (query_heads, kv_heads, head_dim) = (heads.query_heads.get(), heads.kv_heads.get(), heads.head_dim.get());
     let width = (query_heads + kv_heads) * head_dim + kv_heads * heads.value_head_dim.get() + query_heads * relative.width;
-    assert_eq!(info.last_fixed_dimension().get(), width, "{name}: 输入宽度应为 query + key + value + query_heads·relative");
-    assert_eq!(heads.value_head_dim.get(), head_dim, "{name}: 这个 kernel 的 value 头宽和 key 相同");
+    assert_eq!(info.last_fixed_dimension().get(), width, "{name}: the input must be query + key + value + query_heads·relative wide");
+    assert_eq!(heads.value_head_dim.get(), head_dim, "{name}: this kernel's value heads are as wide as its key heads");
     let op_description = SconvQkvrPrepOpDescription {
         config: SconvQkvrPrepKernelConfig {
             backends: Vec::new(),

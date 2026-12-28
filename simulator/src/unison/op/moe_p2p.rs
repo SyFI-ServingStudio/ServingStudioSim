@@ -50,7 +50,7 @@ pub fn moe_p2p_combine(name: &str, inputs: &[Tensor], exchange: &Arc<PointToPoin
 fn record(name: &str, inputs: &[Tensor], exchange: &Arc<PointToPointExchange>, direction: Direction, output_count: u32) -> Vec<Tensor> {
     let input_info = dsl::tensor_info(inputs[0]);
     let hidden = input_info.last_fixed_dimension().clone();
-    assert_eq!(hidden.get(), exchange.config.h, "{name}: 激活宽度应为交换配置的 hidden");
+    assert_eq!(hidden.get(), exchange.config.h, "{name}: the activation must be as wide as the exchange config's hidden");
     let op_description = MoeP2pOpDescription {
         exchange: exchange.clone(),
         gpu_name: dsl::gpu_name(),

@@ -20,7 +20,7 @@ pub fn mla_query_rope(name: &str, query: Tensor, rope_key: Tensor, heads: Dim, m
     let query_info = dsl::tensor_info(query);
     let rope_dim = dsl::tensor_info(rope_key).last_fixed_dimension().clone();
     let head_width = query_info.last_fixed_dimension().get() / heads.get();
-    assert_eq!(query_info.last_fixed_dimension().get(), heads.get() * head_width, "{name}: query 的宽度应为 heads·(nope + rope)");
+    assert_eq!(query_info.last_fixed_dimension().get(), heads.get() * head_width, "{name}: query must be heads·(nope + rope) wide");
     let op_description = MlaQueryRopeOpDescription {
         config: VllmMlaRopeKernelConfig {
             backends: Vec::new(),
@@ -83,7 +83,7 @@ pub struct QuantizedMla {
 pub fn mla_rope_quantize(name: &str, absorbed_query: Tensor, query_rope: Tensor, latent: Tensor, rope_key: Tensor, heads: Dim, max_position: Dim) -> QuantizedMla {
     let (query_info, latent_info, rope_info) = (dsl::tensor_info(absorbed_query), dsl::tensor_info(latent), dsl::tensor_info(rope_key));
     let (latent_dim, rope_dim) = (latent_info.last_fixed_dimension().clone(), rope_info.last_fixed_dimension().clone());
-    assert_eq!((query_info.last_fixed_dimension().get(), query_rope.last_dim().get()), (heads.get() * latent_dim.get(), heads.get() * rope_dim.get()), "{name}: query 的宽度和头数不符");
+    assert_eq!((query_info.last_fixed_dimension().get(), query_rope.last_dim().get()), (heads.get() * latent_dim.get(), heads.get() * rope_dim.get()), "{name}: query's width does not match the head count");
     let quant_dtype = DType::Fp8E4m3;
     let op_description = MlaRopeQuantizeOpDescription {
         config: MlaRopeQuantizeFp8KernelConfig {
@@ -142,7 +142,7 @@ impl BuiltOp for BuiltMlaRopeQuantizeOp {
 pub fn dsa_index_query_rope_quant(name: &str, query: Tensor, weights: Tensor, rope_dim: Dim) -> (Tensor, Tensor) {
     let (query_info, weights_info) = (dsl::tensor_info(query), dsl::tensor_info(weights));
     let heads = weights_info.last_fixed_dimension().clone();
-    assert_eq!(query_info.last_fixed_dimension().get() % heads.get(), 0, "{name}: query 的宽度应为 heads·head_dim");
+    assert_eq!(query_info.last_fixed_dimension().get() % heads.get(), 0, "{name}: query must be heads·head_dim wide");
     let (query_dtype, weight_dtype) = (DType::Fp8E4m3, DType::Fp32);
     let op_description = DsaIndexQueryRopeQuantOpDescription {
         config: DsaIndexerQRopeQuantKernelConfig {

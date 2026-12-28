@@ -18,7 +18,7 @@ use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 pub fn rms_norm(name: &str, input: Tensor, weight: Tensor, eps: Option<f64>) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let hidden = input_info.last_fixed_dimension().clone();
-    assert_eq!(dsl::tensor_info(weight).shape[0].fixed(), &hidden, "{name}: norm weight 宽度与输入不符");
+    assert_eq!(dsl::tensor_info(weight).shape[0].fixed(), &hidden, "{name}: the norm weight's width differs from the input's");
     let op_description = RmsNormOpDescription {
         config: RmsNormKernelConfig {
             backends: Vec::new(),
@@ -39,7 +39,7 @@ pub fn per_head_rms_norm(name: &str, input: Tensor, weight: Tensor) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let head_dim = weight.last_dim();
     let width = input_info.last_fixed_dimension().get();
-    assert_eq!(width % head_dim.get(), 0, "{name}: {} 的宽度 {width} 不是 head_dim {} 的整数倍", input_info.name, head_dim.get());
+    assert_eq!(width % head_dim.get(), 0, "{name}: {} has width {width}, not a multiple of head_dim {}", input_info.name, head_dim.get());
     let op_description = RmsNormOpDescription {
         heads_per_row: width / head_dim.get(),
         config: RmsNormKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), hidden: head_dim, dtype: input_info.dtype },
@@ -55,7 +55,7 @@ pub fn sigmoid_gated_rms_norm(name: &str, input: Tensor, gate: Tensor, weight: T
     let input_info = dsl::tensor_info(input);
     let head_dim = dsl::tensor_info(weight).shape[0].fixed().clone();
     let width = input_info.last_fixed_dimension().get();
-    assert_eq!(width % head_dim.get(), 0, "{name}: {} 的宽度 {width} 不是 head_dim {} 的整数倍", input_info.name, head_dim.get());
+    assert_eq!(width % head_dim.get(), 0, "{name}: {} has width {width}, not a multiple of head_dim {}", input_info.name, head_dim.get());
     dsl::expect_shape(name, gate, &input_info.shape);
     let op_description = SigmoidGatedRmsNormOpDescription {
         config: SigmoidGatedRmsNormKernelConfig {
@@ -76,7 +76,7 @@ pub fn sigmoid_gated_rms_norm(name: &str, input: Tensor, gate: Tensor, weight: T
 pub fn rms_norm_with_rstd(name: &str, input: Tensor, weight: Tensor) -> (Tensor, Tensor) {
     let input_info = dsl::tensor_info(input);
     let hidden = input_info.last_fixed_dimension().clone();
-    assert_eq!(dsl::tensor_info(weight).shape[0].fixed(), &hidden, "{name}: norm weight 宽度与输入不符");
+    assert_eq!(dsl::tensor_info(weight).shape[0].fixed(), &hidden, "{name}: the norm weight's width differs from the input's");
     let op_description = RmsNormOpDescription {
         config: RmsNormKernelConfig {
             backends: Vec::new(),

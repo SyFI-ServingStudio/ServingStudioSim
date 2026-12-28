@@ -26,9 +26,9 @@ use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 /// because query / key / value are flat [Tokens, heads·head_dim], whose width does not give the two factors.
 pub(crate) fn state_heads(name: &str, state: Tensor) -> (Dim, Dim) {
     let shape = state.shape();
-    assert_eq!(shape.len(), 4, "{name}: 递推状态应为 [行, heads, head_dim, head_dim]，实际是 {shape:?}");
+    assert_eq!(shape.len(), 4, "{name}: the recurrent state must be [rows, heads, head_dim, head_dim], got {shape:?}");
     let (num_heads, head_dim) = (shape[1].fixed().clone(), shape[2].fixed().clone());
-    assert_eq!(shape[3].fixed(), &head_dim, "{name}: 递推状态的最后两维应相同（head_dim × head_dim），实际是 {shape:?}");
+    assert_eq!(shape[3].fixed(), &head_dim, "{name}: the recurrent state's last two dimensions must be equal (head_dim × head_dim), got {shape:?}");
     (num_heads, head_dim)
 }
 
@@ -36,9 +36,9 @@ pub(crate) fn state_heads(name: &str, state: Tensor) -> (Dim, Dim) {
 pub(crate) fn check_core_inputs(name: &str, operands: &[Tensor], beta: Tensor, num_heads: &Dim, head_dim: &Dim) {
     let width = num_heads.get() * head_dim.get();
     for &operand in operands {
-        assert_eq!(operand.last_dim().get(), width, "{name}: {} 的宽度应为 heads·head_dim = {width}", dsl::tensor_info(operand).name);
+        assert_eq!(operand.last_dim().get(), width, "{name}: {} must be heads·head_dim = {width} wide", dsl::tensor_info(operand).name);
     }
-    assert_eq!(&beta.last_dim(), num_heads, "{name}: {} 的宽度应为 heads", dsl::tensor_info(beta).name);
+    assert_eq!(&beta.last_dim(), num_heads, "{name}: {} must be heads wide", dsl::tensor_info(beta).name);
 }
 
 /// The short convolution's weight [channels, kernel_size]: depthwise, no bias. The q, k and v convolutions are concatenated by channel.
@@ -73,7 +73,7 @@ impl ShortConvWeight {
 
     pub(super) fn check(&self, name: &str, channels: &Dim, kernel_size: &Dim) {
         let shape: Vec<u32> = self.weight.shape().iter().map(|extent| extent.fixed().get()).collect();
-        assert_eq!(shape, [channels.get(), kernel_size.get()], "{name}: 卷积权重应为 [通道数, kernel_size]");
+        assert_eq!(shape, [channels.get(), kernel_size.get()], "{name}: the convolution weight must be [channels, kernel_size]");
     }
 }
 
@@ -95,7 +95,7 @@ impl KdaDecay {
     }
 
     pub(super) fn check(&self, name: &str, num_heads: &Dim, head_dim: &Dim) {
-        assert_eq!((self.a_log.last_dim().get(), self.dt_bias.last_dim().get()), (num_heads.get(), num_heads.get() * head_dim.get()), "{name}: A_log 应为 [heads]，dt_bias 应为 [heads·head_dim]");
+        assert_eq!((self.a_log.last_dim().get(), self.dt_bias.last_dim().get()), (num_heads.get(), num_heads.get() * head_dim.get()), "{name}: A_log must be [heads] and dt_bias [heads·head_dim]");
     }
 
     pub(super) fn math(&self) -> OpMath {
@@ -116,7 +116,7 @@ pub fn short_conv(name: &str, input: Tensor, conv: &ShortConvWeight, conv_state:
     let input_info = dsl::tensor_info(input);
     let convolution_state_info = dsl::tensor_info(conv_state);
     let channels = input_info.last_fixed_dimension().clone();
-    assert_eq!(convolution_state_info.shape[1].fixed(), &channels, "{name}: 卷积窗口的通道数与输入不符");
+    assert_eq!(convolution_state_info.shape[1].fixed(), &channels, "{name}: the convolution window's channel count differs from the input's");
     let kernel_size = convolution_state_info.shape[2].fixed().clone() + 1;
     conv.check(name, &channels, &kernel_size);
     let op_description = ShortConvOpDescription {
@@ -250,7 +250,7 @@ impl OpDescription for KdaBetaSigmoidOpDescription {
         let kernel = ElementwiseKernel::build(name.clone(), config, bridge)?;
         // The chunk prefill slot has this slot's model prefix. Backends in `Kernel::build`'s order: preset override, then
         // deployment default.
-        let model_prefix = name.strip_suffix(call_name).expect("slot 名应以调用名结尾");
+        let model_prefix = name.strip_suffix(call_name).expect("the slot name must end with the call name");
         let chunk_prefill_slot = format!("{model_prefix}{}", self.chunk_prefill_call);
         let chunk_prefill_backends = match bridge.backend_override_for(&chunk_prefill_slot) {
             Some(backends) => backends,

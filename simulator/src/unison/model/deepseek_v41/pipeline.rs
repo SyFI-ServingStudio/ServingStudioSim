@@ -215,7 +215,7 @@ impl StageProgram {
         let stream = |states: &Option<Vec<RankState>>| states.as_ref().map(|states| states[0].stream);
         let (front, late) = (stream(&front), stream(&late));
         if model.has_head() {
-            dsl::output_port("logits", vec![model.head(late.or(front).expect("最后一个 stage 有层"), &[])]);
+            dsl::output_port("logits", vec![model.head(late.or(front).expect("the last stage has layers"), &[])]);
         }
         for (port, hop) in [("to_next", &self.to_next), ("to_first", &self.to_first)] {
             if let Some(hop) = hop {
@@ -479,7 +479,7 @@ impl Pipeline {
 
     /// The cache of the stage with the most bytes per token: the pipeline's block pool holds the same number of tokens on every stage.
     pub fn pipeline_kv_cache_layout(&self) -> KvCacheLayout {
-        self.stages.iter().map(|stage| &stage.kv_cache_layout).max_by_key(|layout| layout.per_token_bytes()).expect("流水线有 stage").clone()
+        self.stages.iter().map(|stage| &stage.kv_cache_layout).max_by_key(|layout| layout.per_token_bytes()).expect("a pipeline has stages").clone()
     }
 
     pub fn pipeline_kv_shares(&self) -> PipelineKvShares {

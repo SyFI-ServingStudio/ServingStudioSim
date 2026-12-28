@@ -83,7 +83,7 @@ impl DsparkDraft {
         let hidden = Dim::param("draft_hidden", config.hidden_size);
         let heads = AttentionHeads {
             query_heads: Dim::param("draft_heads", config.num_attention_heads) / ranks.clone(),
-            kv_heads: Dim::lit(config.kv_heads_per_rank(group.rank_count).expect("KV 头和组大小已检查")),
+            kv_heads: Dim::lit(config.kv_heads_per_rank(group.rank_count).expect("KV heads and group size were checked")),
             head_dim: Dim::param("draft_head_dim", config.head_dim),
         };
         let intermediate = Dim::param("draft_intermediate", config.intermediate_size) / ranks.clone();
