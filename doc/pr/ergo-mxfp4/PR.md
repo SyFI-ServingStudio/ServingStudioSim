@@ -61,7 +61,7 @@ What it adds:
 - **Model work and alignment pack.**
   - `model/config/ergo_mxfp4.json`, `model/config/ergo_dspark.json`,
     `model/work/models/ergo.py` (2-matrix non-gated ReLU^2 MXFP4),
-    `model/work/location_maps/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark.json`
+    `model/work/location_maps/ergo.json`
     (all 85 leaves), and `alignment/nsys/evidence.py` label extraction.
   - Alignment pack `presets/alignment/ergo_mxfp4_b200_tp8_ep8/` with
     95 nsys label rules (`label_rules/make_rules.py`, `rules.json`,

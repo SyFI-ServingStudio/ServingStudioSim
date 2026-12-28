@@ -101,33 +101,25 @@ inputs, but cover both prefill and decode semantics.
 
 A slot is one priced leaf, named `{model_name}.{call name}` plus a suffix for a
 compound op, such as `unified.lm_head`. The analyzer has to know which semantic rows
-of `model.work` each slot covers. Two files say so.
+of `model.work` each call does. `model/work/location_maps/<family>.json` says so, in
+one file for every variant of the family. `model/work/README.md` describes the format;
+`llama3.json` is the shortest example.
 
-**The location map**, `model/work/location_maps/<name>.json`. A location is a named
-place in the model. The map lists its `arch_types` and, for each location, the
-semantic rows it covers:
-
-- Use every semantic row exactly once.
-- List every location that is not communication exactly once. A location with no
-  necessary work gets an empty list.
-- End each location name with the call name, after a dot. `pd.attn_block.qkv_proj` in
-  `llama3_pd.json` is the location of the call `attn_block.qkv_proj`.
+- Each location lists the `calls` and the `semantics` (rows) they do together. Write a
+  call without the model's name: `qkv_proj`, not `unified.qkv_proj`.
+- Put several calls in one location when they share its rows or are alternatives, such
+  as a fused kernel and the separate kernels it replaces.
+- Use every semantic row exactly once. Mark rows that only some deployments have
+  `"optional": true`.
+- List calls without necessary work in `no_work`. Leave communication out of the map.
 - Never derive minimum work from the slot being mapped.
 
-**The call names**, `model/work/call_names/<family>.json`. Write this only for calls
-whose name differs from the end of their location. It maps `"<call>[.<suffix>]"` to
-that ending, or to a list of endings.
+The same call may be in two locations, such as one in dense and one in MoE layers. The
+analyzer picks the location whose rows are in the layers the slot prices, so give each
+`LayerStack` its layers.
 
-How the analyzer matches a slot:
-
-1. It takes the locations that end in the call name, after translation. If several
-   calls fit one location, the longest call name wins.
-2. It keeps those whose semantic rows cover the slot's layers. The same call name in
-   dense and MoE layers is told apart this way.
-3. If one slot prices layers of several locations, it merges those locations into one.
-
-Every slot needs a location, and every location with semantic rows needs a slot.
-Otherwise the whole worker stays without attribution, and `caveats` gives the reason.
+If one call has no location, or no call does some row, the whole worker stays without
+attribution, and `caveats` gives the reason.
 
 If a deployment has no correct map, report it as unsupported instead of claiming
 full R6/R7 readiness.

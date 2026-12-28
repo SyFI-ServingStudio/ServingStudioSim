@@ -45,7 +45,7 @@ other rows in the same batch remain available.
 
 A request ``{"layer_stacks": ["<pool_tag>", ...]}`` asks for no floor but for which
 decoder layers the rows of each stack belong to (:func:`layer_stacks`): Rust matches
-the calls of a recorded worklet to location maps by layer number.
+the calls of a recorded program to location maps by layer number.
 
 **Pipeline parallelism.** Either request may carry ``"pipeline_stages":
 {"<pool_tag>/<worker_id>": [start, end], ...}`` — every stage worker of every
@@ -242,8 +242,8 @@ _SPECULATIVE_ARCHS = frozenset(
     }
 )
 
-#: Each speculative arch's ``draft_tokens`` serde default (``simulator/src/arch/
-#: config.rs``): params.json records the run config as written, so an omitted
+#: Each speculative arch's ``draft_tokens`` serde default (``simulator/src/
+#: arch_selector/inputs.rs``): params.json records the run config as written, so an omitted
 #: depth must resolve to what the simulator ran, not another arch's default.
 _DEFAULT_DRAFT_TOKENS = {
     "deepseek_v41_vllm_dspark": 5,
