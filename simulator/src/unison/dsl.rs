@@ -10,6 +10,8 @@ use std::fmt::Debug;
 
 pub use unison_derive::{program, Stash};
 
+use cost_tree::StreamContention;
+
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::{BatchPath, BatchPredicate, BatchStep, IterationBatch, RowCountSource};
@@ -982,14 +984,18 @@ pub const DEFAULT_STREAM: &str = "default";
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct AsyncStream {
     pub name: &'static str,
-    /// Contention with the default stream: divides the wall time from the start to the end of the `wait`. 1 = none.
-    pub overlap: f32,
+    /// How much this stream and the default one slow each other while both run. None: not modeled.
+    pub contention: Option<&'static StreamContention>,
 }
 
 impl AsyncStream {
     /// A stream without modeled contention.
     pub const fn new(name: &'static str) -> Self {
-        AsyncStream { name, overlap: 1.0 }
+        AsyncStream { name, contention: None }
+    }
+
+    pub const fn contended(name: &'static str, contention: &'static StreamContention) -> Self {
+        AsyncStream { name, contention: Some(contention) }
     }
 }
 

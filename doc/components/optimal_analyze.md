@@ -71,7 +71,9 @@ fold used for runtime is:
 - `Leaf`: the leaf value;
 - `Sum`: sum of children;
 - `Max`: `max(children) / overlap` — the same section on different ranks;
-- `Parallel`: `max(children) / overlap` — concurrent streams on one GPU;
+- `Parallel`: the last stream to end, each side slowed while they overlap —
+  concurrent streams on one GPU (`simulator/src/timing/COST_TREE.md`; older logs:
+  `max(children) / overlap`);
 - `Scale(n)`: `n × child`.
 
 Each rung substitutes its own leaf values and re-evaluates this tree. The fold
@@ -83,13 +85,13 @@ Max(children) / overlap  →  mean(children) / overlap
 
 The mean is the perfectly balanced load across ranks. A `Parallel` holds
 different work sharing one GPU, so there is no load to balance: it keeps
-`max(children) / overlap` at every rung and selects its slowest child again with
-that rung's values.
+its rule at every rung and is evaluated again with that rung's values.
 
 The fold attributes each row value to its leaves. `Sum` forwards its weight to
 every child, `Scale(n)` multiplies it by `n`, `Max` divides it by
-`number_of_children × overlap`, and `Parallel` forwards `weight / overlap` only to
-that rung's slowest child (an exact tie splits evenly). Leaf `l`'s contribution
+`number_of_children × overlap`, and `Parallel` forwards it to the child that ends
+last in that rung (an exact tie splits evenly) and, times the share of its time that
+it adds by contention, to the other side. Leaf `l`'s contribution
 is `c_l(v) = weight_l × v_l` for the chosen leaf values `v`, and
 
 ```text
@@ -98,7 +100,7 @@ row value = Σ_l c_l(v)
 
 In a tree without `Parallel`, `weight_l` is the constant
 `∏ 1 / (number_of_children × overlap)` over `Max` ancestors `× ∏ n` over `Scale`
-ancestors. Under a `Parallel` it also depends on which child is slowest in that
+ancestors. Under a `Parallel` it also depends on the children's times in that
 row and rung. The same contributions give the worker total and the leaf/location
 attribution, so per-location R2–R5 values add back to the scope rung.
 

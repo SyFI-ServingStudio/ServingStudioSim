@@ -26,31 +26,45 @@ The build-time tree is a recursive `CostNode`; the eval-time form is the flat
 | `Sum(children)` | serial composition | Σ children | Σ children |
 | `Scale{n, child}` | homogeneous-layer fold: `n ×` one child subtree | `n ×` | `n ×` |
 | `Max{overlap, children}` | rank fan-out: the same section on different ranks | `max(child.time)/overlap` | **Σ children** (work never overlaps away) |
-| `Parallel{overlap, children}` | concurrent streams on one device | `max(child.time)/overlap` when ≥ 2 children take time, else `max(child.time)` | **Σ children** |
+| `Parallel{contention, children}` | concurrent streams on one device; the last child is the default stream | the last to end, each side slowed while they overlap | **Σ children** |
 | `Labeled{label, child}` | render-only identity wrapper | — | — (dropped at flatten) |
 
 `flops`/`bytes`/`energy` **always sum**; only `Scale`, `Max{overlap}`, and
-`Parallel{overlap}` change `time` (INV-4).
+`Parallel{contention}` change `time` (INV-4).
 
-`Max` and `Parallel` differ in time only when a stream is empty: with fewer than
-two children taking time nothing contends, so `Parallel` skips the overlap
-division. The analyzer also tells them apart.
+`contention` (`cost_tree::StreamContention`) has two slowdowns, both ≥ 1: `x` for the
+async stream and `y` for the default one. They apply only while both run; the one left
+runs at its original speed. With `a` the longest async branch and `m` the default
+stream's work, each timed alone:
+
+- the async stream ends first (`a·x ≤ m·y`): `m + a·x·(1 − 1/y)`;
+- the default stream ends first: `a + m·y·(1 − 1/x)`.
+
+`y` is one number per stream. `x` is a table over `m`, linear in between: beside the
+large kernels of a large batch an async kernel gets less of the GPU, and `m` is what a
+log row has in place of the row count. An empty side contends with nobody, and without
+`contention` the time is `max(child.time)`. Async branches do not slow each other: only
+pairs were measured. The values and their measurements are in
+`model/stream_contention/`.
+
+The analyzer also tells `Max` and `Parallel` apart.
 Optimality balances a `Max` (its children are interchangeable ranks, so a gap
 between them is load imbalance) but never a `Parallel` (its children are
 different work sharing one GPU, so a gap is overlap). Use `Parallel` for an
-auxiliary-stream branch, and `overlap < 1` when the streams contend enough to
-run longer than the slower one alone. `coverage` flags always OR up the tree, so an off-grid leaf
-anywhere surfaces at the root.
+auxiliary-stream branch, and state in its `contention` what was not measured.
+`coverage` flags always OR up the tree, so an off-grid leaf anywhere surfaces at the
+root.
 
 `Scale` is the key economy: a 32-layer model evaluates one layer subtree and
 multiplies, never materializing 32 copies. Use it **only for provably-identical
 subtrees** (INV-3); a heterogeneous fan-out (e.g. uneven EP) expands into `Max`
 with N distinct children instead.
 
-The contention rule is `cost_tree::contention_divisor`. A manifest records the rule its
-log was written with as `contention_rule`. `busy_streams` is the rule above. A log whose
-manifest lacks the field is replayed with a rule that divides a `Parallel` even when only
-one stream had work.
+A manifest records the rule its log was written with as `contention_rule`.
+`overlap_only` is the rule above. Older logs hold an `overlap` in their `Parallel` nodes
+and are replayed with their own rule: `busy_streams` divides the whole window,
+`max(child.time)/overlap`, when at least two children took time; without the field the
+division applies even when only one stream had work.
 
 ## One walk, two visitors
 
@@ -87,7 +101,7 @@ for i in (0..flat.len()).rev() {
         Sum { children }      => Σ scratch[children],
         Scale { n, children } => (Σ scratch[children]) × n,
         Max { overlap, children }      => { time = max/overlap; work = Σ },
-        Parallel { overlap, children } => { time = max/overlap if ≥ 2 children take time else max; work = Σ },
+        Parallel { contention, children } => { time = contention.window(max of the async ones, last); work = Σ },
     };
 }
 // scratch[0] (the root) is the answer.
@@ -162,7 +176,7 @@ Sum
 - **INV-3** `Scale`/fold only for provably-identical subtrees; heterogeneous
   fan-out uses `Max` with N children.
 - **INV-4** `flops`/`bytes`/`energy` always sum; only `Max{overlap}`,
-  `Parallel{overlap}`, and `Scale` touch `time`; `coverage` always ORs up.
+  `Parallel{contention}`, and `Scale` touch `time`; `coverage` always ORs up.
 - **INV-5** names/labels live only in compile-time products (`CostManifest`);
   the hot path and log rows are name-free, reconstructed via slot position +
   manifest.

@@ -409,7 +409,7 @@ fn sum_of_trees(trees: Vec<CostTree>, label: String) -> CostTree {
             CostNode::Leaf(slot) => CostNode::Leaf(slot + offset),
             CostNode::Sum(children) => CostNode::Sum(all(children)),
             CostNode::Max { overlap, children } => CostNode::Max { overlap, children: all(children) },
-            CostNode::Parallel { overlap, children } => CostNode::Parallel { overlap, children: all(children) },
+            CostNode::Parallel { contention, children } => CostNode::Parallel { contention, children: all(children) },
             CostNode::Scale { n, child } => CostNode::Scale { n, child: Box::new(shifted(*child, offset)) },
             CostNode::Labeled { label, child } => CostNode::Labeled { label, child: Box::new(shifted(*child, offset)) },
         }

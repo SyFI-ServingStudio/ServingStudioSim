@@ -1,25 +1,13 @@
 //! Reading a worker's cost manifest. The format, the node types and every timing
 //! rule (fold, contention, attribution) live in the `cost-tree` crate, which the
 //! simulator evaluates with too; this module only names the pieces the analyzer
-//! uses and adds the critical-child pick its views share.
-
-use std::ops::Range;
+//! uses.
 
 pub(crate) use cost_tree::{Attribution, RankFold, TieBreak};
 pub use cost_tree::{
     CostManifest as Manifest, CostManifestDoc as ManifestDoc,
     CostManifestSection as ManifestSection, FlatCostNode,
 };
-
-/// The child of a `Max`/`Parallel` that takes longest: the critical path through
-/// it. On an exact tie the last such child, as `max_by_key` picks. Placement, the
-/// worker CostTree's `critical` and every other critical-path pick share this so
-/// they name the same child.
-pub(crate) fn critical_child(m: &Manifest, children: Range<usize>, slot_ns: &[i64]) -> usize {
-    children
-        .max_by_key(|&c| m.node_time_ns(c, slot_ns))
-        .expect("Max/Parallel node has at least one child")
-}
 
 #[cfg(test)]
 mod tests {
@@ -135,6 +123,7 @@ mod tests {
                 FlatCostNode::Sum { children: 2..4 },
                 FlatCostNode::Parallel {
                     overlap: 0.5,
+                    contention: None,
                     children: 4..6,
                 },
                 FlatCostNode::Leaf(3),
@@ -144,7 +133,7 @@ mod tests {
                 FlatCostNode::Leaf(2),
             ],
             node_labels: Vec::new(),
-            contention_rule: ContentionRule::CURRENT,
+            contention_rule: ContentionRule::BusyStreams,
             slot_origins: Vec::new(),
         };
         // Rung 0: stream A (slot 0) = 8 is slower than B (1+2 = 3).

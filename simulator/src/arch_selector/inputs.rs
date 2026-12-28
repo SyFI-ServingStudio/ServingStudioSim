@@ -1842,7 +1842,7 @@ pub(crate) fn glm53_flash_dflash2_knobs(
     parallel.moe_combine_add_in_mhc_post = *moe_combine_add_in_mhc_post;
     parallel.dsa_context_parallel = *dsa_context_parallel;
     parallel.layer_context_parallel = *layer_context_parallel;
-    parallel.moe_shared_overlap = kernels.moe_shared_overlap;
+    parallel.shared_experts_contention = kernels.shared_experts_contention;
     let target_weights = model.weight_layout(&Glm53FlashWeightPlacement {
         kda_state_dtype: kda_state_dtype.dtype().as_str(),
         ..Glm53FlashWeightPlacement::data_parallel(u32::from(*ep_size), u32::from(*kda_tp_gpus))

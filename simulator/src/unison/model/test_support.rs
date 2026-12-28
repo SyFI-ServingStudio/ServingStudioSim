@@ -49,7 +49,7 @@ pub fn tree_from(manifest: CostManifest) -> CostTree {
             FlatCostNode::Leaf(slot) => CostNode::Leaf(*slot),
             FlatCostNode::Sum { children: range } => CostNode::Sum(children(range)),
             FlatCostNode::Max { overlap, children: range } => CostNode::Max { overlap: *overlap, children: children(range) },
-            FlatCostNode::Parallel { overlap, children: range } => CostNode::Parallel { overlap: *overlap, children: children(range) },
+            FlatCostNode::Parallel { contention, children: range, .. } => CostNode::Parallel { contention: contention.clone(), children: children(range) },
             FlatCostNode::Scale { n, children: range } => CostNode::Scale { n: *n, child: Box::new(CostNode::Sum(children(range))) },
         }
     }
@@ -295,15 +295,21 @@ pub fn config_values(config: &serde_json::Value) -> serde_json::Value {
 /// [time, flops, bytes] of the cost tree summed in f64, by the rules of `CostTree::aggregate`.
 pub fn exact_totals(node: &CostNode, slots: &[LeafMetrics]) -> [f64; 3] {
     let sum = |children: &[CostNode]| children.iter().map(|child| exact_totals(child, slots)).fold([0.0; 3], |sum, child| [0, 1, 2].map(|index| sum[index] + child[index]));
+    let longest = |children: &[CostNode]| children.iter().map(|child| exact_totals(child, slots)[0]).fold(0.0, f64::max);
     match node {
         CostNode::Leaf(slot) => [slots[*slot].m.time_ms, slots[*slot].m.flops, slots[*slot].m.bytes].map(f64::from),
         CostNode::Sum(children) => sum(children),
-        CostNode::Max { overlap, children } | CostNode::Parallel { overlap, children } => {
+        CostNode::Max { overlap, children } => {
             let [_, flops, bytes] = sum(children);
-            let times: Vec<f64> = children.iter().map(|child| exact_totals(child, slots)[0]).collect();
-            let uncontended = matches!(node, CostNode::Parallel { .. }) && times.iter().filter(|time| **time > 0.0).count() < 2;
-            let longest = times.into_iter().fold(0.0, f64::max);
-            [if uncontended { longest } else { longest / f64::from(*overlap) }, flops, bytes]
+            [longest(children) / f64::from(*overlap), flops, bytes]
+        }
+        CostNode::Parallel { contention, children } => {
+            let [_, flops, bytes] = sum(children);
+            let time_ms = match (contention, children.split_last()) {
+                (Some(contention), Some((main, branches))) => contention.window(longest(branches), exact_totals(main, slots)[0]).wall_ms,
+                _ => longest(children),
+            };
+            [time_ms, flops, bytes]
         }
         CostNode::Scale { n, child } => exact_totals(child, slots).map(|total| total * f64::from(*n)),
         CostNode::Labeled { child, .. } => exact_totals(child, slots),

@@ -237,7 +237,7 @@ saturated-batch basis as unlocked R3..R5; locked mode labels the actual batch.
   by the sampled ratio, so the ladder stays monotone and the buckets stay exact.
 - The balanced fold (`cost_tree::Attribution` with `RankFold::Balanced`) re-evaluates each sampled
   row's tree once for R2..R5: rank `Max` → mean/overlap, stream `Parallel` →
-  max/overlap (its slowest child for that rung). The same walk attributes each
+  its wall time with contention, at that rung's times. The same walk attributes each
   rung to the leaves, so per-worker totals and the per-kernel attribution add up.
   On the 555,785-row GLM-5.2 run (834 slots, 1,035 nodes, 11,115 sampled rows) the
   walk takes ~0.3 s of the fold's ~12 s, which is reading the sampled slot lists.

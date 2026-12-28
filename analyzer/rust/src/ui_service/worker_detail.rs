@@ -26,7 +26,7 @@ use crate::session::{
     build_session, col, collect, column_f64, register_if_exists, require_columns,
     slot_backend_none, value_f32_list, value_f64, value_groups, value_str_list, value_string,
 };
-use crate::trace::manifest::{critical_child, FlatCostNode, Manifest, ManifestDoc};
+use crate::trace::manifest::{FlatCostNode, Manifest, ManifestDoc};
 
 use super::discovery::{regular_file, DiscoveredRun};
 
@@ -1077,17 +1077,22 @@ fn tree_json(
             node_ms(manifest, node_index, slot_ns),
             &[
                 ("overlap", json!(overlap)),
-                ("critical", critical_json(manifest, children, slot_ns)),
+                ("critical", critical_json(manifest, node_index, slot_ns)),
             ],
         ),
-        FlatCostNode::Parallel { overlap, children } => container_json(
+        FlatCostNode::Parallel {
+            overlap,
+            contention,
+            children,
+        } => container_json(
             "parallel",
             label,
             tree_children(manifest, row, slot_ns, children.clone())?,
             node_ms(manifest, node_index, slot_ns),
             &[
                 ("overlap", json!(overlap)),
-                ("critical", critical_json(manifest, children, slot_ns)),
+                ("contention", json!(contention)),
+                ("critical", critical_json(manifest, node_index, slot_ns)),
             ],
         ),
         FlatCostNode::Scale { n, children } => container_json(
@@ -1105,8 +1110,9 @@ fn node_ms(manifest: &Manifest, node_index: usize, slot_ns: &[i64]) -> f64 {
 }
 
 /// The critical child's position among `children`.
-fn critical_json(manifest: &Manifest, children: &std::ops::Range<usize>, slot_ns: &[i64]) -> Value {
-    json!(critical_child(manifest, children.clone(), slot_ns) - children.start)
+fn critical_json(manifest: &Manifest, node_index: usize, slot_ns: &[i64]) -> Value {
+    let first = manifest.nodes[node_index].children().start;
+    json!(manifest.critical_child(node_index, slot_ns) - first)
 }
 
 fn container_json(
@@ -1300,6 +1306,7 @@ mod tests {
                 },
                 FlatCostNode::Parallel {
                     overlap: 1.0,
+                    contention: None,
                     children: 4..6,
                 },
                 FlatCostNode::Leaf(0),

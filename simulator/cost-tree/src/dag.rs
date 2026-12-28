@@ -7,8 +7,8 @@
 use std::collections::HashMap;
 
 use crate::attribution::{split_to_slowest, Attribution, TieBreak};
-use crate::fold::{aggregate, RankFold};
-use crate::node::{ContentionRule, CostNode, FlatCostNode};
+use crate::fold::{aggregate, contention_of, RankFold};
+use crate::node::{ContentionRule, CostNode, FlatCostNode, StreamClock};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
@@ -121,21 +121,62 @@ impl BlockDag {
         }
     }
 
-    /// Each node's start within its tree (the root starts at 0): `Sum` runs its children one after another, `Max` /
-    /// `Parallel` start them together, `Scale` shows its first pass. Time that contention adds to a `Parallel` comes
-    /// after its children.
-    pub fn node_offsets_ms(&self, times: &BlockTimes) -> Vec<f64> {
-        let mut offsets = vec![0.0; self.nodes.len()];
+    /// Each node's (start, end) within its tree (the root starts at 0): `Sum` runs its children one after another, `Max` /
+    /// `Parallel` start them together, `Scale` shows its first pass. The branches of a `Parallel` with contention run
+    /// slower while they overlap.
+    pub fn node_spans_ms(&self, times: &BlockTimes) -> Vec<(f64, f64)> {
+        // A contended branch counts its own work from 0 on a clock, which starts at a time of the clock outside it.
+        struct Branch {
+            clock: StreamClock,
+            start_ms: f64,
+            outside: Option<usize>,
+        }
+        let mut branches: Vec<Branch> = Vec::new();
+        // Each node's start on its innermost clock.
+        let mut starts: Vec<(f64, Option<usize>)> = vec![(0.0, None); self.nodes.len()];
+        let mut spans = Vec::with_capacity(self.nodes.len());
         for (index, node) in self.nodes.iter().enumerate() {
-            let mut next = offsets[index];
-            for child in node.children() {
-                offsets[child] = next;
+            let (start_ms, clock) = starts[index];
+            let in_tree = |mut ms: f64| {
+                let mut clock = clock;
+                while let Some(branch) = clock.map(|clock| &branches[clock]) {
+                    ms = branch.start_ms + branch.clock.at(ms);
+                    clock = branch.outside;
+                }
+                ms
+            };
+            spans.push((in_tree(start_ms), in_tree(start_ms + times.node_ms[index])));
+            let children = node.children();
+            if let Some(contention) = contention_of(node, ContentionRule::CURRENT) {
+                let main = children.end - 1;
+                let longest = times.node_ms[children.start..main]
+                    .iter()
+                    .copied()
+                    .fold(0.0, f64::max);
+                let window = contention.window(longest, times.node_ms[main]);
+                for child in children {
+                    starts[child] = (0.0, Some(branches.len()));
+                    branches.push(Branch {
+                        clock: if child == main {
+                            window.main_clock
+                        } else {
+                            window.async_clock
+                        },
+                        start_ms,
+                        outside: clock,
+                    });
+                }
+                continue;
+            }
+            let mut next = start_ms;
+            for child in children {
+                starts[child] = (next, clock);
                 if matches!(node, FlatCostNode::Sum { .. }) {
                     next += times.node_ms[child];
                 }
             }
         }
-        offsets
+        spans
     }
 
     /// Attribution: which leaves the total time is spent in. Goes backward from the last block to end: a block gives
@@ -196,6 +237,7 @@ impl BlockDag {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::StreamContention;
 
     fn leaf(slot: usize) -> CostNode {
         CostNode::Leaf(slot)
@@ -273,5 +315,47 @@ mod tests {
             attributed(&dag, RankFold::Balanced, &[2.0, 6.0, 3.0, 1.0]),
             (5.0, vec![1.0, 3.0, 0.0, 1.0])
         );
+    }
+
+    /// Nested windows: a node inside both is slowed by both, and the spans end where the block does.
+    #[test]
+    fn spans_stretch_only_in_the_overlap() {
+        let slowed = |main: f32, aside: f32| {
+            Some(StreamContention {
+                main_slowdown: main,
+                async_slowdowns: vec![(0.0, aside)].into(),
+            })
+        };
+        let inner = CostNode::Parallel {
+            contention: slowed(1.25, 2.0),
+            children: vec![leaf(1), leaf(2)],
+        };
+        let outer = CostNode::Parallel {
+            contention: slowed(2.0, 4.0),
+            children: vec![leaf(0), CostNode::Sum(vec![inner, leaf(3)])],
+        };
+        let mut dag = BlockDag::default();
+        let tree = dag.add_tree(&outer);
+        dag.add_block(tree, vec![]);
+        let mut times = BlockTimes::default();
+        // Inner window: 20 + 5 × 2 × (1 - 1/1.25) = 22. Main: 22 + 8 = 30. Outer: async 10 × 4 = 40, main 30 + 20 = 50.
+        dag.evaluate(|slot| [10.0, 5.0, 20.0, 8.0][slot], &mut times);
+        assert!((times.total_ms - 50.0).abs() < 1e-5);
+        let spans = dag.node_spans_ms(&times);
+        let of_leaf = |slot: usize| {
+            let node = dag
+                .nodes()
+                .iter()
+                .position(|node| *node == FlatCostNode::Leaf(slot));
+            spans[node.unwrap()]
+        };
+        let expected = [(0.0, 40.0), (0.0, 20.0), (0.0, 42.0), (42.0, 50.0)];
+        for (slot, (start, end)) in expected.into_iter().enumerate() {
+            let (from, to) = of_leaf(slot);
+            assert!(
+                (from - start).abs() < 1e-5 && (to - end).abs() < 1e-5,
+                "slot {slot}: {from}..{to}"
+            );
+        }
     }
 }

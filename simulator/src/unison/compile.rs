@@ -3,7 +3,7 @@
 //! Structure rules (modeling decisions, kept here and not in each arch):
 //! - op calls add up in recording order (Sum);
 //! - time comes from the DAG of blocks ([`crate::unison::blocks`]): a self-contained `dsl::start_async` window becomes
-//!   `Parallel{overlap}`, any other is cut into blocks at its start and its wait. An inference program is one block, evaluated per
+//!   `Parallel`, any other is cut into blocks at its start and its wait. An inference program is one block, evaluated per
 //!   iteration as one cost tree with folded layers (each fold computed once), from which cost_log recomputes the time. For a program with
 //!   several blocks (FSDP training) or with windows across layers, the DAG gives the total time, and the folded tree only creates slots,
 //!   counts kernels and adds up work;
@@ -507,7 +507,7 @@ impl Compiler<'_> {
                 }));
             }
             nodes.push(match scope {
-                TreeScope::Stream { overlap, .. } => CostNode::Parallel { overlap, children },
+                TreeScope::Stream { contention, .. } => CostNode::Parallel { contention: contention.cloned(), children },
                 TreeScope::Rank { .. } => CostNode::Max { overlap: 1.0, children },
             });
         }
@@ -668,7 +668,7 @@ fn layer_fold_key(recording: &Recording, op_fold_keys: &[String], tree_scopes: &
     call_indices.iter().map(|&call_index| {
         let call = &recording.calls[call_index];
         let mut scopes: Vec<String> = tree_scopes[call_index][depth..].iter().map(|scope| match scope {
-            TreeScope::Stream { region_id, overlap, branch_index } => format!("stream#{}({overlap}).{branch_index}", relative(*region_id)),
+            TreeScope::Stream { region_id, contention, branch_index } => format!("stream#{}({contention:?}).{branch_index}", relative(*region_id)),
             TreeScope::Rank { region_id, rank_index } => format!("rank#{}.{rank_index}", relative(*region_id)),
         }).collect();
         scopes.extend(async_scope_of(call).map(|(handle_id, stream)| format!("async#{}({stream})", relative(handle_id))));
@@ -681,6 +681,10 @@ fn layer_fold_key(recording: &Recording, op_fold_keys: &[String], tree_scopes: &
 /// the tests fill in each slot's time).
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
+    use cost_tree::StreamContention;
+
     use super::{CompiledProgram, LayerFolding, ScheduleResult};
     use crate::timing::bridge::DType;
     use crate::timing::kernels::{ElementwiseSpec, RmsNormSpec, SingleGemmSpec};
@@ -723,9 +727,13 @@ mod tests {
         }
     }
 
+    /// While both streams run, the default one takes twice as long and the async one four times.
+    static CONTENTION: StreamContention = StreamContention { main_slowdown: 2.0, async_slowdowns: Cow::Borrowed(&[(0.0, 4.0)]) };
+    const CONTENDED: AsyncStream = AsyncStream::contended("aux", &CONTENTION);
+
     /// first on the aux stream, second on the default stream, then wait.
-    fn overlapped(overlap: f32, input: Tensor, weight: Tensor) -> Vec<Tensor> {
-        let (handle, first) = dsl::start_async(AsyncStream { name: "aux", overlap }, || projection("first", input, weight));
+    fn overlapped(input: Tensor, weight: Tensor) -> Vec<Tensor> {
+        let (handle, first) = dsl::start_async(CONTENDED, || projection("first", input, weight));
         let second = projection("second", input, weight);
         dsl::wait(handle);
         vec![first, second]
@@ -817,7 +825,7 @@ mod tests {
             projection("before", input, weight);
             (0..5).map(|layer| dsl::in_layer(layer, || {
                 if layer % 2 == 1 {
-                    overlapped(0.9, input, weight);
+                    overlapped(input, weight);
                 }
                 let shared = dsl::per_rank(2, |_| projection("shared", input, weight));
                 dsl::include_cost_if(false, || projection("proxy", input, weight));
@@ -860,7 +868,7 @@ mod tests {
             ("rank", &|input, weight| { dsl::per_rank(2, |_| projection("work", input, weight)); }),
             ("batch", &|input, weight| { dsl::on_batch("other", || projection("work", input, weight)); }),
             ("stream", &|input, weight| {
-                let (handle, _) = dsl::start_async(AsyncStream { name: "aux", overlap: 0.9 }, || projection("work", input, weight));
+                let (handle, _) = dsl::start_async(CONTENDED, || projection("work", input, weight));
                 dsl::wait(handle);
             }),
         ];
@@ -887,15 +895,18 @@ mod tests {
 
     #[test]
     fn async_inside_each_layer_becomes_parallel() {
-        let recording = record(|input, weight| (0..2).flat_map(|layer| dsl::in_layer(layer, || overlapped(0.5, input, weight))).collect());
+        let recording = record(|input, weight| (0..2).flat_map(|layer| dsl::in_layer(layer, || overlapped(input, weight))).collect());
         let compiled = compile(&recording, &backend_defaults()).unwrap();
         // The two identical layers fold into one Scale{2}; the layer is a Parallel of two branches.
         assert_eq!(compiled.n_slots(), 2);
         let slots = slots_with(&[1.0, 3.0]);
-        assert_eq!(tree_time_ms(&compiled, &slots), 2.0 * 3.0 / 0.5);
-        let schedule = compiled.schedule_from_slots(&slots);
-        assert!(close(schedule.total_ms, 12.0) && close(schedule.exposed_wait_ms, 0.0), "{schedule:?}");
-        // No contention when one stream has no work: neither path divides by overlap.
+        // Async takes 4; the default stream does 2 of its 3 meanwhile and the last 1 at its original speed.
+        assert_eq!(tree_time_ms(&compiled, &slots), 2.0 * 5.0);
+        assert_eq!(call_times(&recording, &compiled, &slots)[..3], [("first", 0.0, 4.0), ("second", 0.0, 5.0), ("wait", 5.0, 5.0)]);
+        // The async stream ends last: the default one takes 2, async does 0.5 meanwhile and waits show the rest.
+        let schedule = compiled.schedule_from_slots(&slots_with(&[3.0, 1.0]));
+        assert!(close(schedule.total_ms, 2.0 * 4.5) && close(schedule.exposed_wait_ms, 2.0 * 2.5), "{schedule:?}");
+        // No contention when one stream has no work.
         for times_ms in [[0.0, 3.0], [3.0, 0.0]] {
             let slots = slots_with(&times_ms);
             assert_eq!(tree_time_ms(&compiled, &slots), 6.0);
@@ -908,8 +919,8 @@ mod tests {
         // An async window inside per_rank (TP shared expert), per_rank inside an async window (DP shared expert), serial calls around.
         let recording = record(|input, weight| {
             let mut outputs = vec![projection("before", input, weight)];
-            outputs.extend(dsl::per_rank(2, |_| overlapped(0.9, input, weight)).concat());
-            let (handle, shared) = dsl::start_async(AsyncStream { name: "aux", overlap: 0.8 }, || dsl::per_rank(2, |_| projection("shared", input, weight)));
+            outputs.extend(dsl::per_rank(2, |_| overlapped(input, weight)).concat());
+            let (handle, shared) = dsl::start_async(CONTENDED, || dsl::per_rank(2, |_| projection("shared", input, weight)));
             outputs.push(projection("dispatch", input, weight));
             outputs.extend(dsl::per_rank(2, |_| projection("routed", input, weight)));
             dsl::wait(handle);
@@ -920,7 +931,9 @@ mod tests {
         let compiled = compile(&recording, &backend_defaults()).unwrap();
         // Slots: before; rank0 first, second; rank1 first, second; shared ×2; dispatch; routed ×2; after.
         let slots = slots_with(&[1.0, 2.0, 5.0, 7.0, 3.0, 4.0, 6.0, 2.0, 1.0, 3.0, 1.5]);
-        let expected = 1.0 + 7.0 / 0.9 + 6.0 / 0.8 + 1.5;
+        // rank0: async 2 takes 8, main 5 = 4 in 8 + 1 → 9; rank1: main 3 takes 6, async 7 = 1.5 in 6 + 5.5 → 11.5.
+        // Shared 6 against dispatch 2 + routed 3: main takes 10, async does 2.5 meanwhile + 3.5 → 13.5.
+        let expected = 1.0 + 11.5 + 13.5 + 1.5;
         assert!((tree_time_ms(&compiled, &slots) - expected).abs() < 1e-5);
         assert!((compiled.schedule_from_slots(&slots).total_ms - expected).abs() < 1e-6);
     }
@@ -1276,7 +1289,6 @@ mod tests {
     }
 
     const BACKLOGGED: AsyncStream = AsyncStream::new("aux");
-    const CONTENDED: AsyncStream = AsyncStream { name: "aux", overlap: 0.5 };
 
     #[test]
     fn empty_window_behind_a_backlog_has_no_contention() {
@@ -1289,12 +1301,12 @@ mod tests {
             vec![backlog, shared, routed]
         });
         let compiled = compile(&recording, &backend_defaults()).unwrap();
-        // Empty window (`dsl::when` fails): compute 2, then the backlog until 5, no contention. Length / overlap would give 10.
+        // Empty window (`dsl::when` fails): compute 2, then the backlog until 5, no contention. Slowing it would give more.
         let empty = slots_with(&[5.0, 0.0, 2.0]);
         assert_eq!(call_times(&recording, &compiled, &empty), vec![("backlog", 0.0, 5.0), ("shared", 5.0, 5.0), ("routed", 0.0, 2.0), ("wait", 2.0, 5.0)]);
         assert!(close(compiled.schedule_from_slots(&empty).exposed_wait_ms, 3.0));
         assert_eq!(tree_time_ms(&compiled, &empty), 5.0);
-        // Window with work: max(1, 2) / 0.5 = 4 on the compute side, 5 + 1 = 6 on the stream.
+        // Window with work: async 1 takes 4, so does compute 2; 5 + 1 = 6 on the stream.
         assert_eq!(tree_time_ms(&compiled, &slots_with(&[5.0, 1.0, 2.0])), 6.0);
         // Short backlog: the compute side decides.
         assert_eq!(tree_time_ms(&compiled, &slots_with(&[1.0, 1.0, 2.0])), 4.0);
@@ -1347,8 +1359,8 @@ mod tests {
     fn async_streams_issued_together_become_one_parallel() {
         // Stage A of V4.1 attention: main on the default stream, compressor and weights_proj each on an async one.
         let recording = record(|input, weight| {
-            let (compressor, compressed) = dsl::start_async(AsyncStream { name: "compressor", overlap: 0.8 }, || projection("compressor", input, weight));
-            let (weights, projected) = dsl::start_async(AsyncStream { name: "weights", overlap: 0.8 }, || projection("weights_proj", input, weight));
+            let (compressor, compressed) = dsl::start_async(AsyncStream::contended("compressor", &CONTENTION), || projection("compressor", input, weight));
+            let (weights, projected) = dsl::start_async(AsyncStream::contended("weights", &CONTENTION), || projection("weights_proj", input, weight));
             let main = projection("main", input, weight);
             dsl::wait(compressor);
             dsl::wait(weights);
@@ -1358,11 +1370,12 @@ mod tests {
         let CostNode::Labeled { child, .. } = &compiled.tree().root else { panic!("{:?}", compiled.tree().root) };
         let CostNode::Sum(nodes) = child.as_ref() else { panic!("{child:?}") };
         assert!(matches!(nodes.as_slice(), [CostNode::Parallel { children, .. }] if children.len() == 3), "{nodes:?}");
-        // All three branches have work, and overlap divides once: max(2, 6, 4) / 0.8.
+        // All three branches have work; the longest async one, 6, decides: main 4 takes 8, async does 2 meanwhile + 4.
+        // The compressor's 2 end at 8.
         let slots = slots_with(&[2.0, 6.0, 4.0]);
-        assert!((tree_time_ms(&compiled, &slots) - 7.5).abs() < 1e-5);
-        assert!(close(compiled.schedule_from_slots(&slots).exposed_wait_ms, 2.0));
-        assert!((compiled.schedule_from_slots(&slots).total_ms - 7.5).abs() < 1e-6);
+        assert!((tree_time_ms(&compiled, &slots) - 12.0).abs() < 1e-5);
+        assert!(close(compiled.schedule_from_slots(&slots).exposed_wait_ms, 4.0));
+        assert!((compiled.schedule_from_slots(&slots).total_ms - 12.0).abs() < 1e-6);
         assert_eq!(tree_time_ms(&compiled, &slots_with(&[0.0, 0.0, 4.0])), 4.0, "only one branch has work");
     }
 
@@ -1370,9 +1383,9 @@ mod tests {
     fn contained_windows_nest() {
         // V4.1's mHC coefficient branch runs beside the whole attention, which has its own window; both end in the same run of waits.
         let recording = record(|input, weight| {
-            let (coefficients, coefficient) = dsl::start_async(AsyncStream { name: "mhc", overlap: 0.5 }, || projection("coefficients", input, weight));
+            let (coefficients, coefficient) = dsl::start_async(AsyncStream::contended("mhc", &CONTENTION), || projection("coefficients", input, weight));
             let before = projection("before", input, weight);
-            let (side, compressed) = dsl::start_async(AsyncStream { name: "compressor", overlap: 0.8 }, || projection("compressor", input, weight));
+            let (side, compressed) = dsl::start_async(AsyncStream::contended("compressor", &CONTENTION), || projection("compressor", input, weight));
             let main = projection("main", input, weight);
             dsl::wait(side);
             dsl::wait(coefficients);
@@ -1385,16 +1398,16 @@ mod tests {
             assert!((tree_time_ms(&compiled, &slots) - total_ms).abs() < 1e-5);
             total_ms
         };
-        // Inner max(2, 4) / 0.8 = 5, plus before 1; outer max(3, 6) / 0.5.
-        assert!((time_ms(&[3.0, 1.0, 2.0, 4.0]) - 12.0).abs() < 1e-6);
+        // Inner: async 2 takes 8, main 4 too; plus before 1 = 9. Outer: async 3 takes 12, main does 6 meanwhile + 3.
+        assert!((time_ms(&[3.0, 1.0, 2.0, 4.0]) - 15.0).abs() < 1e-6);
         // No work in the coefficient branch: only the inner contention is left.
-        assert!((time_ms(&[0.0, 1.0, 2.0, 4.0]) - 6.0).abs() < 1e-6);
+        assert!((time_ms(&[0.0, 1.0, 2.0, 4.0]) - 9.0).abs() < 1e-6);
     }
 
     /// The second window starts before the first is waited for, and the first ends first: they cross.
-    fn crossing_windows(overlap: f32) -> Recording {
+    fn crossing_windows(left: AsyncStream) -> Recording {
         record(|input, weight| {
-            let (first, a) = dsl::start_async(AsyncStream { name: "left", overlap }, || projection("first", input, weight));
+            let (first, a) = dsl::start_async(left, || projection("first", input, weight));
             let b = projection("compute", input, weight);
             let (second, c) = dsl::start_async(AsyncStream::new("right"), || projection("second", input, weight));
             let d = projection("compute", input, weight);
@@ -1407,9 +1420,9 @@ mod tests {
 
     #[test]
     fn crossing_windows_are_rejected_only_when_contended() {
-        let message = invalid_program_error(&crossing_windows(0.9), &backend_defaults());
+        let message = invalid_program_error(&crossing_windows(AsyncStream::contended("left", &CONTENTION)), &backend_defaults());
         assert!(message.contains("stream left") && message.contains("first") && message.contains("crosses"), "{message}");
-        let recording = crossing_windows(1.0);
+        let recording = crossing_windows(AsyncStream::new("left"));
         let compiled = compile(&recording, &backend_defaults()).unwrap();
         // first 4; compute 1; second from 1 to 7; compute 1 to 2; wait for first until 4; compute 1 to 5; wait for second until 7.
         let slots = slots_with(&[4.0, 1.0, 6.0, 1.0, 1.0]);

@@ -31,8 +31,8 @@ Under them:
 - **Pricing fixes that reach other models.** A one-token append after a cached
   prefix runs the decode kernels (8a9f0bb5); a short eager DSA step prices a
   causal fill instead of the decode logits and top-k (131e1572).
-- **Data.** The shared-expert overlap fit
-  (`model/fit_glm53_flash_moe_shared_overlap.py`), the DFlash2
+- **Data.** The shared-expert contention fit
+  (`model/stream_contention/fit.py`), the DFlash2
   draft config, catalog entries, and the four public preset files.
 
 [`README.md`](README.md) has the modeling notes, the evidence and the open

@@ -349,9 +349,14 @@ fn base_label(m: &Manifest, idx: usize) -> String {
         FlatCostNode::Max { overlap, .. } => lbl
             .map(str::to_string)
             .unwrap_or_else(|| format!("Max{{overlap={}}}", fmt_overlap(*overlap))),
-        FlatCostNode::Parallel { overlap, .. } => lbl
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("Parallel{{overlap={}}}", fmt_overlap(*overlap))),
+        FlatCostNode::Parallel {
+            overlap,
+            contention,
+            ..
+        } => lbl.map(str::to_string).unwrap_or_else(|| match contention {
+            Some(contention) => format!("Parallel{{{contention}}}"),
+            None => format!("Parallel{{overlap={}}}", fmt_overlap(*overlap)),
+        }),
         FlatCostNode::Scale { n, .. } => format!("{} ×{}", lbl.unwrap_or("scale"), n),
     }
 }
@@ -382,9 +387,13 @@ fn signature(m: &Manifest, idx: usize) -> String {
                 sig_children(m, children)
             )
         }
-        FlatCostNode::Parallel { overlap, children } => {
+        FlatCostNode::Parallel {
+            overlap,
+            contention,
+            children,
+        } => {
             format!(
-                "P[{lbl}|{}]({})",
+                "P[{lbl}|{}|{contention:?}]({})",
                 fmt_overlap(*overlap),
                 sig_children(m, children)
             )
@@ -546,16 +555,18 @@ impl<'a> Renderer<'a> {
                     FlatCostNode::Max { .. } | FlatCostNode::Parallel { .. }
                 );
                 let groups = collapse(self.m, children.clone());
-                // Critical child = the group whose representative has the max
-                // node_time (siblings share scale, so node_time orders them).
-                let crit = groups
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(_, g)| {
-                        self.m
-                            .node_time_ns(rep_of(self.m, g, is_max, self.slot_ns), self.slot_ns)
-                    })
-                    .map(|(gi, _)| gi);
+                // The group on the critical path: a `Max` / `Parallel` ends with its critical
+                // child; in a `Sum`, the longest (siblings share scale).
+                let crit = if is_max && !children.is_empty() {
+                    let critical = self.m.critical_child(idx, self.slot_ns);
+                    groups.iter().position(|g| g.members.contains(&critical))
+                } else {
+                    groups
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, g)| self.m.node_time_ns(g.members[0], self.slot_ns))
+                        .map(|(gi, _)| gi)
+                };
                 let n_groups = groups.len();
                 for (gi, g) in groups.iter().enumerate() {
                     let last = gi + 1 == n_groups;

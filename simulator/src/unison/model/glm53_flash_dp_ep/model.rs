@@ -553,7 +553,7 @@ pub(super) fn check_deployment(model_name: &str, model: &Glm53FlashModelCfg, par
     let layout = Glm53FlashDpAttnEpParallel::new(parallel.dp_size, parallel.max_model_len, String::new(), Vec::new(), Default::default());
     let chosen = |parallel: &Glm53FlashDpAttnEpParallel| (parallel.expert_exchange, parallel.kda_tp_gpus, parallel.rank_token_budget, parallel.kda_gate_b_merged,
         parallel.router_gate_once, parallel.moe_input_copy, parallel.moe_combine_add_in_mhc_post, (parallel.dsa_context_parallel, parallel.layer_context_parallel),
-        parallel.moe_shared_overlap);
+        parallel.shared_experts_contention);
     if chosen(parallel) != chosen(&layout) {
         return Err(BuildError::InvalidProgram { program: model_name.to_string(), reason: format!("kernel and layout choices are set on the serving path, not on the parallel layout: {parallel:?}") });
     }

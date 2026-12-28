@@ -7,11 +7,13 @@
 //! each DP rank   shared + routed add
 //! ```
 //!
-//! In an iteration where no rank uses the aux stream, that stream takes 0 time and `Parallel` does not divide by the overlap
+//! In an iteration where no rank uses the aux stream, that stream takes 0 time and `Parallel` has no contention
 //! (`timing/cost_tree.rs`), so the main stream is recorded only once.
 //!
 //! Unlike `MoeBlock` of the TP version (`glm53_flash_tp/ffn.rs`), the dispatch separates quantization (each rank's local rows) from the
 //! fused MoE (the gathered rows), and the shared expert's two positions are in the rank section before the dispatch and in the aux window.
+
+use cost_tree::StreamContention;
 
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
@@ -20,6 +22,7 @@ use crate::timing::Dim;
 use crate::unison::batch::{BatchPredicate, RowCountSource};
 use crate::unison::dsl::{self, Stash, Tensor};
 use crate::unison::op::{self, ExpertGroup, ExpertParallelGroup, ExpertRouting, ExpertWeights, FusedSharedExperts, MegaMoeRankInputs};
+use crate::unison::model::glm53_flash_config::SHARED_EXPERTS_CONTENTION_DP_EP8;
 use crate::unison::model::glm53_flash_tp::ffn::{declare_score_bias, expert_weight, MlpBlock, WeightPrecision, SCALE_TRANSPOSE_CALL, SHARED_EXPERTS_STREAM, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD};
 
 /// Rows each rank schedules, without CUDA graph padding or an empty rank's dummy row.
@@ -41,8 +44,8 @@ pub struct MoeKernelPath {
     pub router_gate_once: bool,
     /// Transpose the gathered scales once before the FP8 fused MoE (`moe.routed_scale_transpose`); NVFP4 has no such step.
     pub input_copy: bool,
-    /// Overlap of the shared expert on the aux stream with the routed chain, fitted once per kernel set.
-    pub shared_experts_overlap: f32,
+    /// Contention of the shared expert on the aux stream with the routed chain, measured per kernel set.
+    pub shared_experts_contention: &'static StreamContention,
     /// One rank's scheduling budget (vLLM's `max_num_batched_tokens`); it sets the top of the exchange profiles' token grid.
     pub rank_token_budget: u32,
     pub exchange: MoeExchange,
@@ -55,7 +58,7 @@ impl Default for MoeKernelPath {
         MoeKernelPath {
             router_gate_once: false,
             input_copy: true,
-            shared_experts_overlap: SHARED_EXPERTS_STREAM.overlap,
+            shared_experts_contention: &SHARED_EXPERTS_CONTENTION_DP_EP8,
             rank_token_budget: 8192,
             exchange: MoeExchange::GatherScatter,
             sum_in_next_post: false,
@@ -188,7 +191,7 @@ impl ExpertParallelMoeBlock {
     fn gather_scatter(&self, rank_inputs: &[MoeRankInputs]) -> Vec<FeedForwardOutput> {
         // The fused MoE's input_dtype is the activations' dtype before quantization.
         let activation_dtype = rank_inputs[0].hidden.dtype();
-        let (shared_done, concurrent_shared) = dsl::start_async(dsl::AsyncStream { overlap: self.path.shared_experts_overlap, ..SHARED_EXPERTS_STREAM }, || {
+        let (shared_done, concurrent_shared) = dsl::start_async(dsl::AsyncStream::contended(SHARED_EXPERTS_STREAM.name, self.path.shared_experts_contention), || {
             dsl::per_rank_with_local_batch(self.group.rank_count, |rank| {
                 dsl::when(&Self::overlapped(), || self.shared_expert.forward(rank_inputs[rank as usize].hidden))
             })

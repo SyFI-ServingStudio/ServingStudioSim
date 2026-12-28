@@ -7,9 +7,10 @@
 //! - a wait is for the handle's last call, not for the whole stream. Exposed wait = max(0, done − arrival). A handle without calls is not
 //!   waited for;
 //! - the ranks of `dsl::per_rank` start together; afterwards every stream takes the slowest rank;
-//! - contention: while both sides of an async window (start → wait) have work, that stretch is divided by the stream's overlap, as
-//!   `Parallel` in the cost tree does. A stream with overlap 1 (training communication) has no modeled contention (SMs, memory bandwidth,
-//!   shared NVLink and PCIe), so the more it overlaps the more optimistic the time.
+//! - contention ([`cost_tree::StreamContention`]): while both sides of an async window (start → wait) run, each is slowed by its own
+//!   factor; the one left runs at its original speed. Async streams started and awaited together do not slow each other and count as the
+//!   longest one. A stream without contention (training communication) shares SMs, memory bandwidth, NVLink and PCIe for free, so the
+//!   more it overlaps the more optimistic the time.
 //!
 //! A self-contained window compiles to a `Parallel` inside a block. That means: its start and wait are at the same per_rank level; it is
 //! disjoint from, nested with or simultaneous to every other window (started and awaited together: one `Parallel` with several branches);
@@ -18,14 +19,14 @@
 //! last block. A per_rank region with a cut copies each stream's frontier per rank and takes the union over the ranks on exit. An
 //! inference program has no cuts: one block.
 //!
-//! Blocks have no contention between them, so a window with overlap below 1 must be self-contained, and the build fails if it crosses.
+//! Blocks have no contention between them, so a window with contention must be self-contained, and the build fails if it crosses.
 //! The one exception is a window that fails only for its backlog: the compute side is priced as a window without backlog (`Parallel`),
 //! the async work also queues as a block, and the wait is for both. An empty window (its `dsl::when` fails) then has no contention and
 //! only waits for the backlog.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use cost_tree::{BlockDag, BlockTimes, CostNode};
+use cost_tree::{BlockDag, BlockTimes, CostNode, StreamContention};
 
 use crate::timing::LeafMetrics;
 use crate::unison::dsl::{async_scope_of, AsyncStream, CallKind, Recording, Scope, DEFAULT_STREAM};
@@ -44,7 +45,7 @@ pub struct ScheduledCall {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamSummary {
     pub name: String,
-    /// Summed duration of the stream's calls (the largest rank of a per_rank region).
+    /// Summed duration of the stream's calls, slowed by contention (the largest rank of a per_rank region).
     pub busy_ms: f64,
     /// When its last call ends.
     pub end_ms: f64,
@@ -59,8 +60,7 @@ pub struct ScheduleResult {
     pub streams: Vec<StreamSummary>,
     /// Idle time of the default stream in waits (exposed communication; the largest rank of a per_rank region).
     pub exposed_wait_ms: f64,
-    /// Every call in recording order, identities and waits included. A wait lasts its idle time plus what contention adds to the window
-    /// it closes.
+    /// Every call in recording order, identities and waits included. A wait lasts its idle time.
     pub calls: Vec<ScheduledCall>,
 }
 
@@ -75,7 +75,7 @@ pub struct ProgramBlocks {
 enum Step {
     /// A call that launches kernels (or an identity call) is node `node` of block `block`.
     Call { call_index: usize, stream_index: usize, block: usize, node: usize },
-    Wait { call_index: usize, arrival: Arrival, handle_done: Option<Moment>, closes: Option<Moment> },
+    Wait { call_index: usize, arrival: Arrival, handle_done: Option<Moment> },
     Ranks(Vec<Vec<Step>>),
 }
 
@@ -231,7 +231,7 @@ struct Classifier<'a> {
     pending: &'a Pending,
     /// Windows that become a `Parallel`.
     tree_windows: HashMap<usize, Window>,
-    /// Windows with overlap below 1 that fail only for their backlog (the exception in the module comment).
+    /// Windows with contention that fail only for their backlog (the exception in the module comment).
     backlogged_windows: HashMap<usize, Window>,
     /// per_rank regions that contain a cut.
     split_regions: BTreeSet<usize>,
@@ -271,7 +271,7 @@ impl Classifier<'_> {
                 Ok(()) => {
                     self.tree_windows.insert(window.handle_id, window.clone());
                 }
-                Err(_) if window.stream.overlap == 1.0 => {}
+                Err(_) if window.stream.contention.is_none() => {}
                 Err(_) if self.conflict(items, &windows, &in_tree, index).is_none() => {
                     self.backlogged_windows.insert(window.handle_id, window.clone());
                 }
@@ -280,13 +280,13 @@ impl Classifier<'_> {
         }
         for item in items {
             let Item::Async { handle_id, stream, .. } = item else { continue };
-            if stream.overlap != 1.0 && !windows.iter().any(|window| window.handle_id == *handle_id) {
+            if stream.contention.is_some() && !windows.iter().any(|window| window.handle_id == *handle_id) {
                 contended_and_cut = Some((*handle_id, *stream, "is not waited for at the same per_rank level".to_string()));
             }
         }
         if let Some((handle_id, stream, reason)) = contended_and_cut {
-            return Err(format!("the async window on stream {} that starts with {} has contention (overlap = {}) and must be self-contained, but it {reason}. \
-                Blocks have no contention between them: move the start and the wait so that the windows nest, or use a stream with overlap 1", stream.name, self.first_call_name(handle_id), stream.overlap));
+            return Err(format!("the async window on stream {} that starts with {} has contention and must be self-contained, but it {reason}. \
+                Blocks have no contention between them: move the start and the wait so that the windows nest, or use a stream without contention", stream.name, self.first_call_name(handle_id)));
         }
         Ok(items.iter().any(|item| self.is_cut(item)))
     }
@@ -369,13 +369,13 @@ impl Classifier<'_> {
             .filter(|(position, other)| *position != index && in_tree[*position].is_ok() && window.overlaps_in_order(other))
             .find_map(|(_, other)| {
                 let name = self.first_call_name(other.handle_id);
-                let (contended, other_contended) = (window.stream.overlap != 1.0, other.stream.overlap != 1.0);
+                let (contention, other_contention) = (window.stream.contention, other.stream.contention);
                 if !window.contains(other) && !other.contains(window) {
                     Some(format!("crosses the async window that starts with {name} (overlaps without nesting)"))
-                } else if window.stream.name == other.stream.name && !(window.same_beats(other) && window.stream.overlap == other.stream.overlap) {
+                } else if window.stream.name == other.stream.name && !(window.same_beats(other) && contention == other_contention) {
                     Some(format!("overlaps the async window that starts with {name} on the same stream"))
-                } else if window.same_beats(other) && contended && other_contended && window.stream.overlap != other.stream.overlap {
-                    Some(format!("starts and ends together with the async window that starts with {name}, but with another overlap"))
+                } else if window.same_beats(other) && contention.is_some() && other_contention.is_some() && contention != other_contention {
+                    Some(format!("starts and ends together with the async window that starts with {name}, but with another contention"))
                 } else {
                     None
                 }
@@ -413,7 +413,7 @@ enum TreePlan {
 }
 
 struct WindowPlan {
-    overlap: f32,
+    contention: Option<&'static StreamContention>,
     /// One branch per async stream, with the calls of each handle in the order they start.
     branches: Vec<(&'static str, Vec<(usize, Vec<TreePlan>)>)>,
     /// Work on the default stream inside the window.
@@ -472,7 +472,7 @@ impl Classifier<'_> {
     }
 
     /// The windows started in one beat, outermost first: later ends go outside. Those that end together become one window with several
-    /// branches, except that the ones without contention (overlap 1) form their own, further out.
+    /// branches, except that the ones without contention form their own, further out.
     fn windows_issued_at(&self, items: &[Item], beat: usize) -> Vec<OpenWindow> {
         let mut issued: Vec<(&Window, &[Item])> = items.iter()
             .filter_map(|item| match item {
@@ -481,8 +481,8 @@ impl Classifier<'_> {
             })
             .filter(|(window, _)| window.issue_beat == beat)
             .collect();
-        issued.sort_by_key(|(window, _)| (std::cmp::Reverse(window.wait_beat), window.stream.overlap != 1.0));
-        issued.chunk_by(|(left, _), (right, _)| (left.wait_beat, left.stream.overlap) == (right.wait_beat, right.stream.overlap))
+        issued.sort_by_key(|(window, _)| (std::cmp::Reverse(window.wait_beat), window.stream.contention.is_some()));
+        issued.chunk_by(|(left, _), (right, _)| (left.wait_beat, left.stream.contention) == (right.wait_beat, right.stream.contention))
             .map(|together| {
                 let mut branches: Vec<(&'static str, Vec<(usize, Vec<TreePlan>)>)> = Vec::new();
                 for (window, body) in together {
@@ -493,7 +493,7 @@ impl Classifier<'_> {
                     }
                 }
                 let (first, _) = together[0];
-                OpenWindow { wait_beat: first.wait_beat, plan: WindowPlan { overlap: first.stream.overlap, branches, main: Vec::new(), waits: Vec::new() } }
+                OpenWindow { wait_beat: first.wait_beat, plan: WindowPlan { contention: first.stream.contention, branches, main: Vec::new(), waits: Vec::new() } }
             })
             .collect()
     }
@@ -516,7 +516,7 @@ impl Classifier<'_> {
 pub enum TreeScope {
     /// An async window (or simultaneous ones): the first branches are calls on async streams, the last is the default stream's in the
     /// window.
-    Stream { region_id: usize, overlap: f32, branch_index: u32 },
+    Stream { region_id: usize, contention: Option<&'static StreamContention>, branch_index: u32 },
     Rank { region_id: usize, rank_index: u32 },
 }
 
@@ -627,7 +627,7 @@ fn collect_scopes(recording: &Recording, tree: &[TreePlan], path: &mut Vec<TreeS
                         recording.calls[elsewhere].name));
                 }
                 let region_id = window.branches[0].1[0].0;
-                let in_branch = |branch_index: usize| TreeScope::Stream { region_id, overlap: window.overlap, branch_index: branch_index as u32 };
+                let in_branch = |branch_index: usize| TreeScope::Stream { region_id, contention: window.contention, branch_index: branch_index as u32 };
                 for (branch_index, (_, handles)) in window.branches.iter().enumerate() {
                     path.push(in_branch(branch_index));
                     for (_, body) in handles {
@@ -665,7 +665,7 @@ impl Classifier<'_> {
                         position = window.wait_position + 1;
                         let branches = vec![(stream.name, vec![(*handle_id, self.plan_tree(body))])];
                         PlannedStep::BackloggedWindow { stream: stream.name,
-                            window: WindowPlan { overlap: stream.overlap, branches, main, waits: vec![(*call_index, Some(*handle_id))] } }
+                            window: WindowPlan { contention: stream.contention, branches, main, waits: vec![(*call_index, Some(*handle_id))] } }
                     }
                 },
                 Item::Wait { call_index, handle_id } => PlannedStep::Wait { call_index: *call_index, handle_id: *handle_id },
@@ -715,7 +715,7 @@ impl Lowering<'_> {
                 PlannedStep::Wait { call_index, handle_id } => {
                     let handle_blocks = &frontier.handles[handle_id];
                     let arrival = Arrival::At(Moment::BlocksEnd(frontier.default_stream.clone()));
-                    steps.push(Step::Wait { call_index: *call_index, arrival, handle_done: Some(Moment::BlocksEnd(handle_blocks.clone())), closes: None });
+                    steps.push(Step::Wait { call_index: *call_index, arrival, handle_done: Some(Moment::BlocksEnd(handle_blocks.clone())) });
                     union(&mut frontier.default_stream, handle_blocks);
                 }
                 PlannedStep::BackloggedWindow { stream, window } => {
@@ -728,8 +728,7 @@ impl Lowering<'_> {
                     steps.push(Step::Wait {
                         call_index: window.waits[0].0,
                         arrival: Arrival::At(Moment::NodeEnd { block: computing, node: main_node }),
-                        handle_done: Some(Moment::BlocksEnd(vec![queued])),
-                        closes: Some(Moment::BlocksEnd(both.clone())),
+                        handle_done: Some(Moment::BlocksEnd(both.clone())),
                     });
                     frontier.default_stream = both;
                 }
@@ -786,7 +785,7 @@ impl Lowering<'_> {
             .map(|(_, handles)| CostNode::Sum(handles.iter().map(|(_, body)| CostNode::Sum(self.tree_nodes(body))).collect()))
             .collect();
         children.push(CostNode::Sum(self.tree_nodes(&window.main)));
-        CostNode::Parallel { overlap: window.overlap, children }
+        CostNode::Parallel { contention: window.contention.cloned(), children }
     }
 
     /// Records which node each call of tree is. sum_node is the DAG index of the `Sum` around [`Self::tree_nodes`]; stream_index is the
@@ -808,7 +807,7 @@ impl Lowering<'_> {
                 TreePlan::Window(window) => {
                     let mut handle_nodes = HashMap::new();
                     let arrival_node = self.locate_window(window, block, node, &mut handle_nodes, steps);
-                    self.locate_waits(window, block, node, arrival_node, &handle_nodes, steps);
+                    self.locate_waits(window, block, arrival_node, &handle_nodes, steps);
                 }
             }
         }
@@ -838,15 +837,12 @@ impl Lowering<'_> {
         }
     }
 
-    fn locate_waits(&self, window: &WindowPlan, block: usize, node: usize, arrival_node: usize, handle_nodes: &HashMap<usize, usize>, steps: &mut Vec<Step>) {
-        // The time contention adds counts toward the last wait.
-        let last_wait = window.waits.iter().rposition(|(_, handle_id)| handle_id.is_some());
+    fn locate_waits(&self, window: &WindowPlan, block: usize, arrival_node: usize, handle_nodes: &HashMap<usize, usize>, steps: &mut Vec<Step>) {
         for (position, (call_index, handle_id)) in window.waits.iter().enumerate() {
             steps.push(Step::Wait {
                 call_index: *call_index,
                 arrival: if position == 0 { Arrival::At(Moment::NodeEnd { block, node: arrival_node }) } else { Arrival::AfterPreviousWait },
                 handle_done: handle_id.map(|handle_id| Moment::NodeEnd { block, node: handle_nodes[&handle_id] }),
-                closes: (Some(position) == last_wait).then_some(Moment::NodeEnd { block, node }),
             });
         }
     }
@@ -872,7 +868,7 @@ impl ProgramBlocks {
     /// Each call's start and end, and the summary of each stream.
     pub fn schedule(&self, slots: &[LeafMetrics]) -> ScheduleResult {
         let times = self.evaluate(slots);
-        let placement = Placement { offsets_ms: self.dag.node_offsets_ms(&times), times };
+        let placement = Placement { spans_ms: self.dag.node_spans_ms(&times), times };
         let mut calls = Vec::new();
         let summary = placement.place(&self.steps, self.stream_names.len(), &mut calls);
         calls.sort_by_key(|call: &ScheduledCall| call.call_index);
@@ -918,7 +914,8 @@ impl ProgramBlocks {
 
 struct Placement {
     times: BlockTimes,
-    offsets_ms: Vec<f64>,
+    /// Each node's (start, end) within its block.
+    spans_ms: Vec<(f64, f64)>,
 }
 
 struct Summary {
@@ -929,7 +926,7 @@ struct Summary {
 impl Placement {
     fn moment_ms(&self, moment: &Moment) -> f64 {
         match moment {
-            Moment::NodeEnd { block, node } => self.times.start_ms[*block] + self.offsets_ms[*node] + self.times.node_ms[*node],
+            Moment::NodeEnd { block, node } => self.times.start_ms[*block] + self.spans_ms[*node].1,
             Moment::BlocksEnd(blocks) => self.times.finish_ms(blocks),
         }
     }
@@ -940,19 +937,17 @@ impl Placement {
         for step in steps {
             match step {
                 Step::Call { call_index, stream_index, block, node } => {
-                    let start_ms = self.times.start_ms[*block] + self.offsets_ms[*node];
-                    let duration_ms = self.times.node_ms[*node];
-                    summary.busy_ms[*stream_index] += duration_ms;
-                    calls.push(ScheduledCall { call_index: *call_index, stream_index: *stream_index, start_ms, end_ms: start_ms + duration_ms });
+                    let (block_start_ms, (start_ms, end_ms)) = (self.times.start_ms[*block], self.spans_ms[*node]);
+                    summary.busy_ms[*stream_index] += end_ms - start_ms;
+                    calls.push(ScheduledCall { call_index: *call_index, stream_index: *stream_index, start_ms: block_start_ms + start_ms, end_ms: block_start_ms + end_ms });
                 }
-                Step::Wait { call_index, arrival, handle_done, closes } => {
+                Step::Wait { call_index, arrival, handle_done } => {
                     let start_ms = match arrival {
                         Arrival::At(moment) => self.moment_ms(moment),
                         Arrival::AfterPreviousWait => previous_wait_end_ms,
                     };
-                    let done_ms = handle_done.as_ref().map_or(start_ms, |done| self.moment_ms(done).max(start_ms));
-                    summary.exposed_wait_ms += done_ms - start_ms;
-                    let end_ms = closes.as_ref().map_or(done_ms, |closes| self.moment_ms(closes).max(done_ms));
+                    let end_ms = handle_done.as_ref().map_or(start_ms, |done| self.moment_ms(done).max(start_ms));
+                    summary.exposed_wait_ms += end_ms - start_ms;
                     previous_wait_end_ms = end_ms;
                     calls.push(ScheduledCall { call_index: *call_index, stream_index: 0, start_ms, end_ms });
                 }

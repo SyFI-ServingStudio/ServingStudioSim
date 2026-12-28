@@ -3,7 +3,7 @@
 //! own copy.
 //!
 //! - [`node`]: node types and flattening;
-//! - [`fold`]: bottom-up evaluation, and the only contention rule ([`fold::contention_divisor`]);
+//! - [`fold`]: bottom-up evaluation, and how contention applies ([`node::StreamContention`]);
 //! - [`attribution`]: top-down, gives the total time to the leaves on the critical path;
 //! - [`dag`]: the DAG of blocks. Each block is a cost tree and ends at max(end of the blocks it waits for) + its time;
 //!   inference is one block;
@@ -21,4 +21,4 @@ pub use attribution::{Attribution, TieBreak};
 pub use dag::{Block, BlockDag, BlockTimes};
 pub use fold::{aggregate, subtree_value, Duration, NodeValue, RankFold, Slowest};
 pub use manifest::{CostManifest, CostManifestDoc, CostManifestSection, LeafDesc, SlotOrigin};
-pub use node::{ContentionRule, CostNode, FlatCostNode};
+pub use node::{ContentionRule, CostNode, FlatCostNode, StreamClock, StreamContention};

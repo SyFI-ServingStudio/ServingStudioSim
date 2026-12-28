@@ -4,6 +4,10 @@
 
 pub mod config;
 
+use std::borrow::Cow;
+
+use cost_tree::StreamContention;
+
 use crate::unison::model::inkling::config::{InklingExpertPrecision, InklingModelCfg};
 use crate::unison::model::inkling::config::{InklingExpertDemand, InklingVllmParallel, kv_cache_layout};
 use crate::common::Fabric;
@@ -27,10 +31,13 @@ const NVFP4_GROUP: u32 = 16;
 const SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: u32 = 256;
 /// Small kernels launched per iteration for the global layers' log scaling factor (`compute_log_scaling_tau`).
 const LOG_SCALING_TAU_LAUNCHES: u32 = 7;
-/// The sink experts' aux stream. Measured overlap: over 3609 decode steps of the Inkling-Small-NVFP4 TP4 + EP4 diverse_100 capture,
-/// the union of quantize, routed experts and sinks is 1.124x the longest one alone (→ 1/1.124). TP8 measures 1.061x, so there this
-/// constant charges too much contention.
-const SINK_STREAM: AsyncStream = AsyncStream { name: "sink_experts", overlap: 0.89 };
+/// The sink experts' aux stream against quantization and the routed experts. Measured with Inkling-Small's TP4 + EP4 kernels
+/// on one B200 at 1-256 rows (Slurm 33540, 33541; `model/stream_contention/fit.py`). Other splits use it too, unmeasured.
+const SINK_STREAM: AsyncStream = AsyncStream::contended("sink_experts", &SINK_CONTENTION);
+static SINK_CONTENTION: StreamContention = StreamContention {
+    main_slowdown: 1.105,
+    async_slowdowns: Cow::Borrowed(&[(0.0226, 1.5), (0.0308, 1.9), (0.0538, 3.05), (0.0904, 4.0), (0.1429, 4.4)]),
+};
 /// Set by the deployment: in this iteration the sink experts and the routed experts overlap on two streams.
 const SINKS_ON_AUX_STREAM: &str = "sinks_on_aux_stream";
 

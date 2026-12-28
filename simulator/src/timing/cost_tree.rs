@@ -215,8 +215,8 @@ impl CostTree {
     ///   - `Scale{n}` — child subtree × `n` (the homogeneous-layer fold);
     ///   - `Max{overlap}` — `time = max(child.time)/overlap`, other fields summed
     ///     (flops/bytes/energy always add — work doesn't overlap away, INV-4);
-    ///   - `Parallel{overlap}` — as `Max`, but `overlap` divides only when at least
-    ///     two children take time.
+    ///   - `Parallel{contention}` — the last stream to end, each slowed while they
+    ///     overlap (`cost_tree::StreamContention`); other fields summed.
     ///
     /// Coverage flags always OR up the tree, so a warning anywhere surfaces at
     /// the root.
@@ -273,8 +273,14 @@ impl CostTree {
                     self.write_node(c, depth + 1, out);
                 }
             }
-            CostNode::Parallel { overlap, children } => {
-                writeln!(out, "{ind}Parallel{{overlap={overlap}}}").unwrap();
+            CostNode::Parallel {
+                contention,
+                children,
+            } => {
+                match contention {
+                    Some(contention) => writeln!(out, "{ind}Parallel{{{contention}}}").unwrap(),
+                    None => writeln!(out, "{ind}Parallel").unwrap(),
+                }
                 for c in children {
                     self.write_node(c, depth + 1, out);
                 }
@@ -293,6 +299,8 @@ impl CostTree {
 
 #[cfg(test)]
 mod tests {
+    use cost_tree::StreamContention;
+
     use super::*;
 
     /// Build `Sum( leaf a, Scale{3}( Sum(leaf b, leaf c) ), leaf d )` by hand —
@@ -551,12 +559,16 @@ w (PreAttnLocalWorklet) [local (1 GPU); qkv n=6144, k=4096]
 
     #[test]
     fn parallel_contends_only_when_two_streams_are_busy() {
-        // Parallel{overlap=0.9}( leaf x, leaf y ): same time/work as Max while both
-        // run, plain max when one is empty. The flat node and its JSON tag stay
+        // Parallel( async leaf x, main leaf y ): x takes 8, y does 4 of its 6 meanwhile;
+        // plain max when one is empty. The flat node and its JSON tag stay
         // `Parallel` so a consumer can tell streams from ranks.
+        let contention = StreamContention {
+            main_slowdown: 2.0,
+            async_slowdowns: vec![(0.0, 2.0)].into(),
+        };
         let mut b = CostTreeBuilder::new();
         let root = CostNode::Parallel {
-            overlap: 0.9,
+            contention: Some(contention.clone()),
             children: vec![
                 b.leaf("x", "kx", serde_json::json!({})),
                 b.leaf("y", "ky", serde_json::json!({})),
@@ -567,14 +579,15 @@ w (PreAttnLocalWorklet) [local (1 GPU); qkv n=6144, k=4096]
         assert_eq!(
             flat[0],
             FlatCostNode::Parallel {
-                overlap: 0.9,
+                overlap: 1.0,
+                contention: Some(contention),
                 children: 1..3
             }
         );
         let buf = [leaf(4.0, 10.0, 100.0), leaf(6.0, 20.0, 200.0)];
         let mut scratch = Vec::new();
         let total = CostTree::aggregate(&flat, &buf, &mut scratch).m;
-        assert_eq!(total.time_ms, 6.0 / 0.9);
+        assert_eq!(total.time_ms, 10.0);
         assert_eq!(total.flops, 30.0);
         assert_eq!(total.bytes, 300.0);
         let one_empty = [leaf(0.0, 0.0, 0.0), leaf(6.0, 20.0, 200.0)];
@@ -583,9 +596,13 @@ w (PreAttnLocalWorklet) [local (1 GPU); qkv n=6144, k=4096]
         let json = serde_json::to_value(&tree.manifest().nodes[0]).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"Parallel": {"overlap": 0.9f32, "children": {"start": 1, "end": 3}}})
+            serde_json::json!({"Parallel": {
+                "overlap": 1.0,
+                "contention": {"main_slowdown": 2.0, "async_slowdowns": [[0.0, 2.0]]},
+                "children": {"start": 1, "end": 3},
+            }})
         );
-        assert!(tree.describe().starts_with("Parallel{overlap=0.9}"));
+        assert!(tree.describe().starts_with("Parallel{main ×2, async ×2}"));
     }
 
     #[test]

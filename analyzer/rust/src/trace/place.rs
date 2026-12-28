@@ -8,7 +8,7 @@
 //! the accumulated end of its children).
 
 use crate::perfetto::{Annotation, TraceWriter};
-use crate::trace::manifest::{critical_child, FlatCostNode, Manifest};
+use crate::trace::manifest::{FlatCostNode, Manifest};
 
 /// Per-iteration placement context. `slot_ns[slot]` is this iter's leaf duration
 /// (pre-rounded to ns); `slot_input[slot]` is the captured kernel input JSON
@@ -71,9 +71,9 @@ impl<'a> Placer<'a> {
 
     /// Place node `idx` at `t0`, returning its **displayed** duration in ns. Every
     /// natural leaf duration is multiplied by `scale` before emission; `scale` is
-    /// `1.0` everywhere except inside a critical-path `Max` with `overlap != 1`,
-    /// which recurses its sole branch at `scale/overlap` to compress it into the
-    /// node's effective window (see the `Max` arm).
+    /// `1.0` everywhere except inside a critical-path `Max` or `Parallel` that lasts
+    /// longer than its critical child (overlap, contention), which stretches that
+    /// child to the node's window (see the `Max` arm).
     fn place(&self, w: &mut TraceWriter, track: u64, idx: usize, t0: i64, scale: f64) -> i64 {
         match &self.manifest.nodes[idx] {
             FlatCostNode::Leaf(slot) => {
@@ -168,14 +168,14 @@ impl<'a> Placer<'a> {
                     wallclock
                 } else {
                     // Critical-path collapse: place ONLY the bottleneck branch
-                    // (the longest child) inline on this same track — no lanes,
+                    // (the child that ends last) inline on this same track — no lanes,
                     // so compute stays one row. Under contention the branch's
                     // real length differs from the node's wallclock, so we recurse
                     // it at `scale × wallclock/branch` to fit its whole subtree
                     // into the node's window. The wrapper then ends at the child's
                     // own returned length, so wrapper == child exactly (no sub-ns
                     // overhang / mis-nesting).
-                    let crit = critical_child(self.manifest, children.clone(), self.slot_ns);
+                    let crit = self.manifest.critical_child(idx, self.slot_ns);
                     let branch = self.manifest.node_time_ns(crit, self.slot_ns).max(1);
                     let child_scale = scale * (wallclock as f64) / (branch as f64);
                     self.place(w, track, crit, t0, child_scale)
@@ -220,7 +220,7 @@ pub fn slice_pairs_per_iter(manifest: &Manifest) -> usize {
 /// Critical-path (default mode) counterpart of [`slice_pairs_per_iter`]: a `Max`
 /// contributes `1 (wrapper) + count(bottleneck child)` instead of summing all
 /// branches, matching the collapsed placement. Which child is the bottleneck is
-/// data-dependent (largest `node_time_ns`), so this needs `slot_ns`. Used as the
+/// data-dependent (the one that ends last), so this needs `slot_ns`. Used as the
 /// `max_slices` cap unit when `--expanded` is off.
 pub fn critical_pairs_per_iter(manifest: &Manifest, slot_ns: &[i64]) -> usize {
     fn count(manifest: &Manifest, idx: usize, slot_ns: &[i64]) -> usize {
@@ -232,8 +232,8 @@ pub fn critical_pairs_per_iter(manifest: &Manifest, slot_ns: &[i64]) -> usize {
                     .map(|c| count(manifest, c, slot_ns))
                     .sum::<usize>()
             }
-            FlatCostNode::Max { children, .. } | FlatCostNode::Parallel { children, .. } => {
-                let crit = critical_child(manifest, children.clone(), slot_ns);
+            FlatCostNode::Max { .. } | FlatCostNode::Parallel { .. } => {
+                let crit = manifest.critical_child(idx, slot_ns);
                 1 + count(manifest, crit, slot_ns)
             }
             FlatCostNode::Scale { n, children } => {

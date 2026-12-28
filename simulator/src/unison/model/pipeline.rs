@@ -67,7 +67,7 @@ pub fn with_slot_offset(node: &CostNode, offset: usize) -> CostNode {
         CostNode::Leaf(slot) => CostNode::Leaf(slot + offset),
         CostNode::Sum(children) => CostNode::Sum(shifted(children)),
         CostNode::Max { overlap, children } => CostNode::Max { overlap: *overlap, children: shifted(children) },
-        CostNode::Parallel { overlap, children } => CostNode::Parallel { overlap: *overlap, children: shifted(children) },
+        CostNode::Parallel { contention, children } => CostNode::Parallel { contention: contention.clone(), children: shifted(children) },
         CostNode::Scale { n, child } => CostNode::Scale { n: *n, child: Box::new(with_slot_offset(child, offset)) },
         CostNode::Labeled { label, child } => CostNode::Labeled { label: label.clone(), child: Box::new(with_slot_offset(child, offset)) },
     }

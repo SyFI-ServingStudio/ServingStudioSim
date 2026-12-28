@@ -5,6 +5,7 @@ use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::{BatchPredicate, RowCountSource};
 use crate::unison::dsl::{self, AsyncStream, Tensor};
+use crate::unison::model::glm53_flash_config::SHARED_EXPERTS_CONTENTION_TP;
 use crate::unison::op::math::BlockScaleLayout;
 use crate::unison::op::{self, ExpertRouting, ExpertWeights, GemmOutput, MoeOutputs};
 
@@ -117,9 +118,8 @@ impl RoutedExpertsBlock {
 
 /// Most tokens for which the shared expert overlaps the routed experts on the aux stream (vLLM `shared_experts.py`).
 pub const SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: u32 = 256;
-/// The shared expert's aux stream. Overlap: measured decode union / isolated max 1.091 (20260924_0, bs 32) and 1.129 (20260925_0, bs
-/// 1-24) → 1/0.9.
-pub const SHARED_EXPERTS_STREAM: AsyncStream = AsyncStream { name: "shared_experts", overlap: 0.9 };
+/// The shared expert's aux stream.
+pub const SHARED_EXPERTS_STREAM: AsyncStream = AsyncStream::contended("shared_experts", &SHARED_EXPERTS_CONTENTION_TP);
 
 /// How the deployment runs the MoE layer's small launches. `Default` is the aligned vLLM TP4 capture
 /// (`presets/alignment/glm53_flash_fp8_b200_tp4_ep4`).

@@ -757,7 +757,7 @@ fn definitions() -> Value {
         "kernel_time_ms": "exact DataFusion SUM(cost_log.total_time_ms) for the scope; sampled position mixtures are normalized to each worker's exact root total",
         "share_pct": "position-attributed kernel_time_ms / scope kernel_time_ms × 100; segments sum to 100%",
         "kinds": "the scope's segments summed by kernel kind, largest first; kinds sum to 100%",
-        "tree_attribution": "Sum forwards to all children; Scale multiplies its child; Max and Parallel forward to the critical child and divide by overlap (Parallel only when at least two children take time); exactly tied critical children split evenly",
+        "tree_attribution": "Sum forwards to all children; Scale multiplies its child; Max forwards to the critical child divided by overlap; Parallel to the stream that ends last, plus the time the other adds by contention (older logs: the critical child divided by overlap); exactly tied critical children split evenly",
         "levels": "workers are keyed by (pool_tag, worker_id); pools sum their workers; overall sums all pools",
         "sampling": "DataFusion first counts scalar rows per worker, then predicate/projection-pushes a worker-local regular iter_id stride into the heavy slot_time_ms scan; meta.exact=false marks estimates",
     })

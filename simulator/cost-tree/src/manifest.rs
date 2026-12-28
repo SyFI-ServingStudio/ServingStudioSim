@@ -2,11 +2,13 @@
 //! with the same types. Reading also accepts two older forms (see [`LeafDesc`]'s deserialization and
 //! [`CostManifest::contention_rule`]).
 
+use std::ops::Range;
+
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::attribution::{Attribution, TieBreak};
-use crate::fold::{subtree_value, RankFold};
+use crate::fold::{contention_of, subtree_value, Duration, RankFold};
 use crate::node::{ContentionRule, CostNode, FlatCostNode};
 
 /// Per-slot manifest entry: the dotted leaf name plus its kernel identity. Slot
@@ -161,7 +163,10 @@ impl CostManifest {
 
     pub fn with_slot_origins(self, slot_origins: Vec<SlotOrigin>) -> Self {
         assert!(slot_origins.is_empty() || slot_origins.len() == self.slots.len());
-        CostManifest { slot_origins, ..self }
+        CostManifest {
+            slot_origins,
+            ..self
+        }
     }
 
     /// A model that compiled no tree.
@@ -183,6 +188,30 @@ impl CostManifest {
         subtree_value(&self.nodes, index, self.contention_rule, &|slot| {
             slot_ns.get(slot).copied().unwrap_or(0)
         })
+    }
+
+    /// The child of `Max` / `Parallel` node `index` that ends last; the last of equals.
+    pub fn critical_child(&self, index: usize, slot_ns: &[i64]) -> usize {
+        let node = &self.nodes[index];
+        let time_ns = |child: usize| self.node_time_ns(child, slot_ns);
+        let longest = |children: Range<usize>| {
+            let fallback = children.start;
+            children
+                .max_by_key(|&child| time_ns(child))
+                .unwrap_or(fallback)
+        };
+        let children = node.children();
+        let Some(contention) = contention_of(node, self.contention_rule) else {
+            return longest(children);
+        };
+        let main = children.end - 1;
+        let slowest_async = longest(children.start..main);
+        let window = contention.window(time_ns(slowest_async).to_ms(), time_ns(main).to_ms());
+        if window.async_ends_last {
+            slowest_async
+        } else {
+            main
+        }
     }
 
     /// [`Attribution::attribute`] with this log's contention rule.
@@ -271,6 +300,7 @@ impl CostManifestDoc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::StreamContention;
 
     /// A manifest from before the contention fix (no `contention_rule`): it divided by overlap even when the shared
     /// expert's stream was empty.
@@ -300,10 +330,26 @@ mod tests {
         assert_eq!(old.node_time_ns(0, &[1, 10]), 40);
     }
 
+    /// Rule `busy_streams`: divides by overlap only when both streams have work.
+    #[test]
+    fn a_busy_streams_manifest_keeps_its_rule() {
+        let written = BEFORE_CONTENTION_FIX.replace(
+            r#""node_labels""#,
+            r#""contention_rule": "busy_streams", "node_labels""#,
+        );
+        let doc: CostManifestDoc = serde_json::from_str(&written).unwrap();
+        let old = doc.section("iter").unwrap();
+        assert_eq!(old.node_time_ns(0, &[0, 10]), 20);
+        assert_eq!(old.node_time_ns(0, &[1, 10]), 40);
+    }
+
     #[test]
     fn a_new_manifest_records_the_current_rule_and_round_trips() {
         let root = CostNode::Parallel {
-            overlap: 0.5,
+            contention: Some(StreamContention {
+                main_slowdown: 2.0,
+                async_slowdowns: vec![(0.0, 4.0)].into(),
+            }),
             children: vec![CostNode::Leaf(0), CostNode::Leaf(1)],
         };
         let slot = |name: &str| LeafDesc {
@@ -316,11 +362,15 @@ mod tests {
             CostManifest::of_tree(vec![slot("a"), slot("b")], &root),
         );
         let json = serde_json::to_value(&doc).unwrap();
-        assert_eq!(json["sections"][0]["contention_rule"], "busy_streams");
+        assert_eq!(json["sections"][0]["contention_rule"], "overlap_only");
         let back: CostManifestDoc = serde_json::from_value(json).unwrap();
         assert_eq!(back, doc);
         assert_eq!(back.sections[0].manifest.node_time_ns(0, &[0, 10]), 10);
-        assert_eq!(back.sections[0].manifest.node_time_ns(0, &[1, 10]), 20);
+        // 10 + 1 × 4 × (1 - 1/2)
+        assert_eq!(back.sections[0].manifest.node_time_ns(0, &[1, 10]), 12);
+        // Alone the default stream is longer, but the slowed async stream ends last.
+        assert_eq!(back.sections[0].manifest.critical_child(0, &[1, 10]), 2);
+        assert_eq!(back.sections[0].manifest.critical_child(0, &[8, 10]), 1);
     }
 
     #[test]

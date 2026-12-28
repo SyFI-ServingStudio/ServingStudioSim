@@ -1,9 +1,10 @@
 //! Top-down attribution: which leaves the total time is spent in. [`crate::fold`] gives every node's value, then
 //! weights go down from the root: `Sum` passes its weight to every child, `Scale{n}` times n, and `Max` / `Parallel`
-//! only to the child on the critical path (the slowest), divided by the same contention divisor. A leaf contributes
-//! weight × value; the contributions add up to the total.
+//! only to the child on the critical path (the slowest), divided by the same divisor. In a `Parallel` with contention the
+//! last to end gets the full weight and the other side the time it adds. A leaf contributes weight × value; the
+//! contributions add up to the total.
 
-use crate::fold::{aggregate, balanced_divisor, contention_divisor, RankFold};
+use crate::fold::{aggregate, balanced_divisor, contention_divisor, contention_of, RankFold};
 use crate::node::{ContentionRule, FlatCostNode};
 
 /// Who gets the critical path when several children are equally slow.
@@ -121,6 +122,25 @@ impl<const R: usize> Attribution<R> {
                 }
                 continue;
             }
+            if let Some(contention) = contention_of(node, rule) {
+                let main = children.end - 1;
+                for r in 0..R {
+                    let branches = self.values[children.start..main].iter().map(|v| v[r]);
+                    let longest = branches.clone().fold(0.0, f64::max);
+                    let (async_weight, main_weight) =
+                        contention.window(longest, self.values[main][r]).weights();
+                    self.weights[main][r] += weight[r] * main_weight;
+                    split_to_slowest(
+                        branches,
+                        weight[r] * async_weight,
+                        ties,
+                        |position, given| {
+                            self.weights[children.start + position][r] += given;
+                        },
+                    );
+                }
+                continue;
+            }
             for r in 0..R {
                 let times = self.values[children.clone()].iter().map(|value| value[r]);
                 let busy = times.clone().filter(|time| *time > 0.0).count() as u32;
@@ -136,7 +156,7 @@ impl<const R: usize> Attribution<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node::CostNode;
+    use crate::node::{CostNode, StreamContention};
 
     fn contributions(
         root: &CostNode,
@@ -178,25 +198,30 @@ mod tests {
     }
 
     #[test]
-    fn contention_is_attributed_to_the_slowest_stream() {
-        // Scale{2}(Parallel{0.5}(a, Sum(b, c)))
+    fn contention_is_attributed_to_the_last_to_end_and_what_slows_it() {
+        // Scale{2}(Parallel(a, Sum(b, c)))
         let root = CostNode::Scale {
             n: 2,
             child: Box::new(CostNode::Parallel {
-                overlap: 0.5,
+                contention: Some(StreamContention {
+                    main_slowdown: 1.25,
+                    async_slowdowns: vec![(0.0, 2.0)].into(),
+                }),
                 children: vec![
                     CostNode::Leaf(0),
                     CostNode::Sum(vec![CostNode::Leaf(1), CostNode::Leaf(2)]),
                 ],
             }),
         };
-        assert_eq!(
-            contributions(&root, &[2.0, 1.0, 3.0], RankFold::Slowest, TieBreak::Split),
-            (16.0, vec![0.0, 4.0, 12.0])
-        );
-        assert_eq!(
-            contributions(&root, &[0.0, 1.0, 3.0], RankFold::Slowest, TieBreak::Split),
-            (8.0, vec![0.0, 2.0, 6.0])
-        );
+        let split = |times: &[f64]| contributions(&root, times, RankFold::Slowest, TieBreak::Split);
+        // The default stream ends last: 100 + 20 × 2 × (1 - 1/1.25).
+        let (total, by_slot) = split(&[20.0, 40.0, 60.0]);
+        assert!((total - 216.0).abs() < 1e-5);
+        assert!((by_slot[0] - 16.0).abs() < 1e-5 && by_slot[1..] == [80.0, 120.0]);
+        // The async stream ends last: 100 + 20 × 1.25 × (1 - 1/2).
+        let (total, by_slot) = split(&[100.0, 8.0, 12.0]);
+        assert!((total - 225.0).abs() < 1e-5);
+        assert_eq!(by_slot, [200.0, 10.0, 15.0]);
+        assert_eq!(split(&[0.0, 40.0, 60.0]), (200.0, vec![0.0, 80.0, 120.0]));
     }
 }

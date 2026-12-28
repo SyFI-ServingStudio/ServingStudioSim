@@ -1,9 +1,11 @@
 //! The DP-attention deployment parameters and the kernel sets it runs with.
 
+use cost_tree::StreamContention;
+
 use crate::contract::{ArchGroupInput, SpeculativeArchInput, UnifiedArchInput};
 use crate::unison::model::expert_exchange::ExpertExchange;
 use crate::unison::model::glm53_flash_config;
-use crate::unison::model::glm53_flash_config::SHARED_EXPERTS_STREAM_OVERLAP;
+use crate::unison::model::glm53_flash_config::{SHARED_EXPERTS_CONTENTION_DP_EP8, SHARED_EXPERTS_CONTENTION_DP_EP8_CAPPED};
 use crate::unison::model::glm53_flash_config::SSENGINE_PREFILL_KERNELS;
 
 /// vLLM V1's default `max_num_batched_tokens` for chunked prefill: one rank's
@@ -44,15 +46,14 @@ pub struct Glm53FlashDpAttnEpParallel {
     /// (`MHC_POST_ADDEND_BACKENDS`): the boundary after each MoE layer and the
     /// last layer's post take the sum kind, and `combine_glue` is not billed.
     pub moe_combine_add_in_mhc_post: bool,
-    /// `Parallel{overlap}` of the aux-stream shared expert (local rows <=
-    /// 256) against the main-stream chain it runs beside: router, dispatch
-    /// quant, dispatch, routed experts and combine. A step on which no rank
-    /// runs the aux stream prices that chain alone, with no overlap factor.
-    /// Each kernel set states its own ([`Glm53FlashDflash2Kernels`]);
-    /// `SHARED_EXPERTS_STREAM_OVERLAP` (the TP arch's) by default.
+    /// Contention of the aux-stream shared expert (local rows <= 256) with
+    /// the main-stream chain it runs beside: router, dispatch quant,
+    /// dispatch, routed experts and combine. Each kernel set states its own
+    /// ([`Glm53FlashDflash2Kernels`]); the vLLM fork's by default, which is
+    /// unmeasured for FP8.
     ///
     /// [`Glm53FlashDflash2Kernels`]: crate::unison::model::glm53_flash_dp_ep::config::Glm53FlashDflash2Kernels
-    pub moe_shared_overlap: f32,
+    pub shared_experts_contention: &'static StreamContention,
     /// Compile the DSA context-parallel shape ([`DsaCpChunk`]): each DSA
     /// layer can run a long chunk's DSA over every rank between a hidden
     /// scatter and the KV all-gathers and output gather, after the owner's
@@ -89,7 +90,7 @@ impl Glm53FlashDpAttnEpParallel {
             router_gate_once: false,
             moe_input_copy: true,
             moe_combine_add_in_mhc_post: false,
-            moe_shared_overlap: SHARED_EXPERTS_STREAM_OVERLAP,
+            shared_experts_contention: &SHARED_EXPERTS_CONTENTION_DP_EP8,
             dsa_context_parallel: false,
             layer_context_parallel: false,
         }
@@ -131,11 +132,8 @@ pub struct Glm53FlashDflash2Kernels {
     pub mhc_sum_post_pre: &'static [&'static str],
     /// The DSA glue launches of the fork's launch list (`dsa.glue.*`).
     pub dsa_fork_glue: &'static [&'static str],
-    /// `Parallel{overlap}` of the aux-stream shared expert against the routed
-    /// chain (`Glm53FlashDpAttnEpParallel::moe_shared_overlap`): one scalar
-    /// per kernel set, fitted by `model/fit_glm53_flash_moe_shared_overlap.py`
-    /// to the time the shared expert adds to that set's measured MoE block.
-    pub moe_shared_overlap: f32,
+    /// `Glm53FlashDpAttnEpParallel::shared_experts_contention` of this set.
+    pub shared_experts_contention: &'static StreamContention,
 }
 
 /// What the vLLM fork (79838a5a, the DFlash2 serving fork) calls; the source
@@ -171,13 +169,7 @@ pub const VLLM_FORK_KERNELS: Glm53FlashDflash2Kernels = Glm53FlashDflash2Kernels
     // Eager torch ops: `common/attention.py:318`, `nvidia/sparse_indexer.py:291,
     // 563, 719, 746`, `common/sparse_indexer.py:114`.
     dsa_fork_glue: &["torch_vllm"],
-    // The fork's MoE block on 8x B200 (EP8, NCCL all-gatherv / reduce-scatterv,
-    // shared expert uncapped): block with the aux-stream shared expert minus
-    // block without it, 8.3 / 8.1 / 9.6 / 17.3 us at 8 / 32 / 128 / 256 rows
-    // per rank (Slurm 21674). Fitted in
-    // `model/fit_glm53_flash_moe_shared_overlap.py` to the leaves' routed chain
-    // and shared expert; residual -0.7 / +1.9 / +2.2 / -2.8 us.
-    moe_shared_overlap: 0.9457,
+    shared_experts_contention: &SHARED_EXPERTS_CONTENTION_DP_EP8,
 };
 
 /// The verify batch as the target sees it: prefill chunks unchanged, and each
@@ -234,14 +226,7 @@ pub const DESIGN_KERNELS: Glm53FlashDflash2Kernels = Glm53FlashDflash2Kernels {
     mhc_sum_post_pre: &["vllm_tilelang_post_addend", "cuda_one_launch"],
     // The fork's eager torch glue, as the vLLM tag.
     dsa_fork_glue: &["torch_vllm"],
-    // The fused routed MoE behind the triggered fixed-pattern exchange with a
-    // PDL router, shared-expert GEMMs capped at 64 SMs: capped + triggered
-    // block with the shared expert (Slurm 21728) minus the uncapped,
-    // untriggered block without it (21710), 4.52 / 6.54 / 5.26 / 6.12 us at
-    // 8 / 32 / 128 / 256 rows per rank. Fitted in
-    // `model/fit_glm53_flash_moe_shared_overlap.py` to the leaves' routed chain
-    // and (uncapped) shared expert; residual -0.7 / -1.6 / +0.4 / +1.2 us.
-    moe_shared_overlap: 0.9557,
+    shared_experts_contention: &SHARED_EXPERTS_CONTENTION_DP_EP8_CAPPED,
 };
 
 /// Verify windows (`1 + draft_tokens`) the vendored `cuda_persistent_wy_mma`

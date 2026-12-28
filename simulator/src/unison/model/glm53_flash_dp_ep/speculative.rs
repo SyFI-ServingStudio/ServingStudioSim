@@ -59,7 +59,7 @@ pub struct Dflash2Deployment {
     pub kda_gate_up_merged: bool,
     /// Which launches at the front of DSA are fused, and the backend of each.
     pub dsa_front: Glm53DsaFront,
-    /// How the router and shared expert run; the overlap comes from `kernels`.
+    /// How the router and shared expert run; the contention comes from `kernels`.
     pub moe: MoeKernelPath,
     /// EP exchanges use the fixed-pattern MNNVL exchange instead of vLLM's pynccl collectives (MegaMoe has neither exchange).
     pub fixed_expert_exchange: bool,
@@ -161,7 +161,7 @@ impl Dflash2Deployment {
                 merged_gate_up: self.kda_gate_up_merged,
             }),
             dsa: self.dsa_path(),
-            moe: MoeKernelPath { shared_experts_overlap: self.kernels.moe_shared_overlap, ..self.moe },
+            moe: MoeKernelPath { shared_experts_contention: self.kernels.shared_experts_contention, ..self.moe },
             kda_group_size: self.kda_group_size,
             context_parallel: self.context_parallel,
             backends: self.backends(fused_conv),

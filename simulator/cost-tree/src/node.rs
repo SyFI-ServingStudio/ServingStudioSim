@@ -1,6 +1,8 @@
 //! Cost tree nodes: the recursive build form [`CostNode`] and the flat form for evaluation, [`FlatCostNode`].
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::fmt;
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
@@ -23,12 +25,12 @@ pub enum CostNode {
     },
     /// Concurrent streams on one device: the children run at the same time on the
     /// same GPU (e.g. an auxiliary-stream shared expert beside the routed experts).
-    /// Wallclock is `max(children)/overlap` when at least two children take time,
-    /// and plain `max(children)` otherwise: a stream with nothing to run contends
-    /// with nobody. Work is summed. A gap between the children is overlap, not
-    /// imbalance.
+    /// The last child is the default stream's work, the others are async streams.
+    /// Wallclock is the last to end; `contention` slows both sides while they
+    /// overlap (`None`: no modeled contention). Work is summed. A gap between the
+    /// children is overlap, not imbalance.
     Parallel {
-        overlap: f32,
+        contention: Option<StreamContention>,
         children: Vec<CostNode>,
     },
     /// Fold: `n ×` an identical child subtree — the homogeneous-layer repeat,
@@ -56,13 +58,123 @@ pub enum FlatCostNode {
         children: Range<usize>,
     },
     Parallel {
+        /// Only older logs have a value other than 1: see [`ContentionRule::BusyStreams`].
         overlap: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contention: Option<StreamContention>,
         children: Range<usize>,
     },
     Scale {
         n: u32,
         children: Range<usize>,
     },
+}
+
+/// How an async stream and the default stream slow each other while both run. Afterwards the one left runs at its
+/// original speed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StreamContention {
+    /// The default stream takes this many times as long.
+    pub main_slowdown: f32,
+    /// The async stream too: (the default stream's work in the window, in ms when it runs alone; slowdown), by rising
+    /// time. Linear in between, constant beyond the ends. Its time stands for the batch size, which a log row lacks.
+    pub async_slowdowns: Cow<'static, [(f32, f32)]>,
+}
+
+/// One stream's progress through a window: slowed until `slowed_ms` of its work is done, then at its original speed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamClock {
+    pub slowdown: f64,
+    pub slowed_ms: f64,
+}
+
+impl StreamClock {
+    /// When `work_ms` of the stream's work is done, from the start of the window.
+    #[inline]
+    pub fn at(&self, work_ms: f64) -> f64 {
+        work_ms + work_ms.min(self.slowed_ms) * (self.slowdown - 1.0)
+    }
+}
+
+/// A window with contention: `async_ms` (the longest async branch) and `main_ms` of work, each timed alone.
+#[derive(Clone, Copy, Debug)]
+pub struct ContendedWindow {
+    pub async_clock: StreamClock,
+    pub main_clock: StreamClock,
+    /// The async stream ends after the default stream.
+    pub async_ends_last: bool,
+    pub wall_ms: f64,
+}
+
+impl StreamContention {
+    fn async_slowdown(&self, main_ms: f64) -> f64 {
+        let point = |index: usize| {
+            let (ms, slowdown) = self.async_slowdowns[index];
+            (f64::from(ms), f64::from(slowdown))
+        };
+        let above = self
+            .async_slowdowns
+            .partition_point(|(ms, _)| f64::from(*ms) < main_ms);
+        if above == 0 {
+            return point(0).1;
+        }
+        if above == self.async_slowdowns.len() {
+            return point(above - 1).1;
+        }
+        let ((low, from), (high, to)) = (point(above - 1), point(above));
+        from + (to - from) * (main_ms - low) / (high - low)
+    }
+
+    /// Several async branches do not slow each other, and slow the default stream as one: only pairs were measured.
+    pub fn window(&self, async_ms: f64, main_ms: f64) -> ContendedWindow {
+        let (async_slowdown, main_slowdown) =
+            (self.async_slowdown(main_ms), f64::from(self.main_slowdown));
+        let (async_end, main_end) = (async_ms * async_slowdown, main_ms * main_slowdown);
+        let overlap_ms = async_end.min(main_end);
+        let clock = |slowdown: f64| StreamClock {
+            slowdown,
+            slowed_ms: overlap_ms / slowdown,
+        };
+        let (async_clock, main_clock) = (clock(async_slowdown), clock(main_slowdown));
+        let async_ends_last = async_end > main_end;
+        ContendedWindow {
+            async_clock,
+            main_clock,
+            async_ends_last,
+            wall_ms: if async_ends_last {
+                async_clock.at(async_ms)
+            } else {
+                main_clock.at(main_ms)
+            },
+        }
+    }
+}
+
+impl ContendedWindow {
+    /// (async, main) weights with `wall_ms` = async weight × async_ms + main weight × main_ms: the last to end counts
+    /// in full, the other for the time it adds.
+    pub fn weights(&self) -> (f64, f64) {
+        let added = |first: f64, last: f64| first * (1.0 - 1.0 / last);
+        let (async_slowdown, main_slowdown) = (self.async_clock.slowdown, self.main_clock.slowdown);
+        if self.async_ends_last {
+            (1.0, added(main_slowdown, async_slowdown))
+        } else {
+            (added(async_slowdown, main_slowdown), 1.0)
+        }
+    }
+}
+
+impl fmt::Display for StreamContention {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let slowdowns = self.async_slowdowns.iter().map(|(_, slowdown)| *slowdown);
+        let least = slowdowns.clone().fold(f32::INFINITY, f32::min);
+        let most = slowdowns.fold(0.0, f32::max);
+        write!(f, "main ×{}, async ×{least}", self.main_slowdown)?;
+        if most > least {
+            write!(f, "–{most}")?;
+        }
+        Ok(())
+    }
 }
 
 /// The contention rule a tree is evaluated with. It is in the manifest (missing = older log), so every cost_log is
@@ -74,13 +186,15 @@ pub enum ContentionRule {
     /// `contention_rule` used it.
     #[default]
     AlwaysDivide,
-    /// The current rule: `Parallel` divides by overlap only if at least two children take time.
+    /// `Parallel` divides by overlap only if at least two children take time.
     BusyStreams,
+    /// The current rule: each side of a `Parallel` is slowed only while the two overlap ([`StreamContention`]).
+    OverlapOnly,
 }
 
 impl ContentionRule {
     /// The rule the simulator uses now.
-    pub const CURRENT: ContentionRule = ContentionRule::BusyStreams;
+    pub const CURRENT: ContentionRule = ContentionRule::OverlapOnly;
 }
 
 impl FlatCostNode {
@@ -132,8 +246,12 @@ impl CostNode {
                     overlap: *overlap,
                     children: reserve_children(nodes, labels, &mut queue, children),
                 },
-                CostNode::Parallel { overlap, children } => FlatCostNode::Parallel {
-                    overlap: *overlap,
+                CostNode::Parallel {
+                    contention,
+                    children,
+                } => FlatCostNode::Parallel {
+                    overlap: 1.0,
+                    contention: contention.clone(),
                     children: reserve_children(nodes, labels, &mut queue, children),
                 },
                 CostNode::Scale { n, child } => FlatCostNode::Scale {

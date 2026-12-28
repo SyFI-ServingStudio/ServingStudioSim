@@ -12,7 +12,9 @@ use crate::contract::weight_layout::{
 use crate::contract::UnifiedArchInput;
 use crate::timing::bridge::DType;
 use anyhow::{ensure, Context, Result};
+use cost_tree::StreamContention;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::path::Path;
 
 /// Sparse page-table width: `round_up(index_topk + index_kpool - 1, 128)`.
@@ -20,13 +22,28 @@ pub(crate) const SELECTED_K: u32 = 2176;
 
 pub(crate) const CACHE_BLOCK_SIZE: u32 = 64;
 
-/// `Parallel{overlap}` of the aux-stream shared expert against its routed slice.
-/// The two streams contend for SMs and HBM: decode's routed and shared kernels
-/// each run 15-75% above their isolated profile.db rows, while the serial
-/// (T > 256) copies match within 2%. Measured union / isolated max over
-/// decode: 1.091 (20260924_0, bs 32) and 1.129 (20260925_0 diverse_100,
-/// bs 1-24, graph-padded) -> 1/0.9.
-pub(crate) const SHARED_EXPERTS_STREAM_OVERLAP: f32 = 0.9;
+/// The aux-stream shared expert against the routed slice under tensor parallelism: gate, quantization and the fused MoE
+/// (72 of 288 experts). Measured with the FP8 kernels on one B200 at 1-256 rows (Slurm 33540, 33541;
+/// `model/stream_contention/fit.py`). The NVFP4 weights use it too, unmeasured.
+pub(crate) static SHARED_EXPERTS_CONTENTION_TP: StreamContention = StreamContention {
+    main_slowdown: 1.03,
+    async_slowdowns: Cow::Borrowed(&[(0.0369, 1.5), (0.0721, 3.55), (0.1331, 4.3), (0.217, 4.95), (0.3226, 7.55)]),
+};
+
+/// The async slowdowns of the NVFP4 shared expert under DP attention with 8 expert ranks: one B200, without the exchange
+/// (same source as above).
+const DP_EP8_ASYNC_SLOWDOWNS: Cow<'static, [(f32, f32)]> =
+    Cow::Borrowed(&[(0.0408, 2.15), (0.0637, 2.35), (0.0928, 3.15), (0.1127, 3.5), (0.1371, 4.35)]);
+
+/// The vLLM fork's kernels. The main slowdown is fitted to what the shared expert adds to the whole MoE block on 8 GPUs,
+/// exchange included (Slurm 21674).
+pub(crate) static SHARED_EXPERTS_CONTENTION_DP_EP8: StreamContention =
+    StreamContention { main_slowdown: 1.175, async_slowdowns: DP_EP8_ASYNC_SLOWDOWNS };
+
+/// The design's kernels: shared-expert GEMMs capped at 64 SMs, triggered exchange. The main slowdown is fitted the same
+/// way (Slurm 21728, 21710); the async slowdowns are the uncapped ones, unmeasured for this set.
+pub(crate) static SHARED_EXPERTS_CONTENTION_DP_EP8_CAPPED: StreamContention =
+    StreamContention { main_slowdown: 1.095, async_slowdowns: DP_EP8_ASYNC_SLOWDOWNS };
 
 /// The fork runs the DSA index plumbing as eager torch ops.
 pub const EAGER_TORCH_BACKENDS: &[&str] = &["torch_vllm"];
