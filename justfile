@@ -49,16 +49,20 @@ test-cpu workers="16": sync
     rm -f "$rust_log"
     [ "$pytest_rc" -eq 0 ] && [ "$rust_rc" -eq 0 ]
 
+# The release simulator and analyzer the presets, gpu and bench tiers run.
+build-release: sync
+    uv run --no-sync python -c "from launcher.exec import cargo_build; raise SystemExit(not cargo_build('release'))"
+
 # Builds every public predict and sim preset member through the release
 # simulator (cost trees, then a dry-run per capture) and checks profile.db covers
 # it. Run it after touching presets, the public API or the catalog.
 # presets tier — every public preset member built and measured.
-test-presets workers="32": sync
+test-presets workers="32": build-release
     uv run --no-sync pytest -m presets -n {{workers}} --dist worksteal
 
 # gpu tier — needs a CUDA device. Auto-includes needs_binary/needs_db tests when
 # present; the perf_api bridge / launcher set their own subprocess env.
-test-gpu: sync
+test-gpu: build-release
     uv run --no-sync pytest -m gpu
 
 # agent tier — Codex runner+judge skill cases (expensive; opt-in).
@@ -66,7 +70,7 @@ test-agent: sync
     uv run --no-sync python tests/skill_tests/run_codex_skill_tests.py
 
 # bench tier — separate perf step: sim-speed (warn-only) + Rust release microbenches (ignored).
-test-bench: sync
+test-bench: build-release
     uv run --no-sync pytest -m bench
     LD_LIBRARY_PATH="{{libdir}}:${LD_LIBRARY_PATH:-}" uv run --no-sync cargo test -p simulator --release -- --ignored --nocapture
 

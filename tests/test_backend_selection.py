@@ -458,7 +458,7 @@ def test_validation_enumerates_each_structure_once(monkeypatch):
     }
 
 
-@pytest.mark.needs_binary
+@pytest.mark.usefixtures("debug_sim_bin")
 def test_emit_backends_reads_the_real_binary(tmp_path):
     """The binary logs its cost tree to stderr while stdout carries the JSON; the
     launcher must parse stdout alone."""
@@ -467,5 +467,6 @@ def test_emit_backends_reads_the_real_binary(tmp_path):
 
     skeleton = tmp_path / "backends.yaml"
     preset = REPO_ROOT / "presets" / "unified_smoke.yaml"
-    assert launcher_main(["--emit-backends", str(skeleton), str(preset)]) == 0
+    build = ["--build-type", "debug", "--no-analyze"]
+    assert launcher_main([*build, "--emit-backends", str(skeleton), str(preset)]) == 0
     assert "main/unified.attn_block.qkv_proj" in skeleton.read_text()

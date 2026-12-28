@@ -24,12 +24,14 @@ Run under ``uv`` so torch / the venv interpreter resolve (see
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 from pathlib import Path
 
 import pytest
 
-from launcher.exec import binary_path
+from launcher.binaries import BIN_DIR_ENV
+from launcher.exec import binary_path, cargo_build
 from launcher.golden import GOLDEN_ROOT, Golden
 
 #: Intra-op threads the CPU reference kernels are allowed. Torch otherwise sizes
@@ -159,6 +161,22 @@ def sim_bin() -> Path:
     if not path.is_file():
         pytest.skip("release simulator not built")
     return path
+
+
+@pytest.fixture(scope="session")
+def debug_sim_bin() -> Path:
+    """A debug simulator built from the sources as they are; seconds after a Rust
+    change, where a release build takes minutes."""
+    if shutil.which("cargo") is None:
+        pytest.skip("no cargo to build the simulator")
+    assert cargo_build("debug", build_analyzer=False), "the debug build failed"
+    return binary_path("debug")
+
+
+@pytest.fixture
+def debug_build(debug_sim_bin: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Launcher code under test that asks for the release build gets the debug one."""
+    monkeypatch.setenv(BIN_DIR_ENV, str(debug_sim_bin.parent))
 
 
 @pytest.fixture

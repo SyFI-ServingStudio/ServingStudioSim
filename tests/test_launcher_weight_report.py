@@ -145,7 +145,7 @@ CASES = [
 ]
 
 
-@pytest.mark.needs_binary
+@pytest.mark.usefixtures("debug_build")
 @pytest.mark.parametrize(
     "name,gpu,arch,work_config,work_skips_norms", CASES, ids=[c[0] for c in CASES]
 )
@@ -238,7 +238,7 @@ CHECKPOINTS = [
 ]
 
 
-@pytest.mark.needs_binary
+@pytest.mark.usefixtures("debug_build")
 @pytest.mark.parametrize("repo,num_layers,case", CHECKPOINTS, ids=[c[0] for c in CHECKPOINTS])
 def test_totals_match_the_cached_checkpoint(tmp_path, monkeypatch, capsys, repo, num_layers, case):
     import launcher.exec as exec_module

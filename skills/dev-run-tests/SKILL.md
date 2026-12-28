@@ -148,7 +148,9 @@ registry behavior in shared infra tests.
 - Pure logic → no marker (cpu). Keep it deterministic and mock the GPU.
 - Builds every public preset member (seconds per member through the binary) →
   `@pytest.mark.presets`, so `test-cpu` stays near 20 s.
-- Needs the binary / a CUDA device / warm db → add `@pytest.mark.needs_binary` /
+- Runs the simulator in the cpu tier → take the `debug_sim_bin` fixture (its path) or
+  `debug_build` (launcher code that asks for release gets it). Both build the current sources.
+- Needs the release binary / a CUDA device / warm db → add `@pytest.mark.needs_binary` /
   `gpu` / `needs_db` (module-level `pytestmark` if the whole file is one tier).
 - A hardware-dependent number → compare to `golden("<metric>")[key]`, skip if
   unrecorded, record with `--update-golden` (copy the `_warn_vs_golden` pattern;

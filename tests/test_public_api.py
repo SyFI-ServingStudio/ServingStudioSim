@@ -320,7 +320,7 @@ def test_nvfp4_fused_moe_precision_is_each_backends_weight_format(tmp_path: Path
     } == {name: [_COMPUTE.get(name, DType.NVFP4_E2M1).value] for name in detail["backends"]}
 
 
-@pytest.mark.needs_binary
+@pytest.mark.usefixtures("debug_build")
 def test_the_binary_tags_nvfp4_weight_format_as_the_compute_dtype(tmp_path: Path) -> None:
     entries = Sources(db_path=tmp_path / "unused").kernel_list()
     (entry,) = [e for e in entries if e["kind"] == "nvfp4_fused_moe"]

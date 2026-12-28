@@ -60,8 +60,8 @@ A stale `target/` bites here: `just test-cpu` builds the simulator lib, but a fe
 tests shell out to the `analyze` binary and use whatever is already built. After
 switching branches, `uv run cargo build -p analyzer --bin analyze` first, or a
 green tree can fail on artifacts the old binary wrote.
-The first `test-cpu` after a Rust change is slower than ~20 s: the `needs_binary`
-tests rebuild the release binary (about a minute here).
+The cpu tier runs the simulator from a debug build that its `debug_sim_bin` fixture
+makes from the current sources; only the presets, gpu and bench recipes build release.
 
 After a refactor: `just test-all`. Modeled throughput is bit-identical run-to-run,
 so the throughput regression test **warns at ±1%** — if it warns, the refactor

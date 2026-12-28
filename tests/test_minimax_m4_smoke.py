@@ -5,14 +5,15 @@ import json
 import pytest
 
 
-@pytest.mark.needs_binary
+@pytest.mark.usefixtures("debug_sim_bin")
 def test_minimax_m4_dspark_preset_builds_its_cost_tree(tmp_path):
     from launcher.__main__ import main as launcher_main
     from launcher.exec import REPO_ROOT
 
     skeleton = tmp_path / "backends.yaml"
     preset = REPO_ROOT / "presets" / "minimax_m4_smoke.yaml"
-    assert launcher_main(["--emit-backends", str(skeleton), str(preset)]) == 0
+    build = ["--build-type", "debug", "--no-analyze"]
+    assert launcher_main([*build, "--emit-backends", str(skeleton), str(preset)]) == 0
     text = skeleton.read_text()
     for location in (
         "main/unified.moe.mega_moe",

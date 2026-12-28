@@ -374,13 +374,18 @@ def _snapshot(root: Path) -> dict[str, bytes]:
 
 
 def test_a_remote_jobs_rows_merge_into_the_local_database(tmp_path, monkeypatch):
+    import shutil
+
     from launcher.remote import run
     from profiling.db import layout
 
-    repo_db = source.REPO_ROOT / "profiling" / "profile_db"
+    # Three kinds of the repository's DB: the merge works kind by kind, and all of them take minutes
+    # of copying and merging on a busy host.
+    repo_db = tmp_path / "repo_db"
+    repo_db.mkdir()
+    for kind in ("single_gemm", "rms_norm", "elementwise"):
+        shutil.copy(layout.kind_file(source.REPO_ROOT / "profiling" / "profile_db", kind), repo_db)
     local = tmp_path / "profile_db"
-    import shutil
-
     shutil.copytree(repo_db, local)
     local.chmod(0o775)
     job_db = tmp_path / "job_db"

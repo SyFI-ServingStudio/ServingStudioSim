@@ -5,7 +5,7 @@ The arch presets are fixtures (a dense one and an MoE speculative one with a
 capture row); the sim presets are written for each test; a run is a small
 script standing in for the launcher's child process. The simulator's trace
 loading (``simulator workload-plan``) is stood in for by reading the trace's
-rows, except in the tests marked ``needs_binary``, which run it; tracegen runs
+rows, except in the tests on ``binary_client``, which run it; tracegen runs
 where it is built. Whether a trace fits a pool is the simulator's check on the
 run config, which these fixture archs cannot build: it is the real members'
 test (``test_public_sim_presets``), and here a stand-in that refuses.
@@ -1024,7 +1024,7 @@ def test_an_upload_past_the_limits_is_refused(client, tmp_path, monkeypatch) -> 
 
 
 @pytest.fixture
-def binary_client(sims, trace, tmp_path, runner, monkeypatch) -> TestClient:
+def binary_client(debug_build, sims, trace, tmp_path, runner, monkeypatch) -> TestClient:
     """Like ``client``, but the simulator itself loads every trace. The fixture
     archs do not build, so a run's trace is loaded without its pools."""
     monkeypatch.setattr(
@@ -1035,7 +1035,6 @@ def binary_client(sims, trace, tmp_path, runner, monkeypatch) -> TestClient:
     return _client(sims, _queue(tmp_path, runner))
 
 
-@pytest.mark.needs_binary
 def test_the_simulator_refuses_what_a_run_would_refuse(binary_client) -> None:
     # An upload is read as the format it declares, before it is kept.
     answer = _upload(
@@ -1053,7 +1052,6 @@ def test_the_simulator_refuses_what_a_run_would_refuse(binary_client) -> None:
     assert sessions["input_file_format"] == "text-generation-session-execution-v2"
 
 
-@pytest.mark.needs_binary
 @needs_tracegen
 def test_a_generated_session_trace_runs_through_the_simulators_loader(binary_client) -> None:
     generator = SMALL | {"rounds": "2"}
