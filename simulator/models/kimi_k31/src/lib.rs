@@ -1,5 +1,7 @@
 //! Kimi-K3.1-Pro (NVFP4) with DSpark speculation in the vLLM Kimi-K3 fork: TP attention × DP groups × EP MoE.
 //!
+//! From a config to its forward: `arch.type` → the file of that name in [`archs`] → [`build`], whose `forward` is in `model.rs`.
+//!
 //! The same tokens are split over ranks in several ways, each a named batch that [`batch`] builds; `forward` says which one it runs on:
 //! - the iteration's own batch: one GPU's rows outside attention (with sequence parallelism, a DP group's rows split again over TP);
 //! - [`batch::ATTENTION_GROUPS`]: one per DP group, for attention and lm_head;
@@ -15,6 +17,7 @@
 //! `causal_conv1d_fn`, SiTU from `silu_and_mul`; the attention residual and the glue copies are byte placeholders. The prefill path's
 //! fused o_proj GEMM + all-reduce is priced as a GEMM, then an all-reduce. The RecoverSSM commit is not modeled.
 
+pub mod archs;
 mod batch;
 pub mod config;
 mod draft;

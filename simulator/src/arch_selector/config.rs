@@ -33,7 +33,7 @@ use schema_derive::ProviderSchema;
 pub use engine::model::spec::{ModelSpec, RoutingKind};
 use engine::model::spec::{ArchParams, MARGINAL_ROUTING_KINDS, ROUTING_KINDS};
 
-use crate::model::{glm52, qwen35};
+use crate::model::{glm52, kimi_k31, qwen35};
 use crate::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpCacheDtype};
 
 // ── iter-wise contract (unified, pd) ────────────────────────────────────────
@@ -2210,61 +2210,7 @@ pub enum IterArchSel {
         #[param(default = false, cache_key)]
         force_load_balance: bool,
     },
-    /// Kimi-K3.1-Pro NVFP4 (`KimiK31ForConditionalGeneration`) under the
-    /// vLLM Kimi-K3 fork verifying the DSpark proposer's drafts
-    /// (`arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark`): TP attention and
-    /// dense layers, EP `tp_size * dp_size` routed experts. `dp_size` 1 is
-    /// plain TP (all-reduce boundaries); above 1 the graph runs sequence
-    /// parallel with the all-gather / reduce-scatter expert exchange.
-    KimiK31VllmNvfp4TpAttnEpMoeDspark {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// The DSpark checkpoint config (default
-        /// `model/config/kimi_k31_pro_dspark.json`).
-        #[serde(default)]
-        #[param(cache_key)]
-        draft_config: Option<String>,
-        #[serde(default = "default_kimi_k31_tp_size")]
-        #[param(default = 16, cache_key)]
-        tp_size: u16,
-        #[serde(default = "default_kimi_k31_dp_size")]
-        #[param(default = 1, cache_key)]
-        dp_size: u16,
-        /// Fabric of the sequence-parallel expert exchange (`nvlink` or
-        /// `infiniband`); unused at `dp_size` 1. Default `nvlink`.
-        #[serde(default)]
-        #[param(cache_key)]
-        ep_fabric: Option<String>,
-        #[serde(default = "default_kimi_k31_max_model_len")]
-        #[param(default = 131072, cache_key)]
-        max_model_len: u32,
-        #[serde(default = "default_kimi_k31_draft_tokens")]
-        #[param(default = 7, cache_key)]
-        draft_tokens: u32,
-        /// vLLM `attention_config.sparse_mla_shard_q_min_tokens`: the fewest
-        /// prefill tokens in a step whose sparse MLA queries are sharded by
-        /// token.
-        #[serde(default = "default_sparse_mla_shard_q_min_tokens")]
-        #[param(default = 1024)]
-        sparse_mla_shard_q_min_tokens: u32,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token routes (`routing = corpus`), 92 MoE layers.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// Graph token sizes (piecewise prefill and FULL verify): rows pad up
-        /// to the next one. Empty: eager.
-        #[serde(default)]
-        cudagraph_capture_sizes: Vec<u32>,
-    },
+    KimiK31VllmNvfp4TpAttnEpMoeDspark(kimi_k31::archs::KimiK31VllmNvfp4TpAttnEpMoeDspark),
     /// Qwen4Exp hybrid decoders (`Qwen4ExpForConditionalGeneration`, text
     /// only; Qwen3.8-Flash-Next) with ModelOpt mixed-precision weights on one
     /// GPU under the vLLM fork, drafting with the checkpoint's MTP layer:
@@ -2398,8 +2344,8 @@ impl IterArchSel {
             Self::Glm52VllmNvfp4DsaMoeSpeculative(arch) => arch.draft_tokens(),
             Self::Glm53VllmNvfp4DpAttnEpMoeDflash2(arch) => arch.draft_tokens(),
             Self::Glm53VllmNvfp4DsaMoeDflash2(arch) => arch.draft_tokens(),
-            Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { draft_tokens, .. }
-            | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
+            Self::KimiK31VllmNvfp4TpAttnEpMoeDspark(arch) => arch.draft_tokens(),
+            Self::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
             | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { draft_tokens, .. }
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
             | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
@@ -2421,6 +2367,7 @@ impl IterArchSel {
     pub fn model(&self) -> &ModelSpec {
         match self {
             Self::Qwen35VllmNvfp4GdnDense(arch) => arch.model(),
+            Self::KimiK31VllmNvfp4TpAttnEpMoeDspark(arch) => arch.model(),
             Self::Glm52VllmNvfp4DsaMoe(arch) => arch.model(),
             Self::Glm52VllmNvfp4PpDsaMoe(arch) => arch.model(),
             Self::Glm52VllmNvfp4DsaMoeSpeculative(arch) => arch.model(),
@@ -2455,7 +2402,6 @@ impl IterArchSel {
             | Self::InklingVllmNvfp4RelAttnMoe { model, .. }
             | Self::MimoV2VllmFp8SwaMoe { model, .. }
             | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { model, .. }
-            | Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { model, .. }
             | Self::ErgoVllmMxfp4Pp { model, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoe { model, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { model, .. }
@@ -2476,6 +2422,7 @@ impl IterArchSel {
     pub fn max_model_len(&self) -> anyhow::Result<u32> {
         match self {
             Self::Qwen35VllmNvfp4GdnDense(arch) => arch.max_model_len(),
+            Self::KimiK31VllmNvfp4TpAttnEpMoeDspark(arch) => arch.max_model_len(),
             Self::Glm52VllmNvfp4DsaMoe(arch) => arch.max_model_len(),
             Self::Glm52VllmNvfp4PpDsaMoe(arch) => arch.max_model_len(),
             Self::Glm52VllmNvfp4DsaMoeSpeculative(arch) => arch.max_model_len(),
@@ -2495,7 +2442,6 @@ impl IterArchSel {
             | Self::InklingVllmNvfp4RelAttnMoe { max_model_len, .. }
             | Self::MimoV2VllmFp8SwaMoe { max_model_len, .. }
             | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { max_model_len, .. }
-            | Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { max_model_len, .. }
             | Self::ErgoVllmMxfp4Pp { max_model_len, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoe { max_model_len, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { max_model_len, .. }
@@ -3200,26 +3146,6 @@ mod layerwise_tests {
         assert!(serde_json::from_str::<AttnArchSel>(llama).is_err());
         assert!(serde_json::from_str::<FfnArchSel>(deepseek).is_err());
     }
-}
-
-fn default_kimi_k31_tp_size() -> u16 {
-    16
-}
-
-fn default_kimi_k31_dp_size() -> u16 {
-    1
-}
-
-fn default_kimi_k31_max_model_len() -> u32 {
-    131072
-}
-
-const fn default_kimi_k31_draft_tokens() -> u32 {
-    7
-}
-
-const fn default_sparse_mla_shard_q_min_tokens() -> u32 {
-    crate::model::query_shard::DEFAULT_MIN_PREFILL_TOKENS
 }
 
 fn default_ergo_tp_size() -> u16 {

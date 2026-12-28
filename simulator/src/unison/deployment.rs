@@ -28,7 +28,7 @@ use crate::model::glm53_flash::dp_ep::moe::{MoeExchange, MoeKernelPath};
 use crate::model::iterwise::UnisonIterwiseModel;
 use crate::model::qwen3_moe::layerwise::{UnisonQwen3AttnLayerwiseModel, UnisonQwen3FfnLayerwiseModel};
 use crate::model::{
-    ergo, glm53_flash, inkling, kimi_k31, llama3, mimo_v2, minimax_m4, qwen36_local, qwen3_moe,
+    ergo, glm53_flash, inkling, llama3, mimo_v2, minimax_m4, qwen36_local, qwen3_moe,
     qwen4_exp,
 };
 
@@ -135,10 +135,7 @@ fn constants(sel: &IterArchSel) -> Result<ConfigConstants> {
 pub fn speculative(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge) -> Result<Arc<dyn SpeculativeUnifiedModel>> {
     let name = name.to_string();
     Ok(match sel {
-        IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. } => {
-            let ArchInputs { model: (model, draft), parallel, demand, .. } = arch_build::kimi_k31_inputs(sel, gpu)?;
-            Arc::new(kimi_k31::build(name, &model, &draft, &parallel, &demand, &constants(sel)?, FOLDING, bridge).context(BUILD_CONTEXT)?)
-        }
+        IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. } => {
             let ArchInputs { model: (model, draft), parallel, demand, .. } = arch_build::ergo_dspark_inputs(sel, gpu)?;
             Arc::new(ergo::build(name, &model, Some(&draft), parallel, &demand, FOLDING, bridge).context(BUILD_CONTEXT)?)
