@@ -242,9 +242,10 @@ _SPECULATIVE_ARCHS = frozenset(
     }
 )
 
-#: Each speculative arch's ``draft_tokens`` serde default (``simulator/src/
-#: arch_selector/config.rs``): params.json records the run config as written, so an omitted
-#: depth must resolve to what the simulator ran, not another arch's default.
+#: Each speculative arch's ``draft_tokens`` serde default
+#: (``simulator/src/arch_selector/config.rs``): params.json records the run config as
+#: written, so an omitted depth must resolve to what the simulator ran, not another
+#: arch's default.
 _DEFAULT_DRAFT_TOKENS = {
     "deepseek_v41_vllm_dspark": 5,
     "deepseek_v41_vllm_dp_attn_ep_moe_dspark": 5,
