@@ -6,9 +6,11 @@ pub mod dflash2_draft;
 pub mod dspark_draft;
 pub mod ergo;
 #[cfg(test)]
-mod arch_comparison;
+pub(super) mod arch_comparison;
 #[cfg(test)]
 mod coupling_tests;
+#[cfg(test)]
+pub(super) mod golden;
 mod gqa_blocks;
 pub mod iterwise;
 pub mod glm52;

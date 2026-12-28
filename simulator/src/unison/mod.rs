@@ -21,6 +21,8 @@ pub mod blocks;
 pub mod compile;
 pub mod config_constants;
 pub mod deployment;
+#[cfg(test)]
+mod deployment_tests;
 pub mod dsl;
 pub mod export;
 pub mod listing;

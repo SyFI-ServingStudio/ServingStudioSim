@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use serde_json::json;
+
 use super::*;
 use crate::arch::build::resolve_routing_source;
 use crate::arch::contract::{ArchGroupInput, AttnArchInput, AttnLayerwiseModel, FfnArchInput, FfnLayerwiseModel, IterwiseUnifiedModel};
@@ -9,8 +11,9 @@ use crate::arch::moe_model_cfg::MoeModelCfg;
 use crate::arch::{qwen3_attn_layerwise, qwen3_ffn_moe_layerwise, qwen3_fp8_ffn_moe_layerwise, qwen3_moe_dp_attn_ep_ffn, qwen3_moe_fp8_dp_attn_ep_ffn, qwen3_vllm_moe_dp_attn_ep_ffn};
 use crate::arch::config::RoutingKind;
 use crate::timing::routing::RoutingDistribution;
-use crate::timing::{CostManifestSection, CostTree, LeafMetrics, PerfApiBridge, SlotInput};
-use crate::unison::model::arch_comparison::{assert_same, assert_same_kernels, assert_same_manifests, exact_section_totals, contexts, group, hub_file, iteration, median_eval_us, missing_profile_rows, Evaluated};
+use crate::timing::{CostManifestDoc, CostManifestSection, CostTree, LeafMetrics, PerfApiBridge, SlotInput};
+use crate::unison::model::arch_comparison::{comparison_bridge, contexts, group, hub_file, iteration, iterwise_answers, median_eval_us, missing_profile_rows, section_evaluated, tree_from, Evaluated};
+use crate::unison::model::golden::Golden;
 use crate::unison::model::iterwise::UnisonIterwiseModel;
 
 const GPU: &str = "NVIDIA H200";
@@ -112,17 +115,20 @@ fn batches_around_the_fused_limit() -> Vec<(String, Vec<ArchGroupInput>)> {
 
 #[test]
 fn iterwise_kernels_and_layouts_match_original_arch() {
+    let mut golden = Golden::open("qwen3_moe/iterwise_kernels_and_layouts_match_original_arch");
     for Pair { name, before, tree, after } in pairs(false, &PerfApiBridge::structure_only()) {
-        assert_same_kernels(&name, &tree, after.forward.tree());
-        assert_eq!(format!("{:?}", before.kv_cache_layout()), format!("{:?}", after.kv_cache_layout()), "{name}");
-        assert_eq!((before.gpus_per_replica(), before.num_attn_dp_groups(), before.num_attn_shards()),
-            (after.gpus_per_replica(), after.num_attn_dp_groups(), after.num_attn_shards()), "{name}");
+        golden.original_kernels(&name, &tree);
+        golden.check_kernels(&name, after.forward.tree());
+        golden.original_answer(&name, iterwise_answers(&*before));
+        golden.check_answer(&name, iterwise_answers(&after));
     }
+    golden.finish();
 }
 
 #[test]
 #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 popularity"]
 fn qwen3_moe_metrics_match_original_arch() {
+    let mut golden = Golden::open("qwen3_moe/qwen3_moe_metrics_match_original_arch");
     for Pair { name, before, tree, after } in pairs(true, &PerfApiBridge::new().unwrap()) {
         let mut batches: Vec<(String, Vec<ArchGroupInput>)> = batches().into_iter().map(|(batch_name, groups)| (batch_name.to_string(), groups)).collect();
         if before.num_attn_dp_groups() == 1 {
@@ -130,10 +136,12 @@ fn qwen3_moe_metrics_match_original_arch() {
         }
         for (batch_name, groups) in batches {
             let batch = iteration(before.num_attn_dp_groups(), &groups);
-            let idle = assert_same(&format!("{name} {batch_name}"), &Evaluated::iterwise(&*before, tree.clone(), &batch), &Evaluated::iterwise(&after, after.forward.tree().clone(), &batch));
-            assert!(idle.is_empty(), "{name} {batch_name}: 没执行的 slot 记的 Input 不同：{idle:?}");
+            let context = format!("{name} {batch_name}");
+            golden.original(&context, &Evaluated::iterwise(&*before, tree.clone(), &batch));
+            golden.check(&context, &Evaluated::iterwise(&after, after.forward.tree().clone(), &batch));
         }
     }
+    golden.finish();
 }
 
 #[test]
@@ -187,50 +195,71 @@ fn ffn_pair(fp8: bool, attn_tp_size: u16, ep_size: u16, random_routing: bool, br
     if fp8 { pair!(qwen3_fp8_ffn_moe_layerwise, Qwen3Fp8FfnMoeParallel, build_ffn_fp8) } else { pair!(qwen3_ffn_moe_layerwise, Qwen3FfnMoeParallel, build_ffn_bf16) }
 }
 
-#[test]
-fn layerwise_kernels_and_transfers_match_original_arch() {
-    let bridge = PerfApiBridge::structure_only();
-    for (fp8, tp) in ATTENTION_DEPLOYMENTS {
-        let [before, after] = attention_pair(fp8, tp, &bridge);
-        let facts = |model: &dyn AttnLayerwiseModel| format!("{} {} {} {} {} {:?}", model.num_layers(), model.gpus_per_replica(), model.num_attn_dp_groups(), model.num_attn_shards(),
-            model.attn_to_ffn_bytes_per_token(), model.kv_cache_layout());
-        assert_eq!(facts(&*before), facts(&*after), "fp8={fp8} tp{tp}");
-        assert_same_manifests(&format!("attn fp8={fp8} tp{tp}"), &before.cost_log_manifest(), &after.cost_log_manifest());
-    }
-    for (fp8, tp, ep) in FFN_DEPLOYMENTS {
-        let [before, after] = ffn_pair(fp8, tp, ep, false, &bridge);
-        let facts = |model: &dyn FfnLayerwiseModel| (model.num_layers(), model.gpus_per_replica(), model.num_dp_groups(), model.ffn_to_attn_bytes_per_token());
-        assert_eq!(facts(&*before), facts(&*after), "fp8={fp8} tp{tp} ep{ep}");
-        assert_same_manifests(&format!("ffn fp8={fp8} tp{tp} ep{ep}"), &before.cost_log_manifest(), &after.cost_log_manifest());
+fn attention_answers(model: &dyn AttnLayerwiseModel) -> serde_json::Value {
+    json!({
+        "num_layers": model.num_layers(),
+        "gpus_per_replica": model.gpus_per_replica(),
+        "num_attn_dp_groups": model.num_attn_dp_groups(),
+        "num_attn_shards": model.num_attn_shards(),
+        "attn_to_ffn_bytes_per_token": model.attn_to_ffn_bytes_per_token(),
+        "kv_cache_layout": model.kv_cache_layout(),
+    })
+}
+
+fn ffn_answers(model: &dyn FfnLayerwiseModel) -> serde_json::Value {
+    json!({
+        "num_layers": model.num_layers(),
+        "gpus_per_replica": model.gpus_per_replica(),
+        "num_dp_groups": model.num_dp_groups(),
+        "ffn_to_attn_bytes_per_token": model.ffn_to_attn_bytes_per_token(),
+    })
+}
+
+/// The kernels of each section of an AFD side.
+fn compare_sections(golden: &mut Golden, context: &str, before: &CostManifestDoc, after: &CostManifestDoc) {
+    let names = |document: &CostManifestDoc| document.sections.iter().map(|section| section.section.clone()).collect::<Vec<_>>();
+    golden.original_answer(&format!("{context} sections"), names(before));
+    golden.check_answer(&format!("{context} sections"), names(after));
+    for (before, after) in before.sections.iter().zip(&after.sections) {
+        let context = format!("{context} {}", before.section);
+        golden.original_kernels(&context, &tree_from(before.manifest.clone()));
+        golden.check_kernels(&context, &tree_from(after.manifest.clone()));
     }
 }
 
-/// 两边逐 slot 同序：slot 和 Input 逐位相等；总和按各自的树用 f64 汇总，差 ≤1e-13（两边 Sum 的嵌套不同，f32 总和可以差末位舍入，差几个 ULP 打印出来）。
-fn assert_same_evaluation(context: &str, sections: [&CostManifestSection; 2], eval: impl Fn(usize, &mut Vec<LeafMetrics>, &mut Vec<LeafMetrics>, &mut Vec<SlotInput>) -> LeafMetrics) {
-    let [before, after] = [0, 1].map(|side| {
-        // 预先放脏数据：求值必须自己清掉。
-        let (mut slots, mut scratch, mut inputs) = (vec![LeafMetrics::ZERO; 3], Vec::new(), Vec::new());
-        let total = eval(side, &mut slots, &mut scratch, &mut inputs);
-        assert_eq!(slots.len(), inputs.len(), "{context}");
-        let bits = |metrics: &LeafMetrics| [metrics.m.time_ms.to_bits(), metrics.m.flops.to_bits(), metrics.m.bytes.to_bits()];
-        let rows: Vec<String> = slots.iter().zip(&inputs).enumerate().map(|(index, (metrics, input))| {
-            format!("{} {:?} {:?} {}", sections[side].manifest.slots[index].kind, bits(metrics), metrics.backend_index, serde_json::to_string(input).unwrap())
-        }).collect();
-        let exact = exact_section_totals(&sections[side].manifest, &slots);
-        (rows, bits(&total), total, exact)
-    });
-    assert_eq!(before.0, after.0, "{context} slot");
-    let ulps = [0, 1, 2].map(|axis| before.1[axis].abs_diff(after.1[axis]));
-    for axis in 0..3 {
-        assert!((before.3[axis] - after.3[axis]).abs() <= 1e-13 * before.3[axis], "{context} f64 总和 {:?} vs {:?}", before.3, after.3);
-        assert!(ulps[axis] <= 4, "{context} f32 总和差 {ulps:?} ULP");
+#[test]
+fn layerwise_kernels_and_transfers_match_original_arch() {
+    let mut golden = Golden::open("qwen3_moe/layerwise_kernels_and_transfers_match_original_arch");
+    let bridge = PerfApiBridge::structure_only();
+    for (fp8, tp) in ATTENTION_DEPLOYMENTS {
+        let [before, after] = attention_pair(fp8, tp, &bridge);
+        let context = format!("attn fp8={fp8} tp{tp}");
+        golden.original_answer(&context, attention_answers(&*before));
+        golden.check_answer(&context, attention_answers(&*after));
+        compare_sections(&mut golden, &context, &before.cost_log_manifest(), &after.cost_log_manifest());
     }
-    println!("{context}: {} slots 逐位相同，f32 总和差 {ulps:?} ULP，time {:.6} ms flops {:.6e} bytes {:.6e}", before.0.len(), after.2.m.time_ms, after.2.m.flops, after.2.m.bytes);
+    for (fp8, tp, ep) in FFN_DEPLOYMENTS {
+        let [before, after] = ffn_pair(fp8, tp, ep, false, &bridge);
+        let context = format!("ffn fp8={fp8} tp{tp} ep{ep}");
+        golden.original_answer(&context, ffn_answers(&*before));
+        golden.check_answer(&context, ffn_answers(&*after));
+        compare_sections(&mut golden, &context, &before.cost_log_manifest(), &after.cost_log_manifest());
+    }
+    golden.finish();
+}
+
+/// One section of one layer, on both sides (0: the original, 1: the DSL program).
+fn compare_section(golden: &mut Golden, context: &str, sections: [&CostManifestSection; 2],
+    eval: impl Fn(usize, &mut Vec<LeafMetrics>, &mut Vec<LeafMetrics>, &mut Vec<SlotInput>) -> LeafMetrics) {
+    let evaluated = |side: usize| section_evaluated(&sections[side].manifest, |slots, scratch, inputs| eval(side, slots, scratch, inputs));
+    golden.original(context, &evaluated(0));
+    golden.check(context, &evaluated(1));
 }
 
 #[test]
 #[ignore = "需要 profile.db 和 Python perf_api"]
 fn qwen3_layerwise_metrics_match_original_arch() {
+    let mut golden = Golden::open("qwen3_moe/qwen3_layerwise_metrics_match_original_arch");
     let bridge = PerfApiBridge::new().unwrap();
     for (fp8, tp) in ATTENTION_DEPLOYMENTS {
         let models = attention_pair(fp8, tp, &bridge);
@@ -238,35 +267,65 @@ fn qwen3_layerwise_metrics_match_original_arch() {
         for (name, groups) in batches() {
             let batch = AttnArchInput { groups: groups[..1].to_vec() };
             for layer in [0, 93] {
-                assert_same_evaluation(&format!("attn fp8={fp8} tp{tp} {name} 第 {layer} 层"), [&manifests[0].sections[0], &manifests[1].sections[0]],
+                compare_section(&mut golden, &format!("attn fp8={fp8} tp{tp} {name} 第 {layer} 层"), [&manifests[0].sections[0], &manifests[1].sections[0]],
                     |side, slots, scratch, inputs| models[side].attn_cost_with_inputs(layer, &batch, slots, scratch, inputs));
             }
         }
     }
     for (fp8, tp, ep) in FFN_DEPLOYMENTS {
         for random_routing in [false, true] {
-            let missing = missing_profile_rows(|bridge| drop(ffn_pair(fp8, tp, ep, random_routing, bridge)));
-            if !missing.is_empty() {
-                println!("ffn fp8={fp8} tp{tp} ep{ep} random={random_routing}：缺行 {missing:?}，跳过数值对照");
-                continue;
-            }
+            let deployment = format!("ffn fp8={fp8} tp{tp} ep{ep} random={random_routing}");
+            let bridge = comparison_bridge(&deployment, |bridge| drop(ffn_pair(fp8, tp, ep, random_routing, bridge)));
             let models = ffn_pair(fp8, tp, ep, random_routing, &bridge);
             let manifests = models.each_ref().map(|model| model.cost_log_manifest());
             let last = models[0].num_layers() as usize - 1;
             for tokens in [[64, 40], [2748, 1024], [917, 0], [1, 3], [16384, 9000]] {
                 let batch = FfnArchInput { tokens_per_group: (0..usize::from(ep / tp)).map(|group| tokens[group % 2]).collect() };
-                let context = format!("ffn fp8={fp8} tp{tp} ep{ep} random={random_routing} {:?}", batch.tokens_per_group);
+                let context = format!("{deployment} {:?}", batch.tokens_per_group);
                 let section = |index: usize| [&manifests[0].sections[index], &manifests[1].sections[index]];
-                assert_same_evaluation(&format!("{context} prologue"), section(0), |side, slots, scratch, inputs| models[side].prologue_cost_with_inputs(&batch, slots, scratch, inputs));
+                compare_section(&mut golden, &format!("{context} prologue"), section(0), |side, slots, scratch, inputs| models[side].prologue_cost_with_inputs(&batch, slots, scratch, inputs));
                 for layer in [0, 1] {
-                    assert_same_evaluation(&format!("{context} pre_attn 第 {layer} 层"), section(1), |side, slots, scratch, inputs| models[side].pre_attn_cost_with_inputs(layer, &batch, slots, scratch, inputs));
+                    compare_section(&mut golden, &format!("{context} pre_attn 第 {layer} 层"), section(1), |side, slots, scratch, inputs| models[side].pre_attn_cost_with_inputs(layer, &batch, slots, scratch, inputs));
                 }
                 for (index, layer) in [(2, 0), (2, last - 1), (3, last)] {
-                    assert_same_evaluation(&format!("{context} post_attn 第 {layer} 层"), section(index), |side, slots, scratch, inputs| models[side].post_attn_cost_with_inputs(layer, &batch, slots, scratch, inputs));
+                    compare_section(&mut golden, &format!("{context} post_attn 第 {layer} 层"), section(index), |side, slots, scratch, inputs| models[side].post_attn_cost_with_inputs(layer, &batch, slots, scratch, inputs));
                 }
-                assert_same_evaluation(&format!("{context} epilogue"), section(4), |side, slots, scratch, inputs| models[side].epilogue_cost_with_inputs(&batch, slots, scratch, inputs));
+                compare_section(&mut golden, &format!("{context} epilogue"), section(4), |side, slots, scratch, inputs| models[side].epilogue_cost_with_inputs(&batch, slots, scratch, inputs));
             }
         }
+    }
+    golden.finish();
+}
+
+/// Everything one attention side of an AFD deployment answers (0: the original, 1: the DSL program).
+pub(in crate::unison) fn compare_attention_side(golden: &mut Golden, context: &str, models: [&dyn AttnLayerwiseModel; 2]) {
+    golden.original_answer(context, attention_answers(models[0]));
+    golden.check_answer(context, attention_answers(models[1]));
+    let manifests = models.map(|model| model.cost_log_manifest());
+    compare_sections(golden, context, &manifests[0], &manifests[1]);
+    for (name, groups) in batches() {
+        let batch = AttnArchInput { groups: groups[..1].to_vec() };
+        compare_section(golden, &format!("{context} {name}"), [&manifests[0].sections[0], &manifests[1].sections[0]],
+            |side, slots, scratch, inputs| models[side].attn_cost_with_inputs(0, &batch, slots, scratch, inputs));
+    }
+}
+
+/// [`compare_attention_side`] of an FFN side.
+pub(in crate::unison) fn compare_ffn_side(golden: &mut Golden, context: &str, models: [&dyn FfnLayerwiseModel; 2]) {
+    golden.original_answer(context, ffn_answers(models[0]));
+    golden.check_answer(context, ffn_answers(models[1]));
+    let manifests = models.map(|model| model.cost_log_manifest());
+    compare_sections(golden, context, &manifests[0], &manifests[1]);
+    let last = models[0].num_layers() as usize - 1;
+    for tokens in [[64, 40], [2748, 1024], [917, 0]] {
+        let batch = FfnArchInput { tokens_per_group: (0..usize::from(models[0].num_dp_groups())).map(|group| tokens[group % 2]).collect() };
+        let context = format!("{context} {tokens:?}");
+        let section = |index: usize| [&manifests[0].sections[index], &manifests[1].sections[index]];
+        compare_section(golden, &format!("{context} prologue"), section(0), |side, slots, scratch, inputs| models[side].prologue_cost_with_inputs(&batch, slots, scratch, inputs));
+        compare_section(golden, &format!("{context} pre_attn"), section(1), |side, slots, scratch, inputs| models[side].pre_attn_cost_with_inputs(0, &batch, slots, scratch, inputs));
+        compare_section(golden, &format!("{context} post_attn"), section(2), |side, slots, scratch, inputs| models[side].post_attn_cost_with_inputs(0, &batch, slots, scratch, inputs));
+        compare_section(golden, &format!("{context} last post_attn"), section(3), |side, slots, scratch, inputs| models[side].post_attn_cost_with_inputs(last, &batch, slots, scratch, inputs));
+        compare_section(golden, &format!("{context} epilogue"), section(4), |side, slots, scratch, inputs| models[side].epilogue_cost_with_inputs(&batch, slots, scratch, inputs));
     }
 }
 

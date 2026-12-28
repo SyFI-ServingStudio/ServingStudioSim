@@ -8,6 +8,7 @@ use crate::arch::glm52_vllm_dsa_moe::{self as original, Glm52VllmDsaMoeParallel}
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
 use crate::unison::model::arch_comparison::{config_file, contexts, group, hub_file, comparison_bridge, ComparedDeployment};
+use crate::unison::model::golden::Golden;
 
 use super::all_to_all;
 use super::tests::{indexer_split_prefills, BODY_LAYERS};
@@ -30,19 +31,23 @@ fn compared(ep_size: u16, fp8: bool, mtp_mode: Glm52MtpMode, popularity: Option<
 
 #[test]
 fn all_to_all_structure_matches_original() {
+    let mut golden = Golden::open("glm52/all_to_all_structure_matches_original");
     for ep_size in [2, 4, 8, 16] {
         for fp8 in [true, false] {
-            MTP_MODES.iter().for_each(|&mode| compared(ep_size, fp8, mode, None, &PerfApiBridge::structure_only()).assert_same_structure());
+            MTP_MODES.iter().for_each(|&mode| compared(ep_size, fp8, mode, None, &PerfApiBridge::structure_only()).assert_same_structure(&mut golden));
         }
     }
-    MTP_MODES.iter().for_each(|&mode| compared(8, true, mode, Some(POPULARITY), &PerfApiBridge::structure_only()).assert_same_structure());
+    MTP_MODES.iter().for_each(|&mode| compared(8, true, mode, Some(POPULARITY), &PerfApiBridge::structure_only()).assert_same_structure(&mut golden));
+    golden.finish();
 }
 
 #[test]
 fn all_to_all_indexer_launches_match_original() {
+    let mut golden = Golden::open("glm52/all_to_all_indexer_launches_match_original");
     let deployment = compared(8, true, Glm52MtpMode::Off, None, &PerfApiBridge::structure_only());
     let batches: Vec<_> = indexer_split_prefills(1_048_576).into_iter().map(|(name, prefills)| (name, vec![group(&prefills, &[2_000]); 8])).collect();
-    deployment.assert_same_launches(&batches);
+    deployment.assert_same_metrics(&mut golden, &batches);
+    golden.finish();
 }
 
 /// 各 rank 不同、有空 rank、纯 prefill、混合、短 append、上下文到顶、整个迭代为空。
@@ -70,14 +75,16 @@ fn batches(rank_count: usize) -> Vec<(&'static str, Vec<ArchGroupInput>)> {
 #[test]
 #[ignore = "要 profile.db"]
 fn all_to_all_metrics_match_original() {
+    let mut golden = Golden::open("glm52/all_to_all_metrics_match_original");
     for (fp8, popularity) in [(true, Some(POPULARITY)), (true, None), (false, Some(POPULARITY)), (false, None)] {
         for mode in MTP_MODES {
             let name = format!("a2a ep8 fp8={fp8} mtp={mode:?} popularity={}", popularity.is_some());
             let bridge = comparison_bridge(&name, |bridge| drop(compared(8, fp8, mode, popularity, bridge)));
             let deployment = compared(8, fp8, mode, popularity, &bridge);
-            deployment.assert_same_metrics(&batches(8));
+            deployment.assert_same_metrics(&mut golden, &batches(8));
         }
     }
+    golden.finish();
 }
 
 #[test]

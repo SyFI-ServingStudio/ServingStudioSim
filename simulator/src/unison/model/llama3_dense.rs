@@ -43,7 +43,8 @@ mod tests {
     use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel};
     use crate::arch::{llama3_dense, llama3_dp_attn_tp_ffn};
     use crate::timing::CostTree;
-    use crate::unison::model::arch_comparison::{assert_same, assert_same_kernels, contexts, group, iteration, median_eval_us, missing_profile_rows, Evaluated};
+    use crate::unison::model::arch_comparison::{contexts, group, iteration, iterwise_answers, median_eval_us, missing_profile_rows, Evaluated};
+    use crate::unison::model::golden::Golden;
 
     /// 公开 preset 的部署是 4 / 8；其余是同一形状的边界情况。
     const TP_SIZES: [(u16, u16); 4] = [(4, 8), (1, 8), (2, 4), (8, 8)];
@@ -91,24 +92,30 @@ mod tests {
 
     #[test]
     fn kernels_and_layouts_match_original_arch() {
+        let mut golden = Golden::open("llama3_dense/kernels_and_layouts_match_original_arch");
         for (deployment, before, tree, after) in pairs(&PerfApiBridge::structure_only()) {
-            assert_same_kernels(&deployment, &tree, after.forward.tree());
-            assert_eq!(format!("{:?}", before.kv_cache_layout()), format!("{:?}", after.kv_cache_layout()), "{deployment}");
-            assert_eq!((before.gpus_per_replica(), before.num_attn_dp_groups()), (after.gpus_per_replica(), after.num_attn_dp_groups()), "{deployment}");
+            golden.original_kernels(&deployment, &tree);
+            golden.check_kernels(&deployment, after.forward.tree());
+            golden.original_answer(&deployment, iterwise_answers(&*before));
+            golden.check_answer(&deployment, iterwise_answers(&after));
         }
+        golden.finish();
     }
 
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api"]
     fn llama3_dense_metrics_match_original_arch() {
+        let mut golden = Golden::open("llama3_dense/llama3_dense_metrics_match_original_arch");
         let bridge = PerfApiBridge::new().unwrap();
         for (deployment, before, tree, after) in pairs(&bridge) {
             for (name, groups) in batches() {
                 let batch = iteration(before.num_attn_dp_groups(), &groups);
-                let idle = assert_same(&format!("{deployment} {name}"), &Evaluated::iterwise(&*before, tree.clone(), &batch), &Evaluated::iterwise(&after, after.forward.tree().clone(), &batch));
-                assert!(idle.is_empty(), "{deployment} {name}: {idle:?}");
+                let context = format!("{deployment} {name}");
+                golden.original(&context, &Evaluated::iterwise(&*before, tree.clone(), &batch));
+                golden.check(&context, &Evaluated::iterwise(&after, after.forward.tree().clone(), &batch));
             }
         }
+        golden.finish();
     }
 
     #[test]

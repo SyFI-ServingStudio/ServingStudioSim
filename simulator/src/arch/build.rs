@@ -1135,6 +1135,12 @@ pub(crate) fn qwen3_vllm_moe_inputs(
         model.top_k,
         expert_popularity_file.as_deref(),
     )?;
+    // Without attention DP the attention group is the EP group.
+    ensure!(
+        attn_tp_size == ep_size && *hp_size == 1,
+        "qwen3_vllm_moe_dp_attn_ep_ffn needs attn_tp_size == ep_size and hp_size 1, got \
+         attn_tp_size {attn_tp_size}, ep_size {ep_size}, hp_size {hp_size}"
+    );
     let parallel = Qwen3VllmMoeParallel {
         attn_tp_size: *attn_tp_size,
         ep_size: *ep_size,

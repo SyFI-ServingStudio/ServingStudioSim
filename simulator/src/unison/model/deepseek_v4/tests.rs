@@ -12,7 +12,8 @@ use crate::timing::routing::RoutingDistribution;
 use crate::timing::PerfApiBridge;
 use crate::unison::batch::IterationBatch;
 use crate::unison::compile::CompiledProgram;
-use crate::unison::model::arch_comparison::{assert_same, exact_totals, slot_keys, tree_from, Evaluated};
+use crate::unison::model::arch_comparison::{accepted, exact_totals, iterwise_answers, slot_keys, tree_from, Evaluated};
+use crate::unison::model::golden::Golden;
 use crate::unison::trace::mixed_durations;
 
 fn model_cfg() -> DeepseekV4ModelCfg {
@@ -107,18 +108,15 @@ fn check_launches(context: &str, compiled: &CompiledProgram, batch: &IterationBa
 
 #[test]
 fn v4_structure_matches_original_arch() {
+    let mut golden = Golden::open("deepseek_v4/v4_structure_matches_original_arch");
     let bridge = PerfApiBridge::structure_only();
     for (case, parallel) in cases() {
         let (before, after) = build_both(&parallel, &RoutingDistribution::uniform(256), &bridge);
-        let keys = |model: &dyn IterwiseUnifiedModel| slot_keys(&tree_from(model.cost_log_manifest())).into_iter().collect::<BTreeSet<_>>();
-        assert_eq!(keys(&before), keys(&after), "{case}");
+        golden.original_kernels(case, &tree_from(before.cost_log_manifest()));
+        golden.check_kernels(case, &tree_from(after.cost_log_manifest()));
         println!("{case}: slots {} → {}", before.cost_log_manifest().slots.len(), after.compiled.n_slots());
-        assert_eq!(serde_json::to_value(before.kv_cache_layout()).unwrap(), serde_json::to_value(after.kv_cache_layout()).unwrap());
-        let shape = |model: &dyn IterwiseUnifiedModel| (model.gpus_per_replica(), model.num_attn_dp_groups(), model.num_attn_shards());
-        assert_eq!(shape(&before), shape(&after));
-        for (name, batch) in batches() {
-            assert_eq!((before.check_input(&batch), after.check_input(&batch)), (Ok(()), Ok(())), "{case} {name}");
-        }
+        golden.original_answer(case, iterwise_answers(&before));
+        golden.check_answer(case, iterwise_answers(&after));
         let mut wrong_rows = input(vec![group(&[(0, 10)], &[]); 4]);
         wrong_rows.groups[0].batch_tokens = 11;
         let rejected = [
@@ -128,10 +126,12 @@ fn v4_structure_matches_original_arch() {
             input(vec![group(&[(1_048_576, 1)], &[]); 4]),
             input(vec![group(&[], &[1_048_576]); 4]),
         ];
-        for batch in &rejected {
-            assert!(before.check_input(batch).is_err() && after.check_input(batch).is_err(), "{case}");
-        }
+        let inputs: Vec<_> = batches().into_iter().map(|(_, batch)| batch).chain(rejected).collect();
+        let context = format!("{case} check_input");
+        golden.original_answer(&context, accepted(&inputs, |input| before.check_input(input)));
+        golden.check_answer(&context, accepted(&inputs, |input| after.check_input(input)));
     }
+    golden.finish();
 }
 
 /// 公开 preset 的热度文件（本地 HF 缓存）。
@@ -147,16 +147,15 @@ fn popularity() -> RoutingDistribution {
 #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的热度文件"]
 fn v4_metrics_match() {
     let bridge = PerfApiBridge::new().unwrap();
-    let mut failures = Vec::new();
+    let mut golden = Golden::open("deepseek_v4/v4_metrics_match");
     for (case, parallel) in cases() {
         let (before, after) = build_both(&parallel, &popularity(), &bridge);
         let mut never: BTreeSet<_> = slot_keys(after.compiled.tree()).into_iter().collect();
         for (name, batch) in batches() {
             let context = format!("{case} {name}");
             let (expected, actual) = (evaluate(&before, &batch), evaluate(&after, &batch));
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| assert_same(&context, &expected, &actual))).is_err() {
-                failures.push(context.clone());
-            }
+            golden.original(&context, &expected);
+            golden.check(&context, &actual);
             let priced = ["decode_64", "decode_65_above_graph", "prefill_2048", "mixed", "mixed_large"].contains(&name).then_some(&bridge);
             check_launches(&context, &after.compiled, &after.valid_batch(&batch), &actual, priced);
             let exact = exact_totals(&actual.tree.root, &actual.slots)[0];
@@ -166,7 +165,7 @@ fn v4_metrics_match() {
         }
         println!("{case}: slots {} → {}；批次没走到的 (kind, config) {}：{never:#?}", before.cost_log_manifest().slots.len(), after.compiled.n_slots(), never.len());
     }
-    assert!(failures.is_empty(), "不一致：{failures:#?}");
+    golden.finish();
 }
 
 #[test]

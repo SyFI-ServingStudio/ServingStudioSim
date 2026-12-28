@@ -1,6 +1,8 @@
 //! 流水线并行部署对照手写 arch，规则见 `arch_comparison`。
 
-use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel};
+use serde_json::json;
+
+use crate::arch::contract::ArchGroupInput;
 use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::Glm53FlashKernelPath;
 use crate::arch::glm53_flash_vllm_fp8_pp_kda_dsa_moe::{self as original, Glm53FlashVllmFp8PpModel, Glm53FlashVllmFp8PpParallel};
 use crate::arch::Glm53FlashModelCfg;
@@ -9,7 +11,8 @@ use crate::timing::routing::RoutingDistribution;
 use crate::timing::PerfApiBridge;
 use crate::unison::config_constants::ConfigConstants;
 use crate::unison::compile::LayerFolding;
-use crate::unison::model::arch_comparison::{assert_same, assert_same_kernels, config_file, contexts, group, hub_file, iteration, median_eval_us, missing_profile_rows, Evaluated};
+use crate::unison::model::arch_comparison::{comparison_bridge, config_file, contexts, group, hub_file, iteration, iterwise_answers, median_eval_us, without_weights, Evaluated};
+use crate::unison::model::golden::Golden;
 use crate::unison::model::pipeline::Pipeline;
 
 use super::pipeline::{self, Batches};
@@ -47,27 +50,32 @@ fn build_pair(config: &str, parallel: &Glm53FlashVllmFp8PpParallel, demand: &Exp
     (before, pipeline::build("glm".to_string(), &model, parallel, demand, &ConfigConstants::default(), LayerFolding::AllIdentical, bridge).unwrap())
 }
 
-fn facts(model: &dyn IterwiseUnifiedModel) -> (String, u16, u16, u16, bool) {
-    (format!("{:?}", model.kv_cache_layout()), model.gpus_per_replica(), model.num_attn_dp_groups(), model.num_attn_shards(), model.logs_decode_kv_lens())
-}
-
 #[test]
 fn structure_matches_original() {
+    let mut golden = Golden::open("glm53_flash_tp/pipeline_structure_matches_original");
     let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(288), 1);
     for config in ["glm53_flash.json", "glm53_flash_nvfp4.json"] {
         for (name, parallel) in deployments() {
             let (before, after) = build_pair(config, &parallel, &demand, &PerfApiBridge::structure_only());
-            assert_same_kernels(&format!("{config} {name}"), &before.cost_tree(), after.cost_tree());
-            assert_eq!(facts(&before), facts(&after));
-            assert_eq!(before.activation_bytes_per_token(), after.activation_bytes_per_token());
-            assert_eq!(format!("{:?}", before.pipeline_kv_shares()), format!("{:?}", after.pipeline_kv_shares()));
+            let context = format!("{config} {name}");
+            golden.original_kernels(&context, &before.cost_tree());
+            golden.check_kernels(&context, after.cost_tree());
+            golden.original_answer(&context, without_weights(iterwise_answers(&before)));
+            golden.check_answer(&context, without_weights(iterwise_answers(&after)));
+            let handoff = format!("{context} handoff");
+            golden.original_answer(&handoff, json!([before.activation_bytes_per_token(), format!("{:?}", before.pipeline_kv_shares())]));
+            golden.check_answer(&handoff, json!([after.activation_bytes_per_token(), format!("{:?}", after.pipeline_kv_shares())]));
             assert_eq!(before.stages().len(), after.stages().len());
             for (index, (before, after)) in before.stages().iter().zip(after.stages()).enumerate() {
-                assert_same_kernels(&format!("{config} {name} stage {index}"), &before.cost_tree(), after.forward.tree());
-                assert_eq!(facts(&**before), facts(&**after));
+                let context = format!("{config} {name} stage {index}");
+                golden.original_kernels(&context, &before.cost_tree());
+                golden.check_kernels(&context, after.forward.tree());
+                golden.original_answer(&context, without_weights(iterwise_answers(&**before)));
+                golden.check_answer(&context, without_weights(iterwise_answers(&**after)));
             }
         }
     }
+    golden.finish();
 }
 
 fn batches() -> Vec<(&'static str, ArchGroupInput)> {
@@ -83,35 +91,29 @@ fn batches() -> Vec<(&'static str, ArchGroupInput)> {
     ]
 }
 
-/// routed experts（连同第二次 gate 和 scale 转置）有和共享专家重叠、串行两条分支，每次迭代走一条。没走的那条原 arch 记 0 行（`Glm53…MoeWorklet::eval` 传 num_tokens 0），DSL 记
-/// 走的话会用的行数；两边都写零，不影响计价。
-fn only_untaken_branch(idle_input_differences: &[String]) -> bool {
-    idle_input_differences.iter().all(|kind| ["gemm_fp32_output", "elementwise", "fp8_per_token_group_quant", "nvfp4_quant", "nvfp4_fused_moe"].contains(&kind.as_str()))
-}
-
+/// routed experts（连同第二次 gate 和 scale 转置）有和共享专家重叠、串行两条分支，每次迭代走一条。没走的那条原 arch 记 0 行
+/// （`Glm53…MoeWorklet::eval` 传 num_tokens 0），DSL 记走的话会用的行数；两边都写零，不影响计价，所以不比没执行的 slot 的 Input。
 #[test]
 #[ignore = "要 profile.db"]
 fn metrics_match_original() {
+    let mut golden = Golden::open("glm53_flash_tp/pipeline_metrics_match_original").ignoring_zero_row_inputs_of(&["gemm_fp32_output", "elementwise", "fp8_per_token_group_quant", "nvfp4_quant", "nvfp4_fused_moe"]);
     let demand = ExpertDemand::corpus(&hub_file(FP8_CORPUS), 1, 0..42).unwrap();
     for (name, parallel) in deployments() {
-        let missing = missing_profile_rows(|bridge| drop(build_pair("glm53_flash.json", &parallel, &demand, bridge)));
-        if !missing.is_empty() {
-            println!("缺 profile 行，只比结构：{name} {missing:?}");
-            continue;
-        }
-        let (before, after) = build_pair("glm53_flash.json", &parallel, &demand, &PerfApiBridge::new().unwrap());
+        let bridge = comparison_bridge(name, |bridge| drop(build_pair("glm53_flash.json", &parallel, &demand, bridge)));
+        let (before, after) = build_pair("glm53_flash.json", &parallel, &demand, &bridge);
         for (batch_name, group) in batches() {
             let batch = iteration(1, &[group]);
             let context = format!("flash {name} {batch_name}");
-            let idle = assert_same(&context, &Evaluated::iterwise(&before, before.cost_tree(), &batch), &Evaluated::iterwise(&after, after.cost_tree().clone(), &batch));
-            assert!(only_untaken_branch(&idle), "{context}: {idle:?}");
+            golden.original(&context, &Evaluated::iterwise(&before, before.cost_tree(), &batch));
+            golden.check(&context, &Evaluated::iterwise(&after, after.cost_tree().clone(), &batch));
             for (index, (before, after)) in before.stages().iter().zip(after.stages()).enumerate() {
-                let idle = assert_same(&format!("{context} stage {index}"), &Evaluated::iterwise(&**before, before.cost_tree(), &batch),
-                    &Evaluated::iterwise(&**after, after.forward.tree().clone(), &batch));
-                assert!(only_untaken_branch(&idle), "{context} stage {index}: {idle:?}");
+                let context = format!("{context} stage {index}");
+                golden.original(&context, &Evaluated::iterwise(&**before, before.cost_tree(), &batch));
+                golden.check(&context, &Evaluated::iterwise(&**after, after.forward.tree().clone(), &batch));
             }
         }
     }
+    golden.finish();
 }
 
 #[test]

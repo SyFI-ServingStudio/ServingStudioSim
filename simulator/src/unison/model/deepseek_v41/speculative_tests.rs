@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use super::batch::{CONTEXT_ROWS, DRAFT, LATE, REJECTION_ROWS, SAMPLED_ROWS, STEP_REQUESTS, TARGET_ROWS};
-use super::comparison::{active_keys, check_launches, compare, exact_totals, slot_keys, tree_from, Evaluated};
+use super::comparison::{active_keys, check_launches, open_golden};
 use super::model::{DeepseekV41SpeculativeModel, Deployment};
 use super::tests::{corpus_demand, deepinfer_engine, model_cfg, uniform_demand, DSPARK_CAPTURE, GPU};
 use crate::arch::build::resolve_routing_source;
@@ -20,6 +20,7 @@ use crate::arch::config::RoutingKind;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::PerfApiBridge;
 use crate::unison::batch::{BatchStep, RowCountSource};
+use crate::unison::model::arch_comparison::{accepted_or_why, exact_totals, slot_keys, speculative_answers, tree_from, Evaluated};
 
 const DRAFT_TOKENS: u32 = 5;
 /// target 的专家按 EPLB 放：验证宽度 6 的分布在 profile.db 里没有行，只比结构。
@@ -200,33 +201,22 @@ fn batches(case: &Case) -> Vec<(&'static str, SpeculativeArchInput)> {
 }
 
 fn evaluate(model: &dyn SpeculativeUnifiedModel, input: &SpeculativeArchInput) -> Evaluated {
-    let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
-    let total = model.eval_speculative_iter_with_inputs(input, &mut slots, &mut scratch, &mut inputs);
-    Evaluated { tree: tree_from(model.cost_log_manifest()), slots, inputs, total }
+    Evaluated::new(tree_from(model.cost_log_manifest()), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(input, slots, scratch, inputs))
 }
 
 // ───────────────────────── 结构和批次 ─────────────────────────
 
 #[test]
 fn speculative_structure_matches_original_arch() {
+    let mut golden = open_golden("speculative_structure_matches_original_arch");
     let bridge = PerfApiBridge::structure_only();
     let demand = uniform_demand();
     for case in cases() {
         let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
-        let keys = |model: &dyn SpeculativeUnifiedModel| slot_keys(&tree_from(model.cost_log_manifest())).into_iter().filter(|key| !key.starts_with("mega_moe ")).collect::<BTreeSet<_>>();
-        let (expected, actual) = (keys(before.as_ref()), keys(&after));
-        println!("{}: slots {} → {}；只有原 arch 建了的 (kind, config)：", case.name, before.cost_log_manifest().slots.len(), after.compiled.n_slots());
-        expected.difference(&actual).for_each(|key| println!("    {}", key.chars().take(200).collect::<String>()));
-        let added: Vec<_> = actual.difference(&expected).collect();
-        assert!(added.is_empty(), "{}: DSL 多出 {added:#?}", case.name);
-
-        assert_eq!(serde_json::to_value(before.kv_cache_layout()).unwrap(), serde_json::to_value(after.kv_cache_layout()).unwrap(), "{}", case.name);
-        let shape = |model: &dyn SpeculativeUnifiedModel| (model.gpus_per_replica(), model.num_attn_dp_groups(), model.num_attn_shards(), model.max_model_len(), model.drafting_slots_per_request());
-        assert_eq!(shape(before.as_ref()), shape(&after), "{}", case.name);
-        for (name, batch) in batches(&case) {
-            assert_eq!((before.check_input(&batch), after.check_input(&batch)), (Ok(()), Ok(())), "{} {name}", case.name);
-        }
-
+        golden.original_kernels(case.name, &tree_from(before.cost_log_manifest()));
+        golden.check_no_other_kernels(case.name, after.compiled.tree());
+        golden.original_answer(case.name, speculative_answers(before.as_ref()));
+        golden.check_answer(case.name, speculative_answers(&after));
         let ranks = before.num_attn_dp_groups() as usize;
         let full = |kv_len: u32, query_len: u32| step(vec![group(&[], vec![SpeculativeDecodeInput { kv_len, query_len, committed_rows: 1 }]); ranks]);
         let mut wrong_width = full(900, VERIFY);
@@ -236,12 +226,13 @@ fn speculative_structure_matches_original_arch() {
         let mut wrong_rows = full(900, VERIFY);
         wrong_rows.groups[0].batch_tokens += 1;
         // 没到长度上限却裁短、比验证宽度还宽、超过上限。
-        for batch in [wrong_width, missing_group, wrong_rows, full(900, 3), full(900, VERIFY + 1), full(case.max_model_len() + 1, VERIFY)] {
-            let expected = before.check_input(&batch);
-            assert!(expected.is_err());
-            assert_eq!(after.check_input(&batch), expected, "{}", case.name);
-        }
+        let rejected = [wrong_width, missing_group, wrong_rows, full(900, 3), full(900, VERIFY + 1), full(case.max_model_len() + 1, VERIFY)];
+        let inputs: Vec<_> = batches(&case).into_iter().map(|(_, batch)| batch).chain(rejected).collect();
+        let context = format!("{} check_input", case.name);
+        golden.original_answer(&context, accepted_or_why(&inputs, |input| before.check_input(input)));
+        golden.check_answer(&context, accepted_or_why(&inputs, |input| after.check_input(input)));
     }
+    golden.finish();
 }
 
 /// draft 批次：每个请求（prefill 的也算）draft 一整块，补齐到 graph；context KV 按 target 排进来的行，replay 不影响它。
@@ -272,17 +263,15 @@ fn every_request_drafts_a_block_padded_to_the_graph() {
 fn v41_speculative_metrics_match() {
     let bridge = PerfApiBridge::new().unwrap();
     let demand = corpus_demand(DSPARK_CAPTURE, VERIFY);
-    let mut failures = Vec::new();
+    let mut golden = open_golden("v41_speculative_metrics_match");
     for case in cases().into_iter().filter(|case| case.name != EPLB_CASE) {
         let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
         let mut active = BTreeSet::new();
         for (name, batch) in batches(&case) {
             let context = format!("{} {name}", case.name);
             let (expected, actual) = (evaluate(before.as_ref(), &batch), evaluate(&after, &batch));
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compare(&context, &expected, &actual))) {
-                Ok(line) => println!("{line}"),
-                Err(_) => failures.push(context.clone()),
-            }
+            golden.original(&context, &expected);
+            golden.check(&context, &actual);
             let priced = ["decode_64", "decode_65_above_graph", "prefill_2048", "mixed", "mixed_large"].contains(&name).then_some(&bridge);
             check_launches(&context, &after.compiled, &after.valid_batch(&batch), &actual, priced);
             let exact = exact_totals(&actual.tree.root, &actual.slots)[0];
@@ -293,7 +282,7 @@ fn v41_speculative_metrics_match() {
         let never: Vec<_> = slot_keys(after.compiled.tree()).into_iter().filter(|key| !active.contains(key)).collect::<BTreeSet<_>>().into_iter().collect();
         println!("{}: slots {} → {}；批次没走到的 (kind, config) {}：{never:#?}", case.name, before.cost_log_manifest().slots.len(), after.compiled.n_slots(), never.len());
     }
-    assert!(failures.is_empty(), "不一致：{failures:#?}");
+    golden.finish();
 }
 
 #[test]

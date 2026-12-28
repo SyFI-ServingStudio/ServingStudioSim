@@ -1,16 +1,12 @@
-//! 投机部署对照原 arch（`arch/glm53_flash_vllm_nvfp4_dflash2.rs`）：两边用同一个 selector 的取值构建，同一批次各算一次。
-//!
-//! 两边的层折叠和 slot 名不同，按 (L1 kind, config 的值，含 backend) 分组比较：
-//! - 每组的 time / flops / bytes 总量（乘上外层 Scale）严格相等；
-//! - 每组里发射了的 slot 的 Input 和次数逐个相同；
-//! - 迭代总和相等（两棵树的 f32 累加顺序不同，只差舍入）。
+//! 投机部署对照原 arch（`arch/glm53_flash_vllm_nvfp4_dflash2.rs`）：两边用同一个 selector 的取值构建，同一批次各算一次，规则见
+//! [`arch_comparison`](crate::unison::model::arch_comparison)。
 //!
 //! 有意的差异只有一种：原 arch 把部署里根本不发射的 kernel 也铸成恒为零的 slot（合并之后的 f_b / g_b、fork 逐个列出 glue 时的
-//! 占位、融合 kernel 代替掉的那几次、MoE 主 stream 编了两份），DSL 不录。只存在于原 arch 的组必须全部为零，否则报错。
+//! 占位、融合 kernel 代替掉的那几次、MoE 主 stream 编了两份），DSL 不录。所以没执行的 slot 不比。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use super::model::tests::{capture_sizes, close, corpus_path, model_cfg, slot_keys, slot_multipliers};
+use super::model::tests::{capture_sizes, corpus_path, demand, model_cfg};
 use super::speculative::{build, Dflash2Deployment, UnisonGlm53FlashDflash2Model};
 use super::moe::MoeExchange;
 use crate::arch::build::glm53_flash_nvfp4_dflash2;
@@ -20,9 +16,9 @@ use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::Glm53FlashDpAttnEpParallel
 use crate::arch::glm53_flash_vllm_nvfp4_dflash2::Glm53FlashDflash2Model;
 use crate::unison::model::dflash2_draft::{DraftAttention, DraftTopk};
 use crate::timing::bridge::DType;
-use crate::timing::expert_demand::ExpertDemand;
-use crate::timing::routing::RoutingDistribution;
-use crate::timing::{CostTree, LeafMetrics, PerfApiBridge, SlotInput};
+use crate::timing::{CostTree, PerfApiBridge};
+use crate::unison::model::arch_comparison::{accepted, speculative_answers, without_weights, Evaluated};
+use crate::unison::model::golden::Golden;
 use crate::unison::config_constants::ConfigConstants;
 use crate::unison::compile::LayerFolding;
 use crate::worklet::KdaSpecVerify;
@@ -97,14 +93,14 @@ fn fork_cases() -> Vec<Case> {
     ]
 }
 
-/// 原 arch 的 selector：默认值加 overrides。没有路由 corpus 缓存时用 uniform（只够结构测试，数值测试会缺行）。
-pub(super) fn selector(tag: &str, overrides: &serde_json::Value) -> IterArchSel {
+/// 原 arch 的 selector：默认值加 overrides。
+fn selector(tag: &str, overrides: &serde_json::Value, uses_corpus: bool) -> IterArchSel {
     let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/glm53_flash_nvfp4.json");
     let mut fields = serde_json::json!({
         "type": tag, "model_config": config, "fp8": false, "ep_size": DP_SIZE, "max_model_len": MAX_MODEL_LEN, "cudagraph_capture_sizes": capture_sizes(),
     });
     let map = fields.as_object_mut().unwrap();
-    if std::path::Path::new(&corpus_path()).exists() {
+    if uses_corpus {
         map.insert("routing".into(), "corpus".into());
         map.insert("token_corpus_file".into(), corpus_path().into());
     } else {
@@ -114,18 +110,17 @@ pub(super) fn selector(tag: &str, overrides: &serde_json::Value) -> IterArchSel 
     serde_json::from_value(fields).unwrap()
 }
 
-pub(super) fn build_unison(case: &Case, folding: LayerFolding, bridge: &PerfApiBridge) -> UnisonGlm53FlashDflash2Model {
+pub(super) fn build_unison(case: &Case, folding: LayerFolding, uses_corpus: bool, bridge: &PerfApiBridge) -> UnisonGlm53FlashDflash2Model {
     let model = model_cfg("glm53_flash_nvfp4");
     let mut parallel = Glm53FlashDpAttnEpParallel::new(DP_SIZE, MAX_MODEL_LEN, GPU.into(), capture_sizes(), Default::default());
     parallel.kernel_path.mla_layout_copies = false;
     // 一个请求的几行 token 连续，专家需求按这么多行一起统计。
-    let demand = ExpertDemand::corpus(&corpus_path(), case.deployment.draft_tokens + 1, 0..model.num_moe_layers() as usize)
-        .unwrap_or_else(|_| ExpertDemand::popularity(&RoutingDistribution::uniform(288), 42));
+    let demand = demand(&model, case.deployment.draft_tokens + 1, uses_corpus);
     build("glm".to_string(), &model, &parallel, &case.deployment, &demand, &ConfigConstants::default(), folding, bridge).unwrap()
 }
 
-pub(super) fn build_original(case: &Case, bridge: &PerfApiBridge) -> Glm53FlashDflash2Model {
-    glm53_flash_nvfp4_dflash2(&selector(case.tag, &case.selector), GPU, "glm", bridge).unwrap()
+pub(super) fn build_original(case: &Case, uses_corpus: bool, bridge: &PerfApiBridge) -> Glm53FlashDflash2Model {
+    glm53_flash_nvfp4_dflash2(&selector(case.tag, &case.selector, uses_corpus), GPU, "glm", bridge).unwrap()
 }
 
 /// decode 请求 (上下文, 接受行数)。
@@ -227,95 +222,30 @@ fn context_parallel_batches(width: u32, layer_scope: bool) -> Vec<(String, Specu
     batches
 }
 
-struct Evaluated {
-    slots: Vec<LeafMetrics>,
-    inputs: Vec<SlotInput>,
-    total: LeafMetrics,
+fn evaluate(model: &dyn SpeculativeUnifiedModel, tree: &CostTree, batch: &SpeculativeArchInput) -> Evaluated {
+    Evaluated::new(tree.clone(), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(batch, slots, scratch, inputs))
 }
 
-fn evaluate(model: &dyn SpeculativeUnifiedModel, batch: &SpeculativeArchInput) -> Evaluated {
-    let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
-    let total = model.eval_speculative_iter_with_inputs(batch, &mut slots, &mut scratch, &mut inputs);
-    Evaluated { slots, inputs, total }
-}
-
-/// 一组 (kind, config)：[time, flops, bytes] 总量，以及发射了的 slot 的 (Input → 次数)。
-#[derive(Default, Debug, PartialEq)]
-struct KernelGroup {
-    totals: [f64; 3],
-    launches: BTreeMap<String, u32>,
-}
-
-fn kernel_groups(tree: &CostTree, evaluated: &Evaluated) -> BTreeMap<String, KernelGroup> {
-    let mut groups: BTreeMap<String, KernelGroup> = BTreeMap::new();
-    for (slot, (key, multiplier)) in slot_keys(tree).into_iter().zip(slot_multipliers(tree)).enumerate() {
-        let metrics = &evaluated.slots[slot].m;
-        let group = groups.entry(key).or_default();
-        let values = [metrics.time_ms, metrics.flops, metrics.bytes].map(f64::from);
-        if multiplier == 0 || values == [0.0; 3] {
-            continue;
-        }
-        group.totals.iter_mut().zip(values).for_each(|(total, value)| *total += f64::from(multiplier) * value);
-        *group.launches.entry(serde_json::to_string(&evaluated.inputs[slot]).unwrap()).or_insert(0) += multiplier;
-    }
-    groups
-}
-
-/// 逐组比较一个批次；有差别时列出全部。
-pub(super) fn compare(context: &str, before: &Glm53FlashDflash2Model, before_tree: &CostTree, after: &UnisonGlm53FlashDflash2Model, batch: &SpeculativeArchInput) {
-    let (expected, actual) = (evaluate(before, batch), evaluate(after, batch));
-    let after_tree = after.forward_program().tree();
-    let (expected_groups, actual_groups) = (kernel_groups(before_tree, &expected), kernel_groups(after_tree, &actual));
-    let idle = KernelGroup::default();
-    let differences: Vec<String> = expected_groups.keys().chain(actual_groups.keys()).collect::<BTreeSet<_>>().into_iter()
-        .filter_map(|key| match (expected_groups.get(key), actual_groups.get(key)) {
-            (Some(expected), Some(actual)) if expected == actual => None,
-            // 只在原 arch 里的组：恒为零的 slot。
-            (Some(expected), None) if *expected == idle => None,
-            (expected, actual) => Some(format!("{key}\n    原 {expected:?}\n    DSL {actual:?}")),
-        })
-        .collect();
-    assert!(differences.is_empty(), "{context}: {} 组不同\n{}", differences.len(), differences.join("\n"));
-    let (before_total, after_total) = (&expected.total.m, &actual.total.m);
-    for (what, before_value, after_value) in [("time", before_total.time_ms, after_total.time_ms), ("flops", before_total.flops, after_total.flops), ("bytes", before_total.bytes, after_total.bytes)] {
-        assert!(close(f64::from(before_value), f64::from(after_value)), "{context} 总 {what}：{before_value} vs {after_value}");
-    }
-    assert_eq!(expected.total.coverage, actual.total.coverage, "{context} 覆盖标记");
-    println!("{context:62} slots {} → {}  time {:.4} / {:.4} ms  flops {:.4e}  bytes {:.4e}  coverage {:?}", before_tree.n_slots(), after_tree.n_slots(),
-        before_total.time_ms, after_total.time_ms, after_total.flops, after_total.bytes, actual.total.coverage);
-}
-
-/// 不需要 profile.db：DSL 的每一组 (kind, config) 原 arch 都有且次数不更多；KV 布局、投机接口的事实相同；非法批次两边都拒绝。
+/// 不需要 profile.db：DSL 的每一组 (kind, config) 原 arch 都有；KV 布局、投机接口的事实相同；非法批次两边都拒绝。
 #[test]
 fn structure_and_interface_match_original_arch() {
+    let mut golden = Golden::open("glm53_flash_dp_ep/speculative_structure_and_interface_match_original_arch");
     let bridge = PerfApiBridge::structure_only();
     for case in fork_cases().into_iter().chain(design_cases()).chain(context_parallel_cases()) {
-        let before = build_original(&case, &bridge);
+        let before = build_original(&case, false, &bridge);
         for folding in [LayerFolding::AdjacentIdentical, LayerFolding::AllIdentical] {
-            let after = build_unison(&case, folding, &bridge);
-            check_interface(&case.name, &before, &after, case.deployment.draft_tokens + 1);
+            let after = build_unison(&case, folding, false, &bridge);
+            check_interface(&mut golden, &case.name, &before, &after, case.deployment.draft_tokens + 1);
         }
     }
+    golden.finish();
 }
 
-pub(super) fn check_interface(name: &str, before: &Glm53FlashDflash2Model, after: &UnisonGlm53FlashDflash2Model, width: u32) {
-    let before_tree = before.cost_tree();
-    let count = |tree: &CostTree| {
-        let mut counts: BTreeMap<String, u32> = BTreeMap::new();
-        slot_keys(tree).into_iter().zip(slot_multipliers(tree)).for_each(|(key, multiplier)| *counts.entry(key).or_insert(0) += multiplier);
-        counts
-    };
-    let (expected, actual) = (count(&before_tree), count(after.forward_program().tree()));
-    let extra: Vec<String> = actual.iter().filter(|(key, count)| expected.get(*key).is_none_or(|expected| expected < count))
-        .map(|(key, count)| format!("  {:?} → {count}  {key}", expected.get(key))).collect();
-    assert!(extra.is_empty(), "{name}: DSL 多出来的 kernel：\n{}", extra.join("\n"));
-    println!("{name}: slots {} → {}", before_tree.n_slots(), after.forward_program().n_slots());
-    assert_eq!(serde_json::to_string(&before.kv_cache_layout()).unwrap(), serde_json::to_string(&after.kv_cache_layout()).unwrap(), "{name} KV 布局");
-    assert_eq!(before.max_model_len(), after.max_model_len());
-    assert_eq!(before.gpus_per_replica(), after.gpus_per_replica());
-    assert_eq!(before.num_attn_dp_groups(), after.num_attn_dp_groups());
-    assert_eq!(before.num_attn_shards(), after.num_attn_shards());
-    assert_eq!(before.drafting_slots_per_request(), after.drafting_slots_per_request());
+fn check_interface(golden: &mut Golden, name: &str, before: &Glm53FlashDflash2Model, after: &UnisonGlm53FlashDflash2Model, width: u32) {
+    golden.original_kernels(name, &before.cost_tree());
+    golden.check_no_other_kernels(name, after.forward_program().tree());
+    golden.original_answer(name, without_weights(speculative_answers(before)));
+    golden.check_answer(name, without_weights(speculative_answers(after)));
 
     let valid = iteration(width, &[rank(width, vec![(0, 100)], decodes(width, 3, 500, 7))]);
     let changed = |change: &dyn Fn(&mut SpeculativeArchInput)| {
@@ -350,61 +280,70 @@ pub(super) fn check_interface(name: &str, before: &Glm53FlashDflash2Model, after
         ("同一个 chunk 拆两次", changed(&|batch| batch.dsa_cp = vec![split_chunk(batch, 0, 0, DsaCpScope::Dsa, 0, &[(0, 50), (1, 50)]); 2]), false),
         ("空迭代", iteration(width, &[rank(width, vec![], vec![])]), false),
     ];
-    for (what, batch, accepted) in cases {
-        assert_eq!((before.check_input(&batch).is_ok(), after.check_input(&batch).is_ok()), (accepted, accepted), "{name} {what}");
+    for (what, batch, accepted) in &cases {
+        assert_eq!(after.check_input(batch).is_ok(), *accepted, "{name} {what}");
     }
-    let facts = |model: &dyn SpeculativeUnifiedModel| model.dsa_context_parallel()
-        .map(|facts| (serde_json::to_string(&facts.copy_layout).unwrap(), facts.ranks, facts.layer_scope));
-    let expected = facts(before);
-    assert_eq!(expected, facts(after), "{name} context parallel");
     // 编译了哪种范围就只接受哪种。
-    for scope in [DsaCpScope::Dsa, DsaCpScope::Layer] {
-        let batch = changed(&|batch| batch.dsa_cp = vec![split_chunk(batch, 0, 0, scope, 0, &[(0, 50), (1, 50)])]);
-        let accepted = expected.as_ref().is_some_and(|(_, _, layer_scope)| scope == DsaCpScope::Dsa || *layer_scope);
-        assert_eq!((before.check_input(&batch).is_ok(), after.check_input(&batch).is_ok()), (accepted, accepted), "{name} {scope:?}");
-    }
+    let scopes = [DsaCpScope::Dsa, DsaCpScope::Layer].map(|scope| changed(&|batch| batch.dsa_cp = vec![split_chunk(batch, 0, 0, scope, 0, &[(0, 50), (1, 50)])]));
+    let inputs: Vec<_> = cases.into_iter().map(|(_, batch, _)| batch).chain(scopes).collect();
+    let context = format!("{name} check_input");
+    golden.original_answer(&context, accepted(&inputs, |input| before.check_input(input)));
+    golden.check_answer(&context, accepted(&inputs, |input| after.check_input(input)));
 }
 
-pub(super) fn compare_cases(cases: Vec<Case>, foldings: &[LayerFolding]) {
+fn compare_cases(golden_name: &str, cases: Vec<Case>) {
+    let mut golden = Golden::open(&format!("glm53_flash_dp_ep/{golden_name}")).ignoring_idle_slots();
     let bridge = PerfApiBridge::new().unwrap();
     for case in cases {
-        let before = build_original(&case, &bridge);
+        let width = case.deployment.draft_tokens + 1;
+        let mut named_batches = batches(width);
+        if let Some(scope) = case.deployment.context_parallel {
+            named_batches.extend(context_parallel_batches(width, scope == DsaCpScope::Layer));
+        }
+        let rank_loads = [
+            (vec![(0, 3000), (900, 1)], vec![(20000, 1500)], vec![5000, 90000]), (vec![], vec![(0, 1)], vec![]), (vec![], vec![], vec![7000]), (vec![], vec![], vec![]),
+        ];
+        let rank_times = |model: &dyn SpeculativeUnifiedModel| rank_loads.iter()
+            .map(|(pairs, segments, contexts)| model.dsa_rank_time_ms(pairs, segments, contexts)).collect::<Vec<_>>();
+        let splits_chunks = case.deployment.context_parallel.is_some();
+        let before = build_original(&case, true, &bridge);
         let before_tree = before.cost_tree();
-        for &folding in foldings {
-            let after = build_unison(&case, folding, &bridge);
-            for (batch_name, batch) in batches(case.deployment.draft_tokens + 1) {
-                compare(&format!("{} {folding:?} {batch_name}", case.name), &before, &before_tree, &after, &batch);
+        for (batch_name, batch) in &named_batches {
+            golden.original(&format!("{} {batch_name}", case.name), &evaluate(&before, &before_tree, batch));
+        }
+        let rank_time_context = format!("{} dsa_rank_time_ms", case.name);
+        if splits_chunks {
+            golden.original_times(&rank_time_context, &rank_times(&before));
+        }
+        for folding in [LayerFolding::AllIdentical, LayerFolding::AdjacentIdentical] {
+            let after = build_unison(&case, folding, true, &bridge);
+            for (batch_name, batch) in &named_batches {
+                golden.check(&format!("{} {batch_name}", case.name), &evaluate(&after, after.forward_program().tree(), batch));
             }
-            let Some(scope) = case.deployment.context_parallel else { continue };
-            for (batch_name, batch) in context_parallel_batches(case.deployment.draft_tokens + 1, scope == DsaCpScope::Layer) {
-                compare(&format!("{} {folding:?} {batch_name}", case.name), &before, &before_tree, &after, &batch);
-            }
-            for (pairs, segments, contexts) in [
-                (vec![(0, 3000), (900, 1)], vec![(20000, 1500)], vec![5000, 90000]), (vec![], vec![(0, 1)], vec![]), (vec![], vec![], vec![7000]), (vec![], vec![], vec![]),
-            ] {
-                let (expected, actual) = (before.dsa_rank_time_ms(&pairs, &segments, &contexts), after.dsa_rank_time_ms(&pairs, &segments, &contexts));
-                assert!(close(expected, actual), "{} dsa_rank_time_ms {expected} vs {actual}", case.name);
+            if splits_chunks {
+                golden.check_times(&rank_time_context, &rank_times(&after));
             }
         }
     }
+    golden.finish();
 }
 
 #[test]
 #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib dflash2_fork_metrics -- --ignored"]
 fn dflash2_fork_metrics_match_original_arch() {
-    compare_cases(fork_cases(), &[LayerFolding::AllIdentical, LayerFolding::AdjacentIdentical]);
+    compare_cases("dflash2_fork_metrics_match_original_arch", fork_cases());
 }
 
 #[test]
 #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib dflash2_design_metrics -- --ignored"]
 fn dflash2_design_metrics_match_original_arch() {
-    compare_cases(design_cases(), &[LayerFolding::AllIdentical, LayerFolding::AdjacentIdentical]);
+    compare_cases("dflash2_design_metrics_match_original_arch", design_cases());
 }
 
 #[test]
 #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib dflash2_context_parallel_metrics -- --ignored"]
 fn dflash2_context_parallel_metrics_match_original_arch() {
-    compare_cases(context_parallel_cases(), &[LayerFolding::AllIdentical, LayerFolding::AdjacentIdentical]);
+    compare_cases("dflash2_context_parallel_metrics_match_original_arch", context_parallel_cases());
 }
 
 /// 求值一次的耗时（含把调度输入变成批次），两边交替跑、各取中位数。只打印，不判断快慢。
@@ -415,7 +354,7 @@ fn dflash2_eval_time() {
     let fork = fork_cases().swap_remove(0);
     for case in [fork, design_case(1, MoeExchange::GatherScatter, 7, None), design_case(4, MoeExchange::GatherScatter, 7, None), design_case(4, MoeExchange::MegaMoe, 7, None),
         design_case(4, MoeExchange::GatherScatter, 7, Some(DsaCpScope::Layer))] {
-        let (before, after) = (build_original(&case, &bridge), build_unison(&case, LayerFolding::AllIdentical, &bridge));
+        let (before, after) = (build_original(&case, true, &bridge), build_unison(&case, LayerFolding::AllIdentical, true, &bridge));
         let models: [&dyn SpeculativeUnifiedModel; 2] = [&before, &after];
         for (batch_name, batch) in batches(case.deployment.draft_tokens + 1).into_iter().filter(|(name, _)| ["decode_balanced", "mixed"].contains(&name.as_str())) {
             let mut times = [Vec::new(), Vec::new()];

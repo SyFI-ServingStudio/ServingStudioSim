@@ -1,20 +1,21 @@
 //! DP attention 部署对照手写 arch，规则同 [`super::tests`]。
 
 use crate::arch::build::dflash2_draft_resolved;
-use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeUnifiedModel};
+use crate::arch::contract::{ArchGroupInput, SpeculativeArchGroupInput, SpeculativeUnifiedModel};
 use crate::arch::expert_exchange::ExpertExchange;
 use crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::{self as original, DsaTopkDecode, Glm52VllmNvfp4DpAttnDsaMoeModel, Glm52VllmNvfp4DpAttnParallel};
 use crate::arch::glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2::{self as original_dflash2, Glm53VllmNvfp4DpAttnDflash2Model};
 use crate::arch::hisparse::{HisparseConfig, HisparsePrefill};
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
-use crate::unison::model::arch_comparison::{assert_same, assert_same_kernels, assert_same_launches, contexts, group, iteration, median_eval_us, median_us, comparison_bridge, Evaluated};
+use crate::unison::model::arch_comparison::{comparison_bridge, contexts, group, iteration, iterwise_answers, median_eval_us, median_us, speculative_answers, Evaluated};
+use crate::unison::model::golden::Golden;
 use crate::worklet::dflash2_checkpoint::GLM53_DFLASH2;
 
 use super::data_parallel::{self, DataParallelOptions, UnisonGlm52DpModel};
 use super::tensor_parallel::Dflash2Deployment;
 use super::tests::{
-    assert_same_facts, assert_same_speculative_facts, draft_chains, evaluate_speculative, model_cfg, speculative_group, speculative_iteration, Routing, BODY_LAYERS, DFLASH2_CORPUS, GPU,
+    draft_chains, evaluate_speculative, model_cfg, speculative_group, speculative_iteration, Routing, BODY_LAYERS, DFLASH2_CORPUS, GPU,
     indexer_split_prefills, POPULARITY_DIVERSE, POPULARITY_LONG,
 };
 
@@ -84,12 +85,15 @@ fn build_pair(parallel: &Glm52VllmNvfp4DpAttnParallel, hisparse: &Option<Hispars
 
 #[test]
 fn data_parallel_structure_matches_original() {
+    let mut golden = Golden::open("glm52/data_parallel_structure_matches_original");
     for (name, parallel, hisparse) in deployments() {
         let (before, after) = build_pair(&parallel, &hisparse, Routing::Uniform, &PerfApiBridge::structure_only());
-        assert_same_kernels(name, &before.cost_tree(), after.forward.tree());
-        assert_same_facts(&before, &after);
-        assert_eq!(format!("{:?}", before.kv_host_offload()), format!("{:?}", IterwiseUnifiedModel::kv_host_offload(&after)));
+        golden.original_kernels(name, &before.cost_tree());
+        golden.check_kernels(name, after.forward.tree());
+        golden.original_answer(name, iterwise_answers(&before));
+        golden.check_answer(name, iterwise_answers(&after));
     }
+    golden.finish();
 }
 
 /// The prefills vLLM's logits budget packs or slices, on one busy rank and spread over the ranks; with the sharded indexer the budget
@@ -108,14 +112,17 @@ fn indexer_split_batches(rank_count: u16, max_model_len: u32) -> Vec<(&'static s
 
 #[test]
 fn data_parallel_indexer_launches_match_original() {
+    let mut golden = Golden::open("glm52/data_parallel_indexer_launches_match_original");
     for (name, parallel, hisparse) in deployments() {
         let (before, after) = build_pair(&parallel, &hisparse, Routing::Uniform, &PerfApiBridge::structure_only());
         for (batch_name, groups) in indexer_split_batches(parallel.ep_size, parallel.max_model_len) {
             let batch = iteration(parallel.ep_size.into(), &groups);
-            assert_same_launches(&format!("{name} {batch_name}"), &Evaluated::iterwise(&before, before.cost_tree(), &batch),
-                &Evaluated::iterwise(&after, after.forward.tree().clone(), &batch));
+            let context = format!("{name} {batch_name}");
+            golden.original(&context, &Evaluated::iterwise(&before, before.cost_tree(), &batch));
+            golden.check(&context, &Evaluated::iterwise(&after, after.forward.tree().clone(), &batch));
         }
     }
+    golden.finish();
 }
 
 /// 各 rank 的组循环填满全部 rank；空 rank、补齐阈值和共享专家阈值两侧、超过最大捕获尺寸、长前缀（indexer 分片的条件两侧）。
@@ -144,6 +151,7 @@ fn batches(rank_count: u16) -> Vec<(&'static str, Vec<ArchGroupInput>)> {
 #[test]
 #[ignore = "要 profile.db"]
 fn data_parallel_metrics_match_original() {
+    let mut golden = Golden::open("glm52/data_parallel_metrics_match_original");
     let mut cases: Vec<_> = deployments().into_iter().map(|(name, parallel, hisparse)| (name, parallel, hisparse, POPULARITY_LONG)).collect();
     cases.push(("vLLM dp8", parallel(8), None, POPULARITY_DIVERSE));
     for (name, parallel, hisparse, popularity) in cases {
@@ -154,10 +162,11 @@ fn data_parallel_metrics_match_original() {
         for (batch_name, groups) in batches(parallel.ep_size).into_iter().chain(indexer_split_batches(parallel.ep_size, parallel.max_model_len)) {
             let batch = iteration(parallel.ep_size.into(), &groups);
             let context = format!("{deployment} {batch_name}");
-            let idle = assert_same(&context, &Evaluated::iterwise(&before, before.cost_tree(), &batch), &Evaluated::iterwise(&after, after.forward.tree().clone(), &batch));
-            assert!(idle.is_empty(), "{context}: {idle:?}");
+            golden.original(&context, &Evaluated::iterwise(&before, before.cost_tree(), &batch));
+            golden.check(&context, &Evaluated::iterwise(&after, after.forward.tree().clone(), &batch));
         }
     }
+    golden.finish();
 }
 
 // ───────────────────────── GLM-5.3 + DFlash2 ─────────────────────────
@@ -180,16 +189,19 @@ fn build_dflash2(parallel: &Glm52VllmNvfp4DpAttnParallel, hisparse: &Option<Hisp
 
 #[test]
 fn data_parallel_dflash2_structure_matches_original() {
+    let mut golden = Golden::open("glm52/data_parallel_dflash2_structure_matches_original");
     for (name, parallel, hisparse) in deployments() {
         for chain in draft_chains() {
             let dflash2 = Dflash2Deployment { draft_tokens: 7, sliding_window: 2_048, chain };
             let (before, after) = build_dflash2(&parallel, &hisparse, &dflash2, Routing::Uniform, &PerfApiBridge::structure_only());
-            assert_same_kernels(&format!("dflash2 {name}"), &before.cost_tree(), after.forward.tree());
-            assert_same_speculative_facts(&before, &after);
-            assert_eq!(format!("{:?}", before.handoff_receiver_layout()), format!("{:?}", after.handoff_receiver_layout()));
-            assert_eq!(format!("{:?}", before.kv_host_offload()), format!("{:?}", SpeculativeUnifiedModel::kv_host_offload(&after)));
+            let context = format!("dflash2 {name} {chain:?}");
+            golden.original_kernels(&context, &before.cost_tree());
+            golden.check_kernels(&context, after.forward.tree());
+            golden.original_answer(&context, speculative_answers(&before));
+            golden.check_answer(&context, speculative_answers(&after));
         }
     }
+    golden.finish();
 }
 
 fn speculative_batches(rank_count: u16) -> Vec<(&'static str, Vec<SpeculativeArchGroupInput>)> {
@@ -211,21 +223,23 @@ fn speculative_batches(rank_count: u16) -> Vec<(&'static str, Vec<SpeculativeArc
 #[test]
 #[ignore = "要 profile.db"]
 fn data_parallel_dflash2_metrics_match_original() {
+    let mut golden = Golden::open("glm52/data_parallel_dflash2_metrics_match_original");
     let mut cases: Vec<_> = deployments().into_iter().map(|(name, parallel, hisparse)| (name, parallel, hisparse, draft_chains()[0])).collect();
     cases.extend(draft_chains()[1..].iter().map(|&chain| ("vLLM dp8", parallel(8), None, chain)));
     for (name, parallel, hisparse, chain) in cases {
         let dflash2 = Dflash2Deployment { draft_tokens: 7, sliding_window: 2_048, chain };
         let routing = Routing::Corpus(DFLASH2_CORPUS);
-        let deployment = format!("dflash2 {name}{}", if chain == Default::default() { "" } else { " 融合的 draft" });
+        let deployment = format!("dflash2 {name}{}", if chain == Default::default() { String::new() } else { format!(" {chain:?}") });
         let bridge = comparison_bridge(&deployment, |bridge| drop(build_dflash2(&parallel, &hisparse, &dflash2, routing, bridge)));
         let (before, after) = build_dflash2(&parallel, &hisparse, &dflash2, routing, &bridge);
         for (batch_name, groups) in speculative_batches(parallel.ep_size) {
             let batch = speculative_iteration(7, groups);
             let context = format!("{deployment} {batch_name}");
-            let idle = assert_same(&context, &evaluate_speculative(&before, before.cost_tree(), &batch), &evaluate_speculative(&after, after.forward.tree().clone(), &batch));
-            assert!(idle.is_empty(), "{context}: {idle:?}");
+            golden.original(&context, &evaluate_speculative(&before, before.cost_tree(), &batch));
+            golden.check(&context, &evaluate_speculative(&after, after.forward.tree().clone(), &batch));
         }
     }
+    golden.finish();
 }
 
 #[test]

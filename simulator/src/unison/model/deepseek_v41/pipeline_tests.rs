@@ -2,10 +2,12 @@
 
 use std::collections::BTreeSet;
 
-use super::comparison::{active_keys, compare, slot_keys, tree_from};
+use serde_json::json;
+
+use super::comparison::{active_keys, open_golden};
 use super::pipeline::Pipeline;
 use crate::unison::config_constants::ConfigConstants;
-use crate::unison::model::arch_comparison::comparison_bridge;
+use crate::unison::model::arch_comparison::{accepted_or_why, comparison_bridge, iterwise_answers, slot_keys, tree_from};
 use super::tests::{corpus_demand, deepinfer_engine, deferred_groups, evaluate, group, groups, input, median_us, model_cfg, uniform_demand, DSPARK_CAPTURE, GPU};
 use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::arch::deepseek_v41_engram_fetch::EngramFetch;
@@ -107,57 +109,58 @@ fn batches(case: &Case) -> Vec<(String, UnifiedArchInput)> {
 
 #[test]
 fn pipeline_structure_and_hop_bytes_match_original_arch() {
+    let mut golden = open_golden("pipeline_structure_and_hop_bytes_match_original_arch");
     let bridge = PerfApiBridge::structure_only();
     let demand = uniform_demand();
     for case in cases() {
         let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
-        assert_eq!((before.pp_size(), before.fork_accepts(), before.activation_bytes_per_token()), (after.pp_size(), after.fork_accepts(), after.activation_bytes_per_token()), "{}", case.name);
-        let json = |value: serde_json::Result<serde_json::Value>| value.unwrap();
-        assert_eq!(json(serde_json::to_value(before.kv_cache_layout())), json(serde_json::to_value(after.kv_cache_layout())));
-        assert_eq!(json(serde_json::to_value(before.pipeline_kv_cache_layout())), json(serde_json::to_value(after.pipeline_kv_cache_layout())));
-        assert_eq!(format!("{:?}", before.pipeline_kv_shares()), format!("{:?}", after.pipeline_kv_shares()));
-        let shape = |model: &dyn IterwiseUnifiedModel| (model.gpus_per_replica(), model.num_attn_dp_groups(), model.num_attn_shards(), model.back_pass_window());
-        assert_eq!(shape(&before), shape(&after), "{}", case.name);
-
+        golden.original_answer(&case.name, json!([before.pp_size(), before.fork_accepts(), before.activation_bytes_per_token(), before.pipeline_kv_cache_layout(), format!("{:?}", before.pipeline_kv_shares())]));
+        golden.check_answer(&case.name, json!([after.pp_size(), after.fork_accepts(), after.activation_bytes_per_token(), after.pipeline_kv_cache_layout(), format!("{:?}", after.pipeline_kv_shares())]));
+        let whole = format!("{} whole", case.name);
+        golden.original_answer(&whole, iterwise_answers(&before));
+        golden.check_answer(&whole, iterwise_answers(&after));
         let mut largest = Vec::new();
         for (index, (expected, actual)) in before.stages().iter().zip(after.stages()).enumerate() {
             let context = format!("{} stage {index}", case.name);
-            assert_eq!(shape(expected.as_ref()), shape(actual.as_ref()), "{context}");
-            let keys = |model: &dyn IterwiseUnifiedModel| slot_keys(&tree_from(model.cost_log_manifest())).into_iter().filter(|key| !key.starts_with("mega_moe ")).collect::<BTreeSet<_>>();
-            let (left, right) = (keys(expected.as_ref()), keys(actual.as_ref()));
-            let added: Vec<_> = right.difference(&left).collect();
-            assert!(added.is_empty(), "{context}: DSL 多出 {added:#?}");
+            golden.original_kernels(&context, &tree_from(expected.cost_log_manifest()));
+            golden.check_no_other_kernels(&context, &tree_from(actual.cost_log_manifest()));
+            golden.original_answer(&context, iterwise_answers(expected.as_ref()));
+            golden.check_answer(&context, iterwise_answers(actual.as_ref()));
             let mut hops = (0, 0);
             for (name, batch) in batches(&case) {
-                assert_eq!((expected.check_input(&batch), actual.check_input(&batch)), (Ok(()), Ok(())), "{context} {name}");
+                let hop = format!("{context} {name} (send, return) bytes");
                 let bytes = (actual.send_bytes(&batch), actual.return_bytes(&batch));
-                assert_eq!((expected.send_bytes(&batch), expected.return_bytes(&batch)), bytes, "{context} {name}");
+                golden.original_answer(&hop, (expected.send_bytes(&batch), expected.return_bytes(&batch)));
+                golden.check_answer(&hop, bytes);
                 hops = (hops.0.max(bytes.0.unwrap_or(0)), hops.1.max(bytes.1.unwrap_or(0)));
             }
             largest.push(hops);
-            for batch in [input(vec![group(&[(0, 10)], &[])], None), input(vec![group(&[], &[])], None), input(vec![group(&[(7, 0)], &[])], None)] {
-                assert_eq!(expected.check_input(&batch), actual.check_input(&batch), "{context}");
-            }
+            let few_rows = [group(&[(0, 10)], &[]), group(&[], &[]), group(&[(7, 0)], &[])].map(|group| input(vec![group], None));
+            let inputs: Vec<_> = batches(&case).into_iter().map(|(_, batch)| batch).chain(few_rows).collect();
+            let check_input = format!("{context} check_input");
+            golden.original_answer(&check_input, accepted_or_why(&inputs, |input| expected.check_input(input)));
+            golden.check_answer(&check_input, accepted_or_why(&inputs, |input| actual.check_input(input)));
         }
         println!("{}: slots {} → {}；各 stage 最大的（发送, 送回）字节 {largest:?}", case.name, before.cost_log_manifest().slots.len(), after.cost_log_manifest().slots.len());
     }
+    golden.finish();
 }
 
 #[test]
 #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus"]
 fn v41_pipeline_metrics_match() {
-    metrics_match(|case| case.parallel.deepinfer.is_none());
+    metrics_match("v41_pipeline_metrics_match", |case| case.parallel.deepinfer.is_none());
 }
 
 #[test]
 #[ignore = "同上；profile.db 里缺 EP1 mega_moe 在 num_tokens=192 的行，这时只比 Input 和次数"]
 fn v41_pipeline_deepinfer_metrics_match() {
-    metrics_match(|case| case.parallel.deepinfer.is_some());
+    metrics_match("v41_pipeline_deepinfer_metrics_match", |case| case.parallel.deepinfer.is_some());
 }
 
-fn metrics_match(selected: impl Fn(&Case) -> bool) {
+fn metrics_match(name: &str, selected: impl Fn(&Case) -> bool) {
+    let mut golden = open_golden(name);
     let demand = corpus_demand(DSPARK_CAPTURE, 1);
-    let mut failures = Vec::new();
     for case in cases().into_iter().filter(selected) {
         let bridge = comparison_bridge(&case.name, |bridge| drop(build_original(&case, &demand, bridge)));
         let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
@@ -172,10 +175,8 @@ fn metrics_match(selected: impl Fn(&Case) -> bool) {
             for (name, batch) in batches(&case) {
                 let context = format!("{} {part} {name}", case.name);
                 let (expected, actual) = (evaluate(expected, &batch), evaluate(actual, &batch));
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compare(&context, &expected, &actual))) {
-                    Ok(line) => println!("{line}"),
-                    Err(_) => failures.push(context),
-                }
+                golden.original(&context, &expected);
+                golden.check(&context, &actual);
                 active_keys(&actual).iter().for_each(|key| { idle.remove(key); });
             }
             assert!(idle.len() < kinds, "{} {part}: 没有批次执行过任何 kernel，什么也没比到", case.name);
@@ -183,7 +184,7 @@ fn metrics_match(selected: impl Fn(&Case) -> bool) {
         }
         println!("{}: 批次没走到的 (stage, kind, config) {}：{never:#?}", case.name, never.len());
     }
-    assert!(failures.is_empty(), "不一致：{failures:#?}");
+    golden.finish();
 }
 
 #[test]

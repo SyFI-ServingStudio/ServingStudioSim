@@ -388,9 +388,10 @@ mod tests {
     use super::*;
     use crate::arch::build::resolve_routing_source;
     use crate::arch::config::{ModelSpec, RoutingKind};
-    use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel};
+    use crate::arch::contract::ArchGroupInput;
     use crate::arch::qwen36_local as original;
     use crate::unison::model::arch_comparison::{config_file, contexts, group as unified_group, hub_file, missing_profile_rows, ComparedDeployment};
+    use crate::unison::model::golden::Golden;
 
     fn compare(name: &str, num_layers: Option<u32>, routing: &RoutingDistribution, bridge: &PerfApiBridge) -> ComparedDeployment {
         let path = config_file("qwen3_6_35b_a3b_fp8.json");
@@ -431,10 +432,12 @@ mod tests {
     /// 不同层数前缀（不到一个周期、整周期、带余数）都相同。
     #[test]
     fn kernels_and_layouts_match_original_arch() {
+        let mut golden = Golden::open("qwen36_local/kernels_and_layouts_match_original_arch");
         let bridge = PerfApiBridge::structure_only();
         for num_layers in [Some(2), Some(4), Some(7), None] {
-            compare(&format!("{num_layers:?} 层"), num_layers, &RoutingDistribution::uniform(256), &bridge).assert_same_structure();
+            compare(&format!("{num_layers:?} 层"), num_layers, &RoutingDistribution::uniform(256), &bridge).assert_same_structure(&mut golden);
         }
+        golden.finish();
     }
 
     #[test]
@@ -444,16 +447,17 @@ mod tests {
         let with_source_ranks = crate::arch::contract::UnifiedArchInput { tokens_per_source_rank: vec![6], ..good.clone() };
         let bad = [group(&[], &[]), group(&[(3, 0)], &[]), group(&[], &[0]), unified_group(&[(0, 5)], &[9]), ArchGroupInput { batch_tokens: 7, ..group(&[(0, 5)], &[9]) }]
             .map(|group| deployment.batch(&[group])).into_iter().chain([with_source_ranks]);
-        assert_eq!((deployment.before.check_input(&good), deployment.after.check_input(&good)), (Ok(()), Ok(())));
-        for batch in bad {
-            assert!(deployment.before.check_input(&batch).is_err() && deployment.after.check_input(&batch).is_err(), "{batch:?}");
-        }
+        let mut golden = Golden::open("qwen36_local/rejects_the_inputs_the_original_rejects");
+        deployment.assert_same_acceptance(&mut golden, &[good].into_iter().chain(bad).collect::<Vec<_>>());
+        golden.finish();
     }
 
     #[test]
     #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 popularity"]
     fn qwen36_metrics_match_original_arch() {
-        public(&PerfApiBridge::new().unwrap()).assert_same_metrics(&batches());
+        let mut golden = Golden::open("qwen36_local/qwen36_metrics_match_original_arch");
+        public(&PerfApiBridge::new().unwrap()).assert_same_metrics(&mut golden, &batches());
+        golden.finish();
     }
 
     #[test]

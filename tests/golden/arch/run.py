@@ -1,0 +1,80 @@
+"""Run or record the arch goldens (README.md here): one process per test, several at once.
+
+One process with many test threads is not faster than one thread, because every price query takes the embedded Python
+interpreter's lock.
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+# Timing printouts and trace exports compare nothing.
+SKIPPED = ("time", "export")
+# Of a failing test's output: some tests print whole kernel configs.
+MOST_LINES, LONGEST_LINE = 200, 600
+
+
+def build() -> str:
+    """The release test binary: a debug one takes minutes for the priced tests."""
+    command = ["cargo", "test", "--release", "-p", "simulator", "--lib", "--no-run"]
+    done = subprocess.run(command, cwd=ROOT, stderr=subprocess.PIPE, text=True)
+    if done.returncode:
+        sys.exit(done.stderr)
+    return str(ROOT / re.findall(r"\((target/release/deps/simulator-[0-9a-f]+)\)", done.stderr)[-1])
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--record", action="store_true", help="write the files instead of checking them")
+    parser.add_argument("--filter", default="", help="only tests whose path contains this")
+    parser.add_argument("--workers", type=int, default=16)
+    args = parser.parse_args()
+
+    # The tests read profiles, never measure: without a visible GPU a missing row fails instead of being profiled.
+    env = {**os.environ, "PYTHONPATH": str(ROOT), "CUDA_VISIBLE_DEVICES": ""}
+    env.pop("UPDATE_ARCH_GOLDEN", None)
+    if args.record:
+        env["UPDATE_ARCH_GOLDEN"] = "1"
+    binary = build()
+    listed = subprocess.run([binary, "--list", "unison::"], cwd=ROOT, env=env, capture_output=True, text=True, check=True).stdout
+    tests = [name for name in re.findall(r"^(\S+): test$", listed, re.M) if args.filter in name and not any(word in name for word in SKIPPED)]
+    # The slowest first, so that they do not run alone at the end.
+    tests.sort(key=lambda name: "deployment_tests" not in name)
+
+    def run(test: str) -> tuple[str, int, float, str]:
+        start = time.monotonic()
+        done = subprocess.run([binary, "--exact", test, "--include-ignored", "--nocapture"], cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        return test, done.returncode, time.monotonic() - start, done.stdout
+
+    failed, opened, rounding = [], set(), [0.0]
+    with ThreadPoolExecutor(args.workers) as pool:
+        for test, code, seconds, output in pool.map(run, tests):
+            print(f"{'ok  ' if code == 0 else 'FAIL'} {seconds:6.1f} s  {test}", flush=True)
+            print("".join(re.findall(r"^note: (?!run with).*\n", output, re.M)), end="")
+            opened.update(re.findall(r"^golden (\S+):", output, re.M))
+            rounding += map(float, re.findall(r"f32 totals within ([0-9.]+) epsilon", output))
+            if code:
+                failed.append(test)
+                print("\n".join(line[:LONGEST_LINE] for line in output.splitlines()[-MOST_LINES:]))
+            elif args.record:
+                # From `golden <name>: ... changed` on: the lines that say what the recording changed.
+                print("".join(re.findall(r"^golden .*\n(?:(?:── |    ).*\n)*", output, re.M)), end="")
+
+    files = {str(path.relative_to(HERE)).removesuffix(".json.zst") for path in HERE.rglob("*.json.zst")}
+    unopened = sorted(files - opened) if not args.filter and not failed else []
+    for name in unopened:
+        print(f"no test opens {name}.json.zst: delete it")
+    size = sum(path.stat().st_size for path in HERE.rglob("*.json.zst"))
+    print(f"{len(tests)} tests, {len(failed)} failed; {len(files)} golden files, {size / 1e6:.2f} MB; f32 totals within {max(rounding)} epsilon")
+    sys.exit(bool(failed or unopened))
+
+
+if __name__ == "__main__":
+    main()

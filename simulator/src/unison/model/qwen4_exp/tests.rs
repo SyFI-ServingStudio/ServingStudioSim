@@ -12,7 +12,8 @@ use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::{CoverageFlags, PerfApiBridge};
 use crate::unison::batch::BatchStep;
-use crate::unison::model::arch_comparison::{assert_same, assert_same_kernels, assert_same_launches, config_file, contexts, hub_file, missing_profile_rows, Evaluated};
+use crate::unison::model::arch_comparison::{accepted, config_file, contexts, hub_file, missing_profile_rows, speculative_answers, Evaluated};
+use crate::unison::model::golden::Golden;
 
 const MAX_MODEL_LEN: u32 = 131_072;
 /// 公开 preset 的路由 corpus。
@@ -197,28 +198,32 @@ fn batches(deployment: &Deployment) -> Vec<(&'static str, SpeculativeArchInput)>
 /// 每个部署的 kernel（kind、config、次数）、KV 布局和部署事实相同。
 #[test]
 fn kernels_and_layouts_match_original_arch() {
+    let mut golden = Golden::open("qwen4_exp/kernels_and_layouts_match_original_arch");
     let bridge = PerfApiBridge::structure_only();
     for deployment in deployments() {
         let (before, after) = (deployment.build_original(false, &bridge), deployment.build_unison(false, &bridge));
-        assert_same_kernels(deployment.name, &before.cost_tree(), after.forward_program().tree());
-        assert_eq!(format!("{:?}", before.kv_cache_layout()), format!("{:?}", after.kv_cache_layout()), "{}", deployment.name);
-        let facts = |model: &dyn SpeculativeUnifiedModel| (model.max_model_len(), model.gpus_per_replica(), model.num_attn_dp_groups(), model.num_attn_shards(), model.drafting_slots_per_request(),
-            format!("{:?}", model.weight_layout()));
-        assert_eq!(facts(&before), facts(&after), "{}", deployment.name);
+        golden.original_kernels(deployment.name, &before.cost_tree());
+        golden.check_kernels(deployment.name, after.forward_program().tree());
+        golden.original_answer(deployment.name, speculative_answers(&before));
+        golden.check_answer(deployment.name, speculative_answers(&after));
     }
+    golden.finish();
 }
 
 /// 不查库：全部部署的全部批次里，每个 kernel 的 Input、执行与否、次数都相同；除目标模型的 `logits_reduce` 和单行遍里的 prefill 段，
 /// 每个原 slot 至少在一个部署里执行过。
 #[test]
 fn launches_match_original_arch() {
+    let mut golden = Golden::open("qwen4_exp/launches_match_original_arch");
     let bridge = PerfApiBridge::structure_only();
     let (mut run, mut seen) = (BTreeSet::new(), BTreeSet::new());
     for deployment in deployments() {
         let (before, after) = (deployment.build_original(false, &bridge), deployment.build_unison(false, &bridge));
         for (batch_name, batch) in batches(&deployment) {
             let [expected, actual] = deployment.evaluate_both(&before, &after, &batch);
-            assert_same_launches(&format!("{} {batch_name}", deployment.name), &expected, &actual);
+            let context = format!("{} {batch_name}", deployment.name);
+            golden.original(&context, &expected);
+            golden.check(&context, &actual);
             for (slot, metrics) in expected.tree.slots.iter().zip(&expected.slots) {
                 seen.insert(slot.name.clone());
                 if metrics.coverage.contains(CoverageFlags::NO_COVERAGE) {
@@ -229,6 +234,7 @@ fn launches_match_original_arch() {
     }
     let never_run: Vec<&String> = seen.difference(&run).collect();
     assert_eq!(never_run, ["qwen4.head.logits_reduce", "qwen4.mtp.recurrent.qsa.attention.attn_prefill_cfg", "qwen4.mtp.recurrent.qsa.indexer.logits_prefill"]);
+    golden.finish();
 }
 
 /// 两边拒绝同样的输入，理由相同；对照用的批次都接受。
@@ -264,6 +270,10 @@ fn check_input_matches_original_arch() {
         step(3, &[], vec![decode(900, 2)]),
         step(3, &[], vec![]),
     ];
+    let mut golden = Golden::open("qwen4_exp/check_input_matches_original_arch");
+    golden.original_answer("rejected inputs", accepted(&rejected, |input| before.check_input(input)));
+    golden.check_answer("rejected inputs", accepted(&rejected, |input| after.check_input(input)));
+    golden.finish();
     for input in &rejected {
         assert_eq!(after.check_input(input).unwrap_err(), before.check_input(input).unwrap_err());
     }
@@ -297,7 +307,7 @@ fn clipped_verifies_are_classed_per_mixer() {
 // ───────────────────────── 数值 ─────────────────────────
 
 /// 比较一个部署的全部批次，返回比较的次数。
-fn compare_metrics(deployment: &Deployment, bridge: &PerfApiBridge) -> usize {
+fn compare_metrics(deployment: &Deployment, bridge: &PerfApiBridge, golden: &mut Golden) -> usize {
     let (before, after) = (deployment.build_original(deployment.uses_corpus, bridge), deployment.build_unison(deployment.uses_corpus, bridge));
     let before_tree = before.cost_tree();
     let mut never_run: BTreeSet<usize> = (0..before_tree.n_slots()).collect();
@@ -306,8 +316,8 @@ fn compare_metrics(deployment: &Deployment, bridge: &PerfApiBridge) -> usize {
         let context = format!("{} {batch_name}", deployment.name);
         let [expected, actual] = deployment.evaluate_both(&before, &after, batch);
         assert!(expected.slots.iter().all(|slot| !slot.coverage.contains(CoverageFlags::NO_COVERAGE)), "{context}: 有 slot 没有 profile 行");
-        let idle = assert_same(&context, &expected, &actual);
-        assert!(idle.is_empty(), "{context}: 没执行的 slot 记的 Input 不同：{idle:?}");
+        golden.original(&context, &expected);
+        golden.check(&context, &actual);
         never_run.retain(|&slot| expected.slots[slot].m.time_ms == 0.0);
     }
     let never_run: Vec<&str> = never_run.into_iter().map(|slot| before_tree.slots[slot].name.as_str()).collect();
@@ -338,14 +348,16 @@ fn qwen4_exp_missing_profile_rows() {
 #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus"]
 fn qwen4_exp_metrics_match_original_arch() {
     let bridge = PerfApiBridge::new().unwrap();
+    let mut golden = Golden::open("qwen4_exp/qwen4_exp_metrics_match_original_arch");
     let mut compared = 0;
     for deployment in deployments() {
         if deployment.can_be_priced() && missing_rows(&deployment)[1].is_empty() {
-            compared += compare_metrics(&deployment, &bridge);
+            compared += compare_metrics(&deployment, &bridge, &mut golden);
         } else {
             println!("{}: 缺 profile 行或建不出，只比 Input", deployment.name);
         }
     }
+    golden.finish();
     println!("共 {compared} 次迭代");
 }
 

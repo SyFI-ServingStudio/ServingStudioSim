@@ -58,6 +58,12 @@ Raw pytest equivalents (when you need `-k` / `-x`): `uv run pytest -m gpu`,
 the libpython dir on `LD_LIBRARY_PATH` (the recipes set it; do the same by hand:
 `` LD_LIBRARY_PATH="$(uv run python -c 'import sysconfig;print(sysconfig.get_config_var("LIBDIR"))'):$LD_LIBRARY_PATH" uv run cargo test -p simulator --lib ``).
 
+## Arch goldens (hand-written arch = golden = Unison DSL)
+
+`tests/golden/arch/` freezes what the hand-written archs compute, per kernel. `just test-arch-golden [filter]` checks it (CPU,
+needs `profile.db`), `just update-arch-golden [filter]` re-records it and prints what changed. Run the check after changing a
+model, an op or `profile.db` rows. Format, re-recording and coverage: `tests/golden/arch/README.md`.
+
 ## Per-GPU goldens (hardware-dependent metrics)
 
 Modeled throughput and sim-speed depend on the GPU type (the cost model reads a

@@ -183,6 +183,10 @@ impl Dflash2Deployment {
             .call("moe.router.gate", kernels.router_gate)
             .call("kda.in_proj", kernels.kda_in_out_proj)
             .call("kda.o_proj", kernels.kda_in_out_proj);
+        if !self.moe.router_gate_once {
+            // Both calls are the same `GateLinear`, so both take its backend.
+            backends = backends.call("moe.router.gate_recompute", kernels.router_gate);
+        }
         if self.kda_gate_up_merged {
             backends = backends.call("kda.gate_b_proj", &["torch_bmm_packed_lhs"]);
         }

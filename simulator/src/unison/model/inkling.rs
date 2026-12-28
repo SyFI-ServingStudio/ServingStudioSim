@@ -370,6 +370,7 @@ mod tests {
     use crate::timing::expert_demand::ExpertDemand;
     use crate::timing::routing::RoutingDistribution;
     use crate::unison::model::arch_comparison::{config_file, contexts, group, hub_file, missing_profile_rows, ComparedDeployment};
+    use crate::unison::model::golden::Golden;
 
     const MAX_MODEL_LEN: u32 = 131_072;
 
@@ -429,6 +430,7 @@ mod tests {
 
     #[test]
     fn kernels_and_layouts_match_original_arch() {
+        let mut golden = Golden::open("inkling/kernels_and_layouts_match_original_arch");
         let bridge = PerfApiBridge::structure_only();
         for config in ["inkling_small_nvfp4.json", "inkling_nvfp4.json"] {
             let model = model(config);
@@ -436,31 +438,38 @@ mod tests {
                 for enable_expert_parallel in [true, false] {
                     for sizes in [capture_sizes(), Vec::new()] {
                         let name = format!("{config} tp{tp_size} ep={enable_expert_parallel} 捕获 {} 种", sizes.len());
-                        compare(&name, &model, &parallel(tp_size, enable_expert_parallel, sizes), &uniform(), &bridge).assert_same_structure();
+                        compare(&name, &model, &parallel(tp_size, enable_expert_parallel, sizes), &uniform(), &bridge).assert_same_structure(&mut golden);
                     }
                 }
             }
         }
+        golden.finish();
     }
 
     #[test]
     fn rejects_the_inputs_the_original_rejects() {
+        let mut golden = Golden::open("inkling/rejects_the_inputs_the_original_rejects");
         let deployment = compare("tp4", &model("inkling_small_nvfp4.json"), &parallel(4, true, capture_sizes()), &uniform(), &PerfApiBridge::structure_only());
-        deployment.assert_same_rejections(MAX_MODEL_LEN);
+        deployment.assert_same_rejections(&mut golden, MAX_MODEL_LEN);
+        golden.finish();
     }
 
     #[test]
     #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的语料"]
     fn inkling_metrics_match_original_arch() {
+        let mut golden = Golden::open("inkling/inkling_metrics_match_original_arch");
         let bridge = PerfApiBridge::new().unwrap();
-        (0..PUBLIC_DEPLOYMENTS.len()).for_each(|index| public(index, capture_sizes(), &bridge).assert_same_metrics(&batches()));
+        (0..PUBLIC_DEPLOYMENTS.len()).for_each(|index| public(index, capture_sizes(), &bridge).assert_same_metrics(&mut golden, &batches()));
+        golden.finish();
     }
 
     /// 没有捕获整图时（全 eager）走的是另一套条件。
     #[test]
     #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的语料"]
     fn inkling_eager_metrics_match_original_arch() {
-        public(0, Vec::new(), &PerfApiBridge::new().unwrap()).assert_same_metrics(&batches());
+        let mut golden = Golden::open("inkling/inkling_eager_metrics_match_original_arch");
+        public(0, Vec::new(), &PerfApiBridge::new().unwrap()).assert_same_metrics(&mut golden, &batches());
+        golden.finish();
     }
 
     #[test]

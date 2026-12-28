@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use super::batch::{BatchRules, EVERY_ROW, HEAD_POST_ROWS, HEAD_ROWS, LATE, RUNS, SCATTERS, SPLITS_AT_CUT};
-use super::comparison::{check_launches, compare, exact_totals, slot_keys, tree_from, active_keys, Evaluated};
+use super::comparison::{active_keys, check_launches, open_golden};
 use super::model::{DeepseekV41Model, Deployment};
 use crate::arch::config::ModelSpec;
 use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
@@ -15,6 +15,7 @@ use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe::{self as dp_arch, DeepInferEn
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::PerfApiBridge;
 use crate::unison::batch::{BatchStep, RowCountSource};
+use crate::unison::model::arch_comparison::{accepted_or_why, exact_totals, iterwise_answers, slot_keys, tree_from, Evaluated};
 
 pub(super) const GPU: &str = "NVIDIA B200";
 
@@ -229,9 +230,7 @@ fn batches(case: &Case) -> Vec<(String, UnifiedArchInput)> {
 }
 
 pub(super) fn evaluate(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInput) -> Evaluated {
-    let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
-    let total = model.eval_iter_with_inputs(input, &mut slots, &mut scratch, &mut inputs);
-    Evaluated { tree: tree_from(model.cost_log_manifest()), slots, inputs, total }
+    Evaluated::iterwise(model, tree_from(model.cost_log_manifest()), input)
 }
 
 // ───────────────────────── 结构 ─────────────────────────
@@ -239,24 +238,15 @@ pub(super) fn evaluate(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInpu
 /// DSL 的每个 slot 都有同样 (kind, config) 的原 slot；接受和拒绝的输入、KV 布局、rank 数相同。
 #[test]
 fn structure_matches_original_arch() {
+    let mut golden = open_golden("structure_matches_original_arch");
     let bridge = PerfApiBridge::structure_only();
     let demand = uniform_demand();
     for case in tensor_parallel_cases().into_iter().chain(data_parallel_cases()) {
         let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
-        let keys = |model: &dyn IterwiseUnifiedModel| slot_keys(&tree_from(model.cost_log_manifest())).into_iter().filter(|key| !key.starts_with("mega_moe ")).collect::<BTreeSet<_>>();
-        let (expected, actual) = (keys(before.as_ref()), keys(&after));
-        let added: Vec<_> = actual.difference(&expected).collect();
-        assert!(added.is_empty(), "{}: DSL 多出 {added:#?}", case.name);
-        println!("{}: slots {} → {}；只有原 arch 建了的 (kind, config)：", case.name, before.cost_log_manifest().slots.len(), after.compiled.n_slots());
-        expected.difference(&actual).for_each(|key| println!("    {}", key.chars().take(200).collect::<String>()));
-
-        assert_eq!(serde_json::to_value(before.kv_cache_layout()).unwrap(), serde_json::to_value(after.kv_cache_layout()).unwrap());
-        let shape = |model: &dyn IterwiseUnifiedModel| (model.gpus_per_replica(), model.num_attn_dp_groups(), model.num_attn_shards(), model.back_pass_window(), model.prefix_redistribution());
-        assert_eq!(shape(before.as_ref()), shape(&after), "{}", case.name);
-
-        for (name, batch) in batches(&case) {
-            assert_eq!((before.check_input(&batch), after.check_input(&batch)), (Ok(()), Ok(())), "{} {name}", case.name);
-        }
+        golden.original_kernels(case.name, &tree_from(before.cost_log_manifest()));
+        golden.check_no_other_kernels(case.name, after.compiled.tree());
+        golden.original_answer(case.name, iterwise_answers(before.as_ref()));
+        golden.check_answer(case.name, iterwise_answers(&after));
         let ranks = before.num_attn_dp_groups() as usize;
         let mut missing_group = input(vec![group(&[(0, 10)], &[]); ranks], None);
         missing_group.groups.pop();
@@ -269,10 +259,12 @@ fn structure_matches_original_arch() {
             input(vec![group(&[], &[0]); ranks], None),
             input(vec![group(&[], &[]); ranks], None),
         ];
-        for batch in &rejected {
-            assert_eq!(after.check_input(batch), before.check_input(batch), "{}", case.name);
-        }
+        let inputs: Vec<_> = batches(&case).into_iter().map(|(_, batch)| batch).chain(rejected).collect();
+        let context = format!("{} check_input", case.name);
+        golden.original_answer(&context, accepted_or_why(&inputs, |input| before.check_input(input)));
+        golden.check_answer(&context, accepted_or_why(&inputs, |input| after.check_input(input)));
     }
+    golden.finish();
 }
 
 // ───────────────────────── bounded replay ─────────────────────────
@@ -341,9 +333,9 @@ fn data_parallel_ranks_replay_their_own_rows() {
 
 // ───────────────────────── 数值 ─────────────────────────
 
-fn metrics_match(cases: Vec<Case>) {
+fn metrics_match(name: &str, cases: Vec<Case>) {
+    let mut golden = open_golden(name);
     let bridge = PerfApiBridge::new().unwrap();
-    let mut failures = Vec::new();
     for case in cases {
         let demand = corpus_demand(case.capture, 1);
         let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
@@ -351,10 +343,8 @@ fn metrics_match(cases: Vec<Case>) {
         for (name, batch) in batches(&case) {
             let context = format!("{} {name}", case.name);
             let (expected, actual) = (evaluate(before.as_ref(), &batch), evaluate(&after, &batch));
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compare(&context, &expected, &actual))) {
-                Ok(line) => println!("{line}"),
-                Err(_) => failures.push(context.clone()),
-            }
+            golden.original(&context, &expected);
+            golden.check(&context, &actual);
             let priced = ["decode_64", "decode_65_above_graph", "prefill_2048", "mixed", "mixed_large"].contains(&name.as_str()).then_some(&bridge);
             check_launches(&context, &after.compiled, &after.rules().iteration_batch(&batch).unwrap(), &actual, priced);
             let exact = exact_totals(&actual.tree.root, &actual.slots)[0];
@@ -366,19 +356,19 @@ fn metrics_match(cases: Vec<Case>) {
         println!("{}: slots {} → {}；批次没走到的 (kind, config) {}：{never:#?}", case.name, before.cost_log_manifest().slots.len(), after.compiled.n_slots(), never.len());
         assert!(never.is_empty(), "{}: 批次没有覆盖 {never:#?}", case.name);
     }
-    assert!(failures.is_empty(), "不一致：{failures:#?}");
+    golden.finish();
 }
 
 #[test]
 #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus"]
 fn v41_tensor_parallel_metrics_match() {
-    metrics_match(tensor_parallel_cases());
+    metrics_match("v41_tensor_parallel_metrics_match", tensor_parallel_cases());
 }
 
 #[test]
 #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus"]
 fn v41_data_parallel_metrics_match() {
-    metrics_match(data_parallel_cases());
+    metrics_match("v41_data_parallel_metrics_match", data_parallel_cases());
 }
 
 /// 两边在 profile.db 里缺哪些行（只数不测）。

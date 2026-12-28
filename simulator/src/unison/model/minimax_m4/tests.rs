@@ -1,10 +1,8 @@
-//! 对照原 arch：两边每个 slot 按 (L1 kind, config 的值, 这一迭代的 Input) 归类，每类里各 slot 的指标（逐位）和它一次迭代算几次
-//! （外层 Scale 的乘积）必须完全相同；再用同一套 f64 算法比较两棵 cost tree 的总和。slot 的名字和顺序可以不同。
+//! 对照原 arch，规则见 [`arch_comparison`](crate::unison::model::arch_comparison)，没执行的 slot 记的 Input 也相同。
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::json;
 
 use super::*;
 use crate::arch::contract::ArchGroupInput;
@@ -13,134 +11,9 @@ use crate::arch::minimax_m4_official::{OfficialStack, Plan};
 use crate::arch::minimax_m4_ep_moe_dspark::{self as original, expert_placement, MinimaxM4TargetModel};
 use crate::timing::expert_placement::SlotPlacement;
 use crate::arch::config::RoutingKind;
-use crate::timing::{CostNode, CostTree, CoverageFlags, FlatCostNode};
+use crate::unison::model::arch_comparison::{iterwise_answers, priced_or_structure, speculative_answers, tree_from, Evaluated};
+use crate::unison::model::golden::Golden;
 use crate::worklet::minimax_m4_attn_dcp_tp::DcpExchange;
-
-// ───────────────────────── 比较 ─────────────────────────
-
-/// 一个模型在一次迭代里的全部结果。
-pub(crate) struct Evaluated {
-    pub tree: CostTree,
-    pub slots: Vec<LeafMetrics>,
-    pub inputs: Vec<SlotInput>,
-    pub total: LeafMetrics,
-}
-
-/// manifest 里拍平的树还原成 cost tree（有的原 arch 只公开 manifest）。
-fn tree_from(manifest: CostManifest) -> CostTree {
-    fn node(manifest: &CostManifest, index: usize) -> CostNode {
-        let children = |range: &std::ops::Range<usize>| range.clone().map(|child| node(manifest, child)).collect::<Vec<_>>();
-        let plain = match &manifest.nodes[index] {
-            FlatCostNode::Leaf(slot) => CostNode::Leaf(*slot),
-            FlatCostNode::Sum { children: range } => CostNode::Sum(children(range)),
-            FlatCostNode::Max { overlap, children: range } => CostNode::Max { overlap: *overlap, children: children(range) },
-            FlatCostNode::Parallel { overlap, children: range } => CostNode::Parallel { overlap: *overlap, children: children(range) },
-            FlatCostNode::Scale { n, children: range } => CostNode::Scale { n: *n, child: Box::new(CostNode::Sum(children(range))) },
-        };
-        match &manifest.node_labels[index] {
-            Some(label) => CostNode::Labeled { label: label.clone(), child: Box::new(plain) },
-            None => plain,
-        }
-    }
-    CostTree { root: node(&manifest, 0), slots: manifest.slots }
-}
-
-/// 每个 slot 在一次迭代里算几次：外层所有 Scale 的乘积（Scale{0} 记 0）。
-fn slot_multipliers(tree: &CostTree) -> Vec<u32> {
-    fn walk(node: &CostNode, factor: u32, multipliers: &mut Vec<u32>) {
-        match node {
-            CostNode::Leaf(slot) => multipliers[*slot] = factor,
-            CostNode::Sum(children) | CostNode::Max { children, .. } | CostNode::Parallel { children, .. } => children.iter().for_each(|child| walk(child, factor, multipliers)),
-            CostNode::Scale { n, child } => walk(child, factor * n, multipliers),
-            CostNode::Labeled { child, .. } => walk(child, factor, multipliers),
-        }
-    }
-    let mut multipliers = vec![0; tree.n_slots()];
-    walk(&tree.root, 1, &mut multipliers);
-    multipliers
-}
-
-/// manifest 里的 Dim 是 {value, expression, bindings}：只留值。
-fn values(config: &Value) -> Value {
-    match config {
-        Value::Object(fields) if fields.contains_key("value") && fields.contains_key("bindings") => fields["value"].clone(),
-        Value::Object(fields) => Value::Object(fields.iter().map(|(key, field)| (key.clone(), values(field))).collect()),
-        Value::Array(items) => Value::Array(items.iter().map(values).collect()),
-        other => other.clone(),
-    }
-}
-
-/// slot 的 (kind, config 的值)。
-fn slot_keys(tree: &CostTree) -> Vec<String> {
-    tree.slots.iter().map(|slot| format!("{} {}", slot.kind, values(&slot.kernel_config))).collect()
-}
-
-/// (kind, config, Input) → 指标（Debug 输出：f32 的最短往返表示，等价于逐位）→ 次数。
-fn grouped(evaluated: &Evaluated) -> BTreeMap<String, BTreeMap<String, u32>> {
-    let mut groups: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
-    let tree = &evaluated.tree;
-    for (((key, multiplier), metrics), input) in slot_keys(tree).into_iter().zip(slot_multipliers(tree)).zip(&evaluated.slots).zip(&evaluated.inputs) {
-        let key = format!("{key} input={}", serde_json::to_value(input).unwrap());
-        *groups.entry(key).or_default().entry(format!("{metrics:?}")).or_insert(0) += multiplier;
-    }
-    groups
-}
-
-/// 用 f64 从 slot 算整棵树的 (time, flops, bytes)：Max 取最慢的孩子的时间，工作量相加。
-fn total_in_f64(evaluated: &Evaluated) -> [f64; 3] {
-    fn walk(node: &CostNode, slots: &[LeafMetrics]) -> [f64; 3] {
-        let sum = |children: &[CostNode]| children.iter().map(|child| walk(child, slots)).fold([0.0; 3], |sum, child| [0, 1, 2].map(|index| sum[index] + child[index]));
-        match node {
-            CostNode::Leaf(slot) => [slots[*slot].m.time_ms, slots[*slot].m.flops, slots[*slot].m.bytes].map(f64::from),
-            CostNode::Sum(children) => sum(children),
-            CostNode::Max { children, overlap } => {
-                assert_eq!(*overlap, 1.0);
-                let [_, flops, bytes] = sum(children);
-                [children.iter().map(|child| walk(child, slots)[0]).fold(0.0, f64::max), flops, bytes]
-            }
-            CostNode::Scale { n, child } => walk(child, slots).map(|value| value * f64::from(*n)),
-            CostNode::Labeled { child, .. } => walk(child, slots),
-            CostNode::Parallel { .. } => panic!("M4 没有异步窗口"),
-        }
-    }
-    walk(&evaluated.tree.root, &evaluated.slots)
-}
-
-/// 没有覆盖的 slot 的 kind 和 backend。
-fn missing(evaluated: &Evaluated) -> Vec<String> {
-    let mut missing: Vec<String> = evaluated.tree.slots.iter().zip(&evaluated.slots).zip(&evaluated.inputs)
-        .filter(|((_, metrics), _)| metrics.coverage.contains(CoverageFlags::NO_COVERAGE))
-        .map(|((slot, _), input)| format!("{} {} input={}", slot.kind, values(&slot.kernel_config), serde_json::to_value(input).unwrap()))
-        .collect();
-    missing.sort();
-    missing.dedup();
-    missing
-}
-
-/// 两边逐类相同，否则列出不同的类。priced 时打印总和。
-pub(crate) fn assert_same(context: &str, before: &Evaluated, after: &Evaluated, priced: bool) {
-    let (expected, actual) = (grouped(before), grouped(after));
-    let keys: std::collections::BTreeSet<&String> = expected.keys().chain(actual.keys()).collect();
-    let differences: Vec<String> = keys.into_iter()
-        .filter(|key| expected.get(*key) != actual.get(*key))
-        .map(|key| format!("  原 {:?}\n  新 {:?}\n    {}", expected.get(key), actual.get(key), key.chars().take(1500).collect::<String>()))
-        .collect();
-    assert!(differences.is_empty(), "{context}: {} 类 slot 不同：\n{}", differences.len(), differences.iter().take(12).cloned().collect::<Vec<_>>().join("\n"));
-    let (expected_total, actual_total) = (total_in_f64(before), total_in_f64(after));
-    for (index, metric) in ["time", "flops", "bytes"].iter().enumerate() {
-        let (expected, actual) = (expected_total[index], actual_total[index]);
-        assert!((expected - actual).abs() <= 1e-12 * expected.abs(), "{context} 总 {metric}: {expected} vs {actual}");
-    }
-    if priced {
-        assert!(expected_total[0] > 0.0, "{context}: 没有计到时间");
-    }
-    println!("{context:44} slots {:4} → {:4}  classes {:3}  f64 {:.9} ms  f32 {} → {} ms  flops {:.6e}  bytes {:.6e}  missing {}",
-        before.tree.n_slots(), after.tree.n_slots(), expected.len(), expected_total[0], before.total.m.time_ms, after.total.m.time_ms, expected_total[1], expected_total[2],
-        missing(before).len());
-    if priced {
-        missing(before).iter().for_each(|row| println!("    MISS {}", row.chars().take(700).collect::<String>()));
-    }
-}
 
 // ───────────────────────── 部署 ─────────────────────────
 
@@ -332,48 +205,49 @@ pub(crate) fn iterwise_input(groups: Vec<ArchGroupInput>, broadcasts: Vec<u32>) 
 }
 
 pub(crate) fn evaluate_iterwise(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInput) -> Evaluated {
-    let tree = tree_from(model.cost_log_manifest());
-    let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
-    model.check_input(input).unwrap();
-    let total = model.eval_iter_with_inputs(input, &mut slots, &mut scratch, &mut inputs);
+    let evaluated = Evaluated::iterwise(model, tree_from(model.cost_log_manifest()), input);
     // 不记 Input 的求值给同样的指标。
     let (mut plain_slots, mut plain_scratch) = (Vec::new(), Vec::new());
-    assert_eq!(format!("{:?}", model.eval_iter(input, &mut plain_slots, &mut plain_scratch)), format!("{total:?}"));
-    Evaluated { tree, slots, inputs, total }
+    assert_eq!(format!("{:?}", model.eval_iter(input, &mut plain_slots, &mut plain_scratch)), format!("{:?}", evaluated.total));
+    evaluated
 }
 
 pub(crate) fn evaluate_speculative(model: &dyn SpeculativeUnifiedModel, input: &SpeculativeArchInput) -> Evaluated {
-    let tree = tree_from(model.cost_log_manifest());
-    let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
     model.check_input(input).unwrap();
-    let total = model.eval_speculative_iter_with_inputs(input, &mut slots, &mut scratch, &mut inputs);
+    let evaluated = Evaluated::new(tree_from(model.cost_log_manifest()), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(input, slots, scratch, inputs));
     let (mut plain_slots, mut plain_scratch) = (Vec::new(), Vec::new());
-    assert_eq!(format!("{:?}", model.eval_speculative_iter(input, &mut plain_slots, &mut plain_scratch)), format!("{total:?}"));
-    Evaluated { tree, slots, inputs, total }
+    assert_eq!(format!("{:?}", model.eval_speculative_iter(input, &mut plain_slots, &mut plain_scratch)), format!("{:?}", evaluated.total));
+    evaluated
 }
 
-fn compare_deployments(deployments: Vec<(String, MinimaxM4Parallel)>, bridge: &PerfApiBridge, priced: bool) {
+fn compare_deployments(golden: &mut Golden, deployments: Vec<(String, MinimaxM4Parallel)>, bridge: &PerfApiBridge) {
     for (name, parallel) in deployments {
         let draft_tokens = parallel.draft_tokens;
         let decode_only = matches!(parallel.attention, AttentionPlacement::DecodeContextParallel { .. });
-        let Some((before, after)) = build_both(&name, &parallel, LayerFolding::AllIdentical, bridge) else { continue };
-        let json = |value: Value| value.to_string();
-        assert_eq!(json(serde_json::to_value(before.kv_cache_layout()).unwrap()), json(serde_json::to_value(SpeculativeUnifiedModel::kv_cache_layout(&after)).unwrap()), "{name} KV");
-        assert_eq!(json(serde_json::to_value(before.handoff_receiver_layout()).unwrap()), json(serde_json::to_value(after.handoff_receiver_layout()).unwrap()), "{name} handoff");
-        assert_eq!(format!("{:?}", before.weight_layout()), format!("{:?}", SpeculativeUnifiedModel::weight_layout(&after)), "{name} weights");
-        assert_eq!((before.gpus_per_replica(), before.num_attn_dp_groups(), before.num_attn_shards(), before.max_model_len()),
-            (SpeculativeUnifiedModel::gpus_per_replica(&after), SpeculativeUnifiedModel::num_attn_dp_groups(&after), SpeculativeUnifiedModel::num_attn_shards(&after), after.max_model_len()));
-        let before_target = (draft_tokens == 0).then(|| build_both(&name, &parallel, LayerFolding::AllIdentical, bridge).expect("刚建过").0).map(MinimaxM4TargetModel);
+        let build = |bridge: &PerfApiBridge| build_both(&name, &parallel, LayerFolding::AllIdentical, bridge);
+        let (before, after) = priced_or_structure(&name, bridge, build);
+        let context = format!("{name} k={draft_tokens}");
+        golden.original_answer(&context, speculative_answers(&before));
+        golden.check_answer(&context, speculative_answers(&after));
+        let before_target = (draft_tokens == 0).then(|| MinimaxM4TargetModel(priced_or_structure(&name, bridge, build).0));
+        if let Some(before_target) = &before_target {
+            let context = format!("{context} iterwise");
+            golden.original_answer(&context, iterwise_answers(before_target));
+            golden.check_answer(&context, iterwise_answers(&after));
+        }
         for (batch_name, pattern) in batches(draft_tokens, decode_only) {
             let context = format!("{name} k={draft_tokens} {batch_name}");
             let groups = groups_of(&pattern, parallel.attn_dp_groups());
             let input = speculative_input(&groups, draft_tokens);
             let expected = evaluate_speculative(&before, &input);
-            assert_same(&context, &expected, &evaluate_speculative(&after, &input), priced);
+            golden.original(&context, &expected);
+            golden.check(&context, &evaluate_speculative(&after, &input));
             if let Some(before_target) = &before_target {
                 let input = iterwise_input(groups.iter().map(Group::iterwise).collect(), vec![]);
                 let expected = evaluate_iterwise(before_target, &input);
-                assert_same(&format!("{context} iterwise"), &expected, &evaluate_iterwise(&after, &input), priced);
+                let context = format!("{context} iterwise");
+                golden.original(&context, &expected);
+                golden.check(&context, &evaluate_iterwise(&after, &input));
             }
         }
     }
@@ -383,52 +257,66 @@ fn compare_deployments(deployments: Vec<(String, MinimaxM4Parallel)>, bridge: &P
 
 #[test]
 fn tensor_parallel_structure_matches_original() {
+    let mut golden = Golden::open("minimax_m4/tensor_parallel_structure_matches_original");
     let bridge = PerfApiBridge::structure_only();
-    compare_deployments(tensor_parallel_deployments(0), &bridge, false);
-    compare_deployments(tensor_parallel_deployments(7), &bridge, false);
-    compare_deployments(tensor_parallel_deployments(3), &bridge, false);
+    compare_deployments(&mut golden, tensor_parallel_deployments(0), &bridge);
+    compare_deployments(&mut golden, tensor_parallel_deployments(7), &bridge);
+    compare_deployments(&mut golden, tensor_parallel_deployments(3), &bridge);
+    golden.finish();
 }
 
 #[test]
 #[ignore = "需要 profile_db：PYTHONPATH=<worktree> cargo test --lib unison::model::minimax_m4 -- --ignored"]
 fn tensor_parallel_metrics_match_original_without_draft() {
-    compare_deployments(tensor_parallel_deployments(0), &PerfApiBridge::new().unwrap(), true);
+    let mut golden = Golden::open("minimax_m4/tensor_parallel_metrics_match_original_without_draft");
+    compare_deployments(&mut golden, tensor_parallel_deployments(0), &PerfApiBridge::new().unwrap());
+    golden.finish();
 }
 
 #[test]
 #[ignore = "需要 profile_db"]
 fn tensor_parallel_metrics_match_original_with_draft() {
-    compare_deployments(tensor_parallel_deployments(7), &PerfApiBridge::new().unwrap(), true);
+    let mut golden = Golden::open("minimax_m4/tensor_parallel_metrics_match_original_with_draft");
+    compare_deployments(&mut golden, tensor_parallel_deployments(7), &PerfApiBridge::new().unwrap());
+    golden.finish();
 }
 
 #[test]
 fn data_parallel_structure_matches_original() {
+    let mut golden = Golden::open("minimax_m4/data_parallel_structure_matches_original");
     let bridge = PerfApiBridge::structure_only();
-    compare_deployments(data_parallel_deployments(0), &bridge, false);
-    compare_deployments(data_parallel_deployments(7), &bridge, false);
+    compare_deployments(&mut golden, data_parallel_deployments(0), &bridge);
+    compare_deployments(&mut golden, data_parallel_deployments(7), &bridge);
+    golden.finish();
 }
 
 #[test]
 #[ignore = "需要 profile_db"]
 fn data_parallel_metrics_match_original() {
+    let mut golden = Golden::open("minimax_m4/data_parallel_metrics_match_original");
     let bridge = PerfApiBridge::new().unwrap();
-    compare_deployments(data_parallel_deployments(0), &bridge, true);
-    compare_deployments(data_parallel_deployments(7), &bridge, true);
+    compare_deployments(&mut golden, data_parallel_deployments(0), &bridge);
+    compare_deployments(&mut golden, data_parallel_deployments(7), &bridge);
+    golden.finish();
 }
 
 #[test]
 fn owner_structure_matches_original() {
+    let mut golden = Golden::open("minimax_m4/owner_structure_matches_original");
     let bridge = PerfApiBridge::structure_only();
-    compare_deployments(owner_deployments(0), &bridge, false);
-    compare_deployments(owner_deployments(7), &bridge, false);
+    compare_deployments(&mut golden, owner_deployments(0), &bridge);
+    compare_deployments(&mut golden, owner_deployments(7), &bridge);
+    golden.finish();
 }
 
 #[test]
 #[ignore = "需要 profile_db"]
 fn owner_metrics_match_original() {
+    let mut golden = Golden::open("minimax_m4/owner_metrics_match_original");
     let bridge = PerfApiBridge::new().unwrap();
-    compare_deployments(owner_deployments(0), &bridge, true);
-    compare_deployments(owner_deployments(7), &bridge, true);
+    compare_deployments(&mut golden, owner_deployments(0), &bridge);
+    compare_deployments(&mut golden, owner_deployments(7), &bridge);
+    golden.finish();
 }
 
 fn decode_context_parallel_deployments() -> Vec<(String, MinimaxM4Parallel)> {
@@ -438,17 +326,21 @@ fn decode_context_parallel_deployments() -> Vec<(String, MinimaxM4Parallel)> {
 
 #[test]
 fn decode_context_parallel_structure_matches_original() {
-    compare_deployments(decode_context_parallel_deployments(), &PerfApiBridge::structure_only(), false);
+    let mut golden = Golden::open("minimax_m4/decode_context_parallel_structure_matches_original");
+    compare_deployments(&mut golden, decode_context_parallel_deployments(), &PerfApiBridge::structure_only());
+    golden.finish();
 }
 
 #[test]
 #[ignore = "需要 profile_db"]
 fn decode_context_parallel_metrics_match_original() {
-    compare_deployments(decode_context_parallel_deployments(), &PerfApiBridge::new().unwrap(), true);
+    let mut golden = Golden::open("minimax_m4/decode_context_parallel_metrics_match_original");
+    compare_deployments(&mut golden, decode_context_parallel_deployments(), &PerfApiBridge::new().unwrap());
+    golden.finish();
 }
 
 /// context-parallel prefill：chunk 数、广播的前缀、比 rank 少的行（有 rank 和投影组是空的）。
-fn compare_context_parallel(bridge: &PerfApiBridge, priced: bool) {
+fn compare_context_parallel(golden: &mut Golden, bridge: &PerfApiBridge) {
     let inputs: Vec<(&str, Vec<(u32, u32)>, Vec<u32>)> = vec![
         ("one_full_chunk", vec![(0, 8192)], vec![]),
         ("long_prefix_broadcast", vec![(500_000, 8000)], vec![500_000]),
@@ -461,13 +353,16 @@ fn compare_context_parallel(bridge: &PerfApiBridge, priced: bool) {
         for prologue in [AttentionPrologue::Fused, AttentionPrologue::Separate] {
             let parallel = MinimaxM4Parallel { attention_prologue: prologue, ..context_parallel(tp) };
             let name = format!("cp8_tp{tp}_{prologue:?}");
-            let Some((before, after)) = build_both(&name, &parallel, LayerFolding::AllIdentical, bridge) else { continue };
+            let (before, after) = priced_or_structure(&name, bridge, |bridge| build_both(&name, &parallel, LayerFolding::AllIdentical, bridge));
             let before = MinimaxM4TargetModel(before);
-            assert_eq!(before.prefix_redistribution(), after.prefix_redistribution());
+            golden.original_answer(&name, iterwise_answers(&before));
+            golden.check_answer(&name, iterwise_answers(&after));
             for (batch_name, prefills, broadcasts) in &inputs {
                 let input = iterwise_input(vec![Group { prefills: prefills.clone(), decodes: vec![] }.iterwise()], broadcasts.clone());
                 let expected = evaluate_iterwise(&before, &input);
-                assert_same(&format!("{name} {batch_name}"), &expected, &evaluate_iterwise(&after, &input), priced);
+                let context = format!("{name} {batch_name}");
+                golden.original(&context, &expected);
+                golden.check(&context, &evaluate_iterwise(&after, &input));
             }
         }
     }
@@ -475,30 +370,37 @@ fn compare_context_parallel(bridge: &PerfApiBridge, priced: bool) {
 
 #[test]
 fn context_parallel_structure_matches_original() {
-    compare_context_parallel(&PerfApiBridge::structure_only(), false);
+    let mut golden = Golden::open("minimax_m4/context_parallel_structure_matches_original");
+    compare_context_parallel(&mut golden, &PerfApiBridge::structure_only());
+    golden.finish();
 }
 
 #[test]
 #[ignore = "需要 profile_db"]
 fn context_parallel_metrics_match_original() {
-    compare_context_parallel(&PerfApiBridge::new().unwrap(), true);
+    let mut golden = Golden::open("minimax_m4/context_parallel_metrics_match_original");
+    compare_context_parallel(&mut golden, &PerfApiBridge::new().unwrap());
+    golden.finish();
 }
 
 /// Prefixes read from the host tiers: every target-only deployment declares the original's redistribution, gathers the same bytes
 /// in the same pieces, and rejects the same reads.
-fn compare_tier_reads(bridge: &PerfApiBridge, priced: bool) {
+fn compare_tier_reads(golden: &mut Golden, bridge: &PerfApiBridge) {
     let deployments = tensor_parallel_deployments(0).into_iter().chain(data_parallel_deployments(0)).chain(owner_deployments(0));
     for (name, parallel) in deployments {
-        let Some((before, after)) = build_both(&name, &parallel, LayerFolding::AllIdentical, bridge) else { continue };
+        let (before, after) = priced_or_structure(&name, bridge, |bridge| build_both(&name, &parallel, LayerFolding::AllIdentical, bridge));
         let before = MinimaxM4TargetModel(before);
-        assert_eq!(before.prefix_redistribution(), after.prefix_redistribution(), "{name}");
+        golden.original_answer(&name, iterwise_answers(&before));
+        golden.check_answer(&name, iterwise_answers(&after));
         let chunk = Group { prefills: vec![(200_000, 4096)], decodes: vec![] }.iterwise();
         let input = |reads: &[u32]| iterwise_input(vec![chunk.clone(); usize::from(parallel.attn_dp_groups())], reads.to_vec());
-        let redistributes = before.prefix_redistribution() != PrefixRedistribution::None;
+        let redistributes = after.prefix_redistribution() != PrefixRedistribution::None;
         // 200_000 tokens are more than one 2^28-byte piece per rank at TP8 and below.
         let accepted: &[&[u32]] = if redistributes { &[&[], &[100_000], &[200_000], &[200_000, 7, 100_000]] } else { &[&[]] };
         for reads in accepted {
-            assert_same(&format!("{name} tier reads {reads:?}"), &evaluate_iterwise(&before, &input(reads)), &evaluate_iterwise(&after, &input(reads)), priced);
+            let context = format!("{name} tier reads {reads:?}");
+            golden.original(&context, &evaluate_iterwise(&before, &input(reads)));
+            golden.check(&context, &evaluate_iterwise(&after, &input(reads)));
         }
         let rejected: &[&[u32]] = if redistributes { &[&[200_001], &[7, 200_001]] } else { &[&[0], &[100_000]] };
         for reads in rejected {
@@ -509,17 +411,21 @@ fn compare_tier_reads(bridge: &PerfApiBridge, priced: bool) {
 
 #[test]
 fn tier_reads_match_original() {
-    compare_tier_reads(&PerfApiBridge::structure_only(), false);
+    let mut golden = Golden::open("minimax_m4/tier_reads_match_original");
+    compare_tier_reads(&mut golden, &PerfApiBridge::structure_only());
+    golden.finish();
 }
 
 #[test]
 #[ignore = "needs profile_db"]
 fn tier_read_metrics_match_original() {
-    compare_tier_reads(&PerfApiBridge::new().unwrap(), true);
+    let mut golden = Golden::open("minimax_m4/tier_read_metrics_match_original");
+    compare_tier_reads(&mut golden, &PerfApiBridge::new().unwrap());
+    golden.finish();
 }
 
 /// 流水线：每个 stage 和整条流水线。报告的部署是 pp1dp8、pp2dp4、pp4dp2、pp8dp1、pp1dp1；pp3 有除不尽的层。
-fn compare_pipelines(bridge: &PerfApiBridge, priced: bool) {
+fn compare_pipelines(golden: &mut Golden, bridge: &PerfApiBridge) {
     let chunks = |chunks: &[(u32, u32)]| Group { prefills: chunks.to_vec(), decodes: vec![] }.iterwise();
     let microbatches = [
         ("full", vec![chunks(&[(4096, 8192)])]),
@@ -534,24 +440,26 @@ fn compare_pipelines(bridge: &PerfApiBridge, priced: bool) {
         let target = original::build(name.clone(), &model, &draft, parallel.clone(), &demand, bridge).unwrap();
         let before = original::pp::Pipeline::new(target, &model, stage_count).unwrap();
         let after = pipeline::Pipeline::build(name.clone(), &model, &draft, parallel, &demand, stage_count, LayerFolding::AllIdentical, bridge).unwrap();
-        assert_eq!((before.pp_size(), before.activation_bytes_per_token()), (after.pp_size(), after.activation_bytes_per_token()));
-        assert_eq!(format!("{:?}", before.pipeline_kv_shares()), format!("{:?}", after.pipeline_kv_shares()));
-        assert_eq!(format!("{:?}", before.pipeline_kv_cache_layout()), format!("{:?}", after.pipeline_kv_cache_layout()));
+        golden.original_answer(&name, json!([before.pp_size(), before.activation_bytes_per_token(), before.pipeline_kv_cache_layout(), format!("{:?}", before.pipeline_kv_shares())]));
+        golden.check_answer(&name, json!([after.pp_size(), after.activation_bytes_per_token(), after.pipeline_kv_cache_layout(), format!("{:?}", after.pipeline_kv_shares())]));
         let mut models: Vec<(String, &original::pp::Model, &pipeline::PipelineModel)> = before.stages().iter().zip(after.stages()).enumerate()
             .map(|(index, (before, after))| (format!("{name} stage{index}"), before.as_ref(), after.as_ref())).collect();
         models.push((format!("{name} whole"), &before.whole, &after.whole));
         for (context, before, after) in models {
-            assert_eq!(format!("{:?}", before.weight_layout()), format!("{:?}", after.weight_layout()), "{context}");
-            assert_eq!(format!("{:?}", before.kv_cache_layout()), format!("{:?}", after.kv_cache_layout()), "{context}");
-            assert_eq!((before.gpus_per_replica(), before.num_attn_dp_groups(), before.num_attn_shards()), (after.gpus_per_replica(), after.num_attn_dp_groups(), after.num_attn_shards()));
+            golden.original_answer(&context, iterwise_answers(before));
+            golden.check_answer(&context, iterwise_answers(after));
             if !context.ends_with("whole") {
-                let root = |tree: CostTree| match tree.root { CostNode::Labeled { label, .. } => label, _ => panic!("{context} 的根没有标签") };
-                assert_eq!(root(tree_from(before.cost_log_manifest())), root(tree_from(after.cost_log_manifest())));
+                let label = format!("{context} label");
+                golden.original_answer(&label, &before.cost_log_manifest().node_labels[0]);
+                golden.check_answer(&label, &after.cost_log_manifest().node_labels[0]);
             }
             for (batch_name, pattern) in &microbatches {
                 let input = iterwise_input((0..usize::from(dp)).map(|index| pattern[index % pattern.len()].clone()).collect(), vec![]);
-                assert_eq!(before.pipeline_send_bytes(&input), after.pipeline_send_bytes(&input), "{context}");
-                assert_same(&format!("{context} {batch_name}"), &evaluate_iterwise(before, &input), &evaluate_iterwise(after, &input), priced);
+                let context = format!("{context} {batch_name}");
+                golden.original_answer(&context, before.pipeline_send_bytes(&input));
+                golden.check_answer(&context, after.pipeline_send_bytes(&input));
+                golden.original(&context, &evaluate_iterwise(before, &input));
+                golden.check(&context, &evaluate_iterwise(after, &input));
             }
             let decode = iterwise_input(vec![Group { prefills: vec![], decodes: vec![(100, 1)] }.iterwise(); usize::from(dp)], vec![]);
             let too_many = iterwise_input(vec![chunks(&[(0, max_batch_tokens + 1)]); usize::from(dp)], vec![]);
@@ -566,17 +474,21 @@ fn compare_pipelines(bridge: &PerfApiBridge, priced: bool) {
 
 #[test]
 fn pipeline_structure_matches_original() {
-    compare_pipelines(&PerfApiBridge::structure_only(), false);
+    let mut golden = Golden::open("minimax_m4/pipeline_structure_matches_original");
+    compare_pipelines(&mut golden, &PerfApiBridge::structure_only());
+    golden.finish();
 }
 
 #[test]
 #[ignore = "需要 profile_db"]
 fn pipeline_metrics_match_original() {
-    compare_pipelines(&PerfApiBridge::new().unwrap(), true);
+    let mut golden = Golden::open("minimax_m4/pipeline_metrics_match_original");
+    compare_pipelines(&mut golden, &PerfApiBridge::new().unwrap());
+    golden.finish();
 }
 
 /// 官方的两张图：报告的部署（TP7 最多 64 个请求、5125 页），加请求数上限不在区间边界上、页池比请求数小和 1 个请求的图。
-fn compare_official(stack: OfficialStack, bridge: &PerfApiBridge, priced: bool) {
+fn compare_official(golden: &mut Golden, stack: OfficialStack, bridge: &PerfApiBridge) {
     let config = |file: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
     let is_dcp = stack == OfficialStack::Dcp8;
     // (最多几个请求, 页数, 用报告的专家热度文件, 上下文上限)
@@ -593,21 +505,19 @@ fn compare_official(stack: OfficialStack, bridge: &PerfApiBridge, priced: bool) 
         };
         let name = format!("{}_r{max_requests}", stack.name());
         let (target, draft) = (config("model/config/minimax_m4.json"), config("model/config/minimax_m4_dspark.json"));
-        let before = crate::arch::minimax_m4_official::build(&name, "B300-SXM-288GB", &target, &draft, plan(), 7, bridge);
-        let after = official::build(&name, "B300-SXM-288GB", &target, &draft, plan(), 7, bridge);
-        let (before, after) = match (before, after) {
-            (Ok(before), Ok(after)) => (before, after),
-            // 都缺行；建 kernel 的顺序不同，先碰到的那一行可以不同。
-            (Err(before), Err(after)) if [&before, &after].iter().all(|error| matches!(error.downcast_ref(), Some(BuildError::MissingEntry { .. }))) => {
-                println!("{name} 建不出来（原 arch 同）：原 {before}；新 {after}");
-                continue;
+        let (before, after) = priced_or_structure(&name, bridge, |bridge| {
+            let before = crate::arch::minimax_m4_official::build(&name, "B300-SXM-288GB", &target, &draft, plan(), 7, bridge);
+            let after = official::build(&name, "B300-SXM-288GB", &target, &draft, plan(), 7, bridge);
+            match (before, after) {
+                (Ok(before), Ok(after)) => Some((before, after)),
+                // 都缺行；建 kernel 的顺序不同，先碰到的那一行可以不同。
+                (Err(before), Err(after)) if [&before, &after].iter().all(|error| matches!(error.downcast_ref(), Some(BuildError::MissingEntry { .. }))) => None,
+                (before, after) => panic!("{name}: 原 {:?} 新 {:?}", before.err(), after.err()),
             }
-            (before, after) => panic!("{name}: 原 {:?} 新 {:?}", before.err(), after.err()),
-        };
-        assert_eq!(format!("{:?}", before.kv_cache_layout()), format!("{:?}", after.kv_cache_layout()));
-        assert_eq!(format!("{:?}", before.weight_layout()), format!("{:?}", after.weight_layout()));
-        assert_eq!((before.gpus_per_replica(), before.num_attn_shards(), before.num_attn_dp_groups(), before.max_running_requests(), before.max_model_len()),
-            (after.gpus_per_replica(), after.num_attn_shards(), after.num_attn_dp_groups(), after.max_running_requests(), after.max_model_len()));
+        });
+        let name = format!("{name}{}", if popularity { "" } else { "_uniform" });
+        golden.original_answer(&name, speculative_answers(&before));
+        golden.check_answer(&name, speculative_answers(&after));
         let step = |appends: &[u32], decodes: &[(u32, u32, u32)]| {
             let mut group = Group { prefills: appends.iter().map(|&prefix| (prefix, 1)).collect(), decodes: decodes.iter().map(|&(history, rows, _)| (history + rows, rows)).collect() }.speculative();
             group.decode_requests.iter_mut().zip(decodes).for_each(|(request, decode)| request.committed_rows = decode.2);
@@ -630,7 +540,9 @@ fn compare_official(stack: OfficialStack, bridge: &PerfApiBridge, priced: bool) 
             }
         }
         for (batch_name, input) in &inputs {
-            assert_same(&format!("{name}{} {batch_name}", if popularity { "" } else { "_uniform" }), &evaluate_speculative(&before, input), &evaluate_speculative(&after, input), priced);
+            let context = format!("{name} {batch_name}");
+            golden.original(&context, &evaluate_speculative(&before, input));
+            golden.check(&context, &evaluate_speculative(&after, input));
         }
         let mut prefill = step(&[], &[(5, 8, 1)]);
         prefill.groups[0].prefill_chunk_pairs.push((100, 64));
@@ -647,21 +559,27 @@ fn compare_official(stack: OfficialStack, bridge: &PerfApiBridge, priced: bool) 
 
 #[test]
 fn official_structure_matches_original() {
+    let mut golden = Golden::open("minimax_m4/official_structure_matches_original");
     let bridge = PerfApiBridge::structure_only();
-    compare_official(OfficialStack::Dcp8, &bridge, false);
-    compare_official(OfficialStack::Tp7Batch, &bridge, false);
+    compare_official(&mut golden, OfficialStack::Dcp8, &bridge);
+    compare_official(&mut golden, OfficialStack::Tp7Batch, &bridge);
+    golden.finish();
 }
 
 #[test]
 #[ignore = "需要 profile_db"]
 fn official_dcp8_metrics_match_original() {
-    compare_official(OfficialStack::Dcp8, &PerfApiBridge::new().unwrap(), true);
+    let mut golden = Golden::open("minimax_m4/official_dcp8_metrics_match_original");
+    compare_official(&mut golden, OfficialStack::Dcp8, &PerfApiBridge::new().unwrap());
+    golden.finish();
 }
 
 #[test]
 #[ignore = "需要 profile_db"]
 fn official_tp7_metrics_match_original() {
-    compare_official(OfficialStack::Tp7Batch, &PerfApiBridge::new().unwrap(), true);
+    let mut golden = Golden::open("minimax_m4/official_tp7_metrics_match_original");
+    compare_official(&mut golden, OfficialStack::Tp7Batch, &PerfApiBridge::new().unwrap());
+    golden.finish();
 }
 
 /// 两种折叠只差 cost tree 的形状。
@@ -671,7 +589,10 @@ fn layer_folding_keeps_the_work() {
     let parallel = tensor_parallel(8, 7, 8192);
     let input = speculative_input(&[Group { prefills: vec![(10, 90)], decodes: decodes(4, 300, 8) }], 7);
     let (before, adjacent) = build_both("tp8_adjacent", &parallel, LayerFolding::AdjacentIdentical, &bridge).unwrap();
-    assert_same("tp8_adjacent", &evaluate_speculative(&before, &input), &evaluate_speculative(&adjacent, &input), false);
+    let mut golden = Golden::open("minimax_m4/layer_folding_keeps_the_work");
+    golden.original("tp8_adjacent", &evaluate_speculative(&before, &input));
+    golden.check("tp8_adjacent", &evaluate_speculative(&adjacent, &input));
+    golden.finish();
 }
 
 /// 两边拒绝同样的输入和部署。

@@ -136,7 +136,7 @@ pub fn build(model_name: String, model: &ModelCfg, parallel: &DenseTpParallel, b
 }
 
 /// 对照原 arch：同一模型、同一 TP 度，slot 逐个比较 名字、L1 kind、config（含 `Dim` 公式来源），
-/// 再比较每迭代每个 slot 的 Input、time/flops/bytes 和总和。
+/// 再比较每迭代执行的 kernel 的 Input、time/flops/bytes 和总和。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +145,8 @@ mod tests {
     use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
     use crate::arch::llama3_dense_tp as original;
     use crate::unison::batch::BatchPredicate;
+    use crate::unison::model::arch_comparison::{iterwise_answers, tree_from, Evaluated};
+    use crate::unison::model::golden::Golden;
 
     const GPU: &str = "NVIDIA H200";
     const TP_SIZES: [u16; 4] = [1, 2, 4, 8];
@@ -163,15 +165,20 @@ mod tests {
 
     #[test]
     fn slots_match_original_arch() {
+        let mut golden = Golden::open("llama3_dense_tp/slots_match_original_arch");
         let bridge = PerfApiBridge::structure_only();
         for tp_size in TP_SIZES {
             let (before, after) = build_both(tp_size, &bridge);
-            let (before, after) = (before.cost_log_manifest().slots, after.cost_log_manifest().slots);
-            assert_eq!(before.len(), after.len(), "tp={tp_size} slot 数不同");
-            for (index, (expected, actual)) in before.iter().zip(&after).enumerate() {
-                assert_eq!(expected, actual, "tp={tp_size} slot {index}");
-            }
+            let context = format!("tp={tp_size}");
+            golden.original_kernels(&context, &tree_from(before.cost_log_manifest()));
+            golden.check_kernels(&context, after.forward.tree());
+            golden.original_answer(&context, iterwise_answers(&before));
+            golden.check_answer(&context, iterwise_answers(&after));
+            // Slot by slot, with the names and the formulas behind the config values.
+            golden.original_answer(&format!("{context} slots"), before.cost_log_manifest().slots);
+            golden.check_answer(&format!("{context} slots"), after.cost_log_manifest().slots);
         }
+        golden.finish();
     }
 
     #[test]
@@ -212,33 +219,17 @@ mod tests {
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
     fn metrics_match_original_arch() {
+        let mut golden = Golden::open("llama3_dense_tp/metrics_match_original_arch");
         let bridge = PerfApiBridge::new().unwrap();
         for tp_size in TP_SIZES {
             let (before, after) = build_both(tp_size, &bridge);
             for (batch_name, batch) in batches() {
-                let (mut before_slots, mut after_slots) = (Vec::new(), Vec::new());
-                let (mut before_inputs, mut after_inputs) = (Vec::new(), Vec::new());
-                let mut scratch = Vec::new();
-                let before_total = before.eval_iter_with_inputs(&batch, &mut before_slots, &mut scratch, &mut before_inputs);
-                let after_total = after.eval_iter_with_inputs(&batch, &mut after_slots, &mut scratch, &mut after_inputs);
-                let names = before.cost_log_manifest().slots;
-                for (index, name) in names.iter().enumerate() {
-                    let context = format!("tp={tp_size} {batch_name} slot {index} {}", name.name);
-                    assert_eq!(serde_json::to_string(&before_inputs[index]).unwrap(), serde_json::to_string(&after_inputs[index]).unwrap(), "{context} Input");
-                    let (expected, actual) = (before_slots[index], after_slots[index]);
-                    assert_eq!(expected.m.time_ms, actual.m.time_ms, "{context} time");
-                    assert_eq!(expected.m.flops, actual.m.flops, "{context} flops");
-                    assert_eq!(expected.m.bytes, actual.m.bytes, "{context} bytes");
-                    assert_eq!(expected.backend_index, actual.backend_index, "{context} backend");
-                }
-                let relative = |expected: f32, actual: f32| ((expected - actual) / expected.max(f32::MIN_POSITIVE)).abs();
-                assert!(relative(before_total.m.time_ms, after_total.m.time_ms) < 1e-6, "tp={tp_size} {batch_name} 总时间 {} vs {}", before_total.m.time_ms, after_total.m.time_ms);
-                assert!(relative(before_total.m.flops, after_total.m.flops) < 1e-6, "tp={tp_size} {batch_name} 总 flops");
-                assert!(relative(before_total.m.bytes, after_total.m.bytes) < 1e-6, "tp={tp_size} {batch_name} 总 bytes");
-                println!("tp={tp_size} {batch_name:8} {} slots  time {:.4} ms  flops {:.3e}  bytes {:.3e}",
-                    names.len(), after_total.m.time_ms, after_total.m.flops, after_total.m.bytes);
+                let context = format!("tp={tp_size} {batch_name}");
+                golden.original(&context, &Evaluated::iterwise(&before, tree_from(before.cost_log_manifest()), &batch));
+                golden.check(&context, &Evaluated::iterwise(&after, after.forward.tree().clone(), &batch));
             }
         }
+        golden.finish();
     }
 
     /// 整个 forward（含复合 op FlashInfer attention）放进 `dsl::when`。

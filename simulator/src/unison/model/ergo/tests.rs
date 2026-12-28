@@ -1,7 +1,8 @@
-//! 对照原 arch：两边每个 slot 按 (L1 kind, config 的值, Input) 归类，指标逐位相同、次数相同，再比较总和
-//! （[`arch_comparison`](crate::unison::model::arch_comparison)）。
+//! 对照原 arch：规则见 [`arch_comparison`](crate::unison::model::arch_comparison)，没执行的 slot 记的 Input 也相同。
 
 use std::path::Path;
+
+use serde_json::json;
 
 use super::*;
 use crate::arch::contract::{ArchGroupInput, SpeculativeArchGroupInput, SpeculativeDecodeInput};
@@ -10,7 +11,8 @@ use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{self as original, ErgoB
 use crate::common::Fabric;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::CostNode;
-use crate::unison::model::arch_comparison::{self, tree_from, Evaluated};
+use crate::unison::model::arch_comparison::{iterwise_answers, priced_or_structure, speculative_answers, tree_from, Evaluated};
+use crate::unison::model::golden::Golden;
 
 const MAX_MODEL_LEN: u32 = 1 << 20;
 
@@ -181,61 +183,45 @@ fn evaluate_speculative(model: &dyn SpeculativeUnifiedModel, input: &Speculative
     evaluated
 }
 
-/// Inputs of idle slots must match too.
-fn assert_same(context: &str, before: &Evaluated, after: &Evaluated, priced: bool) {
-    let idle = arch_comparison::assert_same(context, before, after);
-    assert!(idle.is_empty(), "{context}: 没执行的 slot 记的 Input 不同：{idle:?}");
-    if priced {
-        assert!(before.total.m.time_ms > 0.0, "{context}: 没有计到时间");
-    }
-}
-
-fn compare_without_draft(bridge: &PerfApiBridge, demand: &ExpertDemand, priced: bool) {
+fn compare_without_draft(golden: &mut Golden, bridge: &PerfApiBridge, demand: &ExpertDemand) {
     let model = load_target();
-    let mut compared = 0;
     for (name, parallel) in deployments(0) {
-        let before = original::build_nospec(name.clone(), &model, parallel.clone(), demand, bridge);
-        let after = build(name.clone(), &model, None, parallel.clone(), demand, LayerFolding::AllIdentical, bridge);
-        let Some((before, after)) = both(&name, before, after) else { continue };
-        compared += 1;
+        let (before, after) = priced_or_structure(&name, bridge, |bridge| both(&name, original::build_nospec(name.clone(), &model, parallel.clone(), demand, bridge),
+            build(name.clone(), &model, None, parallel.clone(), demand, LayerFolding::AllIdentical, bridge)));
         let after: &dyn IterwiseUnifiedModel = &after;
-        assert_eq!(format!("{:?}", before.kv_cache_layout()), format!("{:?}", after.kv_cache_layout()), "{name}");
-        assert_eq!((before.gpus_per_replica(), before.num_attn_dp_groups(), before.num_attn_shards()), (after.gpus_per_replica(), after.num_attn_dp_groups(), after.num_attn_shards()));
+        golden.original_answer(&name, iterwise_answers(&before));
+        golden.check_answer(&name, iterwise_answers(after));
         for (batch_name, pattern) in batches(1) {
             let input = iterwise_input(groups_of(&pattern, parallel.dp_size).iter().map(Group::iterwise).collect());
-            assert_same(&format!("{name} k=0 {batch_name}"), &evaluate_iterwise(&before, &input), &evaluate_iterwise(after, &input), priced);
+            let context = format!("{name} k=0 {batch_name}");
+            golden.original(&context, &evaluate_iterwise(&before, &input));
+            golden.check(&context, &evaluate_iterwise(after, &input));
         }
     }
-    println!("COMPARED {compared} 个部署");
-    assert!(compared > 0, "profile_db 缺行，一个部署都没比到");
 }
 
-fn compare_with_draft(deployments: Vec<(String, ErgoParallel)>, draft: &DsparkConfig, bridge: &PerfApiBridge, demand: &ExpertDemand, priced: bool) {
+fn compare_with_draft(golden: &mut Golden, label: &str, deployments: Vec<(String, ErgoParallel)>, draft: &DsparkConfig, bridge: &PerfApiBridge, demand: &ExpertDemand) {
     let model = load_target();
-    let mut compared = 0;
     for (name, parallel) in deployments {
+        let name = format!("{label} {name}");
         let draft_tokens = parallel.draft_tokens;
-        let before = original::build(name.clone(), &model, draft, parallel.clone(), demand, bridge);
-        let after = build(name.clone(), &model, Some(draft), parallel.clone(), demand, LayerFolding::AllIdentical, bridge);
-        let Some((before, after)) = both(&name, before, after) else { continue };
-        compared += 1;
+        let (before, after) = priced_or_structure(&name, bridge, |bridge| both(&name, original::build(name.clone(), &model, draft, parallel.clone(), demand, bridge),
+            build(name.clone(), &model, Some(draft), parallel.clone(), demand, LayerFolding::AllIdentical, bridge)));
         let after: &dyn SpeculativeUnifiedModel = &after;
-        assert_eq!(format!("{:?}", before.kv_cache_layout()), format!("{:?}", after.kv_cache_layout()), "{name}");
-        assert_eq!((before.gpus_per_replica(), before.num_attn_dp_groups(), before.num_attn_shards(), before.max_model_len(), before.drafting_slots_per_request()),
-            (after.gpus_per_replica(), after.num_attn_dp_groups(), after.num_attn_shards(), after.max_model_len(), after.drafting_slots_per_request()));
+        golden.original_answer(&name, speculative_answers(&before));
+        golden.check_answer(&name, speculative_answers(after));
         for (batch_name, pattern) in batches(draft_tokens + 1) {
             let input = speculative_input(&groups_of(&pattern, parallel.dp_size), draft_tokens);
-            assert_same(&format!("{name} k={draft_tokens} {batch_name}"), &evaluate_speculative(&before, &input), &evaluate_speculative(after, &input), priced);
+            let context = format!("{name} k={draft_tokens} {batch_name}");
+            golden.original(&context, &evaluate_speculative(&before, &input));
+            golden.check(&context, &evaluate_speculative(after, &input));
         }
     }
-    println!("COMPARED {compared} 个部署");
-    assert!(compared > 0, "profile_db 缺行，一个部署都没比到");
 }
 
 /// 每个 stage 和整条流水线。每 token 的传输字节有意不同，见 [`pipeline`]。
-fn compare_pipelines(bridge: &PerfApiBridge, demand: &ExpertDemand, priced: bool) {
+fn compare_pipelines(golden: &mut Golden, bridge: &PerfApiBridge, demand: &ExpertDemand) {
     let model = load_target();
-    let mut compared = 0;
     for (stage_count, cudagraph_capture_sizes) in [(8, vec![]), (1, vec![]), (3, vec![]), (5, vec![8, 64, 256, 508])] {
         let name = format!("pp{stage_count}");
         let parallel = ErgoPpParallel {
@@ -246,13 +232,10 @@ fn compare_pipelines(bridge: &PerfApiBridge, demand: &ExpertDemand, priced: bool
             cudagraph_capture_sizes,
             backends: ErgoBackends::default(),
         };
-        let before = original_pp::build(name.clone(), &model, parallel.clone(), demand, bridge);
-        let after = pipeline::Pipeline::build(name.clone(), &model, parallel, demand, LayerFolding::AllIdentical, bridge);
-        let Some((before, after)) = both(&name, before, after) else { continue };
-        compared += 1;
-        assert_eq!(before.pp_size(), after.pp_size());
-        assert_eq!(format!("{:?}", before.pipeline_kv_shares()), format!("{:?}", after.pipeline_kv_shares()));
-        assert_eq!(format!("{:?}", before.pipeline_kv_cache_layout()), format!("{:?}", after.pipeline_kv_cache_layout()));
+        let (before, after) = priced_or_structure(&name, bridge, |bridge| both(&name, original_pp::build(name.clone(), &model, parallel.clone(), demand, bridge),
+            pipeline::Pipeline::build(name.clone(), &model, parallel.clone(), demand, LayerFolding::AllIdentical, bridge)));
+        golden.original_answer(&name, json!([before.pp_size(), before.pipeline_kv_cache_layout(), format!("{:?}", before.pipeline_kv_shares())]));
+        golden.check_answer(&name, json!([after.pp_size(), after.pipeline_kv_cache_layout(), format!("{:?}", after.pipeline_kv_shares())]));
         let hidden = u64::from(model.hidden_size);
         assert_eq!(before.activation_bytes_per_token(), hidden * (2 + 2));
         assert_eq!(after.activation_bytes_per_token(), if stage_count == 1 { 0 } else { hidden * (4 + 2) });
@@ -264,20 +247,21 @@ fn compare_pipelines(bridge: &PerfApiBridge, demand: &ExpertDemand, priced: bool
         }
         models.push((format!("{name} whole"), &before, &after));
         for (context, before, after) in models {
-            assert_eq!(format!("{:?}", before.kv_cache_layout()), format!("{:?}", after.kv_cache_layout()), "{context}");
-            assert_eq!((before.gpus_per_replica(), before.num_attn_dp_groups(), before.num_attn_shards()), (after.gpus_per_replica(), after.num_attn_dp_groups(), after.num_attn_shards()));
+            golden.original_answer(&context, iterwise_answers(before));
+            golden.check_answer(&context, iterwise_answers(after));
             for (batch_name, pattern) in batches(1) {
                 let input = iterwise_input(vec![pattern[0].iterwise()]);
-                assert_eq!(before.pipeline_send_bytes(&input), after.pipeline_send_bytes(&input), "{context}");
-                assert_same(&format!("{context} {batch_name}"), &evaluate_iterwise(before, &input), &evaluate_iterwise(after, &input), priced);
+                let context = format!("{context} {batch_name}");
+                golden.original_answer(&context, before.pipeline_send_bytes(&input));
+                golden.check_answer(&context, after.pipeline_send_bytes(&input));
+                golden.original(&context, &evaluate_iterwise(before, &input));
+                golden.check(&context, &evaluate_iterwise(after, &input));
             }
             for rejected in rejected_iterwise_inputs() {
                 assert!(before.check_input(&rejected).is_err() && after.check_input(&rejected).is_err(), "{context}");
             }
         }
     }
-    println!("COMPARED {compared} 个部署");
-    assert!(compared > 0, "profile_db 缺行，一个部署都没比到");
 }
 
 fn root_label(root: &CostNode) -> &str {
@@ -305,44 +289,54 @@ fn rejected_iterwise_inputs() -> Vec<UnifiedArchInput> {
 
 #[test]
 fn structure_matches_original_without_draft() {
-    compare_without_draft(&PerfApiBridge::structure_only(), &uniform_demand(&load_target()), false);
+    let mut golden = Golden::open("ergo/structure_matches_original_without_draft");
+    compare_without_draft(&mut golden, &PerfApiBridge::structure_only(), &uniform_demand(&load_target()));
+    golden.finish();
 }
 
 #[test]
 #[ignore = "需要 profile_db 和录制的路由：HF_HUB_CACHE=<hub> PYTHONPATH=<worktree> cargo test --lib unison::model::ergo -- --ignored"]
 fn metrics_match_original_without_draft() {
-    compare_without_draft(&PerfApiBridge::new().unwrap(), &uniform_demand(&load_target()), true);
+    let mut golden = Golden::open("ergo/metrics_match_original_without_draft");
+    compare_without_draft(&mut golden, &PerfApiBridge::new().unwrap(), &uniform_demand(&load_target()));
+    golden.finish();
 }
 
 #[test]
 fn structure_matches_original_with_draft() {
+    let mut golden = Golden::open("ergo/structure_matches_original_with_draft");
     let (bridge, demand) = (PerfApiBridge::structure_only(), uniform_demand(&load_target()));
-    compare_with_draft(speculative_deployments(), &load_draft(), &bridge, &demand, false);
+    compare_with_draft(&mut golden, "spec k=8", speculative_deployments(), &load_draft(), &bridge, &demand);
     // 不出满整块，和 MXFP8 的 draft 层。
-    compare_with_draft(deployments(3), &load_draft(), &bridge, &demand, false);
+    compare_with_draft(&mut golden, "k=3", deployments(3), &load_draft(), &bridge, &demand);
     let quantized = DsparkConfig { layer_dtype: DType::Mxfp8E4m3, ..load_draft() };
-    compare_with_draft(deployments(8), &quantized, &bridge, &demand, false);
+    compare_with_draft(&mut golden, "MXFP8 draft", deployments(8), &quantized, &bridge, &demand);
+    golden.finish();
 }
 
 #[test]
 #[ignore = "需要 profile_db"]
 fn metrics_match_original_with_draft() {
+    let mut golden = Golden::open("ergo/metrics_match_original_with_draft");
     let bridge = PerfApiBridge::new().unwrap();
-    println!("── 录制的路由");
-    compare_with_draft(speculative_deployments(), &load_draft(), &bridge, &corpus_demand(&load_target(), 9), true);
-    println!("── 均匀热度");
-    compare_with_draft(speculative_deployments(), &load_draft(), &bridge, &uniform_demand(&load_target()), true);
+    compare_with_draft(&mut golden, "corpus", speculative_deployments(), &load_draft(), &bridge, &corpus_demand(&load_target(), 9));
+    compare_with_draft(&mut golden, "uniform", speculative_deployments(), &load_draft(), &bridge, &uniform_demand(&load_target()));
+    golden.finish();
 }
 
 #[test]
 fn pipeline_structure_matches_original() {
-    compare_pipelines(&PerfApiBridge::structure_only(), &uniform_demand(&load_target()), false);
+    let mut golden = Golden::open("ergo/pipeline_structure_matches_original");
+    compare_pipelines(&mut golden, &PerfApiBridge::structure_only(), &uniform_demand(&load_target()));
+    golden.finish();
 }
 
 #[test]
 #[ignore = "需要 profile_db"]
 fn pipeline_metrics_match_original() {
-    compare_pipelines(&PerfApiBridge::new().unwrap(), &uniform_demand(&load_target()), true);
+    let mut golden = Golden::open("ergo/pipeline_metrics_match_original");
+    compare_pipelines(&mut golden, &PerfApiBridge::new().unwrap(), &uniform_demand(&load_target()));
+    golden.finish();
 }
 
 /// 两边拒绝同样的输入和部署。

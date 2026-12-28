@@ -211,12 +211,12 @@ pub fn eval_chunk_topk(
     };
     let mut metrics = packed.eval(&input);
     // Report the pick against the slot's own backend list.
-    let picked = packed.config.backends[usize::from(metrics.backend_index)];
+    let picked = packed.config.backends.get(usize::from(metrics.backend_index));
     metrics.backend_index = topk
         .config
         .backends
         .iter()
-        .position(|&backend| backend == picked)
+        .position(|backend| Some(backend) == picked)
         .map_or(LeafMetrics::NO_BACKEND, |index| index as u8);
     metrics
 }
@@ -224,6 +224,8 @@ pub fn eval_chunk_topk(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timing::bridge::DType;
+    use crate::timing::CoverageFlags;
 
     fn plan(pairs: &[(u32, u32)], max_model_len: u32) -> Vec<PrefillChunk> {
         let bytes = u64::from(VLLM_INDEXER_MAX_LOGITS_MB) << 20;
@@ -299,6 +301,31 @@ mod tests {
             assert_eq!(chunk.keys, position);
         }
         assert_eq!(position, 265_079);
+    }
+
+    /// A pack no backend covers must reach the caller as the miss it is, for the
+    /// run's error to name the kernel, not end in an index out of bounds.
+    #[test]
+    fn an_uncovered_pack_is_a_miss() {
+        let bridge = PerfApiBridge::structure_only();
+        let config = DsaTopkPrefillKernelConfig {
+            backends: vec!["deep_select", "cuda_row_scan"],
+            gpu_name: "NVIDIA B200".into(),
+            num_sequences: 1,
+            top_k: 512,
+            logits_dtype: DType::Fp32,
+            index_dtype: "int32".into(),
+            span_mode: "single_causal_tail".into(),
+            queries_per_key: Some(4),
+        };
+        let topk = DsaTopkPrefillKernel::build("topk".into(), config, &bridge).unwrap();
+        let packed = build_packed_topk(&topk, "topk", &bridge).unwrap();
+        assert!(packed.is_some());
+        let chunks = plan(&[(1_000, 100); 2], 8_192);
+        assert!(!chunks[0].single_request);
+        let metrics = eval_chunk_topk(&topk, packed.as_deref(), &chunks[0]);
+        assert!(metrics.coverage.contains(CoverageFlags::NO_COVERAGE));
+        assert_eq!(metrics.backend_index, LeafMetrics::NO_BACKEND);
     }
 
     #[test]

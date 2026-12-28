@@ -9,4 +9,4 @@ pub mod iterwise;
 pub mod layerwise;
 mod model;
 #[cfg(test)]
-mod tests;
+pub(in crate::unison) mod tests;

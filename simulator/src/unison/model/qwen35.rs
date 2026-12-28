@@ -384,6 +384,7 @@ mod tests {
     use crate::arch::contract::ArchGroupInput;
     use crate::arch::qwen35_vllm_nvfp4_gdn_dense as original;
     use crate::unison::model::arch_comparison::{config_file, contexts, group, missing_profile_rows, ComparedDeployment};
+    use crate::unison::model::golden::Golden;
 
     const MAX_MODEL_LEN: u32 = 131_072;
 
@@ -418,22 +419,28 @@ mod tests {
 
     #[test]
     fn kernels_and_layouts_match_original_arch() {
+        let mut golden = Golden::open("qwen35/kernels_and_layouts_match_original_arch");
         let bridge = PerfApiBridge::structure_only();
-        compare(capture_sizes(), &bridge).assert_same_structure();
-        compare(Vec::new(), &bridge).assert_same_structure();
+        compare(capture_sizes(), &bridge).assert_same_structure(&mut golden);
+        compare(Vec::new(), &bridge).assert_same_structure(&mut golden);
+        golden.finish();
     }
 
     #[test]
     fn rejects_the_inputs_the_original_rejects() {
-        compare(capture_sizes(), &PerfApiBridge::structure_only()).assert_same_rejections(MAX_MODEL_LEN);
+        let mut golden = Golden::open("qwen35/rejects_the_inputs_the_original_rejects");
+        compare(capture_sizes(), &PerfApiBridge::structure_only()).assert_same_rejections(&mut golden, MAX_MODEL_LEN);
+        golden.finish();
     }
 
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api"]
     fn qwen35_metrics_match_original_arch() {
+        let mut golden = Golden::open("qwen35/qwen35_metrics_match_original_arch");
         let bridge = PerfApiBridge::new().unwrap();
-        compare(capture_sizes(), &bridge).assert_same_metrics(&batches());
-        compare(Vec::new(), &bridge).assert_same_metrics(&batches());
+        compare(capture_sizes(), &bridge).assert_same_metrics(&mut golden, &batches());
+        compare(Vec::new(), &bridge).assert_same_metrics(&mut golden, &batches());
+        golden.finish();
     }
 
     #[test]

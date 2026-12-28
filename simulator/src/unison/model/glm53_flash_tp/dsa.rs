@@ -673,7 +673,9 @@ mod tests {
     use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{attention_inputs, build_configs, resolve_configs};
     use crate::timing::expert_demand::ExpertDemand;
     use crate::timing::routing::RoutingDistribution;
-    use crate::timing::{CostTreeBuilder, Evaluator, LeafDesc, LeafMetrics, PerfApiBridge, SlotInput};
+    use crate::timing::{CostTree, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge};
+    use crate::unison::model::arch_comparison::Evaluated;
+    use crate::unison::model::golden::Golden;
     use crate::unison::batch::IterationBatch;
     use crate::unison::compile::CompiledProgram;
     use crate::timing::kernels::{
@@ -740,52 +742,22 @@ mod tests {
         CompiledProgram::build(&recording, "forward", "unison", crate::unison::compile::LayerFolding::AdjacentIdentical, &backends, bridge).unwrap()
     }
 
-    fn built_original(bridge: &PerfApiBridge) -> (Glm53DsaAttnLocalWorklet, Vec<LeafDesc>) {
+    fn built_original(bridge: &PerfApiBridge) -> (Glm53DsaAttnLocalWorklet, CostTree) {
         let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(288), 42);
         let resolved = resolve_configs(&build_configs(&model(), &parallel(), &demand).unwrap());
         let worklet = Glm53DsaAttnLocalWorklet::build("original.dsa".into(), resolved.dsa, bridge).unwrap();
         let mut builder = CostTreeBuilder::new();
         let root = worklet.compile(&mut builder);
-        (worklet, builder.finish(root).slots)
-    }
-
-    /// manifest 里的 Dim 是 `{value, expression, bindings}`：只留 value（原 worklet 的 Dim 多数没有公式来源）。
-    fn dim_values(config: &serde_json::Value) -> serde_json::Value {
-        match config {
-            serde_json::Value::Object(fields) if fields.contains_key("value") && fields.contains_key("bindings") => fields["value"].clone(),
-            serde_json::Value::Object(fields) => fields.iter().map(|(key, field)| (key.clone(), dim_values(field))).collect(),
-            serde_json::Value::Array(items) => items.iter().map(dim_values).collect(),
-            other => other.clone(),
-        }
-    }
-
-    /// slot 名里 `dsa.` 之后的部分（前缀不同）。
-    fn local_slot(name: &str) -> &str {
-        &name[name.find("dsa.").expect("slot 名应含 dsa.")..]
-    }
-
-    /// 原 worklet 的每个 slot 在 DSL 里是第几个：两边次序不同（DSL 按引擎发射的次序），名字一一对应。
-    fn matching_slots(before: &[LeafDesc], after: &[LeafDesc]) -> Vec<usize> {
-        before.iter()
-            .map(|expected| {
-                let matching: Vec<usize> = (0..after.len()).filter(|&index| local_slot(&after[index].name) == local_slot(&expected.name)).collect();
-                assert_eq!(matching.len(), 1, "{} 在 DSL 里有 {} 个", expected.name, matching.len());
-                matching[0]
-            })
-            .collect()
+        (worklet, builder.finish(root))
     }
 
     #[test]
     fn slots_match_original_worklet() {
+        let mut golden = Golden::open("glm53_flash_tp/dsa_slots_match_original_worklet");
         let bridge = PerfApiBridge::structure_only();
-        let before = built_original(&bridge).1;
-        let after = built_dsl(&bridge).tree().slots.clone();
-        assert_eq!(before.len(), after.len(), "slot 数不同");
-        for (index, (expected, matching)) in before.iter().zip(matching_slots(&before, &after)).enumerate() {
-            let actual = &after[matching];
-            assert_eq!(expected.kind, actual.kind, "slot {index} {} kind", expected.name);
-            assert_eq!(dim_values(&expected.kernel_config), dim_values(&actual.kernel_config), "slot {index} {} config", expected.name);
-        }
+        golden.original_kernels("dsa layer", &built_original(&bridge).1);
+        golden.check_kernels("dsa layer", built_dsl(&bridge).tree());
+        golden.finish();
     }
 
     fn group(prefill_chunk_pairs: Vec<(u32, u32)>, decode_kv_lens: Vec<u32>) -> ArchGroupInput {
@@ -818,32 +790,23 @@ mod tests {
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib glm53_flash_tp::dsa -- --ignored"]
     fn metrics_match_original_worklet() {
+        let mut golden = Golden::open("glm53_flash_tp/dsa_metrics_match_original_worklet");
         let bridge = PerfApiBridge::new().unwrap();
-        let (original, names) = built_original(&bridge);
+        let (original, original_tree) = built_original(&bridge);
         let unison = built_dsl(&bridge);
-        let matching = matching_slots(&names, &unison.tree().slots);
         for (batch_name, batch, replays_full_graph) in batches() {
-            let mut before_slots = vec![LeafMetrics::ZERO; names.len()];
-            let mut before_inputs: Vec<SlotInput> = Vec::new();
-            let mut evaluator = Evaluator::with_inputs(&mut before_slots, &mut before_inputs);
-            let mut original_input = attention_inputs(&batch.prefill_chunk_pairs, &batch.decode_kv_lens, 1).1;
-            original_input.decode_graph_replay = replays_full_graph;
-            original.eval(&original_input, &mut evaluator);
-            let (mut after_slots, mut after_inputs, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
+            golden.original(batch_name, &Evaluated::new(original_tree.clone(), |slots, scratch, inputs| {
+                slots.resize(original_tree.n_slots(), LeafMetrics::ZERO);
+                let mut original_input = attention_inputs(&batch.prefill_chunk_pairs, &batch.decode_kv_lens, 1).1;
+                original_input.decode_graph_replay = replays_full_graph;
+                original.eval(&original_input, &mut Evaluator::with_inputs(slots, inputs));
+                CostTree::aggregate(&original_tree.flatten(), slots, scratch)
+            }));
             let mut iteration = IterationBatch::from_group(&batch).with_short_appends_as_decodes();
             iteration.replays_full_graph = replays_full_graph;
-            let total = unison.eval_with_inputs(&iteration, &mut after_slots, &mut scratch, &mut after_inputs);
-            for (index, name) in names.iter().enumerate() {
-                let context = format!("{batch_name} slot {index} {}", name.name);
-                assert_eq!(serde_json::to_string(&before_inputs[index]).unwrap(), serde_json::to_string(&after_inputs[matching[index]]).unwrap(), "{context} Input");
-                let (expected, actual) = (before_slots[index], after_slots[matching[index]]);
-                assert_eq!(expected.m.time_ms, actual.m.time_ms, "{context} time");
-                assert_eq!(expected.m.flops, actual.m.flops, "{context} flops");
-                assert_eq!(expected.m.bytes, actual.m.bytes, "{context} bytes");
-                assert_eq!(expected.backend_index, actual.backend_index, "{context} backend");
-            }
-            println!("{batch_name:26} {} slots  time {:.4} ms  flops {:.3e}  bytes {:.3e}", names.len(), total.m.time_ms, total.m.flops, total.m.bytes);
+            golden.check(batch_name, &Evaluated::new(unison.tree().clone(), |slots, scratch, inputs| unison.eval_with_inputs(&iteration, slots, scratch, inputs)));
         }
+        golden.finish();
     }
 
     /// The candidates of the tuned PP4 prefill engine (`presets/tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.backends.yaml`):

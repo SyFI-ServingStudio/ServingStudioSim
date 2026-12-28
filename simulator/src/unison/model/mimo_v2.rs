@@ -278,6 +278,7 @@ mod tests {
     use crate::arch::mimo_v2_vllm_fp8_swa_moe as original;
     use crate::timing::routing::RoutingDistribution;
     use crate::unison::model::arch_comparison::{config_file, contexts, group, hub_file, ComparedDeployment};
+    use crate::unison::model::golden::Golden;
 
     fn model() -> MimoV2ModelCfg {
         MimoV2ModelCfg::from_json(&config_file("mimo_v2_6_flash_rl.json")).unwrap()
@@ -324,25 +325,31 @@ mod tests {
 
     #[test]
     fn kernels_and_layouts_match_original_arch() {
+        let mut golden = Golden::open("mimo_v2/kernels_and_layouts_match_original_arch");
         let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(256), 7);
         let bridge = PerfApiBridge::structure_only();
         for tp_size in [1, 2, 4, 8] {
             for sizes in [capture_sizes(), Vec::new()] {
-                compare(&format!("tp{tp_size} 捕获 {} 种", sizes.len()), &parallel(tp_size, sizes), &demand, &bridge).assert_same_structure();
+                compare(&format!("tp{tp_size} 捕获 {} 种", sizes.len()), &parallel(tp_size, sizes), &demand, &bridge).assert_same_structure(&mut golden);
             }
         }
+        golden.finish();
     }
 
     #[test]
     fn rejects_the_inputs_the_original_rejects() {
+        let mut golden = Golden::open("mimo_v2/rejects_the_inputs_the_original_rejects");
         let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(256), 7);
-        compare("tp4", &parallel(4, capture_sizes()), &demand, &PerfApiBridge::structure_only()).assert_same_rejections(131_072);
+        compare("tp4", &parallel(4, capture_sizes()), &demand, &PerfApiBridge::structure_only()).assert_same_rejections(&mut golden, 131_072);
+        golden.finish();
     }
 
     #[test]
     #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的语料"]
     fn mimo_v2_metrics_match_original_arch() {
-        public(&PerfApiBridge::new().unwrap()).assert_same_metrics(&batches());
+        let mut golden = Golden::open("mimo_v2/mimo_v2_metrics_match_original_arch");
+        public(&PerfApiBridge::new().unwrap()).assert_same_metrics(&mut golden, &batches());
+        golden.finish();
     }
 
     #[test]

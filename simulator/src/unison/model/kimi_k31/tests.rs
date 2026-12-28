@@ -1,7 +1,5 @@
-//! 对照原 arch。两边按同样的顺序铸 slot，所以逐个 slot 比：kind、config 的值、次数、time/flops/bytes（逐位相等）和 Input。
-//! 两处已知的差别写在 [`corresponding_slots`] 和 [`check_inputs`]：
-//! - draft 的层在 DSL 里是展开的（原 arch 是一份 slot 外面套 `Scale{层数}`），一个原 slot 对应几个 DSL slot；
-//! - 没执行的 slot 记的 Input：原 arch 把共享专家和 router 记成 0 行，DSL 的约定是记执行时会用的行数。
+//! 对照原 arch，规则见 [`arch_comparison`](crate::unison::model::arch_comparison)。没执行的 slot 不比 Input：原 arch 把共享专家和 router 记成 0 行，
+//! DSL 的约定是记执行时会用的行数。
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -13,9 +11,11 @@ use crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark::{self as original, K
 use crate::common::Fabric;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::routing::RoutingDistribution;
-use crate::timing::{CostNode, CostTree, LeafMetrics, PerfApiBridge};
+use crate::timing::{CostTree, PerfApiBridge};
 use crate::unison::config_constants::ConfigConstants;
 use crate::unison::compile::LayerFolding;
+use crate::unison::model::arch_comparison::{accepted_or_why, exact_totals, speculative_answers, Evaluated};
+use crate::unison::model::golden::Golden;
 
 /// 两个对齐过的部署（`presets/alignment/kimi_k31_pro_nvfp4_*`）。
 struct Deployment {
@@ -67,13 +67,12 @@ fn corpus_path(deployment: &Deployment) -> String {
         deployment.corpus)
 }
 
-/// 数值对照要 corpus（profile.db 的行按它采样）；结构对照没有缓存时用 uniform。
-fn demand(deployment: &Deployment, model: &KimiK31ModelCfg, require_corpus: bool) -> ExpertDemand {
-    match ExpertDemand::corpus(&corpus_path(deployment), VERIFY, 0..model.num_moe_layers() as usize) {
-        Ok(demand) => demand,
-        Err(error) if require_corpus => panic!("{}: 读不到路由 corpus：{error:#}", deployment.name),
-        Err(_) => ExpertDemand::popularity(&RoutingDistribution::uniform(model.num_experts), 42),
+/// 数值对照要 corpus（profile.db 的行按它采样）；结构对照用 uniform。
+fn demand(deployment: &Deployment, model: &KimiK31ModelCfg, uses_corpus: bool) -> ExpertDemand {
+    if !uses_corpus {
+        return ExpertDemand::popularity(&RoutingDistribution::uniform(model.num_experts), 42);
     }
+    ExpertDemand::corpus(&corpus_path(deployment), VERIFY, 0..model.num_moe_layers() as usize).unwrap_or_else(|error| panic!("{}: 读不到路由 corpus：{error:#}", deployment.name))
 }
 
 fn parallel(deployment: &Deployment) -> KimiK31Parallel {
@@ -90,63 +89,32 @@ fn parallel(deployment: &Deployment) -> KimiK31Parallel {
     }
 }
 
-fn build_both(deployment: &Deployment, require_corpus: bool, bridge: &PerfApiBridge) -> (KimiK31Model, UnisonKimiK31Model) {
+fn build_both(deployment: &Deployment, uses_corpus: bool, bridge: &PerfApiBridge) -> (KimiK31Model, UnisonKimiK31Model) {
     let (model, draft) = configs();
-    build_with_draft(deployment, &model, &draft, require_corpus, bridge)
+    build_with_draft(deployment, &model, &draft, uses_corpus, bridge)
 }
 
-fn build_with_draft(deployment: &Deployment, model: &KimiK31ModelCfg, draft: &KimiDsparkCfg, require_corpus: bool, bridge: &PerfApiBridge)
+fn build_with_draft(deployment: &Deployment, model: &KimiK31ModelCfg, draft: &KimiDsparkCfg, uses_corpus: bool, bridge: &PerfApiBridge)
     -> (KimiK31Model, UnisonKimiK31Model) {
-    let demand = demand(deployment, model, require_corpus);
+    let demand = demand(deployment, model, uses_corpus);
     let before = original::build("kimi".into(), model, draft, parallel(deployment), &demand, bridge).unwrap();
     let after = build("kimi".into(), model, draft, &parallel(deployment), &demand, &ConfigConstants::default(), LayerFolding::AllIdentical, bridge).unwrap();
     (before, after)
 }
 
-// ───────────────────────── slot 对应 ─────────────────────────
-
-/// 每个 slot 在一次迭代里算几次：外层所有 Scale 的乘积。
-fn slot_multipliers(tree: &CostTree) -> Vec<u32> {
-    fn walk(node: &CostNode, factor: u32, multipliers: &mut [u32]) {
-        match node {
-            CostNode::Leaf(slot) => multipliers[*slot] = factor,
-            CostNode::Sum(children) | CostNode::Max { children, .. } | CostNode::Parallel { children, .. } => {
-                children.iter().for_each(|child| walk(child, factor, multipliers))
-            }
-            CostNode::Scale { n, child } => walk(child, factor * n, multipliers),
-            CostNode::Labeled { child, .. } => walk(child, factor, multipliers),
-        }
-    }
-    let mut multipliers = vec![0; tree.n_slots()];
-    walk(&tree.root, 1, &mut multipliers);
-    multipliers
-}
-
-/// manifest 里的 Dim 是 {value, expression, bindings}：只留值。
-fn values(config: &serde_json::Value) -> serde_json::Value {
-    use serde_json::Value;
-    match config {
-        Value::Object(fields) if fields.contains_key("value") && fields.contains_key("bindings") => fields["value"].clone(),
-        Value::Object(fields) => Value::Object(fields.iter().map(|(key, field)| (key.clone(), values(field))).collect()),
-        Value::Array(items) => Value::Array(items.iter().map(values).collect()),
-        other => other.clone(),
-    }
-}
-
-/// 两个部署的 slot 与原 arch 一一对应：kind、config 和次数都相同。
+/// 两个部署的 kernel（kind、config、次数）与原 arch 相同，KV 布局和部署事实也相同。
 #[test]
-fn slots_match_original_arch() {
+fn structure_matches_original_arch() {
+    let mut golden = Golden::open("kimi_k31/structure_matches_original_arch");
     let bridge = PerfApiBridge::structure_only();
     for deployment in &DEPLOYMENTS {
         let (before, after) = build_both(deployment, false, &bridge);
-        let (before, after) = (before.cost_tree(), after.forward_program().tree());
-        let names = |tree: &CostTree| tree.slots.iter().map(|slot| slot.name.clone()).collect::<Vec<_>>().join("\n");
-        assert_eq!(before.n_slots(), after.n_slots(), "{}: slot 数不同\n原：\n{}\nDSL：\n{}", deployment.name, names(&before), names(after));
-        for (expected, slot) in before.slots.iter().zip(&after.slots) {
-            assert_eq!((&expected.kind, values(&expected.kernel_config)), (&slot.kind, values(&slot.kernel_config)), "{}: {} → {}", deployment.name, expected.name, slot.name);
-        }
-        assert_eq!(slot_multipliers(&before), slot_multipliers(after), "{}: 次数不同", deployment.name);
+        golden.original_kernels(deployment.name, &before.cost_tree());
+        golden.check_kernels(deployment.name, after.forward_program().tree());
+        golden.original_answer(deployment.name, speculative_answers(&before));
+        golden.check_answer(deployment.name, speculative_answers(&after));
     }
+    golden.finish();
 }
 
 // ───────────────────────── 批次 ─────────────────────────
@@ -215,9 +183,10 @@ fn batches(dp_size: u16) -> Vec<(&'static str, SpeculativeArchInput)> {
 
 // ───────────────────────── 输入检查 ─────────────────────────
 
-/// 两边接受和拒绝同样的输入，理由相同。
+/// 两边接受和拒绝同样的输入。
 #[test]
 fn check_input_matches_original_arch() {
+    let mut golden = Golden::open("kimi_k31/check_input_matches_original_arch");
     let bridge = PerfApiBridge::structure_only();
     for deployment in &DEPLOYMENTS {
         let (before, after) = build_both(deployment, false, &bridge);
@@ -237,17 +206,11 @@ fn check_input_matches_original_arch() {
             single(group(vec![], vec![decode(131_073)])),
             single(group(vec![], vec![])),
         ];
-        for input in &rejected {
-            let reason = before.check_input(input).unwrap_err();
-            assert_eq!(after.check_input(input).unwrap_err(), reason, "{}", deployment.name);
-        }
-        for (name, input) in batches(deployment.dp_size) {
-            assert_eq!((before.check_input(&input), after.check_input(&input)), (Ok(()), Ok(())), "{} {name}", deployment.name);
-        }
-        assert_eq!(serde_json::to_value(before.kv_cache_layout()).unwrap(), serde_json::to_value(after.kv_cache_layout()).unwrap());
-        let shape = |model: &dyn SpeculativeUnifiedModel| (model.max_model_len(), model.gpus_per_replica(), model.num_attn_dp_groups(), model.num_attn_shards(), model.drafting_slots_per_request());
-        assert_eq!(shape(&before), shape(&after));
+        let inputs: Vec<_> = batches(deployment.dp_size).into_iter().map(|(_, batch)| batch).chain(rejected).collect();
+        golden.original_answer(deployment.name, accepted_or_why(&inputs, |input| before.check_input(input)));
+        golden.check_answer(deployment.name, accepted_or_why(&inputs, |input| after.check_input(input)));
     }
+    golden.finish();
 }
 
 /// 两种 rank 划分覆盖同一批 token：DP 组各自的行，和 EP rank 均分的行。
@@ -265,26 +228,6 @@ fn rank_partitions_share_the_same_rows() {
 }
 
 // ───────────────────────── 数值 ─────────────────────────
-
-fn bits(metrics: &LeafMetrics) -> [u32; 3] {
-    [metrics.m.time_ms.to_bits(), metrics.m.flops.to_bits(), metrics.m.bytes.to_bits()]
-}
-
-/// 逐 slot 比 Input。返回只因“没执行的 slot 记 0 行”而不同的原 slot 名；其他差别直接失败。
-fn check_inputs(context: &str, before: &CostTree, before_slots: &[LeafMetrics], expected: &[serde_json::Value], actual: &[serde_json::Value]) -> BTreeSet<String> {
-    let mut inactive = BTreeSet::new();
-    for (original_slot, input) in actual.iter().enumerate() {
-        if *input == expected[original_slot] {
-            continue;
-        }
-        let name = &before.slots[original_slot].name;
-        let logged_as_zero_rows = expected[original_slot].as_object().is_some_and(|fields| fields.values().all(|value| *value == 0));
-        let moe_branch = name.contains(".moe.shared_experts.") || name.contains(".moe.router.");
-        assert!(moe_branch && logged_as_zero_rows && before_slots[original_slot].m.time_ms == 0.0, "{context}: {name} 的 Input {} → {input}", expected[original_slot]);
-        inactive.insert(name.clone());
-    }
-    inactive
-}
 
 /// 两个部署在 profile.db 里都不缺行（原 arch 和 DSL 各查一遍，只数不测）。
 #[test]
@@ -305,60 +248,33 @@ fn no_profile_rows_are_missing() {
     }
 }
 
-/// cost tree 用 f64 汇总出的 [time, flops, bytes]。
-fn exact_totals(node: &CostNode, slots: &[LeafMetrics]) -> [f64; 3] {
-    let sum = |children: &[CostNode]| children.iter().map(|child| exact_totals(child, slots)).fold([0.0; 3], |sum, child| [0, 1, 2].map(|index| sum[index] + child[index]));
-    match node {
-        CostNode::Leaf(slot) => [slots[*slot].m.time_ms, slots[*slot].m.flops, slots[*slot].m.bytes].map(f64::from),
-        CostNode::Sum(children) => sum(children),
-        // 两边的 Max / Parallel 都是 overlap 1。
-        CostNode::Max { overlap, children } | CostNode::Parallel { overlap, children } => {
-            assert_eq!(*overlap, 1.0);
-            let [_, flops, bytes] = sum(children);
-            [children.iter().map(|child| exact_totals(child, slots)[0]).fold(0.0, f64::max), flops, bytes]
-        }
-        CostNode::Scale { n, child } => exact_totals(child, slots).map(|total| total * f64::from(*n)),
-        CostNode::Labeled { child, .. } => exact_totals(child, slots),
-    }
+fn evaluate(model: &dyn SpeculativeUnifiedModel, tree: &CostTree, input: &SpeculativeArchInput) -> Evaluated {
+    Evaluated::new(tree.clone(), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(input, slots, scratch, inputs))
 }
 
 #[test]
 #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus：PYTHONPATH=<worktree> cargo test --lib unison::model::kimi_k31 -- --ignored"]
 fn metrics_match_original_arch() {
+    let mut golden = Golden::open("kimi_k31/metrics_match_original_arch").ignoring_zero_row_inputs_of(&["gemm_fp32_output", "silu_and_mul", "single_gemm"]);
     let bridge = PerfApiBridge::new().unwrap();
     for deployment in &DEPLOYMENTS {
         let (before, after) = build_both(deployment, true, &bridge);
         let before_tree = before.cost_tree();
-        let mut never_run: BTreeSet<usize> = (0..before_tree.n_slots()).collect();
+        let mut never_run: BTreeSet<usize> = (0..after.forward_program().n_slots()).collect();
         for (batch_name, batch) in batches(deployment.dp_size) {
             let context = format!("{} {batch_name}", deployment.name);
-            let (mut before_slots, mut after_slots, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
-            let (mut before_inputs, mut after_inputs) = (Vec::new(), Vec::new());
-            let expected = before.eval_speculative_iter_with_inputs(&batch, &mut before_slots, &mut scratch, &mut before_inputs);
-            let actual = after.eval_speculative_iter_with_inputs(&batch, &mut after_slots, &mut scratch, &mut after_inputs);
-            for slot in 0..before_tree.n_slots() {
-                assert_eq!(bits(&before_slots[slot]), bits(&after_slots[slot]), "{context}: {} {:?} → {:?}",
-                    before_tree.slots[slot].name, before_slots[slot].m, after_slots[slot].m);
-            }
-            let json = |inputs: &[crate::timing::SlotInput]| inputs.iter().map(|input| serde_json::to_value(input).unwrap()).collect::<Vec<_>>();
-            let inactive = check_inputs(&context, &before_tree, &before_slots, &json(&before_inputs), &json(&after_inputs));
-            never_run.retain(|&slot| before_slots[slot].m.time_ms == 0.0);
-            // 两棵树的 Sum 分组不同，f32 相加的舍入可以差最末几位：总量用 f64 汇总比较，f32 只允许差在舍入范围内。
-            let (expected_exact, actual_exact) = (exact_totals(&before_tree.root, &before_slots), exact_totals(&after.forward_program().tree().root, &after_slots));
-            for index in 0..3 {
-                assert!((expected_exact[index] - actual_exact[index]).abs() <= 1e-13 * expected_exact[index], "{context}: f64 总量 {expected_exact:?} vs {actual_exact:?}");
-                let [expected, actual] = [&expected, &actual].map(|total| f32::from_bits(bits(total)[index]));
-                assert!((expected - actual).abs() <= 4.0 * f32::EPSILON * expected, "{context}: f32 总量 {expected} vs {actual}");
-            }
-            let exact_ms = actual_exact[0];
-            let scheduled_ms = after.forward_program().schedule_from_slots(&after_slots).total_ms;
+            let actual = evaluate(&after, after.forward_program().tree(), &batch);
+            golden.original(&context, &evaluate(&before, &before_tree, &batch));
+            golden.check(&context, &actual);
+            never_run.retain(|&slot| actual.slots[slot].m.time_ms == 0.0);
+            let exact_ms = exact_totals(&actual.tree.root, &actual.slots)[0];
+            let scheduled_ms = after.forward_program().schedule_from_slots(&actual.slots).total_ms;
             assert!((scheduled_ms - exact_ms).abs() <= 1e-12 * exact_ms, "{context}: 按 stream 排 {scheduled_ms} vs cost tree {exact_ms}");
-            println!("{context:44} time {:.6} → {:.6} ms  flops {:.6e} → {:.6e}  bytes {:.6e} → {:.6e}  inactive_inputs={}",
-                expected.m.time_ms, actual.m.time_ms, expected.m.flops, actual.m.flops, expected.m.bytes, actual.m.bytes, inactive.len());
         }
-        let never_run: Vec<&str> = never_run.into_iter().map(|slot| before_tree.slots[slot].name.as_str()).collect();
+        let never_run: Vec<&str> = never_run.into_iter().map(|slot| after.forward_program().tree().slots[slot].name.as_str()).collect();
         assert!(never_run.is_empty(), "{}: 批次没有覆盖到 {never_run:?}", deployment.name);
     }
+    golden.finish();
 }
 
 /// 每次求值的中位数时间（release 下跑）。

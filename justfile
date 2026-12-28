@@ -78,6 +78,15 @@ test-all: test-cpu test-presets test-gpu
 update-golden: sync
     uv run --no-sync pytest -m "gpu or bench" --update-golden
 
+# Arch goldens (tests/golden/arch/README.md): the numbers of the hand-written archs, which the DSL
+# programs are held to. The priced ones need profile.db; no GPU. `filter` is part of a test's path.
+test-arch-golden filter="" workers="16": sync
+    LD_LIBRARY_PATH="{{libdir}}:${LD_LIBRARY_PATH:-}" uv run --no-sync python tests/golden/arch/run.py --filter "{{filter}}" --workers {{workers}}
+
+# Re-record them and print what changed. Read that before committing: this is the only writer.
+update-arch-golden filter="" workers="16": sync
+    LD_LIBRARY_PATH="{{libdir}}:${LD_LIBRARY_PATH:-}" uv run --no-sync python tests/golden/arch/run.py --record --filter "{{filter}}" --workers {{workers}}
+
 # ── alignment campaigns (skill: operate-run-alignment) ───────────────────────
 # The campaign layer drives the five alignment phases across a whole case matrix.
 # `check` is pure CPU and is also what `just test-cpu` runs; the rest are the

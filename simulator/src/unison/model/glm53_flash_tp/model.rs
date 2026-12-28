@@ -534,14 +534,14 @@ impl IterwiseUnifiedModel for UnisonGlm53FlashTpModel {
 /// (L1 kind, config 的值) 分组比较：每组的 slot 次数（乘上外层 Scale）、每组的 time/flops/bytes 总量，以及迭代总和。
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::path::Path;
 
     use super::*;
     use crate::arch::contract::ArchGroupInput;
     use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe as original;
     use crate::timing::routing::RoutingDistribution;
-    use crate::timing::{CostNode, CostTree};
+    use crate::unison::model::arch_comparison::{hub_file, iterwise_answers, Evaluated};
+    use crate::unison::model::golden::Golden;
     use crate::unison::report;
 
     fn model_cfg() -> Glm53FlashModelCfg {
@@ -568,89 +568,43 @@ mod tests {
         }
     }
 
-    /// public preset 的 balanced_c32 路由 corpus 在本地 HF 缓存里的路径（`hf://` 由 launcher 解析，这里直接读缓存）。
-    fn corpus_path() -> String {
-        format!("{}/.cache/huggingface/hub/datasets--UW-SyFI--servingstudio-workload/snapshots/c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm53_flash_fp8/vllm/balanced_c32/capture/20260924/manifest.json",
-            std::env::var("HOME").unwrap())
-    }
-
-    /// 与 public preset 的 balanced_c32 相同的路由 corpus（profile.db 的 fused MoE 行按它采样）；
-    /// 没有缓存时退回 uniform 分布（只够结构测试，数值测试会缺行）。
-    fn demand() -> ExpertDemand {
-        let corpus = &corpus_path();
-        ExpertDemand::corpus(corpus, 1, 0..model_cfg().num_moe_layers() as usize)
-            .unwrap_or_else(|_| ExpertDemand::popularity(&RoutingDistribution::uniform(288), 42))
+    /// 数值测试用 public preset 的 balanced_c32 路由 corpus（profile.db 的 fused MoE 行按它采样），结构测试用 uniform。
+    fn demand(uses_corpus: bool) -> ExpertDemand {
+        if !uses_corpus {
+            return ExpertDemand::popularity(&RoutingDistribution::uniform(288), 42);
+        }
+        let corpus = hub_file("c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm53_flash_fp8/vllm/balanced_c32/capture/20260924/manifest.json");
+        ExpertDemand::corpus(&corpus, 1, 0..model_cfg().num_moe_layers() as usize).unwrap()
     }
 
     const DEPLOYMENTS: [(u16, bool); 3] = [(4, true), (4, false), (8, true)];
 
     const FOLDINGS: [LayerFolding; 2] = [LayerFolding::AdjacentIdentical, LayerFolding::AllIdentical];
 
-    fn build_both(tp_size: u16, expert_parallel: bool, folding: LayerFolding, bridge: &PerfApiBridge) -> (original::Glm53FlashVllmModel, UnisonGlm53FlashTpModel) {
+    fn build_both(tp_size: u16, expert_parallel: bool, folding: LayerFolding, uses_corpus: bool, bridge: &PerfApiBridge) -> (original::Glm53FlashVllmModel, UnisonGlm53FlashTpModel) {
         let model = model_cfg();
         let parallel = parallel(tp_size, expert_parallel);
-        let configs = original::build_configs(&model, &parallel, &demand()).unwrap();
+        let configs = original::build_configs(&model, &parallel, &demand(uses_corpus)).unwrap();
         let before = original::build("glm".to_string(), original::resolve_configs(&configs), bridge).unwrap();
-        let after = build("glm".to_string(), &model, &parallel, &demand(), &ConfigConstants::default(), folding, bridge).unwrap();
+        let after = build("glm".to_string(), &model, &parallel, &demand(uses_corpus), &ConfigConstants::default(), folding, bridge).unwrap();
         (before, after)
-    }
-
-    /// 每个 slot 在一次迭代里算几次：外层所有 Scale 的乘积（Scale{0} 记 0）。
-    fn slot_multipliers(tree: &CostTree) -> Vec<u32> {
-        fn walk(node: &CostNode, factor: u32, multipliers: &mut Vec<u32>) {
-            match node {
-                CostNode::Leaf(slot) => multipliers[*slot] = factor,
-                CostNode::Sum(children) | CostNode::Max { children, .. } | CostNode::Parallel { children, .. } => {
-                    children.iter().for_each(|child| walk(child, factor, multipliers))
-                }
-                CostNode::Scale { n, child } => walk(child, factor * n, multipliers),
-                CostNode::Labeled { child, .. } => walk(child, factor, multipliers),
-            }
-        }
-        let mut multipliers = vec![0; tree.n_slots()];
-        walk(&tree.root, 1, &mut multipliers);
-        multipliers
-    }
-
-    /// manifest 里的 Dim 是 {value, expression, bindings}：只留值。
-    fn values(config: &serde_json::Value) -> serde_json::Value {
-        use serde_json::Value;
-        match config {
-            Value::Object(fields) if fields.contains_key("value") && fields.contains_key("bindings") => fields["value"].clone(),
-            Value::Object(fields) => Value::Object(fields.iter().map(|(key, field)| (key.clone(), values(field))).collect()),
-            Value::Array(items) => Value::Array(items.iter().map(values).collect()),
-            other => other.clone(),
-        }
-    }
-
-    /// slot 的 (kind, config 的值)。
-    fn slot_keys(tree: &CostTree) -> Vec<String> {
-        tree.slots.iter().map(|slot| format!("{} {}", slot.kind, values(&slot.kernel_config))).collect()
-    }
-
-    fn counts(tree: &CostTree) -> BTreeMap<String, u32> {
-        let mut counts = BTreeMap::new();
-        for (key, multiplier) in slot_keys(tree).into_iter().zip(slot_multipliers(tree)) {
-            *counts.entry(key).or_insert(0) += multiplier;
-        }
-        counts
     }
 
     #[test]
     fn kernel_counts_match_original_arch() {
+        let mut golden = Golden::open("glm53_flash_tp/kernel_counts_match_original_arch");
         let bridge = PerfApiBridge::structure_only();
         for (tp_size, expert_parallel) in DEPLOYMENTS {
-          for folding in FOLDINGS {
-            let (before, after) = build_both(tp_size, expert_parallel, folding, &bridge);
-            let (expected, actual) = (counts(&before.cost_tree()), counts(after.forward_program().tree()));
-            let keys: std::collections::BTreeSet<&String> = expected.keys().chain(actual.keys()).collect();
-            let differences: Vec<String> = keys.into_iter()
-                .filter(|key| expected.get(*key) != actual.get(*key))
-                .map(|key| format!("  {:?} → {:?}  {key}", expected.get(key), actual.get(key)))
-                .collect();
-            assert!(differences.is_empty(), "tp={tp_size} ep={expert_parallel} {folding:?} 次数不同（原 → DSL）：\n{}", differences.join("\n"));
-          }
+            for folding in FOLDINGS {
+                let (before, after) = build_both(tp_size, expert_parallel, folding, false, &bridge);
+                let context = format!("tp={tp_size} ep={expert_parallel}");
+                golden.original_kernels(&context, &before.cost_tree());
+                golden.check_kernels(&context, after.forward_program().tree());
+                golden.original_answer(&context, iterwise_answers(&before));
+                golden.check_answer(&context, iterwise_answers(&after));
+            }
         }
+        golden.finish();
     }
 
     fn group(prefill_chunk_pairs: Vec<(u32, u32)>, decode_kv_lens: Vec<u32>) -> UnifiedArchInput {
@@ -675,26 +629,8 @@ mod tests {
         ]
     }
 
-    /// 每组 (kind, config) 的 time/flops/bytes 总量（乘上 Scale）。
-    fn totals(tree: &CostTree, slots: &[LeafMetrics]) -> BTreeMap<String, [f64; 3]> {
-        let mut totals = BTreeMap::new();
-        for ((key, multiplier), metrics) in slot_keys(tree).into_iter().zip(slot_multipliers(tree)).zip(slots) {
-            let entry = totals.entry(key).or_insert([0.0; 3]);
-            let factor = f64::from(multiplier);
-            entry[0] += factor * f64::from(metrics.m.time_ms);
-            entry[1] += factor * f64::from(metrics.m.flops);
-            entry[2] += factor * f64::from(metrics.m.bytes);
-        }
-        totals
-    }
-
     fn close(expected: f64, actual: f64) -> bool {
         (expected - actual).abs() <= 1e-6 * expected.abs().max(1e-12)
-    }
-
-    /// 某个 L1 kind 在这次迭代里的时间（乘上 Scale）。
-    fn kind_time(totals: &BTreeMap<String, [f64; 3]>, kind: &str) -> f64 {
-        totals.iter().filter(|(key, _)| key.split(' ').next() == Some(kind)).map(|(_, total)| total[0]).sum()
     }
 
     /// 这次迭代走哪条路径：decode 的 indexer（logits 和 top-k）跑不跑、KDA 走 chunk prefill 还是逐步递推。
@@ -705,50 +641,39 @@ mod tests {
     }
 
     /// 确认批次真的走到了要测的路径，免得对照在别的路径上空过。
-    fn assert_path(context: &str, totals: &BTreeMap<String, [f64; 3]>, expected: &ExpectedPath) {
+    fn assert_path(context: &str, evaluated: &Evaluated, expected: &ExpectedPath) {
         for (kind, runs) in [("dsa_paged_mqa_logits_decode", expected.decode_indexer), ("dsa_persistent_topk_decode", expected.decode_indexer),
             ("kda_chunk_prefill", expected.chunk_prefill), ("kda_recurrent_decode", expected.recurrent_decode)] {
-            assert_eq!(kind_time(totals, kind) > 0.0, runs, "{context}: {kind} 应{}", if runs { "发射" } else { "写零" });
+            assert_eq!(evaluated.kind_ran(kind), runs, "{context}: {kind} 应{}", if runs { "发射" } else { "写零" });
         }
     }
 
-    /// 同一批次在两边各算一次，逐项比较；返回 DSL 一侧每组 (kind, config) 的总量。
-    fn compare_batch(context: &str, before: &original::Glm53FlashVllmModel, after: &UnisonGlm53FlashTpModel, batch: &UnifiedArchInput) -> BTreeMap<String, [f64; 3]> {
-        let (before_tree, after_tree) = (before.cost_tree(), after.forward_program().tree());
-        let (mut before_slots, mut after_slots, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
-        let before_total = before.eval_iter(batch, &mut before_slots, &mut scratch);
-        let after_total = after.eval_iter(batch, &mut after_slots, &mut scratch);
-        let (expected, actual) = (totals(&before_tree, &before_slots), totals(after_tree, &after_slots));
-        for (key, expected_metrics) in &expected {
-            let actual_metrics = actual.get(key).unwrap_or_else(|| panic!("{context}: DSL 没有 {key}"));
-            assert_eq!(expected_metrics, actual_metrics, "{context} [time, flops, bytes]  {key}");
-        }
-        assert_eq!(expected.len(), actual.len(), "{context}: kernel 组数不同");
+    /// 同一批次在两边各算一次；返回 DSL 一侧的求值。
+    fn compare_batch(golden: &mut Golden, context: &str, before: &original::Glm53FlashVllmModel, after: &UnisonGlm53FlashTpModel, batch: &UnifiedArchInput) -> Evaluated {
+        golden.original(context, &Evaluated::iterwise(before, before.cost_tree(), batch));
+        let actual = Evaluated::iterwise(after, after.forward_program().tree().clone(), batch);
+        golden.check(context, &actual);
         // cost tree 是按 stream 排时间的化简：同一组 slot 两种算法应相等（f32 与 f64 累加的差在 1e-5 以内）。
-        let scheduled_ms = after.forward_program().schedule_from_slots(&after_slots).total_ms;
-        let tree_ms = f64::from(after_total.m.time_ms);
+        let scheduled_ms = after.forward_program().schedule_from_slots(&actual.slots).total_ms;
+        let tree_ms = f64::from(actual.total.m.time_ms);
         assert!((scheduled_ms - tree_ms).abs() <= 1e-5 * tree_ms, "{context} schedule {scheduled_ms} vs cost tree {tree_ms}");
-        // 迭代总和在 f32 里按各自的树形累加，只差舍入。
-        assert!(close(f64::from(before_total.m.time_ms), f64::from(after_total.m.time_ms)), "{context} 总时间 {} vs {}", before_total.m.time_ms, after_total.m.time_ms);
-        assert!(close(f64::from(before_total.m.flops), f64::from(after_total.m.flops)), "{context} 总 flops");
-        assert!(close(f64::from(before_total.m.bytes), f64::from(after_total.m.bytes)), "{context} 总 bytes");
-        println!("{context:58} slots {} → {}  time {:.4} ms  flops {:.3e}  bytes {:.3e}",
-            before_tree.n_slots(), after_tree.n_slots(), after_total.m.time_ms, after_total.m.flops, after_total.m.bytes);
         actual
     }
 
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
     fn metrics_match_original_arch() {
+        let mut golden = Golden::open("glm53_flash_tp/metrics_match_original_arch").ignoring_idle_slots();
         let bridge = PerfApiBridge::new().unwrap();
         for (tp_size, expert_parallel) in DEPLOYMENTS {
           for folding in FOLDINGS {
-            let (before, after) = build_both(tp_size, expert_parallel, folding, &bridge);
+            let (before, after) = build_both(tp_size, expert_parallel, folding, true, &bridge);
             for (batch_name, batch) in batches() {
-                compare_batch(&format!("tp={tp_size} ep={expert_parallel} {folding:?} {batch_name}"), &before, &after, &batch);
+                compare_batch(&mut golden, &format!("tp={tp_size} ep={expert_parallel} {batch_name}"), &before, &after, &batch);
             }
           }
         }
+        golden.finish();
     }
 
     /// 短 append（前缀后只追加 1 个 token）按 decode 跑，以及上下文都不超过 index_topk（2048）的 decode：
@@ -774,14 +699,16 @@ mod tests {
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
     fn short_decode_metrics_match_original_arch() {
+        let mut golden = Golden::open("glm53_flash_tp/short_decode_metrics_match_original_arch").ignoring_idle_slots();
         let bridge = PerfApiBridge::new().unwrap();
         for (tp_size, expert_parallel) in DEPLOYMENTS {
-            let (before, after) = build_both(tp_size, expert_parallel, LayerFolding::AllIdentical, &bridge);
+            let (before, after) = build_both(tp_size, expert_parallel, LayerFolding::AllIdentical, true, &bridge);
             for (batch_name, batch, expected_path) in short_batches() {
                 let context = format!("tp={tp_size} ep={expert_parallel} {batch_name}");
-                assert_path(&context, &compare_batch(&context, &before, &after, &batch), &expected_path);
+                assert_path(&context, &compare_batch(&mut golden, &context, &before, &after, &batch), &expected_path);
             }
         }
+        golden.finish();
     }
 
     /// 按 token 分 prefill query：条件成立的迭代多出两次交换、稀疏 attention 按全部头算；不成立的迭代和 ByHeads 逐项相同。
@@ -793,7 +720,7 @@ mod tests {
         parallel.kernel_path.mla_layout_copies = false;
         let built = |prefill_query_sharding| {
             let paths = KernelPaths { dsa: DsaKernelPath { prefill_query_sharding, ..Default::default() }, ..Default::default() };
-            build_with_paths("glm".into(), &model, &parallel, &demand(), &ConfigConstants::default(), paths, LayerFolding::AllIdentical, &bridge).unwrap()
+            build_with_paths("glm".into(), &model, &parallel, &demand(true), &ConfigConstants::default(), paths, LayerFolding::AllIdentical, &bridge).unwrap()
         };
         let (by_heads, by_tokens) = (built(PrefillQuerySharding::ByHeads), built(PrefillQuerySharding::ByTokens));
         let long_contexts = |count: usize| vec![3000; count];
@@ -815,7 +742,7 @@ mod tests {
         let model = model_cfg();
         let parallel = parallel(4, true);
         dsl::record(&parallel.gpu_name, || {
-            let network = Glm53Flash::new(&model, &parallel, &demand(), &ConfigConstants::default(), KernelPaths::default());
+            let network = Glm53Flash::new(&model, &parallel, &demand(true), &ConfigConstants::default(), KernelPaths::default());
             match predicate {
                 Some(predicate) => forward_under(&network, predicate),
                 None => network.forward(),
