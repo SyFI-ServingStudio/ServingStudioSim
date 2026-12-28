@@ -37,7 +37,7 @@ Install once: `cargo install just`. Then from the repo root:
 
 ```bash
 just              # = test-cpu (the fast default gate)
-just test-cpu     # Rust --lib tests beside mocked pytest, ~20 s (no GPU)
+just test-cpu     # Rust --lib tests beside mocked pytest, a few minutes (no GPU)
 just test-presets # every public predict/sim preset member built through the binary
 just test-gpu     # gpu tier (throughput regression, cupti, …) on a CUDA box
 just test-agent   # Codex skill-test harness (tests/skill_tests/*.md)
@@ -147,7 +147,7 @@ registry behavior in shared infra tests.
 
 - Pure logic → no marker (cpu). Keep it deterministic and mock the GPU.
 - Builds every public preset member (seconds per member through the binary) →
-  `@pytest.mark.presets`, so `test-cpu` stays near 20 s.
+  `@pytest.mark.presets`, so `test-cpu` stays the quick one.
 - Runs the simulator in the cpu tier → take the `debug_sim_bin` fixture (its path) or
   `debug_build` (launcher code that asks for release gets it). Both build the current sources.
 - Needs the release binary / a CUDA device / warm db → add `@pytest.mark.needs_binary` /

@@ -38,9 +38,9 @@ auto-skips what the host can't run. Use the `just` recipes (install: `cargo
 install just`) — they encode the env gotchas:
 
 ```bash
-just test-cpu     # Rust --lib beside mocked pytest, xdist-parallel (~20 s). The default gate.
+just test-cpu     # Rust --lib beside mocked pytest, xdist-parallel (a few minutes). The default gate.
                   #   `just test-cpu 4` on a smaller host.
-just test-presets # every public preset member built through the binary (~45 s);
+just test-presets # every public preset member built through the binary (minutes);
                   #   run after touching presets, public_api or the catalogs.
 just test-gpu     # gpu tier (throughput regression, cupti). Needs a CUDA device;
                   #   the launcher builds the binary + warms profile.db itself.
