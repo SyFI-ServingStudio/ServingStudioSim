@@ -93,6 +93,8 @@ floors. The row stays in the label so location maps still name it.
 from __future__ import annotations
 
 import json
+import multiprocessing
+import os
 import sys
 from dataclasses import replace as replace_dataclass
 from functools import cache
@@ -1480,10 +1482,28 @@ def _direct_group_stage_views(
     )
 
 
+#: Processes that label one group's shapes, unless :data:`_PROCESSES_VARIABLE` says
+#: otherwise. An analysis runs two labelers at once, and a sweep many analyses, so
+#: this stays far below the host's cores.
+_LABEL_PROCESSES = 8
+_PROCESSES_VARIABLE = "MODEL_WORK_PROCESSES"
+#: Shapes one process takes at a time. A group that fits in one chunk is labelled in this process.
+_LABEL_CHUNK_ROWS = 256
+
+
+def _label_process_count(chunk_count: int) -> int:
+    requested = int(os.environ.get(_PROCESSES_VARIABLE, _LABEL_PROCESSES))
+    return max(1, min(requested, os.cpu_count() or 1, chunk_count))
+
+
 def _reduce_direct_group(
     model, shapes: _ShapeColumns, rows: np.ndarray, spec: dict, peak, bandwidth_gbps: float
 ) -> tuple[float, float, dict[str, dict]]:
     """Correct fallback for a model whose work is not affine in a basis.
+
+    Each shape is labelled on its own, in a few forked processes when there are many.
+    The labels are added here, in row order, so the result does not depend on the
+    number of processes, down to the last bit.
 
     `peak` / `bandwidth_gbps` are passed in rather than rebuilt per shape: the
     resolver memoizes per dtype, so constructing one per shape threw the memo
@@ -1492,8 +1512,37 @@ def _reduce_direct_group(
     fused_seconds = 0.0
     segmented_seconds = 0.0
     segments_by_name: dict[str, dict] = {}
-    default_dtype = spec["dtype"]
-    for row in rows:
+    chunks = [rows[at : at + _LABEL_CHUNK_ROWS] for at in range(0, len(rows), _LABEL_CHUNK_ROWS)]
+
+    def label(chunk: np.ndarray):
+        return _label_rows(model, shapes, chunk, spec["dtype"], peak, bandwidth_gbps)
+
+    for fused, segmented, segments in _map_forked(label, chunks):
+        fused_seconds = _add_in_order(fused_seconds, fused)
+        segmented_seconds = _add_in_order(segmented_seconds, segmented)
+        for (name, compute_dtype), columns in segments.items():
+            segment = {"name": name, "compute_dtype": compute_dtype}
+            aggregate = _empty_aggregate(segments_by_name, segment)
+            for quantity, column in columns.items():
+                aggregate[quantity] = _add_in_order(aggregate[quantity], column)
+    return fused_seconds, segmented_seconds, segments_by_name
+
+
+def _add_in_order(total: float, terms: np.ndarray) -> float:
+    """``total`` plus each term in turn, rounded as a loop would (``np.sum`` adds in pairs)."""
+    return float(np.cumsum(np.concatenate(([total], terms)))[-1])
+
+
+def _label_rows(
+    model, shapes: _ShapeColumns, rows: np.ndarray, default_dtype: str, peak, bandwidth_gbps: float
+) -> tuple[np.ndarray, np.ndarray, dict[tuple[str, str], dict[str, np.ndarray]]]:
+    """Each row's label times its occurrences: fused seconds, segmented seconds, and
+    per (segment, dtype) its quantities. A segment a row does not have is zero there.
+    """
+    fused = np.zeros(len(rows))
+    segmented = np.zeros(len(rows))
+    segments: dict[tuple[str, str], dict[str, np.ndarray]] = {}
+    for position, row in enumerate(rows):
         occurrences = int(shapes.occurrences[row])
         label = _floor_label(model, _aggregate_workload(shapes.totals(int(row)), model))
         payload = _payload_from_segment_work(
@@ -1505,14 +1554,42 @@ def _reduce_direct_group(
             peak,
             bandwidth_gbps,
         )
-        fused_seconds += payload["necessary"] * occurrences
-        segmented_seconds += payload["segmented"] * occurrences
+        fused[position] = payload["necessary"] * occurrences
+        segmented[position] = payload["segmented"] * occurrences
         for segment in payload["segments"]:
-            aggregate = _empty_aggregate(segments_by_name, segment)
-            aggregate["flops"] += segment["flops"] * occurrences
-            aggregate["bytes"] += segment["bytes"] * occurrences
-            aggregate["necessary"] += segment["necessary"] * occurrences
-    return fused_seconds, segmented_seconds, segments_by_name
+            key = (segment["name"], segment["compute_dtype"])
+            columns = segments.get(key)
+            if columns is None:
+                columns = segments[key] = {
+                    quantity: np.zeros(len(rows)) for quantity in ("flops", "bytes", "necessary")
+                }
+            for quantity, column in columns.items():
+                column[position] = segment[quantity] * occurrences
+    return fused, segmented, segments
+
+
+#: The function the forked processes of :func:`_map_forked` call. They inherit it, so
+#: its model and shapes are never pickled.
+_forked_function = None
+
+
+def _call_forked_function(item):
+    return _forked_function(item)
+
+
+def _map_forked(function, items: list):
+    """``map(function, items)``, in order, in forked processes when there are several items."""
+    global _forked_function
+    processes = _label_process_count(len(items))
+    if processes == 1:
+        yield from map(function, items)
+        return
+    _forked_function = function
+    try:
+        with multiprocessing.get_context("fork").Pool(processes) as pool:
+            yield from pool.imap(_call_forked_function, items)
+    finally:
+        _forked_function = None
 
 
 def _empty_aggregate(target: dict[str, dict], segment: dict) -> dict:

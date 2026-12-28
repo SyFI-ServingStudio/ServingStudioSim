@@ -44,7 +44,7 @@ use serde_json::{json, Map, Value};
 
 use crate::conservation::workload::{
     collect_iteration_workload, collect_workload_by_worker, collect_workload_shapes_by_worker,
-    WeightedWorkload, WorkloadTotals,
+    RequestGeometry, WeightedWorkload, WorkloadTotals,
 };
 use crate::kernel_query::owning_repo_root;
 
@@ -740,7 +740,7 @@ struct WorkloadColumns<'a> {
     prefill_requests: Vec<f64>,
     prefill_stateful_requests: Vec<f64>,
     speculative_geometry: Vec<&'a BTreeMap<String, f64>>,
-    request_geometry: Vec<&'a BTreeMap<String, f64>>,
+    request_geometry: Vec<&'a HashMap<RequestGeometry, f64>>,
 }
 
 #[derive(Serialize)]
