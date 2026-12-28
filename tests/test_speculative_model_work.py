@@ -210,3 +210,19 @@ def test_default_draft_depths_match_the_simulator_defaults(debug_sim_bin):
     }
     assert rust == floors._DEFAULT_DRAFT_TOKENS
     assert set(rust) == floors._SPECULATIVE_ARCHS
+
+
+def test_locked_floors_do_not_depend_on_the_process_count(tmp_path, monkeypatch):
+    write_params(tmp_path)
+    shapes = [totals(decode=((106 + row, 6), (2053 + 3 * row, 6))) for row in range(11)]
+    composition = {
+        "occurrences": [row % 3 + 1 for row in range(11)],
+        "totals": {name: [shape[name] for shape in shapes] for name in shapes[0]},
+    }
+    monkeypatch.setattr(floors, "_LABEL_CHUNK_ROWS", 2)
+    results = []
+    for processes in ("1", "3"):
+        monkeypatch.setenv("MODEL_WORK_PROCESSES", processes)
+        results.append(floors.compute_locked_compositions(tmp_path, {"main/0": composition}))
+    assert "error" not in results[0]["main/0"]
+    assert json.dumps(results[0]) == json.dumps(results[1])

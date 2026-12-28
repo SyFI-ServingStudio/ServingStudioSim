@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
 
@@ -550,6 +552,80 @@ def test_location_maps_list_each_call_and_row_once_per_layer_kind():
         for location in location_map["locations"]:
             assert location["calls"] and location["semantics"], name
             assert len(location["semantics"]) == len(set(location["semantics"])), name
+
+
+#: Words that name opposite work, each with its other spellings.
+OPPOSITES = [
+    ({"prefill"}, {"decode"}),
+    ({"attn", "attention"}, {"mlp", "ffn"}),
+    ({"up"}, {"down"}),
+    ({"q", "k", "v", "kv", "qkv", "qkvr", "qkvz"}, {"o", "out"}),
+    ({"routed", "expert", "experts"}, {"shared"}),
+    ({"embedding"}, {"hidden", "head"}),
+    ({"gather", "read"}, {"scatter", "write"}),
+]
+
+
+def _swapped_rows(locations: list[dict]) -> list[str]:
+    """What the names say is mapped to another call's row.
+
+    Coverage alone cannot tell: swapping the rows of two calls that run in the same
+    layers still covers every call and every row.
+
+    - A call named like a row of its layer kind (``kda.f_b_proj``,
+      ``<kind>.f_b_proj``) must be a call of that row.
+    - A call named after one of two opposites must not have rows named after the
+      other, unless it also has its own.
+    """
+    calls_by_row: dict[str, set[str]] = defaultdict(set)
+    for location in locations:
+        for row in location["semantics"]:
+            calls_by_row[row].update(location["calls"])
+    problems = []
+    for location in locations:
+        kinds = {row.rpartition(".")[0] for row in location["semantics"]}
+        rows = [
+            set(re.split(r"[._]", row.partition(".")[2] or row)) for row in location["semantics"]
+        ]
+        for call in location["calls"]:
+            leaf = call.rpartition(".")[2]
+            for kind in kinds:
+                namesake = f"{kind}.{leaf}" if kind else leaf
+                if call not in calls_by_row.get(namesake, {call}):
+                    problems.append(f"{call} is not a call of {namesake}")
+            if any(row.rpartition(".")[2] == leaf for row in location["semantics"]):
+                continue
+            words = set(re.split(r"[._]", call))
+            for pair in OPPOSITES:
+                for named, opposite in (pair, pair[::-1]):
+                    if words & named and not words & opposite:
+                        if any(row & opposite for row in rows) and not any(
+                            row & named for row in rows
+                        ):
+                            problems.append(f"{call} has the rows {location['semantics']}")
+    return problems
+
+
+def test_location_maps_do_not_swap_rows():
+    for path in LOCATION_MAPS.glob("*.json"):
+        assert _swapped_rows(json.loads(path.read_text())["locations"]) == [], path.name
+
+
+@pytest.mark.parametrize(
+    ("name", "rows"),
+    [
+        # Same shape, same layers: nothing else tells them apart.
+        ("glm53_flash", ("kda_moe.f_b_proj", "kda_moe.g_b_proj")),
+        ("llama3", ("qkv", "o")),
+        ("glm52", ("dflash2_draft.attention_conv_proj", "dflash2_draft.mlp_conv_proj")),
+        ("qwen4_exp", ("mtp_first.fc_embedding", "mtp_first.fc_hidden")),
+    ],
+)
+def test_a_swap_of_two_calls_rows_is_found(name, rows):
+    locations = json.loads((LOCATION_MAPS / f"{name}.json").read_text())["locations"]
+    first, second = (next(one for one in locations if one["semantics"] == [row]) for row in rows)
+    first["semantics"], second["semantics"] = second["semantics"], first["semantics"]
+    assert _swapped_rows(locations)
 
 
 GLM52 = Path(__file__).resolve().parents[1] / "model" / "config" / "glm52.json"

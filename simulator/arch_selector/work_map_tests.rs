@@ -282,3 +282,53 @@ fn qwen4_exp_calls_have_locations() {
         assert_covers("qwen4_exp", "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative", B200, "qwen3_8_flash_next_nvfp4.json", absent, json!({"draft_tokens": draft_tokens}));
     }
 }
+
+#[test]
+fn llama3_calls_have_locations() {
+    assert_covers("llama3", "llama3_dense", "NVIDIA H200", "llama3_8b.json", &[], json!({"fp8": false}));
+    for tp_size in [2, 4] {
+        assert_covers("llama3", "llama3_dense_tp", "NVIDIA H200", "llama3_8b.json", &[], json!({"fp8": false, "tp_size": tp_size}));
+    }
+}
+
+#[test]
+fn ergo_calls_have_locations() {
+    assert_covers("ergo", "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark", B200, "ergo_mxfp4.json", &[], json!({"routing": "uniform"}));
+}
+
+/// The arch types no map is for. Their runs have no necessary-work comparison by location.
+const WITHOUT_MAP: &[&str] = &[
+    "deepseek_v41_vllm",
+    "deepseek_v41_vllm_dp_attn_ep_moe",
+    "deepseek_v41_vllm_dp_attn_ep_moe_dspark",
+    "deepseek_v41_vllm_dspark",
+    "deepseek_v41_vllm_pp",
+    "deepseek_v41_vllm_serial_streams",
+    "deepseek_v4_vllm",
+    "deepseek_v4_vllm_serial_streams",
+    "ergo_vllm_mxfp4_pp",
+    "ergo_vllm_mxfp4_tp_attn_ep_moe",
+    "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2",
+    "glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2",
+    "glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2",
+    "kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark",
+    "llama3_dp_attn_tp_ffn",
+    "minimax_m4_official_dcp8",
+    "minimax_m4_official_tp7_batch",
+    "qwen3_moe_dp_attn_ep_ffn",
+    "qwen3_moe_fp8_dp_attn_ep_ffn",
+];
+
+/// A new arch type gets a map, or is listed as having none.
+#[test]
+fn every_arch_type_has_a_map_or_is_listed() {
+    let schema = crate::commands::list_params::list_params();
+    let arch_types: BTreeSet<&str> = schema["providers"]["arch"]["iter_wise"].as_object().unwrap().keys().map(String::as_str).collect();
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/work/location_maps");
+    let mapped: BTreeSet<String> = std::fs::read_dir(directory).unwrap()
+        .flat_map(|file| serde_json::from_slice::<LocationMap>(&std::fs::read(file.unwrap().path()).unwrap()).unwrap().arch_types).collect();
+    let without_map: Vec<&str> = arch_types.iter().copied().filter(|&arch_type| !mapped.contains(arch_type)).collect();
+    assert_eq!(without_map, WITHOUT_MAP);
+    let unknown: Vec<&String> = mapped.iter().filter(|arch_type| !arch_types.contains(arch_type.as_str())).collect();
+    assert!(unknown.is_empty(), "maps for arch types that do not exist: {unknown:?}");
+}
