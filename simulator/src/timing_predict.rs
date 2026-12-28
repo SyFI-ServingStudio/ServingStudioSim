@@ -46,15 +46,15 @@ use schema_derive::ParamStruct;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::arch::build::{
+use crate::arch_selector::build::{
     build_attn_model, build_ffn_model, build_iter_model, build_speculative_iter_model,
 };
-use crate::arch::contract::{
+use crate::contract::{
     ArchGroupInput, AttnArchInput, AttnLayerwiseModel, FfnArchInput, FfnLayerwiseModel,
     IterwiseUnifiedModel, PrefixRedistribution, SpeculativeArchGroupInput, SpeculativeArchInput,
     SpeculativeDecodeInput, SpeculativeUnifiedModel, UnifiedArchInput,
 };
-use crate::arch::{AttnArchSel, FfnArchSel, IterArchSel};
+use crate::arch_selector::config::{AttnArchSel, FfnArchSel, IterArchSel};
 use crate::common::{Time, TooLong, WorkerId};
 use crate::deployment::BackendOverrides;
 use crate::log::CostLogPolicy;
@@ -1390,7 +1390,7 @@ mod tests {
             ) -> LeafMetrics {
                 unreachable!("a rejected case must not be costed")
             }
-            fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
+            fn kv_cache_layout(&self) -> crate::contract::kv_layout::KvCacheLayout {
                 self.0.kv_cache_layout()
             }
             fn gpus_per_replica(&self) -> u16 {

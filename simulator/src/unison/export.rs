@@ -21,8 +21,8 @@ use std::path::PathBuf;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::Glm53FlashKernelPath;
-use crate::arch::{Glm53FlashModelCfg, Glm53FlashVllmParallel};
+use crate::unison::model::glm53_flash_config::Glm53FlashKernelPath;
+use crate::unison::model::glm53_flash_config::{Glm53FlashModelCfg, Glm53FlashVllmParallel};
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::engine::KernelQueryEntry;
 use crate::timing::PerfApiBridge;

@@ -11,7 +11,7 @@
 //! Every launch but attention runs on the graph-padded rows; attention reads
 //! the real requests.
 
-use crate::op::Op;
+use crate::unison::op::compound::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     RelBiasAttentionKernel, RelBiasAttentionKernelConfig, RelBiasAttentionKernelInput,

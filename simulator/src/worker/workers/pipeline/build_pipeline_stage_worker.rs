@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::arch::contract::IterwiseUnifiedModel;
 use crate::common::{PoolId, SharedRequests, WorkerId};
+use crate::contract::IterwiseUnifiedModel;
 use crate::timing::CostManifestDoc;
 use crate::worker::cost_buffers::CostBuffers;
 use crate::worker::execution::UnifiedIterExecution;

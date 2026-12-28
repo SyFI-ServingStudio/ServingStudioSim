@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::{
@@ -22,6 +21,7 @@ use crate::timing::kernels::{
     Nvfp4QuantKernelConfig, Nvfp4QuantKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 
 use super::glm53_common::push_or_zero;
 

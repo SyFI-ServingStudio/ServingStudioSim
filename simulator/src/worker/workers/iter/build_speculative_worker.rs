@@ -22,7 +22,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::arch::contract::SpeculativeUnifiedModel;
+use crate::contract::SpeculativeUnifiedModel;
 use crate::common::{PoolId, SharedRequests, WorkerId};
 use crate::log::PrefixCacheLogger;
 use crate::worker::admission::{
@@ -231,7 +231,7 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
 mod tests {
     use super::*;
 
-    use crate::arch::contract::SpeculativeArchInput;
+    use crate::contract::SpeculativeArchInput;
     use crate::common::{AcceptanceProfile, DecodingStrategy, RequestId, Time};
     use crate::test_helpers::{lm, shared_with, test_cluster};
     use crate::timing::LeafMetrics;
@@ -271,12 +271,12 @@ mod tests {
             lm(1.0)
         }
 
-        fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
-            crate::arch::kv_layout::KvCacheLayout::new().with_part(
-                crate::arch::kv_layout::KvCachePart::per_token(
+        fn kv_cache_layout(&self) -> crate::contract::kv_layout::KvCacheLayout {
+            crate::contract::kv_layout::KvCacheLayout::new().with_part(
+                crate::contract::kv_layout::KvCachePart::per_token(
                     "kv",
                     1024,
-                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                 ),
             )
         }
@@ -428,12 +428,12 @@ mod tests {
                 }
                 FakeSpeculativeModel.eval_speculative_iter(batch, slots, scratch)
             }
-            fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
-                crate::arch::kv_layout::KvCacheLayout::new().with_part(
-                    crate::arch::kv_layout::KvCachePart::per_token(
+            fn kv_cache_layout(&self) -> crate::contract::kv_layout::KvCacheLayout {
+                crate::contract::kv_layout::KvCacheLayout::new().with_part(
+                    crate::contract::kv_layout::KvCachePart::per_token(
                         "kv",
                         1024,
-                        crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                        crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                     ),
                 )
             }
@@ -547,12 +547,12 @@ mod tests {
                 }
                 FakeSpeculativeModel.eval_speculative_iter(batch, slots, scratch)
             }
-            fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
-                crate::arch::kv_layout::KvCacheLayout::new().with_part(
-                    crate::arch::kv_layout::KvCachePart::per_token(
+            fn kv_cache_layout(&self) -> crate::contract::kv_layout::KvCacheLayout {
+                crate::contract::kv_layout::KvCacheLayout::new().with_part(
+                    crate::contract::kv_layout::KvCachePart::per_token(
                         "kv",
                         1024,
-                        crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                        crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                     ),
                 )
             }
@@ -632,7 +632,7 @@ mod tests {
                     .fetch_max(batch.groups[0].request_count(), Ordering::Relaxed);
                 FakeSpeculativeModel.eval_speculative_iter(batch, slots, scratch)
             }
-            fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
+            fn kv_cache_layout(&self) -> crate::contract::kv_layout::KvCacheLayout {
                 FakeSpeculativeModel.kv_cache_layout()
             }
             fn max_model_len(&self) -> u32 {
@@ -706,12 +706,12 @@ mod tests {
                 assert!(batch.groups.iter().all(|group| group.batch_tokens <= 8));
                 FakeSpeculativeModel.eval_speculative_iter(batch, slots, scratch)
             }
-            fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
-                crate::arch::kv_layout::KvCacheLayout::new().with_part(
-                    crate::arch::kv_layout::KvCachePart::per_token(
+            fn kv_cache_layout(&self) -> crate::contract::kv_layout::KvCacheLayout {
+                crate::contract::kv_layout::KvCacheLayout::new().with_part(
+                    crate::contract::kv_layout::KvCachePart::per_token(
                         "kv",
                         1024,
-                        crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                        crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                     ),
                 )
             }
@@ -780,7 +780,7 @@ mod tests {
         // block earlier. An 18-token prompt under an 18-token cap with a
         // 4-token block runs whole (plain), 16 + 2 (aligned), or 12 + 6
         // (aligned, pruning drafter).
-        use crate::arch::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart};
+        use crate::contract::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart};
         use crate::worker::config::PrefillChunkAlignment;
         use std::sync::Mutex;
         struct HybridModel {
@@ -808,12 +808,12 @@ mod tests {
                     .with_part(KvCachePart::per_token(
                         "kv",
                         1,
-                        crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                        crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                     ))
                     .with_part(KvCachePart::per_request(
                         "state",
                         1,
-                        crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                        crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                     ))
                     .with_engine(EngineOverhead {
                         block_tokens: Some(4),

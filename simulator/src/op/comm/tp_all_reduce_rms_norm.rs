@@ -22,7 +22,6 @@
 //! All leaves are compiled whichever path a step takes; the inactive ones are
 //! pushed as zero, so the slot layout does not depend on the batch (INV-1).
 
-use crate::op::Op;
 use crate::timing::kernels::{
     AllReduceKernel, AllReduceKernelConfig, AllReduceKernelInput, AllReduceResidualRmsNormKernel,
     AllReduceResidualRmsNormKernelConfig, AllReduceResidualRmsNormKernelInput,
@@ -32,6 +31,7 @@ use crate::timing::kernels::{
 use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge, Probe, SlotInput,
 };
+use crate::unison::op::compound::Op;
 
 #[derive(Clone, Debug)]
 pub struct TpAllReduceRmsNormConfig {

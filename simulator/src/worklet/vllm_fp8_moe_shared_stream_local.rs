@@ -16,19 +16,18 @@
 //! branch is a serial `Sum`, so the manifest position does not change the
 //! cost.
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, SingleGemmKernel,
     SingleGemmKernelConfig, SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 
 use super::bf16_gated_shared_expert_local::{
     Bf16GatedSharedExpertLocalWorklet, Bf16GatedSharedExpertLocalWorkletConfig,
     Bf16GatedSharedExpertLocalWorkletResolved,
 };
-use super::deepseek_v41_common::SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD;
 use super::glm53_common::{
     atomic, elementwise, push_or_zero, Glm53ActivationQuantConfig, Glm53WeightPrecision,
 };
@@ -39,6 +38,7 @@ use super::glm53_moe_local::{
 use super::vllm_nvfp4_moe_shared_stream_local::{
     add_config, build_shared_pair, compose_block, eval_shared_and_add, resolve_shared, router_gemm,
 };
+use crate::unison::model::deepseek_v41::config::SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD;
 
 /// Bytes of one FP32 activation scale.
 const SCALE_BYTES: u32 = 4;

@@ -39,20 +39,22 @@
 
 use std::sync::Arc;
 
-use crate::arch::contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
-use crate::arch::glm52_model_cfg::Glm52MtpMode;
 use crate::arch::glm52_vllm_nvfp4_dsa_moe::{
-    fit_failed, kv_cache_layout, normalize_speculative_input, Glm52TargetForward,
-    Glm52VllmNvfp4DsaMoeResolved, NormalizedBatch, VerifyDecodeSplit,
+    fit_failed, Glm52TargetForward, Glm52VllmNvfp4DsaMoeResolved,
 };
-use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
-use crate::op::Op;
+use crate::contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
+use crate::contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{AllReduceKernel, AllReduceKernelConfig, AllReduceKernelInput};
 use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, Probe, SlotInput,
 };
+use crate::unison::model::glm52::config::Glm52MtpMode;
+use crate::unison::model::glm52::vllm_rules::{
+    kv_cache_layout, normalize_speculative_input, NormalizedBatch, VerifyDecodeSplit,
+};
+use crate::unison::op::compound::Op;
 use crate::worklet::{
     Dflash2ContextKvLocalWorklet, Dflash2ContextKvLocalWorkletInput,
     Dflash2ContextKvLocalWorkletResolved, Dflash2DraftAttnLocalWorklet,
@@ -61,117 +63,6 @@ use crate::worklet::{
     Dflash2DraftFfnLocalWorkletResolved, Dflash2SelectorLocalWorklet,
     Dflash2SelectorLocalWorkletInput, Dflash2SelectorLocalWorkletResolved,
 };
-
-/// The DFlash2 draft attention leaf (`draft_attention`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DraftAttention {
-    /// FlashInfer `fa2` ragged rect at bf16 query and KV: the only rect
-    /// backend measured on B200 before the FA4 runner; it reads twice the
-    /// engine's KV bytes.
-    #[default]
-    Fa2Bf16,
-    /// vLLM's FA4 over the fp8 paged cache with `num_splits = 32`, the FULL
-    /// CUDA graph's default (`max_num_splits`): the engine's call. Forward plus
-    /// the split combine.
-    Fa4Fp8Split32,
-    /// `num_splits = 1` (one forward launch) when a launch carries at least
-    /// [`NOSPLIT_MIN_REQUESTS`] requests, where it is bit-identical to 32
-    /// splits; 32 splits below.
-    Fa4Fp8NosplitFrom16,
-}
-
-/// Requests per launch from which `fa4_fp8_nosplit_from16` drops the splits.
-pub const NOSPLIT_MIN_REQUESTS: u32 = 16;
-
-/// The `draft_attention` choices the launcher schema advertises.
-pub const DRAFT_ATTENTIONS: [&str; 3] = ["fa2_bf16", "fa4_fp8_split32", "fa4_fp8_nosplit_from16"];
-
-impl DraftAttention {
-    pub fn backends(self) -> Vec<&'static str> {
-        vec![match self {
-            Self::Fa2Bf16 => "fa2",
-            Self::Fa4Fp8Split32 | Self::Fa4Fp8NosplitFrom16 => "vllm_fa4_split32",
-        }]
-    }
-
-    /// `Some((min_requests, backends))`: launches of at least `min_requests`
-    /// requests run these backends instead of [`Self::backends`].
-    pub fn large_batch(self) -> Option<(u32, Vec<&'static str>)> {
-        match self {
-            Self::Fa4Fp8NosplitFrom16 => Some((NOSPLIT_MIN_REQUESTS, vec!["vllm_fa4_nosplit"])),
-            _ => None,
-        }
-    }
-
-    pub fn dtype(self) -> DType {
-        match self {
-            Self::Fa2Bf16 => DType::Bf16,
-            Self::Fa4Fp8Split32 | Self::Fa4Fp8NosplitFrom16 => DType::Fp8E4m3,
-        }
-    }
-}
-
-/// The DFlash2 draft vocabulary top-k (`draft_topk`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DraftTopk {
-    /// FlashInfer's deterministic radix top-k (the engine's).
-    #[default]
-    Flashinfer,
-    /// Exact threshold top-k (slice maxima, a per-row threshold, an exact
-    /// select over the candidates at or above it) up to
-    /// [`THRESHOLD_MAX_ROWS`] rows per launch, where it reproduces FlashInfer's
-    /// tie order; FlashInfer above.
-    ThresholdSmallRows,
-}
-
-/// Rows per launch up to which the threshold top-k reproduces FlashInfer's
-/// deterministic tie order (job 22385: ids identical at 512-576 rows, 31% at
-/// 640 and 768, where FlashInfer takes another path).
-pub const THRESHOLD_MAX_ROWS: u32 = 560;
-
-/// The `draft_topk` choices the launcher schema advertises.
-pub const DRAFT_TOPKS: [&str; 2] = ["flashinfer", "threshold_small_rows"];
-
-impl DraftTopk {
-    /// `small_rows` of the selector config: launches of at most `max_rows`
-    /// rows run these backends instead of FlashInfer's.
-    pub fn small_rows(self) -> Option<(u32, Vec<&'static str>)> {
-        match self {
-            Self::Flashinfer => None,
-            Self::ThresholdSmallRows => Some((THRESHOLD_MAX_ROWS, vec!["triton_threshold"])),
-        }
-    }
-}
-
-/// The DFlash2 draft-chain options (all off by default).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Dflash2DraftChain {
-    pub attention: DraftAttention,
-    pub topk: DraftTopk,
-    /// `draft_context_kv_store`: one launch normalizes, rotates and writes
-    /// every draft layer's context K/V.
-    pub context_kv_store: bool,
-    /// `draft_qk_norm_rope_kv_write`: one launch for q/k norm, RoPE, the fp8
-    /// query quant and the block's K/V write.
-    pub qk_norm_rope_kv_write: bool,
-    /// `draft_conv_residual_norm`: each conv finish fused with the residual
-    /// RMSNorm after it.
-    pub conv_residual_norm: bool,
-}
-
-impl Dflash2DraftChain {
-    /// Fail on a combination no engine runs.
-    pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.qk_norm_rope_kv_write || self.attention != DraftAttention::Fa2Bf16,
-            "draft_qk_norm_rope_kv_write emits an fp8 query and fp8 K/V for the FA4 call; \
-             it needs an fa4_fp8_* draft_attention, not fa2_bf16"
-        );
-        Ok(())
-    }
-}
 
 /// Everything the proposer needs that the target config does not carry. The
 /// draft is a separate checkpoint, so none of it can be derived from the GLM-5.2
@@ -211,7 +102,7 @@ pub(crate) fn compile_draft_ranks(
 /// it scheduled (prefill chunks and verify windows).
 pub(crate) fn eval_draft_ranks(
     drafts: &[Dflash2DraftStage],
-    input: &crate::arch::contract::SpeculativeArchInput,
+    input: &crate::contract::SpeculativeArchInput,
     draft_tokens: u32,
     ev: &mut Evaluator,
 ) {

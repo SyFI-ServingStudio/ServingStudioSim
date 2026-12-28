@@ -35,7 +35,6 @@
 //! Not modeled: the prefill branch's `query_start_loc` offset (one tiny int
 //! elementwise launch).
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, EmbeddingRowGatherKernel,
@@ -46,6 +45,7 @@ use crate::timing::kernels::{
     SingleGemmKernelConfig, SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 use crate::worklet::glm53_common::{atomic, elementwise, push_or_zero};
 
 const HOST_UVA: &str = "host_uva";

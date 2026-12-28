@@ -11,9 +11,8 @@
 //! | [`DSA_ROOTS`] | 迭代 | `rank_batches[i]` 是第 i 个 root，它的 `rank_batches` 是发给其余各 rank 的行 |
 //! | [`PREFIX_ROOTS`] | 迭代 | `rank_batches[r]` 是 rank r 要广播前缀的请求 |
 
-use crate::arch::contract::{split_short_appends, DsaCpChunk, DsaCpScope, SpeculativeArchInput};
+use crate::contract::{DsaCpChunk, DsaCpScope, SpeculativeArchInput, split_short_appends};
 use crate::common::Fabric;
-use crate::op::comm::{indexer_entries, INDEXER_ROW_VALUES, INDEXER_TOKENS_PER_ENTRY, LATENT_ROW_VALUES};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::moe_ep_all_gather::MAX_RANK_TOKENS;
 use crate::timing::kernels::MoeEpReduceScatterSpec;
@@ -110,7 +109,7 @@ impl ContextParallelExchange {
     }
 
     /// 前向开头一次：各 root 广播其余 rank 还没有的前缀 cache（全部 DSA 层合成一个 buffer）。
-    pub(super) fn broadcast_prefixes(&self, parts: &[crate::arch::kv_layout::KvCachePart]) {
+    pub(super) fn broadcast_prefixes(&self, parts: &[crate::contract::kv_layout::KvCachePart]) {
         dsl::when(&has_chunks(), || dsl::on_batch(PREFIX_ROOTS, || op::nccl_broadcast_prefixes("dsa_cp.prefix_broadcast", parts, CommunicationGroup { rank_count: self.rank_count, fabric: Fabric::Nvlink })));
     }
 
@@ -320,4 +319,32 @@ pub(super) fn check_chunks(input: &SpeculativeArchInput, scope: Option<DsaCpScop
         }
     }
     Ok(())
+}
+
+/// One MLA latent row: 512 B as bf16 values.
+pub const LATENT_ROW_VALUES: u32 = 256;
+
+/// One indexer entry (132 B) padded to the profiled 144 B bf16 row.
+pub const INDEXER_ROW_VALUES: u32 = 72;
+
+/// Indexer entries per token row of the kpool.
+pub const INDEXER_TOKENS_PER_ENTRY: u32 = 4;
+
+/// Indexer entries a segment of `tokens` after `prefix` writes.
+pub fn indexer_entries(prefix: u32, tokens: u32) -> u32 {
+    (prefix + tokens).div_ceil(INDEXER_TOKENS_PER_ENTRY) - prefix / INDEXER_TOKENS_PER_ENTRY
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_segment_carries_the_indexer_entries_its_tokens_touch() {
+        assert_eq!(indexer_entries(0, 4), 1);
+        assert_eq!(indexer_entries(0, 5), 2);
+        assert_eq!(indexer_entries(3, 2), 2);
+        assert_eq!(indexer_entries(4, 4), 1);
+        assert_eq!(indexer_entries(1000, 513), 129);
+    }
 }

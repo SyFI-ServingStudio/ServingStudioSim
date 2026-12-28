@@ -14,7 +14,7 @@
 //! - EP 组跨节点（EP16）时 all-to-all 用 `op::moe_alltoall_across_nodes`（DeepEP internode 式：RDMA 段按 `p2p_inter` 计价，
 //!   NVLink 转发段用节点内的 `moe_alltoall`，两段串行）；EP 组在节点内（EP8）时照旧用 `moe_alltoall`。
 
-use crate::arch::Glm53FlashModelCfg;
+use crate::unison::model::glm53_flash_config::Glm53FlashModelCfg;
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::moe_alltoall::MoeAlltoallDirection;

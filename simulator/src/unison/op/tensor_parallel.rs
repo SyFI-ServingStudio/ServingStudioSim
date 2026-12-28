@@ -3,7 +3,7 @@
 //! `fused_ag_gemm`、`cute_gemm_rs`；字节等量的 NCCL 通信 → L1 `fixed_collective`；
 //! 拿 bf16 all-gather 的带宽给 kernel 内的 NVLink 直写计价的 [`in_kernel_exchange`]。
 
-use crate::arch::kv_layout::KvCachePart;
+use crate::contract::kv_layout::KvCachePart;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::moe_ep_all_gather::MoeEpCollectiveKernelInput;
 use crate::timing::kernels::{

@@ -3,7 +3,7 @@
 //! - verify 和 prefill 混合：两类行各自挑出来算，结果按行写回；
 //! - 只有 prefill：chunk delta rule。
 
-use crate::arch::qwen4_exp_model_cfg::Qwen4ExpModelCfg;
+use crate::unison::model::qwen4_exp::config::Qwen4ExpModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;

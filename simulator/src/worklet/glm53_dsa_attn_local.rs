@@ -43,13 +43,6 @@
 use std::sync::{Arc, Mutex};
 
 use crate::common::gpu::{compute_capability, sm_count};
-use crate::op::attention::vllm_prefill_chunks::{
-    build_packed_topk, eval_chunk_topk, plan_prefill_chunks, PrefillChunk, VllmPrefillBudget,
-};
-use crate::op::attention::{
-    Glm53KpoolSparseMlaConfig, Glm53KpoolSparseMlaInput, Glm53KpoolSparseMlaOp,
-};
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::sparse_indexer_topk::COOPERATIVE_MAX_ROWS;
 use crate::timing::kernels::{
@@ -80,8 +73,17 @@ use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, CoverageFlags, Dim, Evaluator, LeafMetrics,
     PerfApiBridge, Probe, SlotInput,
 };
+use crate::unison::op::compound::glm53_kpool_sparse_mla::{
+    Glm53KpoolSparseMlaConfig, Glm53KpoolSparseMlaInput, Glm53KpoolSparseMlaOp,
+};
+use crate::unison::op::compound::vllm_prefill_chunks::{
+    build_packed_topk, eval_chunk_topk, plan_prefill_chunks, PrefillChunk, VllmPrefillBudget,
+};
+use crate::unison::op::compound::Op;
 
 use super::glm53_common::{atomic, elementwise, push_or_zero, repeated};
+use crate::unison::model::glm53_flash_config::{Glm53DsaAttnLocalWorkletInput, Glm53DsaFront};
+use crate::unison::op::dsa::{list_schedule_ms, LONG_ROW_BACKENDS, TOPK_WAVE_ROWS};
 
 /// Small launches of index/mask plumbing present in every iteration.
 const GLUE_LAUNCHES: u32 = 17;
@@ -198,49 +200,6 @@ pub enum DsaGlue {
     /// The fork's launches one by one, at their real counts and bytes
     /// ([`fork_glue_launches`]).
     ForkLaunchList,
-}
-
-/// Fused launches that replace groups of the fork's DSA launches, each priced
-/// only by rows of the backend it names (a run-config override of its slot to
-/// another backend fails the build). The default is the fork's launches.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Glm53DsaFront {
-    /// The projections that read the hidden state (`fused_qkv_a`,
-    /// `wk_weights`, `kpool_gate_score`, and the fp32 `head_weights` with its
-    /// input cast) as one fp32-output GEMM over every column
-    /// (`gemm_fp32_output` on `fp32_gemm_backends`, slot `hidden_gemm`). Its
-    /// epilogue runs on this backend: decode rows take one state-update
-    /// launch (`dsa_fp32_split_state_update`, slot `hidden_state_writer`)
-    /// that rounds the bf16 column groups, LayerNorms the indexer k,
-    /// RMS-norms q and kv, appends the kv rows to the FP8 MLA cache, casts the
-    /// kpool positions and runs the kpool decode update
-    /// ([`SPLIT_STATE_WRITER_ABSORBS`]); prefill rows take one row-split
-    /// launch (`fp32_row_split_layer_norm`, slot `hidden_row_split`) and keep
-    /// the fork's norm and cache append. Absorbs the separate projections,
-    /// `indexer.k_norm` and the fork glue's hidden-state cast.
-    pub hidden_split_state_writer: Option<&'static str>,
-    /// `q_b` and the indexer's `wq_b`, which both read the normed q latent, as
-    /// one bf16 GEMM over concatenated weights (their callable and backends at
-    /// the summed width, slot `q_lora_gemm`), plus one epilogue launch on this
-    /// backend that reads the indexer query heads in place from the
-    /// concatenated output, Hadamard-rotates and FP8-quantizes them and
-    /// scales the head weights (`hadamard_fp8_quant_weight_scale`, slot
-    /// `q_lora_epilogue`). Absorbs `q_b_proj`, `indexer.wq_b`,
-    /// `indexer.q_fwht_quant` and `indexer.weight_scale`; the q/kv RMS norm
-    /// stays.
-    pub q_lora_hadamard_epilogue: Option<&'static str>,
-    /// `q_absorb`'s batched GEMM with the static FP8 quant of its output in
-    /// the epilogue (`batched_gemm_static_fp8_quant`, slot `q_absorb_fp8`).
-    /// Absorbs `q_absorb` and `q_fp8_quant`.
-    pub q_absorb_fp8: Option<&'static str>,
-    /// The decode rows' selected pools to the final physical page table and
-    /// valid counts in one launch after the decode top-k
-    /// (`dsa_pooled_topk_page_table`, slot `indexer.topk_page_table`), priced
-    /// at the batch's longest context. Absorbs the decode rows' pool expand
-    /// and index remap, and the fork glue's top-k buffer fill, pool-id cast,
-    /// sequence-length `+ 1` and buffer copy ([`PAGE_TABLE_ABSORBS`]).
-    /// Prefill rows keep the fork's expand and remap.
-    pub topk_page_table: Option<&'static str>,
 }
 
 /// The decode-row launches [`Glm53DsaFront::hidden_split_state_writer`]
@@ -654,22 +613,6 @@ pub struct Glm53DsaAttnLocalWorkletResolved {
     pub q_lora_epilogue: Option<HadamardFp8QuantWeightScaleKernelConfig>,
     pub q_absorb_fp8: Option<BatchedGemmStaticFp8QuantKernelConfig>,
     pub topk_page_table: Option<DsaPooledTopkPageTableKernelConfig>,
-}
-
-/// One iteration's DSA work on this rank.
-#[derive(Clone, Debug, Default)]
-pub struct Glm53DsaAttnLocalWorkletInput {
-    /// `(prefix, append)` per prefill request.
-    pub prefill_chunk_pairs: Vec<(u32, u32)>,
-    /// KV length per decode request, including every query row it presents
-    /// (`decode_next_n` of them, ending at this length).
-    pub decode_kv_lens: Vec<u32>,
-    /// The iteration replays a full CUDA graph (a uniform decode batch within
-    /// the captured sizes). The graph was captured on the decode indexer's
-    /// long path, so a replay runs its MQA logits and top-k at any context;
-    /// an eager or piecewise iteration takes the indexer's host-side
-    /// short-context branch ([`Glm53DsaAttnLocalWorklet::eval`]).
-    pub decode_graph_replay: bool,
 }
 
 pub struct Glm53DsaAttnLocalWorklet {
@@ -1839,97 +1782,6 @@ struct Work {
     max_seq_len: u32,
 }
 
-/// The `topk_decode` backends that run past [`COOPERATIVE_MAX_ROWS`] behind
-/// the cooperative kernel. `vllm_cuda` (persistent_topk) is the fork's "auto"
-/// chain. `deep_select` there is the same chain with its long-row kernel
-/// swapped, not the fork's explicit `deep_select` setting, which runs every
-/// batch on DeepSelect. Any other backend runs every batch on itself.
-pub(crate) const LONG_ROW_BACKENDS: [&str; 2] = ["vllm_cuda", "deep_select"];
-
-/// Rows of the one-wave uniform launch `eval_decode_topk` prices each row
-/// from: below the SM count, so the measured batch axis does not straddle a
-/// wave edge (next_n 4 at 32 requests, next_n 8 at 16, both grid knots).
-pub(crate) const TOPK_WAVE_ROWS: u32 = 128;
-
-/// Greedy in-order dispatch of each request's `next_n` rows onto `slots`
-/// parallel slots, a row costing `row_ms(pools)`; the makespan.
-pub(crate) fn list_schedule_ms(
-    pools: impl Iterator<Item = u32>,
-    next_n: u32,
-    slots: u32,
-    mut row_ms: impl FnMut(u32) -> f64,
-) -> f64 {
-    // Each row goes to an earliest-free slot. Which of two equally free
-    // slots takes it cannot change the multiset of free times, so the
-    // makespan is the same for any such pick. A winner tree over the slots
-    // keeps, in each node, the earliest free time below it and its slot, so
-    // the pick is the root and a row replays one leaf-to-root path, each
-    // step comparing two adjacent siblings. Free times start at +0.0 and
-    // only grow by non-negative costs, so their bits order them as
-    // `total_cmp` does.
-    let slots = slots as usize;
-    let leaves = slots.next_power_of_two();
-    // Node `i` has children `2i` and `2i + 1`; leaf `slot` is node `leaves + slot`.
-    let mut time = vec![u64::MAX; 2 * leaves];
-    let mut slot_of = vec![0u32; 2 * leaves];
-    for slot in 0..leaves {
-        slot_of[leaves + slot] = slot as u32;
-    }
-    // The first wave: while a slot is still untouched at +0.0, it is an
-    // earliest-free one, so row `i` of the first `slots` rows takes slot `i`
-    // (0.0 + cost is the cost) and the tree is built once after it.
-    let mut pools = pools;
-    let mut pending = (0u32, 0.0f64);
-    let mut filled = 0;
-    'wave: while filled < slots {
-        let Some(pools) = pools.next() else { break };
-        let cost = row_ms(pools);
-        for row in 0..next_n {
-            if filled == slots {
-                pending = (next_n - row, cost);
-                break 'wave;
-            }
-            time[leaves + filled] = (0.0f64 + cost).to_bits();
-            filled += 1;
-        }
-    }
-    for slot in filled..slots {
-        time[leaves + slot] = 0.0f64.to_bits();
-    }
-    let settle = |time: &mut [u64], slot_of: &mut [u32], node: usize| {
-        let left = 2 * node;
-        let pick = if time[left + 1] < time[left] {
-            left + 1
-        } else {
-            left
-        };
-        time[node] = time[pick];
-        slot_of[node] = slot_of[pick];
-    };
-    for node in (1..leaves).rev() {
-        settle(&mut time, &mut slot_of, node);
-    }
-    let (left_over, left_over_cost) = pending;
-    let rows = std::iter::once((left_over, left_over_cost))
-        .chain(pools.map(|pools| (next_n, row_ms(pools))));
-    for (count, cost) in rows {
-        for _ in 0..count {
-            let slot = if leaves == 1 { 0 } else { slot_of[1] as usize };
-            let mut node = leaves + slot;
-            time[node] = (f64::from_bits(time[node]) + cost).to_bits();
-            node /= 2;
-            while node >= 1 {
-                settle(&mut time, &mut slot_of, node);
-                node /= 2;
-            }
-        }
-    }
-    time[leaves..leaves + slots]
-        .iter()
-        .map(|&bits| f64::from_bits(bits))
-        .fold(0.0, f64::max)
-}
-
 fn derive_work(
     input: &Glm53DsaAttnLocalWorkletInput,
     decode_next_n: u32,
@@ -2026,8 +1878,8 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::op::attention::vllm_prefill_chunks::key_prefix_sum;
     use crate::timing::CoverageFlags;
+    use crate::unison::op::compound::vllm_prefill_chunks::key_prefix_sum;
 
     pub(crate) fn cfg() -> Glm53DsaAttnLocalWorkletConfig {
         Glm53DsaAttnLocalWorkletConfig {

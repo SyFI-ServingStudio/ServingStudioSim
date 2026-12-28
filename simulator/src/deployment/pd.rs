@@ -24,9 +24,9 @@ use std::sync::Arc;
 use anyhow::{bail, ensure, Context};
 
 use crate::arch::build as arch_build;
-use crate::arch::contract::{IterwiseUnifiedModel, SpeculativeUnifiedModel};
-use crate::arch::IterArchSel;
+use crate::arch_selector::config::IterArchSel;
 use crate::common::{Fabric, SharedRequests};
+use crate::contract::{IterwiseUnifiedModel, SpeculativeUnifiedModel};
 use crate::deployment::config::PdConfig;
 use crate::orchestrator::common::WorkerBuildFn;
 use crate::orchestrator::config::{GroupSpec, PoolSpec};

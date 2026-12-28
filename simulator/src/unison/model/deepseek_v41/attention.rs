@@ -3,8 +3,8 @@
 //! 两个引擎的发射不同，但张量和先后相同：投影 → 写 KV → indexer 选 top-k → 稀疏 attention → 分组输出投影。
 //! vLLM 把更多小的一段放到旁边的 stream；DeepInfer 只有输入投影这样排，prefill 和 decode 各走各的 kernel。
 
-use crate::arch::deepseek_v41_vllm::{DeepseekV41ModelCfg, LayerKind};
-use crate::op::attention::DeepseekV41CandidateRole;
+use crate::unison::model::deepseek_v41::config::{DeepseekV41ModelCfg, LayerKind};
+use crate::unison::op::compound::deepseek_v41_indexer::DeepseekV41CandidateRole;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::compressed_sparse_mla_rope_cast::SWAPAB_MAX_TOKENS;
 use crate::timing::kernels::mega_mhc::SF_LAYOUT_GEMM;
@@ -16,8 +16,8 @@ use crate::unison::op::{
     self, AllReducePath, CandidateBlocks, ChunkedIndexerSchedule, CommunicationGroup, CompressedTokenIndexer, GemmOutput, NormRopeCast, PrefillChunkPlanner,
     WindowedSparseMla, MhcBoundary, MhcMix, StreamUpdate,
 };
-use crate::worklet::deepseek_v41_common::MULTI_STREAM_GEMM_TOKEN_THRESHOLD;
-use crate::worklet::{DeepseekV41AttentionEntry, DeepseekV41IndexRole};
+use crate::unison::model::deepseek_v41::config::MULTI_STREAM_GEMM_TOKEN_THRESHOLD;
+use crate::unison::model::deepseek_v41::config::{DeepseekV41AttentionEntry, DeepseekV41IndexRole};
 
 use super::batch::{loaded_keys, stored_keys, AUX_STREAM, DECODE_LAUNCH_ROWS, DECODE_SEGMENT_ROWS, HAS_DECODE, MHC_OVERLAP, PREFILL_ROWS, SEGMENT_ROWS, SPLITS_AT_CUT, WINDOW_KEYS};
 
@@ -669,7 +669,7 @@ impl AttentionBlock {
             if self.kind.attention.candidate != DeepseekV41CandidateRole::Consumer {
                 return index;
             }
-            let chunk_rows = crate::op::attention::deepseek_v41_deepinfer_indexer::chunk_rows(blocks.topk_blocks * blocks.block_size);
+            let chunk_rows = crate::unison::op::compound::deepseek_v41_deepinfer_indexer::chunk_rows(blocks.topk_blocks * blocks.block_size);
             op::candidate_index_restore("attn.kv.candidate_restore", index, PREFILL_ROWS, DECODE_SEGMENT_ROWS, blocks, chunk_rows, max_rows)
         });
 

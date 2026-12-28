@@ -4,8 +4,10 @@
 //! 每个 norm kernel 顺便把上一层还没加的残差、attention 输出、MLP 输出加起来，所以层与层之间传的是待加的几项。
 //! GDN 的递推按批次走三条路：纯 decode 走一次打包发射；prefill 走 chunk delta rule；两者混合时 decode 的行先抄出来单独递推，再按请求拼回去。
 
-use crate::arch::qwen35_model_cfg::{Qwen35LinearPrecision, Qwen35Mixer, Qwen35ModelCfg, Qwen35Precisions};
-use crate::arch::qwen35_vllm_nvfp4_gdn_dense::{kv_cache_layout, Qwen35VllmParallel};
+pub mod config;
+
+use crate::unison::model::qwen35::config::{Qwen35LinearPrecision, Qwen35Mixer, Qwen35ModelCfg, Qwen35Precisions};
+use crate::unison::model::qwen35::config::{Qwen35VllmParallel, kv_cache_layout};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec, GdnChunkDeltaRuleSpec, GdnGatedRmsNormSpec, GdnPrefillPostConvSpec, GdnRecurrentDecodeSpec,
@@ -381,7 +383,7 @@ pub fn build(model_name: String, model: &Qwen35ModelCfg, parallel: &Qwen35VllmPa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::contract::ArchGroupInput;
+    use crate::contract::ArchGroupInput;
     use crate::arch::qwen35_vllm_nvfp4_gdn_dense as original;
     use crate::unison::model::arch_comparison::{config_file, contexts, group, missing_profile_rows, ComparedDeployment};
     use crate::unison::model::golden::Golden;

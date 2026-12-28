@@ -1,8 +1,8 @@
 //! 部署：从一次迭代的输入构造 forward 用的各份批次。引擎规则（graph 补齐、按 TP 均分、走哪个 top-k kernel、要不要 ShardQ、
 //! draft 的批次）都在这里，规则和原 arch 的 `normalize`、`worklet/kimi_k31_local.rs` 的 eval 相同。
 
-use crate::arch::contract::{SpeculativeArchGroupInput, SpeculativeArchInput};
-use crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark::{KimiDsparkCfg, KimiK31ModelCfg, KimiK31Parallel, SHARED_STREAM_TOKENS};
+use crate::contract::{SpeculativeArchGroupInput, SpeculativeArchInput};
+use crate::unison::model::kimi_k31::config::{KimiDsparkCfg, KimiK31ModelCfg, KimiK31Parallel, SHARED_STREAM_TOKENS};
 use crate::timing::kernels::sparse_indexer_topk::COOPERATIVE_MAX_ROWS;
 use crate::unison::batch::{fits_capture, BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use crate::unison::model::query_shard::QueryShardRule;

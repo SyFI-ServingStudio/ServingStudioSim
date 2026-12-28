@@ -9,8 +9,8 @@
 //! 方括号里是一次融合发射，行数超过 SGLang 的上限时拆成 all-reduce 和 norm；FFN 末尾并进去的是下一层的输入 norm，最后一层是 final norm。
 //! 各 rank 完全一样，同原 arch 只写一个 rank。
 
-use crate::arch::glm52_model_cfg::{Glm52ModelCfg, Glm52MtpMode};
-use crate::arch::glm52_sglang_nvfp4_tp_dsa_moe::{kv_cache_layout, normalize_input, Glm52SglangNvfp4TpDsaMoeParallel, NormalizedBatch, SGLANG_MAX_FUSED_TOKENS};
+use crate::unison::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
+use crate::unison::model::glm52::sglang_rules::{Glm52SglangNvfp4TpDsaMoeParallel, NormalizedBatch, SGLANG_MAX_FUSED_TOKENS, kv_cache_layout, normalize_input};
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;

@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     CompressedSparseMlaDecodeKernel, CompressedSparseMlaDecodeKernelConfig,
@@ -31,6 +30,8 @@ use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe,
     SlotInput,
 };
+use crate::unison::model::deepseek_v4::config::DeepseekV4AttentionLocalWorkletInput;
+use crate::unison::op::compound::Op;
 
 const HIDDEN_SIZE: u32 = 4096;
 const NUM_ATTENTION_HEADS: u32 = 64;
@@ -123,17 +124,6 @@ pub struct DeepseekV4AttentionLocalWorkletResolved {
     pub wo_a: SingleGemmKernelConfig,
     pub wo_b_input_quant: Fp8PerTokenGroupQuantKernelConfig,
     pub wo_b: SingleGemmKernelConfig,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct DeepseekV4AttentionLocalWorkletInput {
-    /// Rows consumed by the common projection spine, including DP padding.
-    pub num_tokens: u32,
-    /// Actual rows whose KV state is inserted; excludes DP padding.
-    pub num_insert_tokens: u32,
-    pub prefill_query_context_pairs: Vec<(u32, u32)>,
-    /// Resident KV length before each one-token decode row.
-    pub decode_kv_lens: Vec<u32>,
 }
 
 pub struct DeepseekV4AttentionLocalWorklet {

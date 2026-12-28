@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::mxfp4_marlin_moe_gemm::marlin_block_size_m;
 use crate::timing::kernels::{
@@ -17,6 +16,7 @@ use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe,
     SlotInput,
 };
+use crate::unison::op::compound::Op;
 
 #[derive(Clone, Debug)]
 pub struct DeepseekV4MoeExpertComputeLocalWorkletConfig {

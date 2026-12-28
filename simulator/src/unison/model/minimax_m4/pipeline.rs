@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::arch::kv_layout::PipelineKvShares;
+use crate::contract::kv_layout::PipelineKvShares;
 
 /// 一个 stage（或作为 [`Pipeline::whole`]，全部层在一次迭代里依次跑完）。
 pub struct PipelineModel {

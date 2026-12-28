@@ -21,10 +21,10 @@ use std::sync::Arc;
 use anyhow::{bail, ensure, Context};
 
 use crate::arch::build as arch_build;
-use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::kv_layout::{KvCacheLayout, PipelineKvShares};
-use crate::arch::IterArchSel;
+use crate::arch_selector::config::IterArchSel;
 use crate::common::{Fabric, SharedRequests};
+use crate::contract::kv_layout::{KvCacheLayout, PipelineKvShares};
+use crate::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
 use crate::deployment::config::{IoSpec, PpConfig};
 use crate::orchestrator::{
     Flow, PlacementPolicy, PpFlow, PpPlacement, PpStagePoolConfig, PP_STAGE_POOL,
@@ -605,7 +605,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::kv_layout::KvCachePart;
+    use crate::contract::kv_layout::KvCachePart;
 
     #[test]
     fn unique_bytes_spread_the_models_cache_over_the_stages() {
@@ -615,13 +615,13 @@ mod tests {
             TierBytes::of_layout(&KvCacheLayout::new().with_part(KvCachePart::per_token(
                 "kv",
                 712,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             )))
         };
         let unique = KvCacheLayout::new().with_part(KvCachePart::per_token(
             "kv",
             891,
-            crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            crate::contract::kv_layout::KvPrecision::FP8_E4M3,
         ));
         let config = |unique_bytes, balanced_load| WorkerConfig {
             prefix_tier_unique_bytes: unique_bytes,

@@ -14,11 +14,11 @@
 
 use std::ops::Range;
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{hybrid_block_tokens, EAGER_TORCH_BACKENDS, hybrid_kv_cache_layout, normalize_input};
-use crate::arch::kv_layout::{KvCacheLayout, KvPrecision};
-use crate::arch::weight_layout::WeightLayout;
-use crate::arch::{Glm53FlashModelCfg, Glm53FlashQuant, Glm53FlashVllmParallel};
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+use crate::unison::model::glm53_flash_config::{EAGER_TORCH_BACKENDS, hybrid_block_tokens, hybrid_kv_cache_layout, normalize_input};
+use crate::contract::kv_layout::{KvCacheLayout, KvPrecision};
+use crate::contract::weight_layout::WeightLayout;
+use crate::unison::model::glm53_flash_config::{Glm53FlashModelCfg, Glm53FlashQuant, Glm53FlashVllmParallel};
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
@@ -537,7 +537,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::arch::contract::ArchGroupInput;
+    use crate::contract::ArchGroupInput;
     use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe as original;
     use crate::timing::routing::RoutingDistribution;
     use crate::unison::model::arch_comparison::{hub_file, iterwise_answers, Evaluated};

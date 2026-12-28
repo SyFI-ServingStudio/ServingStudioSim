@@ -6,7 +6,7 @@
 //! - GDN 和 PLE 的卷积：还带着 draft 的仍是 verify 请求（按满宽发射），只剩一行的是普通 decode；
 //! - GDN 把普通 decode 当成一个 token 的 prefill。
 
-use crate::arch::contract::SpeculativeArchInput;
+use crate::contract::SpeculativeArchInput;
 use crate::unison::batch::{fits_capture, BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 
 /// GDN 看到的批次：prefill 列表含只剩一行的 decode。

@@ -1,6 +1,6 @@
 //! 几路残差流：子层之间的低秩 hyper-connection，和加在流上的逐层 n-gram embedding（PLE）。
 
-use crate::arch::qwen4_exp_model_cfg::{PleTableResidency, Qwen4ExpModelCfg};
+use crate::unison::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpModelCfg};
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;
 use crate::unison::dsl::{self, Extent, Tensor};

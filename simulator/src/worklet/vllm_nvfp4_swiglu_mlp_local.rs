@@ -7,7 +7,6 @@
 //! measured `silu_and_mul` kind instead of a byte placeholder. The norm in
 //! front and the residual add behind belong to the arch.
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     Nvfp4QuantKernel, Nvfp4QuantKernelConfig, Nvfp4QuantKernelInput, SiluAndMulKernel,
@@ -15,6 +14,7 @@ use crate::timing::kernels::{
     SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 
 use super::glm53_common::{atomic, push_or_zero};
 use super::glm53_mlp_local::{NVFP4_GROUP_SIZE, NVFP4_SWIZZLED_SCALE_FORMAT};

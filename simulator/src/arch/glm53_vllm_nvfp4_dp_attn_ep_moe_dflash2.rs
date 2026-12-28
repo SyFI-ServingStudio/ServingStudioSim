@@ -15,21 +15,21 @@
 //! hand-off lands the MLA latent in the rank's host DRAM
 //! ([`SpeculativeUnifiedModel::handoff_receiver_layout`]).
 
-use crate::arch::contract::{
-    IterwiseUnifiedModel, KvHostOffload, SpeculativeArchInput, SpeculativeUnifiedModel,
-};
 use crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::Glm52VllmNvfp4DpAttnDsaMoeModel;
-use crate::arch::glm52_vllm_nvfp4_dsa_moe::MLA_LATENT_PART;
-use crate::arch::glm53_flash_vllm_nvfp4_dflash2::verify_batch;
 use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{
     compile_draft_ranks, draft_kv_bytes_per_token, draft_kv_dtype, eval_draft_ranks,
     Dflash2DraftResolved, Dflash2DraftStage,
 };
-use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
+use crate::contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
+use crate::contract::{
+    IterwiseUnifiedModel, KvHostOffload, SpeculativeArchInput, SpeculativeUnifiedModel,
+};
 use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
 };
+use crate::unison::model::glm52::vllm_rules::MLA_LATENT_PART;
+use crate::unison::model::glm53_flash_dp_ep::config::verify_batch;
 
 /// The selector tag.
 pub const ARCH_TAG: &str = "glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2";

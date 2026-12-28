@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     GemmFp32OutputKernel, GemmFp32OutputKernelConfig, GemmFp32OutputKernelInput,
@@ -12,6 +11,7 @@ use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe,
     SlotInput,
 };
+use crate::unison::op::compound::Op;
 
 #[derive(Clone, Debug)]
 pub struct DeepseekV4MoeRouterLocalWorkletConfig {

@@ -17,11 +17,10 @@
 //! 不从这里的 shape 推。
 
 use crate::common::gpu::{compute_capability, sm_count};
-use crate::op::attention::{Glm53KpoolSparseMlaConfig, Glm53KpoolSparseMlaInput, Glm53KpoolSparseMlaOp};
+use crate::unison::op::compound::glm53_kpool_sparse_mla::{Glm53KpoolSparseMlaConfig, Glm53KpoolSparseMlaInput, Glm53KpoolSparseMlaOp};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::dsa_topk_prefill::takes_row_starts;
 use crate::timing::kernels::sparse_indexer_topk::COOPERATIVE_MAX_ROWS;
-use crate::worklet::glm53_dsa_attn_local::{list_schedule_ms, LONG_ROW_BACKENDS, TOPK_WAVE_ROWS};
 use crate::timing::kernels::{
     BatchedGemmKernel, BatchedGemmKernelConfig, BatchedGemmKernelInput, DsaMqaLogitsPrefillKernel,
     DsaMqaLogitsPrefillKernelConfig, DsaMqaLogitsPrefillKernelInput, DsaPagedMqaLogitsDecodeKernel,
@@ -1639,4 +1638,95 @@ fn pooled_valid_total(first: u32, last: u32, index_topk: u32, index_kpool: u32) 
         total += u64::from(pooled_valid_count(span as u32, index_topk, index_kpool));
     }
     total
+}
+
+/// The `topk_decode` backends that run past [`COOPERATIVE_MAX_ROWS`] behind
+/// the cooperative kernel. `vllm_cuda` (persistent_topk) is the fork's "auto"
+/// chain. `deep_select` there is the same chain with its long-row kernel
+/// swapped, not the fork's explicit `deep_select` setting, which runs every
+/// batch on DeepSelect. Any other backend runs every batch on itself.
+pub(crate) const LONG_ROW_BACKENDS: [&str; 2] = ["vllm_cuda", "deep_select"];
+
+/// Rows of the one-wave uniform launch `eval_decode_topk` prices each row
+/// from: below the SM count, so the measured batch axis does not straddle a
+/// wave edge (next_n 4 at 32 requests, next_n 8 at 16, both grid knots).
+pub(crate) const TOPK_WAVE_ROWS: u32 = 128;
+
+/// Greedy in-order dispatch of each request's `next_n` rows onto `slots`
+/// parallel slots, a row costing `row_ms(pools)`; the makespan.
+pub(crate) fn list_schedule_ms(
+    pools: impl Iterator<Item = u32>,
+    next_n: u32,
+    slots: u32,
+    mut row_ms: impl FnMut(u32) -> f64,
+) -> f64 {
+    // Each row goes to an earliest-free slot. Which of two equally free
+    // slots takes it cannot change the multiset of free times, so the
+    // makespan is the same for any such pick. A winner tree over the slots
+    // keeps, in each node, the earliest free time below it and its slot, so
+    // the pick is the root and a row replays one leaf-to-root path, each
+    // step comparing two adjacent siblings. Free times start at +0.0 and
+    // only grow by non-negative costs, so their bits order them as
+    // `total_cmp` does.
+    let slots = slots as usize;
+    let leaves = slots.next_power_of_two();
+    // Node `i` has children `2i` and `2i + 1`; leaf `slot` is node `leaves + slot`.
+    let mut time = vec![u64::MAX; 2 * leaves];
+    let mut slot_of = vec![0u32; 2 * leaves];
+    for slot in 0..leaves {
+        slot_of[leaves + slot] = slot as u32;
+    }
+    // The first wave: while a slot is still untouched at +0.0, it is an
+    // earliest-free one, so row `i` of the first `slots` rows takes slot `i`
+    // (0.0 + cost is the cost) and the tree is built once after it.
+    let mut pools = pools;
+    let mut pending = (0u32, 0.0f64);
+    let mut filled = 0;
+    'wave: while filled < slots {
+        let Some(pools) = pools.next() else { break };
+        let cost = row_ms(pools);
+        for row in 0..next_n {
+            if filled == slots {
+                pending = (next_n - row, cost);
+                break 'wave;
+            }
+            time[leaves + filled] = (0.0f64 + cost).to_bits();
+            filled += 1;
+        }
+    }
+    for slot in filled..slots {
+        time[leaves + slot] = 0.0f64.to_bits();
+    }
+    let settle = |time: &mut [u64], slot_of: &mut [u32], node: usize| {
+        let left = 2 * node;
+        let pick = if time[left + 1] < time[left] {
+            left + 1
+        } else {
+            left
+        };
+        time[node] = time[pick];
+        slot_of[node] = slot_of[pick];
+    };
+    for node in (1..leaves).rev() {
+        settle(&mut time, &mut slot_of, node);
+    }
+    let (left_over, left_over_cost) = pending;
+    let rows = std::iter::once((left_over, left_over_cost))
+        .chain(pools.map(|pools| (next_n, row_ms(pools))));
+    for (count, cost) in rows {
+        for _ in 0..count {
+            let slot = if leaves == 1 { 0 } else { slot_of[1] as usize };
+            let mut node = leaves + slot;
+            time[node] = (f64::from_bits(time[node]) + cost).to_bits();
+            node /= 2;
+            while node >= 1 {
+                settle(&mut time, &mut slot_of, node);
+                node /= 2;
+            }
+        }
+    }
+    time[leaves..leaves + slots]
+        .iter()
+        .map(|&bits| f64::from_bits(bits))
+        .fold(0.0, f64::max)
 }

@@ -19,7 +19,6 @@
 //! residual inside the following decoder layer, not here. TP1: no collective.
 //! Every dimension comes from the checkpoint config; backends are the arch's.
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     EmbeddingRowGatherKernel, EmbeddingRowGatherKernelConfig, EmbeddingRowGatherKernelInput,
@@ -27,6 +26,7 @@ use crate::timing::kernels::{
     SingleGemmKernelConfig, SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 use crate::worklet::glm53_common::{atomic, push_or_zero};
 
 /// The vocabulary table lives in HBM (`VocabParallelEmbedding`).

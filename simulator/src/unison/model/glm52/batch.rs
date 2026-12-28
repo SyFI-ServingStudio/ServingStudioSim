@@ -1,10 +1,9 @@
 //! 部署：把一次迭代的输入变成 forward 用的批次。检查输入、短 append 归到哪边、被裁短的 verify 怎么跑都用原 arch 的
 //! `normalize_*`（`arch/glm52_vllm_nvfp4_dsa_moe.rs`），这里只换成 [`IterationBatch`]。
 
-use crate::arch::contract::{ArchGroupInput, SpeculativeArchInput, UnifiedArchInput};
-use crate::arch::glm52_vllm_nvfp4_dsa_moe::NormalizedGroup;
+use crate::contract::{ArchGroupInput, SpeculativeArchInput, UnifiedArchInput};
+use crate::unison::model::glm52::vllm_rules::NormalizedGroup;
 use crate::unison::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
-use crate::worklet::vllm_glm52_dsa_attn_local::VllmGlm52DsaAttnLocalWorkletInput;
 
 /// attention 跑的行：按引擎的 decode / prefill 划分重新归类，verify 每个请求按整个宽度算，所以行数可以多于这一组的 token 数。
 pub const ATTENTION: &str = "attention";
@@ -78,3 +77,30 @@ pub(super) fn verify_batch(input: &SpeculativeArchInput) -> UnifiedArchInput {
     }).collect();
     UnifiedArchInput { redistributed_prefix_tokens: Vec::new(), groups, tokens_per_source_rank: input.tokens_per_source_rank.clone(), back_pass: None }
 }
+
+#[derive(Clone, Debug)]
+pub struct Glm52DsaAttnLocalDecodeInput {
+    pub batch_size: u32,
+    pub context_len: u32,
+    /// Exact per-request KV lengths when production metadata is available.
+    pub context_lens: Option<Vec<u32>>,
+    pub requires_padding: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Glm52DsaAttnLocalInput {
+    pub num_new_tokens: u32,
+    pub prefill_query_cache_pairs: Vec<(u32, u32)>,
+    pub decode: Option<Glm52DsaAttnLocalDecodeInput>,
+    /// The indexer's prefill gather / logits / top-k pairs when they differ
+    /// from `prefill_query_cache_pairs` ([`crate::op::attention::DsaIndexerInput::logits_pairs`]).
+    pub indexer_logits_pairs: Option<Vec<(u32, u32)>>,
+}
+
+pub type VllmGlm52DsaAttnLocalDecodeInput = Glm52DsaAttnLocalDecodeInput;
+
+pub type VllmGlm52DsaAttnLocalWorkletInput = Glm52DsaAttnLocalInput;
+
+pub type SglangGlm52DsaAttnLocalDecodeInput = Glm52DsaAttnLocalDecodeInput;
+
+pub type SglangGlm52DsaAttnLocalWorkletInput = Glm52DsaAttnLocalInput;

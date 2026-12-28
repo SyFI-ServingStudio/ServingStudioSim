@@ -1,6 +1,6 @@
 //! 一层的 attention：滑窗加压缩 KV 的 MLA。ratio 1 的层只有滑窗；ratio 128 的层看全部压缩条目；ratio 4 的层由 indexer 选 top-k。
 
-use crate::arch::deepseek_v4_vllm::DeepseekV4ModelCfg;
+use crate::unison::model::deepseek_v4::config::DeepseekV4ModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;

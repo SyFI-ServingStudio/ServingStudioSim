@@ -5,9 +5,12 @@ use std::path::Path;
 use serde_json::json;
 
 use super::*;
-use crate::arch::contract::{ArchGroupInput, SpeculativeArchGroupInput, SpeculativeDecodeInput};
-use crate::arch::ergo_vllm_mxfp4_pp::{self as original_pp, ErgoPpParallel, ErgoVllmMxfp4PpStageModel};
-use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{self as original, ErgoBackends, DEFAULT_FUSED_AG_MIN_ROWS, DEFAULT_FUSED_RS_MIN_ROWS};
+use crate::contract::{ArchGroupInput, SpeculativeArchGroupInput, SpeculativeDecodeInput};
+use crate::arch::ergo_vllm_mxfp4_pp as original_pp;
+use crate::unison::model::ergo::pipeline::ErgoPpParallel;
+use crate::arch::ergo_vllm_mxfp4_pp::ErgoVllmMxfp4PpStageModel;
+use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark as original;
+use crate::unison::model::ergo::config::{DEFAULT_FUSED_AG_MIN_ROWS, DEFAULT_FUSED_RS_MIN_ROWS, ErgoBackends};
 use crate::common::Fabric;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::CostNode;

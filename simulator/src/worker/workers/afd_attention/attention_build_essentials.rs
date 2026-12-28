@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::arch::contract::AttnLayerwiseModel;
 use crate::common::{PoolId, SharedRequests, WorkerId};
+use crate::contract::AttnLayerwiseModel;
 use crate::log::{KvSampler, PrefixCacheLogger};
 use crate::worker::cost_buffers::CostBuffers;
 use crate::worker::execution::AttentionLayerExecutionAdapter;

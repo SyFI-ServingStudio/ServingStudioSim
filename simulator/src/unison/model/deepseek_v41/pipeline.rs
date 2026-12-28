@@ -11,11 +11,11 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::deepseek_v41_engram_fetch::EngramFetch;
-use crate::arch::deepseek_v41_vllm::{group_back_pairs, normalize_step, DeepseekV41ModelCfg, DeepseekV41Step, NormalizedInput};
-use crate::arch::deepseek_v41_vllm_pp::{self as pp_arch, is_index_non_owner, kv_source_of, layer_places, CutHandoff, DeepseekV41VllmPpParallel};
-use crate::arch::kv_layout::{KvCacheLayout, PipelineKvShares};
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+use crate::unison::model::deepseek_v41::engram_fetch::EngramFetch;
+use crate::unison::model::deepseek_v41::config::{DeepseekV41ModelCfg, DeepseekV41Step, NormalizedInput, group_back_pairs, normalize_step};
+use crate::unison::model::deepseek_v41::stages::{CutHandoff, DeepseekV41VllmPpParallel, is_index_non_owner, kv_source_of};
+use crate::contract::kv_layout::{KvCacheLayout, PipelineKvShares};
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::compressed_sparse_mla_rope_cast::{MXFP8_RECORD_BYTES, NVFP4_RECORD_BYTES};
@@ -30,6 +30,7 @@ use crate::unison::report::value_bytes;
 use super::attention::{AttentionBlock, ResidualStream, ROWS};
 use super::batch::{BatchRules, EVERY_ROW, HEAD_POST_ROWS, LATE, RUNS};
 use super::model::{DeepseekV41, Deployment, RankState};
+use crate::unison::model::deepseek_v41::stages;
 
 // ───────────────────────── stage 之间传什么 ─────────────────────────
 
@@ -424,10 +425,9 @@ fn sum_of_trees(trees: Vec<CostTree>, label: String) -> CostTree {
 impl Pipeline {
     pub fn build(name: &str, model: &DeepseekV41ModelCfg, parallel: &DeepseekV41VllmPpParallel, demand: &ExpertDemand, constants: &ConfigConstants, fetch: EngramFetch, bridge: &PerfApiBridge) -> Result<Self, BuildError> {
         // 能不能这样切、replay 规则、各 stage 的 KV 布局都是引擎的规则，和原 arch 用同一份。
-        let engine = pp_arch::build_configs(model, parallel, demand)?;
-        let lists: Vec<Vec<(u32, u32)>> = engine.stages.iter().map(|stage| stage.layers.clone()).collect();
-        let cut = engine.stages.iter().find_map(|stage| stage.replay_rule).map(|rule| rule.cut_layer);
-        let placement = Placement { model, stage_of: layer_places(model.num_layers, &lists), cut, handoff: parallel.cut_handoff };
+        let engine = stages::pipeline_rules(model, parallel, demand)?;
+        let cut = engine.replay.map(|rule| rule.cut_layer);
+        let placement = Placement { model, stage_of: engine.place, cut, handoff: parallel.cut_handoff };
         let last = engine.stages.len() - 1;
         let stages = engine.stages.iter().enumerate().map(|(index, stage)| {
             let deployment = Deployment::single_gpu(model, parallel, demand, fetch, engine.graphs.clone(), stage.kv_cache_layout.clone(), stage.replay_rule).with_constants(constants.clone());
@@ -457,7 +457,7 @@ impl Pipeline {
             let compiled = CompiledProgram::build(&recording, "forward", &format!("{name}.stage{index}"), LayerFolding::AllIdentical, &deployment.backend_defaults(&recording), bridge)?;
             // analyzer 从标签读 stage 和层的范围。
             let label = format!("{name} pipeline stage {index} of {} (DeepseekV41VllmPpStageModel) [layers {:?}; TP1/EP1 on one GPU, no collectives]", last + 1, stage.layers);
-            Ok(Arc::new(StageModel { rules, window: engine.window, deferred_only: stage.deferred_only, kv_cache_layout: stage.kv_cache_layout.clone(), label, compiled, to_next, to_first }))
+            Ok(Arc::new(StageModel { rules, window: engine.window, deferred_only: engine.deferred_only, kv_cache_layout: stage.kv_cache_layout.clone(), label, compiled, to_next, to_first }))
         }).collect::<Result<Vec<_>, BuildError>>()?;
         let tree = sum_of_trees(stages.iter().map(|stage| stage.cost_tree()).collect(), format!("{name} (DeepseekV41VllmPpModel) [PP{}; stages in sequence, no transfer]", last + 1));
         let hidden_row_bytes = u64::from(model.hc_mult) * (u64::from(model.hidden_size) * u64::from(DType::Bf16.size_bytes()) + u64::from(DType::Fp32.size_bytes()));

@@ -3,7 +3,7 @@
 //! `combine_inter_reduce`, `combine_inter_bcast`, `combine_intra_fanout`) against
 //! the `p2p_intra` / `p2p_inter` L1 kernels.
 //!
-//! All four stages are read off the SAME unified [`super::sim::simulate_moe_comm`]
+//! All four stages are read off the SAME unified [`crate::unison::op::compound::moe_p2p_sim::simulate_moe_comm`]
 //! curves that drive [`super::MoeDispatchOp`] — built once at op init from the
 //! config's routing distribution + placement. Combine is the exact mirror of
 //! dispatch (the per-token reduce tree is the dispatch fan-out reversed), so this
@@ -18,10 +18,10 @@
 
 use std::sync::Arc;
 
-use super::sim::simulate_moe_comm;
-use super::{BottleneckCurve, MoeNetConfig, MoeNetInput};
 use crate::timing::kernels::{P2pInterKernel, P2pIntraKernel};
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge, Probe};
+use crate::unison::op::compound::moe_p2p::{BottleneckCurve, MoeNetConfig, MoeNetInput};
+use crate::unison::op::compound::moe_p2p_sim::simulate_moe_comm;
 
 pub struct MoeCombineOp {
     pub name: String,
@@ -54,9 +54,9 @@ impl MoeCombineOp {
                 cfg.top_k,
                 &cfg.net_params(),
                 cfg.placement,
-                &super::SIM_T_GRID,
-                super::SIM_TRIALS,
-                super::SIM_SEED,
+                &crate::unison::op::compound::moe_p2p::SIM_T_GRID,
+                crate::unison::op::compound::moe_p2p::SIM_TRIALS,
+                crate::unison::op::compound::moe_p2p::SIM_SEED,
             );
         Ok(Self {
             name,

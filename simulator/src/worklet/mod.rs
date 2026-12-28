@@ -30,7 +30,6 @@ pub mod deepseek_v41_mega_moe_ffn_dp_ep;
 pub mod deepseek_v41_moe_ffn_dp_ep;
 pub mod deepseek_v41_moe_ffn_ep;
 pub mod deepseek_v41_prologue_tp;
-pub mod dflash2_checkpoint;
 pub mod dflash2_context_kv_local;
 pub mod dflash2_draft_layer_local;
 pub mod ergo_attn_tp;
@@ -68,7 +67,6 @@ pub mod mlp_block_tp;
 pub mod moe_expert_compute_local;
 pub mod mtp_fc_prelude_local;
 pub mod official_dspark;
-pub mod official_target_attention_tp;
 pub mod official_verify_head_tp;
 pub mod native_fp8_moe_router_local;
 pub mod native_moe_expert_compute_local;
@@ -119,10 +117,9 @@ pub use bf16_moe_local::{
     Bf16MoeLocalWorklet, Bf16MoeLocalWorkletConfig, Bf16MoeLocalWorkletInput,
     Bf16MoeLocalWorkletResolved,
 };
-pub use deepseek_v4_attention_local::{
+pub use crate::worklet::deepseek_v4_attention_local::{
     DeepseekV4AttentionEntry, DeepseekV4AttentionLocalWorklet,
-    DeepseekV4AttentionLocalWorkletConfig, DeepseekV4AttentionLocalWorkletInput,
-    DeepseekV4AttentionLocalWorkletResolved,
+    DeepseekV4AttentionLocalWorkletConfig, DeepseekV4AttentionLocalWorkletResolved,
 };
 pub use deepseek_v4_moe_expert_compute_local::{
     DeepseekV4MoeExpertComputeLocalWorklet, DeepseekV4MoeExpertComputeLocalWorkletConfig,
@@ -136,10 +133,9 @@ pub use deepseek_v4_shared_expert_local::{
     DeepseekV4SharedExpertLocalWorklet, DeepseekV4SharedExpertLocalWorkletConfig,
     DeepseekV4SharedExpertLocalWorkletInput, DeepseekV4SharedExpertLocalWorkletResolved,
 };
-pub use deepseek_v41_attention_tp::{
-    DeepseekV41AttentionEntry, DeepseekV41AttentionLayer, DeepseekV41AttentionTpWorklet,
-    DeepseekV41AttentionTpWorkletConfig, DeepseekV41AttentionTpWorkletInput,
-    DeepseekV41AttentionTpWorkletResolved, DeepseekV41IndexRole,
+pub use crate::worklet::deepseek_v41_attention_tp::{
+    DeepseekV41AttentionTpWorklet, DeepseekV41AttentionTpWorkletConfig,
+    DeepseekV41AttentionTpWorkletResolved,
 };
 pub use deepseek_v41_dspark_context_kv_local::{
     DeepseekV41DsparkContextKvLocalWorklet, DeepseekV41DsparkContextKvLocalWorkletConfig,
@@ -161,10 +157,9 @@ pub use deepseek_v41_mega_moe_ffn_dp_ep::{
     DeepseekV41MegaMoeFfnDpEpWorklet, DeepseekV41MegaMoeFfnDpEpWorkletConfig,
     DeepseekV41MegaMoeFfnDpEpWorkletResolved,
 };
-pub use deepseek_v41_moe_ffn_dp_ep::{
+pub use crate::worklet::deepseek_v41_moe_ffn_dp_ep::{
     DeepseekV41MoeFfnDpEpWorklet, DeepseekV41MoeFfnDpEpWorkletConfig,
-    DeepseekV41MoeFfnDpEpWorkletInput, DeepseekV41MoeFfnDpEpWorkletResolved,
-    DeepseekV41MoeFfnDpRankInput,
+    DeepseekV41MoeFfnDpEpWorkletResolved,
 };
 pub use deepseek_v41_moe_ffn_ep::{
     DeepseekV41MoeFfnEpWorklet, DeepseekV41MoeFfnEpWorkletConfig, DeepseekV41MoeFfnEpWorkletInput,
@@ -225,13 +220,12 @@ pub use glm52_shared_expert_local::{
     Glm52SharedExpertLocalWorkletInput, Glm52SharedExpertLocalWorkletResolved,
 };
 pub use glm53_common::{Glm53ActivationQuant, Glm53ActivationQuantConfig, Glm53WeightPrecision};
-pub use glm53_dsa_attn_local::{
+pub use crate::worklet::glm53_dsa_attn_local::{
     DsaDecodeIndexer, DsaGlue, Glm53DsaAttnLocalWorklet, Glm53DsaAttnLocalWorkletConfig,
-    Glm53DsaAttnLocalWorkletInput, Glm53DsaAttnLocalWorkletResolved, Glm53DsaFront,
+    Glm53DsaAttnLocalWorkletResolved,
 };
-pub use glm53_kda_attn_local::{
-    Glm53KdaAttnLocalWorklet, Glm53KdaAttnLocalWorkletConfig, Glm53KdaAttnLocalWorkletInput,
-    Glm53KdaAttnLocalWorkletResolved, KdaSpecVerify, RECOVERSSM_CUTE_BACKENDS,
+pub use crate::worklet::glm53_kda_attn_local::{
+    Glm53KdaAttnLocalWorklet, Glm53KdaAttnLocalWorkletConfig, Glm53KdaAttnLocalWorkletResolved,
 };
 pub use glm53_mlp_local::{
     Glm53MlpLocalWorklet, Glm53MlpLocalWorkletConfig, Glm53MlpLocalWorkletInput,
@@ -242,8 +236,8 @@ pub use glm53_moe_local::{
     Glm53RoutedMoeLocalWorklet, Glm53RoutedMoeLocalWorkletConfig, Glm53RoutedMoeLocalWorkletInput,
     Glm53RoutedMoeLocalWorkletResolved,
 };
-pub use kimi_k31_local::{
-    KimiAttnInput, KimiK31Backends, KimiKdaAttnLocal, KimiKdaAttnLocalConfig, KimiMlaAttnLocal,
+pub use crate::worklet::kimi_k31_local::{
+    KimiAttnInput, KimiKdaAttnLocal, KimiKdaAttnLocalConfig, KimiMlaAttnLocal,
     KimiMlaAttnLocalConfig, KimiMlpLocal, KimiMlpLocalConfig,
 };
 pub use hc_mix_local::{
@@ -331,9 +325,8 @@ pub use qwen36_shared_expert_local::{
     Qwen36SharedExpertLocalWorklet, Qwen36SharedExpertLocalWorkletConfig,
     Qwen36SharedExpertLocalWorkletInput, Qwen36SharedExpertLocalWorkletResolved,
 };
-pub use sglang_glm52_dsa_attn_local::{
-    SglangGlm52DsaAttnLocalDecodeInput, SglangGlm52DsaAttnLocalWorklet,
-    SglangGlm52DsaAttnLocalWorkletConfig, SglangGlm52DsaAttnLocalWorkletInput,
+pub use crate::worklet::sglang_glm52_dsa_attn_local::{
+    SglangGlm52DsaAttnLocalWorklet, SglangGlm52DsaAttnLocalWorkletConfig,
     SglangGlm52DsaAttnLocalWorkletResolved,
 };
 pub use sglang_glm52_moe_router_local::{
@@ -376,9 +369,8 @@ pub use vllm_glm52_dense_ffn_local::{
     VllmGlm52DenseFfnLocalWorklet, VllmGlm52DenseFfnLocalWorkletConfig,
     VllmGlm52DenseFfnLocalWorkletInput, VllmGlm52DenseFfnLocalWorkletResolved,
 };
-pub use vllm_glm52_dsa_attn_local::{
-    VllmGlm52DsaAttnLocalDecodeInput, VllmGlm52DsaAttnLocalWorklet,
-    VllmGlm52DsaAttnLocalWorkletConfig, VllmGlm52DsaAttnLocalWorkletInput,
+pub use crate::worklet::vllm_glm52_dsa_attn_local::{
+    VllmGlm52DsaAttnLocalWorklet, VllmGlm52DsaAttnLocalWorkletConfig,
     VllmGlm52DsaAttnLocalWorkletResolved,
 };
 pub use vllm_glm52_shared_expert_local::{
@@ -405,9 +397,8 @@ pub use vllm_qwen35_gdn_local::{
     VllmQwen35GdnLocalWorklet, VllmQwen35GdnLocalWorkletConfig, VllmQwen35GdnLocalWorkletInput,
     VllmQwen35GdnLocalWorkletResolved,
 };
-pub use ergo_attn_tp::{
-    split_balanced_decode, ErgoAttnTpWorklet, ErgoAttnTpWorkletConfig, ErgoAttnTpWorkletInput,
-    ErgoAttnTpWorkletResolved,
+pub use crate::worklet::ergo_attn_tp::{
+    ErgoAttnTpWorklet, ErgoAttnTpWorkletConfig, ErgoAttnTpWorkletInput, ErgoAttnTpWorkletResolved,
 };
 pub use ergo_dense_mlp_tp::{
     ErgoDenseMlpTpWorklet, ErgoDenseMlpTpWorkletConfig, ErgoDenseMlpTpWorkletInput,

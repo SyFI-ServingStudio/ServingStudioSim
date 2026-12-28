@@ -21,17 +21,11 @@
 
 use std::sync::Arc;
 
-use super::glm52_dsa_attn_common::{
-    normalize_glm52_dsa_attn_input as normalize_input, resolve_glm52_dsa_attn_tp_partition,
-    Glm52DsaAttnLocalDecodeInput, Glm52DsaAttnLocalInput,
-};
-use crate::op::attention::vllm_prefill_chunks::{VllmPrefillBudget, VLLM_INDEXER_MAX_LOGITS_MB};
 use crate::op::attention::{
     DsaIndexerConfig, DsaIndexerInput, DsaIndexerLaunchGraph, DsaIndexerOp,
     DsaSparseMlaAttentionConfig, DsaSparseMlaAttentionInput, DsaSparseMlaAttentionOp,
     DsaSparseMlaExactVarlenConfig, DsaSparseMlaLaunchGraph,
 };
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     BatchedGemmKernel, BatchedGemmKernelConfig, BatchedGemmKernelInput,
@@ -44,6 +38,14 @@ use crate::timing::kernels::{
 use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe,
     SlotInput,
+};
+use crate::unison::model::glm52::batch::VllmGlm52DsaAttnLocalWorkletInput;
+use crate::unison::op::compound::vllm_prefill_chunks::{
+    VllmPrefillBudget, VLLM_INDEXER_MAX_LOGITS_MB,
+};
+use crate::unison::op::compound::Op;
+use crate::worklet::glm52_dsa_attn_common::{
+    normalize_glm52_dsa_attn_input as normalize_input, resolve_glm52_dsa_attn_tp_partition,
 };
 
 const HIDDEN_DIM: u32 = 6144;
@@ -222,9 +224,6 @@ pub struct VllmGlm52DsaAttnLocalWorkletResolved {
     pub o_proj: SingleGemmKernelConfig,
     pub attention_heads_per_rank: Dim,
 }
-
-pub type VllmGlm52DsaAttnLocalDecodeInput = Glm52DsaAttnLocalDecodeInput;
-pub type VllmGlm52DsaAttnLocalWorkletInput = Glm52DsaAttnLocalInput;
 
 pub struct VllmGlm52DsaAttnLocalWorklet {
     pub name: String,
@@ -988,6 +987,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::unison::model::glm52::batch::VllmGlm52DsaAttnLocalDecodeInput;
 
     fn cfg(include_indexer: bool, decode_next_n: u32) -> VllmGlm52DsaAttnLocalWorkletConfig {
         VllmGlm52DsaAttnLocalWorkletConfig {

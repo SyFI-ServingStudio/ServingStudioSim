@@ -2,7 +2,7 @@
 //! 照 `worklet/vllm_glm52_dense_ffn_local.rs`、`glm52_moe_router_local.rs`、`vllm_glm52_shared_expert_local.rs`、
 //! `nvfp4_moe_local.rs` / `bf16_moe_local.rs`。
 
-use crate::arch::glm52_model_cfg::Glm52ModelCfg;
+use crate::unison::model::glm52::config::Glm52ModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::Dim;

@@ -4,8 +4,7 @@
 //! 每个子层从上一个子层的输出开始：in_norm 把它加进残差流并归一化。dense 层的 post_norm（把 attention 输出加进残差流、归一化）
 //! 也在这个子层的 rank 区域里：各组接着自己的 attention 跑它，不等别的组。MoE 层的 post_norm 是 MoE 那次发射的一部分（见 `ffn`）。
 
-use crate::arch::minimax_m4_ep_moe_dspark::{AttentionPlacement, AttentionPrologue};
-use crate::op::attention::compressed_block_indexer::{OFFICIAL_INDEXER_BACKEND, OFFICIAL_INDEX_PAGE_TOKENS};
+use crate::unison::model::minimax_m4::config::{AttentionPlacement, AttentionPrologue};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{FixedCollectiveOp, FusedBlockIndexerDecodeSpec};
 use crate::timing::{BackendDefaults, Dim};
@@ -13,8 +12,6 @@ use crate::unison::batch::{BatchPredicate, RowCountSource};
 use crate::unison::dsl::{self, Approximation, Extent, Tensor};
 use crate::unison::op::block_sparse_attention::{self as sparse, BlockIndexer, SharedKvGeometry};
 use crate::unison::op::{self, Candidate, CommunicationGroup, GemmOutput, MessageRows, NormCastOutputs, RowsPerRank};
-use crate::worklet::minimax_m4_attn_dcp_tp::DcpExchange;
-use crate::worklet::minimax_m4_attn_tp::{index_key_bytes, IndexerSplit};
 
 use super::batch::{
     has_rows, ATTENDED_CONTEXTS, EVEN_GROUP_ROWS, EXPERT_RANKS, INDEXER_SLICE, INDEXER_SLICE_ROWS, INDEX_KEYS, LOCAL_CONTEXTS, MERGED_CANDIDATES, OWN_CACHE_ROWS,
@@ -487,5 +484,82 @@ pub fn at_least(rows: RowCountSource, minimum: u32) -> BatchPredicate {
         Some(below) => BatchPredicate::row_count_at_most(rows, below).negated(),
         // 门槛 0：总成立。
         None => BatchPredicate::row_count_at_most(rows, u32::MAX),
+    }
+}
+
+/// Tokens per index-cache page of the official MSA v2 indexer (its `PAGE_SIZE`).
+pub const OFFICIAL_INDEX_PAGE_TOKENS: u32 = 128;
+
+/// The official MSA v2 Q4KV4 indexer backend of both fused selection kinds.
+pub const OFFICIAL_INDEXER_BACKEND: &str = "msa2_official_q4kv4";
+
+/// How the block indexer's work is placed on the TP ranks (module docs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IndexerSplit {
+    /// Every rank runs the whole indexer on every row.
+    #[default]
+    Replicated,
+    /// Each rank scores a 1/tp slice of the query rows; block ids all-gathered.
+    Rows,
+}
+
+impl IndexerSplit {
+    pub fn parse(s: &str) -> anyhow::Result<Self> {
+        match s {
+            "replicated" => Ok(Self::Replicated),
+            "rows" => Ok(Self::Rows),
+            other => anyhow::bail!("indexer_split must be replicated or rows, got {other:?}"),
+        }
+    }
+}
+
+/// Bytes of one compressed index key (centroid row) in the cache: NVFP4, E2M1
+/// codes plus one E4M3 scale per 16 values (MSA nv_dev E2E_DEFINITIONS.md
+/// section 1.1 "Index-K compression"; `idx_cache` [blocks, 4, 64] +
+/// `idx_cache_scales` [blocks, 4, 8]).
+pub fn index_key_bytes(index_head_dim: u32) -> u32 {
+    index_head_dim / 2 + index_head_dim.div_ceil(16)
+}
+
+/// How the DCP exchanges are priced.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DcpExchange {
+    /// In-kernel NVLink peer writes: bytes at the one-shot NVLink all-gather
+    /// rate plus `sync_ns` of cross-rank waits per layer.
+    Fused { sync_ns: u32 },
+    /// Four standalone NCCL collectives.
+    Nccl,
+    /// Free exchanges (upper bound).
+    Off,
+}
+
+impl DcpExchange {
+    /// `dcp_exchange` (`fused` | `nccl` | `none`) with its
+    /// `dcp_exchange_sync_us`: positive for `fused`, 0 otherwise.
+    pub fn parse(mode: &str, sync_us: f64) -> anyhow::Result<Self> {
+        Ok(match mode {
+            "fused" => {
+                anyhow::ensure!(
+                    sync_us.is_finite() && sync_us > 0.0,
+                    "fused DCP exchanges need dcp_exchange_sync_us > 0 (the measured per-layer \
+                     cross-rank wait), got {sync_us}"
+                );
+                Self::Fused {
+                    sync_ns: (sync_us * 1e3).round() as u32,
+                }
+            }
+            "nccl" | "none" => {
+                anyhow::ensure!(
+                    sync_us == 0.0,
+                    "dcp_exchange_sync_us applies to fused exchanges only"
+                );
+                if mode == "nccl" {
+                    Self::Nccl
+                } else {
+                    Self::Off
+                }
+            }
+            other => anyhow::bail!("dcp_exchange must be fused, nccl or none, got {other:?}"),
+        })
     }
 }

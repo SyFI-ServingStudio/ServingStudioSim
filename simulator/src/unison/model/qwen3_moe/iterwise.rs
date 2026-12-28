@@ -1,11 +1,11 @@
 //! 整迭代部署：attention 是 ep / attn_tp 个 DP 组，FFN 是全部卡上的 EP。
 
-use crate::arch::moe_model_cfg::MoeModelCfg;
-use crate::arch::qwen3_moe_dp_attn_ep_ffn::Qwen3MoeParallel;
-use crate::arch::qwen3_moe_fp8_dp_attn_ep_ffn::Qwen3MoeFp8Parallel;
-use crate::arch::qwen3_vllm_moe_dp_attn_ep_ffn::Qwen3VllmMoeParallel;
+use crate::unison::model::qwen3_moe::config::MoeModelCfg;
+use crate::unison::model::qwen3_moe::config::Qwen3MoeParallel;
+use crate::unison::model::qwen3_moe::config::Qwen3MoeFp8Parallel;
+use crate::unison::model::qwen3_moe::config::Qwen3VllmMoeParallel;
 use crate::common::Fabric;
-use crate::op::moe::{MoeNetConfig, Placement};
+use crate::unison::op::compound::moe_p2p::{MoeNetConfig, Placement};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     AllReduceResidualRmsNormSpec, AllReduceSpec, ElementwiseSpec, FlashinferAttnDecodeSpec, FlashinferAttnPrefillSpec, Fp8BlockQuantSpec, Fp8BlockscaleGroupedGemmSpec,

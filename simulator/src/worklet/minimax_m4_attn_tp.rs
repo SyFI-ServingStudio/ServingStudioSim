@@ -78,9 +78,9 @@ use crate::op::attention::attention_prologue::{
 };
 use crate::op::attention::compressed_block_indexer::{
     CompressedBlockIndexerOp, CompressedBlockIndexerOpConfig, CompressedBlockIndexerOpInput,
-    OFFICIAL_INDEX_PAGE_TOKENS,
 };
-use crate::op::Op;
+use crate::unison::model::minimax_m4::attention::OFFICIAL_INDEX_PAGE_TOKENS;
+use crate::unison::op::compound::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::moe_ep_all_gather::MoeEpCollectiveKernelInput;
 use crate::timing::kernels::{
@@ -97,37 +97,10 @@ use crate::timing::result::Probe;
 use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge, SlotInput,
 };
-
-/// How the block indexer's work is placed on the TP ranks (module docs).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum IndexerSplit {
-    /// Every rank runs the whole indexer on every row.
-    #[default]
-    Replicated,
-    /// Each rank scores a 1/tp slice of the query rows; block ids all-gathered.
-    Rows,
-}
-
-impl IndexerSplit {
-    pub fn parse(s: &str) -> anyhow::Result<Self> {
-        match s {
-            "replicated" => Ok(Self::Replicated),
-            "rows" => Ok(Self::Rows),
-            other => anyhow::bail!("indexer_split must be replicated or rows, got {other:?}"),
-        }
-    }
-}
+use crate::unison::model::minimax_m4::attention::IndexerSplit;
 
 /// Bytes of one row's selection as the attention reads it: `top_k` int32 block ids.
 const SELECTED_BLOCK_ID_BYTES: u32 = 4;
-
-/// Bytes of one compressed index key (centroid row) in the cache: NVFP4, E2M1
-/// codes plus one E4M3 scale per 16 values (MSA nv_dev E2E_DEFINITIONS.md
-/// section 1.1 "Index-K compression"; `idx_cache` [blocks, 4, 64] +
-/// `idx_cache_scales` [blocks, 4, 8]).
-pub fn index_key_bytes(index_head_dim: u32) -> u32 {
-    index_head_dim / 2 + index_head_dim.div_ceil(16)
-}
 
 #[derive(Clone, Debug)]
 pub struct MinimaxM4AttnTpWorkletConfig {
@@ -891,6 +864,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::unison::model::minimax_m4::attention::index_key_bytes;
 
     fn cfg(tp: u32) -> MinimaxM4AttnTpWorkletConfig {
         MinimaxM4AttnTpWorkletConfig {

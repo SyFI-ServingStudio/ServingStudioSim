@@ -20,7 +20,6 @@ use std::sync::Arc;
 use crate::op::gemm::{
     SingleFp8GemmWithQuantConfig, SingleFp8GemmWithQuantInput, SingleFp8GemmWithQuantOp,
 };
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
@@ -31,6 +30,7 @@ use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe,
     SlotInput,
 };
+use crate::unison::op::compound::Op;
 
 const HIDDEN: u32 = 2048;
 const INTERMEDIATE: u32 = 512;

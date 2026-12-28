@@ -9,8 +9,8 @@
 
 use std::rc::Rc;
 
-use crate::arch::contract::UnifiedArchInput;
 use crate::common::{RequestId, Time, WorkerId};
+use crate::contract::UnifiedArchInput;
 use crate::worker::admission::LoadBalance;
 use crate::worker::gpu_cluster::KvSource;
 
@@ -50,7 +50,7 @@ pub struct IterBatchPlan {
     /// partition participates. `None` means all of them.
     selected_decodes: Vec<Option<Vec<RequestId>>>,
     /// The deferred back pass this step runs (back batching); copied into
-    /// [`crate::arch::contract::UnifiedArchInput::back_pass`].
+    /// [`crate::contract::UnifiedArchInput::back_pass`].
     pub back_pass: Option<Vec<Vec<(u32, u32)>>>,
     /// The prefill chunks that run context-parallel over every attention DP
     /// rank this step, in formation order; empty unless the worker runs DSA

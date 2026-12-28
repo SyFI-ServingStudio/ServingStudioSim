@@ -16,10 +16,6 @@
 use std::sync::Arc;
 
 use crate::common::Fabric;
-use crate::op::attention::{
-    FlashInferAttentionConfig, FlashInferAttentionInput, FlashInferAttentionOp,
-};
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     AllReduceKernel, AllReduceKernelConfig, AllReduceKernelInput, RmsNormKernel,
@@ -27,6 +23,10 @@ use crate::timing::kernels::{
     SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::flashinfer_attention::{
+    FlashInferAttentionConfig, FlashInferAttentionInput, FlashInferAttentionOp,
+};
+use crate::unison::op::compound::Op;
 
 /// Raw global config + TP degree + the collective fabric/backends. Partition is
 /// derived in `resolve_config`.

@@ -12,7 +12,6 @@
 
 use std::sync::Arc;
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ResidualRmsNormKernel, ResidualRmsNormKernelConfig, ResidualRmsNormKernelInput,
@@ -22,6 +21,7 @@ use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe,
     SlotInput,
 };
+use crate::unison::op::compound::Op;
 
 const HIDDEN: u32 = 2048;
 const VOCAB_SIZE: u32 = 248_320;

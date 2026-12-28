@@ -6,9 +6,9 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::kv_layout::{KvCacheLayout, PipelineKvShares};
-use crate::arch::weight_layout::WeightLayout;
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+use crate::contract::kv_layout::{KvCacheLayout, PipelineKvShares};
+use crate::contract::weight_layout::WeightLayout;
 use crate::timing::{CostManifest, CostNode, CostTree, FlatCostNode, LeafMetrics, SlotInput};
 use crate::unison::batch::IterationBatch;
 use crate::unison::compile::CompiledProgram;

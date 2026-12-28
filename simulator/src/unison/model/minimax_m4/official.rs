@@ -7,14 +7,20 @@
 //! 每个 rank 跑自己的整张图，墙钟是最慢的 rank：rank 区域盖住全部层，所以层不写成 `dsl::in_layer`，连续相同的层用 [`op::repeat`]。
 //! 发射的种类和顺序、config、规则都照搬原 arch；读配置、KV 和权重的布局直接用它的函数。
 
+pub mod config;
+pub mod kv;
+pub mod routing;
+pub mod target_attention;
+pub mod weights;
+
 use std::ops::Range;
 
 use anyhow::Result;
 
-use crate::arch::contract::{runs_as_decode, SpeculativeArchInput, SpeculativeUnifiedModel};
-use crate::arch::kv_layout::KvCacheLayout;
-use crate::arch::minimax_m4_official::{graph_requests, kv, weights, ModelConfig, OfficialStack, Plan, BACKEND, PAGE_TOKENS, RANKS};
-use crate::arch::weight_layout::WeightLayout;
+use crate::contract::{SpeculativeArchInput, SpeculativeUnifiedModel, runs_as_decode};
+use crate::contract::kv_layout::KvCacheLayout;
+use crate::unison::model::minimax_m4::official::config::{BACKEND, ModelConfig, OfficialStack, PAGE_TOKENS, Plan, RANKS, graph_requests};
+use crate::contract::weight_layout::WeightLayout;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::official_target_attention::TP7_BATCH_SEGMENTS;
 use crate::timing::kernels::{
@@ -27,7 +33,9 @@ use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::dsl::{self, program, Approximation, Extent, NewOutput, Tensor};
 use crate::unison::op;
 use crate::unison::op::official_decode_graph::{official_dspark, official_target_attention, official_target_moe, official_verify_head, CapturedSegment, OfficialMoeLayers};
-use crate::worklet::official_target_attention_tp::{official_target_ia_roles, OfficialTargetAttentionTpWorklet, OfficialTargetAttentionTpWorkletConfig};
+use crate::unison::model::minimax_m4::official::target_attention::{
+    OfficialTargetAttentionTpWorklet, OfficialTargetAttentionTpWorkletConfig, official_target_ia_roles,
+};
 
 // ───────────────────────── 引擎规则 ─────────────────────────
 

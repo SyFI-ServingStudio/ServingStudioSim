@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::arch::contract::FfnLayerwiseModel;
 use crate::common::{PoolId, SharedRequests, WorkerId};
+use crate::contract::FfnLayerwiseModel;
 use crate::worker::cost_buffers::CostBuffers;
 use crate::worker::execution::FfnSectionExecutionAdapter;
 use crate::worker::gpu_cluster::SharedGpuCluster;

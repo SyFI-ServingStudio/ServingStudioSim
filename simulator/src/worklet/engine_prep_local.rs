@@ -24,9 +24,9 @@
 //! the pre-copy was ~12 us and the metadata build ~7 us; the rest is the
 //! launch-bound input build, which three single launches under-price.
 
-use crate::op::Op;
 use crate::timing::kernels::{ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput};
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 use crate::worklet::glm53_common::{atomic, elementwise, push_or_zero};
 
 /// Bytes one unit (a request or a token) reads and writes in a placeholder.

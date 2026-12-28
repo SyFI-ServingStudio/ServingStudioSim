@@ -52,8 +52,6 @@
 //! gather/scatter. State movement is expressed in 4-KiB transfer units, as in
 //! `qwen36_gdn_local`, so one 1-MiB state is 256 units.
 
-use crate::common::gpu::compute_capability;
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::gdn_causal_conv_prefill::launches_per_sequence;
 use crate::timing::kernels::kda_chunk_prefill::takes_beta_logits;
@@ -73,8 +71,12 @@ use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, GdnCausalConvPrefillLog, LeafMetrics,
     PerfApiBridge,
 };
+use crate::unison::op::compound::Op;
 
 use super::glm53_common::{atomic, backends_agree, elementwise, push_or_zero, repeated};
+use crate::unison::model::glm53_flash_config::{
+    cute_recoverssm_serves, Glm53KdaAttnLocalWorkletInput, KdaSpecVerify,
+};
 
 const STATE_TRANSFER_UNIT_BYTES: u32 = 4096;
 /// `FusedRMSNormGated.forward_cuda`: FLA's `rms_norm_gated` Triton kernel.
@@ -85,39 +87,13 @@ const GATE_B_BMM_BACKENDS: &[&str] = &["torch_bmm_packed_lhs"];
 /// The fork's RecoverSSM kernels where its CuTe ones cannot run: the Triton
 /// verify after `causal_conv1d_update`, and the Triton commit.
 const RECOVERSSM_TRITON_BACKENDS: &[&str] = &["vllm_triton"];
-/// The fork's CuTe RecoverSSM kernels (`kda.py` `recoverssm_backend = "cute"`):
-/// the conv and the verify in one launch on its `[state_len, dim]` conv pages,
-/// and the commit fold. The default of `conv_verify_backends` and
-/// `commit_backends`.
-pub const RECOVERSSM_CUTE_BACKENDS: &[&str] = &["vllm_cute"];
 /// The fork creates the KDA conv taps in fp32 (`glm5next/common/kda.py`
 /// `conv1d`, `params_dtype=torch.float32`).
 const CONV_WEIGHT_DTYPE: DType = DType::Fp32;
-/// `can_use_cute_recoverssm`: head dim 128, a width-4 conv and a 1..8-token
-/// window (`recoverssm/kernels.py` `K`, `MAX_WINDOW`).
-const CUTE_RECOVERSSM_HEAD_DIM: u32 = 128;
-const CUTE_RECOVERSSM_CONV_WIDTH: u32 = 4;
-const CUTE_RECOVERSSM_MAX_WINDOW: u32 = 8;
 /// Beta sigmoid ahead of a prefill core that takes beta already passed
 /// through one: reads the bf16 logits, writes fp32 (capture 20260924_0).
 const BETA_SIGMOID_IN_BYTES_PER_HEAD: u32 = 2;
 const BETA_SIGMOID_OUT_BYTES_PER_HEAD: u32 = 4;
-
-/// How a speculative verify advances the KDA state.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum KdaSpecVerify {
-    /// RecoverSSM: a verify that reads each request's state once, and a
-    /// commit that folds the accepted rows into it.
-    #[default]
-    Recoverssm,
-    /// The vLLM fork's GLM path (`kda.py` spec branch): `fused_recurrent_kda`
-    /// reads the last accepted state and stores the state after every
-    /// position into that position's slot.
-    RecurrentPerPosition,
-}
 
 #[derive(Clone, Debug)]
 pub struct Glm53KdaAttnLocalWorkletConfig {
@@ -210,14 +186,6 @@ pub struct Glm53KdaAttnLocalWorkletResolved {
     /// `[H, rows, 2K]` (vLLM `append_kda_recoverssm_record`). Zero without a
     /// RecoverSSM verify.
     pub verify_cache_bytes_per_request: u32,
-}
-
-/// One iteration's KDA work on this rank.
-#[derive(Clone, Debug, Default)]
-pub struct Glm53KdaAttnLocalWorkletInput {
-    /// Appended tokens of each prefill request.
-    pub prefill_sequence_lengths: Vec<u32>,
-    pub decode_batch_size: u32,
 }
 
 pub struct Glm53KdaAttnLocalWorklet {
@@ -715,22 +683,6 @@ fn cute_recoverssm(cfg: &Glm53KdaAttnLocalWorkletConfig) -> bool {
         )
 }
 
-/// [`cute_recoverssm`] at bf16 activations, for a caller without the worklet
-/// config.
-pub(crate) fn cute_recoverssm_serves(
-    gpu_name: &str,
-    head_dim: u32,
-    conv_width: u32,
-    window: u32,
-    state_dtype: DType,
-) -> bool {
-    matches!(compute_capability(gpu_name), Some((10, _)))
-        && head_dim == CUTE_RECOVERSSM_HEAD_DIM
-        && conv_width == CUTE_RECOVERSSM_CONV_WIDTH
-        && window <= CUTE_RECOVERSSM_MAX_WINDOW
-        && state_dtype == DType::Bf16
-}
-
 /// Whether the decode short conv launches: in a decode-only iteration, and in
 /// a mixed one only when the prefill backend launches per sequence, since
 /// vLLM's varlen prefill launch covers the decode tokens too.
@@ -837,6 +789,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::unison::model::glm53_flash_config::RECOVERSSM_CUTE_BACKENDS;
 
     pub(crate) fn cfg() -> Glm53KdaAttnLocalWorkletConfig {
         Glm53KdaAttnLocalWorkletConfig {

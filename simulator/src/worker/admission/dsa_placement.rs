@@ -43,7 +43,7 @@ pub struct DsaCpConfig {
     /// Share of each rank's capacity kept for copies, in parts per million.
     pub copy_reserve_ppm: u32,
     /// What of a context-parallel chunk runs on the segments' ranks.
-    pub scope: crate::arch::DsaCpScope,
+    pub scope: crate::contract::DsaCpScope,
 }
 
 pub(crate) struct DsaPlacement {
@@ -190,7 +190,7 @@ fn prefill_admit_count<K: ChunkedPrefillKv>(kv_store: &K, num_partitions: u16) -
 mod tests {
     use super::*;
 
-    use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision};
+    use crate::contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision};
     use crate::common::SessionInput;
     use crate::worker::kv::{KvAccounting, KvCacheStore, KvStore, PrefixKv};
 
@@ -201,7 +201,7 @@ mod tests {
             threshold_append: 512,
             small_max_iterations: 0,
             copy_reserve_ppm: 0,
-            scope: crate::arch::DsaCpScope::Layer,
+            scope: crate::contract::DsaCpScope::Layer,
         }
     }
 

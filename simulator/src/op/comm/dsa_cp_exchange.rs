@@ -29,7 +29,6 @@
 use std::sync::Arc;
 
 use crate::common::Fabric;
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     MoeEpCollectiveKernelInput, NcclBroadcastKernel, NcclBroadcastKernelConfig,
@@ -40,17 +39,14 @@ use crate::timing::kernels::{
 use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge, Probe,
 };
+use crate::unison::model::glm53_flash_dp_ep::context_parallel::{
+    INDEXER_ROW_VALUES, INDEXER_TOKENS_PER_ENTRY, LATENT_ROW_VALUES,
+};
+use crate::unison::op::compound::Op;
 
 const NCCL_BACKENDS: &[&str] = &["nccl"];
 /// Push, or each rank reading its peers' fabric-mapped buffers.
 const PUSH_OR_PULL_BACKENDS: &[&str] = &["mnnvl_lamport", "mnnvl_pull"];
-/// One MLA latent row: 512 B as bf16 values.
-pub const LATENT_ROW_VALUES: u32 = 256;
-/// One indexer entry (132 B) padded to the profiled 144 B bf16 row.
-pub const INDEXER_ROW_VALUES: u32 = 72;
-/// Indexer entries per token row of the kpool.
-pub const INDEXER_TOKENS_PER_ENTRY: u32 = 4;
-
 /// The four per-layer kernels and the broadcast, for one group of `ranks`.
 #[derive(Clone, Debug)]
 pub struct DsaCpExchangeConfig {
@@ -125,11 +121,6 @@ impl DsaCpTraffic {
     pub fn is_empty(&self) -> bool {
         self.latent_rows.iter().all(|&rows| rows == 0)
     }
-}
-
-/// Indexer entries a segment of `tokens` after `prefix` writes.
-pub fn indexer_entries(prefix: u32, tokens: u32) -> u32 {
-    (prefix + tokens).div_ceil(INDEXER_TOKENS_PER_ENTRY) - prefix / INDEXER_TOKENS_PER_ENTRY
 }
 
 /// One DSA layer's context-parallel collectives.
@@ -284,18 +275,4 @@ where
 {
     let kernel = build_kernel(name.clone(), config, bridge)?;
     Ok(Op::new(name, Arc::new(kernel)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_segment_carries_the_indexer_entries_its_tokens_touch() {
-        assert_eq!(indexer_entries(0, 4), 1);
-        assert_eq!(indexer_entries(0, 5), 2);
-        assert_eq!(indexer_entries(3, 2), 2);
-        assert_eq!(indexer_entries(4, 4), 1);
-        assert_eq!(indexer_entries(1000, 513), 129);
-    }
 }

@@ -12,7 +12,6 @@ use crate::op::attention::{
     DsaSparseMlaAttentionConfig, DsaSparseMlaAttentionInput, DsaSparseMlaAttentionOp,
     DsaSparseMlaExactVarlenConfig, DsaSparseMlaLaunchGraph,
 };
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     BatchedGemmKernel, BatchedGemmKernelConfig, BatchedGemmKernelInput, MlaRopeQuantizeFp8Kernel,
@@ -24,10 +23,11 @@ use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe,
     SlotInput,
 };
+use crate::unison::op::compound::Op;
 
-use super::glm52_dsa_attn_common::{
+use crate::unison::model::glm52::batch::SglangGlm52DsaAttnLocalWorkletInput;
+use crate::worklet::glm52_dsa_attn_common::{
     normalize_glm52_dsa_attn_input as normalize_input, resolve_glm52_dsa_attn_tp_partition,
-    Glm52DsaAttnLocalDecodeInput, Glm52DsaAttnLocalInput,
 };
 
 const HIDDEN_DIM: u32 = 6_144;
@@ -45,9 +45,6 @@ const SELECTED_K: u32 = 2_048;
 const CACHE_BLOCK_SIZE: u32 = 64;
 const QUANT_BLOCK_SIZE: u32 = 128;
 const SOFTMAX_SCALE_DENOMINATOR: u32 = 16;
-
-pub type SglangGlm52DsaAttnLocalDecodeInput = Glm52DsaAttnLocalDecodeInput;
-pub type SglangGlm52DsaAttnLocalWorkletInput = Glm52DsaAttnLocalInput;
 
 #[derive(Clone, Debug)]
 pub struct SglangGlm52DsaAttnLocalWorkletConfig {

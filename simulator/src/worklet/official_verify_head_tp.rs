@@ -1,11 +1,12 @@
 //! Vocabulary-parallel verify head and the device-side input/retirement launches in MSA.
 
-use crate::op::{BatchDispatch, Op};
 use crate::timing::kernels::{
     official_target_attention::TP7_BATCH_SEGMENTS, OfficialVerifyHeadKernel,
     OfficialVerifyHeadKernelConfig, OfficialVerifyHeadKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge};
+use crate::unison::op::compound::batch_dispatch::BatchDispatch;
+use crate::unison::op::compound::Op;
 use std::sync::Arc;
 
 pub struct OfficialVerifyHeadTpConfig<'a> {

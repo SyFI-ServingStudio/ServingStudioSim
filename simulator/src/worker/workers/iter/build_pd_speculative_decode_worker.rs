@@ -22,8 +22,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::arch::contract::SpeculativeUnifiedModel;
 use crate::common::{PoolId, SharedRequests, WorkerId};
+use crate::contract::SpeculativeUnifiedModel;
 use crate::worker::admission::HandoffIngress;
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::types::WorkerConfig;

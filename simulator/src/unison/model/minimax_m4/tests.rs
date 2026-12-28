@@ -5,22 +5,24 @@ use std::path::Path;
 use serde_json::json;
 
 use super::*;
-use crate::arch::contract::ArchGroupInput;
+use crate::contract::ArchGroupInput;
 use crate::arch::minimax_m4_ep_moe_dspark::tests::{load_draft, load_target, parallel};
-use crate::arch::minimax_m4_official::{OfficialStack, Plan};
-use crate::arch::minimax_m4_ep_moe_dspark::{self as original, expert_placement, MinimaxM4TargetModel};
+use crate::unison::model::minimax_m4::official::config::{OfficialStack, Plan};
+use crate::arch::minimax_m4_ep_moe_dspark as original;
+use crate::unison::model::minimax_m4::config::expert_placement;
+use crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4TargetModel;
 use crate::timing::expert_placement::SlotPlacement;
-use crate::arch::config::RoutingKind;
+use crate::arch_selector::config::RoutingKind;
 use crate::unison::model::arch_comparison::{iterwise_answers, priced_or_structure, speculative_answers, tree_from, Evaluated};
 use crate::unison::model::golden::Golden;
-use crate::worklet::minimax_m4_attn_dcp_tp::DcpExchange;
+use crate::unison::model::minimax_m4::attention::DcpExchange;
 
 // ───────────────────────── 部署 ─────────────────────────
 
 /// 报告用的专家热度（和 smoke preset 相同的文件）。
 pub(super) fn report_demand(model: &MinimaxM4ModelCfg, ranks: u16) -> ExpertDemand {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json");
-    let routing = crate::arch::build::resolve_routing_source(RoutingKind::Popularity, None, model.n_routed_experts, ranks, model.num_moe_layers(),
+    let routing = crate::arch_selector::routing::resolve_routing_source(RoutingKind::Popularity, None, model.n_routed_experts, ranks, model.num_moe_layers(),
         model.num_experts_per_tok, path.to_str()).unwrap();
     ExpertDemand::popularity(&routing, model.num_moe_layers())
 }

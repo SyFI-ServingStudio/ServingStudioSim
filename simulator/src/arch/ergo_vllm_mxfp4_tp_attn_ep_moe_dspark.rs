@@ -16,22 +16,19 @@
 //!                    lm_head, 8 sequential Markov steps (DsparkMarkovStepOp)
 //! ```
 
-use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{ensure, Context, Result};
-use serde_json::Value;
 
-use crate::arch::contract::{
-    split_short_appends, IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel,
-    UnifiedArchInput,
+use crate::contract::{
+    IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput,
+    split_short_appends,
 };
-use crate::arch::kv_layout::{
-    EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole, PartStorage,
-};
+use crate::contract::kv_layout::KvCacheLayout;
 use crate::common::Fabric;
-use crate::op::spec::{DsparkMarkovStepConfig, DsparkMarkovStepInput, DsparkMarkovStepOp};
-use crate::op::Op;
+use crate::unison::op::compound::dspark_markov_step::{
+    DsparkMarkovStepConfig, DsparkMarkovStepInput, DsparkMarkovStepOp,
+};
+use crate::unison::op::compound::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::expert_placement::SlotPlacement;
@@ -55,17 +52,13 @@ use crate::worklet::{
     ErgoDenseMlpTpWorkletConfig, ErgoDenseMlpTpWorkletInput, ErgoMegaMoeEpWorklet,
     ErgoMegaMoeEpWorkletConfig, ErgoMegaMoeEpWorkletInput,
 };
+use crate::unison::model::dspark_draft::DsparkConfig;
+use crate::unison::model::ergo::config::{
+    ErgoBackends, ErgoModelCfg, ErgoParallel, KV_BLOCK_TOKENS, graph_padded, kv_cache_layout,
+    kv_cache_layout_nospec,
+};
 
 const ARCH_KIND: &str = "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark";
-pub const DEFAULT_FUSED_AG_MIN_ROWS: u32 = 2048;
-pub const DEFAULT_FUSED_RS_MIN_ROWS: u32 = 1024;
-/// Pool 0 KV block size in tokens (matches live vLLM Pool 0 `256 KiB/block/GPU`
-/// page geometry; yields `56.39x` vs live vLLM `56.34x` at 131K context).
-pub(crate) const KV_BLOCK_TOKENS: u32 = 32;
-
-/// Pool 0 null-block overhead per GPU (`256 KiB/GPU`, 1 Pool 0 page).
-pub(crate) const POOL0_NULL_BLOCK_BYTES_PER_GPU: u64 = 262_144;
-
 fn fit_failed(reason: impl Into<String>) -> BuildError {
     BuildError::FitFailed {
         kind: ARCH_KIND,
@@ -73,309 +66,11 @@ fn fit_failed(reason: impl Into<String>) -> BuildError {
     }
 }
 
-fn u_field(obj: &Value, key: &str) -> Result<u32> {
-    let v = obj
-        .get(key)
-        .and_then(Value::as_u64)
-        .with_context(|| format!("missing integer field `{key}`"))?;
-    u32::try_from(v).with_context(|| format!("field `{key}` = {v} overflows u32"))
-}
-
 // ---------------------------------------------------------------------------
 // Checkpoint configs
 
-#[derive(Clone, Debug)]
-pub struct ErgoModelCfg {
-    pub hidden_size: u32,
-    pub num_hidden_layers: u32,
-    pub num_dense_blocks: u32,
-    pub first_dense_intermediate_size: u32,
-    pub num_attention_heads: u32,
-    pub num_key_value_heads: u32,
-    pub head_dim: u32,
-    pub global_attention_every_n_layers: u32,
-    pub local_attention_window: u32,
-    pub num_experts: u32,
-    pub num_experts_per_tok: u32,
-    pub moe_intermediate_size: u32,
-    pub shared_intermediate_size: u32,
-    pub vocab_size: u32,
-}
-
-impl ErgoModelCfg {
-    pub fn from_json(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading Ergo config {}", path.display()))?;
-        let root: Value = serde_json::from_str(&text)
-            .with_context(|| format!("parsing Ergo config {}", path.display()))?;
-        let cfg = Self {
-            hidden_size: u_field(&root, "hidden_size")?,
-            num_hidden_layers: u_field(&root, "num_hidden_layers")?,
-            num_dense_blocks: u_field(&root, "num_dense_blocks")?,
-            first_dense_intermediate_size: u_field(&root, "first_dense_intermediate_size")?,
-            num_attention_heads: u_field(&root, "num_attention_heads")?,
-            num_key_value_heads: u_field(&root, "num_key_value_heads")?,
-            head_dim: u_field(&root, "head_dim")?,
-            global_attention_every_n_layers: u_field(&root, "global_attention_every_n_layers")?,
-            local_attention_window: u_field(&root, "local_attention_window")?,
-            num_experts: u_field(&root, "num_experts")?,
-            num_experts_per_tok: u_field(&root, "num_experts_per_tok")?,
-            moe_intermediate_size: u_field(&root, "moe_intermediate_size")?,
-            shared_intermediate_size: u_field(&root, "shared_intermediate_size")?,
-            vocab_size: u_field(&root, "vocab_size")?,
-        };
-        ensure!(
-            cfg.num_dense_blocks == 1,
-            "Ergo arch expects num_dense_blocks == 1, got {}",
-            cfg.num_dense_blocks
-        );
-        ensure!(
-            cfg.global_attention_every_n_layers > 0
-                && cfg.num_hidden_layers % cfg.global_attention_every_n_layers == 0,
-            "num_hidden_layers {} must divide by global_attention_every_n_layers {}",
-            cfg.num_hidden_layers,
-            cfg.global_attention_every_n_layers
-        );
-        Ok(cfg)
-    }
-
-    pub fn num_global_layers(&self) -> u32 {
-        self.num_hidden_layers / self.global_attention_every_n_layers
-    }
-
-    pub fn num_swa_layers(&self) -> u32 {
-        self.num_hidden_layers - self.num_global_layers()
-    }
-
-    pub fn num_moe_layers(&self) -> u32 {
-        self.num_hidden_layers - self.num_dense_blocks
-    }
-
-    /// SWA MoE layers = total SWA layers minus layer 0 (which is SWA + dense MLP).
-    pub fn num_swa_moe_layers(&self) -> u32 {
-        self.num_swa_layers() - self.num_dense_blocks
-    }
-
-    /// Exact per-GPU resident target weight bytes under TP `tp` and EP `ep`.
-    /// Matches live `8×B200` capture (`~86.88 GiB/GPU`).
-    pub fn per_gpu_weight_bytes(&self, tp: u32, ep: u32) -> u64 {
-        let h = u64::from(self.hidden_size);
-        let tp64 = u64::from(tp);
-        let ep64 = u64::from(ep);
-        let v_shard = u64::from(self.vocab_size) / tp64;
-        // FP32 VocabParallelEmbedding + BF16 ParallelLMHead
-        let embed_and_head = v_shard * h * 4 + v_shard * h * 2;
-        // 64 layers BF16 attention projections (wqkv + wo)
-        let qkv_out = u64::from((self.num_attention_heads + 2 * self.num_key_value_heads) / tp)
-            * u64::from(self.head_dim);
-        let o_in = u64::from(self.num_attention_heads / tp) * u64::from(self.head_dim);
-        let attn = u64::from(self.num_hidden_layers) * ((qkv_out + o_in) * h * 2);
-        // Layer 0 dense non-gated ReLU² MLP (2 matrices, BF16, TP-sharded)
-        let dense_i = u64::from(self.first_dense_intermediate_size) / tp64;
-        let dense_mlp = u64::from(self.num_dense_blocks) * (2 * dense_i * h * 2);
-        // Layers 1..63 MegaMoE:
-        // - Routed MXFP4 (E2M1 0.5B + 1B E8M0 scale per 32 elems = 17/32 B/elem), 2 matrices
-        let moe_layers = u64::from(self.num_moe_layers());
-        let local_experts = u64::from(self.num_experts) / ep64;
-        let routed_elems = local_experts * 2 * u64::from(self.moe_intermediate_size) * h;
-        let routed = moe_layers * (routed_elems * 17 / 32);
-        // - Replicated BF16 shared expert (2 matrices)
-        let shared = moe_layers * (2 * u64::from(self.shared_intermediate_size) * h * 2);
-        // - Router gate (BF16) + router_bias (FP32) + per-expert & shared post-norm scales (FP32)
-        let router_and_norms = moe_layers
-            * (u64::from(self.num_experts) * h * 2
-                + u64::from(self.num_experts) * 4
-                + (local_experts + 1) * h * 4)
-            // Sandwich norms + residual gate coeffs (FP32)
-            + u64::from(self.num_hidden_layers) * 6 * h * 4
-            + h * 4;
-        embed_and_head + attn + dense_mlp + routed + shared + router_and_norms
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct ErgoDsparkCfg {
-    pub hidden_size: u32,
-    pub intermediate_size: u32,
-    pub num_hidden_layers: u32,
-    pub num_attention_heads: u32,
-    pub num_key_value_heads: u32,
-    pub head_dim: u32,
-    pub sliding_window: u32,
-    pub block_size: u32,
-    pub num_aux_layers: u32,
-    pub markov_rank: u32,
-    pub vocab_size: u32,
-    /// Weight format of the decoder layers' projections (q/k/v/o, gate/up,
-    /// down): `quantization_config.layers` (`bf16` or `mxfp8`), BF16 when the
-    /// config has none. `fc`, the norms and the Markov head stay BF16.
-    pub layer_dtype: DType,
-}
-
-/// Resident bytes of `params` dense GEMM weights stored as `dtype`: BF16 2 B,
-/// MXFP8 1 B + one UE8M0 scale per 32, FP8 (per-128 block) 1 B with its
-/// block scales left out (< 0.01%).
-pub(crate) fn dense_weight_bytes(dtype: DType, params: u64) -> u64 {
-    match dtype {
-        DType::Bf16 | DType::Fp16 => params * 2,
-        DType::Mxfp8E4m3 => params + params / 32,
-        DType::Fp8E4m3 => params,
-        other => panic!("dense_weight_bytes: no dense weight format {other:?}"),
-    }
-}
-
-impl ErgoDsparkCfg {
-    pub fn from_json(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading Ergo DSpark config {}", path.display()))?;
-        let root: Value = serde_json::from_str(&text)
-            .with_context(|| format!("parsing Ergo DSpark config {}", path.display()))?;
-        let num_aux_layers = root
-            .get("dflash_config")
-            .and_then(|d| d.get("target_layer_ids"))
-            .and_then(Value::as_array)
-            .or_else(|| {
-                root.get("aux_hidden_state_layer_ids")
-                    .and_then(Value::as_array)
-            })
-            .context("missing dflash_config.target_layer_ids")?
-            .len() as u32;
-        Ok(Self {
-            hidden_size: u_field(&root, "hidden_size")?,
-            intermediate_size: u_field(&root, "intermediate_size")?,
-            num_hidden_layers: u_field(&root, "num_hidden_layers")?,
-            num_attention_heads: u_field(&root, "num_attention_heads")?,
-            num_key_value_heads: u_field(&root, "num_key_value_heads")?,
-            head_dim: u_field(&root, "head_dim")?,
-            sliding_window: u_field(&root, "sliding_window")?,
-            block_size: u_field(&root, "block_size")?,
-            num_aux_layers,
-            markov_rank: u_field(&root, "markov_rank")?,
-            vocab_size: u_field(&root, "vocab_size")?,
-            layer_dtype: match root
-                .get("quantization_config")
-                .and_then(|q| q.get("layers"))
-                .map(|v| v.as_str().context("quantization_config.layers must be a string"))
-                .transpose()?
-            {
-                None | Some("bf16") => DType::Bf16,
-                Some("mxfp8") => DType::Mxfp8E4m3,
-                Some(other) => anyhow::bail!(
-                    "DSpark quantization_config.layers must be bf16 or mxfp8, got {other:?}"
-                ),
-            },
-        })
-    }
-
-    /// KV heads one rank holds under TP `tp`: its share, or one whole head
-    /// (replicated) when TP exceeds the head count, as vLLM
-    /// (`max(1, num_kv_heads // tp)`). `None` when neither divides the other.
-    pub fn kv_heads_per_rank(&self, tp: u32) -> Option<u32> {
-        let heads = self.num_key_value_heads;
-        (heads.is_multiple_of(tp) || tp.is_multiple_of(heads)).then(|| (heads / tp).max(1))
-    }
-
-    /// Exact per-GPU resident DSpark draft weight bytes under TP `tp`.
-    /// Matches live `8×B200` capture (`~1.52 GiB/GPU`; draft shares target embed/lm_head).
-    pub fn per_gpu_weight_bytes(&self, tp: u32) -> u64 {
-        let h = u64::from(self.hidden_size);
-        let tp64 = u64::from(tp);
-        let fc = u64::from(self.num_aux_layers) * h * h * 2;
-        let kv = self.kv_heads_per_rank(tp).unwrap_or(self.num_key_value_heads / tp);
-        let qkv = u64::from(self.num_attention_heads / tp + 2 * kv) * u64::from(self.head_dim) * h;
-        let ctx_kv = u64::from(2 * kv) * u64::from(self.head_dim) * h;
-        let o_proj = u64::from(self.num_attention_heads / tp) * u64::from(self.head_dim) * h;
-        let mlp = 3 * (u64::from(self.intermediate_size) / tp64) * h;
-        let layers = u64::from(self.num_hidden_layers)
-            * dense_weight_bytes(self.layer_dtype, qkv + ctx_kv + o_proj + mlp);
-        // Markov head: markov_w1 (V x r, replicated) + markov_w2 ((V / tp) x r,
-        // ParallelLMHead TP-sharded) in BF16.
-        let markov_w1 = u64::from(self.vocab_size) * u64::from(self.markov_rank) * 2;
-        let markov_w2 = (u64::from(self.vocab_size) / tp64) * u64::from(self.markov_rank) * 2;
-        fc + layers + markov_w1 + markov_w2
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Backends & Parallelism
-
-#[derive(Clone, Debug)]
-pub struct ErgoBackends {
-    pub bf16_gemm: Vec<&'static str>,
-    /// The draft layers' GEMMs when `ErgoDsparkCfg::layer_dtype` is MXFP8.
-    pub mxfp8_gemm: Vec<&'static str>,
-    pub router_gemm: Vec<&'static str>,
-    pub elementwise: Vec<&'static str>,
-    pub rms_norm: Vec<&'static str>,
-    pub act: Vec<&'static str>,
-    pub sp_collective: Vec<&'static str>,
-    pub fused_ag_gemm: Vec<&'static str>,
-    pub cute_gemm_rs: Vec<&'static str>,
-    pub trtllm_attn: Vec<&'static str>,
-    pub kv_append: Vec<&'static str>,
-    pub topk: Vec<&'static str>,
-    pub mega_moe: Vec<&'static str>,
-    pub sandwich_norm: Vec<&'static str>,
-    pub draft_attn: Vec<&'static str>,
-    /// The draft's fused all-reduce + norm launch; empty runs every draft TP
-    /// all-reduce on `draft_ar_large` (NCCL), small messages included.
-    pub draft_ar_fusion: Vec<&'static str>,
-    pub draft_ar_large: Vec<&'static str>,
-}
-
-impl Default for ErgoBackends {
-    fn default() -> Self {
-        Self {
-            bf16_gemm: vec!["torch_linear_vllm"],
-            mxfp8_gemm: vec!["deepgemm_mxfp8"],
-            router_gemm: vec!["torch_cublas"],
-            elementwise: vec!["triton_vllm"],
-            rms_norm: vec!["vllm_cuda"],
-            act: vec!["vllm_cuda"],
-            sp_collective: vec!["mnnvl_lamport"],
-            fused_ag_gemm: vec!["vllm_symm_mem"],
-            cute_gemm_rs: vec!["vllm_cutedsl"],
-            trtllm_attn: vec!["flashinfer_trtllm_gen"],
-            kv_append: vec!["vllm_cuda"],
-            topk: vec!["vllm_cuda"],
-            mega_moe: vec!["deepgemm_sm100"],
-            sandwich_norm: vec!["vllm_triton"],
-            draft_attn: vec!["vllm_fa4_split32"],
-            draft_ar_fusion: vec!["flashinfer_mnnvl"],
-            draft_ar_large: vec!["nccl"],
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct ErgoParallel {
-    pub tp_size: u16,
-    pub dp_size: u16,
-    pub gpu_name: String,
-    pub ep_fabric: Fabric,
-    pub max_model_len: u32,
-    pub max_batch_tokens: u32,
-    pub cudagraph_capture_sizes: Vec<u32>,
-    pub draft_tokens: u32,
-    pub fused_ag_min_rows: u32,
-    pub fused_rs_min_rows: u32,
-    pub backends: ErgoBackends,
-}
-
-impl ErgoParallel {
-    pub fn ep_size(&self) -> u16 {
-        self.tp_size * self.dp_size
-    }
-
-    pub fn max_step_rows(&self) -> u32 {
-        self.cudagraph_capture_sizes
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(self.max_batch_tokens)
-            .max(self.max_batch_tokens)
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -438,17 +133,6 @@ fn typed_gemm(b: &[&'static str], gpu: &str, n: u32, k: u32, dtype: DType) -> Si
         k: k.into(),
         dtype,
     }
-}
-
-pub(crate) fn graph_padded(sizes: &[u32], tokens: u32) -> u32 {
-    if tokens == 0 || sizes.is_empty() {
-        return tokens;
-    }
-    sizes
-        .iter()
-        .copied()
-        .find(|&s| s >= tokens)
-        .unwrap_or(tokens)
 }
 
 // ---------------------------------------------------------------------------
@@ -599,7 +283,7 @@ pub(crate) struct DraftStep {
 impl DraftStage {
     pub(crate) fn build(
         name: &str,
-        d: &ErgoDsparkCfg,
+        d: &DsparkConfig,
         parallel: &ErgoParallel,
         bridge: &PerfApiBridge,
     ) -> std::result::Result<Self, BuildError> {
@@ -1042,78 +726,10 @@ struct MultiStep {
     ep_shard_tokens: u32,
 }
 
-/// Pool 0 KV cache layout matching live `8×B200` capture (`c8192_pw`):
-/// - `target_global`: 16 layers × 2 × 8 KV heads × 128 × 1B FP8, sharded(TP)
-/// - `target_swa`: 48 layers × 2 × 8 KV heads × 128 × 2B BF16, window 512, sharded(TP)
-///
-/// Live vLLM `--draft-kv-pool` isolates the 5 DSpark draft layers in separate
-/// Pool 1 (`7.61 GiB/GPU`), outside Pool 0's `50.00 GiB/GPU` budget, so
-/// [`kv_cache_layout`] adds `dspark_draft`, stored in its own pool and never
-/// charged against Pool 0.
-/// `fixed_device_bytes` reserves ONLY 1 Pool 0 null block (`256 KiB/GPU * tp`),
-/// and `block_tokens = 32` matches vLLM Pool 0's `256 KiB/block/GPU` geometry.
-pub fn kv_cache_layout_for(model: &ErgoModelCfg, tp_size: u16) -> KvCacheLayout {
-    let tp = u32::from(tp_size);
-    let global_bpt = u64::from(model.num_global_layers())
-        * 2
-        * u64::from(model.num_key_value_heads)
-        * u64::from(model.head_dim); // FP8 = 1 B/elem
-    let swa_bpt = u64::from(model.num_swa_layers())
-        * 2
-        * u64::from(model.num_key_value_heads)
-        * u64::from(model.head_dim)
-        * 2; // BF16 = 2 B/elem (`kv_cache_dtype_skip_layers = ["sliding_window"]`)
-
-    KvCacheLayout::new()
-        .with_part(
-            KvCachePart::per_token("target_global", global_bpt, KvPrecision::FP8_E4M3).sharded(tp),
-        )
-        .with_part(
-            KvCachePart::sliding_window(
-                "target_swa",
-                model.local_attention_window,
-                swa_bpt,
-                KvPrecision::BF16,
-            )
-            .sharded(tp),
-        )
-        .with_engine(EngineOverhead {
-            block_tokens: Some(KV_BLOCK_TOKENS),
-            fixed_device_bytes: POOL0_NULL_BLOCK_BYTES_PER_GPU * u64::from(tp),
-        })
-}
-
-/// [`kv_cache_layout_for`] plus the DSpark draft's KV: `num_hidden_layers`
-/// BF16 sliding-window GQA layers, KV heads split by TP. vLLM
-/// `--draft-kv-pool` keeps it in Pool 1, a pool of its own, so it is stored
-/// in [`PartStorage::OwnPool`] and never charged against Pool 0.
-pub fn kv_cache_layout(model: &ErgoModelCfg, draft: &ErgoDsparkCfg, tp_size: u16) -> KvCacheLayout {
-    let draft_bpt = u64::from(draft.num_hidden_layers)
-        * 2
-        * u64::from(draft.num_key_value_heads)
-        * u64::from(draft.head_dim)
-        * 2; // BF16 = 2 B/elem
-    kv_cache_layout_for(model, tp_size).with_part(
-        KvCachePart::sliding_window(
-            "dspark_draft",
-            draft.sliding_window,
-            draft_bpt,
-            KvPrecision::BF16,
-        )
-        .held_by(ModelRole::Draft)
-        .stored_in(PartStorage::OwnPool)
-        .sharded(u32::from(tp_size)),
-    )
-}
-
-pub fn kv_cache_layout_nospec(model: &ErgoModelCfg, tp_size: u16) -> KvCacheLayout {
-    kv_cache_layout_for(model, tp_size)
-}
-
 pub fn build(
     name: String,
     model: &ErgoModelCfg,
-    draft_cfg: &ErgoDsparkCfg,
+    draft_cfg: &DsparkConfig,
     parallel: ErgoParallel,
     demand: &ExpertDemand,
     bridge: &PerfApiBridge,
@@ -1141,7 +757,7 @@ pub fn build_nospec(
 fn build_inner(
     name: String,
     model: &ErgoModelCfg,
-    draft_cfg: Option<&ErgoDsparkCfg>,
+    draft_cfg: Option<&DsparkConfig>,
     parallel: ErgoParallel,
     demand: &ExpertDemand,
     bridge: &PerfApiBridge,
@@ -2016,9 +1632,12 @@ impl IterwiseUnifiedModel for ErgoNoSpecModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
+    use std::path::Path;
+    use crate::contract::kv_layout::PartStorage;
+    use crate::unison::model::ergo::config::{DEFAULT_FUSED_AG_MIN_ROWS, DEFAULT_FUSED_RS_MIN_ROWS};
+    use crate::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
     use crate::timing::routing::RoutingDistribution;
-    use crate::worklet::split_balanced_decode;
+    use crate::unison::model::ergo::batch::split_balanced_decode;
 
     fn repo_root() -> &'static Path {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2028,8 +1647,8 @@ mod tests {
         ErgoModelCfg::from_json(&repo_root().join("model/config/ergo_mxfp4.json")).unwrap()
     }
 
-    fn load_draft() -> ErgoDsparkCfg {
-        ErgoDsparkCfg::from_json(&repo_root().join("model/config/ergo_dspark.json")).unwrap()
+    fn load_draft() -> DsparkConfig {
+        DsparkConfig::from_json(&repo_root().join("model/config/ergo_dspark.json")).unwrap()
     }
 
     fn build_structure_model() -> ErgoModel {
@@ -2106,7 +1725,7 @@ mod tests {
             assert_eq!(dtype(suffix), "mxfp8_e4m3", "{suffix}");
         }
         assert_eq!(dtype(".fc"), "bf16");
-        let layer_bytes = |d: &ErgoDsparkCfg| d.per_gpu_weight_bytes(8) - {
+        let layer_bytes = |d: &DsparkConfig| d.per_gpu_weight_bytes(8) - {
             let mut none = d.clone();
             none.num_hidden_layers = 0;
             none.per_gpu_weight_bytes(8)
@@ -2334,7 +1953,7 @@ mod tests {
 
     #[test]
     fn nospec_ergo_builds_and_evals_as_iterwise_unified_model() {
-        use crate::arch::contract::{ArchGroupInput, UnifiedArchInput};
+        use crate::contract::{ArchGroupInput, UnifiedArchInput};
 
         let m = load_target();
         let routing = RoutingDistribution::uniform(m.num_experts);
@@ -2707,7 +2326,7 @@ mod tests {
 
         let ns_hit = UnifiedArchInput {
             redistributed_prefix_tokens: Vec::new(),
-            groups: vec![crate::arch::ArchGroupInput {
+            groups: vec![crate::contract::ArchGroupInput {
                 batch_tokens: 1,
                 prefill_tokens: 1,
                 decode_tokens: 0,

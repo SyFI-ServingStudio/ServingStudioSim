@@ -5,7 +5,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Modules every model may use. They must not reference a model themselves.
-const SHARED: [&str; 10] = ["arch_comparison", "coupling_tests", "dflash2_draft", "dspark_draft", "golden", "gqa_blocks", "grouped_experts", "iterwise", "pipeline", "query_shard"];
+const SHARED: [&str; 13] = [
+    "arch_comparison", "coupling_tests", "dflash2_draft", "dspark_draft", "expert_exchange", "glm53_flash_config", "golden", "gqa_blocks", "grouped_experts", "iterwise", "llama3_config",
+    "pipeline", "query_shard",
+];
 
 /// Two deployments of the same model: (user, owner), one direction only.
 const SAME_MODEL: [(&str, &str); 2] = [("glm53_flash_dp_ep", "glm53_flash_tp"), ("llama3_dense", "llama3_dense_tp")];

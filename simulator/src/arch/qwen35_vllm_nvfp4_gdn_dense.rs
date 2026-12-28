@@ -30,16 +30,8 @@
 
 use anyhow::Result;
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::graph_padded_tokens;
-use crate::arch::kv_layout::{
-    hybrid_attention_state_layout, KvCacheLayout, KvElements, KvPrecision,
-};
-use crate::arch::qwen35_model_cfg::{
-    Qwen35LinearPrecision, Qwen35Mixer, Qwen35ModelCfg, Qwen35Precisions,
-};
-use crate::op::Op;
-use crate::timing::bridge::DType;
+use crate::contract::kv_layout::KvCacheLayout;
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, MultiAddRmsNormKernel,
     MultiAddRmsNormKernelConfig, MultiAddRmsNormKernelInput, Nvfp4QuantKernel,
@@ -50,6 +42,14 @@ use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
 };
+use crate::unison::model::glm53_flash_config::graph_padded_tokens;
+use crate::unison::model::qwen35::config::{
+    kv_cache_layout, Qwen35VllmParallel, ACTIVATION_DTYPE, KV_BLOCK_SIZE, KV_DTYPE,
+};
+use crate::unison::model::qwen35::config::{
+    Qwen35LinearPrecision, Qwen35Mixer, Qwen35ModelCfg, Qwen35Precisions,
+};
+use crate::unison::op::compound::Op;
 use crate::worklet::glm53_common::{atomic, elementwise, push_or_zero};
 use crate::worklet::glm53_mlp_local::{NVFP4_GROUP_SIZE, NVFP4_SWIZZLED_SCALE_FORMAT};
 use crate::worklet::{
@@ -62,13 +62,6 @@ use crate::worklet::{
 };
 
 const ARCH_KIND: &str = "qwen35_vllm_nvfp4_gdn_dense";
-const ACTIVATION_DTYPE: DType = DType::Bf16;
-/// vLLM `--kv-cache-dtype fp8` (the capture's). The query runs FP8 with it.
-const KV_DTYPE: DType = DType::Fp8E4m3;
-/// vLLM `--block-size` (the default): the attention kernel block the hybrid
-/// block is a multiple of, and the page the KV append writes.
-const KV_BLOCK_SIZE: u32 = 16;
-
 const NORM_BACKENDS: &[&str] = &["vllm_inductor"];
 /// ModelOpt FP8 per-tensor linears: FlashInfer's FP8 GEMM over the FP8 row
 /// the producer already wrote (norm or static quant), no quant of its own.
@@ -103,15 +96,6 @@ const MODELED_PRECISIONS: Qwen35Precisions = Qwen35Precisions {
     mlp: Qwen35LinearPrecision::Nvfp4,
     lm_head: Qwen35LinearPrecision::Nvfp4,
 };
-
-/// Deployment layout: one GPU.
-#[derive(Clone, Debug)]
-pub struct Qwen35VllmParallel {
-    pub max_model_len: u32,
-    pub gpu_name: String,
-    /// vLLM `--cudagraph-capture-sizes`; empty runs eager (no padding).
-    pub cudagraph_capture_sizes: Vec<u32>,
-}
 
 /// A run of layers with one identical shape, folded by `Scale{n}`. Layer 0
 /// is its own group: its input norm reads the embedding.
@@ -534,39 +518,6 @@ pub fn build(
     Ok(model)
 }
 
-/// One request's cache in vLLM's hybrid allocator: FP8 K and V of every GQA
-/// layer per token, and per GDN layer the FP32 SSM state plus the BF16
-/// `conv_kernel - 1`-tap conv window, padded to the attention page of one
-/// hybrid block. For Qwen3.8-27B: 2,048 B per token per GQA layer and a
-/// 3,207,168 B mamba page give the logged 1568-token block and its 0.13%
-/// padding.
-pub(crate) fn kv_cache_layout(model: &Qwen35ModelCfg) -> KvCacheLayout {
-    let attn_page_per_token = 2
-        * u64::from(model.gqa_kv_heads)
-        * u64::from(model.gqa_head_dim)
-        * u64::from(KV_DTYPE.size_bytes());
-    let ssm_state = u64::from(model.gdn_value_heads)
-        * u64::from(model.gdn_key_head_dim)
-        * u64::from(model.gdn_value_head_dim)
-        * u64::from(model.gdn_state_dtype.size_bytes());
-    let conv_state = u64::from(model.gdn_conv_channels())
-        * u64::from(model.gdn_conv_kernel - 1)
-        * u64::from(ACTIVATION_DTYPE.size_bytes());
-    let count = |mixer| model.mixers.iter().filter(|&&m| m == mixer).count() as u64;
-    hybrid_attention_state_layout(
-        u64::from(KV_BLOCK_SIZE),
-        attn_page_per_token,
-        count(Qwen35Mixer::Gqa),
-        KvPrecision::of(KV_DTYPE),
-        ssm_state + conv_state,
-        count(Qwen35Mixer::Gdn),
-        KvPrecision::mixed(&[
-            ("ssm state", KvElements::of(model.gdn_state_dtype)),
-            ("conv window", KvElements::of(ACTIVATION_DTYPE)),
-        ]),
-    )
-}
-
 impl Qwen35VllmModel {
     pub fn cost_tree(&self) -> CostTree {
         let mut builder = CostTreeBuilder::new();
@@ -787,7 +738,8 @@ fn fit_failed(reason: impl Into<String>) -> BuildError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::contract::ArchGroupInput;
+    use crate::contract::ArchGroupInput;
+    use crate::timing::bridge::DType;
     use std::path::Path;
 
     fn model_cfg() -> Qwen35ModelCfg {

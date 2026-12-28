@@ -2,9 +2,9 @@
 
 use std::ops::Range;
 
-use crate::arch::contract::PrefixRedistribution;
-use crate::arch::kv_layout::KvCachePart;
-use crate::arch::minimax_m4_ep_moe_dspark::{AttentionPlacement, MinimaxM4ModelCfg, MinimaxM4Parallel};
+use crate::contract::PrefixRedistribution;
+use crate::contract::kv_layout::KvCachePart;
+use crate::unison::model::minimax_m4::config::{AttentionPlacement, MinimaxM4ModelCfg, MinimaxM4Parallel};
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;

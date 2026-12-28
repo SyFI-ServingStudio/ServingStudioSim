@@ -41,11 +41,7 @@
 //! `indexed_row_copy` gather / masked_zero / scatter (their int64 index casts
 //! are inside those rows; only the cu_seqlens cast is its own launch).
 
-use crate::op::ssm::{
-    GdnDecodeOp, GdnDecodeOpConfig, GdnDecodeOpInput, GdnPrefillOp, GdnPrefillOpConfig,
-    GdnPrefillOpInput,
-};
-use crate::op::Op;
+use crate::op::ssm::{GdnDecodeOp, GdnDecodeOpConfig, GdnDecodeOpInput};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, GdnCausalConvDecodeKernel,
@@ -58,6 +54,10 @@ use crate::timing::kernels::{
     SingleGemmKernelConfig, SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::gdn_prefill::{
+    GdnPrefillOp, GdnPrefillOpConfig, GdnPrefillOpInput,
+};
+use crate::unison::op::compound::Op;
 
 use super::glm53_common::{atomic, elementwise, push_or_zero, repeated};
 

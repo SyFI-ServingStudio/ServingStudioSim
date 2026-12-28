@@ -10,7 +10,7 @@
 //! found by bisection; shares are floored and the remainder goes to the rank
 //! with the largest share.
 
-use crate::arch::contract::DsaCpSegment;
+use crate::contract::DsaCpSegment;
 
 /// Water-filled shares of `append` tokens (module doc). `slopes` must be
 /// positive.

@@ -3,7 +3,7 @@
 //!
 //! 每个签名各写各的：它们的建模（每行读多少、写多少字节）不同，写在签名里显式可读。
 
-use crate::op::attention::deepseek_v41_indexer::byte_rate_placeholder_shape;
+use crate::unison::op::compound::deepseek_v41_indexer::byte_rate_placeholder_shape;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput};
 use crate::timing::kernels::ElementwiseSpec;

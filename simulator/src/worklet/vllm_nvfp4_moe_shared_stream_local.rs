@@ -26,24 +26,24 @@
 //! The CostTree is `Sum[Parallel{Sum[router, routed], shared}, shared_serial,
 //! add]`. Both shared copies are compiled and exactly one is non-zero per call.
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, SingleGemmKernel,
     SingleGemmKernelConfig, SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 
 use super::bf16_gated_shared_expert_local::{
     Bf16GatedSharedExpertLocalWorklet, Bf16GatedSharedExpertLocalWorkletConfig,
     Bf16GatedSharedExpertLocalWorkletInput, Bf16GatedSharedExpertLocalWorkletResolved,
 };
-use super::deepseek_v41_common::SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD;
 use super::glm53_common::{atomic, elementwise, push_or_zero};
 use super::nvfp4_moe_local::{
     Nvfp4MoeLocalWorklet, Nvfp4MoeLocalWorkletConfig, Nvfp4MoeLocalWorkletInput,
     Nvfp4MoeLocalWorkletResolved,
 };
+use crate::unison::model::deepseek_v41::config::SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD;
 
 /// Whether the shared expert runs on the aux stream beside the routed branch
 /// for a block call over `num_tokens` rows (padded under a CUDA graph).

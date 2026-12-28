@@ -22,13 +22,13 @@
 //! see `spec_sample_local` for why a tiny output is not used). The lm_head GEMM
 //! is measured. TP1: no collective.
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, SingleGemmKernel,
     SingleGemmKernelConfig, SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 use crate::worklet::glm53_common::{atomic, elementwise, push_or_zero};
 
 const INDEX_BYTES: u32 = 8;

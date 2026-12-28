@@ -12,13 +12,15 @@
 //!
 //! 规则本身直接用原 arch 的归一化函数，这里只把它的结果写成批次。
 
-use crate::arch::contract::{SpeculativeArchInput, UnifiedArchInput};
-use crate::arch::deepseek_v41_vllm::{group_back_pairs, normalize_step, BoundedReplay, DeepseekV41CudaGraphs, DeepseekV41Step, LayerInput, NormalizedInput};
-use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe::{normalize_ranks, DpStep};
-use crate::arch::deepseek_v41_dspark_plumbing::PlumbingShape;
-use crate::arch::deepseek_v41_vllm::{DeepseekV41KvGroups, KV_BLOCK_SIZE, MAX_NUM_SEQS, SWA_BLOCK_SIZE};
-use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe_dspark::normalize_dp_dspark_input;
-use crate::arch::deepseek_v41_vllm_dspark::normalize_dspark_input;
+use crate::contract::{SpeculativeArchInput, UnifiedArchInput};
+use crate::unison::model::deepseek_v41::config::{
+    BoundedReplay, DeepseekV41CudaGraphs, DeepseekV41Step, LayerInput, NormalizedInput, group_back_pairs, normalize_step,
+};
+use crate::unison::model::deepseek_v41::data_parallel::{DpStep, normalize_ranks};
+use crate::unison::model::deepseek_v41::plumbing::PlumbingShape;
+use crate::unison::model::deepseek_v41::config::{DeepseekV41KvGroups, KV_BLOCK_SIZE, MAX_NUM_SEQS, SWA_BLOCK_SIZE};
+use crate::unison::model::deepseek_v41::deepinfer_dflash::normalize_dp_dspark_input;
+use crate::unison::model::deepseek_v41::dspark::normalize_dspark_input;
 use crate::unison::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 
 /// cut 层及以后的层跑的行。

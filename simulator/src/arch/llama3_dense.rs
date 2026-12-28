@@ -15,13 +15,11 @@
 
 use std::sync::Arc;
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::kv_layout::{
+use crate::contract::kv_layout::{
     gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart, KvPrecision,
 };
-use crate::arch::model_cfg::ModelCfg;
-use crate::arch::weight_layout::WeightLayout;
-use crate::op::Op;
+use crate::contract::weight_layout::WeightLayout;
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, RmsNormKernel,
     RmsNormKernelConfig, RmsNormKernelInput, SingleGemmKernel, SingleGemmKernelConfig,
@@ -31,6 +29,9 @@ use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Dim, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
 };
+use crate::unison::model::llama3_config::DenseParallel;
+use crate::unison::model::llama3_config::ModelCfg;
+use crate::unison::op::compound::Op;
 use crate::worklet::{
     AttnLocalWorklet, AttnLocalWorkletConfig, AttnLocalWorkletInput, AttnLocalWorkletResolved,
     PostAttnLocalWorklet, PostAttnLocalWorkletConfig, PostAttnLocalWorkletInput,
@@ -88,15 +89,6 @@ pub struct Llama3DenseModel {
     /// aggregates — no per-tick recompile/`String` minting.
     cost_flat: Vec<FlatCostNode>,
     n_slots: usize,
-}
-
-/// This arch's numeric parallel input: dense local has no sharding, so the only
-/// dim it forwards is the `gpu_name` every kernel lookup keys on (L4 §3.8). Each
-/// arch owns the numeric parallel struct it needs,
-/// replacing the retired shared `ParallelCfg` union.
-#[derive(Clone, Debug)]
-pub struct DenseParallel {
-    pub gpu_name: String,
 }
 
 pub fn build_configs(model: &ModelCfg, parallel: &DenseParallel) -> Llama3DenseConfigs {

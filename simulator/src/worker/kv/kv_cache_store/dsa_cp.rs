@@ -1,7 +1,7 @@
 //! The store side of DSA context-parallel prefill: a chunk that runs
 //! context-parallel over every attention DP rank leaves a copy of the
 //! request's DSA KV (MLA latent, indexer, kpool tail: the model's
-//! [`DsaCpFacts::copy_layout`](crate::arch::contract::DsaCpFacts)) on every
+//! [`DsaCpFacts::copy_layout`](crate::contract::DsaCpFacts)) on every
 //! rank but the owner. The copy counts in every rank's `fits` and pushes that
 //! rank's prefix cache out like any other hard charge, and it goes when
 //! admission clears it or the request is released.
@@ -16,8 +16,8 @@
 //! the full capacity. Without it a full store (projected decode horizons at
 //! capacity) refuses every copy and the chunk stays on its owner.
 
-use crate::arch::kv_layout::KvCacheLayout;
 use crate::common::{RequestId, Time};
+use crate::contract::kv_layout::KvCacheLayout;
 use crate::worker::kv::shared::kv_accounting::KvAccounting;
 use crate::worker::shared::advance_scope::PartitionId;
 
@@ -138,7 +138,7 @@ impl KvCacheStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::kv_layout::{KvCachePart, KvPrecision};
+    use crate::contract::kv_layout::{KvCachePart, KvPrecision};
     use crate::worker::kv::ChunkedPrefillKv;
 
     fn kv_part(name: &'static str, bytes: u64) -> KvCachePart {

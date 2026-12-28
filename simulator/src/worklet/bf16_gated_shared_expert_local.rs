@@ -15,7 +15,6 @@
 //! Every dimension comes from the config; routing, routed experts, the
 //! shared + routed add and stream placement belong to the consumer.
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, SiluAndMulKernel,
@@ -23,6 +22,7 @@ use crate::timing::kernels::{
     SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 
 use super::glm53_common::{atomic, elementwise, push_or_zero};
 

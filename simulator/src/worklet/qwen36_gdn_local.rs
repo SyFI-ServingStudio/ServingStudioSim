@@ -11,11 +11,7 @@ use std::sync::Arc;
 use crate::op::gemm::{
     SingleFp8GemmWithQuantConfig, SingleFp8GemmWithQuantInput, SingleFp8GemmWithQuantOp,
 };
-use crate::op::ssm::{
-    GdnDecodeOp, GdnDecodeOpConfig, GdnDecodeOpInput, GdnPrefillOp, GdnPrefillOpConfig,
-    GdnPrefillOpInput,
-};
-use crate::op::Op;
+use crate::op::ssm::{GdnDecodeOp, GdnDecodeOpConfig, GdnDecodeOpInput};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
@@ -29,6 +25,10 @@ use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe,
     SlotInput,
 };
+use crate::unison::op::compound::gdn_prefill::{
+    GdnPrefillOp, GdnPrefillOpConfig, GdnPrefillOpInput,
+};
+use crate::unison::op::compound::Op;
 
 const HIDDEN: u32 = 2048;
 const NUM_KEY_HEADS: u32 = 16;

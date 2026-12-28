@@ -9,8 +9,8 @@
 //! └─ REDISTRIBUTED_PREFIXES  prefixes copied to every rank: broadcast (context-parallel prefill) or read from the host tiers (TP prefill)
 //! ```
 
-use crate::arch::contract::{split_short_appends, PrefixRedistribution, SpeculativeArchInput, UnifiedArchInput};
-use crate::arch::minimax_m4_ep_moe_dspark::{AttentionPlacement, MinimaxM4Parallel};
+use crate::contract::{PrefixRedistribution, SpeculativeArchInput, UnifiedArchInput, split_short_appends};
+use crate::unison::model::minimax_m4::config::{AttentionPlacement, MinimaxM4Parallel};
 use crate::unison::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use crate::unison::model::dspark_draft::with_draft_rows;
 

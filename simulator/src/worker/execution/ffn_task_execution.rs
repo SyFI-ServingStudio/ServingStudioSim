@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use crate::arch::contract::{FfnArchInput, FfnLayerwiseModel};
 use crate::common::Time;
+use crate::contract::{FfnArchInput, FfnLayerwiseModel};
 use crate::worker::cost_buffers::CostBuffers;
 use crate::worker::execution::FfnTaskExecution;
 use crate::worker::types::FfnTaskKind;

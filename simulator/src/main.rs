@@ -396,9 +396,9 @@ fn dispatch(cmd: Cmd) -> Result<()> {
                 std::fs::read_to_string(path)
                     .with_context(|| format!("reading {}", path.display()))?
             };
-            let blocks: Vec<simulator::arch::build::ArchBlock> =
+            let blocks: Vec<simulator::arch_selector::build::ArchBlock> =
                 serde_json::from_str(&text).context("parsing the arch blocks")?;
-            let builds = simulator::arch::build::build_arch_blocks(&blocks, args.kernel_configs);
+            let builds = simulator::arch_selector::build::build_arch_blocks(&blocks, args.kernel_configs);
             println!("{}", serde_json::to_string(&builds)?);
             Ok(())
         }

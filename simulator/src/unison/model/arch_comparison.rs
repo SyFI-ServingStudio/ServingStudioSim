@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, SpeculativeUnifiedModel, UnifiedArchInput};
+use crate::contract::{ArchGroupInput, IterwiseUnifiedModel, SpeculativeUnifiedModel, UnifiedArchInput};
 use crate::unison::model::golden::Golden;
 use crate::unison::model::iterwise::UnisonIterwiseModel;
 use crate::timing::{CostManifest, CostNode, CostTree, FlatCostNode, LeafMetrics, PerfApiBridge, SlotInput};

@@ -3,7 +3,7 @@
 //! 在 `dsl::when` 里且谓词不成立时不调用 `FlashInferAttentionOp::eval`：按它铸 slot 的顺序写三个零指标，
 //! 每个 slot 的 Input 照它的规则构造（只在记录 Input 时构造），不对任何 kernel 求时。
 
-use crate::op::attention::{FlashInferAttentionConfig, FlashInferAttentionInput, FlashInferAttentionOp};
+use crate::unison::op::compound::flashinfer_attention::{FlashInferAttentionConfig, FlashInferAttentionInput, FlashInferAttentionOp};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{FlashinferAttnDecodeKernelInput, FlashinferAttnDecodeSpec, FlashinferAttnPrefillSpec, KvCacheAppendKernelInput, KvCacheAppendSpec};
 use crate::timing::{AttnPrefillLog, BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge};

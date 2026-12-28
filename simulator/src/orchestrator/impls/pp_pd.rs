@@ -284,10 +284,10 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, PipelineKvShares};
     use crate::common::{
         AcceptanceProfile, DecodingStrategy, PdStage, PoolId, RequestStore, SessionInput,
     };
+    use crate::contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, PipelineKvShares};
     use crate::orchestrator::{DpPlacementPolicy, UnifiedWorkerFactory};
     use crate::test_helpers::{text_request, FakeModel, FakeSpeculativeModel};
     use crate::worker::config::{PdDecodeSelect, PdEarlyHandoff, PdRelease};

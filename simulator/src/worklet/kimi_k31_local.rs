@@ -27,7 +27,7 @@
 //! geometry; the packed causal-conv prefill uses `causal_conv1d_fn`; SiTU-and-
 //! mul uses `silu_and_mul`. Glue copies are byte-sized elementwise placeholders.
 
-use crate::op::Op;
+use crate::unison::op::compound::Op;
 use crate::timing::bridge::DType;
 use crate::unison::model::query_shard::QueryShardRule;
 use crate::timing::kernels::{
@@ -59,6 +59,7 @@ use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetric
 use crate::timing::PerfApiBridge;
 
 use super::glm53_common::{atomic, push_or_zero};
+use crate::unison::model::kimi_k31::config::KimiK31Backends;
 
 /// `weight_dtype` of the short convolution's profile rows. `None` reads the
 /// rows measured with a BF16 weight, which is known to be LOW:
@@ -104,72 +105,6 @@ fn gemm(backends: &[&'static str], gpu: &str, n: u32, k: u32, dtype: DType) -> S
 
 fn rows(m: u32) -> SingleGemmKernelInput {
     SingleGemmKernelInput { m }
-}
-
-/// The backends every Kimi-K3.1 sublayer takes. A run config's `backends`
-/// map may override any role.
-#[derive(Clone, Debug)]
-pub struct KimiK31Backends {
-    pub bf16_gemm: Vec<&'static str>,
-    pub mxfp8_gemm: Vec<&'static str>,
-    pub elementwise: Vec<&'static str>,
-    pub rms_norm: Vec<&'static str>,
-    pub act: Vec<&'static str>,
-    pub conv_decode: Vec<&'static str>,
-    pub conv_prefill: Vec<&'static str>,
-    pub kda_verify: Vec<&'static str>,
-    pub kda_prefill: Vec<&'static str>,
-    pub gated_norm: Vec<&'static str>,
-    pub q_absorb: Vec<&'static str>,
-    pub v_up: Vec<&'static str>,
-    pub index_cache_append: Vec<&'static str>,
-    pub index_decode_logits: Vec<&'static str>,
-    pub index_decode_topk: Vec<&'static str>,
-    /// Decode top-k above the cooperative kernel's row ceiling, run eagerly.
-    pub index_decode_topk_persistent: Vec<&'static str>,
-    /// Decode top-k above the cooperative ceiling, replayed from a full graph.
-    pub index_decode_topk_graph: Vec<&'static str>,
-    pub index_prefill_logits: Vec<&'static str>,
-    pub index_prefill_topk: Vec<&'static str>,
-    pub mla_cache_append: Vec<&'static str>,
-    pub static_quant: Vec<&'static str>,
-    pub sparse_attention: Vec<&'static str>,
-    pub sparse_prefill: Vec<&'static str>,
-    pub shard_q: Vec<&'static str>,
-}
-
-impl Default for KimiK31Backends {
-    fn default() -> Self {
-        Self {
-            bf16_gemm: vec!["torch_linear_vllm"],
-            mxfp8_gemm: vec!["flashinfer_mxfp8"],
-            // Glue between compiled ops runs as Inductor-fused Triton kernels.
-            elementwise: vec!["triton_vllm"],
-            rms_norm: vec!["vllm_cuda"],
-            act: vec!["vllm_cuda"],
-            conv_decode: vec!["vllm_triton"],
-            conv_prefill: vec!["vllm_triton"],
-            kda_verify: vec!["vllm_triton"],
-            kda_prefill: vec!["flashkda"],
-            gated_norm: vec!["vllm_fla_triton"],
-            q_absorb: vec!["torch_mla_q_absorb_nope128_rope64"],
-            v_up: vec!["torch_mla_v_up_v128_unpadded"],
-            index_cache_append: vec!["vllm_cuda"],
-            index_decode_logits: vec!["deepgemm_fp8"],
-            // vLLM `indexer_topk.py` picks the decode top-k by row count:
-            // cooperative_topk up to 64 rows, persistent_topk above.
-            index_decode_topk: vec!["vllm_cuda_cooperative"],
-            index_decode_topk_persistent: vec!["vllm_cuda"],
-            index_decode_topk_graph: vec!["vllm_cuda_graph"],
-            index_prefill_logits: vec!["deepgemm_fp8"],
-            index_prefill_topk: vec!["vllm_cuda"],
-            mla_cache_append: vec!["vllm_cuda"],
-            static_quant: vec!["vllm_cuda"],
-            sparse_attention: vec!["flashinfer_trtllm_fp8"],
-            sparse_prefill: vec!["flashinfer_trtllm_fp8"],
-            shard_q: vec!["vllm_symm_mem"],
-        }
-    }
 }
 
 /// One attention sublayer's requests on this rank: every prefill chunk as

@@ -42,16 +42,10 @@
 
 use anyhow::Result;
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{
-    graph_padded_tokens, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD,
-};
-use crate::arch::inkling_model_cfg::{InklingExpertPrecision, InklingModelCfg};
-use crate::arch::kv_layout::{
-    gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart, KvPrecision,
-};
+use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD;
 use crate::common::Fabric;
-use crate::op::Op;
+use crate::contract::kv_layout::KvCacheLayout;
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::{
@@ -64,6 +58,12 @@ use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Dim, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
 };
+use crate::unison::model::glm53_flash_config::graph_padded_tokens;
+use crate::unison::model::inkling::config::{
+    kv_cache_layout, InklingExpertDemand, InklingVllmParallel, ACTIVATION_DTYPE,
+};
+use crate::unison::model::inkling::config::{InklingExpertPrecision, InklingModelCfg};
+use crate::unison::op::compound::Op;
 use crate::worklet::deepseek_v41_common::all_gather_as_all_reduce_bytes;
 use crate::worklet::glm53_common::{atomic, push_or_zero};
 use crate::worklet::{
@@ -77,7 +77,6 @@ use crate::worklet::{
 };
 
 const ARCH_KIND: &str = "inkling_vllm_nvfp4_rel_attn_moe";
-const ACTIVATION_DTYPE: DType = DType::Bf16;
 /// Attention KV page: vLLM's `unify_kv_cache_spec_page_size` doubles the
 /// 16-token default so a page matches the 32 KiB conv-state page. The TP8
 /// Inkling-NVFP4 server also logged `kv lcm block sizes 32`.
@@ -120,26 +119,6 @@ const BF16_ROUTED_MOE_BACKENDS: &[&str] = &["flashinfer_trtllm_sm100"];
 const ROUTING_METHOD: &str = "minimax2";
 const NVFP4_GROUP_SIZE: u32 = 16;
 const LOGITS_ALL_GATHER_BACKENDS: &[&str] = &["nccl"];
-
-/// Deployment layout: one tensor-parallel rank group.
-#[derive(Clone, Debug)]
-pub struct InklingVllmParallel {
-    pub tp_size: u16,
-    /// vLLM `--enable-expert-parallel`.
-    pub enable_expert_parallel: bool,
-    pub max_model_len: u32,
-    pub gpu_name: String,
-    /// vLLM `--cudagraph-capture-sizes`; empty runs eager (no padding).
-    pub cudagraph_capture_sizes: Vec<u32>,
-}
-
-/// The routed demand for each expert precision's layers, each folded over
-/// exactly those layers.
-#[derive(Clone, Debug, Default)]
-pub struct InklingExpertDemand {
-    pub nvfp4: Option<ExpertDemand>,
-    pub bf16: Option<ExpertDemand>,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AttnKind {
@@ -867,78 +846,6 @@ pub fn build(
     Ok(model)
 }
 
-/// One request's cache over the TP group: K and V of the global layers for
-/// every token; K and V of the sliding-window layers for the last
-/// `sliding_window_size` tokens; and every layer's short-conv state for the
-/// last `sconv_kernel_size` tokens.
-///
-/// vLLM keeps the conv state as one sliding-window cache per layer whose
-/// per-KV-head row packs K, V and the attention- and MLP-output chunks
-/// (`2 * head_dim + 2 * hidden / kv_heads`), padded to a power of two so every
-/// conv page is the same size (fork `sconv_swa_attn.py`).
-pub(crate) fn kv_cache_layout(model: &InklingModelCfg, tp_size: u16) -> KvCacheLayout {
-    let bf16 = u64::from(ACTIVATION_DTYPE.size_bytes());
-    let tp = u64::from(tp_size);
-    let (mut global, mut swa, mut conv, mut conv_padded) = (0, 0, 0, 0);
-    for layer in 0..model.num_layers {
-        let local = model.is_local(layer);
-        let (kv_heads, head_dim) = if local {
-            (model.swa_num_key_value_heads, model.swa_head_dim)
-        } else {
-            (model.num_key_value_heads, model.head_dim)
-        };
-        let (kv_heads, head_dim) = (u64::from(kv_heads), u64::from(head_dim));
-        let attn = gqa_kv_bytes_per_token(1, kv_heads, head_dim, head_dim, bf16);
-        if local {
-            swa += attn;
-        } else {
-            global += attn;
-        }
-        let conv_row = 2 * head_dim + 2 * u64::from(model.hidden) / kv_heads;
-        conv += kv_heads * conv_row * bf16;
-        conv_padded += kv_heads * conv_row.next_power_of_two() * bf16;
-    }
-    let global_placement = gqa_placement(u64::from(model.num_key_value_heads), tp);
-    let swa_placement = gqa_placement(u64::from(model.swa_num_key_value_heads), tp);
-    let mut layout = KvCacheLayout::new();
-    if global > 0 {
-        layout = layout.with_part(
-            KvCachePart::per_token("global_attn", global, KvPrecision::of(ACTIVATION_DTYPE))
-                .placed(global_placement),
-        );
-    }
-    if swa > 0 {
-        layout = layout.with_part(
-            KvCachePart::sliding_window(
-                "swa_attn",
-                model.sliding_window_size,
-                swa,
-                KvPrecision::of(ACTIVATION_DTYPE),
-            )
-            .placed(swa_placement),
-        );
-    }
-    // The conv rows of both layer types share one part, so it takes the
-    // placement of the type with fewer KV heads. That is exact whenever TP does
-    // not exceed either head count (every shipped preset: 8/16 and 8/8 heads at
-    // TP <= 8); beyond it the global layers' conv repeat count is overstated.
-    let conv_placement = if global_placement.replicas >= swa_placement.replicas {
-        global_placement
-    } else {
-        swa_placement
-    };
-    layout.with_part(
-        KvCachePart::sliding_window(
-            "sconv",
-            model.sconv_kernel_size,
-            conv,
-            KvPrecision::of(ACTIVATION_DTYPE),
-        )
-        .padded_to(conv_padded)
-        .placed(conv_placement),
-    )
-}
-
 impl InklingVllmModel {
     pub fn cost_tree(&self) -> CostTree {
         let mut builder = CostTreeBuilder::new();
@@ -1207,7 +1114,7 @@ fn fit_failed(reason: impl Into<String>) -> BuildError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::contract::ArchGroupInput;
+    use crate::contract::ArchGroupInput;
     use crate::timing::routing::RoutingDistribution;
     use std::path::Path;
 

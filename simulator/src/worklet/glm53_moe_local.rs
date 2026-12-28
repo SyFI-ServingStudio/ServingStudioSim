@@ -19,7 +19,6 @@
 //! comes from [`Glm53RoutedMoeLocalWorkletConfig::split_for_ep`], which ranks
 //! the ranks' routed workloads from one global demand source.
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::{
@@ -28,6 +27,7 @@ use crate::timing::kernels::{
     Nvfp4FusedMoeKernelInput, Nvfp4QuantKernelConfig,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 
 use super::glm53_common::{
     atomic, push_or_zero, Glm53ActivationQuant, Glm53ActivationQuantConfig, Glm53WeightPrecision,

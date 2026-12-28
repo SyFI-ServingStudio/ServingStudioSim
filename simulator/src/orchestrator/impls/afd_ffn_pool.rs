@@ -17,8 +17,8 @@
 //! task; here the unit of work is a `FfnTask` the attn controller built, so the
 //! pool's surface is `submit(task)` + `tick_collect`, not `admit(rid)`.
 
-use crate::arch::contract::FfnLayerwiseModel;
 use crate::common::{PoolId, SharedRequests, Time};
+use crate::contract::FfnLayerwiseModel;
 use crate::worker::{
     build_afd_ffn_worker, AfdFfnWorker, DisaggFfnWorker, FfnTask, FfnWorkerEvent, FfnWorkerMsg,
     SharedGpuCluster, WorkerConfig,

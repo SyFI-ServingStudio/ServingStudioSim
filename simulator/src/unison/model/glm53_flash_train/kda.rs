@@ -10,7 +10,7 @@
 //! - 段首的短卷积要邻居 rank 的最后 3 个 token，这次点对点交换没有建模；
 //! - beta 的 sigmoid、gated norm、短卷积 backward、梯度拼接按 elementwise 字节占位，每处注释读写。
 
-use crate::arch::Glm53FlashModelCfg;
+use crate::unison::model::glm53_flash_config::Glm53FlashModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::dsl::{self, Extent, Tensor};

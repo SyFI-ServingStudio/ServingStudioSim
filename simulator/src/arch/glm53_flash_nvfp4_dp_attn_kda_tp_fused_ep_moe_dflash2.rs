@@ -88,162 +88,18 @@
 //! | DFlash2 draft (TP1 per rank) | measured |
 //! | mHC boundaries | measured, fastest of `vllm_tilelang`, `cuda_one_launch` and `deepgemm_mega_nonshifted` (post + pre), of `vllm_tilelang_post_addend` and `cuda_one_launch` (after-MoE sum) per row count |
 
-use anyhow::{bail, ensure, Result};
-
-use crate::arch::config::{
-    DsaGluePricing, DsaHiddenGemmMode, DsaQLoraGemmMode, IterArchSel, KdaStateDtype,
-};
-use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange;
-use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::SSENGINE_PREFILL_KERNELS;
-use crate::arch::glm53_flash_vllm_nvfp4_dflash2::Glm53FlashDflash2Kernels;
-use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{DraftAttention, DraftTopk};
-use crate::worklet::KdaSpecVerify;
-
-/// The selector tag.
-pub const ARCH_TAG: &str = "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2";
-
-/// The design's kernels where the worklets take a choice (module doc).
-pub const DESIGN_KERNELS: Glm53FlashDflash2Kernels = Glm53FlashDflash2Kernels {
-    router_gate: &["vllm_gate_linear"],
-    // Prefill-only roles run the PD prefill head's kernels (SSEngine's).
-    kda_chunk_prefill: SSENGINE_PREFILL_KERNELS.kda_chunk_prefill,
-    kda_conv_prefill: SSENGINE_PREFILL_KERNELS.kda_conv_prefill,
-    kda_in_out_proj: &["flashinfer_cutedsl_bf16", "torch_linear_vllm"],
-    kda_conv_verify: &["cuda_persistent_wy_mma"],
-    // The 3xTF32 tensor-core fold (checked against the fork's commit before
-    // timing) is faster from a mean commit length of about 4.
-    kda_commit: &["cuda_persistent_ws", "cuda_persistent_ws_tf32_mma"],
-    // FlashInfer's TRT-LLM routed kernel is faster at a few dozen tokens and
-    // below (the vLLM fork's choice on this layout).
-    routed_moe: &[
-        "cutedsl_routed_fused_fc1_fc2_sm100",
-        "flashinfer_trtllm_routed_sm100",
-    ],
-    // DeepSelect wins past 32K contexts, vLLM's persistent top-k below.
-    dsa_topk_decode: &["deep_select", "vllm_cuda"],
-    dsa_topk_prefill: SSENGINE_PREFILL_KERNELS.dsa_topk_prefill,
-    // Each boundary prices at the fastest measured row of the TileLang
-    // kernel, the one-launch CUDA kernel and DeepGEMM's mega mHC kernel
-    // (SSEngine's prefill boundary) at its rows per rank.
-    mhc_post_pre: &[
-        "vllm_tilelang",
-        "cuda_one_launch",
-        "deepgemm_mega_nonshifted",
-    ],
-    mhc_sum_post_pre: &["vllm_tilelang_post_addend", "cuda_one_launch"],
-    // The fork's eager torch glue, as the vLLM tag.
-    dsa_fork_glue: &["torch_vllm"],
-    // The fused routed MoE behind the triggered fixed-pattern exchange with a
-    // PDL router, shared-expert GEMMs capped at 64 SMs: capped + triggered
-    // block with the shared expert (Slurm 21728) minus the uncapped,
-    // untriggered block without it (21710), 4.52 / 6.54 / 5.26 / 6.12 us at
-    // 8 / 32 / 128 / 256 rows per rank. Fitted in
-    // `model/fit_glm53_flash_moe_shared_overlap.py` to the leaves' routed chain
-    // and (uncapped) shared expert; residual -0.7 / -1.6 / +0.4 / +1.2 us.
-    moe_shared_overlap: 0.9557,
-};
-
-/// Verify windows (`1 + draft_tokens`) the vendored `cuda_persistent_wy_mma`
-/// conv + verify is compiled for (`-DSQ`, a compile-time parameter).
-pub const WY_MMA_CONV_VERIFY_WINDOWS: [u32; 2] = [4, 8];
-
-/// [`DESIGN_KERNELS`] at draft depth `draft_tokens`: at a verify window the
-/// vendored conv + verify has no build for, the fork's CuTe RecoverSSM verify
-/// (the only other kernel for the default conv pages).
-pub fn design_kernels(draft_tokens: u32) -> Glm53FlashDflash2Kernels {
-    let kda_conv_verify = if WY_MMA_CONV_VERIFY_WINDOWS.contains(&(draft_tokens + 1)) {
-        DESIGN_KERNELS.kda_conv_verify
-    } else {
-        crate::worklet::RECOVERSSM_CUTE_BACKENDS
-    };
-    Glm53FlashDflash2Kernels {
-        kda_conv_verify,
-        ..DESIGN_KERNELS
-    }
-}
-
-/// `sel` (this tag) as the `glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2`
-/// selector it fixes (module doc).
-pub fn target_selector(sel: &IterArchSel) -> Result<IterArchSel> {
-    let IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 {
-        model,
-        ep_size,
-        kda_tp_gpus,
-        rank_token_budget,
-        max_model_len,
-        routing,
-        routing_seed,
-        expert_popularity_file,
-        token_corpus_file,
-        cudagraph_capture_sizes,
-        indexer_max_logits_mb,
-        draft_tokens,
-        expert_exchange,
-        dsa_context_parallel,
-        layer_context_parallel,
-    } = sel
-    else {
-        bail!("{sel:?} is not {ARCH_TAG}");
-    };
-    ensure!(
-        matches!(
-            expert_exchange,
-            ExpertExchange::FixedPattern | ExpertExchange::MegaMoe
-        ),
-        "{ARCH_TAG}: expert_exchange is fixed_pattern or mega_moe, not {expert_exchange:?}"
-    );
-    ensure!(
-        *kda_tp_gpus >= 1 && ep_size % kda_tp_gpus == 0,
-        "{ARCH_TAG}: kda_tp_gpus {kda_tp_gpus} must divide ep_size {ep_size}"
-    );
-    Ok(IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 {
-        model: model.clone(),
-        ep_size: *ep_size,
-        kda_tp_gpus: *kda_tp_gpus,
-        rank_token_budget: *rank_token_budget,
-        kda_gate_b_merged: true,
-        max_model_len: *max_model_len,
-        routing: *routing,
-        routing_seed: *routing_seed,
-        expert_popularity_file: expert_popularity_file.clone(),
-        token_corpus_file: token_corpus_file.clone(),
-        cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
-        mla_layout_copies: false,
-        kda_qkv_copies: false,
-        indexer_max_logits_mb: *indexer_max_logits_mb,
-        draft_tokens: *draft_tokens,
-        kda_state_dtype: KdaStateDtype::Bf16,
-        kda_spec_verify: KdaSpecVerify::Recoverssm,
-        expert_exchange: *expert_exchange,
-        mhc_fused_saving_us: None,
-        dsa_glue: DsaGluePricing::ForkLaunchList,
-        dsa_hidden_gemm: DsaHiddenGemmMode::Fp32SplitStateWriter,
-        dsa_hidden_gemm_backend: Some("triton".into()),
-        dsa_q_lora_gemm: DsaQLoraGemmMode::ConcatHadamardEpilogue,
-        dsa_q_lora_gemm_backend: Some("triton".into()),
-        dsa_q_absorb_fp8_backend: Some("cuda_tcgen05".into()),
-        dsa_topk_page_table_backend: Some("cuda_row_scan_compact".into()),
-        router_gate_once: true,
-        moe_input_copy: false,
-        moe_combine_add_in_mhc_post: true,
-        draft_attention: DraftAttention::Fa4Fp8NosplitFrom16,
-        draft_topk: DraftTopk::ThresholdSmallRows,
-        draft_context_kv_store: true,
-        draft_qk_norm_rope_kv_write: true,
-        draft_conv_residual_norm: true,
-        dsa_context_parallel: *dsa_context_parallel,
-        layer_context_parallel: *layer_context_parallel,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use super::*;
     use crate::arch::build::glm53_flash_nvfp4_dflash2_on;
-    use crate::arch::contract::SpeculativeUnifiedModel;
+    use crate::arch_selector::config::IterArchSel;
+    use crate::arch_selector::inputs::{target_selector, ARCH_TAG};
+    use crate::contract::SpeculativeUnifiedModel;
     use crate::timing::PerfApiBridge;
+    use crate::unison::model::glm53_flash_dp_ep::config::{
+        design_kernels, Glm53FlashDflash2Kernels, DESIGN_KERNELS,
+    };
 
     fn tag(kda_tp_gpus: u16) -> serde_json::Value {
         serde_json::json!({
@@ -321,7 +177,7 @@ mod tests {
             let expected = if k == 3 || k == 7 {
                 DESIGN_KERNELS.kda_conv_verify
             } else {
-                crate::worklet::RECOVERSSM_CUTE_BACKENDS
+                crate::unison::model::glm53_flash_config::RECOVERSSM_CUTE_BACKENDS
             };
             assert_eq!(kernels.kda_conv_verify, expected, "k {k}");
             assert_eq!(

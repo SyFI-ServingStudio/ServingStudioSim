@@ -19,7 +19,6 @@
 
 use std::sync::Arc;
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     QkNormRopeFp8KvWriteKernel, QkNormRopeFp8KvWriteKernelConfig, QkNormRopeFp8KvWriteKernelInput,
@@ -27,6 +26,7 @@ use crate::timing::kernels::{
     QkNormRopeFp8KvWritePooledIndexKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge};
+use crate::unison::op::compound::Op;
 
 /// The shared-K/V q/k glue: per-head RMSNorm of the rank's query heads and
 /// the shared KV vector, RoPE on the leading `rope_dim` elements, FP8 query,

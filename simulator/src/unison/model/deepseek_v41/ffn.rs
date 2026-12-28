@@ -11,7 +11,7 @@ use crate::timing::Dim;
 use crate::unison::batch::{BatchPredicate, RowCountSource};
 use crate::unison::dsl::{self, AsyncStream, Tensor};
 use crate::unison::op::{self, ExpertGroup, ExpertParallelGroup, ExpertRouting, ExpertWeights, FusedSharedExperts, GemmOutput, MegaMoeRankInputs, MhcBoundary};
-use crate::worklet::deepseek_v41_common::SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD;
+use crate::unison::model::deepseek_v41::config::SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD;
 
 use super::attention::{beside, Geometry, ResidualStream, SublayerInput, MHC_STREAM, ROWS, SERIAL};
 use super::batch::{has_rows, RUNS};

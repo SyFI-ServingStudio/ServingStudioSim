@@ -16,12 +16,12 @@
 //! - 原 arch 的 Max/Parallel 只有一个孩子时直接放 leaf，DSL 多一层 Sum（求值相同）；
 //! - lm_head 在“这个 rank 有请求”的 `dsl::when` 里：dummy rank 写零指标，Input 记 m=0，同原 arch。
 
-use crate::arch::contract::{split_short_appends, DsaCpScope, IterwiseUnifiedModel, SpeculativeArchInput, UnifiedArchInput};
-use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::{Glm53FlashDpAttnEpParallel, DSA_COPY_PARTS};
-use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{graph_padded_tokens, EAGER_TORCH_BACKENDS, hybrid_block_tokens, hybrid_kv_cache_layout};
-use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision};
-use crate::arch::weight_layout::WeightLayout;
-use crate::arch::{Glm53FlashModelCfg, Glm53FlashQuant, Glm53FlashVllmParallel};
+use crate::contract::{DsaCpScope, IterwiseUnifiedModel, SpeculativeArchInput, UnifiedArchInput, split_short_appends};
+use crate::unison::model::glm53_flash_dp_ep::config::{DSA_COPY_PARTS, Glm53FlashDpAttnEpParallel};
+use crate::unison::model::glm53_flash_config::{EAGER_TORCH_BACKENDS, graph_padded_tokens, hybrid_block_tokens, hybrid_kv_cache_layout};
+use crate::contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision};
+use crate::contract::weight_layout::WeightLayout;
+use crate::unison::model::glm53_flash_config::{Glm53FlashModelCfg, Glm53FlashQuant, Glm53FlashVllmParallel};
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::{
@@ -763,7 +763,7 @@ pub(super) mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::arch::contract::ArchGroupInput;
+    use crate::contract::ArchGroupInput;
     use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe as original;
     use crate::timing::routing::RoutingDistribution;
     use crate::timing::{CostNode, CostTree};

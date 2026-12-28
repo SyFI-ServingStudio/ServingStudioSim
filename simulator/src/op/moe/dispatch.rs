@@ -2,7 +2,7 @@
 //! dispatch call prices the two dispatch network stages (`dispatch_inter`,
 //! `dispatch_intra`) against the `p2p_inter` / `p2p_intra` L1 kernels.
 //!
-//! Both stages are read off the unified [`super::sim::simulate_moe_comm`] curves
+//! Both stages are read off the unified [`crate::unison::op::compound::moe_p2p_sim::simulate_moe_comm`] curves
 //! built once at op init from the config's routing distribution + placement (the
 //! op identity, the L2 analogue of an L1 kernel's static dims). The runtime input
 //! is just the token count `T`: each stage's prebuilt `E[max]` bottleneck curve is
@@ -11,10 +11,10 @@
 
 use std::sync::Arc;
 
-use super::sim::simulate_moe_comm;
-use super::{BottleneckCurve, MoeNetConfig, MoeNetInput};
 use crate::timing::kernels::{P2pInterKernel, P2pIntraKernel};
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge, Probe};
+use crate::unison::op::compound::moe_p2p::{BottleneckCurve, MoeNetConfig, MoeNetInput};
+use crate::unison::op::compound::moe_p2p_sim::simulate_moe_comm;
 
 pub struct MoeDispatchOp {
     pub name: String,
@@ -45,9 +45,9 @@ impl MoeDispatchOp {
             cfg.top_k,
             &cfg.net_params(),
             cfg.placement,
-            &super::SIM_T_GRID,
-            super::SIM_TRIALS,
-            super::SIM_SEED,
+            &crate::unison::op::compound::moe_p2p::SIM_T_GRID,
+            crate::unison::op::compound::moe_p2p::SIM_TRIALS,
+            crate::unison::op::compound::moe_p2p::SIM_SEED,
         );
         Ok(Self {
             name,

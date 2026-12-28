@@ -7,7 +7,7 @@
 //!   `glm5next/nvidia/sparse_indexer.py`，也按 elementwise 计价；
 //! - attention 内部全用真实行（不补 CUDA graph 的行）。
 
-use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{Glm53FlashModelCfg, Glm53FlashVllmParallel, CACHE_BLOCK_SIZE, SELECTED_K};
+use crate::unison::model::glm53_flash_config::{CACHE_BLOCK_SIZE, Glm53FlashModelCfg, Glm53FlashVllmParallel, SELECTED_K};
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::{BatchPredicate, RowCountSource};
@@ -669,8 +669,9 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::arch::contract::ArchGroupInput;
-    use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{attention_inputs, build_configs, resolve_configs};
+    use crate::contract::ArchGroupInput;
+    use crate::unison::model::glm53_flash_config::attention_inputs;
+    use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{build_configs, resolve_configs};
     use crate::timing::expert_demand::ExpertDemand;
     use crate::timing::routing::RoutingDistribution;
     use crate::timing::{CostTree, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge};

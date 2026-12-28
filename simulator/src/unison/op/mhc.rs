@@ -5,8 +5,8 @@
 //! 再为下一个子层混出输入（pre）。
 
 use crate::common::gpu::sm_count;
-use crate::op::mhc::terminal_post::SPLIT_POST_MIN_TOKENS;
-use crate::op::mhc::{MhcTerminalPostConfig, MhcTerminalPostInput, MhcTerminalPostOp};
+use crate::unison::op::compound::mhc_terminal_post::SPLIT_POST_MIN_TOKENS;
+use crate::unison::op::compound::mhc_terminal_post::{MhcTerminalPostConfig, MhcTerminalPostInput, MhcTerminalPostOp};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{MhcFusedPostPreRmsNormKernel, MhcFusedSumKernelConfig, MhcFusedSumPostPreRmsNormKernel, MhcFusedSumPostPreRmsNormSpec, MhcPreRmsNormKernel, MhcRmsNormKernelConfig, MhcRmsNormKernelInput};
 use crate::timing::kernels::{MegaMhcKernel, MegaMhcKernelConfig, MegaMhcKernelInput, MegaMhcSpec, MhcFusedPostPreRmsNormSpec, MhcPostKernel, MhcPostSpec, MhcPreRmsNormSpec, MhcShiftedPreKernel, MhcShiftedPreSpec, MhcTerminalHeadSpec};

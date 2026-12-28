@@ -37,8 +37,6 @@
 
 use std::sync::Arc;
 
-use crate::op::moe::MegaMoeBalancedReference;
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::expert_placement::SlotPlacement;
@@ -53,6 +51,8 @@ use crate::timing::result::Probe;
 use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, CoverageFlags, Evaluator, LeafMetrics, PerfApiBridge,
 };
+use crate::unison::op::compound::mega_moe_balanced::MegaMoeBalancedReference;
+use crate::unison::op::compound::Op;
 
 #[derive(Clone, Debug)]
 pub struct MinimaxM4MegaMoeEpWorkletConfig {

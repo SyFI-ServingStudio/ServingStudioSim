@@ -8,7 +8,7 @@
 
 use serde::Serialize;
 
-use crate::arch::kv_layout::{KvCacheLayout, KvGrowth};
+use crate::contract::kv_layout::{KvCacheLayout, KvGrowth};
 use crate::worker::kv::shared::kv_accounting::{
     charged_bytes_per_entry, state_copies, KvAccounting, KvAccountingOptions, KvOverhead,
     PartPadding, PrefixResumePoints,
@@ -129,7 +129,7 @@ pub struct KvRequestPartReport {
     /// One GPU's share of `bytes`.
     pub per_gpu_bytes: f64,
     /// The model's own bytes of this part for the request, stored once
-    /// ([`KvCachePart::one_copy_bytes_at`](crate::arch::kv_layout::KvCachePart::one_copy_bytes_at));
+    /// ([`KvCachePart::one_copy_bytes_at`](crate::contract::kv_layout::KvCachePart::one_copy_bytes_at));
     /// `bytes` over this is the part's
     /// amplification.
     pub one_copy_bytes: u64,
@@ -270,7 +270,7 @@ impl KvAccounting {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::kv_layout::{EngineOverhead, KvCachePart};
+    use crate::contract::kv_layout::{EngineOverhead, KvCachePart};
 
     /// Per-token global attention, a 64-token window and a padded recurrent
     /// state, with a 16-token engine block and a 1000-byte fixed buffer.
@@ -279,19 +279,19 @@ mod tests {
             .with_part(KvCachePart::per_token(
                 "global",
                 100,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
             .with_part(KvCachePart::sliding_window(
                 "swa",
                 64,
                 100,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
             .with_part(
                 KvCachePart::per_request(
                     "state",
                     1_000,
-                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                 )
                 .padded_to(1_200),
             )
@@ -381,13 +381,13 @@ mod tests {
             .with_part(KvCachePart::per_token(
                 "global",
                 100,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
             .with_part(KvCachePart::compressed(
                 "indexer",
                 4,
                 200,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ));
         let accounting =
             KvAccounting::resolve(&layout, KvAccountingOptions::default(), 1_000_000).unwrap();

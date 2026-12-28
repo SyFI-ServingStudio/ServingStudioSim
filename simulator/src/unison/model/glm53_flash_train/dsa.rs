@@ -12,8 +12,8 @@
 //! - q/kv a norm、indexer k norm 的 weight 没有建成参数；q/kv a norm 的 backward 是 elementwise 字节占位；
 //! - 推理 worklet 拟合 capture 的 glue 常数（17 次杂项 kernel 等）没有搬过来：那是推理路径的。
 
-use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::SELECTED_K;
-use crate::arch::Glm53FlashModelCfg;
+use crate::unison::model::glm53_flash_config::SELECTED_K;
+use crate::unison::model::glm53_flash_config::Glm53FlashModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;

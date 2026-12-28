@@ -2,10 +2,12 @@
 
 use serde_json::json;
 
-use crate::arch::contract::ArchGroupInput;
-use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::Glm53FlashKernelPath;
-use crate::arch::glm53_flash_vllm_fp8_pp_kda_dsa_moe::{self as original, Glm53FlashVllmFp8PpModel, Glm53FlashVllmFp8PpParallel};
-use crate::arch::Glm53FlashModelCfg;
+use crate::contract::ArchGroupInput;
+use crate::unison::model::glm53_flash_config::Glm53FlashKernelPath;
+use crate::arch::glm53_flash_vllm_fp8_pp_kda_dsa_moe as original;
+use crate::arch::glm53_flash_vllm_fp8_pp_kda_dsa_moe::Glm53FlashVllmFp8PpModel;
+use crate::unison::model::glm53_flash_tp::pipeline::Glm53FlashVllmFp8PpParallel;
+use crate::unison::model::glm53_flash_config::Glm53FlashModelCfg;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::PerfApiBridge;

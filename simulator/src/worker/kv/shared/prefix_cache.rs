@@ -820,7 +820,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::arch::kv_layout::{KvCacheLayout, KvCachePart};
+    use crate::contract::kv_layout::{KvCacheLayout, KvCachePart};
     use crate::worker::kv::shared::kv_accounting::{KvAccountingOptions, PrefixResumePoints};
 
     /// Plain token accounting: every prefix length is resumable and a retained
@@ -854,12 +854,12 @@ mod tests {
             .with_part(KvCachePart::per_token(
                 "kv",
                 1,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
             .with_part(KvCachePart::per_request(
                 "state",
                 500,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ));
         let accounting = KvAccounting::resolve(
             &layout,
@@ -887,7 +887,7 @@ mod tests {
         let layout = KvCacheLayout::new().with_part(KvCachePart::per_token(
             "kv",
             2_000,
-            crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            crate::contract::kv_layout::KvPrecision::FP8_E4M3,
         ));
         let accounting =
             KvAccounting::resolve(&layout, KvAccountingOptions::default(), 2_000_000).unwrap();

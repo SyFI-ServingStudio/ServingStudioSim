@@ -267,8 +267,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::arch::contract::IterwiseUnifiedModel;
     use crate::common::{PoolId, SessionInput, SharedRequests, UnifiedStage};
+    use crate::contract::IterwiseUnifiedModel;
     use crate::test_helpers::{shared_with, test_cluster, FakeModel};
     use crate::worker::admission::{
         FifoOrder, ForceSchedule, HitsFirst, LoadBudget, MicrobatchBudget, PendingOrderKind,
@@ -707,7 +707,7 @@ mod tests {
         now: Time,
     ) -> Vec<Vec<(u32, u32)>> {
         assert!(worker.form_batch(now, &mut Vec::new()));
-        let mut input: crate::arch::UnifiedArchInput = Default::default();
+        let mut input: crate::contract::UnifiedArchInput = Default::default();
         worker.execution.build_iteration_input(
             &worker.kv_store,
             &worker.context.requests,
@@ -927,18 +927,18 @@ mod tests {
         checkpoint_block: Option<u32>,
         prefill_chunk_alignment: Option<crate::worker::config::PrefillChunkAlignment>,
     ) -> ChunkedPrefillWorker<FakeModel> {
-        use crate::arch::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart};
+        use crate::contract::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart};
         let kv_layout = checkpoint_block.map(|block| {
             KvCacheLayout::new()
                 .with_part(KvCachePart::per_token(
                     "kv",
                     1,
-                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                 ))
                 .with_part(KvCachePart::per_request(
                     "state",
                     1,
-                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                 ))
                 .with_engine(EngineOverhead {
                     block_tokens: Some(block),
@@ -970,7 +970,7 @@ mod tests {
         now: Time,
     ) -> Vec<(u32, u32)> {
         assert!(worker.form_batch(now, &mut Vec::new()));
-        let mut input: crate::arch::UnifiedArchInput = Default::default();
+        let mut input: crate::contract::UnifiedArchInput = Default::default();
         worker.execution.build_iteration_input(
             &worker.kv_store,
             &worker.context.requests,
@@ -1100,7 +1100,7 @@ mod tests {
     fn form_chunked_input(
         worker: &mut ChunkedPrefillWorker<FakeModel>,
         now: Time,
-    ) -> crate::arch::UnifiedArchInput {
+    ) -> crate::contract::UnifiedArchInput {
         assert!(worker.form_batch(now, &mut Vec::new()));
         let mut input = Default::default();
         worker.execution.build_iteration_input(
@@ -1972,16 +1972,16 @@ mod tests {
         let store = shared_with(&[(0, 50, 1), (1, 100, 1), (2, 4, 1)]);
         as_session(&store, 0, 7, 0, 0.0);
         as_session(&store, 2, 7, 51, 10.0);
-        let layout = crate::arch::kv_layout::KvCacheLayout::new()
-            .with_part(crate::arch::kv_layout::KvCachePart::per_token(
+        let layout = crate::contract::kv_layout::KvCacheLayout::new()
+            .with_part(crate::contract::kv_layout::KvCachePart::per_token(
                 "kv",
                 1,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
-            .with_part(crate::arch::kv_layout::KvCachePart::per_request(
+            .with_part(crate::contract::kv_layout::KvCachePart::per_request(
                 "gdn",
                 10,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ));
         let mut worker = chunked_worker_with(
             Rc::clone(&store),

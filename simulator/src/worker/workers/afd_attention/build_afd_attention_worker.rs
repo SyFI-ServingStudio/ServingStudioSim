@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::arch::contract::AttnLayerwiseModel;
 use crate::common::{PoolId, SharedRequests, WorkerId};
+use crate::contract::AttnLayerwiseModel;
 use crate::worker::admission::{FreshRequestSlotAdmission, SessionStartOrder};
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::types::WorkerConfig;

@@ -313,7 +313,7 @@ mod tests {
         tiers: [(u64, TierWrites); 2],
         block: Option<u32>,
     ) -> KvCacheStore {
-        use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision};
+        use crate::contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision};
         use crate::worker::kv::shared::kv_accounting::KvAccountingOptions;
         let [dram, ssd] = tiers;
         let tier = |name, (tokens, writes): (u64, TierWrites)| TierSpec {

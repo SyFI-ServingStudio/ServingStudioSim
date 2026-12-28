@@ -23,11 +23,11 @@
 
 use std::sync::Arc;
 
-use crate::arch::contract::{
+use crate::common::{DecodingStrategy, SharedRequests, Time};
+use crate::contract::{
     DsaCpChunk, DsaCpScope, SpeculativeArchGroupInput, SpeculativeArchInput,
     SpeculativeDecodeInput, SpeculativeUnifiedModel,
 };
-use crate::common::{DecodingStrategy, SharedRequests, Time};
 use crate::worker::admission::speculative_accepted_length;
 use crate::worker::cost_buffers::CostBuffers;
 use crate::worker::execution::IterModelExecution;
@@ -359,12 +359,12 @@ mod tests {
             CostManifest::empty()
         }
 
-        fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
-            crate::arch::kv_layout::KvCacheLayout::new().with_part(
-                crate::arch::kv_layout::KvCachePart::per_token(
+        fn kv_cache_layout(&self) -> crate::contract::kv_layout::KvCacheLayout {
+            crate::contract::kv_layout::KvCacheLayout::new().with_part(
+                crate::contract::kv_layout::KvCachePart::per_token(
                     "kv",
                     1,
-                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                 ),
             )
         }

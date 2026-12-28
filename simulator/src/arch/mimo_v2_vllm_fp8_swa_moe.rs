@@ -38,15 +38,13 @@
 
 use anyhow::Result;
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::graph_padded_tokens;
-use crate::arch::kv_layout::{
-    gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart, KvPrecision,
-};
-use crate::arch::mimo_v2_model_cfg::{MimoV2AttnShape, MimoV2ModelCfg};
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+use crate::unison::model::glm53_flash_config::graph_padded_tokens;
+use crate::contract::kv_layout::KvCacheLayout;
+use crate::unison::model::mimo_v2::config::{MimoV2AttnShape, MimoV2ModelCfg};
 use crate::common::Fabric;
 use crate::op::comm::{TpAllReduceRmsNormConfig, TpAllReduceRmsNormOp};
-use crate::op::Op;
+use crate::unison::op::compound::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::all_reduce_fusion::fused_all_reduce_refusal;
@@ -69,13 +67,10 @@ use crate::worklet::{
     Nvfp4MoeLocalWorklet, Nvfp4MoeLocalWorkletConfig, Nvfp4MoeLocalWorkletInput,
     Nvfp4MoeLocalWorkletResolved,
 };
-
-const ARCH_KIND: &str = "mimo_v2_vllm_fp8_swa_moe";
-const ACTIVATION_DTYPE: DType = DType::Bf16;
-/// vLLM `--block-size` (the capture's, and vLLM's default). The layer type
-/// with the smaller page scales its block up to the largest page
-/// (`unify_kv_cache_spec_page_size`), see [`kv_page_sizes`].
-const KV_BLOCK_SIZE: u32 = 16;
+use crate::unison::model::mimo_v2::config::{
+    ACTIVATION_DTYPE, MimoV2VllmParallel, fit_failed, kv_cache_layout, kv_heads_per_rank,
+    kv_page_sizes,
+};
 
 const FP8_QUANT_BACKENDS: &[&str] = &["vllm_cuda"];
 /// DeepGEMM `fp8_gemm_nt` (`sm100_fp8_fp4_gemm_1d1d` in the capture).
@@ -107,16 +102,6 @@ const LOGITS_ALL_GATHER_BACKENDS: &[&str] = &["nccl"];
 const INT32_TOKEN_ID_BYTES: u32 = 4;
 /// `hidden_states[logits_indices]`: an int64 index per selected row.
 const INT64_INDEX_BYTES: u32 = 8;
-
-/// Deployment layout: one tensor-parallel rank group, experts EP over it.
-#[derive(Clone, Debug)]
-pub struct MimoV2VllmParallel {
-    pub tp_size: u16,
-    pub max_model_len: u32,
-    pub gpu_name: String,
-    /// vLLM `--cudagraph-capture-sizes`; empty runs eager (no padding).
-    pub cudagraph_capture_sizes: Vec<u32>,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AttnKind {
@@ -175,54 +160,6 @@ fn layer_groups(model: &MimoV2ModelCfg) -> Vec<MimoV2LayerGroup> {
         });
     }
     groups
-}
-
-/// KV heads one rank stores: its share, or one whole head when TP exceeds
-/// the head count (`max(1, num_kv_heads // tp)` in `MiMoV2Attention`).
-pub(crate) fn kv_heads_per_rank(shape: &MimoV2AttnShape, tp: u32) -> std::result::Result<u32, BuildError> {
-    let heads = shape.num_key_value_heads;
-    if heads.is_multiple_of(tp) || tp.is_multiple_of(heads) {
-        Ok((heads / tp).max(1))
-    } else {
-        Err(fit_failed(format!(
-            "{heads} KV heads neither divide by nor divide TP {tp}"
-        )))
-    }
-}
-
-/// One rank's KV page bytes of one layer at `block` tokens.
-fn page_bytes(shape: &MimoV2AttnShape, kv_heads: u32, block: u32) -> u32 {
-    block * kv_heads * (shape.head_dim + shape.v_head_dim) * ACTIVATION_DTYPE.size_bytes()
-}
-
-/// Tokens per KV page of the global and sliding-window layers. vLLM gives
-/// every layer `KV_BLOCK_SIZE` tokens, then scales the block of the type with
-/// the smaller page until both pages are the same size
-/// (`unify_kv_cache_spec_page_size`): at TP4 a global layer's one KV head
-/// takes 32-token pages to match a window layer's two heads at 16.
-pub(crate) fn kv_page_sizes(model: &MimoV2ModelCfg, tp: u32) -> std::result::Result<(u32, u32), BuildError> {
-    let global = page_bytes(
-        &model.global_attn,
-        kv_heads_per_rank(&model.global_attn, tp)?,
-        KV_BLOCK_SIZE,
-    );
-    let swa = page_bytes(
-        &model.swa_attn,
-        kv_heads_per_rank(&model.swa_attn, tp)?,
-        KV_BLOCK_SIZE,
-    );
-    let largest = global.max(swa);
-    let scaled = |page: u32| {
-        if largest.is_multiple_of(page) {
-            Ok(KV_BLOCK_SIZE * (largest / page))
-        } else {
-            Err(fit_failed(format!(
-                "a {page}-byte KV page does not divide the {largest}-byte one (vLLM then pads \
-                 the page, which is not modeled)"
-            )))
-        }
-    };
-    Ok((scaled(global)?, scaled(swa)?))
 }
 
 /// Every configuration the model is built from.
@@ -685,87 +622,6 @@ pub fn build(
     Ok(model)
 }
 
-/// vLLM's KV cache group size for layer types of these layer counts
-/// (`_get_kv_cache_groups_uniform_page_size`): the smallest count, or the
-/// largest when it is under 1.5x the smallest. Each type then fills
-/// `ceil(layers / group_size)` groups, its last one padded with empty layers
-/// that still take pages.
-fn kv_group_size(layer_counts: &[u64]) -> u64 {
-    let smallest = layer_counts.iter().copied().min().unwrap_or(1).max(1);
-    let largest = layer_counts.iter().copied().max().unwrap_or(1);
-    if (largest as f64) < smallest as f64 * 1.5 {
-        largest
-    } else {
-        smallest
-    }
-}
-
-/// One request's cache over the TP group: K and V of the global layers for
-/// every token, and K and V of the sliding-window layers for the last
-/// `sliding_window_size` tokens.
-///
-/// vLLM's hybrid allocator groups the layers of each type into equal-size KV
-/// cache groups that share one block pool ([`kv_group_size`]); the padding
-/// layers of a type's last group are allocated like real ones, so they are the
-/// part's padded bytes. At TP4 the 9 global layers form one group and the 39
-/// window layers five (45 layer slots).
-pub(crate) fn kv_cache_layout(
-    model: &MimoV2ModelCfg,
-    tp_size: u16,
-) -> std::result::Result<KvCacheLayout, BuildError> {
-    let tp = u64::from(tp_size);
-    let elem = u64::from(ACTIVATION_DTYPE.size_bytes());
-    let layer_bytes = |shape: &MimoV2AttnShape| {
-        gqa_kv_bytes_per_token(
-            1,
-            u64::from(shape.num_key_value_heads),
-            u64::from(shape.head_dim),
-            u64::from(shape.v_head_dim),
-            elem,
-        )
-    };
-    let placement =
-        |shape: &MimoV2AttnShape| gqa_placement(u64::from(shape.num_key_value_heads), tp);
-    let swa_layers = u64::from(model.swa_layer_ids.len() as u32);
-    let global_layers = u64::from(model.num_layers) - swa_layers;
-    let counts: Vec<u64> = [global_layers, swa_layers]
-        .into_iter()
-        .filter(|&count| count > 0)
-        .collect();
-    let group = kv_group_size(&counts);
-    let padded = |layers: u64| layers.div_ceil(group) * group;
-    let mut layout = KvCacheLayout::new();
-    if global_layers > 0 {
-        let bytes = layer_bytes(&model.global_attn);
-        let mut part = KvCachePart::per_token(
-            "global_attn",
-            global_layers * bytes,
-            KvPrecision::of(ACTIVATION_DTYPE),
-        );
-        if padded(global_layers) > global_layers {
-            part = part.padded_to(padded(global_layers) * bytes);
-        }
-        layout = layout.with_part(part.placed(placement(&model.global_attn)));
-    }
-    if swa_layers > 0 {
-        let bytes = layer_bytes(&model.swa_attn);
-        let mut part = KvCachePart::sliding_window(
-            "swa_attn",
-            model.sliding_window_size,
-            swa_layers * bytes,
-            KvPrecision::of(ACTIVATION_DTYPE),
-        );
-        if padded(swa_layers) > swa_layers {
-            part = part.padded_to(padded(swa_layers) * bytes);
-        }
-        layout = layout.with_part(part.placed(placement(&model.swa_attn)));
-    }
-    if layout.parts.is_empty() {
-        return Err(fit_failed("the model has no attention layers"));
-    }
-    Ok(layout)
-}
-
 impl MimoV2VllmModel {
     pub fn cost_tree(&self) -> CostTree {
         let mut builder = CostTreeBuilder::new();
@@ -1012,17 +868,11 @@ fn normalize_input(
     })
 }
 
-fn fit_failed(reason: impl Into<String>) -> BuildError {
-    BuildError::FitFailed {
-        kind: ARCH_KIND,
-        reason: reason.into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::contract::ArchGroupInput;
+    use crate::unison::model::mimo_v2::config::{ARCH_KIND, kv_group_size};
+    use crate::contract::ArchGroupInput;
     use crate::timing::kernels::AllReduceResidualRmsNormSpec;
     use crate::timing::routing::RoutingDistribution;
     use std::path::Path;

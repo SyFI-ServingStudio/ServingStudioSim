@@ -13,9 +13,10 @@
 //! grouped by stage. Prefill rows only (the decode side is another pool).
 
 use super::*;
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::eval_compiled;
-use crate::arch::kv_layout::PipelineKvShares;
+use crate::contract::kv_layout::PipelineKvShares;
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+use anyhow::ensure;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,7 +431,7 @@ impl Pipeline {
 mod tests {
     use super::super::tests::{build_with, load_target, parallel};
     use super::*;
-    use crate::arch::contract::ArchGroupInput;
+    use crate::contract::ArchGroupInput;
 
     fn pipeline(pp: u16, dp: u16) -> Pipeline {
         let model = build_with(MinimaxM4Parallel {

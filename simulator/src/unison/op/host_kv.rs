@@ -1,7 +1,7 @@
 //! KV 主体放在 host DRAM、GPU 只留每请求一段缓冲的部署（SGLang HiSparse）：选中而不在缓冲里的行从 host 拷上来。
 //! 没有 L1 kernel，时间和字节按 [`HisparseConfig`] 的公式或拟合的 kernel 模型算。
 
-use crate::arch::hisparse::{push_rank_step, HisparseConfig, HisparseRankStep};
+use crate::unison::op::hisparse::{HisparseConfig, HisparseRankStep, push_rank_step};
 use crate::timing::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge};
 use crate::unison::batch::IterationBatch;
 use crate::unison::dsl;

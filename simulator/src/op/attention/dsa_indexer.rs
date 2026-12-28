@@ -16,9 +16,6 @@
 
 use std::sync::Arc;
 
-use super::vllm_prefill_chunks::{
-    build_packed_topk, eval_chunk_topk, plan_prefill_chunks, PrefillChunk, VllmPrefillBudget,
-};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     DsaIndexCacheAppendKernel, DsaIndexCacheAppendKernelConfig, DsaIndexCacheAppendKernelInput,
@@ -33,6 +30,9 @@ use crate::timing::kernels::{
 use crate::timing::slot_input::DsaIndexerPrefillLog;
 use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe,
+};
+use crate::unison::op::compound::vllm_prefill_chunks::{
+    build_packed_topk, eval_chunk_topk, plan_prefill_chunks, PrefillChunk, VllmPrefillBudget,
 };
 
 const OP_KIND: &str = "dsa_indexer";

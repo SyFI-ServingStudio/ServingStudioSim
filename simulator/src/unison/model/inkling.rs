@@ -3,8 +3,10 @@
 //!
 //! 子层输出的 reduce-scatter、短卷积、all-gather、残差、下一个 norm 是一个 kernel（lamport），所以没有单独的 all-reduce 和 norm。
 
-use crate::arch::inkling_model_cfg::{InklingExpertPrecision, InklingModelCfg};
-use crate::arch::inkling_vllm_nvfp4_rel_attn_moe::{kv_cache_layout, InklingExpertDemand, InklingVllmParallel};
+pub mod config;
+
+use crate::unison::model::inkling::config::{InklingExpertPrecision, InklingModelCfg};
+use crate::unison::model::inkling::config::{InklingExpertDemand, InklingVllmParallel, kv_cache_layout};
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
@@ -365,7 +367,7 @@ pub fn build(model_name: String, model: &InklingModelCfg, parallel: &InklingVllm
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::contract::ArchGroupInput;
+    use crate::contract::ArchGroupInput;
     use crate::arch::inkling_vllm_nvfp4_rel_attn_moe as original;
     use crate::timing::expert_demand::ExpertDemand;
     use crate::timing::routing::RoutingDistribution;

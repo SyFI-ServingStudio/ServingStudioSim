@@ -8,8 +8,8 @@
 //! TP 切分只写一次：组件构造时用带名字的 `tp` 维度把头数和 intermediate 除开，weight 的 shape
 //! 就是每 rank 的 shape。kernel 的 config 从张量的 shape 推出，公式来源跟着 `Dim` 走。
 
-use crate::arch::model_cfg::ModelCfg;
-use crate::arch::DenseTpParallel;
+use crate::unison::model::llama3_config::ModelCfg;
+use crate::unison::model::llama3_config::DenseTpParallel;
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{AllReduceSpec, ElementwiseSpec, FlashinferAttnDecodeSpec, FlashinferAttnPrefillSpec, KvCacheAppendSpec, RmsNormSpec, SingleGemmSpec};
@@ -141,8 +141,8 @@ pub fn build(model_name: String, model: &ModelCfg, parallel: &DenseTpParallel, b
 mod tests {
     use super::*;
     use crate::unison::batch::IterationBatch;
-    use crate::arch::contract::ArchGroupInput;
-    use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+    use crate::contract::ArchGroupInput;
+    use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
     use crate::arch::llama3_dense_tp as original;
     use crate::unison::batch::BatchPredicate;
     use crate::unison::model::arch_comparison::{iterwise_answers, tree_from, Evaluated};

@@ -9,6 +9,7 @@
 //! 命名批次。
 
 mod batch;
+pub mod config;
 mod gdn;
 mod model;
 mod moe;

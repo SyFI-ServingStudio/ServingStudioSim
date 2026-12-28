@@ -15,9 +15,9 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::arch::build::iter_weight_layout;
-use crate::arch::weight_layout::{WeightLayout, WeightReport};
-use crate::arch::IterArchSel;
+use crate::arch_selector::build::iter_weight_layout;
+use crate::arch_selector::config::IterArchSel;
+use crate::contract::weight_layout::{WeightLayout, WeightReport};
 use crate::deployment::RunConfig;
 use crate::orchestrator::PoolSpec;
 use crate::timing::PerfApiBridge;

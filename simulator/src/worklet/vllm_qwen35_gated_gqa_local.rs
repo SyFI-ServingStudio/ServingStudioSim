@@ -22,7 +22,6 @@
 //! (`slot_mapping`). The two `fmha` workspace memsets (about 1.2 us each) are
 //! not modeled.
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     KvCacheAppendKernel, KvCacheAppendKernelConfig, KvCacheAppendKernelInput,
@@ -33,6 +32,7 @@ use crate::timing::kernels::{
     StaticFp8QuantKernel, StaticFp8QuantKernelConfig, StaticFp8QuantKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 
 use super::glm53_common::{atomic, push_or_zero};
 

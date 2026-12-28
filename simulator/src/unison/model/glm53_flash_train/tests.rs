@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::model::*;
-use crate::arch::Glm53FlashModelCfg;
+use crate::unison::model::glm53_flash_config::Glm53FlashModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::{BuildError, CostNode, CostTree, LeafMetrics, PerfApiBridge};
 use crate::unison::compile::{CompiledProgram, LayerFolding, ScheduleResult};

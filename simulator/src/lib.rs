@@ -4,7 +4,9 @@
 extern crate self as simulator;
 
 pub mod arch;
+pub mod arch_selector;
 pub mod common;
+pub mod contract;
 pub mod deployment;
 pub mod introspect;
 pub mod log;

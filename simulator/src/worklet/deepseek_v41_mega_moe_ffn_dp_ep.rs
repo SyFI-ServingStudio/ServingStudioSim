@@ -24,12 +24,12 @@
 
 use std::sync::Arc;
 
-use super::deepseek_v41_common::eval_or_zero;
-use super::deepseek_v41_moe_ffn_dp_ep::{
+use crate::unison::op::compound::dspark_markov_step::eval_or_zero;
+use crate::unison::model::deepseek_v41::data_parallel::{
     DeepseekV41MoeFfnDpEpWorkletInput, DeepseekV41MoeFfnDpRankInput,
 };
 use crate::op::moe::MegaMoeLayersOp;
-use crate::op::Op;
+use crate::unison::op::compound::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::expert_placement::SlotPlacement;

@@ -9,13 +9,15 @@ use super::pipeline::Pipeline;
 use crate::unison::config_constants::ConfigConstants;
 use crate::unison::model::arch_comparison::{accepted_or_why, comparison_bridge, iterwise_answers, slot_keys, tree_from};
 use super::tests::{corpus_demand, deepinfer_engine, deferred_groups, evaluate, group, groups, input, median_us, model_cfg, uniform_demand, DSPARK_CAPTURE, GPU};
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::deepseek_v41_engram_fetch::EngramFetch;
-use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe::DeepInferEngine;
-use crate::arch::deepseek_v41_vllm as tp_arch;
-use crate::arch::deepseek_v41_vllm_pp::{self as pp_arch, CutHandoff, DeepseekV41VllmPpModel, DeepseekV41VllmPpParallel};
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+use crate::unison::model::deepseek_v41::engram_fetch::EngramFetch;
+use crate::unison::model::deepseek_v41::data_parallel::DeepInferEngine;
+use crate::arch::deepseek_v41_vllm_pp as pp_arch;
+use crate::unison::model::deepseek_v41::stages::{CutHandoff, DeepseekV41VllmPpParallel};
+use crate::arch::deepseek_v41_vllm_pp::DeepseekV41VllmPpModel;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::PerfApiBridge;
+use crate::unison::model::deepseek_v41::config as deepseek_v41_config;
 
 struct Case {
     name: String,
@@ -31,7 +33,7 @@ fn contiguous(partition: &[u32]) -> DeepseekV41VllmPpParallel {
         max_model_len: 1_048_576,
         decoder_swa_bounded_replay: true,
         max_num_batched_tokens: 8192,
-        cudagraph_capture_sizes: tp_arch::vllm_default_cudagraph_capture_sizes(2048),
+        cudagraph_capture_sizes: deepseek_v41_config::vllm_default_cudagraph_capture_sizes(2048),
         stage_layers: Vec::new(),
         cut_handoff: CutHandoff::V1,
         deepinfer: None,

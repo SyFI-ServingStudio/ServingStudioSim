@@ -208,8 +208,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::arch::contract::{ArchGroupInput, UnifiedArchInput};
     use crate::common::PoolId;
+    use crate::contract::{ArchGroupInput, UnifiedArchInput};
     use crate::test_helpers::{shared_with, test_cluster, FakeModel};
     use crate::worker::types::WorkerConfig;
     use crate::worker::workers::pipeline::{build_pipeline_stage_worker, PipelineStage};

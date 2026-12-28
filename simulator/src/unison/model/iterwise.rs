@@ -1,9 +1,9 @@
 //! 整迭代推理模型接到 Sim 的公共外壳：一个编译好的 forward、一条把迭代输入变成批次的部署规则，和部署给的事实
 //! （KV 布局、权重布局、GPU 数）。模型文件只写 forward 和批次规则。
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::kv_layout::{gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart, KvPrecision};
-use crate::arch::weight_layout::WeightLayout;
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+use crate::contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, gqa_kv_bytes_per_token, gqa_placement};
+use crate::contract::weight_layout::WeightLayout;
 use crate::timing::bridge::DType;
 use crate::timing::{CostManifest, LeafMetrics, SlotInput};
 use crate::unison::batch::{IterationBatch, RowCountSource};

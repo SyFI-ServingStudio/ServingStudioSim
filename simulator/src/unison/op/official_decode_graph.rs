@@ -4,7 +4,8 @@
 //!
 //! 图按请求数的区间各捕获一份：一次发射在每个区间是不同的特化，运行时按请求数选（[`BatchDispatch`]，共用一个 slot）。
 
-use crate::op::{BatchDispatch, Op};
+use crate::unison::op::compound::batch_dispatch::BatchDispatch;
+use crate::unison::op::compound::Op;
 use crate::timing::kernels::engine::{Kernel, KernelSpec};
 use crate::timing::kernels::{
     OfficialDsparkKernel, OfficialDsparkKernelConfig, OfficialDsparkKernelInput, OfficialDsparkSpec, OfficialTargetAttentionKernelConfig,

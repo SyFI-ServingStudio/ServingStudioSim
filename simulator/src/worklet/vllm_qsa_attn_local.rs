@@ -23,18 +23,21 @@
 //! Decode, mixed and prefill steps all go through the same two compound ops; a
 //! mixed step runs both the decode and the prefill selection.
 
-use crate::op::attention::{
-    ring_tokens, SparseGqaAttentionOp, SparseGqaAttentionOpConfig, SparseGqaAttentionOpInput,
-    SparseGqaAttentionOpResolved, SparseGqaIndexerOp, SparseGqaIndexerOpConfig,
-    SparseGqaIndexerOpInput, SparseGqaIndexerOpResolved,
-};
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     QkRmsNormRopeGateKernel, QkRmsNormRopeGateKernelConfig, QkRmsNormRopeGateKernelInput,
     SingleGemmKernel, SingleGemmKernelConfig, SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::sparse_gqa::{
+    SparseGqaAttentionOp, SparseGqaAttentionOpConfig, SparseGqaAttentionOpInput,
+    SparseGqaAttentionOpResolved,
+};
+use crate::unison::op::compound::sparse_gqa_indexer::{
+    ring_tokens, SparseGqaIndexerOp, SparseGqaIndexerOpConfig, SparseGqaIndexerOpInput,
+    SparseGqaIndexerOpResolved,
+};
+use crate::unison::op::compound::Op;
 
 use super::glm53_common::{atomic, push_or_zero};
 
@@ -330,8 +333,8 @@ pub fn step(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::op::attention::sparse_gqa_indexer::TopkBackend;
-    use crate::op::attention::{sparse_gqa, sparse_gqa_indexer};
+    use crate::unison::op::compound::sparse_gqa_indexer::TopkBackend;
+    use crate::unison::op::compound::{sparse_gqa, sparse_gqa_indexer};
 
     fn resolved() -> VllmQsaAttnLocalWorkletResolved {
         VllmQsaAttnLocalWorklet::resolve_config(&VllmQsaAttnLocalWorkletConfig {

@@ -33,12 +33,13 @@
 
 use std::sync::Arc;
 
-use super::deepseek_v41_common::{compile_serial_copy, eval_or_zero};
+use crate::worklet::deepseek_v41_common::compile_serial_copy;
+use crate::unison::op::compound::dspark_markov_step::eval_or_zero;
 use super::deepseek_v41_moe_ffn_ep::{
     shared_on_aux_stream, DeepseekV41MoeFfnEpWorklet, DeepseekV41MoeFfnEpWorkletConfig,
     DeepseekV41MoeFfnEpWorkletResolved,
 };
-use crate::op::Op;
+use crate::unison::op::compound::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernelInput, GemmFp32OutputKernelInput, MhcRmsNormKernelInput,
@@ -47,6 +48,9 @@ use crate::timing::kernels::{
     SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge};
+use crate::unison::model::deepseek_v41::data_parallel::{
+    DeepseekV41MoeFfnDpEpWorkletInput, DeepseekV41MoeFfnDpRankInput,
+};
 
 #[derive(Clone, Debug)]
 pub struct DeepseekV41MoeFfnDpEpWorkletConfig {
@@ -64,25 +68,6 @@ pub struct DeepseekV41MoeFfnDpEpWorkletResolved {
     pub ffn: DeepseekV41MoeFfnEpWorkletResolved,
     pub dispatch: MoeEpQuantizedAllGatherKernelConfig,
     pub combine: MoeEpReduceScatterKernelConfig,
-}
-
-/// One rank's view of the layer.
-#[derive(Clone, Debug, Default)]
-pub struct DeepseekV41MoeFfnDpRankInput {
-    /// Rows the rank's dense kernels run (graph padding included).
-    pub num_tokens: u32,
-    /// Of those, the scheduled (non-padding) rows.
-    pub scheduled_tokens: u32,
-    /// `mhc_overlap_live(..)` on this rank's rows.
-    pub mhc_overlap: bool,
-}
-
-/// The group-wide exchange: every rank's rows, and what the collectives move.
-#[derive(Clone, Debug, Default)]
-pub struct DeepseekV41MoeFfnDpEpWorkletInput {
-    pub ranks: Vec<DeepseekV41MoeFfnDpRankInput>,
-    /// Rows each rank contributes to the all-gather and receives back.
-    pub collective_tokens: Vec<u32>,
 }
 
 pub struct DeepseekV41MoeFfnDpEpWorklet {

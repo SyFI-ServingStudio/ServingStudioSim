@@ -3,7 +3,9 @@
 //!
 //! 每个 norm 和它前面的残差相加是一个 kernel。全部 eager，不补齐。
 
-use crate::arch::qwen36_local::{build_configs, kv_cache_layout, resolve_configs, Qwen36LocalParallel, Qwen36ModelCfg};
+pub mod config;
+
+use crate::unison::model::qwen36_local::config::{Qwen36LocalParallel, Qwen36ModelCfg, kv_cache_layout};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseSpec, FlashinferAttnDecodeSpec, FlashinferAttnPrefillSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec,
@@ -375,7 +377,7 @@ pub fn build(model_name: String, model: &Qwen36ModelCfg, parallel: &Qwen36LocalP
             }
             Ok(rows.apply(batch))
         }),
-        kv_cache_layout: kv_cache_layout(&resolve_configs(&build_configs(model, parallel, routing))),
+        kv_cache_layout: kv_cache_layout(model),
         weight_layout: None,
         gpus_per_replica: 1,
         attention_dp_groups: 1,
@@ -386,9 +388,9 @@ pub fn build(model_name: String, model: &Qwen36ModelCfg, parallel: &Qwen36LocalP
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::build::resolve_routing_source;
-    use crate::arch::config::{ModelSpec, RoutingKind};
-    use crate::arch::contract::ArchGroupInput;
+    use crate::arch_selector::routing::resolve_routing_source;
+    use crate::arch_selector::config::{ModelSpec, RoutingKind};
+    use crate::contract::ArchGroupInput;
     use crate::arch::qwen36_local as original;
     use crate::unison::model::arch_comparison::{config_file, contexts, group as unified_group, hub_file, missing_profile_rows, ComparedDeployment};
     use crate::unison::model::golden::Golden;
@@ -398,7 +400,7 @@ mod tests {
         let spec = ModelSpec { model_config: path.to_str().unwrap().into(), num_layers, sim_num_layers: None, fp8: true, unison: false };
         let model = Qwen36ModelCfg::from_json(&path, &spec).unwrap();
         let parallel = Qwen36LocalParallel { gpu_name: "NVIDIA H200".into() };
-        let before = original::build("qwen36".into(), resolve_configs(&build_configs(&model, &parallel, routing)), bridge).unwrap();
+        let before = original::build("qwen36".into(), original::resolve_configs(&original::build_configs(&model, &parallel, routing)), bridge).unwrap();
         let tree = before.cost_tree();
         ComparedDeployment::new(name, before, tree, build("qwen36".into(), &model, &parallel, routing, bridge).unwrap())
     }
@@ -444,7 +446,7 @@ mod tests {
     fn rejects_the_inputs_the_original_rejects() {
         let deployment = compare("全部层", None, &RoutingDistribution::uniform(256), &PerfApiBridge::structure_only());
         let good = deployment.batch(&[group(&[(0, 5)], &[9])]);
-        let with_source_ranks = crate::arch::contract::UnifiedArchInput { tokens_per_source_rank: vec![6], ..good.clone() };
+        let with_source_ranks = crate::contract::UnifiedArchInput { tokens_per_source_rank: vec![6], ..good.clone() };
         let bad = [group(&[], &[]), group(&[(3, 0)], &[]), group(&[], &[0]), unified_group(&[(0, 5)], &[9]), ArchGroupInput { batch_tokens: 7, ..group(&[(0, 5)], &[9]) }]
             .map(|group| deployment.batch(&[group])).into_iter().chain([with_source_ranks]);
         let mut golden = Golden::open("qwen36_local/rejects_the_inputs_the_original_rejects");

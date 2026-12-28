@@ -10,12 +10,18 @@
 
 pub mod attention;
 pub mod batch;
+pub mod config;
+pub mod data_parallel;
+pub mod deepinfer_dflash;
 pub mod draft;
+pub mod dspark;
 pub mod engram;
+pub mod engram_fetch;
 pub mod ffn;
 pub mod model;
 pub mod pipeline;
 pub mod plumbing;
+pub mod stages;
 #[cfg(test)]
 mod comparison;
 #[cfg(test)]

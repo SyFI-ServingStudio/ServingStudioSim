@@ -14,13 +14,13 @@ use crate::op::moe::{
     GroupedFp8GemmWithQuantConfig, GroupedFp8GemmWithQuantInput, GroupedFp8GemmWithQuantOp,
     GroupedGemmConfig, GroupedQuantConfig, QuantRows,
 };
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
     Fp8PerTokenGroupQuantKernelConfig, VllmFusedMoeKernelConfig, LAUNCH_ROLE_DOWN,
     LAUNCH_ROLE_GATE_UP,
 };
+use crate::unison::op::compound::Op;
 
 /// FP8 activation scaling granularity, matching every other vLLM quant leaf in
 /// this model. Duplicated from the shared-expert worklet rather than shared:

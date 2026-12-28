@@ -1,11 +1,11 @@
 //! 压缩 KV 上的 token indexer：每行对它能看到的 index key 打分、取 top-k，可选地经过候选块。
 //! 两个引擎的实现各包一个复合 L2 op：vLLM → `DeepseekV41IndexerOp`，DeepInfer → `DeepseekV41DeepInferIndexerOp`。
 
-use crate::op::attention::deepseek_v41_deepinfer_indexer::{chunk_plan, decode_work, ChunkWork, DecodeWork, DeepseekV41DeepInferIndexerOpResolved};
-use crate::op::attention::deepseek_v41_indexer::derive_work;
-use crate::op::attention::{
-    DeepseekV41CandidateRole, DeepseekV41DeepInferIndexerOp, DeepseekV41DeepInferIndexerOpConfig, DeepseekV41DeepInferIndexerOpInput, DeepseekV41IndexerOp,
-    DeepseekV41IndexerOpConfig, DeepseekV41IndexerOpInput,
+use crate::unison::op::compound::deepseek_v41_deepinfer_indexer::{ChunkWork, DecodeWork, DeepseekV41DeepInferIndexerOpResolved, chunk_plan, decode_work};
+use crate::unison::op::compound::deepseek_v41_indexer::derive_work;
+use crate::unison::op::compound::deepseek_v41_indexer::{DeepseekV41CandidateRole, DeepseekV41IndexerOp, DeepseekV41IndexerOpConfig, DeepseekV41IndexerOpInput};
+use crate::unison::op::compound::deepseek_v41_deepinfer_indexer::{
+    DeepseekV41DeepInferIndexerOp, DeepseekV41DeepInferIndexerOpConfig, DeepseekV41DeepInferIndexerOpInput,
 };
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{

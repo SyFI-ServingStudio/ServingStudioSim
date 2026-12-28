@@ -6,7 +6,7 @@
 //! and the two `contiguous()` copies of the routed weight and id columns.
 //! Every rank routes every token, so nothing here is sharded.
 
-use crate::op::Op;
+use crate::unison::op::compound::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, GemmFp32OutputKernel,

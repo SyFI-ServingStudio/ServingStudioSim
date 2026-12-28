@@ -12,6 +12,7 @@
 //! MoE 走 EP 的 all-gather / reduce-scatter，共享专家在每个 GPU 上是完整一份）。
 
 mod batch;
+pub mod config;
 mod draft;
 mod kda;
 mod mla;

@@ -8,19 +8,24 @@ use super::batch::{CONTEXT_ROWS, DRAFT, LATE, REJECTION_ROWS, SAMPLED_ROWS, STEP
 use super::comparison::{active_keys, check_launches, open_golden};
 use super::model::{DeepseekV41SpeculativeModel, Deployment};
 use super::tests::{corpus_demand, deepinfer_engine, model_cfg, uniform_demand, DSPARK_CAPTURE, GPU};
-use crate::arch::build::resolve_routing_source;
-use crate::arch::contract::{SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
-use crate::arch::deepseek_v41_deepinfer_dflash::DeepInferSampling;
-use crate::arch::deepseek_v41_engram_fetch::EngramFetch;
-use crate::arch::deepseek_v41_vllm::{self as tp_arch, DeepseekV41VllmParallel};
-use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe::{self as dp_arch, DeepInferEngine, DeepseekV41VllmDpParallel};
-use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe_dspark::{self as dp_draft_arch, DflashDeepInfer};
-use crate::arch::deepseek_v41_vllm_dspark::{self as draft_arch, DsparkCfg};
-use crate::arch::config::RoutingKind;
+use crate::arch_selector::routing::resolve_routing_source;
+use crate::contract::{SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
+use crate::unison::model::deepseek_v41::deepinfer_dflash::DeepInferSampling;
+use crate::unison::model::deepseek_v41::engram_fetch::EngramFetch;
+use crate::arch::deepseek_v41_vllm as tp_arch;
+use crate::unison::model::deepseek_v41::config::DeepseekV41VllmParallel;
+use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe as dp_arch;
+use crate::unison::model::deepseek_v41::data_parallel::{DeepInferEngine, DeepseekV41VllmDpParallel};
+use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe_dspark as dp_draft_arch;
+use crate::unison::model::deepseek_v41::deepinfer_dflash::DflashDeepInfer;
+use crate::arch::deepseek_v41_vllm_dspark as draft_arch;
+use crate::unison::model::deepseek_v41::dspark::DsparkCfg;
+use crate::arch_selector::config::RoutingKind;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::PerfApiBridge;
 use crate::unison::batch::{BatchStep, RowCountSource};
 use crate::unison::model::arch_comparison::{accepted_or_why, exact_totals, slot_keys, speculative_answers, tree_from, Evaluated};
+use crate::unison::model::deepseek_v41::config as deepseek_v41_config;
 
 const DRAFT_TOKENS: u32 = 5;
 /// target 的专家按 EPLB 放：验证宽度 6 的分布在 profile.db 里没有行，只比结构。
@@ -66,7 +71,7 @@ fn data(replay: bool, fetch: EngramFetch, deepinfer: Option<(DeepInferEngine, De
         max_model_len: if is_deepinfer { 1_048_576 } else { 131_072 },
         decoder_swa_bounded_replay: replay,
         max_num_batched_tokens: if is_deepinfer { 4096 } else { 2048 },
-        cudagraph_capture_sizes: tp_arch::vllm_default_cudagraph_capture_sizes(2048),
+        cudagraph_capture_sizes: deepseek_v41_config::vllm_default_cudagraph_capture_sizes(2048),
         deepinfer: deepinfer.map(|(engine, _)| engine),
         dp_size: 4,
     }, fetch, dflash)
@@ -81,7 +86,7 @@ fn cases() -> Vec<Case> {
         decoder_swa_bounded_replay: replay,
         max_model_len: 131_072,
         max_num_batched_tokens: 2048,
-        cudagraph_capture_sizes: tp_arch::vllm_default_cudagraph_capture_sizes(2048),
+        cudagraph_capture_sizes: deepseek_v41_config::vllm_default_cudagraph_capture_sizes(2048),
     });
     // 公开 preset 的 DeepInfer 设定：强制均衡、不算 Engram、top_p 加 5 个 top logprobs。
     let bench = DeepInferSampling { top_p: true, top_k: false, top_logprobs: 5 };

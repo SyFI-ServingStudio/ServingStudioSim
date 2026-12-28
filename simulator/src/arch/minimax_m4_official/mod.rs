@@ -17,139 +17,35 @@
 //! which the graph runs as a request at that history with one committed row.
 //! The plan's request capacity is the worker's running-request cap
 //! ([`SpeculativeUnifiedModel::max_running_requests`]).
-pub(crate) mod kv;
-pub(crate) mod weights;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::arch::contract::{
-    runs_as_decode, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeUnifiedModel,
-};
-use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoDsparkCfg;
-use crate::arch::kv_layout::KvCacheLayout;
-use crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4ModelCfg;
-use crate::arch::weight_layout::WeightLayout;
+use crate::contract::kv_layout::KvCacheLayout;
+use crate::contract::weight_layout::WeightLayout;
+use crate::contract::{runs_as_decode, SpeculativeArchInput, SpeculativeUnifiedModel};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::OfficialTargetAttentionKernelInput;
 use crate::timing::{
     CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode, LeafMetrics,
     PerfApiBridge, SlotInput,
 };
-use crate::worklet::minimax_m4_official_ffn::{
-    MinimaxM4OfficialFfn, MinimaxM4OfficialFfnConfig, OfficialFfnRouting, RouterGeometry,
+use crate::unison::model::minimax_m4::official::config::{
+    graph_requests, ModelConfig, OfficialStack, Plan, BACKEND, PAGE_TOKENS, RANKS,
 };
-use crate::worklet::official_dspark::{
-    OfficialDsparkWorklet, OfficialDsparkWorkletConfig, OfficialDsparkWorkletInput,
-};
-use crate::worklet::official_target_attention_tp::{
+use crate::unison::model::minimax_m4::official::routing::OfficialFfnRouting;
+use crate::unison::model::minimax_m4::official::target_attention::{
     official_target_ia_roles, OfficialTargetAttentionTpWorklet,
     OfficialTargetAttentionTpWorkletConfig,
+};
+use crate::unison::model::minimax_m4::official::{kv as official_kv, weights as official_weights};
+use crate::worklet::minimax_m4_official_ffn::{MinimaxM4OfficialFfn, MinimaxM4OfficialFfnConfig};
+use crate::worklet::official_dspark::{
+    OfficialDsparkWorklet, OfficialDsparkWorkletConfig, OfficialDsparkWorkletInput,
 };
 use crate::worklet::official_verify_head_tp::{
     OfficialVerifyHeadTpConfig, OfficialVerifyHeadTpWorklet,
 };
-use anyhow::{ensure, Result};
-
-pub(crate) const BACKEND: &str = "minimax_msa_v2_sm103";
-pub(crate) const RANKS: u32 = 8;
-pub(crate) const PAGE_TOKENS: u32 = kv::TP7_PAGE_TOKENS;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OfficialStack {
-    Dcp8,
-    Tp7Batch,
-}
-
-impl OfficialStack {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Dcp8 => "dcp8",
-            Self::Tp7Batch => "tp7_batch",
-        }
-    }
-}
-
-pub struct Plan {
-    pub stack: OfficialStack,
-    pub max_context: u32,
-    pub max_requests: u32,
-    pub pool_pages: Option<u64>,
-    pub router_bias: Option<f64>,
-    pub request_block_popularity_file: Option<PathBuf>,
-}
-
-pub(crate) struct ModelConfig {
-    pub(crate) target: MinimaxM4ModelCfg,
-    pub(crate) draft: ErgoDsparkCfg,
-    pub(crate) lookahead: u32,
-    pub(crate) positions: u32,
-    pub(crate) plan: Plan,
-    pub(crate) routing: OfficialFfnRouting,
-}
-
-impl ModelConfig {
-    pub(crate) fn read(target: &Path, draft: &Path, plan: Plan, draft_tokens: u32) -> Result<Self> {
-        #[derive(serde::Deserialize)]
-        struct Source {
-            index_lookahead_layers: u32,
-            max_position_embeddings: u32,
-            kv_cache_dtype: String,
-            quantization_config: serde_json::Value,
-        }
-        let source: Source = serde_json::from_reader(std::fs::File::open(target)?)?;
-        let target = MinimaxM4ModelCfg::from_json(target)?;
-        let draft = ErgoDsparkCfg::from_json(draft)?;
-        ensure!(
-            source.quantization_config["routed_experts"] == "nvfp4"
-                && target.intermediate_size
-                    == target.num_experts_per_tok * target.moe_intermediate_size
-                && source.quantization_config["dense_ffn"] == "mxfp8"
-                && source.quantization_config["index_cache"] == "nvfp4"
-                && source.kv_cache_dtype == "fp8_e4m3",
-            "unsupported official target quantization"
-        );
-        ensure!(
-            draft.block_size == draft_tokens
-                && draft.hidden_size == target.hidden_size
-                && draft.vocab_size == target.vocab_size
-                && source.index_lookahead_layers <= target.num_hidden_layers,
-            "incompatible target, draft or lookahead geometry"
-        );
-        ensure!(
-            (1..=source.max_position_embeddings).contains(&plan.max_context),
-            "invalid maximum context"
-        );
-        ensure!(
-            match plan.stack {
-                OfficialStack::Dcp8 => plan.max_requests == 1 && plan.pool_pages.is_none(),
-                OfficialStack::Tp7Batch =>
-                    (1..=64).contains(&plan.max_requests) && plan.pool_pages.is_some_and(|p| p > 0),
-            },
-            "invalid physical page pool or plan request capacity"
-        );
-        let routing = OfficialFfnRouting::load(
-            plan.request_block_popularity_file.as_deref(),
-            plan.stack.name(),
-            plan.router_bias,
-            plan.max_requests,
-            RouterGeometry {
-                layers: target.num_hidden_layers as usize,
-                dense_layers: target.first_k_dense_replace as usize,
-                experts: target.n_routed_experts,
-                top_k: target.num_experts_per_tok,
-                verify_rows: draft.block_size + 1,
-            },
-        )?;
-        Ok(Self {
-            target,
-            draft,
-            lookahead: source.index_lookahead_layers,
-            positions: source.max_position_embeddings,
-            routing,
-            plan,
-        })
-    }
-}
+use anyhow::Result;
 
 struct LayerGroup {
     range: Range<u32>,
@@ -410,7 +306,7 @@ pub fn build(
     } else {
         cfg.plan.max_requests.max(2)
     };
-    let kv_layout = kv::layout(
+    let kv_layout = official_kv::layout(
         &cfg.target,
         &cfg.draft,
         cfg.plan.stack,
@@ -419,7 +315,7 @@ pub fn build(
     );
     kv_layout.check_placement(RANKS as u16)?;
     kv_layout.validate()?;
-    let weights = weights::layout(&cfg.target, &cfg.draft, cfg.plan.stack);
+    let weights = official_weights::layout(&cfg.target, &cfg.draft, cfg.plan.stack);
     weights.check_placement()?;
     Ok(OfficialModel {
         weights,
@@ -468,42 +364,6 @@ impl OfficialModel {
         assert_eq!(ev.filled(), self.slots);
         CostTree::aggregate(&self.flat, slots, scratch)
     }
-}
-
-/// One request of the captured verify graph this step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct GraphRequest {
-    /// Committed target history before the first verify row.
-    pub(crate) history: u32,
-    /// Rows this verify commits (the target token plus accepted drafts).
-    pub(crate) committed: u32,
-    /// Rows the TP7 draft commit launch folds in at the start of the step.
-    pub(crate) previous_commit: u32,
-}
-
-/// The graph's requests: each resident decode at its history, and each
-/// one-token append after a resident prefix (a request's first step) at that
-/// prefix with one committed row and nothing earlier to fold in.
-///
-/// The TP7 draft graph's commit launch folds in the rows the previous step
-/// committed. The speculative contract carries this step's commits only, so
-/// a resident decode's previous commit is taken as its current one: the same
-/// per-request acceptance draws, one step apart.
-pub(crate) fn graph_requests(group: &SpeculativeArchGroupInput) -> Vec<GraphRequest> {
-    let appends = group
-        .prefill_chunk_pairs
-        .iter()
-        .map(|&(prefix, _)| GraphRequest {
-            history: prefix,
-            committed: 1,
-            previous_commit: 0,
-        });
-    let decodes = group.decode_requests.iter().map(|r| GraphRequest {
-        history: r.kv_len - r.query_len,
-        committed: r.committed_rows,
-        previous_commit: r.committed_rows,
-    });
-    appends.chain(decodes).collect()
 }
 
 impl SpeculativeUnifiedModel for OfficialModel {
@@ -594,7 +454,9 @@ impl SpeculativeUnifiedModel for OfficialModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::contract::SpeculativeDecodeInput;
+    use crate::contract::SpeculativeArchGroupInput;
+    use crate::contract::SpeculativeDecodeInput;
+    use crate::unison::model::minimax_m4::official::config::GraphRequest;
 
     fn root() -> &'static Path {
         Path::new(env!("CARGO_MANIFEST_DIR"))

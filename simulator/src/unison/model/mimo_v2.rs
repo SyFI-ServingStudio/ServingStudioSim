@@ -4,8 +4,10 @@
 //! 每个子层的输出在 TP 组内求和、加残差、过下一个子层的 norm：行数在融合 kernel 上限内时是一次发射，否则拆开。
 //! embedding 后面也有一次这样的边界（每个 rank 只有自己那份词表的结果）。
 
-use crate::arch::mimo_v2_model_cfg::{MimoV2AttnShape, MimoV2ModelCfg};
-use crate::arch::mimo_v2_vllm_fp8_swa_moe::{kv_cache_layout, kv_heads_per_rank, kv_page_sizes, MimoV2VllmParallel};
+pub mod config;
+
+use crate::unison::model::mimo_v2::config::{MimoV2AttnShape, MimoV2ModelCfg};
+use crate::unison::model::mimo_v2::config::{MimoV2VllmParallel, kv_cache_layout, kv_heads_per_rank, kv_page_sizes};
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
@@ -274,7 +276,7 @@ pub fn build(model_name: String, model: &MimoV2ModelCfg, parallel: &MimoV2VllmPa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::contract::ArchGroupInput;
+    use crate::contract::ArchGroupInput;
     use crate::arch::mimo_v2_vllm_fp8_swa_moe as original;
     use crate::timing::routing::RoutingDistribution;
     use crate::unison::model::arch_comparison::{config_file, contexts, group, hub_file, ComparedDeployment};

@@ -1,7 +1,7 @@
 //! DSpark draft：每个 DP 组一份，TP 跨整组。整块 mask query 一次过几层滑窗 attention，再由 Markov 头逐个位置采样。
 //! 在 draft 自己的批次上求值（请求数 × 块长 行）；这一步目标模型新算的行先投影、写进 draft 的 KV。
 
-use crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark::KimiDsparkCfg;
+use crate::unison::model::kimi_k31::config::KimiDsparkCfg;
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;

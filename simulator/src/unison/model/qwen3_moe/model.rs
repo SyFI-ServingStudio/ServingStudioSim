@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use crate::arch::moe_model_cfg::MoeModelCfg;
+use crate::unison::model::qwen3_moe::config::MoeModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;

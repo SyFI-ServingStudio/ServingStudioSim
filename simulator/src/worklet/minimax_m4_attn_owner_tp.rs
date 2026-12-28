@@ -47,7 +47,6 @@ use crate::op::attention::attention_prologue::{AttentionPrologueConfig, Attentio
 use crate::op::attention::compressed_block_indexer::{
     CompressedBlockIndexerOp, CompressedBlockIndexerOpConfig,
 };
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::moe_ep_all_gather::MoeEpCollectiveKernelInput;
 use crate::timing::kernels::{
@@ -57,6 +56,7 @@ use crate::timing::kernels::{
     SparseSharedKvMqaAttentionKernel, SparseSharedKvMqaAttentionKernelConfig,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 use crate::worklet::minimax_m4_attn_tp::{
     eval_sparse_attention, indexer_config, prologue_config, push, sparse_attention_config,
     sparse_indexer_input, MinimaxM4AttnTpWorkletConfig, ResidualNormConfig, ResidualNormOp,
@@ -397,7 +397,7 @@ impl MinimaxM4AttnOwnerTpWorklet {
 pub(crate) mod tests {
     use super::*;
     use crate::timing::{CostTree, LeafMetrics};
-    use crate::worklet::minimax_m4_attn_tp::IndexerSplit;
+    use crate::unison::model::minimax_m4::attention::IndexerSplit;
 
     pub(crate) fn cfg(tp: u32) -> MinimaxM4AttnOwnerTpWorkletConfig {
         MinimaxM4AttnOwnerTpWorkletConfig {

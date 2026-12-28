@@ -26,7 +26,7 @@ use std::path::PathBuf;
 
 use schema_derive::ParamStruct;
 
-use crate::arch::{AttnArchSel, FfnArchSel, IterArchSel};
+use crate::arch_selector::config::{AttnArchSel, FfnArchSel, IterArchSel};
 use crate::log::CostLogPolicy;
 use crate::orchestrator::PoolSpec;
 use crate::worker::{AttnWorkerSel, FfnWorkerSel, IterWorkerSel};

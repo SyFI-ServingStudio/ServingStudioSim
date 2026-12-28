@@ -51,8 +51,8 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use crate::arch::contract::UnifiedArchInput;
 use crate::common::{RequestId, Time, WorkerId};
+use crate::contract::UnifiedArchInput;
 use crate::worker::admission::{
     EarlyHandoffNote, LandedWriteback, MicrobatchAdmission, PrefillHandoff,
 };
@@ -558,12 +558,12 @@ mod tests {
     };
 
     /// Two KV bytes per token on the most constrained stage.
-    fn kv_layout() -> crate::arch::kv_layout::KvCacheLayout {
-        crate::arch::kv_layout::KvCacheLayout::new().with_part(
-            crate::arch::kv_layout::KvCachePart::per_token(
+    fn kv_layout() -> crate::contract::kv_layout::KvCacheLayout {
+        crate::contract::kv_layout::KvCacheLayout::new().with_part(
+            crate::contract::kv_layout::KvCachePart::per_token(
                 "kv",
                 2,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ),
         )
     }
@@ -590,7 +590,7 @@ mod tests {
             Arc::new(FakeModel::for_ms(1.0)),
             LAYOUT,
             &kv_layout(),
-            &crate::arch::kv_layout::PipelineKvShares::without_copies(vec![kv_layout(); 2]),
+            &crate::contract::kv_layout::PipelineKvShares::without_copies(vec![kv_layout(); 2]),
             store,
             config,
             None,
@@ -675,17 +675,17 @@ mod tests {
         use crate::worker::workers::pipeline::build_pipeline_head_worker;
         // Five 4-token prompts, one per microbatch; every exited tail flushes.
         let store = shared_with(&[(0, 4, 1), (1, 4, 1), (2, 4, 1), (3, 4, 1), (4, 4, 1)]);
-        let layout = crate::arch::kv_layout::KvCacheLayout::new()
-            .with_part(crate::arch::kv_layout::KvCachePart::per_token(
+        let layout = crate::contract::kv_layout::KvCacheLayout::new()
+            .with_part(crate::contract::kv_layout::KvCachePart::per_token(
                 "kv",
                 2,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
-            .with_part(crate::arch::kv_layout::KvCachePart::sliding_window(
+            .with_part(crate::contract::kv_layout::KvCachePart::sliding_window(
                 "swa",
                 2,
                 1,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ));
         let mut worker = build_pipeline_head_worker(
             WorkerId(0),
@@ -693,7 +693,7 @@ mod tests {
             Arc::new(FakeModel::for_ms(1.0)),
             LAYOUT,
             &layout,
-            &crate::arch::kv_layout::PipelineKvShares::without_copies(vec![layout.clone(); 2]),
+            &crate::contract::kv_layout::PipelineKvShares::without_copies(vec![layout.clone(); 2]),
             Rc::clone(&store),
             WorkerConfig {
                 max_batch_tokens: Some(4),
@@ -919,13 +919,17 @@ mod tests {
         block_aligned_chunks: bool,
         kv_part_padding: Vec<crate::worker::kv::PartPadding>,
     ) -> PipelineHead<FakeModel> {
-        use crate::arch::kv_layout::{EngineOverhead, KvCachePart};
+        use crate::contract::kv_layout::{EngineOverhead, KvCachePart};
         use crate::worker::config::PrefillChunkAlignment;
         use crate::worker::kv::{PrefixCacheConfig, PrefixCachePolicy};
         let kv_cache_layout = kv_layout()
             .with_part(
-                KvCachePart::per_request("state", 6, crate::arch::kv_layout::KvPrecision::FP8_E4M3)
-                    .padded_to(16),
+                KvCachePart::per_request(
+                    "state",
+                    6,
+                    crate::contract::kv_layout::KvPrecision::FP8_E4M3,
+                )
+                .padded_to(16),
             )
             .with_engine(EngineOverhead {
                 block_tokens: Some(4),
@@ -937,8 +941,9 @@ mod tests {
             Arc::new(FakeModel::for_ms(1.0)),
             PipelineLayout { depth: 3, ..LAYOUT },
             &kv_cache_layout,
-            &crate::arch::kv_layout::PipelineKvShares::without_copies(vec![
-                kv_cache_layout.clone();
+            &crate::contract::kv_layout::PipelineKvShares::without_copies(vec![
+                kv_cache_layout
+                    .clone();
                 3
             ]),
             store,
@@ -1248,7 +1253,7 @@ mod tests {
             Arc::new(FakeModel::for_ms(1.0)),
             PipelineLayout { depth: 4, ..LAYOUT },
             &kv_layout(),
-            &crate::arch::kv_layout::PipelineKvShares::without_copies(vec![kv_layout(); 2]),
+            &crate::contract::kv_layout::PipelineKvShares::without_copies(vec![kv_layout(); 2]),
             store,
             WorkerConfig {
                 max_batch_tokens: Some(2048),
@@ -1957,7 +1962,7 @@ mod tests {
                 ..LAYOUT
             },
             &kv_layout(),
-            &crate::arch::kv_layout::PipelineKvShares::without_copies(vec![kv_layout(); 2]),
+            &crate::contract::kv_layout::PipelineKvShares::without_copies(vec![kv_layout(); 2]),
             store,
             config,
             None,
@@ -2166,8 +2171,8 @@ mod tests {
     /// the first left in the cache: its ready time, the hit, and what the
     /// tick that admitted it asked to be woken at.
     fn second_round(balanced: bool) -> (Time, u32, Option<Time>) {
-        use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, PipelineKvShares};
         use crate::common::SessionInput;
+        use crate::contract::kv_layout::{KvCacheLayout, KvCachePart, PipelineKvShares};
         use crate::worker::kv::BalancedRetentionSpec;
         let store = shared_with(&[(0, 8, 1), (1, 4, 1)]);
         {
@@ -2187,7 +2192,7 @@ mod tests {
             KvCacheLayout::new().with_part(KvCachePart::per_token(
                 "kv",
                 bytes,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
         };
         let mut worker = build_pipeline_head_worker(
@@ -2406,7 +2411,7 @@ mod tests {
             Arc::new(FakeModel::for_ms(1.0)),
             layout,
             &kv_layout(),
-            &crate::arch::kv_layout::PipelineKvShares::without_copies(vec![kv_layout(); 2]),
+            &crate::contract::kv_layout::PipelineKvShares::without_copies(vec![kv_layout(); 2]),
             store,
             config,
             None,
@@ -2628,7 +2633,7 @@ mod tests {
             Arc::new(FakeModel::with_dp_groups(1.0, 2)),
             PipelineLayout { depth, ..LAYOUT },
             &kv_layout(),
-            &crate::arch::kv_layout::PipelineKvShares::without_copies(vec![
+            &crate::contract::kv_layout::PipelineKvShares::without_copies(vec![
                 kv_layout();
                 usize::from(depth)
             ]),

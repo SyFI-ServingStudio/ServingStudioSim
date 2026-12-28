@@ -32,8 +32,6 @@
 
 use std::sync::Arc;
 
-use super::deepseek_v41_common::{eval_or_zero, placeholder};
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
@@ -42,6 +40,8 @@ use crate::timing::kernels::{
     SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::dspark_markov_step::{eval_or_zero, placeholder};
+use crate::unison::op::compound::Op;
 
 #[derive(Clone, Debug)]
 pub struct DeepseekV41DsparkContextKvLocalWorkletConfig {

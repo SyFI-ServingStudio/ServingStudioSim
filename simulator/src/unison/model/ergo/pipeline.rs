@@ -7,12 +7,13 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::arch::ergo_vllm_mxfp4_pp::{stage_kv_cache_layout, ErgoPpParallel, ErgoStageLayerCounts};
-use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{DEFAULT_FUSED_AG_MIN_ROWS, DEFAULT_FUSED_RS_MIN_ROWS};
-use crate::arch::kv_layout::PipelineKvShares;
+use crate::unison::model::ergo::config::{DEFAULT_FUSED_AG_MIN_ROWS, DEFAULT_FUSED_RS_MIN_ROWS};
+use crate::contract::kv_layout::PipelineKvShares;
 use crate::common::Fabric;
 use crate::timing::{CostNode, CostTree, FlatCostNode};
 use crate::unison::model::pipeline::{pp_indices, with_slot_offset};
+use crate::unison::model::ergo::config::{ErgoBackends, ErgoModelCfg, KV_BLOCK_TOKENS, POOL0_NULL_BLOCK_BYTES_PER_GPU};
+use crate::contract::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision};
 
 /// 一个 stage。
 pub struct PipelineStage {
@@ -216,4 +217,98 @@ impl IterwiseUnifiedModel for PipelineStage {
     fn num_attn_shards(&self) -> u16 {
         1
     }
+}
+
+/// Parallelism and runtime knobs for Ergo pure-PP (`TP=1, EP=1` per stage).
+#[derive(Clone, Debug)]
+pub struct ErgoPpParallel {
+    pub pp_size: u16,
+    pub gpu_name: String,
+    pub max_model_len: u32,
+    pub max_batch_tokens: u32,
+    pub cudagraph_capture_sizes: Vec<u32>,
+    pub backends: ErgoBackends,
+}
+
+/// Exact layer breakdown of one Ergo pipeline stage `[start, end)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ErgoStageLayerCounts {
+    /// SWA-512 dense layers (layer 0 when `num_dense_blocks == 1`).
+    pub dense_swa: u32,
+    /// Global NoPE dense layers (0 for standard Ergo).
+    pub dense_global: u32,
+    /// SWA-512 MoE layers.
+    pub swa_moe: u32,
+    /// Global NoPE MoE layers.
+    pub global_moe: u32,
+}
+
+impl ErgoStageLayerCounts {
+    pub fn of(layers: (u32, u32), model: &ErgoModelCfg) -> Self {
+        let mut out = Self::default();
+        let every = model.global_attention_every_n_layers.max(1);
+        for layer in layers.0..layers.1 {
+            let is_global = (layer + 1) % every == 0;
+            let is_dense = layer < model.num_dense_blocks;
+            match (is_dense, is_global) {
+                (true, false) => out.dense_swa += 1,
+                (true, true) => out.dense_global += 1,
+                (false, false) => out.swa_moe += 1,
+                (false, true) => out.global_moe += 1,
+            }
+        }
+        out
+    }
+
+    pub fn swa_layers(&self) -> u32 {
+        self.dense_swa + self.swa_moe
+    }
+
+    pub fn global_layers(&self) -> u32 {
+        self.dense_global + self.global_moe
+    }
+
+    pub fn moe_layers(&self) -> u32 {
+        self.swa_moe + self.global_moe
+    }
+
+    pub fn total_layers(&self) -> u32 {
+        self.dense_swa + self.dense_global + self.swa_moe + self.global_moe
+    }
+}
+
+/// Pool 0 KV cache layout for one Ergo PP stage (`TP=1`, 32-token blocks,
+/// 1 Pool 0 null block = `256 KiB/GPU`).
+pub fn stage_kv_cache_layout(model: &ErgoModelCfg, counts: ErgoStageLayerCounts) -> KvCacheLayout {
+    let global_bpt = u64::from(counts.global_layers())
+        * 2
+        * u64::from(model.num_key_value_heads)
+        * u64::from(model.head_dim); // FP8 = 1 B/elem
+    let swa_bpt = u64::from(counts.swa_layers())
+        * 2
+        * u64::from(model.num_key_value_heads)
+        * u64::from(model.head_dim)
+        * 2; // BF16 = 2 B/elem
+
+    let mut layout = KvCacheLayout::new();
+    if global_bpt > 0 {
+        layout = layout.with_part(
+            KvCachePart::per_token("target_global", global_bpt, KvPrecision::FP8_E4M3).sharded(1),
+        );
+    }
+    if swa_bpt > 0 {
+        layout = layout.with_part(
+            KvCachePart::sliding_window(
+                "target_swa",
+                model.local_attention_window,
+                swa_bpt,
+                KvPrecision::BF16,
+            )
+            .sharded(1),
+        );
+    }
+    layout.with_engine(EngineOverhead {
+        block_tokens: Some(KV_BLOCK_TOKENS),
+        fixed_device_bytes: POOL0_NULL_BLOCK_BYTES_PER_GPU,
+    })
 }

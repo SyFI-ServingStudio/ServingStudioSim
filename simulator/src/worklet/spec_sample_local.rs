@@ -29,10 +29,10 @@
 //! (`_post_update_kernel`, `postprocess_mamba_fused_kernel`, ~0.07%) are
 //! explicitly not modeled.
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput};
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 use crate::worklet::glm53_common::{atomic, elementwise, push_or_zero};
 
 #[derive(Clone, Debug)]

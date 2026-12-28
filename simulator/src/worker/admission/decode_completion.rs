@@ -25,8 +25,8 @@
 //! It does not own membership, capacity, or batch composition. The lifecycle
 //! decides *whether* a partition runs decode; this decides *how far* it moves.
 
-use crate::arch::contract::SpeculativeDecodeInput;
 use crate::common::{AcceptanceProfile, DecodingStrategy, RequestId, Time};
+use crate::contract::SpeculativeDecodeInput;
 use crate::worker::kv::IterWorkerKv;
 use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
 use crate::worker::shared::context::WorkerContext;

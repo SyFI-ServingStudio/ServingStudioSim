@@ -61,8 +61,7 @@ impl<K, A, E> PipelineSendGroup for PipelineHeadWorker<K, A, E>
 where
     K: IterWorkerKv,
     A: MicrobatchAdmission<K>,
-    E: IterModelExecution<K, Input = crate::arch::contract::UnifiedArchInput>
-        + PipelineStageExecution,
+    E: IterModelExecution<K, Input = crate::contract::UnifiedArchInput> + PipelineStageExecution,
 {
     fn send_group(&self) -> u16 {
         self.send_gid()

@@ -1119,7 +1119,7 @@ pub struct DsaCpSpec {
     /// arch compiled with `layer_context_parallel: true`.
     #[serde(default)]
     #[param(string, default = "dsa", choices = DSA_CP_SCOPE_CHOICES)]
-    dsa_cp_scope: crate::arch::DsaCpScope,
+    dsa_cp_scope: crate::contract::DsaCpScope,
 }
 
 /// See [`DsaCpSpec::dsa_cp`].
@@ -2669,14 +2669,14 @@ mod tests {
                 threshold_append: 1024,
                 small_max_iterations: 4,
                 copy_reserve_ppm: 50_000,
-                scope: crate::arch::DsaCpScope::Layer,
+                scope: crate::contract::DsaCpScope::Layer,
             }
         );
         // The scope defaults to DSA only.
         let dsa = spec("dsa_cp: cp8_waterfill\ndsa_cp_threshold_append: 1")
             .unwrap()
             .unwrap();
-        assert_eq!(dsa.scope, crate::arch::DsaCpScope::Dsa);
+        assert_eq!(dsa.scope, crate::contract::DsaCpScope::Dsa);
         assert!(serde_yaml::from_str::<DsaCpSpec>("dsa_cp_scope: ffn").is_err());
         assert!(
             spec("dsa_cp: cp8_waterfill\ndsa_cp_threshold_append: 1\ndsa_cp_copy_reserve: 1.0")

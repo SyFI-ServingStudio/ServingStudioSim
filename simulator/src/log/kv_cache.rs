@@ -16,7 +16,7 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::arch::kv_layout::{KvGrowth, ModelRole, PartStorage, RankPlacement};
+use crate::contract::kv_layout::{KvGrowth, ModelRole, PartStorage, RankPlacement};
 use crate::worker::kv::{KvCacheReport, KvOverhead, PartCharge, TiersReport};
 use crate::worker::GpuCluster;
 

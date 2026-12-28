@@ -30,12 +30,14 @@
 
 use std::sync::Arc;
 
-use super::deepseek_v41_common::{
-    compile_serial_copy, eval_or_zero, gated_fanout, placeholder, MhcOverlapBoundary,
-    MhcOverlapBoundaryConfig, MhcOverlapBoundaryResolved, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD,
+use crate::worklet::deepseek_v41_common::{
+    MhcOverlapBoundary, MhcOverlapBoundaryConfig, MhcOverlapBoundaryResolved, compile_serial_copy,
+    gated_fanout,
 };
+use crate::unison::model::deepseek_v41::config::SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD;
+use crate::unison::op::compound::dspark_markov_step::{eval_or_zero, placeholder};
 use crate::common::Fabric;
-use crate::op::Op;
+use crate::unison::op::compound::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::{

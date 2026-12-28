@@ -30,51 +30,52 @@
 //! busiest rank's graph size; past the largest graph every rank runs eager on
 //! its own requests. A rank with nothing scheduled runs the one-request dummy.
 
-use crate::arch::contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
+use crate::contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
 use crate::arch::deepseek_v41_deepinfer_dflash::{
-    graph_for, graph_sizes, DeepInferDflash, DeepInferDflashBackends, DeepInferDflashConfig,
-    DeepInferSampling, DflashShape,
+    DeepInferDflash, DeepInferDflashBackends, DeepInferDflashConfig,
 };
-/// DeepInfer's TileLang `fused_sample`.
-pub(crate) const DEEPINFER_SAMPLE_BACKENDS: &[&str] = &["tilelang"];
-use crate::arch::deepseek_v41_dspark_plumbing::{
-    PlumbingShape, StepPlumbing, StepPlumbingConfig,
+use crate::arch::deepseek_v41_dspark_plumbing::{StepPlumbing, StepPlumbingConfig};
+use crate::unison::model::deepseek_v41::config::{
+    DeepseekV41CudaGraphs, DeepseekV41ModelCfg, DeepseekV41VllmParallel, MAX_NUM_SEQS,
+    kv_cache_layout,
 };
-use crate::arch::deepseek_v41_vllm::{
-    kv_cache_layout, layer_input, prefill_pairs, BoundedReplay, DeepseekV41CudaGraphs,
-    DeepseekV41ModelCfg, DeepseekV41Step, DeepseekV41VllmParallel, GraphMode, LayerInput,
-    MAX_NUM_SEQS,
-};
+use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe as dp_arch;
 use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe::{
-    self as dp_arch, deepinfer_backends, dp_layer_config, labeled_max, mega_ffn_config,
-    normalize_dp_steps, resolve_layer, DeepInferEngine, DeepseekV41DpLayerResolved, DeepseekV41VllmDpConfigs, DeepseekV41VllmDpModel,
-    DeepseekV41VllmDpParallel, DeepseekV41VllmDpResolved, DpLayerBody, DpLayerInput, DpStep,
-    DEEPINFER_BACKTRACKING_TOKENS, DEEPINFER_BLOCK_SIZE, DEEPINFER_GEMM_BACKENDS, DEEPINFER_KV_BACKENDS,
-    DEEPINFER_LM_HEAD_BACKENDS, DEEPINFER_TOPK_BACKENDS,
-    DP_SIZE,
+    DeepseekV41DpLayerResolved, DeepseekV41VllmDpConfigs, DeepseekV41VllmDpModel,
+    DeepseekV41VllmDpResolved, DpLayerBody, deepinfer_backends, dp_layer_config, labeled_max,
+    mega_ffn_config, resolve_layer,
+};
+use crate::unison::model::deepseek_v41::data_parallel::{
+    DEEPINFER_BACKTRACKING_TOKENS, DEEPINFER_BLOCK_SIZE, DEEPINFER_GEMM_BACKENDS,
+    DEEPINFER_KV_BACKENDS, DEEPINFER_LM_HEAD_BACKENDS, DEEPINFER_TOPK_BACKENDS, DP_SIZE,
+    DeepInferEngine, DeepseekV41VllmDpParallel, DpLayerInput, DpStep,
 };
 use crate::arch::deepseek_v41_vllm_dspark::{
-    atomic_elementwise, check_draft, context_kv_config, draft_kind, draft_layer_configs,
-    logits_placeholders, markov_config, widen_replay_scatter, DsparkCfg, LogitsPlaceholders,
-    SampleStage,
+    LogitsPlaceholders, SampleStage, atomic_elementwise, context_kv_config, draft_layer_configs,
+    logits_placeholders, markov_config, widen_replay_scatter,
 };
-use crate::worklet::DeepseekV41AttentionEntry;
-use crate::arch::kv_layout::KvCacheLayout;
-use crate::op::spec::{DsparkMarkovStepConfig, DsparkMarkovStepInput, DsparkMarkovStepOp};
-use crate::op::Op;
+use crate::unison::model::deepseek_v41::dspark::{DsparkCfg, draft_kind};
+use crate::unison::model::deepseek_v41::config::DeepseekV41AttentionEntry;
+use crate::contract::kv_layout::KvCacheLayout;
+use crate::unison::op::compound::dspark_markov_step::{
+    DsparkMarkovStepConfig, DsparkMarkovStepInput, DsparkMarkovStepOp,
+};
+use crate::unison::op::compound::Op;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::{ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput};
 use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
 };
-use crate::worklet::deepseek_v41_common::eval_or_zero;
+use crate::unison::op::compound::dspark_markov_step::eval_or_zero;
 use crate::worklet::{
-    DeepseekV41AttentionTpWorkletInput, DeepseekV41DsparkContextKvLocalWorklet,
-    DeepseekV41DsparkContextKvLocalWorkletConfig, DeepseekV41DsparkContextKvLocalWorkletInput,
-    DeepseekV41DsparkContextKvLocalWorkletResolved, DeepseekV41HeadTpWorklet,
-    DeepseekV41HeadTpWorkletConfig, DeepseekV41HeadTpWorkletInput,
+    DeepseekV41DsparkContextKvLocalWorklet, DeepseekV41DsparkContextKvLocalWorkletConfig,
+    DeepseekV41DsparkContextKvLocalWorkletInput, DeepseekV41DsparkContextKvLocalWorkletResolved,
+    DeepseekV41HeadTpWorklet, DeepseekV41HeadTpWorkletConfig, DeepseekV41HeadTpWorkletInput,
     DeepseekV41HeadTpWorkletResolved, DeepseekV41PrologueTpWorklet,
+};
+use crate::unison::model::deepseek_v41::deepinfer_dflash::{
+    DEEPINFER_SAMPLE_BACKENDS, DflashDeepInfer, RankDraft, draft_rules, normalize_dp_dspark_input,
 };
 
 pub struct DeepseekV41DpDsparkConfigs {
@@ -96,18 +97,6 @@ pub struct DeepseekV41DpDsparkConfigs {
     /// `Some` under `engine: deepinfer`: DeepInfer's DFlash replaces the
     /// vLLM proposer's sample stage, context KV, Markov loop and plumbing.
     pub deepinfer: Option<DflashDeepInferConfigs>,
-}
-
-/// DeepInfer's DFlash options of the DP DSpark arch.
-#[derive(Clone, Copy, Debug)]
-pub struct DflashDeepInfer {
-    /// `dflash_num_extra_experts`: the draft MoE's redundant slots.
-    pub draft_num_redundant_experts: u32,
-    /// `DEEPINFER_CUDAGRAPH_BATCH_SIZE_INTERVAL`.
-    pub graph_interval: u32,
-    /// `DEEPINFER_DFLASH_CUDAGRAPH_BATCH_SIZE_INTERVAL`.
-    pub draft_graph_interval: u32,
-    pub sampling: DeepInferSampling,
 }
 
 #[derive(Clone, Debug)]
@@ -136,7 +125,6 @@ pub struct DeepseekV41DpDsparkResolved {
     deepinfer: Option<DflashDeepInferConfigs>,
 }
 
-/// `target` is lane B's DP expansion; `draft_demand` covers the draft MoE.
 pub fn build_configs(
     model: &DeepseekV41ModelCfg,
     dspark: &DsparkCfg,
@@ -146,14 +134,8 @@ pub fn build_configs(
     draft_tokens: u32,
     dflash: Option<DflashDeepInfer>,
 ) -> std::result::Result<DeepseekV41DpDsparkConfigs, BuildError> {
-    check_draft(dspark, draft_demand, draft_tokens)?;
+    let rules = draft_rules(dspark, parallel, draft_demand, draft_tokens, dflash)?;
     let engine = parallel.deepinfer;
-    if engine.is_some() != dflash.is_some() {
-        return Err(BuildError::FitFailed {
-            kind: "deepseek_v41_vllm_dp_attn_ep_moe_dspark",
-            reason: "the DFlash options come with engine: deepinfer and only with it".into(),
-        });
-    }
     widen_replay_scatter(target.replay.as_mut(), model, dspark);
     // The rank-local recipe, as the DP target's: TP1, experts over the group.
     let local = DeepseekV41VllmParallel {
@@ -183,12 +165,17 @@ pub fn build_configs(
             }
         }
     }
-    let deepinfer = engine.zip(dflash).map(|(engine, dflash)| {
-        let target_graph_sizes =
-            graph_sizes(engine.max_num_seqs * verify_width, dflash.graph_interval);
-        let draft_graph_sizes = graph_sizes(engine.max_num_seqs, dflash.draft_graph_interval);
-        (engine, dflash, target_graph_sizes, draft_graph_sizes)
-    });
+    let deepinfer = engine
+        .zip(dflash)
+        .zip(rules)
+        .map(|((engine, dflash), rules)| {
+            (
+                engine,
+                dflash,
+                rules.target_graph_sizes,
+                rules.draft_graph_sizes,
+            )
+        });
     let max_rank_tokens = match &deepinfer {
         Some((_, _, target_sizes, _)) => parallel
             .max_num_batched_tokens
@@ -327,22 +314,6 @@ struct VllmEdges {
     embedding: Op<ElementwiseKernel>,
     markov: DsparkMarkovStepOp,
     plumbing: StepPlumbing,
-}
-
-/// One rank's draft call.
-#[derive(Clone, Debug)]
-pub(crate) struct RankDraft {
-    /// Verified rows sampled on this rank (0 on an idle rank).
-    pub(crate) logits_rows: u32,
-    /// Decode requests resampled on this rank.
-    pub(crate) decode_requests: u32,
-    /// Target rows this rank scheduled (the context-KV rows).
-    pub(crate) context_tokens: u32,
-    /// Requests the draft graph runs (padded).
-    pub(crate) requests: u32,
-    pub(crate) layer: LayerInput,
-    pub(crate) plumbing: PlumbingShape,
-    pub(crate) dflash: DflashShape,
 }
 
 /// DeepSeek-V4.1-Flash + DSpark, DP4 attention + EP4 experts.
@@ -622,212 +593,6 @@ impl DeepseekV41VllmDpDsparkModel {
     }
 }
 
-/// Split one DP speculative step (one group per rank) into the target's DP
-/// step, each rank's sample/draft shapes, and the draft layers' DP batch.
-pub(crate) fn normalize_dp_dspark_input(
-    graphs: &DeepseekV41CudaGraphs,
-    deepinfer_graphs: Option<&(Vec<u32>, Vec<u32>)>,
-    input: &SpeculativeArchInput,
-    draft_tokens: u32,
-    max_model_len: u32,
-    replay: Option<&BoundedReplay>,
-) -> std::result::Result<(DpStep, Vec<RankDraft>, DpLayerInput), String> {
-    if input.draft_tokens != draft_tokens {
-        return Err(format!(
-            "input draft_tokens {} must match model draft_tokens {draft_tokens}",
-            input.draft_tokens
-        ));
-    }
-    if input.groups.len() != DP_SIZE as usize {
-        return Err(format!(
-            "DP{DP_SIZE} attention takes one group per rank, got {}",
-            input.groups.len()
-        ));
-    }
-    let verify_width = draft_tokens + 1;
-    let mut steps = Vec::with_capacity(input.groups.len());
-    let mut logits_rows = Vec::with_capacity(input.groups.len());
-    for (rank, group) in input.groups.iter().enumerate() {
-        let prefill = prefill_pairs(&group.prefill_chunk_pairs, max_model_len)
-            .map_err(|reason| format!("rank {rank}: {reason}"))?;
-        let mut decode = Vec::with_capacity(group.decode_requests.len());
-        for (index, request) in group.decode_requests.iter().enumerate() {
-            request
-                .check_verify_row(draft_tokens, max_model_len)
-                .map_err(|reason| format!("rank {rank} decode request {index}: {reason}"))?;
-            decode.push((request.query_len, request.kv_len));
-        }
-        let prefill_tokens: u32 = prefill.iter().map(|&(q, _)| q).sum();
-        let decode_tokens: u32 = decode.iter().map(|&(q, _)| q).sum();
-        if group.prefill_tokens != prefill_tokens
-            || group.decode_tokens != decode_tokens
-            || group.batch_tokens != prefill_tokens + decode_tokens
-        {
-            return Err(format!("rank {rank} token accounting is inconsistent"));
-        }
-        logits_rows.push(prefill.len() as u32 + decode_tokens);
-        steps.push(DeepseekV41Step { prefill, decode });
-    }
-    let mut target = normalize_dp_steps(graphs, &steps, verify_width, logits_rows.clone(), replay);
-    if let Some((target_sizes, _)) = deepinfer_graphs {
-        deepinfer_target_graph(&mut target, &steps, verify_width, target_sizes);
-    }
-
-    // Every scheduled request drafts a block; an idle rank runs the dummy's
-    // one request (a one-token context). vLLM ranks agree on the draft
-    // graph; each DeepInfer rank replays the DFlash graph of its own count.
-    let live: Vec<u32> = steps.iter().map(|s| s.request_count().max(1)).collect();
-    let busiest = live.iter().copied().max().unwrap_or(1);
-    let graph = graphs.full_decode_requests(busiest, verify_width);
-    let draft_requests: Vec<(u32, bool)> = live
-        .iter()
-        .map(|&live| match deepinfer_graphs {
-            Some((_, draft_sizes)) => match graph_for(draft_sizes, live) {
-                Some(padded) => (padded, true),
-                None => (live, false),
-            },
-            None => (graph.unwrap_or(live), graph.is_some()),
-        })
-        .collect();
-    let ranks: Vec<RankDraft> = steps
-        .iter()
-        .zip(&live)
-        .zip(&logits_rows)
-        .zip(&target.full.ranks)
-        .zip(&draft_requests)
-        .map(|((((step, &live), &logits), target_rank), &(requests, in_graph))| {
-            let rows = requests * draft_tokens;
-            let contexts: Vec<u32> = if step.request_count() == 0 {
-                vec![1]
-            } else {
-                step.prefill
-                    .iter()
-                    .map(|&(_, context)| context)
-                    .chain(step.decode.iter().map(|&(_, kv)| kv))
-                    .collect()
-            };
-            // Each draft row attends its request's window plus the block before it.
-            let decode_kv_lens = contexts
-                .iter()
-                .flat_map(|&context| {
-                    (0..draft_tokens).map(move |offset| {
-                        context
-                            .saturating_add(offset)
-                            .min(max_model_len.saturating_sub(1))
-                    })
-                })
-                .collect();
-            let plumbing = PlumbingShape {
-                padded_tokens: target_rank.rows,
-                requests: step.request_count(),
-                contexts: step
-                    .prefill
-                    .iter()
-                    .map(|&(_, context)| context)
-                    .chain(step.decode.iter().map(|&(_, kv)| kv))
-                    .collect(),
-                logits_rows: logits,
-                draft_requests: requests,
-                draft_rows: rows,
-            };
-            let dflash = DflashShape {
-                target_rows: target_rank.rows,
-                requests: step.request_count(),
-                logits_rows: logits,
-                draft_requests: requests,
-                draft_rows: rows,
-            };
-            RankDraft {
-                dflash,
-                plumbing,
-                logits_rows: logits,
-                decode_requests: step.decode.len() as u32,
-                context_tokens: if step.request_count() == 0 {
-                    1
-                } else {
-                    step.prefill
-                        .iter()
-                        .chain(&step.decode)
-                        .map(|&(q, _)| q)
-                        .sum()
-                },
-                requests,
-                layer: LayerInput {
-                    rows,
-                    // `_prepare_dflash_inputs_kernel` marks each request's query
-                    // rows non-padding, the idle rank's dummy request included
-                    // (its draft is no `make_dummy` batch); graph slots past
-                    // them are padding.
-                    scheduled_rows: live * draft_tokens,
-                    attention: DeepseekV41AttentionTpWorkletInput {
-                        num_tokens: rows,
-                        prefill_query_context_pairs: Vec::new(),
-                        decode_kv_lens,
-                        aux_stream_live: in_graph,
-                        full_graph: in_graph,
-                        // Draft layers have no `mhc_stream` (`dspark.py:128-138`).
-                        mhc_overlap: false,
-                        write_kv_only: false,
-                        kv_written: false,
-                    },
-                },
-            }
-        })
-        .collect();
-    let draft = DpLayerInput::new(ranks.iter().map(|rank| rank.layer.clone()).collect());
-    Ok((target, ranks, draft))
-}
-
-/// DeepInfer's main graph (`CudaGraphRunner.select`): a decode-only rank
-/// replays the smallest captured row size that holds its rows, independently
-/// of the other ranks; past the largest graph, or in a prompt step, it runs
-/// eager. YoCo truncation is prompt-only, so a decode step has no replay batch.
-fn deepinfer_target_graph(
-    target: &mut DpStep,
-    steps: &[DeepseekV41Step],
-    verify_width: u32,
-    sizes: &[u32],
-) {
-    if steps.iter().any(|step| !step.prefill.is_empty()) {
-        return;
-    }
-    let dummy = vec![(verify_width, verify_width + 1)];
-    let ranks: Vec<(u32, Option<u32>, &[(u32, u32)], bool)> = steps
-        .iter()
-        .map(|step| {
-            let idle = step.decode.is_empty();
-            let decode: &[(u32, u32)] = if idle { &dummy } else { &step.decode };
-            let tokens: u32 = decode.iter().map(|&(q, _)| q).sum();
-            (tokens, graph_for(sizes, tokens), decode, idle)
-        })
-        .collect();
-    let all_graphed = ranks.iter().all(|&(_, rows, _, _)| rows.is_some());
-    target.mode = if all_graphed {
-        GraphMode::Full
-    } else {
-        GraphMode::Eager
-    };
-    target.full = DpLayerInput::new(
-        ranks
-            .iter()
-            .map(|&(tokens, rows, decode, idle)| {
-                let mode = if rows.is_some() {
-                    GraphMode::Full
-                } else {
-                    GraphMode::Eager
-                };
-                let mut layer = layer_input(mode, rows.unwrap_or(tokens), Vec::new(), decode);
-                if idle {
-                    layer.scheduled_rows = 0;
-                }
-                layer
-            })
-            .collect(),
-    );
-    target.replay = None;
-    target.deferred = false;
-}
-
 impl SpeculativeUnifiedModel for DeepseekV41VllmDpDsparkModel {
     fn check_input(&self, batch: &SpeculativeArchInput) -> std::result::Result<(), String> {
         self.normalize(batch).map(|_| ())
@@ -890,12 +655,12 @@ impl SpeculativeUnifiedModel for DeepseekV41VllmDpDsparkModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::deepseek_v41_vllm::GraphMode;
+    use crate::unison::model::deepseek_v41::config::GraphMode;
     use std::path::Path;
 
-    use crate::arch::config::ModelSpec;
-    use crate::arch::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
-    use crate::arch::deepseek_v41_vllm::vllm_default_cudagraph_capture_sizes;
+    use crate::arch_selector::config::ModelSpec;
+    use crate::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
+    use crate::unison::model::deepseek_v41::config::vllm_default_cudagraph_capture_sizes;
 
     const CONFIG: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),

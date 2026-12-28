@@ -24,7 +24,6 @@
 use std::sync::Arc;
 
 use crate::common::Fabric;
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::cache::interp::CoverageFlags;
 use crate::timing::kernels::moe_ep_all_gather::MAX_RANK_TOKENS;
@@ -37,6 +36,7 @@ use crate::timing::kernels::{
 use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge, Probe, SlotInput,
 };
+use crate::unison::op::compound::Op;
 
 /// Every rank stores its rows into its peers' landing rows.
 const PUSH_BACKENDS: &[&str] = &["mnnvl_lamport"];

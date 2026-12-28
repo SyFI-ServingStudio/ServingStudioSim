@@ -4,13 +4,13 @@
 
 use std::sync::Arc;
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, GroupedGemmKernel,
     GroupedGemmKernelConfig, GroupedGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 
 #[derive(Clone, Debug)]
 pub struct NativeMoeExpertComputeLocalWorkletConfig {

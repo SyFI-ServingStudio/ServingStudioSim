@@ -21,10 +21,9 @@
 
 use std::sync::Arc;
 
-use super::deepseek_v41_common::{
-    all_gather_as_all_reduce_bytes, eval_or_zero, nccl_all_gather_proxy, placeholder,
-};
-use crate::op::Op;
+use crate::worklet::deepseek_v41_common::{all_gather_as_all_reduce_bytes, nccl_all_gather_proxy};
+use crate::unison::op::compound::dspark_markov_step::{eval_or_zero, placeholder};
+use crate::unison::op::compound::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     AllReduceKernel, AllReduceKernelConfig, AllReduceKernelInput, ElementwiseKernel,

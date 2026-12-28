@@ -77,18 +77,25 @@ use super::deepseek_v41_deepinfer_kv::{
     DeepseekV41DeepInferKv, DeepseekV41DeepInferKvConfig, DeepseekV41DeepInferKvInput,
     DeepseekV41DeepInferKvResolved,
 };
-use super::deepseek_v41_common::{
-    compile_serial_copy, eval_or_zero, gated_fanout, placeholder, MhcOverlapBoundary,
-    MhcOverlapBoundaryConfig, MhcOverlapBoundaryResolved, MULTI_STREAM_GEMM_TOKEN_THRESHOLD,
+use crate::unison::model::deepseek_v41::config::MULTI_STREAM_GEMM_TOKEN_THRESHOLD;
+use crate::worklet::deepseek_v41_common::{
+    MhcOverlapBoundary, MhcOverlapBoundaryConfig, MhcOverlapBoundaryResolved, compile_serial_copy,
+    gated_fanout,
 };
+use crate::unison::op::compound::dspark_markov_step::{eval_or_zero, placeholder};
 use crate::common::Fabric;
-use crate::op::attention::{
-    DeepseekV41CandidateRole, DeepseekV41DeepInferIndexerOp, DeepseekV41DeepInferIndexerOpConfig,
-    DeepseekV41DeepInferIndexerOpInput, DeepseekV41IndexerOp, DeepseekV41IndexerOpConfig,
-    DeepseekV41IndexerOpInput, DeepseekV41MegaAttnOp, DeepseekV41MegaAttnOpConfig,
-    DeepseekV41MegaAttnOpInput,
+use crate::unison::op::compound::deepseek_v41_indexer::{
+    DeepseekV41CandidateRole, DeepseekV41IndexerOp, DeepseekV41IndexerOpConfig,
+    DeepseekV41IndexerOpInput,
 };
-use crate::op::Op;
+use crate::unison::op::compound::deepseek_v41_deepinfer_indexer::{
+    DeepseekV41DeepInferIndexerOp, DeepseekV41DeepInferIndexerOpConfig,
+    DeepseekV41DeepInferIndexerOpInput,
+};
+use crate::op::attention::{
+    DeepseekV41MegaAttnOp, DeepseekV41MegaAttnOpConfig, DeepseekV41MegaAttnOpInput,
+};
+use crate::unison::op::compound::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     AllReduceFusionKernel, AllReduceFusionKernelConfig, AllReduceFusionKernelInput,
@@ -105,6 +112,10 @@ use crate::timing::kernels::{
 };
 use crate::timing::kernels::mega_mhc::SF_LAYOUT_GEMM;
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::model::deepseek_v41::config::{
+    DeepseekV41AttentionEntry, DeepseekV41AttentionLayer, DeepseekV41AttentionTpWorkletInput,
+    DeepseekV41IndexRole,
+};
 
 /// Layers whose attention entry is the Engram worklet's non-fused pre.
 pub const ENGRAM_LAYERS: [u32; 2] = [1, 14];
@@ -114,38 +125,6 @@ pub const KV_SOURCE_LAYERS: [u32; 4] = [2, 8, 14, 20];
 /// 24/28/32/36 share layer 20's.
 pub const INDEX_SOURCE_LAYERS: [u32; 8] = [2, 8, 14, 20, 24, 28, 32, 36];
 pub const CANDIDATE_WRITER_LAYER: u32 = 20;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeepseekV41AttentionEntry {
-    /// Layer 0: hc-copy expand (`nvidia/model.py:434`) and the non-fused pre
-    /// (`mhc_pre_delayed_tilelang`, `:435`).
-    Layer0Pre,
-    /// Engram layers: the Engram worklet already ran the non-fused pre
-    /// (`nvidia/model.py:480`).
-    AfterEngram,
-    /// One DeepGEMM `mega_mhc` (`nvidia/model.py:497`).
-    FusedPostPre,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeepseekV41IndexRole {
-    None,
-    /// Owns its index K cache: `wk` + K store on top of the Q path.
-    Owner,
-    /// Scores against layer 20's K cache: Q path only.
-    NonOwner,
-}
-
-/// One layer's attention type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeepseekV41AttentionLayer {
-    pub entry: DeepseekV41AttentionEntry,
-    /// 0 (SWA only), 1 or 2.
-    pub compress_ratio: u32,
-    pub kv_source: bool,
-    pub index: DeepseekV41IndexRole,
-    pub candidate: DeepseekV41CandidateRole,
-}
 
 /// The DeepSeek-V4.1-Flash checkpoint's 40-layer schedule: layers 0-1 ratio 0,
 /// 2-19 ratio 2, 20-39 ratio 1.
@@ -323,29 +302,6 @@ pub struct DeepseekV41AttentionTpWorkletResolved {
     pub wo_a: BatchedGemmKernelConfig,
     pub wo_b: SingleGemmKernelConfig,
     pub all_reduce: Option<AllReduceFusionKernelConfig>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct DeepseekV41AttentionTpWorkletInput {
-    /// Rows the dense spine runs (scheduled tokens, CUDA-graph padding included).
-    pub num_tokens: u32,
-    /// `(query_len, context_len)` per prefill request.
-    pub prefill_query_context_pairs: Vec<(u32, u32)>,
-    /// Resident KV length before each one-token decode row.
-    pub decode_kv_lens: Vec<u32>,
-    /// `attention_aux_stream_live(..)`: the stage-B aux stream exists.
-    pub aux_stream_live: bool,
-    /// The forward replays a FULL CUDA graph (decode only): its attention
-    /// metadata, and so the decode segment's launch rows, are `num_tokens`.
-    pub full_graph: bool,
-    /// `mhc_overlap_live(..)`: the entry takes the mHC overlap path.
-    pub mhc_overlap: bool,
-    /// Only the KV-writing launches run (the bounded-replay cut layer's
-    /// `write_kv` over every row).
-    pub write_kv_only: bool,
-    /// The cut layer's `write_kv` already stored this layer's main and index
-    /// KV this step (DeepInfer `store_kv=not yoco_full_kv_stored`).
-    pub kv_written: bool,
 }
 
 pub struct DeepseekV41AttentionTpWorklet {

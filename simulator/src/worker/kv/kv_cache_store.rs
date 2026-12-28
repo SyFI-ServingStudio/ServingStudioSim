@@ -3066,7 +3066,7 @@ mod tests {
 
     use std::sync::Arc;
 
-    use crate::arch::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart};
+    use crate::contract::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart};
     use crate::worker::kv::shared::kv_accounting::{KvAccountingOptions, PrefixResumePoints};
     use crate::worker::kv::StateRetention;
     use crate::worker::shared::advance_scope::AdvanceScope;
@@ -3087,13 +3087,13 @@ mod tests {
         let mut layout = KvCacheLayout::new().with_part(KvCachePart::per_token(
             "gqa",
             1,
-            crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            crate::contract::kv_layout::KvPrecision::FP8_E4M3,
         ));
         if state > 0 {
             layout = layout.with_part(KvCachePart::per_request(
                 "gdn",
                 state,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ));
         }
         let layout = layout.with_engine(EngineOverhead {
@@ -3401,12 +3401,12 @@ mod tests {
                         .with_part(KvCachePart::per_token(
                             "gqa",
                             1,
-                            crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                            crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                         ))
                         .with_part(KvCachePart::per_request(
                             "gdn",
                             STATE_TOKENS,
-                            crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                            crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                         )),
                     KvAccountingOptions {
                         resume_points: Some(PrefixResumePoints::ContextEnd),
@@ -3474,12 +3474,12 @@ mod tests {
                             .with_part(KvCachePart::per_token(
                                 "gqa",
                                 1,
-                                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                             ))
                             .with_part(KvCachePart::per_request(
                                 "gdn",
                                 STATE_TOKENS,
-                                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                             )),
                         KvAccountingOptions {
                             resume_points: Some(PrefixResumePoints::ContextEnd),
@@ -3663,13 +3663,13 @@ mod tests {
             .with_part(KvCachePart::per_token(
                 "global",
                 1,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
             .with_part(KvCachePart::sliding_window(
                 "swa",
                 512,
                 4,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ));
         let accounting = Arc::new(
             KvAccounting::resolve(
@@ -3855,13 +3855,13 @@ mod tests {
                 .with_part(KvCachePart::per_token(
                     "global",
                     1,
-                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                 ))
                 .with_part(KvCachePart::sliding_window(
                     "swa",
                     64,
                     4,
-                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                 ));
             let accounting = Arc::new(
                 KvAccounting::resolve(

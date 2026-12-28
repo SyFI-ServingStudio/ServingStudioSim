@@ -1,6 +1,6 @@
 //! MLA + DSA indexer（一个 TP rank 的头，indexer 每个 rank 一份完整的）。照 `worklet/kimi_k31_local.rs` 的 `KimiMlaAttnLocal`。
 
-use crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark::KimiK31ModelCfg;
+use crate::unison::model::kimi_k31::config::KimiK31ModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;

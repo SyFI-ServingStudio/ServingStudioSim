@@ -6,14 +6,14 @@
 //! 引擎规则在 [`UnisonGlm53FlashDflash2Model::iteration_batch`] 里算好：attention 的行、提交用的请求、draft 三段的行各是一个
 //! named batch。
 
-use crate::arch::contract::{DsaCpFacts, DsaCpScope, SpeculativeArchInput, SpeculativeUnifiedModel};
-use crate::arch::glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2::design_kernels;
-use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::Glm53FlashDpAttnEpParallel;
-use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::kda_cache_group_layers;
-use crate::arch::glm53_flash_vllm_nvfp4_dflash2::{verify_batch, Glm53FlashDflash2Kernels, VLLM_FORK_KERNELS};
-use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
-use crate::arch::weight_layout::WeightLayout;
-use crate::arch::Glm53FlashModelCfg;
+use crate::contract::{DsaCpFacts, DsaCpScope, SpeculativeArchInput, SpeculativeUnifiedModel};
+use crate::unison::model::glm53_flash_dp_ep::config::design_kernels;
+use crate::unison::model::glm53_flash_dp_ep::config::Glm53FlashDpAttnEpParallel;
+use crate::unison::model::glm53_flash_config::kda_cache_group_layers;
+use crate::unison::model::glm53_flash_dp_ep::config::{Glm53FlashDflash2Kernels, VLLM_FORK_KERNELS, verify_batch};
+use crate::contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
+use crate::contract::weight_layout::WeightLayout;
+use crate::unison::model::glm53_flash_config::Glm53FlashModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::{
@@ -33,9 +33,10 @@ use crate::unison::model::query_shard::DEFAULT_MIN_PREFILL_TOKENS;
 use crate::unison::model::glm53_flash_tp::dsa::{DsaKernelPath, PrefillQuerySharding, ShortPrefillAttention};
 use crate::unison::model::glm53_flash_tp::kda::{KdaAttentionBlock, KdaVerify, KdaVerifyMethod};
 use crate::unison::op::dsa::DecodeIndexerPricing;
-use crate::worklet::dflash2_checkpoint::GLM53_FLASH_DFLASH2;
-use crate::worklet::glm53_kda_attn_local::cute_recoverssm_serves;
-use crate::worklet::{Glm53DsaFront, KdaSpecVerify};
+use crate::unison::model::dflash2_draft::checkpoint::GLM53_FLASH_DFLASH2;
+use crate::unison::model::glm53_flash_config::cute_recoverssm_serves;
+use crate::unison::model::glm53_flash_config::Glm53DsaFront;
+use crate::unison::model::glm53_flash_config::KdaSpecVerify;
 
 use super::context_parallel::{self, check_chunks};
 use super::model::{check, check_deployment, shared_backends, sorted_capture_sizes, verify_rank_batches, Glm53FlashDpEp, ServingPath, LOGITS_ROWS, Q_ABSORB_BACKENDS};

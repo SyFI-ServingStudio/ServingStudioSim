@@ -2,13 +2,13 @@
 //! The calling architecture combines complete rank paths and selects the
 //! single-request or segmented graph before charging this worklet.
 
-use crate::op::Op;
 use crate::timing::kernels::engine::KernelSpec;
 use crate::timing::kernels::OfficialDsparkSpec;
 use crate::timing::kernels::{
     OfficialDsparkKernel, OfficialDsparkKernelConfig, OfficialDsparkKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge};
+use crate::unison::op::compound::Op;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]

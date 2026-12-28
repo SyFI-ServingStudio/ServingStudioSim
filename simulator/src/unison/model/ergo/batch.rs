@@ -9,11 +9,10 @@
 //! └─ EXPERT_RANK          MoE 看的批次：每个 EP rank 行数相同，按最忙的组补齐
 //! ```
 
-use crate::arch::contract::{split_short_appends, SpeculativeArchInput, UnifiedArchInput};
-use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{graph_padded, ErgoParallel};
+use crate::contract::{SpeculativeArchInput, UnifiedArchInput, split_short_appends};
+use crate::unison::model::ergo::config::{ErgoParallel, graph_padded};
 use crate::unison::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use crate::unison::model::dspark_draft::with_draft_rows;
-use crate::worklet::split_balanced_decode;
 
 // ───── 批次名 ─────
 pub const EXPERT_RANK: &str = "expert_rank";
@@ -162,4 +161,70 @@ fn check_group(batch: &IterationBatch, max_model_len: u32) -> Result<u64, String
         return Err(format!("batch_tokens {} != prefill+decode rows {rows}", batch.token_count));
     }
     Ok(context_sum)
+}
+
+/// vLLM `flashinfer.py` balanced-decode thresholds for global attention.
+pub const BALANCED_DECODE_MOVE: u64 = 2;
+
+pub const BALANCED_DECODE_TIER0: usize = 1;
+
+pub const BALANCED_DECODE_TIER1: usize = 3;
+
+/// Split global decode request KV lengths into `(main, tier0, tier1)` matching
+/// `vllm/v1/attention/backends/flashinfer.py::plan_balanced_decode`.
+///
+/// A row moves out of `main` when `seq_len > BALANCED_DECODE_MOVE * mean(seq_lens)`
+/// (integer floor mean), capped at `(rows - 1) / BALANCED_DECODE_MOVE` and at
+/// `BALANCED_DECODE_TIER0 + BALANCED_DECODE_TIER1 = 4` longest rows.
+pub fn split_balanced_decode(kv_lens: &[u32]) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let n = kv_lens.len();
+    if n < 3 {
+        return (kv_lens.to_vec(), Vec::new(), Vec::new());
+    }
+    let sum: u64 = kv_lens.iter().map(|&x| u64::from(x)).sum();
+    let max_move = ((n - 1) / (BALANCED_DECODE_MOVE as usize))
+        .min(BALANCED_DECODE_TIER0 + BALANCED_DECODE_TIER1);
+    if max_move == 0 || sum == 0 {
+        return (kv_lens.to_vec(), Vec::new(), Vec::new());
+    }
+    // Condition: len > 2 * (sum / n)  <=>  len * n > 2 * sum.
+    let mut indexed: Vec<(usize, u32)> = kv_lens.iter().copied().enumerate().collect();
+    indexed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut moved_indices = Vec::new();
+    for &(idx, len) in &indexed {
+        if moved_indices.len() >= max_move {
+            break;
+        }
+        if u64::from(len) * (n as u64) > BALANCED_DECODE_MOVE * sum {
+            moved_indices.push((idx, len));
+        } else {
+            break;
+        }
+    }
+    if moved_indices.is_empty() {
+        return (kv_lens.to_vec(), Vec::new(), Vec::new());
+    }
+    let mut is_moved = vec![false; n];
+    for &(idx, _) in &moved_indices {
+        is_moved[idx] = true;
+    }
+    let main: Vec<u32> = kv_lens
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| !is_moved[i])
+        .map(|(_, &len)| len)
+        .collect();
+    let tier0: Vec<u32> = moved_indices
+        .iter()
+        .take(BALANCED_DECODE_TIER0)
+        .map(|&(_, len)| len)
+        .collect();
+    let tier1: Vec<u32> = moved_indices
+        .iter()
+        .skip(BALANCED_DECODE_TIER0)
+        .take(BALANCED_DECODE_TIER1)
+        .map(|&(_, len)| len)
+        .collect();
+    (main, tier0, tier1)
 }

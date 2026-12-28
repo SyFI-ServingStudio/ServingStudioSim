@@ -51,8 +51,8 @@
 
 use std::sync::Arc;
 
-use crate::arch::contract::AttnLayerwiseModel;
 use crate::common::{IdMap, PoolId, RequestId, SharedRequests, Time, WorkerId};
+use crate::contract::AttnLayerwiseModel;
 use crate::worker::{
     build_afd_attention_worker, AfdAttnWorker, AttnWorkerEvent, AttnWorkerMsg, DisaggAttnWorker,
     FfnPullSource, FfnTask, FfnTaskKind, FfnWorkerEvent, SharedGpuCluster, WorkerConfig,

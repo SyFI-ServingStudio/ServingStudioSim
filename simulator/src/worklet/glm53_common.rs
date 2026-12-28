@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernelConfig, Fp8PerTokenGroupQuantKernel, Fp8PerTokenGroupQuantKernelConfig,
@@ -13,6 +12,7 @@ use crate::timing::kernels::{
 use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge, Probe, SlotInput,
 };
+use crate::unison::op::compound::Op;
 
 /// The value a backend property takes on every candidate of `op`, as built:
 /// after any run-config `backends` override replaced the arch's list. The

@@ -5,6 +5,7 @@
 
 use crate::op::attention::DsaIndexerDecodeInput;
 use crate::timing::Dim;
+use crate::unison::model::glm52::batch::{Glm52DsaAttnLocalDecodeInput, Glm52DsaAttnLocalInput};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Glm52DsaAttnTpPartition {
@@ -40,25 +41,6 @@ pub(crate) fn resolve_glm52_dsa_attn_tp_partition(
         o_proj_k: attention_heads_per_rank.clone() * v_head_dim.clone(),
         attention_heads_per_rank,
     })
-}
-
-#[derive(Clone, Debug)]
-pub struct Glm52DsaAttnLocalDecodeInput {
-    pub batch_size: u32,
-    pub context_len: u32,
-    /// Exact per-request KV lengths when production metadata is available.
-    pub context_lens: Option<Vec<u32>>,
-    pub requires_padding: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Glm52DsaAttnLocalInput {
-    pub num_new_tokens: u32,
-    pub prefill_query_cache_pairs: Vec<(u32, u32)>,
-    pub decode: Option<Glm52DsaAttnLocalDecodeInput>,
-    /// The indexer's prefill gather / logits / top-k pairs when they differ
-    /// from `prefill_query_cache_pairs` ([`crate::op::attention::DsaIndexerInput::logits_pairs`]).
-    pub indexer_logits_pairs: Option<Vec<(u32, u32)>>,
 }
 
 #[derive(Debug)]

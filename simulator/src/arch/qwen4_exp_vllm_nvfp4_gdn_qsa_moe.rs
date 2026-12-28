@@ -37,18 +37,9 @@
 
 use anyhow::Result;
 
-use crate::arch::contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
-use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::graph_padded_tokens;
-use crate::arch::kv_layout::{
-    gqa_kv_bytes_per_token, hybrid_attention_block_tokens, EngineOverhead, KvCacheLayout,
-    KvCachePart, KvElements, KvPrecision, ModelRole,
-};
-pub use crate::arch::qwen4_exp_model_cfg::{PleTableResidency, Qwen4ExpCacheDtype};
-use crate::arch::qwen4_exp_model_cfg::{Qwen4ExpMixer, Qwen4ExpModelCfg};
-use crate::op::attention::ring_tokens;
-use crate::op::Op;
+use crate::contract::kv_layout::KvCacheLayout;
+use crate::contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
 use crate::timing::bridge::DType;
-use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, EmbeddingRowGatherKernel,
     EmbeddingRowGatherKernelConfig, EmbeddingRowGatherKernelInput,
@@ -57,6 +48,13 @@ use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
 };
+use crate::unison::model::glm53_flash_config::graph_padded_tokens;
+use crate::unison::model::qwen4_exp::config::{
+    kv_cache_layout, Qwen4ExpDemand, Qwen4ExpVllmParallel, ACTIVATION_DTYPE,
+};
+pub use crate::unison::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpCacheDtype};
+use crate::unison::model::qwen4_exp::config::{Qwen4ExpMixer, Qwen4ExpModelCfg};
+use crate::unison::op::compound::Op;
 use crate::worklet::bf16_gated_shared_expert_local::Bf16GatedSharedExpertLocalWorkletConfig;
 use crate::worklet::engine_prep_local::{
     EnginePrepLocalWorklet, EnginePrepLocalWorkletConfig, EnginePrepLocalWorkletInput,
@@ -102,10 +100,6 @@ use crate::worklet::vllm_qsa_attn_local::{
 };
 
 const ARCH_KIND: &str = "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative";
-const ACTIVATION_DTYPE: DType = DType::Bf16;
-/// The attention kernel block the hybrid block is a multiple of
-/// (`MultipleOf(16)`, `qsa.py:434-442`).
-const KERNEL_BLOCK_TOKENS: u64 = 16;
 /// `VocabParallelEmbedding` keeps the vocabulary in HBM.
 const DEVICE: &str = "device";
 
@@ -145,20 +139,6 @@ const NVFP4_GROUP_SIZE: u32 = 16;
 const ROUTING_METHOD: &str = "renormalize_naive";
 const INT32_BYTES: u32 = 4;
 const INT64_BYTES: u32 = 8;
-
-/// Deployment layout: one GPU, MTP drafting.
-#[derive(Clone, Debug)]
-pub struct Qwen4ExpVllmParallel {
-    pub max_model_len: u32,
-    pub gpu_name: String,
-    /// vLLM `--cudagraph-capture-sizes`; empty runs eager (no padding).
-    pub cudagraph_capture_sizes: Vec<u32>,
-    /// MTP `num_speculative_tokens`.
-    pub draft_tokens: u32,
-    pub kv_cache_dtype: Qwen4ExpCacheDtype,
-    pub indexer_kv_dtype: Qwen4ExpCacheDtype,
-    pub ple_table_residency: PleTableResidency,
-}
 
 /// A run of layers with one identical shape, folded by `Scale{n}`.
 #[derive(Clone, Debug, PartialEq)]
@@ -256,14 +236,6 @@ pub struct Qwen4ExpVllmConfigs {
     pub mtp_moe: VllmFp8MoeSharedStreamLocalWorkletConfig,
     pub mtp_moe_recurrent: VllmFp8MoeSharedStreamLocalWorkletConfig,
     pub prep: EnginePrepLocalWorkletConfig,
-}
-
-/// Routed demand per MoE callable: the body at the verify width, the MTP
-/// layer at the verify width (step 0) and at one row (recurrent passes).
-pub struct Qwen4ExpDemand {
-    pub body: ExpertDemand,
-    pub mtp: ExpertDemand,
-    pub mtp_recurrent: ExpertDemand,
 }
 
 pub fn build_configs(
@@ -528,121 +500,6 @@ pub fn build_configs(
         model: model.clone(),
         parallel: parallel.clone(),
     })
-}
-
-/// One request's cache in vLLM's hybrid allocator, and the hybrid block.
-///
-/// The block is the smallest multiple of the attention kernel block whose QSA
-/// KV page holds the largest mamba page (the GDN state, `conv_kernel - 1 + k`
-/// conv taps plus the SSM state). Every KV-cache group shares one block-id
-/// pool whose stride is the widest group's page: the QSA layers' KV and
-/// compressed index keys (the target's and the MTP layer's). The GDN layers
-/// split into groups of at most that many layers, each spending one stride
-/// per block; the PLE conv state and the raw-key ring (never prefix-cached)
-/// take a stride each. A recurrent state keeps `1 + k` blocks (the running
-/// state and one per speculative token); L5 adds align mode's previous-step
-/// block to vLLM's concurrency estimate only, since a running request frees
-/// it the step after it crosses a block.
-pub(crate) fn kv_cache_layout(
-    model: &Qwen4ExpModelCfg,
-    parallel: &Qwen4ExpVllmParallel,
-) -> (KvCacheLayout, u32) {
-    let act = u64::from(ACTIVATION_DTYPE.size_bytes());
-    let k = u64::from(parallel.draft_tokens);
-    let attn_layers = u64::from(model.layer_count(Qwen4ExpMixer::Qsa) + model.mtp_layers);
-    let gdn_layers = u64::from(model.layer_count(Qwen4ExpMixer::Gdn));
-    let ple_layers = model.ple_layers.len() as u64;
-    let ratio = u64::from(model.indexer_compress_ratio);
-    let kv_page = gqa_kv_bytes_per_token(
-        1,
-        u64::from(model.qsa_kv_heads),
-        u64::from(model.qsa_head_dim),
-        u64::from(model.qsa_head_dim),
-        u64::from(parallel.kv_cache_dtype.dtype().size_bytes()),
-    );
-    // FP8 index keys carry no scales (`indexer_qsa.py:147-175`).
-    let index_entry = u64::from(model.indexer_kv_heads * model.indexer_head_dim)
-        * u64::from(parallel.indexer_kv_dtype.dtype().size_bytes());
-    let gdn_state =
-        u64::from(model.gdn_conv_channels()) * (u64::from(model.gdn_conv_kernel - 1) + k) * act
-            + u64::from(model.gdn_value_heads * model.gdn_key_head_dim * model.gdn_value_head_dim)
-                * u64::from(model.gdn_state_dtype.size_bytes());
-    let ple_state = u64::from(model.hc_count * model.hidden)
-        * (u64::from(model.ple_conv_state_len()) + k)
-        * act;
-    let block_tokens =
-        hybrid_attention_block_tokens(KERNEL_BLOCK_TOKENS, gdn_state.max(ple_state), kv_page);
-    let block = u64::from(block_tokens);
-    let stride = attn_layers * (block * kv_page + block.div_ceil(ratio) * index_entry);
-    // The raw-key ring, BF16 (`common/qsa_cache.py` `CircularBufferSpec`).
-    let ring = u64::from(ring_tokens(
-        model.indexer_compress_ratio,
-        parallel.draft_tokens,
-    )) * u64::from(model.indexer_head_dim)
-        * act;
-    let copies = 1 + parallel.draft_tokens;
-    // The MTP layer is a QSA layer paged with the target's.
-    let qsa_model = if model.mtp_layers > 0 {
-        ModelRole::TargetAndDraft
-    } else {
-        ModelRole::Target
-    };
-    let mut layout = KvCacheLayout::new()
-        .with_part(
-            KvCachePart::per_token(
-                "qsa_kv",
-                attn_layers * kv_page,
-                KvPrecision::of(parallel.kv_cache_dtype.dtype()),
-            )
-            .held_by(qsa_model),
-        )
-        .with_part(
-            KvCachePart::compressed(
-                "qsa_index",
-                model.indexer_compress_ratio,
-                attn_layers * index_entry,
-                KvPrecision::of(parallel.indexer_kv_dtype.dtype()),
-            )
-            .held_by(qsa_model),
-        )
-        .with_part(
-            KvCachePart::per_request(
-                "qsa_ring",
-                attn_layers * ring,
-                KvPrecision::of(ACTIVATION_DTYPE),
-            )
-            .held_by(qsa_model)
-            .padded_to(stride)
-            .not_prefix_reusable(),
-        )
-        .with_part(
-            KvCachePart::per_request(
-                "gdn_state",
-                gdn_layers * gdn_state,
-                KvPrecision::mixed(&[
-                    ("ssm state", KvElements::of(model.gdn_state_dtype)),
-                    ("conv window", KvElements::of(ACTIVATION_DTYPE)),
-                ]),
-            )
-            .padded_to(gdn_layers.div_ceil(attn_layers) * stride)
-            .with_copies(copies),
-        );
-    if ple_layers > 0 {
-        layout = layout.with_part(
-            KvCachePart::per_request(
-                "ple_conv",
-                ple_layers * ple_state,
-                KvPrecision::of(ACTIVATION_DTYPE),
-            )
-            .padded_to(ple_layers.div_ceil(attn_layers) * stride)
-            .with_copies(copies),
-        );
-    }
-    let layout = layout.with_engine(EngineOverhead {
-        block_tokens: Some(block_tokens),
-        fixed_device_bytes: 0,
-    });
-    (layout, block_tokens)
 }
 
 #[derive(Clone, Debug)]
@@ -1483,8 +1340,10 @@ fn fit_failed(reason: impl Into<String>) -> BuildError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
+    use crate::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
+    use crate::timing::expert_demand::ExpertDemand;
     use crate::timing::routing::RoutingDistribution;
+    use crate::unison::model::qwen4_exp::config::Qwen4ExpCacheDtype;
     use std::path::Path;
 
     fn model_cfg() -> Qwen4ExpModelCfg {

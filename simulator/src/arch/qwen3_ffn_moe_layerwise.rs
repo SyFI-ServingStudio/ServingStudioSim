@@ -45,11 +45,9 @@
 
 use std::sync::Arc;
 
-use crate::arch::contract::{FfnArchInput, FfnLayerwiseModel};
-use crate::arch::moe_model_cfg::MoeModelCfg;
 use crate::common::Fabric;
-use crate::op::moe::{MoeCombineOp, MoeDispatchOp, MoeNetConfig, MoeNetInput, Placement};
-use crate::op::Op;
+use crate::contract::{FfnArchInput, FfnLayerwiseModel};
+use crate::op::moe::{MoeCombineOp, MoeDispatchOp};
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, RmsNormKernel,
     RmsNormKernelConfig, RmsNormKernelInput, SingleGemmKernel, SingleGemmKernelConfig,
@@ -60,6 +58,10 @@ use crate::timing::{
     BuildError, CostManifestDoc, CostNode, CostTree, CostTreeBuilder, Dim, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
 };
+use crate::unison::model::qwen3_moe::config::MoeModelCfg;
+use crate::unison::model::qwen3_moe::config::Qwen3FfnMoeParallel;
+use crate::unison::op::compound::moe_p2p::{MoeNetConfig, MoeNetInput, Placement};
+use crate::unison::op::compound::Op;
 use crate::worklet::{
     uniform_local_ppm, NativeMoeExpertComputeLocalWorklet,
     NativeMoeExpertComputeLocalWorkletConfig, NativeMoeExpertComputeLocalWorkletInput,
@@ -120,20 +122,6 @@ const P2P_BACKENDS: &[&str] = &["nccl", "nvshmem"];
 const TP_FABRIC: Fabric = Fabric::Nvlink;
 const MOE_INTRA_FABRIC: Fabric = Fabric::Nvlink;
 const MOE_INTER_FABRIC: Fabric = Fabric::Infiniband;
-
-/// FFN-side numeric parallel input. `attn_tp_size` drives the dense qkv / o_proj
-/// per-rank shape (must match the paired attn arch) AND the MoE combine residing-
-/// group width — a token resides on its qkv/o_proj TP group (post-allreduce every
-/// `attn_tp_size` rank holds it), so combine fans the reduced output back to all of
-/// them; `ep_size` is the expert-parallel width; `nvl_num_gpu` partitions the EP
-/// ranks into NVL domains.
-#[derive(Clone, Debug)]
-pub struct Qwen3FfnMoeParallel {
-    pub attn_tp_size: u16,
-    pub ep_size: u16,
-    pub nvl_num_gpu: u16,
-    pub gpu_name: String,
-}
 
 /// Raw worklet/op configs for the ffn side. `num_dp_groups = ep_size / attn_tp_size`
 /// is carried for the per-DP-shard fan-out (pre_attn / post_attn / local_reduce).

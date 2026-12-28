@@ -1,9 +1,9 @@
 //! KDA（Kimi Delta Attention）子层：`worklet/glm53_kda_attn_local.rs` 的 DSL 版本，一个 TP rank 的视角。
 
-use crate::arch::Glm53FlashModelCfg;
+use crate::unison::model::glm53_flash_config::Glm53FlashModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
-use crate::arch::kv_layout::{KvElements, KvPrecision};
+use crate::contract::kv_layout::{KvElements, KvPrecision};
 use crate::unison::batch::{BatchPredicate, IterationBatch, RowCountSource};
 use crate::unison::config_constants::ConfigConstants;
 use crate::unison::dsl::{self, Approximation, Extent, Tensor};

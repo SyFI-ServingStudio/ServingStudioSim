@@ -1,12 +1,11 @@
 //! One physical official verify FFN node per target layer and device role.
 
 mod routing;
-pub use routing::{OfficialFfnRouting, RouterGeometry};
+pub use crate::unison::model::minimax_m4::official::routing::{OfficialFfnRouting, RouterGeometry};
 
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     OfficialTargetMoeKernel, OfficialTargetMoeKernelConfig, OfficialTargetMoeKernelInput,
@@ -15,6 +14,7 @@ use crate::timing::slot_input::OfficialMoeLayersLog;
 use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge,
 };
+use crate::unison::op::compound::Op;
 
 pub struct MinimaxM4OfficialFfnConfig {
     pub backends: Vec<&'static str>,

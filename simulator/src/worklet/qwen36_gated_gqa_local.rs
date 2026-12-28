@@ -8,13 +8,9 @@
 
 use std::sync::Arc;
 
-use crate::op::attention::{
-    FlashInferAttentionConfig, FlashInferAttentionInput, FlashInferAttentionOp,
-};
 use crate::op::gemm::{
     SingleFp8GemmWithQuantConfig, SingleFp8GemmWithQuantInput, SingleFp8GemmWithQuantOp,
 };
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
@@ -23,6 +19,10 @@ use crate::timing::kernels::{
     SingleGemmKernelConfig,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::flashinfer_attention::{
+    FlashInferAttentionConfig, FlashInferAttentionInput, FlashInferAttentionOp,
+};
+use crate::unison::op::compound::Op;
 
 const HIDDEN: u32 = 2048;
 const NUM_QO_HEADS: u32 = 16;

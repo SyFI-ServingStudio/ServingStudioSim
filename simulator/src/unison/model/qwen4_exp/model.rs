@@ -1,9 +1,9 @@
 //! 整个 forward、每个 kernel 的默认 backend，和接到 Sim 的 `SpeculativeUnifiedModel`。
 
-use crate::arch::contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
-use crate::arch::kv_layout::KvCacheLayout;
-use crate::arch::qwen4_exp_model_cfg::{PleTableResidency, Qwen4ExpMixer, Qwen4ExpModelCfg};
-use crate::arch::qwen4_exp_vllm_nvfp4_gdn_qsa_moe::{kv_cache_layout, Qwen4ExpDemand, Qwen4ExpVllmParallel};
+use crate::contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
+use crate::contract::kv_layout::KvCacheLayout;
+use crate::unison::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpMixer, Qwen4ExpModelCfg};
+use crate::unison::model::qwen4_exp::config::{Qwen4ExpDemand, Qwen4ExpVllmParallel, kv_cache_layout};
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::{

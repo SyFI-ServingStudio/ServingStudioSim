@@ -49,18 +49,16 @@
 
 use std::sync::Arc;
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::kv_layout::{
+use crate::common::Fabric;
+use crate::contract::kv_layout::{
     gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart, KvPrecision,
 };
-use crate::arch::moe_model_cfg::MoeModelCfg;
-use crate::arch::weight_layout::WeightLayout;
-use crate::common::Fabric;
+use crate::contract::weight_layout::WeightLayout;
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::op::gemm::{
     SingleFp8GemmWithQuantConfig, SingleFp8GemmWithQuantInput, SingleFp8GemmWithQuantOp,
 };
-use crate::op::moe::{MoeDispatchOp, MoeNetConfig, MoeNetInput, Placement};
-use crate::op::Op;
+use crate::op::moe::MoeDispatchOp;
 use crate::timing::kernels::{
     AllReduceKernel, AllReduceKernelConfig, AllReduceKernelInput, AllReduceResidualRmsNormKernel,
     AllReduceResidualRmsNormKernelConfig, AllReduceResidualRmsNormKernelInput,
@@ -74,6 +72,10 @@ use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, DType, Dim, Evaluator,
     FlatCostNode, LeafMetrics, PerfApiBridge, SlotInput,
 };
+use crate::unison::model::qwen3_moe::config::MoeModelCfg;
+use crate::unison::model::qwen3_moe::config::Qwen3VllmMoeParallel;
+use crate::unison::op::compound::moe_p2p::{MoeNetConfig, MoeNetInput, Placement};
+use crate::unison::op::compound::Op;
 use crate::worklet::{
     MoeExpertComputeLocalWorklet, MoeExpertComputeLocalWorkletConfig,
     MoeExpertComputeLocalWorkletInput, MoeExpertComputeLocalWorkletResolved,
@@ -105,20 +107,6 @@ const VLLM_MOE_ALLREDUCE_BACKENDS: &[&str] = &["nccl"];
 const TP_FABRIC: Fabric = Fabric::Nvlink;
 const MOE_INTRA_FABRIC: Fabric = Fabric::Nvlink;
 const MOE_INTER_FABRIC: Fabric = Fabric::Infiniband;
-
-/// This arch's numeric parallel input. attention TP × num_dp_groups together
-/// span the replica (= ep_size GPUs); `hp_size` controls the MoE
-/// `ReplicatedHeadParallel` placement (the residing-set width on the FFN side);
-/// `nvl_num_gpu` partitions the `ep_size` ranks into NVL domains for the MoE
-/// dispatch/combine intra/inter split.
-#[derive(Clone, Debug)]
-pub struct Qwen3VllmMoeParallel {
-    pub attn_tp_size: u16,
-    pub ep_size: u16,
-    pub hp_size: u16,
-    pub nvl_num_gpu: u16,
-    pub gpu_name: String,
-}
 
 /// Raw worklet/op configs. `attn_block` bakes `attn_tp_size`; the MoE
 /// worklets / ops bake their per-rank shape. The DP degree

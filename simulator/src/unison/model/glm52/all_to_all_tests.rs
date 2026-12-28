@@ -1,10 +1,11 @@
 //! all-to-all 部署（H200）对照手写 arch，规则同 [`super::tests`]。
 
-use crate::arch::build::resolve_routing_source;
-use crate::arch::config::RoutingKind;
-use crate::arch::contract::ArchGroupInput;
-use crate::arch::glm52_model_cfg::{Glm52ModelCfg, Glm52MtpMode};
-use crate::arch::glm52_vllm_dsa_moe::{self as original, Glm52VllmDsaMoeParallel};
+use crate::arch_selector::routing::resolve_routing_source;
+use crate::arch_selector::config::RoutingKind;
+use crate::contract::ArchGroupInput;
+use crate::unison::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
+use crate::arch::glm52_vllm_dsa_moe as original;
+use crate::unison::model::glm52::all_to_all_rules::Glm52VllmDsaMoeParallel;
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
 use crate::unison::model::arch_comparison::{config_file, contexts, group, hub_file, comparison_bridge, ComparedDeployment};

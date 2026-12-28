@@ -11,14 +11,19 @@
 //! - [`sglang_tensor_parallel`]：SGLang 的 TP，每个 GPU 有全部专家、各切一段宽度（`arch/glm52_sglang_nvfp4_tp_dsa_moe.rs`），可以带 MTP 层。
 
 pub mod all_to_all;
+pub mod all_to_all_rules;
 pub mod attention;
 pub mod batch;
+pub mod config;
 pub mod data_parallel;
+pub mod data_parallel_rules;
 pub mod ffn;
 mod mtp;
 pub mod pipeline;
+pub mod sglang_rules;
 pub mod sglang_tensor_parallel;
 pub mod tensor_parallel;
+pub mod vllm_rules;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

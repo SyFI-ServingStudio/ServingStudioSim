@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use crate::op::attention::vllm_prefill_chunks::{build_packed_topk, eval_chunk_topk, plan_prefill_chunks, PrefillChunk, VllmPrefillBudget};
+use crate::unison::op::compound::vllm_prefill_chunks::{PrefillChunk, VllmPrefillBudget, build_packed_topk, eval_chunk_topk, plan_prefill_chunks};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::dsa_sparse_mla_attention::ValidCountsPattern;
 use crate::timing::slot_input::{DsaIndexerPrefillLog, DsaSparseMlaDecodeLog, DsaSparseMlaPrefillLog};

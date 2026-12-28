@@ -5,16 +5,17 @@ use std::path::Path;
 use serde_json::json;
 
 use super::*;
-use crate::arch::build::resolve_routing_source;
-use crate::arch::contract::{ArchGroupInput, AttnArchInput, AttnLayerwiseModel, FfnArchInput, FfnLayerwiseModel, IterwiseUnifiedModel};
-use crate::arch::moe_model_cfg::MoeModelCfg;
+use crate::arch_selector::routing::resolve_routing_source;
+use crate::contract::{ArchGroupInput, AttnArchInput, AttnLayerwiseModel, FfnArchInput, FfnLayerwiseModel, IterwiseUnifiedModel};
+use crate::unison::model::qwen3_moe::config::MoeModelCfg;
 use crate::arch::{qwen3_attn_layerwise, qwen3_ffn_moe_layerwise, qwen3_fp8_ffn_moe_layerwise, qwen3_moe_dp_attn_ep_ffn, qwen3_moe_fp8_dp_attn_ep_ffn, qwen3_vllm_moe_dp_attn_ep_ffn};
-use crate::arch::config::RoutingKind;
+use crate::arch_selector::config::RoutingKind;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::{CostManifestDoc, CostManifestSection, CostTree, LeafMetrics, PerfApiBridge, SlotInput};
 use crate::unison::model::arch_comparison::{comparison_bridge, contexts, group, hub_file, iteration, iterwise_answers, median_eval_us, missing_profile_rows, section_evaluated, tree_from, Evaluated};
 use crate::unison::model::golden::Golden;
 use crate::unison::model::iterwise::UnisonIterwiseModel;
+use crate::unison::model::qwen3_moe::config as qwen3_moe_config;
 
 const GPU: &str = "NVIDIA H200";
 const POPULARITY: &str = "c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/capture/20260803/popularity.json";
@@ -75,7 +76,7 @@ fn pairs(with_popularity: bool, bridge: &PerfApiBridge) -> Vec<Pair> {
             let gpu_name = GPU.to_string();
             macro_rules! pair {
                 ($original:ident, $parallel:ident, $build:ident) => {{
-                    let parallel = $original::$parallel { attn_tp_size, ep_size, hp_size, nvl_num_gpu, gpu_name };
+                    let parallel = crate::unison::model::qwen3_moe::config::$parallel { attn_tp_size, ep_size, hp_size, nvl_num_gpu, gpu_name };
                     let before = $original::build("qwen".into(), $original::resolve_configs(&$original::build_configs(&model, &parallel, &routing)), bridge).unwrap();
                     let tree = before.cost_tree();
                     (Box::new(before) as Box<dyn IterwiseUnifiedModel>, tree, iterwise::$build("qwen".into(), &model, &parallel, &routing, bridge).unwrap())
@@ -107,7 +108,7 @@ fn batches() -> Vec<(&'static str, Vec<ArchGroupInput>)> {
 fn batches_around_the_fused_limit() -> Vec<(String, Vec<ArchGroupInput>)> {
     let limit = {
         let model = model(true);
-        let parallel = qwen3_vllm_moe_dp_attn_ep_ffn::Qwen3VllmMoeParallel { attn_tp_size: 4, ep_size: 4, hp_size: 1, nvl_num_gpu: 4, gpu_name: GPU.into() };
+        let parallel = qwen3_moe_config::Qwen3VllmMoeParallel { attn_tp_size: 4, ep_size: 4, hp_size: 1, nvl_num_gpu: 4, gpu_name: GPU.into() };
         qwen3_vllm_moe_dp_attn_ep_ffn::resolve_configs(&qwen3_vllm_moe_dp_attn_ep_ffn::build_configs(&model, &parallel, &uniform(&model))).moe_combine_max_fused_tokens
     };
     [limit - 1, limit, limit + 1].map(|tokens| (format!("{tokens} 行（上限 {limit}）"), vec![group(&[(0, tokens - 5)], &contexts(5, 3000))])).to_vec()
@@ -174,7 +175,7 @@ const ATTENTION_DEPLOYMENTS: [(bool, u16); 5] = [(false, 2), (false, 4), (true, 
 const FFN_DEPLOYMENTS: [(bool, u16, u16); 6] = [(false, 4, 8), (true, 2, 8), (true, 4, 8), (true, 4, 4), (true, 1, 4), (false, 4, 4)];
 
 fn attention_pair(fp8: bool, attn_tp_size: u16, bridge: &PerfApiBridge) -> [Box<dyn AttnLayerwiseModel>; 2] {
-    let (model, parallel) = (model(fp8), qwen3_attn_layerwise::Qwen3AttnParallel { attn_tp_size, gpu_name: GPU.into() });
+    let (model, parallel) = (model(fp8), qwen3_moe_config::Qwen3AttnParallel { attn_tp_size, gpu_name: GPU.into() });
     let configs = qwen3_attn_layerwise::build_configs(&model, &parallel);
     [Box::new(qwen3_attn_layerwise::build("qwen".into(), qwen3_attn_layerwise::resolve_configs(&configs), bridge).unwrap()),
         Box::new(layerwise::build_attention("qwen".into(), &model, &parallel, bridge).unwrap())]
@@ -187,7 +188,7 @@ fn ffn_pair(fp8: bool, attn_tp_size: u16, ep_size: u16, random_routing: bool, br
     let (nvl_num_gpu, gpu_name) = (ep_size, GPU.to_string());
     macro_rules! pair {
         ($original:ident, $parallel:ident, $build:ident) => {{
-            let parallel = $original::$parallel { attn_tp_size, ep_size, nvl_num_gpu, gpu_name };
+            let parallel = crate::unison::model::qwen3_moe::config::$parallel { attn_tp_size, ep_size, nvl_num_gpu, gpu_name };
             let configs = $original::build_configs(&model, &parallel, &routing);
             [Box::new($original::build("qwen".into(), $original::resolve_configs(&configs), bridge).unwrap()), Box::new(layerwise::$build("qwen".into(), &model, &parallel, &routing, bridge).unwrap())]
         }};

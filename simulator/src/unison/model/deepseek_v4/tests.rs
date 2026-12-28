@@ -5,9 +5,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use super::model::{DeepseekV4Model, Deployment};
-use crate::arch::config::ModelSpec;
-use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::deepseek_v4_vllm::{self as arch, DeepseekV4ModelCfg, DeepseekV4VllmModel, DeepseekV4VllmParallel};
+use crate::arch_selector::config::ModelSpec;
+use crate::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
+use crate::arch::deepseek_v4_vllm as arch;
+use crate::unison::model::deepseek_v4::config::{DeepseekV4ModelCfg, DeepseekV4VllmParallel};
+use crate::arch::deepseek_v4_vllm::DeepseekV4VllmModel;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::PerfApiBridge;
 use crate::unison::batch::IterationBatch;
@@ -140,7 +142,7 @@ fn popularity() -> RoutingDistribution {
         .or_else(|_| std::env::var("HF_HOME").map(|home| format!("{home}/hub")))
         .unwrap_or_else(|_| format!("{}/.cache/huggingface/hub", std::env::var("HOME").unwrap()));
     let path = format!("{hub_cache}/datasets--UW-SyFI--servingstudio-workload/snapshots/c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/deepseek_v4_flash/vllm/shape_grid_128/capture/20260822/popularity.json");
-    crate::arch::build::resolve_routing_source(crate::arch::config::RoutingKind::Popularity, None, 256, 4, 43, 6, Some(&path)).unwrap()
+    crate::arch_selector::routing::resolve_routing_source(crate::arch_selector::config::RoutingKind::Popularity, None, 256, 4, 43, 6, Some(&path)).unwrap()
 }
 
 #[test]

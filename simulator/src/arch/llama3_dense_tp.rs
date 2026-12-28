@@ -21,14 +21,12 @@
 
 use std::sync::Arc;
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::kv_layout::{
+use crate::common::Fabric;
+use crate::contract::kv_layout::{
     gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart, KvPrecision,
 };
-use crate::arch::model_cfg::ModelCfg;
-use crate::arch::weight_layout::WeightLayout;
-use crate::common::Fabric;
-use crate::op::Op;
+use crate::contract::weight_layout::WeightLayout;
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, RmsNormKernel,
     RmsNormKernelConfig, RmsNormKernelInput, SingleGemmKernel, SingleGemmKernelConfig,
@@ -38,6 +36,9 @@ use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Dim, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
 };
+use crate::unison::model::llama3_config::DenseTpParallel;
+use crate::unison::model::llama3_config::ModelCfg;
+use crate::unison::op::compound::Op;
 use crate::worklet::{
     AttnBlockTpWorklet, AttnBlockTpWorkletConfig, AttnBlockTpWorkletInput,
     AttnBlockTpWorkletResolved, MlpBlockTpWorklet, MlpBlockTpWorkletConfig, MlpBlockTpWorkletInput,
@@ -93,16 +94,6 @@ pub struct Llama3DenseTpModel {
     /// so per-iter `eval_iter` only evals leaves + aggregates.
     cost_flat: Vec<FlatCostNode>,
     n_slots: usize,
-}
-
-/// This arch's numeric parallel input: the Megatron `tp_size` it shards on plus
-/// the `gpu_name` every kernel lookup keys on (L4 §3.8). Each arch owns the
-/// numeric parallel struct it needs, replacing the retired
-/// shared `ParallelCfg` union.
-#[derive(Clone, Debug)]
-pub struct DenseTpParallel {
-    pub tp_size: u16,
-    pub gpu_name: String,
 }
 
 pub fn build_configs(model: &ModelCfg, parallel: &DenseTpParallel) -> Llama3DenseTpConfigs {

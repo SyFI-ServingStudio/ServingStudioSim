@@ -47,9 +47,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::kv_layout::{KvCacheLayout, KvGrowth};
 use crate::common::RequestId;
+use crate::contract::kv_layout::{KvCacheLayout, KvGrowth};
+use crate::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
 
 /// The rows a back pass keeps per request: the arch's sliding window in the
 /// shared pool (the bounded replay keeps `min(q, window)` rows).

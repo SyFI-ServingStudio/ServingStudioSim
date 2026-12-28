@@ -2,8 +2,10 @@
 
 use serde_json::json;
 
-use crate::arch::contract::IterwiseUnifiedModel;
-use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::{self as original, Glm52VllmNvfp4PpDsaMoeModel, Glm52VllmNvfp4PpParallel};
+use crate::contract::IterwiseUnifiedModel;
+use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe as original;
+use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::Glm52VllmNvfp4PpDsaMoeModel;
+use crate::unison::model::glm52::pipeline::Glm52VllmNvfp4PpParallel;
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
 use crate::unison::model::arch_comparison::{comparison_bridge, iteration, iterwise_answers, median_eval_us, Evaluated};

@@ -45,8 +45,8 @@
 
 use std::sync::Arc;
 
-use super::deepseek_v41_common::eval_or_zero;
-use crate::op::Op;
+use crate::unison::op::compound::dspark_markov_step::eval_or_zero;
+use crate::unison::op::compound::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     EngramLookupKernel, EngramLookupKernelConfig, EngramLookupKernelInput,

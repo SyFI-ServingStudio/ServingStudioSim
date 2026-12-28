@@ -10,8 +10,10 @@
 //! ```
 //! 每一段等最慢的 rank 才进下一段，所以各段是单独的 per_rank 区域。
 
-use crate::arch::glm52_model_cfg::{Glm52ModelCfg, Glm52MtpMode};
-use crate::arch::glm52_vllm_dsa_moe::{destinations_per_token, kv_cache_layout, normalize_input, rows_for_rank, rows_from_tokens, Glm52VllmDsaMoeParallel, NormalizedBatch};
+use crate::unison::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
+use crate::unison::model::glm52::all_to_all_rules::{
+    Glm52VllmDsaMoeParallel, NormalizedBatch, destinations_per_token, kv_cache_layout, normalize_input, rows_for_rank, rows_from_tokens,
+};
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::moe_alltoall::MoeAlltoallDirection;

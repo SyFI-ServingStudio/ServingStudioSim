@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use crate::arch::contract::{ArchGroupInput, AttnArchInput, AttnLayerwiseModel};
 use crate::common::{RequestId, SharedRequests, Time};
+use crate::contract::{ArchGroupInput, AttnArchInput, AttnLayerwiseModel};
 use crate::worker::cost_buffers::CostBuffers;
 use crate::worker::execution::AttentionLayerExecution;
 use crate::worker::kv::{PrefixKv, SlotPipelineKv};

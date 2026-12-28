@@ -9,24 +9,28 @@
 //! overlap model exists. There are no dispatch, combine, collective, TP, EP,
 //! network, vision, or MTP children.
 
-use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{ensure, Context, Result};
-use serde::Deserialize;
+use anyhow::Result;
 
-use crate::arch::config::ModelSpec;
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::kv_layout::{
-    hybrid_attention_state_layout, KvCacheLayout, KvElements, KvPrecision,
-};
-use crate::op::Op;
+use crate::contract::kv_layout::KvCacheLayout;
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::timing::kernels::{ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput};
 use crate::timing::routing::RoutingDistribution;
+#[cfg(test)]
+use crate::timing::Dim;
 use crate::timing::{
-    BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, DType, Dim, Evaluator,
-    FlatCostNode, LeafMetrics, PerfApiBridge, SlotInput,
+    BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
+    LeafMetrics, PerfApiBridge, SlotInput,
 };
+#[cfg(test)]
+use crate::unison::model::qwen36_local::config::{
+    attention_page_bytes_per_token_per_layer, mamba_page_bytes_per_layer,
+};
+use crate::unison::model::qwen36_local::config::{
+    kv_cache_layout, Qwen36LocalParallel, Qwen36ModelCfg, HIDDEN, KV_CACHE_BLOCK_SIZE, TOP_K,
+};
+use crate::unison::op::compound::Op;
 use crate::worklet::{
     Qwen36GatedGqaLocalWorklet, Qwen36GatedGqaLocalWorkletConfig, Qwen36GatedGqaLocalWorkletInput,
     Qwen36GatedGqaLocalWorkletResolved, Qwen36GdnLocalWorklet, Qwen36GdnLocalWorkletConfig,
@@ -42,24 +46,6 @@ use crate::worklet::{
     VllmFp8MoeExpertComputeLocalWorkletInput, VllmFp8MoeExpertComputeLocalWorkletResolved,
 };
 
-const CHECKPOINT_LAYERS: u32 = 40;
-const HIDDEN: u32 = 2_048;
-const VOCAB: u32 = 248_320;
-const GQA_HEADS: u32 = 16;
-const GQA_KV_HEADS: u32 = 2;
-const GQA_HEAD_DIM: u32 = 256;
-const ROPE_DIM: u32 = 64;
-const GDN_KEY_HEADS: u32 = 16;
-const GDN_VALUE_HEADS: u32 = 32;
-const GDN_KEY_DIM: u32 = 128;
-const GDN_VALUE_DIM: u32 = 128;
-const GDN_CONV_KERNEL: u32 = 4;
-const NUM_EXPERTS: u32 = 256;
-const TOP_K: u32 = 8;
-const ALIGN_BLOCK: u32 = 16;
-const EXPERT_WIDTH: u32 = 512;
-const NUM_SHARED_EXPERTS: u32 = 1;
-const FP8_GROUP: u32 = 128;
 const EMBED_INPUT_BYTES: u32 = 8 + HIDDEN * 2;
 const EMBED_OUTPUT_BYTES: u32 = HIDDEN * 2;
 
@@ -99,276 +85,6 @@ const ROUTED_QUANT_BACKENDS: &[&str] = &["vllm_cuda"];
 const ROUTED_GEMM_BACKENDS: &[&str] = &["vllm_triton"];
 const FINALIZE_BACKENDS: &[&str] = &["flashinfer_trtllm"];
 
-/// Parsed and pinned text-only identity. `logical_num_layers` is the requested
-/// checkpoint prefix; `num_layers` is the effective simulated prefix after the
-/// standard `sim_num_layers` override.
-#[derive(Clone, Debug)]
-pub struct Qwen36ModelCfg {
-    pub hidden: Dim,
-    pub vocab_size: Dim,
-    pub num_qo_heads: Dim,
-    pub num_kv_heads: Dim,
-    pub head_dim: Dim,
-    pub rope_dim: Dim,
-    pub linear_num_key_heads: Dim,
-    pub linear_num_value_heads: Dim,
-    pub linear_key_head_dim: Dim,
-    pub linear_value_head_dim: Dim,
-    pub linear_conv_kernel_dim: Dim,
-    pub num_experts: Dim,
-    pub top_k: u32,
-    pub alignment_block_size: u32,
-    pub moe_intermediate: Dim,
-    pub shared_intermediate: Dim,
-    pub num_shared_experts: u32,
-    pub activation_dtype: DType,
-    pub conv_state_dtype: DType,
-    pub ssm_state_dtype: DType,
-    pub logical_num_layers: u32,
-    pub num_layers: u32,
-    pub num_gdn_layers: u32,
-    pub num_gqa_layers: u32,
-}
-
-impl Qwen36ModelCfg {
-    pub fn from_json(path: &Path, spec: &ModelSpec) -> Result<Self> {
-        ensure!(spec.fp8, "qwen36_local requires fp8=true");
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading Qwen3.6 config {}", path.display()))?;
-        parse_model_json(&text, spec.num_layers, spec.sim_num_layers)
-            .with_context(|| format!("validating Qwen3.6 config {}", path.display()))
-    }
-}
-
-#[derive(Deserialize)]
-struct JsonQwen36Config {
-    architectures: Vec<String>,
-    model_type: String,
-    tie_word_embeddings: bool,
-    text_config: JsonQwen36TextConfig,
-    quantization_config: JsonQwen36QuantConfig,
-    // Presence is deliberate: this checkpoint is multimodal, while this arch
-    // selects only `text_config` and never constructs the vision branch.
-    vision_config: serde_json::Value,
-}
-
-#[derive(Deserialize)]
-struct JsonQwen36TextConfig {
-    model_type: String,
-    dtype: String,
-    vocab_size: u32,
-    hidden_size: u32,
-    num_hidden_layers: u32,
-    num_attention_heads: u32,
-    num_key_value_heads: u32,
-    head_dim: u32,
-    partial_rotary_factor: f64,
-    attn_output_gate: bool,
-    full_attention_interval: u32,
-    layer_types: Vec<String>,
-    linear_conv_kernel_dim: u32,
-    linear_key_head_dim: u32,
-    linear_value_head_dim: u32,
-    linear_num_key_heads: u32,
-    linear_num_value_heads: u32,
-    mamba_ssm_dtype: String,
-    moe_intermediate_size: u32,
-    shared_expert_intermediate_size: u32,
-    num_experts_per_tok: u32,
-    num_experts: u32,
-    tie_word_embeddings: bool,
-    mtp_num_hidden_layers: u32,
-}
-
-#[derive(Deserialize)]
-struct JsonQwen36QuantConfig {
-    activation_scheme: String,
-    fmt: String,
-    quant_method: String,
-    modules_to_not_convert: Vec<String>,
-    weight_block_size: Vec<u32>,
-}
-
-fn parse_model_json(
-    text: &str,
-    requested_layers: Option<u32>,
-    simulated_layers: Option<u32>,
-) -> Result<Qwen36ModelCfg> {
-    let raw: JsonQwen36Config = serde_json::from_str(text).context("parsing JSON")?;
-    ensure!(
-        raw.architectures == ["Qwen3_5MoeForConditionalGeneration"],
-        "architectures must identify Qwen3_5MoeForConditionalGeneration"
-    );
-    ensure!(
-        raw.model_type == "qwen3_5_moe",
-        "outer model_type must be qwen3_5_moe"
-    );
-    ensure!(!raw.tie_word_embeddings, "outer embeddings must be untied");
-    ensure!(
-        raw.vision_config.is_object(),
-        "pinned checkpoint must contain vision_config"
-    );
-
-    let t = raw.text_config;
-    ensure!(
-        t.model_type == "qwen3_5_moe_text",
-        "text model_type must be qwen3_5_moe_text"
-    );
-    ensure!(t.dtype == "bfloat16", "text dtype must be bfloat16");
-    ensure!(!t.tie_word_embeddings, "text embeddings must be untied");
-    for (name, actual, expected) in [
-        ("hidden_size", t.hidden_size, HIDDEN),
-        ("vocab_size", t.vocab_size, VOCAB),
-        ("num_hidden_layers", t.num_hidden_layers, CHECKPOINT_LAYERS),
-        ("num_attention_heads", t.num_attention_heads, GQA_HEADS),
-        ("num_key_value_heads", t.num_key_value_heads, GQA_KV_HEADS),
-        ("head_dim", t.head_dim, GQA_HEAD_DIM),
-        ("full_attention_interval", t.full_attention_interval, 4),
-        (
-            "linear_num_key_heads",
-            t.linear_num_key_heads,
-            GDN_KEY_HEADS,
-        ),
-        (
-            "linear_num_value_heads",
-            t.linear_num_value_heads,
-            GDN_VALUE_HEADS,
-        ),
-        ("linear_key_head_dim", t.linear_key_head_dim, GDN_KEY_DIM),
-        (
-            "linear_value_head_dim",
-            t.linear_value_head_dim,
-            GDN_VALUE_DIM,
-        ),
-        (
-            "linear_conv_kernel_dim",
-            t.linear_conv_kernel_dim,
-            GDN_CONV_KERNEL,
-        ),
-        ("num_experts", t.num_experts, NUM_EXPERTS),
-        ("num_experts_per_tok", t.num_experts_per_tok, TOP_K),
-        (
-            "moe_intermediate_size",
-            t.moe_intermediate_size,
-            EXPERT_WIDTH,
-        ),
-        (
-            "shared_expert_intermediate_size",
-            t.shared_expert_intermediate_size,
-            EXPERT_WIDTH,
-        ),
-        ("mtp_num_hidden_layers", t.mtp_num_hidden_layers, 1),
-    ] {
-        ensure!(
-            actual == expected,
-            "{name} must be {expected}, got {actual}"
-        );
-    }
-    ensure!(
-        t.partial_rotary_factor == 0.25,
-        "partial_rotary_factor must be 0.25"
-    );
-    ensure!(t.attn_output_gate, "attention output gate must be enabled");
-    ensure!(
-        t.mamba_ssm_dtype == "float32",
-        "GDN recurrent state must be float32"
-    );
-    let expected_layers: Vec<&str> = (0..CHECKPOINT_LAYERS)
-        .map(|i| {
-            if i % 4 == 3 {
-                "full_attention"
-            } else {
-                "linear_attention"
-            }
-        })
-        .collect();
-    ensure!(
-        t.layer_types.iter().map(String::as_str).eq(expected_layers),
-        "layer_types must match the exact repeating 3 GDN / 1 gated-GQA schedule"
-    );
-
-    let q = raw.quantization_config;
-    ensure!(
-        q.activation_scheme == "dynamic",
-        "FP8 activation scheme must be dynamic"
-    );
-    ensure!(q.fmt == "e4m3", "FP8 format must be e4m3");
-    ensure!(q.quant_method == "fp8", "quant_method must be fp8");
-    ensure!(
-        q.weight_block_size == [FP8_GROUP, FP8_GROUP],
-        "weight block must be 128x128"
-    );
-    for required in ["lm_head", "model.embed_tokens"] {
-        ensure!(
-            q.modules_to_not_convert
-                .iter()
-                .any(|entry| entry == required),
-            "missing FP8 exclusion {required}"
-        );
-    }
-    for layer in 0..CHECKPOINT_LAYERS {
-        let shared_gate = format!("model.language_model.layers.{layer}.mlp.shared_expert_gate");
-        ensure!(
-            q.modules_to_not_convert
-                .iter()
-                .any(|entry| entry == &shared_gate),
-            "missing shared gate FP8 exclusion for layer {layer}"
-        );
-        if layer % 4 != 3 {
-            let ba = format!("model.language_model.layers.{layer}.linear_attn.in_proj_ba");
-            ensure!(
-                q.modules_to_not_convert.iter().any(|entry| entry == &ba),
-                "missing BA FP8 exclusion for layer {layer}"
-            );
-        }
-    }
-
-    let logical_num_layers = requested_layers.unwrap_or(CHECKPOINT_LAYERS);
-    let num_layers = simulated_layers.unwrap_or(logical_num_layers);
-    ensure!(
-        (1..=CHECKPOINT_LAYERS).contains(&logical_num_layers),
-        "num_layers must be in 1..=40"
-    );
-    ensure!(
-        (1..=logical_num_layers).contains(&num_layers),
-        "sim_num_layers must be in 1..=num_layers"
-    );
-    let num_gqa_layers = num_layers / 4;
-    let num_gdn_layers = num_layers - num_gqa_layers;
-
-    Ok(Qwen36ModelCfg {
-        hidden: HIDDEN.into(),
-        vocab_size: VOCAB.into(),
-        num_qo_heads: GQA_HEADS.into(),
-        num_kv_heads: GQA_KV_HEADS.into(),
-        head_dim: GQA_HEAD_DIM.into(),
-        rope_dim: ROPE_DIM.into(),
-        linear_num_key_heads: GDN_KEY_HEADS.into(),
-        linear_num_value_heads: GDN_VALUE_HEADS.into(),
-        linear_key_head_dim: GDN_KEY_DIM.into(),
-        linear_value_head_dim: GDN_VALUE_DIM.into(),
-        linear_conv_kernel_dim: GDN_CONV_KERNEL.into(),
-        num_experts: NUM_EXPERTS.into(),
-        top_k: TOP_K,
-        alignment_block_size: ALIGN_BLOCK,
-        moe_intermediate: EXPERT_WIDTH.into(),
-        shared_intermediate: EXPERT_WIDTH.into(),
-        num_shared_experts: NUM_SHARED_EXPERTS,
-        activation_dtype: DType::Bf16,
-        conv_state_dtype: DType::Bf16,
-        ssm_state_dtype: DType::Fp32,
-        logical_num_layers,
-        num_layers,
-        num_gdn_layers,
-        num_gqa_layers,
-    })
-}
-
-#[derive(Clone, Debug)]
-pub struct Qwen36LocalParallel {
-    pub gpu_name: String,
-}
-
 pub struct Qwen36LocalConfigs {
     pub embedding: ElementwiseKernelConfig,
     pub gdn: Qwen36GdnLocalWorkletConfig,
@@ -382,6 +98,7 @@ pub struct Qwen36LocalConfigs {
     pub num_layers: u32,
     pub num_gdn_layers: u32,
     pub num_gqa_layers: u32,
+    pub kv_cache_layout: KvCacheLayout,
 }
 
 pub struct Qwen36LocalResolved {
@@ -397,6 +114,7 @@ pub struct Qwen36LocalResolved {
     pub num_layers: u32,
     pub num_gdn_layers: u32,
     pub num_gqa_layers: u32,
+    pub kv_cache_layout: KvCacheLayout,
 }
 
 pub struct Qwen36LocalModel {
@@ -479,7 +197,7 @@ pub fn build_configs(
             rope_dim: model.rope_dim.clone(),
             activation_dtype: model.activation_dtype,
             gpu_name: gpu.clone(),
-            kv_cache_block_size: 16,
+            kv_cache_block_size: KV_CACHE_BLOCK_SIZE,
             kv_cache_layout: "NHD".into(),
             kv_scale_granularity: "tensor".into(),
             residual_rms_norm_backends: RESIDUAL_NORM_BACKENDS.to_vec(),
@@ -548,6 +266,7 @@ pub fn build_configs(
         num_layers: model.num_layers,
         num_gdn_layers: model.num_gdn_layers,
         num_gqa_layers: model.num_gqa_layers,
+        kv_cache_layout: kv_cache_layout(model),
     }
 }
 
@@ -565,51 +284,14 @@ pub fn resolve_configs(cfg: &Qwen36LocalConfigs) -> Qwen36LocalResolved {
         num_layers: cfg.num_layers,
         num_gdn_layers: cfg.num_gdn_layers,
         num_gqa_layers: cfg.num_gqa_layers,
+        kv_cache_layout: cfg.kv_cache_layout.clone(),
     }
 }
 
-/// One full-attention layer's KV bytes for one token — K and V together. This is
-/// the unit vLLM's hybrid page alignment measures the SSM page against.
-fn attention_page_bytes_per_token_per_layer(resolved: &Qwen36LocalResolved) -> Dim {
-    let attn = &resolved.gated_gqa.attention;
-    2 * attn.num_kv_heads.clone()
-        * attn.head_dim.clone()
-        * Dim::param("kv_bytes", attn.kv_dtype().size_bytes())
-}
-
 #[cfg(test)]
-fn gqa_bytes_per_token(resolved: &Qwen36LocalResolved) -> Dim {
-    attention_page_bytes_per_token_per_layer(resolved)
-        * Dim::param("num_gqa_layers", resolved.num_gqa_layers)
-}
-
-/// One GDN layer's SSM state: the `(num_value_heads, key_head_dim,
-/// value_head_dim)` recurrent tensor.
-fn ssm_state_bytes_per_layer(resolved: &Qwen36LocalResolved) -> Dim {
-    let gdn = &resolved.gdn.raw_cfg;
-    gdn.num_value_heads.clone()
-        * gdn.key_head_dim.clone()
-        * gdn.value_head_dim.clone()
-        * Dim::param("ssm_state_bytes", gdn.ssm_state_dtype.size_bytes())
-}
-
-/// One GDN layer's causal-conv window over the mixed q/k/v channel stack. vLLM
-/// keeps `conv_kernel_size - 1` taps, because the current token supplies the
-/// last one.
-fn conv_state_bytes_per_layer(resolved: &Qwen36LocalResolved) -> Dim {
-    let gdn = &resolved.gdn.raw_cfg;
-    let channels = 2 * gdn.num_key_heads.clone() * gdn.key_head_dim.clone()
-        + gdn.num_value_heads.clone() * gdn.value_head_dim.clone();
-    channels
-        * (gdn.conv_kernel_size.clone() - 1)
-        * Dim::param("conv_state_bytes", gdn.conv_state_dtype.size_bytes())
-}
-
-/// One GDN layer's mamba page: SSM state plus conv window. Both halves are
-/// required to resume a sequence, so a checkpoint that stores one without the
-/// other is unusable — they are always retained and charged together.
-fn mamba_page_bytes_per_layer(resolved: &Qwen36LocalResolved) -> Dim {
-    ssm_state_bytes_per_layer(resolved) + conv_state_bytes_per_layer(resolved)
+fn gqa_bytes_per_token(model: &Qwen36ModelCfg) -> Dim {
+    attention_page_bytes_per_token_per_layer(model)
+        * Dim::param("num_gqa_layers", model.num_gqa_layers)
 }
 
 /// Every GDN layer's mamba page **as allocated**: vLLM pads it up to one
@@ -617,10 +299,10 @@ fn mamba_page_bytes_per_layer(resolved: &Qwen36LocalResolved) -> Dim {
 /// 2,162,688 B/layer against a 2,146,304 B true state, the "Padding mamba page
 /// size by 0.76%" the engine logs at startup.
 #[cfg(test)]
-fn padded_gdn_state_bytes(resolved: &Qwen36LocalResolved) -> u64 {
-    u64::from(hybrid_block_tokens(resolved))
-        * u64::from(attention_page_bytes_per_token_per_layer(resolved).get())
-        * u64::from(resolved.num_gdn_layers)
+fn padded_gdn_state_bytes(model: &Qwen36ModelCfg) -> u64 {
+    u64::from(hybrid_block_tokens(model))
+        * u64::from(attention_page_bytes_per_token_per_layer(model).get())
+        * u64::from(model.num_gdn_layers)
 }
 
 /// vLLM's hybrid `block_size` ([`hybrid_attention_block_tokens`]) over the
@@ -633,38 +315,14 @@ fn padded_gdn_state_bytes(resolved: &Qwen36LocalResolved) -> u64 {
 ///
 /// Returns 0 for a layer prefix with no GDN layer: there is no state to align.
 #[cfg(test)]
-fn hybrid_block_tokens(resolved: &Qwen36LocalResolved) -> u32 {
-    if resolved.num_gdn_layers == 0 {
+fn hybrid_block_tokens(model: &Qwen36ModelCfg) -> u32 {
+    if model.num_gdn_layers == 0 {
         return 0;
     }
-    crate::arch::kv_layout::hybrid_attention_block_tokens(
-        u64::from(resolved.gated_gqa.raw_cfg.kv_cache_block_size),
-        u64::from(mamba_page_bytes_per_layer(resolved).get()),
-        u64::from(attention_page_bytes_per_token_per_layer(resolved).get()),
-    )
-}
-
-/// One request's cache: K and V of every gated-GQA layer per token, and one
-/// SSM + conv state per GDN layer, padded to vLLM's attention page
-/// ([`hybrid_attention_state_layout`]).
-pub(crate) fn kv_cache_layout(resolved: &Qwen36LocalResolved) -> KvCacheLayout {
-    hybrid_attention_state_layout(
-        u64::from(resolved.gated_gqa.raw_cfg.kv_cache_block_size),
-        u64::from(attention_page_bytes_per_token_per_layer(resolved).get()),
-        u64::from(resolved.num_gqa_layers),
-        KvPrecision::of(resolved.gated_gqa.attention.kv_dtype()),
-        u64::from(mamba_page_bytes_per_layer(resolved).get()),
-        u64::from(resolved.num_gdn_layers),
-        KvPrecision::mixed(&[
-            (
-                "ssm state",
-                KvElements::of(resolved.gdn.raw_cfg.ssm_state_dtype),
-            ),
-            (
-                "conv window",
-                KvElements::of(resolved.gdn.raw_cfg.conv_state_dtype),
-            ),
-        ]),
+    crate::contract::kv_layout::hybrid_attention_block_tokens(
+        u64::from(KV_CACHE_BLOCK_SIZE),
+        u64::from(mamba_page_bytes_per_layer(model).get()),
+        u64::from(attention_page_bytes_per_token_per_layer(model).get()),
     )
 }
 
@@ -673,7 +331,7 @@ pub fn build(
     resolved: Qwen36LocalResolved,
     bridge: &PerfApiBridge,
 ) -> std::result::Result<Qwen36LocalModel, BuildError> {
-    let kv_cache_layout = kv_cache_layout(&resolved);
+    let kv_cache_layout = resolved.kv_cache_layout;
     let embedding_name = format!("{name}.embedding");
     let embedding = Op::new(
         embedding_name.clone(),
@@ -1043,8 +701,12 @@ impl IterwiseUnifiedModel for Qwen36LocalModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::contract::ArchGroupInput;
+    use crate::contract::ArchGroupInput;
+    use crate::timing::DType;
     use crate::timing::FlatCostNode;
+    use crate::unison::model::qwen36_local::config::{
+        conv_state_bytes_per_layer, parse_model_json, ssm_state_bytes_per_layer, NUM_EXPERTS,
+    };
 
     fn fixture() -> String {
         let layers: Vec<&str> = (0..40)
@@ -1242,7 +904,6 @@ mod tests {
             ),
             (2048, 248320, DType::Bf16)
         );
-        assert_eq!(gqa_bytes_per_token(&r).get(), 20_480);
     }
 
     #[test]
@@ -1531,10 +1192,7 @@ mod tests {
             (39, 18_432),
             (40, 20_480),
         ] {
-            assert_eq!(
-                gqa_bytes_per_token(&resolve_configs(&cfgs(layers))).get(),
-                expected
-            );
+            assert_eq!(gqa_bytes_per_token(&model(layers)).get(), expected);
         }
     }
 
@@ -1543,18 +1201,15 @@ mod tests {
         const PADDED_PER_LAYER: u64 = 1056 * 2048;
         assert_eq!(PADDED_PER_LAYER, 2_162_688);
         for (layers, gdn_layers) in [(1, 1), (3, 3), (4, 3), (5, 4), (39, 30), (40, 30)] {
-            let resolved = resolve_configs(&cfgs(layers));
-            assert_eq!(resolved.num_gdn_layers, gdn_layers, "L={layers}");
+            let config = model(layers);
+            assert_eq!(config.num_gdn_layers, gdn_layers, "L={layers}");
             assert_eq!(
-                padded_gdn_state_bytes(&resolved),
+                padded_gdn_state_bytes(&config),
                 PADDED_PER_LAYER * u64::from(gdn_layers),
                 "L={layers}",
             );
         }
-        assert_eq!(
-            padded_gdn_state_bytes(&resolve_configs(&cfgs(40))),
-            64_880_640
-        );
+        assert_eq!(padded_gdn_state_bytes(&model(40)), 64_880_640);
     }
 
     /// Reconstructs both numbers the engine logs at startup for this checkpoint
@@ -1564,23 +1219,23 @@ mod tests {
     /// correction alone gives 2112 or 1024.
     #[test]
     fn checkpoint_interval_reproduces_the_measured_vllm_block_size() {
-        let resolved = resolve_configs(&cfgs(40));
+        let config = model(40);
         assert_eq!(
             (
-                attention_page_bytes_per_token_per_layer(&resolved).get(),
-                ssm_state_bytes_per_layer(&resolved).get(),
-                conv_state_bytes_per_layer(&resolved).get(),
-                mamba_page_bytes_per_layer(&resolved).get()
+                attention_page_bytes_per_token_per_layer(&config).get(),
+                ssm_state_bytes_per_layer(&config).get(),
+                conv_state_bytes_per_layer(&config).get(),
+                mamba_page_bytes_per_layer(&config).get()
             ),
             (2_048, 2_097_152, 49_152, 2_146_304),
             "per-token attention page and per-layer mamba page feeding the rule",
         );
-        assert_eq!(hybrid_block_tokens(&resolved), 1_056);
+        assert_eq!(hybrid_block_tokens(&config), 1_056);
 
-        let padded = hybrid_block_tokens(&resolved)
-            * attention_page_bytes_per_token_per_layer(&resolved).get();
+        let padded =
+            hybrid_block_tokens(&config) * attention_page_bytes_per_token_per_layer(&config).get();
         let padding_percent = 100.0
-            * (f64::from(padded) / f64::from(mamba_page_bytes_per_layer(&resolved).get()) - 1.0);
+            * (f64::from(padded) / f64::from(mamba_page_bytes_per_layer(&config).get()) - 1.0);
         assert!(
             (padding_percent - 0.76).abs() < 0.005,
             "padding {padding_percent}% != logged 0.76%"
@@ -1589,11 +1244,7 @@ mod tests {
         // The interval is a property of the layer shapes, not of how many
         // layers the prefix keeps — only "no GDN layer at all" turns it off.
         for (layers, expected) in [(1, 1056), (3, 1056), (4, 1056), (39, 1056), (40, 1056)] {
-            assert_eq!(
-                hybrid_block_tokens(&resolve_configs(&cfgs(layers))),
-                expected,
-                "L={layers}"
-            );
+            assert_eq!(hybrid_block_tokens(&model(layers)), expected, "L={layers}");
         }
     }
 
@@ -1619,7 +1270,7 @@ mod tests {
     #[test]
     fn kv_cache_layout_reproduces_vllms_logged_concurrency() {
         use crate::worker::kv::{KvAccounting, KvAccountingOptions};
-        let layout = kv_cache_layout(&resolve_configs(&cfgs(40)));
+        let layout = kv_cache_layout(&model(40));
         for (gib, prefix_caching, logged) in [
             (88.88, false, 367.67),
             (57.34, false, 237.17),

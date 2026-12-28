@@ -1,11 +1,10 @@
 //! GLM-5.2 NVFP4 的流水线并行：`arch/glm52_vllm_nvfp4_pp_dsa_moe.rs` 的 DSL 版本。每个 stage 是 TP1 / EP1 的一段层，录的是
 //! [`super::tensor_parallel`] 的同一份网络；一张卡，没有集合通信。embedding 只在第一段，输出头只在最后一段。
 
-use crate::arch::contract::UnifiedArchInput;
-use crate::arch::glm52_model_cfg::{Glm52ModelCfg, Glm52MtpMode};
-use crate::arch::glm52_vllm_nvfp4_dsa_moe::{kv_cache_layout, mla_dsa_kv_cache_layout, normalize_input, Glm52VllmNvfp4DsaMoeParallel};
-use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::Glm52VllmNvfp4PpParallel;
-use crate::arch::kv_layout::ModelRole;
+use crate::contract::UnifiedArchInput;
+use crate::unison::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
+use crate::unison::model::glm52::vllm_rules::{Glm52VllmNvfp4DsaMoeParallel, kv_cache_layout, mla_dsa_kv_cache_layout, normalize_input};
+use crate::contract::kv_layout::ModelRole;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::{BuildError, PerfApiBridge};
@@ -53,4 +52,12 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4PpPar
     // 送给下一段的是残差流和还没加进去的子层输出，都是 bf16。共享上一段 top-k 的 stage 还要收下标，原 arch 不计。
     let activation_bytes = 2 * u64::from(model.hidden_dim.get()) * u64::from(DType::Bf16.size_bytes());
     Ok(Pipeline::new(name, Batches { max_model_len: parallel.max_model_len }, stages, whole_layout, activation_bytes))
+}
+
+#[derive(Clone, Debug)]
+pub struct Glm52VllmNvfp4PpParallel {
+    /// Pipeline stages, one GPU each.
+    pub pp_size: u16,
+    pub max_model_len: u32,
+    pub gpu_name: String,
 }

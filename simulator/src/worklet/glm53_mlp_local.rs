@@ -14,7 +14,6 @@
 //! The activation is a byte-sized elementwise placeholder. The TP all-reduce
 //! belongs to the arch.
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
@@ -22,6 +21,7 @@ use crate::timing::kernels::{
     SingleGemmKernelConfig, SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 
 use super::glm53_common::{
     atomic, elementwise, push_or_zero, Glm53ActivationQuant, Glm53ActivationQuantConfig,

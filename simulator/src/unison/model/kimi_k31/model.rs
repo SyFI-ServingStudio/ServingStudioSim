@@ -1,8 +1,8 @@
 //! 层结构、forward、部署的 backend 设定，以及接到 `SpeculativeUnifiedModel`。
 
-use crate::arch::contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
-use crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark::{kv_cache_layout, KimiDsparkCfg, KimiK31ModelCfg, KimiK31Parallel};
-use crate::arch::kv_layout::KvCacheLayout;
+use crate::contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
+use crate::unison::model::kimi_k31::config::{KimiDsparkCfg, KimiK31ModelCfg, KimiK31Parallel, kv_cache_layout};
+use crate::contract::kv_layout::KvCacheLayout;
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;

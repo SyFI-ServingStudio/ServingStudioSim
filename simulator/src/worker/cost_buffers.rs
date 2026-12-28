@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::PathBuf;
 
-use crate::arch::contract::{
+use crate::contract::{
     ArchGroupInput, IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeArchInput,
     SpeculativeUnifiedModel, UnifiedArchInput,
 };
@@ -929,12 +929,12 @@ mod tests {
                     routing_imbalance_ms: 0.0,
                 }
             }
-            fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
-                crate::arch::kv_layout::KvCacheLayout::new().with_part(
-                    crate::arch::kv_layout::KvCachePart::per_token(
+            fn kv_cache_layout(&self) -> crate::contract::kv_layout::KvCacheLayout {
+                crate::contract::kv_layout::KvCacheLayout::new().with_part(
+                    crate::contract::kv_layout::KvCachePart::per_token(
                         "kv",
                         1,
-                        crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                        crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                     ),
                 )
             }

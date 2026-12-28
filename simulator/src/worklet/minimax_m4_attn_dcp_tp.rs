@@ -67,7 +67,6 @@ use crate::op::attention::attention_prologue::{AttentionPrologueConfig, Attentio
 use crate::op::attention::compressed_block_indexer::{
     CompressedBlockIndexerOp, CompressedBlockIndexerOpResolved,
 };
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::moe_ep_all_gather::MoeEpCollectiveKernelInput;
 use crate::timing::kernels::{
@@ -81,56 +80,16 @@ use crate::timing::kernels::{
 use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge, Probe,
 };
+use crate::unison::model::minimax_m4::attention::index_key_bytes;
+use crate::unison::model::minimax_m4::attention::DcpExchange;
+use crate::unison::op::compound::Op;
 use crate::worklet::minimax_m4_attn_owner_tp::{
     MinimaxM4AttnOwnerTpWorklet, MinimaxM4AttnOwnerTpWorkletResolved,
 };
 use crate::worklet::minimax_m4_attn_tp::{
-    eval_sparse_attention, index_key_bytes, nccl_collective, push, sparse_indexer_input,
+    eval_sparse_attention, nccl_collective, push, sparse_indexer_input,
     MinimaxM4AttnTpWorkletConfig, ResidualNormOp,
 };
-
-/// How the DCP exchanges are priced.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DcpExchange {
-    /// In-kernel NVLink peer writes: bytes at the one-shot NVLink all-gather
-    /// rate plus `sync_ns` of cross-rank waits per layer.
-    Fused { sync_ns: u32 },
-    /// Four standalone NCCL collectives.
-    Nccl,
-    /// Free exchanges (upper bound).
-    Off,
-}
-
-impl DcpExchange {
-    /// `dcp_exchange` (`fused` | `nccl` | `none`) with its
-    /// `dcp_exchange_sync_us`: positive for `fused`, 0 otherwise.
-    pub fn parse(mode: &str, sync_us: f64) -> anyhow::Result<Self> {
-        Ok(match mode {
-            "fused" => {
-                anyhow::ensure!(
-                    sync_us.is_finite() && sync_us > 0.0,
-                    "fused DCP exchanges need dcp_exchange_sync_us > 0 (the measured per-layer \
-                     cross-rank wait), got {sync_us}"
-                );
-                Self::Fused {
-                    sync_ns: (sync_us * 1e3).round() as u32,
-                }
-            }
-            "nccl" | "none" => {
-                anyhow::ensure!(
-                    sync_us == 0.0,
-                    "dcp_exchange_sync_us applies to fused exchanges only"
-                );
-                if mode == "nccl" {
-                    Self::Nccl
-                } else {
-                    Self::Off
-                }
-            }
-            other => anyhow::bail!("dcp_exchange must be fused, nccl or none, got {other:?}"),
-        })
-    }
-}
 
 /// The four exchanges of a layer.
 const EXCHANGES: usize = 4;

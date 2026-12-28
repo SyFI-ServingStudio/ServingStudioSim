@@ -9,13 +9,10 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::glm52_model_cfg::{Glm52ModelCfg, Glm52MtpMode};
-use crate::arch::glm52_vllm_nvfp4_dsa_moe::mla_dsa_kv_cache_layout;
-use crate::arch::kv_layout::{KvCacheLayout, ModelRole};
 use crate::common::Fabric;
+use crate::contract::kv_layout::KvCacheLayout;
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::op::attention::DsaSparseMlaExactVarlenConfig;
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::all_reduce_fusion::fused_all_reduce_refusal;
@@ -32,6 +29,12 @@ use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Dim, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, Probe, SlotInput,
 };
+use crate::unison::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
+use crate::unison::model::glm52::sglang_rules::{
+    kv_cache_layout, normalize_input, Glm52SglangNvfp4TpDsaMoeParallel, NormalizedBatch,
+    NUM_LAYERS, SGLANG_MAX_FUSED_TOKENS,
+};
+use crate::unison::op::compound::Op;
 use crate::worklet::{
     Glm52DenseFfnLocalWorklet, Glm52DenseFfnLocalWorkletConfig, Glm52DenseFfnLocalWorkletInput,
     Glm52DenseFfnLocalWorkletResolved, Glm52MtpHeadLocalWorklet, Glm52MtpHeadLocalWorkletConfig,
@@ -40,9 +43,8 @@ use crate::worklet::{
     Glm52MtpPreludeLocalWorkletResolved, Glm52SharedExpertLocalWorklet,
     Glm52SharedExpertLocalWorkletConfig, Glm52SharedExpertLocalWorkletInput,
     Glm52SharedExpertLocalWorkletResolved, Nvfp4MoeLocalWorklet, Nvfp4MoeLocalWorkletConfig,
-    Nvfp4MoeLocalWorkletInput, Nvfp4MoeLocalWorkletResolved, SglangGlm52DsaAttnLocalDecodeInput,
-    SglangGlm52DsaAttnLocalWorklet, SglangGlm52DsaAttnLocalWorkletConfig,
-    SglangGlm52DsaAttnLocalWorkletInput, SglangGlm52DsaAttnLocalWorkletResolved,
+    Nvfp4MoeLocalWorkletInput, Nvfp4MoeLocalWorkletResolved, SglangGlm52DsaAttnLocalWorklet,
+    SglangGlm52DsaAttnLocalWorkletConfig, SglangGlm52DsaAttnLocalWorkletResolved,
     SglangGlm52MoeRouterLocalWorklet, SglangGlm52MoeRouterLocalWorkletConfig,
     SglangGlm52MoeRouterLocalWorkletInput, SglangGlm52MoeRouterLocalWorkletResolved,
     SglangMoeFinalizeLocalWorklet, SglangMoeFinalizeLocalWorkletConfig,
@@ -50,7 +52,6 @@ use crate::worklet::{
 };
 
 const ARCH_KIND: &str = "glm52_sglang_nvfp4_tp_dsa_moe";
-const NUM_LAYERS: u32 = 78;
 const NUM_DENSE_LAYERS: u32 = 3;
 const NUM_INITIAL_SHARED_LAYERS: u32 = 3;
 const NUM_SPARSE_CYCLES: u32 = 18;
@@ -79,12 +80,6 @@ const NUM_MTP_LAYERS: u32 = 1;
 const CACHE_BLOCK_SIZE: u32 = 64;
 const QUANT_BLOCK_SIZE: u32 = 128;
 const SOFTMAX_SCALE_DENOMINATOR: u32 = 16;
-/// SGLang runs the FlashInfer fused all-reduce for any batch of at most this
-/// many tokens, with no byte limit (`FUSE_ALLREDUCE_MAX_BATCH_SIZE`,
-/// `layers/communicator.py:162-179`); the workspace is pre-sized for it
-/// (`model_executor/runner/base_runner.py:265-276`). vLLM's byte cap (1 MiB =
-/// 85 tokens at TP8) does not apply to SGLang.
-pub(crate) const SGLANG_MAX_FUSED_TOKENS: u32 = 2_048;
 const FULL_INDEX_LAYERS: [u32; 21] = [
     0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62, 66, 70, 74,
 ];
@@ -111,13 +106,6 @@ const NVFP4_MOE_BACKENDS: &[&str] = &["flashinfer_trtllm_sm100_deferred_finalize
 const MOE_FINALIZE_BACKENDS: &[&str] = &["sglang_cuda"];
 const ALLREDUCE_BACKENDS: &[&str] = &["nccl", "nvshmem"];
 const FUSED_ALLREDUCE_BACKENDS: &[&str] = &["flashinfer_trtllm"];
-
-#[derive(Clone, Debug)]
-pub struct Glm52SglangNvfp4TpDsaMoeParallel {
-    pub tp_size: u16,
-    pub max_model_len: u32,
-    pub gpu_name: String,
-}
 
 #[derive(Clone, Debug)]
 pub struct Glm52SglangNvfp4TpDsaMoeConfigs {
@@ -1212,142 +1200,6 @@ impl IterwiseUnifiedModel for Glm52SglangNvfp4TpDsaMoeModel {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct NormalizedGroup {
-    pub(crate) batch_tokens: u32,
-    decode_tokens: u32,
-    pub(crate) request_count: u32,
-    decode_context: Option<u32>,
-    pub(crate) attention_input: SglangGlm52DsaAttnLocalWorkletInput,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct NormalizedBatch {
-    pub(crate) group: NormalizedGroup,
-    total_tokens: u32,
-}
-
-impl NormalizedBatch {
-    pub(crate) fn decode_only(&self) -> Self {
-        let context_lens = self
-            .group
-            .attention_input
-            .decode
-            .as_ref()
-            .and_then(|decode| decode.context_lens.clone());
-        let group = NormalizedGroup {
-            batch_tokens: self.group.decode_tokens,
-            decode_tokens: self.group.decode_tokens,
-            request_count: self.group.decode_tokens,
-            decode_context: self.group.decode_context,
-            attention_input: SglangGlm52DsaAttnLocalWorkletInput {
-                num_new_tokens: self.group.decode_tokens,
-                prefill_query_cache_pairs: Vec::new(),
-                decode: self.group.decode_context.map(|context_len| {
-                    SglangGlm52DsaAttnLocalDecodeInput {
-                        batch_size: self.group.decode_tokens,
-                        context_len,
-                        context_lens,
-                        requires_padding: false,
-                    }
-                }),
-                indexer_logits_pairs: None,
-            },
-        };
-        Self {
-            total_tokens: group.batch_tokens,
-            group,
-        }
-    }
-}
-
-pub(crate) fn normalize_input(
-    input: &UnifiedArchInput,
-    max_model_len: u32,
-) -> std::result::Result<NormalizedBatch, String> {
-    if input.groups.len() != 1 {
-        return Err(format!(
-            "expected exactly one attention group, got {}",
-            input.groups.len()
-        ));
-    }
-    let source = &input.groups[0];
-    let mut prefill_tokens = 0_u32;
-    let mut prefill_query_cache_pairs = Vec::with_capacity(source.prefill_chunk_pairs.len());
-    for (request, &(prefix, append)) in source.prefill_chunk_pairs.iter().enumerate() {
-        if append == 0 {
-            return Err(format!("prefill request {request} append must be nonzero"));
-        }
-        let context = prefix
-            .checked_add(append)
-            .ok_or_else(|| format!("prefill request {request} context overflows u32"))?;
-        if context > max_model_len {
-            return Err(format!(
-                "prefill request {request} context {context} exceeds {max_model_len}"
-            ));
-        }
-        prefill_tokens = prefill_tokens
-            .checked_add(append)
-            .ok_or_else(|| "prefill token sum overflows u32".to_string())?;
-        prefill_query_cache_pairs.push((append, context));
-    }
-    if source.prefill_tokens != prefill_tokens {
-        return Err(format!(
-            "prefill_tokens {} must equal append sum {prefill_tokens}",
-            source.prefill_tokens
-        ));
-    }
-    let decode_tokens = u32::try_from(source.decode_kv_lens.len())
-        .map_err(|_| "decode request count exceeds u32".to_string())?;
-    if source.decode_tokens != decode_tokens {
-        return Err(format!(
-            "decode_tokens {} must equal context count {decode_tokens}",
-            source.decode_tokens
-        ));
-    }
-    let mut decode_context = None;
-    for (request, &context) in source.decode_kv_lens.iter().enumerate() {
-        if !(1..=max_model_len).contains(&context) {
-            return Err(format!(
-                "decode request {request} context {context} must be in 1..={max_model_len}"
-            ));
-        }
-        decode_context = Some(decode_context.map_or(context, |current: u32| current.max(context)));
-    }
-    let batch_tokens = prefill_tokens
-        .checked_add(decode_tokens)
-        .ok_or_else(|| "batch token sum overflows u32".to_string())?;
-    if source.batch_tokens != batch_tokens {
-        return Err(format!(
-            "batch_tokens {} must equal prefill+decode {batch_tokens}",
-            source.batch_tokens
-        ));
-    }
-    let request_count =
-        u32::try_from(source.prefill_chunk_pairs.len() + source.decode_kv_lens.len())
-            .map_err(|_| "request count exceeds u32".to_string())?;
-    Ok(NormalizedBatch {
-        total_tokens: batch_tokens,
-        group: NormalizedGroup {
-            batch_tokens,
-            decode_tokens,
-            request_count,
-            decode_context,
-            attention_input: SglangGlm52DsaAttnLocalWorkletInput {
-                num_new_tokens: batch_tokens,
-                prefill_query_cache_pairs,
-                decode: decode_context.map(|context_len| SglangGlm52DsaAttnLocalDecodeInput {
-                    batch_size: decode_tokens,
-                    context_len,
-                    context_lens: Some(source.decode_kv_lens.clone()),
-                    requires_padding: false,
-                }),
-                indexer_logits_pairs: None,
-            },
-        },
-    })
-}
-
 fn uses_fusion(num_tokens: u32, cap: u32) -> bool {
     num_tokens > 0 && num_tokens <= cap
 }
@@ -1408,39 +1260,13 @@ where
     ev.push(metrics, || input.clone().into());
 }
 
-/// SGLang's NSA pools keep vLLM's FP8 latent and index key, replicated on
-/// every TP rank, but give every layer an index key (`IndexKeyCache` spans the
-/// pool's `layer_num`), shared or not. The MTP layer adds its latent and,
-/// unless it shares the previous layer's index, its key.
-pub(crate) fn kv_cache_layout(tp_size: u16, mtp_mode: Glm52MtpMode) -> KvCacheLayout {
-    let (mtp_mla, mtp_index) = match mtp_mode {
-        Glm52MtpMode::Off => (0, 0),
-        Glm52MtpMode::FullIndex => (1, 1),
-        Glm52MtpMode::IndexShare => (1, 0),
-    };
-    let model = |mtp_layers: u32| {
-        if mtp_layers > 0 {
-            ModelRole::TargetAndDraft
-        } else {
-            ModelRole::Target
-        }
-    };
-    mla_dsa_kv_cache_layout(
-        NUM_LAYERS + mtp_mla,
-        NUM_LAYERS + mtp_index,
-        tp_size,
-        model(mtp_mla),
-        model(mtp_index),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
     use std::path::Path;
 
     use super::*;
-    use crate::arch::contract::ArchGroupInput;
+    use crate::contract::ArchGroupInput;
     use crate::timing::routing::RoutingDistribution;
 
     fn exact_json_value() -> serde_json::Value {
@@ -1490,7 +1316,8 @@ mod tests {
     }
 
     fn model() -> Glm52ModelCfg {
-        crate::arch::glm52_model_cfg::parse_model_json(&exact_json_value().to_string()).unwrap()
+        crate::unison::model::glm52::config::parse_model_json(&exact_json_value().to_string())
+            .unwrap()
     }
 
     fn parallel(tp_size: u16) -> Glm52SglangNvfp4TpDsaMoeParallel {

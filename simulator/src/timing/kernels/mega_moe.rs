@@ -491,7 +491,7 @@ impl MegaMoeKernelConfig {
     /// slots drawn uniformly over the same physical slots, so the same total
     /// routed rows (`SlotPlacement::ForcedBalance` with the same redundant
     /// slots). It is the balanced reference a routed call's time is compared
-    /// with ([`crate::op::moe::MegaMoeBalancedReference`]). Forced balance
+    /// with ([`crate::unison::op::compound::mega_moe_balanced::MegaMoeBalancedReference`]). Forced balance
     /// ignores the demand, so both demands are uniform: one reference serves
     /// every layer, and a forced-balance run reads the same profile rows.
     pub fn with_balanced_routing(&self) -> Self {

@@ -9,6 +9,7 @@
 //! - embedding 不计价；lm_head 按请求最多的 rank 的请求数。
 
 pub mod attention;
+pub mod config;
 pub mod model;
 #[cfg(test)]
 mod tests;

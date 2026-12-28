@@ -16,41 +16,17 @@
 use std::sync::Arc;
 
 use crate::common::Fabric;
-use crate::op::attention::byte_rate_placeholder_shape;
-use crate::op::mhc::{MhcTerminalPostConfig, MhcTerminalPostInput, MhcTerminalPostOp};
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     AllReduceKernelConfig, ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
     MhcPreRmsNormKernel, MhcRmsNormKernelConfig, MhcRmsNormKernelInput,
 };
-use crate::timing::{
-    BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe,
-    SlotInput,
+use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge, Probe};
+use crate::unison::op::compound::dspark_markov_step::{eval_or_zero, placeholder};
+use crate::unison::op::compound::mhc_terminal_post::{
+    MhcTerminalPostConfig, MhcTerminalPostInput, MhcTerminalPostOp,
 };
-
-/// `MHC_OVERLAP_MAX_TOKENS` (fork `models/deepseek_v41/nvidia/ops/mhc.py:36`):
-/// the decoder layer moves the mHC coefficient generation to a side stream
-/// only for `0 < T <= 16` rows, and only inside FULL CUDA graphs
-/// (`nvidia/model.py` `DeepseekV4DecoderLayer.forward`, the `mhc_stream` gate).
-pub const MHC_OVERLAP_MAX_TOKENS: u32 = 16;
-
-/// Whether a forward of `rows` (graph-padded) rows takes the mHC overlap path.
-pub fn mhc_overlap_live(full_graph: bool, rows: u32) -> bool {
-    full_graph && rows > 0 && rows <= MHC_OVERLAP_MAX_TOKENS
-}
-
-/// `VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD` (fork `envs.py:299`, read in
-/// `model_executor/layers/fused_moe/runner/shared_experts.py:111-116`): the
-/// shared expert runs on the auxiliary stream only up to this many tokens.
-/// 256 is a CUDA-graph capture size, so padding cannot cross it.
-pub const SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: u32 = 256;
-
-/// `VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD` (fork `envs.py:300`, the
-/// `enable=` of `execute_in_parallel` in `models/deepseek_v41/attention.py`
-/// `_run_parallel_input_projections`): the compressor and indexer-weight input
-/// GEMMs fan out beside `fused_wqa_wkv` only up to this many tokens.
-pub const MULTI_STREAM_GEMM_TOKEN_THRESHOLD: u32 = 1024;
+use crate::unison::op::compound::Op;
 
 /// Suffix of the serial copy of a gated side-branch leaf.
 pub const SERIAL_COPY_SUFFIX: &str = "serial";
@@ -242,37 +218,6 @@ pub(crate) fn nccl_all_gather_proxy(
         gpu_name: gpu_name.to_string(),
         num_gpus,
         fabric: Fabric::Nvlink,
-    }
-}
-
-/// An elementwise byte placeholder, shaped by
-/// [`byte_rate_placeholder_shape`] (high fan-in reduces stream their bytes
-/// evenly so the `triton` runner measures bandwidth, not a serial loop).
-pub(crate) fn placeholder(
-    backends: &[&'static str],
-    gpu_name: &str,
-    input_bytes_per_token: u32,
-    output_bytes_per_token: u32,
-) -> ElementwiseKernelConfig {
-    let (input_bytes_per_token, output_bytes_per_token) =
-        byte_rate_placeholder_shape(input_bytes_per_token, output_bytes_per_token);
-    ElementwiseKernelConfig {
-        backends: backends.to_vec(),
-        gpu_name: gpu_name.to_string(),
-        input_bytes_per_token: input_bytes_per_token.into(),
-        output_bytes_per_token: output_bytes_per_token.into(),
-    }
-}
-
-pub(crate) fn eval_or_zero<K>(op: &Op<K>, input: K::Input, zero: bool, ev: &mut Evaluator)
-where
-    K: Probe,
-    K::Input: Clone + Into<SlotInput>,
-{
-    if zero {
-        ev.push(LeafMetrics::ZERO, || input.into());
-    } else {
-        op.eval(&input, ev);
     }
 }
 

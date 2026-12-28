@@ -1,6 +1,6 @@
 //! 投机解码 draft 模型的 op：整块 query 一次发射的滑窗 attention，和 DSpark 的 Markov 头。
 
-use crate::op::spec::{DsparkMarkovStepConfig, DsparkMarkovStepInput, DsparkMarkovStepOp};
+use crate::unison::op::compound::dspark_markov_step::{DsparkMarkovStepConfig, DsparkMarkovStepInput, DsparkMarkovStepOp};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{ElementwiseKernelInput, ElementwiseSpec, SingleGemmKernelInput, SingleGemmSpec};
 use crate::timing::kernels::{

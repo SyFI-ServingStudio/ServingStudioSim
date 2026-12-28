@@ -26,17 +26,18 @@
 //! `q_dim · bpe`) per token to the ffn side; the ffn side emits the QKV
 //! projection back (`(q_dim + 2·kv_dim) · bpe`).
 
-use crate::arch::contract::{AttnArchInput, AttnLayerwiseModel};
-use crate::arch::kv_layout::{
+use crate::contract::kv_layout::{
     gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart, KvPrecision,
 };
-use crate::arch::moe_model_cfg::MoeModelCfg;
-use crate::op::attention::{
-    FlashInferAttentionConfig, FlashInferAttentionInput, FlashInferAttentionOp,
-};
+use crate::contract::{AttnArchInput, AttnLayerwiseModel};
 use crate::timing::{
     BuildError, CostManifestDoc, CostNode, CostTree, CostTreeBuilder, Dim, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
+};
+use crate::unison::model::qwen3_moe::config::MoeModelCfg;
+use crate::unison::model::qwen3_moe::config::Qwen3AttnParallel;
+use crate::unison::op::compound::flashinfer_attention::{
+    FlashInferAttentionConfig, FlashInferAttentionInput, FlashInferAttentionOp,
 };
 
 // Backend / fabric policy for this arch's attention block. Local copy — the AFD
@@ -77,16 +78,6 @@ fn attention_config(
         kv_cache_layout: "NHD".to_string(),
         kv_scale_granularity: "tensor".to_string(),
     }
-}
-
-/// Attn-side numeric parallel input. `attn_tp_size` shards the attention heads
-/// across the ranks of one DP shard (the model instance = one shard, spanning
-/// `attn_tp_size` GPUs). The DP-shard count lives on the pool (`replicas`), not
-/// here.
-#[derive(Clone, Debug)]
-pub struct Qwen3AttnParallel {
-    pub attn_tp_size: u16,
-    pub gpu_name: String,
 }
 
 /// Raw config: the (shared) attn-block config + scalars the cost/comm path needs.

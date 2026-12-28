@@ -9,8 +9,9 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Approximation, Extent, Tensor};
 use crate::unison::op::{self, AllReducePath, AttentionHeads, CommunicationGroup, GemmOutput};
 
-/// The draft checkpoint's config, shared by every target with this draft. Defined in the hand-written arch until that is removed.
-pub use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoDsparkCfg as DsparkConfig;
+use std::path::Path;
+use anyhow::{Context, Result};
+use serde_json::Value;
 
 /// 部署给的行数：draft 的 query 行（请求数 · k）和它的 KV 长度。由 [`with_draft_rows`] 填。
 pub const DRAFT_QUERY_ROWS: RowCountSource = RowCountSource::Named("draft_query_rows");
@@ -184,4 +185,115 @@ impl DsparkDraft {
         let biased = op::elementwise("bias_add", &[logits, bias], vec![vocab], DType::Fp32);
         op::row_reduction("greedy_argmax", biased, Dim::lit(2), DType::Fp32)
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct DsparkConfig {
+    pub hidden_size: u32,
+    pub intermediate_size: u32,
+    pub num_hidden_layers: u32,
+    pub num_attention_heads: u32,
+    pub num_key_value_heads: u32,
+    pub head_dim: u32,
+    pub sliding_window: u32,
+    pub block_size: u32,
+    pub num_aux_layers: u32,
+    pub markov_rank: u32,
+    pub vocab_size: u32,
+    /// Weight format of the decoder layers' projections (q/k/v/o, gate/up,
+    /// down): `quantization_config.layers` (`bf16` or `mxfp8`), BF16 when the
+    /// config has none. `fc`, the norms and the Markov head stay BF16.
+    pub layer_dtype: DType,
+}
+
+/// Resident bytes of `params` dense GEMM weights stored as `dtype`: BF16 2 B,
+/// MXFP8 1 B + one UE8M0 scale per 32, FP8 (per-128 block) 1 B with its
+/// block scales left out (< 0.01%).
+pub(crate) fn dense_weight_bytes(dtype: DType, params: u64) -> u64 {
+    match dtype {
+        DType::Bf16 | DType::Fp16 => params * 2,
+        DType::Mxfp8E4m3 => params + params / 32,
+        DType::Fp8E4m3 => params,
+        other => panic!("dense_weight_bytes: no dense weight format {other:?}"),
+    }
+}
+
+impl DsparkConfig {
+    pub fn from_json(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading Ergo DSpark config {}", path.display()))?;
+        let root: Value = serde_json::from_str(&text)
+            .with_context(|| format!("parsing Ergo DSpark config {}", path.display()))?;
+        let num_aux_layers = root
+            .get("dflash_config")
+            .and_then(|d| d.get("target_layer_ids"))
+            .and_then(Value::as_array)
+            .or_else(|| {
+                root.get("aux_hidden_state_layer_ids")
+                    .and_then(Value::as_array)
+            })
+            .context("missing dflash_config.target_layer_ids")?
+            .len() as u32;
+        Ok(Self {
+            hidden_size: u_field(&root, "hidden_size")?,
+            intermediate_size: u_field(&root, "intermediate_size")?,
+            num_hidden_layers: u_field(&root, "num_hidden_layers")?,
+            num_attention_heads: u_field(&root, "num_attention_heads")?,
+            num_key_value_heads: u_field(&root, "num_key_value_heads")?,
+            head_dim: u_field(&root, "head_dim")?,
+            sliding_window: u_field(&root, "sliding_window")?,
+            block_size: u_field(&root, "block_size")?,
+            num_aux_layers,
+            markov_rank: u_field(&root, "markov_rank")?,
+            vocab_size: u_field(&root, "vocab_size")?,
+            layer_dtype: match root
+                .get("quantization_config")
+                .and_then(|q| q.get("layers"))
+                .map(|v| v.as_str().context("quantization_config.layers must be a string"))
+                .transpose()?
+            {
+                None | Some("bf16") => DType::Bf16,
+                Some("mxfp8") => DType::Mxfp8E4m3,
+                Some(other) => anyhow::bail!(
+                    "DSpark quantization_config.layers must be bf16 or mxfp8, got {other:?}"
+                ),
+            },
+        })
+    }
+
+    /// KV heads one rank holds under TP `tp`: its share, or one whole head
+    /// (replicated) when TP exceeds the head count, as vLLM
+    /// (`max(1, num_kv_heads // tp)`). `None` when neither divides the other.
+    pub fn kv_heads_per_rank(&self, tp: u32) -> Option<u32> {
+        let heads = self.num_key_value_heads;
+        (heads.is_multiple_of(tp) || tp.is_multiple_of(heads)).then(|| (heads / tp).max(1))
+    }
+
+    /// Exact per-GPU resident DSpark draft weight bytes under TP `tp`.
+    /// Matches live `8×B200` capture (`~1.52 GiB/GPU`; draft shares target embed/lm_head).
+    pub fn per_gpu_weight_bytes(&self, tp: u32) -> u64 {
+        let h = u64::from(self.hidden_size);
+        let tp64 = u64::from(tp);
+        let fc = u64::from(self.num_aux_layers) * h * h * 2;
+        let kv = self.kv_heads_per_rank(tp).unwrap_or(self.num_key_value_heads / tp);
+        let qkv = u64::from(self.num_attention_heads / tp + 2 * kv) * u64::from(self.head_dim) * h;
+        let ctx_kv = u64::from(2 * kv) * u64::from(self.head_dim) * h;
+        let o_proj = u64::from(self.num_attention_heads / tp) * u64::from(self.head_dim) * h;
+        let mlp = 3 * (u64::from(self.intermediate_size) / tp64) * h;
+        let layers = u64::from(self.num_hidden_layers)
+            * dense_weight_bytes(self.layer_dtype, qkv + ctx_kv + o_proj + mlp);
+        // Markov head: markov_w1 (V x r, replicated) + markov_w2 ((V / tp) x r,
+        // ParallelLMHead TP-sharded) in BF16.
+        let markov_w1 = u64::from(self.vocab_size) * u64::from(self.markov_rank) * 2;
+        let markov_w2 = (u64::from(self.vocab_size) / tp64) * u64::from(self.markov_rank) * 2;
+        fc + layers + markov_w1 + markov_w2
+    }
+}
+
+fn u_field(obj: &Value, key: &str) -> Result<u32> {
+    let v = obj
+        .get(key)
+        .and_then(Value::as_u64)
+        .with_context(|| format!("missing integer field `{key}`"))?;
+    u32::try_from(v).with_context(|| format!("field `{key}` = {v} overflows u32"))
 }

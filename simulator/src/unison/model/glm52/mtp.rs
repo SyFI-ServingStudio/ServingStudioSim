@@ -1,7 +1,7 @@
 //! MTP 层在 decoder 层两头的部分：拼输入（token embedding 和前一次的 hidden）和采样头，一个 rank 的视角。
 //! 照 `worklet/glm52_mtp_prelude_local.rs`、`glm52_mtp_head_local.rs`。
 
-use crate::arch::glm52_model_cfg::Glm52ModelCfg;
+use crate::unison::model::glm52::config::Glm52ModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;

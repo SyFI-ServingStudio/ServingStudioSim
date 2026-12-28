@@ -24,7 +24,6 @@
 
 use std::sync::Arc;
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, KvCacheAppendKernel,
@@ -37,8 +36,9 @@ use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe,
     SlotInput,
 };
+use crate::unison::op::compound::Op;
 
-use super::dflash2_checkpoint::validate_against_checkpoints;
+use crate::unison::model::dflash2_draft::checkpoint::validate_against_checkpoints;
 
 /// Raw DFlash2 context-KV identity for one rank-local compute section.
 #[derive(Clone, Debug)]
@@ -508,7 +508,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worklet::dflash2_checkpoint::GLM53_DFLASH2 as CKPT;
+    use crate::unison::model::dflash2_draft::checkpoint::GLM53_DFLASH2 as CKPT;
 
     const HIDDEN_DIM: u32 = CKPT.hidden_dim;
     const HEAD_DIM: u32 = CKPT.head_dim;

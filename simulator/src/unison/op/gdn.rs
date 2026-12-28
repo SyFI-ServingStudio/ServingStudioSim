@@ -12,7 +12,7 @@ use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::kda::ShortConvWeight;
 use crate::unison::op::math::OpMath;
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
-use crate::op::ssm::{GdnPrefillOp, GdnPrefillOpConfig, GdnPrefillOpInput};
+use crate::unison::op::compound::gdn_prefill::{GdnPrefillOp, GdnPrefillOpConfig, GdnPrefillOpInput};
 use crate::timing::kernels::{GdnCausalConvPrefillKernelConfig, GdnCausalConvPrefillSpec, GdnChunkDeltaRuleKernelConfig, GdnChunkDeltaRuleKernelInput, GdnChunkDeltaRuleSpec};
 use crate::timing::kernels::{GdnPrefillPostConvKernelConfig, GdnPrefillPostConvKernelInput, GdnPrefillPostConvSpec};
 use crate::timing::kernels::{

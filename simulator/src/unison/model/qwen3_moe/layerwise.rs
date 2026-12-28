@@ -2,14 +2,14 @@
 //! prologue（embedding）、pre_attn（第 0 层 attention 前的 norm + QKV）、post_attn（一层的 o_proj、路由、专家，接着下一层的 norm + QKV）、
 //! post_attn_last（最后一层，没有下一层的那段）、epilogue（final norm + lm_head）。
 
-use crate::arch::contract::{AttnArchInput, AttnLayerwiseModel, FfnArchInput, FfnLayerwiseModel};
-use crate::arch::kv_layout::KvCacheLayout;
-use crate::arch::moe_model_cfg::MoeModelCfg;
-use crate::arch::qwen3_attn_layerwise::Qwen3AttnParallel;
-use crate::arch::qwen3_ffn_moe_layerwise::Qwen3FfnMoeParallel;
-use crate::arch::qwen3_fp8_ffn_moe_layerwise::Qwen3Fp8FfnMoeParallel;
+use crate::contract::{AttnArchInput, AttnLayerwiseModel, FfnArchInput, FfnLayerwiseModel};
+use crate::contract::kv_layout::KvCacheLayout;
+use crate::unison::model::qwen3_moe::config::MoeModelCfg;
+use crate::unison::model::qwen3_moe::config::Qwen3AttnParallel;
+use crate::unison::model::qwen3_moe::config::Qwen3FfnMoeParallel;
+use crate::unison::model::qwen3_moe::config::Qwen3Fp8FfnMoeParallel;
 use crate::common::Fabric;
-use crate::op::moe::{MoeNetConfig, Placement};
+use crate::unison::op::compound::moe_p2p::{MoeNetConfig, Placement};
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::{BuildError, CostManifestDoc, LeafMetrics, PerfApiBridge, SlotInput};
 use crate::unison::batch::{IterationBatch, RowCountSource};

@@ -3,9 +3,9 @@
 //! - [`build_dp_attention_tp_ffn`] 对照 `arch/llama3_dp_attn_tp_ffn.rs`：attention 是 ffn_tp / attn_tp 个独立的 DP 组，
 //!   每组 attn_tp 张卡，FFN 在全部卡上做 TP。
 
-use crate::arch::llama3_dense::DenseParallel;
-use crate::arch::llama3_dp_attn_tp_ffn::DpAttnTpFfnParallel;
-use crate::arch::model_cfg::ModelCfg;
+use crate::unison::model::llama3_config::DenseParallel;
+use crate::unison::model::llama3_config::DpAttnTpFfnParallel;
+use crate::unison::model::llama3_config::ModelCfg;
 use crate::timing::{BuildError, Dim, PerfApiBridge};
 use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::dsl;
@@ -40,7 +40,7 @@ fn build(model_name: String, model: &ModelCfg, attention_tp: u16, ffn_tp: u16, g
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel};
+    use crate::contract::{ArchGroupInput, IterwiseUnifiedModel};
     use crate::arch::{llama3_dense, llama3_dp_attn_tp_ffn};
     use crate::timing::CostTree;
     use crate::unison::model::arch_comparison::{contexts, group, iteration, iterwise_answers, median_eval_us, missing_profile_rows, Evaluated};

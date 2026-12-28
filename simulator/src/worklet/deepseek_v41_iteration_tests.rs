@@ -14,6 +14,7 @@ use super::deepseek_v41_head_tp::tests as head;
 use super::deepseek_v41_moe_ffn_ep::tests as ffn;
 use super::deepseek_v41_prologue_tp::tests as prologue;
 use super::*;
+use crate::unison::model::deepseek_v41::config::DeepseekV41AttentionEntry;
 use crate::timing::{CostNode, CostTree, CostTreeBuilder, PerfApiBridge};
 
 fn compile_iteration() -> CostTree {

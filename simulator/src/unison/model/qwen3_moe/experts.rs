@@ -1,6 +1,6 @@
 //! 路由专家：各 EP rank 的负载（部署按路由分布算）。子网本身见 [`grouped_experts`](crate::unison::model::grouped_experts)。
 
-use crate::arch::moe_model_cfg::MoeModelCfg;
+use crate::unison::model::qwen3_moe::config::MoeModelCfg;
 use crate::timing::routing::RoutingDistribution;
 use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::model::grouped_experts::{ExpertKernels, Experts};

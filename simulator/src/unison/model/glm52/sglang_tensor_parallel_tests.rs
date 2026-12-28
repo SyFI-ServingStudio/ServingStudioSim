@@ -1,8 +1,9 @@
 //! SGLang TP 部署对照手写 arch，规则同 [`super::tests`]。
 
-use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel};
-use crate::arch::glm52_model_cfg::Glm52MtpMode;
-use crate::arch::glm52_sglang_nvfp4_tp_dsa_moe::{self as original, Glm52SglangNvfp4TpDsaMoeParallel};
+use crate::contract::{ArchGroupInput, IterwiseUnifiedModel};
+use crate::unison::model::glm52::config::Glm52MtpMode;
+use crate::arch::glm52_sglang_nvfp4_tp_dsa_moe as original;
+use crate::unison::model::glm52::sglang_rules::Glm52SglangNvfp4TpDsaMoeParallel;
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
 use crate::unison::model::arch_comparison::{contexts, group, comparison_bridge, ComparedDeployment};

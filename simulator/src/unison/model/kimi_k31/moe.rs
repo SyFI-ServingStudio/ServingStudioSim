@@ -1,6 +1,6 @@
 //! latent MoE：routed experts 在 latent 宽度上跑（down → experts → norm → up），共享专家在原宽度上跑，最后相加。
 
-use crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark::KimiK31ModelCfg;
+use crate::unison::model::kimi_k31::config::KimiK31ModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;

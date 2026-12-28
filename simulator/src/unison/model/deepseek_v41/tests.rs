@@ -7,15 +7,18 @@ use std::time::Instant;
 use super::batch::{BatchRules, EVERY_ROW, HEAD_POST_ROWS, HEAD_ROWS, LATE, RUNS, SCATTERS, SPLITS_AT_CUT};
 use super::comparison::{active_keys, check_launches, open_golden};
 use super::model::{DeepseekV41Model, Deployment};
-use crate::arch::config::ModelSpec;
-use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::deepseek_v41_engram_fetch::EngramFetch;
-use crate::arch::deepseek_v41_vllm::{self as tp_arch, DeepseekV41ModelCfg, DeepseekV41VllmParallel};
-use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe::{self as dp_arch, DeepInferEngine, DeepseekV41VllmDpParallel};
+use crate::arch_selector::config::ModelSpec;
+use crate::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
+use crate::unison::model::deepseek_v41::engram_fetch::EngramFetch;
+use crate::arch::deepseek_v41_vllm as tp_arch;
+use crate::unison::model::deepseek_v41::config::{DeepseekV41ModelCfg, DeepseekV41VllmParallel};
+use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe as dp_arch;
+use crate::unison::model::deepseek_v41::data_parallel::{DeepInferEngine, DeepseekV41VllmDpParallel};
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::PerfApiBridge;
 use crate::unison::batch::{BatchStep, RowCountSource};
 use crate::unison::model::arch_comparison::{accepted_or_why, exact_totals, iterwise_answers, slot_keys, tree_from, Evaluated};
+use crate::unison::model::deepseek_v41::config as deepseek_v41_config;
 
 pub(super) const GPU: &str = "NVIDIA B200";
 
@@ -65,7 +68,7 @@ fn tensor(serialize_streams: bool, replay: bool, max_model_len: u32) -> Parallel
         decoder_swa_bounded_replay: replay,
         max_model_len,
         max_num_batched_tokens: 2048,
-        cudagraph_capture_sizes: tp_arch::vllm_default_cudagraph_capture_sizes(2048),
+        cudagraph_capture_sizes: deepseek_v41_config::vllm_default_cudagraph_capture_sizes(2048),
     })
 }
 
@@ -76,7 +79,7 @@ fn data(replay: bool, deepinfer: Option<DeepInferEngine>, fetch: EngramFetch) ->
         max_model_len: if is_deepinfer { 1_048_576 } else { 131_072 },
         decoder_swa_bounded_replay: replay,
         max_num_batched_tokens: if is_deepinfer { 16_384 } else { 2048 },
-        cudagraph_capture_sizes: tp_arch::vllm_default_cudagraph_capture_sizes(2048),
+        cudagraph_capture_sizes: deepseek_v41_config::vllm_default_cudagraph_capture_sizes(2048),
         deepinfer,
         dp_size: 4,
     }, fetch)

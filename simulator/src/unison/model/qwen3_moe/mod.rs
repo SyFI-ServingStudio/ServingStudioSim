@@ -4,6 +4,7 @@
 //! - [`layerwise`]：attention 和 FFN 分开部署（AFD），逐层计价。对照 `arch/qwen3_attn_layerwise.rs`、
 //!   `arch/qwen3_ffn_moe_layerwise.rs` 和 `arch/qwen3_fp8_ffn_moe_layerwise.rs`。
 
+pub mod config;
 mod experts;
 pub mod iterwise;
 pub mod layerwise;

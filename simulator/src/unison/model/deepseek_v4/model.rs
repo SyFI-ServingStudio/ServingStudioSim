@@ -1,8 +1,8 @@
 //! 层结构、forward、部署、批次规则和 backend 设定，以及接到 `IterwiseUnifiedModel`。
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::deepseek_v4_vllm::{self as arch, DeepseekV4ModelCfg, DeepseekV4VllmParallel};
-use crate::arch::kv_layout::KvCacheLayout;
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+use crate::unison::model::deepseek_v4::config::{DeepseekV4ModelCfg, DeepseekV4VllmParallel};
+use crate::contract::kv_layout::KvCacheLayout;
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::*;
@@ -15,6 +15,7 @@ use crate::unison::dsl::{self, Approximation, program, Tensor};
 use crate::unison::op::{self, ExpertBlockRows, ExpertParallelGroup, GemmOutput, LocalExperts, MhcBoundary, MhcHeadWeights, MhcMix, StepLimits, StreamUpdate};
 
 use super::attention::{fp8_linear, AttentionBlock, LayerRole, ROWS};
+use crate::unison::model::deepseek_v4::config as deepseek_v4_config;
 
 /// 最忙的 DP rank 的批次。
 pub const CRITICAL_RANK: &str = "critical_rank";
@@ -43,15 +44,14 @@ pub struct Deployment {
 
 impl Deployment {
     pub fn new(model: &DeepseekV4ModelCfg, parallel: &DeepseekV4VllmParallel, routing: &RoutingDistribution) -> Result<Self, BuildError> {
-        // 能不能这样部署由原 arch 判断。
-        arch::build_configs(model, parallel, routing)?;
+        deepseek_v4_config::check_deployment(parallel, routing)?;
         Ok(Deployment {
             model: model.clone(),
             gpu_name: parallel.gpu_name.clone(),
             ranks: parallel.ep_size.into(),
             serialize_streams: parallel.serialize_streams,
             max_num_batched_tokens: parallel.max_num_batched_tokens,
-            experts: LocalExperts { popularity_ppm: arch::critical_contiguous_shard(routing.ppm(), parallel.ep_size.into()), top_k: model.top_k },
+            experts: LocalExperts { popularity_ppm: deepseek_v4_config::critical_contiguous_shard(routing.ppm(), parallel.ep_size.into()), top_k: model.top_k },
             constants: ConfigConstants::default(),
         })
     }
@@ -67,7 +67,7 @@ impl Deployment {
     }
 
     pub fn iteration_batch(&self, input: &UnifiedArchInput) -> Result<IterationBatch, String> {
-        let step = arch::normalize_input(input, self.ranks as u16)?;
+        let step = deepseek_v4_config::normalize_input(input, self.ranks as u16)?;
         let max_model_len = self.model.max_model_len;
         // decode 请求的上下文含这一步的 token。
         let decode_requests = step.attention.decode_kv_lens.iter()
@@ -97,13 +97,13 @@ impl Deployment {
     fn backend_defaults(&self) -> BackendDefaults {
         BackendDefaults::new()
             .kind::<ElementwiseSpec>(&["torch"])
-            .kind::<MhcPreRmsNormSpec>(arch::MHC_BACKENDS)
-            .kind::<MhcFusedPostPreRmsNormSpec>(arch::MHC_BACKENDS)
-            .kind::<MhcTerminalHeadSpec>(arch::MHC_BACKENDS)
-            .kind::<Fp8PerTokenGroupQuantSpec>(arch::QUANT_BACKENDS)
-            .kind_with_dtype::<SingleGemmSpec>(DType::Fp8E4m3, arch::GEMM_BACKENDS)
+            .kind::<MhcPreRmsNormSpec>(deepseek_v4_config::MHC_BACKENDS)
+            .kind::<MhcFusedPostPreRmsNormSpec>(deepseek_v4_config::MHC_BACKENDS)
+            .kind::<MhcTerminalHeadSpec>(deepseek_v4_config::MHC_BACKENDS)
+            .kind::<Fp8PerTokenGroupQuantSpec>(deepseek_v4_config::QUANT_BACKENDS)
+            .kind_with_dtype::<SingleGemmSpec>(DType::Fp8E4m3, deepseek_v4_config::GEMM_BACKENDS)
             .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["torch_linear"])
-            .kind::<GemmFp32OutputSpec>(arch::FP32_GEMM_BACKENDS)
+            .kind::<GemmFp32OutputSpec>(deepseek_v4_config::FP32_GEMM_BACKENDS)
             .kind::<QKvRmsNormSpec>(&["vllm_triton"])
             .kind::<QnormRopeKvInsertSpec>(&["vllm_cuda"])
             .call("attn.compress_store", &["vllm_cutedsl"])
@@ -116,12 +116,12 @@ impl Deployment {
             .kind::<CompressedSparseMlaPrefillSpec>(&["vllm_flashmla_bf16"])
             .kind::<CompressedSparseMlaDecodeSpec>(&["vllm_flashmla_fp8_cudagraph"])
             .kind::<InvRopeFp8QuantSpec>(&["vllm_triton"])
-            .kind::<ClampedSwigluSpec>(arch::CLAMPED_SWIGLU_BACKENDS)
-            .kind::<MoeEpAllGatherSpec>(arch::COLLECTIVE_BACKENDS)
-            .kind::<MoeEpReduceScatterSpec>(arch::COLLECTIVE_BACKENDS)
+            .kind::<ClampedSwigluSpec>(deepseek_v4_config::CLAMPED_SWIGLU_BACKENDS)
+            .kind::<MoeEpAllGatherSpec>(deepseek_v4_config::COLLECTIVE_BACKENDS)
+            .kind::<MoeEpReduceScatterSpec>(deepseek_v4_config::COLLECTIVE_BACKENDS)
             .kind::<MoeTopkSoftplusSqrtSpec>(&["vllm_cuda"])
             .kind::<MoeAlignBlockSizeSpec>(&["vllm_cuda"])
-            .kind::<Mxfp4MarlinMoeGemmSpec>(arch::MARLIN_BACKENDS)
+            .kind::<Mxfp4MarlinMoeGemmSpec>(deepseek_v4_config::MARLIN_BACKENDS)
             .kind::<MoeSumSpec>(&["vllm_cuda"])
     }
 }
@@ -162,7 +162,7 @@ impl MoeBlock {
         let weight = |local: &str, shape: Vec<Dim>, dtype: DType| dsl::parameter(&format!("{name}.{local}.weight"), shape, dtype);
         MoeBlock {
             swiglu_limit: deployment.constants.swiglu_limit,
-            selects_by_token: layer < arch::NUM_HASH_LAYERS,
+            selects_by_token: layer < deepseek_v4_config::NUM_HASH_LAYERS,
             gate: weight("gate", vec![model.num_experts.clone(), hidden.clone()], DType::Bf16),
             shared_gate_up: weight("shared.gate_up", vec![2 * shared_width.clone(), hidden.clone()], DType::Fp8E4m3),
             shared_down: weight("shared.down", vec![hidden.clone(), shared_width], DType::Fp8E4m3),
@@ -286,7 +286,7 @@ impl DeepseekV4Model {
             DeepseekV4::new(deployment.clone()).forward();
         });
         let compiled = CompiledProgram::build(&recording, "forward", name, LayerFolding::AllIdentical, &deployment.backend_defaults(), bridge)?;
-        Ok(DeepseekV4Model { kv_cache_layout: arch::kv_cache_layout(&deployment.model), deployment, compiled })
+        Ok(DeepseekV4Model { kv_cache_layout: deepseek_v4_config::kv_cache_layout(&deployment.model), deployment, compiled })
     }
 
     pub(super) fn valid_batch(&self, input: &UnifiedArchInput) -> IterationBatch {

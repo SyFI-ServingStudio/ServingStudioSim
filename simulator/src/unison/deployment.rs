@@ -11,13 +11,14 @@ use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
 
-use crate::arch::build as arch_build;
-use crate::arch::build::{ArchInputs, Glm53Dflash2Draft};
-use crate::arch::config::{AttnArchSel, DsaGluePricing, FfnArchSel, IterArchSel};
-use crate::arch::contract::{DsaCpScope, IterwiseUnifiedModel, SpeculativeUnifiedModel};
-use crate::arch::glm52_model_cfg::Glm52MtpMode;
-use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::{ExpertExchange, Glm53FlashDpAttnEpParallel};
-use crate::arch::kv_layout::{KvCacheLayout, PipelineKvShares};
+use crate::arch_selector::inputs as arch_build;
+use crate::arch_selector::inputs::{ArchInputs, Glm53Dflash2Draft};
+use crate::arch_selector::config::{AttnArchSel, DsaGluePricing, FfnArchSel, IterArchSel};
+use crate::contract::{DsaCpScope, IterwiseUnifiedModel, SpeculativeUnifiedModel};
+use crate::unison::model::glm52::config::Glm52MtpMode;
+use crate::unison::model::expert_exchange::ExpertExchange;
+use crate::unison::model::glm53_flash_dp_ep::config::Glm53FlashDpAttnEpParallel;
+use crate::contract::kv_layout::{KvCacheLayout, PipelineKvShares};
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
 use crate::unison::config_constants::ConfigConstants;

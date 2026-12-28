@@ -31,7 +31,7 @@ use std::sync::Arc;
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 
-use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvGrowth};
+use crate::contract::kv_layout::{KvCacheLayout, KvCachePart, KvGrowth};
 
 use super::state_retention::StateRetention;
 
@@ -163,7 +163,7 @@ pub struct KvAccountingOptions {
     /// a part of the layout at most once.
     pub part_padding: Vec<PartPadding>,
     /// The engine block in tokens instead of the layout's
-    /// ([`crate::arch::kv_layout::EngineOverhead::with_block_tokens`]).
+    /// ([`crate::contract::kv_layout::EngineOverhead::with_block_tokens`]).
     pub block_tokens: Option<u32>,
     /// `None` follows the overhead mode: `prompt_end` under `vllm`,
     /// `response_end` under `none`.
@@ -250,10 +250,10 @@ impl KvAccounting {
     #[cfg(test)]
     pub(crate) fn tokens_for_test(capacity_tokens: u64) -> SharedKvAccounting {
         let layout =
-            KvCacheLayout::new().with_part(crate::arch::kv_layout::KvCachePart::per_token(
+            KvCacheLayout::new().with_part(crate::contract::kv_layout::KvCachePart::per_token(
                 "kv",
                 1,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ));
         Arc::new(Self::resolve(&layout, KvAccountingOptions::default(), capacity_tokens).unwrap())
     }
@@ -908,7 +908,7 @@ fn gcd(a: u64, b: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::kv_layout::{EngineOverhead, KvCachePart};
+    use crate::contract::kv_layout::{EngineOverhead, KvCachePart};
 
     fn options(overhead: KvOverhead) -> KvAccountingOptions {
         KvAccountingOptions {
@@ -921,7 +921,7 @@ mod tests {
         KvCacheLayout::new().with_part(KvCachePart::per_token(
             "kv",
             bytes_per_token,
-            crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            crate::contract::kv_layout::KvPrecision::FP8_E4M3,
         ))
     }
 
@@ -934,13 +934,13 @@ mod tests {
             .with_part(KvCachePart::per_token(
                 "k",
                 1_000,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
             .with_part(KvCachePart::compressed(
                 "index",
                 4,
                 500,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
             .with_engine(EngineOverhead {
                 block_tokens: Some(16),
@@ -1006,20 +1006,20 @@ mod tests {
             .with_part(KvCachePart::per_token(
                 "global",
                 10,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
             .with_part(KvCachePart::sliding_window(
                 "swa",
                 512,
                 10,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
             .with_part(
                 KvCachePart::sliding_window(
                     "sconv",
                     4,
                     20,
-                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                 )
                 .padded_to(30),
             )
@@ -1071,13 +1071,13 @@ mod tests {
             .with_part(KvCachePart::per_token(
                 "gqa",
                 100,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
             .with_part(
                 KvCachePart::per_request(
                     "gdn",
                     300_000,
-                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                 )
                 .padded_to(316_800),
             )
@@ -1398,7 +1398,7 @@ mod tests {
 
     #[test]
     fn parts_outside_the_shared_pool_change_no_charge() {
-        use crate::arch::kv_layout::{KvPrecision, ModelRole, PartStorage};
+        use crate::contract::kv_layout::{KvPrecision, ModelRole, PartStorage};
         // A draft window in a pool of its own and a state kept in
         // preallocated slots: listed in the layout, never charged.
         let with_outside = gdn_layout()

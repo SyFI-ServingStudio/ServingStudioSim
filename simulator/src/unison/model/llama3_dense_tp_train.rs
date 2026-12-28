@@ -18,8 +18,8 @@
 //! 批次：一个 micro-batch 是 sequence_count 条等长序列，用 [`training_micro_batch`] 构造成 `IterationBatch`
 //! （token 数 = 条数 × 序列长度，请求数 = 条数，没有 prefill / decode 列表）。序列长度是 build 参数，进 attention 的 config。
 
-use crate::arch::model_cfg::ModelCfg;
-use crate::arch::DenseTpParallel;
+use crate::unison::model::llama3_config::ModelCfg;
+use crate::unison::model::llama3_config::DenseTpParallel;
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{

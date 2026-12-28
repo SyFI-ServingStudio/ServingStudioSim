@@ -31,8 +31,8 @@
 //! states and windows, which the scale shrinks with the per-token parts and the
 //! pull leaves out.
 
-use crate::arch::kv_layout::{KvCacheLayout, KvGrowth, PipelineKvShares};
 use crate::common::Time;
+use crate::contract::kv_layout::{KvCacheLayout, KvGrowth, PipelineKvShares};
 use crate::worker::shared::copy_engine::CopyEngine;
 
 use super::kv_accounting::{charged_bytes_per_entry, KvAccountingOptions};
@@ -189,13 +189,13 @@ impl BalancedRetention {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::kv_layout::KvCachePart;
+    use crate::contract::kv_layout::KvCachePart;
 
     fn per_token(bytes: u64) -> KvCacheLayout {
         KvCacheLayout::new().with_part(KvCachePart::per_token(
             "kv",
             bytes,
-            crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            crate::contract::kv_layout::KvPrecision::FP8_E4M3,
         ))
     }
 

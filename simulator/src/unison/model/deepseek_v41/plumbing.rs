@@ -1,7 +1,7 @@
 //! 投机的一步在 forward 之外的小发射（元数据、索引、采样和 draft 的记账）。没有各自的 L1 kernel，按读写字节计价；
 //! 每项是 (名字, 连续几次, 行数, 每行读的字节, 每行写的字节)。字节数出自两个引擎的源码，和原 arch 的表相同。
 
-use crate::arch::deepseek_v41_vllm::{DeepseekV41ModelCfg, KV_BLOCK_SIZE, SWA_BLOCK_SIZE};
+use crate::unison::model::deepseek_v41::config::{DeepseekV41ModelCfg, KV_BLOCK_SIZE, SWA_BLOCK_SIZE};
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;
@@ -129,4 +129,16 @@ pub fn deepinfer(geometry: &Geometry, page_tokens: u32, sampler: &DeepInferSampl
         ("token_scatter", draft_tokens, DRAFT_REQUESTS, I64, I32),
         ("store_mtp_info", 1, ROWS, I64, kept * (FP32 + I32)),
     ]);
+}
+
+/// One step's sizes the plumbing reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlumbingShape {
+    pub padded_tokens: u32,
+    pub requests: u32,
+    /// Context length of each scheduled request (its KV after this step).
+    pub contexts: Vec<u32>,
+    pub logits_rows: u32,
+    pub draft_requests: u32,
+    pub draft_rows: u32,
 }

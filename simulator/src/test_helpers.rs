@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::arch::contract::{
+use crate::contract::{
     AttnArchInput, AttnLayerwiseModel, FfnArchInput, IterwiseUnifiedModel, SpeculativeArchInput,
     SpeculativeUnifiedModel, UnifiedArchInput,
 };
@@ -79,7 +79,7 @@ pub(crate) const fn text_request(
 pub(crate) struct FakeModel {
     pub ms: f64,
     pub dp_groups: u16,
-    pub kv_layout: Option<crate::arch::kv_layout::KvCacheLayout>,
+    pub kv_layout: Option<crate::contract::kv_layout::KvCacheLayout>,
 }
 
 impl FakeModel {
@@ -120,13 +120,13 @@ impl IterwiseUnifiedModel for FakeModel {
             routing_imbalance_ms: 0.0,
         }
     }
-    fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
+    fn kv_cache_layout(&self) -> crate::contract::kv_layout::KvCacheLayout {
         self.kv_layout.clone().unwrap_or_else(|| {
-            crate::arch::kv_layout::KvCacheLayout::new().with_part(
-                crate::arch::kv_layout::KvCachePart::per_token(
+            crate::contract::kv_layout::KvCacheLayout::new().with_part(
+                crate::contract::kv_layout::KvCachePart::per_token(
                     "kv",
                     1,
-                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                 ),
             )
         })
@@ -160,12 +160,12 @@ impl SpeculativeUnifiedModel for FakeSpeculativeModel {
         assert_eq!(batch.draft_tokens, self.draft_tokens);
         lm(self.ms)
     }
-    fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
-        crate::arch::kv_layout::KvCacheLayout::new()
-            .with_part(crate::arch::kv_layout::KvCachePart::per_token(
+    fn kv_cache_layout(&self) -> crate::contract::kv_layout::KvCacheLayout {
+        crate::contract::kv_layout::KvCacheLayout::new()
+            .with_part(crate::contract::kv_layout::KvCachePart::per_token(
                 "kv",
                 1,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
     }
     fn max_model_len(&self) -> u32 {
@@ -194,12 +194,12 @@ impl AttnLayerwiseModel for FakeAttn {
     fn gpus_per_replica(&self) -> u16 {
         1
     }
-    fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
-        crate::arch::kv_layout::KvCacheLayout::new().with_part(
-            crate::arch::kv_layout::KvCachePart::per_token(
+    fn kv_cache_layout(&self) -> crate::contract::kv_layout::KvCacheLayout {
+        crate::contract::kv_layout::KvCacheLayout::new().with_part(
+            crate::contract::kv_layout::KvCachePart::per_token(
                 "kv",
                 1,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ),
         )
     }
@@ -227,7 +227,7 @@ pub(crate) struct FakeFfn {
     pub layers: u32,
 }
 
-impl crate::arch::contract::FfnLayerwiseModel for FakeFfn {
+impl crate::contract::FfnLayerwiseModel for FakeFfn {
     fn num_layers(&self) -> u32 {
         self.layers
     }

@@ -46,27 +46,28 @@
 //! Markov sampler (off). The step's metadata, input prep and sampler/draft
 //! bookkeeping launches are [`StepPlumbing`] placeholders.
 
-use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{ensure, Context, Result};
-use serde::Deserialize;
+use anyhow::Result;
 
-use crate::arch::contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
-use crate::arch::deepseek_v41_dspark_plumbing::{
-    PlumbingShape, StepPlumbing, StepPlumbingConfig,
+use crate::contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
+use crate::unison::model::deepseek_v41::plumbing::PlumbingShape;
+use crate::arch::deepseek_v41_dspark_plumbing::{StepPlumbing, StepPlumbingConfig};
+use crate::arch::deepseek_v41_vllm;
+use crate::unison::model::deepseek_v41::config::{
+    DeepseekV41CudaGraphs, DeepseekV41ModelCfg, DeepseekV41VllmParallel, ELEMENTWISE_BACKENDS,
+    KV_INSERT_BACKENDS, LM_HEAD_BACKENDS, MAX_NUM_SEQS, MXFP8_GEMM_BACKENDS, NormalizedInput,
+    kv_cache_layout,
 };
 use crate::arch::deepseek_v41_vllm::{
-    self, kv_cache_layout, layer_config, normalize_step, prefill_pairs, BoundedReplay,
-    DeepseekV41CudaGraphs, DeepseekV41LayerConfig, DeepseekV41ModelCfg, DeepseekV41ReplayConfig,
-    DeepseekV41Step, DeepseekV41VllmConfigs, DeepseekV41VllmModel, DeepseekV41VllmParallel,
-    DeepseekV41VllmResolved, LayerKind, NormalizedInput, ELEMENTWISE_BACKENDS, KV_INSERT_BACKENDS,
-    LM_HEAD_BACKENDS, MAX_NUM_SEQS, MXFP8_GEMM_BACKENDS,
+    DeepseekV41LayerConfig, DeepseekV41ReplayConfig, DeepseekV41VllmConfigs, DeepseekV41VllmModel,
+    DeepseekV41VllmResolved, layer_config,
 };
-use crate::arch::kv_layout::KvCacheLayout;
-use crate::op::attention::DeepseekV41CandidateRole;
-use crate::op::spec::{DsparkMarkovStepConfig, DsparkMarkovStepInput, DsparkMarkovStepOp};
-use crate::op::Op;
+use crate::contract::kv_layout::KvCacheLayout;
+use crate::unison::op::compound::dspark_markov_step::{
+    DsparkMarkovStepConfig, DsparkMarkovStepInput, DsparkMarkovStepOp,
+};
+use crate::unison::op::compound::Op;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::{
     AllReduceFusionKernel, AllReduceFusionKernelConfig, AllReduceFusionKernelInput,
@@ -76,101 +77,20 @@ use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
 };
-use crate::worklet::deepseek_v41_common::{eval_or_zero, placeholder};
+use crate::unison::op::compound::dspark_markov_step::{eval_or_zero, placeholder};
+use crate::unison::model::deepseek_v41::config::DeepseekV41AttentionEntry;
 use crate::worklet::{
-    DeepseekV41AttentionEntry, DeepseekV41AttentionLayer, DeepseekV41AttentionTpWorklet,
-    DeepseekV41AttentionTpWorkletConfig, DeepseekV41AttentionTpWorkletInput,
+    DeepseekV41AttentionTpWorklet, DeepseekV41AttentionTpWorkletConfig,
     DeepseekV41AttentionTpWorkletResolved, DeepseekV41DsparkContextKvLocalWorklet,
     DeepseekV41DsparkContextKvLocalWorkletConfig, DeepseekV41DsparkContextKvLocalWorkletInput,
     DeepseekV41DsparkContextKvLocalWorkletResolved, DeepseekV41HeadTpWorklet,
     DeepseekV41HeadTpWorkletConfig, DeepseekV41HeadTpWorkletInput,
-    DeepseekV41HeadTpWorkletResolved, DeepseekV41IndexRole, DeepseekV41MoeFfnEpWorklet,
-    DeepseekV41MoeFfnEpWorkletInput, DeepseekV41MoeFfnEpWorkletResolved,
-    DeepseekV41PrologueTpWorklet,
+    DeepseekV41HeadTpWorkletResolved, DeepseekV41MoeFfnEpWorklet, DeepseekV41MoeFfnEpWorkletInput,
+    DeepseekV41MoeFfnEpWorkletResolved, DeepseekV41PrologueTpWorklet,
 };
-
-/// The draft layers' compress ratio: SWA only.
-const DRAFT_COMPRESS_RATIO: u32 = 0;
-
-const ARCH_KIND: &str = "deepseek_v41_vllm_dspark";
-
-fn fit_failed(reason: impl Into<String>) -> BuildError {
-    BuildError::FitFailed {
-        kind: ARCH_KIND,
-        reason: reason.into(),
-    }
-}
-
-/// The DSpark fields of the checkpoint's `text_config`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DsparkCfg {
-    /// `num_nextn_predict_layers`: draft decoder layers (3).
-    pub num_draft_layers: u32,
-    /// `dspark_block_size`: positions one proposal drafts (5).
-    pub block_size: u32,
-    /// `dspark_target_layer_ids`: target layers feeding `main_proj` ([37, 38, 39]).
-    pub target_layer_ids: Vec<u32>,
-    /// `dspark_markov_rank` (256).
-    pub markov_rank: u32,
-    /// `dspark_n_routed_experts` (128).
-    pub num_experts: u32,
-    /// `dspark_num_experts_per_tok` (3).
-    pub top_k: u32,
-}
-
-#[derive(Deserialize)]
-struct JsonDsparkConfig {
-    num_nextn_predict_layers: u32,
-    num_hidden_layers: u32,
-    compress_ratios: Vec<u32>,
-    dspark_block_size: u32,
-    dspark_target_layer_ids: Vec<u32>,
-    dspark_markov_rank: u32,
-    dspark_n_routed_experts: u32,
-    dspark_num_experts_per_tok: u32,
-}
-
-impl DsparkCfg {
-    pub fn from_json(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading DeepSeek V4.1 config {}", path.display()))?;
-        let raw: JsonDsparkConfig =
-            serde_json::from_str(&text).context("parsing the DSpark fields")?;
-        let body = raw.num_hidden_layers as usize;
-        ensure!(
-            raw.compress_ratios.len() == body + raw.num_nextn_predict_layers as usize
-                && raw.compress_ratios[body..]
-                    .iter()
-                    .all(|&ratio| ratio == DRAFT_COMPRESS_RATIO),
-            "DSpark draft layers must be SWA-only (compress ratio 0)"
-        );
-        ensure!(
-            !raw.dspark_target_layer_ids.is_empty()
-                && raw
-                    .dspark_target_layer_ids
-                    .iter()
-                    .all(|&layer| layer < raw.num_hidden_layers),
-            "dspark_target_layer_ids must name body layers, got {:?}",
-            raw.dspark_target_layer_ids
-        );
-        ensure!(
-            raw.num_nextn_predict_layers > 0
-                && raw.dspark_block_size > 0
-                && raw.dspark_markov_rank > 0
-                && raw.dspark_num_experts_per_tok > 0
-                && raw.dspark_num_experts_per_tok <= raw.dspark_n_routed_experts,
-            "DSpark config fields must be positive with top-k <= experts"
-        );
-        Ok(Self {
-            num_draft_layers: raw.num_nextn_predict_layers,
-            block_size: raw.dspark_block_size,
-            target_layer_ids: raw.dspark_target_layer_ids,
-            markov_rank: raw.dspark_markov_rank,
-            num_experts: raw.dspark_n_routed_experts,
-            top_k: raw.dspark_num_experts_per_tok,
-        })
-    }
-}
+use crate::unison::model::deepseek_v41::dspark::{
+    DraftStep, DsparkCfg, check_draft, draft_kind, draft_model, normalize_dspark_input,
+};
 
 /// Every proposer config, beside the target's.
 pub struct DeepseekV41DsparkConfigs {
@@ -208,52 +128,6 @@ pub struct DeepseekV41DsparkResolved {
     kv_cache_layout: KvCacheLayout,
     cudagraph_capture_sizes: Vec<u32>,
     plumbing: StepPlumbingConfig,
-}
-
-/// The draft MoE geometry over the target's checkpoint facts.
-pub(crate) fn draft_model(model: &DeepseekV41ModelCfg, dspark: &DsparkCfg) -> DeepseekV41ModelCfg {
-    DeepseekV41ModelCfg {
-        num_experts: dspark.num_experts,
-        top_k: dspark.top_k,
-        ..model.clone()
-    }
-}
-
-pub(crate) fn draft_kind(entry: DeepseekV41AttentionEntry) -> LayerKind {
-    LayerKind {
-        attention: DeepseekV41AttentionLayer {
-            entry,
-            compress_ratio: DRAFT_COMPRESS_RATIO,
-            kv_source: false,
-            index: DeepseekV41IndexRole::None,
-            candidate: DeepseekV41CandidateRole::None,
-        },
-        engram: false,
-        candidate_metadata: false,
-        paged_metadata: false,
-    }
-}
-
-/// Checks shared by the TP and DP proposers.
-pub(crate) fn check_draft(
-    dspark: &DsparkCfg,
-    draft_demand: &ExpertDemand,
-    draft_tokens: u32,
-) -> std::result::Result<(), BuildError> {
-    if draft_tokens != dspark.block_size {
-        return Err(fit_failed(format!(
-            "DSpark drafts dspark_block_size = {} positions per proposal, got draft_tokens {draft_tokens}",
-            dspark.block_size
-        )));
-    }
-    if draft_demand.num_experts() != dspark.num_experts as usize {
-        return Err(fit_failed(format!(
-            "draft expert demand covers {} experts, expected {}",
-            draft_demand.num_experts(),
-            dspark.num_experts
-        )));
-    }
-    Ok(())
 }
 
 /// The `dspark_target_layer_ids` hidden states are produced inside the
@@ -470,21 +344,6 @@ impl DraftLayer {
             ev,
         );
     }
-}
-
-/// The draft call's shapes.
-pub(crate) struct DraftStep {
-    /// Target rows scheduled this step: the context-KV rows.
-    pub(crate) context_tokens: u32,
-    /// Requests the draft graph runs (padded to its FULL graph size).
-    pub(crate) requests: u32,
-    /// `draft_tokens x requests`: the backbone's rows.
-    pub(crate) rows: u32,
-    /// `draft_tokens x` live requests: the query rows the DFlash input prep
-    /// marks non-padding (`_prepare_dflash_inputs_kernel`); the graph's pad
-    /// slots past them are padding.
-    pub(crate) scheduled_rows: u32,
-    pub(crate) attention: DeepseekV41AttentionTpWorkletInput,
 }
 
 /// The proposer: context KV, embedding, draft layers, head, Markov steps.
@@ -822,103 +681,6 @@ impl DeepseekV41VllmDsparkModel {
     }
 }
 
-/// Split one speculative step into the target verify input, the decode
-/// request count the sampler resamples, and the draft call's shapes.
-pub(crate) fn normalize_dspark_input(
-    graphs: &DeepseekV41CudaGraphs,
-    input: &SpeculativeArchInput,
-    draft_tokens: u32,
-    max_model_len: u32,
-    replay: Option<&BoundedReplay>,
-) -> std::result::Result<(NormalizedInput, u32, DraftStep, PlumbingShape), String> {
-    if input.draft_tokens != draft_tokens {
-        return Err(format!(
-            "input draft_tokens {} must match model draft_tokens {draft_tokens}",
-            input.draft_tokens
-        ));
-    }
-    if input.groups.len() != 1 {
-        return Err(format!(
-            "TP attention takes exactly one group, got {}",
-            input.groups.len()
-        ));
-    }
-    let group = &input.groups[0];
-    let prefill = prefill_pairs(&group.prefill_chunk_pairs, max_model_len)?;
-    let mut decode = Vec::with_capacity(group.decode_requests.len());
-    for (index, request) in group.decode_requests.iter().enumerate() {
-        request
-            .check_verify_row(draft_tokens, max_model_len)
-            .map_err(|reason| format!("decode request {index}: {reason}"))?;
-        decode.push((request.query_len, request.kv_len));
-    }
-    let prefill_tokens: u32 = prefill.iter().map(|&(q, _)| q).sum();
-    let decode_tokens: u32 = decode.iter().map(|&(q, _)| q).sum();
-    if group.prefill_tokens != prefill_tokens
-        || group.decode_tokens != decode_tokens
-        || group.batch_tokens != prefill_tokens + decode_tokens
-    {
-        return Err("group token accounting is inconsistent".into());
-    }
-    // Every prefill chunk yields one logits row; every verify row one more.
-    let logits_rows = prefill.len() as u32 + decode_tokens;
-    let step = DeepseekV41Step { prefill, decode };
-    let target = normalize_step(graphs, &step, draft_tokens + 1, logits_rows, replay, None);
-
-    // Every scheduled request drafts a block. The draft forward is one FULL
-    // graph keyed by the request count (the verify width's capture sizes);
-    // past the largest it runs eager at the live count.
-    let live = step.request_count();
-    let graph = graphs.full_decode_requests(live, draft_tokens + 1);
-    let requests = if live == 0 { 0 } else { graph.unwrap_or(live) };
-    let rows = requests * draft_tokens;
-    // Each draft row attends its request's window plus the block before it.
-    let decode_kv_lens = step
-        .prefill
-        .iter()
-        .map(|&(_, context)| context)
-        .chain(step.decode.iter().map(|&(_, kv)| kv))
-        .flat_map(|context| {
-            (0..draft_tokens).map(move |offset| {
-                context
-                    .saturating_add(offset)
-                    .min(max_model_len.saturating_sub(1))
-            })
-        })
-        .collect();
-    let plumbing = PlumbingShape {
-        padded_tokens: target.full.rows,
-        requests: live,
-        contexts: step
-            .prefill
-            .iter()
-            .map(|&(_, context)| context)
-            .chain(step.decode.iter().map(|&(_, kv)| kv))
-            .collect(),
-        logits_rows: target.logits_rows,
-        draft_requests: requests,
-        draft_rows: rows,
-    };
-    let draft = DraftStep {
-        context_tokens: group.batch_tokens,
-        requests,
-        rows,
-        scheduled_rows: live.min(requests) * draft_tokens,
-        attention: DeepseekV41AttentionTpWorkletInput {
-            num_tokens: rows,
-            prefill_query_context_pairs: Vec::new(),
-            decode_kv_lens,
-            aux_stream_live: graph.is_some(),
-            full_graph: graph.is_some(),
-            // Draft layers have no `mhc_stream` (`dspark.py:128-138`).
-            mhc_overlap: false,
-            write_kv_only: false,
-            kv_written: false,
-        },
-    };
-    Ok((target, step.decode.len() as u32, draft, plumbing))
-}
-
 impl SpeculativeUnifiedModel for DeepseekV41VllmDsparkModel {
     fn check_input(&self, batch: &SpeculativeArchInput) -> Result<(), String> {
         self.normalize(batch).map(|_| ())
@@ -981,8 +743,10 @@ impl SpeculativeUnifiedModel for DeepseekV41VllmDsparkModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::config::ModelSpec;
-    use crate::arch::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
+    use std::path::Path;
+    use crate::unison::model::deepseek_v41::config as deepseek_v41_config;
+    use crate::arch_selector::config::ModelSpec;
+    use crate::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
 
     const CONFIG: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1013,7 +777,7 @@ mod tests {
             decoder_swa_bounded_replay: true,
             max_model_len: 131_072,
             max_num_batched_tokens: 2048,
-            cudagraph_capture_sizes: deepseek_v41_vllm::vllm_default_cudagraph_capture_sizes(2048),
+            cudagraph_capture_sizes: deepseek_v41_config::vllm_default_cudagraph_capture_sizes(2048),
         }
     }
 
@@ -1097,7 +861,7 @@ mod tests {
     fn plumbing_counts_follow_the_captured_groups_and_builders() {
         // vLLM logs `kv cache group sizes (32 x6, 128, 8)`: six SWA groups,
         // one packed full group, one compressor-ring group.
-        let groups = deepseek_v41_vllm::kv_groups(&model_cfg(), dspark().num_draft_layers);
+        let groups = deepseek_v41_config::kv_groups(&model_cfg(), dspark().num_draft_layers);
         assert_eq!((groups.swa, groups.full, groups.ring), (6, 1, 1));
         let cfg = StepPlumbingConfig::new(
             &model_cfg(),

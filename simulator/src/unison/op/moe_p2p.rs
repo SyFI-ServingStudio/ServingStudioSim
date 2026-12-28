@@ -5,7 +5,8 @@
 
 use std::sync::{Arc, OnceLock};
 
-use crate::op::moe::{simulate_moe_comm, BottleneckCurve, MoeNetConfig, P2pTier, SIM_SEED, SIM_TRIALS, SIM_T_GRID};
+use crate::unison::op::compound::moe_p2p_sim::simulate_moe_comm;
+use crate::unison::op::compound::moe_p2p::{BottleneckCurve, MoeNetConfig, P2pTier, SIM_SEED, SIM_TRIALS, SIM_T_GRID};
 use crate::timing::kernels::{P2pInterKernel, P2pInterKernelInput, P2pInterSpec, P2pIntraKernel, P2pIntraKernelInput, P2pIntraSpec};
 use crate::timing::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge, Probe};
 use crate::unison::batch::{IterationBatch, RowCountSource};

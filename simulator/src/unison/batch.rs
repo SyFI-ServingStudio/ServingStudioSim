@@ -13,7 +13,7 @@
 //! 怎么算出这份批次是部署的事，模型代码里没有引擎规则。行数和条件同样可以引用部署给的命名值
 //! （[`RowCountSource::Named`]、[`BatchPredicate::flag`]）。
 
-use crate::arch::contract::{split_short_appends, ArchGroupInput, SpeculativeArchGroupInput};
+use crate::contract::{ArchGroupInput, SpeculativeArchGroupInput, split_short_appends};
 use crate::unison::model::query_shard::QueryShardRule;
 
 /// 每迭代变化的行数。
@@ -352,7 +352,7 @@ impl BatchPredicate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::contract::SpeculativeDecodeInput;
+    use crate::contract::SpeculativeDecodeInput;
 
     /// 投机验证：行数和请求数分开；短 append 变成一行的 decode，不动行数和请求数。
     #[test]

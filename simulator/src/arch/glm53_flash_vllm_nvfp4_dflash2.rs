@@ -47,10 +47,6 @@
 //! the draft as its own group, so the store charges that window per request
 //! beside the KDA state, not per context token.
 
-use crate::arch::contract::{
-    ArchGroupInput, DsaCpFacts, IterwiseUnifiedModel, SpeculativeArchInput,
-    SpeculativeUnifiedModel, UnifiedArchInput,
-};
 use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::{
     Glm53FlashDpAttnEpConfigs, Glm53FlashDpAttnEpModel,
 };
@@ -60,9 +56,11 @@ use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{
     compile_draft_ranks, draft_kv_bytes_per_token, eval_draft_ranks, Dflash2DraftResolved,
     Dflash2DraftStage,
 };
-use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
-use crate::arch::weight_layout::WeightLayout;
-use crate::op::Op;
+use crate::contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
+use crate::contract::weight_layout::WeightLayout;
+use crate::contract::{
+    DsaCpFacts, IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel,
+};
 use crate::timing::kernels::{
     KdaRecoverSSMCommitKernel, KdaRecoverSSMCommitKernelConfig, KdaRecoverSSMCommitKernelInput,
 };
@@ -70,115 +68,35 @@ use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
 };
+use crate::unison::model::glm53_flash_dp_ep::config::{verify_batch, Glm53FlashDflash2Kernels};
+use crate::unison::op::compound::Op;
 
 const ARCH_KIND: &str = "glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2";
 
-/// The kernels a GLM-5.3-Flash NVFP4 DFlash2 graph runs where its worklets
-/// take a backend choice. Each arch fixes its own set: [`VLLM_FORK_KERNELS`]
-/// here, the design's in
-/// [`crate::arch::glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2`]. A
-/// run config's `backends` map still overrides any role.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Glm53FlashDflash2Kernels {
-    /// The MoE router gate GEMM (`moe.router.gate`).
-    pub router_gate: &'static [&'static str],
-    /// KDA chunked prefill (`kda.chunk_prefill`).
-    pub kda_chunk_prefill: &'static [&'static str],
-    /// KDA short causal conv over prefill tokens (`kda.short_conv_prefill`).
-    pub kda_conv_prefill: &'static [&'static str],
-    /// KDA `in_proj` and `o_proj`.
-    pub kda_in_out_proj: &'static [&'static str],
-    /// KDA RecoverSSM conv + verify (`kda.recoverssm_conv_verify`).
-    pub kda_conv_verify: &'static [&'static str],
-    /// KDA RecoverSSM commit (`kda_recoverssm_commit_group*`).
-    pub kda_commit: &'static [&'static str],
-    /// The routed experts (`moe.routed_rank*.fused_moe`).
-    pub routed_moe: &'static [&'static str],
-    /// DSA decode top-k (`dsa.indexer.topk_decode`).
-    pub dsa_topk_decode: &'static [&'static str],
-    /// DSA prefill top-k (`dsa.indexer.topk_prefill`).
-    pub dsa_topk_prefill: &'static [&'static str],
-    /// The mHC post + pre boundary between sublayers (`*mhc_post_pre`,
-    /// `mhc_fused_post_pre_rms_norm`).
-    pub mhc_post_pre: &'static [&'static str],
-    /// The after-MoE boundary that also sums the shared + routed outputs
-    /// (`attn_mhc_sum_post_pre` and the terminal post after an MoE layer,
-    /// `mhc_fused_sum_post_pre_rms_norm`), under `moe_combine_add_in_mhc_post`.
-    pub mhc_sum_post_pre: &'static [&'static str],
-    /// The DSA glue launches of the fork's launch list (`dsa.glue.*`).
-    pub dsa_fork_glue: &'static [&'static str],
-    /// `Parallel{overlap}` of the aux-stream shared expert against the routed
-    /// chain (`Glm53FlashDpAttnEpParallel::moe_shared_overlap`): one scalar
-    /// per kernel set, fitted by `model/fit_glm53_flash_moe_shared_overlap.py`
-    /// to the time the shared expert adds to that set's measured MoE block.
-    pub moe_shared_overlap: f32,
-}
-
-/// What the vLLM fork (79838a5a, the DFlash2 serving fork) calls; the source
-/// line is beside each field.
-pub const VLLM_FORK_KERNELS: Glm53FlashDflash2Kernels = Glm53FlashDflash2Kernels {
-    // `glm5next/nvidia/model.py:181` `self.gate = GateLinear(...)`: the CuTe
-    // `ll_bf16_gemm` up to 16 tokens, `torch.mm` above
-    // (`fused_moe/router/gate_linear.py:177-221`); the 2026-09 TP4 capture
-    // shows `cute_dsl_ll_bf16_dotprod`.
-    router_gate: &["vllm_gate_linear"],
-    // `glm5next/nvidia/kda.py:539` `chunk_kda_with_fused_gate`, FLA's Triton
-    // chunk KDA (`chunk_kda_scaled_dot_kkt_fwd_kernel_*` in the capture).
-    kda_chunk_prefill: &["vllm_triton"],
-    // `glm5next/nvidia/kda.py:456` `causal_conv1d_fn` from
-    // `mamba/ops/causal_conv1d.py`, Triton (`_causal_conv1d_fwd_kernel`).
-    kda_conv_prefill: &["vllm_triton"],
-    // `ReplicatedLinear` / `RowParallelLinear` at TP1: torch's linear.
-    kda_in_out_proj: &["torch_linear_vllm"],
-    // `kda.py` `recoverssm_backend = "cute"` on B200 with a bf16 state.
-    kda_conv_verify: crate::worklet::RECOVERSSM_CUTE_BACKENDS,
-    kda_commit: crate::worklet::RECOVERSSM_CUTE_BACKENDS,
-    // The ModelOpt NVFP4 MoE on SM100: FlashInfer's TRT-LLM routed kernel.
-    routed_moe: &["flashinfer_trtllm_routed_sm100"],
-    // `persistent_topk` (vLLM's "auto" top-k chain).
-    dsa_topk_decode: &["vllm_cuda"],
-    // vLLM's `top_k_per_row_prefill` (the TP arch's `TOPK_PREFILL_BACKENDS`).
-    dsa_topk_prefill: &["vllm_cuda"],
-    // `glm5next/common/model.py:405-408` `MHCFusedPostPreOp`, vLLM's TileLang
-    // mHC kernels. The add into the post is not a fork path; its TileLang
-    // addend variant is the nearest.
-    mhc_post_pre: &["vllm_tilelang"],
-    mhc_sum_post_pre: &["vllm_tilelang_post_addend"],
-    // Eager torch ops: `common/attention.py:318`, `nvidia/sparse_indexer.py:291,
-    // 563, 719, 746`, `common/sparse_indexer.py:114`.
-    dsa_fork_glue: &["torch_vllm"],
-    // The fork's MoE block on 8x B200 (EP8, NCCL all-gatherv / reduce-scatterv,
-    // shared expert uncapped): block with the aux-stream shared expert minus
-    // block without it, 8.3 / 8.1 / 9.6 / 17.3 us at 8 / 32 / 128 / 256 rows
-    // per rank (Slurm 21674). Fitted in
-    // `model/fit_glm53_flash_moe_shared_overlap.py` to the leaves' routed chain
-    // and shared expert; residual -0.7 / +1.9 / +2.2 / -2.8 us.
-    moe_shared_overlap: 0.9457,
-};
-
-impl Glm53FlashDflash2Kernels {
-    /// Set these kernels on the target's worklet configs.
-    pub fn apply(&self, configs: &mut Glm53FlashDpAttnEpConfigs) {
-        configs.local.router.gemm_backends = self.router_gate.to_vec();
-        for kda in [&mut configs.local.kda, &mut configs.kda_tp1] {
-            kda.chunk_prefill_backends = self.kda_chunk_prefill.to_vec();
-            kda.conv_prefill_backends = self.kda_conv_prefill.to_vec();
-            kda.in_out_proj_backends = self.kda_in_out_proj.to_vec();
-            kda.conv_verify_backends = self.kda_conv_verify.to_vec();
-            kda.commit_backends = self.kda_commit.to_vec();
-        }
-        for routed in &mut configs.routed {
-            routed.fused_moe_backends = self.routed_moe.to_vec();
-        }
-        configs.local.dsa.topk_backends = self.dsa_topk_decode.to_vec();
-        configs.local.dsa.topk_prefill_backends = self.dsa_topk_prefill.to_vec();
-        configs.local.dsa.fork_glue_backends = self.dsa_fork_glue.to_vec();
-        configs.local.mhc_fused.backends = self.mhc_post_pre.to_vec();
-        if let Some(sum) = &mut configs.mhc_post_addend {
-            sum.backends = self.mhc_sum_post_pre.to_vec();
-        }
-        configs.parallel.moe_shared_overlap = self.moe_shared_overlap;
+/// Set `kernels` on the target's worklet configs.
+pub(crate) fn apply_kernels(
+    kernels: &Glm53FlashDflash2Kernels,
+    configs: &mut Glm53FlashDpAttnEpConfigs,
+) {
+    configs.local.router.gemm_backends = kernels.router_gate.to_vec();
+    for kda in [&mut configs.local.kda, &mut configs.kda_tp1] {
+        kda.chunk_prefill_backends = kernels.kda_chunk_prefill.to_vec();
+        kda.conv_prefill_backends = kernels.kda_conv_prefill.to_vec();
+        kda.in_out_proj_backends = kernels.kda_in_out_proj.to_vec();
+        kda.conv_verify_backends = kernels.kda_conv_verify.to_vec();
+        kda.commit_backends = kernels.kda_commit.to_vec();
     }
+    for routed in &mut configs.routed {
+        routed.fused_moe_backends = kernels.routed_moe.to_vec();
+    }
+    configs.local.dsa.topk_backends = kernels.dsa_topk_decode.to_vec();
+    configs.local.dsa.topk_prefill_backends = kernels.dsa_topk_prefill.to_vec();
+    configs.local.dsa.fork_glue_backends = kernels.dsa_fork_glue.to_vec();
+    configs.local.mhc_fused.backends = kernels.mhc_post_pre.to_vec();
+    if let Some(sum) = &mut configs.mhc_post_addend {
+        sum.backends = kernels.mhc_sum_post_pre.to_vec();
+    }
+    configs.parallel.moe_shared_overlap = kernels.moe_shared_overlap;
 }
 
 /// The draft's KV part of the layout.
@@ -307,29 +225,6 @@ impl Glm53FlashDflash2Model {
         );
         drop(evaluator);
         CostTree::aggregate(&self.cost_flat, slots, scratch)
-    }
-}
-
-/// The verify batch as the target sees it: prefill chunks unchanged, and each
-/// decode request as one entry at its final KV length that presents the
-/// target's verify width of query rows.
-pub(crate) fn verify_batch(input: &SpeculativeArchInput) -> UnifiedArchInput {
-    UnifiedArchInput {
-        redistributed_prefix_tokens: Vec::new(),
-        groups: input
-            .groups
-            .iter()
-            .map(|group| ArchGroupInput {
-                batch_tokens: group.batch_tokens,
-                prefill_tokens: group.prefill_tokens,
-                decode_tokens: group.decode_tokens,
-                prefill_chunk_pairs: group.prefill_chunk_pairs.clone(),
-                decode_kv_lens: group.decode_requests.iter().map(|d| d.kv_len).collect(),
-                total_kv_len: group.total_kv_len,
-            })
-            .collect(),
-        tokens_per_source_rank: input.tokens_per_source_rank.clone(),
-        back_pass: None,
     }
 }
 
@@ -530,7 +425,7 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
+    use crate::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
 
     #[test]
     fn each_verify_request_reaches_the_target_once_at_its_final_context() {

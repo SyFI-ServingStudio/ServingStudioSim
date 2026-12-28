@@ -73,7 +73,7 @@ pub trait FfnTaskExecution {
 pub trait PipelineStageExecution {
     fn evaluate_stage(
         &mut self,
-        input: &crate::arch::contract::UnifiedArchInput,
+        input: &crate::contract::UnifiedArchInput,
         microbatch: u64,
         start: Time,
     ) -> Time;
@@ -82,6 +82,6 @@ pub trait PipelineStageExecution {
     /// them ([`IterwiseUnifiedModel::pipeline_send_bytes`]); `None` keeps the
     /// size the microbatch carries.
     ///
-    /// [`IterwiseUnifiedModel::pipeline_send_bytes`]: crate::arch::contract::IterwiseUnifiedModel::pipeline_send_bytes
-    fn stage_send_bytes(&self, input: &crate::arch::contract::UnifiedArchInput) -> Option<u64>;
+    /// [`IterwiseUnifiedModel::pipeline_send_bytes`]: crate::contract::IterwiseUnifiedModel::pipeline_send_bytes
+    fn stage_send_bytes(&self, input: &crate::contract::UnifiedArchInput) -> Option<u64>;
 }

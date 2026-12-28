@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::arch::contract::IterwiseUnifiedModel;
-use crate::arch::kv_layout::{KvCacheLayout, PipelineKvShares};
 use crate::common::{PoolId, SharedRequests, WorkerId};
+use crate::contract::kv_layout::{KvCacheLayout, PipelineKvShares};
+use crate::contract::IterwiseUnifiedModel;
 use crate::log::PrefixCacheLogger;
 use crate::worker::admission::{
     ChunkEndAlignment, LoadBalance, PendingOrder, PipelinedChunkedPrefillAdmission,

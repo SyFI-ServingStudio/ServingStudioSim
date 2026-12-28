@@ -28,9 +28,9 @@ use std::sync::Arc;
 use anyhow::{bail, ensure};
 
 use crate::arch::build as arch_build;
-use crate::arch::contract::{IterwiseUnifiedModel, SpeculativeUnifiedModel};
-use crate::arch::IterArchSel;
+use crate::arch_selector::config::IterArchSel;
 use crate::common::{PoolId, SharedRequests};
+use crate::contract::{IterwiseUnifiedModel, SpeculativeUnifiedModel};
 use crate::deployment::UnifiedConfig;
 use crate::orchestrator::common::WorkerBuildFn;
 use crate::orchestrator::{
@@ -1162,10 +1162,11 @@ fn placement_into(p: PlacementPolicy) -> anyhow::Result<DpPlacementPolicy> {
 mod tests {
     use super::*;
     use crate::arch::{
-        Glm52MtpMode, Glm52VllmDsaMoeModel, Glm52VllmNvfp4DsaMoeModel,
-        Glm52VllmNvfp4DsaMoeSpeculativeModel, Glm53FlashVllmModel, Qwen36LocalModel,
+        Glm52VllmDsaMoeModel, Glm52VllmNvfp4DsaMoeModel, Glm52VllmNvfp4DsaMoeSpeculativeModel,
+        Glm53FlashVllmModel, Qwen36LocalModel,
     };
     use crate::common::RequestId;
+    use crate::unison::model::glm52::config::Glm52MtpMode;
     use crate::worker::{BareboneWorker, ChunkedPrefillWorker, HpUnifiedWorker, WorkerEventCommon};
 
     fn hp_worker() -> IterWorkerSel {
@@ -1380,7 +1381,10 @@ pools:
             panic!("expected GLM arch")
         };
         assert_eq!((*ep_size, *nvl_num_gpu), (8, 8));
-        assert_eq!(*mtp_mode, crate::arch::Glm52MtpMode::Off);
+        assert_eq!(
+            *mtp_mode,
+            crate::unison::model::glm52::config::Glm52MtpMode::Off
+        );
         ensure_hp_unified(&group.worker).expect("GLM hp_unified pairing is accepted");
     }
 

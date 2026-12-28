@@ -55,20 +55,14 @@
 
 use std::sync::Arc;
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::arch::deepseek_v41_vllm::{
-    self as tp_arch, fold_layers, index_plan, layer_config, mark_deepinfer_schedules,
-    normalize_step, resolve_layer, stage_kv_cache_layout, BoundedReplay, DeepseekV41CudaGraphs,
-    DeepseekV41LayerBody, DeepseekV41LayerConfig, DeepseekV41LayerResolved, DeepseekV41ModelCfg,
-    DeepseekV41ReplayConfig, DeepseekV41Step, DeepseekV41VllmParallel, LayerKind, NormalizedInput,
-    PlanNode,
+    fold_layers, index_plan, layer_config, resolve_layer, DeepseekV41LayerBody,
+    DeepseekV41LayerConfig, DeepseekV41LayerResolved, DeepseekV41ReplayConfig, PlanNode,
 };
-use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe::{
-    self as dp_arch, DeepInferEngine, ENGRAM_TABLE_ROWS_TP1,
-};
-use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::{eval_compiled, pp_indices};
-use crate::arch::kv_layout::{KvCacheLayout, PipelineKvShares};
-use crate::op::Op;
+use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe as dp_arch;
+use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::eval_compiled;
+use crate::contract::kv_layout::{KvCacheLayout, PipelineKvShares};
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::compressed_sparse_mla_rope_cast::{
@@ -83,229 +77,28 @@ use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
 };
-use crate::worklet::deepseek_v41_common::eval_or_zero;
+use crate::unison::model::deepseek_v41::config as deepseek_v41_config;
+use crate::unison::model::deepseek_v41::config::DeepseekV41AttentionTpWorkletInput;
+use crate::unison::model::deepseek_v41::config::{
+    mark_deepinfer_schedules, normalize_step, BoundedReplay, DeepseekV41CudaGraphs,
+    DeepseekV41ModelCfg, DeepseekV41Step, DeepseekV41VllmParallel, LayerKind, NormalizedInput,
+};
+use crate::unison::model::deepseek_v41::data_parallel;
+use crate::unison::model::deepseek_v41::data_parallel::ENGRAM_TABLE_ROWS_TP1;
+use crate::unison::model::deepseek_v41::stages::{
+    fit_failed, fork_accepts_lists, is_index_non_owner, kv_source_of, kv_writer, pipeline_rules,
+    CutHandoff, DeepseekV41VllmPpParallel,
+};
+use crate::unison::op::compound::dspark_markov_step::eval_or_zero;
+use crate::unison::op::compound::Op;
 use crate::worklet::{
-    DeepseekV41AttentionEntry, DeepseekV41AttentionTpWorklet, DeepseekV41AttentionTpWorkletInput,
-    DeepseekV41AttentionTpWorkletResolved, DeepseekV41EngramPrefetchLocalWorklet,
-    DeepseekV41EngramPrefetchLocalWorkletConfig, DeepseekV41EngramPrefetchLocalWorkletResolved,
-    DeepseekV41HeadTpWorklet, DeepseekV41HeadTpWorkletConfig, DeepseekV41HeadTpWorkletInput,
+    DeepseekV41AttentionTpWorklet, DeepseekV41AttentionTpWorkletResolved,
+    DeepseekV41EngramPrefetchLocalWorklet, DeepseekV41EngramPrefetchLocalWorkletConfig,
+    DeepseekV41EngramPrefetchLocalWorkletResolved, DeepseekV41HeadTpWorklet,
+    DeepseekV41HeadTpWorkletConfig, DeepseekV41HeadTpWorkletInput,
     DeepseekV41HeadTpWorkletResolved, DeepseekV41PrologueTpWorklet,
     DeepseekV41PrologueTpWorkletConfig,
 };
-
-const ARCH_KIND: &str = "deepseek_v41_vllm_pp";
-
-fn fit_failed(reason: impl Into<String>) -> BuildError {
-    BuildError::FitFailed {
-        kind: ARCH_KIND,
-        reason: reason.into(),
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct DeepseekV41VllmPpParallel {
-    /// Pipeline stages, one GPU each.
-    pub pp_size: u16,
-    /// vLLM `VLLM_PP_LAYER_PARTITION`: layers per stage, in stage order.
-    /// Empty: vLLM's default `get_pp_indices` split.
-    pub layer_partition: Vec<u32>,
-    pub gpu_name: String,
-    /// Resolved `--max-model-len` ([`tp_arch::resolve_max_model_len`]).
-    pub max_model_len: u32,
-    /// vLLM's decoder SWA bounded replay ([`BoundedReplay`], on by default).
-    pub decoder_swa_bounded_replay: bool,
-    /// `--max-num-batched-tokens` (the chunk size).
-    pub max_num_batched_tokens: u32,
-    /// `--cudagraph-capture-sizes` (PIECEWISE token sizes; empty = eager).
-    pub cudagraph_capture_sizes: Vec<u32>,
-    /// Per stage, the decoder layer ranges it holds, overriding
-    /// `layer_partition`. A stage may hold several ranges (a folded split:
-    /// GPU0 `[0,10) + [20,30)`, GPU1 `[10,20) + [30,40)`); the layers before
-    /// the replay cut and those after it must each run in stage order. A split
-    /// whose back layers sit on a stage before the cut's front reaches it runs
-    /// only with a deferred back pass ([`UnifiedArchInput::back_pass`]).
-    pub stage_layers: Vec<Vec<(u32, u32)>>,
-    /// How the cut layer's input reaches it ([`CutHandoff`]).
-    pub cut_handoff: CutHandoff,
-    /// `Some`: the DeepInfer engine's kernels on every stage (DeepGEMM mega
-    /// MoE over the GPU's own 384 experts, DeepGEMM MXFP8 linears, YoCo keep
-    /// rows), as for the DP arch ([`DeepInferEngine`]).
-    pub deepinfer: Option<DeepInferEngine>,
-}
-
-/// Where the replay cut layer's `write_kv` runs and what carries the rows
-/// that continue past the cut to the stage holding it.
-/// - `V1`: every row's hidden state (4 hc streams + pre-mix) crosses;
-///   `write_kv` runs on the cut layer's stage.
-/// - `V2`: the continuing rows' full state crosses, every other row only its
-///   collapsed hidden (bf16); `write_kv` on the cut layer's stage.
-/// - `V3`: only the continuing rows' state crosses; `write_kv` runs on the
-///   stage holding the layer before the cut and the cut source's new KV
-///   entries (and the cut layer's SWA records the continuing rows read)
-///   cross instead.
-///
-/// On a folded split `V1`/`V2` would run `write_kv` on the next microbatch
-/// through the cut stage; it is costed on the same microbatch's front rows
-/// (same work, shifted by one microbatch).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CutHandoff {
-    #[default]
-    V1,
-    V2,
-    V3,
-}
-
-/// The KV source whose compressed cache `layer` reads: the latest source at
-/// or below it, for a compressed layer (fork `attention.py`
-/// `kv_source_layer_id`).
-pub(crate) fn kv_source_of(model: &DeepseekV41ModelCfg, layer: u32) -> Option<u32> {
-    if model.compress_ratios[layer as usize] == 0 {
-        return None;
-    }
-    model
-        .kv_source_layer_ids
-        .iter()
-        .copied()
-        .filter(|&source| source <= layer)
-        .max()
-}
-
-/// An index source that scores against another layer's index K cache.
-pub(crate) fn is_index_non_owner(model: &DeepseekV41ModelCfg, layer: u32) -> bool {
-    model.index_source_layer_ids.contains(&layer) && !model.kv_source_layer_ids.contains(&layer)
-}
-
-/// Each stage's `[start, end)` layer range: `layer_partition` when given,
-/// else vLLM's `get_pp_indices`.
-pub fn stage_ranges(
-    num_layers: u32,
-    parallel: &DeepseekV41VllmPpParallel,
-) -> Result<Vec<(u32, u32)>, BuildError> {
-    if parallel.pp_size < 2 || u32::from(parallel.pp_size) > num_layers {
-        return Err(fit_failed(format!(
-            "pp_size {} must be in 2..={num_layers}; one stage is not a pipeline",
-            parallel.pp_size
-        )));
-    }
-    let partition = &parallel.layer_partition;
-    if partition.is_empty() {
-        return Ok(pp_indices(num_layers, parallel.pp_size));
-    }
-    if partition.len() != usize::from(parallel.pp_size)
-        || partition.contains(&0)
-        || partition.iter().sum::<u32>() != num_layers
-    {
-        return Err(fit_failed(format!(
-            "layer_partition {partition:?} must give {} positive layer counts summing to \
-             {num_layers}",
-            parallel.pp_size
-        )));
-    }
-    let mut start = 0;
-    Ok(partition
-        .iter()
-        .map(|&layers| {
-            let range = (start, start + layers);
-            start += layers;
-            range
-        })
-        .collect())
-}
-
-/// `stage_layers` as a preset spells it: `start-end` ranges (end exclusive)
-/// joined by `,`, stages joined by `;`. Empty: none.
-pub fn parse_stage_layers(text: &str) -> anyhow::Result<Vec<Vec<(u32, u32)>>> {
-    if text.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    text.split(';')
-        .map(|stage| {
-            stage
-                .split(',')
-                .map(|range| {
-                    let (start, end) = range.trim().split_once('-').ok_or_else(|| {
-                        anyhow::anyhow!("stage_layers range {range:?} is not start-end")
-                    })?;
-                    Ok((start.trim().parse()?, end.trim().parse()?))
-                })
-                .collect()
-        })
-        .collect()
-}
-
-/// Each stage's layer ranges: `stage_layers` when given (validated), else
-/// one contiguous range from [`stage_ranges`].
-pub fn stage_layer_lists(
-    num_layers: u32,
-    parallel: &DeepseekV41VllmPpParallel,
-) -> Result<Vec<Vec<(u32, u32)>>, BuildError> {
-    if parallel.stage_layers.is_empty() {
-        return Ok(stage_ranges(num_layers, parallel)?
-            .into_iter()
-            .map(|range| vec![range])
-            .collect());
-    }
-    let lists = &parallel.stage_layers;
-    if lists.len() != usize::from(parallel.pp_size) || parallel.pp_size < 2 {
-        return Err(fit_failed(format!(
-            "stage_layers {lists:?} must list pp_size {} >= 2 stages",
-            parallel.pp_size
-        )));
-    }
-    let mut seen = vec![false; num_layers as usize];
-    for list in lists {
-        if list.is_empty() || list.windows(2).any(|w| w[0].1 > w[1].0) {
-            return Err(fit_failed(format!(
-                "stage_layers {list:?}: a stage needs ascending, disjoint ranges"
-            )));
-        }
-        for &(start, end) in list {
-            if start >= end || end > num_layers {
-                return Err(fit_failed(format!("stage_layers range {start}..{end}")));
-            }
-            for layer in start..end {
-                if std::mem::replace(&mut seen[layer as usize], true) {
-                    return Err(fit_failed(format!("layer {layer} is on two stages")));
-                }
-            }
-        }
-    }
-    if seen.iter().any(|&held| !held) {
-        return Err(fit_failed(format!(
-            "stage_layers {lists:?} must cover layers 0..{num_layers}"
-        )));
-    }
-    Ok(lists.clone())
-}
-
-/// The stage of every layer.
-pub(crate) fn layer_places(num_layers: u32, lists: &[Vec<(u32, u32)>]) -> Vec<u16> {
-    let mut place = vec![0_u16; num_layers as usize];
-    for (stage, list) in lists.iter().enumerate() {
-        for &(start, end) in list {
-            for layer in start..end {
-                place[layer as usize] = stage as u16;
-            }
-        }
-    }
-    place
-}
-
-/// A stage's ranges split at `cut` (front first, then late, each ascending).
-fn stage_segments(list: &[(u32, u32)], cut: Option<u32>) -> Vec<(u32, u32)> {
-    let mut out = Vec::new();
-    for &(start, end) in list {
-        match cut {
-            Some(cut) if start < cut && cut < end => {
-                out.push((start, cut));
-                out.push((cut, end));
-            }
-            _ => out.push((start, end)),
-        }
-    }
-    out
-}
 
 /// Whether the pinned vLLM fork runs this split: no stage reads a KV source
 /// another stage holds, and (with bounded replay) the stage holding the cut
@@ -313,41 +106,6 @@ fn stage_segments(list: &[(u32, u32)], cut: Option<u32>) -> Vec<(u32, u32)> {
 pub fn fork_accepts(model: &DeepseekV41ModelCfg, ranges: &[(u32, u32)], replay: bool) -> bool {
     let lists: Vec<Vec<(u32, u32)>> = ranges.iter().map(|&range| vec![range]).collect();
     fork_accepts_lists(model, &lists, replay)
-}
-
-/// [`fork_accepts`] over per-stage layer ranges.
-pub fn fork_accepts_lists(
-    model: &DeepseekV41ModelCfg,
-    lists: &[Vec<(u32, u32)>],
-    replay: bool,
-) -> bool {
-    let place = layer_places(model.num_layers, lists);
-    let groups_intact = (0..model.num_layers).all(|layer| {
-        kv_source_of(model, layer).map_or(true, |s| place[s as usize] == place[layer as usize])
-    });
-    let replay_ok = !replay
-        || BoundedReplay::from_model(model).map_or(true, |rule| {
-            (rule.cut_layer..model.num_layers)
-                .all(|layer| place[layer as usize] == place[rule.cut_layer as usize])
-        });
-    groups_intact && replay_ok
-}
-
-/// The KV sources a stage holding `layers` reads but does not hold, with
-/// whether it reads each one's index K cache: the copies it keeps.
-fn copied_sources(model: &DeepseekV41ModelCfg, layers: &[u32]) -> Vec<(u32, bool)> {
-    let mut copies: Vec<(u32, bool)> = Vec::new();
-    for &layer in layers {
-        let Some(source) = kv_source_of(model, layer).filter(|s| !layers.contains(s)) else {
-            continue;
-        };
-        let indexed = is_index_non_owner(model, layer);
-        match copies.iter_mut().find(|(s, _)| *s == source) {
-            Some(copy) => copy.1 |= indexed,
-            None => copies.push((source, indexed)),
-        }
-    }
-    copies
 }
 
 /// What one hop between stages carries, beside each row's hidden state. A
@@ -388,12 +146,7 @@ impl HopGeometry<'_> {
 
     /// The stage that writes a KV source's entries.
     fn writer(&self, source: u32) -> u16 {
-        match self.cut {
-            Some(cut) if source == cut && self.handoff == CutHandoff::V3 => {
-                self.place[cut as usize - 1]
-            }
-            _ => self.place[source as usize],
-        }
+        kv_writer(&self.place, self.cut, self.handoff, source)
     }
 
     fn extra_row_bytes(&self, first_down: u32, up: &dyn Fn(u32) -> bool, down: &[u32]) -> u64 {
@@ -478,48 +231,22 @@ impl HopGeometry<'_> {
         }
     }
 
-    /// The return hop from the last stage to the first (folded splits).
-    fn back(&self) -> Result<Option<HopPayload>, BuildError> {
-        let handoff = match self.cut {
-            Some(cut) => {
-                let (from, to) = (self.place[cut as usize - 1], self.place[cut as usize]);
-                match to {
-                    _ if to >= from => None,
-                    0 => Some(self.handoff),
-                    _ => {
-                        return Err(fit_failed(format!(
-                            "the cut layer {cut} sits on stage {to}, before layer {} on stage \
-                             {from}: only a return to the first stage is modeled",
-                            cut - 1
-                        )))
-                    }
-                }
-            }
-            None => None,
-        };
-        let misplaced = std::cell::Cell::new(None);
+    /// The return hop from the last stage to the first (folded splits); [`returns_the_cut`] checked it.
+    fn back(&self) -> Option<HopPayload> {
+        let handoff = self
+            .cut
+            .filter(|&cut| self.place[cut as usize] < self.place[cut as usize - 1])
+            .map(|_| self.handoff);
         let kv_entries = self.entries(&|source, writer| {
-            let readers: Vec<u32> = self
-                .readers(source)
+            self.readers(source)
                 .filter(|&l| self.place[l as usize] < writer)
-                .collect();
-            if readers.iter().any(|&l| self.place[l as usize] != 0) {
-                misplaced.set(Some(source));
-            }
-            readers
+                .collect()
         });
-        if let Some(source) = misplaced.get() {
-            return Err(fit_failed(format!(
-                "KV source {source} is read on a stage after the first but before its writer"
-            )));
-        }
-        Ok(
-            (handoff.is_some() || !kv_entries.is_empty()).then_some(HopPayload {
-                handoff,
-                kv_entries,
-                ..HopPayload::default()
-            }),
-        )
+        (handoff.is_some() || !kv_entries.is_empty()).then_some(HopPayload {
+            handoff,
+            kv_entries,
+            ..HopPayload::default()
+        })
     }
 }
 
@@ -586,24 +313,9 @@ pub fn build_configs(
     parallel: &DeepseekV41VllmPpParallel,
     demand: &ExpertDemand,
 ) -> Result<DeepseekV41VllmPpConfigs, BuildError> {
-    if !(1..=model.max_position_embeddings).contains(&parallel.max_model_len) {
-        return Err(fit_failed(format!(
-            "max_model_len must be 1..={} (max_position_embeddings), got {}",
-            model.max_position_embeddings, parallel.max_model_len
-        )));
-    }
-    if demand.num_experts() != model.num_experts as usize {
-        return Err(fit_failed(format!(
-            "expert demand covers {} experts, expected {}",
-            demand.num_experts(),
-            model.num_experts
-        )));
-    }
+    let rules = pipeline_rules(model, parallel, demand)?;
+    let rule = rules.replay;
     let layer0_kind = model.layer_kind(0);
-    if layer0_kind.engram || layer0_kind.attention.entry != DeepseekV41AttentionEntry::Layer0Pre {
-        return Err(fit_failed("layer 0 must be the plain layer-0 entry"));
-    }
-    let lists = stage_layer_lists(model.num_layers, parallel)?;
     // One GPU per stage: TP1 attention, all experts local.
     let local = DeepseekV41VllmParallel {
         tp_size: 1,
@@ -615,52 +327,9 @@ pub fn build_configs(
         max_num_batched_tokens: parallel.max_num_batched_tokens,
         cudagraph_capture_sizes: parallel.cudagraph_capture_sizes.clone(),
     };
-    // DeepInfer's YoCo truncation is the bounded-replay cut keeping
-    // `yoco_keep_tokens` rows per request (as in the DP arch).
-    let replay_on = match &parallel.deepinfer {
-        Some(engine) => engine.yoco_keep_tokens.is_some(),
-        None => parallel.decoder_swa_bounded_replay,
-    };
-    let rule = if replay_on {
-        let mut rule = BoundedReplay::from_model(model)?;
-        if let Some(keep) = parallel
-            .deepinfer
-            .and_then(|engine| engine.yoco_keep_tokens)
-        {
-            if keep < rule.window {
-                return Err(fit_failed(format!(
-                    "yoco_keep_tokens {keep} must cover the sliding window {}",
-                    rule.window
-                )));
-            }
-            rule.window = keep;
-        }
-        Some(rule)
-    } else {
-        None
-    };
-    if parallel
-        .deepinfer
-        .is_some_and(|engine| engine.num_redundant_experts > 0)
-    {
-        return Err(fit_failed(
-            "a PP stage holds every expert (EP1): no redundant expert slots",
-        ));
-    }
-    if parallel.deepinfer.is_some() {
-        // The mega MoE prices each layer from its own routes.
-        for layer in 0..model.num_layers {
-            demand
-                .layer(layer as usize)
-                .map_err(|err| fit_failed(format!("mega MoE demand: {err:#}")))?;
-        }
-    }
-    let graphs = DeepseekV41CudaGraphs::new(
-        &parallel.cudagraph_capture_sizes,
-        tp_arch::MAX_NUM_SEQS,
-        &[1],
-    );
-    let max_gpu_tokens = parallel.max_num_batched_tokens.max(graphs.max_tokens());
+    let max_gpu_tokens = parallel
+        .max_num_batched_tokens
+        .max(rules.graphs.max_tokens());
     // A layer's configs on one GPU: the TP arch's at TP1/EP1, with the
     // engine's kernels.
     let stage_layer = |kind: LayerKind, layers: Vec<u32>| {
@@ -670,48 +339,20 @@ pub fn build_configs(
         }
         config
     };
-    let multi_range = lists.iter().any(|list| list.len() > 1);
-    if multi_range && rule.is_none() {
-        return Err(fit_failed(
-            "a stage with several layer ranges needs bounded replay (the back pass)",
-        ));
-    }
     let geometry = HopGeometry {
         model,
-        place: layer_places(model.num_layers, &lists),
+        place: rules.place,
         cut: rule.map(|rule| rule.cut_layer),
         handoff: parallel.cut_handoff,
     };
-    let place = &geometry.place;
-    // Front layers, and late layers, each run in stage order.
-    for (name, layers) in [
-        (
-            "front",
-            (0..geometry.cut.unwrap_or(model.num_layers)).collect::<Vec<_>>(),
-        ),
-        (
-            "late",
-            (geometry.cut.unwrap_or(model.num_layers)..model.num_layers).collect(),
-        ),
-    ] {
-        if layers
-            .windows(2)
-            .any(|w| place[w[0] as usize] > place[w[1] as usize])
-        {
-            return Err(fit_failed(format!(
-                "the {name} layers must run in stage order: {lists:?}"
-            )));
-        }
-    }
-    let return_hop = geometry.back()?;
-    let deferred_only = return_hop.as_ref().is_some_and(|hop| hop.handoff.is_some());
+    let return_hop = geometry.back();
     // The stage that runs the cut's `write_kv`.
     let cut_stage = rule.map(|rule| geometry.writer(rule.cut_layer));
     let gpu = parallel.gpu_name.clone();
-    let last = lists.len() - 1;
-    let mut stages = Vec::with_capacity(lists.len());
-    for (index, list) in lists.iter().enumerate() {
-        let segments = stage_segments(list, geometry.cut);
+    let last = rules.stages.len() - 1;
+    let mut stages = Vec::with_capacity(rules.stages.len());
+    for (index, stage) in rules.stages.into_iter().enumerate() {
+        let segments = stage.layers;
         let layer0 = (segments[0].0 == 0).then(|| stage_layer(layer0_kind, vec![0]));
         let mut bodies = Vec::new();
         let mut plan = Vec::new();
@@ -733,10 +374,7 @@ pub fn build_configs(
             }
             plan.extend(nodes);
         }
-        let holds_late = geometry
-            .cut
-            .is_some_and(|cut| segments.iter().any(|&(_, end)| end > cut));
-        let replay_rule = rule.filter(|_| holds_late || cut_stage == Some(index as u16));
+        let replay_rule = stage.replay_rule;
         let late_bodies = match replay_rule {
             Some(rule) => bodies
                 .iter()
@@ -794,8 +432,6 @@ pub fn build_configs(
             }
             _ => None,
         };
-        let held: Vec<u32> = list.iter().flat_map(|&(start, end)| start..end).collect();
-        let copies = copied_sources(model, &held);
         stages.push(DeepseekV41PpStageConfigs {
             layers: segments,
             layer0,
@@ -809,44 +445,11 @@ pub fn build_configs(
             cut_body,
             send: (index != last).then(|| geometry.forward(index as u16)),
             return_hop: (index == last).then(|| return_hop.clone()).flatten(),
-            deferred_only,
-            kv_cache_layout: match &parallel.deepinfer {
-                Some(engine) => {
-                    let own: Vec<u32> = model
-                        .kv_source_layer_ids
-                        .iter()
-                        .copied()
-                        .filter(|source| held.contains(source))
-                        .collect();
-                    let copied: Vec<u32> = copies.iter().map(|&(source, _)| source).collect();
-                    // DeepInfer's MTP layers keep their sliding windows on
-                    // the stage holding the last body layer.
-                    let mtp = match index == last {
-                        true => u64::from(tp_arch::MTP_LAYERS),
-                        false => 0,
-                    };
-                    dp_arch::deepinfer_kv_cache_layout(
-                        model,
-                        &own,
-                        &copied,
-                        held.len() as u64,
-                        mtp,
-                        engine,
-                    )
-                }
-                None => stage_kv_cache_layout(model, &held, &copies),
-            },
-            copied_sources: copies,
+            deferred_only: rules.deferred_only,
+            kv_cache_layout: stage.kv_cache_layout,
+            copied_sources: stage.copied_sources,
         });
     }
-    let kv_cache_layout =
-        tp_arch::kv_cache_layout(model, 1, 0).sharded(u32::from(parallel.pp_size));
-    let unique_kv_cache_layout = match &parallel.deepinfer {
-        Some(engine) => {
-            dp_arch::deepinfer_kv_cache_layout(model, &model.kv_source_layer_ids, &[], 0, 0, engine)
-        }
-        None => stage_kv_cache_layout(model, &(0..model.num_layers).collect::<Vec<_>>(), &[]),
-    };
     Ok(DeepseekV41VllmPpConfigs {
         parallel: parallel.clone(),
         engram_layer_ids: model.engram_layer_ids.clone(),
@@ -856,8 +459,8 @@ pub fn build_configs(
             engram_num_heads: model.engram_hash_heads,
             metadata_bytes_per_token: None,
             gpu_name: gpu.clone(),
-            all_reduce_backends: tp_arch::ALL_REDUCE_BACKENDS.to_vec(),
-            elementwise_backends: tp_arch::ELEMENTWISE_BACKENDS.to_vec(),
+            all_reduce_backends: deepseek_v41_config::ALL_REDUCE_BACKENDS.to_vec(),
+            elementwise_backends: deepseek_v41_config::ELEMENTWISE_BACKENDS.to_vec(),
         },
         engram_prefetch: Some(DeepseekV41EngramPrefetchLocalWorkletConfig {
             tp_size: 1,
@@ -868,7 +471,7 @@ pub fn build_configs(
             residency: "host_uva".into(),
             weight_dtype: DType::Fp8E4m3,
             gpu_name: gpu.clone(),
-            backends: tp_arch::ENGRAM_LOOKUP_BACKENDS.to_vec(),
+            backends: deepseek_v41_config::ENGRAM_LOOKUP_BACKENDS.to_vec(),
         }),
         head: DeepseekV41HeadTpWorkletConfig {
             tp_size: 1,
@@ -876,22 +479,22 @@ pub fn build_configs(
             hc_mult: model.hc_mult,
             vocab_size: model.vocab_size,
             gpu_name: gpu,
-            lm_head_backends: tp_arch::LM_HEAD_BACKENDS.to_vec(),
-            all_gather_backends: tp_arch::ALL_GATHER_PROXY_BACKENDS.to_vec(),
-            elementwise_backends: tp_arch::ELEMENTWISE_BACKENDS.to_vec(),
+            lm_head_backends: deepseek_v41_config::LM_HEAD_BACKENDS.to_vec(),
+            all_gather_backends: deepseek_v41_config::ALL_GATHER_PROXY_BACKENDS.to_vec(),
+            elementwise_backends: deepseek_v41_config::ELEMENTWISE_BACKENDS.to_vec(),
             mhc_post_backends: parallel
                 .deepinfer
-                .map(|_| dp_arch::DEEPINFER_MHC_UNFUSED_BACKENDS.to_vec()),
+                .map(|_| data_parallel::DEEPINFER_MHC_UNFUSED_BACKENDS.to_vec()),
             lm_head_fp32_backends: parallel
                 .deepinfer
-                .map(|_| dp_arch::DEEPINFER_LM_HEAD_BACKENDS.to_vec()),
+                .map(|_| data_parallel::DEEPINFER_LM_HEAD_BACKENDS.to_vec()),
         },
-        fork_accepts: fork_accepts_lists(model, &lists, rule.is_some()),
+        fork_accepts: rules.fork_accepts,
         stages,
-        kv_cache_layout,
-        unique_kv_cache_layout,
-        window: rule.map_or(model.sliding_window, |rule| rule.window),
-        graphs,
+        kv_cache_layout: rules.kv_cache_layout,
+        unique_kv_cache_layout: rules.unique_kv_cache_layout,
+        window: rules.window,
+        graphs: rules.graphs,
     })
 }
 
@@ -1281,7 +884,7 @@ impl DeepseekV41VllmPpStageModel {
         // its layers whether or not the back pass is deferred; the back pass
         // is not its work.
         let back = match self.replay_rule {
-            Some(_) => tp_arch::group_back_pairs(batch, self.max_model_len)?,
+            Some(_) => deepseek_v41_config::group_back_pairs(batch, self.max_model_len)?,
             None => None,
         };
         if self.deferred_only && back.is_none() && !step.prefill.is_empty() {
@@ -1782,9 +1385,12 @@ impl IterwiseUnifiedModel for DeepseekV41VllmPpModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::config::ModelSpec;
-    use crate::arch::contract::ArchGroupInput;
+    use crate::arch_selector::config::ModelSpec;
+    use crate::contract::ArchGroupInput;
     use crate::timing::routing::RoutingDistribution;
+    use crate::unison::model::deepseek_v41::config::stage_kv_cache_layout;
+    use crate::unison::model::deepseek_v41::data_parallel::DeepInferEngine;
+    use crate::unison::model::deepseek_v41::stages::stage_ranges;
     use std::path::Path;
 
     const CONFIG: &str = concat!(
@@ -2180,7 +1786,11 @@ mod tests {
             };
             for (index, stage) in cfgs.stages.iter().enumerate() {
                 let held: Vec<u32> = stage.layers.iter().flat_map(|&(s, e)| s..e).collect();
-                let own = crate::arch::deepseek_v41_vllm::stage_kv_cache_layout(&model, &held, &[]);
+                let own = crate::unison::model::deepseek_v41::config::stage_kv_cache_layout(
+                    &model,
+                    &held,
+                    &[],
+                );
                 let send = stage.send.as_ref().map(|send| {
                     serde_json::json!({
                         "front_extra_row_bytes": send.front_extra_row_bytes,

@@ -24,13 +24,13 @@
 use std::sync::Arc;
 
 use crate::common::Fabric;
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     AllReduceKernel, AllReduceKernelConfig, AllReduceKernelInput, SingleGemmKernel,
     SingleGemmKernelConfig, SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 
 use super::native_moe_router_local::{
     NativeMoeRouterLocalWorklet, NativeMoeRouterLocalWorkletConfig,

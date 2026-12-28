@@ -103,24 +103,28 @@
 
 use anyhow::Result;
 
-use crate::arch::contract::{
-    DsaCpChunk, DsaCpFacts, DsaCpScope, IterwiseUnifiedModel, UnifiedArchInput,
-};
+use crate::contract::{DsaCpChunk, DsaCpFacts, DsaCpScope, IterwiseUnifiedModel, UnifiedArchInput};
+use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe as tp_arch;
 use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{
-    self as tp_arch, atomic, attention_inputs, graph_padded_tokens, push, replays_full_graph,
-    AttnKind, Boundary, FfnKind, Glm53FlashLayerGroup, Glm53FlashModelCfg, Glm53FlashQuant,
-    Glm53FlashVllmConfigs, Glm53FlashVllmParallel, ACTIVATION_DTYPE, SHARED_EXPERTS_STREAM_OVERLAP,
-    SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD,
+    ACTIVATION_DTYPE, AttnKind, Boundary, FfnKind, Glm53FlashLayerGroup, Glm53FlashVllmConfigs,
+    SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD, atomic, push,
 };
-use crate::arch::kv_layout::KvCacheLayout;
-use crate::arch::weight_layout::WeightLayout;
+use crate::unison::model::glm53_flash_config::{
+    Glm53FlashModelCfg, Glm53FlashQuant, Glm53FlashVllmParallel, attention_inputs,
+    graph_padded_tokens, replays_full_graph,
+};
+use crate::contract::kv_layout::KvCacheLayout;
+use crate::contract::weight_layout::WeightLayout;
+use crate::unison::model::glm53_flash_dp_ep::context_parallel::indexer_entries;
 use crate::op::comm::{
-    indexer_entries, DsaCpExchangeConfig, DsaCpLayerExchange, DsaCpPrefixBroadcast, DsaCpTraffic,
+    DsaCpExchangeConfig, DsaCpLayerExchange, DsaCpPrefixBroadcast, DsaCpTraffic,
     FixedExpertExchange, FixedExpertExchangeConfig, GroupGatherScatter, GroupGatherScatterConfig,
     KdaCpExchangeConfig, KdaCpLayerExchange, KdaCpTraffic,
 };
-use crate::op::mhc::{MhcTerminalPostConfig, MhcTerminalPostInput, MhcTerminalPostOp};
-use crate::op::Op;
+use crate::unison::op::compound::mhc_terminal_post::{
+    MhcTerminalPostConfig, MhcTerminalPostInput, MhcTerminalPostOp,
+};
+use crate::unison::op::compound::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::expert_placement::SlotPlacement;
@@ -141,12 +145,14 @@ use crate::timing::{
     FlatCostNode, LeafMetrics, PerfApiBridge, SlotInput,
 };
 use crate::worklet::{
-    Glm53ActivationQuant, Glm53DsaAttnLocalWorklet, Glm53DsaAttnLocalWorkletInput,
-    Glm53KdaAttnLocalWorklet, Glm53KdaAttnLocalWorkletConfig, Glm53KdaAttnLocalWorkletInput,
-    Glm53KdaAttnLocalWorkletResolved, Glm53MlpLocalWorklet, Glm53MlpLocalWorkletInput,
-    Glm53MoeRouterLocalWorklet, Glm53MoeRouterLocalWorkletInput, Glm53RoutedMoeLocalWorklet,
-    Glm53RoutedMoeLocalWorkletConfig, Glm53RoutedMoeLocalWorkletResolved,
+    Glm53ActivationQuant, Glm53DsaAttnLocalWorklet, Glm53KdaAttnLocalWorklet,
+    Glm53KdaAttnLocalWorkletConfig, Glm53KdaAttnLocalWorkletResolved, Glm53MlpLocalWorklet,
+    Glm53MlpLocalWorkletInput, Glm53MoeRouterLocalWorklet, Glm53MoeRouterLocalWorkletInput,
+    Glm53RoutedMoeLocalWorklet, Glm53RoutedMoeLocalWorkletConfig,
+    Glm53RoutedMoeLocalWorkletResolved,
 };
+use crate::unison::model::glm53_flash_config::Glm53KdaAttnLocalWorkletInput;
+use crate::unison::model::glm53_flash_config::Glm53DsaAttnLocalWorkletInput;
 
 const ARCH_KIND: &str = "glm53_flash_vllm_fp8_dp_attn_ep_moe";
 const COLLECTIVE_BACKENDS: &[&str] = &["vllm_pynccl"];
@@ -158,102 +164,9 @@ const MEGA_MOE_BACKENDS: &[&str] = &["deepgemm_nvfp4_sm100"];
 /// vLLM's after-MoE boundary with the shared + routed add read by the post
 /// kernel (`moe_combine_add_in_mhc_post`).
 const MHC_POST_ADDEND_BACKENDS: &[&str] = &["vllm_tilelang_post_addend"];
-/// vLLM V1's default `max_num_batched_tokens` for chunked prefill: one rank's
-/// scheduler budget, the default top of the collectives' and the mega MoE's
-/// profiled token grids ([`Glm53FlashDpAttnEpParallel::rank_token_budget`]).
-pub const RANK_TOKEN_BUDGET: u32 = 8192;
-
-/// Deployment layout: `dp_size` engine cores, one GPU each, forming one EP group.
-#[derive(Clone, Debug)]
-pub struct Glm53FlashDpAttnEpParallel {
-    pub dp_size: u16,
-    pub max_model_len: u32,
-    pub gpu_name: String,
-    /// vLLM `--cudagraph-capture-sizes`; empty runs eager (no padding).
-    pub cudagraph_capture_sizes: Vec<u32>,
-    pub kernel_path: tp_arch::Glm53FlashKernelPath,
-    pub expert_exchange: ExpertExchange,
-    /// KDA-only attention TP group size (module doc); 1 is plain DP attention.
-    pub kda_tp_gpus: u16,
-    /// Most tokens one rank runs in a step: the top of the per-rank token
-    /// grids of the exchange, the mega MoE and the KDA group gather. A larger
-    /// step is priced at this edge (2026-11-28: a DP prefill rank at 16,384
-    /// tokens priced at the 8,192-token mega MoE row), so it must cover the
-    /// worker's `max_batch_tokens`. [`RANK_TOKEN_BUDGET`] by default.
-    pub rank_token_budget: u32,
-    /// KDA `f_b` / `g_b` as one batched GEMM (worklet
-    /// `Glm53KdaAttnLocalWorkletConfig::merge_gate_b`).
-    pub kda_gate_b_merged: bool,
-    /// What-if: every fused mHC post/pre boundary (all but layer 0's pre and
-    /// the terminal post) costs vLLM's row less this many us (the leaf keeps
-    /// its per-row part and is flagged extrapolated). `None` is vLLM's rows.
-    pub mhc_fused_saving_us: Option<f64>,
-    /// Compute the router gate once per MoE layer (the fork since #55736)
-    /// instead of twice (the 2026-09 alignment capture's line).
-    pub router_gate_once: bool,
-    /// Price the scale transpose between the FP8 dispatch and each EP rank's
-    /// fused MoE (`moe.routed_scale_transpose`; vLLM 3f667d7eb, the 2026-09
-    /// capture). Later versions quantize straight into the transposed layout
-    /// and the NVFP4 path has none; `false` drops the leaf.
-    pub moe_input_copy: bool,
-    /// Fold the MoE block's shared + routed add into the next mHC post
-    /// (`MHC_POST_ADDEND_BACKENDS`): the boundary after each MoE layer and the
-    /// last layer's post take the sum kind, and `combine_glue` is not billed.
-    pub moe_combine_add_in_mhc_post: bool,
-    /// `Parallel{overlap}` of the aux-stream shared expert (local rows <=
-    /// 256) against the main-stream chain it runs beside: router, dispatch
-    /// quant, dispatch, routed experts and combine. A step on which no rank
-    /// runs the aux stream prices that chain alone, with no overlap factor.
-    /// Each kernel set states its own ([`Glm53FlashDflash2Kernels`]);
-    /// `SHARED_EXPERTS_STREAM_OVERLAP` (the TP arch's) by default.
-    ///
-    /// [`Glm53FlashDflash2Kernels`]: crate::arch::glm53_flash_vllm_nvfp4_dflash2::Glm53FlashDflash2Kernels
-    pub moe_shared_overlap: f32,
-    /// Compile the DSA context-parallel shape ([`DsaCpChunk`]): each DSA
-    /// layer can run a long chunk's DSA over every rank between a hidden
-    /// scatter and the KV all-gathers and output gather, after the owner's
-    /// prefix broadcast (`op::comm::dsa_cp_exchange`). Off compiles nothing
-    /// new.
-    pub dsa_context_parallel: bool,
-    /// Also compile the whole-layer context-parallel shape
-    /// ([`DsaCpScope::Layer`]): each KDA layer runs a chunk's segments on
-    /// their ranks at every head ([`KdaCpSegments`]), then the state
-    /// exchange and the final state's return (`op::comm::kda_cp_exchange`).
-    /// Needs `dsa_context_parallel`; off compiles nothing new.
-    pub layer_context_parallel: bool,
-}
-
-impl Glm53FlashDpAttnEpParallel {
-    /// vLLM's layout (module doc), every option off.
-    pub fn new(
-        dp_size: u16,
-        max_model_len: u32,
-        gpu_name: String,
-        cudagraph_capture_sizes: Vec<u32>,
-        kernel_path: tp_arch::Glm53FlashKernelPath,
-    ) -> Self {
-        Self {
-            dp_size,
-            max_model_len,
-            gpu_name,
-            cudagraph_capture_sizes,
-            kernel_path,
-            expert_exchange: ExpertExchange::MeasuredAllgather,
-            kda_tp_gpus: 1,
-            rank_token_budget: RANK_TOKEN_BUDGET,
-            kda_gate_b_merged: false,
-            mhc_fused_saving_us: None,
-            router_gate_once: false,
-            moe_input_copy: true,
-            moe_combine_add_in_mhc_post: false,
-            moe_shared_overlap: SHARED_EXPERTS_STREAM_OVERLAP,
-            dsa_context_parallel: false,
-            layer_context_parallel: false,
-        }
-    }
-}
-
-pub use crate::arch::expert_exchange::{ExpertExchange, EXPERT_EXCHANGES};
+pub use crate::unison::model::expert_exchange::{EXPERT_EXCHANGES, ExpertExchange};
+use crate::unison::model::glm53_flash_config;
+use crate::unison::model::glm53_flash_dp_ep::config::{DSA_COPY_PARTS, Glm53FlashDpAttnEpParallel};
 
 #[derive(Clone, Debug)]
 pub struct Glm53FlashDpAttnEpConfigs {
@@ -1341,9 +1254,6 @@ struct DsaCpModel {
     copy_layout: KvCacheLayout,
 }
 
-/// The KV parts a DSA context-parallel peer copies.
-pub(crate) const DSA_COPY_PARTS: [&str; 3] = ["mla", "indexer", "kpool_tail"];
-
 impl DsaCpModel {
     /// Bytes of the DSA KV of `tokens` context tokens, every DSA layer: the
     /// prefix a broadcast moves (the kpool tail with any prefix).
@@ -1397,7 +1307,7 @@ pub fn build(
     let dsa_layers = model_cfg.num_dsa_layers();
     let kda_layers = model_cfg.kda_layers.len() as u32;
     let kda_state_bytes = tp_arch::kda_layer_state_bytes_per_request(&tp1);
-    let kv_cache_layout = tp_arch::hybrid_kv_cache_layout(
+    let kv_cache_layout = glm53_flash_config::hybrid_kv_cache_layout(
         model_cfg,
         kda_state_bytes,
         tp_arch::kda_layer_state_precision(&tp1),
@@ -1405,7 +1315,7 @@ pub fn build(
         kda_layers,
         kda_layers.div_ceil(dsa_layers.max(1)),
         tp1.kda.state_pages_per_request,
-        tp_arch::hybrid_block_tokens(kda_state_bytes, u64::from(model_cfg.kv_lora_rank)),
+        glm53_flash_config::hybrid_block_tokens(kda_state_bytes, u64::from(model_cfg.kv_lora_rank)),
         1,
     );
     let terminal_post = {
@@ -2310,7 +2220,7 @@ fn normalize_input(
 fn context_parallel_dsa(
     dsa_cp: &[DsaCpChunk],
     rank: usize,
-    group: &crate::arch::contract::ArchGroupInput,
+    group: &crate::contract::ArchGroupInput,
     own: Glm53DsaAttnLocalWorkletInput,
     verify_width: u32,
 ) -> std::result::Result<Glm53DsaAttnLocalWorkletInput, String> {
@@ -2463,7 +2373,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::arch::contract::ArchGroupInput;
+    use crate::contract::ArchGroupInput;
     use crate::timing::routing::RoutingDistribution;
 
     fn model_cfg() -> Glm53FlashModelCfg {
@@ -2967,8 +2877,8 @@ mod tests {
         built_with(parallel)
     }
 
-    fn segment(rank: u16, prefix: u32, tokens: u32) -> crate::arch::contract::DsaCpSegment {
-        crate::arch::contract::DsaCpSegment {
+    fn segment(rank: u16, prefix: u32, tokens: u32) -> crate::contract::DsaCpSegment {
+        crate::contract::DsaCpSegment {
             rank,
             prefix,
             tokens,

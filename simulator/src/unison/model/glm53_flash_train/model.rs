@@ -39,7 +39,7 @@
 
 use std::cell::RefCell;
 
-use crate::arch::Glm53FlashModelCfg;
+use crate::unison::model::glm53_flash_config::Glm53FlashModelCfg;
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{

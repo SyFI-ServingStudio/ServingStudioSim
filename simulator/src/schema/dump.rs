@@ -27,8 +27,8 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::arch::config::{AttnArchSel, FfnArchSel, IterArchSel, ModelSpec};
-use crate::arch::contract::FfnArchInput;
+use crate::arch_selector::config::{AttnArchSel, FfnArchSel, IterArchSel, ModelSpec};
+use crate::contract::FfnArchInput;
 use crate::deployment::config::{IoSpec, NetworkSpec, WorkloadSpec};
 use crate::orchestrator::config::{GroupSpec, PoolSpec};
 use crate::schema::ParamDef;

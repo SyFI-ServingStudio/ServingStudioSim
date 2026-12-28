@@ -4,7 +4,7 @@
 //! decode row per request.
 
 use super::*;
-use crate::arch::contract::{
+use crate::contract::{
     IterwiseUnifiedModel, PrefixRedistribution, SpeculativeArchGroupInput, SpeculativeDecodeInput,
     UnifiedArchInput,
 };
@@ -213,7 +213,7 @@ impl IterwiseUnifiedModel for MinimaxM4TargetModel {
         Some(self.0.weights.clone())
     }
 
-    fn kv_host_offload(&self) -> Option<crate::arch::contract::KvHostOffload> {
+    fn kv_host_offload(&self) -> Option<crate::contract::KvHostOffload> {
         self.0.kv_host_offload()
     }
 

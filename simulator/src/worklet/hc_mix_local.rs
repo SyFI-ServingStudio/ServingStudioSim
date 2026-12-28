@@ -23,7 +23,6 @@
 //! The GEMMs are BF16 `F.linear`. Plain `Sum`: every launch is on the main
 //! stream and depends on the previous one.
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     GroupedRmsNormKernel, GroupedRmsNormKernelConfig, GroupedRmsNormKernelInput,
@@ -32,6 +31,7 @@ use crate::timing::kernels::{
     SingleGemmKernelConfig, SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 use crate::worklet::glm53_common::{atomic, push_or_zero};
 
 /// Row alignment the fork pads the merged down+inject projection to.

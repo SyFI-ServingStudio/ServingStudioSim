@@ -10,10 +10,12 @@
 
 use std::ops::Range;
 
-use crate::arch::contract::{IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
-use crate::arch::glm52_model_cfg::{Glm52ModelCfg, Glm52MtpMode};
-use crate::arch::glm52_vllm_nvfp4_dsa_moe::{kv_cache_layout, normalize_input, normalize_speculative_input, Glm52VllmNvfp4DsaMoeParallel, NormalizedBatch, VerifyDecodeSplit};
-use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
+use crate::contract::{IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
+use crate::unison::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
+use crate::unison::model::glm52::vllm_rules::{
+    Glm52VllmNvfp4DsaMoeParallel, NormalizedBatch, VerifyDecodeSplit, kv_cache_layout, normalize_input, normalize_speculative_input,
+};
+use crate::contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
@@ -29,7 +31,7 @@ use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::dsl::{self, program, Extent, Tensor};
 use crate::unison::model::dflash2_draft::{draft_batches, Dflash2Draft, Dflash2DraftChain};
 use crate::unison::op::{self, AllReduceNormNames, CommunicationGroup, GemmOutput};
-use crate::worklet::dflash2_checkpoint::GLM53_DFLASH2;
+use crate::unison::model::dflash2_draft::checkpoint::GLM53_DFLASH2;
 
 use super::attention::{AttentionKernels, AttentionPath, SelectedTokens, SparseMlaBlock};
 use super::batch::{group_batch, request_endpoint_batch, ATTENTION, LOGITS_ROWS};
@@ -486,7 +488,7 @@ pub struct UnisonGlm52TpModel {
 }
 
 /// 空迭代不跑（TP 只有一个组，没有需要跟着跑的空 rank）。
-fn only_group(batch: NormalizedBatch) -> Result<crate::arch::glm52_vllm_nvfp4_dsa_moe::NormalizedGroup, String> {
+fn only_group(batch: NormalizedBatch) -> Result<crate::unison::model::glm52::vllm_rules::NormalizedGroup, String> {
     let group = batch.groups.into_iter().next().expect("normalize 检查过只有一个组");
     if group.batch_tokens == 0 { Err("一次迭代至少一个 token".to_string()) } else { Ok(group) }
 }

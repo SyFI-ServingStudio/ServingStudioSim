@@ -48,14 +48,15 @@
 
 use std::sync::Arc;
 
-use crate::arch::deepseek_v41_vllm::{
-    kv_groups, DeepseekV41ModelCfg, ELEMENTWISE_BACKENDS, KV_BLOCK_SIZE, MAX_NUM_SEQS,
-    SWA_BLOCK_SIZE,
+use crate::unison::model::deepseek_v41::config::{
+    DeepseekV41ModelCfg, ELEMENTWISE_BACKENDS, KV_BLOCK_SIZE, MAX_NUM_SEQS, SWA_BLOCK_SIZE,
+    kv_groups,
 };
-use crate::op::Op;
+use crate::unison::op::compound::Op;
 use crate::timing::kernels::{ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput};
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge};
-use crate::worklet::deepseek_v41_common::{eval_or_zero, placeholder};
+use crate::unison::op::compound::dspark_markov_step::{eval_or_zero, placeholder};
+use crate::unison::model::deepseek_v41::plumbing::PlumbingShape;
 
 const I32: u32 = 4;
 const I64: u32 = 8;
@@ -86,18 +87,6 @@ pub(crate) enum Rows {
     DraftRequests,
     /// `draft_tokens x R_d`.
     DraftRows,
-}
-
-/// One step's sizes the plumbing reads.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PlumbingShape {
-    pub padded_tokens: u32,
-    pub requests: u32,
-    /// Context length of each scheduled request (its KV after this step).
-    pub contexts: Vec<u32>,
-    pub logits_rows: u32,
-    pub draft_requests: u32,
-    pub draft_rows: u32,
 }
 
 #[derive(Clone, Debug)]

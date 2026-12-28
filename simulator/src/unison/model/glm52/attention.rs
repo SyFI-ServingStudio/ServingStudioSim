@@ -1,7 +1,7 @@
 //! 稀疏 MLA + DSA indexer，一个 rank 的头（indexer 和 latent KV 每个 rank 一份完整的）。照 `worklet/vllm_glm52_dsa_attn_local.rs`。
 
-use crate::arch::glm52_model_cfg::Glm52ModelCfg;
-use crate::op::attention::vllm_prefill_chunks::{VllmPrefillBudget, VLLM_INDEXER_MAX_LOGITS_MB};
+use crate::unison::model::glm52::config::Glm52ModelCfg;
+use crate::unison::op::compound::vllm_prefill_chunks::{VLLM_INDEXER_MAX_LOGITS_MB, VllmPrefillBudget};
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;

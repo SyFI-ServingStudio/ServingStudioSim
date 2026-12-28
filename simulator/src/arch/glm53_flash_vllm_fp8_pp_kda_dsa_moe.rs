@@ -1,7 +1,7 @@
 //! GLM-5.3-Flash (FP8 block or NVFP4, [`Glm53FlashQuant`]) under pure pipeline
 //! parallelism, aligned to vLLM on B200.
 //!
-//! [`Glm53FlashQuant`]: crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::Glm53FlashQuant
+//! [`Glm53FlashQuant`]: crate::unison::model::glm53_flash_config::Glm53FlashQuant
 //!
 //! Each pipeline stage is one GPU running a contiguous range of the 45 decoder
 //! layers at TP1 / EP1 (`pp_size` 1: the whole model on one GPU, its one stage
@@ -47,18 +47,15 @@
 
 use std::sync::Arc;
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::{eval_compiled, pp_indices};
+use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::eval_compiled;
+use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe as flash;
 use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{
-    self as flash, atomic, build_layer_group, graph_padded_tokens, hybrid_block_tokens,
-    hybrid_kv_cache_layout, kda_layer_state_bytes_per_request, kda_layer_state_precision,
-    normalize_input, push, Glm53FlashModelCfg, Glm53FlashVllmConfigs, Glm53FlashVllmParallel,
-    Glm53FlashVllmResolved, LayerGroup, NormalizedBatch, ACTIVATION_DTYPE, MHC_BACKENDS,
+    atomic, build_layer_group, kda_layer_state_bytes_per_request, kda_layer_state_precision, push,
+    Glm53FlashVllmConfigs, Glm53FlashVllmResolved, LayerGroup, ACTIVATION_DTYPE, MHC_BACKENDS,
 };
-use crate::arch::kv_layout::KvCacheLayout;
-use crate::arch::weight_layout::WeightLayout;
-use crate::op::mhc::{MhcTerminalPostConfig, MhcTerminalPostInput, MhcTerminalPostOp};
-use crate::op::Op;
+use crate::contract::kv_layout::KvCacheLayout;
+use crate::contract::weight_layout::WeightLayout;
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelInput, RmsNormKernel, RmsNormKernelInput, SingleGemmKernel,
@@ -68,60 +65,17 @@ use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
 };
-
-const ARCH_KIND: &str = "glm53_flash_vllm_fp8_pp_kda_dsa_moe";
-
-fn fit_failed(reason: impl Into<String>) -> BuildError {
-    BuildError::FitFailed {
-        kind: ARCH_KIND,
-        reason: reason.into(),
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Glm53FlashVllmFp8PpParallel {
-    /// Pipeline stages, one GPU each.
-    pub pp_size: u16,
-    pub max_model_len: u32,
-    pub gpu_name: String,
-    /// vLLM `--cudagraph-capture-sizes`; empty runs eager (no padding).
-    pub cudagraph_capture_sizes: Vec<u32>,
-    /// vLLM `VLLM_PP_LAYER_PARTITION`: layers per stage, in stage order.
-    /// Empty: vLLM's default `get_pp_indices` split.
-    pub layer_partition: Vec<u32>,
-    pub kernel_path: flash::Glm53FlashKernelPath,
-}
-
-/// Each stage's `[start, end)` layer range: `layer_partition` when given,
-/// else vLLM's `get_pp_indices`.
-pub fn stage_ranges(
-    num_layers: u32,
-    parallel: &Glm53FlashVllmFp8PpParallel,
-) -> Result<Vec<(u32, u32)>, BuildError> {
-    validate_pp_size(parallel.pp_size, num_layers)?;
-    let partition = &parallel.layer_partition;
-    if partition.is_empty() {
-        return Ok(pp_indices(num_layers, parallel.pp_size));
-    }
-    if partition.len() != usize::from(parallel.pp_size)
-        || partition.contains(&0)
-        || partition.iter().sum::<u32>() != num_layers
-    {
-        return Err(fit_failed(format!(
-            "layer_partition {partition:?} must give {} positive layer counts summing to {num_layers}",
-            parallel.pp_size
-        )));
-    }
-    let mut start = 0;
-    Ok(partition
-        .iter()
-        .map(|&layers| {
-            let range = (start, start + layers);
-            start += layers;
-            range
-        })
-        .collect())
-}
+use crate::unison::model::glm53_flash_config::{
+    graph_padded_tokens, hybrid_block_tokens, hybrid_kv_cache_layout, normalize_input,
+    Glm53FlashModelCfg, Glm53FlashVllmParallel, NormalizedBatch,
+};
+use crate::unison::model::glm53_flash_tp::pipeline::{
+    fit_failed, kda_group_count, stage_ranges, Glm53FlashVllmFp8PpParallel, StageLayerCounts,
+};
+use crate::unison::op::compound::mhc_terminal_post::{
+    MhcTerminalPostConfig, MhcTerminalPostInput, MhcTerminalPostOp,
+};
+use crate::unison::op::compound::Op;
 
 /// The pipeline's layout plus the TP1 recipe every stage builds from.
 #[derive(Clone, Debug)]
@@ -172,44 +126,6 @@ pub fn resolve_configs(cfgs: &Glm53FlashVllmFp8PpConfigs) -> Glm53FlashVllmFp8Pp
         parallel: cfgs.parallel.clone(),
         stage: flash::resolve_configs(&cfgs.stage),
     }
-}
-
-fn validate_pp_size(pp_size: u16, num_layers: u32) -> Result<(), BuildError> {
-    // One stage is the whole model on one GPU: stage 0 is also the last.
-    if pp_size == 0 || u32::from(pp_size) > num_layers {
-        return Err(fit_failed(format!(
-            "pp_size {pp_size} must be in 1..={num_layers}"
-        )));
-    }
-    Ok(())
-}
-
-/// vLLM's `_pp_balanced_mamba_group_count`: the KDA cache-group count `G`. Each
-/// KDA group stores one layer per stage inside one of that stage's DSA tensors,
-/// so every stage needs `G >= ceil(kda / dsa)`, and a stage with KDA layers but
-/// no DSA layer has nowhere to put them.
-pub fn kda_group_count(
-    model: &Glm53FlashModelCfg,
-    stage_ranges: &[(u32, u32)],
-) -> Result<u32, BuildError> {
-    let pp_size = stage_ranges.len();
-    let whole = StageLayerCounts::of(model, (0, model.num_layers));
-    let mut groups = whole.kda.div_ceil(whole.dsa.max(1));
-    for (stage, &range) in stage_ranges.iter().enumerate() {
-        let counts = StageLayerCounts::of(model, range);
-        if counts.kda == 0 {
-            continue;
-        }
-        if counts.dsa == 0 {
-            return Err(fit_failed(format!(
-                "PP{pp_size} stage {stage} (layers {}..{}) has KDA layers but no DSA layer; \
-                 vLLM's hybrid cache grouping cannot place its state",
-                range.0, range.1
-            )));
-        }
-        groups = groups.max(counts.kda.div_ceil(counts.dsa));
-    }
-    Ok(groups)
 }
 
 /// Build every stage, then the whole-pipeline view over them.
@@ -367,38 +283,6 @@ impl StageSections {
                 )?,
             }),
         })
-    }
-}
-
-/// How many layers of each kind one stage runs, and so what it caches.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StageLayerCounts {
-    /// Kimi Delta Attention layers: per-request recurrent state.
-    pub kda: u32,
-    /// DeepSeek sparse-attention layers: per-token MLA latent + kpool index.
-    pub dsa: u32,
-    /// Dense-FFN layers (the first three).
-    pub dense_ffn: u32,
-}
-
-impl StageLayerCounts {
-    pub fn of(model: &Glm53FlashModelCfg, layers: (u32, u32)) -> Self {
-        let mut counts = Self::default();
-        for layer in layers.0..layers.1 {
-            if model.kda_layers.contains(&layer) {
-                counts.kda += 1;
-            } else {
-                counts.dsa += 1;
-            }
-            if layer < model.first_k_dense_replace {
-                counts.dense_ffn += 1;
-            }
-        }
-        counts
-    }
-
-    pub fn total(&self) -> u32 {
-        self.kda + self.dsa
     }
 }
 
@@ -721,8 +605,8 @@ impl Glm53FlashVllmFp8PpModel {
 
     /// Each stage's cache and the model's per-token cache stored once: no
     /// stage copies another's layers, so that is the stages' parts together.
-    pub fn pipeline_kv_shares(&self) -> crate::arch::kv_layout::PipelineKvShares {
-        crate::arch::kv_layout::PipelineKvShares::without_copies(
+    pub fn pipeline_kv_shares(&self) -> crate::contract::kv_layout::PipelineKvShares {
+        crate::contract::kv_layout::PipelineKvShares::without_copies(
             self.stages
                 .iter()
                 .map(|stage| stage.kv_cache_layout.clone())
@@ -845,9 +729,11 @@ impl IterwiseUnifiedModel for Glm53FlashVllmFp8PpModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::contract::ArchGroupInput;
+    use crate::contract::ArchGroupInput;
     use crate::test_helpers::lm;
     use crate::timing::routing::RoutingDistribution;
+    use crate::unison::model::glm53_flash_tp::pipeline::ARCH_KIND;
+    use crate::unison::model::pipeline::pp_indices;
     use std::collections::BTreeSet;
     use std::path::Path;
 

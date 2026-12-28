@@ -28,11 +28,9 @@
 //! masked_fill state movement) are 4-6% of a measured step's forward time
 //! (diverse_100 capture, B200), so each is a leaf.
 
-use crate::op::ssm::{
-    GdnDecodeOp, GdnDecodeOpConfig, GdnDecodeOpInput, GdnPrefillOp, GdnPrefillOpConfig,
-    GdnPrefillOpInput,
-};
-use crate::op::Op;
+use crate::op::ssm::{GdnDecodeOp, GdnDecodeOpConfig, GdnDecodeOpInput};
+use crate::unison::op::compound::gdn_prefill::{GdnPrefillOp, GdnPrefillOpConfig, GdnPrefillOpInput};
+use crate::unison::op::compound::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,

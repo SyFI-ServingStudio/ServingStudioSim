@@ -22,7 +22,7 @@ use std::sync::Arc;
 use anyhow::{ensure, Context};
 
 use crate::arch::build as arch_build;
-use crate::arch::FfnArchSel;
+use crate::arch_selector::config::FfnArchSel;
 use crate::common::{Fabric, SharedRequests};
 use crate::deployment::config::AfdConfig;
 use crate::orchestrator::config::{GroupSpec, PoolSpec};
@@ -167,7 +167,7 @@ impl Deployment for AfdDeployment {
                 // independent micro-batches addressed by index, so a small num_layers
                 // is fine. Real Qwen3-MoE has dozens.)
                 ensure!(
-                    crate::arch::contract::AttnLayerwiseModel::num_layers(&*attn_model) >= 1,
+                    crate::contract::AttnLayerwiseModel::num_layers(&*attn_model) >= 1,
                     "afd: model must have ≥1 layer"
                 );
                 Ok(assemble_afd_flow(
@@ -318,8 +318,8 @@ fn assemble_afd_flow<MA, MF>(
     cost_log_dir: Option<std::path::PathBuf>,
 ) -> Box<dyn Flow>
 where
-    MA: crate::arch::contract::AttnLayerwiseModel,
-    MF: crate::arch::contract::FfnLayerwiseModel,
+    MA: crate::contract::AttnLayerwiseModel,
+    MF: crate::contract::FfnLayerwiseModel,
 {
     let cluster: SharedGpuCluster = Rc::new(RefCell::new(GpuCluster::new(cost)));
     // Kept for the post-registration `attach_logger` — `cost_log_dir` is moved

@@ -7,7 +7,8 @@
 //! 与原 arch 的差别：流水线每 token 的传输字节由 stage 输出端口的张量算出，残差流是 fp32，见 [`pipeline`]。
 
 mod attention;
-mod batch;
+pub(crate) mod batch;
+pub mod config;
 mod ffn;
 mod model;
 pub mod pipeline;
@@ -16,9 +17,9 @@ mod tests;
 
 use std::ops::Range;
 
-use crate::arch::contract::{IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
-use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{kv_cache_layout, kv_cache_layout_nospec, ErgoModelCfg, ErgoParallel};
-use crate::arch::kv_layout::KvCacheLayout;
+use crate::contract::{IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
+use crate::unison::model::ergo::config::{ErgoModelCfg, ErgoParallel, kv_cache_layout, kv_cache_layout_nospec};
+use crate::contract::kv_layout::KvCacheLayout;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::{
@@ -30,7 +31,7 @@ use crate::timing::{BackendDefaults, BuildError, CostManifest, LeafMetrics, Perf
 use crate::unison::batch::IterationBatch;
 use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::dsl::{self, Recording};
-use crate::unison::model::dspark_draft::{check_draft, DsparkConfig, DsparkDraft};
+use crate::unison::model::dspark_draft::{DsparkDraft, DsparkConfig, check_draft};
 use crate::unison::op::AllReducePath;
 
 use self::batch::BatchRules;

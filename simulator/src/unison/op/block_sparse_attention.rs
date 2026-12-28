@@ -8,8 +8,8 @@
 //!
 //! 一个 decode 请求固定跑 rows_per_request 行（投机验证被裁短时引擎照样发满行），这个数是 kernel 的参数，由模型给。
 
-use crate::op::attention::deepseek_v41_deepinfer_indexer::{chunk_plan, chunk_rows};
-use crate::op::attention::deepseek_v41_indexer::byte_rate_placeholder_shape;
+use crate::unison::op::compound::deepseek_v41_deepinfer_indexer::{chunk_plan, chunk_rows};
+use crate::unison::op::compound::deepseek_v41_indexer::byte_rate_placeholder_shape;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     CompressStatePrefillKernel, CompressStatePrefillKernelConfig, CompressStatePrefillKernelInput, CompressStatePrefillSpec, DeepSelectTopkKernel,

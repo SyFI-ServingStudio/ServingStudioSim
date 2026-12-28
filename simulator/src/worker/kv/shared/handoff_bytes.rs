@@ -21,13 +21,13 @@
 //! decode keeps.
 //!
 //! [`GpuCluster::submit_kv_pull`]: crate::worker::GpuCluster::submit_kv_pull
-//! [`KvCachePart::one_copy_bytes_at`]: crate::arch::kv_layout::KvCachePart::one_copy_bytes_at
+//! [`KvCachePart::one_copy_bytes_at`]: crate::contract::kv_layout::KvCachePart::one_copy_bytes_at
 
 use std::rc::Rc;
 
 use anyhow::{bail, ensure};
 
-use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvGrowth};
+use crate::contract::kv_layout::{KvCacheLayout, KvCachePart, KvGrowth};
 
 /// Each stage's slice of a handed-off context, in stage order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,7 +189,7 @@ pub fn check_handoff_layouts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::kv_layout::KvPrecision;
+    use crate::contract::kv_layout::KvPrecision;
 
     fn stage(mla: u64, kda: u64) -> KvCacheLayout {
         KvCacheLayout::new()

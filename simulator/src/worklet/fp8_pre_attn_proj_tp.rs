@@ -6,13 +6,13 @@ use std::sync::Arc;
 use crate::op::gemm::{
     SingleFp8GemmWithQuantConfig, SingleFp8GemmWithQuantInput, SingleFp8GemmWithQuantOp,
 };
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     Fp8PerTokenGroupQuantKernelConfig, RmsNormKernel, RmsNormKernelConfig, RmsNormKernelInput,
     SingleGemmKernelConfig,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 
 #[derive(Clone, Debug)]
 pub struct Fp8PreAttnProjTpWorkletConfig {

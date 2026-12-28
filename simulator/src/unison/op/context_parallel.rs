@@ -3,7 +3,7 @@
 //! 一次迭代可以有几个这样的请求，属于不同的 rank（root）。各 root 的收发一个接一个，所以每种通信一个 slot，记各次之和，
 //! Input 记最后一次。
 
-use crate::arch::kv_layout::KvCachePart;
+use crate::contract::kv_layout::KvCachePart;
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{

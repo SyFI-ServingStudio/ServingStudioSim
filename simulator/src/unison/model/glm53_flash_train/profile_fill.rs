@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use super::model::{build, Glm53FlashTrainDeployment};
-use crate::arch::Glm53FlashModelCfg;
+use crate::unison::model::glm53_flash_config::Glm53FlashModelCfg;
 use crate::timing::{BackendDefaults, PerfApiBridge};
 use crate::unison::compile::LayerFolding;
 

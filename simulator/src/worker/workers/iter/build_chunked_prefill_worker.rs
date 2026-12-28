@@ -20,8 +20,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::arch::contract::{IterwiseUnifiedModel, PrefixRedistribution};
 use crate::common::{PoolId, SharedRequests, WorkerId};
+use crate::contract::{IterwiseUnifiedModel, PrefixRedistribution};
 use crate::log::PrefixCacheLogger;
 use crate::worker::admission::{
     ChunkEndAlignment, ChunkedPrefillAdmission, LoadBalance, PendingOrder,
@@ -191,9 +191,9 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::arch::contract::UnifiedArchInput;
-    use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision};
     use crate::common::{RequestId, SessionInput, Time};
+    use crate::contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision};
+    use crate::contract::UnifiedArchInput;
     use crate::test_helpers::{shared_with, test_cluster, FakeModel};
     use crate::timing::LeafMetrics;
     use crate::worker::iter_worker::IterWorker;

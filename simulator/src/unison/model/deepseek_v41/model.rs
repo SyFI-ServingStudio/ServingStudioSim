@@ -3,14 +3,16 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use crate::arch::contract::{IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
-use crate::arch::deepseek_v41_engram_fetch::EngramFetch;
-use crate::arch::deepseek_v41_vllm::{self as tp_arch, mark_deepinfer_schedules, BoundedReplay, DeepseekV41CudaGraphs, DeepseekV41ModelCfg, DeepseekV41VllmParallel, LayerKind};
-use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe::{self as dp_arch, DeepInferEngine, DeepseekV41VllmDpParallel};
-use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe_dspark::{self as dp_draft_arch, DflashDeepInfer};
-use crate::arch::deepseek_v41_vllm_pp::DeepseekV41VllmPpParallel;
-use crate::arch::deepseek_v41_vllm_dspark::{self as draft_arch, draft_model, DsparkCfg};
-use crate::arch::kv_layout::KvCacheLayout;
+use crate::contract::{IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
+use crate::unison::model::deepseek_v41::engram_fetch::EngramFetch;
+use crate::unison::model::deepseek_v41::config::{
+    BoundedReplay, DeepseekV41CudaGraphs, DeepseekV41ModelCfg, DeepseekV41VllmParallel, LayerKind, mark_deepinfer_schedules,
+};
+use crate::unison::model::deepseek_v41::data_parallel::{DeepInferEngine, DeepseekV41VllmDpParallel};
+use crate::unison::model::deepseek_v41::deepinfer_dflash::DflashDeepInfer;
+use crate::unison::model::deepseek_v41::stages::DeepseekV41VllmPpParallel;
+use crate::unison::model::deepseek_v41::dspark::{DsparkCfg, draft_model};
+use crate::contract::kv_layout::KvCacheLayout;
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
@@ -28,6 +30,10 @@ use super::batch::{has_rows, BatchRules, DraftGroups, SpeculationRules, DRAFT, E
 use super::draft::{DeepInferSampler, Proposer, Speculation};
 use super::engram::{self, EngramBlock};
 use super::ffn::{MoeBlock, MoeExchange, RankLocal};
+use crate::unison::model::deepseek_v41::config as deepseek_v41_config;
+use crate::unison::model::deepseek_v41::data_parallel;
+use crate::unison::model::deepseek_v41::dspark;
+use crate::unison::model::deepseek_v41::deepinfer_dflash;
 
 // ───────────────────────── 部署 ─────────────────────────
 
@@ -54,11 +60,11 @@ pub struct Deployment {
 
 fn vllm_layout(serialize_streams: bool) -> EngineLayout {
     EngineLayout::Vllm(VllmLayout {
-        padded_heads: tp_arch::PADDED_HEADS,
-        swa_page_rows: tp_arch::SWA_BLOCK_SIZE,
-        kv_block_size: tp_arch::KV_BLOCK_SIZE,
-        ratio1_index_page_keys: tp_arch::RATIO1_INDEX_PAGE_FALLBACK,
-        prefill_chunk_size: tp_arch::PREFILL_CHUNK_SIZE,
+        padded_heads: deepseek_v41_config::PADDED_HEADS,
+        swa_page_rows: deepseek_v41_config::SWA_BLOCK_SIZE,
+        kv_block_size: deepseek_v41_config::KV_BLOCK_SIZE,
+        ratio1_index_page_keys: deepseek_v41_config::RATIO1_INDEX_PAGE_FALLBACK,
+        prefill_chunk_size: deepseek_v41_config::PREFILL_CHUNK_SIZE,
         serialize_streams,
     })
 }
@@ -73,7 +79,7 @@ impl Deployment {
     /// vLLM：TP attention + 同一组 GPU 上的 EP 专家。
     pub fn tensor_parallel(model: &DeepseekV41ModelCfg, parallel: &DeepseekV41VllmParallel, demand: &ExpertDemand) -> Result<Self, BuildError> {
         // 能不能部署、图、replay 规则、KV 布局都是引擎的规则，和原 arch 用同一份。
-        let engine = tp_arch::build_configs(model, parallel, demand)?;
+        let engine = deepseek_v41_config::engine_rules(model, parallel, demand)?;
         Ok(Deployment {
             geometry: Geometry {
                 model: model.clone(),
@@ -89,9 +95,9 @@ impl Deployment {
             gpu_name: parallel.gpu_name.clone(),
             data_parallel: None,
             moe: MoeExchange::TensorParallel { expert_ranks: parallel.ep_size, demand: demand.clone() },
-            engram_table_rows: Some(tp_arch::ENGRAM_TABLE_ROWS_RANK0),
+            engram_table_rows: Some(deepseek_v41_config::ENGRAM_TABLE_ROWS_RANK0),
             engram_consumed: true,
-            replay: engine.replay.map(|replay| replay.rule),
+            replay: engine.replay,
             graphs: engine.graphs,
             kv_cache_layout: engine.kv_cache_layout,
             gpus: parallel.tp_size,
@@ -122,7 +128,7 @@ impl Deployment {
                 None => MoeExchange::TensorParallel { expert_ranks: 1, demand: demand.clone() },
                 Some(engine) => MoeExchange::MegaMoe(mega_moe_group(model, engine, demand, 1, max_rank_rows)),
             },
-            engram_table_rows: fetch.fetches().then_some(dp_arch::ENGRAM_TABLE_ROWS_TP1),
+            engram_table_rows: fetch.fetches().then_some(data_parallel::ENGRAM_TABLE_ROWS_TP1),
             engram_consumed: fetch != EngramFetch::None,
             replay,
             graphs,
@@ -135,7 +141,7 @@ impl Deployment {
 
     /// DP attention + EP 专家，vLLM 或 DeepInfer 的 kernel。
     pub fn data_parallel(model: &DeepseekV41ModelCfg, parallel: &DeepseekV41VllmDpParallel, demand: &ExpertDemand, fetch: EngramFetch) -> Result<Self, BuildError> {
-        let engine = dp_arch::build_configs(model, parallel, demand)?;
+        let engine = data_parallel::engine_rules(model, parallel, demand)?;
         let ranks = parallel.dp_size;
         let max_rank_rows = parallel.max_num_batched_tokens.max(engine.graphs.max_tokens());
         Ok(Deployment {
@@ -162,9 +168,9 @@ impl Deployment {
                 },
                 Some(engine) => MoeExchange::MegaMoe(mega_moe_group(model, engine, demand, ranks, max_rank_rows)),
             },
-            engram_table_rows: (fetch.fetches() && parallel.deepinfer.is_none_or(|engine| engine.engram_fetch)).then_some(dp_arch::ENGRAM_TABLE_ROWS_TP1),
+            engram_table_rows: (fetch.fetches() && parallel.deepinfer.is_none_or(|engine| engine.engram_fetch)).then_some(data_parallel::ENGRAM_TABLE_ROWS_TP1),
             engram_consumed: fetch != EngramFetch::None,
-            replay: engine.replay.map(|replay| replay.rule),
+            replay: engine.replay,
             graphs: engine.graphs,
             kv_cache_layout: engine.kv_cache_layout,
             gpus: ranks,
@@ -176,11 +182,10 @@ impl Deployment {
     /// vLLM TP + DSpark。demand 是 target 按验证宽度统计的路由，draft_demand 是 draft 的专家的。
     pub fn tensor_parallel_dspark(model: &DeepseekV41ModelCfg, parallel: &DeepseekV41VllmParallel, demand: &ExpertDemand, dspark: &DsparkCfg, draft_demand: &ExpertDemand,
         draft_tokens: u32) -> Result<Self, BuildError> {
-        let target = tp_arch::build_configs(model, parallel, demand)?;
-        let engine = draft_arch::build_configs(model, dspark, parallel, target, draft_demand, draft_tokens)?;
         let mut deployment = Self::tensor_parallel(model, parallel, demand)?;
-        deployment.graphs = DeepseekV41CudaGraphs::new(&parallel.cudagraph_capture_sizes, tp_arch::MAX_NUM_SEQS, &[draft_tokens + 1]);
-        deployment.kv_cache_layout = engine.kv_cache_layout;
+        dspark::check_draft(dspark, draft_demand, draft_tokens)?;
+        deployment.graphs = DeepseekV41CudaGraphs::new(&parallel.cudagraph_capture_sizes, deepseek_v41_config::MAX_NUM_SEQS, &[draft_tokens + 1]);
+        deployment.kv_cache_layout = deepseek_v41_config::kv_cache_layout(model, parallel.tp_size, dspark.num_draft_layers);
         let draft = Geometry { model: draft_model(model, dspark), ..deployment.geometry.clone() };
         let moe = MoeExchange::TensorParallel { expert_ranks: parallel.ep_size, demand: draft_demand.clone() };
         deployment.speculation = Some(speculation(model, dspark, draft_tokens, draft, moe, None));
@@ -191,23 +196,26 @@ impl Deployment {
     #[allow(clippy::too_many_arguments)]
     pub fn data_parallel_dspark(model: &DeepseekV41ModelCfg, parallel: &DeepseekV41VllmDpParallel, demand: &ExpertDemand, fetch: EngramFetch, dspark: &DsparkCfg,
         draft_demand: &ExpertDemand, draft_tokens: u32, dflash: Option<DflashDeepInfer>) -> Result<Self, BuildError> {
-        let target = dp_arch::build_configs(model, parallel, demand)?;
-        let engine = dp_draft_arch::build_configs(model, dspark, parallel, target, draft_demand, draft_tokens, dflash)?;
         let mut deployment = Self::data_parallel(model, parallel, demand, fetch)?;
-        let graphs = DeepseekV41CudaGraphs::new(&parallel.cudagraph_capture_sizes, tp_arch::MAX_NUM_SEQS, &[draft_tokens + 1]);
+        let rules = deepinfer_dflash::draft_rules(dspark, parallel, draft_demand, draft_tokens, dflash)?;
+        if rules.is_none() {
+            // DeepInfer's own layout already holds every MTP layer's window.
+            deployment.kv_cache_layout = deepseek_v41_config::kv_cache_layout(model, 1, dspark.num_draft_layers);
+        }
+        let graphs = DeepseekV41CudaGraphs::new(&parallel.cudagraph_capture_sizes, deepseek_v41_config::MAX_NUM_SEQS, &[draft_tokens + 1]);
         let ranks = parallel.dp_size;
         let draft_cfg = draft_model(model, dspark);
         let mut draft = Geometry { model: draft_cfg.clone(), ..deployment.geometry.clone() };
-        let (moe, sampler) = match (&parallel.deepinfer, dflash, engine.deepinfer) {
-            (Some(deepinfer), Some(dflash), Some(configs)) => {
+        let (moe, sampler) = match (&parallel.deepinfer, dflash, rules) {
+            (Some(deepinfer), Some(dflash), Some(rules)) => {
                 // target 的一个 decode 请求是整个验证宽度的行；draft 仍是一行一个。
                 deployment.geometry.engine = deepinfer_layout(model, draft_tokens + 1);
-                draft.max_rank_rows = parallel.max_num_batched_tokens.max(*configs.target_graph_sizes.last().expect("graph 尺寸不会是空的"));
-                deployment.deepinfer_graphs = Some((configs.target_graph_sizes, configs.draft_graph_sizes));
+                draft.max_rank_rows = parallel.max_num_batched_tokens.max(*rules.target_graph_sizes.last().expect("graph 尺寸不会是空的"));
+                deployment.deepinfer_graphs = Some((rules.target_graph_sizes, rules.draft_graph_sizes));
                 // draft 从不强制均衡：每行按真实的路由走，EPLB 放冗余的专家。
                 let draft_engine = DeepInferEngine { num_redundant_experts: dflash.draft_num_redundant_experts, force_load_balance: false, ..*deepinfer };
                 let sampler = DeepInferSampler {
-                    kept_logits: configs.dflash.force_topk,
+                    kept_logits: rules.kept_logits,
                     filters: SamplingFilters { top_p: dflash.sampling.top_p, top_k: dflash.sampling.top_k },
                     top_logprobs: dflash.sampling.top_logprobs,
                 };
@@ -220,7 +228,6 @@ impl Deployment {
             }
         };
         deployment.graphs = graphs;
-        deployment.kv_cache_layout = engine.kv_cache_layout;
         deployment.speculation = Some(speculation(model, dspark, draft_tokens, draft, moe, sampler));
         Ok(deployment)
     }
@@ -260,77 +267,77 @@ impl Deployment {
             if recording.calls.iter().any(|call| call.name == name) { defaults.call(name, backends) } else { defaults }
         };
         let defaults = BackendDefaults::new()
-            .kind::<ElementwiseSpec>(tp_arch::ELEMENTWISE_BACKENDS)
-            .kind::<GemmFp32OutputSpec>(tp_arch::FP32_GEMM_BACKENDS)
-            .kind::<EngramLookupSpec>(tp_arch::ENGRAM_LOOKUP_BACKENDS)
-            .kind::<AllReduceFusionSpec>(tp_arch::ALL_REDUCE_BACKENDS)
-            .kind::<AllReduceSpec>(tp_arch::ALL_GATHER_PROXY_BACKENDS)
-            .kind::<Nvfp4FusedMoeSpec>(tp_arch::MOE_BACKENDS)
-            .kind::<MoeEpQuantizedAllGatherSpec>(dp_arch::COLLECTIVE_BACKENDS)
-            .kind::<MoeEpReduceScatterSpec>(dp_arch::COLLECTIVE_BACKENDS);
+            .kind::<ElementwiseSpec>(deepseek_v41_config::ELEMENTWISE_BACKENDS)
+            .kind::<GemmFp32OutputSpec>(deepseek_v41_config::FP32_GEMM_BACKENDS)
+            .kind::<EngramLookupSpec>(deepseek_v41_config::ENGRAM_LOOKUP_BACKENDS)
+            .kind::<AllReduceFusionSpec>(deepseek_v41_config::ALL_REDUCE_BACKENDS)
+            .kind::<AllReduceSpec>(deepseek_v41_config::ALL_GATHER_PROXY_BACKENDS)
+            .kind::<Nvfp4FusedMoeSpec>(deepseek_v41_config::MOE_BACKENDS)
+            .kind::<MoeEpQuantizedAllGatherSpec>(data_parallel::COLLECTIVE_BACKENDS)
+            .kind::<MoeEpReduceScatterSpec>(data_parallel::COLLECTIVE_BACKENDS);
         if self.is_deepinfer() {
-            let defaults = call(defaults, "draft.head.lm_head", dp_arch::DEEPINFER_LM_HEAD_BACKENDS);
-            let defaults = call(defaults, "head.lm_head", dp_arch::DEEPINFER_LM_HEAD_BACKENDS);
-            let defaults = call(defaults, "attn.kv.window_copy", dp_arch::DEEPINFER_MEMCPY_BACKENDS);
+            let defaults = call(defaults, "draft.head.lm_head", data_parallel::DEEPINFER_LM_HEAD_BACKENDS);
+            let defaults = call(defaults, "head.lm_head", data_parallel::DEEPINFER_LM_HEAD_BACKENDS);
+            let defaults = call(defaults, "attn.kv.window_copy", data_parallel::DEEPINFER_MEMCPY_BACKENDS);
             return defaults
-                .kind::<DeepSelectLogitsTopkSpec>(dp_arch::DEEPINFER_TOPK_BACKENDS)
-                .kind::<FusedSampleSpec>(dp_draft_arch::DEEPINFER_SAMPLE_BACKENDS)
-                .kind::<GemmFp32AccumulateSpec>(dp_arch::DEEPINFER_LM_HEAD_BACKENDS)
-                .kind::<SingleGemmSpec>(dp_arch::DEEPINFER_GEMM_BACKENDS)
-                .kind::<BatchedGemmSpec>(dp_arch::DEEPINFER_WO_A_BACKENDS)
-                .kind::<MegaMhcSpec>(dp_arch::DEEPINFER_MEGA_MHC_BACKENDS)
-                .kind::<MhcPostSpec>(dp_arch::DEEPINFER_MHC_UNFUSED_BACKENDS)
-                .kind::<MhcShiftedPreSpec>(dp_arch::DEEPINFER_MHC_UNFUSED_BACKENDS)
-                .kind::<EngramGateSpec>(dp_arch::DEEPINFER_ENGRAM_GATE_BACKENDS)
-                .kind::<RmsNormMxfp8Spec>(dp_arch::DEEPINFER_KV_BACKENDS)
-                .kind::<FusedNormRopeCastSpec>(dp_arch::DEEPINFER_KV_BACKENDS)
-                .kind::<PagedKvCacheLoadSpec>(dp_arch::DEEPINFER_KV_BACKENDS)
-                .kind::<PagedKvCacheStoreSpec>(dp_arch::DEEPINFER_KV_BACKENDS)
-                .kind::<ExpandSwaIndexSpec>(dp_arch::DEEPINFER_KV_BACKENDS)
-                .kind::<CompressStatePrefillSpec>(dp_arch::DEEPINFER_KV_BACKENDS)
-                .kind::<CandidateCompactLensSpec>(dp_arch::DEEPINFER_KV_BACKENDS)
-                .kind::<CandidateIndexRestoreSpec>(dp_arch::DEEPINFER_KV_BACKENDS)
-                .kind::<KvIndexCatSpec>(dp_arch::DEEPINFER_KV_BACKENDS)
-                .kind::<MqaLogitsPrefillChunkSpec>(dp_arch::DEEPINFER_INDEX_LOGITS_BACKENDS)
-                .kind::<CandidateBlockMaxSpec>(dp_arch::DEEPINFER_CANDIDATE_BLOCK_MAX_BACKENDS)
-                .kind::<DeepSelectTopkSpec>(dp_arch::DEEPINFER_TOPK_BACKENDS)
-                .kind::<DsaPagedMqaLogitsDecodeSpec>(dp_arch::DEEPINFER_INDEX_DECODE_LOGITS_BACKENDS)
-                .kind::<SparseMlaNormRopeCastPrefillSpec>(dp_arch::DEEPINFER_PREFILL_ATTN_BACKENDS)
-                .kind::<CompressedSparseMlaRopeCastSpec>(dp_arch::DEEPINFER_DECODE_ATTN_BACKENDS)
-                .kind::<MegaGateSpec>(dp_arch::DEEPINFER_MEGA_GATE_BACKENDS)
-                .kind::<MegaMoeSpec>(dp_arch::DEEPINFER_MEGA_MOE_BACKENDS);
+                .kind::<DeepSelectLogitsTopkSpec>(data_parallel::DEEPINFER_TOPK_BACKENDS)
+                .kind::<FusedSampleSpec>(deepinfer_dflash::DEEPINFER_SAMPLE_BACKENDS)
+                .kind::<GemmFp32AccumulateSpec>(data_parallel::DEEPINFER_LM_HEAD_BACKENDS)
+                .kind::<SingleGemmSpec>(data_parallel::DEEPINFER_GEMM_BACKENDS)
+                .kind::<BatchedGemmSpec>(data_parallel::DEEPINFER_WO_A_BACKENDS)
+                .kind::<MegaMhcSpec>(data_parallel::DEEPINFER_MEGA_MHC_BACKENDS)
+                .kind::<MhcPostSpec>(data_parallel::DEEPINFER_MHC_UNFUSED_BACKENDS)
+                .kind::<MhcShiftedPreSpec>(data_parallel::DEEPINFER_MHC_UNFUSED_BACKENDS)
+                .kind::<EngramGateSpec>(data_parallel::DEEPINFER_ENGRAM_GATE_BACKENDS)
+                .kind::<RmsNormMxfp8Spec>(data_parallel::DEEPINFER_KV_BACKENDS)
+                .kind::<FusedNormRopeCastSpec>(data_parallel::DEEPINFER_KV_BACKENDS)
+                .kind::<PagedKvCacheLoadSpec>(data_parallel::DEEPINFER_KV_BACKENDS)
+                .kind::<PagedKvCacheStoreSpec>(data_parallel::DEEPINFER_KV_BACKENDS)
+                .kind::<ExpandSwaIndexSpec>(data_parallel::DEEPINFER_KV_BACKENDS)
+                .kind::<CompressStatePrefillSpec>(data_parallel::DEEPINFER_KV_BACKENDS)
+                .kind::<CandidateCompactLensSpec>(data_parallel::DEEPINFER_KV_BACKENDS)
+                .kind::<CandidateIndexRestoreSpec>(data_parallel::DEEPINFER_KV_BACKENDS)
+                .kind::<KvIndexCatSpec>(data_parallel::DEEPINFER_KV_BACKENDS)
+                .kind::<MqaLogitsPrefillChunkSpec>(data_parallel::DEEPINFER_INDEX_LOGITS_BACKENDS)
+                .kind::<CandidateBlockMaxSpec>(data_parallel::DEEPINFER_CANDIDATE_BLOCK_MAX_BACKENDS)
+                .kind::<DeepSelectTopkSpec>(data_parallel::DEEPINFER_TOPK_BACKENDS)
+                .kind::<DsaPagedMqaLogitsDecodeSpec>(data_parallel::DEEPINFER_INDEX_DECODE_LOGITS_BACKENDS)
+                .kind::<SparseMlaNormRopeCastPrefillSpec>(data_parallel::DEEPINFER_PREFILL_ATTN_BACKENDS)
+                .kind::<CompressedSparseMlaRopeCastSpec>(data_parallel::DEEPINFER_DECODE_ATTN_BACKENDS)
+                .kind::<MegaGateSpec>(data_parallel::DEEPINFER_MEGA_GATE_BACKENDS)
+                .kind::<MegaMoeSpec>(data_parallel::DEEPINFER_MEGA_MOE_BACKENDS);
         }
         let defaults = defaults
-            .kind_with_dtype::<SingleGemmSpec>(DType::Mxfp8E4m3, tp_arch::MXFP8_GEMM_BACKENDS)
-            .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, tp_arch::LM_HEAD_BACKENDS)
-            .kind::<BatchedGemmSpec>(tp_arch::WO_A_BACKENDS)
-            .kind::<MhcFusedPostPreRmsNormSpec>(tp_arch::MHC_BACKENDS)
-            .kind::<MhcPreRmsNormSpec>(tp_arch::MHC_TILELANG_BACKENDS)
-            .kind::<QPadKvRopeMxfp8InsertSpec>(tp_arch::KV_INSERT_BACKENDS)
-            .kind::<DsaMqaLogitsPrefillSpec>(tp_arch::INDEX_LOGITS_BACKENDS)
-            .kind::<DsaPagedMqaLogitsDecodeSpec>(tp_arch::INDEX_LOGITS_BACKENDS)
-            .kind::<CompressedSparseMlaRopeCastSpec>(tp_arch::MEGA_ATTN_BACKENDS);
+            .kind_with_dtype::<SingleGemmSpec>(DType::Mxfp8E4m3, deepseek_v41_config::MXFP8_GEMM_BACKENDS)
+            .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, deepseek_v41_config::LM_HEAD_BACKENDS)
+            .kind::<BatchedGemmSpec>(deepseek_v41_config::WO_A_BACKENDS)
+            .kind::<MhcFusedPostPreRmsNormSpec>(deepseek_v41_config::MHC_BACKENDS)
+            .kind::<MhcPreRmsNormSpec>(deepseek_v41_config::MHC_TILELANG_BACKENDS)
+            .kind::<QPadKvRopeMxfp8InsertSpec>(deepseek_v41_config::KV_INSERT_BACKENDS)
+            .kind::<DsaMqaLogitsPrefillSpec>(deepseek_v41_config::INDEX_LOGITS_BACKENDS)
+            .kind::<DsaPagedMqaLogitsDecodeSpec>(deepseek_v41_config::INDEX_LOGITS_BACKENDS)
+            .kind::<CompressedSparseMlaRopeCastSpec>(deepseek_v41_config::MEGA_ATTN_BACKENDS);
         // 前三个的输入由前一个 kernel 量化好，GEMM 不再量化。
         [
-            ("attn.wq_b", tp_arch::MXFP8_PREQUANTIZED_GEMM_BACKENDS),
-            ("attn.indexer.wq_b", tp_arch::MXFP8_PREQUANTIZED_GEMM_BACKENDS),
-            ("attn.wo_b", tp_arch::MXFP8_PREQUANTIZED_GEMM_BACKENDS),
-            ("attn.mhc_overlap.post", tp_arch::MHC_TILELANG_BACKENDS),
-            ("ffn.mhc_overlap.post", tp_arch::MHC_TILELANG_BACKENDS),
-            ("attn.decode_swapab", tp_arch::SWAPAB_ATTN_BACKENDS),
+            ("attn.wq_b", deepseek_v41_config::MXFP8_PREQUANTIZED_GEMM_BACKENDS),
+            ("attn.indexer.wq_b", deepseek_v41_config::MXFP8_PREQUANTIZED_GEMM_BACKENDS),
+            ("attn.wo_b", deepseek_v41_config::MXFP8_PREQUANTIZED_GEMM_BACKENDS),
+            ("attn.mhc_overlap.post", deepseek_v41_config::MHC_TILELANG_BACKENDS),
+            ("ffn.mhc_overlap.post", deepseek_v41_config::MHC_TILELANG_BACKENDS),
+            ("attn.decode_swapab", deepseek_v41_config::SWAPAB_ATTN_BACKENDS),
         ].into_iter().fold(defaults, |defaults, (name, backends)| call(defaults, name, backends))
     }
 }
 
 fn speculation(model: &DeepseekV41ModelCfg, dspark: &DsparkCfg, draft_tokens: u32, geometry: Geometry, moe: MoeExchange, deepinfer_sampler: Option<DeepInferSampler>) -> Speculation {
-    let kv = tp_arch::kv_groups(model, dspark.num_draft_layers);
+    let kv = deepseek_v41_config::kv_groups(model, dspark.num_draft_layers);
     Speculation { dspark: dspark.clone(), draft_tokens, geometry, moe, kv_groups: DraftGroups { kv, draft_kv: dspark.num_draft_layers.min(kv.swa) }, deepinfer_sampler }
 }
 
 pub fn deepinfer_layout(model: &DeepseekV41ModelCfg, decode_rows_per_request: u32) -> EngineLayout {
     EngineLayout::DeepInfer(DeepInferLayout {
-        kv_page_tokens: dp_arch::DEEPINFER_BLOCK_SIZE,
-        swa_ring_rows: model.sliding_window + dp_arch::DEEPINFER_BACKTRACKING_TOKENS,
+        kv_page_tokens: data_parallel::DEEPINFER_BLOCK_SIZE,
+        swa_ring_rows: model.sliding_window + data_parallel::DEEPINFER_BACKTRACKING_TOKENS,
         decode_rows_per_request,
     })
 }

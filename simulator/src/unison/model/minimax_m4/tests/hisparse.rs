@@ -7,8 +7,8 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::*;
-use crate::arch::config::IterArchSel;
-use crate::arch::hisparse::{HisparseConfig, HisparsePrefill, KernelModel, MissTable, MissTableBuffer, HISPARSE_H2D_IO_KIND};
+use crate::arch_selector::config::IterArchSel;
+use crate::unison::op::hisparse::{HISPARSE_H2D_IO_KIND, HisparseConfig, HisparsePrefill, KernelModel, MissTable, MissTableBuffer};
 use crate::unison::listing;
 use crate::unison::model::arch_comparison as comparison;
 use crate::unison::op::workspace::WorkspaceParams;

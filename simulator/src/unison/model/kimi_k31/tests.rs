@@ -6,8 +6,10 @@ use std::path::Path;
 use std::time::Instant;
 
 use super::*;
-use crate::arch::contract::{SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
-use crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark::{self as original, KimiDsparkCfg, KimiK31Model, KimiK31ModelCfg, KimiK31Parallel};
+use crate::contract::{SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
+use crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark as original;
+use crate::unison::model::kimi_k31::config::{KimiDsparkCfg, KimiK31ModelCfg, KimiK31Parallel};
+use crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark::KimiK31Model;
 use crate::common::Fabric;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::routing::RoutingDistribution;

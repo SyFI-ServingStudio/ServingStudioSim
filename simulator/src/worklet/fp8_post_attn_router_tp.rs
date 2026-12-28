@@ -7,13 +7,13 @@ use crate::common::Fabric;
 use crate::op::gemm::{
     SingleFp8GemmWithQuantConfig, SingleFp8GemmWithQuantInput, SingleFp8GemmWithQuantOp,
 };
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     AllReduceKernel, AllReduceKernelConfig, AllReduceKernelInput,
     Fp8PerTokenGroupQuantKernelConfig, SingleGemmKernelConfig,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 
 use super::native_fp8_moe_router_local::{
     NativeFp8MoeRouterLocalWorklet, NativeFp8MoeRouterLocalWorkletConfig,

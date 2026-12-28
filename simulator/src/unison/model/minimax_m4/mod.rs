@@ -9,26 +9,29 @@
 //!   只在 profile.db 缺行时不同；
 //! - with the K/V cache in host memory ([`host_kv`]), a step that also read prefixes from the host tiers under TP is rejected.
 
-mod attention;
+pub(crate) mod attention;
 mod batch;
+pub mod config;
 mod ffn;
 mod host_kv;
 mod model;
 pub mod official;
 pub mod pipeline;
+pub mod weights;
 #[cfg(test)]
 mod tests;
 
 use std::ops::Range;
 
-use crate::arch::contract::{
-    IterwiseUnifiedModel, KvHostOffload, PrefixRedistribution, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel, UnifiedArchInput,
+use crate::contract::{
+    IterwiseUnifiedModel, KvHostOffload, PrefixRedistribution, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput,
+    SpeculativeUnifiedModel, UnifiedArchInput,
 };
-use crate::arch::hisparse::HisparseConfig;
-use crate::arch::kv_layout::{KvCacheLayout, KvGrowth, ModelRole};
-use crate::arch::minimax_m4_ep_moe_dspark::{kv_cache_layout_placed, AttentionPlacement, AttentionPrologue, MinimaxM4ModelCfg, MinimaxM4Parallel};
-use crate::arch::minimax_m4_weights::{dspark_draft_weights, MinimaxM4WeightPlacement};
-use crate::arch::weight_layout::WeightLayout;
+use crate::unison::op::hisparse::HisparseConfig;
+use crate::contract::kv_layout::{KvCacheLayout, KvGrowth, ModelRole};
+use crate::unison::model::minimax_m4::config::{AttentionPlacement, AttentionPrologue, MinimaxM4ModelCfg, MinimaxM4Parallel, kv_cache_layout_placed};
+use crate::unison::model::minimax_m4::weights::{MinimaxM4WeightPlacement, dspark_draft_weights};
+use crate::contract::weight_layout::WeightLayout;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::{
@@ -41,9 +44,9 @@ use crate::timing::{BackendDefaults, BuildError, CostManifest, LeafMetrics, Perf
 use crate::unison::batch::IterationBatch;
 use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::dsl;
-use crate::unison::model::dspark_draft::{check_draft, DsparkConfig, DsparkDraft};
+use crate::unison::model::dspark_draft::{DsparkDraft, DsparkConfig, check_draft};
 use crate::unison::op::AllReducePath;
-use crate::worklet::minimax_m4_attn_tp::IndexerSplit;
+use crate::unison::model::minimax_m4::attention::IndexerSplit;
 
 use self::batch::BatchRules;
 use self::host_kv::HostKv;

@@ -5,9 +5,8 @@ mod fixed_exchange;
 mod kda_cp_exchange;
 mod tp_all_reduce_rms_norm;
 
-pub use dsa_cp_exchange::{
-    indexer_entries, DsaCpExchangeConfig, DsaCpLayerExchange, DsaCpPrefixBroadcast, DsaCpTraffic,
-    INDEXER_ROW_VALUES, INDEXER_TOKENS_PER_ENTRY, LATENT_ROW_VALUES,
+pub use crate::op::comm::dsa_cp_exchange::{
+    DsaCpExchangeConfig, DsaCpLayerExchange, DsaCpPrefixBroadcast, DsaCpTraffic,
 };
 pub use fixed_exchange::{
     FixedExpertExchange, FixedExpertExchangeConfig, GroupGatherScatter, GroupGatherScatterConfig,

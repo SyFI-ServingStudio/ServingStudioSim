@@ -2,20 +2,20 @@
 //! step against its [`WeightLayout`]'s per-step reads.
 #![cfg(test)]
 
-use crate::arch::build::{
+use crate::arch_selector::build::{
     build_iter_model, build_speculative_iter_model, builds_speculative_model,
 };
-use crate::arch::config::IterArchSel;
-use crate::arch::contract::{
+use crate::arch_selector::config::IterArchSel;
+use crate::contract::weight_layout::WeightFormat;
+use crate::contract::{
     ArchGroupInput, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput,
     UnifiedArchInput,
 };
-use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoDsparkCfg;
-use crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4ModelCfg;
-use crate::arch::weight_layout::WeightFormat;
 use crate::timing::bridge::PerfApiBridge;
 use crate::timing::cache::interp::CoverageFlags;
 use crate::timing::{LeafMetrics, SlotInput};
+use crate::unison::model::dspark_draft::DsparkConfig;
+use crate::unison::model::minimax_m4::config::MinimaxM4ModelCfg;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -553,7 +553,7 @@ fn minimax_m4_target_archs_read_their_layout() {
 }
 
 /// The context pass projects its K/V with the layers' own K/V weights.
-fn draft_context_kv_bytes(draft: &ErgoDsparkCfg) -> u64 {
+fn draft_context_kv_bytes(draft: &DsparkConfig) -> u64 {
     u64::from(draft.num_hidden_layers)
         * WeightFormat::Mxfp8.bytes(2 * u64::from(draft.head_dim), u64::from(draft.hidden_size))
 }
@@ -561,7 +561,7 @@ fn draft_context_kv_bytes(draft: &ErgoDsparkCfg) -> u64 {
 #[test]
 fn minimax_m4_dspark_archs_read_their_layout() {
     let m4 = "model/config/minimax_m4.json";
-    let draft = ErgoDsparkCfg::from_json(
+    let draft = DsparkConfig::from_json(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/minimax_m4_dspark.json"),
     )
     .unwrap();
@@ -614,7 +614,7 @@ fn official_leaf_bytes(
     config: &Value,
     input: &Value,
     model: &MinimaxM4ModelCfg,
-    draft: &ErgoDsparkCfg,
+    draft: &DsparkConfig,
 ) -> f64 {
     use WeightFormat::{Bf16, Mxfp8, Nvfp4};
     let text = |key: &str| {
@@ -704,7 +704,7 @@ fn official_leaf_bytes(
 fn minimax_m4_official_graphs_read_their_layout() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config");
     let target = MinimaxM4ModelCfg::from_json(&dir.join("minimax_m4.json")).unwrap();
-    let draft = ErgoDsparkCfg::from_json(&dir.join("minimax_m4_dspark.json")).unwrap();
+    let draft = DsparkConfig::from_json(&dir.join("minimax_m4_dspark.json")).unwrap();
     let common = json!({"model_config": "model/config/minimax_m4.json", "fp8": true,
                         "draft_config": "model/config/minimax_m4_dspark.json",
                         "draft_tokens": 7, "max_model_len": 1_048_576});

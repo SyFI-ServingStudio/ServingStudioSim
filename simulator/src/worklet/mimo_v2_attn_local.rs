@@ -26,7 +26,6 @@
 use crate::op::gemm::{
     SingleFp8GemmWithQuantConfig, SingleFp8GemmWithQuantInput, SingleFp8GemmWithQuantOp,
 };
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, Fa4VarlenAttentionKernel,
@@ -35,6 +34,7 @@ use crate::timing::kernels::{
     KvCacheAppendKernelInput, SingleGemmKernel, SingleGemmKernelConfig, SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 
 use super::glm53_common::{atomic, elementwise, push_or_zero};
 use super::glm53_mlp_local::PACKED_SCALE_FORMAT;

@@ -30,8 +30,8 @@
 
 use std::sync::Arc;
 
-use crate::arch::deepseek_v41_vllm::{DeepseekV41ModelCfg, ELEMENTWISE_BACKENDS};
-use crate::op::Op;
+use crate::unison::model::deepseek_v41::config::{DeepseekV41ModelCfg, ELEMENTWISE_BACKENDS};
+use crate::unison::op::compound::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     DeepSelectLogitsTopkKernel, DeepSelectLogitsTopkKernelConfig, DeepSelectLogitsTopkKernelInput,
@@ -43,34 +43,15 @@ use crate::timing::kernels::{
     SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
-use crate::worklet::deepseek_v41_common::{eval_or_zero, placeholder};
+use crate::unison::op::compound::dspark_markov_step::{eval_or_zero, placeholder};
+use crate::unison::model::deepseek_v41::deepinfer_dflash::{
+    DEEPINFER_SAMPLER_FORCE_TOPK, DeepInferSampling, DflashShape,
+};
 
 const I32: u32 = 4;
 const I64: u32 = 8;
 const BF16: u32 = 2;
 const FP32: u32 = 4;
-
-/// DeepInfer's graph sizes (`cuda_graph_runner.py` `build_graph_batch_sizes`):
-/// powers of two below `interval`, then multiples of `interval`, then `max`.
-pub(crate) fn graph_sizes(max_size: u32, interval: u32) -> Vec<u32> {
-    assert!(max_size > 0 && interval > 0, "graph sizes need a positive max and interval");
-    let interval = interval.min(max_size);
-    let mut sizes = Vec::new();
-    let mut size = 1;
-    while size < interval {
-        sizes.push(size);
-        size *= 2;
-    }
-    sizes.extend((interval..max_size).step_by(interval as usize));
-    sizes.push(max_size);
-    sizes
-}
-
-/// The captured size a replay of `n` uses (`select`: the first size >= n);
-/// `None` past the largest graph.
-pub(crate) fn graph_for(sizes: &[u32], n: u32) -> Option<u32> {
-    sizes.iter().copied().find(|&size| size >= n)
-}
 
 #[derive(Clone, Debug)]
 pub struct DeepInferDflashConfig {
@@ -104,19 +85,6 @@ pub struct DeepInferDflashConfig {
     pub kv_backends: Vec<&'static str>,
 }
 
-/// The requests' sampling parameters, as far as they change the sampler's
-/// launches (every request alike).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DeepInferSampling {
-    /// `top_p < 1`: the fused sampler's top-p radix pass runs.
-    pub top_p: bool,
-    /// `top_k > 0`: its top-k radix pass runs.
-    pub top_k: bool,
-    /// `top_logprobs`: a sorted top-k over the kept logprobs per verify row
-    /// (`_prepare_top_info`); 0 = none.
-    pub top_logprobs: u32,
-}
-
 /// What a placeholder's row count follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rows {
@@ -130,16 +98,6 @@ enum Rows {
     DraftRequests,
     /// `draft_tokens x` draft requests.
     DraftRows,
-}
-
-/// One rank's step shapes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DflashShape {
-    pub target_rows: u32,
-    pub requests: u32,
-    pub logits_rows: u32,
-    pub draft_requests: u32,
-    pub draft_rows: u32,
 }
 
 struct Leaf {
@@ -210,10 +168,6 @@ impl DeepInferDflashConfig {
         }
     }
 }
-
-/// `DEEPINFER_SAMPLER_FORCE_TOPK` as DeepInfer's benchmark sets it
-/// (`sampler_force_topk 1024` in the capture's results.jsonl).
-pub(crate) const DEEPINFER_SAMPLER_FORCE_TOPK: u32 = 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DeepInferDflashBackends {
@@ -544,7 +498,8 @@ impl DeepInferDflash {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    
+    use crate::unison::model::deepseek_v41::deepinfer_dflash::{graph_for, graph_sizes};
 
     #[test]
     fn graph_sizes_follow_deepinfer() {

@@ -5,13 +5,13 @@
 //!
 //! vLLM 和 DeepInfer 的 draft 层相同（换各自的 kernel），两边的采样、context KV、Markov 头和记账发射不同。
 
-use crate::arch::deepseek_v41_vllm_dspark::{draft_kind, DsparkCfg};
+use crate::unison::model::deepseek_v41::dspark::{DsparkCfg, draft_kind};
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::{BatchPredicate, RowCountSource};
 use crate::unison::dsl::{self, Extent, Tensor};
 use crate::unison::op::{self, GemmOutput, NormRopeCast, SamplingFilters};
-use crate::worklet::DeepseekV41AttentionEntry;
+use crate::unison::model::deepseek_v41::config::DeepseekV41AttentionEntry;
 
 use super::attention::{AttentionBlock, DeepInferLayout, EngineLayout, Geometry, ResidualStream, VllmLayout};
 use super::batch::{has_rows, DraftGroups, CONTEXT_ROWS, REJECTION_ROWS, RESAMPLED_REQUESTS, RUNS, SAMPLED_ROWS, TARGET_ROWS};

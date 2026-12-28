@@ -5,6 +5,7 @@ pub mod deepseek_v41;
 pub mod dflash2_draft;
 pub mod dspark_draft;
 pub mod ergo;
+pub mod expert_exchange;
 #[cfg(test)]
 pub(super) mod arch_comparison;
 #[cfg(test)]
@@ -14,12 +15,14 @@ pub(super) mod golden;
 mod gqa_blocks;
 pub mod iterwise;
 pub mod glm52;
+pub mod glm53_flash_config;
 mod grouped_experts;
 pub mod glm53_flash_dp_ep;
 pub mod glm53_flash_tp;
 pub mod glm53_flash_train;
 pub mod inkling;
 pub mod kimi_k31;
+pub mod llama3_config;
 pub mod llama3_dense;
 pub mod llama3_dense_tp;
 pub mod llama3_dense_tp_train;

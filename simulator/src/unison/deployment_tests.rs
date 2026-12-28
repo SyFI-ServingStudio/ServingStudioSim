@@ -17,10 +17,13 @@ use super::model::arch_comparison::{
 };
 use super::model::golden::Golden;
 use super::model::qwen3_moe::tests::{compare_attention_side, compare_ffn_side};
-use crate::arch::build::{self, build_attn_model, build_ffn_model, build_iter_model, build_speculative_iter_model, builds_speculative_model};
-use crate::arch::config::IterArchSel;
-use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel, UnifiedArchInput};
-use crate::arch::kv_layout::{KvCacheLayout, PipelineKvShares};
+use crate::arch::build;
+use crate::arch_selector::build::{build_attn_model, build_ffn_model, build_iter_model, build_speculative_iter_model, builds_speculative_model};
+use crate::arch_selector::config::IterArchSel;
+use crate::contract::{
+    ArchGroupInput, IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel, UnifiedArchInput,
+};
+use crate::contract::kv_layout::{KvCacheLayout, PipelineKvShares};
 use crate::timing::PerfApiBridge;
 use crate::unison::deployment;
 

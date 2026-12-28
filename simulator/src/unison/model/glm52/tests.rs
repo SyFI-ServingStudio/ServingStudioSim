@@ -1,11 +1,13 @@
 //! 对照手写 arch：两边用同一份专家需求和部署参数构建，同一批次各算一次，规则见 `arch_comparison`（执行的 kernel 逐位相同，次数相同，
 //! 没执行的 slot 记的 Input 也相同）。
 
-use crate::arch::build::{dflash2_draft_resolved, resolve_routing_source};
-use crate::arch::config::RoutingKind;
-use crate::arch::contract::{SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
-use crate::arch::glm52_model_cfg::{Glm52ModelCfg, Glm52MtpMode};
-use crate::arch::glm52_vllm_nvfp4_dsa_moe::{self as original, Glm52VllmNvfp4DsaMoeParallel};
+use crate::arch::build::dflash2_draft_resolved;
+use crate::arch_selector::routing::resolve_routing_source;
+use crate::arch_selector::config::RoutingKind;
+use crate::contract::{SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
+use crate::unison::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
+use crate::arch::glm52_vllm_nvfp4_dsa_moe as original;
+use crate::unison::model::glm52::vllm_rules::Glm52VllmNvfp4DsaMoeParallel;
 use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{self as original_dflash2, Glm53VllmNvfp4DsaMoeDflash2Model};
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::PerfApiBridge;
@@ -13,7 +15,7 @@ use crate::unison::compile::LayerFolding;
 use crate::unison::model::arch_comparison::{accepted, comparison_bridge, config_file, contexts, group, hub_file, iteration, iterwise_answers, median_eval_us, median_us, speculative_answers, Evaluated};
 use crate::unison::model::golden::Golden;
 use crate::unison::model::dflash2_draft::{Dflash2DraftChain, DraftAttention, DraftTopk};
-use crate::worklet::dflash2_checkpoint::GLM53_DFLASH2;
+use crate::unison::model::dflash2_draft::checkpoint::GLM53_DFLASH2;
 
 use super::tensor_parallel::{self, Dflash2Deployment, MtpDeployment, UnisonGlm52TpModel};
 
@@ -107,7 +109,7 @@ fn tensor_parallel_indexer_launches_match_original() {
 }
 
 /// 纯 decode、纯 prefill、混合、一个 token 的短 append、all-reduce 融合上限和共享专家阈值两侧。
-pub(super) fn batches(max_model_len: u32) -> Vec<(&'static str, crate::arch::contract::ArchGroupInput)> {
+pub(super) fn batches(max_model_len: u32) -> Vec<(&'static str, crate::contract::ArchGroupInput)> {
     let context = |value: u32| value.min(max_model_len);
     let decode = |count: u32| contexts(count, 3_000).into_iter().map(context).collect::<Vec<_>>();
     let indexer_splits = indexer_split_prefills(max_model_len).into_iter().map(|(name, prefills)| (name, group(&prefills, &[])));

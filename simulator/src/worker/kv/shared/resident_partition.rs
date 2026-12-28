@@ -485,7 +485,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::arch::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart};
+    use crate::contract::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart};
     use crate::worker::kv::shared::kv_accounting::{KvAccountingOptions, KvOverhead};
 
     fn request_id(value: u32) -> RequestId {
@@ -502,12 +502,12 @@ mod tests {
             .with_part(KvCachePart::per_token(
                 "kv",
                 1,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
             .with_part(KvCachePart::per_request(
                 "state",
                 100,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ));
         let accounting =
             KvAccounting::resolve(&layout, KvAccountingOptions::default(), capacity).unwrap();
@@ -634,13 +634,13 @@ mod tests {
             .with_part(KvCachePart::per_token(
                 "global",
                 1,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
             .with_part(KvCachePart::sliding_window(
                 "swa",
                 4,
                 1,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ));
         let accounting = KvAccounting::resolve(
             &layout,
@@ -698,12 +698,12 @@ mod tests {
             .with_part(KvCachePart::per_token(
                 "gqa",
                 1,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
             .with_part(KvCachePart::per_request(
                 "gdn",
                 50,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
             .with_engine(EngineOverhead {
                 block_tokens: Some(64),

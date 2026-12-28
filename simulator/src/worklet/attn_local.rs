@@ -9,11 +9,11 @@
 //! `gpu_name` rides in the config (L3 §1.6 / `gpu_name in *KernelConfig`); the
 //! `*Input` is pure shape.
 
-use crate::op::attention::{
-    FlashInferAttentionConfig, FlashInferAttentionInput, FlashInferAttentionOp,
-};
 use crate::timing::bridge::DType;
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::flashinfer_attention::{
+    FlashInferAttentionConfig, FlashInferAttentionInput, FlashInferAttentionOp,
+};
 
 /// Raw config; mirrors `FlashInferAttentionConfig` (no partition under `Local`).
 #[derive(Clone, Debug)]

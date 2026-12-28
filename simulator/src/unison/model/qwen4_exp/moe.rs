@@ -1,6 +1,6 @@
 //! MoE 块：router 选专家的 routed experts，加带 sigmoid 门的 bf16 共享专家。行数不多时共享专家在另一条 stream 上和 routed 一路并行。
 
-use crate::arch::qwen4_exp_model_cfg::Qwen4ExpModelCfg;
+use crate::unison::model::qwen4_exp::config::Qwen4ExpModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::Dim;

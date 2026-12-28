@@ -41,15 +41,13 @@
 //! 16-token pages equal to the selection block, the attention kernel reads
 //! `block_table[block]` itself (the attention op's concern).
 //!
-//! Prefill rows are cut like [`super::deepseek_v41_deepinfer_indexer`]'s
+//! Prefill rows are cut like [`crate::unison::op::compound::deepseek_v41_deepinfer_indexer`]'s
 //! chunk plan (a request crossing a chunk cut is two pieces); a row with
 //! context `x` (own token included) scores `floor(x / ratio)` compressed keys.
 
 use std::sync::Arc;
 
 use crate::common::gpu::compute_capability;
-use crate::op::attention::byte_rate_placeholder_shape;
-use crate::op::attention::deepseek_v41_deepinfer_indexer::{chunk_plan, chunk_rows};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     CompressStatePrefillKernel, CompressStatePrefillKernelConfig, CompressStatePrefillKernelInput,
@@ -63,16 +61,17 @@ use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, CoverageFlags, Evaluator, LeafMetrics, PerfApiBridge,
     Probe, SlotInput,
 };
+use crate::unison::model::minimax_m4::attention::{
+    OFFICIAL_INDEXER_BACKEND, OFFICIAL_INDEX_PAGE_TOKENS,
+};
+use crate::unison::op::compound::deepseek_v41_deepinfer_indexer::{chunk_plan, chunk_rows};
+use crate::unison::op::compound::deepseek_v41_indexer::byte_rate_placeholder_shape;
 
 /// The widest window DeepInfer's prefill compressor (`compress_state_prefill`)
 /// takes (`compress_and_update_state_prefill_tl` asserts 1 or 2).
 const MAX_COMPRESSOR_RATIO: u32 = 2;
 /// Keys per page of DeepInfer's MXFP4 index-cache store, the `k_store` proxy.
 const PROXY_STORE_PAGE_KEYS: u32 = 64;
-/// Tokens per index-cache page of the official MSA v2 indexer (its `PAGE_SIZE`).
-pub const OFFICIAL_INDEX_PAGE_TOKENS: u32 = 128;
-/// The official MSA v2 Q4KV4 indexer backend of both fused selection kinds.
-pub const OFFICIAL_INDEXER_BACKEND: &str = "msa2_official_q4kv4";
 /// This repo's persistent selection on the official key.
 const PERSISTENT_BACKEND: &str = "persistent_tiles";
 /// Decode requests per launch of the persistent selection's profiled grid.

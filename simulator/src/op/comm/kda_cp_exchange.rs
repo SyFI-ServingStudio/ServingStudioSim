@@ -19,7 +19,6 @@
 use std::sync::Arc;
 
 use crate::common::Fabric;
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     KdaCpStateExchangeKernel, KdaCpStateExchangeKernelConfig, KdaCpStateExchangeKernelInput,
@@ -28,6 +27,7 @@ use crate::timing::kernels::{
 use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge, Probe,
 };
+use crate::unison::op::compound::Op;
 
 const SCAN_BACKENDS: &[&str] = &["symm_mem_tree"];
 const P2P_BACKENDS: &[&str] = &["nccl"];

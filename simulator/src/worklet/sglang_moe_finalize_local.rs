@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     MoeFinalizeFuseSharedKernel, MoeFinalizeFuseSharedKernelConfig,
@@ -11,6 +10,7 @@ use crate::timing::kernels::{
 use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge,
 };
+use crate::unison::op::compound::Op;
 
 #[derive(Clone, Debug)]
 pub struct SglangMoeFinalizeLocalWorkletConfig {

@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::expert_placement::SlotPlacement;
@@ -29,6 +28,7 @@ use crate::timing::result::Probe;
 use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge, SlotInput,
 };
+use crate::unison::op::compound::Op;
 
 #[derive(Clone, Debug)]
 pub struct ErgoMegaMoeEpWorkletConfig {

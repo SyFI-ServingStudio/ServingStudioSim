@@ -8,7 +8,7 @@
 //!
 //! KV the ranks replicate is stored either by every rank whole
 //! ([`TierBytes::of_layout`]) or, for a model that redistributes what it reads
-//! ([`crate::arch::contract::PrefixRedistribution`]), once between the ranks
+//! ([`crate::contract::PrefixRedistribution`]), once between the ranks
 //! ([`TierBytes::of_layout_once`]): each then holds and reads an equal share.
 //!
 //! A write-through tier ([`TierWrites::EveryContext`]) receives every finished
@@ -88,8 +88,8 @@ use std::rc::Rc;
 
 use serde::Serialize;
 
-use crate::arch::kv_layout::{KvCacheLayout, KvGrowth};
 use crate::common::{IdMap, Time};
+use crate::contract::kv_layout::{KvCacheLayout, KvGrowth};
 
 use super::kv_accounting::ResumePositions;
 use super::state_retention::{normalize, RoundState, StateRetention, StateTag};
@@ -2694,7 +2694,7 @@ mod tests {
     /// already split, and a one-GPU layout, are unchanged.
     #[test]
     fn tier_bytes_stored_once_drop_the_replicas_only() {
-        use crate::arch::kv_layout::{KvCachePart, KvPrecision};
+        use crate::contract::kv_layout::{KvCachePart, KvPrecision};
         let part = |bytes| KvCachePart::per_token("kv", bytes, KvPrecision::FP8_E4M3);
         let per_gpu = |layout: &KvCacheLayout, ranks| {
             (
@@ -2728,30 +2728,34 @@ mod tests {
 
     #[test]
     fn a_layout_stores_its_per_token_parts_and_its_reusable_states_unpadded() {
-        use crate::arch::kv_layout::KvCachePart;
+        use crate::contract::kv_layout::KvCachePart;
         let layout = KvCacheLayout::new()
             .with_part(KvCachePart::per_token(
                 "mla",
                 512,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
             .with_part(KvCachePart::compressed(
                 "indexer",
                 4,
                 132,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
             .with_part(
                 KvCachePart::per_request(
                     "kda",
                     1_000,
-                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                 )
                 .padded_to(4_096),
             )
             .with_part(
-                KvCachePart::per_request("tail", 64, crate::arch::kv_layout::KvPrecision::FP8_E4M3)
-                    .not_prefix_reusable(),
+                KvCachePart::per_request(
+                    "tail",
+                    64,
+                    crate::contract::kv_layout::KvPrecision::FP8_E4M3,
+                )
+                .not_prefix_reusable(),
             );
         assert_eq!(
             TierBytes::of_layout(&layout),
@@ -2764,19 +2768,19 @@ mod tests {
 
     #[test]
     fn a_pipeline_folds_its_stage_layouts() {
-        use crate::arch::kv_layout::KvCachePart;
+        use crate::contract::kv_layout::KvCachePart;
         // A 1-DSA stage with a 30 B state, then a 2-DSA one with 20 B.
         let stages = [(1, 30), (2, 20)].map(|(layers, state)| {
             KvCacheLayout::new()
                 .with_part(KvCachePart::per_token(
                     "mla",
                     layers * 545,
-                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                 ))
                 .with_part(KvCachePart::per_request(
                     "kda",
                     state,
-                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    crate::contract::kv_layout::KvPrecision::FP8_E4M3,
                 ))
         });
         assert_eq!(

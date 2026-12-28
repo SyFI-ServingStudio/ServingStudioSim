@@ -1,7 +1,7 @@
 //! 把 dispatch、routed experts 和 combine 合成一次跨 EP 组发射的 MegaMoE → L1 `mega_moe`；配它的 gate → L1 `mega_gate`。
 //! ReLU²、每个专家输出再做 RMSNorm 的那种 → L1 `mega_moe_relu2_postnorm`；从 router logits 选 top-k → L1 `moe_fused_topk`。
 
-use crate::op::moe::mega_moe_balanced::MegaMoeBalancedReference;
+use crate::unison::op::compound::mega_moe_balanced::MegaMoeBalancedReference;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::expert_placement::SlotPlacement;

@@ -27,16 +27,14 @@
 
 use std::sync::Arc;
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::glm52_model_cfg::{Glm52ModelCfg, Glm52MtpMode};
+use crate::arch::glm52_vllm_nvfp4_dsa_moe as ep_graph;
 use crate::arch::glm52_vllm_nvfp4_dsa_moe::{
-    self as ep_graph, build_atomic, eval_atomic_or_zero, mla_dsa_kv_cache_layout, normalize_input,
-    Glm52SparseBody, Glm52VllmNvfp4DsaMoeConfigs, Glm52VllmNvfp4DsaMoeParallel,
-    Glm52VllmNvfp4DsaMoeResolved, NormalizedBatch, CHECKPOINT_MAX_CONTEXT, FULL_INDEX_LAYERS,
-    HIDDEN_DIM, NUM_DENSE_LAYERS, NUM_INITIAL_SHARED_LAYERS,
+    build_atomic, eval_atomic_or_zero, Glm52SparseBody, Glm52VllmNvfp4DsaMoeConfigs,
+    Glm52VllmNvfp4DsaMoeResolved, CHECKPOINT_MAX_CONTEXT, HIDDEN_DIM, NUM_DENSE_LAYERS,
+    NUM_INITIAL_SHARED_LAYERS,
 };
-use crate::arch::kv_layout::{KvCacheLayout, ModelRole};
-use crate::op::Op;
+use crate::contract::kv_layout::{KvCacheLayout, ModelRole};
+use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::{
@@ -47,6 +45,14 @@ use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
 };
+use crate::unison::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
+use crate::unison::model::glm52::pipeline::Glm52VllmNvfp4PpParallel;
+use crate::unison::model::glm52::vllm_rules;
+use crate::unison::model::glm52::vllm_rules::{
+    mla_dsa_kv_cache_layout, normalize_input, Glm52VllmNvfp4DsaMoeParallel, NormalizedBatch,
+    FULL_INDEX_LAYERS,
+};
+use crate::unison::op::compound::Op;
 use crate::worklet::{
     Glm52DenseFfnLocalWorklet, Glm52DenseFfnLocalWorkletInput, VllmGlm52DsaAttnLocalWorklet,
 };
@@ -134,14 +140,6 @@ impl StageLayerCounts {
     pub fn index_layers(&self) -> u32 {
         self.dense + self.cycle_full
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct Glm52VllmNvfp4PpParallel {
-    /// Pipeline stages, one GPU each.
-    pub pp_size: u16,
-    pub max_model_len: u32,
-    pub gpu_name: String,
 }
 
 /// The pipeline's layout plus the EP1 recipe every stage builds from.
@@ -668,8 +666,8 @@ impl Glm52VllmNvfp4PpDsaMoeModel {
 
     /// Each stage's cache and the model's per-token cache stored once: no
     /// stage copies another's layers, so that is the stages' parts together.
-    pub fn pipeline_kv_shares(&self) -> crate::arch::kv_layout::PipelineKvShares {
-        crate::arch::kv_layout::PipelineKvShares::without_copies(
+    pub fn pipeline_kv_shares(&self) -> crate::contract::kv_layout::PipelineKvShares {
+        crate::contract::kv_layout::PipelineKvShares::without_copies(
             self.stages
                 .iter()
                 .map(|stage| stage.kv_cache_layout.clone())
@@ -724,7 +722,7 @@ impl IterwiseUnifiedModel for Glm52VllmNvfp4PpDsaMoeModel {
     /// layers, so the stages together hold one copy of each token's state,
     /// cut over the `pp_size` stage GPUs.
     fn kv_cache_layout(&self) -> KvCacheLayout {
-        ep_graph::kv_cache_layout(1, Glm52MtpMode::Off).sharded(u32::from(self.pp_size()))
+        vllm_rules::kv_cache_layout(1, Glm52MtpMode::Off).sharded(u32::from(self.pp_size()))
     }
 
     fn gpus_per_replica(&self) -> u16 {
@@ -818,12 +816,12 @@ pub(crate) fn eval_compiled(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::contract::ArchGroupInput;
-    use crate::arch::glm52_vllm_nvfp4_dsa_moe::{
-        indexer_bytes_per_layer_token, kv_cache_layout, mla_bytes_per_layer_token, NUM_LAYERS,
-    };
+    use crate::contract::ArchGroupInput;
     use crate::test_helpers::lm;
     use crate::timing::routing::RoutingDistribution;
+    use crate::unison::model::glm52::vllm_rules::{
+        indexer_bytes_per_layer_token, kv_cache_layout, mla_bytes_per_layer_token, NUM_LAYERS,
+    };
     use std::collections::BTreeSet;
     use std::path::Path;
 

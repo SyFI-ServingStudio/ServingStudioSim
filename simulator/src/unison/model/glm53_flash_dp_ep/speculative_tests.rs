@@ -10,9 +10,9 @@ use super::model::tests::{capture_sizes, corpus_path, demand, model_cfg};
 use super::speculative::{build, Dflash2Deployment, UnisonGlm53FlashDflash2Model};
 use super::moe::MoeExchange;
 use crate::arch::build::glm53_flash_nvfp4_dflash2;
-use crate::arch::config::IterArchSel;
-use crate::arch::contract::{DsaCpChunk, DsaCpScope, DsaCpSegment, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
-use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::Glm53FlashDpAttnEpParallel;
+use crate::arch_selector::config::IterArchSel;
+use crate::contract::{DsaCpChunk, DsaCpScope, DsaCpSegment, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
+use crate::unison::model::glm53_flash_dp_ep::config::Glm53FlashDpAttnEpParallel;
 use crate::arch::glm53_flash_vllm_nvfp4_dflash2::Glm53FlashDflash2Model;
 use crate::unison::model::dflash2_draft::{DraftAttention, DraftTopk};
 use crate::timing::bridge::DType;
@@ -21,7 +21,7 @@ use crate::unison::model::arch_comparison::{accepted, speculative_answers, witho
 use crate::unison::model::golden::Golden;
 use crate::unison::config_constants::ConfigConstants;
 use crate::unison::compile::LayerFolding;
-use crate::worklet::KdaSpecVerify;
+use crate::unison::model::glm53_flash_config::KdaSpecVerify;
 
 const GPU: &str = "NVIDIA B200";
 const DP_SIZE: u16 = 8;

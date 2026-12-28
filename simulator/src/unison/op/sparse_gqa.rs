@@ -4,12 +4,10 @@
 //! 请求取当前批次的 `prefill_chunk_pairs` 和 `decode_requests`；每个 decode 请求固定跑 [`SparseGqaDecode::query_len`] 行，行数更少的
 //! 请求由部署归进 prefill。谓词不成立时按两个 L2 op 的 `plan` 构造 Input，写零，不求时。
 
-use crate::op::attention::sparse_gqa::{plan as attention_plan, SparseGqaAttentionPlan};
-use crate::op::attention::sparse_gqa_indexer::{plan as indexer_plan, TopkBackend};
-use crate::op::attention::{
-    SparseGqaAttentionOp, SparseGqaAttentionOpConfig, SparseGqaAttentionOpInput, SparseGqaAttentionOpResolved, SparseGqaIndexerOp, SparseGqaIndexerOpConfig, SparseGqaIndexerOpInput,
-    SparseGqaIndexerOpResolved,
-};
+use crate::unison::op::compound::sparse_gqa::{SparseGqaAttentionPlan, plan as attention_plan};
+use crate::unison::op::compound::sparse_gqa_indexer::{TopkBackend, plan as indexer_plan};
+use crate::unison::op::compound::sparse_gqa::{SparseGqaAttentionOp, SparseGqaAttentionOpConfig, SparseGqaAttentionOpInput, SparseGqaAttentionOpResolved};
+use crate::unison::op::compound::sparse_gqa_indexer::{SparseGqaIndexerOp, SparseGqaIndexerOpConfig, SparseGqaIndexerOpInput, SparseGqaIndexerOpResolved};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernelInput, ElementwiseSpec, KvCacheAppendKernelInput, KvCacheAppendSpec, SparseGqaPagedAttentionSpec, SparseIndexExpandKernelInput, SparseIndexExpandSpec,

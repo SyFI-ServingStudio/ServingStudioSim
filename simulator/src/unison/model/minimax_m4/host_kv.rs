@@ -9,10 +9,10 @@
 //! The layers record the copy where it runs ([`HostKv::copy_missing_blocks`]); its price is one number for all layers of a rank
 //! ([`HostKv::price_copies`]).
 
-use crate::arch::contract::KvHostOffload;
-use crate::arch::hisparse::{HisparseConfig, DEVICE_BUFFER_PART};
-use crate::arch::kv_layout::{KvCacheLayout, KvCachePart};
-use crate::arch::minimax_m4_ep_moe_dspark::{AttentionPlacement, MinimaxM4ModelCfg, MSA2_KV_PART};
+use crate::contract::KvHostOffload;
+use crate::unison::op::hisparse::{DEVICE_BUFFER_PART, HisparseConfig};
+use crate::contract::kv_layout::{KvCacheLayout, KvCachePart};
+use crate::unison::model::minimax_m4::config::{AttentionPlacement, MSA2_KV_PART, MinimaxM4ModelCfg};
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;

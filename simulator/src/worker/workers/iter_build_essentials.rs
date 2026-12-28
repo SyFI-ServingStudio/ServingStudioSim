@@ -12,8 +12,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::arch::kv_layout::KvCacheLayout;
 use crate::common::{PoolId, SharedRequests, WorkerId};
+use crate::contract::kv_layout::KvCacheLayout;
 use crate::log::KvSampler;
 use crate::log::PrefixCacheLogger;
 use crate::timing::{CostManifest, CostManifestDoc};
@@ -137,7 +137,7 @@ pub(crate) fn kv_cache_store_with_retained_scale(
 pub(crate) fn with_hisparse_host_tier(
     kv_store: KvCacheStore,
     tier_bytes: TierBytes,
-    offload: Option<crate::arch::contract::KvHostOffload>,
+    offload: Option<crate::contract::KvHostOffload>,
     attn_shards: u16,
     config: &WorkerConfig,
 ) -> (KvCacheStore, TierBytes) {

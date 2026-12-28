@@ -1,16 +1,18 @@
 //! DP attention 部署对照手写 arch，规则同 [`super::tests`]。
 
 use crate::arch::build::dflash2_draft_resolved;
-use crate::arch::contract::{ArchGroupInput, SpeculativeArchGroupInput, SpeculativeUnifiedModel};
-use crate::arch::expert_exchange::ExpertExchange;
-use crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::{self as original, DsaTopkDecode, Glm52VllmNvfp4DpAttnDsaMoeModel, Glm52VllmNvfp4DpAttnParallel};
+use crate::contract::{ArchGroupInput, SpeculativeArchGroupInput, SpeculativeUnifiedModel};
+use crate::unison::model::expert_exchange::ExpertExchange;
+use crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe as original;
+use crate::unison::model::glm52::data_parallel_rules::{DsaTopkDecode, Glm52VllmNvfp4DpAttnParallel};
+use crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::Glm52VllmNvfp4DpAttnDsaMoeModel;
 use crate::arch::glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2::{self as original_dflash2, Glm53VllmNvfp4DpAttnDflash2Model};
-use crate::arch::hisparse::{HisparseConfig, HisparsePrefill};
+use crate::unison::op::hisparse::{HisparseConfig, HisparsePrefill};
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
 use crate::unison::model::arch_comparison::{comparison_bridge, contexts, group, iteration, iterwise_answers, median_eval_us, median_us, speculative_answers, Evaluated};
 use crate::unison::model::golden::Golden;
-use crate::worklet::dflash2_checkpoint::GLM53_DFLASH2;
+use crate::unison::model::dflash2_draft::checkpoint::GLM53_DFLASH2;
 
 use super::data_parallel::{self, DataParallelOptions, UnisonGlm52DpModel};
 use super::tensor_parallel::Dflash2Deployment;

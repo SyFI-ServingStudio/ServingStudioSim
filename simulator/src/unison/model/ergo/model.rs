@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{ErgoModelCfg, ErgoParallel, KV_BLOCK_TOKENS};
+use crate::unison::model::ergo::config::{ErgoModelCfg, ErgoParallel, KV_BLOCK_TOKENS};
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;

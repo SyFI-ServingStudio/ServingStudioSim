@@ -14,104 +14,12 @@
 //! their TP group, replicated linears (MLA `fused_qkv_a`, the indexer, KDA's
 //! low-rank gate `f_a` / `g_a`, the router, mHC) whole on every rank.
 
-use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{Glm53FlashModelCfg, Glm53FlashQuant};
-use crate::arch::weight_layout::{
+use crate::contract::weight_layout::{
     AttentionDesc, IndexerDesc, LayerWeights, ModelWeights, WeightComponent, WeightFormat,
-    WeightLayout, WeightPlacement, WeightRole, WeightTensor,
+    WeightLayout, WeightRole, WeightTensor,
 };
-
-/// How one Flash deployment spreads the weights over the GPUs a component
-/// spans (a replica, or one pipeline stage).
-#[derive(Clone, Debug)]
-pub struct Glm53FlashWeightPlacement {
-    /// GPUs one replica spans.
-    pub gpus: u32,
-    /// Pipeline stage of each decoder layer; empty without pipeline
-    /// parallelism. Stages are one GPU each.
-    pub layer_stages: Vec<u32>,
-    /// Ranks the DSA attention heads are cut over.
-    pub dsa_tp: u32,
-    /// Ranks the KDA heads are cut over.
-    pub kda_tp: u32,
-    /// Ranks the dense FFN and the shared expert are cut over.
-    pub mlp_tp: u32,
-    /// Ranks the routed experts are split over by expert (EP).
-    pub expert_ep: u32,
-    /// Ranks each routed expert is sliced over (MoE TP without EP).
-    pub expert_tp: u32,
-    /// Ranks the vocabulary of the embedding and LM head is cut over.
-    pub vocab_tp: u32,
-    /// The KDA recurrent state's element type.
-    pub kda_state_dtype: &'static str,
-}
-
-impl Glm53FlashWeightPlacement {
-    /// vLLM TP: attention, FFN and vocabulary cut over `tp` ranks; experts
-    /// split by EP when `expert_parallel`, else sliced.
-    pub fn tensor_parallel(tp: u32, expert_parallel: bool) -> Self {
-        Self {
-            gpus: tp,
-            layer_stages: Vec::new(),
-            dsa_tp: tp,
-            kda_tp: tp,
-            mlp_tp: tp,
-            expert_ep: if expert_parallel { tp } else { 1 },
-            expert_tp: if expert_parallel { 1 } else { tp },
-            vocab_tp: tp,
-            kda_state_dtype: "fp32",
-        }
-    }
-
-    /// vLLM DP attention + EP: every rank keeps the whole dense model and
-    /// `1 / dp` of the experts; KDA heads cut over groups of `kda_tp` ranks.
-    pub fn data_parallel(dp: u32, kda_tp: u32) -> Self {
-        Self {
-            gpus: dp,
-            layer_stages: Vec::new(),
-            dsa_tp: 1,
-            kda_tp,
-            mlp_tp: 1,
-            expert_ep: dp,
-            expert_tp: 1,
-            vocab_tp: 1,
-            kda_state_dtype: "fp32",
-        }
-    }
-
-    /// vLLM PP: one GPU per stage, each holding its layers whole; the
-    /// embedding on the first stage, final norm and LM head on the last.
-    pub fn pipeline(layer_stages: Vec<u32>) -> Self {
-        let stages = layer_stages.iter().max().map_or(1, |s| s + 1);
-        Self {
-            gpus: stages,
-            layer_stages,
-            dsa_tp: 1,
-            kda_tp: 1,
-            mlp_tp: 1,
-            expert_ep: 1,
-            expert_tp: 1,
-            vocab_tp: 1,
-            kda_state_dtype: "fp32",
-        }
-    }
-
-    fn stages(&self) -> u32 {
-        self.layer_stages.iter().max().map_or(1, |s| s + 1)
-    }
-
-    /// GPUs one component spans: a stage's.
-    fn span(&self) -> u32 {
-        self.gpus / self.stages()
-    }
-
-    fn cut(&self, shards: u32) -> WeightPlacement {
-        WeightPlacement::split(shards, self.span() / shards)
-    }
-
-    fn whole(&self) -> WeightPlacement {
-        WeightPlacement::replicated(self.span())
-    }
-}
+use crate::unison::model::glm53_flash_config::{swiglu, Glm53FlashWeightPlacement};
+use crate::unison::model::glm53_flash_config::{Glm53FlashModelCfg, Glm53FlashQuant};
 
 impl Glm53FlashModelCfg {
     /// The target's weights under `placement`.
@@ -396,143 +304,10 @@ impl Glm53FlashModelCfg {
     }
 }
 
-/// A SwiGLU MLP of width `inter`: fused gate/up and down.
-pub(super) fn swiglu(hidden: u64, inter: u64, format: WeightFormat) -> Vec<WeightTensor> {
-    vec![
-        WeightTensor::matrix("gate_up_proj", 2 * inter, hidden, format),
-        WeightTensor::matrix("down_proj", hidden, inter, format),
-    ]
-}
-
-/// A DFlash2 draft's own weights (`DFlash2DraftModel`), one copy per rank of
-/// `ranks` (one TP1 draft per attention DP rank). The draft embeds through and
-/// scores with the target's embedding and LM head, so it lists them in
-/// `shares_target` rather than keeping its own. Per layer: a Qwen3 sliding-
-/// window attention and SwiGLU MLP, each wrapped by a grouped dynamic
-/// convolution (a `hidden -> 2·taps·hidden/group` coefficient projection and a
-/// learned `[2, taps, hidden]` base); outside them the `fc` fusion of the
-/// target's hidden states, its norm, the final norm, and the candidate
-/// selector's projection and two `[vocab, rank]` codebooks, read by row.
-/// BF16, the checkpoint's dtype.
-pub fn dflash2_draft_weights(
-    checkpoint: &crate::worklet::dflash2_checkpoint::Dflash2Checkpoint,
-    ranks: u32,
-    kv_dtype: &str,
-) -> ModelWeights {
-    use crate::arch::weight_layout::{gqa_attention, ModelRole};
-    let f = WeightFormat::Bf16;
-    let h = u64::from(checkpoint.hidden_dim);
-    let d = u64::from(checkpoint.head_dim);
-    let taps = u64::from(checkpoint.conv_taps);
-    let conv_n = 2 * taps * (h / u64::from(checkpoint.conv_group_size));
-    let everywhere = WeightPlacement::replicated(ranks);
-    let attention = AttentionDesc {
-        kind: "swa",
-        q_heads: checkpoint.num_qo_heads,
-        kv_heads: checkpoint.num_kv_heads,
-        qk_head_dim: checkpoint.head_dim,
-        v_head_dim: checkpoint.head_dim,
-        window: Some(checkpoint.sliding_window),
-        kv_dtype: kv_dtype.to_string(),
-        extra: [(
-            "causal",
-            "false: block-parallel inside the window".to_string(),
-        )]
-        .into_iter()
-        .collect(),
-        ..Default::default()
-    };
-    let layers = (0..checkpoint.num_draft_layers)
-        .map(|index| LayerWeights {
-            index,
-            kind: "swa+dense_mlp".to_string(),
-            attention: attention.clone(),
-            components: [
-                gqa_attention(
-                    h,
-                    u64::from(checkpoint.num_qo_heads),
-                    u64::from(checkpoint.num_kv_heads),
-                    d,
-                    f,
-                    1,
-                    ranks,
-                ),
-                vec![
-                    WeightComponent::new(
-                        WeightRole::Attention,
-                        vec![
-                            WeightTensor::matrix("attention_conv.kernel_projection", conv_n, h, f),
-                            WeightTensor::vector("attention_conv.base", 2 * taps * h, f),
-                        ],
-                    )
-                    .placed(everywhere),
-                    WeightComponent::new(
-                        WeightRole::DenseMlp,
-                        [
-                            swiglu(h, u64::from(checkpoint.intermediate_dim), f),
-                            vec![
-                                WeightTensor::matrix("mlp_conv.kernel_projection", conv_n, h, f),
-                                WeightTensor::vector("mlp_conv.base", 2 * taps * h, f),
-                            ],
-                        ]
-                        .concat(),
-                    )
-                    .placed(everywhere),
-                    WeightComponent::new(
-                        WeightRole::Norms,
-                        vec![
-                            WeightTensor::vector("input_layernorm", h, f),
-                            WeightTensor::vector("post_attention_layernorm", h, f),
-                            WeightTensor::vector("q_norm", d, f),
-                            WeightTensor::vector("k_norm", d, f),
-                        ],
-                    )
-                    .placed(everywhere),
-                ],
-            ]
-            .concat(),
-        })
-        .collect();
-    let vocab = u64::from(checkpoint.vocab_size);
-    let rank = u64::from(checkpoint.selector_rank);
-    let outside = vec![
-        WeightComponent::new(
-            WeightRole::Other,
-            vec![
-                WeightTensor::matrix("fc", h, u64::from(checkpoint.num_aux_layers) * h, f),
-                WeightTensor::matrix("candidate_selector.hidden_projection", rank, h, f),
-            ],
-        )
-        .placed(everywhere),
-        WeightComponent::new(
-            WeightRole::Norms,
-            vec![
-                WeightTensor::vector("hidden_norm", h, f),
-                WeightTensor::vector("norm", h, f),
-            ],
-        )
-        .placed(everywhere),
-        WeightComponent::new(
-            WeightRole::Other,
-            vec![
-                WeightTensor::matrix("candidate_selector.predecessor_codebook", vocab, rank, f),
-                WeightTensor::matrix("candidate_selector.successor_codebook", vocab, rank, f),
-            ],
-        )
-        .lookup()
-        .placed(everywhere),
-    ];
-    ModelWeights {
-        role: ModelRole::Draft,
-        layers,
-        outside,
-        shares_target: vec![WeightRole::Embedding, WeightRole::LmHead],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::unison::model::glm53_flash_config::dflash2_draft_weights;
     use std::path::Path;
 
     fn cfg(file: &str) -> Glm53FlashModelCfg {
@@ -606,7 +381,7 @@ mod tests {
     fn the_dflash2_draft_shares_the_targets_vocabulary_tables() {
         let model = cfg("glm53_flash_nvfp4.json");
         let draft = dflash2_draft_weights(
-            &crate::worklet::dflash2_checkpoint::GLM53_FLASH_DFLASH2,
+            &crate::unison::model::dflash2_draft::checkpoint::GLM53_FLASH_DFLASH2,
             8,
             "fp8_e4m3",
         );

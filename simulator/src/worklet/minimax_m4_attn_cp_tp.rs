@@ -38,7 +38,6 @@ use std::sync::Arc;
 
 use crate::op::attention::attention_prologue::AttentionPrologueOp;
 use crate::op::attention::compressed_block_indexer::CompressedBlockIndexerOp;
-use crate::op::Op;
 use crate::timing::kernels::moe_ep_all_gather::MoeEpCollectiveKernelInput;
 use crate::timing::kernels::{
     FixedCollectiveKernel, FixedCollectiveKernelConfig, FixedCollectiveKernelInput,
@@ -48,12 +47,14 @@ use crate::timing::kernels::{
 };
 use crate::timing::result::Probe;
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge};
+use crate::unison::model::minimax_m4::attention::index_key_bytes;
+use crate::unison::op::compound::Op;
 use crate::worklet::minimax_m4_attn_owner_tp::{
     MinimaxM4AttnOwnerTpWorklet, MinimaxM4AttnOwnerTpWorkletResolved,
 };
 use crate::worklet::minimax_m4_attn_tp::{
-    eval_sparse_prefill, index_key_bytes, nccl_collective, push, sparse_indexer_input,
-    MinimaxM4AttnTpWorklet, MinimaxM4AttnTpWorkletConfig, ResidualNormOp,
+    eval_sparse_prefill, nccl_collective, push, sparse_indexer_input, MinimaxM4AttnTpWorklet,
+    MinimaxM4AttnTpWorkletConfig, ResidualNormOp,
 };
 
 /// Smallest per-rank row count (`2^6`) whose KV gather size is priced at its

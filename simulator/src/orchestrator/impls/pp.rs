@@ -697,11 +697,11 @@ mod tests {
             activation_bytes_per_token: 0,
             tier_bytes: crate::worker::kv::TierBytes::default(),
         };
-        let kv_cache_layout = crate::arch::kv_layout::KvCacheLayout::new().with_part(
-            crate::arch::kv_layout::KvCachePart::per_token(
+        let kv_cache_layout = crate::contract::kv_layout::KvCacheLayout::new().with_part(
+            crate::contract::kv_layout::KvCachePart::per_token(
                 "kv",
                 1,
-                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                crate::contract::kv_layout::KvPrecision::FP8_E4M3,
             ),
         );
         let flow = PpFlow::new(
@@ -719,7 +719,7 @@ mod tests {
                     Arc::clone(&model),
                     layout,
                     &kv_cache_layout,
-                    &crate::arch::kv_layout::PipelineKvShares::without_copies(vec![
+                    &crate::contract::kv_layout::PipelineKvShares::without_copies(vec![
                         kv_cache_layout.clone(),
                     ]),
                     Rc::clone(&store),

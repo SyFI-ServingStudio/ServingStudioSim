@@ -21,7 +21,7 @@ pub use config::{
 
 use anyhow::{bail, ensure, Context};
 
-use crate::arch::IterArchSel;
+use crate::arch_selector::config::IterArchSel;
 use crate::common::{SharedRequests, TooLong};
 use crate::orchestrator::{Flow, PoolSpec};
 use crate::sim::TraceFrontend;
@@ -115,7 +115,7 @@ pub fn pool_bounds(cfg: &RunConfig) -> anyhow::Result<Vec<PoolBound>> {
 ///   refuses a prompt with no room for one output token and the server one
 ///   whose `max_tokens` does not fit. A speculative worker needs no draft
 ///   room: vLLM clips the verify of a request at the limit
-///   ([`SpeculativeDecodeInput::verify_query_len`](crate::arch::contract::SpeculativeDecodeInput::verify_query_len));
+///   ([`SpeculativeDecodeInput::verify_query_len`](crate::contract::SpeculativeDecodeInput::verify_query_len));
 /// - a per-position `accept_rate` must have one probability per draft
 ///   position of each speculative worker (a single probability fits any).
 ///

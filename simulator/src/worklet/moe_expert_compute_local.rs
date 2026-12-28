@@ -33,7 +33,6 @@ use crate::op::moe::{
     GroupedFp8GemmWithQuantConfig, GroupedFp8GemmWithQuantInput, GroupedFp8GemmWithQuantOp,
     GroupedGemmConfig, GroupedQuantConfig, QuantRows,
 };
-use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, Fp8BlockQuantKernelConfig,
@@ -42,6 +41,7 @@ use crate::timing::kernels::{
 };
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::unison::op::compound::Op;
 
 /// Raw config + this rank's `local_ppm` shard. Partition is derivable
 /// (`experts_per_gpu = num_experts / ep_size`).

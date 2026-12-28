@@ -4,9 +4,9 @@
 //! 目标模型的层和 MTP 的第一遍每个 decode 请求 draft 数 + 1 行，MTP 之后的各遍一行；行数是 kernel 的 config，由 [`SparseAttention::forward`]
 //! 的 query_len 给出。
 
-use crate::arch::qwen4_exp_model_cfg::Qwen4ExpModelCfg;
-use crate::arch::qwen4_exp_vllm_nvfp4_gdn_qsa_moe::Qwen4ExpVllmParallel;
-use crate::op::attention::ring_tokens;
+use crate::unison::model::qwen4_exp::config::Qwen4ExpModelCfg;
+use crate::unison::model::qwen4_exp::config::Qwen4ExpVllmParallel;
+use crate::unison::op::compound::sparse_gqa_indexer::ring_tokens;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;
 use crate::unison::dsl::{self, Extent, Tensor};

@@ -9,16 +9,16 @@
 //! ```
 //! 没有跨 rank 的 all-reduce。CUDA graph 只补齐 attention 以外的行；attention 用 rank 自己的真实行。
 
-use crate::arch::contract::{IterwiseUnifiedModel, KvHostOffload, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
-use crate::arch::expert_exchange::ExpertExchange;
-use crate::arch::glm52_model_cfg::{Glm52ModelCfg, Glm52MtpMode};
-use crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::{
-    normalize_input, shard_indexer, DpBatch, Glm52VllmNvfp4DpAttnParallel, INDEXER_SHARD_CANDIDATE_BYTES, INDEXER_SHARD_QUERY_BYTES, INDEXER_SHARD_ROW_VALUES,
-    MAX_RANK_BATCH_TOKENS,
+use crate::contract::{IterwiseUnifiedModel, KvHostOffload, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
+use crate::unison::model::expert_exchange::ExpertExchange;
+use crate::unison::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
+use crate::unison::model::glm52::data_parallel_rules::{
+    DpBatch, Glm52VllmNvfp4DpAttnParallel, INDEXER_SHARD_CANDIDATE_BYTES, INDEXER_SHARD_QUERY_BYTES, INDEXER_SHARD_ROW_VALUES, MAX_RANK_BATCH_TOKENS,
+    normalize_input, shard_indexer,
 };
-use crate::arch::glm52_vllm_nvfp4_dsa_moe::{kv_cache_layout, mla_bytes_per_layer_token, MLA_LATENT_PART};
-use crate::arch::hisparse::{HisparseConfig, DEVICE_BUFFER_PART};
-use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
+use crate::unison::model::glm52::vllm_rules::{MLA_LATENT_PART, kv_cache_layout, mla_bytes_per_layer_token};
+use crate::unison::op::hisparse::{DEVICE_BUFFER_PART, HisparseConfig};
+use crate::contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
@@ -33,7 +33,7 @@ use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::dsl::{self, Approximation, program, Extent, Tensor};
 use crate::unison::model::dflash2_draft::{draft_batches, Dflash2Draft};
 use crate::unison::op::{self, CommunicationGroup, ExpertGroup, ExpertParallelGroup, FusedSharedExperts, GemmOutput, MegaMoeRankInputs, RowsPerRank};
-use crate::worklet::dflash2_checkpoint::GLM53_DFLASH2;
+use crate::unison::model::dflash2_draft::checkpoint::GLM53_DFLASH2;
 
 use super::attention::{AttentionKernels, AttentionPath, SelectedTokens};
 use super::batch::{group_batch, has_rows, verify_batch, ATTENTION, LOGITS_ROWS};
@@ -432,7 +432,7 @@ impl SpeculativeUnifiedModel for UnisonGlm52DpModel {
             return Err(format!("draft_tokens {} 和部署的 {} 不同", input.draft_tokens, self.draft_tokens));
         }
         let width = self.draft_tokens + 1;
-        let bad = |decode: &&crate::arch::contract::SpeculativeDecodeInput| decode.query_len != width || decode.kv_len < width || !(1..=width).contains(&decode.committed_rows);
+        let bad = |decode: &&crate::contract::SpeculativeDecodeInput| decode.query_len != width || decode.kv_len < width || !(1..=width).contains(&decode.committed_rows);
         if let Some(decode) = input.groups.iter().flat_map(|group| &group.decode_requests).find(bad) {
             return Err(format!("verify 请求 {decode:?} 应为 {width} 行、上下文不短于它、提交 1..={width} 行"));
         }
