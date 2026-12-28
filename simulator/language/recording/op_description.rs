@@ -1,6 +1,6 @@
 //! What the recording and the compiler ask of an op. The ops themselves are in `simulator/op/`.
 
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge, SlotInput};
+use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge, SlotInput};
 
 use crate::batch::IterationBatch;
 use crate::dsl::Approximation;
@@ -13,20 +13,33 @@ pub struct OperandNames {
     pub writes: &'static [&'static str],
 }
 
-/// The real launches of one slot: `inputs` are launched one by one (the slot's metrics are their sum) and the whole group repeats `repeat`
-/// times (`Scale{repeat}` in the cost tree). Each entry is an Input of the slot's L1 kernel.
+/// The launches of one slot as its op states them ([`BuiltOp::slot_launches`]): `inputs` run one after another, and the slot's metrics are
+/// their sum. Each is an Input of the slot's L1 kernel. How often the whole group repeats is not stated here: the op's cost tree says it
+/// (`Scale{n}`).
 #[derive(Clone)]
-pub struct SlotLaunches {
+pub struct OpLaunches {
     pub inputs: Vec<SlotInput>,
-    pub repeat: u32,
-    /// (index in `inputs`, its candidate backends) of the launches that can run on only some of the slot's candidates.
-    pub restricted_backends: Vec<(usize, Vec<&'static str>)>,
+    /// (index in `inputs`, its kernel config) of the launches whose kernel is not the slot's: fewer candidate backends, or another shape
+    /// field.
+    pub own_configs: Vec<(usize, serde_json::Value)>,
+    /// Set when the slot's price is computed from kernel times but is not the sum of these launches' (a difference of two kernels, a mean
+    /// over layers): how. Nobody can then get the price back from the launches.
+    pub price_rule: Option<&'static str>,
 }
 
-impl SlotLaunches {
-    /// The candidate backends of one launch, when fewer than the slot's.
-    pub fn restricted_to(&self, launch: usize) -> Option<&[&'static str]> {
-        self.restricted_backends.iter().find(|(index, _)| *index == launch).map(|(_, backends)| backends.as_slice())
+impl OpLaunches {
+    /// Launches of the slot's own kernel.
+    pub fn of(inputs: impl IntoIterator<Item = impl Into<SlotInput>>) -> Self {
+        OpLaunches { inputs: inputs.into_iter().map(Into::into).collect(), own_configs: Vec::new(), price_rule: None }
+    }
+    /// Each launch with the config of the kernel it runs on; None: the slot's.
+    pub fn on_kernels(launches: impl IntoIterator<Item = (SlotInput, Option<serde_json::Value>)>) -> Self {
+        let (inputs, configs): (Vec<_>, Vec<_>) = launches.into_iter().unzip();
+        let own_configs = configs.into_iter().enumerate().filter_map(|(index, config)| Some((index, config?))).collect();
+        OpLaunches { inputs, own_configs, price_rule: None }
+    }
+    pub fn priced_by(self, rule: &'static str) -> Self {
+        OpLaunches { price_rule: Some(rule), ..self }
     }
 }
 
@@ -77,10 +90,13 @@ pub trait BuiltOp: Send + Sync {
         false
     }
     /// Every launch of slot number `slot`. `None` (default): exactly one, with the Input the slot records. An op whose slot sums
-    /// several launches (over requests / chunks, or `Scale{n}`) overrides it. Asked only when `launches_slot` is true.
-    fn slot_launches(&self, _batch: &IterationBatch, _slot: usize) -> Option<SlotLaunches> {
+    /// several launches (over requests / chunks) overrides it. Asked only when `launches_slot` is true.
+    fn slot_launches(&self, _batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
         None
     }
+    /// Zeroes the slots that do not run once the prices are known: `slots` are this op's, each priced as if it ran. Only
+    /// [`op::fastest`](../../op/composition.rs) chooses by price.
+    fn keep_chosen(&self, _batch: &IterationBatch, _slots: &mut [LeafMetrics]) {}
     /// The memory one launch of a slot needs beside its operands, written per backend from the engine source. An empty list: the source was
     /// read and it needs none; `None` (default): unknown. Asked only for slots whose `launches_slot` is true; pricing does not read it.
     fn workspace(&self, _query: &WorkspaceQuery) -> Option<Vec<Workspace>> {

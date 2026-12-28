@@ -24,7 +24,7 @@ use kernel::LeafMetrics;
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{eval_atomic_op, AttentionHeads, BuiltOp, OpDescription, SingleKernelOp};
+use crate::{eval_atomic_op, sum_launches, AttentionHeads, BuiltOp, OpDescription, OpLaunches, SingleKernelOp};
 
 /// The cached vector shared by K and V: K is the whole vector (RoPE on the first rope_dim dimensions), V is value_dim of its dimensions.
 #[derive(Clone, Debug)]
@@ -393,24 +393,27 @@ struct BuiltBlockIndexerPrefillOp {
     rows_per_launch: u32,
 }
 
+impl BuiltBlockIndexerPrefillOp {
+    fn launches(&self, batch: &IterationBatch) -> impl Iterator<Item = FusedBlockIndexerPrefillKernelInput> + '_ {
+        let query_context_pairs: Vec<(u32, u32)> = batch.prefill_chunk_pairs.iter().map(|&(prefix, append)| (append, prefix + append)).collect();
+        chunk_plan(&query_context_pairs, self.rows_per_launch).into_iter().flatten()
+            .map(|(num_queries, context_len)| FusedBlockIndexerPrefillKernelInput { num_queries, context_len })
+    }
+}
+
 impl BuiltOp for BuiltBlockIndexerPrefillOp {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let launches = || {
-            let query_context_pairs: Vec<(u32, u32)> = batch.prefill_chunk_pairs.iter().map(|&(prefix, append)| (append, prefix + append)).collect();
-            chunk_plan(&query_context_pairs, self.rows_per_launch).into_iter().flatten()
-                .map(|(num_queries, context_len)| FusedBlockIndexerPrefillKernelInput { num_queries, context_len })
-        };
-        let mut total = LeafMetrics::ZERO;
-        if active {
-            launches().for_each(|launch| total.add_fanin(self.kernel.eval(&launch)));
-        }
-        evaluator.push(total, || launches().next().unwrap_or(FusedBlockIndexerPrefillKernelInput { num_queries: 0, context_len: 0 }).into());
+        let total = if active { sum_launches(&self.kernel, self.launches(batch)) } else { LeafMetrics::ZERO };
+        evaluator.push(total, || self.launches(batch).next().unwrap_or(FusedBlockIndexerPrefillKernelInput { num_queries: 0, context_len: 0 }).into());
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         !batch.prefill_chunk_pairs.is_empty()
+    }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of(self.launches(batch)))
     }
 }
 
@@ -613,17 +616,19 @@ struct BuiltSparseAttentionPrefillOp {
     kernel: SparseSharedKvMqaAttentionKernel,
 }
 
+impl BuiltSparseAttentionPrefillOp {
+    /// One launch per prefill request.
+    fn launches<'a>(&self, batch: &'a IterationBatch) -> impl Iterator<Item = SparseSharedKvMqaAttentionKernelInput> + 'a {
+        batch.prefill_chunk_pairs.iter().map(|&(prefix, append)| SparseSharedKvMqaAttentionKernelInput { num_rows: append, context_len: prefix + append })
+    }
+}
+
 impl BuiltOp for BuiltSparseAttentionPrefillOp {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let mut total = LeafMetrics::ZERO;
-        if active {
-            for &(prefix, append) in &batch.prefill_chunk_pairs {
-                total.add_fanin(self.kernel.eval(&SparseSharedKvMqaAttentionKernelInput { num_rows: append, context_len: prefix + append }));
-            }
-        }
+        let total = if active { sum_launches(&self.kernel, self.launches(batch)) } else { LeafMetrics::ZERO };
         evaluator.push(total, || {
             let longest = batch.prefill_chunk_pairs.iter().map(|&(prefix, append)| prefix + append).max().unwrap_or(0);
             SparseSharedKvMqaAttentionKernelInput { num_rows: batch.prefill_token_count(), context_len: longest }.into()
@@ -631,5 +636,8 @@ impl BuiltOp for BuiltSparseAttentionPrefillOp {
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         !batch.prefill_chunk_pairs.is_empty()
+    }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of(self.launches(batch)))
     }
 }

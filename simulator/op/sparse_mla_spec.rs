@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use crate::compound::vllm_prefill_chunks::{PrefillChunk, VllmPrefillBudget, build_packed_topk, eval_chunk_topk, plan_prefill_chunks};
+use crate::compound::vllm_prefill_chunks::{PrefillChunk, VllmPrefillBudget, build_packed_topk, eval_chunk_topk, logits_input, plan_prefill_chunks, prefill_launch_log, topk_input, topk_launches};
 use kernel::bridge::DType;
 use kernel::kernels::dsa_sparse_mla_attention::ValidCountsPattern;
 use kernel::slot_input::{DsaIndexerPrefillLog, DsaSparseMlaDecodeLog, DsaSparseMlaPrefillLog};
@@ -30,7 +30,7 @@ use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evalua
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::{OpMath, QueryShardExchange};
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SingleKernelOp};
+use crate::{eval_atomic_op, sum_launches, BuiltOp, OpDescription, OperandNames, OpLaunches, SingleKernelOp};
 
 /// The physical layout of indexer keys in the paged cache.
 #[derive(Clone, Copy, Debug)]
@@ -239,11 +239,6 @@ fn prefill_launches(batch: &IterationBatch, budget: Option<&VllmPrefillBudget>) 
     }
 }
 
-/// The (query, key) of every launch.
-fn prefill_launch_log(launches: &[PrefillChunk]) -> DsaIndexerPrefillLog {
-    DsaIndexerPrefillLog { prefill_query_key_pairs: launches.iter().map(|launch| (launch.rows, launch.keys)).collect() }
-}
-
 /// Before prefill scoring, gathers each request's keys from scattered cache pages into contiguous storage: one launch per request
 /// over its context length in rows, summed.
 /// With a logits budget it runs once per request pack, before the pack's first slice.
@@ -299,6 +294,10 @@ impl BuiltOp for BuiltGatherPrefillIndexKeysOp {
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         prefill_launches(batch, self.prefill_budget.as_ref()).iter().any(|launch| launch.gathered_keys > 0)
+    }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        let launches = prefill_launches(batch, self.prefill_budget.as_ref());
+        Some(OpLaunches::of(launches.iter().filter(|launch| launch.gathered_keys > 0).map(|launch| ElementwiseKernelInput { num_tokens: launch.gathered_keys })))
     }
 }
 
@@ -364,18 +363,17 @@ impl BuiltOp for BuiltCausalTailLogitsPrefillOp {
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let launches = prefill_launches(batch, self.prefill_budget.as_ref());
-        let input = |launch: &PrefillChunk| DsaMqaLogitsPrefillKernelInput { num_queries: launch.rows, num_keys: launch.keys };
-        let mut metrics = LeafMetrics::ZERO;
-        if active {
-            launches.iter().for_each(|launch| metrics.add_fanin(self.kernel.eval(&input(launch))));
-        }
+        let metrics = if active { sum_launches(&self.kernel, launches.iter().map(logits_input)) } else { LeafMetrics::ZERO };
         evaluator.push(metrics, || match self.log {
-            LaunchLog::First => launches.first().map_or(DsaMqaLogitsPrefillKernelInput { num_queries: 0, num_keys: 0 }, input).into(),
+            LaunchLog::First => launches.first().map_or(DsaMqaLogitsPrefillKernelInput { num_queries: 0, num_keys: 0 }, logits_input).into(),
             LaunchLog::All => prefill_launch_log(&launches).into(),
         });
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         !batch.prefill_chunk_pairs.is_empty()
+    }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of(prefill_launches(batch, self.prefill_budget.as_ref()).iter().map(logits_input)))
     }
 }
 
@@ -448,14 +446,15 @@ impl BuiltOp for BuiltCausalTailTopkPrefillOp {
             launches.iter().for_each(|launch| metrics.add_fanin(eval_chunk_topk(&self.kernel, self.packed_kernel.as_deref(), launch)));
         }
         evaluator.push(metrics, || match self.log {
-            LaunchLog::First => launches.first()
-                .map_or(DsaTopkPrefillKernelInput { num_queries: 0, num_keys: 0 }, |launch| DsaTopkPrefillKernelInput { num_queries: launch.rows, num_keys: launch.keys })
-                .into(),
+            LaunchLog::First => launches.first().map_or(DsaTopkPrefillKernelInput { num_queries: 0, num_keys: 0 }, topk_input).into(),
             LaunchLog::All => prefill_launch_log(&launches).into(),
         });
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         !batch.prefill_chunk_pairs.is_empty()
+    }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(topk_launches(self.packed_kernel.as_deref(), &prefill_launches(batch, self.prefill_budget.as_ref())))
     }
 }
 
@@ -724,20 +723,26 @@ struct BuiltSparseMlaCausalTailPrefillOp {
     kernel: DsaSparseMlaAttentionKernel,
 }
 
+impl BuiltSparseMlaCausalTailPrefillOp {
+    /// One launch per prefill request.
+    fn launches<'a>(&self, batch: &'a IterationBatch) -> impl Iterator<Item = DsaSparseMlaAttentionKernelInput> + 'a {
+        batch.prefill_chunk_pairs.iter().map(|&(prefix_tokens, appended_tokens)| DsaSparseMlaAttentionKernelInput { num_queries: appended_tokens, num_cache_tokens: prefix_tokens + appended_tokens })
+    }
+}
+
 impl BuiltOp for BuiltSparseMlaCausalTailPrefillOp {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let pairs = || batch.prefill_chunk_pairs.iter().map(|&(prefix_tokens, appended_tokens)| (appended_tokens, prefix_tokens + appended_tokens));
-        let mut metrics = LeafMetrics::ZERO;
-        if active {
-            pairs().for_each(|(num_queries, num_cache_tokens)| metrics.add_fanin(self.kernel.eval(&DsaSparseMlaAttentionKernelInput { num_queries, num_cache_tokens })));
-        }
-        evaluator.push(metrics, || DsaSparseMlaPrefillLog { prefill_query_cache_pairs: pairs().collect() }.into());
+        let metrics = if active { sum_launches(&self.kernel, self.launches(batch)) } else { LeafMetrics::ZERO };
+        evaluator.push(metrics, || DsaSparseMlaPrefillLog { prefill_query_cache_pairs: self.launches(batch).map(|launch| (launch.num_queries, launch.num_cache_tokens)).collect() }.into());
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         !batch.prefill_chunk_pairs.is_empty()
+    }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of(self.launches(batch)))
     }
 }
 
@@ -786,26 +791,36 @@ struct BuiltSparseMlaSpecVerifyOp {
     context: SparseDecodeContext,
 }
 
+impl BuiltSparseMlaSpecVerifyOp {
+    /// The one launch with every decode row.
+    fn launch(&self, batch: &IterationBatch) -> DsaSparseMlaAttentionKernelInput {
+        let num_cache_tokens = match self.context {
+            SparseDecodeContext::Total => u32::try_from(decode_context_sum(batch)).unwrap_or(u32::MAX),
+            SparseDecodeContext::MeanPlusDeviation => mean_plus_deviation_context(batch),
+        };
+        DsaSparseMlaAttentionKernelInput { num_queries: batch.decode_request_count() * self.verify_width, num_cache_tokens }
+    }
+}
+
 impl BuiltOp for BuiltSparseMlaSpecVerifyOp {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let num_cache_tokens = match self.context {
-            SparseDecodeContext::Total => u32::try_from(decode_context_sum(batch)).unwrap_or(u32::MAX),
-            SparseDecodeContext::MeanPlusDeviation => mean_plus_deviation_context(batch),
-        };
-        let input = DsaSparseMlaAttentionKernelInput { num_queries: batch.decode_request_count() * self.verify_width, num_cache_tokens };
+        let input = self.launch(batch);
         let metrics = if active && self.launches_slot(batch, 0) { self.kernel.eval(&input) } else { LeafMetrics::ZERO };
         evaluator.push(metrics, || match self.context {
             SparseDecodeContext::Total => input.into(),
             SparseDecodeContext::MeanPlusDeviation => {
-                DsaSparseMlaDecodeLog { context_lens: batch.decode_kv_lens(), decode_next_n: self.verify_width, projected_context: num_cache_tokens }.into()
+                DsaSparseMlaDecodeLog { context_lens: batch.decode_kv_lens(), decode_next_n: self.verify_width, projected_context: input.num_cache_tokens }.into()
             }
         });
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         !batch.decode_requests.is_empty()
+    }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of([self.launch(batch)]))
     }
 }
 

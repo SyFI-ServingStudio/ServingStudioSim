@@ -159,7 +159,7 @@ class Slot:
     backend: str
     launches: tuple[Mapping[str, Any], ...]
     repeat: int
-    #: The simulator's prediction for all launches (``time_ms`` None: no row in profile.db).
+    #: The simulator's prediction for all launches (``time_ms`` None: no row in profile.db, or a ``price_rule`` the launches do not add up to).
     prediction: Mapping[str, Any]
 
 

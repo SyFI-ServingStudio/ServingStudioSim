@@ -12,14 +12,14 @@ use crate::compound::sparse_gqa::{SparseGqaAttentionOp, SparseGqaAttentionOpConf
 use crate::compound::sparse_gqa_indexer::{SparseGqaIndexerOp, SparseGqaIndexerOpConfig, SparseGqaIndexerOpInput, SparseGqaIndexerOpResolved};
 use kernel::bridge::DType;
 use kernel::kernels::{
-    ElementwiseKernelInput, ElementwiseSpec, KvCacheAppendKernelInput, KvCacheAppendSpec, SparseGqaPagedAttentionSpec, SparseIndexExpandKernelInput, SparseIndexExpandSpec,
+    ElementwiseKernelInput, ElementwiseSpec, KvCacheAppendKernelInput, KvCacheAppendSpec, SparseGqaPagedAttentionKernelInput, SparseGqaPagedAttentionSpec, SparseIndexExpandKernelInput, SparseIndexExpandSpec,
     SparseIndexerLogitsDecodeKernelInput, SparseIndexerLogitsDecodeSpec, SparseIndexerLogitsPrefillSpec, SparseIndexerPrepareKernelInput, SparseIndexerPrepareSpec, SparseIndexerTopkSpec,
 };
 use kernel::slot_input::{SparseGqaAttentionLog, SparseIndexerTopkLog};
 use kernel::{AttnPrefillLog, BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{AttentionHeads, BuiltOp, OpDescription, PagedKvCache};
+use crate::{AttentionHeads, BuiltOp, OpDescription, OpLaunches, PagedKvCache};
 
 /// How decode requests are launched.
 #[derive(Clone, Copy, Debug)]
@@ -198,6 +198,10 @@ impl BuiltOp for BuiltSparseGqaIndexerOp {
             _ => plan.rows > 0,
         }
     }
+    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<OpLaunches> {
+        let plan = indexer_plan(&self.resolved, &self.input(batch), self.resolved.cooperative_topk_decode.is_some());
+        self.op.slot_launches(&plan, slot)
+    }
 }
 
 struct SparseGqaAttentionOpDescription {
@@ -271,5 +275,16 @@ impl BuiltOp for BuiltSparseGqaAttentionOp {
             2 => plan.attention_rows > 0 && !plan.prefill_config,
             _ => plan.attention_rows > 0 && plan.prefill_config,
         }
+    }
+    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<OpLaunches> {
+        let plan = attention_plan(&self.resolved, &self.input(batch));
+        (slot >= 2).then(|| {
+            let contexts: Vec<u32> = plan.context_groups.iter().filter(|(rows, _)| *rows > 0).map(|&(_, context_len)| context_len).collect();
+            let launch = |context_len| SparseGqaPagedAttentionKernelInput { num_rows: plan.attention_rows, context_len };
+            match contexts[..] {
+                [context_len] => OpLaunches::of([launch(context_len)]),
+                _ => OpLaunches::of([launch(contexts.into_iter().max().unwrap_or(0))]).priced_by("one launch, the mean of its rows' context groups weighted by rows"),
+            }
+        })
     }
 }

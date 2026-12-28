@@ -30,7 +30,7 @@ use crate::dsl::{async_scope_of, Approximation, CallKind, Extent, FirstRow, Rank
 use crate::compile::report;
 use crate::query_shard;
 use crate::math::OpMath;
-use crate::op_description::SlotLaunches;
+use crate::compile::SlotLaunches;
 use crate::compile::trace::{DurationSource, MixedDurations};
 
 /// Version of the IR; the executor accepts only its own.
@@ -50,7 +50,8 @@ pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, 
     let own_predictions = own_batch.as_ref().map(&predict);
     let (batch, durations) = (own_batch.as_ref().unwrap_or(batch), own_predictions.as_ref().unwrap_or(&priced));
     let program_index = recording.program_index(program);
-    let (inputs, slot_executed) = compiled.slot_inputs(batch);
+    let inputs = compiled.slot_inputs(batch).0;
+    let slot_executed: Vec<bool> = durations.sources.iter().map(|source| *source != DurationSource::NotExecuted).collect();
     let launches = compiled.slot_launches(batch);
     let call_slots = compiled.call_slot_indices();
     let all_calls: Vec<(usize, &RecordedCall)> = recording.calls.iter().enumerate().filter(|(_, call)| call.program_index == program_index).collect();
@@ -140,30 +141,36 @@ pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, 
 }
 
 /// A slot that runs: backend and arguments of each launch, and the prediction. `backend` is the one all launches share, or null. The time
-/// comes from `priced`.
+/// comes from `priced`; it is null when no row covers a launch, and when the simulation prices the slot by a rule (`price_rule`) that the
+/// launches do not add up to.
 fn launches_of(index: usize, kind: &str, config: &Value, launches: &SlotLaunches, durations: &MixedDurations, priced: &MixedDurations) -> Result<Value, String> {
     let entry = inventory::iter::<KernelQueryEntry>.into_iter().find(|entry| entry.kind == kind).ok_or_else(|| format!("the kernel registry has no kind {kind}"))?;
     let first_candidate = config["backends"][0].as_str().ok_or("the config has no candidate backend")?;
+    let config_of = |launch: usize| launches.own_config(launch).unwrap_or(config);
     let backends: Vec<&str> = match durations.measured_backends[index].as_slice() {
-        [] => (0..launches.inputs.len()).map(|launch| launches.restricted_to(launch).map_or(first_candidate, |backends| backends[0])).collect(),
+        [] => (0..launches.inputs.len()).map(|launch| config_of(launch)["backends"][0].as_str().unwrap_or(first_candidate)).collect(),
         measured => measured.iter().map(String::as_str).collect(),
     };
-    let exported = launches.inputs.iter().zip(&backends).map(|(input, backend)| {
+    let exported = launches.inputs.iter().zip(&backends).enumerate().map(|(launch, (input, backend))| {
         let input = serde_json::to_value(input).map_err(|error| error.to_string())?;
-        launch_of(entry, config, backend, &input)
+        launch_of(entry, config_of(launch), backend, &input)
     }).collect::<Result<Vec<Value>, String>>()?;
     let all_launches = |field: &str, expected: bool| exported.iter().all(|launch| launch[field] == expected);
     let measured = priced.sources[index] == DurationSource::Measured;
     let common_backend = backends.first().filter(|first| backends.iter().all(|backend| backend == *first));
+    let mut prediction = json!({
+        "time_ms": measured.then(|| f64::from(priced.slots[index].m.time_ms) * f64::from(launches.repeat)),
+        "exact_row": launches.price_rule.is_none() && all_launches("exact_row", true),
+        "extrapolated": !all_launches("extrapolated", false),
+    });
+    if let Some(rule) = launches.price_rule {
+        prediction["price_rule"] = json!(rule);
+    }
     Ok(json!({
         "backend": common_backend,
         "profile_kind": (entry.profile_kind)(),
         "repeat": launches.repeat,
-        "prediction": {
-            "time_ms": measured.then(|| f64::from(priced.slots[index].m.time_ms) * f64::from(launches.repeat)),
-            "exact_row": all_launches("exact_row", true),
-            "extrapolated": !all_launches("extrapolated", false),
-        },
+        "prediction": prediction,
         "launches": exported,
     }))
 }

@@ -18,7 +18,7 @@ use language::batch::IterationBatch;
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use crate::kda::{state_heads, KdaDecay, ShortConvWeight};
 use language::math::OpMath;
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SingleKernelOp};
+use crate::{eval_atomic_op, sum_launches, BuiltOp, OpDescription, OperandNames, OpLaunches, SingleKernelOp};
 
 // ───────────────────────── Causal convolution ─────────────────────────
 
@@ -73,6 +73,10 @@ struct BuiltShortConvPackedPrefillOp {
     per_sequence: bool,
 }
 
+fn launch_per_sequence(batch: &IterationBatch) -> impl Iterator<Item = GdnCausalConvPrefillKernelInput> + '_ {
+    batch.prefill_chunk_pairs.iter().map(|&(_, sequence_length)| GdnCausalConvPrefillKernelInput { batch_size: 1, sequence_length })
+}
+
 impl BuiltOp for BuiltShortConvPackedPrefillOp {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
@@ -82,12 +86,7 @@ impl BuiltOp for BuiltShortConvPackedPrefillOp {
             let sequence_length = batch.prefill_token_count();
             return eval_atomic_op(&self.kernel, GdnCausalConvPrefillKernelInput { batch_size: 1, sequence_length }, active && self.launches_slot(batch, 0), evaluator);
         }
-        let mut metrics = LeafMetrics::ZERO;
-        if active {
-            for &(_, sequence_length) in &batch.prefill_chunk_pairs {
-                metrics.add_fanin(self.kernel.eval(&GdnCausalConvPrefillKernelInput { batch_size: 1, sequence_length }));
-            }
-        }
+        let metrics = if active { sum_launches(&self.kernel, launch_per_sequence(batch)) } else { LeafMetrics::ZERO };
         evaluator.push(metrics, || GdnCausalConvPrefillLog {
             sequence_lengths: batch.prefill_chunk_pairs.iter().map(|&(_, appended_tokens)| appended_tokens).collect(),
             decode_rows: 0,
@@ -95,6 +94,9 @@ impl BuiltOp for BuiltShortConvPackedPrefillOp {
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         !batch.prefill_chunk_pairs.is_empty()
+    }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        self.per_sequence.then(|| OpLaunches::of(launch_per_sequence(batch)))
     }
 }
 

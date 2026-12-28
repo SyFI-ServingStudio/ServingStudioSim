@@ -19,38 +19,32 @@
 //! read or write them. KV capacity comes from the deployment's cache layout, not from the shapes here.
 
 use common::gpu::{compute_capability, sm_count};
+use crate::compound::vllm_prefill_chunks::{PrefillChunk, VllmPrefillBudget, build_packed_topk, eval_chunk_topk, logits_input, plan_prefill_chunks, prefill_launch_log, topk_launches};
 use crate::compound::glm53_kpool_sparse_mla::{Glm53KpoolSparseMlaConfig, Glm53KpoolSparseMlaInput, Glm53KpoolSparseMlaOp};
 use kernel::bridge::DType;
-use kernel::kernels::dsa_topk_prefill::takes_row_starts;
 use kernel::kernels::sparse_indexer_topk::COOPERATIVE_MAX_ROWS;
 use kernel::kernels::{
     BatchedGemmKernelConfig, BatchedGemmKernelInput, DsaMqaLogitsPrefillKernel,
-    DsaMqaLogitsPrefillKernelConfig, DsaMqaLogitsPrefillKernelInput, DsaPagedMqaLogitsDecodeKernel,
+    DsaMqaLogitsPrefillKernelConfig, DsaPagedMqaLogitsDecodeKernel,
     DsaPagedMqaLogitsDecodeKernelConfig, DsaPagedMqaLogitsDecodeKernelInput, DsaPersistentTopkDecodeKernel,
     DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeKernelInput, DsaPooledIndexCacheUpdateKernel,
     DsaPooledIndexCacheUpdateKernelConfig, DsaPooledIndexCacheUpdateKernelInput, DsaTopkPrefillKernel,
-    DsaSparseIndexRemapKernelInput, DsaSparseMlaAttentionKernelInput,
-    DsaTopkPrefillKernelConfig, DsaTopkPrefillKernelInput, ElementwiseKernel, ElementwiseKernelConfig,
+    DsaTopkPrefillKernelConfig, ElementwiseKernel, ElementwiseKernelConfig,
     ElementwiseKernelInput, GemmFp32OutputKernelConfig, GemmFp32OutputKernelInput,
     MlaCacheAppendKernel, MlaCacheAppendKernelConfig, MlaCacheAppendKernelInput, QKvRmsNormKernelConfig, QKvRmsNormKernelInput,
 };
-use std::cell::OnceCell;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use kernel::slot_input::{DsaIndexerPrefillLog, DsaSparseMlaDecodeLog, DsaSparseMlaPrefillLog};
 use kernel::kernels::{DsaMqaLogitsPrefillSpec, DsaSparseIndexRemapSpec, DsaSparseMlaAttentionSpec, DsaTopkPrefillSpec, MlaCacheAppendSpec, BatchedGemmSpec, DsaPagedMqaLogitsDecodeSpec, DsaPersistentTopkDecodeSpec, DsaPooledIndexCacheUpdateSpec, ElementwiseSpec, GemmFp32OutputSpec, QKvRmsNormSpec};
-use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, CoverageFlags, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe, SlotInput};
+use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, CoverageFlags, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::{OpMath, PoolCompressionMath, ReductionKernel, RowGroup, SparseMlaRows, INDEX_FP8_QUANT, INDEX_KEY_LAYER_NORM_EPS};
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SlotLaunches, SingleKernelOp};
+use crate::{eval_atomic_op, sum_launches, BuiltOp, OpDescription, OperandNames, OpLaunches, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceKind, WorkspaceQuery};
 
 /// The Sim's DType has no int32: index outputs (top-k indices, expanded pool indices) use Fp32 for its 4 bytes each. Not priced.
 const INDEX_STANDIN_DTYPE: DType = DType::Fp32;
-
-/// Key workspace of the prefill indexer: 40 keys per max_model_len, as in vLLM's `get_max_prefill_buffer_size`.
-const PREFILL_KEY_WORKSPACE_PER_MODEL_LEN: u64 = 40;
 
 // ───────────────────────── RMSNorm on q / kv ─────────────────────────
 
@@ -267,8 +261,8 @@ impl RowwiseOpRowCount {
             RowwiseOpRowCount::PrefillTokensDividedBy(divisor) => vec![prefill_tokens.div_ceil(divisor)],
             RowwiseOpRowCount::FixedWithPrefill(rows) => vec![when(prefill_tokens > 0, rows)],
             RowwiseOpRowCount::CausalPrefillTokens { index_topk } => vec![when(prefill_indexer_rows(batch, index_topk) == 0, prefill_tokens)],
-            RowwiseOpRowCount::PrefillIndexerChunks(plan) => indexer_chunks(batch, &plan).iter().map(|chunk| chunk.query_count).collect(),
-            RowwiseOpRowCount::PrefillIndexerPacks(plan) => indexer_chunks(batch, &plan).iter().map(|chunk| chunk.gathered_pools).collect(),
+            RowwiseOpRowCount::PrefillIndexerChunks(plan) => indexer_chunks(batch, &plan).iter().map(|chunk| chunk.rows).collect(),
+            RowwiseOpRowCount::PrefillIndexerPacks(plan) => indexer_chunks(batch, &plan).iter().map(|chunk| chunk.gathered_keys).collect(),
             RowwiseOpRowCount::DecodeRows => vec![batch.decode_row_count()],
             RowwiseOpRowCount::IndexedDecodeRows { index_topk } => vec![when(decode_indexer_runs(batch, index_topk), batch.decode_row_count())],
             RowwiseOpRowCount::CausalDecodeRows { index_topk } => vec![when(!decode_indexer_runs(batch, index_topk), batch.decode_row_count())],
@@ -400,9 +394,8 @@ impl BuiltOp for BuiltGlueOp {
     fn forwards_input(&self) -> bool {
         !self.cost.kernel_runs
     }
-    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<SlotLaunches> {
-        let inputs = self.cost.rows.launches(batch).into_iter().map(|num_tokens| ElementwiseKernelInput { num_tokens }.into()).collect();
-        Some(SlotLaunches { inputs, repeat: self.cost.launch_count, restricted_backends: Vec::new() })
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of(self.cost.rows.launches(batch).into_iter().map(|num_tokens| ElementwiseKernelInput { num_tokens })))
     }
 }
 
@@ -939,6 +932,20 @@ impl BuiltOp for BuiltPersistentTopkDecodeOp {
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         decode_indexer_runs(batch, self.index_topk)
     }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        let (batch_size, context_len) = decode_shape(batch, self.tokens_per_pool);
+        let launch = DsaPersistentTopkDecodeKernelInput { batch_size, context_len }.into();
+        let rows = batch_size * self.kernel.config.next_n;
+        if let Some(cooperative_kernel) = self.cooperative_kernel.as_ref().filter(|_| rows <= COOPERATIVE_MAX_ROWS) {
+            return Some(OpLaunches::on_kernels([(launch, Some(cooperative_kernel.describe_config()))]));
+        }
+        let launches = OpLaunches::of([launch]);
+        Some(if self.parallel_rows.is_some_and(|parallel_rows| rows > parallel_rows) {
+            launches.priced_by("the rows of one launch scheduled onto the GPU's SMs, each at its own context's measured time")
+        } else {
+            launches
+        })
+    }
     /// vLLM `model_executor/layers/indexer_topk.py`, `RADIX_TOPK_WORKSPACE_SIZE`, in the scratch the worker shares.
     fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
         (query.backend == "vllm_cuda").then(|| vec![Workspace::shared("vllm_scratch", 1 << 20, WorkspaceKind::FixedAddress)])
@@ -1008,23 +1015,7 @@ impl OpDescription for PrefillIndexerOpDescription {
         topk_config.backends = backend_defaults.backends_for::<DsaTopkPrefillSpec>(call_name, topk_config.compute_dtype())?;
         let logits_kernel = DsaMqaLogitsPrefillKernel::build(logits_name.clone(), logits_config, bridge)?;
         let topk_kernel = DsaTopkPrefillKernel::build(topk_name.clone(), topk_config, bridge)?;
-        // Chunks that pack several requests need a backend that takes row starts; no separate kernel is needed when every candidate does.
-        let backends = topk_kernel.config.backends.clone();
-        let packed_backends: Vec<&'static str> = backends.iter().copied().filter(|&backend| takes_row_starts(backend)).collect();
-        if packed_backends.is_empty() {
-            return Err(BuildError::NoBackendForLaunch {
-                kind: "dsa_topk_prefill",
-                role: topk_name.clone(),
-                backends,
-                launch: "a launch packing several requests (row starts)",
-            });
-        }
-        let packed_topk_kernel = if packed_backends.len() < backends.len() {
-            let config = DsaTopkPrefillKernelConfig { backends: packed_backends, ..topk_kernel.config.clone() };
-            Some(DsaTopkPrefillKernel::build(format!("{topk_name}.packed"), config, bridge)?)
-        } else {
-            None
-        };
+        let packed_topk_kernel = build_packed_topk(&topk_kernel, &topk_name, bridge)?;
         Ok(Box::new(BuiltPrefillIndexerOp {
             logits_name,
             logits_kernel,
@@ -1042,7 +1033,7 @@ struct BuiltPrefillIndexerOp {
     topk_name: String,
     topk_kernel: DsaTopkPrefillKernel,
     /// Top-k for chunks that pack several requests: only the candidate backends that take row starts. None when every candidate does.
-    packed_topk_kernel: Option<DsaTopkPrefillKernel>,
+    packed_topk_kernel: Option<Arc<DsaTopkPrefillKernel>>,
     plan: PrefillIndexerPlan,
 }
 
@@ -1055,60 +1046,34 @@ impl BuiltOp for BuiltPrefillIndexerOp {
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         if !active {
-            // Both slots write zero; the Input is this iteration's chunks, planned only when Inputs are recorded (no timing).
-            let shapes = || SlotInput::from(DsaIndexerPrefillLog {
-                prefill_query_key_pairs: indexer_chunks(batch, &self.plan).iter().map(|chunk| (chunk.query_count, chunk.key_count)).collect(),
-            });
-            evaluator.push(LeafMetrics::ZERO, shapes);
-            evaluator.push(LeafMetrics::ZERO, shapes);
+            // Planned only when Inputs are recorded.
+            evaluator.push(LeafMetrics::ZERO, || prefill_launch_log(&indexer_chunks(batch, &self.plan)).into());
+            evaluator.push(LeafMetrics::ZERO, || prefill_launch_log(&indexer_chunks(batch, &self.plan)).into());
             return;
         }
         let chunks = indexer_chunks(batch, &self.plan);
-        let mut logits_metrics = LeafMetrics::ZERO;
+        evaluator.push(sum_launches(&self.logits_kernel, chunks.iter().map(logits_input)), || prefill_launch_log(&chunks).into());
         let mut topk_metrics = LeafMetrics::ZERO;
-        for chunk in &chunks {
-            logits_metrics.add_fanin(self.logits_kernel.eval(&DsaMqaLogitsPrefillKernelInput { num_queries: chunk.query_count, num_keys: chunk.key_count }));
-            let input = DsaTopkPrefillKernelInput { num_queries: chunk.query_count, num_keys: chunk.key_count };
-            topk_metrics.add_fanin(match (&self.packed_topk_kernel, chunk.single_request) {
-                (Some(packed_kernel), false) => {
-                    // Packed chunks use the packed kernel; map its backend index back to the full candidate list.
-                    let mut metrics = packed_kernel.eval(&input);
-                    let picked = packed_kernel.config.backends.get(usize::from(metrics.backend_index));
-                    metrics.backend_index = self.topk_kernel.config.backends.iter().position(|backend| Some(backend) == picked)
-                        .map_or(LeafMetrics::NO_BACKEND, |index| index as u8);
-                    metrics
-                }
-                _ => self.topk_kernel.eval(&input),
-            });
-        }
-        let shapes = || SlotInput::from(DsaIndexerPrefillLog { prefill_query_key_pairs: chunks.iter().map(|chunk| (chunk.query_count, chunk.key_count)).collect() });
-        evaluator.push(logits_metrics, shapes);
-        evaluator.push(topk_metrics, shapes);
+        chunks.iter().for_each(|chunk| topk_metrics.add_fanin(eval_chunk_topk(&self.topk_kernel, self.packed_topk_kernel.as_deref(), chunk)));
+        evaluator.push(topk_metrics, || prefill_launch_log(&chunks).into());
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         !indexer_chunks(batch, &self.plan).is_empty()
     }
-    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<SlotLaunches> {
+    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<OpLaunches> {
         let chunks = indexer_chunks(batch, &self.plan);
-        let restricted_backends = match &self.packed_topk_kernel {
-            Some(packed_kernel) if slot == 1 => chunks.iter().enumerate().filter(|(_, chunk)| !chunk.single_request)
-                .map(|(index, _)| (index, packed_kernel.config.backends.clone())).collect(),
-            _ => Vec::new(),
-        };
-        let inputs = chunks.iter()
-            .map(|chunk| match slot {
-                0 => DsaMqaLogitsPrefillKernelInput { num_queries: chunk.query_count, num_keys: chunk.key_count }.into(),
-                _ => DsaTopkPrefillKernelInput { num_queries: chunk.query_count, num_keys: chunk.key_count }.into(),
-            })
-            .collect();
-        Some(SlotLaunches { inputs, repeat: 1, restricted_backends })
+        Some(match slot {
+            0 => OpLaunches::of(chunks.iter().map(logits_input)),
+            _ => topk_launches(self.packed_topk_kernel.as_deref(), &chunks),
+        })
     }
 }
 
 /// The prefill indexer's chunks in this iteration; empty when the indexer does not run.
-fn indexer_chunks(batch: &IterationBatch, plan: &PrefillIndexerPlan) -> Vec<IndexerChunk> {
+fn indexer_chunks(batch: &IterationBatch, plan: &PrefillIndexerPlan) -> Vec<PrefillChunk> {
     if plan.scores_every_prefill || prefill_indexer_rows(batch, plan.index_topk) > 0 {
-        plan_indexer_chunks(&batch.prefill_chunk_pairs, plan)
+        let budget = VllmPrefillBudget::new(plan.tokens_per_pool, plan.max_logits_bytes, plan.max_model_len);
+        plan_prefill_chunks(&batch.prefill_chunk_pairs, &budget).unwrap_or_else(|reason| panic!("invalid prefill indexer batch: {reason}"))
     } else {
         Vec::new()
     }
@@ -1118,91 +1083,6 @@ fn indexer_chunks(batch: &IterationBatch, plan: &PrefillIndexerPlan) -> Vec<Inde
 fn prefill_indexer_rows(batch: &IterationBatch, index_topk: u32) -> u32 {
     let needed = batch.prefill_chunk_pairs.iter().any(|&(prefix_tokens, appended_tokens)| prefix_tokens + appended_tokens > index_topk);
     if needed { batch.prefill_chunk_pairs.iter().map(|&(_, appended_tokens)| appended_tokens).sum() } else { 0 }
-}
-
-/// One prefill indexer launch: query rows, the key count it is priced at, and whether it holds a single request.
-#[derive(Clone, Copy, Debug)]
-struct IndexerChunk {
-    query_count: u32,
-    key_count: u32,
-    single_request: bool,
-    /// Pools copied into one contiguous tensor before scoring: a pack copies once, on its first slice; later slices reuse it and have 0.
-    gathered_pools: u32,
-}
-
-/// Packs requests by the key workspace and the logits budget, then slices each pack's rows by the budget (vLLM's
-/// `_split_indexer_prefill_chunks`).
-fn plan_indexer_chunks(pairs: &[(u32, u32)], plan: &PrefillIndexerPlan) -> Vec<IndexerChunk> {
-    let tokens_per_pool = plan.tokens_per_pool;
-    let max_logits_elems = plan.max_logits_bytes / u64::from(DType::Fp32.size_bytes());
-    let max_keys = PREFILL_KEY_WORKSPACE_PER_MODEL_LEN * u64::from(plan.max_model_len);
-    let pool_count = |&(prefix_tokens, appended_tokens): &(u32, u32)| u64::from((prefix_tokens + appended_tokens) / tokens_per_pool);
-    let mut chunks = Vec::new();
-    let mut end = 0;
-    while end < pairs.len() {
-        let start = end;
-        let (mut query_count, mut key_count) = (0_u64, 0_u64);
-        while end < pairs.len() {
-            let (next_query_count, next_pool_count) = (query_count + u64::from(pairs[end].1), key_count + pool_count(&pairs[end]));
-            if next_pool_count > max_keys || next_query_count * next_pool_count > max_logits_elems {
-                break;
-            }
-            (query_count, key_count) = (next_query_count, next_pool_count);
-            end += 1;
-        }
-        if end == start {
-            (query_count, key_count) = (u64::from(pairs[end].1), pool_count(&pairs[end]));
-            end += 1;
-        }
-        if key_count == 0 {
-            continue;
-        }
-        let packed_requests = &pairs[start..end];
-        let max_slice_query_count = (max_logits_elems / key_count).max(1);
-        let mut offset = 0;
-        while offset < query_count {
-            let slice_query_count = max_slice_query_count.min(query_count - offset);
-            let gathered_pools = if offset == 0 { u32::try_from(key_count).expect("prefill indexer pools overflow u32") } else { 0 };
-            chunks.push(IndexerChunk { gathered_pools, ..indexer_chunk(packed_requests, offset, slice_query_count, tokens_per_pool) });
-            offset += slice_query_count;
-        }
-    }
-    chunks
-}
-
-/// One slice: rows [offset, offset + slice_query_count). The key count is that of the pooled causal triangle with as many (row, pool) pairs
-/// (the i-th row from the end sees ceil(i / tokens_per_pool) fewer pools); for one request ending on a pool boundary it is that request's
-/// pool count.
-fn indexer_chunk(packed_requests: &[(u32, u32)], offset: u64, slice_query_count: u64, tokens_per_pool: u32) -> IndexerChunk {
-    let mut pooled_pairs = 0_u64;
-    let mut first_row = 0_u64;
-    for &(prefix_tokens, appended_tokens) in packed_requests {
-        let low = offset.max(first_row);
-        let high = (offset + slice_query_count).min(first_row + u64::from(appended_tokens));
-        if low < high {
-            let from = u64::from(prefix_tokens) + low - first_row;
-            let to = u64::from(prefix_tokens) + high - first_row;
-            pooled_pairs += pool_prefix_sum(to as u32, tokens_per_pool) - pool_prefix_sum(from as u32, tokens_per_pool);
-        }
-        first_row += u64::from(appended_tokens);
-    }
-    let missing_pairs = pool_prefix_sum(slice_query_count as u32 + tokens_per_pool - 2, tokens_per_pool);
-    let key_count = (pooled_pairs + missing_pairs).div_ceil(slice_query_count);
-    // A triangle holds only so many rows; several new requests packed into one chunk can reach that limit.
-    let least_key_count = (slice_query_count / u64::from(tokens_per_pool)).max(1);
-    IndexerChunk {
-        query_count: u32::try_from(slice_query_count).expect("prefill indexer query_count overflow u32"),
-        key_count: u32::try_from(key_count.max(least_key_count)).expect("prefill indexer key_count overflow u32"),
-        single_request: packed_requests.len() == 1,
-        gathered_pools: 0,
-    }
-}
-
-/// Total pools visible to the queries at positions 0..count.
-fn pool_prefix_sum(count: u32, kpool: u32) -> u64 {
-    let (count, kpool) = (u64::from(count), u64::from(kpool));
-    let (whole_pools, remainder) = (count / kpool, count % kpool);
-    kpool * whole_pools * whole_pools.saturating_sub(1) / 2 + whole_pools * (remainder + 1)
 }
 
 // ───────────────────────── kpool sparse MLA ─────────────────────────
@@ -1363,7 +1243,6 @@ impl OpDescription for KpoolSparseMlaOpDescription {
         let max_prefill_rows_per_launch = Glm53KpoolSparseMlaOp::resolve_config(&config)?.prefill.max_queries_per_launch();
         Ok(Box::new(BuiltKpoolSparseMlaOp {
             op: Glm53KpoolSparseMlaOp::build(name, config.clone(), bridge)?,
-            index_topk: self.config.index_topk,
             index_kpool: self.config.index_kpool,
             selected_k: self.config.selected_k,
             max_model_len: self.config.max_model_len,
@@ -1379,8 +1258,7 @@ struct BuiltKpoolSparseMlaOp {
     op: Glm53KpoolSparseMlaOp,
     decode_remap_elsewhere: bool,
     decode_rows_only: bool,
-    // The rest is used only to build Inputs when the predicate is false; values as in Glm53KpoolSparseMlaOp's build.
-    index_topk: u32,
+    // The rest sizes the workspaces.
     index_kpool: u32,
     selected_k: u32,
     /// The most rows per prefill launch (when the backend has a limit).
@@ -1394,37 +1272,24 @@ impl BuiltOp for BuiltKpoolSparseMlaOp {
         self.op.compile(builder)
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let prefill_query_cache_pairs = self.prefill_query_cache_pairs(batch);
-        if !active {
-            // The three slots write zero; Inputs are derived once, when first asked for (only when recording), and shared by the three.
-            let slot_inputs = OnceCell::new();
-            let slot_inputs = || slot_inputs.get_or_init(|| self.inactive_slot_inputs(&prefill_query_cache_pairs, &decode_row_contexts(batch)));
-            evaluator.push(LeafMetrics::ZERO, || slot_inputs().index_remap.clone().into());
-            evaluator.push(LeafMetrics::ZERO, || slot_inputs().prefill.clone().into());
-            evaluator.push(LeafMetrics::ZERO, || slot_inputs().decode.clone().into());
-            return;
+        if active {
+            self.op.eval(&self.input(batch), evaluator);
+        } else {
+            self.op.eval_inactive(|| self.input(batch), evaluator);
         }
-        let input = Glm53KpoolSparseMlaInput {
-            prefill_query_cache_pairs,
-            decode_context_lens: decode_row_contexts(batch),
-            decode_remap_elsewhere: self.decode_remap_elsewhere,
-        };
-        self.op.eval(&input, evaluator);
     }
     /// In iterations with prefill, decode rows launch together with the prefill rows (slot 1); there is no separate decode launch.
     fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
-        let (has_prefill, has_decode) = (!self.prefill_query_cache_pairs(batch).is_empty(), batch.decode_request_count() > 0);
-        [has_prefill || has_decode, has_prefill, has_decode && !has_prefill][slot]
+        let launches = self.op.launches(&self.input(batch));
+        [launches.remap.is_some(), !launches.prefill.is_empty(), launches.decode.is_some()][slot]
     }
-    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<SlotLaunches> {
-        let launch = |num_queries: u32, num_cache_tokens: u32| SlotInput::from(DsaSparseMlaAttentionKernelInput { num_queries, num_cache_tokens });
-        let inputs = || self.inactive_slot_inputs(&self.prefill_query_cache_pairs(batch), &batch.decode_kv_lens());
-        let inputs = match slot {
-            1 => inputs().prefill.prefill_query_cache_pairs.iter().map(|&(rows, cache_tokens)| launch(rows, cache_tokens)).collect(),
-            2 => vec![launch(batch.decode_request_count(), inputs().decode.projected_context)],
-            _ => return None,
-        };
-        Some(SlotLaunches { inputs, repeat: 1, restricted_backends: Vec::new() })
+    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<OpLaunches> {
+        let launches = self.op.launches(&self.input(batch));
+        Some(match slot {
+            0 => OpLaunches::of(launches.remap),
+            1 => OpLaunches::of(launches.prefill),
+            _ => OpLaunches::of(launches.decode),
+        })
     }
     /// The page table the remap hands to attention (vLLM `v1/attention/backends/mla/sparse_utils.py`: indices, valid counts and
     /// safe lengths, int32), attention's own workspace at vLLM's default size (`flashinfer_mla_sparse.py`), and the counters
@@ -1470,13 +1335,6 @@ fn decode_row_contexts(batch: &IterationBatch) -> Vec<u32> {
     batch.decode_requests.iter().flat_map(|request| request.kv_len + 1 - request.query_len..=request.kv_len).collect()
 }
 
-/// Inputs of kpool sparse MLA's three slots (recorded when the predicate is false).
-struct KpoolSparseMlaSlotInputs {
-    index_remap: DsaSparseIndexRemapKernelInput,
-    prefill: DsaSparseMlaPrefillLog,
-    decode: DsaSparseMlaDecodeLog,
-}
-
 impl BuiltKpoolSparseMlaOp {
     /// (query rows, context length) of each prefill request; empty when only decode rows are computed.
     fn prefill_query_cache_pairs(&self, batch: &IterationBatch) -> Vec<(u32, u32)> {
@@ -1486,140 +1344,13 @@ impl BuiltKpoolSparseMlaOp {
         batch.prefill_chunk_pairs.iter().map(|&(prefix_tokens, appended_tokens)| (appended_tokens, prefix_tokens + appended_tokens)).collect()
     }
 
-    /// Derives the three slots' Inputs by the rules of `derive_shape` in `compound/glm53_kpool_sparse_mla.rs`, without timing. Row order as
-    /// in vLLM: decode rows, then prefill rows. Prefill rows fill launches in turn up to the launch limit, each launch merged into one
-    /// (rows, equivalent cache length) cell; iterations with prefill have no separate decode launch.
-    fn inactive_slot_inputs(&self, prefill_query_cache_pairs: &[(u32, u32)], decode_context_lens: &[u32]) -> KpoolSparseMlaSlotInputs {
-        let (index_topk, index_kpool) = (self.index_topk, self.index_kpool);
-        let max_rows_per_launch = self.max_prefill_rows_per_launch.map_or(u64::MAX, u64::from);
-        let (mut row_count, mut decode_valid_count): (u64, u64) = (0, 0);
-        let mut total_valid_count: u64 = 0;
-        // (rows, valid slots) of the launch being filled, and the launches already full (or finished).
-        let (mut launch_rows, mut launch_valid_count) = (0_u64, 0_u64);
-        let mut launches: Vec<(u64, u64)> = Vec::new();
-        for (request, &context) in decode_context_lens.iter().enumerate() {
-            assert!(context > 0, "invalid Glm53KpoolSparseMlaInput: decode request {request} context must be positive");
-            let valid_count = u64::from(pooled_valid_count(context, index_topk, index_kpool));
-            row_count += 1;
-            total_valid_count += valid_count;
-            decode_valid_count += valid_count;
-            launch_rows += 1;
-            launch_valid_count += valid_count;
-            if launch_rows == max_rows_per_launch {
-                launches.push((launch_rows, launch_valid_count));
-                (launch_rows, launch_valid_count) = (0, 0);
-            }
-        }
-        for (request, &(query_count, context)) in prefill_query_cache_pairs.iter().enumerate() {
-            assert!(query_count > 0 && query_count <= context,
-                "invalid Glm53KpoolSparseMlaInput: prefill request {request} requires 0 < Q <= S, got ({query_count}, {context})");
-            row_count += u64::from(query_count);
-            // This request's rows see causal lengths first..=context; split where a launch fills up.
-            let mut first_span = context - query_count + 1;
-            while first_span <= context {
-                let taken_rows = (max_rows_per_launch - launch_rows).min(u64::from(context - first_span + 1)) as u32;
-                let valid_count = pooled_valid_total(first_span, first_span + taken_rows - 1, index_topk, index_kpool);
-                total_valid_count += valid_count;
-                launch_rows += u64::from(taken_rows);
-                launch_valid_count += valid_count;
-                if launch_rows == max_rows_per_launch {
-                    launches.push((launch_rows, launch_valid_count));
-                    (launch_rows, launch_valid_count) = (0, 0);
-                }
-                first_span += taken_rows;
-            }
-        }
-        if launch_rows > 0 {
-            launches.push((launch_rows, launch_valid_count));
-        }
-        let row_count = u32::try_from(row_count).expect("invalid Glm53KpoolSparseMlaInput: query-row count exceeds u32");
-        let has_prefill = !prefill_query_cache_pairs.is_empty();
-        let prefill_launches: Vec<DsaSparseMlaAttentionKernelInput> = if has_prefill {
-            launches.iter().map(|&(rows, valid_count)| combined_causal_query(rows as u32, valid_count, self.selected_k)).collect()
-        } else {
-            Vec::new()
-        };
-        let decode_context = decode_context_lens.iter().copied().max().filter(|_| !has_prefill);
-        let decode_rows = decode_context_lens.len() as u32;
-        let remap_valid_count = if self.decode_remap_elsewhere { total_valid_count - decode_valid_count } else { total_valid_count };
-        KpoolSparseMlaSlotInputs {
-            index_remap: DsaSparseIndexRemapKernelInput {
-                num_queries: if self.decode_remap_elsewhere { row_count - decode_rows } else { row_count },
-                total_valid_count: remap_valid_count,
-                workspace_query_rows: 0,
-            },
-            prefill: DsaSparseMlaPrefillLog {
-                prefill_query_cache_pairs: prefill_launches.iter().map(|launch| (launch.num_queries, launch.num_cache_tokens)).collect(),
-            },
-            decode: DsaSparseMlaDecodeLog { context_lens: decode_context_lens.to_vec(), decode_next_n: 1, projected_context: decode_context.unwrap_or(0) },
+    fn input(&self, batch: &IterationBatch) -> Glm53KpoolSparseMlaInput {
+        Glm53KpoolSparseMlaInput {
+            prefill_query_cache_pairs: self.prefill_query_cache_pairs(batch),
+            decode_context_lens: decode_row_contexts(batch),
+            decode_remap_elsewhere: self.decode_remap_elsewhere,
         }
     }
-}
-
-// The next four functions match the private functions of the same names in `compound/glm53_kpool_sparse_mla.rs`.
-
-/// Merges a launch's query_count rows into one `CausalTail` query: picks the cache length whose causal tail has a slot count closest to
-/// target_slot_count. Slots grow monotonically with cache length (from Q(Q+1)/2 to Q·cap), hence the binary search.
-fn combined_causal_query(query_count: u32, target_slot_count: u64, cap: u32) -> DsaSparseMlaAttentionKernelInput {
-    let (mut low, mut high) = (query_count, query_count + cap - 1);
-    while low < high {
-        let middle = low + (high - low) / 2;
-        if causal_tail_slots(query_count, middle, cap) >= target_slot_count {
-            high = middle;
-        } else {
-            low = middle + 1;
-        }
-    }
-    let above = causal_tail_slots(query_count, low, cap).abs_diff(target_slot_count);
-    let below = (low > query_count).then(|| causal_tail_slots(query_count, low - 1, cap).abs_diff(target_slot_count));
-    let num_cache_tokens = match below {
-        Some(below) if below < above => low - 1,
-        _ => low,
-    };
-    DsaSparseMlaAttentionKernelInput { num_queries: query_count, num_cache_tokens }
-}
-
-/// Total slots of a causal tail of query_count rows ending at cache_token_count, at most cap slots per row (as `CausalTail` reads them).
-fn causal_tail_slots(query_count: u32, cache_token_count: u32, cap: u32) -> u64 {
-    let first = u64::from(cache_token_count - query_count + 1);
-    let last = u64::from(cache_token_count);
-    let cap = u64::from(cap);
-    if first >= cap {
-        return (last - first + 1) * cap;
-    }
-    let ramp_last = last.min(cap);
-    let ramp = (first + ramp_last) * (ramp_last - first + 1) / 2;
-    ramp + (last - ramp_last) * cap
-}
-
-/// Slots read under the kpool rule by a row at causal position span (counted from 1).
-fn pooled_valid_count(span: u32, index_topk: u32, index_kpool: u32) -> u32 {
-    span.min(index_topk + span % index_kpool)
-}
-
-/// Sum of [`pooled_valid_count`] over first..=last: closed form for span ≤ index_topk and for span ≥ index_topk + index_kpool; the fewer
-/// than index_kpool spans between are added one by one.
-fn pooled_valid_total(first: u32, last: u32, index_topk: u32, index_kpool: u32) -> u64 {
-    let (first, last) = (u64::from(first), u64::from(last));
-    let (topk, kpool) = (u64::from(index_topk), u64::from(index_kpool));
-    // Sum of span % kpool over the spans below count.
-    let remainders_below = |count: u64| {
-        let partial = count % kpool;
-        count / kpool * (kpool * (kpool - 1) / 2) + partial * partial.saturating_sub(1) / 2
-    };
-    let mut total = 0;
-    let ramp_last = last.min(topk);
-    if first <= ramp_last {
-        total += (first + ramp_last) * (ramp_last - first + 1) / 2;
-    }
-    let pooled_first = first.max(topk + kpool);
-    if pooled_first <= last {
-        total += (last - pooled_first + 1) * topk + remainders_below(last + 1) - remainders_below(pooled_first);
-    }
-    for span in first.max(topk + 1)..=last.min(topk + kpool - 1) {
-        total += u64::from(pooled_valid_count(span as u32, index_topk, index_kpool));
-    }
-    total
 }
 
 /// The `topk_decode` backends that run past [`COOPERATIVE_MAX_ROWS`] behind
@@ -1792,7 +1523,7 @@ mod tests {
     fn prefill_indexer_chunks_follow_vllm() {
         let plan = PrefillIndexerPlan { index_topk: 2048, tokens_per_pool: 4, max_model_len: 1 << 20, max_logits_bytes: 512 << 20, scores_every_prefill: false };
         let chunks = |pairs: &[(u32, u32)]| indexer_chunks(&IterationBatch { prefill_chunk_pairs: pairs.to_vec(), ..Default::default() }, &plan)
-            .iter().map(|chunk| (chunk.query_count, chunk.key_count, chunk.single_request, chunk.gathered_pools)).collect::<Vec<_>>();
+            .iter().map(|chunk| (chunk.rows, chunk.keys, chunk.single_request, chunk.gathered_keys)).collect::<Vec<_>>();
         let rows = |pairs: &[(u32, u32)]| chunks(pairs).iter().map(|&(rows, _, single_request, _)| (rows, single_request)).collect::<Vec<_>>();
         // Every token fits the top-k: nothing to score.
         assert_eq!(chunks(&[(0, 2019)]), []);

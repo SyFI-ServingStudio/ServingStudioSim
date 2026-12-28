@@ -25,7 +25,7 @@ use crate::kernels::{
     DsaMqaLogitsPrefillKernelInput, DsaPagedMqaLogitsDecodeKernelInput,
     DsaPersistentTopkDecodeKernelInput, DsaSparseIndexRemapKernelInput,
     DsaSparseMlaAttentionKernelInput, DsaSparseMlaPrefillKernelInput, DsaTopkPrefillKernelInput,
-    ElementwiseKernelInput, Fa4VarlenAttentionKernelInput, FlashinferAttnDecodeKernelInput,
+    ElementwiseKernelInput, Fa4VarlenAttentionKernelInput, FlashinferAttnDecodeKernelInput, FlashinferAttnPrefillKernelInput,
     FlashinferAttnRectKernelInput, Fp8BlockQuantKernelInput, Fp8BlockscaleGroupedGemmKernelInput,
     Fp8PerTokenGroupQuantKernelInput, GdnCausalConvDecodeKernelInput,
     GdnCausalConvPrefillKernelInput, GdnChunkDeltaRuleKernelInput, GdnGatedRmsNormKernelInput,
@@ -95,7 +95,7 @@ use crate::kernels::{
 use crate::kernels::{
     GroupedRmsNormKernelInput, MultiAddRmsNormKernelInput, QkRmsNormRopeGateKernelInput,
     ScaledSiluKernelInput, SiluAndMulKernelInput, SparseIndexExpandKernelInput,
-    SparseIndexerLogitsDecodeKernelInput, SparseIndexerLogitsPrefillKernelInput,
+    SparseGqaPagedAttentionKernelInput, SparseIndexerLogitsDecodeKernelInput, SparseIndexerLogitsPrefillKernelInput,
     SparseIndexerPrepareKernelInput, StaticFp8QuantKernelInput,
 };
 use crate::kernels::{
@@ -344,6 +344,7 @@ log_inputs! {
     DsaIndexerPrefill => DsaIndexerPrefillLog,
     DsaSparseMlaPrefill => DsaSparseMlaPrefillLog,
     DsaSparseMlaDecode => DsaSparseMlaDecodeLog,
+    AttnPrefillLaunch => FlashinferAttnPrefillKernelInput,
     AttnDecode  => FlashinferAttnDecodeKernelInput,
     AttnRect    => FlashinferAttnRectKernelInput,
     Dflash2DraftAttn => Dflash2DraftAttnLog,
@@ -375,6 +376,7 @@ log_inputs! {
     IndexedRowCopy => IndexedRowCopyKernelInput,
     QkRmsNormRopeGate => QkRmsNormRopeGateKernelInput,
     SparseGqaPagedAttention => SparseGqaAttentionLog,
+    SparseGqaPagedAttentionLaunch => SparseGqaPagedAttentionKernelInput,
     SparseIndexerTopk => SparseIndexerTopkLog,
     SparseIndexExpand => SparseIndexExpandKernelInput,
     SparseIndexerLogitsDecode => SparseIndexerLogitsDecodeKernelInput,

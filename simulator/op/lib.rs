@@ -165,7 +165,14 @@ pub use speculative_draft::{dspark_markov_steps, sliding_window_block_attention,
 use kernel::{Evaluator, LeafMetrics, Probe, SlotInput};
 // What an op implements, for the files here and for whoever writes an op elsewhere.
 pub use language::single_kernel_op::SingleKernelOp;
-pub use language::op_description::{BuiltOp, OpDescription, OperandNames, SlotLaunches};
+pub use language::op_description::{BuiltOp, OpDescription, OperandNames, OpLaunches};
+
+/// The price of a slot whose launches run one after another.
+pub(crate) fn sum_launches<K: Probe>(kernel: &K, inputs: impl IntoIterator<Item = K::Input>) -> LeafMetrics {
+    let mut total = LeafMetrics::ZERO;
+    inputs.into_iter().for_each(|input| total.add_fanin(kernel.eval(&input)));
+    total
+}
 
 /// Writes the slot of a single-kernel op: queries L1 when active, else writes zero; the Input is recorded either way.
 pub fn eval_atomic_op<K: Probe>(kernel: &K, input: K::Input, active: bool, evaluator: &mut Evaluator)

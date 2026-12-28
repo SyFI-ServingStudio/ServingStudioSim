@@ -9,7 +9,7 @@ use kernel::kernels::{
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dflash2DraftAttnLog, Dim, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{BuiltOp, OpDescription};
+use crate::{BuiltOp, OpDescription, OpLaunches};
 use crate::AttentionHeads;
 
 /// How long a KV one query block of the block attention sees.
@@ -112,6 +112,9 @@ impl BuiltOp for BuiltSlidingWindowBlockAttentionOp {
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         one_launch_input(batch, self.block_len, self.sliding_window, self.kv).num_requests > 0
     }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of([one_launch_input(batch, self.block_len, self.sliding_window, self.kv)]))
+    }
 }
 
 /// DSpark's Markov head → the composite L2 op `DsparkMarkovStepOp` (four slots: gather, w2 GEMM, bias add, argmax). Positions
@@ -163,6 +166,9 @@ impl BuiltOp for BuiltDsparkMarkovStepsOp {
         evaluator.push(LeafMetrics::ZERO, || SingleGemmKernelInput { m: num_requests }.into());
         evaluator.push(LeafMetrics::ZERO, || ElementwiseKernelInput { num_tokens: num_requests }.into());
         evaluator.push(LeafMetrics::ZERO, || ElementwiseKernelInput { num_tokens: num_requests }.into());
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        batch.request_count > 0
     }
 }
 

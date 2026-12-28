@@ -12,7 +12,7 @@ use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, CoverageFla
 use language::batch::{BatchPredicate, IterationBatch};
 use language::dsl::{self, Approximation, RecordedCall, Tensor};
 use language::workspace::{Workspace, WorkspaceQuery};
-use crate::{BuiltOp, OpDescription, SlotLaunches};
+use crate::{BuiltOp, OpDescription, OpLaunches};
 
 /// Tensors the composite reads from outside (not what it produced itself, nor a part or some rows of that) and tensors it writes.
 fn external_access<'a>(calls: impl Iterator<Item = &'a RecordedCall>) -> (Vec<Tensor>, Vec<Tensor>) {
@@ -220,25 +220,11 @@ impl BuiltOp for BuiltFastestOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let mut slots = [LeafMetrics::ZERO; MAX_FASTEST_SLOTS];
         if active {
-            let mut best: Option<(usize, (bool, f32))> = None;
-            for (index, candidate) in self.candidates.iter().enumerate() {
-                if !candidate.competes(batch) {
-                    continue;
-                }
-                let own_slots = &mut slots[candidate.slots.clone()];
-                let mut own_evaluator = Evaluator::new(own_slots);
+            for candidate in self.candidates.iter().filter(|candidate| candidate.competes(batch)) {
+                let mut own_evaluator = Evaluator::new(&mut slots[candidate.slots.clone()]);
                 candidate.ops.iter().for_each(|inner| inner.op.eval(batch, true, &mut own_evaluator));
-                let price = missing_and_time(own_slots);
-                match best {
-                    Some((loser, best_price)) if beats(price, best_price) => {
-                        slots[self.candidates[loser].slots.clone()].fill(LeafMetrics::ZERO);
-                        best = Some((index, price));
-                    }
-                    Some(_) => slots[candidate.slots.clone()].fill(LeafMetrics::ZERO),
-                    None => best = Some((index, price)),
-                }
             }
-            assert!(best.is_some(), "fastest: no candidate's condition holds in this iteration");
+            self.keep_chosen(batch, &mut slots[..self.slot_count]);
         }
         // Inputs are built only when recording, all slots at once.
         let inputs = OnceCell::new();
@@ -246,13 +232,32 @@ impl BuiltOp for BuiltFastestOp {
             evaluator.push(*metrics, || inputs.get_or_init(|| self.inputs(batch))[index].clone());
         }
     }
-    /// Which of several competing candidates runs depends on their prices, which are not known here: all of them count as launching.
+    fn keep_chosen(&self, batch: &IterationBatch, slots: &mut [LeafMetrics]) {
+        let mut best: Option<(&BuiltCandidate, (bool, f32))> = None;
+        for candidate in self.candidates.iter().filter(|candidate| candidate.competes(batch)) {
+            let own_slots = &mut slots[candidate.slots.clone()];
+            candidate.ops.iter().for_each(|inner| inner.op.keep_chosen(batch, &mut own_slots[inner.slots.start - candidate.slots.start..inner.slots.end - candidate.slots.start]));
+            let price = missing_and_time(own_slots);
+            let loser = match best {
+                Some((_, best_price)) if !beats(price, best_price) => candidate,
+                previous => {
+                    best = Some((candidate, price));
+                    let Some((previous, _)) = previous else { continue };
+                    previous
+                }
+            };
+            slots[loser.slots.clone()].fill(LeafMetrics::ZERO);
+        }
+        assert!(best.is_some(), "fastest: no candidate's condition holds in this iteration");
+    }
+    /// Which of several competing candidates runs depends on their prices, which are not known here: all of them count as launching until
+    /// [`Self::keep_chosen`].
     fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
         let candidate = self.candidates.iter().find(|candidate| candidate.slots.contains(&slot)).expect("every slot belongs to a candidate");
         let (op, own_slot) = op_of_slot(&candidate.ops, slot);
         candidate.competes(batch) && op.launches_slot(batch, own_slot)
     }
-    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<SlotLaunches> {
+    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<OpLaunches> {
         let (op, own_slot) = op_of_slot(self.candidates.iter().flat_map(|candidate| &candidate.ops), slot);
         op.slot_launches(batch, own_slot)
     }
@@ -304,11 +309,14 @@ impl BuiltOp for BuiltRepeatOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         self.ops.iter().for_each(|inner| inner.op.eval(batch, active, evaluator));
     }
+    fn keep_chosen(&self, batch: &IterationBatch, slots: &mut [LeafMetrics]) {
+        self.ops.iter().for_each(|inner| inner.op.keep_chosen(batch, &mut slots[inner.slots.clone()]));
+    }
     fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
         let (op, own_slot) = op_of_slot(&self.ops, slot);
         op.launches_slot(batch, own_slot)
     }
-    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<SlotLaunches> {
+    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<OpLaunches> {
         let (op, own_slot) = op_of_slot(&self.ops, slot);
         op.slot_launches(batch, own_slot)
     }

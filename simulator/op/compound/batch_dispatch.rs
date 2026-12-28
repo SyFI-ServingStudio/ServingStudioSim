@@ -54,17 +54,26 @@ impl<K: Probe> BatchDispatch<K> {
         b.leaf(self.name.clone(), kind, Value::Object(common))
     }
 
-    pub fn eval(&self, batch_size: u32, input: &K::Input, ev: &mut Evaluator)
-    where
-        K::Input: Clone + Into<SlotInput>,
-    {
+    fn variant(&self, batch_size: u32) -> &Op<K> {
         let idx = self.variants.partition_point(|(_, hi, _)| *hi < batch_size);
         let (lo, _, op) = self
             .variants
             .get(idx)
             .expect("batch exceeds the configured dispatch");
         assert!(batch_size >= *lo, "batch is below the configured dispatch");
-        op.eval(input, ev);
+        op
+    }
+
+    /// The kernel config a launch of `batch_size` requests runs on.
+    pub fn config(&self, batch_size: u32) -> Value {
+        self.variant(batch_size).kernel.describe_config()
+    }
+
+    pub fn eval(&self, batch_size: u32, input: &K::Input, ev: &mut Evaluator)
+    where
+        K::Input: Clone + Into<SlotInput>,
+    {
+        self.variant(batch_size).eval(input, ev);
     }
 }
 

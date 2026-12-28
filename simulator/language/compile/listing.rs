@@ -371,7 +371,7 @@ impl ProgramListing {
                 let mut config = leaf.kernel_config.clone();
                 let candidates = config.as_object_mut().and_then(|config| config.remove("backends")).unwrap_or(Value::Null);
                 let launched = launches[slot].as_ref().map(|launches| launches.inputs.iter().enumerate().map(|(index, input)| {
-                    json!({ "input": input, "candidate_backends": launches.restricted_to(index).map_or_else(|| candidates.clone(), |backends| json!(backends)) })
+                    json!({ "input": input, "candidate_backends": launches.own_config(index).map_or_else(|| candidates.clone(), |config| config["backends"].clone()) })
                 }).collect::<Vec<_>>());
                 json!({ "slot": leaf.name, "kind": leaf.kind, "config": plain_dims(&config), "launches": launched.unwrap_or_default(),
                     "repeat": launches[slot].as_ref().map_or(0, |launches| launches.repeat), "priced_input": priced[slot],

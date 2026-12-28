@@ -14,9 +14,13 @@ use std::sync::Arc;
 
 use kernel::kernels::dsa_topk_prefill::takes_row_starts;
 use kernel::kernels::{
-    DsaTopkPrefillKernel, DsaTopkPrefillKernelConfig, DsaTopkPrefillKernelInput,
+    DsaMqaLogitsPrefillKernelInput, DsaTopkPrefillKernel, DsaTopkPrefillKernelConfig,
+    DsaTopkPrefillKernelInput,
 };
-use kernel::{BuildError, LeafMetrics, PerfApiBridge};
+use kernel::slot_input::DsaIndexerPrefillLog;
+use kernel::{BuildError, LeafMetrics, PerfApiBridge, Probe};
+
+use crate::OpLaunches;
 
 /// vLLM's default `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` (`vllm/envs.py`).
 pub const VLLM_INDEXER_MAX_LOGITS_MB: u32 = 512;
@@ -195,6 +199,46 @@ pub fn build_packed_topk(
     .map(|kernel| Some(Arc::new(kernel)))
 }
 
+/// The (query, key) of every launch.
+pub(crate) fn prefill_launch_log(chunks: &[PrefillChunk]) -> DsaIndexerPrefillLog {
+    DsaIndexerPrefillLog {
+        prefill_query_key_pairs: chunks.iter().map(|chunk| (chunk.rows, chunk.keys)).collect(),
+    }
+}
+
+pub(crate) fn logits_input(chunk: &PrefillChunk) -> DsaMqaLogitsPrefillKernelInput {
+    DsaMqaLogitsPrefillKernelInput {
+        num_queries: chunk.rows,
+        num_keys: chunk.keys,
+    }
+}
+
+pub(crate) fn topk_input(chunk: &PrefillChunk) -> DsaTopkPrefillKernelInput {
+    DsaTopkPrefillKernelInput {
+        num_queries: chunk.rows,
+        num_keys: chunk.keys,
+    }
+}
+
+/// The kernel a chunk's top-k runs on when it is not the slot's own.
+fn packed_for<'a>(
+    packed: Option<&'a DsaTopkPrefillKernel>,
+    chunk: &PrefillChunk,
+) -> Option<&'a DsaTopkPrefillKernel> {
+    packed.filter(|_| !chunk.single_request)
+}
+
+/// The launches [`eval_chunk_topk`] prices.
+pub(crate) fn topk_launches(
+    packed: Option<&DsaTopkPrefillKernel>,
+    chunks: &[PrefillChunk],
+) -> OpLaunches {
+    OpLaunches::on_kernels(chunks.iter().map(|chunk| {
+        let own_config = packed_for(packed, chunk).map(Probe::describe_config);
+        (topk_input(chunk).into(), own_config)
+    }))
+}
+
 /// One chunk's top-k: on `packed` when the chunk needs row starts and not all
 /// of `topk`'s backends take them.
 pub fn eval_chunk_topk(
@@ -202,11 +246,8 @@ pub fn eval_chunk_topk(
     packed: Option<&DsaTopkPrefillKernel>,
     chunk: &PrefillChunk,
 ) -> LeafMetrics {
-    let input = DsaTopkPrefillKernelInput {
-        num_queries: chunk.rows,
-        num_keys: chunk.keys,
-    };
-    let (Some(packed), false) = (packed, chunk.single_request) else {
+    let input = topk_input(chunk);
+    let Some(packed) = packed_for(packed, chunk) else {
         return topk.eval(&input);
     };
     let mut metrics = packed.eval(&input);

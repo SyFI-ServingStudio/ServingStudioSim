@@ -86,7 +86,7 @@ An op that has several slots or several launches writes the two traits itself.
 | `compile` | `builder.leaf(name, kind, config)`, one per slot. |
 | `eval` | Build the kernel Input from the batch and write one result per slot, in the order of `compile`. `eval_atomic_op` does it for one kernel. |
 | `launches_slot` | Whether a slot launches for this batch. The default is yes. Override it when the batch decides. |
-| `slot_launches` | The launches behind a slot whose value is a sum of several. The default is one launch with the logged Input. |
+| `slot_launches` | The launches behind a slot, as `OpLaunches`. The default is one launch with the logged Input, which is right only when the kernel can be asked with that Input. How often the group repeats is not stated: the `Scale` in `compile` says it. |
 | `workspace` | As above. |
 
 `eval` receives `active: false` when a `dsl::when` around the call does not hold. It
@@ -107,7 +107,11 @@ cost math, with its own `build`, `compile` and `eval`.
   `kv_cache_append`, `prefill` and `decode`. A batch with no prefill writes zero to
   `prefill`. Never create one slot per request, chunk, or rank.
 - **Launches that repeat go into one slot.** The prefill slot sums one launch per
-  request. Report them in `slot_launches`.
+  request (`prefill_inputs`). `eval` sums that list with `sum_launches` and
+  `slot_launches` states the same list, so the two cannot differ. The deployment
+  tests fail when they do.
+- **A price that is not that sum needs a name.** If the op subtracts or averages
+  kernel times, say how with `OpLaunches::priced_by`.
 - **Return an error for a deployment the op cannot price**
   (`BuildError::InvalidProgram`), with the call name in it.
 - **Put the shape math in plain functions** and unit-test them without kernels.

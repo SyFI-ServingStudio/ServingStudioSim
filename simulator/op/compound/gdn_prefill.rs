@@ -135,10 +135,9 @@ fn eval_with(kernels: &impl GdnPrefillEval, input: &GdnPrefillOpInput, ev: &mut 
     };
     let mut causal_conv_metrics = LeafMetrics::ZERO;
     if geometry.is_some() {
-        causal_conv_metrics =
-            aggregate_causal_conv(&input.sequence_lengths, decode_rows, |shape| {
-                kernels.causal_conv(shape)
-            });
+        for shape in causal_conv_inputs(&input.sequence_lengths, decode_rows) {
+            causal_conv_metrics.add_fanin(kernels.causal_conv(&shape));
+        }
     }
     ev.push(causal_conv_metrics, || {
         GdnCausalConvPrefillLog {
@@ -214,25 +213,21 @@ fn derive_geometry(sequence_lengths: &[u32]) -> Result<Option<GdnPrefillGeometry
 /// `(B, 1)` row: on the B200 10240-channel rows a 32-decode + 2016-token mixed
 /// launch measures 39.3 us against 5.5 + 36.8 us for the two rows, and one
 /// `(1, 2048)` launch 37.3 us.
-fn aggregate_causal_conv(
+pub(crate) fn causal_conv_inputs(
     sequence_lengths: &[u32],
     decode_rows: u32,
-    mut eval: impl FnMut(&GdnCausalConvPrefillKernelInput) -> LeafMetrics,
-) -> LeafMetrics {
-    let mut metrics = LeafMetrics::ZERO;
-    if decode_rows > 0 {
-        metrics.add_fanin(eval(&GdnCausalConvPrefillKernelInput {
-            batch_size: decode_rows,
-            sequence_length: 1,
-        }));
-    }
-    for &sequence_length in sequence_lengths {
-        metrics.add_fanin(eval(&GdnCausalConvPrefillKernelInput {
+) -> impl Iterator<Item = GdnCausalConvPrefillKernelInput> + '_ {
+    let decode = (decode_rows > 0).then_some(GdnCausalConvPrefillKernelInput {
+        batch_size: decode_rows,
+        sequence_length: 1,
+    });
+    let prefill = sequence_lengths
+        .iter()
+        .map(|&sequence_length| GdnCausalConvPrefillKernelInput {
             batch_size: 1,
             sequence_length,
-        }));
-    }
-    metrics
+        });
+    decode.into_iter().chain(prefill)
 }
 
 struct WorkInputs {
@@ -481,36 +476,14 @@ mod tests {
     }
 
     #[test]
-    fn causal_conv_fanin_is_b1_per_sequence_and_adopts_backend() {
-        let mut seen = Vec::new();
-        let metrics = aggregate_causal_conv(&[3, 65, 2], 0, |shape| {
-            seen.push((shape.batch_size, shape.sequence_length));
-            LeafMetrics {
-                m: Metrics4 {
-                    time_ms: shape.sequence_length as f32,
-                    flops: 1.0,
-                    bytes: 2.0,
-                    energy_j: 3.0,
-                },
-                coverage: CoverageFlags::EMPTY,
-                backend_index: 2,
-                routing_imbalance_ms: 0.0,
-            }
-        });
-        assert_eq!(seen, [(1, 3), (1, 65), (1, 2)]);
-        assert_eq!(metrics.m.time_ms, 70.0);
-        assert_eq!(metrics.m.flops, 3.0);
-        assert_eq!(metrics.backend_index, 2);
-    }
-
-    #[test]
-    fn decode_rows_join_the_convolution_as_one_b_by_1_row() {
-        let mut seen = Vec::new();
-        aggregate_causal_conv(&[65], 4, |shape| {
-            seen.push((shape.batch_size, shape.sequence_length));
-            LeafMetrics::ZERO
-        });
-        assert_eq!(seen, [(4, 1), (1, 65)]);
+    fn the_convolution_launches_b1_per_sequence_and_one_b_by_1_row_for_decode() {
+        let launches = |lengths: &[u32], decode_rows| {
+            causal_conv_inputs(lengths, decode_rows)
+                .map(|shape| (shape.batch_size, shape.sequence_length))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(launches(&[3, 65, 2], 0), [(1, 3), (1, 65), (1, 2)]);
+        assert_eq!(launches(&[65], 4), [(4, 1), (1, 65)]);
         // Without a prefill there is no varlen launch to join.
         let fake = FakeEval::default();
         let mut buf = vec![LeafMetrics::ZERO; 3];

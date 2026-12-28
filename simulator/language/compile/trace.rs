@@ -20,6 +20,7 @@
 //! `get_times` reports MissingEntry and `Kernel::build` returns an error instead of profiling (see `disable_jit_profiling` in
 //! `kernel/bridge/core.rs`).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -59,9 +60,14 @@ pub fn placeholder_kind_time_ms(kind: &str) -> f32 {
 pub enum DurationSource {
     /// Measured (interpolated from profile.db).
     Measured,
+    /// Its launches are measured, but the simulation prices it by a rule instead of their sum ([`SlotLaunches::price_rule`]); the duration here
+    /// is their sum.
+    ///
+    /// [`SlotLaunches::price_rule`]: crate::compile::SlotLaunches::price_rule
+    ByRule,
     /// The placeholder table.
     Placeholder,
-    /// Does not run in this iteration (its `dsl::when` fails): zero.
+    /// Does not run in this iteration (its `dsl::when` fails, or another candidate is faster): zero.
     NotExecuted,
 }
 
@@ -76,6 +82,19 @@ pub struct MixedDurations {
 }
 
 impl MixedDurations {
+    /// Of the candidates an op chooses from by price, keeps the one it would take.
+    fn drop_losers(&mut self, compiled: &CompiledProgram, batch: &IterationBatch) {
+        let mut kept = self.slots.clone();
+        compiled.keep_chosen(batch, &mut kept);
+        for (index, kept) in kept.iter().enumerate() {
+            let ran = self.sources[index] != DurationSource::NotExecuted;
+            if ran && kept.m.time_ms == 0.0 && !kept.coverage.contains(CoverageFlags::NO_COVERAGE) {
+                self.slots[index] = LeafMetrics::ZERO;
+                self.sources[index] = DurationSource::NotExecuted;
+                self.measured_backends[index].clear();
+            }
+        }
+    }
     /// Only placeholder durations, without profile.db.
     pub fn placeholder_only(compiled: &CompiledProgram, batch: &IterationBatch, placeholder_time_ms: impl Fn(&str) -> f32) -> Self {
         let (_, executed) = compiled.slot_inputs(batch);
@@ -88,6 +107,7 @@ impl MixedDurations {
         for (slot, slot_executed) in compiled.tree().slots.iter().zip(executed) {
             let mut metrics = LeafMetrics::ZERO;
             if slot_executed {
+                metrics.coverage = CoverageFlags::NO_COVERAGE;
                 metrics.m.time_ms = placeholder_time_ms(&slot.kind);
                 durations.sources.push(DurationSource::Placeholder);
             } else {
@@ -95,6 +115,7 @@ impl MixedDurations {
             }
             durations.slots.push(metrics);
         }
+        durations.drop_losers(compiled, batch);
         durations
     }
 }
@@ -132,11 +153,8 @@ pub fn mixed_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridg
         let mut backends = Vec::with_capacity(launches.inputs.len());
         // A slot with several launches sums over them; `repeat` is already in the cost tree's Scale.
         let measured = launches.inputs.iter().enumerate().try_fold(LeafMetrics::ZERO, |mut sum, (launch, input)| {
-            let mut config = slot.kernel_config.clone();
-            if let Some(backends) = launches.restricted_to(launch) {
-                config["backends"] = json!(backends);
-            }
-            let kernel = kernels.entry(format!("{} {config}", slot.kind)).or_insert_with(|| build(&config)).as_ref().map_err(String::clone)?;
+            let config = launches.own_config(launch).unwrap_or(&slot.kernel_config);
+            let kernel = kernels.entry(format!("{} {config}", slot.kind)).or_insert_with(|| build(config)).as_ref().map_err(String::clone)?;
             let input = serde_json::to_value(input).map_err(|error| error.to_string())?;
             let metrics = kernel.eval_json(&input).map_err(|error| error.to_string())?;
             if metrics.coverage.contains(CoverageFlags::NO_COVERAGE) || !metrics.m.time_ms.is_finite() || metrics.m.time_ms <= 0.0 {
@@ -150,11 +168,11 @@ pub fn mixed_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridg
         match measured {
             Ok(metrics) => {
                 durations.slots.push(metrics);
-                durations.sources.push(DurationSource::Measured);
+                durations.sources.push(if launches.price_rule.is_some() { DurationSource::ByRule } else { DurationSource::Measured });
                 durations.measured_backends.push(backends);
             }
             Err(reason) => {
-                let mut metrics = LeafMetrics::ZERO;
+                let mut metrics = LeafMetrics { coverage: CoverageFlags::NO_COVERAGE, ..LeafMetrics::ZERO };
                 metrics.m.time_ms = placeholder_time_ms(&slot.kind);
                 durations.slots.push(metrics);
                 durations.sources.push(DurationSource::Placeholder);
@@ -163,7 +181,46 @@ pub fn mixed_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridg
             }
         }
     }
+    durations.drop_losers(compiled, batch);
     durations
+}
+
+thread_local! {
+    static AUDITED: RefCell<Option<BTreeMap<String, String>>> = const { RefCell::new(None) };
+}
+
+/// Runs `run` and returns, for every slot name whose stated launches do not add up to its price in some program evaluated with Inputs in
+/// it, one example. An empty map: the export and the timeline list exactly what the simulation pays for. Slow; for tests.
+pub fn audit_launches<Out>(run: impl FnOnce() -> Out) -> (Out, BTreeMap<String, String>) {
+    AUDITED.set(Some(BTreeMap::new()));
+    let out = run();
+    (out, AUDITED.take().unwrap())
+}
+
+pub(crate) fn is_auditing() -> bool {
+    AUDITED.with_borrow(Option::is_some)
+}
+
+/// Prices the launches each slot states and notes the slots whose own price differs.
+pub(crate) fn audit(compiled: &CompiledProgram, batch: &IterationBatch, priced: &[LeafMetrics]) {
+    const ROUNDING: f32 = 1e-4;
+    let bridge = PerfApiBridge::new().expect("a bridge to audit with");
+    let relisted = mixed_durations(compiled, batch, &bridge, |_| 0.0);
+    for (index, (leaf, own)) in compiled.tree().slots.iter().zip(priced).enumerate() {
+        // A slot without data has no price to compare, and one priced by a rule says so.
+        if own.coverage.contains(CoverageFlags::NO_COVERAGE) || relisted.sources[index] == DurationSource::ByRule {
+            continue;
+        }
+        let (own_ms, listed_ms) = (own.m.time_ms, relisted.slots[index].m.time_ms);
+        if (own_ms - listed_ms).abs() > ROUNDING * own_ms.max(listed_ms) {
+            AUDITED.with_borrow_mut(|audited| {
+                audited.as_mut().unwrap().entry(format!("{} [{}]", leaf.name, leaf.kind)).or_insert_with(|| {
+                    let reasons: Vec<&String> = relisted.placeholder_reasons.keys().filter(|(kind, _)| *kind == leaf.kind).map(|(_, reason)| reason).collect();
+                    format!("priced {own_ms} ms, its launches {listed_ms} ms ({:?} {reasons:?})", relisted.sources[index])
+                });
+            });
+        }
+    }
 }
 
 /// A stream's busy time, split by duration source.

@@ -8,7 +8,7 @@ use kernel::kernels::{CompressedSparseMlaRopeCastKernel, CompressedSparseMlaRope
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge, Probe};
 use language::batch::IterationBatch;
 use language::dsl::{self, Tensor};
-use crate::{BuiltOp, OpDescription, SlotLaunches, SingleKernelOp};
+use crate::{BuiltOp, OpDescription, OpLaunches, SingleKernelOp};
 
 /// Attention geometry and the formats of the two caches. The head count follows from the query width.
 #[derive(Clone, Debug)]
@@ -143,8 +143,8 @@ impl BuiltOp for BuiltCompressedSparseMlaOp {
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         !self.requests(batch).is_empty()
     }
-    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<SlotLaunches> {
-        Some(SlotLaunches { inputs: self.launches(batch).map(Into::into).collect(), repeat: 1, restricted_backends: Vec::new() })
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of(self.launches(batch)))
     }
 }
 

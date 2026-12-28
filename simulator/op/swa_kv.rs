@@ -7,7 +7,7 @@ use kernel::kernels::{QPadKvRopeMxfp8InsertKernelConfig, QPadKvRopeMxfp8InsertKe
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{BuiltOp, OpDescription, SlotLaunches, SingleKernelOp};
+use crate::{BuiltOp, OpDescription, OpLaunches, SingleKernelOp};
 
 fn rows_shape(rows: RowCountSource, width: impl Into<Dim>) -> Vec<Extent> {
     vec![Extent::BatchRows(rows), Extent::Fixed(width.into())]
@@ -362,8 +362,8 @@ impl BuiltOp for BuiltCandidateIndexRestoreOp {
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         self.launches(batch).next().is_some()
     }
-    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<SlotLaunches> {
-        Some(SlotLaunches { inputs: self.launches(batch).map(Into::into).collect(), repeat: 1, restricted_backends: Vec::new() })
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of(self.launches(batch)))
     }
 }
 

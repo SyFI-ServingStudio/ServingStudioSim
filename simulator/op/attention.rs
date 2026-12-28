@@ -3,13 +3,13 @@
 //! Inside `dsl::when` with a false predicate, `FlashInferAttentionOp::eval` is not called: three zero metrics are written in its slot
 //! order, each with the Input its rules give (built only when Inputs are recorded), and no kernel is timed.
 
-use crate::compound::flashinfer_attention::{FlashInferAttentionConfig, FlashInferAttentionInput, FlashInferAttentionOp};
+use crate::compound::flashinfer_attention::{prefill_inputs, FlashInferAttentionConfig, FlashInferAttentionInput, FlashInferAttentionOp};
 use kernel::bridge::DType;
 use kernel::kernels::{FlashinferAttnDecodeKernelInput, FlashinferAttnDecodeSpec, FlashinferAttnPrefillSpec, KvCacheAppendKernelInput, KvCacheAppendSpec};
 use kernel::{AttnPrefillLog, BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge};
 use language::batch::{IterationBatch, RequestSet};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{BuiltOp, OpDescription};
+use crate::{BuiltOp, OpDescription, OpLaunches};
 
 /// Head counts on this rank. The component shards by TP before passing them in, so the formula's source stays with the `Dim`.
 #[derive(Clone, Debug)]
@@ -122,5 +122,8 @@ impl BuiltOp for BuiltAttentionOp {
     fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
         let (has_prefill, has_decode) = (!batch.prefill_chunk_pairs.is_empty(), !batch.decode_requests.is_empty());
         [has_prefill || has_decode, has_prefill, has_decode][slot]
+    }
+    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<OpLaunches> {
+        (slot == 1).then(|| OpLaunches::of(prefill_inputs(&batch.prefill_chunk_pairs)))
     }
 }

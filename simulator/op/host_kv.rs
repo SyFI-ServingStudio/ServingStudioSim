@@ -5,7 +5,7 @@ use crate::hisparse::{HisparseConfig, HisparseRankStep, push_rank_step};
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge};
 use language::batch::IterationBatch;
 use language::dsl;
-use crate::{BuiltOp, OpDescription, SlotLaunches};
+use crate::{BuiltOp, OpDescription, OpLaunches};
 
 /// All rows the batch's decode requests copy in this step, over all `layers`. Each request has verify_width query rows.
 pub fn host_kv_miss_copy(name: &str, config: &HisparseConfig, row_bytes: u64, layers: u32, verify_width: u32) {
@@ -44,9 +44,9 @@ impl BuiltOp for HostKvMissCopy {
         self.config.rank_step(&batch.decode_kv_lens(), self.verify_width, self.row_bytes, self.layers).io_bytes > 0.0
     }
     /// The Input of the copy that runs: the one `eval` records when inactive has no bytes.
-    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<SlotLaunches> {
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
         let (mut metrics, mut inputs) = ([LeafMetrics::ZERO], Vec::new());
         self.eval(batch, true, &mut Evaluator::with_inputs(&mut metrics, &mut inputs));
-        Some(SlotLaunches { inputs, repeat: 1, restricted_backends: Vec::new() })
+        Some(OpLaunches::of(inputs))
     }
 }

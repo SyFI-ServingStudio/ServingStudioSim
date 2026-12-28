@@ -16,7 +16,7 @@ use kernel::kernels::{
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge, SlotInput};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{BuiltOp, OpDescription, SlotLaunches};
+use crate::{BuiltOp, OpDescription, OpLaunches};
 
 /// The layer's role in the candidate-block scheme (writes candidates, reads them, or neither).
 pub type CandidateRole = DeepseekV41CandidateRole;
@@ -137,8 +137,8 @@ impl BuiltOp for BuiltPagedTokenIndexerOp {
     fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
         !self.launches(batch)[slot].is_empty()
     }
-    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<SlotLaunches> {
-        Some(SlotLaunches { inputs: self.launches(batch).swap_remove(slot), repeat: 1, restricted_backends: Vec::new() })
+    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of(self.launches(batch).swap_remove(slot)))
     }
 }
 
@@ -251,7 +251,7 @@ impl BuiltOp for BuiltChunkedTokenIndexerOp {
     fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
         !self.launches(batch)[slot].is_empty()
     }
-    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<SlotLaunches> {
-        Some(SlotLaunches { inputs: self.launches(batch).swap_remove(slot), repeat: 1, restricted_backends: Vec::new() })
+    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of(self.launches(batch).swap_remove(slot)))
     }
 }

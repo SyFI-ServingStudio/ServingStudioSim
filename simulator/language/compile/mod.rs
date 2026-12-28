@@ -40,7 +40,7 @@ pub use crate::compile::blocks::{ScheduleResult, ScheduledCall, StreamSummary};
 use crate::dsl::{self, async_scope_of, CallKind, Extent, Recording, Scope};
 use crate::compile::listing::ProgramListing;
 use crate::workspace::{Workspace, WorkspaceParams, WorkspaceQuery};
-use crate::op_description::{BuiltOp, SlotLaunches};
+use crate::op_description::{BuiltOp, OpLaunches};
 
 /// Which identical layers merge into one `Scale{n}`. Changes only the cost tree's shape (slot count, names, order), not the price: a Sum
 /// does not depend on order.
@@ -60,6 +60,8 @@ pub struct CompiledProgram {
     /// The batch paths that calls and predicates use, without duplicates.
     batch_paths: Vec<BatchPath>,
     tree: CostTree,
+    /// How often the op's own subtree repeats each slot, by slot.
+    slot_repeats: Vec<u32>,
     flat_cost_nodes: Vec<FlatCostNode>,
     /// The recorded calls each slot prices, by slot.
     slot_origins: Vec<SlotOrigin>,
@@ -72,6 +74,24 @@ pub struct CompiledProgram {
     listing: Option<ProgramListing>,
 }
 
+/// What one slot launches in one iteration: `inputs` one after another, and the whole group `repeat` times (the `Scale{n}` of the op's own
+/// cost tree). The slot's metrics are the sum over `inputs` once; the cost tree multiplies them.
+#[derive(Clone)]
+pub struct SlotLaunches {
+    pub inputs: Vec<SlotInput>,
+    pub repeat: u32,
+    own_configs: Vec<(usize, serde_json::Value)>,
+    /// See [`OpLaunches::price_rule`].
+    pub price_rule: Option<&'static str>,
+}
+
+impl SlotLaunches {
+    /// The kernel config of one launch, when it is not the slot's.
+    pub fn own_config(&self, launch: usize) -> Option<&serde_json::Value> {
+        self.own_configs.iter().find(|(index, _)| *index == launch).map(|(_, config)| config)
+    }
+}
+
 struct CompiledOpCall {
     built_op: Arc<dyn BuiltOp>,
     /// Each predicate with the batch it looks at (an index into [`CompiledProgram::batch_paths`]).
@@ -80,6 +100,7 @@ struct CompiledOpCall {
     /// The slots of an earlier call of the same op on the same batch under the same predicates. The results must be equal, so evaluation
     /// copies them: in a model whose layers differ in a few ops and do not fold, the other ops are still evaluated once per iteration.
     same_as_slots: Option<Range<usize>>,
+    slot_count: usize,
 }
 
 /// A run of consecutive calls.
@@ -108,6 +129,7 @@ struct Compiler<'a> {
     bridge: &'a PerfApiBridge,
     builder: CostTreeBuilder,
     op_calls: Vec<CompiledOpCall>,
+    slot_repeats: Vec<u32>,
     batch_paths: Vec<BatchPath>,
     /// (call name, op fold key) → built op. Calls equal in both share it: each rank of `dsl::per_rank` has its own slots but not its own
     /// copy of the kernels, which saves memory in the build and in every evaluation.
@@ -143,7 +165,7 @@ impl CompiledProgram {
             // The tree only creates slots, folds and counts kernels here; async calls stay in place in the sequence.
             Err(reason) => (rank_scopes(recording), Some(reason)),
         };
-        let mut compiler = Compiler { recording, model_name, folding, backend_defaults, bridge, builder: CostTreeBuilder::new(), op_calls: Vec::new(), batch_paths: Vec::new(),
+        let mut compiler = Compiler { recording, model_name, folding, backend_defaults, bridge, builder: CostTreeBuilder::new(), op_calls: Vec::new(), slot_repeats: Vec::new(), batch_paths: Vec::new(),
             built_ops: HashMap::new(), op_fold_keys: &op_fold_keys, first_slots: HashMap::new(), call_nodes: HashMap::new(), regions_spanning_layers: regions_spanning_layers(recording, &tree_scopes, program_index), tree_scopes };
         let op_call_indices: Vec<usize> = recording.calls.iter().enumerate()
             .filter(|(_, call)| call.program_index == program_index && call.kind == CallKind::Op)
@@ -156,7 +178,7 @@ impl CompiledProgram {
         let flat_cost_nodes = tree.flatten();
         let blocks = block_plan.lower(&compiler.call_nodes);
         let slot_origins = slot_origins(recording, &op_fold_keys, &op_call_indices, &blocks.call_slot_indices(), tree.n_slots());
-        Ok(CompiledProgram { element_count_checks, op_calls: compiler.op_calls, batch_paths: compiler.batch_paths, tree, flat_cost_nodes, slot_origins, program_name: program.to_string(), blocks, needs_blocks,
+        Ok(CompiledProgram { element_count_checks, op_calls: compiler.op_calls, batch_paths: compiler.batch_paths, tree, slot_repeats: compiler.slot_repeats, flat_cost_nodes, slot_origins, program_name: program.to_string(), blocks, needs_blocks,
             listing: listing::is_collecting().then(|| ProgramListing::new(recording, program_index, model_name)) })
     }
 
@@ -213,6 +235,9 @@ impl CompiledProgram {
         self.eval_op_calls(batch, &mut evaluator);
         if let Some(listing) = &self.listing {
             listing.add_run(self, batch, inputs);
+        }
+        if trace::is_auditing() {
+            trace::audit(self, batch, slots);
         }
         self.aggregate(slots, scratch)
     }
@@ -286,8 +311,25 @@ impl CompiledProgram {
         let mut listed = Vec::with_capacity(self.n_slots());
         let (inputs, executed) = self.visit_slots(batch, |built_op, batch, slot| listed.push(slot.and_then(|slot| built_op.slot_launches(batch, slot))));
         listed.into_iter().zip(inputs).zip(executed)
-            .map(|((launches, input), executed)| executed.then(|| launches.unwrap_or_else(|| SlotLaunches { inputs: vec![input], repeat: 1, restricted_backends: Vec::new() })))
+            .zip(&self.slot_repeats)
+            .map(|(((launches, input), executed), &repeat)| executed.then(|| {
+                let OpLaunches { inputs, own_configs, price_rule } = launches.unwrap_or_else(|| OpLaunches::of([input]));
+                SlotLaunches { inputs, repeat, own_configs, price_rule }
+            }))
             .collect()
+    }
+
+    /// Zeroes the slots of the candidates that lose by price ([`BuiltOp::keep_chosen`]); `slots` are priced as if every slot that may run did.
+    pub(crate) fn keep_chosen(&self, batch: &IterationBatch, slots: &mut [LeafMetrics]) {
+        let batches = self.resolve_batches(batch);
+        let mut first_slot = 0;
+        for op_call in &self.op_calls {
+            let own_slots = first_slot..first_slot + op_call.slot_count;
+            first_slot = own_slots.end;
+            if op_call.predicates.iter().all(|(predicate, batch_index)| predicate.is_met(batches[*batch_index])) {
+                op_call.built_op.keep_chosen(batches[op_call.batch_index], &mut slots[own_slots]);
+            }
+        }
     }
 
     /// What each launched slot needs beside its operands ([`BuiltOp::workspace`]). None: it does not launch, or its op does not say, or
@@ -545,10 +587,13 @@ impl Compiler<'_> {
         let first_slot = self.builder.n_slots();
         let node = built_op.compile(&mut self.builder);
         let slots = first_slot..self.builder.n_slots();
+        self.slot_repeats.resize(slots.end, 1);
+        write_repeats(&node, 1, &mut self.slot_repeats);
         let node = if call.include_in_total { node } else { CostNode::Scale { n: 0, child: Box::new(node) } };
         self.call_nodes.insert(call_index, node.clone());
         let batch_index = self.batch_index(&call.batch_path);
         let predicates: Vec<(BatchPredicate, usize)> = call.predicates.iter().map(|(predicate, path)| (predicate.clone(), self.batch_index(path))).collect();
+        let slot_count = slots.len();
         let same_as_slots = match self.first_slots.entry((Arc::as_ptr(&built_op).cast(), batch_index, format!("{predicates:?}"))) {
             Entry::Occupied(first) => Some(first.get().clone()),
             Entry::Vacant(vacant) => {
@@ -556,8 +601,18 @@ impl Compiler<'_> {
                 None
             }
         };
-        self.op_calls.push(CompiledOpCall { built_op, predicates, batch_index, same_as_slots });
+        self.op_calls.push(CompiledOpCall { built_op, predicates, batch_index, same_as_slots, slot_count });
         Ok(node)
+    }
+}
+
+/// Writes how often `node` repeats each slot under it, itself repeated `times` times.
+fn write_repeats(node: &CostNode, times: u32, repeats: &mut [u32]) {
+    match node {
+        CostNode::Leaf(slot) => repeats[*slot] = times,
+        CostNode::Sum(children) | CostNode::Max { children, .. } | CostNode::Parallel { children, .. } => children.iter().for_each(|child| write_repeats(child, times, repeats)),
+        CostNode::Scale { n, child } => write_repeats(child, times * n, repeats),
+        CostNode::Labeled { child, .. } => write_repeats(child, times, repeats),
     }
 }
 

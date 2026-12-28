@@ -167,16 +167,7 @@ impl FlashInferAttentionOp {
                 .into()
         });
 
-        let mut prefill = LeafMetrics::ZERO;
-        for &(prefix_len, append_len) in &input.prefill_chunk_pairs {
-            // `add_fanin` (not `add`) so the aggregated prefill slot carries the
-            // selected backend into `slot_backend` — otherwise it keeps the ZERO
-            // accumulator's NO_BACKEND sentinel and reads as "never executed".
-            prefill.add_fanin(self.prefill.eval(&FlashinferAttnPrefillKernelInput {
-                prefix_len,
-                append_len,
-            }));
-        }
+        let prefill = crate::sum_launches(&*self.prefill, prefill_inputs(&input.prefill_chunk_pairs));
         // The prefill slot is the INV-1 aggregating leaf: its faithful `slot_input`
         // is the whole `(prefix, append)` fan-out it summed over (cloned only when
         // recording — see `Evaluator::push`).
@@ -203,6 +194,18 @@ impl FlashInferAttentionOp {
                 .into()
         });
     }
+}
+
+/// One prefill launch per request.
+pub(crate) fn prefill_inputs(
+    prefill_chunk_pairs: &[(u32, u32)],
+) -> impl Iterator<Item = FlashinferAttnPrefillKernelInput> + '_ {
+    prefill_chunk_pairs
+        .iter()
+        .map(|&(prefix_len, append_len)| FlashinferAttnPrefillKernelInput {
+            prefix_len,
+            append_len,
+        })
 }
 
 // ─── internal helpers (pure; unit-tested without a bridge) ───────────────────

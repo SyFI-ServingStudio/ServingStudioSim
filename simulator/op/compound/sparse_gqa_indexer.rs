@@ -41,6 +41,7 @@
 
 use std::sync::Arc;
 
+use crate::OpLaunches;
 use kernel::bridge::DType;
 use kernel::kernels::sparse_indexer_topk::COOPERATIVE_MAX_ROWS;
 use kernel::kernels::{
@@ -366,16 +367,7 @@ impl SparseGqaIndexerOp {
                 .into()
         });
 
-        let mut metrics = LeafMetrics::ZERO;
-        for &(prefix_len, num_queries) in &plan.prefill_chunks {
-            metrics.add_fanin(
-                self.logits_prefill
-                    .eval(&SparseIndexerLogitsPrefillKernelInput {
-                        num_queries,
-                        prefix_len,
-                    }),
-            );
-        }
+        let metrics = crate::sum_launches(&*self.logits_prefill, prefill_logits_inputs(&plan));
         ev.push(metrics, || {
             AttnPrefillLog {
                 prefill_chunk_pairs: plan.prefill_chunks.clone(),
@@ -411,37 +403,86 @@ impl SparseGqaIndexerOp {
         ev.push(metrics, || expand.clone().into());
     }
 
+    /// The launches of the slots that sum several calls.
+    pub(crate) fn slot_launches(
+        &self,
+        plan: &SparseGqaIndexerPlan,
+        slot: usize,
+    ) -> Option<OpLaunches> {
+        let (backend, slot_kernel, decode, prefill) = match (slot, &self.cooperative_topk) {
+            (2, _) => return Some(OpLaunches::of(prefill_logits_inputs(plan))),
+            (3, Some((decode, prefill))) => (TopkBackend::Cooperative, decode, decode, prefill),
+            (3, None) | (4, Some(_)) => {
+                let decode = &self.topk_decode;
+                (TopkBackend::Persistent, decode, decode, &self.topk_prefill)
+            }
+            _ => return None,
+        };
+        let own_config = |kernel: &Arc<SparseIndexerTopkKernel>| {
+            (!Arc::ptr_eq(kernel, slot_kernel)).then(|| kernel.describe_config())
+        };
+        Some(OpLaunches::on_kernels(
+            topk_calls(plan, backend, decode, prefill)
+                .map(|(kernel, cell)| (topk_input(cell).into(), own_config(kernel))),
+        ))
+    }
+
     /// One top-k leaf: the decode call and the prefill call that chose
     /// `backend`, each through the kernel of its own `next_n`.
     fn push_topk(
         &self,
         plan: &SparseGqaIndexerPlan,
         backend: TopkBackend,
-        decode: &SparseIndexerTopkKernel,
-        prefill: &SparseIndexerTopkKernel,
+        decode: &Arc<SparseIndexerTopkKernel>,
+        prefill: &Arc<SparseIndexerTopkKernel>,
         ev: &mut Evaluator,
     ) {
         let mut metrics = LeafMetrics::ZERO;
-        let mut log = SparseIndexerTopkLog {
-            decode: None,
-            prefill: Vec::new(),
-        };
-        if let Some((chosen, cell)) = plan.decode_topk {
-            if chosen == backend {
-                metrics.add_fanin(decode.eval(&topk_input(cell)));
-                log.decode = Some((cell.batch, cell.context));
-            }
+        for (kernel, cell) in topk_calls(plan, backend, decode, prefill) {
+            metrics.add_fanin(kernel.eval(&topk_input(cell)));
         }
-        if let Some((chosen, prefill_cells)) = &plan.prefill_topk {
-            if *chosen == backend {
-                for &cell in prefill_cells {
-                    metrics.add_fanin(prefill.eval(&topk_input(cell)));
-                    log.prefill.push((cell.batch, cell.context));
-                }
+        ev.push(metrics, || {
+            let cells = |calls: &[TopkCell]| calls.iter().map(|c| (c.batch, c.context)).collect();
+            SparseIndexerTopkLog {
+                decode: plan
+                    .decode_topk
+                    .filter(|(chosen, _)| *chosen == backend)
+                    .map(|(_, cell)| (cell.batch, cell.context)),
+                prefill: plan
+                    .prefill_topk
+                    .as_ref()
+                    .filter(|(chosen, _)| *chosen == backend)
+                    .map_or_else(Vec::new, |(_, calls)| cells(calls)),
             }
-        }
-        ev.push(metrics, || log.into());
+            .into()
+        });
     }
+}
+
+fn prefill_logits_inputs(
+    plan: &SparseGqaIndexerPlan,
+) -> impl Iterator<Item = SparseIndexerLogitsPrefillKernelInput> + '_ {
+    plan.prefill_chunks.iter().map(|&(prefix_len, num_queries)| {
+        SparseIndexerLogitsPrefillKernelInput {
+            num_queries,
+            prefix_len,
+        }
+    })
+}
+
+/// The top-k calls that chose `backend`: decode's, then prefill's, each on the kernel of its own `next_n`.
+fn topk_calls<'a, K>(
+    plan: &'a SparseGqaIndexerPlan,
+    backend: TopkBackend,
+    decode: &'a K,
+    prefill: &'a K,
+) -> impl Iterator<Item = (&'a K, TopkCell)> + 'a {
+    let decode_call = plan.decode_topk.filter(|(chosen, _)| *chosen == backend);
+    let prefill_calls = plan.prefill_topk.iter().filter(move |(chosen, _)| *chosen == backend);
+    decode_call
+        .map(|(_, cell)| (decode, cell))
+        .into_iter()
+        .chain(prefill_calls.flat_map(move |(_, cells)| cells.iter().map(move |&cell| (prefill, cell))))
 }
 
 fn topk_input(cell: TopkCell) -> DsaPersistentTopkDecodeKernelInput {

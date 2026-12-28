@@ -16,7 +16,7 @@ use language::batch::{IterationBatch, RowCountSource};
 use language::config_constants::ConfigConstants;
 use language::dsl::{self, Approximation, Extent, NewOutput, Stash, Tensor};
 use language::math::{MhcMath, OpMath, MHC_POST_MULTIPLIER};
-use crate::{BuiltOp, OpDescription, OperandNames, SingleKernelOp};
+use crate::{BuiltOp, OpDescription, OperandNames, OpLaunches, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceQuery};
 
 /// Where post writes the new streams when it adds the sublayer output to the residual stream.
@@ -423,6 +423,13 @@ impl BuiltOp for BuiltMhcTerminalPostOp {
             return;
         }
         self.op.eval(&MhcTerminalPostInput { num_tokens }, evaluator);
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        batch.resolve_row_count(self.row_count_source) > 0
+    }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        let num_tokens = batch.resolve_row_count(self.row_count_source).max(SPLIT_POST_MIN_TOKENS);
+        Some(OpLaunches::of([MhcRmsNormKernelInput { num_tokens }]).priced_by("the fused post + pre launch's time minus the pre's alone"))
     }
 }
 

@@ -789,7 +789,7 @@ mod tests {
             }
             let Some(launches) = unison.slot_launches(&iteration).swap_remove(topk) else { continue };
             let backends = &durations.measured_backends[topk];
-            assert!(backends.iter().enumerate().all(|(launch, backend)| launches.restricted_to(launch).is_none() || backend == "vllm_cuda"));
+            assert!(backends.iter().enumerate().all(|(launch, backend)| launches.own_config(launch).is_none() || backend == "vllm_cuda"));
             slots_with_several += u32::from(backends.iter().any(|backend| *backend != backends[0]));
             println!("{batch_name:26} {backends:?}");
         }

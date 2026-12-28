@@ -33,6 +33,7 @@
 //! The latent cache append is the caller's: the fork launches it before the
 //! query absorb and the FP8 query quant, not next to the attention.
 
+use std::cell::LazyCell;
 use std::sync::Arc;
 
 use kernel::bridge::DType;
@@ -44,6 +45,7 @@ use kernel::kernels::{
 use kernel::slot_input::{DsaSparseMlaDecodeLog, DsaSparseMlaPrefillLog};
 use kernel::{
     BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe,
+    SlotInput,
 };
 
 const OP_KIND: &str = "glm53_kpool_sparse_mla";
@@ -220,23 +222,68 @@ impl Glm53KpoolSparseMlaOp {
         ])
     }
 
-    /// Push the three slots in compile order (INV-2).
-    pub fn eval(&self, input: &Glm53KpoolSparseMlaInput, ev: &mut Evaluator) {
-        let shape = derive_shape(
+    /// What each slot launches.
+    pub fn launches(&self, input: &Glm53KpoolSparseMlaInput) -> Glm53KpoolSparseMlaLaunches {
+        derive_shape(
             input,
             self.index_topk,
             self.index_kpool,
             self.selected_k,
             self.max_prefill_rows,
         )
-        .unwrap_or_else(|reason| panic!("invalid Glm53KpoolSparseMlaInput: {reason}"));
+        .unwrap_or_else(|reason| panic!("invalid Glm53KpoolSparseMlaInput: {reason}"))
+    }
 
-        let metrics = shape
-            .remap
-            .as_ref()
-            .map_or(LeafMetrics::ZERO, |remap| self.index_remap.eval(remap));
-        ev.push(metrics, || {
-            shape
+    /// Push the three slots in compile order (INV-2).
+    pub fn eval(&self, input: &Glm53KpoolSparseMlaInput, ev: &mut Evaluator) {
+        let launches = self.launches(input);
+        let remap = launches.remap.as_ref();
+        ev.push(
+            remap.map_or(LeafMetrics::ZERO, |remap| self.index_remap.eval(remap)),
+            || launches.slot_input(0, input),
+        );
+        ev.push(
+            crate::sum_launches(&*self.prefill, launches.prefill.iter().cloned()),
+            || launches.slot_input(1, input),
+        );
+        let decode = launches.decode.as_ref();
+        ev.push(
+            decode.map_or(LeafMetrics::ZERO, |decode| self.decode.eval(decode)),
+            || launches.slot_input(2, input),
+        );
+    }
+
+    /// Write zeros, recording the Inputs a running op would.
+    pub fn eval_inactive(
+        &self,
+        input: impl FnOnce() -> Glm53KpoolSparseMlaInput,
+        ev: &mut Evaluator,
+    ) {
+        // Planned once, and only when Inputs are recorded.
+        let planned = LazyCell::new(|| {
+            let input = input();
+            (self.launches(&input), input)
+        });
+        for slot in 0..3 {
+            ev.push(LeafMetrics::ZERO, || planned.0.slot_input(slot, &planned.1));
+        }
+    }
+}
+
+pub struct Glm53KpoolSparseMlaLaunches {
+    pub remap: Option<DsaSparseIndexRemapKernelInput>,
+    /// The attention launches of a prefill-bearing iteration: all rows, in
+    /// order, split at the backend's per-launch row limit.
+    pub prefill: Vec<DsaSparseMlaAttentionKernelInput>,
+    /// The attention query of a decode-only iteration.
+    pub decode: Option<DsaSparseMlaAttentionKernelInput>,
+}
+
+impl Glm53KpoolSparseMlaLaunches {
+    /// The Input slot number `slot` records.
+    fn slot_input(&self, slot: usize, input: &Glm53KpoolSparseMlaInput) -> SlotInput {
+        match slot {
+            0 => self
                 .remap
                 .clone()
                 .unwrap_or(DsaSparseIndexRemapKernelInput {
@@ -244,49 +291,23 @@ impl Glm53KpoolSparseMlaOp {
                     total_valid_count: 0,
                     workspace_query_rows: 0,
                 })
-                .into()
-        });
-
-        let mut metrics = LeafMetrics::ZERO;
-        for launch in &shape.prefill {
-            metrics.add_fanin(self.prefill.eval(launch));
-        }
-        ev.push(metrics, || {
-            DsaSparseMlaPrefillLog {
-                prefill_query_cache_pairs: shape
+                .into(),
+            1 => DsaSparseMlaPrefillLog {
+                prefill_query_cache_pairs: self
                     .prefill
                     .iter()
                     .map(|p| (p.num_queries, p.num_cache_tokens))
                     .collect(),
             }
-            .into()
-        });
-
-        let metrics = shape
-            .decode
-            .as_ref()
-            .map_or(LeafMetrics::ZERO, |decode| self.decode.eval(decode));
-        ev.push(metrics, || {
-            DsaSparseMlaDecodeLog {
+            .into(),
+            _ => DsaSparseMlaDecodeLog {
                 context_lens: input.decode_context_lens.clone(),
                 decode_next_n: 1,
-                projected_context: shape
-                    .decode
-                    .as_ref()
-                    .map_or(0, |decode| decode.num_cache_tokens),
+                projected_context: self.decode.as_ref().map_or(0, |decode| decode.num_cache_tokens),
             }
-            .into()
-        });
+            .into(),
+        }
     }
-}
-
-struct Shape {
-    remap: Option<DsaSparseIndexRemapKernelInput>,
-    /// The attention launches of a prefill-bearing iteration: all rows, in
-    /// order, split at the backend's per-launch row limit.
-    prefill: Vec<DsaSparseMlaAttentionKernelInput>,
-    /// The attention query of a decode-only iteration.
-    decode: Option<DsaSparseMlaAttentionKernelInput>,
 }
 
 /// Valid slots of a causal ramp of `num_queries` rows ending at `num_cache_tokens`,
@@ -405,7 +426,7 @@ fn derive_shape(
     index_kpool: u32,
     selected_k: u32,
     max_prefill_rows: Option<u32>,
-) -> Result<Shape, String> {
+) -> Result<Glm53KpoolSparseMlaLaunches, String> {
     let mut num_rows: u64 = 0;
     let mut total_valid_count: u64 = 0;
     let mut plan = LaunchPlan {
@@ -474,7 +495,7 @@ fn derive_shape(
     } else {
         (num_rows, total_valid_count)
     };
-    Ok(Shape {
+    Ok(Glm53KpoolSparseMlaLaunches {
         prefill,
         remap: (remap_rows > 0).then_some(DsaSparseIndexRemapKernelInput {
             num_queries: remap_rows,

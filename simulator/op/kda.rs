@@ -19,7 +19,7 @@ use language::batch::{IterationBatch, RowCountSource};
 use language::config_constants::ConfigConstants;
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::{OpMath, ShortConvMath};
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SlotLaunches, SingleKernelOp};
+use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, OpLaunches, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceQuery};
 
 /// (heads, head_dim) from the KDA recurrent state [rows, heads, head_dim, head_dim]. The KDA kernel configs take them from here
@@ -265,7 +265,7 @@ impl OpDescription for KdaBetaSigmoidOpDescription {
                 property: "they take beta logits",
             });
         }
-        Ok(Box::new(BuiltKdaBetaSigmoidOp { name, kernel, row_count_source: self.row_count_source, counted: !takes_logits }))
+        Ok(Box::new(BuiltKdaBetaSigmoidOp { name, kernel, row_count_source: self.row_count_source, runs: !takes_logits }))
     }
 }
 
@@ -273,23 +273,22 @@ struct BuiltKdaBetaSigmoidOp {
     name: String,
     kernel: ElementwiseKernel,
     row_count_source: RowCountSource,
-    /// False when the chunk kernel does the sigmoid itself: the slot is still created and evaluated, but compiles to `Scale{0}`.
-    counted: bool,
+    /// False when the chunk kernel does the sigmoid itself: the slot is still created and writes zero.
+    runs: bool,
 }
 
 impl BuiltOp for BuiltKdaBetaSigmoidOp {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        let leaf = builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config());
-        if self.counted { leaf } else { CostNode::Scale { n: 0, child: Box::new(leaf) } }
+        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, ElementwiseKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+        eval_atomic_op(&self.kernel, ElementwiseKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active && self.runs, evaluator);
     }
     fn launches_slot(&self, _batch: &IterationBatch, _slot: usize) -> bool {
-        self.counted
+        self.runs
     }
     fn forwards_input(&self) -> bool {
-        !self.counted
+        !self.runs
     }
 }
 
@@ -370,12 +369,8 @@ impl BuiltOp for BuiltShortConvOp {
         }
     }
     /// A per-sequence prefill slot launches once per prefill sequence; otherwise it is one varlen launch that includes the decode rows.
-    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<SlotLaunches> {
-        (slot == 0 && self.per_sequence).then(|| SlotLaunches {
-            inputs: prefill_lengths(batch).into_iter().map(|sequence_length| GdnCausalConvPrefillKernelInput { batch_size: 1, sequence_length }.into()).collect(),
-            repeat: 1,
-            restricted_backends: Vec::new(),
-        })
+    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<OpLaunches> {
+        (slot == 0 && self.per_sequence).then(|| OpLaunches::of(prefill_lengths(batch).into_iter().map(|sequence_length| GdnCausalConvPrefillKernelInput { batch_size: 1, sequence_length })))
     }
     /// Decode: vLLM `model_executor/layers/mamba/ops/causal_conv1d.py`, `causal_conv1d_update` updates in place.
     fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {

@@ -17,7 +17,7 @@ use kernel::slot_input::OfficialMoeLayersLog;
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge, Probe, SlotInput};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::{eval_atomic_op, sum_launches, BuiltOp, OpDescription, OpLaunches};
 use std::sync::Arc;
 
 /// A launch's specialization for one range of request counts.
@@ -88,6 +88,9 @@ where
             evaluator.push(LeafMetrics::ZERO, || (self.input)(batch).into());
         }
     }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::on_kernels([((self.input)(batch).into(), Some(self.dispatch.config(batch.request_count)))]))
+    }
 }
 
 /// The FFN launches of consecutive layers. They use the same kernel but this batch hits a different number of distinct experts in
@@ -134,19 +137,41 @@ impl BuiltOp for BuiltMoeOp {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let batch_size = batch.request_count;
-        let history_tokens = if self.layers.depends_on_history { batch.decode_requests[0].kv_len } else { 0 };
-        let distinct_experts_by_layer = &self.layers.distinct_experts[batch_size as usize - 1];
-        let mut average = LeafMetrics::ZERO;
-        if active {
-            for &distinct_experts in distinct_experts_by_layer {
-                average.add_fanin(self.kernel.eval(&OfficialTargetMoeKernelInput { batch_size, history_tokens, distinct_experts }));
-            }
-            average.scale(1.0 / distinct_experts_by_layer.len() as f32);
-        }
-        evaluator.push(average, || {
-            OfficialMoeLayersLog { batch_size, first_layer: self.layers.first_layer, history_tokens, distinct_experts_by_layer: distinct_experts_by_layer.clone() }.into()
-        });
+        let metrics = if active {
+            let distinct_experts = self.distinct_experts(batch);
+            let mut average = sum_launches(&self.kernel, distinct_experts.iter().map(|&distinct_experts| self.launch(batch, distinct_experts)));
+            average.scale(1.0 / distinct_experts.len() as f32);
+            average
+        } else {
+            LeafMetrics::ZERO
+        };
+        evaluator.push(metrics, || OfficialMoeLayersLog {
+            batch_size: batch.request_count,
+            first_layer: self.layers.first_layer,
+            history_tokens: self.history_tokens(batch),
+            distinct_experts_by_layer: self.distinct_experts(batch).to_vec(),
+        }.into());
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        batch.request_count > 0
+    }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        let distinct_experts = self.distinct_experts(batch);
+        let mean = distinct_experts.iter().sum::<u32>().div_ceil(distinct_experts.len() as u32);
+        Some(OpLaunches::of([self.launch(batch, mean)]).priced_by("the mean of the layers' launches, each at its own distinct expert count"))
+    }
+}
+
+impl BuiltMoeOp {
+    /// How many distinct experts each layer hits; empty without requests.
+    fn distinct_experts(&self, batch: &IterationBatch) -> &[u32] {
+        (batch.request_count as usize).checked_sub(1).map_or(&[], |index| &self.layers.distinct_experts[index])
+    }
+    fn history_tokens(&self, batch: &IterationBatch) -> u32 {
+        if self.layers.depends_on_history { batch.decode_requests.first().map_or(0, |request| request.kv_len) } else { 0 }
+    }
+    fn launch(&self, batch: &IterationBatch, distinct_experts: u32) -> OfficialTargetMoeKernelInput {
+        OfficialTargetMoeKernelInput { batch_size: batch.request_count, history_tokens: self.history_tokens(batch), distinct_experts }
     }
 }
 

@@ -11,8 +11,8 @@ use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use crate::kda::ShortConvWeight;
 use language::math::OpMath;
-use crate::{BuiltOp, OpDescription, OperandNames, SingleKernelOp};
-use crate::compound::gdn_prefill::{GdnPrefillOp, GdnPrefillOpConfig, GdnPrefillOpInput};
+use crate::{BuiltOp, OpDescription, OperandNames, OpLaunches, SingleKernelOp};
+use crate::compound::gdn_prefill::{causal_conv_inputs, GdnPrefillOp, GdnPrefillOpConfig, GdnPrefillOpInput};
 use kernel::kernels::{GdnCausalConvPrefillKernelConfig, GdnCausalConvPrefillSpec, GdnChunkDeltaRuleKernelConfig, GdnChunkDeltaRuleKernelInput, GdnChunkDeltaRuleSpec};
 use kernel::kernels::{GdnPrefillPostConvKernelConfig, GdnPrefillPostConvKernelInput, GdnPrefillPostConvSpec};
 use kernel::kernels::{
@@ -259,15 +259,21 @@ struct BuiltGdnPrefillOp {
     conv_runs_decode_rows: bool,
 }
 
+impl BuiltGdnPrefillOp {
+    fn input(&self, batch: &IterationBatch) -> GdnPrefillOpInput {
+        GdnPrefillOpInput {
+            sequence_lengths: batch.prefill_chunk_pairs.iter().map(|&(_, appended_tokens)| appended_tokens).collect(),
+            decode_rows: if self.conv_runs_decode_rows { batch.decode_request_count() } else { 0 },
+        }
+    }
+}
+
 impl BuiltOp for BuiltGdnPrefillOp {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         self.op.compile(builder)
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let input = GdnPrefillOpInput {
-            sequence_lengths: batch.prefill_chunk_pairs.iter().map(|&(_, appended_tokens)| appended_tokens).collect(),
-            decode_rows: if self.conv_runs_decode_rows { batch.decode_request_count() } else { 0 },
-        };
+        let input = self.input(batch);
         if active {
             return self.op.eval(&input, evaluator);
         }
@@ -281,6 +287,10 @@ impl BuiltOp for BuiltGdnPrefillOp {
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         batch.prefill_token_count() > 0
+    }
+    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<OpLaunches> {
+        let input = self.input(batch);
+        (slot == 0).then(|| OpLaunches::of(causal_conv_inputs(&input.sequence_lengths, input.decode_rows)))
     }
 }
 

@@ -254,7 +254,8 @@ fn compare_type(tag: &str) {
         if deployment.reads_an_unpublished_capture() {
             println!("note: {name}: not built, its capture is not published: {:?}", deployment.presets);
         } else {
-            compare(&mut golden, name, deployment);
+            let (_, unexplained) = language::compile::trace::audit_launches(|| compare(&mut golden, name, deployment));
+            assert!(unexplained.is_empty(), "{name}: the launches these slots state do not add up to their price: {unexplained:#?}");
         }
     }
     golden.finish();

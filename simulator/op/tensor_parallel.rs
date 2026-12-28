@@ -19,7 +19,7 @@ use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Approximation, Extent, NewOutput, Tensor};
 use crate::communication::{mnnvl_all_reduce_workspace, CommunicationGroup};
 use crate::moe_ep::ExpertParallelGroup;
-use crate::{eval_atomic_op, BuiltOp, OpDescription, SingleKernelOp};
+use crate::{eval_atomic_op, sum_launches, BuiltOp, OpDescription, OpLaunches, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceQuery};
 
 /// How many rows each rank contributes to a communication.
@@ -44,17 +44,24 @@ impl RowsPerRank {
     }
 }
 
-/// One collective; when a rank's rows exceed the per-launch limit it takes k launches of ceil(rows / k) rows per rank. The Input
-/// records the rows before splitting.
+/// The launches of one collective: when a rank's rows exceed the per-launch limit, k of ceil(rows / k) rows per rank.
+fn split_launches(input: &MoeEpCollectiveKernelInput, max_rank_tokens_per_launch: Option<u32>) -> Vec<MoeEpCollectiveKernelInput> {
+    let largest = input.per_rank_tokens.iter().copied().max().unwrap_or(0);
+    let count = max_rank_tokens_per_launch.map_or(1, |limit| largest.div_ceil(limit).max(1));
+    vec![MoeEpCollectiveKernelInput { per_rank_tokens: input.per_rank_tokens.iter().map(|rows| rows.div_ceil(count)).collect() }; count as usize]
+}
+
+/// One collective in [`split_launches`]. The Input records the rows before splitting.
 fn eval_in_launches<K: Probe<Input = MoeEpCollectiveKernelInput>>(kernel: &K, input: MoeEpCollectiveKernelInput, max_rank_tokens_per_launch: Option<u32>,
     active: bool, evaluator: &mut Evaluator) {
-    let largest = input.per_rank_tokens.iter().copied().max().unwrap_or(0);
-    let launches = max_rank_tokens_per_launch.map_or(1, |limit| largest.div_ceil(limit).max(1));
-    if !active || launches == 1 {
-        return eval_atomic_op(kernel, input, active, evaluator);
+    let mut metrics = LeafMetrics::ZERO;
+    if active {
+        let launches = split_launches(&input, max_rank_tokens_per_launch);
+        metrics = kernel.eval(&launches[0]);
+        if launches.len() > 1 {
+            metrics.scale(launches.len() as f32);
+        }
     }
-    let mut metrics = kernel.eval(&MoeEpCollectiveKernelInput { per_rank_tokens: input.per_rank_tokens.iter().map(|rows| rows.div_ceil(launches)).collect() });
-    metrics.scale(launches as f32);
     evaluator.push(metrics, || input.into());
 }
 
@@ -136,6 +143,9 @@ impl BuiltOp for BuiltRowAllGatherOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         eval_in_launches(&self.kernel, self.rows_per_rank.resolve(batch, self.rank_count), self.max_rank_tokens_per_launch, active, evaluator);
     }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of(split_launches(&self.rows_per_rank.resolve(batch, self.rank_count), self.max_rank_tokens_per_launch)))
+    }
 }
 
 /// Sums every rank's partial output over all rows and splits it by row to the ranks: partial is [all rows, width]; returns this rank's rows
@@ -192,6 +202,9 @@ impl BuiltOp for BuiltRowReduceScatterOp {
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         eval_in_launches(&self.kernel, self.rows_per_rank.resolve(batch, self.rank_count), self.max_rank_tokens_per_launch, active, evaluator);
+    }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of(split_launches(&self.rows_per_rank.resolve(batch, self.rank_count), self.max_rank_tokens_per_launch)))
     }
 }
 
@@ -391,34 +404,41 @@ struct BuiltCopyPrefixesOp {
     cache_parts: Vec<KvCachePart>,
 }
 
+impl BuiltCopyPrefixesOp {
+    /// The bytes each peer sends for one request's prefix.
+    fn bytes(&self, prefix_tokens: u32) -> u64 {
+        let ranks_sharing = match self.kernel.config.operation {
+            FixedCollectiveOp::AllGather => u64::from(self.kernel.config.num_gpus),
+            _ => 1,
+        };
+        self.cache_parts.iter().map(|part| part.one_copy_bytes_at(u64::from(prefix_tokens))).sum::<u64>().div_ceil(ranks_sharing)
+    }
+    /// Each request's bytes, in pieces no larger than one launch takes.
+    fn launches<'a>(&'a self, batch: &'a IterationBatch) -> impl Iterator<Item = FixedCollectiveKernelInput> + 'a {
+        let piece = if self.kernel.config.operation == FixedCollectiveOp::AllGather { MAX_ALL_GATHER_BYTES } else { u64::MAX };
+        batch.prefill_chunk_pairs.iter().flat_map(move |&(prefix_tokens, _)| {
+            let bytes = self.bytes(prefix_tokens);
+            (0..bytes.div_ceil(piece)).map(move |index| FixedCollectiveKernelInput { bytes_per_peer: piece.min(bytes - index * piece) })
+        })
+    }
+}
+
 impl BuiltOp for BuiltCopyPrefixesOp {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let (ranks_sharing, piece) = match self.kernel.config.operation {
-            FixedCollectiveOp::AllGather => (u64::from(self.kernel.config.num_gpus), MAX_ALL_GATHER_BYTES),
-            _ => (1, u64::MAX),
-        };
-        let bytes = |prefix_tokens: u32| self.cache_parts.iter().map(|part| part.one_copy_bytes_at(u64::from(prefix_tokens))).sum::<u64>().div_ceil(ranks_sharing);
-        let mut total = LeafMetrics::ZERO;
-        if active {
-            for &(prefix_tokens, _) in &batch.prefill_chunk_pairs {
-                let mut left = bytes(prefix_tokens);
-                while left > 0 {
-                    let bytes_per_peer = left.min(piece);
-                    total.add_fanin(self.kernel.eval(&FixedCollectiveKernelInput { bytes_per_peer }));
-                    left -= bytes_per_peer;
-                }
-            }
-        }
+        let total = if active { sum_launches(&self.kernel, self.launches(batch)) } else { LeafMetrics::ZERO };
         evaluator.push(total, || {
-            let bytes_per_peer = batch.prefill_chunk_pairs.iter().map(|&(prefix_tokens, _)| bytes(prefix_tokens)).sum();
+            let bytes_per_peer = batch.prefill_chunk_pairs.iter().map(|&(prefix_tokens, _)| self.bytes(prefix_tokens)).sum();
             FixedCollectiveKernelInput { bytes_per_peer }.into()
         });
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
-        batch.prefill_chunk_pairs.iter().any(|&(prefix_tokens, _)| self.cache_parts.iter().any(|part| part.one_copy_bytes_at(u64::from(prefix_tokens)) > 0))
+        self.launches(batch).next().is_some()
+    }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of(self.launches(batch)))
     }
 }
 
@@ -478,18 +498,26 @@ struct BuiltInKernelExchangeOp {
     sync_ms: f32,
 }
 
+impl BuiltInKernelExchangeOp {
+    /// Rows per rank of the all-gather with the same bytes.
+    fn gathered_rows(&self, batch: &IterationBatch) -> u32 {
+        let bytes = u64::from(batch.resolve_row_count(self.row_count_source)) * self.row_bytes;
+        u32::try_from(bytes.div_ceil(self.gather_row_bytes)).unwrap_or(u32::MAX).max(1)
+    }
+    fn gather(&self, rows: u32) -> MoeEpCollectiveKernelInput {
+        MoeEpCollectiveKernelInput { per_rank_tokens: vec![rows; self.rank_count as usize] }
+    }
+}
+
 impl BuiltOp for BuiltInKernelExchangeOp {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let bytes = u64::from(batch.resolve_row_count(self.row_count_source)) * self.row_bytes;
-        let rows_per_rank = u32::try_from(bytes.div_ceil(self.gather_row_bytes)).unwrap_or(u32::MAX).max(1);
-        let gather = |rows: u32| MoeEpCollectiveKernelInput { per_rank_tokens: vec![rows; self.rank_count as usize] };
         let mut metrics = LeafMetrics::ZERO;
         if active {
-            metrics = self.kernel.eval(&gather(rows_per_rank));
-            let one_row = self.kernel.eval(&gather(1));
+            metrics = self.kernel.eval(&self.gather(self.gathered_rows(batch)));
+            let one_row = self.kernel.eval(&self.gather(1));
             metrics.coverage |= one_row.coverage;
             let (full_ms, launch_ms) = (metrics.m.time_ms, one_row.m.time_ms);
             let time_ms = (full_ms - launch_ms).max(0.0) + self.sync_ms;
@@ -498,7 +526,10 @@ impl BuiltOp for BuiltInKernelExchangeOp {
             }
             metrics.m.time_ms = time_ms;
         }
-        evaluator.push(metrics, || gather(rows_per_rank).into());
+        evaluator.push(metrics, || self.gather(self.gathered_rows(batch)).into());
+    }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of([self.gather(self.gathered_rows(batch))]).priced_by("this all-gather's time minus the same at one row, plus the measured cross-rank wait"))
     }
 }
 
@@ -578,6 +609,8 @@ struct BuiltTensorParallelAllReduceOp {
 }
 
 impl BuiltTensorParallelAllReduceOp {
+    /// Without an NCCL slot the deployment said that every step fits the fused kernel. A step that does not is still priced by it, marked
+    /// as extrapolated, since the kernel's grid ends at the same limit.
     fn uses_fused(&self, rows: u32) -> bool {
         self.fused.is_some() && (rows <= self.max_fused_rows || self.nccl.is_none())
     }
