@@ -41,8 +41,6 @@ use crate::model::llama3::config::DenseParallel;
 use crate::model::llama3::config::DenseTpParallel;
 use crate::model::llama3::config::DpAttnTpFfnParallel;
 use crate::model::llama3::config::{DenseWeightPlacement, ModelCfg};
-use crate::model::mimo_v2::config::MimoV2ModelCfg;
-use crate::model::mimo_v2::config::MimoV2VllmParallel;
 use crate::model::qwen36_local::config::{Qwen36LocalParallel, Qwen36ModelCfg};
 use crate::model::qwen3_moe::config::MoeModelCfg;
 use crate::model::qwen3_moe::config::Qwen3AttnParallel;
@@ -933,61 +931,6 @@ fn glm53_flash_model_and_demand(
     // Ordinary decode: one row per request, so a verify block is one token.
     let demand = source.demand(0..routed_layers as usize, 1)?;
     Ok((model_cfg, demand))
-}
-
-pub(crate) fn mimo_v2_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<MimoV2ModelCfg, MimoV2VllmParallel, ExpertDemand>> {
-    let IterArchSel::MimoV2VllmFp8SwaMoe {
-        model: model_spec,
-        tp_size,
-        max_model_len,
-        routing,
-        routing_seed,
-        expert_popularity_file,
-        token_corpus_file,
-        cudagraph_capture_sizes,
-    } = sel
-    else {
-        bail!("{sel:?} is not mimo_v2_vllm_fp8_swa_moe");
-    };
-    if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
-        bail!(
-            "MiMo-V2 architecture rejects num_layers/sim_num_layers overrides; the exact \
-             global/sliding-window and dense/MoE layer schedule is required"
-        );
-    }
-    anyhow::ensure!(
-        model_spec.fp8,
-        "MiMo-V2: set fp8: true (the checkpoint's linears are block FP8)"
-    );
-    let model_cfg = MimoV2ModelCfg::from_json(Path::new(&model_spec.model_config))
-        .context("loading MiMo-V2 config")?;
-    let source = ExpertDemandSource {
-        kind: *routing,
-        seed: *routing_seed,
-        num_experts: model_cfg.n_routed_experts,
-        experts_per_token: model_cfg.num_experts_per_tok,
-        ep_size: *tp_size,
-        expert_popularity_file: expert_popularity_file.as_deref(),
-        token_corpus_file: token_corpus_file.as_deref(),
-        num_routed_layers: model_cfg.num_moe_layers(),
-    };
-    // Ordinary decode: one row per request, so a verify block is one token.
-    let demand = source.demand(0..model_cfg.num_moe_layers() as usize, 1)?;
-    let parallel = MimoV2VllmParallel {
-        tp_size: *tp_size,
-        max_model_len: *max_model_len,
-        gpu_name: gpu.to_string(),
-        cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
-    };
-    Ok(ArchInputs {
-        model: model_cfg,
-        parallel,
-        demand,
-        weights: None,
-    })
 }
 
 

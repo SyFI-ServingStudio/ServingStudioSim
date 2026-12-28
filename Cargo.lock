@@ -2270,6 +2270,8 @@ dependencies = [
  "anyhow",
  "engine",
  "model-testing",
+ "schema-derive",
+ "serde",
  "serde_json",
 ]
 

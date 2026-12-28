@@ -3,7 +3,10 @@
 //! Each sublayer's output is summed over the TP group, added to the residual and normalized for the next sublayer: one launch while the
 //! rows fit the fused kernel's limit, separate launches above it (vLLM's `allreduce_rms` pass). The embedding ends in the same boundary,
 //! since each rank only looks up its own part of the vocabulary.
+//!
+//! From a config to its forward: `arch.type` → the file of that name in [`archs`] → [`build`].
 
+pub mod archs;
 pub mod config;
 
 use crate::config::{MimoV2AttnShape, MimoV2ModelCfg};
