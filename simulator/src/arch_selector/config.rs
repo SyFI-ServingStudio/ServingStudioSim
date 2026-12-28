@@ -33,7 +33,7 @@ use schema_derive::ProviderSchema;
 pub use engine::model::spec::{ModelSpec, RoutingKind};
 use engine::model::spec::{ArchParams, MARGINAL_ROUTING_KINDS, ROUTING_KINDS};
 
-use crate::model::{glm52, qwen35};
+use crate::model::{glm52, inkling, qwen35};
 use crate::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpCacheDtype};
 
 // ── iter-wise contract (unified, pd) ────────────────────────────────────────
@@ -1523,55 +1523,7 @@ pub enum IterArchSel {
         layer_context_parallel: bool,
     },
     Glm52SglangNvfp4TpDsaMoe(glm52::archs::Glm52SglangNvfp4TpDsaMoe),
-    /// Inkling's ModelOpt NVFP4 checkpoints (`thinkingmachines/Inkling-NVFP4`,
-    /// `Inkling-Small-NVFP4`) under the vLLM fork's TP group: TP attention,
-    /// dense FFN and sink experts, replicated router, routed experts EP = TP
-    /// or MoE TP, and every sublayer closed by the Lamport RS + sconv + AG +
-    /// norm call.
-    InklingVllmNvfp4RelAttnMoe {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Tensor-parallel rank count (at least 2: the Lamport boundary).
-        #[serde(default = "default_glm52_nvfp4_parallel_size")]
-        #[param(default = 4, cache_key)]
-        tp_size: u16,
-        /// vLLM `--enable-expert-parallel`. On, each rank owns
-        /// `n_routed_experts / tp_size` whole experts (EP = TP). Off, each rank
-        /// owns every expert, sliced on the intermediate axis (MoE TP).
-        #[serde(default = "default_glm53_flash_enable_expert_parallel")]
-        #[param(default = true, cache_key)]
-        enable_expert_parallel: bool,
-        /// Configured context cap: the global layers' FA4 split count. It is
-        /// also part of every attention layer's kernel config, local layers
-        /// included (their context axis stops at it), and each request's
-        /// context is validated against it.
-        #[serde(default = "default_glm53_flash_max_model_len")]
-        #[param(default = 8192, cache_key)]
-        max_model_len: u32,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token expert routes from a `token_corpus` pass, as a
-        /// manifest path. Requires `routing = corpus`. Its layer axis is the
-        /// MoE layers; the BF16-expert layers and the NVFP4 ones each fold
-        /// their own slice.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// vLLM `--cudagraph-capture-sizes`. Every kernel but attention runs
-        /// on the token count padded up to the next captured size; attention
-        /// on a uniform-decode step runs at the padded request count. The
-        /// sizes also decide whether the sink experts overlap the routed call
-        /// (FULL-graph decode or eager steps only). Empty: no padding (eager).
-        #[serde(default)]
-        cudagraph_capture_sizes: Vec<u32>,
-    },
+    InklingVllmNvfp4RelAttnMoe(inkling::archs::InklingVllmNvfp4RelAttnMoe),
     /// MiMo-V2's FP8 checkpoints (`XiaomiMiMo/MiMo-V2.6-Flash-RL`) under
     /// vLLM's TP group: TP attention over global and sliding-window layers
     /// (FA4 DiffKV), replicated router, routed MXFP4 experts EP = TP with BF16
@@ -2429,6 +2381,7 @@ impl IterArchSel {
             Self::Glm52VllmNvfp4DpAttnDsaMoe(arch) => arch.model(),
             Self::Glm53VllmNvfp4DpAttnEpMoeDflash2(arch) => arch.model(),
             Self::Glm53VllmNvfp4DsaMoeDflash2(arch) => arch.model(),
+            Self::InklingVllmNvfp4RelAttnMoe(arch) => arch.model(),
             Self::Qwen36Local { model, .. }
             | Self::Llama3Dense { model }
             | Self::Llama3DenseTp { model, .. }
@@ -2452,7 +2405,6 @@ impl IterArchSel {
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoe { model, .. }
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { model, .. }
             | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { model, .. }
-            | Self::InklingVllmNvfp4RelAttnMoe { model, .. }
             | Self::MimoV2VllmFp8SwaMoe { model, .. }
             | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { model, .. }
             | Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { model, .. }
@@ -2484,6 +2436,7 @@ impl IterArchSel {
             Self::Glm52VllmNvfp4DpAttnDsaMoe(arch) => arch.max_model_len(),
             Self::Glm53VllmNvfp4DpAttnEpMoeDflash2(arch) => arch.max_model_len(),
             Self::Glm53VllmNvfp4DsaMoeDflash2(arch) => arch.max_model_len(),
+            Self::InklingVllmNvfp4RelAttnMoe(arch) => arch.max_model_len(),
             Self::Glm53FlashVllmFp8KdaDsaMoe { max_model_len, .. }
             | Self::Glm53FlashVllmFp8PpKdaDsaMoe { max_model_len, .. }
             | Self::Glm53FlashVllmFp8DpAttnEpMoe { max_model_len, .. }
@@ -2492,7 +2445,6 @@ impl IterArchSel {
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoe { max_model_len, .. }
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { max_model_len, .. }
             | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { max_model_len, .. }
-            | Self::InklingVllmNvfp4RelAttnMoe { max_model_len, .. }
             | Self::MimoV2VllmFp8SwaMoe { max_model_len, .. }
             | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { max_model_len, .. }
             | Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { max_model_len, .. }

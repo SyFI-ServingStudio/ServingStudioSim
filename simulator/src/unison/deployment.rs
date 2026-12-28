@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, Context, Result};
 use engine::model::spec::BUILD_CONTEXT;
 
 use crate::arch_selector::inputs as arch_build;
@@ -28,7 +28,7 @@ use crate::model::glm53_flash::dp_ep::moe::{MoeExchange, MoeKernelPath};
 use crate::model::iterwise::UnisonIterwiseModel;
 use crate::model::qwen3_moe::layerwise::{UnisonQwen3AttnLayerwiseModel, UnisonQwen3FfnLayerwiseModel};
 use crate::model::{
-    ergo, glm53_flash, inkling, kimi_k31, llama3, mimo_v2, minimax_m4, qwen36_local, qwen3_moe,
+    ergo, glm53_flash, kimi_k31, llama3, mimo_v2, minimax_m4, qwen36_local, qwen3_moe,
     qwen4_exp,
 };
 
@@ -71,11 +71,7 @@ pub fn iterwise(sel: &IterArchSel, step_tokens: Option<u32>, gpu: &str, name: &s
             Arc::new(qwen36_local::build(name, &model, &parallel, &demand, bridge).context(BUILD_CONTEXT)?)
         }
         IterArchSel::Qwen35VllmNvfp4GdnDense(arch) => Arc::new(arch.build(name, gpu, bridge)?),
-        IterArchSel::InklingVllmNvfp4RelAttnMoe { .. } => {
-            let ArchInputs { model, parallel, demand, .. } = arch_build::inkling_inputs(sel, gpu)?;
-            ensure!(parallel.tp_size >= 2, "Inkling needs tp_size >= 2: only its fused tensor-parallel boundaries are modelled");
-            Arc::new(inkling::build(name, &model, &parallel, &demand, bridge).context(BUILD_CONTEXT)?)
-        }
+        IterArchSel::InklingVllmNvfp4RelAttnMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::MimoV2VllmFp8SwaMoe { .. } => {
             let ArchInputs { model, parallel, demand, .. } = arch_build::mimo_v2_inputs(sel, gpu)?;
             Arc::new(mimo_v2::build(name, &model, &parallel, &demand, bridge).context(BUILD_CONTEXT)?)

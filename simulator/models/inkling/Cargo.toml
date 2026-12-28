@@ -10,6 +10,8 @@ publish = false
 anyhow = "1"
 cost-tree = { path = "../../cost-tree" }
 engine = { path = "../../engine" }
+schema-derive = { path = "../../schema-derive" }
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]

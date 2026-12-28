@@ -37,8 +37,6 @@ use crate::model::glm53_flash::dp_ep::config as glm53_flash_dp_ep_config;
 use crate::model::glm53_flash::dp_ep::config::Glm53FlashDflash2Kernels;
 use crate::model::glm53_flash::tp::pipeline;
 use crate::model::glm53_flash::tp::pipeline::Glm53FlashVllmFp8PpParallel;
-use crate::model::inkling::config::{InklingExpertDemand, InklingVllmParallel};
-use crate::model::inkling::config::{InklingExpertPrecision, InklingModelCfg};
 use crate::model::llama3::config::DenseParallel;
 use crate::model::llama3::config::DenseTpParallel;
 use crate::model::llama3::config::DpAttnTpFfnParallel;
@@ -935,72 +933,6 @@ fn glm53_flash_model_and_demand(
     // Ordinary decode: one row per request, so a verify block is one token.
     let demand = source.demand(0..routed_layers as usize, 1)?;
     Ok((model_cfg, demand))
-}
-
-pub(crate) fn inkling_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<InklingModelCfg, InklingVllmParallel, InklingExpertDemand>> {
-    let IterArchSel::InklingVllmNvfp4RelAttnMoe {
-        model: model_spec,
-        tp_size,
-        enable_expert_parallel,
-        max_model_len,
-        routing,
-        routing_seed,
-        expert_popularity_file,
-        token_corpus_file,
-        cudagraph_capture_sizes,
-    } = sel
-    else {
-        bail!("{sel:?} is not inkling_vllm_nvfp4_rel_attn_moe");
-    };
-    if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
-        bail!(
-            "Inkling architecture rejects num_layers/sim_num_layers overrides; the exact \
-             local/global and dense/MoE layer schedule is required"
-        );
-    }
-    anyhow::ensure!(
-        !model_spec.fp8,
-        "Inkling NVFP4: set fp8: false (the checkpoint is ModelOpt NVFP4)"
-    );
-    let model_cfg = InklingModelCfg::from_json(Path::new(&model_spec.model_config))
-        .context("loading Inkling config")?;
-    let source = ExpertDemandSource {
-        kind: *routing,
-        seed: *routing_seed,
-        num_experts: model_cfg.n_routed_experts,
-        experts_per_token: model_cfg.num_experts_per_tok,
-        ep_size: if *enable_expert_parallel { *tp_size } else { 1 },
-        expert_popularity_file: expert_popularity_file.as_deref(),
-        token_corpus_file: token_corpus_file.as_deref(),
-        num_routed_layers: model_cfg.num_moe_layers(),
-    };
-    // Ordinary decode: one row per request, so a verify block is one token.
-    let demand_for = |precision: InklingExpertPrecision| -> Result<Option<ExpertDemand>> {
-        model_cfg
-            .moe_layer_range(precision)?
-            .map(|layers| source.demand(layers, 1))
-            .transpose()
-    };
-    let demand = InklingExpertDemand {
-        nvfp4: demand_for(InklingExpertPrecision::Nvfp4)?,
-        bf16: demand_for(InklingExpertPrecision::Bf16)?,
-    };
-    let parallel = InklingVllmParallel {
-        tp_size: *tp_size,
-        enable_expert_parallel: *enable_expert_parallel,
-        max_model_len: *max_model_len,
-        gpu_name: gpu.to_string(),
-        cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
-    };
-    Ok(ArchInputs {
-        model: model_cfg,
-        parallel,
-        demand,
-        weights: None,
-    })
 }
 
 pub(crate) fn mimo_v2_inputs(
