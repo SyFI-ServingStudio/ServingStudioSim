@@ -45,7 +45,6 @@ use crate::model::llama3::config::DpAttnTpFfnParallel;
 use crate::model::llama3::config::{DenseWeightPlacement, ModelCfg};
 use crate::model::mimo_v2::config::MimoV2ModelCfg;
 use crate::model::mimo_v2::config::MimoV2VllmParallel;
-use crate::model::qwen36_local::config::{Qwen36LocalParallel, Qwen36ModelCfg};
 use crate::model::qwen3_moe::config::MoeModelCfg;
 use crate::model::qwen3_moe::config::Qwen3AttnParallel;
 use crate::model::qwen3_moe::config::Qwen3FfnMoeParallel;
@@ -139,43 +138,6 @@ pub(crate) fn dense_tp_inputs(
         parallel,
         demand: (),
         weights,
-    })
-}
-
-pub(crate) fn qwen36_local_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<Qwen36ModelCfg, Qwen36LocalParallel, RoutingDistribution>> {
-    let IterArchSel::Qwen36Local {
-        model: model_spec,
-        routing,
-        routing_seed,
-        expert_popularity_file,
-    } = sel
-    else {
-        bail!("{sel:?} is not qwen36_local");
-    };
-    let model = Qwen36ModelCfg::from_json(Path::new(&model_spec.model_config), model_spec)
-        .context("loading exact Qwen3.6-35B-A3B FP8 model config")?;
-    // EP1: the single rank owns every expert, so the "local" shard the grouped
-    // GEMM sees is the whole global distribution.
-    let demand = resolve_routing_source(
-        *routing,
-        *routing_seed,
-        model.num_experts.get(),
-        1,
-        model.num_layers,
-        model.top_k,
-        expert_popularity_file.as_deref(),
-    )?;
-    let parallel = Qwen36LocalParallel {
-        gpu_name: gpu.to_string(),
-    };
-    Ok(ArchInputs {
-        model,
-        parallel,
-        demand,
-        weights: None,
     })
 }
 

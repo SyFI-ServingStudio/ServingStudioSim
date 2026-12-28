@@ -33,7 +33,7 @@ use schema_derive::ProviderSchema;
 pub use engine::model::spec::{ModelSpec, RoutingKind};
 use engine::model::spec::{ArchParams, MARGINAL_ROUTING_KINDS, ROUTING_KINDS};
 
-use crate::model::{glm52, qwen35};
+use crate::model::{glm52, qwen35, qwen36_local};
 use crate::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpCacheDtype};
 
 // ── iter-wise contract (unified, pd) ────────────────────────────────────────
@@ -322,26 +322,7 @@ const fn default_fa4_fp8_split32() -> crate::model::dflash2_draft::DraftAttentio
 #[derive(Debug, Clone, Deserialize, ProviderSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IterArchSel {
-    /// Exact text-only Qwen3.6-35B-A3B FP8 execution graph on one local H200.
-    /// TP1/EP1 are architectural invariants, so this selector exposes no
-    /// sharding parameters — but routing is not a sharding parameter. Every
-    /// expert lives on the one GPU, which removes dispatch/combine traffic, not
-    /// the grouped GEMM's dependence on how many tokens each expert draws: skew
-    /// leaves the total token-expert selections unchanged while redistributing
-    /// them into fuller and emptier groups.
-    Qwen36Local {
-        #[serde(flatten)]
-        model: ModelSpec,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-    },
+    Qwen36Local(qwen36_local::archs::Qwen36Local),
     Llama3Dense {
         #[serde(flatten)]
         model: ModelSpec,
@@ -2421,6 +2402,7 @@ impl IterArchSel {
     pub fn model(&self) -> &ModelSpec {
         match self {
             Self::Qwen35VllmNvfp4GdnDense(arch) => arch.model(),
+            Self::Qwen36Local(arch) => arch.model(),
             Self::Glm52VllmNvfp4DsaMoe(arch) => arch.model(),
             Self::Glm52VllmNvfp4PpDsaMoe(arch) => arch.model(),
             Self::Glm52VllmNvfp4DsaMoeSpeculative(arch) => arch.model(),
@@ -2429,8 +2411,7 @@ impl IterArchSel {
             Self::Glm52VllmNvfp4DpAttnDsaMoe(arch) => arch.model(),
             Self::Glm53VllmNvfp4DpAttnEpMoeDflash2(arch) => arch.model(),
             Self::Glm53VllmNvfp4DsaMoeDflash2(arch) => arch.model(),
-            Self::Qwen36Local { model, .. }
-            | Self::Llama3Dense { model }
+            Self::Llama3Dense { model }
             | Self::Llama3DenseTp { model, .. }
             | Self::Llama3DpAttnTpFfn { model, .. }
             | Self::Qwen3MoeDpAttnEpFfn { model, .. }
@@ -2476,6 +2457,7 @@ impl IterArchSel {
     pub fn max_model_len(&self) -> anyhow::Result<u32> {
         match self {
             Self::Qwen35VllmNvfp4GdnDense(arch) => arch.max_model_len(),
+            Self::Qwen36Local(arch) => arch.max_model_len(),
             Self::Glm52VllmNvfp4DsaMoe(arch) => arch.max_model_len(),
             Self::Glm52VllmNvfp4PpDsaMoe(arch) => arch.max_model_len(),
             Self::Glm52VllmNvfp4DsaMoeSpeculative(arch) => arch.max_model_len(),
@@ -2539,8 +2521,7 @@ impl IterArchSel {
                 *max_model_len,
                 model.max_position_embeddings()?,
             ),
-            Self::Qwen36Local { model, .. }
-            | Self::Llama3Dense { model }
+            Self::Llama3Dense { model }
             | Self::Llama3DenseTp { model, .. }
             | Self::Llama3DpAttnTpFfn { model, .. }
             | Self::Qwen3MoeDpAttnEpFfn { model, .. }
@@ -2563,12 +2544,12 @@ mod iter_tests {
             r#"{"type":"qwen36_local","model_config":"model/config/qwen3_6_35b_a3b_fp8.json","num_layers":40,"sim_num_layers":4,"fp8":true}"#,
         )
         .expect("qwen36_local selector parses");
-        let IterArchSel::Qwen36Local {
+        let IterArchSel::Qwen36Local(qwen36_local::archs::Qwen36Local {
             model,
             routing,
             routing_seed,
             expert_popularity_file,
-        } = &parsed
+        }) = &parsed
         else {
             panic!("expected qwen36_local")
         };
