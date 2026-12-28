@@ -23,6 +23,9 @@ SIM_PRESETS = sim_preset.sim_preset_paths()
 
 # The checks run one simulator process per member; use the host's cores.
 JOBS = min(64, os.cpu_count() or 8)
+
+# These tests share a fixture that builds every member; each xdist worker would build its own.
+ONE_WORKER = pytest.mark.xdist_group("index")
 CAPTURE = re.compile(
     r"^hf://datasets/UW-SyFI/servingstudio-workload@[0-9a-f]{40}/"
     r"[a-z0-9_]+/[a-z0-9_]+/[a-z0-9_]+/capture/\d{8}/(popularity|manifest)\.json$"
@@ -151,6 +154,7 @@ def index(sim_bin) -> DeploymentIndex:
 
 
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 @pytest.mark.needs_db
 def test_every_leaf_names_a_published_config(index):
@@ -164,6 +168,7 @@ def test_every_leaf_names_a_published_config(index):
 
 
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 @pytest.mark.needs_db
 def test_every_member_is_measured(index):
@@ -180,6 +185,7 @@ def test_every_member_is_measured(index):
 
 
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 @pytest.mark.needs_db
 def test_every_attention_member_declares_its_kv_cache(index):

@@ -16,8 +16,10 @@ needs no memory, and is returned as untouched.
 from __future__ import annotations
 
 import re
+from bisect import insort
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any
 
 #: FlashInfer carves its workspace at 256 bytes (`TensorAllocator::kAlignment` in
@@ -259,8 +261,7 @@ def lay_out(
                     break
                 offset = max(offset, _aligned(end))
             offsets[buffer.name] = offset
-            placed.append((offset, offset + buffer.bytes, buffer))
-            placed.sort(key=lambda entry: entry[:2])
+            insort(placed, (offset, offset + buffer.bytes, buffer), key=lambda entry: entry[:2])
     return Layout(offsets, buffers, tuple(unplaced), tuple(untouched))
 
 
@@ -273,17 +274,23 @@ def check(layout: Layout) -> None:
             raise LayoutError(f"{buffer.name} has no address")
         if layout.offsets[buffer.name] < 0 or layout.offsets[buffer.name] % ALIGNMENT:
             raise LayoutError(f"{buffer.name} is not aligned to {ALIGNMENT}")
-    for index, one in enumerate(layout.buffers):
-        one_bytes = range(layout.offsets[one.name], layout.offsets[one.name] + one.bytes)
-        for other in layout.buffers[:index]:
-            if other.region != one.region:
-                continue
-            together = max(one.first, other.first) <= min(one.last, other.last)
-            other_start = layout.offsets[other.name]
-            low = max(one_bytes.start, other_start)
-            high = min(one_bytes.stop, other_start + other.bytes)
-            if low < high and (together or one.region != POOL):
-                raise LayoutError(f"{one.name} and {other.name} share bytes {low}-{high}")
+    for region in REGIONS:
+        # By start, so the buffers after one that share bytes with it come first.
+        own = sorted(
+            (
+                (layout.offsets[buffer.name], layout.offsets[buffer.name] + buffer.bytes, buffer)
+                for buffer in layout.in_region(region)
+            ),
+            key=lambda entry: entry[0],
+        )
+        for index, (_, end, one) in enumerate(own):
+            for low, other_end, other in islice(own, index + 1, None):
+                if low >= end:
+                    break
+                together = other.first <= one.last and one.first <= other.last
+                high = min(end, other_end)
+                if low < high and (together or region != POOL):
+                    raise LayoutError(f"{one.name} and {other.name} share bytes {low}-{high}")
 
 
 def replay(run: Mapping[str, Any], layout: Layout) -> None:
@@ -308,6 +315,10 @@ def replay(run: Mapping[str, Any], layout: Layout) -> None:
         for storage in storages
         if storage["calls"][0] == storage["first_write"] and storage["first_write"] >= first
     }
+    # Position → the workspaces of its kernels, which `buffers_of` names after it.
+    workspaces: dict[str, list[str]] = {}
+    for name in pool:
+        workspaces.setdefault(name.split(" ", 1)[0], []).append(name)
     stands_for: dict[str, str] = {}
     lost: dict[str, str] = {}  # buffer → who wrote over it
     pending: dict[int, set[str]] = {}
@@ -339,7 +350,7 @@ def replay(run: Mapping[str, Any], layout: Layout) -> None:
         operands = {stands_for.get(name, name) for name in uses.get(position, [])} & pool.keys()
         for name in sorted(operands - empty):
             read(name, where)
-        scratch = [name for name in pool if name.startswith(f"#{position} ")]
+        scratch = workspaces.get(f"#{position}", [])
         for name in [*sorted(operands & empty), *scratch]:
             write(name)
         empty -= operands

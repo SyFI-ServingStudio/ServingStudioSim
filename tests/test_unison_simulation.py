@@ -20,7 +20,6 @@ from launcher.exec import (
     _build_subprocess_env,
     analyzer_binary_path,
     binary_path,
-    cargo_build,
 )
 from launcher.metadata import save_params_json
 from launcher.schema import build_cli_command
@@ -430,8 +429,9 @@ UNATTRIBUTED: dict[str, tuple[str, ...]] = {
 }
 @pytest.fixture(scope="module")
 def analyzer() -> Path:
-    assert cargo_build("release"), "the release build failed"
-    return analyzer_binary_path("release")
+    path = analyzer_binary_path("release")
+    assert path.is_file(), "no release analyzer: run with `-m presets`, which builds it"
+    return path
 
 
 def _worker_ladders(analyzer: Path, run: Path) -> dict[str, list[dict]]:

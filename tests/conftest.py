@@ -83,6 +83,13 @@ VLLM_FORK = Path(__file__).resolve().parents[1] / "reference_engines/vllm/src"
 def pytest_configure(config: pytest.Config) -> None:
     for name, desc in _TIER_MARKERS.items():
         config.addinivalue_line("markers", f"{name}: {desc}")
+    # The presets tier runs the release build: made once, before any xdist worker reads its schema.
+    expression = config.getoption("markexpr") or ""
+    presets_requested = "presets" in expression and "not presets" not in expression
+    is_worker = hasattr(config, "workerinput")
+    if presets_requested and not is_worker and not config.option.collectonly:
+        if not cargo_build("release"):
+            raise pytest.UsageError("the release build failed")
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

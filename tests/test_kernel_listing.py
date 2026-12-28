@@ -167,8 +167,8 @@ def _refusal(name: str, pool: str, batch: str) -> str | None:
     return None
 
 
-def _list(config: dict, batch: dict, rank: list[int] | None = None) -> dict:
-    """The listing with as many attention-DP groups as the model wants."""
+def _list(config: dict, batch: dict) -> tuple[dict, dict]:
+    """The listing with as many attention-DP groups as the model wants, and that case."""
     error: Exception | None = None
     for groups in (1, 2, 3, 4, 5, 6, 7, 8, 16):
         case = {"groups": [batch] * groups}
@@ -177,7 +177,7 @@ def _list(config: dict, batch: dict, rank: list[int] | None = None) -> dict:
             rows += sum(append for _, append in batch.get("prefill_chunk_pairs", []))
             case = {"tokens_per_group": [rows] * groups}
         try:
-            return kernel_listing.list_kernels(config, [case], "release", rank)
+            return kernel_listing.list_kernels(config, [case], "release"), case
         except kernel_listing.ListingError as refused:
             error = refused
             if "group" not in str(refused):
@@ -242,13 +242,13 @@ def test_every_unison_model_is_listed(name, batch, sim_bin, tmp_path):
                     _list(config, case)
                 print("REFUSED", name, pool, batch, refusal)
                 continue
-            listing = _list(config, case)
+            listing, listed = _list(config, case)
             print("LISTED", name, pool, batch, check_launches(listing))
             for mismatch in row_mismatches(listing):
                 print("MISMATCH", name, pool, batch, "|", mismatch)
             rank = last_rank(listing)
             if rank:
-                listing = _list(config, case, rank)
+                listing = kernel_listing.list_kernels(config, [listed], "release", rank)
                 print("RANK", name, pool, batch, rank, check_graph(listing))
             for run in listing["runs"]:
                 layout = memory_layout.lay_out(*memory_layout.buffers_of(run))

@@ -49,7 +49,7 @@ test-cpu workers="16": sync
     rm -f "$rust_log"
     [ "$pytest_rc" -eq 0 ] && [ "$rust_rc" -eq 0 ]
 
-# The release simulator and analyzer the presets, gpu and bench tiers run.
+# The release simulator and analyzer the gpu and bench tiers run; `-m presets` builds them itself.
 build-release: sync
     uv run --no-sync python -c "from launcher.exec import cargo_build; raise SystemExit(not cargo_build('release'))"
 
@@ -57,8 +57,8 @@ build-release: sync
 # simulator (cost trees, then a dry-run per capture) and checks profile.db covers
 # it. Run it after touching presets, the public API or the catalog.
 # presets tier — every public preset member built and measured.
-test-presets workers="32": build-release
-    uv run --no-sync pytest -m presets -n {{workers}} --dist worksteal
+test-presets workers="32": sync
+    uv run --no-sync pytest -m presets -n {{workers}} --dist loadgroup
 
 # gpu tier — needs a CUDA device. Auto-includes needs_binary/needs_db tests when
 # present; the perf_api bridge / launcher set their own subprocess env.

@@ -53,8 +53,8 @@ just test-all
 just test-bench
 ```
 
-`just test-presets` runs 4 workers and splits by file. On a big host, split by test instead:
-`uv run pytest -m presets -n 48 --dist worksteal`.
+`just test-presets` runs 32 workers; `just test-presets 48` on a big host. The raw equivalent, which also
+builds the release binary first: `uv run pytest -m presets -n 48 --dist loadgroup`.
 
 Raw pytest equivalents (when you need `-k` / `-x`): `uv run pytest -m gpu`,
 `uv run pytest -m "not gpu and not agent and not bench and not presets"`, `uv run pytest -m presets`, etc. Rust tests need
