@@ -554,13 +554,14 @@ fn dcp_kernels_see_one_ranks_share_of_each_context() {
 fn a_pipeline_stage_sends_three_hidden_states_and_rejects_decode() {
     let (model, draft) = (load_target(), load_draft());
     let pipeline = pipeline::Pipeline::build("m4".into(), &model, &draft, report(1, 4, 0), &demand(&model), 2, LayerFolding::AllIdentical, &PerfApiBridge::structure_only()).unwrap();
+    let whole = pipeline::build_whole("m4".into(), &model, &draft, report(1, 4, 0), &demand(&model), 2, LayerFolding::AllIdentical, &PerfApiBridge::structure_only()).unwrap();
     let chunk = Group { prefills: vec![(4096, 2048)], decodes: vec![] }.iterwise();
     let full = iterwise_input(vec![chunk.clone(); 4], vec![]);
     assert_eq!(pipeline.stages()[0].pipeline_send_bytes(&full), Some(2048 * 4 * 3 * 2 * 7168));
     // A microbatch may leave ranks idle.
     let idle = iterwise_input(vec![chunk.clone(), ArchGroupInput::default(), chunk.clone(), ArchGroupInput::default()], vec![]);
     let decode = iterwise_input(vec![Group { prefills: vec![(4096, 2048)], decodes: vec![(100, 1)] }.iterwise(), chunk.clone(), chunk.clone(), chunk], vec![]);
-    for stage in pipeline.stages().iter().map(|stage| stage.as_ref()).chain([&pipeline.whole]) {
+    for stage in pipeline.stages().iter().map(|stage| stage.as_ref()).chain([&whole]) {
         evaluate_iterwise(stage, &full);
         evaluate_iterwise(stage, &idle);
         assert!(stage.check_input(&decode).is_err());
@@ -792,10 +793,11 @@ fn compare_pipelines(golden: &mut Golden, bridge: &PerfApiBridge) {
         let name = format!("pp{stage_count}dp{dp}");
         let parallel = MinimaxM4Parallel { max_batch_tokens, ..report(1, dp, 0) };
         let demand = report_demand(&model, dp);
-        let built = pipeline::Pipeline::build(name.clone(), &model, &draft, parallel, &demand, stage_count, LayerFolding::AllIdentical, bridge).unwrap();
+        let built = pipeline::Pipeline::build(name.clone(), &model, &draft, parallel.clone(), &demand, stage_count, LayerFolding::AllIdentical, bridge).unwrap();
+        let whole = pipeline::build_whole(name.clone(), &model, &draft, parallel, &demand, stage_count, LayerFolding::AllIdentical, bridge).unwrap();
         golden.check_answer(&name, json!([built.pp_size(), built.activation_bytes_per_token(), built.pipeline_kv_cache_layout(), format!("{:?}", built.pipeline_kv_shares())]));
         let mut models: Vec<(String, &pipeline::PipelineModel)> = built.stages().iter().enumerate().map(|(index, stage)| (format!("{name} stage{index}"), stage.as_ref())).collect();
-        models.push((format!("{name} whole"), &built.whole));
+        models.push((format!("{name} whole"), &whole));
         for (context, model) in models {
             golden.check_answer(&context, iterwise_answers(model));
             if !context.ends_with("whole") {

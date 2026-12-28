@@ -223,9 +223,10 @@ pub(super) fn build_pipeline(
     let stage_layouts: Vec<KvCacheLayout> =
         stages.iter().map(|stage| stage.kv_cache_layout()).collect();
     // Only an arch with a back pass probes it.
-    let back_probe = (worker_config.back_batching.is_some()
-        && pipeline.whole.back_pass_window().is_some())
-    .then(|| model_probe(Arc::new(pipeline.whole), 1));
+    let back_probe = pipeline
+        .whole
+        .filter(|whole| worker_config.back_batching.is_some() && whole.back_pass_window().is_some())
+        .map(|whole| model_probe(Arc::new(whole), 1));
     Ok(BuiltPipeline {
         max_hop_bytes: max_hop_bytes(
             &stages,

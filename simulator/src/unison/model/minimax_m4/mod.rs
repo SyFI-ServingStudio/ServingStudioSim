@@ -113,6 +113,13 @@ pub struct UnisonMinimaxM4Model {
 #[allow(clippy::too_many_arguments)]
 pub fn build(name: String, model: &MinimaxM4ModelCfg, draft_config: &DsparkConfig, parallel: MinimaxM4Parallel, demand: &ExpertDemand,
     hisparse: Option<HisparseConfig>, folding: LayerFolding, bridge: &PerfApiBridge) -> Result<UnisonMinimaxM4Model, BuildError> {
+    build_layers(name, model, draft_config, parallel, demand, hisparse, 0..model.num_hidden_layers, folding, bridge)
+}
+
+/// The model of `layers` alone, with their share of the target's cache.
+#[allow(clippy::too_many_arguments)]
+fn build_layers(name: String, model: &MinimaxM4ModelCfg, draft_config: &DsparkConfig, parallel: MinimaxM4Parallel, demand: &ExpertDemand,
+    hisparse: Option<HisparseConfig>, layers: Range<u32>, folding: LayerFolding, bridge: &PerfApiBridge) -> Result<UnisonMinimaxM4Model, BuildError> {
     let invalid = |reason| BuildError::InvalidProgram { program: name.clone(), reason };
     check_deployment(model, draft_config, &parallel, demand).map_err(invalid)?;
     let drafting = parallel.draft_tokens > 0;
@@ -120,6 +127,9 @@ pub fn build(name: String, model: &MinimaxM4ModelCfg, draft_config: &DsparkConfi
     let mut kv_cache_layout = kv_cache_layout_placed(model, draft_config, parallel.attn_shards(), decode_context_parallel);
     if !drafting {
         kv_cache_layout.parts.retain(|part| part.model != ModelRole::Draft);
+    }
+    for part in kv_cache_layout.parts.iter_mut().filter(|part| part.model != ModelRole::Draft) {
+        part.bytes_per_entry = part.bytes_per_entry / u64::from(model.num_hidden_layers) * u64::from(layers.end - layers.start);
     }
     let host_kv = hisparse.map(|config| HostKv::new(model, parallel.attention, config, &kv_cache_layout)).transpose().map_err(invalid)?;
     let deployment = Deployment::new(model, &parallel, host_kv.clone());
@@ -129,7 +139,6 @@ pub fn build(name: String, model: &MinimaxM4ModelCfg, draft_config: &DsparkConfi
     if drafting {
         weights = weights.with_draft(dspark_draft_weights(draft_config, tensor_parallel_size, data_parallel_size));
     }
-    let layers = 0..model.num_hidden_layers;
     let forward = compile_layers(&name, &deployment, draft_config, demand, layers, &kv_cache_layout, folding, bridge)?;
     if let Some(host_kv) = &host_kv {
         kv_cache_layout = host_kv.device_layout(&kv_cache_layout);

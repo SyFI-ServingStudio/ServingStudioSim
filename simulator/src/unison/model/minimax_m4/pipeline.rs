@@ -6,19 +6,18 @@ use std::sync::Arc;
 use super::*;
 use crate::contract::kv_layout::PipelineKvShares;
 
-/// One stage, or as [`Pipeline::whole`] all the layers, run in order in one iteration.
+/// One stage, or all the layers ([`build_whole`]).
 pub struct PipelineModel {
     model: UnisonMinimaxM4Model,
     stage_count: u16,
     hidden_size: u32,
-    /// Only for the whole pipeline.
+    /// Only for all the layers.
     weights: Option<WeightLayout>,
     /// Label of the tree's root. The analyzer reads the stage and layer range from it (`analyzer/rust/src/optimality/pipeline.rs`).
     label: Option<String>,
 }
 
 pub struct Pipeline {
-    pub whole: PipelineModel,
     stages: Vec<Arc<PipelineModel>>,
     hidden_size: u32,
 }
@@ -40,40 +39,43 @@ fn activation_bytes_per_token(hidden_size: u32) -> u64 {
     3 * 2 * u64::from(hidden_size)
 }
 
+/// The layers of each stage. Refuses a deployment the stages cannot run.
+fn stage_layers(name: &str, model: &MinimaxM4ModelCfg, parallel: &MinimaxM4Parallel, stage_count: u16) -> Result<Vec<Range<u32>>, BuildError> {
+    let invalid = |reason: &str| Err(BuildError::InvalidProgram { program: name.to_string(), reason: reason.to_string() });
+    if stage_count == 0 || u32::from(stage_count) > model.num_hidden_layers {
+        return invalid("PP depth must be between 1 and the number of layers");
+    }
+    if parallel.tp_size != 1 || parallel.draft_tokens != 0 {
+        return invalid("a MiniMax-M4 PP stage runs the target alone under DP attention (tp_size 1)");
+    }
+    Ok(split_layers(model.num_hidden_layers, u32::from(stage_count)))
+}
+
+/// All the layers as one program, run in order in one iteration, with the weights placed over the stages.
+#[allow(clippy::too_many_arguments)]
+pub fn build_whole(name: String, model: &MinimaxM4ModelCfg, draft_config: &DsparkConfig, parallel: MinimaxM4Parallel, demand: &ExpertDemand, stage_count: u16,
+    folding: LayerFolding, bridge: &PerfApiBridge) -> Result<PipelineModel, BuildError> {
+    let layer_stages = stage_layers(&name, model, &parallel, stage_count)?.into_iter().enumerate().flat_map(|(index, layers)| layers.map(move |_| index as u32)).collect();
+    let redundant = parallel.expert_placement.num_slots(model.n_routed_experts as usize) as u32 - model.n_routed_experts;
+    let weights = model.weight_layout(&MinimaxM4WeightPlacement::pipeline(layer_stages, u32::from(parallel.dp_size)).redundant(redundant));
+    let whole = build(name, model, draft_config, parallel, demand, None, folding, bridge)?;
+    Ok(PipelineModel { model: whole, stage_count, hidden_size: model.hidden_size, weights: Some(weights), label: None })
+}
+
 impl Pipeline {
     #[allow(clippy::too_many_arguments)]
     pub fn build(name: String, model: &MinimaxM4ModelCfg, draft_config: &DsparkConfig, parallel: MinimaxM4Parallel, demand: &ExpertDemand, stage_count: u16,
         folding: LayerFolding, bridge: &PerfApiBridge) -> Result<Self, BuildError> {
-        let invalid = |reason: &str| BuildError::InvalidProgram { program: name.clone(), reason: reason.to_string() };
-        if stage_count == 0 || u32::from(stage_count) > model.num_hidden_layers {
-            return Err(invalid("PP depth must be between 1 and the number of layers"));
-        }
-        if parallel.tp_size != 1 || parallel.draft_tokens != 0 {
-            return Err(invalid("a MiniMax-M4 PP stage runs the target alone under DP attention (tp_size 1)"));
-        }
-        let whole = build(name.clone(), model, draft_config, parallel.clone(), demand, None, folding, bridge)?;
-        let deployment = Deployment::new(model, &parallel, None);
-        let ranges = split_layers(model.num_hidden_layers, u32::from(stage_count));
-        let stages = ranges.iter().enumerate()
+        let stages = stage_layers(&name, model, &parallel, stage_count)?.into_iter().enumerate()
             .map(|(index, layers)| {
-                let layer_count = layers.end - layers.start;
-                let mut kv_cache_layout = whole.kv_cache_layout.clone();
-                for part in &mut kv_cache_layout.parts {
-                    part.bytes_per_entry = part.bytes_per_entry / u64::from(model.num_hidden_layers) * u64::from(layer_count);
-                }
-                let stage_name = format!("{name}.stage{index}");
-                let forward = compile_layers(&stage_name, &deployment, draft_config, demand, layers.clone(), &kv_cache_layout, folding, bridge)?;
                 let dense = layers.end.min(model.num_dense_layers()).saturating_sub(layers.start);
                 let label = format!("minimax_m4 pipeline stage {index} of {stage_count} (MinimaxM4PpStage) [layers {}..{}: {dense} dense + {} MoE]",
-                    layers.start, layers.end, layer_count - dense);
-                let stage = UnisonMinimaxM4Model { name: stage_name, rules: whole.rules.clone(), kv_cache_layout, host_kv: None, weights: whole.weights.clone(), forward };
+                    layers.start, layers.end, layers.end - layers.start - dense);
+                let stage = build_layers(format!("{name}.stage{index}"), model, draft_config, parallel.clone(), demand, None, layers, folding, bridge)?;
                 Ok(Arc::new(PipelineModel { model: stage, stage_count: 1, hidden_size: model.hidden_size, weights: None, label: Some(label) }))
             })
             .collect::<Result<Vec<_>, BuildError>>()?;
-        let layer_stages = ranges.iter().enumerate().flat_map(|(index, layers)| layers.clone().map(move |_| index as u32)).collect();
-        let redundant = parallel.expert_placement.num_slots(model.n_routed_experts as usize) as u32 - model.n_routed_experts;
-        let weights = model.weight_layout(&MinimaxM4WeightPlacement::pipeline(layer_stages, u32::from(parallel.dp_size)).redundant(redundant));
-        Ok(Pipeline { whole: PipelineModel { model: whole, stage_count, hidden_size: model.hidden_size, weights: Some(weights), label: None }, stages, hidden_size: model.hidden_size })
+        Ok(Pipeline { stages, hidden_size: model.hidden_size })
     }
 
     pub fn pp_size(&self) -> u16 {

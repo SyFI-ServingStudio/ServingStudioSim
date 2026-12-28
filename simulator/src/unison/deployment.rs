@@ -1,4 +1,4 @@
-//! From an arch selector to its Unison model. The switch is `ModelSpec::unison`; the mapping from tag to build function is only here.
+//! From an arch selector to its Unison model. The mapping from tag to build function is only here.
 //!
 //! To add an arch, add a line to the `match` of its contract. The model only implements the worker's contract ([`IterwiseUnifiedModel`] /
 //! [`SpeculativeUnifiedModel`]); deployment, worker and selector need no change. A tag or option without a program is a build error.
@@ -125,12 +125,12 @@ pub fn iterwise(sel: &IterArchSel, step_tokens: Option<u32>, gpu: &str, name: &s
             let ArchInputs { model: (model, mtp_mode), parallel, demand, .. } = arch_build::glm52_sglang_inputs(sel, gpu)?;
             Arc::new(glm52::sglang_tensor_parallel::build(name, &model, &parallel, &demand, mtp_mode, FOLDING, bridge).context(BUILD_CONTEXT)?)
         }
+        IterArchSel::MinimaxM4Pp { .. } => Arc::new(minimax_m4_whole_pipeline(sel, gpu, name, bridge)?),
         IterArchSel::ErgoVllmMxfp4Pp { .. }
-        | IterArchSel::MinimaxM4Pp { .. }
         | IterArchSel::Glm52VllmNvfp4PpDsaMoe { .. }
         | IterArchSel::DeepseekV41VllmPp { .. }
         | IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe { .. }
-        | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe { .. } => pipeline(sel, gpu, &name, bridge)?.whole,
+        | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe { .. } => pipeline(sel, gpu, &name, bridge)?.whole.expect("these pipelines run their own stages in turn"),
         IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens: 0, .. }
         | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens: 0, .. }
         | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens: 0, .. }
@@ -211,15 +211,15 @@ pub struct UnisonPipeline {
     pub kv_shares: PipelineKvShares,
     /// Bytes per token sent to the next stage, when the stages do not report it themselves (`pipeline_send_bytes`).
     pub activation_bytes_per_token: u64,
-    /// One iteration through all stages in turn.
-    pub whole: Arc<dyn IterwiseUnifiedModel>,
+    /// One iteration through all stages in turn. None for MiniMax-M4: it takes a program of its own, which [`iterwise`] compiles.
+    pub whole: Option<Arc<dyn IterwiseUnifiedModel>>,
 }
 
 pub fn pipeline(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge) -> Result<UnisonPipeline> {
     let name = name.to_string();
     macro_rules! parts {
         ($pipeline:expr) => {
-            parts!($pipeline, |pipeline| pipeline)
+            parts!($pipeline, |pipeline| Some(Arc::new(pipeline) as Arc<dyn IterwiseUnifiedModel>))
         };
         ($pipeline:expr, $whole:expr) => {{
             let pipeline = $pipeline;
@@ -228,13 +228,13 @@ pub fn pipeline(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge
                 kv_cache_layout: pipeline.pipeline_kv_cache_layout(),
                 kv_shares: pipeline.pipeline_kv_shares(),
                 activation_bytes_per_token: pipeline.activation_bytes_per_token(),
-                whole: Arc::new($whole(pipeline)),
+                whole: $whole(pipeline),
             }
         }};
     }
     Ok(match sel {
         IterArchSel::ErgoVllmMxfp4Pp { .. } => parts!(ergo_pipeline(sel, gpu, name, bridge)?),
-        IterArchSel::MinimaxM4Pp { .. } => parts!(minimax_m4_pipeline(sel, gpu, name, bridge)?, |pipeline: minimax_m4::pipeline::Pipeline| pipeline.whole),
+        IterArchSel::MinimaxM4Pp { .. } => parts!(minimax_m4_pipeline(sel, gpu, name, bridge)?, |_| None),
         IterArchSel::Glm52VllmNvfp4PpDsaMoe { .. } => {
             let ArchInputs { model, parallel, demand, .. } = arch_build::glm52_pp_inputs(sel, gpu)?;
             parts!(glm52::pipeline::build(name, &model, &parallel, &demand, FOLDING, bridge).context(BUILD_CONTEXT)?)
@@ -284,6 +284,12 @@ fn minimax_m4_pipeline(sel: &IterArchSel, gpu: &str, name: String, bridge: &Perf
     let IterArchSel::MinimaxM4Pp { pp_size, .. } = sel else { bail!(not_built(sel, "pipeline-parallel stage model")) };
     let ArchInputs { model: (model, draft), parallel, demand, .. } = arch_build::minimax_m4_inputs(sel, gpu)?;
     minimax_m4::pipeline::Pipeline::build(name, &model, &draft, parallel, &demand, *pp_size, FOLDING, bridge).context(BUILD_CONTEXT)
+}
+
+fn minimax_m4_whole_pipeline(sel: &IterArchSel, gpu: &str, name: String, bridge: &PerfApiBridge) -> Result<minimax_m4::pipeline::PipelineModel> {
+    let IterArchSel::MinimaxM4Pp { pp_size, .. } = sel else { bail!(not_built(sel, "pipeline-parallel stage model")) };
+    let ArchInputs { model: (model, draft), parallel, demand, .. } = arch_build::minimax_m4_inputs(sel, gpu)?;
+    minimax_m4::pipeline::build_whole(name, &model, &draft, parallel, &demand, *pp_size, FOLDING, bridge).context(BUILD_CONTEXT)
 }
 
 fn ergo_pipeline(sel: &IterArchSel, gpu: &str, name: String, bridge: &PerfApiBridge) -> Result<ergo::pipeline::Pipeline> {

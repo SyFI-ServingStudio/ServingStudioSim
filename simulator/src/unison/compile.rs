@@ -103,7 +103,9 @@ struct Compiler<'a> {
     batch_paths: Vec<BatchPath>,
     /// (call name, op fold key) → built op. Calls equal in both share it: each rank of `dsl::per_rank` has its own slots but not its own
     /// copy of the kernels, which saves memory in the build and in every evaluation.
-    built_ops: HashMap<(String, String), Arc<dyn BuiltOp>>,
+    built_ops: HashMap<(&'a str, &'a str), Arc<dyn BuiltOp>>,
+    /// Each op call's fold key, indexed like `recording.calls`; empty for calls that are no op of this program.
+    op_fold_keys: &'a [String],
     /// (op address, batch, predicates) → the slots of the first such call. See [`CompiledOpCall::same_as_slots`].
     first_slots: HashMap<(*const (), usize, String), Range<usize>>,
     /// The subtree of each compiled op call (an index into `recording.calls`), for the DAG of blocks.
@@ -121,7 +123,11 @@ impl CompiledProgram {
         bridge: &PerfApiBridge) -> Result<Self, BuildError> {
         let program_index = recording.program_index(program);
         reject_unknown_backend_calls(recording, backend_defaults, program)?;
-        reject_undeclared_row_counts(recording, program_index, program)?;
+        // A key prints a whole kernel config, an expert demand table included: once per call.
+        let op_fold_keys: Vec<String> = recording.calls.iter()
+            .map(|call| call.op_description.as_ref().filter(|_| call.program_index == program_index).map_or_else(String::new, |description| description.fold_key()))
+            .collect();
+        reject_undeclared_row_counts(recording, program_index, program, &op_fold_keys)?;
         let block_plan = BlockPlan::new(recording, program_index)
             .map_err(|reason| BuildError::InvalidProgram { program: program.to_string(), reason })?;
         let (tree_scopes, needs_blocks) = match block_plan.tree_scopes(recording) {
@@ -130,7 +136,7 @@ impl CompiledProgram {
             Err(reason) => (rank_scopes(recording), Some(reason)),
         };
         let mut compiler = Compiler { recording, model_name, folding, backend_defaults, bridge, builder: CostTreeBuilder::new(), op_calls: Vec::new(), batch_paths: Vec::new(),
-            built_ops: HashMap::new(), first_slots: HashMap::new(), call_nodes: HashMap::new(), regions_spanning_layers: regions_spanning_layers(recording, &tree_scopes, program_index), tree_scopes };
+            built_ops: HashMap::new(), op_fold_keys: &op_fold_keys, first_slots: HashMap::new(), call_nodes: HashMap::new(), regions_spanning_layers: regions_spanning_layers(recording, &tree_scopes, program_index), tree_scopes };
         let op_call_indices: Vec<usize> = recording.calls.iter().enumerate()
             .filter(|(_, call)| call.program_index == program_index && call.kind == CallKind::Op)
             .map(|(call_index, _)| call_index)
@@ -418,7 +424,7 @@ impl Compiler<'_> {
         let fold_keys: Vec<Option<Vec<String>>> = segments.iter()
             .map(|segment| match segment.kind {
                 SegmentKind::OutsideLayers | SegmentKind::RegionSpanningLayers => None,
-                SegmentKind::Layer | SegmentKind::MicroBatch => Some(layer_fold_key(self.recording, &self.tree_scopes, &segment.call_indices, depth)),
+                SegmentKind::Layer | SegmentKind::MicroBatch => Some(layer_fold_key(self.recording, self.op_fold_keys, &self.tree_scopes, &segment.call_indices, depth)),
             })
             .collect();
         let mut folded_segments = vec![false; segments.len()];
@@ -511,7 +517,7 @@ impl Compiler<'_> {
     fn compile_op_call(&mut self, call_index: usize) -> Result<CostNode, BuildError> {
         let call = &self.recording.calls[call_index];
         let op_description = call.op_description.as_ref().expect("an op call has an op_description");
-        let built_op = match self.built_ops.entry((call.name.clone(), op_description.fold_key())) {
+        let built_op = match self.built_ops.entry((&call.name, &self.op_fold_keys[call_index])) {
             Entry::Occupied(built) => built.get().clone(),
             Entry::Vacant(vacant) => {
                 let built = op_description.build(format!("{}.{}", self.model_name, call.name), call.local_name(), self.backend_defaults, self.bridge)?;
@@ -575,7 +581,7 @@ fn reject_unknown_backend_calls(recording: &Recording, backend_defaults: &Backen
 
 /// Fails when a call counts rows by a name the deployment did not declare with [`dsl::provide_row_counts`]: evaluation would only
 /// panic once a batch comes in.
-fn reject_undeclared_row_counts(recording: &Recording, program_index: usize, program: &str) -> Result<(), BuildError> {
+fn reject_undeclared_row_counts(recording: &Recording, program_index: usize, program: &str, op_fold_keys: &[String]) -> Result<(), BuildError> {
     let named_rows = |extents: &[Extent]| extents.iter().filter_map(|extent| match extent {
         Extent::BatchRows(RowCountSource::Named(name)) | Extent::BatchRowsOn(RowCountSource::Named(name), _) => Some(name.to_string()),
         _ => None,
@@ -586,13 +592,13 @@ fn reject_undeclared_row_counts(recording: &Recording, program_index: usize, pro
             undeclared.entry(name).or_insert_with(|| user.to_string());
         }
     };
-    for call in recording.calls.iter().filter(|call| call.program_index == program_index) {
+    for (call, op_fold_key) in recording.calls.iter().zip(op_fold_keys).filter(|(call, _)| call.program_index == program_index) {
         for &tensor in call.reads.iter().chain(&call.writes) {
             check(named_rows(&recording.tensor_info(tensor).shape), &call.name);
         }
         // Predicates and fold keys print every row count that evaluating them looks up.
         call.predicates.iter().for_each(|(predicate, _)| check(named_row_counts_in(&format!("{predicate:?}")), &call.name));
-        check(call.op_description.as_ref().map_or_else(Vec::new, |description| named_row_counts_in(&description.fold_key())), &call.name);
+        check(named_row_counts_in(op_fold_key), &call.name);
     }
     for element_counts in recording.element_count_checks.iter().filter(|check| check.program_index == program_index) {
         element_counts.shapes.iter().for_each(|shape| check(named_rows(shape), &element_counts.name));
@@ -656,7 +662,7 @@ fn regions_spanning_layers(recording: &Recording, tree_scopes: &[Vec<TreeScope>]
 
 /// A layer's fold key: each call's name, op fold key, predicates and structure. Region ids and handles are relative to the layer; the
 /// outer depth regions are the same for every layer and left out. Only layers with equal keys fold.
-fn layer_fold_key(recording: &Recording, tree_scopes: &[Vec<TreeScope>], call_indices: &[usize], depth: usize) -> Vec<String> {
+fn layer_fold_key(recording: &Recording, op_fold_keys: &[String], tree_scopes: &[Vec<TreeScope>], call_indices: &[usize], depth: usize) -> Vec<String> {
     let mut first_region_id = None;
     let mut relative = |region_id: usize| region_id as i64 - *first_region_id.get_or_insert(region_id) as i64;
     call_indices.iter().map(|&call_index| {
@@ -666,7 +672,7 @@ fn layer_fold_key(recording: &Recording, tree_scopes: &[Vec<TreeScope>], call_in
             TreeScope::Rank { region_id, rank_index } => format!("rank#{}.{rank_index}", relative(*region_id)),
         }).collect();
         scopes.extend(async_scope_of(call).map(|(handle_id, stream)| format!("async#{}({stream})", relative(handle_id))));
-        format!("{} {} {:?} {:?} include_in_total={} batch={:?}", call.name, call.op_description.as_ref().unwrap().fold_key(),
+        format!("{} {} {:?} {:?} include_in_total={} batch={:?}", call.name, op_fold_keys[call_index],
             call.predicates, scopes, call.include_in_total, call.batch_path)
     }).collect()
 }
