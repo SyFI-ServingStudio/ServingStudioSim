@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::batch::AUX_STREAM;
-use super::config::{vllm_default_cudagraph_capture_sizes, DeepseekV41ModelCfg, DeepseekV41VllmParallel};
-use super::data_parallel::{DeepInferEngine, DeepseekV41VllmDpParallel};
-use super::engram_fetch::EngramFetch;
-use super::model::{DeepseekV41Model, Deployment};
+use crate::config::DeepseekV41ModelCfg;
+use crate::programs::whole_model::{DeepseekV41Model, Deployment};
+use crate::rules::batch::AUX_STREAM;
+use crate::rules::data_parallel::{DeepInferEngine, DeepseekV41VllmDpParallel};
+use crate::rules::engram_fetch::EngramFetch;
+use crate::rules::vllm::{DeepseekV41VllmParallel, vllm_default_cudagraph_capture_sizes};
 use engine::model::spec::ModelSpec;
 use engine::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
 use engine::timing::expert_demand::ExpertDemand;
@@ -15,25 +16,25 @@ use engine::unison::batch::IterationBatch;
 use engine::unison::compile::CompiledProgram;
 use model_testing::test_support::{config_file, config_values, slot_multipliers};
 
-pub(super) const GPU: &str = "NVIDIA B200";
+pub(crate) const GPU: &str = "NVIDIA B200";
 
-pub(super) fn model_cfg() -> DeepseekV41ModelCfg {
+pub(crate) fn model_cfg() -> DeepseekV41ModelCfg {
     let config = config_file("deepseek_v41_flash.json");
     let spec = ModelSpec { model_config: config.to_str().unwrap().into(), num_layers: None, sim_num_layers: None, fp8: true };
     DeepseekV41ModelCfg::from_json(&config, &spec).unwrap()
 }
 
-pub(super) fn uniform_demand() -> ExpertDemand {
+pub(crate) fn uniform_demand() -> ExpertDemand {
     ExpertDemand::Popularity { layerwise_global_ppm: vec![vec![1_000_000 / 384; 384]; 40] }
 }
 
 #[derive(Clone)]
-pub(super) enum Parallel {
+pub(crate) enum Parallel {
     Tensor(DeepseekV41VllmParallel),
     Data(DeepseekV41VllmDpParallel, EngramFetch),
 }
 
-pub(super) fn tensor(serialize_streams: bool, replay: bool, max_model_len: u32) -> Parallel {
+pub(crate) fn tensor(serialize_streams: bool, replay: bool, max_model_len: u32) -> Parallel {
     Parallel::Tensor(DeepseekV41VllmParallel {
         tp_size: 4,
         ep_size: 4,
@@ -72,7 +73,7 @@ fn build(parallel: &Parallel) -> DeepseekV41Model {
     DeepseekV41Model::build("v41", deployment.unwrap(), &PerfApiBridge::structure_only()).unwrap()
 }
 
-pub(super) fn group(prefill: &[(u32, u32)], decode: &[u32]) -> ArchGroupInput {
+pub(crate) fn group(prefill: &[(u32, u32)], decode: &[u32]) -> ArchGroupInput {
     let prefill_tokens: u32 = prefill.iter().map(|&(_, append)| append).sum();
     ArchGroupInput {
         prefill_chunk_pairs: prefill.to_vec(),
@@ -88,12 +89,12 @@ fn contexts(count: u32, first: u32) -> Vec<u32> {
     (0..count).map(|index| first + 397 * index % 40_000).collect()
 }
 
-pub(super) fn input(groups: Vec<ArchGroupInput>, back_pass: Option<Vec<Vec<(u32, u32)>>>) -> UnifiedArchInput {
+pub(crate) fn input(groups: Vec<ArchGroupInput>, back_pass: Option<Vec<Vec<(u32, u32)>>>) -> UnifiedArchInput {
     UnifiedArchInput { groups, back_pass, ..Default::default() }
 }
 
 /// One slot's launches in an iteration.
-pub(super) struct Launch {
+pub(crate) struct Launch {
     pub name: String,
     pub kind: String,
     pub config: serde_json::Value,
@@ -101,7 +102,7 @@ pub(super) struct Launch {
     pub input: serde_json::Value,
 }
 
-pub(super) fn launches(compiled: &CompiledProgram, batch: &IterationBatch) -> Vec<Launch> {
+pub(crate) fn launches(compiled: &CompiledProgram, batch: &IterationBatch) -> Vec<Launch> {
     let tree = compiled.tree();
     tree.slots.iter().zip(slot_multipliers(tree)).zip(compiled.slot_launches(batch)).filter_map(|((slot, times), launched)| {
         let launched = launched?;

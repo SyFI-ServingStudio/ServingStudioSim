@@ -11,10 +11,10 @@ use engine::timing::Dim;
 use engine::unison::batch::{BatchPredicate, RowCountSource};
 use engine::unison::dsl::{self, AsyncStream, Tensor};
 use engine::op::{self, ExpertGroup, ExpertParallelGroup, ExpertRouting, ExpertWeights, FusedSharedExperts, GemmOutput, MegaMoeRankInputs, MhcBoundary};
-use crate::config::SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD;
+use crate::layers::attention::{Geometry, ResidualStream, SublayerInput, beside, MHC_STREAM, ROWS, SERIAL};
+use crate::rules::batch::{has_rows, RUNS};
+use crate::rules::vllm::SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD;
 
-use super::attention::{beside, Geometry, ResidualStream, SublayerInput, MHC_STREAM, ROWS, SERIAL};
-use super::batch::{has_rows, RUNS};
 
 const SHARED_EXPERTS_STREAM: AsyncStream = AsyncStream::new("shared_experts");
 /// Elements per MXFP8 / MXFP4 scale.

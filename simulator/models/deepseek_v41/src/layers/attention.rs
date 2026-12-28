@@ -3,7 +3,12 @@
 //! Both engines run projections → KV writes → indexer top-k → sparse attention → grouped output projection on the same tensors. vLLM
 //! puts more small pieces on side streams; DeepInfer only the input projections, and it has separate kernels for prefill and decode.
 
-use crate::config::{DeepseekV41ModelCfg, LayerKind};
+use crate::config::{DeepseekV41AttentionEntry, DeepseekV41IndexRole, DeepseekV41ModelCfg, LayerKind};
+use crate::rules::batch::{
+    loaded_keys, stored_keys, AUX_STREAM, DECODE_LAUNCH_ROWS, DECODE_SEGMENT_ROWS, HAS_DECODE, MHC_OVERLAP, PREFILL_ROWS, SEGMENT_ROWS,
+    SPLITS_AT_CUT, WINDOW_KEYS,
+};
+use crate::rules::vllm::MULTI_STREAM_GEMM_TOKEN_THRESHOLD;
 use engine::op::compound::deepseek_v41_indexer::DeepseekV41CandidateRole;
 use engine::timing::bridge::DType;
 use engine::timing::kernels::compressed_sparse_mla_rope_cast::SWAPAB_MAX_TOKENS;
@@ -16,10 +21,7 @@ use engine::op::{
     self, AllReducePath, CandidateBlocks, ChunkedIndexerSchedule, CommunicationGroup, CompressedTokenIndexer, GemmOutput, NormRopeCast, PrefillChunkPlanner,
     WindowedSparseMla, MhcBoundary, MhcMix, StreamUpdate,
 };
-use crate::config::MULTI_STREAM_GEMM_TOKEN_THRESHOLD;
-use crate::config::{DeepseekV41AttentionEntry, DeepseekV41IndexRole};
 
-use super::batch::{loaded_keys, stored_keys, AUX_STREAM, DECODE_LAUNCH_ROWS, DECODE_SEGMENT_ROWS, HAS_DECODE, MHC_OVERLAP, PREFILL_ROWS, SEGMENT_ROWS, SPLITS_AT_CUT, WINDOW_KEYS};
 
 pub const ROWS: RowCountSource = RowCountSource::PaddedTokens;
 pub const MHC_STREAM: AsyncStream = AsyncStream::new("mhc");
@@ -589,7 +591,7 @@ impl AttentionBlock {
 
         let page = layout.kv_page_tokens / ratio.max(1);
         let stores = |region: &dyn Fn()| {
-            let has_stored = super::batch::has_rows(stored_keys(ratio));
+            let has_stored = crate::rules::batch::has_rows(stored_keys(ratio));
             if is_cut {
                 dsl::when(&BatchPredicate::flag(SPLITS_AT_CUT).negated(), || dsl::when(&has_stored, region));
             } else {

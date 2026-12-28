@@ -3,15 +3,11 @@
 use engine::contract::SpeculativeArchInput;
 use engine::timing::expert_demand::ExpertDemand;
 use engine::timing::BuildError;
-use crate::config::{
-    layer_input, prefill_pairs, BoundedReplay, DeepseekV41AttentionInput,
-    DeepseekV41CudaGraphs, DeepseekV41Step, GraphMode, LayerInput,
+use crate::rules::data_parallel::{DeepseekV41VllmDpParallel, DpLayerInput, DpStep, fit_failed, normalize_dp_steps, DP_SIZE};
+use crate::rules::dspark::{DsparkCfg, PlumbingShape, check_draft};
+use crate::rules::vllm::{
+    BoundedReplay, DeepseekV41AttentionInput, DeepseekV41CudaGraphs, DeepseekV41Step, GraphMode, LayerInput, layer_input, prefill_pairs,
 };
-use crate::data_parallel::{
-    fit_failed, normalize_dp_steps, DeepseekV41VllmDpParallel, DpLayerInput, DpStep, DP_SIZE,
-};
-use crate::dspark::{check_draft, DsparkCfg};
-use crate::plumbing::PlumbingShape;
 
 /// DeepInfer's graph sizes (`cuda_graph_runner.py` `build_graph_batch_sizes`):
 /// powers of two below `interval`, then multiples of `interval`, then `max`.
@@ -320,9 +316,7 @@ pub(crate) fn deepinfer_target_graph(
 mod tests {
     use super::*;
     use engine::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
-    use crate::config::{
-        vllm_default_cudagraph_capture_sizes, MAX_NUM_SEQS,
-    };
+    use crate::rules::vllm::{vllm_default_cudagraph_capture_sizes, MAX_NUM_SEQS};
 
     #[test]
     fn graph_sizes_follow_deepinfer() {

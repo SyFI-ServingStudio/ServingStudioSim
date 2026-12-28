@@ -1,6 +1,8 @@
-use crate::model::deepseek_v41::config::{kv_cache_layout, vllm_default_cudagraph_capture_sizes, DeepseekV41ModelCfg};
-use crate::model::deepseek_v41::data_parallel::{engine_rules, DeepseekV41VllmDpParallel, DP_SIZE};
-use crate::model::deepseek_v41::dspark::DsparkCfg;
+use crate::model::deepseek_v41::config::DeepseekV41ModelCfg;
+use crate::model::deepseek_v41::kv_layout::kv_cache_layout;
+use crate::model::deepseek_v41::rules::data_parallel::{engine_rules, DeepseekV41VllmDpParallel, DP_SIZE};
+use crate::model::deepseek_v41::rules::dspark::DsparkCfg;
+use crate::model::deepseek_v41::rules::vllm::vllm_default_cudagraph_capture_sizes;
 use crate::model::test_support::config_file;
 use engine::model::spec::ModelSpec;
 use crate::timing::expert_demand::ExpertDemand;

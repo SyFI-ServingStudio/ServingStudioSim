@@ -8,13 +8,22 @@
 //! At a stage boundary the sender runs post and the receiver pre; the pair is priced as one fused launch, on the receiver's layer.
 //! The pipeline worker counts queueing, overlap and transfer time; [`Pipeline::whole`] only sums the stages.
 
+#[cfg(test)]
+mod hop_tests;
+#[cfg(test)]
+mod tests;
+
 use std::ops::Range;
 use std::sync::Arc;
 
 use engine::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::engram_fetch::EngramFetch;
-use crate::config::{DeepseekV41ModelCfg, DeepseekV41Step, NormalizedInput, group_back_pairs, normalize_step};
-use crate::stages::{CutHandoff, DeepseekV41VllmPpParallel, is_index_non_owner, kv_source_of};
+use crate::config::DeepseekV41ModelCfg;
+use crate::layers::attention::{AttentionBlock, ResidualStream, ROWS};
+use crate::programs::whole_model::{DeepseekV41, Deployment, RankState};
+use crate::rules::batch::{BatchRules, EVERY_ROW, HEAD_POST_ROWS, LATE, RUNS};
+use crate::rules::engram_fetch::EngramFetch;
+use crate::rules::pipeline::{CutHandoff, DeepseekV41VllmPpParallel, is_index_non_owner, kv_source_of, pipeline_rules};
+use crate::rules::vllm::{DeepseekV41Step, NormalizedInput, group_back_pairs, normalize_step};
 use engine::contract::kv_layout::{KvCacheLayout, PipelineKvShares};
 use engine::timing::bridge::DType;
 use engine::timing::expert_demand::ExpertDemand;
@@ -27,10 +36,6 @@ use engine::unison::config_constants::ConfigConstants;
 use engine::unison::dsl::{self, program, Extent, Tensor, TensorInfo};
 use engine::unison::report::value_bytes;
 
-use super::attention::{AttentionBlock, ResidualStream, ROWS};
-use super::batch::{BatchRules, EVERY_ROW, HEAD_POST_ROWS, LATE, RUNS};
-use super::model::{DeepseekV41, Deployment, RankState};
-use crate::stages;
 
 // ───────────────────────── What stages send each other ─────────────────────────
 
@@ -425,7 +430,7 @@ fn sum_of_trees(trees: Vec<CostTree>, label: String) -> CostTree {
 impl Pipeline {
     pub fn build(name: &str, model: &DeepseekV41ModelCfg, parallel: &DeepseekV41VllmPpParallel, demand: &ExpertDemand, constants: &ConfigConstants, fetch: EngramFetch, bridge: &PerfApiBridge) -> Result<Self, BuildError> {
         // Whether this split is allowed, the replay rule and each stage's KV layout are engine rules.
-        let engine = stages::pipeline_rules(model, parallel, demand)?;
+        let engine = pipeline_rules(model, parallel, demand)?;
         let cut = engine.replay.map(|rule| rule.cut_layer);
         let placement = Placement { model, stage_of: engine.place, cut, handoff: parallel.cut_handoff };
         let last = engine.stages.len() - 1;
@@ -436,7 +441,7 @@ impl Pipeline {
             let (front, late): (Vec<u32>, Vec<u32>) = segments.iter().cloned().flatten().partition(|&layer| placement.is_front(layer));
             let indices = |layers: Vec<u32>| layers.into_iter().map(|layer| layer as usize).collect::<Vec<_>>();
             let recording = dsl::record(&parallel.gpu_name, || {
-                dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
+                dsl::provide_row_counts(crate::rules::batch::PROVIDED_ROW_COUNTS);
                 dsl::provide_row_counts(&[CONTINUING_ROWS, ENDING_ROWS, WINDOW_RECORDS, new_entries(1), new_entries(2)]);
                 let cut_attention = cut.filter(|_| placement.cut_writer() == Some(index as u16)).map(|cut| {
                     let elsewhere = (!late.contains(&cut)).then(|| AttentionBlock::new(&format!("layers.{cut}.attention"), &deployment.geometry, model.layer_kind(cut), false));

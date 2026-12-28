@@ -5,19 +5,18 @@
 //! logits, then a Markov head corrects them position by position. vLLM and DeepInfer have the same draft layers (each with its own
 //! kernels) but launch sampling, context KV, the Markov head and the bookkeeping differently.
 
-use crate::dspark::{DsparkCfg, draft_kind};
+use crate::config::DeepseekV41AttentionEntry;
+use crate::layers::attention::{AttentionBlock, DeepInferLayout, EngineLayout, Geometry, ResidualStream, VllmLayout};
+use crate::layers::ffn::{MoeBlock, MoeExchange};
+use crate::programs::whole_model::{DeepseekV41, RankState, exchange, plumbing, sublayers};
+use crate::rules::batch::{DraftGroups, has_rows, CONTEXT_ROWS, REJECTION_ROWS, RESAMPLED_REQUESTS, RUNS, SAMPLED_ROWS, TARGET_ROWS};
+use crate::rules::dspark::{DsparkCfg, draft_kind};
 use engine::timing::bridge::DType;
 use engine::timing::Dim;
 use engine::unison::batch::{BatchPredicate, RowCountSource};
 use engine::unison::dsl::{self, Extent, Tensor};
 use engine::op::{self, GemmOutput, NormRopeCast, SamplingFilters};
-use crate::config::DeepseekV41AttentionEntry;
 
-use super::attention::{AttentionBlock, DeepInferLayout, EngineLayout, Geometry, ResidualStream, VllmLayout};
-use super::batch::{has_rows, DraftGroups, CONTEXT_ROWS, REJECTION_ROWS, RESAMPLED_REQUESTS, RUNS, SAMPLED_ROWS, TARGET_ROWS};
-use super::ffn::{MoeBlock, MoeExchange};
-use super::model::{exchange, sublayers, DeepseekV41, RankState};
-use super::plumbing;
 
 /// Deployment parameters of speculation.
 #[derive(Clone, Debug)]

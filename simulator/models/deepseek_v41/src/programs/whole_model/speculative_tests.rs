@@ -3,24 +3,23 @@
 
 use std::time::Instant;
 
-use super::batch::{CONTEXT_ROWS, DRAFT, LATE, REJECTION_ROWS, SAMPLED_ROWS, STEP_REQUESTS, TARGET_ROWS};
-use super::test_support::check_launches;
-use super::model::{DeepseekV41SpeculativeModel, Deployment};
-use super::tests::{corpus_demand, deepinfer_engine, model_cfg, uniform_demand, DSPARK_CAPTURE, GPU};
+use crate::programs::whole_model::{DeepseekV41SpeculativeModel, Deployment};
+use crate::programs::whole_model::test_support::check_launches;
+use crate::programs::whole_model::tests::{corpus_demand, deepinfer_engine, model_cfg, uniform_demand, DSPARK_CAPTURE, GPU};
+use crate::rules::vllm;
+use crate::rules::batch::{CONTEXT_ROWS, DRAFT, LATE, REJECTION_ROWS, SAMPLED_ROWS, STEP_REQUESTS, TARGET_ROWS};
+use crate::rules::data_parallel::{DeepInferEngine, DeepseekV41VllmDpParallel};
+use crate::rules::deepinfer_dflash::{DeepInferSampling, DflashDeepInfer};
+use crate::rules::dspark::DsparkCfg;
+use crate::rules::engram_fetch::EngramFetch;
+use crate::rules::vllm::DeepseekV41VllmParallel;
 use engine::model::routing::resolve_routing_source;
 use engine::contract::{SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
-use crate::deepinfer_dflash::DeepInferSampling;
-use crate::engram_fetch::EngramFetch;
-use crate::config::DeepseekV41VllmParallel;
-use crate::data_parallel::{DeepInferEngine, DeepseekV41VllmDpParallel};
-use crate::deepinfer_dflash::DflashDeepInfer;
-use crate::dspark::DsparkCfg;
 use engine::model::spec::RoutingKind;
 use engine::timing::expert_demand::ExpertDemand;
 use engine::timing::PerfApiBridge;
 use engine::unison::batch::{BatchStep, RowCountSource};
 use model_testing::test_support::{config_file, exact_totals, missing_profile_rows, tree_from, Evaluated};
-use crate::config as deepseek_v41_config;
 
 const DRAFT_TOKENS: u32 = 5;
 /// EPLB places the target's experts: profile.db has no rows for the distribution at verify width 6, so it is not evaluated.
@@ -66,7 +65,7 @@ fn data(replay: bool, fetch: EngramFetch, deepinfer: Option<(DeepInferEngine, De
         max_model_len: if is_deepinfer { 1_048_576 } else { 131_072 },
         decoder_swa_bounded_replay: replay,
         max_num_batched_tokens: if is_deepinfer { 4096 } else { 2048 },
-        cudagraph_capture_sizes: deepseek_v41_config::vllm_default_cudagraph_capture_sizes(2048),
+        cudagraph_capture_sizes: vllm::vllm_default_cudagraph_capture_sizes(2048),
         deepinfer: deepinfer.map(|(engine, _)| engine),
         dp_size: 4,
     }, fetch, dflash)
@@ -81,7 +80,7 @@ fn cases() -> Vec<Case> {
         decoder_swa_bounded_replay: replay,
         max_model_len: 131_072,
         max_num_batched_tokens: 2048,
-        cudagraph_capture_sizes: deepseek_v41_config::vllm_default_cudagraph_capture_sizes(2048),
+        cudagraph_capture_sizes: vllm::vllm_default_cudagraph_capture_sizes(2048),
     });
     // The public preset's DeepInfer settings: forced balance, no Engram, top_p, and 5 top logprobs.
     let bench = DeepInferSampling { top_p: true, top_k: false, top_logprobs: 5 };

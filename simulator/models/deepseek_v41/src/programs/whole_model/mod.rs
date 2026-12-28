@@ -1,17 +1,41 @@
-//! Layer structure, forward, deployments and backend settings, and the `IterwiseUnifiedModel` implementation.
+//! The one forward of all deployments ([`DeepseekV41`]), how each places it on GPUs and picks kernels ([`Deployment`]), and the models
+//! the workers run.
+
+pub mod draft;
+pub mod plumbing;
+#[cfg(test)]
+mod draft_tests;
+#[cfg(test)]
+pub(super) mod launch_tests;
+#[cfg(test)]
+mod speculative_tests;
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+pub(super) mod tests;
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 
 use ::engine::contract::{IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
-use crate::engram_fetch::EngramFetch;
-use crate::config::{
-    BoundedReplay, DeepseekV41CudaGraphs, DeepseekV41ModelCfg, DeepseekV41VllmParallel, LayerKind, mark_deepinfer_schedules,
+use crate::kv_layout;
+use crate::config::{DeepseekV41ModelCfg, LayerKind, mark_deepinfer_schedules};
+use crate::layers::engram;
+use crate::layers::attention::{AttentionBlock, DeepInferLayout, EngineLayout, Geometry, ResidualStream, SublayerInput, VllmLayout, ROWS};
+use crate::layers::engram::EngramBlock;
+use crate::layers::ffn::{MoeBlock, MoeExchange, RankLocal};
+use crate::programs::whole_model::draft::{DeepInferSampler, Proposer, Speculation};
+use crate::rules::{data_parallel, deepinfer_dflash, dspark, vllm};
+use crate::rules::batch::{
+    BatchRules, DraftGroups, SpeculationRules, has_rows, DRAFT, EVERY_ROW, HEAD_POST_ROWS, HEAD_ROWS, LATE, LOGITS_ROWS, RUNS, SCATTERS,
+    SPLITS_AT_CUT,
 };
-use crate::data_parallel::{DeepInferEngine, DeepseekV41VllmDpParallel};
-use crate::deepinfer_dflash::DflashDeepInfer;
-use crate::stages::DeepseekV41VllmPpParallel;
-use crate::dspark::{DsparkCfg, draft_model};
+use crate::rules::data_parallel::{DeepInferEngine, DeepseekV41VllmDpParallel};
+use crate::rules::deepinfer_dflash::DflashDeepInfer;
+use crate::rules::dspark::{DsparkCfg, draft_model};
+use crate::rules::engram_fetch::EngramFetch;
+use crate::rules::pipeline::DeepseekV41VllmPpParallel;
+use crate::rules::vllm::{BoundedReplay, DeepseekV41CudaGraphs, DeepseekV41VllmParallel};
 use ::engine::contract::kv_layout::KvCacheLayout;
 use ::engine::common::Fabric;
 use ::engine::timing::bridge::DType;
@@ -25,15 +49,6 @@ use ::engine::unison::config_constants::ConfigConstants;
 use ::engine::unison::dsl::{self, program, Extent, Recording, Stash, Tensor};
 use ::engine::op::{self, CommunicationGroup, ExpertGroup, ExpertParallelGroup, GemmOutput, SamplingFilters};
 
-use super::attention::{AttentionBlock, DeepInferLayout, EngineLayout, Geometry, ResidualStream, SublayerInput, VllmLayout, ROWS};
-use super::batch::{has_rows, BatchRules, DraftGroups, SpeculationRules, DRAFT, EVERY_ROW, HEAD_POST_ROWS, HEAD_ROWS, LATE, LOGITS_ROWS, RUNS, SCATTERS, SPLITS_AT_CUT};
-use super::draft::{DeepInferSampler, Proposer, Speculation};
-use super::engram::{self, EngramBlock};
-use super::ffn::{MoeBlock, MoeExchange, RankLocal};
-use crate::config as deepseek_v41_config;
-use crate::data_parallel;
-use crate::dspark;
-use crate::deepinfer_dflash;
 
 // ───────────────────────── Deployment ─────────────────────────
 
@@ -60,11 +75,11 @@ pub struct Deployment {
 
 fn vllm_layout(serialize_streams: bool) -> EngineLayout {
     EngineLayout::Vllm(VllmLayout {
-        padded_heads: deepseek_v41_config::PADDED_HEADS,
-        swa_page_rows: deepseek_v41_config::SWA_BLOCK_SIZE,
-        kv_block_size: deepseek_v41_config::KV_BLOCK_SIZE,
-        ratio1_index_page_keys: deepseek_v41_config::RATIO1_INDEX_PAGE_FALLBACK,
-        prefill_chunk_size: deepseek_v41_config::PREFILL_CHUNK_SIZE,
+        padded_heads: vllm::PADDED_HEADS,
+        swa_page_rows: kv_layout::SWA_BLOCK_SIZE,
+        kv_block_size: kv_layout::KV_BLOCK_SIZE,
+        ratio1_index_page_keys: vllm::RATIO1_INDEX_PAGE_FALLBACK,
+        prefill_chunk_size: vllm::PREFILL_CHUNK_SIZE,
         serialize_streams,
     })
 }
@@ -79,7 +94,7 @@ impl Deployment {
     /// vLLM: TP attention + EP experts on the same GPUs.
     pub fn tensor_parallel(model: &DeepseekV41ModelCfg, parallel: &DeepseekV41VllmParallel, demand: &ExpertDemand) -> Result<Self, BuildError> {
         // Whether it can be deployed, the graphs, the replay rule and the KV layout are engine rules.
-        let engine = deepseek_v41_config::engine_rules(model, parallel, demand)?;
+        let engine = vllm::engine_rules(model, parallel, demand)?;
         Ok(Deployment {
             geometry: Geometry {
                 model: model.clone(),
@@ -95,7 +110,7 @@ impl Deployment {
             gpu_name: parallel.gpu_name.clone(),
             data_parallel: None,
             moe: MoeExchange::TensorParallel { expert_ranks: parallel.ep_size, demand: demand.clone() },
-            engram_table_rows: Some(deepseek_v41_config::ENGRAM_TABLE_ROWS_RANK0),
+            engram_table_rows: Some(vllm::ENGRAM_TABLE_ROWS_RANK0),
             engram_consumed: true,
             replay: engine.replay,
             graphs: engine.graphs,
@@ -184,8 +199,8 @@ impl Deployment {
         draft_tokens: u32) -> Result<Self, BuildError> {
         let mut deployment = Self::tensor_parallel(model, parallel, demand)?;
         dspark::check_draft(dspark, draft_demand, draft_tokens)?;
-        deployment.graphs = DeepseekV41CudaGraphs::new(&parallel.cudagraph_capture_sizes, deepseek_v41_config::MAX_NUM_SEQS, &[draft_tokens + 1]);
-        deployment.kv_cache_layout = deepseek_v41_config::kv_cache_layout(model, parallel.tp_size, dspark.num_draft_layers);
+        deployment.graphs = DeepseekV41CudaGraphs::new(&parallel.cudagraph_capture_sizes, vllm::MAX_NUM_SEQS, &[draft_tokens + 1]);
+        deployment.kv_cache_layout = kv_layout::kv_cache_layout(model, parallel.tp_size, dspark.num_draft_layers);
         let draft = Geometry { model: draft_model(model, dspark), ..deployment.geometry.clone() };
         let moe = MoeExchange::TensorParallel { expert_ranks: parallel.ep_size, demand: draft_demand.clone() };
         deployment.speculation = Some(speculation(model, dspark, draft_tokens, draft, moe, None));
@@ -200,9 +215,9 @@ impl Deployment {
         let rules = deepinfer_dflash::draft_rules(dspark, parallel, draft_demand, draft_tokens, dflash)?;
         if rules.is_none() {
             // DeepInfer's own layout already holds every MTP layer's window.
-            deployment.kv_cache_layout = deepseek_v41_config::kv_cache_layout(model, 1, dspark.num_draft_layers);
+            deployment.kv_cache_layout = kv_layout::kv_cache_layout(model, 1, dspark.num_draft_layers);
         }
-        let graphs = DeepseekV41CudaGraphs::new(&parallel.cudagraph_capture_sizes, deepseek_v41_config::MAX_NUM_SEQS, &[draft_tokens + 1]);
+        let graphs = DeepseekV41CudaGraphs::new(&parallel.cudagraph_capture_sizes, vllm::MAX_NUM_SEQS, &[draft_tokens + 1]);
         let ranks = parallel.dp_size;
         let draft_cfg = draft_model(model, dspark);
         let mut draft = Geometry { model: draft_cfg.clone(), ..deployment.geometry.clone() };
@@ -267,12 +282,12 @@ impl Deployment {
             if recording.calls.iter().any(|call| call.name == name) { defaults.call(name, backends) } else { defaults }
         };
         let defaults = BackendDefaults::new()
-            .kind::<ElementwiseSpec>(deepseek_v41_config::ELEMENTWISE_BACKENDS)
-            .kind::<GemmFp32OutputSpec>(deepseek_v41_config::FP32_GEMM_BACKENDS)
-            .kind::<EngramLookupSpec>(deepseek_v41_config::ENGRAM_LOOKUP_BACKENDS)
-            .kind::<AllReduceFusionSpec>(deepseek_v41_config::ALL_REDUCE_BACKENDS)
-            .kind::<AllReduceSpec>(deepseek_v41_config::ALL_GATHER_PROXY_BACKENDS)
-            .kind::<Nvfp4FusedMoeSpec>(deepseek_v41_config::MOE_BACKENDS)
+            .kind::<ElementwiseSpec>(vllm::ELEMENTWISE_BACKENDS)
+            .kind::<GemmFp32OutputSpec>(vllm::FP32_GEMM_BACKENDS)
+            .kind::<EngramLookupSpec>(vllm::ENGRAM_LOOKUP_BACKENDS)
+            .kind::<AllReduceFusionSpec>(vllm::ALL_REDUCE_BACKENDS)
+            .kind::<AllReduceSpec>(vllm::ALL_GATHER_PROXY_BACKENDS)
+            .kind::<Nvfp4FusedMoeSpec>(vllm::MOE_BACKENDS)
             .kind::<MoeEpQuantizedAllGatherSpec>(data_parallel::COLLECTIVE_BACKENDS)
             .kind::<MoeEpReduceScatterSpec>(data_parallel::COLLECTIVE_BACKENDS);
         if self.is_deepinfer() {
@@ -308,29 +323,29 @@ impl Deployment {
                 .kind::<MegaMoeSpec>(data_parallel::DEEPINFER_MEGA_MOE_BACKENDS);
         }
         let defaults = defaults
-            .kind_with_dtype::<SingleGemmSpec>(DType::Mxfp8E4m3, deepseek_v41_config::MXFP8_GEMM_BACKENDS)
-            .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, deepseek_v41_config::LM_HEAD_BACKENDS)
-            .kind::<BatchedGemmSpec>(deepseek_v41_config::WO_A_BACKENDS)
-            .kind::<MhcFusedPostPreRmsNormSpec>(deepseek_v41_config::MHC_BACKENDS)
-            .kind::<MhcPreRmsNormSpec>(deepseek_v41_config::MHC_TILELANG_BACKENDS)
-            .kind::<QPadKvRopeMxfp8InsertSpec>(deepseek_v41_config::KV_INSERT_BACKENDS)
-            .kind::<DsaMqaLogitsPrefillSpec>(deepseek_v41_config::INDEX_LOGITS_BACKENDS)
-            .kind::<DsaPagedMqaLogitsDecodeSpec>(deepseek_v41_config::INDEX_LOGITS_BACKENDS)
-            .kind::<CompressedSparseMlaRopeCastSpec>(deepseek_v41_config::MEGA_ATTN_BACKENDS);
+            .kind_with_dtype::<SingleGemmSpec>(DType::Mxfp8E4m3, vllm::MXFP8_GEMM_BACKENDS)
+            .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, vllm::LM_HEAD_BACKENDS)
+            .kind::<BatchedGemmSpec>(vllm::WO_A_BACKENDS)
+            .kind::<MhcFusedPostPreRmsNormSpec>(vllm::MHC_BACKENDS)
+            .kind::<MhcPreRmsNormSpec>(vllm::MHC_TILELANG_BACKENDS)
+            .kind::<QPadKvRopeMxfp8InsertSpec>(vllm::KV_INSERT_BACKENDS)
+            .kind::<DsaMqaLogitsPrefillSpec>(vllm::INDEX_LOGITS_BACKENDS)
+            .kind::<DsaPagedMqaLogitsDecodeSpec>(vllm::INDEX_LOGITS_BACKENDS)
+            .kind::<CompressedSparseMlaRopeCastSpec>(vllm::MEGA_ATTN_BACKENDS);
         // The kernel before the first three has already quantized their input, so these GEMMs do not quantize.
         [
-            ("attn.wq_b", deepseek_v41_config::MXFP8_PREQUANTIZED_GEMM_BACKENDS),
-            ("attn.indexer.wq_b", deepseek_v41_config::MXFP8_PREQUANTIZED_GEMM_BACKENDS),
-            ("attn.wo_b", deepseek_v41_config::MXFP8_PREQUANTIZED_GEMM_BACKENDS),
-            ("attn.mhc_overlap.post", deepseek_v41_config::MHC_TILELANG_BACKENDS),
-            ("ffn.mhc_overlap.post", deepseek_v41_config::MHC_TILELANG_BACKENDS),
-            ("attn.decode_swapab", deepseek_v41_config::SWAPAB_ATTN_BACKENDS),
+            ("attn.wq_b", vllm::MXFP8_PREQUANTIZED_GEMM_BACKENDS),
+            ("attn.indexer.wq_b", vllm::MXFP8_PREQUANTIZED_GEMM_BACKENDS),
+            ("attn.wo_b", vllm::MXFP8_PREQUANTIZED_GEMM_BACKENDS),
+            ("attn.mhc_overlap.post", vllm::MHC_TILELANG_BACKENDS),
+            ("ffn.mhc_overlap.post", vllm::MHC_TILELANG_BACKENDS),
+            ("attn.decode_swapab", vllm::SWAPAB_ATTN_BACKENDS),
         ].into_iter().fold(defaults, |defaults, (name, backends)| call(defaults, name, backends))
     }
 }
 
 fn speculation(model: &DeepseekV41ModelCfg, dspark: &DsparkCfg, draft_tokens: u32, geometry: Geometry, moe: MoeExchange, deepinfer_sampler: Option<DeepInferSampler>) -> Speculation {
-    let kv = deepseek_v41_config::kv_groups(model, dspark.num_draft_layers);
+    let kv = kv_layout::kv_groups(model, dspark.num_draft_layers);
     Speculation { dspark: dspark.clone(), draft_tokens, geometry, moe, kv_groups: DraftGroups { kv, draft_kv: dspark.num_draft_layers.min(kv.swa) }, deepinfer_sampler }
 }
 
@@ -676,7 +691,7 @@ pub struct DeepseekV41Model {
 impl DeepseekV41Model {
     pub fn build(name: &str, deployment: Deployment, bridge: &PerfApiBridge) -> Result<Self, BuildError> {
         let recording = dsl::record(&deployment.gpu_name, || {
-            dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
+            dsl::provide_row_counts(crate::rules::batch::PROVIDED_ROW_COUNTS);
             DeepseekV41::new(deployment.clone()).forward();
         });
         let compiled = CompiledProgram::build(&recording, "forward", name, LayerFolding::AllIdentical, &deployment.backend_defaults(&recording), bridge)?;

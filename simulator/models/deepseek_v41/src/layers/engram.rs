@@ -6,7 +6,7 @@ use engine::timing::Dim;
 use engine::unison::dsl::{self, Extent, Tensor};
 use engine::op::{self, EngramTable, GemmOutput};
 
-use super::attention::{Geometry, ResidualStream, SublayerInput, ROWS};
+use crate::layers::attention::{Geometry, ResidualStream, SublayerInput, ROWS};
 
 /// Output width of wkv: a key per residual stream plus one value (the tensor's shape in the checkpoint; not in the config).
 const KEY_VALUE_WIDTH: u32 = 25_600;

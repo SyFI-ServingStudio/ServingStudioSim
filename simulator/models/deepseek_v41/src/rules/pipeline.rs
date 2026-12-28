@@ -3,12 +3,12 @@
 use engine::contract::kv_layout::KvCacheLayout;
 use engine::timing::expert_demand::ExpertDemand;
 use engine::timing::BuildError;
-use crate::config::{
-    stage_kv_cache_layout, BoundedReplay, DeepseekV41AttentionEntry, DeepseekV41CudaGraphs,
-    DeepseekV41ModelCfg,
-};
-use crate::data_parallel::DeepInferEngine;
-use crate::{config as deepseek_v41_config, data_parallel};
+use crate::{config, kv_layout};
+use crate::config::{DeepseekV41AttentionEntry, DeepseekV41ModelCfg};
+use crate::kv_layout::stage_kv_cache_layout;
+use crate::rules::{data_parallel, vllm};
+use crate::rules::data_parallel::DeepInferEngine;
+use crate::rules::vllm::{BoundedReplay, DeepseekV41CudaGraphs};
 use engine::model::pipeline::pp_indices;
 
 pub(crate) const ARCH_KIND: &str = "deepseek_v41_vllm_pp";
@@ -28,7 +28,7 @@ pub struct DeepseekV41VllmPpParallel {
     /// Empty: vLLM's default `get_pp_indices` split.
     pub layer_partition: Vec<u32>,
     pub gpu_name: String,
-    /// Resolved `--max-model-len` ([`tp_arch::resolve_max_model_len`]).
+    /// Resolved `--max-model-len` ([`crate::rules::vllm::resolve_max_model_len`]).
     pub max_model_len: u32,
     /// vLLM's decoder SWA bounded replay ([`BoundedReplay`], on by default).
     pub decoder_swa_bounded_replay: bool,
@@ -401,7 +401,7 @@ pub(crate) fn pipeline_rules(
     }
     let graphs = DeepseekV41CudaGraphs::new(
         &parallel.cudagraph_capture_sizes,
-        deepseek_v41_config::MAX_NUM_SEQS,
+        vllm::MAX_NUM_SEQS,
         &[1],
     );
     let multi_range = lists.iter().any(|list| list.len() > 1);
@@ -456,7 +456,7 @@ pub(crate) fn pipeline_rules(
                     // DeepInfer's MTP layers keep their sliding windows on
                     // the stage holding the last body layer.
                     let mtp = match index == last {
-                        true => u64::from(deepseek_v41_config::MTP_LAYERS),
+                        true => u64::from(config::MTP_LAYERS),
                         false => 0,
                     };
                     data_parallel::deepinfer_kv_cache_layout(
@@ -473,7 +473,7 @@ pub(crate) fn pipeline_rules(
         });
     }
     let kv_cache_layout =
-        deepseek_v41_config::kv_cache_layout(model, 1, 0).sharded(u32::from(parallel.pp_size));
+        kv_layout::kv_cache_layout(model, 1, 0).sharded(u32::from(parallel.pp_size));
     let unique_kv_cache_layout = match &parallel.deepinfer {
         Some(engine) => data_parallel::deepinfer_kv_cache_layout(
             model,

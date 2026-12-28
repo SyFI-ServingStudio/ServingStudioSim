@@ -33,145 +33,13 @@ use schema_derive::ProviderSchema;
 pub use engine::model::spec::{ModelSpec, RoutingKind};
 use engine::model::spec::{ArchParams, MARGINAL_ROUTING_KINDS, ROUTING_KINDS};
 
-use crate::model::{deepseek_v4, glm52, qwen35};
+use crate::model::{deepseek_v4, deepseek_v41, glm52, qwen35};
 use crate::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpCacheDtype};
 
 // ── iter-wise contract (unified, pd) ────────────────────────────────────────
 
 // AFD FFN selectors do not yet accept popularity files.
 const SYNTHETIC_ROUTING_KINDS: [&str; 2] = ["uniform", "random"];
-
-const fn default_deepseek_v41_dp_size() -> u32 {
-    4
-}
-
-fn default_decoder_swa_bounded_replay() -> bool {
-    true
-}
-
-/// The `engine` choices of `deepseek_v41_vllm_dp_attn_ep_moe` (mirror of
-/// [`DeepseekV41Engine`]).
-const DEEPSEEK_V41_ENGINES: [&str; 2] = ["vllm", "deepinfer"];
-
-/// Which engine's kernels `deepseek_v41_vllm_dp_attn_ep_moe` composes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeepseekV41Engine {
-    #[default]
-    Vllm,
-    Deepinfer,
-}
-
-/// The DeepInfer options of `deepseek_v41_vllm_dp_attn_ep_moe`, `None` under
-/// vLLM; DeepInfer-only fields set under vLLM are an error.
-pub fn deepseek_v41_dp_engine(
-    engine: DeepseekV41Engine,
-    num_redundant_experts: u32,
-    yoco_keep_tokens: u32,
-    engram_fetch: crate::model::deepseek_v41::engram_fetch::EngramFetch,
-    force_load_balance: bool,
-    prefill_chunk_tokens: u32,
-    max_num_seqs: u32,
-) -> anyhow::Result<Option<crate::model::deepseek_v41::data_parallel::DeepInferEngine>> {
-    let engram_fetch = engram_fetch.fetches();
-    match engine {
-        DeepseekV41Engine::Vllm => {
-            anyhow::ensure!(
-                num_redundant_experts == 0
-                    && yoco_keep_tokens == 0
-                    && !force_load_balance
-                    && prefill_chunk_tokens == 0,
-                "num_redundant_experts, yoco_keep_tokens, force_load_balance and \
-                 prefill_chunk_tokens are DeepInfer options; set engine: deepinfer"
-            );
-            Ok(None)
-        }
-        DeepseekV41Engine::Deepinfer => Ok(Some(
-            crate::model::deepseek_v41::data_parallel::DeepInferEngine {
-                num_redundant_experts,
-                yoco_keep_tokens: (yoco_keep_tokens > 0).then_some(yoco_keep_tokens),
-                engram_fetch,
-                force_load_balance,
-                prefill_chunk_tokens: (prefill_chunk_tokens > 0).then_some(prefill_chunk_tokens),
-                max_num_seqs,
-            },
-        )),
-    }
-}
-
-/// The DeepInfer options of `deepseek_v41_vllm_dp_attn_ep_moe_dspark`,
-/// `None` under vLLM; DeepInfer-only fields set under vLLM are an error.
-#[allow(clippy::too_many_arguments)]
-pub fn deepseek_v41_dp_dspark_engine(
-    engine: DeepseekV41Engine,
-    num_redundant_experts: u32,
-    draft_num_redundant_experts: u32,
-    yoco_keep_tokens: u32,
-    engram_fetch: crate::model::deepseek_v41::engram_fetch::EngramFetch,
-    force_load_balance: bool,
-    max_num_seqs: u32,
-    graph_interval: u32,
-    draft_graph_interval: u32,
-    sampling: crate::model::deepseek_v41::deepinfer_dflash::DeepInferSampling,
-) -> anyhow::Result<
-    Option<(
-        crate::model::deepseek_v41::data_parallel::DeepInferEngine,
-        crate::model::deepseek_v41::deepinfer_dflash::DflashDeepInfer,
-    )>,
-> {
-    if engine == DeepseekV41Engine::Vllm {
-        anyhow::ensure!(
-            draft_num_redundant_experts == 0,
-            "draft_num_redundant_experts is a DeepInfer option; set engine: deepinfer"
-        );
-        anyhow::ensure!(
-            sampling == Default::default(),
-            "sampler_* are DeepInfer options; set engine: deepinfer"
-        );
-    }
-    anyhow::ensure!(
-        graph_interval > 0 && draft_graph_interval > 0,
-        "DeepInfer graph intervals must be positive"
-    );
-    Ok(deepseek_v41_dp_engine(
-        engine,
-        num_redundant_experts,
-        yoco_keep_tokens,
-        engram_fetch,
-        force_load_balance,
-        0,
-        max_num_seqs,
-    )?
-    .map(|engine| {
-        (
-            engine,
-            crate::model::deepseek_v41::deepinfer_dflash::DflashDeepInfer {
-                draft_num_redundant_experts,
-                graph_interval,
-                draft_graph_interval,
-                sampling,
-            },
-        )
-    }))
-}
-
-const fn default_deepinfer_max_num_seqs() -> u32 {
-    256
-}
-
-const fn default_deepinfer_graph_interval() -> u32 {
-    8
-}
-
-const fn default_deepseek_v41_max_num_batched_tokens() -> u32 {
-    crate::model::deepseek_v41::config::MAX_BATCHED_TOKENS
-}
-
-fn default_deepseek_v41_cudagraph_capture_sizes() -> Vec<u32> {
-    crate::model::deepseek_v41::config::vllm_default_cudagraph_capture_sizes(
-        crate::model::deepseek_v41::config::MAX_BATCHED_TOKENS,
-    )
-}
 
 const fn default_glm52_nvfp4_parallel_size() -> u16 {
     4
@@ -220,11 +88,6 @@ const fn default_glm53_flash_indexer_max_logits_mb() -> u32 {
 /// drafted positions.
 const fn default_dflash2_draft_tokens() -> u32 {
     7
-}
-
-/// DeepSeek-V4.1-Flash's `dspark_block_size`.
-const fn default_dspark_draft_tokens() -> u32 {
-    5
 }
 
 /// KDA recurrent state pool dtype (vLLM `--mamba-ssm-cache-dtype`).
@@ -456,425 +319,12 @@ pub enum IterArchSel {
     },
     DeepseekV4Vllm(deepseek_v4::archs::DeepseekV4Vllm),
     DeepseekV4VllmSerialStreams(deepseek_v4::archs::DeepseekV4VllmSerialStreams),
-    /// DeepSeek-V4.1-Flash at vLLM's physical kernel boundaries on B200: TP4
-    /// attention and EP4 experts over the same four ranks (deployment
-    /// invariants). Routed demand normally comes from the capture's token
-    /// corpus (`routing = corpus`), the demand its MoE rows were profiled on.
-    DeepseekV41Vllm {
-        #[serde(flatten)]
-        model: ModelSpec,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token expert routes from a `token_corpus` pass, as a
-        /// manifest path. Requires `routing = corpus`. All 40 routed layers
-        /// share one binding over the corpus's layer axis.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// vLLM `--max-model-len`: the longest request, and the extent the
-        /// FlashMLA prefill planner sizes its compressed-KV workspace for.
-        /// Omitted, the checkpoint's `max_position_embeddings` (1048576), as
-        /// vLLM defaults it; anything larger is refused.
-        #[serde(default)]
-        #[param(cache_key)]
-        max_model_len: Option<u32>,
-        /// vLLM's decoder SWA bounded replay (`swa_bounded_replay`, on by
-        /// default): on eager steps and large PIECEWISE steps the layers from
-        /// the last KV source on run only each request's last
-        /// `sliding_window` rows. `false` is the counterfactual without it.
-        #[serde(default = "default_decoder_swa_bounded_replay")]
-        #[param(default = true, cache_key)]
-        decoder_swa_bounded_replay: bool,
-        /// vLLM `--max-num-batched-tokens` (the chunk size): the FlashMLA
-        /// prefill workspace identity of the mega attention.
-        #[serde(default = "default_deepseek_v41_max_num_batched_tokens")]
-        #[param(default = 2048, cache_key)]
-        max_num_batched_tokens: u32,
-        /// vLLM `--cudagraph-capture-sizes`: the PIECEWISE token sizes (the
-        /// last one is the capture limit); the FULL decode graphs' request
-        /// counts derive from them and `max_num_seqs` 64 as vLLM's MRV2
-        /// runner does. Omitted: vLLM's default list up to 2048. Empty: eager.
-        #[serde(default = "default_deepseek_v41_cudagraph_capture_sizes")]
-        cudagraph_capture_sizes: Vec<u32>,
-    },
-    /// DeepSeek-V4.1-Flash under vLLM DP4 attention + EP4 experts on B200
-    /// (`--data-parallel-size 4 --enable-expert-parallel`, TP1): every rank
-    /// its own engine with its own batch and KV; attention, Engram, shared
-    /// expert and the full-vocabulary lm_head at TP1, the routed experts
-    /// behind an MXFP8 all-gatherv and a bf16 reduce-scatterv.
-    DeepseekV41VllmDpAttnEpMoe {
-        #[serde(flatten)]
-        model: ModelSpec,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token expert routes from a `token_corpus` pass, as a
-        /// manifest path. Requires `routing = corpus`.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// vLLM `--max-model-len`, as for `deepseek_v41_vllm`.
-        #[serde(default)]
-        #[param(cache_key)]
-        max_model_len: Option<u32>,
-        /// vLLM's decoder SWA bounded replay, as for `deepseek_v41_vllm`;
-        /// the DP ranks replay together.
-        #[serde(default = "default_decoder_swa_bounded_replay")]
-        #[param(default = true, cache_key)]
-        decoder_swa_bounded_replay: bool,
-        /// vLLM `--max-num-batched-tokens` per rank, as for `deepseek_v41_vllm`.
-        #[serde(default = "default_deepseek_v41_max_num_batched_tokens")]
-        #[param(default = 2048, cache_key)]
-        max_num_batched_tokens: u32,
-        /// vLLM `--cudagraph-capture-sizes` per rank, as for
-        /// `deepseek_v41_vllm`. Omitted: vLLM's default list up to 2048.
-        /// Empty: eager.
-        #[serde(default = "default_deepseek_v41_cudagraph_capture_sizes")]
-        cudagraph_capture_sizes: Vec<u32>,
-        /// Serving engine whose kernels run the layers: `vllm` (the fork) or
-        /// `deepinfer` (DeepGEMM mega MoE, DeepGEMM MXFP8 linears, YoCo
-        /// prefill truncation; `DeepInferEngine`).
-        #[serde(default)]
-        #[param(string, default = "vllm", choices = DEEPSEEK_V41_ENGINES, cache_key)]
-        engine: DeepseekV41Engine,
-        /// DeepInfer only: EPLB redundant expert slots (`num_extra_experts`).
-        #[serde(default)]
-        #[param(default = 0, cache_key)]
-        num_redundant_experts: u32,
-        /// DeepInfer only: YoCo prefill truncation keeps this many rows per
-        /// request past the cut layer (`DEEPINFER_YOCO_PREFILL_KEEP_TOKENS`);
-        /// 0 = off. `decoder_swa_bounded_replay` is vLLM's and is ignored.
-        #[serde(default)]
-        #[param(default = 0, cache_key)]
-        yoco_keep_tokens: u32,
-        /// How Engram rows reach the GPU: `uva` (vLLM's host-UVA lookup; under
-        /// `engine: deepinfer` an approximation, see
-        /// `model::deepseek_v41::engram_fetch`), `off` (the fetch priced out,
-        /// the Engram blocks' compute stays) or `none` (Engram fully off).
-        /// `true`/`false` read as uva/off.
-        #[serde(default)]
-        #[param(string, default = "uva", choices = crate::model::deepseek_v41::engram_fetch::ENGRAM_FETCH_CHOICES, cache_key)]
-        engram_fetch: crate::model::deepseek_v41::engram_fetch::EngramFetch,
-        /// DeepInfer only: `max_num_seqs` (EngineArgs default 256). It sizes
-        /// the per-sequence state slots DeepInfer reserves out of the KV budget
-        /// (`cache_engine.py`), so it moves the token capacity.
-        #[serde(default = "default_deepinfer_max_num_seqs")]
-        #[param(default = 256, cache_key)]
-        deepinfer_max_num_seqs: u32,
-        /// DP ranks per replica, which are also its EP group (2, 4 or 8; the
-        /// captured deployment is 4). A pool of `replicas` such groups places
-        /// sessions by prefix affinity like the PP replicas.
-        #[serde(default = "default_deepseek_v41_dp_size")]
-        #[param(default = 4, cache_key)]
-        dp_size: u32,
-        /// DeepInfer only: its benchmark's `DEEPINFER_FORCE_LOAD_BALANCE=1`
-        /// (`examples/benchmark.py`): every token takes top-k distinct slots
-        /// uniformly at random instead of the router's experts. For
-        /// reproducing DeepInfer's own benchmark numbers only.
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        force_load_balance: bool,
-        /// DeepInfer only, `routing: corpus`: the tokens one request
-        /// contributes to a prefill batch (its prompt chunk). The mega MoE
-        /// draws a batch's routes as contiguous corpus segments of this
-        /// length, because one request's tokens route alike; 0 draws
-        /// independent tokens.
-        #[serde(default)]
-        #[param(default = 0, cache_key)]
-        prefill_chunk_tokens: u32,
-    },
-    /// DeepSeek-V4.1-Flash under plain pipeline parallelism on B200: each of
-    /// `pp_size` stages is one GPU running a contiguous layer range at TP1 /
-    /// EP1 (all heads and all 384 experts local, no collective). Any partition
-    /// is modeled; a cut inside a KV-sharing group keeps a copy of the
-    /// upstream KV source on the reading stage and forwards its new entries,
-    /// and bounded replay spans the stages after layer 20 (see
-    /// `simulator/models/deepseek_v41/src/pipeline.rs`). Runs only under deployment `pp`.
-    DeepseekV41VllmPp {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Pipeline stages, one GPU each.
-        #[param(cache_key)]
-        pp_size: u16,
-        /// vLLM `VLLM_PP_LAYER_PARTITION`: layers per stage, `pp_size`
-        /// positive counts summing to 40. Empty: vLLM's `get_pp_indices`.
-        #[serde(default)]
-        layer_partition: Vec<u32>,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token expert routes from a `token_corpus` pass, as a
-        /// manifest path. Requires `routing = corpus`. Routes are per token,
-        /// so a corpus captured at any EP size folds to EP1.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// vLLM `--max-model-len`, as for `deepseek_v41_vllm`.
-        #[serde(default)]
-        #[param(cache_key)]
-        max_model_len: Option<u32>,
-        /// vLLM's decoder SWA bounded replay, as for `deepseek_v41_vllm`.
-        #[serde(default = "default_decoder_swa_bounded_replay")]
-        #[param(default = true, cache_key)]
-        decoder_swa_bounded_replay: bool,
-        /// vLLM `--max-num-batched-tokens`, as for `deepseek_v41_vllm`.
-        #[serde(default = "default_deepseek_v41_max_num_batched_tokens")]
-        #[param(default = 2048, cache_key)]
-        max_num_batched_tokens: u32,
-        /// vLLM `--cudagraph-capture-sizes`, as for `deepseek_v41_vllm`.
-        /// Omitted: vLLM's default list up to 2048. Empty: eager.
-        #[serde(default = "default_deepseek_v41_cudagraph_capture_sizes")]
-        cudagraph_capture_sizes: Vec<u32>,
-        /// Per stage, its layer ranges as `start-end` (end exclusive), stages
-        /// separated by `;` (a folded split: `0-10,20-30;10-20,30-40`).
-        /// Overrides `layer_partition`; a fold needs a worker back pass
-        /// (`back_flush`). Empty: `layer_partition`.
-        #[serde(default)]
-        #[param(string, cache_key)]
-        stage_layers: String,
-        /// How the replay cut layer's input reaches it: `v1` all rows' state,
-        /// `v2` continuing rows' state + collapsed hidden, `v3` continuing
-        /// rows' state + the cut source's KV entries (`write_kv` before the
-        /// hop).
-        #[serde(default)]
-        #[param(string, default = "v1", choices = ["v1", "v2", "v3"], cache_key)]
-        cut_handoff: crate::model::deepseek_v41::stages::CutHandoff,
-        /// Serving engine whose kernels run each stage, as for
-        /// `deepseek_v41_vllm_dp_attn_ep_moe` (`deepinfer`: DeepGEMM mega MoE
-        /// over the GPU's own 384 experts, DeepGEMM MXFP8 linears, YoCo).
-        #[serde(default)]
-        #[param(string, default = "vllm", choices = DEEPSEEK_V41_ENGINES, cache_key)]
-        engine: DeepseekV41Engine,
-        /// DeepInfer only: YoCo keep rows per request past the cut; 0 = off.
-        #[serde(default)]
-        #[param(default = 0, cache_key)]
-        yoco_keep_tokens: u32,
-        /// How Engram rows reach the GPU, as for `deepseek_v41_vllm_dp_attn_ep_moe`.
-        #[serde(default)]
-        #[param(string, default = "uva", choices = crate::model::deepseek_v41::engram_fetch::ENGRAM_FETCH_CHOICES, cache_key)]
-        engram_fetch: crate::model::deepseek_v41::engram_fetch::EngramFetch,
-        /// DeepInfer only: `max_num_seqs` (EngineArgs default 256). It sizes
-        /// the per-sequence state slots DeepInfer reserves out of the KV budget
-        /// (`cache_engine.py`), so it moves the token capacity.
-        #[serde(default = "default_deepinfer_max_num_seqs")]
-        #[param(default = 256, cache_key)]
-        deepinfer_max_num_seqs: u32,
-    },
-    /// The same DeepSeek-V4.1 kernels with the gated side streams (stage-A
-    /// input projections, the compressor aux stream, the shared expert)
-    /// serialized; the Engram lookups keep racing the main path. An explicit
-    /// alignment counterfactual, not a runtime knob on the production selector.
-    DeepseekV41VllmSerialStreams {
-        #[serde(flatten)]
-        model: ModelSpec,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// vLLM `--max-model-len`: the longest request, and the extent the
-        /// FlashMLA prefill planner sizes its compressed-KV workspace for.
-        /// Omitted, the checkpoint's `max_position_embeddings` (1048576), as
-        /// vLLM defaults it; anything larger is refused.
-        #[serde(default)]
-        #[param(cache_key)]
-        max_model_len: Option<u32>,
-        /// vLLM's decoder SWA bounded replay (`swa_bounded_replay`, on by
-        /// default): on eager steps and large PIECEWISE steps the layers from
-        /// the last KV source on run only each request's last
-        /// `sliding_window` rows. `false` is the counterfactual without it.
-        #[serde(default = "default_decoder_swa_bounded_replay")]
-        #[param(default = true, cache_key)]
-        decoder_swa_bounded_replay: bool,
-        /// vLLM `--max-num-batched-tokens` (the chunk size): the FlashMLA
-        /// prefill workspace identity of the mega attention.
-        #[serde(default = "default_deepseek_v41_max_num_batched_tokens")]
-        #[param(default = 2048, cache_key)]
-        max_num_batched_tokens: u32,
-        /// vLLM `--cudagraph-capture-sizes`: the PIECEWISE token sizes (the
-        /// last one is the capture limit); the FULL decode graphs' request
-        /// counts derive from them and `max_num_seqs` 64 as vLLM's MRV2
-        /// runner does. Omitted: vLLM's default list up to 2048. Empty: eager.
-        #[serde(default = "default_deepseek_v41_cudagraph_capture_sizes")]
-        cudagraph_capture_sizes: Vec<u32>,
-    },
-    /// The DeepSeek-V4.1 target driven by its **DSpark** proposer
-    /// (`--speculative-config {"method":"dspark"}`): three SWA-only draft
-    /// layers drafting a `draft_tokens` block in one pass, then that many
-    /// sequential Markov steps. TP4 attention + EP4 experts as the target.
-    DeepseekV41VllmDspark {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Target routing; the draft MoE routes uniformly (no capture).
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Target per-token routes (`routing = corpus`), recorded at the
-        /// verify width when available.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// vLLM `--max-model-len`, as for `deepseek_v41_vllm`.
-        #[serde(default)]
-        #[param(cache_key)]
-        max_model_len: Option<u32>,
-        /// Positions drafted per request: must equal `dspark_block_size`.
-        #[serde(default = "default_dspark_draft_tokens")]
-        #[param(default = 5, cache_key)]
-        draft_tokens: u32,
-        /// Decoder SWA bounded replay of the target, as for `deepseek_v41_vllm`.
-        #[serde(default = "default_decoder_swa_bounded_replay")]
-        #[param(default = true, cache_key)]
-        decoder_swa_bounded_replay: bool,
-        /// vLLM `--max-num-batched-tokens`, as for `deepseek_v41_vllm`.
-        #[serde(default = "default_deepseek_v41_max_num_batched_tokens")]
-        #[param(default = 2048, cache_key)]
-        max_num_batched_tokens: u32,
-        /// vLLM `--cudagraph-capture-sizes`, as for `deepseek_v41_vllm`; the
-        /// FULL verify and draft graphs' request counts derive from it at the
-        /// verify width. Omitted: vLLM's default list up to 2048. Empty: eager.
-        #[serde(default = "default_deepseek_v41_cudagraph_capture_sizes")]
-        cudagraph_capture_sizes: Vec<u32>,
-    },
-    /// [`DeepseekV41VllmDspark`] over the DP4 target
-    /// (`deepseek_v41_vllm_dp_attn_ep_moe`): rank-local sampler and proposer
-    /// edges, draft layers as DP layers with the EP-sharded draft MoE.
-    /// The DeepSeek-V4.1 target driven by its **DSpark** proposer
-    /// (`--speculative-config {"method":"dspark"}`): three SWA-only draft
-    /// layers drafting a `draft_tokens` block in one pass, then that many
-    /// sequential Markov steps. TP4 attention + EP4 experts as the target.
-    DeepseekV41VllmDpAttnEpMoeDspark {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Target routing; the draft MoE routes uniformly (no capture).
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Target per-token routes (`routing = corpus`), recorded at the
-        /// verify width when available.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// vLLM `--max-model-len`, as for `deepseek_v41_vllm`.
-        #[serde(default)]
-        #[param(cache_key)]
-        max_model_len: Option<u32>,
-        /// Positions drafted per request: must equal `dspark_block_size`.
-        #[serde(default = "default_dspark_draft_tokens")]
-        #[param(default = 5, cache_key)]
-        draft_tokens: u32,
-        /// Decoder SWA bounded replay of the target, as for `deepseek_v41_vllm`.
-        #[serde(default = "default_decoder_swa_bounded_replay")]
-        #[param(default = true, cache_key)]
-        decoder_swa_bounded_replay: bool,
-        /// vLLM `--max-num-batched-tokens`, as for `deepseek_v41_vllm`.
-        #[serde(default = "default_deepseek_v41_max_num_batched_tokens")]
-        #[param(default = 2048, cache_key)]
-        max_num_batched_tokens: u32,
-        /// vLLM `--cudagraph-capture-sizes`, as for `deepseek_v41_vllm`; the
-        /// FULL verify and draft graphs' request counts derive from it at the
-        /// verify width. Omitted: vLLM's default list up to 2048. Empty: eager.
-        /// vLLM only; DeepInfer sizes its graphs from `max_num_seqs` and the
-        /// two graph intervals below.
-        #[serde(default = "default_deepseek_v41_cudagraph_capture_sizes")]
-        cudagraph_capture_sizes: Vec<u32>,
-        /// Serving engine, as for `deepseek_v41_vllm_dp_attn_ep_moe`. Under
-        /// `deepinfer` the proposer is DeepInfer's DFlash (mtp/dflash.py).
-        #[serde(default)]
-        #[param(string, default = "vllm", choices = DEEPSEEK_V41_ENGINES, cache_key)]
-        engine: DeepseekV41Engine,
-        /// DeepInfer only: the target MoE's EPLB redundant slots.
-        #[serde(default)]
-        #[param(default = 0, cache_key)]
-        num_redundant_experts: u32,
-        /// DeepInfer only: the draft MoE's redundant slots
-        /// (`dflash_num_extra_experts`).
-        #[serde(default)]
-        #[param(default = 0, cache_key)]
-        draft_num_redundant_experts: u32,
-        /// DeepInfer only: YoCo prefill truncation, as for
-        /// `deepseek_v41_vllm_dp_attn_ep_moe`.
-        #[serde(default)]
-        #[param(default = 0, cache_key)]
-        yoco_keep_tokens: u32,
-        /// How Engram rows reach the GPU, as for `deepseek_v41_vllm_dp_attn_ep_moe`.
-        #[serde(default)]
-        #[param(string, default = "uva", choices = crate::model::deepseek_v41::engram_fetch::ENGRAM_FETCH_CHOICES, cache_key)]
-        engram_fetch: crate::model::deepseek_v41::engram_fetch::EngramFetch,
-        /// DeepInfer only: `max_num_seqs`; sizes the state slots and the
-        /// largest CUDA graphs (`max_num_seqs x (1 + draft_tokens)` target
-        /// rows, `max_num_seqs` draft requests).
-        #[serde(default = "default_deepinfer_max_num_seqs")]
-        #[param(default = 256, cache_key)]
-        deepinfer_max_num_seqs: u32,
-        /// DeepInfer only: `DEEPINFER_CUDAGRAPH_BATCH_SIZE_INTERVAL` (default
-        /// 8; DeepInfer's benchmark sets 32): the target graphs' row sizes.
-        #[serde(default = "default_deepinfer_graph_interval")]
-        #[param(default = 8, cache_key)]
-        deepinfer_graph_interval: u32,
-        /// DeepInfer only: `DEEPINFER_DFLASH_CUDAGRAPH_BATCH_SIZE_INTERVAL`
-        /// (default 8): the draft graphs' request sizes.
-        #[serde(default = "default_deepinfer_graph_interval")]
-        #[param(default = 8, cache_key)]
-        deepinfer_draft_graph_interval: u32,
-        /// DeepInfer only: forced load balance on the target MoE, as for
-        /// `deepseek_v41_vllm_dp_attn_ep_moe`; the draft MoE always routes.
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        force_load_balance: bool,
-        /// DeepInfer only: the requests sample with top-p (`top_p < 1`), which
-        /// adds a radix pass to the fused sampler.
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        sampler_top_p: bool,
-        /// DeepInfer only: the requests sample with top-k (`top_k > 0`).
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        sampler_top_k: bool,
-        /// DeepInfer only: the requests' `top_logprobs` (0 = none): a sorted
-        /// top-k of that width per verify row.
-        #[serde(default)]
-        #[param(default = 0, cache_key)]
-        sampler_top_logprobs: u32,
-    },
+    DeepseekV41Vllm(deepseek_v41::archs::DeepseekV41Vllm),
+    DeepseekV41VllmDpAttnEpMoe(deepseek_v41::archs::DeepseekV41VllmDpAttnEpMoe),
+    DeepseekV41VllmPp(deepseek_v41::archs::DeepseekV41VllmPp),
+    DeepseekV41VllmSerialStreams(deepseek_v41::archs::DeepseekV41VllmSerialStreams),
+    DeepseekV41VllmDspark(deepseek_v41::archs::DeepseekV41VllmDspark),
+    DeepseekV41VllmDpAttnEpMoeDspark(deepseek_v41::archs::DeepseekV41VllmDpAttnEpMoeDspark),
     Glm52VllmDsaMoe(glm52::archs::Glm52VllmDsaMoe),
     Glm52VllmNvfp4DsaMoe(glm52::archs::Glm52VllmNvfp4DsaMoe),
     Glm52VllmNvfp4DpAttnDsaMoe(glm52::archs::Glm52VllmNvfp4DpAttnDsaMoe),
@@ -2369,13 +1819,13 @@ impl IterArchSel {
             Self::Glm52VllmNvfp4DsaMoeSpeculative(arch) => arch.draft_tokens(),
             Self::Glm53VllmNvfp4DpAttnEpMoeDflash2(arch) => arch.draft_tokens(),
             Self::Glm53VllmNvfp4DsaMoeDflash2(arch) => arch.draft_tokens(),
+            Self::DeepseekV41VllmDspark(arch) => arch.draft_tokens(),
+            Self::DeepseekV41VllmDpAttnEpMoeDspark(arch) => arch.draft_tokens(),
             Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { draft_tokens, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
             | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { draft_tokens, .. }
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
             | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
-            | Self::DeepseekV41VllmDspark { draft_tokens, .. }
-            | Self::DeepseekV41VllmDpAttnEpMoeDspark { draft_tokens, .. }
             | Self::MinimaxM4OfficialDcp8 { draft_tokens, .. }
             | Self::MinimaxM4OfficialTp7Batch { draft_tokens, .. } => Some(*draft_tokens),
             // At draft_tokens 0 the M4 archs run the target alone on the chunked worker.
@@ -2402,6 +1852,12 @@ impl IterArchSel {
             Self::Glm53VllmNvfp4DsaMoeDflash2(arch) => arch.model(),
             Self::DeepseekV4Vllm(arch) => arch.model(),
             Self::DeepseekV4VllmSerialStreams(arch) => arch.model(),
+            Self::DeepseekV41Vllm(arch) => arch.model(),
+            Self::DeepseekV41VllmDpAttnEpMoe(arch) => arch.model(),
+            Self::DeepseekV41VllmPp(arch) => arch.model(),
+            Self::DeepseekV41VllmSerialStreams(arch) => arch.model(),
+            Self::DeepseekV41VllmDspark(arch) => arch.model(),
+            Self::DeepseekV41VllmDpAttnEpMoeDspark(arch) => arch.model(),
             Self::Qwen36Local { model, .. }
             | Self::Llama3Dense { model }
             | Self::Llama3DenseTp { model, .. }
@@ -2409,12 +1865,6 @@ impl IterArchSel {
             | Self::Qwen3MoeDpAttnEpFfn { model, .. }
             | Self::Qwen3MoeFp8DpAttnEpFfn { model, .. }
             | Self::Qwen3VllmMoeDpAttnEpFfn { model, .. }
-            | Self::DeepseekV41Vllm { model, .. }
-            | Self::DeepseekV41VllmSerialStreams { model, .. }
-            | Self::DeepseekV41VllmDspark { model, .. }
-            | Self::DeepseekV41VllmDpAttnEpMoeDspark { model, .. }
-            | Self::DeepseekV41VllmDpAttnEpMoe { model, .. }
-            | Self::DeepseekV41VllmPp { model, .. }
             | Self::Glm53FlashVllmFp8KdaDsaMoe { model, .. }
             | Self::Glm53FlashVllmFp8PpKdaDsaMoe { model, .. }
             | Self::Glm53FlashVllmFp8DpAttnEpMoe { model, .. }
@@ -2477,41 +1927,14 @@ impl IterArchSel {
             | Self::MinimaxM4CpPrefillEpMoe { max_model_len, .. }
             | Self::MinimaxM4DpAttnEpMoeDspark { max_model_len, .. }
             | Self::MinimaxM4Pp { max_model_len, .. } => Ok(*max_model_len),
-            Self::DeepseekV41Vllm {
-                model,
-                max_model_len,
-                ..
-            }
-            | Self::DeepseekV41VllmSerialStreams {
-                model,
-                max_model_len,
-                ..
-            }
-            | Self::DeepseekV41VllmDspark {
-                model,
-                max_model_len,
-                ..
-            }
-            | Self::DeepseekV41VllmDpAttnEpMoeDspark {
-                model,
-                max_model_len,
-                ..
-            }
-            | Self::DeepseekV41VllmDpAttnEpMoe {
-                model,
-                max_model_len,
-                ..
-            }
-            | Self::DeepseekV41VllmPp {
-                model,
-                max_model_len,
-                ..
-            } => crate::model::deepseek_v41::config::resolve_max_model_len(
-                *max_model_len,
-                model.max_position_embeddings()?,
-            ),
             Self::DeepseekV4Vllm(arch) => arch.max_model_len(),
             Self::DeepseekV4VllmSerialStreams(arch) => arch.max_model_len(),
+            Self::DeepseekV41Vllm(arch) => arch.max_model_len(),
+            Self::DeepseekV41VllmDpAttnEpMoe(arch) => arch.max_model_len(),
+            Self::DeepseekV41VllmPp(arch) => arch.max_model_len(),
+            Self::DeepseekV41VllmSerialStreams(arch) => arch.max_model_len(),
+            Self::DeepseekV41VllmDspark(arch) => arch.max_model_len(),
+            Self::DeepseekV41VllmDpAttnEpMoeDspark(arch) => arch.max_model_len(),
             Self::Qwen36Local { model, .. }
             | Self::Llama3Dense { model }
             | Self::Llama3DenseTp { model, .. }
