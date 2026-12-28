@@ -29,7 +29,7 @@ pub(super) fn rows(token_count: u32, request_count: u32) -> IterationBatch {
 }
 
 /// The [`ATTENTION`] batch. If only the longest context is given, every decode request is priced at it. verify_width: rows per request.
-pub(super) fn attention_batch(input: &VllmGlm52DsaAttnLocalWorkletInput, request_count: u32, verify_width: u32) -> IterationBatch {
+pub(super) fn attention_batch(input: &Glm52DsaAttnLocalInput, request_count: u32, verify_width: u32) -> IterationBatch {
     let (contexts, padded_rows) = match &input.decode {
         None => (Vec::new(), 0),
         Some(decode) => (
@@ -97,14 +97,6 @@ pub struct Glm52DsaAttnLocalInput {
     /// from `prefill_query_cache_pairs`.
     pub indexer_logits_pairs: Option<Vec<(u32, u32)>>,
 }
-
-pub type VllmGlm52DsaAttnLocalDecodeInput = Glm52DsaAttnLocalDecodeInput;
-
-pub type VllmGlm52DsaAttnLocalWorkletInput = Glm52DsaAttnLocalInput;
-
-pub type SglangGlm52DsaAttnLocalDecodeInput = Glm52DsaAttnLocalDecodeInput;
-
-pub type SglangGlm52DsaAttnLocalWorkletInput = Glm52DsaAttnLocalInput;
 
 #[cfg(test)]
 mod tests {

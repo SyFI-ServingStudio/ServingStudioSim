@@ -31,8 +31,7 @@ pub struct Glm53FlashDpAttnEpParallel {
     /// tokens priced at the 8,192-token mega MoE row), so it must cover the
     /// worker's `max_batch_tokens`. [`RANK_TOKEN_BUDGET`] by default.
     pub rank_token_budget: u32,
-    /// KDA `f_b` / `g_b` as one batched GEMM (worklet
-    /// `Glm53KdaAttnLocalWorkletConfig::merge_gate_b`).
+    /// KDA `f_b` / `g_b` as one batched GEMM.
     pub kda_gate_b_merged: bool,
     /// Compute the router gate once per MoE layer (the fork since #55736)
     /// instead of twice (the 2026-09 alignment capture's line).
@@ -100,7 +99,7 @@ impl Glm53FlashDpAttnEpParallel {
 /// The KV parts a DSA context-parallel peer copies.
 pub(crate) const DSA_COPY_PARTS: [&str; 3] = ["mla", "indexer", "kpool_tail"];
 
-/// The kernels a GLM-5.3-Flash NVFP4 DFlash2 graph runs where its worklets
+/// The kernels a GLM-5.3-Flash NVFP4 DFlash2 graph runs where its blocks
 /// take a backend choice. Each arch fixes its own set: [`VLLM_FORK_KERNELS`]
 /// here, the design's in [`DESIGN_KERNELS`]. A run config's `backends` map still overrides any role.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -195,7 +194,7 @@ pub(crate) fn verify_batch(input: &SpeculativeArchInput) -> UnifiedArchInput {
     }
 }
 
-/// The design's kernels where the worklets take a choice (module doc).
+/// The design's kernels where the blocks take a choice (module doc).
 pub const DESIGN_KERNELS: Glm53FlashDflash2Kernels = Glm53FlashDflash2Kernels {
     router_gate: &["vllm_gate_linear"],
     // Prefill-only roles run the PD prefill head's kernels (SSEngine's).

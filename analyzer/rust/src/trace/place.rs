@@ -56,7 +56,7 @@ impl<'a> Placer<'a> {
         self.place(w, track, 0, t0, 1.0)
     }
 
-    /// The composite label the arch attached to flat node `idx` (worklet name,
+    /// The composite label the model attached to flat node `idx` (block name,
     /// repeat-unit noun, …), or `None` if it left this node unlabeled.
     fn node_label(&self, idx: usize) -> Option<&str> {
         self.manifest

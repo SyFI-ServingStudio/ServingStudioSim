@@ -23,7 +23,7 @@ pub enum DeepseekV41AttentionEntry {
     /// Layer 0: hc-copy expand (`nvidia/model.py:434`) and the non-fused pre
     /// (`mhc_pre_delayed_tilelang`, `:435`).
     Layer0Pre,
-    /// Engram layers: the Engram worklet already ran the non-fused pre
+    /// Engram layers: the Engram block already ran the non-fused pre
     /// (`nvidia/model.py:480`).
     AfterEngram,
     /// One DeepGEMM `mega_mhc` (`nvidia/model.py:497`).
@@ -51,7 +51,7 @@ pub struct DeepseekV41AttentionLayer {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct DeepseekV41AttentionTpWorkletInput {
+pub struct DeepseekV41AttentionInput {
     /// Rows the dense spine runs (scheduled tokens, CUDA-graph padding included).
     pub num_tokens: u32,
     /// `(query_len, context_len)` per prefill request.
@@ -1210,7 +1210,7 @@ pub struct LayerInput {
     pub rows: u32,
     /// Of `rows`, the scheduled ones (the rest are padding the runner marks).
     pub scheduled_rows: u32,
-    pub attention: DeepseekV41AttentionTpWorkletInput,
+    pub attention: DeepseekV41AttentionInput,
 }
 
 /// A step, normalized: the batch the layers before the replay cut (and the
@@ -1302,7 +1302,7 @@ pub(crate) fn layer_input(
     LayerInput {
         rows,
         scheduled_rows,
-        attention: DeepseekV41AttentionTpWorkletInput {
+        attention: DeepseekV41AttentionInput {
             num_tokens: rows,
             prefill_query_context_pairs: prefill,
             decode_kv_lens: decode_rows(decode),
@@ -1607,7 +1607,7 @@ mod tests {
     }
 
     #[test]
-    fn config_layer_kinds_match_the_worklet_production_schedule() {
+    fn config_layer_kinds_match_the_production_schedule() {
         let cfg = model_cfg();
         for layer in 0..40 {
             let kind = cfg.layer_kind(layer);

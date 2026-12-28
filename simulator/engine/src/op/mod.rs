@@ -148,7 +148,7 @@ pub use elementwise::{
 };
 pub use flash_attention_train::{flash_attention_train_backward, flash_attention_train_forward};
 pub use optimizer::{multi_tensor_adam, multi_tensor_l2norm};
-pub use gemm::{gemm, gemm_fp32_accumulate, gemm_fp32_output, gemm_output_width, gemm_quantizing_input, gemm_wgrad_new_gradient, router_gate, GemmOperand, GemmOutput};
+pub use gemm::{gemm, gemm_fp32_accumulate, gemm_fp32_output, gemm_quantizing_input, gemm_wgrad_new_gradient, router_gate, GemmOperand, GemmOutput};
 pub use multi_add_norm::{multi_add_rms_norm, MultiAddNormOutput, MultiAddNormStores};
 pub use short_conv_sublayer::{rs_sconv_ag_residual_rms_norm, sconv_qkvr_prep, PreparedQuery, RelativeFeature};
 pub use varlen_attention::{kv_cache_append, rel_bias_attention, varlen_attention, VarlenAttentionHeads, VarlenKvCache};

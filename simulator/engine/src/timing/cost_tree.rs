@@ -360,7 +360,7 @@ Sum
 
     #[test]
     fn describe_renders_labeled_header_then_child() {
-        // A `Labeled` wrapper prints its identity line (worklet header / partition
+        // A `Labeled` wrapper prints its identity line (block header / partition
         // annotation) above its child — the "no less than describe" guard: the
         // leaf still carries its kernel kind + config.
         let mut b = CostTreeBuilder::new();
@@ -370,11 +370,11 @@ Sum
             serde_json::json!({"hidden": 4096, "dtype": "bf16"}),
         );
         let tree = b.finish(CostNode::Labeled {
-            label: "w (PreAttnLocalWorklet) [local (1 GPU); qkv n=6144, k=4096]".to_string(),
+            label: "w (pre-attention block) [local (1 GPU); qkv n=6144, k=4096]".to_string(),
             child: Box::new(CostNode::Sum(vec![leaf])),
         });
         let expected = "\
-w (PreAttnLocalWorklet) [local (1 GPU); qkv n=6144, k=4096]
+w (pre-attention block) [local (1 GPU); qkv n=6144, k=4096]
 │  Sum
 │  │  Leaf#0 w.norm (rms_norm) {\"hidden\":4096,\"dtype\":\"bf16\"}
 ";
@@ -394,7 +394,7 @@ w (PreAttnLocalWorklet) [local (1 GPU); qkv n=6144, k=4096]
         assert_eq!(manifest.node_labels.len(), manifest.nodes.len());
         assert_eq!(
             manifest.node_labels[0].as_deref(),
-            Some("w (PreAttnLocalWorklet) [local (1 GPU); qkv n=6144, k=4096]")
+            Some("w (pre-attention block) [local (1 GPU); qkv n=6144, k=4096]")
         );
     }
 
@@ -404,7 +404,7 @@ w (PreAttnLocalWorklet) [local (1 GPU); qkv n=6144, k=4096]
         // leaves, so the analyzer can find the attention subtree structurally.
         let mut b = CostTreeBuilder::new();
         let pre = CostNode::Labeled {
-            label: "m.pre_attn (PreAttnLocalWorklet)".to_string(),
+            label: "m.pre_attn (pre-attention block)".to_string(),
             child: Box::new(CostNode::Sum(vec![b.leaf(
                 "m.pre_attn.norm",
                 "rms_norm",
@@ -412,7 +412,7 @@ w (PreAttnLocalWorklet) [local (1 GPU); qkv n=6144, k=4096]
             )])),
         };
         let attn = CostNode::Labeled {
-            label: "m.attn (AttnLocalWorklet)".to_string(),
+            label: "m.attn (attention block)".to_string(),
             child: Box::new(CostNode::Sum(vec![
                 b.leaf(
                     "m.attn.prefill",
@@ -435,10 +435,10 @@ w (PreAttnLocalWorklet) [local (1 GPU); qkv n=6144, k=4096]
                 assert!(label.is_none(), "leaf nodes carry no composite label");
             }
         }
-        // Exactly the two worklet labels are present, somewhere on Sum nodes.
+        // Exactly the two block labels are present, somewhere on Sum nodes.
         let labels: Vec<&str> = m.node_labels.iter().flatten().map(String::as_str).collect();
-        assert!(labels.contains(&"m.pre_attn (PreAttnLocalWorklet)"));
-        assert!(labels.contains(&"m.attn (AttnLocalWorklet)"));
+        assert!(labels.contains(&"m.pre_attn (pre-attention block)"));
+        assert!(labels.contains(&"m.attn (attention block)"));
         assert_eq!(labels.len(), 2);
     }
 

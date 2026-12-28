@@ -1,7 +1,7 @@
-//! The DFlash2 draft checkpoints the proposer worklets accept.
+//! The DFlash2 draft checkpoints the draft programs accept.
 //!
 //! A DFlash2 draft is a small block-diffusion model whose shapes come from its
-//! own `config.json`, not from the target's. The worklets reject any config
+//! own `config.json`, not from the target's. The programs reject any config
 //! that is not one of these checkpoints, so a typo cannot silently price a draft
 //! nobody ships; adding a checkpoint is adding an entry here.
 

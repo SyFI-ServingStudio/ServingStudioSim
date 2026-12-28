@@ -5,7 +5,7 @@ use engine::contract::{split_short_appends, UnifiedArchInput};
 use engine::timing::bridge::DType;
 use engine::timing::routing::RoutingDistribution;
 use crate::batch::{
-    VllmGlm52DsaAttnLocalDecodeInput, VllmGlm52DsaAttnLocalWorkletInput,
+    Glm52DsaAttnLocalDecodeInput, Glm52DsaAttnLocalInput,
 };
 use crate::config::Glm52MtpMode;
 use crate::vllm_rules::DSA_INDEX_KEY_PRECISION;
@@ -44,7 +44,7 @@ pub(crate) struct NormalizedGroup {
     pub(crate) decode_tokens: u32,
     pub(crate) request_count: u32,
     decode_context: Option<u32>,
-    pub(crate) attention_input: VllmGlm52DsaAttnLocalWorkletInput,
+    pub(crate) attention_input: Glm52DsaAttnLocalInput,
 }
 
 #[derive(Clone, Debug)]
@@ -63,11 +63,11 @@ impl NormalizedBatch {
                 decode_tokens: group.decode_tokens,
                 request_count: group.decode_tokens,
                 decode_context: group.decode_context,
-                attention_input: VllmGlm52DsaAttnLocalWorkletInput {
+                attention_input: Glm52DsaAttnLocalInput {
                     num_new_tokens: group.decode_tokens,
                     prefill_query_cache_pairs: Vec::new(),
                     decode: group.decode_context.map(|context_len| {
-                        VllmGlm52DsaAttnLocalDecodeInput {
+                        Glm52DsaAttnLocalDecodeInput {
                             batch_size: group.decode_tokens,
                             context_len,
                             context_lens: None,
@@ -99,17 +99,17 @@ impl NormalizedBatch {
 pub(crate) fn attention_input(
     prefill_chunk_pairs: &[(u32, u32)],
     decode_kv_lens: &[u32],
-) -> VllmGlm52DsaAttnLocalWorkletInput {
+) -> Glm52DsaAttnLocalInput {
     let (prefills, appended) = split_short_appends(prefill_chunk_pairs);
     let decode_requests = (decode_kv_lens.len() + appended.len()) as u32;
     let decode_context = decode_kv_lens.iter().chain(&appended).copied().max();
-    VllmGlm52DsaAttnLocalWorkletInput {
+    Glm52DsaAttnLocalInput {
         num_new_tokens: prefills.iter().map(|&(_, append)| append).sum::<u32>() + decode_requests,
         prefill_query_cache_pairs: prefills
             .into_iter()
             .map(|(prefix, append)| (append, prefix + append))
             .collect(),
-        decode: decode_context.map(|context_len| VllmGlm52DsaAttnLocalDecodeInput {
+        decode: decode_context.map(|context_len| Glm52DsaAttnLocalDecodeInput {
             batch_size: decode_requests,
             context_len,
             context_lens: None,
@@ -205,7 +205,7 @@ pub(crate) fn normalize_input(
 }
 
 /// This EP rank's share of the global `(token, expert)` selections, apportioned
-/// by its own popularity shard. Same expression the expert worklet uses, so the
+/// by its own popularity shard. Same expression the experts use, so the
 /// row counts of `expandInputRows`, the grouped GEMMs and `finalizeMoeRouting`
 /// cannot drift apart.
 /// Expected distinct destination ranks one token reaches.

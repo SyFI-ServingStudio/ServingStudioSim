@@ -506,11 +506,6 @@ impl ModelStash {
     pub fn layer_value_ids(&self) -> Vec<Tensor> {
         self.layer_inputs.clone()
     }
-    pub fn head_value_ids(&self) -> Vec<Tensor> {
-        let mut values = vec![self.token_ids];
-        values.extend(self.head.tensor_ids());
-        values
-    }
 }
 
 /// Gradient syncs one micro-batch's backward starts on the reduce-scatter stream: the optimizer chunks wait for them.

@@ -3,7 +3,7 @@
 use engine::contract::kv_layout::{KvCacheLayout, ModelRole};
 use engine::contract::UnifiedArchInput;
 use crate::batch::{
-    SglangGlm52DsaAttnLocalDecodeInput, SglangGlm52DsaAttnLocalWorkletInput,
+    Glm52DsaAttnLocalDecodeInput, Glm52DsaAttnLocalInput,
 };
 use crate::config::Glm52MtpMode;
 use crate::vllm_rules::mla_dsa_kv_cache_layout;
@@ -30,7 +30,7 @@ pub(crate) struct NormalizedGroup {
     pub(crate) decode_tokens: u32,
     pub(crate) request_count: u32,
     decode_context: Option<u32>,
-    pub(crate) attention_input: SglangGlm52DsaAttnLocalWorkletInput,
+    pub(crate) attention_input: Glm52DsaAttnLocalInput,
 }
 
 #[derive(Clone, Debug)]
@@ -51,11 +51,11 @@ impl NormalizedBatch {
             decode_tokens: self.group.decode_tokens,
             request_count: self.group.decode_tokens,
             decode_context: self.group.decode_context,
-            attention_input: SglangGlm52DsaAttnLocalWorkletInput {
+            attention_input: Glm52DsaAttnLocalInput {
                 num_new_tokens: self.group.decode_tokens,
                 prefill_query_cache_pairs: Vec::new(),
                 decode: self.group.decode_context.map(|context_len| {
-                    SglangGlm52DsaAttnLocalDecodeInput {
+                    Glm52DsaAttnLocalDecodeInput {
                         batch_size: self.group.decode_tokens,
                         context_len,
                         context_lens,
@@ -142,10 +142,10 @@ pub(crate) fn normalize_input(
             decode_tokens,
             request_count,
             decode_context,
-            attention_input: SglangGlm52DsaAttnLocalWorkletInput {
+            attention_input: Glm52DsaAttnLocalInput {
                 num_new_tokens: batch_tokens,
                 prefill_query_cache_pairs,
-                decode: decode_context.map(|context_len| SglangGlm52DsaAttnLocalDecodeInput {
+                decode: decode_context.map(|context_len| Glm52DsaAttnLocalDecodeInput {
                     batch_size: decode_tokens,
                     context_len,
                     context_lens: Some(source.decode_kv_lens.clone()),

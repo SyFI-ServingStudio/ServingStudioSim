@@ -382,11 +382,6 @@ impl<Definition: RequestDefinition> RequestStore<Definition> {
         })
     }
 
-    pub fn all_complete(&self) -> bool {
-        self.iter_arrived()
-            .all(|(_, record)| record.lifecycle.completed)
-    }
-
     pub fn in_flight(&self) -> usize {
         self.iter_arrived()
             .filter(|(_, record)| !record.lifecycle.completed)

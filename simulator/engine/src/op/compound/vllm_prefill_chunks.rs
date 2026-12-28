@@ -1,5 +1,5 @@
 //! vLLM's split of the prefill DSA indexer into launches, shared by the GLM-5.2
-//! / 5.3 indexer op and the GLM-5.3-Flash worklet.
+//! / 5.3 indexer op and the GLM-5.3-Flash program.
 //!
 //! vLLM scores a step's prefill rows into one dense fp32 `[rows, keys]` matrix
 //! and bounds it by `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`: requests are packed

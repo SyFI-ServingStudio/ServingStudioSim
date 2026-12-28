@@ -3,7 +3,7 @@
 //! This is the eager `indexer_op` of an index-source layer (fork
 //! `model_executor/layers/sparse_attn_indexer.py:726` logits, `:770` top-k),
 //! everything after the indexer Q/K preparation. The preparation GEMMs and
-//! stores run on the attention worklet's stream fan-out, so they stay there.
+//! stores run on the attention block's stream fan-out, so they stay there.
 //!
 //! Leaves, in launch order:
 //!

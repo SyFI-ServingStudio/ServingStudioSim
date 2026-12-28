@@ -36,7 +36,7 @@ pub enum CostNode {
     /// Fold: `n ×` an identical child subtree — the homogeneous-layer repeat,
     /// evaluated once and scaled, never materialized `n` times (INV-3).
     Scale { n: u32, child: Box<CostNode> },
-    /// Render-only wrapper: a composite identity line (worklet type + partition
+    /// Render-only wrapper: a composite identity line (block name + partition
     /// annotation, the model header, …) attached to its child. Cost-transparent —
     /// [`CostNode::flatten`] unwraps it (the label never reaches the flat array or
     /// the hot-path aggregate, honoring INV-5).

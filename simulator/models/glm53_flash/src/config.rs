@@ -689,7 +689,7 @@ pub enum KdaSpecVerify {
     RecurrentPerPosition,
 }
 
-/// [`cute_recoverssm`] at bf16 activations, for a caller without the worklet
+/// [`cute_recoverssm`] at bf16 activations, for a caller without a KDA
 /// config.
 pub(crate) fn cute_recoverssm_serves(
     gpu_name: &str,

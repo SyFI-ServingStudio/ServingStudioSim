@@ -196,30 +196,6 @@ mod tests {
     }
 
     #[test]
-    fn symbol_bindings_unions_dim_field_provenance() {
-        use crate::timing::Dim;
-        let hidden = Dim::param("hidden", 4096);
-        let qo = Dim::param("num_qo_heads", 64);
-        let head = Dim::param("head_dim", 128);
-        let tp = Dim::param("attn_tp", 4);
-        let cfg = SingleGemmKernelConfig {
-            backends: vec!["torch"],
-            gpu_name: "H100".to_string(),
-            n: qo / tp * head, // (num_qo_heads/attn_tp)*head_dim
-            k: hidden,         // hidden
-            dtype: DType::Bf16,
-        };
-        // The derive unions `bindings()` over the Dim-typed fields (n, k); the
-        // non-Dim fields (dtype/backends/gpu_name) contribute nothing.
-        let b = cfg.symbol_bindings();
-        assert_eq!(b.get("num_qo_heads"), Some(&64));
-        assert_eq!(b.get("attn_tp"), Some(&4));
-        assert_eq!(b.get("head_dim"), Some(&128));
-        assert_eq!(b.get("hidden"), Some(&4096));
-        assert_eq!(b.len(), 4);
-    }
-
-    #[test]
     fn input_sweep_coords_flatten_m_field() {
         let input = SingleGemmKernelInput { m: 1024 };
         assert_eq!(&*input.coords(), &[1024.0]);

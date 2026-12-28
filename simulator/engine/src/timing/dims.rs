@@ -139,15 +139,6 @@ impl Dim {
     }
 }
 
-/// The union of the [`Dim::bindings`] of `dims`.
-pub fn bindings_of(dims: &[&Dim]) -> BTreeMap<&'static str, u32> {
-    let mut map = BTreeMap::new();
-    for dim in dims {
-        dim.collect_bindings(&mut map);
-    }
-    map
-}
-
 /// Build a derived node, folding the value eagerly so `get()` stays O(1).
 fn expr(op: DimOp, lhs: Dim, rhs: Dim) -> Dim {
     let (a, b) = (lhs.get(), rhs.get());

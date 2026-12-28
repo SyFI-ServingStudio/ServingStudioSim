@@ -34,7 +34,7 @@ use engine::unison::dsl::{self, program, Approximation, Extent, NewOutput, Tenso
 use engine::op;
 use engine::op::official_decode_graph::{official_dspark, official_target_attention, official_target_moe, official_verify_head, CapturedSegment, OfficialMoeLayers};
 use crate::official::target_attention::{
-    OfficialTargetAttentionTpWorklet, OfficialTargetAttentionTpWorkletConfig, official_target_ia_roles,
+    OfficialTargetAttention, official_attention_segments, official_target_ia_roles,
 };
 
 // ───────────────────────── Engine rules ─────────────────────────
@@ -256,7 +256,7 @@ impl RankGraph<'_> {
 
     fn attention_segments(&self, operation: &str) -> Vec<CapturedSegment<OfficialTargetAttentionKernelConfig>> {
         let (model, plan) = (&self.config.target, &self.config.plan);
-        let config = OfficialTargetAttentionTpWorkletConfig {
+        let config = OfficialTargetAttention {
             gpu_name: dsl::gpu_name(),
             backends: Vec::new(),
             stack: plan.stack.name().into(),
@@ -272,7 +272,7 @@ impl RankGraph<'_> {
             page_tokens: PAGE_TOKENS,
             pool_pages: plan.pool_pages,
         };
-        OfficialTargetAttentionTpWorklet::resolve_config(&config).variants.into_iter()
+        official_attention_segments(&config).into_iter()
             .map(|config| CapturedSegment { min_requests: config.min_batch_size, max_requests: config.max_batch_size, config })
             .collect()
     }

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "note": "DFlash2 draft-phase rules, read off the draft ranges of the 20260920_0 NSYS capture. One rule set, not a chain: every rule here is keyed on a kernel name that occurs exactly once per draft program position, or on a name plus an immediate program-order neighbour that disambiguates it, so no two rules can claim a position with different operations and the order they are tried in cannot change the result.\n\nThis file is deliberately partial. The draft decoder layer runs ~60 kernels, and roughly forty of them are bare `elementwise_kernel` / `vectorized_elementwise_kernel` launches belonging to the four grouped-convolution halves. Those cannot be separated by name and their neighbours are each other, so labeling them soundly needs the conv halves decomposed on the simulator side first -- which is the disposition this capture recommends, not something a rule can paper over. Until then they stay unmapped rather than being guessed into a slot.\n\nThe two `ncclDevKernel_AllGather_RING_LL` launches between the selector's two top-k selections are the other deliberate omission. They are the `get_top_k_tokens` value and id all-gathers, and the selector worklet does not price them, so mapping them would compare measured time against a slot that does not exist.",
+  "note": "DFlash2 draft-phase rules, read off the draft ranges of the 20260920_0 NSYS capture. One rule set, not a chain: every rule here is keyed on a kernel name that occurs exactly once per draft program position, or on a name plus an immediate program-order neighbour that disambiguates it, so no two rules can claim a position with different operations and the order they are tried in cannot change the result.\n\nThis file is deliberately partial. The draft decoder layer runs ~60 kernels, and roughly forty of them are bare `elementwise_kernel` / `vectorized_elementwise_kernel` launches belonging to the four grouped-convolution halves. Those cannot be separated by name and their neighbours are each other, so labeling them soundly needs the conv halves decomposed on the simulator side first -- which is the disposition this capture recommends, not something a rule can paper over. Until then they stay unmapped rather than being guessed into a slot.\n\nThe two `ncclDevKernel_AllGather_RING_LL` launches between the selector's two top-k selections are the other deliberate omission. They are the `get_top_k_tokens` value and id all-gathers, and the selector does not price them, so mapping them would compare measured time against a slot that does not exist.",
   "rules": [
     {
       "operation": "dflash2.context_kv.aux_hidden_fc",
@@ -100,7 +100,7 @@
       "slot_suffixes": [
         "dflash2.attention"
       ],
-      "note": "The measured identity is vLLM's CuTe SM100 FlashAttention. The simulator prices this slot through `flashinfer_attn_rect` on `fa2` in bf16 because no rect backend can measure fp8 non-causal attention on B200; see the worklet's note."
+      "note": "The measured identity is vLLM's CuTe SM100 FlashAttention. The simulator prices this slot through `flashinfer_attn_rect` on `fa2` in bf16 because no rect backend can measure fp8 non-causal attention on B200."
     },
     {
       "operation": "dflash2.layer.attn.attention",

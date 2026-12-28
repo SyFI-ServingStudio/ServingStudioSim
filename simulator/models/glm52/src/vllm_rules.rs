@@ -5,7 +5,7 @@ use engine::contract::{runs_as_decode, ArchGroupInput, SpeculativeArchInput, Uni
 use engine::timing::bridge::DType;
 use engine::timing::kernels::MAX_LAUNCH_QUERY_ROWS;
 use crate::batch::{
-    VllmGlm52DsaAttnLocalDecodeInput, VllmGlm52DsaAttnLocalWorkletInput,
+    Glm52DsaAttnLocalDecodeInput, Glm52DsaAttnLocalInput,
 };
 use crate::config::Glm52MtpMode;
 
@@ -43,7 +43,7 @@ pub(crate) struct NormalizedGroup {
     pub(crate) logits_rows: u32,
     /// One entry per request, at that request's own KV length.
     pub(crate) endpoint_context_lens: Vec<u32>,
-    pub(crate) attention_input: VllmGlm52DsaAttnLocalWorkletInput,
+    pub(crate) attention_input: Glm52DsaAttnLocalInput,
 }
 
 #[derive(Clone, Debug)]
@@ -71,7 +71,7 @@ pub(crate) fn normalize_input(
     })
 }
 
-/// Validate one attention group and lower it to the worklet inputs.
+/// Validate one attention group and lower it to the attention input.
 ///
 /// `group_index` only labels errors. A data-parallel graph lowers each of its
 /// attention groups through this, so every group obeys the same rules as the
@@ -193,7 +193,7 @@ pub(crate) fn attention_input(
     mut decode_context_lens: Vec<u32>,
     verify_width: u32,
     appends_join_decodes: bool,
-) -> VllmGlm52DsaAttnLocalWorkletInput {
+) -> Glm52DsaAttnLocalInput {
     let mut prefills = Vec::with_capacity(prefill_query_cache_pairs.len());
     for (append, cache) in prefill_query_cache_pairs {
         if appends_join_decodes && runs_as_decode(cache - append, append) {
@@ -208,13 +208,13 @@ pub(crate) fn attention_input(
         .iter()
         .copied()
         .max()
-        .map(|context_len| VllmGlm52DsaAttnLocalDecodeInput {
+        .map(|context_len| Glm52DsaAttnLocalDecodeInput {
             batch_size: decode_requests,
             context_len,
             context_lens: Some(decode_context_lens),
             requires_padding: false,
         });
-    VllmGlm52DsaAttnLocalWorkletInput {
+    Glm52DsaAttnLocalInput {
         num_new_tokens: prefill_rows + decode_requests * verify_width,
         prefill_query_cache_pairs: prefills,
         decode,

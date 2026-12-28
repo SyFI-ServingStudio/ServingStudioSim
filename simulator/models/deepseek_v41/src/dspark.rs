@@ -5,7 +5,7 @@ use engine::timing::expert_demand::ExpertDemand;
 use engine::timing::BuildError;
 use crate::config::{
     normalize_step, prefill_pairs, BoundedReplay, DeepseekV41AttentionEntry,
-    DeepseekV41AttentionLayer, DeepseekV41AttentionTpWorkletInput, DeepseekV41CudaGraphs,
+    DeepseekV41AttentionLayer, DeepseekV41AttentionInput, DeepseekV41CudaGraphs,
     DeepseekV41IndexRole, DeepseekV41ModelCfg, DeepseekV41Step, LayerKind, NormalizedInput,
 };
 use crate::plumbing::PlumbingShape;
@@ -153,7 +153,7 @@ pub(crate) struct DraftStep {
     /// marks non-padding (`_prepare_dflash_inputs_kernel`); the graph's pad
     /// slots past them are padding.
     pub(crate) scheduled_rows: u32,
-    pub(crate) attention: DeepseekV41AttentionTpWorkletInput,
+    pub(crate) attention: DeepseekV41AttentionInput,
 }
 
 /// Split one speculative step into the target verify input, the decode
@@ -237,7 +237,7 @@ pub(crate) fn normalize_dspark_input(
         context_tokens: group.batch_tokens,
         rows,
         scheduled_rows: live.min(requests) * draft_tokens,
-        attention: DeepseekV41AttentionTpWorkletInput {
+        attention: DeepseekV41AttentionInput {
             num_tokens: rows,
             prefill_query_context_pairs: Vec::new(),
             decode_kv_lens,

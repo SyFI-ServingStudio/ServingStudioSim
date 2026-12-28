@@ -16,14 +16,7 @@
 
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{parse_macro_input, Data, DeriveInput, Fields, Type};
-
-/// True when a field's type is written exactly `Dim` (the only type carrying a
-/// `bindings()` symbol→value legend). Wrapped Dims (`Option<Dim>`, `Vec<Dim>`)
-/// aren't used in kernel configs, so a bare last-segment match is sufficient.
-fn is_dim_type(ty: &Type) -> bool {
-    matches!(ty, Type::Path(tp) if tp.path.segments.last().is_some_and(|s| s.ident == "Dim"))
-}
+use syn::{parse_macro_input, Data, DeriveInput, Fields};
 
 #[proc_macro_derive(SweepCoords)]
 pub fn derive_sweep_coords(input: TokenStream) -> TokenStream {
@@ -112,15 +105,6 @@ pub fn derive_kernel_config(input: TokenStream) -> TokenStream {
         }
     };
 
-    // `symbol_bindings`: union each `Dim`-typed field's `bindings()` into one
-    // `name -> value` legend. Only `Dim` fields have a `bindings()`, so non-Dim
-    // fields (dtype / backends / u32 knobs) are skipped — self-maintaining as new
-    // Dim fields are added.
-    let dims = fields.iter().filter(|f| is_dim_type(&f.ty)).map(|f| {
-        let field = f.ident.as_ref().expect("named fields enforced above");
-        quote! { &self.#field }
-    });
-
     // `#[compute_dtype]` / `#[kv_dtype]` field tags: generate the `KernelConfig`
     // dtype accessors from the marked field so the enumerate record can emit a
     // TYPED dtype (the launcher reads it directly, no `describe_config` scraping).
@@ -202,10 +186,6 @@ pub fn derive_kernel_config(input: TokenStream) -> TokenStream {
             fn describe_config(&self) -> ::serde_json::Value {
                 ::serde_json::to_value(self)
                     .expect("KernelConfig must serialize to structured JSON")
-            }
-
-            fn symbol_bindings(&self) -> ::std::collections::BTreeMap<&'static str, u32> {
-                ::engine::timing::dims::bindings_of(&[ #( #dims ),* ])
             }
         }
     };

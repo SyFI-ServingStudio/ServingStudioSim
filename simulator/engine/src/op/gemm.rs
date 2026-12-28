@@ -8,7 +8,7 @@ use crate::timing::kernels::{
     SingleGemmKernelInput, GemmFp32AccumulateKernel, GemmFp32AccumulateKernelConfig, GemmFp32AccumulateKernelInput, GemmFp32AccumulateSpec,
 };
 use crate::timing::kernels::{GemmDgradSpec, GemmFp32OutputSpec, GemmWgradSpec, SingleGemmSpec};
-use crate::timing::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge, Probe};
+use crate::timing::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge, Probe};
 use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::op::math::{OpMath, ROUTER_GATE_LOW_LATENCY_KERNEL, ROUTER_GATE_LOW_LATENCY_MAX_ROWS};
@@ -287,11 +287,6 @@ impl BuiltOp for BuiltGemmFp32AccumulateOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         eval_atomic_op(&self.kernel, GemmFp32AccumulateKernelInput { m: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
     }
-}
-
-/// A gemm's output width: the right operand's n. Components use it to declare the parts of a packed output.
-pub fn gemm_output_width(weight: Tensor) -> Dim {
-    dsl::tensor_info(weight).shape[0].fixed().clone()
 }
 
 struct GemmOpDescription {

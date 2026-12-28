@@ -11,7 +11,7 @@ pub struct BatchDispatch<K: Probe> {
 
 impl<K: Probe> BatchDispatch<K> {
     /// Inclusive contiguous ranges in increasing order. The first range may
-    /// start above one when a separate worklet owns single-request decode.
+    /// start above one when a separate call owns single-request decode.
     pub fn new(name: String, variants: Vec<(u32, u32, Op<K>)>) -> Self {
         assert!(
             !variants.is_empty(),

@@ -28,11 +28,6 @@ impl RequestDefinition for TextGenerationDefinition {
 pub type TextGenerationRequest = Request<TextGenerationDefinition>;
 
 impl ActiveRequest<TextGenerationDefinition> {
-    #[inline]
-    pub fn is_prefill(&self) -> bool {
-        self.progress.prefill_tokens_processed < self.request.definition.prompt_tokens
-    }
-
     pub fn record_first_token(&mut self, now: Time, log_tokens: bool) {
         self.progress.output_tokens_emitted = 1;
         self.telemetry.first_output_time = Some(now);

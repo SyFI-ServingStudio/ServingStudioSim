@@ -104,15 +104,6 @@ pub trait KernelConfig:
     fn identity(&self) -> serde_json::Value {
         identity_of(&|| self.describe_config())
     }
-
-    /// The `symbol -> value` legend for this config's `Dim` shape fields — the
-    /// union of each field's [`Dim::bindings`]. Lets a UI resolve a leaf's
-    /// rendered formula (`n=(num_qo_heads/attn_tp+…)*head_dim`) to its parts.
-    /// `#[derive(KernelConfig)]` overrides it, unioning `bindings()` over every
-    /// `Dim`-typed field; the default (comm / no-shape configs) is empty.
-    fn symbol_bindings(&self) -> BTreeMap<&'static str, u32> {
-        BTreeMap::new()
-    }
 }
 
 fn identity_of(describe_config: &dyn Fn() -> serde_json::Value) -> serde_json::Value {

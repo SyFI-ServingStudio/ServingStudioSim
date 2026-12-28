@@ -4,7 +4,7 @@ use engine::contract::SpeculativeArchInput;
 use engine::timing::expert_demand::ExpertDemand;
 use engine::timing::BuildError;
 use crate::config::{
-    layer_input, prefill_pairs, BoundedReplay, DeepseekV41AttentionTpWorkletInput,
+    layer_input, prefill_pairs, BoundedReplay, DeepseekV41AttentionInput,
     DeepseekV41CudaGraphs, DeepseekV41Step, GraphMode, LayerInput,
 };
 use crate::data_parallel::{
@@ -248,7 +248,7 @@ pub(crate) fn normalize_dp_dspark_input(
                         // (its draft is no `make_dummy` batch); graph slots past
                         // them are padding.
                         scheduled_rows: live * draft_tokens,
-                        attention: DeepseekV41AttentionTpWorkletInput {
+                        attention: DeepseekV41AttentionInput {
                             num_tokens: rows,
                             prefill_query_context_pairs: Vec::new(),
                             decode_kv_lens,

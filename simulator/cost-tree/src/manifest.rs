@@ -128,8 +128,8 @@ pub struct SlotOrigin {
 /// `total_time_ms` with [`Self::node_time_ns`].
 ///
 /// [`node_labels`](Self::node_labels) recovers the composite identity that
-/// flattening drops: `node_labels[i]` is the [`CostNode::Labeled`] line (worklet
-/// kind + partition annotation) that wrapped the node now at flat index `i`, or
+/// flattening drops: `node_labels[i]` is the [`CostNode::Labeled`] line (block
+/// name + partition annotation) that wrapped the node now at flat index `i`, or
 /// `None`. This is what lets a downstream analyzer group slots into semantic
 /// subtrees (e.g. "the attention composite") *structurally*, without parsing dotted
 /// slot names. The label rides only this sidecar — never [`FlatCostNode`] or the

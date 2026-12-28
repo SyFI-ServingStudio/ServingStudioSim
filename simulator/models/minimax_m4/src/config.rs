@@ -340,16 +340,16 @@ pub enum AttentionPlacement {
     HeadParallel,
     /// Every rank owns its requests' KV, index cache, indexer and all-head
     /// attention; only W_q / W_o (and the dense FFN) are TP over the
-    /// projection group (`MinimaxM4AttnOwnerTpWorklet`).
+    /// projection group.
     RequestOwned,
     /// Decode only, one projection group: every request's KV and index keys
     /// sharded by selection block over the `tp` ranks, which score, select
     /// and attend their own blocks and exchange candidates and partial
-    /// outputs (`MinimaxM4AttnDcpTpWorklet`).
+    /// outputs.
     DecodeContextParallel { exchange: DcpExchange },
     /// Prefill only, one attention group over every rank: each chunk's rows
     /// split into contiguous segments, one per rank, and the KV and index
-    /// cache replicated on all of them (`MinimaxM4AttnCpTpWorklet`).
+    /// cache replicated on all of them.
     ContextParallel,
 }
 

@@ -1,18 +1,11 @@
 //! One rank's physical target IA or indexer launch in MiniMax's MSA v2 stack.
 //! The rank graph interleaves these roles with FFN according to the source schedule.
 
-use std::sync::Arc;
+use engine::timing::kernels::{official_target_attention::TP7_BATCH_SEGMENTS, OfficialTargetAttentionKernelConfig};
 
-use engine::timing::kernels::{
-    official_target_attention::TP7_BATCH_SEGMENTS, OfficialTargetAttentionKernel,
-    OfficialTargetAttentionKernelConfig, OfficialTargetAttentionKernelInput,
-};
-use engine::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge};
-use engine::op::compound::batch_dispatch::BatchDispatch;
-use engine::op::compound::Op;
-
+/// What one attention role runs, before its request counts split into captured segments.
 #[derive(Clone, Debug)]
-pub struct OfficialTargetAttentionTpWorkletConfig {
+pub struct OfficialTargetAttention {
     pub gpu_name: String,
     pub backends: Vec<&'static str>,
     pub stack: String,
@@ -28,81 +21,44 @@ pub struct OfficialTargetAttentionTpWorkletConfig {
     pub pool_pages: Option<u64>,
 }
 
-pub struct OfficialTargetAttentionTpWorkletResolved {
-    pub variants: Vec<OfficialTargetAttentionKernelConfig>,
-}
-
-pub struct OfficialTargetAttentionTpWorklet {
-    role: BatchDispatch<OfficialTargetAttentionKernel>,
-}
-
-impl OfficialTargetAttentionTpWorklet {
-    pub fn resolve_config(
-        c: &OfficialTargetAttentionTpWorkletConfig,
-    ) -> OfficialTargetAttentionTpWorkletResolved {
-        let ranges = match c.stack.as_str() {
-            "dcp8" => {
-                assert_eq!(c.max_requests, 1, "DCP8 serves one request");
-                &TP7_BATCH_SEGMENTS[..1]
-            }
-            "tp7_batch" => {
-                assert!((1..=64).contains(&c.max_requests));
-                &TP7_BATCH_SEGMENTS[..]
-            }
-            _ => panic!("unknown official decode stack"),
-        };
-        let max_b = c
-            .pool_pages
-            .unwrap_or(u64::MAX)
-            .min(u64::from(c.max_requests)) as u32;
-        assert!(max_b > 0, "no request can reserve a target page");
-        let variants = ranges
-            .iter()
-            .take_while(|(lo, _)| *lo <= max_b)
-            .map(|&(lo, hi)| OfficialTargetAttentionKernelConfig {
-                gpu_name: c.gpu_name.clone(),
-                backends: c.backends.clone(),
-                stack: c.stack.clone(),
-                operation: c.operation.clone(),
-                rank: c.rank,
-                min_batch_size: lo,
-                max_batch_size: hi.min(max_b),
-                max_context_len: c.max_context_len,
-                deployment_max_context_len: c.deployment_max_context_len,
-                verify_width: c.verify_width,
-                block_size: c.block_size,
-                top_k_blocks: c.top_k_blocks,
-                page_tokens: c.page_tokens,
-                pool_pages: c.pool_pages,
-            })
-            .collect();
-        OfficialTargetAttentionTpWorkletResolved { variants }
-    }
-
-    pub fn build(
-        name: String,
-        resolved: OfficialTargetAttentionTpWorkletResolved,
-        bridge: &PerfApiBridge,
-    ) -> Result<Self, BuildError> {
-        let mut variants = Vec::with_capacity(resolved.variants.len());
-        for config in resolved.variants {
-            let (lo, hi) = (config.min_batch_size, config.max_batch_size);
-            let path = format!("{name}.b{lo}_{hi}");
-            let kernel = OfficialTargetAttentionKernel::build(path.clone(), config, bridge)?;
-            variants.push((lo, hi, Op::new(path, Arc::new(kernel))));
+/// One kernel config per captured request-count segment that `c` can reach.
+pub fn official_attention_segments(c: &OfficialTargetAttention) -> Vec<OfficialTargetAttentionKernelConfig> {
+    let ranges = match c.stack.as_str() {
+        "dcp8" => {
+            assert_eq!(c.max_requests, 1, "DCP8 serves one request");
+            &TP7_BATCH_SEGMENTS[..1]
         }
-        Ok(Self {
-            role: BatchDispatch::new(name, variants),
+        "tp7_batch" => {
+            assert!((1..=64).contains(&c.max_requests));
+            &TP7_BATCH_SEGMENTS[..]
+        }
+        _ => panic!("unknown official decode stack"),
+    };
+    let max_b = c
+        .pool_pages
+        .unwrap_or(u64::MAX)
+        .min(u64::from(c.max_requests)) as u32;
+    assert!(max_b > 0, "no request can reserve a target page");
+    ranges
+        .iter()
+        .take_while(|(lo, _)| *lo <= max_b)
+        .map(|&(lo, hi)| OfficialTargetAttentionKernelConfig {
+            gpu_name: c.gpu_name.clone(),
+            backends: c.backends.clone(),
+            stack: c.stack.clone(),
+            operation: c.operation.clone(),
+            rank: c.rank,
+            min_batch_size: lo,
+            max_batch_size: hi.min(max_b),
+            max_context_len: c.max_context_len,
+            deployment_max_context_len: c.deployment_max_context_len,
+            verify_width: c.verify_width,
+            block_size: c.block_size,
+            top_k_blocks: c.top_k_blocks,
+            page_tokens: c.page_tokens,
+            pool_pages: c.pool_pages,
         })
-    }
-
-    pub fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        self.role.compile(builder)
-    }
-
-    pub fn eval(&self, input: &OfficialTargetAttentionKernelInput, ev: &mut Evaluator) {
-        self.role.eval(input.histories.len() as u32, input, ev);
-    }
+        .collect()
 }
 
 /// IA launches belonging to this target layer, in source order. The TP7 two-bit
@@ -149,8 +105,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
-    fn worklet_builds_only_reachable_segments() {
-        let mut config = OfficialTargetAttentionTpWorkletConfig {
+    fn only_reachable_segments_are_built() {
+        let mut config = OfficialTargetAttention {
             gpu_name: "B300".into(),
             backends: vec!["minimax_msa_v2_sm103"],
             stack: "tp7_batch".into(),
@@ -165,9 +121,8 @@ mod tests {
             page_tokens: 512,
             pool_pages: Some(7),
         };
-        let bounds = |c: &OfficialTargetAttentionTpWorkletConfig| {
-            OfficialTargetAttentionTpWorklet::resolve_config(c)
-                .variants
+        let bounds = |c: &OfficialTargetAttention| {
+            official_attention_segments(c)
                 .iter()
                 .map(|v| (v.min_batch_size, v.max_batch_size))
                 .collect::<Vec<_>>()

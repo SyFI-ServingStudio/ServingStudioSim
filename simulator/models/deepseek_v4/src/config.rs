@@ -363,7 +363,7 @@ pub(crate) fn critical_contiguous_shard(ppm: &[u32], partitions: usize) -> Vec<u
 }
 
 pub(crate) struct NormalizedInput {
-    pub(crate) attention: DeepseekV4AttentionLocalWorkletInput,
+    pub(crate) attention: DeepseekV4AttentionInput,
     pub(crate) per_rank_tokens: Vec<u32>,
     pub(crate) local_tokens: u32,
     pub(crate) gathered_tokens: u32,
@@ -431,7 +431,7 @@ pub(crate) fn normalize_input(
         .max()
         .unwrap_or(0);
     Ok(NormalizedInput {
-        attention: DeepseekV4AttentionLocalWorkletInput {
+        attention: DeepseekV4AttentionInput {
             num_tokens: group.batch_tokens,
             num_insert_tokens: group.batch_tokens,
             prefill_query_context_pairs,
@@ -445,7 +445,7 @@ pub(crate) fn normalize_input(
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct DeepseekV4AttentionLocalWorkletInput {
+pub struct DeepseekV4AttentionInput {
     /// Rows consumed by the common projection spine, including DP padding.
     pub num_tokens: u32,
     /// Actual rows whose KV state is inserted; excludes DP padding.
