@@ -461,7 +461,12 @@ impl Pipeline {
             let (to_next, to_first) = (port("to_next"), port("to_first"));
             let compiled = CompiledProgram::build(&recording, "forward", &format!("{name}.stage{index}"), LayerFolding::AllIdentical, &deployment.backend_defaults(&recording), bridge)?;
             // The analyzer reads the stage and layer range from this label.
-            let label = format!("{name} pipeline stage {index} of {} (DeepseekV41VllmPpStageModel) [layers {:?}; TP1/EP1 on one GPU, no collectives]", last + 1, stage.layers);
+            // The analyzer reads one range of layers; it refuses the list a folded stage has.
+            let layers = match stage.layers.as_slice() {
+                [(start, end)] => format!("{start}..{end}"),
+                ranges => format!("{ranges:?}"),
+            };
+            let label = format!("{name} pipeline stage {index} of {} (DeepseekV41VllmPpStageModel) [layers {layers}; TP1/EP1 on one GPU, no collectives]", last + 1);
             Ok(Arc::new(StageModel { rules, window: engine.window, deferred_only: engine.deferred_only, kv_cache_layout: stage.kv_cache_layout.clone(), label, compiled, to_next, to_first }))
         }).collect::<Result<Vec<_>, BuildError>>()?;
         let tree = sum_of_trees(stages.iter().map(|stage| stage.cost_tree()).collect(), format!("{name} (DeepseekV41VllmPpModel) [PP{}; stages in sequence, no transfer]", last + 1));

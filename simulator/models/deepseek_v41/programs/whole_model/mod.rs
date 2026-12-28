@@ -555,7 +555,7 @@ impl DeepseekV41 {
     pub(super) fn engram_entries(&self, hash_ids: Tensor) -> Vec<(u32, Tensor)> {
         let geometry = &self.deployment.geometry;
         geometry.model.engram_layer_ids.iter().filter(|&&layer| self.layers.contains_key(&(layer as usize))).map(|&layer| (layer, match self.deployment.engram_table_rows {
-            Some(table_rows) => engram::lookup(layer, geometry, hash_ids, table_rows),
+            Some(table_rows) => dsl::in_layer(layer as usize, || engram::lookup(layer, geometry, hash_ids, table_rows)),
             None => engram::fetch_not_priced(layer, geometry, hash_ids, self.deployment.engram_consumed),
         })).collect()
     }

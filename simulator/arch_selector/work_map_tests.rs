@@ -296,14 +296,23 @@ fn ergo_calls_have_locations() {
     assert_covers("ergo", "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark", B200, "ergo_mxfp4.json", &[], json!({"routing": "uniform"}));
 }
 
+/// On the vLLM engine: DeepInfer's kernels are other calls, which no map lists.
+#[test]
+fn deepseek_v41_calls_have_locations() {
+    for (tag, absent, params) in [
+        ("deepseek_v41_vllm", &["dspark_"][..], json!({"fp8": true})),
+        ("deepseek_v41_vllm_serial_streams", &["dspark_"], json!({"fp8": true})),
+        ("deepseek_v41_vllm_dp_attn_ep_moe", &["dspark_"], json!({"fp8": true})),
+        ("deepseek_v41_vllm_pp", &["dspark_"], json!({"fp8": true, "pp_size": 4})),
+        ("deepseek_v41_vllm_dspark", &[], json!({"fp8": true})),
+        ("deepseek_v41_vllm_dp_attn_ep_moe_dspark", &[], json!({"fp8": true})),
+    ] {
+        assert_covers("deepseek_v41", tag, B200, "deepseek_v41_flash.json", absent, params);
+    }
+}
+
 /// The arch types no map is for. Their runs have no necessary-work comparison by location.
 const WITHOUT_MAP: &[&str] = &[
-    "deepseek_v41_vllm",
-    "deepseek_v41_vllm_dp_attn_ep_moe",
-    "deepseek_v41_vllm_dp_attn_ep_moe_dspark",
-    "deepseek_v41_vllm_dspark",
-    "deepseek_v41_vllm_pp",
-    "deepseek_v41_vllm_serial_streams",
     "deepseek_v4_vllm",
     "deepseek_v4_vllm_serial_streams",
     "ergo_vllm_mxfp4_pp",

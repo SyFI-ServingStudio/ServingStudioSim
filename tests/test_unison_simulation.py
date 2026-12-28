@@ -402,7 +402,7 @@ def _run(tree: dict, directory: Path) -> Path:
 UNATTRIBUTED: dict[str, tuple[str, ...]] = {
     **dict.fromkeys(
         [
-            *(name for name in PUBLIC if name.startswith("DeepSeek-")),
+            *(name for name in PUBLIC if name.startswith("DeepSeek-V4-")),
             "Kimi-K3.1-Pro-NVFP4/kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark_speculative",
             GLM53_FLASH_DESIGN,
             GLM53_FLASH_FORK,
@@ -413,7 +413,10 @@ UNATTRIBUTED: dict[str, tuple[str, ...]] = {
             "glm53_flash_b200_dflash2_colocated_smoke.yaml",
             "minimax_m4_study/decode_official/v31_dcp8_k7.yaml",
             "minimax_m4_study/decode_official/v31_tp7_batch_k7.yaml",
-            *(name for name in CASES if name.startswith("deepseek_v41_")),
+            # DeepInfer's kernels are other calls.
+            *(name for name in CASES if name.startswith("deepseek_v41_dp_")),
+            # A stage of two layer ranges.
+            "deepseek_v41_pp2_folded",
             "glm52_dp_hisparse",
             *(name for name in CASES if name.startswith(("glm53_dp_", "glm53_flash_design_"))),
             "ergo_tp8",
@@ -427,6 +430,8 @@ UNATTRIBUTED: dict[str, tuple[str, ...]] = {
     "glm53_pd_pp4_dp_dflash2_hisparse": ("decode",),
     "llama_dp_decode": ("decode",),
 }
+
+
 @pytest.fixture(scope="module")
 def analyzer() -> Path:
     path = analyzer_binary_path("release")
