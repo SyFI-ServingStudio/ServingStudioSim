@@ -54,18 +54,22 @@ impl BackendDefaults {
 
     /// Default candidate backends for one `Spec` kernel in the call `call_name`: call name → kind + compute_dtype → kind.
     pub fn backends_for<Spec: KernelSpec>(&self, call_name: &str, compute_dtype: Option<DType>) -> Result<Vec<&'static str>, BuildError> {
+        self.backends_of_kind(Spec::KIND, call_name, compute_dtype)
+    }
+
+    fn backends_of_kind(&self, kernel: KernelKind, call_name: &str, compute_dtype: Option<DType>) -> Result<Vec<&'static str>, BuildError> {
         if let Some((_, backends)) = self.by_call.iter().find(|(name, _)| name == call_name) {
             return Ok(backends.clone());
         }
         if let Some(dtype) = compute_dtype {
-            if let Some((_, _, backends)) = self.by_kind_and_dtype.iter().find(|(kind, entry_dtype, _)| *kind == Spec::KIND && *entry_dtype == dtype) {
+            if let Some((_, _, backends)) = self.by_kind_and_dtype.iter().find(|(kind, entry_dtype, _)| *kind == kernel && *entry_dtype == dtype) {
                 return Ok(backends.clone());
             }
         }
-        if let Some((_, backends)) = self.by_kind.iter().find(|(kind, _)| *kind == Spec::KIND) {
+        if let Some((_, backends)) = self.by_kind.iter().find(|(kind, _)| *kind == kernel) {
             return Ok(backends.clone());
         }
-        Err(BuildError::MissingBackendDefaults { call: call_name.to_string(), kind: Spec::KIND, compute_dtype })
+        Err(BuildError::MissingBackendDefaults { call: call_name.to_string(), kind: kernel, compute_dtype })
     }
 
     /// Every call name in the table; compilation checks them against the recorded calls.

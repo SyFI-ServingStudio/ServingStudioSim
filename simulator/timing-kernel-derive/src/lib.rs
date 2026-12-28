@@ -116,9 +116,9 @@ pub fn derive_kernel_config(input: TokenStream) -> TokenStream {
     // `name -> value` legend. Only `Dim` fields have a `bindings()`, so non-Dim
     // fields (dtype / backends / u32 knobs) are skipped — self-maintaining as new
     // Dim fields are added.
-    let binding_extends = fields.iter().filter(|f| is_dim_type(&f.ty)).map(|f| {
+    let dims = fields.iter().filter(|f| is_dim_type(&f.ty)).map(|f| {
         let field = f.ident.as_ref().expect("named fields enforced above");
-        quote! { map.extend(self.#field.bindings()); }
+        quote! { &self.#field }
     });
 
     // `#[compute_dtype]` / `#[kv_dtype]` field tags: generate the `KernelConfig`
@@ -205,9 +205,7 @@ pub fn derive_kernel_config(input: TokenStream) -> TokenStream {
             }
 
             fn symbol_bindings(&self) -> ::std::collections::BTreeMap<&'static str, u32> {
-                let mut map = ::std::collections::BTreeMap::new();
-                #( #binding_extends )*
-                map
+                ::engine::timing::dims::bindings_of(&[ #( #dims ),* ])
             }
         }
     };
