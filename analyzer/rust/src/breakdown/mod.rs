@@ -284,7 +284,7 @@ async fn scalar_count(ctx: &SessionContext, where_clause: &str) -> Result<usize>
 
 // ── labels ─────────────────────────────────────────────────────────────────
 
-/// Last dotted segment of a slot name (`unified.pre_attn.qkv_proj` → `qkv_proj`).
+/// Last dotted segment of a slot name (`unified.attn_block.qkv_proj` → `qkv_proj`).
 fn leaf_short(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }

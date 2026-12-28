@@ -188,7 +188,7 @@ impl<'a> Placer<'a> {
 }
 
 /// Last dotted segment of a slot name for a compact slice label
-/// (`unified.pre_attn.qkv_proj` → `qkv_proj`).
+/// (`unified.attn_block.qkv_proj` → `qkv_proj`).
 fn leaf_short_name(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }

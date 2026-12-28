@@ -468,4 +468,4 @@ def test_emit_backends_reads_the_real_binary(tmp_path):
     skeleton = tmp_path / "backends.yaml"
     preset = REPO_ROOT / "presets" / "unified_smoke.yaml"
     assert launcher_main(["--emit-backends", str(skeleton), str(preset)]) == 0
-    assert "main/unified.pre_attn.qkv_proj" in skeleton.read_text()
+    assert "main/unified.attn_block.qkv_proj" in skeleton.read_text()

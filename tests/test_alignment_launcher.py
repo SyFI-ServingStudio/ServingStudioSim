@@ -1756,13 +1756,13 @@ def test_timing_predict_preserves_simulation_backend_policy(
     # re-nests them into {pool: {role: [...]}} for the offline predictor so the
     # predicted CostTree matches the simulation's backend identity.
     preset = yaml.safe_load(paths["simulation"].read_text())
-    preset["backends"] = {"main/unified.pre_attn.qkv_proj": ["torch_linear"]}
+    preset["backends"] = {"main/unified.attn_block.qkv_proj": ["torch_linear"]}
     paths["simulation"].write_text(yaml.safe_dump(preset))
     monkeypatch.setattr(alignment_launcher, "_launch_timing_predict", lambda *args, **kwargs: 0)
 
     assert alignment_launcher.main(["timing-predict", str(paths["timing"])]) == 0
     assert _predict_config(tmp_path)["backends"] == {
-        "main": {"unified.pre_attn.qkv_proj": ["torch_linear"]}
+        "main": {"unified.attn_block.qkv_proj": ["torch_linear"]}
     }
 
 
@@ -1773,13 +1773,13 @@ def test_timing_predict_reads_the_backends_file(tmp_path, monkeypatch, simulatio
     # too; the inline block loses to the file on a shared key, as it does there.
     _write_config(
         tmp_path / "backends.yaml",
-        {"backends": {"main/unified.pre_attn.qkv_proj": ["torch_linear"]}},
+        {"backends": {"main/unified.attn_block.qkv_proj": ["torch_linear"]}},
     )
     preset = yaml.safe_load(paths["simulation"].read_text())
     preset["backends_file"] = "./backends.yaml"
     preset["backends"] = {
-        "main/unified.pre_attn.qkv_proj": ["cublas"],
-        "main/unified.post_attn.o_proj": ["cublas"],
+        "main/unified.attn_block.qkv_proj": ["cublas"],
+        "main/unified.attn_block.o_proj": ["cublas"],
     }
     paths["simulation"].write_text(yaml.safe_dump(preset))
     monkeypatch.setattr(alignment_launcher, "_launch_timing_predict", lambda *args, **kwargs: 0)
@@ -1787,8 +1787,8 @@ def test_timing_predict_reads_the_backends_file(tmp_path, monkeypatch, simulatio
     assert alignment_launcher.main(["timing-predict", str(paths["timing"])]) == 0
     assert _predict_config(tmp_path)["backends"] == {
         "main": {
-            "unified.pre_attn.qkv_proj": ["torch_linear"],
-            "unified.post_attn.o_proj": ["cublas"],
+            "unified.attn_block.qkv_proj": ["torch_linear"],
+            "unified.attn_block.o_proj": ["cublas"],
         }
     }
 
