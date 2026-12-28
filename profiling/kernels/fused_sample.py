@@ -1,7 +1,7 @@
 """DeepInfer's fused sampler: temperature, top-p/top-k filter, log-softmax and sampling in one call.
 
 Wire string: ``"fused_sample"`` -- matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/fused_sample.rs``.
+``simulator/engine/src/timing/kernels/fused_sample.rs``.
 
 ``tilelang_ops/fused_sample.py`` ``fused_sample(logits, SamplingKernelInputs,
 ...)``: two TileLang launches (``_fused_sample_kernel``, a per-row log-sum-exp

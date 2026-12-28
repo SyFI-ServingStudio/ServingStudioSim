@@ -12,7 +12,7 @@ canonical SKU — the job fails otherwise — and (b) stamp the resolved canonic
 name into resource metadata. Backend-capability validation
 (``profiling.db.registry.BackendSupport``) also reads a GPU's CUDA compute
 capability from it. Of the catalog, only ``compute_capability`` and ``sm_count``
-reach the timing path: the simulator reads them too (``simulator/src/common/gpu.rs``),
+reach the timing path: the simulator reads them too (``simulator/engine/src/common/gpu.rs``),
 for capability-keyed rules such as vLLM's FlashInfer all-reduce workspace budget
 and for kernels that run one CTA per row in waves of SM-count rows.
 Kernel times themselves come from ``profile.db`` rows keyed by the requested

@@ -5,6 +5,7 @@ interpreter's lock.
 """
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -15,20 +16,30 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-# Timing printouts and trace exports compare nothing; `eval_*` are manual evaluations of the exchange model.
+PACKAGES = ("simulator", "engine", "model-*")
 MODULES = ("unison::", "op::", "model::")
+# Timing printouts and trace exports compare nothing; `eval_*` are manual evaluations of the exchange model.
 SKIPPED = ("time", "export", "::eval_")
 # Of a failing test's output: some tests print whole kernel configs.
 MOST_LINES, LONGEST_LINE = 200, 600
 
 
-def build() -> str:
-    """The test binary: optimized a little, because a debug one takes minutes for the priced tests."""
-    command = ["cargo", "test", "--profile", "golden", "-p", "simulator", "--lib", "--no-run"]
-    done = subprocess.run(command, cwd=ROOT, stderr=subprocess.PIPE, text=True)
+def build() -> dict[str, str]:
+    """Each crate's test binary, by crate: optimized a little, because a debug one takes minutes for the priced tests."""
+    packages = [word for package in PACKAGES for word in ("-p", package)]
+    command = ["cargo", "test", "--profile", "golden", *packages, "--lib", "--no-run", "--message-format=json-render-diagnostics"]
+    done = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True)
     if done.returncode:
-        sys.exit(done.stderr)
-    return str(ROOT / re.findall(r"\((target/golden/deps/simulator-[0-9a-f]+)\)", done.stderr)[-1])
+        sys.exit(done.returncode)
+    messages = map(json.loads, done.stdout.splitlines())
+    return {message["target"]["name"]: message["executable"] for message in messages if message["reason"] == "compiler-artifact" and message["executable"]}
+
+
+def list_tests(crate: str, binary: str, env: dict[str, str]) -> list[tuple[str, str, str]]:
+    """(path, binary, name in it) of each test. The tests of the crate `model_x` have paths in `model::x`."""
+    listed = subprocess.run([binary, "--list"], cwd=ROOT, env=env, capture_output=True, text=True, check=True).stdout
+    prefix = f"model::{crate.removeprefix('model_')}::" if crate.startswith("model_") else ""
+    return [(prefix + name, binary, name) for name in re.findall(r"^(\S+): test$", listed, re.M)]
 
 
 def main() -> None:
@@ -43,16 +54,16 @@ def main() -> None:
     env.pop("UPDATE_ARCH_GOLDEN", None)
     if args.record:
         env["UPDATE_ARCH_GOLDEN"] = "1"
-    binary = build()
-    listed = subprocess.run([binary, "--list"], cwd=ROOT, env=env, capture_output=True, text=True, check=True).stdout
-    tests = [name for name in re.findall(r"^(\S+): test$", listed, re.M) if name.startswith(MODULES) and args.filter in name and not any(word in name for word in SKIPPED)]
+    tests = [test for crate, binary in build().items() for test in list_tests(crate, binary, env)]
+    tests = [test for test in tests if test[0].startswith(MODULES) and args.filter in test[0] and not any(word in test[0] for word in SKIPPED)]
     # The slowest first, so that they do not run alone at the end.
-    tests.sort(key=lambda name: "deployment_tests" not in name)
+    tests.sort(key=lambda test: "deployment_tests" not in test[0])
 
-    def run(test: str) -> tuple[str, int, float, str]:
+    def run(test: tuple[str, str, str]) -> tuple[str, int, float, str]:
+        path, binary, name = test
         start = time.monotonic()
-        done = subprocess.run([binary, "--exact", test, "--include-ignored", "--nocapture"], cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        return test, done.returncode, time.monotonic() - start, done.stdout
+        done = subprocess.run([binary, "--exact", name, "--include-ignored", "--nocapture"], cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        return path, done.returncode, time.monotonic() - start, done.stdout
 
     failed, opened, rounding = [], set(), [0.0]
     with ThreadPoolExecutor(args.workers) as pool:

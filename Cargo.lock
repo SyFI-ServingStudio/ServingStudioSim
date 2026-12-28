@@ -1370,6 +1370,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
+name = "engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cost-tree",
+ "inventory",
+ "pyo3",
+ "req-frontend",
+ "schema-derive",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "timing-kernel-derive",
+ "tracing",
+ "unison-derive",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2150,6 +2169,170 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys",
+]
+
+[[package]]
+name = "model-deepseek-v4"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine",
+ "model-testing",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "model-deepseek-v41"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine",
+ "model-testing",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "model-ergo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine",
+ "model-testing",
+ "serde_json",
+]
+
+[[package]]
+name = "model-glm52"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine",
+ "model-testing",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "model-glm53-flash"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "cost-tree",
+ "engine",
+ "model-testing",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+]
+
+[[package]]
+name = "model-inkling"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cost-tree",
+ "engine",
+ "model-testing",
+ "serde_json",
+]
+
+[[package]]
+name = "model-kimi-k31"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine",
+ "model-testing",
+ "serde_json",
+]
+
+[[package]]
+name = "model-llama3"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine",
+ "model-testing",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "model-mimo-v2"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine",
+ "model-testing",
+ "serde_json",
+]
+
+[[package]]
+name = "model-minimax-m4"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine",
+ "model-testing",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "model-qwen3-moe"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine",
+ "model-testing",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "model-qwen35"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine",
+ "model-testing",
+ "serde_json",
+]
+
+[[package]]
+name = "model-qwen36-local"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine",
+ "model-testing",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "model-qwen4-exp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine",
+ "model-testing",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "model-testing"
+version = "0.1.0"
+dependencies = [
+ "engine",
+ "serde",
+ "serde_json",
+ "zstd",
 ]
 
 [[package]]
@@ -2953,8 +3136,24 @@ dependencies = [
  "criterion",
  "csv",
  "dhat",
+ "engine",
  "inventory",
  "memmap2",
+ "model-deepseek-v4",
+ "model-deepseek-v41",
+ "model-ergo",
+ "model-glm52",
+ "model-glm53-flash",
+ "model-inkling",
+ "model-kimi-k31",
+ "model-llama3",
+ "model-mimo-v2",
+ "model-minimax-m4",
+ "model-qwen3-moe",
+ "model-qwen35",
+ "model-qwen36-local",
+ "model-qwen4-exp",
+ "model-testing",
  "parquet",
  "pyo3",
  "req-frontend",
@@ -2963,12 +3162,8 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "tempfile",
- "thiserror",
- "timing-kernel-derive",
  "tracing",
  "tracing-subscriber",
- "unison-derive",
- "zstd",
 ]
 
 [[package]]

@@ -125,7 +125,7 @@ def path_exists(reference: str, document: str) -> bool:
     known = tracked_files() | tracked_directories()
     if reference in known:
         return True
-    for base in (Path(document).parent, Path("simulator/src")):
+    for base in (Path(document).parent, Path("simulator/src"), Path("simulator/engine/src")):
         if (ROOT / base / reference).exists():
             return True
     return any(name.endswith("/" + reference) for name in known)

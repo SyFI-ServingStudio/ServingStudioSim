@@ -129,7 +129,7 @@ file.
 
 What the deployments do not reach goes in the model's tests as a direct assertion that
 needs no golden: refused inputs, batches at the edge of a path, and that layer folding
-keeps the work (`assert_same_work` in `simulator/src/model/test_support.rs`).
+keeps the work (`assert_same_work` in `simulator/testing/src/test_support.rs`).
 
 Record only what you have checked against the decision table: a golden keeps a wrong
 number as faithfully as a right one. Read the summary that the recording prints, then

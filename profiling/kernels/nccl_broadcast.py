@@ -1,7 +1,7 @@
 """One-root broadcast collective kernel kind.
 
 Wire string ``"nccl_broadcast"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/nccl_broadcast.rs`` and the facade stem
+``simulator/engine/src/timing/kernels/nccl_broadcast.rs`` and the facade stem
 ``get_nccl_broadcast_times`` / ``count_missing_nccl_broadcast``.
 
 Rank 0 holds ``message_size_bytes`` and every other GPU of the ``num_gpus``

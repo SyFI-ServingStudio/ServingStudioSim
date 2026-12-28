@@ -1,4 +1,4 @@
-"""How many ops in ``simulator/src/op/`` can run on a GPU. CPU only, reads the source:
+"""How many ops in ``simulator/engine/src/op/`` can run on a GPU. CPU only, reads the source:
 
     python -m profiling.program_exec.coverage [--json]
 
@@ -22,7 +22,7 @@ from pathlib import Path
 from profiling.db.registry import known_backends
 from profiling.program_exec.adapters import ADAPTERS
 
-SOURCE = Path(__file__).resolve().parents[2] / "simulator" / "src"
+SOURCE = Path(__file__).resolve().parents[2] / "simulator" / "engine" / "src"
 _SPEC_KIND = re.compile(
     r"impl(?:<[^{]*?>)? KernelSpec for (\w+?)Spec\b[^{]*\{.*?const KIND: KernelKind =\s*\"(\w+)\"",
     re.S,

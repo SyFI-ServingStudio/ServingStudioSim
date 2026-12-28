@@ -1,7 +1,7 @@
 """``all_gather`` / ``reduce_scatter`` registrations (NCCL, training collectives).
 
 Catches a schema that drifts from the Rust payload contract
-(``simulator/src/timing/kernels/{all_gather,reduce_scatter}.rs`` emit exactly
+(``simulator/engine/src/timing/kernels/{all_gather,reduce_scatter}.rs`` emit exactly
 ``num_gpus, message_size_bytes, dtype, fabric``): a renamed or reordered field
 would make every simulator lookup miss its rows. Also catches a registry row
 whose runner entry does not exist in ``profiling.runners.comm.nccl``.

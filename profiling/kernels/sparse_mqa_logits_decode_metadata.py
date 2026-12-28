@@ -1,7 +1,7 @@
 """DeepGEMM's schedule for the paged candidate-restricted decode indexer logits.
 
 Wire string: ``"sparse_mqa_logits_decode_metadata"`` -- matches Rust
-``KernelSpec::KIND`` in ``simulator/src/timing/kernels/sparse_mqa_logits_decode_metadata.rs``.
+``KernelSpec::KIND`` in ``simulator/engine/src/timing/kernels/sparse_mqa_logits_decode_metadata.rs``.
 
 ``deep_gemm.get_paged_sparse_mqa_logits_metadata(klen, block_tables,
 query_indices, page_size, candidate_blocks, q_dtype, candidate_block_size)``:

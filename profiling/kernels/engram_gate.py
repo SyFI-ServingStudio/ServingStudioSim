@@ -1,7 +1,7 @@
 """TileKernels' Engram gate (``tile_kernels.engram.engram_gate_fwd``).
 
 Wire string: ``"engram_gate"`` -- matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/engram_gate.rs``.
+``simulator/engine/src/timing/kernels/engram_gate.rs``.
 
 One ``engram_gate_fwd_kernel_cuda_kernel`` launch per Engram layer and GPU
 merges the projected Engram embedding into the hyper-connection streams: for

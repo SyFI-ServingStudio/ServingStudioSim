@@ -5,7 +5,7 @@ string ``KIND``, the ``RmsNormArgs`` schema, and the ``register(...)`` call that
 wires this kernel into ``profiling.db.registry``.
 
 Wire string: ``"rms_norm"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/rms_norm.rs`` and the Python facade stem used by
+``simulator/engine/src/timing/kernels/rms_norm.rs`` and the Python facade stem used by
 ``profiling.facade`` to generate ``get_rms_norm_times`` /
 ``count_missing_rms_norm``.
 

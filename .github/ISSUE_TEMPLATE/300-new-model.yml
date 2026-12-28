@@ -28,7 +28,7 @@ body:
   attributes:
     label: The closest architecture ServingStudioSim already supports
     description: >
-      See `simulator/src/model/`. Which existing arch is nearest, and where does the new model
+      See `simulator/models/`. Which existing arch is nearest, and where does the new model
       diverge from it? Reuse is the default; a new file needs a reason.
   validations:
     required: true

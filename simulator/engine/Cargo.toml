@@ -1,0 +1,28 @@
+[package]
+name = "engine"
+version = "0.1.0"
+edition = "2021"
+description = "What every model is built on: common types, priced kernels, ops, model contracts and the Unison language with its compiler"
+license-file = "../../LICENSE"
+publish = false
+
+[dependencies]
+anyhow = "1"
+cost-tree = { path = "../cost-tree" }
+# Link-time registry: each kernel registers a `KernelQueryEntry`, so `kernel-query` maps a runtime `kind` to its builder with no
+# central match (src/timing/kernels/engine.rs `register_kernel!`).
+inventory = "0.3"
+pyo3 = { version = "0.20", features = ["auto-initialize"] }
+req-frontend = { path = "../../alignment/load_generator/req-frontend", default-features = false }
+schema-derive = { path = "../schema-derive" }
+# `rc` enables Serialize/Deserialize for the `Arc<str>` name on `LookupResult` (cheap clone on the hot lookup path, see
+# src/timing/result.rs).
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+timing-kernel-derive = { path = "../timing-kernel-derive" }
+tracing = "0.1"
+unison-derive = { path = "../unison-derive" }
+
+[dev-dependencies]
+tempfile = "3"

@@ -135,7 +135,7 @@ def test_indexer_block_size_and_eps_are_runtime_values():
 
 
 def test_cache_row_bytes_match_the_simulators() -> None:
-    rust = Path(__file__).resolve().parents[1] / "simulator/src/timing/kernels/kv_compress_store.rs"
+    rust = Path(__file__).resolve().parents[1] / "simulator/engine/src/timing/kernels/kv_compress_store.rs"
     text = rust.read_text()
     for name in ("FP8_DS_MLA_ROW_BYTES", "FP8_INDEXER_ROW_BYTES"):
         (value,) = re.findall(rf"const {name}: u32 = (\d+);", text)

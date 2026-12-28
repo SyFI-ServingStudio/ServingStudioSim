@@ -500,8 +500,7 @@ mod tests {
 
     #[test]
     fn speculative_glm52_builds_through_its_typed_predict_dispatch() {
-        let bridge = PerfApiBridge::new_uninit_for_test();
-        bridge.enable_enumerate();
+        let bridge = PerfApiBridge::structure_only();
         let selector = IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative {
             model: glm52_model_spec(),
             ep_size: 4,

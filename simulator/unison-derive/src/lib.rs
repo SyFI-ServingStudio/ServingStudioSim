@@ -20,9 +20,9 @@ pub fn program(arguments: TokenStream, item: TokenStream) -> TokenStream {
     let expanded = quote! {
         #(#attrs)*
         #vis #sig {
-            crate::unison::dsl::begin_program(::std::format!(#name_arguments));
+            ::engine::unison::dsl::begin_program(::std::format!(#name_arguments));
             let output = (move || #block)();
-            crate::unison::dsl::end_program();
+            ::engine::unison::dsl::end_program();
             output
         }
     };
@@ -44,7 +44,7 @@ pub fn derive_stash(input: TokenStream) -> TokenStream {
             }).collect();
             let tensor_ids = quote! {
                 let mut tensor_ids = ::std::vec::Vec::new();
-                #( tensor_ids.extend(crate::unison::dsl::Stash::tensor_ids(&#fields)); )*
+                #( tensor_ids.extend(::engine::unison::dsl::Stash::tensor_ids(&#fields)); )*
                 tensor_ids
             };
             let members: Vec<Member> = data.fields.members().collect();
@@ -57,11 +57,11 @@ pub fn derive_stash(input: TokenStream) -> TokenStream {
                 match &variant.fields {
                     Fields::Named(named) => {
                         let bindings: Vec<_> = named.named.iter().map(|field| field.ident.clone().unwrap()).collect();
-                        quote! { #name::#variant_name { #(#bindings),* } => { #( tensor_ids.extend(crate::unison::dsl::Stash::tensor_ids(#bindings)); )* } }
+                        quote! { #name::#variant_name { #(#bindings),* } => { #( tensor_ids.extend(::engine::unison::dsl::Stash::tensor_ids(#bindings)); )* } }
                     }
                     Fields::Unnamed(unnamed) => {
                         let bindings: Vec<_> = (0..unnamed.unnamed.len()).map(|index| format_ident!("field{index}")).collect();
-                        quote! { #name::#variant_name ( #(#bindings),* ) => { #( tensor_ids.extend(crate::unison::dsl::Stash::tensor_ids(#bindings)); )* } }
+                        quote! { #name::#variant_name ( #(#bindings),* ) => { #( tensor_ids.extend(::engine::unison::dsl::Stash::tensor_ids(#bindings)); )* } }
                     }
                     Fields::Unit => quote! { #name::#variant_name => {} },
                 }
@@ -103,10 +103,10 @@ pub fn derive_stash(input: TokenStream) -> TokenStream {
     };
     let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
     quote! {
-        impl #impl_generics crate::unison::dsl::Stash for #name #type_generics #where_clause {
-            fn tensor_ids(&self) -> ::std::vec::Vec<crate::unison::dsl::Tensor> { #tensor_ids }
+        impl #impl_generics ::engine::unison::dsl::Stash for #name #type_generics #where_clause {
+            fn tensor_ids(&self) -> ::std::vec::Vec<::engine::unison::dsl::Tensor> { #tensor_ids }
             #[allow(unused_variables)]
-            fn select(predicate: &crate::unison::batch::BatchPredicate, when_true: Self, when_false: Self, name: &str) -> Self { #select }
+            fn select(predicate: &::engine::unison::batch::BatchPredicate, when_true: Self, when_false: Self, name: &str) -> Self { #select }
         }
     }
     .into()
@@ -121,7 +121,7 @@ fn select_members(members: &[Member], value: impl Fn(&Ident, &Member) -> proc_ma
             Member::Unnamed(_) if members.len() == 1 => String::new(),
             Member::Unnamed(index) => format!(".{}", index.index),
         };
-        quote! { #member: crate::unison::dsl::Stash::select(predicate, #when_true, #when_false, &::std::format!("{name}{}", #field)) }
+        quote! { #member: ::engine::unison::dsl::Stash::select(predicate, #when_true, #when_false, &::std::format!("{name}{}", #field)) }
     });
     quote! { #(#joined),* }
 }

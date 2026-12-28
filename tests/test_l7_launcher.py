@@ -25,7 +25,6 @@ from launcher.exec import (
     _cargo_build_env,
     _launcher_python,
     _run_capture,
-    binary_path,
     run_analysis,
     run_essential_analysis,
     run_iter_breakdown,
@@ -45,7 +44,7 @@ from launcher.schema import (
     validate_params,
     validate_unique_log_dirs,
 )
-from launcher.schema.loader import SchemaNotFound, load_schema, schema_from_dict
+from launcher.schema.loader import load_schema, schema_from_dict
 from launcher.sweep import (
     COMPLETE_MARKER,
     _aggregate,
@@ -1512,11 +1511,8 @@ def test_cache_key_distinguishes_arch_type(schema):
     assert cache_key(a, schema) != cache_key(b, schema)
 
 
-def test_cache_key_from_real_schema():
-    try:
-        real = load_schema("debug")
-    except SchemaNotFound:
-        pytest.skip("simulator not built")
+def test_cache_key_from_real_schema(debug_sim_bin):
+    real = load_schema("debug")
     cfg = normalize_params(
         _base(
             arch={"type": "llama3_dense_tp", "model_config": "m.json", "tp_size": 4},
@@ -1785,10 +1781,8 @@ def test_launcher_python_collapses_venv_spellings_without_leaving_the_venv(
         assert _launcher_python() == str(bin_dir / "python")
 
 
-def test_logged_process_captures_stdout(tmp_path):
-    binary = binary_path("debug")
-    if not binary.is_file():
-        pytest.skip("simulator not built")
+def test_logged_process_captures_stdout(tmp_path, debug_sim_bin):
+    binary = debug_sim_bin
     # A config pointing at a nonexistent trace fails fast; we just verify the
     # wrapper spawns, captures stdout, and reports the non-zero exit.
     cfg = tmp_path / "cfg.json"
@@ -1895,10 +1889,7 @@ def test_public_run_entrypoints_require_explicit_schema():
         run_sweep([_base()], _base(), None)
 
 
-def test_failed_run_leaves_no_marker(tmp_path, schema):
-    binary = binary_path("debug")
-    if not binary.is_file():
-        pytest.skip("simulator not built")
+def test_failed_run_leaves_no_marker(tmp_path, schema, debug_sim_bin):
     log_dir = tmp_path / "run"
     params = normalize_params(
         _base(
@@ -2149,11 +2140,8 @@ def test_backends_written_through_to_config(tmp_path):
 # ── integration with the real Rust-generated schema ─────────────────────────
 
 
-def test_real_schema_shape():
-    try:
-        real = load_schema("debug")
-    except SchemaNotFound:
-        pytest.skip("simulator not built; run `uv run cargo build` + list-params first")
+def test_real_schema_shape(debug_sim_bin):
+    real = load_schema("debug")
     assert "unified" in real.deployments
     assert real.roles("unified") == {"main": "iter_wise"}
     assert "llama3_dense_tp" in real.arch_tags("iter_wise")

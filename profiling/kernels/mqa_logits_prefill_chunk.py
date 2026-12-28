@@ -1,7 +1,7 @@
 """DeepGEMM's FP4 dense prefill indexer logits over one query chunk.
 
 Wire string: ``"mqa_logits_prefill_chunk"`` -- matches Rust ``KernelSpec::KIND``
-in ``simulator/src/timing/kernels/mqa_logits_prefill_chunk.rs``.
+in ``simulator/engine/src/timing/kernels/mqa_logits_prefill_chunk.rs``.
 
 ``deep_gemm.fp8_fp4_mqa_logits`` as DeepInfer's prefill indexer calls it
 (``v4_modules/index_attn.py`` ``_compute_prefill_p_sum``, dense branch): FP4

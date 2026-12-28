@@ -74,5 +74,5 @@ that is a GPU campaign, not a config step.
 The runtime never falls back from a measured source to uniform. The agent chooses any
 permitted fallback while preparing the config and reports it with the result.
 `uv run python -m launcher list-params` shows which fields an arch has;
-`simulator/src/arch_selector/routing.rs` validates the files. AFD FFN selectors without
+`simulator/engine/src/model/routing.rs` validates the files. AFD FFN selectors without
 popularity-file fields cannot use measured routing.

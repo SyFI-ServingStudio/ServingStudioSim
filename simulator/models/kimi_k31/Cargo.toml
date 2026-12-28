@@ -1,0 +1,15 @@
+[package]
+name = "model-kimi-k31"
+version = "0.1.0"
+edition = "2021"
+description = "Kimi K3.1"
+license-file = "../../../LICENSE"
+publish = false
+
+[dependencies]
+anyhow = "1"
+engine = { path = "../../engine" }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+model-testing = { path = "../../testing" }

@@ -1,7 +1,7 @@
 ---
 name: impl-compose-arch
 description: >-
-  Write the program of a model under simulator/src/model/ from existing ops:
+  Write the program of a model under simulator/models/ from existing ops:
   its blocks, partition, batch rule, backends, and KV layout. Not for writing an op
   (impl-compose-op) or making the model selectable (impl-wire-new-arch).
 ---
@@ -13,7 +13,7 @@ once, when the model is built. The recording is compiled into a cost tree, and e
 iteration is priced by evaluating that tree on the batch.
 
 Read `doc/detailed_design/L3.md` for the program, `doc/detailed_design/L4.md` for
-what it compiles to, and `simulator/src/unison/README.md` for the files.
+what it compiles to, and `simulator/engine/src/unison/README.md` for the files.
 
 You need the decision table from `top-split-model-into-kernels`, and an op for every
 row of it.
@@ -22,23 +22,25 @@ row of it.
 
 | Your model | Read |
 |---|---|
-| Dense, tensor parallel | `model/llama3_dense_tp.rs`, `model/gqa_blocks.rs` |
-| Attention data parallel | `model/llama3_dense.rs` |
-| MoE with expert parallelism | `model/qwen3_moe/` |
-| Pipeline parallel | `model/pipeline.rs`, `model/glm52/` |
-| Speculative decoding | `model/ergo/` |
+| Dense, tensor parallel | `simulator/models/llama3/src/dense_tp.rs`, `simulator/engine/src/model/gqa_blocks.rs` |
+| Attention data parallel | `simulator/models/llama3/src/dense.rs` |
+| MoE with expert parallelism | `simulator/models/qwen3_moe/` |
+| Pipeline parallel | `simulator/engine/src/model/pipeline.rs`, `simulator/models/glm52/` |
+| Speculative decoding | `simulator/models/ergo/` |
 
-Paths are under `simulator/src/unison/`. Small models use one file; larger ones a
-folder with the files listed in the README. Add `pub mod <name>;` to `model/mod.rs`.
+Each model family is a crate, `simulator/models/<name>/`. Small models use `src/lib.rs` and
+`src/config.rs`; larger ones the files listed in the README. Copy the `Cargo.toml` of another
+model, add `model-<name>` to the root `Cargo.toml` and `pub use model_<name> as <name>;` to
+`simulator/src/model/mod.rs`.
 
-Write the blocks of your model in its own folder, even if another model has similar
-ones. A model never uses another model's folder; `model/coupling_tests.rs` checks
-this and lists the modules every model may use.
+Write the blocks of your model in its own crate, even if another model has similar
+ones. A model never depends on another model's crate; `simulator/src/model/coupling_tests.rs`
+checks this. The modules every model may use are in `simulator/engine/src/model/`.
 
 ## 2. Config
 
 Read the dimensions from the Hugging Face config in a `ModelCfg::from_json`
-(`model/llama3_config.rs` is the example). Hard-code no dimension. Put the deployment
+(`simulator/models/llama3/src/config.rs` is the example). Hard-code no dimension. Put the deployment
 settings in a separate `*Parallel` struct.
 
 Name each dimension: `Dim::param("hidden", 4096)`. Arithmetic on a `Dim` keeps the
@@ -135,7 +137,7 @@ Never drop a launch silently.
 
 The batch rule turns the worker's `UnifiedArchInput` into an `IterationBatch`, which
 gives every row count a value. `one_batch_per_group` and `single_group` in
-`model/iterwise.rs` cover the plain cases. Return an error for an input the
+`simulator/engine/src/model/iterwise.rs` cover the plain cases. Return an error for an input the
 deployment cannot run, never a wrong price. Do not refuse a batch the engine would
 run.
 
@@ -161,16 +163,16 @@ fail the build. Take the names from the capture.
 ## 7. Build
 
 `build` records the program, compiles it, and wraps it. See
-`model/llama3_dense_tp.rs::build`:
+`simulator/models/llama3/src/dense_tp.rs::build`:
 
 1. `dsl::record(gpu_name, || Model::new(..).forward())`
 2. `CompiledProgram::build(&recording, "forward", &model_name, LayerFolding::AdjacentIdentical, &backend_defaults(), bridge)`
 3. Return `UnisonIterwiseModel { .. }`.
 
-`UnisonIterwiseModel` (`model/iterwise.rs`) serves any model with one program and one
+`UnisonIterwiseModel` (`simulator/engine/src/model/iterwise.rs`) serves any model with one program and one
 batch per iteration. When that is not enough, for example with a draft model or
 an attention-only side, write a type of your own that implements the trait its worker
-needs (`simulator/src/contract/mod.rs`; L4 lists the traits).
+needs (`simulator/engine/src/contract/mod.rs`; L4 lists the traits).
 
 `LayerFolding::AllIdentical` also merges identical layers that are not next to each
 other.
@@ -179,12 +181,12 @@ other.
 
 `kv_cache_layout` decides how many requests fit. Use `gqa_kv_cache_layout` for plain
 GQA. Otherwise build a `KvCacheLayout` with one `KvCachePart` per kind of state
-(`simulator/src/contract/kv_layout.rs`; L4 explains the parts, their placement on
+(`simulator/engine/src/contract/kv_layout.rs`; L4 explains the parts, their placement on
 ranks, and the engine's overhead). Derive the parts with
 `dev-calculate-kv-cache-capacity`. If you have a vLLM log, test the layout against
 its "Maximum concurrency" line.
 
-`weight_layout` (`simulator/src/contract/weight_layout.rs`) lists the weight bytes per
+`weight_layout` (`simulator/engine/src/contract/weight_layout.rs`) lists the weight bytes per
 GPU. The wiring step can also fill it from the config, as the Llama models do.
 
 ## 9. Look at the result
@@ -219,7 +221,7 @@ selects. `PerfApiBridge::structure_only()` builds a model without `profile.db`.
 `impl-wire-new-arch` adds the goldens.
 
 ```bash
-uv run cargo test --release -p simulator --lib model::<name>
+uv run cargo test --release -p model-<name> --lib
 ```
 
 ## Done when

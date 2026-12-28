@@ -138,7 +138,7 @@ reports and reports `cost_log` subjects unavailable under `off` (see
 
 Every kernel picks its backend from a candidate set; best-of-N keeps the fastest
 at eval. The default set comes from the deployment's
-`BackendDefaults` (`simulator/src/timing/backend_defaults.rs`). To tailor it per kernel:
+`BackendDefaults` (`simulator/engine/src/timing/backend_defaults.rs`). To tailor it per kernel:
 
 1. **Emit the skeleton** — enumerate the distinct kernels this preset touches
    (structural walk, NO GPU / profiling) and print a `backends:` skeleton, one

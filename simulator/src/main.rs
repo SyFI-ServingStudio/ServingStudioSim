@@ -145,7 +145,7 @@ enum Cmd {
     /// each slot's kernel arguments and profile.db prediction) to `--output`;
     /// `profiling/program_exec` launches its kernels on a GPU. Same environment as
     /// `unison-trace`.
-    UnisonExport(simulator::unison::export::ExportCase),
+    UnisonExport(simulator::unison::export_case::ExportCase),
     /// List what an arch's Unison program launches for each case of a
     /// timing-predict config, call by call, as JSON. Reads no profile.db;
     /// `python -m launcher export` drives it from a preset.
@@ -434,7 +434,7 @@ fn dispatch(cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::UnisonExport(case) => {
-            let summary = simulator::unison::export::generate(&case).map_err(anyhow::Error::msg)?;
+            let summary = simulator::unison::export_case::generate(&case).map_err(anyhow::Error::msg)?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
         }

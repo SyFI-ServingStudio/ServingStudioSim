@@ -2613,7 +2613,7 @@ mod tests {
     /// set, there is no retention (the copy kernel is not built).
     #[test]
     fn retired_copy_constants_are_rejected() {
-        let bridge = crate::timing::PerfApiBridge::new_uninit_for_test();
+        let bridge = crate::timing::PerfApiBridge::structure_only();
         let retention = |keys: &str| {
             let worker: IterWorkerSel = serde_yaml::from_str(&format!(
                 "type: pipeline_chunked_prefill\nattn_gpu_memory_gb: 80.0\n\

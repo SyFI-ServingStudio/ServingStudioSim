@@ -19,7 +19,7 @@ capture, because the split path
 round-trips h/w/u/A through HBM five extra times.
 
 Wire string: ``"gdn_chunk_delta_rule"`` — matches the Rust ``KernelSpec::KIND``
-in ``simulator/src/timing/kernels/gdn_chunk_delta_rule.rs`` and the facade stem
+in ``simulator/engine/src/timing/kernels/gdn_chunk_delta_rule.rs`` and the facade stem
 ``get_gdn_chunk_delta_rule_times`` / ``count_missing_gdn_chunk_delta_rule``.
 
 Chunking is deliberately NOT in the args schema: FlashInfer owns its own chunk

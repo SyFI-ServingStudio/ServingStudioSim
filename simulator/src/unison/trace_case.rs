@@ -2,7 +2,7 @@
 //! up durations in profile.db ([`trace::mixed_durations`]), schedules, writes the Chrome trace JSON ([`trace::chrome_trace`]) and returns
 //! a summary.
 //!
-//! `glm53_flash_train::tests::export_train_step_traces` (an `#[ignore]` test) does the same with fixed parameters. Needs a real bridge
+//! `glm53_flash::train::tests::export_train_step_traces` (an `#[ignore]` test) does the same with fixed parameters. Needs a real bridge
 //! (Python perf_api reads profile.db): PYO3_PYTHON, LD_LIBRARY_PATH (libpython), PYTHONPATH=<worktree>.
 
 use std::collections::BTreeMap;
@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
-use crate::model::glm53_flash_train::{self, Glm53FlashTrainDeployment};
+use crate::model::glm53_flash::{self, train::Glm53FlashTrainDeployment};
 use crate::unison::report;
 use crate::unison::trace::{self, DurationSource};
 
@@ -90,7 +90,7 @@ pub fn generate(case: &TraceCase) -> Result<Value, String> {
 }
 
 fn generate_glm53_flash_train(case: &TraceCase) -> Result<Value, String> {
-    let model_config = glm53_flash_train::repository_model_cfg()?;
+    let model_config = glm53_flash::train::repository_model_cfg()?;
     let mut deployment = Glm53FlashTrainDeployment::b200_64_gpus(case.expert_fsdp_size, case.expert_parallel_size, case.sequence_length);
     deployment.micro_batch_count = case.micro_batch_count;
     deployment.cross_entropy_chunk_tokens = case.cross_entropy_chunk_tokens;
@@ -101,7 +101,7 @@ fn generate_glm53_flash_train(case: &TraceCase) -> Result<Value, String> {
     // Built with structure_only first (no profile.db), which rejects an invalid deployment; durations are then looked up per slot on the
     // real bridge.
     let structure_bridge = PerfApiBridge::structure_only();
-    let model = glm53_flash_train::build("glm53_train".to_string(), &model_config, &deployment, case.layer_folding.layer_folding(), &structure_bridge)
+    let model = glm53_flash::train::build("glm53_train".to_string(), &model_config, &deployment, case.layer_folding.layer_folding(), &structure_bridge)
         .map_err(|error| format!("invalid deployment: {error}"))?;
     let bridge = PerfApiBridge::new().map_err(|error| format!("the Python perf_api bridge does not start (check PYO3_PYTHON / LD_LIBRARY_PATH / PYTHONPATH): {error}"))?;
     let recording = model.recording();

@@ -5,7 +5,7 @@ string ``KIND``, the ``ReduceScatterArgs`` schema, and the ``register(...)`` cal
 that wires the ``nccl`` backend into ``profiling.db.registry``.
 
 Wire string: ``"reduce_scatter"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/reduce_scatter.rs`` and the facade stem that
+``simulator/engine/src/timing/kernels/reduce_scatter.rs`` and the facade stem that
 generates ``get_reduce_scatter_times`` / ``count_missing_reduce_scatter``.
 
 Training uses it for FSDP gradient reduce-scatters and context-parallel activation

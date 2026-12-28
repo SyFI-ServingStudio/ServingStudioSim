@@ -784,7 +784,7 @@ takes them off before dispatch): `--no-gpu`, and `--remote NAME` with repeatable
   `{schema_version, reports: [{log_dirs, kv_cache}]}`, where `kv_cache` is the
   run's `raw/kv_cache.json`.
 - `--weight-report` prints each pool group's weights, from the compiled model
-  (`simulator/src/contract/weight_layout.rs`, each model's `weight_layout()`), then exits
+  (`simulator/engine/src/contract/weight_layout.rs`, each model's `weight_layout()`), then exits
   (`weight_report.py`). It runs the binary's `weights` subcommand: structure
   only, no profile.db, GPU or log_dir. Only the deployment and each group's
   `gpu`, `replicas` and `arch` split a report. `--weight-report-json` prints

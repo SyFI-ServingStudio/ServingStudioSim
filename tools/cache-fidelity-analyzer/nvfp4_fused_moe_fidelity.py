@@ -43,7 +43,7 @@ def rust_payloads(config_path: Path, tokens: list[int]) -> list[dict]:
     env["NVFP4_MOE_DUMP_CONFIG"] = str(config_path.resolve())
     env["NVFP4_MOE_DUMP_TOKENS"] = ",".join(str(t) for t in tokens)
     proc = subprocess.run(
-        ["cargo", "test", "--release", "-p", "simulator", "--lib", _DUMP_TEST,
+        ["cargo", "test", "--release", "-p", "engine", "--lib", _DUMP_TEST,
          "--", "--ignored", "--nocapture", "--exact"],
         capture_output=True, text=True, env=env, cwd=cf._REPO,
     )

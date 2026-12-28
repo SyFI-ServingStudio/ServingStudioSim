@@ -238,7 +238,7 @@ R2 rung folds `Max → mean` and calls the residue *imbalance*. Two different
 computations sharing one GPU are neither interchangeable nor balanceable, so the
 cost model writes them as `CostNode::Parallel`. It aggregates like `Max`
 (the last stream to end, work summed; same-device contention slows both while they
-overlap, see `simulator/src/timing/COST_TREE.md`), but `optimality` keeps that rule
+overlap, see `simulator/engine/src/timing/COST_TREE.md`), but `optimality` keeps that rule
 on every rung, so stream overlap never reads as imbalance.
 
 `deepseek_v4_vllm_serial_streams` keeps the same leaves and cross-rank DP4/EP4

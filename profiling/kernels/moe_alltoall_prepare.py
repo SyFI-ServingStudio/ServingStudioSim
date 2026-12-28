@@ -1,7 +1,7 @@
 """FlashInfer MNNVL MoE all-to-all metadata preparation kernel kind.
 
 Wire string: ``"moe_alltoall_prepare"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/moe_alltoall_prepare.rs``.
+``simulator/engine/src/timing/kernels/moe_alltoall_prepare.rs``.
 
 One call to ``MnnvlMoe.mnnvl_moe_alltoallv_prepare_without_allgather`` decides,
 from the router's expert ids alone, which rows go to which rank: it counts them

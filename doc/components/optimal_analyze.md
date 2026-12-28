@@ -72,7 +72,7 @@ fold used for runtime is:
 - `Sum`: sum of children;
 - `Max`: `max(children) / overlap` — the same section on different ranks;
 - `Parallel`: the last stream to end, each side slowed while they overlap —
-  concurrent streams on one GPU (`simulator/src/timing/COST_TREE.md`; older logs:
+  concurrent streams on one GPU (`simulator/engine/src/timing/COST_TREE.md`; older logs:
   `max(children) / overlap`);
 - `Scale(n)`: `n × child`.
 
@@ -279,7 +279,7 @@ The leaf also reports the same call at a balanced histogram:
 
 - **Simulator.** `op::mega_moe` with `report_routing_imbalance` set (MiniMax-M4 sets
   it, DeepSeek-V4.1 and GLM-5.2 do not) builds a `MegaMoeBalancedReference`
-  (`simulator/src/op/compound/mega_moe_balanced.rs`), which also prices the call under forced-balance
+  (`simulator/engine/src/op/compound/mega_moe_balanced.rs`), which also prices the call under forced-balance
   routing (`MegaMoeKernelConfig::with_balanced_routing`: every token's `top_k`
   distinct slots drawn uniformly over the same physical slots, DeepInfer's
   `force_load_balance`), which has the same total routed rows and equal expected

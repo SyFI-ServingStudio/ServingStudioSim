@@ -3,7 +3,7 @@
 Reads output_grad[m, hidden], the forward input[m, hidden], weight[hidden] and the
 saved rstd[m]; writes input_grad[m, hidden] and the weight gradient[hidden], a
 reduction over the m tokens. Wire string and fields match Rust
-``simulator/src/timing/kernels/rms_norm_backward.rs``; the fields are the forward
+``simulator/engine/src/timing/kernels/rms_norm_backward.rs``; the fields are the forward
 ``rms_norm`` schema.
 """
 

@@ -1,7 +1,7 @@
 """Intra-domain point-to-point kernel kind.
 
 Wire string ``"p2p_intra"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/p2p_intra.rs`` and the facade stem
+``simulator/engine/src/timing/kernels/p2p_intra.rs`` and the facade stem
 ``get_p2p_intra_times`` / ``count_missing_p2p_intra``.
 
 The intra-NVL-domain leg of the MoE network model (ref's

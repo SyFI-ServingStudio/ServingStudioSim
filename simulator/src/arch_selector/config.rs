@@ -28,62 +28,14 @@
 
 use serde::Deserialize;
 
-use schema_derive::{ParamStruct, ProviderSchema};
+use schema_derive::ProviderSchema;
+
+pub use engine::model::spec::{ModelSpec, RoutingKind};
 
 use crate::model::glm52::config::Glm52MtpMode;
 use crate::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpCacheDtype};
 
-/// Model identity + layer controls. Flattened into every arch tag (§4), so it
-/// carries no `deny_unknown_fields` (the flattened struct must let the arch's
-/// own sharding fields through). `model_config` / `fp8` are cache-key (model
-/// identity / dtype change which kernels are needed); `num_layers` /
-/// `sim_num_layers` change layer COUNT, not per-layer shape, so they are not.
-#[derive(Debug, Clone, Deserialize, ParamStruct)]
-pub struct ModelSpec {
-    /// Path to the model config JSON (or a known model name).
-    #[param(cache_key)]
-    pub model_config: String,
-    /// Number of transformer layers (omit to use the model config's value).
-    #[serde(default)]
-    pub num_layers: Option<u32>,
-    /// Simulate only this many layers with scaled timing (omit = all layers).
-    #[serde(default)]
-    pub sim_num_layers: Option<u32>,
-    /// Use FP8 precision (DeepGEMM / fp8 prefill, halved transfers).
-    #[param(cache_key)]
-    pub fp8: bool,
-}
-
-impl ModelSpec {
-    /// The checkpoint's `max_position_embeddings`, the longest request an arch
-    /// without its own `max_model_len` serves (see
-    /// [`model_cfg::max_position_embeddings`](crate::model::llama3_config::max_position_embeddings)).
-    pub fn max_position_embeddings(&self) -> anyhow::Result<u32> {
-        crate::model::llama3_config::max_position_embeddings(std::path::Path::new(
-            &self.model_config,
-        ))
-    }
-}
-
 // ── iter-wise contract (unified, pd) ────────────────────────────────────────
-
-/// Where a MoE arch's expert demand comes from: synthetic uniform/random
-/// demand, or a measured distribution loaded from `expert_popularity_file`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RoutingKind {
-    /// Even load across all experts (the v1 default).
-    #[default]
-    Uniform,
-    /// Deterministic pseudo-random skew seeded by `routing_seed`.
-    Random,
-    /// Measured per-expert marginal; requires `expert_popularity_file`.
-    Popularity,
-    /// Recorded per-token expert routes; requires `token_corpus_file`. Unlike a
-    /// marginal it keeps whole tokens, so a batch's verify blocks can be
-    /// sampled as the contiguous runs they are.
-    Corpus,
-}
 
 /// The `routing` choices the launcher schema advertises (mirror of [`RoutingKind`]).
 const ROUTING_KINDS: [&str; 4] = ["uniform", "random", "popularity", "corpus"];
@@ -333,7 +285,7 @@ impl KdaStateDtype {
 
 /// [`KdaStateDtype`]'s serde representation.
 const KDA_STATE_DTYPES: [&str; 2] = ["fp32", "bf16"];
-/// [`crate::model::glm53_flash_config::KdaSpecVerify`]'s serde representation.
+/// [`crate::model::glm53_flash::config::KdaSpecVerify`]'s serde representation.
 const KDA_SPEC_VERIFIES: [&str; 2] = ["recoverssm", "recurrent_per_position"];
 
 /// DSA front cut A (`dsa_hidden_gemm`): the GEMMs reading the hidden state.
@@ -343,7 +295,7 @@ pub enum DsaHiddenGemmMode {
     /// The fork's separate projections.
     #[default]
     Separate,
-    /// [`crate::model::glm53_flash_config::Glm53DsaFront::hidden_split_state_writer`], priced by
+    /// [`crate::model::glm53_flash::config::Glm53DsaFront::hidden_split_state_writer`], priced by
     /// `dsa_hidden_gemm_backend`.
     Fp32SplitStateWriter,
 }
@@ -357,7 +309,7 @@ pub enum DsaQLoraGemmMode {
     /// The fork's separate `q_b_proj` and indexer `wq_b`.
     #[default]
     Separate,
-    /// [`crate::model::glm53_flash_config::Glm53DsaFront::q_lora_hadamard_epilogue`], priced by
+    /// [`crate::model::glm53_flash::config::Glm53DsaFront::q_lora_hadamard_epilogue`], priced by
     /// `dsa_q_lora_gemm_backend`.
     ConcatHadamardEpilogue,
 }
@@ -394,9 +346,9 @@ const fn default_kda_tp_fused_ep_size() -> u16 {
 }
 
 /// The vLLM fork's GLM-5.3-Flash speculative verify.
-const fn default_recurrent_per_position() -> crate::model::glm53_flash_config::KdaSpecVerify
+const fn default_recurrent_per_position() -> crate::model::glm53_flash::config::KdaSpecVerify
 {
-    crate::model::glm53_flash_config::KdaSpecVerify::RecurrentPerPosition
+    crate::model::glm53_flash::config::KdaSpecVerify::RecurrentPerPosition
 }
 
 /// The engine's DFlash2 draft attention call.
@@ -719,7 +671,7 @@ pub enum IterArchSel {
     /// is modeled; a cut inside a KV-sharing group keeps a copy of the
     /// upstream KV source on the reading stage and forwards its new entries,
     /// and bounded replay spans the stages after layer 20 (see
-    /// `model/deepseek_v41/pipeline.rs`). Runs only under deployment `pp`.
+    /// `simulator/models/deepseek_v41/src/pipeline.rs`). Runs only under deployment `pp`.
     DeepseekV41VllmPp {
         #[serde(flatten)]
         model: ModelSpec,
@@ -1903,7 +1855,7 @@ pub enum IterArchSel {
         /// commit, one state per request).
         #[serde(default = "default_recurrent_per_position")]
         #[param(string, default = "recurrent_per_position", choices = KDA_SPEC_VERIFIES, cache_key)]
-        kda_spec_verify: crate::model::glm53_flash_config::KdaSpecVerify,
+        kda_spec_verify: crate::model::glm53_flash::config::KdaSpecVerify,
         /// Expert exchange: `measured_allgather` (vLLM's all-gatherv and
         /// reduce-scatterv), `fixed_pattern` (the fixed-pattern MNNVL
         /// exchange as measured; NVFP4 EP 8) or `mega_moe` (DeepGEMM's NVFP4
@@ -1931,14 +1883,14 @@ pub enum IterArchSel {
         #[param(cache_key)]
         dsa_q_lora_gemm_backend: Option<String>,
         /// Not a fork path: DSA front cut C, `q_absorb` with the fp8 quant in
-        /// its epilogue ([`crate::model::glm53_flash_config::Glm53DsaFront::q_absorb_fp8`]), on
+        /// its epilogue ([`crate::model::glm53_flash::config::Glm53DsaFront::q_absorb_fp8`]), on
         /// this backend.
         #[serde(default)]
         #[param(cache_key)]
         dsa_q_absorb_fp8_backend: Option<String>,
         /// Not a fork path: DSA indexer cut E, the decode rows' selected pools
         /// to the final page table in one launch
-        /// ([`crate::model::glm53_flash_config::Glm53DsaFront::topk_page_table`]), on this
+        /// ([`crate::model::glm53_flash::config::Glm53DsaFront::topk_page_table`]), on this
         /// backend.
         #[serde(default)]
         #[param(cache_key)]
@@ -1986,14 +1938,14 @@ pub enum IterArchSel {
         #[param(cache_key)]
         draft_conv_residual_norm: bool,
         /// Compile the DSA context-parallel shape
-        /// ([`crate::model::glm53_flash_dp_ep::config::Glm53FlashDpAttnEpParallel::dsa_context_parallel`]);
+        /// ([`crate::model::glm53_flash::dp_ep::config::Glm53FlashDpAttnEpParallel::dsa_context_parallel`]);
         /// the speculative worker's `dsa_cp` needs it. Off compiles nothing
         /// new.
         #[serde(default)]
         #[param(cache_key)]
         dsa_context_parallel: bool,
         /// Also compile the whole-layer context-parallel shape
-        /// ([`crate::model::glm53_flash_dp_ep::config::Glm53FlashDpAttnEpParallel::layer_context_parallel`]);
+        /// ([`crate::model::glm53_flash::dp_ep::config::Glm53FlashDpAttnEpParallel::layer_context_parallel`]);
         /// the worker's `dsa_cp_scope: layer` needs it. Needs
         /// `dsa_context_parallel`; off compiles nothing new.
         #[serde(default)]

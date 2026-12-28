@@ -1,7 +1,7 @@
 """DeepGEMM's FP4 candidate-restricted decode indexer logits over paged keys.
 
 Wire string: ``"sparse_mqa_logits_decode"`` -- matches Rust
-``KernelSpec::KIND`` in ``simulator/src/timing/kernels/sparse_mqa_logits_decode.rs``.
+``KernelSpec::KIND`` in ``simulator/engine/src/timing/kernels/sparse_mqa_logits_decode.rs``.
 
 ``deep_gemm.fp8_fp4_paged_sparse_mqa_logits((q, q_sf), kv_cache, weights,
 metadata, candidate_blocks, candidate_block_size)`` as DeepInfer's candidate

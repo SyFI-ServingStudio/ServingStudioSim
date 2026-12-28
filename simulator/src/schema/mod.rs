@@ -3,7 +3,6 @@
 //! list-params` JSON). See `doc/detailed_design/L7.md`.
 
 pub mod dump;
-pub mod param_def;
 
 pub use dump::list_params;
-pub use param_def::{DefaultValue, ParamDef, ParamType};
+pub use engine::schema::{DefaultValue, ParamDef, ParamType};

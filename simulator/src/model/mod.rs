@@ -1,37 +1,22 @@
-//! Models written in the DSL: serving models and training models (`*_train`, after the training prototype in `unison-sketch/prototype`).
+//! The models, by name. Each family is a crate in `simulator/models`; what families share is in `engine::model`.
 
-pub mod deepseek_v4;
-pub mod deepseek_v41;
-pub mod dflash2_draft;
-pub mod dspark_draft;
-pub mod ergo;
-pub mod expert_exchange;
-#[cfg(test)]
-pub(super) mod test_support;
 #[cfg(test)]
 mod coupling_tests;
+
+pub use engine::model::{dflash2_draft, dspark_draft, expert_exchange, iterwise, pipeline, query_shard, routing};
+pub use model_deepseek_v4 as deepseek_v4;
+pub use model_deepseek_v41 as deepseek_v41;
+pub use model_ergo as ergo;
+pub use model_glm52 as glm52;
+pub use model_glm53_flash as glm53_flash;
+pub use model_inkling as inkling;
+pub use model_kimi_k31 as kimi_k31;
+pub use model_llama3 as llama3;
+pub use model_mimo_v2 as mimo_v2;
+pub use model_minimax_m4 as minimax_m4;
+pub use model_qwen35 as qwen35;
+pub use model_qwen36_local as qwen36_local;
+pub use model_qwen3_moe as qwen3_moe;
+pub use model_qwen4_exp as qwen4_exp;
 #[cfg(test)]
-pub(super) mod golden;
-mod gqa_blocks;
-pub mod iterwise;
-pub mod glm52;
-pub mod glm53_flash_config;
-mod glm53_flash_weights;
-mod grouped_experts;
-pub mod glm53_flash_dp_ep;
-pub mod glm53_flash_tp;
-pub mod glm53_flash_train;
-pub mod inkling;
-pub mod kimi_k31;
-pub mod llama3_config;
-pub mod llama3_dense;
-pub mod llama3_dense_tp;
-pub mod llama3_dense_tp_train;
-pub mod minimax_m4;
-pub mod query_shard;
-pub mod mimo_v2;
-pub mod qwen35;
-pub mod qwen36_local;
-pub mod qwen4_exp;
-pub mod qwen3_moe;
-pub mod pipeline;
+pub(crate) use model_testing::{golden, test_support};

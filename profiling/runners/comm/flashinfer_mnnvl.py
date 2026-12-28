@@ -52,7 +52,7 @@ from profiling.runners.metrics import RunnerResult
 # budget on the Python side: the kernel DOC and the backend's ``sm_100a`` gate
 # refer to it rather than repeat it. vLLM's TP16 row is multi-node MNNVL (four
 # GB200 trays), which the runner spreads over a multi-node job. A Rust test
-# (simulator/src/timing/kernels/all_reduce_fusion.rs) checks these rows against
+# (simulator/engine/src/timing/kernels/all_reduce_fusion.rs) checks these rows against
 # the simulator's copy of vLLM's table.
 SM100_MAX_SIZE_MB: dict[int, float] = {2: 64, 4: 32, 8: 1, 16: 64}
 # The same table's SM103 (B300) row, ``FI_ALLREDUCE_FUSION_MAX_SIZE_MB[103]``.

@@ -68,9 +68,9 @@ pub fn derive_sweep_coords(input: TokenStream) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
     let expanded = quote! {
-        impl #impl_generics ::simulator::timing::SweepCoords for #name #ty_generics #where_clause {
-            fn coords(&self) -> ::simulator::timing::Coords {
-                ::simulator::timing::Coords::new([ #( #coord_exprs ),* ])
+        impl #impl_generics ::engine::timing::SweepCoords for #name #ty_generics #where_clause {
+            fn coords(&self) -> ::engine::timing::Coords {
+                ::engine::timing::Coords::new([ #( #coord_exprs ),* ])
             }
             fn coord_field_names() -> &'static [&'static str] {
                 &[ #( #field_names ),* ]
@@ -151,14 +151,14 @@ pub fn derive_kernel_config(input: TokenStream) -> TokenStream {
             None => quote! { ::core::option::Option::Some(self.#field) },
         };
         quote! {
-            fn compute_dtype(&self) -> ::core::option::Option<::simulator::timing::DType> {
+            fn compute_dtype(&self) -> ::core::option::Option<::engine::timing::DType> {
                 #value
             }
         }
     });
     let kv_dtype_impl = find_dtype_field("kv_dtype").map(|field| {
         quote! {
-            fn kv_dtype(&self) -> ::core::option::Option<::simulator::timing::DType> {
+            fn kv_dtype(&self) -> ::core::option::Option<::engine::timing::DType> {
                 ::core::option::Option::Some(self.#field)
             }
         }
@@ -179,7 +179,7 @@ pub fn derive_kernel_config(input: TokenStream) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
     let expanded = quote! {
-        impl #impl_generics ::simulator::timing::KernelConfig for #name #ty_generics #where_clause {
+        impl #impl_generics ::engine::timing::KernelConfig for #name #ty_generics #where_clause {
             #compute_dtype_field
             #compute_dtype_override_field
             #kv_dtype_field

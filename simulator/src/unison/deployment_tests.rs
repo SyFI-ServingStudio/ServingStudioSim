@@ -15,7 +15,7 @@ use crate::model::test_support::{
     contexts, group, hub_file, iteration, iterwise_answers, missing_profile_rows, speculative_answers, tree_from, Evaluated,
 };
 use crate::model::golden::Golden;
-use crate::model::qwen3_moe::tests::{compare_attention_side, compare_ffn_side};
+use model_testing::layerwise::{compare_attention_side, compare_ffn_side};
 use crate::arch_selector::build::{build_attn_model, build_ffn_model, build_iter_model, build_speculative_iter_model, builds_speculative_model};
 use crate::arch_selector::config::IterArchSel;
 use crate::contract::{
@@ -172,7 +172,7 @@ fn check_pipeline(golden: &mut Golden, name: &str, pipeline: &deployment::Unison
     golden.check_answer(&format!("{name} pipeline"), json!({
         "kv_cache_layout": pipeline.kv_cache_layout,
         "kv_shares": format!("{:?}", pipeline.kv_shares),
-        // The golden files have none for Ergo; `model::ergo::tests` holds that number.
+        // The golden files have none for Ergo; `simulator/models/ergo/src/tests.rs` holds that number.
         "activation_bytes_per_token": (!name.starts_with("ergo")).then_some(pipeline.activation_bytes_per_token),
         "stages": pipeline.stages.iter().map(|stage| iterwise_answers(&**stage)).collect::<Vec<_>>(),
         "send_bytes": pipeline.stages.iter().map(|stage| steps.iter().map(|(batch, step)| (batch.to_string(), json!(stage.pipeline_send_bytes(step)))).collect::<Map<_, _>>()).collect::<Vec<_>>(),
@@ -211,7 +211,7 @@ fn is_pipeline(selector: &IterArchSel) -> bool {
 fn bridge_for(golden: &mut Golden, name: &str, build: impl FnOnce(&PerfApiBridge)) -> PerfApiBridge {
     let priced = missing_profile_rows(build).is_empty();
     golden.check_answer(&format!("{name} priced"), priced);
-    if priced { PerfApiBridge::new().unwrap() } else { PerfApiBridge::structure_only() }
+    if priced { PerfApiBridge::new().unwrap() } else { PerfApiBridge::structure_only().answering_misses() }
 }
 
 /// What the golden files of some archs do not hold slot by slot.
@@ -283,7 +283,7 @@ fn without_a_preset() {
 #[test]
 fn archs_refuse_options_they_do_not_model() {
     let listed = listed();
-    let bridge = PerfApiBridge::structure_only();
+    let bridge = PerfApiBridge::structure_only().answering_misses();
     for (tag, param, value) in [
         ("qwen3_vllm_moe_dp_attn_ep_ffn", "attn_tp_size", json!(2)),
         ("qwen3_vllm_moe_dp_attn_ep_ffn", "hp_size", json!(2)),

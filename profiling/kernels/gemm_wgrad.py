@@ -3,7 +3,7 @@
 ``weight_grad[n, k] (fp32) += output_grad[m, n]ᵀ · input[m, k]``: the token count m
 is the reduction dimension and the bf16 product accumulates into an fp32 main
 gradient (beta = 1), as Megatron-LM's gradient-accumulation fusion does. Wire
-string and fields match Rust ``simulator/src/timing/kernels/gemm_wgrad.rs``.
+string and fields match Rust ``simulator/engine/src/timing/kernels/gemm_wgrad.rs``.
 """
 
 from __future__ import annotations

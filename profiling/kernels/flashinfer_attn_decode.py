@@ -6,7 +6,7 @@ the wire string ``KIND``, the ``FlashinferAttnDecodeArgs`` schema, and the
 ``profiling.db.registry``.
 
 Wire string ``"flashinfer_attn_decode"`` matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/flashinfer_attn_decode.rs`` and the facade stem
+``simulator/engine/src/timing/kernels/flashinfer_attn_decode.rs`` and the facade stem
 ``get_flashinfer_attn_decode_times`` / ``count_missing_flashinfer_attn_decode``.
 
 Decode is batched single-token-query attention against a paged KV cache (a

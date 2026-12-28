@@ -10,7 +10,7 @@ use crate::arch_selector::config::{
     AttnArchSel, FfnArchSel, IterArchSel, ModelSpec, RoutingKind,
 };
 use crate::arch_selector::config::{DsaHiddenGemmMode, DsaQLoraGemmMode, KdaStateDtype};
-use crate::arch_selector::routing::{resolve_routing, resolve_routing_source, ExpertDemandSource};
+use crate::model::routing::{resolve_routing, resolve_routing_source, ExpertDemandSource};
 use crate::common::Fabric;
 use crate::contract::weight_layout::WeightLayout;
 use crate::timing::bridge::DType;
@@ -35,22 +35,22 @@ use crate::model::glm52::data_parallel_rules::Glm52VllmNvfp4DpAttnParallel;
 use crate::model::glm52::pipeline::Glm52VllmNvfp4PpParallel;
 use crate::model::glm52::sglang_rules::Glm52SglangNvfp4TpDsaMoeParallel;
 use crate::model::glm52::vllm_rules::Glm52VllmNvfp4DsaMoeParallel;
-use crate::model::glm53_flash_config::Glm53DsaFront;
-use crate::model::glm53_flash_config::Glm53FlashWeightPlacement;
-use crate::model::glm53_flash_config::KdaSpecVerify;
-use crate::model::glm53_flash_config::{
+use crate::model::glm53_flash::config::Glm53DsaFront;
+use crate::model::glm53_flash::config::Glm53FlashWeightPlacement;
+use crate::model::glm53_flash::config::KdaSpecVerify;
+use crate::model::glm53_flash::config::{
     Glm53FlashKernelPath, Glm53FlashModelCfg, Glm53FlashQuant, Glm53FlashVllmParallel,
 };
-use crate::model::glm53_flash_dp_ep::config as glm53_flash_dp_ep_config;
-use crate::model::glm53_flash_dp_ep::config::Glm53FlashDflash2Kernels;
-use crate::model::glm53_flash_tp::pipeline;
-use crate::model::glm53_flash_tp::pipeline::Glm53FlashVllmFp8PpParallel;
+use crate::model::glm53_flash::dp_ep::config as glm53_flash_dp_ep_config;
+use crate::model::glm53_flash::dp_ep::config::Glm53FlashDflash2Kernels;
+use crate::model::glm53_flash::tp::pipeline;
+use crate::model::glm53_flash::tp::pipeline::Glm53FlashVllmFp8PpParallel;
 use crate::model::inkling::config::{InklingExpertDemand, InklingVllmParallel};
 use crate::model::inkling::config::{InklingExpertPrecision, InklingModelCfg};
-use crate::model::llama3_config::DenseParallel;
-use crate::model::llama3_config::DenseTpParallel;
-use crate::model::llama3_config::DpAttnTpFfnParallel;
-use crate::model::llama3_config::{DenseWeightPlacement, ModelCfg};
+use crate::model::llama3::config::DenseParallel;
+use crate::model::llama3::config::DenseTpParallel;
+use crate::model::llama3::config::DpAttnTpFfnParallel;
+use crate::model::llama3::config::{DenseWeightPlacement, ModelCfg};
 use crate::model::mimo_v2::config::MimoV2ModelCfg;
 use crate::model::mimo_v2::config::MimoV2VllmParallel;
 use crate::model::qwen35::config::Qwen35ModelCfg;
@@ -1713,7 +1713,7 @@ pub(crate) fn glm53_flash_dflash2_inputs(
     sel: &IterArchSel,
     gpu: &str,
 ) -> Result<Glm53FlashDflash2Inputs> {
-    use crate::model::glm53_flash_dp_ep::config::design_kernels;
+    use crate::model::glm53_flash::dp_ep::config::design_kernels;
     let IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. } = sel else {
         let kernels = glm53_flash_dp_ep_config::VLLM_FORK_KERNELS;
         return glm53_flash_dflash2_knobs(sel, kernels, gpu);
@@ -1847,7 +1847,7 @@ pub(crate) fn glm53_flash_dflash2_knobs(
         kda_state_dtype: kda_state_dtype.dtype().as_str(),
         ..Glm53FlashWeightPlacement::data_parallel(u32::from(*ep_size), u32::from(*kda_tp_gpus))
     });
-    let draft_weights = crate::model::glm53_flash_config::dflash2_draft_weights(
+    let draft_weights = crate::model::glm53_flash::config::dflash2_draft_weights(
         checkpoint,
         u32::from(*ep_size),
         "fp8_e4m3",
@@ -2228,8 +2228,7 @@ mod tests {
                     .display()
             );
             let selector: IterArchSel = serde_json::from_str(&raw).unwrap();
-            let bridge = PerfApiBridge::new_uninit_for_test();
-            bridge.enable_enumerate();
+            let bridge = PerfApiBridge::structure_only();
             build_iter_model(&selector, "NVIDIA B200", "test", &bridge).map(|_| ())
         };
         let nvfp4 = "glm53_flash_vllm_nvfp4_kda_dsa_moe";

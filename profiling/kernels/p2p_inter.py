@@ -1,7 +1,7 @@
 """Inter-domain point-to-point kernel kind.
 
 Wire string ``"p2p_inter"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/p2p_inter.rs`` and the facade stem
+``simulator/engine/src/timing/kernels/p2p_inter.rs`` and the facade stem
 ``get_p2p_inter_times`` / ``count_missing_p2p_inter``.
 
 The inter-NVL-domain (cross-node NIC) leg of the MoE network model (ref's

@@ -321,7 +321,7 @@ fn report_sides(label: String, tree: f64, by_leaf: &[(String, f64)], layout: f64
 /// arch that takes no decode), and compare the two sides.
 fn check(block: Value, gpu: &str, tokens: u32) -> Sides {
     let label = block.to_string();
-    let bridge = PerfApiBridge::structure_only();
+    let bridge = PerfApiBridge::structure_only().answering_misses();
     let model = build_iter_model(&selector(block), gpu, "unified", &bridge).unwrap();
     // One group per attention DP group, `tokens` decode rows between them.
     let groups = u32::from(model.num_attn_dp_groups().max(1));
@@ -399,7 +399,7 @@ fn lm_head_per_gpu(report: &Value) -> f64 {
 /// passes share.
 fn check_speculative(block: Value, gpu: &str, requests: u32, reread: u64) -> [Sides; 2] {
     let label = block.to_string();
-    let bridge = PerfApiBridge::structure_only();
+    let bridge = PerfApiBridge::structure_only().answering_misses();
     let selector = selector(block);
     assert!(builds_speculative_model(&selector));
     let (model, draft_tokens) =
@@ -726,7 +726,7 @@ fn minimax_m4_official_graphs_read_their_layout() {
         (with(tp7), 64),
     ] {
         let label = format!("{block} at {requests} requests");
-        let bridge = PerfApiBridge::structure_only();
+        let bridge = PerfApiBridge::structure_only().answering_misses();
         let (model, k) =
             build_speculative_iter_model(&selector(block), "B300-SXM-288GB", "unified", &bridge)
                 .unwrap();

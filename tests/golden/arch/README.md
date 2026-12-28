@@ -20,7 +20,7 @@ Both run the release test binary on the CPU, one process per test (`tests/golden
 |---|---|
 | `evaluations` | per context (a deployment and a batch): the totals, and every kernel that ran as (count, kernel, input, result) |
 | `built` | every kernel the model builds, and how often one iteration visits it |
-| `answers` | what else the contract (`simulator/src/contract/mod.rs`) answers: KV layout, weights, partitions, accepted batches, bytes between pipeline stages |
+| `answers` | what else the contract (`simulator/engine/src/contract/mod.rs`) answers: KV layout, weights, partitions, accepted batches, bytes between pipeline stages |
 | `kernels`, `inputs` | the texts the evaluations refer to by index |
 
 A kernel is its kind and config. A result is its time, FLOPs, bytes, energy, routing imbalance, backend and coverage flags. An evaluation also lists
@@ -60,7 +60,7 @@ Only when the numbers are meant to change, for example after a `profile.db` row 
 - `<arch type>.json.zst`: every deployment under `presets/`, listed in `deployments.json` with the preset's `backends`.
 - `deepseek_v41_vllm_pp`, `ergo_vllm_mxfp4_pp`, `ergo_vllm_mxfp4_tp_attn_ep_moe` and `minimax_m4_hisparse`: no preset uses them.
 
-`glm53_flash_split_chunks` holds batches these do not have: prefill chunks split over ranks (`model/glm53_flash_dp_ep/speculative_tests.rs`).
+`glm53_flash_split_chunks` holds batches these do not have: prefill chunks split over ranks (`simulator/models/glm53_flash/src/dp_ep/speculative_tests.rs`).
 
 `coverage.tsv` says for each preset which deployments it uses, which golden file holds them, how they are compared and with which batches. After a
 change under `presets/`:
@@ -86,4 +86,4 @@ golden.finish();
 ```
 
 `check_kernels` compares what the model builds and `check_answer` one answer of the contract. `finish` reports the differences; a test that
-never calls it fails. Record the file with `just update-arch-golden <test>`. The API is in `simulator/src/model/golden.rs`.
+never calls it fails. Record the file with `just update-arch-golden <test>`. The API is in `simulator/testing/src/golden.rs`.

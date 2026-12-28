@@ -9,7 +9,7 @@
 //!   inference is one block;
 //! - [`manifest`]: the format of `cost_manifest/*.json`.
 //!
-//! Design: `simulator/src/timing/COST_TREE.md`.
+//! Design: `simulator/engine/src/timing/COST_TREE.md`.
 
 pub mod attribution;
 pub mod dag;

@@ -6,7 +6,7 @@ the wire string ``KIND``, the ``FlashinferAttnPrefillArgs`` schema, and the
 ``profiling.db.registry``.
 
 Wire string ``"flashinfer_attn_prefill"`` matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/flashinfer_attn_prefill.rs`` and the facade stem
+``simulator/engine/src/timing/kernels/flashinfer_attn_prefill.rs`` and the facade stem
 ``get_flashinfer_attn_prefill_times`` / ``count_missing_flashinfer_attn_prefill``.
 
 Prefill is causal ragged attention; it *merges* the ref's pure-prefill + chunked

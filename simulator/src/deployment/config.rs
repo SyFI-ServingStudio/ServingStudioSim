@@ -65,12 +65,12 @@ pub struct WorkloadSpec {
     /// Complete format of every file in `trace_files`. The format fixes both
     /// the request family and its physical row representation; neither is
     /// inferred from the header or supplied as a second selector.
-    #[param(choices = simulator::sim::InputFileFormat::CHOICES)]
+    #[param(choices = crate::sim::InputFileFormat::CHOICES)]
     pub input_file_format: String,
     /// Cross-cutting disciplines those files also carry (`session`, `slo`,
     /// `speculative`). Each adds its own required columns to the expected set.
     #[serde(default)]
-    #[param(choices = simulator::sim::TraceTag::CHOICES)]
+    #[param(choices = crate::sim::TraceTag::CHOICES)]
     pub input_file_tags: Vec<String>,
     /// Simulation duration (ms); minimum window when run_to_end is set.
     #[param(default = 5000.0)]
@@ -130,7 +130,7 @@ pub struct WorkloadSpec {
     /// active. A trace with sessions chains their rounds: a later round waits
     /// for its predecessor plus its `tool_wait_after_ms`, and a unit is a
     /// session; without sessions a unit is a request.
-    #[param(choices = simulator::sim::ArrivalMode::CONFIG_CHOICES)]
+    #[param(choices = crate::sim::ArrivalMode::CONFIG_CHOICES)]
     pub arrival_mode: String,
     /// Fixed simulation tick step (µs) — the time quantum the loop advances by
     /// each iteration. Finer ticks mean less TTFT/TPOT quantization (and smaller

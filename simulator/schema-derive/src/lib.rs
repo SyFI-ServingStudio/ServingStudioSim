@@ -90,7 +90,7 @@ pub fn derive_param_struct(input: TokenStream) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
         impl #impl_generics #name #ty_generics #where_clause {
-            pub const PARAMS: &'static [::simulator::schema::ParamDef] = &[ #( #defs ),* ];
+            pub const PARAMS: &'static [::engine::schema::ParamDef] = &[ #( #defs ),* ];
         }
     }
     .into()
@@ -133,7 +133,7 @@ pub fn derive_provider_schema(input: TokenStream) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
         impl #impl_generics #name #ty_generics #where_clause {
-            pub const SCHEMA: &'static [(&'static str, &'static [::simulator::schema::ParamDef])] =
+            pub const SCHEMA: &'static [(&'static str, &'static [::engine::schema::ParamDef])] =
                 &[ #( #rows ),* ];
         }
     }
@@ -192,7 +192,7 @@ fn param_defs<'a>(
         }
 
         let ctor = syn::Ident::new(cls.ctor, f.span());
-        let mut chain = quote! { ::simulator::schema::ParamDef::#ctor(#name_str) };
+        let mut chain = quote! { ::engine::schema::ParamDef::#ctor(#name_str) };
 
         if let Some(lit) = attr.default {
             if cls.default_method.is_empty() {

@@ -1,7 +1,7 @@
 """One-root scatter / gather of unequal bf16 row blocks within a GPU group.
 
 Wire string ``"row_scatter_gather"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/row_scatter_gather.rs`` and the facade stem
+``simulator/engine/src/timing/kernels/row_scatter_gather.rs`` and the facade stem
 ``get_row_scatter_gather_times``.
 
 Rank 0 (the root) owns a contiguous ``[sum(peer_tokens), hidden_size]`` buffer.

@@ -36,8 +36,6 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # launcher writes configs for (L7 design).
 serde_yaml = "0.9"
 anyhow = "1"
-thiserror = "2"
-pyo3 = { version = "0.20", features = ["auto-initialize"] }
 
 # Complete input-file formats, typed row loaders, and orthogonal trace tags.
 # Shared with the replay client rather than reimplemented here -- a measured run
@@ -74,19 +72,30 @@ parquet = { version = "54", default-features = false, features = ["arrow", "zstd
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+# The common types, priced kernels, ops and the Unison compiler: everything the models are built on, without a model.
+engine = { path = "simulator/engine" }
+# One crate per model family. An edit in one rebuilds that crate and this one, not the engine or the other models.
+model-deepseek-v4 = { path = "simulator/models/deepseek_v4" }
+model-deepseek-v41 = { path = "simulator/models/deepseek_v41" }
+model-ergo = { path = "simulator/models/ergo" }
+model-glm52 = { path = "simulator/models/glm52" }
+model-glm53-flash = { path = "simulator/models/glm53_flash" }
+model-inkling = { path = "simulator/models/inkling" }
+model-kimi-k31 = { path = "simulator/models/kimi_k31" }
+model-llama3 = { path = "simulator/models/llama3" }
+model-mimo-v2 = { path = "simulator/models/mimo_v2" }
+model-minimax-m4 = { path = "simulator/models/minimax_m4" }
+model-qwen35 = { path = "simulator/models/qwen35" }
+model-qwen36-local = { path = "simulator/models/qwen36_local" }
+model-qwen3-moe = { path = "simulator/models/qwen3_moe" }
+model-qwen4-exp = { path = "simulator/models/qwen4_exp" }
+
 # The only implementation of the timing rules (evaluation, attribution, DAG), shared with analyzer.
 cost-tree = { path = "simulator/cost-tree" }
-# In-tree proc-macro crate that powers `#[derive(SweepCoords)]` on per-kernel
-# Input structs (see simulator/src/timing/kernels/engine.rs).
-timing-kernel-derive = { path = "simulator/timing-kernel-derive" }
-
 # In-tree proc-macro crate powering `#[derive(ParamStruct)]` / `#[derive(
 # ProviderSchema)]`, which generate the launcher `ParamDef` schema directly from
 # the config types so a field and its schema entry cannot drift (§11).
 schema-derive = { path = "simulator/schema-derive" }
-# In-tree proc-macro crate for the Unison DSL: `#[program]` and `#[derive(Stash)]`
-# (simulator/src/unison/).
-unison-derive = { path = "simulator/unison-derive" }
 # Maps the parsed-trace cache (sim/frontend/cache.rs) read-only, so concurrent
 # runs share one copy of a large trace in the page cache.
 memmap2 = "0.9"
@@ -96,12 +105,14 @@ memmap2 = "0.9"
 dhat-heap = ["dep:dhat"]
 
 [dev-dependencies]
+# tests/bridge_smoke.rs calls Python itself.
+pyo3 = { version = "0.20", features = ["auto-initialize"] }
 # Statistical microbenchmark harness for the cache-lookup hot path
 # (benches/cache_lookup.rs). `default-features = false` drops the plotters/rayon
 # pulls; we only need the sampling + confidence-interval estimates.
 criterion = { version = "0.5", default-features = false }
-# Golden files of the unison model tests (simulator/src/model/golden.rs).
-zstd = "0.13"
+# The models' test tools, golden files among them.
+model-testing = { path = "simulator/testing" }
 
 # Hot-path cache-lookup microbenchmark (1D linear / 1D direct / 2D bilinear over
 # the real attention sweep grids). `harness = false` hands main() to criterion.
@@ -161,7 +172,7 @@ debug = false
 opt-level = 2
 
 [workspace]
-members = ["simulator/cost-tree", "simulator/timing-kernel-derive", "simulator/schema-derive", "simulator/unison-derive", "analyzer/rust"]
+members = ["simulator/engine", "simulator/models/*", "simulator/testing", "simulator/cost-tree", "simulator/timing-kernel-derive", "simulator/schema-derive", "simulator/unison-derive", "analyzer/rust"]
 # req-frontend declares its own workspace so it can also be built standalone.
 # Nested workspace roots are an error unless the outer one excludes them; the
 # path dependency above still resolves.

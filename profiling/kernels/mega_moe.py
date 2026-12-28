@@ -1,7 +1,7 @@
 """DeepGEMM's fused expert-parallel MoE layer (``deep_gemm.fp8_fp4_mega_moe``).
 
 Wire string: ``"mega_moe"`` -- matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/mega_moe.rs``.
+``simulator/engine/src/timing/kernels/mega_moe.rs``.
 
 One launch of ``sm100_fp8_fp4_mega_moe_impl`` does the whole routed MoE of one
 expert-parallel rank: it pulls the rows routed to its local expert slots from

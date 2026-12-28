@@ -12,7 +12,7 @@ description: >-
 # Orchestrator Wire Kernel To Rust
 
 This skill takes the Python-side facts for a kernel and turns them into the
-Rust timing/cache wiring steps under `simulator/src/timing/`, each with
+Rust timing/cache wiring steps under `simulator/engine/src/timing/`, each with
 completion criteria. It is written for the orchestrator who briefs an
 implementer. When a whole kernel was handed to you (`top-add-kernel`), you own
 it: do the steps yourself and run their checks yourself.
@@ -25,12 +25,12 @@ missing, return to `orchestrator-add-kernel-to-python-profile`.
 
 Before issuing tasks, read the current Rust timing implementation:
 
-- `simulator/src/timing/README.md`
-- the closest `simulator/src/timing/kernels/<kind>.rs`
-- `simulator/src/timing/kernels/engine.rs`
-- `simulator/src/timing/kernels/mod.rs`
-- `simulator/src/timing/slot_input.rs`
-- `simulator/src/timing/cache/mod.rs`
+- `simulator/engine/src/timing/README.md`
+- the closest `simulator/engine/src/timing/kernels/<kind>.rs`
+- `simulator/engine/src/timing/kernels/engine.rs`
+- `simulator/engine/src/timing/kernels/mod.rs`
+- `simulator/engine/src/timing/slot_input.rs`
+- `simulator/engine/src/timing/cache/mod.rs`
 - `skills/impl-validate-kernel-cache/SKILL.md` when interpolation or quantization
   fidelity matters.
 
@@ -86,7 +86,7 @@ already fit, there is no shape to decide: confirm the fit and go on to R.3.
 Otherwise, ask the implementer to propose the Rust `KernelSpec` shape before
 writing code:
 
-- new `simulator/src/timing/kernels/<kind>.rs` or reuse/variant of an existing
+- new `simulator/engine/src/timing/kernels/<kind>.rs` or reuse/variant of an existing
   kind via `profile_kind()`;
 - `Config` fields: static identity, including `backends` and `gpu_name`;
 - `Input` fields: runtime query shape;
@@ -138,7 +138,7 @@ Things to verify:
 - focused Rust tests in the new kernel file cover Config identity,
   `describe_config`, Input coords, `sweep_grid`, `cache_kind`, and `enumerate`
   field shape;
-- `uv run cargo test --lib timing` passes;
+- `uv run cargo test -p engine --lib timing` passes;
 - `uv run cargo build --release -p simulator` succeeds when a binary is needed;
 - `simulator kernel-query` `grid` works for a representative Config and returns
   `input_fields` / `grid_axes` without GPU profiling.

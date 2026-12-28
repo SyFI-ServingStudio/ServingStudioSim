@@ -44,7 +44,7 @@ answer by hand.
 ## New model: derive the layout
 
 The derivation becomes the model's `kv_cache_layout`
-(`simulator/src/contract/kv_layout.rs`), so write it in that form.
+(`simulator/engine/src/contract/kv_layout.rs`), so write it in that form.
 Show every step with substituted values. Mind the cache dtype, which is often not
 the weight dtype.
 

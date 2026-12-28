@@ -20,7 +20,7 @@ from profiling.runners.metrics import RunnerResult
 
 # The TP sizes the TRT-LLM IPC workspace runs: one node's NVLink domain. The
 # simulator's fused all-reduce archs admit exactly these (a Rust test in
-# simulator/src/timing/kernels/all_reduce_fusion.rs reads this set).
+# simulator/engine/src/timing/kernels/all_reduce_fusion.rs reads this set).
 SUPPORTED_TP_SIZES: frozenset[int] = frozenset({2, 4, 8})
 
 

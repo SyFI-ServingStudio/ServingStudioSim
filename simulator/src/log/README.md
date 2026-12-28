@@ -195,7 +195,7 @@ sidecar (which also carries the flattened aggregation nodes), so a consumer
 reproduces `total_time_ms` from a row's per-slot times by re-running
 `CostTree::aggregate`, and labels the list positions from the matching manifest.
 The row carries `pool_tag` because `worker_id` is per-pool; consumers key
-manifests by `(pool_tag, worker_id)`. See [../timing/COST_TREE.md](../timing/COST_TREE.md)
+manifests by `(pool_tag, worker_id)`. See [COST_TREE.md](../../engine/src/timing/COST_TREE.md)
 for the manifest shape. The worker fills the per-slot buffers during its CostTree
 eval pass and hands them to `CostLogger::record` (slot-aligned, one input list per
 row).

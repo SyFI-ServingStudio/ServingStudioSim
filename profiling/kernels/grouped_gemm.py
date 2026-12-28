@@ -5,7 +5,7 @@ string ``KIND``, the ``GroupedGemmArgs`` schema, and the ``register(...)`` call
 that wires this kernel into ``profiling.db.registry``.
 
 Wire string: ``"grouped_gemm"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/grouped_gemm.rs`` and the Python facade stem used
+``simulator/engine/src/timing/kernels/grouped_gemm.rs`` and the Python facade stem used
 by ``profiling.facade`` to generate ``get_grouped_gemm_times`` /
 ``count_missing_grouped_gemm``.
 

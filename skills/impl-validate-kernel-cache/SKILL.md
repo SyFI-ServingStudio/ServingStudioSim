@@ -191,6 +191,6 @@ longer uses.
 ## Reference
 
 - Worked example of the `(A,B)` re-axis:
-  `simulator/src/timing/kernels/flashinfer_attn_prefill.rs`.
+  `simulator/engine/src/timing/kernels/flashinfer_attn_prefill.rs`.
 - Kernel-query implementation: `simulator/src/introspect/mod.rs`; the registry +
-  `infeasible_mask` / blanket `CacheProbe`: `simulator/src/timing/kernels/engine.rs`.
+  `infeasible_mask` / blanket `CacheProbe`: `simulator/engine/src/timing/kernels/engine.rs`.
