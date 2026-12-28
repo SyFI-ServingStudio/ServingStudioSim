@@ -29,7 +29,7 @@ use crate::timing::{BackendDefaults, BuildError, CostManifest, CostNode, CostTre
 use crate::unison::batch::{BatchPath, BatchPredicate, IterationBatch, RowCountSource};
 use crate::unison::blocks::{BlockPlan, ProgramBlocks, TreeScope};
 pub use crate::unison::blocks::{ScheduleResult, ScheduledCall, StreamSummary};
-use crate::unison::dsl::{self, async_scope_of, CallKind, Extent, RecordedCall, Recording, Scope};
+use crate::unison::dsl::{self, async_scope_of, CallKind, Extent, Recording, Scope};
 use crate::unison::listing::{self, ProgramListing};
 use crate::unison::op::workspace::{Workspace, WorkspaceParams, WorkspaceQuery};
 use crate::unison::op::{BuiltOp, SlotLaunches};
@@ -147,7 +147,7 @@ impl CompiledProgram {
         let tree = compiler.builder.finish(root);
         let flat_cost_nodes = tree.flatten();
         let blocks = block_plan.lower(&compiler.call_nodes);
-        let slot_origins = slot_origins(recording, &op_call_indices, &blocks.call_slot_indices(), tree.n_slots());
+        let slot_origins = slot_origins(recording, &op_fold_keys, &op_call_indices, &blocks.call_slot_indices(), tree.n_slots());
         Ok(CompiledProgram { element_count_checks, op_calls: compiler.op_calls, batch_paths: compiler.batch_paths, tree, flat_cost_nodes, slot_origins, program_name: program.to_string(), blocks, needs_blocks,
             listing: listing::is_collecting().then(|| ProgramListing::new(recording, program_index, model_name)) })
     }
@@ -333,7 +333,7 @@ impl CompiledProgram {
 
 /// The recorded calls each slot prices: a representative call and every call folded onto it. Folding only merges calls
 /// that agree on everything but their layer, so the first one describes them all.
-fn slot_origins(recording: &Recording, op_call_indices: &[usize], call_slots: &HashMap<usize, Vec<usize>>, slot_count: usize) -> Vec<SlotOrigin> {
+fn slot_origins(recording: &Recording, op_fold_keys: &[String], op_call_indices: &[usize], call_slots: &HashMap<usize, Vec<usize>>, slot_count: usize) -> Vec<SlotOrigin> {
     let mut first_calls = vec![None; slot_count];
     let mut origins = vec![SlotOrigin::default(); slot_count];
     for &call_index in op_call_indices {
@@ -355,7 +355,7 @@ fn slot_origins(recording: &Recording, op_call_indices: &[usize], call_slots: &H
                 origin.stream = async_scope_of(call).map(|(_, stream)| stream.to_string());
                 origin.excluded = !call.include_in_total;
             }
-            debug_assert_eq!(folded_identity(&recording.calls[first_call]), folded_identity(call), "one slot, two different calls");
+            debug_assert_eq!(folded_identity(recording, op_fold_keys, first_call), folded_identity(recording, op_fold_keys, call_index), "one slot, two different calls");
             origin.layers.extend(call.layer_index.map(|layer| layer as u32));
             origin.calls += 1;
         }
@@ -365,13 +365,14 @@ fn slot_origins(recording: &Recording, op_call_indices: &[usize], call_slots: &H
 }
 
 /// Everything two calls folded onto one slot share.
-fn folded_identity(call: &RecordedCall) -> impl PartialEq + std::fmt::Debug {
+fn folded_identity<'a>(recording: &'a Recording, op_fold_keys: &'a [String], call_index: usize) -> impl PartialEq + std::fmt::Debug + 'a {
+    let call = &recording.calls[call_index];
     let ranks: Vec<u32> = call.scopes.iter().filter_map(|scope| match scope {
         Scope::Rank { rank_index, .. } => Some(*rank_index),
         Scope::Async { .. } => None,
     }).collect();
-    (call.name.clone(), call.op_description.as_ref().map(|op| op.fold_key()), format!("{:?}", call.predicates), call.batch_path.clone(),
-        ranks, async_scope_of(call).map(|(_, stream)| stream.to_string()), call.include_in_total)
+    (&call.name, &op_fold_keys[call_index], format!("{:?}", call.predicates), &call.batch_path,
+        ranks, async_scope_of(call).map(|(_, stream)| stream), call.include_in_total)
 }
 
 /// The per_rank regions around each call, outermost first.
