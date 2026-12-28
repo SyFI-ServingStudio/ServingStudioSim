@@ -2,7 +2,7 @@
 
 use kernel::bridge::DType;
 use kernel::kernels::{
-    RmsNormBackwardKernel, RmsNormBackwardKernelConfig, RmsNormBackwardKernelInput, RmsNormKernel, RmsNormKernelConfig, RmsNormKernelInput,
+    RmsNormBackwardKernel, RmsNormBackwardKernelConfig, RmsNormBackwardKernelInput, RmsNormKernelConfig, RmsNormKernelInput,
     SigmoidGatedRmsNormKernel, SigmoidGatedRmsNormKernelConfig, SigmoidGatedRmsNormKernelInput,
 };
 use kernel::kernels::{RmsNormBackwardSpec, RmsNormSpec, SigmoidGatedRmsNormSpec};
@@ -10,7 +10,7 @@ use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilde
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::OpMath;
-use crate::{eval_atomic_op, AtomicOp, BuiltOp, OpDescription, OperandNames};
+use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceQuery};
 
 /// Inference RMSNorm: output = input / rms(input) · weight. hidden and dtype come from input.
@@ -19,7 +19,7 @@ pub fn rms_norm(name: &str, input: Tensor, weight: Tensor, eps: Option<f64>) -> 
     let input_info = dsl::tensor_info(input);
     let hidden = input_info.last_fixed_dimension().clone();
     assert_eq!(dsl::tensor_info(weight).shape[0].fixed(), &hidden, "{name}: the norm weight's width differs from the input's");
-    let op_description = RmsNormOpDescription {
+    let op_description = RmsNorm {
         config: RmsNormKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -40,7 +40,7 @@ pub fn per_head_rms_norm(name: &str, input: Tensor, weight: Tensor) -> Tensor {
     let head_dim = weight.last_dim();
     let width = input_info.last_fixed_dimension().get();
     assert_eq!(width % head_dim.get(), 0, "{name}: {} has width {width}, not a multiple of head_dim {}", input_info.name, head_dim.get());
-    let op_description = RmsNormOpDescription {
+    let op_description = RmsNorm {
         heads_per_row: width / head_dim.get(),
         config: RmsNormKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), hidden: head_dim, dtype: input_info.dtype },
         row_count_source: input_info.row_count_source(),
@@ -77,7 +77,7 @@ pub fn rms_norm_with_rstd(name: &str, input: Tensor, weight: Tensor) -> (Tensor,
     let input_info = dsl::tensor_info(input);
     let hidden = input_info.last_fixed_dimension().clone();
     assert_eq!(dsl::tensor_info(weight).shape[0].fixed(), &hidden, "{name}: the norm weight's width differs from the input's");
-    let op_description = RmsNormOpDescription {
+    let op_description = RmsNorm {
         config: RmsNormKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -169,26 +169,25 @@ impl BuiltOp for BuiltRmsNormBackwardOp {
     }
 }
 
-struct RmsNormOpDescription {
+#[derive(Clone, Debug)]
+struct RmsNorm {
     config: RmsNormKernelConfig,
     row_count_source: RowCountSource,
-    /// How many heads each row is split into for separate norms; 1 normalizes the whole row.
     heads_per_row: u32,
 }
 
-impl OpDescription for RmsNormOpDescription {
-    fn fold_key(&self) -> String {
-        format!("rms_norm {:?} m={:?}×{}", self.config, self.row_count_source, self.heads_per_row)
+impl SingleKernelOp for RmsNorm {
+    type Spec = RmsNormSpec;
+
+    fn config(&self) -> &RmsNormKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<RmsNormSpec>(call_name, config.compute_dtype())?;
-        let kernel = RmsNormKernel::build(name.clone(), config, bridge)?;
-        let (rows, heads_per_row) = (self.row_count_source, self.heads_per_row);
-        Ok(Box::new(AtomicOp::new(name, kernel, move |batch| RmsNormKernelInput { m: batch.resolve_row_count(rows) * heads_per_row })
-            // vLLM `csrc/layernorm_kernels.cu`, `rms_norm`: one launch on its operands (only an input strided along its last dimension is
-            // copied first).
-            .with_workspace(|query| (query.backend == "vllm_cuda").then(Vec::new))))
+    fn input(&self, batch: &IterationBatch) -> RmsNormKernelInput {
+        RmsNormKernelInput { m: batch.resolve_row_count(self.row_count_source) * self.heads_per_row }
+    }
+    /// vLLM `csrc/layernorm_kernels.cu`, `rms_norm`: one launch on its operands (only an input strided along its last dimension is copied first).
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        (query.backend == "vllm_cuda").then(Vec::new)
     }
 }
 

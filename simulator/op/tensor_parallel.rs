@@ -591,7 +591,7 @@ struct TensorParallelAllReduceOpDescription {
 
 impl OpDescription for TensorParallelAllReduceOpDescription {
     fn fold_key(&self) -> String {
-        format!("tensor_parallel_all_reduce {:?} {:?} rows={:?}*{}", self.fused, self.nccl, self.row_count_source, self.bytes_per_row)
+        format!("tensor_parallel_all_reduce {:?} {:?} max_fused_rows={} rows={:?}*{}", self.fused, self.nccl, self.max_fused_rows, self.row_count_source, self.bytes_per_row)
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let fused = self.fused.clone().map(|mut config| {

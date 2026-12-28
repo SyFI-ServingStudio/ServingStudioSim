@@ -2,7 +2,7 @@
 
 use kernel::bridge::DType;
 use kernel::kernels::{
-    Fp8PerTokenGroupQuantKernel, Fp8PerTokenGroupQuantKernelConfig, Fp8PerTokenGroupQuantKernelInput, HadamardFp8QuantKernel,
+    Fp8PerTokenGroupQuantKernelConfig, Fp8PerTokenGroupQuantKernelInput, HadamardFp8QuantKernel,
     HadamardFp8QuantKernelConfig, HadamardFp8QuantKernelInput, Nvfp4QuantKernel, Nvfp4QuantKernelConfig, Nvfp4QuantKernelInput,
     StaticFp8QuantKernel, StaticFp8QuantKernelConfig, StaticFp8QuantKernelInput,
 };
@@ -11,7 +11,7 @@ use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilde
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::{BlockScaleLayout, OpMath, BLOCK_FP8_QUANT, INDEX_FP8_QUANT};
-use crate::{eval_atomic_op, AtomicOp, BuiltOp, OpDescription, OperandNames};
+use crate::{eval_atomic_op, BuiltOp, OpDescription, SingleKernelOp, OperandNames};
 use crate::elementwise::record_in_place_elementwise;
 use language::workspace::{Workspace, WorkspaceQuery};
 
@@ -27,7 +27,7 @@ pub fn fp8_quant_with_scale_layout(name: &str, input: Tensor, group_size: u32, s
 
 fn record_block_quant(name: &str, input: Tensor, group_size: u32, scale_format: &str, math: Option<OpMath>) -> Tensor {
     let input_info = dsl::tensor_info(input);
-    let op_description = Fp8PerTokenGroupQuantOpDescription {
+    let op_description = Fp8PerTokenGroupQuant {
         config: Fp8PerTokenGroupQuantKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -158,26 +158,27 @@ pub fn hadamard_fp8_quant(name: &str, input: Tensor, heads: Dim, head_dim: Dim) 
     (outputs[0], outputs[1])
 }
 
-struct Fp8PerTokenGroupQuantOpDescription {
+#[derive(Clone, Debug)]
+struct Fp8PerTokenGroupQuant {
     config: Fp8PerTokenGroupQuantKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for Fp8PerTokenGroupQuantOpDescription {
-    fn fold_key(&self) -> String {
-        format!("fp8_per_token_group_quant {:?} num_tokens={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for Fp8PerTokenGroupQuant {
+    type Spec = Fp8PerTokenGroupQuantSpec;
+
+    fn config(&self) -> &Fp8PerTokenGroupQuantKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> Fp8PerTokenGroupQuantKernelInput {
+        Fp8PerTokenGroupQuantKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["input"], writes: &["output"] }
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<Fp8PerTokenGroupQuantSpec>(call_name, config.compute_dtype())?;
-        let kernel = Fp8PerTokenGroupQuantKernel::build(name.clone(), config, bridge)?;
-        let rows = self.row_count_source;
-        Ok(Box::new(AtomicOp::new(name, kernel, move |batch| Fp8PerTokenGroupQuantKernelInput { num_tokens: batch.resolve_row_count(rows) })
-            // vLLM `quantization/utils/fp8_utils.py`: it allocates its outputs only, the scales among them ([`record_scale`]).
-            .with_workspace(|query| (query.backend == "vllm_cuda").then(Vec::new))))
+    /// vLLM `quantization/utils/fp8_utils.py`: it allocates its outputs only, the scales among them ([`record_scale`]).
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        (query.backend == "vllm_cuda").then(Vec::new)
     }
 }
 

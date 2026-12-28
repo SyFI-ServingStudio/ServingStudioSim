@@ -20,4 +20,4 @@ extern crate self as language;
 pub mod compile;
 mod recording;
 
-pub use recording::{batch, config_constants, dsl, math, op_description, query_shard, workspace};
+pub use recording::{batch, config_constants, dsl, math, op_description, query_shard, single_kernel_op, workspace};

@@ -770,3 +770,22 @@ fn identical_layers_share_block_trees() {
     let dag = compiled.blocks().dag();
     assert_eq!((dag.blocks().len(), dag.tree_count()), (8 + 8, 2), "one tree for compute, one for communication");
 }
+
+#[test]
+fn calls_of_one_name_share_a_kernel_only_if_every_field_agrees() {
+    // [rows, 1024] normalized as one row, or as eight heads of 128: the same call name, another row count for the kernel.
+    let slots = |second_head_dim: u32| {
+        let recording = dsl::record("NVIDIA B200", || {
+            dsl::begin_program("forward".to_string());
+            let input = dsl::input_port("input", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::lit(1024))], DType::Bf16, false);
+            for (layer, head_dim) in [128, second_head_dim].into_iter().enumerate() {
+                let weight = dsl::parameter(&format!("weight{layer}"), vec![Dim::lit(head_dim)], DType::Bf16);
+                dsl::in_layer(layer, || op::per_head_rms_norm("norm", input, weight));
+            }
+            dsl::end_program();
+        });
+        let defaults = BackendDefaults::new().kind::<RmsNormSpec>(&["vllm_cuda"]);
+        CompiledProgram::build(&recording, "forward", "test", LayerFolding::AllIdentical, &defaults, &PerfApiBridge::structure_only()).unwrap().n_slots()
+    };
+    assert_eq!((slots(128), slots(256)), (1, 2));
+}

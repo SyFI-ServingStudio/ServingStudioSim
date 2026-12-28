@@ -6,4 +6,5 @@ pub mod dsl;
 pub mod math;
 pub mod op_description;
 pub mod query_shard;
+pub mod single_kernel_op;
 pub mod workspace;

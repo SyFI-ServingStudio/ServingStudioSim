@@ -10,11 +10,10 @@
 //! `BuiltOp::compile` creates the slots in the cost tree; `BuiltOp::eval` computes the Input per iteration and writes the slots'
 //! time/flops/bytes. flops and bytes come from the L1 measurement (tflops × time, bw × time); the DSL does not compute them.
 //!
-//! Each op signature has its own OpDescription in its own file, so one file shows which L1 it connects to. Only the built form of an op
-//! with a single launch is shared ([`AtomicOp`]).
+//! Each op signature has its own OpDescription in its own file, so one file shows which L1 it connects to. An op with a
+//! single launch implements [`SingleKernelOp`], the others [`OpDescription`].
 
 mod all_reduce_norm;
-mod atomic_op;
 mod attention;
 mod block_draft;
 pub mod block_sparse_attention;
@@ -165,8 +164,8 @@ pub use sparse_mla_spec::{
 pub use speculative_draft::{dspark_markov_steps, sliding_window_block_attention, BlockQueryKv};
 
 use kernel::{Evaluator, LeafMetrics, Probe, SlotInput};
-pub use atomic_op::AtomicOp;
 // What an op implements, for the files here and for whoever writes an op elsewhere.
+pub use language::single_kernel_op::SingleKernelOp;
 pub use language::op_description::{BuiltOp, OpDescription, OperandNames, SlotLaunches};
 
 /// Writes the slot of a single-kernel op: queries L1 when active, else writes zero; the Input is recorded either way.
