@@ -1,4 +1,3 @@
-//! Choosing a model: the `arch` selector of a deployment, its parameters, the inputs they resolve to and the build.
+//! Choosing a model: the `arch` selector of a deployment, one line per type, and the build. An arch's parameters are in `simulator/models/<name>/src/archs/<type>.rs`.
 pub mod build;
 pub mod config;
-pub mod inputs;

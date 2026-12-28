@@ -8,9 +8,7 @@ use engine::contract::PrefixRedistribution;
 use engine::timing::bridge::DType;
 use engine::timing::expert_placement::SlotPlacement;
 use engine::model::dspark_draft::{dense_weight_bytes, DsparkConfig};
-use crate::attention::DcpExchange;
-use crate::attention::{index_key_bytes, IndexerSplit};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::path::Path;
 
@@ -332,6 +330,69 @@ impl AttentionPrologue {
     }
 }
 
+/// How the block indexer's work is placed on the TP ranks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IndexerSplit {
+    /// Every rank runs the whole indexer on every row.
+    #[default]
+    Replicated,
+    /// Each rank scores a 1/tp slice of the query rows; block ids all-gathered.
+    Rows,
+}
+
+impl IndexerSplit {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "replicated" => Ok(Self::Replicated),
+            "rows" => Ok(Self::Rows),
+            other => bail!("indexer_split must be replicated or rows, got {other:?}"),
+        }
+    }
+}
+
+/// How the DCP exchanges are priced.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DcpExchange {
+    /// In-kernel NVLink peer writes: bytes at the one-shot NVLink all-gather
+    /// rate plus `sync_ns` of cross-rank waits per layer.
+    Fused { sync_ns: u32 },
+    /// Four standalone NCCL collectives.
+    Nccl,
+    /// Free exchanges (upper bound).
+    Off,
+}
+
+impl DcpExchange {
+    /// `dcp_exchange` (`fused` | `nccl` | `none`) with its
+    /// `dcp_exchange_sync_us`: positive for `fused`, 0 otherwise.
+    pub fn parse(mode: &str, sync_us: f64) -> Result<Self> {
+        Ok(match mode {
+            "fused" => {
+                ensure!(
+                    sync_us.is_finite() && sync_us > 0.0,
+                    "fused DCP exchanges need dcp_exchange_sync_us > 0 (the measured per-layer \
+                     cross-rank wait), got {sync_us}"
+                );
+                Self::Fused {
+                    sync_ns: (sync_us * 1e3).round() as u32,
+                }
+            }
+            "nccl" | "none" => {
+                ensure!(
+                    sync_us == 0.0,
+                    "dcp_exchange_sync_us applies to fused exchanges only"
+                );
+                if mode == "nccl" {
+                    Self::Nccl
+                } else {
+                    Self::Off
+                }
+            }
+            other => bail!("dcp_exchange must be fused, nccl or none, got {other:?}"),
+        })
+    }
+}
+
 /// Where a request's attention state lives and which ranks run its attention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttentionPlacement {
@@ -468,6 +529,14 @@ impl MinimaxM4Parallel {
             .unwrap_or(self.max_batch_tokens)
             .max(self.max_batch_tokens)
     }
+}
+
+/// Bytes of one compressed index key (centroid row) in the cache: NVFP4, E2M1
+/// codes plus one E4M3 scale per 16 values (MSA nv_dev E2E_DEFINITIONS.md
+/// section 1.1 "Index-K compression"; `idx_cache` [blocks, 4, 64] +
+/// `idx_cache_scales` [blocks, 4, 8]).
+pub fn index_key_bytes(index_head_dim: u32) -> u32 {
+    index_head_dim / 2 + index_head_dim.div_ceil(16)
 }
 
 /// [`kv_cache_layout`], with the target's KV and index keys sharded over the

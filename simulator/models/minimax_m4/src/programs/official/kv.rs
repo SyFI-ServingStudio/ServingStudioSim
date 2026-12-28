@@ -4,9 +4,9 @@ use engine::contract::kv_layout::{
     ElementType, EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole, PartStorage,
 };
 use engine::model::dspark_draft::DsparkConfig;
-use crate::attention::index_key_bytes;
+use crate::config::index_key_bytes;
 use crate::config::MinimaxM4ModelCfg;
-use crate::official::config::OfficialStack;
+use crate::programs::official::config::OfficialStack;
 
 // Storage contracts of the pinned MSA runtime (runtime/state.py, the TP7 page
 // allocator): BF16 index-key ring rows per layer and the TP7 page size. Model
@@ -97,7 +97,7 @@ pub(crate) fn layout(
 #[cfg(test)]
 mod tests {
     use engine::contract::kv_layout::KvGrowth;
-    use crate::official::kv::*;
+    use crate::programs::official::kv::*;
     use model_testing::test_support::repository_root;
 
     fn configs() -> (MinimaxM4ModelCfg, DsparkConfig) {

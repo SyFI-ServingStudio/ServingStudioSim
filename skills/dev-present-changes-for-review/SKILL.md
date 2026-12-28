@@ -66,7 +66,7 @@ defines *how many rounds and when*.
    - **Launcher / user entry** (`launcher/`) — CLI flags, schema, sweep,
      validation: the invocation surface the user drives.
    - **Deployment** (`simulator/src/deployment/`) — config + per-pool flow build.
-   - **Simulator core, by layer** — arch selectors and their inputs (`arch_selector/`), L4
+   - **Simulator core, by layer** — arch selectors (`arch_selector/`, a model's `archs/`), L4
      (`unison/{compile,blocks,listing,export}.rs`, `unison/deployment.rs`, `contract/`),
      L3 model programs (`model/`), L2 ops (`op/`), L1 kernels
      (`timing/kernels/`), bridge (`timing/bridge/`); and derive macros

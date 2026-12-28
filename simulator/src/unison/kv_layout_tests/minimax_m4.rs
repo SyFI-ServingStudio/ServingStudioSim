@@ -2,9 +2,8 @@ use crate::arch_selector::config::IterArchSel;
 use crate::contract::kv_layout::{KvGrowth, ModelRole};
 use crate::contract::SpeculativeUnifiedModel;
 use crate::model::dspark_draft::DsparkConfig;
-use crate::model::minimax_m4::attention::IndexerSplit;
-use crate::model::minimax_m4::config::{AttentionPlacement, AttentionPrologue, MinimaxM4Backends, MinimaxM4ModelCfg, MinimaxM4Parallel};
-use crate::model::minimax_m4::{self, UnisonMinimaxM4Model};
+use crate::model::minimax_m4::config::{AttentionPlacement, AttentionPrologue, IndexerSplit, MinimaxM4Backends, MinimaxM4ModelCfg, MinimaxM4Parallel};
+use crate::model::minimax_m4::programs::ep_moe::{self, UnisonMinimaxM4Model};
 use crate::model::test_support::config_file;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::expert_placement::SlotPlacement;
@@ -35,7 +34,7 @@ fn build_dspark(tp_size: u16, dp_size: u16) -> UnisonMinimaxM4Model {
         backends: MinimaxM4Backends::default(),
     };
     let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(model.n_routed_experts), model.num_moe_layers());
-    minimax_m4::build("m4".into(), &model, &draft, parallel, &demand, None, LayerFolding::AllIdentical, &PerfApiBridge::structure_only().answering_misses()).unwrap()
+    ep_moe::build("m4".into(), &model, &draft, parallel, &demand, None, LayerFolding::AllIdentical, &PerfApiBridge::structure_only().answering_misses()).unwrap()
 }
 
 /// Catches the draft window blocking a hand-off no prefill sends it in, the decode's own accounting changing with it, or the exception
@@ -84,6 +83,12 @@ fn the_m4_tags_parse_their_hisparse_params() {
         .to_string(),
     )
     .unwrap();
+    let hisparse = |sel: &IterArchSel| match sel {
+        IterArchSel::MinimaxM4DpAttnEpMoeDspark(arch) => arch.hisparse().unwrap(),
+        IterArchSel::MinimaxM4TpAttnEpMoeDspark(arch) => arch.hisparse().unwrap(),
+        IterArchSel::MinimaxM4OwnerAttnEpMoeDspark(arch) => arch.hisparse().unwrap(),
+        other => panic!("{other:?} takes no MiniMax-M4 HiSparse"),
+    };
     for tag in [
         "minimax_m4_dp_attn_ep_moe_dspark",
         "minimax_m4_tp_attn_ep_moe_dspark",
@@ -102,7 +107,7 @@ fn the_m4_tags_parse_their_hisparse_params() {
                 "hisparse_prefill": "load_once",
             }))
             .unwrap();
-        let c = sel.minimax_m4_hisparse().unwrap().unwrap();
+        let c = hisparse(&sel).unwrap();
         assert_eq!(c.buffer_tokens, 8192);
         assert_eq!(c.gpus_per_node, Some(8));
         assert_eq!(c.h2d_gb_per_s, 64.0);
@@ -119,6 +124,6 @@ fn the_m4_tags_parse_their_hisparse_params() {
                 "fp8": true,
             }))
             .unwrap();
-        assert_eq!(plain.minimax_m4_hisparse(), Ok(None));
+        assert!(hisparse(&plain).is_none());
     }
 }

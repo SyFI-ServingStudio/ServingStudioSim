@@ -1,10 +1,24 @@
 //! Pipeline-parallel prefill: the layers are split in order into pp even stages, each recorded as one program on dp GPUs (DP attention +
 //! EP MoE, the same network as the DP deployment). The stage worker prices queueing, overlap and the transfers between stages.
 
+use std::ops::Range;
 use std::sync::Arc;
 
-use super::*;
-use engine::contract::kv_layout::PipelineKvShares;
+use engine::contract::kv_layout::{KvCacheLayout, PipelineKvShares};
+use engine::contract::weight_layout::WeightLayout;
+use engine::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+use engine::model::dspark_draft::DsparkConfig;
+use engine::timing::expert_demand::ExpertDemand;
+use engine::timing::{BuildError, CostManifest, LeafMetrics, PerfApiBridge, SlotInput};
+use engine::unison::batch::IterationBatch;
+use engine::unison::compile::LayerFolding;
+
+use crate::config::{MinimaxM4ModelCfg, MinimaxM4Parallel};
+use crate::programs::ep_moe::{self, UnisonMinimaxM4Model};
+use crate::weights::MinimaxM4WeightPlacement;
+
+#[cfg(test)]
+mod tests;
 
 /// One stage, or all the layers ([`build_whole`]).
 pub struct PipelineModel {
@@ -58,7 +72,7 @@ pub fn build_whole(name: String, model: &MinimaxM4ModelCfg, draft_config: &Dspar
     let layer_stages = stage_layers(&name, model, &parallel, stage_count)?.into_iter().enumerate().flat_map(|(index, layers)| layers.map(move |_| index as u32)).collect();
     let redundant = parallel.expert_placement.num_slots(model.n_routed_experts as usize) as u32 - model.n_routed_experts;
     let weights = model.weight_layout(&MinimaxM4WeightPlacement::pipeline(layer_stages, u32::from(parallel.dp_size)).redundant(redundant));
-    let whole = build(name, model, draft_config, parallel, demand, None, folding, bridge)?;
+    let whole = ep_moe::build(name, model, draft_config, parallel, demand, None, folding, bridge)?;
     Ok(PipelineModel { model: whole, stage_count, hidden_size: model.hidden_size, weights: Some(weights), label: None })
 }
 
@@ -71,7 +85,7 @@ impl Pipeline {
                 let dense = layers.end.min(model.num_dense_layers()).saturating_sub(layers.start);
                 let label = format!("minimax_m4 pipeline stage {index} of {stage_count} (MinimaxM4PpStage) [layers {}..{}: {dense} dense + {} MoE]",
                     layers.start, layers.end, layers.end - layers.start - dense);
-                let stage = build_layers(format!("{name}.stage{index}"), model, draft_config, parallel.clone(), demand, None, layers, folding, bridge)?;
+                let stage = ep_moe::build_layers(format!("{name}.stage{index}"), model, draft_config, parallel.clone(), demand, None, layers, folding, bridge)?;
                 Ok(Arc::new(PipelineModel { model: stage, stage_count: 1, hidden_size: model.hidden_size, weights: None, label: Some(label) }))
             })
             .collect::<Result<Vec<_>, BuildError>>()?;

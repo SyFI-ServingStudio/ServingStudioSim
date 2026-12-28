@@ -12,6 +12,8 @@ pub mod kv;
 pub mod routing;
 pub mod target_attention;
 pub mod weights;
+#[cfg(test)]
+mod tests;
 
 use std::ops::Range;
 
@@ -19,7 +21,7 @@ use anyhow::Result;
 
 use engine::contract::{SpeculativeArchInput, SpeculativeUnifiedModel, runs_as_decode};
 use engine::contract::kv_layout::KvCacheLayout;
-use crate::official::config::{BACKEND, ModelConfig, OfficialStack, PAGE_TOKENS, Plan, RANKS, graph_requests};
+use crate::programs::official::config::{BACKEND, ModelConfig, OfficialStack, PAGE_TOKENS, Plan, RANKS, graph_requests};
 use engine::contract::weight_layout::WeightLayout;
 use engine::timing::bridge::DType;
 use engine::timing::kernels::official_target_attention::TP7_BATCH_SEGMENTS;
@@ -33,7 +35,7 @@ use engine::unison::compile::{CompiledProgram, LayerFolding};
 use engine::unison::dsl::{self, program, Approximation, Extent, NewOutput, Tensor};
 use engine::op;
 use engine::op::official_decode_graph::{official_dspark, official_target_attention, official_target_moe, official_verify_head, CapturedSegment, OfficialMoeLayers};
-use crate::official::target_attention::{
+use crate::programs::official::target_attention::{
     OfficialTargetAttention, official_attention_segments, official_target_ia_roles,
 };
 

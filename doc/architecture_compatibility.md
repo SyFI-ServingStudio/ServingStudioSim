@@ -4,7 +4,7 @@ The `type` of an `arch:` block selects a model program. A tag names more than a 
 boundaries the program follows are part of it. Parameters of a tag vary the layout within what the program supports.
 
 An unknown tag is a configuration error. `uv run python -m launcher list-params` prints every tag with its parameters, `model/arch_catalog.yaml` has the
-display names, and `simulator/src/arch_selector/config.rs` is the definition.
+display names, and `simulator/src/arch_selector/config.rs` lists them (each one's parameters: `simulator/models/<name>/src/archs/<type>.rs`).
 
 **Worker** is what deployment `unified` accepts. `speculative` means the program verifies drafts. `pp` means the tag runs under deployment `pp`, one
 model per stage.

@@ -11,49 +11,38 @@ description: >-
 A config names a model by its `arch:` block. This skill connects that block to the
 program from `impl-compose-arch`. `doc/detailed_design/L4.md` shows the path.
 
-Copy the closest existing model at every step. `llama3_dense_tp` is the smallest:
-read `simulator/models/llama3/src/archs/llama3_dense_tp.rs`, then search for `Llama3DenseTp`
-and `llama3_dense_tp`.
+Copy the closest existing model at every step. `llama3_dense_tp` is the smallest: search for
+`Llama3DenseTp` and `llama3_dense_tp`.
 
-Two layouts exist while the models are being moved. In the new one the parameters live with the
-model: `simulator/models/<name>/src/archs/<type>.rs`, one file per `arch` type and named after
-it, holds the `ParamStruct`, its defaults, `build` and `impl ArchParams`. The shared code then
-only gets a `Variant(<name>::archs::Variant)` in step 1, `arch.model()` and the like in its
-matches, no step 2, and `arch.build(name, gpu, bridge)` in step 3. Use it for a new model;
-`simulator/models/qwen35/src/archs/` is the smallest example and `simulator/models/glm52/` a
-large one. `glm52` and `qwen35` have moved.
+## 1. Arch: `simulator/models/<name>/src/archs/<type>.rs`
 
-## 1. Selector: `simulator/src/arch_selector/config.rs`
+One file per `arch` type, named after it. It holds:
 
-Add a variant to the enum of your kind:
+- the params struct (`#[derive(Debug, Clone, Deserialize, ParamStruct)]`), named after the type in
+  camel case, and its defaults. Mark every field that changes which kernel rows are needed with
+  `#[param(cache_key)]`. Give a field the same value in `#[serde(default)]` and `#[param(default)]`;
+- `build(&self, name, gpu, bridge)`: reads the model config, checks the options, resolves expert
+  routing, and calls the program;
+- `impl ArchParams`: `model()`, `max_model_len()`, and for a speculative model `draft_tokens()`.
+  **The compiler does not ask for `draft_tokens()`**; without it the model is treated as one
+  without a draft.
+
+What several archs of the model share goes in `archs/mod.rs`. No forward code belongs here.
+
+## 2. Selector: `simulator/src/arch_selector/config.rs`
+
+Add `Variant(<name>::archs::Variant)` to the enum of your kind and to the match in `arch()`:
 
 | Enum | For |
 |---|---|
 | `IterArchSel` | Attention and FFN on the same GPUs: unified, PD, PP, speculative |
 | `AttnArchSel`, `FfnArchSel` | One side of an AFD deployment |
 
-The tag is the variant name in snake case. Mark every field that changes which kernel
-rows are needed with `#[param(cache_key)]`. The launcher reads its schema from this
-enum.
-
-Then add the variant to the matches in the same file:
-
-| Match | Forced by the compiler |
-|---|---|
-| `model()` | yes |
-| `max_model_len()` of `IterArchSel` and `AttnArchSel` | yes |
-| `draft_tokens()` of `IterArchSel` | **no.** A speculative model must be added, or it is treated as one without a draft. |
-
-## 2. Inputs: `simulator/src/arch_selector/inputs.rs`
-
-Write `<family>_inputs(sel, gpu)`. It reads the model config, applies the layer
-overrides, resolves expert routing, and returns `ArchInputs { model, parallel,
-demand, weights }`. In the new layout this work is in `build`;
-`simulator/models/llama3/src/archs/llama3_dense_tp.rs` is the smallest example.
+The tag is the variant name in snake case. The launcher reads its schema from this enum.
 
 ## 3. Program: `simulator/src/unison/deployment.rs`
 
-Add an arm that calls your inputs function and then the model's `build`:
+Add an arm that calls `arch.build(name, gpu, bridge)`:
 
 | Function | For |
 |---|---|

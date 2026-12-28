@@ -3,8 +3,8 @@
 use engine::contract::SpeculativeArchGroupInput;
 use engine::model::dspark_draft::DsparkConfig;
 use crate::config::MinimaxM4ModelCfg;
-use crate::official::kv as official_kv;
-use crate::official::routing::{OfficialFfnRouting, RouterGeometry};
+use crate::programs::official::kv as official_kv;
+use crate::programs::official::routing::{OfficialFfnRouting, RouterGeometry};
 use anyhow::{ensure, Result};
 use std::path::{Path, PathBuf};
 
@@ -150,7 +150,7 @@ pub(crate) fn graph_requests(group: &SpeculativeArchGroupInput) -> Vec<GraphRequ
 #[cfg(test)]
 mod tests {
     use engine::contract::SpeculativeDecodeInput;
-    use crate::official::config::*;
+    use crate::programs::official::config::*;
 
     #[test]
     fn a_requests_first_step_is_the_graph_at_its_resident_prefix() {

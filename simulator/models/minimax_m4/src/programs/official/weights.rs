@@ -18,7 +18,7 @@
 use engine::contract::weight_layout::{WeightComponent, WeightLayout, WeightPlacement, WeightRole};
 use engine::model::dspark_draft::DsparkConfig;
 use crate::config::MinimaxM4ModelCfg;
-use crate::official::config::{OfficialStack, RANKS};
+use crate::programs::official::config::{OfficialStack, RANKS};
 use crate::weights::{dspark_draft_weights, MinimaxM4WeightPlacement};
 
 pub(crate) fn layout(
@@ -114,7 +114,7 @@ fn place_target(c: WeightComponent, heads: u64, stack: OfficialStack) -> Vec<Wei
 #[cfg(test)]
 mod tests {
     use crate::tests::{load_draft, load_target};
-    use crate::official::weights::*;
+    use crate::programs::official::weights::*;
 
     /// Placement moves bytes between ranks, never parameters.
     #[test]
