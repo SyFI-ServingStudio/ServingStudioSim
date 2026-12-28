@@ -2,7 +2,10 @@
 //! experts plus a shared expert with a sigmoid gate.
 //!
 //! Each norm and the residual addition before it are one kernel. Everything is eager, without padding.
+//!
+//! From a config to its forward: `arch.type` → the file of that name in [`archs`] → [`build`].
 
+pub mod archs;
 pub mod config;
 
 use crate::config::{Qwen36LocalParallel, Qwen36ModelCfg, kv_cache_layout};

@@ -33,12 +33,11 @@ use schema_derive::ProviderSchema;
 pub use engine::model::spec::{ModelSpec, RoutingKind};
 use engine::model::spec::{ArchParams, MARGINAL_ROUTING_KINDS, ROUTING_KINDS};
 
-use crate::model::{ergo, glm52, glm53_flash, inkling, mimo_v2, qwen35, qwen4_exp};
+use crate::model::{ergo, glm52, glm53_flash, inkling, llama3, mimo_v2, qwen35, qwen36_local, qwen3_moe, qwen4_exp};
 
 // ── iter-wise contract (unified, pd) ────────────────────────────────────────
 
 // AFD FFN selectors do not yet accept popularity files.
-const SYNTHETIC_ROUTING_KINDS: [&str; 2] = ["uniform", "random"];
 
 const fn default_deepseek_v41_dp_size() -> u32 {
     4
@@ -183,138 +182,13 @@ const fn default_dspark_draft_tokens() -> u32 {
 #[derive(Debug, Clone, Deserialize, ProviderSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IterArchSel {
-    /// Exact text-only Qwen3.6-35B-A3B FP8 execution graph on one local H200.
-    /// TP1/EP1 are architectural invariants, so this selector exposes no
-    /// sharding parameters — but routing is not a sharding parameter. Every
-    /// expert lives on the one GPU, which removes dispatch/combine traffic, not
-    /// the grouped GEMM's dependence on how many tokens each expert draws: skew
-    /// leaves the total token-expert selections unchanged while redistributing
-    /// them into fuller and emptier groups.
-    Qwen36Local {
-        #[serde(flatten)]
-        model: ModelSpec,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-    },
-    Llama3Dense {
-        #[serde(flatten)]
-        model: ModelSpec,
-    },
-    /// Megatron TP over dense Llama 3. `tp_size` must divide the KV heads (8).
-    Llama3DenseTp {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Tensor parallelism size.
-        #[param(default = 2, cache_key)]
-        tp_size: u16,
-    },
-    Llama3DpAttnTpFfn {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Attention tensor-parallelism size (heads sharded across these ranks).
-        /// DP groups = `ffn_tp_size / attn_tp_size`.
-        #[param(default = 4, cache_key)]
-        attn_tp_size: u16,
-        /// FFN tensor-parallelism size (hidden/intermediate sharded; spans the
-        /// whole replica).
-        #[param(default = 8, cache_key)]
-        ffn_tp_size: u16,
-    },
-    Qwen3MoeDpAttnEpFfn {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Attention tensor-parallelism size (heads sharded across these ranks).
-        /// `num_dp_groups = ep_size / attn_tp_size`.
-        #[param(default = 4, cache_key)]
-        attn_tp_size: u16,
-        /// Expert-parallelism size (FFN expert ranks; spans the whole replica).
-        #[param(default = 8, cache_key)]
-        ep_size: u16,
-        /// `ReplicatedHeadParallel` residing-group size on the FFN side
-        /// (drives whether the L2 MoE combine bcast/fanout legs are non-zero).
-        #[param(default = 1, cache_key)]
-        hp_size: u16,
-        /// NVLink-domain size — partitions `ep_size` ranks into NVL domains
-        /// for the intra/inter split of MoE dispatch/combine.
-        #[param(default = 8, cache_key)]
-        nvl_num_gpu: u16,
-        /// Expert routing distribution: `uniform` (default) spreads load evenly;
-        /// `random` draws a deterministic pseudo-random skew seeded by
-        /// `routing_seed`; `popularity` loads `expert_popularity_file`.
-        /// Drives the L2 MoE dispatch/combine `BottleneckCurve`
-        /// and the L3 grouped-GEMM `local_ppm` shards. Omitted → `uniform`.
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        /// Seed for `routing = random` (ignored for `uniform`). Fixed so a run is
-        /// reproducible (the throughput golden is bit-identical); vary it to
-        /// sample a different random skew.
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        /// Optional measured expert-popularity JSON. Its all-layer expert
-        /// totals replace the synthetic routing distribution and are split
-        /// into one raw `local_ppm` shard per EP rank. The homogeneous iter-wise
-        /// arch intentionally uses one aggregate snapshot for every layer.
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-    },
-    /// Native FP8 Qwen recipe: per-token/group quantized dense projections,
-    /// DeepGEMM expert kernels, and ServingStudioSim's P2P EP dispatch/combine graph.
-    Qwen3MoeFp8DpAttnEpFfn {
-        #[serde(flatten)]
-        model: ModelSpec,
-        #[param(default = 4, cache_key)]
-        attn_tp_size: u16,
-        #[param(default = 8, cache_key)]
-        ep_size: u16,
-        #[param(default = 1, cache_key)]
-        hp_size: u16,
-        #[param(default = 8, cache_key)]
-        nvl_num_gpu: u16,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-    },
-    /// Alignment-only Qwen recipe matching the target vLLM execution path:
-    /// FlashInfer/TensorRT-LLM block-scale expert GEMMs plus local finalize and
-    /// an EP all-reduce. The generic Qwen tag above intentionally retains
-    /// ServingStudioSim's original DeepGEMM + P2P communication recipe.
-    Qwen3VllmMoeDpAttnEpFfn {
-        #[serde(flatten)]
-        model: ModelSpec,
-        #[param(default = 4, cache_key)]
-        attn_tp_size: u16,
-        #[param(default = 8, cache_key)]
-        ep_size: u16,
-        #[param(default = 1, cache_key)]
-        hp_size: u16,
-        #[param(default = 8, cache_key)]
-        nvl_num_gpu: u16,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-    },
+    Qwen36Local(qwen36_local::archs::Qwen36Local),
+    Llama3Dense(llama3::archs::Llama3Dense),
+    Llama3DenseTp(llama3::archs::Llama3DenseTp),
+    Llama3DpAttnTpFfn(llama3::archs::Llama3DpAttnTpFfn),
+    Qwen3MoeDpAttnEpFfn(qwen3_moe::archs::Qwen3MoeDpAttnEpFfn),
+    Qwen3MoeFp8DpAttnEpFfn(qwen3_moe::archs::Qwen3MoeFp8DpAttnEpFfn),
+    Qwen3VllmMoeDpAttnEpFfn(qwen3_moe::archs::Qwen3VllmMoeDpAttnEpFfn),
     /// DeepSeek-V4-Flash-0731 at vLLM's physical kernel boundaries. EP4 and
     /// local attention DP4 are checkpoint/deployment invariants.
     DeepseekV4Vllm {
@@ -1404,6 +1278,13 @@ impl IterArchSel {
     pub fn model(&self) -> &ModelSpec {
         match self {
             Self::Qwen35VllmNvfp4GdnDense(arch) => arch.model(),
+            Self::Qwen36Local(arch) => arch.model(),
+            Self::Llama3Dense(arch) => arch.model(),
+            Self::Llama3DenseTp(arch) => arch.model(),
+            Self::Llama3DpAttnTpFfn(arch) => arch.model(),
+            Self::Qwen3MoeDpAttnEpFfn(arch) => arch.model(),
+            Self::Qwen3MoeFp8DpAttnEpFfn(arch) => arch.model(),
+            Self::Qwen3VllmMoeDpAttnEpFfn(arch) => arch.model(),
             Self::Glm52VllmNvfp4DsaMoe(arch) => arch.model(),
             Self::Glm52VllmNvfp4PpDsaMoe(arch) => arch.model(),
             Self::Glm52VllmNvfp4DsaMoeSpeculative(arch) => arch.model(),
@@ -1426,14 +1307,7 @@ impl IterArchSel {
             Self::Glm53FlashVllmNvfp4DpAttnEpMoe(arch) => arch.model(),
             Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2(arch) => arch.model(),
             Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2(arch) => arch.model(),
-            Self::Qwen36Local { model, .. }
-            | Self::Llama3Dense { model }
-            | Self::Llama3DenseTp { model, .. }
-            | Self::Llama3DpAttnTpFfn { model, .. }
-            | Self::Qwen3MoeDpAttnEpFfn { model, .. }
-            | Self::Qwen3MoeFp8DpAttnEpFfn { model, .. }
-            | Self::Qwen3VllmMoeDpAttnEpFfn { model, .. }
-            | Self::DeepseekV4Vllm { model, .. }
+            Self::DeepseekV4Vllm { model, .. }
             | Self::DeepseekV4VllmSerialStreams { model, .. }
             | Self::DeepseekV41Vllm { model, .. }
             | Self::DeepseekV41VllmSerialStreams { model, .. }
@@ -1459,6 +1333,13 @@ impl IterArchSel {
     pub fn max_model_len(&self) -> anyhow::Result<u32> {
         match self {
             Self::Qwen35VllmNvfp4GdnDense(arch) => arch.max_model_len(),
+            Self::Qwen36Local(arch) => arch.max_model_len(),
+            Self::Llama3Dense(arch) => arch.max_model_len(),
+            Self::Llama3DenseTp(arch) => arch.max_model_len(),
+            Self::Llama3DpAttnTpFfn(arch) => arch.max_model_len(),
+            Self::Qwen3MoeDpAttnEpFfn(arch) => arch.max_model_len(),
+            Self::Qwen3MoeFp8DpAttnEpFfn(arch) => arch.max_model_len(),
+            Self::Qwen3VllmMoeDpAttnEpFfn(arch) => arch.max_model_len(),
             Self::Glm52VllmNvfp4DsaMoe(arch) => arch.max_model_len(),
             Self::Glm52VllmNvfp4PpDsaMoe(arch) => arch.max_model_len(),
             Self::Glm52VllmNvfp4DsaMoeSpeculative(arch) => arch.max_model_len(),
@@ -1522,14 +1403,7 @@ impl IterArchSel {
                 *max_model_len,
                 model.max_position_embeddings()?,
             ),
-            Self::Qwen36Local { model, .. }
-            | Self::Llama3Dense { model }
-            | Self::Llama3DenseTp { model, .. }
-            | Self::Llama3DpAttnTpFfn { model, .. }
-            | Self::Qwen3MoeDpAttnEpFfn { model, .. }
-            | Self::Qwen3MoeFp8DpAttnEpFfn { model, .. }
-            | Self::Qwen3VllmMoeDpAttnEpFfn { model, .. }
-            | Self::DeepseekV4Vllm { model, .. }
+            Self::DeepseekV4Vllm { model, .. }
             | Self::DeepseekV4VllmSerialStreams { model, .. } => model.max_position_embeddings(),
         }
     }
@@ -1546,12 +1420,12 @@ mod iter_tests {
             r#"{"type":"qwen36_local","model_config":"model/config/qwen3_6_35b_a3b_fp8.json","num_layers":40,"sim_num_layers":4,"fp8":true}"#,
         )
         .expect("qwen36_local selector parses");
-        let IterArchSel::Qwen36Local {
+        let IterArchSel::Qwen36Local(qwen36_local::archs::Qwen36Local {
             model,
             routing,
             routing_seed,
             expert_popularity_file,
-        } = &parsed
+        }) = &parsed
         else {
             panic!("expected qwen36_local")
         };
@@ -1643,12 +1517,12 @@ mod iter_tests {
             r#","attn_tp_size":4,"ep_size":4,"hp_size":1,"nvl_num_gpu":4,"routing":"popularity","expert_popularity_file":"profile_expert_popularity/expert_popularity.json""#,
         )
         .expect("qwen selector with popularity profile parses");
-        let IterArchSel::Qwen3MoeDpAttnEpFfn {
+        let IterArchSel::Qwen3MoeDpAttnEpFfn(qwen3_moe::archs::Qwen3MoeDpAttnEpFfn {
             attn_tp_size,
             ep_size,
             expert_popularity_file,
             ..
-        } = parsed
+        }) = parsed
         else {
             panic!("expected qwen3_moe_dp_attn_ep_ffn")
         };
@@ -1686,14 +1560,14 @@ mod iter_tests {
         .expect("vLLM-alignment Qwen selector parses");
         assert!(matches!(
             parsed,
-            IterArchSel::Qwen3VllmMoeDpAttnEpFfn {
+            IterArchSel::Qwen3VllmMoeDpAttnEpFfn(qwen3_moe::archs::Qwen3VllmMoeDpAttnEpFfn {
                 attn_tp_size: 4,
                 ep_size: 4,
                 hp_size: 1,
                 nvl_num_gpu: 4,
                 expert_popularity_file: Some(ref path),
                 ..
-            } if path == "expert_popularity.json"
+            }) if path == "expert_popularity.json"
         ));
 
         let tags = IterArchSel::SCHEMA
@@ -2070,25 +1944,14 @@ mod iter_tests {
 #[derive(Debug, Clone, Deserialize, ProviderSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AttnArchSel {
-    /// Qwen3-MoE attention side (layer-wise AFD attn pool). **One worker = one DP
-    /// shard**: attention sharded over `attn_tp_size` head-parallel ranks, with its
-    /// own KV cache and request stream. Data parallelism is the attn pool's
-    /// `replicas` (= the unified arch's `ep_size / attn_tp_size`), not an arch
-    /// param. Pairs with the `qwen3_ffn_moe` ffn arch.
-    Qwen3AttnTp {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Attention tensor-parallelism size (heads sharded across these ranks).
-        #[param(default = 4, cache_key)]
-        attn_tp_size: u16,
-    },
+    Qwen3AttnTp(qwen3_moe::archs::Qwen3AttnTp),
 }
 
 impl AttnArchSel {
     /// The model identity/dims this arch operates on (every variant carries it).
     pub fn model(&self) -> &ModelSpec {
         match self {
-            Self::Qwen3AttnTp { model, .. } => model,
+            Self::Qwen3AttnTp(arch) => arch.model(),
         }
     }
 
@@ -2096,7 +1959,7 @@ impl AttnArchSel {
     /// [`IterArchSel::max_model_len`]. The FFN side holds no context.
     pub fn max_model_len(&self) -> anyhow::Result<u32> {
         match self {
-            Self::Qwen3AttnTp { model, .. } => model.max_position_embeddings(),
+            Self::Qwen3AttnTp(arch) => arch.max_model_len(),
         }
     }
 }
@@ -2104,63 +1967,16 @@ impl AttnArchSel {
 #[derive(Debug, Clone, Deserialize, ProviderSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FfnArchSel {
-    /// BF16/native Qwen3-MoE FFN side (layer-wise AFD ffn pool): qkv / o_proj (on the attn-TP
-    /// layout) + post_norm + router + EP MoE, plus the iteration embed / final_norm
-    /// / lm_head. Mirrors the FFN-side cost of the unified `qwen3_moe_dp_attn_ep_ffn`;
-    /// pairs with a `qwen3_attn` model whose `fp8` field is false.
-    Qwen3FfnMoe {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Attention tensor-parallelism size. Drives the qkv / o_proj per-rank
-        /// shape AND the MoE combine residing-group width (a token resides on its
-        /// qkv/o_proj TP group, so combine fans the reduced output back to all
-        /// `attn_tp_size` ranks). Must match the paired attn arch's `attn_tp_size`.
-        #[param(default = 4, cache_key)]
-        attn_tp_size: u16,
-        /// Expert-parallelism size (FFN expert ranks; spans the whole replica).
-        /// `num_dp_groups = ep_size / attn_tp_size`.
-        #[param(default = 8, cache_key)]
-        ep_size: u16,
-        /// NVLink-domain size — partitions `ep_size` ranks into NVL domains for the
-        /// intra/inter split of MoE dispatch/combine.
-        #[param(default = 8, cache_key)]
-        nvl_num_gpu: u16,
-        /// Expert routing distribution: `uniform` (default) or `random` (seeded by
-        /// `routing_seed`). Drives the L2 MoE dispatch/combine simulation.
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = SYNTHETIC_ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        /// Seed for `routing = random` (ignored for `uniform`).
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-    },
-    /// Native FP8 Qwen3-MoE FFN side. This is a separate provider because its
-    /// pre/post projection and lm-head slots are quant+GEMM compound ops. It
-    /// pairs with a `qwen3_attn` model whose `fp8` field is true.
-    Qwen3Fp8FfnMoe {
-        #[serde(flatten)]
-        model: ModelSpec,
-        #[param(default = 4, cache_key)]
-        attn_tp_size: u16,
-        #[param(default = 8, cache_key)]
-        ep_size: u16,
-        #[param(default = 8, cache_key)]
-        nvl_num_gpu: u16,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = SYNTHETIC_ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-    },
+    Qwen3FfnMoe(qwen3_moe::archs::Qwen3FfnMoe),
+    Qwen3Fp8FfnMoe(qwen3_moe::archs::Qwen3Fp8FfnMoe),
 }
 
 impl FfnArchSel {
     /// The model identity/dims this arch operates on (every variant carries it).
     pub fn model(&self) -> &ModelSpec {
         match self {
-            Self::Qwen3FfnMoe { model, .. } | Self::Qwen3Fp8FfnMoe { model, .. } => model,
+            Self::Qwen3FfnMoe(arch) => &arch.model,
+            Self::Qwen3Fp8FfnMoe(arch) => &arch.model,
         }
     }
 }

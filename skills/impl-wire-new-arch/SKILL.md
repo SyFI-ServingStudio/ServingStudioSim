@@ -12,7 +12,8 @@ A config names a model by its `arch:` block. This skill connects that block to t
 program from `impl-compose-arch`. `doc/detailed_design/L4.md` shows the path.
 
 Copy the closest existing model at every step. `llama3_dense_tp` is the smallest:
-search for `Llama3DenseTp` and `llama3_dense_tp`.
+read `simulator/models/llama3/src/archs/llama3_dense_tp.rs`, then search for `Llama3DenseTp`
+and `llama3_dense_tp`.
 
 Two layouts exist while the models are being moved. In the new one the parameters live with the
 model: `simulator/models/<name>/src/archs/<type>.rs`, one file per `arch` type and named after
@@ -47,7 +48,8 @@ Then add the variant to the matches in the same file:
 
 Write `<family>_inputs(sel, gpu)`. It reads the model config, applies the layer
 overrides, resolves expert routing, and returns `ArchInputs { model, parallel,
-demand, weights }`. `dense_tp_inputs` is the smallest example.
+demand, weights }`. In the new layout this work is in `build`;
+`simulator/models/llama3/src/archs/llama3_dense_tp.rs` is the smallest example.
 
 ## 3. Program: `simulator/src/unison/deployment.rs`
 
