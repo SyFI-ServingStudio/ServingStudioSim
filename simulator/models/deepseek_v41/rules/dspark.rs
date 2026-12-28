@@ -7,7 +7,7 @@ use crate::config::{DeepseekV41AttentionEntry, DeepseekV41AttentionLayer, Deepse
 use crate::rules::vllm::{
     BoundedReplay, DeepseekV41AttentionInput, DeepseekV41CudaGraphs, DeepseekV41Step, NormalizedInput, normalize_step, prefill_pairs,
 };
-use op::compound::deepseek_v41_indexer::DeepseekV41CandidateRole;
+use op::compound::paged_token_indexer::CandidateRole;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::path::Path;
@@ -123,7 +123,7 @@ pub(crate) fn draft_kind(entry: DeepseekV41AttentionEntry) -> LayerKind {
             compress_ratio: DRAFT_COMPRESS_RATIO,
             kv_source: false,
             index: DeepseekV41IndexRole::None,
-            candidate: DeepseekV41CandidateRole::None,
+            candidate: CandidateRole::None,
         },
         engram: false,
         candidate_metadata: false,

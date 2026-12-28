@@ -562,7 +562,6 @@ pub fn prefill_topk_cells(
         .collect()
 }
 
-/// The framework's top-k dispatch for one call of `rows` rows.
 /// Raw keys each request's ring keeps between steps: the open group plus every
 /// speculative row, in whole groups (`common/qsa_cache.py`
 /// `QSAKeyStateCache.get_kv_cache_spec`).
@@ -570,6 +569,7 @@ pub fn ring_tokens(compress_ratio: u32, num_speculative_tokens: u32) -> u32 {
     compress_ratio * (compress_ratio + num_speculative_tokens).div_ceil(compress_ratio)
 }
 
+/// The framework's top-k dispatch for one call of `rows` rows.
 pub fn topk_backend(rows: u32, row_stride: u32, cooperative_available: bool) -> TopkBackend {
     if cooperative_available && rows <= COOPERATIVE_MAX_ROWS && row_stride.is_multiple_of(4) {
         TopkBackend::Cooperative

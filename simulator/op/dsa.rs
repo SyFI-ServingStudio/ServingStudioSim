@@ -6,7 +6,7 @@
 //! - `paged_mqa_logits_decode` / `persistent_topk_decode` → the matching decode L1;
 //! - `prefill_indexer` → two slots, `dsa_mqa_logits_prefill` + `dsa_topk_prefill` (one launch each per logits-budget chunk);
 //! - `mla_cache_append` → L1 `mla_cache_append` (written before q absorb);
-//! - `kpool_sparse_mla` → the composite L2 op `Glm53KpoolSparseMlaOp` (three slots: index remap, prefill, decode). Inside `dsl::when` with
+//! - `kpool_sparse_mla` → the composite L2 op `KpoolSparseMlaOp` (three slots: index remap, prefill, decode). Inside `dsl::when` with
 //!   a false predicate its eval is not called: the three slots write zero, with Inputs derived here as in its private `derive_shape`;
 //! - `indexer_weight_scale` / `gather_pools` / `write_pools` / `seed_pool_tail` / `expand_pools` / `index_key_layer_norm`: each has its own
 //!   kernel in the engine but no L1 kind yet, so it is priced as an `elementwise` byte placeholder; operands and `math` give the real
@@ -20,7 +20,7 @@
 
 use common::gpu::{compute_capability, sm_count};
 use crate::compound::vllm_prefill_chunks::{PrefillChunk, VllmPrefillBudget, build_packed_topk, eval_chunk_topk, logits_input, plan_prefill_chunks, prefill_launch_log, topk_launches};
-use crate::compound::glm53_kpool_sparse_mla::{Glm53KpoolSparseMlaConfig, Glm53KpoolSparseMlaInput, Glm53KpoolSparseMlaOp};
+use crate::compound::kpool_sparse_mla::{KpoolSparseMlaConfig, KpoolSparseMlaInput, KpoolSparseMlaOp};
 use kernel::bridge::DType;
 use kernel::kernels::sparse_indexer_topk::COOPERATIVE_MAX_ROWS;
 use kernel::kernels::{
@@ -1185,7 +1185,7 @@ pub fn kpool_sparse_mla(name: &str, query: Tensor, token_indices: Tensor, decode
     let query_info = dsl::tensor_info(query);
     assert_eq!(query_info.last_fixed_dimension().get(), attention.heads.get() * attention.latent_dim.get(), "{name}: query width should be heads·latent");
     let op_description = KpoolSparseMlaOpDescription {
-        config: Glm53KpoolSparseMlaConfig {
+        config: KpoolSparseMlaConfig {
             sparse_attention_backends: Vec::new(),
             index_remap_backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -1221,28 +1221,28 @@ pub fn kpool_sparse_mla(name: &str, query: Tensor, token_indices: Tensor, decode
 }
 
 struct KpoolSparseMlaOpDescription {
-    config: Glm53KpoolSparseMlaConfig,
+    config: KpoolSparseMlaConfig,
     decode_remap_elsewhere: bool,
     decode_rows_only: bool,
 }
 
 impl OpDescription for KpoolSparseMlaOpDescription {
     fn fold_key(&self) -> String {
-        format!("glm53_kpool_sparse_mla {:?} decode_remap_elsewhere={} decode_rows_only={}", self.config, self.decode_remap_elsewhere, self.decode_rows_only)
+        format!("kpool_sparse_mla {:?} decode_remap_elsewhere={} decode_rows_only={}", self.config, self.decode_remap_elsewhere, self.decode_rows_only)
     }
     fn operand_names(&self) -> OperandNames {
         let reads: &[&str] = if self.decode_remap_elsewhere { &["query", "token_indices", "cache", "decode_page_table"] } else { &["query", "token_indices", "cache"] };
         OperandNames { reads, writes: &["output"] }
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        // Look up each of the two inner kernels. Compute dtypes follow how Glm53KpoolSparseMlaOp builds its configs: sparse attention uses
+        // Look up each of the two inner kernels. Compute dtypes follow how KpoolSparseMlaOp builds its configs: sparse attention uses
         // q_dtype, index remap has none.
         let mut config = self.config.clone();
         config.sparse_attention_backends = backend_defaults.backends_for::<DsaSparseMlaAttentionSpec>(call_name, Some(config.q_dtype))?;
         config.index_remap_backends = backend_defaults.backends_for::<DsaSparseIndexRemapSpec>(call_name, None)?;
-        let max_prefill_rows_per_launch = Glm53KpoolSparseMlaOp::resolve_config(&config)?.prefill.max_queries_per_launch();
+        let max_prefill_rows_per_launch = KpoolSparseMlaOp::resolve_config(&config)?.prefill.max_queries_per_launch();
         Ok(Box::new(BuiltKpoolSparseMlaOp {
-            op: Glm53KpoolSparseMlaOp::build(name, config.clone(), bridge)?,
+            op: KpoolSparseMlaOp::build(name, config.clone(), bridge)?,
             index_kpool: self.config.index_kpool,
             selected_k: self.config.selected_k,
             max_model_len: self.config.max_model_len,
@@ -1255,7 +1255,7 @@ impl OpDescription for KpoolSparseMlaOpDescription {
 }
 
 struct BuiltKpoolSparseMlaOp {
-    op: Glm53KpoolSparseMlaOp,
+    op: KpoolSparseMlaOp,
     decode_remap_elsewhere: bool,
     decode_rows_only: bool,
     // The rest sizes the workspaces.
@@ -1344,8 +1344,8 @@ impl BuiltKpoolSparseMlaOp {
         batch.prefill_chunk_pairs.iter().map(|&(prefix_tokens, appended_tokens)| (appended_tokens, prefix_tokens + appended_tokens)).collect()
     }
 
-    fn input(&self, batch: &IterationBatch) -> Glm53KpoolSparseMlaInput {
-        Glm53KpoolSparseMlaInput {
+    fn input(&self, batch: &IterationBatch) -> KpoolSparseMlaInput {
+        KpoolSparseMlaInput {
             prefill_query_cache_pairs: self.prefill_query_cache_pairs(batch),
             decode_context_lens: decode_row_contexts(batch),
             decode_remap_elsewhere: self.decode_remap_elsewhere,

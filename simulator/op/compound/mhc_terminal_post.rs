@@ -5,7 +5,8 @@
 //! GEMM + fused Sinkhorn/norm), measured as `mhc_fused_post_pre_rms_norm`. The
 //! first boundary has no post and is measured alone as `mhc_pre_rms_norm`. The
 //! final boundary is the opposite case -- a post with no following pre -- and
-//! has no measured kind of its own, so this op prices it as the difference
+//! vLLM's kernel for it has no measured rows (`mhc_post` holds DeepInfer's), so
+//! this op prices it as the difference
 //! `fused(T') - pre(T')` of two rows at the same token count.
 //!
 //! `T' = max(T, 17)`: below 17 tokens vLLM's fused path runs the pre and post

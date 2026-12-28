@@ -9,7 +9,7 @@ use crate::rules::batch::{
     SPLITS_AT_CUT, WINDOW_KEYS,
 };
 use crate::rules::vllm::MULTI_STREAM_GEMM_TOKEN_THRESHOLD;
-use op::compound::deepseek_v41_indexer::DeepseekV41CandidateRole;
+use op::compound::paged_token_indexer::CandidateRole;
 use kernel::bridge::DType;
 use kernel::kernels::compressed_sparse_mla_rope_cast::SWAPAB_MAX_TOKENS;
 use kernel::kernels::mega_mhc::SF_LAYOUT_GEMM;
@@ -669,10 +669,10 @@ impl AttentionBlock {
             op::candidate_compact_lens("attn.kv.candidate_lens", SEGMENT_ROWS, blocks, max_rows);
         }
         let selected = selected.map(|index| {
-            if self.kind.attention.candidate != DeepseekV41CandidateRole::Consumer {
+            if self.kind.attention.candidate != CandidateRole::Consumer {
                 return index;
             }
-            let chunk_rows = op::compound::deepseek_v41_deepinfer_indexer::chunk_rows(blocks.topk_blocks * blocks.block_size);
+            let chunk_rows = op::compound::chunked_token_indexer::chunk_rows(blocks.topk_blocks * blocks.block_size);
             op::candidate_index_restore("attn.kv.candidate_restore", index, PREFILL_ROWS, DECODE_SEGMENT_ROWS, blocks, chunk_rows, max_rows)
         });
 

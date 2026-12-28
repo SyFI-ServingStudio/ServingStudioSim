@@ -1,11 +1,11 @@
 //! Token indexer over compressed KV: each row scores the index keys it can see and takes the top-k, optionally through candidate blocks.
-//! Each engine's implementation wraps one composite L2 op: vLLM → `DeepseekV41IndexerOp`, DeepInfer → `DeepseekV41DeepInferIndexerOp`.
+//! Each engine's implementation wraps one composite L2 op: vLLM → `PagedTokenIndexerOp`, DeepInfer → `ChunkedTokenIndexerOp`.
 
-use crate::compound::deepseek_v41_deepinfer_indexer::{ChunkWork, DecodeWork, DeepseekV41DeepInferIndexerOpResolved, chunk_plan, decode_work};
-use crate::compound::deepseek_v41_indexer::{derive_work, runs_cooperative};
-use crate::compound::deepseek_v41_indexer::{DeepseekV41CandidateRole, DeepseekV41IndexerOp, DeepseekV41IndexerOpConfig, DeepseekV41IndexerOpInput};
-use crate::compound::deepseek_v41_deepinfer_indexer::{
-    DeepseekV41DeepInferIndexerOp, DeepseekV41DeepInferIndexerOpConfig, DeepseekV41DeepInferIndexerOpInput,
+use crate::compound::chunked_token_indexer::{ChunkWork, DecodeWork, ChunkedTokenIndexerOpResolved, chunk_plan, decode_work};
+pub use crate::compound::paged_token_indexer::CandidateRole;
+use crate::compound::paged_token_indexer::{PagedTokenIndexerOp, PagedTokenIndexerOpConfig, PagedTokenIndexerOpInput, derive_work, runs_cooperative};
+use crate::compound::chunked_token_indexer::{
+    ChunkedTokenIndexerOp, ChunkedTokenIndexerOpConfig, ChunkedTokenIndexerOpInput,
 };
 use kernel::bridge::DType;
 use kernel::kernels::{
@@ -17,9 +17,6 @@ use kernel::{BackendDefaults, BuildError, CacheProbe, CostNode, CostTreeBuilder,
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use crate::{BuiltOp, OpDescription, OpLaunches};
-
-/// The layer's role in the candidate-block scheme (writes candidates, reads them, or neither).
-pub type CandidateRole = DeepseekV41CandidateRole;
 
 /// Indexer geometry.
 #[derive(Clone, Debug)]
@@ -63,7 +60,7 @@ fn index_output(name: &str, query: Tensor, top_k: u32) -> NewOutput {
 /// page.
 pub fn paged_token_indexer(name: &str, query: Tensor, weights: Tensor, indexer: &CompressedTokenIndexer, index_page_keys: u32) -> Tensor {
     let description = PagedTokenIndexerOpDescription {
-        config: DeepseekV41IndexerOpConfig {
+        config: PagedTokenIndexerOpConfig {
             gpu_name: dsl::gpu_name(),
             compress_ratio: indexer.compress_ratio,
             num_heads: indexer.heads.clone(),
@@ -83,7 +80,7 @@ pub fn paged_token_indexer(name: &str, query: Tensor, weights: Tensor, indexer: 
 }
 
 struct PagedTokenIndexerOpDescription {
-    config: DeepseekV41IndexerOpConfig,
+    config: PagedTokenIndexerOpConfig,
 }
 
 impl OpDescription for PagedTokenIndexerOpDescription {
@@ -97,20 +94,20 @@ impl OpDescription for PagedTokenIndexerOpDescription {
         config.topk_prefill_backends = backend_defaults.backends_for::<DsaTopkPrefillSpec>(call_name, None)?;
         config.topk_decode_backends = backend_defaults.backends_for::<SparseIndexerTopkSpec>(call_name, None)?;
         config.elementwise_backends = backend_defaults.backends_for::<ElementwiseSpec>(call_name, None)?;
-        Ok(Box::new(BuiltPagedTokenIndexerOp { op: DeepseekV41IndexerOp::build(name, DeepseekV41IndexerOp::resolve(&config), bridge)?, compress_ratio: config.compress_ratio }))
+        Ok(Box::new(BuiltPagedTokenIndexerOp { op: PagedTokenIndexerOp::build(name, PagedTokenIndexerOp::resolve(&config), bridge)?, compress_ratio: config.compress_ratio }))
     }
 }
 
 struct BuiltPagedTokenIndexerOp {
-    op: DeepseekV41IndexerOp,
+    op: PagedTokenIndexerOp,
     compress_ratio: u32,
 }
 
 impl BuiltPagedTokenIndexerOp {
-    /// Launches of each slot, in the order `DeepseekV41IndexerOp::compile` creates slots; empty means no launch.
+    /// Launches of each slot, in the order `PagedTokenIndexerOp::compile` creates slots; empty means no launch.
     fn launches(&self, batch: &IterationBatch) -> Vec<OpLaunches> {
         let (prefill_query_context_pairs, decode_kv_lens) = split_requests(batch);
-        let work = derive_work(&DeepseekV41IndexerOpInput { prefill_query_context_pairs, decode_kv_lens }, self.compress_ratio);
+        let work = derive_work(&PagedTokenIndexerOpInput { prefill_query_context_pairs, decode_kv_lens }, self.compress_ratio);
         let copy = |input: ElementwiseKernelInput| OpLaunches::of((input.num_tokens > 0).then_some(input));
         let mut slots = vec![
             copy(work.prefill_k_gather),
@@ -134,10 +131,10 @@ impl BuiltOp for BuiltPagedTokenIndexerOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let input = if active {
             let (prefill_query_context_pairs, decode_kv_lens) = split_requests(batch);
-            DeepseekV41IndexerOpInput { prefill_query_context_pairs, decode_kv_lens }
+            PagedTokenIndexerOpInput { prefill_query_context_pairs, decode_kv_lens }
         } else {
             // Not executed: for empty input this composite op writes zero in every slot without timing; Inputs record an empty step.
-            DeepseekV41IndexerOpInput::default()
+            PagedTokenIndexerOpInput::default()
         };
         self.op.eval(&input, evaluator);
     }
@@ -154,7 +151,7 @@ impl BuiltOp for BuiltPagedTokenIndexerOp {
 pub fn chunked_token_indexer(name: &str, query: Tensor, weights: Tensor, indexer: &CompressedTokenIndexer, schedule: &ChunkedIndexerSchedule,
     decode_rows: RowCountSource) -> Tensor {
     let description = ChunkedTokenIndexerOpDescription {
-        config: DeepseekV41DeepInferIndexerOpConfig {
+        config: ChunkedTokenIndexerOpConfig {
             gpu_name: dsl::gpu_name(),
             compress_ratio: indexer.compress_ratio,
             num_heads: indexer.heads.clone(),
@@ -179,7 +176,7 @@ pub fn chunked_token_indexer(name: &str, query: Tensor, weights: Tensor, indexer
 }
 
 struct ChunkedTokenIndexerOpDescription {
-    config: DeepseekV41DeepInferIndexerOpConfig,
+    config: ChunkedTokenIndexerOpConfig,
     decode_rows: RowCountSource,
 }
 
@@ -194,9 +191,9 @@ impl OpDescription for ChunkedTokenIndexerOpDescription {
         config.candidate_block_max_backends = backend_defaults.backends_for::<CandidateBlockMaxSpec>(call_name, None)?;
         config.topk_backends = backend_defaults.backends_for::<DeepSelectTopkSpec>(call_name, None)?;
         config.decode_logits_backends = backend_defaults.backends_for::<DsaPagedMqaLogitsDecodeSpec>(call_name, None)?;
-        let shape = DeepseekV41DeepInferIndexerOp::resolve(&config);
+        let shape = ChunkedTokenIndexerOp::resolve(&config);
         Ok(Box::new(BuiltChunkedTokenIndexerOp {
-            op: DeepseekV41DeepInferIndexerOp::build(name, shape.clone(), bridge)?,
+            op: ChunkedTokenIndexerOp::build(name, shape.clone(), bridge)?,
             shape,
             decode_rows: self.decode_rows,
         }))
@@ -204,17 +201,17 @@ impl OpDescription for ChunkedTokenIndexerOpDescription {
 }
 
 struct BuiltChunkedTokenIndexerOp {
-    op: DeepseekV41DeepInferIndexerOp,
-    shape: DeepseekV41DeepInferIndexerOpResolved,
+    op: ChunkedTokenIndexerOp,
+    shape: ChunkedTokenIndexerOpResolved,
     decode_rows: RowCountSource,
 }
 
 impl BuiltChunkedTokenIndexerOp {
-    /// Each slot's launches, in `DeepseekV41DeepInferIndexerOp::compile`'s slot order; empty means none. Prefill has one per chunk, decode
+    /// Each slot's launches, in `ChunkedTokenIndexerOp::compile`'s slot order; empty means none. Prefill has one per chunk, decode
     /// one.
     fn launches(&self, batch: &IterationBatch) -> Vec<Vec<SlotInput>> {
         let (prefill_query_context_pairs, decode_kv_lens) = split_requests(batch);
-        let input = DeepseekV41DeepInferIndexerOpInput { prefill_query_context_pairs, decode_kv_lens, decode_rows: batch.resolve_row_count(self.decode_rows) };
+        let input = ChunkedTokenIndexerOpInput { prefill_query_context_pairs, decode_kv_lens, decode_rows: batch.resolve_row_count(self.decode_rows) };
         let (op, shape) = (&self.op, &self.shape);
         let chunks: Vec<ChunkWork> = chunk_plan(&input.prefill_query_context_pairs, shape.chunk_rows).iter()
             .map(|pieces| ChunkWork::new(pieces, shape.compress_ratio, shape.candidate_tokens))
@@ -248,10 +245,10 @@ impl BuiltOp for BuiltChunkedTokenIndexerOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let input = if active {
             let (prefill_query_context_pairs, decode_kv_lens) = split_requests(batch);
-            DeepseekV41DeepInferIndexerOpInput { prefill_query_context_pairs, decode_kv_lens, decode_rows: batch.resolve_row_count(self.decode_rows) }
+            ChunkedTokenIndexerOpInput { prefill_query_context_pairs, decode_kv_lens, decode_rows: batch.resolve_row_count(self.decode_rows) }
         } else {
             // Not executed: for empty input this composite op writes zero in every slot without timing; Inputs record an empty step.
-            DeepseekV41DeepInferIndexerOpInput::default()
+            ChunkedTokenIndexerOpInput::default()
         };
         self.op.eval(&input, evaluator);
     }

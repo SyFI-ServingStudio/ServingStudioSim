@@ -40,6 +40,7 @@
 
 use std::sync::Arc;
 
+use crate::compound::vllm_prefill_chunks::VLLM_INDEXER_MAX_LOGITS_MB;
 use crate::elementwise::byte_rate_placeholder_shape;
 
 use kernel::bridge::DType;
@@ -71,7 +72,7 @@ const INDEX_KEY_BYTES: u32 = 132;
 /// the query axis, `elems / keys` queries per call; the keys are gathered
 /// once (`skip_kv_gather` for every later sub-chunk). A 2048-token chunk
 /// splits past 65536 compressed keys.
-const INDEXER_MAX_LOGITS_ELEMS: u32 = 512 * 1024 * 1024 / 4;
+const INDEXER_MAX_LOGITS_ELEMS: u32 = (VLLM_INDEXER_MAX_LOGITS_MB << 20) / 4;
 
 /// Row stride of the measured decode top-k. With random scores it only spaces
 /// the rows, so it is not the deployment's logits width (`sparse_indexer_topk`).
@@ -79,7 +80,7 @@ const TOPK_ROW_STRIDE: u32 = 65536;
 
 /// Where a layer sits in the layer-20 candidate-block scheme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeepseekV41CandidateRole {
+pub enum CandidateRole {
     None,
     /// Layer 20: scores blocks and stores the top candidate blocks.
     Writer,
@@ -88,7 +89,7 @@ pub enum DeepseekV41CandidateRole {
 }
 
 #[derive(Clone, Debug)]
-pub struct DeepseekV41IndexerOpConfig {
+pub struct PagedTokenIndexerOpConfig {
     pub gpu_name: String,
     /// The index source's compress ratio (1 or 2).
     pub compress_ratio: u32,
@@ -100,7 +101,7 @@ pub struct DeepseekV41IndexerOpConfig {
     pub page_block_size: u32,
     /// The model's `max_model_len`; the indexer sees `max_model_len / ratio`.
     pub max_model_len: u32,
-    pub candidate: DeepseekV41CandidateRole,
+    pub candidate: CandidateRole,
     pub logits_prefill_backends: Vec<&'static str>,
     pub logits_decode_backends: Vec<&'static str>,
     pub topk_prefill_backends: Vec<&'static str>,
@@ -110,7 +111,7 @@ pub struct DeepseekV41IndexerOpConfig {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct DeepseekV41IndexerOpInput {
+pub struct PagedTokenIndexerOpInput {
     /// `(query_len, context_len)` per prefill request.
     pub prefill_query_context_pairs: Vec<(u32, u32)>,
     /// Resident KV length before each one-token decode row.
@@ -118,7 +119,7 @@ pub struct DeepseekV41IndexerOpInput {
 }
 
 #[derive(Clone, Debug)]
-pub struct DeepseekV41IndexerOpResolved {
+pub struct PagedTokenIndexerOpResolved {
     pub prefill_k_gather: ElementwiseKernelConfig,
     pub prefill_logits: DsaMqaLogitsPrefillKernelConfig,
     pub prefill_topk: DsaTopkPrefillKernelConfig,
@@ -128,7 +129,7 @@ pub struct DeepseekV41IndexerOpResolved {
     pub compress_ratio: u32,
 }
 
-pub struct DeepseekV41IndexerOp {
+pub struct PagedTokenIndexerOp {
     pub name: String,
     pub prefill_k_gather: Arc<ElementwiseKernel>,
     pub prefill_logits: Arc<DsaMqaLogitsPrefillKernel>,
@@ -142,9 +143,9 @@ pub struct DeepseekV41IndexerOp {
     compress_ratio: u32,
 }
 
-impl DeepseekV41IndexerOp {
+impl PagedTokenIndexerOp {
     /// Pure config expansion into the six sub-kernel configs.
-    pub fn resolve(cfg: &DeepseekV41IndexerOpConfig) -> DeepseekV41IndexerOpResolved {
+    pub fn resolve(cfg: &PagedTokenIndexerOpConfig) -> PagedTokenIndexerOpResolved {
         assert!(
             matches!(cfg.compress_ratio, 1 | 2),
             "V4.1 index sources are ratio 1 or 2, got {}",
@@ -164,7 +165,7 @@ impl DeepseekV41IndexerOp {
                 output_bytes_per_token: output.into(),
             }
         };
-        DeepseekV41IndexerOpResolved {
+        PagedTokenIndexerOpResolved {
             prefill_k_gather: elementwise(INDEX_KEY_BYTES, INDEX_KEY_BYTES),
             prefill_logits: DsaMqaLogitsPrefillKernelConfig {
                 backends: cfg.logits_prefill_backends.clone(),
@@ -210,14 +211,14 @@ impl DeepseekV41IndexerOp {
                 clean_logits: false,
             },
             candidates: match cfg.candidate {
-                DeepseekV41CandidateRole::None => None,
+                CandidateRole::None => None,
                 // Block scores read the logits once; the candidate top-k and
                 // store are small next to that read.
-                DeepseekV41CandidateRole::Writer => {
+                CandidateRole::Writer => {
                     Some(elementwise(LOGIT_TILE_BYTES, READ_TILE_OUTPUT_BYTES))
                 }
                 // The mask rewrites non-candidate logits in place.
-                DeepseekV41CandidateRole::Consumer => {
+                CandidateRole::Consumer => {
                     Some(elementwise(LOGIT_TILE_BYTES, LOGIT_TILE_BYTES))
                 }
             },
@@ -238,7 +239,7 @@ impl DeepseekV41IndexerOp {
 
     pub fn build(
         name: String,
-        resolved: DeepseekV41IndexerOpResolved,
+        resolved: PagedTokenIndexerOpResolved,
         bridge: &PerfApiBridge,
     ) -> Result<Self, BuildError> {
         let slot = |suffix: &str| format!("{name}.{suffix}");
@@ -300,7 +301,7 @@ impl DeepseekV41IndexerOp {
         CostNode::Sum(leaves)
     }
 
-    pub fn eval(&self, input: &DeepseekV41IndexerOpInput, ev: &mut Evaluator) {
+    pub fn eval(&self, input: &PagedTokenIndexerOpInput, ev: &mut Evaluator) {
         let work = derive_work(input, self.compress_ratio);
 
         push(&self.prefill_k_gather, work.prefill_k_gather, ev);
@@ -405,7 +406,7 @@ fn tiles(bytes: u64) -> u32 {
 /// - Decode rows collapse to one uniform `(batch, mean compressed context)`
 ///   cell: the paged kernel's scheduler splits the summed context evenly over
 ///   SMs, so total work follows the sum, which the mean preserves.
-pub(crate) fn derive_work(input: &DeepseekV41IndexerOpInput, ratio: u32) -> IndexerWork {
+pub(crate) fn derive_work(input: &PagedTokenIndexerOpInput, ratio: u32) -> IndexerWork {
     let topk_output = u64::from(512_u32 * 4);
     let mut gathered_keys = 0_u32;
     let mut prefill_logits = Vec::with_capacity(input.prefill_query_context_pairs.len());
@@ -482,10 +483,10 @@ pub(crate) fn derive_work(input: &DeepseekV41IndexerOpInput, ratio: u32) -> Inde
 
 #[cfg(test)]
 mod tests {
-    use crate::compound::deepseek_v41_indexer::*;
+    use crate::compound::paged_token_indexer::*;
 
-    fn cfg(ratio: u32, candidate: DeepseekV41CandidateRole) -> DeepseekV41IndexerOpConfig {
-        DeepseekV41IndexerOpConfig {
+    fn cfg(ratio: u32, candidate: CandidateRole) -> PagedTokenIndexerOpConfig {
+        PagedTokenIndexerOpConfig {
             gpu_name: "NVIDIA B200".into(),
             compress_ratio: ratio,
             num_heads: 32.into(),
@@ -505,7 +506,7 @@ mod tests {
     #[test]
     fn decode_rows_collapse_to_mean_compressed_context_and_prefill_stays_per_request() {
         let work = derive_work(
-            &DeepseekV41IndexerOpInput {
+            &PagedTokenIndexerOpInput {
                 prefill_query_context_pairs: vec![(128, 128), (3, 1000)],
                 decode_kv_lens: vec![1303, 4243],
             },
@@ -531,7 +532,7 @@ mod tests {
     fn prefill_logits_past_the_budget_split_on_the_query_axis() {
         let shapes = |queries, context, ratio| {
             derive_work(
-                &DeepseekV41IndexerOpInput {
+                &PagedTokenIndexerOpInput {
                     prefill_query_context_pairs: vec![(queries, context)],
                     decode_kv_lens: vec![],
                 },
@@ -553,13 +554,13 @@ mod tests {
 
     #[test]
     fn ratio_sets_index_domain_and_page_block_and_roles_add_one_leaf() {
-        let r2 = DeepseekV41IndexerOp::resolve(&cfg(2, DeepseekV41CandidateRole::None));
+        let r2 = PagedTokenIndexerOp::resolve(&cfg(2, CandidateRole::None));
         assert_eq!(
             (r2.decode_logits.max_model_len.get(), r2.decode_logits.block_size),
             (65_536, 64)
         );
         assert!(r2.candidates.is_none());
-        let r1 = DeepseekV41IndexerOp::resolve(&cfg(1, DeepseekV41CandidateRole::Consumer));
+        let r1 = PagedTokenIndexerOp::resolve(&cfg(1, CandidateRole::Consumer));
         assert_eq!(
             (r1.decode_logits.max_model_len.get(), r1.decode_logits.block_size),
             (131_072, 128)
@@ -572,7 +573,7 @@ mod tests {
 
     #[test]
     fn high_fan_in_placeholders_stream_the_same_bytes_evenly() {
-        let r = DeepseekV41IndexerOp::resolve(&cfg(2, DeepseekV41CandidateRole::Writer));
+        let r = PagedTokenIndexerOp::resolve(&cfg(2, CandidateRole::Writer));
         let candidates = r.candidates.unwrap();
         assert_eq!(candidates.input_bytes_per_token.get(), 2050);
         assert_eq!(candidates.output_bytes_per_token.get(), 2050);
@@ -583,7 +584,7 @@ mod tests {
         let topk = |rows: usize| {
             let mut decode_kv_lens = vec![1999; rows - 1];
             decode_kv_lens.push(9999);
-            let input = DeepseekV41IndexerOpInput { prefill_query_context_pairs: vec![], decode_kv_lens };
+            let input = PagedTokenIndexerOpInput { prefill_query_context_pairs: vec![], decode_kv_lens };
             derive_work(&input, 1).decode_topk.unwrap()
         };
         assert!(runs_cooperative(&topk(64)) && topk(64).context_len == 10_000);

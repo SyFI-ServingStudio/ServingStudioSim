@@ -773,3 +773,18 @@ fn layer_fold_key(recording: &Recording, op_fold_keys: &[String], tree_scopes: &
             call.predicates, scopes, call.include_in_total, call.batch_path)
     }).collect()
 }
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::*;
+
+    /// Catches a repeat that is dropped, or added instead of multiplied, on the way down to its slots.
+    #[test]
+    fn nested_repeats_multiply_and_siblings_keep_their_own() {
+        let scale = |n, child| CostNode::Scale { n, child: Box::new(child) };
+        let tree = CostNode::Sum(vec![CostNode::Leaf(0), scale(3, CostNode::Sum(vec![CostNode::Leaf(1), scale(5, CostNode::Leaf(2))])), CostNode::Leaf(3)]);
+        let mut repeats = [0; 4];
+        write_repeats(&tree, 1, &mut repeats);
+        assert_eq!(repeats, [1, 3, 15, 1]);
+    }
+}

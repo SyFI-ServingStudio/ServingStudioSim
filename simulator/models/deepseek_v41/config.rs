@@ -1,6 +1,6 @@
 //! The DeepSeek-V4.1-Flash checkpoint config and what each layer is.
 use model_shared::spec::ModelSpec;
-use op::compound::deepseek_v41_indexer::DeepseekV41CandidateRole;
+use op::compound::paged_token_indexer::CandidateRole;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::path::Path;
@@ -34,7 +34,7 @@ pub struct DeepseekV41AttentionLayer {
     pub compress_ratio: u32,
     pub kv_source: bool,
     pub index: DeepseekV41IndexRole,
-    pub candidate: DeepseekV41CandidateRole,
+    pub candidate: CandidateRole,
 }
 
 pub(crate) const ARCH_KIND: &str = "deepseek_v41_vllm";
@@ -317,11 +317,11 @@ impl DeepseekV41ModelCfg {
                     (true, false) => DeepseekV41IndexRole::NonOwner,
                 },
                 candidate: if layer == self.candidate_source_layer_id {
-                    DeepseekV41CandidateRole::Writer
+                    CandidateRole::Writer
                 } else if index_source && !kv_source {
-                    DeepseekV41CandidateRole::Consumer
+                    CandidateRole::Consumer
                 } else {
-                    DeepseekV41CandidateRole::None
+                    CandidateRole::None
                 },
             },
             engram,
@@ -338,7 +338,7 @@ impl DeepseekV41ModelCfg {
 pub fn mark_deepinfer_schedules(layers: &mut [(u32, LayerKind)]) {
     if let Some((_, kind)) = layers
         .iter_mut()
-        .find(|(_, kind)| kind.attention.candidate == DeepseekV41CandidateRole::Consumer)
+        .find(|(_, kind)| kind.attention.candidate == CandidateRole::Consumer)
     {
         kind.candidate_metadata = true;
     }
@@ -346,7 +346,7 @@ pub fn mark_deepinfer_schedules(layers: &mut [(u32, LayerKind)]) {
     for (_, kind) in layers.iter_mut() {
         let a = &kind.attention;
         if a.index != DeepseekV41IndexRole::None
-            && a.candidate != DeepseekV41CandidateRole::Consumer
+            && a.candidate != CandidateRole::Consumer
             && !seen.contains(&a.compress_ratio)
         {
             seen.push(a.compress_ratio);
@@ -481,11 +481,11 @@ mod tests {
                 (true, false) => DeepseekV41IndexRole::NonOwner,
             },
             candidate: if layer == CANDIDATE_WRITER_LAYER {
-                DeepseekV41CandidateRole::Writer
+                CandidateRole::Writer
             } else if index_source && !kv_source {
-                DeepseekV41CandidateRole::Consumer
+                CandidateRole::Consumer
             } else {
-                DeepseekV41CandidateRole::None
+                CandidateRole::None
             },
         }
     }
@@ -509,12 +509,12 @@ mod tests {
         assert_eq!(production_layer(14).index, DeepseekV41IndexRole::Owner);
         assert_eq!(
             production_layer(20).candidate,
-            DeepseekV41CandidateRole::Writer
+            CandidateRole::Writer
         );
         assert_eq!(production_layer(28).index, DeepseekV41IndexRole::NonOwner);
         assert_eq!(
             production_layer(28).candidate,
-            DeepseekV41CandidateRole::Consumer
+            CandidateRole::Consumer
         );
         assert_eq!(production_layer(21).index, DeepseekV41IndexRole::None);
     }

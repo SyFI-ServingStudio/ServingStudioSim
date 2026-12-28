@@ -725,7 +725,7 @@ mod tests {
     use model_testing::test_support::config_file;
     use model_shared::spec::ModelSpec;
     use crate::config::{LayerKind, mark_deepinfer_schedules};
-    use op::compound::deepseek_v41_indexer::DeepseekV41CandidateRole;
+    use op::compound::paged_token_indexer::CandidateRole;
 
     const CONFIG: &str = "deepseek_v41_flash.json";
 
@@ -836,7 +836,7 @@ mod tests {
         };
         assert_eq!(with(&|kind| kind.candidate_metadata), [24]);
         assert_eq!(
-            with(&|kind| kind.attention.candidate == DeepseekV41CandidateRole::Consumer),
+            with(&|kind| kind.attention.candidate == CandidateRole::Consumer),
             [24, 28, 32, 36]
         );
     }

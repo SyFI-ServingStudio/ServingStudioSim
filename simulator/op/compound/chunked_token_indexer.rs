@@ -55,7 +55,7 @@
 
 use std::sync::Arc;
 
-use crate::compound::deepseek_v41_indexer::DeepseekV41CandidateRole;
+use crate::compound::paged_token_indexer::CandidateRole;
 use kernel::bridge::DType;
 use kernel::kernels::{
     CandidateBlockMaxKernel, CandidateBlockMaxKernelConfig, CandidateBlockMaxKernelInput,
@@ -87,14 +87,14 @@ const LOGITS_MEMORY_LIMIT: u64 = 10 << 30;
 const LOGIT_BYTES: u64 = 2;
 
 #[derive(Clone, Debug)]
-pub struct DeepseekV41DeepInferIndexerOpConfig {
+pub struct ChunkedTokenIndexerOpConfig {
     pub gpu_name: String,
     /// The index source's compress ratio (1 or 2).
     pub compress_ratio: u32,
     pub num_heads: Dim,
     pub head_dim: Dim,
     pub index_topk: u32,
-    pub candidate: DeepseekV41CandidateRole,
+    pub candidate: CandidateRole,
     /// The candidate consumer that builds the step's sparse schedule.
     pub candidate_metadata: bool,
     /// Candidate blocks per row and tokens per block before compression.
@@ -116,7 +116,7 @@ pub struct DeepseekV41DeepInferIndexerOpConfig {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct DeepseekV41DeepInferIndexerOpInput {
+pub struct ChunkedTokenIndexerOpInput {
     /// `(query_len, context_len)` per prefill request, context including the
     /// query.
     pub prefill_query_context_pairs: Vec<(u32, u32)>,
@@ -128,7 +128,7 @@ pub struct DeepseekV41DeepInferIndexerOpInput {
 }
 
 #[derive(Clone, Debug)]
-pub struct DeepseekV41DeepInferIndexerOpResolved {
+pub struct ChunkedTokenIndexerOpResolved {
     pub compress_ratio: u32,
     /// Compressed tokens per candidate block (0 off the candidate scheme).
     pub candidate_block: u32,
@@ -148,7 +148,7 @@ pub struct DeepseekV41DeepInferIndexerOpResolved {
     pub decode_sparse_logits: Option<SparseMqaLogitsDecodeKernelConfig>,
 }
 
-pub struct DeepseekV41DeepInferIndexerOp {
+pub struct ChunkedTokenIndexerOp {
     pub name: String,
     pub dense_logits: Option<Arc<MqaLogitsPrefillChunkKernel>>,
     pub sparse_metadata: Option<Arc<SparseMqaLogitsMetadataKernel>>,
@@ -163,7 +163,7 @@ pub struct DeepseekV41DeepInferIndexerOp {
     pub decode_candidate_block_max: Option<Arc<CandidateBlockMaxKernel>>,
     pub decode_candidate_topk: Option<Arc<DeepSelectTopkKernel>>,
     pub decode_topk: Arc<DeepSelectTopkKernel>,
-    resolved: DeepseekV41DeepInferIndexerOpResolved,
+    resolved: ChunkedTokenIndexerOpResolved,
 }
 
 /// `compute_chunk_size = min(8192, LIMIT // psum_row_bytes // 8 * 8)`.
@@ -177,17 +177,17 @@ pub fn chunk_rows(row_width: u32) -> u32 {
     rows as u32
 }
 
-impl DeepseekV41DeepInferIndexerOp {
+impl ChunkedTokenIndexerOp {
     pub fn resolve(
-        cfg: &DeepseekV41DeepInferIndexerOpConfig,
-    ) -> DeepseekV41DeepInferIndexerOpResolved {
+        cfg: &ChunkedTokenIndexerOpConfig,
+    ) -> ChunkedTokenIndexerOpResolved {
         let ratio = cfg.compress_ratio;
         assert!(
             matches!(ratio, 1 | 2),
             "V4.1 index sources are ratio 1 or 2, got {ratio}"
         );
-        let consumer = cfg.candidate == DeepseekV41CandidateRole::Consumer;
-        let writer = cfg.candidate == DeepseekV41CandidateRole::Writer;
+        let consumer = cfg.candidate == CandidateRole::Consumer;
+        let writer = cfg.candidate == CandidateRole::Writer;
         assert!(
             !cfg.candidate_metadata || consumer,
             "only a candidate consumer builds the sparse schedule"
@@ -220,7 +220,7 @@ impl DeepseekV41DeepInferIndexerOp {
             dtype: DType::Bf16,
             max_row_len,
         };
-        DeepseekV41DeepInferIndexerOpResolved {
+        ChunkedTokenIndexerOpResolved {
             compress_ratio: ratio,
             candidate_block,
             candidate_tokens,
@@ -332,7 +332,7 @@ impl DeepseekV41DeepInferIndexerOp {
 
     pub fn build(
         name: String,
-        resolved: DeepseekV41DeepInferIndexerOpResolved,
+        resolved: ChunkedTokenIndexerOpResolved,
         bridge: &PerfApiBridge,
     ) -> Result<Self, BuildError> {
         let slot = |suffix: &str| format!("{name}.{suffix}");
@@ -452,7 +452,7 @@ impl DeepseekV41DeepInferIndexerOp {
         CostNode::Sum(leaves)
     }
 
-    pub fn eval(&self, input: &DeepseekV41DeepInferIndexerOpInput, ev: &mut Evaluator) {
+    pub fn eval(&self, input: &ChunkedTokenIndexerOpInput, ev: &mut Evaluator) {
         let r = &self.resolved;
         let chunks: Vec<ChunkWork> = chunk_plan(&input.prefill_query_context_pairs, r.chunk_rows)
             .iter()
@@ -571,7 +571,7 @@ impl DeepseekV41DeepInferIndexerOp {
     }
 
     /// The decode leaves, in [`Self::compile`] order; zero without decode rows.
-    fn eval_decode(&self, input: &DeepseekV41DeepInferIndexerOpInput, ev: &mut Evaluator) {
+    fn eval_decode(&self, input: &ChunkedTokenIndexerOpInput, ev: &mut Evaluator) {
         let r = &self.resolved;
         let work = decode_work(input, r);
         macro_rules! push {
@@ -658,8 +658,8 @@ impl DecodeWork {
 }
 
 pub(crate) fn decode_work(
-    input: &DeepseekV41DeepInferIndexerOpInput,
-    r: &DeepseekV41DeepInferIndexerOpResolved,
+    input: &ChunkedTokenIndexerOpInput,
+    r: &ChunkedTokenIndexerOpResolved,
 ) -> Option<DecodeWork> {
     let live = input.decode_kv_lens.len() as u64;
     if live == 0 {
@@ -812,7 +812,7 @@ fn capped_floor_sum(n: u64, r: u64, cap: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use crate::compound::deepseek_v41_deepinfer_indexer::*;
+    use crate::compound::chunked_token_indexer::*;
 
     /// Catches a key count or window rounding that drifts from the lane's
     /// per-layer call list (`indexer.txt`, 4096-token requests at 131072).

@@ -48,12 +48,12 @@ use kernel::{
     SlotInput,
 };
 
-const OP_KIND: &str = "glm53_kpool_sparse_mla";
+const OP_KIND: &str = "kpool_sparse_mla";
 const SLOT_SUFFIXES: [&str; 3] = ["index_remap", "prefill", "decode"];
 
 /// Static identity expanded into the three L1 kernel configurations.
 #[derive(Clone, Debug)]
-pub struct Glm53KpoolSparseMlaConfig {
+pub struct KpoolSparseMlaConfig {
     pub sparse_attention_backends: Vec<&'static str>,
     pub index_remap_backends: Vec<&'static str>,
     pub gpu_name: String,
@@ -80,7 +80,7 @@ pub struct Glm53KpoolSparseMlaConfig {
 
 /// Per-rank inputs for one logical sparse MLA call.
 #[derive(Clone, Debug, Default)]
-pub struct Glm53KpoolSparseMlaInput {
+pub struct KpoolSparseMlaInput {
     /// `(append, prefix + append)` per prefill request.
     pub prefill_query_cache_pairs: Vec<(u32, u32)>,
     /// One KV length per decode request, including the token being decoded.
@@ -90,7 +90,7 @@ pub struct Glm53KpoolSparseMlaInput {
     pub decode_remap_elsewhere: bool,
 }
 
-pub struct Glm53KpoolSparseMlaOp {
+pub struct KpoolSparseMlaOp {
     pub name: String,
     pub index_remap: Arc<DsaSparseIndexRemapKernel>,
     pub prefill: Arc<DsaSparseMlaAttentionKernel>,
@@ -104,16 +104,16 @@ pub struct Glm53KpoolSparseMlaOp {
 
 /// The three L1 configurations one op identity expands into.
 #[derive(Clone, Debug)]
-pub struct Glm53KpoolSparseMlaResolved {
+pub struct KpoolSparseMlaResolved {
     pub index_remap: DsaSparseIndexRemapKernelConfig,
     pub prefill: DsaSparseMlaAttentionKernelConfig,
     pub decode: DsaSparseMlaAttentionKernelConfig,
 }
 
-impl Glm53KpoolSparseMlaOp {
+impl KpoolSparseMlaOp {
     pub fn resolve_config(
-        cfg: &Glm53KpoolSparseMlaConfig,
-    ) -> Result<Glm53KpoolSparseMlaResolved, BuildError> {
+        cfg: &KpoolSparseMlaConfig,
+    ) -> Result<KpoolSparseMlaResolved, BuildError> {
         if cfg.index_topk == 0 || cfg.index_kpool == 0 {
             return Err(fit_failed("index_topk and index_kpool must be positive"));
         }
@@ -156,7 +156,7 @@ impl Glm53KpoolSparseMlaOp {
             "clustered_pages" => "clustered_blocks",
             other => other,
         };
-        Ok(Glm53KpoolSparseMlaResolved {
+        Ok(KpoolSparseMlaResolved {
             index_remap: DsaSparseIndexRemapKernelConfig {
                 backends: cfg.index_remap_backends.clone(),
                 gpu_name: cfg.gpu_name.clone(),
@@ -178,7 +178,7 @@ impl Glm53KpoolSparseMlaOp {
 
     pub fn build(
         name: String,
-        cfg: Glm53KpoolSparseMlaConfig,
+        cfg: KpoolSparseMlaConfig,
         bridge: &PerfApiBridge,
     ) -> Result<Self, BuildError> {
         let resolved = Self::resolve_config(&cfg)?;
@@ -223,7 +223,7 @@ impl Glm53KpoolSparseMlaOp {
     }
 
     /// What each slot launches.
-    pub fn launches(&self, input: &Glm53KpoolSparseMlaInput) -> Glm53KpoolSparseMlaLaunches {
+    pub fn launches(&self, input: &KpoolSparseMlaInput) -> KpoolSparseMlaLaunches {
         derive_shape(
             input,
             self.index_topk,
@@ -231,11 +231,11 @@ impl Glm53KpoolSparseMlaOp {
             self.selected_k,
             self.max_prefill_rows,
         )
-        .unwrap_or_else(|reason| panic!("invalid Glm53KpoolSparseMlaInput: {reason}"))
+        .unwrap_or_else(|reason| panic!("invalid KpoolSparseMlaInput: {reason}"))
     }
 
     /// Push the three slots in compile order (INV-2).
-    pub fn eval(&self, input: &Glm53KpoolSparseMlaInput, ev: &mut Evaluator) {
+    pub fn eval(&self, input: &KpoolSparseMlaInput, ev: &mut Evaluator) {
         let launches = self.launches(input);
         let remap = launches.remap.as_ref();
         ev.push(
@@ -256,7 +256,7 @@ impl Glm53KpoolSparseMlaOp {
     /// Write zeros, recording the Inputs a running op would.
     pub fn eval_inactive(
         &self,
-        input: impl FnOnce() -> Glm53KpoolSparseMlaInput,
+        input: impl FnOnce() -> KpoolSparseMlaInput,
         ev: &mut Evaluator,
     ) {
         // Planned once, and only when Inputs are recorded.
@@ -270,7 +270,7 @@ impl Glm53KpoolSparseMlaOp {
     }
 }
 
-pub struct Glm53KpoolSparseMlaLaunches {
+pub struct KpoolSparseMlaLaunches {
     pub remap: Option<DsaSparseIndexRemapKernelInput>,
     /// The attention launches of a prefill-bearing iteration: all rows, in
     /// order, split at the backend's per-launch row limit.
@@ -279,9 +279,9 @@ pub struct Glm53KpoolSparseMlaLaunches {
     pub decode: Option<DsaSparseMlaAttentionKernelInput>,
 }
 
-impl Glm53KpoolSparseMlaLaunches {
+impl KpoolSparseMlaLaunches {
     /// The Input slot number `slot` records.
-    fn slot_input(&self, slot: usize, input: &Glm53KpoolSparseMlaInput) -> SlotInput {
+    fn slot_input(&self, slot: usize, input: &KpoolSparseMlaInput) -> SlotInput {
         match slot {
             0 => self
                 .remap
@@ -421,12 +421,12 @@ impl LaunchPlan {
 }
 
 fn derive_shape(
-    input: &Glm53KpoolSparseMlaInput,
+    input: &KpoolSparseMlaInput,
     index_topk: u32,
     index_kpool: u32,
     selected_k: u32,
     max_prefill_rows: Option<u32>,
-) -> Result<Glm53KpoolSparseMlaLaunches, String> {
+) -> Result<KpoolSparseMlaLaunches, String> {
     let mut num_rows: u64 = 0;
     let mut total_valid_count: u64 = 0;
     let mut plan = LaunchPlan {
@@ -495,7 +495,7 @@ fn derive_shape(
     } else {
         (num_rows, total_valid_count)
     };
-    Ok(Glm53KpoolSparseMlaLaunches {
+    Ok(KpoolSparseMlaLaunches {
         prefill,
         remap: (remap_rows > 0).then_some(DsaSparseIndexRemapKernelInput {
             num_queries: remap_rows,
@@ -515,10 +515,10 @@ fn fit_failed(reason: impl Into<String>) -> BuildError {
 
 #[cfg(test)]
 mod tests {
-    use crate::compound::glm53_kpool_sparse_mla::*;
+    use crate::compound::kpool_sparse_mla::*;
 
-    pub(crate) fn cfg() -> Glm53KpoolSparseMlaConfig {
-        Glm53KpoolSparseMlaConfig {
+    pub(crate) fn cfg() -> KpoolSparseMlaConfig {
+        KpoolSparseMlaConfig {
             sparse_attention_backends: vec!["flashinfer_trtllm_fp8"],
             index_remap_backends: vec!["vllm_triton"],
             gpu_name: "NVIDIA B200".to_string(),
@@ -543,7 +543,7 @@ mod tests {
 
     #[test]
     fn resolves_pooled_decode_causal_prefill_and_2176_remap() {
-        let resolved = Glm53KpoolSparseMlaOp::resolve_config(&cfg()).unwrap();
+        let resolved = KpoolSparseMlaOp::resolve_config(&cfg()).unwrap();
         assert_eq!(
             resolved.decode.valid_counts_pattern,
             ValidCountsPattern::PooledUniformFull {
@@ -595,7 +595,7 @@ mod tests {
 
     #[test]
     fn mixed_batch_runs_every_row_through_one_prefill_query() {
-        let input = Glm53KpoolSparseMlaInput {
+        let input = KpoolSparseMlaInput {
             prefill_query_cache_pairs: vec![(3, 5)],
             decode_context_lens: vec![1000, 4003],
             ..Default::default()
@@ -617,7 +617,7 @@ mod tests {
 
     #[test]
     fn decode_only_batch_collapses_decode_to_max() {
-        let input = Glm53KpoolSparseMlaInput {
+        let input = KpoolSparseMlaInput {
             prefill_query_cache_pairs: Vec::new(),
             decode_context_lens: vec![1000, 4003],
             ..Default::default()
@@ -631,7 +631,7 @@ mod tests {
     #[test]
     fn single_prefill_keeps_its_own_ramp() {
         // A lone prefill below the cap is its own exact CausalTail shape.
-        let input = Glm53KpoolSparseMlaInput {
+        let input = KpoolSparseMlaInput {
             prefill_query_cache_pairs: vec![(1000, 1500)],
             decode_context_lens: Vec::new(),
             ..Default::default()
@@ -652,7 +652,7 @@ mod tests {
         // 1..=32768 and 32769..=65536. Each reads fewer slots than the
         // smallest 32,768-row ramp, so both encode at S = Q, as a lone 32k
         // prompt does.
-        let input = Glm53KpoolSparseMlaInput {
+        let input = KpoolSparseMlaInput {
             prefill_query_cache_pairs: vec![(65536, 65536)],
             decode_context_lens: Vec::new(),
             ..Default::default()
@@ -670,7 +670,7 @@ mod tests {
             pooled_valid_total(1, 65536, 2048, 4)
         );
         // Under the limit nothing splits.
-        let small = Glm53KpoolSparseMlaInput {
+        let small = KpoolSparseMlaInput {
             prefill_query_cache_pairs: vec![(8192, 8192)],
             decode_context_lens: vec![4000],
             ..Default::default()
@@ -691,7 +691,7 @@ mod tests {
     /// keeps the prefill rows, and the attention query is unchanged.
     #[test]
     fn decode_rows_written_elsewhere_leave_the_remap_slot() {
-        let mut input = Glm53KpoolSparseMlaInput {
+        let mut input = KpoolSparseMlaInput {
             prefill_query_cache_pairs: vec![(3, 5)],
             decode_context_lens: vec![1000, 1001, 4003],
             ..Default::default()
@@ -717,9 +717,9 @@ mod tests {
     #[test]
     fn empty_batch_has_no_remap_and_bad_pairs_fail() {
         let shape =
-            derive_shape(&Glm53KpoolSparseMlaInput::default(), 2048, 4, 2176, None).unwrap();
+            derive_shape(&KpoolSparseMlaInput::default(), 2048, 4, 2176, None).unwrap();
         assert!(shape.remap.is_none() && shape.decode.is_none() && shape.prefill.is_empty());
-        let bad = Glm53KpoolSparseMlaInput {
+        let bad = KpoolSparseMlaInput {
             prefill_query_cache_pairs: vec![(6, 5)],
             decode_context_lens: Vec::new(),
             ..Default::default()
@@ -731,7 +731,7 @@ mod tests {
     fn compile_mints_three_fixed_slots() {
         let bridge = PerfApiBridge::structure_only();
         bridge.enable_enumerate();
-        let op = Glm53KpoolSparseMlaOp::build("m.attn.sparse_mla".into(), cfg(), &bridge).unwrap();
+        let op = KpoolSparseMlaOp::build("m.attn.sparse_mla".into(), cfg(), &bridge).unwrap();
         let mut builder = CostTreeBuilder::new();
         let root = op.compile(&mut builder);
         let tree = builder.finish(root);

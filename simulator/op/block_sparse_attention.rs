@@ -8,7 +8,7 @@
 //!
 //! A decode request always runs rows_per_request rows (full-width even when verify is shortened); the model passes this kernel parameter.
 
-use crate::compound::deepseek_v41_deepinfer_indexer::{chunk_plan, chunk_rows};
+use crate::compound::chunked_token_indexer::{chunk_plan, chunk_rows};
 use crate::elementwise::byte_rate_placeholder_shape;
 use kernel::bridge::DType;
 use kernel::kernels::{

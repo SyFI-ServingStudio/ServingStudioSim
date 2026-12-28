@@ -2,12 +2,12 @@
 //! kernel choices and chunk loops that a single launch cannot express. The op signatures in [`super`] wrap them.
 
 pub mod batch_dispatch;
-pub mod deepseek_v41_deepinfer_indexer;
-pub mod deepseek_v41_indexer;
+pub mod chunked_token_indexer;
+pub mod paged_token_indexer;
 pub mod dspark_markov_step;
 pub mod flashinfer_attention;
 pub mod gdn_prefill;
-pub mod glm53_kpool_sparse_mla;
+pub mod kpool_sparse_mla;
 pub mod mega_moe_balanced;
 pub mod mhc_terminal_post;
 pub mod moe_p2p;
