@@ -17,10 +17,10 @@ use kernel::kernels::{
     QnormRopeKvInsertKernelInput, QnormRopeKvInsertSpec,
 };
 use kernel::Dim;
-use language::batch::IterationBatch;
+use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 
-use super::single_launch::{LaunchRule, Rows, SingleLaunch};
+use crate::SingleKernelOp;
 
 const CACHE_LAYOUT: &str = "block_segregated_data_then_scales";
 /// Indices are int32, which DType lacks; Fp32 stands in for the 4 bytes.
@@ -47,7 +47,7 @@ fn query_context_pairs(batch: &IterationBatch) -> Vec<(u32, u32)> {
 pub fn qnorm_rope_kv_insert(name: &str, query: Tensor, key_value: Tensor, rope_dim: Dim, block_size: u32, epsilon: f64) -> Tensor {
     let (query_info, head_dim) = (dsl::tensor_info(query), dsl::tensor_info(key_value).last_fixed_dimension().clone());
     let num_heads = query_info.last_fixed_dimension().get() / head_dim.get();
-    let description = SingleLaunch::<QnormRopeKvInsertSpec, _> {
+    let description = QnormRopeKvInsert {
         config: QnormRopeKvInsertKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -63,15 +63,26 @@ pub fn qnorm_rope_kv_insert(name: &str, query: Tensor, key_value: Tensor, rope_d
             cache_layout: CACHE_LAYOUT.into(),
             scale_format: "ue8m0".into(),
         },
-        rule: Rows(query_info.row_count_source()),
+        row_count_source: query_info.row_count_source(),
     };
     dsl::record_op(name, Box::new(description), vec![query, key_value], vec![NewOutput { name: format!("{name}.query"), shape: query_info.shape, dtype: query_info.dtype }], vec![])[0]
 }
 
-impl LaunchRule<QnormRopeKvInsertSpec> for Rows {
-    fn launch(&self, _: &QnormRopeKvInsertKernelConfig, batch: &IterationBatch) -> (QnormRopeKvInsertKernelInput, bool) {
-        let num_tokens = batch.resolve_row_count(self.0);
-        (QnormRopeKvInsertKernelInput { num_tokens, num_insert_tokens: num_tokens }, true)
+#[derive(Clone, Debug)]
+struct QnormRopeKvInsert {
+    config: QnormRopeKvInsertKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for QnormRopeKvInsert {
+    type Spec = QnormRopeKvInsertSpec;
+
+    fn config(&self) -> &QnormRopeKvInsertKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> QnormRopeKvInsertKernelInput {
+        let num_tokens = batch.resolve_row_count(self.row_count_source);
+        QnormRopeKvInsertKernelInput { num_tokens, num_insert_tokens: num_tokens }
     }
 }
 
@@ -94,7 +105,7 @@ pub fn kv_compress_store(name: &str, projected: Tensor, entry: CompressedEntry, 
         CompressedEntry::Latent => ("fp8_ds_mla", "ue8m0"),
         CompressedEntry::IndexKey => ("fp8_indexer", "fp32_per_token"),
     };
-    let description = SingleLaunch::<KvCompressStoreSpec, _> {
+    let description = KvCompressStore {
         config: KvCompressStoreKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -110,17 +121,23 @@ pub fn kv_compress_store(name: &str, projected: Tensor, entry: CompressedEntry, 
             cache_layout: CACHE_LAYOUT.into(),
             scale_format: scale_format.into(),
         },
-        rule: CompressedRows,
     };
     dsl::record_op(name, Box::new(description), vec![projected], vec![], vec![]);
 }
 
-/// Position and request of each row. vLLM puts decode rows first.
-#[derive(Clone, Copy, Debug)]
-struct CompressedRows;
+/// The input is the position and request of each row; vLLM puts decode rows first.
+#[derive(Clone, Debug)]
+struct KvCompressStore {
+    config: KvCompressStoreKernelConfig,
+}
 
-impl LaunchRule<KvCompressStoreSpec> for CompressedRows {
-    fn launch(&self, config: &KvCompressStoreKernelConfig, batch: &IterationBatch) -> (KvCompressStoreKernelInput, bool) {
+impl SingleKernelOp for KvCompressStore {
+    type Spec = KvCompressStoreSpec;
+
+    fn config(&self) -> &KvCompressStoreKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> KvCompressStoreKernelInput {
         let decode = batch.decode_requests.iter().map(|request| (request.kv_len - request.query_len, request.query_len));
         let (mut row_positions, mut row_request_ids) = (Vec::with_capacity(batch.token_count as usize), Vec::with_capacity(batch.token_count as usize));
         for (request, (start, rows)) in decode.chain(batch.prefill_chunk_pairs.iter().copied()).enumerate() {
@@ -128,10 +145,12 @@ impl LaunchRule<KvCompressStoreSpec> for CompressedRows {
             row_request_ids.extend(std::iter::repeat_n(request as u32, rows as usize));
         }
         // Pages of the compressor state: 4 tokens per page at ratio 4, 8 at ratio 128.
-        let state_block = if config.compress_ratio == 4 { 4 } else { 8 };
+        let state_block = if self.config.compress_ratio == 4 { 4 } else { 8 };
         let state_block_table_width = row_positions.iter().max().map_or(1, |&position| position / state_block + 1);
-        let launches = !row_positions.is_empty();
-        (KvCompressStoreKernelInput { row_positions, row_request_ids, state_block_table_width }, launches)
+        KvCompressStoreKernelInput { row_positions, row_request_ids, state_block_table_width }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        batch.decode_requests.iter().any(|request| request.query_len > 0) || batch.prefill_chunk_pairs.iter().any(|&(_, rows)| rows > 0)
     }
 }
 
@@ -151,7 +170,7 @@ pub struct CompressedIndexer {
 /// The indexer's q: RoPE and per-head fp8 quantization, its scale multiplied into the head's weight. Returns (query fp8, weights fp32).
 pub fn index_query_rope_quant(name: &str, query: Tensor, weights: Tensor, indexer: &CompressedIndexer) -> (Tensor, Tensor) {
     let (query_info, weights_info) = (dsl::tensor_info(query), dsl::tensor_info(weights));
-    let description = SingleLaunch::<DsaIndexerQRopeQuantWeightFoldSpec, _> {
+    let description = IndexerQRopeQuantWeightFold {
         config: DsaIndexerQRopeQuantWeightFoldKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -169,7 +188,7 @@ pub fn index_query_rope_quant(name: &str, query: Tensor, weights: Tensor, indexe
             rope_style: "gptj_interleaved_trailing".into(),
             quant_mode: "per_token_head_fp8_pow2_ceil_folded_weight".into(),
         },
-        rule: Rows(query_info.row_count_source()),
+        row_count_source: query_info.row_count_source(),
     };
     let outputs = vec![
         NewOutput { name: format!("{name}.query"), shape: query_info.shape, dtype: DType::Fp8E4m3 },
@@ -179,9 +198,20 @@ pub fn index_query_rope_quant(name: &str, query: Tensor, weights: Tensor, indexe
     (outputs[0], outputs[1])
 }
 
-impl LaunchRule<DsaIndexerQRopeQuantWeightFoldSpec> for Rows {
-    fn launch(&self, _: &DsaIndexerQRopeQuantWeightFoldKernelConfig, batch: &IterationBatch) -> (DsaIndexerQRopeQuantWeightFoldKernelInput, bool) {
-        (DsaIndexerQRopeQuantWeightFoldKernelInput { num_tokens: batch.resolve_row_count(self.0) }, true)
+#[derive(Clone, Debug)]
+struct IndexerQRopeQuantWeightFold {
+    config: DsaIndexerQRopeQuantWeightFoldKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for IndexerQRopeQuantWeightFold {
+    type Spec = DsaIndexerQRopeQuantWeightFoldSpec;
+
+    fn config(&self) -> &DsaIndexerQRopeQuantWeightFoldKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> DsaIndexerQRopeQuantWeightFoldKernelInput {
+        DsaIndexerQRopeQuantWeightFoldKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -192,7 +222,7 @@ fn logits_output(name: &str, query: Tensor, indexer: &CompressedIndexer) -> NewO
 
 /// Scoring for prefill requests: each row against the compressed keys it can see. Does not launch without prefill.
 pub fn compressed_index_logits_prefill(name: &str, query: Tensor, weights: Tensor, indexer: &CompressedIndexer) -> Tensor {
-    let description = SingleLaunch::<DsaCompressedMqaLogitsPrefillSpec, _> {
+    let description = CompressedMqaLogitsPrefill {
         config: DsaCompressedMqaLogitsPrefillKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -209,7 +239,6 @@ pub fn compressed_index_logits_prefill(name: &str, query: Tensor, weights: Tenso
             output_dtype: DType::Fp32,
             clean_logits: false,
         },
-        rule: PrefillRequests,
     };
     dsl::record_op(name, Box::new(description), vec![query, weights], vec![logits_output(name, query, indexer)], vec![])[0]
 }
@@ -217,7 +246,7 @@ pub fn compressed_index_logits_prefill(name: &str, query: Tensor, weights: Tenso
 /// Prefill top-k. Returns each row's entries [rows, top_k]; [`compressed_index_topk_decode`] writes the decode rows into the same tensor.
 pub fn compressed_index_topk_prefill(name: &str, logits: Tensor, indexer: &CompressedIndexer) -> Tensor {
     let logits_info = dsl::tensor_info(logits);
-    let description = SingleLaunch::<DsaCompressedTopkPrefillSpec, _> {
+    let description = CompressedTopkPrefill {
         config: DsaCompressedTopkPrefillKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -229,31 +258,46 @@ pub fn compressed_index_topk_prefill(name: &str, logits: Tensor, indexer: &Compr
             logits_dtype: logits_info.dtype,
             index_dtype: "int32".into(),
         },
-        rule: PrefillRequests,
     };
     let output = NewOutput { name: format!("{name}.indices"), shape: vec![logits_info.shape[0].clone(), Extent::Fixed(Dim::lit(indexer.top_k))], dtype: INDEX_DTYPE };
     dsl::record_op(name, Box::new(description), vec![logits], vec![output], vec![])[0]
 }
 
-/// The batch's prefill requests, in one launch.
-#[derive(Clone, Copy, Debug)]
-struct PrefillRequests;
+#[derive(Clone, Debug)]
+struct CompressedMqaLogitsPrefill {
+    config: DsaCompressedMqaLogitsPrefillKernelConfig,
+}
 
-impl PrefillRequests {
-    fn requests(batch: &IterationBatch) -> (DsaCompressedPrefillKernelInput, bool) {
-        (DsaCompressedPrefillKernelInput { query_context_pairs: query_context_pairs(batch) }, !batch.is_pure_decode())
+impl SingleKernelOp for CompressedMqaLogitsPrefill {
+    type Spec = DsaCompressedMqaLogitsPrefillSpec;
+
+    fn config(&self) -> &DsaCompressedMqaLogitsPrefillKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> DsaCompressedPrefillKernelInput {
+        DsaCompressedPrefillKernelInput { query_context_pairs: query_context_pairs(batch) }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        !batch.is_pure_decode()
     }
 }
 
-impl LaunchRule<DsaCompressedMqaLogitsPrefillSpec> for PrefillRequests {
-    fn launch(&self, _: &DsaCompressedMqaLogitsPrefillKernelConfig, batch: &IterationBatch) -> (DsaCompressedPrefillKernelInput, bool) {
-        PrefillRequests::requests(batch)
-    }
+#[derive(Clone, Debug)]
+struct CompressedTopkPrefill {
+    config: DsaCompressedTopkPrefillKernelConfig,
 }
 
-impl LaunchRule<DsaCompressedTopkPrefillSpec> for PrefillRequests {
-    fn launch(&self, _: &DsaCompressedTopkPrefillKernelConfig, batch: &IterationBatch) -> (DsaCompressedPrefillKernelInput, bool) {
-        PrefillRequests::requests(batch)
+impl SingleKernelOp for CompressedTopkPrefill {
+    type Spec = DsaCompressedTopkPrefillSpec;
+
+    fn config(&self) -> &DsaCompressedTopkPrefillKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> DsaCompressedPrefillKernelInput {
+        DsaCompressedPrefillKernelInput { query_context_pairs: query_context_pairs(batch) }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        !batch.is_pure_decode()
     }
 }
 
@@ -281,7 +325,7 @@ impl WindowedLatentAttention {
 /// shape; [`windowed_latent_attention_decode`] writes the decode rows into the same output. Does not launch without prefill.
 pub fn windowed_latent_attention_prefill(name: &str, query: Tensor, indices: Option<Tensor>, attention: &WindowedLatentAttention, prefill_chunk_size: u32) -> Tensor {
     let query_info = dsl::tensor_info(query);
-    let description = SingleLaunch::<CompressedSparseMlaPrefillSpec, _> {
+    let description = CompressedSparseMlaPrefill {
         config: CompressedSparseMlaPrefillKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -302,15 +346,27 @@ pub fn windowed_latent_attention_prefill(name: &str, query: Tensor, indices: Opt
             output_dtype: query_info.dtype,
             cache_layout: "request_slot_major_flat_mqa_bf16_d512".into(),
         },
-        rule: PrefillRequests,
     };
     let output = NewOutput { name: format!("{name}.output"), shape: query_info.shape, dtype: query_info.dtype };
     dsl::record_op(name, Box::new(description), std::iter::once(query).chain(indices).collect(), vec![output], vec![])[0]
 }
 
-impl LaunchRule<CompressedSparseMlaPrefillSpec> for PrefillRequests {
-    fn launch(&self, _: &CompressedSparseMlaPrefillKernelConfig, batch: &IterationBatch) -> (CompressedSparseMlaPrefillKernelInput, bool) {
-        (CompressedSparseMlaPrefillKernelInput { query_context_pairs: query_context_pairs(batch) }, !batch.is_pure_decode())
+#[derive(Clone, Debug)]
+struct CompressedSparseMlaPrefill {
+    config: CompressedSparseMlaPrefillKernelConfig,
+}
+
+impl SingleKernelOp for CompressedSparseMlaPrefill {
+    type Spec = CompressedSparseMlaPrefillSpec;
+
+    fn config(&self) -> &CompressedSparseMlaPrefillKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> CompressedSparseMlaPrefillKernelInput {
+        CompressedSparseMlaPrefillKernelInput { query_context_pairs: query_context_pairs(batch) }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        !batch.is_pure_decode()
     }
 }
 
@@ -318,7 +374,7 @@ impl LaunchRule<CompressedSparseMlaPrefillSpec> for PrefillRequests {
 /// this launch builds its own chunk plan (otherwise it reuses this step's from an earlier same-ratio layer). Does not launch without
 /// decode.
 pub fn windowed_latent_attention_decode(name: &str, query: Tensor, indices: Option<Tensor>, output: Tensor, attention: &WindowedLatentAttention, entry_capacity: u32, builds_plan: bool) {
-    let description = SingleLaunch::<CompressedSparseMlaDecodeSpec, _> {
+    let description = CompressedSparseMlaDecode {
         config: CompressedSparseMlaDecodeKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -334,38 +390,56 @@ pub fn windowed_latent_attention_decode(name: &str, query: Tensor, indices: Opti
             output_dtype: output.dtype(),
             planner_mode: if builds_plan { "planned" } else { "reused" }.into(),
         },
-        rule: DecodeRequests,
     };
     dsl::record_op(name, Box::new(description), std::iter::once(query).chain(indices).collect(), vec![], vec![output]);
 }
 
-/// One row per decode request.
-#[derive(Clone, Copy, Debug)]
-struct DecodeRequests;
+#[derive(Clone, Debug)]
+struct CompressedSparseMlaDecode {
+    config: CompressedSparseMlaDecodeKernelConfig,
+}
 
-impl LaunchRule<CompressedSparseMlaDecodeSpec> for DecodeRequests {
-    fn launch(&self, config: &CompressedSparseMlaDecodeKernelConfig, batch: &IterationBatch) -> (CompressedSparseMlaDecodeKernelInput, bool) {
+impl SingleKernelOp for CompressedSparseMlaDecode {
+    type Spec = CompressedSparseMlaDecodeSpec;
+
+    fn config(&self) -> &CompressedSparseMlaDecodeKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> CompressedSparseMlaDecodeKernelInput {
         let contexts = || batch.decode_requests.iter().map(|request| request.kv_len);
-        let input = CompressedSparseMlaDecodeKernelInput {
-            swa_valid_counts: contexts().map(|context| context.min(config.swa_window)).collect(),
-            extra_valid_counts: contexts().map(|context| (context / config.compress_ratio).min(config.extra_index_capacity)).collect(),
-        };
-        (input, !batch.decode_requests.is_empty())
+        CompressedSparseMlaDecodeKernelInput {
+            swa_valid_counts: contexts().map(|context| context.min(self.config.swa_window)).collect(),
+            extra_valid_counts: contexts().map(|context| (context / self.config.compress_ratio).min(self.config.extra_index_capacity)).collect(),
+        }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        !batch.decode_requests.is_empty()
     }
 }
 
 /// Inverse RoPE on the attention output, and fp8 quantization for the next GEMM.
 pub fn inverse_rope_fp8_quant(name: &str, attention_output: Tensor) -> Tensor {
     let info = dsl::tensor_info(attention_output);
-    let description = SingleLaunch::<InvRopeFp8QuantSpec, _> {
+    let description = InvRopeFp8Quant {
         config: InvRopeFp8QuantKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name() },
-        rule: Rows(info.row_count_source()),
+        row_count_source: info.row_count_source(),
     };
     dsl::record_op(name, Box::new(description), vec![attention_output], vec![NewOutput { name: format!("{name}.output"), shape: info.shape, dtype: DType::Fp8E4m3 }], vec![])[0]
 }
 
-impl LaunchRule<InvRopeFp8QuantSpec> for Rows {
-    fn launch(&self, _: &InvRopeFp8QuantKernelConfig, batch: &IterationBatch) -> (InvRopeFp8QuantKernelInput, bool) {
-        (InvRopeFp8QuantKernelInput { num_tokens: batch.resolve_row_count(self.0) }, true)
+#[derive(Clone, Debug)]
+struct InvRopeFp8Quant {
+    config: InvRopeFp8QuantKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for InvRopeFp8Quant {
+    type Spec = InvRopeFp8QuantSpec;
+
+    fn config(&self) -> &InvRopeFp8QuantKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> InvRopeFp8QuantKernelInput {
+        InvRopeFp8QuantKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }

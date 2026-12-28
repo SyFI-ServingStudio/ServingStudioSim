@@ -15,7 +15,7 @@ use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 
 use language::math::OpMath;
-use super::single_launch::{LaunchRule, Rows, SingleLaunch};
+use crate::SingleKernelOp;
 
 /// The experts one rank holds: each expert's popularity (ppm, one entry per expert) and how many experts a row selects.
 #[derive(Clone, Debug)]
@@ -28,7 +28,7 @@ pub struct LocalExperts {
 /// weights. logits [rows, experts] fp32. Returns (weights, expert IDs), each [rows, top_k] (int32 IDs, held as Fp32 for their 4 bytes).
 pub fn sqrt_softplus_topk(name: &str, logits: Tensor, top_k: u32, hash_vocab_size: Option<u32>) -> (Tensor, Tensor) {
     let logits_info = dsl::tensor_info(logits);
-    let description = SingleLaunch::<MoeTopkSoftplusSqrtSpec, _> {
+    let description = MoeTopkSoftplusSqrt {
         config: MoeTopkSoftplusSqrtKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -38,16 +38,27 @@ pub fn sqrt_softplus_topk(name: &str, logits: Tensor, top_k: u32, hash_vocab_siz
             hash_vocab_size: hash_vocab_size.unwrap_or(0),
             logits_dtype: logits_info.dtype,
         },
-        rule: Rows(logits_info.row_count_source()),
+        row_count_source: logits_info.row_count_source(),
     };
     let output = |local: &str| NewOutput { name: format!("{name}.{local}"), shape: vec![logits_info.shape[0].clone(), Extent::Fixed(Dim::lit(top_k))], dtype: DType::Fp32 };
     let selected = dsl::record_op(name, Box::new(description), vec![logits], vec![output("weights"), output("expert_ids")], vec![]);
     (selected[0], selected[1])
 }
 
-impl LaunchRule<MoeTopkSoftplusSqrtSpec> for Rows {
-    fn launch(&self, _: &MoeTopkSoftplusSqrtKernelConfig, batch: &IterationBatch) -> (MoeTopkSoftplusSqrtKernelInput, bool) {
-        (MoeTopkSoftplusSqrtKernelInput { num_tokens: batch.resolve_row_count(self.0) }, true)
+#[derive(Clone, Debug)]
+struct MoeTopkSoftplusSqrt {
+    config: MoeTopkSoftplusSqrtKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for MoeTopkSoftplusSqrt {
+    type Spec = MoeTopkSoftplusSqrtSpec;
+
+    fn config(&self) -> &MoeTopkSoftplusSqrtKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MoeTopkSoftplusSqrtKernelInput {
+        MoeTopkSoftplusSqrtKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -69,12 +80,12 @@ pub fn marlin_expert_fc2(name: &str, activated: Tensor, blocks: Tensor, weight: 
     dsl::record_op(name, Box::new(description), vec![activated, blocks, weight], vec![], vec![output]);
 }
 
-fn marlin_gemm(name: &str, fc_role: Mxfp4MarlinMoeFcRole, weight: Tensor, input_width: &Dim, dtype: DType, rows: RowCountSource, experts: &LocalExperts) -> SingleLaunch<Mxfp4MarlinMoeGemmSpec, Rows> {
+fn marlin_gemm(name: &str, fc_role: Mxfp4MarlinMoeFcRole, weight: Tensor, input_width: &Dim, dtype: DType, rows: RowCountSource, experts: &LocalExperts) -> MarlinMoeGemm {
     let weight_info = dsl::tensor_info(weight);
     let [local_experts, n, k] = weight_info.shape.as_slice() else { panic!("{name}: {} must be [experts, n, k]", weight_info.name) };
     assert_eq!(local_experts.fixed().get() as usize, experts.popularity_ppm.len(), "{name}: the weight's expert count differs from the popularity's length");
     assert_eq!(k.fixed(), input_width, "{name}: inner dimensions do not match");
-    SingleLaunch {
+    MarlinMoeGemm {
         config: Mxfp4MarlinMoeGemmKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -85,13 +96,24 @@ fn marlin_gemm(name: &str, fc_role: Mxfp4MarlinMoeFcRole, weight: Tensor, input_
             routing_top_k: experts.top_k,
             local_ppm: experts.popularity_ppm.clone(),
         },
-        rule: Rows(rows),
+        row_count_source: rows,
     }
 }
 
-impl LaunchRule<Mxfp4MarlinMoeGemmSpec> for Rows {
-    fn launch(&self, _: &Mxfp4MarlinMoeGemmKernelConfig, batch: &IterationBatch) -> (Mxfp4MarlinMoeGemmKernelInput, bool) {
-        (Mxfp4MarlinMoeGemmKernelInput { num_input_tokens: batch.resolve_row_count(self.0) }, true)
+#[derive(Clone, Debug)]
+struct MarlinMoeGemm {
+    config: Mxfp4MarlinMoeGemmKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for MarlinMoeGemm {
+    type Spec = Mxfp4MarlinMoeGemmSpec;
+
+    fn config(&self) -> &Mxfp4MarlinMoeGemmKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> Mxfp4MarlinMoeGemmKernelInput {
+        Mxfp4MarlinMoeGemmKernelInput { num_input_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -99,17 +121,28 @@ impl LaunchRule<Mxfp4MarlinMoeGemmSpec> for Rows {
 pub fn clamped_swiglu(name: &str, gate_up: Tensor, intermediate: Dim, limit: Option<f64>) -> Tensor {
     let info = dsl::tensor_info(gate_up);
     assert_eq!(info.last_fixed_dimension().get(), 2 * intermediate.get(), "{name}: {} must be 2·intermediate wide", info.name);
-    let description = SingleLaunch::<ClampedSwigluSpec, _> {
+    let description = ClampedSwiglu {
         config: ClampedSwigluKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), hidden_dim: intermediate.clone(), dtype: info.dtype },
-        rule: Rows(info.row_count_source()),
+        row_count_source: info.row_count_source(),
     };
     let output = NewOutput { name: format!("{name}.output"), shape: vec![info.shape[0].clone(), Extent::Fixed(intermediate)], dtype: info.dtype };
     dsl::record_op_with_math(name, Box::new(description), OpMath::ClampedSwiglu { limit }, vec![gate_up], vec![output], vec![])[0]
 }
 
-impl LaunchRule<ClampedSwigluSpec> for Rows {
-    fn launch(&self, _: &ClampedSwigluKernelConfig, batch: &IterationBatch) -> (ClampedSwigluKernelInput, bool) {
-        (ClampedSwigluKernelInput { num_rows: batch.resolve_row_count(self.0) }, true)
+#[derive(Clone, Debug)]
+struct ClampedSwiglu {
+    config: ClampedSwigluKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for ClampedSwiglu {
+    type Spec = ClampedSwigluSpec;
+
+    fn config(&self) -> &ClampedSwigluKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> ClampedSwigluKernelInput {
+        ClampedSwigluKernelInput { num_rows: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -117,16 +150,27 @@ impl LaunchRule<ClampedSwigluSpec> for Rows {
 pub fn sum_expert_outputs(name: &str, expert_outputs: Tensor, weights: Tensor) -> Tensor {
     let info = dsl::tensor_info(expert_outputs);
     let [rows, top_k, hidden] = info.shape.as_slice() else { panic!("{name}: {} must be [rows, top_k, hidden]", info.name) };
-    let description = SingleLaunch::<MoeSumSpec, _> {
+    let description = MoeSum {
         config: MoeSumKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), top_k: top_k.fixed().get(), hidden_dim: hidden.fixed().clone(), dtype: info.dtype },
-        rule: Rows(rows.row_count_source()),
+        row_count_source: rows.row_count_source(),
     };
     let output = NewOutput { name: format!("{name}.output"), shape: vec![rows.clone(), hidden.clone()], dtype: info.dtype };
     dsl::record_op(name, Box::new(description), vec![expert_outputs, weights], vec![output], vec![])[0]
 }
 
-impl LaunchRule<MoeSumSpec> for Rows {
-    fn launch(&self, _: &MoeSumKernelConfig, batch: &IterationBatch) -> (MoeSumKernelInput, bool) {
-        (MoeSumKernelInput { num_tokens: batch.resolve_row_count(self.0) }, true)
+#[derive(Clone, Debug)]
+struct MoeSum {
+    config: MoeSumKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for MoeSum {
+    type Spec = MoeSumSpec;
+
+    fn config(&self) -> &MoeSumKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MoeSumKernelInput {
+        MoeSumKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }

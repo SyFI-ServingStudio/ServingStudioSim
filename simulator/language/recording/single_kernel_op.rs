@@ -1,5 +1,5 @@
-//! An op that launches one kernel, once, whenever it runs. It answers the questions of [`SingleKernelOp`]; the rest of [`OpDescription`]
-//! follows. An op with a condition of its own, several slots or several launches implements [`OpDescription`] itself.
+//! An op that launches one kernel, at most once per iteration. It answers the questions of [`SingleKernelOp`]; the rest of
+//! [`OpDescription`] follows. An op with several slots or several launches implements [`OpDescription`] itself.
 
 use std::fmt::Debug;
 
@@ -18,8 +18,13 @@ pub trait SingleKernelOp: Clone + Debug + Send + Sync + 'static {
 
     /// The kernel's config, without backends: the deployment chooses them.
     fn config(&self) -> &<Self::Spec as KernelSpec>::Config;
-    /// What the kernel is launched on in an iteration.
+    /// What the kernel is launched on in an iteration. Like [`Self::launches`], it must not read `config.backends`, which is empty here.
     fn input(&self, batch: &IterationBatch) -> <Self::Spec as KernelSpec>::Input;
+    /// Whether it launches for this batch when the predicates around the call hold, such as only with decode requests. Both the price
+    /// and [`BuiltOp::launches_slot`] ask this. The input is recorded either way.
+    fn launches(&self, _batch: &IterationBatch) -> bool {
+        true
+    }
     /// See [`OpDescription::operand_names`].
     fn operand_names(&self) -> OperandNames {
         OperandNames::default()
@@ -72,8 +77,11 @@ where
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let input = self.op.input(batch);
-        let metrics = if active { Probe::eval(&self.kernel, &input) } else { LeafMetrics::ZERO };
+        let metrics = if active && self.op.launches(batch) { Probe::eval(&self.kernel, &input) } else { LeafMetrics::ZERO };
         evaluator.push(metrics, || input.into());
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        self.op.launches(batch)
     }
     fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
         self.op.workspace(query)

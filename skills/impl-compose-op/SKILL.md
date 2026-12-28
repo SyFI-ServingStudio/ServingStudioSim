@@ -62,14 +62,14 @@ calls of one name whose `Debug` output is equal share one kernel.
 | `type Spec` | The kernel's `KernelSpec`. |
 | `config` | `&self.config`. The compiler fills in the backends. |
 | `input` | The kernel Input for a batch. It is not priced when a `dsl::when` around the call does not hold. |
+| `launches` | Whether it launches for this batch, such as only with decode requests. The default is yes. The price and the launch list both follow it. |
 | `operand_names` | The engine's names of the reads and writes. Optional; the default lists them as `read_i` and `write_i`. |
 | `approximation` | What the price leaves out or estimates, as `Approximation::PriceOnly(reason)`. The default is none. |
 | `workspace` | Scratch buffers of the kernel. The default, `None`, means nobody has checked; an empty list means it has none. Not part of the price. |
 
 ### An op that `SingleKernelOp` does not fit
 
-An op that decides from the batch whether it launches, or that has several slots or
-several launches, writes the two traits below it.
+An op that has several slots or several launches writes the two traits itself.
 
 **The `OpDescription`**, what the recording keeps:
 
@@ -92,9 +92,6 @@ several launches, writes the two traits below it.
 `eval` receives `active: false` when a `dsl::when` around the call does not hold. It
 must still write every slot, all zero, and must not query a kernel.
 `eval_atomic_op` does this. If you write slots yourself, write `LeafMetrics::ZERO`.
-
-If the op is one launch with one rule for its Input, the helper
-`op/single_launch.rs` (`SingleLaunch`, `LaunchRule`) saves the two structs.
 
 A kernel whose Input type no op has used also needs a line in `log_inputs!` in
 `simulator/kernel/slot_input.rs`.

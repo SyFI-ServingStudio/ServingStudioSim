@@ -16,7 +16,6 @@ use language::batch::{IterationBatch, RowCountSource};
 use language::config_constants::ConfigConstants;
 use language::dsl::{self, Approximation, Extent, NewOutput, Stash, Tensor};
 use language::math::{MhcMath, OpMath, MHC_POST_MULTIPLIER};
-use crate::single_launch::{LaunchRule, Rows, SingleLaunch};
 use crate::{BuiltOp, OpDescription, OperandNames, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceQuery};
 
@@ -243,15 +242,26 @@ pub struct MhcHeadWeights {
 pub fn mhc_terminal_head(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mix: MhcMix, weights: &MhcHeadWeights, constants: &ConfigConstants) -> Tensor {
     let (config, row_count_source) = config(residual_stream);
     let output = sublayer_input(name, residual_stream);
-    let description = SingleLaunch::<MhcTerminalHeadSpec, _> { config, rule: Rows(row_count_source) };
+    let description = MhcTerminalHead { config, row_count_source };
     let math = OpMath::MhcHead { mixing_norm_eps: constants.rms_norm_eps, pre_eps: constants.hc_eps, output_norm_eps: constants.rms_norm_eps };
     let reads = vec![sublayer_output, residual_stream, mix.post, mix.comb, weights.projection, weights.scale, weights.base, weights.norm];
     dsl::record_op_with_math(name, Box::new(description), math, reads, vec![output], vec![])[0]
 }
 
-impl LaunchRule<MhcTerminalHeadSpec> for Rows {
-    fn launch(&self, _: &MhcRmsNormKernelConfig, batch: &IterationBatch) -> (MhcRmsNormKernelInput, bool) {
-        (MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.0) }, true)
+#[derive(Clone, Debug)]
+struct MhcTerminalHead {
+    config: MhcRmsNormKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for MhcTerminalHead {
+    type Spec = MhcTerminalHeadSpec;
+
+    fn config(&self) -> &MhcRmsNormKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MhcRmsNormKernelInput {
+        MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 

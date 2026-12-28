@@ -66,7 +66,6 @@ mod residual_norm;
 mod rms_norm;
 mod silu_and_mul;
 mod short_conv_sublayer;
-mod single_launch;
 mod sparse_gqa;
 mod sparse_mla_spec;
 mod speculative_draft;
