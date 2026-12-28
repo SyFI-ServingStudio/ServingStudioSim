@@ -26,7 +26,7 @@ binary by hand on an existing run config.
 ## Step 1 — build a symbol-rich release binary
 
 Profile `release`, not `dev` (dev is ~100× slower and unrepresentative). The
-workspace `[profile.release]` already sets `debug = true`, so release carries
+workspace `[profile.release]` already sets `debug = "line-tables-only"`, so release carries
 DWARF for inline attribution — no separate `profiling` profile needed.
 
 ```bash
