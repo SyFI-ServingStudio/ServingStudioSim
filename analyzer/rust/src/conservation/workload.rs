@@ -76,9 +76,10 @@ use std::path::Path;
 
 use anyhow::{anyhow, ensure, Result};
 use arrow_array::{
-    Array, BooleanArray, ListArray, StringArray, StructArray, UInt16Array, UInt32Array,
+    Array, BooleanArray, ListArray, RecordBatch, StringArray, StructArray, UInt16Array, UInt32Array,
 };
 use datafusion::prelude::SessionContext;
+use rayon::prelude::*;
 use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
 
@@ -633,8 +634,12 @@ pub(crate) struct WorkloadTotals {
     /// Exact per-request attention geometry and multiplicities, present only for
     /// groups whose model logs `decode_kv_lens` (work not linear in the KV total).
     /// Additive like the scalars, which it refines, not replaces.
-    pub(crate) request_geometry: HashMap<RequestGeometry, f64>,
+    pub(crate) request_geometry: RequestCounts,
 }
+
+/// Hashing dominates counting requests, and the keys are the run's own lengths, so this
+/// uses ahash instead of the standard library's flooding-resistant hash.
+pub(crate) type RequestCounts = HashMap<RequestGeometry, f64, ahash::RandomState>;
 
 /// What one request attends in one iteration. The labeler reads it as
 /// `"prefill:<prefix>:<append>"` or `"decode:<kv_len>"`; a run aggregates hundreds of
@@ -787,11 +792,12 @@ impl WorkloadTotals {
     }
 }
 
-/// Aggregate `cost_log` `groups` per (pool_tag, worker_id) in one scan. Walks the list
-/// offsets so each flattened group maps back to its row's worker, whose totals are looked
-/// up only when the worker changes (a string key is hashed ~once per run of rows, not per
-/// row). Reuses the exact same `groups` parsing as the run-wide path — the two cannot
-/// drift.
+/// Threads that count a run's requests. Each keeps its own counts, which are then added
+/// up, so more threads cost more memory and more adding.
+const COUNTING_THREADS: usize = 16;
+
+/// Aggregate `cost_log` `groups` per (pool_tag, worker_id) in one scan. Every quantity is
+/// a sum of integers, so the batches are counted in parallel parts and the parts added.
 pub(crate) async fn collect_workload_by_worker(
     ctx: &SessionContext,
 ) -> Result<HashMap<(String, u16), WorkloadTotals>> {
@@ -800,9 +806,36 @@ pub(crate) async fn collect_workload_by_worker(
         "SELECT CAST(pool_tag AS VARCHAR) AS pool_tag, worker_id, groups FROM cost_log",
     )
     .await?;
+    let parts: Vec<HashMap<(String, u16), WorkloadTotals>> = batches
+        .par_chunks(batches.len().div_ceil(COUNTING_THREADS).max(1))
+        .map(sum_workload_by_worker)
+        .collect::<Result<_>>()?;
+    let mut parts_by_worker: HashMap<(String, u16), Vec<WorkloadTotals>> = HashMap::new();
+    for (worker, totals) in parts.into_iter().flatten() {
+        parts_by_worker.entry(worker).or_default().push(totals);
+    }
+    Ok(parts_by_worker
+        .into_par_iter()
+        .map(|(worker, parts)| {
+            let total = parts.into_iter().reduce(|mut total, part| {
+                total.add(&part);
+                total
+            });
+            (worker, total.unwrap_or_default())
+        })
+        .collect())
+}
+
+/// Walks the list offsets so each flattened group maps back to its row's worker, whose
+/// totals are looked up only when the worker changes (a string key is hashed ~once per run
+/// of rows, not per row). Reuses the exact same `groups` parsing as the run-wide path — the
+/// two cannot drift.
+fn sum_workload_by_worker(
+    batches: &[RecordBatch],
+) -> Result<HashMap<(String, u16), WorkloadTotals>> {
     let mut index_by_worker: HashMap<(String, u16), usize> = HashMap::new();
     let mut totals_by_index: Vec<WorkloadTotals> = Vec::new();
-    for batch in &batches {
+    for batch in batches {
         let pool_tags = col(batch, "pool_tag")?
             .as_any()
             .downcast_ref::<StringArray>()
@@ -1156,7 +1189,7 @@ fn sort_shapes_with_flags(shapes: &mut [WeightedWorkload], prefill_flags: &mut [
                 .map(|(key, count)| (key.clone(), count.to_bits()))
                 .collect::<Vec<_>>()
         };
-        let request_key = |geometry: &'_ HashMap<RequestGeometry, f64>| {
+        let request_key = |geometry: &RequestCounts| {
             let mut key: Vec<(String, u64)> = geometry
                 .iter()
                 .map(|(request, count)| (request.to_string(), count.to_bits()))
@@ -2131,7 +2164,7 @@ mod tests {
         assert_eq!(exact.prefill_pairs, 29.0 * 2019.0 + 29.0 * 30.0 / 2.0);
         assert_eq!(
             exact.request_geometry,
-            HashMap::from([
+            RequestCounts::from_iter([
                 (RequestGeometry::Decode { kv_len: 10 }, 1.0),
                 (RequestGeometry::Decode { kv_len: 3000 }, 2.0),
                 (

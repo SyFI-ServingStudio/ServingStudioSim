@@ -1266,15 +1266,28 @@ def _geometry_columns(
     their dtypes were never resolved, so the group is reduced directly instead.
     """
     names = tuple(sorted(expected))
-    flops = np.empty((len(rows), len(names)), dtype=np.float64)
-    bytes_ = np.empty((len(rows), len(names)), dtype=np.float64)
-    workloads = [_aggregate_workload(shapes.totals(int(row))) for row in rows]
-    for index, segments in enumerate(model.geometry_segments_batch(workloads)):
-        work = {segment.name: (segment.flops_total, segment.bytes_total) for segment in segments}
-        if work.keys() != expected:
-            return None
-        for column, name in enumerate(names):
-            flops[index, column], bytes_[index, column] = work[name]
+
+    def geometry_work(chunk: np.ndarray) -> np.ndarray | None:
+        """``[flops or bytes, row, name]`` of the chunk's rows."""
+        work = np.empty((2, len(chunk), len(names)), dtype=np.float64)
+        workloads = [_aggregate_workload(shapes.totals(int(row))) for row in chunk]
+        for index, segments in enumerate(model.geometry_segments_batch(workloads)):
+            row_work = {
+                segment.name: (segment.flops_total, segment.bytes_total) for segment in segments
+            }
+            if row_work.keys() != expected:
+                return None
+            for column, name in enumerate(names):
+                work[:, index, column] = row_work[name]
+        return work
+
+    chunks = [
+        rows[at : at + _GEOMETRY_CHUNK_ROWS] for at in range(0, len(rows), _GEOMETRY_CHUNK_ROWS)
+    ]
+    parts = list(_map_forked(geometry_work, chunks))
+    if any(part is None for part in parts):
+        return None
+    flops, bytes_ = np.concatenate(parts, axis=1)
     return names, flops, bytes_
 
 
@@ -1489,6 +1502,8 @@ _LABEL_PROCESSES = 8
 _PROCESSES_VARIABLE = "MODEL_WORK_PROCESSES"
 #: Shapes one process takes at a time. A group that fits in one chunk is labelled in this process.
 _LABEL_CHUNK_ROWS = 256
+#: Larger for rows a model evaluates as arrays (`geometry_segments_batch`).
+_GEOMETRY_CHUNK_ROWS = 1024
 
 
 def _label_process_count(chunk_count: int) -> int:
