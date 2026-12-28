@@ -10,14 +10,14 @@ use engine::unison::config_constants::ConfigConstants;
 use crate::config::Glm53FlashModelCfg;
 use model_testing::test_support::config_file;
 
-use super::config::Glm53FlashDpAttnEpParallel;
+use super::rules::Glm53FlashDpAttnEpParallel;
 use super::moe::SCHEDULED_ROWS;
 use super::model::{build, verify_rank_batches, UnisonGlm53FlashDpEpModel, ATTENTION_BATCH, LOGITS_ROWS};
 
 /// Eager, no graph padding.
 fn built(dp_size: u16) -> UnisonGlm53FlashDpEpModel {
     let model = Glm53FlashModelCfg::from_json(&config_file("glm53_flash.json")).unwrap();
-    let parallel = Glm53FlashDpAttnEpParallel::new(dp_size, 131072, "NVIDIA B200".into(), Vec::new(), Default::default());
+    let parallel = Glm53FlashDpAttnEpParallel { dp_size, max_model_len: 131072, gpu_name: "NVIDIA B200".into(), cudagraph_capture_sizes: Vec::new(), kernel_path: Default::default() };
     let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(288), 42);
     build("unified".into(), &model, &parallel, &demand, &ConfigConstants::default(), LayerFolding::AllIdentical, &PerfApiBridge::structure_only()).unwrap()
 }

@@ -32,7 +32,7 @@ const OUTPUT_COPY_EFFECTIVE_DEN: u32 = 2;
 const PREFILL_GATHER_LAUNCHES: u32 = 2;
 
 /// Row size for copies priced by total bytes: profile.db has torch copies measured at this width.
-pub(super) const COPY_PRICED_ROW_BYTES: u32 = 4096;
+pub(crate) const COPY_PRICED_ROW_BYTES: u32 = 4096;
 /// Input row size for int32 to int64 casts, for the same reason (casting the 512 selected pool ids has this width).
 const INT64_CAST_PRICED_ROW_BYTES: u32 = 2048;
 

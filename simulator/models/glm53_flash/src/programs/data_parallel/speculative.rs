@@ -9,10 +9,10 @@
 //! the draft's three sections are each a named batch.
 
 use engine::contract::{DsaCpFacts, DsaCpScope, SpeculativeArchInput, SpeculativeUnifiedModel};
-use crate::dp_ep::config::design_kernels;
-use crate::dp_ep::config::Glm53FlashDpAttnEpParallel;
+use super::rules::design_kernels;
+use super::rules::Glm53FlashDpAttnEpParallel;
 use crate::config::kda_cache_group_layers;
-use crate::dp_ep::config::{Glm53FlashDflash2Kernels, VLLM_FORK_KERNELS, verify_batch};
+use super::rules::{Glm53FlashDflash2Kernels, VLLM_FORK_KERNELS, verify_batch};
 use engine::contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
 use engine::contract::weight_layout::WeightLayout;
 use crate::config::Glm53FlashModelCfg;
@@ -32,8 +32,8 @@ use engine::common::Fabric;
 use engine::op::CommunicationGroup;
 use engine::model::dflash2_draft::{draft_batches, Dflash2Draft, Dflash2DraftChain, DraftAttention, DraftTopk};
 use engine::model::query_shard::DEFAULT_MIN_PREFILL_TOKENS;
-use crate::tp::dsa::{DsaKernelPath, PrefillQuerySharding, ShortPrefillAttention};
-use crate::tp::kda::{KdaAttentionBlock, KdaVerify, KdaVerifyMethod};
+use crate::layers::dsa::{DsaKernelPath, PrefillQuerySharding, ShortPrefillAttention};
+use crate::layers::kda::{KdaAttentionBlock, KdaVerify, KdaVerifyMethod};
 use engine::op::dsa::DecodeIndexerPricing;
 use engine::model::dflash2_draft::checkpoint::GLM53_FLASH_DFLASH2;
 use crate::config::cute_recoverssm_serves;

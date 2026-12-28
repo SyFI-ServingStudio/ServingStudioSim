@@ -1,4 +1,4 @@
-//! Training of the DSA sublayer (CP), as one rank sees it. The projections have the shapes of inference in `tp/dsa.rs` (heads
+//! Training of the DSA sublayer (CP), as one rank sees it. The projections have the shapes of inference in `layers/dsa.rs` (heads
 //! are not split here); attention uses the training signatures (`op::dsa_train`): local queries against the all-gathered full-sequence
 //! latent KV.
 //!

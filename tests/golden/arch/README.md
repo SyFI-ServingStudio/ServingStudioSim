@@ -60,7 +60,7 @@ Only when the numbers are meant to change, for example after a `profile.db` row 
 - `<arch type>.json.zst`: every deployment under `presets/`, listed in `deployments.json` with the preset's `backends`.
 - `deepseek_v41_vllm_pp`, `ergo_vllm_mxfp4_pp`, `ergo_vllm_mxfp4_tp_attn_ep_moe` and `minimax_m4_hisparse`: no preset uses them.
 
-`glm53_flash_split_chunks` holds batches these do not have: prefill chunks split over ranks (`simulator/models/glm53_flash/src/dp_ep/speculative_tests.rs`).
+`glm53_flash_split_chunks` holds batches these do not have: prefill chunks split over ranks (`simulator/models/glm53_flash/src/programs/data_parallel/speculative_tests.rs`).
 
 `coverage.tsv` says for each preset which deployments it uses, which golden file holds them, how they are compared and with which batches. After a
 change under `presets/`:

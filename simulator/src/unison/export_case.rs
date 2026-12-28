@@ -7,8 +7,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::model::glm53_flash::config::{Glm53FlashKernelPath, Glm53FlashModelCfg, Glm53FlashVllmParallel};
-use crate::model::glm53_flash::tp::{dsa::{DsaKernelPath, PrefillQuerySharding, ShortPrefillAttention}, ffn::MoeKernelPath, KernelPaths};
-use crate::model::{glm53_flash, query_shard};
+use crate::model::glm53_flash::layers::dsa::{DsaKernelPath, PrefillQuerySharding, ShortPrefillAttention};
+use crate::model::glm53_flash::programs::tensor_parallel::{self, moe::MoeKernelPath, KernelPaths};
+use crate::model::query_shard;
 use crate::op::workspace::WorkspaceParams;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::PerfApiBridge;
@@ -191,12 +192,12 @@ pub fn generate(case: &ExportCase) -> Result<Value, String> {
     let call_backends = case.call_backends.iter().filter(|entry| !entry.is_empty())
         .map(|entry| entry.split_once('=').map(|(call, backend)| (call, &*backend.to_string().leak())).ok_or_else(|| format!("--call-backends takes call_name=backend, got {entry}")))
         .collect::<Result<Vec<(&str, &'static str)>, String>>()?;
-    let build = || glm53_flash::tp::build_layer_range(&model, &parallel, &demand, &constants, case.kernel_paths(), layers.clone(), &call_backends, &PerfApiBridge::structure_only())
+    let build = || tensor_parallel::build_layer_range(&model, &parallel, &demand, &constants, case.kernel_paths(), layers.clone(), &call_backends, &PerfApiBridge::structure_only())
         .map_err(|error| format!("cannot build the program: {error}"));
     let (recording, compiled) = build()?;
     let bridge = PerfApiBridge::new().map_err(|error| format!("the Python perf_api bridge does not start (check PYO3_PYTHON / LD_LIBRARY_PATH / PYTHONPATH): {error}"))?;
     let predict = |batch: &IterationBatch| trace::mixed_durations(&compiled, batch, &bridge, |_| 0.0);
-    let mut ir = export::export(&recording, glm53_flash::tp::LAYER_RANGE_PROGRAM, &compiled, &batch, predict, case.rank)?;
+    let mut ir = export::export(&recording, tensor_parallel::LAYER_RANGE_PROGRAM, &compiled, &batch, predict, case.rank)?;
     let durations = predict(&batch);
     ir["query_sharding"] = case.query_sharding(&batch, &model);
     ir["case"] = serde_json::to_value(case).map_err(|error| error.to_string())?;
@@ -274,11 +275,11 @@ mod tests {
             kernel_path: case.kernel_path(),
         };
         let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(288), 42);
-        let (recording, compiled) = glm53_flash::tp::build_layer_range(&model, &parallel, &demand, &constants, case.kernel_paths(), case.layer..case.layer + case.layer_count, call_backends,
+        let (recording, compiled) = tensor_parallel::build_layer_range(&model, &parallel, &demand, &constants, case.kernel_paths(), case.layer..case.layer + case.layer_count, call_backends,
             &PerfApiBridge::structure_only()).unwrap();
         let batch = case.with_query_shard(iteration_batch(&case, &capture_sizes()).unwrap(), &model);
         let predict = |batch: &IterationBatch| MixedDurations::placeholder_only(&compiled, batch, |_| 1.0);
-        let mut ir = export::export(&recording, glm53_flash::tp::LAYER_RANGE_PROGRAM, &compiled, &batch, predict, case.rank).unwrap();
+        let mut ir = export::export(&recording, tensor_parallel::LAYER_RANGE_PROGRAM, &compiled, &batch, predict, case.rank).unwrap();
         ir["query_sharding"] = case.query_sharding(&batch, &model);
         ir
     }

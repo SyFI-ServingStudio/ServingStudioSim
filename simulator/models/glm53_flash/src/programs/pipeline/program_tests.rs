@@ -1,7 +1,7 @@
 //! Evaluation time of the pipeline-parallel deployments. The numbers are in `tests/golden/arch/deployments/glm53_flash_vllm_*_pp_*`.
 
 use crate::config::Glm53FlashKernelPath;
-use crate::tp::pipeline::Glm53FlashVllmFp8PpParallel;
+use super::Glm53FlashVllmFp8PpParallel;
 use crate::config::Glm53FlashModelCfg;
 use engine::timing::expert_demand::ExpertDemand;
 use engine::timing::PerfApiBridge;
@@ -10,7 +10,7 @@ use engine::unison::compile::LayerFolding;
 use model_testing::test_support::{config_file, contexts, group, hub_file, iteration, median_eval_us};
 use engine::model::pipeline::Pipeline;
 
-use super::pipeline::{self, Batches};
+use super::Batches;
 
 const FP8_CORPUS: &str = "c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm53_flash_fp8/vllm/balanced_c32/capture/20260924/manifest.json";
 
@@ -24,7 +24,7 @@ fn build(pp_size: u16, demand: &ExpertDemand, bridge: &PerfApiBridge) -> Pipelin
         layer_partition: vec![],
         kernel_path: Glm53FlashKernelPath::default(),
     };
-    pipeline::build("glm".to_string(), &model, &parallel, demand, &ConfigConstants::default(), LayerFolding::AllIdentical, bridge).unwrap()
+    super::build("glm".to_string(), &model, &parallel, demand, &ConfigConstants::default(), LayerFolding::AllIdentical, bridge).unwrap()
 }
 
 #[test]

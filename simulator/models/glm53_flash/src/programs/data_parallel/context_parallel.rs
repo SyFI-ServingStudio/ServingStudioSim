@@ -19,7 +19,7 @@ use engine::timing::kernels::MoeEpReduceScatterSpec;
 use engine::timing::BackendDefaults;
 use engine::unison::batch::{BatchPredicate, BatchStep, IterationBatch, RowCountSource};
 use engine::unison::dsl::{self, Approximation, Extent, Tensor};
-use crate::tp::kda::{kda_verify_batch, KdaAttentionBlock};
+use crate::layers::kda::{kda_verify_batch, KdaAttentionBlock};
 use engine::op::{self, Candidate, CommunicationGroup, ExpertParallelGroup, RowsPerRank};
 
 use super::model::{verify_attention_batch, ATTENTION_BATCH};
@@ -341,8 +341,8 @@ pub fn indexer_entries(prefix: u32, tokens: u32) -> u32 {
 mod tests {
     use super::*;
     use engine::contract::DsaCpSegment;
-    use crate::dp_ep::model::verify_rank_batches;
-    use crate::dp_ep::tests::verify_input;
+    use crate::programs::data_parallel::model::verify_rank_batches;
+    use crate::programs::data_parallel::tests::verify_input;
 
     #[test]
     fn a_segment_carries_the_indexer_entries_its_tokens_touch() {

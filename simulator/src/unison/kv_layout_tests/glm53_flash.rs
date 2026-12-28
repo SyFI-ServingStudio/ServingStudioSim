@@ -1,6 +1,6 @@
 use crate::contract::IterwiseUnifiedModel;
 use crate::model::glm53_flash::config::{Glm53FlashModelCfg, Glm53FlashVllmParallel};
-use crate::model::glm53_flash::tp::{self, UnisonGlm53FlashTpModel};
+use crate::model::glm53_flash::programs::tensor_parallel::{self, UnisonGlm53FlashTpModel};
 use crate::model::test_support::config_file;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::routing::RoutingDistribution;
@@ -21,7 +21,7 @@ fn built_tp4() -> UnisonGlm53FlashTpModel {
         kernel_path: Default::default(),
     };
     let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(288), 42);
-    tp::build("unified".into(), &model, &parallel, &demand, &ConfigConstants::default(), LayerFolding::AllIdentical, &PerfApiBridge::structure_only()).unwrap()
+    tensor_parallel::build("unified".into(), &model, &parallel, &demand, &ConfigConstants::default(), LayerFolding::AllIdentical, &PerfApiBridge::structure_only()).unwrap()
 }
 
 /// The fork's "Maximum concurrency for N tokens per request" at TP4 with

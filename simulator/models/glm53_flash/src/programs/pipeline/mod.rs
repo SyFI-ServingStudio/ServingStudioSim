@@ -1,9 +1,12 @@
 //! Pipeline parallelism for GLM-5.3-Flash. Each stage is a range of layers at TP1 / EP1, recorded from the same network as
-//! [`super::model`]; it runs on one GPU, so it has no collectives.
+//! [`crate::programs::tensor_parallel`]; it runs on one GPU, so it has no collectives.
 //!
 //! mHC at a stage boundary: the earlier stage finishes the post before it sends the residual stream, and the later stage runs only the pre.
 //! The two are priced in the later stage as one fused post + pre launch, so its program still has input ports for the previous sublayer's
 //! output and mixing coefficients, while the bytes sent are the residual stream's alone.
+
+#[cfg(test)]
+mod program_tests;
 
 use engine::contract::UnifiedArchInput;
 use crate::config::{hybrid_block_tokens, hybrid_kv_cache_layout, check_input};
@@ -18,8 +21,9 @@ use engine::unison::config_constants::ConfigConstants;
 use engine::unison::dsl;
 use engine::model::pipeline::{Pipeline, PipelineBatches};
 
-use super::dsa::DsaKernelPath;
-use super::model::{backend_defaults_for, with_strided_copy_backends, graph_batch, Glm53Flash, KernelPaths};
+use crate::layers::dsa::DsaKernelPath;
+use crate::programs::tensor_parallel::{backend_defaults_for, graph_batch, Glm53Flash, KernelPaths};
+use crate::vllm_backends::with_strided_copy_backends;
 use engine::model::pipeline::pp_indices;
 use crate::config;
 

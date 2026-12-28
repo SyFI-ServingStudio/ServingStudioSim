@@ -15,20 +15,17 @@ use engine::model::spec::BUILD_CONTEXT;
 use crate::arch_selector::inputs as arch_build;
 use crate::arch_selector::inputs::ArchInputs;
 use crate::arch_selector::config::{AttnArchSel, FfnArchSel, IterArchSel};
-use crate::contract::{DsaCpScope, IterwiseUnifiedModel, SpeculativeUnifiedModel};
-use crate::model::expert_exchange::ExpertExchange;
-use crate::model::glm53_flash::dp_ep::config::Glm53FlashDpAttnEpParallel;
+use crate::contract::{IterwiseUnifiedModel, SpeculativeUnifiedModel};
 use crate::contract::kv_layout::{KvCacheLayout, PipelineKvShares};
 use crate::timing::PerfApiBridge;
 use crate::unison::compile::LayerFolding;
 use crate::unison::config_constants::ConfigConstants;
 use crate::model::deepseek_v4::{self, DeepseekV4Model};
 use crate::model::deepseek_v41::{self, model::{DeepseekV41Model, DeepseekV41SpeculativeModel}};
-use crate::model::glm53_flash::dp_ep::moe::{MoeExchange, MoeKernelPath};
 use crate::model::iterwise::UnisonIterwiseModel;
 use crate::model::qwen3_moe::layerwise::{UnisonQwen3AttnLayerwiseModel, UnisonQwen3FfnLayerwiseModel};
 use crate::model::{
-    glm53_flash, kimi_k31, llama3, minimax_m4, qwen36_local, qwen3_moe,
+    kimi_k31, llama3, minimax_m4, qwen36_local, qwen3_moe,
 };
 
 /// Non-adjacent identical layers also merge into one group: the fewest slots.
@@ -72,18 +69,10 @@ pub fn iterwise(sel: &IterArchSel, step_tokens: Option<u32>, gpu: &str, name: &s
         IterArchSel::Qwen35VllmNvfp4GdnDense(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::InklingVllmNvfp4RelAttnMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::MimoV2VllmFp8SwaMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
-        IterArchSel::Glm53FlashVllmFp8KdaDsaMoe { .. } | IterArchSel::Glm53FlashVllmNvfp4KdaDsaMoe { .. } => {
-            let ArchInputs { model, parallel, demand, weights } = arch_build::glm53_flash_tp_inputs(sel, gpu)?;
-            let mut built = glm53_flash::tp::build(name, &model, &parallel, &demand, &constants(sel)?, FOLDING, bridge).context(BUILD_CONTEXT)?;
-            built.weight_layout = weights;
-            Arc::new(built)
-        }
-        IterArchSel::Glm53FlashVllmFp8DpAttnEpMoe { .. } | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoe { .. } => {
-            let ArchInputs { model, parallel, demand, weights } = arch_build::glm53_flash_dp_ep_inputs(sel, gpu)?;
-            let mut built = glm53_flash::dp_ep::build(name, &model, &parallel, &demand, &constants(sel)?, FOLDING, bridge).context(BUILD_CONTEXT)?;
-            built.weight_layout = weights;
-            Arc::new(built)
-        }
+        IterArchSel::Glm53FlashVllmFp8KdaDsaMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::Glm53FlashVllmNvfp4KdaDsaMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::Glm53FlashVllmFp8DpAttnEpMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::ErgoVllmMxfp4TpAttnEpMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::DeepseekV4Vllm { .. } | IterArchSel::DeepseekV4VllmSerialStreams { .. } => {
             let ArchInputs { model, parallel, demand, .. } = arch_build::deepseek_v4_inputs(sel, step_tokens, gpu)?;
@@ -150,9 +139,8 @@ pub fn speculative(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBri
         IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Glm53VllmNvfp4DsaMoeDflash2(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2(arch) => Arc::new(arch.build(name, gpu, bridge)?),
-        IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. } | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { .. } => {
-            Arc::new(glm53_flash_dflash2(sel, gpu, name, bridge)?)
-        }
+        IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2(arch) => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         other => bail!(not_built(other, "speculative model")),
     })
@@ -195,10 +183,8 @@ pub fn pipeline(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge
             let ArchInputs { model, parallel: (parallel, engram_fetch), demand, .. } = arch_build::deepseek_v41_pp_inputs(sel, gpu)?;
             parts!(deepseek_v41::pipeline::Pipeline::build(&name, &model, &parallel, &demand, &constants(sel)?, engram_fetch, bridge).context(BUILD_CONTEXT)?)
         }
-        IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe { .. } | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe { .. } => {
-            let ArchInputs { model, parallel, demand, .. } = arch_build::glm53_flash_pp_inputs(sel, gpu)?;
-            parts!(glm53_flash::tp::pipeline::build(name, &model, &parallel, &demand, &constants(sel)?, FOLDING, bridge).context(BUILD_CONTEXT)?)
-        }
+        IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe(arch) => parts!(arch.build(name, gpu, bridge)?),
+        IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe(arch) => parts!(arch.build(name, gpu, bridge)?),
         other => bail!(not_built(other, "pipeline-parallel stage model")),
     })
 }
@@ -242,46 +228,6 @@ fn minimax_m4_whole_pipeline(sel: &IterArchSel, gpu: &str, name: String, bridge:
     let IterArchSel::MinimaxM4Pp { pp_size, .. } = sel else { bail!(not_built(sel, "pipeline-parallel stage model")) };
     let ArchInputs { model: (model, draft), parallel, demand, .. } = arch_build::minimax_m4_inputs(sel, gpu)?;
     minimax_m4::pipeline::build_whole(name, &model, &draft, parallel, &demand, *pp_size, FOLDING, bridge).context(BUILD_CONTEXT)
-}
-
-fn glm53_flash_dflash2(sel: &IterArchSel, gpu: &str, name: String, bridge: &PerfApiBridge) -> Result<glm53_flash::dp_ep::speculative::UnisonGlm53FlashDflash2Model> {
-    let ArchInputs { model, parallel, demand, weights } = arch_build::glm53_flash_dflash2_inputs(sel, gpu)?;
-    let target = parallel.target;
-    let exchange = match target.expert_exchange {
-        ExpertExchange::MeasuredAllgather | ExpertExchange::FixedPattern => MoeExchange::GatherScatter,
-        ExpertExchange::MegaMoe => MoeExchange::MegaMoe,
-    };
-    let deployment = glm53_flash::dp_ep::speculative::Dflash2Deployment {
-        draft_tokens: parallel.draft_tokens,
-        kda_verify: parallel.kda_spec_verify,
-        kda_state_dtype: parallel.kda_state_dtype,
-        kda_gate_up_merged: target.kda_gate_b_merged,
-        dsa_front: parallel.dsa_front,
-        moe: MoeKernelPath {
-            router_gate_once: target.router_gate_once,
-            input_copy: target.moe_input_copy,
-            rank_token_budget: target.rank_token_budget,
-            exchange,
-            // MegaMoe outputs routed + shared already summed, so there is no add to merge.
-            sum_in_next_post: target.moe_combine_add_in_mhc_post && exchange == MoeExchange::GatherScatter,
-            ..MoeKernelPath::default()
-        },
-        fixed_expert_exchange: target.expert_exchange == ExpertExchange::FixedPattern,
-        kda_group_size: target.kda_tp_gpus.into(),
-        context_parallel: match (target.layer_context_parallel, target.dsa_context_parallel) {
-            (true, true) => Some(DsaCpScope::Layer),
-            (true, false) => bail!("layer_context_parallel needs dsa_context_parallel"),
-            (false, true) => Some(DsaCpScope::Dsa),
-            (false, false) => None,
-        },
-        draft_chain: parallel.draft_chain,
-        kernels: parallel.kernels,
-    };
-    // Every other choice is in deployment; parallel only gives shapes.
-    let shape = Glm53FlashDpAttnEpParallel::new(target.dp_size, target.max_model_len, target.gpu_name, target.cudagraph_capture_sizes, target.kernel_path);
-    let mut built = glm53_flash::dp_ep::speculative::build(name, &model, &shape, &deployment, &demand, &constants(sel)?, FOLDING, bridge).context(BUILD_CONTEXT)?;
-    built.weight_layout = weights;
-    Ok(built)
 }
 
 fn not_built(sel: &IterArchSel, kind: &str) -> String {

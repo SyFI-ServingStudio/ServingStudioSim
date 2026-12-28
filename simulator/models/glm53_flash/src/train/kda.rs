@@ -1,4 +1,4 @@
-//! Training of the KDA sublayer (CP), as one rank sees it. Forward has the shapes and ops of inference in `tp/kda.rs` (heads
+//! Training of the KDA sublayer (CP), as one rank sees it. Forward has the shapes and ops of inference in `layers/kda.rs` (heads
 //! are not split, CP splits only tokens), except the ops that depend on the batch's prefill list and request state (`op::kda_train`).
 //!
 //! CP: the local tokens are two zigzag segments, each running the chunk forward from a zero state. The segments' final states are
