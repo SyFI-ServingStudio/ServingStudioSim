@@ -159,7 +159,8 @@ class Slot:
     backend: str
     launches: tuple[Mapping[str, Any], ...]
     repeat: int
-    #: The simulator's prediction for all launches (``time_ms`` None: no row in profile.db, or a ``price_rule`` the launches do not add up to).
+    #: The simulator's prediction for all launches (``time_ms`` None: no row in
+    #: profile.db, or a ``price_rule`` the launches do not add up to).
     prediction: Mapping[str, Any]
 
 
@@ -330,6 +331,12 @@ def _parse_slot(entry: Mapping[str, Any]) -> Slot:
             f"{entry['name']}: launches of one slot use different backends {backends}, "
             "which the adapters do not run"
         )
+    for launch in entry["launches"]:
+        if not launch["profilable"]:
+            raise ProgramError(
+                f"{entry['kind']} cannot run {launch['args']}: its time is extrapolated "
+                "from rows within the range its config covers"
+            )
     launches = tuple(
         {key: value for key, value in launch["args"].items() if key != "backend"}
         for launch in entry["launches"]

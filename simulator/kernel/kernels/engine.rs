@@ -252,7 +252,7 @@ pub trait KernelSpec: 'static {
     /// the arithmetic every kernel does there, but not for a config that names
     /// a file. An arch builder proves such a file readable when it constructs
     /// the config; a config deserialized straight from JSON never went through
-    /// one, so this runs at that boundary instead.
+    /// one, so this runs at that boundary, and before any price grid is built.
     ///
     /// Default: nothing to check.
     fn validate_config(_config: &Self::Config) -> anyhow::Result<()> {
@@ -311,6 +311,7 @@ impl<I> OffGrid<I> {
 /// kernel. [`Kernel::eval`] does not use it.
 trait ConfiguredSpec {
     fn kind(&self) -> KernelKind;
+    fn validate(&self) -> anyhow::Result<()>;
     fn profile_kind(&self) -> KernelKind;
     fn backends_field(&self) -> &'static str;
     fn backends(&self) -> &[&'static str];
@@ -340,6 +341,9 @@ struct Configured<'a, S: KernelSpec>(&'a S::Config);
 impl<S: KernelSpec> ConfiguredSpec for Configured<'_, S> {
     fn kind(&self) -> KernelKind {
         S::KIND
+    }
+    fn validate(&self) -> anyhow::Result<()> {
+        S::validate_config(self.0)
     }
     fn profile_kind(&self) -> KernelKind {
         S::profile_kind()
@@ -635,6 +639,10 @@ impl KernelCaches {
             );
             return Ok(Self::none(bridge.answers_misses()));
         }
+
+        // Before the grid, which may divide by a field the rules require to be positive. A structure-only build above asks for no price,
+        // so it may have a geometry nobody can profile.
+        spec.validate().map_err(|error| BuildError::InvalidConfig { name: name.to_string(), kind: spec.kind(), reason: error.to_string() })?;
 
         // A backend of another numeric format than the config's would price the
         // wrong kernel without any missing row to say so: check every candidate
@@ -1295,6 +1303,13 @@ where
 ///   without a row (`feasible: false`) are left out. An input the backend runs
 ///   as several `launches` ([`OffGrid::Launches`]) reads the cells of each. How
 ///   the cache weighs the cells depends on the cache kind and is not reported.
+///   A backend that runs only part of the grid ([`KernelSpec::backend_runs`])
+///   answers from that part, as in [`Kernel::eval`].
+///
+/// `profilable`: the profiler takes each launch's own args. It is false for an
+/// input outside the range the config names (a context longer than its
+/// `max_model_len`), which is priced from the edge rows but cannot be replayed
+/// with these args.
 ///
 /// The grid is the shipped one. A backend with a [`KernelSpec::refined_grid`]
 /// is fitted on that instead once its rows are measured, which takes the DB to
@@ -1353,11 +1368,27 @@ fn rows_of_config(
         cells.len()
     );
     let infeasible = spec.infeasible_mask(&grid);
-    let feasible: Vec<bool> = args
+    let runs: Vec<bool> = args.iter().map(|row| spec.backend_runs(backend, row)).collect();
+    let feasible: Vec<bool> = runs
         .iter()
         .enumerate()
-        .map(|(i, row)| !infeasible.get(i).copied().unwrap_or(false) && spec.backend_runs(backend, row))
+        .map(|(i, &runs)| runs && !infeasible.get(i).copied().unwrap_or(false))
         .collect();
+    // As `BackendCache::limit_reach`: the box of the cells the backend runs, when that is not the whole grid. A side of the box at the
+    // grid's own edge is no limit.
+    let runnable_box: Option<Vec<(f64, f64)>> = (runs.contains(&false) && runs.contains(&true)).then(|| {
+        let running = || cells.iter().zip(&runs).filter(|(_, &runs)| runs).map(|(cell, _)| cell);
+        (0..axes.len())
+            .map(|d| running().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), cell| (lo.min(cell[d]), hi.max(cell[d]))))
+            .collect()
+    });
+    let within_reach = |coords: &Coords| {
+        runnable_box.as_ref().is_none_or(|span| {
+            axes.iter().zip(span).zip(coords.as_slice()).all(|((axis, &(lo, hi)), &x)| {
+                (x >= lo || axis.iter().all(|&point| point >= lo)) && (x <= hi || axis.iter().all(|&point| point <= hi))
+            })
+        })
+    };
 
     let mut swept = Vec::new();
     let mut fixed = Map::new();
@@ -1385,16 +1416,19 @@ fn rows_of_config(
         })
         .collect();
 
-    // The cells around one launch, and whether it lies beyond an edge of the grid.
+    // The cells around one launch, and whether it lies beyond an edge of the grid (or of the box, when the backend cannot reach it).
     let cells_around = |coords: &Coords| -> (Vec<usize>, bool) {
         let mut beyond = false;
+        let limits = runnable_box.as_ref().filter(|_| !within_reach(coords));
         let mut indices = vec![0usize];
         for (d, (axis, &x)) in axes.iter().zip(coords.as_slice()).enumerate() {
+            let (lo, hi) = limits.map_or((f64::NEG_INFINITY, f64::INFINITY), |span| span[d]);
+            let x = x.max(lo);
             // An axis is not always ascending (`Axis::chain` keeps segment
             // order; the caches sort), so take neighbours by value.
             let nearest = |keep: &dyn Fn(f64) -> bool| {
                 (0..axis.len())
-                    .filter(|&i| keep(axis[i]))
+                    .filter(|&i| (lo..=hi).contains(&axis[i]) && keep(axis[i]))
                     .min_by(|&i, &j| (axis[i] - x).abs().total_cmp(&(axis[j] - x).abs()))
             };
             let picks = match (nearest(&|v| v <= x), nearest(&|v| v >= x)) {
@@ -1413,11 +1447,14 @@ fn rows_of_config(
     let mut reads = Vec::with_capacity(inputs.len());
     for input in inputs {
         let (coords, launches) = launch_coords(input, backend, &|coords| !cells_around(coords).1)?;
-        let mut extrapolated = false;
+        let mut extrapolated = !within_reach(&coords);
+        let mut profilable = true;
         let mut indices = Vec::new();
         for launch in &launches {
             let (around, beyond) = cells_around(launch);
-            extrapolated |= beyond;
+            extrapolated |= beyond || !within_reach(launch);
+            let cell = SweepGrid::new(launch.as_slice().iter().map(|&x| vec![x]).collect());
+            profilable &= !spec.infeasible_mask(&cell).contains(&true) && spec.enumerate(&cell, backend).iter().all(|args| spec.backend_runs(backend, args));
             indices.extend(around.into_iter().filter(|&cell| feasible[cell]));
         }
         indices.sort_unstable();
@@ -1427,6 +1464,7 @@ fn rows_of_config(
             "coords": coords.as_slice(),
             "launches": launches.len(),
             "extrapolated": extrapolated,
+            "profilable": profilable,
             "rows": indices,
         }));
     }

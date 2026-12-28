@@ -43,12 +43,19 @@ struct InnerOp {
     slots: Range<usize>,
 }
 
-/// The built ops, in order; slot names are `{composite slot name}.{op name}`. `counting` has the slots of the ops before them: an op's
-/// slot count is known only after its slots are created, so they are created on this temporary builder.
-fn build_ops(name: &str, call_name: &str, ops: &[RecordedCall], backend_defaults: &BackendDefaults, bridge: &PerfApiBridge, counting: &mut CostTreeBuilder) -> Result<Vec<InnerOp>, BuildError> {
+/// Backends set for the composite's own name would be ignored.
+fn refuse_backends_of_group(name: &str, call_name: &str, backend_defaults: &BackendDefaults) -> Result<(), BuildError> {
     if backend_defaults.call_names().any(|entry| entry == call_name) {
-        return Err(BuildError::InvalidProgram { program: name.to_string(), reason: format!("backends are set for the call {call_name}, which only groups other ops: set them by kernel kind, or for a call inside") });
+        return Err(BuildError::InvalidProgram { program: name.to_string(), reason: format!("backends are set for the call {call_name}, which only groups other ops: set them by kernel kind, or give a candidate its own table") });
     }
+    Ok(())
+}
+
+/// The built ops, in order; slot names are `{composite slot name}.{op name}`. `counting` has the slots of the ops before them: an op's
+/// slot count is known only after its slots are created, so they are created on this temporary builder. An op inside takes the backends of
+/// its own name, like a call of that name outside.
+fn build_ops(name: &str, call_name: &str, ops: &[RecordedCall], backend_defaults: &BackendDefaults, bridge: &PerfApiBridge, counting: &mut CostTreeBuilder) -> Result<Vec<InnerOp>, BuildError> {
+    refuse_backends_of_group(name, call_name, backend_defaults)?;
     ops.iter()
         .filter_map(|op| op.op_description.as_ref().map(|description| {
             let built = description.build(format!("{name}.{}", op.name), &op.name, backend_defaults, bridge)?;
@@ -168,6 +175,8 @@ impl OpDescription for FastestOpDescription {
         Some(Approximation::Undefined("keeps whichever path is priced fastest; the condition on which the engine switches is not recorded"))
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
+        // A candidate with its own table does not look at the deployment's.
+        refuse_backends_of_group(&name, call_name, backend_defaults)?;
         let mut counting = CostTreeBuilder::new();
         let candidates = self.candidates.iter()
             .map(|candidate| {

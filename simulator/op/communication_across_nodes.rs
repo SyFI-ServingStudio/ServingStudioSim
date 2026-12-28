@@ -199,6 +199,7 @@ pub fn moe_alltoall_across_nodes(name: &str, input: Tensor, routing: Tensor, out
     let ep_size = expert_parallel.group.rank_count;
     assert!(gpus_per_node > 0 && ep_size > gpus_per_node && ep_size % gpus_per_node == 0, "{name}: EP {ep_size} should span a whole number of nodes, more than one ({gpus_per_node} GPUs per node)");
     let node_count = ep_size / gpus_per_node;
+    assert!(expert_parallel.num_experts.is_multiple_of(node_count), "{name}: {} experts do not divide over {node_count} nodes", expert_parallel.num_experts);
     let experts_per_node = expert_parallel.num_experts / node_count;
     let input_info = dsl::tensor_info(input);
     assert_eq!(input_info.dtype, DType::Bf16, "{name}: the exchange is modeled for bf16");

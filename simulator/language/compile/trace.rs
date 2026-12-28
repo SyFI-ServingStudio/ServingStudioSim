@@ -61,8 +61,8 @@ pub enum DurationSource {
     /// Measured (interpolated from profile.db).
     Measured,
     /// Its launches are measured, but the simulation prices it by a rule instead of their sum ([`SlotLaunches::price_rule`]); the duration here
-    /// is their sum. A choice by price that involves such a slot is made with that sum too, which can differ from the simulation's;
-    /// [`audit_launches`] finds the deployments where it does.
+    /// is their sum. A choice by price that involves such a slot is made with that sum too, which can differ from the simulation's:
+    /// [`MixedDurations::uncertain_choice`] marks it.
     ///
     /// [`SlotLaunches::price_rule`]: crate::compile::SlotLaunches::price_rule
     ByRule,
@@ -78,6 +78,9 @@ pub struct MixedDurations {
     pub sources: Vec<DurationSource>,
     /// The fastest backend of each launch of a measured slot. Launches of one slot can differ; empty when not measured.
     pub measured_backends: Vec<Vec<String>>,
+    /// Slots of candidates whose choice depends on a [`DurationSource::ByRule`] slot's price, which is not known here: the simulation may
+    /// keep another candidate.
+    pub uncertain_choice: Vec<bool>,
     /// (kind, reason) → slots with placeholders. The reason is the first line of the build error, or that the point is not covered.
     pub placeholder_reasons: BTreeMap<(String, String), usize>,
 }
@@ -85,6 +88,8 @@ pub struct MixedDurations {
 impl MixedDurations {
     /// Of the candidates an op chooses from by price, keeps the one it would take.
     fn drop_losers(&mut self, compiled: &CompiledProgram, batch: &IterationBatch) {
+        let by_rule: Vec<usize> = (0..self.sources.len()).filter(|&slot| self.sources[slot] == DurationSource::ByRule).collect();
+        self.uncertain_choice = uncertain_choices(&self.slots, &by_rule, |slots| compiled.keep_chosen(batch, slots));
         let lost = compiled.keep_chosen(batch, &mut self.slots);
         for (index, _) in lost.iter().enumerate().filter(|(_, lost)| **lost) {
             self.sources[index] = DurationSource::NotExecuted;
@@ -98,6 +103,7 @@ impl MixedDurations {
             slots: Vec::with_capacity(compiled.n_slots()),
             sources: Vec::with_capacity(compiled.n_slots()),
             measured_backends: vec![Vec::new(); compiled.n_slots()],
+            uncertain_choice: Vec::new(),
             placeholder_reasons: BTreeMap::new(),
         };
         for (slot, slot_executed) in compiled.tree().slots.iter().zip(executed) {
@@ -116,6 +122,20 @@ impl MixedDurations {
     }
 }
 
+/// The slots `choose` would keep or drop differently if one of the slots `by_rule` cost nothing, or more than anything else.
+fn uncertain_choices(slots: &[LeafMetrics], by_rule: &[usize], choose: impl Fn(&mut [LeafMetrics]) -> Vec<bool>) -> Vec<bool> {
+    let lost = choose(&mut slots.to_vec());
+    let mut uncertain = vec![false; slots.len()];
+    for &slot in by_rule {
+        for time_ms in [0.0, f32::MAX] {
+            let mut priced = slots.to_vec();
+            priced[slot].m.time_ms = time_ms;
+            uncertain.iter_mut().zip(lost.iter().zip(choose(&mut priced))).for_each(|(uncertain, (lost, other))| *uncertain |= *lost != other);
+        }
+    }
+    uncertain
+}
+
 /// Each slot's duration, measured if profile.db has it and a placeholder otherwise (rules in the module comment). compiled may be built
 /// with structure_only, since [`CompiledProgram::slot_inputs`] gives the Inputs without timing a kernel; bridge is the real
 /// `PerfApiBridge::new()`. A kernel is built once per (kind, config).
@@ -127,6 +147,7 @@ pub fn mixed_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridg
         slots: Vec::with_capacity(compiled.n_slots()),
         sources: Vec::with_capacity(compiled.n_slots()),
         measured_backends: Vec::with_capacity(compiled.n_slots()),
+        uncertain_choice: Vec::new(),
         placeholder_reasons: BTreeMap::new(),
     };
     let mut reasons = Vec::with_capacity(compiled.n_slots());
@@ -236,7 +257,7 @@ pub(crate) fn audit(compiled: &CompiledProgram, batch: &IterationBatch, priced: 
                 own_ms.is_finite()
             } else {
                 audit.compared += 1;
-                (own_ms - listed_ms).abs() <= ROUNDING * own_ms.max(listed_ms)
+                own_ms.is_finite() && listed_ms.is_finite() && (own_ms - listed_ms).abs() <= ROUNDING * own_ms.max(listed_ms)
             };
             let own_backend = leaf.kernel_config["backends"].get(usize::from(own.backend_index)).and_then(Value::as_str);
             let same_backend = match (&launches[index], &relisted.measured_backends[index][..], own_backend) {
@@ -367,6 +388,7 @@ pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledPro
                     "backends": tree.slots[*slot].kernel_config["backends"],
                     "measured_backends": durations.measured_backends[*slot].iter().collect::<BTreeSet<_>>(),
                     "duration_source": format!("{:?}", durations.sources[*slot]).to_lowercase(),
+                    "uncertain_choice": durations.uncertain_choice[*slot],
                     "time_ms": durations.slots[*slot].m.time_ms,
                 })).collect();
                 let kinds: Vec<&str> = slot_indices.iter().map(|slot| tree.slots[*slot].kind.as_str()).collect();
@@ -457,4 +479,19 @@ pub fn write_chrome_trace(path: &Path, trace: &Value) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, serde_json::to_string(trace).expect("the trace serializes"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Slots 0 and 1 compete, slot 2 always runs. Priced by a rule, slot 0 may win or lose; slot 2's price decides nothing.
+    #[test]
+    fn a_choice_is_uncertain_only_where_a_rule_priced_slot_competes() {
+        let slots = [25.0, 30.0, 5.0].map(|time_ms| { let mut slot = LeafMetrics::ZERO; slot.m.time_ms = time_ms; slot });
+        let faster = |slots: &mut [LeafMetrics]| { let first_wins = slots[0].m.time_ms <= slots[1].m.time_ms; vec![!first_wins, first_wins, false] };
+        assert_eq!(uncertain_choices(&slots, &[0], faster), [true, true, false]);
+        assert_eq!(uncertain_choices(&slots, &[2], faster), [false; 3]);
+        assert_eq!(uncertain_choices(&slots, &[], faster), [false; 3]);
+    }
 }

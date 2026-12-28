@@ -179,6 +179,29 @@ mod tests {
         }
     }
 
+    /// The rows a query reports are the ones the price reads: the cooperative backend answers 100 requests as calls of 64 and 36 from the
+    /// cells it runs, not from the grid's masked 96 and 128. A context past the config's range is priced, but no profiler runs it.
+    #[test]
+    fn a_rows_query_follows_the_backend_and_the_config_range() {
+        let entry = inventory::iter::<crate::kernels::engine::KernelQueryEntry>.into_iter().find(|entry| entry.kind == SparseIndexerTopkSpec::KIND).unwrap();
+        let inputs = [(100, 4096), (64, 4096), (1, 131_072)].map(|(batch_size, context_len)| serde_json::json!({ "batch_size": batch_size, "context_len": context_len }));
+        let report = (entry.rows)(serde_json::to_value(config(COOPERATIVE_BACKEND, 1)).unwrap(), None, &inputs).unwrap();
+        let read = |input: usize, field: &str| report["inputs"][input][field].clone();
+        assert_eq!((read(0, "launches"), read(0, "extrapolated"), read(0, "profilable")), (2.into(), true.into(), true.into()));
+        let batches: Vec<_> = read(0, "rows").as_array().unwrap().iter().map(|row| report["rows"][row.as_u64().unwrap() as usize]["coords"][0].as_f64().unwrap()).collect();
+        assert_eq!(batches, [32.0, 48.0, 64.0]);
+        assert_eq!((read(1, "launches"), read(1, "extrapolated"), read(1, "profilable")), (1.into(), false.into(), true.into()));
+        assert_eq!((read(2, "extrapolated"), read(2, "profilable")), (true.into(), false.into()));
+        assert!(!read(2, "rows").as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_config_that_breaks_the_rules_is_refused_before_its_grid_is_made() {
+        let bridge = crate::bridge::PerfApiBridge::new_uninit_for_test();
+        let error = SparseIndexerTopkKernel::build("topk".into(), config("vllm_cuda", 0), &bridge).err().unwrap();
+        assert!(matches!(error, crate::bridge::BuildError::InvalidConfig { .. }), "{error}");
+    }
+
     fn feasible(cfg: &DsaPersistentTopkDecodeKernelConfig) -> Vec<(f64, f64)> {
         let grid = SparseIndexerTopkSpec::sweep_grid(cfg);
         let mask = SparseIndexerTopkSpec::infeasible_mask(cfg, &grid);

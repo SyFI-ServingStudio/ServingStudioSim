@@ -166,7 +166,8 @@ impl BuiltOp for BuiltMoeOp {
 }
 
 impl BuiltMoeOp {
-    /// How many distinct experts each layer hits; empty without requests.
+    /// How many distinct experts each layer hits; empty without requests. The table covers the deployment's largest batch: the program
+    /// makes one entry per request count it accepts.
     fn distinct_experts(&self, batch: &IterationBatch) -> &[u32] {
         (batch.request_count as usize).checked_sub(1).map_or(&[], |index| &self.layers.distinct_experts[index])
     }

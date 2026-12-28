@@ -48,6 +48,10 @@ pub enum BuildError {
     #[error(transparent)]
     BridgeError(PerfApiError),
 
+    /// The kernel config breaks a rule of its kind (`KernelSpec::validate_config`).
+    #[error("invalid {kind} config of {name}: {reason}")]
+    InvalidConfig { name: String, kind: KernelKind, reason: String },
+
     #[error("cache fit failed for {kind}: {reason}")]
     FitFailed { kind: KernelKind, reason: String },
 

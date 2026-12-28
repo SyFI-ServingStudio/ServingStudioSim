@@ -41,7 +41,12 @@ def _call(index, name, reads, writes, *slots, executed=True):
 
 
 def _slot(kind, backend, args, time_ms=0.01, executed=True, repeat=1):
-    launch = {"args": {"backend": backend, **args}, "exact_row": True, "rows_read": [[T]]}
+    launch = {
+        "args": {"backend": backend, **args},
+        "exact_row": True,
+        "profilable": True,
+        "rows_read": [[T]],
+    }
     return {
         "kind": kind, "backend": backend, "launches": [launch], "repeat": repeat,
         "prediction": {"time_ms": time_ms, "exact_row": True, "extrapolated": False},
@@ -88,6 +93,12 @@ GATE = {
         "reads": ["left", "right"], "writes": ["output"],
     }
 }  # fmt: skip
+
+
+def test_a_launch_that_cannot_be_profiled_is_refused(document):
+    document["slots"][0]["launches"][0]["profilable"] = False
+    with pytest.raises(ir.ProgramError, match="cannot run"):
+        ir.parse(document)
 
 
 def test_only_executed_calls_remain_and_views_reach_storage(document):

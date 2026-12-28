@@ -163,6 +163,9 @@ fn launches_of(index: usize, kind: &str, config: &Value, launches: &SlotLaunches
         "exact_row": launches.price_rule.is_none() && all_launches("exact_row", true),
         "extrapolated": !all_launches("extrapolated", false),
     });
+    if priced.uncertain_choice[index] {
+        prediction["uncertain_choice"] = json!(true);
+    }
     if let Some(rule) = launches.price_rule {
         prediction["price_rule"] = json!(rule);
     }
@@ -188,6 +191,8 @@ fn launch_of(entry: &KernelQueryEntry, config: &Value, backend: &str, input: &Va
     }
     Ok(json!({
         "backend": backend, "args": args, "exact_row": exact_row, "extrapolated": extrapolated,
+        // False: priced from rows of a narrower config; the profiler refuses these args, so the launch cannot be replayed.
+        "profilable": read["profilable"],
         "rows_read": row_indices.iter().map(|&row| rows["rows"][row]["coords"].clone()).collect::<Vec<_>>(),
     }))
 }
