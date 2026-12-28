@@ -319,26 +319,32 @@ impl CompiledProgram {
             .collect()
     }
 
-    /// Zeroes the slots of the candidates that lose by price ([`BuiltOp::keep_chosen`]); `slots` are priced as if every slot that may run did.
-    pub(crate) fn keep_chosen(&self, batch: &IterationBatch, slots: &mut [LeafMetrics]) {
+    /// Zeroes the slots of the candidates that lose by price ([`BuiltOp::keep_chosen`]) and returns which they are; `slots` are priced as
+    /// if every slot that may run did.
+    pub(crate) fn keep_chosen(&self, batch: &IterationBatch, slots: &mut [LeafMetrics]) -> Vec<bool> {
+        let mut lost = vec![false; slots.len()];
         let batches = self.resolve_batches(batch);
         let mut first_slot = 0;
         for op_call in &self.op_calls {
             let own_slots = first_slot..first_slot + op_call.slot_count;
             first_slot = own_slots.end;
             if op_call.predicates.iter().all(|(predicate, batch_index)| predicate.is_met(batches[*batch_index])) {
-                op_call.built_op.keep_chosen(batches[op_call.batch_index], &mut slots[own_slots]);
+                op_call.built_op.keep_chosen(batches[op_call.batch_index], &mut slots[own_slots.clone()], &mut lost[own_slots]);
             }
         }
+        lost
     }
 
     /// What each launched slot needs beside its operands ([`BuiltOp::workspace`]). None: it does not launch, or its op does not say, or
-    /// not the same for every backend it may run on.
+    /// not the same for every backend it may run on, or it launches on another kernel config than the slot's, whose backends the op was not asked about.
     pub(crate) fn slot_workspaces(&self, batch: &IterationBatch, params: WorkspaceParams) -> Vec<Option<Vec<Workspace>>> {
         let mut listed = Vec::with_capacity(self.n_slots());
         self.visit_slots(batch, |built_op, batch, slot| {
             let candidates = self.tree().slots[listed.len()].kernel_config["backends"].as_array();
             listed.push(slot.and_then(|slot| {
+                if built_op.slot_launches(batch, slot).is_some_and(|launches| !launches.own_configs.is_empty()) {
+                    return None;
+                }
                 let mut stated = candidates?.iter().map(|backend| built_op.workspace(&WorkspaceQuery { batch, slot, backend: backend.as_str()?, params }));
                 let first = stated.next()??;
                 stated.all(|other| other.as_ref() == Some(&first)).then_some(first)
@@ -611,7 +617,7 @@ fn write_repeats(node: &CostNode, times: u32, repeats: &mut [u32]) {
     match node {
         CostNode::Leaf(slot) => repeats[*slot] = times,
         CostNode::Sum(children) | CostNode::Max { children, .. } | CostNode::Parallel { children, .. } => children.iter().for_each(|child| write_repeats(child, times, repeats)),
-        CostNode::Scale { n, child } => write_repeats(child, times * n, repeats),
+        CostNode::Scale { n, child } => write_repeats(child, times.checked_mul(*n).expect("a slot repeats more than u32::MAX times"), repeats),
         CostNode::Labeled { child, .. } => write_repeats(child, times, repeats),
     }
 }

@@ -94,9 +94,9 @@ pub trait BuiltOp: Send + Sync {
     fn slot_launches(&self, _batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
         None
     }
-    /// Zeroes the slots that do not run once the prices are known: `slots` are this op's, each priced as if it ran. Only
-    /// [`op::fastest`](../../op/composition.rs) chooses by price.
-    fn keep_chosen(&self, _batch: &IterationBatch, _slots: &mut [LeafMetrics]) {}
+    /// Zeroes the slots that do not run once the prices are known and marks them in `lost`: `slots` are this op's, each priced as if
+    /// it ran. Only [`op::fastest`](../../op/composition.rs) chooses by price. Call it once per set of prices.
+    fn keep_chosen(&self, _batch: &IterationBatch, _slots: &mut [LeafMetrics], _lost: &mut [bool]) {}
     /// The memory one launch of a slot needs beside its operands, written per backend from the engine source. An empty list: the source was
     /// read and it needs none; `None` (default): unknown. Asked only for slots whose `launches_slot` is true; pricing does not read it.
     fn workspace(&self, _query: &WorkspaceQuery) -> Option<Vec<Workspace>> {

@@ -203,6 +203,19 @@ fn missing_and_time(slots: &[LeafMetrics]) -> (bool, f32) {
 }
 
 impl BuiltFastestOp {
+    /// The competing candidates but the fastest, by `slots` in which every candidate has already chosen inside itself.
+    fn losers<'a>(&'a self, batch: &'a IterationBatch, slots: &[LeafMetrics]) -> impl Iterator<Item = &'a BuiltCandidate> {
+        let mut best: Option<(usize, (bool, f32))> = None;
+        for (index, candidate) in self.candidates.iter().enumerate().filter(|(_, candidate)| candidate.competes(batch)) {
+            let price = missing_and_time(&slots[candidate.slots.clone()]);
+            if best.is_none_or(|(_, best_price)| beats(price, best_price)) {
+                best = Some((index, price));
+            }
+        }
+        let (winner, _) = best.expect("fastest: no candidate's condition holds in this iteration");
+        self.candidates.iter().enumerate().filter(move |(index, candidate)| *index != winner && candidate.competes(batch)).map(|(_, candidate)| candidate)
+    }
+
     fn inputs(&self, batch: &IterationBatch) -> Vec<SlotInput> {
         let (mut slots, mut inputs) = ([LeafMetrics::ZERO; MAX_FASTEST_SLOTS], Vec::new());
         let mut recorder = Evaluator::with_inputs(&mut slots, &mut inputs);
@@ -224,7 +237,10 @@ impl BuiltOp for BuiltFastestOp {
                 let mut own_evaluator = Evaluator::new(&mut slots[candidate.slots.clone()]);
                 candidate.ops.iter().for_each(|inner| inner.op.eval(batch, true, &mut own_evaluator));
             }
-            self.keep_chosen(batch, &mut slots[..self.slot_count]);
+            // The candidates' own evals have already chosen inside themselves.
+            for loser in self.losers(batch, &slots[..self.slot_count]) {
+                slots[loser.slots.clone()].fill(LeafMetrics::ZERO);
+            }
         }
         // Inputs are built only when recording, all slots at once.
         let inputs = OnceCell::new();
@@ -232,23 +248,13 @@ impl BuiltOp for BuiltFastestOp {
             evaluator.push(*metrics, || inputs.get_or_init(|| self.inputs(batch))[index].clone());
         }
     }
-    fn keep_chosen(&self, batch: &IterationBatch, slots: &mut [LeafMetrics]) {
-        let mut best: Option<(&BuiltCandidate, (bool, f32))> = None;
-        for candidate in self.candidates.iter().filter(|candidate| candidate.competes(batch)) {
-            let own_slots = &mut slots[candidate.slots.clone()];
-            candidate.ops.iter().for_each(|inner| inner.op.keep_chosen(batch, &mut own_slots[inner.slots.start - candidate.slots.start..inner.slots.end - candidate.slots.start]));
-            let price = missing_and_time(own_slots);
-            let loser = match best {
-                Some((_, best_price)) if !beats(price, best_price) => candidate,
-                previous => {
-                    best = Some((candidate, price));
-                    let Some((previous, _)) = previous else { continue };
-                    previous
-                }
-            };
+    fn keep_chosen(&self, batch: &IterationBatch, slots: &mut [LeafMetrics], lost: &mut [bool]) {
+        let competing = self.candidates.iter().filter(|candidate| candidate.competes(batch));
+        competing.flat_map(|candidate| &candidate.ops).for_each(|inner| inner.op.keep_chosen(batch, &mut slots[inner.slots.clone()], &mut lost[inner.slots.clone()]));
+        for loser in self.losers(batch, slots) {
             slots[loser.slots.clone()].fill(LeafMetrics::ZERO);
+            lost[loser.slots.clone()].fill(true);
         }
-        assert!(best.is_some(), "fastest: no candidate's condition holds in this iteration");
     }
     /// Which of several competing candidates runs depends on their prices, which are not known here: all of them count as launching until
     /// [`Self::keep_chosen`].
@@ -274,6 +280,7 @@ impl BuiltOp for BuiltFastestOp {
 /// For identical launch sequences outside layers. Target layers use `dsl::in_layer` (a compile option decides folding), but layers inside
 /// one `dsl::per_rank` region that spans several (a rank's whole graph, a draft model) cannot, so they use this. Returns the last output.
 pub fn repeat<Output>(name: &str, count: u32, region: impl FnOnce() -> Output) -> Output {
+    assert!(count > 0, "{name}: repeat needs a count of at least 1");
     let (output, ops) = dsl::take_calls(name, region);
     let (reads, writes) = external_access(ops.iter());
     let approximations = approximations_of(&ops);
@@ -309,8 +316,8 @@ impl BuiltOp for BuiltRepeatOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         self.ops.iter().for_each(|inner| inner.op.eval(batch, active, evaluator));
     }
-    fn keep_chosen(&self, batch: &IterationBatch, slots: &mut [LeafMetrics]) {
-        self.ops.iter().for_each(|inner| inner.op.keep_chosen(batch, &mut slots[inner.slots.clone()]));
+    fn keep_chosen(&self, batch: &IterationBatch, slots: &mut [LeafMetrics], lost: &mut [bool]) {
+        self.ops.iter().for_each(|inner| inner.op.keep_chosen(batch, &mut slots[inner.slots.clone()], &mut lost[inner.slots.clone()]));
     }
     fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
         let (op, own_slot) = op_of_slot(&self.ops, slot);
@@ -328,9 +335,12 @@ impl BuiltOp for BuiltRepeatOp {
 
 #[cfg(test)]
 mod tests {
-    use super::{beats, repeat};
+    use super::{beats, repeat, BuiltCandidate, BuiltFastestOp, InnerOp};
     use kernel::bridge::DType;
-    use language::batch::RowCountSource;
+    use kernel::kernels::ElementwiseKernelInput;
+    use kernel::{CostNode, CostTreeBuilder, CoverageFlags, Evaluator, LeafMetrics};
+    use language::batch::{IterationBatch, RowCountSource};
+    use crate::BuiltOp;
     use language::dsl::{self, Extent};
 
     /// Reading a part of a tensor written inside is not an outside read; reading a part of one never written inside still is.
@@ -360,5 +370,67 @@ mod tests {
         assert!(!beats((true, 0.0), (false, 2.0)));
         assert!(!beats((true, 0.0), (true, 1.0)));
         assert!(beats((false, 9.0), (true, 0.0)));
+    }
+
+    /// One slot with a fixed price; `None` has no coverage.
+    struct Priced(Option<f32>);
+
+    impl Priced {
+        fn price(&self) -> LeafMetrics {
+            let mut metrics = LeafMetrics::ZERO;
+            match self.0 {
+                Some(time_ms) => metrics.m.time_ms = time_ms,
+                None => metrics.coverage = CoverageFlags::NO_COVERAGE,
+            }
+            metrics
+        }
+    }
+
+    impl BuiltOp for Priced {
+        fn compile(&self, _builder: &mut CostTreeBuilder) -> CostNode {
+            unreachable!("only priced")
+        }
+        fn eval(&self, _batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+            evaluator.push(if active { self.price() } else { LeafMetrics::ZERO }, || ElementwiseKernelInput { num_tokens: 1 }.into());
+        }
+    }
+
+    fn fastest_of(candidates: Vec<(Box<dyn BuiltOp>, usize)>) -> (Box<dyn BuiltOp>, usize) {
+        let mut slot_count = 0;
+        let candidates = candidates.into_iter().map(|(op, slots)| {
+            let own = slot_count..slot_count + slots;
+            slot_count = own.end;
+            BuiltCandidate { ops: vec![InnerOp { op, slots: own.clone() }], only_if: None, slots: own }
+        }).collect();
+        (Box::new(BuiltFastestOp { candidates, slot_count }), slot_count)
+    }
+
+    /// A `fastest` inside another chooses once, whether the op evaluates or the slots are priced one by one and then sifted.
+    #[test]
+    fn a_nested_choice_is_made_once() {
+        let priced = |price| (Box::new(Priced(price)) as Box<dyn BuiltOp>, 1);
+        let batch = IterationBatch::default();
+        for (prices, winner) in [
+            ([Some(3.0), Some(1.0), Some(2.0)], 1),
+            ([Some(3.0), Some(4.0), Some(2.0)], 2),
+            ([None, None, Some(2.0)], 2),
+            ([None, None, None], 0),
+            // A measured zero is a price, not a loser.
+            ([Some(0.0), Some(1.0), Some(2.0)], 0),
+        ] {
+            let [first, second, third] = prices;
+            let (nested, slot_count) = fastest_of(vec![fastest_of(vec![priced(first), priced(second)]), priced(third)]);
+            let mut evaluated = vec![LeafMetrics::ZERO; slot_count];
+            nested.eval(&batch, true, &mut Evaluator::new(&mut evaluated));
+            let mut sifted: Vec<LeafMetrics> = prices.map(|price| Priced(price).price()).to_vec();
+            let mut lost = vec![false; slot_count];
+            nested.keep_chosen(&batch, &mut sifted, &mut lost);
+            assert_eq!(lost, [0, 1, 2].map(|slot| slot != winner), "{prices:?}");
+            for slots in [evaluated, sifted] {
+                let kept: Vec<Option<f32>> = slots.iter().map(|slot| (!slot.coverage.contains(CoverageFlags::NO_COVERAGE)).then_some(slot.m.time_ms)).collect();
+                let expected = [0, 1, 2].map(|slot| if slot == winner { prices[slot] } else { Some(0.0) });
+                assert_eq!(kept, expected, "{prices:?}");
+            }
+        }
     }
 }

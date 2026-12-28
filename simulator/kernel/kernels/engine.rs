@@ -1289,8 +1289,14 @@ where
 ///   one that never changes is fixed by the config.
 /// - input → rows: `cache_coords` places a runtime input in the grid. The rows
 ///   it reads are the grid cells around it: on an axis value that value, between
-///   two values both, beyond the grid the nearest edge (`extrapolated`). How the
-///   cache weighs those cells depends on the cache kind and is not reported.
+///   two values both, beyond the grid the nearest edge (`extrapolated`). Cells
+///   without a row (`feasible: false`) are left out. An input the backend runs
+///   as several `launches` ([`OffGrid::Launches`]) reads the cells of each. How
+///   the cache weighs the cells depends on the cache kind and is not reported.
+///
+/// The grid is the shipped one. A backend with a [`KernelSpec::refined_grid`]
+/// is fitted on that instead once its rows are measured, which takes the DB to
+/// know.
 ///
 /// `backend` defaults to the config's first backend.
 fn rows_from_json<S>(
@@ -1304,17 +1310,25 @@ where
     S::Input: serde::de::DeserializeOwned,
 {
     let config = valid_config::<S>(config)?;
-    rows_of_config(&Configured::<S>(&config), backend, inputs, &|input| {
+    rows_of_config(&Configured::<S>(&config), backend, inputs, &|input, backend, in_grid| {
         let input: S::Input = from_json(input.clone(), "input", S::KIND, "Input")?;
-        Ok(S::cache_coords(&config, &input))
+        let coords = S::cache_coords(&config, &input);
+        let launches = match S::off_grid(&config, &input, backend) {
+            OffGrid::Launches(pieces) if !in_grid(&coords) => pieces.iter().map(|piece| S::cache_coords(&config, piece)).collect(),
+            _ => vec![coords],
+        };
+        Ok((coords, launches))
     })
 }
+
+/// An input's coordinates and those of the launches `backend` runs it as.
+type LaunchCoords<'a> = dyn Fn(&serde_json::Value, &'static str, &dyn Fn(&Coords) -> bool) -> anyhow::Result<(Coords, Vec<Coords>)> + 'a;
 
 fn rows_of_config(
     spec: &dyn ConfiguredSpec,
     backend: Option<&str>,
     inputs: &[serde_json::Value],
-    cache_coords: &dyn Fn(&serde_json::Value) -> anyhow::Result<Coords>,
+    launch_coords: &LaunchCoords,
 ) -> anyhow::Result<serde_json::Value> {
     use serde_json::{json, Map, Value};
 
@@ -1337,6 +1351,11 @@ fn rows_of_config(
         cells.len()
     );
     let infeasible = spec.infeasible_mask(&grid);
+    let feasible: Vec<bool> = args
+        .iter()
+        .enumerate()
+        .map(|(i, row)| !infeasible.get(i).copied().unwrap_or(false) && spec.backend_runs(backend, row))
+        .collect();
 
     let mut swept = Vec::new();
     let mut fixed = Map::new();
@@ -1359,48 +1378,52 @@ fn rows_of_config(
             json!({
                 "coords": coords,
                 "args": row.fields(),
-                "feasible": !infeasible.get(i).copied().unwrap_or(false),
+                "feasible": feasible[i],
             })
         })
         .collect();
 
+    // The cells around one launch, and whether it lies beyond an edge of the grid.
+    let cells_around = |coords: &Coords| -> (Vec<usize>, bool) {
+        let mut beyond = false;
+        let mut indices = vec![0usize];
+        for (d, (axis, &x)) in axes.iter().zip(coords.as_slice()).enumerate() {
+            // An axis is not always ascending (`Axis::chain` keeps segment
+            // order; the caches sort), so take neighbours by value.
+            let nearest = |keep: &dyn Fn(f64) -> bool| {
+                (0..axis.len())
+                    .filter(|&i| keep(axis[i]))
+                    .min_by(|&i, &j| (axis[i] - x).abs().total_cmp(&(axis[j] - x).abs()))
+            };
+            let picks = match (nearest(&|v| v <= x), nearest(&|v| v >= x)) {
+                (Some(lower), Some(upper)) if lower == upper => vec![lower],
+                (Some(lower), Some(upper)) => vec![lower, upper],
+                (edge, other) => {
+                    beyond = true;
+                    vec![edge.or(other).expect("an axis has a point")]
+                }
+            };
+            let stride: usize = axes[d + 1..].iter().map(Vec::len).product();
+            indices = indices.iter().flat_map(|base| picks.iter().map(move |p| base + p * stride)).collect();
+        }
+        (indices, beyond)
+    };
     let mut reads = Vec::with_capacity(inputs.len());
     for input in inputs {
-        let coords = cache_coords(input)?;
+        let (coords, launches) = launch_coords(input, backend, &|coords| !cells_around(coords).1)?;
         let mut extrapolated = false;
-        // Per axis, the indices of the cells around the coordinate.
-        let around: Vec<Vec<usize>> = axes
-            .iter()
-            .zip(coords.as_slice())
-            .map(|(axis, &x)| {
-                // An axis is not always ascending (`Axis::chain` keeps segment
-                // order; the caches sort), so take neighbours by value.
-                let nearest = |keep: &dyn Fn(f64) -> bool| {
-                    (0..axis.len())
-                        .filter(|&i| keep(axis[i]))
-                        .min_by(|&i, &j| (axis[i] - x).abs().total_cmp(&(axis[j] - x).abs()))
-                };
-                match (nearest(&|v| v <= x), nearest(&|v| v >= x)) {
-                    (Some(lower), Some(upper)) if lower == upper => vec![lower],
-                    (Some(lower), Some(upper)) => vec![lower, upper],
-                    (edge, other) => {
-                        extrapolated = true;
-                        vec![edge.or(other).expect("an axis has a point")]
-                    }
-                }
-            })
-            .collect();
-        let mut indices = vec![0usize];
-        for (d, picks) in around.iter().enumerate() {
-            let stride: usize = axes[d + 1..].iter().map(Vec::len).product();
-            indices = indices
-                .iter()
-                .flat_map(|base| picks.iter().map(move |p| base + p * stride))
-                .collect();
+        let mut indices = Vec::new();
+        for launch in &launches {
+            let (around, beyond) = cells_around(launch);
+            extrapolated |= beyond;
+            indices.extend(around.into_iter().filter(|&cell| feasible[cell]));
         }
+        indices.sort_unstable();
+        indices.dedup();
         reads.push(json!({
             "input": input,
             "coords": coords.as_slice(),
+            "launches": launches.len(),
             "extrapolated": extrapolated,
             "rows": indices,
         }));

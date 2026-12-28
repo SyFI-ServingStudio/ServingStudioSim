@@ -119,18 +119,17 @@ impl KernelSpec for SparseGqaPagedAttentionSpec {
         input: &Self::Input,
         _backend: &'static str,
     ) -> OffGrid<Self::Input> {
-        let (max_rows, max_context) = (MAX_ROWS, MAX_CONTEXT);
-        if input.num_rows <= max_rows && input.context_len <= max_context {
-            return OffGrid::Cache;
+        let max_rows = MAX_ROWS;
+        if input.num_rows <= max_rows {
+            return if input.context_len > MAX_CONTEXT { OffGrid::Edge } else { OffGrid::Cache };
         }
-        let context_len = input.context_len.min(max_context);
         let mut pieces = Vec::new();
         let mut rows = input.num_rows;
         while rows > 0 {
             let piece = rows.min(max_rows);
             pieces.push(SparseGqaPagedAttentionKernelInput {
                 num_rows: piece,
-                context_len,
+                context_len: input.context_len,
             });
             rows -= piece;
         }
@@ -253,9 +252,9 @@ mod tests {
         }
     }
 
-    /// Past the grid the context holds and the rows split into edge pieces.
+    /// Past the grid the rows split into full pieces, and each piece's context holds the edge, which flags it.
     #[test]
-    fn off_grid_clamps_context_and_splits_rows() {
+    fn off_grid_splits_rows_and_holds_the_context_edge() {
         let input = SparseGqaPagedAttentionKernelInput {
             num_rows: 20000,
             context_len: 1 << 20,
@@ -266,7 +265,10 @@ mod tests {
                     pieces.iter().map(|p| p.num_rows).collect::<Vec<_>>(),
                     [16384, 3616]
                 );
-                assert!(pieces.iter().all(|p| p.context_len == 262144));
+                assert!(pieces.iter().all(|piece| matches!(
+                    SparseGqaPagedAttentionSpec::off_grid(&config(), piece, "vllm_triton"),
+                    OffGrid::Edge
+                )));
             }
             _ => panic!("expected launches"),
         }

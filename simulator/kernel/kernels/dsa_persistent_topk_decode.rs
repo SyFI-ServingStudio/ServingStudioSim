@@ -19,7 +19,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{register_kernel, KernelSpec};
-use crate::kernels::sparse_indexer_topk::{COOPERATIVE_BACKEND, COOPERATIVE_MAX_ROWS};
+use crate::kernels::sparse_indexer_topk::{runs_rows, validate_next_n};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -116,19 +116,19 @@ impl KernelSpec for DsaPersistentTopkDecodeSpec {
         let padded_row_bytes = f64::from(config.logits_row_stride.get())
             * f64::from(DType::Fp32.size_bytes())
             * f64::from(config.next_n);
-        // `cooperative_topk` rejects more than 64 rows (`cooperative_topk.cu:63`).
-        let max_rows = if config.backends.contains(&COOPERATIVE_BACKEND) {
-            f64::from(COOPERATIVE_MAX_ROWS)
-        } else {
-            f64::INFINITY
-        };
-        let next_n = f64::from(config.next_n);
         grid.expand_2d(|batch_size, context_len| {
             context_len < min_context_len
                 || context_len > max_model_len
                 || batch_size * padded_row_bytes > MAX_PROFILE_ALLOCATION_BYTES
-                || batch_size * next_n > max_rows
         })
+    }
+
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        validate_next_n(config.next_n)
+    }
+
+    fn backend_runs(config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        runs_rows(backend, config.next_n, spec)
     }
 
     fn enumerate(
@@ -540,7 +540,7 @@ mod tests {
     /// names it must not ask the profiler for one; the other backends keep the
     /// whole batch axis.
     #[test]
-    fn cooperative_backend_masks_calls_above_its_row_ceiling() {
+    fn cooperative_backend_does_not_run_calls_above_its_row_ceiling() {
         for next_n in [1, 4] {
             let mut cfg = config(next_n);
             cfg.top_k = 512;
@@ -554,10 +554,13 @@ mod tests {
                 .unwrap();
             let unmasked_batches = |cfg: &DsaPersistentTopkDecodeKernelConfig| -> Vec<f64> {
                 let mask = DsaPersistentTopkDecodeSpec::infeasible_mask(cfg, &grid);
+                let backend = cfg.backends[0];
+                let specs = DsaPersistentTopkDecodeSpec::enumerate(cfg, &grid, backend);
+                let runs = |cell: usize| !mask[cell] && DsaPersistentTopkDecodeSpec::backend_runs(cfg, backend, &specs[cell]);
                 grid.axes()[0]
                     .iter()
                     .enumerate()
-                    .filter(|(batch, _)| !mask[batch * contexts + context])
+                    .filter(|(batch, _)| runs(batch * contexts + context))
                     .map(|(_, &batch_size)| batch_size)
                     .collect()
             };

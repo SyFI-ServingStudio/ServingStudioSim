@@ -254,8 +254,10 @@ fn compare_type(tag: &str) {
         if deployment.reads_an_unpublished_capture() {
             println!("note: {name}: not built, its capture is not published: {:?}", deployment.presets);
         } else {
-            let (_, unexplained) = language::compile::trace::audit_launches(|| compare(&mut golden, name, deployment));
-            assert!(unexplained.is_empty(), "{name}: the launches these slots state do not add up to their price: {unexplained:#?}");
+            let (_, audit) = language::compile::trace::audit_launches(|| compare(&mut golden, name, deployment));
+            println!("AUDIT {name}: compared {}, by rule {}, without data {}", audit.compared, audit.by_rule, audit.without_data);
+            assert!(audit.mismatched.is_empty(), "{name}: the launches these slots state do not match their price: {:#?}", audit.mismatched);
+            assert!(audit.compared > 0, "{name}: no slot's launches were compared with its price");
         }
     }
     golden.finish();

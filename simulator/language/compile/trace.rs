@@ -61,7 +61,8 @@ pub enum DurationSource {
     /// Measured (interpolated from profile.db).
     Measured,
     /// Its launches are measured, but the simulation prices it by a rule instead of their sum ([`SlotLaunches::price_rule`]); the duration here
-    /// is their sum.
+    /// is their sum. A choice by price that involves such a slot is made with that sum too, which can differ from the simulation's;
+    /// [`audit_launches`] finds the deployments where it does.
     ///
     /// [`SlotLaunches::price_rule`]: crate::compile::SlotLaunches::price_rule
     ByRule,
@@ -84,15 +85,10 @@ pub struct MixedDurations {
 impl MixedDurations {
     /// Of the candidates an op chooses from by price, keeps the one it would take.
     fn drop_losers(&mut self, compiled: &CompiledProgram, batch: &IterationBatch) {
-        let mut kept = self.slots.clone();
-        compiled.keep_chosen(batch, &mut kept);
-        for (index, kept) in kept.iter().enumerate() {
-            let ran = self.sources[index] != DurationSource::NotExecuted;
-            if ran && kept.m.time_ms == 0.0 && !kept.coverage.contains(CoverageFlags::NO_COVERAGE) {
-                self.slots[index] = LeafMetrics::ZERO;
-                self.sources[index] = DurationSource::NotExecuted;
-                self.measured_backends[index].clear();
-            }
+        let lost = compiled.keep_chosen(batch, &mut self.slots);
+        for (index, _) in lost.iter().enumerate().filter(|(_, lost)| **lost) {
+            self.sources[index] = DurationSource::NotExecuted;
+            self.measured_backends[index].clear();
         }
     }
     /// Only placeholder durations, without profile.db.
@@ -133,7 +129,9 @@ pub fn mixed_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridg
         measured_backends: Vec::with_capacity(compiled.n_slots()),
         placeholder_reasons: BTreeMap::new(),
     };
+    let mut reasons = Vec::with_capacity(compiled.n_slots());
     for (slot, launches) in compiled.tree().slots.iter().zip(launches) {
+        reasons.push(None);
         let Some(launches) = launches else {
             durations.slots.push(LeafMetrics::ZERO);
             durations.sources.push(DurationSource::NotExecuted);
@@ -157,7 +155,7 @@ pub fn mixed_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridg
             let kernel = kernels.entry(format!("{} {config}", slot.kind)).or_insert_with(|| build(config)).as_ref().map_err(String::clone)?;
             let input = serde_json::to_value(input).map_err(|error| error.to_string())?;
             let metrics = kernel.eval_json(&input).map_err(|error| error.to_string())?;
-            if metrics.coverage.contains(CoverageFlags::NO_COVERAGE) || !metrics.m.time_ms.is_finite() || metrics.m.time_ms <= 0.0 {
+            if metrics.coverage.contains(CoverageFlags::NO_COVERAGE) || !metrics.m.time_ms.is_finite() || metrics.m.time_ms < 0.0 {
                 return Err("the point is not covered".to_string());
             }
             let backend = config["backends"].get(usize::from(metrics.backend_index)).and_then(Value::as_str);
@@ -177,50 +175,82 @@ pub fn mixed_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridg
                 durations.slots.push(metrics);
                 durations.sources.push(DurationSource::Placeholder);
                 durations.measured_backends.push(Vec::new());
-                *durations.placeholder_reasons.entry((slot.kind.clone(), reason)).or_insert(0) += 1;
+                *reasons.last_mut().unwrap() = Some((slot.kind.clone(), reason));
             }
         }
     }
     durations.drop_losers(compiled, batch);
+    for (reason, source) in reasons.into_iter().zip(&durations.sources) {
+        if let (Some(reason), DurationSource::Placeholder) = (reason, source) {
+            *durations.placeholder_reasons.entry(reason).or_insert(0) += 1;
+        }
+    }
     durations
 }
 
-thread_local! {
-    static AUDITED: RefCell<Option<BTreeMap<String, String>>> = const { RefCell::new(None) };
+/// What [`audit_launches`] compared.
+#[derive(Default)]
+pub struct LaunchAudit {
+    /// Slot evaluations whose launches were priced and compared.
+    pub compared: usize,
+    /// Slot evaluations priced by a rule: that they run is compared, their amount is not.
+    pub by_rule: usize,
+    /// Slot evaluations without data: nothing to compare.
+    pub without_data: usize,
+    /// Slot name → one example of launches that do not match its price.
+    pub mismatched: BTreeMap<String, String>,
 }
 
-/// Runs `run` and returns, for every slot name whose stated launches do not add up to its price in some program evaluated with Inputs in
-/// it, one example. An empty map: the export and the timeline list exactly what the simulation pays for. Slow; for tests.
-pub fn audit_launches<Out>(run: impl FnOnce() -> Out) -> (Out, BTreeMap<String, String>) {
-    AUDITED.set(Some(BTreeMap::new()));
+thread_local! {
+    static AUDIT: RefCell<Option<LaunchAudit>> = const { RefCell::new(None) };
+}
+
+/// Runs `run` and compares, in every program it evaluates with Inputs, the launches each slot states with the slot's price: their total
+/// time, and for a single launch the backend. Slow; for tests.
+pub fn audit_launches<Out>(run: impl FnOnce() -> Out) -> (Out, LaunchAudit) {
+    AUDIT.set(Some(LaunchAudit::default()));
     let out = run();
-    (out, AUDITED.take().unwrap())
+    (out, AUDIT.take().unwrap())
 }
 
 pub(crate) fn is_auditing() -> bool {
-    AUDITED.with_borrow(Option::is_some)
+    AUDIT.with_borrow(Option::is_some)
 }
 
-/// Prices the launches each slot states and notes the slots whose own price differs.
 pub(crate) fn audit(compiled: &CompiledProgram, batch: &IterationBatch, priced: &[LeafMetrics]) {
     const ROUNDING: f32 = 1e-4;
     let bridge = PerfApiBridge::new().expect("a bridge to audit with");
     let relisted = mixed_durations(compiled, batch, &bridge, |_| 0.0);
-    for (index, (leaf, own)) in compiled.tree().slots.iter().zip(priced).enumerate() {
-        // A slot without data has no price to compare, and one priced by a rule says so.
-        if own.coverage.contains(CoverageFlags::NO_COVERAGE) || relisted.sources[index] == DurationSource::ByRule {
-            continue;
-        }
-        let (own_ms, listed_ms) = (own.m.time_ms, relisted.slots[index].m.time_ms);
-        if (own_ms - listed_ms).abs() > ROUNDING * own_ms.max(listed_ms) {
-            AUDITED.with_borrow_mut(|audited| {
-                audited.as_mut().unwrap().entry(format!("{} [{}]", leaf.name, leaf.kind)).or_insert_with(|| {
+    let launches = compiled.slot_launches(batch);
+    AUDIT.with_borrow_mut(|audit| {
+        let audit = audit.as_mut().unwrap();
+        for (index, (leaf, own)) in compiled.tree().slots.iter().zip(priced).enumerate() {
+            if own.coverage.contains(CoverageFlags::NO_COVERAGE) {
+                audit.without_data += 1;
+                continue;
+            }
+            let source = relisted.sources[index];
+            let (own_ms, listed_ms) = (own.m.time_ms, relisted.slots[index].m.time_ms);
+            let same_time = if source == DurationSource::ByRule {
+                audit.by_rule += 1;
+                own_ms.is_finite()
+            } else {
+                audit.compared += 1;
+                (own_ms - listed_ms).abs() <= ROUNDING * own_ms.max(listed_ms)
+            };
+            let own_backend = leaf.kernel_config["backends"].get(usize::from(own.backend_index)).and_then(Value::as_str);
+            let same_backend = match (&launches[index], &relisted.measured_backends[index][..], own_backend) {
+                (Some(launches), [listed], Some(own)) if launches.own_config(0).is_none() => own == listed,
+                _ => true,
+            };
+            if !same_time || !same_backend {
+                audit.mismatched.entry(format!("{} [{}]", leaf.name, leaf.kind)).or_insert_with(|| {
                     let reasons: Vec<&String> = relisted.placeholder_reasons.keys().filter(|(kind, _)| *kind == leaf.kind).map(|(_, reason)| reason).collect();
-                    format!("priced {own_ms} ms, its launches {listed_ms} ms ({:?} {reasons:?})", relisted.sources[index])
+                    format!("priced {own_ms} ms on {own_backend:?}, its launches {listed_ms} ms on {:?} ({source:?} {reasons:?})", relisted.measured_backends[index])
                 });
-            });
+            }
         }
-    }
+    });
 }
 
 /// A stream's busy time, split by duration source.
@@ -259,7 +289,7 @@ pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledPro
     // A second schedule with only the measured slots: a call's duration in it (end − start, which delays of async calls do not change) is
     // its measured part. The calls are in the same order.
     let measured_only: Vec<LeafMetrics> = durations.slots.iter().zip(&durations.sources)
-        .map(|(metrics, source)| if *source == DurationSource::Measured { *metrics } else { LeafMetrics::ZERO })
+        .map(|(metrics, source)| if matches!(source, DurationSource::Measured | DurationSource::ByRule) { *metrics } else { LeafMetrics::ZERO })
         .collect();
     let measured_schedule = compiled.schedule_from_slots(&measured_only);
     let call_slots = compiled.call_slot_indices();
@@ -324,7 +354,7 @@ pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledPro
                 let slot_sources: Vec<DurationSource> = slot_indices.iter().map(|slot| durations.sources[*slot]).collect();
                 let duration_source = if slot_sources.iter().all(|source| *source != DurationSource::Placeholder) {
                     "measured"
-                } else if slot_sources.contains(&DurationSource::Measured) {
+                } else if slot_sources.iter().any(|source| matches!(source, DurationSource::Measured | DurationSource::ByRule)) {
                     "mixed"
                 } else {
                     "placeholder"

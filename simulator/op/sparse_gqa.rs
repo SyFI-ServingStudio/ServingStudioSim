@@ -6,6 +6,8 @@
 //! [`SparseGqaDecode::query_len`] rows; the deployment puts requests with fewer rows into prefill. When the predicate does not
 //! hold, the Inputs come from the two L2 ops' `plan`, and the slots are written as zero without timing.
 
+use std::cell::LazyCell;
+
 use crate::compound::sparse_gqa::{SparseGqaAttentionPlan, plan as attention_plan};
 use crate::compound::sparse_gqa_indexer::{TopkBackend, plan as indexer_plan};
 use crate::compound::sparse_gqa::{SparseGqaAttentionOp, SparseGqaAttentionOpConfig, SparseGqaAttentionOpInput, SparseGqaAttentionOpResolved};
@@ -164,16 +166,17 @@ impl BuiltOp for BuiltSparseGqaIndexerOp {
         self.op.compile(builder)
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let input = self.input(batch);
         if active {
-            return self.op.eval(&input, evaluator);
+            return self.op.eval(&self.input(batch), evaluator);
         }
         // Slot order and Inputs as in SparseGqaIndexerOp::eval.
         let has_cooperative_topk = self.resolved.cooperative_topk_decode.is_some();
-        let plan = indexer_plan(&self.resolved, &input, has_cooperative_topk);
-        let (batch_size, num_keys) = plan.logits_decode.unwrap_or((0, 0));
+        let plan = LazyCell::new(|| indexer_plan(&self.resolved, &self.input(batch), has_cooperative_topk));
         evaluator.push(LeafMetrics::ZERO, || SparseIndexerPrepareKernelInput { num_tokens: plan.rows }.into());
-        evaluator.push(LeafMetrics::ZERO, || SparseIndexerLogitsDecodeKernelInput { batch_size, num_keys, logits_width: self.resolved.logits_width }.into());
+        evaluator.push(LeafMetrics::ZERO, || {
+            let (batch_size, num_keys) = plan.logits_decode.unwrap_or((0, 0));
+            SparseIndexerLogitsDecodeKernelInput { batch_size, num_keys, logits_width: self.resolved.logits_width }.into()
+        });
         evaluator.push(LeafMetrics::ZERO, || AttnPrefillLog { prefill_chunk_pairs: plan.prefill_chunks.clone() }.into());
         for backend in [has_cooperative_topk.then_some(TopkBackend::Cooperative), Some(TopkBackend::Persistent)].into_iter().flatten() {
             evaluator.push(LeafMetrics::ZERO, || {
@@ -255,16 +258,15 @@ impl BuiltOp for BuiltSparseGqaAttentionOp {
         self.op.compile(builder)
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let input = self.input(batch);
         if active {
-            return self.op.eval(&input, evaluator);
+            return self.op.eval(&self.input(batch), evaluator);
         }
         // Slot order and Inputs as in SparseGqaAttentionOp::eval.
-        let SparseGqaAttentionPlan { append_rows, output_rows, attention_rows, context_groups, .. } = attention_plan(&self.resolved, &input);
-        evaluator.push(LeafMetrics::ZERO, || KvCacheAppendKernelInput { num_tokens: append_rows }.into());
-        evaluator.push(LeafMetrics::ZERO, || ElementwiseKernelInput { num_tokens: output_rows }.into());
+        let plan: LazyCell<SparseGqaAttentionPlan, _> = LazyCell::new(|| attention_plan(&self.resolved, &self.input(batch)));
+        evaluator.push(LeafMetrics::ZERO, || KvCacheAppendKernelInput { num_tokens: plan.append_rows }.into());
+        evaluator.push(LeafMetrics::ZERO, || ElementwiseKernelInput { num_tokens: plan.output_rows }.into());
         for _launch_table in ["uniform", "prefill"] {
-            evaluator.push(LeafMetrics::ZERO, || SparseGqaAttentionLog { num_rows: attention_rows, context_groups }.into());
+            evaluator.push(LeafMetrics::ZERO, || SparseGqaAttentionLog { num_rows: plan.attention_rows, context_groups: plan.context_groups }.into());
         }
     }
     fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {

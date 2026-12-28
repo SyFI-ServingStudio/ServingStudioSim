@@ -447,4 +447,21 @@ mod tests {
         assert_eq!(value(RankFold::Slowest), 12.0);
         assert_eq!(value(RankFold::Balanced), 6.0);
     }
+
+    /// What cannot be evaluated is refused where the tree is built, not in the middle of a run.
+    #[test]
+    fn invalid_nodes_do_not_flatten() {
+        use crate::node::CostNode;
+        let leaf = || vec![CostNode::Leaf(0)];
+        let contention = |main_slowdown, curve: &'static [(f32, f32)]| Some(StreamContention { main_slowdown, async_slowdowns: curve.into() });
+        let flattens = |node: CostNode| std::panic::catch_unwind(|| node.flatten()).is_ok();
+        assert!(flattens(CostNode::Max { overlap: 0.5, children: leaf() }));
+        assert!(!flattens(CostNode::Max { overlap: 0.0, children: leaf() }));
+        assert!(!flattens(CostNode::Max { overlap: 1.0, children: vec![] }));
+        assert!(!flattens(CostNode::Parallel { contention: None, children: vec![] }));
+        assert!(flattens(CostNode::Parallel { contention: contention(1.1, &[(1.0, 1.2), (2.0, 1.1)]), children: leaf() }));
+        for invalid in [contention(0.0, &[(1.0, 1.2)]), contention(1.1, &[]), contention(1.1, &[(2.0, 1.1), (1.0, 1.2)]), contention(1.1, &[(1.0, f32::NAN)])] {
+            assert!(!flattens(CostNode::Parallel { contention: invalid, children: leaf() }));
+        }
+    }
 }

@@ -82,14 +82,18 @@ impl KernelSpec for RowAllGatherSpec {
         split_ratio_coords(config.num_gpus, shipped)
     }
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!((2..=8).contains(&config.num_gpus), "row_all_gather is measured on 2 to 8 GPUs, not {}", config.num_gpus);
+        anyhow::ensure!(config.dtype == DType::Bf16, "row_all_gather is measured for bf16, not {}", config.dtype.as_str());
+        anyhow::ensure!(config.fabric == "nvlink", "row_all_gather is measured over nvlink, not {}", config.fabric);
+        Ok(())
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        assert!((2..=8).contains(&config.num_gpus));
-        assert_eq!(config.dtype, DType::Bf16);
-        assert_eq!(config.fabric, "nvlink");
         grid.expand_2d(|total, ragged_max| {
             let per_rank_tokens =
                 canonical_tokens(config.num_gpus, total as u32, ragged_max as u32)

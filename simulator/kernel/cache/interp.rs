@@ -62,22 +62,24 @@ impl Metrics4 {
         }
     }
 
-    /// The answer beyond a grid whose extended form gives `self` and whose nearest point measured `edge`.
-    ///
-    /// `larger_only`: no coordinate lies below the grid. A larger shape never costs less than the edge, so a form that falls there
-    /// (a noisy last segment, a product with a negative cross term) holds the edge, metric by metric. A shape below the grid may
-    /// cost less, but not nothing: a time extended to zero or below takes the edge's.
-    pub(crate) fn beyond_edge(self, edge: Metrics4, larger_only: bool) -> Metrics4 {
-        if larger_only {
-            return Metrics4 {
-                time_ms: self.time_ms.max(edge.time_ms),
-                flops: self.flops.max(edge.flops),
-                bytes: self.bytes.max(edge.bytes),
-                energy_j: self.energy_j.max(edge.energy_j),
-            };
+    /// The answer for a shape larger than the grid, whose extended form gives `self` and whose nearest point measured `edge`: at least
+    /// the edge, metric by metric. This is an assumption, not a measurement. It keeps a noisy last segment, or a product with a
+    /// negative cross term, from making a larger shape free.
+    pub(crate) fn above_edge(self, edge: Metrics4) -> Metrics4 {
+        Metrics4 {
+            time_ms: self.time_ms.max(edge.time_ms),
+            flops: self.flops.max(edge.flops),
+            bytes: self.bytes.max(edge.bytes),
+            energy_j: self.energy_j.max(edge.energy_j),
         }
-        let time_ms = if self.time_ms > 0.0 { self.time_ms } else { edge.time_ms };
-        Metrics4 { time_ms, ..self }
+    }
+
+    /// The answer for a shape below the grid, `fraction` (0 to 1) of the size of the grid's edge, which measured `edge`. The extended
+    /// form's intercept is the launch overhead; where the first segment is so steep that it has none, the time is proportional to the
+    /// size instead. The larger of the two is continuous. At size 0 it can be nothing, and holds the edge: a launch is never free.
+    pub(crate) fn below_edge(self, edge: Metrics4, fraction: f32) -> Metrics4 {
+        let time_ms = self.time_ms.max(edge.time_ms * fraction);
+        Metrics4 { time_ms: if time_ms > 0.0 { time_ms } else { edge.time_ms }, ..self }
     }
 
     /// `self += other * weight`, field-wise (the 2D bilinear accumulation).

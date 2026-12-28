@@ -96,7 +96,7 @@ impl Cache1DLinear {
     /// Locate the bracketing interval for `x` once (shared branchless `locate`),
     /// then lerp all four metrics in a single pass. Returns the interpolated
     /// `Metrics4` plus whether `x` fell outside the kept points. There the edge
-    /// segment extends, within [`Metrics4::beyond_edge`]. Callers that need only one field still pay one
+    /// segment extends, within [`Metrics4::above_edge`] and [`Metrics4::below_edge`]. Callers that need only one field still pay one
     /// locate, not four. Precondition: `xs` is non-empty (caller checks).
     fn interpolate(&self, x: f32) -> (Metrics4, bool) {
         let (lo, hi, t, outside) = locate(&self.xs, x);
@@ -104,9 +104,12 @@ impl Cache1DLinear {
         if !outside {
             return (extended, false);
         }
-        let larger = x > self.xs[hi];
-        let edge = self.metrics[if larger { hi } else { lo }];
-        (extended.beyond_edge(edge, larger), true)
+        let priced = if x > self.xs[hi] {
+            extended.above_edge(self.metrics[hi])
+        } else {
+            extended.below_edge(self.metrics[lo], x / self.xs[lo])
+        };
+        (priced, true)
     }
 }
 
@@ -192,7 +195,10 @@ mod tests {
         let cache = times(&[10.0, 20.0], &[4.0, 6.0]);
         assert_eq!(cache.eval(&[5.0]).m.time_ms, 3.0);
         let steep = times(&[10.0, 20.0], &[4.0, 12.0]);
-        assert_eq!(steep.eval(&[1.0]).m.time_ms, 4.0);
+        // The segment reaches 0 at 5: from there down it would be free, so the time follows the size, without a jump.
+        let priced: Vec<f32> = (1..=10).map(|x| steep.eval(&[f64::from(x)]).m.time_ms).collect();
+        assert!(priced.windows(2).all(|pair| pair[0] < pair[1] && pair[1] - pair[0] < 0.5), "{priced:?}");
+        assert_eq!((priced[4], priced[9]), (2.0, 4.0));
     }
 
     #[test]

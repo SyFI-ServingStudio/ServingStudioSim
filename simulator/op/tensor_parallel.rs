@@ -44,11 +44,18 @@ impl RowsPerRank {
     }
 }
 
-/// The launches of one collective: when a rank's rows exceed the per-launch limit, k of ceil(rows / k) rows per rank.
-fn split_launches(input: &MoeEpCollectiveKernelInput, max_rank_tokens_per_launch: Option<u32>) -> Vec<MoeEpCollectiveKernelInput> {
+/// The launches of one collective, as (one launch, how many): when a rank's rows exceed the per-launch limit, k of ceil(rows / k) rows
+/// per rank. When k does not divide the rows this estimates the uneven pieces by equal, slightly larger ones; that the engine pads them
+/// so was not checked.
+fn split_launches(input: &MoeEpCollectiveKernelInput, max_rank_tokens_per_launch: Option<u32>) -> (MoeEpCollectiveKernelInput, u32) {
     let largest = input.per_rank_tokens.iter().copied().max().unwrap_or(0);
     let count = max_rank_tokens_per_launch.map_or(1, |limit| largest.div_ceil(limit).max(1));
-    vec![MoeEpCollectiveKernelInput { per_rank_tokens: input.per_rank_tokens.iter().map(|rows| rows.div_ceil(count)).collect() }; count as usize]
+    (MoeEpCollectiveKernelInput { per_rank_tokens: input.per_rank_tokens.iter().map(|rows| rows.div_ceil(count)).collect() }, count)
+}
+
+fn listed_launches(input: &MoeEpCollectiveKernelInput, max_rank_tokens_per_launch: Option<u32>) -> OpLaunches {
+    let (launch, count) = split_launches(input, max_rank_tokens_per_launch);
+    OpLaunches::of(std::iter::repeat_n(launch, count as usize))
 }
 
 /// One collective in [`split_launches`]. The Input records the rows before splitting.
@@ -56,10 +63,10 @@ fn eval_in_launches<K: Probe<Input = MoeEpCollectiveKernelInput>>(kernel: &K, in
     active: bool, evaluator: &mut Evaluator) {
     let mut metrics = LeafMetrics::ZERO;
     if active {
-        let launches = split_launches(&input, max_rank_tokens_per_launch);
-        metrics = kernel.eval(&launches[0]);
-        if launches.len() > 1 {
-            metrics.scale(launches.len() as f32);
+        let (launch, count) = split_launches(&input, max_rank_tokens_per_launch);
+        metrics = kernel.eval(&launch);
+        if count > 1 {
+            metrics.scale(count as f32);
         }
     }
     evaluator.push(metrics, || input.into());
@@ -144,7 +151,7 @@ impl BuiltOp for BuiltRowAllGatherOp {
         eval_in_launches(&self.kernel, self.rows_per_rank.resolve(batch, self.rank_count), self.max_rank_tokens_per_launch, active, evaluator);
     }
     fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
-        Some(OpLaunches::of(split_launches(&self.rows_per_rank.resolve(batch, self.rank_count), self.max_rank_tokens_per_launch)))
+        Some(listed_launches(&self.rows_per_rank.resolve(batch, self.rank_count), self.max_rank_tokens_per_launch))
     }
 }
 
@@ -204,7 +211,7 @@ impl BuiltOp for BuiltRowReduceScatterOp {
         eval_in_launches(&self.kernel, self.rows_per_rank.resolve(batch, self.rank_count), self.max_rank_tokens_per_launch, active, evaluator);
     }
     fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
-        Some(OpLaunches::of(split_launches(&self.rows_per_rank.resolve(batch, self.rank_count), self.max_rank_tokens_per_launch)))
+        Some(listed_launches(&self.rows_per_rank.resolve(batch, self.rank_count), self.max_rank_tokens_per_launch))
     }
 }
 
@@ -609,8 +616,8 @@ struct BuiltTensorParallelAllReduceOp {
 }
 
 impl BuiltTensorParallelAllReduceOp {
-    /// Without an NCCL slot the deployment said that every step fits the fused kernel. A step that does not is still priced by it, marked
-    /// as extrapolated, since the kernel's grid ends at the same limit.
+    /// Without an NCCL slot the deployment said that every step fits the fused kernel. A step that does not is still priced by it. The answer
+    /// says `EXTRAPOLATED` only where the backend's grid ends at the same limit: a backend measured past the engine's workspace has the row.
     fn uses_fused(&self, rows: u32) -> bool {
         self.fused.is_some() && (rows <= self.max_fused_rows || self.nccl.is_none())
     }
@@ -647,6 +654,17 @@ impl BuiltOp for BuiltTensorParallelAllReduceOp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_collective_over_its_limit_is_split_into_equal_pieces() {
+        let split = |rows: &[u32], limit| {
+            let (launch, count) = super::split_launches(&super::MoeEpCollectiveKernelInput { per_rank_tokens: rows.to_vec() }, limit);
+            (launch.per_rank_tokens, count)
+        };
+        assert_eq!(split(&[20000, 100, 0], Some(8192)), (vec![6667, 34, 0], 3));
+        assert_eq!(split(&[20000, 100, 0], None), (vec![20000, 100, 0], 1));
+        assert_eq!(split(&[0, 0], Some(8192)), (vec![0, 0], 1));
+    }
+
     use std::sync::Mutex;
 
     use super::*;

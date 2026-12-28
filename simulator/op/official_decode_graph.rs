@@ -121,6 +121,9 @@ impl OpDescription for MoeDescription {
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<OfficialTargetMoeSpec>(call_name, config.compute_dtype())?;
+        if self.layers.distinct_experts.is_empty() || self.layers.distinct_experts.iter().any(Vec::is_empty) {
+            return Err(BuildError::InvalidProgram { program: name, reason: "a request count without distinct expert counts for its layers".into() });
+        }
         let kernel = OfficialTargetMoeKernel::build(name.clone(), config, bridge)?;
         Ok(Box::new(BuiltMoeOp { name, kernel, layers: self.layers.clone() }))
     }
@@ -137,7 +140,7 @@ impl BuiltOp for BuiltMoeOp {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let metrics = if active {
+        let metrics = if active && self.launches_slot(batch, 0) {
             let distinct_experts = self.distinct_experts(batch);
             let mut average = sum_launches(&self.kernel, distinct_experts.iter().map(|&distinct_experts| self.launch(batch, distinct_experts)));
             average.scale(1.0 / distinct_experts.len() as f32);

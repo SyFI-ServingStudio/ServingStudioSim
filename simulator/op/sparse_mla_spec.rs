@@ -16,6 +16,7 @@
 //! model picks the path with `dsl::when` and switches to its share of the batch with `dsl::on_batch`. The ops here only see their
 //! own batch's requests, and write zero in an iteration without matching ones.
 
+use std::cell::LazyCell;
 use std::sync::Arc;
 
 use crate::compound::vllm_prefill_chunks::{PrefillChunk, VllmPrefillBudget, build_packed_topk, eval_chunk_topk, logits_input, plan_prefill_chunks, prefill_launch_log, topk_input, topk_launches};
@@ -284,8 +285,11 @@ impl BuiltOp for BuiltGatherPrefillIndexKeysOp {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let mut launches = prefill_launches(batch, self.prefill_budget.as_ref());
-        launches.retain(|launch| launch.gathered_keys > 0);
+        let launches = LazyCell::new(|| {
+            let mut launches = prefill_launches(batch, self.prefill_budget.as_ref());
+            launches.retain(|launch| launch.gathered_keys > 0);
+            launches
+        });
         let mut metrics = LeafMetrics::ZERO;
         if active {
             launches.iter().for_each(|launch| metrics.add_fanin(self.kernel.eval(&ElementwiseKernelInput { num_tokens: launch.gathered_keys })));

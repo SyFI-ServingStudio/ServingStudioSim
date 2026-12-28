@@ -335,7 +335,8 @@ impl Cache2DLinear {
 
     /// Bilinear inside the grid; outside, whatever this cache's
     /// [`Extrapolation`] says. `Product` extends the bilinear form — its weights
-    /// carry `t` past `[0,1]` — within [`Metrics4::beyond_edge`]. The other two evaluate at the
+    /// carry `t` past `[0,1]` — within [`Metrics4::above_edge`] and
+    /// [`Metrics4::below_edge`]. The other two evaluate at the
     /// clamped coordinates (a point that is always inside the grid, so the four
     /// corners are real measurements) and then add the policy's increment, which
     /// is zero on the boundary and therefore continuous with the table. `None`
@@ -350,8 +351,14 @@ impl Cache2DLinear {
             if (lo0..=hi0).contains(&x0) && (lo1..=hi1).contains(&x1) {
                 return Some((extended, partial));
             }
-            let (edge, _) = self.interpolate_cell(x0.clamp(lo0, hi0), x1.clamp(lo1, hi1))?;
-            return Some((extended.beyond_edge(edge, x0 >= lo0 && x1 >= lo1), true));
+            let (inside, _) = self.interpolate_cell(x0.clamp(lo0, hi0), x1.clamp(lo1, hi1))?;
+            if x0 >= lo0 && x1 >= lo1 {
+                return Some((extended.above_edge(inside), true));
+            }
+            // The low axes at their first point, the other where it is: that may itself lie above the grid.
+            let (raised, _) = self.interpolate_cell(x0.max(lo0), x1.max(lo1))?;
+            let fraction = |x: f32, first: f32| if x < first { x / first } else { 1.0 };
+            return Some((extended.below_edge(raised.above_edge(inside), fraction(x0, lo0) * fraction(x1, lo1)), true));
         }
         let clamped0 = x0.clamp(lo0, hi0);
         let clamped1 = x1.clamp(lo1, hi1);

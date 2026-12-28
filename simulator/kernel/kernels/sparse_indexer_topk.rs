@@ -57,7 +57,6 @@ const MAX_ROWS: u32 = 16384;
 
 /// Requests whose rows land on each side of every rows-axis point.
 fn batch_axis(next_n: u32) -> Vec<u32> {
-    let next_n = next_n.max(1);
     let mut batches: Vec<u32> = ROWS_AXIS
         .iter()
         .flat_map(|&rows| [(rows / next_n).max(1), rows.div_ceil(next_n)])
@@ -68,14 +67,21 @@ fn batch_axis(next_n: u32) -> Vec<u32> {
     batches
 }
 
-/// Most rows one profiled call holds: the cooperative kernel's ceiling when
-/// the config names it, else the grid's edge.
-fn max_rows(config: &DsaPersistentTopkDecodeKernelConfig) -> u32 {
-    if config.backends.contains(&COOPERATIVE_BACKEND) {
-        COOPERATIVE_MAX_ROWS
-    } else {
-        MAX_ROWS
-    }
+/// `cooperative_topk` rejects more than 64 rows (`cooperative_topk.cu:63`); the
+/// other backends take any number.
+pub(crate) fn runs_rows(backend: &str, next_n: u32, spec: &ArgsPayload) -> bool {
+    backend != COOPERATIVE_BACKEND
+        || spec.fields()["batch_size"]
+            .as_u64()
+            .is_some_and(|batch| batch * u64::from(next_n) <= u64::from(COOPERATIVE_MAX_ROWS))
+}
+
+pub(crate) fn validate_next_n(next_n: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (1..=MAX_ROWS).contains(&next_n),
+        "next_n ({next_n}) must be in 1..={MAX_ROWS}: it is the rows of one request"
+    );
+    Ok(())
 }
 
 pub struct SparseIndexerTopkSpec;
@@ -102,13 +108,17 @@ impl KernelSpec for SparseIndexerTopkSpec {
     }
 
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
-        let next_n = f64::from(config.next_n);
         let min_context = f64::from(config.next_n.saturating_sub(1));
         let max_context = f64::from(config.max_model_len.get());
-        let max_rows = f64::from(max_rows(config));
-        grid.expand_2d(|batch, context| {
-            context < min_context || context > max_context || batch * next_n > max_rows
-        })
+        grid.expand_2d(|_, context| context < min_context || context > max_context)
+    }
+
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        validate_next_n(config.next_n)
+    }
+
+    fn backend_runs(config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        runs_rows(backend, config.next_n, spec)
     }
 
     /// Rows are independent: a call past the grid runs as full-edge pieces,
@@ -117,10 +127,11 @@ impl KernelSpec for SparseIndexerTopkSpec {
     fn off_grid(
         config: &Self::Config,
         input: &Self::Input,
-        _backend: &'static str,
+        backend: &'static str,
     ) -> OffGrid<Self::Input> {
-        let axis_edge = *batch_axis(config.next_n).last().expect("non-empty axis");
-        let max_batch = axis_edge.min(max_rows(config) / config.next_n.max(1));
+        let most_rows = if backend == COOPERATIVE_BACKEND { COOPERATIVE_MAX_ROWS } else { MAX_ROWS };
+        // At least one request, so that the pieces end; a backend that cannot run even that has no cell to answer from.
+        let max_batch = (most_rows / config.next_n).max(1);
         if input.batch_size <= max_batch {
             return OffGrid::Cache;
         }
@@ -174,7 +185,9 @@ mod tests {
         grid.expand_2d(|b, c| (b, c))
             .into_iter()
             .zip(mask)
-            .filter(|(_, m)| !m)
+            .zip(SparseIndexerTopkSpec::enumerate(cfg, &grid, cfg.backends[0]))
+            .filter(|((_, m), spec)| !m && SparseIndexerTopkSpec::backend_runs(cfg, cfg.backends[0], spec))
+            .map(|(cell, _)| cell)
             .map(|(p, _)| p)
             .collect()
     }
@@ -248,5 +261,33 @@ mod tests {
         assert!(feasible(&config("vllm_cuda", 4))
             .iter()
             .all(|&(_, c)| c >= 3.0));
+    }
+
+    /// Regression: a verify width over the cooperative ceiling cut a call into pieces of 0 requests, forever.
+    #[test]
+    fn a_verify_width_no_cooperative_call_holds_still_ends() {
+        let cfg = config(COOPERATIVE_BACKEND, 65);
+        assert!(feasible(&cfg).is_empty());
+        let input = DsaPersistentTopkDecodeKernelInput { batch_size: 300, context_len: 4096 };
+        let OffGrid::Launches(pieces) = SparseIndexerTopkSpec::off_grid(&cfg, &input, COOPERATIVE_BACKEND) else {
+            panic!("300 requests must split");
+        };
+        assert_eq!(pieces.len(), 300);
+        assert!(SparseIndexerTopkSpec::validate_config(&config("vllm_cuda", 0)).is_err());
+        assert!(SparseIndexerTopkSpec::validate_config(&config("vllm_cuda", MAX_ROWS + 1)).is_err());
+    }
+
+    /// The cooperative ceiling is its own: a persistent candidate beside it keeps all its rows.
+    #[test]
+    fn a_ceiling_of_one_backend_does_not_cut_the_other() {
+        let mut both = config("vllm_cuda", 1);
+        both.backends.push(COOPERATIVE_BACKEND);
+        let grid = SparseIndexerTopkSpec::sweep_grid(&both);
+        for (backend, most) in [("vllm_cuda", 16384), (COOPERATIVE_BACKEND, 64)] {
+            let runs = SparseIndexerTopkSpec::enumerate(&both, &grid, backend).into_iter()
+                .filter(|spec| SparseIndexerTopkSpec::backend_runs(&both, backend, spec))
+                .filter_map(|spec| spec.fields()["batch_size"].as_u64()).max();
+            assert_eq!(runs, Some(most), "{backend}");
+        }
     }
 }

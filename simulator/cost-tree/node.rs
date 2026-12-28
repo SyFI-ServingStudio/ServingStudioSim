@@ -107,6 +107,15 @@ pub struct ContendedWindow {
 }
 
 impl StreamContention {
+    /// Panics unless [`Self::window`] can use it: slowdowns finite and at least 1, over one or more rising times.
+    fn assert_valid(&self) {
+        let slows = |slowdown: f32| slowdown.is_finite() && slowdown >= 1.0;
+        let curve = &self.async_slowdowns;
+        assert!(slows(self.main_slowdown), "a stream cannot run {}x as long beside another", self.main_slowdown);
+        assert!(!curve.is_empty() && curve.iter().all(|&(ms, slowdown)| ms.is_finite() && slows(slowdown)), "invalid async slowdowns {curve:?}");
+        assert!(curve.windows(2).all(|pair| pair[0].0 < pair[1].0), "async slowdowns are not in rising time: {curve:?}");
+    }
+
     fn async_slowdown(&self, main_ms: f64) -> f64 {
         let point = |index: usize| {
             let (ms, slowdown) = self.async_slowdowns[index];
@@ -242,18 +251,26 @@ impl CostNode {
                 CostNode::Sum(children) => FlatCostNode::Sum {
                     children: reserve_children(nodes, labels, &mut queue, children),
                 },
-                CostNode::Max { overlap, children } => FlatCostNode::Max {
-                    overlap: *overlap,
-                    children: reserve_children(nodes, labels, &mut queue, children),
-                },
+                CostNode::Max { overlap, children } => {
+                    assert!(!children.is_empty(), "a Max needs at least one rank");
+                    assert!(overlap.is_finite() && *overlap > 0.0, "a Max divides by its overlap, which cannot be {overlap}");
+                    FlatCostNode::Max {
+                        overlap: *overlap,
+                        children: reserve_children(nodes, labels, &mut queue, children),
+                    }
+                }
                 CostNode::Parallel {
                     contention,
                     children,
-                } => FlatCostNode::Parallel {
-                    overlap: 1.0,
-                    contention: contention.clone(),
-                    children: reserve_children(nodes, labels, &mut queue, children),
-                },
+                } => {
+                    assert!(!children.is_empty(), "a Parallel needs at least the default stream");
+                    contention.iter().for_each(StreamContention::assert_valid);
+                    FlatCostNode::Parallel {
+                        overlap: 1.0,
+                        contention: contention.clone(),
+                        children: reserve_children(nodes, labels, &mut queue, children),
+                    }
+                }
                 CostNode::Scale { n, child } => FlatCostNode::Scale {
                     n: *n,
                     children: reserve_children(

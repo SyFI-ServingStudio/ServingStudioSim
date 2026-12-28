@@ -128,17 +128,17 @@ impl KernelSpec for SparseSharedKvMqaAttentionSpec {
         } else {
             i.context_len
         };
-        if i.num_rows <= MAX_ROWS && prefix <= MAX_CONTEXT {
-            return OffGrid::Cache;
+        if i.num_rows <= MAX_ROWS {
+            return if prefix > MAX_CONTEXT { OffGrid::Edge } else { OffGrid::Cache };
         }
         let mut pieces = Vec::new();
         let mut done = 0;
         while done < i.num_rows {
             let n = (i.num_rows - done).min(MAX_ROWS);
             let end = if prefill {
-                prefix.saturating_add(done).min(MAX_CONTEXT) + n
+                prefix.saturating_add(done + n)
             } else {
-                prefix.min(MAX_CONTEXT)
+                prefix
             };
             pieces.push(Self::Input {
                 num_rows: n,
@@ -147,6 +147,18 @@ impl KernelSpec for SparseSharedKvMqaAttentionSpec {
             done += n;
         }
         OffGrid::Launches(pieces)
+    }
+
+    /// The geometry the runner profiles (`profiling/runners/attention/sparse_shared_kv_mqa_attention.py`); no row can exist for another.
+    fn validate_config(c: &Self::Config) -> anyhow::Result<()> {
+        let (heads, head) = (c.num_q_heads.get(), (c.qk_dim.get(), c.rope_dim.get(), c.v_dim.get()));
+        anyhow::ensure!(
+            head == (256, 64, 192) && matches!(heads, 16 | 128) && c.block_size == 16 && c.top_k_blocks > 0,
+            "profiled geometry is 16 or 128 heads, QK256/rope64/V192 and 16-token blocks; got {heads} heads, {head:?}, {}-token blocks, top {}",
+            c.block_size, c.top_k_blocks
+        );
+        anyhow::ensure!((c.q_dtype, c.kv_dtype) == (DType::Fp8E4m3, DType::Fp8E4m3), "queries and cache must be FP8 E4M3");
+        Ok(())
     }
 
     /// MiniMax's official MSA v2 wrapper is built for 128 heads, QK256/rope64/V192,
@@ -290,5 +302,28 @@ mod tests {
             (pieces[1].num_rows, pieces[1].context_len),
             (5, MAX_ROWS + 42)
         );
+    }
+
+    /// A context past the grid holds the edge, which flags it; also when the rows are split.
+    #[test]
+    fn a_context_past_the_grid_is_not_taken_for_a_measured_one() {
+        type Spec = SparseSharedKvMqaAttentionSpec;
+        for group in [0, 1] {
+            let answer = |num_rows, context_len| Spec::off_grid(&cfg(group), &SparseSharedKvMqaAttentionKernelInput { num_rows, context_len }, "triton");
+            assert!(matches!(answer(8, MAX_CONTEXT + 9), OffGrid::Edge));
+            let OffGrid::Launches(pieces) = answer(MAX_ROWS + 8, MAX_CONTEXT + MAX_ROWS + 9) else { panic!("the rows must split") };
+            assert_eq!(pieces.iter().map(|piece| piece.num_rows).sum::<u32>(), MAX_ROWS + 8);
+            assert!(pieces.iter().all(|piece| matches!(answer(piece.num_rows, piece.context_len), OffGrid::Edge)));
+        }
+    }
+
+    #[test]
+    fn a_geometry_without_a_runner_is_refused() {
+        assert!(SparseSharedKvMqaAttentionSpec::validate_config(&cfg(1)).is_ok());
+        for change in [(|c| c.num_q_heads = 64.into()) as fn(&mut SparseSharedKvMqaAttentionKernelConfig), |c| c.block_size = 32, |c| c.v_dim = 128.into(), |c| c.top_k_blocks = 0, |c| c.kv_dtype = DType::Bf16] {
+            let mut config = cfg(1);
+            change(&mut config);
+            assert!(SparseSharedKvMqaAttentionSpec::validate_config(&config).is_err());
+        }
     }
 }
