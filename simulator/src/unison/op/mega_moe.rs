@@ -149,11 +149,16 @@ pub fn mega_moe(name: &str, ranks: &[MegaMoeRankInputs<'_>], routed_rows: RowCou
         routed_rows,
         report_routing_imbalance,
     };
-    let mut reads: Vec<Tensor> = ranks.iter().flat_map(|rank| [rank.activations].into_iter().chain(rank.selected.iter().copied()).chain(rank.experts.iter().copied())).collect();
+    let rank_reads: Vec<Vec<Tensor>> = ranks.iter().map(|rank| [rank.activations].into_iter().chain(rank.selected.iter().copied()).chain(rank.experts.iter().copied()).collect()).collect();
+    let mut reads = rank_reads.concat();
     reads.extend(shared.into_iter().flat_map(|shared| shared.weights));
     let output_name = |rank: usize| if ranks.len() == 1 { format!("{name}.output") } else { format!("{name}.output.dp_rank{rank}") };
     let outputs = ranks.iter().enumerate().map(|(rank, inputs)| NewOutput { name: output_name(rank), shape: inputs.activations.shape(), dtype: DType::Bf16 }).collect();
-    dsl::record_op_with_math(name, Box::new(description), OpMath::MegaMoe { swiglu_limit: experts.swiglu_limit }, reads, outputs, vec![])
+    let outputs = dsl::record_op_with_math(name, Box::new(description), OpMath::MegaMoe { swiglu_limit: experts.swiglu_limit }, reads, outputs, vec![]);
+    if ranks.len() > 1 {
+        dsl::set_rank_reads(rank_reads);
+    }
+    outputs
 }
 
 struct MegaMoeOpDescription {

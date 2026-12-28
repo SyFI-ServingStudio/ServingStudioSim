@@ -232,7 +232,7 @@ impl ProgramListing {
                             None if in_the_region || ranks_read[&region].len() > 1 => Crossing::Named,
                             None => Crossing::Undeclared,
                         })
-                    });
+                    }).or_else(|| Some((self.other_reader(call, &own, resolved.tensor)?, Crossing::Named)));
                     Source { written_by: writers.get(&resolved.storage).copied(), resolved, crossing }
                 }).collect());
             }
@@ -248,6 +248,13 @@ impl ProgramListing {
             }
         }
         sources
+    }
+
+    /// The first of the other ranks that alone read this tensor in a launch of the whole group, if the listed rank does not.
+    fn other_reader(&self, call: &RecordedCall, scopes: &RankScopes, tensor: Tensor) -> Option<u32> {
+        let own = *self.rank.as_ref()?.get(scopes.len())? as usize;
+        let reader = call.rank_reads.iter().position(|reads| reads.contains(&tensor))?;
+        (!call.rank_reads.get(own)?.contains(&tensor)).then_some(reader as u32)
     }
 
     fn storage_as_recorded(&self, tensor: Tensor, batch: &IterationBatch) -> Tensor {
@@ -712,5 +719,35 @@ mod tests {
         let storages: Vec<&str> = run["storages"].as_array().unwrap().iter().map(|storage| storage["storage"].as_str().unwrap()).collect();
         assert!(storages.contains(&"a2.output") && !storages.contains(&"a0.output"));
         assert_eq!(list(Some(vec![5]))["gaps"][0]["why"], "its region has 3 ranks at depth 0; rank [5] is none of them");
+    }
+
+    /// Of a launch of the whole group, a rank's memory holds what it reads for itself and what every rank reads.
+    #[test]
+    fn a_group_launch_lists_only_the_ranks_own_weights() {
+        let recording = dsl::record("NVIDIA B200", || {
+            let weight = |name: &str| dsl::parameter(name, vec![Dim::lit(64), Dim::lit(64)], DType::Bf16);
+            let (experts, shared, router) = ([weight("experts0"), weight("experts1")], weight("shared"), weight("router"));
+            dsl::begin_program("forward".into());
+            let input = dsl::input_port("input", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::lit(64))], DType::Bf16, false);
+            let hidden = dsl::per_rank(2, |rank| op::gemm(&format!("router{rank}"), input, router.transposed(), GemmOutput::New));
+            dsl::record_call(CallKind::Identity, "group_launch", vec![hidden[0], experts[0], hidden[1], experts[1], shared], vec![], None);
+            dsl::set_rank_reads(vec![vec![hidden[0], experts[0]], vec![hidden[1], experts[1]]]);
+            // Both ranks read the one tensor that stands for each rank's own.
+            dsl::record_call(CallKind::Identity, "same_on_all", vec![shared, shared], vec![], None);
+            dsl::set_rank_reads(vec![vec![shared], vec![shared]]);
+            dsl::end_program();
+        });
+        let backends = BackendDefaults::new().kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["transformer_engine"]);
+        let parameters = |rank: Option<Vec<u32>>| {
+            let ((), runs) = collect(rank, WorkspaceParams::default(), || {
+                eval(&CompiledProgram::build(&recording, "forward", "model", LayerFolding::AdjacentIdentical, &backends, &PerfApiBridge::structure_only()).unwrap());
+            });
+            let storages = runs[0]["storages"].as_array().unwrap();
+            storages.iter().filter(|storage| storage["kind"] == "parameter").map(|storage| storage["storage"].as_str().unwrap().to_string()).collect::<BTreeSet<_>>()
+        };
+        let named = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(parameters(None), named(&["experts0", "experts1", "shared", "router"]));
+        assert_eq!(parameters(Some(vec![0])), named(&["experts0", "shared", "router"]));
+        assert_eq!(parameters(Some(vec![1])), named(&["experts1", "shared", "router"]));
     }
 }

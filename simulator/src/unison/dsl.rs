@@ -232,6 +232,8 @@ pub struct RecordedCall {
     pub prefix: Option<&'static str>,
     pub reads: Vec<Tensor>,
     pub writes: Vec<Tensor>,
+    /// Of a call that a whole rank group runs together, what each rank reads for itself, by rank ([`set_rank_reads`]).
+    pub rank_reads: Vec<Vec<Tensor>>,
     /// The launched op: its config and the expression of its per-iteration Input. Every call of kind Op has one.
     pub op_description: Option<Box<dyn OpDescription>>,
     /// What it computes and with which constants; only the export reads it. None: the op does not say.
@@ -353,7 +355,7 @@ impl Recording {
     /// A copy without what the ops say (config, Input), only their math: enough for the accounts of `report` and `listing`.
     pub(crate) fn without_ops(&self) -> Recording {
         let calls = self.calls.iter().map(|call| RecordedCall {
-            kind: call.kind, name: call.name.clone(), prefix: call.prefix, reads: call.reads.clone(), writes: call.writes.clone(), op_description: None, math: call.math.clone(),
+            kind: call.kind, name: call.name.clone(), prefix: call.prefix, reads: call.reads.clone(), writes: call.writes.clone(), rank_reads: call.rank_reads.clone(), op_description: None, math: call.math.clone(),
             approximations: call.approximations.clone(), note: call.note, rank_choice: call.rank_choice, layer_index: call.layer_index, micro_batch_index: call.micro_batch_index, program_index: call.program_index, scopes: call.scopes.clone(),
             predicates: call.predicates.clone(), include_in_total: call.include_in_total, batch_path: call.batch_path.clone(),
         }).collect();
@@ -938,6 +940,11 @@ pub fn set_note(note: &'static str) {
     with_recording(|recording| recording.calls.last_mut().expect("a call was just recorded").note = Some(note));
 }
 
+/// The call just recorded is one launch of a whole rank group, and rank r alone reads `rank_reads[r]`. Every other read is on all ranks.
+pub fn set_rank_reads(rank_reads: Vec<Vec<Tensor>>) {
+    with_recording(|recording| recording.calls.last_mut().expect("a call was just recorded").rank_reads = rank_reads);
+}
+
 // ───── Checks that need the batch ─────
 
 /// The deployment promises that every batch gives these row counts where they are used. Building a program that uses a
@@ -1085,6 +1092,7 @@ pub fn record_call(kind: CallKind, name: &str, reads: Vec<Tensor>, writes: Vec<T
             prefix: recording.current_call_prefix,
             reads,
             writes,
+            rank_reads: Vec::new(),
             op_description,
             math: None,
             approximations: Vec::new(),
