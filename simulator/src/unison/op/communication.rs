@@ -173,11 +173,10 @@ fn fusion_or_nccl(name: &str, input: Tensor, group: CommunicationGroup, max_rows
         return dsl::record_op(name, Box::new(AllReduceFusionOpDescription { config: fused, row_count_source }), vec![input], vec![output], vec![])[0];
     }
     let fits = BatchPredicate::row_count_at_most(row_count_source, max_fused_tokens);
-    let small = dsl::when(&fits, || {
+    dsl::if_else(&fits, &format!("{name}.reduced"), || {
         let output = NewOutput { name: format!("{name}.output"), shape: input_info.shape.clone(), dtype: input_info.dtype };
         dsl::record_op(name, Box::new(AllReduceFusionOpDescription { config: fused, row_count_source }), vec![input], vec![output], vec![])[0]
-    });
-    let large = dsl::when(&fits.negated(), || {
+    }, || {
         let large_name = format!("{name}_large");
         let op_description = AllReduceOpDescription {
             config: AllReduceKernelConfig {
@@ -192,8 +191,7 @@ fn fusion_or_nccl(name: &str, input: Tensor, group: CommunicationGroup, max_rows
         let output = NewOutput { name: format!("{large_name}.output"), shape: input_info.shape.clone(), dtype: input_info.dtype };
         dsl::record_op(&large_name, Box::new(op_description), vec![input], vec![output], vec![])[0]
             .approximated(Approximation::PriceOnly("the engine's other all-reduce, for messages that do not fit the FlashInfer workspace; priced on NCCL's curve"))
-    });
-    dsl::select(&fits, small, large, &format!("{name}.reduced"))
+    })
 }
 
 struct AllReduceFusionOpDescription {

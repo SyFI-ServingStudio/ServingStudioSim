@@ -84,9 +84,8 @@ impl GatedDeltaNet {
         let (qkv, output_gate) = (real_rows(dsl::part(qkvz, "qkv"), "qkv"), real_rows(dsl::part(qkvz, "output_gate"), "output_gate"));
         let (beta_gate, core_output) = (real_rows(beta_gate, "beta_gate"), real_rows(core_output, "core_output"));
         dsl::define_parts(beta_gate, &[("beta", self.heads.value_heads.clone()), ("gate", self.heads.value_heads.clone())]);
-        let fused = dsl::when(&fused_verify(), || self.fused_verify(qkv, beta_gate, output_gate));
-        let unfused = dsl::when(&fused_verify().negated(), || self.separate_core(qkv, beta_gate, output_gate, core_output));
-        let gated = dsl::select(&fused_verify(), fused, unfused, "gdn.gated_output");
+        let gated = dsl::if_else(&fused_verify(), "gdn.gated_output",
+            || self.fused_verify(qkv, beta_gate, output_gate), || self.separate_core(qkv, beta_gate, output_gate, core_output));
         // Padded rows stay 0 in the zeroed core_output.
         op::gemm("gdn.out_proj", dsl::view_with_rows(gated, RowCountSource::PaddedTokens, "gdn.padded_output"), self.out_proj.transposed(), GemmOutput::New)
     }
@@ -126,17 +125,14 @@ impl GatedDeltaNet {
 
     /// In a mixed batch, selects one class's rows by index; with only one class, that is every row.
     fn rows_of_class(&self, class: &str, rows: RowCountSource, qkv: Tensor, beta_gate: Tensor) -> (Tensor, Tensor) {
-        let mixed = verify_beside_prefill();
-        let (selected_qkv, selected_beta_gate) = dsl::when(&mixed, || {
+        let whole = |tensor: Tensor, name: &str| dsl::view_with_rows(tensor, rows, &format!("gdn.{class}_all_{name}"));
+        let (qkv, beta_gate) = dsl::if_else(&verify_beside_prefill(), &format!("gdn.{class}_rows"), || {
             let select = |name: &str, tensor: Tensor| op::indexed_row_copy(&format!("gdn.{class}_{name}_select"), tensor, rows, "index_select", RowCopyOutput::New);
             let qkv = select("qkv", qkv);
             let [beta, gate] = ["beta", "gate"].map(|part| select(part, dsl::part(beta_gate, part)));
             // beta and gate are always read as a pair from here on, so they count as one packed tensor.
             (qkv, op::packed(&format!("gdn.{class}_beta_gate"), &[beta, gate], 1))
-        });
-        let whole = |tensor: Tensor, name: &str| dsl::view_with_rows(tensor, rows, &format!("gdn.{class}_all_{name}"));
-        let qkv = dsl::select(&mixed, selected_qkv, whole(qkv, "qkv"), &format!("gdn.{class}_qkv"));
-        let beta_gate = dsl::select(&mixed, selected_beta_gate, whole(beta_gate, "beta_gate"), &format!("gdn.{class}_beta_gate_rows"));
+        }, || (whole(qkv, "qkv"), whole(beta_gate, "beta_gate")));
         dsl::define_parts(beta_gate, &[("beta", self.heads.value_heads.clone()), ("gate", self.heads.value_heads.clone())]);
         (qkv, beta_gate)
     }

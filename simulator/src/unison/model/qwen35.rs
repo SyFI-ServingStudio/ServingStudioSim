@@ -164,10 +164,8 @@ impl GatedDeltaNet {
         }
 
         // A non-empty batch always takes one of the two branches; in a mixed batch the prefill branch also handles the decode requests.
-        let has_prefill = BatchPredicate::has_prefill();
-        let packed = dsl::when(&has_prefill.negated(), || self.packed_decode(qkv, beta_gate));
-        let with_prefill = dsl::when(&has_prefill, || self.prefill_and_decode(qkv, beta_gate));
-        let recurrent = dsl::select(&has_prefill, with_prefill, packed, "gdn.recurrent_output");
+        let decode_only = BatchPredicate::has_prefill().negated();
+        let recurrent = dsl::if_else(&decode_only, "gdn.recurrent_output", || self.packed_decode(qkv, beta_gate), || self.prefill_and_decode(qkv, beta_gate));
         op::elementwise("gdn.core_output_copy", &[recurrent], vec![value_width], ACTIVATION);
         // The copy above fills the zeroed core_output; padded rows stay 0.
         let gated = op::gdn_gated_rms_norm("gdn.gated_norm", core_output, z, self.output_norm);
@@ -198,11 +196,11 @@ impl GatedDeltaNet {
         }
         let gate_bytes = self.heads.value_heads.clone() * DType::Fp32.size_bytes();
         op::elementwise_with_bytes("gdn.g_exp", &[dsl::part(beta_gate, "gate")], PREFILL_TOKENS, gate_bytes.clone(), gate_bytes, self.heads.value_heads.clone(), DType::Fp32);
-        let concatenated = dsl::when(&mixed, || {
+        dsl::if_else(&mixed, "gdn.output_with_prefill", || {
             let value_bytes = self.heads.value_width() * ACTIVATION.size_bytes();
-            op::elementwise_with_bytes("gdn.output_cat", &[prefilled, decoded], MIXED_ROWS, value_bytes.clone(), value_bytes, self.heads.value_width(), ACTIVATION)
-        });
-        dsl::select(&mixed, dsl::view_with_rows(concatenated, CORE_ROWS, "gdn.mixed_output"), dsl::view_with_rows(prefilled, CORE_ROWS, "gdn.prefill_output"), "gdn.output_with_prefill")
+            let concatenated = op::elementwise_with_bytes("gdn.output_cat", &[prefilled, decoded], MIXED_ROWS, value_bytes.clone(), value_bytes, self.heads.value_width(), ACTIVATION);
+            dsl::view_with_rows(concatenated, CORE_ROWS, "gdn.mixed_output")
+        }, || dsl::view_with_rows(prefilled, CORE_ROWS, "gdn.prefill_output"))
     }
 
     /// Decode rows of a mixed batch: query, key and value are each copied to be contiguous, joined, and run through one recurrence.

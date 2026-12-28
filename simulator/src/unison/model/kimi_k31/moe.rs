@@ -94,15 +94,12 @@ impl LatentMoeBlock {
     /// input: [PaddedTokens, hidden].
     pub fn forward(&self, input: Tensor) -> Tensor {
         let on_aux_stream = shared_experts_on_aux_stream();
-        let (concurrent_shared, concurrent_routed) = dsl::when(&on_aux_stream, || {
+        let (shared, routed) = dsl::if_else(&on_aux_stream, "moe", || {
             let (shared_done, shared) = dsl::start_async(SHARED_EXPERTS_STREAM, || self.shared_experts.forward(input));
             let routed = self.routed_experts(input);
             dsl::wait(shared_done);
             (shared, routed)
-        });
-        let (serial_shared, serial_routed) = dsl::when(&on_aux_stream.negated(), || (self.shared_experts.forward(input), self.routed_experts(input)));
-        let shared = dsl::select(&on_aux_stream, concurrent_shared, serial_shared, "moe.shared_output");
-        let routed = dsl::select(&on_aux_stream, concurrent_routed, serial_routed, "moe.routed_output");
+        }, || (self.shared_experts.forward(input), self.routed_experts(input)));
 
         let reduce = |name: &str, value: Tensor| match &self.exchange {
             MoeExchange::TensorParallel(group) => group.all_reduce(name, value),

@@ -5,7 +5,7 @@ use crate::unison::op::compound::vllm_prefill_chunks::{VLLM_INDEXER_MAX_LOGITS_M
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;
-use crate::unison::dsl::{self, Approximation, Tensor};
+use crate::unison::dsl::{self, Approximation, Stash, Tensor};
 use crate::unison::op::{self, dsa::batched_gemm, DecodeContext, DecodeIndexing, GemmOutput, LaunchLog, PagedIndexCache, SparseDecodeContext, SparseLatentAttention, TokenIndexer};
 
 use super::batch::{has_rows, INDEXER_PREFILL, PADDED_DECODE_ROWS};
@@ -63,19 +63,13 @@ struct IndexerWeights {
 }
 
 /// Computed once by a layer with an indexer; the layers that share it (IndexShare) then use it as is.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Stash)]
 pub struct SelectedTokens {
     /// Selected indices [rows, index_topk].
     pub indices: Tensor,
     /// The query used for scoring [rows, heads·(head_dim + scale)], fp8: sent to the other ranks when the indexer is sharded by context.
     /// None when the indices came from the previous pipeline stage.
     pub indexer_query: Option<Tensor>,
-}
-
-impl dsl::Stash for SelectedTokens {
-    fn tensor_ids(&self) -> Vec<Tensor> {
-        (self.indices, self.indexer_query).tensor_ids()
-    }
 }
 
 /// Tensors the main path computes and attention needs.

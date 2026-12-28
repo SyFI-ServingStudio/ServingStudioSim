@@ -133,14 +133,12 @@ impl MoeBlock {
         });
         let overlapped = BatchPredicate::flag(SINKS_ON_AUX_STREAM);
         dsl::own_rank("moe.ranks", dsl::per_rank(self.experts.len() as u32, |rank| {
-            let (concurrent_sinks, concurrent_routed) = dsl::when(&overlapped, || {
+            dsl::if_else(&overlapped, &format!("moe.rank{rank}"), || {
                 let (sinks_done, sinks) = dsl::start_async(SINK_STREAM, || self.sinks.forward(normed));
                 let routed = self.routed_experts(rank, normed, selected[1]);
                 dsl::wait(sinks_done);
-                (sinks, routed)
-            });
-            let (serial_routed, serial_sinks) = dsl::when(&overlapped.negated(), || (self.routed_experts(rank, normed, selected[1]), self.sinks.forward(normed)));
-            (dsl::select(&overlapped, concurrent_routed, serial_routed, &format!("moe.rank{rank}.routed")), dsl::select(&overlapped, concurrent_sinks, serial_sinks, &format!("moe.rank{rank}.sinks")))
+                (routed, sinks)
+            }, || (self.routed_experts(rank, normed, selected[1]), self.sinks.forward(normed)))
         }))
     }
 

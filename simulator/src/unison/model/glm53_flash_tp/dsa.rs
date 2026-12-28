@@ -324,9 +324,7 @@ impl DsaAttentionBlock {
         let values = dsl::variant("dsa.prefill_query_sharding", self.path.prefill_query_sharding, [
             (PrefillQuerySharding::ByHeads, &|| self.attend_by_heads(&rows)),
             (PrefillQuerySharding::ByTokens, &|| {
-                let by_heads = dsl::when(&shard_q().negated(), || self.attend_by_heads(&rows));
-                let by_tokens = dsl::when(&shard_q(), || self.attend_by_tokens(&rows));
-                dsl::select(&shard_q(), by_tokens, by_heads, "dsa.sharded_values")
+                dsl::if_else(&shard_q().negated(), "dsa.sharded_values", || self.attend_by_heads(&rows), || self.attend_by_tokens(&rows))
             }),
         ]);
         op::gemm("dsa.o_proj", values, self.o_proj.transposed(), GemmOutput::New)
@@ -409,10 +407,11 @@ impl DsaAttentionBlock {
     /// [`ShortPrefillAttention::AttendAll`]: if the condition fails, the whole batch uses sparse MLA; if it holds, the prefill rows run
     /// dense attention first and the decode rows sparse MLA after it, both writing into one output (decode rows first).
     fn attend_all_when_short(&self, query_nope: Tensor, latent_kv: Tensor, token_indices: Tensor, decode_page_table: Option<Tensor>) -> Tensor {
-        let short = BatchPredicate::prefill_contexts_at_most(self.indexer.index_topk);
-        let sparse_values = dsl::when(&short.negated(), || dsa::batched_gemm("dsa.v_up", self.sparse_latents(query_nope, token_indices, decode_page_table), self.v_up));
-        let values = dsl::when(&short, || {
-            let values = dsl::uninitialized_activation("dsa.short_prefill.values", sparse_values.shape(), sparse_values.dtype(), false);
+        let needs_selection = BatchPredicate::prefill_contexts_at_most(self.indexer.index_topk).negated();
+        let every_row_sparse = || dsa::batched_gemm("dsa.v_up", self.sparse_latents(query_nope, token_indices, decode_page_table), self.v_up);
+        dsl::if_else(&needs_selection, "dsa.values", every_row_sparse, || {
+            let values_shape = vec![query_nope.shape()[0].clone(), Extent::Fixed(self.o_proj.last_dim())];
+            let values = dsl::uninitialized_activation("dsa.short_prefill.values", values_shape, ACTIVATION_DTYPE, false);
             let prefill_rows = |tensor: Tensor, name: &str| dsl::view_rows_after(tensor, RowCountSource::DecodeRows, RowCountSource::PrefillTokens, name);
             self.dense_prefill_attention(prefill_rows(query_nope, "dsa.short_prefill.query"), prefill_rows(latent_kv, "dsa.short_prefill.latent_kv"),
                 prefill_rows(values, "dsa.short_prefill.prefill_values"));
@@ -422,8 +421,7 @@ impl DsaAttentionBlock {
                 dsa::batched_gemm_into("dsa.v_up", latents, self.v_up, decode_rows(values, "dsa.short_prefill.decode_values"));
             });
             values
-        });
-        dsl::select(&short, values, sparse_values, "dsa.values")
+        })
     }
 
     /// Causal attention among the iteration's new tokens; continued requests also attend to the cached prefix, merged by logsumexp. Writes

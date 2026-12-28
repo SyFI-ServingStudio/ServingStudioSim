@@ -185,10 +185,10 @@ impl RankGraph<'_> {
         if let Some(&batched_draft) = proposals.get(1) {
             // Only the batched graph has gather_tokens; with one request the tokens picked by the single-request graph are read directly.
             let batched = BatchPredicate::row_count_at_most(RowCountSource::Requests, 1).negated();
-            let gathered = dsl::when(&batched, || self.head("gather_tokens", 2, vec![request_tokens, batched_draft], token_ids(), DType::Fp32));
-            let paged = dsl::when(&batched.negated(), || op::approximate_view("paged_tokens", drafted, token_ids(), DType::Fp32,
-                Approximation::Undefined("the paged graph's picks, one row fewer than the verify rows: the first row is the request's own token")));
-            drafted = dsl::select(&batched, gathered, paged, "drafted_tokens");
+            let gathered = || self.head("gather_tokens", 2, vec![request_tokens, batched_draft], token_ids(), DType::Fp32);
+            let paged = || op::approximate_view("paged_tokens", drafted, token_ids(), DType::Fp32,
+                Approximation::Undefined("the paged graph's picks, one row fewer than the verify rows: the first row is the request's own token"));
+            drafted = dsl::if_else(&batched, "drafted_tokens", gathered, paged);
         }
         self.head("gather_embeddings", 1, vec![request_tokens, drafted], hidden, DType::Bf16)
     }

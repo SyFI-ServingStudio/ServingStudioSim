@@ -29,7 +29,7 @@ use crate::timing::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics,
 use crate::unison::batch::{fits_capture, BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::config_constants::ConfigConstants;
-use crate::unison::dsl::{self, program, Extent, Tensor};
+use crate::unison::dsl::{self, program, Extent, Stash, Tensor};
 use crate::unison::op::{self, ExpertRouting, GemmOutput, MhcBoundary, MhcMix};
 use crate::unison::model::glm53_flash_tp::dsa::{DsaAttentionBlock, DsaKernelPath};
 use crate::unison::model::glm53_flash_tp::ffn::{MlpBlock, WeightPrecision};
@@ -161,7 +161,7 @@ struct LayerContextParallel {
 
 /// One DP rank's residual stream [PaddedTokens, hc_mult, hidden], and the last mHC pre's mixing coefficients for the next post (None at
 /// first).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Stash)]
 struct ResidualState {
     stream: Tensor,
     mix: Option<MhcMix>,
@@ -170,11 +170,6 @@ struct ResidualState {
 impl ResidualState {
     fn mix(&self) -> MhcMix {
         self.mix.expect("上一个子层的 mHC pre 给了混合系数")
-    }
-
-    /// When a section is written in two ways, takes the result of the one this iteration runs.
-    fn select(predicate: &BatchPredicate, when_true: Self, when_false: Self) -> Self {
-        ResidualState { stream: dsl::select(predicate, when_true.stream, when_false.stream, "mhc.residual_stream"), mix: Some(MhcMix::select(predicate, when_true.mix(), when_false.mix())) }
     }
 }
 
@@ -284,40 +279,25 @@ impl DecoderLayerBlock {
     /// three.
     fn forward_dsa_context_parallel(&self, exchange: &ContextParallelExchange, residual_streams: &[ResidualState], previous_outputs: Option<&[FeedForwardOutput]>)
         -> Vec<(ResidualState, RankFeedForwardResult)> {
-        let split = context_parallel::has_chunks();
-        let rank_local = dsl::when(&split.negated(), || self.forward_rank_local(residual_streams, previous_outputs));
         let data_parallel_size = residual_streams.len() as u32;
-        let across_ranks = dsl::when(&split, || {
+        let every_rank_alone = context_parallel::has_chunks().negated();
+        dsl::if_else(&every_rank_alone, "context_parallel.ranks", || self.forward_rank_local(residual_streams, previous_outputs), || {
             let (residual_streams, attention_inputs): (Vec<ResidualState>, Vec<Tensor>) = dsl::per_rank_with_local_batch(data_parallel_size, |rank| {
                 self.attention_input(residual_streams[rank as usize], previous_outputs.map(|outputs| outputs[rank as usize]))
             }).into_iter().unzip();
             let attended = exchange.dsa(&attention_inputs, |hidden| self.attend(hidden));
             dsl::per_rank_with_local_batch(data_parallel_size, |rank| self.feed_forward(attended[rank as usize], residual_streams[rank as usize]))
-        });
-        across_ranks.into_iter().zip(rank_local)
-            .map(|((split_residual, across_ranks), (local_residual, rank_local))| {
-                (ResidualState::select(&split, split_residual, local_residual), RankFeedForwardResult::select(&split, across_ranks, rank_local))
-            })
-            .collect()
+        })
     }
 }
 
 /// One rank's FFN state at the end of its rank-local section.
+#[derive(Stash)]
 enum RankFeedForwardResult {
     /// The dense FFN is finished.
     DenseOutput(Tensor),
     /// The MoE stops before the aux window (the gate, with the shared expert on the aux stream).
     MoeInputs(MoeRankInputs),
-}
-
-impl RankFeedForwardResult {
-    fn select(predicate: &BatchPredicate, when_true: Self, when_false: Self) -> Self {
-        match (when_true, when_false) {
-            (Self::DenseOutput(when_true), Self::DenseOutput(when_false)) => Self::DenseOutput(dsl::select(predicate, when_true, when_false, "dense_ffn.selected")),
-            (Self::MoeInputs(when_true), Self::MoeInputs(when_false)) => Self::MoeInputs(MoeRankInputs::select(predicate, when_true, when_false)),
-            _ => unreachable!("同一层的 FFN 只有一种"),
-        }
-    }
 }
 
 // ───────────────────────── Model ─────────────────────────

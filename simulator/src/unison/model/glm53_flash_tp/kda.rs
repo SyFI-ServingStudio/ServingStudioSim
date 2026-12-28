@@ -258,16 +258,14 @@ impl KdaAttentionBlock {
         // scatter after; a pure decode iteration uses the recurrent kernel. If the chunk kernel does not take beta logits, a sigmoid comes
         // first (its slot always exists; the chunk kernel's backend decides at compile time whether it is priced).
         let has_prefill = BatchPredicate::has_prefill();
-        let prefill_output = dsl::when(&has_prefill, || {
+        let attended = dsl::if_else(&has_prefill, "kda.core_output", || {
             let beta = op::kda_beta_sigmoid("kda.prefill_glue", beta_logits, "kda.chunk_prefill", query);
             op::copy_request_state("kda.state_gather", ssm_state, StateCopy::Gather, STATE_TRANSFER_UNIT_BYTES);
             op::kda_chunk_prefill("kda.chunk_prefill", query, key, value, beta, forget_gate, &self.decay, ssm_state, self.strided_qkv)
-        });
-        let decode_output = dsl::when(&has_prefill.negated(), || {
+        }, || {
             op::kda_recurrent_decode("kda.recurrent_decode", query, key, value, beta_logits, forget_gate, &self.decay, ssm_state, 1)
         });
         dsl::when(&has_prefill, || op::copy_request_state("kda.state_scatter", ssm_state, StateCopy::Scatter, STATE_TRANSFER_UNIT_BYTES));
-        let attended = dsl::select(&has_prefill, prefill_output, decode_output, "kda.core_output");
 
         let gated = op::sigmoid_gated_rms_norm("kda.gated_norm", attended, output_gate, self.output_norm, Some(FUSED_RMS_NORM_GATED_EPS));
         op::gemm("kda.o_proj", gated, self.o_proj.transposed(), GemmOutput::New)

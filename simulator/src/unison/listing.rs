@@ -576,7 +576,7 @@ mod tests {
         assert!(runs.is_empty());
     }
 
-    /// A storage lasts to its last reader under any name, on any stream, and a select is the side this batch takes.
+    /// A storage lasts to its last reader under any name, on any stream, and an `if_else` is the side this batch takes.
     #[test]
     fn storages_last_to_their_last_reader() {
         let few_rows = BatchPredicate::row_count_at_most(RowCountSource::Tokens, 16);
@@ -585,9 +585,7 @@ mod tests {
             let proj = |name: &str, input| op::gemm(name, input, weight.transposed(), GemmOutput::New);
             dsl::begin_program("forward".into());
             let input = dsl::input_port("input", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::lit(64))], DType::Bf16, false);
-            let when_few = dsl::when(&few_rows, || proj("when_few", input));
-            let when_many = dsl::when(&few_rows.negated(), || proj("when_many", input));
-            let joined = dsl::select(&few_rows, when_few, when_many, "joined");
+            let joined = dsl::if_else(&few_rows, "joined", || proj("when_few", input), || proj("when_many", input));
             let (handle, _) = dsl::start_async(dsl::AsyncStream::new("side"), || proj("side", joined));
             let last = proj("last", input);
             dsl::wait(handle);

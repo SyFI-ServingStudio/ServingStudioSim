@@ -11,7 +11,7 @@ use crate::timing::kernels::mega_mhc::SF_LAYOUT_GEMM;
 use crate::timing::Dim;
 use crate::unison::batch::{BatchPredicate, RowCountSource};
 use crate::unison::config_constants::ConfigConstants;
-use crate::unison::dsl::{self, Approximation, AsyncStream, Extent, Tensor};
+use crate::unison::dsl::{self, Approximation, AsyncStream, Extent, Stash, Tensor};
 use crate::unison::op::{
     self, AllReducePath, CandidateBlocks, ChunkedIndexerSchedule, CommunicationGroup, CompressedTokenIndexer, GemmOutput, NormRopeCast, PrefillChunkPlanner,
     WindowedSparseMla, MhcBoundary, MhcMix, StreamUpdate,
@@ -128,7 +128,7 @@ pub fn beside<Main>(streams_on: bool, gate: &BatchPredicate, sides: &[(AsyncStre
 
 /// The residual stream: hc bf16 streams [rows, hc, hidden], and the fp32 coefficients of the next mix [rows, hc·(2 + hc)] (hc each for pre
 /// and post, hc×hc for res). pending is the previous sublayer's output, not yet written back: that is fused with the next sublayer's pre.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Stash)]
 pub struct ResidualStream {
     pub streams: Tensor,
     pub mixes: Tensor,
@@ -236,12 +236,12 @@ impl Geometry {
         let overlap = BatchPredicate::flag(MHC_OVERLAP);
         // The boundary kernel updates stream.mixes in place ([`Self::unwritten_mixes`]), so the op's returned coefficients are unused.
         let mix = MhcMix { post: dsl::part(stream.mixes, "post"), comb: dsl::part(stream.mixes, "res") };
-        let fused = dsl::when(&overlap.negated(), || op::mhc_fused_post_pre_rms_norm(&format!("{prefix}.entry.mhc_fused"), stream.pending, stream.streams, mix, boundary).1);
-        let split = dsl::when(&overlap, || {
+        let fused = || op::mhc_fused_post_pre_rms_norm(&format!("{prefix}.entry.mhc_fused"), stream.pending, stream.streams, mix, boundary).1;
+        let bf16 = dsl::if_else(&overlap.negated(), &format!("{prefix}.input"), fused, || {
             op::mhc_terminal_post(&format!("{prefix}.mhc_overlap.post"), stream.pending, stream.streams, mix, StreamUpdate::InPlace);
             op::row_stream(&format!("{prefix}.mhc_overlap.pre_input"), ROWS, &[stream.streams, stream.mixes], &[("output", vec![self.hidden.clone()], DType::Bf16)])[0]
         });
-        SublayerInput::quantized_downstream(prefix, dsl::select(&overlap, split, fused, &format!("{prefix}.input")))
+        SublayerInput::quantized_downstream(prefix, bf16)
     }
 
     /// The mix coefficients a split boundary computes separately.

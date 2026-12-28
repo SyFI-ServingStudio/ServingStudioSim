@@ -745,11 +745,10 @@ mod program_tests {
 
     /// One branch may be a value that exists either way: "project if needed, else keep the input".
     #[test]
-    fn a_select_may_keep_its_input() {
+    fn a_branch_may_keep_its_input() {
         let predicate = crate::unison::batch::BatchPredicate::flag("projects");
         let recording = program(|input, weight| {
-            let projected = dsl::when(&predicate, || proj("proj", input, weight));
-            vec![proj("next", dsl::select(&predicate, projected, input, "joined"), weight)]
+            vec![proj("next", dsl::if_else(&predicate, "joined", || proj("proj", input, weight), || input), weight)]
         });
         for (flag, expected) in [(true, "proj.output"), (false, "input")] {
             let ir = exported(&recording, &tokens(100).with_flag("projects", flag)).unwrap();

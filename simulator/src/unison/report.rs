@@ -7,7 +7,7 @@
 //! - sequential (only op calls, `dsl::in_layer` and `dsl::include_cost_if`, such as the three programs of llama3_dense_tp_train):
 //!   reliable;
 //! - with `dsl::when`: the calls of exclusive branches are all on the timeline, so both branches' tensors count (too high);
-//! - with `dsl::select`: the join's storage is looked up only on the when_true side (`Recording::storage_of`), so the when_false tensor
+//! - with `dsl::if_else` or `dsl::select`: the join's storage is looked up only on the when_true side (`Recording::storage_of`), so the when_false tensor
 //!   no longer counts as in use after the join (too low);
 //! - with `dsl::per_rank` / `dsl::per_rank_with_local_batch`: all ranks' calls share one timeline, which is no single GPU's memory;
 //! - with `dsl::start_async`: calls on async streams sit between compute calls in recording order, and tensors alive at the same time as

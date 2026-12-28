@@ -386,7 +386,7 @@ impl Glm53Flash {
         }
         let gathered = op::all_gather_as_all_reduce("logits_all_gather", shard, self.tensor_parallel);
         let several_rows = BatchPredicate::row_count_at_most(RowCountSource::Requests, 1).negated();
-        let copied = dsl::when(&several_rows, || {
+        dsl::if_else(&several_rows, "logits", || {
             let row_bytes = gathered.last_dim().get() * gathered.dtype().size_bytes();
             let cost = RowwiseOpCost {
                 input_bytes_per_row: COPY_PRICED_ROW_BYTES, output_bytes_per_row: COPY_PRICED_ROW_BYTES, launch_count: 1, kernel_runs: true,
@@ -395,8 +395,7 @@ impl Glm53Flash {
             let output = NewOutput { name: format!("{LOGITS_LAYOUT_COPY_CALL}.output"), shape: gathered.shape(), dtype: gathered.dtype() };
             let math = OpMath::GatheredRanksToRows { rank_count: self.tensor_parallel.rank_count };
             launch(LOGITS_LAYOUT_COPY_CALL, math, OperandNames { reads: &["input"], writes: &["output"] }, &[gathered], vec![output], &[], cost)[0]
-        });
-        dsl::select(&several_rows, copied, gathered, "logits")
+        }, || gathered)
     }
 }
 

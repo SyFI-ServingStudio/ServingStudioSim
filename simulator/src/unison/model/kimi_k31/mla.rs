@@ -166,8 +166,8 @@ impl MlaAttentionBlock {
     /// Prefill (split by head, or with ShardQ by token with all heads on each rank), then decode. Returns [PaddedTokens, heads·kv_lora].
     fn sparse_attention(&self, query: Tensor, indices: Tensor) -> Tensor {
         let latent_width = self.kv_lora.clone() + self.rope.clone();
-        let by_heads = dsl::when(&shard_q().negated(), || op::sparse_mla_prefill("mla.sparse_prefill", query, indices, self.heads.clone(), &self.sparse));
-        let by_tokens = dsl::when(&shard_q(), || {
+        let by_heads = || op::sparse_mla_prefill("mla.sparse_prefill", query, indices, self.heads.clone(), &self.sparse);
+        let attended = dsl::if_else(&shard_q().negated(), "mla.attended", by_heads, || {
             let rank_count = self.tensor_parallel_size;
             let all_heads_query = op::sparse_mla_shard_exchange("mla.shard_q", query, QueryShardExchange::HeadsToTokens, rank_count, self.heads.clone(),
                 latent_width.clone(), PREFILL_TOKENS, SHARED_PREFILL_ROWS);
@@ -186,7 +186,6 @@ impl MlaAttentionBlock {
             op::sparse_mla_shard_exchange("mla.unshard_out", all_heads_output, QueryShardExchange::TokensToHeads, rank_count, self.heads.clone(),
                 self.kv_lora.clone(), PREFILL_TOKENS, RowCountSource::PaddedTokens)
         });
-        let attended = dsl::select(&shard_q(), by_tokens, by_heads, "mla.attended");
         op::sparse_mla_spec_verify("mla.sparse_decode", query, indices, attended, self.heads.clone(), &self.sparse, self.verify_width);
         attended
     }

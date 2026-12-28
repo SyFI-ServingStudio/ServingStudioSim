@@ -553,7 +553,7 @@ impl DeepseekV41 {
         let geometry = &self.deployment.geometry;
         let runs = BatchPredicate::flag(RUNS);
         let splits = BatchPredicate::flag(SPLITS_AT_CUT);
-        let gathered = dsl::when(&splits, || {
+        let kept = dsl::if_else(&splits, "replay", || {
             dsl::on_batch(EVERY_ROW, || dsl::when(&runs, || attention.write_kv(stream)));
             // Each row also carries an int64 position and an int32 token ID.
             let position_and_id = dsl::input_port("replay.position_and_id", geometry.row(3), DType::Fp32, false);
@@ -568,20 +568,13 @@ impl DeepseekV41 {
                 ("mixes", vec![stream.mixes.last_dim()], DType::Fp32),
                 ("position_and_id", vec![Dim::lit(3)], DType::Fp32),
             ];
-            dsl::when(&runs, || op::row_stream("replay.gather", ROWS, &moved, &outputs))
-        });
-        geometry.define_mix_parts(gathered[2]);
-        ResidualStream {
-            pending: dsl::select(&splits, gathered[0], stream.pending, "replay.pending"),
-            streams: dsl::select(&splits, gathered[1], stream.streams, "replay.streams"),
-            mixes: {
-                let mixes = dsl::select(&splits, gathered[2], stream.mixes, "replay.mixes");
-                geometry.define_mix_parts(mixes);
-                mixes
-            },
+            let gathered = dsl::when(&runs, || op::row_stream("replay.gather", ROWS, &moved, &outputs));
+            geometry.define_mix_parts(gathered[2]);
             // The cut layer selects its own index, so the kept rows do not need the one from before the cut.
-            selected_index: None,
-        }
+            ResidualStream { pending: gathered[0], streams: gathered[1], mixes: gathered[2], selected_index: None }
+        }, || ResidualStream { selected_index: None, ..stream });
+        geometry.define_mix_parts(kept.mixes);
+        kept
     }
 
     /// Writes back the last FFN, merges the hc streams, then norm and lm_head; replayed rows are first scattered into the whole batch.
@@ -606,10 +599,10 @@ impl DeepseekV41 {
                     "each of these layers averages its residual paths on the rows that ran, before they are scattered; the averaging is priced later, on the draft's rows"));
                 outputs.push(("draft_hidden", row, DType::Bf16));
             }
-            let scattered = dsl::when(&scatters, || op::row_stream("replay.scatter", ROWS, &moved, &outputs));
-            let kept = dsl::view_with_rows(streams, ROWS, "head.streams");
-            streams = dsl::select(&scatters, scattered[0], kept, "head.joined_streams");
-            joined_pre = dsl::select(&scatters, scattered[1], dsl::view_with_rows(pre, ROWS, "head.kept_pre"), "head.joined_pre");
+            (streams, joined_pre) = dsl::if_else(&scatters, "head.joined", || {
+                let scattered = op::row_stream("replay.scatter", ROWS, &moved, &outputs);
+                (scattered[0], scattered[1])
+            }, || (dsl::view_with_rows(streams, ROWS, "head.streams"), dsl::view_with_rows(pre, ROWS, "head.kept_pre")));
         }
         self.logits("head", streams, joined_pre)
     }

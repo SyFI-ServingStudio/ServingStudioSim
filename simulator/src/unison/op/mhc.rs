@@ -12,9 +12,9 @@ use crate::timing::kernels::{MhcFusedPostPreRmsNormKernel, MhcFusedSumKernelConf
 use crate::timing::kernels::{MegaMhcKernel, MegaMhcKernelConfig, MegaMhcKernelInput, MegaMhcSpec, MhcFusedPostPreRmsNormSpec, MhcPostKernel, MhcPostSpec, MhcPreRmsNormSpec, MhcShiftedPreKernel, MhcShiftedPreSpec, MhcTerminalHeadSpec};
 use crate::timing::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge, Probe};
 use crate::timing::Dim;
-use crate::unison::batch::{BatchPredicate, IterationBatch, RowCountSource};
+use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::config_constants::ConfigConstants;
-use crate::unison::dsl::{self, Approximation, Extent, NewOutput, Tensor};
+use crate::unison::dsl::{self, Approximation, Extent, NewOutput, Stash, Tensor};
 use crate::unison::op::math::{MhcMath, OpMath, MHC_POST_MULTIPLIER};
 use crate::unison::op::single_launch::{LaunchRule, Rows, SingleLaunch};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
@@ -85,7 +85,7 @@ impl MhcBoundary {
 
 /// The fp32 mix coefficients that one boundary's pre computes for the next boundary's post: post [rows, hc, 1], comb [rows, hc,
 /// hc]. They travel with the residual stream.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Stash)]
 pub struct MhcMix {
     pub post: Tensor,
     pub comb: Tensor,
@@ -107,13 +107,6 @@ impl MhcMix {
     pub fn output_ports(self) {
         dsl::output_port("post_mix", vec![self.post]);
         dsl::output_port("comb_mix", vec![self.comb]);
-    }
-
-    pub fn select(predicate: &BatchPredicate, when_true: Self, when_false: Self) -> Self {
-        MhcMix {
-            post: dsl::select(predicate, when_true.post, when_false.post, "mhc.post_mix"),
-            comb: dsl::select(predicate, when_true.comb, when_false.comb, "mhc.comb_mix"),
-        }
     }
 }
 

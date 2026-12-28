@@ -214,22 +214,19 @@ impl MoeBlock {
         let overlapped = BatchPredicate::row_count_at_most(RowCountSource::PaddedTokens, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD);
         let rank_outputs = dsl::per_rank(self.routed_experts_per_rank.len() as u32, |rank| {
             let routed_experts = |logits| self.routed_experts_per_rank[rank as usize].forward(hidden, logits, &self.routing, self.path.input_copy);
-            let (concurrent_shared, concurrent_routed) = dsl::when(&overlapped, || {
+            dsl::if_else(&overlapped, "moe", || {
                 let (shared_done, shared) = dsl::start_async(SHARED_EXPERTS_STREAM, || self.shared_expert.forward(hidden));
                 let routed = routed_experts(routed_logits());
                 dsl::wait(shared_done);
                 (shared, routed)
-            });
-            let (serial_shared, serial_routed) = dsl::when(&overlapped.negated(), || {
+            }, || {
                 if self.path.router_gate_once {
                     let logits = gate();
                     return (self.shared_expert.forward(hidden), routed_experts(logits));
                 }
                 let shared = self.shared_expert.forward(hidden);
                 (shared, routed_experts(routed_logits()))
-            });
-            (dsl::select(&overlapped, concurrent_shared, serial_shared, "moe.shared_output"),
-             dsl::select(&overlapped, concurrent_routed, serial_routed, "moe.routed_output"))
+            })
         });
         // Ranks are ordered by load, not tied to a GPU; the merge reads this rank's output, represented by the busiest position.
         let (shared_output, routed_output) = dsl::own_rank("moe.ranks", rank_outputs);

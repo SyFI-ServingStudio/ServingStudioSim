@@ -151,13 +151,12 @@ impl GatedDeltaNet {
         dsl::when(&BatchPredicate::row_count_at_most(FRESH_STATE_UNITS, 0).negated(), || self.move_state("gdn.state_zero", FRESH_STATE_UNITS, 0));
         let prefilled = op::gdn_prefill("gdn.prefill", qkv, &self.conv, beta_gate, self.state, &self.heads, self.conv_kernel_size.clone(), false);
         dsl::when(&has_prefill, || self.move_state("gdn.state_scatter", PREFILL_STATE_UNITS, STATE_UNIT_BYTES));
-        let decoded = dsl::when(&BatchPredicate::flag(HAS_DECODE), || {
+        // Without decode requests only the prefill rows are copied.
+        let decoded = dsl::if_else(&BatchPredicate::flag(HAS_DECODE), "gdn.decoded_or_none", || {
             let [qkv, beta_gate] = [(qkv, "decode_qkv"), (beta_gate, "decode_beta_gate")].map(|(tensor, name)| dsl::view_with_rows(tensor, DECODES, &format!("gdn.{name}")));
             let convolved = op::gdn_causal_conv_decode("gdn.decode.causal_conv", qkv, &self.conv, self.state.conv, self.conv_kernel_size.clone(), None);
             op::gdn_recurrent_decode("gdn.decode.recurrent", convolved, beta_gate, self.state.recurrent, &self.heads, None)
-        });
-        // Without decode requests only the prefill rows are copied.
-        let decoded = dsl::select(&BatchPredicate::flag(HAS_DECODE), decoded, dsl::view_with_rows(prefilled, DECODES, "gdn.no_decode_rows"), "gdn.decoded_or_none");
+        }, || dsl::view_with_rows(prefilled, DECODES, "gdn.no_decode_rows"));
         op::elementwise_with_bytes("gdn.core_output_copy", &[prefilled, decoded], CORE_COPY_ROWS, value_bytes.clone(), value_bytes, value_width, dtype);
 
         // The copy above fills the zeroed core_output.

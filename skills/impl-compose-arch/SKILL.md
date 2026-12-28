@@ -90,7 +90,7 @@ each request before `lm_head`.
 | The path depends on | Use |
 |---|---|
 | The batch | `dsl::when(&BatchPredicate::.., \|\| ..)`. When it does not hold, the slots stay and cost zero. |
-| The batch, and later calls read either result | two `when` blocks, then `dsl::select(&predicate, a, b, name)` |
+| The batch, and later calls read either result | `dsl::if_else(&predicate, name, \|\| a, \|\| b)` returns the side the batch takes |
 | The deployment | `dsl::variant(segment, chosen, [(choice, &closure), ..])` |
 
 ### Several ranks

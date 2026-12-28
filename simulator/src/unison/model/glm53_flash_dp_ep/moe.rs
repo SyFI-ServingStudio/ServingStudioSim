@@ -18,7 +18,7 @@ use crate::timing::bridge::DType;
 use crate::timing::expert_placement::SlotPlacement;
 use crate::timing::Dim;
 use crate::unison::batch::{BatchPredicate, RowCountSource};
-use crate::unison::dsl::{self, Tensor};
+use crate::unison::dsl::{self, Stash, Tensor};
 use crate::unison::op::{self, ExpertGroup, ExpertParallelGroup, ExpertRouting, ExpertWeights, FusedSharedExperts, MegaMoeRankInputs};
 use crate::unison::model::glm53_flash_tp::ffn::{declare_score_bias, expert_weight, MlpBlock, WeightPrecision, SCALE_TRANSPOSE_CALL, SHARED_EXPERTS_STREAM, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD};
 
@@ -72,23 +72,12 @@ pub enum FeedForwardOutput {
 }
 
 /// One DP rank's state when it enters the aux window.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Stash)]
 pub struct MoeRankInputs {
     /// The FFN input [PaddedTokens, hidden], read by the gate, the input glue and the shared expert.
     hidden: Tensor,
     /// Shared expert output on the main stream when T_r > 256 (zero otherwise). None with MegaMoe, whose launch includes the shared expert.
     serial_shared: Option<Tensor>,
-}
-
-impl MoeRankInputs {
-    /// When a section is written in two ways, takes the result of the one this iteration runs.
-    pub fn select(predicate: &BatchPredicate, when_true: Self, when_false: Self) -> Self {
-        MoeRankInputs {
-            hidden: dsl::select(predicate, when_true.hidden, when_false.hidden, "moe.input"),
-            serial_shared: when_true.serial_shared.zip(when_false.serial_shared)
-                .map(|(when_true, when_false)| dsl::select(predicate, when_true, when_false, "moe.serial_shared")),
-        }
-    }
 }
 
 /// What one DP rank sends to the dispatch.

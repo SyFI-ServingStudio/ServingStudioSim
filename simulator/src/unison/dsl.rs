@@ -459,33 +459,54 @@ pub fn output_port(name: &str, values: Vec<Tensor>) {
     });
 }
 
-/// What forward hands to backward. `#[derive(Stash)]` generates tensor_ids() in field order.
-pub trait Stash {
+/// A value made of tensors: what forward hands to backward, what a rank ([`own_rank`]) or a branch ([`if_else`]) returns.
+/// `#[derive(Stash)]` generates it field by field.
+pub trait Stash: Sized {
+    /// Every tensor, in field order.
     fn tensor_ids(&self) -> Vec<Tensor>;
+    /// [`select`] on every tensor. A field's join is named `{name}.{field}`; tuples and vectors use the position.
+    fn select(predicate: &BatchPredicate, when_true: Self, when_false: Self, name: &str) -> Self;
 }
 impl Stash for Tensor {
     fn tensor_ids(&self) -> Vec<Tensor> {
         vec![*self]
+    }
+    fn select(predicate: &BatchPredicate, when_true: Self, when_false: Self, name: &str) -> Self {
+        select(predicate, when_true, when_false, name)
     }
 }
 impl<Inner: Stash> Stash for Option<Inner> {
     fn tensor_ids(&self) -> Vec<Tensor> {
         self.iter().flat_map(Stash::tensor_ids).collect()
     }
+    fn select(predicate: &BatchPredicate, when_true: Self, when_false: Self, name: &str) -> Self {
+        assert_eq!(when_true.is_some(), when_false.is_some(), "{name}: only one branch returns a value");
+        when_true.zip(when_false).map(|(when_true, when_false)| Inner::select(predicate, when_true, when_false, name))
+    }
 }
 impl<Inner: Stash> Stash for Vec<Inner> {
     fn tensor_ids(&self) -> Vec<Tensor> {
         self.iter().flat_map(Stash::tensor_ids).collect()
+    }
+    fn select(predicate: &BatchPredicate, when_true: Self, when_false: Self, name: &str) -> Self {
+        assert_eq!(when_true.len(), when_false.len(), "{name}: the branches return different numbers of values");
+        when_true.into_iter().zip(when_false).enumerate()
+            .map(|(index, (when_true, when_false))| Inner::select(predicate, when_true, when_false, &format!("{name}.{index}"))).collect()
     }
 }
 impl Stash for () {
     fn tensor_ids(&self) -> Vec<Tensor> {
         Vec::new()
     }
+    fn select(_predicate: &BatchPredicate, _when_true: Self, _when_false: Self, _name: &str) -> Self {
+    }
 }
 impl<First: Stash, Second: Stash> Stash for (First, Second) {
     fn tensor_ids(&self) -> Vec<Tensor> {
         [self.0.tensor_ids(), self.1.tensor_ids()].concat()
+    }
+    fn select(predicate: &BatchPredicate, when_true: Self, when_false: Self, name: &str) -> Self {
+        (First::select(predicate, when_true.0, when_false.0, &format!("{name}.0")), Second::select(predicate, when_true.1, when_false.1, &format!("{name}.1")))
     }
 }
 
@@ -643,8 +664,8 @@ pub fn in_micro_batch<Output>(micro_batch_index: usize, region: impl FnOnce() ->
 }
 
 /// Calls in region are priced only in iterations where predicate holds on the batch in use at the `when`; otherwise they write zero
-/// and keep their slots, so the layout does not depend on the batch. One `when` per exclusive branch; join the results with
-/// [`select`].
+/// and keep their slots, so the layout does not depend on the batch. For work that some batches skip; two branches that give the
+/// same result are an [`if_else`].
 pub fn when<Output>(predicate: &BatchPredicate, region: impl FnOnce() -> Output) -> Output {
     with_recording(|recording| {
         let batch_path = recording.current_batch_path.clone();
@@ -653,6 +674,19 @@ pub fn when<Output>(predicate: &BatchPredicate, region: impl FnOnce() -> Output)
     let output = region();
     with_recording(|recording| recording.current_predicates.pop());
     output
+}
+
+/// Two ways to one result, chosen by the batch: `when_true` where predicate holds, `when_false` elsewhere. Both are recorded, in this
+/// order, and both keep their slots ([`when`]); later calls read the returned value, which is the side the batch takes. A branch may
+/// return a tensor that exists either way and launch nothing. Both return the same shapes; for the joins' names see [`Stash::select`].
+///
+/// ```ignore
+/// let (shared, routed) = dsl::if_else(&few_rows, "moe", || self.overlapped(hidden), || (self.shared(hidden), self.routed(hidden)));
+/// ```
+pub fn if_else<Output: Stash>(predicate: &BatchPredicate, name: &str, when_true: impl FnOnce() -> Output, when_false: impl FnOnce() -> Output) -> Output {
+    let taken = when(predicate, when_true);
+    let otherwise = when(&predicate.negated(), when_false);
+    Output::select(predicate, taken, otherwise, name)
 }
 
 /// A kernel the deployment decides on. With include false its slot is created and evaluated as `Scale{0}`, outside the total, so
@@ -669,7 +703,7 @@ pub fn include_cost_if<Output>(include: bool, region: impl FnOnce() -> Output) -
 }
 
 /// Several implementations of one segment (the three launches of a plain MoE, or one MegaMoE): records only the chosen one, the
-/// others take no slot. The deployment chooses, not the batch (for that, use [`when`]). All return the same Output, so later code
+/// others take no slot. The deployment chooses, not the batch (for that, use [`if_else`]). All return the same Output, so later code
 /// need not know the choice; the model declares the state each needs by the same choice.
 ///
 /// ```ignore
@@ -699,7 +733,8 @@ pub fn variant<Choice: PartialEq + Debug, Output, const COUNT: usize>(segment: &
     implementation()
 }
 
-/// Joins two conditional branches (a zero-cost view). Both sides must have the same shape and dtype.
+/// Joins two results of which each batch makes one (a zero-cost view), with the same shape and dtype. [`if_else`] does this for two
+/// whole branches; use it directly only when other calls sit between the branches or their conditions are not each other's opposite.
 pub fn select(predicate: &BatchPredicate, when_true: Tensor, when_false: Tensor, local: &str) -> Tensor {
     let (true_info, false_info) = (tensor_info(when_true), tensor_info(when_false));
     assert_eq!(true_info.shape, false_info.shape, "{local}: 两个分支的 shape 不同（谓词 {predicate:?}）");
@@ -1099,5 +1134,59 @@ mod tests {
         let failed = std::panic::catch_unwind(|| record("NVIDIA H200", || panic!("deliberate")));
         assert!(failed.is_err());
         assert!(record("NVIDIA H200", || {}).calls.is_empty());
+    }
+
+    #[derive(Stash)]
+    struct Pair {
+        hidden: Tensor,
+        extra: Option<Tensor>,
+    }
+
+    #[derive(Stash)]
+    enum Shaped {
+        One(Tensor),
+        Many { rows: Vec<Tensor> },
+    }
+
+    fn in_program(region: impl FnOnce([Tensor; 2])) -> Recording {
+        record("NVIDIA H200", || {
+            begin_program("forward".into());
+            region(["fast", "slow"].map(|name| input_port(name, vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::lit(8))], DType::Bf16, false)));
+            end_program();
+        })
+    }
+
+    /// Every tensor of the result is joined and named by its path; calls get the branch's condition.
+    #[test]
+    fn if_else_joins_whatever_the_branches_return() {
+        let few_rows = BatchPredicate::row_count_at_most(RowCountSource::Tokens, 16);
+        let recording = in_program(|[fast, slow]| {
+            let side = |tensor: Tensor| {
+                record_call(CallKind::Identity, &tensor_info(tensor).name, vec![tensor], Vec::new(), None);
+                (Pair { hidden: tensor, extra: Some(tensor) }, (Shaped::Many { rows: vec![tensor, tensor] }, (Shaped::One(tensor), None::<Tensor>)))
+            };
+            let (pair, (many, (one, none))) = if_else(&few_rows, "ffn", || side(fast), || side(slow));
+            assert!(none.is_none());
+            let joined = [pair.tensor_ids(), many.tensor_ids(), one.tensor_ids()].concat();
+            let names: Vec<String> = joined.iter().map(|&tensor| tensor_info(tensor).name).collect();
+            assert_eq!(names, ["ffn.0.hidden", "ffn.0.extra", "ffn.1.0.rows.0", "ffn.1.0.rows.1", "ffn.1.1.0.0"]);
+            output_port("outputs", joined);
+        });
+        for (rows, taken) in [(8, "fast"), (32, "slow")] {
+            let batch = IterationBatch { token_count: rows, ..Default::default() };
+            for &output in &recording.programs[0].output_ports[0].1 {
+                assert_eq!(recording.tensor_info(recording.viewed_on(output, &batch).unwrap()).name, taken);
+            }
+            let launched: Vec<&str> = recording.calls.iter().filter(|call| call.predicates.iter().all(|(predicate, _)| predicate.is_met(&batch))).map(|call| call.name.as_str()).collect();
+            assert_eq!(launched, [taken]);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "different variants of Shaped")]
+    fn if_else_needs_the_same_variant_from_both_branches() {
+        in_program(|[fast, slow]| {
+            if_else(&BatchPredicate::has_prefill(), "ffn", || Shaped::One(fast), || Shaped::Many { rows: vec![slow] });
+        });
     }
 }
