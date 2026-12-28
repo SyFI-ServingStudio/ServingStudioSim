@@ -1,4 +1,4 @@
-//! [`super::tensor_parallel_program_tests`] for the SGLang deployment.
+//! [`crate::programs::tensor_parallel::program_tests`] for the SGLang deployment.
 
 use engine::common::Fabric;
 use engine::timing::bridge::DType;
@@ -8,11 +8,11 @@ use engine::unison::dsl;
 use engine::model::iterwise::UnisonIterwiseModel;
 use engine::op::{self, CommunicationGroup};
 
-use super::config::Glm52MtpMode;
-use super::sglang_rules::Glm52SglangNvfp4TpDsaMoeParallel;
-use super::sglang_tensor_parallel;
-use super::tensor_parallel_program_tests::{gemm_shape, launches};
-use super::tests::{model_cfg, Routing, BODY_LAYERS, GPU};
+use crate::config::Glm52MtpMode;
+use crate::programs::sglang_tensor_parallel::rules::Glm52SglangNvfp4TpDsaMoeParallel;
+use crate::programs::sglang_tensor_parallel;
+use crate::programs::tensor_parallel::program_tests::{gemm_shape, launches};
+use crate::tests::{model_cfg, Routing, BODY_LAYERS, GPU};
 
 fn unison(gpu_name: &str, tp_size: u16, max_model_len: u32, mtp_mode: Glm52MtpMode) -> Result<UnisonIterwiseModel, BuildError> {
     let parallel = Glm52SglangNvfp4TpDsaMoeParallel { tp_size, max_model_len, gpu_name: gpu_name.to_string() };

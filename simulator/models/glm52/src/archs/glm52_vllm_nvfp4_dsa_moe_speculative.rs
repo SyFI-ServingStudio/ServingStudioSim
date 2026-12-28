@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use super::{num_sparse_layers, nvfp4_model_cfg, MTP_MODES};
 use crate::config::Glm52MtpMode;
-use crate::tensor_parallel::{self, MtpDeployment, UnisonGlm52TpModel};
+use crate::programs::tensor_parallel::{self, MtpDeployment, UnisonGlm52TpModel};
 use crate::vllm_rules::Glm52VllmNvfp4DsaMoeParallel;
 
 const fn default_parallel_size() -> u16 {
@@ -31,7 +31,7 @@ const fn default_draft_tokens() -> u32 {
     5
 }
 
-/// [`VllmNvfp4DsaMoe`](super::VllmNvfp4DsaMoe) driving its MTP layer as a real drafter:
+/// [`Glm52VllmNvfp4DsaMoe`](super::Glm52VllmNvfp4DsaMoe) driving its MTP layer as a real drafter:
 /// one target verify pass over `draft_tokens + 1` rows per decode request,
 /// then `draft_tokens` draft passes.
 ///
@@ -40,7 +40,7 @@ const fn default_draft_tokens() -> u32 {
 /// trees, so nothing can read one's cost log as the other's. It pairs only
 /// with the `speculative` worker.
 #[derive(Debug, Clone, Deserialize, ParamStruct)]
-pub struct VllmNvfp4DsaMoeSpeculative {
+pub struct Glm52VllmNvfp4DsaMoeSpeculative {
     #[serde(flatten)]
     pub model: ModelSpec,
     /// Shared tensor/expert-parallel rank count.
@@ -83,7 +83,7 @@ pub struct VllmNvfp4DsaMoeSpeculative {
     pub token_corpus_file: Option<String>,
 }
 
-impl VllmNvfp4DsaMoeSpeculative {
+impl Glm52VllmNvfp4DsaMoeSpeculative {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonGlm52TpModel> {
         ensure!(
             self.mtp_mode != Glm52MtpMode::Off,
@@ -120,7 +120,7 @@ impl VllmNvfp4DsaMoeSpeculative {
     }
 }
 
-impl ArchParams for VllmNvfp4DsaMoeSpeculative {
+impl ArchParams for Glm52VllmNvfp4DsaMoeSpeculative {
     fn model(&self) -> &ModelSpec {
         &self.model
     }

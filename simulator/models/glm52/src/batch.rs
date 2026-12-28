@@ -2,8 +2,22 @@
 //! the input and decided which side short appends and shortened verify requests go to; this file only builds the [`IterationBatch`].
 
 use engine::contract::{ArchGroupInput, SpeculativeArchInput, UnifiedArchInput};
-use crate::vllm_rules::NormalizedGroup;
 use engine::unison::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
+
+#[derive(Clone, Debug)]
+pub(crate) struct NormalizedGroup {
+    pub(crate) batch_tokens: u32,
+    /// Requests in this group, prefilling and decoding alike. An MTP draft pass
+    /// forwards exactly this many rows, one endpoint per request.
+    pub(crate) request_count: u32,
+    /// Rows the sampler needs logits for: one per prefill request, and every
+    /// decode query row, because a verify step scores all of them. This exceeds
+    /// `request_count` by the drafted positions.
+    pub(crate) logits_rows: u32,
+    /// One entry per request, at that request's own KV length.
+    pub(crate) endpoint_context_lens: Vec<u32>,
+    pub(crate) attention_input: Glm52DsaAttnLocalInput,
+}
 
 /// Attention's rows, grouped by the engine's decode / prefill split. Verify requests count at full width, so rows can exceed tokens.
 pub const ATTENTION: &str = "attention";
@@ -100,8 +114,8 @@ pub struct Glm52DsaAttnLocalInput {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{speculative_group, speculative_iteration};
-    use super::super::vllm_rules::{normalize_speculative_input, VerifyDecodeSplit};
+    use crate::tests::{speculative_group, speculative_iteration};
+    use crate::vllm_rules::{normalize_speculative_input, VerifyDecodeSplit};
     use super::*;
     use engine::unison::batch::BatchStep;
 

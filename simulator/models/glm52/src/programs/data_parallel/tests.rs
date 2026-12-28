@@ -1,15 +1,15 @@
-//! Evaluation time of the DP attention deployments. Their rules are in [`super::data_parallel_program_tests`].
+//! Evaluation time of the DP attention deployments. Their rules are in [`crate::programs::data_parallel::program_tests`].
 
 use engine::contract::SpeculativeUnifiedModel;
 use engine::model::expert_exchange::ExpertExchange;
-use crate::data_parallel_rules::{DsaTopkDecode, Glm52VllmNvfp4DpAttnParallel};
+use crate::programs::data_parallel::rules::{DsaTopkDecode, Glm52VllmNvfp4DpAttnParallel};
 use engine::timing::PerfApiBridge;
 use engine::unison::compile::LayerFolding;
 use model_testing::test_support::{contexts, iteration, median_eval_us, median_us};
 
-use super::data_parallel::{self, DataParallelOptions, UnisonGlm52DpModel};
-use super::tensor_parallel::Dflash2Deployment;
-use super::tests::{model_cfg, speculative_group, speculative_iteration, timed_batches, Routing, BODY_LAYERS, DFLASH2_CORPUS, GPU, POPULARITY_LONG};
+use crate::programs::data_parallel::{self, DataParallelOptions, UnisonGlm52DpModel};
+use crate::dflash2::Dflash2Deployment;
+use crate::tests::{model_cfg, speculative_group, speculative_iteration, timed_batches, Routing, BODY_LAYERS, DFLASH2_CORPUS, GPU, POPULARITY_LONG};
 
 fn parallel(rank_count: u16) -> Glm52VllmNvfp4DpAttnParallel {
     Glm52VllmNvfp4DpAttnParallel {

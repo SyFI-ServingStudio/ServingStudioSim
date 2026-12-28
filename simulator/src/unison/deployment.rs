@@ -13,7 +13,7 @@ use anyhow::{bail, ensure, Context, Result};
 use engine::model::spec::BUILD_CONTEXT;
 
 use crate::arch_selector::inputs as arch_build;
-use crate::arch_selector::inputs::{ArchInputs, Glm53Dflash2Draft};
+use crate::arch_selector::inputs::ArchInputs;
 use crate::arch_selector::config::{AttnArchSel, FfnArchSel, IterArchSel};
 use crate::contract::{DsaCpScope, IterwiseUnifiedModel, SpeculativeUnifiedModel};
 use crate::model::expert_exchange::ExpertExchange;
@@ -28,7 +28,7 @@ use crate::model::glm53_flash::dp_ep::moe::{MoeExchange, MoeKernelPath};
 use crate::model::iterwise::UnisonIterwiseModel;
 use crate::model::qwen3_moe::layerwise::{UnisonQwen3AttnLayerwiseModel, UnisonQwen3FfnLayerwiseModel};
 use crate::model::{
-    ergo, glm52, glm53_flash, inkling, kimi_k31, llama3, mimo_v2, minimax_m4, qwen36_local, qwen3_moe,
+    ergo, glm53_flash, inkling, kimi_k31, llama3, mimo_v2, minimax_m4, qwen36_local, qwen3_moe,
     qwen4_exp,
 };
 
@@ -108,12 +108,9 @@ pub fn iterwise(sel: &IterArchSel, step_tokens: Option<u32>, gpu: &str, name: &s
             let ArchInputs { model, parallel: (parallel, engram_fetch), demand, .. } = arch_build::deepseek_v41_dp_inputs(sel, gpu)?;
             Arc::new(DeepseekV41Model::build(&name, deepseek_v41::model::Deployment::data_parallel(&model, &parallel, &demand, engram_fetch)?.with_constants(constants(sel)?), bridge).context(BUILD_CONTEXT)?)
         }
-        IterArchSel::Glm52VllmDsaMoe { .. } => {
-            let ArchInputs { model: (model, mtp_mode), parallel, demand, .. } = arch_build::glm52_all_to_all_inputs(sel, gpu)?;
-            Arc::new(glm52::all_to_all::build(name, &model, &parallel, &demand, sel.model().fp8, mtp_mode, FOLDING, bridge).context(BUILD_CONTEXT)?)
-        }
+        IterArchSel::Glm52VllmDsaMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Glm52VllmNvfp4DsaMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
-        IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe { .. } => Arc::new(glm52_data_parallel(sel, None, gpu, name, bridge)?),
+        IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Glm52SglangNvfp4TpDsaMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::MinimaxM4Pp { .. } => Arc::new(minimax_m4_whole_pipeline(sel, gpu, name, bridge)?),
         IterArchSel::ErgoVllmMxfp4Pp { .. }
@@ -165,14 +162,8 @@ pub fn speculative(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBri
             Arc::new(DeepseekV41SpeculativeModel::build(&name, deployment.with_constants(constants(sel)?), bridge).context(BUILD_CONTEXT)?)
         }
         IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative(arch) => Arc::new(arch.build(name, gpu, bridge)?),
-        IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. } => {
-            let ArchInputs { model: (model, draft), parallel, demand, .. } = arch_build::glm53_dflash2_inputs(sel, gpu)?;
-            Arc::new(glm52::tensor_parallel::build_dflash2(name, &model, &parallel, &demand, &dflash2_deployment(draft), FOLDING, bridge).context(BUILD_CONTEXT)?)
-        }
-        IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { .. } => {
-            let draft = dflash2_deployment(arch_build::glm53_dflash2_draft(sel)?);
-            Arc::new(glm52_data_parallel(sel, Some(draft), gpu, name, bridge)?)
-        }
+        IterArchSel::Glm53VllmNvfp4DsaMoeDflash2(arch) => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. } | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { .. } => {
             Arc::new(glm53_flash_dflash2(sel, gpu, name, bridge)?)
         }
@@ -273,17 +264,6 @@ fn minimax_m4_whole_pipeline(sel: &IterArchSel, gpu: &str, name: String, bridge:
 fn ergo_pipeline(sel: &IterArchSel, gpu: &str, name: String, bridge: &PerfApiBridge) -> Result<ergo::pipeline::Pipeline> {
     let ArchInputs { model, parallel, demand, .. } = arch_build::ergo_pp_inputs(sel, gpu)?;
     ergo::pipeline::Pipeline::build(name, &model, parallel, &demand, FOLDING, bridge).context(BUILD_CONTEXT)
-}
-
-/// GLM-5.2 / 5.3 with DP attention: plain decoding or with a DFlash2 draft; the selector decides on HiSparse.
-fn glm52_data_parallel(sel: &IterArchSel, dflash2: Option<glm52::tensor_parallel::Dflash2Deployment>, gpu: &str, name: String, bridge: &PerfApiBridge) -> Result<glm52::data_parallel::UnisonGlm52DpModel> {
-    let ArchInputs { model, parallel: (parallel, hisparse), demand, .. } = arch_build::glm52_dp_inputs(sel, gpu)?;
-    let options = glm52::data_parallel::DataParallelOptions { hisparse, dflash2 };
-    glm52::data_parallel::build(name, &model, &parallel, &demand, &options, FOLDING, bridge).context(BUILD_CONTEXT)
-}
-
-fn dflash2_deployment(draft: Glm53Dflash2Draft) -> glm52::tensor_parallel::Dflash2Deployment {
-    glm52::tensor_parallel::Dflash2Deployment { draft_tokens: draft.draft_tokens, sliding_window: draft.sliding_window, chain: draft.chain }
 }
 
 fn glm53_flash_dflash2(sel: &IterArchSel, gpu: &str, name: String, bridge: &PerfApiBridge) -> Result<glm53_flash::dp_ep::speculative::UnisonGlm53FlashDflash2Model> {

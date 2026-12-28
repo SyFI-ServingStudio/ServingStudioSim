@@ -848,12 +848,12 @@ pools:
             panic!("expected unified config")
         };
         let group = &cfg.pools.main.groups[0];
-        let IterArchSel::Glm52VllmDsaMoe {
+        let IterArchSel::Glm52VllmDsaMoe(crate::model::glm52::archs::Glm52VllmDsaMoe {
             ep_size,
             nvl_num_gpu,
             mtp_mode,
             ..
-        } = &group.arch
+        }) = &group.arch
         else {
             panic!("expected GLM arch")
         };
@@ -952,7 +952,7 @@ pools:
             panic!("expected unified config")
         };
         let group = &cfg.pools.main.groups[0];
-        let IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative(crate::model::glm52::archs::VllmNvfp4DsaMoeSpeculative {
+        let IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative(crate::model::glm52::archs::Glm52VllmNvfp4DsaMoeSpeculative {
             draft_tokens,
             mtp_mode,
             max_model_len,

@@ -1,4 +1,4 @@
-//! [`super::tensor_parallel_program_tests`] for the data-parallel attention deployment.
+//! [`crate::programs::tensor_parallel::program_tests`] for the data-parallel attention deployment.
 
 use serde_json::json;
 
@@ -9,12 +9,13 @@ use model_testing::test_support::{group, iteration, Evaluated};
 use engine::model::expert_exchange::ExpertExchange;
 use engine::op::hisparse::HisparseConfig;
 
-use super::data_parallel::{self, DataParallelOptions, UnisonGlm52DpModel};
-use super::data_parallel_rules::{DsaTopkDecode, Glm52VllmNvfp4DpAttnParallel};
-use super::tensor_parallel::Dflash2Deployment;
-use super::tensor_parallel_program_tests::launches;
-use super::tests::{evaluate_speculative, model_cfg, speculative_group, speculative_iteration, Routing, BODY_LAYERS, GPU};
-use super::vllm_rules::{indexer_bytes_per_layer_token, mla_bytes_per_layer_token, NUM_LAYERS};
+use crate::programs::data_parallel::{self, DataParallelOptions, UnisonGlm52DpModel};
+use crate::programs::data_parallel::rules::{DsaTopkDecode, Glm52VllmNvfp4DpAttnParallel};
+use crate::dflash2::Dflash2Deployment;
+use crate::programs::tensor_parallel::program_tests::launches;
+use crate::tests::{evaluate_speculative, model_cfg, speculative_group, speculative_iteration, Routing, BODY_LAYERS, GPU};
+use crate::kv_layout::{indexer_bytes_per_layer_token, mla_bytes_per_layer_token};
+use crate::vllm_rules::NUM_LAYERS;
 
 /// With vLLM's default capture sizes.
 fn parallel(rank_count: u16) -> Glm52VllmNvfp4DpAttnParallel {

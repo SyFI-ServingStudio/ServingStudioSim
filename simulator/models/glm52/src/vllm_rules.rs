@@ -1,21 +1,13 @@
 //! vLLM's GLM-5.2 with TP attention: the deployment parameters, the KV cache layout and how an iteration is read.
 
-use engine::contract::kv_layout::{ElementType, KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
+use engine::contract::kv_layout::{KvCacheLayout, ModelRole};
 use engine::contract::{runs_as_decode, ArchGroupInput, SpeculativeArchInput, UnifiedArchInput};
-use engine::timing::bridge::DType;
 use engine::timing::kernels::MAX_LAUNCH_QUERY_ROWS;
-use crate::batch::{
-    Glm52DsaAttnLocalDecodeInput, Glm52DsaAttnLocalInput,
-};
+use crate::batch::{Glm52DsaAttnLocalDecodeInput, Glm52DsaAttnLocalInput, NormalizedGroup};
 use crate::config::Glm52MtpMode;
+use crate::kv_layout::mla_dsa_kv_cache_layout;
 
 pub(crate) const NUM_LAYERS: u32 = 78;
-
-pub(crate) const KV_LORA_RANK: u32 = 512;
-
-pub(crate) const ROPE_DIM: u32 = 64;
-
-pub(crate) const INDEX_HEAD_DIM: u32 = 128;
 
 pub(crate) const NUM_MTP_LAYERS: u32 = 1;
 
@@ -32,26 +24,8 @@ pub struct Glm52VllmNvfp4DsaMoeParallel {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct NormalizedGroup {
-    pub(crate) batch_tokens: u32,
-    /// Requests in this group, prefilling and decoding alike. An MTP draft pass
-    /// forwards exactly this many rows, one endpoint per request.
-    pub(crate) request_count: u32,
-    /// Rows the sampler needs logits for: one per prefill request, and every
-    /// decode query row, because a verify step scores all of them. This exceeds
-    /// `request_count` by the drafted positions.
-    pub(crate) logits_rows: u32,
-    /// One entry per request, at that request's own KV length.
-    pub(crate) endpoint_context_lens: Vec<u32>,
-    pub(crate) attention_input: Glm52DsaAttnLocalInput,
-}
-
-#[derive(Clone, Debug)]
 pub(crate) struct NormalizedBatch {
     pub(crate) groups: Vec<NormalizedGroup>,
-}
-
-impl NormalizedBatch {
 }
 
 pub(crate) fn normalize_input(
@@ -392,60 +366,6 @@ pub(crate) fn normalize_speculative_input(
         groups,
     })
 }
-
-/// One decoder layer's MLA cache for one token on one rank: one FP8
-/// (kv_lora_rank + rope_dim) vector.
-pub(crate) fn mla_bytes_per_layer_token() -> u64 {
-    u64::from(KV_LORA_RANK + ROPE_DIM) * u64::from(DType::Fp8E4m3.size_bytes())
-}
-
-/// One indexer layer's DSA index cache for one token on one rank: the FP8
-/// index key plus one FP32 scale.
-pub(crate) fn indexer_bytes_per_layer_token() -> u64 {
-    u64::from(INDEX_HEAD_DIM + DType::Fp32.size_bytes())
-}
-
-/// Name of the layout part holding the MLA latent, the part SGLang HiSparse
-/// moves to host memory.
-pub(crate) const MLA_LATENT_PART: &str = "mla";
-
-/// The MLA latent and DSA index caches of `mla_layers` and `index_layers`
-/// layers over an attention TP group of `attn_tp` ranks. vLLM and SGLang
-/// replicate both on every rank, so the group keeps `attn_tp` copies.
-/// `mla_model` and `index_model` say whose layers each part counts:
-/// [`ModelRole::TargetAndDraft`] when it includes an MTP layer.
-pub(crate) fn mla_dsa_kv_cache_layout(
-    mla_layers: u32,
-    index_layers: u32,
-    attn_tp: u16,
-    mla_model: ModelRole,
-    index_model: ModelRole,
-) -> KvCacheLayout {
-    let replicas = u32::from(attn_tp);
-    KvCacheLayout::new()
-        .with_part(
-            KvCachePart::per_token(
-                MLA_LATENT_PART,
-                u64::from(mla_layers) * mla_bytes_per_layer_token(),
-                KvPrecision::FP8_E4M3,
-            )
-            .held_by(mla_model)
-            .replicated(replicas),
-        )
-        .with_part(
-            KvCachePart::per_token(
-                "indexer",
-                u64::from(index_layers) * indexer_bytes_per_layer_token(),
-                DSA_INDEX_KEY_PRECISION,
-            )
-            .held_by(index_model)
-            .replicated(replicas),
-        )
-}
-
-/// A DSA index key: FP8 values with one FP32 scale per 128-wide key.
-pub(crate) const DSA_INDEX_KEY_PRECISION: KvPrecision =
-    KvPrecision::block_scaled(ElementType::Fp8E4m3, ElementType::Fp32, INDEX_HEAD_DIM);
 
 /// The whole model's cache: the latent of all 78 body layers and the index key
 /// of the 21 full-index layers, plus the MTP layer's latent and index key.

@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use super::{num_sparse_layers, nvfp4_model_cfg, MTP_MODES};
 use crate::config::Glm52MtpMode;
-use crate::tensor_parallel::{self, UnisonGlm52TpModel};
+use crate::programs::tensor_parallel::{self, UnisonGlm52TpModel};
 use crate::vllm_rules::Glm52VllmNvfp4DsaMoeParallel;
 
 const fn default_parallel_size() -> u16 {
@@ -24,7 +24,7 @@ const fn default_max_model_len() -> u32 {
 /// B200 execution graph for NVIDIA's GLM-5.2 NVFP4 checkpoint. Tensor and
 /// expert parallelism share one rank group, as observed in vLLM.
 #[derive(Debug, Clone, Deserialize, ParamStruct)]
-pub struct VllmNvfp4DsaMoe {
+pub struct Glm52VllmNvfp4DsaMoe {
     #[serde(flatten)]
     pub model: ModelSpec,
     /// Shared tensor/expert-parallel rank count.
@@ -59,7 +59,7 @@ pub struct VllmNvfp4DsaMoe {
     pub token_corpus_file: Option<String>,
 }
 
-impl VllmNvfp4DsaMoe {
+impl Glm52VllmNvfp4DsaMoe {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonGlm52TpModel> {
         ensure!(
             self.mtp_mode == Glm52MtpMode::Off,
@@ -88,7 +88,7 @@ impl VllmNvfp4DsaMoe {
     }
 }
 
-impl ArchParams for VllmNvfp4DsaMoe {
+impl ArchParams for Glm52VllmNvfp4DsaMoe {
     fn model(&self) -> &ModelSpec {
         &self.model
     }

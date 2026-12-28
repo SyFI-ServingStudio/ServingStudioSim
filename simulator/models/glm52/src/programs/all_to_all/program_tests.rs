@@ -1,4 +1,4 @@
-//! [`super::tensor_parallel_program_tests`] for the all-to-all deployment on H200.
+//! [`crate::programs::tensor_parallel::program_tests`] for the all-to-all deployment on H200.
 
 use serde_json::{json, Value};
 
@@ -8,10 +8,10 @@ use engine::unison::compile::LayerFolding;
 use model_testing::test_support::{config_file, config_values};
 use engine::model::iterwise::UnisonIterwiseModel;
 
-use super::all_to_all;
-use super::all_to_all_rules::Glm52VllmDsaMoeParallel;
-use super::config::{Glm52ModelCfg, Glm52MtpMode};
-use super::tensor_parallel_program_tests::{call_configs, gemm_shape, launches};
+use crate::programs::all_to_all;
+use crate::programs::all_to_all::rules::Glm52VllmDsaMoeParallel;
+use crate::config::{Glm52ModelCfg, Glm52MtpMode};
+use crate::programs::tensor_parallel::program_tests::{call_configs, gemm_shape, launches};
 
 fn unison(ep_size: u16, nvl_num_gpu: u16, num_experts: u32, fp8: bool, mtp_mode: Glm52MtpMode) -> Result<UnisonIterwiseModel, BuildError> {
     let model = Glm52ModelCfg::from_json(&config_file(if fp8 { "glm52_fp8.json" } else { "glm52.json" })).unwrap();

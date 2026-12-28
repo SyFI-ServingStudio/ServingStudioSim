@@ -13,19 +13,20 @@ use engine::unison::compile::LayerFolding;
 use model_testing::test_support::{call_inputs, config_file, contexts, group, hub_file, iteration, median_eval_us, median_us, Evaluated};
 use engine::model::dflash2_draft::Dflash2DraftChain;
 
-use super::tensor_parallel::{self, Dflash2Deployment, MtpDeployment, UnisonGlm52TpModel};
+use crate::dflash2::Dflash2Deployment;
+use crate::programs::tensor_parallel::{self, MtpDeployment, UnisonGlm52TpModel};
 
-pub(super) const GPU: &str = "NVIDIA B200";
+pub(crate) const GPU: &str = "NVIDIA B200";
 const SNAPSHOT: &str = "c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c";
-pub(super) const BODY_LAYERS: usize = 75;
+pub(crate) const BODY_LAYERS: usize = 75;
 
-pub(super) fn model_cfg() -> Glm52ModelCfg {
+pub(crate) fn model_cfg() -> Glm52ModelCfg {
     Glm52ModelCfg::from_json(&config_file("glm52_nvfp4.json")).unwrap()
 }
 
 /// The deployment's expert routing evidence.
 #[derive(Clone, Copy)]
-pub(super) enum Routing {
+pub(crate) enum Routing {
     Popularity(&'static str),
     Corpus(&'static str),
     /// No capture, for the tests without profile.db.
@@ -34,7 +35,7 @@ pub(super) enum Routing {
 
 impl Routing {
     /// layers is a range of the 75 sparse body layers plus the MTP layer; group_size is the consecutive rows per request.
-    pub(super) fn demand(self, layers: std::ops::Range<usize>, group_size: u32, rank_count: u16) -> ExpertDemand {
+    pub(crate) fn demand(self, layers: std::ops::Range<usize>, group_size: u32, rank_count: u16) -> ExpertDemand {
         let (kind, path) = match self {
             Routing::Corpus(path) => return ExpertDemand::corpus(&hub_file(&format!("{SNAPSHOT}/{path}")), group_size, layers).unwrap(),
             Routing::Popularity(path) => (RoutingKind::Popularity, Some(hub_file(&format!("{SNAPSHOT}/{path}")))),
@@ -51,7 +52,7 @@ fn parallel(rank_count: u16, max_model_len: u32) -> Glm52VllmNvfp4DsaMoeParallel
 
 // ───────────────────────── Without speculation ─────────────────────────
 
-pub(super) const POPULARITY_LONG: &str = "glm52_nvfp4/vllm/c32_long/capture/20260824/popularity.json";
+pub(crate) const POPULARITY_LONG: &str = "glm52_nvfp4/vllm/c32_long/capture/20260824/popularity.json";
 
 fn build_iterwise(rank_count: u16, max_model_len: u32, routing: Routing, bridge: &PerfApiBridge) -> UnisonGlm52TpModel {
     let (model, parallel) = (model_cfg(), parallel(rank_count, max_model_len));
@@ -73,7 +74,7 @@ fn indexer_launches_follow_the_engine() {
     for pairs in launches(Evaluated::iterwise(&vllm, vllm.forward.tree().clone(), &batch)) {
         assert_eq!(pairs, serde_json::json!(slices));
     }
-    let sglang = super::sglang_tensor_parallel_tests::build(4, 1_048_576, Routing::Uniform, &bridge);
+    let sglang = crate::programs::sglang_tensor_parallel::tests::build(4, 1_048_576, Routing::Uniform, &bridge);
     for pairs in launches(Evaluated::iterwise(&sglang, sglang.forward.tree().clone(), &batch)) {
         assert_eq!(pairs, serde_json::json!([[300, 800], [4_000, 264_000], [1_000, 8_000], [50, 150]]));
     }
@@ -82,12 +83,12 @@ fn indexer_launches_follow_the_engine() {
 /// vLLM runs the shared experts beside the routed ones up to 256 rows.
 #[test]
 fn shared_experts_leave_the_aux_stream_past_256_rows() {
-    let overlap = super::ffn::MoeWeights::shared_experts_overlap(RowCountSource::Tokens);
+    let overlap = crate::layers::ffn::MoeWeights::shared_experts_overlap(RowCountSource::Tokens);
     assert_eq!([256, 257].map(|rows| overlap.is_met(&IterationBatch { token_count: rows, ..Default::default() })), [true, false]);
 }
 
 /// The steps the timing tests run: 32 decodes, and prefills beside 40 decodes.
-pub(super) fn timed_batches() -> [(&'static str, ArchGroupInput); 2] {
+pub(crate) fn timed_batches() -> [(&'static str, ArchGroupInput); 2] {
     [("decode x32", group(&[], &contexts(32, 3_000))), ("mixed", group(&[(2_000, 3_000), (0, 77)], &contexts(40, 3_000)))]
 }
 
@@ -110,7 +111,7 @@ fn build_speculative(rank_count: u16, max_model_len: u32, draft_tokens: u32, mod
 }
 
 /// One group's speculative input. decodes is (context, verify rows).
-pub(super) fn speculative_group(prefill_chunk_pairs: &[(u32, u32)], decodes: &[(u32, u32)]) -> SpeculativeArchGroupInput {
+pub(crate) fn speculative_group(prefill_chunk_pairs: &[(u32, u32)], decodes: &[(u32, u32)]) -> SpeculativeArchGroupInput {
     let prefill_tokens: u32 = prefill_chunk_pairs.iter().map(|&(_, appended)| appended).sum();
     let decode_tokens: u32 = decodes.iter().map(|&(_, rows)| rows).sum();
     SpeculativeArchGroupInput {
@@ -123,11 +124,11 @@ pub(super) fn speculative_group(prefill_chunk_pairs: &[(u32, u32)], decodes: &[(
     }
 }
 
-pub(super) fn speculative_iteration(draft_tokens: u32, groups: Vec<SpeculativeArchGroupInput>) -> SpeculativeArchInput {
+pub(crate) fn speculative_iteration(draft_tokens: u32, groups: Vec<SpeculativeArchGroupInput>) -> SpeculativeArchInput {
     SpeculativeArchInput { draft_tokens, tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups, ..Default::default() }
 }
 
-pub(super) fn evaluate_speculative(model: &dyn SpeculativeUnifiedModel, tree: engine::timing::CostTree, batch: &SpeculativeArchInput) -> Evaluated {
+pub(crate) fn evaluate_speculative(model: &dyn SpeculativeUnifiedModel, tree: engine::timing::CostTree, batch: &SpeculativeArchInput) -> Evaluated {
     assert_eq!(model.check_input(batch), Ok(()));
     Evaluated::new(tree, |slots, scratch, inputs| {
         inputs.clear();
@@ -162,7 +163,7 @@ fn refuses_bad_steps() {
 
 // ───────────────────────── GLM-5.3 + DFlash2 ─────────────────────────
 
-pub(super) const DFLASH2_CORPUS: &str = "glm53_nvfp4/vllm_dflash2_k7/diverse_100/capture/20260922/manifest.json";
+pub(crate) const DFLASH2_CORPUS: &str = "glm53_nvfp4/vllm_dflash2_k7/diverse_100/capture/20260922/manifest.json";
 
 fn build_dflash2(rank_count: u16, max_model_len: u32, dflash2: &Dflash2Deployment, routing: Routing, bridge: &PerfApiBridge)
     -> UnisonGlm52TpModel {

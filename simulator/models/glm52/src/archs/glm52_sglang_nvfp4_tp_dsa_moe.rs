@@ -11,14 +11,14 @@ use serde::Deserialize;
 
 use super::{num_sparse_layers, nvfp4_model_cfg, MTP_MODES};
 use crate::config::Glm52MtpMode;
-use crate::sglang_rules::Glm52SglangNvfp4TpDsaMoeParallel;
-use crate::sglang_tensor_parallel;
+use crate::programs::sglang_tensor_parallel::rules::Glm52SglangNvfp4TpDsaMoeParallel;
+use crate::programs::sglang_tensor_parallel;
 
 /// SGLang's B200 NVFP4 launch graph under pure tensor parallelism. Every
 /// rank owns all experts (EP1) and shards the routed intermediate axis by
 /// TP, so there is no expert-parallel or NVLink-domain selector.
 #[derive(Debug, Clone, Deserialize, ParamStruct)]
-pub struct SglangNvfp4TpDsaMoe {
+pub struct Glm52SglangNvfp4TpDsaMoe {
     #[serde(flatten)]
     pub model: ModelSpec,
     #[param(cache_key)]
@@ -47,7 +47,7 @@ pub struct SglangNvfp4TpDsaMoe {
     pub token_corpus_file: Option<String>,
 }
 
-impl SglangNvfp4TpDsaMoe {
+impl Glm52SglangNvfp4TpDsaMoe {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel> {
         let model = nvfp4_model_cfg(&self.model)?;
         // Every TP rank owns every expert, so routing is resolved at one expert-parallel rank.
@@ -71,7 +71,7 @@ impl SglangNvfp4TpDsaMoe {
     }
 }
 
-impl ArchParams for SglangNvfp4TpDsaMoe {
+impl ArchParams for Glm52SglangNvfp4TpDsaMoe {
     fn model(&self) -> &ModelSpec {
         &self.model
     }

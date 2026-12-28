@@ -23,17 +23,10 @@ use crate::model::deepseek_v41::data_parallel;
 use crate::model::deepseek_v41::deepinfer_dflash;
 use crate::model::deepseek_v41::dspark::DsparkCfg;
 use crate::model::deepseek_v41::stages;
-use crate::model::dflash2_draft::checkpoint::{
-    Dflash2Checkpoint, GLM53_DFLASH2, GLM53_FLASH_DFLASH2,
-};
+use crate::model::dflash2_draft::checkpoint::GLM53_FLASH_DFLASH2;
 use crate::model::dflash2_draft::Dflash2DraftChain;
 use crate::model::dflash2_draft::{DraftAttention, DraftTopk};
 use crate::model::expert_exchange::ExpertExchange;
-use crate::model::glm52;
-use crate::model::glm52::all_to_all_rules::Glm52VllmDsaMoeParallel;
-use crate::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
-use crate::model::glm52::data_parallel_rules::Glm52VllmNvfp4DpAttnParallel;
-use crate::model::glm52::vllm_rules::Glm52VllmNvfp4DsaMoeParallel;
 use crate::model::glm53_flash::config::Glm53DsaFront;
 use crate::model::glm53_flash::config::Glm53FlashWeightPlacement;
 use crate::model::glm53_flash::config::KdaSpecVerify;
@@ -63,7 +56,6 @@ use crate::model::qwen3_moe::config::Qwen3VllmMoeParallel;
 use crate::model::qwen4_exp::config as qwen4_exp_config;
 use crate::model::qwen4_exp::config::Qwen4ExpModelCfg;
 use crate::model::qwen4_exp::config::Qwen4ExpVllmParallel;
-use crate::op::hisparse::HisparseConfig;
 
 /// `ModelSpec` → dense [`ModelCfg`], applying the `sim_num_layers` / `num_layers`
 /// override that truncates layer COUNT before `build_configs` (per-layer shape
@@ -822,191 +814,6 @@ fn deepseek_v41_dspark_demand(
     ))
 }
 
-pub(crate) fn glm52_all_to_all_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<(Glm52ModelCfg, Glm52MtpMode), Glm52VllmDsaMoeParallel, RoutingDistribution>>
-{
-    let IterArchSel::Glm52VllmDsaMoe {
-        model: model_spec,
-        ep_size,
-        nvl_num_gpu,
-        routing,
-        routing_seed,
-        mtp_mode,
-        expert_popularity_file,
-    } = sel
-    else {
-        bail!("{sel:?} is not glm52_vllm_dsa_moe");
-    };
-    let model = glm52::archs::model_cfg(model_spec).context("loading exact GLM-5.2 model config")?;
-    let demand = resolve_routing_source(
-        *routing,
-        *routing_seed,
-        model.num_experts.get(),
-        *ep_size,
-        // GLM's first three decoder layers are dense, so the MoE-layer count a
-        // popularity profile is keyed by is NOT `num_layers` (unlike Qwen,
-        // where every layer is sparse).
-        glm52::archs::num_sparse_layers(&model),
-        model.router_top_k,
-        expert_popularity_file.as_deref(),
-    )?;
-    let parallel = Glm52VllmDsaMoeParallel {
-        ep_size: *ep_size,
-        nvl_num_gpu: *nvl_num_gpu,
-        gpu_name: gpu.to_string(),
-    };
-    Ok(ArchInputs {
-        model: (model, *mtp_mode),
-        parallel,
-        demand,
-        weights: None,
-    })
-}
-
-/// Routing is folded over `ep_size` ranks, so a popularity profile must have
-/// been captured at that `expert_parallel_size`.
-pub(crate) fn glm52_dp_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<
-    ArchInputs<Glm52ModelCfg, (Glm52VllmNvfp4DpAttnParallel, Option<HisparseConfig>), ExpertDemand>,
-> {
-    let (IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe {
-        model: model_spec,
-        ep_size,
-        nvl_num_gpu,
-        max_model_len,
-        routing,
-        routing_seed,
-        expert_popularity_file,
-        token_corpus_file,
-        cudagraph_capture_sizes,
-        expert_exchange,
-        dsa_topk_decode,
-        indexer_shard_min_context,
-        indexer_shard_candidates,
-        ..
-    }
-    | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 {
-        model: model_spec,
-        ep_size,
-        nvl_num_gpu,
-        max_model_len,
-        routing,
-        routing_seed,
-        expert_popularity_file,
-        token_corpus_file,
-        cudagraph_capture_sizes,
-        expert_exchange,
-        dsa_topk_decode,
-        indexer_shard_min_context,
-        indexer_shard_candidates,
-        ..
-    }) = sel
-    else {
-        bail!("{sel:?} is not a GLM-5.2/5.3 NVFP4 DP-attention selector");
-    };
-    let model = glm52::archs::nvfp4_model_cfg(model_spec)?;
-    let verify_width = sel
-        .draft_tokens()
-        .unwrap_or(0)
-        .checked_add(1)
-        .context("speculative draft_tokens + 1 overflows u32")?;
-    let demand = ExpertDemandSource {
-        kind: *routing,
-        seed: *routing_seed,
-        num_experts: model.num_experts.get(),
-        experts_per_token: model.router_top_k,
-        ep_size: *ep_size,
-        expert_popularity_file: expert_popularity_file.as_deref(),
-        token_corpus_file: token_corpus_file.as_deref(),
-        num_routed_layers: glm52::archs::num_sparse_layers(&model),
-    }
-    .demand(0..glm52::archs::num_sparse_layers(&model) as usize, verify_width)?;
-    let parallel = Glm52VllmNvfp4DpAttnParallel {
-        ep_size: *ep_size,
-        nvl_num_gpu: *nvl_num_gpu,
-        max_model_len: *max_model_len,
-        gpu_name: gpu.to_string(),
-        cudagraph_capture_sizes: {
-            let mut sizes = cudagraph_capture_sizes.to_vec();
-            sizes.sort_unstable();
-            sizes.dedup();
-            sizes
-        },
-        expert_exchange: *expert_exchange,
-        dsa_topk_decode: *dsa_topk_decode,
-        indexer_shard_min_context: *indexer_shard_min_context,
-        indexer_shard_candidates: indexer_shard_candidates.unwrap_or(2_048),
-    };
-    let hisparse = sel.hisparse().map_err(anyhow::Error::msg)?;
-    Ok(ArchInputs {
-        model,
-        parallel: (parallel, hisparse),
-        demand,
-        weights: None,
-    })
-}
-
-/// The GLM-5.3 DFlash2 proposer of a deployment.
-pub(crate) struct Glm53Dflash2Draft {
-    pub draft_tokens: u32,
-    pub sliding_window: u32,
-    pub chain: Dflash2DraftChain,
-}
-
-pub(crate) fn glm53_dflash2_draft(sel: &IterArchSel) -> Result<Glm53Dflash2Draft> {
-    match sel {
-        // vLLM's draft chain, no option of it a param.
-        IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 {
-            draft_tokens,
-            draft_sliding_window,
-            ..
-        } => Ok(Glm53Dflash2Draft {
-            draft_tokens: *draft_tokens,
-            sliding_window: *draft_sliding_window,
-            chain: Dflash2DraftChain::default(),
-        }),
-        IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 {
-            draft_tokens,
-            draft_sliding_window,
-            draft_attention,
-            draft_topk,
-            draft_context_kv_store,
-            draft_qk_norm_rope_kv_write,
-            draft_conv_residual_norm,
-            ..
-        } => {
-            ensure_dflash2_depth(&GLM53_DFLASH2, *draft_tokens)?;
-            Ok(Glm53Dflash2Draft {
-                draft_tokens: *draft_tokens,
-                sliding_window: *draft_sliding_window,
-                chain: Dflash2DraftChain {
-                    attention: *draft_attention,
-                    topk: *draft_topk,
-                    context_kv_store: *draft_context_kv_store,
-                    qk_norm_rope_kv_write: *draft_qk_norm_rope_kv_write,
-                    conv_residual_norm: *draft_conv_residual_norm,
-                },
-            })
-        }
-        other => bail!("{other:?} does not draft with the GLM-5.3 DFlash2 checkpoint"),
-    }
-}
-
-fn ensure_dflash2_depth(checkpoint: &Dflash2Checkpoint, draft_tokens: u32) -> Result<()> {
-    ensure!(
-        (1..=checkpoint.draft_tokens()).contains(&draft_tokens),
-        "the {} draft has block_size {} and drafts 1..={} tokens, not {draft_tokens}",
-        checkpoint.name,
-        checkpoint.block_size,
-        checkpoint.draft_tokens()
-    );
-    Ok(())
-}
-
 pub(crate) fn glm53_flash_tp_inputs(
     sel: &IterArchSel,
     gpu: &str,
@@ -1534,7 +1341,7 @@ pub(crate) fn glm53_flash_dflash2_knobs(
         );
     }
     let checkpoint = &GLM53_FLASH_DFLASH2;
-    ensure_dflash2_depth(checkpoint, *draft_tokens)?;
+    checkpoint.ensure_drafts(*draft_tokens)?;
     let verify_width = draft_tokens + 1;
     let backend = |param: &str, backend: &Option<String>| match backend.as_deref() {
         Some("") => bail!("{param}: empty backend name"),
@@ -1624,57 +1431,6 @@ pub(crate) fn glm53_flash_dflash2_knobs(
         },
         demand,
         weights: Some(target_weights.with_draft(draft_weights)),
-    })
-}
-
-pub(crate) fn glm53_dflash2_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<
-    ArchInputs<(Glm52ModelCfg, Glm53Dflash2Draft), Glm52VllmNvfp4DsaMoeParallel, ExpertDemand>,
-> {
-    let IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 {
-        model: model_spec,
-        ep_size,
-        nvl_num_gpu,
-        max_model_len,
-        routing,
-        routing_seed,
-        expert_popularity_file,
-        token_corpus_file,
-        ..
-    } = sel
-    else {
-        bail!("{sel:?} is not glm53_vllm_nvfp4_dsa_moe_dflash2");
-    };
-    let model = glm52::archs::nvfp4_model_cfg(model_spec)?;
-    let proposer = glm53_dflash2_draft(sel)?;
-    let verify_width = proposer
-        .draft_tokens
-        .checked_add(1)
-        .context("speculative draft_tokens + 1 overflows u32")?;
-    let demand = ExpertDemandSource {
-        kind: *routing,
-        seed: *routing_seed,
-        num_experts: model.num_experts.get(),
-        experts_per_token: model.router_top_k,
-        ep_size: *ep_size,
-        expert_popularity_file: expert_popularity_file.as_deref(),
-        token_corpus_file: token_corpus_file.as_deref(),
-        num_routed_layers: glm52::archs::num_sparse_layers(&model),
-    }
-    .demand(0..glm52::archs::num_sparse_layers(&model) as usize, verify_width)?;
-    let parallel = Glm52VllmNvfp4DsaMoeParallel {
-        ep_size: *ep_size,
-        nvl_num_gpu: *nvl_num_gpu,
-        max_model_len: *max_model_len,
-        gpu_name: gpu.to_string(),
-    };
-    Ok(ArchInputs {
-        model: (model, proposer),
-        parallel,
-        demand,
-        weights: None,
     })
 }
 

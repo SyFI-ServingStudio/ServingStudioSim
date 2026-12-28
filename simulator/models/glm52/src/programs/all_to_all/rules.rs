@@ -8,7 +8,7 @@ use crate::batch::{
     Glm52DsaAttnLocalDecodeInput, Glm52DsaAttnLocalInput,
 };
 use crate::config::Glm52MtpMode;
-use crate::vllm_rules::DSA_INDEX_KEY_PRECISION;
+use crate::kv_layout::DSA_INDEX_KEY_PRECISION;
 
 /// Accepted L1 timing domain, in tokens. The checkpoint advertises 1,048,576 and
 /// the profiled DSA grids now reach it, so a full-context coding-agent session

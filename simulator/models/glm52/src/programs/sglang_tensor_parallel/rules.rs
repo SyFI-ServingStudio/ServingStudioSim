@@ -6,7 +6,7 @@ use crate::batch::{
     Glm52DsaAttnLocalDecodeInput, Glm52DsaAttnLocalInput,
 };
 use crate::config::Glm52MtpMode;
-use crate::vllm_rules::mla_dsa_kv_cache_layout;
+use crate::kv_layout::mla_dsa_kv_cache_layout;
 
 pub(crate) const NUM_LAYERS: u32 = 78;
 

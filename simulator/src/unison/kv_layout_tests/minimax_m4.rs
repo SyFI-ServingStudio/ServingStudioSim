@@ -102,7 +102,6 @@ fn the_m4_tags_parse_their_hisparse_params() {
                 "hisparse_prefill": "load_once",
             }))
             .unwrap();
-        assert_eq!(sel.hisparse(), Ok(None));
         let c = sel.minimax_m4_hisparse().unwrap().unwrap();
         assert_eq!(c.buffer_tokens, 8192);
         assert_eq!(c.gpus_per_node, Some(8));

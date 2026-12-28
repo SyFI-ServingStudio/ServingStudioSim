@@ -10,14 +10,21 @@
 //! ```
 //! There is no all-reduce across ranks. The CUDA graph pads only the rows outside attention; attention runs on the rank's real rows.
 
+pub mod rules;
+#[cfg(test)]
+mod program_tests;
+#[cfg(test)]
+mod tests;
+
 use engine::contract::{IterwiseUnifiedModel, KvHostOffload, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
 use engine::model::expert_exchange::ExpertExchange;
 use crate::config::{Glm52ModelCfg, Glm52MtpMode};
-use crate::data_parallel_rules::{
+use crate::programs::data_parallel::rules::{
     DpBatch, Glm52VllmNvfp4DpAttnParallel, INDEXER_SHARD_CANDIDATE_BYTES, INDEXER_SHARD_QUERY_BYTES, INDEXER_SHARD_ROW_VALUES, MAX_RANK_BATCH_TOKENS,
     normalize_input, shard_indexer,
 };
-use crate::vllm_rules::{MLA_LATENT_PART, kv_cache_layout, mla_bytes_per_layer_token};
+use crate::kv_layout::{MLA_LATENT_PART, mla_bytes_per_layer_token};
+use crate::vllm_rules::kv_cache_layout;
 use engine::op::hisparse::{DEVICE_BUFFER_PART, HisparseConfig};
 use engine::contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
 use engine::common::Fabric;
@@ -36,10 +43,12 @@ use engine::model::dflash2_draft::{draft_batches, Dflash2Draft};
 use engine::op::{self, CommunicationGroup, ExpertGroup, ExpertParallelGroup, FusedSharedExperts, GemmOutput, MegaMoeRankInputs, RowsPerRank};
 use engine::model::dflash2_draft::checkpoint::GLM53_DFLASH2;
 
-use super::attention::{AttentionKernels, AttentionPath, SelectedTokens};
-use super::batch::{group_batch, has_rows, verify_batch, ATTENTION, LOGITS_ROWS};
-use super::ffn::{MoeWeights, NVFP4_GROUP, SHARED_EXPERTS_STREAM};
-use super::tensor_parallel::{check_dflash2, common_backends, DecoderLayer, Dflash2Deployment, FeedForward, Hidden};
+use crate::layers::attention::{AttentionKernels, AttentionPath, SelectedTokens};
+use crate::batch::{group_batch, has_rows, verify_batch, ATTENTION, LOGITS_ROWS};
+use crate::layers::ffn::{MoeWeights, NVFP4_GROUP, SHARED_EXPERTS_STREAM};
+use crate::dflash2::{check_dflash2, Dflash2Deployment};
+use crate::layers::decoder::{DecoderLayer, FeedForward, Hidden};
+use crate::vllm_backends::common_backends;
 
 /// Rows a rank launches outside attention: if the busiest rank fits in a CUDA graph, every rank pads to that capture size; otherwise the
 /// rank's own rows, 0 with no requests. The batch's `PaddedTokens` are the rows it brings to the EP exchange: the same, but an empty rank
@@ -281,7 +290,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DpAtt
         .map(|hisparse| hisparse.kv_host_offload(u64::from(model.num_layers) * mla_bytes_per_layer_token(), 0, parallel.nvl_num_gpu, 1));
     let mut layout = target_kv_layout(host_offload);
     let recording = dsl::record(&parallel.gpu_name, || {
-        dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
+        dsl::provide_row_counts(crate::batch::PROVIDED_ROW_COUNTS);
         dsl::provide_row_counts(&[GRAPH_ROWS, SHARD_QUERY_ROWS, SHARD_CANDIDATE_ROWS]);
         let hidden = model.hidden_dim.clone();
         let draft = options.dflash2.as_ref().map(|dflash2| {

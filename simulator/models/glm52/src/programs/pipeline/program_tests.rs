@@ -1,4 +1,4 @@
-//! [`super::tensor_parallel_program_tests`] for the pipeline deployment.
+//! [`crate::programs::tensor_parallel::program_tests`] for the pipeline deployment.
 
 use engine::contract::IterwiseUnifiedModel;
 use engine::timing::{BuildError, CostTree, LeafMetrics, PerfApiBridge};
@@ -6,9 +6,9 @@ use engine::unison::compile::LayerFolding;
 use model_testing::test_support::{group, iteration};
 use engine::model::pipeline::Pipeline;
 
-use super::pipeline::{self, Batches, Glm52VllmNvfp4PpParallel};
-use super::tensor_parallel_program_tests::launches;
-use super::tests::{model_cfg, Routing, BODY_LAYERS, GPU};
+use crate::programs::pipeline::{self, Batches, Glm52VllmNvfp4PpParallel};
+use crate::programs::tensor_parallel::program_tests::launches;
+use crate::tests::{model_cfg, Routing, BODY_LAYERS, GPU};
 
 fn unison(pp_size: u16, max_model_len: u32) -> Result<Pipeline<Batches>, BuildError> {
     let parallel = Glm52VllmNvfp4PpParallel { pp_size, max_model_len, gpu_name: GPU.to_string() };

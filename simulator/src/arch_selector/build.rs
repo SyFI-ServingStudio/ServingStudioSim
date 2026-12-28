@@ -501,7 +501,7 @@ mod tests {
     #[test]
     fn speculative_glm52_builds_through_its_typed_predict_dispatch() {
         let bridge = PerfApiBridge::structure_only();
-        let selector = IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative(glm52::archs::VllmNvfp4DsaMoeSpeculative {
+        let selector = IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative(glm52::archs::Glm52VllmNvfp4DsaMoeSpeculative {
             model: glm52_model_spec(),
             ep_size: 4,
             nvl_num_gpu: 4,
@@ -524,7 +524,7 @@ mod tests {
         // A speculative iteration bills the target's slots plus five draft
         // passes, so its cost log is a different shape and no consumer can
         // read one as the other.
-        let target = IterArchSel::Glm52VllmNvfp4DsaMoe(glm52::archs::VllmNvfp4DsaMoe {
+        let target = IterArchSel::Glm52VllmNvfp4DsaMoe(glm52::archs::Glm52VllmNvfp4DsaMoe {
             model: glm52_model_spec(),
             ep_size: 4,
             nvl_num_gpu: 4,

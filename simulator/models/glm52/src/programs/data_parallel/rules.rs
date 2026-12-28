@@ -2,7 +2,8 @@
 
 use engine::contract::UnifiedArchInput;
 use engine::model::expert_exchange::ExpertExchange;
-use crate::vllm_rules::{normalize_group, NormalizedGroup};
+use crate::batch::NormalizedGroup;
+use crate::vllm_rules::normalize_group;
 
 /// One engine's scheduler budget (vLLM's default `max_num_batched_tokens`).
 /// It bounds the collective grids at `ep_size` times this many gathered

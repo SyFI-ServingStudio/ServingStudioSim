@@ -23,7 +23,7 @@ const fn default_max_model_len() -> u32 {
 /// each with a dense SwiGLU MLP. Precisions come from the checkpoint's
 /// `quantization_config`; `fp8` is not read.
 #[derive(Debug, Clone, Deserialize, ParamStruct)]
-pub struct VllmNvfp4GdnDense {
+pub struct Qwen35VllmNvfp4GdnDense {
     #[serde(flatten)]
     pub model: ModelSpec,
     /// Configured context cap; each request's context is validated
@@ -39,7 +39,7 @@ pub struct VllmNvfp4GdnDense {
     pub cudagraph_capture_sizes: Vec<u32>,
 }
 
-impl VllmNvfp4GdnDense {
+impl Qwen35VllmNvfp4GdnDense {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel> {
         ensure!(
             self.model.num_layers.is_none() && self.model.sim_num_layers.is_none(),
@@ -55,7 +55,7 @@ impl VllmNvfp4GdnDense {
     }
 }
 
-impl ArchParams for VllmNvfp4GdnDense {
+impl ArchParams for Qwen35VllmNvfp4GdnDense {
     fn model(&self) -> &ModelSpec {
         &self.model
     }

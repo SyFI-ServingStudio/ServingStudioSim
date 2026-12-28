@@ -10,17 +10,18 @@ use engine::unison::compile::LayerFolding;
 use model_testing::test_support::{config_values, group, iteration, slot_multipliers, Evaluated};
 use engine::model::dflash2_draft::Dflash2DraftChain;
 
-use super::config::Glm52MtpMode;
-use super::tensor_parallel::{self, Dflash2Deployment, MtpDeployment, UnisonGlm52TpModel};
-use super::tests::{evaluate_speculative, model_cfg, speculative_group, speculative_iteration, Routing, BODY_LAYERS, GPU};
-use super::vllm_rules::Glm52VllmNvfp4DsaMoeParallel;
+use crate::config::Glm52MtpMode;
+use crate::dflash2::Dflash2Deployment;
+use crate::programs::tensor_parallel::{self, MtpDeployment, UnisonGlm52TpModel};
+use crate::tests::{evaluate_speculative, model_cfg, speculative_group, speculative_iteration, Routing, BODY_LAYERS, GPU};
+use crate::vllm_rules::Glm52VllmNvfp4DsaMoeParallel;
 
 fn parallel(rank_count: u16, max_model_len: u32) -> Glm52VllmNvfp4DsaMoeParallel {
     Glm52VllmNvfp4DsaMoeParallel { ep_size: rank_count, nvl_num_gpu: rank_count, max_model_len, gpu_name: GPU.to_string() }
 }
 
 /// Launches per iteration of the slots that `matches(kind, config)` accepts.
-pub(super) fn launches(tree: &CostTree, matches: impl Fn(&str, &Value) -> bool) -> u64 {
+pub(crate) fn launches(tree: &CostTree, matches: impl Fn(&str, &Value) -> bool) -> u64 {
     tree.slots.iter().zip(slot_multipliers(tree)).filter(|(slot, _)| matches(&slot.kind, &config_values(&slot.kernel_config))).map(|(_, times)| times).sum()
 }
 
@@ -36,17 +37,17 @@ fn distinct(mut values: Vec<Value>) -> Vec<Value> {
 }
 
 /// The different kernel configs a call launches.
-pub(super) fn call_configs(tree: &CostTree, call: &str) -> Vec<Value> {
+pub(crate) fn call_configs(tree: &CostTree, call: &str) -> Vec<Value> {
     distinct(tree.slots.iter().filter(|slot| is_call(&slot.name, call)).map(|slot| config_values(&slot.kernel_config)).collect())
 }
 
 /// The different Inputs a call records.
-pub(super) fn call_inputs(evaluated: &Evaluated, call: &str) -> Vec<Value> {
+pub(crate) fn call_inputs(evaluated: &Evaluated, call: &str) -> Vec<Value> {
     distinct(evaluated.tree.slots.iter().zip(&evaluated.inputs).filter(|(slot, _)| is_call(&slot.name, call)).map(|(_, input)| input.clone()).collect())
 }
 
 /// (n, k) of a call's GEMM, the same in every layer.
-pub(super) fn gemm_shape(tree: &CostTree, call: &str) -> (u64, u64) {
+pub(crate) fn gemm_shape(tree: &CostTree, call: &str) -> (u64, u64) {
     let shapes = distinct(call_configs(tree, call).iter().map(|config| json!([config["n"], config["k"]])).collect());
     assert_eq!(shapes.len(), 1, "{call}: {shapes:?}");
     (shapes[0][0].as_u64().unwrap(), shapes[0][1].as_u64().unwrap())

@@ -10,19 +10,19 @@ use schema_derive::ParamStruct;
 use serde::Deserialize;
 
 use super::{num_sparse_layers, nvfp4_model_cfg};
-use crate::pipeline::{self, Batches, Glm52VllmNvfp4PpParallel};
+use crate::programs::pipeline::{self, Batches, Glm52VllmNvfp4PpParallel};
 
 const fn default_max_model_len() -> u32 {
     1_048_576
 }
 
-/// [`VllmNvfp4DsaMoe`](super::VllmNvfp4DsaMoe)'s kernels under pure pipeline
+/// [`Glm52VllmNvfp4DsaMoe`](super::Glm52VllmNvfp4DsaMoe)'s kernels under pure pipeline
 /// parallelism. Each of `pp_size` stages is one GPU running a contiguous
 /// layer range (vLLM's `get_pp_indices`) at EP1: every head and expert is
 /// local, so a stage has no collective. MTP is not run. GLM-5.3 NVFP4 is
 /// the same graph. Runs only under deployment `pp`.
 #[derive(Debug, Clone, Deserialize, ParamStruct)]
-pub struct VllmNvfp4PpDsaMoe {
+pub struct Glm52VllmNvfp4PpDsaMoe {
     #[serde(flatten)]
     pub model: ModelSpec,
     /// Pipeline stages, one GPU each.
@@ -51,7 +51,7 @@ pub struct VllmNvfp4PpDsaMoe {
     pub token_corpus_file: Option<String>,
 }
 
-impl VllmNvfp4PpDsaMoe {
+impl Glm52VllmNvfp4PpDsaMoe {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<Pipeline<Batches>> {
         let model = nvfp4_model_cfg(&self.model)?;
         // One GPU owns every expert, so a popularity profile must have been captured at expert_parallel_size 1.
@@ -75,7 +75,7 @@ impl VllmNvfp4PpDsaMoe {
     }
 }
 
-impl ArchParams for VllmNvfp4PpDsaMoe {
+impl ArchParams for Glm52VllmNvfp4PpDsaMoe {
     fn model(&self) -> &ModelSpec {
         &self.model
     }

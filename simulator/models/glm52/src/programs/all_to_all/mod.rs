@@ -10,8 +10,14 @@
 //! ```
 //! Each step waits for the slowest rank of the previous one, so every step is its own per_rank region.
 
+pub mod rules;
+#[cfg(test)]
+mod program_tests;
+#[cfg(test)]
+mod tests;
+
 use crate::config::{Glm52ModelCfg, Glm52MtpMode};
-use crate::all_to_all_rules::{
+use crate::programs::all_to_all::rules::{
     Glm52VllmDsaMoeParallel, NormalizedBatch, destinations_per_token, kv_cache_layout, normalize_input, rows_for_rank, rows_from_tokens,
 };
 use engine::common::Fabric;
@@ -30,11 +36,12 @@ use engine::model::grouped_experts::{ExpertKernels, Experts};
 use engine::model::iterwise::UnisonIterwiseModel;
 use engine::op::{self, ExpertAlltoall, ExpertLoad, GemmOutput};
 
-use super::attention::{AttentionKernels, AttentionPath, SelectedTokens, SparseMlaBlock};
-use super::batch::{attention_batch, has_rows, rows, ATTENTION};
-use super::ffn::SwigluMlp;
-use super::mtp::MtpEnds;
-use super::tensor_parallel::{common_backends_by_kind, DecoderLayer, Hidden};
+use crate::layers::attention::{AttentionKernels, AttentionPath, SelectedTokens, SparseMlaBlock};
+use crate::batch::{attention_batch, has_rows, rows, ATTENTION};
+use crate::layers::ffn::SwigluMlp;
+use crate::layers::mtp::MtpEnds;
+use crate::layers::decoder::{DecoderLayer, Hidden};
+use crate::vllm_backends::common_backends_by_kind;
 
 /// One batch per EP rank: token_count is the whole group's tokens, [`ROUTED_ROWS`] the (token, expert) rows that land on the rank.
 const EXPERT_RANKS: &str = "expert_ranks";
@@ -137,7 +144,7 @@ impl Glm52AllToAll {
                 // The shared experts run after the routed ones.
                 self.each_rank(|rank| {
                     let shared = shared_experts.forward(normed[rank]);
-                    dsl::omitted_launch("moe.add_shared", &[combined, shared], super::ffn::SHARED_EXPERTS_NOT_ADDED);
+                    dsl::omitted_launch("moe.add_shared", &[combined, shared], crate::layers::ffn::SHARED_EXPERTS_NOT_ADDED);
                     dsl::view_with_rows(combined, RowCountSource::Tokens, "moe.output_rows")
                 })
             }
@@ -260,7 +267,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmDsaMoePara
         },
     };
     let recording = dsl::record(&parallel.gpu_name, || {
-        dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
+        dsl::provide_row_counts(crate::batch::PROVIDED_ROW_COUNTS);
         dsl::provide_row_counts(&[ROUTED_ROWS, BUSIEST_RANK_ROWS, BUSIEST_SENDER_ROWS, BUSIEST_RECEIVER_ROWS]);
         let layers = (0..model.num_layers as usize).map(|layer| {
             let computes_index = model.full_index_layers.contains(&(layer as u32));

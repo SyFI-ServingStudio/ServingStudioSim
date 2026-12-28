@@ -1,14 +1,14 @@
-//! The stage labels of the pipeline-parallel deployment, and its evaluation time. More rules are in [`super::pipeline_program_tests`].
+//! The stage labels of the pipeline-parallel deployment, and its evaluation time. More rules are in [`crate::programs::pipeline::program_tests`].
 
 use engine::contract::IterwiseUnifiedModel;
-use crate::pipeline::Glm52VllmNvfp4PpParallel;
+use crate::programs::pipeline::Glm52VllmNvfp4PpParallel;
 use engine::timing::PerfApiBridge;
 use engine::unison::compile::LayerFolding;
 use model_testing::test_support::{iteration, median_eval_us};
 use engine::model::pipeline::Pipeline;
 
-use super::pipeline::{self, Batches};
-use super::tests::{model_cfg, timed_batches, Routing, BODY_LAYERS, GPU};
+use crate::programs::pipeline::{self, Batches};
+use crate::tests::{model_cfg, timed_batches, Routing, BODY_LAYERS, GPU};
 
 /// One GPU holds all the experts, so this is the EP1 capture of SGLang TP (as in the public preset).
 const POPULARITY: &str = "glm52_nvfp4/sglang/diverse_100/capture/20260829/popularity.json";

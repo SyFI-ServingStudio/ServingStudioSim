@@ -8,7 +8,7 @@ use engine::unison::batch::RowCountSource;
 use engine::unison::dsl::{self, Extent, Tensor};
 use engine::op::{self, GemmOutput};
 
-use super::tensor_parallel::Hidden;
+use crate::layers::decoder::Hidden;
 
 #[derive(Clone)]
 pub struct MtpEnds {

@@ -8,7 +8,7 @@ use engine::unison::batch::RowCountSource;
 use engine::unison::dsl::{self, Approximation, Stash, Tensor};
 use engine::op::{self, dsa::batched_gemm, DecodeContext, DecodeIndexing, GemmOutput, LaunchLog, PagedIndexCache, SparseDecodeContext, SparseLatentAttention, TokenIndexer};
 
-use super::batch::{has_rows, INDEXER_PREFILL, PADDED_DECODE_ROWS};
+use crate::batch::{has_rows, INDEXER_PREFILL, PADDED_DECODE_ROWS};
 
 const CACHE_BLOCK_SIZE: u32 = 64;
 const QUANT_GROUP: u32 = 128;

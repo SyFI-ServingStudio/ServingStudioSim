@@ -44,6 +44,18 @@ impl Dflash2Checkpoint {
     pub const fn draft_tokens(&self) -> u32 {
         self.block_size - 1
     }
+
+    /// Refuses a draft depth the block has no room for.
+    pub fn ensure_drafts(&self, draft_tokens: u32) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=self.draft_tokens()).contains(&draft_tokens),
+            "the {} draft has block_size {} and drafts 1..={} tokens, not {draft_tokens}",
+            self.name,
+            self.block_size,
+            self.draft_tokens()
+        );
+        Ok(())
+    }
 }
 
 /// The GLM-5.3 proposer (`target_layer_ids` `[5, 19, 33, 47, 61, 75]`).

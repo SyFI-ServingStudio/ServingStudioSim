@@ -14,6 +14,14 @@ program from `impl-compose-arch`. `doc/detailed_design/L4.md` shows the path.
 Copy the closest existing model at every step. `llama3_dense_tp` is the smallest:
 search for `Llama3DenseTp` and `llama3_dense_tp`.
 
+Two layouts exist while the models are being moved. In the new one the parameters live with the
+model: `simulator/models/<name>/src/archs/<type>.rs`, one file per `arch` type and named after
+it, holds the `ParamStruct`, its defaults, `build` and `impl ArchParams`. The shared code then
+only gets a `Variant(<name>::archs::Variant)` in step 1, `arch.model()` and the like in its
+matches, no step 2, and `arch.build(name, gpu, bridge)` in step 3. Use it for a new model;
+`simulator/models/qwen35/src/archs/` is the smallest example and `simulator/models/glm52/` a
+large one. `glm52` and `qwen35` have moved.
+
 ## 1. Selector: `simulator/src/arch_selector/config.rs`
 
 Add a variant to the enum of your kind:

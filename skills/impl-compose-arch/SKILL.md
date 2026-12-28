@@ -25,7 +25,7 @@ row of it.
 | Dense, tensor parallel | `simulator/models/llama3/src/dense_tp.rs`, `simulator/engine/src/model/gqa_blocks.rs` |
 | Attention data parallel | `simulator/models/llama3/src/dense.rs` |
 | MoE with expert parallelism | `simulator/models/qwen3_moe/` |
-| Pipeline parallel | `simulator/engine/src/model/pipeline.rs`, `simulator/models/glm52/` |
+| Pipeline parallel | `simulator/engine/src/model/pipeline.rs`, `simulator/models/glm52/src/programs/pipeline/` |
 | Speculative decoding | `simulator/models/ergo/` |
 
 Each model family is a crate, `simulator/models/<name>/`. Small models use `src/lib.rs` and

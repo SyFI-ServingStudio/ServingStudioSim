@@ -11,35 +11,37 @@
 //! All ranks do the same work, except the routed experts, which are ordered by load. Wall time is the slowest rank's, so each part is a
 //! `dsl::per_rank` region.
 
+#[cfg(test)]
+pub(crate) mod program_tests;
+
 use std::ops::Range;
 
 use engine::contract::{IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
 use crate::config::{Glm52ModelCfg, Glm52MtpMode};
-use crate::vllm_rules::{
-    Glm52VllmNvfp4DsaMoeParallel, NormalizedBatch, VerifyDecodeSplit, kv_cache_layout, normalize_input, normalize_speculative_input,
-};
+use crate::vllm_rules::{Glm52VllmNvfp4DsaMoeParallel, NormalizedBatch, VerifyDecodeSplit, kv_cache_layout, normalize_input, normalize_speculative_input};
 use engine::contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
 use engine::common::Fabric;
 use engine::timing::bridge::DType;
 use engine::timing::expert_demand::ExpertDemand;
 use engine::timing::kernels::all_reduce_fusion::fused_all_reduce_refusal;
 use engine::timing::kernels::{
-    AllReduceFusionSpec, AllReduceResidualRmsNormSpec, AllReduceSpec, Bf16FusedMoeSpec, DsaIndexCacheAppendSpec, DsaMqaLogitsPrefillSpec, DsaPagedMqaLogitsDecodeSpec,
-    DsaPersistentTopkDecodeSpec, DsaSparseIndexRemapSpec, DsaSparseMlaAttentionSpec, DsaSparseMlaPrefillSpec, DsaTopkPrefillSpec, ElementwiseSpec, MlaCacheAppendSpec,
-    Nvfp4FusedMoeSpec, Nvfp4QuantSpec, ResidualRmsNormSpec, RmsNormSpec, SingleGemmSpec, VllmMlaRopeSpec,
+    AllReduceFusionSpec, AllReduceResidualRmsNormSpec, AllReduceSpec, Bf16FusedMoeSpec, DsaPersistentTopkDecodeSpec, Nvfp4FusedMoeSpec,
 };
 use engine::timing::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics, PerfApiBridge, SlotInput};
 use engine::unison::batch::{IterationBatch, RowCountSource};
 use engine::unison::compile::{CompiledProgram, LayerFolding};
 use engine::unison::dsl::{self, program, Extent, Tensor};
-use engine::model::dflash2_draft::{draft_batches, Dflash2Draft, Dflash2DraftChain};
+use engine::model::dflash2_draft::{draft_batches, Dflash2Draft};
 use engine::op::{self, AllReduceNormNames, CommunicationGroup, GemmOutput};
 use engine::model::dflash2_draft::checkpoint::GLM53_DFLASH2;
 
-use super::attention::{AttentionKernels, AttentionPath, SelectedTokens, SparseMlaBlock};
-use super::batch::{group_batch, request_endpoint_batch, ATTENTION, LOGITS_ROWS};
-use super::ffn::{routing, ExpertSplit, MoeWeights, SwigluMlp};
-use super::mtp::MtpEnds;
+use crate::dflash2::{check_dflash2, Dflash2Deployment};
+use crate::layers::decoder::{DecoderLayer, FeedForward, Hidden};
+use crate::vllm_backends::{common_backends_by_kind, with_torch_linear, MOE_LINEAR_CALLS};
+use crate::layers::attention::{AttentionKernels, AttentionPath, SelectedTokens, SparseMlaBlock};
+use crate::batch::{group_batch, NormalizedGroup, request_endpoint_batch, ATTENTION, LOGITS_ROWS};
+use crate::layers::ffn::{routing, ExpertSplit, MoeWeights};
+use crate::layers::mtp::MtpEnds;
 
 /// The recurrent MTP passes: one row per request.
 const RECURRENT_DRAFT: &str = "recurrent_draft";
@@ -60,82 +62,9 @@ fn rank_local_backends() -> BackendDefaults {
         .kind::<AllReduceResidualRmsNormSpec>(FUSED_ALL_REDUCE_BACKENDS)
 }
 
-/// Backends of vLLM's GLM-5.2 NVFP4 graph that do not depend on the sharding. separate_shared_experts: false when MegaMoE fuses them.
-pub fn common_backends(separate_shared_experts: bool) -> BackendDefaults {
-    with_torch_linear(common_backends_by_kind(&["flashinfer_trtllm_fp8"]), if separate_shared_experts { &MOE_LINEAR_CALLS } else { &MOE_LINEAR_CALLS[..1] })
-}
-
-const MOE_LINEAR_CALLS: [&str; 3] = ["moe.router", "moe.shared_experts.gate_up", "moe.shared_experts.down"];
-
-/// Only the entries given by kernel kind. sparse_attention is the sparse attention kernel for decode.
-pub fn common_backends_by_kind(sparse_attention: &[&'static str]) -> BackendDefaults {
-    BackendDefaults::new()
-        .kind::<ResidualRmsNormSpec>(&["vllm_cuda"])
-        .kind::<RmsNormSpec>(&["flashinfer"])
-        .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["torch_linear"])
-        .kind::<ElementwiseSpec>(&["triton"])
-        .kind::<VllmMlaRopeSpec>(&["vllm_inductor"])
-        .call("attention.q_absorb", &["torch_mla_q_absorb"])
-        .call("attention.v_up", &["torch_mla_v_up"])
-        .kind::<DsaIndexCacheAppendSpec>(&["vllm_cuda"])
-        .kind::<DsaTopkPrefillSpec>(&["vllm_cuda"])
-        .kind::<DsaMqaLogitsPrefillSpec>(&["deepgemm_fp8"])
-        .kind::<DsaPagedMqaLogitsDecodeSpec>(&["deepgemm_fp8"])
-        .kind::<DsaSparseMlaPrefillSpec>(&["flashinfer_trtllm_fp8"])
-        .kind::<DsaSparseMlaAttentionSpec>(sparse_attention)
-        .kind::<MlaCacheAppendSpec>(&["vllm_cuda"])
-        .kind::<DsaSparseIndexRemapSpec>(&["vllm_triton"])
-        .kind::<Nvfp4QuantSpec>(&["vllm_cuda"])
-}
-
-/// The unquantized router and shared experts run F.linear in the Torch / CUDA environment vLLM ships with.
-fn with_torch_linear(backends: BackendDefaults, calls: &[&str]) -> BackendDefaults {
-    calls.iter().fold(backends, |backends, name| backends.call(name, &["torch_linear_vllm"]))
-}
-
 /// The table for one pipeline stage: no collectives.
 pub fn single_gpu_backends(has_moe: bool) -> BackendDefaults {
     if has_moe { backend_defaults() } else { rank_local_backends() }
-}
-
-pub enum FeedForward {
-    Dense(SwigluMlp),
-    Moe(MoeWeights),
-}
-
-/// One decoder layer: the weights of its two sublayers. Attention's input norm is in the attention block.
-pub struct DecoderLayer {
-    pub attention: SparseMlaBlock,
-    pub post_attention_norm: Tensor,
-    pub feed_forward: FeedForward,
-}
-
-impl DecoderLayer {
-    pub fn norm_weight(layer: usize, model: &Glm52ModelCfg) -> Tensor {
-        dsl::parameter(&format!("layers.{layer}.post_attention_norm.weight"), vec![model.hidden_dim.clone()], DType::Bf16)
-    }
-
-    /// A body layer: the checkpoint's layer tables decide dense or sparse, and whether it computes top-k or shares an earlier layer's.
-    /// Heads and the dense and shared-expert widths are split by path.tensor_parallel_size, the experts over expert_rank_count ranks.
-    pub fn body(layer: usize, model: &Glm52ModelCfg, expert_rank_count: u32, demand: &ExpertDemand, path: &AttentionPath) -> Self {
-        let dense = model.mlp_layer_types[layer] == "dense";
-        DecoderLayer {
-            attention: SparseMlaBlock::new(layer, model, model.full_index_layers.contains(&(layer as u32)), path),
-            post_attention_norm: Self::norm_weight(layer, model),
-            feed_forward: if dense {
-                FeedForward::Dense(SwigluMlp::new(layer, "dense_ffn", &model.hidden_dim, model.dense_intermediate_dim.clone() / Dim::param("tp", path.tensor_parallel_size), DType::Bf16))
-            } else {
-                FeedForward::Moe(MoeWeights::new(layer, model, routing(model, demand), ExpertSplit::ByExpert { rank_count: expert_rank_count }, path.tensor_parallel_size, DType::Nvfp4E2m1, DType::Bf16))
-            },
-        }
-    }
-}
-
-/// The residual stream and the latest sublayer output (the next norm's launch adds it to the residual stream).
-#[derive(Clone, Copy)]
-pub struct Hidden {
-    pub sublayer_output: Tensor,
-    pub residual: Tensor,
 }
 
 /// The TP group: every GPU has all the rows.
@@ -356,15 +285,6 @@ pub struct MtpDeployment {
     pub recurrent_demand: ExpertDemand,
 }
 
-/// DFlash2 speculation (the GLM-5.3 draft checkpoint).
-#[derive(Clone)]
-pub struct Dflash2Deployment {
-    pub draft_tokens: u32,
-    /// Longest context each draft layer reads.
-    pub sliding_window: u32,
-    pub chain: Dflash2DraftChain,
-}
-
 #[derive(Clone, Copy)]
 enum Proposer<'a> {
     None,
@@ -438,19 +358,6 @@ pub fn build_dflash2(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNv
     build_program(name, model, parallel, demand, Proposer::Dflash2(dflash2), folding, bridge)
 }
 
-/// draft_tokens may exceed the checkpoint's block length.
-pub fn check_dflash2(name: &str, dflash2: &Dflash2Deployment) -> Result<(), BuildError> {
-    let reason = if dflash2.draft_tokens == 0 || dflash2.sliding_window == 0 {
-        "DFlash2 needs draft_tokens and sliding_window above 0".to_string()
-    } else {
-        match dflash2.chain.validate() {
-            Err(reason) => reason.to_string(),
-            Ok(()) => return Ok(()),
-        }
-    };
-    Err(BuildError::InvalidProgram { program: name.to_string(), reason })
-}
-
 fn build_program(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DsaMoeParallel, demand: &ExpertDemand, proposer: Proposer, folding: LayerFolding,
     bridge: &PerfApiBridge) -> Result<UnisonGlm52TpModel, BuildError> {
     check_partition(&name, model, parallel, demand, proposer)?;
@@ -460,7 +367,7 @@ fn build_program(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4D
     let mtp_mode = if let Proposer::Mtp(mtp) = proposer { mtp.mode } else { Glm52MtpMode::Off };
     let mut layout = kv_cache_layout(parallel.ep_size, mtp_mode);
     let recording = dsl::record(&parallel.gpu_name, || {
-        dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
+        dsl::provide_row_counts(crate::batch::PROVIDED_ROW_COUNTS);
         let target = Target::new(model, rank_count, demand, &path);
         let draft = match proposer {
             Proposer::None => Draft::None,
@@ -510,7 +417,7 @@ pub struct UnisonGlm52TpModel {
 }
 
 /// An empty iteration does not run (TP has a single group, so no empty rank has to run along).
-fn only_group(batch: NormalizedBatch) -> Result<crate::vllm_rules::NormalizedGroup, String> {
+fn only_group(batch: NormalizedBatch) -> Result<NormalizedGroup, String> {
     let group = batch.groups.into_iter().next().expect("normalize has checked that there is one group");
     if group.batch_tokens == 0 { Err("an iteration needs at least one token".to_string()) } else { Ok(group) }
 }

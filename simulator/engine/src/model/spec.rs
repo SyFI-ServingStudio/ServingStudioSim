@@ -86,6 +86,9 @@ pub const BUILD_CONTEXT: &str = "building the Unison model (often a missing prof
 /// The `routing` choices of an arch (mirror of [`RoutingKind`]).
 pub const ROUTING_KINDS: [&str; 4] = ["uniform", "random", "popularity", "corpus"];
 
+/// The kinds of an arch that cannot read a token corpus.
+pub const MARGINAL_ROUTING_KINDS: [&str; 3] = ["uniform", "random", "popularity"];
+
 /// Where a MoE arch's expert demand comes from: synthetic uniform/random
 /// demand, or a measured distribution loaded from `expert_popularity_file`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]

@@ -9,8 +9,14 @@
 //! A bracket is one fused launch, split into all-reduce and norm above SGLang's row limit. The norm fused after the FFN is the next
 //! layer's input norm, or the final norm after the last layer. All ranks are identical, so only one is recorded.
 
+pub mod rules;
+#[cfg(test)]
+mod program_tests;
+#[cfg(test)]
+pub(crate) mod tests;
+
 use crate::config::{Glm52ModelCfg, Glm52MtpMode};
-use crate::sglang_rules::{Glm52SglangNvfp4TpDsaMoeParallel, NormalizedBatch, SGLANG_MAX_FUSED_TOKENS, kv_cache_layout, normalize_input};
+use crate::programs::sglang_tensor_parallel::rules::{Glm52SglangNvfp4TpDsaMoeParallel, NormalizedBatch, SGLANG_MAX_FUSED_TOKENS, kv_cache_layout, normalize_input};
 use engine::common::Fabric;
 use engine::timing::bridge::DType;
 use engine::timing::expert_demand::ExpertDemand;
@@ -27,11 +33,11 @@ use engine::unison::dsl::{self, program, Extent, Tensor};
 use engine::model::iterwise::UnisonIterwiseModel;
 use engine::op::{self, AllReduceNormNames, CommunicationGroup, GemmOutput};
 
-use super::attention::{AttentionKernels, AttentionPath, SelectedTokens, SparseMlaBlock};
-use super::batch::{attention_batch, has_rows, rows, ATTENTION};
-use super::ffn::{routing, ExpertSplit, MoeWeights, SwigluMlp, NVFP4_GROUP, SHARED_EXPERTS_STREAM};
-use super::mtp::MtpEnds;
-use super::tensor_parallel::{DecoderLayer, FeedForward, Hidden};
+use crate::layers::attention::{AttentionKernels, AttentionPath, SelectedTokens, SparseMlaBlock};
+use crate::batch::{attention_batch, has_rows, rows, ATTENTION};
+use crate::layers::ffn::{routing, ExpertSplit, MoeWeights, SwigluMlp, NVFP4_GROUP, SHARED_EXPERTS_STREAM};
+use crate::layers::mtp::MtpEnds;
+use crate::layers::decoder::{DecoderLayer, FeedForward, Hidden};
 
 /// The MTP layer's batch: only decode requests, one row each.
 const MTP_DECODES: &str = "mtp_decodes";
@@ -206,7 +212,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52SglangNvfp4TpD
         },
     };
     let recording = dsl::record(&parallel.gpu_name, || {
-        dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
+        dsl::provide_row_counts(crate::batch::PROVIDED_ROW_COUNTS);
         let (hidden, mtp_layer) = (model.hidden_dim.clone(), model.num_layers as usize);
         let layers = (0..mtp_layer).map(|layer| decoder_layer(layer, model.full_index_layers.contains(&(layer as u32)), model.mlp_layer_types[layer] == "dense")).collect();
         let embedding = dsl::parameter("embedding.weight", vec![model.vocab_size.clone(), hidden.clone()], DType::Bf16);
