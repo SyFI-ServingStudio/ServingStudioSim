@@ -51,14 +51,33 @@ Copy `simulator/op/silu_and_mul.rs`. It has three parts.
 - If `language/recording/math.rs` has an `OpMath` variant for the operation, use
   `dsl::record_op_with_math`, so the program report can state its formula.
 
+**A struct** with the kernel config and what the Input needs, usually a row-count
+source. Derive `Clone` and `Debug`. Every field that decides the cost must be printed:
+calls of one name whose `Debug` output is equal share one kernel.
+
+**`impl SingleKernelOp`** for it:
+
+| Item | Write |
+|---|---|
+| `type Spec` | The kernel's `KernelSpec`. |
+| `config` | `&self.config`. The compiler fills in the backends. |
+| `input` | The kernel Input for a batch. It is not priced when a `dsl::when` around the call does not hold. |
+| `operand_names` | The engine's names of the reads and writes. Optional; the default lists them as `read_i` and `write_i`. |
+| `approximation` | What the price leaves out or estimates, as `Approximation::PriceOnly(reason)`. The default is none. |
+| `workspace` | Scratch buffers of the kernel. The default, `None`, means nobody has checked; an empty list means it has none. Not part of the price. |
+
+### An op that `SingleKernelOp` does not fit
+
+An op that decides from the batch whether it launches, or that has several slots or
+several launches, writes the two traits below it.
+
 **The `OpDescription`**, what the recording keeps:
 
 | Method | Write |
 |---|---|
 | `fold_key` | A string with everything that decides the cost: kind, config, row-count sources. Two layers fold into one only if their keys are equal, so a missing field merges layers that differ. |
 | `build` | Fill `config.backends` with `backend_defaults.backends_for::<Spec>(call_name, dtype)`, build the kernel, return the `BuiltOp`. |
-| `operand_names` | The engine's names of the reads and writes. Optional; the default lists them as `read_i` and `write_i`. |
-| `approximation` | What the price leaves out or estimates, as `Approximation::PriceOnly(reason)`. The default is none. |
+| `operand_names`, `approximation` | As above. |
 
 **The `BuiltOp`**, what runs each iteration:
 
@@ -68,7 +87,7 @@ Copy `simulator/op/silu_and_mul.rs`. It has three parts.
 | `eval` | Build the kernel Input from the batch and write one result per slot, in the order of `compile`. `eval_atomic_op` does it for one kernel. |
 | `launches_slot` | Whether a slot launches for this batch. The default is yes. Override it when the batch decides. |
 | `slot_launches` | The launches behind a slot whose value is a sum of several. The default is one launch with the logged Input. |
-| `workspace` | Scratch buffers of the kernel. The default, `None`, means nobody has checked; an empty list means it has none. Not part of the price. |
+| `workspace` | As above. |
 
 `eval` receives `active: false` when a `dsl::when` around the call does not hold. It
 must still write every slot, all zero, and must not query a kernel.

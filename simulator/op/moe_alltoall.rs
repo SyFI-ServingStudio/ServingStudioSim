@@ -10,13 +10,13 @@ use common::Fabric;
 use kernel::bridge::DType;
 use kernel::kernels::moe_alltoall::MoeAlltoallDirection;
 use kernel::kernels::{
-    MoeAlltoallKernel, MoeAlltoallKernelConfig, MoeAlltoallKernelInput, MoeAlltoallPrepareKernel, MoeAlltoallPrepareKernelConfig, MoeAlltoallPrepareKernelInput,
+    MoeAlltoallKernel, MoeAlltoallKernelConfig, MoeAlltoallKernelInput, MoeAlltoallPrepareKernelConfig, MoeAlltoallPrepareKernelInput,
     MoeAlltoallPrepareSpec, MoeAlltoallSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::{eval_atomic_op, BuiltOp, OpDescription, SingleKernelOp};
 
 /// The EP group that does the all-to-all, and its routing rule.
 #[derive(Clone, Copy, Debug)]
@@ -31,7 +31,7 @@ pub struct ExpertAlltoall {
 /// rank, so the row count is busiest_rank_rows. topk_ids: the experts each rank selected. Returns the send indices
 /// [busiest_rank_rows, experts_per_token] (int32, held as Fp32 for their 4 bytes).
 pub fn moe_alltoall_prepare(name: &str, topk_ids: &[Tensor], busiest_rank_rows: RowCountSource, exchange: &ExpertAlltoall) -> Tensor {
-    let op_description = MoeAlltoallPrepareOpDescription {
+    let op_description = MoeAlltoallPrepare {
         config: MoeAlltoallPrepareKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -123,34 +123,20 @@ impl BuiltOp for BuiltMoeAlltoallOp {
     }
 }
 
-struct MoeAlltoallPrepareOpDescription {
+#[derive(Clone, Debug)]
+struct MoeAlltoallPrepare {
     config: MoeAlltoallPrepareKernelConfig,
     busiest_rank_rows: RowCountSource,
 }
 
-impl OpDescription for MoeAlltoallPrepareOpDescription {
-    fn fold_key(&self) -> String {
-        format!("moe_alltoall_prepare {:?} tokens_per_rank={:?}", self.config, self.busiest_rank_rows)
+impl SingleKernelOp for MoeAlltoallPrepare {
+    type Spec = MoeAlltoallPrepareSpec;
+
+    fn config(&self) -> &MoeAlltoallPrepareKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MoeAlltoallPrepareSpec>(call_name, config.compute_dtype())?;
-        let kernel = MoeAlltoallPrepareKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMoeAlltoallPrepareOp { name, kernel, busiest_rank_rows: self.busiest_rank_rows }))
+    fn input(&self, batch: &IterationBatch) -> MoeAlltoallPrepareKernelInput {
+        MoeAlltoallPrepareKernelInput { tokens_per_rank: batch.resolve_row_count(self.busiest_rank_rows) }
     }
 }
 
-struct BuiltMoeAlltoallPrepareOp {
-    name: String,
-    kernel: MoeAlltoallPrepareKernel,
-    busiest_rank_rows: RowCountSource,
-}
-
-impl BuiltOp for BuiltMoeAlltoallPrepareOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, MoeAlltoallPrepareKernelInput { tokens_per_rank: batch.resolve_row_count(self.busiest_rank_rows) }, active, evaluator);
-    }
-}

@@ -5,14 +5,14 @@
 
 use kernel::bridge::DType;
 use kernel::kernels::{
-    DsaIndexerQRopeQuantKernel, DsaIndexerQRopeQuantKernelConfig, DsaIndexerQRopeQuantKernelInput, DsaIndexerQRopeQuantSpec, MlaRopeQuantizeFp8Kernel, MlaRopeQuantizeFp8KernelConfig,
+    DsaIndexerQRopeQuantKernelConfig, DsaIndexerQRopeQuantKernelInput, DsaIndexerQRopeQuantSpec, MlaRopeQuantizeFp8KernelConfig,
     MlaRopeQuantizeFp8KernelInput, MlaRopeQuantizeFp8Spec,
 };
-use kernel::kernels::{VllmMlaRopeKernel, VllmMlaRopeKernelConfig, VllmMlaRopeKernelInput, VllmMlaRopeSpec};
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
+use kernel::kernels::{VllmMlaRopeKernelConfig, VllmMlaRopeKernelInput, VllmMlaRopeSpec};
+use kernel::Dim;
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::SingleKernelOp;
 
 /// query: [rows, heads·(nope + rope)]; rope_key: [rows, rope], rotated in place. max_position: cos/sin table rows. Returns the
 /// rotated query.
@@ -21,7 +21,7 @@ pub fn mla_query_rope(name: &str, query: Tensor, rope_key: Tensor, heads: Dim, m
     let rope_dim = dsl::tensor_info(rope_key).last_fixed_dimension().clone();
     let head_width = query_info.last_fixed_dimension().get() / heads.get();
     assert_eq!(query_info.last_fixed_dimension().get(), heads.get() * head_width, "{name}: query must be heads·(nope + rope) wide");
-    let op_description = MlaQueryRopeOpDescription {
+    let op_description = MlaQueryRope {
         config: VllmMlaRopeKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -38,35 +38,20 @@ pub fn mla_query_rope(name: &str, query: Tensor, rope_key: Tensor, heads: Dim, m
     dsl::record_op(name, Box::new(op_description), vec![query, rope_key], vec![output], vec![rope_key])[0]
 }
 
-struct MlaQueryRopeOpDescription {
+#[derive(Clone, Debug)]
+struct MlaQueryRope {
     config: VllmMlaRopeKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for MlaQueryRopeOpDescription {
-    fn fold_key(&self) -> String {
-        format!("vllm_mla_rope {:?} num_tokens={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<VllmMlaRopeSpec>(call_name, config.compute_dtype())?;
-        let kernel = VllmMlaRopeKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMlaQueryRopeOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for MlaQueryRope {
+    type Spec = VllmMlaRopeSpec;
 
-struct BuiltMlaQueryRopeOp {
-    name: String,
-    kernel: VllmMlaRopeKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltMlaQueryRopeOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &VllmMlaRopeKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, VllmMlaRopeKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> VllmMlaRopeKernelInput {
+        VllmMlaRopeKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -85,7 +70,7 @@ pub fn mla_rope_quantize(name: &str, absorbed_query: Tensor, query_rope: Tensor,
     let (latent_dim, rope_dim) = (latent_info.last_fixed_dimension().clone(), rope_info.last_fixed_dimension().clone());
     assert_eq!((query_info.last_fixed_dimension().get(), query_rope.last_dim().get()), (heads.get() * latent_dim.get(), heads.get() * rope_dim.get()), "{name}: query's width does not match the head count");
     let quant_dtype = DType::Fp8E4m3;
-    let op_description = MlaRopeQuantizeOpDescription {
+    let op_description = MlaRopeQuantize {
         config: MlaRopeQuantizeFp8KernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -105,35 +90,20 @@ pub fn mla_rope_quantize(name: &str, absorbed_query: Tensor, query_rope: Tensor,
     QuantizedMla { query: outputs[0], latent: outputs[1], rope_key: outputs[2] }
 }
 
-struct MlaRopeQuantizeOpDescription {
+#[derive(Clone, Debug)]
+struct MlaRopeQuantize {
     config: MlaRopeQuantizeFp8KernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for MlaRopeQuantizeOpDescription {
-    fn fold_key(&self) -> String {
-        format!("mla_rope_quantize_fp8 {:?} num_tokens={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MlaRopeQuantizeFp8Spec>(call_name, config.compute_dtype())?;
-        let kernel = MlaRopeQuantizeFp8Kernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMlaRopeQuantizeOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for MlaRopeQuantize {
+    type Spec = MlaRopeQuantizeFp8Spec;
 
-struct BuiltMlaRopeQuantizeOp {
-    name: String,
-    kernel: MlaRopeQuantizeFp8Kernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltMlaRopeQuantizeOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &MlaRopeQuantizeFp8KernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, MlaRopeQuantizeFp8KernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> MlaRopeQuantizeFp8KernelInput {
+        MlaRopeQuantizeFp8KernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -144,7 +114,7 @@ pub fn dsa_index_query_rope_quant(name: &str, query: Tensor, weights: Tensor, ro
     let heads = weights_info.last_fixed_dimension().clone();
     assert_eq!(query_info.last_fixed_dimension().get() % heads.get(), 0, "{name}: query must be heads·head_dim wide");
     let (query_dtype, weight_dtype) = (DType::Fp8E4m3, DType::Fp32);
-    let op_description = DsaIndexQueryRopeQuantOpDescription {
+    let op_description = DsaIndexQueryRopeQuant {
         config: DsaIndexerQRopeQuantKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -165,34 +135,20 @@ pub fn dsa_index_query_rope_quant(name: &str, query: Tensor, weights: Tensor, ro
     (outputs[0], outputs[1])
 }
 
-struct DsaIndexQueryRopeQuantOpDescription {
+#[derive(Clone, Debug)]
+struct DsaIndexQueryRopeQuant {
     config: DsaIndexerQRopeQuantKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for DsaIndexQueryRopeQuantOpDescription {
-    fn fold_key(&self) -> String {
-        format!("dsa_indexer_q_rope_quant {:?} num_tokens={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for DsaIndexQueryRopeQuant {
+    type Spec = DsaIndexerQRopeQuantSpec;
+
+    fn config(&self) -> &DsaIndexerQRopeQuantKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<DsaIndexerQRopeQuantSpec>(call_name, config.compute_dtype())?;
-        let kernel = DsaIndexerQRopeQuantKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltDsaIndexQueryRopeQuantOp { name, kernel, row_count_source: self.row_count_source }))
+    fn input(&self, batch: &IterationBatch) -> DsaIndexerQRopeQuantKernelInput {
+        DsaIndexerQRopeQuantKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
-struct BuiltDsaIndexQueryRopeQuantOp {
-    name: String,
-    kernel: DsaIndexerQRopeQuantKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltDsaIndexQueryRopeQuantOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, DsaIndexerQRopeQuantKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-}

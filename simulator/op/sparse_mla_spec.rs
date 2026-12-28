@@ -24,13 +24,13 @@ use kernel::kernels::dsa_sparse_mla_attention::ValidCountsPattern;
 use kernel::slot_input::{DsaIndexerPrefillLog, DsaSparseMlaDecodeLog, DsaSparseMlaPrefillLog};
 use kernel::kernels::{
     DsaSparseIndexRemapKernel, DsaSparseIndexRemapKernelConfig, DsaSparseIndexRemapKernelInput, DsaSparseIndexRemapSpec, ElementwiseKernel, ElementwiseKernelConfig,
-    ElementwiseKernelInput, ElementwiseSpec, DsaIndexCacheAppendKernel, DsaIndexCacheAppendKernelConfig, DsaIndexCacheAppendKernelInput, DsaIndexCacheAppendSpec, MlaCacheAppendKernel, MlaCacheAppendKernelConfig, MlaCacheAppendKernelInput, MlaCacheAppendSpec, DsaMqaLogitsPrefillKernel, DsaMqaLogitsPrefillKernelConfig, DsaMqaLogitsPrefillKernelInput, DsaMqaLogitsPrefillSpec, DsaTopkPrefillKernel, DsaTopkPrefillKernelConfig, DsaTopkPrefillKernelInput, DsaTopkPrefillSpec, DsaPagedMqaLogitsDecodeKernel, DsaPagedMqaLogitsDecodeKernelConfig, DsaPagedMqaLogitsDecodeKernelInput, DsaPagedMqaLogitsDecodeSpec, DsaPersistentTopkDecodeKernel, DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeKernelInput, DsaPersistentTopkDecodeSpec, DsaSparseMlaPrefillKernel, DsaSparseMlaPrefillKernelConfig, DsaSparseMlaPrefillKernelInput, DsaSparseMlaPrefillSpec, DsaSparseMlaAttentionKernel, DsaSparseMlaAttentionKernelConfig, DsaSparseMlaAttentionKernelInput, DsaSparseMlaAttentionSpec, SparseMlaShardQKernel, SparseMlaShardQKernelConfig, SparseMlaShardQKernelInput, SparseMlaShardQSpec,
+    ElementwiseKernelInput, ElementwiseSpec, DsaIndexCacheAppendKernelConfig, DsaIndexCacheAppendKernelInput, DsaIndexCacheAppendSpec, MlaCacheAppendKernelConfig, MlaCacheAppendKernelInput, MlaCacheAppendSpec, DsaMqaLogitsPrefillKernel, DsaMqaLogitsPrefillKernelConfig, DsaMqaLogitsPrefillKernelInput, DsaMqaLogitsPrefillSpec, DsaTopkPrefillKernel, DsaTopkPrefillKernelConfig, DsaTopkPrefillKernelInput, DsaTopkPrefillSpec, DsaPagedMqaLogitsDecodeKernel, DsaPagedMqaLogitsDecodeKernelConfig, DsaPagedMqaLogitsDecodeKernelInput, DsaPagedMqaLogitsDecodeSpec, DsaPersistentTopkDecodeKernel, DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeKernelInput, DsaPersistentTopkDecodeSpec, DsaSparseMlaPrefillKernel, DsaSparseMlaPrefillKernelConfig, DsaSparseMlaPrefillKernelInput, DsaSparseMlaPrefillSpec, DsaSparseMlaAttentionKernel, DsaSparseMlaAttentionKernelConfig, DsaSparseMlaAttentionKernelInput, DsaSparseMlaAttentionSpec, SparseMlaShardQKernelConfig, SparseMlaShardQKernelInput, SparseMlaShardQSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::{OpMath, QueryShardExchange};
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
+use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SingleKernelOp};
 
 /// The physical layout of indexer keys in the paged cache.
 #[derive(Clone, Copy, Debug)]
@@ -154,7 +154,7 @@ fn decode_context_sum(batch: &IterationBatch) -> u64 {
 /// Writes the new tokens' indexer keys [rows, index_dim] to the paged cache (the cache is not a DSL tensor, so there is no output).
 pub fn dsa_index_cache_append(name: &str, index_key: Tensor, cache: PagedIndexCache) {
     let key_info = dsl::tensor_info(index_key);
-    let op_description = DsaIndexCacheAppendOpDescription {
+    let op_description = DsaIndexCacheAppend {
         config: DsaIndexCacheAppendKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -171,42 +171,27 @@ pub fn dsa_index_cache_append(name: &str, index_key: Tensor, cache: PagedIndexCa
     dsl::record_op(name, Box::new(op_description), vec![index_key], vec![], vec![]);
 }
 
-struct DsaIndexCacheAppendOpDescription {
+#[derive(Clone, Debug)]
+struct DsaIndexCacheAppend {
     config: DsaIndexCacheAppendKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for DsaIndexCacheAppendOpDescription {
-    fn fold_key(&self) -> String {
-        format!("dsa_index_cache_append {:?} num_tokens={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<DsaIndexCacheAppendSpec>(call_name, config.compute_dtype())?;
-        let kernel = DsaIndexCacheAppendKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltDsaIndexCacheAppendOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for DsaIndexCacheAppend {
+    type Spec = DsaIndexCacheAppendSpec;
 
-struct BuiltDsaIndexCacheAppendOp {
-    name: String,
-    kernel: DsaIndexCacheAppendKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltDsaIndexCacheAppendOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &DsaIndexCacheAppendKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, DsaIndexCacheAppendKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> DsaIndexCacheAppendKernelInput {
+        DsaIndexCacheAppendKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
 /// Writes the new tokens' MLA latents [rows, kv_lora_rank] and rope keys [rows, rope_dim] to the paged cache (no output).
 pub fn mla_cache_append(name: &str, latent: Tensor, rope_key: Tensor, kv_dtype: DType, block_size: u32, cache_format: &str) {
     let latent_info = dsl::tensor_info(latent);
-    let op_description = MlaCacheAppendOpDescription {
+    let op_description = MlaCacheAppend {
         config: MlaCacheAppendKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -222,35 +207,20 @@ pub fn mla_cache_append(name: &str, latent: Tensor, rope_key: Tensor, kv_dtype: 
     dsl::record_op(name, Box::new(op_description), vec![latent, rope_key], vec![], vec![]);
 }
 
-struct MlaCacheAppendOpDescription {
+#[derive(Clone, Debug)]
+struct MlaCacheAppend {
     config: MlaCacheAppendKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for MlaCacheAppendOpDescription {
-    fn fold_key(&self) -> String {
-        format!("mla_cache_append {:?} num_tokens={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MlaCacheAppendSpec>(call_name, config.compute_dtype())?;
-        let kernel = MlaCacheAppendKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMlaCacheAppendOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for MlaCacheAppend {
+    type Spec = MlaCacheAppendSpec;
 
-struct BuiltMlaCacheAppendOp {
-    name: String,
-    kernel: MlaCacheAppendKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltMlaCacheAppendOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &MlaCacheAppendKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, MlaCacheAppendKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> MlaCacheAppendKernelInput {
+        MlaCacheAppendKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -906,7 +876,7 @@ pub fn sparse_mla_shard_exchange(name: &str, input: Tensor, exchange: QueryShard
         QueryShardExchange::TokensToHeads => ("unshard_out", gathered_heads, heads_per_rank.clone()),
     };
     assert!(input_info.last_fixed_dimension().get() >= input_heads.get() * head_width.get(), "{name}: the input is narrower than head count · head width");
-    let op_description = SparseMlaShardExchangeOpDescription {
+    let op_description = SparseMlaShardExchange {
         config: SparseMlaShardQKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -923,38 +893,23 @@ pub fn sparse_mla_shard_exchange(name: &str, input: Tensor, exchange: QueryShard
     dsl::record_op_with_math(name, Box::new(op_description), math, vec![input], vec![output], vec![])[0]
 }
 
-struct SparseMlaShardExchangeOpDescription {
+#[derive(Clone, Debug)]
+struct SparseMlaShardExchange {
     config: SparseMlaShardQKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for SparseMlaShardExchangeOpDescription {
-    fn fold_key(&self) -> String {
-        format!("sparse_mla_shard_q {:?} num_tokens={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for SparseMlaShardExchange {
+    type Spec = SparseMlaShardQSpec;
+
+    fn config(&self) -> &SparseMlaShardQKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> SparseMlaShardQKernelInput {
+        SparseMlaShardQKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["input"], writes: &["output"] }
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<SparseMlaShardQSpec>(call_name, config.compute_dtype())?;
-        let kernel = SparseMlaShardQKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltSparseMlaShardExchangeOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
-
-struct BuiltSparseMlaShardExchangeOp {
-    name: String,
-    kernel: SparseMlaShardQKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltSparseMlaShardExchangeOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, SparseMlaShardQKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
     }
 }
 

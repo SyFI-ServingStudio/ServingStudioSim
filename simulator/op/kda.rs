@@ -5,7 +5,7 @@ use kernel::kernels::gdn_causal_conv_prefill::launches_per_sequence;
 use kernel::kernels::kda_chunk_prefill::takes_beta_logits;
 use kernel::kernels::{
     GdnCausalConvDecodeKernel, GdnCausalConvDecodeKernelConfig, GdnCausalConvDecodeKernelInput, GdnCausalConvPrefillKernel,
-    GdnCausalConvPrefillKernelConfig, GdnCausalConvPrefillKernelInput, KdaChunkPrefillKernel, KdaChunkPrefillKernelConfig,
+    GdnCausalConvPrefillKernelConfig, GdnCausalConvPrefillKernelInput, KdaChunkPrefillKernelConfig,
     KdaChunkPrefillKernelInput, KdaRecurrentDecodeKernel, KdaRecurrentDecodeKernelConfig, KdaRecurrentDecodeKernelInput,
     KernelConfig,
 };
@@ -19,7 +19,7 @@ use language::batch::{IterationBatch, RowCountSource};
 use language::config_constants::ConfigConstants;
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::{OpMath, ShortConvMath};
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SlotLaunches};
+use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SlotLaunches, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceQuery};
 
 /// (heads, head_dim) from the KDA recurrent state [rows, heads, head_dim, head_dim]. The KDA kernel configs take them from here
@@ -190,7 +190,7 @@ pub fn kda_chunk_prefill(name: &str, query: Tensor, key: Tensor, value: Tensor, 
     };
     let output = NewOutput { name: format!("{name}.output"), shape: query_info.shape.clone(), dtype: query_info.dtype };
     let reads = vec![query, key, value, beta, gate, decay.a_log, decay.dt_bias, state];
-    dsl::record_op_with_math(name, Box::new(KdaChunkPrefillOpDescription { config }), decay.math(), reads, vec![output], vec![state])[0]
+    dsl::record_op_with_math(name, Box::new(KdaChunkPrefill { config }), decay.math(), reads, vec![output], vec![state])[0]
 }
 
 /// KDA in recurrent form: rows_per_request steps per decode request, with the reads and writes of [`kda_chunk_prefill`]. 1 is plain decode.
@@ -383,41 +383,26 @@ impl BuiltOp for BuiltShortConvOp {
     }
 }
 
-struct KdaChunkPrefillOpDescription {
+#[derive(Clone, Debug)]
+struct KdaChunkPrefill {
     config: KdaChunkPrefillKernelConfig,
 }
 
-impl OpDescription for KdaChunkPrefillOpDescription {
-    fn fold_key(&self) -> String {
-        format!("kda_chunk_prefill {:?}", self.config)
-    }
-    fn operand_names(&self) -> OperandNames {
-        OperandNames { reads: &["query", "key", "value", "beta", "gate", "a_log", "dt_bias", "state"], writes: &["output", "state"] }
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<KdaChunkPrefillSpec>(call_name, config.compute_dtype())?;
-        let kernel = KdaChunkPrefillKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltKdaChunkPrefillOp { name, kernel }))
-    }
-}
+impl SingleKernelOp for KdaChunkPrefill {
+    type Spec = KdaChunkPrefillSpec;
 
-struct BuiltKdaChunkPrefillOp {
-    name: String,
-    kernel: KdaChunkPrefillKernel,
-}
-
-impl BuiltOp for BuiltKdaChunkPrefillOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &KdaChunkPrefillKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let input = KdaChunkPrefillKernelInput {
+    fn input(&self, batch: &IterationBatch) -> KdaChunkPrefillKernelInput {
+        KdaChunkPrefillKernelInput {
             num_tokens: batch.token_count,
             max_sequence_length: prefill_lengths(batch).into_iter().max().unwrap_or(0),
             num_decode_sequences: decode_count(batch),
-        };
-        eval_atomic_op(&self.kernel, input, active, evaluator);
+        }
+    }
+    fn operand_names(&self) -> OperandNames {
+        OperandNames { reads: &["query", "key", "value", "beta", "gate", "a_log", "dt_bias", "state"], writes: &["output", "state"] }
     }
 }
 

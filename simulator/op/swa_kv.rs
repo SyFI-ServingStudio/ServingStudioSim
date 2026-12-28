@@ -3,11 +3,11 @@
 
 use kernel::bridge::DType;
 use kernel::kernels::{CandidateIndexRestoreKernel, CandidateIndexRestoreKernelConfig, CandidateIndexRestoreKernelInput, CandidateIndexRestoreSpec};
-use kernel::kernels::{QPadKvRopeMxfp8InsertKernel, QPadKvRopeMxfp8InsertKernelConfig, QPadKvRopeMxfp8InsertKernelInput, QPadKvRopeMxfp8InsertSpec, FusedNormRopeCastKernel, FusedNormRopeCastKernelConfig, FusedNormRopeCastKernelInput, FusedNormRopeCastSpec, PagedKvCacheLoadKernel, PagedKvCacheLoadKernelConfig, PagedKvCacheLoadKernelInput, PagedKvCacheLoadSpec, PagedKvCacheStoreKernel, PagedKvCacheStoreKernelConfig, PagedKvCacheStoreKernelInput, PagedKvCacheStoreSpec, ExpandSwaIndexKernel, ExpandSwaIndexKernelConfig, ExpandSwaIndexKernelInput, ExpandSwaIndexSpec, CompressStatePrefillKernel, CompressStatePrefillKernelConfig, CompressStatePrefillKernelInput, CompressStatePrefillSpec, CandidateCompactLensKernel, CandidateCompactLensKernelConfig, CandidateCompactLensKernelInput, CandidateCompactLensSpec, KvIndexCatKernel, KvIndexCatKernelConfig, KvIndexCatKernelInput, KvIndexCatSpec};
+use kernel::kernels::{QPadKvRopeMxfp8InsertKernelConfig, QPadKvRopeMxfp8InsertKernelInput, QPadKvRopeMxfp8InsertSpec, FusedNormRopeCastKernelConfig, FusedNormRopeCastKernelInput, FusedNormRopeCastSpec, PagedKvCacheLoadKernelConfig, PagedKvCacheLoadKernelInput, PagedKvCacheLoadSpec, PagedKvCacheStoreKernelConfig, PagedKvCacheStoreKernelInput, PagedKvCacheStoreSpec, ExpandSwaIndexKernelConfig, ExpandSwaIndexKernelInput, ExpandSwaIndexSpec, CompressStatePrefillKernelConfig, CompressStatePrefillKernelInput, CompressStatePrefillSpec, CandidateCompactLensKernelConfig, CandidateCompactLensKernelInput, CandidateCompactLensSpec, KvIndexCatKernelConfig, KvIndexCatKernelInput, KvIndexCatSpec};
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription, SlotLaunches};
+use crate::{BuiltOp, OpDescription, SlotLaunches, SingleKernelOp};
 
 fn rows_shape(rows: RowCountSource, width: impl Into<Dim>) -> Vec<Extent> {
     vec![Extent::BatchRows(rows), Extent::Fixed(width.into())]
@@ -24,7 +24,7 @@ pub fn q_pad_kv_rope_mxfp8_insert(name: &str, query: Option<Tensor>, kv: Tensor,
     if let Some(query) = query {
         assert_eq!(query.last_dim().get(), heads * head_dim.get(), "{name}: query must be heads·head_dim wide");
     }
-    let description = QPadKvRopeMxfp8InsertOpDescription {
+    let description = QPadKvRopeMxfp8Insert {
         config: QPadKvRopeMxfp8InsertKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -44,35 +44,20 @@ pub fn q_pad_kv_rope_mxfp8_insert(name: &str, query: Option<Tensor>, kv: Tensor,
     Some(dsl::record_op(name, Box::new(description), vec![padded_query, kv], vec![output], vec![])[0])
 }
 
-struct QPadKvRopeMxfp8InsertOpDescription {
+#[derive(Clone, Debug)]
+struct QPadKvRopeMxfp8Insert {
     config: QPadKvRopeMxfp8InsertKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for QPadKvRopeMxfp8InsertOpDescription {
-    fn fold_key(&self) -> String {
-        format!("q_pad_kv_rope_mxfp8_insert {:?} rows={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<QPadKvRopeMxfp8InsertSpec>(call_name, config.compute_dtype())?;
-        let kernel = QPadKvRopeMxfp8InsertKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltQPadKvRopeMxfp8InsertOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for QPadKvRopeMxfp8Insert {
+    type Spec = QPadKvRopeMxfp8InsertSpec;
 
-struct BuiltQPadKvRopeMxfp8InsertOp {
-    name: String,
-    kernel: QPadKvRopeMxfp8InsertKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltQPadKvRopeMxfp8InsertOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &QPadKvRopeMxfp8InsertKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, QPadKvRopeMxfp8InsertKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> QPadKvRopeMxfp8InsertKernelInput {
+        QPadKvRopeMxfp8InsertKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -95,7 +80,7 @@ pub struct NormRopeCast {
 pub fn fused_norm_rope_cast(name: &str, input: Tensor, launched_rows: RowCountSource, cast: &NormRopeCast, max_rows: u32) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let width = input_info.last_fixed_dimension().clone();
-    let description = FusedNormRopeCastOpDescription {
+    let description = FusedNormRopeCast {
         config: FusedNormRopeCastKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -115,41 +100,26 @@ pub fn fused_norm_rope_cast(name: &str, input: Tensor, launched_rows: RowCountSo
     dsl::record_op(name, Box::new(description), vec![input], vec![output], vec![])[0]
 }
 
-struct FusedNormRopeCastOpDescription {
+#[derive(Clone, Debug)]
+struct FusedNormRopeCast {
     config: FusedNormRopeCastKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for FusedNormRopeCastOpDescription {
-    fn fold_key(&self) -> String {
-        format!("fused_norm_rope_cast {:?} rows={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<FusedNormRopeCastSpec>(call_name, config.compute_dtype())?;
-        let kernel = FusedNormRopeCastKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltFusedNormRopeCastOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for FusedNormRopeCast {
+    type Spec = FusedNormRopeCastSpec;
 
-struct BuiltFusedNormRopeCastOp {
-    name: String,
-    kernel: FusedNormRopeCastKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltFusedNormRopeCastOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &FusedNormRopeCastKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, FusedNormRopeCastKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> FusedNormRopeCastKernelInput {
+        FusedNormRopeCastKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
 /// Reads contiguous keys from the paged cache: loaded_keys keys in segments of segment_tokens, dequantized to bf16 [loaded_keys, head_dim].
 pub fn paged_kv_cache_load(name: &str, loaded_keys: RowCountSource, head_dim: Dim, block_size: u32, segment_tokens: u32, cache_format: &str, max_keys: u32) -> Tensor {
-    let description = PagedKvCacheLoadOpDescription {
+    let description = PagedKvCacheLoad {
         config: PagedKvCacheLoadKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -164,41 +134,26 @@ pub fn paged_kv_cache_load(name: &str, loaded_keys: RowCountSource, head_dim: Di
     dsl::record_op(name, Box::new(description), vec![], vec![output], vec![])[0]
 }
 
-struct PagedKvCacheLoadOpDescription {
+#[derive(Clone, Debug)]
+struct PagedKvCacheLoad {
     config: PagedKvCacheLoadKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for PagedKvCacheLoadOpDescription {
-    fn fold_key(&self) -> String {
-        format!("paged_kv_cache_load {:?} rows={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<PagedKvCacheLoadSpec>(call_name, config.compute_dtype())?;
-        let kernel = PagedKvCacheLoadKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltPagedKvCacheLoadOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for PagedKvCacheLoad {
+    type Spec = PagedKvCacheLoadSpec;
 
-struct BuiltPagedKvCacheLoadOp {
-    name: String,
-    kernel: PagedKvCacheLoadKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltPagedKvCacheLoadOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &PagedKvCacheLoadKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, PagedKvCacheLoadKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> PagedKvCacheLoadKernelInput {
+        PagedKvCacheLoadKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
 /// Writes `rows` rows of kv to the paged cache.
 pub fn paged_kv_cache_store(name: &str, kv: Tensor, rows: RowCountSource, block_size: u32, cache_format: &str, max_rows: u32) {
-    let description = PagedKvCacheStoreOpDescription {
+    let description = PagedKvCacheStore {
         config: PagedKvCacheStoreKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -212,41 +167,26 @@ pub fn paged_kv_cache_store(name: &str, kv: Tensor, rows: RowCountSource, block_
     dsl::record_op(name, Box::new(description), vec![kv], vec![], vec![]);
 }
 
-struct PagedKvCacheStoreOpDescription {
+#[derive(Clone, Debug)]
+struct PagedKvCacheStore {
     config: PagedKvCacheStoreKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for PagedKvCacheStoreOpDescription {
-    fn fold_key(&self) -> String {
-        format!("paged_kv_cache_store {:?} rows={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<PagedKvCacheStoreSpec>(call_name, config.compute_dtype())?;
-        let kernel = PagedKvCacheStoreKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltPagedKvCacheStoreOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for PagedKvCacheStore {
+    type Spec = PagedKvCacheStoreSpec;
 
-struct BuiltPagedKvCacheStoreOp {
-    name: String,
-    kernel: PagedKvCacheStoreKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltPagedKvCacheStoreOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &PagedKvCacheStoreKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, PagedKvCacheStoreKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> PagedKvCacheStoreKernelInput {
+        PagedKvCacheStoreKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
 /// Each row's sliding-window indices [rows, window_size] (int32, held as Fp32 for their 4 bytes).
 pub fn expand_swa_index(name: &str, rows: RowCountSource, window_size: u32, max_rows: u32) -> Tensor {
-    let description = ExpandSwaIndexOpDescription {
+    let description = ExpandSwaIndex {
         config: ExpandSwaIndexKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), window_size, max_tokens_per_rank: max_rows },
         row_count_source: rows,
     };
@@ -254,42 +194,27 @@ pub fn expand_swa_index(name: &str, rows: RowCountSource, window_size: u32, max_
     dsl::record_op(name, Box::new(description), vec![], vec![output], vec![])[0]
 }
 
-struct ExpandSwaIndexOpDescription {
+#[derive(Clone, Debug)]
+struct ExpandSwaIndex {
     config: ExpandSwaIndexKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for ExpandSwaIndexOpDescription {
-    fn fold_key(&self) -> String {
-        format!("expand_swa_index {:?} rows={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<ExpandSwaIndexSpec>(call_name, config.compute_dtype())?;
-        let kernel = ExpandSwaIndexKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltExpandSwaIndexOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for ExpandSwaIndex {
+    type Spec = ExpandSwaIndexSpec;
 
-struct BuiltExpandSwaIndexOp {
-    name: String,
-    kernel: ExpandSwaIndexKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltExpandSwaIndexOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &ExpandSwaIndexKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, ExpandSwaIndexKernelInput { num_rows: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> ExpandSwaIndexKernelInput {
+        ExpandSwaIndexKernelInput { num_rows: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
 /// Compresses the prefill rows: merges [kv, score] by weight at the compression ratio and writes back the compressor state
 /// (state_size rows). Returns kv [rows, head_dim], with rows counted before compression.
 pub fn compress_state_prefill(name: &str, kv_score: Tensor, rows: RowCountSource, head_dim: Dim, compress_ratio: u32, state_size: u32, max_rows: u32) -> Tensor {
-    let description = CompressStatePrefillOpDescription {
+    let description = CompressStatePrefill {
         config: CompressStatePrefillKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -304,35 +229,20 @@ pub fn compress_state_prefill(name: &str, kv_score: Tensor, rows: RowCountSource
     dsl::record_op(name, Box::new(description), vec![kv_score], vec![output], vec![])[0]
 }
 
-struct CompressStatePrefillOpDescription {
+#[derive(Clone, Debug)]
+struct CompressStatePrefill {
     config: CompressStatePrefillKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for CompressStatePrefillOpDescription {
-    fn fold_key(&self) -> String {
-        format!("compress_state_prefill {:?} rows={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<CompressStatePrefillSpec>(call_name, config.compute_dtype())?;
-        let kernel = CompressStatePrefillKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltCompressStatePrefillOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for CompressStatePrefill {
+    type Spec = CompressStatePrefillSpec;
 
-struct BuiltCompressStatePrefillOp {
-    name: String,
-    kernel: CompressStatePrefillKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltCompressStatePrefillOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &CompressStatePrefillKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, CompressStatePrefillKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> CompressStatePrefillKernelInput {
+        CompressStatePrefillKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -345,7 +255,7 @@ pub struct CandidateBlocks {
 
 /// The valid length of each row's candidate blocks.
 pub fn candidate_compact_lens(name: &str, rows: RowCountSource, blocks: CandidateBlocks, max_rows: u32) -> Tensor {
-    let description = CandidateCompactLensOpDescription {
+    let description = CandidateCompactLens {
         config: CandidateCompactLensKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -359,35 +269,20 @@ pub fn candidate_compact_lens(name: &str, rows: RowCountSource, blocks: Candidat
     dsl::record_op(name, Box::new(description), vec![], vec![output], vec![])[0]
 }
 
-struct CandidateCompactLensOpDescription {
+#[derive(Clone, Debug)]
+struct CandidateCompactLens {
     config: CandidateCompactLensKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for CandidateCompactLensOpDescription {
-    fn fold_key(&self) -> String {
-        format!("candidate_compact_lens {:?} rows={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<CandidateCompactLensSpec>(call_name, config.compute_dtype())?;
-        let kernel = CandidateCompactLensKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltCandidateCompactLensOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for CandidateCompactLens {
+    type Spec = CandidateCompactLensSpec;
 
-struct BuiltCandidateCompactLensOp {
-    name: String,
-    kernel: CandidateCompactLensKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltCandidateCompactLensOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &CandidateCompactLensKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, CandidateCompactLensKernelInput { num_rows: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> CandidateCompactLensKernelInput {
+        CandidateCompactLensKernelInput { num_rows: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -475,7 +370,7 @@ impl BuiltOp for BuiltCandidateIndexRestoreOp {
 /// Concatenates the sliding-window and top-k indices into the [rows, window_size + topk] that attention reads.
 pub fn kv_index_cat(name: &str, topk_index: Tensor, rows: RowCountSource, window_size: u32, max_rows: u32) -> Tensor {
     let topk = dsl::tensor_info(topk_index).last_fixed_dimension().get();
-    let description = KvIndexCatOpDescription {
+    let description = KvIndexCat {
         config: KvIndexCatKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), window_size, topk, max_tokens_per_rank: max_rows },
         row_count_source: rows,
     };
@@ -483,34 +378,20 @@ pub fn kv_index_cat(name: &str, topk_index: Tensor, rows: RowCountSource, window
     dsl::record_op(name, Box::new(description), vec![topk_index], vec![output], vec![])[0]
 }
 
-struct KvIndexCatOpDescription {
+#[derive(Clone, Debug)]
+struct KvIndexCat {
     config: KvIndexCatKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for KvIndexCatOpDescription {
-    fn fold_key(&self) -> String {
-        format!("kv_index_cat {:?} rows={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for KvIndexCat {
+    type Spec = KvIndexCatSpec;
+
+    fn config(&self) -> &KvIndexCatKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<KvIndexCatSpec>(call_name, config.compute_dtype())?;
-        let kernel = KvIndexCatKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltKvIndexCatOp { name, kernel, row_count_source: self.row_count_source }))
+    fn input(&self, batch: &IterationBatch) -> KvIndexCatKernelInput {
+        KvIndexCatKernelInput { num_rows: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
-struct BuiltKvIndexCatOp {
-    name: String,
-    kernel: KvIndexCatKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltKvIndexCatOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, KvIndexCatKernelInput { num_rows: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-}

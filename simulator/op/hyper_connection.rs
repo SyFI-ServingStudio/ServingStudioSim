@@ -8,13 +8,13 @@ use std::marker::PhantomData;
 
 use kernel::kernels::engine::{Kernel, KernelSpec};
 use kernel::kernels::{
-    GroupedRmsNormKernel, GroupedRmsNormKernelConfig, GroupedRmsNormKernelInput, GroupedRmsNormSpec, HcCombineNormSpec, HcCombineSpec, HcGateMixSpec,
-    MhcRmsNormKernelConfig, MhcRmsNormKernelInput, ScaledSiluKernel, ScaledSiluKernelConfig, ScaledSiluKernelInput, ScaledSiluSpec,
+    GroupedRmsNormKernelConfig, GroupedRmsNormKernelInput, GroupedRmsNormSpec, HcCombineNormSpec, HcCombineSpec, HcGateMixSpec,
+    MhcRmsNormKernelConfig, MhcRmsNormKernelInput, ScaledSiluKernelConfig, ScaledSiluKernelInput, ScaledSiluSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::{eval_atomic_op, BuiltOp, OpDescription, SingleKernelOp};
 
 /// A sublayer output not yet written back to the residual stream.
 #[derive(Clone, Copy, Debug)]
@@ -59,7 +59,7 @@ pub fn grouped_rms_norm(name: &str, input: Tensor, weight: Tensor) -> Tensor {
     let info = dsl::tensor_info(input);
     let (group_count, group_width) = weight_groups(weight);
     assert_eq!(info.last_fixed_dimension().get(), group_count * group_width.get(), "{name}: the input must be group count · group width wide");
-    let op_description = GroupedRmsNormOpDescription {
+    let op_description = GroupedRmsNorm {
         config: GroupedRmsNormKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), hidden_size: group_width, num_groups: group_count, hidden_dtype: info.dtype },
         row_count_source: info.row_count_source(),
     };
@@ -70,7 +70,7 @@ pub fn grouped_rms_norm(name: &str, input: Tensor, weight: Tensor) -> Tensor {
 /// Divides the input by a constant, then applies SiLU. The constant does not affect the time, so it is not in the config.
 pub fn scaled_silu(name: &str, input: Tensor) -> Tensor {
     let info = dsl::tensor_info(input);
-    let op_description = ScaledSiluOpDescription {
+    let op_description = ScaledSilu {
         config: ScaledSiluKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), width: info.last_fixed_dimension().clone(), hidden_dtype: info.dtype },
         row_count_source: info.row_count_source(),
     };
@@ -137,66 +137,37 @@ where
     }
 }
 
-struct GroupedRmsNormOpDescription {
+#[derive(Clone, Debug)]
+struct GroupedRmsNorm {
     config: GroupedRmsNormKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for GroupedRmsNormOpDescription {
-    fn fold_key(&self) -> String {
-        format!("grouped_rms_norm {:?} num_tokens={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for GroupedRmsNorm {
+    type Spec = GroupedRmsNormSpec;
+
+    fn config(&self) -> &GroupedRmsNormKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<GroupedRmsNormSpec>(call_name, config.compute_dtype())?;
-        let kernel = GroupedRmsNormKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltGroupedRmsNormOp { name, kernel, row_count_source: self.row_count_source }))
+    fn input(&self, batch: &IterationBatch) -> GroupedRmsNormKernelInput {
+        GroupedRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
-struct BuiltGroupedRmsNormOp {
-    name: String,
-    kernel: GroupedRmsNormKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltGroupedRmsNormOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, GroupedRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-}
-
-struct ScaledSiluOpDescription {
+#[derive(Clone, Debug)]
+struct ScaledSilu {
     config: ScaledSiluKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for ScaledSiluOpDescription {
-    fn fold_key(&self) -> String {
-        format!("scaled_silu {:?} num_tokens={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for ScaledSilu {
+    type Spec = ScaledSiluSpec;
+
+    fn config(&self) -> &ScaledSiluKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<ScaledSiluSpec>(call_name, config.compute_dtype())?;
-        let kernel = ScaledSiluKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltScaledSiluOp { name, kernel, row_count_source: self.row_count_source }))
+    fn input(&self, batch: &IterationBatch) -> ScaledSiluKernelInput {
+        ScaledSiluKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
-struct BuiltScaledSiluOp {
-    name: String,
-    kernel: ScaledSiluKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltScaledSiluOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, ScaledSiluKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-}

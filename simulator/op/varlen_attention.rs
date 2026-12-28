@@ -3,12 +3,12 @@
 
 use kernel::bridge::DType;
 use kernel::kernels::{
-    Fa4VarlenAttentionKernel, Fa4VarlenAttentionKernelConfig, Fa4VarlenAttentionKernelInput, Fa4VarlenAttentionSpec, KvCacheAppendKernel, KvCacheAppendKernelConfig, KvCacheAppendKernelInput, KvCacheAppendSpec, RelBiasAttentionKernel, RelBiasAttentionKernelConfig, RelBiasAttentionKernelInput, RelBiasAttentionSpec,
+    Fa4VarlenAttentionKernelConfig, Fa4VarlenAttentionKernelInput, Fa4VarlenAttentionSpec, KvCacheAppendKernelConfig, KvCacheAppendKernelInput, KvCacheAppendSpec, RelBiasAttentionKernelConfig, RelBiasAttentionKernelInput, RelBiasAttentionSpec,
 };
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
+use kernel::Dim;
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription, PagedKvCache};
+use crate::{PagedKvCache, SingleKernelOp};
 
 /// The heads on one rank of an attention whose value head may be as wide as query/key's or not.
 #[derive(Clone, Debug)]
@@ -27,7 +27,7 @@ pub fn kv_cache_append(name: &str, key: Tensor, value: Tensor, heads: &VarlenAtt
     assert_eq!(key_info.last_fixed_dimension().get(), heads.kv_heads.get() * heads.head_dim.get(), "{name}: key must be kv_heads·head_dim wide");
     assert_eq!(value_info.last_fixed_dimension().get(), heads.kv_heads.get() * heads.value_head_dim.get(), "{name}: value must be kv_heads·value_head_dim wide");
     assert_eq!(key_info.shape[0], value_info.shape[0], "{name}: key and value must have the same row count");
-    let op_description = KvCacheAppendOpDescription {
+    let op_description = KvCacheAppend {
         config: KvCacheAppendKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -61,7 +61,7 @@ pub fn varlen_attention(name: &str, query: Tensor, heads: &VarlenAttentionHeads,
     uniform_decode_rows: RowCountSource) -> Tensor {
     let query_info = dsl::tensor_info(query);
     assert_eq!(query_info.last_fixed_dimension().get(), heads.query_heads.get() * heads.head_dim.get(), "{name}: query must be query_heads·head_dim wide");
-    let op_description = Fa4VarlenAttentionOpDescription {
+    let op_description = Fa4VarlenAttention {
         config: Fa4VarlenAttentionKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -93,7 +93,7 @@ pub fn rel_bias_attention(name: &str, query: Tensor, relative: Tensor, heads: &V
     let query_info = dsl::tensor_info(query);
     assert_eq!(query_info.last_fixed_dimension().get(), heads.query_heads.get() * heads.head_dim.get(), "{name}: query must be query_heads·head_dim wide");
     assert_eq!(heads.value_head_dim.get(), heads.head_dim.get(), "{name}: this kernel's value heads are as wide as its key heads");
-    let op_description = RelBiasAttentionOpDescription {
+    let op_description = RelBiasAttention {
         config: RelBiasAttentionKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -120,101 +120,57 @@ fn query_context_pairs(batch: &IterationBatch) -> Vec<(u32, u32)> {
     prefills.chain(batch.decode_requests.iter().map(|request| (request.query_len, request.kv_len))).collect()
 }
 
-struct KvCacheAppendOpDescription {
+#[derive(Clone, Debug)]
+struct KvCacheAppend {
     config: KvCacheAppendKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for KvCacheAppendOpDescription {
-    fn fold_key(&self) -> String {
-        format!("kv_cache_append {:?} num_tokens={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<KvCacheAppendSpec>(call_name, config.compute_dtype())?;
-        let kernel = KvCacheAppendKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltKvCacheAppendOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for KvCacheAppend {
+    type Spec = KvCacheAppendSpec;
 
-struct BuiltKvCacheAppendOp {
-    name: String,
-    kernel: KvCacheAppendKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltKvCacheAppendOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &KvCacheAppendKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> KvCacheAppendKernelInput {
         let rows = batch.resolve_row_count(self.row_count_source);
-        eval_atomic_op(&self.kernel, KvCacheAppendKernelInput { num_tokens: rows }, active, evaluator);
+        KvCacheAppendKernelInput { num_tokens: rows }
     }
 }
 
-struct Fa4VarlenAttentionOpDescription {
+#[derive(Clone, Debug)]
+struct Fa4VarlenAttention {
     config: Fa4VarlenAttentionKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for Fa4VarlenAttentionOpDescription {
-    fn fold_key(&self) -> String {
-        format!("fa4_varlen_attention {:?} padded_requests={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<Fa4VarlenAttentionSpec>(call_name, config.compute_dtype())?;
-        let kernel = Fa4VarlenAttentionKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltFa4VarlenAttentionOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for Fa4VarlenAttention {
+    type Spec = Fa4VarlenAttentionSpec;
 
-struct BuiltFa4VarlenAttentionOp {
-    name: String,
-    kernel: Fa4VarlenAttentionKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltFa4VarlenAttentionOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &Fa4VarlenAttentionKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> Fa4VarlenAttentionKernelInput {
         let rows = batch.resolve_row_count(self.row_count_source);
-        eval_atomic_op(&self.kernel, Fa4VarlenAttentionKernelInput { query_context_pairs: query_context_pairs(batch), padded_requests: rows }, active, evaluator);
+        Fa4VarlenAttentionKernelInput { query_context_pairs: query_context_pairs(batch), padded_requests: rows }
     }
 }
 
-struct RelBiasAttentionOpDescription {
+#[derive(Clone, Debug)]
+struct RelBiasAttention {
     config: RelBiasAttentionKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for RelBiasAttentionOpDescription {
-    fn fold_key(&self) -> String {
-        format!("rel_bias_attention {:?} padded_requests={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<RelBiasAttentionSpec>(call_name, config.compute_dtype())?;
-        let kernel = RelBiasAttentionKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltRelBiasAttentionOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for RelBiasAttention {
+    type Spec = RelBiasAttentionSpec;
 
-struct BuiltRelBiasAttentionOp {
-    name: String,
-    kernel: RelBiasAttentionKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltRelBiasAttentionOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &RelBiasAttentionKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> RelBiasAttentionKernelInput {
         let rows = batch.resolve_row_count(self.row_count_source);
-        eval_atomic_op(&self.kernel, RelBiasAttentionKernelInput { query_context_pairs: query_context_pairs(batch), padded_requests: rows }, active, evaluator);
+        RelBiasAttentionKernelInput { query_context_pairs: query_context_pairs(batch), padded_requests: rows }
     }
 }
+

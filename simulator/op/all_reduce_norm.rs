@@ -2,11 +2,11 @@
 //! limit ([`fused_all_reduce_norm_max_rows`]) the engine launches all-reduce and norm separately; models write that with `dsl::when`.
 
 use kernel::bridge::DType;
-use kernel::kernels::{AllReduceResidualRmsNormKernel, AllReduceResidualRmsNormKernelConfig, AllReduceResidualRmsNormKernelInput, AllReduceResidualRmsNormSpec};
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
+use kernel::kernels::{AllReduceResidualRmsNormKernelConfig, AllReduceResidualRmsNormKernelInput, AllReduceResidualRmsNormSpec};
+use kernel::Dim;
 use language::batch::{BatchPredicate, IterationBatch, RowCountSource};
 use language::dsl::{self, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, CommunicationGroup, OpDescription};
+use crate::{CommunicationGroup, SingleKernelOp};
 
 fn config(gpu_name: String, hidden: u32, dtype: DType, group: CommunicationGroup, fused_token_limit: Option<u32>) -> AllReduceResidualRmsNormKernelConfig {
     AllReduceResidualRmsNormKernelConfig {
@@ -33,7 +33,7 @@ pub fn all_reduce_residual_rms_norm(name: &str, partial: Tensor, residual: Tenso
     -> (Tensor, Tensor) {
     let partial_info = dsl::tensor_info(partial);
     let hidden = partial_info.last_fixed_dimension();
-    let op_description = AllReduceResidualRmsNormOpDescription {
+    let op_description = AllReduceResidualRmsNorm {
         config: config(dsl::gpu_name(), hidden.get(), partial_info.dtype, group, fused_token_limit),
         row_count_source: partial_info.row_count_source(),
     };
@@ -76,34 +76,20 @@ pub fn all_reduce_then_norm(names: &AllReduceNormNames, partial: Tensor, residua
         dsl::select(&runs_fused, fused_normed, normed, &format!("{fused}.selected_normed")))
 }
 
-struct AllReduceResidualRmsNormOpDescription {
+#[derive(Clone, Debug)]
+struct AllReduceResidualRmsNorm {
     config: AllReduceResidualRmsNormKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for AllReduceResidualRmsNormOpDescription {
-    fn fold_key(&self) -> String {
-        format!("all_reduce_residual_rms_norm {:?} num_tokens={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for AllReduceResidualRmsNorm {
+    type Spec = AllReduceResidualRmsNormSpec;
+
+    fn config(&self) -> &AllReduceResidualRmsNormKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<AllReduceResidualRmsNormSpec>(call_name, config.compute_dtype())?;
-        let kernel = AllReduceResidualRmsNormKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltAllReduceResidualRmsNormOp { name, kernel, row_count_source: self.row_count_source }))
+    fn input(&self, batch: &IterationBatch) -> AllReduceResidualRmsNormKernelInput {
+        AllReduceResidualRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
-struct BuiltAllReduceResidualRmsNormOp {
-    name: String,
-    kernel: AllReduceResidualRmsNormKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltAllReduceResidualRmsNormOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, AllReduceResidualRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-}

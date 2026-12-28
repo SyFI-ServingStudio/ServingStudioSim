@@ -12,14 +12,14 @@
 
 use kernel::bridge::DType;
 use kernel::kernels::{
-    ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, ElementwiseSpec, GdnCausalConvPrefillKernel, GdnCausalConvPrefillKernelConfig,
-    GdnCausalConvPrefillKernelInput, GdnCausalConvPrefillSpec, KdaChunkPrefillKernel, KdaChunkPrefillKernelConfig, KdaChunkPrefillKernelInput,
-    KdaChunkPrefillSpec, KdaChunkTrainBackwardKernel, KdaChunkTrainBackwardKernelConfig, KdaChunkTrainBackwardKernelInput, KdaChunkTrainBackwardSpec,
+    ElementwiseKernelConfig, ElementwiseKernelInput, ElementwiseSpec, GdnCausalConvPrefillKernelConfig,
+    GdnCausalConvPrefillKernelInput, GdnCausalConvPrefillSpec, KdaChunkPrefillKernelConfig, KdaChunkPrefillKernelInput,
+    KdaChunkPrefillSpec, KdaChunkTrainBackwardKernelConfig, KdaChunkTrainBackwardKernelInput, KdaChunkTrainBackwardSpec,
 };
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
+use kernel::Dim;
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::SingleKernelOp;
 use crate::kda::{check_core_inputs, state_heads};
 
 /// Tokens per segment: local tokens / segments (the two zigzag blocks are equally long).
@@ -42,7 +42,7 @@ pub fn kda_segment_state_shape(segments_per_rank: u32, num_heads: &Dim, head_dim
 /// `gdn_causal_conv_prefill`, one varlen launch: batch_size = segments, sequence_length = tokens per segment. Returns [Tokens, channels].
 pub fn short_conv_train(name: &str, input: Tensor, kernel_size: Dim, segments_per_rank: u32) -> Tensor {
     let input_info = dsl::tensor_info(input);
-    let op_description = ShortConvTrainOpDescription {
+    let op_description = ShortConvTrain {
         config: GdnCausalConvPrefillKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -60,41 +60,24 @@ pub fn short_conv_train(name: &str, input: Tensor, kernel_size: Dim, segments_pe
     dsl::record_op(name, Box::new(op_description), vec![input], vec![output], vec![])[0]
 }
 
-struct ShortConvTrainOpDescription {
+#[derive(Clone, Debug)]
+struct ShortConvTrain {
     config: GdnCausalConvPrefillKernelConfig,
     row_count_source: RowCountSource,
     segments_per_rank: u32,
 }
 
-impl OpDescription for ShortConvTrainOpDescription {
-    fn fold_key(&self) -> String {
-        format!("gdn_causal_conv_prefill {:?} rows={:?} segments={}", self.config, self.row_count_source, self.segments_per_rank)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<GdnCausalConvPrefillSpec>(call_name, config.compute_dtype())?;
-        let kernel = GdnCausalConvPrefillKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltShortConvTrainOp { name, kernel, row_count_source: self.row_count_source, segments_per_rank: self.segments_per_rank }))
-    }
-}
+impl SingleKernelOp for ShortConvTrain {
+    type Spec = GdnCausalConvPrefillSpec;
 
-struct BuiltShortConvTrainOp {
-    name: String,
-    kernel: GdnCausalConvPrefillKernel,
-    row_count_source: RowCountSource,
-    segments_per_rank: u32,
-}
-
-impl BuiltOp for BuiltShortConvTrainOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &GdnCausalConvPrefillKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let input = GdnCausalConvPrefillKernelInput {
+    fn input(&self, batch: &IterationBatch) -> GdnCausalConvPrefillKernelInput {
+        GdnCausalConvPrefillKernelInput {
             batch_size: self.segments_per_rank,
             sequence_length: segment_length(batch, self.row_count_source, self.segments_per_rank),
-        };
-        eval_atomic_op(&self.kernel, input, active, evaluator);
+        }
     }
 }
 
@@ -116,7 +99,7 @@ pub fn kda_chunk_train_forward(name: &str, query: Tensor, key: Tensor, value: Te
     assert_eq!(width.get() % num_heads.get(), 0, "{name}: query width {} is not a multiple of the head count {}", width.get(), num_heads.get());
     let head_dim = width / num_heads.clone();
     check_core_inputs(name, &[query, key, value, gate], beta, &num_heads, &head_dim);
-    let op_description = KdaChunkTrainForwardOpDescription {
+    let op_description = KdaChunkTrainForward {
         config: KdaChunkPrefillKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -137,42 +120,25 @@ pub fn kda_chunk_train_forward(name: &str, query: Tensor, key: Tensor, value: Te
     (written[0], written[1])
 }
 
-struct KdaChunkTrainForwardOpDescription {
+#[derive(Clone, Debug)]
+struct KdaChunkTrainForward {
     config: KdaChunkPrefillKernelConfig,
     row_count_source: RowCountSource,
     segments_per_rank: u32,
 }
 
-impl OpDescription for KdaChunkTrainForwardOpDescription {
-    fn fold_key(&self) -> String {
-        format!("kda_chunk_prefill {:?} rows={:?} segments={}", self.config, self.row_count_source, self.segments_per_rank)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<KdaChunkPrefillSpec>(call_name, config.compute_dtype())?;
-        let kernel = KdaChunkPrefillKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltKdaChunkTrainForwardOp { name, kernel, row_count_source: self.row_count_source, segments_per_rank: self.segments_per_rank }))
-    }
-}
+impl SingleKernelOp for KdaChunkTrainForward {
+    type Spec = KdaChunkPrefillSpec;
 
-struct BuiltKdaChunkTrainForwardOp {
-    name: String,
-    kernel: KdaChunkPrefillKernel,
-    row_count_source: RowCountSource,
-    segments_per_rank: u32,
-}
-
-impl BuiltOp for BuiltKdaChunkTrainForwardOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &KdaChunkPrefillKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let input = KdaChunkPrefillKernelInput {
+    fn input(&self, batch: &IterationBatch) -> KdaChunkPrefillKernelInput {
+        KdaChunkPrefillKernelInput {
             num_tokens: batch.resolve_row_count(self.row_count_source),
             max_sequence_length: segment_length(batch, self.row_count_source, self.segments_per_rank),
             num_decode_sequences: 0,
-        };
-        eval_atomic_op(&self.kernel, input, active, evaluator);
+        }
     }
 }
 
@@ -186,7 +152,7 @@ pub fn kda_prefix_correction(name: &str, chunk_output: Tensor, query: Tensor, ga
     let output_info = dsl::tensor_info(chunk_output);
     let width = output_info.last_fixed_dimension().clone();
     let bytes = Dim::param("bytes", output_info.dtype.size_bytes());
-    let op_description = KdaRowwiseOpDescription {
+    let op_description = KdaRowwise {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -209,7 +175,7 @@ pub fn kda_prefix_correction_backward(name: &str, output_grad: Tensor, query: Te
     let gradient_info = dsl::tensor_info(output_grad);
     let width = gradient_info.last_fixed_dimension().clone();
     let bytes = Dim::param("bytes", gradient_info.dtype.size_bytes());
-    let op_description = KdaRowwiseOpDescription {
+    let op_description = KdaRowwise {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -226,38 +192,23 @@ pub fn kda_prefix_correction_backward(name: &str, output_grad: Tensor, query: Te
     (written[0], written[1])
 }
 
-struct KdaRowwiseOpDescription {
+#[derive(Clone, Debug)]
+struct KdaRowwise {
     config: ElementwiseKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for KdaRowwiseOpDescription {
+impl SingleKernelOp for KdaRowwise {
+    type Spec = ElementwiseSpec;
+
+    fn config(&self) -> &ElementwiseKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> ElementwiseKernelInput {
+        ElementwiseKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
+    }
     fn approximation(&self) -> Option<dsl::Approximation> {
         Some(dsl::ONLY_BYTES_KNOWN)
-    }
-    fn fold_key(&self) -> String {
-        format!("elementwise {:?} num_tokens={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<ElementwiseSpec>(call_name, config.compute_dtype())?;
-        let kernel = ElementwiseKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltKdaRowwiseOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
-
-struct BuiltKdaRowwiseOp {
-    name: String,
-    kernel: ElementwiseKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltKdaRowwiseOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, ElementwiseKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
     }
 }
 
@@ -275,7 +226,7 @@ pub fn kda_chunk_train_backward(name: &str, output_grad: Tensor, query: Tensor, 
     let (num_heads, head_dim) = state_heads(name, gathered_state_grads);
     check_core_inputs(name, &[query, key, value, gate], beta, &num_heads, &head_dim);
     let width = num_heads.clone() * head_dim.clone();
-    let op_description = KdaChunkTrainBackwardOpDescription {
+    let op_description = KdaChunkTrainBackward {
         config: KdaChunkTrainBackwardKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -293,40 +244,24 @@ pub fn kda_chunk_train_backward(name: &str, output_grad: Tensor, query: Tensor, 
     packed
 }
 
-struct KdaChunkTrainBackwardOpDescription {
+#[derive(Clone, Debug)]
+struct KdaChunkTrainBackward {
     config: KdaChunkTrainBackwardKernelConfig,
     row_count_source: RowCountSource,
     segments_per_rank: u32,
 }
 
-impl OpDescription for KdaChunkTrainBackwardOpDescription {
-    fn fold_key(&self) -> String {
-        format!("kda_chunk_train_backward {:?} rows={:?} segments={}", self.config, self.row_count_source, self.segments_per_rank)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<KdaChunkTrainBackwardSpec>(call_name, config.compute_dtype())?;
-        let kernel = KdaChunkTrainBackwardKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltKdaChunkTrainBackwardOp { name, kernel, row_count_source: self.row_count_source, segments_per_rank: self.segments_per_rank }))
-    }
-}
+impl SingleKernelOp for KdaChunkTrainBackward {
+    type Spec = KdaChunkTrainBackwardSpec;
 
-struct BuiltKdaChunkTrainBackwardOp {
-    name: String,
-    kernel: KdaChunkTrainBackwardKernel,
-    row_count_source: RowCountSource,
-    segments_per_rank: u32,
-}
-
-impl BuiltOp for BuiltKdaChunkTrainBackwardOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &KdaChunkTrainBackwardKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let input = KdaChunkTrainBackwardKernelInput {
+    fn input(&self, batch: &IterationBatch) -> KdaChunkTrainBackwardKernelInput {
+        KdaChunkTrainBackwardKernelInput {
             num_sequences: self.segments_per_rank,
             sequence_length: segment_length(batch, self.row_count_source, self.segments_per_rank),
-        };
-        eval_atomic_op(&self.kernel, input, active, evaluator);
+        }
     }
 }
+

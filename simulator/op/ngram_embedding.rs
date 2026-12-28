@@ -2,15 +2,15 @@
 //! also serves the vocabulary embedding: it gathers rows from a large table whose row count and location are in its config.
 
 use kernel::kernels::{
-    EmbeddingRowGatherKernel, EmbeddingRowGatherKernelConfig, EmbeddingRowGatherKernelInput, EmbeddingRowGatherSpec, PleGateKernel, PleGateKernelConfig, PleGateKernelInput,
-    PleGateSpec, PleNgramIdsKernel, PleNgramIdsKernelConfig, PleNgramIdsKernelInput, PleNgramIdsSpec, PleShortConvKernel, PleShortConvKernelConfig, PleShortConvKernelInput,
+    EmbeddingRowGatherKernelConfig, EmbeddingRowGatherKernelInput, EmbeddingRowGatherSpec, PleGateKernelConfig, PleGateKernelInput,
+    PleGateSpec, PleNgramIdsKernelConfig, PleNgramIdsKernelInput, PleNgramIdsSpec, PleShortConvKernelConfig, PleShortConvKernelInput,
     PleShortConvSpec,
 };
 use kernel::bridge::DType;
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
+use kernel::Dim;
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::SingleKernelOp;
 
 /// A large table gathered by row. table is [table rows, head_dim]; a token takes `heads` rows.
 #[derive(Clone, Debug)]
@@ -26,7 +26,7 @@ pub fn embedding_row_gather(name: &str, row_ids: Tensor, source: &RowGatherTable
     let (id_info, table_info) = (dsl::tensor_info(row_ids), dsl::tensor_info(source.table));
     assert_eq!(id_info.last_fixed_dimension().get(), source.heads, "{name}: every token must have {} row indices", source.heads);
     let head_dim = table_info.last_fixed_dimension().clone();
-    let op_description = EmbeddingRowGatherOpDescription {
+    let op_description = EmbeddingRowGather {
         config: EmbeddingRowGatherKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -47,7 +47,7 @@ pub fn embedding_row_gather(name: &str, row_ids: Tensor, source: &RowGatherTable
 /// indices, held as Fp32 for their 4 bytes).
 pub fn ple_ngram_ids(name: &str, token_ids: Tensor, requests: RowCountSource, context_length: u32, heads_per_ngram: u32) -> Tensor {
     let info = dsl::tensor_info(token_ids);
-    let op_description = PleNgramIdsOpDescription {
+    let op_description = PleNgramIds {
         config: PleNgramIdsKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), ngram_context_len: context_length, heads_per_ngram },
         row_count_source: info.row_count_source(),
         requests,
@@ -62,7 +62,7 @@ pub fn ple_gate(name: &str, key: Tensor, value: Tensor, streams: Tensor, stream_
     let (info, hidden) = (dsl::tensor_info(streams), value.last_dim());
     dsl::expect_shape(name, key, &info.shape);
     assert_eq!(info.last_fixed_dimension().get(), stream_count * hidden.get(), "{name}: the streams must be stream_count·hidden wide");
-    let op_description = PleGateOpDescription {
+    let op_description = PleGate {
         config: PleGateKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), hidden_size: hidden.get(), hc_mult: stream_count, dtype: info.dtype },
         row_count_source: info.row_count_source(),
     };
@@ -85,7 +85,7 @@ pub fn ple_short_conv(name: &str, input: Tensor, streams: Tensor, state: Tensor,
     let info = dsl::tensor_info(input);
     let state_length = state.last_dim().get();
     assert_eq!(state_length % dilation, 0, "{name}: history length {state_length} must be (kernel_size-1)·dilation");
-    let op_description = PleShortConvOpDescription {
+    let op_description = PleShortConv {
         config: PleShortConvKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -100,134 +100,72 @@ pub fn ple_short_conv(name: &str, input: Tensor, streams: Tensor, state: Tensor,
     dsl::record_op(name, Box::new(op_description), vec![input, streams, state], vec![], vec![streams, state]);
 }
 
-struct EmbeddingRowGatherOpDescription {
+#[derive(Clone, Debug)]
+struct EmbeddingRowGather {
     config: EmbeddingRowGatherKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for EmbeddingRowGatherOpDescription {
-    fn fold_key(&self) -> String {
-        format!("embedding_row_gather {:?} num_tokens={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for EmbeddingRowGather {
+    type Spec = EmbeddingRowGatherSpec;
+
+    fn config(&self) -> &EmbeddingRowGatherKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<EmbeddingRowGatherSpec>(call_name, config.compute_dtype())?;
-        let kernel = EmbeddingRowGatherKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltEmbeddingRowGatherOp { name, kernel, row_count_source: self.row_count_source }))
+    fn input(&self, batch: &IterationBatch) -> EmbeddingRowGatherKernelInput {
+        EmbeddingRowGatherKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
-struct BuiltEmbeddingRowGatherOp {
-    name: String,
-    kernel: EmbeddingRowGatherKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltEmbeddingRowGatherOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, EmbeddingRowGatherKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-}
-
-struct PleNgramIdsOpDescription {
+#[derive(Clone, Debug)]
+struct PleNgramIds {
     config: PleNgramIdsKernelConfig,
     row_count_source: RowCountSource,
     requests: RowCountSource,
 }
 
-impl OpDescription for PleNgramIdsOpDescription {
-    fn fold_key(&self) -> String {
-        format!("ple_ngram_ids {:?} num_tokens={:?} num_reqs={:?}", self.config, self.row_count_source, self.requests)
+impl SingleKernelOp for PleNgramIds {
+    type Spec = PleNgramIdsSpec;
+
+    fn config(&self) -> &PleNgramIdsKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<PleNgramIdsSpec>(call_name, config.compute_dtype())?;
-        let kernel = PleNgramIdsKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltPleNgramIdsOp { name, kernel, row_count_source: self.row_count_source, requests: self.requests }))
+    fn input(&self, batch: &IterationBatch) -> PleNgramIdsKernelInput {
+        PleNgramIdsKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source), num_reqs: batch.resolve_row_count(self.requests) }
     }
 }
 
-struct BuiltPleNgramIdsOp {
-    name: String,
-    kernel: PleNgramIdsKernel,
-    row_count_source: RowCountSource,
-    requests: RowCountSource,
-}
-
-impl BuiltOp for BuiltPleNgramIdsOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let input = PleNgramIdsKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source), num_reqs: batch.resolve_row_count(self.requests) };
-        eval_atomic_op(&self.kernel, input, active, evaluator);
-    }
-}
-
-struct PleGateOpDescription {
+#[derive(Clone, Debug)]
+struct PleGate {
     config: PleGateKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for PleGateOpDescription {
-    fn fold_key(&self) -> String {
-        format!("ple_gate {:?} num_tokens={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for PleGate {
+    type Spec = PleGateSpec;
+
+    fn config(&self) -> &PleGateKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<PleGateSpec>(call_name, config.compute_dtype())?;
-        let kernel = PleGateKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltPleGateOp { name, kernel, row_count_source: self.row_count_source }))
+    fn input(&self, batch: &IterationBatch) -> PleGateKernelInput {
+        PleGateKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
-struct BuiltPleGateOp {
-    name: String,
-    kernel: PleGateKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltPleGateOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, PleGateKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-}
-
-struct PleShortConvOpDescription {
+#[derive(Clone, Debug)]
+struct PleShortConv {
     config: PleShortConvKernelConfig,
     launch: PleShortConvRequests,
 }
 
-impl OpDescription for PleShortConvOpDescription {
-    fn fold_key(&self) -> String {
-        format!("ple_short_conv {:?} {:?}", self.config, self.launch)
+impl SingleKernelOp for PleShortConv {
+    type Spec = PleShortConvSpec;
+
+    fn config(&self) -> &PleShortConvKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<PleShortConvSpec>(call_name, config.compute_dtype())?;
-        let kernel = PleShortConvKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltPleShortConvOp { name, kernel, launch: self.launch }))
+    fn input(&self, batch: &IterationBatch) -> PleShortConvKernelInput {
+        PleShortConvKernelInput { batch_size: batch.resolve_row_count(self.launch.requests), query_len: batch.resolve_row_count(self.launch.tokens_per_request) }
     }
 }
 
-struct BuiltPleShortConvOp {
-    name: String,
-    kernel: PleShortConvKernel,
-    launch: PleShortConvRequests,
-}
-
-impl BuiltOp for BuiltPleShortConvOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let input = PleShortConvKernelInput { batch_size: batch.resolve_row_count(self.launch.requests), query_len: batch.resolve_row_count(self.launch.tokens_per_request) };
-        eval_atomic_op(&self.kernel, input, active, evaluator);
-    }
-}

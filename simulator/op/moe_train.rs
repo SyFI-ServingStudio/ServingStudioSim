@@ -12,15 +12,15 @@
 use kernel::bridge::DType;
 use kernel::kernels::moe_alltoall::MoeAlltoallDirection;
 use kernel::kernels::{
-    GroupedGemmKernelConfig, GroupedGemmWgradKernel, GroupedGemmWgradKernelConfig,
+    GroupedGemmKernelConfig, GroupedGemmWgradKernelConfig,
     GroupedGemmWgradKernelInput, GroupedGemmWgradSpec,
 };
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
+use kernel::Dim;
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use crate::grouped_gemm::GroupedGemmOpDescription;
 use crate::moe_alltoall::{ExpertAlltoall, MoeAlltoallOpDescription, WireRows};
-use crate::{eval_atomic_op, BuiltOp, CommunicationGroup, OpDescription};
+use crate::{CommunicationGroup, SingleKernelOp};
 
 /// The EP deployment for training: the EP group, the routing rule, and the load distribution of this rank's local experts.
 #[derive(Clone, Debug)]
@@ -185,7 +185,7 @@ pub fn grouped_gemm_wgrad(name: &str, output_grad: Tensor, input: Tensor, expert
     assert_eq!(row_count_source, input_row_count_source, "{name}: the output gradient and the input have different row counts");
     let dtype = dsl::tensor_info(input).dtype;
     let local_experts = expert_parallel.local_ppm.len() as u32;
-    let op_description = GroupedGemmWgradOpDescription {
+    let op_description = GroupedGemmWgrad {
         config: GroupedGemmWgradKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -205,37 +205,22 @@ pub fn grouped_gemm_wgrad(name: &str, output_grad: Tensor, input: Tensor, expert
     dsl::record_op(name, Box::new(op_description), vec![output_grad, input], vec![output], vec![])[0]
 }
 
-struct GroupedGemmWgradOpDescription {
+#[derive(Clone, Debug)]
+struct GroupedGemmWgrad {
     config: GroupedGemmWgradKernelConfig,
     row_count_source: RowCountSource,
     expert_parallel: ExpertParallelTraining,
 }
 
-impl OpDescription for GroupedGemmWgradOpDescription {
-    fn fold_key(&self) -> String {
-        format!("grouped_gemm_wgrad {:?} rows={:?} ep={}", self.config, self.row_count_source, self.expert_parallel.group.rank_count)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<GroupedGemmWgradSpec>(call_name, config.compute_dtype())?;
-        let kernel = GroupedGemmWgradKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltGroupedGemmWgradOp { name, kernel, row_count_source: self.row_count_source, expert_parallel: self.expert_parallel.clone() }))
-    }
-}
+impl SingleKernelOp for GroupedGemmWgrad {
+    type Spec = GroupedGemmWgradSpec;
 
-struct BuiltGroupedGemmWgradOp {
-    name: String,
-    kernel: GroupedGemmWgradKernel,
-    row_count_source: RowCountSource,
-    expert_parallel: ExpertParallelTraining,
-}
-
-impl BuiltOp for BuiltGroupedGemmWgradOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &GroupedGemmWgradKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> GroupedGemmWgradKernelInput {
         let global_expert_selections = self.expert_parallel.global_expert_selections(batch.resolve_row_count(self.row_count_source));
-        eval_atomic_op(&self.kernel, GroupedGemmWgradKernelInput { global_expert_selections }, active, evaluator);
+        GroupedGemmWgradKernelInput { global_expert_selections }
     }
 }
+

@@ -7,16 +7,15 @@ use kernel::expert_demand::ExpertDemand;
 use kernel::expert_placement::SlotPlacement;
 use kernel::kernels::mega_moe::profiled_ep_size;
 use kernel::kernels::{
-    MegaGateKernel, MegaGateKernelConfig, MegaGateKernelInput, MegaGateSpec, MegaMoeKernel, MegaMoeKernelConfig, MegaMoeKernelInput, MegaMoeSpec,
-    MegaMoeRelu2PostnormKernel, MegaMoeRelu2PostnormKernelConfig, MegaMoeRelu2PostnormKernelInput, MegaMoeRelu2PostnormSpec, MoeFusedTopkKernel,
-    MoeFusedTopkKernelConfig, MoeFusedTopkKernelInput, MoeFusedTopkSpec,
+    MegaGateKernelConfig, MegaGateKernelInput, MegaGateSpec, MegaMoeKernel, MegaMoeKernelConfig, MegaMoeKernelInput, MegaMoeSpec,
+    MegaMoeRelu2PostnormKernelConfig, MegaMoeRelu2PostnormKernelInput, MegaMoeRelu2PostnormSpec, MoeFusedTopkKernelConfig, MoeFusedTopkKernelInput, MoeFusedTopkSpec,
 };
 use kernel::LeafMetrics;
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::OpMath;
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::{BuiltOp, OpDescription, SingleKernelOp};
 
 /// A MoE layer on one EP group: how experts are placed and selected, and the requests' expert distribution.
 #[derive(Clone, Debug)]
@@ -47,7 +46,7 @@ impl ExpertGroup {
 pub fn mega_gate(name: &str, hidden: Tensor, weight: Tensor, experts: &ExpertGroup) -> Tensor {
     let hidden_info = dsl::tensor_info(hidden);
     dsl::expect_shape(name, weight, &[Extent::Fixed(Dim::lit(experts.num_experts)), Extent::Fixed(hidden_info.last_fixed_dimension().clone())]);
-    let description = MegaGateOpDescription {
+    let description = MegaGate {
         config: MegaGateKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -66,35 +65,20 @@ pub fn mega_gate(name: &str, hidden: Tensor, weight: Tensor, experts: &ExpertGro
     dsl::record_op(name, Box::new(description), vec![hidden, weight], vec![output], vec![])[0]
 }
 
-struct MegaGateOpDescription {
+#[derive(Clone, Debug)]
+struct MegaGate {
     config: MegaGateKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for MegaGateOpDescription {
-    fn fold_key(&self) -> String {
-        format!("mega_gate {:?} row_count_source={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MegaGateSpec>(call_name, config.compute_dtype())?;
-        let kernel = MegaGateKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMegaGateOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for MegaGate {
+    type Spec = MegaGateSpec;
 
-struct BuiltMegaGateOp {
-    name: String,
-    kernel: MegaGateKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltMegaGateOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &MegaGateKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, MegaGateKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> MegaGateKernelInput {
+        MegaGateKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -216,7 +200,7 @@ impl BuiltOp for BuiltMegaMoeOp {
 /// "expert_ids". profiled_dtype is the logits dtype the L1 rows were measured with.
 pub fn moe_fused_topk(name: &str, router_logits: Tensor, experts_per_token: u32, profiled_dtype: DType) -> Tensor {
     let logits_info = dsl::tensor_info(router_logits);
-    let description = MoeFusedTopkOpDescription {
+    let description = MoeFusedTopk {
         config: MoeFusedTopkKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -233,35 +217,20 @@ pub fn moe_fused_topk(name: &str, router_logits: Tensor, experts_per_token: u32,
     selected
 }
 
-struct MoeFusedTopkOpDescription {
+#[derive(Clone, Debug)]
+struct MoeFusedTopk {
     config: MoeFusedTopkKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for MoeFusedTopkOpDescription {
-    fn fold_key(&self) -> String {
-        format!("moe_fused_topk {:?} row_count_source={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MoeFusedTopkSpec>(call_name, config.compute_dtype())?;
-        let kernel = MoeFusedTopkKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMoeFusedTopkOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for MoeFusedTopk {
+    type Spec = MoeFusedTopkSpec;
 
-struct BuiltMoeFusedTopkOp {
-    name: String,
-    kernel: MoeFusedTopkKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltMoeFusedTopkOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &MoeFusedTopkKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, MoeFusedTopkKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> MoeFusedTopkKernelInput {
+        MoeFusedTopkKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -279,7 +248,7 @@ pub fn mega_moe_relu2_postnorm(name: &str, activations: Tensor, shared_activatio
     shared: &Relu2SharedExperts, experts: &ExpertGroup) -> Tensor {
     let (activation_info, shared_info) = (dsl::tensor_info(activations), dsl::tensor_info(shared_activations));
     dsl::expect_shape(name, shared_activations, &activation_info.shape);
-    let description = MegaMoeRelu2PostnormOpDescription {
+    let description = MegaMoeRelu2Postnorm {
         config: MegaMoeRelu2PostnormKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -304,34 +273,20 @@ pub fn mega_moe_relu2_postnorm(name: &str, activations: Tensor, shared_activatio
     dsl::record_op(name, Box::new(description), reads, vec![output], vec![])[0]
 }
 
-struct MegaMoeRelu2PostnormOpDescription {
+#[derive(Clone, Debug)]
+struct MegaMoeRelu2Postnorm {
     config: MegaMoeRelu2PostnormKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for MegaMoeRelu2PostnormOpDescription {
-    fn fold_key(&self) -> String {
-        format!("mega_moe_relu2_postnorm {:?} row_count_source={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for MegaMoeRelu2Postnorm {
+    type Spec = MegaMoeRelu2PostnormSpec;
+
+    fn config(&self) -> &MegaMoeRelu2PostnormKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MegaMoeRelu2PostnormSpec>(call_name, config.compute_dtype())?;
-        let kernel = MegaMoeRelu2PostnormKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMegaMoeRelu2PostnormOp { name, kernel, row_count_source: self.row_count_source }))
+    fn input(&self, batch: &IterationBatch) -> MegaMoeRelu2PostnormKernelInput {
+        MegaMoeRelu2PostnormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
-struct BuiltMegaMoeRelu2PostnormOp {
-    name: String,
-    kernel: MegaMoeRelu2PostnormKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltMegaMoeRelu2PostnormOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, MegaMoeRelu2PostnormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-}

@@ -4,11 +4,11 @@
 
 use kernel::bridge::DType;
 use kernel::kernels::compressed_sparse_mla_rope_cast::prefill_chunk_plan;
-use kernel::kernels::{CompressedSparseMlaRopeCastKernel, CompressedSparseMlaRopeCastKernelConfig, CompressedSparseMlaRopeCastKernelInput, CompressedSparseMlaRopeCastSpec, SparseMlaNormRopeCastPrefillKernel, SparseMlaNormRopeCastPrefillKernelConfig, SparseMlaNormRopeCastPrefillKernelInput, SparseMlaNormRopeCastPrefillSpec};
+use kernel::kernels::{CompressedSparseMlaRopeCastKernel, CompressedSparseMlaRopeCastKernelConfig, CompressedSparseMlaRopeCastKernelInput, CompressedSparseMlaRopeCastSpec, SparseMlaNormRopeCastPrefillKernelConfig, SparseMlaNormRopeCastPrefillKernelInput, SparseMlaNormRopeCastPrefillSpec};
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge, Probe};
 use language::batch::IterationBatch;
 use language::dsl::{self, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription, SlotLaunches};
+use crate::{BuiltOp, OpDescription, SlotLaunches, SingleKernelOp};
 
 /// Attention geometry and the formats of the two caches. The head count follows from the query width.
 #[derive(Clone, Debug)]
@@ -154,7 +154,7 @@ impl BuiltOp for BuiltCompressedSparseMlaOp {
 pub fn sparse_mla_norm_rope_cast_prefill(name: &str, query: Tensor, kv: &[Tensor], index: Option<Tensor>, attention: &WindowedSparseMla, value_groups: u32,
     max_rows: u32, max_context: u32, output: Tensor) {
     check_output(name, query, attention, output);
-    let description = SparseMlaNormRopeCastPrefillOpDescription {
+    let description = SparseMlaNormRopeCastPrefill {
         config: SparseMlaNormRopeCastPrefillKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -179,32 +179,19 @@ pub fn sparse_mla_norm_rope_cast_prefill(name: &str, query: Tensor, kv: &[Tensor
     dsl::record_op(name, Box::new(description), reads, vec![], vec![output]);
 }
 
-struct SparseMlaNormRopeCastPrefillOpDescription {
+#[derive(Clone, Debug)]
+struct SparseMlaNormRopeCastPrefill {
     config: SparseMlaNormRopeCastPrefillKernelConfig,
 }
 
-impl OpDescription for SparseMlaNormRopeCastPrefillOpDescription {
-    fn fold_key(&self) -> String {
-        format!("sparse_mla_norm_rope_cast_prefill {:?}", self.config)
+impl SingleKernelOp for SparseMlaNormRopeCastPrefill {
+    type Spec = SparseMlaNormRopeCastPrefillSpec;
+
+    fn config(&self) -> &SparseMlaNormRopeCastPrefillKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<SparseMlaNormRopeCastPrefillSpec>(call_name, config.compute_dtype())?;
-        let kernel = SparseMlaNormRopeCastPrefillKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltSparseMlaNormRopeCastPrefillOp { name, kernel }))
+    fn input(&self, batch: &IterationBatch) -> SparseMlaNormRopeCastPrefillKernelInput {
+        SparseMlaNormRopeCastPrefillKernelInput { query_context_pairs: query_context_pairs(batch) }
     }
 }
 
-struct BuiltSparseMlaNormRopeCastPrefillOp {
-    name: String,
-    kernel: SparseMlaNormRopeCastPrefillKernel,
-}
-
-impl BuiltOp for BuiltSparseMlaNormRopeCastPrefillOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, SparseMlaNormRopeCastPrefillKernelInput { query_context_pairs: query_context_pairs(batch) }, active, evaluator);
-    }
-}

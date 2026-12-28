@@ -8,8 +8,8 @@ use kernel::bridge::DType;
 use kernel::kernels::moe_ep_all_gather::MoeEpCollectiveKernelInput;
 use kernel::kernels::{
     AllReduceFusionKernel, AllReduceFusionKernelConfig, AllReduceFusionKernelInput, AllReduceFusionSpec, AllReduceKernel, AllReduceKernelConfig,
-    AllReduceKernelInput, AllReduceSpec, CuteGemmRsKernel, CuteGemmRsKernelConfig, CuteGemmRsKernelInput, CuteGemmRsSpec, FixedCollectiveKernel,
-    FixedCollectiveKernelConfig, FixedCollectiveKernelInput, FixedCollectiveOp, FixedCollectiveSpec, FusedAgGemmKernel, FusedAgGemmKernelConfig,
+    AllReduceKernelInput, AllReduceSpec, CuteGemmRsKernelConfig, CuteGemmRsKernelInput, CuteGemmRsSpec, FixedCollectiveKernel,
+    FixedCollectiveKernelConfig, FixedCollectiveKernelInput, FixedCollectiveOp, FixedCollectiveSpec, FusedAgGemmKernelConfig,
     FusedAgGemmKernelInput, FusedAgGemmSpec, MoeEpReduceScatterKernel, MoeEpReduceScatterKernelConfig, MoeEpReduceScatterSpec, RowAllGatherKernel,
     RowAllGatherKernelConfig, RowAllGatherSpec,
 };
@@ -19,7 +19,7 @@ use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Approximation, Extent, NewOutput, Tensor};
 use crate::communication::{mnnvl_all_reduce_workspace, CommunicationGroup};
 use crate::moe_ep::ExpertParallelGroup;
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::{eval_atomic_op, BuiltOp, OpDescription, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceQuery};
 
 /// How many rows each rank contributes to a communication.
@@ -202,7 +202,7 @@ pub fn fused_all_gather_gemm(name: &str, shard: Tensor, weight: Tensor, padded_r
     let (shard_info, weight_info) = (dsl::tensor_info(shard), dsl::tensor_info(weight));
     let [output_width, input_width] = weight_info.shape.as_slice() else { panic!("{name}: weight must be [n, k]") };
     assert_eq!(input_width.fixed(), shard_info.last_fixed_dimension(), "{name}: inner dimensions do not match");
-    let description = FusedAllGatherGemmOpDescription {
+    let description = FusedAllGatherGemm {
         config: FusedAgGemmKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -218,35 +218,20 @@ pub fn fused_all_gather_gemm(name: &str, shard: Tensor, weight: Tensor, padded_r
     dsl::record_op(name, Box::new(description), vec![shard, weight], vec![output], vec![])[0]
 }
 
-struct FusedAllGatherGemmOpDescription {
+#[derive(Clone, Debug)]
+struct FusedAllGatherGemm {
     config: FusedAgGemmKernelConfig,
     padded_rows: RowCountSource,
 }
 
-impl OpDescription for FusedAllGatherGemmOpDescription {
-    fn fold_key(&self) -> String {
-        format!("fused_ag_gemm {:?} padded_rows={:?}", self.config, self.padded_rows)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<FusedAgGemmSpec>(call_name, config.compute_dtype())?;
-        let kernel = FusedAgGemmKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltFusedAllGatherGemmOp { name, kernel, padded_rows: self.padded_rows }))
-    }
-}
+impl SingleKernelOp for FusedAllGatherGemm {
+    type Spec = FusedAgGemmSpec;
 
-struct BuiltFusedAllGatherGemmOp {
-    name: String,
-    kernel: FusedAgGemmKernel,
-    padded_rows: RowCountSource,
-}
-
-impl BuiltOp for BuiltFusedAllGatherGemmOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &FusedAgGemmKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, FusedAgGemmKernelInput { m: batch.resolve_row_count(self.padded_rows) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> FusedAgGemmKernelInput {
+        FusedAgGemmKernelInput { m: batch.resolve_row_count(self.padded_rows) }
     }
 }
 
@@ -256,7 +241,7 @@ pub fn fused_gemm_reduce_scatter(name: &str, input: Tensor, weight: Tensor, padd
     let (input_info, weight_info) = (dsl::tensor_info(input), dsl::tensor_info(weight));
     let [output_width, input_width] = weight_info.shape.as_slice() else { panic!("{name}: weight must be [n, k]") };
     assert_eq!(input_width.fixed(), input_info.last_fixed_dimension(), "{name}: inner dimensions do not match");
-    let description = FusedGemmReduceScatterOpDescription {
+    let description = FusedGemmReduceScatter {
         config: CuteGemmRsKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -272,35 +257,20 @@ pub fn fused_gemm_reduce_scatter(name: &str, input: Tensor, weight: Tensor, padd
     dsl::record_op(name, Box::new(description), vec![input, weight], vec![output], vec![])[0]
 }
 
-struct FusedGemmReduceScatterOpDescription {
+#[derive(Clone, Debug)]
+struct FusedGemmReduceScatter {
     config: CuteGemmRsKernelConfig,
     padded_rows: RowCountSource,
 }
 
-impl OpDescription for FusedGemmReduceScatterOpDescription {
-    fn fold_key(&self) -> String {
-        format!("cute_gemm_rs {:?} padded_rows={:?}", self.config, self.padded_rows)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<CuteGemmRsSpec>(call_name, config.compute_dtype())?;
-        let kernel = CuteGemmRsKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltFusedGemmReduceScatterOp { name, kernel, padded_rows: self.padded_rows }))
-    }
-}
+impl SingleKernelOp for FusedGemmReduceScatter {
+    type Spec = CuteGemmRsSpec;
 
-struct BuiltFusedGemmReduceScatterOp {
-    name: String,
-    kernel: CuteGemmRsKernel,
-    padded_rows: RowCountSource,
-}
-
-impl BuiltOp for BuiltFusedGemmReduceScatterOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &CuteGemmRsKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, CuteGemmRsKernelInput { m: batch.resolve_row_count(self.padded_rows) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> CuteGemmRsKernelInput {
+        CuteGemmRsKernelInput { m: batch.resolve_row_count(self.padded_rows) }
     }
 }
 

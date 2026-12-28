@@ -7,13 +7,13 @@ use kernel::bridge::DType;
 use kernel::kernels::{
     PagedAttnBatchDecodeKernel, PagedAttnBatchDecodeKernelConfig,
     PagedAttnBatchDecodeKernelInput, PagedAttnBatchDecodeSpec, PagedAttnBatchPrefillKernel, PagedAttnBatchPrefillKernelConfig,
-    PagedAttnBatchPrefillKernelInput, PagedAttnBatchPrefillSpec, QkRmsNormRopeGateKernel, QkRmsNormRopeGateKernelConfig,
+    PagedAttnBatchPrefillKernelInput, PagedAttnBatchPrefillSpec, QkRmsNormRopeGateKernelConfig,
     QkRmsNormRopeGateKernelInput, QkRmsNormRopeGateSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, NewOutput, Tensor};
-use crate::{eval_atomic_op, AttentionHeads, BuiltOp, OpDescription};
+use crate::{eval_atomic_op, AttentionHeads, BuiltOp, OpDescription, SingleKernelOp};
 
 /// One launch for the current batch's decode requests, rows_per_request query rows each. sliding_window includes the query's own
 /// row, so a request reads at most `sliding_window + rows_per_request − 1` keys. output is the attention output of all rows
@@ -150,7 +150,7 @@ pub fn qk_rms_norm_rope_gate(name: &str, packed: Tensor, heads: &AttentionHeads,
     let info = dsl::tensor_info(packed);
     let width = 2 * (heads.query_heads.get() + heads.kv_heads.get()) * heads.head_dim.get();
     assert_eq!(info.last_fixed_dimension().get(), width, "{name}: the input must be 2·query + 2·kv wide");
-    let op_description = QkRmsNormRopeGateOpDescription {
+    let op_description = QkRmsNormRopeGate {
         config: QkRmsNormRopeGateKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -167,35 +167,21 @@ pub fn qk_rms_norm_rope_gate(name: &str, packed: Tensor, heads: &AttentionHeads,
     dsl::record_op(name, Box::new(op_description), vec![packed], vec![output], vec![])[0]
 }
 
-struct QkRmsNormRopeGateOpDescription {
+#[derive(Clone, Debug)]
+struct QkRmsNormRopeGate {
     config: QkRmsNormRopeGateKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for QkRmsNormRopeGateOpDescription {
-    fn fold_key(&self) -> String {
-        format!("qk_rms_norm_rope_gate {:?} num_tokens={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<QkRmsNormRopeGateSpec>(call_name, config.compute_dtype())?;
-        let kernel = QkRmsNormRopeGateKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltQkRmsNormRopeGateOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for QkRmsNormRopeGate {
+    type Spec = QkRmsNormRopeGateSpec;
 
-struct BuiltQkRmsNormRopeGateOp {
-    name: String,
-    kernel: QkRmsNormRopeGateKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltQkRmsNormRopeGateOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &QkRmsNormRopeGateKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> QkRmsNormRopeGateKernelInput {
         let rows = batch.resolve_row_count(self.row_count_source);
-        eval_atomic_op(&self.kernel, QkRmsNormRopeGateKernelInput { num_tokens: rows }, active, evaluator);
+        QkRmsNormRopeGateKernelInput { num_tokens: rows }
     }
 }
+

@@ -12,16 +12,16 @@
 use kernel::bridge::DType;
 use kernel::kernels::dsa_sparse_mla_attention::ValidCountsPattern;
 use kernel::kernels::{
-    BatchedGemmKernel, BatchedGemmKernelConfig, BatchedGemmKernelInput, BatchedGemmSpec, DsaMqaLogitsPrefillKernel, DsaMqaLogitsPrefillKernelConfig,
-    DsaMqaLogitsPrefillKernelInput, DsaMqaLogitsPrefillSpec, DsaSparseMlaAttentionKernel, DsaSparseMlaAttentionKernelConfig,
-    DsaSparseMlaAttentionKernelInput, DsaSparseMlaAttentionSpec, DsaSparseMlaTrainBackwardKernel, DsaSparseMlaTrainBackwardKernelConfig,
+    BatchedGemmKernelConfig, BatchedGemmKernelInput, BatchedGemmSpec, DsaMqaLogitsPrefillKernel, DsaMqaLogitsPrefillKernelConfig,
+    DsaMqaLogitsPrefillKernelInput, DsaMqaLogitsPrefillSpec, DsaSparseMlaAttentionKernelConfig,
+    DsaSparseMlaAttentionKernelInput, DsaSparseMlaAttentionSpec, DsaSparseMlaTrainBackwardKernelConfig,
     DsaSparseMlaTrainBackwardKernelInput, DsaSparseMlaTrainBackwardSpec, DsaTopkPrefillKernel, DsaTopkPrefillKernelConfig, DsaTopkPrefillKernelInput,
-    DsaTopkPrefillSpec, GemmWgradKernel, GemmWgradKernelConfig, GemmWgradKernelInput, GemmWgradSpec,
+    DsaTopkPrefillSpec, GemmWgradKernelConfig, GemmWgradKernelInput, GemmWgradSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::{eval_atomic_op, BuiltOp, OpDescription, SingleKernelOp};
 
 /// The Sim's DType has no int32: Fp32 stands in for an index's 4 bytes.
 const INDEX_STANDIN_DTYPE: DType = DType::Fp32;
@@ -194,7 +194,7 @@ pub fn sparse_mla_train_forward(name: &str, query: Tensor, gathered_kv: Tensor, 
     let query_info = dsl::tensor_info(query);
     assert_eq!(query_info.last_fixed_dimension().get(), attention.heads.get() * attention.latent_dim.get(), "{name}: query width should be heads·latent");
     let kv_info = dsl::tensor_info(gathered_kv);
-    let op_description = SparseMlaTrainForwardOpDescription {
+    let op_description = SparseMlaTrainForward {
         config: DsaSparseMlaAttentionKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -227,38 +227,21 @@ pub fn sparse_mla_train_forward(name: &str, query: Tensor, gathered_kv: Tensor, 
     (written[0], written[1])
 }
 
-struct SparseMlaTrainForwardOpDescription {
+#[derive(Clone, Debug)]
+struct SparseMlaTrainForward {
     config: DsaSparseMlaAttentionKernelConfig,
     row_count_source: RowCountSource,
     sequence_length: u32,
 }
 
-impl OpDescription for SparseMlaTrainForwardOpDescription {
-    fn fold_key(&self) -> String {
-        format!("dsa_sparse_mla_attention {:?} rows={:?} sequence_length={}", self.config, self.row_count_source, self.sequence_length)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<DsaSparseMlaAttentionSpec>(call_name, config.compute_dtype())?;
-        let kernel = DsaSparseMlaAttentionKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltSparseMlaTrainForwardOp { name, kernel, row_count_source: self.row_count_source, sequence_length: self.sequence_length }))
-    }
-}
+impl SingleKernelOp for SparseMlaTrainForward {
+    type Spec = DsaSparseMlaAttentionSpec;
 
-struct BuiltSparseMlaTrainForwardOp {
-    name: String,
-    kernel: DsaSparseMlaAttentionKernel,
-    row_count_source: RowCountSource,
-    sequence_length: u32,
-}
-
-impl BuiltOp for BuiltSparseMlaTrainForwardOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &DsaSparseMlaAttentionKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let input = DsaSparseMlaAttentionKernelInput { num_queries: batch.resolve_row_count(self.row_count_source), num_cache_tokens: self.sequence_length };
-        eval_atomic_op(&self.kernel, input, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> DsaSparseMlaAttentionKernelInput {
+        DsaSparseMlaAttentionKernelInput { num_queries: batch.resolve_row_count(self.row_count_source), num_cache_tokens: self.sequence_length }
     }
 }
 
@@ -271,7 +254,7 @@ pub fn sparse_mla_train_backward(name: &str, output_grad: Tensor, query: Tensor,
     let query_info = dsl::tensor_info(query);
     dsl::expect_shape(name, output_grad, &dsl::tensor_info(output).shape);
     let kv_info = dsl::tensor_info(gathered_kv);
-    let op_description = SparseMlaTrainBackwardOpDescription {
+    let op_description = SparseMlaTrainBackward {
         config: DsaSparseMlaTrainBackwardKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -294,38 +277,21 @@ pub fn sparse_mla_train_backward(name: &str, output_grad: Tensor, query: Tensor,
     (written[0], written[1])
 }
 
-struct SparseMlaTrainBackwardOpDescription {
+#[derive(Clone, Debug)]
+struct SparseMlaTrainBackward {
     config: DsaSparseMlaTrainBackwardKernelConfig,
     row_count_source: RowCountSource,
     sequence_length: u32,
 }
 
-impl OpDescription for SparseMlaTrainBackwardOpDescription {
-    fn fold_key(&self) -> String {
-        format!("dsa_sparse_mla_train_backward {:?} rows={:?} sequence_length={}", self.config, self.row_count_source, self.sequence_length)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<DsaSparseMlaTrainBackwardSpec>(call_name, config.compute_dtype())?;
-        let kernel = DsaSparseMlaTrainBackwardKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltSparseMlaTrainBackwardOp { name, kernel, row_count_source: self.row_count_source, sequence_length: self.sequence_length }))
-    }
-}
+impl SingleKernelOp for SparseMlaTrainBackward {
+    type Spec = DsaSparseMlaTrainBackwardSpec;
 
-struct BuiltSparseMlaTrainBackwardOp {
-    name: String,
-    kernel: DsaSparseMlaTrainBackwardKernel,
-    row_count_source: RowCountSource,
-    sequence_length: u32,
-}
-
-impl BuiltOp for BuiltSparseMlaTrainBackwardOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &DsaSparseMlaTrainBackwardKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let input = DsaSparseMlaTrainBackwardKernelInput { num_queries: batch.resolve_row_count(self.row_count_source), num_cache_tokens: self.sequence_length };
-        eval_atomic_op(&self.kernel, input, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> DsaSparseMlaTrainBackwardKernelInput {
+        DsaSparseMlaTrainBackwardKernelInput { num_queries: batch.resolve_row_count(self.row_count_source), num_cache_tokens: self.sequence_length }
     }
 }
 
@@ -348,7 +314,7 @@ pub fn batched_gemm_backward(name: &str, output_grad: Tensor, input: Tensor, wei
     assert_eq!(gradient_info.last_fixed_dimension().get(), heads.get() * output_columns.get(), "{name}: output gradient width should be heads·n");
     assert_eq!(dsl::tensor_info(input).last_fixed_dimension().get(), heads.get() * inner_dimension.get(), "{name}: input width should be heads·k");
     let row_count_source = gradient_info.row_count_source();
-    let dgrad = BatchedGemmDgradOpDescription {
+    let dgrad = BatchedGemmDgrad {
         config: BatchedGemmKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -365,7 +331,7 @@ pub fn batched_gemm_backward(name: &str, output_grad: Tensor, input: Tensor, wei
         dtype: gradient_info.dtype,
     };
     let input_grad = dsl::record_op(&format!("{name}.dgrad"), Box::new(dgrad), vec![output_grad, weight], vec![input_grad], vec![])[0];
-    let wgrad = BatchedGemmWgradOpDescription {
+    let wgrad = BatchedGemmWgrad {
         config: GemmWgradKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -384,66 +350,37 @@ pub fn batched_gemm_backward(name: &str, output_grad: Tensor, input: Tensor, wei
     (input_grad, weight_grad)
 }
 
-struct BatchedGemmDgradOpDescription {
+#[derive(Clone, Debug)]
+struct BatchedGemmDgrad {
     config: BatchedGemmKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for BatchedGemmDgradOpDescription {
-    fn fold_key(&self) -> String {
-        format!("batched_gemm {:?} m={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for BatchedGemmDgrad {
+    type Spec = BatchedGemmSpec;
+
+    fn config(&self) -> &BatchedGemmKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<BatchedGemmSpec>(call_name, config.compute_dtype())?;
-        let kernel = BatchedGemmKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltBatchedGemmDgradOp { name, kernel, row_count_source: self.row_count_source }))
+    fn input(&self, batch: &IterationBatch) -> BatchedGemmKernelInput {
+        BatchedGemmKernelInput { m: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
-struct BuiltBatchedGemmDgradOp {
-    name: String,
-    kernel: BatchedGemmKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltBatchedGemmDgradOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, BatchedGemmKernelInput { m: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-}
-
-struct BatchedGemmWgradOpDescription {
+#[derive(Clone, Debug)]
+struct BatchedGemmWgrad {
     config: GemmWgradKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for BatchedGemmWgradOpDescription {
-    fn fold_key(&self) -> String {
-        format!("gemm_wgrad {:?} m={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for BatchedGemmWgrad {
+    type Spec = GemmWgradSpec;
+
+    fn config(&self) -> &GemmWgradKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<GemmWgradSpec>(call_name, config.compute_dtype())?;
-        let kernel = GemmWgradKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltBatchedGemmWgradOp { name, kernel, row_count_source: self.row_count_source }))
+    fn input(&self, batch: &IterationBatch) -> GemmWgradKernelInput {
+        GemmWgradKernelInput { m: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
-struct BuiltBatchedGemmWgradOp {
-    name: String,
-    kernel: GemmWgradKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltBatchedGemmWgradOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, GemmWgradKernelInput { m: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-}

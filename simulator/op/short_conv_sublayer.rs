@@ -4,12 +4,11 @@
 
 use language::dsl::Extent;
 use kernel::kernels::{
-    RsSconvAgResidualRmsNormKernel, RsSconvAgResidualRmsNormKernelConfig, RsSconvAgResidualRmsNormKernelInput, RsSconvAgResidualRmsNormSpec, SconvQkvrPrepKernel, SconvQkvrPrepKernelConfig, SconvQkvrPrepKernelInput, SconvQkvrPrepSpec,
+    RsSconvAgResidualRmsNormKernelConfig, RsSconvAgResidualRmsNormKernelInput, RsSconvAgResidualRmsNormSpec, SconvQkvrPrepKernelConfig, SconvQkvrPrepKernelInput, SconvQkvrPrepSpec,
 };
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::SingleKernelOp;
 use crate::{CommunicationGroup, VarlenAttentionHeads};
 
 /// Relative position features: `width` numbers per query head, covering `extent` distances.
@@ -36,7 +35,7 @@ pub fn sconv_qkvr_prep(name: &str, packed: Tensor, conv_state: Tensor, heads: &V
     let width = (query_heads + kv_heads) * head_dim + kv_heads * heads.value_head_dim.get() + query_heads * relative.width;
     assert_eq!(info.last_fixed_dimension().get(), width, "{name}: the input must be query + key + value + query_heads·relative wide");
     assert_eq!(heads.value_head_dim.get(), head_dim, "{name}: this kernel's value heads are as wide as its key heads");
-    let op_description = SconvQkvrPrepOpDescription {
+    let op_description = SconvQkvrPrep {
         config: SconvQkvrPrepKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -66,7 +65,7 @@ pub fn rs_sconv_ag_residual_rms_norm(name: &str, partial: Tensor, shared: Option
     conv_kernel_size: u32, group: CommunicationGroup) -> (Tensor, Tensor) {
     let info = dsl::tensor_info(partial);
     [Some(residual), shared].into_iter().flatten().for_each(|tensor| dsl::expect_shape(name, tensor, &info.shape));
-    let op_description = RsSconvAgResidualRmsNormOpDescription {
+    let op_description = RsSconvAgResidualRmsNorm {
         config: RsSconvAgResidualRmsNormKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -85,68 +84,39 @@ pub fn rs_sconv_ag_residual_rms_norm(name: &str, partial: Tensor, shared: Option
     (outputs[0], outputs[1])
 }
 
-struct SconvQkvrPrepOpDescription {
+#[derive(Clone, Debug)]
+struct SconvQkvrPrep {
     config: SconvQkvrPrepKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for SconvQkvrPrepOpDescription {
-    fn fold_key(&self) -> String {
-        format!("sconv_qkvr_prep {:?} num_tokens={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<SconvQkvrPrepSpec>(call_name, config.compute_dtype())?;
-        let kernel = SconvQkvrPrepKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltSconvQkvrPrepOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for SconvQkvrPrep {
+    type Spec = SconvQkvrPrepSpec;
 
-struct BuiltSconvQkvrPrepOp {
-    name: String,
-    kernel: SconvQkvrPrepKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltSconvQkvrPrepOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &SconvQkvrPrepKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> SconvQkvrPrepKernelInput {
         let rows = batch.resolve_row_count(self.row_count_source);
-        eval_atomic_op(&self.kernel, SconvQkvrPrepKernelInput { num_tokens: rows }, active, evaluator);
+        SconvQkvrPrepKernelInput { num_tokens: rows }
     }
 }
 
-struct RsSconvAgResidualRmsNormOpDescription {
+#[derive(Clone, Debug)]
+struct RsSconvAgResidualRmsNorm {
     config: RsSconvAgResidualRmsNormKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for RsSconvAgResidualRmsNormOpDescription {
-    fn fold_key(&self) -> String {
-        format!("rs_sconv_ag_residual_rms_norm {:?} num_tokens={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<RsSconvAgResidualRmsNormSpec>(call_name, config.compute_dtype())?;
-        let kernel = RsSconvAgResidualRmsNormKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltRsSconvAgResidualRmsNormOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for RsSconvAgResidualRmsNorm {
+    type Spec = RsSconvAgResidualRmsNormSpec;
 
-struct BuiltRsSconvAgResidualRmsNormOp {
-    name: String,
-    kernel: RsSconvAgResidualRmsNormKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltRsSconvAgResidualRmsNormOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &RsSconvAgResidualRmsNormKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> RsSconvAgResidualRmsNormKernelInput {
         let rows = batch.resolve_row_count(self.row_count_source);
-        eval_atomic_op(&self.kernel, RsSconvAgResidualRmsNormKernelInput { num_tokens: rows }, active, evaluator);
+        RsSconvAgResidualRmsNormKernelInput { num_tokens: rows }
     }
 }
+

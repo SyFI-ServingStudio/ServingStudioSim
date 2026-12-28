@@ -10,15 +10,15 @@
 
 use kernel::bridge::DType;
 use kernel::kernels::{
-    AttentionStateMergeKernel, AttentionStateMergeKernelConfig, AttentionStateMergeKernelInput, AttentionStateMergeSpec, ContiguousVarlenAttentionKernel,
-    ContiguousVarlenAttentionKernelConfig, ContiguousVarlenAttentionKernelInput, ContiguousVarlenAttentionSpec, MlaCacheGatherDequantKernel, MlaCacheGatherDequantKernelConfig,
+    AttentionStateMergeKernelConfig, AttentionStateMergeKernelInput, AttentionStateMergeSpec, ContiguousVarlenAttentionKernel,
+    ContiguousVarlenAttentionKernelConfig, ContiguousVarlenAttentionKernelInput, ContiguousVarlenAttentionSpec, MlaCacheGatherDequantKernelConfig,
     MlaCacheGatherDequantKernelInput, MlaCacheGatherDequantSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::{DenseAttentionKeys, OpMath};
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
+use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SingleKernelOp};
 
 /// This rank's heads and the width of each.
 #[derive(Clone, Debug)]
@@ -109,7 +109,7 @@ impl BuiltOp for BuiltDenseAttentionOp {
 
 /// The prefix's latents [PrefillPrefixTokens, latent], converted to output_dtype. cache is [Requests, maximum context, latent].
 pub fn gather_latent_cache(name: &str, cache: Tensor, block_size: u32, cache_scale: f64, output_dtype: DType) -> Tensor {
-    let op_description = GatherLatentCacheOpDescription {
+    let op_description = GatherLatentCacheOp {
         config: MlaCacheGatherDequantKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -123,42 +123,28 @@ pub fn gather_latent_cache(name: &str, cache: Tensor, block_size: u32, cache_sca
     dsl::record_op_with_math(name, Box::new(op_description), OpMath::GatherLatentCache { cache_scale }, vec![cache], vec![output], vec![])[0]
 }
 
-struct GatherLatentCacheOpDescription {
+#[derive(Clone, Debug)]
+struct GatherLatentCacheOp {
     config: MlaCacheGatherDequantKernelConfig,
 }
 
-impl OpDescription for GatherLatentCacheOpDescription {
-    fn fold_key(&self) -> String {
-        format!("mla_cache_gather_dequant {:?}", self.config)
+impl SingleKernelOp for GatherLatentCacheOp {
+    type Spec = MlaCacheGatherDequantSpec;
+
+    fn config(&self) -> &MlaCacheGatherDequantKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MlaCacheGatherDequantKernelInput {
+        MlaCacheGatherDequantKernelInput { num_tokens: batch.resolve_row_count(RowCountSource::PrefillPrefixTokens) }
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["cache"], writes: &["output"] }
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MlaCacheGatherDequantSpec>(call_name, config.compute_dtype())?;
-        let kernel = MlaCacheGatherDequantKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltGatherLatentCacheOp { name, kernel }))
-    }
-}
-
-struct BuiltGatherLatentCacheOp {
-    name: String,
-    kernel: MlaCacheGatherDequantKernel,
-}
-
-impl BuiltOp for BuiltGatherLatentCacheOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, MlaCacheGatherDequantKernelInput { num_tokens: batch.resolve_row_count(RowCountSource::PrefillPrefixTokens) }, active, evaluator);
     }
 }
 
 /// Merges the (output, logsumexp) of two [`dense_attention`] calls into output's prefill rows.
 pub fn merge_attention_states(name: &str, prefix: (Tensor, Tensor), suffix: (Tensor, Tensor), heads: &DenseAttentionHeads, output: Tensor) {
-    let op_description = MergeAttentionStatesOpDescription {
+    let op_description = MergeAttentionStates {
         config: AttentionStateMergeKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -170,35 +156,22 @@ pub fn merge_attention_states(name: &str, prefix: (Tensor, Tensor), suffix: (Ten
     dsl::record_op_with_math(name, Box::new(op_description), OpMath::MergeByLogsumexp, vec![prefix.0, prefix.1, suffix.0, suffix.1], vec![], vec![output]);
 }
 
-struct MergeAttentionStatesOpDescription {
+#[derive(Clone, Debug)]
+struct MergeAttentionStates {
     config: AttentionStateMergeKernelConfig,
 }
 
-impl OpDescription for MergeAttentionStatesOpDescription {
-    fn fold_key(&self) -> String {
-        format!("attention_state_merge {:?}", self.config)
+impl SingleKernelOp for MergeAttentionStates {
+    type Spec = AttentionStateMergeSpec;
+
+    fn config(&self) -> &AttentionStateMergeKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> AttentionStateMergeKernelInput {
+        AttentionStateMergeKernelInput { num_tokens: batch.prefill_token_count() }
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["prefix_output", "prefix_lse", "suffix_output", "suffix_lse"], writes: &["output"] }
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<AttentionStateMergeSpec>(call_name, config.compute_dtype())?;
-        let kernel = AttentionStateMergeKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMergeAttentionStatesOp { name, kernel }))
-    }
 }
 
-struct BuiltMergeAttentionStatesOp {
-    name: String,
-    kernel: AttentionStateMergeKernel,
-}
-
-impl BuiltOp for BuiltMergeAttentionStatesOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, AttentionStateMergeKernelInput { num_tokens: batch.prefill_token_count() }, active, evaluator);
-    }
-}

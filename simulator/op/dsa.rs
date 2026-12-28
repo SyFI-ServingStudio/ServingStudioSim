@@ -24,15 +24,15 @@ use kernel::bridge::DType;
 use kernel::kernels::dsa_topk_prefill::takes_row_starts;
 use kernel::kernels::sparse_indexer_topk::COOPERATIVE_MAX_ROWS;
 use kernel::kernels::{
-    BatchedGemmKernel, BatchedGemmKernelConfig, BatchedGemmKernelInput, DsaMqaLogitsPrefillKernel,
+    BatchedGemmKernelConfig, BatchedGemmKernelInput, DsaMqaLogitsPrefillKernel,
     DsaMqaLogitsPrefillKernelConfig, DsaMqaLogitsPrefillKernelInput, DsaPagedMqaLogitsDecodeKernel,
     DsaPagedMqaLogitsDecodeKernelConfig, DsaPagedMqaLogitsDecodeKernelInput, DsaPersistentTopkDecodeKernel,
     DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeKernelInput, DsaPooledIndexCacheUpdateKernel,
     DsaPooledIndexCacheUpdateKernelConfig, DsaPooledIndexCacheUpdateKernelInput, DsaTopkPrefillKernel,
     DsaSparseIndexRemapKernelInput, DsaSparseMlaAttentionKernelInput,
     DsaTopkPrefillKernelConfig, DsaTopkPrefillKernelInput, ElementwiseKernel, ElementwiseKernelConfig,
-    ElementwiseKernelInput, GemmFp32OutputKernel, GemmFp32OutputKernelConfig, GemmFp32OutputKernelInput,
-    MlaCacheAppendKernel, MlaCacheAppendKernelConfig, MlaCacheAppendKernelInput, QKvRmsNormKernel, QKvRmsNormKernelConfig, QKvRmsNormKernelInput,
+    ElementwiseKernelInput, GemmFp32OutputKernelConfig, GemmFp32OutputKernelInput,
+    MlaCacheAppendKernel, MlaCacheAppendKernelConfig, MlaCacheAppendKernelInput, QKvRmsNormKernelConfig, QKvRmsNormKernelInput,
 };
 use std::cell::OnceCell;
 use std::sync::Mutex;
@@ -43,7 +43,7 @@ use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilde
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::{OpMath, PoolCompressionMath, ReductionKernel, RowGroup, SparseMlaRows, INDEX_FP8_QUANT, INDEX_KEY_LAYER_NORM_EPS};
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SlotLaunches};
+use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SlotLaunches, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceKind, WorkspaceQuery};
 
 /// The Sim's DType has no int32: index outputs (top-k indices, expanded pool indices) use Fp32 for its 4 bytes each. Not priced.
@@ -58,7 +58,7 @@ const PREFILL_KEY_WORKSPACE_PER_MODEL_LEN: u64 = 40;
 /// weights is [q norm weight, kv norm weight]; training passes None because its backward does not write their gradients yet.
 pub fn q_kv_rms_norm(name: &str, packed: Tensor, weights: Option<[Tensor; 2]>, epsilon: f64) -> Tensor {
     let packed_info = dsl::tensor_info(packed);
-    let op_description = QKvRmsNormOpDescription {
+    let op_description = QKvRmsNorm {
         config: QKvRmsNormKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -75,40 +75,25 @@ pub fn q_kv_rms_norm(name: &str, packed: Tensor, weights: Option<[Tensor; 2]>, e
     dsl::record_op_with_math(name, Box::new(op_description), OpMath::RmsNorm { eps: Some(epsilon) }, reads, vec![output], vec![])[0]
 }
 
-struct QKvRmsNormOpDescription {
+#[derive(Clone, Debug)]
+struct QKvRmsNorm {
     config: QKvRmsNormKernelConfig,
     row_count_source: RowCountSource,
     /// Affects only operand names.
     has_weights: bool,
 }
 
-impl OpDescription for QKvRmsNormOpDescription {
-    fn fold_key(&self) -> String {
-        format!("q_kv_rms_norm {:?} num_tokens={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for QKvRmsNorm {
+    type Spec = QKvRmsNormSpec;
+
+    fn config(&self) -> &QKvRmsNormKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> QKvRmsNormKernelInput {
+        QKvRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: if self.has_weights { &["input", "q_norm", "kv_norm"] } else { &["input"] }, writes: &["output"] }
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<QKvRmsNormSpec>(call_name, config.compute_dtype())?;
-        let kernel = QKvRmsNormKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltQKvRmsNormOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
-
-struct BuiltQKvRmsNormOp {
-    name: String,
-    kernel: QKvRmsNormKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltQKvRmsNormOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, QKvRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
     }
     /// vLLM `models/common/ops/fused_qk_rmsnorm.py`: it allocates its outputs only.
     fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
@@ -139,7 +124,7 @@ fn record_batched_gemm(name: &str, input: Tensor, weight: Tensor, existing_outpu
     };
     assert_eq!(input_info.last_fixed_dimension().get(), heads.get() * inner_dimension.get(), "{name}: width of {} should be heads·k", input_info.name);
     assert_eq!(input_info.dtype, weight_info.dtype, "{name}: the operands have different dtypes");
-    let op_description = BatchedGemmOpDescription {
+    let op_description = BatchedGemm {
         config: BatchedGemmKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -160,38 +145,23 @@ fn record_batched_gemm(name: &str, input: Tensor, weight: Tensor, existing_outpu
     dsl::record_op(name, Box::new(op_description), vec![input, weight], vec![output], vec![])[0]
 }
 
-struct BatchedGemmOpDescription {
+#[derive(Clone, Debug)]
+struct BatchedGemm {
     config: BatchedGemmKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for BatchedGemmOpDescription {
-    fn fold_key(&self) -> String {
-        format!("batched_gemm {:?} m={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for BatchedGemm {
+    type Spec = BatchedGemmSpec;
+
+    fn config(&self) -> &BatchedGemmKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> BatchedGemmKernelInput {
+        BatchedGemmKernelInput { m: batch.resolve_row_count(self.row_count_source) }
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["input", "weight"], writes: &["output"] }
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<BatchedGemmSpec>(call_name, config.compute_dtype())?;
-        let kernel = BatchedGemmKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltBatchedGemmOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
-
-struct BuiltBatchedGemmOp {
-    name: String,
-    kernel: BatchedGemmKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltBatchedGemmOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, BatchedGemmKernelInput { m: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
     }
     /// No memory beside the operands, measured on a B200 with vLLM 5629b2614 (Slurm job 33484, 512, 768 and 1024 rows): 0 bytes above
     /// the output in torch's allocator, no change outside it at the driver's 2 MiB steps.
@@ -211,7 +181,7 @@ pub fn indexer_head_weights(name: &str, hidden: Tensor, weight: Tensor) -> Tenso
     let inner_dimension = hidden_info.last_fixed_dimension().clone();
     assert_eq!(weight_info.shape[1].fixed(), &inner_dimension, "{name}: inner dimensions do not match");
     let output_columns = weight_info.shape[0].clone();
-    let op_description = IndexerHeadWeightsOpDescription {
+    let op_description = IndexerHeadWeights {
         config: GemmFp32OutputKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -225,38 +195,23 @@ pub fn indexer_head_weights(name: &str, hidden: Tensor, weight: Tensor) -> Tenso
     dsl::record_op(name, Box::new(op_description), vec![hidden, weight], vec![output], vec![])[0]
 }
 
-struct IndexerHeadWeightsOpDescription {
+#[derive(Clone, Debug)]
+struct IndexerHeadWeights {
     config: GemmFp32OutputKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for IndexerHeadWeightsOpDescription {
-    fn fold_key(&self) -> String {
-        format!("gemm_fp32_output {:?} m={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for IndexerHeadWeights {
+    type Spec = GemmFp32OutputSpec;
+
+    fn config(&self) -> &GemmFp32OutputKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> GemmFp32OutputKernelInput {
+        GemmFp32OutputKernelInput { m: batch.resolve_row_count(self.row_count_source) }
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["input", "weight"], writes: &["output"] }
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<GemmFp32OutputSpec>(call_name, config.compute_dtype())?;
-        let kernel = GemmFp32OutputKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltIndexerHeadWeightsOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
-
-struct BuiltIndexerHeadWeightsOp {
-    name: String,
-    kernel: GemmFp32OutputKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltIndexerHeadWeightsOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, GemmFp32OutputKernelInput { m: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
     }
     /// No memory beside the operands, measured on a B200 with vLLM 5629b2614 (Slurm job 33484, 512, 768 and 1024 rows): 0 bytes above
     /// the output in torch's allocator, no change outside it at the driver's 2 MiB steps. cuBLAS

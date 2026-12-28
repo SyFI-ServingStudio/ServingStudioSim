@@ -12,8 +12,7 @@ use crate::compound::deepseek_v41_deepinfer_indexer::{chunk_plan, chunk_rows};
 use crate::compound::deepseek_v41_indexer::byte_rate_placeholder_shape;
 use kernel::bridge::DType;
 use kernel::kernels::{
-    CompressStatePrefillKernel, CompressStatePrefillKernelConfig, CompressStatePrefillKernelInput, CompressStatePrefillSpec, DeepSelectTopkKernel,
-    DeepSelectTopkKernelConfig, DeepSelectTopkKernelInput, DeepSelectTopkSpec, ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
+    CompressStatePrefillKernel, CompressStatePrefillKernelConfig, CompressStatePrefillKernelInput, CompressStatePrefillSpec, DeepSelectTopkKernelConfig, DeepSelectTopkKernelInput, DeepSelectTopkSpec, ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
     ElementwiseSpec, FusedBlockIndexerDecodeKernel, FusedBlockIndexerDecodeKernelConfig, FusedBlockIndexerDecodeKernelInput,
     FusedBlockIndexerDecodeSpec, FusedBlockIndexerPrefillKernel, FusedBlockIndexerPrefillKernelConfig, FusedBlockIndexerPrefillKernelInput,
     FusedBlockIndexerPrefillSpec, FusedNormRopeCastKernel, FusedNormRopeCastKernelConfig, FusedNormRopeCastKernelInput, FusedNormRopeCastSpec,
@@ -26,7 +25,7 @@ use kernel::LeafMetrics;
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{eval_atomic_op, AttentionHeads, BuiltOp, OpDescription};
+use crate::{eval_atomic_op, AttentionHeads, BuiltOp, OpDescription, SingleKernelOp};
 
 /// The cached vector shared by K and V: K is the whole vector (RoPE on the first rope_dim dimensions), V is value_dim of its dimensions.
 #[derive(Clone, Debug)]
@@ -506,7 +505,7 @@ impl BuiltOp for BuiltBlockIndexerDecodeOp {
 /// by batch (set by the deployment); candidates is [rows, …]; max_row_len is the profile grid's limit.
 pub fn merge_topk(name: &str, candidates: Tensor, row_len: RowCountSource, max_row_len: u32, indexer: &BlockIndexer) -> Tensor {
     let candidate_info = dsl::tensor_info(candidates);
-    let description = MergeTopkOpDescription {
+    let description = MergeTopk {
         config: DeepSelectTopkKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -521,38 +520,21 @@ pub fn merge_topk(name: &str, candidates: Tensor, row_len: RowCountSource, max_r
     dsl::record_op(name, Box::new(description), vec![candidates], vec![output], vec![])[0]
 }
 
-struct MergeTopkOpDescription {
+#[derive(Clone, Debug)]
+struct MergeTopk {
     config: DeepSelectTopkKernelConfig,
     row_count_source: RowCountSource,
     row_len: RowCountSource,
 }
 
-impl OpDescription for MergeTopkOpDescription {
-    fn fold_key(&self) -> String {
-        format!("deep_select_topk {:?} row_count_source={:?} row_len={:?}", self.config, self.row_count_source, self.row_len)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<DeepSelectTopkSpec>(call_name, config.compute_dtype())?;
-        let kernel = DeepSelectTopkKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMergeTopkOp { name, kernel, row_count_source: self.row_count_source, row_len: self.row_len }))
-    }
-}
+impl SingleKernelOp for MergeTopk {
+    type Spec = DeepSelectTopkSpec;
 
-struct BuiltMergeTopkOp {
-    name: String,
-    kernel: DeepSelectTopkKernel,
-    row_count_source: RowCountSource,
-    row_len: RowCountSource,
-}
-
-impl BuiltOp for BuiltMergeTopkOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &DeepSelectTopkKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let input = DeepSelectTopkKernelInput { num_rows: batch.resolve_row_count(self.row_count_source), row_len: batch.resolve_row_count(self.row_len) };
-        eval_atomic_op(&self.kernel, input, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> DeepSelectTopkKernelInput {
+        DeepSelectTopkKernelInput { num_rows: batch.resolve_row_count(self.row_count_source), row_len: batch.resolve_row_count(self.row_len) }
     }
 }
 
