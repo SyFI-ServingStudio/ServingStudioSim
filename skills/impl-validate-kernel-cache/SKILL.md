@@ -1,19 +1,17 @@
 ---
 name: impl-validate-kernel-cache
-description: "Use when implementing the cache-fidelity validation leaf for a ServingStudio Sim L1 kernel Rust cost cache. Measure or compare INTERPOLATION / EXTRAPOLATION / QUANTIZATION fidelity against perf_api ground truth at off-grid, extrapolated, or bucket-boundary shapes. Covers any registered KernelSpec. NOT for profiling existing rows or batch-aggregation fidelity."
+description: "Use when implementing the cache-fidelity validation leaf for a ServingStudio Sim L1 kernel Rust cost cache. Measure or compare INTERPOLATION / EXTRAPOLATION fidelity against perf_api ground truth at off-grid or extrapolated shapes. Covers any registered KernelSpec. NOT for profiling existing rows or batch-aggregation fidelity."
 ---
 
 # Impl Validate Kernel Cache Fidelity
 
 Measure how faithfully a kernel's **cache** reproduces true kernel time:
-`Cache2DLinear` / `Cache1DLinear` interpolation at off-grid shapes,
-direct/bucketed caches such as `Cache1DDirect` at bucket boundaries, or fitted
-cache variants if the codebase provides one. This is the cache's
-*interpolation/extrapolation/quantization* fidelity, distinct from:
+`Cache1DLinear`, `Cache2DLinear` or `Cache3DLinear` at off-grid shapes. This is
+the cache's *interpolation/extrapolation* fidelity, distinct from:
 
 - **`operate-profile-existing-kernel`** — queries/fills the profiled grid rows
   themselves. Use that to populate `profile.db`; use THIS to check cache
-  behavior between rows, beyond rows, or at bucket boundaries.
+  behavior between rows or beyond them.
 - **batch-aggregation fidelity** — how
   an L2 op collapses a heterogeneous batch into one shape. Separate concern.
 
@@ -138,8 +136,6 @@ failure before changing code:
   TFLOPS or bandwidth, whichever the largest measured shapes keep flat, or split
   independent launches), or widen the profiled grid. Do not narrow the supported
   domain for a shape the production kernel runs;
-- direct-cache quantization error → add bucket-boundary probes, then consider
-  denser buckets or a non-direct cache;
 - re-axis/domain error → verify probes are physical query points and revise the
   re-axis if the projection is wrong;
 - noisy backend measurements → rerun the failing probes once before treating

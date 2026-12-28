@@ -4,6 +4,7 @@
  "units": "us per 78-layer decode step on one rank; R = decoding requests on the rank, m = misses per leader layer per request (replay table), 21 leader layers, 57 IndexShare followers, w = 8 rows/request",
  "formula": "exposed_us = 21 * (anchor.const + anchor.per_request * R + anchor.per_miss_row * R * m) + follower.alpha * max(0, R*m - follower.knee_Rm)",
  "notes": "anchor = leader resolve + leader-layer copy on the critical path (leaders alone); follower term = IndexShare follower copies not hidden behind compute (convex: hidden below the knee). per_miss_row is 576 B / leader-copy GB/s.",
+ "anchors": 21,
  "by_buffer": {
   "32768": {
    "anchor": {

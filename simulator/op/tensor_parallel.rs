@@ -85,7 +85,10 @@ fn with_rows(shape: &[Extent], row_count_source: RowCountSource) -> Vec<Extent> 
 pub fn row_all_gather(name: &str, shards: &[Tensor], rows_per_rank: RowsPerRank, gathered_rows: RowCountSource, group: &ExpertParallelGroup) -> Tensor {
     let shard_info = dsl::tensor_info(shards[0]);
     assert!(shards.len() == 1 || shards.len() == group.rank_count as usize, "{name}: pass one rank's rows, or one set per rank of the group");
-    shards.iter().for_each(|&shard| dsl::expect_shape(name, shard, &shard_info.shape));
+    for &shard in shards {
+        dsl::expect_shape(name, shard, &shard_info.shape);
+        assert_eq!(shard.dtype(), shard_info.dtype, "{name}: the shards have different dtypes");
+    }
     let description = RowAllGatherOpDescription {
         config: RowAllGatherKernelConfig {
             backends: Vec::new(),
@@ -106,6 +109,7 @@ pub fn row_all_gather(name: &str, shards: &[Tensor], rows_per_rank: RowsPerRank,
 
 /// One row's bytes as a number of bf16 elements.
 fn bf16_equivalent_width(name: &str, info: &dsl::TensorInfo) -> Dim {
+    assert_eq!(info.shape.len(), 2, "{name}: {} must be [rows, width]", info.name);
     let width = info.last_fixed_dimension();
     match info.dtype.size_bytes() {
         2 => width.clone(),
@@ -309,7 +313,6 @@ pub enum MessageRows {
 /// measured in addition to the standard grid.
 pub fn fixed_collective(name: &str, operation: FixedCollectiveOp, sent: &[Tensor], message_rows: MessageRows, group: CommunicationGroup, extra_bytes_per_peer: Vec<u64>) -> Vec<Tensor> {
     let sent_info: Vec<dsl::TensorInfo> = sent.iter().map(|&tensor| dsl::tensor_info(tensor)).collect();
-    let row_bytes = |info: &dsl::TensorInfo| info.shape[1..].iter().map(|extent| u64::from(extent.fixed().get())).product::<u64>() * u64::from(info.dtype.size_bytes());
     let description = FixedCollective {
         config: FixedCollectiveKernelConfig {
             backends: Vec::new(),
@@ -319,7 +322,7 @@ pub fn fixed_collective(name: &str, operation: FixedCollectiveOp, sent: &[Tensor
             fabric: group.fabric,
             extra_bytes_per_peer,
         },
-        row_bytes: sent_info.iter().map(|info| (info.row_count_source(), row_bytes(info))).collect(),
+        row_bytes: sent_info.iter().map(|info| (info.row_count_source(), info.bytes_per_row())).collect(),
         message_rows,
     };
     let outputs = sent_info.iter().enumerate()
@@ -574,7 +577,7 @@ pub fn tensor_parallel_all_reduce(name: &str, input: Tensor, path: AllReducePath
         fused: (path != AllReducePath::Nccl).then_some(fused),
         nccl: needs_nccl.then(|| AllReduceKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric }),
         max_fused_rows,
-        bytes_per_row: u64::from(input_info.last_fixed_dimension().get()) * u64::from(input_info.dtype.size_bytes()),
+        bytes_per_row: input_info.bytes_per_row(),
         row_count_source: input_info.row_count_source(),
     };
     let output = NewOutput { name: format!("{name}.output"), shape: input_info.shape.clone(), dtype: input_info.dtype };

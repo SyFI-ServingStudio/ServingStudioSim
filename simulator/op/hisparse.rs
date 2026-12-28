@@ -173,8 +173,7 @@ pub struct KernelModel {
 
 impl KernelModel {
     /// Load `path` (the evaluator's `costmodel_*.json`) at the `by_buffer`
-    /// entry closest to `buffer_tokens`. `anchors` defaults to GLM-5.3's 21
-    /// leader layers, the count the fit's formula states.
+    /// entry fitted for `buffer_tokens`; another buffer size has no fit.
     pub fn load(path: &str, buffer_tokens: u32) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("reading hisparse kernel model {path}: {e}"))?;
@@ -183,20 +182,17 @@ impl KernelModel {
         let by = v["by_buffer"]
             .as_object()
             .ok_or(format!("{path}: no by_buffer"))?;
-        let (key, e) = by
-            .iter()
-            .min_by_key(|(k, _)| {
-                k.parse::<i64>()
-                    .map_or(i64::MAX, |b| (b - i64::from(buffer_tokens)).abs())
-            })
-            .ok_or(format!("{path}: empty by_buffer"))?;
+        let key = buffer_tokens.to_string();
+        let e = by.get(&key).ok_or_else(|| {
+            format!("{path} is fitted for buffers of {:?} tokens, not {key}", by.keys().collect::<Vec<_>>())
+        })?;
         let f = |x: &serde_json::Value, what: &str| {
             x.as_f64()
                 .ok_or(format!("{path}: by_buffer.{key}: missing {what}"))
         };
         Ok(Self {
             source: format!("{} [B={key}]", v["candidate"].as_str().unwrap_or(path)),
-            anchors: v["anchors"].as_f64().unwrap_or(21.0),
+            anchors: f(&v["anchors"], "anchors (a model-wide field)")?,
             anchor_const_us: f(&e["anchor"]["const"], "anchor.const")?,
             anchor_per_request_us: f(&e["anchor"]["per_request"], "anchor.per_request")?,
             anchor_per_miss_row_us: f(&e["anchor"]["per_miss_row"], "anchor.per_miss_row")?,
@@ -818,7 +814,7 @@ mod tests {
 
     /// Catches the shipped cost model losing a buffer or a coefficient.
     #[test]
-    fn the_shipped_kernel_model_loads_at_the_nearest_buffer() {
+    fn the_shipped_kernel_model_loads_only_at_a_fitted_buffer() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../model/hisparse/glm53_hisparse_widetile512_B200_costmodel.json"
@@ -826,10 +822,8 @@ mod tests {
         let km = KernelModel::load(path, 65_536).unwrap();
         assert!(km.source.ends_with("[B=65536]"));
         assert_eq!(km.anchors, 21.0);
-        assert!(KernelModel::load(path, 40_000)
-            .unwrap()
-            .source
-            .ends_with("[B=32768]"));
+        assert!(KernelModel::load(path, 32_768).is_ok());
+        assert!(KernelModel::load(path, 40_000).is_err_and(|error| error.contains("65536")));
     }
 
     /// Catches load_once not declaring the latent the store reserves, or an

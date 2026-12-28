@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::bridge::{ArgsPayload, ConfigGrid, KernelKind, KernelMetrics, PerfApiBridge};
 use crate::cache::interp::{CoverageFlags, LeafMetrics};
-use crate::cache::{BackendCache, CacheKind, OutlierWarning, PeakRates};
+use crate::cache::{BackendCache, CacheKind, OutlierKind, PeakRates};
 use crate::lookup_warn::{self, FireContext, LookupSite, SiteInfo};
 use crate::result::CacheProbe;
 use crate::sweep::{SweepCoords, SweepGrid};
@@ -427,7 +427,6 @@ pub fn kernel_evals() -> u64 {
 /// `pub type FooKernel = Kernel<FooSpec>;`.
 pub struct Kernel<S: KernelSpec> {
     pub config: S::Config,
-    pub outlier_warnings: Vec<OutlierWarning>,
     caches: KernelCaches,
     /// Role name the kernel was built under; read by lookup warnings only.
     name: String,
@@ -464,11 +463,10 @@ impl<S: KernelSpec> Kernel<S> {
         if let Some(backends) = bridge.backend_override_for(&name) {
             config.set_backends(backends);
         }
-        let (caches, outlier_warnings) =
+        let caches =
             KernelCaches::fit(&name, &Configured::<S>(&config), bridge)?;
         Ok(Self {
             config,
-            outlier_warnings,
             caches,
             name,
             lookup: OnceLock::new(),
@@ -593,7 +591,7 @@ impl KernelCaches {
         name: &str,
         spec: &dyn ConfiguredSpec,
         bridge: &PerfApiBridge,
-    ) -> Result<(Self, Vec<OutlierWarning>), BuildError> {
+    ) -> Result<Self, BuildError> {
         ensure_has_backends(spec.kind(), spec.backends_field(), spec.backends())?;
         // The `cost_log` slot_backend index is a position-local `u8` with
         // [`LeafMetrics::NO_BACKEND`] (255) reserved for "no backend", so a
@@ -635,7 +633,7 @@ impl KernelCaches {
                 spec.describe_config(),
                 spec.backends(),
             );
-            return Ok((Self::none(bridge.answers_misses()), Vec::new()));
+            return Ok(Self::none(bridge.answers_misses()));
         }
 
         // A backend of another numeric format than the config's would price the
@@ -701,12 +699,11 @@ impl KernelCaches {
                     .map_err(|err| BuildError::from_perf_api(spec.kind(), backend, err))?;
             }
             bridge.record_missing(name.to_string(), spec.kind(), missing, total);
-            return Ok((Self::none(bridge.answers_misses()), Vec::new()));
+            return Ok(Self::none(bridge.answers_misses()));
         }
 
         let mut backend_caches = Vec::with_capacity(backends.len());
         let mut refined_fits = Vec::with_capacity(backends.len());
-        let mut outlier_warnings = Vec::new();
         for &backend in backends {
             let refined = match spec.refined_grid(backend) {
                 Some(refined) => {
@@ -798,6 +795,15 @@ impl KernelCaches {
             let profiled = bridge
                 .get_times(kept, spec.profile_kind(), spec.gpu_name())
                 .map_err(|err| BuildError::from_perf_api(spec.kind(), backend, err))?;
+            let unusable = profiled.iter().filter(|sample| !sample.is_finite()).count();
+            if unusable > 0 {
+                tracing::warn!(
+                    "[build]   kernel {name} ({}) backend={backend} gpu={}: {unusable} of its profile.db rows \
+                     are not finite; fitted without them",
+                    spec.kind(),
+                    spec.gpu_name(),
+                );
+            }
             // Reassemble the row-major sample grid: a non-finite placeholder at
             // each skipped cell (so `Cache2DLinear` drops + renormalizes),
             // profiled samples filling the others in order.
@@ -818,26 +824,22 @@ impl KernelCaches {
                     })
                     .collect()
             };
-            let (mut cache, warnings) = BackendCache::fit(
-                spec.kind(),
-                backend,
-                cache_kind,
+            let (mut cache, mut warnings) = BackendCache::fit(cache_kind,
                 sweep_grid,
                 &samples,
-            )?;
-            outlier_warnings.extend(warnings);
+            );
             if refined.is_some() && skipped.iter().any(|&drop| drop) {
-                cache.fill_gaps(spec.kind(), cache_kind, sweep_grid, &samples)?;
+                cache.fill_gaps(cache_kind, sweep_grid, &samples);
             }
             if limited {
-                outlier_warnings.extend(cache.limit_reach(
-                    spec.kind(),
-                    backend,
-                    cache_kind,
+                warnings.extend(cache.limit_reach(cache_kind,
                     sweep_grid,
                     &runs,
                     &samples,
-                )?);
+                ));
+            }
+            for warning in warnings.iter().filter(|warning| warning.kind != OutlierKind::NonFinite) {
+                tracing::debug!("[build]   kernel {name} ({}) backend={backend}: {}", spec.kind(), warning.detail);
             }
             backend_caches.push(cache);
             // Per-backend progress: one line per profile.db query (the slow unit).
@@ -852,7 +854,7 @@ impl KernelCaches {
             refined: refined_fits,
             answers_misses: false,
         };
-        Ok((caches, outlier_warnings))
+        Ok(caches)
     }
 
     /// Axis names and cache kind of backend `index`'s refined grid, if its
@@ -2023,14 +2025,10 @@ mod tests {
         let backend_caches = times
             .iter()
             .map(|&time_ms| {
-                BackendCache::fit(
-                    DefaultCoordsSpec::KIND,
-                    "test",
-                    CacheKind::Cache2DLinear(Extrapolation::Clamp),
+                BackendCache::fit(CacheKind::Cache2DLinear(Extrapolation::Clamp),
                     &grid,
                     &vec![metrics(time_ms); 4],
                 )
-                .unwrap()
                 .0
             })
             .collect();
@@ -2039,7 +2037,6 @@ mod tests {
                 backends: vec!["test"; times.len()],
                 gpu_name: "test-gpu".to_string(),
             },
-            outlier_warnings: Vec::new(),
             caches: KernelCaches {
                 backend_caches,
                 refined: Vec::new(),
@@ -2113,10 +2110,9 @@ mod tests {
             .map(|((x, y), ok)| if ok { metrics(scale * x * y) } else { KernelMetrics::non_finite() })
             .collect();
         let kind = CacheKind::Cache2DLinear(Extrapolation::Product);
-        let (mut cache, _) = BackendCache::fit(DefaultCoordsSpec::KIND, "test", kind, &grid, &samples).unwrap();
+        let (mut cache, _) = BackendCache::fit(kind, &grid, &samples);
         cache
-            .limit_reach(DefaultCoordsSpec::KIND, "test", kind, &grid, &runs, &samples)
-            .unwrap();
+            .limit_reach(kind, &grid, &runs, &samples);
         cache
     }
 
@@ -2126,7 +2122,6 @@ mod tests {
                 backends: vec!["test"; backend_caches.len()],
                 gpu_name: "test-gpu".to_string(),
             },
-            outlier_warnings: Vec::new(),
             caches: KernelCaches {
                 backend_caches,
                 refined: Vec::new(),
@@ -2166,14 +2161,10 @@ mod tests {
     #[test]
     fn best_of_prefers_a_backend_that_reaches_the_input() {
         let grid = SweepGrid::new(vec![vec![1.0, 2.0], vec![1.0, 4.0, 8.0]]);
-        let (reaching, _) = BackendCache::fit(
-            DefaultCoordsSpec::KIND,
-            "test",
-            CacheKind::Cache2DLinear(Extrapolation::Product),
+        let (reaching, _) = BackendCache::fit(CacheKind::Cache2DLinear(Extrapolation::Product),
             &grid,
             &vec![metrics(100.0); 6],
-        )
-        .unwrap();
+        );
         let kernel = kernel_of(vec![limited_backend(1.0), reaching]);
         let leaf = eval_at(&kernel, &Coords::new([2.0, 2.0]));
         assert_eq!((leaf.backend_index, leaf.m.time_ms), (1, 100.0));

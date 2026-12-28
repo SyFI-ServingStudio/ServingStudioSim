@@ -3,7 +3,8 @@
 //! Both take a region of ordinary op calls, record it, then [`dsl::take_calls`] turns those calls into one call in the recording. So:
 //! - a region cannot use `dsl::when` / `dsl::on_batch` / `dsl::per_rank` / `dsl::start_async` (recording panics): the whole composite is
 //!   evaluated on one batch under one predicate, so these go outside it;
-//! - entries by call name in the deployment's [`BackendDefaults`] match only the composite's name; ops inside go by kind / dtype.
+//! - the composite has no kernel of its own, so an entry for its call name in the deployment's [`BackendDefaults`] is refused. The ops
+//!   inside are looked up by their own call name, then by kind and dtype.
 
 use std::cell::OnceCell;
 use std::ops::Range;
@@ -44,7 +45,10 @@ struct InnerOp {
 
 /// The built ops, in order; slot names are `{composite slot name}.{op name}`. `counting` has the slots of the ops before them: an op's
 /// slot count is known only after its slots are created, so they are created on this temporary builder.
-fn build_ops(name: &str, ops: &[RecordedCall], backend_defaults: &BackendDefaults, bridge: &PerfApiBridge, counting: &mut CostTreeBuilder) -> Result<Vec<InnerOp>, BuildError> {
+fn build_ops(name: &str, call_name: &str, ops: &[RecordedCall], backend_defaults: &BackendDefaults, bridge: &PerfApiBridge, counting: &mut CostTreeBuilder) -> Result<Vec<InnerOp>, BuildError> {
+    if backend_defaults.call_names().any(|entry| entry == call_name) {
+        return Err(BuildError::InvalidProgram { program: name.to_string(), reason: format!("backends are set for the call {call_name}, which only groups other ops: set them by kernel kind, or for a call inside") });
+    }
     ops.iter()
         .filter_map(|op| op.op_description.as_ref().map(|description| {
             let built = description.build(format!("{name}.{}", op.name), &op.name, backend_defaults, bridge)?;
@@ -118,13 +122,19 @@ pub fn fastest(name: &str, candidates: Vec<Candidate<'_>>) -> Vec<Tensor> {
         match &chosen_outputs {
             None => chosen_outputs = Some(outputs),
             Some(expected) => {
-                let shapes = |tensors: &[Tensor]| tensors.iter().map(|tensor| tensor.shape()).collect::<Vec<_>>();
-                assert_eq!(shapes(expected), shapes(&outputs), "{name}: candidates have different output shapes");
+                let kinds = |tensors: &[Tensor]| tensors.iter().map(|tensor| (tensor.shape(), tensor.dtype())).collect::<Vec<_>>();
+                assert_eq!(kinds(expected), kinds(&outputs), "{name}: candidates have different output shapes or dtypes");
             }
         }
         collected.push(CollectedCandidate { ops, only_if: candidate.only_if, backends: candidate.backends });
     }
-    let (reads, writes) = external_access(collected.iter().flat_map(|candidate| &candidate.ops));
+    // Only one candidate runs: what one writes does not serve another's read.
+    let (mut reads, mut writes): (Vec<Tensor>, Vec<Tensor>) = (Vec::new(), Vec::new());
+    for candidate in &collected {
+        let (own_reads, own_writes) = external_access(candidate.ops.iter());
+        own_reads.into_iter().for_each(|read| if !reads.contains(&read) { reads.push(read) });
+        own_writes.into_iter().for_each(|write| if !writes.contains(&write) { writes.push(write) });
+    }
     let approximations = collected.iter().flat_map(|candidate| approximations_of(&candidate.ops)).collect();
     dsl::record_op(name, Box::new(FastestOpDescription { candidates: collected }), reads, vec![], writes);
     dsl::inherit_approximations(approximations);
@@ -157,12 +167,12 @@ impl OpDescription for FastestOpDescription {
         }
         Some(Approximation::Undefined("keeps whichever path is priced fastest; the condition on which the engine switches is not recorded"))
     }
-    fn build(&self, name: String, _call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
+    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut counting = CostTreeBuilder::new();
         let candidates = self.candidates.iter()
             .map(|candidate| {
                 let first_slot = counting.n_slots();
-                let ops = build_ops(&name, &candidate.ops, candidate.backends.as_ref().unwrap_or(backend_defaults), bridge, &mut counting)?;
+                let ops = build_ops(&name, call_name, &candidate.ops, candidate.backends.as_ref().unwrap_or(backend_defaults), bridge, &mut counting)?;
                 Ok(BuiltCandidate { ops, only_if: candidate.only_if.clone(), slots: first_slot..counting.n_slots() })
             })
             .collect::<Result<Vec<_>, BuildError>>()?;
@@ -298,8 +308,8 @@ impl OpDescription for RepeatOpDescription {
     fn fold_key(&self) -> String {
         format!("repeat {} {:?}", self.count, fold_keys(&self.ops))
     }
-    fn build(&self, name: String, _call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        Ok(Box::new(BuiltRepeatOp { count: self.count, ops: build_ops(&name, &self.ops, backend_defaults, bridge, &mut CostTreeBuilder::new())? }))
+    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
+        Ok(Box::new(BuiltRepeatOp { count: self.count, ops: build_ops(&name, call_name, &self.ops, backend_defaults, bridge, &mut CostTreeBuilder::new())? }))
     }
 }
 

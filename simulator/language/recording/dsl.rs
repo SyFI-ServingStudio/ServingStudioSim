@@ -179,6 +179,13 @@ impl TensorInfo {
     pub fn last_fixed_dimension(&self) -> &Dim {
         self.shape.last().expect("a scalar has no last dimension").fixed()
     }
+    /// Elements per row: all the dimensions after the first.
+    pub fn elements_per_row(&self) -> u64 {
+        self.shape[1..].iter().map(|extent| u64::from(extent.fixed().get())).product()
+    }
+    pub fn bytes_per_row(&self) -> u64 {
+        self.elements_per_row() * u64::from(self.dtype.size_bytes())
+    }
     pub fn part_width(&self, part: &str) -> &Dim {
         &self.parts.iter().find(|(name, _)| name == part).unwrap_or_else(|| panic!("{} has no part named {part}", self.name)).1
     }

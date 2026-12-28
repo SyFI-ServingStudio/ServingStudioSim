@@ -7,19 +7,19 @@
 use common::gpu::compute_capability;
 use common::Fabric;
 use kernel::kernels::{
-    AllReduceFusionKernelConfig, AllReduceFusionKernelInput, AllReduceFusionSpec, AllReduceKernel,
+    AllReduceFusionKernelConfig, AllReduceFusionKernelInput, AllReduceFusionSpec,
     AllReduceKernelConfig, AllReduceKernelInput,
 };
 use kernel::kernels::{
-    AllGatherKernel, AllGatherKernelConfig, AllGatherKernelInput, AllGatherSpec, AllReduceSpec, ReduceScatterKernel, ReduceScatterKernelConfig,
+    AllGatherKernelConfig, AllGatherKernelInput, AllGatherSpec, AllReduceSpec, ReduceScatterKernelConfig,
     ReduceScatterKernelInput, ReduceScatterSpec,
 };
 use kernel::bridge::DType;
-use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge, Probe};
+use kernel::Dim;
 use language::batch::{BatchPredicate, IterationBatch, RowCountSource};
 use language::dsl::{self, Approximation, CallKind, Extent, NewOutput, Tensor};
 use language::math::OpMath;
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SingleKernelOp};
+use crate::{OperandNames, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceKind, WorkspaceQuery};
 
 /// A communication group: how many ranks, over which interconnect. Set by the deployment.
@@ -44,7 +44,7 @@ pub fn all_reduce(name: &str, input: Tensor, group: CommunicationGroup) -> Tenso
             fabric: group.fabric,
         },
         row_count_source: input_info.row_count_source(),
-        bytes_per_row: u64::from(input_info.last_fixed_dimension().get()) * u64::from(input_info.dtype.size_bytes()),
+        bytes_per_row: input_info.bytes_per_row(),
     };
     let output = NewOutput { name: format!("{name}.output"), shape: input_info.shape.clone(), dtype: input_info.dtype };
     dsl::record_op(name, Box::new(op_description), vec![input], vec![output], vec![])[0]
@@ -57,6 +57,7 @@ pub fn all_gather_as_all_reduce(name: &str, shard: Tensor, group: CommunicationG
         return shard;
     }
     let shard_info = dsl::tensor_info(shard);
+    assert_eq!(shard_info.shape.len(), 2, "{name}: the shard must be [rows, width]");
     let full_width = shard_info.last_fixed_dimension().clone() * group.rank_count;
     let full_bytes_per_row = u64::from(full_width.get()) * u64::from(shard_info.dtype.size_bytes());
     assert!(full_bytes_per_row % 2 == 0, "{name}: {full_bytes_per_row} bytes per row cannot be halved");
@@ -87,7 +88,7 @@ pub fn all_reduce_fixed_shape(name: &str, input: Tensor, group: CommunicationGro
         return input;
     }
     let input_info = dsl::tensor_info(input);
-    let op_description = AllReduceFixedShapeOpDescription {
+    let op_description = AllReduceFixedShape {
         config: AllReduceKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -100,35 +101,20 @@ pub fn all_reduce_fixed_shape(name: &str, input: Tensor, group: CommunicationGro
     dsl::record_op(name, Box::new(op_description), vec![input], vec![output], vec![])[0]
 }
 
-struct AllReduceFixedShapeOpDescription {
+#[derive(Clone, Debug)]
+struct AllReduceFixedShape {
     config: AllReduceKernelConfig,
     message_size_bytes: u64,
 }
 
-impl OpDescription for AllReduceFixedShapeOpDescription {
-    fn fold_key(&self) -> String {
-        format!("all_reduce {:?} message={}", self.config, self.message_size_bytes)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<AllReduceSpec>(call_name, config.compute_dtype())?;
-        let kernel = AllReduceKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltAllReduceFixedShapeOp { name, kernel, message_size_bytes: self.message_size_bytes }))
-    }
-}
+impl SingleKernelOp for AllReduceFixedShape {
+    type Spec = AllReduceSpec;
 
-struct BuiltAllReduceFixedShapeOp {
-    name: String,
-    kernel: AllReduceKernel,
-    message_size_bytes: u64,
-}
-
-impl BuiltOp for BuiltAllReduceFixedShapeOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &AllReduceKernelConfig {
+        &self.config
     }
-    fn eval(&self, _batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, AllReduceKernelInput { message_size_bytes: self.message_size_bytes }, active, evaluator);
+    fn input(&self, _batch: &IterationBatch) -> AllReduceKernelInput {
+        AllReduceKernelInput { message_size_bytes: self.message_size_bytes }
     }
 }
 
@@ -152,6 +138,7 @@ pub fn fusion_or_nccl_all_reduce_with_fused_limit(name: &str, input: Tensor, gro
 
 fn fusion_or_nccl(name: &str, input: Tensor, group: CommunicationGroup, max_rows: u32, fused_token_limit: Option<u32>) -> Tensor {
     let input_info = dsl::tensor_info(input);
+    assert_eq!(input_info.shape.len(), 2, "{name}: the fused all-reduce takes [rows, hidden]");
     let row_count_source = input_info.row_count_source();
     let fused = AllReduceFusionKernelConfig {
         backends: Vec::new(),
@@ -181,7 +168,7 @@ fn fusion_or_nccl(name: &str, input: Tensor, group: CommunicationGroup, max_rows
                 fabric: group.fabric,
             },
             row_count_source,
-            bytes_per_row: u64::from(input_info.last_fixed_dimension().get()) * u64::from(input_info.dtype.size_bytes()),
+            bytes_per_row: input_info.bytes_per_row(),
         };
         let output = NewOutput { name: format!("{large_name}.output"), shape: input_info.shape.clone(), dtype: input_info.dtype };
         dsl::record_op(&large_name, Box::new(op_description), vec![input], vec![output], vec![])[0]
@@ -277,7 +264,7 @@ pub fn all_gather(name: &str, local: Tensor, full_shape: Vec<Extent>, group: Com
     if let (Some(local_elements), Some(full_elements)) = (element_count(&local_info.shape), element_count(&full_shape)) {
         assert_eq!(local_elements * u64::from(group.rank_count), full_elements, "{name}: elements of {} × {} ranks should equal the full element count", local_info.name, group.rank_count);
     }
-    let op_description = AllGatherOpDescription {
+    let op_description = AllGather {
         config: AllGatherKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric },
         message_size_bytes: fixed_bytes(name, &full_shape, local_info.dtype),
     };
@@ -301,7 +288,7 @@ pub fn all_gather_parameters(name: &str, shards: &[(Tensor, Vec<Dim>)], group: C
         let local_name = dsl::strip_layer_prefix(&shard_info.name).trim_end_matches(".shard").to_string();
         outputs.push(NewOutput { name: format!("{name}.{local_name}"), shape: full_shape.iter().cloned().map(Extent::Fixed).collect(), dtype: shard_info.dtype });
     }
-    let op_description = AllGatherOpDescription {
+    let op_description = AllGather {
         config: AllGatherKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric },
         message_size_bytes,
     };
@@ -320,7 +307,7 @@ pub fn reshard_parameters(name: &str, gathered: &[Tensor]) {
 /// its own local_shape of the sum (same dtype). The message is all bytes of full, as L1 `reduce_scatter` defines it.
 pub fn reduce_scatter(name: &str, full: Tensor, local_shape: Vec<Extent>, group: CommunicationGroup) -> Tensor {
     let full_info = dsl::tensor_info(full);
-    let op_description = ReduceScatterOpDescription {
+    let op_description = ReduceScatter {
         config: ReduceScatterKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric },
         message_size_bytes: fixed_bytes(name, &full_info.shape, full_info.dtype),
     };
@@ -347,7 +334,7 @@ pub fn reduce_scatter_gradients(name: &str, full_gradients: &[Tensor], shards: &
         reads.extend([*full_gradient, buffer]);
         writes.push(buffer);
     }
-    let op_description = ReduceScatterOpDescription {
+    let op_description = ReduceScatter {
         config: ReduceScatterKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric },
         message_size_bytes,
     };
@@ -364,7 +351,7 @@ pub fn all_reduce_gradients(name: &str, gradient_buffers: &[Tensor], group: Comm
         let buffer_info = dsl::tensor_info(*buffer);
         fixed_bytes(name, &buffer_info.shape, buffer_info.dtype)
     }).sum();
-    let op_description = AllReduceFixedShapeOpDescription {
+    let op_description = AllReduceFixedShape {
         config: AllReduceKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric },
         message_size_bytes,
     };
@@ -377,7 +364,7 @@ pub fn all_reduce_scalars(name: &str, scalars: &[Tensor], group: CommunicationGr
     for scalar in scalars {
         assert_eq!(dsl::tensor_info(*scalar).fixed_element_count(), 1, "{name}: {} is not a scalar", dsl::tensor_info(*scalar).name);
     }
-    let op_description = AllReduceFixedShapeOpDescription {
+    let op_description = AllReduceFixedShape {
         config: AllReduceKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric },
         message_size_bytes: scalars.len() as u64 * u64::from(DType::Fp32.size_bytes()),
     };
@@ -385,66 +372,36 @@ pub fn all_reduce_scalars(name: &str, scalars: &[Tensor], group: CommunicationGr
     dsl::record_op(name, Box::new(op_description), scalars.to_vec(), vec![output], vec![])[0]
 }
 
-struct AllGatherOpDescription {
+#[derive(Clone, Debug)]
+struct AllGather {
     config: AllGatherKernelConfig,
     message_size_bytes: u64,
 }
 
-impl OpDescription for AllGatherOpDescription {
-    fn fold_key(&self) -> String {
-        format!("all_gather {:?} message={}", self.config, self.message_size_bytes)
+impl SingleKernelOp for AllGather {
+    type Spec = AllGatherSpec;
+
+    fn config(&self) -> &AllGatherKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<AllGatherSpec>(call_name, config.compute_dtype())?;
-        let kernel = AllGatherKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltAllGatherOp { name, kernel, message_size_bytes: self.message_size_bytes }))
+    fn input(&self, _batch: &IterationBatch) -> AllGatherKernelInput {
+        AllGatherKernelInput { message_size_bytes: self.message_size_bytes }
     }
 }
 
-struct BuiltAllGatherOp {
-    name: String,
-    kernel: AllGatherKernel,
-    message_size_bytes: u64,
-}
-
-impl BuiltOp for BuiltAllGatherOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, _batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, AllGatherKernelInput { message_size_bytes: self.message_size_bytes }, active, evaluator);
-    }
-}
-
-struct ReduceScatterOpDescription {
+#[derive(Clone, Debug)]
+struct ReduceScatter {
     config: ReduceScatterKernelConfig,
     message_size_bytes: u64,
 }
 
-impl OpDescription for ReduceScatterOpDescription {
-    fn fold_key(&self) -> String {
-        format!("reduce_scatter {:?} message={}", self.config, self.message_size_bytes)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<ReduceScatterSpec>(call_name, config.compute_dtype())?;
-        let kernel = ReduceScatterKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltReduceScatterOp { name, kernel, message_size_bytes: self.message_size_bytes }))
-    }
-}
+impl SingleKernelOp for ReduceScatter {
+    type Spec = ReduceScatterSpec;
 
-struct BuiltReduceScatterOp {
-    name: String,
-    kernel: ReduceScatterKernel,
-    message_size_bytes: u64,
-}
-
-impl BuiltOp for BuiltReduceScatterOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &ReduceScatterKernelConfig {
+        &self.config
     }
-    fn eval(&self, _batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, ReduceScatterKernelInput { message_size_bytes: self.message_size_bytes }, active, evaluator);
+    fn input(&self, _batch: &IterationBatch) -> ReduceScatterKernelInput {
+        ReduceScatterKernelInput { message_size_bytes: self.message_size_bytes }
     }
 }

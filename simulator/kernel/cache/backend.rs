@@ -5,7 +5,7 @@
 //! results. Keeping this struct in its own file isolates the wrapping concern
 //! from the abstract `Cache` trait and its variants in `cache/mod.rs`.
 
-use crate::bridge::{BuildError, KernelKind, KernelMetrics};
+use crate::bridge::KernelMetrics;
 use crate::cache::interp::{CoverageFlags, LeafMetrics};
 use crate::cache::{build_cache, Cache, CacheKind, Extrapolation, OutlierWarning, PeakRates};
 use crate::sweep::SweepGrid;
@@ -57,20 +57,18 @@ struct Reach {
 /// launch-overhead plateau, where a far-field slope would run the time to
 /// zero). The other kinds keep their own form: `Cache1DLinear` already extends
 /// its edge segments (over the points it kept, so it does this itself), `Cache2DLinear(Product | Weighted)` their physics or
-/// fitted slopes, `Cache1DDirect` scales through the origin.
+/// fitted slopes.
 pub(crate) fn extends_last_segment(kind: CacheKind) -> bool {
     matches!(kind, CacheKind::Cache3DLinear | CacheKind::Cache2DLinear(Extrapolation::Clamp))
 }
 
 impl BackendCache {
     pub(crate) fn fit(
-        kernel_kind: KernelKind,
-        _backend: &'static str,
         cache_kind: CacheKind,
         sweep_grid: &SweepGrid,
         samples: &[KernelMetrics],
-    ) -> Result<(Self, Vec<OutlierWarning>), BuildError> {
-        let (cache, warnings) = build_cache(kernel_kind, cache_kind, sweep_grid, samples)?;
+    ) -> (Self, Vec<OutlierWarning>) {
+        let (cache, warnings) = build_cache(cache_kind, sweep_grid, samples);
         let last_segments = sweep_grid
             .axes()
             .iter()
@@ -91,7 +89,7 @@ impl BackendCache {
                     })
             })
             .collect();
-        Ok((
+        (
             Self {
                 cache,
                 bounds,
@@ -102,7 +100,7 @@ impl BackendCache {
                 filled: None,
             },
             warnings,
-        ))
+        )
     }
 
     /// Cover the inputs of a 2D grid whose surrounding cells all name no shape
@@ -113,11 +111,10 @@ impl BackendCache {
     /// second fit, flagged `EXTRAPOLATED`.
     pub(crate) fn fill_gaps(
         &mut self,
-        kernel_kind: KernelKind,
         cache_kind: CacheKind,
         sweep_grid: &SweepGrid,
         samples: &[KernelMetrics],
-    ) -> Result<(), BuildError> {
+    ) {
         let xs = &sweep_grid.axes()[1];
         let mut filled = samples.to_vec();
         for (line, out) in samples.chunks(xs.len()).zip(filled.chunks_mut(xs.len())) {
@@ -139,8 +136,7 @@ impl BackendCache {
                 };
             }
         }
-        self.filled = Some(build_cache(kernel_kind, cache_kind, sweep_grid, &filled)?.0);
-        Ok(())
+        self.filled = Some(build_cache(cache_kind, sweep_grid, &filled).0);
     }
 
     /// Restrict this backend to the grid cells its code can run. `runs` and
@@ -154,13 +150,11 @@ impl BackendCache {
     /// the input.
     pub(crate) fn limit_reach(
         &mut self,
-        kernel_kind: KernelKind,
-        backend: &'static str,
         cache_kind: CacheKind,
         sweep_grid: &SweepGrid,
         runs: &[bool],
         samples: &[KernelMetrics],
-    ) -> Result<Vec<OutlierWarning>, BuildError> {
+    ) -> Vec<OutlierWarning> {
         let axes = sweep_grid.axes();
         let mut span = vec![(f64::INFINITY, f64::NEG_INFINITY); axes.len()];
         for_each_cell(axes, |cell, coords| {
@@ -194,13 +188,13 @@ impl BackendCache {
                 }
             });
             let (cache, warnings) =
-                Self::fit(kernel_kind, backend, cache_kind, &SweepGrid::new(sub_axes), &sub_samples)?;
+                Self::fit(cache_kind, &SweepGrid::new(sub_axes), &sub_samples);
             (Some(Box::new(cache)), warnings)
         } else {
             (None, Vec::new())
         };
         self.reach = Some(Reach { open, runnable });
-        Ok(warnings)
+        warnings
     }
 
     /// Whether `sweep` lies within this backend's reach: always, unless
@@ -245,9 +239,6 @@ impl BackendCache {
                 format!("{kind:?}: each axis's last measured segment extended above the grid, the edge held below")
             }
             CacheKind::Cache1DLinear => "Cache1DLinear: the edge segment extended, never below the last point above the grid".into(),
-            CacheKind::Cache1DDirect => {
-                "Cache1DDirect: through the origin above, the first bucket held below".into()
-            }
             CacheKind::Cache2DLinear(Extrapolation::Product) => {
                 "Cache2DLinear(Product): the bilinear form extended, never below the edge above the grid".into()
             }
@@ -470,14 +461,10 @@ mod tests {
     #[test]
     fn backend_cache_eval_interpolates() {
         let grid = SweepGrid::new(vec![vec![1.0, 2.0]]);
-        let (cache, _warnings) = BackendCache::fit(
-            "single_gemm",
-            "torch",
-            CacheKind::Cache1DLinear,
+        let (cache, _warnings) = BackendCache::fit(CacheKind::Cache1DLinear,
             &grid,
             &[sample(1.0), sample(3.0)],
-        )
-        .expect("fit must succeed for a finite 1D batch");
+        );
 
         // Midpoint between the two profiled times (1.0, 3.0) → 2.0 ms.
         let leaf = cache.eval(&[1.5]);
@@ -487,14 +474,10 @@ mod tests {
     #[test]
     fn past_the_grid_holds_the_edge_bandwidth() {
         let grid = SweepGrid::new(vec![vec![1.0, 2.0]]);
-        let (cache, _warnings) = BackendCache::fit(
-            "single_gemm",
-            "torch",
-            CacheKind::Cache1DLinear,
+        let (cache, _warnings) = BackendCache::fit(CacheKind::Cache1DLinear,
             &grid,
             &[sample(1.0), sample(3.0)],
-        )
-        .expect("fit must succeed for a finite 1D batch");
+        );
         assert!(cache.contains(&[2.0]));
         assert!(!cache.contains(&[10.0]));
 
@@ -519,8 +502,7 @@ mod tests {
                 }
             }
         }
-        BackendCache::fit("test_3d", "test", CacheKind::Cache3DLinear, &SweepGrid::new(axes), &samples)
-            .expect("fit")
+        BackendCache::fit(CacheKind::Cache3DLinear, &SweepGrid::new(axes), &samples)
             .0
     }
 
@@ -563,7 +545,7 @@ mod tests {
             .iter()
             .map(|&(x, y)| sample(x + 10.0 * y))
             .collect();
-        let fit = |kind| BackendCache::fit("test_2d", "test", kind, &grid, &samples).unwrap().0;
+        let fit = |kind| BackendCache::fit(kind, &grid, &samples).0;
         let clamp = fit(CacheKind::Cache2DLinear(Extrapolation::Clamp));
         assert_eq!(time(&clamp, &[4.0, 1.0]), 14.0);
         assert_eq!(time(&clamp, &[0.5, 1.0]), 11.0);
@@ -581,10 +563,9 @@ mod tests {
             .map(|(sample, &ok)| if ok { sample } else { KernelMetrics::non_finite() })
             .collect();
         let (mut cache, _warnings) =
-            BackendCache::fit("single_gemm", "torch", cache_kind, grid, &samples).expect("fit");
+            BackendCache::fit(cache_kind, grid, &samples);
         cache
-            .limit_reach("single_gemm", "torch", cache_kind, grid, runs, &samples)
-            .expect("refit over the runnable cells");
+            .limit_reach(cache_kind, grid, runs, &samples);
         cache
     }
 

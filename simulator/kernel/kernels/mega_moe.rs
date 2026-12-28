@@ -1022,7 +1022,7 @@ mod tests {
                     })
                     .collect();
                 let kind = MegaMoeSpec::cache_kind(BACKEND);
-                BackendCache::fit(MegaMoeSpec::KIND, BACKEND, kind, grid, &samples).unwrap().0
+                BackendCache::fit(kind, grid, &samples).0
             };
             let (old, new) = (fit(&before, &mask), fit(&plane.grid, &mask));
             for most in [7u32, 100, 700, 2048] {
@@ -1323,14 +1323,10 @@ mod tests {
                 }
             })
             .collect();
-        let (cache, _) = BackendCache::fit(
-            MegaMoeSpec::KIND,
-            "deepgemm_sm100",
-            MegaMoeSpec::cache_kind("deepgemm_sm100"),
+        let (cache, _) = BackendCache::fit(MegaMoeSpec::cache_kind("deepgemm_sm100"),
             &grid,
             &samples,
-        )
-        .unwrap();
+        );
         let input = MegaMoeKernelInput {
             num_tokens: 16370,
             group_tokens: 65466,

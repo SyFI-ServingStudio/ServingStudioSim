@@ -428,14 +428,12 @@ mod tests {
                 })
                 .collect();
             let fit = || {
-                BackendCache::fit("row_all_gather", "test", refined.cache_kind, &refined.grid, &samples)
-                    .unwrap()
+                BackendCache::fit(refined.cache_kind, &refined.grid, &samples)
                     .0
             };
             let (measured, mut filled) = (fit(), fit());
             filled
-                .fill_gaps("row_all_gather", refined.cache_kind, &refined.grid, &samples)
-                .unwrap();
+                .fill_gaps(refined.cache_kind, &refined.grid, &samples);
             let mut gaps = Vec::new();
             for total in 1..=32u32 {
                 for largest in total.div_ceil(ranks)..=total {

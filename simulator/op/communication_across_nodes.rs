@@ -197,11 +197,13 @@ impl BuiltOp for BuiltRingOverP2pInterOp {
 pub fn moe_alltoall_across_nodes(name: &str, input: Tensor, routing: Tensor, output_shape: Vec<Extent>, direction: MoeAlltoallDirection,
     expert_parallel: &ExpertParallelTraining, gpus_per_node: u32, cross_node_profile_gpu: &str) -> Tensor {
     let ep_size = expert_parallel.group.rank_count;
-    assert!(ep_size > gpus_per_node && ep_size % gpus_per_node == 0, "{name}: EP {ep_size} should span a whole number of nodes, more than one ({gpus_per_node} GPUs per node)");
+    assert!(gpus_per_node > 0 && ep_size > gpus_per_node && ep_size % gpus_per_node == 0, "{name}: EP {ep_size} should span a whole number of nodes, more than one ({gpus_per_node} GPUs per node)");
     let node_count = ep_size / gpus_per_node;
     let experts_per_node = expert_parallel.num_experts / node_count;
     let input_info = dsl::tensor_info(input);
+    assert_eq!(input_info.dtype, DType::Bf16, "{name}: the exchange is modeled for bf16");
     let hidden = input_info.last_fixed_dimension().clone();
+    // Per forwarded row: combine's input is [rows, top_k, hidden], of which a rank forwards one row per target.
     let hidden_bytes = u64::from(hidden.get()) * u64::from(DType::Bf16.size_bytes());
     let op_description = MoeAlltoallAcrossNodesOpDescription {
         across_nodes: p2p_inter_config(expert_parallel.group, cross_node_profile_gpu),

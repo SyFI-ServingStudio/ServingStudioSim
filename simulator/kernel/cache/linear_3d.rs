@@ -466,7 +466,7 @@ mod tests {
         }
 
         let (grid, samples) = cube_samples(|x| x.iter().sum::<f64>() + 1.0);
-        let (cache, _) = build_cache("test", CacheKind::Cache3DLinear, &grid, &samples).unwrap();
+        let (cache, _) = build_cache(CacheKind::Cache3DLinear, &grid, &samples);
         assert_eq!(cache.eval(&[0.5; 3]).coverage, CoverageFlags::EMPTY);
 
         for (kind, grid, samples) in [
@@ -476,17 +476,13 @@ mod tests {
                 vec![sample(1.0), sample(2.0)],
             ),
             (
-                CacheKind::Cache1DDirect,
-                SweepGrid::new(vec![vec![1.0, 2.0]]),
-                vec![sample(1.0), sample(2.0)],
-            ),
-            (
                 CacheKind::Cache2DLinear(Extrapolation::Clamp),
                 SweepGrid::new(vec![vec![1.0], vec![1.0]]),
                 vec![sample(1.0)],
             ),
         ] {
-            assert!(build_cache("test", kind, &grid, &samples).is_ok());
+            let point: Vec<f64> = grid.axes().iter().map(|axis| axis[0]).collect();
+            assert_eq!(build_cache(kind, &grid, &samples).0.eval(&point).m.time_ms, 1.0);
         }
     }
 }

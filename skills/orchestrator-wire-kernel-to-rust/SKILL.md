@@ -170,7 +170,7 @@ Things to verify:
 - the reported error is acceptable under the user-specified threshold, or the
   default fidelity bar from `impl-validate-kernel-cache`;
 - deviations are localized by region and failure mode: interior interpolation,
-  extrapolation, quantization bucket boundaries, re-axis mismatch, or noisy
+  extrapolation, re-axis mismatch, or noisy
   backend measurements;
 - unacceptable error on a kernel whose share justifies it gets one concrete
   remediation attempt: a denser sweep grid, a different built-in cache kind, a
@@ -181,10 +181,6 @@ Things to verify:
   or fitting mechanism, or change the public query/input contract, ask the user
   before continuing;
 - after remediation, rerun fidelity and validate the new final result.
-
-Use `Cache1DDirect` quantization the same way: probe inside buckets and at
-boundaries through the fidelity harness, then compare Rust cache output to
-`perf_api` ground truth.
 
 ## Closeout
 
