@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-IR_VERSION = 4
+IR_VERSION = 5
 
 #: The real kernel for a placeholder whose ``math`` in the IR says what it computes; parameter names
 #: are in the IR's operand order. Source: vLLM 5629b2614 for all of them.
@@ -334,8 +334,8 @@ def _parse_slot(entry: Mapping[str, Any]) -> Slot:
     for launch in entry["launches"]:
         if not launch["profilable"]:
             raise ProgramError(
-                f"{entry['kind']} cannot run {launch['args']}: its time is extrapolated "
-                "from rows within the range its config covers"
+                f"{entry['kind']} cannot run {launch['args']} in one launch: its time comes "
+                "from smaller launches, or from rows of a narrower config"
             )
     launches = tuple(
         {key: value for key, value in launch["args"].items() if key != "backend"}

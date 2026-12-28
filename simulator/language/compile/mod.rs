@@ -323,16 +323,28 @@ impl CompiledProgram {
     /// if every slot that may run did.
     pub(crate) fn keep_chosen(&self, batch: &IterationBatch, slots: &mut [LeafMetrics]) -> Vec<bool> {
         let mut lost = vec![false; slots.len()];
+        self.for_each_running_op(batch, |op, batch, own| op.keep_chosen(batch, &mut slots[own.clone()], &mut lost[own]));
+        lost
+    }
+
+    /// The slots whose choice by price depends on a slot in `by_rule` ([`BuiltOp::mark_uncertain_choice`]).
+    pub(crate) fn uncertain_choice(&self, batch: &IterationBatch, by_rule: &[bool]) -> Vec<bool> {
+        let mut uncertain = vec![false; by_rule.len()];
+        self.for_each_running_op(batch, |op, batch, own| op.mark_uncertain_choice(batch, &by_rule[own.clone()], &mut uncertain[own]));
+        uncertain
+    }
+
+    /// Calls `visit` with each op whose predicates hold, its batch and its slots.
+    fn for_each_running_op(&self, batch: &IterationBatch, mut visit: impl FnMut(&dyn BuiltOp, &IterationBatch, std::ops::Range<usize>)) {
         let batches = self.resolve_batches(batch);
         let mut first_slot = 0;
         for op_call in &self.op_calls {
             let own_slots = first_slot..first_slot + op_call.slot_count;
             first_slot = own_slots.end;
             if op_call.predicates.iter().all(|(predicate, batch_index)| predicate.is_met(batches[*batch_index])) {
-                op_call.built_op.keep_chosen(batches[op_call.batch_index], &mut slots[own_slots.clone()], &mut lost[own_slots]);
+                visit(op_call.built_op.as_ref(), batches[op_call.batch_index], own_slots);
             }
         }
-        lost
     }
 
     /// What each launched slot needs beside its operands ([`BuiltOp::workspace`]). None: it does not launch, or its op does not say, or

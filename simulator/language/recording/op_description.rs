@@ -97,6 +97,9 @@ pub trait BuiltOp: Send + Sync {
     /// Zeroes the slots that do not run once the prices are known and marks them in `lost`: `slots` are this op's, each priced as if
     /// it ran. Only [`op::fastest`](../../op/composition.rs) chooses by price. Call it once per set of prices.
     fn keep_chosen(&self, _batch: &IterationBatch, _slots: &mut [LeafMetrics], _lost: &mut [bool]) {}
+    /// Marks the slots of candidates that compete by price while one of them has a slot in `by_rule`, whose price only the simulation
+    /// knows: which of them runs is then uncertain.
+    fn mark_uncertain_choice(&self, _batch: &IterationBatch, _by_rule: &[bool], _uncertain: &mut [bool]) {}
     /// The memory one launch of a slot needs beside its operands, written per backend from the engine source. An empty list: the source was
     /// read and it needs none; `None` (default): unknown. Asked only for slots whose `launches_slot` is true; pricing does not read it.
     fn workspace(&self, _query: &WorkspaceQuery) -> Option<Vec<Workspace>> {

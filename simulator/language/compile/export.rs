@@ -34,7 +34,7 @@ use crate::compile::SlotLaunches;
 use crate::compile::trace::{DurationSource, MixedDurations};
 
 /// Version of the IR; the executor accepts only its own.
-pub const IR_VERSION: u32 = 4;
+pub const IR_VERSION: u32 = 5;
 
 /// The execution IR of rank `rank` of program `program` on `batch`. `predict` predicts every slot on a batch ([`trace::mixed_durations`],
 /// or [`MixedDurations::placeholder_only`] in tests).
@@ -191,7 +191,7 @@ fn launch_of(entry: &KernelQueryEntry, config: &Value, backend: &str, input: &Va
     }
     Ok(json!({
         "backend": backend, "args": args, "exact_row": exact_row, "extrapolated": extrapolated,
-        // False: priced from rows of a narrower config; the profiler refuses these args, so the launch cannot be replayed.
+        // False: priced as several smaller launches or from rows of a narrower config; these args cannot be replayed as one launch.
         "profilable": read["profilable"],
         "rows_read": row_indices.iter().map(|&row| rows["rows"][row]["coords"].clone()).collect::<Vec<_>>(),
     }))
@@ -427,4 +427,22 @@ fn export_tensor(recording: &Recording, tensor: Tensor, views: &ViewResolver) ->
         "checkpoint_dtype": info.checkpoint_dtype.map(|dtype| dtype.as_str()), "shape": shape,
         "symbolic_shape": info.shape.iter().map(Extent::label).collect::<Vec<_>>(), "view": view,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The export keeps the input whole, so an input the price splits (the cooperative top-k takes 64 requests) is not one launch to replay.
+    #[test]
+    fn an_input_priced_as_several_launches_is_exported_as_not_profilable() {
+        let entry = inventory::iter::<KernelQueryEntry>.into_iter().find(|entry| entry.kind == "sparse_indexer_topk").unwrap();
+        let config = json!({
+            "backends": ["vllm_cuda_cooperative"], "gpu_name": "NVIDIA B200", "next_n": 1, "max_model_len": 65536, "top_k": 512,
+            "logits_row_stride": 65536, "logits_dtype": "fp32", "index_dtype": "int32", "context_mode": "uniform_random",
+        });
+        let launch = |batch_size: u32| launch_of(entry, &config, "vllm_cuda_cooperative", &json!({ "batch_size": batch_size, "context_len": 4096 })).unwrap();
+        assert_eq!((launch(100)["args"]["batch_size"].clone(), launch(100)["profilable"].clone()), (json!(100), json!(false)));
+        assert_eq!(launch(64)["profilable"], true);
+    }
 }

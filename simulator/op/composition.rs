@@ -275,6 +275,15 @@ impl BuiltOp for BuiltFastestOp {
             lost[loser.slots.clone()].fill(true);
         }
     }
+    fn mark_uncertain_choice(&self, batch: &IterationBatch, by_rule: &[bool], uncertain: &mut [bool]) {
+        let competing: Vec<_> = self.candidates.iter().filter(|candidate| candidate.competes(batch)).collect();
+        for inner in competing.iter().flat_map(|candidate| &candidate.ops) {
+            inner.op.mark_uncertain_choice(batch, &by_rule[inner.slots.clone()], &mut uncertain[inner.slots.clone()]);
+        }
+        if competing.len() > 1 && competing.iter().any(|candidate| by_rule[candidate.slots.clone()].contains(&true)) {
+            competing.iter().for_each(|candidate| uncertain[candidate.slots.clone()].fill(true));
+        }
+    }
     /// Which of several competing candidates runs depends on their prices, which are not known here: all of them count as launching until
     /// [`Self::keep_chosen`].
     fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
@@ -337,6 +346,9 @@ impl BuiltOp for BuiltRepeatOp {
     }
     fn keep_chosen(&self, batch: &IterationBatch, slots: &mut [LeafMetrics], lost: &mut [bool]) {
         self.ops.iter().for_each(|inner| inner.op.keep_chosen(batch, &mut slots[inner.slots.clone()], &mut lost[inner.slots.clone()]));
+    }
+    fn mark_uncertain_choice(&self, batch: &IterationBatch, by_rule: &[bool], uncertain: &mut [bool]) {
+        self.ops.iter().for_each(|inner| inner.op.mark_uncertain_choice(batch, &by_rule[inner.slots.clone()], &mut uncertain[inner.slots.clone()]));
     }
     fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
         let (op, own_slot) = op_of_slot(&self.ops, slot);
@@ -451,5 +463,24 @@ mod tests {
                 assert_eq!(kept, expected, "{prices:?}");
             }
         }
+    }
+
+    /// A slot whose price only the simulation knows makes every choice it takes part in uncertain, whatever its own size: two such slots
+    /// can turn a choice that neither turns alone. A competition without one stands.
+    #[test]
+    fn a_rule_priced_slot_makes_its_competition_uncertain() {
+        let priced = || (Box::new(Priced(Some(1.0))) as Box<dyn BuiltOp>, 1);
+        let (nested, slot_count) = fastest_of(vec![fastest_of(vec![priced(), priced()]), priced()]);
+        let (single, _) = fastest_of(vec![priced()]);
+        let marked = |op: &dyn BuiltOp, by_rule: &[bool]| {
+            let mut uncertain = vec![false; by_rule.len()];
+            op.mark_uncertain_choice(&IterationBatch::default(), by_rule, &mut uncertain);
+            uncertain
+        };
+        assert_eq!(slot_count, 3);
+        assert_eq!(marked(nested.as_ref(), &[false; 3]), [false; 3]);
+        assert_eq!(marked(nested.as_ref(), &[true, false, false]), [true; 3]);
+        assert_eq!(marked(nested.as_ref(), &[false, false, true]), [true; 3]);
+        assert_eq!(marked(single.as_ref(), &[true]), [false]);
     }
 }

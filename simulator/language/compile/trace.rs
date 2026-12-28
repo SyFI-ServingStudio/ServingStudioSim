@@ -88,8 +88,8 @@ pub struct MixedDurations {
 impl MixedDurations {
     /// Of the candidates an op chooses from by price, keeps the one it would take.
     fn drop_losers(&mut self, compiled: &CompiledProgram, batch: &IterationBatch) {
-        let by_rule: Vec<usize> = (0..self.sources.len()).filter(|&slot| self.sources[slot] == DurationSource::ByRule).collect();
-        self.uncertain_choice = uncertain_choices(&self.slots, &by_rule, |slots| compiled.keep_chosen(batch, slots));
+        let by_rule: Vec<bool> = self.sources.iter().map(|source| *source == DurationSource::ByRule).collect();
+        self.uncertain_choice = compiled.uncertain_choice(batch, &by_rule);
         let lost = compiled.keep_chosen(batch, &mut self.slots);
         for (index, _) in lost.iter().enumerate().filter(|(_, lost)| **lost) {
             self.sources[index] = DurationSource::NotExecuted;
@@ -120,20 +120,6 @@ impl MixedDurations {
         durations.drop_losers(compiled, batch);
         durations
     }
-}
-
-/// The slots `choose` would keep or drop differently if one of the slots `by_rule` cost nothing, or more than anything else.
-fn uncertain_choices(slots: &[LeafMetrics], by_rule: &[usize], choose: impl Fn(&mut [LeafMetrics]) -> Vec<bool>) -> Vec<bool> {
-    let lost = choose(&mut slots.to_vec());
-    let mut uncertain = vec![false; slots.len()];
-    for &slot in by_rule {
-        for time_ms in [0.0, f32::MAX] {
-            let mut priced = slots.to_vec();
-            priced[slot].m.time_ms = time_ms;
-            uncertain.iter_mut().zip(lost.iter().zip(choose(&mut priced))).for_each(|(uncertain, (lost, other))| *uncertain |= *lost != other);
-        }
-    }
-    uncertain
 }
 
 /// Each slot's duration, measured if profile.db has it and a placeholder otherwise (rules in the module comment). compiled may be built
@@ -479,19 +465,4 @@ pub fn write_chrome_trace(path: &Path, trace: &Value) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, serde_json::to_string(trace).expect("the trace serializes"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Slots 0 and 1 compete, slot 2 always runs. Priced by a rule, slot 0 may win or lose; slot 2's price decides nothing.
-    #[test]
-    fn a_choice_is_uncertain_only_where_a_rule_priced_slot_competes() {
-        let slots = [25.0, 30.0, 5.0].map(|time_ms| { let mut slot = LeafMetrics::ZERO; slot.m.time_ms = time_ms; slot });
-        let faster = |slots: &mut [LeafMetrics]| { let first_wins = slots[0].m.time_ms <= slots[1].m.time_ms; vec![!first_wins, first_wins, false] };
-        assert_eq!(uncertain_choices(&slots, &[0], faster), [true, true, false]);
-        assert_eq!(uncertain_choices(&slots, &[2], faster), [false; 3]);
-        assert_eq!(uncertain_choices(&slots, &[], faster), [false; 3]);
-    }
 }

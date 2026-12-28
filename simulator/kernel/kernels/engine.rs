@@ -609,10 +609,14 @@ impl KernelCaches {
             LeafMetrics::NO_BACKEND,
         );
 
+        // Before any grid, which may divide by a field the rules require to be positive.
+        let valid = || spec.validate().map_err(|error| BuildError::InvalidConfig { name: name.to_string(), kind: spec.kind(), reason: error.to_string() });
+
         // Kernel-config records: record the config and the grid it asks for,
         // whatever the mode. Recording enumerates the grid itself, so it does not
         // depend on which of the paths below runs.
         if bridge.records_configs() {
+            valid()?;
             bridge.record_config(
                 name,
                 spec.kind(),
@@ -640,9 +644,8 @@ impl KernelCaches {
             return Ok(Self::none(bridge.answers_misses()));
         }
 
-        // Before the grid, which may divide by a field the rules require to be positive. A structure-only build above asks for no price,
-        // so it may have a geometry nobody can profile.
-        spec.validate().map_err(|error| BuildError::InvalidConfig { name: name.to_string(), kind: spec.kind(), reason: error.to_string() })?;
+        // A structure-only build above asks for no grid, so it may have a geometry nobody can profile.
+        valid()?;
 
         // A backend of another numeric format than the config's would price the
         // wrong kernel without any missing row to say so: check every candidate
@@ -1306,10 +1309,10 @@ where
 ///   A backend that runs only part of the grid ([`KernelSpec::backend_runs`])
 ///   answers from that part, as in [`Kernel::eval`].
 ///
-/// `profilable`: the profiler takes each launch's own args. It is false for an
-/// input outside the range the config names (a context longer than its
-/// `max_model_len`), which is priced from the edge rows but cannot be replayed
-/// with these args.
+/// `profilable`: the backend runs the input as given, in one launch. It is false
+/// for an input priced as several smaller ones (100 requests on a backend that
+/// takes 64) and for one outside the range the config names (a context longer
+/// than its `max_model_len`): neither can be replayed with the input's args.
 ///
 /// The grid is the shipped one. A backend with a [`KernelSpec::refined_grid`]
 /// is fitted on that instead once its rows are measured, which takes the DB to
@@ -1448,13 +1451,12 @@ fn rows_of_config(
     for input in inputs {
         let (coords, launches) = launch_coords(input, backend, &|coords| !cells_around(coords).1)?;
         let mut extrapolated = !within_reach(&coords);
-        let mut profilable = true;
+        let cell = SweepGrid::new(coords.as_slice().iter().map(|&x| vec![x]).collect());
+        let profilable = launches.len() == 1 && !spec.infeasible_mask(&cell).contains(&true) && spec.enumerate(&cell, backend).iter().all(|args| spec.backend_runs(backend, args));
         let mut indices = Vec::new();
         for launch in &launches {
             let (around, beyond) = cells_around(launch);
             extrapolated |= beyond || !within_reach(launch);
-            let cell = SweepGrid::new(launch.as_slice().iter().map(|&x| vec![x]).collect());
-            profilable &= !spec.infeasible_mask(&cell).contains(&true) && spec.enumerate(&cell, backend).iter().all(|args| spec.backend_runs(backend, args));
             indices.extend(around.into_iter().filter(|&cell| feasible[cell]));
         }
         indices.sort_unstable();
