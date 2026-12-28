@@ -149,7 +149,7 @@ impl Glm52AllToAll {
     fn select_experts(&self, normed: Tensor, router: Tensor) -> Tensor {
         let cast = op::elementwise("moe.router.fp32_cast", &[normed], vec![normed.last_dim()], DType::Fp32);
         let logits = op::gemm("moe.router.gemm", op::approximate_dtype("moe.router.gemm_input", cast, router.dtype(),
-            Approximation::PriceOnly("the router scores in fp32; it is priced as a gemm of the same shape in the checkpoint dtype")), router.transposed(), GemmOutput::New);
+            Approximation::PriceOnly("the router scores in fp32; it is priced as a bf16 gemm")), router.transposed(), GemmOutput::New);
         // Reads the scores and the sigmoid outputs once each; writes an fp32 weight and an int32 index per selected expert.
         let read_bytes = 2 * router.shape()[0].fixed().clone() * DType::Fp32.size_bytes();
         let selected = 2 * Dim::param("top_k", self.exchange.experts_per_token);
@@ -223,7 +223,7 @@ impl ExpertShards {
     }
 }
 
-/// fp8: the checkpoint's linear layers and experts are fp8 (lm_head and embedding stay bf16). Unless mtp_mode is Off, each decode request
+/// fp8: the checkpoint's linear layers and experts are fp8 (embedding, router, lm_head and the MTP layer's eh_proj stay bf16). Unless mtp_mode is Off, each decode request
 pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmDsaMoeParallel, routing: &RoutingDistribution, fp8: bool, mtp_mode: Glm52MtpMode, folding: LayerFolding,
     bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel, BuildError> {
     let (ep_size, num_experts) = (u32::from(parallel.ep_size), model.num_experts.get());
@@ -253,7 +253,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmDsaMoePara
         attention: SparseMlaBlock::new(layer, model, computes_index, &path),
         post_attention_norm: DecoderLayer::norm_weight(layer, model),
         feed_forward: FeedForward::Moe {
-            router: dsl::parameter(&format!("layers.{layer}.moe.router.weight"), vec![model.num_experts.clone(), model.hidden_dim.clone()], linear_dtype),
+            router: dsl::parameter(&format!("layers.{layer}.moe.router.weight"), vec![model.num_experts.clone(), model.hidden_dim.clone()], DType::Bf16),
             shared_experts: SwigluMlp::new(layer, "moe.shared_experts", &model.hidden_dim, model.moe_intermediate_dim.clone() * model.num_shared_experts, linear_dtype),
             experts: (0..ep_size as usize).map(|rank| Experts::new(&format!("layers.{layer}.moe.routed_rank{rank}"), &model.hidden_dim, &model.moe_intermediate_dim, linear_dtype,
                 shards.load(rank), if fp8 { ExpertKernels::BlockScaleFp8 } else { ExpertKernels::GroupedGemm })).collect(),
@@ -282,8 +282,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmDsaMoePara
             final_norm: dsl::parameter("final_norm.weight", vec![model.hidden_dim.clone()], DType::Bf16),
             lm_head,
             mtp: (mtp_mode != Glm52MtpMode::Off).then(|| Mtp {
-                // The MTP lm_head has the linear layers' dtype, the main lm_head stays bf16; under fp8 it is therefore a separate weight.
-                ends: MtpEnds::new(mtp_layer, model, linear_dtype, if fp8 { dsl::parameter("mtp.lm_head.weight", vocab_by_hidden(), linear_dtype) } else { lm_head }),
+                ends: MtpEnds::new(mtp_layer, model, lm_head),
                 layer: sparse_layer(mtp_layer, mtp_mode == Glm52MtpMode::FullIndex),
             }),
             exchange: ExpertAlltoall { ep_size, experts_per_token: model.router_top_k, num_experts, fabric: Fabric::Nvlink },

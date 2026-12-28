@@ -431,7 +431,23 @@ pub fn record(gpu_name: &str, region: impl FnOnce()) -> Recording {
     });
     let _clear = ClearOnExit;
     region();
-    RECORDING.with(|recording| recording.borrow_mut().take().unwrap())
+    let recording = RECORDING.with(|recording| recording.borrow_mut().take().unwrap());
+    #[cfg(test)]
+    RECORDED_TENSORS.with_borrow_mut(|kept| if let Some(tensors) = kept { tensors.extend(recording.tensors.iter().cloned()) });
+    recording
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECORDED_TENSORS: RefCell<Option<Vec<TensorInfo>>> = const { RefCell::new(None) };
+}
+
+/// The tensors of every [`record`] in `build`, which builds a model and keeps no recording.
+#[cfg(test)]
+pub(crate) fn recorded_tensors(build: impl FnOnce()) -> Vec<TensorInfo> {
+    RECORDED_TENSORS.set(Some(Vec::new()));
+    build();
+    RECORDED_TENSORS.take().unwrap()
 }
 
 /// Runs action on the current recording. The borrow lasts only for this call and never spans user code.

@@ -216,7 +216,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52SglangNvfp4TpD
             final_norm: dsl::parameter("final_norm.weight", vec![hidden], DType::Bf16),
             lm_head,
             mtp: (mtp_mode != Glm52MtpMode::Off).then(|| Mtp {
-                ends: MtpEnds::new(mtp_layer, model, DType::Bf16, lm_head),
+                ends: MtpEnds::new(mtp_layer, model, lm_head),
                 layer: decoder_layer(mtp_layer, mtp_mode == Glm52MtpMode::FullIndex, false),
             }),
             group: CommunicationGroup { rank_count: tp_size, fabric: Fabric::Nvlink },

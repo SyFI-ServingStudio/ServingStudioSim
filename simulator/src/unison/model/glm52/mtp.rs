@@ -5,7 +5,7 @@ use crate::unison::model::glm52::config::Glm52ModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;
-use crate::unison::dsl::{self, Approximation, Extent, Tensor};
+use crate::unison::dsl::{self, Extent, Tensor};
 use crate::unison::op::{self, GemmOutput};
 
 use super::tensor_parallel::Hidden;
@@ -20,21 +20,16 @@ pub struct MtpEnds {
     hidden: Dim,
 }
 
-fn linear(name: &str, input: Tensor, weight: Tensor) -> Tensor {
-    let input = op::approximate_dtype(&format!("{name}_input"), input, weight.dtype(), Approximation::PriceOnly("the quantization of this input is not priced"));
-    op::gemm(name, input, weight.transposed(), GemmOutput::New)
-}
-
 impl MtpEnds {
-    /// lm_head is this rank's shard [vocab / tp, hidden].
-    pub fn new(layer: usize, model: &Glm52ModelCfg, linear_dtype: DType, lm_head: Tensor) -> Self {
+    /// lm_head is the target's own, this rank's shard [vocab / tp, hidden]: vLLM shares it with the MTP layer.
+    pub fn new(layer: usize, model: &Glm52ModelCfg, lm_head: Tensor) -> Self {
         let hidden = model.hidden_dim.clone();
         let weight = |name: &str, shape: Vec<Dim>, dtype: DType| dsl::parameter(&format!("layers.{layer}.mtp.{name}.weight"), shape, dtype);
         MtpEnds {
             embedding: weight("embedding", vec![model.vocab_size.clone(), hidden.clone()], DType::Bf16),
             embedding_norm: weight("embedding_norm", vec![hidden.clone()], DType::Bf16),
             previous_hidden_norm: weight("previous_hidden_norm", vec![hidden.clone()], DType::Bf16),
-            combine: weight("combine", vec![hidden.clone(), 2 * hidden.clone()], linear_dtype),
+            combine: weight("combine", vec![hidden.clone(), 2 * hidden.clone()], DType::Bf16),
             head_norm: weight("head_norm", vec![hidden.clone()], DType::Bf16),
             lm_head,
             hidden,
@@ -53,7 +48,7 @@ impl MtpEnds {
         let embedded = op::rms_norm("mtp.embedding_norm", embedded, self.embedding_norm, None);
         let previous = op::rms_norm("mtp.previous_hidden_norm", previous_hidden, self.previous_hidden_norm, None);
         let packed = op::elementwise("mtp.concat", &[embedded, previous], vec![2 * self.hidden.clone()], DType::Bf16);
-        linear("mtp.combine", packed, self.combine)
+        op::gemm("mtp.combine", packed, self.combine.transposed(), GemmOutput::New)
     }
 
     /// Only the last row of each request enters the sampling head.
@@ -61,6 +56,6 @@ impl MtpEnds {
         let endpoint = |value: Tensor, name: &str| dsl::view_with_rows(value, RowCountSource::Requests, name);
         let summed = op::elementwise("mtp.residual_add", &[endpoint(output.sublayer_output, "mtp.output_endpoints"), endpoint(output.residual, "mtp.residual_endpoints")],
             vec![self.hidden.clone()], DType::Bf16);
-        linear("mtp.lm_head", op::rms_norm("mtp.head_norm", summed, self.head_norm, None), self.lm_head)
+        op::gemm("mtp.lm_head", op::rms_norm("mtp.head_norm", summed, self.head_norm, None), self.lm_head.transposed(), GemmOutput::New)
     }
 }

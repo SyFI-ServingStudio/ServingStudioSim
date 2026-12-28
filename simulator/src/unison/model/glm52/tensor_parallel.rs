@@ -191,7 +191,7 @@ struct MtpPass {
 impl MtpPass {
     fn new(layer: usize, model: &Glm52ModelCfg, rank_count: u32, demand: &ExpertDemand, computes_index: bool, path: &AttentionPath, lm_head: Tensor) -> Self {
         MtpPass {
-            ends: MtpEnds::new(layer, model, DType::Bf16, lm_head),
+            ends: MtpEnds::new(layer, model, lm_head),
             layer: DecoderLayer {
                 attention: SparseMlaBlock::new(layer, model, computes_index, path),
                 post_attention_norm: DecoderLayer::norm_weight(layer, model),

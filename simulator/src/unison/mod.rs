@@ -19,6 +19,8 @@
 
 pub mod batch;
 pub mod blocks;
+#[cfg(test)]
+mod checkpoint_dtype_tests;
 pub mod compile;
 pub mod config_constants;
 pub mod deployment;
