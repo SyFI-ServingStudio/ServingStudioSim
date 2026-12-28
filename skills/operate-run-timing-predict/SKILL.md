@@ -75,6 +75,14 @@ iteration breakdown and `kernel-time-share`, in milliseconds instead of about a
 second; `--no-analyze` runs neither. `--no-plot` keeps the full analysis but
 draws no PNGs.
 
+To see which kernels one case launches, with their inputs and candidate backends, pass a
+preset and the case to `launcher export` (no `profile.db`, no GPU; `launcher/README.md`):
+
+```bash
+uv run python -m launcher export presets/unified_aime.yaml \
+  --batch '{"groups": [{"prefill_chunk_pairs": [[0, 4096]], "decode_kv_lens": [900]}]}'
+```
+
 Run `--dry-run` first on a new config. It builds the model, checks every case
 against it, and prints one line per kernel with the `profile.db` specs a real
 run would have to measure. It writes nothing and needs no GPU. `total: 0 / N specs

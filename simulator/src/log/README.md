@@ -9,10 +9,8 @@ parquet encode + ZSTD compression off the critical path.
 
 This is the practical, code-matching reference; the code is the ground truth.
 This README specifies the *tables* — the schemas, the two-tier (per-request
-vs. cost_log) split, the replay flow. The **threading model below is the
-implementation's own**: the table layout follows
-`ref/moesim-rs`, but the sim-thread/writer-thread split is this code's decision,
-stated here and in the `session.rs` / `cost_logger.rs` headers.
+vs. cost_log) split, the replay flow, and the split between the sim thread and the
+writer thread (also in the `session.rs` / `cost_logger.rs` headers).
 
 ## The threading model (both sessions share it)
 
@@ -40,10 +38,8 @@ allocator had no freed memory to reuse.
 
 `cost_log` chunks are cut by rows, but their `slot_input` JSON is not bounded by
 rows. Readers decode by row count too, so a `slot_input` column must stay small
-per row, not just per write: inputs that carry one value per query row (the
-sparse-index remap's span and valid-count vectors) serialize run-encoded
-(`timing/run_encoded.rs`), which took a 1M-context EP run from 1.5 MB to 12 KB
-per row. As a writer-side guard the writer still converts one chunk into as many
+per row, not just per write: a kernel input logs totals over its query rows, not one
+value per row (`DsaSparseIndexRemapKernelInput`). As a writer-side guard the writer still converts one chunk into as many
 record batches as keep each batch's `slot_input` under 1 GiB
 (`MAX_SLOT_INPUT_BYTES_PER_BATCH`).
 A `CostLogger` never stops the sim, but a failed writer deletes its partial
@@ -105,7 +101,7 @@ kv_cache.rs       write_kv_cache — the kv_cache.json per-pool capacity sidecar
 | `prefix_cache_event/worker_<pool_tag>_<worker_id>.parquet` | `PrefixCacheLogger` | each prefix-capable KV-owning L5 worker | every session-cache ownership transition, with exact entry/cache before and after token counts |
 | `gpu_cluster.parquet` | `NetworkLogger` | shared `GpuCluster` for PD/AFD/PP | one resolved cross-worker transfer with both endpoints, timing window, and the `fabric` that priced it |
 | `run_meta.json` | `run_meta` | L7 (pre-loop) | GPU registry (each GPU's `nvl_domain`), worker grouping, KV pools (`capacity_units`, `bytes_per_unit`, `kv_overhead`), comm groups, stage vocabulary, and `cost_log` (`mode`, `stride_iterations`) |
-| `kv_cache.json` | `kv_cache` | L7 (pre-loop) | one entry per KV pool (`pool_tag`, `pool`, `worker_id`, `group_id`, `gpu_name`): the GPUs one partition spans (`attention_shards`; bytes are over the partition), the arch's declared layout (`parts`, `engine`; each part gives its `model`, its `precision` (`label`, `tensors`), its `overhead` (`padded_bytes_per_entry`, `copies`, and `stored_in`: `shared_pool`, or `own_pool` / `preallocated_slots` for a part the engine keeps outside its pool, which no charge, `request_parts` entry or byte total below includes), one entry's `bytes_per_entry` over the partition, `one_copy_bytes_per_entry` stored once and `per_gpu_bytes_per_entry` on one GPU), the resolved options, what each part is charged (`bytes_per_unit`, `capacity_units`, units and the copies a running request holds per part (`held_copies`), whether vLLM's estimate adds the align copy), and the result (units per request in vLLM's estimate and its per-part split `request_parts` at `max_model_len`, the units admission holds `admission_units_at_max_model_len`; each part's `bytes` over the partition, `per_gpu_bytes` and `one_copy_bytes` (the model's own bytes, stored once), and the request's `bytes_at_max_model_len`, `per_gpu_bytes_at_max_model_len`, `one_copy_bytes_at_max_model_len`, `replication_at_max_model_len` (copies from parts replicated across ranks) and `amplification_at_max_model_len` (partition bytes over one copy: replication times engine overhead); max concurrency under this and the other `kv_overhead`, `capacity_tokens` when every part grows per token). `simulator kv-cache <config>` prints it per GPU for reading, or the same JSON with `--json` |
+| `kv_cache.json` | `kv_cache` | L7 (pre-loop) | one entry per KV pool (`pool_tag`, `pool`, `worker_id`, `group_id`, `gpu_name`): the GPUs one partition spans (`attention_shards`; bytes are over the partition), the model's declared layout (`parts`, `engine`; each part gives its `model`, its `precision` (`label`, `tensors`), its `overhead` (`padded_bytes_per_entry`, `copies`, and `stored_in`: `shared_pool`, or `own_pool` / `preallocated_slots` for a part the engine keeps outside its pool, which no charge, `request_parts` entry or byte total below includes), one entry's `bytes_per_entry` over the partition, `one_copy_bytes_per_entry` stored once and `per_gpu_bytes_per_entry` on one GPU), the resolved options, what each part is charged (`bytes_per_unit`, `capacity_units`, units and the copies a running request holds per part (`held_copies`), whether vLLM's estimate adds the align copy), and the result (units per request in vLLM's estimate and its per-part split `request_parts` at `max_model_len`, the units admission holds `admission_units_at_max_model_len`; each part's `bytes` over the partition, `per_gpu_bytes` and `one_copy_bytes` (the model's own bytes, stored once), and the request's `bytes_at_max_model_len`, `per_gpu_bytes_at_max_model_len`, `one_copy_bytes_at_max_model_len`, `replication_at_max_model_len` (copies from parts replicated across ranks) and `amplification_at_max_model_len` (partition bytes over one copy: replication times engine overhead); max concurrency under this and the other `kv_overhead`, `capacity_tokens` when every part grows per token). `simulator kv-cache <config>` prints it per GPU for reading, or the same JSON with `--json` |
 
 `network_event` remains a reserved schema with no writer; production transfer
 logging uses the richer `gpu_cluster` stream.

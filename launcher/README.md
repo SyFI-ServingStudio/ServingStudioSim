@@ -121,6 +121,8 @@ kv_report.py   `--kv-report[-json]`: the binary's structure-only `kv-cache` repo
                per distinct candidate.
 weight_report.py `--weight-report[-json]`: the binary's structure-only `weights`
                report per distinct candidate (same plumbing as kv_report.py).
+kernel_listing.py  `export`: what one iteration of a preset's model launches.
+memory_layout.py   `export --layout`: a static address for every buffer of one rank.
 metadata.py    Repro metadata written BEFORE spawn (INV-2): preset.json,
                git_snapshot/, raw/params.json, command.txt, manifest.json.
 
@@ -264,7 +266,7 @@ resources, exit code, descendant-leak flag, validated artifacts, and an error.
 States are `PENDING`, `WAITING_RESOURCE`, `RUNNING`, `EXITED`, `VALIDATING`,
 `SUCCEEDED`, `FAILED`, or `CANCELLED`.
 
-## Preset shape (matches the code, not the old flat format)
+## Preset shape
 
 A preset is a **nested config tree** plus up to three launcher control blocks.
 The tree skeleton is fixed launcher knowledge; the *fields* inside each node come
@@ -303,7 +305,7 @@ sweep:                           # optional: independent dims → cartesian prod
 
 ### Sweeps: `${name}` placeholders, not list-typed leaves
 
-Unlike the old flat format, a sweep is **named** in the `sweep` block and
+A sweep is **named** in the `sweep` block and
 **referenced** by placeholder:
 
 - **`${}` varies a VALUE, never structure (params-only).** A `${name}` may only
@@ -375,11 +377,11 @@ multi-axis manifest (which would need fragment merging) is rejected.
 ### `backends` / `backends_file`: per-kernel backend selection
 
 Every kernel picks its backend from a candidate set (best-of-N keeps the fastest
-at eval); the default is the arch's const-default. Override it per kernel with a
+at eval); the default is the model's own candidate set (`BackendDefaults`). Override it per kernel with a
 `backends:` block (inline) or a `backends_file:` pointer (an external file with a
 top-level `backends:` map, resolved relative to the preset). Both are **control
-blocks** (schema-exempt, like `sweep:`), keyed by **pool-prefixed dotted role
-name**:
+blocks** (schema-exempt, like `sweep:`), keyed by **role**: the pool, then
+the slot's name (`<model>.<call>`, plus a suffix when an op has several kernels):
 
 ```yaml
 backends_file: backends.yaml           # OR an inline `backends:` block
@@ -419,7 +421,7 @@ backends_file:
 Validation (below) re-enumerates per concrete run and rejects an unknown/stale
 role key, a backend the kernel can't run at its dtype/GPU, or a role left
 unassigned in a pool the map names (strict coverage per pool; a pool the map
-does not name keeps its arch defaults). If a sweep yields runs with DIFFERENT role sets
+does not name keeps its model's defaults). If a sweep yields runs with DIFFERENT role sets
 (e.g. `tp=1` drops `tp_allreduce`), `--emit-backends` hard-rejects — split those
 into separate presets. Shape-only differences are fine (marked `(varies)`).
 
@@ -538,8 +540,8 @@ python -m launcher pd_sweep.yaml \
   --override pools.decode.groups.0.worker.attn_gpu_memory_gb=140
 ```
 
-> `pd` execution is wired for the supported arch pairings (`llama3_dense_tp` →
-> `llama3_dense_tp`, and `llama3_dense_tp` → `llama3_dp_attn_tp_ffn`); this
+> `pd` execution is wired for the supported arch pairings listed in
+> `simulator/src/deployment/README.md`; this
 > example uses the first pairing. Schema validation, sweep expansion, cache
 > grouping, metadata, and the run path all share the same concrete config.
 
@@ -587,8 +589,8 @@ postponed to the concrete phase; only required-presence is meaningful now.
 ### Concrete, post-expansion (`validate.validate_expanded`)
 
 The **complete** schema judgment and the single gate that says "this config is
-safe to hand to the Rust binary" — the *same* shared walk, now with placeholders
-**no longer deferred**, run on each expanded candidate **before `normalize`** (so
+safe to hand to the Rust binary" — the *same* shared walk, with every placeholder
+**resolved**, run on each expanded candidate **before `normalize`** (so
 a coercion like `bool("false") == True` cannot hide an error). A candidate that
 passes carries zero `${` anywhere, every provider tag resolved, every required
 leaf present, every value the right type / an allowed choice.
@@ -781,15 +783,15 @@ takes them off before dispatch): `--no-gpu`, and `--remote NAME` with repeatable
   run's log_dir. `--kv-report-json` prints one document,
   `{schema_version, reports: [{log_dirs, kv_cache}]}`, where `kv_cache` is the
   run's `raw/kv_cache.json`.
-- `--weight-report` prints each pool group's weights, from the compiled arch
-  (`arch/weight_layout.rs`, each arch's `weight_layout()`), then exits
+- `--weight-report` prints each pool group's weights, from the compiled model
+  (`simulator/src/contract/weight_layout.rs`, each model's `weight_layout()`), then exits
   (`weight_report.py`). It runs the binary's `weights` subcommand: structure
   only, no profile.db, GPU or log_dir. Only the deployment and each group's
   `gpu`, `replicas` and `arch` split a report. `--weight-report-json` prints
   `{schema_version, reports: [{log_dirs, weights}]}` to stdout (redirect it to
   a file), where `weights` is `{schema_version, pools: [{pool_tag, group, gpu,
   replicas, arch, weights, reason?}]}`. `weights` is `null`, with a `reason`, for
-  an arch that declares no layout. Otherwise it holds `gpus_per_replica`,
+  a model that declares no layout. Otherwise it holds `gpus_per_replica`,
   `stages` and `models` (the target, then a draft if any). Each model has:
   - `summary`: params, bytes at the served precision, active params per token
     with and without the embedding table, per-GPU bytes per pipeline stage, and
@@ -849,6 +851,66 @@ takes them off before dispatch): `--no-gpu`, and `--remote NAME` with repeatable
   and ordered-axis curve payload under `DIR`; reopening that job reads its own
   result snapshot rather than a later mutable `profile.db` state.
 - `list-params` dumps the Rust-authoritative schema (`--human` for a table).
+
+### `export`: what one iteration launches
+
+`export` lists the kernels one iteration of a preset's model launches, with their inputs and the tensors they read and write. It answers "what does
+an engine have to run for this batch". It builds the structure only: no `profile.db`, no GPU, no times. A kernel therefore shows every candidate
+backend, not the fastest one.
+
+```bash
+uv run python -m launcher export presets/unified_smoke.yaml --call lm_head \
+  --batch '{"groups":[{"prefill_chunk_pairs":[[0,512]],"decode_kv_lens":[900]}]}'
+```
+
+```text
+== unified [forward]
+-- outside the layers
+  + lm_head
+      single_gemm/torch|torch_linear {"m": 2}
+      reads last_tokens[2×4096] bf16
+      reads lm_head.weight[128256×4096] bf16
+      writes lm_head.output[2×128256] bf16
+```
+
+The preset must expand to exactly one run. `--batch` is one `timing-predict` case, as JSON or as a JSON/YAML file, with one group per
+attention-DP rank. A speculative model takes `decode_requests: [[kv_len, query_len], ...]`, the FFN side of `afd` takes `tokens_per_group`.
+
+| Option | Effect |
+|---|---|
+| `--pool P` | which pool; needed when the deployment has several |
+| `--call TEXT` | only the calls whose name contains the text |
+| `--rank R` | the blueprint of one rank: `1`, or `1/0` for nested ranks, outermost first |
+| `--memory` | instead of the calls: the storages the batch uses, when each is first written and last used, and the workspaces the kernels need |
+| `--layout` | a static address for every buffer instead of the list of calls |
+| `--layers 3` / `3-5` | with `--layout`: only these layers |
+| `--size NAME=BYTES` | with `--layout`: the size of a buffer the program does not know, such as a request-state cache; repeatable |
+| `--moe-tile N` | with `--layout`: tokens per tile of FlashInfer's fused MoE, whose workspace is unknown without it |
+| `--override k=v` | as for a run |
+| `--json` | everything as one JSON document |
+
+**Reading the list.** Identical layers are printed once (`-- layer 1-31 (×31)`). `+` marks a call this batch launches and `-` one it does not, with the
+reason. A kernel line is `kind/candidate backends`, `×n` when it runs more than once, and the input. The list also names the preset's `backends` entries
+that no slot uses.
+
+**Approximations.** A call can carry a mark that says where the list stops being a recipe:
+
+- its price is borrowed from a similar kernel, so the kernel shown is not the one an engine runs;
+- part of the operation is not recorded, so do not write an engine from it alone;
+- the op does not say which kernels it launches inside.
+
+**One rank.** `--rank` prints that rank's own program as one graph: each read says which call wrote it (`← #351 L31.mlp_block.down_proj`), or that
+it is a parameter, an input, or comes from another rank. It ends with the number of gaps and a list of them. A gap is something the recording does not
+say, for example a tensor no call of this batch wrote. The exporter reports it and never guesses.
+
+**Static addresses.** `--layout` needs `--rank` when the program has several ranks. It places buffers in three regions, 256-byte aligned: `held` (parameters,
+request state, workspaces whose content is kept), `fixed` (workspaces with a fixed address), and `pool` (activations and one-launch workspaces). Two pool
+buffers that are alive at the same time never share bytes. It prints the pool's size beside its lower bound, and lists every buffer it could not
+place with the reason, usually a workspace whose size is not declared. For `presets/unified_smoke.yaml` with `--rank 0 --layout --layers 1`, the pool is
+48,328,704 bytes, equal to its lower bound, and 10 workspaces are unplaced.
+
+`profiling/program_exec` runs a program on a GPU at these addresses. `python -m alignment.kernel_order` compares the list with an engine
+capture (`alignment/README.md`). Code: `launcher/kernel_listing.py`, `launcher/memory_layout.py`.
 
 ### Remote execution
 

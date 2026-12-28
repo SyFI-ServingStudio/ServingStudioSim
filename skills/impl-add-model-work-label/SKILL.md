@@ -1,12 +1,8 @@
 ---
 name: impl-add-model-work-label
 description: >-
-  Use when implementing independent model.work necessary-work support for a
-  Transformer architecture or checkpoint so Optimality can produce R6/R7.
-  Covers attention and FFN specs, heterogeneous LayerStack composition, exact
-  architectures[0] registration, hand-derived parameter/FLOP goldens, semantic
-  location maps, and exact-iteration verification. Not for simulator L1-L4
-  timing composition.
+  Add a model's necessary work to model.work and map it to simulator slots, so
+  Optimality can report R6 and R7. Not for simulator timing.
 ---
 
 # Implement Add Model Work Label
@@ -25,12 +21,11 @@ semantic rows onto stable, exact location names.
 - `top-split-model-into-kernels` has established the true architecture from HF
   modeling code, a paper, or another authoritative implementation.
 - The model config exists and its exact `architectures[0]` value is known.
-- Before writing a location map, the L4 arch is wired and its manifest/location
-  names are stable. The independent builder and golden tests may be written
-  earlier.
+- Before writing a location map, the model runs in the simulator and its call names
+  are stable. The independent builder and golden tests may be written earlier.
 
 If the architecture math is unresolved, return to `top-split-model-into-kernels`.
-If location names are still changing, finish the L4 wiring before mapping them.
+If call names are still changing, finish `impl-wire-new-arch` before mapping them.
 
 ## Read First
 
@@ -41,9 +36,9 @@ If location names are still changing, finish the L4 wiring before mapping them.
 - The closest files under `model/work/attention/`, `model/work/ffn/`, and
   `model/work/models/`.
 - `model/work/registry.py` and `tests/test_model_work.py`.
-- For location maps, `analyzer/rust/src/optimality/location.rs`, the final
-  simulator manifest/location names, and the closest file under
-  `model/work/location_maps/`.
+- For location maps, `analyzer/rust/src/optimality/location.rs`,
+  `analyzer/rust/src/optimality/call_locations.rs`, the call names that
+  `launcher export` prints, and the closest file under `model/work/location_maps/`.
 
 ## Workflow
 
@@ -65,11 +60,12 @@ formulas.
 
 - Reuse an existing `AttentionSpec` or `FFNSpec` when its math matches.
 - Add a mechanism under `model/work/attention/` or `model/work/ffn/` only when
-  the math is genuinely new.
+  no existing one has the same math.
 - Keep the per-model builder under `model/work/models/` thin: parse config fields
   and compose specs.
 - Represent heterogeneous schedules with `LayerStack`; use stable tags that
-  produce meaningful semantic segment prefixes.
+  produce meaningful semantic segment prefixes. Declare each stack's `layers`: the
+  analyzer uses them to tell apart slots of different layer kinds.
 
 ### 3. Register the architecture
 
@@ -101,24 +97,49 @@ uv run python -m model.work.parameter_counts <config>
 Choose smaller representative shapes when the architecture requires different
 inputs, but cover both prefill and decode semantics.
 
-### 5. Add semantic location maps
+### 5. Map the work to slots
 
-Add one versioned map per supported architecture/deployment location set under
-`model/work/location_maps/`.
+A slot is one priced leaf, named `{model_name}.{call name}` plus a suffix for a
+compound op, such as `unified.lm_head`. The analyzer has to know which semantic rows
+of `model.work` each slot covers. Two files say so.
 
-- Match exact `arch_types` and exact non-communication CostTree locations.
-- Consume every semantic row exactly once.
-- List every non-communication location exactly once.
-- Use an empty semantic list when a location has zero compulsory work under the
-  cross-leaf-fusion convention.
-- Never infer minimum-work formulas from the simulator location being mapped.
+**The location map**, `model/work/location_maps/<name>.json`. A location is a named
+place in the model. The map lists its `arch_types` and, for each location, the
+semantic rows it covers:
+
+- Use every semantic row exactly once.
+- List every location that is not communication exactly once. A location with no
+  necessary work gets an empty list.
+- End each location name with the call name, after a dot. `pd.attn_block.qkv_proj` in
+  `llama3_pd.json` is the location of the call `attn_block.qkv_proj`.
+- Never derive minimum work from the slot being mapped.
+
+**The call names**, `model/work/call_names/<family>.json`. Write this only for calls
+whose name differs from the end of their location. It maps `"<call>[.<suffix>]"` to
+that ending, or to a list of endings.
+
+How the analyzer matches a slot:
+
+1. It takes the locations that end in the call name, after translation. If several
+   calls fit one location, the longest call name wins.
+2. It keeps those whose semantic rows cover the slot's layers. The same call name in
+   dense and MoE layers is told apart this way.
+3. If one slot prices layers of several locations, it merges those locations into one.
+
+Every slot needs a location, and every location with semantic rows needs a slot.
+Otherwise the whole worker stays without attribution, and `caveats` gives the reason.
 
 If a deployment has no correct map, report it as unsupported instead of claiming
 full R6/R7 readiness.
 
 ### 6. Verify the analyzer handoff
 
-Run a small simulation for each mapped deployment and inspect one exact,
+For a first check, run `timing-predict` with analysis and look in
+`reports/optimality_batch_locked_report.json`:
+`composed_necessary_work_available` must be true, and
+`composed_location_mapping_ids` must name your map.
+
+Then run a small simulation for each mapped deployment and inspect one exact,
 `batch_locked` iteration through the analyzer. Confirm:
 
 - `necessary_work_available=true` and the expected mapping id is reported;
@@ -131,6 +152,6 @@ the exact iteration; do not substitute sweep-level or UI-derived numbers.
 
 ## Completion Report
 
-Return the architecture string, reused/new specs, builder and registry paths,
+Return the architecture string, reused and added specs, builder and registry paths,
 golden-test results, supported location-map/deployment ids, and exact-iteration
 R6/R7 evidence. Explicitly list any deployment that remains unmapped.

@@ -1,12 +1,15 @@
 ---
 name: dev-calculate-kv-cache-capacity
-description: "Use when the user asks for KV cache size, attention-state size, bytes per token, max cached tokens, max concurrent requests, or KV capacity of a model or deployment. For a model ServingStudio Sim already has an arch for, read the numbers from the simulator (`launcher <preset> --kv-report`, a run's `raw/kv_cache.json`, `simulator cost-trees`' `kv_cache`) instead of calculating by hand. For a model without an arch, derive its cache part by part (per-token, sliding-window, per-request) from config/public sources and vLLM's allocator, in the `KvCacheLayout` form its arch will declare, and show every step."
+description: >-
+  Answer KV cache size, bytes per token, max cached tokens or max concurrent requests of a
+  model or deployment. Reads the numbers from the simulator when it has the model, and
+  derives the `KvCacheLayout` step by step when it does not.
 ---
 
 # Dev Calculate KV Cache Capacity
 
 First check whether the model has a ServingStudio Sim arch (an arch `type` in
-`uv run python -m launcher list-params`, a file in `simulator/src/arch/`). That
+`uv run python -m launcher list-params`). That
 decides the route.
 
 ## Existing arch: read the simulator, do not calculate
@@ -34,15 +37,16 @@ N in vLLM's estimate, per GPU"); do not re-derive them. The report prints the co
 `kv_overhead` modes, so the engine's tax is the gap between the two.
 
 When a printed number disagrees with a vLLM log ("Maximum concurrency for N
-tokens per request", "GPU KV cache size"), the arch's `kv_cache_layout` is wrong
-or missing a part: fix it with `impl-compose-arch` instead of correcting the
+tokens per request", "GPU KV cache size"), the model's `kv_cache_layout` is wrong
+or missing a part: fix it in the model with `impl-compose-arch` instead of correcting the
 answer by hand.
 
 ## New model: derive the layout
 
-The derivation is the arch's future `kv_cache_layout`, so write it in that
-form. Show every step with substituted values. Mind the cache dtype, which is
-often not the weight dtype.
+The derivation becomes the model's `kv_cache_layout`
+(`simulator/src/contract/kv_layout.rs`), so write it in that form.
+Show every step with substituted values. Mind the cache dtype, which is often not
+the weight dtype.
 
 1. **Budget.** Prefer vLLM's logged "Available KV cache memory" from a capture.
    Without one, use the per-GPU HBM (`operate-gpu-spec`) times
@@ -59,8 +63,8 @@ often not the weight dtype.
    - sliding window: SWA layers, a short-convolution window;
    - per request: GDN/KDA/Mamba recurrent and conv state, ring buffers.
 
-   Then give each part its placement on the TP group, as the arch's
-   `RankPlacement { shards, replicas }` would: split across ranks (KV heads,
+   Then give each part its placement on the TP group, as
+   `RankPlacement { shards, replicas }` does: split across ranks (KV heads,
    recurrent-state heads), or held whole on each rank (MLA latent, DSA indexer,
    a single-head cache). GQA splits its heads over `min(num_kv_heads, tp)`
    ranks and repeats each on `tp / num_kv_heads` ranks past that, so TP above

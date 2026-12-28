@@ -14,7 +14,7 @@ disagrees with the code, the code wins — open an issue.
 ## What it exposes / what it requires
 
 **Exposed upward** (re-exported from `crate::timing`, see `mod.rs`) — higher
-layers (the ops and the cost-tree compile) consume these:
+layers (L2 ops and the L4 compile, `simulator/src/unison/compile.rs`) consume these:
 
 - **Kernel surface:** the `KernelConfig` trait and the `Probe` / `CacheProbe`
   traits (`eval(&Input) -> LeafMetrics`, the per-leaf cost query). Note
@@ -83,7 +83,7 @@ kernels/          One file per kernel kind + the generic engine.
                     and the `register_kernel!` inventory hook (no central enum).
   single_gemm.rs    Example kind: declares Config/Input, KIND, sweep_grid,
   rms_norm.rs       cache_kind, enumerate. All the generic machinery is in engine.
-                    ~28 kinds today, by family:
+                    Some kinds, by family:
                     gemm       single_gemm · batched_gemm · grouped_gemm ·
                                fp8_blockscale_grouped_gemm
                     quantize   fp8_block_quant · fp8_per_token_group_quant
@@ -109,8 +109,6 @@ sweep.rs          SweepGrid + Axis presets (e.g. token_axis, a profiler↔sim
 cost_tree.rs      CostNode/FlatCostNode/CostTree/CostManifest + Evaluator +
                   aggregate(). The compile-once-eval-many structure.
 slot_input.rs     SlotInput: closed enum of leaf inputs, captured for cost_log.
-run_encoded.rs    serde `with` module: run-encodes per-row Vec<u32> input fields
-                  (ramps, caps, repeated blocks) so they stay small in cost_log.
 result.rs         Probe (typed per-leaf eval) + CacheProbe (dyn, JSON, for
                   the kernel-query introspection subcommand).
 routing.rs        RoutingDistribution: MoE expert ppm + Hamilton apportionment.

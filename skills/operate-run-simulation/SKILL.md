@@ -5,11 +5,8 @@ description: Use when the user wants to run a ServingStudio Sim simulation from 
 
 # Run ServingStudio Sim Simulation
 
-Prepare and run a ServingStudio Sim simulation from an existing preset. This is the
-ServingStudio Sim analogue of the global `run-moesim-experiment` skill — same shape (copy a
-preset into a dated experiment dir, encode variations as sweeps, launch), but
-the launcher and conventions below are ServingStudio Sim-specific. When in doubt about the
-preset/sweep philosophy, defer to `run-moesim-experiment`.
+Prepare and run a ServingStudio Sim simulation from an existing preset. Copy the
+preset into a dated experiment dir, encode the variations as sweeps, and launch.
 
 **Preset format is the nested config tree** (`deployment` / `workload` / `io` /
 `pools`, plus control blocks), authored in **YAML** (JSON also parses). The
@@ -29,8 +26,7 @@ Launcher (run from the repo root):
 - `uv run python -m launcher <preset>.yaml [--dry-run] [--override path=value ...]`
 
 `uv run` is mandatory — it pins the PyO3-embedded interpreter to the 3.12 venv;
-a bare `python` / `cargo` links the system 3.9 and crashes (see memory
-`vibesim_pyo3_build_python_pin`). The launcher builds the binary + schema itself,
+a bare `python` / `cargo` links the system 3.9 and crashes. The launcher builds the binary + schema itself,
 so you never set `LD_LIBRARY_PATH`/`PYTHONPATH` by hand.
 
 ## Trigger
@@ -113,7 +109,7 @@ those select which schema applies and must be literal). Expanded by the launcher
   `{label: value}` gives readable `log_dir` labels (`fp8: {on: true, off: false}`).
 - **`compound`** → a named zip group whose members move **together** (correlated
   columns, no cartesian blow-up): `{group: {label: {member: value, ...}}}`. The
-  group name is one aggregation axis. Use this instead of the old `sweep_groups`.
+  group name is one aggregation axis.
 - **`derived`** → one name computed by a *formula* over sweep/compound inputs
   (e.g. `decode_replicas: "16 // decode_tp"`).
 - **`constraints`** → a list of boolean expressions that prune invalid combos.
@@ -141,7 +137,8 @@ reports and reports `cost_log` subjects unavailable under `off` (see
 ## Per-kernel backend selection (optional)
 
 Every kernel picks its backend from a candidate set; best-of-N keeps the fastest
-at eval. The default set is the arch's const-default. To tailor it per kernel:
+at eval. The default set comes from the deployment's
+`BackendDefaults` (`simulator/src/timing/backend_defaults.rs`). To tailor it per kernel:
 
 1. **Emit the skeleton** — enumerate the distinct kernels this preset touches
    (structural walk, NO GPU / profiling) and print a `backends:` skeleton, one
@@ -163,8 +160,8 @@ at eval. The default set is the arch's const-default. To tailor it per kernel:
    so backends cross-product with tp/ep like any other axis.
 
 3. **Point the preset at it** — add `backends_file: backends.yaml` (resolved
-   relative to the preset), or inline a `backends:` block. Keys are pool-prefixed
-   role names (e.g. `attn/afd.attn.prefill`), stable across a tp/ep sweep.
+   relative to the preset), or inline a `backends:` block. Keys are `<pool>/<kernel role>`,
+   stable across a tp/ep sweep; copy them from the skeleton.
 
 The launcher re-enumerates + validates every concrete run: an unknown/stale role
 key, a backend the kernel can't run at its dtype/GPU, or a role left unassigned
@@ -226,7 +223,7 @@ sweep:
 ## Cache build output
 
 The launcher prebuilds each unique kernel cache key sequentially before any
-parallel launch. That output now lands under
+parallel launch. That output lands under
 `logs/<experiment-name>/.cache_build/<run-folder-label>/stdout.log` (inside the
 experiment dir, named after the run folder — not a scattered top-level hash
 dir). Nothing to configure; just expect that `.cache_build/` subdir.
@@ -254,7 +251,7 @@ at `raw/kv_cache.json`. For KV questions in general, use skill
 prints each pool group's weights per layer and component (params, bytes at the
 served precision, active params per token, per-GPU bytes, decode weight-read
 inputs), also structure only (`--weight-report-json` for the machine form; see
-`launcher/README.md`). An arch that declares no layout reports `weights: null`.
+`launcher/README.md`). A model without a weight layout reports `weights: null`.
 
 ## GPU selection
 

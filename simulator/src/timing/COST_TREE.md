@@ -5,8 +5,8 @@ its *numbers* every iteration.
 
 The time rules live in one place, the `simulator/cost-tree` crate (plain data and
 algorithms, no PyO3): the node types, `aggregate`, the contention rule, critical-path
-attribution, the manifest format, and the block DAG. The simulator, Unison, and the
-analyzer all call it. `cost_tree.rs` here holds what is specific to the simulator:
+attribution, the manifest format, and the block DAG. The simulator and the
+analyzer both call it. `cost_tree.rs` here holds what is specific to the simulator:
 `LeafMetrics` as a node value, and the compile and eval visitors.
 
 The structure of a cost query — which L1 primitives run, how they compose, where
@@ -48,9 +48,9 @@ subtrees** (INV-3); a heterogeneous fan-out (e.g. uneven EP) expands into `Max`
 with N distinct children instead.
 
 The contention rule is `cost_tree::contention_divisor`. A manifest records the rule its
-log was written with as `contention_rule`. `busy_streams` is the rule above. A manifest
-without the field was written by the earlier rule, which divided a `Parallel` even when
-only one stream had work; its log is still replayed with that rule.
+log was written with as `contention_rule`. `busy_streams` is the rule above. A log whose
+manifest lacks the field is replayed with a rule that divides a `Parallel` even when only
+one stream had work.
 
 ## One walk, two visitors
 
@@ -58,11 +58,13 @@ Slot index = **fixed traversal visit order** (INV-2). Compile and eval share the
 *same* walk, so the indices line up by construction:
 
 - **`CostTreeBuilder`** (compile): `builder.leaf(name, kind, config)` mints the
-  next slot and returns a `CostNode::Leaf(slot)`. Each layer's
-  `compile` assembles its `CostNode` subtree around these, mirroring its lookup.
+  next slot and returns a `CostNode::Leaf(slot)`. `CompiledProgram::build`
+  (`simulator/src/unison/compile.rs`) walks a program's recording, lets each built op
+  mint its slots, and puts the `CostNode`s around them. Which part of a recording
+  becomes which node: `doc/detailed_design/L4.md`, "Cost tree".
 - **`Evaluator`** (eval): `evaluator.push(metrics, make_input)` writes the next
-  leaf's `LeafMetrics` into `buf[cursor]` and advances. `eval` must push leaves in
-  the order `compile` minted them. `with_inputs` additionally records each leaf's
+  leaf's `LeafMetrics` into `buf[cursor]` and advances. An op must push its leaves in
+  the order it minted them. `with_inputs` additionally records each leaf's
   typed `SlotInput` (for the `cost_log` capture); the no-logger path never clones.
 
 Because the two visitors walk identically, `buf[slot]` always holds the right
@@ -97,7 +99,7 @@ reused by the worker/model across iterations.
 
 ## Programs that are not one tree: the block DAG
 
-A tree expresses concurrency that starts and ends together. A Unison program whose async
+A tree expresses concurrency that starts and ends together. A program whose async
 work crosses such windows (FSDP prefetch and reduce-scatter) is a `cost_tree::BlockDag`:
 each block is a cost tree, and a block starts when every block it waits for has ended.
 Blocks are cut where async work is issued and awaited, equal trees are stored once, and
@@ -110,10 +112,12 @@ window with `overlap < 1` has to stay inside one.
 Identity lives **only** in compile-time products, never in `FlatCostNode`, the
 `aggregate` pass, or log rows:
 
-- **`LeafDesc`** (`slots[i]`) — the dotted leaf `name` + kernel `kind` and
+- **`LeafDesc`** (`slots[i]`) — the leaf `name` + kernel `kind` and
   structured `kernel_config`, captured at compile for downstream cache queries;
   presentation derives any human-readable summary from that JSON.
-- **`SlotOrigin`** (`slot_origins[i]`, recorded trees only) — the calls slot `i`
+  A name is `<model name>.<call name>`, plus a suffix when the op has several leaves
+  (`unified.attn_block.attn.prefill`).
+- **`SlotOrigin`** (`slot_origins[i]`) — the calls slot `i`
   prices: call name, checkpoint layers, count, ranks, stream, and whether it is left
   out of the total. The count explains the tree's `Scale`; never multiply by it again.
 - **`CostManifest`** — the per-worker

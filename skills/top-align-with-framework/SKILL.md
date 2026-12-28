@@ -34,9 +34,9 @@ async), not the cost model.
 
 ## Two ways you get called
 
-Usually you are the check on an existing arch: something looks off, and you find
+Usually you are the check on an existing model: something looks off, and you find
 out what. But you are also the closing step of `top-add-new-arch`, which captures
-a real run *before* writing any code (its Phase 0) and builds the arch's kernels
+a real run *before* writing any code (its step 1) and builds the model's kernels
 in measured-duration order. In that case the same capture comes back to you, and
 Check 1's per-kernel deviation ranking decides what happens next: the largest
 remaining gap names the `elementwise` placeholder that should be promoted to a
@@ -52,8 +52,7 @@ you have confirmed the labeling is right, per the guilty-until-proven rule below
 ## Alignment Phase 1 and alignment Phase 2
 
 An **alignment** is one model checkpoint on one deployment. DeepSeek-V4.1 at
-TP4/EP4 and at DP4/EP4 are two alignments. These two terms are not
-`top-add-new-arch`'s Phase 1/2.
+TP4/EP4 and at DP4/EP4 are two alignments.
 
 - **alignment Phase 1**: for each alignment, capture `trace/diverse_100.csv` at
   its recorded arrival times and run Checks 1, 2 and 3 below on it. In a pack it
@@ -91,7 +90,9 @@ full-run popularity aggregation, route the focused diagnosis through
 `operate-align-moe-kernel`. Keep that evidence separate from whole-model MoE
 attribution.
 
-**First, coverage — is a large chunk missing?** Before scoring deviations, scan
+**First, coverage — is a large chunk missing?** `python -m alignment.kernel_order`
+(`operate-run-alignment`) lists the kernels that one captured step and the model program
+launch a different number of times, without labels. Before scoring deviations, scan
 for a big **measured** kernel with no simulated counterpart (an unmapped measured
 kernel), or a large **simulated** slot with no measured kernel. A genuinely
 missing large-chunk kernel is a structural hole in the model, not a mistimed
@@ -242,7 +243,7 @@ TTFT/TPOT/throughput. Then route the fix:
 - a wrong-shape or missing kernel cost → `impl-validate-kernel-cache` /
   `top-add-kernel`;
 - a mis-mapped or missing simulated slot → `operate-run-alignment`'s labeling;
-- an op the arch never modeled, or folded into a kernel that does not fuse it →
+- an op the model program does not have, or folded into a kernel that does not fuse it →
   `top-split-model-into-kernels` to re-decide its home, then `top-add-new-arch`'s
   L1 step to build it.
 

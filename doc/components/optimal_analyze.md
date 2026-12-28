@@ -273,10 +273,11 @@ EP4 corpus layer at 1024 tokens per rank: 6300 against a mean of 6144 and a max
 of 6464), so part of the imbalance was counted as hardware-necessary work (R5)
 and the rest read as kernel gap.
 
-The leaf now also reports the same call at a balanced histogram:
+The leaf also reports the same call at a balanced histogram:
 
-- **Simulator.** `MegaMoeBalancedReference` (used by the MiniMax-M4 MegaMoE
-  worklet; DeepSeek-V4.1's `MegaMoeLayersOp` builds none) also prices the call under forced-balance
+- **Simulator.** `op::mega_moe` with `report_routing_imbalance` set (MiniMax-M4 sets
+  it, DeepSeek-V4.1 and GLM-5.2 do not) builds a `MegaMoeBalancedReference`
+  (`simulator/src/unison/op/compound/mega_moe_balanced.rs`), which also prices the call under forced-balance
   routing (`MegaMoeKernelConfig::with_balanced_routing`: every token's `top_k`
   distinct slots drawn uniformly over the same physical slots, DeepInfer's
   `force_load_balance`), which has the same total routed rows and equal expected
@@ -285,7 +286,7 @@ The leaf now also reports the same call at a balanced histogram:
   t_balanced` and logs the balanced call's FLOPs and bytes; its time and energy
   stay the routed call's. A skewed router that touches fewer experts can make
   the call faster than balanced; that leaf reports nothing. A forced-balance run
-  builds no reference and logs exactly what it did before. The value rides in the
+  builds no reference. The value rides in the
   `cost_log` column `slot_routing_imbalance_ms` (slot-aligned, null for a row in
   which every slot is 0).
 - **What it covers.** The reference is uniform over every physical slot, not
@@ -319,8 +320,8 @@ not perfectly flat; that residual stays inside the balanced time and
 understates the routing share. Even a `routing: uniform` run with EPLB slots
 reports a small share: its replicas sit on whichever experts the uniform history
 favoured. Applying this to another fused EP MoE kind
-(`mega_moe_relu2_postnorm`) or arch means giving its MegaMoE leaf a
-`MegaMoeBalancedReference`, and profiling the forced-balance
+(`mega_moe_relu2_postnorm`) means building a `MegaMoeBalancedReference` in its op;
+for another model, setting `report_routing_imbalance`. Both need profiling of the forced-balance
 rows of its configs.
 
 ### R3 — Per-config best

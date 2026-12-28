@@ -243,9 +243,9 @@ Colocated runs of the overview comparison: EP64 + EPLB and the 8-GPU layouts, re
   as before).
 - `pending_order: shortest-prefill-first` is written out in the colocated presets; `srpt: true` used to imply it.
 - The official DCP8 and TP7-batch graphs run on the `speculative` worker, which computes the first token in a graph step
-  of its own; the old decode-only worker did not.
-- Keys whose rejected values were dropped (`moe_path`, `nvfp4_shared_expert`, `index_format`, ...) are gone; every source
-  run used the value that is now the only one.
+  of its own.
+- Keys whose rejected values were dropped (`moe_path`, `nvfp4_shared_expert`, `index_format`, ...) do not exist; every source
+  run used the only remaining value.
 
 ## Not expressible on this branch
 

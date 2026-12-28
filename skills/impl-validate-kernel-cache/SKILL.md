@@ -14,16 +14,16 @@ cache variants if the codebase provides one. This is the cache's
 - **`operate-profile-existing-kernel`** — queries/fills the profiled grid rows
   themselves. Use that to populate `profile.db`; use THIS to check cache
   behavior between rows, beyond rows, or at bucket boundaries.
-- **batch-aggregation fidelity** (`agent-trace/attention_cache_fidelity.md`) — how
+- **batch-aggregation fidelity** — how
   an L2 op collapses a heterogeneous batch into one shape. Separate concern.
 
 ## Keep the effort proportional to the kernel's share
 
 Validation effort follows the kernel's measured share of iteration time, from
-the real-engine capture (`top-add-new-arch` Phase 0). A kernel that dominates an
+the real-engine capture (`top-add-new-arch`, step 1). A kernel that dominates an
 engine phase deserves a full probe set and a remediation attempt; a minor kernel
 needs one pass. Either way, when the bar still fails, record the failing regions
-and move on. Phase 5 alignment shows whether the error matters end to end, and
+and move on. Alignment (its step 8) shows whether the error matters end to end, and
 that evidence is what justifies more cache work.
 
 ## Architecture (why it can't drift)
@@ -185,12 +185,12 @@ longer uses.
 - **`grid_axes` may be a re-axis space**, not the query space (see Recipe B).
   `input_fields` always labels the *query* keys; if the cache re-axes internally,
   do NOT place probes off `grid_axes` — use a physical reference grid.
-- **Dimensionality**: `generic_probes` handles 1D/2D/3D; a hand-written caller
+- **Dimensionality**: `generic_probes` handles 1D/2D/3D; a custom caller
   must emit coords matching `len(input_fields)`.
 
 ## Reference
 
-- Worked example + the `(A,B)` re-axis story:
-  `agent-trace/flashinfer_attn_prefill_reaxis.md`.
+- Worked example of the `(A,B)` re-axis:
+  `simulator/src/timing/kernels/flashinfer_attn_prefill.rs`.
 - Kernel-query implementation: `simulator/src/introspect/mod.rs`; the registry +
   `infeasible_mask` / blanket `CacheProbe`: `simulator/src/timing/kernels/engine.rs`.

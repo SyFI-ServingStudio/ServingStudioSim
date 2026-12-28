@@ -1,93 +1,127 @@
 ---
 name: impl-compose-op
 description: >-
-  Use when implementing an L2 op under simulator/src/op/ after
-  top-split-model-into-kernels assigned an op to "reuse an existing kernel"
-  (atomic) or "new compound op", and the L1 kernels it wraps already build.
-  Covers the live code contract — atomic Op<K> (one Op::new line, no file) vs a
-  compound op file with Config/Input/Self + build/compile/eval over the CostTree.
-  Follows the code, not design.md's retired init_ops/dry_run_init_ops/lookup/
-  LookupResult. NOT for L1 kernels (impl-register-kernel / impl-wire-kernel-to-rust)
-  or L3 worklets (impl-compose-worklet).
+  Write an L2 op under simulator/src/unison/op/ over L1 kernels that already build.
+  Not for adding the kernel (top-add-kernel) or the model program (impl-compose-arch).
 ---
 
-# Impl Compose Op
+# Implement an Op
 
-You implement one L2 op under `simulator/src/op/`. `top-add-new-arch` Phase 2 (via
-`top-split-model-into-kernels`) should already have fixed this op's boundary —
-reuse an existing kernel as an atomic `Op<K>`, or a new compound op — and the L1
-kernels it wraps must already build. Do not add kernels or worklets here.
+An op is a function a model program calls. It records one call: which tensors it
+reads and writes, and which L1 kernel launches it stands for. It adds no timing of
+its own; every number comes from the kernels below it.
 
-**The code is the contract**: the live
-op layer uses a **CostTree** (`build` / `compile` / `eval`), not the design doc's
-`init_ops` / `dry_run_init_ops` / `lookup -> LookupResult` (retired). Read the
-README and a real op before writing.
+Read `doc/detailed_design/L2.md` first.
 
-## Read First
+## 1. Look for an existing op
 
-- `simulator/src/op/README.md` — atomic vs compound, the compile/eval contract.
-- `simulator/src/op/attention/flashinfer.rs` — the reference compound op: `Config`,
-  `Input`, `Self`, `build`, `compile`, `eval`, pure helper fns + unit tests.
-- `simulator/src/timing/COST_TREE.md` + `timing/README.md` — `CostNode`,
-  `CostTreeBuilder`, `Evaluator`, `LeafMetrics`, `Probe`.
-- `simulator/src/timing/slot_input.rs` — the closed `SlotInput` enum a leaf input
-  must join.
+```bash
+grep -n "pub use" simulator/src/unison/op/mod.rs
+grep -rln "<KernelName>Kernel" simulator/src/unison/op/
+```
 
-## Two forms
+Use an existing op when it launches the same kernels with the same Input. A
+different width, dtype, or backend is not a reason for another op: the op reads
+width and dtype from its tensors, and the model picks the backends.
 
-- **Atomic** (`Op<K>`): the op's input maps 1:1 to one `*KernelInput`. **No file
-  here** — the worklet/arch build site adds one
-  `Op::new(name, Arc::new(K::build(...)))` line (INV-2.5-1). Nothing to write in `op/`.
-- **Compound** (input does not map 1:1): a hand-written `op/<family>/<name>.rs`.
+| You need | Use |
+|---|---|
+| A launch of a kernel that has an op | that op |
+| A small memory-bound launch with no kernel of its own | `op::elementwise` |
+| The same tensor under another shape, no launch | `op::reshape`, or a `dsl::view_*` function |
+| A launch the model leaves out | `dsl::omitted_launch` in the program (`impl-compose-arch`) |
+| A kernel that no op launches | an atomic op (step 2) |
+| One public call that launches several kernels, or picks launches from the batch | a compound op (step 3) |
 
-## Compound op contract (mirror `flashinfer.rs`)
+If no kernel measures the launch, stop and run `top-add-kernel`.
 
-- `*Config` — raw op-level fields (dims, `dtype`, `fp8`, `backends`, `gpu_name`);
-  it expands into each sub-kernel's `*KernelConfig` via **pure helper fns**.
-- `*Input` — op-level per-call data (NOT a `*KernelInput`); partition/dispatch
-  happen inside `eval`, so L3 never sees the sub-kernels (INV-3.5-3).
-- `Self` — `name: String` + each sub-kernel as `Arc<*Kernel>`.
-- `build(name, cfg, bridge) -> Result<Self, BuildError>` — construct each
-  sub-kernel via `*Kernel::build(format!("{name}.<slot>"), subcfg, bridge)`.
-- `compile(&self, builder: &mut CostTreeBuilder) -> CostNode` — mint a **fixed**
-  set of leaves (independent of request count, INV-1) via
-  `builder.leaf(name, kernel.kind(), kernel.describe_config())`, combined with
-  `CostNode::Sum` / `Max`.
-- `eval(&self, input, ev: &mut Evaluator)` — fill slots in the **exact `compile`
-  child order** (INV-2). A per-request fan-out aggregates INTO one slot
-  (`LeafMetrics::add` in a loop, then `ev.push(metrics, || log.into())`), never one
-  slot per request.
-- pure helper fns (config expansion, input collapse) — unit-tested without a bridge.
+## 2. Write an atomic op
 
-**Boundary:** keep it one op only if the sub-kernels share the op's algorithm
-state (attention prefill/decode; MoE dispatch inter+intra all-to-all sharing the
-routing math). Comm that is a parallelism artifact (TP all-reduce, HP gather)
-stays a separate atomic `Op<K>` the worklet strings in — not merged here (INV-6.1).
+Copy `simulator/src/unison/op/silu_and_mul.rs`. It has three parts.
 
-## Rules
+**The function the model calls**, `silu_and_mul(name, gate_up, intermediate)`:
 
-- Leaf count fixed at `compile`, request-count-independent (INV-1);
-  `aggregate(Sum[...])` must reproduce the streamed slot total.
-- `eval` pushes in the same order `compile` minted slots (INV-2).
-- A new leaf input type must be added to `timing/slot_input.rs`, or the
-  `K::Input: Into<SlotInput>` bound in `eval` fails to compile.
-- Parallelism-agnostic: an op sees per-rank facts only, never `ParallelCfg`
-  (INV-4.5). `gpu_name` is an explicit `*Config` field baked into each sub-kernel.
-- Backend selection is config-level (`backends: Vec<&'static str>` on the kernel),
-  transparent to the op.
+- Check the shapes it depends on, and name the call in the message.
+- Fill the kernel config from the tensors. The GPU is `dsl::gpu_name()`. Leave
+  `backends` empty.
+- Take the row count from the input: `dsl::tensor_info(tensor).row_count_source()`.
+- Call `dsl::record_op(name, description, reads, new_outputs, in_place_writes)`. It
+  returns the output tensors. List every tensor the launch reads, weights too.
+  A buffer the launch updates goes in `in_place_writes`.
+- If `op/math.rs` has an `OpMath` variant for the operation, use
+  `dsl::record_op_with_math`, so the program report can state its formula.
 
-## Tests And Smoke
+**The `OpDescription`**, what the recording keeps:
 
-- Unit-test the pure helpers (config expansion, input collapse) with **no bridge**,
-  as in `flashinfer.rs`'s `#[cfg(test)] mod tests`.
-- Build + test: `just test-cpu` (Rust `--lib` + mocked pytest), or
-  `uv run cargo test -p simulator op::` with libpython on `LD_LIBRARY_PATH`.
-- The op reaches a leaf only through a worklet/arch — a full leaf smoke is the arch
-  dry-run (see `impl-compose-arch`).
+| Method | Write |
+|---|---|
+| `fold_key` | A string with everything that decides the cost: kind, config, row-count sources. Two layers fold into one only if their keys are equal, so a missing field merges layers that differ. |
+| `build` | Fill `config.backends` with `backend_defaults.backends_for::<Spec>(call_name, dtype)`, build the kernel, return the `BuiltOp`. |
+| `operand_names` | The engine's names of the reads and writes. Optional; the default lists them as `read_i` and `write_i`. |
+| `approximation` | What the price leaves out or estimates, as `Approximation::PriceOnly(reason)`. The default is none. |
 
-## Report Back
+**The `BuiltOp`**, what runs each iteration:
 
-Return: files changed; the `*Config` / `*Input` field lists; the compile leaf slots
-(names + kernel kinds) in order; any new `SlotInput` variant; the
-atomic-vs-compound decision + boundary justification; `cargo test` output; and the
-worklet slot this op plugs into (handoff to `impl-compose-worklet`).
+| Method | Write |
+|---|---|
+| `compile` | `builder.leaf(name, kind, config)`, one per slot. |
+| `eval` | Build the kernel Input from the batch and write one result per slot, in the order of `compile`. `eval_atomic_op` does it for one kernel. |
+| `launches_slot` | Whether a slot launches for this batch. The default is yes. Override it when the batch decides. |
+| `slot_launches` | The launches behind a slot whose value is a sum of several. The default is one launch with the logged Input. |
+| `workspace` | Scratch buffers of the kernel. The default, `None`, means nobody has checked; an empty list means it has none. Not part of the price. |
+
+`eval` receives `active: false` when a `dsl::when` around the call does not hold. It
+must still write every slot, all zero, and must not query a kernel.
+`eval_atomic_op` does this. If you write slots yourself, write `LeafMetrics::ZERO`.
+
+If the op is one launch with one rule for its Input, the helper
+`op/single_launch.rs` (`SingleLaunch`, `LaunchRule`) saves the two structs.
+
+A kernel whose Input type no op has used also needs a line in `log_inputs!` in
+`simulator/src/timing/slot_input.rs`.
+
+## 3. Write a compound op
+
+Use `simulator/src/unison/op/attention.rs` with
+`simulator/src/unison/op/compound/flashinfer_attention.rs` as the example. The first
+records the call and looks up the backends. The second holds the kernels and the
+cost math, with its own `build`, `compile` and `eval`.
+
+- **The slots are fixed at build time.** FlashInfer attention always has
+  `kv_cache_append`, `prefill` and `decode`. A batch with no prefill writes zero to
+  `prefill`. Never create one slot per request, chunk, or rank.
+- **Launches that repeat go into one slot.** The prefill slot sums one launch per
+  request. Report them in `slot_launches`.
+- **Return an error for a deployment the op cannot price**
+  (`BuildError::InvalidProgram`), with the call name in it.
+- **Put the shape math in plain functions** and unit-test them without kernels.
+
+Keep a fused launch as one kernel. Attention priced as GEMM plus softmax is wrong,
+because the engine never writes the score matrix.
+
+## 4. Register it
+
+In `simulator/src/unison/op/mod.rs` add `mod <name>;` and
+`pub use <name>::<function>;`. A compound file also gets a `pub mod` line in
+`op/compound/mod.rs`.
+
+Add the kernel kind and backend to `alignment/kernel_names.yaml` if they are missing.
+`alignment.kernel_order` needs them to find the launch in a capture.
+
+## 5. Test
+
+```bash
+uv run cargo check -p simulator --tests
+uv run cargo test --release -p simulator --lib unison::op
+```
+
+- Test the Input math against numbers worked out by hand, including an empty batch
+  and the edges where the op changes path.
+- Do not test that a kernel returns its profiled time.
+- The model's goldens cover the op inside a program (`impl-wire-new-arch`).
+
+## Done when
+
+The code compiles, the tests pass, and `launcher export` on a program that calls the
+op shows the expected kernel, config, and Input. Report the function, its slots,
+the kernels, and every approximation.

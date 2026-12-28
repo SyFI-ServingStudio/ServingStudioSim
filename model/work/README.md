@@ -32,24 +32,27 @@ For fixed-batch per-location attribution, `segments` are stable semantic work
 rows, not simulator shapes. Causal GQA emits separate `attn.prefill` and
 `attn.decode` rows plus `kv_cache_append`; the latter counts compulsory K/V
 cache writes that remain even when adjacent leaves fuse. Versioned files under
-`location_maps/` map these semantic rows to exact CostTree location names. A map
+`location_maps/` map these semantic rows to location names. A map
 must consume every semantic row exactly once and explicitly list every
 non-communication location. An empty semantic list means that location has zero
 minimum under the cross-leaf-fusion convention. The mapping never derives
 minimum work from simulator shapes.
 
-A worker recorded by the Unison DSL names its slots by call, not by layer kind
-(`unified.kda.in_proj`), and its manifest states which checkpoint layers each slot
-prices (`slot_origins`). The analyzer finds such a slot's location by the end of the
-location's name and by the layers of the location's semantic rows, then uses the same
-map (`analyzer/rust/src/optimality/call_locations.rs`). `call_names/<family>.json`
-lists only the calls whose name differs from the location's; an arch type without a
-file has none. A call may list several endings: its layers choose among the locations,
-and a call outside the layers stands for all of them, which then become one. A stack
-should declare its `layers`. A call that no location fits, or a location with semantic
-rows that no call reaches, leaves the worker without attribution and with the reason in
-`caveats`. `tests/test_unison_simulation.py` holds both builds of a deployment to the
-same ladder and the same work per row, and lists the deployments no map covers.
+The simulator names a slot by the call that recorded it (`unified.kda.in_proj`),
+while a location's name also carries the layer kind (`unified.kda_moe.kda.in_proj`).
+The run's manifest states which checkpoint layers each slot prices (`slot_origins`).
+The analyzer joins the two (`analyzer/rust/src/optimality/call_locations.rs`): a slot
+belongs to the location whose name ends in its call and whose semantic rows cover its
+layers. Locations that are priced as one slot become one, `a + b`, with the rows of
+both.
+
+`call_names/<family>.json` lists only the calls whose name differs from the
+location's; an arch type without a file has none. A call may list several endings: its
+layers choose among the locations, and a call outside the layers stands for all of
+them, which then become one. A stack should declare its `layers`. A call that no
+location fits, or a location with semantic rows that no call reaches, leaves the worker
+without attribution and with the reason in `caveats`. `tests/test_unison_simulation.py`
+checks the ladder and the work per row, and lists the deployments no map covers.
 
 One arch type needs one map. `glm52_vllm_dsa_moe_unified.json` (166 locations)
 and `glm52_vllm_nvfp4_dsa_moe_unified.json` (114) share all 82 semantic rows.
@@ -105,7 +108,7 @@ Precision is then per segment, never global, because a real checkpoint is mixed:
   embedding BF16. Its KV cache is FP8 only by the serving flag
   (`--kv-cache-dtype fp8`), which the config does not declare: `floors.py`
   serves it for the arch types in `_FP8_KV_CACHE_ARCHS` (one byte per GQA K/V
-  or MLA latent element, FP8 prefill attention math for GQA). The arch's
+  or MLA latent element, FP8 prefill attention math for GQA). The labeler's
   precision check matches a mixed scheme by its headline, lowest-precision
   dtype (FP4 here), so the arch needs no `fp8` flag.
 - A mechanism can fix its own precision independently of the weights:
@@ -235,7 +238,7 @@ shared expert, and the router scores all 258 experts. The checkpoint's tables
 hold 201,024 rows for a 200,058-token vocabulary (`Model.param_vocab`): the padding
 counts as parameters only. Text-path parameters reconcile exactly with both
 checkpoints' safetensors headers (263,655,199,274 Small, 947,025,564,226 large).
-The arch opts into per-request decode geometry, because the window, the extent and
+The simulator's model logs per-request decode geometry (`logs_decode_kv_lens`), because the window, the extent and
 the short-conv states make the minimum non-linear in context.
 
 MiMo-V2.6-Flash (`MiMoV2ForCausalLM`, text decoder only) composes generic pieces.
@@ -246,14 +249,14 @@ plain `GQA`; its 39 window layers (KV8, 128 keys including the query's own, sink
 are `SlidingWindowGQA`, which counts `sum_q min(pos_q + 1, W)` pairs, reads
 `min(prefix, W - 1)` cached keys and keeps `min(append, W - 1)` new ones. That
 window is not linear in summed geometry, so the spec labels only the logged
-per-request geometry and refuses a collapsed aggregate; the arch must log
+per-request geometry and refuses a collapsed aggregate; the model must log
 `decode_kv_lens`. Layer 0 is a dense SwiGLU, the other 47 the shared MoE (E256 top-8,
 sigmoid `noaux_tc` with an FP32 selection bias). The FP8 config's `ignored_layers`
 (vLLM's preferred key) keeps every `o_proj` BF16 and `store_dtype: mxfp4` stores the
 routed experts as E2M1 plus one E8M0 scale per 32 weights, multiplied by BF16
 activations; the router and `lm_head` are BF16 in the checkpoint though unlisted.
 Text-path parameters reconcile exactly with the safetensors headers (308,778,780,864).
-`mimo_v2_vllm_fp8_swa_moe_tp4_ep4_unified.json` maps it onto the TP4 = EP4 arch. Its
+`mimo_v2_vllm_fp8_swa_moe_tp4_ep4_unified.json` maps it onto the TP4 = EP4 deployment. Its
 RMSNorms run only inside the fused all-reduce leaves (communication), so each learned
 scale sits at the GEMM its output feeds (input norm -> `qkv_proj.gemm`, post-attention
 norm -> dense `gate_up` / MoE `router`, final norm -> `lm_head`); the sinks join the
@@ -284,8 +287,8 @@ one first dense layer, three more dense layers and 64 MoE layers, all on MSA2
 (`attention/msa2.py`: one shared FP8 K/V vector, top-128 pages of 16 tokens with
 the current page forced in, NVFP4 indexer over 4:1 pooled keys), with its dense
 DSpark proposer (`models/dspark.py` `dense_stacks`) as staged stacks. MSA2 work is
-not linear in the KV total, so every M4 arch logs per-request decode KV lengths; a
-speculative arch run at `draft_tokens: 0` is labelled as a plain causal LM. The
+not linear in the KV total, so every M4 model logs per-request decode KV lengths; a
+speculative deployment run at `draft_tokens: 0` is labelled as a plain causal LM. The
 pooling row is split by phase (`index_pool.prefill` / `.decode`). Under
 `moe_path: mega_moe` the routed leaf also runs the shared expert, so `floors.py`
 takes the shared rows' work from that leaf's R5 too (`_MEGA_MOE_SHARED_ARCHS`)
@@ -472,12 +475,12 @@ convention, so `params["activated"]` exposes **all** of them rather than picking
   6.979 B; Qwen3-235B-A22B MoE: total ≈ 235 B, activated ≈ 22 B; Qwen3.6-27B hybrid:
   total 26.896 B over 48 GDN + 16 gated-full layers, dense so activated == total;
   Qwen3.8-27B-NVFP4 shares that text model and its count.)
-- **Oracle** (Phase 3) — cross-check against the sim's *unsharded* per-op `slot_flops`:
+- **Oracle** — cross-check against the sim's *unsharded* per-op `slot_flops`:
   for a sharded, non-replicated matmul, `Σ achieved == labeler F_min` bucket (ratio ≈ 1).
 
 ## Adding a model
 
 Derive the matmul inventory + attention/KV math from the **model's true architecture**
 (HF modeling code / paper — route through `top-split-model-into-kernels`), *not* by copying
-ServingStudio Sim's arch shapes. Add/compose the specs, register the `architectures[0]` string, add a
+the simulator's model program. Add/compose the specs, register the `architectures[0]` string, add a
 golden. The `impl-add-model-work-label` skill formalizes this.

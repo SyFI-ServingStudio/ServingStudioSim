@@ -230,7 +230,7 @@ Keep briefs short and concrete. A good task brief names:
 - verification checks you will perform before accepting the task.
 
 Do not ask the implementer to wire Rust timing, cache selection, simulator
-bridge code, or L2/L3/L4 consumers. End the task with a **Python-to-Rust
+bridge code, or the op that calls the kernel. End the task with a **Python-to-Rust
 handoff** section for the later role that will add the Rust `KernelSpec` /
 bridge/cache wiring. This is not Rust implementation work; it is a short list
 of facts the Python work established: `KIND` / facade stem, backend strings,

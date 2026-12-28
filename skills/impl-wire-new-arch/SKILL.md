@@ -1,163 +1,164 @@
 ---
 name: impl-wire-new-arch
 description: >-
-  Use when wiring a just-built ServingStudio Sim L4 arch model into the shared dispatch sites
-  so it is selectable by tag, predictable via timing-predict, and ready for a
-  future worker — the integration step AFTER impl-compose-arch has produced the
-  arch file. Covers arch/mod.rs re-exports, the arch/build.rs concrete builder +
-  its uniform predictor dispatch (build_iter_model / build_attn_model /
-  build_ffn_model), and the deployment build arm (worker pairing or explicit bail).
-  The completion proof is a green timing-predict run on the new arch. Does NOT author
-  the arch cost file / trait impl (that is impl-compose-arch) or build a worker.
+  Make a finished model program selectable by an `arch:` tag, pair it with a worker,
+  prove it with timing-predict, and record its goldens. Not for writing the program
+  (impl-compose-arch) or a worker (dev-compose-worker).
 ---
 
-# Impl Wire New Arch
+# Wire a Model
 
-You are the implementer for the **cross-file integration** that turns a buildable
-L4 arch into a *reachable, predictable* one. `impl-compose-arch` produced the arch
-model file (`arch/<family>.rs`: `build_configs → resolve_configs → build`, the
-compiled `CostTree`, and the contract-trait impl) and declared its `config.rs`
-selector variant. Your job is to connect that model to the shared dispatch sites
-so it can be selected by `type:`, costed by `timing-predict`, and later run by a
-worker with no further arch surgery.
+A config names a model by its `arch:` block. This skill connects that block to the
+program from `impl-compose-arch`. `doc/detailed_design/L4.md` shows the path.
 
-The through-line of `top-add-new-arch` is **where the timing comes from**. This
-phase does not add timing — it *wires the composed timing so a caller can evaluate
-it*. The tightest such caller is `timing-predict` (no worker, no DES), which is
-why this phase exists before Validate: it makes the new arch predictable the
-moment its cost model builds.
+Copy the closest existing model at every step. `llama3_dense_tp` is the smallest:
+search for `Llama3DenseTp` and `llama3_dense_tp`.
 
-## Precondition (from impl-compose-arch)
+## 1. Selector: `simulator/src/arch_selector/config.rs`
 
-Do not start until all hold:
+Add a variant to the enum of your kind:
 
-- `simulator/src/arch/<family>.rs` builds and its unit tests pass in isolation;
-- `pub mod <family>;` is in `simulator/src/arch/mod.rs`;
-- the `config.rs` selector variant parses (`just test-cpu` config round-trip green);
-- the model impls the right contract trait for its kind:
-  - iter → `IterwiseUnifiedModel`; attn → `AttnLayerwiseModel`; ffn → `FfnLayerwiseModel`
-  (`arch/contract.rs`). If it does not, that is impl-compose-arch's leaf, not this one.
+| Enum | For |
+|---|---|
+| `IterArchSel` | Attention and FFN on the same GPUs: unified, PD, PP, speculative |
+| `AttnArchSel`, `FfnArchSel` | One side of an AFD deployment |
 
-## Read First
+The tag is the variant name in snake case. Mark every field that changes which kernel
+rows are needed with `#[param(cache_key)]`. The launcher reads its schema from this
+enum.
 
-- `simulator/src/arch/README.md` (the L4↔L5 contract) and `arch/contract.rs`;
-- `simulator/src/arch/build.rs` (the `build_iter_model` / `build_attn_model` /
-  `build_ffn_model` predictor matches + the concrete `dense` / `qwen3_moe` /
-  `qwen3_attn` / `qwen3_ffn_moe` builders — copy the closest);
-- `simulator/src/timing_predict.rs` (`PredictArchSel` and the `run_iter_cases` /
-  `run_attn_cases` / `run_ffn_cases` drivers that call the `build_*_model` seam);
-- the matching deployment: `deployment/unified.rs` + `deployment/pd.rs` (iter),
-  or `deployment/afd.rs` (attn/ffn); and `deployment/config.rs` (the pool maps).
+Then add the variant to the matches in the same file:
 
-## The wiring surface — the compiler is your checklist
+| Match | Forced by the compiler |
+|---|---|
+| `model()` | yes |
+| `max_model_len()` of `IterArchSel` and `AttnArchSel` | yes |
+| `draft_tokens()` of `IterArchSel` | **no.** A speculative model must be added, or it is treated as one without a draft. |
 
-Adding a selector variant makes the **exhaustive** matches below fail to compile
-until you add its arm. Let the build errors drive you; there is no central
-registry to update (the launcher `list-params` schema is *derived* from
-`#[derive(ProviderSchema)]` + `#[param]`, so a new tag surfaces with no manual arm).
+## 2. Inputs: `simulator/src/arch_selector/inputs.rs`
 
-**Compiler-forced (no catch-all — you MUST add an arm):**
+Write `<family>_inputs(sel, gpu)`. It reads the model config, applies the layer
+overrides, resolves expert routing, and returns `ArchInputs { model, parallel,
+demand, weights }`. `dense_tp_inputs` is the smallest example.
 
-| Site | iter | attn | ffn |
-|---|:--:|:--:|:--:|
-| `arch/config.rs` — `*ArchSel::model()` `\|`-chain | ✔ | ✔ | ✔ |
-| `arch/build.rs` — `build_{iter,attn,ffn}_model` match (**the predictor seam**) | ✔ | ✔ | ✔ |
-| `deployment/unified.rs` — `match &g.arch` | ✔ | — | — |
+## 3. Program: `simulator/src/unison/deployment.rs`
 
-The predictor dispatch is **uniform**: all three kinds go through a
-`build_*_model` match in `arch/build.rs` (each returns `Box<dyn …LayerwiseModel>` /
-`Box<dyn IterwiseUnifiedModel>`). `timing_predict.rs` just *calls* those and needs
-**no** per-arch edit. So the rule is one-liner: **one predictor arm in
-`arch/build.rs` + one deployment arm — for every arch kind.**
+Add an arm that calls your inputs function and then the model's `build`:
 
-**Catch-all `bail!` (compiles without you; add an arm only to enable that deployment):**
-`deployment/pd.rs` (iter, tuple match on prefill/decode) and `deployment/afd.rs`
-(attn/ffn, tuple match on attn/ffn). Leaving these unwired is fine for a
-timing-predict-only milestone — the arch still predicts; only a real run bails.
+| Function | For |
+|---|---|
+| `iterwise` | A model with one program per iteration |
+| `speculative` | A model with a draft |
+| `pipeline` | One model per stage |
+| `attention_side`, `ffn_side` | AFD |
 
-> **Two arms, two consumers — wire both.** Every arch is built from TWO places
-> that share the same concrete `arch_build::<family>` builder but dispatch
-> **independently**: the **predictor** arm (`build_*_model` in `arch/build.rs`,
-> boxed, no worker) and the **deployment** arm (`unified.rs`/`pd.rs`/`afd.rs`, a
-> concrete-typed worker flow). Wiring only one means a green timing-predict with a
-> bailing real run, or vice-versa. This shape is now identical for iter and AFD —
-> the predictor seam lives in `arch/build.rs` for all three kinds (it used to be
-> split off in `timing_predict.rs` for AFD; that asymmetry was removed so a second
-> AFD arch lands as one more match arm, not a signature break).
+`iterwise`, `speculative` and `pipeline` end in a catch-all error, so a missing arm
+compiles and fails at run time. `simulator/src/arch_selector/build.rs` calls these
+functions; it needs no arm for a model.
 
-## Expected Write Scope
+## 4. Worker: `simulator/src/deployment/`
 
-- `arch/mod.rs` — `pub use <family>::{<Model>, <Parallel>};` so `build.rs` can name
-  the concrete type (the `pub mod` line is already there from the precondition).
-- `arch/build.rs` — a concrete builder `pub fn <family>(sel, gpu, name, bridge)
-  -> Result<<Model>>` mirroring the closest existing one (`<family>_inputs(sel,
-  gpu)` expands the selector: `ModelSpec` → `dense_model_cfg`/`moe_model_cfg`,
-  the `*Parallel` struct, routing, weights; a Unison program of the arch in
-  `unison/deployment.rs` starts from the same function; then `resolve_configs(build_configs(...))`, `build(name, resolved, bridge)`
-  with a `.context(...)` naming the likely missing-`profile.db`-row failure). Then
-  add its **predictor arm** to the matching `build_iter_model` / `build_attn_model`
-  / `build_ffn_model` (`Box::new(<family>(...)?)`) — the uniform seam both the
-  deployment and the predictor build from.
-- `timing_predict.rs` — **no per-arch edit.** It calls `build_{iter,attn,ffn}_model`
-  generically, so the `arch/build.rs` predictor arm above is all prediction needs
-  (for any kind — iter and AFD alike).
-- `arch/config.rs` — extend the `model()` `|`-chain to include the new variant
-  (compiler-forced). Confirm the variant's `#[param(cache_key)]` flags are right
-  (model identity / dtype / any param that changes which kernels are needed).
-- deployment arm — **pave the road for the worker**: add the deployment `build`
-  arm that constructs the model via your same `arch_build::<family>` concrete
-  builder and pairs it with a worker. If the worker does not exist yet, `bail!`
-  with an explicit `"<deployment>: <arch> requires worker <X>, not wired yet"` so
-  the future worker dev is a drop-in (it just fills this arm). For `unified.rs`
-  (compiler-forced) you must add *some* arm now — a clear `bail!` is acceptable.
+| File | Add |
+|---|---|
+| `unified.rs` | The variant in `ensure_worker`, with the worker it runs on. A speculative model is checked through `draft_tokens()` instead. List a pipeline model with those that run only under `pp`. |
+| `pd.rs` | The (prefill, decode) pair, if the model runs disaggregated |
+| `pp.rs` | A pipeline model |
+| `afd.rs` | An attention or FFN side |
 
-Do NOT edit the arch cost file, add a worker impl, change `contract.rs` traits, or
-touch the launcher schema derive. Stop and return to the orchestrator if the arch
-does not fit an existing contract trait or needs a new `PredictArchSel` family.
+A variant missing from `ensure_worker` compiles and panics at run time. If no worker
+fits yet, return an error that names the missing worker; `timing-predict` still works
+without one.
 
-## Tests And Smoke
-
-Build + CPU tier (config round-trip, arch unit tests, dispatch compiles):
+## 5. Check without a GPU
 
 ```bash
+uv run cargo check -p simulator --tests
 uv run cargo build --release -p simulator
-just test-cpu
+target/release/simulator list-params | grep <tag>
 ```
 
-Confirm the tag is in the launcher schema (derived — should appear with no arm):
+Write a preset, then run the exports of `impl-compose-arch`, "Look at the result".
+Fix the program until every launch is right. A wrong Input found here costs nothing;
+found later it costs a profiling run.
+
+## 6. Prove the timing
+
+Write a config and a cases file as in `operate-run-timing-predict`
+(`presets/predict_llama3_8b_iter.json` and its cases file are an example). Cover a
+prefill-only, a decode-only, and a mixed batch.
 
 ```bash
-uv run python -m launcher list-params | grep -i <tag>
+uv run python -m launcher timing-predict <config> --dry-run
+uv run python -m launcher timing-predict <config>
 ```
 
-**The completion proof — timing-predict runs green on the new arch.** Author a
-minimal predict config (see `operate-run-timing-predict`; templates in
-`presets/predict_qwen3_235b_*`) selecting the new arch and a couple of cases:
+The dry run checks every case and lists the `profile.db` rows that are missing. The
+real run measures them on idle GPUs, or fails with `--no-gpu`. Do not write the list
+of missing rows by hand, and do not pin GPUs.
+
+In `reports/iter_breakdown.ans` under the log directory, every row of the decision
+table must have a plausible time in the cases that launch it. A slot that is zero in
+a case must be one that does not launch there.
+
+## 7. Presets and catalogs
+
+- A public preset goes in `presets/public/<checkpoint>/<tag>.yaml`; formats are in
+  `public_api/README.md`.
+- `model/arch_catalog.yaml` needs the tag and a reader-facing name.
+- `model/catalog.yaml` needs the checkpoint.
+
+`just test-presets` checks them.
+
+## 8. Goldens
+
+A golden is a file of recorded kernels, Inputs and results that later changes are
+compared with. Read `tests/golden/arch/README.md`. There are two kinds.
+
+**Deployments that a preset uses:**
+
+1. Add the tag to `arch_types!` in `simulator/src/unison/deployment_tests.rs`.
+2. Record:
 
 ```bash
-cd "$(git rev-parse --show-toplevel)"
-uv run python -m launcher timing-predict presets/<new_arch_predict>.json
+uv run python tests/golden/arch/deployments.py
+just update-arch-golden deployment_tests
+uv run python tests/golden/arch/coverage.py
 ```
 
-Run it bare — **do not** pin `CUDA_VISIBLE_DEVICES` / `VIBESIM_PROFILE_GPUS` to
-limit the device set unless you have a concrete reason. L1 does idle-GPU
-detection and arrangement itself (`find_idle_gpus` in `profiling/exec/local.py`);
-narrowing the set only serializes a fill that could have gone parallel and
-hard-fails when the pinned card is busy. Likewise, do not hand-enumerate the
-missing `profile.db` rows for the new arch with `kernel-profile count-missing` /
-`run` — the prediction's own cold-cache path enumerates exactly what the compiled
-cost tree looks up.
+A field value that no preset uses goes in `tests/golden/arch/options.json`, with the
+tag in `options!`.
 
-Read `logs/<dir>/reports/iter_breakdown.ans`: every element from the Phase-1
-decision table must appear as a leaf with a non-zero, plausibly-scaled timing (no
-missing kernel, no zero, no absurd µs). A cold `profile.db` JIT-fills on whatever
-idle GPUs L1 picks; a warm one needs none.
+**Cases of your own**, in the model's tests: partitions, or batches at the edge of a
+path. Use `Golden` from `simulator/src/unison/model/golden.rs`:
 
-## Report Back
+```rust
+let mut golden = Golden::open("<model>/<test name>");
+golden.check_kernels("tp=2", model.forward.tree());
+golden.check_answer("tp=2", iterwise_answers(&model));
+golden.check("tp=2 decode", &Evaluated::iterwise(&model, tree, &batch));
+golden.finish();
+```
 
-Return: the arch kind (iter/attn/ffn) and selector tag; files + match arms added;
-the concrete `build.rs` builder signature; whether the deployment arm is wired or
-bails (and which worker it awaits); `list-params` confirmation; and the
-timing-predict smoke result (log dir + per-case totals, or the first missing/zero
-leaf if the cost model is incomplete — that is an impl-compose-arch gap, not a
-wiring one).
+| Method | Compares |
+|---|---|
+| `check_kernels` | The kernels the model builds |
+| `check_answer` | Anything else it answers: KV layout, weights, GPU count |
+| `check` | One priced batch: kernels, Inputs, results |
+
+End with `finish()`; the test fails without it. The first two work on
+`PerfApiBridge::structure_only()`. `check` needs `PerfApiBridge::new()`, so mark that
+test `#[ignore]`; the golden runner runs ignored tests too.
+
+Record only what you have checked against the decision table: a golden keeps a wrong
+number as faithfully as a right one. Read the summary that the recording prints, then
+check:
+
+```bash
+just test-arch-golden <model>
+```
+
+## Done when
+
+`simulator list-params` shows the tag, the timing-predict run has no missing kernel, a preset
+runs on its worker, and `just test-cpu` and `just test-arch-golden <model>` pass.
+Report the tag, the workers, the missing rows, the per-case totals, and the goldens.

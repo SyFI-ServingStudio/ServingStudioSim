@@ -48,6 +48,9 @@ and graph replay when applicable. Use real per-rank distributions for routed
 work. When performance is poor, profile the cause instead of guessing from
 elapsed time.
 
+If the kernel has an adapter in `profiling/program_exec/`, time it there between its real
+neighbours before touching the server (`profiling/program_exec/README.md`).
+
 Passing this step proves a kernel candidate, not a serving improvement.
 
 ## 4. Integrate the whole boundary

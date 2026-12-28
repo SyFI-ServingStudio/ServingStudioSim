@@ -1,6 +1,8 @@
 ---
 name: dev-compose-worker
-description: "Use when planning or estimating a new ServingStudio Sim worker combination, or when implementing, composing, reviewing, renaming, moving, or tidying production L5 worker code under `simulator/src/worker/`: KV stores and capability traits, admission lifecycle/selection policies, execution adapters, cadence shells, family directories, `build_*_worker` recipes, and L6 wiring. Enforces the canonical four-axis ownership, share-vs-new and difficulty analysis, pending-membership rule, shell discriminator, construction/file boundaries, complete changed-file coverage, and behavior-preserving validation. Not for L4 kernel/cost-model implementation or an unrelated general file review."
+description: >-
+  Plan, implement, or review an L5 worker under `simulator/src/worker/`: KV stores, admission,
+  execution adapters, shells, and `build_*_worker` recipes. Not for model programs or kernel costs.
 ---
 
 # Compose Worker
@@ -80,7 +82,7 @@ Produce this share-vs-new table:
 | Part | Reuse by default | Write only when |
 |---|---|---|
 | Shell | nearest cadence family | the shell discriminator above fires |
-| KV | `KvCacheStore` plus existing capabilities; a new kind of cached state is a `KvCachePart` in the arch's layout, not a new store | resource lifecycle or required observation is absent |
+| KV | `KvCacheStore` plus existing capabilities; a new kind of cached state is a `KvCachePart` in the model's `kv_cache_layout`, not a new store | resource lifecycle or required observation is absent |
 | Lifecycle | nearest family lifecycle | required state transitions cannot be expressed by one existing lifecycle |
 | Policy | existing `PendingOrderPolicy` | ordering needs new frozen facts or a new algorithm |
 | Execution | matching production adapter | input lowering or cost evaluation needs new facts/shape |

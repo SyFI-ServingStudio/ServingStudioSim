@@ -38,8 +38,8 @@ MoE arch that costs routed experts, including TP-only models.
    explicitly requires a file/measured routing, a missing file is an error too.
 
 `popularity` requires a valid file; `uniform` and `random` reject popularity
-files. `corpus` reads recorded per-token routes from `token_corpus_file` on the
-GLM-5.2 NVFP4 archs and GLM-5.3 DFlash2: prefer it over `popularity` when the deployment drafts
+files. `corpus` reads recorded per-token routes from `token_corpus_file`, on
+archs that have that field: prefer it over `popularity` when the deployment drafts
 (`draft_tokens > 0`), because a marginal cannot express which experts a verify
 block's tokens jointly select. At verify width 1 the two agree and either is
 fine. A corpus is also the only source that measures the MTP layer's own
@@ -73,6 +73,6 @@ that is a GPU campaign, not a config step.
 
 The runtime never falls back from a measured source to uniform. The agent chooses any
 permitted fallback while preparing the config and reports it with the result.
-Check `simulator/src/arch/config.rs` for supported fields and
-`simulator/src/arch/build.rs` for profile validation. AFD FFN selectors without
+`uv run python -m launcher list-params` shows which fields an arch has;
+`simulator/src/arch_selector/routing.rs` validates the files. AFD FFN selectors without
 popularity-file fields cannot use measured routing.

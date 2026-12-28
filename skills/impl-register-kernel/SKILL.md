@@ -66,7 +66,7 @@ Keep these invariants:
   the env's image by default, so a new env also needs an image in
   `profiling/container/images.py` (prefer adding the dependency to an existing
   image); `profiling/container/README.md`;
-- `perf_api.py` gets no hand-written `get_<kind>_times` or
+- `perf_api.py` gets no per-kind `get_<kind>_times` or
   `count_missing_<kind>` wrappers.
 
 Keep the schema physical and minimal. Add a field only when it can change the
@@ -151,7 +151,7 @@ copied checklist in every kernel file. Ordinary unit tests must not build a DB
 or invoke a GPU; use the public smoke below for that evidence. Every new test
 should name the real defect it would catch.
 
-Verify generated metadata without hand-written facades:
+Verify generated metadata without per-kind facades:
 
 ```bash
 uv run python -m profiling list --json

@@ -39,7 +39,7 @@ Normally edit only:
 - `simulator/src/timing/slot_input.rs` if the input can reach a cost-log leaf.
 
 Stop and ask before adding a new cache variant, new derive behavior, bridge
-core behavior, central kind registry, or L2/L3/L4 consumer.
+core behavior, central kind registry, or op that calls the kernel.
 
 ## Kernel File Contract
 

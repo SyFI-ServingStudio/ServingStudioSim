@@ -406,6 +406,8 @@ def main(argv: list[str]) -> int:
     from .corpus import CorpusError, resolve_hf_references
     from .schema.loader import PresetError, _load_preset, load_schema
 
+    if not args.layout and (args.layers or args.size):
+        parser.error("--layers and --size only apply with --layout")
     if not cargo_build(args.build_type, build_analyzer=False):
         return 1
     try:

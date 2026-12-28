@@ -7,8 +7,7 @@ and KV state, emits typed events, and reports its next wakeup.
 The canonical ownership, compatibility, and extension rules live in
 `doc/detailed_design/L5.md`; this README is the production source-tree guide.
 
-The production implementation is single-track. There is no old/v2 runtime
-selector: deployments construct the composed types under `workers/` directly.
+Deployments construct the composed types under `workers/` directly.
 L6 still sees only `IterWorker` (plus the narrow AFD capabilities).
 
 ## Read the tree in this order
@@ -47,7 +46,7 @@ different timelines and should not be hidden behind one giant FSM abstraction.
 | `pipeline_chunked_prefill`, stage 0 | `KvCacheStore`, one partition, sized by the most constrained stage's `KvCacheLayout`, optional host DRAM/SSD tiers; as a `pd` prefill pool, the held-KV ledger | `PipelinedChunkedPrefillAdmission<PendingOrder>` (as a `pd` prefill pool, with a `PdHandoff` completion rule) | `UnifiedIterExecution` | `PipelineHeadWorker` |
 | `pipeline_chunked_prefill`, stages 1..N-1 | none | none; L6 hands over microbatches | `UnifiedIterExecution` (as `PipelineStageExecution`) | `PipelineStageWorker` |
 
-Hybrid archs (sliding-window, recurrent, or compressed state: Inkling,
+Hybrid models (sliding-window, recurrent, or compressed state: Inkling,
 Qwen3.6, GLM-5.3-Flash, DeepSeek-V4) use the same selectors and recipes; only
 their `KvCacheLayout` differs.
 
@@ -120,21 +119,20 @@ The partition-local implementation is split by ownership: resident decode state
 and capacity live in `kv/shared/resident_partition.rs`, while
 `KvCacheStore::fits` directly owns the only strict capacity gate. Partition placement and the prefill
 token gate belong to admission (`admission/placement.rs` and
-`admission/token_budget.rs`); there is no mixed `admission_helpers` module or
-one-variant capacity-policy seam.
+`admission/token_budget.rs`).
 
 Every charge is in KV units of the partition's `KvAccounting`
-(`kv/shared/kv_accounting.rs`), resolved once at build from the arch's
+(`kv/shared/kv_accounting.rs`), resolved once at build from the model's
 `KvCacheLayout`; the store never sees layout parts. One unit is the gcd of the
 parts' entry bytes, so a layout of one per-token part counts plain tokens. The
 accounting answers what a running request holds (`held_while_running`), what a
 waiting one needs free (`needed_to_admit`), and what a retained prefix entry
-keeps (`entry_charge`). `current_kv` stays context tokens for the arch input;
+keeps (`entry_charge`). `current_kv` stays context tokens for the model input;
 charge never replaces it. The worker's flattened `KvAccountingSpec` picks
 `kv_overhead` (`vllm` default: padding, state copies, engine blocks, in-flight
 window tokens; `none`: model state only), `kv_part_padding` (one part's entry
 bytes: `padded`, `unpadded` or a byte count, other rules unchanged),
-`kv_block_tokens` (the engine block instead of the arch's),
+`kv_block_tokens` (the engine block instead of the model's),
 `prefix_resume_points`, `prefix_resume_interval`, and
 `kv_max_in_flight_tokens`. Rules and rationale:
 `doc/detailed_design/L5.md` §3.1–3.2.
@@ -196,7 +194,7 @@ observer of the same `KvCacheStore`; it does not infer operations from `kv_snaps
 residency.
 
 The pipeline head may put host tiers behind its prefix cache, and
-`chunked_prefill` behind each attention DP rank's (any arch; per-rank bytes are
+`chunked_prefill` behind each attention DP rank's (any model; per-rank bytes are
 the rank's layout over its attention shards, `TierBytes::per_gpu`)
 (`PrefixTierSpec`: `dram_tier_*`, `ssd_tier_*`, `prefix_tier_*`). A
 `chunked_prefill` model whose `prefix_redistribution` is not `None` stores KV its
@@ -315,7 +313,7 @@ Execution owns the model, reusable input buffer shape, and `CostBuffers`:
   rows (`SpeculativeDecodeInput::verify_query_len`), so the position it samples
   stays inside `max_model_len`. Its `kv_len` and `query_len` shrink together,
   keeping necessary-work conservation, and `DecodeCompletion` retires no more
-  tokens than those rows. Arch models whose decode kernels take one uniform
+  tokens than those rows. Models whose decode kernels take one uniform
   width price that rare ragged row on their prefill (varlen) path, which is
   also how vLLM leaves the uniform-decode graph. The mixed-iteration token
   budget still reserves the full width for it.
@@ -512,7 +510,7 @@ the layout keeps a resumable per-request state, prefix caching is on, and
 `prefill_chunk_alignment` resolves to `checkpoint`; unset follows
 `kv_overhead` (`vllm` aligns, `none` does not), and `plain` gives
 `min(remaining, budget)` chunks. The `speculative` recipe applies the same
-block; when its arch's drafter prunes the last matching prefix block
+block; when its model's drafter prunes the last matching prefix block
 (`SpeculativeUnifiedModel::prunes_last_prefix_block`, vLLM's
 `use_eagle_block_drop` for MTP/EAGLE/DFlash), the prompt's last checkpoint, and
 therefore the stop no chunk may run past, sits one block earlier. Only that
@@ -532,7 +530,7 @@ pipeline head) take the same scheduling options, all off by default (vLLM):
   the backlog it follows (a DP rank's queued and started prompts; the head adds
   its in-flight prefill); `even` is pipeline-only.
 - `ForceScheduleSpec` (`force_schedule_after_ms`) wraps the policy in
-  `Deadline<P>` (`policy/deadline.rs`), which serves a request that has waited
+  `Deadline<P>` (`admission/policy/deadline.rs`), which serves a request that has waited
   past the bound before the rest of its queue; `promote(now, held)` runs at the
   start of each formation. `force_schedule_hits_first` (with the bound and
   `srpt`) splits the overdue requests by cost class (`HitsFirst`): those whose

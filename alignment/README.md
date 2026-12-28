@@ -49,8 +49,6 @@ outcomes and are not independent predictions.
 
 Select the generated trace explicitly in the simulation preset. This command
 never edits worker settings, KV capacity, timing multipliers or analysis paths.
-Historical reuse, startup diagnostics and the duplicate RNG implementation are
-preserved on `spec5-alignment-experiments`, outside the feature's merge scope.
 
 Campaign `extract`/`compare` uses the E2E analysis manifest to audit independent
 CSV request identities, lengths and completion against `request_slo.parquet`.
@@ -366,8 +364,8 @@ builder writes `timing_predict_cases.json`, `timing_predict_case_map.json`,
 launcher invokes the generic timing-predict command. The generated predictor
 config re-nests the preset's flat `"pool/role": [...]` backend policy into
 `{pool: {role: [...]}}` along with its arch and GPU, so iteration prediction
-rebuilds the same CostTree the simulation will use instead of reverting to an
-arch's default best-of-N candidates. Future multimodal/sharded builders are
+rebuilds the same CostTree the simulation will use instead of reverting to the
+model's default best-of-N candidates. Future multimodal/sharded builders are
 sibling tagged variants with their own required fields; no sparse all-purpose
 record is used.
 
@@ -635,7 +633,7 @@ Simulation uses the preset's explicit `worker.gpu_time_multiplier` (default 1.0)
 Kernel alignment reports a recommendation, but is not a simulation prerequisite
 and cannot override the preset. When adopting a recommendation, record its source
 and any cross-workload approximation in the experiment notes and set the value
-in the preset before running. Previously used report-source CLI flags are removed.
+in the preset before running.
 
 A co-located worker (`barebone`, `hp_unified`, `chunked_prefill`,
 `speculative`) may also set `prefill_gpu_time_multiplier` (>= 1.0): iterations
@@ -711,6 +709,41 @@ the gaps a `cuModuleLoad*` / `cuLibraryLoad*` call landed in, which is what a JI
 compile actually costs (the load call itself is microseconds and the Python
 compilation before it appears in no CUDA API row). It explains an exclusion; it
 never makes one.
+
+## Check the launched kernels against a capture
+
+`alignment.kernel_order` compares one captured step with the kernels the simulator's model lists for the same batch (`python -m launcher export`,
+`launcher/README.md`). It finds a kernel the model lacks, one it launches too often, or one in the wrong place, before any time is compared.
+
+```bash
+uv run python -m alignment.kernel_order logs/<experiment>/simulation.yaml --parsed logs/<experiment>/profile/parsed.json
+```
+
+The batch comes from the capture. By default it checks the middle iteration of each kind of step in the capture; `--iterations 641,695` picks others.
+`--device` picks the captured GPU, and `--rank` the rank of the program it runs, when that is not the device number. `--phases` names the
+capture's phases to read; the first one gives the batch. It needs no GPU.
+
+For each step it prints:
+
+- **Kernels without a name**: a `kind/backend` that `alignment/kernel_names.yaml` does not list, or a launch whose candidate backends have different
+  names. Pin the backend in the preset for the second.
+- **Counts**: every kernel name the model and the engine launch a different number of times, with the ops that launch it. Names in `any elementwise`
+  are too general to count.
+- **Order**, when the step ran on one CUDA stream: how many kernels pair up, then those listed but not in the engine, those in the engine but not
+  listed, and those in another order. With several streams there is no single order and it is not compared.
+
+The exit code is 0 when every kernel has a name and the counts agree. A difference in order does not change it.
+
+**Add a name.** `alignment/kernel_names.yaml` maps an L1 kind and backend to the CUDA kernels one launch stands for, in order, as regexes over the
+kernel name:
+
+```yaml
+single_gemm:
+  torch_linear: [gemm, '? splitKreduce']
+```
+
+`? ` marks a kernel the engine may leave out. A plain word such as `gemm` refers to an entry under `shared`. Take the names from the capture, and key
+them by kind and backend, never by model. Tests: `tests/test_kernel_order.py`.
 
 ## Campaigns: one phase across many cases
 
@@ -855,7 +888,9 @@ is a cross-rank fan-out of *interchangeable replicas*, the analyzer forwards onl
 its critical child, and the optimality ladder's R2 rung folds `Max → mean` and
 labels the gap "imbalance". Two different computations sharing one GPU are none
 of those things — same-device overlap makes wall time ≥ max(children), not ≤ —
-so modelling it would need a new node kind, not a reused one.
+so the cost tree has a node of its own for it, `CostNode::Parallel`
+(`simulator/src/timing/COST_TREE.md`).
+
 ## Alignment execution status
 
 The launcher checks each selected subject in the current `analyzer_timing.json`

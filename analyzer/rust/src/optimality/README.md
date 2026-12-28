@@ -109,7 +109,9 @@ counterfactual, then divides every result by 10,000; it never multiplies sequenc
 
 For an exact iteration, a versioned semantic-location map provides the attribution
 rule. The independent labeler emits minimum FLOPs/bytes per semantic
-operation; the map assigns each row exactly once to an exact manifest location.
+operation; the map assigns each row exactly once to a location. `call_locations.rs`
+first gives every slot, which the simulator names by its call, the location its call and
+its layers (`slot_origins`) belong to (`model/work/README.md`).
 Maps are selected by both model `arch_type` and the exact non-communication
 manifest location set, because unified and PD layouts may share one model arch
 type while using different location namespaces.
@@ -141,6 +143,8 @@ hub (module doc + shared rung constants/helpers + `pub use run::run_optimality`)
 - `kernel.rs` — the kernel tier. Per-location bars (`kernel_levels_json`, single-leaf so
   only batching/kernel gap/power gap/hw), the report's `worst_batching`, and the
   per-worker kernel rung ladders.
+- `call_locations.rs` — names each manifest slot after its semantic location, from its
+  call and the layers it prices, or gives the reason a worker has no attribution.
 - `ladder.rs` — typed kernel-ladder/work domain and the sole worker → pool →
   cluster reducer. It serializes at the publication boundary only. Unlocked parents
   recompute R6/R7 from additive work; locked parents add child rooflines that were
@@ -179,7 +183,7 @@ hub (module doc + shared rung constants/helpers + `pub use run::run_optimality`)
 - `location.rs` — strict exact-iteration semantic-location mapping. It validates
   complete coverage, computes per-location `max(FLOPs/TFLOPS, bytes/BW)`, and
   attaches R6 plus redundant/under-accounted diagnostics atomically. A PP stage uses
-  its arch's whole-pipeline map restricted to the locations the stage ran; the
+  the whole-pipeline map of its arch type restricted to the locations the stage ran; the
   coverage check is unchanged.
 
 ## Offline scoped analysis
@@ -194,7 +198,7 @@ When the section is omitted it must resolve unambiguously. `--label` matches
 the node label exactly; `section::label` qualifies a label whose text occurs in
 more than one section. Supplying both flags is allowed only when they resolve
 to the same node. No-match and ambiguous selectors are errors.
-A Unison run labels every layer `layer` (or `micro_batch`), so select its layers by
+Every layer is labelled `layer` (or `micro_batch`), so select its layers by
 `--path`.
 
 The command recursively includes every descendant leaf, including leaves below

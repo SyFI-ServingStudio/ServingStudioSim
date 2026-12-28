@@ -1,154 +1,280 @@
-# program_exec：在 GPU 上执行 Unison 录下的程序
+# program_exec: run a Unison program's real kernels on a GPU
 
-`simulator unison-export` 把编译好的 Unison 程序在一次迭代上写成 JSON（执行 IR）；这里按录制顺序在 GPU 上逐个发射对应的
-真实 kernel，并把每个 kernel 的时间和仿真预测对照。TP 部署每个 rank 一份 IR、一个进程、一张卡，all-reduce 真的在它们之间跑。对模型没有任何假设：模型只决定导出什么程序。
+How close is the simulator's prediction for one iteration of a few layers to the time the engine's real kernels take? This package answers
+that. `simulator unison-export` writes the compiled program, on one concrete batch, as JSON: the execution IR. The package then launches the
+real kernel behind every call, in recorded order, times each one, and puts the times beside the prediction. It can also run the program at
+the static addresses that `launcher/memory_layout.py` assigns, and check the result bit for bit.
+
+In a TP deployment every rank has its own IR, process and GPU, and the all-reduces between them are real. The code knows kernels, not
+models: the model only decides which program is exported. The exporter itself currently has one model, GLM-5.3-Flash
+(`--model glm53-flash-tp`).
+
+## Run it
 
 ```bash
-# CPU：建 simulator、导出 IR、检查适配器和 shape。--set 覆盖 case 的 export 参数
+# CPU: build the simulator, export the IR, check adapters and shapes
 uv run python -m profiling.program_exec.launch export profiling/program_exec/cases/glm53_flash.json \
-    --output logs/program_exec/l3_mixed --set layer=3 --set requests=512 --set prefill_tokens=4096
-# GPU：每个目录依次冒烟 → 计时 → 对照表（Slurm）；一个失败不挡住其他的
-sbatch --time=00:10:00 profiling/program_exec/run.sbatch logs/program_exec/l3_mixed [更多目录 ...]
-# GPU：按静态地址执行一层，和普通分配逐位比较（在 Slurm 作业里跑）
-uv run python -m profiling.program_exec.launch static logs/program_exec/l3 compare moe propagate counterexample
-# 哪些 op 有适配器
-uv run python -m profiling.program_exec.coverage
+    --output logs/program_exec/l3_mixed --set layer=3 --set call_backends= --set requests=512 --set prefill_tokens=4096
+# GPU, through Slurm: smoke test, timing and comparison table for each directory; one failure does not stop the others
+sbatch --time=00:10:00 profiling/program_exec/run.sbatch logs/program_exec/l3_mixed [more directories ...]
+# CPU: which ops have an adapter
+uv run python -m profiling.program_exec.coverage [--json]
 ```
 
-`export` 参数：`layer` 起始层，`layer_count` 连续几层，`requests` decode 请求数，`context_length` 它们的上下文长度，`prefill_tokens` /
-`prefill_prefix` 一个 prefill chunk 的 token 数和已在 cache 里的 token 数，`tp_size` 大于 1 时给作业同样多的卡（`--gres=gpu:N`）。
-`mla_layout_copies`、`kda_qkv_copies`、`moe_input_copy`、`router_gate_once` 和 `call_backends`（`调用名=backend`，逗号分隔）要和被测镜像的 vLLM 走同一条路径：这个 case 对应 5629b2614，
-它没有那两次拷贝，FlashKDA 之前也不拷贝 q/k/v，也没有 `moe.routed_scale_transpose`（fused MoE 之前的 scale 转置；程序里没有时由 fused MoE 的适配器自己发射），router gate 每层只算一次，KDA prefill 走 FlashKDA；程序里没有 KDA 层时把 `call_backends` 设成空。实测只写到输出目录，不进 profile_db。
+Submit from the repo root, after `logs/program_exec/` exists: the job log goes there. The table is `DIR/comparison.md`, with all fields in
+`DIR/comparison.json`. Measurements stay in `DIR`; none go to the profile DB.
 
-## 各文件
+`run.sbatch` wraps these commands. `run` must be inside a Slurm job and uses the profiler image of the case's `profile_env`:
 
-| 文件 | 内容 |
+| Command | Writes |
 |---|---|
-| `simulator/src/unison/export.rs` | IR 的格式和导出（文件头注释是格式说明） |
-| `ir.py` | 读 IR、解析视图、占位替换、不碰 GPU 的检查 |
-| `adapters/` | 每个 (kind, backend)，或复合 op 的一组 kind，一个适配器，复用 `profiling/runners` 的准备和发射代码：`base.py` 接口，`common.py` GEMM、量化、mHC、MoE，`kda.py`，`dsa.py`，`comm.py` all-reduce |
-| `executor.py` | 张量绑定和执行：端口每次重来，参数和请求状态跨执行保留，层间的激活按 IR 传 |
-| `group.py` | TP 组：同步、交换结果、共用的通信 workspace |
-| `static_executor.py`、`static_run.py` | 按 `launcher/memory_layout.py` 排的地址执行，和普通分配逐位比较；见下面"静态地址执行" |
-| `measure.py` | 孤立、串行、串行但每段前清 L2 三种计时 |
-| `report.py` | 对照表 |
-| `coverage.py` | 按源码统计 `simulator/src/unison/op/` 里有适配器的 op 和 kind |
-| `cases/*.json` | 一个部署：导出参数、profiler 环境、占位替换表（GLM-5.3-Flash 的已经空了） |
-| `CALLING.md` | GLM-5.3-Flash 每个 kernel 怎么调用：import 路径、布局、原地、权重预处理、调优来源 |
+| `launch run DIR --mode smoke` | `smoke.json`: every adapter prepared once, then the whole program run and checked, no timings |
+| `launch run DIR --mode layer [--iterations 140] [--isolated-repeats 3]` | `layer.json`: all timings |
+| `launch report DIR` (CPU) | `comparison.json`, `comparison.md` from `layer.json` |
 
-## slot 和发射
+`MODES=layer sbatch ...` skips the smoke test. `RUN_ARGS="--iterations 70"` passes flags to `launch run`.
 
-一个调用有一个或几个 slot（复合 op，例如 `kpool_sparse_mla` = 写 cache + 下标换算 + attention），一个 slot 有一次或几次发射：
-Rust 侧 `BuiltOp::launches_slot` 说这一迭代哪些 slot 真的发射，`BuiltOp::slot_launches` 列出每次发射的 Input 和整组重复几遍
-（默认一次）。对照表每个 slot 一行；仿真和孤立是各次发射之和 × 重复次数。
+### Export parameters
 
-## 对照表的列
+`--set NAME=VALUE` overrides an entry of the case's `export` block; each entry is a flag of `simulator unison-export`.
 
-| 列 | 含义 |
+| Name | Meaning |
 |---|---|
-| 仿真 | 仿真对这次迭代的预测（profile_db 插值）。带 `*` 表示 Input 不在网格点上 |
-| DB 行 | 实际执行的 kernel 在 profile_db 里同参数的行。没被替换的调用与"仿真"相同；替换掉占位的调用是真实 kernel 的行 |
-| 孤立 | 同一进程、同一镜像里跑注册表的 runner：自己的操作数，每次发射前清 L2 |
-| 串行 | 整个程序背靠背执行，不清缓存，用 CUPTI 记录按调用切分 |
-| 串行+清 L2 | 操作数和串行相同，但每个调用前同步并清 L2 |
+| `layer`, `layer_count` | first layer, and how many consecutive layers |
+| `requests`, `context_length` | decode requests (one token each), and the context length of each |
+| `prefill_tokens`, `prefill_prefix` | tokens of the one prefill chunk (0: none), and tokens of that request already in the cache |
+| `tp_size` | TP ranks; above 1, give the job as many GPUs (`sbatch --gres=gpu:N`) |
+| `call_backends` | `call name=backend`, comma-separated: replaces the default backend of a call. A name the program does not record is an error |
+| `mla_layout_copies`, `kda_qkv_copies`, `moe_input_copy`, `router_gate_once` | which kernel path of the engine to follow |
+| `moe_tile_tokens` | tile of the fused MoE, for its workspace size; needed by `launch static` |
 
-状态列：`real` 是 IR 里的真实 kernel，`substituted` 是占位换成的真实操作，`placeholder` 还是占位，`extra` 是 IR 没有的发射（类型
-转换、拷贝，以及 runner 按 kernel 名过滤掉的伴随 kernel）。
+The kernel path (`call_backends` and the row below it) must match the vLLM in the measured image. The case file matches vLLM 5629b2614:
 
-"孤立 / DB" 是镜像、驱动、测量时间的差别；"串行+清 L2 / 孤立" 是操作数和布局的差别；"串行 / 串行+清 L2" 是缓存状态、
-同步和前后 kernel 相邻的差别。这些只说明两列之间变了什么，不等于某个 kernel 差值的原因。
+- no copy after the MLA absorb or at the attention output;
+- no copy of q/k/v before FlashKDA, and FlashKDA for the KDA prefill;
+- one router gate per layer;
+- no `moe.routed_scale_transpose`, a transpose of the quantization scale before the fused MoE. Without it in the program, the fused MoE
+  adapter launches the transpose itself when the scale it gets needs one.
 
-`layer.json` 另有 `serial_synced`（同步但不清 L2）。整层的 `span` 含 kernel 间空隙，host 发射慢于 GPU 时会变大。
+The case sets `call_backends` to `kda.chunk_prefill=flashkda`, so a range without a KDA layer, such as layer 3 alone, needs
+`--set call_backends=`.
 
-## 多个 rank
+## Files
 
-- `export` 给每个 rank 写 `ir.rank<r>.json`。`dsl::per_rank` 区域里各 rank 的调用不同（EP 时每个 rank 只有自己的专家，rank 0 负载
-  最高），其余相同。`ir.validate_group` 在 CPU 上核对各 rank 的 kernel 序列、通信参数和组大小一致。
-- 每次捕获前各 rank 用 gloo 同步；逐段捕获时，通信那一段之前再同步一次。背靠背执行里的 all-reduce 时间包含等其他 rank 到达，
-  所以各 rank 的 all-reduce 时间不同：最小的那个最接近通信本身。
-- 背靠背执行前先用一段占位矩阵乘占住 GPU（时间不计），等 host 把几遍都排进队列再放行；否则 kernel 很短的批次里 GPU 在等 host，
-  all-reduce 会把各 rank host 的快慢也算进去。逐段清 L2 / 逐段同步的 all-reduce 列仍含各 rank 发射时刻的差别，不能当通信时间。
-- all-reduce 的仿真和孤立列是注册 runner 的口径（MNNVL 是 CUDA graph 回放的平均时间，取最慢的 rank），不是 CUPTI 单次时间。
-- 每个 rank 一份 `comparison.rank<r>.*`；`comparison.*` 按层、按通信与否汇总各 rank。
+| File | Content |
+|---|---|
+| `simulator/src/unison/export.rs` | the IR format (described in the file header) and the exporter |
+| `launch.py`, `run.sbatch` | host entry point, and the Slurm job around it |
+| `worker.py` | entry point inside the image for `launch run` |
+| `ir.py` | reads the IR, resolves views, substitutes placeholders, runs the checks that need no GPU |
+| `adapters/` | one adapter per (kind, backend), or per group of them for a compound op, built on the preparation and launch code of `profiling/runners`. `base.py` interface; `common.py` GEMM, quantization, mHC, MoE; `kda.py`; `dsa.py`; `comm.py` all-reduce |
+| `executor.py` | binds tensors and runs. Input ports are the same at the start of every run, parameters and request state persist across runs, activations pass between calls as the IR says |
+| `group.py` | the TP group: synchronization, exchange of results, shared communication workspace |
+| `measure.py` | the timings: isolated, serial, and serial with a synchronization or an L2 clear before each segment |
+| `report.py` | the comparison table |
+| `static_executor.py`, `static_run.py` | [static-address execution](#static-address-execution) |
+| `coverage.py` | reads the source of `simulator/src/unison/op/` and counts the ops and kinds that have an adapter |
+| `cases/*.json` | one deployment: export parameters, profiler environment, substitution table (empty for GLM-5.3-Flash) |
+| `CALLING.md` | how to call each GLM-5.3-Flash kernel: import path, layouts, in-place writes, weight preparation, tuning |
 
-## 静态地址执行
+`coverage` prints an upper bound: a kind counts when any one of its backends has an adapter, and an adapter may still refuse a shape. It
+lists last the ops whose kernels it cannot find in the source.
 
-`export` 同时写 `listing.rank0.json`（每个张量的字节和寿命、每个 kernel 的 workspace，编号和 IR 相同）。`launch static` 用它排地址，
-分三个区：长期（权重、请求状态、内容要保留的 workspace）、固定（地址不能变、内容可丢）、池（激活和单次发射的 workspace，寿命错开的共用）。
-单 rank，导出时用 `--set moe_tile_tokens=N` 给出 fused MoE 的 tile（FlashInfer 自动调优选的，随形状变）。
+## Slots and launches
 
-实测（Slurm 33484，B200，GLM-5.3-Flash 第 3 层 DSA 和第 4 层 KDA，纯 decode 512 / 768 / 1024 行，vLLM 5629b2614，FlashInfer 0.7.3）：
-池填 0xFF、填 0x00、每块用完再填 0xFF 三种情况下，最后的 hidden 和请求状态与普通分配 0 字节不同；让一块压住另一块还活着的，比较会失败。
+A call has one or more slots. The compound op `kpool_sparse_mla`, for example, has an index remap and an attention. A slot has one or more
+launches. On the Rust side, `BuiltOp::launches_slot` says whether a slot launches in this iteration, and `BuiltOp::slot_launches` lists the
+Input of each launch and how often the whole group repeats (by default one launch, once).
 
-一层的大小（字节；请求状态用 33484 实际建的大小，其余来自清单；池的峰值等于下界）：
+The table has one row per slot. Its predicted and isolated times are the sum over the launches × the repeat count.
 
-| 层 | 行数 | 长期 | 固定 | 池 |
+## Read the comparison table
+
+`report.py` prints Chinese column headings, so columns are named here by their field in `comparison.json`. The columns of `comparison.md`
+follow this order. The JSON is in ms, the Markdown in µs.
+
+| Field | Meaning |
+|---|---|
+| `call`, `kernel` | the call, and the kind/backend that ran |
+| `status` | `real`: the IR names the real kernel. `substituted`: a real kernel took the place of a placeholder. `placeholder`: still a placeholder. `extra`: a launch the IR does not have (a cast, a copy, or a companion kernel that the runner filters out by name) |
+| `launches` | kernels captured in one run |
+| `sim_ms` | the simulator's prediction for this iteration, from the profile DB. A `*` in the Markdown (`sim_exact_row` false) means the Input is not on a grid point, so the value is interpolated or extrapolated |
+| `db_ms` | the profile DB row of the kernel that ran, with the same arguments. Equal to `sim_ms` unless the call is `substituted` |
+| `isolated_ms` | the registered runner in the same process and image: its own operands, L2 cleared before each launch. Median of the repeats. Empty for a kernel without an L1 kind |
+| `serial_ms` | the whole program back to back, caches not cleared, CUPTI records split by call |
+| `serial_clear_l2_ms` | the operands of the serial run, but synchronized and L2 cleared before each segment |
+
+The last two Markdown columns are percentage changes: `isolated_ms` against `db_ms`, then `serial_ms` against `isolated_ms`. The final row
+sums only the rows that have `db_ms`, `isolated_ms` and `serial_ms`, so its totals are comparable. `serial_synced_ms` (synchronized, L2 not
+cleared) is only in the JSON.
+
+What changes between two columns:
+
+- isolated / DB: image, driver and time of measurement.
+- serial with L2 cleared / isolated: operands and layouts.
+- serial / serial with L2 cleared: cache state, synchronization, and having the neighbouring kernels next to it.
+
+This says what differs between the columns, not what causes the gap of a particular kernel.
+
+`layer.span` runs from the first kernel of one pass to the first of the next. It includes the gaps between kernels, so it grows when the
+host launches more slowly than the GPU runs.
+
+## Several ranks
+
+- `export` writes one `ir.rank<r>.json` per rank. Calls inside a `dsl::per_rank` region differ between ranks (with EP each rank has only its
+  own experts, and rank 0 has the highest load); the rest are the same. `ir.validate_group` checks on the CPU that the kernel sequence, the
+  communication arguments and the group size agree.
+- The ranks synchronize through gloo before each capture, and in segment-by-segment captures again before each communication segment. In a
+  back-to-back run an all-reduce's time includes waiting for the other ranks, so it differs by rank. The smallest one is closest to the
+  communication itself.
+- Before a back-to-back run, a matrix multiply (not timed) holds the GPU until the host has queued all passes. Without it, in a batch of
+  very short kernels the GPU waits for the host, and the all-reduce also counts how fast each rank's host is. The all-reduce values in the
+  `serial_clear_l2` and `serial_synced` columns still include the difference in launch time between ranks: do not read them as communication
+  time.
+- The predicted and isolated all-reduce times follow the registered runner (for MNNVL, the mean over a CUDA-graph replay on the slowest
+  rank), not the CUPTI time of one launch.
+- Each rank gets a `comparison.rank<r>.*`. `comparison.*` covers the group: totals per layer, communication apart from the rest, with the
+  value of each rank.
+
+## Static-address execution
+
+This checks that a program still computes the same bits when every tensor and workspace sits at a precomputed address. The layout code is
+the one behind `python -m launcher export ... --layout`.
+
+### The three regions
+
+| Region | JSON name | Holds | Sharing |
+|---|---|---|---|
+| Held | `held` | parameters, request state, workspaces whose content must survive | never shared |
+| Fixed | `fixed` | workspaces that need a constant address but not their content | one buffer per workspace name, for all calls that use it |
+| Pool | `pool` | activations, input ports and the workspaces of a single launch | buffers whose lifetimes do not overlap share bytes |
+
+`export` writes `listing.rank0.json` beside the IR: the bytes and lifetime of every tensor and the workspace of every kernel, with the IR's
+tensor ids. The addresses come from it.
+
+### Run it
+
+```bash
+# CPU. moe_tile_tokens is the tile FlashInfer's autotuning picks; it depends on the shape
+uv run python -m profiling.program_exec.launch export profiling/program_exec/cases/glm53_flash.json \
+    --output logs/program_exec/l3 --set layer=3 --set call_backends= --set requests=512 --set moe_tile_tokens=32
+# Inside a Slurm job with one GPU; the program must have a single rank
+uv run python -m profiling.program_exec.launch static logs/program_exec/l3 compare moe propagate counterexample
+```
+
+`compare` always runs; the other stages are optional. The output is `DIR/static.<stages joined by ->.json`, and the exit code is nonzero
+when a check fails.
+
+| Stage | What it does |
+|---|---|
+| `compare` | three runs with ordinary allocation and three at static addresses; compares every call's outputs, the output ports and the request state bit for bit |
+| `moe` | the fused MoE's workspace size and tactic, and whether it really uses a workspace given from outside |
+| `propagate` | shows how far the differences of a nondeterministic call spread |
+| `counterexample` | puts one buffer over another that is still alive; the comparison must fail |
+
+### Measured result
+
+Slurm job 33484, B200, GLM-5.3-Flash layer 3 (DSA) and layer 4 (KDA), pure decode with 512 / 768 / 1024 rows, vLLM 5629b2614, FlashInfer
+0.7.3. The final hidden states and the request state differ from ordinary allocation by 0 bytes in all three cases: pool filled with 0xFF,
+filled with 0x00, and filled with 0xFF again after each buffer's last use. With one buffer over a live one, the comparison fails.
+
+Size of one layer in bytes. The request state has the size job 33484 actually built; the rest comes from the listing. The pool's peak equals
+its lower bound.
+
+| Layer | Rows | Held | Fixed | Pool |
 |---|---:|---:|---:|---:|
-| 3（DSA） | 512 | 8,744,568,076 | 414,187,520 | 217,272,832 |
+| 3 (DSA) | 512 | 8,744,568,076 | 414,187,520 | 217,272,832 |
 | 3 | 768 | 9,351,464,204 | 414,187,520 | 261,035,008 |
 | 3 | 1024 | 9,958,360,332 | 414,187,520 | 438,258,176 |
-| 4（KDA） | 512 | 9,783,413,260 | 0 | 217,272,832 |
+| 4 (KDA) | 512 | 9,783,413,260 | 0 | 217,272,832 |
 | 4 | 768 | 10,894,903,820 | 0 | 261,035,008 |
 | 4 | 1024 | 12,006,394,380 | 0 | 438,258,176 |
 
-### 照这张图写框架代码时要注意
+### If you write framework code from the layout
 
-- **标着"每次发射前必须清零"的 workspace**（`--memory`、`--layout` 都会印，JSON 里是 `zero_on_entry`）：稀疏 MLA 的 `multi_cta_counters`。
-  它在池里，前一个用它的 kernel 会留下别的内容。其余外面给的 workspace（`fi_sparse_mla`、`vllm_scratch`、`page_table`、`trtllm_moe`）
-  填 0xFF 或 0x00 结果相同，不用清。
-- **fused MoE 的 workspace 给小了不报错**：512 行时少给 1 MiB，引擎自己又分配了 106,692,608 字节，结果相同。所以要核对大小，
-  不能靠报错发现。大小由 tile 定，512 / 768 / 1024 行选中的 tile 是 32 / 32 / 64，需要 189,313,536 / 219,096,064 / 382,339,584 字节，和声明一致。
-- **`block_table`** 引擎只有一张，池 cache、MLA cache 和各层共用；清单按批次的请求数算行数，引擎按请求上限（`max_num_reqs`）分配。
-  这里的 MLA 适配器另造一张自己的页表，用普通分配，不在三个区里。
-- **int64** 在 IR 里借两列 fp32 表示，字节数是对的。
-- **`dsa.glue.positions_to_int32`、`dsa.glue.seq_lens_plus_one`** 没有 IR 张量，清单里没有它们的输出（各是每行 4 字节的 int32），执行时跳过，workspace 未知。
-  它们读写的是批次元数据（位置、长度），IR 用批次描述，不当张量传；接上就要给读它的 kernel 加操作数。
-- 请求状态的大小由引擎定，清单里是未知；执行时按实际建的大小排。
+- **Clear a workspace marked `zero_on_entry` before every launch.** `--memory` and `--layout` print the mark too. Here it is
+  `multi_cta_counters` of the sparse MLA. It lives in the pool, where the previous user leaves other content. The other workspaces given
+  from outside (`fi_sparse_mla`, `vllm_scratch`, `page_table`, `trtllm_moe`) give the same result filled with 0xFF or 0x00 and need no
+  clearing.
+- **Check the size of the fused MoE workspace yourself; one that is too small raises no error.** With 1 MiB less at 512 rows, the engine
+  allocated another 106,692,608 bytes on its own and the result was the same. The tile sets the size: at 512 / 768 / 1024 rows the chosen
+  tile is 32 / 32 / 64 and needs 189,313,536 / 219,096,064 / 382,339,584 bytes, as declared.
+- **Size `block_table` by the engine's request limit.** The engine has one, shared by the pool cache, the MLA cache and all layers, with
+  `max_num_reqs` rows. The listing counts the requests of the batch. The MLA adapter here builds a page table of its own with ordinary
+  allocation, outside the three regions.
+- **Size the request state from the engine.** The listing has it as unknown; the run lays it out at the size actually built.
+- **`int64` tensors** appear in the IR as two fp32 columns. The byte count is right.
+- **`dsa.glue.positions_to_int32` and `dsa.glue.seq_lens_plus_one` are missing from the layout.** They have no IR tensors, so the listing
+  lacks their outputs (an int32 per row each), their workspace is unknown, and the run skips them. They work on batch metadata (positions
+  and lengths), which the IR describes in the batch rather than as tensors. Adding them would mean new operands on the kernels that read
+  them.
+- **Two pool workspaces are laid out but not passed in**: `split_k` of the mHC kernel and `rstd` of the KDA gated norm. The adapters give
+  the engine no buffer for them. `workspaces_given_from_outside` in the output lists the ones that are passed.
 
-### 只能拷贝到位的输出
+### Outputs that can only be copied into place
 
-引擎函数自己分配输出，没有 `out` 参数，所以跑完再拷到静态地址。要省掉这些拷贝得改引擎：
+These engine functions allocate their own output and take no `out` argument, so the output is copied to its static address afterwards.
+Avoiding the copy needs an engine change. All other outputs are written directly to their static address.
 
-| 调用 | 引擎函数 |
+| Call | Engine function |
 |---|---|
-| `attn_mhc_post_pre`、`ffn_mhc_post_pre`（4 个输出） | `mhc_fused_post_pre_tilelang`；另有一个可以把 `residual` 原地覆盖的版本，其余 3 个输出仍自己分配 |
-| `dsa.q_kv_a_norm`（2 段） | `fused_q_kv_rmsnorm` |
-| `dsa.indexer.k_norm`、`dsa.indexer.weight_scale` | `_fused_indexer_k_norm`、`_fused_indexer_weight_scale`（`torch.compile` 的函数） |
-| `dsa.indexer.q_fwht_quant`（数据和 scale） | `fwht128_quant_fp8` |
+| `attn_mhc_post_pre`, `ffn_mhc_post_pre` (4 outputs) | `mhc_fused_post_pre_tilelang`. A variant overwrites `residual` in place but still allocates the other 3 outputs |
+| `dsa.q_kv_a_norm` (2 parts) | `fused_q_kv_rmsnorm` |
+| `dsa.indexer.k_norm`, `dsa.indexer.weight_scale` | `_fused_indexer_k_norm`, `_fused_indexer_weight_scale` (`torch.compile` functions) |
+| `dsa.indexer.q_fwht_quant` (data and scale) | `fwht128_quant_fp8` |
 | `dsa.indexer.mqa_logits_decode` | DeepGEMM `fp8_fp4_paged_mqa_logits` |
 | `dsa.indexer.expand_pools` | `expand_pools_and_append_tail` |
-| `kda` 的 gated norm | `rms_norm_gated`：写回输入那块存储，不另分配；IR 把输出记成新张量，所以这里要拷一次 |
+| `kda.gated_norm` | `rms_norm_gated`. It writes back into its input's storage and allocates no output; the IR records a separate output tensor, hence the copy |
 
-其余输出都直接写到静态地址。
+### What the workspace declarations rest on
 
-### workspace 声明的依据
+- For kernels declared to need no workspace, from the second pass on, the torch allocator's peak beyond the outputs was 0 at all three row
+  counts, and used memory outside torch did not change. The driver reports in steps of 2 MiB, so a smaller change would not show.
+- The DeepGEMM library contains no names of CUDA allocation functions, so it can only get memory through torch.
+- Kernels that these two layers did not run stay unknown.
 
-声明成"没有"的 kernel，三个行数上第二遍起 torch 分配器里超出输出的峰值都是 0，torch 之外的已用显存也没变（驱动按 2 MiB 报，更小的变化看不出来）。
-DeepGEMM 的库里没有 CUDA 分配函数的名字，它要显存只能经过 torch。没在这两层跑到的 kernel 保持未知。
+Some memory appears only on the first pass and is not declared:
 
-只在第一遍出现、不算进声明的：第一次 cuBLAS 矩阵乘在 torch 之外多占 71,303,168 字节，每个进程一次；`dsa.indexer.head_weights`（768 行）和
-`dsa.indexer.q_fwht_quant`（512、1024 行）各有一次 2 MiB；`dsa.indexer.k_norm` 在 512 行时第一遍有 53 次小分配，第一次静态执行时峰值
-132,644,864 字节，之后都是 0（多半是 `torch.compile` 在编译，没有验证）。
+- The first cuBLAS matrix multiply takes 71,303,168 bytes outside torch, once per process.
+- `dsa.indexer.head_weights` (768 rows) and `dsa.indexer.q_fwht_quant` (512 and 1024 rows) each took 2 MiB once.
+- `dsa.indexer.k_norm` at 512 rows made 53 small allocations on the first pass and peaked at 132,644,864 bytes in the first static run, then
+  0. Probably `torch.compile` compiling; not verified.
 
-### top-k 的下标次序
+### Order of the top-k indices
 
-`dsa.indexer.topk_decode` 每次跑选出的下标次序不同，每行选中的集合相同。次序会影响结果：普通分配自己跑两遍，稀疏 attention 按不同
-次序求和，后面各调用的浮点尾数跟着变（作业 33485，512 行：attention 输出 33,554,432 字节里 676,708 字节不同，层输出 4,194,304 字节里
-2,111,243 字节不同）。这是引擎自己的不确定性，和地址怎么排无关。
+`dsa.indexer.topk_decode` returns its indices in a different order on every run; the set chosen per row is the same. The order matters: the
+sparse attention sums in that order, so the last bits of every later result change. Two runs with ordinary allocation already differ (job
+33485, 512 rows: 676,708 of 33,554,432 bytes of the attention output and 2,111,243 of 4,194,304 bytes of the layer output). This is the
+engine's own nondeterminism and has nothing to do with addresses.
 
-所以比较静态地址时，这个调用的输出换回第 1 遍的，后面的调用才能逐位比较。`propagate` 阶段不换回，列出差别传到了哪些调用。
+The comparison therefore replaces this call's output with that of the first run, so that later calls can be compared bit for bit.
+`propagate` does not replace it, and lists the calls the difference reaches.
 
-## 加一个适配器
+## Add an adapter
 
-写一个 `Adapter` 子类：`shapes(args)` 给出操作数 shape（CPU 上用来和 IR 对），`prepare(torch, args)` 用 runner 的函数造操作数，
-`run` 只从 `inputs` 读 IR 绑定的张量。复合 op 设 `slots`，并覆盖 `check_call` / `prepare_call`（能拿到全部 slot 和批次），每个 slot
-一段，段名是它的 kind。IR 没有的张量写进 `supplies`，和仿真或 vLLM 不同的地方写进 `notes`。runner 的发射代码还是闭包时，先在 runner
-里把它抽成函数或加参数，不要在适配器里重写。
+1. Write an `Adapter` subclass (`adapters/base.py`) and decorate it with `@register`. `shapes(args)` gives the operand shapes, checked
+   against the IR on the CPU. `prepare(torch, args)` builds the operands with the runner's functions and returns a `Launch`, whose `run`
+   reads IR-bound tensors only from `inputs`.
+2. For a compound op, set `slots` and override `check_call` and `prepare_call`, which receive all slots and the batch. Run one segment per
+   slot, named after its kind.
+3. List tensors the IR does not have in `supplies`, and differences from the simulator or vLLM in `notes`.
+4. If the runner's launch code is still a closure, first extract it into a function or add a parameter in the runner. Do not rewrite it in
+   the adapter.
 
-op 在 IR 里还是 elementwise 占位时：录制写明了 `math`（算的公式和常数）的，按 `ir.py` 的 `KERNEL_OF_MATH` 换成真实 kernel；只知道读写多少字节的，在
-case 的 `substitutions` 里换（`why` 写出处）；没换的在对照表里标
-`placeholder`（GLM-5.3-Flash 剩 `dsa.glue.*`、`dsa.prefill_glue.*` 里算下标的几次小发射，例如 arange、mask 比较、转 int32、加一）。真实操作没有 L1 kind 时适配器设 `registered = False`，孤立列是空的。
+Some ops are priced as an `elementwise` placeholder that moves the same number of bytes. To run the real operation instead:
 
-## 目前的限制
+- If the recording states its `math` (formula and constants), add it to `KERNEL_OF_MATH` in `ir.py`.
+- If only the bytes are known, add it to the case's `substitutions`, with the source in `why`.
+- If the real operation has no L1 kind, set `registered = False` on its adapter. Its isolated time is then empty.
 
-单 stream、各 rank 批次相同、每请求 1 个 token 的 decode、至多一个 prefill 请求。遇到不支持的程序直接报错。
+An op with neither entry stays a `placeholder`. For GLM-5.3-Flash these are small index computations in `dsa.glue.*` and
+`dsa.prefill_glue.*`, such as arange, mask comparisons, int32 casts and adding one.
+
+## Limits
+
+- One stream. A batch of at most 256 rows runs the shared experts on a side stream in MoE layers, so it is refused.
+- The same batch on every rank, one token per decode request, and at most one prefill request.
+- The row count must be a CUDA-graph capture size or above the largest one (2048), so that no padding is needed; `export` refuses others.
+- A prefill chunk of 1 token is refused: it runs as decode, so use `requests`.
+
+An unsupported program stops with an error.

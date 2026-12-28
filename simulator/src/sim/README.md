@@ -91,7 +91,7 @@ For the layer overview see `doc/detailed_design/L7.md`.
   `submitted`/`in_flight`/`num_completed`.
 
   The drain loop lives here so a caller can't under-drain by polling once per
-  tick. The text schema remains the four legacy columns and is declared as
+  tick. The text schema is four columns (`id,input_len,output_len,arrival_time`) and is declared as
   `input_file_format: text-generation-independent`. An optional `prefix_len`
   column pins a resident prefix (`SessionInput::PinnedPrefix`); req-frontend
   does not declare it yet, so `frontend/pinned_prefix.rs` reads that format

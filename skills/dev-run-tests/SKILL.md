@@ -13,7 +13,7 @@ they encode the env gotchas (notably the libpython `LD_LIBRARY_PATH` the Rust
 test binary needs) so you don't re-derive them.
 
 Run everything under `uv` (pins the 3.12 venv; bare python/cargo links system 3.9
-and crashes — see memory `vibesim_pyo3_build_python_pin`).
+and crashes).
 
 ## Tiers
 
@@ -38,7 +38,7 @@ Install once: `cargo install just`. Then from the repo root:
 ```bash
 just              # = test-cpu (the fast default gate)
 just test-cpu     # Rust --lib tests beside mocked pytest, ~20 s (no GPU)
-just test-presets # every public predict/sim preset member built through the binary, ~45 s
+just test-presets # every public predict/sim preset member built through the binary
 just test-gpu     # gpu tier (throughput regression, cupti, …) on a CUDA box
 just test-agent   # Codex skill-test harness (tests/skill_tests/*.md)
 just test-all     # cpu + presets + gpu
@@ -53,16 +53,19 @@ just test-all
 just test-bench
 ```
 
+`just test-presets` runs 4 workers and splits by file. On a big host, split by test instead:
+`uv run pytest -m presets -n 48 --dist worksteal`.
+
 Raw pytest equivalents (when you need `-k` / `-x`): `uv run pytest -m gpu`,
 `uv run pytest -m "not gpu and not agent and not bench and not presets"`, `uv run pytest -m presets`, etc. Rust tests need
 the libpython dir on `LD_LIBRARY_PATH` (the recipes set it; do the same by hand:
 `` LD_LIBRARY_PATH="$(uv run python -c 'import sysconfig;print(sysconfig.get_config_var("LIBDIR"))'):$LD_LIBRARY_PATH" uv run cargo test -p simulator --lib ``).
 
-## Arch goldens (hand-written arch = golden = Unison DSL)
+## Arch goldens
 
-`tests/golden/arch/` freezes what the hand-written archs compute, per kernel. `just test-arch-golden [filter]` checks it (CPU,
+`tests/golden/arch/` freezes what each deployment computes, per kernel. `just test-arch-golden [filter]` checks it (CPU,
 needs `profile.db`), `just update-arch-golden [filter]` re-records it and prints what changed. Run the check after changing a
-model, an op or `profile.db` rows. Format, re-recording and coverage: `tests/golden/arch/README.md`.
+model program, an op or `profile.db` rows. Format, re-recording and coverage: `tests/golden/arch/README.md`.
 
 ## Per-GPU goldens (hardware-dependent metrics)
 
@@ -150,7 +153,7 @@ registry behavior in shared infra tests.
 - A hardware-dependent number → compare to `golden("<metric>")[key]`, skip if
   unrecorded, record with `--update-golden` (copy the `_warn_vs_golden` pattern;
   warn vs hard-fail is a per-metric call).
-- A new GPU-only Rust test → `simulator/tests/` with `#[ignore = "gpu"]` so
+- A Rust microbench → a `#[cfg(test)]` test with `#[ignore = "<how to run it>"]`, so
   `cargo test --lib` stays fast; the `bench` recipe runs `--ignored`.
 
 ## Reference

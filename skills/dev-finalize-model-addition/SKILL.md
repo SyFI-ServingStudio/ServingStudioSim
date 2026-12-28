@@ -1,14 +1,13 @@
 ---
 name: dev-finalize-model-addition
 description: >-
-  Use when a new model's arch is built and aligned and the user wants it landed on main: check the alignment
-  results, publish presets and captures, finish profiling, merge main, review, draft and open the PR. Not for
-  building the arch (top-add-new-arch) or only walking a diff (dev-present-changes-for-review).
+  Land a built and aligned model on main: alignment results, public presets, captures, profiling, merge, review,
+  and PR. Not for building the model (top-add-new-arch).
 ---
 
 # Finalize a Model Addition
 
-This skill runs after `top-add-new-arch` Phase 5. Work through the steps in order. Each step ends with a
+This skill runs after `top-add-new-arch`. Work through the steps in order. Each step ends with a
 check; do not start the next step until that check passes. Stop and ask the user where a step says so.
 Uploading captures, pushing, and opening the PR are public and hard to undo, so each one needs the user's
 go-ahead.
@@ -41,7 +40,7 @@ gap.
 
 ## 2. Maintain the presets
 
-The public site reads these files. Add or update them for the new model:
+The public site reads these files. Add or update them for the model:
 
 - `presets/public/<checkpoint>/<arch type>.yaml`, the arch presets;
 - `presets/public_sim/<checkpoint>/<name>.yaml`, the deployment presets;
@@ -54,12 +53,16 @@ timing-predict case file to `logs/<experiment>/` before the PR. The one exceptio
 `presets/alignment/<pack>/`, because `alignment-campaign` reads packs from that directory. To find strays,
 run `git diff --name-only origin/main... -- presets/` and `git status --short presets/`.
 
-Check: `just test-presets` passes.
+The arch goldens cover every deployment under `presets/`, so record the added ones as `impl-wire-new-arch`
+describes under "Goldens".
+
+Check: `just test-presets` passes, and `uv run python tests/golden/arch/deployments.py --check` reports no
+difference.
 
 ## 3. Upload the captures
 
 Each public workload row names its routing capture by an `hf://` path pinned to a commit of the Hugging Face
-dataset `UW-SyFI/servingstudio-workload`. Upload every capture the new presets read. For a MoE model that is
+dataset `UW-SyFI/servingstudio-workload`. Upload every capture the added presets read. For a MoE model that is
 at least the diverse_100 token corpus (`manifest.json`, `routes.u16`). For a speculative model it also
 includes the `trace.csv` that carries the measured per-request acceptance. A dense model without speculation
 has nothing to upload; go to step 4.
@@ -84,6 +87,9 @@ when a MoE member states no routing.
 `test_every_member_is_measured` lists each member with missing rows. Fill those rows on GPU through
 `operate-profile-existing-kernel` (Slurm, per `run-gpu-job`) and repeat until the test passes.
 
+Rows that were missing were also missing in the goldens. Run `just update-arch-golden <tag>`
+and commit the files it changes.
+
 Check: `just test-presets` passes with no missing rows.
 
 ## 5. Merge main and review
@@ -104,7 +110,7 @@ Check: `just test-presets` passes with no missing rows.
      --skip-worktree`. Only the kind files whose rows changed appear in the commit.
 3. Read every resolved hunk against both sides with `git show --remerge-diff <merge commit>`. A file-level
    check misses a wrong hunk.
-4. Run `just test-cpu` and `just test-presets`. Run `just test-gpu` through Slurm.
+4. Run `just test-cpu`, `just test-presets` and `just test-arch-golden`. Run `just test-gpu` through Slurm.
 5. Review each changed core file with `dev-file-design-review`. Fix the findings on the feature branch and
    rerun the tests.
 

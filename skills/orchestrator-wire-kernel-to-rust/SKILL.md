@@ -196,7 +196,7 @@ End with a short Rust wiring report:
 - chosen sweep grid, cache kind, and any infeasible mask;
 - files changed;
 - cargo/kernel-query/fidelity commands run;
-- open blockers before L2/L3/L4 consumers should use this kernel.
+- open blockers before an op should use this kernel.
 
 Do not ask the implementer to modify Python runners, profile new backend
-sources, or wire L2/L3/L4 users in this skill.
+sources, or write the op that calls the kernel in this skill.

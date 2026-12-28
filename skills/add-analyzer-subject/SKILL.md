@@ -1,6 +1,8 @@
 ---
 name: add-analyzer-subject
-description: Use when adding a new ServingStudio Sim analyzer subject (a metric) end to end — the Rust compute side (a report + payload JSON built from a run's parquet via DataFusion) and the Python render side (a matplotlib PNG drawn from the payload). Covers the flat registry, the report/payload contract, the Applies gate, keeping a large run within the speed budget, and — emphatically — reusing the shared session / io / cdf infra and the Python common style / figure / layout helpers instead of re-implementing them. NOT for running an existing analyzer (that is run-moesim-analyzer) or adding an L1 kernel (that is top-add-kernel).
+description: >-
+  Add an analyzer subject (a metric) end to end: the Rust compute side and the Python plot.
+  Not for reading existing results (operate-use-analyzer) or adding an L1 kernel (top-add-kernel).
 ---
 
 # Add Analyzer Subject
