@@ -71,12 +71,13 @@ If the user did not give a name, ask for one before proceeding.
 7. Edit the copied preset's internal `io.log_dir` to land under
    `logs/<experiment-name>`, preserving any template tail / placeholders (see
    log_dir Rewrite). Encode the requested variations in the `sweep` /
-   `compound` / `derived` control blocks (see Sweeps below). Unless the user
-   explicitly requests an analyzer subset, remove any inherited
-   `analyze_subjects` key from the copied preset or variants manifest so the
-   launcher runs every applicable analyzer subject. Do not add `--no-analyze`
-   to the launch command by default. `--no-plot` is also opt-in; see
-   "Plots and `--no-plot`" below.
+   `compound` / `derived` control blocks (see Sweeps below). Decide the
+   analysis by what the results are for (see "Analysis: run it as needed"
+   below): keep the analyzer when someone will read its reports, payloads or
+   the Analyzer UI; pass `--no-analyze` when only raw request metrics are
+   read. When you keep it, remove any inherited `analyze_subjects` key unless
+   the user asked for a subset. `--no-plot` is opt-in; see "Plots and
+   `--no-plot`" below.
    For MoE models, select the routing source using the MoE rule below before
    the dry run.
 8. **Dry-run first** — validate + expand without launching, and inspect the run
@@ -303,7 +304,7 @@ is missing or ssh fails, stop and report it. Details: `launcher/README.md`,
 
 ## Analysis output
 
-Each finished run is auto-analyzed (best-effort — a failure never fails the run)
+Unless launched with `--no-analyze`, each finished run is analyzed (best-effort — a failure never fails the run)
 into `reports/` (numbers JSON), `payloads/` (plot JSON), and `plots/` (PNG) under
 its `log_dir`. The full list of analysis **subjects** a run produces and what each
 one reads and emits is the canonical Subjects catalog in
@@ -330,15 +331,35 @@ With either flag, you can later render one run's figures with
 `--no-plot` is not `--no-analyze`: `--no-analyze` skips the analyzer, so no
 reports, payloads, trace or PNGs are written.
 
-**Default invariant: run all applicable subjects.** Omit `analyze_subjects`
-(preferred; an empty list has the same launcher meaning) and do not pass
-`--no-analyze`. “All” means every registered subject whose applicability gate
-accepts that run; it does not mean forcing deployment-incompatible subjects.
-Do not inherit a narrow `analyze_subjects` list from the source preset merely
-because it was present there. Keep or create a subset only when the user
-explicitly requests specific subjects. If one subject fails, report that
-best-effort analysis failure rather than silently rerunning with a narrower
-list.
+### Analysis: run it as needed
+
+Run the analyzer only when its output will be read: the Analyzer UI,
+`operate-use-analyzer`, `reports/` (phase breakdown, kernel shares, KV, …) or
+`payloads/`. When the results are read straight from `raw/` (for example
+throughput / TTFT / TPOT computed from `raw/request_slo.parquet` for a
+report), pass `--no-analyze`. If unsure, ask the user before a large sweep.
+
+Analysis is not free on a big sweep. Its concurrency limit is separate from the
+simulation slots, and each `analyze` process is multithreaded and starts
+helper processes. When many runs finish together they are all analyzed at
+once: 140 GLM-5.3-Flash runs started 118 `analyze` processes and drove the
+5-minute load to ~900 on a 224-CPU host (2026-11-28). For hundreds of runs,
+either skip analysis or plan to analyze a chosen few afterwards with
+`target/release/analyze run <run log_dir>`.
+
+A run gets its `.complete` marker only after its analysis stages end, and a
+resumed launch re-simulates every run without it. So do not kill a running
+analysis to save CPU; lower its priority (`renice -n 19`) instead, and choose
+`--no-analyze` before the next launch.
+
+When you do analyze, run all applicable subjects: omit `analyze_subjects`
+(an empty list has the same launcher meaning). “All” means every registered
+subject whose applicability gate accepts that run; it does not mean forcing
+deployment-incompatible subjects. Do not inherit a narrow `analyze_subjects`
+list from the source preset merely because it was present there. Keep or
+create a subset only when the user explicitly requests specific subjects. If
+one subject fails, report that best-effort analysis failure rather than
+silently rerunning with a narrower list.
 
 ## Output
 
@@ -349,11 +370,11 @@ After setup and launch, report:
 - the `--dry-run` plan summary (run count)
 - exact launcher command used
 - MoE routing source: the selected corpus or popularity file, or the reason for uniform fallback
-- analysis selection (`all applicable` by default, or the user-requested subset),
-  and whether PNGs were rendered (`--no-plot`)
+- analysis selection (`--no-analyze`, all applicable subjects, or the
+  user-requested subset, and why), and whether PNGs were rendered (`--no-plot`)
 - any analyzer subjects that failed best-effort post-run analysis
 
-When the result reaches `ready`, switch to
+When an analyzed result reaches `ready`, switch to
 `skills/operate-use-analyzer/SKILL.md` before interpreting or reporting result
 values. Use the stable Analyzer experiment ID returned by this managed run; do
 not rediscover a different similarly named sweep unless this ID is unavailable.
