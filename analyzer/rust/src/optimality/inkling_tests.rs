@@ -33,8 +33,8 @@ async fn handoff(
         .parent()
         .unwrap();
     // The labeler is resolved from the run dir's owning checkout, so the run
-    // must sit inside this one; `target/` is never a symlink to another tree.
-    let scratch = repo.join("target");
+    // must sit inside this one; `target/` may be a symlink out of it.
+    let scratch = repo.join("logs");
     std::fs::create_dir_all(&scratch).unwrap();
     let dir = tempfile::tempdir_in(&scratch).unwrap();
     std::fs::create_dir(dir.path().join("raw")).unwrap();

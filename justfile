@@ -52,10 +52,9 @@ test-cpu workers="16": sync
 # Builds every public predict and sim preset member through the release
 # simulator (cost trees, then a dry-run per capture) and checks profile.db covers
 # it. Run it after touching presets, the public API or the catalog.
-# `--dist loadfile` keeps each file on one worker, so its module fixture builds once.
 # presets tier — every public preset member built and measured.
-test-presets workers="4": sync
-    uv run --no-sync pytest -m presets -n {{workers}} --dist loadfile
+test-presets workers="32": sync
+    uv run --no-sync pytest -m presets -n {{workers}} --dist worksteal
 
 # gpu tier — needs a CUDA device. Auto-includes needs_binary/needs_db tests when
 # present; the perf_api bridge / launcher set their own subprocess env.

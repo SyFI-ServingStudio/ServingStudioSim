@@ -143,6 +143,9 @@ REFUSED = {
     ("minimax_m4_study/pd/v31w300_pp2dp4_dp8_fixed.yaml/prefill", "decode mixed"): (
         "MiniMax-M4 PP accepts prefill rows only"
     ),
+    ("minimax_m4_study/decode/v31_dcp8_batch_k7.yaml", "prefill mixed"): (
+        "decode context parallelism runs decode rows only"
+    ),
     ("minimax_m4_study/decode_official/v31_dcp8_k7.yaml", "prefill mixed"): (
         "the decode graph runs no prefill chunk"
     ),
