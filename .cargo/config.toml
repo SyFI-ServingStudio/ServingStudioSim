@@ -4,9 +4,12 @@
 # DWARF unwinding (release keeps `debug = true`; perf runs `--call-graph dwarf`)
 # and the launcher injects LD_LIBRARY_PATH at runtime, so the binary stays
 # portable across Python installs.
-rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+# `-Zthreads`: the compiler checks one crate on several cores, which halves a first `cargo check`.
+rustflags = ["-C", "link-arg=-fuse-ld=mold", "-Zthreads=16"]
 
 [env]
+# Lets the stable compiler take the `-Z` flag above. To stop using it, delete this line and the flag.
+RUSTC_BOOTSTRAP = "1"
 # The interpreter pyo3 configures the build for. Its build script reruns when this changes, so a shell's
 # `cargo build` has to name the one the launcher does (`launcher/exec.py`), or each rebuilds pyo3 and
 # everything above it after the other. A value already in the environment wins.
