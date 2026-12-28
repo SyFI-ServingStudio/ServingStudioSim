@@ -1,8 +1,8 @@
-//! mHC（多路残差流）→ L1 `mhc_pre_rms_norm`、`mhc_fused_post_pre_rms_norm`、`mhc_fused_sum_post_pre_rms_norm`、`mhc_post`、`mhc_shifted_pre`、
-//! `mhc_terminal_head`、`mega_mhc`，以及复合 L2 op `MhcTerminalPostOp`。
+//! mHC (several residual streams) → L1 `mhc_pre_rms_norm`, `mhc_fused_post_pre_rms_norm`, `mhc_fused_sum_post_pre_rms_norm`, `mhc_post`,
+//! `mhc_shifted_pre`, `mhc_terminal_head`, `mega_mhc`, and the composite L2 op `MhcTerminalPostOp`.
 //!
-//! 残差流是 [rows, hc_mult, hidden]。pre 从流里混出子层输入并做 RMSNorm；fused 先把上一个子层的输出写回流（post），
-//! 再为下一个子层混出输入（pre）。
+//! The residual stream is [rows, hc_mult, hidden]. pre mixes the sublayer input from the streams and applies RMSNorm. fused first
+//! writes the previous sublayer's output back to the streams (post), then mixes the next sublayer's input (pre).
 
 use crate::common::gpu::sm_count;
 use crate::unison::op::compound::mhc_terminal_post::SPLIT_POST_MIN_TOKENS;
@@ -20,17 +20,17 @@ use crate::unison::op::single_launch::{LaunchRule, Rows, SingleLaunch};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
 use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 
-/// post 把子层输出加回残差流时，新的流写在哪。
+/// Where post writes the new streams when it adds the sublayer output to the residual stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamUpdate {
-    /// 覆盖旧的流（vLLM tilelang kernel 的 `reuse_residual=True`）。
+    /// Overwrites the old streams (`reuse_residual=True` in vLLM's tilelang kernel).
     InPlace,
-    /// 新开一块，旧的流不变（`reuse_residual=False`，以及 `mhc_post_tilelang`）。
+    /// Allocates new streams and leaves the old ones unchanged (`reuse_residual=False`, and `mhc_post_tilelang`).
     NewTensor,
 }
 
 impl StreamUpdate {
-    /// (新开的输出, 原地写的张量)。
+    /// (new outputs, tensors written in place).
     fn outputs(self, name: &str, residual_stream: Tensor) -> (Vec<NewOutput>, Vec<Tensor>) {
         let info = dsl::tensor_info(residual_stream);
         match self {
@@ -40,24 +40,24 @@ impl StreamUpdate {
     }
 }
 
-/// 一个子层边界的 pre 读的权重和常数，和 post 怎么写流。
+/// The weights and constants that pre reads at one sublayer boundary, and how post writes the streams.
 #[derive(Clone, Copy, Debug)]
 pub struct MhcBoundary {
-    /// 混合系数的投影 [hc·(2 + hc), hc·hidden] fp32。
+    /// The projection for the mix coefficients [hc·(2 + hc), hc·hidden] fp32.
     pub projection: Tensor,
-    /// [3] fp32。
+    /// [3] fp32.
     pub scale: Tensor,
-    /// [hc·(2 + hc)] fp32。
+    /// [hc·(2 + hc)] fp32.
     pub base: Tensor,
-    /// 子层输入那个 RMSNorm 的权重 [hidden]。
+    /// Weight of the sublayer input's RMSNorm [hidden].
     pub norm: Tensor,
     pub math: MhcMath,
     pub stream_update: StreamUpdate,
 }
 
 impl MhcBoundary {
-    /// 声明 `{layer_prefix}.hc_{sublayer}_{fn,scale,base}` 和 `{layer_prefix}.{norm_name}.weight`。projection_checkpoint_dtype 是投影在
-    /// checkpoint 里的 dtype（引擎里是 fp32），没核对过的给 None。
+    /// Declares `{layer_prefix}.hc_{sublayer}_{fn,scale,base}` and `{layer_prefix}.{norm_name}.weight`. projection_checkpoint_dtype is the
+    /// projection's dtype in the checkpoint (fp32 in the engine); pass None if it has not been checked.
     pub fn declare(layer_prefix: &str, sublayer: &str, norm_name: &str, hc_mult: &Dim, hidden: &Dim, projection_checkpoint_dtype: Option<DType>, constants: &ConfigConstants, stream_update: StreamUpdate) -> Self {
         let mix_width = hc_mult.clone() * (hc_mult.clone() + 2);
         let name = |local: &str| format!("{layer_prefix}.hc_{sublayer}_{local}");
@@ -83,7 +83,8 @@ impl MhcBoundary {
     }
 }
 
-/// 一个边界的 pre 算出、下一个边界的 post 用的 fp32 混合系数：post [rows, hc, 1]，comb [rows, hc, hc]。跟着残差流走。
+/// The fp32 mix coefficients that one boundary's pre computes for the next boundary's post: post [rows, hc, 1], comb [rows, hc,
+/// hc]. They travel with the residual stream.
 #[derive(Clone, Copy, Debug)]
 pub struct MhcMix {
     pub post: Tensor,
@@ -91,18 +92,18 @@ pub struct MhcMix {
 }
 
 impl MhcMix {
-    /// 每行的形状：[post, comb]。
+    /// Shapes per row: [post, comb].
     fn row_shapes(hc_mult: &Dim) -> [Vec<Dim>; 2] {
         [vec![hc_mult.clone(), Dim::lit(1)], vec![hc_mult.clone(), hc_mult.clone()]]
     }
 
-    /// 程序的输入端口 `post_mix`、`comb_mix`：从中间一层开始的程序用。
+    /// The program's input ports `post_mix` and `comb_mix`, for a program that starts at a middle layer.
     pub fn input_ports(row_count_source: RowCountSource, hc_mult: &Dim) -> Self {
         let [post, comb] = Self::row_shapes(hc_mult).map(|row| [Extent::BatchRows(row_count_source)].into_iter().chain(row.into_iter().map(Extent::Fixed)).collect::<Vec<_>>());
         MhcMix { post: dsl::input_port("post_mix", post, DType::Fp32, false), comb: dsl::input_port("comb_mix", comb, DType::Fp32, false) }
     }
 
-    /// 交给下一个程序，端口名同 [`Self::input_ports`]。
+    /// Passes them to the next program, with the port names of [`Self::input_ports`].
     pub fn output_ports(self) {
         dsl::output_port("post_mix", vec![self.post]);
         dsl::output_port("comb_mix", vec![self.comb]);
@@ -116,7 +117,7 @@ impl MhcMix {
     }
 }
 
-/// 流 [rows, hc_mult, hidden] 的 config。backends 留空，编译时按 kind 查部署的默认。
+/// The config for streams [rows, hc_mult, hidden]. backends stays empty; the build fills in the deployment default by kind.
 fn config(residual_stream: Tensor) -> (MhcRmsNormKernelConfig, RowCountSource) {
     let residual_stream_info = dsl::tensor_info(residual_stream);
     let [row_extent, hc_mult, hidden] = residual_stream_info.shape.as_slice() else { panic!("{} 应为 [rows, hc_mult, hidden]", residual_stream_info.name) };
@@ -135,7 +136,7 @@ fn sublayer_input(name: &str, residual_stream: Tensor) -> NewOutput {
     NewOutput { name: format!("{name}.output"), shape: vec![residual_stream_info.shape[0].clone(), residual_stream_info.shape[2].clone()], dtype: residual_stream_info.dtype }
 }
 
-/// pre 的新输出：子层输入、下一次 post 用的两份混合系数。
+/// pre's new outputs: the sublayer input and the two mix coefficients for the next post.
 fn pre_outputs(name: &str, residual_stream: Tensor) -> Vec<NewOutput> {
     let stream_shape = residual_stream.shape();
     let [post, comb] = MhcMix::row_shapes(stream_shape[1].fixed());
@@ -147,7 +148,7 @@ fn pre_outputs(name: &str, residual_stream: Tensor) -> Vec<NewOutput> {
     vec![sublayer_input(name, residual_stream), mix("post_mix", post), mix("comb_mix", comb)]
 }
 
-/// 第一个子层前：从流混出子层输入并 RMSNorm。返回 ([rows, hidden], 混合系数)。
+/// Before the first sublayer: mixes the sublayer input from the streams and applies RMSNorm. Returns ([rows, hidden], mix coefficients).
 pub fn mhc_pre_rms_norm(name: &str, residual_stream: Tensor, boundary: &MhcBoundary) -> (Tensor, MhcMix) {
     let (config, row_count_source) = config(residual_stream);
     let reads = [residual_stream].into_iter().chain(boundary.weights()).collect();
@@ -156,15 +157,17 @@ pub fn mhc_pre_rms_norm(name: &str, residual_stream: Tensor, boundary: &MhcBound
     (outputs[0], MhcMix { post: outputs[1], comb: outputs[2] })
 }
 
-/// 训练 forward 用的 [`mhc_pre_rms_norm`]：计价相同，不列权重和混合系数。训练程序的 backward 还没有写这些权重的梯度，声明了参数
-/// `report::check` 会报缺梯度，常驻显存也会变。
+/// [`mhc_pre_rms_norm`] for the training forward: same price, without listing weights and mix coefficients. The training backward
+/// does not write these weights' gradients yet, so declaring the parameters would make `report::check` report missing gradients
+/// and change resident memory.
 pub fn mhc_pre_rms_norm_without_weights(name: &str, residual_stream: Tensor) -> Tensor {
     let (config, row_count_source) = config(residual_stream);
     let output = sublayer_input(name, residual_stream);
     dsl::record_op(name, Box::new(MhcPreRmsNormOpDescription { config, row_count_source, has_weights: false }), vec![residual_stream], vec![output], vec![])[0]
 }
 
-/// 子层之间：用上一个边界的 mix 把 sublayer_output 写回流（写在哪见 [`StreamUpdate`]），再为下一个子层混出输入。返回 (流, 下一个子层的输入, 新的混合系数)。
+/// Between sublayers: writes sublayer_output back to the streams with the previous boundary's mix (see [`StreamUpdate`]), then
+/// mixes the next sublayer's input. Returns (streams, next sublayer input, new mix coefficients).
 pub fn mhc_fused_post_pre_rms_norm(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mix: MhcMix, boundary: &MhcBoundary) -> (Tensor, Tensor, MhcMix) {
     let (config, row_count_source) = config(residual_stream);
     assert_eq!(dsl::tensor_info(sublayer_output).shape[1], dsl::tensor_info(residual_stream).shape[2], "{name}: 子层输出宽度应为 hidden");
@@ -172,7 +175,7 @@ pub fn mhc_fused_post_pre_rms_norm(name: &str, sublayer_output: Tensor, residual
     record_post_pre(name, Box::new(MhcFusedPostPreRmsNormOpDescription { config, row_count_source }), reads, residual_stream, boundary)
 }
 
-/// 同 [`mhc_fused_post_pre_rms_norm`]，上一个子层的输出还没加起来：partials 各路部分和与 shared 在 post 里一起求和。
+/// [`mhc_fused_post_pre_rms_norm`] when the previous sublayer's output is not summed yet: post also sums the partials and shared.
 pub fn mhc_fused_sum_post_pre_rms_norm(name: &str, partials: &[Tensor], shared: Tensor, residual_stream: Tensor, mix: MhcMix, boundary: &MhcBoundary)
     -> (Tensor, Tensor, MhcMix) {
     let (config, row_count_source) = config(residual_stream);
@@ -203,7 +206,7 @@ fn sum_config(name: &str, mhc: MhcRmsNormKernelConfig, partials: &[Tensor], shar
     }
 }
 
-/// 最后一个子层之后：只做 post（写回流）。计价照搬 `MhcTerminalPostOp`：fused 减 pre 的差，行数至少 17。
+/// After the last sublayer: post only (writes back to the streams). Priced by `MhcTerminalPostOp`: fused minus pre, with at least 17 rows.
 pub fn mhc_terminal_post(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mix: MhcMix, stream_update: StreamUpdate) -> Tensor {
     let (config, row_count_source) = config(residual_stream);
     let op_description = MhcTerminalPostOpDescription {
@@ -214,7 +217,7 @@ pub fn mhc_terminal_post(name: &str, sublayer_output: Tensor, residual_stream: T
     record_terminal_post(name, op_description, vec![sublayer_output, residual_stream, mix.post, mix.comb], residual_stream, stream_update)
 }
 
-/// 同 [`mhc_terminal_post`]，子层输出的各加数在 post 里求和（见 [`mhc_fused_sum_post_pre_rms_norm`]）。
+/// [`mhc_terminal_post`] that also sums the addends of the sublayer output (see [`mhc_fused_sum_post_pre_rms_norm`]).
 pub fn mhc_terminal_sum_post(name: &str, partials: &[Tensor], shared: Tensor, residual_stream: Tensor, mix: MhcMix, stream_update: StreamUpdate) -> Tensor {
     let (config, row_count_source) = config(residual_stream);
     let op_description = MhcTerminalPostOpDescription {
@@ -233,7 +236,7 @@ fn record_terminal_post(name: &str, op_description: MhcTerminalPostOpDescription
     outputs.first().copied().unwrap_or(residual_stream)
 }
 
-/// [`mhc_terminal_head`] 读的权重：projection [hc, hc·hidden]、scale [1]、base [hc] 都是 fp32，norm [hidden]。
+/// The weights [`mhc_terminal_head`] reads: projection [hc, hc·hidden], scale [1] and base [hc] in fp32, and norm [hidden].
 #[derive(Clone, Copy, Debug)]
 pub struct MhcHeadWeights {
     pub projection: Tensor,
@@ -242,7 +245,8 @@ pub struct MhcHeadWeights {
     pub norm: Tensor,
 }
 
-/// 最后一层之后：post、把各路混成一路（hc head）、RMSNorm，一次发射 → L1 `mhc_terminal_head`。返回 [rows, hidden]。
+/// After the last layer: post, mixing the streams into one (the hc head) and RMSNorm in one launch → L1 `mhc_terminal_head`.
+/// Returns [rows, hidden].
 pub fn mhc_terminal_head(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mix: MhcMix, weights: &MhcHeadWeights, constants: &ConfigConstants) -> Tensor {
     let (config, row_count_source) = config(residual_stream);
     let output = sublayer_input(name, residual_stream);
@@ -258,7 +262,7 @@ impl LaunchRule<MhcTerminalHeadSpec> for Rows {
     }
 }
 
-/// 流的形状：[rows, hc_mult, hidden]。
+/// The shape of the streams: [rows, hc_mult, hidden].
 pub fn residual_stream_shape(row_count_source: RowCountSource, hc_mult: crate::timing::Dim, hidden: crate::timing::Dim) -> Vec<Extent> {
     vec![Extent::BatchRows(row_count_source), Extent::Fixed(hc_mult), Extent::Fixed(hidden)]
 }
@@ -266,7 +270,7 @@ pub fn residual_stream_shape(row_count_source: RowCountSource, hc_mult: crate::t
 struct MhcPreRmsNormOpDescription {
     config: MhcRmsNormKernelConfig,
     row_count_source: RowCountSource,
-    /// 只影响操作数名。
+    /// Only affects operand names.
     has_weights: bool,
 }
 
@@ -372,7 +376,7 @@ impl OpDescription for MhcFusedSumPostPreRmsNormOpDescription {
         format!("mhc_fused_sum_post_pre_rms_norm {:?} num_tokens={:?}", self.config, self.row_count_source)
     }
     fn operand_names(&self) -> OperandNames {
-        // 部分和的个数不定：只有一路时才有名字。
+        // The number of partials varies; the operands have names only when there is one.
         if self.config.num_partials != 1 {
             return OperandNames::default();
         }
@@ -406,7 +410,7 @@ impl BuiltOp for BuiltMhcFusedSumPostPreRmsNormOp {
 
 struct MhcTerminalPostOpDescription {
     config: MhcTerminalPostConfig,
-    /// 子层输出的各加数在 post 里求和时，代替 fused 那个 kernel。
+    /// Replaces the fused kernel when post sums the addends of the sublayer output.
     sum: Option<MhcFusedSumKernelConfig>,
     row_count_source: RowCountSource,
 }
@@ -425,7 +429,8 @@ impl OpDescription for MhcTerminalPostOpDescription {
         }
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        // 内部 fused 和 pre 两个 kernel 各查一次；mhc.backends 不用（MhcTerminalPostOp 按两组 backends 各建一个 kernel）。
+        // The fused and pre kernels each look up their backends; mhc.backends is unused (MhcTerminalPostOp builds one kernel per
+        // backend list).
         let mut config = self.config.clone();
         config.pre_backends = backend_defaults.backends_for::<MhcPreRmsNormSpec>(call_name, config.mhc.compute_dtype())?;
         let op = match self.sum.clone() {
@@ -454,7 +459,8 @@ impl BuiltOp for BuiltMhcTerminalPostOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let num_tokens = batch.resolve_row_count(self.row_count_source);
         if !active {
-            // 照 MhcTerminalPostOp::eval：一个 slot，Input 是计价用的行数 max(行数, 17)；不对 fused / pre 求时。
+            // One slot, as in MhcTerminalPostOp::eval: the Input is the row count used for pricing, max(rows, 17). fused / pre
+            // are not timed.
             evaluator.push(LeafMetrics::ZERO, || MhcRmsNormKernelInput { num_tokens: num_tokens.max(SPLIT_POST_MIN_TOKENS) }.into());
             return;
         }
@@ -462,10 +468,11 @@ impl BuiltOp for BuiltMhcTerminalPostOp {
     }
 }
 
-// ───────────────────────── 单独的 post / pre 和写量化输出的 fused ─────────────────────────
+// ───────────────────────── Separate post / pre, and the fused kernel with quantized output ─────────────────────────
 
-/// 单独一次发射的 post：把 sublayer_output 写回流 → L1 `mhc_post`（和 [`mhc_terminal_post`] 的差值计价不同，这个 kind 是直接测的）。
-/// 残差流的行数就是发射的行数。mixes 是上一次 pre 算出的系数，读其中的 post 和 res。
+/// post as its own launch: writes sublayer_output back to the streams → L1 `mhc_post`, which is measured directly
+/// ([`mhc_terminal_post`] is priced by a difference). It launches with the residual stream's rows. mixes are the last pre's
+/// coefficients, of which it reads post and res.
 pub fn mhc_post(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mixes: Tensor) {
     let (config, row_count_source) = config(residual_stream);
     dsl::record_op(name, Box::new(MhcPostOpDescription { config, row_count_source }), vec![sublayer_output, residual_stream, mixes], vec![], vec![residual_stream]);
@@ -503,8 +510,8 @@ impl BuiltOp for BuiltMhcPostOp {
     }
 }
 
-/// 单独一次发射的 pre，不含 norm：从流混出子层输入 [rows, hidden] → L1 `mhc_shifted_pre`。用 mixes 里上一次的 pre 系数混，再把这一次的
-/// 系数原地写进去。
+/// pre as its own launch, without the norm: mixes the sublayer input [rows, hidden] from the streams → L1 `mhc_shifted_pre`. It
+/// mixes with the previous pre coefficients in mixes, then writes this launch's coefficients there in place.
 pub fn mhc_shifted_pre(name: &str, residual_stream: Tensor, mixes: Tensor) -> Tensor {
     let (config, row_count_source) = config(residual_stream);
     let output = sublayer_input(name, residual_stream);
@@ -543,8 +550,8 @@ impl BuiltOp for BuiltMhcShiftedPreOp {
     }
 }
 
-/// post + pre + norm，并把下一个子层的输入另写一份 MXFP8（scale 按 scale_layout 排）→ L1 `mega_mhc`。返回 (bf16, MXFP8)。
-/// 读 mixes 里上一次的系数，原地换成这一次的。
+/// post + pre + norm, plus an MXFP8 copy of the next sublayer's input (scales laid out by scale_layout) → L1 `mega_mhc`. Returns
+/// (bf16, MXFP8). Reads the previous coefficients in mixes and replaces them in place with the new ones.
 pub fn mega_mhc(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mixes: Tensor, scale_layout: &str) -> (Tensor, Tensor) {
     let (mhc, row_count_source) = config(residual_stream);
     let description = MegaMhcOpDescription {

@@ -1,5 +1,5 @@
-//! 对照原 arch，规则见 [`arch_comparison`](crate::unison::model::arch_comparison)。没执行的 slot 不比 Input：原 arch 把共享专家和 router 记成 0 行，
-//! DSL 的约定是记执行时会用的行数。
+//! Tests against the golden, by the rules in [`arch_comparison`](crate::unison::model::arch_comparison). The Input of slots that did not
+//! run is not compared for the shared experts and the router: the golden has 0 rows there, the DSL logs the rows a run would use.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -19,7 +19,7 @@ use crate::unison::compile::LayerFolding;
 use crate::unison::model::arch_comparison::{accepted_or_why, exact_totals, speculative_answers, Evaluated};
 use crate::unison::model::golden::Golden;
 
-/// 两个对齐过的部署（`presets/alignment/kimi_k31_pro_nvfp4_*`）。
+/// The two aligned deployments (`presets/alignment/kimi_k31_pro_nvfp4_*`).
 struct Deployment {
     name: &'static str,
     gpu_name: &'static str,
@@ -27,7 +27,7 @@ struct Deployment {
     dp_size: u16,
     ep_fabric: Fabric,
     capture_sizes: &'static [u32],
-    /// 路由 corpus 的 capture 日期。
+    /// Capture date of the routing corpus.
     corpus: &'static str,
 }
 
@@ -60,7 +60,7 @@ fn configs() -> (KimiK31ModelCfg, KimiDsparkCfg) {
     (KimiK31ModelCfg::from_json(&root.join("kimi_k31_pro_nvfp4.json")).unwrap(), KimiDsparkCfg::from_json(&root.join("kimi_k31_pro_dspark.json")).unwrap())
 }
 
-/// preset 的路由 corpus 在本地 HF 缓存里的路径（`hf://` 由 launcher 解析，这里直接读缓存）。
+/// Path of the preset's routing corpus in the local HF cache (the launcher resolves `hf://`; the test reads the cache directly).
 fn corpus_path(deployment: &Deployment) -> String {
     let hub_cache = std::env::var("HF_HUB_CACHE")
         .or_else(|_| std::env::var("HF_HOME").map(|home| format!("{home}/hub")))
@@ -69,7 +69,7 @@ fn corpus_path(deployment: &Deployment) -> String {
         deployment.corpus)
 }
 
-/// 数值对照要 corpus（profile.db 的行按它采样）；结构对照用 uniform。
+/// Metrics need the corpus, since the rows in profile.db were sampled from it; the structure tests use uniform routing.
 fn demand(deployment: &Deployment, model: &KimiK31ModelCfg, uses_corpus: bool) -> ExpertDemand {
     if !uses_corpus {
         return ExpertDemand::popularity(&RoutingDistribution::uniform(model.num_experts), 42);
@@ -104,7 +104,7 @@ fn build_with_draft(deployment: &Deployment, model: &KimiK31ModelCfg, draft: &Ki
     (before, after)
 }
 
-/// 两个部署的 kernel（kind、config、次数）与原 arch 相同，KV 布局和部署事实也相同。
+/// For both deployments the kernels (kind, config, count), the KV layout and the deployment facts match the golden.
 #[test]
 fn structure_matches_original_arch() {
     let mut golden = Golden::open("kimi_k31/structure_matches_original_arch");
@@ -119,7 +119,7 @@ fn structure_matches_original_arch() {
     golden.finish();
 }
 
-// ───────────────────────── 批次 ─────────────────────────
+// ───────────────────────── Batches ─────────────────────────
 
 fn group(prefill_chunk_pairs: Vec<(u32, u32)>, decode_requests: Vec<SpeculativeDecodeInput>) -> SpeculativeArchGroupInput {
     let prefill_tokens: u32 = prefill_chunk_pairs.iter().map(|&(_, appended_tokens)| appended_tokens).sum();
@@ -133,22 +133,23 @@ fn verifies(count: u32, first_context: u32) -> Vec<SpeculativeDecodeInput> {
     (0..count).map(|index| SpeculativeDecodeInput { kv_len: first_context + 397 * index % 40_000, query_len: VERIFY, committed_rows: 1 + index % VERIFY }).collect()
 }
 
-/// 每个请求实际验证的行数不同（1 到满），例如快到输出上限的请求。
+/// Requests that verify different numbers of rows (1 to full), such as those close to their output limit.
 fn clipped_verifies(count: u32, first_context: u32) -> Vec<SpeculativeDecodeInput> {
     (0..count).map(|index| SpeculativeDecodeInput { kv_len: first_context + 1001 * index, query_len: 1 + index % VERIFY, committed_rows: 1 }).collect()
 }
 
-/// 一次迭代：groups 循环铺满 dp 个组。
+/// One iteration: groups repeat until all dp groups are filled.
 fn iteration(dp_size: u16, groups: &[SpeculativeArchGroupInput]) -> SpeculativeArchInput {
     let groups: Vec<_> = (0..usize::from(dp_size)).map(|index| groups[index % groups.len()].clone()).collect();
     SpeculativeArchInput { draft_tokens: DRAFT_TOKENS, tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups, dsa_cp: Vec::new() }
 }
 
-/// 覆盖：纯 decode、纯 prefill、混合、空的 DP 组、一个 token 的 append、裁短的 verify、不均衡的组，以及每个行数门槛的两侧
-/// （64 verify 行的 top-k、256 行的共享专家 stream、1024 token 的 ShardQ、最大捕获尺寸、draft 滑窗 2048）。
+/// Covers decode only, prefill only, mixed, an empty DP group, one-token appends, shortened verify, unbalanced groups, and both sides of
+/// every row threshold (top-k at 64 verify rows, shared-expert stream at 256 rows, ShardQ at 1024 tokens, the largest capture size, draft
+/// window 2048).
 fn batches(dp_size: u16) -> Vec<(&'static str, SpeculativeArchInput)> {
     let it = |groups: &[SpeculativeArchGroupInput]| iteration(dp_size, groups);
-    // 序列并行时一个 GPU 上的行是一组的 1/8：组的行数要到 2048 以上才过 256 的门槛。
+    // With sequence parallelism a GPU has 1/8 of a group's rows, so a group needs more than 2048 rows to pass the 256 threshold.
     vec![
         ("decode_1", it(&[group(vec![], verifies(1, 900))])),
         ("decode_8_topk_cooperative", it(&[group(vec![], verifies(8, 3000))])),
@@ -183,9 +184,9 @@ fn batches(dp_size: u16) -> Vec<(&'static str, SpeculativeArchInput)> {
     ]
 }
 
-// ───────────────────────── 输入检查 ─────────────────────────
+// ───────────────────────── Input checks ─────────────────────────
 
-/// 两边接受和拒绝同样的输入。
+/// The same inputs are accepted and rejected as in the golden.
 #[test]
 fn check_input_matches_original_arch() {
     let mut golden = Golden::open("kimi_k31/check_input_matches_original_arch");
@@ -215,11 +216,11 @@ fn check_input_matches_original_arch() {
     golden.finish();
 }
 
-/// 两种 rank 划分覆盖同一批 token：DP 组各自的行，和 EP rank 均分的行。
+/// The two rank partitions cover the same tokens: each DP group's own rows, and the rows split evenly over the EP ranks.
 #[test]
 fn rank_partitions_share_the_same_rows() {
     let (_, after) = build_both(&DEPLOYMENTS[1], false, &PerfApiBridge::structure_only());
-    // 32 + 13 个请求：真实行 256 和 104，补齐到 256。
+    // 32 + 13 requests: 256 and 104 real rows, padded to 256.
     let input = iteration(2, &[group(vec![], verifies(32, 900)), group(vec![], verifies(13, 900))]);
     let step = after.batch_rules().iteration_batch(&input).unwrap();
     let partition = |name| step.step(crate::unison::batch::BatchStep::Named(name)).rank_batches.iter().map(|rank| rank.padded_token_count).collect::<Vec<_>>();
@@ -229,9 +230,9 @@ fn rank_partitions_share_the_same_rows() {
     assert_eq!(partition(super::batch::DRAFT), [32 * 7, 13 * 7]);
 }
 
-// ───────────────────────── 数值 ─────────────────────────
+// ───────────────────────── Metrics ─────────────────────────
 
-/// 两个部署在 profile.db 里都不缺行（原 arch 和 DSL 各查一遍，只数不测）。
+/// Neither deployment has a missing row in profile.db (both models are queried; rows are counted, not measured).
 #[test]
 #[ignore = "同 metrics_match_original_arch 的环境"]
 fn no_profile_rows_are_missing() {
@@ -279,7 +280,7 @@ fn metrics_match_original_arch() {
     golden.finish();
 }
 
-/// 每次求值的中位数时间（release 下跑）。
+/// Median time per evaluation (run in release).
 #[test]
 #[ignore = "计时：同 metrics_match_original_arch 的环境，加 --release"]
 fn eval_time_against_original_arch() {

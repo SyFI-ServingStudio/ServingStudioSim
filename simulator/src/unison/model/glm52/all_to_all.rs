@@ -1,14 +1,14 @@
-//! GLM-5.2（bf16 或 fp8 checkpoint，H200），每个 GPU 一个 attention DP rank（TP 1），专家跨全部 rank 切，token 经双边 all-to-all 发到专家所在的 rank：
-//! `arch/glm52_vllm_dsa_moe.rs` 的 DSL 版本。
+//! GLM-5.2 (bf16 or fp8 checkpoint, H200) with one attention DP rank per GPU (TP 1). The experts are split across all ranks, and a
+//! two-sided all-to-all sends each token to the ranks that hold its experts.
 //!
 //! ```text
-//! 每个 DP rank   attention → post norm → dense MLP
-//!                          或 → router、选 top-k
-//! 整组           建发送索引 → dispatch → 每个 EP rank：按专家排好 → 专家 → 加权加回 token → combine（清零缓冲 → 传输 → 按 token 求和）
-//! 每个 DP rank   共享专家（排在后面，不重叠）
-//! 可选 MTP 层     只对 decode 请求跑一次，同样的 sparse 层
+//! each DP rank   attention → post norm → dense MLP
+//!                                      or → router, top-k selection
+//! whole group    build send indices → dispatch → each EP rank: sort by expert → experts → weighted sum per token → combine
+//! each DP rank   shared experts (after the routed ones, no overlap)
+//! optional MTP   one pass over the decode requests only, through a sparse layer of the same kind
 //! ```
-//! 每一段等最慢的 rank 才进下一段，所以各段是单独的 per_rank 区域。
+//! Each step waits for the slowest rank of the previous one, so every step is its own per_rank region.
 
 use crate::unison::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
 use crate::unison::model::glm52::all_to_all_rules::{
@@ -36,15 +36,15 @@ use super::ffn::SwigluMlp;
 use super::mtp::MtpEnds;
 use super::tensor_parallel::{common_backends_by_kind, DecoderLayer, Hidden};
 
-/// 每个 EP rank 一份：token_count 是整组的 token，[`ROUTED_ROWS`] 是落到它的 (token, 专家) 行。
+/// One batch per EP rank: token_count is the whole group's tokens, [`ROUTED_ROWS`] the (token, expert) rows that land on the rank.
 const EXPERT_RANKS: &str = "expert_ranks";
 const ROUTED_ROWS: RowCountSource = RowCountSource::Named("routed_rows");
-/// 最忙的 DP rank 有几行：各 rank 的收发缓冲都按它开。
+/// Rows of the busiest DP rank: every rank sizes its send and receive buffers for them.
 const BUSIEST_RANK_ROWS: RowCountSource = RowCountSource::Named("busiest_rank_rows");
-/// dispatch 时发得最多的 DP rank、收得最多的 EP rank 各多少行；combine 反过来。
+/// Rows of the DP rank that sends most and of the EP rank that receives most in the dispatch; the combine swaps the two.
 const BUSIEST_SENDER_ROWS: RowCountSource = RowCountSource::Named("busiest_sender_rows");
 const BUSIEST_RECEIVER_ROWS: RowCountSource = RowCountSource::Named("busiest_receiver_rows");
-/// MTP 层的批次：每个 rank 只有 decode 请求，各一行。
+/// The MTP layer's batch: each rank has only its decode requests, one row each.
 const MTP_DECODES: &str = "mtp_decodes";
 
 enum FeedForward {
@@ -74,7 +74,7 @@ struct Glm52AllToAll {
 }
 
 impl Glm52AllToAll {
-    /// 每个 DP rank 对自己的行跑一段；没有行的 rank 写零。
+    /// Runs a region on every DP rank's own rows; a rank with no rows writes zero.
     fn each_rank<Output>(&self, mut region: impl FnMut(usize) -> Output) -> Vec<Output> {
         dsl::per_rank_with_local_batch(self.exchange.ep_size, |rank| dsl::when(&has_rows(RowCountSource::Tokens), || region(rank as usize)))
     }
@@ -103,11 +103,11 @@ impl Glm52AllToAll {
 
     fn draft(&self, mtp: &Mtp, previous_hidden: &[Tensor]) {
         let combined = self.each_rank(|rank| {
-            // decode 请求的行，排在 prefill 行之前。
+            // The decode requests' rows, which come before the prefill rows.
             mtp.ends.combine_inputs(dsl::view_leading_rows(previous_hidden[rank], RowCountSource::Tokens, "mtp.previous_hidden"))
         });
         let hidden: Vec<Hidden> = combined.into_iter().map(|combined| Hidden { sublayer_output: combined, residual: combined }).collect();
-        // IndexShare：用这个请求第一次 MTP 前向选好的下标，那次前向不在这一迭代里。
+        // IndexShare: use the indices selected in the request's first MTP pass, which is not in this iteration.
         let mut selected = dsl::per_rank_with_local_batch(self.exchange.ep_size, |_| (!mtp.layer.attention.computes_index()).then(|| SelectedTokens {
             indices: dsl::input_port("mtp.selected_tokens", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::param("index_topk", self.index_top_k))], DType::Fp32, false),
             indexer_query: None,
@@ -117,7 +117,7 @@ impl Glm52AllToAll {
     }
 
     fn layer(&self, layer: &Layer, hidden: &[Hidden], selected: &mut [Option<SelectedTokens>]) -> Vec<Hidden> {
-        // attention 块自己处理没有行的 rank。
+        // The attention block handles ranks with no rows itself.
         let residuals = dsl::per_rank_with_local_batch(self.exchange.ep_size, |rank| {
             let Hidden { sublayer_output, residual } = hidden[rank as usize];
             dsl::on_batch(ATTENTION, || layer.attention.forward(sublayer_output, residual, &mut selected[rank as usize]))
@@ -134,7 +134,7 @@ impl Glm52AllToAll {
                 let combined = dsl::one_rank_for_all("moe.busiest_rank",
                     dsl::when(&has_rows(BUSIEST_RANK_ROWS), || self.exchange_and_run(experts, &normed, &topk_ids)),
                     Approximation::PriceOnly("every rank sends and combines its own rows; the exchange and the combine are priced once, on the busiest rank's"));
-                // 共享专家排在 routed 后面。
+                // The shared experts run after the routed ones.
                 self.each_rank(|rank| {
                     let shared = shared_experts.forward(normed[rank]);
                     dsl::omitted_launch("moe.add_shared", &[combined, shared], super::ffn::SHARED_EXPERTS_NOT_ADDED);
@@ -145,18 +145,18 @@ impl Glm52AllToAll {
         outputs.into_iter().zip(residuals).map(|(sublayer_output, residual)| Hidden { sublayer_output, residual }).collect()
     }
 
-    /// 路由打分并选 top-k 个专家。返回 (权重, 下标)。
+    /// Scores the experts and selects the top k. Returns the weights and the indices, packed in one tensor.
     fn select_experts(&self, normed: Tensor, router: Tensor) -> Tensor {
         let cast = op::elementwise("moe.router.fp32_cast", &[normed], vec![normed.last_dim()], DType::Fp32);
         let logits = op::gemm("moe.router.gemm", op::approximate_dtype("moe.router.gemm_input", cast, router.dtype(),
             Approximation::PriceOnly("the router scores in fp32; it is priced as a gemm of the same shape in the checkpoint dtype")), router.transposed(), GemmOutput::New);
-        // 读打分和 sigmoid 之后的分数各一遍，写每个选中的专家一个 fp32 权重和一个 int32 下标。
+        // Reads the scores and the sigmoid outputs once each; writes an fp32 weight and an int32 index per selected expert.
         let read_bytes = 2 * router.shape()[0].fixed().clone() * DType::Fp32.size_bytes();
         let selected = 2 * Dim::param("top_k", self.exchange.experts_per_token);
         op::elementwise_with_bytes("moe.router.select", &[logits], RowCountSource::Tokens, read_bytes, selected.clone() * DType::Fp32.size_bytes(), selected, DType::Fp32)
     }
 
-    /// dispatch → 专家 → combine。返回加回 token 的 routed 输出 [最忙 rank 的行, hidden]。
+    /// dispatch → experts → combine. Returns the routed output summed back to tokens [busiest rank's rows, hidden].
     fn exchange_and_run(&self, experts: &[Experts], normed: &[Tensor], topk_ids: &[Tensor]) -> Tensor {
         let send_indices = op::moe_alltoall_prepare("moe.dispatch_prepare", topk_ids, BUSIEST_RANK_ROWS, &self.exchange);
         let received = op::moe_alltoall_with_rows("moe.dispatch", normed, send_indices, MoeAlltoallDirection::Dispatch, BUSIEST_SENDER_ROWS, BUSIEST_RECEIVER_ROWS, &self.exchange);
@@ -168,7 +168,7 @@ impl Glm52AllToAll {
             let outputs = each_expert_rank(&mut |rank| experts[rank].forward("moe.routed_experts", expanded[rank]));
             each_expert_rank(&mut |rank| experts[rank].finalize("moe.finalization", outputs[rank]))
         });
-        // 传输之前把 [行, top_k, hidden] 的缓冲清零，传输写进去，再沿 top_k 求和。
+        // The combine: zero the [rows, top_k, hidden] buffer, let the transfer write into it, sum along top_k.
         let row_bytes = hidden.clone() * DType::Bf16.size_bytes();
         let staged_width = hidden.clone() * Dim::param("top_k", self.exchange.experts_per_token);
         let staged_bytes = staged_width.clone() * DType::Bf16.size_bytes();
@@ -194,7 +194,7 @@ fn backend_defaults(fp8: bool) -> BackendDefaults {
     }
 }
 
-/// 各 EP rank 的专家：全部专家按编号连续切，每个专家的比例取自路由分布。
+/// The experts of each EP rank: all experts split into contiguous ranges, each expert's share taken from the routing distribution.
 struct ExpertShards {
     rank_ppm: Vec<Vec<u32>>,
     experts_per_token: u32,
@@ -213,7 +213,7 @@ impl ExpertShards {
         let routed_rows: Vec<u32> = self.rank_ppm.iter().map(|local_ppm| rows_for_rank(batch.routed_selections, local_ppm)).collect();
         let expert_ranks = routed_rows.iter().map(|&routed| rows(iteration.token_count, 0).with_row_count("routed_rows", routed)).collect();
         let busiest = |values: &mut dyn Iterator<Item = u32>| values.max().unwrap_or(0);
-        // 一个 token 选中同一个 rank 上的几个专家只过一次线，收发两边都按这个比例折算。
+        // A token that selects several experts on one rank crosses the wire once, so sent and received rows both scale by this ratio.
         let received_per_selection = self.destinations_per_token / f64::from(self.experts_per_token);
         iteration
             .with_row_count("busiest_rank_rows", busiest(&mut batch.groups.iter().map(|group| group.batch_tokens)))
@@ -223,7 +223,7 @@ impl ExpertShards {
     }
 }
 
-/// fp8：checkpoint 的线性层和专家是 fp8（lm_head 和 embedding 仍是 bf16）。mtp_mode 不是 Off 时每个 decode 请求再跑一次 MTP 层。
+/// fp8: the checkpoint's linear layers and experts are fp8 (lm_head and embedding stay bf16). Unless mtp_mode is Off, each decode request
 pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmDsaMoeParallel, routing: &RoutingDistribution, fp8: bool, mtp_mode: Glm52MtpMode, folding: LayerFolding,
     bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel, BuildError> {
     let (ep_size, num_experts) = (u32::from(parallel.ep_size), model.num_experts.get());
@@ -245,7 +245,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmDsaMoePara
         linear_dtype,
         decode_topk_measured: false,
         kernels: AttentionKernels::FlashMlaBf16,
-        // 32 头的打分没有测过，原 arch 用 64 头的行。
+        // Scoring with 32 heads has not been measured; the 64-head rows are used.
         scoring_heads: Some(64),
         prefill_rows_follow_decode: true,
     };
@@ -282,7 +282,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmDsaMoePara
             final_norm: dsl::parameter("final_norm.weight", vec![model.hidden_dim.clone()], DType::Bf16),
             lm_head,
             mtp: (mtp_mode != Glm52MtpMode::Off).then(|| Mtp {
-                // 原 arch 的 MTP 采样头跟着线性层的精度走，主体的不跟；fp8 时当成另一份权重。
+                // The MTP lm_head has the linear layers' dtype, the main lm_head stays bf16; under fp8 it is therefore a separate weight.
                 ends: MtpEnds::new(mtp_layer, model, linear_dtype, if fp8 { dsl::parameter("mtp.lm_head.weight", vocab_by_hidden(), linear_dtype) } else { lm_head }),
                 layer: sparse_layer(mtp_layer, mtp_mode == Glm52MtpMode::FullIndex),
             }),

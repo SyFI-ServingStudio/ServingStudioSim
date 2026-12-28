@@ -1,5 +1,5 @@
-//! MTP 层在 decoder 层两头的部分：拼输入（token embedding 和前一次的 hidden）和采样头，一个 rank 的视角。
-//! 照 `worklet/glm52_mtp_prelude_local.rs`、`glm52_mtp_head_local.rs`。
+//! The two ends of the MTP layer around its decoder layer, from one rank's view: combining the inputs (token embedding and previous
+//! hidden) and the sampling head.
 
 use crate::unison::model::glm52::config::Glm52ModelCfg;
 use crate::timing::bridge::DType;
@@ -26,7 +26,7 @@ fn linear(name: &str, input: Tensor, weight: Tensor) -> Tensor {
 }
 
 impl MtpEnds {
-    /// lm_head 是这个 rank 的那一份 [vocab / tp, hidden]。
+    /// lm_head is this rank's shard [vocab / tp, hidden].
     pub fn new(layer: usize, model: &Glm52ModelCfg, linear_dtype: DType, lm_head: Tensor) -> Self {
         let hidden = model.hidden_dim.clone();
         let weight = |name: &str, shape: Vec<Dim>, dtype: DType| dsl::parameter(&format!("layers.{layer}.mtp.{name}.weight"), shape, dtype);
@@ -41,11 +41,11 @@ impl MtpEnds {
         }
     }
 
-    /// 返回 decoder 层的输入 [Tokens, hidden]。
+    /// Returns the decoder layer's input [Tokens, hidden].
     pub fn combine_inputs(&self, previous_hidden: Tensor) -> Tensor {
         let row = |width: Dim| vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(width)];
-        // token id 和位置各 8 字节；id 不计价来源，借 Fp32 表示 4 字节。
-        // vLLM 的 speculator 在每一遍前发射一次，写好这一遍的 id 和位置；它读的上一遍采样的 token 没录。
+        // Token ids and positions are 8 bytes each, written here as two 4-byte Fp32 values. vLLM's speculator writes both in one launch
+        // before each pass; the previous pass's sampled tokens that it reads are not recorded.
         let token_ids = dsl::omitted_writer("mtp.prepare_token_ids", &[], row(Dim::lit(2)), DType::Fp32, "writes this pass's input ids: the tokens the target or the previous pass sampled");
         let embedded = op::embedding_with_token_ids("mtp.token_embedding", token_ids, self.embedding);
         let positions = dsl::omitted_writer("mtp.prepare_positions", &[], row(Dim::lit(2)), DType::Fp32, "writes this pass's positions, in the launch that writes its input ids");
@@ -56,7 +56,7 @@ impl MtpEnds {
         linear("mtp.combine", packed, self.combine)
     }
 
-    /// 每个请求的最后一行进采样头。
+    /// Only the last row of each request enters the sampling head.
     pub fn logits(&self, output: Hidden) -> Tensor {
         let endpoint = |value: Tensor, name: &str| dsl::view_with_rows(value, RowCountSource::Requests, name);
         let summed = op::elementwise("mtp.residual_add", &[endpoint(output.sublayer_output, "mtp.output_endpoints"), endpoint(output.residual, "mtp.residual_endpoints")],

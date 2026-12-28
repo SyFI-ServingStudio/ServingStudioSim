@@ -1,4 +1,4 @@
-//! 层结构、forward、部署、批次规则和 backend 设定，以及接到 `IterwiseUnifiedModel`。
+//! Layer structure, forward, deployment, batch rules and backend settings, and the `IterwiseUnifiedModel` implementation.
 
 use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::unison::model::deepseek_v4::config::{DeepseekV4ModelCfg, DeepseekV4VllmParallel};
@@ -17,18 +17,18 @@ use crate::unison::op::{self, ExpertBlockRows, ExpertParallelGroup, GemmOutput, 
 use super::attention::{fp8_linear, AttentionBlock, LayerRole, ROWS};
 use crate::unison::model::deepseek_v4::config as deepseek_v4_config;
 
-/// 最忙的 DP rank 的批次。
+/// The batch of the busiest DP rank.
 pub const CRITICAL_RANK: &str = "critical_rank";
-/// 请求最多的 rank 要算几行 logits。
+/// Logits rows of the rank with the most requests.
 pub const LOGITS_ROWS: RowCountSource = RowCountSource::Named("logits_rows");
-/// 收齐的行按选中的专家展开：每行 top_k 份。
+/// The gathered rows expanded by selected expert: top_k copies of each row.
 const ROUTED_ROWS: RowCountSource = RowCountSource::Named("routed_rows");
-/// EP 通信 profile 的 token 网格上限。
+/// Upper end of the token grid the EP collectives are profiled on.
 const COLLECTIVE_MAX_TOTAL_TOKENS: u32 = 8192;
 
-// ───────────────────────── 部署 ─────────────────────────
+// ───────────────────────── Deployment ─────────────────────────
 
-/// DP attention + EP 专家，rank 数相同，在一个 NVLink 域里。
+/// DP attention + EP experts on the same number of ranks, inside one NVLink domain.
 #[derive(Clone, Debug)]
 pub struct Deployment {
     pub model: DeepseekV4ModelCfg,
@@ -36,9 +36,9 @@ pub struct Deployment {
     pub ranks: u32,
     pub serialize_streams: bool,
     pub max_num_batched_tokens: u32,
-    /// 热度总和最大的 EP rank 的专家。
+    /// The experts of the EP rank with the largest total popularity.
     pub experts: LocalExperts,
-    /// 只写进录制的数学常数。
+    /// Math constants that only appear in the recording.
     pub constants: ConfigConstants,
 }
 
@@ -62,14 +62,14 @@ impl Deployment {
 
     fn layer_role(&self, layer: usize) -> LayerRole {
         let ratios = &self.model.compress_ratios;
-        // 分块计划只有带压缩 KV 的层之间沿用；只有滑窗的层每层自己建。
+        // Only layers with compressed KV reuse a chunk plan; a window-only layer always builds its own.
         LayerRole { compress_ratio: ratios[layer], builds_plan: ratios[layer] == 1 || !ratios[..layer].contains(&ratios[layer]) }
     }
 
     pub fn iteration_batch(&self, input: &UnifiedArchInput) -> Result<IterationBatch, String> {
         let step = deepseek_v4_config::normalize_input(input, self.ranks as u16)?;
         let max_model_len = self.model.max_model_len;
-        // decode 请求的上下文含这一步的 token。
+        // A decode request's context includes this step's token.
         let decode_requests = step.attention.decode_kv_lens.iter()
             .map(|&resident| resident.checked_add(1).filter(|&context| context <= max_model_len).map(DecodeRequest::single).ok_or(format!("decode context after {resident} exceeds max_model_len")))
             .collect::<Result<Vec<_>, _>>()?;
@@ -126,11 +126,11 @@ impl Deployment {
     }
 }
 
-// ───────────────────────── 层 ─────────────────────────
+// ───────────────────────── Layers ─────────────────────────
 
 struct MoeBlock {
     swiglu_limit: Option<f64>,
-    /// 前几层按 token ID 查表选专家。
+    /// The first layers select experts by looking up the token ID.
     selects_by_token: bool,
     gate: Tensor,
     shared_gate_up: Tensor,
@@ -177,14 +177,14 @@ impl MoeBlock {
         fp8_linear("ffn.shared.down", activated, self.shared_down)
     }
 
-    /// 一个 EP rank 对收齐的全部行算自己的专家，返回部分输出。
+    /// One EP rank runs its own experts on all gathered rows and returns a partial output.
     fn routed_experts(&self, input: Tensor, router_logits: Tensor, deployment: &Deployment) -> Tensor {
         let (model, experts) = (&deployment.model, &deployment.experts);
         let (weights, ids) = op::sqrt_softplus_topk("ffn.select_experts", router_logits, experts.top_k, self.selects_by_token.then(|| model.vocab_size.get()));
         let blocks = op::moe_align_block_size("ffn.align_blocks", ids, model.num_experts.clone(), ExpertBlockRows::MarlinAverageLoad { local_experts: experts.popularity_ppm.len() as u32 });
         let gate_up = op::marlin_expert_fc1("ffn.expert_fc1", input, blocks, self.expert_gate_up, ROUTED_ROWS, experts);
         let activated = op::clamped_swiglu("ffn.expert_swiglu", gate_up, model.expert_intermediate.clone(), self.swiglu_limit);
-        // fc2 只写本地专家的位置，所以先把整块清零。
+        // fc2 writes only the local experts' positions, so the whole buffer is zeroed first.
         let output_row = vec![Dim::lit(experts.top_k), model.hidden_size.clone()];
         let outputs = op::row_stream("ffn.expert_output_zero", RowCountSource::GatheredTokens, &[], &[("output", output_row, DType::Bf16)])[0];
         op::marlin_expert_fc2("ffn.expert_fc2", activated, blocks, self.expert_down, outputs, experts);
@@ -197,7 +197,7 @@ impl DeepseekV4 {
         let model = &deployment.model;
         let limits = StepLimits { max_model_len: model.max_model_len, max_num_batched_tokens: deployment.max_num_batched_tokens };
         let hc_mult = Dim::lit(model.hc_mult);
-        // checkpoint 里投影的 dtype 没有核对。
+        // The dtype of these projections in the checkpoint has not been checked.
         let boundary = |layer: u32, sublayer: &str| {
             MhcBoundary::declare(&format!("layers.{layer}"), sublayer, &format!("{sublayer}_norm"), &hc_mult, &model.hidden_size, None, &deployment.constants, StreamUpdate::InPlace)
         };
@@ -222,18 +222,18 @@ impl DeepseekV4 {
         let deployment = &self.deployment;
         let model = &deployment.model;
         let group = ExpertParallelGroup::new(deployment.ranks, Fabric::Nvlink, COLLECTIVE_MAX_TOTAL_TOKENS);
-        // 各 rank 的张量同形，只录最忙的那个；通信的行数从各 rank 的批次取。
+        // Tensors have the same shape on every rank, so only the busiest is recorded; collectives take their rows from each rank's batch.
         let every_rank = |tensor: Tensor| vec![tensor; deployment.ranks as usize];
-        // 有 rank 有活才跑（最忙的 rank 没有行就是全都没有）。
+        // Runs when any rank has work: if the busiest rank has no rows, no rank does.
         let runs = BatchPredicate::row_count_at_most(ROWS, 0).negated();
-        // embedding 之后的残差流。
+        // The residual streams after the embedding.
         let streams = dsl::on_batch(CRITICAL_RANK, || {
             let streams = dsl::input_port("residual_streams", op::residual_stream_shape(ROWS, Dim::lit(model.hc_mult), model.hidden_size.clone()), DType::Bf16, false);
             dsl::omitted_launch("embedding", &[streams], "looks the token ids up in the embedding table and expands them to the residual streams; not recorded");
             streams
         });
 
-        // (上一个子层的输出, 写回流时用的混合系数)。
+        // (output of the previous sublayer, mix coefficients for writing it back to the streams).
         let mut pending: Option<(Tensor, MhcMix)> = None;
         for (index, layer) in self.layers.iter().enumerate() {
             pending = Some(dsl::in_layer(index, || dsl::when(&runs, || {
@@ -254,12 +254,12 @@ impl DeepseekV4 {
                 let shared = dsl::on_batch(CRITICAL_RANK, || layer.ffn.shared_experts(ffn_input));
                 let partial = layer.ffn.routed_experts(gathered, gathered_logits, deployment);
                 let routed = op::moe_ep_reduce_scatter("ffn.combine", &every_rank(partial), ROWS, &group)[0];
-                // combine 的输出每个 rank 一份，取的这份代表最忙的 rank 自己的行。
+                // Combine gives every rank an output; the one taken stands for the busiest rank's own rows.
                 (dsl::on_batch(CRITICAL_RANK, || op::add("ffn.add_shared", shared, dsl::view_with_rows(routed, ROWS, "ffn.routed_rows"))), mix)
             })));
         }
 
-        // 每个请求只算最后一行。
+        // Only the last row of each request is computed.
         let logits = dsl::when(&BatchPredicate::row_count_at_most(LOGITS_ROWS, 0).negated(), || {
             let last = |tensor: Tensor, local: &str| dsl::view_with_rows(tensor, LOGITS_ROWS, local);
             let (output, mix) = pending.expect("模型有层");
@@ -271,7 +271,7 @@ impl DeepseekV4 {
     }
 }
 
-// ───────────────────────── 编译和求值 ─────────────────────────
+// ───────────────────────── Compile and evaluate ─────────────────────────
 
 pub struct DeepseekV4Model {
     pub deployment: Deployment,

@@ -1,6 +1,4 @@
-//! FFN 子层：dense MLP 和 MoE 的各段（router、共享专家、一个 EP rank 的 routed experts），一个 rank 的视角。
-//! 照 `worklet/vllm_glm52_dense_ffn_local.rs`、`glm52_moe_router_local.rs`、`vllm_glm52_shared_expert_local.rs`、
-//! `nvfp4_moe_local.rs` / `bf16_moe_local.rs`。
+//! The FFN sublayer from one rank's view: dense MLP, and the pieces of the MoE (router, shared experts, one EP rank's routed experts).
 
 use crate::unison::model::glm52::config::Glm52ModelCfg;
 use crate::timing::bridge::DType;
@@ -11,15 +9,15 @@ use crate::unison::dsl::{self, AsyncStream, Tensor};
 use crate::unison::op::math::RoutingRule;
 use crate::unison::op::{self, ExpertRouting, ExpertWeights, GemmOutput};
 
-/// 共享专家在 aux stream 上和 routed experts 重叠的行数上限（vLLM `shared_experts.py`）。
 /// Why no call adds the shared experts to the routed ones.
 pub const SHARED_EXPERTS_NOT_ADDED: &str = "the engine adds the shared experts' output to the routed output; the addition is not recorded";
+/// Most rows for which the shared experts overlap the routed ones on the aux stream (vLLM `shared_experts.py`).
 const SHARED_EXPERTS_STREAM_MAX_ROWS: u32 = 256;
-/// 不建模两条 stream 的争用（同原 arch 的 overlap = 1）。
+/// Contention between the two streams is not modeled.
 pub const SHARED_EXPERTS_STREAM: AsyncStream = AsyncStream::new("shared_experts");
 pub const NVFP4_GROUP: u32 = 16;
 
-/// SwiGLU MLP：gate‖up → SiLU·mul → down。权重是 fp8 时每个 gemm 之前先量化激活。
+/// SwiGLU MLP: gate‖up → SiLU·mul → down. With fp8 weights the activation is quantized before each gemm.
 pub struct SwigluMlp {
     name: String,
     gate_up: Tensor,
@@ -28,7 +26,7 @@ pub struct SwigluMlp {
 }
 
 impl SwigluMlp {
-    /// intermediate 是这个 rank 的宽度。
+    /// intermediate is this rank's width.
     pub fn new(layer: usize, name: &str, hidden: &Dim, intermediate: Dim, weight_dtype: DType) -> Self {
         SwigluMlp {
             name: name.to_string(),
@@ -55,7 +53,7 @@ impl SwigluMlp {
     }
 }
 
-/// 78 层主体和 MTP 层共用的路由规则（checkpoint 的 sigmoid 打分、单组 top-8、输出乘 5/2）。
+/// Routing shared by the 78 body layers and the MTP layer (the checkpoint's sigmoid scores, one group, top-8, output scaled by 5/2).
 pub fn routing(model: &Glm52ModelCfg, demand: &ExpertDemand) -> ExpertRouting {
     ExpertRouting {
         num_experts: model.num_experts.clone(),
@@ -73,12 +71,12 @@ pub fn routing(model: &Glm52ModelCfg, demand: &ExpertDemand) -> ExpertRouting {
     }
 }
 
-/// routed experts 怎么分到各 GPU。
+/// How the routed experts are split over the GPUs.
 #[derive(Clone, Copy, Debug)]
 pub enum ExpertSplit {
-    /// 每个 rank 拿一部分专家，每个专家是完整的（EP）。
+    /// Each rank has some of the experts, each of them whole (EP).
     ByExpert { rank_count: u32 },
-    /// 每个 rank 都有全部专家，各切一段宽度（TP）；各 rank 一样，只写一份。
+    /// Every rank has a slice of the width of every expert (TP); the ranks are identical, so only one is recorded.
     ByWidth { rank_count: u32 },
 }
 
@@ -86,13 +84,13 @@ pub struct MoeWeights {
     pub router: Tensor,
     pub shared_experts: SwigluMlp,
     pub shared_expert_count: u32,
-    /// 每个 EP rank 一份完整专家，按负载排名（0 = 最忙）。
+    /// One set of whole experts per EP rank, ordered by load (0 = busiest).
     pub experts: Vec<ExpertWeights>,
     pub routing: ExpertRouting,
 }
 
 impl MoeWeights {
-    /// shared_tensor_parallel_size 是切共享专家宽度的 rank 数。
+    /// shared_tensor_parallel_size is the number of ranks that split the shared experts' width.
     pub fn new(layer: usize, model: &Glm52ModelCfg, routing: ExpertRouting, split: ExpertSplit, shared_tensor_parallel_size: u32, expert_dtype: DType, linear_dtype: DType) -> Self {
         let (hidden, intermediate) = (model.hidden_dim.clone(), model.moe_intermediate_dim.clone());
         let (expert_rank_count, local_experts, expert_width) = match split {
@@ -114,18 +112,19 @@ impl MoeWeights {
         }
     }
 
-    /// 路由打分。vLLM 的 router 在每个 rank 上是完整一份、不量化。
+    /// Router scores. In vLLM every rank has the whole router, unquantized.
     pub fn router_logits(&self, input: Tensor) -> Tensor {
         op::gemm("moe.router", input, self.router.transposed(), GemmOutput::New)
     }
 
-    /// 共享专家和 routed experts 重叠的迭代。
+    /// Iterations in which the shared experts overlap the routed experts.
     pub fn shared_experts_overlap(row_count_source: RowCountSource) -> BatchPredicate {
         BatchPredicate::row_count_at_most(row_count_source, SHARED_EXPERTS_STREAM_MAX_ROWS)
     }
 
-    /// 一个 EP rank 在自己有全部行时的专家：共享专家（行数少时在 aux stream 上与 routed 重叠，否则排在后面）和它那份 routed experts。
-    /// 返回 routed 的输出。两者相加不在录制里，后面的 all-reduce 直接读这个张量。
+    /// The experts of an EP rank that has all the rows: the shared experts (on the aux stream, overlapping the routed ones, when there
+    /// are few rows; otherwise after them) and its routed experts. Returns the routed output: the sum of the two is not recorded, and the
+    /// all-reduce reads this tensor.
     pub fn shared_and_routed(&self, input: Tensor, router_logits: Tensor, rank: u32) -> Tensor {
         let overlap = Self::shared_experts_overlap(RowCountSource::Tokens);
         let (shared_done, _) = dsl::start_async(SHARED_EXPERTS_STREAM, || dsl::when(&overlap, || self.shared_experts.forward(input)));

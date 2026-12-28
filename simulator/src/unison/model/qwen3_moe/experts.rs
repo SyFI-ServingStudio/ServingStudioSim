@@ -1,4 +1,4 @@
-//! 路由专家：各 EP rank 的负载（部署按路由分布算）。子网本身见 [`grouped_experts`](crate::unison::model::grouped_experts)。
+//! Each EP rank's expert load, from the routing distribution. Expert network: [`grouped_experts`](crate::unison::model::grouped_experts).
 
 use crate::unison::model::qwen3_moe::config::MoeModelCfg;
 use crate::timing::routing::RoutingDistribution;
@@ -6,11 +6,11 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::model::grouped_experts::{ExpertKernels, Experts};
 use crate::unison::op::ExpertLoad;
 
-/// 部署给的批次：第 r 份是 EP rank r 的，token_count 是全部 DP 组的 token，[`ROUTED_ROWS`] 是落到它的 (token, 专家) 行数。
+/// Named batch from the deployment: part r is EP rank r's. token_count: tokens of all DP groups; [`ROUTED_ROWS`]: (token, expert) rows.
 pub const EXPERT_RANKS: &str = "expert_ranks";
 pub const ROUTED_ROWS: RowCountSource = RowCountSource::Named("routed_rows");
 
-/// 各 EP rank 的专家负载：全部专家的分配比例按编号连续切给各 rank。
+/// Expert load of each EP rank: the shares of all experts, split among the ranks in contiguous blocks by expert id.
 #[derive(Clone)]
 pub struct ExpertPlacement {
     rank_ppm: Vec<Vec<u32>>,
@@ -43,7 +43,7 @@ impl ExpertPlacement {
         Experts::new(&format!("{weight_prefix}.{rank_index}"), &model.hidden, &model.moe_intermediate, model.compute_dtype(), self.load(rank_index), self.kernels)
     }
 
-    /// 给批次加上 [`EXPERT_RANKS`]。
+    /// Adds [`EXPERT_RANKS`] to the batch.
     pub fn with_expert_ranks(&self, batch: IterationBatch) -> IterationBatch {
         let token_count = batch.token_count;
         let selections = token_count * self.experts_per_token;
@@ -53,7 +53,7 @@ impl ExpertPlacement {
         batch.with_named_batch(EXPERT_RANKS, IterationBatch::from_rank_batches(ranks))
     }
 
-    /// 期望行数取整：vLLM 的 kernel 按逐专家取整后的行数测，另一组按整个 rank 向上取整。
+    /// Rounds the expected rows: vLLM's kernels are measured with rows rounded per expert, the others round the whole rank up.
     fn routed_rows(&self, selections: u32, local_ppm: &[u32]) -> u32 {
         match self.kernels {
             ExpertKernels::BlockScaleFp8 => RoutingDistribution::to_per_expert_counts(selections, local_ppm).into_iter().sum(),

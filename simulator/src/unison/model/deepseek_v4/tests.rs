@@ -1,4 +1,4 @@
-//! 对照原 arch，比较方法见 [`arch_comparison`](crate::unison::model::arch_comparison)。
+//! Compares the model with its goldens; the method is in [`arch_comparison`](crate::unison::model::arch_comparison).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -24,7 +24,7 @@ fn model_cfg() -> DeepseekV4ModelCfg {
     DeepseekV4ModelCfg::from_json(&config, &spec).unwrap()
 }
 
-/// 两个公开 preset（stream 重叠和串行，一步的 token 数不设上限），和两个 public_sim preset（一步 8192）。
+/// The two public presets (overlapped and serial streams, no limit on tokens per step) and the two public_sim presets (8192 per step).
 fn cases() -> Vec<(&'static str, DeepseekV4VllmParallel)> {
     let parallel = |serialize_streams, max_num_batched_tokens| DeepseekV4VllmParallel { ep_size: 4, nvl_num_gpu: 4, gpu_name: "NVIDIA H200".into(), serialize_streams, max_num_batched_tokens };
     vec![
@@ -136,7 +136,7 @@ fn v4_structure_matches_original_arch() {
     golden.finish();
 }
 
-/// 公开 preset 的热度文件（本地 HF 缓存）。
+/// The public presets' popularity file, from the local HF cache.
 fn popularity() -> RoutingDistribution {
     let hub_cache = std::env::var("HF_HUB_CACHE")
         .or_else(|_| std::env::var("HF_HOME").map(|home| format!("{home}/hub")))
@@ -182,7 +182,7 @@ fn v4_missing_profile_rows() {
     }
 }
 
-/// 每次求值的中位数时间（release）。
+/// Median time per evaluation (release).
 #[test]
 #[ignore = "计时：同上，加 --release"]
 fn v4_eval_time() {

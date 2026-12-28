@@ -1,12 +1,12 @@
-//! 按块选择的稀疏 attention（K、V 共用一个缓存向量，indexer 的 key 按窗口汇聚后存成量化 cache）：
-//! - 写 cache：[`shared_kv_norm_rope_write`]（只写共用 KV）或 [`shared_kv_norm_rope_write_with_index`]（同一次发射里连 index key 一起写）；
-//! - index key 自己的写路径（前一种才需要）：[`index_key_compress_prefill`]、[`index_key_compress_decode`]、[`index_key_store`]；
-//! - 选块：[`block_indexer_prefill`]、[`block_indexer_decode`]，跨 rank 合并候选用 [`merge_topk`]；
-//! - attention：[`block_sparse_attention_decode`]、[`block_sparse_attention_prefill`]。
+//! Sparse attention over selected blocks (K and V share one cached vector; indexer keys are pooled over windows into a quantized cache):
+//! - cache writes: [`shared_kv_norm_rope_write`] (shared KV only), [`shared_kv_norm_rope_write_with_index`] (index key in the same launch);
+//! - the index key's own writes (only with the former): [`index_key_compress_prefill`], [`index_key_compress_decode`], [`index_key_store`];
+//! - block selection: [`block_indexer_prefill`], [`block_indexer_decode`], and [`merge_topk`] to merge candidates across ranks;
+//! - attention: [`block_sparse_attention_decode`], [`block_sparse_attention_prefill`].
 //!
-//! cache 不是 DSL 里的张量（容量由 `KvCacheLayout` 记），所以写 cache 的 op 只读不产生输出。
+//! The cache is not a DSL tensor (`KvCacheLayout` accounts for its capacity), so cache-writing ops only read and produce no output for it.
 //!
-//! 一个 decode 请求固定跑 rows_per_request 行（投机验证被裁短时引擎照样发满行），这个数是 kernel 的参数，由模型给。
+//! A decode request always runs rows_per_request rows (full-width even when verify is shortened); the model passes this kernel parameter.
 
 use crate::unison::op::compound::deepseek_v41_deepinfer_indexer::{chunk_plan, chunk_rows};
 use crate::unison::op::compound::deepseek_v41_indexer::byte_rate_placeholder_shape;
@@ -28,17 +28,17 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, AttentionHeads, BuiltOp, OpDescription};
 
-/// K、V 共用的缓存向量：K 是整个向量（前 rope_dim 维做 RoPE），V 是其中 value_dim 维。
+/// The cached vector shared by K and V: K is the whole vector (RoPE on the first rope_dim dimensions), V is value_dim of its dimensions.
 #[derive(Clone, Debug)]
 pub struct SharedKvGeometry {
     pub head_dim: Dim,
     pub rope_dim: u32,
     pub value_dim: Dim,
-    /// cache 一页多少 token。
+    /// Tokens per cache page.
     pub page_tokens: u32,
 }
 
-/// 选块的 indexer：每 pool_tokens 个 token 的 key 汇成一个，每行选 selected_blocks 个 block_tokens 大的块。
+/// The block-selecting indexer: every pool_tokens tokens' keys pool into one; each row picks selected_blocks blocks of block_tokens.
 #[derive(Clone, Debug)]
 pub struct BlockIndexer {
     pub heads: u32,
@@ -46,7 +46,7 @@ pub struct BlockIndexer {
     pub rope_dim: u32,
     pub pool_tokens: u32,
     pub block_tokens: u32,
-    /// index cache 一页多少 token。
+    /// Tokens per index cache page.
     pub page_tokens: u32,
     pub selected_blocks: u32,
     pub key_dtype: DType,
@@ -54,25 +54,25 @@ pub struct BlockIndexer {
 }
 
 impl BlockIndexer {
-    /// 一段新行 (prefix, append) 填满多少个汇聚窗口，也就是写出多少个 key。
+    /// Pooling windows that new rows (prefix, append) complete, which is the number of keys written.
     pub fn completed_keys(&self, prefix: u32, append: u32) -> u32 {
         (prefix + append) / self.pool_tokens - prefix / self.pool_tokens
     }
-    /// 一行选出的块号（int32，借 Fp32 表示 4 字节）。
+    /// The block ids one row selects (int32, declared as Fp32 for its 4 bytes).
     fn selection(&self, name: &str, rows: Extent) -> NewOutput {
         NewOutput { name: format!("{name}.blocks"), shape: vec![rows, Extent::Fixed(Dim::lit(self.selected_blocks))], dtype: DType::Fp32 }
     }
 }
 
-/// decode 请求的最后一行看到的上下文；请求的 rows_per_request 行总是有自己的位置，所以不短于它。
+/// Context seen by a decode request's last row; its rows_per_request rows always have positions of their own, so it is no shorter.
 fn final_context(kv_len: u32, rows_per_request: u32) -> u32 {
     kv_len.max(rows_per_request)
 }
 
-// ───────────────────────── 写 cache ─────────────────────────
+// ───────────────────────── Cache writes ─────────────────────────
 
-/// 每个 q head 和共用 KV 向量做 RMSNorm，前 rope_dim 维做 RoPE，query 输出 FP8，KV 向量以 FP8 写进分页 cache。
-/// 返回 FP8 query，宽度同 query。
+/// RMSNorm on each q head and on the shared KV vector, RoPE on the first rope_dim dimensions; the query is output as FP8 and the KV vector
+/// is written to the paged cache as FP8. Returns the FP8 query, as wide as query.
 pub fn shared_kv_norm_rope_write(name: &str, query: Tensor, shared_kv: Tensor, geometry: &SharedKvGeometry) -> Tensor {
     let query_info = dsl::tensor_info(query);
     let description = QkNormRopeKvWriteOpDescription {
@@ -94,7 +94,7 @@ pub fn shared_kv_norm_rope_write(name: &str, query: Tensor, shared_kv: Tensor, g
     dsl::record_op(name, Box::new(description), vec![query, shared_kv], vec![output], vec![])[0]
 }
 
-/// 分开的和共用的 KV 都用它（config 的 shared_kv 区分）。
+/// Used for both separate and shared KV (told apart by the config's shared_kv).
 struct QkNormRopeKvWriteOpDescription {
     config: QkNormRopeFp8KvWriteKernelConfig,
     row_count_source: RowCountSource,
@@ -112,8 +112,8 @@ impl OpDescription for QkNormRopeKvWriteOpDescription {
     }
 }
 
-/// 同 [`shared_kv_norm_rope_write`]，但 K、V 分开：query 和 key 各做按头的 norm 和 RoPE（整个头宽），key、value 以 FP8 写进分页 cache。
-/// qkv 有 "query"、"key"、"value" 三段；返回 FP8 query [rows, query_heads·head_dim]。
+/// Like [`shared_kv_norm_rope_write`] but with separate K and V: per-head norm and RoPE (whole head width) on query and key, FP8 key and
+/// value into the paged cache. qkv has parts "query", "key" and "value"; returns the FP8 query [rows, query_heads·head_dim].
 pub fn qk_norm_rope_fp8_kv_write(name: &str, qkv: Tensor, query_norm_weight: Tensor, key_norm_weight: Tensor, heads: &AttentionHeads, page_tokens: u32) -> Tensor {
     let qkv_info = dsl::tensor_info(qkv);
     let description = QkNormRopeKvWriteOpDescription {
@@ -151,7 +151,7 @@ impl BuiltOp for BuiltQkNormRopeKvWriteOp {
     }
 }
 
-/// 同 [`shared_kv_norm_rope_write`]，同一次发射里还把 index_key 汇聚、量化、写进 index cache。
+/// Like [`shared_kv_norm_rope_write`], and the same launch also pools and quantizes index_key and writes it to the index cache.
 pub fn shared_kv_norm_rope_write_with_index(name: &str, query: Tensor, shared_kv: Tensor, index_key: Tensor, geometry: &SharedKvGeometry, indexer: &BlockIndexer) -> Tensor {
     let query_info = dsl::tensor_info(query);
     let description = SharedKvIndexWriteOpDescription {
@@ -206,15 +206,15 @@ impl BuiltOp for BuiltSharedKvIndexWriteOp {
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let num_tokens = batch.resolve_row_count(self.row_count_source);
-        // 图补齐的行不属于任何请求；每个请求至少一行。
+        // Rows padded for the graph belong to no request; every request has at least one row.
         let requests = batch.decode_request_count() + batch.prefill_chunk_pairs.len() as u32;
         let input = QkNormRopeFp8KvWritePooledIndexKernelInput { num_tokens, num_requests: requests.clamp(1, num_tokens.max(1)) };
         eval_atomic_op(&self.kernel, input, active && num_tokens > 0, evaluator);
     }
 }
 
-/// prefill 行的 index key 汇聚。L1 的汇聚 kernel 最宽只到 2:1，更宽的窗口按 2:1 计价。
-/// state_tokens 是每个请求保留的窗口状态（没填满的窗口加上投机验证可能回滚的行）。没有 prefill 行时写零。
+/// Pools the index keys of prefill rows. The L1 kernel goes only up to 2:1, so wider windows are priced as 2:1. state_tokens is the window
+/// state kept per request (incomplete window plus rows verify may roll back). Writes zero without prefill rows.
 pub fn index_key_compress_prefill(name: &str, index_key: Tensor, state_tokens: u32, max_rows: u32, indexer: &BlockIndexer) {
     const WIDEST_PROFILED_POOL: u32 = 2;
     let description = IndexKeyCompressPrefillOpDescription {
@@ -261,8 +261,8 @@ impl BuiltOp for BuiltIndexKeyCompressPrefillOp {
     }
 }
 
-/// decode 行的 index key 汇聚的字节占位：每行读自己的 key 和窗口状态（fp32），写回状态。
-/// 一步同样的发射 launches 次（`Scale`）。没有 decode 请求时写零。
+/// Byte placeholder for pooling the index keys of decode rows: each row reads its key and the window state (fp32) and writes the state
+/// back. One step launches it launches times (`Scale`). Writes zero without decode requests.
 pub fn index_key_compress_decode(name: &str, index_key: Tensor, rows_per_request: u32, launches: u32, indexer: &BlockIndexer) {
     let state_bytes = 2 * indexer.head_dim * DType::Fp32.size_bytes();
     let (input_bytes, output_bytes) = byte_rate_placeholder_shape(state_bytes, state_bytes);
@@ -318,8 +318,8 @@ impl BuiltOp for BuiltIndexKeyCompressDecodeOp {
     }
 }
 
-/// 填满的汇聚窗口做 norm、RoPE、量化，写进 index cache。L1 只测了 MXFP4、每页 64 个 key 的写法，按它计价。
-/// 投机验证被拒的行连同状态一起回滚，所以数全部行填满的窗口。没有填满的窗口时写零。
+/// Norm, RoPE and quantize completed pooling windows into the index cache, priced by the only format L1 measured: MXFP4, 64 keys per page.
+/// Rows rejected by verify are rolled back with their state, so windows completed by all rows count. Writes zero when no window completes.
 pub fn index_key_store(name: &str, index_key: Tensor, rows_per_request: u32, max_rows: u32, indexer: &BlockIndexer) {
     const PROFILED_PAGE_KEYS: u32 = 64;
     let description = IndexKeyStoreOpDescription {
@@ -381,9 +381,9 @@ impl BuiltOp for BuiltIndexKeyStoreOp {
     }
 }
 
-// ───────────────────────── 选块 ─────────────────────────
+// ───────────────────────── Block selection ─────────────────────────
 
-/// prefill 行选块：每个请求的行按打分缓冲的上限切块，每块每请求一次发射，一个 slot 记全部之和（Input 记第一次）。
+/// Prefill block selection, chunked by the score buffer limit: one launch per chunk per request, summed in one slot (Input: the first).
 pub fn block_indexer_prefill(name: &str, index_query: Tensor, indexer: &BlockIndexer) -> Tensor {
     let description = BlockIndexerPrefillOpDescription {
         config: FusedBlockIndexerPrefillKernelConfig {
@@ -445,8 +445,8 @@ impl BuiltOp for BuiltBlockIndexerPrefillOp {
     }
 }
 
-/// decode 行选块：全部 decode 请求一次发射，按它们最后一行的平均上下文计价。max_requests 是这个 backend 的 profile 网格上限。
-/// 没有 decode 请求时写零。
+/// Block selection for decode rows: one launch for all decode requests, priced at the mean context of their last rows. max_requests is the
+/// limit of this backend's profile grid. Writes zero without decode requests.
 pub fn block_indexer_decode(name: &str, index_query: Tensor, rows_per_request: u32, max_requests: u32, indexer: &BlockIndexer) -> Tensor {
     let description = BlockIndexerDecodeOpDescription {
         config: FusedBlockIndexerDecodeKernelConfig {
@@ -502,8 +502,8 @@ impl BuiltOp for BuiltBlockIndexerDecodeOp {
     }
 }
 
-/// 每行从 row_len 个候选分数里取最大的 top_k 个：分片选块之后合并各 rank 的候选。row_len 随批次变（部署给），
-/// candidates 是 [rows, …]；max_row_len 是 profile 网格的上限。
+/// Takes the top_k largest of row_len candidate scores per row, merging the ranks' candidates after sharded block selection. row_len varies
+/// by batch (set by the deployment); candidates is [rows, …]; max_row_len is the profile grid's limit.
 pub fn merge_topk(name: &str, candidates: Tensor, row_len: RowCountSource, max_row_len: u32, indexer: &BlockIndexer) -> Tensor {
     let candidate_info = dsl::tensor_info(candidates);
     let description = MergeTopkOpDescription {
@@ -582,8 +582,8 @@ fn sparse_attention_config(query: Tensor, rows_per_request: u32, geometry: &Shar
     (config, output)
 }
 
-/// decode 行的稀疏 attention：全部 decode 请求一次发射，按平均上下文计价（L1 的 Input 只有一个上下文）。
-/// 输出 [rows, q heads·value_dim]，dtype 同 query（epilogue 里直接量化成投影要的格式）。没有 decode 请求时写零。
+/// Sparse attention for decode rows: one launch for all decode requests, priced at the mean context (the L1 Input has only one). Output
+/// [rows, q heads·value_dim] in the query's dtype (the epilogue quantizes for the projection). Writes zero without decode requests.
 pub fn block_sparse_attention_decode(name: &str, query: Tensor, blocks: Tensor, rows_per_request: u32, geometry: &SharedKvGeometry, indexer: &BlockIndexer) -> Tensor {
     let (config, output) = sparse_attention_config(query, rows_per_request, geometry, indexer);
     let output = NewOutput { name: format!("{name}.output"), ..output };
@@ -627,8 +627,8 @@ impl BuiltOp for BuiltSparseAttentionDecodeOp {
     }
 }
 
-/// prefill 行的稀疏 attention：每个请求的 chunk 一次发射，一个 slot 记全部之和（Input 记总行数和最长上下文）。
-/// 输出写进 decode 那次发射的输出缓冲（同一批行的另一部分）。
+/// Sparse attention for prefill rows: one launch per request chunk; one slot holds the sum (Input records total rows and the longest
+/// context). Writes into the output buffer of the decode launch (another part of the same rows).
 pub fn block_sparse_attention_prefill(name: &str, query: Tensor, blocks: Tensor, output: Tensor, geometry: &SharedKvGeometry, indexer: &BlockIndexer) {
     let (config, _) = sparse_attention_config(query, 0, geometry, indexer);
     dsl::record_op(name, Box::new(SparseAttentionPrefillOpDescription { config }), vec![query, blocks], vec![], vec![output]);

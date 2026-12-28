@@ -1,6 +1,6 @@
-//! 滑窗 KV 加（可选的）压缩 KV top-k 的稀疏 MLA，q 的 RoPE 和输出的量化都在同一次发射里：
-//! - [`compressed_sparse_mla_prefill`] / [`compressed_sparse_mla_decode`] → L1 `compressed_sparse_mla_rope_cast`；
-//! - [`sparse_mla_norm_rope_cast_prefill`] → L1 `sparse_mla_norm_rope_cast_prefill`（KV 已经从 cache 读出、收成连续的 bf16）。
+//! Sparse MLA over sliding-window KV plus (optionally) the top-k of compressed KV; q's RoPE and output quantization are in the same launch:
+//! - [`compressed_sparse_mla_prefill`] / [`compressed_sparse_mla_decode`] → L1 `compressed_sparse_mla_rope_cast`;
+//! - [`sparse_mla_norm_rope_cast_prefill`] → L1 `sparse_mla_norm_rope_cast_prefill` (KV already read from the cache into contiguous bf16).
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::compressed_sparse_mla_rope_cast::prefill_chunk_plan;
@@ -10,13 +10,13 @@ use crate::unison::batch::IterationBatch;
 use crate::unison::dsl::{self, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, SlotLaunches};
 
-/// 注意力的几何和两份 cache 的格式。头数由 query 的宽度推出。
+/// Attention geometry and the formats of the two caches. The head count follows from the query width.
 #[derive(Clone, Debug)]
 pub struct WindowedSparseMla {
     pub head_dim: Dim,
     pub rope_dim: Dim,
     pub window_size: u32,
-    /// 0：只有滑窗。
+    /// 0: sliding window only.
     pub compress_ratio: u32,
     pub index_topk: u32,
     pub swa_cache_format: &'static str,
@@ -24,7 +24,7 @@ pub struct WindowedSparseMla {
     pub output_dtype: DType,
 }
 
-/// 引擎把一批 prefill 请求切成几次发射的规则的输入。
+/// Inputs to the engine's rule for splitting a batch of prefill requests into launches.
 #[derive(Clone, Copy, Debug)]
 pub struct PrefillChunkPlanner {
     pub max_model_len: u32,
@@ -32,7 +32,7 @@ pub struct PrefillChunkPlanner {
     pub prefill_chunk_size: u32,
 }
 
-/// 批次里的 prefill 请求：(query 行数, 含 query 的上下文)。
+/// The batch's prefill requests: (query rows, context including the query).
 fn query_context_pairs(batch: &IterationBatch) -> Vec<(u32, u32)> {
     batch.prefill_chunk_pairs.iter().map(|&(prefix, append)| (append, prefix + append)).collect()
 }
@@ -72,20 +72,20 @@ fn record(name: &str, mode: &str, query: Tensor, index: Option<Tensor>, attentio
     dsl::record_op(name, Box::new(description), reads, vec![], vec![output]);
 }
 
-/// 当前批次的 prefill 请求：引擎按 planner 切成几次发射，时间相加。query 是 [rows, 头数·head_dim]，index 是每行的 top-k（ratio 0 没有）。
-/// output 是整批共用的输出，这里写 prefill 请求的行。
+/// The batch's prefill requests: the engine splits them into launches by planner, and the times add up. query is [rows, heads·head_dim];
+/// index is each row's top-k (absent at ratio 0). output is shared by the whole batch; this writes the prefill rows.
 pub fn compressed_sparse_mla_prefill(name: &str, query: Tensor, index: Option<Tensor>, attention: &WindowedSparseMla, planner: PrefillChunkPlanner, output: Tensor) {
     record(name, "prefill", query, index, attention, Some(planner), output);
 }
 
-/// 当前批次的 decode 请求：每行是一个 (1, 上下文) 的请求，一次发射，写 output 里 decode 请求的行。
+/// The batch's decode requests: each row is one (1, context) request; one launch, written into output's decode rows.
 pub fn compressed_sparse_mla_decode(name: &str, query: Tensor, index: Option<Tensor>, attention: &WindowedSparseMla, output: Tensor) {
     record(name, "decode", query, index, attention, None, output);
 }
 
 struct CompressedSparseMlaOpDescription {
     config: CompressedSparseMlaRopeCastKernelConfig,
-    /// prefill 段才有。
+    /// Prefill only.
     planner: Option<PrefillChunkPlanner>,
 }
 
@@ -108,7 +108,7 @@ struct BuiltCompressedSparseMlaOp {
 }
 
 impl BuiltCompressedSparseMlaOp {
-    /// 这一段的请求 (query 行数, 含 query 的上下文)。decode 段每行一个请求：投机验证的几行各看自己之前的上下文。
+    /// Requests of this part, (query rows, context including the query). Decode has one per row: a verify row sees the context before it.
     fn requests(&self, batch: &IterationBatch) -> Vec<(u32, u32)> {
         if self.planner.is_some() {
             return query_context_pairs(batch);
@@ -117,7 +117,7 @@ impl BuiltCompressedSparseMlaOp {
             .flat_map(|request| (0..request.query_len).map(|row| (1, request.kv_len - request.query_len + row + 1)))
             .collect()
     }
-    /// prefill 段由引擎切成几次发射，decode 段一次。
+    /// The engine splits prefill into several launches; decode is one.
     fn launches(&self, batch: &IterationBatch) -> impl Iterator<Item = CompressedSparseMlaRopeCastKernelInput> {
         let (requests, config) = (self.requests(batch), &self.kernel.config);
         let chunks = match self.planner {
@@ -148,8 +148,9 @@ impl BuiltOp for BuiltCompressedSparseMlaOp {
     }
 }
 
-/// 当前批次的 prefill 请求，一次发射；滑窗和压缩的 kv 都是已经读到连续内存里的 bf16。index 是 [rows, 滑窗 + top-k]。
-/// value_groups 是输出投影按几组做（L1 的 `n_wv_group`）。output 是整批共用的输出，这里写 prefill 请求的行。
+/// The batch's prefill requests in one launch; window and compressed kv are bf16 already read into contiguous memory. index is [rows,
+/// window + top-k]. value_groups is the output projection's group count (L1 `n_wv_group`). output is shared by the batch; this fills its
+/// prefill rows.
 pub fn sparse_mla_norm_rope_cast_prefill(name: &str, query: Tensor, kv: &[Tensor], index: Option<Tensor>, attention: &WindowedSparseMla, value_groups: u32,
     max_rows: u32, max_context: u32, output: Tensor) {
     check_output(name, query, attention, output);

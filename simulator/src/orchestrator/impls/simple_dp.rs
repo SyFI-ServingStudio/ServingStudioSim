@@ -1,6 +1,6 @@
 //! `simple_dp` — a reusable DP pool controller plus the single-pool unified flow.
 //! L6a (`SimpleDpPoolController`) + L6b (`SimpleDpFlow`) live in one file because
-//! the deployment is tiny, but stay two structs (L6 design.md §「simple DP」).
+//! the deployment is tiny, but stay two structs (L6 design.md, "simple DP").
 
 use std::collections::HashMap;
 
@@ -14,7 +14,7 @@ use super::super::{Flow, OrchAction, WorkerFactory};
 /// carrying a typed timestamp.
 const NO_WAKEUP_TIME: Time = Time::from_ns(u64::MAX);
 
-// ── Configs & policy (simple_dp-specific; L6 design.md §「simple DP」) ──────────
+// ── Configs & policy (simple_dp-specific; L6 design.md, "simple DP") ──────────
 
 /// Worker placement within a DP pool.
 #[derive(Clone, Copy, Debug)]

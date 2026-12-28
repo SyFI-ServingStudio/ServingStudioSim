@@ -1,7 +1,7 @@
-//! 对照原 arch 的比较方法（测试用）：规则见 [`golden`](crate::unison::model::golden)，两处有意的差别：
-//! - 没执行的 slot 不比 Input：原 arch 给它们记 1 行的占位，DSL 记执行时会用的行数；DSL 也不建从不执行的 slot
-//!   （例如 DeepInfer 下 vLLM 才有的 norm）。
-//! - mega MoE：原 arch 把同类的层合成一个 slot（各层时间的 f32 加权平均），DSL 每层一个 slot，所以按 kind 比总和。
+//! How the tests compare with the goldens: rules in [`golden`](crate::unison::model::golden), with two intended differences:
+//! - Inputs of slots that did not run are not compared: the golden holds a 1-row placeholder, the model the rows they would run. Slots
+//!   that never run (such as the vLLM-only norms under DeepInfer) are not in the model.
+//! - mega MoE compares totals: the golden has one slot per kind of layer (f32 weighted mean of their times), the model one per layer.
 
 use crate::timing::{LeafMetrics, PerfApiBridge, SlotInput};
 use crate::unison::batch::IterationBatch;
@@ -14,18 +14,18 @@ pub fn open_golden(name: &str) -> Golden {
     Golden::open(&format!("deepseek_v41/{name}")).ignoring_idle_slots().summing(&["mega_moe"])
 }
 
-/// 不查库的 kernel（structure_only）执行了也是零，但标着没有覆盖。
+/// A kernel that does not query the DB (structure_only) is zero even when it ran, but is marked as uncovered.
 fn ran(metrics: &LeafMetrics) -> bool {
     !metrics.coverage.is_empty() || metrics.m.time_ms != 0.0 || metrics.m.flops != 0.0 || metrics.m.bytes != 0.0
 }
 
-/// 哪些 (kind, config) 这次执行了。
+/// The (kind, config) pairs that ran.
 pub fn active_keys(evaluated: &Evaluated) -> Vec<String> {
     slot_keys(&evaluated.tree).into_iter().zip(&evaluated.slots).filter(|(_, metrics)| ran(metrics)).map(|(key, _)| key).collect()
 }
 
-/// op 报告的发射（`BuiltOp::launches_slot` / `slot_launches`）和 eval 一致：发射的正好是时间不为零的 slot；只发射一次的，Input 就是记录的
-/// 那个；给出 bridge 时再按每一次发射逐个查价，和等于 eval 的时间。elementwise 超过网格末端时原 op 按带宽外推，逐次查价不同，不比。
+/// Launches an op reports (`BuiltOp::launches_slot` / `slot_launches`) agree with eval: exactly the slots with nonzero time launch, a
+/// lone launch has the recorded Input, and with a bridge their prices sum to eval's time (elementwise past its grid is extrapolated).
 pub fn check_launches(context: &str, compiled: &CompiledProgram, batch: &IterationBatch, evaluated: &Evaluated, bridge: Option<&PerfApiBridge>) {
     const ELEMENTWISE_GRID_EDGE: u64 = 65_536;
     let launches = compiled.slot_launches(batch);

@@ -1,5 +1,6 @@
-//! 残差加和 + RMSNorm 合在一次发射：→ L1 `residual_rms_norm`（bf16 输出）、`rms_norm_mxfp8`（同一次发射里把输出 cast 成
-//! 下游 kernel 要的 MXFP8 / NVFP4 操作数）、`sandwich_gated_residual_rms_norm`（子层输出先归一化再带门加进 fp32 残差流）。
+//! Residual add + RMSNorm in one launch → L1 `residual_rms_norm` (bf16 output), `rms_norm_mxfp8` (the launch also casts the
+//! output to the MXFP8 / NVFP4 operand the downstream kernel needs), `sandwich_gated_residual_rms_norm` (normalizes the sublayer
+//! output, then adds it to the fp32 residual stream with gates).
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
@@ -12,7 +13,7 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 
-/// residual += sublayer_output（原地），normed = rms_norm(residual)·weight，bf16 输出。返回 normed。
+/// residual += sublayer_output (in place), normed = rms_norm(residual)·weight in bf16. Returns normed.
 pub fn residual_rms_norm(name: &str, sublayer_output: Tensor, residual: Tensor, weight: Tensor) -> Tensor {
     let residual_info = dsl::tensor_info(residual);
     dsl::expect_shape(name, sublayer_output, &residual_info.shape);
@@ -61,18 +62,18 @@ impl BuiltOp for BuiltResidualRmsNormOp {
     }
 }
 
-/// [`residual_rms_norm_cast`] 除了 MXFP8 以外还写哪些输出，以及 profile 的行数上限。
+/// Which outputs [`residual_rms_norm_cast`] writes besides MXFP8, and the row limit of the profile.
 #[derive(Clone, Debug)]
 pub struct NormCastOutputs {
     pub bf16: bool,
     pub nvfp4: bool,
-    /// MXFP8 输出另外按这个布局写一份 scale（例如 MegaMoE 融合共享专家要的）。
+    /// Also write the MXFP8 output's scales in this layout (such as for the shared experts fused into MegaMoE).
     pub extra_scale_layout: Option<String>,
-    /// 一个 rank 最多多少行（profile 网格的上限）。
+    /// The most rows one rank can have (the upper bound of the profile grid).
     pub max_rows: u32,
 }
 
-/// [`residual_rms_norm_cast`] 的输出；没要的是 None。
+/// The outputs of [`residual_rms_norm_cast`]; None for those not requested.
 #[derive(Clone, Copy)]
 pub struct NormCast {
     pub mxfp8: Tensor,
@@ -80,7 +81,7 @@ pub struct NormCast {
     pub nvfp4: Option<Tensor>,
 }
 
-/// 同 [`residual_rms_norm`]，同一次发射里把输出 cast 成 MXFP8，可选再写 NVFP4 和 bf16 各一份。
+/// [`residual_rms_norm`] that also casts the output to MXFP8 in the same launch, and optionally writes NVFP4 and bf16 copies.
 pub fn residual_rms_norm_cast(name: &str, sublayer_output: Tensor, residual: Tensor, weight: Tensor, outputs: &NormCastOutputs) -> NormCast {
     let residual_info = dsl::tensor_info(residual);
     dsl::expect_shape(name, sublayer_output, &residual_info.shape);
@@ -110,7 +111,7 @@ pub fn residual_rms_norm_cast(name: &str, sublayer_output: Tensor, residual: Ten
     }
 }
 
-/// 不带残差：RMSNorm 后 cast 成 MXFP8，return_bf16 时同一次发射再写一份 bf16。返回 (MXFP8, bf16)。
+/// Without a residual: RMSNorm cast to MXFP8; with return_bf16 the same launch also writes bf16. Returns (MXFP8, bf16).
 pub fn rms_norm_cast(name: &str, input: Tensor, weight: Tensor, return_bf16: bool, max_rows: u32) -> (Tensor, Option<Tensor>) {
     let input_info = dsl::tensor_info(input);
     let hidden = input_info.last_fixed_dimension();
@@ -168,20 +169,20 @@ impl BuiltOp for BuiltRmsNormMxfp8Op {
     }
 }
 
-/// [`sandwich_gated_residual_rms_norm`] 的权重，每个都是 [hidden]。
+/// The weights of [`sandwich_gated_residual_rms_norm`], each [hidden].
 #[derive(Clone, Copy)]
 pub struct SandwichNormWeights {
-    /// 子层输出的 norm。
+    /// The norm of the sublayer output.
     pub post_norm: Tensor,
-    /// 残差更新 `branch·子层输出 + residual·残差流` 的两组逐通道系数。
+    /// The two per-channel coefficients of the residual update `branch·sublayer output + residual·residual stream`.
     pub branch_coefficient: Tensor,
     pub residual_coefficient: Tensor,
-    /// 下一个子层输入的 norm。
+    /// The norm of the next sublayer's input.
     pub next_norm: Tensor,
 }
 
-/// 夹心 norm 一次发射：子层输出归一化，带门加进残差流，再归一化成下一个子层的输入。
-/// 返回 (新的残差流，dtype 同 residual；下一个子层的输入，dtype 同 sublayer_output)。
+/// Sandwich norm in one launch: normalizes the sublayer output, adds it to the residual stream with gates, and normalizes again
+/// for the next sublayer. Returns (new residual stream in residual's dtype, next sublayer input in sublayer_output's dtype).
 pub fn sandwich_gated_residual_rms_norm(name: &str, sublayer_output: Tensor, residual: Tensor, weights: SandwichNormWeights) -> (Tensor, Tensor) {
     let (output_info, residual_info) = (dsl::tensor_info(sublayer_output), dsl::tensor_info(residual));
     dsl::expect_shape(name, sublayer_output, &residual_info.shape);

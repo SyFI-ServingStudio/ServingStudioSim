@@ -1,8 +1,8 @@
-//! 训练的定长 causal attention → L1 `flash_attention_train_forward` / `flash_attention_train_backward`
-//! （Megatron-LM 经 Transformer Engine 调 FlashAttention）。
+//! Fixed-length causal attention for training → L1 `flash_attention_train_forward` / `flash_attention_train_backward`
+//! (Megatron-LM calling FlashAttention through Transformer Engine).
 //!
-//! 一个 micro-batch 里每条序列长度相同：序列长度是 config，由模型传入；序列条数是每迭代的 Input，取
-//! `RowCountSource::Requests`（训练批次里一条序列就是一个请求）。
+//! All sequences in a micro-batch have the same length: the length is config, passed by the model; the sequence count is the per-iteration
+//! Input, from `RowCountSource::Requests` (in a training batch one sequence is one request).
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
@@ -23,8 +23,8 @@ fn check_widths(name: &str, query: Tensor, key: Tensor, value: Tensor, heads: &A
     assert_eq!(dsl::tensor_info(value).last_fixed_dimension().get(), kv_width, "{name}: value 的宽度应为 kv_heads·head_dim");
 }
 
-/// forward：读 query / key / value（[tokens, 头数·head_dim]），新输出 output [tokens, query_heads·head_dim] 和
-/// 每个 (token, query 头) 的 logsumexp（[tokens, query_heads] fp32，存给 backward）。返回 (output, logsumexp)。
+/// Forward: reads query / key / value ([tokens, heads·head_dim]); outputs output [tokens, query_heads·head_dim] and the logsumexp of each
+/// (token, query head) ([tokens, query_heads] fp32, kept for backward). Returns (output, logsumexp).
 pub fn flash_attention_train_forward(name: &str, query: Tensor, key: Tensor, value: Tensor, heads: &AttentionHeads, sequence_length: u32)
     -> (Tensor, Tensor) {
     check_widths(name, query, key, value, heads);
@@ -52,8 +52,8 @@ pub fn flash_attention_train_forward(name: &str, query: Tensor, key: Tensor, val
     (outputs[0], outputs[1])
 }
 
-/// backward：读 output_grad、forward 的 query / key / value / output / logsumexp，新输出一块打包的
-/// [query | key | value] 梯度（各段命名为 "query"、"key"、"value"，后面的 qkv_proj backward 直接读整块）。
+/// Backward: reads output_grad and forward's query / key / value / output / logsumexp; outputs one packed [query | key | value] gradient
+/// (parts "query", "key", "value"; the qkv_proj backward that follows reads the whole tensor).
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attention_train_backward(name: &str, output_grad: Tensor, query: Tensor, key: Tensor, value: Tensor, output: Tensor,
     logsumexp: Tensor, heads: &AttentionHeads, sequence_length: u32) -> Tensor {

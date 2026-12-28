@@ -2,9 +2,10 @@
 #SBATCH --job-name=unison-exec
 #SBATCH --gres=gpu:1
 #SBATCH --output=logs/program_exec/slurm-%j.log
-# 用法：[MODES=layer] [RUN_ARGS="--iterations 70"] sbatch --time=... [--gres=gpu:N] profiling/program_exec/run.sbatch DIR [DIR ...]
-# 每个 DIR 是 `launch export` 的输出，卡数至少是它的 tp_size：先冒烟，过了再做计时和对照表。MODES=layer 跳过冒烟
-# （省一次容器启动；失败时只看得到第一个错误）。一个失败不挡住其他的，最后退出码非 0。
+# [MODES=layer] [RUN_ARGS="--iterations 70"] sbatch --time=... [--gres=gpu:N] run.sbatch DIR ...
+# DIR: output of `launch export`, needing at least its tp_size GPUs. Smoke test, then timings and
+# report; MODES=layer skips smoke (one container start less, but only the first error shows).
+# A failing DIR does not stop the others; the exit code is then non-zero.
 set -uo pipefail
 cd "$SLURM_SUBMIT_DIR"
 nvidia-smi --query-gpu=name,uuid,driver_version,clocks.sm,memory.used --format=csv

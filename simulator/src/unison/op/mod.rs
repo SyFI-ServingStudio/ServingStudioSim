@@ -1,15 +1,16 @@
-//! op 签名：每个函数录一次发射 L1 kernel 的调用。config 从输入张量的 shape 和 dtype 推出，GPU 取自录制
-//! （[`Recording::gpu_name`](crate::unison::dsl::Recording::gpu_name)）。录制时 config 的 `backends` 留空：
-//! 编译时 `OpDescription::build` 按 (调用名, L1 kind, compute dtype) 查部署的 [`BackendDefaults`] 填入，再建 kernel。
+//! Op signatures: each function records a call that launches L1 kernels. The config comes from the input tensors' shapes and
+//! dtypes, the GPU from the recording ([`Recording::gpu_name`](crate::unison::dsl::Recording::gpu_name)). While recording, the
+//! config's `backends` stays empty; `OpDescription::build` fills it from the deployment's [`BackendDefaults`] by (call name, L1
+//! kind, compute dtype), then builds the kernel.
 //!
-//! 调用和 Sim L1 的连接：每个发射 kernel 的调用带一个 [`OpDescription`]，说明它是哪个 L1 kind、
-//! 固定 config（带 `Dim` 公式来源）是什么、每迭代的 Input 怎么从 [`IterationBatch`] 求出来。
+//! How a call connects to the Sim's L1: every call that launches a kernel carries an [`OpDescription`], which gives its L1 kind, its fixed
+//! config (with the `Dim` formulas) and how to compute each iteration's Input from the [`IterationBatch`].
 //!
-//! 编译时 `OpDescription::build` 建出真正的 L1 kernel（`Kernel::<S>::build` 查 profile.db），得到 [`BuiltOp`]；
-//! `BuiltOp::compile` 在 cost tree 里铸 slot，`BuiltOp::eval` 每迭代求 Input 并写 slot 的 time/flops/bytes。
-//! flops 和 bytes 都是 L1 测出来的（tflops × time、bw × time），DSL 不自己算。
+//! `OpDescription::build` creates the real L1 kernel (`Kernel::<S>::build` queries profile.db) and returns a [`BuiltOp`].
+//! `BuiltOp::compile` creates the slots in the cost tree; `BuiltOp::eval` computes the Input per iteration and writes the slots'
+//! time/flops/bytes. flops and bytes come from the L1 measurement (tflops × time, bw × time); the DSL does not compute them.
 //!
-//! 每个 op 签名在自己的文件里写自己的 OpDescription：不做泛型封装，读一个文件就知道它连到哪个 L1。
+//! Each op signature has its own OpDescription in its own file, without a generic wrapper: one file shows which L1 it connects to.
 
 mod all_reduce_norm;
 mod attention;
@@ -164,15 +165,15 @@ use crate::unison::batch::IterationBatch;
 use crate::unison::dsl::Approximation;
 use workspace::{Workspace, WorkspaceQuery};
 
-/// 一个 op 的形参名，和 `RecordedCall.reads` / `writes` 逐位对应。原地写的张量在两边用同一个名字。
+/// An op's parameter names, one per position in `RecordedCall.reads` / `writes`. A tensor written in place has the same name in both.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OperandNames {
     pub reads: &'static [&'static str],
     pub writes: &'static [&'static str],
 }
 
-/// 一个 slot 的真实发射：`inputs` 逐个发射（slot 的指标是它们的和），整组重复 `repeat` 遍（cost tree 里的 `Scale{repeat}`）。
-/// `inputs` 里每个都是这个 slot 的 L1 kernel 的 Input。
+/// The real launches of one slot: `inputs` are launched one by one (the slot's metrics are their sum) and the whole group repeats `repeat`
+/// times (`Scale{repeat}` in the cost tree). Each entry is an Input of the slot's L1 kernel.
 #[derive(Clone)]
 pub struct SlotLaunches {
     pub inputs: Vec<SlotInput>,
@@ -188,12 +189,13 @@ impl SlotLaunches {
     }
 }
 
-/// 录制时的 op 描述：还没查 profile.db。
+/// An op as recorded, before profile.db is queried.
 pub trait OpDescription: Send + Sync {
-    /// 折叠用的键：L1 kind、config（带公式来源）、Input 表达式都相同的两个调用算同一个 kernel。
+    /// The fold key: two calls with the same L1 kind, config (with formulas) and Input expression count as one kernel.
     fn fold_key(&self) -> String;
-    /// `RecordedCall.reads` / `writes` 各位置的形参名，给导出（[`crate::unison::export`]）用：执行器按名字绑定张量。
-    /// 不写时为空，导出用 `read_{i}` / `write_{i}`；不定个数输入的 op（elementwise）就是这样。
+    /// Parameter names by position in `RecordedCall.reads` / `writes`, for the export ([`crate::unison::export`]): the executor
+    /// binds tensors by name. Empty by default, and the export then uses `read_{i}` / `write_{i}`, as for ops with a variable
+    /// number of inputs (elementwise).
     fn operand_names(&self) -> OperandNames {
         OperandNames::default()
     }
@@ -201,49 +203,51 @@ pub trait OpDescription: Send + Sync {
     fn approximation(&self) -> Option<Approximation> {
         None
     }
-    /// 建出 L1 kernel。`name` 是 cost tree 里的 slot 名前缀，`call_name` 是不带层号的调用名（`RecordedCall.name`）。
-    /// 每个 kernel 的候选 backend 按 (call_name, L1 kind, config 的 compute dtype) 查 `backend_defaults`；
-    /// 复合 op 对内部的每个 kernel 各查一次。preset 的按 slot 名覆盖仍由 `Kernel::build` 处理。
+    /// Builds the L1 kernels. `name` is the slot name prefix in the cost tree; `call_name` is the call name without a layer index
+    /// (`RecordedCall.name`). Each kernel looks up its candidate backends in `backend_defaults` by (call_name, L1 kind, the config's
+    /// compute dtype); a composite op does so for every kernel inside it. `Kernel::build` handles the preset's overrides by slot name.
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError>;
 }
 
-/// 建好的 op：可以铸 slot、每迭代求值。
+/// A built op: creates slots and evaluates each iteration.
 pub trait BuiltOp: Send + Sync {
-    /// 铸 slot。复合 L2 op（例如 FlashInfer attention 的 append / prefill / decode）会铸多个。
+    /// Creates the slots. A composite L2 op (such as FlashInfer attention's append / prefill / decode) creates several.
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode;
-    /// 按 compile 铸 slot 的顺序写这一迭代的结果。
+    /// Writes the iteration's results, in the order `compile` created the slots.
     ///
-    /// `active` 为假（所在 `dsl::when` 的条件不成立）时，这个 op 没有执行，约定是：
-    /// - compile 铸的每个 slot 都按顺序 push 一次 `LeafMetrics::ZERO`；
-    /// - 不对任何 kernel 求时，不规划 launch / 分块去求时；
-    /// - Input 仍是这个 op 执行时会记的那个，只放在 `Evaluator::push` 的闭包里构造：记录 Input（cost_log）时才构造，
-    ///   不记录时整段只是写零。
+    /// When `active` is false (the enclosing `dsl::when` predicate does not hold), the op did not run:
+    /// - push `LeafMetrics::ZERO` once for each slot, in order;
+    /// - do not time any kernel, and do not plan launches / chunks in order to time them;
+    /// - the Input is still the one a running op would record, constructed only inside the `Evaluator::push` closure: it is built
+    ///   when Inputs are recorded (cost_log), and otherwise the call only writes zeros.
     ///
-    /// 单 kernel 的 op 用 [`eval_atomic_op`]；包着 `crate::op` 复合 op 的不调用它的 eval，在包装里照它的规则
-    /// 逐个 slot 构造 Input（见 `attention.rs`、`mhc.rs`、`dsa.rs`）。
+    /// Single-kernel ops use [`eval_atomic_op`]. A wrapper around a composite op does not call that op's eval when inactive; it
+    /// constructs each slot's Input by the same rules (see `attention.rs`, `mhc.rs`, `dsa.rs`).
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator);
-    /// 谓词成立时，这一迭代是否真的发射 compile 铸的第 `slot` 个 slot（时间线和导出用，不求值也要知道）。默认都发射；内部按请求
-    /// 分派的复合 op（prefill / decode 二选一）要覆盖它，和 eval 的分派一致。
+    /// When the predicate holds, whether slot number `slot` in `compile`'s order really launches in this iteration (for timelines
+    /// and the export, which need it without evaluating). True by default; a composite op that dispatches by request (prefill or
+    /// decode) overrides it to match its eval.
     fn launches_slot(&self, _batch: &IterationBatch, _slot: usize) -> bool {
         true
     }
-    /// 这个 op 在选中的 backend 上从不发射，读它输出的 op 直接读它的第一个输入（例如 chunk kernel 自己做 sigmoid）。
+    /// The op never launches on the selected backend, and readers of its output read its first input instead (such as when the
+    /// chunk kernel does the sigmoid itself).
     fn forwards_input(&self) -> bool {
         false
     }
-    /// 第 `slot` 个 slot 发射的每一次 launch。`None`（默认）：正好一次，Input 就是 slot 记录的那个。一个 slot 汇总几次发射
-    /// （按请求 / 分块求和，或 `Scale{n}`）的 op 要覆盖它；只在 `launches_slot` 为真时问。
+    /// Every launch of slot number `slot`. `None` (default): exactly one, with the Input the slot records. An op whose slot sums
+    /// several launches (over requests / chunks, or `Scale{n}`) overrides it. Asked only when `launches_slot` is true.
     fn slot_launches(&self, _batch: &IterationBatch, _slot: usize) -> Option<SlotLaunches> {
         None
     }
-    /// 一个 slot 的一次发射在操作数之外要的内存，照引擎源码按 backend 写。空列表：读过源码，确实没有；`None`（默认）：不知道。
-    /// 只问 `launches_slot` 为真的 slot；计价不读它。
+    /// The memory one launch of a slot needs beside its operands, written per backend from the engine source. An empty list: the source was
+    /// read and it needs none; `None` (default): unknown. Asked only for slots whose `launches_slot` is true; pricing does not read it.
     fn workspace(&self, _query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
         None
     }
 }
 
-/// 单 kernel 的 op 写一个 slot：active 时查 L1，否则写零；Input 都记录。
+/// Writes the slot of a single-kernel op: queries L1 when active, else writes zero; the Input is recorded either way.
 pub fn eval_atomic_op<K: Probe>(kernel: &K, input: K::Input, active: bool, evaluator: &mut Evaluator)
 where
     K::Input: Into<SlotInput>,

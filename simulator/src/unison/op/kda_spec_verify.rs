@@ -1,9 +1,11 @@
-//! 投机验证下的 KDA attention：decode 请求每个带固定 verify 行数，prefill 请求打包成一次 varlen 发射。
+//! KDA attention under speculative verify: decode requests have a fixed verify row count; prefill requests are packed into one
+//! varlen launch.
 //!
-//! 和 `kda.rs` 里普通解码的签名不同在于：两类请求各走各的 kernel，每个 kernel 只看自己那类请求，
-//! 没有那类请求的迭代写零。RecoverSSM 验证每请求只读一次状态，接受几行之后由 [`kda_recoverssm_commit`] 把它们折进状态；短卷积可以单独发射，
-//! 也可以和验证合成一次（[`kda_recoverssm_conv_verify`]）。逐位置存状态的递推验证见
-//! [`kda_recurrent_decode`](crate::unison::op::kda_recurrent_decode)。verify 行数是录制时的常数：引擎按 `1 + draft 数` 发射，个别请求实际验证的行更少时也一样。
+//! Unlike plain decode in `kda.rs`, each kind of request has its own kernel, which writes zero in an iteration without that kind.
+//! RecoverSSM verify reads each request's state once; [`kda_recoverssm_commit`] later folds the accepted rows into the state. The short
+//! convolution launches on its own or fused with verify ([`kda_recoverssm_conv_verify`]). Recurrent verify, which stores the state at every
+//! position, is [`kda_recurrent_decode`](crate::unison::op::kda_recurrent_decode). The verify row count is a constant of the recording: the
+//! engine launches `1 + draft count` rows even when a request verifies fewer.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::gdn_causal_conv_prefill::launches_per_sequence;
@@ -19,11 +21,11 @@ use crate::unison::op::kda::{state_heads, KdaDecay, ShortConvWeight};
 use crate::unison::op::math::OpMath;
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
 
-// ───────────────────────── 因果卷积 ─────────────────────────
+// ───────────────────────── Causal convolution ─────────────────────────
 
-/// prefill 请求的因果卷积 → L1 `gdn_causal_conv_prefill`：打包成一条序列一次发射（batch 1，序列长 = 全部 prefill token）；backend 逐序列
-/// 发射时是每个序列一次的和。
-/// 结果写进 output（卷积输出里 prefill 的行）。初始窗口按激活的 dtype 拼进输入，所以 state_dtype 就是激活的 dtype。
+/// The prefill requests' causal convolution → L1 `gdn_causal_conv_prefill`: packed into one sequence and one launch (batch 1, sequence
+/// length = all prefill tokens), or the sum of one launch per sequence when the backend launches per sequence. Writes `output`, the prefill
+/// rows of the convolution output. The initial window is concatenated to the input in the activation's dtype, so state_dtype is that dtype.
 pub fn short_conv_packed_prefill(name: &str, input: Tensor, conv: &ShortConvWeight, output: Tensor, kernel_size: Dim) {
     let input_info = dsl::tensor_info(input);
     conv.check(name, input_info.last_fixed_dimension(), &kernel_size);
@@ -56,7 +58,7 @@ impl OpDescription for ShortConvPackedPrefillOpDescription {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<GdnCausalConvPrefillSpec>(call_name, config.compute_dtype())?;
         let kernel = GdnCausalConvPrefillKernel::build(name.clone(), config, bridge)?;
-        // 覆盖之后的候选 backend 决定发射方式，不一致时报错（同 `kda.rs` 的短卷积）。
+        // The candidate backends after overrides decide how it launches; a disagreement is an error (as in `kda.rs`).
         let backends = kernel.config.backends.clone();
         let per_sequence = launches_per_sequence(backends[0]);
         if backends.iter().any(|backend| launches_per_sequence(backend) != per_sequence) {
@@ -94,10 +96,10 @@ impl BuiltOp for BuiltShortConvPackedPrefillOp {
     }
 }
 
-// ───────────────────────── 递推 ─────────────────────────
+// ───────────────────────── Recurrence ─────────────────────────
 
-/// decode 请求的递推验证 → L1 `kda_recoverssm_verify`：每请求从 state 起跑 verify_width 行，不提交状态。
-/// qkv: [rows, 3·heads·head_dim]。返回 [rows, heads·head_dim]，prefill 的行由 [`kda_packed_prefill`] 写进同一个输出。
+/// The decode requests' recurrent verify → L1 `kda_recoverssm_verify`: verify_width rows per request from `state`, which is not committed.
+/// qkv: [rows, 3·heads·head_dim]. Returns [rows, heads·head_dim]; [`kda_packed_prefill`] writes the prefill rows of the same output.
 #[allow(clippy::too_many_arguments)]
 pub fn kda_recoverssm_verify(name: &str, qkv: Tensor, beta: Tensor, gate: Tensor, decay: &KdaDecay, state: Tensor, heads: Dim, head_dim: Dim, verify_width: u32) -> Tensor {
     decay.check(name, &heads, &head_dim);
@@ -152,8 +154,8 @@ impl BuiltOp for BuiltKdaRecoverSsmVerifyOp {
     }
 }
 
-/// 短卷积 + RecoverSSM 验证一次发射 → L1 `kda_recoverssm_conv_verify`。qkv 是卷积前的 [rows, 3·heads·head_dim]；
-/// 返回 [rows, heads·head_dim]。
+/// Short convolution and RecoverSSM verify in one launch → L1 `kda_recoverssm_conv_verify`. qkv is the [rows, 3·heads·head_dim]
+/// before the convolution. Returns [rows, heads·head_dim].
 #[allow(clippy::too_many_arguments)]
 pub fn kda_recoverssm_conv_verify(name: &str, qkv: Tensor, beta: Tensor, gate: Tensor, decay: &KdaDecay, state: Tensor, conv: &ShortConvWeight, conv_state: Tensor, verify_width: u32) -> Tensor {
     let (num_heads, head_dim) = state_heads(name, state);
@@ -211,8 +213,8 @@ impl BuiltOp for BuiltKdaRecoverSsmConvVerifyOp {
     }
 }
 
-/// 把每个 decode 请求接受的那几行折进递推状态 → L1 `kda_recoverssm_commit`：states 是同一个 cache 组的各层，一次发射全部提交。
-/// 按当前批次的 (decode 请求数, 平均接受行数) 计价；没有 decode 时写零，平均记 1。
+/// Folds each decode request's accepted rows into the recurrent state → L1 `kda_recoverssm_commit`: one launch for all layers of a cache
+/// group (`states`). Priced by the batch's (decode requests, mean accepted rows); without decode it writes zero and records the mean as 1.
 pub fn kda_recoverssm_commit(name: &str, states: &[Tensor], activation_dtype: DType, verify_width: u32) {
     let (num_heads, head_dim) = state_heads(name, states[0]);
     for &state in states {
@@ -266,8 +268,8 @@ impl BuiltOp for BuiltKdaRecoverSsmCommitOp {
     }
 }
 
-/// prefill 请求的分块递推 → L1 `kda_chunk_prefill`，只含 prefill 的 token（decode 走 [`kda_recoverssm_verify`]，
-/// 所以 num_decode_sequences = 0）。结果写进 output，原地更新 state。
+/// The prefill requests' chunked recurrence → L1 `kda_chunk_prefill`, with prefill tokens only (decode uses
+/// [`kda_recoverssm_verify`], so num_decode_sequences = 0). Writes `output` and updates `state` in place.
 #[allow(clippy::too_many_arguments)]
 pub fn kda_packed_prefill(name: &str, qkv: Tensor, beta: Tensor, gate: Tensor, decay: &KdaDecay, state: Tensor, output: Tensor, heads: Dim, head_dim: Dim) {
     decay.check(name, &heads, &head_dim);
@@ -323,4 +325,4 @@ impl BuiltOp for BuiltKdaPackedPrefillOp {
     }
 }
 
-// ───────────────────────── 门控输出 norm ─────────────────────────
+// ───────────────────────── Gated output norm ─────────────────────────

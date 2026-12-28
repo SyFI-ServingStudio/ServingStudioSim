@@ -1,12 +1,10 @@
-//! MiniMax-M4：`arch/minimax_m4_ep_moe_dspark.rs` 的 DSL 版本，建模逐项照搬（各 kernel 的取舍和出处见原 arch 和它的 worklet 的文档）。
+//! MiniMax-M4 (the MSA v2 release, see `model/config/minimax_m4.README.md`), target alone or with the DSpark block proposer.
 //!
-//! 一份网络（[`model`]）覆盖这个 arch 的全部 attention 放法（[`AttentionPlacement`]）和 target-only / DSpark 两种解码：
-//! 引擎规则在 [`batch`]，attention 在 [`attention`]，dense FFN 和 MegaMoE 在 [`ffn`]，draft 在 [`dspark_draft`](super::dspark_draft)。
+//! One network ([`model`]) covers every attention placement ([`AttentionPlacement`]) and both decoding modes. The engine rules are in
+//! [`batch`], attention in [`attention`], the dense FFN and MegaMoE in [`ffn`], the draft in [`dspark_draft`](super::dspark_draft).
 //!
-//! 与原 arch 的差别（计价相同，除非另说）：
-//! - 层折叠由 [`LayerFolding`] 决定：原 arch 把第 0 层单列，`AllIdentical` 把它和其余 dense 层合成一组；
-//! - 原 arch 的 attention / dense FFN 比较融合与分开的 kernel 时不看缺覆盖，这里统一用 `op::fastest`，缺行的路不能赢。
-//!   只在 profile.db 缺行时不同；
+//! - [`LayerFolding`] decides how layers fold; `AllIdentical` puts layer 0 in one group with the other dense layers.
+//! - `op::fastest` chooses between fused and separate kernels; a path with a missing row in profile.db cannot win.
 //! - with the K/V cache in host memory ([`host_kv`]), a step that also read prefixes from the host tiers under TP is rejected.
 
 pub(crate) mod attention;
@@ -52,8 +50,8 @@ use self::batch::BatchRules;
 use self::host_kv::HostKv;
 use self::model::{Deployment, MinimaxM4};
 
-/// 部署：每个 kernel 的候选 backend，取自 `parallel.backends`，其余是原 arch 写死的值。
-/// `samples`：录的这段层后面有采样（流水线只有最后一个 stage 有）。
+/// Candidate backends of each kernel: from `parallel.backends`, the rest hard-coded here.
+/// `samples`: whether sampling follows the recorded layers (in a pipeline, only in the last stage).
 fn backend_defaults(parallel: &MinimaxM4Parallel, samples: bool) -> BackendDefaults {
     let backends = &parallel.backends;
     let mut defaults = BackendDefaults::new()
@@ -74,7 +72,7 @@ fn backend_defaults(parallel: &MinimaxM4Parallel, samples: bool) -> BackendDefau
         .kind::<FusedBlockIndexerPrefillSpec>(&["persistent_tiles", "msa2_official_q4kv4"])
         .kind::<DeepSelectTopkSpec>(&backends.candidate_topk)
         .call("attn_prefill", &backends.sparse_attn_prefill)
-        // 单 rank 投影组的 in_norm；MoE 的 post_norm 在 MoE 的 kernel 里按 kind 取。
+        // For the in_norm of a single-rank projection group and the MoE's post_norm.
         .kind::<RmsNormMxfp8Spec>(&backends.post_norm_nvfp4)
         .kind::<MegaGateSpec>(&backends.mega_gate)
         .kind::<MegaMoeSpec>(&backends.mega_moe_nvfp4)
@@ -100,7 +98,7 @@ fn backend_defaults(parallel: &MinimaxM4Parallel, samples: bool) -> BackendDefau
     defaults
 }
 
-/// 编译好的 M4。draft_tokens = 0 时走 [`IterwiseUnifiedModel`]，否则走 [`SpeculativeUnifiedModel`]。
+/// The compiled M4. Runs as [`IterwiseUnifiedModel`] when draft_tokens = 0, otherwise as [`SpeculativeUnifiedModel`].
 pub struct UnisonMinimaxM4Model {
     pub name: String,
     rules: BatchRules,
@@ -147,7 +145,7 @@ pub fn build(name: String, model: &MinimaxM4ModelCfg, draft_config: &DsparkConfi
     Ok(UnisonMinimaxM4Model { name, rules, kv_cache_layout, host_kv, weights, forward })
 }
 
-/// 录制并编译网络的一段层：第 0 层前面的 embedding、最后一层后面的采样和 draft 跟着它们的层走。
+/// Records and compiles a range of layers: the embedding goes with layer 0, sampling and the draft with the last layer.
 #[allow(clippy::too_many_arguments)]
 fn compile_layers(name: &str, deployment: &Deployment, draft_config: &DsparkConfig, demand: &ExpertDemand, layers: Range<u32>, kv_cache_layout: &KvCacheLayout,
     folding: LayerFolding, bridge: &PerfApiBridge) -> Result<CompiledProgram, BuildError> {
@@ -166,7 +164,7 @@ fn compile_layers(name: &str, deployment: &Deployment, draft_config: &DsparkConf
     CompiledProgram::build(&recording, "forward", name, folding, &backend_defaults(parallel, samples), bridge)
 }
 
-/// 拒绝的部署与原 arch 的 `build` 相同。
+/// Rejects deployments the model cannot run.
 fn check_deployment(model: &MinimaxM4ModelCfg, draft: &DsparkConfig, parallel: &MinimaxM4Parallel, demand: &ExpertDemand) -> Result<(), String> {
     let (tp, dp) = (u32::from(parallel.tp_size), u32::from(parallel.dp_size));
     if tp == 0 || dp == 0 {
@@ -181,7 +179,7 @@ fn check_deployment(model: &MinimaxM4ModelCfg, draft: &DsparkConfig, parallel: &
             if dp != 1 || tp < 2 {
                 return Err(format!("decode context parallelism shards attention over one group of >= 2 ranks, got tp {tp} x dp {dp}"));
             }
-            // 每个 rank 只存自己的 index 块：每个 rank 写全部新 key 的一体 prologue 不是这个布局。
+            // Each rank stores only its own index blocks; the fused prologue writes every new key on every rank, which does not fit.
             if parallel.attention_prologue == AttentionPrologue::Fused {
                 return Err("attention_prologue = fused is not available with attention_placement = dcp".into());
             }
@@ -213,7 +211,7 @@ fn check_deployment(model: &MinimaxM4ModelCfg, draft: &DsparkConfig, parallel: &
     check_draft(draft, parallel.draft_tokens, tp)
 }
 
-/// 普通解码写成 draft_tokens = 0 的投机输入：每个 decode 请求一行。
+/// Plain decoding as a speculative input with draft_tokens = 0: one row per decode request.
 fn without_drafts(input: &UnifiedArchInput) -> SpeculativeArchInput {
     let groups = input.groups.iter()
         .map(|group| SpeculativeArchGroupInput {
@@ -261,7 +259,7 @@ impl IterwiseUnifiedModel for UnisonMinimaxM4Model {
         self.rules.parallel.prefix_redistribution()
     }
 
-    /// 选块的上限和填满的 index 窗口让必要工作量随每个请求的上下文变化。
+    /// The cap on selected blocks and the filled index windows make the necessary work depend on each request's context.
     fn logs_decode_kv_lens(&self) -> bool {
         true
     }
@@ -317,7 +315,7 @@ impl SpeculativeUnifiedModel for UnisonMinimaxM4Model {
         self.kv_cache_layout.clone()
     }
 
-    /// PD 的 decode 收上下文时，draft 的滑窗是它自己建的一份固定状态（prefill 不送），按每个请求一整窗算。
+    /// A PD decode receiver builds the draft's sliding window itself (prefill does not send it): one full window per request.
     fn handoff_receiver_layout(&self) -> KvCacheLayout {
         let mut layout = self.kv_cache_layout.clone();
         if let Some(host_kv) = &self.host_kv {

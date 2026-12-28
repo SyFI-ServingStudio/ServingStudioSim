@@ -1,5 +1,5 @@
-//! GLM-5.3-Flash 训练（FSDP + CP + EP，第一版），每 rank 的视角。入口和部署在 `model.rs`，子层在 `kda.rs`、`dsa.rs`、
-//! `ffn.rs`，FSDP 分片在 `sharding.rs`。
+//! GLM-5.3-Flash training (FSDP + CP + EP), as one rank sees it. Entry point and deployment in `model.rs`, sublayers in `kda.rs`, `dsa.rs`
+//! and `ffn.rs`, FSDP shards in `sharding.rs`.
 
 mod dsa;
 mod ffn;

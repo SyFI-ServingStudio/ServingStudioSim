@@ -1,12 +1,12 @@
-//! `grouped_gemm_wgrad`：MoE 专家权重的梯度，每个本地专家一个 weight_grad[n, k] (fp32) = output_gradᵀ · input，
-//! 归约维是这个专家分到的行数（token-expert 分配数）。
+//! `grouped_gemm_wgrad`: gradients of the MoE expert weights, one weight_grad[n, k] (fp32) = output_gradᵀ · input per local
+//! expert. The reduction dimension is the number of rows routed to that expert (its token-expert assignments).
 //!
-//! 训练 kernel（TorchTitan / Megatron 的 grouped GEMM backward）。Rust 侧先定契约：Python 的 `GroupedGemmWgradArgs`
-//! 以后照这里的 payload 字段（backend, n, k, dtype, num_local_experts, per_group_batches）实现 runner。
+//! A training kernel (the grouped GEMM backward of TorchTitan / Megatron). The payload fields (backend, n, k, dtype,
+//! num_local_experts, per_group_batches) match the Python `GroupedGemmWgradArgs`.
 //!
-//! 与 forward 的 `grouped_gemm` 同一套分布敏感的写法：本 rank 专家的负载分布 `local_ppm` 是 Config 的身份，
-//! 运行时只扫一个标量 `global_expert_selections`（EP 组里全部 token × top_k），enumerate 时按 `local_ppm`
-//! 切成每个专家的行数。不同在于每个专家的行数是内维（输出大小固定为 num_local_experts × n × k）。
+//! Load is modeled as in the forward's `grouped_gemm`: this rank's distribution `local_ppm` is part of the Config identity, the
+//! only swept input is `global_expert_selections` (all tokens in the EP group × top_k), and enumerate splits it into rows per
+//! expert by `local_ppm`. Here the rows are the inner dimension, so the output stays num_local_experts × n × k.
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::CacheKind;
@@ -20,19 +20,19 @@ pub struct GroupedGemmWgradKernelConfig {
     #[serde(deserialize_with = "de_backends")]
     pub backends: Vec<&'static str>,
     pub gpu_name: String,
-    /// forward 专家 gemm 的输出宽度（专家 weight 的行数）。
+    /// Output width of the forward expert gemm (rows of an expert's weight).
     pub n: Dim,
-    /// forward 专家 gemm 的输入宽度（专家 weight 的列数）。
+    /// Input width of the forward expert gemm (columns of an expert's weight).
     pub k: Dim,
     #[compute_dtype]
     pub dtype: DType,
-    /// 本 rank 本地专家的负载分布（全局分布的一段，`len` = 本地专家数）。同 `grouped_gemm`。
+    /// Load distribution over this rank's experts: a slice of the global one, `len` = local experts. As in `grouped_gemm`.
     pub local_ppm: Vec<u32>,
 }
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
 pub struct GroupedGemmWgradKernelInput {
-    /// EP 组里全部 token-expert 分配数（全部 token × top_k）。
+    /// Token-expert assignments in the whole EP group (all tokens × top_k).
     pub global_expert_selections: u32,
 }
 
@@ -45,7 +45,7 @@ impl KernelSpec for GroupedGemmWgradSpec {
     const KIND: KernelKind = "grouped_gemm_wgrad";
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        // 训练的一个 micro-batch 在 EP 组里有几十万到几百万次分配：token 轴之上再接 2^13 .. 2^23。
+        // A training micro-batch has hundreds of thousands to millions of assignments per EP group: 2^13 .. 2^23 above the token axis.
         SweepGrid::new(vec![Axis::chain([Axis::token_axis(), Axis::pow2(13, 23)])])
     }
 
@@ -105,7 +105,7 @@ mod tests {
         assert!(matches!(SlotInput::from(input), SlotInput::GroupedGemmWgrad(_)));
     }
 
-    /// 线上字段是给 Python `GroupedGemmWgradArgs` 的契约。
+    /// These payload fields are the contract with the Python `GroupedGemmWgradArgs`.
     #[test]
     fn enumerate_emits_contract_fields_and_per_expert_rows() {
         let config = config();

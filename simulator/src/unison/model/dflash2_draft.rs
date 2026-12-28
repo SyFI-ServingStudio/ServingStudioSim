@@ -1,15 +1,14 @@
-//! DFlash2 块并行 proposer（`arch/glm53_vllm_nvfp4_dsa_moe_dflash2.rs` 的 `Dflash2DraftStage`）的 DSL 版本，一个 TP rank 的视角。
+//! The DFlash2 block-parallel proposer, as one TP rank sees it.
 //!
-//! 一次前向算完整块：每个请求 1 个 bonus 位置加 draft_tokens 个待填位置，一起对自己的上下文做非因果 attention。三段：
-//! - context KV：target 这一迭代的全部行，取几层的 hidden 投影成每个 draft 层的 key / value 写进 draft cache；
-//! - num_draft_layers 个相同的层，在每请求 draft_tokens + 1 行上跑；
-//! - selector：在 draft 位置上选候选，算相邻位置候选之间的转移分数。
+//! One forward computes a whole block: each request's bonus position plus draft_tokens open positions attend, non-causally, to its context:
+//! - context KV: from all of the target's rows this iteration, several layers' hidden states become every draft layer's key / value;
+//! - num_draft_layers identical layers, on draft_tokens + 1 rows per request;
+//! - selector: picks candidates at the draft positions and scores transitions between candidates of adjacent positions.
 //!
-//! 三段的行数不同，由部署在每个 rank 的批次里给三个 named batch（[`draft_batches`]）。
-//!
-//! draft 按 TP 切头数、FFN 宽度和词表，两个子层末尾各一次 all-reduce；TP 1 时没有。target 按 DP 切时各 rank 同时跑自己的整个 draft，
-//! 这一段的墙钟是最慢的 rank，所以一个 `per_rank` 区域盖住全部层；TP 时各 rank 完全相同，只录一份。draft 有几个 kind 用的 backend 与
-//! target 不同，部署表里按 draft 的调用名给（[`Dflash2Draft::add_backends`]）。
+//! These have different row counts, so the deployment gives each rank's batch three named batches ([`draft_batches`]). TP splits heads,
+//! FFN width and vocabulary, with an all-reduce after each sublayer (none at TP 1). When the target is DP, each rank runs its own draft
+//! and the slowest sets the wall time, so one `per_rank` region covers all layers; TP ranks are identical and one is recorded. Some
+//! kinds use other backends than the target's, set by call name ([`Dflash2Draft::add_backends`]).
 
 pub mod checkpoint;
 
@@ -27,17 +26,17 @@ use crate::unison::op::{self, AttentionHeads, CommunicationGroup, BlockGroupedCo
 use crate::unison::model::dflash2_draft::checkpoint::Dflash2Checkpoint;
 
 const DTYPE: DType = DType::Bf16;
-/// 融合的 KV 写入 kernel 按多大的页测的（逐层写入按 cache 的块大小）。
+/// The page size the fused KV-write kernels were measured at (per-layer writes use the cache's block size).
 const FUSED_WRITE_PAGE_TOKENS: u32 = 16;
 
-/// target 这一迭代的全部行。
+/// All of the target's rows this iteration.
 const CONTEXT_BATCH: &str = "draft_context";
-/// 每个请求 draft_tokens + 1 行 query；请求就是这一迭代的全部请求，上下文取它们末尾的长度。
+/// draft_tokens + 1 query rows for each of the iteration's requests; the context is each request's length at the iteration's end.
 const QUERY_BATCH: &str = "draft_query";
-/// 每个请求 draft_tokens 行。
+/// draft_tokens rows per request.
 const SELECTOR_BATCH: &str = "draft_selector";
 
-/// 给一个 rank 的批次加上 draft 三段用的 named batch。
+/// Adds the draft's three named batches to a rank's batch.
 pub fn draft_batches(rank_batch: IterationBatch, group: &SpeculativeArchGroupInput, draft_tokens: u32) -> IterationBatch {
     let scheduled = IterationBatch::from_speculative_group(group);
     let with_rows = |rows: u32| IterationBatch { token_count: rows, padded_token_count: rows, ..scheduled.clone() };
@@ -66,10 +65,10 @@ pub struct Dflash2Draft {
     aux_hidden_fc: Tensor,
     hidden_norm: Tensor,
     fused_kv_proj: Tensor,
-    /// 各层的 k norm 权重 [层数, head_dim]。
+    /// Every layer's k norm weight [layers, head_dim].
     context_k_norm: Tensor,
     layers: Vec<DraftLayer>,
-    /// 最后一层 MLP 之后的归一化。只有卷积收尾融合了归一化的部署计价它（同原 arch）。
+    /// The norm after the last layer's MLP. Priced only when the convolution finish fuses the norm.
     output_norm: Tensor,
     lm_head: Tensor,
     hidden_projection: Tensor,
@@ -86,7 +85,7 @@ pub struct Dflash2Draft {
 }
 
 impl Dflash2Draft {
-    /// tensor_parallel 是切这个 draft 的 rank 组；rank_count 为 1 时不切。
+    /// tensor_parallel is the group of ranks that splits this draft; rank_count 1 does not split it.
     pub fn new(checkpoint: &Dflash2Checkpoint, tensor_parallel: CommunicationGroup, draft_tokens: u32, sliding_window: u32, chain: &Dflash2DraftChain) -> Self {
         let hidden = Dim::param("dflash2_hidden", checkpoint.hidden_dim);
         let per_rank = |name: &'static str, value: u32| Dim::param(name, value) / Dim::param("draft_tp", tensor_parallel.rank_count);
@@ -98,7 +97,7 @@ impl Dflash2Draft {
         let intermediate = per_rank("dflash2_intermediate", checkpoint.intermediate_dim);
         let vocab = per_rank("dflash2_vocab", checkpoint.vocab_size);
         let (query_width, kv_width) = (heads.query_heads.clone() * heads.head_dim.clone(), heads.kv_heads.clone() * heads.head_dim.clone());
-        // 每组通道每个抽头一个系数，准备和收尾两次卷积各一套。
+        // One coefficient per tap per channel group, one set each for the prepare and finish convolutions.
         let conv_coefficients = Dim::lit(2 * checkpoint.conv_taps * (checkpoint.hidden_dim / checkpoint.conv_group_size));
         let weight = |name: &str, shape: Vec<Dim>| dsl::parameter(&format!("dflash2.{name}.weight"), shape, DTYPE);
         Dflash2Draft {
@@ -138,7 +137,7 @@ impl Dflash2Draft {
         }
     }
 
-    /// 一个请求的一个 token 在 draft cache 里的字节（全部层的 key 和 value，全部 TP rank 合计）。
+    /// Bytes per token of one request in the draft cache (key and value of all layers, summed over the TP ranks).
     pub fn kv_bytes_per_token(&self) -> u64 {
         u64::from(self.tensor_parallel.rank_count * self.num_layers() * 2 * self.heads.kv_heads.get() * self.heads.head_dim.get() * self.cache.dtype.size_bytes())
     }
@@ -151,11 +150,11 @@ impl Dflash2Draft {
         self.layers.len() as u32
     }
 
-    /// 往部署的表里加 draft 的 backend。gemm 和 RMSNorm 与 target 同 kind、不同 backend，所以按调用名；其余是 draft 独有的 kind。
+    /// Adds the draft's backends: by call name for gemm and RMSNorm, kinds the target runs on other backends; by kind for draft-only kinds.
     pub fn add_backends(chain: &Dflash2DraftChain, backends: BackendDefaults) -> BackendDefaults {
         let gemms = ["aux_hidden_fc", "fused_kv_proj", "attn_conv_projection", "qkv_proj", "o_proj", "mlp_conv_projection", "gate_up_proj", "down_proj", "lm_head",
             "hidden_projection", "edge_scores"];
-        // 融合了的归一化不单独录，也就没有条目。
+        // A fused norm is not recorded on its own, so it has no entry.
         let mut norms = vec!["hidden_norm"];
         if !chain.context_kv_store {
             norms.push("grouped_k_norm");
@@ -175,9 +174,9 @@ impl Dflash2Draft {
             .kind::<LogitsTopkSpec>(&["flashinfer", "torch"])
     }
 
-    /// 一个 rank 的整个 draft（DP 时在 `dsl::per_rank_with_local_batch` 里调用）。target_hidden 是 target 这一迭代的激活：draft 读它
-    /// 几个中间层的 hidden，这里只表示依赖（存下那几层不单独发射 kernel）。没有请求的 rank 全部写零。
-    /// 返回各候选之间的转移分数。
+    /// One rank's whole draft (called inside `dsl::per_rank_with_local_batch` under DP). target_hidden is the target's activation: the
+    /// draft reads a few middle layers' hidden states, and this only records the dependency (saving them launches no kernel). A rank
+    /// without requests writes zero. Returns the transition scores between candidates.
     pub fn forward(&self, target_hidden: Tensor) -> Tensor {
         let has_rows = BatchPredicate::row_count_at_most(RowCountSource::Tokens, 0).negated();
         let rows = |width: Dim| vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(width)];
@@ -187,13 +186,13 @@ impl Dflash2Draft {
             dsl::when(&has_rows, || self.write_context_kv(aux_hidden));
             aux_hidden
         });
-        // 块的输入：bonus token 和 mask 的 embedding，不单独计价（同原 arch）。
+        // The block's input: embeddings of the bonus token and the masks, not priced.
         let hidden = dsl::on_batch(QUERY_BATCH, || {
             let hidden = op::approximate_view("dflash2.query_embedding", aux_hidden, rows(self.hidden.clone()), DTYPE,
                 Approximation::Undefined("the block starts from the embeddings of the bonus token and the mask tokens; that lookup is not recorded"));
             dsl::when(&has_rows, || (0..self.layers.len()).fold(hidden, |hidden, index| dsl::in_layer(index, || self.draft_layer(index, hidden))))
         });
-        // 每个块少一行：只有要猜的位置选候选。
+        // One row fewer per block: only the positions to guess select candidates.
         dsl::on_batch(SELECTOR_BATCH, || {
             let selected = dsl::view_with_rows(hidden, RowCountSource::Tokens, "dflash2.selected_rows");
             dsl::when(&has_rows, || self.select_candidates(selected))
@@ -203,7 +202,7 @@ impl Dflash2Draft {
     fn write_context_kv(&self, aux_hidden: Tensor) {
         let hidden = op::gemm("dflash2.aux_hidden_fc", aux_hidden, self.aux_hidden_fc.transposed(), GemmOutput::New);
         let hidden = op::rms_norm("dflash2.hidden_norm", hidden, self.hidden_norm, None);
-        // 一次 gemm 算出全部层的 key 和 value。
+        // One gemm computes every layer's key and value.
         let key_value = op::gemm("dflash2.fused_kv_proj", hidden, self.fused_kv_proj.transposed(), GemmOutput::New);
         if self.chain.context_kv_store {
             return op::layered_kv_norm_rope_cache_write("dflash2.layered_store", key_value, self.context_k_norm, self.num_layers(), &self.heads, self.cache.dtype, FUSED_WRITE_PAGE_TOKENS);
@@ -215,7 +214,7 @@ impl Dflash2Draft {
         let parts: Vec<(&str, Dim)> = [("key", kv_width.clone())].into_iter().chain(value_parts.iter().map(|part| (part.as_str(), layer_kv_width.clone()))).collect();
         dsl::define_parts(layer_major, &parts);
         let key = op::per_head_rms_norm("dflash2.grouped_k_norm", dsl::part(layer_major, "key"), self.context_k_norm);
-        // RoPE：读自己和同样大小的 cos/sin、写回自己；profile 的一行是一层的 key。
+        // RoPE reads the key and an equally large cos/sin and writes the key back; one profiled row is one layer's key.
         let layer_key_bytes = layer_kv_width.get() * DTYPE.size_bytes();
         let key = op::elementwise_in_units("dflash2.fused_rope", &[key, key], vec![kv_width], DTYPE, (2 * layer_key_bytes, layer_key_bytes));
         let key_parts: Vec<String> = (0..self.layers.len()).map(|layer| format!("key{layer}")).collect();
@@ -234,10 +233,10 @@ impl Dflash2Draft {
         let layer = &self.layers[index];
         let kv_width = self.heads.kv_heads.clone() * self.heads.head_dim.clone();
         let query_width = self.heads.query_heads.clone() * self.heads.head_dim.clone();
-        // 上一层 MLP 的卷积收尾融合了残差 norm 时，这里就不再单独发射。
+        // When the previous layer's MLP convolution finish fuses the residual norm, it does not launch here.
         let normed = if self.chain.conv_residual_norm { residual } else { op::residual_rms_norm("dflash2.input_add_rms_norm", residual, residual, layer.input_norm) };
 
-        // attention 子层，两头各一次分组卷积；卷积系数由 projection 从输入算出。
+        // The attention sublayer, a grouped convolution at each end; a projection computes the coefficients from the input.
         let coefficients = op::gemm("dflash2.attn_conv_projection", normed, layer.attn_conv_projection.transposed(), GemmOutput::New);
         let mixed = self.grouped_conv("attn_conv_prepare", normed);
         let qkv = op::gemm("dflash2.qkv_proj", mixed, layer.qkv_proj.transposed(), GemmOutput::New);
@@ -248,19 +247,19 @@ impl Dflash2Draft {
         } else {
             let query = op::per_head_rms_norm("dflash2.q_norm", dsl::part(qkv, "query"), layer.q_norm);
             let key = op::per_head_rms_norm("dflash2.k_norm", dsl::part(qkv, "key"), layer.k_norm);
-            // 每行读 query、key 和同样宽的 cos / sin。
+            // Each row reads query, key, and cos / sin of the same width.
             let rotated = op::elementwise("dflash2.rope", &[query, key, query, key], vec![query_width.clone() + kv_width.clone()], DTYPE);
             dsl::define_parts(rotated, &[("query", query_width), ("key", kv_width)]);
-            // 每个块把自己的 key / value 也写进 cache，attention 从 cache 里读。
+            // Each block writes its own key / value to the cache too, and attention reads them there.
             self.append_kv("dflash2.query_kv_append", dsl::part(rotated, "key"), dsl::part(qkv, "value"));
-            // FA4 读 fp8 的 query；那次量化原 arch 不计价。
+            // FA4 reads an fp8 query; that quantization is not priced.
             op::approximate_dtype("dflash2.attention_query", dsl::part(rotated, "query"), attention_dtype, Approximation::PriceOnly("the quantization of the query is not priced"))
         };
         let attended = self.block_attention(query);
         let output = self.reduce("attn_all_reduce", op::gemm("dflash2.o_proj", attended, layer.o_proj.transposed(), GemmOutput::New));
         let normed = self.conv_finish("attn_conv_finish", output, coefficients, residual, layer.post_attn_norm, Some("post_attn_add_rms_norm"));
 
-        // MLP 子层，同样两头各一次卷积。
+        // The MLP sublayer, also with a convolution at each end.
         let coefficients = op::gemm("dflash2.mlp_conv_projection", normed, layer.mlp_conv_projection.transposed(), GemmOutput::New);
         let mixed = self.grouped_conv("mlp_conv_prepare", normed);
         let gate_up = op::gemm("dflash2.gate_up_proj", mixed, layer.gate_up_proj.transposed(), GemmOutput::New);
@@ -274,13 +273,13 @@ impl Dflash2Draft {
         if self.tensor_parallel.rank_count == 1 { partial } else { op::all_reduce(&format!("dflash2.{name}"), partial, self.tensor_parallel) }
     }
 
-    /// 块内的分组卷积按字节占位：每行读 taps 行、写一行。系数很窄，不计。
+    /// The grouped convolution in a block, a byte placeholder: each row reads taps rows, writes one; the narrow coefficients are left out.
     fn grouped_conv(&self, name: &str, input: Tensor) -> Tensor {
         op::elementwise(&format!("dflash2.{name}"), &vec![input; self.conv.taps as usize], vec![self.hidden.clone()], DTYPE)
     }
 
-    /// 子层输出的卷积收尾，加进残差后用 norm_weight 归一化。不融合时归一化是 separate_norm 那次发射；None：在下一层开头做
-    /// （`input_add_rms_norm`）。
+    /// The convolution finish of a sublayer's output, then added to the residual and normalized with norm_weight. Unfused, the norm is
+    /// the separate_norm launch; None means the next layer does it at its start (`input_add_rms_norm`).
     fn conv_finish(&self, name: &str, output: Tensor, coefficients: Tensor, residual: Tensor, norm_weight: Tensor, separate_norm: Option<&str>) -> Tensor {
         if self.chain.conv_residual_norm {
             return op::grouped_conv_residual_rms_norm(&format!("dflash2.{name}_residual_norm"), output, coefficients, residual, norm_weight, self.conv);
@@ -289,7 +288,7 @@ impl Dflash2Draft {
         separate_norm.map_or(output, |norm_name| op::residual_rms_norm(&format!("dflash2.{norm_name}"), output, residual, norm_weight))
     }
 
-    /// 整个批次一次发射。引擎对请求多的批次换一个 backend 时，两个各占一个 slot，按请求数二选一。
+    /// One launch for the whole batch. If the engine changes backend for many requests, each has a slot and the request count picks one.
     fn block_attention(&self, query: Tensor) -> Tensor {
         let attention = |name: &str| op::sliding_window_block_attention(name, &[query], &self.heads, self.chain.attention.dtype(), DTYPE,
             self.conv.block_len, self.sliding_window, BlockQueryKv::ContextPerRequest);
@@ -311,7 +310,7 @@ impl Dflash2Draft {
         };
         let candidates = match self.chain.topk.small_rows() {
             None => topk("dflash2.candidate_topk"),
-            // 行数少时引擎用另一个 kernel。
+            // The engine uses another kernel when there are few rows.
             Some((max_rows, small_backends)) => {
                 let small = BatchPredicate::row_count_at_most(RowCountSource::Tokens, max_rows);
                 op::fastest("dflash2.candidate_topk_by_rows", vec![
@@ -321,7 +320,7 @@ impl Dflash2Draft {
                 ])
             }
         };
-        // 每个 rank 只在自己那段词表里选；各 rank 的候选收到一起（那次 all-gather 原 arch 不计）再选一次。
+        // Each rank selects within its vocabulary shard; the candidates are gathered (that all-gather is not priced) and selected again.
         let candidate_ids = if self.tensor_parallel.rank_count == 1 { candidates[1] } else {
             let gathered = op::approximate_view("dflash2.gathered_candidates", candidates[0],
                 vec![dsl::tensor_info(candidates[0]).shape[0].clone(), Extent::Fixed(Dim::lit(top_k * self.tensor_parallel.rank_count))], DTYPE,
@@ -329,7 +328,7 @@ impl Dflash2Draft {
             op::logits_topk("dflash2.candidate_topk_merge", gathered, top_k).1
         };
         let projected = op::gemm("dflash2.hidden_projection", hidden, self.hidden_projection.transposed(), GemmOutput::New);
-        // 每个候选取前驱、后继两行码本，每行 rank 宽。读写的字节数相同。
+        // Each candidate reads two codebook rows, predecessor and successor, each rank wide. As many bytes are written as read.
         let codebook_row = Dim::lit(2 * top_k * rank);
         let row_bytes = codebook_row.clone() * DTYPE.size_bytes();
         let gathered = op::elementwise_with_bytes("dflash2.codebook_gather", &[candidate_ids], projected.shape()[0].row_count_source(), row_bytes.clone(), row_bytes, codebook_row, DTYPE);

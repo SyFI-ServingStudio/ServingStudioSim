@@ -1,4 +1,4 @@
-//! 投机解码 draft 模型的 op：整块 query 一次发射的滑窗 attention，和 DSpark 的 Markov 头。
+//! Ops of speculative decoding's draft models: sliding-window attention with a whole query block in one launch, and DSpark's Markov head.
 
 use crate::unison::op::compound::dspark_markov_step::{DsparkMarkovStepConfig, DsparkMarkovStepInput, DsparkMarkovStepOp};
 use crate::timing::bridge::DType;
@@ -12,20 +12,22 @@ use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{BuiltOp, OpDescription};
 use crate::unison::op::AttentionHeads;
 
-/// 块 attention 的一块 query 看多长的 KV。
+/// How long a KV one query block of the block attention sees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockQueryKv {
-    /// 平均上下文（向下取整）截到滑窗，再加整块自己；Input 记这次发射。
+    /// The mean context (rounded down) clipped to the sliding window, plus the whole block; the Input records this launch.
     MeanContextAndBlock,
-    /// 每个请求的上下文各自截到滑窗，取平均（向上取整），块自己已在上下文里或不算；Input 记每个请求的矩形。
+    /// Each request's context clipped to the sliding window, then averaged (rounded up); the block is already in the context or
+    /// not counted. The Input records each request's rectangle.
     ContextPerRequest,
 }
 
-/// draft 的块 attention → L1 `flashinfer_attn_rect`：每个请求（prefill 的和 decode 的）block_len 个 query 行，对自己的上下文加整块做非因果
-/// attention，整个批次一次发射。请求的上下文是这一步之后目标模型的长度，KV 长见 [`BlockQueryKv`]。没有请求时写零。
+/// The draft's block attention → L1 `flashinfer_attn_rect`: each request (prefill and decode) has block_len query rows that
+/// attend non-causally to its context plus the whole block, one launch per batch. A request's context is the target model's
+/// length after this step; [`BlockQueryKv`] gives the KV length. Writes zero without requests.
 ///
-/// reads 的第一个是 query（给行数）；key / value 不从 cache 里读时跟在后面。cache_dtype 是 kernel 里 query 和 KV 的 dtype。
-/// 返回 [rows, query_heads·head_dim] 的 output_dtype。
+/// reads starts with query (which gives the row count), followed by key / value when they are not read from the cache.
+/// cache_dtype is the dtype of query and KV in the kernel. Returns [rows, query_heads·head_dim] in output_dtype.
 #[allow(clippy::too_many_arguments)]
 pub fn sliding_window_block_attention(name: &str, reads: &[Tensor], heads: &AttentionHeads, cache_dtype: DType, output_dtype: DType, block_len: u32,
     sliding_window: u32, kv: BlockQueryKv) -> Tensor {
@@ -109,9 +111,9 @@ impl BuiltOp for BuiltSlidingWindowBlockAttentionOp {
     }
 }
 
-/// DSpark 的 Markov 头 → 现有复合 L2 op `DsparkMarkovStepOp`（gather、w2 gemm、加 bias、argmax 四个 slot）。
-/// 位置之间有数据依赖，step_count 步串行、每步每请求一行，编成 `Scale{step_count}`。
-/// w1: [vocab, rank]，w2: [vocab, rank]。返回 draft 出的 token id。
+/// DSpark's Markov head → the composite L2 op `DsparkMarkovStepOp` (four slots: gather, w2 GEMM, bias add, argmax). Positions
+/// depend on each other's data, so step_count steps run serially with one row per request each, compiled to `Scale{step_count}`.
+/// w1: [vocab, rank], w2: [vocab, rank]. Returns the drafted token IDs.
 pub fn dspark_markov_steps(name: &str, base_logits: Tensor, w1: Tensor, w2: Tensor, step_count: u32) -> Tensor {
     let w2_info = dsl::tensor_info(w2);
     let [vocab_size, markov_rank] = [w2_info.shape[0].fixed().get(), w2_info.shape[1].fixed().get()];
@@ -131,7 +133,7 @@ impl OpDescription for DsparkMarkovStepsOpDescription {
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut config = self.config.clone();
-        // w2 是 bf16 gemm，其余三个是字节占位。
+        // w2 is a bf16 GEMM; the other three are byte placeholders.
         config.gemm_backends = backend_defaults.backends_for::<SingleGemmSpec>(call_name, Some(DType::Bf16))?;
         config.elementwise_backends = backend_defaults.backends_for::<ElementwiseSpec>(call_name, None)?;
         Ok(Box::new(BuiltDsparkMarkovStepsOp { step: DsparkMarkovStepOp::build(name, config, bridge)?, step_count: self.step_count }))
@@ -153,7 +155,7 @@ impl BuiltOp for BuiltDsparkMarkovStepsOp {
             self.step.eval(&DsparkMarkovStepInput { num_requests }, evaluator);
             return;
         }
-        // slot 顺序照 `DsparkMarkovStepOp::compile`：gather、w2、加 bias、argmax。
+        // Slot order as in `DsparkMarkovStepOp::compile`: gather, w2, bias add, argmax.
         evaluator.push(LeafMetrics::ZERO, || ElementwiseKernelInput { num_tokens: num_requests }.into());
         evaluator.push(LeafMetrics::ZERO, || SingleGemmKernelInput { m: num_requests }.into());
         evaluator.push(LeafMetrics::ZERO, || ElementwiseKernelInput { num_tokens: num_requests }.into());

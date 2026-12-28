@@ -1,5 +1,5 @@
-//! router logits 之后单独发射的专家选择 → L1`moe_align_block_size`（按专家把行分块）、
-//! `moe_sink_gate_select`（top-k 加常驻的共享专家）。
+//! Expert selection as separate launches after the router logits → L1 `moe_align_block_size` (groups rows into blocks by expert) and
+//! `moe_sink_gate_select` (top-k plus the always-on shared experts).
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::mxfp4_marlin_moe_gemm::marlin_block_size_m;
@@ -11,12 +11,12 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 
-/// 每个专家补齐到几行。
+/// How many rows each expert is padded to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpertBlockRows {
-    /// 引擎定死的行数。
+    /// A row count fixed by the engine.
     Fixed(u32),
-    /// vLLM 的 Marlin GEMM：按这一次的行数算平均每个本地专家分到几行，再选块的大小。
+    /// vLLM's Marlin GEMM: picks the block size from the average rows per local expert at this launch's row count.
     MarlinAverageLoad { local_experts: u32 },
 }
 
@@ -29,7 +29,7 @@ impl ExpertBlockRows {
     }
 }
 
-/// 把每行选中的专家号整理成按专家排好、每个专家补齐到整块的下标，给 grouped GEMM 用。
+/// Turns each row's selected expert IDs into indices ordered by expert, each expert padded to whole blocks, for the grouped GEMM.
 pub fn moe_align_block_size(name: &str, expert_ids: Tensor, num_experts: Dim, block_size: ExpertBlockRows) -> Tensor {
     let info = dsl::tensor_info(expert_ids);
     let op_description = MoeAlignBlockSizeOpDescription {
@@ -41,8 +41,9 @@ pub fn moe_align_block_size(name: &str, expert_ids: Tensor, num_experts: Dim, bl
     dsl::record_op(name, Box::new(op_description), vec![expert_ids], vec![output], vec![])[0]
 }
 
-/// 每个 token 选 top_k 个 routed 专家，另外算 shared_experts 个常驻专家的门。router_logits 每行可以比专家数宽（对齐的列）。
-/// global_scale 是每层一个的输出缩放，score_bias 是选择时加的偏置；没有就是 None。返回 (权重, 专家号)，各 [rows, top_k]。
+/// Selects top_k routed experts per token and also computes the gates of shared_experts always-on experts. A router_logits row
+/// may be wider than the expert count (aligned columns). global_scale is a per-layer output scale and score_bias a bias for
+/// selection; None if the model has none. Returns (weights, expert IDs), each [rows, top_k].
 pub fn moe_sink_gate_select(name: &str, router_logits: Tensor, routed_experts: u32, shared_experts: u32, top_k: u32, score_bias: Option<Tensor>, global_scale: Option<Tensor>)
     -> (Tensor, Tensor) {
     let info = dsl::tensor_info(router_logits);
@@ -66,7 +67,7 @@ pub fn moe_sink_gate_select(name: &str, router_logits: Tensor, routed_experts: u
     record_selection(name, Box::new(op_description), reads, info.row_count_source(), top_k)
 }
 
-/// 专家号是整数，借 Fp32 表示每个 4 字节。
+/// Expert IDs are integers, held as Fp32 for their 4 bytes.
 fn record_selection(name: &str, op_description: Box<dyn OpDescription>, reads: Vec<Tensor>, rows: RowCountSource, top_k: u32) -> (Tensor, Tensor) {
     let shape = vec![Extent::BatchRows(rows), Extent::Fixed(Dim::from(top_k))];
     let output = |part: &str| NewOutput { name: format!("{name}.{part}"), shape: shape.clone(), dtype: DType::Fp32 };

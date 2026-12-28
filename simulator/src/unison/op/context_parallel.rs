@@ -1,7 +1,7 @@
-//! 一个长 prefill 请求拆成几段、各段放到不同 rank 上算（context parallel）时多出来的通信。
+//! Extra communication when one long prefill request is split into segments computed on different ranks (context parallel).
 //!
-//! 一次迭代可以有几个这样的请求，属于不同的 rank（root）。各 root 的收发一个接一个，所以每种通信一个 slot，记各次之和，
-//! Input 记最后一次。
+//! One iteration can have several such requests, owned by different ranks (roots). The roots send and receive one after another, so each
+//! kind of communication is one slot holding the sum; its Input records the last one.
 
 use crate::contract::kv_layout::KvCachePart;
 use crate::common::Fabric;
@@ -17,7 +17,7 @@ use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::kda::state_heads;
 use crate::unison::op::{BuiltOp, CommunicationGroup, ExpertParallelGroup, OpDescription};
 
-/// 按顺序跑几次同一个 kernel，记成一个 slot。没有调用时写零，Input 是 idle。
+/// Runs the same kernel several times in order, recorded as one slot. Without calls it writes zero and the Input is idle.
 fn eval_sequence<K: Probe>(kernel: &K, inputs: impl Iterator<Item = K::Input>, idle: K::Input, active: bool, evaluator: &mut Evaluator)
 where
     K::Input: Into<SlotInput>,
@@ -32,17 +32,18 @@ where
     evaluator.push(total, || last.into());
 }
 
-// ───────────────────────── 行的分发和收回 ─────────────────────────
+// ───────────────────────── Scattering and gathering rows ─────────────────────────
 
-/// root 把请求各段的 hidden 行发给算这些段的 rank → L1 `row_scatter_gather`（NCCL 成组点对点）。
+/// The root sends the hidden rows of a request's segments to the ranks that compute them → L1 `row_scatter_gather` (grouped NCCL p2p).
 ///
-/// 在各 root 的批次上调用：`rank_batches[i]` 是第 i 个 root，它的 `rank_batches` 是其余 rank 按编号排列，`token_count` 是发给
-/// 它的行数。rank_rows 是每个 rank 自己的行；返回每个 rank 要算的行 [output_rows, width]（自己留下的加收到的）。
+/// Call it on the roots' batches: `rank_batches[i]` is the i-th root, whose own `rank_batches` are the other ranks in index order, with
+/// `token_count` the rows sent to each (it keeps the rest). rank_rows is each rank's own rows; returns the rows each computes [output_rows,
+/// width].
 pub fn scatter_rows(name: &str, rank_rows: &[Tensor], output_rows: RowCountSource, group: &ExpertParallelGroup) -> Vec<Tensor> {
     record_scatter_gather(name, rank_rows, output_rows, group, RowScatterGatherDirection::Scatter)
 }
 
-/// [`scatter_rows`] 的反向：各 rank 把算完的行还给 root。
+/// The reverse of [`scatter_rows`]: each rank returns its finished rows to the root.
 pub fn gather_rows(name: &str, rank_rows: &[Tensor], output_rows: RowCountSource, group: &ExpertParallelGroup) -> Vec<Tensor> {
     record_scatter_gather(name, rank_rows, output_rows, group, RowScatterGatherDirection::Gather)
 }
@@ -98,21 +99,22 @@ impl BuiltOp for BuiltRowScatterGatherOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let calls = batch.rank_batches.iter()
             .map(|root| RowScatterGatherKernelInput { peer_tokens: root.rank_batches.iter().map(|peer| peer.token_count).collect() })
-            // 全部段都留在 root 上时不发射。
+            // No launch when every segment stays on the root.
             .filter(|input| input.peer_tokens.iter().any(|&rows| rows > 0));
         eval_sequence(&self.kernel, calls, RowScatterGatherKernelInput { peer_tokens: Vec::new() }, active, evaluator);
     }
 }
 
-// ───────────────────────── 已有前缀的 cache ─────────────────────────
+// ───────────────────────── Cache of an existing prefix ─────────────────────────
 
-/// 每个 root 把请求已有前缀的 cache 广播给其余 rank → L1 `nccl_broadcast`。parts 是要广播的 cache（所有层合成一个 buffer）。
+/// Each root broadcasts the cache of its requests' existing prefix to the other ranks → L1 `nccl_broadcast`. parts is the cache to send
+/// (all layers in one buffer).
 ///
-/// 在各 root 的批次上调用：`rank_batches[i].prefill_chunk_pairs` 是第 i 个 root 的各请求，第一项是其余 rank 还没有的前缀长度
-/// （0 表示都有了）。cache 不在录制里，所以没有读写的张量。
+/// Call it on the roots' batches: `rank_batches[i].prefill_chunk_pairs` holds the i-th root's requests, the first item being the prefix
+/// length the other ranks lack (0: they have it all). The cache is not in the recording, so no tensors are read or written.
 ///
-/// [`broadcast_prefixes`](crate::unison::op::broadcast_prefixes) 是同样的事按另一个 L1 kind（`fixed_collective`）计价，每个请求一次广播；
-/// 这里一个 root 的请求合成一个 buffer。
+/// [`broadcast_prefixes`](crate::unison::op::broadcast_prefixes) does the same priced by another L1 kind (`fixed_collective`), with one
+/// broadcast per request; here a root's requests share one buffer.
 pub fn nccl_broadcast_prefixes(name: &str, parts: &[KvCachePart], group: CommunicationGroup) {
     let description = NcclBroadcastPrefixesOpDescription {
         config: NcclBroadcastKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric },
@@ -160,10 +162,11 @@ impl BuiltOp for BuiltNcclBroadcastPrefixesOp {
     }
 }
 
-// ───────────────────────── KDA 递推状态 ─────────────────────────
+// ───────────────────────── KDA recurrent state ─────────────────────────
 
-/// 各段从零状态算完之后，按段的先后做一次树形扫描，每个 rank 得到自己那段的起始状态 → L1 `kda_cp_state_exchange`。
-/// state 是每请求的递推状态（全部头），exchanges 是这一迭代有几个拆开的请求，每个一次。交换的映射是 fp32。
+/// After the segments are computed from a zero state, a tree scan in segment order gives each rank its segment's starting state → L1
+/// `kda_cp_state_exchange`. state is the per-request recurrent state (all heads); exchanges is the number of split requests in this
+/// iteration, one exchange each. The exchanged maps are fp32.
 pub fn kda_state_scan(name: &str, state: Tensor, exchanges: RowCountSource, group_size: u32) {
     let (num_heads, head_dim) = state_heads(name, state);
     let description = KdaStateScanOpDescription {
@@ -209,7 +212,7 @@ impl BuiltOp for BuiltKdaStateScanOp {
     }
 }
 
-/// 请求的状态从一个 rank 点对点发给另一个 rank → L1 `p2p_intra`，一次一个请求，共 sends 次。
+/// Sends a request's state point to point from one rank to another → L1 `p2p_intra`, one request at a time, sends times.
 pub fn send_request_state(name: &str, state: Tensor, sends: RowCountSource, fabric: Fabric) {
     let description = SendRequestStateOpDescription {
         config: P2pIntraKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), fabric, max_message_bytes: None },

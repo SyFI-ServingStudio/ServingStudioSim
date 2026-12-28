@@ -1,7 +1,7 @@
-//! MoE FFN。三种拓扑：
-//! - TP：每个 GPU 有全部行，只算自己的专家和自己那份共享专家，最后 all-reduce；
-//! - DP + vLLM：各 rank 路由自己的行，全部行收到每个 GPU，专家算完再散回去；共享专家在自己的 rank 上算；
-//! - DeepInfer：DeepGEMM 的 mega MoE 一次发射跨整个 EP 组，共享专家也在里面。
+//! The MoE FFN, in three topologies:
+//! - TP: every GPU has all rows, runs its own experts and its share of the shared experts, then all-reduces;
+//! - DP + vLLM: each rank routes its rows, every GPU gathers all rows, expert outputs are scattered back; shared experts stay local;
+//! - DeepInfer: one launch of DeepGEMM's mega MoE spans the whole EP group, shared experts included.
 
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
@@ -17,17 +17,17 @@ use super::attention::{beside, Geometry, ResidualStream, SublayerInput, MHC_STRE
 use super::batch::{has_rows, RUNS};
 
 const SHARED_EXPERTS_STREAM: AsyncStream = AsyncStream::new("shared_experts");
-/// MXFP8 / MXFP4 的一个 scale 管几个元素。
+/// Elements per MXFP8 / MXFP4 scale.
 const MX_GROUP: u32 = 32;
 
-/// 专家怎么放、怎么跨 GPU 交换。
+/// Where the experts are and how rows cross GPUs.
 #[derive(Clone, Debug)]
 pub enum MoeExchange {
-    /// 每个 GPU 有全部行。
+    /// Every GPU has all rows.
     TensorParallel { expert_ranks: u32, demand: ExpertDemand },
-    /// 各 rank 的行收到每个 GPU。
+    /// Every rank's rows are gathered on every GPU.
     AllGather { group: ExpertParallelGroup, demand: ExpertDemand },
-    /// 一次 mega MoE 发射。group.demand 由各层换成自己的。
+    /// One mega MoE launch. Each layer replaces group.demand with its own.
     MegaMoe(ExpertGroup),
 }
 
@@ -41,13 +41,13 @@ pub struct MoeBlock {
     shared_down: Tensor,
 }
 
-/// 交换之前一个 rank 的结果。
+/// One rank's results before the exchange.
 pub struct RankLocal {
     input: SublayerInput,
     quantized: Tensor,
-    /// top-k 权重和 ID。
+    /// Top-k weights and IDs.
     selected: Tensor,
-    /// 行多时共享专家在这里串行算完。
+    /// With many rows, the shared experts have already run serially here.
     serial_shared: Option<Tensor>,
 }
 
@@ -64,7 +64,7 @@ impl MoeBlock {
         let intermediate = Dim::param("moe_intermediate", model.moe_intermediate_size);
         let shared_local = Dim::lit(model.num_shared_experts * model.moe_intermediate_size / ranks);
         let exchange = match exchange {
-            // 强制均衡不看分布：各层是同一个 kernel，可以折叠。
+            // Forced balance ignores the distribution, so every layer has the same kernel and can fold.
             MoeExchange::MegaMoe(group) if matches!(group.placement, SlotPlacement::ForcedBalance { .. }) => MoeExchange::MegaMoe(ExpertGroup {
                 demand: ExpertDemand::uniform(model.num_experts),
                 skew_demand: None,
@@ -103,7 +103,7 @@ impl MoeBlock {
             top_k: self.geometry.model.top_k,
             n_group: 1,
             topk_group: 1,
-            // router 已经乘过 routed scaling。
+            // The router output already includes the routed scaling.
             scaling_numerator: 1,
             scaling_denominator: 1,
             method: "precomputed_dsv4".into(),
@@ -115,7 +115,7 @@ impl MoeBlock {
         }
     }
 
-    /// 选专家、把激活量化成 MXFP8。
+    /// Selects experts and quantizes the activations to MXFP8.
     fn route(&self, input: SublayerInput) -> (Tensor, Tensor) {
         let top_k = Dim::param("top_k", self.geometry.model.top_k);
         let logits = op::gemm_fp32_output("ffn.routed.gate", input.bf16, self.router);
@@ -134,7 +134,7 @@ impl MoeBlock {
         op::gemm(&format!("ffn.shared.down{suffix}"), quantized, self.shared_down.transposed(), GemmOutput::New)
     }
 
-    /// 最忙的 rank 的专家。补齐的行 ID 为 −1，不进专家：行数是真实的行。
+    /// The busiest rank's experts. Padded rows have ID −1 and reach no expert, so the row count is the real rows.
     fn busiest_experts(&self, quantized: Tensor, selected: [Tensor; 2], demand: &ExpertDemand) -> Tensor {
         let scheduled = |value: Tensor| dsl::view_with_rows(value, RowCountSource::Tokens, "ffn.routed.scheduled");
         dsl::when(&has_rows(RowCountSource::Tokens), || {
@@ -150,7 +150,7 @@ impl MoeBlock {
         matches!(self.exchange, MoeExchange::TensorParallel { .. })
     }
 
-    /// TP：整个子层都在自己的 GPU 上。
+    /// TP: the whole sublayer runs on its own GPU.
     pub fn forward(&self, stream: &mut ResidualStream) {
         let MoeExchange::TensorParallel { demand, .. } = &self.exchange else { panic!("跨 rank 的 MoE 分成 rank_local 和 exchange 两段") };
         let geometry = &self.geometry;
@@ -166,7 +166,7 @@ impl MoeBlock {
         stream.pending = output;
     }
 
-    /// 交换之前，在每个 rank 自己的批次上。
+    /// The part before the exchange, on each rank's own batch.
     pub fn rank_local(&self, stream: &mut ResidualStream) -> RankLocal {
         let input = self.geometry.enter("ffn", stream, &self.mhc, SF_LAYOUT_MEGA_MOE);
         match &self.exchange {
@@ -182,7 +182,7 @@ impl MoeBlock {
         }
     }
 
-    /// 整组一起的一段。流的 pending 换成各 rank 的输出。
+    /// The part the whole group runs together. Sets each stream's pending to its rank's output.
     pub fn exchange(&self, locals: &[RankLocal], streams: &mut [ResidualStream]) {
         match &self.exchange {
             MoeExchange::TensorParallel { .. } => panic!("TP 没有跨 rank 的交换"),
@@ -196,7 +196,7 @@ impl MoeBlock {
             MoeExchange::AllGather { group, demand } => {
                 let ranks = group.rank_count;
                 let runs = BatchPredicate::flag(RUNS);
-                // 各 rank 的共享专家（行少时）和混合系数在旁边的 stream 上，和收、算、散同时跑。
+                // Each rank's shared experts (with few rows) and mix coefficients run on side streams, beside gather, experts and scatter.
                 let (shared_done, concurrent_shared) = dsl::start_async(SHARED_EXPERTS_STREAM, || {
                     dsl::per_rank_with_local_batch(ranks, |rank| dsl::when(&runs, || dsl::when(&few_rows(), || self.shared(locals[rank as usize].input, ""))))
                 });

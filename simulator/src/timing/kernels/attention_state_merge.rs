@@ -1,7 +1,7 @@
-//! `attention_state_merge`：同一批 query 对两段不相交的 key 各做了一次 attention，按各自的 logsumexp 加权合成一次
-//! （vLLM 的 `merge_attn_states`）：w = exp(lse − max(lse_a, lse_b))，输出 = (w_a·a + w_b·b) / (w_a + w_b)。
+//! `attention_state_merge`: merges two attention results of the same queries over two disjoint sets of keys, weighted by their
+//! logsumexp (vLLM's `merge_attn_states`): w = exp(lse − max(lse_a, lse_b)), output = (w_a·a + w_b·b) / (w_a + w_b).
 //!
-//! Rust 侧先定契约：profile.db 还没有它的行，Python 的 `AttentionStateMergeArgs` 以后照这里的 payload 字段实现。没有行时建 kernel 会报错。
+//! No Python `AttentionStateMergeArgs` and no row in profile.db yet: the kernel does not build until a runner fills these payload fields.
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::CacheKind;
@@ -15,7 +15,7 @@ pub struct AttentionStateMergeKernelConfig {
     pub backends: Vec<&'static str>,
     pub gpu_name: String,
     pub num_heads: Dim,
-    /// 每头输出的宽度。
+    /// Output width per head.
     pub head_dim: Dim,
     #[compute_dtype]
     pub dtype: DType,
@@ -60,7 +60,7 @@ register_kernel!(AttentionStateMergeKernel, AttentionStateMergeSpec);
 mod tests {
     use super::*;
 
-    /// 线上字段是给 Python 的契约。
+    /// These payload fields are the contract with Python.
     #[test]
     fn enumerate_emits_contract_fields() {
         let config = AttentionStateMergeKernelConfig { backends: vec!["placeholder"], gpu_name: "NVIDIA B200".into(), num_heads: Dim::lit(16), head_dim: Dim::lit(256), dtype: DType::Bf16 };

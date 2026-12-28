@@ -1,8 +1,8 @@
-//! Qwen3.8-27B-NVFP4 在 vLLM 上的单卡部署：Gated DeltaNet（GDN）层和带输出门的 GQA 层交替，全是 dense MLP。
-//! 对照 `arch/qwen35_vllm_nvfp4_gdn_dense.rs`。
+//! Qwen3.8-27B-NVFP4 on vLLM, one GPU: Gated DeltaNet (GDN) layers alternate with output-gated GQA layers; every FFN is a dense MLP.
 //!
-//! 每个 norm kernel 顺便把上一层还没加的残差、attention 输出、MLP 输出加起来，所以层与层之间传的是待加的几项。
-//! GDN 的递推按批次走三条路：纯 decode 走一次打包发射；prefill 走 chunk delta rule；两者混合时 decode 的行先抄出来单独递推，再按请求拼回去。
+//! Each norm kernel also adds up the pending terms (residual, attention output, MLP output), so layers pass on the terms not yet added.
+//! The GDN recurrence takes one of three paths: a pure decode batch is one packed launch; prefill runs the chunk delta rule; in a mixed
+//! batch the decode rows are copied out, run through their own recurrence and put back by request.
 
 pub mod config;
 
@@ -24,10 +24,10 @@ use crate::unison::op::{self, AttentionHeads, GdnHeads, GdnState, GemmOutput, Mu
 const ACTIVATION: DType = DType::Bf16;
 const KV_DTYPE: DType = DType::Fp8E4m3;
 const KV_BLOCK_SIZE: u32 = 16;
-/// 行号和 token 下标都是 int64。
+/// Row numbers and token indices are int64.
 const INDEX_BYTES: u32 = 8;
 
-/// 本模型写死的线性层精度；别的组合没有对应的 kernel。
+/// The linear layer precisions this model is written for; other combinations have no kernels.
 const PRECISIONS: Qwen35Precisions = Qwen35Precisions {
     gdn_in_proj_qkvz: Qwen35LinearPrecision::Fp8Tensor,
     gdn_in_proj_ba: Qwen35LinearPrecision::Bf16,
@@ -38,18 +38,18 @@ const PRECISIONS: Qwen35Precisions = Qwen35Precisions {
     lm_head: Qwen35LinearPrecision::Nvfp4,
 };
 
-// 部署按批次算好的行数（见 deployment_batch）。
-/// GDN core 输出的行数：纯 decode 重放整图，是补齐后的行数；否则是真实行数。
+// Row counts the deployment computes per batch (see deployment_batch).
+/// Rows of the GDN core output: the padded rows when a pure decode replays the full graph, else the real rows.
 const CORE_ROWS: RowCountSource = RowCountSource::Named("core_rows");
-/// 纯 decode 打包发射的请求数，有 prefill 时是 0。
+/// Requests in the packed launch of a pure decode; 0 when there is prefill.
 const PACKED_DECODES: RowCountSource = RowCountSource::Named("packed_decodes");
-/// 混合批次里的 decode 请求数，不混合时是 0。
+/// Decode requests in a mixed batch; 0 when the batch is not mixed.
 const MIXED_DECODES: RowCountSource = RowCountSource::Named("mixed_decodes");
-/// 混合批次按请求拼回去的行数，不混合时是 0。
+/// Rows a mixed batch puts back by request; 0 when the batch is not mixed.
 const MIXED_ROWS: RowCountSource = RowCountSource::Named("mixed_rows");
 const PREFILL_REQUESTS: RowCountSource = RowCountSource::Named("prefill_requests");
 const PREFILL_TOKENS: RowCountSource = RowCountSource::Named("prefill_tokens");
-/// decode attention 发射的 batch：纯 decode 重放整图时补齐。
+/// Batch size of the decode attention launch: padded when a pure decode replays the full graph.
 const DECODE_ATTENTION_ROWS: RowCountSource = RowCountSource::Named("decode_attention_rows");
 /// Row counts the batches built here give (some only the named batch they are counted on).
 const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
@@ -57,7 +57,7 @@ const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
 ];
 const IS_MIXED: &str = "mixed";
 
-/// 每个 kernel 的默认候选 backend，与原 arch 的常量相同。
+/// Default candidate backends of every kernel.
 fn backend_defaults(model: &Qwen35ModelCfg) -> BackendDefaults {
     let mut defaults = BackendDefaults::new()
         .kind::<MultiAddRmsNormSpec>(&["vllm_inductor"])
@@ -115,7 +115,7 @@ enum Mixer {
     Gqa(GatedAttention),
 }
 
-/// Gated DeltaNet：qkvz、beta/gate 两个投影，causal conv 加递推，输出过带 z 门的 norm。
+/// Gated DeltaNet: the qkvz and beta/gate projections, a causal conv and the recurrence, then a norm gated by z.
 struct GatedDeltaNet {
     qkvz_proj: Tensor,
     beta_gate_proj: Tensor,
@@ -163,19 +163,19 @@ impl GatedDeltaNet {
             op::elementwise(&format!("gdn.ba_contiguous.{name}"), &[dsl::part(beta_gate, name)], vec![self.heads.value_heads.clone()], ACTIVATION);
         }
 
-        // 有请求在的批次里一定走其中一支；混合批次的 prefill 支里还带着 decode 请求。
+        // A non-empty batch always takes one of the two branches; in a mixed batch the prefill branch also handles the decode requests.
         let has_prefill = BatchPredicate::has_prefill();
         let packed = dsl::when(&has_prefill.negated(), || self.packed_decode(qkv, beta_gate));
         let with_prefill = dsl::when(&has_prefill, || self.prefill_and_decode(qkv, beta_gate));
         let recurrent = dsl::select(&has_prefill, with_prefill, packed, "gdn.recurrent_output");
         op::elementwise("gdn.core_output_copy", &[recurrent], vec![value_width], ACTIVATION);
-        // 上一行抄进清零的 core_output，补齐的行保持 0。
+        // The copy above fills the zeroed core_output; padded rows stay 0.
         let gated = op::gdn_gated_rms_norm("gdn.gated_norm", core_output, z, self.output_norm);
         let output = op::static_fp8_quant("gdn.out_quant", &[gated], None);
         op::gemm("gdn.out_proj", output, self.out_proj.transposed(), GemmOutput::New)
     }
 
-    /// 没有 prefill：全部请求打包成一次 conv 和一次递推。
+    /// No prefill: all requests are packed into one conv and one recurrence.
     fn packed_decode(&self, qkv: Tensor, beta_gate: Tensor) -> Tensor {
         let [qkv, beta_gate] = [(qkv, "decode_qkv"), (beta_gate, "decode_beta_gate")].map(|(tensor, name)| dsl::view_with_rows(tensor, PACKED_DECODES, &format!("gdn.{name}")));
         let convolved = op::gdn_causal_conv_decode("gdn.decode.causal_conv", qkv, &self.conv, self.state.conv, self.conv_kernel_size.into(), None);
@@ -187,12 +187,12 @@ impl GatedDeltaNet {
         let prefilled = op::gdn_prefill("gdn.prefill", qkv, &self.conv, beta_gate, self.state, &self.heads, self.conv_kernel_size.into(), true);
         let mixed = BatchPredicate::flag(IS_MIXED);
         let decoded = dsl::when(&mixed, || self.mixed_decode(qkv, beta_gate));
-        // 请求边界、状态行号等三个 int64 下标张量搬到 GPU 上；一个 int64 借两列 Fp32 表示。
+        // Three int64 index tensors (request boundaries, state rows and so on) go to the GPU; two Fp32 columns stand for one int64.
         for index in 0..3 {
             let ids = dsl::input_port(&format!("gdn.prefill_index.{index}"), vec![Extent::BatchRows(PREFILL_REQUESTS), Extent::Fixed(Dim::lit(2))], DType::Fp32, false);
             op::elementwise_with_bytes(&format!("gdn.prefill_index_copy.{index}"), &[ids], PREFILL_REQUESTS, INDEX_BYTES.into(), INDEX_BYTES.into(), 2.into(), DType::Fp32);
         }
-        // 递推状态：取出、把新请求的清零、写回。
+        // Recurrent state: gather, zero the new requests' state, scatter back.
         for (name, operation) in [("state_gather", "gather"), ("state_zero", "masked_zero"), ("state_scatter", "scatter")] {
             op::indexed_row_copy(&format!("gdn.{name}"), self.state.recurrent, PREFILL_REQUESTS, operation, RowCopyOutput::Into(self.state.recurrent));
         }
@@ -205,7 +205,7 @@ impl GatedDeltaNet {
         dsl::select(&mixed, dsl::view_with_rows(concatenated, CORE_ROWS, "gdn.mixed_output"), dsl::view_with_rows(prefilled, CORE_ROWS, "gdn.prefill_output"), "gdn.output_with_prefill")
     }
 
-    /// 混合批次里的 decode 行：query、key、value 各抄成连续的再拼起来，单独递推一次。
+    /// Decode rows of a mixed batch: query, key and value are each copied to be contiguous, joined, and run through one recurrence.
     fn mixed_decode(&self, qkv: Tensor, beta_gate: Tensor) -> Tensor {
         dsl::define_parts(qkv, &[("query", self.heads.key_width()), ("key", self.heads.key_width()), ("value", self.heads.value_width())]);
         let copy = |call: &str, part: &str| {
@@ -219,7 +219,7 @@ impl GatedDeltaNet {
     }
 }
 
-/// 带输出门的 GQA：QKV 投影多出一份和 query 同宽的门，KV cache 是 fp8。
+/// Output-gated GQA: the QKV projection also yields a gate as wide as the query; the KV cache is fp8.
 struct GatedAttention {
     qkv_proj: Tensor,
     o_proj: Tensor,
@@ -249,12 +249,12 @@ impl GatedAttention {
         let rotated = op::qk_rms_norm_rope_gate("gqa.qk_norm_rope_gate", packed, &self.heads, self.rotary_dim.into(), self.mrope);
         dsl::define_parts(rotated, &[("gate", query_width.clone()), ("query", query_width), ("key", kv_width.clone()), ("value", kv_width)]);
         let query = op::static_fp8_quant("gqa.query_quant", &[dsl::part(rotated, "query")], None);
-        // KV 写入和 attention 都在整图外按真实的行跑，只有纯 decode 的 attention 随整图补齐。
+        // The KV append and attention run outside the full graph on the real rows; only a pure decode's attention is padded with it.
         let [key, value] = ["key", "value"].map(|part| dsl::view_with_rows(dsl::part(rotated, part), RowCountSource::Tokens, &format!("gqa.new_{part}")));
         let append_heads = VarlenAttentionHeads { query_heads, kv_heads, head_dim: head_dim.clone(), value_head_dim: head_dim };
         op::kv_cache_append("gqa.kv_append", key, value, &append_heads,
             &PagedKvCache { dtype: KV_DTYPE, block_size: KV_BLOCK_SIZE, layout: "NHD".to_string(), scale_granularity: "tensor".to_string() });
-        // 两次发射各写自己那些请求的行，合起来是同一个输出。
+        // The two launches each write the rows of their own requests into one output.
         let attention = dsl::uninitialized_activation("gqa.attention_output", query.shape(), ACTIVATION, false);
         op::paged_batch_prefill("gqa.prefill_attention", query, KV_DTYPE, attention, None, &self.heads);
         op::paged_batch_decode("gqa.decode_attention", query, KV_DTYPE, attention, 1, None, Some(DECODE_ATTENTION_ROWS), &self.heads);
@@ -263,7 +263,7 @@ impl GatedAttention {
     }
 }
 
-/// NVFP4 的 SwiGLU MLP；激活函数是编译出来的专门 kernel，不是按字节估的逐行 kernel。
+/// NVFP4 SwiGLU MLP. The activation function is a dedicated compiled kernel, not a row kernel estimated from bytes.
 struct DenseMlp {
     gate_up: Tensor,
     down: Tensor,
@@ -308,9 +308,9 @@ impl Qwen35 {
         }
     }
 
-    /// addends 是还没相加的残差流各项；返回这一层之后的 [残差, attention 输出, MLP 输出]。
+    /// addends are the terms of the residual stream not yet added; returns [residual, attention output, MLP output] after this layer.
     fn layer(&self, layer: &Layer, addends: &[Tensor]) -> Vec<Tensor> {
-        // 第一层只有 embedding 一项，它自己就是残差。GDN 的 beta/gate 投影读 bf16，其余投影读 fp8。
+        // The first layer has only the embedding, the residual itself. GDN's beta/gate projection reads bf16, the others read fp8.
         let sums = addends.len() > 1;
         let stores = MultiAddNormStores { sum: sums, normed: matches!(layer.mixer, Mixer::Gdn(_)), fp8: true };
         let input = op::multi_add_rms_norm("input_norm", addends, layer.input_norm, stores);
@@ -341,7 +341,7 @@ impl Qwen35 {
     }
 }
 
-/// 补齐到整图尺寸，并算好 GDN 和 attention 各条路的行数。
+/// Pads to the capture size and computes the row counts of each GDN and attention path.
 fn deployment_batch(batch: IterationBatch, capture_sizes: &[u32]) -> IterationBatch {
     let batch = batch.with_graph_padding(capture_sizes);
     let (tokens, padded, decodes) = (batch.token_count, batch.padded_token_count, batch.decode_request_count());
@@ -401,7 +401,7 @@ mod tests {
         build("qwen35".into(), &Qwen35ModelCfg::from_json(&config_file(config)).unwrap(), &parallel, &PerfApiBridge::structure_only())
     }
 
-    /// 公开 preset 的部署；整图尺寸另给。
+    /// The public preset's deployment; the full-graph capture sizes are an argument.
     fn compare(cudagraph_capture_sizes: Vec<u32>, bridge: &PerfApiBridge) -> ComparedDeployment {
         let name = format!("公开部署，捕获 {} 种", cudagraph_capture_sizes.len());
         let model = Qwen35ModelCfg::from_json(&config_file("qwen3_8_27b_nvfp4.json")).unwrap();

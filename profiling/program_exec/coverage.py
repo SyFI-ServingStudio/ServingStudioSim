@@ -1,14 +1,15 @@
-"""``simulator/src/unison/op/`` 里的 op 有多少能在 GPU 上执行。CPU，只读源码：
+"""How many ops in ``simulator/src/unison/op/`` can run on a GPU. CPU only, reads the source:
 
     python -m profiling.program_exec.coverage [--json]
 
-一个 op 是一个 ``OpDescription``；它的 ``build`` 建出的 L1 kernel 就是它可能发射的 kind。直接建的和
-经 ``unison/op/compound`` 的复合 op 建的都算。它的 kind 全都由适配器覆盖才算能执行；几个 kind 合成的适配器
-只在 op 有这全部几个 kind 时才算。只有 ``elementwise`` 的 op 另算：它执行的是字节数相同的占位，除非
-case 的替换表给出真实 kernel。
+An op is an ``OpDescription``; the L1 kernels its ``build`` constructs, directly or through a
+composite op of ``unison/op/compound``, are the kinds it may launch. It is executable when adapters cover all
+its kinds; an adapter for several kinds counts only when the op has all of them. Ops with only
+``elementwise`` are counted apart: they run a placeholder of the same byte size unless the case's
+substitution table names a real kernel.
 
-这是上限：一个 kind 有任意一个 backend 的适配器就算有，适配器仍可能拒绝没支持的形状（例如多 token 的
-decode）。每个 kind 有几个 backend 能执行单独列出。
+This is an upper bound: an adapter for any backend covers a kind, and it can still reject a shape
+(such as multi-token decode). The executable backends of each kind are listed separately.
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ _IMPL = re.compile(r"^impl(?:<.*?>)? (?:\w+ for )?(\w+)", re.M)
 
 
 def _blocks(text: str) -> list[tuple[str, str]]:
-    """顶层 ``impl`` 块：(首行, 内容)。源码里顶层的 ``}`` 都在行首。"""
+    """Top-level ``impl`` blocks: (first line, text). A top-level ``}`` starts its line."""
     return [
         (match.group(0), text[match.start() : text.find("\n}", match.start())])
         for match in _IMPL.finditer(text)
@@ -39,7 +40,7 @@ def _blocks(text: str) -> list[tuple[str, str]]:
 
 
 def kernel_kinds() -> dict[str, str]:
-    """``FooSpec`` 的 Foo → kind。"""
+    """``Foo`` of ``FooSpec`` → kind."""
     kinds: dict[str, str] = {}
     for path in sorted((SOURCE / "timing" / "kernels").rglob("*.rs")):
         kinds.update(_SPEC_KIND.findall(path.read_text(encoding="utf-8")))
@@ -47,7 +48,7 @@ def kernel_kinds() -> dict[str, str]:
 
 
 def _composite_ops() -> dict[str, str]:
-    """``unison/op/compound`` 的复合 op 名 → 它全部 impl 块的源码。"""
+    """Composite ops of ``unison/op/compound``: name → the source of all its impl blocks."""
     sources: dict[str, str] = {}
     for path in sorted((SOURCE / "unison" / "op" / "compound").rglob("*.rs")):
         for head, body in _blocks(path.read_text(encoding="utf-8")):
@@ -57,7 +58,7 @@ def _composite_ops() -> dict[str, str]:
 
 
 def op_kinds() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-    """每个 op（``文件::OpDescription 名``）→ 它的 kind；第二个是认不出 kind 的 kernel 名。"""
+    """Each op (``file::OpDescription name``) → its kinds; second: kernel names of unknown kind."""
     kinds, composites = kernel_kinds(), _composite_ops()
 
     def resolve(source: str, seen: frozenset[str]) -> tuple[set[str], set[str]]:

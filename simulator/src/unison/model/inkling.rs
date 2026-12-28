@@ -1,7 +1,6 @@
-//! Inkling 在 vLLM fork 上的部署：带相对位置偏置的 attention（滑窗层和全局层），QKV 之后、每个子层输出上各有一次短卷积，
-//! MoE 是 NVFP4 或 bf16 的 routed experts 加每个 token 都用的 sink 专家。对照 `arch/inkling_vllm_nvfp4_rel_attn_moe.rs`。
-//!
-//! 子层输出的 reduce-scatter、短卷积、all-gather、残差、下一个 norm 是一个 kernel（lamport），所以没有单独的 all-reduce 和 norm。
+//! Inkling on the vLLM fork: attention with a relative position bias (sliding-window and global layers), a short convolution after QKV
+//! and on every sublayer output, and an MoE of NVFP4 or bf16 routed experts plus sink experts that every token uses. The reduce-scatter,
+//! short convolution, all-gather, residual add and next norm are one kernel (lamport), so there is no separate all-reduce or norm.
 
 pub mod config;
 
@@ -26,11 +25,13 @@ const PAGE_SIZE: u32 = 32;
 const NVFP4_GROUP: u32 = 16;
 /// vLLM's default: the sink experts overlap the routed ones up to this many padded rows.
 const SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: u32 = 256;
-/// 每次迭代为全局层的 log scaling 系数发射的小 kernel 数。
+/// Small kernels launched per iteration for the global layers' log scaling factor (`compute_log_scaling_tau`).
 const LOG_SCALING_TAU_LAUNCHES: u32 = 7;
-/// sink 专家的 aux stream；overlap 照搬原 arch 的测量值。
+/// The sink experts' aux stream. Measured overlap: over 3609 decode steps of the Inkling-Small-NVFP4 TP4 + EP4 diverse_100 capture,
+/// the union of quantize, routed experts and sinks is 1.124x the longest one alone (→ 1/1.124). TP8 measures 1.061x, so there this
+/// constant charges too much contention.
 const SINK_STREAM: AsyncStream = AsyncStream { name: "sink_experts", overlap: 0.89 };
-/// 部署算好的条件：这一迭代 sink 专家和 routed experts 在两条 stream 上重叠。
+/// Set by the deployment: in this iteration the sink experts and the routed experts overlap on two streams.
 const SINKS_ON_AUX_STREAM: &str = "sinks_on_aux_stream";
 
 struct Inkling<'a> {
@@ -96,17 +97,17 @@ struct AttentionBlock {
 impl AttentionBlock {
     fn forward(&self, normed: Tensor) -> Tensor {
         let projected = op::gemm("attn.qkvr_proj", normed, self.qkvr_proj.transposed(), GemmOutput::New);
-        // 只有全局层的 query 按上下文长度缩放。
+        // Only the global layers scale the query by the context length.
         let prepared = op::sconv_qkvr_prep("attn.qkvr_prep", projected, self.conv_state, &self.heads, self.relative, !self.is_local, self.conv_kernel_size, self.cache.page_size);
         let attention = op::rel_bias_attention("attn.rel_attention", prepared.query, prepared.relative, &self.heads, &self.cache, self.is_local, self.relative.extent, UNIFORM_DECODE_ROWS);
         op::gemm("attn.o_proj", attention, self.o_proj.transposed(), GemmOutput::New)
     }
 }
 
-/// 子层输出到下一个子层输入的融合 kernel。
+/// The fused kernel from a sublayer's output to the next sublayer's input.
 struct SublayerBoundary {
     conv_state: Tensor,
-    /// 下一个子层的 norm。
+    /// The next sublayer's norm.
     norm: Tensor,
 }
 
@@ -117,16 +118,16 @@ struct MoeBlock {
     sinks: MlpBlock,
     precision: InklingExpertPrecision,
     routing: ExpertRouting,
-    /// 每个 EP rank 一份，按负载排名（0 = 最忙）；不开 EP 时只有一份，intermediate 按 TP 切。
+    /// One per EP rank, ordered by load (0 = busiest). Without EP there is one, with intermediate sharded by TP.
     experts: Vec<ExpertWeights>,
 }
 
 impl MoeBlock {
-    /// 返回 (routed 部分和, sink 部分和)，墙钟取负载最重的 EP rank。
+    /// Returns (routed partial sum, sink partial sum); the wall time is the busiest EP rank's.
     fn forward(&self, model: &InklingModelCfg, normed: Tensor) -> (Tensor, Tensor) {
         let router_logits = op::gemm_fp32_output("moe.router", normed, self.router);
         let (weights, expert_ids) = op::moe_sink_gate_select("moe.gate_select", router_logits, model.n_routed_experts, model.n_shared_experts, model.num_experts_per_tok, self.score_bias, self.global_scale);
-        // 选择 kernel 的输出是带步长的切片，要拷成连续的；只有一行时本来就连续，不发射。
+        // The select kernel writes strided slices, which are copied to contiguous ones; a single row is already contiguous: no launch.
         let selected = dsl::when(&BatchPredicate::row_count_at_most(RowCountSource::PaddedTokens, 1).negated(), || {
             [("moe.topk_weights_copy", weights), ("moe.topk_ids_copy", expert_ids)].map(|(name, tensor)| op::elementwise(name, &[tensor], vec![tensor.last_dim()], tensor.dtype()))
         });
@@ -165,7 +166,7 @@ impl<'a> Inkling<'a> {
             Dim::from(value) / tp.clone()
         };
         let norm = |name: String| dsl::parameter(&name, vec![hidden.clone()], ACTIVATION);
-        // 短卷积只看最近 kernel_size 个 token，历史按请求存。
+        // The short convolution sees only the last kernel_size tokens; the history is stored per request.
         let conv_state = |name: String, width: Dim| dsl::request_state(&name, vec![Extent::BatchRows(RowCountSource::Requests), Extent::Fixed(width), Extent::Fixed(model.sconv_kernel_size.into())], ACTIVATION);
         let attention = |layer: u32| {
             let is_local = model.is_local(layer);
@@ -275,12 +276,12 @@ impl<'a> Inkling<'a> {
     #[program("forward")]
     fn forward(&self) {
         let hidden_bytes = self.hidden.clone() * ACTIVATION.size_bytes();
-        // token id 和它的有效位各 4 字节，不计价。embedding 一次写出残差流和 norm 后的激活。
+        // The token id and its valid flag are 4 bytes each, not priced. One launch writes the residual stream and the normed activation.
         let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(RowCountSource::PaddedTokens)], DType::Fp32, false);
         let embedded = op::elementwise_with_bytes("embed", &[token_ids, self.embedding, self.first_norm], RowCountSource::PaddedTokens, hidden_bytes.clone() + 8, 2 * hidden_bytes, 2 * self.hidden.clone(), ACTIVATION);
         dsl::define_parts(embedded, &[("residual", self.hidden.clone()), ("normed", self.hidden.clone())]);
         if self.layers.iter().any(|layer| !layer.attention.is_local) {
-            // 每个 token 一个系数，从位置（4 字节）算起，一串 eager 小 kernel。
+            // One factor per token, computed from the position (4 bytes) by a chain of small eager kernels.
             let mut tau = token_ids;
             for launch in 0..LOG_SCALING_TAU_LAUNCHES {
                 tau = op::elementwise_with_bytes(&log_scaling_call(launch), &[tau], RowCountSource::PaddedTokens, 4.into(), 4.into(), 1.into(), DType::Fp32);
@@ -296,7 +297,7 @@ impl<'a> Inkling<'a> {
         dsl::output_port("logits", vec![op::all_gather_as_all_reduce("logits_all_gather", logits, self.tensor_parallel)]);
     }
 
-    /// 每个 kernel 的默认候选 backend，与原 arch 的常量相同。
+    /// Default candidate backends of every kernel.
     fn backend_defaults(&self) -> BackendDefaults {
         let mut defaults = BackendDefaults::new()
             .kind::<ElementwiseSpec>(&["triton"])
@@ -310,7 +311,7 @@ impl<'a> Inkling<'a> {
             .kind::<Nvfp4FusedMoeSpec>(&["flashinfer_trtllm_routed_sm100_fork"])
             .kind::<Bf16FusedMoeSpec>(&["flashinfer_trtllm_sm100"])
             .kind::<AllReduceSpec>(&["nccl"]);
-        // eager 的 torch 小 kernel；模型没有这一段时调用不存在。
+        // Small eager torch kernels; a call does not exist when the model lacks that part.
         let mut torch_calls: Vec<String> = Vec::new();
         if self.layers.iter().any(|layer| !layer.attention.is_local) {
             torch_calls.extend((0..LOG_SCALING_TAU_LAUNCHES).map(log_scaling_call));
@@ -332,7 +333,8 @@ fn log_scaling_call(launch: u32) -> String {
     format!("log_scaling_tau.{launch}")
 }
 
-/// sink 专家走 aux stream：补齐后的行数不超过 vLLM 的阈值，并且 kernel 真的能并行，即重放整图的纯 decode，或没有图的 eager 执行。
+/// The sink experts use the aux stream when the padded rows are within vLLM's threshold and the kernels can really run in parallel: a
+/// pure decode that replays the full graph, or eager execution without a graph.
 fn sinks_on_aux_stream(batch: &IterationBatch, capture_sizes: &[u32]) -> bool {
     batch.padded_token_count <= SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD && (is_uniform_decode(batch) || !fits_capture(capture_sizes, batch.token_count))
 }
@@ -400,7 +402,6 @@ mod tests {
         InklingVllmParallel { tp_size, enable_expert_parallel, max_model_len: MAX_MODEL_LEN, gpu_name: "NVIDIA B200".into(), cudagraph_capture_sizes }
     }
 
-    /// 公开 preset 的捕获尺寸。
     fn capture_sizes() -> Vec<u32> {
         [1, 2, 4].into_iter().chain((8..=256).step_by(8)).chain((272..=2048).step_by(16)).collect()
     }
@@ -410,7 +411,7 @@ mod tests {
         ("inkling_nvfp4.json", 8, "inkling_nvfp4/vllm/diverse_100/capture/20261009/manifest.json"),
     ];
 
-    /// 公开 preset（语料里的真实路由）；整图尺寸另给。
+    /// The public preset (measured routing from the corpus); the full-graph capture sizes are an argument.
     fn public(index: usize, cudagraph_capture_sizes: Vec<u32>, bridge: &PerfApiBridge) -> ComparedDeployment {
         let (config, tp_size, corpus) = PUBLIC_DEPLOYMENTS[index];
         let (model, corpus) = (model(config), hub_file(&format!("a6959f415133a183260ecba335fbdb0fb12c3db8/{corpus}")));
@@ -534,7 +535,7 @@ mod tests {
         golden.finish();
     }
 
-    /// 没有捕获整图时（全 eager）走的是另一套条件。
+    /// Without any captured full graph (all eager), another set of conditions holds.
     #[test]
     #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的语料"]
     fn inkling_eager_metrics_match_original_arch() {

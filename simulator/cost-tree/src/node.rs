@@ -1,4 +1,4 @@
-//! cost tree 的节点：编译时的递归形式 [`CostNode`]，和求值用的铺平形式 [`FlatCostNode`]。
+//! Cost tree nodes: the recursive build form [`CostNode`] and the flat form for evaluation, [`FlatCostNode`].
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -65,24 +65,26 @@ pub enum FlatCostNode {
     },
 }
 
-/// 一份树按哪条争用规则求值。写进 manifest（字段缺省 = 旧日志），让每份 cost_log 都按写它时的规则重算。
+/// The contention rule a tree is evaluated with. It is in the manifest (missing = older log), so every cost_log is
+/// recomputed with the rule it was written under.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentionRule {
-    /// 旧规则：`Parallel` 总是除以 overlap，哪怕有一条 stream 没有活。没有 `contention_rule` 字段的 manifest 都是它写的。
+    /// The old rule: `Parallel` always divides by overlap, even if a stream has no work. Manifests without
+    /// `contention_rule` used it.
     #[default]
     AlwaysDivide,
-    /// 现在的规则：`Parallel` 至少有两个孩子时间大于 0 才除以 overlap。
+    /// The current rule: `Parallel` divides by overlap only if at least two children take time.
     BusyStreams,
 }
 
 impl ContentionRule {
-    /// simulator 现在用的规则。
+    /// The rule the simulator uses now.
     pub const CURRENT: ContentionRule = ContentionRule::BusyStreams;
 }
 
 impl FlatCostNode {
-    /// 直接孩子的下标；叶子为空。
+    /// Indices of the direct children; empty for a leaf.
     #[inline]
     pub fn children(&self) -> Range<usize> {
         match self {
@@ -109,7 +111,8 @@ impl CostNode {
         (nodes, labels)
     }
 
-    /// 同 [`Self::flatten`]，接在 `nodes` 后面（块级 DAG 的各棵树放在同一个数组里）。返回根的下标。
+    /// [`Self::flatten`] appended to `nodes` (the DAG of blocks keeps all its trees in one array). Returns the root's
+    /// index.
     pub fn flatten_into(
         &self,
         nodes: &mut Vec<FlatCostNode>,
@@ -159,7 +162,7 @@ impl CostNode {
     }
 }
 
-/// 占位，出队时填上真正的节点。
+/// A placeholder, replaced when the node leaves the queue.
 const PENDING: FlatCostNode = FlatCostNode::Leaf(usize::MAX);
 
 /// Reserve a contiguous block for `children` (growing `labels` in lockstep so it

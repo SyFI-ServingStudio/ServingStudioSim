@@ -1,8 +1,9 @@
-//! 投机部署对照原 arch（`arch/glm53_flash_vllm_nvfp4_dflash2.rs`）：两边用同一个 selector 的取值构建，同一批次各算一次，规则见
-//! [`arch_comparison`](crate::unison::model::arch_comparison)。
+//! Checks of the speculative deployments: both sides are built from the same selector values and evaluate the same batches; see
+//! [`arch_comparison`](crate::unison::model::arch_comparison) for the rules.
 //!
-//! 有意的差异只有一种：原 arch 把部署里根本不发射的 kernel 也铸成恒为零的 slot（合并之后的 f_b / g_b、fork 逐个列出 glue 时的
-//! 占位、融合 kernel 代替掉的那几次、MoE 主 stream 编了两份），DSL 不录。所以没执行的 slot 不比。
+//! The one intended difference: the DSL does not record kernels the deployment never launches (f_b / g_b once merged, glue placeholders
+//! when the fork's launches are listed one by one, launches a fused kernel replaces, the MoE main stream's second copy), while the golden
+//! has them as zero slots. So slots that did not run are not compared.
 
 use std::collections::BTreeSet;
 
@@ -27,7 +28,7 @@ const GPU: &str = "NVIDIA B200";
 const DP_SIZE: u16 = 8;
 const MAX_MODEL_LEN: u32 = 1048576;
 
-/// 一个要对照的部署：同一组取值，原 arch 的 selector 参数和 DSL 的部署描述。
+/// A deployment to check: the same values as selector fields and as the DSL's deployment.
 pub(super) struct Case {
     pub(super) name: String,
     pub(super) tag: &'static str,
@@ -56,20 +57,20 @@ fn design_case(kda_tp_gpus: u32, exchange: MoeExchange, draft_tokens: u32, conte
     }
 }
 
-/// 设计标签：public preset 的四个 KDA 组大小，两种 MoE 交换，两种 draft 深度。
+/// The design tag: the public preset's four KDA group sizes, two MoE exchanges, two draft depths.
 fn design_cases() -> Vec<Case> {
     let fixed = [1, 2, 4, 8].map(|kda_tp_gpus| design_case(kda_tp_gpus, MoeExchange::GatherScatter, 7, None));
     let others = [design_case(1, MoeExchange::MegaMoe, 7, None), design_case(4, MoeExchange::MegaMoe, 7, None), design_case(4, MoeExchange::GatherScatter, 3, None)];
     fixed.into_iter().chain(others).collect()
 }
 
-/// 编译了拆 chunk 的形状。
+/// With the shapes for split chunks compiled.
 fn context_parallel_cases() -> Vec<Case> {
     let scopes = [Some(DsaCpScope::Dsa), Some(DsaCpScope::Layer)];
     scopes.into_iter().flat_map(|scope| [1, 4].map(|kda_tp_gpus| design_case(kda_tp_gpus, MoeExchange::GatherScatter, 7, scope))).collect()
 }
 
-/// fork 标签和它的几个开关。
+/// The fork tag and a few of its switches.
 fn fork_cases() -> Vec<Case> {
     let recoverssm = |state_dtype: DType| Dflash2Deployment { kda_verify: KdaSpecVerify::Recoverssm, kda_state_dtype: state_dtype, ..Dflash2Deployment::vllm_fork(7) };
     let mut fused_draft = Dflash2Deployment::vllm_fork(7);
@@ -93,7 +94,7 @@ fn fork_cases() -> Vec<Case> {
     ]
 }
 
-/// 原 arch 的 selector：默认值加 overrides。
+/// The selector: the defaults plus `overrides`.
 fn selector(tag: &str, overrides: &serde_json::Value, uses_corpus: bool) -> IterArchSel {
     let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/glm53_flash_nvfp4.json");
     let mut fields = serde_json::json!({
@@ -114,7 +115,7 @@ pub(super) fn build_unison(case: &Case, folding: LayerFolding, uses_corpus: bool
     let model = model_cfg("glm53_flash_nvfp4");
     let mut parallel = Glm53FlashDpAttnEpParallel::new(DP_SIZE, MAX_MODEL_LEN, GPU.into(), capture_sizes(), Default::default());
     parallel.kernel_path.mla_layout_copies = false;
-    // 一个请求的几行 token 连续，专家需求按这么多行一起统计。
+    // A request's rows are consecutive tokens, so expert demand is counted over that many rows together.
     let demand = demand(&model, case.deployment.draft_tokens + 1, uses_corpus);
     build("glm".to_string(), &model, &parallel, &case.deployment, &demand, &ConfigConstants::default(), folding, bridge).unwrap()
 }
@@ -123,7 +124,7 @@ pub(super) fn build_original(case: &Case, uses_corpus: bool, bridge: &PerfApiBri
     glm53_flash_nvfp4_dflash2(&selector(case.tag, &case.selector, uses_corpus), GPU, "glm", bridge).unwrap()
 }
 
-/// decode 请求 (上下文, 接受行数)。
+/// Decode requests are (context, accepted rows).
 fn rank(width: u32, prefill_chunk_pairs: Vec<(u32, u32)>, decodes: Vec<(u32, u32)>) -> SpeculativeArchGroupInput {
     let prefill_tokens: u32 = prefill_chunk_pairs.iter().map(|&(_, appended)| appended).sum();
     let decode_tokens = decodes.len() as u32 * width;
@@ -138,18 +139,19 @@ fn rank(width: u32, prefill_chunk_pairs: Vec<(u32, u32)>, decodes: Vec<(u32, u32
     }
 }
 
-/// count 个 decode，上下文从 first 起每个多 step，接受 1..=width 行轮换。
+/// `count` decodes whose contexts start at `first` and grow by `step`, with accepted rows cycling through 1..=width.
 fn decodes(width: u32, count: u32, first: u32, step: u32) -> Vec<(u32, u32)> {
     (0..count).map(|request| (first + step * request, 1 + request % width)).collect()
 }
 
-/// pattern 依次铺满各 rank（不够时循环）。
+/// `pattern` fills the ranks in order, repeated as needed.
 fn iteration(width: u32, pattern: &[SpeculativeArchGroupInput]) -> SpeculativeArchInput {
     let groups: Vec<SpeculativeArchGroupInput> = (0..usize::from(DP_SIZE)).map(|index| pattern[index % pattern.len()].clone()).collect();
     SpeculativeArchInput { draft_tokens: width - 1, tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups, dsa_cp: Vec::new() }
 }
 
-/// 纯 decode、纯 prefill、混合、空 rank、短 append、上下文短到跳过 indexer，以及各个行数阈值的两侧。
+/// Pure decode, pure prefill, mixed, empty ranks, one-token appends, contexts short enough to skip the indexer, and both sides of each row
+/// threshold.
 pub(super) fn batches(width: u32) -> Vec<(String, SpeculativeArchInput)> {
     let rank = |prefills: Vec<(u32, u32)>, requests: Vec<(u32, u32)>| rank(width, prefills, requests);
     let decodes = |count, first, step| decodes(width, count, first, step);
@@ -161,24 +163,24 @@ pub(super) fn batches(width: u32) -> Vec<(String, SpeculativeArchInput)> {
         ("prefill_one_rank".into(), iteration(width, &[rank(vec![(0, 8192)], vec![]), rank(vec![], vec![]), rank(vec![], vec![])])),
         ("mixed".into(), iteration(width, &[rank(vec![(20000, 200), (0, 3000)], decodes(20, 4000, 613)), rank(vec![], decodes(30, 7000, 353)), rank(vec![], vec![])])),
         ("prefill_fits_graph".into(), iteration(width, &[rank(vec![(0, 1000)], vec![]), rank(vec![(512, 300)], decodes(8, 700, 97))])),
-        // 前缀后只追加 1 个 token 的请求并进 decode，补成 width 行；上下文比 width 还短的按 width 算。
+        // Requests that append one token to a prefix join the decodes and get width rows; a context shorter than width counts as width.
         ("append_1_pure_decode".into(), iteration(width, &[rank(vec![(6000, 1), (900, 1)], decodes(10, 4000, 97)), rank(vec![(2, 1)], vec![])])),
         ("append_1_with_prefill".into(), iteration(width, &[rank(vec![(6000, 1), (0, 1500)], decodes(10, 4000, 97)), rank(vec![(3000, 1)], vec![])])),
-        // 上下文都不超过 index_topk：重放整图时照样跑 indexer，eager 时跳过。
+        // No context exceeds index_topk: a full graph replay still runs the indexer, eager skips it.
         ("short_decode_replay".into(), iteration(width, &[rank(vec![], decodes(40, 300, 41)), rank(vec![], vec![])])),
         ("short_decode_eager".into(), iteration(width, &[rank(vec![], decodes(1, 9000, 0)), rank(vec![(0, 700)], decodes(40, 300, 41)), rank(vec![], decodes(30, 300, 41))])),
         ("short_decode_long_prefill".into(), iteration(width, &[rank(vec![(0, 3000)], decodes(40, 300, 41)), rank(vec![], decodes(30, 300, 41))])),
         ("context_topk_edge".into(), iteration(width, &[rank(vec![(0, 100)], vec![(2048, 1)]), rank(vec![(0, 100)], vec![(2049, width)])])),
         ("one_request".into(), iteration(width, &[rank(vec![], decodes(1, 200000, 0)), rank(vec![], vec![]), rank(vec![], vec![]), rank(vec![], vec![]), rank(vec![], vec![]), rank(vec![], vec![]), rank(vec![], vec![]), rank(vec![], vec![])])),
     ];
-    // 请求数在阈值两侧：cooperative top-k 64 行、一波 SM 数（148 行上下）、共享专家 aux stream 256 行、draft attention 16 个请求、
-    // draft top-k 560 行、图的最大捕获尺寸 2048 行。
+    // Request counts on both sides of the thresholds: cooperative top-k 64 rows, one wave of SMs (about 148 rows), the shared expert's aux
+    // stream 256 rows, draft attention 16 requests, draft top-k 560 rows, the largest graph capture size 2048 rows.
     let threshold_requests: BTreeSet<u32> = [64 / width, 148 / width, 256 / width, 15, 560 / (width - 1), 2048 / width].into_iter().flat_map(|count| [count, count + 1]).collect();
     batches.extend(threshold_requests.into_iter().map(|count| (format!("decode_{count}_requests"), iteration(width, &[rank(vec![], decodes(count, 5000, 257)), rank(vec![], decodes(2, 30000, 1000))]))));
     batches
 }
 
-/// 拆 chunk 的批次：root 上的第 pair_index 个 chunk 按 split 给的 (rank, token 数) 拆开。
+/// Splits chunk pair_index of the root as `split` says, in (rank, tokens).
 fn split_chunk(batch: &SpeculativeArchInput, owner: u16, pair_index: u32, scope: DsaCpScope, broadcast_prefix_tokens: u32, split: &[(u16, u32)]) -> DsaCpChunk {
     let mut next = batch.groups[usize::from(owner)].prefill_chunk_pairs[pair_index as usize].0;
     let segments = split.iter().map(|&(rank, tokens)| {
@@ -188,7 +190,8 @@ fn split_chunk(batch: &SpeculativeArchInput, owner: u16, pair_index: u32, scope:
     DsaCpChunk { owner, pair_index, segments, broadcast_prefix_tokens, scope }
 }
 
-/// 一个和几个 root、root 不算自己的 chunk、一个 token 的段、前缀广播、与普通 prefill / decode / 空 rank 混合、两种范围混在一起。
+/// One and several roots, a root that runs none of its chunk, a one-token segment, prefix broadcast, mixes with plain prefill / decode /
+/// empty ranks, both scopes together.
 fn context_parallel_batches(width: u32, layer_scope: bool) -> Vec<(String, SpeculativeArchInput)> {
     let rank = |prefills: Vec<(u32, u32)>, requests: Vec<(u32, u32)>| rank(width, prefills, requests);
     let decodes = |count, first, step| decodes(width, count, first, step);
@@ -205,12 +208,13 @@ fn context_parallel_batches(width: u32, layer_scope: bool) -> Vec<(String, Specu
         add("fits_graph", one_owner(vec![(0, 1600)], vec![]), &[(0, 0, 0, even(1600))]);
         add("with_decodes", iteration(width, &[rank(vec![(60000, 4096)], decodes(6, 9000, 971)), rank(vec![], decodes(12, 5000, 331)), rank(vec![], decodes(3, 700, 11)), idle()]),
             &[(0, 0, 0, vec![(0, 100), (1, 500), (2, 1496), (3, 2000)])]);
-        // root 自己不算；最后一段不在 root 上。root 要另有请求：一点 DSA 工作都不剩时原 arch 的 DSA worklet 直接 panic，没有可比的值。
+        // The root runs none of the chunk and the last segment is not on it. It needs another request, because the golden's side cannot
+        // evaluate a rank with no DSA work.
         add("owner_free", one_owner(vec![(30001, 3000)], decodes(1, 9000, 0)), &[(0, 0, 30001, vec![(1, 1500), (3, 1499), (6, 1)])]);
-        // 两个 root，其中一个还有普通 chunk 和追加一个 token 的请求。
+        // Two roots, one of which also has a plain chunk and a one-token append.
         add("two_owners", iteration(width, &[rank(vec![(512, 700), (40000, 4000), (6000, 1)], decodes(4, 9000, 97)), rank(vec![], decodes(9, 4000, 97)), rank(vec![(0, 4003)], vec![]), idle()]),
             &[(6, 0, 0, vec![(4, 2000), (5, 1003), (6, 1000)]), (0, 1, 40000, vec![(0, 1000), (1, 1000), (2, 1000), (7, 1000)])]);
-        // 同一个 root 两个 chunk；段全留在自己上面的 chunk 没有收发。
+        // Two chunks on one root; a chunk whose segments all stay on its root exchanges nothing.
         add("two_chunks", one_owner(vec![(20000, 2000), (50000, 2000)], decodes(2, 3000, 5)), &[(0, 0, 20000, vec![(0, 1000), (1, 1000)]), (0, 1, 50000, vec![(2, 1500), (3, 500)])]);
         add("all_on_owner", one_owner(vec![(20000, 2000)], vec![]), &[(0, 0, 0, vec![(0, 2000)])]);
     }
@@ -226,7 +230,8 @@ fn evaluate(model: &dyn SpeculativeUnifiedModel, tree: &CostTree, batch: &Specul
     Evaluated::new(tree.clone(), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(batch, slots, scratch, inputs))
 }
 
-/// 不需要 profile.db：DSL 的每一组 (kind, config) 原 arch 都有；KV 布局、投机接口的事实相同；非法批次两边都拒绝。
+/// Without profile.db: the golden has every (kind, config) group of the DSL; KV layout and the speculative interface's answers match; both
+/// reject invalid batches.
 #[test]
 fn structure_and_interface_match_original_arch() {
     let mut golden = Golden::open("glm53_flash_dp_ep/speculative_structure_and_interface_match_original_arch");
@@ -255,7 +260,7 @@ fn check_interface(golden: &mut Golden, name: &str, before: &Glm53FlashDflash2Mo
     };
     let cases = [
         ("合法", valid.clone(), true),
-        // 接近最大上下文时验证窗口被裁短：两边都不接受。
+        // Near the maximum context the verify window is shortened, which is rejected.
         ("验证行被裁短", changed(&|batch| {
             batch.groups[1].decode_requests[0].query_len = width - 1;
             batch.groups[1].decode_requests[0].committed_rows = 1;
@@ -283,7 +288,7 @@ fn check_interface(golden: &mut Golden, name: &str, before: &Glm53FlashDflash2Mo
     for (what, batch, accepted) in &cases {
         assert_eq!(after.check_input(batch).is_ok(), *accepted, "{name} {what}");
     }
-    // 编译了哪种范围就只接受哪种。
+    // Only the compiled scope is accepted.
     let scopes = [DsaCpScope::Dsa, DsaCpScope::Layer].map(|scope| changed(&|batch| batch.dsa_cp = vec![split_chunk(batch, 0, 0, scope, 0, &[(0, 50), (1, 50)])]));
     let inputs: Vec<_> = cases.into_iter().map(|(_, batch, _)| batch).chain(scopes).collect();
     let context = format!("{name} check_input");
@@ -346,7 +351,8 @@ fn dflash2_context_parallel_metrics_match_original_arch() {
     compare_cases("dflash2_context_parallel_metrics_match_original_arch", context_parallel_cases());
 }
 
-/// 求值一次的耗时（含把调度输入变成批次），两边交替跑、各取中位数。只打印，不判断快慢。
+/// Time of one evaluation (including turning the scheduler's input into a batch): both sides run in turn, median of each. Prints only,
+/// judges nothing.
 #[test]
 #[ignore = "需要 profile.db，用 release 跑：PYTHONPATH=<worktree> cargo test --release --lib dflash2_eval_time -- --ignored --nocapture"]
 fn dflash2_eval_time() {

@@ -1,13 +1,13 @@
-//! GLM-5.2 NVFP4 在 SGLang 上，纯 TP：每个 GPU 有全部行、切头，专家不分给各 rank 而是各切一段宽度：
-//! `arch/glm52_sglang_nvfp4_tp_dsa_moe.rs` 的 DSL 版本。
+//! GLM-5.2 NVFP4 on SGLang with TP only: every GPU has all the rows, a share of the heads and a slice of the width of every expert.
 //!
 //! ```text
-//! embedding → all-reduce → 第一层的输入 norm
-//! 78 层：attention → [all-reduce + 残差 + norm] → dense FFN 或 router、共享 ∥（routed 专家 → 加权求和并入共享）→ [all-reduce + 残差 + norm]
-//! → lm_head；可选 MTP 层只对 decode 请求跑一次
+//! embedding → all-reduce → input norm of the first layer
+//! 78 layers: attention → [all-reduce + residual + norm]
+//!            → dense FFN, or router, shared ∥ (routed experts → weighted sum with shared) → [all-reduce + residual + norm]
+//! → lm_head; the optional MTP layer runs once, on the decode requests only
 //! ```
-//! 方括号里是一次融合发射，行数超过 SGLang 的上限时拆成 all-reduce 和 norm；FFN 末尾并进去的是下一层的输入 norm，最后一层是 final norm。
-//! 各 rank 完全一样，同原 arch 只写一个 rank。
+//! A bracket is one fused launch, split into all-reduce and norm above SGLang's row limit. The norm fused after the FFN is the next
+//! layer's input norm, or the final norm after the last layer. All ranks are identical, so only one is recorded.
 
 use crate::unison::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
 use crate::unison::model::glm52::sglang_rules::{Glm52SglangNvfp4TpDsaMoeParallel, NormalizedBatch, SGLANG_MAX_FUSED_TOKENS, kv_cache_layout, normalize_input};
@@ -33,7 +33,7 @@ use super::ffn::{routing, ExpertSplit, MoeWeights, SwigluMlp, NVFP4_GROUP, SHARE
 use super::mtp::MtpEnds;
 use super::tensor_parallel::{DecoderLayer, FeedForward, Hidden};
 
-/// MTP 层的批次：只有 decode 请求，各一行。
+/// The MTP layer's batch: only decode requests, one row each.
 const MTP_DECODES: &str = "mtp_decodes";
 const FUSED_ALL_REDUCE_BACKENDS: &[&str] = &["flashinfer_trtllm"];
 
@@ -77,15 +77,16 @@ impl Glm52Sglang {
     }
 
     fn draft(&self, mtp: &Mtp, previous_hidden: Tensor) {
-        // decode 请求的行。SGLang 把它们排在批次的哪里没有核对过。
+        // The decode requests' rows. Where SGLang puts them in the batch is unverified.
         let combined = mtp.ends.combine_inputs(dsl::view_with_rows(previous_hidden, RowCountSource::Tokens, "mtp.previous_hidden"));
-        // IndexShare：用这个请求第一次 MTP 前向选好的下标，那次前向不在这一迭代里。
+        // IndexShare: use the indices selected in the request's first MTP pass, which is not in this iteration.
         let mut selected = (!mtp.layer.attention.computes_index()).then(|| SelectedTokens {
             indices: dsl::input_port("mtp.selected_tokens", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::param("index_topk", self.index_top_k))], DType::Fp32, false),
             indexer_query: None,
         });
-        // 原 arch 把 MTP 层当成主体中间的一层记账：输入 norm 算在“上一个 FFN”的融合发射里，只有拆开时才单独计；这一层末尾的融合发射照样
-        // 带一次 norm，拆开时只有 all-reduce。
+        // The MTP layer is priced like a layer in the middle of the body: its input norm belongs to the preceding fused launch and is
+        // priced here only when that launch is split. The fused launch at the end of this layer still includes a norm; when split it is
+        // only the all-reduce.
         let input_norm = mtp.layer.attention.input_norm;
         let fused = BatchPredicate::row_count_at_most(RowCountSource::Tokens, self.fused_max_rows(combined));
         let separate = dsl::when(&fused.negated(), || op::residual_rms_norm("mtp.input_norm", combined, combined, input_norm));
@@ -99,14 +100,14 @@ impl Glm52Sglang {
         op::fused_all_reduce_norm_max_rows(&hidden.last_dim(), hidden.dtype(), self.group, Some(SGLANG_MAX_FUSED_TOKENS))
     }
 
-    /// 求和、加残差、过 next_norm。separate_norm 是拆开时的 norm。返回 (新的残差流, 归一化后的激活)。
+    /// Sums over the ranks, adds the residual, applies next_norm (separate_norm when split). Returns (new residual, normed activation).
     fn all_reduce_and_norm(&self, sublayer: &str, partial: Tensor, residual: Tensor, next_norm: Tensor, separate_norm: impl Fn(Tensor) -> Tensor) -> (Tensor, Tensor) {
         let (all_reduce, fused) = (format!("{sublayer}.all_reduce"), format!("{sublayer}.all_reduce_residual_norm"));
         let names = AllReduceNormNames { all_reduce: &all_reduce, fused: Some(&fused) };
         op::all_reduce_then_norm(&names, partial, residual, next_norm, self.group, Some(SGLANG_MAX_FUSED_TOKENS), separate_norm)
     }
 
-    /// attention（含末尾的求和与 norm）和 FFN。返回 FFN 的输出（没有跨 rank 求和）和残差流。
+    /// Attention (with its sum and norm) and the FFN. Returns the FFN output, not summed over the ranks, and the residual stream.
     fn sublayers(&self, layer: &DecoderLayer, residual: Tensor, normed: Tensor, selected: &mut Option<SelectedTokens>) -> (Tensor, Tensor) {
         let partial = dsl::on_batch(ATTENTION, || layer.attention.forward_normed(normed, selected));
         let norm = layer.post_attention_norm;
@@ -115,7 +116,7 @@ impl Glm52Sglang {
             FeedForward::Dense(mlp) => mlp.forward(normed),
             FeedForward::Moe(moe) => {
                 let router_logits = op::gemm_fp32_output("moe.router", normed, moe.router);
-                // 原 arch 让共享专家和 routed 加求和整段重叠，虽然求和要读共享专家的输出。
+                // Modeled as overlapping the routed experts and the finalize as a whole, although the finalize reads the shared output.
                 let (shared_done, shared) = dsl::start_async(SHARED_EXPERTS_STREAM, || moe.shared_experts.forward(normed));
                 let quantized = op::nvfp4_quant("moe.routed_input_quant", normed, NVFP4_GROUP, "linear_e4m3");
                 let routed = op::fused_moe("moe.routed_experts", normed, quantized, NVFP4_GROUP, router_logits, moe.experts[0], &moe.routing, 0);
@@ -160,7 +161,7 @@ fn backend_defaults() -> BackendDefaults {
 
 fn check_partition(model: &Glm52ModelCfg, parallel: &Glm52SglangNvfp4TpDsaMoeParallel) -> Result<(), String> {
     let tp_size = u32::from(parallel.tp_size);
-    // 融合的 all-reduce 只在几个 TP 上测过，别的没有 profile 行可查。
+    // The fused all-reduce has been measured at a few TP sizes only; the others have no row in profile.db.
     if let Some(reason) = fused_all_reduce_refusal(FUSED_ALL_REDUCE_BACKENDS, &parallel.gpu_name, tp_size) {
         return Err(format!("tp_size {tp_size}：{reason}"));
     }
@@ -178,7 +179,8 @@ fn iteration_batch(batch: &NormalizedBatch) -> IterationBatch {
     rows(group.batch_tokens, group.request_count).with_named_batch(ATTENTION, attention_batch(&group.attention_input, group.request_count, 1))
 }
 
-/// demand 是主体 75 个 sparse 层的，按一个 rank 有全部专家统计。mtp_mode 不是 Off 时每个 decode 请求再跑一次 MTP 层（专家也是 NVFP4，用同一份需求）。
+/// demand is that of the 75 sparse body layers, for a rank with all the experts. Unless mtp_mode is Off, each decode request also runs
+/// the MTP layer once; its experts are NVFP4 too and use the same demand.
 pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52SglangNvfp4TpDsaMoeParallel, demand: &ExpertDemand, mtp_mode: Glm52MtpMode, folding: LayerFolding,
     bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel, BuildError> {
     check_partition(model, parallel).map_err(|reason| BuildError::InvalidProgram { program: name.clone(), reason })?;
@@ -227,7 +229,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52SglangNvfp4TpD
         forward,
         batch_rule: Box::new(move |input| {
             let normalized = normalize_input(input, max_model_len)?;
-            // 空迭代不跑（TP 只有一个组，没有需要跟着跑的空 rank）。
+            // An empty iteration does not run (TP has a single group, so no empty rank has to run along).
             if normalized.group.batch_tokens == 0 {
                 return Err("一次迭代至少一个 token".to_string());
             }

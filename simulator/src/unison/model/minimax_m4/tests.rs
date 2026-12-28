@@ -1,4 +1,4 @@
-//! 对照原 arch，规则见 [`arch_comparison`](crate::unison::model::arch_comparison)，没执行的 slot 记的 Input 也相同。
+//! Golden tests, by the rules in [`arch_comparison`](crate::unison::model::arch_comparison); slots that did not run log the same Input.
 
 use std::path::Path;
 
@@ -18,7 +18,7 @@ use crate::unison::model::arch_comparison::{call_configs, call_inputs, call_ran,
 use crate::unison::model::golden::Golden;
 use crate::unison::model::minimax_m4::attention::{index_key_bytes, DcpExchange};
 
-// ───────────────────────── 部署 ─────────────────────────
+// ───────────────────────── Deployments ─────────────────────────
 
 pub(crate) fn load_target() -> MinimaxM4ModelCfg {
     MinimaxM4ModelCfg::from_json(&Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/minimax_m4.json")).unwrap()
@@ -55,7 +55,7 @@ pub(crate) fn demand(m: &MinimaxM4ModelCfg) -> ExpertDemand {
     )
 }
 
-/// 报告用的专家热度（和 smoke preset 相同的文件）。
+/// The expert popularity used in the report (the same file as the smoke preset).
 pub(super) fn report_demand(model: &MinimaxM4ModelCfg, ranks: u16) -> ExpertDemand {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json");
     let routing = crate::arch_selector::routing::resolve_routing_source(RoutingKind::Popularity, None, model.n_routed_experts, ranks, model.num_moe_layers(),
@@ -63,7 +63,7 @@ pub(super) fn report_demand(model: &MinimaxM4ModelCfg, ranks: u16) -> ExpertDema
     ExpertDemand::popularity(&routing, model.num_moe_layers())
 }
 
-/// 报告 smoke preset 的公共部分：1M 上下文、每步 8192 行、融合通信一直参加比较。
+/// Common part of the report's smoke presets: 1M context, 8192 rows per step, fused communication always a candidate.
 fn report(tp: u16, dp: u16, draft_tokens: u32) -> MinimaxM4Parallel {
     MinimaxM4Parallel { max_model_len: 1 << 20, draft_tokens, expert_placement: expert_placement(0, false), ..parallel(tp, dp) }
 }
@@ -88,10 +88,10 @@ fn separate(parallel: MinimaxM4Parallel) -> MinimaxM4Parallel {
     MinimaxM4Parallel { attention_prologue: AttentionPrologue::Separate, ..parallel }
 }
 
-/// TP attention：报告的部署（pf_tp8、dec_tp8、dec_ideal64），再加门槛、捕获尺寸、分段 prologue 的变体。
+/// TP attention: the report's pf_tp8, dec_tp8, dec_ideal64, plus variants of thresholds, capture sizes and the separate prologue.
 fn tensor_parallel_deployments(draft_tokens: u32) -> Vec<(String, MinimaxM4Parallel)> {
     let rows_split = MinimaxM4Parallel { indexer_split: IndexerSplit::Rows, ..separate(tensor_parallel(8, draft_tokens, 8192)) };
-    // 门槛 512，捕获尺寸：补齐到 512 时正好到门槛，不补齐的 505..=511 行按每 rank 64 行补齐后也到。
+    // Threshold 512: padding to capture size 512 just reaches it; unpadded 505..=511 rows do too at 64 padded rows per rank.
     let threshold = MinimaxM4Parallel { fused_ag_min_rows: 512, fused_rs_min_rows: 520, cudagraph_capture_sizes: vec![8, 64, 256, 496], ..tensor_parallel(8, draft_tokens, 8192) };
     let unfused = MinimaxM4Parallel { fused_ag_min_rows: u32::MAX, fused_rs_min_rows: u32::MAX, ..tensor_parallel(4, draft_tokens, 8192) };
     vec![
@@ -104,7 +104,7 @@ fn tensor_parallel_deployments(draft_tokens: u32) -> Vec<(String, MinimaxM4Paral
     ]
 }
 
-/// DP attention：报告的 DP8、EP64（64 个冗余槽位）。
+/// DP attention: the report's DP8 and EP64 (64 redundant slots).
 fn data_parallel_deployments(draft_tokens: u32) -> Vec<(String, MinimaxM4Parallel)> {
     vec![
         ("dp8".to_string(), report(1, 8, draft_tokens)),
@@ -114,7 +114,7 @@ fn data_parallel_deployments(draft_tokens: u32) -> Vec<(String, MinimaxM4Paralle
     ]
 }
 
-/// 请求归一个 rank：报告的 G4（两组）和 G8，NCCL 与融合的 draft all-reduce。
+/// Requests owned by one rank: the report's G4 (two groups) and G8, with NCCL and fused draft all-reduce.
 fn owner_deployments(draft_tokens: u32) -> Vec<(String, MinimaxM4Parallel)> {
     vec![
         ("owner_g4x2_nccl".to_string(), MinimaxM4Parallel { draft_nccl_all_reduce: true, ..owner(4, 2, draft_tokens) }),
@@ -145,8 +145,8 @@ fn build_both(name: &str, parallel: &MinimaxM4Parallel, folding: LayerFolding, b
     let after = build(name.to_string(), &model, &draft, parallel.clone(), &demand, None, folding, bridge);
     match (before, after) {
         (Ok(before), Ok(after)) => Some((before, after)),
-        // profile_db 缺行：原 arch 也建不出来，没有可对照的数。The two sides build their kernels in different orders, so the row each
-        // reports first can differ: compare every row they ask for.
+        // Missing rows in profile_db: neither side can be built, so there are no metrics to compare. The two sides build their kernels in
+        // different orders, so the row each reports first can differ: compare every row they ask for.
         (Err(BuildError::MissingEntry { kind: expected, backend, spec }), Err(BuildError::MissingEntry { .. })) => {
             let expected_rows = profile_requests(|bridge| original::build(name.to_string(), &model, &draft, parallel.clone(), &demand, bridge).map(drop).unwrap());
             let actual_rows = profile_requests(|bridge| build(name.to_string(), &model, &draft, parallel.clone(), &demand, None, folding, bridge).map(drop).unwrap());
@@ -293,9 +293,9 @@ fn index_key_is_fp4_values_plus_e4m3_scales() {
     assert_eq!(index_key_bytes(128), 72);
 }
 
-// ───────────────────────── 批次 ─────────────────────────
+// ───────────────────────── Batches ─────────────────────────
 
-/// 一个 attention DP 组：prefill chunk，和 (上下文, 验证行数) 的 decode 请求。
+/// One attention DP group: prefill chunks, and decode requests as (context, verify rows).
 #[derive(Clone, Default)]
 pub(crate) struct Group {
     pub prefills: Vec<(u32, u32)>,
@@ -332,18 +332,19 @@ pub(crate) fn decodes(count: u32, first_context: u32, rows: u32) -> Vec<(u32, u3
     (0..count).map(|index| (first_context + 1009 * index, rows)).collect()
 }
 
-/// 覆盖：纯 decode、纯 prefill、混合、空组、短 append、门槛两侧的行数、被裁短的验证。每个批次是若干组，铺满全部组（不够时循环）。
+/// Covers decode only, prefill only, mixed, empty groups, short appends, rows on both sides of the thresholds, shortened verify. A batch
+/// is a list of groups, repeated until all groups are filled.
 fn batches(draft_tokens: u32, decode_only: bool) -> Vec<(&'static str, Vec<Group>)> {
     let rows = draft_tokens + 1;
     let decode = |count: u32, first: u32| Group { prefills: vec![], decodes: decodes(count, first, rows) };
-    // 行数恰好在门槛的两侧：506 / 7 / 8 …… 由一行的请求凑。
+    // Rows exactly on either side of a threshold: 506 / 7 / 8 … are reached with one-row requests.
     let exact = |total: u32| Group { prefills: vec![], decodes: (0..total / rows).map(|index| (5000 + 37 * index, rows)).chain((0..total % rows).map(|index| (9000 + index, 1))).collect() };
     let mut batches = vec![
         ("decode_64", vec![decode(64, 60_000)]),
         ("decode_1_short", vec![Group { prefills: vec![], decodes: vec![(rows, rows)] }]),
         ("decode_uneven_idle", vec![decode(40, 900), Group::default(), decode(3, 500_000), decode(17, 31)]),
         ("decode_one_group_only", vec![decode(9, 12_345), Group::default(), Group::default(), Group::default(), Group::default(), Group::default(), Group::default(), Group::default()]),
-        // 靠近上下文上限的请求只验证剩下的行。
+        // Requests close to the context limit verify only the rows that are left.
         ("verify_truncated", vec![Group { prefills: vec![], decodes: vec![(1 << 20, 1), (1_048_570, rows.min(3)), (70_000, rows)] }, decode(5, 4000)]),
         ("rows_504", vec![exact(504)]),
         ("rows_505", vec![exact(505)]),
@@ -377,7 +378,7 @@ pub(crate) fn iterwise_input(groups: Vec<ArchGroupInput>, broadcasts: Vec<u32>) 
 
 pub(crate) fn evaluate_iterwise(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInput) -> Evaluated {
     let evaluated = Evaluated::iterwise(model, tree_from(model.cost_log_manifest()), input);
-    // 不记 Input 的求值给同样的指标。
+    // Evaluating without logging Inputs gives the same metrics.
     let (mut plain_slots, mut plain_scratch) = (Vec::new(), Vec::new());
     assert_eq!(format!("{:?}", model.eval_iter(input, &mut plain_slots, &mut plain_scratch)), format!("{:?}", evaluated.total));
     evaluated
@@ -651,7 +652,7 @@ fn compare_deployments(golden: &mut Golden, deployments: Vec<(String, MinimaxM4P
     }
 }
 
-// ───────────────────────── 测试 ─────────────────────────
+// ───────────────────────── Tests ─────────────────────────
 
 #[test]
 fn tensor_parallel_structure_matches_original() {
@@ -737,7 +738,7 @@ fn decode_context_parallel_metrics_match_original() {
     golden.finish();
 }
 
-/// context-parallel prefill：chunk 数、广播的前缀、比 rank 少的行（有 rank 和投影组是空的）。
+/// Context-parallel prefill: number of chunks, broadcast prefixes, fewer rows than ranks (some ranks and projection groups are empty).
 fn compare_context_parallel(golden: &mut Golden, bridge: &PerfApiBridge) {
     let inputs: Vec<(&str, Vec<(u32, u32)>, Vec<u32>)> = vec![
         ("one_full_chunk", vec![(0, 8192)], vec![]),
@@ -781,8 +782,8 @@ fn context_parallel_metrics_match_original() {
     golden.finish();
 }
 
-/// Prefixes read from the host tiers: every target-only deployment declares the original's redistribution, gathers the same bytes
-/// in the same pieces, and rejects the same reads.
+/// Prefixes read from the host tiers: every target-only deployment declares the golden's redistribution, gathers the same bytes in the
+/// same pieces, and rejects the same reads.
 fn compare_tier_reads(golden: &mut Golden, bridge: &PerfApiBridge) {
     let deployments = tensor_parallel_deployments(0).into_iter().chain(data_parallel_deployments(0)).chain(owner_deployments(0));
     for (name, parallel) in deployments {
@@ -822,7 +823,8 @@ fn tier_read_metrics_match_original() {
     golden.finish();
 }
 
-/// 流水线：每个 stage 和整条流水线。报告的部署是 pp1dp8、pp2dp4、pp4dp2、pp8dp1、pp1dp1；pp3 有除不尽的层。
+/// Pipelines: each stage and the whole pipeline. The report's deployments are pp1dp8, pp2dp4, pp4dp2, pp8dp1 and pp1dp1; in pp3 the
+/// layers do not divide evenly.
 fn compare_pipelines(golden: &mut Golden, bridge: &PerfApiBridge) {
     let chunks = |chunks: &[(u32, u32)]| Group { prefills: chunks.to_vec(), decodes: vec![] }.iterwise();
     let microbatches = [
@@ -885,11 +887,12 @@ fn pipeline_metrics_match_original() {
     golden.finish();
 }
 
-/// 官方的两张图：报告的部署（TP7 最多 64 个请求、5125 页），加请求数上限不在区间边界上、页池比请求数小和 1 个请求的图。
+/// The two official graphs: the report's deployment (TP7 with up to 64 requests, 5125 pages), plus a request limit off a segment
+/// boundary, a page pool smaller than the request count, and a one-request graph.
 fn compare_official(golden: &mut Golden, stack: OfficialStack, bridge: &PerfApiBridge) {
     let config = |file: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
     let is_dcp = stack == OfficialStack::Dcp8;
-    // (最多几个请求, 页数, 用报告的专家热度文件, 上下文上限)
+    // (max requests, pages, use the report's expert popularity file, context limit)
     let plans = if is_dcp { vec![(1, None, true, 1 << 20), (1, None, false, 200_000)] }
         else { vec![(64, Some(5125), true, 1 << 20), (20, Some(5125), false, 200_000), (16, Some(5125), false, 1 << 20), (1, Some(64), true, 1 << 20)] };
     for (max_requests, pool_pages, popularity, max_context) in plans {
@@ -908,7 +911,7 @@ fn compare_official(golden: &mut Golden, stack: OfficialStack, bridge: &PerfApiB
             let after = official::build(&name, "B300-SXM-288GB", &target, &draft, plan(), 7, bridge);
             match (before, after) {
                 (Ok(before), Ok(after)) => Some((before, after)),
-                // 都缺行；建 kernel 的顺序不同，先碰到的那一行可以不同。
+                // Both miss rows; the kernels are built in different orders, so the first missing row can differ.
                 (Err(before), Err(after)) if [&before, &after].iter().all(|error| matches!(error.downcast_ref(), Some(BuildError::MissingEntry { .. }))) => None,
                 (before, after) => panic!("{name}: 原 {:?} 新 {:?}", before.err(), after.err()),
             }
@@ -921,7 +924,7 @@ fn compare_official(golden: &mut Golden, stack: OfficialStack, bridge: &PerfApiB
             group.decode_requests.iter_mut().zip(decodes).for_each(|(request, decode)| request.committed_rows = decode.2);
             SpeculativeArchInput { draft_tokens: 7, groups: vec![group], tokens_per_source_rank: vec![], dsa_cp: Vec::new() }
         };
-        // 各请求的上下文从短到长，接受的行数 1..=8 都有。
+        // Contexts from short to long, with every accepted row count in 1..=8.
         let requests = |count: u32| (0..count).map(|index| (1 + 2999 * index, 8, 1 + index % 8)).collect::<Vec<_>>();
         let mut inputs = vec![
             ("one".to_string(), step(&[], &[(40_000, 8, 5)])),
@@ -930,7 +933,7 @@ fn compare_official(golden: &mut Golden, stack: OfficialStack, bridge: &PerfApiB
             ("append_after_prefix".to_string(), step(&[900], &[])),
             ("longest_truncated".to_string(), step(&[], &[(max_context, 1, 1)])),
         ];
-        // 请求数恰好在捕获区间的两侧。
+        // Request counts exactly on either side of the capture segments.
         for count in [2, 4, 5, 8, 9, 16, 17, 20, 32, 33, 64] {
             if count <= max_requests {
                 inputs.push((format!("requests_{count}"), step(&[], &requests(count))));
@@ -1032,7 +1035,7 @@ fn official_tp7_metrics_match_original() {
     golden.finish();
 }
 
-/// 两种折叠只差 cost tree 的形状。
+/// The two foldings differ only in the shape of the cost tree.
 #[test]
 fn layer_folding_keeps_the_work() {
     let bridge = PerfApiBridge::structure_only();
@@ -1045,7 +1048,7 @@ fn layer_folding_keeps_the_work() {
     golden.finish();
 }
 
-/// 两边拒绝同样的输入和部署。
+/// Inputs and deployments that must be rejected.
 #[test]
 fn rejects_what_the_original_rejects() {
     let bridge = PerfApiBridge::structure_only();
@@ -1092,7 +1095,8 @@ fn rejects_what_the_original_rejects() {
     }
 }
 
-/// 一次求值的时间：两边交替跑，各取中位数。release 下跑：`cargo test --release --lib unison::model::minimax_m4::tests::evaluation_time -- --ignored --nocapture`。
+/// Time of one evaluation: both sides run alternately, median of each. Run in release:
+/// `cargo test --release --lib unison::model::minimax_m4::tests::evaluation_time -- --ignored --nocapture`.
 #[test]
 #[ignore = "计时，需要 profile_db 和 release"]
 fn evaluation_time() {

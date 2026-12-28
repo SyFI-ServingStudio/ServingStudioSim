@@ -1,16 +1,16 @@
-//! 引擎规则 → 这一迭代的批次。模型里没有引擎规则：补齐、bounded replay、deferred back pass、空 rank 的 dummy 都在这里算成
-//! 命名批次、命名行数和条件。
+//! Engine rules → this iteration's batch. The model holds no engine rules: padding, bounded replay, the deferred back pass and dummy
+//! rows on empty ranks are worked out here into named batches, named row counts and predicates.
 //!
-//! 批次树（TP 只有一组请求；DP 时每个节点另有 `rank_batches`，每个 rank 一份）：
+//! The batch tree (TP has one group of requests; under DP every node also has `rank_batches`, one per rank):
 //!
 //! ```text
-//! 整个迭代              cut 之前的层跑的行（不 replay 时就是全部层）
-//! ├─ DRAFT              （投机时）draft 模型跑的行，和这一步采样、记账用的行数
-//! └─ LATE               cut 层及以后的层跑的行：replay 时每个请求只留最后 window 行，不 replay 时同上
-//!    └─ EVERY_ROW       （只有 cut 层用）cut 之前那份行：cut 层先对它写一遍 KV，再把要留的行收集起来
+//! whole iteration       rows of the layers before the cut (of all layers without replay)
+//! ├─ DRAFT              (speculation) the draft model's rows, and row counts of this step's sampling and bookkeeping
+//! └─ LATE               rows of the cut layer and later: the last window rows of each request under replay, else the same rows
+//!    └─ EVERY_ROW       (cut layer only) the rows before the cut: the cut layer writes their KV, then gathers the rows to keep
 //! ```
 //!
-//! 规则本身直接用原 arch 的归一化函数，这里只把它的结果写成批次。
+//! The rules are normalization functions in `config`, `data_parallel`, `dspark`, `deepinfer_dflash`; their results become batches here.
 
 use crate::contract::{SpeculativeArchInput, UnifiedArchInput};
 use crate::unison::model::deepseek_v41::config::{
@@ -23,67 +23,67 @@ use crate::unison::model::deepseek_v41::deepinfer_dflash::normalize_dp_dspark_in
 use crate::unison::model::deepseek_v41::dspark::normalize_dspark_input;
 use crate::unison::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 
-/// cut 层及以后的层跑的行。
+/// Rows of the cut layer and the layers after it.
 pub const LATE: &str = "late_layers";
-/// draft 模型跑的行；request_count 是 draft graph 里的请求数（含补齐）。
+/// Rows of the draft model; request_count is the draft graph's requests, padding included.
 pub const DRAFT: &str = "draft";
-/// LATE 里：cut 之前的那份行。
+/// Inside LATE: the rows before the cut.
 pub const EVERY_ROW: &str = "every_row";
 
-// ───── 每份行的条件 ─────
+// ───── Predicates on a set of rows ─────
 
-/// 有行要跑。deferred back pass 没有存货、或只有 back pass 的一步，cut 的一侧没有行，那些层整个跳过。
+/// There are rows to run. A deferred back pass without a stash, or a step that is only a back pass, leaves one side of the cut empty.
 pub const RUNS: &str = "runs";
-/// 小批次的 FULL graph：mHC 系数在旁边的 stream 上算。
+/// A small batch's FULL graph: the mHC coefficients are computed on a side stream.
 pub const MHC_OVERLAP: &str = "mhc_overlap";
-/// attention 的 aux stream 开着（FULL graph）。
+/// Attention's aux stream is on (FULL graph).
 pub const AUX_STREAM: &str = "aux_stream";
 pub const HAS_DECODE: &str = "has_decode";
-/// 这一步在 cut 处分开（inline replay 或 deferred back pass）。
+/// This step splits at the cut (inline replay or deferred back pass).
 pub const SPLITS_AT_CUT: &str = "splits_at_cut";
-/// replay 的行要写回整个批次（deferred 时不写回）。
+/// The replayed rows are written back into the whole batch (not when deferred).
 pub const SCATTERS: &str = "scatters";
 
-// ───── 命名行数 ─────
+// ───── Named row counts ─────
 
-/// decode 段的发射覆盖几行：FULL graph 里是补齐后的行，否则是真实的 decode 行。
+/// Rows the decode launches cover: padded rows in the FULL graph, otherwise the real decode rows.
 pub const DECODE_LAUNCH_ROWS: RowCountSource = RowCountSource::Named("decode_launch_rows");
-/// 补齐后的行里去掉 prefill 的行；没有 decode 时为 0。
+/// Padded rows minus the prefill rows; 0 without decode.
 pub const DECODE_SEGMENT_ROWS: RowCountSource = RowCountSource::Named("decode_segment_rows");
 pub const PREFILL_ROWS: RowCountSource = RowCountSource::Named("prefill_rows");
-/// prefill 段加 decode 段的行；只有 prefill 时不含补齐。
+/// Rows of the prefill and decode segments; without padding when there is only prefill.
 pub const SEGMENT_ROWS: RowCountSource = RowCountSource::Named("segment_rows");
-/// 每个 prefill 请求从滑窗 cache 里读的 key 数之和。
+/// Keys read from the sliding-window cache, summed over the prefill requests.
 pub const WINDOW_KEYS: RowCountSource = RowCountSource::Named("window_keys");
-/// 头部各段的行数。
+/// Row counts of the parts of the head.
 pub const HEAD_POST_ROWS: RowCountSource = RowCountSource::Named("head_post_rows");
 pub const HEAD_ROWS: RowCountSource = RowCountSource::Named("head_rows");
 pub const LOGITS_ROWS: RowCountSource = RowCountSource::Named("logits_rows");
 
-// ───── DRAFT 批次上的命名行数 ─────
+// ───── Named row counts of the DRAFT batch ─────
 
-/// target 这一步排进来的行（写 draft KV）。
+/// Rows the target scheduled this step (their draft KV is written).
 pub const CONTEXT_ROWS: RowCountSource = RowCountSource::Named("context_rows");
-/// target 实际跑的行，含补齐。
+/// Rows the target ran, padding included.
 pub const TARGET_ROWS: RowCountSource = RowCountSource::Named("target_rows");
-/// target 这一步出 logits 的行。
+/// Rows the target produced logits for this step.
 pub const SAMPLED_ROWS: RowCountSource = RowCountSource::Named("sampled_rows");
-/// 要做拒绝采样时等于 SAMPLED_ROWS；没有 decode 请求时为 0。
+/// Equal to SAMPLED_ROWS when rejection sampling runs; 0 without decode requests.
 pub const REJECTION_ROWS: RowCountSource = RowCountSource::Named("rejection_rows");
-/// 重采的请求（decode 请求）。
+/// Requests that are resampled (the decode requests).
 pub const RESAMPLED_REQUESTS: RowCountSource = RowCountSource::Named("resampled_requests");
-/// 这一步真实的请求。
+/// This step's real requests.
 pub const STEP_REQUESTS: RowCountSource = RowCountSource::Named("step_requests");
-/// 每个请求的起点再加一个终点。
+/// One start offset per request, plus one end.
 pub const REQUEST_OFFSETS: RowCountSource = RowCountSource::Named("request_offsets");
-/// 一步的 token 上限，和其中没用到的部分。
+/// The token limit of a step, and the part of it that is unused.
 pub const BATCH_CAPACITY_ROWS: RowCountSource = RowCountSource::Named("batch_capacity_rows");
 pub const UNFILLED_ROWS: RowCountSource = RowCountSource::Named("unfilled_rows");
-/// 每个 KV 组一份 token 上限。
+/// One token limit per KV group.
 pub const KV_SLOT_ROWS: RowCountSource = RowCountSource::Named("kv_slot_rows");
-/// 引擎的请求槽位数。
+/// The engine's request slots.
 pub const SEQUENCE_SLOTS: RowCountSource = RowCountSource::Named("sequence_slots");
-/// 这一步的请求一共占多少个 KV 块。
+/// KV blocks held by all of this step's requests.
 pub const BLOCK_TABLE_ENTRIES: RowCountSource = RowCountSource::Named("block_table_entries");
 /// Row counts the batches built here give (some only the named batch they are counted on).
 pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
@@ -93,12 +93,12 @@ pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
     RowCountSource::Named("stored_keys_ratio2"), RowCountSource::Named("loaded_keys_ratio1"), RowCountSource::Named("loaded_keys_ratio2"),
 ];
 
-/// 这一步新写的压缩 KV 条数：每个 prefill 块凑满几条写几条（至少一条），decode 行在它的位置凑满一条时写一条。
+/// Compressed KV entries written this step: a prefill chunk writes those it completes (at least one), a decode row one if it completes it.
 pub fn stored_keys(compress_ratio: u32) -> RowCountSource {
     RowCountSource::Named(if compress_ratio == 2 { "stored_keys_ratio2" } else { "stored_keys_ratio1" })
 }
 
-/// prefill 请求的上下文一共多少条压缩 KV。
+/// Compressed KV entries in the prefill requests' contexts.
 pub fn loaded_keys(compress_ratio: u32) -> RowCountSource {
     RowCountSource::Named(if compress_ratio == 2 { "loaded_keys_ratio2" } else { "loaded_keys_ratio1" })
 }
@@ -107,23 +107,23 @@ pub fn has_rows(source: RowCountSource) -> BatchPredicate {
     BatchPredicate::row_count_at_most(source, 0).negated()
 }
 
-/// KV cache 的组数：全部的，和其中 draft 的。
+/// Number of KV cache groups: all of them, and the draft's among them.
 #[derive(Clone, Copy, Debug)]
 pub struct DraftGroups {
     pub(crate) kv: DeepseekV41KvGroups,
     pub draft_kv: u32,
 }
 
-/// 投机的批次规则。`BatchRules::graphs` 这时按验证宽度建。
+/// Batch rules for speculation. `BatchRules::graphs` is then built for the verify width.
 pub struct SpeculationRules {
     pub draft_tokens: u32,
     pub kv_groups: DraftGroups,
     pub max_num_batched_tokens: u32,
-    /// DeepInfer 的 target graph 和 draft graph 的尺寸；vLLM 的两种 graph 都在 `graphs` 里。
+    /// Sizes of DeepInfer's target graph and draft graph; for vLLM both kinds are in `graphs`.
     pub deepinfer_graphs: Option<(Vec<u32>, Vec<u32>)>,
 }
 
-/// 一个 rank 的 draft 和采样。
+/// One rank's draft and sampling.
 struct DraftStep<'a> {
     layer: &'a LayerInput,
     context_rows: u32,
@@ -131,9 +131,9 @@ struct DraftStep<'a> {
     shape: &'a PlumbingShape,
 }
 
-/// 部署的批次规则。
+/// The deployment's batch rules.
 pub struct BatchRules {
-    /// DP rank 数；None 是一组请求（TP）。
+    /// Number of DP ranks; None means one group of requests (TP).
     pub data_parallel: Option<u32>,
     pub graphs: DeepseekV41CudaGraphs,
     pub max_model_len: u32,
@@ -142,7 +142,7 @@ pub struct BatchRules {
     pub speculation: Option<SpeculationRules>,
 }
 
-/// 一步在一个 rank 上的样子。
+/// One step as one rank sees it.
 pub struct RankStep<'a> {
     pub full: &'a LayerInput,
     pub late: Option<&'a LayerInput>,
@@ -156,7 +156,7 @@ impl BatchRules {
             None => {
                 let step = DeepseekV41Step::from_unified(input, self.max_model_len)?;
                 let back = group_back_pairs(input, self.max_model_len)?;
-                // 每个请求一行 logits；不投机时一个 decode 请求一行。
+                // One row of logits per request; without speculation a decode request has one row.
                 let normalized = normalize_step(&self.graphs, &step, 1, step.request_count(), self.replay.as_ref(), back.as_deref());
                 Ok(self.tensor_parallel_batch(&normalized))
             }
@@ -167,7 +167,7 @@ impl BatchRules {
         }
     }
 
-    /// 投机的一步：target 验证，然后 draft。
+    /// A speculative step: the target verifies, then the draft runs.
     pub fn speculative_batch(&self, input: &SpeculativeArchInput) -> Result<IterationBatch, String> {
         let speculation = self.speculation.as_ref().expect("部署没有投机");
         if self.data_parallel.is_none() {
@@ -193,7 +193,7 @@ impl BatchRules {
         let mut batch = self.rows(step.layer);
         batch.request_count = shape.draft_requests;
         batch.named_row_counts.extend([
-            // draft 的每行都出 base logits。
+            // Every draft row produces base logits.
             ("head_post_rows", step.layer.rows),
             ("head_rows", step.layer.rows),
             ("logits_rows", step.layer.rows),
@@ -229,7 +229,7 @@ impl BatchRules {
         over_ranks(ranks.iter().map(|rank| self.front(rank)).collect()).with_named_batch(LATE, late)
     }
 
-    /// cut 之前的行，和头部各段的行数。
+    /// Rows before the cut, and the row counts of the parts of the head.
     fn front(&self, rank: &RankStep) -> IterationBatch {
         let post_rows = rank.late.map_or(rank.full.rows, |late| late.rows);
         let head_rows = if rank.deferred { post_rows } else { rank.full.rows };
@@ -246,7 +246,7 @@ impl BatchRules {
             .with_named_batch(EVERY_ROW, self.rows(rank.full))
     }
 
-    /// 一组层跑的行。
+    /// Rows one set of layers runs.
     pub fn rows(&self, layer: &LayerInput) -> IterationBatch {
         let attention = &layer.attention;
         let pairs = &attention.prefill_query_context_pairs;
@@ -263,7 +263,7 @@ impl BatchRules {
             padded_token_count: layer.rows,
             request_count: pairs.len() as u32 + live_decode_rows,
             prefill_chunk_pairs: pairs.iter().map(|&(query, context)| (context - query, query)).collect(),
-            // 投机验证的每一行也是单独的一条：decode 段把它们摊平成一行一个请求。
+            // Each speculative verify row is an entry of its own: the decode segment flattens them to one row per request.
             decode_requests: attention.decode_kv_lens.iter().map(|&kv| DecodeRequest::single(kv + 1)).collect(),
             replays_full_graph: attention.full_graph,
             rank_batches: Vec::new(),
@@ -290,7 +290,7 @@ impl BatchRules {
     }
 }
 
-/// 各 rank 的批次合成一份；整组有没有行看有没有 rank 有行。
+/// Joins the ranks' batches; the group runs when any rank has rows.
 pub fn over_ranks(ranks: Vec<IterationBatch>) -> IterationBatch {
     let runs = ranks.iter().any(|rank| rank.flag(RUNS));
     IterationBatch::from_rank_batches(ranks).with_flag(RUNS, runs)

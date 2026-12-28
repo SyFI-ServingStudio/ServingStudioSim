@@ -1,9 +1,9 @@
-//! `gemm_dgrad`：linear 的输入梯度 input_grad[m, k] = output_grad[m, n] · weight[n, k]（NN 布局）。
+//! `gemm_dgrad`: input gradient of a linear, input_grad[m, k] = output_grad[m, n] · weight[n, k] (NN layout).
 //!
-//! 训练 kernel（Megatron-LM / Transformer Engine 的 linear backward）。Rust 侧先定契约：Python 的
-//! `GemmDgradArgs` 以后照这里的 payload 字段（backend, m, n, k, dtype）实现 runner。
+//! A training kernel (the linear backward of Megatron-LM / Transformer Engine). The payload fields (backend, m, n, k, dtype)
+//! match the Python `GemmDgradArgs`.
 //!
-//! 与 forward 的 `single_gemm`（NT）形状相同、布局不同，cuBLAS 选的 kernel 不同，所以单独测。
+//! Measured apart from the forward's `single_gemm` (NT): same shapes, but cuBLAS picks a different kernel for the other layout.
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::CacheKind;
@@ -16,9 +16,9 @@ pub struct GemmDgradKernelConfig {
     #[serde(deserialize_with = "de_backends")]
     pub backends: Vec<&'static str>,
     pub gpu_name: String,
-    /// forward linear 的输出宽度（weight 的行数）。
+    /// Output width of the forward linear (rows of weight).
     pub n: Dim,
-    /// forward linear 的输入宽度（weight 的列数）。
+    /// Input width of the forward linear (columns of weight).
     pub k: Dim,
     #[compute_dtype]
     pub dtype: DType,
@@ -26,7 +26,7 @@ pub struct GemmDgradKernelConfig {
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
 pub struct GemmDgradKernelInput {
-    /// token 数（forward 的 m）。
+    /// Token count (the forward's m).
     pub m: u32,
 }
 
@@ -79,7 +79,7 @@ mod tests {
         assert_eq!(grid.axes()[0].len(), 63);
     }
 
-    /// 线上字段是给 Python `GemmDgradArgs` 的契约。
+    /// These payload fields are the contract with the Python `GemmDgradArgs`.
     #[test]
     fn enumerate_emits_contract_fields() {
         let config = config();

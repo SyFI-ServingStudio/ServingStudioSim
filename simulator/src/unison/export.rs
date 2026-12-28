@@ -1,19 +1,25 @@
-//! 执行 IR：把编译好的 Unison 程序在一次具体迭代上写成 JSON，给 `profiling/program_exec` 在真实 GPU 上按顺序发射 kernel。
+//! Execution IR: a compiled Unison program on one concrete iteration, as JSON, so that `profiling/program_exec` can launch its kernels in
+//! order on a real GPU.
 //!
-//! [`export`] 对任何模型都一样，内容都从录制和编译结果来：
-//! - `tensors`：程序用到的每个张量的 shape（符号和这一迭代的值）、dtype（加载时要转换的参数另有 checkpoint 里的 dtype）、种类、视图（底下的张量、在最后一维的偏移；
-//!   条件汇合这一迭代取哪一支）；
-//! - `calls`：按录制顺序的调用，读写带形参名（[`OpDescription::operand_names`](crate::unison::op::OpDescription::operand_names)）、
-//!   所在 stream、这一迭代是否执行、对应哪些 slot；`math` 是它算的公式和常数（[`OpMath`]），`note` 是公式之外容易写错的地方，没写的调用是 null；
-//! - `slots`：L1 kind、config、Input、是否执行；执行的 slot 还有选中的 backend、逐次发射的 `launches`（[`SlotLaunches`]：每次的
-//!   profiler 参数 `args`，包括 fused MoE 的专家分布，和预测读了哪几行）、整组发射重复几遍 `repeat`、profile.db 预测的总时间。
+//! [`export`] is the same for every model; everything comes from the recording and the compiled program:
+//! - `tensors`: each tensor's shape (symbols, and values in this iteration), dtype (plus the checkpoint's if loading converts it), kind
+//!   and view (the tensor underneath and the offset in the last dimension; for a select, the side this iteration takes);
+//! - `calls`: in recording order, with the parameter name of each tensor read or written
+//!   ([`OpDescription::operand_names`](crate::unison::op::OpDescription::operand_names)), the stream, whether it runs in this iteration,
+//!   and its slots. `math` is the formula and constants ([`OpMath`]), `note` what is easy to get wrong beyond the formula; null if not
+//!   stated;
+//! - `slots`: L1 kind, config, Input and whether it runs. One that runs also has the chosen backend, its `launches` ([`SlotLaunches`]:
+//!   for each, the profiler arguments `args`, including a fused MoE's expert distribution, and which rows the prediction read), `repeat`
+//!   for the whole group of launches, and the total time predicted from profile.db.
 //!
-//! 一份 IR 是一个 rank 的程序（[`RankView`]）：`dsl::per_rank` 区域里只留这个 rank 的调用，区域外的调用各 rank 相同。
+//! An IR is one rank's program ([`RankView`]): of a `dsl::per_rank` region only this rank's calls stay; calls outside are the same for
+//! every rank.
 //!
-//! 预测和执行用同一份 `args`：Input 落在网格点上时，它就是预测读的那一行；不在网格点上时 `prediction.rows_read` 会多于一行或
-//! `prediction.extrapolated` 为真，此时预测是插值或外推，不是同一参数的实测。
+//! Prediction and execution use the same `args`. If the Input is on a grid point, they are the row the prediction read. If not,
+//! `prediction.rows_read` has more than one row or `prediction.extrapolated` is true: the prediction is interpolated or extrapolated, not
+//! measured with these arguments.
 //!
-//! [`generate`] 是 `simulator unison-export` 的入口，只负责从命令行参数建出程序。
+//! [`generate`] is what `simulator unison-export` runs; it only builds the program from the command line.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -39,11 +45,11 @@ use crate::unison::op::workspace::WorkspaceParams;
 use crate::unison::op::SlotLaunches;
 use crate::unison::trace::{self, DurationSource, MixedDurations};
 
-/// IR 的版本：执行器只认识同一个版本。
+/// Version of the IR; the executor accepts only its own.
 pub const IR_VERSION: u32 = 4;
 
-/// 程序 `program` 在 `batch` 上第 `rank` 个 rank 的执行 IR。`predict` 给出每个 slot 在一份批次上的预测（[`trace::mixed_durations`]，或测试用的
-/// [`MixedDurations::placeholder_only`]）。
+/// The execution IR of rank `rank` of program `program` on `batch`. `predict` predicts every slot on a batch ([`trace::mixed_durations`],
+/// or [`MixedDurations::placeholder_only`] in tests).
 pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, batch: &IterationBatch, predict: impl Fn(&IterationBatch) -> MixedDurations, rank: u32)
     -> Result<Value, String> {
     if !batch.rank_batches.is_empty() {
@@ -83,7 +89,7 @@ pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, 
         })
         .collect::<Result<Vec<Value>, String>>()?;
 
-    // 谓词成立、且至少一个 slot 发射才算执行。
+    // A call runs if its predicates hold and at least one slot launches.
     let predicates_met = |call: &RecordedCall| call.predicates.iter().all(|(predicate, path)| predicate.is_met(batch.at_path(path)));
     let executed: BTreeMap<usize, bool> = program_calls.iter()
         .map(|&(index, call)| {
@@ -91,7 +97,7 @@ pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, 
             (index, predicates_met(call) && launches)
         })
         .collect();
-    // 在选中的 backend 上没有 kernel 的 op：它的输出就是它的输入。
+    // Ops without a kernel on the chosen backend: their output is their input.
     let forwarding_slots = compiled.forwarding_slots(batch);
     let forwards = |index: usize| call_slots.get(&index).is_some_and(|slots| slots.iter().all(|&slot| forwarding_slots[slot]));
     let forwarded: BTreeMap<Tensor, Tensor> = program_calls.iter()
@@ -130,13 +136,13 @@ pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, 
         "gpu_name": recording.gpu_name,
         "rank": rank,
         "batch": {
-            // 第一维是 Tokens 的张量按这个次序放行；同类请求按下面两个列表的次序。
+            // Row order of tensors whose first dimension is Tokens; within a kind, requests follow the two lists below.
             "row_order": ["decode", "prefill"],
             "tokens": batch.token_count, "padded_tokens": batch.padded_token_count, "requests": batch.request_count,
             "prefill_chunk_pairs": batch.prefill_chunk_pairs, "decode_kv_lens": batch.decode_kv_lens(),
         },
         "tensors": tensors,
-        // 有几种实现的段：这个部署选了哪条，还有哪些可选。没选的不在 calls 里。
+        // Segments with several implementations: the one this deployment chose and the options. The others are not in calls.
         "segment_variants": recording.segment_variants.iter().filter(|entry| entry.program_index == program_index)
             .map(|entry| json!({ "segment": entry.segment, "layer": entry.layer_index, "chosen": entry.chosen, "options": entry.options })).collect::<Vec<_>>(),
         "calls": calls,
@@ -145,7 +151,8 @@ pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, 
     }))
 }
 
-/// 一个执行的 slot：逐次发射的 backend 和参数，和预测。`backend` 是各次共同的那个，各次不同时是 null。时间取自 `priced`。
+/// A slot that runs: backend and arguments of each launch, and the prediction. `backend` is the one all launches share, or null. The time
+/// comes from `priced`.
 fn launches_of(index: usize, kind: &str, config: &Value, launches: &SlotLaunches, durations: &MixedDurations, priced: &MixedDurations) -> Result<Value, String> {
     let entry = inventory::iter::<KernelQueryEntry>.into_iter().find(|entry| entry.kind == kind).ok_or_else(|| format!("kernel 注册表里没有 kind {kind}"))?;
     let first_candidate = config["backends"][0].as_str().ok_or("config 没有候选 backend")?;
@@ -173,7 +180,7 @@ fn launches_of(index: usize, kind: &str, config: &Value, launches: &SlotLaunches
     }))
 }
 
-/// 一次发射：参数，和预测读了 profile.db 的哪几行。
+/// One launch: its arguments, and the profile.db rows the prediction read.
 fn launch_of(entry: &KernelQueryEntry, config: &Value, backend: &str, input: &Value) -> Result<Value, String> {
     let args = (entry.args_at_input)(config.clone(), backend, input).map_err(|error| error.to_string())?;
     let rows = (entry.rows)(config.clone(), Some(backend), std::slice::from_ref(input)).map_err(|error| error.to_string())?;
@@ -220,7 +227,7 @@ fn export_call(index: usize, call: &RecordedCall, rank_view: &RankView, executed
         "include_in_total": call.include_in_total,
         "slots": slots,
         "math": call.math,
-        // 公式之外容易写错的地方。
+        // What is easy to get wrong beyond the formula.
         "note": call.math.as_ref().and_then(OpMath::note).or(call.note),
         // Set where the program leaves a rank region: "own" (every rank goes on with its own tensor, not rank 0's) or "representative".
         "rank_choice": call.rank_choice.map(|choice| match choice {
@@ -258,8 +265,9 @@ fn collect_with_bases(recording: &Recording, rank_view: &RankView, tensor: Tenso
     }
 }
 
-/// 一个 rank 看到的程序。`dsl::per_rank` 的各 rank 录的是同一段程序，区域外的调用却只写着其中一个 rank 的输出（例如 MoE 合并读
-/// 最忙的那个 rank），所以按录制顺序把别的 rank 的输出对应到这个 rank 的同一个输出。
+/// The program as one rank sees it. All ranks of a `dsl::per_rank` record the same program, but calls outside the region name only one
+/// rank's output (a MoE combine reads the busiest rank's). So the other ranks' outputs map to this rank's same output, by recording
+/// order.
 struct RankView {
     rank: u32,
     counterparts: BTreeMap<Tensor, Tensor>,
@@ -313,12 +321,13 @@ struct ViewResolver<'a> {
     /// The storages written by calls whose predicates hold.
     written: BTreeSet<Tensor>,
     rank_view: &'a RankView,
-    /// 没有 kernel 的 op 的输出 → 它的输入。
+    /// Output of an op without a kernel → its input.
     forwarded: BTreeMap<Tensor, Tensor>,
 }
 
 impl ViewResolver<'_> {
-    /// 这个张量这一迭代有没有内容：端口和常驻的张量总有；激活要有一个谓词成立的调用写它。
+    /// Whether the tensor has contents in this iteration: ports and resident tensors always do, an activation needs a writer whose
+    /// predicates hold.
     fn is_produced(&self, tensor: Tensor) -> Result<bool, String> {
         let tensor = self.rank_view.on_this_rank(tensor);
         if let Some(&source) = self.forwarded.get(&tensor) {
@@ -422,88 +431,91 @@ fn export_tensor(recording: &Recording, tensor: Tensor, views: &ViewResolver) ->
 
 // ───── `simulator unison-export` ─────
 
-/// 可导出的模型。
+/// Models that can be exported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportModel {
-    /// GLM-5.3-Flash（FP8 block），vLLM TP 部署。
+    /// GLM-5.3-Flash (FP8 block), vLLM TP deployment.
     Glm53FlashTp,
 }
 
-/// 一个 case：连续几层、一次迭代：decode 请求（每个 1 个 token）加上至多一个 prefill chunk。
+/// A case: some consecutive layers and one iteration of decode requests (1 token each) plus at most one prefill chunk.
 #[derive(Clone, Debug, clap::Args, Serialize)]
 pub struct ExportCase {
     #[arg(long, value_enum, default_value = "glm53-flash-tp")]
     pub model: ExportModel,
     #[arg(long, default_value_t = 1)]
     pub tp_size: u16,
-    /// 导出 TP 组里第几个 rank 的程序。EP 的 rank 按负载排，0 是最忙的。
+    /// Which rank of the TP group to export. EP ranks are ordered by load; 0 is the busiest.
     #[arg(long, default_value_t = 0)]
     pub rank: u32,
-    /// vLLM 在 absorb 之后和 attention 输出处各多一次拷贝：3f667d7eb 有，5629b2614 没有。
+    /// vLLM's extra copies after the absorb and at the attention output: 3f667d7eb has them, 5629b2614 does not.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub mla_layout_copies: bool,
-    /// FlashKDA 之前把 q/k/v 各拷贝成连续的：b443c1cc4e 到 602811546b 之前有；3f667d7eb 的 GLM 不走 FlashKDA，5629b2614 不拷贝。
+    /// Copy q/k/v to contiguous memory before FlashKDA: b443c1cc4e until 602811546b does; GLM in 3f667d7eb does not use FlashKDA,
+    /// 5629b2614 does not copy.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub kda_qkv_copies: bool,
-    /// router gate 每层只算一次：fork 提交 1768273c13 起如此，3f667d7eb 算两次。
+    /// Compute the router gate once per layer: so since fork commit 1768273c13; 3f667d7eb computes it twice.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub router_gate_once: bool,
-    /// FP8 的 fused MoE 之前把量化的 scale 转置一次（`moe.routed_scale_transpose`）：3f667d7eb 有，5629b2614 没有。
+    /// Transpose the quantization scales before the FP8 fused MoE (`moe.routed_scale_transpose`): 3f667d7eb does, 5629b2614 does not.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub moe_input_copy: bool,
-    /// 整批 prefill 的上下文都不超过 index_topk 时 prefill 行怎么算 attention。vLLM 默认是 attend-all；它的 kernel 还没有 profile.db 的行，
-    /// 导出的 IR 里那几个 slot 没有预测（列在摘要的 no_prediction）。
+    /// Attention of the prefill rows when no prefill context in the batch exceeds index_topk. vLLM's default is attend-all; its kernels
+    /// have no profile.db rows yet, so those slots have no prediction in the IR (see no_prediction in the summary).
     #[arg(long, value_enum, default_value = "sparse-selected")]
     pub short_prefill_attention: ShortPrefillAttention,
-    /// 稀疏 MLA 的 prefill query 怎么分给 TP 组。vLLM 的 TP 默认是 by-tokens（`attention_config.sparse_mla_shard_q`）；要 tp_size > 1 和
-    /// `--mla-layout-copies false`。
+    /// How sparse MLA prefill queries are split over the TP group. vLLM's TP default is by-tokens
+    /// (`attention_config.sparse_mla_shard_q`), which needs tp_size > 1 and `--mla-layout-copies false`.
     #[arg(long, value_enum, default_value = "by-heads")]
     pub prefill_query_sharding: PrefillQuerySharding,
-    /// by-tokens 时一次迭代至少要有这么多 prefill 行才按 token 分：vLLM 的 `attention_config.sparse_mla_shard_q_min_tokens`。
+    /// With by-tokens, split by token only if the iteration has at least this many prefill rows: vLLM's
+    /// `attention_config.sparse_mla_shard_q_min_tokens`.
     #[arg(long, default_value_t = query_shard::DEFAULT_MIN_PREFILL_TOKENS, value_parser = clap::value_parser!(u32).range(1..))]
     pub shard_q_min_tokens: u32,
-    /// 换掉几个调用的默认 backend：`调用名=backend`，逗号分隔；空字符串不换。
+    /// Replace the default backend of some calls: `call name=backend`, comma-separated; an empty string replaces none.
     #[arg(long, value_delimiter = ',')]
     pub call_backends: Vec<String>,
-    /// 从第几层开始。
+    /// First layer.
     #[arg(long)]
     pub layer: u32,
-    /// 连续几层。
+    /// Number of consecutive layers.
     #[arg(long, default_value_t = 1)]
     pub layer_count: u32,
-    /// decode 请求数（= decode token 数）。整个批次的 token 数不能需要 CUDA graph 补齐，否则真实行和补齐的行不同。
+    /// Decode requests (= decode tokens). The batch's token count must not need CUDA graph padding, or real and padded rows would differ.
     #[arg(long, default_value_t = 0)]
     pub requests: u32,
-    /// 每个 decode 请求的上下文长度。
+    /// Context length of each decode request.
     #[arg(long, default_value_t = 4096)]
     pub context_length: u32,
-    /// prefill chunk 的 token 数；0 表示没有 prefill 请求。
+    /// Tokens of the prefill chunk; 0 for no prefill request.
     #[arg(long, default_value_t = 0)]
     pub prefill_tokens: u32,
-    /// 这个 prefill 请求在 chunk 之前已经写进 cache 的 token 数。
+    /// Tokens the prefill request already has in cache before the chunk.
     #[arg(long, default_value_t = 0)]
     pub prefill_prefix: u32,
-    /// 路由 corpus 的 manifest.json。
+    /// manifest.json of the routing corpus.
     #[arg(long)]
     pub token_corpus_file: String,
     #[arg(long, default_value = "NVIDIA B200")]
     pub gpu_name: String,
-    /// IR 写到哪。
+    /// Where to write the IR.
     #[arg(long)]
     #[serde(skip)]
     pub output: PathBuf,
-    /// 同一个程序的清单（`unison-kernels` 的一个 run，张量编号和 IR 相同）写到哪：`launcher/memory_layout.py` 用它排静态地址。
+    /// Where to write the same program's listing (one run of `unison-kernels`, with the IR's tensor ids); `launcher/memory_layout.py`
+    /// lays out static addresses from it.
     #[arg(long)]
     #[serde(skip)]
     pub listing: Option<PathBuf>,
-    /// 清单里 fused MoE 的 workspace 按 FlashInfer 选的这个 tile 算；不给就是未知。
+    /// The tile FlashInfer chose, for the fused MoE workspace in the listing; unknown if not given.
     #[arg(long, requires = "listing")]
     #[serde(skip)]
     pub moe_tile_tokens: Option<u32>,
 }
 
-/// public preset 的 CUDA graph 捕获尺寸。
+/// CUDA graph capture sizes of the public preset.
 fn capture_sizes() -> Vec<u32> {
     [1, 2, 4].into_iter().chain((8..=256).step_by(8)).chain((272..=2048).step_by(16)).collect()
 }
@@ -521,7 +533,7 @@ impl ExportCase {
         }
     }
 
-    /// 按 token 分 prefill query 的程序另要这个 rank 分到的那份批次。
+    /// A program that splits prefill queries by token also needs the batch of this rank's share.
     fn with_query_shard(&self, batch: IterationBatch, model: &Glm53FlashModelCfg) -> IterationBatch {
         match self.kernel_paths().dsa.query_shard_rule(model, u32::from(self.tp_size)) {
             Some(rule) => rule.attach_share_and_rows(batch),
@@ -529,10 +541,11 @@ impl ExportCase {
         }
     }
 
-    /// IR 顶层的 `query_sharding`：这一迭代按 token 怎么分，和引擎里不在哪一次调用里的约定（开关、交换缓冲）。by-heads 是 null。
+    /// The IR's top-level `query_sharding`: how this iteration splits by token, and the engine's conventions that belong to no single
+    /// call (flags, exchange buffers). Null for by-heads.
     ///
-    /// 出处（vLLM 5629b2614）：`v1/attention/ops/shardq.py`；`model_executor/layers/attention/` 的 `mla_attention.py:612-631`、`sparse_mla_attention.py:297-300, 483-486`；
-    /// `v1/attention/backends/mla/indexer.py:1000-1012, 1552-1590`。
+    /// Source (vLLM 5629b2614): `v1/attention/ops/shardq.py`; in `model_executor/layers/attention/`, `mla_attention.py:612-631` and
+    /// `sparse_mla_attention.py:297-300, 483-486`; `v1/attention/backends/mla/indexer.py:1000-1012, 1552-1590`.
     fn query_sharding(&self, batch: &IterationBatch, model: &Glm53FlashModelCfg) -> Value {
         let tp_size = u32::from(self.tp_size);
         let Some(rule) = self.kernel_paths().dsa.query_shard_rule(model, tp_size) else { return Value::Null };
@@ -540,20 +553,22 @@ impl ExportCase {
         let (heads, latent) = (model.num_attention_heads, model.kv_lora_rank);
         json!({
             "applies": applies,
-            // 四条都成立才按 token 分；只算这一步行数多于 max_decode_rows 的请求。
+            // Splits by token only if all four hold; counts only requests with more than max_decode_rows rows in this step.
             "rule": {
                 "max_decode_rows": rule.max_decode_rows, "min_prefill_tokens": rule.min_prefill_tokens, "longest_context_above": rule.index_topk, "min_rows_per_rank": 1,
             },
             "blocks_per_request": rule.blocks_per_request(),
-            // 每个 rank 真正分到的行；first_row 从第一个 prefill 行数起。各 rank 首尾相接就是引擎的 token_ids，每个 rank 的行数累加就是 rank_offsets。
-            // 张量的 shape 和发射参数用这个 rank 的行数；计价每个 rank 都按 ⌈len / tp⌉ 行。
+            // The rows each rank really gets; first_row counts from the first prefill row. The ranks' rows end to end are the engine's
+            // token_ids, and their running sums are rank_offsets. Tensor shapes and launch arguments use this rank's rows; the price uses
+            // ⌈len / tp⌉ rows for every rank.
             "rows_by_rank": applies.then(|| rule.rows_by_rank(&batch.prefill_chunk_pairs)),
-            // 引擎每步只看这两个对象的 use_shardq 建元数据。插件换掉 attention 层时这两个对象都要自己标，漏一个就缺一半。
+            // Each step the engine builds metadata only from use_shardq of these two objects. A plugin that replaces the attention layer
+            // must set both; missing one loses half the metadata.
             "engine_flags": [
                 { "object": "static_forward_context[<attention 层名>]", "attribute": "use_shardq", "builds": "latent cache 的 metadata.shardq：交换和稀疏 attention 用的行号、请求号" },
                 { "object": "static_forward_context[<indexer 的 k_cache 名>]", "attribute": "use_shardq", "builds": "池 cache 的 metadata：indexer 要算的行号、位置、重排后的 query 起止" },
             ],
-            // 每个 ubatch 一份，各层共用；维度里的字符串按引擎的 scheduler_config 和 parallel_config 算。
+            // One per ubatch, shared by all layers; strings in the dimensions follow the engine's scheduler_config and parallel_config.
             "exchange_buffers": {
                 "buffers": [
                     { "name": "q", "written_by": "heads_to_tokens", "dtype": "fp8_e4m3",
@@ -569,7 +584,7 @@ impl ExportCase {
 }
 
 
-/// 录制、编译、查预测、写 IR；返回摘要。
+/// Records, compiles, predicts and writes the IR; returns the summary.
 pub fn generate(case: &ExportCase) -> Result<Value, String> {
     let sizes = capture_sizes();
     if case.prefill_query_sharding == PrefillQuerySharding::ByTokens && (case.tp_size == 1 || case.mla_layout_copies) {
@@ -754,7 +769,7 @@ mod tests {
         range_ir(layer, 1, requests, 0)
     }
 
-    /// GLM-5.3-Flash TP1 连续几层、requests 个 decode 请求加一个 prefill chunk 的 IR（均匀路由，不查 profile.db）。
+    /// IR of consecutive GLM-5.3-Flash TP1 layers with decode requests and a prefill chunk (uniform routing, no profile.db).
     fn range_ir(layer: u32, layer_count: u32, requests: u32, prefill_tokens: u32) -> Value {
         rank_ir(1, 0, layer, layer_count, requests, prefill_tokens, &[])
     }
@@ -802,7 +817,7 @@ mod tests {
         ir["calls"].as_array().unwrap().iter().find(|call| call["name"] == name && call["executed"] == true).unwrap_or_else(|| panic!("没有执行 {name}")).clone()
     }
 
-    /// 操作数的 (种类, dtype, checkpoint 里的 dtype, shape)。
+    /// An operand's (kind, dtype, dtype in the checkpoint, shape).
     fn operand(ir: &Value, call: &Value, side: &str, name: &str) -> Value {
         let operand = call[side].as_array().unwrap().iter().find(|operand| operand["name"] == name).unwrap_or_else(|| panic!("{} 没有操作数 {name}", call["name"]));
         let info = tensor(ir, &operand["tensor"]);
@@ -813,7 +828,7 @@ mod tests {
         json!(["parameter", dtype, checkpoint, shape])
     }
 
-    /// 大于 256 行时共享专家和 routed experts 串行：每个 kernel 一次，没有 all-reduce，没有 async stream。
+    /// Above 256 rows the shared expert and routed experts run in series: every kernel once, no all-reduce, no async stream.
     #[test]
     fn serial_decode_layer_lists_every_launch_in_order() {
         let ir = layer_ir(4, 512);
@@ -823,14 +838,15 @@ mod tests {
             "moe.shared_expert.down", "moe.router.gate_recompute", "moe.routed_rank0.input_quant", "moe.routed_scale_transpose", "moe.routed_rank0.fused_moe", "moe.ranks", "moe.combine_glue",
         ]);
         assert!(ir["calls"].as_array().unwrap().iter().filter(|call| call["executed"] == true).all(|call| call["stream"] == DEFAULT_STREAM));
-        // 除了离开 rank 区域的标记，每个执行的调用正好一个执行的 slot，slot 的 num_tokens 就是批次。
+        // Except for the marks that leave a rank region, every call that runs has exactly one running slot, whose num_tokens is the
+        // batch.
         for call in ir["calls"].as_array().unwrap().iter().filter(|call| call["executed"] == true && call["rank_choice"].is_null()) {
             let executed = call["slots"].as_array().unwrap().iter().filter(|slot| ir["slots"][slot.as_u64().unwrap() as usize]["executed"] == true).count();
             assert_eq!(executed, 1, "{}", call["name"]);
         }
     }
 
-    /// 段的偏移按 define_parts 的顺序累加；条件汇合落到执行了的那一支。
+    /// Part offsets add up in define_parts order; a select resolves to the branch that ran.
     #[test]
     fn views_resolve_to_offsets_and_the_executed_branch() {
         let ir = layer_ir(4, 512);
@@ -844,7 +860,8 @@ mod tests {
         assert_eq!(attended["view"]["base"], recurrent["writes"][0]["tensor"]);
     }
 
-    /// 执行的 slot 带一次发射的完整参数：网格点上正好是预测读的那一行，fused MoE 带专家分布。
+    /// A running slot has the full arguments of its launch: on a grid point exactly the row the prediction read, with the expert
+    /// distribution for a fused MoE.
     #[test]
     fn executed_slots_carry_the_launch_arguments() {
         let ir = layer_ir(4, 512);
@@ -858,7 +875,7 @@ mod tests {
         assert_eq!((conv["launches"][0]["args"]["batch_size"].clone(), conv["prediction"]["extrapolated"].clone()), (json!(512), json!(true)));
     }
 
-    /// 轴不按升序排时（corpus 的小 token 数接在后面）也按值找相邻的网格点。
+    /// Neighboring grid points are found by value even if the axis is not ascending (the corpus's small token counts come last).
     #[test]
     fn rows_read_does_not_assume_an_ascending_axis() {
         let entry = inventory::iter::<KernelQueryEntry>.into_iter().find(|entry| entry.kind == "nvfp4_fused_moe").unwrap();
@@ -875,7 +892,7 @@ mod tests {
         assert_eq!(rows["inputs"][0]["extrapolated"], false);
     }
 
-    /// 不超过 256 行时走 async 分支，共享专家在自己的 stream 上，并有一个 wait。
+    /// Up to 256 rows it takes the async branch: the shared expert on its own stream, and one wait.
     #[test]
     fn small_batch_exports_the_async_branch() {
         let ir = layer_ir(4, 128);
@@ -884,7 +901,7 @@ mod tests {
         assert_eq!(executed.iter().filter(|call| call["kind"] == "wait").count(), 1);
     }
 
-    /// 执行的 slot：(slot 名去掉 "layers." 前缀, 发射次数 × 重复)。
+    /// Slots that run: (slot name without the "layers." prefix, launches × repeat).
     fn executed_slots(ir: &Value) -> Vec<(String, usize)> {
         ir["slots"].as_array().unwrap().iter().filter(|slot| slot["executed"] == true)
             .map(|slot| (slot["name"].as_str().unwrap().trim_start_matches("layers.").to_string(), slot["launches"].as_array().unwrap().len() * slot["repeat"].as_u64().unwrap() as usize))
@@ -895,7 +912,8 @@ mod tests {
         executed_slots(ir).iter().find(|(name, _)| name == slot).map(|&(_, launches)| launches)
     }
 
-    /// DSA 层：纯 decode 只有 decode 的 slot，prefill 只有 prefill 的；混合批次的稀疏 attention 只发射 prefill 那个 slot（行里含 decode）。
+    /// DSA layer: pure decode has only decode slots, prefill only prefill ones; sparse attention on a mixed batch launches only the
+    /// prefill slot, whose rows include the decode rows.
     #[test]
     fn dsa_layer_lists_only_the_launched_slots() {
         let (decode, prefill, mixed) = (range_ir(3, 1, 512, 0), range_ir(3, 1, 0, 4096), range_ir(3, 1, 64, 4096));
@@ -909,13 +927,13 @@ mod tests {
         }
         assert_eq!((launches_of(&decode, "dsa.sparse_mla.decode"), launches_of(&mixed, "dsa.sparse_mla.decode")), (Some(1), None));
         assert_eq!((launches_of(&decode, "dsa.glue.positions_to_int32"), launches_of(&prefill, "dsa.indexer.prefill_gather")), (Some(2), Some(2)));
-        // 稀疏 attention 各次发射的行数之和是整个批次。
+        // The rows of all sparse attention launches add up to the batch.
         let attention = mixed["slots"].as_array().unwrap().iter().find(|slot| slot["name"] == "layers.dsa.sparse_mla.prefill").unwrap();
         let rows: u64 = attention["launches"].as_array().unwrap().iter().map(|launch| launch["args"]["num_queries"].as_u64().unwrap()).sum();
         assert_eq!(rows, 4096 + 64);
     }
 
-    /// 连续几层：后一层读前一层写的残差流和输出，端口只在两头。
+    /// Consecutive layers: each reads the residual stream and output the previous one wrote; ports are only at the two ends.
     #[test]
     fn layer_range_passes_activations_between_layers() {
         let ir = range_ir(3, 3, 512, 0);
@@ -934,7 +952,7 @@ mod tests {
         assert_eq!(ports, ["residual_stream", "previous_output", "post_mix", "comb_mix"]);
     }
 
-    /// Triton 的 chunk kernel 前面有一次 sigmoid；FlashKDA 自己做 sigmoid，它读的 beta 就是 in_proj 输出里的那一段。
+    /// A sigmoid runs before Triton's chunk kernel; FlashKDA does its own, and the beta it reads is that part of the in_proj output.
     #[test]
     fn approximations_reach_the_exported_calls() {
         let ir = layer_ir(3, 512);
@@ -962,7 +980,8 @@ mod tests {
         }
     }
 
-    /// 部署选项 `kda_qkv_copies` 决定 FlashKDA 查带拷贝还是不带拷贝的行；Triton 的行没有这个键。
+    /// The deployment option `kda_qkv_copies` decides whether FlashKDA looks up rows with or without copies; Triton rows do not have this
+    /// key.
     #[test]
     fn flashkda_rows_follow_the_copy_option() {
         for (backend, kda_qkv_copies, strided) in [("flashkda", false, json!(true)), ("flashkda", true, Value::Null), ("vllm_triton", false, Value::Null)] {
@@ -972,7 +991,8 @@ mod tests {
         }
     }
 
-    /// TP4：每个 rank 只有自己的 routed experts，区域外的合并读这个 rank 的输出；子层末尾有 all-reduce；其余调用各 rank 相同。
+    /// TP4: each rank has only its own routed experts, and the combine outside the region reads this rank's output; an all-reduce ends
+    /// the sublayer; all other calls are the same on every rank.
     #[test]
     fn each_rank_keeps_its_own_experts() {
         let irs: Vec<Value> = (0..4).map(|rank| rank_ir(4, rank, 3, 2, 512, 0, &[])).collect();
@@ -990,11 +1010,12 @@ mod tests {
         }
     }
 
-    /// 第 4 层（KDA + MoE）的 IR 自己说清每个权重和常数，不用再看引擎源码：期望值照 5629b2614 的源码、`glm53_flash.json` 和 checkpoint 手写。
+    /// The IR of layer 4 (KDA + MoE) states every weight and constant without the engine source. Expected values are written by hand from
+    /// the source of 5629b2614, `glm53_flash.json` and the checkpoint.
     #[test]
     fn layer_ir_states_every_weight_and_constant() {
         let decode = layer_ir(4, 512);
-        // mHC：fn / scale / base、norm 权重、跨边界的混合系数；常数。
+        // mHC: fn / scale / base, norm weights, the mixing coefficients across the boundary; constants.
         for name in ["attn_mhc_post_pre", "ffn_mhc_post_pre"] {
             let call = find(&decode, name);
             assert_eq!(operand(&decode, &call, "reads", "fn"), parameter("fp32", Some("bf16"), &[24, 16384]), "{name}");
@@ -1011,7 +1032,8 @@ mod tests {
             }), "{name}");
         }
 
-        // 短卷积：权重（引擎 fp32，checkpoint bf16）、激活、decode 原地写。prefill 的 KDA 同样有遗忘门参数。
+        // Short convolution: weights (fp32 in the engine, bf16 in the checkpoint), activation, decode writes in place. KDA prefill also
+        // has the forget gate parameters.
         let prefill = range_ir(4, 1, 0, 4096);
         for (ir, core) in [(&decode, "kda.recurrent_decode"), (&prefill, "kda.chunk_prefill")] {
             let conv = find(ir, "kda.short_conv");
@@ -1031,12 +1053,12 @@ mod tests {
         assert_eq!(operand(&decode, &gated_norm, "reads", "weight"), parameter("bf16", None, &[128]));
         assert_eq!(gated_norm["math"], json!({ "op": "sigmoid_gated_rms_norm", "eps": 1e-5 }));
 
-        // 逐块量化：3f667d7eb 按行写 fused MoE 的 scale，再转置成 [groups, rows]。
+        // Quantizing by block: 3f667d7eb writes the fused MoE scales by row, then transposes them to [groups, rows].
         for (name, layout) in [("moe.shared_expert.gate_up_input_quant", "packed_ue8m0"), ("moe.shared_expert.down_input_quant", "packed_ue8m0"), ("moe.routed_rank0.input_quant", "rows_by_groups")] {
             assert_eq!(find(&decode, name)["math"], json!({ "op": "block_fp8_quant", "group_size": 128, "absmax_floor": 1e-10, "fp8_max": 448.0, "scale_layout": layout }), "{name}");
         }
 
-        // MoE：gate 的小批次分支、路由 bias 和规则、两处 SwiGLU 截断。
+        // MoE: the gate's small-batch branch, the routing bias and rule, both SwiGLU clamps.
         let gate = find(&decode, "moe.router.gate");
         assert_eq!(gate["math"], json!({ "op": "router_gate", "low_latency_max_rows": 16, "low_latency_kernel": "vllm.model_executor.kernels.linear.cute_dsl.ll_bf16.ll_bf16_gemm" }));
         let experts = find(&decode, "moe.routed_rank0.fused_moe");
@@ -1049,13 +1071,14 @@ mod tests {
         assert_eq!(find(&decode, "moe.combine_glue")["math"], json!({ "op": "add" }));
     }
 
-    /// 第 3 层（DSA）同上：indexer 的状态、5 个 kpool 操作和各处常数。期望值照 5629b2614 的 `glm5next/common/attention.py`、`ops/kpool_compress.py` 和 checkpoint 手写。
+    /// The same for layer 3 (DSA): the indexer's state, the 5 kpool ops and the constants. Expected values are written by hand from
+    /// `glm5next/common/attention.py` and `ops/kpool_compress.py` of 5629b2614 and the checkpoint.
     #[test]
     fn dsa_layer_ir_states_every_weight_state_and_constant() {
         let state = |dtype: &str, shape: &[u32]| json!(["request_state", dtype, null, shape]);
         let (decode, prefill) = (layer_ir(3, 512), range_ir(3, 1, 0, 4096));
 
-        // 权重：FP8 的四个投影、bf16 的其余；head_weights、k_norm、位置 bias 由引擎转成 fp32。
+        // Weights: the four FP8 projections, the others bf16; the engine converts head_weights, k_norm and the position bias to fp32.
         for (name, local, expected) in [
             ("dsa.fused_qkv_a", "weight", parameter("bf16", Some("fp8_e4m3"), &[2048, 4096])),
             ("dsa.q_kv_a_norm", "q_norm", parameter("bf16", None, &[1536])),
@@ -1075,7 +1098,7 @@ mod tests {
             assert_eq!(operand(&decode, &find(&decode, name), "reads", local), expected, "{name}.{local}");
         }
 
-        // 请求状态：谁读、谁原地写。
+        // Request state: who reads it and who writes it in place.
         let pool_cache = |requests| state("fp8_e4m3", &[requests, 16384, 132]);
         let tail_cache = |requests| state("bf16", &[requests, 2, 4, 128]);
         for (ir, name, local, expected, written) in [
@@ -1093,7 +1116,7 @@ mod tests {
             assert_eq!(call["writes"].as_array().unwrap().iter().any(|write| write["name"] == local), written, "{name}.{local}");
         }
 
-        // 常数。
+        // Constants.
         let update = json!({ "op": "update_pools", "tokens_per_pool": 4, "pools_per_page": 64, "absmax_floor": 1e-4, "fp8_max": 448.0 });
         let mut write = update.clone();
         write["op"] = json!("write_pools");
@@ -1122,7 +1145,7 @@ mod tests {
         assert!((weight_scale["scale"].as_f64().unwrap() - 1.0 / 64.0).abs() < 1e-12);
     }
 
-    /// 混合批次的次序：prefill 行先选池、decode 行后选；latent KV 在 q 吸收之前写进 cache。
+    /// Order in a mixed batch: prefill rows select pools before decode rows; the latent KV enters the cache before q is absorbed.
     #[test]
     fn dsa_calls_follow_the_engine_order() {
         let mixed = range_ir(3, 1, 64, 4096);
@@ -1134,18 +1157,19 @@ mod tests {
         assert!(order.windows(2).all(|pair| position(pair[0]) < position(pair[1])), "{calls:?}");
     }
 
-    /// 短上下文的普通 attention：只有整批 prefill 都够短时 prefill 行才走它，续接的请求多算一次前文再合并；decode 行仍是稀疏 MLA，写进同一块输出。
+    /// Layer 3 on TP4 with prefill queries split by token.
     fn sharded_ir(rank: u32, requests: u32, prefill_prefix: u32, prefill_tokens: u32) -> Value {
         case_ir(ExportCase { prefill_query_sharding: PrefillQuerySharding::ByTokens, mla_layout_copies: false, prefill_prefix, ..case(4, rank, 3, 1, requests, prefill_tokens) }, &[])
     }
 
-    /// 按 token 分 prefill query：交换前后的行和头、每次取的行、decode 行的位置都写在 IR 里。
+    /// Splitting prefill queries by token: the IR has the rows and heads before and after the exchange, the rows taken each time, and
+    /// where the decode rows are.
     #[test]
     fn sharded_prefill_scores_and_attends_to_this_ranks_rows() {
         let ir = sharded_ir(0, 64, 2048, 1984);
         let calls = executed_calls(&ir);
         let from = calls.iter().position(|name| *name == "dsa.shard_q.row_ids_to_int64").unwrap();
-        // 引擎发射的次序（33300 的 full_shardq，混合批次）。
+        // The engine's launch order (full_shardq of 33300, mixed batch).
         assert_eq!(calls[from..].iter().copied().take_while(|name| *name != "dsa.v_up").collect::<Vec<_>>(), [
             "dsa.shard_q.row_ids_to_int64", "dsa.shard_q.query_rows", "dsa.shard_q.weight_rows", "dsa.shard_q.position_rows", "dsa.prefill_glue.pool_key_gather",
             "dsa.prefill_glue.row_pool_counts", "dsa.prefill_glue.row_starts", "dsa.indexer", "dsa.prefill_glue.pool_ids_to_int64", "dsa.prefill_glue.positions_to_int32",
@@ -1170,7 +1194,8 @@ mod tests {
         assert!(exchange["note"].as_str().unwrap().contains("barrier"));
     }
 
-    /// 条件不成立的迭代和 ByHeads 发射同样的调用。折算过的上下文不超过 top-k 时，分到的行仍要打分。
+    /// Iterations where the condition fails launch the same calls as ByHeads. If the scaled context does not exceed top-k, the rows of
+    /// the share are still scored.
     #[test]
     fn sharding_only_changes_iterations_the_engine_shards() {
         let by_heads = |requests, prefill_prefix, prefill_tokens| case_ir(ExportCase { mla_layout_copies: false, prefill_prefix, ..case(4, 0, 3, 1, requests, prefill_tokens) }, &[]);
@@ -1184,14 +1209,15 @@ mod tests {
         assert!(!barely_long.contains(&"dsa.shard_q.decode_sparse_mla"));
     }
 
-    /// 引擎接口里照公式看不出来的约定都在 IR 里：两个开关、交换缓冲、decode 行的走法、请求号的重排。
+    /// The IR has the engine conventions that the formulas do not show: both flags, the exchange buffers, what decode rows do, the
+    /// reordered request ids.
     #[test]
     fn sharded_ir_states_the_engine_contract() {
         let ir = sharded_ir(0, 64, 2048, 1984);
         let sharding = &ir["query_sharding"];
         assert_eq!(sharding["applies"], true);
         assert_eq!(sharding["rule"], json!({ "max_decode_rows": 1, "min_prefill_tokens": 1024, "longest_context_above": 2048, "min_rows_per_rank": 1 }));
-        // 1984 行切 8 块，每块 248 行：rank 0 是第一块和最后一块。
+        // 1984 rows cut into 8 blocks of 248: rank 0 has the first and the last.
         let ranks = sharding["rows_by_rank"].as_array().unwrap();
         assert_eq!((ranks.len(), &ranks[0]), (4, &json!([{ "request": 0, "first_row": 0, "rows": 248 }, { "request": 0, "first_row": 1736, "rows": 248 }])));
         assert_eq!(sharding["engine_flags"].as_array().unwrap().iter().filter(|flag| flag["attribute"] == "use_shardq").count(), 2);
@@ -1216,6 +1242,8 @@ mod tests {
         assert_eq!(ir(1024)["query_sharding"]["rows_by_rank"], Value::Null);
     }
 
+    /// Dense attention for short contexts: prefill rows take it only if the batch's whole prefill is short enough. Continued requests
+    /// attend to their prefix in one more launch, then merge; decode rows still use sparse MLA and write the same output.
     #[test]
     fn attend_all_takes_only_short_prefill_rows() {
         let ir = |requests: u32, prefill_tokens: u32, prefill_prefix: u32| {
@@ -1224,7 +1252,7 @@ mod tests {
         };
         let dense = |ir: &Value| executed_calls(ir).into_iter().filter_map(|call| call.strip_prefix("dsa.short_prefill.").map(str::to_string)).collect::<Vec<_>>();
         let sparse_launches = |ir: &Value| (launches_of(ir, "dsa.sparse_mla.prefill"), launches_of(ir, "dsa.sparse_mla.decode"));
-        // 上下文 4096、或者只有 decode：整批稀疏。
+        // Context 4096, or only decode: the whole batch is sparse.
         for sparse in [ir(64, 4096, 0), ir(64, 1024, 2048), ir(64, 0, 0)] {
             assert!(dense(&sparse).is_empty());
         }
@@ -1235,7 +1263,7 @@ mod tests {
         let mixed = ir(64, 1024, 1024);
         assert_eq!(dense(&mixed), ["kv_b_proj", "new_tokens_attention", "prefix_gather", "prefix_kv_b_proj", "prefix_attention", "merge"]);
         assert_eq!(sparse_launches(&mixed), (None, Some(1)));
-        // decode 行在前，prefill 行在后。
+        // Decode rows first, then prefill rows.
         let first_row = |name: &str| mixed["tensors"].as_array().unwrap().iter().find(|tensor| tensor["name"] == format!("layers.3.{name}")).unwrap()["view"]["first_row"].clone();
         assert_eq!((first_row("dsa.short_prefill.decode_values"), first_row("dsa.short_prefill.prefill_values")), (json!(0), json!(64)));
         let args = |name: &str| mixed["slots"].as_array().unwrap().iter().find(|slot| slot["name"] == format!("layers.{name}")).unwrap()["input"].clone();
@@ -1243,7 +1271,8 @@ mod tests {
         assert_eq!(args("dsa.short_prefill.prefix_gather")["num_tokens"], 1024);
     }
 
-    /// 部署选项去掉第二次 gate 和 scale 转置；默认两个都在（见 `serial_decode_layer_lists_every_launch_in_order`）。
+    /// The deployment options drop the second gate and the scale transpose; both are there by default (see
+    /// `serial_decode_layer_lists_every_launch_in_order`).
     #[test]
     fn moe_path_options_drop_their_launches() {
         let ir = case_ir(ExportCase { router_gate_once: true, moe_input_copy: false, ..case(1, 0, 4, 1, 512, 0) }, &[]);
@@ -1252,7 +1281,7 @@ mod tests {
         assert_eq!(find(&ir, "moe.routed_rank0.input_quant")["math"]["scale_layout"], "groups_by_rows");
     }
 
-    /// 不超过 256 行时共享专家在 aux stream 上：只算一次 gate 的版本先发出它再算 gate，算两次的版本先算 gate。
+    /// Up to 256 rows the shared expert is on the aux stream: with one gate it starts before the gate, with two gates after it.
     #[test]
     fn overlapped_moe_launches_follow_the_gate_option() {
         let order = |router_gate_once: bool| {

@@ -1,34 +1,34 @@
-//! 部署：检查一次迭代的输入，构造 forward 用的各份批次。规则和原 arch 的 `normalize_speculative_input`、`Pass`，以及 GDN、PLE 两个
-//! worklet 的 `Work` 相同。
+//! Deployment: checks one iteration's input and builds the batches the forward uses.
 //!
-//! 一个 verify 请求正常带 draft 数 + 1 行。上下文快到 max_model_len 时调度器把它裁短，裁短的请求在各层归类不同：
-//! - QSA 只有等宽的 decode 发射，裁短的走 prefill 那条路；
-//! - GDN 和 PLE 的卷积：还带着 draft 的仍是 verify 请求（按满宽发射），只剩一行的是普通 decode；
-//! - GDN 把普通 decode 当成一个 token 的 prefill。
+//! A verify request normally has draft tokens + 1 rows. Near max_model_len the scheduler shortens it, and each layer type classes the
+//! shortened requests differently:
+//! - QSA has only full-width decode launches, so shortened requests take the prefill path;
+//! - the GDN and PLE convolutions: one that still carries drafts is a verify request (launched at full width), one with a single row
+//!   left is a plain decode, which GDN treats as a one-token prefill.
 
 use crate::contract::SpeculativeArchInput;
 use crate::unison::batch::{fits_capture, BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 
-/// GDN 看到的批次：prefill 列表含只剩一行的 decode。
+/// The batch GDN sees: its prefill list includes the decodes with a single row left.
 pub const GDN: &str = "gdn";
-/// MTP 第一遍之后的各遍：每个请求一行。
+/// The MTP passes after the first: one row per request.
 pub const ENDPOINTS: &str = "endpoints";
 
-// 整个迭代的批次和 ENDPOINTS 批次里的行数。
-/// 图外（eager）的 kernel 发射的行数：整图重放时是补齐后的行数，否则是真实行数。
+// Row counts in both the iteration's batch and the ENDPOINTS batch.
+/// Rows the kernels outside the graph (eager) launch with: the padded rows when the full graph is replayed, else the real rows.
 pub const EAGER_ROWS: RowCountSource = RowCountSource::Named("eager_rows");
-/// QSA 的 decode 发射覆盖的请求数：整图重放时补齐的行也凑成整个请求。
+/// Requests covered by QSA's decode launch: when the full graph is replayed, the padded rows also make up whole requests.
 pub const LAUNCHED_DECODES: RowCountSource = RowCountSource::Named("launched_decodes");
-/// 残差流摊平后的行数：每路一行。
+/// Rows of the flattened residual streams: one per stream.
 pub const STREAM_ROWS: RowCountSource = RowCountSource::Named("stream_rows");
 
-// 只在整个迭代的批次里。
-/// 目标模型要算 logits 的行：每个 prefill 请求一行，加全部 verify 行。
+// Only in the iteration's batch.
+/// Rows the target model computes logits for: one per prefill request plus every verify row.
 pub const LOGITS_ROWS: RowCountSource = RowCountSource::Named("logits_rows");
-/// 算 n-gram 行号时查找的请求数。
+/// Requests searched when computing the n-gram row numbers.
 pub const NGRAM_REQUESTS: RowCountSource = RowCountSource::Named("ngram_requests");
 
-/// PLE 短卷积的一类请求：L1 的 mode、行数和条件的名字。
+/// One class of requests in the PLE short convolution: the L1 mode and the names of its row counts and condition.
 pub struct ShortConvClass {
     pub mode: &'static str,
     requests: &'static str,
@@ -54,13 +54,13 @@ pub const SHORT_CONV_CLASSES: [ShortConvClass; 3] = [
     ShortConvClass { mode: "prefill", requests: "ple_prefill_requests", tokens_per_request: "ple_prefill_tokens", present: "ple_has_prefill" },
 ];
 
-// GDN 批次里的行数和条件。
+// Row counts and conditions in the GDN batch.
 pub const VERIFY_REQUESTS: RowCountSource = RowCountSource::Named("verify_requests");
-/// 走分开的 conv + 递推的 verify 请求数；走融合 kernel 时是 0。
+/// Verify requests that take the separate conv + recurrence; 0 when the fused kernel runs.
 pub const UNFUSED_VERIFY_REQUESTS: RowCountSource = RowCountSource::Named("unfused_verify_requests");
 pub const VERIFY_ROWS: RowCountSource = RowCountSource::Named("verify_rows");
 pub const PREFILL_REQUESTS: RowCountSource = RowCountSource::Named("prefill_requests");
-/// 打包序列的边界数：请求数 + 1。
+/// Boundaries of the packed sequences: requests + 1.
 pub const PREFILL_BOUNDARIES: RowCountSource = RowCountSource::Named("prefill_boundaries");
 pub const PREFILL_ROWS: RowCountSource = RowCountSource::Named("prefill_rows");
 /// Row counts the batches built here give (some only the named batch they are counted on).
@@ -76,12 +76,12 @@ const VERIFY_BESIDE_PREFILL: &str = "verify_beside_prefill";
 const ONLY_UNFUSED_VERIFY: &str = "only_unfused_verify";
 const GREEDY_TARGET: &str = "greedy_target";
 
-/// 只有 verify 请求，而且融合的递推 + norm kernel 支持这个形状。
+/// Only verify requests, and the fused recurrence + norm kernel supports their shape.
 pub fn fused_verify() -> BatchPredicate {
     BatchPredicate::flag(FUSED_VERIFY)
 }
 
-/// 有 verify 请求走分开的 conv + 递推。
+/// Some verify requests take the separate conv + recurrence.
 pub fn unfused_verify() -> BatchPredicate {
     BatchPredicate::flag(UNFUSED_VERIFY)
 }
@@ -98,34 +98,35 @@ pub fn only_unfused_verify() -> BatchPredicate {
     BatchPredicate::flag(ONLY_UNFUSED_VERIFY)
 }
 
-/// 目标模型的 logits 取 argmax。vLLM 的拒绝采样直接读完整的 logits，所以这个部署里从不成立；原 arch 同样留着这个 slot。
+/// Argmax over the target's logits. Never true here: vLLM's rejection sampler reads the unreduced logits (fork 892da082,
+/// `model_runner.py:1560-1584`).
 pub fn greedy_target() -> BatchPredicate {
     BatchPredicate::flag(GREEDY_TARGET)
 }
 
-/// 部署和模型里影响批次的几个数。
+/// The numbers of the deployment and the model that shape a batch.
 pub struct BatchRules {
     pub draft_tokens: u32,
     pub max_model_len: u32,
-    /// 升序、无重复；空是不用 CUDA graph。
+    /// Ascending without duplicates; empty means no CUDA graph.
     pub capture_sizes: Vec<u32>,
     pub stream_count: u32,
     pub fused_verify_supported: bool,
 }
 
-/// 一遍 forward 里的请求，按 QSA 的归类。
+/// The requests of one forward pass, as QSA classes them.
 struct Requests {
     prefill_chunk_pairs: Vec<(u32, u32)>,
-    /// 满宽的 decode 请求的上下文，每个 query_len 行。
+    /// Contexts of the full-width decode requests, query_len rows each.
     decode_kv_lens: Vec<u32>,
     query_len: u32,
 }
 
-/// verify 请求按 GDN 和 PLE 的归类。
+/// Verify requests, as GDN and PLE class them.
 struct VerifyClasses {
     requests: u32,
     rows: u32,
-    /// 裁到只剩一行、不带 draft 的。
+    /// Shortened to a single row, without drafts.
     single_row: u32,
 }
 
@@ -134,7 +135,7 @@ impl BatchRules {
         self.draft_tokens + 1
     }
 
-    /// 检查输入并构造这一次迭代的批次。
+    /// Checks the input and builds this iteration's batch.
     pub fn iteration_batch(&self, input: &SpeculativeArchInput) -> Result<IterationBatch, String> {
         let (draft_tokens, max_model_len) = (self.draft_tokens, self.max_model_len);
         if input.draft_tokens != draft_tokens {
@@ -192,7 +193,7 @@ impl BatchRules {
             single_row: clipped.iter().filter(|&&(_, rows)| rows == 1).count() as u32,
         };
         let request_count = contexts.len() as u32;
-        // 第 i 遍在第 i 个 draft 位置上跑；各遍折成一份，用平均推进的位置数（向上取整）。
+        // Pass i runs at draft position i; the passes are folded into one, advanced by the mean number of positions (rounded up).
         let mean_advance = draft_tokens.div_ceil(2);
         let endpoint_contexts = contexts.into_iter().map(|context| context.saturating_add(mean_advance).min(max_model_len)).collect();
         let endpoints = self.pass(Requests { prefill_chunk_pairs: Vec::new(), decode_kv_lens: endpoint_contexts, query_len: 1 }, request_count);
@@ -209,7 +210,8 @@ impl BatchRules {
             .with_named_batch(ENDPOINTS, endpoints))
     }
 
-    /// 一遍 forward 的批次：补齐到捕获尺寸；全是满宽 decode、补齐后仍是整数个请求时整图重放，图外的 kernel 也按补齐后的行数发射。
+    /// Batch of one forward pass, padded to a capture size. If it is all full-width decode and the padded rows are still whole requests,
+    /// the full graph is replayed and the kernels outside the graph also launch with the padded rows.
     fn pass(&self, requests: Requests, request_count: u32) -> IterationBatch {
         let Requests { prefill_chunk_pairs, decode_kv_lens, query_len } = requests;
         let decode_count = decode_kv_lens.len() as u32;
@@ -226,9 +228,9 @@ impl BatchRules {
             .with_row_count("stream_rows", self.stream_count * padded)
     }
 
-    /// 没有某一类请求时，那次发射写零，行数记成 (1, 1)。
+    /// The launch of an absent class writes zero; its row counts are recorded as (1, 1).
     fn with_short_convolutions(&self, batch: IterationBatch, prefill_requests: u32, prefill_tokens: u32, verify: &VerifyClasses) -> IterationBatch {
-        // 全部 prefill 一次发射，按平均长度计价。
+        // All prefills are one launch, priced at their mean length.
         let mean_prefill_length = ((f64::from(prefill_tokens) / f64::from(prefill_requests.max(1))).round() as u32).max(1);
         let launches = [(verify.single_row, 1), (verify.requests, self.verify_width()), (prefill_requests, mean_prefill_length)];
         let searched_requests = launches.iter().map(|&(requests, _)| requests).sum::<u32>();
@@ -241,7 +243,7 @@ impl BatchRules {
         })
     }
 
-    /// 只剩一行的 decode 接在 prefill 后面，各算一个 token 的 prefill。
+    /// Decodes with a single row left follow the prefills, each a one-token prefill.
     fn gdn_batch(&self, pass: &IterationBatch, scheduled_prefills: &[(u32, u32)], verify: &VerifyClasses) -> IterationBatch {
         let single_rows = std::iter::repeat_n((self.max_model_len - 2, 1), verify.single_row as usize);
         let prefill_chunk_pairs: Vec<(u32, u32)> = scheduled_prefills.iter().copied().chain(single_rows).collect();

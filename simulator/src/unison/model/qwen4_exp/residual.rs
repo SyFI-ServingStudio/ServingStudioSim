@@ -1,4 +1,4 @@
-//! 几路残差流：子层之间的低秩 hyper-connection，和加在流上的逐层 n-gram embedding（PLE）。
+//! The residual streams: the low-rank hyper-connection between sublayers, and the per-layer n-gram embedding (PLE) added to them.
 
 use crate::unison::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpModelCfg};
 use crate::timing::Dim;
@@ -9,17 +9,18 @@ use crate::unison::op::{self, GemmOutput, PendingCombine, PleShortConvRequests, 
 use super::batch::{EAGER_ROWS, NGRAM_REQUESTS, SHORT_CONV_CLASSES};
 use super::{linear_weight, ACTIVATION};
 
-/// 向下投影的输出宽度补到它的整数倍（vLLM 的 `pad_size`）。
+/// The down projection's output width is padded to a multiple of this (vLLM's `pad_size`).
 const DOWN_WIDTH_ALIGN: u32 = 16;
 
-/// 残差流 [PaddedTokens, stream_count·hidden]，和上一个子层还没写回去的输出。
+/// The residual streams [PaddedTokens, stream_count·hidden], and the last sublayer's output not yet written back.
 #[derive(Clone, Copy)]
 pub struct ResidualStreams {
     pub streams: Tensor,
     pub pending: Option<PendingCombine>,
 }
 
-/// 子层前的 HC 模块：写回上一个子层的输出并归一化各路，用低秩投影算出每路的门，加权平均成子层的输入。
+/// The HC module before a sublayer: writes the previous sublayer's output back and normalizes the streams, computes a gate per stream
+/// with a low-rank projection, and averages the streams by those weights into the sublayer's input.
 pub struct HyperConnection {
     name: String,
     norm: Tensor,
@@ -27,12 +28,12 @@ pub struct HyperConnection {
     up: Tensor,
     low_rank: Dim,
     stream_count: u32,
-    /// 顺便算出把下一个子层的输出写回各路的 logits。最后一个模块后面没有子层，不算。
+    /// Also computes the logits that write the next sublayer's output back to the streams. The last module has no sublayer after it.
     injects: bool,
 }
 
 impl HyperConnection {
-    /// weights 是权重名的前缀，name 是调用名的前缀。
+    /// `weights` prefixes the weight names, `name` the call names.
     pub fn new(weights: &str, name: &str, model: &Qwen4ExpModelCfg, injects: bool) -> Self {
         let (hidden, low_rank) = (Dim::param("hidden", model.hidden), Dim::param("hc_low_rank", model.hc_lowrank));
         let streams = hidden.clone() * model.hc_count;
@@ -48,7 +49,7 @@ impl HyperConnection {
         }
     }
 
-    /// 返回子层的输入 [PaddedTokens, hidden]，和子层输出写回时用的 logits。
+    /// Returns the sublayer's input [PaddedTokens, hidden] and the logits for writing its output back.
     fn mix(&self, residual: ResidualStreams) -> (Tensor, Option<Tensor>) {
         let call = |step: &str| format!("{}.{step}", self.name);
         let normed = match residual.pending {
@@ -62,20 +63,20 @@ impl HyperConnection {
         (op::hc_gate_mix(&call("gate_mix"), normed, gate, self.stream_count), self.injects.then(|| dsl::part(projected, "injection")))
     }
 
-    /// 混出输入、跑子层；子层的输出留给下一个 HC 模块写回。
+    /// Mixes the input and runs the sublayer; its output is left for the next HC module to write back.
     pub fn around(&self, residual: ResidualStreams, sublayer: impl FnOnce(Tensor) -> Tensor) -> ResidualStreams {
         let (input, injection) = self.mix(residual);
         ResidualStreams { streams: residual.streams, pending: Some(PendingCombine { sublayer_output: sublayer(input), injection }) }
     }
 
-    /// 最后一个模块：各路混成一份 hidden。
+    /// The last module: mixes the streams into one hidden.
     pub fn merge(&self, residual: ResidualStreams) -> Tensor {
         assert!(!self.injects, "{}: 后面没有子层", self.name);
         self.mix(residual).0
     }
 }
 
-/// n-gram embedding：从大表查出每个 token 的 embedding，经门控和短卷积加到残差流上。
+/// The n-gram embedding: looks up each token's embedding in a large table, adds it to the streams through a gate and a short convolution.
 pub struct NgramEmbedding {
     table: RowGatherTable,
     residency: PleTableResidency,
@@ -105,7 +106,7 @@ impl NgramEmbedding {
         }
     }
 
-    /// 流要先是最新的：还没写回的子层输出单独写回一次，之后的 HC 模块没有东西可写回。
+    /// The streams must be up to date first: a pending sublayer output is written back here, so the next HC module has none to write.
     pub fn add_to(&self, residual: ResidualStreams, token_ids: Tensor) -> ResidualStreams {
         let (streams, stream_count) = (residual.streams, self.model.hc_count);
         let embed_dim = Dim::param("ple_embed_dim", self.model.ple_embed_dim);
@@ -116,7 +117,7 @@ impl NgramEmbedding {
             op::hc_combine("ple.combine", pending, streams, stream_count);
         }
         if self.residency == PleTableResidency::HostUva {
-            // 预取缓冲抄进图自己的存储。
+            // The prefetch buffer is copied into the graph's own storage.
             looked_up = op::elementwise("ple.finalize_copy", &[looked_up], vec![embed_dim.clone()], looked_up.dtype());
         }
         let mut embedding = dsl::view_with_rows(looked_up, RowCountSource::PaddedTokens, "ple.graph_embedding");

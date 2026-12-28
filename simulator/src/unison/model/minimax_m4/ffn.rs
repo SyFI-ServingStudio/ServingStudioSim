@@ -1,4 +1,4 @@
-//! FFN 子层：前几层的 dense SwiGLU（切在投影组上），其余层的 NVFP4 MegaMoE（切在全部 EP rank 上）。
+//! FFN sublayers: dense SwiGLU in the first layers (split over the projection group), then NVFP4 MegaMoE (split over all EP ranks).
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{MegaMoeSpec, RmsNormMxfp8Spec};
@@ -11,7 +11,7 @@ use super::attention::{at_least, QUANTIZATION_NOT_PRICED};
 use super::batch::{has_rows, EVEN_GROUP_ROWS, EXPERT_RANKS, SHARD_ROWS};
 use super::model::{Deployment, GroupStream};
 
-/// dense FFN；它前面的 norm 在 attention 子层里。
+/// The dense FFN; the norm before it is in the attention sublayer.
 pub struct DenseMlpBlock {
     deployment: Deployment,
     intermediate: Dim,
@@ -32,7 +32,7 @@ impl DenseMlpBlock {
         }
     }
 
-    /// normed: 每组归一化后的行 [SHARD_ROWS, hidden]；返回每组的 FFN 输出，shape 相同。
+    /// normed: each group's normalized rows [SHARD_ROWS, hidden]; returns each group's FFN output in the same shape.
     pub fn forward(&self, normed: &[Tensor]) -> Vec<Tensor> {
         dsl::per_rank_with_local_batch(normed.len() as u32, |group| dsl::when(&has_rows(RowCountSource::PaddedTokens), || self.mlp(normed[group as usize])))
     }
@@ -42,7 +42,7 @@ impl DenseMlpBlock {
         let (parallel, group) = (&deployment.parallel, &deployment.row_group);
         let gate_up_weight = self.gate_up.transposed();
         let quantized = |rows: Tensor| op::approximate_dtype("mlp_rows_mxfp8", rows, DType::Mxfp8E4m3, QUANTIZATION_NOT_PRICED);
-        // 这一段的通信每个 rank 补齐到最忙的 rank（即使各 rank 的行不同）。
+        // The communication here pads every rank to the busiest rank's rows, even when the ranks' rows differ.
         let even = RowsPerRank::Even(SHARD_ROWS);
         let gather = || {
             let gathered = op::row_all_gather("mlp_ag", &[normed], even, RowCountSource::PaddedTokens, group);
@@ -77,17 +77,18 @@ impl DenseMlpBlock {
     }
 }
 
-/// MoE 层：专家 NVFP4（W4A4），共享专家 MXFP8。
+/// MoE layer: NVFP4 experts (W4A4), MXFP8 shared experts.
 ///
-/// 每个 EP rank 带着自己的残差行进来，MegaMoE 在组内同步，所以整层只写一份，按行最多的 rank 计价。共享专家两种算法，
-/// 每迭代取快的：单独的三个 kernel，或并进 MegaMoE 那次发射。
+/// Each EP rank brings its own residual rows and MegaMoE synchronizes inside the group, so the layer is recorded once and priced for the
+/// rank with the most rows. The shared experts run as three kernels of their own or inside the MegaMoE launch, whichever is faster in the
+/// iteration.
 pub struct MegaMoeBlock {
     experts: ExpertGroup,
     max_rows: u32,
     fused_backends: BackendDefaults,
     norm: Tensor,
     gate: Tensor,
-    /// 这个 rank 的专家：[槽位 · 3 · intermediate, hidden]。
+    /// This rank's experts: [slots · 3 · intermediate, hidden].
     experts_weight: Tensor,
     shared_count: u32,
     shared_intermediate: Dim,
@@ -119,7 +120,7 @@ impl MegaMoeBlock {
         }
     }
 
-    /// 每组的 attention 输出进来，返回每组 [SHARD_ROWS, hidden] 的 MoE 输出。
+    /// Takes each group's attention output, returns each group's MoE output [SHARD_ROWS, hidden].
     pub fn forward(&self, streams: &[GroupStream]) -> Vec<Tensor> {
         let output = dsl::on_batch(EXPERT_RANKS, || {
             dsl::when(&has_rows(RowCountSource::PaddedTokens), || {
@@ -134,14 +135,15 @@ impl MegaMoeBlock {
         streams.iter().map(|_| dsl::view_with_rows(output, SHARD_ROWS, "moe_output")).collect()
     }
 
-    /// 激活是行最多的那个 rank 的，全部行都分给专家。
+    /// activations are those of the rank with the most rows; all rows go to the experts.
     fn routed(&self, name: &str, activations: Tensor, selected: Tensor, shared: Option<FusedSharedExperts>) -> Tensor {
         let busiest = MegaMoeRankInputs { activations, selected: &[selected], experts: &[self.experts_weight] };
         op::mega_moe(name, &[busiest], RowCountSource::PaddedTokens, shared, DType::Mxfp8E4m3, &self.experts, true)[0]
     }
 
     fn moe(&self, attention_output: Tensor, residual: Tensor) -> Tensor {
-        // gate 读的是 norm 的 bf16 输出；norm 属于下面两条路各自的一段（写出的格式不同），gate 两条路都要算，所以记在外面。
+        // The gate reads the norm's bf16 output. The norm belongs to the two paths below, which write different formats; both need the
+        // gate, so it is recorded outside them.
         let selected = op::mega_gate("gate", residual, self.gate, &self.experts);
         let norm = |name: &str, extra_scale_layout: Option<&str>| {
             let outputs = NormCastOutputs { bf16: true, nvfp4: true, extra_scale_layout: extra_scale_layout.map(str::to_string), max_rows: self.max_rows };

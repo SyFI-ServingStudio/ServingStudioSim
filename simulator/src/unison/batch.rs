@@ -1,99 +1,100 @@
-//! 批次：录制时只有符号，求值时代入这一迭代的具体值。
+//! Batches: symbols while recording, the concrete values of one iteration while evaluating.
 //!
-//! 录制（forward 只跑一次）拿不到具体批次，所以 shape 里每迭代变化的维度写成 [`RowCountSource`] 符号，
-//! 读请求列表的 kernel（attention）写 [`RequestSet`] 符号。每次迭代由部署从 `UnifiedArchInput`
-//! 构造一个 [`IterationBatch`]，kernel 的 Input 表达式在它上面求值。
+//! Forward is recorded once and never sees a concrete batch. A dimension that changes per iteration is a [`RowCountSource`] symbol, and a
+//! kernel that reads the request list (attention) takes a [`RequestSet`]. Each iteration the deployment builds an [`IterationBatch`] from
+//! `UnifiedArchInput`, on which the kernels' Input expressions are evaluated.
 //!
-//! 一个迭代可以带多份批次，成一棵树：
-//! - `rank_batches[r]`：第 r 个 rank 的批次，`dsl::per_rank_with_local_batch` 里的调用用它；
-//! - `named_batches`：部署按引擎规则另外算出的批次（例如 bounded replay 每个请求只留最后 128 行、draft 模型自己的批次、
-//!   同一批 token 按另一种 rank 划分），`dsl::on_batch(名字, …)` 里的调用用它。
+//! An iteration can carry several batches, as a tree:
+//! - `rank_batches[r]`: the batch of rank r, for calls in `dsl::per_rank_with_local_batch`;
+//! - `named_batches`: batches the deployment derives by engine rules (bounded replay keeping each request's last 128 rows, a draft
+//!   model's own batch, the same tokens split into ranks another way), for calls in `dsl::on_batch(name, …)`.
 //!
-//! 两种区域可以任意嵌套，每个调用记下从整个迭代的批次走到自己那份的路径（[`BatchPath`]）。DSL 只写“用哪份批次”，
-//! 怎么算出这份批次是部署的事，模型代码里没有引擎规则。行数和条件同样可以引用部署给的命名值
-//! （[`RowCountSource::Named`]、[`BatchPredicate::flag`]）。
+//! Both regions nest freely; each call records the path from the whole iteration's batch to its own ([`BatchPath`]). The DSL only says
+//! which batch to use. How to compute it is up to the deployment, so model code has no engine rules. Row counts and conditions can also
+//! refer to values the deployment names ([`RowCountSource::Named`], [`BatchPredicate::flag`]).
 
 use crate::contract::{ArchGroupInput, SpeculativeArchGroupInput, split_short_appends};
 use crate::unison::model::query_shard::QueryShardRule;
 
-/// 每迭代变化的行数。
+/// A row count that changes per iteration.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum RowCountSource {
-    /// 这一迭代的真实 token 数（`ArchGroupInput::batch_tokens`）。行序同 vLLM：先各 decode 请求的行，再各 prefill 请求的行。
+    /// Real tokens (`ArchGroupInput::batch_tokens`). Row order as in vLLM: the decode requests' rows, then the prefill requests'.
     Tokens,
-    /// CUDA graph 补齐后的 token 数：图里的 kernel 按它发射。部署给出捕获尺寸（[`IterationBatch::with_graph_padding`]）。
+    /// Tokens padded for the CUDA graph its kernels launch with. The capture sizes: [`IterationBatch::with_graph_padding`].
     PaddedTokens,
-    /// 请求数：每个请求一行（lm_head 只算每个请求的最后一个 token）。
+    /// Requests: one row each (lm_head computes only each request's last token).
     Requests,
-    /// decode 请求数（混合批次里 prefill 请求不算）。
+    /// Decode requests (not the prefill requests of a mixed batch).
     DecodeRequests,
     /// The decode requests' rows: more than the requests when a request verifies draft tokens.
     DecodeRows,
-    /// prefill（含 chunked）请求这一迭代的新 token 数。
+    /// New tokens of the prefill requests (chunked ones included) in this iteration.
     PrefillTokens,
-    /// prefill 请求已经在 cache 里的前文 token 数之和。
+    /// Sum over the prefill requests of the prefix tokens already in cache.
     PrefillPrefixTokens,
-    /// EP all-gather 收齐的 token 数：各 DP rank 的 PaddedTokens 之和（[`IterationBatch::rank_batches`]）。
+    /// Tokens after the EP all-gather: the sum of PaddedTokens over the DP ranks ([`IterationBatch::rank_batches`]).
     GatheredTokens,
-    /// Tokens 按固定大小切块后的一块（分块的 cross entropy）：行数 = min(chunk_tokens, Tokens)。块数由录制时已知的
-    /// token 数决定（训练的 micro-batch 固定），录制方保证 Tokens 能被 chunk_tokens 整除。
+    /// One fixed-size chunk of Tokens (chunked cross entropy): min(chunk_tokens, Tokens) rows. The number of chunks follows from the
+    /// token count known while recording (a training micro-batch is fixed); whoever records it makes Tokens divisible by chunk_tokens.
     TokenChunk { chunk_tokens: u32 },
-    /// 部署给的行数（[`IterationBatch::with_row_count`]），例如要算 logits 的行数。
+    /// A row count the deployment gives ([`IterationBatch::with_row_count`]), such as the rows that need logits.
     Named(&'static str),
 }
 
-/// 每迭代的请求集合。
+/// A set of requests, per iteration.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum RequestSet {
-    /// 全部 prefill（含 chunked）请求和全部 decode 请求。
+    /// All prefill requests (chunked ones included) and all decode requests.
     All,
 }
 
-/// 一个 decode 请求这一迭代的形状。普通解码算 1 行、接受 1 行；投机验证算 draft 数 + 1 行，接受其中几行由部署给。
+/// A decode request in this iteration. Plain decoding computes and accepts 1 row; speculative verify computes drafts + 1 rows, and the
+/// deployment says how many are accepted.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DecodeRequest {
-    /// 最后一行能看到的上下文长度，含这一迭代的全部行。
+    /// The context the last row sees, including all rows of this iteration.
     pub kv_len: u32,
     pub query_len: u32,
     pub committed_rows: u32,
 }
 
 impl DecodeRequest {
-    /// 普通解码：一行。
+    /// Plain decoding: one row.
     pub fn single(kv_len: u32) -> Self {
         DecodeRequest { kv_len, query_len: 1, committed_rows: 1 }
     }
 }
 
-/// 从一份批次走到它的一份子批次。
+/// A step from a batch to one of its sub-batches.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum BatchStep {
-    /// `rank_batches[r]`。
+    /// `rank_batches[r]`.
     Rank(u32),
-    /// `named_batches` 里叫这个名字的。
+    /// The one of this name in `named_batches`.
     Named(&'static str),
 }
 
-/// 从整个迭代的批次走到某份批次的路径；空路径就是整个迭代。
+/// The path from the whole iteration's batch to another; empty for the whole iteration.
 pub type BatchPath = Vec<BatchStep>;
 
-/// 一次迭代的具体批次。
+/// The concrete batch of one iteration.
 #[derive(Clone, Debug, Default)]
 pub struct IterationBatch {
     pub token_count: u32,
-    /// 补齐后的 token 数；没有 CUDA graph 时等于 token_count。
+    /// Tokens after padding; equal to token_count without a CUDA graph.
     pub padded_token_count: u32,
     pub request_count: u32,
-    /// 每个 prefill / chunked 请求的 `(prefix_len, append_len)`。
+    /// `(prefix_len, append_len)` of each prefill / chunked request.
     pub prefill_chunk_pairs: Vec<(u32, u32)>,
     pub decode_requests: Vec<DecodeRequest>,
-    /// 整个迭代重放一张捕获好的 CUDA graph（attention 也在图里）：host 侧按批次内容走的捷径都不生效。
+    /// The whole iteration, attention included, replays one CUDA graph: host-side shortcuts that depend on the batch do not apply.
     pub replays_full_graph: bool,
-    /// DP attention 时每个 rank 的批次（按 rank 编号）；只有一个组的部署为空。
+    /// Each rank's batch under DP attention, by rank index; empty for a deployment with one group.
     pub rank_batches: Vec<IterationBatch>,
-    /// 部署另外算出的批次，按名字取。
+    /// Other batches the deployment computes, by name.
     pub named_batches: Vec<(&'static str, IterationBatch)>,
-    /// 部署给的行数和条件，按名字取。
+    /// Row counts and conditions the deployment gives, by name.
     pub named_row_counts: Vec<(&'static str, u32)>,
     pub flags: Vec<(&'static str, bool)>,
     /// How the prefill queries of this iteration are sharded over the ranks. The batch holds one priced share for all ranks;
@@ -113,7 +114,7 @@ impl IterationBatch {
         }
     }
 
-    /// 投机解码的一组：token_count 含每个 decode 请求的全部验证行，request_count 仍是请求数。
+    /// A speculative decoding group: token_count includes every verify row of the decode requests, request_count still counts requests.
     pub fn from_speculative_group(group: &SpeculativeArchGroupInput) -> Self {
         IterationBatch {
             token_count: group.batch_tokens,
@@ -145,7 +146,7 @@ impl IterationBatch {
         self
     }
 
-    /// 走一步到子批次。部署没给就是接线错误，直接报错。
+    /// One step to a sub-batch. Panics if the deployment did not give it, since that is a wiring error.
     pub fn step(&self, step: BatchStep) -> &IterationBatch {
         match step {
             BatchStep::Rank(rank_index) => self.batch_for_rank(rank_index),
@@ -169,17 +170,16 @@ impl IterationBatch {
         *named(&self.flags, name, "条件")
     }
 
-    /// decode 请求数。
     pub fn decode_request_count(&self) -> u32 {
         self.decode_requests.len() as u32
     }
 
-    /// decode 请求这一迭代的总行数（投机验证时多于请求数）。
+    /// Rows of all decode requests in this iteration (more than the requests when verifying drafts).
     pub fn decode_row_count(&self) -> u32 {
         self.decode_requests.iter().map(|request| request.query_len).sum()
     }
 
-    /// 每个 decode 请求的上下文长度。
+    /// The context length of each decode request.
     pub fn decode_kv_lens(&self) -> Vec<u32> {
         self.decode_requests.iter().map(|request| request.kv_len).collect()
     }
@@ -192,8 +192,8 @@ impl IterationBatch {
         self.prefill_chunk_pairs.iter().map(|&(_, appended_tokens)| appended_tokens).sum()
     }
 
-    /// DP attention 的一次迭代：各 rank 的批次已按部署规则定好（补齐、空 rank 的 dummy 批次）。
-    /// 整个迭代的 token_count / padded_token_count / request_count 是各 rank 之和，请求列表按 rank 顺序拼接。
+    /// One iteration of DP attention. The deployment has already settled each rank's batch (padding, a dummy batch for an empty rank).
+    /// token_count, padded_token_count and request_count are sums over the ranks; request lists are concatenated in rank order.
     pub fn from_rank_batches(rank_batches: Vec<IterationBatch>) -> Self {
         IterationBatch {
             token_count: rank_batches.iter().map(|rank_batch| rank_batch.token_count).sum(),
@@ -207,18 +207,18 @@ impl IterationBatch {
         }
     }
 
-    /// `dsl::per_rank_with_local_batch` 区域里第 rank 个 rank 的批次。
+    /// The batch of one rank inside a `dsl::per_rank_with_local_batch` region.
     pub fn batch_for_rank(&self, rank_index: u32) -> &IterationBatch {
         self.rank_batches.get(rank_index as usize)
             .unwrap_or_else(|| panic!("批次只有 {} 个 rank，没有 rank {rank_index}", self.rank_batches.len()))
     }
 
-    /// 只有 decode 请求。
+    /// Only decode requests.
     pub fn is_pure_decode(&self) -> bool {
         self.prefill_chunk_pairs.is_empty()
     }
 
-    /// 已有前缀、只追加一个 token 的 prefill 请求按 decode 跑（vLLM 的 attention 元数据就是这样分的）。token 数和请求数不变。
+    /// Runs prefill requests that append one token to a prefix as decodes, as vLLM's attention metadata does. Counts stay the same.
     pub fn with_short_appends_as_decodes(mut self) -> Self {
         let (prefills, appended_contexts) = split_short_appends(&self.prefill_chunk_pairs);
         self.prefill_chunk_pairs = prefills;
@@ -226,7 +226,7 @@ impl IterationBatch {
         self
     }
 
-    /// token 数补齐到不小于它的最小捕获尺寸；超过最大尺寸时不补（eager 执行）。`sorted_sizes` 升序、无重复。
+    /// Pads tokens to the smallest capture size that fits; above the largest, none (eager). `sorted_sizes` ascends, no duplicates.
     pub fn with_graph_padding(mut self, sorted_sizes: &[u32]) -> Self {
         self.padded_token_count = match sorted_sizes.binary_search(&self.token_count) {
             Ok(_) => self.token_count,
@@ -264,7 +264,8 @@ impl IterationBatch {
     }
 }
 
-/// 按名字取部署给的值。表很短，线性找。名字几乎总是同一个常量，所以先比地址：每个 slot 每迭代都要取行数，按内容比较更慢。
+/// Finds a value by name; the table is short, so linearly. The name is nearly always the same constant, so addresses are compared first:
+/// every slot reads a row count per iteration, and comparing contents is slower.
 fn find_named<'a, Value>(table: &'a [(&'static str, Value)], name: &str) -> Option<&'a Value> {
     table.iter().find(|(existing, _)| std::ptr::eq(*existing, name))
         .or_else(|| table.iter().find(|(existing, _)| *existing == name))
@@ -280,28 +281,27 @@ fn not_given<Value>(table: &[(&'static str, Value)], name: &str, kind: &str) -> 
     panic!("部署没有给{kind} {name}（给了 {given:?}）")
 }
 
-/// token 数放得进最大的捕获尺寸（`sorted_sizes` 升序）。
+/// Whether the token count fits the largest capture size (`sorted_sizes` ascends).
 pub fn fits_capture(sorted_sizes: &[u32], token_count: u32) -> bool {
     sorted_sizes.last().is_some_and(|&largest| token_count <= largest)
 }
 
-/// 每迭代的条件：录制时是符号，求值时在 [`IterationBatch`] 上判断。
+/// A condition per iteration: a symbol while recording, decided on the [`IterationBatch`] while evaluating.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BatchCondition {
-    /// 行数不超过 limit。
     RowCountAtMost { row_count_source: RowCountSource, limit: u32 },
-    /// 这一迭代有 prefill（含 chunked）请求。
+    /// This iteration has prefill requests (chunked ones included).
     HasPrefill,
-    /// 有 prefill 请求，而且每个的上下文（前文加这次的 token）都不超过 limit。
+    /// It has prefill requests, and none has a context (prefix plus the tokens of this iteration) above limit.
     PrefillContextsAtMost { limit: u32 },
-    /// 有 prefill 请求接着已经在 cache 里的前文（chunked prefill 的后几段、前缀命中）。
+    /// A prefill request continues a prefix already in cache (later chunks of a chunked prefill, a prefix hit).
     HasPrefillPrefix,
-    /// 部署给的条件（[`IterationBatch::with_flag`]）。
+    /// A condition the deployment gives ([`IterationBatch::with_flag`]).
     Flag(&'static str),
 }
 
-/// 条件或它的否定。`dsl::when` 区域里的调用带着它：不成立的迭代里，这些 slot 写零指标（Input 照常记录），
-/// slot 布局不随批次变化。
+/// A condition or its negation, attached to the calls of a `dsl::when` region. Where it fails, their slots write zeros and still record
+/// the Input, so the slot layout does not depend on the batch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BatchPredicate {
     pub condition: BatchCondition,
@@ -317,17 +317,17 @@ impl BatchPredicate {
         BatchPredicate { condition: BatchCondition::HasPrefill, expected_result: true }
     }
 
-    /// 有 prefill 请求，而且上下文都不超过 limit。
+    /// There are prefill requests, and no context is above limit.
     pub fn prefill_contexts_at_most(limit: u32) -> Self {
         BatchPredicate { condition: BatchCondition::PrefillContextsAtMost { limit }, expected_result: true }
     }
 
-    /// 有 prefill 请求带着已经在 cache 里的前文。
+    /// A prefill request has a prefix already in cache.
     pub fn has_prefill_prefix() -> Self {
         BatchPredicate { condition: BatchCondition::HasPrefillPrefix, expected_result: true }
     }
 
-    /// 部署给的条件。引擎的走法（用不用某条路径）由部署算好，模型只引用名字。
+    /// A condition the deployment gives. The deployment works out which path the engine takes; the model only refers to the name.
     pub fn flag(name: &'static str) -> Self {
         BatchPredicate { condition: BatchCondition::Flag(name), expected_result: true }
     }
@@ -354,7 +354,7 @@ mod tests {
     use super::*;
     use crate::contract::SpeculativeDecodeInput;
 
-    /// 投机验证：行数和请求数分开；短 append 变成一行的 decode，不动行数和请求数。
+    /// Speculative verify counts rows and requests apart; a short append becomes a one-row decode and changes neither count.
     #[test]
     fn speculative_group_keeps_rows_and_requests_apart() {
         let verify = |kv_len, committed_rows| SpeculativeDecodeInput { kv_len, query_len: 6, committed_rows };

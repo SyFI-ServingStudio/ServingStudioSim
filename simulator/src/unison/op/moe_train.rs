@@ -1,11 +1,13 @@
-//! MoE 训练（EP）的 op 签名：dispatch / combine → L1 `moe_alltoall`，专家 gemm → L1 `grouped_gemm`（forward 和 dgrad），
-//! 专家 weight 梯度 → 新契约 L1 `grouped_gemm_wgrad`。
+//! Op signatures for MoE training (EP): dispatch / combine → L1 `moe_alltoall`; expert GEMMs → L1 `grouped_gemm` (forward and
+//! dgrad); expert weight gradients → L1 `grouped_gemm_wgrad`.
 //!
-//! 行的约定：一个 EP rank 收到的专家行（token, 专家）在均匀路由、EP rank 间均衡时期望是 本地 token 数 × top_k，所以专家侧
-//! 的激活写成 [Tokens, top_k, 宽]：行数仍是每迭代的 `RowCountSource::Tokens`，字节数是真实的专家行数。
+//! Rows: with uniform routing and balanced EP ranks, a rank is expected to receive local tokens × top_k expert rows (token,
+//! expert). Activations on the expert side are therefore [Tokens, top_k, width]: the row count is still each iteration's
+//! `RowCountSource::Tokens`, and the bytes are those of the real expert rows.
 //!
-//! all-to-all 的 backend 名是占位：实际应是 DeepEP internode 式按节点去重的分层 all-to-all（先 RDMA 到目标节点、再
-//! 节点内 NVLink 转发）；现有 `moe_alltoall` 是 FlashInfer MNNVL 的单层 all-to-all，跨节点的曲线要另测。
+//! The all-to-all's backend is a placeholder. The real one should be hierarchical and deduplicated by node like DeepEP internode
+//! (RDMA to the target node, then NVLink forwarding inside it); `moe_alltoall` is FlashInfer MNNVL's single-level all-to-all, and
+//! a cross-node curve still has to be measured.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::moe_alltoall::MoeAlltoallDirection;
@@ -20,18 +22,19 @@ use crate::unison::op::grouped_gemm::GroupedGemmOpDescription;
 use crate::unison::op::moe_alltoall::{ExpertAlltoall, MoeAlltoallOpDescription, WireRows};
 use crate::unison::op::{eval_atomic_op, BuiltOp, CommunicationGroup, OpDescription};
 
-/// 训练的 EP 部署：EP 组、路由规则、本 rank 本地专家的负载分布。
+/// The EP deployment for training: the EP group, the routing rule, and the load distribution of this rank's local experts.
 #[derive(Clone, Debug)]
 pub struct ExpertParallelTraining {
     pub group: CommunicationGroup,
     pub num_experts: u32,
     pub top_k: u32,
-    /// 本 rank 的 num_experts / ep_size 个专家各自的 ppm（均匀路由时每个都是 1e6 / num_experts）。
+    /// ppm of each of this rank's num_experts / ep_size experts (each 1e6 / num_experts with uniform routing).
     pub local_ppm: Vec<u32>,
 }
 
 impl ExpertParallelTraining {
-    /// 一个 token 平均发往几个不同的 EP rank（top_k 个专家无放回地从 num_experts 里选，每个 rank 有 num_experts / ep_size 个）。
+    /// How many distinct EP ranks a token goes to on average (top_k experts drawn without replacement from num_experts; each rank
+    /// has num_experts / ep_size).
     pub fn destinations_per_token(&self) -> f64 {
         let (rank_count, num_experts) = (self.group.rank_count, self.num_experts);
         // Same formula as `_destinations_per_token` in `profiling/runners/moe/flashinfer_mnnvl_alltoall.py`.
@@ -47,12 +50,12 @@ impl ExpertParallelTraining {
         f64::from(rank_count) * (1.0 - miss)
     }
 
-    /// 一次 all-to-all 线上的行数：每个 (token, 不同的目标 rank) 一行。均衡时最忙的发送方和接收方相同。
+    /// Rows on the wire in one all-to-all: one per (token, distinct target rank). When balanced, the busiest sender and receiver are equal.
     pub fn wire_rows(&self, tokens: u32) -> u32 {
         (f64::from(tokens) * self.destinations_per_token()).round() as u32
     }
 
-    /// grouped gemm 的 Input：EP 组里全部 token × top_k（各 rank 本地 token 数相同）。
+    /// The grouped GEMM's Input: all tokens in the EP group × top_k (every rank has the same local token count).
     fn global_expert_selections(&self, tokens: u32) -> u32 {
         tokens * self.top_k * self.group.rank_count
     }
@@ -60,14 +63,15 @@ impl ExpertParallelTraining {
 
 // ───────────────────────── dispatch / combine ─────────────────────────
 
-/// EP 的 all-to-all。input 的第一维是本地 token（`RowCountSource::Tokens`），消息每行是 input 最后一维 × bf16；
-/// 线上行数 = 本地 token 数 × 每 token 的不同目标 rank 数（[`ExpertParallelTraining::wire_rows`]），发送和接收相同。
-/// routing 是 top-k 的权重和下标（dispatch 用下标、combine 用权重，按 kernel 内部融合计）。输出 output_shape。
+/// EP's all-to-all. input's first dimension is the local tokens (`RowCountSource::Tokens`); a message row is input's last
+/// dimension × bf16. Rows on the wire = local tokens × distinct target ranks per token ([`ExpertParallelTraining::wire_rows`]),
+/// the same for sending and receiving. routing is the top-k weights and indices (dispatch uses the indices, combine the weights,
+/// fused in the kernel). The output is output_shape.
 ///
-/// - `Dispatch`：本地 token [Tokens, hidden] → 专家侧 [Tokens, top_k, hidden]（按专家排好的行，展开在 kernel 里）；
-///   combine 的 backward 也是这个方向（输出梯度发往专家）。
-/// - `Combine`：专家输出 [Tokens, top_k, hidden] → 本地 [Tokens, hidden]（每个目标 rank 先把自己那几个专家的加权和
-///   归成一行再发回，接收方把几行相加）；dispatch 的 backward 也是这个方向。
+/// - `Dispatch`: local tokens [Tokens, hidden] → expert side [Tokens, top_k, hidden] (rows ordered by expert, expanded in the
+///   kernel); combine's backward also has this direction (output gradients go to the experts).
+/// - `Combine`: expert outputs [Tokens, top_k, hidden] → local [Tokens, hidden] (each target rank first reduces its experts'
+///   weighted sum to one row and sends it back; the receiver adds these rows); dispatch's backward also has this direction.
 pub fn moe_alltoall(name: &str, input: Tensor, routing: Tensor, output_shape: Vec<Extent>, direction: MoeAlltoallDirection,
     expert_parallel: &ExpertParallelTraining) -> Tensor {
     let input_info = dsl::tensor_info(input);
@@ -84,16 +88,18 @@ pub fn moe_alltoall(name: &str, input: Tensor, routing: Tensor, output_shape: Ve
     dsl::record_op(name, Box::new(op_description), vec![input, routing], vec![output], vec![])[0]
 }
 
-// ───────────────────────── 专家 gemm ─────────────────────────
+// ───────────────────────── Expert GEMM ─────────────────────────
 
-/// 训练专家 gemm（forward 和 dgrad 的 `grouped_gemm`）扫 `global_expert_selections` 的上界：一个 micro-batch 在 EP 组里
-/// 有几十万到几百万次分配（128k、CP8、EP16 是 2^21，256k 是 2^22），与 `grouped_gemm_wgrad` 的网格同样到 2^23。
+/// The upper bound of `global_expert_selections` for the training expert GEMMs (`grouped_gemm`, forward and dgrad). A micro-batch
+/// has hundreds of thousands to millions of assignments in the EP group (2^21 for 128k, CP8, EP16; 2^22 for 256k), so it goes to
+/// 2^23, as `grouped_gemm_wgrad`'s grid does.
 const TRAINING_MAX_GLOBAL_EXPERT_SELECTIONS: u32 = 1 << 23;
 
-/// moe_alltoall 训练行轴上界：128k 序列每 rank 线上 8.6–10.7 万行，256k 翻倍到约 21.4 万行，取 2^18 留余量。
+/// Upper bound of moe_alltoall's row axis in training: a 128k sequence puts 86–107 thousand rows per rank on the wire and 256k
+/// doubles it to about 214 thousand; 2^18 leaves headroom.
 pub(crate) const TRAINING_MAX_ALLTOALL_ROWS: u32 = 1 << 18;
 
-/// 专家行的形状 [Tokens, top_k, 宽] 里的 (行数符号, top_k, 宽)。
+/// (row count symbol, top_k, width) from an expert-row shape [Tokens, top_k, width].
 fn expert_rows(name: &str, value: Tensor) -> (RowCountSource, u32, Dim) {
     let tensor_info = dsl::tensor_info(value);
     match tensor_info.shape.as_slice() {
@@ -102,7 +108,7 @@ fn expert_rows(name: &str, value: Tensor) -> (RowCountSource, u32, Dim) {
     }
 }
 
-/// 专家 weight [本地专家数, n, k] 的 (本地专家数, n, k)。
+/// (local experts, n, k) of an expert weight [local experts, n, k].
 fn expert_weight_dims(name: &str, weight: Tensor) -> (u32, Dim, Dim) {
     let weight_info = dsl::tensor_info(weight);
     match weight_info.shape.as_slice() {
@@ -111,8 +117,9 @@ fn expert_weight_dims(name: &str, weight: Tensor) -> (u32, Dim, Dim) {
     }
 }
 
-/// 专家 gemm（forward NT）：input [Tokens, top_k, k] · weight[本地专家, n, k]ᵀ → [Tokens, top_k, n]。→ L1 `grouped_gemm`
-/// （config 的 n、k 是 weight 的行、列，local_ppm 是本 rank 专家的负载分布；Input 是 EP 组的全部分配数）。
+/// Expert GEMM (forward, NT): input [Tokens, top_k, k] · weight[local experts, n, k]ᵀ → [Tokens, top_k, n]. → L1 `grouped_gemm`
+/// (the config's n and k are the weight's rows and columns, local_ppm is the load distribution of this rank's experts; the Input
+/// is the EP group's total assignments).
 pub fn grouped_gemm(name: &str, input: Tensor, weight: Tensor, expert_parallel: &ExpertParallelTraining) -> Tensor {
     let (row_count_source, top_k, input_width) = expert_rows(name, input);
     let (experts, weight_rows, weight_columns) = expert_weight_dims(name, weight);
@@ -140,8 +147,8 @@ pub fn grouped_gemm(name: &str, input: Tensor, weight: Tensor, expert_parallel: 
     dsl::record_op(name, Box::new(op_description), vec![input, weight], vec![output], vec![])[0]
 }
 
-/// 专家 gemm 的 dgrad（NN）：output_grad [Tokens, top_k, n] · weight[本地专家, n, k] → [Tokens, top_k, k]。复用 L1
-/// `grouped_gemm`，config 的 n、k 对调（flops 相同；布局从 NT 换成 NN，没有单独测）。
+/// The expert GEMM's dgrad (NN): output_grad [Tokens, top_k, n] · weight[local experts, n, k] → [Tokens, top_k, k]. Uses L1
+/// `grouped_gemm` with n and k swapped in the config (same flops; the layout is NN instead of NT, which is not measured separately).
 pub fn grouped_gemm_dgrad(name: &str, output_grad: Tensor, weight: Tensor, expert_parallel: &ExpertParallelTraining) -> Tensor {
     let (row_count_source, top_k, gradient_width) = expert_rows(name, output_grad);
     let (experts, weight_rows, weight_columns) = expert_weight_dims(name, weight);
@@ -169,9 +176,9 @@ pub fn grouped_gemm_dgrad(name: &str, output_grad: Tensor, weight: Tensor, exper
     dsl::record_op(name, Box::new(op_description), vec![output_grad, weight], vec![output], vec![])[0]
 }
 
-/// 专家 weight 的梯度：每个本地专家 weight_grad[n, k] = output_gradᵀ · input（归约维是这个专家的行数），写进新分配的
-/// fp32 完整梯度 [本地专家, n, k]（之后在 eFSDP 组内 reduce-scatter 进分片的梯度缓冲）。→ 新契约 L1 `grouped_gemm_wgrad`。
-/// output_grad [Tokens, top_k, n]，input [Tokens, top_k, k]。
+/// Gradient of the expert weights: per local expert, weight_grad[n, k] = output_gradᵀ · input (reduced over the expert's rows),
+/// written to a new full fp32 gradient [local experts, n, k], which is later reduce-scattered in the eFSDP group into the sharded
+/// gradient buffer. → L1 `grouped_gemm_wgrad`. output_grad [Tokens, top_k, n], input [Tokens, top_k, k].
 pub fn grouped_gemm_wgrad(name: &str, output_grad: Tensor, input: Tensor, expert_parallel: &ExpertParallelTraining) -> Tensor {
     let (row_count_source, _, output_width) = expert_rows(name, output_grad);
     let (input_row_count_source, _, input_width) = expert_rows(name, input);

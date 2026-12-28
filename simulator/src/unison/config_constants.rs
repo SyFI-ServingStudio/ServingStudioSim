@@ -1,4 +1,5 @@
-//! 模型 `config.json` 里不影响计价的数学常数：手写 arch 的 config 结构只读计价要的字段，这里直接从 JSON 读其余的。
+//! Mathematical constants of a model's `config.json` that do not affect its price, read straight from the JSON. The config structs only
+//! have the fields pricing needs.
 
 use std::path::Path;
 
@@ -7,7 +8,8 @@ use serde_json::Value;
 
 use crate::unison::op::math::RoutingRule;
 
-/// 只用来填 [`OpMath`](crate::unison::op::math::OpMath)。JSON 里没有的字段是 None；`default()` 是没有给 config 的模型。
+/// Only fills [`OpMath`](crate::unison::op::math::OpMath). A field missing in the JSON is None; `default()` is for a model without a
+/// config.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConfigConstants {
     pub rms_norm_eps: Option<f64>,
@@ -37,7 +39,7 @@ impl ConfigConstants {
             routing: RoutingRule {
                 scoring: ["scoring_func", "moe_router_activation_func"].iter().find_map(|key| config.get(key)?.as_str()).map(str::to_string),
                 normalize_selected: ["norm_topk_prob", "moe_renormalize"].iter().find_map(|key| config.get(key)?.as_bool()),
-                // noaux_tc：DeepSeek-V3 的无辅助损失路由，bias 只参与选择。
+                // noaux_tc: DeepSeek-V3's routing without auxiliary loss, where the bias only takes part in the selection.
                 bias_only_selects: config.get("topk_method").and_then(Value::as_str).map(|method| method == "noaux_tc"),
             },
         }

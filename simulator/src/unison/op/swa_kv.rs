@@ -1,4 +1,5 @@
-//! 滑窗 + 压缩 KV 的 cache 读写和索引准备：每个函数一次发射，一个 L1 kind。cache 本身不是 DSL 的张量，只写 cache 的 op 没有输出。
+//! Cache reads and writes and index preparation for sliding-window + compressed KV: each function is one launch of one L1 kind.
+//! The cache is not a DSL tensor, so ops that only write it have no output.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{CandidateIndexRestoreKernel, CandidateIndexRestoreKernelConfig, CandidateIndexRestoreKernelInput, CandidateIndexRestoreSpec};
@@ -12,9 +13,10 @@ fn rows_shape(rows: RowCountSource, width: impl Into<Dim>) -> Vec<Extent> {
     vec![Extent::BatchRows(rows), Extent::Fixed(width.into())]
 }
 
-/// query 零填充到 padded_heads 个头，同一次发射里把 kv（norm、RoPE、MXFP8）插进滑窗 cache → `q_pad_kv_rope_mxfp8_insert`。
-/// query 是 [rows, heads·head_dim]；头数已经等于 padded_heads 时只插 kv（L1 的 padded_heads = 0），原样返回 query。
-/// 只写 cache、不做 attention 的一次发射没有 query（None）。返回填充后的 query。
+/// Zero-pads query to padded_heads heads and, in the same launch, inserts kv (norm, RoPE, MXFP8) into the sliding-window cache →
+/// `q_pad_kv_rope_mxfp8_insert`. query is [rows, heads·head_dim]; when it already has padded_heads heads, only kv is inserted
+/// (L1's padded_heads = 0) and query is returned as is. A launch that only writes the cache, without attention, has no query
+/// (None). Returns the padded query.
 pub fn q_pad_kv_rope_mxfp8_insert(name: &str, query: Option<Tensor>, kv: Tensor, heads: u32, padded_heads: u32, block_size: u32) -> Option<Tensor> {
     let kv_info = dsl::tensor_info(kv);
     let head_dim = kv_info.last_fixed_dimension().clone();
@@ -74,20 +76,22 @@ impl BuiltOp for BuiltQPadKvRopeMxfp8InsertOp {
     }
 }
 
-/// 一次 norm + RoPE + 量化的发射：头的几何、要不要 norm、写什么格式、写到哪（直接写分页 cache 时给页大小，否则 0）。
+/// One norm + RoPE + quantize launch: head geometry, whether to norm, the output format and destination (block_size when it
+/// writes the paged cache directly, else 0).
 #[derive(Clone, Debug)]
 pub struct NormRopeCast {
     pub heads: u32,
     pub rope_dim: u32,
     pub norm: bool,
     pub cast_format: &'static str,
-    /// L1 的 `output`：cache、cache_and_norm、cast_back、quantized。
+    /// L1's `output`: cache, cache_and_norm, cast_back, quantized.
     pub output: &'static str,
     pub block_size: u32,
 }
 
-/// input 是 [rows, 头数·head_dim] 的 bf16；发射 launched_rows 行（一行可能只在凑满压缩比时才写一条，部署算好写几条）。
-/// 返回同宽的 bf16（cast_back、cache_and_norm）；只写 cache 或量化缓冲时也返回这块输出，读不读由调用方定。
+/// input is [rows, heads·head_dim] bf16; it launches launched_rows rows (a row may write an entry only when it fills the
+/// compression ratio; the deployment computes how many). Returns bf16 of the same width (cast_back, cache_and_norm); when it only
+/// writes the cache or the quantized buffer, that output is still returned and the caller decides whether to read it.
 pub fn fused_norm_rope_cast(name: &str, input: Tensor, launched_rows: RowCountSource, cast: &NormRopeCast, max_rows: u32) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let width = input_info.last_fixed_dimension().clone();
@@ -143,7 +147,7 @@ impl BuiltOp for BuiltFusedNormRopeCastOp {
     }
 }
 
-/// 从分页 cache 读出连续的 key：loaded_keys 条，每段 segment_tokens 条，反量化成 [loaded_keys, head_dim] 的 bf16。
+/// Reads contiguous keys from the paged cache: loaded_keys keys in segments of segment_tokens, dequantized to bf16 [loaded_keys, head_dim].
 pub fn paged_kv_cache_load(name: &str, loaded_keys: RowCountSource, head_dim: Dim, block_size: u32, segment_tokens: u32, cache_format: &str, max_keys: u32) -> Tensor {
     let description = PagedKvCacheLoadOpDescription {
         config: PagedKvCacheLoadKernelConfig {
@@ -192,7 +196,7 @@ impl BuiltOp for BuiltPagedKvCacheLoadOp {
     }
 }
 
-/// rows 行 kv 写进分页 cache。
+/// Writes `rows` rows of kv to the paged cache.
 pub fn paged_kv_cache_store(name: &str, kv: Tensor, rows: RowCountSource, block_size: u32, cache_format: &str, max_rows: u32) {
     let description = PagedKvCacheStoreOpDescription {
         config: PagedKvCacheStoreKernelConfig {
@@ -240,7 +244,7 @@ impl BuiltOp for BuiltPagedKvCacheStoreOp {
     }
 }
 
-/// 每行的滑窗索引 [rows, window_size]（int32，借 Fp32 表示 4 字节）。
+/// Each row's sliding-window indices [rows, window_size] (int32, held as Fp32 for their 4 bytes).
 pub fn expand_swa_index(name: &str, rows: RowCountSource, window_size: u32, max_rows: u32) -> Tensor {
     let description = ExpandSwaIndexOpDescription {
         config: ExpandSwaIndexKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), window_size, max_tokens_per_rank: max_rows },
@@ -282,7 +286,8 @@ impl BuiltOp for BuiltExpandSwaIndexOp {
     }
 }
 
-/// prefill 行的压缩：[kv, score] 按压缩比加权合并，压缩器状态（state_size 行）写回。返回压缩前行数口径的 kv [rows, head_dim]。
+/// Compresses the prefill rows: merges [kv, score] by weight at the compression ratio and writes back the compressor state
+/// (state_size rows). Returns kv [rows, head_dim], with rows counted before compression.
 pub fn compress_state_prefill(name: &str, kv_score: Tensor, rows: RowCountSource, head_dim: Dim, compress_ratio: u32, state_size: u32, max_rows: u32) -> Tensor {
     let description = CompressStatePrefillOpDescription {
         config: CompressStatePrefillKernelConfig {
@@ -331,14 +336,14 @@ impl BuiltOp for BuiltCompressStatePrefillOp {
     }
 }
 
-/// 候选块方案的几何：每行 topk_blocks 个候选块，每块 block_size 个 key。
+/// Geometry of the candidate-block scheme: topk_blocks candidate blocks per row, block_size keys per block.
 #[derive(Clone, Copy, Debug)]
 pub struct CandidateBlocks {
     pub topk_blocks: u32,
     pub block_size: u32,
 }
 
-/// 每行候选块的有效长度。
+/// The valid length of each row's candidate blocks.
 pub fn candidate_compact_lens(name: &str, rows: RowCountSource, blocks: CandidateBlocks, max_rows: u32) -> Tensor {
     let description = CandidateCompactLensOpDescription {
         config: CandidateCompactLensKernelConfig {
@@ -386,8 +391,9 @@ impl BuiltOp for BuiltCandidateCompactLensOp {
     }
 }
 
-/// 把压紧的候选里选出的 top-k 下标还原成原来的 key 下标。top_k 索引是 [rows, topk]。prefill 行每 chunk_rows 行一次发射，decode 行合成一次，
-/// 时间相加；cost_log 的 Input 记 min(总行数, chunk_rows)。
+/// Maps the top-k indices selected among the compacted candidates back to the original key indices. topk_index is [rows, topk].
+/// Prefill rows launch once per chunk_rows rows and decode rows launch together once; the times add up. The cost_log Input
+/// records min(total rows, chunk_rows).
 pub fn candidate_index_restore(name: &str, topk_index: Tensor, prefill_rows: RowCountSource, decode_rows: RowCountSource, blocks: CandidateBlocks, chunk_rows: u32,
     max_rows: u32) -> Tensor {
     let index_info = dsl::tensor_info(topk_index);
@@ -436,7 +442,7 @@ struct BuiltCandidateIndexRestoreOp {
 }
 
 impl BuiltCandidateIndexRestoreOp {
-    /// prefill 的每一块，然后是 decode 的全部行。
+    /// Every prefill chunk, then all decode rows.
     fn launches(&self, batch: &IterationBatch) -> impl Iterator<Item = CandidateIndexRestoreKernelInput> {
         let (prefill, decode, chunk_rows) = (batch.resolve_row_count(self.prefill_rows), batch.resolve_row_count(self.decode_rows), self.chunk_rows);
         (0..prefill).step_by(chunk_rows as usize).map(move |start| chunk_rows.min(prefill - start)).chain((decode > 0).then_some(decode))
@@ -466,7 +472,7 @@ impl BuiltOp for BuiltCandidateIndexRestoreOp {
     }
 }
 
-/// 滑窗索引和 top-k 索引拼成 attention 读的一份 [rows, window_size + topk]。
+/// Concatenates the sliding-window and top-k indices into the [rows, window_size + topk] that attention reads.
 pub fn kv_index_cat(name: &str, topk_index: Tensor, rows: RowCountSource, window_size: u32, max_rows: u32) -> Tensor {
     let topk = dsl::tensor_info(topk_index).last_fixed_dimension().get();
     let description = KvIndexCatOpDescription {

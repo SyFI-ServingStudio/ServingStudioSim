@@ -1,5 +1,5 @@
-//! 一次前向算完整块 query 的 draft 模型（DFlash 这类块扩散 proposer）用的 kernel：各层合成一次的上下文 KV 写入、分组卷积收尾、词表
-//! top-k、候选两两打分。
+//! Kernels for draft models that compute a whole block of queries in one forward (block-diffusion proposers such as DFlash): the context KV
+//! write merged over all layers, the grouped convolution tail, vocabulary top-k, and pairwise candidate scoring.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
@@ -14,8 +14,8 @@ use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 use crate::unison::op::AttentionHeads;
 
-/// 一次发射处理全部层的 key / value：k norm、RoPE、写进每层的 paged cache → L1 `layered_kv_norm_rope_cache_write`。
-/// key_value [rows, 层数·2·kv_heads·head_dim]。
+/// One launch handles every layer's key / value: k norm, RoPE, write to each layer's paged cache → L1 `layered_kv_norm_rope_cache_write`.
+/// key_value [rows, num_layers·2·kv_heads·head_dim].
 pub fn layered_kv_norm_rope_cache_write(name: &str, key_value: Tensor, key_norm_weight: Tensor, num_layers: u32, heads: &AttentionHeads, kv_dtype: DType,
     page_tokens: u32) {
     let key_value_info = dsl::tensor_info(key_value);
@@ -68,7 +68,7 @@ impl BuiltOp for BuiltLayeredKvNormRopeCacheWriteOp {
     }
 }
 
-/// 分组卷积的形状：每组 group_size 个通道、taps 个抽头，抽头不跨 block_len 行的 query 块。
+/// Grouped convolution shape: group_size channels per group and taps taps; taps do not cross a query block of block_len rows.
 #[derive(Clone, Copy, Debug)]
 pub struct BlockGroupedConv {
     pub group_size: u32,
@@ -76,7 +76,8 @@ pub struct BlockGroupedConv {
     pub block_len: u32,
 }
 
-/// 分组卷积收尾、加进残差、再做 RMSNorm，一次发射 → L1 `grouped_conv_residual_rms_norm`。residual 原地更新，返回归一化后的 [rows, hidden]。
+/// Grouped convolution tail, residual add and RMSNorm in one launch → L1 `grouped_conv_residual_rms_norm`. Returns the normalized [rows,
+/// hidden]; residual is updated in place.
 pub fn grouped_conv_residual_rms_norm(name: &str, sublayer_output: Tensor, taps: Tensor, residual: Tensor, norm_weight: Tensor, conv: BlockGroupedConv) -> Tensor {
     let residual_info = dsl::tensor_info(residual);
     dsl::expect_shape(name, sublayer_output, &residual_info.shape);
@@ -128,7 +129,7 @@ impl BuiltOp for BuiltGroupedConvResidualRmsNormOp {
     }
 }
 
-/// 每行 logits 选最大的 top_k 个候选 → L1 `logits_topk`。返回 (候选分数, 候选 id)，都是 [rows, top_k]（id 借 fp32 表示 int32）。
+/// The top_k largest candidates per row → L1 `logits_topk`. Returns (scores, ids), both [rows, top_k] (ids are int32, declared as fp32).
 pub fn logits_topk(name: &str, logits: Tensor, top_k: u32) -> (Tensor, Tensor) {
     let logits_info = dsl::tensor_info(logits);
     let op_description = LogitsTopkOpDescription {
@@ -178,8 +179,8 @@ impl BuiltOp for BuiltLogitsTopkOp {
     }
 }
 
-/// 每行 top_k 个前驱候选和 top_k 个后继候选两两打分：[top_k, rank] × [rank, top_k]。按同样的 n、k 和乘加次数，算作
-/// rows·top_k 行的一次 gemm → L1 `single_gemm`。codebook_rows [rows, 2·top_k·rank]，返回 [rows, top_k·top_k]。
+/// Scores each row's top_k predecessors against its top_k successors: [top_k, rank] × [rank, top_k]. Priced as one gemm of rows·top_k rows
+/// with the same n, k and multiply-add count → L1 `single_gemm`. codebook_rows [rows, 2·top_k·rank]; returns [rows, top_k·top_k].
 pub fn pairwise_candidate_scores(name: &str, codebook_rows: Tensor, projected: Tensor, top_k: u32, rank: u32) -> Tensor {
     let codebook_info = dsl::tensor_info(codebook_rows);
     assert_eq!(codebook_info.last_fixed_dimension().get(), 2 * top_k * rank, "{name}: 码本行的宽度应为 2·top_k·rank");

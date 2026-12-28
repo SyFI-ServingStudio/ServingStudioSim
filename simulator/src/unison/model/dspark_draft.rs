@@ -1,7 +1,7 @@
-//! DSpark draft：把 target 几层的隐状态投影成 draft 的上下文，一块 k 个 mask token 过几层滑窗 attention 一次算完，
-//! 再顺序走 k 步 Markov 头（每步把上一个 token 的 bias 加进 logits 取 argmax）。
+//! DSpark draft: projects hidden states of a few target layers into the draft's context, runs a block of k mask tokens through a few
+//! sliding-window attention layers in one pass, then k sequential Markov steps (add the previous token's bias to the logits, argmax).
 //!
-//! 整个 draft 在一个投影组里跑完，是一个 `per_rank` 区域，所以层和 Markov 步用 [`op::repeat`]。
+//! The whole draft runs inside one projection group, as one `per_rank` region, so layers and Markov steps use [`op::repeat`].
 
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
@@ -13,7 +13,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-/// 部署给的行数：draft 的 query 行（请求数 · k）和它的 KV 长度。由 [`with_draft_rows`] 填。
+/// Row counts the deployment gives through [`with_draft_rows`]: the draft's query rows (requests · k) and its KV length.
 pub const DRAFT_QUERY_ROWS: RowCountSource = RowCountSource::Named("draft_query_rows");
 pub const DRAFT_KV_LEN: RowCountSource = RowCountSource::Named("draft_kv_len");
 /// Row counts the batches built here give (some only the named batch they are counted on).
@@ -21,14 +21,14 @@ pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
     DRAFT_QUERY_ROWS, DRAFT_KV_LEN,
 ];
 
-/// 给一个投影组的批次补上 draft 的行数：每个请求 draft_tokens 行，看滑窗里的上下文（L1 只收一个长度，取平均）加整块自己。
+/// Adds a group's draft rows: draft_tokens per request, each reading the windowed context (the mean: L1 takes one length) plus the block.
 pub fn with_draft_rows(batch: IterationBatch, mean_context: u32, draft_tokens: u32, sliding_window: u32) -> IterationBatch {
     let query_rows = batch.request_count * draft_tokens;
     let kv_len = if query_rows == 0 { 0 } else { mean_context.min(sliding_window) + draft_tokens };
     batch.with_row_count("draft_query_rows", query_rows).with_row_count("draft_kv_len", kv_len)
 }
 
-/// 这个 draft 能不能在 tensor_parallel_size 个 rank 上一次出 draft_tokens 个 token。
+/// Whether this draft can produce draft_tokens tokens at once on tensor_parallel_size ranks.
 pub fn check_draft(draft: &DsparkConfig, draft_tokens: u32, tensor_parallel_size: u32) -> Result<(), String> {
     if draft_tokens == 0 || draft_tokens > draft.block_size {
         return Err(format!("DSpark draft_tokens must be in 1..={}, got {draft_tokens}", draft.block_size));
@@ -65,7 +65,7 @@ pub struct DsparkDraft {
     markov_head: Tensor,
 }
 
-/// 一层的权重；各层 config 相同，录一份。
+/// One layer's weights; the layers have the same config, so one is recorded.
 struct DraftLayer {
     input_norm: Tensor,
     context_kv: Tensor,
@@ -77,7 +77,7 @@ struct DraftLayer {
 }
 
 impl DsparkDraft {
-    /// 调用方已用 [`check_draft`] 检查过。
+    /// The caller has already run [`check_draft`].
     pub fn new(config: &DsparkConfig, draft_tokens: u32, group: CommunicationGroup, all_reduce_path: AllReducePath) -> Self {
         let ranks = Dim::param("tp", group.rank_count);
         let hidden = Dim::param("draft_hidden", config.hidden_size);
@@ -121,7 +121,7 @@ impl DsparkDraft {
         }
     }
 
-    /// aux_hidden: 组里全部真实行的几层隐状态，[Tokens, num_aux_layers·hidden]。返回选出的 token id。
+    /// aux_hidden: several layers' hidden states for the group's real rows, [Tokens, num_aux_layers·hidden]. Returns the chosen token ids.
     pub fn forward(&self, aux_hidden: Tensor) -> Tensor {
         let context = op::gemm("draft.fc", aux_hidden, self.context_projection.transposed(), GemmOutput::New);
         let context = op::rms_norm("draft.hidden_norm", context, self.context_norm, None);
@@ -148,7 +148,7 @@ impl DsparkDraft {
         let query_width = self.heads.query_heads.clone() * head_dim.clone();
 
         let normed = op::rms_norm("input_norm", hidden, layer.input_norm, None);
-        // 这一迭代的新上下文先写进滑窗 KV。
+        // This iteration's new context is written to the sliding-window KV first.
         let context_kv = op::gemm("context_kv", rows("context_rows", context), layer.context_kv.transposed(), GemmOutput::New);
         op::elementwise("context_kv_store", &[context_kv], vec![kv_width.clone() * 2], DType::Bf16);
         let qkv = op::gemm("qkv_proj", rows("query_rows", normed), layer.qkv.transposed(), GemmOutput::New);
@@ -172,11 +172,11 @@ impl DsparkDraft {
         output
     }
 
-    /// 每个请求一行：上一个 token 的 rank 维向量 → 全词表 bias，加进这个位置的 logits，取 argmax。
+    /// One row per request: the previous token's rank-wide vector → a vocabulary-wide bias, added to this position's logits, then argmax.
     fn markov_step(&self, logits: Tensor) -> Tensor {
         let row = |width: Dim| vec![Extent::BatchRows(RowCountSource::Requests), Extent::Fixed(width)];
         let vocab = Dim::param("vocab", self.config.vocab_size);
-        // token id 是 int64；Sim 的 DType 没有它，用两个 4 字节的列表示。
+        // A token id is int64, which the sim's DType lacks; two 4-byte columns stand for it.
         let previous_token = dsl::omitted_writer("previous_token", &[], row(Dim::lit(2)), DType::Fp32, "the token the step before picked; for the first step, the one the target sampled");
         let factor = op::embedding_with_token_ids("markov_w1_gather", previous_token, self.markov_embedding);
         let bias = op::gemm("markov_w2", factor, self.markov_head.transposed(), GemmOutput::New);

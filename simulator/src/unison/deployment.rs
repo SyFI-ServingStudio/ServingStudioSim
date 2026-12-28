@@ -1,10 +1,10 @@
-//! 从 arch selector 到 Unison 模型：开关是 `ModelSpec::unison`，tag 到构建函数的映射只在这里。
+//! From an arch selector to its Unison model. The switch is `ModelSpec::unison`; the mapping from tag to build function is only here.
 //!
-//! 接一个新 arch：在对应契约的 `match` 里加一行。模型只要实现 worker 的契约（[`IterwiseUnifiedModel`] /
-//! [`SpeculativeUnifiedModel`]），不需要改部署、worker 或 selector。没有对应程序的 tag 或选项是构建错误，不退回手写 arch。
+//! To add an arch, add a line to the `match` of its contract. The model only implements the worker's contract ([`IterwiseUnifiedModel`] /
+//! [`SpeculativeUnifiedModel`]); deployment, worker and selector need no change. A tag or option without a program is a build error.
 //!
-//! 两边的共同输入（模型 config、并行布局、专家热度、权重布局）来自 `arch_selector::inputs` 的 `*_inputs`，手写 arch 用的是同一份。
-//! 批次检查（`check_input`）和 KV 布局由 Unison 模型自己给。
+//! The inputs (model config, parallel layout, expert popularity, weight layout) come from the `*_inputs` functions of
+//! `arch_selector::inputs`. The Unison model does its own batch check (`check_input`) and gives its own KV layout.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -32,13 +32,14 @@ use crate::unison::model::{
     qwen4_exp,
 };
 
-/// 不相邻的同构层也归成一组，slot 最少。
+/// Non-adjacent identical layers also merge into one group: the fewest slots.
 const FOLDING: LayerFolding = LayerFolding::AllIdentical;
 
 const BUILD_CONTEXT: &str = "building the Unison model (often a missing profile.db row)";
 
-/// 普通迭代的模型（每个 decode 请求一行）。流水线 arch 给的是整条流水线依次跑完的一次迭代，供离线预测用。
-/// `step_tokens` 是调度器一步最多跑的 token 数，None 是不切 chunk；只有按它定 buffer 的程序（DeepSeek V4 的 mega MoE）用。
+/// A model of plain iterations (one row per decode request). For a pipeline arch it is one iteration run through all stages in turn, for
+/// offline prediction. `step_tokens` is the most tokens the scheduler runs in a step (None: no chunking); only programs that size a
+/// buffer by it use it (DeepSeek V4's mega MoE).
 pub fn iterwise(sel: &IterArchSel, step_tokens: Option<u32>, gpu: &str, name: &str, bridge: &PerfApiBridge) -> Result<Arc<dyn IterwiseUnifiedModel>> {
     let name = name.to_string();
     let with_weights = |model: UnisonIterwiseModel, weight_layout| Arc::new(UnisonIterwiseModel { weight_layout, ..model });
@@ -140,12 +141,12 @@ pub fn iterwise(sel: &IterArchSel, step_tokens: Option<u32>, gpu: &str, name: &s
     })
 }
 
-/// 模型 config 里只写进录制、不影响计价的常数。
+/// Constants of the model config that are only recorded and do not affect the price.
 fn constants(sel: &IterArchSel) -> Result<ConfigConstants> {
     ConfigConstants::from_json(Path::new(&sel.model().model_config))
 }
 
-/// 投机解码的模型：目标模型的验证 pass 加 draft。
+/// A speculative decoding model: the target model's verify pass plus the draft.
 pub fn speculative(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge) -> Result<Arc<dyn SpeculativeUnifiedModel>> {
     let name = name.to_string();
     Ok(match sel {
@@ -204,15 +205,15 @@ pub fn speculative(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBri
     })
 }
 
-/// 流水线并行的模型，拆成 `pp` 部署要的各项。
+/// A pipeline-parallel model, split into what a `pp` deployment needs.
 pub struct UnisonPipeline {
     pub stages: Vec<Arc<dyn IterwiseUnifiedModel>>,
-    /// 最紧的 stage 的 cache：流水线头按它定容量。
+    /// The cache of the tightest stage, which the head of the pipeline sizes its capacity by.
     pub kv_cache_layout: KvCacheLayout,
     pub kv_shares: PipelineKvShares,
-    /// stage 自己不报传输量（`pipeline_send_bytes`）时，每 token 送给下一个 stage 的字节数。
+    /// Bytes per token sent to the next stage, when the stages do not report it themselves (`pipeline_send_bytes`).
     pub activation_bytes_per_token: u64,
-    /// 整条流水线依次跑完的一次迭代。
+    /// One iteration through all stages in turn.
     pub whole: Arc<dyn IterwiseUnifiedModel>,
 }
 
@@ -252,14 +253,14 @@ pub fn pipeline(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge
     })
 }
 
-/// attention 与 FFN 分离部署（AFD）的 attention 侧。
+/// The attention side of a deployment that separates attention and FFN (AFD).
 pub fn attention_side(sel: &AttnArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge) -> Result<UnisonQwen3AttnLayerwiseModel> {
     let AttnArchSel::Qwen3AttnTp { .. } = sel;
     let ArchInputs { model, parallel, .. } = arch_build::qwen3_attn_inputs(sel, gpu)?;
     qwen3_moe::layerwise::build_attention(name.to_string(), &model, &parallel, bridge).context(BUILD_CONTEXT)
 }
 
-/// AFD 的 FFN 侧。
+/// The FFN side of AFD.
 pub fn ffn_side(sel: &FfnArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge) -> Result<UnisonQwen3FfnLayerwiseModel> {
     let name = name.to_string();
     match sel {
@@ -292,7 +293,7 @@ fn ergo_pipeline(sel: &IterArchSel, gpu: &str, name: String, bridge: &PerfApiBri
     ergo::pipeline::Pipeline::build(name, &model, parallel, &demand, FOLDING, bridge).context(BUILD_CONTEXT)
 }
 
-/// GLM-5.2 / 5.3 的 DP attention：普通解码，或带 DFlash2 draft；HiSparse 由 selector 决定。
+/// GLM-5.2 / 5.3 with DP attention: plain decoding or with a DFlash2 draft; the selector decides on HiSparse.
 fn glm52_data_parallel(sel: &IterArchSel, dflash2: Option<glm52::tensor_parallel::Dflash2Deployment>, gpu: &str, name: String, bridge: &PerfApiBridge) -> Result<glm52::data_parallel::UnisonGlm52DpModel> {
     let ArchInputs { model, parallel: (parallel, hisparse), demand, .. } = arch_build::glm52_dp_inputs(sel, gpu)?;
     let options = glm52::data_parallel::DataParallelOptions { hisparse, dflash2 };
@@ -323,7 +324,7 @@ fn glm53_flash_dflash2(sel: &IterArchSel, gpu: &str, name: String, bridge: &Perf
             input_copy: target.moe_input_copy,
             rank_token_budget: target.rank_token_budget,
             exchange,
-            // MegaMoe 直接输出 routed + 共享的和，没有相加可并。
+            // MegaMoe outputs routed + shared already summed, so there is no add to merge.
             sum_in_next_post: target.moe_combine_add_in_mhc_post && exchange == MoeExchange::GatherScatter,
             ..MoeKernelPath::default()
         },
@@ -338,7 +339,7 @@ fn glm53_flash_dflash2(sel: &IterArchSel, gpu: &str, name: String, bridge: &Perf
         draft_chain: parallel.draft_chain,
         kernels: parallel.kernels,
     };
-    // 其余选择都在 deployment 里，parallel 只给形状。
+    // Every other choice is in deployment; parallel only gives shapes.
     let shape = Glm53FlashDpAttnEpParallel::new(target.dp_size, target.max_model_len, target.gpu_name, target.cudagraph_capture_sizes, target.kernel_path);
     let mut built = glm53_flash_dp_ep::speculative::build(name, &model, &shape, &deployment, &demand, &constants(sel)?, FOLDING, bridge).context(BUILD_CONTEXT)?;
     built.weight_layout = weights;

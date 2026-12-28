@@ -1,16 +1,16 @@
-//! FSDP 的参数分片：常驻的是一维的分片 [元素数 / 分片数]（bf16），用之前 all-gather 成完整权重（普通临时张量）。
+//! FSDP parameter shards: a one-dimensional shard [elements / shard count] (bf16) is resident, and is all-gathered into the full weight
+//! (an ordinary temporary tensor) before use.
 //!
-//! 两个分片组（部署决定）：
-//! - 稠密组：非专家参数（attention、dense MLP、共享专家、router、embedding、lm_head、final norm）在 CP 组内切
-//!   （dense_fsdp × cp 个 rank，节点内 NVLink）；
-//! - 专家组：每个 EP rank 的本地专家再按 eFSDP 切（expert_fsdp 个 rank，跨 EP 组，一般跨节点）。
+//! Two shard groups, set by the deployment:
+//! - dense group: non-expert parameters (attention, dense MLP, shared expert, router, embedding, lm_head, final norm), sharded in the CP
+//!   group (dense_fsdp × cp ranks, NVLink within a node);
+//! - expert group: each EP rank's local experts are sharded again by eFSDP (expert_fsdp ranks, across EP groups, usually across nodes).
 //!
-//! 组跨节点（fabric infiniband）时 all-gather / reduce-scatter 用 `p2p_inter` 计价的跨节点 op（见
-//! `op::all_gather_parameters_across_nodes`），节点内的照旧用 L1 `all_gather` / `reduce_scatter`：由 [`ShardingPlan::all_gather`]
-//! 和 [`ShardingPlan::reduce_scatter`] 按组的 fabric 选。
+//! [`ShardingPlan::all_gather`] and [`ShardingPlan::reduce_scatter`] choose by the group's fabric: across nodes (infiniband) the ops priced
+//! by `p2p_inter` (see `op::all_gather_parameters_across_nodes`), within a node the L1 `all_gather` / `reduce_scatter`.
 //!
-//! 切分按元素数整除检查：不整除的参数记成错误（录制里不能返回错误，所以先记下来，分片按向下取整建好）；建完参数后 build
-//! 发现有错误就不录程序，报 `BuildError::InvalidProgram`。
+//! The element count must be divisible by the shard count. A recording cannot return an error, so a violation is noted and the shard is
+//! rounded down; after creating the parameters, build records no program if there are errors and returns `BuildError::InvalidProgram`.
 
 use std::cell::RefCell;
 
@@ -20,7 +20,7 @@ use crate::timing::Dim;
 use crate::unison::dsl::{self, Tensor};
 use crate::unison::op::{self, CommunicationGroup};
 
-/// 一个分片参数：常驻的一维分片和它的完整 shape。
+/// A sharded parameter: the resident one-dimensional shard and its full shape.
 #[derive(Clone, Debug)]
 pub struct ShardedParameter {
     pub shard: Tensor,
@@ -33,11 +33,11 @@ impl ShardedParameter {
     }
 }
 
-/// 两个分片组和录制中发现的切分错误。
+/// The two shard groups and the sharding errors found while recording.
 pub struct ShardingPlan {
     pub dense_group: CommunicationGroup,
     pub expert_group: CommunicationGroup,
-    /// 跨节点的组查哪块 GPU 的 `p2p_inter` 曲线（部署参数，见 `Glm53FlashTrainDeployment::cross_node_profile_gpu`）。
+    /// The GPU whose `p2p_inter` curve prices groups across nodes (see `Glm53FlashTrainDeployment::cross_node_profile_gpu`).
     pub cross_node_profile_gpu: String,
     errors: RefCell<Vec<String>>,
 }
@@ -47,7 +47,7 @@ impl ShardingPlan {
         ShardingPlan { dense_group, expert_group, cross_node_profile_gpu: cross_node_profile_gpu.to_string(), errors: RefCell::new(Vec::new()) }
     }
 
-    /// FSDP all-gather 这些分片：组跨节点时用 ring over `p2p_inter` 计价，节点内用 L1 `all_gather`。
+    /// FSDP all-gather of these shards: ring over `p2p_inter` when the group spans nodes, L1 `all_gather` within a node.
     pub fn all_gather(&self, name: &str, shards: &[(Tensor, Vec<Dim>)], group: CommunicationGroup) -> Vec<Tensor> {
         match group.fabric {
             Fabric::Infiniband => op::all_gather_parameters_across_nodes(name, shards, group, &self.cross_node_profile_gpu),
@@ -55,7 +55,7 @@ impl ShardingPlan {
         }
     }
 
-    /// FSDP reduce-scatter 完整梯度进这些分片的梯度缓冲：组跨节点时用 ring over `p2p_inter` 计价，节点内用 L1 `reduce_scatter`。
+    /// FSDP reduce-scatter of full gradients into the shards' gradient buffers: `p2p_inter` ring across nodes, else L1 `reduce_scatter`.
     pub fn reduce_scatter(&self, name: &str, full_gradients: &[Tensor], shards: &[Tensor], group: CommunicationGroup) {
         match group.fabric {
             Fabric::Infiniband => op::reduce_scatter_gradients_across_nodes(name, full_gradients, shards, group, &self.cross_node_profile_gpu),
@@ -63,12 +63,12 @@ impl ShardingPlan {
         }
     }
 
-    /// 非专家参数：在稠密组内切。
+    /// Non-expert parameter: sharded in the dense group.
     pub fn dense_parameter(&self, name: &str, full_shape: Vec<Dim>) -> ShardedParameter {
         self.sharded(name, full_shape, self.dense_group.rank_count)
     }
 
-    /// 一个 EP rank 的本地专家参数（第一维是本地专家数）：在专家组内切。
+    /// Local expert parameter of one EP rank (first dimension is the local expert count): sharded in the expert group.
     pub fn expert_parameter(&self, name: &str, full_shape: Vec<Dim>) -> ShardedParameter {
         self.sharded(name, full_shape, self.expert_group.rank_count)
     }
@@ -89,12 +89,12 @@ impl ShardingPlan {
     }
 }
 
-/// 一组分片参数 all-gather 的入参：(分片, 完整 shape)。
+/// All-gather arguments of a list of sharded parameters: (shard, full shape).
 pub fn gather_list(parameters: &[&ShardedParameter]) -> Vec<(Tensor, Vec<Dim>)> {
     parameters.iter().map(|parameter| (parameter.shard, parameter.full_shape.clone())).collect()
 }
 
-/// 分片的 Tensor 列表（reduce-scatter 的目标、optimizer 的参数）。
+/// The shard tensors (targets of a reduce-scatter, parameters of the optimizer).
 pub fn shard_ids(parameters: &[&ShardedParameter]) -> Vec<Tensor> {
     parameters.iter().map(|parameter| parameter.shard).collect()
 }

@@ -1,4 +1,4 @@
-//! SGLang TP 部署对照手写 arch，规则同 [`super::tests`]。
+//! The SGLang TP deployment against its golden, by the rules in [`super::tests`].
 
 use crate::contract::{ArchGroupInput, IterwiseUnifiedModel};
 use crate::unison::model::glm52::config::Glm52MtpMode;
@@ -55,7 +55,7 @@ fn sglang_rejects_the_same_inputs() {
     let mut golden = Golden::open("glm52/sglang_rejects_the_same_inputs");
     deployment.assert_same_acceptance(&mut golden, &groups.map(|group| deployment.batch(&[group])));
     golden.finish();
-    // 有意的差别：空迭代原 arch 收下、全部写零，DSL 版拒绝（同 tensor_parallel）。
+    // An empty iteration is rejected, as in tensor_parallel.
     assert!(deployment.after.check_input(&deployment.batch(&[group(&[], &[])])).is_err());
 }
 
@@ -76,7 +76,8 @@ fn sglang_metrics_match_original() {
     golden.finish();
 }
 
-/// 公用的批次，加上融合上限（2048 行）两侧，和主体拆开而 MTP 层融合、两者都拆开的混合批次。
+/// The shared batches, plus both sides of the fusion limit (2048 rows), and mixed batches where the body is split while the MTP layer is
+/// fused and where both are split.
 fn all_batches(max_model_len: u32) -> Vec<(&'static str, Vec<ArchGroupInput>)> {
     let decodes = |count: u32| -> Vec<u32> { contexts(count, 3_000).into_iter().map(|context| context.min(max_model_len)).collect() };
     let limits = [("prefill 2048", group(&[(0, 2_048)], &[])), ("prefill 2049", group(&[(0, 2_049)], &[])), ("混合 2049", group(&[(0, 2_009)], &decodes(40))),

@@ -1,5 +1,5 @@
-//! vLLM 的变长分页 attention：一次发射处理这一迭代的全部请求（prefill chunk 和 decode 一起）→ L1 `fa4_varlen_attention`、
-//! `rel_bias_attention`（带相对位置偏置）；以及单独发射的 KV 写入 → L1 `kv_cache_append`。
+//! vLLM's variable-length paged attention, one launch for all of an iteration's requests (prefill chunks and decode together) → L1
+//! `fa4_varlen_attention`, `rel_bias_attention` (with relative position bias); and the KV write as its own launch → L1 `kv_cache_append`.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
@@ -10,7 +10,7 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, PagedKvCache};
 
-/// query/key 和 value 的头宽可以不同的 attention 的一个 rank 上的头。
+/// The heads on one rank of an attention whose value head may be as wide as query/key's or not.
 #[derive(Clone, Debug)]
 pub struct VarlenAttentionHeads {
     pub query_heads: Dim,
@@ -19,7 +19,8 @@ pub struct VarlenAttentionHeads {
     pub value_head_dim: Dim,
 }
 
-/// 把这一迭代新 token 的 key、value 写进分页 KV cache → L1 `kv_cache_append`。value 的头宽和 key 相同时 config 里不单列。
+/// Writes the iteration's new keys and values to the paged KV cache → L1 `kv_cache_append`. The config has no separate value head
+/// width when it equals the key's.
 pub fn kv_cache_append(name: &str, key: Tensor, value: Tensor, heads: &VarlenAttentionHeads, cache: &PagedKvCache) {
     let key_info = dsl::tensor_info(key);
     let value_info = dsl::tensor_info(value);
@@ -44,7 +45,7 @@ pub fn kv_cache_append(name: &str, key: Tensor, value: Tensor, heads: &VarlenAtt
     dsl::record_op(name, Box::new(op_description), vec![key, value], vec![], vec![]);
 }
 
-/// 分页 KV cache 的物理约定（读的一侧）。
+/// The physical layout of the paged KV cache, as the reader sees it.
 #[derive(Clone, Debug)]
 pub struct VarlenKvCache {
     pub dtype: DType,
@@ -53,8 +54,9 @@ pub struct VarlenKvCache {
     pub max_model_len: u32,
 }
 
-/// FA4 的变长 attention。window 为 0 是全局 attention；sinks 是滑窗带 attention sink；cuda_graph 是部署是否捕获 CUDA graph。
-/// uniform_decode_rows：每个请求都只有一个 query token 时，发射补齐到的请求数；否则这个行数是 0。
+/// FA4's variable-length attention. window 0 is global attention; sinks means a sliding window with attention sinks; cuda_graph
+/// is whether the deployment captures CUDA graphs. uniform_decode_rows: the padded request count of the launch when every request
+/// has a single query token, else 0.
 pub fn varlen_attention(name: &str, query: Tensor, heads: &VarlenAttentionHeads, cache: &VarlenKvCache, window: u32, sinks: bool, cuda_graph: bool,
     uniform_decode_rows: RowCountSource) -> Tensor {
     let query_info = dsl::tensor_info(query);
@@ -83,8 +85,9 @@ pub fn varlen_attention(name: &str, query: Tensor, heads: &VarlenAttentionHeads,
     dsl::record_op(name, Box::new(op_description), vec![query], vec![output], vec![])[0]
 }
 
-/// attention logits 上加相对位置偏置的变长 attention。relative 是每个 query 头的位置特征 [rows, query_heads·d_rel]，
-/// relative_extent 是偏置覆盖的距离；is_local 是滑窗层。uniform_decode_rows 同 [`varlen_attention`]。
+/// Variable-length attention with a relative position bias on the logits. relative is each query head's position features [rows,
+/// query_heads·d_rel], relative_extent is the distance the bias covers, and is_local marks sliding-window layers.
+/// uniform_decode_rows is as in [`varlen_attention`].
 pub fn rel_bias_attention(name: &str, query: Tensor, relative: Tensor, heads: &VarlenAttentionHeads, cache: &VarlenKvCache, is_local: bool, relative_extent: u32,
     uniform_decode_rows: RowCountSource) -> Tensor {
     let query_info = dsl::tensor_info(query);
@@ -111,7 +114,7 @@ pub fn rel_bias_attention(name: &str, query: Tensor, relative: Tensor, heads: &V
     dsl::record_op(name, Box::new(op_description), vec![query, relative], vec![output], vec![])[0]
 }
 
-/// 每个请求的 (query 行数, 上下文长度)：先 prefill chunk，再 decode。
+/// Each request's (query rows, context length): prefill chunks first, then decode.
 fn query_context_pairs(batch: &IterationBatch) -> Vec<(u32, u32)> {
     let prefills = batch.prefill_chunk_pairs.iter().map(|&(prefix_tokens, appended_tokens)| (appended_tokens, prefix_tokens + appended_tokens));
     prefills.chain(batch.decode_requests.iter().map(|request| (request.query_len, request.kv_len))).collect()

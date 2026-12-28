@@ -1,5 +1,5 @@
-//! routed experts → L1 `nvfp4_fused_moe`（一次发射完成路由、gate_up、激活、down、加权合并；FP8 block、NVFP4、MXFP4 共用），
-//! 权重不量化时 → L1 `bf16_fused_moe`。
+//! Routed experts → L1 `nvfp4_fused_moe` (one launch for routing, gate_up, activation, down and the weighted merge; shared by FP8
+//! block, NVFP4 and MXFP4), or L1 `bf16_fused_moe` when the weights are not quantized.
 
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::kernels::{Nvfp4FusedMoeKernel, Nvfp4FusedMoeKernelConfig, Nvfp4FusedMoeKernelInput};
@@ -11,9 +11,9 @@ use crate::unison::op::math::{FusedMoeMath, OpMath, RouterMath, RoutingRule};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
 use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 
-/// 路由：模型给的 top-k 规则和部署给的专家负载分布。
+/// Routing: the model's top-k rule and the deployment's expert load distribution.
 ///
-/// 负载分布不是每迭代的真实路由，是 config 里的分布（`ExpertDemand`）；L1 按 token 数做固定种子采样。
+/// The distribution is the config's (`ExpertDemand`), not each iteration's real routing; L1 samples it by token count with a fixed seed.
 #[derive(Clone, Debug)]
 pub struct ExpertRouting {
     pub num_experts: Dim,
@@ -24,13 +24,13 @@ pub struct ExpertRouting {
     pub scaling_denominator: u32,
     pub method: String,
     pub demand: ExpertDemand,
-    /// fused MoE 的专家激活，写法照 profiler 的 `gated_activation`（例如 SiTU 带 beta）；None 是 SwiGLU。
+    /// The fused MoE's expert activation, spelled as the profiler's `gated_activation` (such as SiTU with beta); None is SwiGLU.
     pub gated_activation: Option<String>,
-    /// 网格之外另测的行数（例如 CUDA graph 的捕获尺寸）。没有就留空。
+    /// Row counts measured in addition to the grid (such as CUDA graph capture sizes); empty if none.
     pub extra_token_points: Vec<u32>,
-    /// 只写进录制，不影响计价。
+    /// Only written into the recording; does not affect the price.
     pub rule: RoutingRule,
-    /// 专家 SwiGLU 的截断，同上。
+    /// The clamp of the experts' SwiGLU, also only written into the recording.
     pub swiglu_limit: Option<f64>,
 }
 
@@ -50,27 +50,29 @@ impl ExpertRouting {
     }
 }
 
-/// 一个 rank 上的专家权重。gate_up: [local_experts, 2·intermediate, hidden]，down: [local_experts, hidden, intermediate]。
+/// The expert weights on one rank. gate_up: [local_experts, 2·intermediate, hidden], down: [local_experts, hidden, intermediate].
 #[derive(Clone, Copy, Debug)]
 pub struct ExpertWeights {
     pub gate_up: Tensor,
     pub down: Tensor,
-    /// 路由在 kernel 里做时读的 e_score_correction_bias [num_experts] fp32。None：吃现成路由，或模型没有 / 还没声明它。
+    /// e_score_correction_bias [num_experts] fp32, read when the kernel does the routing. None: the kernel takes finished
+    /// routing, or the model has no bias / does not declare it yet.
     pub score_bias: Option<Tensor>,
 }
 
 impl ExpertWeights {
-    /// kernel 读的权重，按 gate_up、down、score_bias 的次序。
+    /// The weights the kernel reads, in the order gate_up, down, score_bias.
     pub(super) fn operands(&self) -> impl Iterator<Item = Tensor> {
         [self.gate_up, self.down].into_iter().chain(self.score_bias)
     }
 }
 
-/// 这个 rank 的 routed experts。hidden 是量化前的激活（决定 input_dtype），quantized 是量化后的输入
-/// （group_size 是它的量化组宽；激活不量化、只有权重量化的 kernel 直接传 hidden），routing_input 是 router 的 logits，或预先选好的 top-k 专家
-/// （backend 是吃现成路由的 `*_routed_*`）。
+/// This rank's routed experts. hidden is the activation before quantization and sets input_dtype. quantized is the quantized
+/// input, with group width group_size (a kernel that quantizes only the weights gets hidden here). routing_input is the router's
+/// logits, or an already selected top-k for the `*_routed_*` backends, which take finished routing.
 ///
-/// rank_by_load 是按负载排名的位置（0 = 最忙），不对应具体 GPU：路由只有分布，没有每迭代的真实值。
+/// rank_by_load is the position by load (0 = busiest), not a specific GPU: routing is only a distribution, without real values
+/// per iteration.
 pub fn fused_moe(name: &str, hidden: Tensor, quantized: Tensor, group_size: u32, routing_input: Tensor,
     weights: ExpertWeights, routing: &ExpertRouting, rank_by_load: u32) -> Tensor {
     let hidden_info = dsl::tensor_info(hidden);
@@ -117,7 +119,7 @@ pub fn fused_moe(name: &str, hidden: Tensor, quantized: Tensor, group_size: u32,
 struct FusedMoeOpDescription {
     config: Nvfp4FusedMoeKernelConfig,
     row_count_source: RowCountSource,
-    /// 只影响操作数名。
+    /// Only affects operand names.
     has_score_bias: bool,
 }
 
@@ -196,7 +198,7 @@ impl BuiltOp for BuiltFusedMoeOp {
     }
 }
 
-/// 权重和激活都是 bf16 的 routed experts，其余同 [`fused_moe`]。
+/// Routed experts with bf16 weights and activations; otherwise as [`fused_moe`].
 pub fn bf16_fused_moe(name: &str, hidden: Tensor, routing_input: Tensor, weights: ExpertWeights, routing: &ExpertRouting, rank_by_load: u32) -> Tensor {
     let hidden_info = dsl::tensor_info(hidden);
     let gate_up_info = dsl::tensor_info(weights.gate_up);

@@ -1,8 +1,10 @@
-//! MSA2 attention 子层：K、V 共用一个 256 维缓存向量，indexer 给每行选 128 个 16-token 的块。四种放法（[`AttentionPlacement`]）
-//! 用同一组 op，区别只在哪些行、哪些头落在哪个 rank 上，以及中间的通信。
+//! MSA2 attention sublayer (tech report §2.1, §4.2): K and V share one cached 256-dim vector, and the indexer selects 128 blocks of 16
+//! tokens per row. The four placements ([`AttentionPlacement`]) use the same ops and differ in which rows and heads each rank has and in
+//! the communication between them.
 //!
-//! 每个子层从上一个子层的输出开始：in_norm 把它加进残差流并归一化。dense 层的 post_norm（把 attention 输出加进残差流、归一化）
-//! 也在这个子层的 rank 区域里：各组接着自己的 attention 跑它，不等别的组。MoE 层的 post_norm 是 MoE 那次发射的一部分（见 `ffn`）。
+//! The sublayer starts from the previous sublayer's output: in_norm adds it to the residual stream and normalizes. A dense layer's
+//! post_norm (the same for the attention output) also runs in this sublayer's rank region: each group goes on to it without waiting for
+//! the others. An MoE layer's post_norm is part of the MoE launch (see `ffn`).
 
 use crate::unison::model::minimax_m4::config::{AttentionPlacement, AttentionPrologue};
 use crate::timing::bridge::DType;
@@ -25,30 +27,30 @@ pub const QUANTIZATION_NOT_PRICED: Approximation =
 const SCALES_NOT_EXCHANGED: Approximation =
     Approximation::PriceOnly("the attention launch already wrote MXFP8; the exchange is priced on the data bytes without the scales");
 
-/// 一层 MSA2 attention。
+/// One MSA2 attention layer.
 pub struct Msa2AttentionBlock {
     deployment: Deployment,
     cache: SharedKvGeometry,
     indexer: BlockIndexer,
     in_norm: Tensor,
-    /// dense 层才有。
+    /// Only in dense layers.
     post_norm: Option<Tensor>,
     projections: Projections,
-    /// [hidden, heads·value_dim]。
+    /// [hidden, heads·value_dim].
     output_projection: Tensor,
     /// The K/V slots per request on the GPU, when the cache is in host memory.
     device_buffer: Option<Tensor>,
 }
 
-/// 输入侧的投影怎么分。
+/// How the input-side projections are split.
 enum Projections {
-    /// 一个 GEMM 出全部：q | shared_kv | index_query | index_key。
+    /// One GEMM produces everything: q | shared_kv | index_query | index_key.
     Packed(Tensor),
-    /// q 按头切在投影组上；其余很小，每个 rank 只在自己的行上算。
+    /// q is split by head over the projection group; the rest is small, and each rank computes it on its own rows only.
     Split { query: Tensor, cache_and_index: Tensor },
 }
 
-/// 投影的输出：FP8 cache 向量、indexer 的 query 和 key 都从 bf16 投影输出里取。
+/// Projection outputs: the FP8 cache vector and the indexer's query and key all come from the bf16 projection output.
 struct IndexInputs {
     shared_kv: Tensor,
     index_query: Tensor,
@@ -70,7 +72,7 @@ impl Msa2AttentionBlock {
         let weight = |local: &str, width: Dim| dsl::parameter(&name(local), vec![width, hidden.clone()], DType::Mxfp8E4m3);
         let split = match deployment.parallel.attention {
             AttentionPlacement::HeadParallel => false,
-            // 投影组只有一个 rank 时没有可切的头。
+            // A projection group of one rank has no heads to split.
             AttentionPlacement::ContextParallel => deployment.tensor_parallel_size > 1,
             AttentionPlacement::RequestOwned | AttentionPlacement::DecodeContextParallel { .. } => true,
         };
@@ -100,7 +102,7 @@ impl Msa2AttentionBlock {
         }
     }
 
-    /// streams: 每个投影组的残差流；返回每组 [SHARD_ROWS, hidden] 的 attention 输出，有 post_norm 时是它归一化后的行。
+    /// Takes each projection group's stream, returns its attention output [SHARD_ROWS, hidden], normalized if there is a post_norm.
     pub fn forward(&self, streams: &[GroupStream]) -> Vec<Tensor> {
         match self.deployment.parallel.attention {
             AttentionPlacement::HeadParallel => self.per_group(streams, |stream| self.head_parallel(stream)),
@@ -124,7 +126,7 @@ impl Msa2AttentionBlock {
         }
     }
 
-    // ───── 公共的几段 ─────
+    // ───── Shared steps ─────
 
     fn rows_per_request(&self) -> u32 {
         self.deployment.rows_per_request
@@ -138,13 +140,13 @@ impl Msa2AttentionBlock {
         op::residual_rms_norm("in_norm", stream.sublayer_output, stream.residual, self.in_norm)
     }
 
-    /// 组内各 rank 的行收齐，量化成投影的 MXFP8 输入。
+    /// Gathers the rows of the group's ranks and quantizes them into the projection's MXFP8 input.
     fn gather_rows(&self, normed: Tensor) -> Tensor {
         let gathered = op::row_all_gather("ag", &[normed], self.rows_per_rank(), RowCountSource::PaddedTokens, &self.deployment.row_group);
         op::approximate_dtype("ag_mxfp8", gathered, DType::Mxfp8E4m3, QUANTIZATION_NOT_PRICED)
     }
 
-    /// 投影输出里 cache 和 indexer 的三段。
+    /// The three parts of the projection output that the cache and the indexer use.
     fn define_projection_parts(&self, projected: Tensor, query_width: Option<Dim>) -> IndexInputs {
         let index_key_width = Dim::lit(self.indexer.head_dim);
         let mut parts: Vec<(&str, Dim)> = query_width.into_iter().map(|width| ("query", width)).collect();
@@ -157,7 +159,7 @@ impl Msa2AttentionBlock {
         IndexInputs { shared_kv: dsl::part(projected, "shared_kv"), index_query: dsl::part(projected, "index_query"), index_key: dsl::part(projected, "index_key") }
     }
 
-    /// RoPE、写 KV cache 和 index cache。返回 FP8 query。
+    /// RoPE, then writes the KV cache and the index cache. Returns the FP8 query.
     fn write_caches(&self, query: Tensor, inputs: &IndexInputs) -> Tensor {
         match self.deployment.parallel.attention_prologue {
             AttentionPrologue::Fused => sparse::shared_kv_norm_rope_write_with_index("prologue", query, inputs.shared_kv, inputs.index_key, &self.cache, &self.indexer),
@@ -171,15 +173,15 @@ impl Msa2AttentionBlock {
 
     fn write_index_keys(&self, index_key: Tensor) {
         let max_rows = self.deployment.row_group.max_total_tokens;
-        // 没填满的窗口，加上投机验证可能回滚的行。
+        // The unfilled window, plus the rows speculative verification may roll back.
         let state_tokens = self.indexer.pool_tokens + self.rows_per_request() - 1;
         sparse::index_key_compress_prefill("index_key_compress", index_key, state_tokens, max_rows, &self.indexer);
-        // 汇聚一次、写回状态一次。
+        // One launch pools, one writes the state back.
         sparse::index_key_compress_decode("index_key_compress_decode", index_key, self.rows_per_request(), 2, &self.indexer);
         sparse::index_key_store("index_key_store", index_key, self.rows_per_request(), max_rows, &self.indexer);
     }
 
-    /// 当前批次的行选块。decode 有两个实现，每迭代取快的。
+    /// Selects blocks for the batch's rows. Decode has two implementations; the faster one in the iteration is taken.
     fn select_blocks(&self, index_query: Tensor) -> Tensor {
         let prefill_blocks = sparse::block_indexer_prefill("indexer_prefill", index_query, &self.indexer);
         self.select_decode_blocks(index_query);
@@ -188,7 +190,7 @@ impl Msa2AttentionBlock {
 
     fn select_decode_blocks(&self, index_query: Tensor) -> Tensor {
         let rows_per_request = self.rows_per_request();
-        // 官方 indexer 的 profile 网格：多于 8 行一个请求时只测到 512 个请求。
+        // Profile grid of the official indexer: above 8 rows per request, only up to 512 requests are measured.
         let official_max_requests = if rows_per_request > 8 { 512 } else { 2048 };
         let candidate = |name: &'static str, backend: &'static str, max_requests: u32| {
             Candidate::new(move || vec![sparse::block_indexer_decode(name, index_query, rows_per_request, max_requests, &self.indexer)])
@@ -197,7 +199,7 @@ impl Msa2AttentionBlock {
         op::fastest("indexer_decode", vec![candidate("official", OFFICIAL_INDEXER_BACKEND, official_max_requests), candidate("persistent", "persistent_tiles", 2048)])[0]
     }
 
-    /// decode 行和 prefill 行各自的 attention，写同一块输出。返回 o_proj 的 MXFP8 输入（epilogue 直接写出量化的行）。
+    /// Attention of decode and of prefill rows into one output. Returns o_proj's MXFP8 input (the epilogue writes quantized rows).
     fn attend(&self, query: Tensor, blocks: Tensor) -> Tensor {
         let output = sparse::block_sparse_attention_decode("attn_decode", query, blocks, self.rows_per_request(), &self.cache, &self.indexer);
         sparse::block_sparse_attention_prefill("attn_prefill", query, blocks, output, &self.cache, &self.indexer);
@@ -211,9 +213,9 @@ impl Msa2AttentionBlock {
         }
     }
 
-    // ───── 头切在组内各 rank 上 ─────
+    // ───── Heads split over the group's ranks ─────
 
-    /// 一个 DP 组的头切在 tp 个 rank 上，KV 和 index cache 在每个 rank 上都有一份。
+    /// A DP group's heads are split over tp ranks; every rank has a whole copy of the KV and the index cache.
     fn head_parallel(&self, stream: GroupStream) -> Tensor {
         let Projections::Packed(projection) = self.projections else { panic!("head-parallel 的投影是一个 GEMM") };
         let projected = self.project_rows(stream, projection);
@@ -232,11 +234,11 @@ impl Msa2AttentionBlock {
         self.project_output(self.attend(query, blocks))
     }
 
-    /// 归一化、收齐组里的行、投影。
+    /// Normalizes, gathers the group's rows, projects.
     fn project_rows(&self, stream: GroupStream, projection: Tensor) -> Tensor {
         let deployment = &self.deployment;
         if deployment.tensor_parallel_size == 1 {
-            // 一个 rank 自己的行直接进自己的 MXFP8 投影：norm 的同一次发射写出 MXFP8。
+            // A single rank feeds its own rows to its own MXFP8 projection, so the norm's launch also writes the MXFP8.
             let outputs = NormCastOutputs { bf16: false, nvfp4: false, extra_scale_layout: None, max_rows: deployment.row_group.max_total_tokens };
             let normed = op::residual_rms_norm_cast("in_norm", stream.sublayer_output, stream.residual, self.in_norm, &outputs).mxfp8;
             let rows = dsl::view_with_rows(normed, RowCountSource::PaddedTokens, "attention_rows");
@@ -250,7 +252,7 @@ impl Msa2AttentionBlock {
         ])[0]
     }
 
-    /// 输出投影，部分和按行切回各 rank。
+    /// Output projection; the partial sums are reduced and split by row back to the ranks.
     fn project_output(&self, attended: Tensor) -> Tensor {
         let deployment = &self.deployment;
         let rows = op::quantized_by_producer("attention_mxfp8", attended, DType::Mxfp8E4m3);
@@ -270,9 +272,10 @@ impl Msa2AttentionBlock {
         op::row_reduce_scatter("rs", partial, self.rows_per_rank(), SHARD_ROWS, &self.deployment.row_group)
     }
 
-    // ───── 请求归一个 rank ─────
+    // ───── Each request owned by one rank ─────
 
-    /// 每个 rank 有自己的请求：它们的 KV、index cache、indexer 和全部头的 attention 都在这个 rank 上，只有 q 和 o 投影切在组上。
+    /// Each rank has its own requests (report §3.3.1): their KV, index cache, indexer and all-head attention are on that rank; only the q
+    /// and o projections are split over the group.
     fn request_owned(&self, stream: GroupStream) -> Tensor {
         let Projections::Split { query: query_projection, cache_and_index } = self.projections else { panic!("owner attention 的投影是分开的") };
         let deployment = &self.deployment;
@@ -292,21 +295,21 @@ impl Msa2AttentionBlock {
                 self.attend(query, blocks)
             })
         });
-        // 每个 owner 把自己行里各 rank 的头发给它们：流量同 all-gather。
+        // Each owner sends every rank that rank's heads for the owner's rows: the same traffic as an all-gather.
         let shard = dsl::view_with_rows(dsl::own_rank("owner", attended), SHARD_ROWS, "attended_rows");
         let one_ranks_heads = self.one_ranks_heads(shard);
         let rows = op::row_all_gather("o_to_heads", &[one_ranks_heads], self.rows_per_rank(), RowCountSource::PaddedTokens, &deployment.row_group);
         self.project_output_and_scatter(op::approximate_dtype("attention_mxfp8", rows, DType::Mxfp8E4m3, SCALES_NOT_EXCHANGED))
     }
 
-    /// 从各 rank 收到的 q 拼成这个 rank 自己行上的全部头（投影输出的 bf16 布局进 prologue）。
+    /// All heads for this rank's own rows, joined from the q every rank sent (bf16, the projection's layout, into the prologue).
     fn all_heads(&self, received: Tensor) -> Tensor {
         let width = Dim::param("heads", self.deployment.model.num_attention_heads) * self.cache.head_dim.clone();
         op::approximate_view("all_heads", received, vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(width)], DType::Bf16,
             Approximation::Undefined("stands for the heads received from every rank side by side; the exchange before records one rank's heads"))
     }
 
-    /// 全部头的 attention 输出里，发给一个 rank 的那几个头。
+    /// The heads sent to one rank, out of the attention output of all heads.
     fn one_ranks_heads(&self, attended: Tensor) -> Tensor {
         let width = self.deployment.heads_per_rank.clone() * self.cache.value_dim.clone();
         let other_ranks = attended.last_dim() - width.clone();
@@ -314,10 +317,11 @@ impl Msa2AttentionBlock {
         dsl::part(attended, "one_ranks_heads")
     }
 
-    // ───── decode：每个请求的 cache 按块切在组内各 rank 上 ─────
+    // ───── Decode: each request's cache split by block over the group's ranks ─────
 
-    /// 每个 rank 只存每个请求 1/tp 的选择块：各自给自己的块打分、选候选，合并出全局 top-k 后各自只 attend 自己的块，
-    /// 最后把部分输出（分子和 log-sum-exp）按头发回去合并。
+    /// Each rank stores 1/tp of each request's blocks. It scores its own blocks and picks candidates; after these are merged into the
+    /// global top-k it attends only to its own blocks among them. The partial outputs (numerator and log-sum-exp) then go back by head
+    /// and are combined.
     fn decode_context_parallel(&self, stream: GroupStream, exchange: DcpExchange) -> Tensor {
         let Projections::Split { query: query_projection, cache_and_index } = self.projections else { panic!("DCP 的投影是分开的") };
         let deployment = &self.deployment;
@@ -328,7 +332,7 @@ impl Msa2AttentionBlock {
         let own_rows = op::approximate_dtype("own_rows_mxfp8", normed, DType::Mxfp8E4m3, QUANTIZATION_NOT_PRICED);
         let projected = op::gemm("kv_index_proj", own_rows, cache_and_index.transposed(), GemmOutput::New);
         let inputs = self.define_projection_parts(projected, None);
-        // RoPE 和写 cache 只在自己的行上（全部头）。
+        // RoPE and the cache write run on this rank's own rows only (all heads).
         let own_query = self.with_width(query, "own_query", OWN_CACHE_ROWS, self.deployment.model.num_attention_heads * self.cache.head_dim.get(), DType::Bf16,
             Approximation::PriceOnly("the prologue takes this rank's query heads on all rows; it is priced as all heads on this rank's own rows"));
         let own_query = sparse::shared_kv_norm_rope_write("prologue", own_query, dsl::view_with_rows(inputs.shared_kv, OWN_CACHE_ROWS, "own_shared_kv"), &self.cache);
@@ -347,35 +351,35 @@ impl Msa2AttentionBlock {
             sparse::block_indexer_prefill("indexer_prefill", inputs.index_query, &self.indexer);
             self.select_decode_blocks(inputs.index_query)
         });
-        // 一个候选：4 字节分数和 4 字节块号。
+        // One candidate: a 4-byte score and a 4-byte block number.
         let candidates = self.with_width(local_blocks, "candidates", RowCountSource::PaddedTokens, self.indexer.selected_blocks * 2, DType::Fp32,
             Approximation::PriceOnly("the indexer writes the score next to each block id; its recorded output has only the ids"));
         let candidates = self.exchange("candidate_all_gather", candidates, FixedCollectiveOp::AllGather, exchange);
         let max_candidates = self.indexer.max_context.div_ceil(self.indexer.block_tokens);
         let blocks = sparse::merge_topk("candidate_merge", candidates, MERGED_CANDIDATES, max_candidates, &self.indexer);
         let attended = dsl::on_batch(ATTENDED_CONTEXTS, || self.attend(all_heads, blocks));
-        // 每个头的部分输出：bf16 分子和一个 fp32 的 log-sum-exp。
+        // Partial output per head: a bf16 numerator and one fp32 log-sum-exp.
         let partial_bytes = (heads.clone() * (self.cache.value_dim.clone() * 2_u32 + DType::Fp32.size_bytes())).get();
         let partial = self.with_width(attended, "partial_output", RowCountSource::PaddedTokens, partial_bytes, DType::Fp8E4m3,
             Approximation::Undefined("stands for one rank's heads of the partial output, bf16, and their fp32 log-sum-exp; the attention records only its FP8 output"));
         let received = self.exchange("partial_all_to_all", partial, FixedCollectiveOp::AllToAll, exchange);
         let received = self.with_width(received, "partials_of_all_ranks", RowCountSource::PaddedTokens, ranks * partial_bytes, DType::Fp8E4m3,
             Approximation::PriceOnly("the exchange before records what one rank sends; this is what it receives from all of them"));
-        // 合并的 kernel L1 没有这么宽的 config：折成 index key 状态那次读写的份大小计价。
+        // L1 has no config this wide for the combine kernel: it is priced in units the size of one index-key state read or write.
         let state_bytes = 2 * self.indexer.head_dim * DType::Fp32.size_bytes();
         let combined = op::elementwise_in_units("combine", &[received], vec![heads * self.cache.value_dim.clone()], DType::Mxfp8E4m3, (state_bytes, state_bytes));
         self.project_output_and_scatter(combined)
     }
 
-    /// 一次跨 rank 交换。
+    /// One exchange across ranks.
     fn exchange(&self, name: &str, sent: Tensor, operation: FixedCollectiveOp, exchange: DcpExchange) -> Tensor {
-        // 一层四次交换平分实测的跨 rank 等待。
+        // A layer's four exchanges share the measured cross-rank wait equally.
         const EXCHANGES: f32 = 4.0;
         let nccl = || op::fixed_collective(name, operation, &[sent], MessageRows::ThisBatch, self.group(), vec![])[0];
         match exchange {
             DcpExchange::Fused { sync_ns } => op::in_kernel_exchange(name, sent, self.deployment.hidden.clone(), sync_ns as f32 * 1e-6 / EXCHANGES, &self.deployment.row_group),
             DcpExchange::Nccl => nccl(),
-            // 消融：不计交换的时间，消息大小照记。
+            // Ablation: the exchange takes no time, but its message size is still logged.
             DcpExchange::Off => dsl::when(&has_rows(RowCountSource::PaddedTokens).negated(), nccl),
         }
     }
@@ -384,10 +388,11 @@ impl Msa2AttentionBlock {
         op::approximate_view(name, input, vec![Extent::BatchRows(rows), Extent::Fixed(Dim::lit(width))], dtype, approximation)
     }
 
-    // ───── prefill：一个请求的行切给全部 rank ─────
+    // ───── Prefill: one request's rows split over all ranks ─────
 
-    /// 每个 chunk 的行切成连续几段分给全部 rank，每个 rank 都存全部 KV：写完自己那段后全体 all-gather 新的 KV 和 key，
-    /// 再各自对完整上下文做 attention。投影仍切在每个投影组上。
+    /// Each chunk's rows are split into contiguous ranges over all ranks, and every rank stores the whole KV: after writing its own
+    /// range, all ranks all-gather the new KV and keys, then each attends to the whole context. The projections are still split over each
+    /// projection group.
     fn context_parallel(&self, streams: &[GroupStream]) -> Vec<Tensor> {
         let deployment = &self.deployment;
         let groups = streams.len() as u32;
@@ -404,7 +409,7 @@ impl Msa2AttentionBlock {
                     Projections::Split { query, .. } => {
                         let rows = self.gather_rows(normed);
                         let query = op::gemm("q_proj", rows, query.transposed(), GemmOutput::New);
-                        // 每个 rank 把别人行里自己这几个头的 FP8 q 发回去；NCCL 的每块补齐到最忙的 rank。
+                        // Each rank returns its heads' FP8 q for the other ranks' rows; NCCL pads every block to the busiest rank.
                         let query = dsl::view_with_rows(op::approximate_dtype("q_fp8", query, DType::Fp8E4m3, QUANTIZATION_NOT_PRICED), SHARD_ROWS, "query_block");
                         (rows, Some(op::fixed_collective("q_to_rows", FixedCollectiveOp::AllToAll, &[query], MessageRows::ThisBatch, self.group(), vec![])[0]), None)
                     }
@@ -455,9 +460,9 @@ impl Msa2AttentionBlock {
         })
     }
 
-    /// 全部 rank 的新 KV 和 index key 收齐到每个 rank：等量通信，消息是字节最多的 rank 的。
+    /// Gathers all new KV and index keys on every rank: an equal-size collective at the size of the rank with the most bytes.
     fn gather_new_cache(&self, shared_kv: Tensor) {
-        // 每 rank 不少于 2^6 行时，2 的幂行数的消息直接测（标准网格的插值在这里不准）。
+        // From 2^6 rows per rank on, power-of-two row counts are measured directly (the standard grid interpolates poorly here).
         const MIN_EXACT_ROWS_LOG2: u32 = 6;
         const JUST_WRITTEN: Approximation = Approximation::Undefined("stands for the cache rows this rank just wrote; the prologue does not record them");
         let deployment = &self.deployment;
@@ -478,11 +483,11 @@ impl Msa2AttentionBlock {
     }
 }
 
-/// 行数到了 minimum。
+/// The row count has reached minimum.
 pub fn at_least(rows: RowCountSource, minimum: u32) -> BatchPredicate {
     match minimum.checked_sub(1) {
         Some(below) => BatchPredicate::row_count_at_most(rows, below).negated(),
-        // 门槛 0：总成立。
+        // A threshold of 0 always holds.
         None => BatchPredicate::row_count_at_most(rows, u32::MAX),
     }
 }

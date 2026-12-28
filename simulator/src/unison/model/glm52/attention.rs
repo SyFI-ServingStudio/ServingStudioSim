@@ -1,4 +1,4 @@
-//! 稀疏 MLA + DSA indexer，一个 rank 的头（indexer 和 latent KV 每个 rank 一份完整的）。照 `worklet/vllm_glm52_dsa_attn_local.rs`。
+//! Sparse MLA + DSA indexer, for one rank's heads (every rank has the whole indexer and the whole latent KV).
 
 use crate::unison::model::glm52::config::Glm52ModelCfg;
 use crate::unison::op::compound::vllm_prefill_chunks::{VLLM_INDEXER_MAX_LOGITS_MB, VllmPrefillBudget};
@@ -14,15 +14,15 @@ const CACHE_BLOCK_SIZE: u32 = 64;
 const QUANT_GROUP: u32 = 128;
 const QUANT_SCALE_FORMAT: &str = "ue8m0_column_major";
 
-/// 引擎在稀疏 attention 上用的一组 kernel。
+/// The set of kernels an engine uses for sparse attention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttentionKernels {
-    /// vLLM 的 TRT-LLM fp8：latent 存 fp8，prefill 全部请求一次发射，下标换槽号是单独的 kernel。
+    /// vLLM with TRT-LLM fp8: fp8 latent, one launch for all prefill requests, a separate kernel to remap indices to cache slots.
     TrtllmFp8,
-    /// vLLM 的 FlashMLA bf16：latent 存 bf16，prefill 每个请求一次发射。
+    /// vLLM with FlashMLA bf16: bf16 latent, one launch per prefill request.
     FlashMlaBf16,
-    /// SGLang 的 fp8：latent 存 fp8，RoPE、拼 query 和量化是 q_absorb 之后的一次发射，下标直接给稀疏 attention；indexer 的 query
-    /// 转 RoPE 时就量化，key 的 norm 和 RoPE 并进写 cache。
+    /// SGLang fp8: fp8 latent; one launch after q_absorb does RoPE, query concat and quantization; sparse attention takes the indices
+    /// directly. The indexer query is quantized while RoPE is applied, and the key's norm and RoPE are part of the cache write.
     SglangFp8,
 }
 
@@ -35,23 +35,24 @@ impl AttentionKernels {
     }
 }
 
-/// 部署对 attention 的选择。
+/// What the deployment chooses for attention.
 #[derive(Clone, Debug)]
 pub struct AttentionPath {
-    /// 切头的 rank 数。
+    /// Ranks that split the heads.
     pub tensor_parallel_size: u32,
     pub max_model_len: u32,
-    /// 每个 decode 请求发射的行数。
+    /// Rows launched per decode request.
     pub verify_width: u32,
-    /// 线性层权重的精度；fp8 时每个 gemm 之前先量化激活。
+    /// Dtype of the linear weights; with fp8 the activation is quantized before each gemm.
     pub linear_dtype: DType,
-    /// top-k 用逐点测量的曲线（否则是 uniform 拟合）；两种都按平均上下文计价。
+    /// Price top-k from the curve measured point by point (otherwise from the uniform fit); both use the mean context.
     pub decode_topk_measured: bool,
     pub kernels: AttentionKernels,
-    /// indexer 打分的 kernel 按几个头计价；None 就是模型的头数。
+    /// Heads the indexer's scoring kernel is priced with; None means the model's head count.
     pub scoring_heads: Option<u32>,
-    /// indexer 给 prefill 行打分时，这些行就是批次里 decode 行之后的那些（vLLM 把 decode 请求排在前面）。为假时不知道是哪些行：打分按上下文
-    /// 分片、query 从别的 rank 来，或没有核对过引擎的行序。
+    /// The prefill rows the indexer scores are the batch's rows after the decode rows (vLLM puts decode requests first). False when it is
+    /// not known which rows they are: scoring is sharded by context and the query comes from other ranks, or the engine's row order is
+    /// unverified.
     pub prefill_rows_follow_decode: bool,
 }
 
@@ -61,13 +62,13 @@ struct IndexerWeights {
     key_norm: Tensor,
 }
 
-/// 带 indexer 的层算一次，之后共享它的层（IndexShare）直接用。
+/// Computed once by a layer with an indexer; the layers that share it (IndexShare) then use it as is.
 #[derive(Clone, Copy)]
 pub struct SelectedTokens {
-    /// 选出的下标 [rows, index_topk]。
+    /// Selected indices [rows, index_topk].
     pub indices: Tensor,
-    /// 打分用的 query [rows, 头数·(head_dim + scale)]，fp8：indexer 按上下文分片时发给别的 rank。
-    /// 下标从上一个流水线 stage 收来时没有。
+    /// The query used for scoring [rows, heads·(head_dim + scale)], fp8: sent to the other ranks when the indexer is sharded by context.
+    /// None when the indices came from the previous pipeline stage.
     pub indexer_query: Option<Tensor>,
 }
 
@@ -77,7 +78,7 @@ impl dsl::Stash for SelectedTokens {
     }
 }
 
-/// 主路径算好、attention 要用的几个张量。
+/// Tensors the main path computes and attention needs.
 struct Projected {
     input: Tensor,
     q_a: Tensor,
@@ -95,10 +96,10 @@ pub struct SparseMlaBlock {
     q_absorb: Tensor,
     v_up: Tensor,
     o_proj: Tensor,
-    /// 自己算 top-k 的层才有。
+    /// Only in layers that compute their own top-k.
     indexer_weights: Option<IndexerWeights>,
     indexer: TokenIndexer,
-    /// 打分的 kernel 看到的 indexer：只有头数可能不同（[`AttentionPath::scoring_heads`]）。
+    /// The indexer as the scoring kernel sees it: only the head count can differ ([`AttentionPath::scoring_heads`]).
     scoring: TokenIndexer,
     sparse: SparseLatentAttention,
     heads: Dim,
@@ -178,15 +179,16 @@ impl SparseMlaBlock {
         op::gemm(name, input, weight.transposed(), GemmOutput::New)
     }
 
-    /// 在 attention 的批次上调用。上一个子层的输出加进残差流、归一化，再做 attention；selected 是最近一个带 indexer 的层选出的下标，
-    /// 自己算的层把它换成新的。返回 [Tokens, hidden]，还没有跨切头的 rank 求和。没有行的 rank 写零（indexer 的分片除外，见
-    /// [`INDEXER_PREFILL`]）。
+    /// Call on the attention batch. Adds the previous sublayer's output to the residual stream, normalizes, then runs attention. selected
+    /// holds the indices from the latest layer with an indexer; a layer that computes its own replaces it. Returns [Tokens, hidden], not
+    /// yet summed over the ranks that split the heads. A rank with no rows writes zero (except for the indexer's shards, see
+    /// [`INDEXER_PREFILL`]).
     pub fn forward(&self, sublayer_output: Tensor, residual: Tensor, selected: &mut Option<SelectedTokens>) -> Tensor {
         let input = dsl::when(&has_rows(RowCountSource::Tokens), || op::residual_rms_norm("attention.input_add_rms_norm", sublayer_output, residual, self.input_norm));
         self.forward_normed(input, selected)
     }
 
-    /// 同 [`forward`](Self::forward)，输入已经归一化（这一步并进了上一个子层末尾的 all-reduce）。
+    /// [`forward`](Self::forward) for an input that is already normalized (as part of the previous sublayer's all-reduce).
     pub fn forward_normed(&self, input: Tensor, selected: &mut Option<SelectedTokens>) -> Tensor {
         let projected = dsl::when(&has_rows(RowCountSource::Tokens), || self.project(input));
         if let Some(weights) = &self.indexer_weights {
@@ -226,9 +228,10 @@ impl SparseMlaBlock {
         self.linear("attention.o_proj", value, self.o_proj)
     }
 
-    /// vLLM：拼 query、latent 写进 cache、下标换槽号，再做 prefill 请求的稀疏 attention。返回 (拼好的 query, 槽号, prefill 的输出)。
+    /// vLLM: concat the query, write the latent to the cache, remap indices to slots, then sparse attention for the prefill requests.
+    /// Returns (query, slots, prefill output).
     fn append_and_prefill(&self, absorbed: Tensor, query_rope: Tensor, latent: Tensor, rope_key: Tensor, indices: Tensor) -> (Tensor, Tensor, Tensor) {
-        // 拼成 (latent, rope) 一行。
+        // One row is (latent, rope).
         let latent_dtype = self.path.kernels.latent_dtype();
         let query_width = self.heads.clone() * (self.kv_lora.clone() + self.rope.clone());
         let query_bytes = query_width.clone() * absorbed.dtype().size_bytes();
@@ -245,7 +248,7 @@ impl SparseMlaBlock {
                 (slots, op::sparse_mla_prefill("attention.sparse_prefill", query, slots, self.heads.clone(), &self.sparse))
             }
             AttentionKernels::FlashMlaBf16 => {
-                // 原 arch 按字节流估这一步：读 int64 的下标和每 128 个下标一个 int32 块号，写 int32 的槽号。
+                // An estimate from the bytes moved: reads int64 indices and one int32 block number per 128 indices, writes int32 slots.
                 let selected = indices.last_dim();
                 let read_bytes = selected.clone() * 8 + selected.clone() / Dim::lit(128) * 4;
                 let slots = op::elementwise_with_bytes("attention.index_remap", &[indices], RowCountSource::Tokens, read_bytes, selected.clone() * 4, selected, DType::Fp32);
@@ -255,7 +258,7 @@ impl SparseMlaBlock {
         (query, slots, attended)
     }
 
-    /// DSA indexer：每行选出 index_topk 个 token。
+    /// DSA indexer: selects index_topk tokens for each row.
     fn select_tokens(&self, weights: &IndexerWeights, input: Tensor, q_a: Tensor) -> SelectedTokens {
         let has_rows_here = has_rows(RowCountSource::Tokens);
         let (query, head_weights, indices) = dsl::when(&has_rows_here, || self.project_index_query(weights, input, q_a));
@@ -272,7 +275,7 @@ impl SparseMlaBlock {
         SelectedTokens { indices, indexer_query: Some(query) }
     }
 
-    /// [`INDEXER_PREFILL`] 打分的那些行。
+    /// The rows that [`INDEXER_PREFILL`] scores.
     fn prefill_rows(&self, value: Tensor, name: &str) -> Tensor {
         if !self.path.prefill_rows_follow_decode {
             return dsl::on_batch(INDEXER_PREFILL, || dsl::view_with_rows(value, RowCountSource::Tokens, name));
@@ -281,12 +284,12 @@ impl SparseMlaBlock {
         dsl::on_batch(INDEXER_PREFILL, || dsl::view_leading_rows(after_decode, RowCountSource::Tokens, name))
     }
 
-    /// 投影、RoPE、量化，把 key 写进 index cache，并清空下标缓冲。返回 (query, 每个头的权重, 下标缓冲)。
+    /// Projection, RoPE, quantization, index cache write, clearing the index buffer. Returns (query, head weights, index buffer).
     fn project_index_query(&self, weights: &IndexerWeights, input: Tensor, q_a: Tensor) -> (Tensor, Tensor, Tensor) {
         let indexer = &self.indexer;
         let (heads, head_dim) = (indexer.heads.clone(), indexer.head_dim.clone());
         let query = self.linear("indexer.q_proj", q_a, weights.q_proj);
-        // key 和每个 indexer 头一个权重打包在一个投影里。它的输入和 fused_qkv_a 是同一个张量，fp8 时用那次量化的结果。
+        // One projection gives the key and a weight per indexer head. It reads fused_qkv_a's input, already quantized there with fp8.
         let projected_input = op::approximate_dtype("indexer.shared_input_quant", input, weights.key_and_weights.dtype(),
             Approximation::PriceOnly("reuses the quantized input of fused_qkv_a, where the quantization is priced"));
         let packed = op::gemm("indexer.key_and_weights", projected_input, weights.key_and_weights.transposed(), GemmOutput::New);
@@ -304,22 +307,22 @@ impl SparseMlaBlock {
         (query, head_weights, indices)
     }
 
-    /// vLLM 的 indexer 预处理，每步一个 torch.compile 出来的 kernel：key 的 norm、q 和 k 的 RoPE、q 的量化、scale 乘进权重。
-    /// 返回 (key, 量化后的 query, 每个头的权重)。
+    /// vLLM's indexer preprocessing, one torch.compile kernel per step: key norm, RoPE of q and k, quantization of q, scales multiplied
+    /// into the weights. Returns (key, quantized query, weight of each head).
     fn rotate_and_quantize(&self, weights: &IndexerWeights, query: Tensor, packed: Tensor) -> (Tensor, Tensor, Tensor) {
         let (heads, head_dim) = (self.indexer.heads.clone(), self.indexer.head_dim.clone());
         let bf16 = DType::Bf16.size_bytes();
         let key_bytes = head_dim.clone() * bf16;
         let key = op::elementwise_with_bytes("indexer.key_layer_norm", &[dsl::part(packed, "key"), weights.key_norm], RowCountSource::Tokens, key_bytes.clone(), key_bytes,
             head_dim.clone(), DType::Bf16);
-        // torch.compile 把转完之后重新拼 q、k 的 cat 一起融合：q、k 整个读写一遍，外加每个 rope 元素一对 cos/sin。
+        // torch.compile also fuses the cat after RoPE: q and k are read and written whole, plus one cos/sin pair per rope element.
         let query_width = heads.clone() * head_dim.clone();
         let rotated_width = query_width.clone() + head_dim.clone();
         let rotated_bytes = rotated_width.clone() * bf16;
         let rotated = op::elementwise_with_bytes("indexer.rope", &[query, key], RowCountSource::Tokens, rotated_bytes.clone() + self.rope.clone() * 2 * bf16, rotated_bytes,
             rotated_width, DType::Bf16);
         dsl::define_parts(rotated, &[("query", query_width.clone()), ("key", head_dim)]);
-        // 每个头一个 fp32 scale，跟在 fp8 的值后面。
+        // One fp32 scale per head, after the fp8 values.
         let scale_bytes = heads.clone() * DType::Fp32.size_bytes();
         let quantized = op::elementwise("indexer.q_quant", &[dsl::part(rotated, "query")], vec![query_width.clone() + scale_bytes.clone()], DType::Fp8E4m3);
         dsl::define_parts(quantized, &[("values", query_width), ("scales", scale_bytes)]);
@@ -327,13 +330,13 @@ impl SparseMlaBlock {
         (dsl::part(rotated, "key"), quantized, head_weights)
     }
 
-    /// decode 请求的打分和 top-k，写进 indices 里它们的行。
+    /// Scores and top-k of the decode requests, written to their rows of indices.
     fn select_for_decode(&self, query: Tensor, head_weights: Tensor, indices: Tensor) {
         let indexer = &self.indexer;
         let index_bytes = Dim::param("index_topk", indexer.top_k) * 4;
-        // 每个请求行数不同的 decode 批次才要先拼成等长、选完再拆开；现在的部署都不需要，行数为 0。
+        // Only decode requests with unequal rows are padded and later split again; no current deployment has them, so the row count is 0.
         let packs = has_rows(PADDED_DECODE_ROWS);
-        // 每个头 head_dim 个 fp8 值加一个 fp32 scale。
+        // Per head: head_dim fp8 values and one fp32 scale.
         let packed_bytes = indexer.heads.clone() * (indexer.head_dim.clone() + DType::Fp32.size_bytes());
         dsl::when(&packs, || op::elementwise_with_bytes("indexer.decode_pack", &[query], PADDED_DECODE_ROWS, packed_bytes.clone(), packed_bytes.clone(), packed_bytes, DType::Fp8E4m3));
         let decode = DecodeIndexing {

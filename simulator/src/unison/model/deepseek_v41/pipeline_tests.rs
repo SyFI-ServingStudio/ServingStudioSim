@@ -1,4 +1,4 @@
-//! 流水线并行对照原 arch：每个 stage 的 slot 和总量、stage 之间传的字节、接受和拒绝的输入、KV 布局。比较方法见 [`comparison`](super::comparison)。
+//! Pipelines against their goldens: slots, totals, bytes between stages, input checks, KV layout. See [`comparison`](super::comparison).
 
 use std::collections::BTreeSet;
 
@@ -40,12 +40,12 @@ fn contiguous(partition: &[u32]) -> DeepseekV41VllmPpParallel {
     }
 }
 
-/// GPU0 拿 0–9 和 20–back，GPU1 拿 10–19 和 back–39。
+/// GPU0 has layers 0–9 and 20–back, GPU1 has 10–19 and back–39.
 fn folded(back: u32, cut_handoff: CutHandoff) -> DeepseekV41VllmPpParallel {
     DeepseekV41VllmPpParallel { stage_layers: vec![vec![(0, 10), (20, back)], vec![(10, 20), (back, 40)]], cut_handoff, ..contiguous(&[20, 20]) }
 }
 
-/// profile.db 里一个 GPU 放全部专家的行是按 DSpark 那份 corpus 测的；DeepInfer 的 mega MoE 只测了一步 16384 的网格。
+/// profile.db has all experts on one GPU only for the DSpark corpus; DeepInfer's mega MoE only on the 16384-per-step grid.
 fn engine() -> DeepInferEngine {
     DeepInferEngine { num_redundant_experts: 0, max_num_seqs: 256, ..deepinfer_engine(Some(140), false, false) }
 }
@@ -65,7 +65,7 @@ fn cases() -> Vec<Case> {
         cases.push(case(&format!("pp2_20_20_{suffix}"), DeepseekV41VllmPpParallel { cut_handoff: handoff, ..contiguous(&[20, 20]) }));
         cases.push(case(&format!("fold30_{suffix}"), folded(30, handoff)));
     }
-    // 不捕获图：每一步都 eager。
+    // No captured graphs: every step is eager.
     for (name, parallel) in [("pp4_8_6_6_20_eager", contiguous(&[8, 6, 6, 20])), ("fold30_v2_eager", folded(30, CutHandoff::V2))] {
         cases.push(case(name, DeepseekV41VllmPpParallel { cudagraph_capture_sizes: Vec::new(), ..parallel }));
     }
@@ -73,7 +73,6 @@ fn cases() -> Vec<Case> {
     cases
 }
 
-/// 照 `arch::build` 的步骤。
 fn build_original(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> DeepseekV41VllmPpModel {
     let mut configs = pp_arch::build_configs(&model_cfg(), &case.parallel, demand).unwrap();
     if !case.fetch.fetches() {
@@ -91,10 +90,10 @@ fn build_unison(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> P
 
 fn batches(case: &Case) -> Vec<(String, UnifiedArchInput)> {
     let is_folded = !case.parallel.stage_layers.is_empty();
-    // 折叠的切法里 prefill 只能带 back pass。
+    // In a folded split, prefill needs a back pass.
     let mut batches: Vec<_> = groups().into_iter().filter(|(_, group)| !is_folded || group.prefill_chunk_pairs.is_empty())
         .map(|(name, group)| (name.to_string(), input(vec![group], None))).collect();
-    // 超过一步的预算，也超过最大的捕获：eager 执行。
+    // Over the step budget and over the largest capture: runs eagerly.
     let eager = || group(&[(100, case.parallel.max_num_batched_tokens + 100)], &[5000, 6000]);
     if is_folded {
         batches.push(("deferred_eager".into(), input(vec![eager()], Some(vec![vec![(300, 128)]]))));
@@ -103,7 +102,7 @@ fn batches(case: &Case) -> Vec<(String, UnifiedArchInput)> {
     }
     if case.parallel.decoder_swa_bounded_replay {
         batches.extend(deferred_groups().into_iter().map(|(name, group, stash)| (name.to_string(), input(vec![group], Some(vec![stash])))));
-        // 滑窗里要带的更早记录：不到一个窗口、一个窗口以上、和短于窗口的请求。
+        // Earlier window records to send: less than a window, more than a window, and a request shorter than the window.
         batches.push(("deferred_window_records".into(), input(vec![group(&[(4096, 150), (77, 1000), (31, 40)], &[501, 502])], Some(vec![vec![(300, 128)]]))));
     }
     batches
@@ -204,7 +203,7 @@ fn v41_pipeline_missing_profile_rows() {
     }
 }
 
-/// 整条流水线求值一次的中位数时间（release）。
+/// Median time of one evaluation of the whole pipeline (release).
 #[test]
 #[ignore = "计时：同上，加 --release"]
 fn v41_pipeline_eval_time() {

@@ -1,23 +1,23 @@
-//! 部署：把一次迭代的输入变成 forward 用的批次。检查输入、短 append 归到哪边、被裁短的 verify 怎么跑都用原 arch 的
-//! `normalize_*`（`arch/glm52_vllm_nvfp4_dsa_moe.rs`），这里只换成 [`IterationBatch`]。
+//! Turns one iteration's input into the batch `forward` runs on. The `normalize_*` functions in the deployment rules have already checked
+//! the input and decided which side short appends and shortened verify requests go to; this file only builds the [`IterationBatch`].
 
 use crate::contract::{ArchGroupInput, SpeculativeArchInput, UnifiedArchInput};
 use crate::unison::model::glm52::vllm_rules::NormalizedGroup;
 use crate::unison::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 
-/// attention 跑的行：按引擎的 decode / prefill 划分重新归类，verify 每个请求按整个宽度算，所以行数可以多于这一组的 token 数。
+/// Attention's rows, grouped by the engine's decode / prefill split. Verify requests count at full width, so rows can exceed tokens.
 pub const ATTENTION: &str = "attention";
-/// 要算 logits 的行：全部 verify 行，加每个 prefill 请求一行。
+/// Rows that need logits: every verify row, plus one per prefill request.
 pub const LOGITS_ROWS: RowCountSource = RowCountSource::Named("logits_rows");
-/// attention 批次里：decode 请求行数不齐、要先拼成等长再打分的行数；行数齐时为 0。
+/// In the attention batch: rows of decode requests that must be padded to equal length before scoring; 0 if they already match.
 pub const PADDED_DECODE_ROWS: RowCountSource = RowCountSource::Named("padded_decode_rows");
 /// Row counts the batches built here give (some only the named batch they are counted on).
 pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
     LOGITS_ROWS, PADDED_DECODE_ROWS,
 ];
 
-/// attention 批次里：indexer 的 prefill 那几步（取 key、打分、top-k）跑的 (前缀, 行数)。indexer 按上下文分片时和这个 rank 自己的
-/// prefill 请求不同，没有请求的 rank 也有活。
+/// In the attention batch: the (prefix, rows) that the indexer's prefill steps (read keys, score, top-k) run on. With the indexer sharded
+/// by context they differ from the rank's own prefill requests, and a rank with no requests still has work.
 pub const INDEXER_PREFILL: &str = "indexer_prefill";
 
 pub fn has_rows(row_count_source: RowCountSource) -> BatchPredicate {
@@ -28,7 +28,7 @@ pub(super) fn rows(token_count: u32, request_count: u32) -> IterationBatch {
     IterationBatch { token_count, padded_token_count: token_count, request_count, ..Default::default() }
 }
 
-/// [`ATTENTION`] 的批次。原 arch 只给了最长的上下文时，每个 decode 请求都按它算。verify_width 是每个 decode 请求的行数。
+/// The [`ATTENTION`] batch. If only the longest context is given, every decode request is priced at it. verify_width: rows per request.
 pub(super) fn attention_batch(input: &VllmGlm52DsaAttnLocalWorkletInput, request_count: u32, verify_width: u32) -> IterationBatch {
     let (contexts, padded_rows) = match &input.decode {
         None => (Vec::new(), 0),
@@ -47,14 +47,15 @@ pub(super) fn attention_batch(input: &VllmGlm52DsaAttnLocalWorkletInput, request
     }.with_row_count("padded_decode_rows", padded_rows).with_named_batch(INDEXER_PREFILL, indexer_prefill)
 }
 
-/// 一个 attention 组的批次。
+/// The batch of one attention group.
 pub(crate) fn group_batch(group: &NormalizedGroup, verify_width: u32) -> IterationBatch {
     rows(group.batch_tokens, group.request_count)
         .with_row_count("logits_rows", group.logits_rows)
         .with_named_batch(ATTENTION, attention_batch(&group.attention_input, group.request_count, verify_width))
 }
 
-/// 每个请求（prefill 的也算）一行，上下文比这一迭代末尾再长 context_advance（不超过 max_model_len）：逐 token 递推的 draft 用。
+/// One row per request, prefill requests too, at its context after this iteration plus context_advance (at most max_model_len).
+/// For drafts that recur token by token.
 pub(crate) fn request_endpoint_batch(group: &NormalizedGroup, context_advance: u32, max_model_len: u32) -> IterationBatch {
     let decode_requests = group.endpoint_context_lens.iter()
         .map(|&context| DecodeRequest::single(context.saturating_add(context_advance).min(max_model_len)))

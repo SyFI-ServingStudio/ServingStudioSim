@@ -1,12 +1,12 @@
-//! Llama-3 dense，Megatron TP 推理：`arch/llama3_dense_tp.rs` 的 DSL 版本，建模逐项照搬原 arch。
+//! Llama-3 dense inference with Megatron TP.
 //!
-//! 照搬的建模决策（不是 DSL 的规则）：
-//! - embedding 用 elementwise 字节占位，embedding / final_norm / lm_head 不切分（vocab 并行未做）；
-//! - 不计 rope 和残差加法；
-//! - lm_head 只算每个请求的最后一个 token。
+//! Modeling decisions (not DSL rules):
+//! - the embedding is a byte placeholder (`elementwise`); embedding / final_norm / lm_head are not sharded (no vocab parallelism);
+//! - RoPE and the residual additions are not priced;
+//! - lm_head runs only on each request's last token.
 //!
-//! TP 切分只写一次：组件构造时用带名字的 `tp` 维度把头数和 intermediate 除开，weight 的 shape
-//! 就是每 rank 的 shape。kernel 的 config 从张量的 shape 推出，公式来源跟着 `Dim` 走。
+//! TP sharding is written once: the constructors divide the head counts and intermediate by the named dimension `tp`, so a weight's
+//! shape is its shape on one rank. Kernel configs are derived from tensor shapes, and each `Dim` carries its formula.
 
 use crate::unison::model::llama3_config::ModelCfg;
 use crate::unison::model::llama3_config::DenseTpParallel;
@@ -21,13 +21,13 @@ use crate::unison::model::gqa_blocks::{paged_kv_cache, GqaAttentionBlock, GqaSha
 use crate::unison::model::iterwise::{gqa_kv_cache_layout, one_batch_per_group, UnisonIterwiseModel};
 use crate::unison::op::{self, CommunicationGroup, GemmOutput};
 
-/// 部署：每个 kernel 的默认候选 backend。与原 arch 的常量相同。
+/// Deployment: default candidate backends of every kernel.
 pub(super) fn backend_defaults() -> BackendDefaults {
     BackendDefaults::new()
         .kind::<RmsNormSpec>(&["flashinfer"])
         .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["torch", "torch_linear"])
         .kind::<ElementwiseSpec>(&["triton"])
-        // FlashInfer 的实现注册在 fa2 / fa3 名下；prefill 和 decode 共用一组。
+        // FlashInfer's implementation is registered as fa2 / fa3; prefill and decode share one set.
         .kind::<FlashinferAttnPrefillSpec>(&["fa2", "fa3"])
         .kind::<FlashinferAttnDecodeSpec>(&["fa2", "fa3"])
         .kind::<KvCacheAppendSpec>(&["vllm_cuda"])
@@ -36,10 +36,10 @@ pub(super) fn backend_defaults() -> BackendDefaults {
 
 const TENSOR_PARALLEL_FABRIC: Fabric = Fabric::Nvlink;
 
-// ───────────────────────── 模型 ─────────────────────────
+// ───────────────────────── Model ─────────────────────────
 
-/// Llama-3 dense。attention 和 FFN 的 TP 宽度可以不同：attention 是 ffn_tp / attn_tp 个独立的 DP 组
-/// （[`super::llama3_dense`]），其余部分在合起来的全部 token 上跑。
+/// Llama-3 dense. Attention and FFN may have different TP widths: attention runs as ffn_tp / attn_tp independent DP groups
+/// ([`super::llama3_dense`]), and the rest runs on the tokens of all groups together.
 pub(super) struct Llama3Dense {
     embedding: Tensor,
     layers: Vec<(GqaAttentionBlock, SwigluMlpBlock)>,
@@ -86,18 +86,18 @@ impl Llama3Dense {
         self.forward_calls();
     }
 
-    /// forward 程序里的全部调用（不开程序）。测试把它整段放进 `dsl::when`。
+    /// Every call of the forward program, without opening a program. A test puts the whole of it inside `dsl::when`.
     fn forward_calls(&self) {
-        // Sim 的 DType 没有整数 32 位；token id 不计价，借 Fp32 表示每个 4 字节。
+        // The simulator's DType has no 32-bit integer; token ids are not priced, so Fp32 stands for their 4 bytes each.
         let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(RowCountSource::Tokens)], DType::Fp32, false);
         let mut hidden = op::embedding("embedding", token_ids, self.embedding);
         for (index, (attention_block, mlp_block)) in self.layers.iter().enumerate() {
             hidden = dsl::in_layer(index, || {
                 let attended = match self.attention_dp_groups {
                     1 => self.attention(attention_block, hidden),
-                    // 各 DP 组在自己的 token 上跑，之后 FFN 在全部 token 上跑。
+                    // Each DP group runs on its own tokens; then the FFN runs on all tokens.
                     groups => {
-                        // 一组的行排在前面各组的行之后，起始行没有录下来。
+                        // A group's rows follow the rows of the groups before it; the start row is not recorded.
                         let attended = dsl::per_rank_with_local_batch(groups, |_| self.attention(attention_block, dsl::view_with_rows(hidden, RowCountSource::Tokens, "attn_block.group_rows")));
                         dsl::one_rank_for_all("attention_group", attended[0], Approximation::Undefined("the FFN reads the rows of every DP group; only group 0's are read here"));
                         op::approximate_view("attention_to_ffn_rows", attended[0], hidden.shape(), hidden.dtype(),
@@ -117,7 +117,7 @@ impl Llama3Dense {
     }
 }
 
-// ───────────────────────── 接到 Sim ─────────────────────────
+// ───────────────────────── Simulator interface ─────────────────────────
 
 pub fn build(model_name: String, model: &ModelCfg, parallel: &DenseTpParallel, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel, BuildError> {
     let tensor_parallel_size = Dim::param("tp", u32::from(parallel.tp_size));
@@ -135,8 +135,8 @@ pub fn build(model_name: String, model: &ModelCfg, parallel: &DenseTpParallel, b
     })
 }
 
-/// 对照原 arch：同一模型、同一 TP 度，slot 逐个比较 名字、L1 kind、config（含 `Dim` 公式来源），
-/// 再比较每迭代执行的 kernel 的 Input、time/flops/bytes 和总和。
+/// Golden checks per TP size: every slot's name, L1 kind and config (with the `Dim` formulas behind it), then per iteration the Input
+/// and time/flops/bytes of every kernel that ran, and the totals.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,7 +232,7 @@ mod tests {
         golden.finish();
     }
 
-    /// 整个 forward（含复合 op FlashInfer attention）放进 `dsl::when`。
+    /// The whole forward, including the composite op FlashInfer attention, inside `dsl::when`.
     #[program("forward")]
     fn forward_under(network: &Llama3Dense, predicate: &BatchPredicate) {
         dsl::when(predicate, || network.forward_calls());
@@ -247,14 +247,14 @@ mod tests {
         CompiledProgram::build(&recording, "forward", "llama", LayerFolding::AdjacentIdentical, &backend_defaults(), bridge).unwrap()
     }
 
-    /// 谓词不成立：每个 slot 都在、指标为零，记录的 Input 与执行时相同、个数等于 slot 数，不记录 Input 时也写零；
-    /// 谓词成立：与不包 when 时逐 slot 相同。
+    /// Predicate false: every slot is there with zero metrics (also when Inputs are not recorded), and one Input per slot is recorded,
+    /// equal to the one recorded when it runs. Predicate true: every slot equals the program without `when`.
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
     fn compound_attention_under_when() {
         let bridge = PerfApiBridge::new().unwrap();
         let tp_size = 2;
-        // 非空批次里 token 数总大于 0：这个谓词总不成立，它的否定总成立。
+        // A non-empty batch always has more than 0 tokens, so this predicate never holds and its negation always does.
         let never = BatchPredicate::row_count_at_most(RowCountSource::Tokens, 0);
         let plain = build("llama".to_string(), &ModelCfg::llama3_8b(), &parallel(tp_size), &bridge).unwrap();
         let (skipped, taken) = (build_under(&never, tp_size, &bridge), build_under(&never.negated(), tp_size, &bridge));

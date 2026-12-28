@@ -1,4 +1,4 @@
-//! 对照两个不投机的原 arch。比较方法和有意的差别见 [`comparison`](super::comparison)。
+//! The two non-speculative deployments against their goldens. Method and intended differences: [`comparison`](super::comparison).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -32,7 +32,7 @@ pub(super) fn uniform_demand() -> ExpertDemand {
     ExpertDemand::Popularity { layerwise_global_ppm: vec![vec![1_000_000 / 384; 384]; 40] }
 }
 
-/// 公开 preset 用的路由 corpus 在本地 HF 缓存里的路径。
+/// The routing corpus the public presets use, from the local HF cache.
 pub(super) fn corpus_demand(capture: &str, verify_width: u32) -> ExpertDemand {
     let hub_cache = std::env::var("HF_HUB_CACHE")
         .or_else(|_| std::env::var("HF_HOME").map(|home| format!("{home}/hub")))
@@ -44,7 +44,7 @@ pub(super) fn corpus_demand(capture: &str, verify_width: u32) -> ExpertDemand {
 pub(super) const TARGET_CAPTURE: &str = "c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/deepseek_v41_flash/vllm/diverse_100/capture/20260924";
 pub(super) const DSPARK_CAPTURE: &str = "9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106";
 
-// ───────────────────────── 部署 ─────────────────────────
+// ───────────────────────── Deployments ─────────────────────────
 
 #[derive(Clone)]
 enum Parallel {
@@ -110,7 +110,6 @@ fn data_parallel_cases() -> Vec<Case> {
     ]
 }
 
-/// 原 arch 和 DSL 各建一份。原 arch 的构建步骤照 `arch::build`。
 fn build_original(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> Box<dyn IterwiseUnifiedModel> {
     let model = model_cfg();
     match &case.parallel {
@@ -140,7 +139,7 @@ fn build_unison(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> D
     DeepseekV41Model::build("v41", deployment.unwrap(), bridge).unwrap()
 }
 
-// ───────────────────────── 批次 ─────────────────────────
+// ───────────────────────── Batches ─────────────────────────
 
 pub(super) fn group(prefill: &[(u32, u32)], decode: &[u32]) -> ArchGroupInput {
     let prefill_tokens: u32 = prefill.iter().map(|&(_, append)| append).sum();
@@ -158,7 +157,7 @@ pub(super) fn contexts(count: u32, first: u32) -> Vec<u32> {
     (0..count).map(|index| first + 397 * index % 40_000).collect()
 }
 
-/// 一组请求的批次。行数门槛：swap-AB 的 16 行、共享专家的 256 行、投影的 1024 行、replay 的 768 行和 128 行窗口、最大捕获 2048。
+/// One group's batches. Row thresholds: swap-AB 16, shared experts 256, projections 1024, replay 768 (window 128), largest capture 2048.
 pub(super) fn groups() -> Vec<(&'static str, ArchGroupInput)> {
     vec![
         ("decode_1", group(&[], &contexts(1, 900))),
@@ -185,7 +184,7 @@ pub(super) fn groups() -> Vec<(&'static str, ArchGroupInput)> {
     ]
 }
 
-/// back pass 里每组的存货：(前缀, 行数)。
+/// One group's stash in the back pass: (prefix, rows).
 pub(super) type Stash = Vec<(u32, u32)>;
 
 pub(super) fn input(groups: Vec<ArchGroupInput>, back_pass: Option<Vec<Stash>>) -> UnifiedArchInput {
@@ -236,9 +235,9 @@ pub(super) fn evaluate(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInpu
     Evaluated::iterwise(model, tree_from(model.cost_log_manifest()), input)
 }
 
-// ───────────────────────── 结构 ─────────────────────────
+// ───────────────────────── Structure ─────────────────────────
 
-/// DSL 的每个 slot 都有同样 (kind, config) 的原 slot；接受和拒绝的输入、KV 布局、rank 数相同。
+/// Every slot's (kind, config) is in the golden; accepted and rejected inputs, KV layout and rank counts are the same.
 #[test]
 fn structure_matches_original_arch() {
     let mut golden = open_golden("structure_matches_original_arch");
@@ -277,27 +276,27 @@ fn rules(parallel: Parallel) -> BatchRules {
     build_unison(&case, &uniform_demand(), &PerfApiBridge::structure_only()).deployment.batch_rules()
 }
 
-/// 每个请求在 cut 之后只留最后 128 行：两个 prefill 和 decode 的行数、上下文、以及头部写回整个批次。
+/// Past the cut each request keeps its last 128 rows: rows and contexts of two prefills and the decodes, and the head's scatter.
 #[test]
 fn bounded_replay_keeps_the_last_rows_of_every_request() {
     let rules = rules(tensor(false, true, 131_072));
-    // 1000 + 60 行 prefill 和 2 行 decode：1062 行，图补齐到不小于它的捕获尺寸。
+    // 1000 + 60 prefill rows and 2 decode rows: 1062 rows, padded to the next capture size.
     let step = rules.iteration_batch(&input(vec![group(&[(3000, 1000), (0, 60)], &[500, 700])], None)).unwrap();
     assert_eq!((step.token_count, step.flag(RUNS), step.flag(SCATTERS)), (1062, true, true));
     assert_eq!(step.prefill_chunk_pairs, [(3000, 1000), (0, 60)]);
     let late = step.step(BatchStep::Named(LATE));
-    // 留 128 + 60 + 1 + 1 行，前缀随之后移；补齐到 128 的倍数。
+    // Keeps 128 + 60 + 1 + 1 rows, moving the prefix forward; padded to a multiple of 128.
     assert_eq!((late.token_count, late.padded_token_count), (190, 256));
     assert_eq!(late.prefill_chunk_pairs, [(3872, 128), (0, 60)]);
     assert_eq!(late.decode_requests.len(), 2);
     assert!(late.flag(SPLITS_AT_CUT));
-    // cut 层先对 cut 之前的全部行写 KV。
+    // The cut layer first writes KV for all rows before the cut.
     let every_row = late.step(BatchStep::Named(EVERY_ROW));
     assert_eq!((every_row.token_count, every_row.padded_token_count), (step.token_count, step.padded_token_count));
-    // mHC post 只在 replay 的行上，之后写回整个批次。
+    // The mHC post runs on the replayed rows only, then they are scattered into the whole batch.
     assert_eq!((step.resolve_row_count(HEAD_POST_ROWS), step.resolve_row_count(HEAD_ROWS)), (256, step.padded_token_count));
 
-    // 纯 decode 的 FULL graph 和不到 768 行的 PIECEWISE graph 不分开：后面的层跑同样的行。
+    // A pure decode in the FULL graph and a PIECEWISE graph under 768 rows do not split: later layers run the same rows.
     for batch in [group(&[], &[500; 8]), group(&[(3000, 600)], &[])] {
         let step = rules.iteration_batch(&input(vec![batch], None)).unwrap();
         let late = step.step(BatchStep::Named(LATE));
@@ -306,7 +305,7 @@ fn bounded_replay_keeps_the_last_rows_of_every_request() {
     }
 }
 
-/// deferred back pass：这一步的 prefill 行停在 cut 层的写 KV；后面的层只跑存货和 decode。
+/// Deferred back pass: this step's prefill rows stop at the cut layer's KV write; later layers run only the stash and the decodes.
 #[test]
 fn deferred_back_pass_runs_only_the_stash_past_the_cut() {
     let rules = rules(tensor(false, true, 131_072));
@@ -315,13 +314,13 @@ fn deferred_back_pass_runs_only_the_stash_past_the_cut() {
     assert_eq!((late.token_count, late.prefill_chunk_pairs.clone()), (199, vec![(20_000, 128), (4000, 70)]));
     assert_eq!(flush.resolve_row_count(super::batch::LOGITS_ROWS), 3);
     assert!(!flush.flag(SCATTERS));
-    // 没有存货也没有 decode：后面的层没有行，但 cut 层仍要写 KV。
+    // No stash and no decode: the later layers have no rows, but the cut layer still writes KV.
     let front_only = rules.iteration_batch(&input(vec![group(&[(0, 1500)], &[])], Some(vec![vec![]]))).unwrap();
     let late = front_only.step(BatchStep::Named(LATE));
     assert!(!late.flag(RUNS) && late.flag(SPLITS_AT_CUT) && late.step(BatchStep::Named(EVERY_ROW)).flag(RUNS));
 }
 
-/// DP：各 rank 自己决定留哪些行，补齐到最忙的 rank；收齐的行数是补齐后的和，进专家的是真实行的和。
+/// DP: each rank picks the rows it keeps, padded to the busiest rank. Gathered rows sum the padded rows; experts get the real rows.
 #[test]
 fn data_parallel_ranks_replay_their_own_rows() {
     let rules = rules(data(true, None, EngramFetch::Uva));
@@ -334,7 +333,7 @@ fn data_parallel_ranks_replay_their_own_rows() {
     assert_eq!(late.rank_batches[0].step(BatchStep::Named(EVERY_ROW)).token_count, 1500);
 }
 
-// ───────────────────────── 数值 ─────────────────────────
+// ───────────────────────── Metrics ─────────────────────────
 
 fn metrics_match(name: &str, cases: Vec<Case>) {
     let mut golden = open_golden(name);
@@ -374,7 +373,7 @@ fn v41_data_parallel_metrics_match() {
     metrics_match("v41_data_parallel_metrics_match", data_parallel_cases());
 }
 
-/// 两边在 profile.db 里缺哪些行（只数不测）。
+/// Which rows profile.db lacks (counted, not measured).
 #[test]
 #[ignore = "同上"]
 fn v41_missing_profile_rows() {
@@ -400,7 +399,7 @@ pub(super) fn median_us(mut evaluate: impl FnMut()) -> f64 {
     samples[samples.len() / 2]
 }
 
-/// 每次求值的中位数时间（release）。
+/// Median time per evaluation (release).
 #[test]
 #[ignore = "计时：同上，加 --release"]
 fn v41_eval_time() {

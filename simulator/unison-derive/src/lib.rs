@@ -1,12 +1,10 @@
-//! DSL 的两个宏。
+//! The DSL's two macros.
 //!
-//! `#[program("stage{}.forward", stage.index)]` 写在方法上：方法体就是一个程序。展开成
-//! `dsl::begin_program(format!(…))`、原方法体、`dsl::end_program()`，返回原方法体的值。
-//! 参数就是 `format!` 的参数，可以引用方法的形参。
+//! `#[program("stage{}.forward", stage.index)]` on a method makes its body a program. It expands to `dsl::begin_program(format!(…))`, the
+//! body and `dsl::end_program()`, and returns the body's value. The arguments are those of `format!` and may use the method's parameters.
 //!
-//! `#[derive(Stash)]` 生成 `dsl::Stash::tensor_ids`：按字段声明顺序把每个字段的 `tensor_ids()` 接起来。
-//! 字段类型要实现 `dsl::Stash`（`Tensor`、`Option<_>`、`Vec<_>` 和其他 derive 了 Stash 的类型）。
-//! 枚举按变体逐个展开。
+//! `#[derive(Stash)]` generates `dsl::Stash::tensor_ids`: the `tensor_ids()` of every field, in declaration order. Field types must
+//! implement `dsl::Stash` (`Tensor`, `Option<_>`, `Vec<_>` and other types that derive Stash). An enum expands per variant.
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};

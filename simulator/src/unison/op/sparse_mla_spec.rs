@@ -1,17 +1,20 @@
-//! 投机验证下的稀疏 MLA + DSA indexer：每个 prefill 请求一次 causal-tail 发射，decode 请求每个带固定 verify 行数。
+//! Sparse MLA + DSA indexer under speculative verify: one causal-tail launch per prefill request; every decode request has a
+//! fixed number of verify rows.
 //!
-//! - cache append：indexer key → L1 `dsa_index_cache_append`，MLA latent → L1 `mla_cache_append`；
-//! - prefill indexer → `dsa_mqa_logits_prefill` + `dsa_topk_prefill`（每个请求各发射一次，求和）；
-//! - decode indexer → `dsa_paged_mqa_logits_decode`（next_n = verify 行数）和 `dsa_persistent_topk_decode`；
-//! - 稀疏 attention：prefill → `dsa_sparse_mla_prefill`，decode → `dsa_sparse_mla_attention`；
-//! - ShardQ 的跨 rank 换分片 → `sparse_mla_shard_q`；
-//! - 选中的请求内下标换成 cache 槽号 → `dsa_sparse_index_remap`；prefill 打分前把分页的 key 收成连续的 → `elementwise`。
+//! - cache append: indexer key → L1 `dsa_index_cache_append`, MLA latent → L1 `mla_cache_append`;
+//! - prefill indexer → `dsa_mqa_logits_prefill` + `dsa_topk_prefill` (one launch each per request, summed);
+//! - decode indexer → `dsa_paged_mqa_logits_decode` (next_n = verify rows) and `dsa_persistent_topk_decode`;
+//! - sparse attention: prefill → `dsa_sparse_mla_prefill`, decode → `dsa_sparse_mla_attention`;
+//! - ShardQ's resharding across ranks → `sparse_mla_shard_q`;
+//! - selected per-request indices to cache slots → `dsa_sparse_index_remap`; gathering the paged keys before prefill scoring →
+//!   `elementwise`.
 //!
-//! 同一次发射，各引擎的对齐用不同的上下文坐标和 cost_log 写法：带 `_with` 的函数让部署选（[`LaunchLog`]、[`DecodeIndexing`]、
-//! [`SparseDecodeContext`]），不带的是投机验证部署的那一种。
+//! Engines are aligned with different context coordinates and cost_log forms for the same launch: the `_with` functions let the deployment
+//! choose ([`LaunchLog`], [`DecodeIndexing`], [`SparseDecodeContext`]); the others use the speculative verify deployment's choice.
 //!
-//! 走哪条路径（哪个 top-k kernel、要不要 ShardQ）和 ShardQ 下每个 rank 分到的 prefill 块都由部署算好：模型用 `dsl::when` 选路径，
-//! 用 `dsl::on_batch` 换到分到的那份批次。这里的 op 只看自己所在批次的请求，没有对应请求的迭代写零。
+//! The deployment decides the path (which top-k kernel, whether to use ShardQ) and each rank's prefill blocks under ShardQ; the
+//! model picks the path with `dsl::when` and switches to its share of the batch with `dsl::on_batch`. The ops here only see their
+//! own batch's requests, and write zero in an iteration without matching ones.
 
 use std::sync::Arc;
 
@@ -29,7 +32,7 @@ use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::math::OpMath;
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
 
-/// 分页 cache 里 indexer key 的物理约定。
+/// The physical layout of indexer keys in the paged cache.
 #[derive(Clone, Copy, Debug)]
 pub struct PagedIndexCache {
     pub block_size: u32,
@@ -39,7 +42,7 @@ pub struct PagedIndexCache {
     pub cache_format: &'static str,
 }
 
-/// DSA indexer 的几何：头数、每头宽、选几个 token、上下文上限。
+/// The DSA indexer's geometry: heads, head width, tokens to select, context limit.
 #[derive(Clone, Debug)]
 pub struct TokenIndexer {
     pub heads: Dim,
@@ -51,26 +54,26 @@ pub struct TokenIndexer {
     pub prefill_budget: Option<VllmPrefillBudget>,
 }
 
-/// 分页 index cache 上的 decode 打分和 top-k 怎么发射、怎么计价。
+/// How decode scoring and top-k on the paged index cache launch and how they are priced.
 #[derive(Clone, Copy, Debug)]
 pub struct DecodeIndexing {
-    /// 每请求几行：普通解码 1，投机验证 draft 数 + 1。
+    /// Rows per request: 1 for plain decode, draft count + 1 for speculative verify.
     pub rows_per_request: u32,
-    /// cache 里一个 key 汇了几个 token；凑满了才有 key，所以 key 数向下取整。
+    /// Tokens pooled into one key in the cache; a key exists only once its pool is full, so the key count rounds down.
     pub tokens_per_key: u32,
-    /// 打分和 top-k 各按哪个上下文计价。
+    /// Which context scoring and top-k are each priced by.
     pub logits_context: DecodeContext,
     pub topk_context: DecodeContext,
-    /// 两个 kernel 各用 L1 的哪组行，和 cache 页怎么放。
+    /// Which group of L1 rows each kernel uses, and how the cache pages are placed.
     pub logits_context_mode: &'static str,
     pub topk_context_mode: &'static str,
     pub page_mapping: &'static str,
 }
 
-/// 长短不一的 decode 上下文折成一个。
+/// Reduces decode contexts of different lengths to one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeContext {
-    /// 平均，向上取整。
+    /// The mean, rounded up.
     Mean,
     Longest,
 }
@@ -84,7 +87,7 @@ impl DecodeContext {
     }
 }
 
-/// 稀疏 MLA 的几何：KV 是每 token 一份 fp8 latent（latent_dim）加 rope key（rope_dim），每行看 selected_k 个 token。
+/// Sparse MLA's geometry: per token, the KV is one fp8 latent (latent_dim) plus a rope key (rope_dim); each row reads selected_k tokens.
 #[derive(Clone, Debug)]
 pub struct SparseLatentAttention {
     pub latent_dim: Dim,
@@ -94,21 +97,21 @@ pub struct SparseLatentAttention {
     pub max_model_len: u32,
 }
 
-/// 每个 prefill 请求各发射一次的 slot 在 cost_log 里记什么（不影响计价）。
+/// What a slot that launches once per prefill request writes to cost_log (does not affect the price).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchLog {
-    /// 第一次发射的形状。
+    /// The shape of the first launch.
     First,
-    /// 每次发射的 (query, key)。
+    /// Every launch's (query, key).
     All,
 }
 
-/// 稀疏 MLA decode 一次发射的 cache 坐标，和 cost_log 里记的东西。
+/// The cache coordinate of a sparse MLA decode launch, and what cost_log records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SparseDecodeContext {
-    /// 各请求上下文之和。
+    /// The sum of the requests' contexts.
     Total,
-    /// 等效的单一上下文：平均加平均绝对偏差（四舍五入）；cost_log 记每个请求的上下文。
+    /// One equivalent context: the mean plus the mean absolute deviation (rounded); cost_log records each request's context.
     MeanPlusDeviation,
 }
 
@@ -116,7 +119,7 @@ const INDEX_DTYPE: &str = "int32";
 const RECENT_CONTIGUOUS: &str = "recent_contiguous";
 const PAGED_LATENT_ROPE_LAYOUT: &str = "hnd_paged_mqa_fp8_latent_rope";
 
-/// 稀疏 attention 的 kernel 直接拿 query 和 cache 相乘，两者精度相同；精度决定 cache 的布局。
+/// The sparse attention kernel multiplies query with the cache directly, so both have the same precision, which decides the cache layout.
 fn latent_cache_layout(query_dtype: DType) -> &'static str {
     match query_dtype {
         DType::Fp8E4m3 => PAGED_LATENT_ROPE_LAYOUT,
@@ -125,7 +128,7 @@ fn latent_cache_layout(query_dtype: DType) -> &'static str {
     }
 }
 
-/// 各请求上下文的平均加平均绝对偏差，四舍五入。没有 decode 请求时为 0。
+/// The mean of the requests' contexts plus the mean absolute deviation, rounded; 0 without decode requests.
 fn mean_plus_deviation_context(batch: &IterationBatch) -> u32 {
     if batch.decode_requests.is_empty() {
         return 0;
@@ -136,19 +139,19 @@ fn mean_plus_deviation_context(batch: &IterationBatch) -> u32 {
     (mean + deviation).round() as u32
 }
 
-/// decode 请求的平均上下文，上取整。没有 decode 请求时为 0。
+/// The decode requests' mean context, rounded up; 0 without decode requests.
 fn mean_context(batch: &IterationBatch) -> u32 {
     decode_context_sum(batch).div_ceil(u64::from(batch.decode_request_count().max(1))) as u32
 }
 
-/// decode 请求上下文长度的和。
+/// The sum of the decode requests' context lengths.
 fn decode_context_sum(batch: &IterationBatch) -> u64 {
     batch.decode_requests.iter().map(|request| u64::from(request.kv_len)).sum()
 }
 
 // ───────────────────────── cache append ─────────────────────────
 
-/// 新 token 的 indexer key [rows, index_dim] 写进分页 cache（cache 不是 DSL 的张量，没有输出）。
+/// Writes the new tokens' indexer keys [rows, index_dim] to the paged cache (the cache is not a DSL tensor, so there is no output).
 pub fn dsa_index_cache_append(name: &str, index_key: Tensor, cache: PagedIndexCache) {
     let key_info = dsl::tensor_info(index_key);
     let op_description = DsaIndexCacheAppendOpDescription {
@@ -200,7 +203,7 @@ impl BuiltOp for BuiltDsaIndexCacheAppendOp {
     }
 }
 
-/// 新 token 的 MLA latent [rows, kv_lora_rank] 和 rope key [rows, rope_dim] 写进分页 cache（没有输出）。
+/// Writes the new tokens' MLA latents [rows, kv_lora_rank] and rope keys [rows, rope_dim] to the paged cache (no output).
 pub fn mla_cache_append(name: &str, latent: Tensor, rope_key: Tensor, kv_dtype: DType, block_size: u32, cache_format: &str) {
     let latent_info = dsl::tensor_info(latent);
     let op_description = MlaCacheAppendOpDescription {
@@ -271,9 +274,11 @@ fn prefill_launch_log(launches: &[PrefillChunk]) -> DsaIndexerPrefillLog {
     DsaIndexerPrefillLog { prefill_query_key_pairs: launches.iter().map(|launch| (launch.rows, launch.keys)).collect() }
 }
 
-/// prefill 打分之前把每个请求分散在 cache 页里的 key 收成连续的一段：每个请求一次发射，行数是它的上下文长度，各次相加。
+/// Before prefill scoring, gathers each request's keys from scattered cache pages into contiguous storage: one launch per request
+/// over its context length in rows, summed.
 /// With a logits budget it runs once per request pack, before the pack's first slice.
-/// 每行读 fp8 key、它的 fp32 scale 和一个 4 字节槽号，写 key 和 scale（cache 不是 DSL 的张量，没有输入输出）。
+/// Per row it reads the fp8 key, its fp32 scale and a 4-byte slot index, and writes key and scale (the cache is not a DSL tensor:
+/// no inputs or outputs).
 pub fn gather_prefill_index_keys(name: &str, indexer: &TokenIndexer) {
     let key_row_bytes = indexer.head_dim.clone() * indexer.cache.cache_dtype.size_bytes() + DType::Fp32.size_bytes();
     let op_description = GatherPrefillIndexKeysOpDescription {
@@ -324,13 +329,14 @@ impl BuiltOp for BuiltGatherPrefillIndexKeysOp {
     }
 }
 
-/// prefill 的 indexer 打分：每个请求一次发射，append 行对整个上下文（causal tail），各次相加。返回 logits [rows, max_model_len]。
+/// Prefill indexer scoring: one launch per request, its appended rows against the whole context (causal tail), summed. Returns
+/// logits [rows, max_model_len].
 /// A logits budget ([`TokenIndexer::prefill_budget`]) packs and slices these launches and the top-k's.
 pub fn causal_tail_mqa_logits(name: &str, query: Tensor, weights: Tensor, indexer: &TokenIndexer) -> Tensor {
     causal_tail_mqa_logits_with(name, query, weights, indexer, LaunchLog::First)
 }
 
-/// 同 [`causal_tail_mqa_logits`]，cost_log 的写法由部署定。
+/// [`causal_tail_mqa_logits`] with the cost_log form chosen by the deployment.
 pub fn causal_tail_mqa_logits_with(name: &str, query: Tensor, weights: Tensor, indexer: &TokenIndexer, log: LaunchLog) -> Tensor {
     let op_description = CausalTailLogitsPrefillOpDescription {
         config: DsaMqaLogitsPrefillKernelConfig {
@@ -397,13 +403,13 @@ impl BuiltOp for BuiltCausalTailLogitsPrefillOp {
     }
 }
 
-/// prefill 的 top-k：每个请求一次发射，各次相加。选中的 token 下标写进 indices（[rows, top_k]，int32，借 Fp32 表示 4 字节）：整批的下标缓冲里
-/// 这些行。
+/// Prefill top-k: one launch per request, summed. Writes the selected token indices to these rows of the batch's index buffer,
+/// indices ([rows, top_k], int32, held as Fp32 for their 4 bytes).
 pub fn causal_tail_topk(name: &str, logits: Tensor, indices: Tensor, indexer: &TokenIndexer) {
     causal_tail_topk_with(name, logits, indices, indexer, LaunchLog::First)
 }
 
-/// 同 [`causal_tail_topk`]，cost_log 的写法由部署定。
+/// [`causal_tail_topk`] with the cost_log form chosen by the deployment.
 pub fn causal_tail_topk_with(name: &str, logits: Tensor, indices: Tensor, indexer: &TokenIndexer, log: LaunchLog) {
     assert_eq!((indices.last_dim().get(), indices.dtype()), (indexer.top_k, DType::Fp32), "{name}: 下标缓冲应是 [rows, top_k]，每个 4 字节");
     let op_description = CausalTailTopkPrefillOpDescription {
@@ -481,9 +487,10 @@ fn logits_output(name: &str, query: Tensor, indexer: &TokenIndexer, tokens_per_k
     NewOutput { name: format!("{name}.logits"), shape: vec![dsl::tensor_info(query).shape[0].clone(), Extent::Fixed(keys)], dtype: DType::Fp32 }
 }
 
-// ───────────────────────── decode indexer（投机验证）─────────────────────────
+// ───────────────────────── Decode indexer (speculative verify) ─────────────────────────
 
-/// decode 请求的 indexer 打分：一次发射，每请求 rows_per_request 行（next_n），长短不一的上下文按 decode.logits_context 折成一个。没有 decode 时不发射。
+/// The decode requests' indexer scoring in one launch: rows_per_request rows (next_n) per request, contexts of different lengths
+/// reduced to one by decode.logits_context. Does not launch without decode.
 pub fn paged_index_logits_decode(name: &str, query: Tensor, weights: Tensor, indexer: &TokenIndexer, decode: &DecodeIndexing) -> Tensor {
     let op_description = PagedIndexLogitsDecodeOpDescription {
         config: DsaPagedMqaLogitsDecodeKernelConfig {
@@ -549,9 +556,9 @@ impl BuiltOp for BuiltPagedIndexLogitsDecodeOp {
     }
 }
 
-/// decode 请求的 top-k：一次发射，每请求 rows_per_request 行。引擎按行数和 graph 模式
-/// 换 kernel 实现，每种实现一个调用、各在自己的 `dsl::when` 里，backend 由部署按调用名给。结果写进 indices（和 [`causal_tail_topk`]
-/// 的输出里 decode 的行）。
+/// The decode requests' top-k in one launch, rows_per_request rows per request. The engine switches kernels by row count and
+/// graph mode; each kernel has its own call in its own `dsl::when`, and the deployment sets the backend by call name. Writes the
+/// decode rows of indices, the buffer [`causal_tail_topk`] also writes.
 pub fn paged_index_topk_decode(name: &str, logits: Tensor, indices: Tensor, indexer: &TokenIndexer, decode: &DecodeIndexing) {
     let op_description = PagedIndexTopkDecodeOpDescription {
         config: DsaPersistentTopkDecodeKernelConfig {
@@ -610,9 +617,9 @@ impl BuiltOp for BuiltPagedIndexTopkDecodeOp {
     }
 }
 
-// ───────────────────────── 稀疏 attention ─────────────────────────
+// ───────────────────────── Sparse attention ─────────────────────────
 
-/// query: [rows, heads·(latent + rope)] fp8 或 bf16。检查宽度，返回张量信息。
+/// query: [rows, heads·(latent + rope)] in fp8 or bf16. Checks the width and returns the tensor info.
 fn check_query(name: &str, query: Tensor, heads: &Dim, attention: &SparseLatentAttention) -> dsl::TensorInfo {
     let query_info = dsl::tensor_info(query);
     assert_eq!(query_info.last_fixed_dimension().get(), heads.get() * (attention.latent_dim.get() + attention.rope_dim.get()),
@@ -620,8 +627,8 @@ fn check_query(name: &str, query: Tensor, heads: &Dim, attention: &SparseLatentA
     query_info
 }
 
-/// prefill 请求的稀疏 MLA，一次发射带全部 (append, 上下文)。返回 [rows, heads·latent] bf16；decode 的行由
-/// [`sparse_mla_spec_verify`] 写进同一个输出。
+/// The prefill requests' sparse MLA, one launch with every (append, context). Returns [rows, heads·latent] bf16; [`sparse_mla_spec_verify`]
+/// writes the decode rows of the same output.
 pub fn sparse_mla_prefill(name: &str, query: Tensor, indices: Tensor, heads: Dim, attention: &SparseLatentAttention) -> Tensor {
     let query_info = check_query(name, query, &heads, attention);
     let op_description = SparseMlaPrefillOpDescription {
@@ -705,7 +712,8 @@ fn sparse_attention_config(query_info: &dsl::TensorInfo, heads: Dim, attention: 
     }
 }
 
-/// prefill 请求的稀疏 MLA，每个请求一次发射（causal tail，和 decode 同一个 kernel），各次相加。输出同 [`sparse_mla_prefill`]。
+/// The prefill requests' sparse MLA, one launch per request (causal tail, the same kernel as decode), summed. Output as in
+/// [`sparse_mla_prefill`].
 pub fn sparse_mla_causal_tail_prefill(name: &str, query: Tensor, indices: Tensor, heads: Dim, attention: &SparseLatentAttention) -> Tensor {
     let query_info = check_query(name, query, &heads, attention);
     let output = NewOutput { name: format!("{name}.output"), shape: vec![query_info.shape[0].clone(), Extent::Fixed(heads.clone() * attention.latent_dim.clone())], dtype: DType::Bf16 };
@@ -748,12 +756,13 @@ impl BuiltOp for BuiltSparseMlaCausalTailPrefillOp {
     }
 }
 
-/// decode 请求的稀疏 MLA，一次发射：每请求 verify_width 行，每行按自己位置的上下文取有效 token 数。结果写进 output。
+/// The decode requests' sparse MLA in one launch: verify_width rows per request, each with the valid token count of its own
+/// position's context. Writes output.
 pub fn sparse_mla_spec_verify(name: &str, query: Tensor, indices: Tensor, output: Tensor, heads: Dim, attention: &SparseLatentAttention, verify_width: u32) {
     sparse_mla_spec_verify_with(name, query, indices, output, heads, attention, verify_width, SparseDecodeContext::Total);
 }
 
-/// 同 [`sparse_mla_spec_verify`]，cache 坐标由部署定。
+/// [`sparse_mla_spec_verify`] with the cache coordinate chosen by the deployment.
 #[allow(clippy::too_many_arguments)]
 pub fn sparse_mla_spec_verify_with(name: &str, query: Tensor, indices: Tensor, output: Tensor, heads: Dim, attention: &SparseLatentAttention, verify_width: u32,
     context: SparseDecodeContext) {
@@ -812,10 +821,10 @@ impl BuiltOp for BuiltSparseMlaSpecVerifyOp {
     }
 }
 
-// ───────────────────────── 下标换槽号 ─────────────────────────
+// ───────────────────────── Indices to cache slots ─────────────────────────
 
-/// 选中的请求内 token 下标 [rows, k] 经每个请求的页表换成 cache 槽号，顺便数出每行有效的个数。每行有效的个数是它的因果位置
-/// （上限 k）；decode 请求每个 verify_width 行，结尾在它的上下文。返回槽号 [rows, k]。
+/// Maps the selected per-request token indices [rows, k] to cache slots through each request's page table and counts the valid ones per
+/// row: a row's causal position, at most k. A decode request has verify_width rows ending at its context. Returns the slots [rows, k].
 pub fn sparse_index_remap(name: &str, indices: Tensor, max_model_len: u32, cache_block_size: u32, verify_width: u32) -> Tensor {
     let indices_info = dsl::tensor_info(indices);
     let selected_k = indices_info.last_fixed_dimension().get();
@@ -862,10 +871,10 @@ struct BuiltSparseIndexRemapOp {
     verify_width: u32,
 }
 
-/// 结尾在 context 的 rows 行，每行 min(因果位置, cap) 之和。
+/// The sum of min(causal position, cap) over `rows` rows ending at context.
 fn capped_span_total(rows: u32, context: u32, cap: u32) -> u64 {
     let (first, last, cap) = (u64::from(context - rows) + 1, u64::from(context), u64::from(cap));
-    // 因果位置不超过 cap 的行是等差数列，其余每行 cap。
+    // Rows with a causal position up to cap form an arithmetic series; every other row counts cap.
     let ramp_end = last.min(cap).max(first - 1);
     (first + ramp_end) * (ramp_end + 1 - first) / 2 + (last - ramp_end) * cap
 }
@@ -886,18 +895,18 @@ impl BuiltOp for BuiltSparseIndexRemapOp {
 
 // ───────────────────────── ShardQ ─────────────────────────
 
-/// ShardQ 的一次跨 rank 换分片（all-to-all）。
+/// One ShardQ resharding across ranks (all-to-all).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryShardExchange {
-    /// 按头分片的 query [T, heads/tp, 宽] → 按 token 分片、头齐全 [T/tp, heads, 宽]。
+    /// query sharded by head [T, heads/tp, width] → sharded by token with all heads [T/tp, heads, width].
     HeadsToTokens,
-    /// attention 输出换回按头分片。
+    /// Attention output back to sharding by head.
     TokensToHeads,
 }
 
-/// 换分片。heads_per_rank 是按头分片时每个 rank 的头数；全组换的 token 数是 exchanged_tokens；output_rows 是换完之后
-/// 这个 rank 的行数，output_heads 是换完之后它的头数。
+/// Resharding. heads_per_rank is a rank's head count when sharded by head; the whole group exchanges exchanged_tokens tokens;
+/// afterwards this rank has output_rows rows and output_heads heads.
 pub fn sparse_mla_shard_exchange(name: &str, input: Tensor, exchange: QueryShardExchange, rank_count: u32, heads_per_rank: Dim, head_width: Dim,
     exchanged_tokens: RowCountSource, output_rows: RowCountSource) -> Tensor {
     let input_info = dsl::tensor_info(input);

@@ -1,5 +1,5 @@
-//! 部署：从一次迭代的输入构造 forward 用的各份批次。引擎规则（graph 补齐、按 TP 均分、走哪个 top-k kernel、要不要 ShardQ、
-//! draft 的批次）都在这里，规则和原 arch 的 `normalize`、`worklet/kimi_k31_local.rs` 的 eval 相同。
+//! Builds the batches `forward` runs on from one iteration's input. The engine rules are all here: graph padding, the even split over TP
+//! ranks, which top-k kernel runs, whether ShardQ applies, the draft's batch.
 
 use crate::contract::{SpeculativeArchGroupInput, SpeculativeArchInput};
 use crate::unison::model::kimi_k31::config::{KimiDsparkCfg, KimiK31ModelCfg, KimiK31Parallel, SHARED_STREAM_TOKENS};
@@ -7,23 +7,23 @@ use crate::timing::kernels::sparse_indexer_topk::COOPERATIVE_MAX_ROWS;
 use crate::unison::batch::{fits_capture, BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use crate::unison::model::query_shard::QueryShardRule;
 
-/// 每个 DP 组一份：token_count 是真实行，padded_token_count 是进 attention 的行（补齐、按 TP 取整之后）。
+/// One per DP group: token_count is the real rows, padded_token_count the rows that enter attention (padded, then rounded up to TP).
 pub const ATTENTION_GROUPS: &str = "attention_groups";
-/// 一个 DP 组内每个 TP rank 一份（序列并行；各组补齐到同样的行数，所以只需一份划分）。
+/// One per TP rank of a DP group (sequence parallel; all groups pad to the same rows, so one partition serves them all).
 pub const TENSOR_PARALLEL_RANKS: &str = "tensor_parallel_ranks";
-/// 每个 EP rank 一份（序列并行）。
+/// One per EP rank (sequence parallel).
 pub const EXPERT_RANKS: &str = "expert_ranks";
-/// 每个 DP 组一份 draft 批次。
+/// One draft batch per DP group.
 pub const DRAFT: &str = "draft";
-/// DP 组批次里：这个 rank 分到的 prefill 块（没有 ShardQ 时就是组里的全部 prefill 块），和这一迭代走不走 ShardQ。
+/// In a DP group's batch: the prefill chunks this rank gets (all of the group's without ShardQ), and whether the iteration uses ShardQ.
 pub use crate::unison::model::query_shard::{shard_q, PREFILL_SHARE};
 
-/// DP 组批次里的行数。
+/// Row counts in a DP group's batch.
 pub const PREFILL_TOKENS: RowCountSource = RowCountSource::Named("prefill_tokens");
 pub const PREFILL_REQUESTS: RowCountSource = RowCountSource::Named("prefill_requests");
-/// 要算 logits 的行：全部 verify 行，加每个 prefill 块一行。
+/// Rows that need logits: every verify row, plus one per prefill chunk.
 pub const LOGITS_ROWS: RowCountSource = RowCountSource::Named("logits_rows");
-/// draft 批次里的行数：这一步目标模型新算的行（要写进 draft 的 KV），以及它加上 draft 块的行。
+/// In the draft batch: rows the target computed in this step (written to the draft's KV), and those plus the draft block's rows.
 pub const CONTEXT_ROWS: RowCountSource = RowCountSource::Named("context_rows");
 pub const CONTEXT_AND_BLOCK_ROWS: RowCountSource = RowCountSource::Named("context_and_block_rows");
 /// Row counts the batches built here give (some only the named batch they are counted on).
@@ -36,7 +36,7 @@ const COOPERATIVE_TOPK: &str = "cooperative_topk";
 const PERSISTENT_TOPK: &str = "persistent_topk";
 const GRAPH_TOPK: &str = "graph_topk";
 
-/// 共享专家在 aux stream 上和 routed 一路并行（行数不超过 [`SHARED_STREAM_TOKENS`]）。
+/// The shared experts run on the aux stream beside the routed experts (at most [`SHARED_STREAM_TOKENS`] rows).
 pub fn shared_experts_on_aux_stream() -> BatchPredicate {
     BatchPredicate::flag(SHARED_EXPERTS_ON_AUX_STREAM)
 }
@@ -57,18 +57,18 @@ pub fn has_rows(row_count_source: RowCountSource) -> BatchPredicate {
     BatchPredicate::row_count_at_most(row_count_source, 0).negated()
 }
 
-/// 构造批次要用的部署参数。
+/// Deployment parameters the batches are built from.
 pub struct BatchRules {
     pub tp_size: u32,
     pub dp_size: u32,
     pub draft_tokens: u32,
     pub max_model_len: u32,
-    /// 升序、无重复。
+    /// Ascending, no duplicates.
     pub capture_sizes: Vec<u32>,
     pub index_topk: u32,
-    /// `attention_config.sparse_mla_shard_q_min_tokens`。
+    /// `attention_config.sparse_mla_shard_q_min_tokens`.
     pub shard_q_min_tokens: u32,
-    /// draft 每个请求的块长。
+    /// The draft's block length per request.
     pub draft_block: u32,
 }
 
@@ -89,12 +89,12 @@ impl BatchRules {
         }
     }
 
-    /// 引擎每个 decode 请求发射的行数；请求实际验证的行更少时，按请求发射的 kernel 仍是这么多行。
+    /// Rows the engine launches per decode request; kernels launched per request keep this width even when a request verifies fewer rows.
     pub fn verify_width(&self) -> u32 {
         self.draft_tokens + 1
     }
 
-    /// 检查输入并构造这一次迭代的批次。
+    /// Checks the input and builds this iteration's batch.
     pub fn iteration_batch(&self, input: &SpeculativeArchInput) -> Result<IterationBatch, String> {
         if input.draft_tokens != self.draft_tokens {
             return Err(format!("built for {} draft tokens, got {}", self.draft_tokens, input.draft_tokens));
@@ -108,15 +108,15 @@ impl BatchRules {
         if input.groups.iter().all(|group| group.batch_tokens == 0) {
             return Err("an iteration must carry at least one token".into());
         }
-        // 各组补齐到最忙那组的图尺寸；超过最大捕获尺寸时用真实行。
+        // Every group pads to the busiest group's capture size; above the largest capture size, the busiest group's real rows are used.
         let padded_rows = input.groups.iter()
             .map(|group| IterationBatch { token_count: group.batch_tokens, ..Default::default() }.with_graph_padding(&self.capture_sizes).padded_token_count)
             .max().unwrap_or(0);
-        // 序列并行把一组的行均分到 TP 个 rank；纯 TP 时每个 rank 都有全部行。
+        // Sequence parallelism splits a group's rows evenly over the TP ranks; with TP only, every rank has all the rows.
         let sequence_parallel = self.dp_size > 1;
         let group_rows = if sequence_parallel { padded_rows.div_ceil(self.tp_size) * self.tp_size } else { padded_rows };
         let rows_per_gpu = if sequence_parallel { group_rows / self.tp_size } else { group_rows };
-        // 有一组带 prefill，所有组都走分段的图、attention eager。
+        // If one group has prefill, every group runs the piecewise graph with eager attention.
         let replays_full_graph = input.groups.iter()
             .all(|group| group.prefill_chunk_pairs.is_empty() && fits_capture(&self.capture_sizes, group.batch_tokens));
 
@@ -162,7 +162,7 @@ impl BatchRules {
         batch.replays_full_graph = replays_full_graph;
         let prefill_tokens = batch.prefill_token_count();
         let prefill_requests = batch.prefill_chunk_pairs.len() as u32;
-        // vLLM `indexer_topk.py`：按发射的 verify 行数选 kernel；图里重放的 persistent top-k 是捕获时的 max_seq_len。
+        // vLLM `indexer_topk.py` picks the kernel by launched verify rows; a graph replays persistent top-k at its capture's max_seq_len.
         let verify_rows = batch.decode_request_count() * self.verify_width();
         let above_cooperative = verify_rows > COOPERATIVE_MAX_ROWS;
         let logits_rows = batch.decode_row_count() + prefill_requests;
@@ -175,7 +175,7 @@ impl BatchRules {
             .with_flag(GRAPH_TOPK, above_cooperative && replays_full_graph)
     }
 
-    /// 每个请求（prefill 的也算）draft 一整块；kv_len 是这一步之后目标模型的上下文。
+    /// Every request, prefill requests too, drafts a whole block; kv_len is the target's context after this step.
     fn draft_batch(&self, group: &SpeculativeArchGroupInput) -> IterationBatch {
         let contexts = group.prefill_chunk_pairs.iter().map(|&(prefix_tokens, appended_tokens)| prefix_tokens + appended_tokens)
             .chain(group.decode_requests.iter().map(|request| request.kv_len));
@@ -188,7 +188,8 @@ impl BatchRules {
     }
 }
 
-/// 一种 rank 划分。只有 `rank_batches` 有意义：各份共用同一批 token，加起来不是整个迭代的行数，所以不用 `from_rank_batches` 求和。
+/// One way to split the rows over ranks. Only `rank_batches` is meaningful: the parts share the same tokens and do not add up to the
+/// iteration's rows, so `from_rank_batches`, which sums them, is not used.
 fn partition(rank_batches: Vec<IterationBatch>) -> IterationBatch {
     IterationBatch { rank_batches, ..Default::default() }
 }

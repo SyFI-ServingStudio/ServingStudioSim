@@ -1,9 +1,9 @@
-//! `rms_norm_backward`：RMSNorm 的反向。读 output_grad[m, hidden]、forward 的 input[m, hidden]、weight[hidden] 和 forward
-//! 存下的 rstd[m]（fp32），写 input_grad[m, hidden]，并把 weight_grad[hidden] 累加进 fp32（Transformer Engine 的
-//! `rmsnorm_bwd`，按 token 分块归约 weight_grad）。
+//! `rms_norm_backward`: RMSNorm backward. Reads output_grad[m, hidden], the forward's input[m, hidden], weight[hidden] and
+//! saved rstd[m] (fp32); writes input_grad[m, hidden] and accumulates weight_grad[hidden] in fp32 (Transformer Engine's
+//! `rmsnorm_bwd`, which reduces weight_grad over blocks of tokens).
 //!
-//! 训练 kernel，Rust 侧先定契约：Python 的 `RmsNormBackwardArgs` 以后照这里的 payload 字段（backend, m, hidden, dtype）实现。
-//! 形状参数与 forward 的 `rms_norm` 相同，所以 Config / sweep 照抄它。
+//! The payload fields (backend, m, hidden, dtype) match the Python `RmsNormBackwardArgs`. The shape parameters are those of
+//! the forward's `rms_norm`, so the Config and sweep are the same.
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::CacheKind;
@@ -23,7 +23,7 @@ pub struct RmsNormBackwardKernelConfig {
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
 pub struct RmsNormBackwardKernelInput {
-    /// token 数。
+    /// Token count.
     pub m: u32,
 }
 
@@ -75,7 +75,7 @@ mod tests {
         assert_eq!(grid.axes()[0].len(), 63);
     }
 
-    /// 线上字段是给 Python `RmsNormBackwardArgs` 的契约。
+    /// These payload fields are the contract with the Python `RmsNormBackwardArgs`.
     #[test]
     fn enumerate_emits_contract_fields() {
         let config = config();

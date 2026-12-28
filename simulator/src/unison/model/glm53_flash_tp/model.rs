@@ -1,16 +1,14 @@
-//! GLM-5.3-Flash（FP8 block 或 NVFP4 checkpoint）在 vLLM 上的一个 TP 组：`arch/glm53_flash_vllm_fp8_kda_dsa_moe.rs`
-//! 的 DSL 版本，建模逐项照搬（vLLM 源码出处见原 arch 的文档）。
+//! GLM-5.3-Flash (FP8 block or NVFP4 checkpoint) on vLLM, one TP group.
 //!
-//! - attention、dense FFN 和共享专家按 TP 切；routed experts 在 EP 开时每 rank 拿 experts/tp 个完整专家，
-//!   关时每 rank 拿全部专家、intermediate/tp 宽（MoE TP）。
-//! - 每个子层以 TP all-reduce 结束（FlashInfer workspace 放得下时 fused，否则 NCCL）。
-//! - 残差流是 4 路 mHC：第 0 层的 attention 前是 mhc_pre，之后每个子层边界是一个 fused post+pre，
-//!   最后一个 post 单独跑，再做 hc_contract mean 和 final RMSNorm。
-//! - CUDA graph 之内的 kernel 按补齐后的行数（`RowCountSource::PaddedTokens`）发射；attention 在 graph 外，读真实行。
-//! - lm_head 只算每个请求的最后一个 token，vocab 按 TP 切；切了就再 all-gather 成完整的 logits。引擎每步开头给 attention 建元数据的几个小 kernel 不计。
-//!
-//! 与原 arch 的结构差别：只有相邻的同构层折叠成 `Scale`（原 arch 把不相邻的同构层也归成一组），
-//! 所以 slot 数和名字不同，总和与每个 kernel 的计价相同。
+//! - Attention, dense FFN and shared expert are split by TP. With EP each rank has experts/tp whole routed experts; without it each rank
+//!   has all experts at width intermediate/tp (MoE TP).
+//! - Every sublayer ends in a TP all-reduce (fused when it fits FlashInfer's workspace, otherwise NCCL).
+//! - The residual stream is 4-wide mHC: mhc_pre before layer 0's attention, then one fused post + pre at every sublayer boundary; the last
+//!   post runs alone, followed by the hc_contract mean and the final RMSNorm.
+//! - Kernels inside the CUDA graph launch with the padded rows (`RowCountSource::PaddedTokens`); attention is outside it and reads the real
+//!   rows.
+//! - lm_head computes only each request's last token, with the vocab split by TP; if split, an all-gather gives the full logits. The few
+//!   small kernels that build attention's metadata at the start of each engine step are not priced.
 
 use std::ops::Range;
 
@@ -44,13 +42,13 @@ use super::dsa::{DsaAttentionBlock, DsaKernelPath, PrefillQuerySharding, ShortPr
 use super::ffn::{MlpBlock, MoeBlock, MoeKernelPath, MoePartition, WeightPrecision, SCALE_TRANSPOSE_CALL};
 use super::kda::KdaAttentionBlock;
 
-/// 部署：每个 kernel 的默认候选 backend（与原 arch 的常量相同）。
+/// Deployment: each kernel's default candidate backends.
 #[cfg(test)]
 fn backend_defaults(quant: Glm53FlashQuant) -> BackendDefaults {
     backend_defaults_for(quant, Some(&DsaKernelPath::default()))
 }
 
-/// dsa：这个程序里的 DSA 层怎么跑，没有 DSA 层时是 None。
+/// dsa: how this program's DSA layers run; None if it has none.
 pub(super) fn backend_defaults_for(quant: Glm53FlashQuant, dsa: Option<&DsaKernelPath>) -> BackendDefaults {
     let defaults = backend_defaults_by_kind(quant);
     match dsa {
@@ -59,7 +57,8 @@ pub(super) fn backend_defaults_for(quant: Glm53FlashQuant, dsa: Option<&DsaKerne
     }
 }
 
-/// 只属于 DSA 层的按调用名条目：没有 DSA 层的程序（单独一层 KDA）不能带，编译会拒绝录制里没有的调用名。
+/// Per-call entries of the DSA layers. A program without them (a single KDA layer) must leave these out: compilation rejects call names
+/// that are not in the recording.
 fn with_dsa_call_backends(defaults: BackendDefaults, dsa: &DsaKernelPath) -> BackendDefaults {
     let defaults = defaults.call("dsa.q_absorb", &["torch_mla_q_absorb_no_rope"]).call("dsa.v_up", &["torch_mla_v_up_unpadded"]);
     let defaults = dsa.eager_torch_calls().into_iter().fold(defaults, |defaults, call| defaults.call(call, EAGER_TORCH_BACKENDS));
@@ -70,21 +69,22 @@ fn with_dsa_call_backends(defaults: BackendDefaults, dsa: &DsaKernelPath) -> Bac
     if dsa.short_prefill_attention == ShortPrefillAttention::SparseSelected {
         return defaults;
     }
-    // 普通 attention 那条路的 kernel：名字照 vLLM 用的实现取，profile.db 还没有它们的行。
+    // Kernels of the dense attention path: named after the implementations vLLM uses; profile.db has no rows for them yet.
     defaults.kind::<ContiguousVarlenAttentionSpec>(&["vllm_fa4"]).kind::<MlaCacheGatherDequantSpec>(&["vllm_cuda"]).kind::<AttentionStateMergeSpec>(&["vllm_triton"])
 }
 
-/// 一层里各段走哪种实现。`Default` 是手写 arch 的那一套。
+/// The implementation of each part of a layer. `Default` is the aligned vLLM deployment.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KernelPaths {
     pub moe: MoeKernelPath,
     pub dsa: DsaKernelPath,
 }
 
-/// all-gather 之后把 logits 拷成每行连续的那次调用。
+/// The call that copies the logits into contiguous rows after the all-gather.
 const LOGITS_LAYOUT_COPY_CALL: &str = "logits_layout_copy";
 
-/// 几次 torch 的跨步拷贝。scale 的转置只有 FP8 专家、量化没有直接写成转置布局的程序才录；logits 的拷贝只有切了词表、含 lm_head 的程序才录。
+/// Torch's strided copies. The scale transpose is recorded only for FP8 experts whose quantization does not write the transposed layout,
+/// the logits copy only in programs that have lm_head and split the vocab.
 pub(crate) fn with_strided_copy_backends(defaults: BackendDefaults, recording: &Recording) -> BackendDefaults {
     [SCALE_TRANSPOSE_CALL, LOGITS_LAYOUT_COPY_CALL].into_iter()
         .filter(|copy| recording.calls.iter().any(|call| call.name == *copy))
@@ -114,13 +114,13 @@ fn backend_defaults_by_kind(quant: Glm53FlashQuant) -> BackendDefaults {
         .kind::<MhcFusedPostPreRmsNormSpec>(&["vllm_tilelang"])
         .kind::<AllReduceFusionSpec>(&["flashinfer_mnnvl"])
         .kind::<AllReduceSpec>(&["nccl"])
-        // DSA 子层（值照 `arch/glm53_flash_vllm_fp8_kda_dsa_moe.rs` 的常量）。
+        // The DSA sublayer.
         .kind::<QKvRmsNormSpec>(&["vllm_triton"])
         .kind::<DsaPagedMqaLogitsDecodeSpec>(&["deepgemm_fp8"])
         .kind::<DsaPersistentTopkDecodeSpec>(&["vllm_cuda"])
-        // vLLM fork 的 `fp8_fp4_mqa_logits` 就是 DeepGEMM 的 `sm100_mqa_logits`。
+        // `fp8_fp4_mqa_logits` in the vLLM fork is DeepGEMM's `sm100_mqa_logits`.
         .kind::<DsaMqaLogitsPrefillSpec>(&["deepgemm_fp8"])
-        // vLLM 的 `top_k_per_row_prefill`。
+        // vLLM's `top_k_per_row_prefill`.
         .kind::<DsaTopkPrefillSpec>(&["vllm_cuda"])
         .kind::<DsaSparseMlaAttentionSpec>(&["flashinfer_trtllm_fp8"])
         .kind::<MlaCacheAppendSpec>(&["vllm_cuda"])
@@ -128,16 +128,16 @@ fn backend_defaults_by_kind(quant: Glm53FlashQuant) -> BackendDefaults {
         .kind::<HadamardFp8QuantSpec>(&["vllm_triton"])
         .kind::<StaticFp8QuantSpec>(&["vllm_cuda"])
         .kind::<DsaPooledIndexCacheUpdateSpec>(&["vllm_fork_triton"])
-        // KDA 的输出 norm（FLA 的 `rms_norm_gated(activation="sigmoid")`）。
+        // KDA's output norm (FLA's `rms_norm_gated(activation="sigmoid")`).
         .kind::<SigmoidGatedRmsNormSpec>(&["vllm_fla_triton"])
 }
 
-/// vLLM 的 `mhc_fused_post_pre_tilelang` 没有传 `reuse_residual`，`mhc_post_tilelang` 总是新开输出。
+/// vLLM's `mhc_fused_post_pre_tilelang` does not pass `reuse_residual`, and `mhc_post_tilelang` always allocates its output.
 pub(crate) const MHC_STREAM_UPDATE: StreamUpdate = StreamUpdate::NewTensor;
 
 const TENSOR_PARALLEL_FABRIC: Fabric = Fabric::Nvlink;
 
-// ───────────────────────── 层 ─────────────────────────
+// ───────────────────────── Layers ─────────────────────────
 
 enum Attention {
     Kda(KdaAttentionBlock),
@@ -156,23 +156,23 @@ struct DecoderLayerBlock {
     ffn: Ffn,
 }
 
-/// 上一个子层留给下一个 mHC 边界的东西。
+/// What a sublayer leaves for the next mHC boundary.
 #[derive(Clone, Copy)]
 struct PendingPost {
-    /// 上一个子层的输出 [PaddedTokens, hidden]，还没写回流。
+    /// The previous sublayer's output [PaddedTokens, hidden], not yet written back to the stream.
     output: Tensor,
-    /// 上一个 pre 算出的混合系数，写回时用。
+    /// The mixing coefficients of the previous pre, used by the write-back.
     mix: MhcMix,
 }
 
-/// 一层里两个子层边界的 mHC 权重：checkpoint 里 fn 是 bf16，引擎转成 fp32。
+/// mHC weights of a layer's two sublayer boundaries: fn is bf16 in the checkpoint and the engine converts it to fp32.
 pub(crate) fn declare_layer_mhc(layer: usize, hc_mult: &Dim, hidden: &Dim, constants: &ConfigConstants) -> [MhcBoundary; 2] {
     let prefix = format!("layers.{layer}");
     [("attn", "input_layernorm"), ("ffn", "post_attention_layernorm")]
         .map(|(sublayer, norm)| MhcBoundary::declare(&prefix, sublayer, norm, hc_mult, hidden, Some(DType::Bf16), constants, MHC_STREAM_UPDATE))
 }
 
-/// 子层末尾的 TP all-reduce；一个 rank 时没有集合通信。
+/// The TP all-reduce that ends a sublayer; with one rank there is no collective.
 fn sublayer_all_reduce(name: &str, partial_sum: Tensor, tensor_parallel: CommunicationGroup) -> Tensor {
     if tensor_parallel.rank_count == 1 {
         return partial_sum;
@@ -181,8 +181,8 @@ fn sublayer_all_reduce(name: &str, partial_sum: Tensor, tensor_parallel: Communi
 }
 
 impl DecoderLayerBlock {
-    /// residual_stream: 残差流 [PaddedTokens, hc_mult, hidden]；previous: 上一个子层留下的（第 0 层没有）。
-    /// 返回 (流, 这一层 FFN 留下的)。
+    /// residual_stream: [PaddedTokens, hc_mult, hidden]; previous: what the previous sublayer left (None at layer 0).
+    /// Returns (stream, what this layer's FFN left).
     fn forward(&self, residual_stream: Tensor, previous: Option<PendingPost>, tensor_parallel: CommunicationGroup) -> (Tensor, PendingPost) {
         let (residual_stream, attention_input, mix) = match previous {
             None => {
@@ -191,7 +191,7 @@ impl DecoderLayerBlock {
             }
             Some(PendingPost { output, mix }) => op::mhc_fused_post_pre_rms_norm("attn_mhc_post_pre", output, residual_stream, mix, &self.attention_mhc),
         };
-        // attention 在 CUDA graph 外，读真实行；出来以后回到补齐的行。
+        // Attention is outside the CUDA graph and reads the real rows; its output returns to the padded rows.
         let unpadded_attention_input = dsl::view_with_rows(attention_input, RowCountSource::Tokens, "attention_input");
         let attended = match &self.attention {
             Attention::Kda(attention) => attention.forward(unpadded_attention_input),
@@ -208,7 +208,7 @@ impl DecoderLayerBlock {
     }
 }
 
-// ───────────────────────── 模型 ─────────────────────────
+// ───────────────────────── Model ─────────────────────────
 
 pub(super) struct Glm53Flash {
     embedding: Tensor,
@@ -292,7 +292,7 @@ impl Glm53Flash {
         self.forward_calls();
     }
 
-    /// 一层 KDA 每个请求的状态字节数和精度；没有 KDA 层时是 0。
+    /// One KDA layer's state bytes per request and their precision; 0 without KDA layers.
     pub(super) fn kda_state(&self) -> (u64, KvPrecision) {
         self.layers.iter().find_map(|layer| match &layer.attention {
             Attention::Kda(attention) => Some((attention.state_bytes_per_request(), attention.state_precision())),
@@ -300,7 +300,7 @@ impl Glm53Flash {
         }).unwrap_or((0, KvPrecision::FP32))
     }
 
-    /// 流水线的一段（[`super::pipeline`]）。中间的 stage 从端口收残差流和上一个子层的输出。
+    /// One pipeline stage ([`super::pipeline`]). Later stages take the residual stream and the previous sublayer's output from ports.
     #[program("stage")]
     pub(super) fn stage(&self, layers: Range<usize>) {
         let (residual_stream, previous) = if layers.start == 0 { (self.embed(), None) } else { self.boundary_ports() };
@@ -313,14 +313,14 @@ impl Glm53Flash {
         }
     }
 
-    /// 层与层之间传的东西：残差流、上一个子层的输出 `previous_output` 和混合系数 `post_mix`、`comb_mix`。
+    /// What passes between layers: residual stream, the last sublayer's `previous_output`, mixing coefficients `post_mix` and `comb_mix`.
     fn boundary_ports(&self) -> (Tensor, Option<PendingPost>) {
         let residual_stream = self.residual_stream_port();
         let output = dsl::input_port("previous_output", vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(self.hidden.clone())], DType::Bf16, false);
         (residual_stream, Some(PendingPost { output, mix: MhcMix::input_ports(RowCountSource::PaddedTokens, &self.hc_mult) }))
     }
 
-    /// [`Self::boundary_ports`] 的另一头。
+    /// The other end of [`Self::boundary_ports`].
     fn boundary_outputs(residual_stream: Tensor, last_output: PendingPost) {
         dsl::output_port("residual_stream", vec![residual_stream]);
         dsl::output_port("output", vec![last_output.output]);
@@ -331,7 +331,8 @@ impl Glm53Flash {
         dsl::input_port("residual_stream", op::residual_stream_shape(RowCountSource::PaddedTokens, self.hc_mult.clone(), self.hidden.clone()), DType::Bf16, false)
     }
 
-    /// 只有 `layers` 这一段连续层的程序：层与层之间传的东西（[`Self::boundary_ports`]）是输入、输出端口，中间按 forward 的方式逐层传。
+    /// The program of the consecutive `layers` only: what passes between layers ([`Self::boundary_ports`]) becomes its ports; inside,
+    /// layers chain as in forward.
     #[program("layers")]
     fn layer_range(&self, layers: Range<usize>) {
         let (residual_stream, previous) = if layers.start == 0 { (self.residual_stream_port(), None) } else { self.boundary_ports() };
@@ -339,24 +340,24 @@ impl Glm53Flash {
         Self::boundary_outputs(residual_stream, last_output);
     }
 
-    /// forward 程序里的全部调用（不开程序）。测试把它整段放进 `dsl::when`。
+    /// All calls of the forward program, without opening a program. A test puts them all in a `dsl::when`.
     fn forward_calls(&self) {
         let residual_stream = self.embed();
         let (residual_stream, last_output) = self.forward_layers(0..self.layers.len(), residual_stream, None);
         self.output_head(residual_stream, last_output);
     }
 
-    /// 词向量展开成 hc_mult 路残差流。
+    /// Expands the token embeddings to hc_mult residual streams.
     fn embed(&self) -> Tensor {
-        // Sim 的 DType 没有整数 32 位；token id 不计价，借 Fp32 表示每个 4 字节。
+        // Sim's DType has no 32-bit integer; token ids are not priced, so Fp32 stands for their 4 bytes each.
         let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(RowCountSource::PaddedTokens)], DType::Fp32, false);
-        // vocab 并行的 embedding：每个 rank 查自己那段，all-reduce 合成完整的行。
+        // Vocab-parallel embedding: each rank looks up its own part and the all-reduce completes the rows.
         let embedded = op::embedding("embedding", token_ids, self.embedding);
         let embedded = sublayer_all_reduce("embedding_all_reduce", embedded, self.tensor_parallel);
         op::copy_streams("hc_expand", embedded, self.hc_mult.clone())
     }
 
-    /// 返回 (残差流, 最后一层 FFN 留下的)。
+    /// Returns (residual stream, what the last layer's FFN left).
     fn forward_layers(&self, layers: Range<usize>, mut residual_stream: Tensor, mut previous: Option<PendingPost>) -> (Tensor, PendingPost) {
         for index in layers {
             let (next_residual_stream, output) = dsl::in_layer(index, || self.layers[index].forward(residual_stream, previous, self.tensor_parallel));
@@ -375,9 +376,10 @@ impl Glm53Flash {
         dsl::output_port("logits", vec![self.gather_logits(logits)]);
     }
 
-    /// 各 rank 的一段词表收成完整的 logits，每个 rank 都有一份。
+    /// Gathers the ranks' vocab shards into the full logits, on every rank.
     ///
-    /// 出处（vLLM 5629b2614）：`model_executor/layers/logits_processor.py` 的 `_gather_logits`、`distributed/device_communicators/cuda_communicator.py` 的 `all_gather`。
+    /// Source (vLLM 5629b2614): `_gather_logits` in `model_executor/layers/logits_processor.py`, `all_gather` in
+    /// `distributed/device_communicators/cuda_communicator.py`.
     fn gather_logits(&self, shard: Tensor) -> Tensor {
         if self.tensor_parallel.rank_count == 1 {
             return shard;
@@ -398,7 +400,7 @@ impl Glm53Flash {
     }
 }
 
-// ───────────────────────── 接到 Sim ─────────────────────────
+// ───────────────────────── Sim interface ─────────────────────────
 
 pub struct UnisonGlm53FlashTpModel {
     pub name: String,
@@ -407,7 +409,7 @@ pub struct UnisonGlm53FlashTpModel {
     cudagraph_capture_sizes: Vec<u32>,
     query_shard_rule: Option<QueryShardRule>,
     kv_cache_layout: KvCacheLayout,
-    /// 部署给的权重布局（`unison::deployment` 填）；只用于报告，不参与计时。
+    /// The deployment's weight layout (set by `unison::deployment`); only for reports, not for timing.
     pub weight_layout: Option<WeightLayout>,
     forward: CompiledProgram,
 }
@@ -433,7 +435,7 @@ pub fn build_with_paths(model_name: String, model: &Glm53FlashModelCfg, parallel
         network.forward();
     });
     let forward = CompiledProgram::build(&recording, "forward", &model_name, folding, &with_strided_copy_backends(backend_defaults_for(model.quant, Some(&paths.dsa)), &recording), bridge)?;
-    // KV cache 还没进 DSL 的张量里：布局沿用原 arch 的函数，KDA 每请求状态字节取自 DSL 的状态张量。
+    // The KV cache is not a DSL tensor yet: a function gives the layout, with KDA's state bytes per request from the DSL state tensors.
     let dsa_layers = model.num_dsa_layers();
     let kda_layers = model.kda_layers.len() as u32;
     let kv_cache_layout = hybrid_kv_cache_layout(model, kda_state_bytes, kda_state_precision, dsa_layers, kda_layers, kda_layers.div_ceil(dsa_layers.max(1)), 1,
@@ -445,11 +447,11 @@ pub fn build_with_paths(model_name: String, model: &Glm53FlashModelCfg, parallel
         query_shard_rule: paths.dsa.query_shard_rule(model, tensor_parallel_size), kv_cache_layout, weight_layout: None, forward })
 }
 
-/// 一段连续层的程序的名字（[`Glm53Flash::layer_range`]）。
+/// Name of the program for a range of consecutive layers ([`Glm53Flash::layer_range`]).
 pub const LAYER_RANGE_PROGRAM: &str = "layers";
 
-/// 录制并编译只含 `layers` 这一段连续层的程序，给执行 IR 导出用（[`crate::unison::export`]）。TP1 没有 all-reduce。
-/// call_backends：换掉几个调用的默认 backend（调用名, backend）。
+/// Records and compiles the program of the consecutive `layers` only, for the execution IR export ([`crate::unison::export`]). TP1 has no
+/// all-reduce. call_backends: replaces the default backend of some calls, as (call name, backend).
 #[allow(clippy::too_many_arguments)]
 pub fn build_layer_range(model: &Glm53FlashModelCfg, parallel: &Glm53FlashVllmParallel, demand: &ExpertDemand, constants: &ConfigConstants, paths: KernelPaths, layers: Range<u32>,
     call_backends: &[(&str, &'static str)], bridge: &PerfApiBridge)
@@ -484,7 +486,8 @@ impl UnisonGlm53FlashTpModel {
     }
 }
 
-/// 一个 rank 的批次（输入已经查过）：短 append 归到 decode，补齐到捕获尺寸；纯 decode 且放得进时整张图重放。
+/// One rank's batch (input already checked): one-token appends become decodes, rows pad to a capture size, and a pure decode batch that
+/// fits replays the full graph.
 pub(super) fn graph_batch(batch: &UnifiedArchInput, cudagraph_capture_sizes: &[u32]) -> IterationBatch {
     let mut iteration = IterationBatch::from_group(&batch.groups[0]).with_short_appends_as_decodes().with_graph_padding(cudagraph_capture_sizes);
     iteration.replays_full_graph = iteration.is_pure_decode() && fits_capture(cudagraph_capture_sizes, iteration.token_count);
@@ -504,7 +507,7 @@ impl IterwiseUnifiedModel for UnisonGlm53FlashTpModel {
         self.weight_layout.clone()
     }
 
-    /// kpool DSA 的 top-k 上限让必要工作量随每个请求的上下文变化。
+    /// The kpool DSA's top-k cap makes the necessary work vary with each request's context.
     fn logs_decode_kv_lens(&self) -> bool {
         true
     }
@@ -530,8 +533,8 @@ impl IterwiseUnifiedModel for UnisonGlm53FlashTpModel {
     }
 }
 
-/// 对照原 arch。两边的层折叠不同（原 arch 把不相邻的同构层归成一组），slot 数和名字不同，所以按
-/// (L1 kind, config 的值) 分组比较：每组的 slot 次数（乘上外层 Scale）、每组的 time/flops/bytes 总量，以及迭代总和。
+/// Checks against the golden files. Folding, slot counts and slot names may differ, so comparison is by (L1 kind, config values): each
+/// group's slot count (times its outer Scales) and time/flops/bytes totals, and the iteration's total.
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -549,7 +552,7 @@ mod tests {
         Glm53FlashModelCfg::from_json(&path).unwrap()
     }
 
-    /// 与 public preset 相同的 CUDA graph 捕获尺寸。
+    /// The CUDA graph capture sizes of the public preset.
     fn capture_sizes() -> Vec<u32> {
         let mut sizes = vec![1, 2, 4];
         sizes.extend((8..=256).step_by(8));
@@ -568,7 +571,8 @@ mod tests {
         }
     }
 
-    /// 数值测试用 public preset 的 balanced_c32 路由 corpus（profile.db 的 fused MoE 行按它采样），结构测试用 uniform。
+    /// Metric tests use the public preset's balanced_c32 routing corpus (profile.db's fused MoE rows sample it), structure tests a uniform
+    /// one.
     fn demand(uses_corpus: bool) -> ExpertDemand {
         if !uses_corpus {
             return ExpertDemand::popularity(&RoutingDistribution::uniform(288), 42);
@@ -633,14 +637,14 @@ mod tests {
         (expected - actual).abs() <= 1e-6 * expected.abs().max(1e-12)
     }
 
-    /// 这次迭代走哪条路径：decode 的 indexer（logits 和 top-k）跑不跑、KDA 走 chunk prefill 还是逐步递推。
+    /// The path an iteration takes: whether the decode indexer (logits, top-k) runs, and whether KDA uses chunk prefill or the recurrence.
     struct ExpectedPath {
         decode_indexer: bool,
         chunk_prefill: bool,
         recurrent_decode: bool,
     }
 
-    /// 确认批次真的走到了要测的路径，免得对照在别的路径上空过。
+    /// Checks that the batch really takes the path under test, so the comparison does not pass on another one.
     fn assert_path(context: &str, evaluated: &Evaluated, expected: &ExpectedPath) {
         for (kind, runs) in [("dsa_paged_mqa_logits_decode", expected.decode_indexer), ("dsa_persistent_topk_decode", expected.decode_indexer),
             ("kda_chunk_prefill", expected.chunk_prefill), ("kda_recurrent_decode", expected.recurrent_decode)] {
@@ -648,12 +652,12 @@ mod tests {
         }
     }
 
-    /// 同一批次在两边各算一次；返回 DSL 一侧的求值。
+    /// Evaluates one batch on both sides; returns the DSL side.
     fn compare_batch(golden: &mut Golden, context: &str, before: &original::Glm53FlashVllmModel, after: &UnisonGlm53FlashTpModel, batch: &UnifiedArchInput) -> Evaluated {
         golden.original(context, &Evaluated::iterwise(before, before.cost_tree(), batch));
         let actual = Evaluated::iterwise(after, after.forward_program().tree().clone(), batch);
         golden.check(context, &actual);
-        // cost tree 是按 stream 排时间的化简：同一组 slot 两种算法应相等（f32 与 f64 累加的差在 1e-5 以内）。
+        // The cost tree is a reduction of the per-stream schedule: on the same slots both agree (f32 and f64 sums within 1e-5).
         let scheduled_ms = after.forward_program().schedule_from_slots(&actual.slots).total_ms;
         let tree_ms = f64::from(actual.total.m.time_ms);
         assert!((scheduled_ms - tree_ms).abs() <= 1e-5 * tree_ms, "{context} schedule {scheduled_ms} vs cost tree {tree_ms}");
@@ -676,8 +680,8 @@ mod tests {
         golden.finish();
     }
 
-    /// 短 append（前缀后只追加 1 个 token）按 decode 跑，以及上下文都不超过 index_topk（2048）的 decode：
-    /// 不重放整图时跳过 indexer；重放整图，或同批有更长的请求（decode 或 prefill）时照跑。
+    /// One-token appends to a prefix, which run as decodes, and decodes whose contexts are all within index_topk (2048): these skip the
+    /// indexer unless the full graph is replayed or the batch has a longer request (decode or prefill).
     fn short_batches() -> Vec<(&'static str, UnifiedArchInput, ExpectedPath)> {
         let short_contexts = |count: u32| (0..count).map(|request| 300 + request * 7 % 1700).collect::<Vec<u32>>();
         let long_contexts = |count: u32| (0..count).map(|request| 4000 + 301 * request).collect::<Vec<u32>>();
@@ -711,7 +715,8 @@ mod tests {
         golden.finish();
     }
 
-    /// 按 token 分 prefill query：条件成立的迭代多出两次交换、稀疏 attention 按全部头算；不成立的迭代和 ByHeads 逐项相同。
+    /// Splitting prefill queries by token: where the rule applies the iteration gains two exchanges and sparse attention runs all heads;
+    /// elsewhere it equals ByHeads.
     #[test]
     #[ignore = "需要 profile.db（含 TP4、每 rank 16 头的 sparse_mla_shard_q 行）和 Python perf_api"]
     fn sharding_the_prefill_query_shortens_long_prefills() {
@@ -750,21 +755,21 @@ mod tests {
         })
     }
 
-    /// 整个 forward（含复合 op kpool 稀疏 MLA、prefill indexer、mHC terminal post）放进 `dsl::when`。
+    /// The whole forward (with the composite ops kpool sparse MLA, prefill indexer and mHC terminal post) inside a `dsl::when`.
     #[program("forward")]
     fn forward_under(network: &Glm53Flash, predicate: &BatchPredicate) {
         dsl::when(predicate, || network.forward_calls());
     }
 
-    /// 谓词不成立：每个 slot 都在、指标为零，记录的 Input 与执行时相同、个数等于 slot 数，不记录 Input 时也写零；
-    /// 谓词成立：与不包 when 时逐 slot 相同。
+    /// Predicate false: every slot is there with zero metrics, one recorded Input per slot equal to the executed one, and zeros also
+    /// without recording Inputs. Predicate true: slot by slot the same as without the when.
     #[test]
     #[ignore = "需要 profile.db 和 Python perf_api：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
     fn compound_ops_under_when() {
         let bridge = PerfApiBridge::new().unwrap();
         let backend_defaults = backend_defaults(model_cfg().quant);
         let compile = |recording: &Recording| CompiledProgram::build(recording, "forward", "glm", LayerFolding::AdjacentIdentical, &backend_defaults, &bridge).unwrap();
-        // 非空批次里 token 数总大于 0：这个谓词总不成立，它的否定总成立。
+        // A non-empty batch always has tokens: this predicate never holds and its negation always does.
         let never = BatchPredicate::row_count_at_most(RowCountSource::Tokens, 0);
         let plain = compile(&record_network(None));
         let skipped = compile(&record_network(Some(&never)));
@@ -807,7 +812,7 @@ mod tests {
         }
     }
 
-    /// 含 when / select / start_async / per_rank 的推理程序：内存时间线标为近似，列出每种结构。
+    /// An inference program with when / select / start_async / per_rank: its memory timeline is marked approximate, with each structure.
     #[test]
     fn memory_timeline_is_marked_approximate() {
         let recording = record_network(None);

@@ -74,7 +74,7 @@ parquet = { version = "54", default-features = false, features = ["arrow", "zstd
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# 计时规则的唯一实现（节点、求值、归因、争用、块级 DAG），和 analyzer 共用。
+# The only implementation of the timing rules (evaluation, attribution, DAG), shared with analyzer.
 cost-tree = { path = "simulator/cost-tree" }
 # In-tree proc-macro crate that powers `#[derive(SweepCoords)]` on per-kernel
 # Input structs (see simulator/src/timing/kernels/engine.rs).

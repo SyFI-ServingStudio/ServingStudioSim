@@ -1,4 +1,4 @@
-//! DP attention 部署对照手写 arch，规则同 [`super::tests`]。
+//! The DP attention deployments against their golden, by the rules in [`super::tests`].
 
 use crate::arch::build::dflash2_draft_resolved;
 use crate::contract::{ArchGroupInput, SpeculativeArchGroupInput, SpeculativeUnifiedModel};
@@ -21,7 +21,7 @@ use super::tests::{
     indexer_split_prefills, POPULARITY_DIVERSE, POPULARITY_LONG,
 };
 
-/// vLLM 默认的捕获尺寸。
+/// vLLM's default capture sizes.
 pub(super) fn capture_sizes() -> Vec<u32> {
     [1, 2, 4].into_iter().chain((8..256).step_by(8)).chain((256..=2048).step_by(16)).collect()
 }
@@ -40,7 +40,7 @@ fn parallel(rank_count: u16) -> Glm52VllmNvfp4DpAttnParallel {
     }
 }
 
-/// 每个开关单独打开一次，再加几个一起开的。
+/// Each switch on its own, then a few together.
 fn deployments() -> Vec<(&'static str, Glm52VllmNvfp4DpAttnParallel, Option<HisparseConfig>)> {
     let base = parallel(8);
     let with = |change: &dyn Fn(&mut Glm52VllmNvfp4DpAttnParallel)| {
@@ -127,7 +127,8 @@ fn data_parallel_indexer_launches_match_original() {
     golden.finish();
 }
 
-/// 各 rank 的组循环填满全部 rank；空 rank、补齐阈值和共享专家阈值两侧、超过最大捕获尺寸、长前缀（indexer 分片的条件两侧）。
+/// The groups repeat until every rank has one. Covers idle ranks, both sides of the padding and shared-expert thresholds, rows above the
+/// largest capture size, and long prefixes (both sides of the indexer sharding condition).
 fn batches(rank_count: u16) -> Vec<(&'static str, Vec<ArchGroupInput>)> {
     let fill = |groups: Vec<ArchGroupInput>| groups.into_iter().cycle().take(rank_count.into()).collect::<Vec<_>>();
     let idle = || group(&[], &[]);

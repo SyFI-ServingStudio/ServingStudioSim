@@ -1,8 +1,8 @@
-//! DSL 核心：张量与存储、程序与端口、调用记录。op 签名在 `unison::op` 下，用这里的原语录制。
+//! DSL core: tensors and storage, programs and ports, recorded calls. The op signatures in `unison::op` record with these primitives.
 //!
-//! 录制状态放在 thread-local 里：`record(settings, || …)` 开始一次录制，组件和 op 函数不传 builder。
-//! 程序用 `#[program(…)]` 写在方法上（见 `unison-derive`）。在 record 之外、或在程序之外录调用都会 panic。
-//! 调用前缀：`op::` 发射 L1 kernel；`dsl::` 是这里的零成本原语。
+//! The recording is thread-local, started by `record(gpu_name, || …)`: components and op functions pass no builder. A program is a
+//! method marked `#[program(…)]` (see `unison-derive`). Recording a call outside `record` or outside a program panics.
+//! Call prefixes: `op::` launches L1 kernels; `dsl::` is a zero-cost primitive from this file.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -16,8 +16,8 @@ use crate::unison::batch::{BatchPath, BatchPredicate, BatchStep, IterationBatch,
 use crate::unison::op::math::OpMath;
 use crate::unison::op::OpDescription;
 
-/// 录制里的一个张量：录制表（[`Recording::tensors`]）的下标。可以随意复制传递；shape、dtype 等只在表里存一份，
-/// 因为 `define_parts`、视图和梯度标记会在创建之后修改它。模型代码用下面的方法查询，框架内部用 [`tensor_info`]。
+/// A tensor of the recording: its index in [`Recording::tensors`], free to copy. Shape, dtype and the rest are only in that table,
+/// since `define_parts`, views and gradient marks change them later. Models use the methods below, the framework [`tensor_info`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct Tensor(pub usize);
 
@@ -28,17 +28,17 @@ impl Tensor {
     pub fn dtype(self) -> DType {
         with_recording(|recording| recording.tensor_info(self).dtype)
     }
-    /// 最后一维（必须是常数）。
+    /// The last dimension, which must be a constant.
     pub fn last_dim(self) -> Dim {
         with_recording(|recording| recording.tensor_info(self).last_fixed_dimension().clone())
     }
-    /// 元素个数（每一维都必须是常数，例如参数）。
+    /// The number of elements. Every dimension must be a constant, as in a parameter.
     pub fn element_count(self) -> u64 {
         with_recording(|recording| recording.tensor_info(self).fixed_element_count())
     }
 }
 
-/// shape 的一维：每迭代变化的行数（符号），或带公式来源的常数。
+/// One dimension of a shape: a row count that changes per iteration (symbolic), or a constant that keeps its formula.
 ///
 /// A row dimension belongs to the batch in use where it was written. Making a tensor turns `BatchRows` into `BatchRowsOn`
 /// that batch, and an op that copies a dimension from its input copies the batch with it.
@@ -114,18 +114,18 @@ impl From<RowCountSource> for Extent {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TensorKind {
     Activation,
-    /// 程序的输入端口（token id、上一 stage 的激活、输出梯度）。
+    /// An input port of the program (token ids, the previous stage's activations, output gradients).
     InputPort,
     Parameter,
-    /// 参数梯度缓冲（Megatron 的 main_grad，fp32）：常驻。
+    /// A parameter's gradient buffer (Megatron's main_grad, fp32): resident.
     ParameterGradient { parameter: Tensor },
-    /// optimizer 状态：常驻。
+    /// Optimizer state: resident.
     OptimizerState,
-    /// 每个请求跨迭代保留的状态（KDA 的递推状态、卷积窗口）：常驻。
+    /// State each request keeps across iterations (KDA's recurrent state, a convolution window): resident.
     RequestState,
 }
 impl TensorKind {
-    /// 常驻的张量不属于任何程序，任何程序都能读写。
+    /// A resident tensor belongs to no program; every program can read and write it.
     pub fn is_resident(self) -> bool {
         matches!(self, TensorKind::Parameter | TensorKind::ParameterGradient { .. } | TensorKind::OptimizerState | TensorKind::RequestState)
     }
@@ -141,16 +141,16 @@ pub enum FirstRow {
     After(Extent),
 }
 
-/// 视图：不分配存储，读视图等于读它底下的存储。
+/// A view allocates nothing: reading it reads the storage underneath.
 #[derive(Clone, Debug)]
 pub enum View {
-    /// 打包张量按名字取的一段。
+    /// One named part of a packed tensor.
     Part { base: Tensor },
-    /// 同一块存储的另一个名字。
+    /// Another name for the same storage.
     Alias { base: Tensor },
-    /// 同一块存储按另一种行数看（每个请求的最后一个 token、CUDA graph 补齐的行），不计价。
+    /// The same storage with another row count (each request's last token, the rows a CUDA graph pads). Not priced.
     WithRows { base: Tensor, first_row: FirstRow },
-    /// 两个条件分支的汇合：谓词在 batch_path 那份批次上成立时是 when_true，否则是 when_false。
+    /// Joins two conditional branches: when_true if the predicate holds on the batch at batch_path, otherwise when_false.
     Select { predicate: BatchPredicate, batch_path: BatchPath, when_true: Tensor, when_false: Tensor },
 }
 
@@ -159,15 +159,15 @@ pub struct TensorInfo {
     pub name: String,
     pub shape: Vec<Extent>,
     pub dtype: DType,
-    /// 参数在 checkpoint 里的 dtype，加载时转成 dtype；None 是没有写明要转换（两者相同，或这个模型还没查）。
+    /// Dtype in the checkpoint, converted to dtype at load. None: no conversion stated (same dtype, or not checked for this model).
     pub checkpoint_dtype: Option<DType>,
     pub kind: TensorKind,
     pub view: Option<View>,
-    /// 打包张量最后一维的各段（名字, 宽度）。
+    /// The parts of a packed tensor's last dimension (name, width).
     pub parts: Vec<(String, Dim)>,
-    /// 是不是梯度：端口显式声明；op 的输出只要有一个输入是梯度就是梯度。
+    /// Whether it is a gradient: a port says so; an op's output is one as soon as any input is.
     pub is_gradient: bool,
-    /// 由哪个程序产生；常驻的张量为 None。
+    /// The program that produces it; None for a resident tensor.
     pub program_index: Option<usize>,
 }
 impl TensorInfo {
@@ -180,7 +180,7 @@ impl TensorInfo {
     pub fn part_width(&self, part: &str) -> &Dim {
         &self.parts.iter().find(|(name, _)| name == part).unwrap_or_else(|| panic!("{} 没有名为 {part} 的段", self.name)).1
     }
-    /// 一个常数 shape 的张量的元素数（参数、optimizer 状态）。
+    /// The element count of a tensor with a constant shape (a parameter, optimizer state).
     pub fn fixed_element_count(&self) -> u64 {
         self.shape.iter().map(|extent| u64::from(extent.fixed().get())).product()
     }
@@ -200,38 +200,37 @@ pub struct AttachedBuffer {
     pub row_multiple: u32,
 }
 
-/// 调用的种类。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CallKind {
-    /// 发射 L1 kernel（或复用现有复合 L2 op 的一组 kernel）。
+    /// Launches L1 kernels (one, or the group of a composite op).
     Op,
-    /// 恒等，不发射 kernel、不分配（Megatron 的 f 的 forward）。
+    /// Identity: launches no kernel and allocates nothing (the forward of Megatron's f).
     Identity,
-    /// `dsl::wait`：默认（计算）stream 等 handle 的最后一个调用结束（CUDA 的 `cudaStreamWaitEvent`）。不发射 kernel、
-    /// 不读写张量。
+    /// `dsl::wait`: the default (compute) stream waits for the handle's last call to end (CUDA's `cudaStreamWaitEvent`). Launches no
+    /// kernel, reads and writes no tensor.
     Wait { handle_id: usize },
 }
 
-/// 调用所在的结构区域（由外到内）。`region_id` 是录制里区域实例的编号，同一个区域的调用编号相同。
+/// A structural region around a call, outermost first. Calls of one region instance share its `region_id`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scope {
-    /// `dsl::per_rank` 的第 rank_index 个 rank：墙钟 = 最慢的 rank。
+    /// Rank rank_index of a `dsl::per_rank`: wall time = the slowest rank.
     Rank { region_id: usize, rank_index: u32 },
-    /// `dsl::start_async` 的区域：调用跑在名为 stream 的 CUDA stream 上，不在默认（计算）stream 上。handle_id 和
-    /// 区域编号共用一个计数器（层折叠的键按层内相对编号比较）。
+    /// A `dsl::start_async` region: its calls run on the CUDA stream `stream`, not on the default (compute) stream. handle_id comes
+    /// from the same counter as region ids (the layer folding key compares ids relative to the layer).
     Async { handle_id: usize, stream: AsyncStream },
 }
 
-/// 一次录下来的调用。
+/// One recorded call.
 pub struct RecordedCall {
     pub kind: CallKind,
-    /// 层内的相对名字，如 "qkv_proj.gemm"。
+    /// The name within its layer, such as "qkv_proj.gemm".
     pub name: String,
     pub reads: Vec<Tensor>,
     pub writes: Vec<Tensor>,
-    /// 发射的 op：config 和每迭代的 Input 表达式。Op 种类的调用一定有。
+    /// The launched op: its config and the expression of its per-iteration Input. Every call of kind Op has one.
     pub op_description: Option<Box<dyn OpDescription>>,
-    /// 算的是什么、常数是多少；只有导出读它。op 没说明的是 None。
+    /// What it computes and with which constants; only the export reads it. None: the op does not say.
     pub math: Option<OpMath>,
     /// What the blueprint may not copy from this call: (call name, how it differs from the engine). More than one only when the call
     /// was merged from several (`op::repeat`).
@@ -241,15 +240,16 @@ pub struct RecordedCall {
     /// Set on the call [`own_rank`] or [`one_rank_for_all`] records.
     pub rank_choice: Option<RankChoice>,
     pub layer_index: Option<usize>,
-    /// 所在 `dsl::in_micro_batch` 的 micro-batch 编号。
+    /// The index of the enclosing `dsl::in_micro_batch`.
     pub micro_batch_index: Option<usize>,
     pub program_index: usize,
     pub scopes: Vec<Scope>,
-    /// 所在 `dsl::when` 区域的谓词（含外层）和写 `when` 时用的批次：任何一个不成立的迭代里，这个调用写零。
+    /// Predicates of the enclosing `dsl::when` regions, each with the batch in use at that `when`. If any fails, the call writes
+    /// zero.
     pub predicates: Vec<(BatchPredicate, BatchPath)>,
-    /// 在 `dsl::include_cost_if(false, …)` 里时为假：slot 照样铸出、照样求值，但编成 `Scale{0}`，不计入总和。
+    /// False in `dsl::include_cost_if(false, …)`: the slot is created and evaluated, but as `Scale{0}`, outside the total.
     pub include_in_total: bool,
-    /// 求值时用哪份批次：外面各层 `dsl::per_rank_with_local_batch` / [`on_batch`] 连成的路径。
+    /// The batch it is evaluated on: the path of the enclosing `dsl::per_rank_with_local_batch` and [`on_batch`] regions.
     pub batch_path: BatchPath,
 }
 
@@ -270,15 +270,15 @@ pub enum RankChoice {
     Representative,
 }
 
-/// 一个程序：独立编译出 cost tree 和内存时间线。程序之间只通过输出端口传张量。
+/// A program: compiled on its own into a cost tree and a memory timeline. Programs pass tensors only through output ports.
 #[derive(Clone, Debug)]
 pub struct Program {
     pub name: String,
-    /// 交给后续程序的张量：stash（forward → backward）和发送（PP 相邻 stage）。
+    /// Tensors handed to later programs: a stash (forward → backward) or a send (to the adjacent PP stage).
     pub output_ports: Vec<(String, Vec<Tensor>)>,
 }
 
-/// 一段有几种实现的计算（[`variant`]）：部署选了哪条，还有哪些可选。
+/// A segment with several implementations ([`variant`]): the one the deployment chose, and the others it could.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SegmentVariant {
     pub segment: String,
@@ -306,10 +306,10 @@ pub struct ElementCountCheck {
     pub shapes: [Vec<Extent>; 2],
 }
 
-/// 录制结果：所有张量、调用和程序。
+/// What was recorded: all tensors, calls and programs.
 pub struct Recording {
-    /// 部署的 GPU：op 签名写进 L1 config 的 `gpu_name`。候选 backend 不在录制里，编译时由
-    /// [`BackendDefaults`](crate::timing::BackendDefaults) 给。
+    /// The deployment's GPU, the `gpu_name` op signatures put in the L1 config. Candidate backends are not recorded: compilation
+    /// takes them from [`BackendDefaults`](crate::timing::BackendDefaults).
     pub gpu_name: String,
     pub tensors: Vec<TensorInfo>,
     pub calls: Vec<RecordedCall>,
@@ -325,7 +325,7 @@ pub struct Recording {
     excluded_depth: usize,
     current_batch_path: BatchPath,
     regions: usize,
-    /// 每个 [`variant`] 段选了哪条，按录制次序。
+    /// What each [`variant`] segment chose, in recording order.
     pub segment_variants: Vec<SegmentVariant>,
     /// Of every [`own_rank`]; other than the listing, nothing reads the later ranks' tensors.
     pub own_outputs: Vec<OwnOutputs>,
@@ -360,12 +360,12 @@ impl Recording {
             View::Select { predicate, batch_path, when_true, when_false } => if predicate.is_met(batch.at_path(batch_path)) { *when_true } else { *when_false },
         })
     }
-    /// 视图底下真正占存储的张量。
+    /// The tensor that owns the storage under a view.
     pub fn storage_of(&self, id: Tensor) -> Tensor {
         match &self.tensor_info(id).view {
             None => id,
             Some(View::Part { base }) | Some(View::Alias { base }) | Some(View::WithRows { base, .. }) => self.storage_of(*base),
-            // 两个分支写不同的存储；汇合张量本身不分配，按 when_true 一侧计。
+            // The two branches write different storages; the join allocates nothing and counts as its when_true side.
             Some(View::Select { when_true, .. }) => self.storage_of(*when_true),
         }
     }
@@ -374,13 +374,13 @@ impl Recording {
     }
 }
 
-// ───── 录制状态 ─────
+// ───── Recording state ─────
 
 thread_local! {
     static RECORDING: RefCell<Option<Recording>> = const { RefCell::new(None) };
 }
 
-/// 录制 region 里的一切，返回录制结果。`gpu_name` 是部署的 GPU。
+/// Records everything in region and returns the recording. `gpu_name` is the deployment's GPU.
 pub fn record(gpu_name: &str, region: impl FnOnce()) -> Recording {
     /// Clears the recording when `region` panics, so the thread can record again.
     struct ClearOnExit;
@@ -419,7 +419,7 @@ pub fn record(gpu_name: &str, region: impl FnOnce()) -> Recording {
     RECORDING.with(|recording| recording.borrow_mut().take().unwrap())
 }
 
-/// 在当前录制上做一件事。借用只持续这一次调用，不跨过用户代码。
+/// Runs action on the current recording. The borrow lasts only for this call and never spans user code.
 fn with_recording<Output>(action: impl FnOnce(&mut Recording) -> Output) -> Output {
     RECORDING.with(|recording| action(recording.borrow_mut().as_mut().expect("不在 record 里")))
 }
@@ -432,9 +432,9 @@ pub fn gpu_name() -> String {
     with_recording(|recording| recording.gpu_name.clone())
 }
 
-// ───── 程序与端口 ─────
+// ───── Programs and ports ─────
 
-/// 由 #[program] 展开调用。
+/// Called by the expansion of #[program].
 pub fn begin_program(name: String) {
     with_recording(|recording| {
         assert!(recording.current_program.is_none(), "程序 {name} 开始时，上一个程序还没结束");
@@ -459,7 +459,7 @@ pub fn output_port(name: &str, values: Vec<Tensor>) {
     });
 }
 
-/// forward 交给 backward 的东西。`#[derive(Stash)]` 按字段顺序生成 tensor_ids()。
+/// What forward hands to backward. `#[derive(Stash)]` generates tensor_ids() in field order.
 pub trait Stash {
     fn tensor_ids(&self) -> Vec<Tensor>;
 }
@@ -489,7 +489,7 @@ impl<First: Stash, Second: Stash> Stash for (First, Second) {
     }
 }
 
-// ───── 张量 ─────
+// ───── Tensors ─────
 
 fn new_tensor(name: &str, shape: Vec<Extent>, dtype: DType, kind: TensorKind) -> Tensor {
     with_recording(|recording| {
@@ -504,14 +504,14 @@ pub fn parameter(name: &str, shape: Vec<Dim>, dtype: DType) -> Tensor {
     new_tensor(name, shape.into_iter().map(Extent::Fixed).collect(), dtype, TensorKind::Parameter)
 }
 
-/// 引擎里的 dtype 和 checkpoint 不同的参数：加载时从 checkpoint_dtype 转成 dtype。没核对过 checkpoint 的给 None。
+/// A parameter that loading converts from checkpoint_dtype to dtype. None: the checkpoint was not checked.
 pub fn parameter_converted_from(name: &str, shape: Vec<Dim>, dtype: DType, checkpoint_dtype: Option<DType>) -> Tensor {
     let id = parameter(name, shape, dtype);
     with_recording(|recording| recording.tensors[id.0].checkpoint_dtype = checkpoint_dtype);
     id
 }
 
-/// 参数的梯度缓冲（fp32，与参数同 shape），第一次用到时建立。
+/// The parameter's gradient buffer (fp32, same shape), created on first use.
 pub fn parameter_gradient_buffer(parameter: Tensor) -> Tensor {
     if let Some(buffer) = with_recording(|recording| recording.parameter_gradient_buffers.get(&parameter).copied()) {
         return buffer;
@@ -522,13 +522,13 @@ pub fn parameter_gradient_buffer(parameter: Tensor) -> Tensor {
     buffer
 }
 
-/// 每个请求的跨迭代状态。shape 的第一维是 `RowCountSource::Requests`。
+/// State each request keeps across iterations. The first dimension is `RowCountSource::Requests`.
 pub fn request_state(name: &str, shape: Vec<Extent>, dtype: DType) -> Tensor {
     assert_eq!(shape.first(), Some(&Extent::BatchRows(RowCountSource::Requests)), "{name}: 请求状态的第一维应是 Requests");
     new_tensor(name, shape, dtype, TensorKind::RequestState)
 }
 
-/// 每个请求的状态占多少字节（第一维之外的元素数 × dtype）。
+/// Bytes of this state per request (elements beyond the first dimension × dtype).
 pub fn bytes_per_request(state: Tensor) -> u64 {
     let state_info = tensor_info(state);
     state_info.shape[1..].iter().map(|extent| u64::from(extent.fixed().get())).product::<u64>() * u64::from(state_info.dtype.size_bytes())
@@ -538,12 +538,12 @@ pub fn optimizer_state(name: &str, elements: Dim) -> Tensor {
     new_tensor(name, vec![Extent::Fixed(elements)], DType::Fp32, TensorKind::OptimizerState)
 }
 
-/// 给打包张量的最后一维的各段命名，之后可以用 part 按名字取。
+/// Names the parts of a packed tensor's last dimension, so that `part` can take them by name.
 pub fn define_parts(id: Tensor, parts: &[(&str, Dim)]) {
     with_recording(|recording| recording.tensors[id.0].parts = parts.iter().map(|(name, width)| (name.to_string(), width.clone())).collect());
 }
 
-/// 按名字取打包张量的一段（零成本视图）。
+/// One named part of a packed tensor (a zero-cost view).
 pub fn part(base: Tensor, part_name: &str) -> Tensor {
     if let Some(existing) = with_recording(|recording| recording.part_cache.get(&(base, part_name.to_string())).copied()) {
         return existing;
@@ -560,7 +560,7 @@ pub fn part(base: Tensor, part_name: &str) -> Tensor {
     id
 }
 
-/// 同一块存储的另一个名字（零成本视图），继承各段和"是不是梯度"。
+/// Another name for the same storage (a zero-cost view); keeps the parts and the gradient mark.
 pub fn alias(base: Tensor, local: &str) -> Tensor {
     let base_info = tensor_info(base);
     let id = new_tensor(&layer_qualified_name(local), base_info.shape, base_info.dtype, base_info.kind);
@@ -572,8 +572,8 @@ pub fn alias(base: Tensor, local: &str) -> Tensor {
     id
 }
 
-/// 同一块存储按另一种行数看（零成本视图，不计价）：lm_head 只取每个请求的最后一个 token（`RowCountSource::Requests`）；
-/// CUDA graph 里补齐的行（`RowCountSource::PaddedTokens`）进出 graph 之外的 attention 时取真实行（`RowCountSource::Tokens`）。
+/// The same storage with another row count (a zero-cost view, not priced): lm_head takes each request's last token (`Requests`);
+/// attention outside a CUDA graph takes the real rows (`RowCountSource::Tokens`) of the padded ones (`RowCountSource::PaddedTokens`).
 pub fn view_with_rows(base: Tensor, row_count_source: RowCountSource, local: &str) -> Tensor {
     view_of_rows(base, row_count_source, FirstRow::Unstated, local)
 }
@@ -601,8 +601,8 @@ fn view_of_rows(base: Tensor, row_count_source: RowCountSource, first_row: First
     id
 }
 
-/// 同一块存储按固定行数的一块看（零成本视图，不计价）：分块的 cross entropy 按 `RowCountSource::TokenChunk` 一块一块读
-/// lm_head 的输入和 labels。和 [`view_with_rows`] 一样是 `View::WithRows`；块的位置不进录制（每块同 shape）。
+/// One chunk of rows of the same storage (a zero-cost view, not priced): chunked cross entropy reads the lm_head input and labels one
+/// `RowCountSource::TokenChunk` at a time. Like [`view_with_rows`] a `View::WithRows`; the chunk's position is not recorded.
 pub fn view_row_chunk(base: Tensor, chunk_tokens: u32, local: &str) -> Tensor {
     assert_eq!(tensor_info(base).row_count_source(), RowCountSource::Tokens, "{local}: 只能按块看 Tokens 行的张量");
     view_with_rows(base, RowCountSource::TokenChunk { chunk_tokens }, local)
@@ -613,15 +613,15 @@ pub fn storage_of(id: Tensor) -> Tensor {
     with_recording(|recording| recording.storage_of(id))
 }
 
-/// 一块先建名字、之后由调用原地写满的激活（例如分块 dgrad 一块块写进的完整输入梯度）。不录调用：内存账里它在第一个写它的
-/// 调用开始时分配。
+/// An activation named first and then filled in place by later calls (the full input gradient that a chunked dgrad writes chunk by
+/// chunk). Records no call: the memory account allocates it when the first call that writes it starts.
 pub fn uninitialized_activation(local: &str, shape: Vec<Extent>, dtype: DType, is_gradient: bool) -> Tensor {
     let id = new_tensor(&layer_qualified_name(local), shape, dtype, TensorKind::Activation);
     with_recording(|recording| recording.tensors[id.0].is_gradient = is_gradient);
     id
 }
 
-// ───── 结构 ─────
+// ───── Structure ─────
 
 pub fn in_layer<Output>(layer_index: usize, region: impl FnOnce() -> Output) -> Output {
     let previous = with_recording(|recording| recording.current_layer.replace(layer_index));
@@ -630,10 +630,10 @@ pub fn in_layer<Output>(layer_index: usize, region: impl FnOnce() -> Output) -> 
     output
 }
 
-/// 一个 step 里的第 micro_batch_index 个 micro-batch（训练的 train_step 程序：几个 micro-batch 依次 forward + backward）。
-/// 张量名加上 `micro_batch.{k}.` 前缀；编译时 micro-batch 里层外的调用（embedding、lm_head、cross entropy）也像层一样参加
-/// 折叠，于是各 micro-batch 的同构部分合并成一份 slot，slot 数不随 micro-batch 数增长。层号照旧是模型的层号。
-/// 为什么要这个原语：只靠层号区分 micro-batch，层外的调用每个 micro-batch 各铸一份 slot。不能嵌套。
+/// Micro-batch micro_batch_index of a step (train_step runs forward + backward for several in turn). Tensor names get the prefix
+/// `micro_batch.{k}.`; layer numbers stay the model's. In compilation a micro-batch's calls outside layers (embedding, lm_head, cross
+/// entropy) fold like a layer, so the slot count does not grow with the number of micro-batches; layer numbers alone could not do
+/// that for calls outside layers. Cannot be nested.
 pub fn in_micro_batch<Output>(micro_batch_index: usize, region: impl FnOnce() -> Output) -> Output {
     let previous = with_recording(|recording| recording.current_micro_batch.replace(micro_batch_index));
     assert!(previous.is_none(), "in_micro_batch 不能嵌套");
@@ -642,8 +642,9 @@ pub fn in_micro_batch<Output>(micro_batch_index: usize, region: impl FnOnce() ->
     output
 }
 
-/// 条件区域：region 里的调用只在 predicate 成立（在写 `when` 的地方所用的批次上判断）的迭代里计价，否则写零（slot 照样占着，布局不随批次变）。
-/// 两个互斥分支各写一个 when，用 [`select`] 汇合结果。
+/// Calls in region are priced only in iterations where predicate holds on the batch in use at the `when`; otherwise they write zero
+/// and keep their slots, so the layout does not depend on the batch. One `when` per exclusive branch; join the results with
+/// [`select`].
 pub fn when<Output>(predicate: &BatchPredicate, region: impl FnOnce() -> Output) -> Output {
     with_recording(|recording| {
         let batch_path = recording.current_batch_path.clone();
@@ -654,8 +655,9 @@ pub fn when<Output>(predicate: &BatchPredicate, region: impl FnOnce() -> Output)
     output
 }
 
-/// 由部署决定的 kernel：include 为假时 slot 照样铸出、照样求值，但编成 `Scale{0}` 不计入总和，所以 slot 集合不随部署变化。
-/// 录制时不知道 backend：由 backend 属性决定的 kernel 在 op 的 build 里决定是否编成 `Scale{0}`（见 `op::kda_beta_sigmoid`）。
+/// A kernel the deployment decides on. With include false its slot is created and evaluated as `Scale{0}`, outside the total, so
+/// every deployment has the same slots. The backend is unknown while recording: if it decides, the op's build does this (see
+/// `op::kda_beta_sigmoid`).
 pub fn include_cost_if<Output>(include: bool, region: impl FnOnce() -> Output) -> Output {
     if include {
         return region();
@@ -666,9 +668,9 @@ pub fn include_cost_if<Output>(include: bool, region: impl FnOnce() -> Output) -
     output
 }
 
-/// 同一段计算的几种实现（例如普通 MoE 的三次发射，或一次 MegaMoE）：只录 chosen 那条，其余不占 slot。
-/// 选哪条由部署定，和批次无关；随批次变的分支用 [`when`]。各条返回同一种 Output，后面的代码不用知道选了哪条；
-/// 需要的状态可以不同，由模型按同一个选择声明。
+/// Several implementations of one segment (the three launches of a plain MoE, or one MegaMoE): records only the chosen one, the
+/// others take no slot. The deployment chooses, not the batch (for that, use [`when`]). All return the same Output, so later code
+/// need not know the choice; the model declares the state each needs by the same choice.
 ///
 /// ```ignore
 /// dsl::variant("moe", self.path.exchange, [
@@ -689,7 +691,7 @@ pub fn variant<Choice: PartialEq + Debug, Output, const COUNT: usize>(segment: &
             program_index: recording.current_program.expect("variant 要写在程序里"),
             layer_index: recording.current_layer,
         };
-        // 同一段在各 rank、各 micro-batch 上重复录制时只记一次。
+        // Recorded once although the segment repeats on every rank and micro-batch.
         if !recording.segment_variants.contains(&entry) {
             recording.segment_variants.push(entry);
         }
@@ -697,7 +699,7 @@ pub fn variant<Choice: PartialEq + Debug, Output, const COUNT: usize>(segment: &
     implementation()
 }
 
-/// 两个条件分支的汇合（零成本视图）。两边 shape 和 dtype 必须相同。
+/// Joins two conditional branches (a zero-cost view). Both sides must have the same shape and dtype.
 pub fn select(predicate: &BatchPredicate, when_true: Tensor, when_false: Tensor, local: &str) -> Tensor {
     let (true_info, false_info) = (tensor_info(when_true), tensor_info(when_false));
     assert_eq!(true_info.shape, false_info.shape, "{local}: 两个分支的 shape 不同（谓词 {predicate:?}）");
@@ -725,15 +727,15 @@ fn in_scope<Output>(scope: Scope, region: impl FnOnce() -> Output) -> Output {
     output
 }
 
-/// 一组 rank 各跑一段（工作量可以不同，例如 EP rank 按负载排名的专家）：墙钟 = 最慢的 rank。
-/// 每个 rank 单独编译，不折叠。返回各 rank 的输出。
+/// Each rank of a group runs region, possibly with different work (EP ranks with experts ranked by load): wall time = the slowest
+/// rank. Every rank is compiled on its own, without folding. Returns each rank's output.
 pub fn per_rank<Output>(ranks: u32, mut region: impl FnMut(u32) -> Output) -> Vec<Output> {
     let region_id = new_region();
     (0..ranks).map(|rank_index| in_scope(Scope::Rank { region_id, rank_index }, || region(rank_index))).collect()
 }
 
-/// DP attention 的各 rank 各跑一段：和 [`per_rank`] 一样编成 `Max`（墙钟 = 最慢的 rank），另外 rank r 里的调用
-/// 在第 r 个 rank 的批次上求值（`IterationBatch::rank_batches[r]`：自己的 token 数、请求列表、谓词）。可以嵌套，也可以和 [`on_batch`] 互相嵌套。
+/// [`per_rank`] for DP attention: also a `Max` (wall time = the slowest rank), but rank r's calls are evaluated on its own batch
+/// (`IterationBatch::rank_batches[r]`: token count, request list, predicates). Nests in itself and with [`on_batch`].
 pub fn per_rank_with_local_batch<Output>(ranks: u32, mut region: impl FnMut(u32) -> Output) -> Vec<Output> {
     let region_id = new_region();
     (0..ranks).map(|rank_index| {
@@ -749,8 +751,9 @@ pub fn rank_rows(row_count_source: RowCountSource, rank_index: u32) -> Extent {
     Extent::BatchRowsOn(row_count_source, path)
 }
 
-/// region 里的调用在部署给的另一份批次上求值（[`IterationBatch::with_named_batch`](crate::unison::batch::IterationBatch::with_named_batch)）：
-/// 只换行数、请求列表和条件，不改变先后和并行关系。名字相对当前批次找，所以写在 rank 区域里取的是这个 rank 的那份。
+/// Evaluates region on another batch of the deployment
+/// ([`IterationBatch::with_named_batch`](crate::unison::batch::IterationBatch::with_named_batch)): other row counts, requests and
+/// conditions, same order and parallelism. The name is looked up from the current batch: in a rank region, that rank's.
 pub fn on_batch<Output>(name: &'static str, region: impl FnOnce() -> Output) -> Output {
     with_batch_step(BatchStep::Named(name), region)
 }
@@ -892,38 +895,39 @@ pub fn shape_label(shape: &[Extent]) -> String {
     format!("[{}]", labels.join(", "))
 }
 
-// ───── 异步 stream ─────
+// ───── Async streams ─────
 //
-// 建模对象就是 CUDA stream：`start_async` 里录的调用按录制顺序排在一条命名的 stream 上，`wait` 让默认（计算）stream
-// 等这个 handle 的最后一个调用结束。start 和 wait 可以在不同层、相隔任意远，张量照常跨层流动；per_rank 的
-// 跨层规则不约束 async。推理（共享专家）和训练（FSDP 通信）用的是同一对原语。时间语义见 `unison::blocks`，漏 wait 由 `report::check` 报出。
+// CUDA streams: calls in `start_async` run in recording order on a named stream; `wait` makes the default (compute) stream wait for
+// the handle's last call. The two may be layers apart; tensors flow across layers as usual, and per_rank's rule on crossing layers
+// does not apply. Inference (shared expert) and training (FSDP communication) use the same pair. Timing: `unison::blocks`; missing
+// waits: `report::check`.
 
-/// 默认（计算）stream 的名字：不在任何 `start_async` 里的调用都在它上面。
+/// The default (compute) stream: every call outside `start_async` runs on it.
 pub const DEFAULT_STREAM: &str = "default";
 
-/// 默认 stream 之外的一条 CUDA stream。
+/// A CUDA stream other than the default one.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct AsyncStream {
     pub name: &'static str,
-    /// 与默认 stream 重叠时的争用系数：从发出点到 `wait` 结束这一段的墙钟除以它。1 表示不争用。
+    /// Contention with the default stream: divides the wall time from the start to the end of the `wait`. 1 = none.
     pub overlap: f32,
 }
 
 impl AsyncStream {
-    /// 不建模争用的 stream。
+    /// A stream without modeled contention.
     pub const fn new(name: &'static str) -> Self {
         AsyncStream { name, overlap: 1.0 }
     }
 }
 
-/// `start_async` 发出的一段工作：`wait` 用它。
+/// Work started by `start_async`, for `wait`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct AsyncHandle {
     pub handle_id: usize,
 }
 
-/// region 里录的调用跑在 stream 上，发出点就是录制位置（GPU 上计算走到这里，这段通信才能开始）。
-/// 返回 handle 和 region 的输出。不能嵌套（async 里再 start_async），也不能用默认 stream 的名字。
+/// Runs the calls of region on stream, starting where they are recorded: the communication cannot start before compute on the GPU
+/// gets here. Returns the handle and region's output. Cannot be nested, and cannot use the default stream's name.
 pub fn start_async<Output>(stream: AsyncStream, region: impl FnOnce() -> Output) -> (AsyncHandle, Output) {
     assert_ne!(stream.name, DEFAULT_STREAM, "start_async 的 stream 不能是默认 stream");
     let nested = with_recording(|recording| recording.current_scopes.iter().any(|scope| matches!(scope, Scope::Async { .. })));
@@ -933,15 +937,15 @@ pub fn start_async<Output>(stream: AsyncStream, region: impl FnOnce() -> Output)
     (AsyncHandle { handle_id }, output)
 }
 
-/// 默认（计算）stream 等 handle 的最后一个调用结束。录一个不发射 kernel 的 `CallKind::Wait` 调用；只能在默认 stream
-/// 上（不在 start_async 里）。
+/// The default (compute) stream waits for the handle's last call to end. Records a `CallKind::Wait` call that launches no kernel;
+/// only allowed on the default stream, outside start_async.
 pub fn wait(handle: AsyncHandle) {
     let in_async = with_recording(|recording| recording.current_scopes.iter().any(|scope| matches!(scope, Scope::Async { .. })));
     assert!(!in_async, "wait 只能录在默认 stream 上，不能在 start_async 里");
     record_call(CallKind::Wait { handle_id: handle.handle_id }, "wait", Vec::new(), Vec::new(), None);
 }
 
-/// 调用跑在哪条 stream 上：所在的 `start_async` 区域的 (handle_id, stream)；不在 async 里（默认 stream）为 None。
+/// The stream a call runs on: (handle_id, stream) of its `start_async` region; None on the default stream.
 pub fn async_scope_of(call: &RecordedCall) -> Option<(usize, &str)> {
     call.scopes.iter().find_map(|scope| match scope {
         Scope::Async { handle_id, stream } => Some((*handle_id, stream.name)),
@@ -949,17 +953,17 @@ pub fn async_scope_of(call: &RecordedCall) -> Option<(usize, &str)> {
     })
 }
 
-// ───── 调用记录：op 签名用 ─────
+// ───── Recording calls, for op signatures ─────
 
-/// 一个新输出的描述：局部名、shape、dtype。
+/// A new output: local name, shape, dtype.
 pub struct NewOutput {
     pub name: String,
     pub shape: Vec<Extent>,
     pub dtype: DType,
 }
 
-/// 记录一次发射 kernel 的调用：建立新输出（只要有一个输入是梯度，输出就是梯度），另外原地写 in_place_writes 里的张量。
-/// 返回新输出。
+/// Records a call that launches kernels: creates its new outputs (gradients if any input is one) and also writes the tensors of
+/// in_place_writes in place. Returns the new outputs.
 pub fn record_op(name: &str, op_description: Box<dyn OpDescription>, reads: Vec<Tensor>, new_outputs: Vec<NewOutput>,
     in_place_writes: Vec<Tensor>) -> Vec<Tensor> {
     let is_gradient = reads.iter().any(|read| tensor_info(*read).is_gradient);
@@ -981,7 +985,7 @@ pub fn record_op(name: &str, op_description: Box<dyn OpDescription>, reads: Vec<
     new_output_ids
 }
 
-/// 同 [`record_op`]，另外记下算的是什么（[`OpMath`]）。
+/// [`record_op`] that also records what is computed ([`OpMath`]).
 pub fn record_op_with_math(name: &str, op_description: Box<dyn OpDescription>, math: OpMath, reads: Vec<Tensor>, new_outputs: Vec<NewOutput>,
     in_place_writes: Vec<Tensor>) -> Vec<Tensor> {
     let by_bytes = op_description.approximation() == Some(ONLY_BYTES_KNOWN);
@@ -993,7 +997,6 @@ pub fn record_op_with_math(name: &str, op_description: Box<dyn OpDescription>, m
     outputs
 }
 
-/// 记录一次调用。
 pub fn record_call(kind: CallKind, name: &str, reads: Vec<Tensor>, writes: Vec<Tensor>, op_description: Option<Box<dyn OpDescription>>) {
     with_recording(|recording| {
         let program_index = recording.current_program.unwrap_or_else(|| panic!("{name}：调用必须在程序里"));
@@ -1036,8 +1039,8 @@ pub fn attach_loaded_buffer(parameter: Tensor, suffix: &str, bytes_per_row: u64,
     });
 }
 
-/// 运行 region，把它录制的调用从录制里取走，和 region 的结果一起返回：由别的 op 组成的 op（`op::fastest`、`op::repeat`）用。
-/// region 里的调用必须和外面在同一个区域、批次和谓词下，因为取走后整段合成一次调用。
+/// Runs region and takes its calls out of the recording, for ops made of other ops (`op::fastest`, `op::repeat`). They must share the
+/// region, batch and predicates outside, because they are merged into one call.
 pub fn take_calls<Output>(name: &str, region: impl FnOnce() -> Output) -> (Output, Vec<RecordedCall>) {
     let first = with_recording(|recording| recording.calls.len());
     let output = region();
@@ -1056,7 +1059,7 @@ pub fn take_calls<Output>(name: &str, region: impl FnOnce() -> Output) -> (Outpu
     (output, calls)
 }
 
-/// 层内的张量名加上层前缀。
+/// A layer-local tensor name with the layer prefix.
 pub fn layer_qualified_name(local: &str) -> String {
     with_recording(|recording| layer_qualified(recording, local))
 }
@@ -1077,7 +1080,7 @@ pub fn expect_shape(name: &str, id: Tensor, expected: &[Extent]) {
     assert_eq!(actual_info.shape.as_slice(), expected, "{name}: {} 的 shape 是 {:?}，应为 {:?}", actual_info.name, actual_info.shape, expected);
 }
 
-/// 去掉 "layers.N." 前缀。
+/// Strips the "layers.N." prefix.
 pub fn strip_layer_prefix(name: &str) -> String {
     if let Some(rest) = name.strip_prefix("layers.") {
         if let Some(dot) = rest.find('.') {

@@ -1,8 +1,8 @@
-//! 集合通信 → L1 `all_reduce` / `all_reduce_fusion`；以及 Megatron 的 f（forward 恒等，不发射 kernel）。
-//! 训练的 FSDP / CP 通信 → L1 `all_gather`、`reduce_scatter`，以及 optimizer 里原地的梯度 all-reduce（`all_reduce`）。
+//! Collectives → L1 `all_reduce` / `all_reduce_fusion`, and Megatron's f (identity in forward, launches no kernel). FSDP / CP communication
+//! in training → L1 `all_gather`, `reduce_scatter`, and the optimizer's in-place gradient all-reduce (`all_reduce`).
 //!
-//! 训练里这些通信的消息大小都不随批次变（参数、梯度、全序列的 KV、KDA 段末状态都是常数 shape），所以 Input 是
-//! 录制时定下的常数字节。
+//! In training these message sizes do not vary by batch (parameters, gradients, full-sequence KV and KDA segment-end states all have
+//! constant shapes), so the Input is a constant byte count fixed at recording.
 
 use crate::common::gpu::compute_capability;
 use crate::common::Fabric;
@@ -22,20 +22,20 @@ use crate::unison::op::math::OpMath;
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
 use crate::unison::op::workspace::{Workspace, WorkspaceKind, WorkspaceQuery};
 
-/// 一个通信组：多少个 rank、走什么互联。部署决定。
+/// A communication group: how many ranks, over which interconnect. Set by the deployment.
 #[derive(Clone, Copy, Debug)]
 pub struct CommunicationGroup {
     pub rank_count: u32,
     pub fabric: Fabric,
 }
 
-/// 组内求和，每个 rank 得到完整的和。消息是 input 的全部字节（rows × 最后一维 × dtype）。
-/// 组只有一个 rank 时直接返回 input，不发射 kernel（Megatron 在 world size 1 时同样直接返回）。
+/// Sum within the group; every rank gets the full sum. The message is all of input's bytes (rows × last dimension × dtype).
+/// With one rank it returns input and launches no kernel (Megatron also returns directly at world size 1).
 pub fn all_reduce(name: &str, input: Tensor, group: CommunicationGroup) -> Tensor {
     all_reduce_counted_as(name, input, dsl::tensor_info(input).dtype, group)
 }
 
-/// 同 [`all_reduce`]，但消息按 message_dtype 计字节（部署把 fp8 模型的激活按 1 字节传时用）。输出的 dtype 不变。
+/// Like [`all_reduce`], but the message counts message_dtype bytes (an fp8 model's activations sent as 1 byte). Output dtype is unchanged.
 pub fn all_reduce_counted_as(name: &str, input: Tensor, message_dtype: DType, group: CommunicationGroup) -> Tensor {
     if group.rank_count == 1 {
         return input;
@@ -55,8 +55,8 @@ pub fn all_reduce_counted_as(name: &str, input: Tensor, message_dtype: DType, gr
     dsl::record_op(name, Box::new(op_description), vec![input], vec![output], vec![])[0]
 }
 
-/// 各 rank 的 [rows, shard] 拼成 [rows, shard·rank_count]，用现有的 `all_reduce` 行近似：两者都是环，all-reduce 走两遍，
-/// 所以消息取拼接后字节的一半。组只有一个 rank 时直接返回 input。
+/// Concatenates the ranks' [rows, shard] into [rows, shard·rank_count], approximated with `all_reduce` rows: both are rings and all-reduce
+/// goes around twice, so the message is half the concatenated bytes. With one rank it returns input.
 pub fn all_gather_as_all_reduce(name: &str, shard: Tensor, group: CommunicationGroup) -> Tensor {
     if group.rank_count == 1 {
         return shard;
@@ -76,17 +76,17 @@ pub fn all_gather_as_all_reduce(name: &str, shard: Tensor, group: CommunicationG
         .approximated(Approximation::PriceOnly("an all-gather, priced as an all-reduce of half the gathered bytes"))
 }
 
-/// Megatron 的 f（`copy_to_tensor_parallel_region`）：forward 恒等，记一个恒等调用和一个别名，不发射 kernel、不分配。
-/// 它的 backward 是一次 TP all-reduce，由组件的 backward 显式写（`all_reduce` 输入梯度）。
+/// Megatron's f (`copy_to_tensor_parallel_region`): identity in forward, recorded as an identity call and an alias; no launch, no
+/// allocation. Its backward is one TP all-reduce, which the component's backward writes explicitly (`all_reduce` on the input gradient).
 pub fn copy_to_tensor_parallel_region(name: &str, input: Tensor) -> Tensor {
     let output = dsl::alias(input, &format!("{name}.output"));
     dsl::record_call(CallKind::Identity, name, vec![input], vec![output], None);
     output
 }
 
-/// 组内求和，消息大小不随批次变：input 的 shape 全是常数（optimizer 的梯度范数标量）。消息是 input 的全部字节
-/// （元素数 × dtype）。[`all_reduce`] 的消息按每迭代的行数算，表达不了常数 shape，所以单写一个。
-/// 组只有一个 rank 时直接返回 input，不发射 kernel（同 [`all_reduce`]）。
+/// Sum within the group for a constant-shape input (the optimizer's gradient-norm scalar). The message is all of input's bytes (elements ×
+/// dtype). [`all_reduce`] sizes its message by the iteration's row count and cannot express a constant shape, hence this separate op.
+/// With one rank it returns input and launches no kernel, like [`all_reduce`].
 pub fn all_reduce_fixed_shape(name: &str, input: Tensor, group: CommunicationGroup) -> Tensor {
     if group.rank_count == 1 {
         return input;
@@ -137,20 +137,20 @@ impl BuiltOp for BuiltAllReduceFixedShapeOp {
     }
 }
 
-/// vLLM 的 TP all-reduce：消息放得进 FlashInfer workspace 时走 `all_reduce_fusion`（kAllReduce），超过时走另一条
-/// all-reduce（`all_reduce`，NCCL 的实测曲线代替）。两个 slot 都铸出，不走的那个写零（名字 `{name}` 和 `{name}_large`）。
-/// 照搬 GLM-5.3 arch：组只有一个 rank 时也照样发射这两个 slot。
+/// vLLM's TP all-reduce: `all_reduce_fusion` (kAllReduce) when the message fits the FlashInfer workspace, otherwise the other all-reduce
+/// (`all_reduce`, using the measured NCCL curve). Both slots are created, named `{name}` and `{name}_large`; the one not taken writes zero.
+/// A one-rank group launches them too.
 pub fn fusion_or_nccl_all_reduce(name: &str, input: Tensor, group: CommunicationGroup) -> Tensor {
     fusion_or_nccl_all_reduce_up_to(name, input, group, u32::MAX)
 }
 
-/// 同 [`fusion_or_nccl_all_reduce`]，部署保证一次迭代不超过 max_rows 行：max_rows 都放得进 workspace 时另一条路径永远走不到，
-/// 不铸它的 slot，也就不要求它的 profile 行。
+/// Like [`fusion_or_nccl_all_reduce`], for deployments that guarantee at most max_rows rows per iteration: when max_rows fits the
+/// workspace, the other path is unreachable, so its slot is not created and its profile rows are not required.
 pub fn fusion_or_nccl_all_reduce_up_to(name: &str, input: Tensor, group: CommunicationGroup, max_rows: u32) -> Tensor {
     fusion_or_nccl(name, input, group, max_rows, None)
 }
 
-/// 同 [`fusion_or_nccl_all_reduce`]，引擎自己定的一次融合发射的行数上限（SGLang 的 workspace 按行数开，不按消息字节）。
+/// Like [`fusion_or_nccl_all_reduce`], with the engine's own row limit per fused launch (SGLang sizes its workspace by rows, not bytes).
 pub fn fusion_or_nccl_all_reduce_with_fused_limit(name: &str, input: Tensor, group: CommunicationGroup, fused_row_limit: u32) -> Tensor {
     fusion_or_nccl(name, input, group, u32::MAX, Some(fused_row_limit))
 }
@@ -289,9 +289,9 @@ impl BuiltOp for BuiltAllReduceOp {
     }
 }
 
-// ───────────────────────── 训练：FSDP / CP 的 all-gather 与 reduce-scatter ─────────────────────────
+// ───────────────────────── Training: FSDP / CP all-gather and reduce-scatter ─────────────────────────
 
-/// 常数 shape 的字节数（每一维都必须是常数）。
+/// Bytes of a constant shape (every dimension must be constant).
 fn fixed_bytes(name: &str, shape: &[Extent], dtype: DType) -> u64 {
     let elements: u64 = shape.iter().map(|extent| match extent {
         Extent::Fixed(dim) => u64::from(dim.get()),
@@ -307,9 +307,9 @@ fn element_count(shape: &[Extent]) -> Option<u64> {
     }).product()
 }
 
-/// CP 组内 all-gather 激活（DSA 的 latent KV 和 indexer key、KDA 的段末状态）：每个 rank 交出 local，所有 rank 得到
-/// 拼起来的 full_shape（常数 shape，与 local 同 dtype）。消息是 full_shape 的全部字节（同 L1 `all_gather` 的约定）。
-/// local 也是常数 shape 时检查元素数 × rank 数 = full_shape 的元素数；local 的行数随批次变时（本地 token）不检查。
+/// All-gather of activations in the CP group (DSA latent KV and indexer keys, KDA segment-end states): each rank gives local, all ranks get
+/// the concatenated full_shape (constant, same dtype as local). The message is all bytes of full_shape, as L1 `all_gather` defines it. If
+/// local is also constant, its elements × rank count must equal full_shape's; if its rows vary by batch (local tokens) this is not checked.
 pub fn all_gather(name: &str, local: Tensor, full_shape: Vec<Extent>, group: CommunicationGroup) -> Tensor {
     let local_info = dsl::tensor_info(local);
     if let (Some(local_elements), Some(full_elements)) = (element_count(&local_info.shape), element_count(&full_shape)) {
@@ -323,9 +323,9 @@ pub fn all_gather(name: &str, local: Tensor, full_shape: Vec<Extent>, group: Com
     dsl::record_op(name, Box::new(op_description), vec![local], vec![output], vec![])[0]
 }
 
-/// FSDP 的参数 all-gather（FSDP2 一个模块的全部参数一次 all-gather）：shards 里每个 (分片参数, 完整 shape) 的分片是
-/// 一维的 [元素数 / rank 数]，输出各自的完整权重（新分配的临时张量，与分片同 dtype），按 shards 的顺序返回。
-/// 消息是全部完整权重的字节之和；一次调用一个 kernel。分片的元素数 × rank 数必须等于完整 shape 的元素数（构建前已检查整除）。
+/// FSDP parameter all-gather (FSDP2: one for all of a module's parameters). shards holds (sharded parameter, full shape), each shard 1-D
+/// [elements / rank count]; returns the full weights in order (new temporaries, the shard's dtype). One kernel per call; the message is the
+/// sum of their bytes. Shard elements × rank count must equal the full shape's (divisibility is checked before build).
 pub fn all_gather_parameters(name: &str, shards: &[(Tensor, Vec<Dim>)], group: CommunicationGroup) -> Vec<Tensor> {
     assert!(!shards.is_empty(), "{name}: 至少一个分片");
     let mut message_size_bytes = 0;
@@ -347,15 +347,15 @@ pub fn all_gather_parameters(name: &str, shards: &[(Tensor, Vec<Dim>)], group: C
     dsl::record_op(name, Box::new(op_description), reads, outputs, vec![])
 }
 
-/// FSDP2 的 reshard（`reshard_after_forward`）：模块的 forward（或 backward）结束时释放 all-gather 来的完整权重。
-/// 恒等调用，不发射 kernel、不分配：只读这些完整权重，让内存时间线把它们留到模块结束（否则每块权重在它最后一次被读
-/// 之后就释放，比 FSDP 乐观）。
+/// FSDP2's reshard (`reshard_after_forward`): frees the all-gathered full weights when the module's forward (or backward) ends.
+/// An identity call with no launch or allocation: reading the weights here keeps them in the memory timeline until the module ends
+/// (otherwise each would be freed after its last read, which is more optimistic than FSDP).
 pub fn reshard_parameters(name: &str, gathered: &[Tensor]) {
     dsl::record_call(CallKind::Identity, name, gathered.to_vec(), vec![], None);
 }
 
-/// CP 组内 reduce-scatter 激活的梯度（DSA 全序列 latent KV 的梯度）：每个 rank 交出完整的 full（常数 shape），求和后
-/// 每个 rank 得到自己那段 local_shape（与 full 同 dtype）。消息是 full 的全部字节（同 L1 `reduce_scatter` 的约定）。
+/// Reduce-scatter of an activation's gradient in the CP group (DSA full-sequence latent KV): each rank gives full (constant shape) and gets
+/// its own local_shape of the sum (same dtype). The message is all bytes of full, as L1 `reduce_scatter` defines it.
 pub fn reduce_scatter(name: &str, full: Tensor, local_shape: Vec<Extent>, group: CommunicationGroup) -> Tensor {
     let full_info = dsl::tensor_info(full);
     let op_description = ReduceScatterOpDescription {
@@ -366,9 +366,9 @@ pub fn reduce_scatter(name: &str, full: Tensor, local_shape: Vec<Extent>, group:
     dsl::record_op(name, Box::new(op_description), vec![full], vec![output], vec![])[0]
 }
 
-/// FSDP 的梯度 reduce-scatter（一个模块的全部梯度一次）：full_gradients[i] 是 shards[i] 的完整 fp32 梯度（临时张量），
-/// 求和后本 rank 的一段累加进 shards[i] 的常驻 fp32 梯度缓冲（多个 micro-batch 之间累加，所以也读缓冲原来的值）。
-/// 消息是全部完整梯度的字节之和。
+/// FSDP gradient reduce-scatter (once for all of a module's gradients): full_gradients[i] is the full fp32 gradient (a temporary) of
+/// shards[i]; this rank's part of the sum is added into shards[i]'s resident fp32 gradient buffer (accumulated over micro-batches, so the
+/// old value is read too). The message is the sum of all full gradients' bytes.
 pub fn reduce_scatter_gradients(name: &str, full_gradients: &[Tensor], shards: &[Tensor], group: CommunicationGroup) {
     assert_eq!(full_gradients.len(), shards.len(), "{name}: 每个分片一个完整梯度");
     assert!(!shards.is_empty(), "{name}: 至少一个分片");
@@ -392,8 +392,8 @@ pub fn reduce_scatter_gradients(name: &str, full_gradients: &[Tensor], shards: &
     dsl::record_op(name, Box::new(op_description), reads, vec![], writes);
 }
 
-/// 跨副本的梯度 all-reduce（HSDP 的 replicate 维）：这些常驻 fp32 梯度缓冲原地求和，一次调用。消息是它们的字节之和。
-/// 组只有一个 rank 时不发射 kernel。
+/// Gradient all-reduce across replicas (HSDP's replicate dimension): sums these resident fp32 gradient buffers in place in one call. The
+/// message is the sum of their bytes. With one rank it launches no kernel.
 pub fn all_reduce_gradients(name: &str, gradient_buffers: &[Tensor], group: CommunicationGroup) {
     if group.rank_count == 1 {
         return;
@@ -409,7 +409,8 @@ pub fn all_reduce_gradients(name: &str, gradient_buffers: &[Tensor], group: Comm
     dsl::record_op(name, Box::new(op_description), gradient_buffers.to_vec(), vec![], gradient_buffers.to_vec());
 }
 
-/// 几个 fp32 标量（各段梯度的平方范数）拼成一个小张量，组内求和一次，输出全局的范数（[1] fp32）。消息是 标量数 × 4 字节。
+/// Packs fp32 scalars (squared gradient norms) into one tensor and sums it in the group; returns the global norm ([1] fp32). The message is
+/// scalars × 4 bytes.
 pub fn all_reduce_scalars(name: &str, scalars: &[Tensor], group: CommunicationGroup) -> Tensor {
     for scalar in scalars {
         assert_eq!(dsl::tensor_info(*scalar).fixed_element_count(), 1, "{name}: {} 不是标量", dsl::tensor_info(*scalar).name);

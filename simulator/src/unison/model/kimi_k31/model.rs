@@ -1,4 +1,4 @@
-//! 层结构、forward、部署的 backend 设定，以及接到 `SpeculativeUnifiedModel`。
+//! Layer structure, `forward`, the deployment's backends, and the [`SpeculativeUnifiedModel`] implementation.
 
 use crate::contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
 use crate::unison::model::kimi_k31::config::{KimiDsparkCfg, KimiK31ModelCfg, KimiK31Parallel, kv_cache_layout};
@@ -26,13 +26,13 @@ use super::kda::KdaAttentionBlock;
 use super::mla::MlaAttentionBlock;
 use super::moe::{GatedMlp, LatentMoeBlock, MoeExchange};
 
-/// 每个 kernel 的默认候选 backend（值取自原 arch 的 `KimiK31Backends` 和它写死的常量）。
+/// Default candidate backends of each kernel.
 fn backend_defaults(parallel: &KimiK31Parallel) -> BackendDefaults {
     let backends = &parallel.backends;
     let defaults = BackendDefaults::new()
         .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &backends.bf16_gemm)
         .kind_with_dtype::<SingleGemmSpec>(DType::Mxfp8E4m3, &backends.mxfp8_gemm)
-        // vLLM `GateLinear`：16 个 token 以内 ll_bf16，以上 cuBLAS。
+        // vLLM `GateLinear`: ll_bf16 up to 16 tokens, cuBLAS above.
         .kind::<GemmFp32OutputSpec>(&["vllm_gate_linear"])
         .kind::<ElementwiseSpec>(&backends.elementwise)
         .kind::<RmsNormSpec>(&backends.rms_norm)
@@ -66,7 +66,7 @@ fn backend_defaults(parallel: &KimiK31Parallel) -> BackendDefaults {
             .kind::<RowAllGatherSpec>(&["vllm_pynccl"])
             .kind::<MoeEpQuantizedAllGatherSpec>(&["vllm_pynccl"])
             .kind::<MoeEpReduceScatterSpec>(&["vllm_pynccl"])
-            // TP 组内的 reduce-scatter 走 MNNVL，和 EP 的不同。
+            // The reduce-scatter inside a TP group goes over MNNVL, unlike the EP one.
             .call("embedding.sp_reduce_scatter", &["mnnvl_lamport"])
             .call("attention.sp_reduce_scatter", &["mnnvl_lamport"])
     } else {
@@ -74,18 +74,18 @@ fn backend_defaults(parallel: &KimiK31Parallel) -> BackendDefaults {
     }
 }
 
-/// 多个 DP 组时用序列并行。
+/// Several DP groups use sequence parallelism.
 fn is_sequence_parallel(parallel: &KimiK31Parallel) -> bool {
     parallel.dp_size > 1
 }
 
-// ───────────────────────── 通信边界 ─────────────────────────
+// ───────────────────────── Communication boundaries ─────────────────────────
 
-/// TP 组的 all-reduce。
+/// All-reduce of the TP group.
 #[derive(Clone, Copy)]
 pub struct TensorParallelGroup {
     pub group: CommunicationGroup,
-    /// 一次迭代最多的行数（最大捕获尺寸，至少 4096）：放得进 fused workspace 时不铸 NCCL 的 slot。
+    /// Most rows in one iteration (the largest capture size, at least 4096): if they fit the fused workspace, no NCCL slot is created.
     pub max_rows: u32,
 }
 
@@ -95,16 +95,16 @@ impl TensorParallelGroup {
     }
 }
 
-/// 子层怎么接到 attention 的行上。
+/// How a sublayer connects to attention's rows.
 enum AttentionBoundary {
-    /// 纯 TP：每个 GPU 已经有全部行，attention 输出 all-reduce。
+    /// TP only: every GPU already has all the rows; attention's output is all-reduced.
     TensorParallel(TensorParallelGroup),
-    /// 序列并行：进 attention 前在 TP 组内收齐行，出来时求和并切回自己的行。
+    /// Sequence parallel: rows are gathered within the TP group before attention, then summed and split back to each GPU's own rows.
     SequenceParallel(ExpertParallelGroup),
 }
 
 impl AttentionBoundary {
-    /// TP 组内求和并按行切回：partial 是 [PaddedTokens(整组), hidden]，返回这个 GPU 的行。
+    /// Sums over the TP group and splits by row: partial is [PaddedTokens (whole group), hidden]; returns this GPU's rows.
     fn scatter_rows(name: &str, partial_outputs: &[Tensor], group: &ExpertParallelGroup) -> Tensor {
         let gathered: Vec<Tensor> = partial_outputs.iter()
             .map(|&partial| dsl::view_with_rows(partial, RowCountSource::GatheredTokens, &format!("{name}.partial")))
@@ -113,7 +113,7 @@ impl AttentionBoundary {
     }
 }
 
-// ───────────────────────── 层 ─────────────────────────
+// ───────────────────────── Layers ─────────────────────────
 
 enum Attention {
     Kda(KdaAttentionBlock),
@@ -139,7 +139,7 @@ struct DecoderLayerBlock {
     ffn: Ffn,
 }
 
-// ───────────────────────── 模型 ─────────────────────────
+// ───────────────────────── Model ─────────────────────────
 
 struct KimiK31 {
     dp_size: u32,
@@ -172,13 +172,13 @@ impl KimiK31 {
             method: "deepseek_v3".to_string(),
             demand: demand.clone(),
             gated_activation: model.routed_gated_activation.clone(),
-            // 图重放把 routed 的行补齐到捕获尺寸，这些点直接测。
+            // Graph replay pads the routed rows to a capture size, so these points are measured directly.
             extra_token_points: rules.capture_sizes.clone(),
             rule: constants.routing.clone(),
             swiglu_limit: constants.swiglu_limit,
         };
         let shared_intermediate = Dim::param("moe_intermediate", model.moe_intermediate_size) * model.num_shared_experts;
-        // 序列并行时共享专家每个 GPU 一份完整的，否则按 TP 切。
+        // With sequence parallelism every GPU has the whole shared experts; otherwise they are split over TP.
         let shared_intermediate = if sequence_parallel { shared_intermediate } else { shared_intermediate / tensor_parallel_size.clone() };
         let exchange = || {
             if !sequence_parallel {
@@ -188,7 +188,7 @@ impl KimiK31 {
                 rank_count: expert_rank_count,
                 fabric: parallel.ep_fabric,
                 max_total_tokens: max_rows * dp_size,
-                // 捕获尺寸 c 的图重放：每个 DP 组 c 行，EP 组合计 c·dp 行。
+                // Graph replay at capture size c: c rows per DP group, c·dp rows in the EP group.
                 extra_total_tokens: rules.capture_sizes.iter().map(|&size| size * dp_size).collect(),
                 max_rank_tokens_per_launch: None,
             })
@@ -227,7 +227,7 @@ impl KimiK31 {
 
     #[program("forward")]
     fn forward(&self) {
-        // Sim 的 DType 没有整数 32 位；token id 不计价，借 Fp32 表示每个 4 字节。
+        // Sim's DType has no 32-bit integer; token ids are not priced, and Fp32 stands for their 4 bytes.
         let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(RowCountSource::PaddedTokens)], DType::Fp32, false);
         let embedded = op::embedding("embedding", token_ids, self.embedding);
         let mut output = match &self.boundary {
@@ -253,7 +253,7 @@ impl KimiK31 {
         }
         let combined = self.attention_residual("final_attn_res", output, &mut accumulator);
         let normed = op::rms_norm("final_norm", combined, self.final_norm, self.rms_norm_eps);
-        // 要采样的行在各组之间不同：verify 行加每个 prefill 块的最后一行。
+        // The sampled rows differ between groups: the verify rows plus the last row of each prefill chunk.
         let logits = dsl::on_batch(ATTENTION_GROUPS, || dsl::per_rank_with_local_batch(self.dp_size, |_| {
             let sampled_rows = dsl::view_with_rows(normed, LOGITS_ROWS, "sampled_rows");
             dsl::when(&has_rows(LOGITS_ROWS), || op::gemm("lm_head", sampled_rows, self.lm_head.transposed(), GemmOutput::New))
@@ -263,7 +263,8 @@ impl KimiK31 {
         dsl::output_port("draft_token_ids", drafted);
     }
 
-    /// 块 attention residual（`attn_res_fwd_online_v2`）：读上一个子层的输出和块累加器，写合并后的行和新的累加器。
+    /// Block attention residual (`attn_res_fwd_online_v2`): reads the previous sublayer's output and the block accumulator, writes the
+    /// combined row and the new accumulator.
     fn attention_residual(&self, name: &str, previous_output: Tensor, accumulator: &mut Tensor) -> Tensor {
         let written = op::elementwise(name, &[previous_output, *accumulator], vec![2 * self.hidden.clone()], DType::Bf16);
         dsl::define_parts(written, &[("combined", self.hidden.clone()), ("accumulator", self.hidden.clone())]);
@@ -271,7 +272,7 @@ impl KimiK31 {
         dsl::part(written, "combined")
     }
 
-    /// input 和返回值都是这个 GPU 的行；attention 在各 DP 组自己的批次上跑，墙钟取最慢的组。
+    /// Input and result are this GPU's rows; attention runs on each DP group's own batch, and wall time is the slowest group's.
     fn attention(&self, attention: &Attention, input: Tensor) -> Tensor {
         let on_every_group = |input: Tensor| {
             dsl::on_batch(ATTENTION_GROUPS, || dsl::per_rank_with_local_batch(self.dp_size, |_| attention.forward(input)))
@@ -289,7 +290,7 @@ impl KimiK31 {
     }
 }
 
-// ───────────────────────── 接到 Sim ─────────────────────────
+// ───────────────────────── Sim interface ─────────────────────────
 
 pub struct UnisonKimiK31Model {
     pub name: String,
@@ -298,7 +299,7 @@ pub struct UnisonKimiK31Model {
     forward: CompiledProgram,
 }
 
-/// 检查模型能不能按这个部署切分（同原 arch 的 `build`）。
+/// Checks that the deployment can split the model.
 fn check_partition(model: &KimiK31ModelCfg, draft: &KimiDsparkCfg, parallel: &KimiK31Parallel) -> Result<(), String> {
     let (tp_size, dp_size) = (u32::from(parallel.tp_size), u32::from(parallel.dp_size));
     if tp_size < 2 || dp_size < 1 {
@@ -390,7 +391,7 @@ impl SpeculativeUnifiedModel for UnisonKimiK31Model {
         self.rules.tp_size as u16
     }
 
-    /// DSpark 在自己的 query pass 里 draft，mask query 不占目标模型批次的 token 预算（vLLM 的 `max_num_new_slots_for_drafting = 0`）。
+    /// DSpark drafts in its own pass; its mask queries take no budget from the target (vLLM `max_num_new_slots_for_drafting = 0`).
     fn drafting_slots_per_request(&self) -> u32 {
         0
     }

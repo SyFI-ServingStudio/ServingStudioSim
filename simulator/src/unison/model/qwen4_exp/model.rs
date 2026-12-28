@@ -1,4 +1,4 @@
-//! 整个 forward、每个 kernel 的默认 backend，和接到 Sim 的 `SpeculativeUnifiedModel`。
+//! The whole forward, every kernel's default backends, and the `SpeculativeUnifiedModel` the simulator calls.
 
 use crate::contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
 use crate::contract::kv_layout::KvCacheLayout;
@@ -30,7 +30,7 @@ const MODEL_KIND: &str = "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative";
 const INT32_BYTES: u32 = 4;
 const INT64_BYTES: u32 = 8;
 
-/// 每个 kernel 的默认候选 backend，与原 arch 的常量相同。
+/// Default candidate backends of every kernel.
 fn backend_defaults(model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmParallel) -> BackendDefaults {
     const TRITON: &[&str] = &["vllm_triton"];
     const CUDA: &[&str] = &["vllm_cuda"];
@@ -69,7 +69,7 @@ fn backend_defaults(model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmParallel) -
         .kind_with_dtype::<Nvfp4FusedMoeSpec>(DType::Nvfp4E2m1, &["flashinfer_trtllm_sm100"])
         .kind_with_dtype::<Nvfp4FusedMoeSpec>(DType::Fp8E4m3, &["flashinfer_trtllm_fp8_block_sm100"])
         .kind::<ElementwiseSpec>(EAGER_TORCH);
-    // 源不连续的拷贝。
+    // Copies from a non-contiguous source.
     let mut strided_copies = vec!["hidden_repeat", "moe.shared.gate_mul", "moe.scale_transpose"];
     if model.mixers.contains(&Qwen4ExpMixer::Gdn) {
         strided_copies.extend(["gdn.ba_contiguous.beta", "gdn.ba_contiguous.gate", "gdn.verify.query_copy", "gdn.verify.key_copy", "gdn.verify.value_copy", "gdn.output_gate_copy"]);
@@ -78,7 +78,7 @@ fn backend_defaults(model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmParallel) -
     for call in strided_copies {
         defaults = defaults.call(call, &["torch_strided_copy_vllm"]);
     }
-    // 采样和输入准备是 Triton 发射，按字节估。
+    // Sampling and input preparation are Triton launches, estimated from bytes.
     for call in ["sample.logits_stats", "sample.rejection_resample", "prep.input", "prep.qsa_metadata", "prep.state_align_precopy"] {
         defaults = defaults.call(call, &["triton"]);
     }
@@ -101,7 +101,8 @@ struct Layer {
     moe: MoeBlock,
 }
 
-/// MTP 层：把 token embedding 并进目标模型最后的残差流，过一层 QSA + MoE。embedding 表和 lm_head 用目标模型的。
+/// The MTP layer: merges the token embedding into the target's final residual streams, then runs one QSA + MoE layer. It uses the
+/// target's embedding table and lm_head.
 struct MtpLayer {
     embedding_norm: Tensor,
     embedding_proj: Tensor,
@@ -174,7 +175,7 @@ impl<'a> Qwen4Exp<'a> {
     fn forward(&self) {
         let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(1.into())], DType::Fp32, false);
         let embedded = op::embedding_row_gather("embedding", token_ids, &self.embedding);
-        // 每路残差流的初值都是 embedding。按写出的字节计价。
+        // Every residual stream starts as the embedding. Priced by the bytes written.
         let streams_width = self.hidden.clone() * self.model.hc_count;
         let streams_bytes = streams_width.clone() * ACTIVATION.size_bytes();
         let streams = op::elementwise_with_bytes("hidden_repeat", &[embedded], RowCountSource::PaddedTokens, streams_bytes.clone(), streams_bytes, streams_width.clone(), ACTIVATION);
@@ -202,19 +203,19 @@ impl<'a> Qwen4Exp<'a> {
         layer.mlp_input.around(residual, |input| layer.moe.forward(input, &self.demand.body))
     }
 
-    /// 取要算的行，过 lm_head。返回 logits [rows, vocab]。
+    /// Gathers the rows to compute and runs lm_head. Returns logits [rows, vocab].
     fn lm_head(&self, name: &str, hidden: Tensor, rows: RowCountSource) -> Tensor {
         let hidden_bytes = self.hidden.clone() * ACTIVATION.size_bytes();
         let gathered = op::elementwise_with_bytes(&format!("{name}.logits_gather"), &[hidden], rows, hidden_bytes.clone() + INT64_BYTES, hidden_bytes, self.hidden.clone(), ACTIVATION);
         op::gemm(&format!("{name}.lm_head"), gathered, self.lm_head.transposed(), GemmOutput::New)
     }
 
-    /// argmax，按读写一整行 logits 估。
+    /// Argmax, estimated as reading and writing one whole logits row.
     fn greedy_reduce(&self, name: &str, logits: Tensor) {
         op::elementwise(&format!("{name}.logits_reduce"), &[logits], vec![logits.last_dim()], ACTIVATION);
     }
 
-    /// 拒绝采样：每行 logits 的统计量，再给每个请求重采一个 token。
+    /// Rejection sampling: statistics of each logits row, then one token resampled per request.
     fn sample(&self, logits: Tensor) {
         let statistics = op::elementwise("sample.logits_stats", &[logits], vec![logits.last_dim()], ACTIVATION);
         let rejected = dsl::view_with_rows(statistics, RowCountSource::Requests, "sample.rejected_rows");
@@ -222,7 +223,8 @@ impl<'a> Qwen4Exp<'a> {
         dsl::output_port("next_tokens", vec![next_tokens]);
     }
 
-    /// 第一遍在目标模型的全部行上，之后每个 draft 位置一遍，只算每个请求的末尾一行。同构的后几遍编译时折成一份。
+    /// The first pass runs on all of the target's rows; then one pass per further draft position on each request's last row. The identical
+    /// later passes fold into one when compiled.
     fn draft(&self, streams: Tensor) {
         let first_pass = self.layers.len();
         let streams = dsl::in_layer(first_pass, || self.mtp_pass(streams, self.draft_tokens + 1, &self.demand.mtp));
@@ -232,7 +234,7 @@ impl<'a> Qwen4Exp<'a> {
         }
     }
 
-    /// 返回这一遍之后的残差流。
+    /// Returns the residual streams after this pass.
     fn mtp_pass(&self, streams: Tensor, query_len: u32, demand: &ExpertDemand) -> Tensor {
         let mtp = &self.mtp;
         let streams_shape = streams.shape();
@@ -241,11 +243,11 @@ impl<'a> Qwen4Exp<'a> {
         let embedded = op::rms_norm("mtp.embedding_norm", embedded, mtp.embedding_norm, None);
         let embedded = op::gemm("mtp.embedding_proj", embedded, mtp.embedding_proj.transposed(), GemmOutput::New);
         let normed = op::rms_norm("mtp.streams_norm", streams, mtp.streams_norm, None);
-        // 每路各过一次同一个投影。
+        // Every stream goes through the same projection.
         let per_stream = op::reshape("mtp.per_stream", normed, vec![Extent::BatchRows(STREAM_ROWS), Extent::Fixed(self.hidden.clone())]);
         let projected = op::gemm("mtp.streams_proj", per_stream, mtp.streams_proj.transposed(), GemmOutput::New);
         let streams = op::reshape("mtp.streams", projected, streams_shape);
-        // embedding 以系数 1 加进每一路。
+        // The embedding is added to every stream with factor 1.
         let residual = ResidualStreams { streams, pending: Some(PendingCombine { sublayer_output: embedded, injection: None }) };
         let residual = mtp.attention_input.around(residual, |input| mtp.attention.forward(input, query_len));
         let residual = mtp.mlp_input.around(residual, |input| mtp.moe.forward(input, demand));
@@ -254,8 +256,8 @@ impl<'a> Qwen4Exp<'a> {
         residual.streams
     }
 
-    /// 引擎搬到 GPU 上的下标：每请求一行 block table 和 4 个 int64（token、位置、序列长、query 起点）；每 token 一个 slot 和一个稀疏
-    /// attention 的工作项；每请求一对递推状态的下标。
+    /// Indices the engine copies to the GPU: per request, a block table row and 4 int64 (token, position, sequence length, query start);
+    /// per token, a slot and a sparse attention work item; per request, a pair of recurrent state indices.
     fn prepare_next_step(&self) {
         let request_bytes = self.max_model_len.div_ceil(self.kv_block_size) * INT32_BYTES + 4 * INT64_BYTES;
         for (name, rows, read_bytes, written_bytes) in [

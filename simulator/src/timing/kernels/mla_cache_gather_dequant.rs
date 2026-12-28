@@ -1,6 +1,7 @@
-//! `mla_cache_gather_dequant`：把散在各页的 fp8 latent KV 按请求拷成连续的一份，同时还原成激活的 dtype（vLLM 的 `gather_and_maybe_dequant_cache`）。
+//! `mla_cache_gather_dequant`: copies the paged fp8 latent KV into one contiguous buffer, request by request, in the activation dtype
+//! (vLLM's `gather_and_maybe_dequant_cache`).
 //!
-//! Rust 侧先定契约：profile.db 还没有它的行，Python 的 `MlaCacheGatherDequantArgs` 以后照这里的 payload 字段实现。没有行时建 kernel 会报错。
+//! No Python `MlaCacheGatherDequantArgs` and no row in profile.db yet: the kernel does not build until a runner fills these fields.
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::CacheKind;
@@ -23,7 +24,7 @@ pub struct MlaCacheGatherDequantKernelConfig {
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
 pub struct MlaCacheGatherDequantKernelInput {
-    /// 拷多少个 token：各请求前文长度之和。
+    /// Tokens to copy: the prefix lengths summed over requests.
     pub num_tokens: u32,
 }
 
@@ -62,7 +63,7 @@ register_kernel!(MlaCacheGatherDequantKernel, MlaCacheGatherDequantSpec);
 mod tests {
     use super::*;
 
-    /// 线上字段是给 Python 的契约。
+    /// These payload fields are the contract with Python.
     #[test]
     fn enumerate_emits_contract_fields() {
         let config = MlaCacheGatherDequantKernelConfig { backends: vec!["placeholder"], gpu_name: "NVIDIA B200".into(), kv_lora_rank: Dim::lit(512), block_size: 64, kv_dtype: DType::Fp8E4m3, output_dtype: DType::Bf16 };

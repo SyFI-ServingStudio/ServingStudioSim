@@ -1,15 +1,15 @@
-//! 投机部署里跨 DP rank 的 attention：KDA 层把几个 rank 的请求合成一组切头算（[`KdaGroup`]），长 prefill chunk 拆成几段
-//! 放到各 rank 上算（[`DsaCpChunk`]：只拆 DSA，或整层都拆）。
+//! Attention across DP ranks in speculative deployments: a KDA layer merges several ranks' requests into one group that splits the heads
+//! ([`KdaGroup`]), and a long prefill chunk is split into segments over the ranks ([`DsaCpChunk`]: the DSA layers only, or whole layers).
 //!
-//! 两者都不改变“一个 rank 一份批次”的主体，只是个别子层在另一份批次上跑，所以规则全部在这里算成 named batch：
+//! Each rank still has one batch of its own; only a few sublayers run on another one. So every rule here ends up as a named batch:
 //!
-//! | 名字 | 挂在 | 内容 |
+//! | Name | On | Contents |
 //! |---|---|---|
-//! | [`KDA_GROUPS`] | 迭代 | `rank_batches[g]` 是第 g 组合并的 attention 批次，它的 `rank_batches` 是各成员的行 |
-//! | [`DSA_REDISTRIBUTED`] | rank | 拆开的 chunk 离开 root、各段加到算它的 rank 之后，这个 rank 的 DSA 批次 |
-//! | [`KDA_SEGMENTS`] | rank | 整层拆开的 chunk 落在这个 rank 上的各段 |
-//! | [`DSA_ROOTS`] | 迭代 | `rank_batches[i]` 是第 i 个 root，它的 `rank_batches` 是发给其余各 rank 的行 |
-//! | [`PREFIX_ROOTS`] | 迭代 | `rank_batches[r]` 是 rank r 要广播前缀的请求 |
+//! | [`KDA_GROUPS`] | iteration | `rank_batches[g]` is group g's merged attention batch; its `rank_batches` are the members' rows |
+//! | [`DSA_REDISTRIBUTED`] | rank | the rank's DSA batch: split chunks leave their root, each segment joins the rank that runs it |
+//! | [`KDA_SEGMENTS`] | rank | the segments of whole-layer split chunks that this rank runs |
+//! | [`DSA_ROOTS`] | iteration | `rank_batches[i]` is the i-th root; its `rank_batches` are the rows sent to each of the other ranks |
+//! | [`PREFIX_ROOTS`] | iteration | `rank_batches[r]` has the requests whose prefix rank r broadcasts |
 
 use crate::contract::{DsaCpChunk, DsaCpScope, SpeculativeArchInput, split_short_appends};
 use crate::common::Fabric;
@@ -29,25 +29,25 @@ pub(super) const DSA_REDISTRIBUTED: &str = "dsa_redistributed";
 const KDA_SEGMENTS: &str = "kda_segments";
 const DSA_ROOTS: &str = "dsa_cp_roots";
 const PREFIX_ROOTS: &str = "dsa_cp_prefix_roots";
-/// 迭代：有拆开的 chunk。
+/// Iteration: it has split chunks.
 const HAS_CHUNKS: &str = "context_parallel";
-/// attention 批次：有不属于拆开的段的 KDA 工作。
+/// Attention batch: it has KDA work other than split segments.
 const HAS_OWN_KDA_ROWS: &str = "own_kda_rows";
-/// 每个 rank 在 [`DSA_REDISTRIBUTED`] 里的行、新写的 MLA latent 行、新写的 indexer 条目。
+/// Per rank: rows in [`DSA_REDISTRIBUTED`], newly written MLA latent rows, newly written indexer entries.
 const REDISTRIBUTED_ROWS: &str = "dsa_redistributed_rows";
 const LATENT_ROWS: &str = "dsa_cp_latent_rows";
 const INDEXER_ROWS: &str = "dsa_cp_indexer_rows";
-/// 整层拆开的 chunk 数，以及其中最后一段不在 root 上、要把末尾状态发回去的。
+/// Whole-layer split chunks, and those whose last segment is not on the root, so the final state has to be sent back.
 const STATE_SCANS: &str = "kda_cp_state_scans";
 const STATE_RETURNS: &str = "kda_cp_state_returns";
 /// Row counts [`with_context_parallel`] gives.
 pub(super) const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[RowCountSource::Named(REDISTRIBUTED_ROWS), RowCountSource::Named(LATENT_ROWS),
     RowCountSource::Named(INDEXER_ROWS), RowCountSource::Named(STATE_SCANS), RowCountSource::Named(STATE_RETURNS)];
 
-// ───────────────────────── 图 ─────────────────────────
+// ───────────────────────── Graph ─────────────────────────
 
-/// 相邻 size 个 DP rank 合成一组，一起跑一个切头的子层：前面收齐组里各 rank 的输入行，后面把部分和相加分回各 rank。
-/// 收和发各自逐次取 MNNVL 与 NCCL 里快的。
+/// Each `size` adjacent DP ranks form a group that runs one sublayer with its heads split: the members' input rows are gathered before it,
+/// and the partial sums are reduced back to the members after it. Each exchange takes the faster of MNNVL and NCCL, launch by launch.
 pub(super) struct KdaGroup {
     size: u32,
     exchange: ExpertParallelGroup,
@@ -59,9 +59,10 @@ impl KdaGroup {
         KdaGroup { size, exchange }
     }
 
-    /// inputs 是每个 DP rank 的 [PaddedTokens, hidden]。sublayer 在组的批次上算收齐的 [Tokens, hidden]，返回部分和。
+    /// `inputs`: [PaddedTokens, hidden] of each DP rank. `sublayer` maps the gathered [Tokens, hidden] to a partial sum, on the group's
+    /// batch.
     pub(super) fn forward(&self, inputs: &[Tensor], sublayer: impl Fn(Tensor) -> Tensor) -> Vec<Tensor> {
-        // 各成员带自己的行；NCCL 版本要的组只有 rank 数和 fabric。
+        // The members carry their own rows; the group the NCCL version needs is only a rank count and a fabric.
         let member_rows = RowsPerRank::RankBatches(RowCountSource::PaddedTokens);
         let nccl_group = CommunicationGroup { rank_count: self.exchange.rank_count, fabric: self.exchange.fabric };
         let groups = inputs.len() as u32 / self.size;
@@ -73,11 +74,11 @@ impl KdaGroup {
                 Candidate::new(|| vec![op::row_all_gather("all_gather", members, member_rows, RowCountSource::GatheredTokens, &self.exchange)]),
                 Candidate::new(|| vec![op::broadcast_rows("broadcast", members, member_rows, RowCountSource::GatheredTokens, nccl_group)]).only_if(has_rows.clone()),
             ])[0];
-            // 补齐的行一起收发，子层只算真实行。
+            // Padded rows travel too; the sublayer computes the real rows only.
             let partial = sublayer(dsl::view_with_rows(gathered, RowCountSource::Tokens, "attn_tp.rows"));
             let partial = dsl::view_with_rows(partial, RowCountSource::GatheredTokens, "attn_tp.partial");
             op::fastest("attn_tp.output", vec![
-                // 与 MoE 的 combine 同一个 L1 kind，那边的 backend 由部署的交换方式定。
+                // Same L1 kind as the MoE combine, whose backend follows the deployment's expert exchange.
                 Candidate::new(|| op::moe_ep_reduce_scatter("reduce_scatter", &[partial], RowCountSource::PaddedTokens, &self.exchange))
                     .with_backends(BackendDefaults::new().kind::<MoeEpReduceScatterSpec>(&["mnnvl_lamport", "mnnvl_pull"])),
                 Candidate::new(|| op::reduce_rows("reduce", partial, RowCountSource::PaddedTokens, nccl_group)).only_if(has_rows),
@@ -87,18 +88,18 @@ impl KdaGroup {
     }
 }
 
-/// 部署编译了 context parallel 时，一层里多出来的部分。
+/// What a layer gains when the deployment compiles context parallelism.
 pub(super) struct ContextParallelExchange {
     pub(super) rank_count: u32,
     pub(super) rank_token_budget: u32,
 }
 
-/// 这一迭代有拆开的 chunk。
+/// This iteration has split chunks.
 pub(super) fn has_chunks() -> BatchPredicate {
     BatchPredicate::flag(HAS_CHUNKS)
 }
 
-/// 在 attention 批次上：除了整层拆开的段，还有自己的 KDA 工作。
+/// On an attention batch: it has KDA work of its own besides the whole-layer split segments.
 pub(super) fn has_own_kda_rows() -> BatchPredicate {
     BatchPredicate::flag(HAS_OWN_KDA_ROWS)
 }
@@ -108,13 +109,13 @@ impl ContextParallelExchange {
         ExpertParallelGroup::new(self.rank_count, Fabric::Nvlink, max_total_rows)
     }
 
-    /// 前向开头一次：各 root 广播其余 rank 还没有的前缀 cache（全部 DSA 层合成一个 buffer）。
+    /// Once at the start of the forward: each root broadcasts the prefix cache the other ranks lack (all DSA layers in one buffer).
     pub(super) fn broadcast_prefixes(&self, parts: &[crate::contract::kv_layout::KvCachePart]) {
         dsl::when(&has_chunks(), || dsl::on_batch(PREFIX_ROOTS, || op::nccl_broadcast_prefixes("dsa_cp.prefix_broadcast", parts, CommunicationGroup { rank_count: self.rank_count, fabric: Fabric::Nvlink })));
     }
 
-    /// DSA 子层跨 rank：root 分发 hidden → 各 rank 算自己的请求和段 → 收齐新写的 KV → 输出还给 root。
-    /// inputs 和返回值都是每个 rank 的 [PaddedTokens, hidden]。
+    /// The DSA sublayer across ranks: roots scatter hidden → each rank runs its own requests and segments → the new KV rows are gathered →
+    /// the outputs return to the roots. `inputs` and the result are [PaddedTokens, hidden] per rank.
     pub(super) fn dsa(&self, inputs: &[Tensor], attention: impl Fn(Tensor) -> Tensor) -> Vec<Tensor> {
         let redistributed_rows = RowCountSource::Named(REDISTRIBUTED_ROWS);
         let rows = dsl::on_batch(DSA_ROOTS, || op::scatter_rows("dsa_cp.hidden_scatter", inputs, redistributed_rows, &self.group(self.rank_token_budget)));
@@ -123,7 +124,7 @@ impl ContextParallelExchange {
             let attended = dsl::on_batch(DSA_REDISTRIBUTED, || attention(hidden));
             dsl::view_with_rows(attended, redistributed_rows, "dsa_cp.attention_output")
         });
-        // 新写的 cache 行不在录制里，用 attention 的输出表示先后。
+        // The recording has no tensor for the new cache rows; the attention output stands for them to keep the order.
         let new_entries = |rows: &'static str, values: u32| -> Vec<Tensor> {
             attended.iter().map(|&output| op::approximate_view(rows, output, vec![Extent::BatchRows(RowCountSource::Named(rows)), Extent::Fixed(values.into())], DType::Bf16,
                 Approximation::Undefined("stands for the cache rows this rank just wrote; the attention does not record them"))).collect()
@@ -137,7 +138,8 @@ impl ContextParallelExchange {
         dsl::on_batch(DSA_ROOTS, || op::gather_rows("dsa_cp.output_gather", &attended, RowCountSource::PaddedTokens, &self.group(self.rank_token_budget)))
     }
 
-    /// KDA 子层里整层拆开的段：各 rank 算自己的段（全部头），按段扫描状态，末尾的状态发回 root。
+    /// Whole-layer split segments in KDA: each rank runs its own (all heads), the states are scanned, and the final state returns to the
+    /// root.
     pub(super) fn kda_segments(&self, inputs: &[Tensor], whole_heads: &KdaAttentionBlock) {
         dsl::per_rank_with_local_batch(self.rank_count, |rank| {
             let hidden = dsl::view_with_rows(inputs[rank as usize], RowCountSource::Tokens, "kda_cp.segments_input");
@@ -148,13 +150,13 @@ impl ContextParallelExchange {
     }
 }
 
-// ───────────────────────── 批次 ─────────────────────────
+// ───────────────────────── Batches ─────────────────────────
 
-/// 一个 rank 在拆分之后的工作。
+/// One rank's work after the split.
 pub(super) struct RankWork {
-    /// 留在这个 rank 的 prefill chunk：整层拆开的不算。
+    /// Prefill chunks that stay on this rank: all but the whole-layer split ones.
     pub(super) prefill_chunk_pairs: Vec<(u32, u32)>,
-    /// 整层拆开的 chunk 落在这个 rank 上的各段的 token 数。
+    /// Token counts of the whole-layer split segments this rank runs.
     pub(super) segment_tokens: Vec<u32>,
 }
 
@@ -169,13 +171,13 @@ impl RankWork {
     }
 }
 
-/// rank 的 prefill chunk 去掉 moves 说要搬走的。
+/// The rank's prefill chunks without those `moves` takes away.
 fn pairs_staying(input: &SpeculativeArchInput, rank: usize, moves: impl Fn(&DsaCpChunk) -> bool) -> Vec<(u32, u32)> {
     let moved = |index: usize| input.dsa_cp.iter().any(|chunk| usize::from(chunk.owner) == rank && chunk.pair_index as usize == index && moves(chunk));
     input.groups[rank].prefill_chunk_pairs.iter().enumerate().filter(|&(index, _)| !moved(index)).map(|(_, &pair)| pair).collect()
 }
 
-/// 部署编译了 context parallel 时，一个 rank 的批次另带的几份。attention 是它没拆时的 attention 批次。
+/// Adds a rank's extra batches when the deployment compiles context parallelism. `attention` is its attention batch before the split.
 pub(super) fn with_context_parallel(rank_batch: IterationBatch, attention: &IterationBatch, input: &SpeculativeArchInput, rank: usize, work: &RankWork,
     verify_width: u32) -> IterationBatch {
     let segments: Vec<_> = input.dsa_cp.iter().flat_map(|chunk| &chunk.segments).filter(|segment| usize::from(segment.rank) == rank).collect();
@@ -183,7 +185,7 @@ pub(super) fn with_context_parallel(rank_batch: IterationBatch, attention: &Iter
     let redistributed = if segments.is_empty() && !owns_chunk {
         attention.clone()
     } else {
-        // 只有一个 token 的段仍是 prefill 行：它是 chunk 的一部分，不是追加一个 token 的请求。
+        // A one-token segment is still a prefill row: it is part of a chunk, not a request that appends one token.
         dsa_batch(&pairs_staying(input, rank, |_| true), segments.iter().map(|segment| (segment.prefix, segment.tokens)),
             input.groups[rank].decode_requests.iter().map(|request| request.kv_len), verify_width)
     };
@@ -196,7 +198,7 @@ pub(super) fn with_context_parallel(rank_batch: IterationBatch, attention: &Iter
         .with_named_batch(KDA_SEGMENTS, segment_batch)
 }
 
-/// attention 批次标上有没有自己的 KDA 工作；没有时里面是占位的 decode 请求，KDA 写零。
+/// Flags whether the attention batch has KDA work of its own; if not, it holds a placeholder decode request and KDA writes zero.
 pub(super) fn mark_own_kda_rows(attention: IterationBatch, work: &RankWork, decode_requests: usize) -> IterationBatch {
     let idle = work.prefill_chunk_pairs.is_empty() && decode_requests == 0 && !work.segment_tokens.is_empty();
     attention.with_flag(HAS_OWN_KDA_ROWS, !idle)
@@ -207,14 +209,14 @@ fn prefill_batch(prefill_chunk_pairs: Vec<(u32, u32)>) -> IterationBatch {
     IterationBatch { token_count: rows, padded_token_count: rows, request_count: prefill_chunk_pairs.len() as u32, prefill_chunk_pairs, ..IterationBatch::default() }
 }
 
-/// DSA 的批次：自己的请求照常分（追加一个 token 的并进 decode），再加上拆来的段。可以是空的。
+/// A DSA batch: the rank's own requests split as usual (one-token appends join the decodes), plus the segments sent to it. May be empty.
 pub(super) fn dsa_batch(own_pairs: &[(u32, u32)], segments: impl Iterator<Item = (u32, u32)>, decode_kv_lens: impl Iterator<Item = u32>, verify_width: u32) -> IterationBatch {
     let (mut prefills, appended_contexts) = split_short_appends(own_pairs);
     prefills.extend(segments);
     kda_verify_batch(verify_attention_batch(prefills, decode_kv_lens.chain(appended_contexts), verify_width))
 }
 
-/// 各 rank 的批次合成一次迭代，加上 KDA 组和 context parallel 的几份。
+/// Joins the ranks' batches into one iteration, with the batches of the KDA groups and of context parallelism.
 pub(super) fn iteration_batch(rank_batches: Vec<IterationBatch>, input: &SpeculativeArchInput, kda_group_size: u32, scope: Option<DsaCpScope>) -> IterationBatch {
     let groups = (kda_group_size > 1).then(|| {
         let segment_rows = |rank: usize| if scope.is_some() { rank_batches[rank].step(BatchStep::Named(KDA_SEGMENTS)).token_count } else { 0 };
@@ -240,11 +242,11 @@ pub(super) fn iteration_batch(rank_batches: Vec<IterationBatch>, input: &Specula
         .with_named_batch(PREFIX_ROOTS, prefix_roots(input))
 }
 
-/// 一组的批次：成员的 attention 请求合在一起；`rank_batches` 只带各成员进出子层的行（整层拆开的段不参加）。
+/// A group's batch: the members' attention requests merged; `rank_batches` has each member's rows (no whole-layer segments).
 fn kda_group_batch(members: &[IterationBatch], segment_rows: impl Fn(usize) -> u32, context_parallel: bool) -> IterationBatch {
     let attention: Vec<&IterationBatch> = members.iter().map(|member| member.step(BatchStep::Named(ATTENTION_BATCH))).collect();
     let working: Vec<&IterationBatch> = attention.iter().copied().filter(|batch| !context_parallel || batch.flag(HAS_OWN_KDA_ROWS)).collect();
-    // 都没有时留一个占位的请求，Input 照常有值。
+    // If no member has work, keep one placeholder request so the Inputs still have values.
     let merged = if working.is_empty() { &attention[..1] } else { &working[..] };
     let merged = IterationBatch {
         token_count: merged.iter().map(|batch| batch.token_count).sum(),
@@ -263,7 +265,7 @@ fn rows_only(rows: u32) -> IterationBatch {
     IterationBatch { token_count: rows, padded_token_count: rows, ..IterationBatch::default() }
 }
 
-/// 只拆 DSA 的 chunk 的 root，按 chunk 出现的顺序；同一个 root 的几个 chunk 合成一次收发。
+/// Roots of the chunks whose DSA alone is split, in the order the chunks appear; the chunks of one root share one scatter and gather.
 fn dsa_roots(input: &SpeculativeArchInput) -> IterationBatch {
     let mut roots: Vec<(u16, Vec<u32>)> = Vec::new();
     for chunk in input.dsa_cp.iter().filter(|chunk| chunk.scope == DsaCpScope::Dsa) {
@@ -291,7 +293,7 @@ fn prefix_roots(input: &SpeculativeArchInput) -> IterationBatch {
     IterationBatch { rank_batches: roots, ..IterationBatch::default() }
 }
 
-/// 拆开的 chunk 是否自洽（与原 arch 的 `context_parallel_traffic` 相同的规则）。
+/// Whether the split chunks are consistent.
 pub(super) fn check_chunks(input: &SpeculativeArchInput, scope: Option<DsaCpScope>) -> Result<(), String> {
     if !input.dsa_cp.is_empty() && scope.is_none() {
         return Err("DSA context-parallel chunks need dsa_context_parallel".into());

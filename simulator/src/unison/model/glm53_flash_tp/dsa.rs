@@ -1,11 +1,12 @@
-//! GLM-5.3 的 DSA attention 组件：MLA（latent KV）+ tokens_per_pool 池化 indexer + 稀疏 attention。
-//! 建模逐项照搬 `worklet/glm53_dsa_attn_local.rs`（每个 TP rank 一份；MLA 头按 TP 切，indexer 头复制）。
+//! The DSA attention sublayer of GLM-5.3: MLA (latent KV), an indexer pooled by tokens_per_pool, and sparse attention. One copy per TP
+//! rank: MLA heads are split by TP, indexer heads are replicated.
 //!
-//! 照搬的建模决策（不是 DSL 的规则）：
-//! - indexer 和 MLA 之间的小 kernel（k norm、权重乘 scale、写池、池展开、layout copy）没有专门的 L1 kind，按 elementwise 的字节计价；
-//! - 它们周围的 eager torch 小发射（`dsa.glue.*`、`dsa.prefill_glue.*`）逐次列出，次数和每行字节数照 vLLM 5629b2614 的
-//!   `glm5next/nvidia/sparse_indexer.py`，也按 elementwise 计价；
-//! - attention 内部全用真实行（不补 CUDA graph 的行）。
+//! Modeling decisions (not DSL rules):
+//! - The small kernels between the indexer and MLA (k norm, weights × scale, pool write, pool expansion, layout copy) have no L1 kind of
+//!   their own and are priced by their bytes as elementwise.
+//! - The small eager torch launches around them (`dsa.glue.*`, `dsa.prefill_glue.*`) are listed one by one, with counts and bytes per row
+//!   as in vLLM 5629b2614's `glm5next/nvidia/sparse_indexer.py`, and are also priced as elementwise.
+//! - Everything inside attention uses the real rows (no CUDA graph padding).
 
 use crate::unison::model::glm53_flash_config::{CACHE_BLOCK_SIZE, Glm53FlashModelCfg, Glm53FlashVllmParallel, SELECTED_K};
 use crate::timing::bridge::DType;
@@ -22,67 +23,69 @@ use super::kda::{self, PREFILL_BATCH};
 
 const ACTIVATION_DTYPE: DType = DType::Bf16;
 
-// 原 worklet 的 glue 常数。
-/// MLA layout copy 的有效字节倍数。
+// Scale a slow copy's bytes to its measured time at T = 2048 (capture 20260924_0, iteration 886), below streaming bandwidth.
+/// MLA layout copies. q_concat: 64 MiB in 98.4 us, ~1/10 of streaming bandwidth; output_copy: 64 MiB in 32.2 us, ~1/3.5 (7/2).
 const Q_CONCAT_EFFECTIVE_FACTOR: u32 = 10;
 const OUTPUT_COPY_EFFECTIVE_NUM: u32 = 7;
 const OUTPUT_COPY_EFFECTIVE_DEN: u32 = 2;
-/// prefill 时 tokens_per_pool 的 gather 发射两次。
+/// Prefill gathers over tokens_per_pool in two launches.
 const PREFILL_GATHER_LAUNCHES: u32 = 2;
 
-/// 按总字节计价的拷贝用它作一行：profile.db 里这个宽度的 torch 拷贝测过。
+/// Row size for copies priced by total bytes: profile.db has torch copies measured at this width.
 pub(super) const COPY_PRICED_ROW_BYTES: u32 = 4096;
-/// int32 转 int64 用它作一行的输入，理由同上（选出的 512 个池号转 int64 就是这个宽度）。
+/// Input row size for int32 to int64 casts, for the same reason (casting the 512 selected pool ids has this width).
 const INT64_CAST_PRICED_ROW_BYTES: u32 = 2048;
 
-/// 写因果下标的四次发射：arange、广播拷进各行、`列号 > 位置` 的比较、把 mask 处填成 −1。
+/// The four launches that write causal indices: arange, broadcast copy into the rows, `column > position`, and the masked −1 fill.
 const CAUSAL_FILL_LAUNCHES: u32 = 4;
 
-/// MLA query 和 latent KV 转 fp8 时除以的 scale：checkpoint 没有给，引擎用 1（vLLM 5629b2614 的 `mla_attention.py`，`_q_scale`、`_k_scale`；
-/// 加载真权重后打印过，都是 1.0）。
+/// Divisor when the MLA query and latent KV convert to fp8: the checkpoint has none and the engine uses 1 (vLLM 5629b2614
+/// `mla_attention.py`, `_q_scale` and `_k_scale`; printed after loading the real weights, all are 1.0).
 const LATENT_FP8_SCALE: f64 = 1.0;
 
-/// 整批 prefill 请求的上下文都不超过 index_topk 时（每行都看得到全部前文，选池没有意义），prefill 行怎么算 attention。
+/// Attention for prefill rows when no prefill context in the batch exceeds index_topk (rows see their whole prefix, no need to select).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShortPrefillAttention {
     #[default]
-    /// 和 decode 行一起走稀疏 MLA，下标是因果的。vLLM 开 `sparse_mla_force_mqa` 时这样跑，手写 arch 也只有这一种。
+    /// Sparse MLA together with the decode rows, on causal indices. vLLM does this with `sparse_mla_force_mqa`.
     SparseSelected,
-    /// vLLM 的默认：latent 展开成每头的 key 和 value 做普通 attention，续接的请求再对 cache 里的前文算一次、按 logsumexp 合并；decode 行仍走稀疏 MLA。
-    /// 它的几个 kernel 在 profile.db 里还没有行，选了就建不出代价模型。
+    /// vLLM's default: expand the latents into per-head keys and values for dense attention; continued requests attend once more over the
+    /// cached prefix and merge by logsumexp. Decode rows still use sparse MLA. profile.db has no rows for some of its kernels yet, so
+    /// choosing it cannot build a cost model.
     AttendAll,
 }
 
-/// 稀疏 MLA 的 prefill query 怎么分给 TP 组。decode 行总是按头。
+/// How sparse MLA's prefill queries are split over the TP group. Decode rows are always split by head.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrefillQuerySharding {
     #[default]
-    /// 每个 rank 算自己的头、全部行。vLLM 关掉 `attention_config.sparse_mla_shard_q` 时这样跑，手写 arch 也只有这一种。
+    /// Each rank computes its own heads for all rows. vLLM does this with `attention_config.sparse_mla_shard_q` off.
     ByHeads,
-    /// vLLM 的 TP 默认（ShardQ）：prefill 够大的迭代（[`QueryShardRule::applies`]）里，每个 rank 算自己分到的 token、全部头，前后各一次跨 rank 交换；
-    /// indexer 的打分、选池也只算这些 token。其余迭代同 ByHeads。
+    /// vLLM's default under TP (ShardQ): in iterations with enough prefill ([`QueryShardRule::applies`]) each rank computes all heads for
+    /// its own tokens, with an exchange across ranks before and after, and the indexer scores and selects for those tokens only. Other
+    /// iterations are as ByHeads.
     ByTokens,
 }
 
-/// 部署怎么跑 DSA：每请求几行、indexer 怎么计价、哪几次发射合成融合 kernel。`Default` 是普通解码、逐个发射。
+/// How the deployment runs DSA: rows per request, indexer pricing, fused launches. `Default`: plain decoding, launched one by one.
 #[derive(Clone, Copy, Debug)]
 pub struct DsaKernelPath {
-    /// 每个 decode 请求的行数：普通解码 1，投机验证 1 + draft 数。
+    /// Rows per decode request: 1 for plain decoding, 1 + draft tokens for speculative verify.
     pub verify_width: u32,
     pub decode_pricing: DecodeIndexerPricing,
-    /// hidden 的五个投影合成一次 fp32 输出的 gemm，decode 行由一个 kernel 拆开、归一化并写进两个 cache。
+    /// The five projections of hidden are one fp32-output gemm; one kernel splits and normalizes the decode rows and writes both caches.
     pub fused_hidden_projection: bool,
-    /// q_b 和 indexer wq_b 合成一次 gemm，Hadamard、量化和权重缩放合成一次发射。
+    /// q_b and the indexer's wq_b are one gemm; Hadamard, quantization and weight scaling are one launch.
     pub fused_query_projection: bool,
-    /// q absorb 直接输出 fp8。
+    /// The q absorb outputs fp8 directly.
     pub absorb_quantizes: bool,
-    /// decode 行选出的池直接写成 page table。
+    /// The pools selected for decode rows are written directly as a page table.
     pub fused_page_table: bool,
     pub short_prefill_attention: ShortPrefillAttention,
     pub prefill_query_sharding: PrefillQuerySharding,
-    /// ByTokens 时一次迭代至少要有的 prefill 行数：vLLM 的 `attention_config.sparse_mla_shard_q_min_tokens`。
+    /// Fewest prefill rows for ByTokens in an iteration: vLLM's `attention_config.sparse_mla_shard_q_min_tokens`.
     pub shard_q_min_tokens: u32,
 }
 
@@ -103,7 +106,8 @@ impl Default for DsaKernelPath {
 }
 
 impl DsaKernelPath {
-    /// 引擎里直接写 torch 表达式的那几次发射（其余小发射是 triton）的调用名：部署给它们另外的候选 backend。融合了的不录，也就不列。
+    /// Call names of the launches the engine writes as plain torch expressions (the other small ones are triton); deployments give them
+    /// other candidate backends. Fused ones are not recorded and not listed.
     pub fn eager_torch_calls(&self) -> Vec<&'static str> {
         let mut calls = vec![
             "dsa.glue.topk_buffer_fill", "dsa.prefill_glue.pool_ids_to_int64", "dsa.prefill_glue.positions_to_int32", "dsa.prefill_glue.seq_lens_plus_one",
@@ -125,7 +129,7 @@ impl DsaKernelPath {
         calls
     }
 
-    /// [`PrefillQuerySharding::ByTokens`] 时有值：程序求值的批次要先过 [`QueryShardRule::attach_share_and_rows`]。
+    /// Set for [`PrefillQuerySharding::ByTokens`]: batches first go through [`QueryShardRule::attach_share_and_rows`].
     pub fn query_shard_rule(&self, model: &Glm53FlashModelCfg, tp_size: u32) -> Option<QueryShardRule> {
         (self.prefill_query_sharding == PrefillQuerySharding::ByTokens).then_some(QueryShardRule {
             tp_size, index_topk: model.index_topk, min_prefill_tokens: self.shard_q_min_tokens, max_decode_rows: self.verify_width,
@@ -133,7 +137,7 @@ impl DsaKernelPath {
     }
 }
 
-/// hidden 的投影：分开的四次 gemm 加 q / kv 下投影，或一次融合的 fp32 gemm。
+/// Projections of hidden: four separate gemms, one of them the q / kv down-projection, or one fused fp32 gemm.
 enum HiddenProjection {
     Separate { fused_qkv_a: Tensor, wk_weights: Tensor, head_weights: Tensor, gate_score: Tensor },
     Fused { weight: Tensor, columns: SplitRowColumns },
@@ -141,11 +145,11 @@ enum HiddenProjection {
 
 enum QueryProjection {
     Separate { q_b_proj: Tensor, wq_b: Tensor },
-    /// [heads·qk_nope + index_heads·index_dim, q_lora]。
+    /// [heads·qk_nope + index_heads·index_dim, q_lora].
     Fused(Tensor),
 }
 
-/// attention 前算好的每行的东西，各 [Tokens, …]。
+/// Per-row tensors computed before attention, each [Tokens, …].
 struct AttentionRows {
     query_nope: Tensor,
     latent_kv: Tensor,
@@ -159,13 +163,13 @@ struct AttentionRows {
 pub struct DsaAttentionBlock {
     hidden_projection: HiddenProjection,
     query_projection: QueryProjection,
-    /// [q 的, latent kv 的] 下投影之后的 RMSNorm 权重。
+    /// RMSNorm weights after the down-projections of [q, latent kv].
     latent_norms: [Tensor; 2],
-    /// indexer key 的 LayerNorm：[weight, bias]，fp32。
+    /// LayerNorm of the indexer key: [weight, bias], fp32.
     index_key_norm: [Tensor; 2],
     q_absorb: Tensor,
     v_up: Tensor,
-    /// latent 展开成逐头的 key ‖ value：只有 [`ShortPrefillAttention::AttendAll`] 用。
+    /// Expands latents to per-head key ‖ value; only for [`ShortPrefillAttention::AttendAll`].
     dense: Option<(Tensor, DenseAttentionHeads)>,
     o_proj: Tensor,
     q_lora_rank: Dim,
@@ -175,7 +179,7 @@ pub struct DsaAttentionBlock {
     hidden_width: Dim,
     query_nope_width: Dim,
     path: DsaKernelPath,
-    /// 这个 rank 的 MLA 头数。
+    /// This rank's MLA heads.
     heads: Dim,
     rms_eps: f64,
     indexer: KpoolIndexer,
@@ -183,7 +187,7 @@ pub struct DsaAttentionBlock {
     sparse_attention: KpoolSparseMla,
     tensor_parallel_size: u32,
     mla_cache: Tensor,
-    /// 部署的 kernel path 有 MLA 的 q concat / output copy 两次 layout copy。
+    /// The deployment's kernel path has MLA's two layout copies, q concat and output copy.
     mla_layout_copies: bool,
 }
 
@@ -198,7 +202,7 @@ impl DsaAttentionBlock {
                 "按 token 分 prefill query 只接了普通解码、逐个发射、没有 MLA layout copy 的路径（vLLM 5629b2614）");
         }
         assert!(model.num_attention_heads % tp_size == 0, "attention heads {} 不能被 TP {tp_size} 整除", model.num_attention_heads);
-        // MLA 头按 TP 切；indexer 头每个 rank 都有完整的一份。hidden 不切。
+        // MLA heads are split by TP; every rank has all indexer heads. hidden is not split.
         let heads = Dim::param("num_attention_heads", model.num_attention_heads) / Dim::param("tp", tp_size);
         let hidden = Dim::param("hidden", model.hidden);
         let q_lora_rank = Dim::param("q_lora_rank", model.q_lora_rank);
@@ -209,9 +213,9 @@ impl DsaAttentionBlock {
         let index_head_dim = Dim::param("index_head_dim", model.index_head_dim);
         let prefix = format!("layers.{layer}.dsa");
         let weight = |name: &str, shape: Vec<Dim>| dsl::parameter(&format!("{prefix}.{name}.weight"), shape, ACTIVATION_DTYPE);
-        // checkpoint 里是 fp8（带块 scale），引擎加载时还原成 bf16。
+        // fp8 with block scales in the checkpoint; the engine restores bf16 when it loads them.
         let dequantized = |name: &str, shape: Vec<Dim>| dsl::parameter_converted_from(&format!("{prefix}.{name}.weight"), shape, ACTIVATION_DTYPE, Some(DType::Fp8E4m3));
-        // checkpoint 里是 bf16，引擎转成 fp32。
+        // bf16 in the checkpoint; the engine converts them to fp32.
         let widened = |name: &str, shape: Vec<Dim>| dsl::parameter_converted_from(&format!("{prefix}.{name}"), shape, DType::Fp32, Some(DType::Bf16));
         let index_key_norm = |name: &str| widened(&format!("indexer.k_norm.{name}"), vec![index_head_dim.clone()]);
         let indexer = KpoolIndexer {
@@ -293,13 +297,13 @@ impl DsaAttentionBlock {
         }
     }
 
-    /// hidden: [RowCountSource::Tokens, hidden] bf16（真实行）；返回 [RowCountSource::Tokens, hidden] bf16（o_proj 的部分和，all-reduce 由调用方做）。
+    /// hidden: [RowCountSource::Tokens, hidden] bf16 (real rows). Returns o_proj's partial sum in the same shape; the caller all-reduces.
     pub fn forward(&self, hidden: Tensor) -> Tensor {
-        // q 和 latent kv 的下投影和归一化；融合投影同时给出 indexer 的 key、门控分数和每头权重。
+        // Down-project and normalize q and latent kv; the fused projection also gives the indexer's key, gate score and per-head weights.
         let (latents, fused_rows) = self.project_latents(hidden);
         let latent_kv = dsl::part(latents, "kv");
         let (query_nope, index_query) = self.project_query(dsl::part(latents, "q"));
-        // indexer：每头权重和 key，query 做 Hadamard 旋转和量化。
+        // Indexer: per-head weights and key; the query gets a Hadamard rotation and is quantized.
         let (index_key, head_weights) = match (&self.hidden_projection, &fused_rows) {
             (HiddenProjection::Separate { wk_weights, head_weights, .. }, _) => self.index_key_and_weights(hidden, *wk_weights, *head_weights),
             (HiddenProjection::Fused { .. }, rows) => rows.as_ref().map(|rows| (rows.index_key, rows.head_weights)).expect("融合投影给出各段"),
@@ -310,10 +314,10 @@ impl DsaAttentionBlock {
             (HiddenProjection::Fused { .. }, rows) => rows.as_ref().map(|rows| rows.gate_score).expect("融合投影给出各段"),
         };
 
-        // 选池：每行要看的 token 位置写进 token_indices。
+        // Select pools: the token positions each row attends to are written into token_indices.
         let token_indices = dsa::token_indices("dsa.token_indices", SELECTED_K);
         self.store_prefill_pools(index_key, gate_score);
-        // page table 融合时 decode 行不经过这块缓冲。
+        // With a fused page table the decode rows bypass this buffer.
         let buffer_rows = if self.path.fused_page_table { RowwiseOpRowCount::PrefillTokens } else { RowwiseOpRowCount::Tokens };
         dsa::clear_token_indices("dsa.glue.topk_buffer_fill", token_indices, launch_cost(buffer_rows, 0, 4 * SELECTED_K));
         let rows = AttentionRows { query_nope, latent_kv, index_key, gate_score, quantized_query, index_weights, token_indices };
@@ -328,30 +332,31 @@ impl DsaAttentionBlock {
         op::gemm("dsa.o_proj", values, self.o_proj.transposed(), GemmOutput::New)
     }
 
-    /// 选池、写 latent cache、attention、v up：每个 rank 算自己的头、全部行。返回 [Tokens, heads·v_head_dim]。
+    /// Pool selection, latent cache write, attention, v up: each rank its own heads, all rows. Returns [Tokens, heads·v_head_dim].
     fn attend_by_heads(&self, rows: &AttentionRows) -> Tensor {
         let AttentionRows { query_nope, latent_kv, token_indices, .. } = *rows;
         self.select_prefill(rows.quantized_query, rows.index_weights, token_indices);
         let decode_page_table = self.select_decode(rows.index_key, rows.gate_score, rows.quantized_query, rows.index_weights, token_indices);
 
-        // latent KV 在 q 吸收之前写进 cache；融合投影的 decode 行已经在拆分的那次发射里写了。
+        // Latent KV is cached before the q absorb; with the fused projection the split launch already wrote the decode rows.
         let append_rows = if self.path.fused_hidden_projection { RowCountSource::PrefillTokens } else { RowCountSource::Tokens };
         dsa::mla_cache_append("dsa.sparse_mla.mla_cache_append", latent_kv, self.mla_cache, append_rows, &self.sparse_attention);
 
-        // 短上下文的 prefill 行有两种走法。
+        // Prefill rows with short contexts have two paths.
         dsl::variant("dsa.short_prefill_attention", self.path.short_prefill_attention, [
             (ShortPrefillAttention::SparseSelected, &|| dsa::batched_gemm("dsa.v_up", self.sparse_latents(query_nope, token_indices, decode_page_table), self.v_up)),
             (ShortPrefillAttention::AttendAll, &|| self.attend_all_when_short(query_nope, latent_kv, token_indices, decode_page_table)),
         ])
     }
 
-    /// 同 [`Self::attend_by_heads`]，但 prefill 行按 token 分给各 rank（vLLM 5629b2614 的 ShardQ）：这个 rank 只给分到的 token 打分、选池，
-    /// 用全部头算它们的 attention，再换回按头分片。decode 行不换，仍按头。q 的吸收、量化和 v up 都是全部行。
+    /// [`Self::attend_by_heads`] with the prefill rows split over the ranks by token (vLLM 5629b2614's ShardQ): this rank scores and
+    /// selects only for its tokens, runs their attention with all heads, then exchanges back to shards by head. Decode rows are not
+    /// exchanged and stay split by head. The q absorb, quantization and v up cover all rows.
     ///
-    /// 出处：`v1/attention/ops/shardq.py`；`models/glm5next/nvidia/sparse_indexer.py` 的 `shardq_gather_indices`；
-    /// `model_executor/layers/attention/mla_attention.py` 里 `use_shardq` 的分支。
+    /// Source: `v1/attention/ops/shardq.py`; `shardq_gather_indices` in `models/glm5next/nvidia/sparse_indexer.py`; the `use_shardq`
+    /// branches in `model_executor/layers/attention/mla_attention.py`.
     fn attend_by_tokens(&self, rows: &AttentionRows) -> Tensor {
-        // 下标缓冲只用前面这些行：decode 行，接着这个 rank 的 prefill 行。
+        // Only the leading rows of the index buffer are used: the decode rows, then this rank's prefill rows.
         let token_indices = dsl::view_leading_rows(rows.token_indices, DECODE_AND_SHARED_ROWS, "dsa.shard_q.token_indices");
         self.select_shared_prefill(rows.quantized_query, rows.index_weights, token_indices);
         self.select_decode(rows.index_key, rows.gate_score, rows.quantized_query, rows.index_weights, token_indices);
@@ -372,7 +377,7 @@ impl DsaAttentionBlock {
         let latents = op::sparse_mla_shard_exchange("dsa.shard_q.unshard_out", all_heads_latents, QueryShardExchange::TokensToHeads, rank_count, self.heads.clone(), latent,
             RowCountSource::PrefillTokens, RowCountSource::Tokens);
         dsl::when(&has_decode, || {
-            // 引擎里是一次连续的 memcpy，不是 kernel。
+            // One contiguous memcpy in the engine, not a kernel.
             let copy = repacked(RowCountSource::DecodeRequests, self.latent_query_bytes());
             dsa::launch("dsa.shard_q.decode_output_copy", OpMath::CopyRows, OperandNames { reads: &["input"], writes: &["output"] }, &[decode_latents], vec![],
                 &[decode_rows(latents, "dsa.shard_q.decode_output")], copy);
@@ -380,13 +385,14 @@ impl DsaAttentionBlock {
         dsa::batched_gemm("dsa.v_up", latents, self.v_up)
     }
 
-    /// 稀疏 MLA：q 吸收进 latent、fp8 量化、对选出的 token 做 attention。query_nope 的行决定算哪些行。返回 [行, heads·latent]，还没有 v up。
+    /// Sparse MLA: absorb q into the latent, quantize to fp8, attend to the selected tokens. query_nope's rows decide which rows run.
+    /// Returns [rows, heads·latent], before v up.
     fn sparse_latents(&self, query_nope: Tensor, token_indices: Tensor, decode_page_table: Option<Tensor>) -> Tensor {
         let attention = dsa::kpool_sparse_mla("dsa.sparse_mla", self.quantized_latent_query(query_nope), token_indices, decode_page_table, self.mla_cache, ACTIVATION_DTYPE, &self.sparse_attention);
         self.layout_copy("dsa.output_copy", attention, self.latent_query_bytes() * OUTPUT_COPY_EFFECTIVE_NUM / OUTPUT_COPY_EFFECTIVE_DEN)
     }
 
-    /// q 吸收进 latent，再量化成 fp8：[行, heads·latent]。
+    /// Absorbs q into the latent and quantizes it to fp8: [rows, heads·latent].
     fn quantized_latent_query(&self, query_nope: Tensor) -> Tensor {
         if self.path.absorb_quantizes {
             dsa_fused::batched_gemm_static_fp8_quant("dsa.q_absorb_fp8", query_nope, self.q_absorb, LATENT_FP8_SCALE)
@@ -395,13 +401,13 @@ impl DsaAttentionBlock {
         }
     }
 
-    /// 一行 [heads, latent] bf16 的字节数。
+    /// Bytes of one [heads, latent] bf16 row.
     fn latent_query_bytes(&self) -> u32 {
         self.heads.get() * self.kv_lora_rank.get() * ACTIVATION_DTYPE.size_bytes()
     }
 
-    /// [`ShortPrefillAttention::AttendAll`]：条件不成立的迭代整批走稀疏 MLA；成立时 prefill 行先做普通 attention，decode 行再走稀疏 MLA，
-    /// 两部分写进同一块输出（decode 行在前）。
+    /// [`ShortPrefillAttention::AttendAll`]: if the condition fails, the whole batch uses sparse MLA; if it holds, the prefill rows run
+    /// dense attention first and the decode rows sparse MLA after it, both writing into one output (decode rows first).
     fn attend_all_when_short(&self, query_nope: Tensor, latent_kv: Tensor, token_indices: Tensor, decode_page_table: Option<Tensor>) -> Tensor {
         let short = BatchPredicate::prefill_contexts_at_most(self.indexer.index_topk);
         let sparse_values = dsl::when(&short.negated(), || dsa::batched_gemm("dsa.v_up", self.sparse_latents(query_nope, token_indices, decode_page_table), self.v_up));
@@ -420,7 +426,8 @@ impl DsaAttentionBlock {
         dsl::select(&short, values, sparse_values, "dsa.values")
     }
 
-    /// 这一迭代的新 token 之间做因果 attention；有请求接着 cache 里的前文时再对前文算一次，按 logsumexp 合并。写进 output。
+    /// Causal attention among the iteration's new tokens; continued requests also attend to the cached prefix, merged by logsumexp. Writes
+    /// into output.
     fn dense_prefill_attention(&self, query: Tensor, latent_kv: Tensor, output: Tensor) {
         let (kv_b_proj, heads) = self.dense.as_ref().expect("AttendAll 声明了 kv_b_proj");
         let new_keys_and_values = op::gemm("dsa.short_prefill.kv_b_proj", latent_kv, kv_b_proj.transposed(), GemmOutput::New);
@@ -441,7 +448,7 @@ impl DsaAttentionBlock {
         });
     }
 
-    /// prefill 行凑满的池写进 pool_cache，每个请求最后几个 token 写进 tail_cache。
+    /// Writes the pools that prefill rows complete into pool_cache, and each request's last few tokens into tail_cache.
     fn store_prefill_pools(&self, index_key: Tensor, gate_score: Tensor) {
         let (index_dim, tokens_per_pool) = (self.index_head_dim.get(), self.indexer.tokens_per_pool);
         let prefill = RowwiseOpRowCount::PrefillTokens;
@@ -449,21 +456,21 @@ impl DsaAttentionBlock {
         helper("row_arange", "row = arange(prefill 行数)，int64", launch_cost(prefill, 0, 8));
         helper("pool_mask_compares", "两次比较：completes = pool_slot >= 0；inside = row >= tokens_per_pool - 1。pool_slot 是这一行结束的那个池在 pool_cache 里的格子，不结束一池的行是 -1",
             RowwiseOpCost { launch_count: 2, ..launch_cost(prefill, 8, 1) });
-        // 每行读 2 字节、写 1 字节：四行合成一行计价。
+        // Each row reads 2 bytes and writes 1: priced with four rows as one.
         helper("pool_mask_and", "write_mask = completes & inside（bool，每行 1 字节；计价把 4 行合成一行）", launch_cost(RowwiseOpRowCount::PrefillTokensDividedBy(4), 8, 4));
         helper("pool_offsets_arange", "offset = arange(tokens_per_pool)，int64", launch_cost(RowwiseOpRowCount::FixedWithPrefill(tokens_per_pool), 0, 8));
         helper("pool_first_row", "两次：first = row - (tokens_per_pool - 1)；first = clamp_min(first, 0)", RowwiseOpCost { launch_count: 2, ..launch_cost(prefill, 8, 8) });
-        // 广播的操作数按广播后的字节记。
+        // The broadcast operand counts at its broadcast size.
         helper("pool_rows", "members = first[:, None] + offset[None, :]，[prefill 行数, tokens_per_pool] int64：gather_pools 的下标", launch_cost(prefill, 8 * tokens_per_pool, 8 * tokens_per_pool));
 
-        // key 和 gate_score 各取一次。
+        // One gather for the key and one for gate_score.
         let pools = dsa::gather_pools("dsa.indexer.prefill_gather", index_key, gate_score, &self.indexer,
             RowwiseOpCost { launch_count: PREFILL_GATHER_LAUNCHES, ..launch_cost(prefill, tokens_per_pool * 2 * index_dim, tokens_per_pool * 2 * index_dim) });
         dsa::write_pools("dsa.indexer.kpool_prefill_write", pools, &self.index_pools, &self.indexer, launch_cost(prefill, 9 + 4 * index_dim, (index_dim + 4) / tokens_per_pool));
         dsa::seed_pool_tail("dsa.indexer.kpool_tail_seed", index_key, gate_score, &self.index_pools, &self.indexer, launch_cost(prefill, 8, 4));
     }
 
-    /// prefill 行：打分、top-k、展开、写进缓冲；上下文都不超过 index_topk 时不打分，直接写因果下标。
+    /// Prefill rows: score, top-k, expand, write into the buffer; if no context exceeds index_topk, write causal indices without scoring.
     fn select_prefill(&self, query: Tensor, weights: Tensor, token_indices: Tensor) {
         let short = RowwiseOpRowCount::CausalPrefillTokens { index_topk: self.indexer.index_topk };
         let pool_keys = self.gather_prefill_pool_keys();
@@ -473,8 +480,9 @@ impl DsaAttentionBlock {
         dsa::write_causal_indices("dsa.prefill_glue.short_causal_fill", token_indices, RowGroup::Prefill, causal_fill_cost(short));
     }
 
-    /// ShardQ 的迭代里 prefill 行的 [`Self::select_prefill`]：先把 query、每头权重和位置取成“全部 decode 行 + 这个 rank 的 prefill 行”，再只给这些
-    /// prefill 行打分。key 仍是请求的全部池。token_indices 只含取出来的这些行。
+    /// [`Self::select_prefill`] in a ShardQ iteration: first take the query, per-head weights and positions of "all decode rows + this
+    /// rank's prefill rows", then score only those prefill rows. The keys are still all the requests' pools. token_indices has only the
+    /// taken rows.
     fn select_shared_prefill(&self, query: Tensor, weights: Tensor, token_indices: Tensor) {
         let rows = RowwiseOpRowCount::Repacked { rows: DECODE_AND_SHARED_ROWS, row_bytes: 1, priced_row_bytes: 1 };
         let (index_heads, index_dim) = (self.index_heads.get(), self.index_head_dim.get());
@@ -501,7 +509,7 @@ impl DsaAttentionBlock {
         dsa::gather_pool_keys("dsa.prefill_glue.pool_key_gather", &self.index_pools, &self.indexer, launch_cost(packs, pool_key, pool_key))
     }
 
-    /// prefill 行：打分、top-k、展开、写进缓冲。
+    /// Prefill rows: score, top-k, expand, write into the buffer.
     fn score_and_expand_prefill(&self, query: Tensor, weights: Tensor, pool_keys: Tensor, token_indices: Tensor, indexer: &KpoolIndexer) {
         let chunks = RowwiseOpRowCount::PrefillIndexerChunks(indexer.prefill_plan());
         let selected_pools = indexer.index_topk / indexer.tokens_per_pool;
@@ -515,15 +523,16 @@ impl DsaAttentionBlock {
         dsa::write_token_indices("dsa.prefill_glue.topk_buffer_copy", expanded, token_indices, RowGroup::Prefill, self.buffer_copy_cost(chunks));
     }
 
-    /// decode 行：key 写进 tail_cache（凑满一池就压缩），再打分、top-k、展开、写进缓冲；整批上下文都不超过 index_topk、又不是重放
-    /// CUDA graph 时直接写因果下标。page table 融合时返回 decode 行的 page table，不写缓冲。
+    /// Decode rows: write the key into tail_cache (a full pool is compressed), then score, top-k, expand and write into the buffer; if no
+    /// context in the batch exceeds index_topk and no full CUDA graph is replayed, write causal indices directly. A fused page table is
+    /// returned instead of the buffer write.
     fn select_decode(&self, index_key: Tensor, gate_score: Tensor, query: Tensor, weights: Tensor, token_indices: Tensor) -> Option<Tensor> {
         let (indexer, decode) = (&self.indexer, RowwiseOpRowCount::DecodeRows);
         let selected = RowwiseOpRowCount::IndexedDecodeRows { index_topk: indexer.index_topk };
         let short = RowwiseOpRowCount::CausalDecodeRows { index_topk: indexer.index_topk };
         let selected_pools = indexer.index_topk / indexer.tokens_per_pool;
 
-        // 融合投影的 decode 行已经在拆分的那次发射里写进 indexer cache，读的是 int64 的位置。
+        // With the fused projection the split launch has already written the decode rows into the indexer cache, reading int64 positions.
         let position_casts = if self.path.fused_hidden_projection { 1 } else { 2 };
         dsa::helper_launch("dsa.glue.positions_to_int32", "position.to(int32)，decode 行。两次：一次给 kpool_decode_update，一次给展开（或写因果下标）；前者融合掉时只有后一次",
             RowwiseOpCost { launch_count: position_casts, ..launch_cost(decode, 8, 4) });
@@ -545,7 +554,7 @@ impl DsaAttentionBlock {
         page_table
     }
 
-    /// 读 int64 的池号和 int32 的长度，写 int32 的 token 下标。
+    /// Reads int64 pool ids and an int32 length, writes int32 token indices.
     fn expand_cost(&self, rows: RowwiseOpRowCount) -> RowwiseOpCost {
         launch_cost(rows, 8 * self.indexer.index_topk / self.indexer.tokens_per_pool + 4, 4 * self.indexer.expanded_width())
     }
@@ -554,28 +563,29 @@ impl DsaAttentionBlock {
         launch_cost(rows, 4 * self.indexer.expanded_width(), 4 * self.indexer.expanded_width())
     }
 
-    /// hidden 到归一化后的 q / kv latent（"q"、"kv" 两段）。融合投影时另外返回拆开的各段。
+    /// hidden to the normalized q / kv latents (parts "q" and "kv"). The fused projection also returns its split parts.
     fn project_latents(&self, hidden: Tensor) -> (Tensor, Option<SplitRows>) {
         match &self.hidden_projection {
             HiddenProjection::Separate { fused_qkv_a, .. } => {
                 let latent_parts = [("q", self.q_lora_rank.clone()), ("kv", self.kv_lora_rank.clone())];
                 let compressed = op::gemm("dsa.fused_qkv_a", hidden, fused_qkv_a.transposed(), GemmOutput::New);
                 dsl::define_parts(compressed, &latent_parts);
-                // 一次 norm 两段。
+                // One norm for both parts.
                 let normed = dsa::q_kv_rms_norm("dsa.q_kv_a_norm", compressed, Some(self.latent_norms), self.rms_eps);
                 dsl::define_parts(normed, &latent_parts);
                 (normed, None)
             }
             HiddenProjection::Fused { weight, columns } => {
                 let packed = op::gemm_fp32_output("dsa.hidden_gemm", hidden, *weight);
-                // prefill 行：拆分一次发射，q / kv 的 norm 再一次，cache 由后面的 kernel 写。
+                // Prefill rows: one launch splits them and another does the q / kv norm; later kernels write the caches.
                 let mut prefill_rows = dsa_fused::fp32_row_split_layer_norm("dsa.hidden_row_split", packed, self.index_key_norm, columns);
                 let latents = kda::prefill_rows(prefill_rows.latents, "dsa.prefill_latents");
                 dsl::define_parts(latents, &[("q", self.q_lora_rank.clone()), ("kv", self.kv_lora_rank.clone())]);
                 let normed = dsl::on_batch(PREFILL_BATCH, || dsl::when(&BatchPredicate::has_prefill(), || {
                     dsa::q_kv_rms_norm("dsa.q_kv_a_norm", latents, Some(self.latent_norms), self.rms_eps)
                 }));
-                // 下一次发射按整批的行读它，其中只有 prefill 行有值；没有 prefill 行时 norm 不跑，读的是拆分的输出，一行也不用。
+                // The next launch reads this with the whole batch's rows, of which only the prefill rows have values. Without prefill rows
+                // the norm does not run and the split's output is read, but none of its rows are used.
                 let normed = dsl::view_with_rows(normed, RowCountSource::Tokens, "dsa.normed_prefill_latents");
                 prefill_rows.latents = dsl::select(&BatchPredicate::has_prefill(), normed, prefill_rows.latents, "dsa.prefill_latents_or_none");
                 let rows = dsa_fused::fp32_split_state_update("dsa.hidden_state_writer", packed, &prefill_rows, self.latent_norms, self.rms_eps, self.index_key_norm, columns,
@@ -585,7 +595,7 @@ impl DsaAttentionBlock {
         }
     }
 
-    /// 分开投影时 indexer 的 (归一化后的 key, 每头权重 fp32)。
+    /// With separate projections, the indexer's (normalized key, per-head weights in fp32).
     fn index_key_and_weights(&self, hidden: Tensor, wk_weights: Tensor, head_weights: Tensor) -> (Tensor, Tensor) {
         let index_dim = self.index_head_dim.get();
         let index_key_weights = op::gemm("dsa.indexer.wk_weights", hidden, wk_weights.transposed(), GemmOutput::New);
@@ -598,7 +608,7 @@ impl DsaAttentionBlock {
         (index_key, head_weights)
     }
 
-    /// q latent 到 (MLA 的 query, indexer 的 query)。融合时 indexer 的 query 还在拼接的输出里，返回整个拼接张量。
+    /// q latent to (MLA query, indexer query). When fused, the indexer query stays inside the whole concatenated output.
     fn project_query(&self, query_lora: Tensor) -> (Tensor, Tensor) {
         match self.query_projection {
             QueryProjection::Separate { q_b_proj, wq_b } => (
@@ -613,7 +623,7 @@ impl DsaAttentionBlock {
         }
     }
 
-    /// [`Self::project_query`] 的 indexer query 做 Hadamard 旋转和 FP8 量化，每头权重乘上量化 scale。
+    /// Hadamard rotation and FP8 quantization of [`Self::project_query`]'s indexer query; per-head weights × the quantization scale.
     fn quantize_index_query(&self, index_query: Tensor, head_weights: Tensor) -> (Tensor, Tensor) {
         if self.path.fused_query_projection {
             return dsa_fused::hadamard_fp8_quant_weight_scale("dsa.q_lora_epilogue", index_query, head_weights, &self.indexer);
@@ -630,7 +640,7 @@ impl DsaAttentionBlock {
         self.layout_copy("dsa.q_concat", query_latent, Q_CONCAT_EFFECTIVE_FACTOR * self.latent_query_bytes())
     }
 
-    /// MLA 前后各一次 layout copy，部署的 kernel path 没有它们时写零。
+    /// One layout copy before MLA and one after; they write zero when the deployment's kernel path does not have them.
     fn layout_copy(&self, name: &str, input: Tensor, bytes_per_row: u32) -> Tensor {
         let decode_only = dsl::tensor_info(input).row_count_source() == RowCountSource::DecodeRequests;
         let rows = if decode_only { RowwiseOpRowCount::DecodeRows } else { RowwiseOpRowCount::Tokens };
@@ -647,12 +657,13 @@ fn launch_cost(rows: RowwiseOpRowCount, input_bytes_per_row: u32, output_bytes_p
     RowwiseOpCost { input_bytes_per_row, output_bytes_per_row, rows, launch_count: 1, kernel_runs: true }
 }
 
-/// rows 每行原样拷 row_bytes 字节，按 [`COPY_PRICED_ROW_BYTES`] 一行计价。
+/// Copies row_bytes per row unchanged, priced in rows of [`COPY_PRICED_ROW_BYTES`].
 fn repacked(rows: RowCountSource, row_bytes: u32) -> RowwiseOpCost {
     launch_cost(RowwiseOpRowCount::Repacked { rows, row_bytes, priced_row_bytes: COPY_PRICED_ROW_BYTES }, COPY_PRICED_ROW_BYTES, COPY_PRICED_ROW_BYTES)
 }
 
-/// 四次发射的平均：拷贝每格写 4 字节；比较读它、写 1 字节的 mask；填 −1 读 mask、写整行。
+/// Mean of the four launches: the copy writes 4 bytes per element; the compare reads them, writes a 1-byte mask; the −1 fill reads that,
+/// writes the row.
 fn causal_fill_cost(rows: RowwiseOpRowCount) -> RowwiseOpCost {
     RowwiseOpCost { launch_count: CAUSAL_FILL_LAUNCHES, ..launch_cost(rows, 5 * SELECTED_K / CAUSAL_FILL_LAUNCHES, 9 * SELECTED_K / CAUSAL_FILL_LAUNCHES) }
 }
@@ -663,7 +674,7 @@ fn integer_sqrt(value: u32) -> u32 {
     root
 }
 
-/// 对照原 worklet：同一 cfg 下逐 slot 比较 kind 和 config（只比值），以及每迭代的 Input 和指标。
+/// Checks against the golden files: each slot's kind and config (values only), and each iteration's Inputs and metrics.
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -704,7 +715,7 @@ mod tests {
         }
     }
 
-    /// DSA 子层用到的条目，值同 GLM-5.3 部署的表（`model.rs` 的 `backend_defaults`）。
+    /// The entries the DSA sublayer needs, with the values of the GLM-5.3 deployment (`backend_defaults` in `model.rs`).
     fn backend_defaults(topk_prefill: &[&'static str]) -> BackendDefaults {
         BackendDefaults::new()
             .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["torch_linear_vllm"])
@@ -768,7 +779,7 @@ mod tests {
         ArchGroupInput { batch_tokens: prefill_tokens + decode_tokens, prefill_tokens, decode_tokens, prefill_chunk_pairs, decode_kv_lens, total_kv_len }
     }
 
-    /// (名字, 批次, 是否重放整张 CUDA graph)。
+    /// (name, batch, whether the full CUDA graph is replayed).
     fn batches() -> Vec<(&'static str, ArchGroupInput, bool)> {
         let short_contexts = |count: u32| (0..count).map(|request| 300 + request * 7 % 1700).collect::<Vec<u32>>();
         vec![
@@ -776,11 +787,11 @@ mod tests {
             ("short_prefill", group(vec![(0, 1500)], vec![]), false),
             ("prefill", group(vec![(0, 4096), (0, 3000)], vec![]), false),
             ("mixed", group(vec![(4096, 512), (0, 300)], (0..24).map(|request| 1000 + 113 * request).collect()), false),
-            // 长上下文、多个请求打包：logits 超过 512 MB 预算，indexer 分块。
+            // Several long-context requests packed together: the logits exceed the 512 MB budget, so the indexer works in chunks.
             ("long_context", group(vec![(0, 8192), (0, 8192), (2048, 6144)], (0..8).map(|request| 7000 + 100 * request).collect()), false),
-            // 前缀后只追加 1 个 token 的请求按 decode 跑。
+            // Requests that append one token to a prefix run as decodes.
             ("append_1", group(vec![(6000, 1), (0, 1500), (900, 1)], short_contexts(8)), false),
-            // 上下文都不超过 index_topk：eager 跳过 indexer，重放整图不跳；同批有更长的 prefill 也不跳。
+            // No context exceeds index_topk: eager skips the indexer; a full graph replay or a longer prefill does not.
             ("short_decode_eager", group(vec![], short_contexts(40)), false),
             ("short_decode_replay", group(vec![], short_contexts(40)), true),
             ("short_decode_short_prefill", group(vec![(0, 700)], short_contexts(40)), false),

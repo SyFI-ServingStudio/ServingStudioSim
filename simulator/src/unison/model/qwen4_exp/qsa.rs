@@ -1,8 +1,7 @@
-//! 稀疏 GQA（QSA）：一个没有自己权重的 indexer 给每行挑出要看的 token 组，attention 只看这些组。投影和 norm 在图里按补齐的行数跑，
-//! indexer 和 attention 在图外，只有整图重放时才按补齐的行数跑。
-//!
-//! 目标模型的层和 MTP 的第一遍每个 decode 请求 draft 数 + 1 行，MTP 之后的各遍一行；行数是 kernel 的 config，由 [`SparseAttention::forward`]
-//! 的 query_len 给出。
+//! Sparse GQA (QSA): an indexer without weights of its own picks the token groups each row attends to, and attention reads only those.
+//! The projections and norms run in the graph on the padded rows; the indexer and attention run outside it, on the padded rows only when
+//! the full graph is replayed. In the target's layers and the first MTP pass a decode request has draft tokens + 1 rows, in the later
+//! MTP passes one; the row count is a kernel config, given by query_len of [`SparseAttention::forward`].
 
 use crate::unison::model::qwen4_exp::config::Qwen4ExpModelCfg;
 use crate::unison::model::qwen4_exp::config::Qwen4ExpVllmParallel;
@@ -15,7 +14,7 @@ use crate::unison::op::{self, AttentionHeads, GemmOutput, PagedKvCache, SparseGq
 use super::batch::{EAGER_ROWS, LAUNCHED_DECODES};
 use super::{linear_weight, ACTIVATION};
 
-/// 行数少时的 cooperative top-k（vLLM 自带的 CUDA kernel，SM100 有）。
+/// The cooperative top-k for few rows (a CUDA kernel shipped with vLLM; SM100 has it).
 const COOPERATIVE_TOPK_BACKENDS: &[&str] = &["vllm_cuda_cooperative"];
 
 pub struct SparseAttention {
@@ -31,7 +30,7 @@ pub struct SparseAttention {
 }
 
 impl SparseAttention {
-    /// weights 是权重名的前缀；kv_block_size 是混合 KV 分配器定出的页大小。
+    /// `weights` prefixes the weight names; `kv_block_size` is the page size set by the hybrid KV allocator.
     pub fn new(weights: &str, model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmParallel, kv_block_size: u32) -> Self {
         assert_eq!(model.indexer_kv_heads, 1, "indexer 的 kernel 只有一个 key 头");
         let hidden = Dim::param("hidden", model.hidden);
@@ -72,7 +71,7 @@ impl SparseAttention {
         let query_width = self.heads.query_heads.clone() * self.heads.head_dim.clone();
         let kv_width = self.heads.kv_heads.clone() * self.heads.head_dim.clone();
         let packed = op::gemm("qsa.qkv_proj", input, self.qkv_proj.transposed(), GemmOutput::New);
-        // `--language-model-only` 去掉了多模态的分段 rope。
+        // `--language-model-only` removes the multimodal sectioned RoPE.
         let rotated = op::qk_rms_norm_rope_gate("qsa.qk_norm_rope_gate", packed, &self.heads, self.rotary_dim.clone(), false);
         dsl::define_parts(rotated, &[("gate", query_width.clone()), ("query", query_width), ("key", kv_width.clone()), ("value", kv_width)]);
         let index_query_key = op::gemm("qsa.index_qk_proj", input, self.index_proj.transposed(), GemmOutput::New);

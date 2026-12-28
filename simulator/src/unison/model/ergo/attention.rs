@@ -1,5 +1,6 @@
-//! attention 子层：GQA，每四层一层全局（FP8 cache、没有位置编码），其余是 512 滑窗（bf16 cache）。残差流的行分在组内各 rank 上，
-//! 投影前收齐、投影后散回。子层输出的夹心 norm 也在这里：它同时写出 FFN 的输入。
+//! The attention sublayer: GQA. Every fourth layer is global (FP8 cache, no position encoding), the others use a 512 sliding window (bf16
+//! cache). The residual stream's rows are split over the group's ranks: gathered before the projection, scattered after it. The sandwich
+//! norm after the sublayer is here too; it also writes the FFN's input.
 
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
@@ -15,7 +16,7 @@ use super::model::{Deployment, GroupStream, SandwichNorm};
 
 pub struct AttentionBlock {
     deployment: Deployment,
-    /// None 是全局 attention。
+    /// None is global attention.
     sliding_window: Option<u32>,
     heads: AttentionHeads,
     cache: PagedKvCache,
@@ -40,7 +41,7 @@ impl AttentionBlock {
         let weight = |name: &str, shape: Vec<Dim>| dsl::parameter(&format!("layers.{layer}.attention.{name}.weight"), shape, DType::Bf16);
         AttentionBlock {
             sliding_window: (!is_global).then_some(model.local_attention_window),
-            // 引擎的 `kv_cache_dtype_skip_layers = ["sliding_window"]`：滑窗层的 cache 不量化。
+            // The engine's `kv_cache_dtype_skip_layers = ["sliding_window"]`: sliding-window layers do not quantize their cache.
             cache: PagedKvCache {
                 dtype: if is_global { DType::Fp8E4m3 } else { DType::Bf16 },
                 block_size: deployment.kv_block_tokens,
@@ -55,13 +56,13 @@ impl AttentionBlock {
         }
     }
 
-    /// 一个投影组的 attention 子层。
+    /// The attention sublayer of one projection group.
     pub fn forward(&self, stream: GroupStream) -> GroupStream {
         let query_width = self.heads.query_heads.clone() * self.heads.head_dim.clone();
         let kv_width = self.heads.kv_heads.clone() * self.heads.head_dim.clone();
         let qkv = self.project_in(stream.hidden);
         dsl::define_parts(qkv, &[("query_key", query_width.clone() + kv_width.clone()), ("value", kv_width.clone())]);
-        // Q、K 的 norm；滑窗层还有 rope，全局层没有，按同样的字节计价。
+        // Q and K norm. Sliding-window layers also apply rope, global layers do not; both are priced at the same bytes.
         let query_key = op::elementwise("qk_norm_rope", &[dsl::part(qkv, "query_key")], vec![query_width.clone() + kv_width.clone()], DType::Bf16);
         dsl::define_parts(query_key, &[("query", query_width), ("key", kv_width)]);
         let AttentionHeads { query_heads, kv_heads, head_dim } = self.heads.clone();
@@ -71,7 +72,7 @@ impl AttentionBlock {
         self.norm.forward("post_attn_norm", GroupStream { hidden: self.project_out(attended), ..stream })
     }
 
-    /// 每个 rank 的行 → 全部行的 Q、K、V（这个 rank 的头）。
+    /// Each rank's rows → Q, K, V of all rows (this rank's heads).
     fn project_in(&self, normed: Tensor) -> Tensor {
         let group = &self.deployment.row_group;
         let project = |rows: Tensor| {
@@ -89,7 +90,7 @@ impl AttentionBlock {
         dsl::select(&fuses, fused, gathered, "qkv")
     }
 
-    /// 全部行的 attention 输出 → 每个 rank 的行。
+    /// Attention output of all rows → each rank's rows.
     fn project_out(&self, attended: Tensor) -> Tensor {
         let group = &self.deployment.row_group;
         let project = || op::gemm("wo_gemm", dsl::view_with_rows(attended, SCATTERED_ROWS, "wo_input"), self.output.transposed(), GemmOutput::New);
@@ -102,7 +103,7 @@ impl AttentionBlock {
         dsl::select(&fuses, fused, scattered, "attention_output")
     }
 
-    /// decode 和 prefill 请求分开发射，各写输出里自己的行。
+    /// Decode and prefill requests launch separately and write their own rows of the output.
     fn attend(&self, query: Tensor) -> Tensor {
         let attended = dsl::uninitialized_activation("attended", query.shape(), DType::Bf16, false);
         let decode = |name: &str, query: Tensor, attended: Tensor| {
@@ -111,7 +112,7 @@ impl AttentionBlock {
         if self.sliding_window.is_some() {
             decode("attn_decode", query, attended);
         } else {
-            // 请求按上下文长短分到三次发射，每次的行不相连。
+            // Requests are split over three launches by context length; the rows of a launch are not contiguous.
             let launch = |batch: &'static str, name: &str| dsl::on_batch(batch, || {
                 let rows = |value: Tensor, local: &str| dsl::view_with_rows(value, RowCountSource::PaddedTokens, &format!("{name}.{local}"));
                 decode(name, rows(query, "query"), rows(attended, "attended"));
@@ -119,10 +120,10 @@ impl AttentionBlock {
             launch(DECODE_MAIN, "attn_decode");
             launch(DECODE_LONGEST, "attn_decode_tier0");
             launch(DECODE_LONG, "attn_decode_tier1");
-            // prefill 的 kernel 只读 bf16：先把已缓存的 FP8 前缀还原。
+            // The prefill kernel reads only bf16, so the cached FP8 prefix is dequantized first.
             dsl::when(&has_rows(CACHED_PREFIX_ROWS), || {
                 let cached_width = self.heads.kv_heads.clone() * self.heads.head_dim.clone() * 2;
-                // 之前的迭代写在 KV cache 里。
+                // Written to the KV cache by earlier iterations.
                 let cached = dsl::input_port("cached_prefix", vec![Extent::BatchRows(CACHED_PREFIX_ROWS), Extent::Fixed(cached_width.clone())], self.cache.dtype, false);
                 op::elementwise("prefill_kv_dequant", &[cached], vec![cached_width], DType::Bf16);
             });

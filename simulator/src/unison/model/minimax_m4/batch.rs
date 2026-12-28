@@ -1,10 +1,11 @@
-//! 引擎规则：每次迭代由调度器的输入算出各份批次（补齐、短 append、按 rank 切行、draft 的行数）。模型代码只引用这里的名字。
+//! Engine rules: turn the scheduler's input for one iteration into its batches (padding, short appends, rows per rank, the draft's rows).
+//! The model code only refers to the names defined here.
 //!
-//! 批次的树：
+//! The tree of batches:
 //! ```text
-//! 整个迭代
-//! ├─ rank_batches[g]      第 g 个投影组（head-parallel 时就是一个 DP 组）；组里各 rank 行不同的部署再带 rank_batches[r]
-//! ├─ EXPERT_RANKS         MoE 看的划分：rank_batches 是全部 EP rank，自己的 PaddedTokens 是行最多的 rank
+//! whole iteration
+//! ├─ rank_batches[g]      projection group g (a DP group when head-parallel); has its own rank_batches[r] if the ranks' rows differ
+//! ├─ EXPERT_RANKS         the MoE's split: rank_batches are all EP ranks, its own PaddedTokens those of the rank with the most rows
 //! ├─ HOST_KV_READERS      on each attention DP group, with the K/V cache in host memory: its decode requests
 //! └─ REDISTRIBUTED_PREFIXES  prefixes copied to every rank: broadcast (context-parallel prefill) or read from the host tiers (TP prefill)
 //! ```
@@ -14,34 +15,34 @@ use crate::unison::model::minimax_m4::config::{AttentionPlacement, MinimaxM4Para
 use crate::unison::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use crate::unison::model::dspark_draft::with_draft_rows;
 
-// ───── 批次名 ─────
+// ───── Batch names ─────
 pub const EXPERT_RANKS: &str = "expert_ranks";
 pub const REDISTRIBUTED_PREFIXES: &str = "redistributed_prefixes";
 /// With the K/V cache in host memory: the decode requests of an attention DP group, whose selected blocks may have to be copied. A prefill
 /// chunk is not one, short or long: `hisparse_prefill` says how it gets its prefix.
 pub const HOST_KV_READERS: &str = "host_kv_readers";
-/// 组批次里：按 rank 切 indexer 行时，活最重的那个 rank 的请求。
+/// In a group's batch: the requests of the rank with the most work when the indexer's rows are split over the ranks.
 pub const INDEXER_SLICE: &str = "indexer_slice";
-/// 组批次里：decode context parallel 时，一个 rank 自己那片 cache 看到的上下文 / attention 实际读的块。
+/// In a group's batch, decode context parallel: the contexts in one rank's shard of the cache / the blocks attention reads.
 pub const LOCAL_CONTEXTS: &str = "local_contexts";
 pub const ATTENDED_CONTEXTS: &str = "attended_contexts";
 
-// ───── 组批次的行数（PaddedTokens 是组里全部行，Tokens 是补齐前的） ─────
-/// 残差流在组里最忙的 rank 上的行数。
+// ───── Row counts of a group's batch (PaddedTokens is all the group's rows, Tokens those before padding) ─────
+/// Residual-stream rows on the group's busiest rank.
 pub const SHARD_ROWS: RowCountSource = RowCountSource::Named("shard_rows");
-/// 每个 rank 都补齐到 SHARD_ROWS 时的总行数：通信并进 GEMM 的 kernel 按它计价。
+/// Total rows with every rank padded to SHARD_ROWS: prices the kernels that fuse communication into the GEMM.
 pub const EVEN_GROUP_ROWS: RowCountSource = RowCountSource::Named("even_group_rows");
-/// 要算 logits 的行：decode 的全部验证行，加每个 prefill 请求一行。
+/// Rows that need logits: every decode verify row, plus one per prefill request.
 pub const LOGITS_ROWS: RowCountSource = RowCountSource::Named("logits_rows");
-/// 采样按 batch 切到组内各 rank：最忙的 rank 采的行、汇报的请求。
+/// Sampling is split by batch over the group's ranks: the rows the busiest rank samples and the requests it reports.
 pub const SAMPLED_ROWS: RowCountSource = RowCountSource::Named("sampled_rows");
 pub const SAMPLED_REQUESTS: RowCountSource = RowCountSource::Named("sampled_requests");
-/// 按 rank 切 indexer 行时，最忙的 rank 的行。
+/// The busiest rank's rows when the indexer's rows are split over the ranks.
 pub const INDEXER_SLICE_ROWS: RowCountSource = RowCountSource::Named("indexer_slice_rows");
-/// decode context parallel：每个 rank 自己写 cache 的行，合并候选时一行的长度。
+/// Decode context parallelism: the rows each rank writes to its cache, and the row length when candidates are merged.
 pub const OWN_CACHE_ROWS: RowCountSource = RowCountSource::Named("own_cache_rows");
 pub const MERGED_CANDIDATES: RowCountSource = RowCountSource::Named("merged_candidates");
-/// EP rank 批次里：这个 rank 这次填满的 index key。
+/// In an EP rank's batch: the index keys this rank completes in the iteration.
 pub const INDEX_KEYS: RowCountSource = RowCountSource::Named("index_keys");
 /// The requests of [`HOST_KV_READERS`].
 pub const HOST_KV_REQUESTS: RowCountSource = RowCountSource::Named("host_kv_requests");
@@ -51,12 +52,12 @@ pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
     INDEX_KEYS, HOST_KV_REQUESTS,
 ];
 
-/// 当前批次有行（没有请求的组整段写零）。
+/// The current batch has rows (a group with no requests writes zero throughout).
 pub fn has_rows(rows: RowCountSource) -> BatchPredicate {
     BatchPredicate::row_count_at_most(rows, 0).negated()
 }
 
-/// 部署里和批次有关的几个数。
+/// The deployment's numbers that the batches depend on.
 #[derive(Clone, Debug)]
 pub struct BatchRules {
     pub parallel: MinimaxM4Parallel,
@@ -68,7 +69,7 @@ pub struct BatchRules {
     pub kv_in_host_memory: bool,
 }
 
-/// 一个投影组或一个 rank 的行：批次本身和 draft 要的平均上下文。
+/// The rows of one projection group or one rank: the batch itself and the mean context the draft needs.
 struct Step {
     batch: IterationBatch,
     logits_rows: u32,
@@ -84,7 +85,7 @@ impl BatchRules {
         self.parallel.draft_tokens + 1
     }
 
-    /// 投机解码（或 draft_tokens = 0）的一次迭代。拒绝的输入与原 arch 的 `normalize` 相同。
+    /// One iteration of speculative decoding (or of plain decoding, draft_tokens = 0).
     pub fn speculative(&self, input: &SpeculativeArchInput) -> Result<IterationBatch, String> {
         self.with_tier_reads(input, &[])
     }
@@ -132,7 +133,7 @@ impl BatchRules {
         Ok(iteration(steps.into_iter().map(|step| self.finish_group(step)).collect(), expert_ranks))
     }
 
-    /// 一个 attention DP 组自己的步：检查、短 append 变 decode、补齐到捕获尺寸。
+    /// One attention DP group's own step: checks it, turns short appends into decode requests, pads to a capture size.
     fn attention_step(&self, batch: IterationBatch) -> Result<Step, String> {
         let max_model_len = self.parallel.max_model_len;
         let mut context_sum = 0_u64;
@@ -156,7 +157,7 @@ impl BatchRules {
         }
         let logits_rows = batch.decode_row_count() + batch.prefill_chunk_pairs.len() as u32;
         let mean_context = if batch.request_count == 0 { 0 } else { (context_sum / u64::from(batch.request_count)) as u32 };
-        // 短 append 按 decode 跑：和 decode 请求一样占 k + 1 行的位置，所以上下文不短于它。
+        // A short append runs as decode: it takes k + 1 row positions like a decode request, so its context is at least that long.
         let (prefills, short_appends) = split_short_appends(&batch.prefill_chunk_pairs);
         let decode_context_parallel = matches!(self.parallel.attention, AttentionPlacement::DecodeContextParallel { .. });
         if decode_context_parallel && !prefills.is_empty() {
@@ -169,15 +170,15 @@ impl BatchRules {
         }
         batch.prefill_chunk_pairs = prefills;
         batch.decode_requests.extend(short_appends.into_iter().map(|context| DecodeRequest::single(context.max(self.rows_per_request()))));
-        // 没有行的组不补齐：它什么都不跑。
+        // A group with no rows is not padded: it runs nothing.
         if rows > 0 {
-            // 捕获尺寸按给出的顺序找第一个放得下的（同 `graph_padded`）。
+            // The first capture size that fits, in the order given.
             batch.padded_token_count = self.parallel.cudagraph_capture_sizes.iter().copied().find(|&size| size >= rows).unwrap_or(rows);
         }
         Ok(Step { batch, logits_rows, mean_context })
     }
 
-    /// 给一个投影组补上模型引用的行数和子批次。
+    /// Gives a projection group the row counts and sub-batches the model refers to.
     fn finish_group(&self, step: Step) -> IterationBatch {
         let tensor_parallel_size = self.tensor_parallel_size();
         let Step { batch, logits_rows, mean_context } = step;
@@ -199,8 +200,9 @@ impl BatchRules {
         }
     }
 
-    /// 组里各 rank 都存着全部 key，indexer 的行切给各 rank：每个 prefill chunk 切成连续几段（最后一个 rank 拿满段，
-    /// 它的上下文最长），decode 请求按上下文从长到短轮流发，从最后一个 rank 开始。所以最后一个 rank 的活最重。
+    /// Every rank of the group stores all the keys, and the indexer's rows are split over the ranks. Each prefill chunk is cut into
+    /// contiguous ranges, with a full range and the longest context for the last rank. Decode requests are dealt in turn, longest context
+    /// first, starting from the last rank. The last rank therefore has the most work.
     fn with_indexer_slice(&self, batch: IterationBatch) -> IterationBatch {
         let ranks = self.tensor_parallel_size();
         let last = ranks as usize - 1;
@@ -229,7 +231,7 @@ impl BatchRules {
             .with_row_count(name(INDEXER_SLICE_ROWS), rank_rows.into_iter().max().unwrap_or(0))
     }
 
-    /// 每个请求的 KV 和 index key 按选择块切给组里各 rank。
+    /// Splits each request's KV and index keys by selected block over the group's ranks.
     fn with_context_shards(&self, batch: IterationBatch) -> IterationBatch {
         let ranks = self.tensor_parallel_size();
         let with_contexts = |context: &dyn Fn(u32) -> u32| IterationBatch {
@@ -248,8 +250,8 @@ impl BatchRules {
             .with_row_count(name(OWN_CACHE_ROWS), own_cache_rows)
     }
 
-    /// context-parallel prefill 的一次迭代：一个 attention 组的 prefill 批次按行切给全部 rank，只有 chunk 结束的 rank 采样。
-    /// 拒绝的输入与原 arch 的 `context_parallel_step` 相同。
+    /// One iteration of context-parallel prefill: one attention group's prefill batch, split by row over all ranks; only the rank where a
+    /// chunk ends samples.
     pub fn context_parallel(&self, input: &UnifiedArchInput) -> Result<IterationBatch, String> {
         let parallel = &self.parallel;
         let [group] = input.groups.as_slice() else {
@@ -286,8 +288,8 @@ impl BatchRules {
         Ok(iteration(groups, expert_ranks).with_named_batch(REDISTRIBUTED_PREFIXES, prefixes(&input.redistributed_prefix_tokens)))
     }
 
-    /// 每个 chunk 切成 rank_count 段连续的行，边界向下对齐到 index key 的汇聚窗口（一个窗口不跨 rank）；第 i 个请求从第 i 个
-    /// rank 开始放，把不均匀的段摊开。请求记在它结束的 rank 上。
+    /// Splits each chunk into rank_count contiguous row ranges, with boundaries rounded down to the index key's pooling window (no window
+    /// spans two ranks). Request i starts at rank i, which spreads the uneven ranges. A request counts on the rank where it ends.
     fn split_chunks(&self, chunks: &[(u32, u32)], rank_count: usize) -> Vec<Step> {
         let mut ranks = vec![IterationBatch::default(); rank_count];
         for (request, &(prefix, append)) in chunks.iter().enumerate() {
@@ -310,7 +312,7 @@ impl BatchRules {
     }
 }
 
-/// 组里各 rank 自己的步并成一个投影组：请求列表留在各 rank 的批次里，组级的 kernel 看它们的并集。
+/// Merges the ranks' steps into one projection group: requests stay in the ranks' batches, group-level kernels see their union.
 fn merge_ranks(ranks: Vec<Step>) -> Step {
     let requests: u32 = ranks.iter().map(|rank| rank.batch.request_count).sum();
     let weighted_context: u64 = ranks.iter().map(|rank| u64::from(rank.mean_context) * u64::from(rank.batch.request_count)).sum();

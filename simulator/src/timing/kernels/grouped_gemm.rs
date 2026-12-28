@@ -32,11 +32,11 @@ pub struct GroupedGemmKernelConfig {
     /// `RoutingDistribution`, so `Σ < TOTAL_PPM`). Identity: distinct shards are
     /// distinct kernels/caches. `len` == this GPU's local expert count.
     pub local_ppm: Vec<u32>,
-    /// 训练用：`global_expert_selections` 要扫到的上界（含）。训练的一个 micro-batch 在 EP 组里有上百万次分配
-    /// （GLM-5.3-Flash 128k、CP8、EP16：16384 token × top_k 8 × 16 = 2^21），远超推理的 token 轴（到 65536）；
-    /// 超出网格时 1D 线性外推用的是最后两个点的斜率，而那一段每 rank 只有几千行、时间还在随噪声起伏，外推会得出
-    /// 负值（被钳成 0，视为没覆盖）。设了就在 token 轴后接 2^17 .. 不小于上界的 2 的幂。`None`（推理）不改网格，
-    /// 也不进序列化的 config 身份，已有的推理行不用重测。
+    /// Training only: the (inclusive) bound the `global_expert_selections` sweep must reach. A training micro-batch has millions of
+    /// assignments per EP group (GLM-5.3-Flash 128k, CP8, EP16: 16384 tokens × top_k 8 × 16 = 2^21); the inference axis ends at 65536.
+    /// Extrapolating from there uses the slope of the last two points, where a rank has only a few thousand rows and noise dominates;
+    /// it can go negative (clamped to 0, treated as not covered). When set, the token axis continues with 2^17 .. the first power of
+    /// two ≥ the bound. `None` (inference) leaves the grid and the serialized config identity unchanged, so existing rows stay valid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_global_expert_selections: Option<u32>,
 }
@@ -66,7 +66,7 @@ impl KernelSpec for GroupedGemmSpec {
             Axis::token_axis(),
         ]);
         match config.max_global_expert_selections {
-            // 训练规模：token 轴（到 2^16）之后按 2 的幂接到上界。
+            // Training scale: powers of two from the end of the token axis (2^16) to the bound.
             Some(max_global_expert_selections) if max_global_expert_selections > 1 << 16 => {
                 let max_log2 = max_global_expert_selections.next_power_of_two().trailing_zeros();
                 SweepGrid::new(vec![Axis::chain([inference_axis, Axis::pow2(17, max_log2)])])
@@ -196,7 +196,7 @@ mod tests {
         );
     }
 
-    /// 推理（None）的网格不变、身份里没有这个字段；训练的上界把轴接到不小于上界的 2 的幂。
+    /// Inference (`None`) keeps its grid and identity; a training bound extends the axis to the first power of two ≥ the bound.
     #[test]
     fn training_upper_bound_extends_axis_without_touching_inference_identity() {
         let inference_axis = GroupedGemmSpec::sweep_grid(&config()).axes()[0].clone();

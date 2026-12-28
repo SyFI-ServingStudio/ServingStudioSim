@@ -1,20 +1,24 @@
-//! 把一个程序编译成 Sim 的 cost tree，并按迭代求值。
+//! Compiles one program into the simulator's cost tree and evaluates it per iteration.
 //!
-//! 结构规则（建模决策，写在这里而不是每个 arch 里）：
-//! - op 调用按录制顺序串行相加（Sum）；
-//! - 时间由块级 DAG 定（[`crate::unison::blocks`]）：自成一体的 `dsl::start_async` 窗口编成 `Parallel{overlap}`，其余在发出点和
-//!   wait 处切块。推理程序是单个块，每迭代走按层折叠的一棵 cost tree（折叠的层只算一次），cost_log 也靠它重算时间；
-//!   切成几个块的程序（FSDP 训练），或窗口跨层的程序，总时间由 DAG 求，折叠的树只用来铸 slot、数 kernel 和加工作量；
-//! - `dsl::per_rank` / `dsl::per_rank_with_local_batch` 的各 rank 编成 `Max`；
-//! - 每个调用在自己批次路径（`dsl::per_rank_with_local_batch`、`dsl::on_batch`）指向的那份批次上求值，谓词在写 `when` 处的批次上判断，
-//!   其余调用在整个迭代的批次上；
-//! - `dsl::when` 不改变结构：里面的 slot 照常铸出，谓词不成立的迭代写零；
-//! - `dsl::include_cost_if(false, …)` 里的 slot 编成 `Scale{0}`；
-//! - 整层完全相同（名字、op 的折叠键、谓词、区域结构）的层合并成 `Scale{n}`，只建代表层的 kernel；
-//!   合并相邻的还是全部相同的，由编译选项 [`LayerFolding`] 决定；
-//! - 恒等调用不发射 kernel，不进 cost tree；
-//! - 一个 `dsl::per_rank` 区域可以盖住好几层（每个 rank 自己跑完整个 draft 模型再等齐）：区域成一个 `Max`，层在每个 rank 里面折叠；
-//! - 调用名和 op 都相同的调用共用一份建好的 op（各 rank、`AdjacentIdentical` 下不相邻的同构层），slot 仍各铸各的。
+//! Structure rules (modeling decisions, kept here and not in each arch):
+//! - op calls add up in recording order (Sum);
+//! - time comes from the DAG of blocks ([`crate::unison::blocks`]): a self-contained `dsl::start_async` window becomes
+//!   `Parallel{overlap}`, any other is cut into blocks at its start and its wait. An inference program is one block, evaluated per
+//!   iteration as one cost tree with folded layers (each fold computed once), from which cost_log recomputes the time. For a program with
+//!   several blocks (FSDP training) or with windows across layers, the DAG gives the total time, and the folded tree only creates slots,
+//!   counts kernels and adds up work;
+//! - the ranks of `dsl::per_rank` / `dsl::per_rank_with_local_batch` become a `Max`;
+//! - a call is evaluated on the batch its path names (`dsl::per_rank_with_local_batch`, `dsl::on_batch`), a predicate on the batch in use
+//!   at its `when`, everything else on the whole iteration's batch;
+//! - `dsl::when` does not change the structure: its slots are still created and write zero in iterations where the predicate fails;
+//! - slots inside `dsl::include_cost_if(false, …)` become `Scale{0}`;
+//! - layers that agree on everything (names, op fold keys, predicates, regions) merge into `Scale{n}` and only the representative builds
+//!   kernels; [`LayerFolding`] decides whether only adjacent ones merge or all;
+//! - identity calls launch no kernel and are not in the cost tree;
+//! - one `dsl::per_rank` region may span layers (each rank runs a whole draft model before they meet): it is one `Max`, and layers fold
+//!   inside each rank;
+//! - calls with the same name and op share one built op (across ranks, and across non-adjacent identical layers under
+//!   `AdjacentIdentical`), but each has its own slots.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -30,29 +34,31 @@ use crate::unison::listing::{self, ProgramListing};
 use crate::unison::op::workspace::{Workspace, WorkspaceParams, WorkspaceQuery};
 use crate::unison::op::{BuiltOp, SlotLaunches};
 
-/// 哪些同构层合并成一个 `Scale{n}`。只影响 cost tree 的形状（slot 数、名字、顺序），不影响计价：Sum 与顺序无关。
+/// Which identical layers merge into one `Scale{n}`. Changes only the cost tree's shape (slot count, names, order), not the price: a Sum
+/// does not depend on order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerFolding {
-    /// 只合并相邻的同构层：slot 按层的顺序排，cost_log 能看出每段层的位置。
+    /// Only adjacent ones: slots follow the layer order, so cost_log shows where each run of layers is.
     AdjacentIdentical,
-    /// 所有同构层合并成一组，放在这组第一层的位置：slot 最少（交错的混合层模型，例如 KDA / DSA 交替，差别很大）。
+    /// All of them, at the place of the first: fewest slots, a large difference for interleaved layer kinds (such as alternating KDA /
+    /// DSA).
     AllIdentical,
 }
 
-/// 编译好的程序：建好的 op（按 slot 顺序）和铺平的 cost tree。
+/// A compiled program: the built ops in slot order and the flattened cost tree.
 pub struct CompiledProgram {
     element_count_checks: Vec<CompiledElementCountCheck>,
     op_calls: Vec<CompiledOpCall>,
-    /// 调用和谓词用到的批次路径，去重。
+    /// The batch paths that calls and predicates use, without duplicates.
     batch_paths: Vec<BatchPath>,
     tree: CostTree,
     flat_cost_nodes: Vec<FlatCostNode>,
     /// The recorded calls each slot prices, by slot.
     slot_origins: Vec<SlotOrigin>,
     program_name: String,
-    /// 不折叠的块级 DAG，树的叶子是同一批 slot。
+    /// The DAG of blocks, not folded; its trees have the same slots as leaves.
     blocks: ProgramBlocks,
-    /// 折叠的一棵 cost tree 不能表示这个程序的时间时：原因。这时总时间由 `blocks` 求。
+    /// Why one folded cost tree cannot give this program's time, if so; `blocks` then gives the total.
     needs_blocks: Option<String>,
     /// Only in a program built inside `listing::collect`.
     listing: Option<ProgramListing>,
@@ -60,15 +66,15 @@ pub struct CompiledProgram {
 
 struct CompiledOpCall {
     built_op: Arc<dyn BuiltOp>,
-    /// 谓词和它看的批次（[`CompiledProgram::batch_paths`] 的下标）。
+    /// Each predicate with the batch it looks at (an index into [`CompiledProgram::batch_paths`]).
     predicates: Vec<(BatchPredicate, usize)>,
     batch_index: usize,
-    /// 前面已有同一个 op 在同一份批次、同样的谓词下的调用时：它的 slot。两次的结果必然相同，求值时直接抄
-    /// （各层只有个别 op 不同、整层折叠不了的模型，其余的 op 每迭代也只求一次）。
+    /// The slots of an earlier call of the same op on the same batch under the same predicates. The results must be equal, so evaluation
+    /// copies them: in a model whose layers differ in a few ops and do not fold, the other ops are still evaluated once per iteration.
     same_as_slots: Option<Range<usize>>,
 }
 
-/// 一段连续的调用。
+/// A run of consecutive calls.
 struct LayerSegment {
     kind: SegmentKind,
     call_indices: Vec<usize>,
@@ -76,16 +82,16 @@ struct LayerSegment {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SegmentKind {
-    /// 都在同一层。
+    /// All in one layer.
     Layer,
-    /// 都在同一个 micro-batch 里、层外。
+    /// All in one micro-batch, outside layers.
     MicroBatch,
     OutsideLayers,
-    /// 整个是一个盖住不止一层的 per_rank 区域。
+    /// One per_rank region that spans more than one layer.
     RegionSpanningLayers,
 }
 
-/// 编译时的状态：铸 slot 的 builder 和按 slot 顺序收集的 op。
+/// State while compiling: the builder that creates slots, and the ops in slot order.
 struct Compiler<'a> {
     recording: &'a Recording,
     model_name: &'a str,
@@ -95,22 +101,22 @@ struct Compiler<'a> {
     builder: CostTreeBuilder,
     op_calls: Vec<CompiledOpCall>,
     batch_paths: Vec<BatchPath>,
-    /// (调用名, op 的折叠键) → 建好的 op。两者相同的调用共用一份：`dsl::per_rank` 的每个 rank 各铸自己的 slot，但不各建一份
-    /// 一样的 kernel，构建和每迭代的求值都省内存。
+    /// (call name, op fold key) → built op. Calls equal in both share it: each rank of `dsl::per_rank` has its own slots but not its own
+    /// copy of the kernels, which saves memory in the build and in every evaluation.
     built_ops: HashMap<(String, String), Arc<dyn BuiltOp>>,
-    /// (op 的地址, 批次, 谓词) → 第一个这样的调用的 slot。见 [`CompiledOpCall::same_as_slots`]。
+    /// (op address, batch, predicates) → the slots of the first such call. See [`CompiledOpCall::same_as_slots`].
     first_slots: HashMap<(*const (), usize, String), Range<usize>>,
-    /// 每个已编译的 op 调用（`recording.calls` 的下标）的子树，块级 DAG 用。
+    /// The subtree of each compiled op call (an index into `recording.calls`), for the DAG of blocks.
     call_nodes: HashMap<usize, CostNode>,
-    /// 每个调用在 cost tree 里的结构区域，下标同 `recording.calls`。
+    /// The structural regions of each call in the cost tree, indexed like `recording.calls`.
     tree_scopes: Vec<Vec<TreeScope>>,
-    /// 盖住不止一层的 per_rank 区域。这样的区域先成节点，层在每个 rank 里面折叠。
+    /// per_rank regions that span more than one layer. Such a region becomes a node first, and layers fold inside each rank.
     regions_spanning_layers: BTreeSet<usize>,
 }
 
 impl CompiledProgram {
-    /// 编译 `recording` 里名为 `program` 的程序。slot 名是 `{model_name}.{调用名}`。每个 kernel 的候选 backend
-    /// 按 (调用名, L1 kind, compute dtype) 查 `backend_defaults`，preset 的按 slot 名覆盖由 `bridge` 在其上处理。
+    /// Compiles the program named `program`. Slots are named `{model_name}.{call name}`. Candidate backends are looked up in
+    /// `backend_defaults` by (call name, L1 kind, compute dtype); `bridge` then applies the preset's overrides by slot name.
     pub fn build(recording: &Recording, program: &str, model_name: &str, folding: LayerFolding, backend_defaults: &BackendDefaults,
         bridge: &PerfApiBridge) -> Result<Self, BuildError> {
         let program_index = recording.program_index(program);
@@ -120,7 +126,7 @@ impl CompiledProgram {
             .map_err(|reason| BuildError::InvalidProgram { program: program.to_string(), reason })?;
         let (tree_scopes, needs_blocks) = match block_plan.tree_scopes(recording) {
             Ok(tree_scopes) => (tree_scopes, None),
-            // 树只用来铸 slot、折叠和数 kernel，async 的调用就地排在序列里。
+            // The tree only creates slots, folds and counts kernels here; async calls stay in place in the sequence.
             Err(reason) => (rank_scopes(recording), Some(reason)),
         };
         let mut compiler = Compiler { recording, model_name, folding, backend_defaults, bridge, builder: CostTreeBuilder::new(), op_calls: Vec::new(), batch_paths: Vec::new(),
@@ -144,7 +150,7 @@ impl CompiledProgram {
         &self.tree
     }
 
-    /// cost_log 的 manifest：由每个 slot 的时间按这棵树重算总时间。只有一棵树能表示时间的程序才有。
+    /// The cost_log manifest, which recomputes the total from slot times over this tree. Only for programs whose time one tree can give.
     pub fn manifest(&self) -> CostManifest {
         if let Some(reason) = &self.needs_blocks {
             panic!("{} 的总时间由块级 DAG 求，一棵树的 manifest 重算不出来：{reason}", self.program_name);
@@ -167,7 +173,8 @@ impl CompiledProgram {
         self.tree.n_slots()
     }
 
-    /// 一次迭代：按 slot 顺序求每个 op（谓词不成立的写零），再按 cost tree 汇总；多个块的程序，时间由块级 DAG 求。
+    /// One iteration: evaluates every op in slot order (zero where a predicate fails), then aggregates over the cost tree, or over the
+    /// DAG of blocks if there are several.
     pub fn eval(&self, batch: &IterationBatch, slots: &mut Vec<LeafMetrics>, scratch: &mut Vec<LeafMetrics>) -> LeafMetrics {
         if self.listing.is_some() {
             return self.eval_with_inputs(batch, slots, scratch, &mut Vec::new());
@@ -179,7 +186,7 @@ impl CompiledProgram {
         self.aggregate(slots, scratch)
     }
 
-    /// 同 eval，另外记下每个 slot 的 Input（cost_log 的 slot_input 列）。
+    /// [`eval`](Self::eval) that also records each slot's Input (the slot_input column of cost_log).
     pub fn eval_with_inputs(&self, batch: &IterationBatch, slots: &mut Vec<LeafMetrics>, scratch: &mut Vec<LeafMetrics>, inputs: &mut Vec<SlotInput>) -> LeafMetrics {
         slots.clear();
         slots.resize(self.n_slots(), LeafMetrics::ZERO);
@@ -199,7 +206,7 @@ impl CompiledProgram {
         total
     }
 
-    /// 这个程序用到的每条批次路径在这一迭代里指向的批次。每条路径每迭代只走一次。
+    /// The batch each path of this program names in this iteration. Every path is walked once per iteration.
     fn resolve_batches<'a>(&self, batch: &'a IterationBatch) -> Vec<&'a IterationBatch> {
         self.batch_paths.iter().map(|path| batch.at_path(path)).collect()
     }
@@ -219,7 +226,8 @@ impl CompiledProgram {
         assert_eq!(evaluator.filled(), self.n_slots(), "求值必须写满每个 slot");
     }
 
-    /// 每个调用的起止时间：先按 slot 顺序求每个 op（同 [`eval`](Self::eval)），再由块级 DAG 得出。
+    /// The start and end of every call: evaluates the ops in slot order as [`eval`](Self::eval) does, then schedules over the DAG of
+    /// blocks.
     pub fn schedule(&self, batch: &IterationBatch, slots: &mut Vec<LeafMetrics>) -> ScheduleResult {
         slots.clear();
         slots.resize(self.n_slots(), LeafMetrics::ZERO);
@@ -228,26 +236,29 @@ impl CompiledProgram {
         self.schedule_from_slots(slots)
     }
 
-    /// 用已经写好的 slot 指标求每个调用的起止时间（测试可以直接填假时长）。调用的时长是它自己那些 slot 按它的子树汇总；恒等调用、
-    /// `include_cost_if(false)` 的调用（`Scale{0}`）和 `dsl::when` 不成立的调用（求值写零）时长为零。
+    /// The start and end of every call from slot metrics already written (tests can fill in made-up durations). A call lasts as long as
+    /// its subtree gives for its own slots; identity calls, calls in `include_cost_if(false)` (`Scale{0}`) and calls whose `dsl::when`
+    /// fails (zeros) last zero.
     pub fn schedule_from_slots(&self, slots: &[LeafMetrics]) -> ScheduleResult {
         assert_eq!(slots.len(), self.n_slots(), "slot 指标的个数应等于 slot 数");
         self.blocks.schedule(slots)
     }
 
-    /// 不折叠的块级 DAG（归因、数块用）。
+    /// The DAG of blocks, not folded (for attribution and for counting blocks).
     pub fn blocks(&self) -> &ProgramBlocks {
         &self.blocks
     }
 
-    /// 每个 slot 这一迭代的 Input 和是否执行（所在 `dsl::when` 的谓词都成立，并且 op 自己要发射它），按 slot 顺序。不对任何 kernel 求时：每个 op
-    /// 按"不执行"求值（`BuiltOp::eval` 的 active = false 只写零、照样记 Input），所以 `PerfApiBridge::structure_only()`
-    /// 编出的程序也能用。给时间线按 slot 另查时长用（见 `unison::trace::mixed_durations`）。
+    /// Each slot's Input in this iteration and whether it runs (every enclosing `dsl::when` holds and the op itself launches it), in slot
+    /// order. Times no kernel: every op is evaluated as inactive (`BuiltOp::eval` with active = false writes zeros but still records the
+    /// Input), so programs compiled with `PerfApiBridge::structure_only()` work too. The timeline looks up durations by slot with it (see
+    /// `unison::trace::mixed_durations`).
     pub fn slot_inputs(&self, batch: &IterationBatch) -> (Vec<SlotInput>, Vec<bool>) {
         self.visit_slots(batch, |_, _, _| {})
     }
 
-    /// 每个 slot 这一迭代的真实发射（见 [`SlotLaunches`]），按 slot 顺序；不执行的 slot 是 `None`。不对任何 kernel 求时。
+    /// What each slot really launches in this iteration ([`SlotLaunches`]), in slot order; `None` for a slot that does not run. Times no
+    /// kernel.
     pub fn slot_launches(&self, batch: &IterationBatch) -> Vec<Option<SlotLaunches>> {
         let mut listed = Vec::with_capacity(self.n_slots());
         let (inputs, executed) = self.visit_slots(batch, |built_op, batch, slot| listed.push(slot.and_then(|slot| built_op.slot_launches(batch, slot))));
@@ -278,14 +289,14 @@ impl CompiledProgram {
         stated
     }
 
-    /// 每个 slot 所在的 op 是不是从不发射、直接把输入交给下游（[`BuiltOp::forwards_input`]）。
+    /// Whether each slot's op never launches and hands its input on ([`BuiltOp::forwards_input`]).
     pub fn forwarding_slots(&self, batch: &IterationBatch) -> Vec<bool> {
         let mut forwarding = Vec::with_capacity(self.n_slots());
         self.visit_slots(batch, |built_op, _, _| forwarding.push(built_op.forwards_input()));
         forwarding
     }
 
-    /// [`Self::slot_inputs`]，另外对每个 slot 按顺序调一次 `visit(op, 它的批次, 执行时是 op 内的 slot 号)`。
+    /// [`Self::slot_inputs`] that also calls `visit(op, its batch, the slot's index in the op if it runs)` for each slot in order.
     fn visit_slots(&self, batch: &IterationBatch, mut visit: impl FnMut(&dyn BuiltOp, &IterationBatch, Option<usize>)) -> (Vec<SlotInput>, Vec<bool>) {
         let mut slots = vec![LeafMetrics::ZERO; self.n_slots()];
         let mut inputs = Vec::with_capacity(self.n_slots());
@@ -307,7 +318,8 @@ impl CompiledProgram {
         (inputs, executed)
     }
 
-    /// 每个发射 kernel 的调用（`recording.calls` 的下标）用到的 slot（折叠的层用代表层的 slot），按 slot 在子树里出现的顺序。
+    /// The slots of each call that launches kernels (an index into `recording.calls`; a folded layer has its representative's), in
+    /// subtree order.
     pub fn call_slot_indices(&self) -> HashMap<usize, Vec<usize>> {
         self.blocks.call_slot_indices()
     }
@@ -356,7 +368,7 @@ fn folded_identity(call: &RecordedCall) -> impl PartialEq + std::fmt::Debug {
         ranks, async_scope_of(call).map(|(_, stream)| stream.to_string()), call.include_in_total)
 }
 
-/// 每个调用所在的 per_rank 区域（由外到内）。
+/// The per_rank regions around each call, outermost first.
 fn rank_scopes(recording: &Recording) -> Vec<Vec<TreeScope>> {
     recording.calls.iter().map(|call| rank_scopes_of(&call.scopes)).collect()
 }
@@ -371,7 +383,6 @@ fn rank_scopes_of(scopes: &[Scope]) -> Vec<TreeScope> {
 }
 
 impl Compiler<'_> {
-    /// 路径在 `batch_paths` 里的下标，没有就加上。
     /// Layers record the same check once each; one is enough.
     fn element_count_checks(&mut self, program_index: usize) -> Vec<CompiledElementCountCheck> {
         let recording = self.recording;
@@ -399,11 +410,11 @@ impl Compiler<'_> {
         })
     }
 
-    /// 把一串调用（第 depth 层区域以外的部分都相同）编成节点，其中连续属于同一层的调用成一段，折叠键相同的段合成 `Scale`。
-    /// 盖住不止一层的 per_rank 区域不切开：区域成一个节点，层在每个 rank 里面折叠。
+    /// Compiles calls that share their regions down to depth. Consecutive calls of one layer form a segment, and segments with equal fold
+    /// keys merge into a `Scale`. A per_rank region that spans layers is not cut: it is one node, and layers fold inside each rank.
     fn compile_folding_layers(&mut self, call_indices: &[usize], depth: usize) -> Result<Vec<CostNode>, BuildError> {
         let segments = self.layer_segments(call_indices, depth);
-        // 层里的段参加折叠；micro-batch 里层外的段（embedding、lm_head 这些）也参加，让各 micro-batch 的同构部分合并。
+        // Segments of a micro-batch outside layers (embedding, lm_head) fold too, so identical parts of the micro-batches merge.
         let fold_keys: Vec<Option<Vec<String>>> = segments.iter()
             .map(|segment| match segment.kind {
                 SegmentKind::OutsideLayers | SegmentKind::RegionSpanningLayers => None,
@@ -431,7 +442,7 @@ impl Compiler<'_> {
             };
             matching_segment_indices.iter().for_each(|&matching| folded_segments[matching] = true);
             let layer = CostNode::Sum(self.compile_calls(&segment.call_indices, depth, false)?);
-            // 折叠进来的层按位置共享代表层每个调用的子树（同一个折叠键，调用序列逐个对应）。
+            // Equal fold keys mean the calls match one to one, so a folded layer shares its representative's subtrees by position.
             for &matching in &matching_segment_indices[1..] {
                 for (representative_call, folded_call) in segment.call_indices.iter().zip(&segments[matching].call_indices) {
                     let node = self.call_nodes[representative_call].clone();
@@ -446,12 +457,12 @@ impl Compiler<'_> {
         Ok(nodes)
     }
 
-    /// 按层切段：同一层（同一个 micro-batch）的连续调用是一段，层外的连续调用也是一段，盖住不止一层的区域自己一段。
+    /// Consecutive calls of one layer (of one micro-batch), or outside layers, form a segment; so does a region spanning layers.
     fn layer_segments(&self, call_indices: &[usize], depth: usize) -> Vec<LayerSegment> {
         let place_of = |call_index: usize| {
             let call = &self.recording.calls[call_index];
             let spanning_region = self.tree_scopes[call_index].get(depth).map(TreeScope::region_id).filter(|region_id| self.regions_spanning_layers.contains(region_id));
-            // 区域里的调用属于不同的层，按区域归在一起。
+            // The region's calls are in different layers; the region keeps them together.
             let layer = spanning_region.is_none().then_some((call.layer_index, call.micro_batch_index));
             (spanning_region, layer)
         };
@@ -468,8 +479,8 @@ impl Compiler<'_> {
             .collect()
     }
 
-    /// 把一串调用编成节点：不在更深区域里的调用各成一个 leaf，同一个 async 窗口 / per_rank 区域的调用合成一个节点。
-    /// `fold_layers_inside`：这串调用是一个盖住不止一层的区域，它的每个 rank 里再按层折叠。
+    /// Compiles calls into nodes: a call in no deeper region is a leaf, the calls of one async window / per_rank region are one node.
+    /// `fold_layers_inside`: these calls are one region that spans layers, so layers fold again inside each rank.
     fn compile_calls(&mut self, call_indices: &[usize], depth: usize, fold_layers_inside: bool) -> Result<Vec<CostNode>, BuildError> {
         let mut nodes = Vec::new();
         let mut remaining = call_indices;
@@ -526,14 +537,14 @@ impl Compiler<'_> {
     }
 }
 
-/// 开头连续有几个调用和第一个在同一个第 depth 层区域里。
+/// How many leading calls are in the same region at this depth as the first one.
 fn leading_region_length(scopes: &[Vec<TreeScope>], call_indices: &[usize], depth: usize) -> usize {
     let region_of = |call_index: usize| scopes[call_index].get(depth).map(TreeScope::region_id);
     let region_id = region_of(call_indices[0]);
     call_indices.iter().take_while(|&&call_index| region_of(call_index) == region_id).count()
 }
 
-/// 把第 depth 层一个区域的调用按路 / rank 分开，各路按第一次出现的顺序，路里保持录制顺序。
+/// Splits one region's calls at this depth by branch / rank: branches in order of first appearance, calls in recording order.
 fn split_by_child(scopes: &[Vec<TreeScope>], region_call_indices: &[usize], depth: usize) -> Vec<Vec<usize>> {
     let mut children: Vec<(u32, Vec<usize>)> = Vec::new();
     for &call_index in region_call_indices {
@@ -546,8 +557,8 @@ fn split_by_child(scopes: &[Vec<TreeScope>], region_call_indices: &[usize], dept
     children.into_iter().map(|(_, calls)| calls).collect()
 }
 
-/// 部署的 backend 表里每个调用名条目都要匹配到录制里的某个调用（任何程序里的都算：表是整个部署的），否则返回
-/// `BuildError::InvalidProgram`。防止拼错的调用名悄悄落到 kind 条目上。
+/// Every call name in the deployment's backend table must match a recorded call, of any program since the table is the deployment's.
+/// Otherwise returns `BuildError::InvalidProgram`, so a misspelled name cannot silently fall back to the kind entry.
 fn reject_unknown_backend_calls(recording: &Recording, backend_defaults: &BackendDefaults, program: &str) -> Result<(), BuildError> {
     let unknown: Vec<&str> = backend_defaults.call_names()
         .filter(|call_name| !recording.calls.iter().any(|call| call.name == *call_name))
@@ -629,7 +640,7 @@ impl CompiledElementCountCheck {
     }
 }
 
-/// 发射 kernel 的调用不全在同一层（同一个 micro-batch）里的 per_rank 区域。
+/// The per_rank regions whose kernel-launching calls are not all in one layer (of one micro-batch).
 fn regions_spanning_layers(recording: &Recording, tree_scopes: &[Vec<TreeScope>], program_index: usize) -> BTreeSet<usize> {
     let mut region_layers: BTreeMap<usize, BTreeSet<(Option<usize>, Option<usize>)>> = BTreeMap::new();
     for (call, scopes) in recording.calls.iter().zip(tree_scopes) {
@@ -643,8 +654,8 @@ fn regions_spanning_layers(recording: &Recording, tree_scopes: &[Vec<TreeScope>]
     region_layers.into_iter().filter(|(_, layers)| layers.len() > 1).map(|(region_id, _)| region_id).collect()
 }
 
-/// 一层的折叠键：每个调用的名字、op 的折叠键、谓词和结构（区域编号和 handle 换成层内的相对编号；外面 depth 层区域各层都一样，
-/// 不算）。两层的键相同才能折叠。
+/// A layer's fold key: each call's name, op fold key, predicates and structure. Region ids and handles are relative to the layer; the
+/// outer depth regions are the same for every layer and left out. Only layers with equal keys fold.
 fn layer_fold_key(recording: &Recording, tree_scopes: &[Vec<TreeScope>], call_indices: &[usize], depth: usize) -> Vec<String> {
     let mut first_region_id = None;
     let mut relative = |region_id: usize| region_id as i64 - *first_region_id.get_or_insert(region_id) as i64;
@@ -660,9 +671,8 @@ fn layer_fold_key(recording: &Recording, tree_scopes: &[Vec<TreeScope>], call_in
     }).collect()
 }
 
-/// 区域与层的组合：盖住几层的 per_rank 区域成一个 Max，层在里面折叠；自成一体的 async 窗口化成 Parallel，跨层或重叠的不化。
-/// backend 表：调用名条目优先于 kind 条目，拼错的调用名和缺条目在构建时报错。
-/// 按 stream 排时间：自造 slot 时长（structure_only 编译，测试直接填每个 slot 的时长）。
+/// Regions and layers together, the backend table, and scheduling by stream with made-up slot durations (compiled with structure_only;
+/// the tests fill in each slot's time).
 #[cfg(test)]
 mod tests {
     use super::{CompiledProgram, LayerFolding, ScheduleResult};
@@ -707,7 +717,7 @@ mod tests {
         }
     }
 
-    /// aux stream 上跑 first，默认 stream 上跑 second，然后 wait。
+    /// first on the aux stream, second on the default stream, then wait.
     fn overlapped(overlap: f32, input: Tensor, weight: Tensor) -> Vec<Tensor> {
         let (handle, first) = dsl::start_async(AsyncStream { name: "aux", overlap }, || projection("first", input, weight));
         let second = projection("second", input, weight);
@@ -739,7 +749,7 @@ mod tests {
         })
     }
 
-    /// 只录选中的那条，编出来和直接写那条一样；录制里记下选了哪条、有哪些可选。
+    /// Only the chosen implementation is recorded and compiled; the recording keeps the choice and the options.
     #[test]
     fn variant_records_only_the_chosen_implementation() {
         let names = |recording: &Recording| recording.calls.iter().map(|call| call.name.clone()).collect::<Vec<_>>();
@@ -759,7 +769,7 @@ mod tests {
 
     #[test]
     fn layers_fold_inside_a_region_spanning_them() {
-        // 每个 rank 跑完三层相同的层和一个层外的收尾再等齐：Max{Sum{Scale{3}, 收尾}, …}，不是逐层等齐。
+        // Each rank runs three identical layers and one call outside layers before they meet: Max{Sum{Scale{3}, final}, …}.
         let recording = record(|input, weight| {
             dsl::per_rank(2, |_| {
                 (0..3).for_each(|layer| {
@@ -770,7 +780,7 @@ mod tests {
         });
         let compiled = compile(&recording, &backend_defaults()).unwrap();
         assert_eq!(compiled.n_slots(), 4);
-        // 逐层等齐会得到 3·max(1, 2) + max(10, 1) = 16。
+        // Meeting after every layer would give 3·max(1, 2) + max(10, 1) = 16.
         let slots = slots_with(&[1.0, 10.0, 2.0, 1.0]);
         assert_eq!(tree_time_ms(&compiled, &slots), 13.0);
         assert!(close(compiled.schedule_from_slots(&slots).total_ms, 13.0));
@@ -778,7 +788,7 @@ mod tests {
 
     #[test]
     fn a_region_spanning_layers_splits_the_layer_around_it() {
-        // 第 0 层的前半在区域外；区域里 rank 0 在第 0 层、rank 1 在层外。区域仍是一个 Max。
+        // Half of layer 0 is outside the region; inside, rank 0 is in layer 0 and rank 1 outside layers. Still one Max.
         let recording = record(|input, weight| {
             dsl::in_layer(0, || projection("before", input, weight));
             dsl::per_rank(2, |rank| match rank {
@@ -873,13 +883,13 @@ mod tests {
     fn async_inside_each_layer_becomes_parallel() {
         let recording = record(|input, weight| (0..2).flat_map(|layer| dsl::in_layer(layer, || overlapped(0.5, input, weight))).collect());
         let compiled = compile(&recording, &backend_defaults()).unwrap();
-        // 两层同构，折叠成一个 Scale{2}，层里是两路 Parallel。
+        // The two identical layers fold into one Scale{2}; the layer is a Parallel of two branches.
         assert_eq!(compiled.n_slots(), 2);
         let slots = slots_with(&[1.0, 3.0]);
         assert_eq!(tree_time_ms(&compiled, &slots), 2.0 * 3.0 / 0.5);
         let schedule = compiled.schedule_from_slots(&slots);
         assert!(close(schedule.total_ms, 12.0) && close(schedule.exposed_wait_ms, 0.0), "{schedule:?}");
-        // 有一条 stream 没有活时没有争用：两条路径都不除 overlap。
+        // No contention when one stream has no work: neither path divides by overlap.
         for times_ms in [[0.0, 3.0], [3.0, 0.0]] {
             let slots = slots_with(&times_ms);
             assert_eq!(tree_time_ms(&compiled, &slots), 6.0);
@@ -889,7 +899,7 @@ mod tests {
 
     #[test]
     fn schedule_and_tree_agree_on_nested_ranks_and_streams() {
-        // per_rank 里有 async 窗口（TP 的共享专家），async 窗口里有 per_rank（DP 的共享专家），前后各有串行的调用。
+        // An async window inside per_rank (TP shared expert), per_rank inside an async window (DP shared expert), serial calls around.
         let recording = record(|input, weight| {
             let mut outputs = vec![projection("before", input, weight)];
             outputs.extend(dsl::per_rank(2, |_| overlapped(0.9, input, weight)).concat());
@@ -902,7 +912,7 @@ mod tests {
             outputs
         });
         let compiled = compile(&recording, &backend_defaults()).unwrap();
-        // slot：before；rank0 first、second；rank1 first、second；shared ×2；dispatch；routed ×2；after。
+        // Slots: before; rank0 first, second; rank1 first, second; shared ×2; dispatch; routed ×2; after.
         let slots = slots_with(&[1.0, 2.0, 5.0, 7.0, 3.0, 4.0, 6.0, 2.0, 1.0, 3.0, 1.5]);
         let expected = 1.0 + 7.0 / 0.9 + 6.0 / 0.8 + 1.5;
         assert!((tree_time_ms(&compiled, &slots) - expected).abs() < 1e-5);
@@ -913,7 +923,7 @@ mod tests {
         IterationBatch { token_count, padded_token_count: token_count, request_count: 1, ..Default::default() }
     }
 
-    /// 每个 slot 的 (行数, 是否执行)。
+    /// (row count, whether it runs) of each slot.
     fn slot_rows(compiled: &CompiledProgram, batch: &IterationBatch) -> Vec<(u64, bool)> {
         let (inputs, executed) = compiled.slot_inputs(batch);
         inputs.iter().map(|input| serde_json::to_value(input).unwrap()["m"].as_u64().unwrap()).zip(executed).collect()
@@ -921,7 +931,7 @@ mod tests {
 
     #[test]
     fn calls_evaluate_on_the_batch_their_path_names() {
-        // 第 1 层只算每个请求最后几行（bounded replay）；第 2 层按另一种 rank 划分跑，组里再套 rank。
+        // Layer 1 computes each request's last rows (bounded replay); layer 2 splits into ranks another way, with ranks in each group.
         let recording = record(|input, weight| {
             let mut outputs = vec![dsl::in_layer(0, || projection("proj", input, weight))];
             outputs.push(dsl::on_batch("late", || dsl::in_layer(1, || projection("proj", input, weight))));
@@ -934,13 +944,13 @@ mod tests {
         let group = |first: u32, second: u32| IterationBatch::from_rank_batches(vec![tokens(first), tokens(second)]);
         let batch = tokens(1000).with_named_batch("late", tokens(128))
             .with_named_batch("groups", IterationBatch::from_rank_batches(vec![group(10, 20), group(30, 40)]));
-        // 前两层只有批次不同，不能折叠成一层。
+        // The first two layers differ only in the batch, and must not fold.
         assert_eq!(slot_rows(&compiled, &batch), [1000, 128, 10, 20, 30, 40].map(|rows| (rows, true)));
     }
 
     #[test]
     fn identical_calls_in_layers_that_do_not_fold_are_evaluated_once() {
-        // 两层只有 "head" 不同（后一层在谓词里），整层折叠不了；"proj" 是同一个 op、同一份批次。
+        // Only "head" differs (a predicate in the second layer), so the layers do not fold; "proj" is the same op on the same batch.
         let small = BatchPredicate::row_count_at_most(RowCountSource::Tokens, 256);
         let recording = record(|input, weight| {
             vec![
@@ -1095,14 +1105,14 @@ mod tests {
         assert_eq!(call_times(&recording, &compiled, &slots), vec![("first", 0.0, 1.0), ("second", 1.0, 3.0), ("wait", 0.0, 1.0), ("wait", 1.0, 3.0)]);
     }
 
-    /// 每个 slot 的 (名字, config 里的 backends)。
+    /// (name, backends in the config) of each slot.
     fn slot_backends(compiled: &CompiledProgram) -> Vec<(String, serde_json::Value)> {
         compiled.tree().slots.iter().map(|slot| (slot.name.clone(), slot.kernel_config["backends"].clone())).collect()
     }
 
     #[test]
     fn call_entry_wins_over_kind_entries() {
-        // 两层同名调用（调用名不带层号）：调用名条目对两层都生效，两层照样折叠。
+        // Two layers with the same call names (which have no layer number): the call name entry applies to both, and they still fold.
         let recording = record(|input, weight| {
             (0..2).flat_map(|layer| dsl::in_layer(layer, || vec![projection("q_proj", input, weight), projection("o_proj", input, weight)])).collect()
         });
@@ -1129,7 +1139,7 @@ mod tests {
     #[test]
     fn misspelled_call_name_is_rejected() {
         let recording = record(|input, weight| dsl::in_layer(0, || vec![projection("attn.o_proj", input, weight)]));
-        // 带了层号的调用名、拼错的调用名都匹配不到任何调用。
+        // A call name with a layer number, or a misspelled one, matches no call.
         let misspelled = backend_defaults().call("layers.0.attn.o_proj", &["cublas"]).call("attn.oproj", &["cublas"]);
         let message = invalid_program_error(&recording, &misspelled);
         assert!(message.contains("layers.0.attn.o_proj") && message.contains("attn.oproj"), "{message}");
@@ -1151,9 +1161,9 @@ mod tests {
         assert!(compile(&recording, &backend_defaults().kind::<RmsNormSpec>(&["flashinfer"])).is_ok());
     }
 
-    // ───── 按 stream 排时间 ─────
+    // ───── Scheduling by stream ─────
 
-    /// 每个 slot 的时长：名字以 ".communication" 结尾的取 communication_ms，其余取 compute_ms。
+    /// Slots whose name ends in ".communication" take communication_ms, the others compute_ms.
     fn schedule_with(compiled: &CompiledProgram, compute_ms: f32, communication_ms: f32) -> ScheduleResult {
         let slots: Vec<LeafMetrics> = compiled.tree().slots.iter().map(|slot| {
             let mut metrics = LeafMetrics::ZERO;
@@ -1167,7 +1177,7 @@ mod tests {
         (actual - expected).abs() < 1e-9
     }
 
-    /// FSDP 式的 prefetch：序言发出第 0 层的通信并 wait；第 i 层开始时 wait 第 i 层的，发出第 i+1 层的，再算第 i 层。3 层。
+    /// FSDP-like prefetch, 3 layers: the prologue starts and awaits layer 0's; layer i awaits its own, starts layer i+1's, computes.
     fn prefetch_recording() -> Recording {
         record(|input, weight| {
             let (mut pending, _) = dsl::start_async(AsyncStream::new("communication_stream"), || projection("communication", input, weight));
@@ -1188,7 +1198,7 @@ mod tests {
     #[test]
     fn communication_shorter_than_compute_is_hidden() {
         let compiled = compile(&prefetch_recording(), &backend_defaults()).unwrap();
-        // 通信 1 < 计算 4：只有序言的第一次通信暴露，之后每次都藏在上一层的计算后面。总时间 = 首 1 + 计算 3·4。
+        // Communication 1 < compute 4: only the prologue's is exposed, the others hide behind compute. Total = 1 + 3·4.
         let schedule = schedule_with(&compiled, 4.0, 1.0);
         assert!(close(schedule.total_ms, 1.0 + 3.0 * 4.0), "{schedule:?}");
         assert!(close(schedule.exposed_wait_ms, 1.0), "{schedule:?}");
@@ -1200,7 +1210,7 @@ mod tests {
     #[test]
     fn communication_longer_than_compute_is_exposed() {
         let compiled = compile(&prefetch_recording(), &backend_defaults()).unwrap();
-        // 通信 5 > 计算 2：通信串行跑满 3·5，最后一层的计算接在后面；总时间 = 通信串行和 15 + 尾 2。空等 = 序言 5 + 两层各差 5 − 2。
+        // Communication 5 > compute 2: total = 3·5 back to back + 2 for the last layer. Idle = 5 (prologue) + 5 − 2 in two layers.
         let schedule = schedule_with(&compiled, 2.0, 5.0);
         assert!(close(schedule.total_ms, 3.0 * 5.0 + 2.0), "{schedule:?}");
         assert!(close(schedule.exposed_wait_ms, 5.0 + 2.0 * (5.0 - 2.0)), "{schedule:?}");
@@ -1208,7 +1218,7 @@ mod tests {
 
     #[test]
     fn async_spanning_two_layers_is_scheduled() {
-        // 层 0 发出、层 2 wait：通信与层 0、层 1 的计算重叠。
+        // Starts in layer 0, waits in layer 2: communication overlaps the compute of layers 0 and 1.
         let recording = record(|input, weight| {
             let (handle, communicated) = dsl::in_layer(0, || {
                 let started = dsl::start_async(AsyncStream::new("communication_stream"), || projection("communication", input, weight));
@@ -1224,16 +1234,16 @@ mod tests {
         });
         let with_elementwise = backend_defaults().kind::<ElementwiseSpec>(&["triton"]);
         let compiled = compile(&recording, &with_elementwise).unwrap();
-        // 通信 5：层 0、1 的计算到 4 结束，层 2 等到 5，再算 2。
+        // Communication 5: layers 0 and 1 compute until 4, layer 2 waits until 5 and then computes 2.
         let schedule = schedule_with(&compiled, 2.0, 5.0);
         assert!(close(schedule.total_ms, 5.0 + 2.0), "{schedule:?}");
         assert!(close(schedule.exposed_wait_ms, 1.0), "{schedule:?}");
-        // 通信 3：在层 1 结束（4）之前完成，不空等。
+        // Communication 3 ends before layer 1 does (4): no idle wait.
         let schedule = schedule_with(&compiled, 2.0, 3.0);
         assert!(close(schedule.total_ms, 6.0) && close(schedule.exposed_wait_ms, 0.0), "{schedule:?}");
     }
 
-    /// 每个调用的 (名字, 开始, 结束)。
+    /// (name, start, end) of each call.
     fn call_times<'a>(recording: &'a Recording, compiled: &CompiledProgram, slots: &[LeafMetrics]) -> Vec<(&'a str, f64, f64)> {
         let schedule = compiled.schedule_from_slots(slots);
         schedule.calls.iter().map(|call| (recording.calls[call.call_index].name.as_str(), call.start_ms, call.end_ms)).collect()
@@ -1244,7 +1254,7 @@ mod tests {
 
     #[test]
     fn empty_window_behind_a_backlog_has_no_contention() {
-        // stream 上先积压一段通信，再开一个有争用的窗口。
+        // The stream has a backlog of communication when a window with contention opens on it.
         let recording = record(|input, weight| {
             let (_, backlog) = dsl::start_async(BACKLOGGED, || projection("backlog", input, weight));
             let (handle, shared) = dsl::start_async(CONTENDED, || projection("shared", input, weight));
@@ -1253,20 +1263,20 @@ mod tests {
             vec![backlog, shared, routed]
         });
         let compiled = compile(&recording, &backend_defaults()).unwrap();
-        // 窗口空（`dsl::when` 不成立写零）：计算 2 之后等积压到 5，没有争用。按窗口长度除 overlap 会多算成 10。
+        // Empty window (`dsl::when` fails): compute 2, then the backlog until 5, no contention. Length / overlap would give 10.
         let empty = slots_with(&[5.0, 0.0, 2.0]);
         assert_eq!(call_times(&recording, &compiled, &empty), vec![("backlog", 0.0, 5.0), ("shared", 5.0, 5.0), ("routed", 0.0, 2.0), ("wait", 2.0, 5.0)]);
         assert!(close(compiled.schedule_from_slots(&empty).exposed_wait_ms, 3.0));
         assert_eq!(tree_time_ms(&compiled, &empty), 5.0);
-        // 窗口有活：计算这边 max(1, 2) / 0.5 = 4，stream 那边 5 + 1 = 6。
+        // Window with work: max(1, 2) / 0.5 = 4 on the compute side, 5 + 1 = 6 on the stream.
         assert_eq!(tree_time_ms(&compiled, &slots_with(&[5.0, 1.0, 2.0])), 6.0);
-        // 积压短：计算这边决定。
+        // Short backlog: the compute side decides.
         assert_eq!(tree_time_ms(&compiled, &slots_with(&[1.0, 1.0, 2.0])), 4.0);
     }
 
     #[test]
     fn work_issued_in_each_rank_and_awaited_outside_keeps_every_rank() {
-        // 每个 rank 自己发出、自己算；出来之后再发一段，排在两个 rank 的通信后面。
+        // Each rank starts its own communication and computes; the one started outside queues behind both ranks'.
         let recording = record(|input, weight| {
             let mut handles = Vec::new();
             let mut outputs = dsl::per_rank(2, |_| {
@@ -1282,7 +1292,7 @@ mod tests {
             outputs
         });
         let compiled = compile(&recording, &backend_defaults()).unwrap();
-        // slot：rank 0 通信 3、计算 max(1, 2)；rank 1 通信 7、计算 max(4, 1)；reduce 2；after 1。
+        // Slots: rank 0 communicates 3, computes max(1, 2); rank 1 communicates 7, computes max(4, 1); reduce 2; after 1.
         let slots = slots_with(&[3.0, 1.0, 2.0, 7.0, 4.0, 1.0, 2.0, 1.0]);
         assert_eq!(call_times(&recording, &compiled, &slots), vec![
             ("communicate", 0.0, 3.0), ("compute", 0.0, 1.0), ("compute", 0.0, 2.0),
@@ -1309,7 +1319,7 @@ mod tests {
 
     #[test]
     fn async_streams_issued_together_become_one_parallel() {
-        // V4.1 attention 的 stage A：main 在默认 stream，compressor、weights_proj 各一条 async。
+        // Stage A of V4.1 attention: main on the default stream, compressor and weights_proj each on an async one.
         let recording = record(|input, weight| {
             let (compressor, compressed) = dsl::start_async(AsyncStream { name: "compressor", overlap: 0.8 }, || projection("compressor", input, weight));
             let (weights, projected) = dsl::start_async(AsyncStream { name: "weights", overlap: 0.8 }, || projection("weights_proj", input, weight));
@@ -1322,7 +1332,7 @@ mod tests {
         let CostNode::Labeled { child, .. } = &compiled.tree().root else { panic!("{:?}", compiled.tree().root) };
         let CostNode::Sum(nodes) = child.as_ref() else { panic!("{child:?}") };
         assert!(matches!(nodes.as_slice(), [CostNode::Parallel { children, .. }] if children.len() == 3), "{nodes:?}");
-        // 三路同时有活，只除一次 overlap：max(2, 6, 4) / 0.8。
+        // All three branches have work, and overlap divides once: max(2, 6, 4) / 0.8.
         let slots = slots_with(&[2.0, 6.0, 4.0]);
         assert!((tree_time_ms(&compiled, &slots) - 7.5).abs() < 1e-5);
         assert!(close(compiled.schedule_from_slots(&slots).exposed_wait_ms, 2.0));
@@ -1332,7 +1342,7 @@ mod tests {
 
     #[test]
     fn contained_windows_nest() {
-        // V4.1 的 mHC 系数支路和整个 attention 并行，attention 里又有自己的窗口；里外在同一串 wait 里结束。
+        // V4.1's mHC coefficient branch runs beside the whole attention, which has its own window; both end in the same run of waits.
         let recording = record(|input, weight| {
             let (coefficients, coefficient) = dsl::start_async(AsyncStream { name: "mhc", overlap: 0.5 }, || projection("coefficients", input, weight));
             let before = projection("before", input, weight);
@@ -1349,13 +1359,13 @@ mod tests {
             assert!((tree_time_ms(&compiled, &slots) - total_ms).abs() < 1e-5);
             total_ms
         };
-        // 内层 max(2, 4) / 0.8 = 5，加 before 1；外层 max(3, 6) / 0.5。
+        // Inner max(2, 4) / 0.8 = 5, plus before 1; outer max(3, 6) / 0.5.
         assert!((time_ms(&[3.0, 1.0, 2.0, 4.0]) - 12.0).abs() < 1e-6);
-        // 系数支路没有活：只剩内层的争用。
+        // No work in the coefficient branch: only the inner contention is left.
         assert!((time_ms(&[0.0, 1.0, 2.0, 4.0]) - 6.0).abs() < 1e-6);
     }
 
-    /// 第一个窗口还没 wait 就发出第二个，第一个先结束：交叉。
+    /// The second window starts before the first is waited for, and the first ends first: they cross.
     fn crossing_windows(overlap: f32) -> Recording {
         record(|input, weight| {
             let (first, a) = dsl::start_async(AsyncStream { name: "left", overlap }, || projection("first", input, weight));
@@ -1375,18 +1385,18 @@ mod tests {
         assert!(message.contains("stream left") && message.contains("first") && message.contains("交叉"), "{message}");
         let recording = crossing_windows(1.0);
         let compiled = compile(&recording, &backend_defaults()).unwrap();
-        // first 4；compute 1；second 从 1 跑到 7；compute 1 到 2；等 first 到 4；compute 1 到 5；等 second 到 7。
+        // first 4; compute 1; second from 1 to 7; compute 1 to 2; wait for first until 4; compute 1 to 5; wait for second until 7.
         let slots = slots_with(&[4.0, 1.0, 6.0, 1.0, 1.0]);
         let schedule = compiled.schedule_from_slots(&slots);
         assert!(close(schedule.total_ms, 7.0) && close(schedule.exposed_wait_ms, 2.0 + 2.0), "{schedule:?}");
-        // 一棵树表示不了，总时间取自 DAG。
+        // One tree cannot give this; the total comes from the DAG.
         assert_eq!(tree_time_ms(&compiled, &slots), 7.0);
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compiled.manifest())).is_err());
     }
 
     #[test]
     fn identical_layers_share_block_trees() {
-        // 每层先发出自己的通信，再等上一层的：相邻的窗口交叉，在每层切开。
+        // Each layer starts its own communication, then awaits the previous one: adjacent windows cross and are cut in every layer.
         let recording = record(|input, weight| {
             let mut pending: Option<dsl::AsyncHandle> = None;
             (0..8).map(|layer| dsl::in_layer(layer, || {

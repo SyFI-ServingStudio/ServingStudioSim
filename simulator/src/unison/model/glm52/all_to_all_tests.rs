@@ -1,4 +1,4 @@
-//! all-to-all 部署（H200）对照手写 arch，规则同 [`super::tests`]。
+//! The all-to-all deployment (H200) against its golden, by the rules in [`super::tests`].
 
 use crate::arch_selector::routing::resolve_routing_source;
 use crate::arch_selector::config::RoutingKind;
@@ -51,7 +51,7 @@ fn all_to_all_indexer_launches_match_original() {
     golden.finish();
 }
 
-/// 各 rank 不同、有空 rank、纯 prefill、混合、短 append、上下文到顶、整个迭代为空。
+/// Ranks that differ, idle ranks, prefill only, mixed, short appends, contexts at the limit, an empty iteration.
 fn batches(rank_count: usize) -> Vec<(&'static str, Vec<ArchGroupInput>)> {
     let fill = |groups: Vec<ArchGroupInput>| groups.into_iter().cycle().take(rank_count).collect::<Vec<_>>();
     let idle = || group(&[], &[]);

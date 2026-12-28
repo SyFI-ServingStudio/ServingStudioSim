@@ -1,5 +1,5 @@
-//! 对照原 arch：每个 kernel 的 kind、config、次数、Input 和逐位结果都相同（没执行的 slot 记的 Input 也相同），整迭代总量用 f64 比。
-//! 对照的规则见 `arch_comparison`。
+//! Golden checks: every kernel's kind, config, launch count, Input and bit-exact result (and the Input recorded for slots that did not
+//! run); iteration totals are compared in f64. The rules are in `arch_comparison`.
 
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -20,10 +20,10 @@ use crate::unison::model::arch_comparison::{accepted, call_configs, call_inputs,
 use crate::unison::model::golden::Golden;
 
 const MAX_MODEL_LEN: u32 = 131_072;
-/// 公开 preset 的路由 corpus。
+/// The public preset's routing corpus.
 const CORPUS: &str = "b4b749dc7f3fe4a8f2db45b76cfbabdba59515e0/qwen38_flash_next_nvfp4/vllm_mtp_k3/diverse_100/capture/20261013/manifest.json";
 
-/// 一个部署：模型、旋钮，和路由用 corpus 还是 uniform。
+/// A deployment: the model, its options, and whether routing comes from the corpus or is uniform.
 struct Deployment {
     name: &'static str,
     model: Qwen4ExpModelCfg,
@@ -32,7 +32,7 @@ struct Deployment {
 }
 
 impl Deployment {
-    /// 公开 preset。
+    /// The public preset.
     fn public() -> Self {
         Deployment {
             name: "公开部署",
@@ -56,7 +56,7 @@ impl Deployment {
         deployment
     }
 
-    /// 按原 arch 的 `ExpertDemandSource`：目标模型的 48 层和 MTP 第一遍用 verify 宽度，MTP 之后各遍用一行。
+    /// The target's 48 layers and the first MTP pass use the verify width; the later MTP passes use one row.
     fn demand(&self, uses_corpus: bool) -> Qwen4ExpDemand {
         let (layers, verify_width) = (self.model.num_layers() as usize, self.parallel.draft_tokens + 1);
         let demand = |layers: std::ops::Range<usize>, width: u32| if uses_corpus {
@@ -80,8 +80,8 @@ impl Deployment {
         self.parallel.draft_tokens + 1
     }
 
-    /// 两种部署原 arch 接真的 profile 库时也建不出，只能不查库地比：host_uva 查 bf16 表（没有 backend），和 verify 超过 8 行。
-    /// 融合 verify 的 kernel 最多 8 行，原 arch 不管用不用都会给它建 cache，更宽的在它的 `sweep_grid` 里 panic。
+    /// Two deployments cannot be built on the real profile.db and are compared without it: a bf16 table looked up through host_uva (no
+    /// backend), and verify above 8 rows, the fused verify kernel's limit: building its cache for a wider one panics in `sweep_grid`.
     fn can_be_priced(&self) -> bool {
         let table_is_priced = self.model.ple_table_dtype != DType::Bf16 || self.parallel.ple_table_residency == PleTableResidency::Device;
         self.verify_width() <= 8 && table_is_priced
@@ -95,11 +95,11 @@ impl Deployment {
     }
 }
 
-/// 公开部署，和每个旋钮、每条结构分支各一个变体。
+/// The public deployment, and one variant per option and structural branch.
 fn deployments() -> Vec<Deployment> {
     vec![
         Deployment::public(),
-        // 对齐实验（presets/alignment/qwen38_flash_next_nvfp4_b200_tp1）另外两种 chunk 的捕获尺寸。
+        // Capture sizes of the other two chunk sizes in the alignment runs (presets/alignment/qwen38_flash_next_nvfp4_b200_tp1).
         Deployment::variant("chunk 4096", |deployment| deployment.parallel.cudagraph_capture_sizes.extend((2176..=4096).step_by(128))),
         Deployment::variant("chunk 8192", |deployment| deployment.parallel.cudagraph_capture_sizes.extend((2176..=8192).step_by(128))),
         Deployment::variant("uniform 路由", |deployment| deployment.uses_corpus = false),
@@ -123,7 +123,7 @@ fn deployments() -> Vec<Deployment> {
     ]
 }
 
-// ───────────────────────── 批次 ─────────────────────────
+// ───────────────────────── Batches ─────────────────────────
 
 fn step(draft_tokens: u32, prefill_chunk_pairs: &[(u32, u32)], decode_requests: Vec<SpeculativeDecodeInput>) -> SpeculativeArchInput {
     let prefill_tokens: u32 = prefill_chunk_pairs.iter().map(|&(_, appended_tokens)| appended_tokens).sum();
@@ -143,7 +143,7 @@ fn step(draft_tokens: u32, prefill_chunk_pairs: &[(u32, u32)], decode_requests: 
     }
 }
 
-/// 每种批次一次迭代；请求数按 verify 宽度 4 选在各个门槛两侧，别的宽度下照样是合法批次。
+/// One iteration per kind of batch. Request counts sit on both sides of each threshold at verify width 4; other widths stay valid.
 fn batches(deployment: &Deployment) -> Vec<(&'static str, SpeculativeArchInput)> {
     let (draft_tokens, width, limit) = (deployment.parallel.draft_tokens, deployment.verify_width(), deployment.parallel.max_model_len);
     let verifies = |count: u32, first_context: u32| -> Vec<SpeculativeDecodeInput> {
@@ -151,7 +151,7 @@ fn batches(deployment: &Deployment) -> Vec<(&'static str, SpeculativeArchInput)>
             .map(|(index, kv_len)| SpeculativeDecodeInput { kv_len: kv_len.min(limit), query_len: width, committed_rows: 1 + index as u32 % width })
             .collect()
     };
-    // 裁短的 verify 一定停在 max_model_len - 1；rows 超过 draft 数时取 draft 数（仍是裁短的）。
+    // A shortened verify always ends at max_model_len - 1; rows above the draft tokens become the draft tokens (still shortened).
     let clipped = |rows: u32| SpeculativeDecodeInput { kv_len: limit - 1, query_len: rows.min(draft_tokens), committed_rows: 1 };
     let with_clipped = |count: u32, clipped_rows: &[u32]| verifies(count, 3000).into_iter().chain(clipped_rows.iter().map(|&rows| clipped(rows))).collect::<Vec<_>>();
     let it = |prefills: &[(u32, u32)], decodes: Vec<SpeculativeDecodeInput>| step(draft_tokens, prefills, decodes);
@@ -197,9 +197,9 @@ fn batches(deployment: &Deployment) -> Vec<(&'static str, SpeculativeArchInput)>
     ]
 }
 
-// ───────────────────────── 结构和批次规则 ─────────────────────────
+// ───────────────────────── Structure and batch rules ─────────────────────────
 
-/// 每个部署的 kernel（kind、config、次数）、KV 布局和部署事实相同。
+/// Kernels (kind, config, count), KV layout and deployment facts of every deployment.
 #[test]
 fn kernels_and_layouts_match_original_arch() {
     let mut golden = Golden::open("qwen4_exp/kernels_and_layouts_match_original_arch");
@@ -214,8 +214,8 @@ fn kernels_and_layouts_match_original_arch() {
     golden.finish();
 }
 
-/// 不查库：全部部署的全部批次里，每个 kernel 的 Input、执行与否、次数都相同；除目标模型的 `logits_reduce` 和单行遍里的 prefill 段，
-/// 每个原 slot 至少在一个部署里执行过。
+/// Without profile.db: every kernel's Input, count and whether it ran, for all deployments and batches. Except the target's
+/// `logits_reduce` and the prefill parts of the single-row passes, every slot runs in at least one deployment.
 #[test]
 fn launches_match_original_arch() {
     let mut golden = Golden::open("qwen4_exp/launches_match_original_arch");
@@ -241,7 +241,7 @@ fn launches_match_original_arch() {
     golden.finish();
 }
 
-/// 两边拒绝同样的输入，理由相同；对照用的批次都接受。
+/// Both sides reject the same inputs for the same reasons, and accept every batch used here.
 #[test]
 fn check_input_matches_original_arch() {
     let bridge = PerfApiBridge::structure_only();
@@ -270,7 +270,7 @@ fn check_input_matches_original_arch() {
         step(3, &[], vec![decode(9, 0)]),
         step(3, &[], vec![decode(9, 5)]),
         step(3, &[], vec![decode(MAX_MODEL_LEN + 1, 4)]),
-        // 裁短的 verify 不在上下文上限处。
+        // A shortened verify that is not at the context limit.
         step(3, &[], vec![decode(900, 2)]),
         step(3, &[], vec![]),
     ];
@@ -290,7 +290,7 @@ fn check_input_matches_original_arch() {
     }
 }
 
-/// 裁短的 verify 在 QSA、GDN、MTP 后几遍里的归类。
+/// How QSA, GDN and the later MTP passes class shortened verify requests.
 #[test]
 fn clipped_verifies_are_classed_per_mixer() {
     let deployment = Deployment::public();
@@ -425,9 +425,9 @@ fn verify_past_the_fused_kernel_limits_takes_the_unfused_spec_path() {
     assert_eq!(batch.step(BatchStep::Named(super::batch::GDN)).resolve_row_count(super::batch::UNFUSED_VERIFY_REQUESTS), 3);
 }
 
-// ───────────────────────── 数值 ─────────────────────────
+// ───────────────────────── Metrics ─────────────────────────
 
-/// 比较一个部署的全部批次，返回比较的次数。
+/// Compares every batch of one deployment; returns how many.
 fn compare_metrics(deployment: &Deployment, bridge: &PerfApiBridge, golden: &mut Golden) -> usize {
     let (before, after) = (deployment.build_original(deployment.uses_corpus, bridge), deployment.build_unison(deployment.uses_corpus, bridge));
     let before_tree = before.cost_tree();
@@ -453,7 +453,7 @@ fn missing_rows(deployment: &Deployment) -> [Vec<String>; 2] {
     ]
 }
 
-/// 每个部署缺哪些 profile 行：两边相同，公开部署不缺。
+/// The profile rows each deployment misses: the same on both sides, none for the public deployment.
 #[test]
 #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus"]
 fn qwen4_exp_missing_profile_rows() {
@@ -482,7 +482,7 @@ fn qwen4_exp_metrics_match_original_arch() {
     println!("共 {compared} 次迭代");
 }
 
-/// 每次求值的中位数时间（us），原 arch 对 DSL。
+/// Median time of one evaluation (us), `before` and `after`.
 #[test]
 #[ignore = "计时，用 --release"]
 fn qwen4_exp_eval_time() {

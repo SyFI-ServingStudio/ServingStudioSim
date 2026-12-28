@@ -1,5 +1,5 @@
-//! gemm → L1 `single_gemm`（forward）、`gemm_dgrad` / `gemm_wgrad`（训练 backward），按操作数布局分派；
-//! router 的 fp32 输出 gemm → L1 `gemm_fp32_output`。
+//! gemm → L1 `single_gemm` (forward), `gemm_dgrad` / `gemm_wgrad` (training backward), chosen by operand layout;
+//! the router's gemm with fp32 output → L1 `gemm_fp32_output`.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
@@ -15,7 +15,7 @@ use crate::unison::op::math::{OpMath, ROUTER_GATE_LOW_LATENCY_KERNEL, ROUTER_GAT
 use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
 
-/// GEMM 的一个操作数：张量本身（直接传 Tensor），或它的转置（`value.transposed()`）。
+/// One GEMM operand: a tensor itself (pass the Tensor) or its transpose (`value.transposed()`).
 #[derive(Clone, Copy)]
 pub struct GemmOperand {
     value: Tensor,
@@ -23,7 +23,7 @@ pub struct GemmOperand {
 }
 
 impl Tensor {
-    /// 作为 GEMM 操作数时取转置。只是参数上的标记，不发射 kernel、不分配。
+    /// Transposed as a GEMM operand. Only a mark on the argument: no launch, no allocation.
     pub fn transposed(self) -> GemmOperand {
         GemmOperand { value: self, transposed: true }
     }
@@ -36,7 +36,7 @@ impl From<Tensor> for GemmOperand {
 }
 
 impl GemmOperand {
-    /// 参与乘法时的 [行, 列]。
+    /// [rows, columns] as multiplied.
     fn dims(self) -> [Extent; 2] {
         let operand_info = dsl::tensor_info(self.value);
         let [rows, columns] = match operand_info.shape.as_slice() {
@@ -47,23 +47,24 @@ impl GemmOperand {
     }
 }
 
-/// 输出写到哪里。
+/// Where the output goes.
 pub enum GemmOutput {
-    /// 新分配一块输出：16 位输入时与输入同 dtype；量化（fp8 / nvfp4）输入时是 bf16（vLLM 量化 linear 输出 bf16）。
+    /// Allocates a new output: the input's dtype for 16-bit inputs; bf16 for quantized (fp8 / nvfp4) inputs (as vLLM's quantized linears
+    /// do).
     New,
-    /// 原地累加进已有的 fp32 缓冲（C += A·B，beta = 1）。训练的 wgrad（TN 布局）用。
+    /// Accumulates in place into an existing fp32 buffer (C += A·B, beta = 1). For training wgrad (TN layout).
     AccumulateInto(Tensor),
 }
 
-/// output[m, n] = left[m, k] · right[k, n]。m、n、k 和布局由操作数推出，按布局分派到不同的 L1 kind：
+/// output[m, n] = left[m, k] · right[k, n]. m, n, k and the layout follow from the operands, and the layout picks the L1 kind:
 ///
-/// - NT + `New`：input[m, k] · weight[n, k]ᵀ（torch linear 的 forward）→ `single_gemm`，m 是每迭代的行数。
-/// - NN + `New`：output_grad[m, n] · weight[n, k]（训练 linear 的 dgrad）→ `gemm_dgrad`，m 是每迭代的行数。
-/// - TN + `AccumulateInto(fp32 梯度缓冲)`：output_gradᵀ[n, m] · input[m, k]（训练 linear 的 wgrad）→ `gemm_wgrad`，
-///   m 是内维（随批次变），结果原地累加进缓冲（Megatron 的 gradient_accumulation_fusion），返回缓冲本身。
+/// - NT + `New`: input[m, k] · weight[n, k]ᵀ (torch linear forward) → `single_gemm`; m is the iteration's row count.
+/// - NN + `New`: output_grad[m, n] · weight[n, k] (training linear dgrad) → `gemm_dgrad`; m is the iteration's row count.
+/// - TN + `AccumulateInto(fp32 gradient buffer)`: output_gradᵀ[n, m] · input[m, k] (training linear wgrad) → `gemm_wgrad`; m is the
+///   inner dimension (varies by batch); accumulates in place into the buffer (Megatron's gradient_accumulation_fusion) and returns it.
 ///
-/// 其他组合没有对应的 L1 kind，panic。两个操作数 dtype 相同，它就是 L1 的 dtype；backend 按
-/// `{kind}/{dtype}` 取部署的设定。每种布局写一个显式分支：它们的 config 和 Input 来自不同的维度。
+/// Other combinations have no L1 kind and panic. Both operands share one dtype, which is L1's dtype; the backend comes from the deployment
+/// by `{kind}/{dtype}`. Each layout has its own branch because its config and Input come from different dimensions.
 pub fn gemm(name: &str, left: impl Into<GemmOperand>, right: impl Into<GemmOperand>, write: GemmOutput) -> Tensor {
     let (left, right) = (left.into(), right.into());
     let [output_rows, left_inner_dimension] = left.dims();
@@ -75,7 +76,7 @@ pub fn gemm(name: &str, left: impl Into<GemmOperand>, right: impl Into<GemmOpera
     assert_eq!(left_info.dtype, right_info.dtype, "{name}: {} 是 {:?}，{} 是 {:?}：先量化输入", left_info.name, left_info.dtype, right_info.name, right_info.dtype);
     let dtype = right_info.dtype;
     match (left.transposed, right.transposed, write) {
-        // NT：forward linear。
+        // NT: forward linear.
         (false, true, GemmOutput::New) => {
             let op_description = GemmOpDescription {
                 config: SingleGemmKernelConfig {
@@ -90,7 +91,8 @@ pub fn gemm(name: &str, left: impl Into<GemmOperand>, right: impl Into<GemmOpera
             let output = NewOutput { name: format!("{name}.output"), shape: vec![output_rows, output_columns], dtype: output_dtype(dtype) };
             dsl::record_op(name, Box::new(op_description), vec![left.value, right.value], vec![output], vec![])[0]
         }
-        // NN：dgrad。L1 的 n 是 forward linear 的输出宽度（这里的内维，weight 的行数），k 是 forward 的输入宽度（这里的输出列）。
+        // NN: dgrad. L1's n is the forward linear's output width (here the inner dimension, weight's rows); k is its input width (here the
+        // output columns).
         (false, false, GemmOutput::New) => {
             let op_description = GemmDgradOpDescription {
                 config: GemmDgradKernelConfig {
@@ -105,7 +107,7 @@ pub fn gemm(name: &str, left: impl Into<GemmOperand>, right: impl Into<GemmOpera
             let output = NewOutput { name: format!("{name}.output"), shape: vec![output_rows, output_columns], dtype: output_dtype(dtype) };
             dsl::record_op(name, Box::new(op_description), vec![left.value, right.value], vec![output], vec![])[0]
         }
-        // TN：wgrad。L1 的 n、k 是 weight 的 shape（这里的输出行、列），m 是内维（token 数）。
+        // TN: wgrad. L1's n and k are weight's shape (here the output rows and columns); m is the inner dimension (tokens).
         (true, false, GemmOutput::AccumulateInto(gradient_buffer)) => {
             let buffer_info = dsl::tensor_info(gradient_buffer);
             dsl::expect_shape(name, gradient_buffer, &[output_rows.clone(), output_columns.clone()]);
@@ -120,7 +122,7 @@ pub fn gemm(name: &str, left: impl Into<GemmOperand>, right: impl Into<GemmOpera
                 },
                 row_count_source: left_inner_dimension.row_count_source(),
             };
-            // 读两个操作数和缓冲原来的值（beta = 1），原地写缓冲。
+            // Reads both operands and the buffer's old value (beta = 1); writes the buffer in place.
             dsl::record_op(name, Box::new(op_description), vec![left.value, right.value, gradient_buffer], vec![], vec![gradient_buffer]);
             gradient_buffer
         }
@@ -129,9 +131,10 @@ pub fn gemm(name: &str, left: impl Into<GemmOperand>, right: impl Into<GemmOpera
     }
 }
 
-/// 训练 linear 的 wgrad，写进新分配的 fp32 完整梯度（beta = 0）→ L1 `gemm_wgrad`：weight_grad[n, k] = output_grad[m, n]ᵀ · input[m, k]。
-/// FSDP 下参数常驻的是分片，完整梯度是一个临时张量，之后 reduce-scatter 进分片的梯度缓冲（[`GemmOutput::AccumulateInto`]
-/// 是 Megatron 原地累加进常驻 main_grad 的写法，这里没有常驻的完整缓冲可累加）。m 是内维（每迭代的行数）。
+/// Training linear wgrad into a new full fp32 gradient (beta = 0) → L1 `gemm_wgrad`: weight_grad[n, k] = output_grad[m, n]ᵀ · input[m, k].
+/// Under FSDP only the parameter's shard is resident; the full gradient is a temporary, later reduce-scattered into the shard's gradient
+/// buffer (Megatron instead accumulates into a resident main_grad, [`GemmOutput::AccumulateInto`]; here there is no resident full buffer).
+/// m is the inner dimension (the iteration's rows).
 pub fn gemm_wgrad_new_gradient(name: &str, output_grad: Tensor, input: Tensor) -> Tensor {
     let gradient_info = dsl::tensor_info(output_grad);
     let input_info = dsl::tensor_info(input);
@@ -165,7 +168,7 @@ fn output_dtype(operand: DType) -> DType {
     }
 }
 
-/// router 的 gemm：bf16 输入、fp32 输出（logits）→ L1 `gemm_fp32_output`。input[m, k] · weight[n, k]ᵀ。
+/// The router's gemm: bf16 input, fp32 output (logits) → L1 `gemm_fp32_output`. input[m, k] · weight[n, k]ᵀ.
 pub fn gemm_fp32_output(name: &str, input: Tensor, weight: Tensor) -> Tensor {
     record_gemm_fp32_output(name, input, weight, None)
 }
@@ -193,7 +196,7 @@ fn record_gemm_fp32_output(name: &str, input: Tensor, weight: Tensor, math: Opti
     }
 }
 
-/// vLLM 的 MoE router gate（`GateLinear`）。计价同 [`gemm_fp32_output`]；录制里另写明引擎在行数很少时换 kernel。
+/// vLLM's MoE router gate (`GateLinear`). Priced as [`gemm_fp32_output`]; the recording also notes the engine's kernel switch at few rows.
 pub fn router_gate(name: &str, hidden: Tensor, weight: Tensor) -> Tensor {
     let math = OpMath::RouterGate { low_latency_max_rows: ROUTER_GATE_LOW_LATENCY_MAX_ROWS, low_latency_kernel: ROUTER_GATE_LOW_LATENCY_KERNEL };
     record_gemm_fp32_output(name, hidden, weight, Some(math))
@@ -240,8 +243,8 @@ impl BuiltOp for BuiltGemmFp32OutputOp {
     }
 }
 
-/// 输出累加到已有的 fp32 张量上的 GEMM（`accumulated += input @ weight`）→ `gemm_fp32_accumulate`。
-/// input: [rows, k]，weight: [n, k]，accumulated: [rows, n]，原地写。
+/// GEMM whose output accumulates into an existing fp32 tensor (`accumulated += input @ weight`) → `gemm_fp32_accumulate`.
+/// input: [rows, k], weight: [n, k], accumulated: [rows, n], written in place.
 pub fn gemm_fp32_accumulate(name: &str, input: Tensor, weight: Tensor, accumulated: Tensor) {
     let (input_info, weight_info) = (dsl::tensor_info(input), dsl::tensor_info(weight));
     let (n, k) = (weight_info.shape[0].fixed().clone(), input_info.last_fixed_dimension().clone());
@@ -286,14 +289,14 @@ impl BuiltOp for BuiltGemmFp32AccumulateOp {
     }
 }
 
-/// 一个 gemm 的宽度：右操作数的 n。给组件声明打包输出的各段用。
+/// A gemm's output width: the right operand's n. Components use it to declare the parts of a packed output.
 pub fn gemm_output_width(weight: Tensor) -> Dim {
     dsl::tensor_info(weight).shape[0].fixed().clone()
 }
 
 struct GemmOpDescription {
     config: SingleGemmKernelConfig,
-    /// m：每迭代的行数。
+    /// m: the iteration's row count.
     row_count_source: RowCountSource,
 }
 
@@ -335,7 +338,7 @@ impl BuiltOp for BuiltGemmOp {
 
 struct GemmDgradOpDescription {
     config: GemmDgradKernelConfig,
-    /// m：每迭代的行数。
+    /// m: the iteration's row count.
     row_count_source: RowCountSource,
 }
 
@@ -368,7 +371,7 @@ impl BuiltOp for BuiltGemmDgradOp {
 
 struct GemmWgradOpDescription {
     config: GemmWgradKernelConfig,
-    /// m：内维（token 数），每迭代变化。
+    /// m: the inner dimension (tokens), which varies by iteration.
     row_count_source: RowCountSource,
 }
 
@@ -399,8 +402,9 @@ impl BuiltOp for BuiltGemmWgradOp {
     }
 }
 
-/// kernel 自己量化激活的 linear：bf16 输入 [m, k]，weight [n, k] 是量化格式（例如 MXFP8），激活在同一次发射里量化，
-/// 输出 bf16 → L1 `single_gemm`，dtype 是 weight 的格式。激活另外发射量化 kernel 的 linear 用 [`gemm`]。
+/// A linear whose kernel quantizes the activation itself: bf16 input [m, k], quantized weight [n, k] (e.g. MXFP8), activation quantized in
+/// the same launch, bf16 output → L1 `single_gemm` with the weight's format as dtype. For linears with a separate quantize launch use
+/// [`gemm`] instead.
 pub fn gemm_quantizing_input(name: &str, input: Tensor, weight: Tensor) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let weight_info = dsl::tensor_info(weight);

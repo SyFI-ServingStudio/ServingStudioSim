@@ -1,4 +1,4 @@
-//! 层结构、forward、部署和 backend 设定，以及接到 `IterwiseUnifiedModel`。
+//! Layer structure, forward, deployments and backend settings, and the `IterwiseUnifiedModel` implementation.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -35,26 +35,26 @@ use crate::unison::model::deepseek_v41::data_parallel;
 use crate::unison::model::deepseek_v41::dspark;
 use crate::unison::model::deepseek_v41::deepinfer_dflash;
 
-// ───────────────────────── 部署 ─────────────────────────
+// ───────────────────────── Deployment ─────────────────────────
 
-/// 怎么把一个模型摆到 GPU 上，和引擎用哪套 kernel。
+/// How a model is placed on GPUs, and which engine's kernels it runs.
 #[derive(Clone, Debug)]
 pub struct Deployment {
     pub geometry: Geometry,
     pub gpu_name: String,
-    /// DP attention 的 rank 数；None 是一组请求。
+    /// Number of DP attention ranks; None means one group of requests.
     pub data_parallel: Option<u32>,
     pub moe: MoeExchange,
-    /// 查 Engram 表时一个 rank 上的表有多少行；None 不建模查表。
+    /// Rows of one rank's Engram table when the lookup is modeled; None does not model it.
     pub engram_table_rows: Option<u64>,
-    /// Engram 的投影和写回算不算（[`EngramFetch::None`] 时不算）。
+    /// Whether Engram's projection and write-back are priced (not with [`EngramFetch::None`]).
     pub engram_consumed: bool,
     pub replay: Option<BoundedReplay>,
     pub graphs: DeepseekV41CudaGraphs,
     pub kv_cache_layout: KvCacheLayout,
     pub gpus: u32,
     pub speculation: Option<Speculation>,
-    /// DeepInfer 投机时 target 和 draft 的 graph 尺寸。
+    /// Target and draft graph sizes for DeepInfer speculation.
     pub deepinfer_graphs: Option<(Vec<u32>, Vec<u32>)>,
 }
 
@@ -70,15 +70,15 @@ fn vllm_layout(serialize_streams: bool) -> EngineLayout {
 }
 
 impl Deployment {
-    /// 只写进录制的数学常数；draft 用自己的 config，这里不填。
+    /// Math constants that only appear in the recording. The draft has its own config, so its constants are not set here.
     pub fn with_constants(mut self, constants: ConfigConstants) -> Self {
         self.geometry.constants = constants;
         self
     }
 
-    /// vLLM：TP attention + 同一组 GPU 上的 EP 专家。
+    /// vLLM: TP attention + EP experts on the same GPUs.
     pub fn tensor_parallel(model: &DeepseekV41ModelCfg, parallel: &DeepseekV41VllmParallel, demand: &ExpertDemand) -> Result<Self, BuildError> {
-        // 能不能部署、图、replay 规则、KV 布局都是引擎的规则，和原 arch 用同一份。
+        // Whether it can be deployed, the graphs, the replay rule and the KV layout are engine rules.
         let engine = deepseek_v41_config::engine_rules(model, parallel, demand)?;
         Ok(Deployment {
             geometry: Geometry {
@@ -106,7 +106,7 @@ impl Deployment {
         })
     }
 
-    /// PP 的一个 stage：一个 GPU，attention 和专家都不切。replay、KV 布局按 stage 由 [`pipeline`](super::pipeline) 给。
+    /// One PP stage: one GPU, nothing sharded. [`pipeline`](super::pipeline) gives each stage's replay rule and KV layout.
     pub(super) fn single_gpu(model: &DeepseekV41ModelCfg, parallel: &DeepseekV41VllmPpParallel, demand: &ExpertDemand, fetch: EngramFetch, graphs: DeepseekV41CudaGraphs,
         kv_cache_layout: KvCacheLayout, replay: Option<BoundedReplay>) -> Self {
         let max_rank_rows = parallel.max_num_batched_tokens.max(graphs.max_tokens());
@@ -139,7 +139,7 @@ impl Deployment {
         }
     }
 
-    /// DP attention + EP 专家，vLLM 或 DeepInfer 的 kernel。
+    /// DP attention + EP experts, with vLLM or DeepInfer kernels.
     pub fn data_parallel(model: &DeepseekV41ModelCfg, parallel: &DeepseekV41VllmDpParallel, demand: &ExpertDemand, fetch: EngramFetch) -> Result<Self, BuildError> {
         let engine = data_parallel::engine_rules(model, parallel, demand)?;
         let ranks = parallel.dp_size;
@@ -179,7 +179,7 @@ impl Deployment {
         })
     }
 
-    /// vLLM TP + DSpark。demand 是 target 按验证宽度统计的路由，draft_demand 是 draft 的专家的。
+    /// vLLM TP + DSpark. demand is the target's routing counted at the verify width; draft_demand is for the draft's experts.
     pub fn tensor_parallel_dspark(model: &DeepseekV41ModelCfg, parallel: &DeepseekV41VllmParallel, demand: &ExpertDemand, dspark: &DsparkCfg, draft_demand: &ExpertDemand,
         draft_tokens: u32) -> Result<Self, BuildError> {
         let mut deployment = Self::tensor_parallel(model, parallel, demand)?;
@@ -192,7 +192,7 @@ impl Deployment {
         Ok(deployment)
     }
 
-    /// DP + DSpark（vLLM），或 DP + DFlash（DeepInfer，这时要给 dflash）。
+    /// DP + DSpark (vLLM), or DP + DFlash (DeepInfer, which needs dflash).
     #[allow(clippy::too_many_arguments)]
     pub fn data_parallel_dspark(model: &DeepseekV41ModelCfg, parallel: &DeepseekV41VllmDpParallel, demand: &ExpertDemand, fetch: EngramFetch, dspark: &DsparkCfg,
         draft_demand: &ExpertDemand, draft_tokens: u32, dflash: Option<DflashDeepInfer>) -> Result<Self, BuildError> {
@@ -208,11 +208,11 @@ impl Deployment {
         let mut draft = Geometry { model: draft_cfg.clone(), ..deployment.geometry.clone() };
         let (moe, sampler) = match (&parallel.deepinfer, dflash, rules) {
             (Some(deepinfer), Some(dflash), Some(rules)) => {
-                // target 的一个 decode 请求是整个验证宽度的行；draft 仍是一行一个。
+                // A target decode request is the whole verify width of rows; the draft still has one row per request.
                 deployment.geometry.engine = deepinfer_layout(model, draft_tokens + 1);
                 draft.max_rank_rows = parallel.max_num_batched_tokens.max(*rules.target_graph_sizes.last().expect("graph 尺寸不会是空的"));
                 deployment.deepinfer_graphs = Some((rules.target_graph_sizes, rules.draft_graph_sizes));
-                // draft 从不强制均衡：每行按真实的路由走，EPLB 放冗余的专家。
+                // The draft never forces balance: every row follows the real routing, and EPLB places the redundant experts.
                 let draft_engine = DeepInferEngine { num_redundant_experts: dflash.draft_num_redundant_experts, force_load_balance: false, ..*deepinfer };
                 let sampler = DeepInferSampler {
                     kept_logits: rules.kept_logits,
@@ -252,7 +252,7 @@ impl Deployment {
         self.geometry.vllm().is_none()
     }
 
-    /// 每层的类型。DeepInfer 每步只建一次的 schedule 记在第一个用到它的层上。
+    /// Each layer's kind. Schedules DeepInfer builds once per step go to the first layer that uses them.
     fn layer_kinds(&self, layers: Range<u32>) -> Vec<LayerKind> {
         let mut kinds: Vec<(u32, LayerKind)> = layers.map(|layer| (layer, self.geometry.model.layer_kind(layer))).collect();
         if self.is_deepinfer() {
@@ -261,7 +261,7 @@ impl Deployment {
         kinds.into_iter().map(|(_, kind)| kind).collect()
     }
 
-    /// 只给录制里真有的调用名写设定（一个 PP stage 不一定有 indexer 或头）。
+    /// Sets backends only for calls the recording has (a PP stage may have no indexer or no head).
     pub fn backend_defaults(&self, recording: &Recording) -> BackendDefaults {
         let call = |defaults: BackendDefaults, name: &'static str, backends: &'static [&'static str]| {
             if recording.calls.iter().any(|call| call.name == name) { defaults.call(name, backends) } else { defaults }
@@ -317,7 +317,7 @@ impl Deployment {
             .kind::<DsaMqaLogitsPrefillSpec>(deepseek_v41_config::INDEX_LOGITS_BACKENDS)
             .kind::<DsaPagedMqaLogitsDecodeSpec>(deepseek_v41_config::INDEX_LOGITS_BACKENDS)
             .kind::<CompressedSparseMlaRopeCastSpec>(deepseek_v41_config::MEGA_ATTN_BACKENDS);
-        // 前三个的输入由前一个 kernel 量化好，GEMM 不再量化。
+        // The kernel before the first three has already quantized their input, so these GEMMs do not quantize.
         [
             ("attn.wq_b", deepseek_v41_config::MXFP8_PREQUANTIZED_GEMM_BACKENDS),
             ("attn.indexer.wq_b", deepseek_v41_config::MXFP8_PREQUANTIZED_GEMM_BACKENDS),
@@ -342,7 +342,7 @@ pub fn deepinfer_layout(model: &DeepseekV41ModelCfg, decode_rows_per_request: u3
     })
 }
 
-/// DeepInfer 的专家组：路由按 prefill 块成段抽，不均衡按全部层的分布测。
+/// DeepInfer's expert group: routing is drawn in runs of a prefill chunk; the imbalance is measured on all layers' distributions.
 pub fn mega_moe_group(model: &DeepseekV41ModelCfg, engine: &DeepInferEngine, demand: &ExpertDemand, ranks: u32, max_rank_rows: u32) -> ExpertGroup {
     let demand = engine.prefill_chunk_tokens.map_or_else(|| demand.clone(), |chunk| demand.with_group_size(chunk));
     let num_redundant = engine.num_redundant_experts;
@@ -360,7 +360,7 @@ pub fn mega_moe_group(model: &DeepseekV41ModelCfg, engine: &DeepInferEngine, dem
     }
 }
 
-// ───────────────────────── 模型 ─────────────────────────
+// ───────────────────────── Model ─────────────────────────
 
 pub(super) struct DecoderLayer {
     engram: Option<EngramBlock>,
@@ -368,21 +368,21 @@ pub(super) struct DecoderLayer {
     ffn: MoeBlock,
 }
 
-/// 一个 rank 走到某一层时手里的东西。
+/// What one rank carries when it reaches a layer.
 #[derive(Clone)]
 pub(super) struct RankState {
     pub stream: ResidualStream,
-    /// 还没用的 Engram 条目：(层, 条目)。
+    /// Engram entries not used yet: (layer, entries).
     pub engram: Vec<(u32, Tensor)>,
 }
 
-/// 一个程序里的层：整个模型，或一个 PP stage 的几段。
+/// The layers of one program: the whole model, or the segments of one PP stage.
 pub struct DeepseekV41 {
     pub(super) deployment: Deployment,
     pub(super) layers: BTreeMap<usize, DecoderLayer>,
-    /// 含第一层的程序才有。
+    /// Only in the program with the first layer.
     embedding: Option<Tensor>,
-    /// 含最后一层的程序才有。
+    /// Only in the program with the last layer.
     head: Option<HeadWeights>,
     proposer: Option<Proposer>,
 }
@@ -398,7 +398,7 @@ impl DeepseekV41 {
         Self::with_segments(deployment, &[layers])
     }
 
-    /// 只有这几段层。DeepInfer 每步建一次的 schedule 各段各建一次（每段是一次单独的 forward）。
+    /// Only these segments. Each is a forward of its own, so DeepInfer's once-per-step schedules are built once in each.
     pub(super) fn with_segments(deployment: Deployment, segments: &[Range<u32>]) -> Self {
         let geometry = &deployment.geometry;
         let model = &geometry.model;
@@ -428,7 +428,7 @@ impl DeepseekV41 {
         }
     }
 
-    /// 每个 DP rank 在自己的批次上跑一段；一组请求时就是当前批次。
+    /// Runs region for every DP rank on its own batch; with one group of requests, on the current batch.
     pub(super) fn on_ranks<Output>(&self, mut region: impl FnMut(usize) -> Output) -> Vec<Output> {
         match self.deployment.data_parallel {
             Some(ranks) => dsl::per_rank_with_local_batch(ranks, |rank| region(rank as usize)),
@@ -459,7 +459,7 @@ impl DeepseekV41 {
         dsl::output_port("logits", logits);
     }
 
-    /// 第一层，前面是 embedding 和 n-gram 哈希，交换之前把 Engram 表查完（和主路径争同一块 GPU，所以串行）。
+    /// The first layer, after embedding and n-gram hash. The Engram lookup shares its GPU, so it runs serially, before the exchange.
     pub(super) fn first_layer(&self) -> Vec<RankState> {
         let runs = BatchPredicate::flag(RUNS);
         dsl::in_layer(0, || {
@@ -476,7 +476,7 @@ impl DeepseekV41 {
         })
     }
 
-    /// 后面的一层。cut 层（is_cut）时给出 cut 的 attention：先在分界处写 KV、收集。
+    /// A later layer. For the cut layer, cut is its attention: it first writes KV at the split and gathers the rows to keep.
     pub(super) fn layer(&self, layer: usize, states: &[RankState], cut: Option<&AttentionBlock>) -> Vec<RankState> {
         dsl::in_layer(layer, || {
             let ranks = self.on_ranks(|rank| {
@@ -497,7 +497,7 @@ impl DeepseekV41 {
         self.deployment.replay.is_some_and(|rule| rule.cut_layer as usize == layer)
     }
 
-    /// draft 的 KV 由选定的几层之后的残差流投影出来。
+    /// The draft's KV is projected from the residual streams after the chosen layers.
     fn keep_draft_sources(&self, layer: usize, states: &[RankState], sources: &mut [Vec<Tensor>]) {
         if self.deployment.speculation.as_ref().is_some_and(|speculation| speculation.dspark.target_layer_ids.contains(&(layer as u32))) {
             sources.iter_mut().zip(states).for_each(|(kept, state)| kept.push(state.stream.streams));
@@ -512,16 +512,16 @@ impl DeepseekV41 {
         self.layers.values().any(|layer| layer.engram.is_some())
     }
 
-    /// n-gram 哈希：每个头一个 int64 ID，用两个 4 字节表示。每行看自己和前几个 token。
+    /// N-gram hash: one int64 ID per head, held as two 4-byte values. Each row reads its own token and the few before it.
     pub(super) fn engram_hash(&self) -> Tensor {
         let geometry = &self.deployment.geometry;
         let model = &geometry.model;
-        // 引擎在模型前备好（DeepInfer 的 gather_engram_tokens 在准备输入时跑，投机的部署里记在 plumbing）。
+        // Prepared before the model runs (by DeepInfer's gather_engram_tokens; speculative deployments record it in plumbing).
         let window = dsl::input_port("prologue.ngram_window", geometry.row(model.engram_lookback_depth + 1), DType::Fp32, false);
         op::row_stream("prologue.engram_hash", ROWS, &[window], &[("ids", vec![Dim::lit(2 * model.engram_hash_heads)], DType::Fp32)])[0]
     }
 
-    /// 词表按 TP 切开：各自查自己的一段，再相加。
+    /// Under TP the vocabulary is split: each rank looks up its own part, then they are summed.
     pub(super) fn embed(&self, prefix: &str, token_ids: Tensor) -> Tensor {
         let geometry = &self.deployment.geometry;
         let output = [("output", vec![geometry.hidden.clone()], DType::Bf16)];
@@ -529,7 +529,7 @@ impl DeepseekV41 {
         geometry.all_reduce(&format!("{prefix}.embedding_all_reduce"), embedded)
     }
 
-    /// 这个程序里的 Engram 层的条目。
+    /// Entries for the Engram layers of this program.
     pub(super) fn engram_entries(&self, hash_ids: Tensor) -> Vec<(u32, Tensor)> {
         let geometry = &self.deployment.geometry;
         geometry.model.engram_layer_ids.iter().filter(|&&layer| self.layers.contains_key(&(layer as usize))).map(|&layer| (layer, match self.deployment.engram_table_rows {
@@ -538,7 +538,7 @@ impl DeepseekV41 {
         })).collect()
     }
 
-    /// 一层里各 rank 自己跑的部分：Engram、attention、FFN 到交换之前（TP 时是整个 FFN）。
+    /// The part of a layer each rank runs alone: Engram, attention, and the FFN up to the exchange (under TP the whole FFN).
     fn before_exchange(&self, layer: usize, state: &mut RankState, is_cut: bool) -> Option<RankLocal> {
         let block = &self.layers[&layer];
         let after_engram = block.engram.as_ref().map(|engram| {
@@ -548,16 +548,16 @@ impl DeepseekV41 {
         sublayers(&block.attention, &block.ffn, &mut state.stream, after_engram, is_cut)
     }
 
-    /// replay 的分界：cut 层先对 cut 之前的全部行写一遍 KV，再把每个请求留下的行收集成 replay 批次。不分开的一步什么都不做。
+    /// The replay split: the cut layer writes KV for all rows before the cut, then gathers each request's kept rows. No split, no work.
     pub(super) fn cut(&self, attention: &AttentionBlock, stream: ResidualStream) -> ResidualStream {
         let geometry = &self.deployment.geometry;
         let runs = BatchPredicate::flag(RUNS);
         let splits = BatchPredicate::flag(SPLITS_AT_CUT);
         let gathered = dsl::when(&splits, || {
             dsl::on_batch(EVERY_ROW, || dsl::when(&runs, || attention.write_kv(stream)));
-            // 每行另有一个 int64 位置和一个 int32 token ID。
+            // Each row also carries an int64 position and an int32 token ID.
             let position_and_id = dsl::input_port("replay.position_and_id", geometry.row(3), DType::Fp32, false);
-            // 每个请求留最后 window 行：在 cut 之前的行里不相连。
+            // Each request keeps its last window rows, which are not contiguous among the rows before the cut.
             let last_rows = |value: Tensor, name: &str| dsl::view_with_rows(value, ROWS, name);
             let moved = [
                 last_rows(stream.pending, "replay.last_pending"), last_rows(stream.streams, "replay.last_streams"), last_rows(stream.mixes, "replay.last_mixes"), position_and_id,
@@ -579,15 +579,16 @@ impl DeepseekV41 {
                 geometry.define_mix_parts(mixes);
                 mixes
             },
-            // cut 层自己选下标，留下的行不用 cut 之前的。
+            // The cut layer selects its own index, so the kept rows do not need the one from before the cut.
             selected_index: None,
         }
     }
 
-    /// 写回最后一个 FFN、合并 hc 路、norm、lm_head。replay 的行先写回整个批次。draft_sources 是给 draft 的那几层之后的残差流。
+    /// Writes back the last FFN, merges the hc streams, then norm and lm_head; replayed rows are first scattered into the whole batch.
+    /// draft_sources are the residual streams after the layers the draft reads.
     pub(super) fn head(&self, last: ResidualStream, draft_sources: &[Tensor]) -> Tensor {
         let geometry = &self.deployment.geometry;
-        // 最后一层跑的行：replay 时是 cut 之后留下的那些，否则是全部行。
+        // The rows the last layer ran: those kept after the cut under replay, otherwise all rows.
         let late_rows = |value: Tensor, name: &str| dsl::view_with_rows(value, HEAD_POST_ROWS, name);
         let last = ResidualStream { streams: late_rows(last.streams, "head.late_streams"), pending: late_rows(last.pending, "head.late_pending"), ..last };
         let pre = late_rows(dsl::part(last.mixes, "pre"), "head.late_pre");
@@ -598,7 +599,7 @@ impl DeepseekV41 {
             let mut moved = vec![streams, pre];
             let mut outputs = vec![("streams", geometry.stream_row(), DType::Bf16), ("pre", vec![Dim::lit(geometry.model.hc_mult)], DType::Fp32)];
             if let Some(speculation) = &self.deployment.speculation {
-                // 给 draft 的那几层都在 cut 之后：合并好的 hidden 也要写回整个批次，每层一行。
+                // The layers the draft reads are all after the cut: scatter their merged hidden too, one row per layer.
                 let row = vec![Dim::lit(speculation.dspark.target_layer_ids.len() as u32), geometry.hidden.clone()];
                 let shape = std::iter::once(Extent::BatchRows(ROWS)).chain(row.iter().cloned().map(Extent::Fixed)).collect();
                 moved.push(dsl::omitted_writer("replay.draft_hidden", draft_sources, shape, DType::Bf16,
@@ -613,7 +614,7 @@ impl DeepseekV41 {
         self.logits("head", streams, joined_pre)
     }
 
-    /// draft 用同一个头，每行都要 logits。
+    /// The draft uses the same head and needs logits for every row.
     pub(super) fn draft_head(&self, last: ResidualStream) -> Tensor {
         let streams = self.deployment.geometry.standalone_post("draft.head.mhc_post", HEAD_POST_ROWS, &last);
         self.logits("draft.head", streams, dsl::part(last.mixes, "pre"))
@@ -641,7 +642,7 @@ impl DeepseekV41 {
     }
 }
 
-/// 一层里各 rank 自己跑的部分：attention、FFN 到交换之前（TP 时是整个 FFN）。
+/// The part of a layer each rank runs alone: attention, and the FFN up to the exchange (under TP the whole FFN).
 pub(super) fn sublayers(attention: &AttentionBlock, ffn: &MoeBlock, stream: &mut ResidualStream, after_engram: Option<SublayerInput>, is_cut: bool) -> Option<RankLocal> {
     attention.forward(stream, after_engram, is_cut);
     if ffn.is_rank_local() {
@@ -651,7 +652,7 @@ pub(super) fn sublayers(attention: &AttentionBlock, ffn: &MoeBlock, stream: &mut
     Some(ffn.rank_local(stream))
 }
 
-/// 跨 rank 的一段（TP 没有）。
+/// The part across ranks (none under TP).
 pub(super) fn exchange(ffn: &MoeBlock, ranks: Vec<(RankState, Option<RankLocal>)>) -> Vec<RankState> {
     let (mut states, locals): (Vec<RankState>, Vec<_>) = ranks.into_iter().unzip();
     let locals: Vec<_> = locals.into_iter().flatten().collect();
@@ -663,9 +664,9 @@ pub(super) fn exchange(ffn: &MoeBlock, ranks: Vec<(RankState, Option<RankLocal>)
     states
 }
 
-// ───────────────────────── 编译和求值 ─────────────────────────
+// ───────────────────────── Compile and evaluate ─────────────────────────
 
-/// 不投机的 DeepSeek-V4.1。
+/// DeepSeek-V4.1 without speculation.
 pub struct DeepseekV41Model {
     pub deployment: Deployment,
     rules: BatchRules,
@@ -728,7 +729,7 @@ impl IterwiseUnifiedModel for DeepseekV41Model {
     }
 }
 
-/// 投机解码的 DeepSeek-V4.1（DSpark 或 DFlash）。
+/// DeepSeek-V4.1 with speculative decoding (DSpark or DFlash).
 pub struct DeepseekV41SpeculativeModel {
     pub deployment: Deployment,
     rules: BatchRules,

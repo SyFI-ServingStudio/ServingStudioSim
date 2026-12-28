@@ -1,8 +1,8 @@
-//! 块级 DAG：程序被 async 的发出点和 wait 切成块，每个块是一棵 cost tree。块开始 = 所等各块结束的最大值（什么都不等就是 0），
-//! 块结束 = 开始 + 这棵树的值。推理程序就是单个块。
+//! DAG of blocks: a program cut at its async starts and waits, each block a cost tree. A block starts at the latest end
+//! of the blocks it waits for (0 if none) and ends after its tree's value. An inference program is one block.
 //!
-//! 块按拓扑序存放（只能等下标更小的块）。相同的块共用一棵树，每次求值每棵树只算一次。争用只在树里（`Parallel`），块之间只有
-//! 等待。
+//! Blocks are in topological order (a block waits only for lower indices). Equal blocks share a tree, evaluated once
+//! per evaluation. Contention is only inside trees (`Parallel`); between blocks there is only waiting.
 
 use std::collections::HashMap;
 
@@ -12,36 +12,36 @@ use crate::node::{ContentionRule, CostNode, FlatCostNode};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
-    /// 第几棵树（[`BlockDag::add_tree`] 的返回值）。
+    /// Index of its tree, from [`BlockDag::add_tree`].
     pub tree: usize,
-    /// 等哪些块。
+    /// The blocks it waits for.
     pub after: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct BlockDag {
-    /// 各棵树铺平后接在一起。
+    /// All trees, flattened one after another.
     nodes: Vec<FlatCostNode>,
-    /// 每棵树的根在 `nodes` 里的下标。
+    /// Each tree's root, an index into `nodes`.
     roots: Vec<usize>,
     blocks: Vec<Block>,
-    /// 树的内容 → 第几棵。
+    /// Tree contents → its index.
     tree_index: HashMap<String, usize>,
 }
 
-/// 一次求值的结果。
+/// The result of one evaluation.
 #[derive(Clone, Debug, Default)]
 pub struct BlockTimes {
-    /// 每个节点的时长，下标同 [`BlockDag::nodes`]。
+    /// Duration of each node, indexed like [`BlockDag::nodes`].
     pub node_ms: Vec<f64>,
     pub start_ms: Vec<f64>,
     pub end_ms: Vec<f64>,
-    /// 所有块结束的最大值。
+    /// The latest end over all blocks.
     pub total_ms: f64,
 }
 
 impl BlockTimes {
-    /// 一组块都结束的时刻；空组是 0（程序开始）。
+    /// When all these blocks have ended; 0 (the program's start) for none.
     pub fn finish_ms(&self, blocks: &[usize]) -> f64 {
         blocks
             .iter()
@@ -51,7 +51,7 @@ impl BlockTimes {
 }
 
 impl BlockDag {
-    /// 放进一棵树，内容相同的只存一份。返回第几棵。
+    /// Adds a tree, storing equal ones once. Returns its index.
     pub fn add_tree(&mut self, tree: &CostNode) -> usize {
         let key = format!("{tree:?}");
         if let Some(&existing) = self.tree_index.get(&key) {
@@ -63,7 +63,7 @@ impl BlockDag {
         self.roots.len() - 1
     }
 
-    /// 放进一个块，返回它的下标。`after` 里的块必须已经放进来。
+    /// Adds a block and returns its index. The blocks in `after` must already be there.
     pub fn add_block(&mut self, tree: usize, mut after: Vec<usize>) -> usize {
         after.sort_unstable();
         after.dedup();
@@ -88,12 +88,12 @@ impl BlockDag {
         self.roots.len()
     }
 
-    /// 第几棵树的根在 [`Self::nodes`] 里的下标。
+    /// Where a tree's root is in [`Self::nodes`].
     pub fn root(&self, tree: usize) -> usize {
         self.roots[tree]
     }
 
-    /// 求每个块的开始和结束，写进 `times`（反复用同一个就不分配）。
+    /// Writes every block's start and end into `times` (reuse it to avoid allocating).
     pub fn evaluate(&self, leaf_ms: impl Fn(usize) -> f64, times: &mut BlockTimes) {
         aggregate(
             &self.nodes,
@@ -121,8 +121,9 @@ impl BlockDag {
         }
     }
 
-    /// 每个节点在它那棵树里的开始时刻（树的根从 0 开始）：`Sum` 的孩子依次接着，`Max` / `Parallel` 的孩子同时开始，
-    /// `Scale` 取第一遍。`Parallel` 因争用多出的时间排在孩子之后。
+    /// Each node's start within its tree (the root starts at 0): `Sum` runs its children one after another, `Max` /
+    /// `Parallel` start them together, `Scale` shows its first pass. Time that contention adds to a `Parallel` comes
+    /// after its children.
     pub fn node_offsets_ms(&self, times: &BlockTimes) -> Vec<f64> {
         let mut offsets = vec![0.0; self.nodes.len()];
         for (index, node) in self.nodes.iter().enumerate() {
@@ -137,9 +138,11 @@ impl BlockDag {
         offsets
     }
 
-    /// 归因：总时间由哪些叶子占着。从最后结束的块按拓扑逆序走：块拿到的权重先给自己的树，再传给它所等的块里最后结束的那个
-    /// （并列平分）。同一棵树的各个块权重相加后一起推给叶子。对每个叶子节点调用 `visit(slot, 贡献)`，返回总时间（等于各贡献
-    /// 之和）。`RankFold::Balanced` 只把树里的 rank `Max` 换成平均，块之间的汇合仍取最大。
+    /// Attribution: which leaves the total time is spent in. Goes backward from the last block to end: a block gives
+    /// its weight to its own tree and to the last to end of the blocks it waits for (ties split evenly). Blocks that
+    /// share a tree add their weights before it goes to the leaves. Calls `visit(slot, contribution)` per leaf and
+    /// returns the total, their sum. `RankFold::Balanced` averages only the rank `Max` inside trees; joins between
+    /// blocks still take the latest.
     pub fn attribute(
         &self,
         ranks: RankFold,
@@ -209,7 +212,7 @@ mod tests {
         (total, by_slot)
     }
 
-    /// 计算 0 → 计算 0（同一棵树），通信 1 从头开始，计算 2 等两者。
+    /// Compute 0 → compute 0 (the same tree); communication 1 from the start; compute 2 waits for both.
     #[test]
     fn blocks_wait_for_the_latest_and_share_trees() {
         let mut dag = BlockDag::default();
@@ -229,7 +232,7 @@ mod tests {
             (times.start_ms.clone(), times.total_ms),
             (vec![0.0, 2.0, 0.0, 5.0], 6.0)
         );
-        // 通信长：归通信；计算长：两个计算块都归 slot 0；一样长：平分。
+        // Longer communication gets the time; longer compute gives both blocks to slot 0; a tie splits it.
         assert_eq!(
             attributed(&dag, RankFold::Slowest, &[2.0, 5.0, 1.0]),
             (6.0, vec![0.0, 5.0, 1.0])
@@ -244,7 +247,7 @@ mod tests {
         );
     }
 
-    /// 均衡口径：树里的 rank 取平均，块之间的汇合仍取最大。
+    /// Balanced: ranks inside a tree are averaged, joins between blocks still take the latest.
     #[test]
     fn balanced_averages_ranks_but_not_joins() {
         let mut dag = BlockDag::default();

@@ -1,4 +1,4 @@
-//! latent MoE：routed experts 在 latent 宽度上跑（down → experts → norm → up），共享专家在原宽度上跑，最后相加。
+//! Latent MoE: routed experts at the latent width (down → experts → norm → up), shared experts at the full width, then the sum.
 
 use crate::unison::model::kimi_k31::config::KimiK31ModelCfg;
 use crate::timing::bridge::DType;
@@ -10,12 +10,12 @@ use crate::unison::op::{self, ExpertParallelGroup, ExpertRouting, ExpertWeights,
 use super::batch::{shared_experts_on_aux_stream, EXPERT_RANKS};
 use super::model::TensorParallelGroup;
 
-/// 不建模两条 stream 的争用（同原 arch 的 `STREAM_OVERLAP = 1`）。
+/// Contention between the two streams is not modeled.
 const SHARED_EXPERTS_STREAM: AsyncStream = AsyncStream::new("shared_experts");
 const NVFP4_GROUP: u32 = 16;
 const NVFP4_SCALE_FORMAT: &str = "linear_e4m3";
 
-/// SiTU-GLU MLP：dense 层是 bf16，共享专家是 MXFP8（激活在 gemm 里量化）。
+/// SiTU-GLU MLP: bf16 in the dense layer, MXFP8 for the shared experts (the gemm quantizes the activation).
 pub struct GatedMlp {
     name: String,
     gate_up: Tensor,
@@ -44,11 +44,11 @@ impl GatedMlp {
     }
 }
 
-/// 专家怎么分到各 GPU、跨 GPU 怎么通信。
+/// How the experts are split over the GPUs and how the GPUs communicate.
 pub enum MoeExchange {
-    /// 纯 TP：每个 GPU 有全部行，算自己的专家，输出 all-reduce。
+    /// TP only: every GPU has all the rows and runs its own experts; the output is all-reduced.
     TensorParallel(TensorParallelGroup),
-    /// 序列并行：每个 GPU 只有自己的行，dispatch 收齐、combine 切回。
+    /// Sequence parallel: every GPU has only its own rows; the dispatch gathers them and the combine splits them back.
     ExpertParallel(ExpertParallelGroup),
 }
 
@@ -58,7 +58,7 @@ pub struct LatentMoeBlock {
     latent_norm: Tensor,
     latent_up: Tensor,
     shared_experts: GatedMlp,
-    /// 每个 EP rank 一份，按负载排名（0 = 最忙）。
+    /// One per EP rank, ordered by load (0 = busiest).
     experts: Vec<ExpertWeights>,
     routing: ExpertRouting,
     rms_norm_eps: Option<f64>,
@@ -71,7 +71,7 @@ impl LatentMoeBlock {
         let intermediate = Dim::param("moe_intermediate", model.moe_intermediate_size);
         let local_experts = routing.num_experts.clone() / expert_rank_count;
         let weight = |name: &str, shape: Vec<Dim>, dtype: DType| dsl::parameter(&format!("layers.{layer}.moe.{name}.weight"), shape, dtype);
-        // 纯 TP 在 fused MoE 里路由，bias 由它读；EP 的单组 top-k 按字节占位计价，没有列 bias。
+        // With TP only, the fused MoE routes and reads the bias; the EP single-group top-k is a byte placeholder and does not list it.
         let score_bias = matches!(exchange, MoeExchange::TensorParallel(_))
             .then(|| dsl::parameter(&format!("layers.{layer}.moe.router.e_score_correction_bias"), vec![routing.num_experts.clone()], DType::Fp32));
         LatentMoeBlock {
@@ -91,7 +91,7 @@ impl LatentMoeBlock {
         }
     }
 
-    /// input: [PaddedTokens, hidden]。
+    /// input: [PaddedTokens, hidden].
     pub fn forward(&self, input: Tensor) -> Tensor {
         let on_aux_stream = shared_experts_on_aux_stream();
         let (concurrent_shared, concurrent_routed) = dsl::when(&on_aux_stream, || {
@@ -115,26 +115,26 @@ impl LatentMoeBlock {
         op::elementwise("moe.combine_add", &[shared, routed], vec![input.last_dim()], input.dtype())
     }
 
-    /// 路由、降到 latent、量化、experts。返回这个 GPU 的行 [PaddedTokens, latent]（纯 TP 时还没有跨 GPU 求和）。
+    /// Router, down to latent, quantize, experts. Returns this GPU's rows [PaddedTokens, latent] (TP only: not yet summed over GPUs).
     fn routed_experts(&self, input: Tensor) -> Tensor {
-        // gate 只算一次：vLLM 的 `FusedMoEFactory` 没拿到 gate，不会重算 logits。
+        // The gate is computed once: vLLM's `FusedMoEFactory` is not given the gate, so it does not recompute the logits.
         let router_logits = op::router_gate("moe.router.gate", input, self.router);
         let rank_count = self.experts.len() as u32;
         match &self.exchange {
             MoeExchange::TensorParallel(_) => {
                 let (latent, quantized) = self.quantized_latent(input);
-                // 每个 rank 的部分和由后面的 all-reduce 相加；墙钟取最慢的 rank。
+                // The all-reduce below sums the ranks' partial outputs; wall time is the slowest rank's.
                 dsl::own_rank("moe.ranks", dsl::per_rank(rank_count, |rank| {
                     op::fused_moe(&format!("moe.routed_rank{rank}"), latent, quantized, NVFP4_GROUP, router_logits, self.experts[rank as usize], &self.routing, rank)
                 }))
             }
             MoeExchange::ExpertParallel(group) => {
-                // 单组 top-k：读一行 logits，写 top_k 个 fp32 权重和 int32 ID（借 Fp32 表示 4 字节）。
+                // Single-group top-k: reads one row of logits, writes top_k fp32 weights and int32 ids (Fp32 stands for their 4 bytes).
                 let top_k = Dim::param("top_k", self.routing.top_k);
                 let selected = op::elementwise("moe.single_group_topk", &[router_logits], vec![2 * top_k.clone()], DType::Fp32);
                 dsl::define_parts(selected, &[("weights", top_k.clone()), ("ids", top_k)]);
                 let (latent, quantized) = self.quantized_latent(input);
-                // 各 EP rank 的行数相同、程序相同，用这个 GPU 的张量代表每个 rank。
+                // All EP ranks have the same rows and program, so this GPU's tensors stand for every rank's.
                 let from_every_rank = |value: Tensor| vec![value; rank_count as usize];
                 dsl::on_batch(EXPERT_RANKS, || {
                     let (gathered, weights, ids) = op::moe_ep_quantized_all_gather("moe.ep_all_gather", &from_every_rank(quantized),

@@ -1,41 +1,41 @@
-//! GLM-5.3-Flash 训练：64 张 B200（每节点 8 张 NVL8，节点间 Infiniband），每 rank 的视角。
+//! GLM-5.3-Flash training on 64 B200 (nodes of 8 GPUs on NVL8, Infiniband between nodes), as one rank sees it.
 //!
-//! 部署（全是 build 参数，[`Glm53FlashTrainDeployment`]）：
-//! - attention 是 CP（zigzag，每 rank 两段），CP 组在节点内；
-//! - 非专家参数在 (dense_fsdp × cp) 组内 FSDP 切分、跨节点 replicate（HSDP）：单独的 optimizer 程序里一次跨副本的梯度
-//!   all-reduce，不重叠；train_step 里按层在 reduce-scatter stream 上发出；
-//! - 专家是 (expert_fsdp, ep) 网格：每个 EP rank 有 288 / ep 个本地专家，本地专家再在 expert_fsdp 组内切分；
-//! - bf16 参数、激活和 all-gather；fp32 main_grad；fp32 Adam（master、exp_avg、exp_avg_sq）；
-//! - 整层重算：stash 每层只有层输入（4 路 mHC 流 [Tokens, 4, hidden] bf16）。
+//! Deployment (all build arguments, [`Glm53FlashTrainDeployment`]):
+//! - attention uses CP (zigzag, two segments per rank), with the CP group inside a node;
+//! - non-expert parameters are FSDP-sharded in the (dense_fsdp × cp) group and replicated across nodes (HSDP): the optimizer program
+//!   all-reduces their gradients over the replicas once, without overlap; train_step does so per layer on the reduce-scatter stream;
+//! - experts form an (expert_fsdp, ep) grid: each EP rank has 288 / ep local experts, sharded again in the expert_fsdp group;
+//! - bf16 parameters, activations and all-gather; fp32 main_grad; fp32 Adam (master, exp_avg, exp_avg_sq);
+//! - full-layer recompute: the stash holds only each layer's input (the 4 mHC streams [Tokens, 4, hidden] bf16).
 //!
-//! FSDP2 的通信用 CUDA stream 写（`dsl::start_async` / `dsl::wait`，all-gather 一条 stream、reduce-scatter 一条）：
-//! - forward 第 i 层开始时 wait 第 i 层的 all-gather，发出第 i+1 层的（最后一层发出 final norm / lm_head 的），再算第 i 层；
-//!   第 0 层和 embedding 的 all-gather 在序言里发出。完整权重在模块结束时释放（FSDP2 reshard_after_forward，用恒等调用
-//!   `reshard` 标出，见 `op::reshard_parameters`：没有它，按时间的内存账会在每块权重最后一次被读时就释放，比 FSDP2 乐观）。
-//! - backward 第 i 层开始时 wait 第 i 层的 all-gather，发出第 i−1 层的；算完后发出本层的 reduce-scatter，不 wait：完整梯度
-//!   活到 reduce-scatter 结束。backward 程序结束时 wait 最后一个 reduce-scatter（FSDP2 的 post-backward 回调）。
-//! - train_step：micro_batch_count 个 micro-batch 依次 forward + backward，再 optimizer；只在最后一个 micro-batch 做跨副本
-//!   all-reduce，optimizer 的各段各自 wait 自己那层的梯度同步（见 `Glm53FlashTrain::train_step`）。
-//! 排时间用 `CompiledProgram::schedule`，内存用 `report::scheduled_memory`。
+//! FSDP2 communication runs on CUDA streams (`dsl::start_async` / `dsl::wait`), one for all-gather and one for reduce-scatter:
+//! - forward layer i waits for its own all-gather, starts that of layer i+1 (the last layer starts final norm / lm_head), then computes.
+//!   The prologue starts the all-gathers of layer 0 and the embedding. Full weights are freed at the end of the module (FSDP2
+//!   reshard_after_forward), marked by the identity call `reshard` (see `op::reshard_parameters`): without it the memory account by time
+//!   would free each weight after its last read, which is more optimistic than FSDP2.
+//! - backward layer i waits for its all-gather and starts that of layer i−1; when done it starts its own reduce-scatter without waiting, so
+//!   the full gradients live until the reduce-scatter ends. The program waits for the last one at its end (FSDP2 post-backward callback).
+//! - train_step runs forward + backward for micro_batch_count micro-batches, then the optimizer. Only the last micro-batch all-reduces over
+//!   the replicas, and each optimizer chunk waits for its own layer's gradient sync (see `Glm53FlashTrain::train_step`).
+//! Use `CompiledProgram::schedule` for time and `report::scheduled_memory` for memory.
 //!
-//! 跨节点的组（专家的 eFSDP 组、EP16 的 all-to-all、稠密的跨副本 all-reduce；以及将来 dense_fsdp > 1 时跨节点的稠密组）
-//! 用 `p2p_inter` 的实测曲线计价（`op::*_across_nodes`：ring 或 DeepEP internode 式的两段 all-to-all），节点内的组（CP、EP8、
-//! dense FSDP）照旧用 L1 `all_gather` / `reduce_scatter` / `moe_alltoall`。按组的 fabric 选（见 `ShardingPlan::all_gather`）。
-//! 梯度范数的标量 all-reduce 跨全部 rank，仍用 L1 `all_reduce`（一个小包，延迟为主）。
+//! Groups across nodes (the experts' eFSDP group, the EP16 all-to-all, the dense all-reduce over replicas, and the dense group once
+//! dense_fsdp > 1) are priced by the measured `p2p_inter` curve (`op::*_across_nodes`: a ring, or a two-segment all-to-all in DeepEP
+//! internode style); groups within a node (CP, EP8, dense FSDP) use L1 `all_gather` / `reduce_scatter` / `moe_alltoall`. The group's fabric
+//! decides (see `ShardingPlan::all_gather`). Not modeled: MTP, PP, TP, mega kernels.
 //!
-//! 不做：MTP、PP、TP、mega kernel。
-//!
-//! 近似（注释即建模决策；各子层自己的近似写在 kda.rs / dsa.rs / ffn.rs 的模块注释里）：
-//! - mHC 的小参数（hc 混合矩阵等）、各 RMSNorm 的 weight（final norm 除外）没有建成参数；mHC 的 post 和各 backward 用
-//!   elementwise 字节占位；
-//! - 排时间不建模通信与计算的争用（SM、显存带宽），通信 stream 上的调用按单独测出的时长走；
-//! - 跨副本 all-reduce 和 reduce-scatter 排在同一条 stream 上（FSDP2 用单独的 all-reduce stream 等 reduce-scatter stream），
-//!   下一层的 reduce-scatter 排在这次 all-reduce 后面，偏保守；
-//! - 顺序内存时间线（`report::program_memory`）对含 async 的程序只是近似；按时间的内存账（`report::scheduled_memory`）可靠；
-//! - cross entropy 分块（Liger 的 fused linear cross entropy 的做法）：forward 每块算 logits 和 loss，只存 logsumexp；
-//!   backward 每块重算 logits。块大小是部署参数，默认取 Liger 的公式；dgrad 输出存进完整输入梯度的拷贝没有计价；
-//! - 完整 fp32 梯度（wgrad 的输出）的清零、embedding 完整表梯度的清零没有计价；
-//! - 梯度范数的 all-reduce 跨全部 64 个 rank，一个标量包，元素数不影响计价。
+//! Approximations (each one is a modeling decision; those of the sublayers are in the module docs of kda.rs / dsa.rs / ffn.rs):
+//! - the small mHC parameters (the hc mixing matrices, ...) and the RMSNorm weights except final norm are not parameters; the mHC post and
+//!   the mHC backwards are elementwise byte placeholders;
+//! - the schedule does not model contention between communication and compute (SMs, memory bandwidth): calls on the communication streams
+//!   take their separately measured time;
+//! - the all-reduce over replicas shares the reduce-scatter stream (FSDP2 has a separate all-reduce stream that waits for the
+//!   reduce-scatter stream), so the next layer's reduce-scatter queues behind it, which is conservative;
+//! - `report::program_memory` (recording order) is only approximate for programs with async calls; `report::scheduled_memory` is reliable;
+//! - cross entropy is chunked (as in Liger's fused linear cross entropy): forward computes logits and loss per chunk and keeps only the
+//!   logsumexp, backward recomputes the logits. The chunk size is a deployment parameter with Liger's formula as default. Not priced:
+//!   copying each dgrad output into the full input gradient, and zeroing the full fp32 gradients (wgrad outputs, embedding table);
+//! - the gradient norm all-reduce over all 64 ranks is L1 `all_reduce`: one small scalar packet, latency-bound whatever its element count.
 
 use std::cell::RefCell;
 
@@ -60,21 +60,18 @@ use super::ffn::{MlpSaved, MlpTrainBlock, MlpWeights, MoeSaved, MoeTrainBlock, M
 use super::kda::{KdaSaved, KdaTrainBlock, KdaWeights};
 use super::sharding::{gather_list, shard_ids, ShardedParameter, ShardingPlan};
 
-/// 部署：每个 kernel 的默认候选 backend。
-/// - 有 Python runner 的推理 kernel 沿用推理部署的名字（kda_chunk_prefill、dsa 的几个、mHC、q/kv norm 等）；
-/// - 训练 kernel 的 backend 是契约占位（Python runner 还没写，profile.db 没有行），名字取训练里实际调用的库：
-///   gemm / dgrad / wgrad 和 RMSNorm 是 Transformer Engine，集合通信是 NCCL，optimizer 是 Apex，KDA backward 是 FLA，
-///   稀疏 MLA backward 是 TileLang（DeepSeek V3.2 的训练 kernel），专家 wgrad 是 Transformer Engine 的 grouped gemm；
-/// - `moe_alltoall` 用 `flashinfer_nvlink_two_sided`（vLLM `--all2all-backend=flashinfer_nvlink_two_sided`，即
-///   `timing/kernels/moe_alltoall.rs` 文档描述的那条传输：`MnnvlMoe.mnnvl_moe_alltoallv` / `_combine`）：B200 的实测行
-///   （ep 8、slot 288 等）都在这个 backend 名下；EP16 跨节点的部分另用 `p2p_inter`（DeepEP internode 式的两段，见
-///   `op::moe_alltoall_across_nodes`），节点内段也查这个 backend。
+/// Default candidate backends of this deployment.
+/// - Inference kernels with a Python runner use the inference deployment's names (kda_chunk_prefill, some dsa kernels, mHC, q/kv norm).
+/// - `moe_alltoall` uses `flashinfer_nvlink_two_sided` (vLLM `--all2all-backend=flashinfer_nvlink_two_sided`, the transport described in
+///   `timing/kernels/moe_alltoall.rs`: `MnnvlMoe.mnnvl_moe_alltoallv` / `_combine`): the measured B200 rows (ep 8, slot 288, ...) are
+///   under this backend. The cross-node segment of EP16 uses `p2p_inter` (two segments in DeepEP internode style, see
+///   `op::moe_alltoall_across_nodes`); its intra-node segment also looks up this backend.
 fn backend_defaults() -> BackendDefaults {
-    // 训练 kernel 的 backend 取 profiling 里实际注册、实测过的实现（2026-11-25 的 profile 行，NVIDIA B200）：
-    // - gemm 前向 / dgrad / wgrad：cuBLAS（TorchTitan 的 nn.Linear 走 cuBLAS；Megatron + TE 的 bf16 GEMM 也是 cuBLAS）。
-    // - KDA backward：cuDNN frontend 的 KDA 训练 kernel（cudnn_frost）；DSA indexer 前向与稀疏 MLA backward：cuDNN DSA
-    //   （Megatron-LM 的 cuDNN DSA 后端，indexer 训练时是 bf16）。
-    // - Adam / 梯度范数：torch 的 fused Adam 与 foreach norm（FSDP2 / TorchTitan 的默认）。
+    // Training kernels use the implementations registered and measured in profiling (rows of 2026-11-25, NVIDIA B200):
+    // - gemm forward / dgrad / wgrad: cuBLAS (TorchTitan's nn.Linear calls cuBLAS; so does the bf16 GEMM of Megatron + TE).
+    // - KDA backward: the KDA training kernel of the cuDNN frontend (cudnn_frost). DSA indexer forward and sparse MLA backward: cuDNN DSA
+    //   (the cuDNN DSA backend of Megatron-LM; the indexer is bf16 in training).
+    // - Adam / gradient norm: torch fused Adam and foreach norm (the defaults of FSDP2 / TorchTitan).
     BackendDefaults::new()
         .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["torch"])
         .kind_with_dtype::<GemmDgradSpec>(DType::Bf16, &["torch_cublas"])
@@ -88,8 +85,8 @@ fn backend_defaults() -> BackendDefaults {
         .kind::<KdaChunkPrefillSpec>(&["vllm_triton"])
         .kind::<KdaChunkTrainBackwardSpec>(&["cudnn_frost"])
         .kind::<QKvRmsNormSpec>(&["vllm_triton"])
-        // GLM-5.3 的 MLA 没有 rope：q absorb / v up 用推理同款的无 rope runner（k=256→n=512、k=512→n=256）。
-        // dgrad 是 n、k 对调的同一个 kind，shape 正好是另一个的 forward。
+        // GLM-5.3 MLA has no rope: q absorb / v up use the no-rope runners of inference (k=256→n=512, k=512→n=256).
+        // Their dgrad is the same kind with n and k swapped, exactly the forward shape of the other one.
         .call("dsa.q_absorb", &["torch_mla_q_absorb_no_rope"])
         .call("dsa.v_up", &["torch_mla_v_up_unpadded"])
         .call("dsa.q_absorb.dgrad", &["torch_mla_v_up_unpadded"])
@@ -101,25 +98,25 @@ fn backend_defaults() -> BackendDefaults {
         .kind::<DsaSparseMlaTrainBackwardSpec>(&["cudnn_dsa"])
         .kind::<GroupedGemmSpec>(&["torch"])
         .kind::<GroupedGemmWgradSpec>(&["torch"])
-        // vLLM --all2all-backend=flashinfer_nvlink_two_sided（原来写的 flashinfer_mnnvl 在 B200 上没有 slot_count 288 的行）。
+        // vLLM --all2all-backend=flashinfer_nvlink_two_sided (flashinfer_mnnvl has no slot_count 288 rows on B200).
         .kind::<MoeAlltoallSpec>(&["flashinfer_nvlink_two_sided"])
         .kind::<AllGatherSpec>(&["nccl"])
         .kind::<ReduceScatterSpec>(&["nccl"])
         .kind::<AllReduceSpec>(&["nccl"])
-        // 跨节点的组：p2p_inter 的 nccl 曲线（profile.db 里只有 H200 的，见 Glm53FlashTrainDeployment::cross_node_profile_gpu）。
+        // Groups across nodes: the nccl curve of p2p_inter (H200 rows only, see Glm53FlashTrainDeployment::cross_node_profile_gpu).
         .kind::<P2pInterSpec>(&["nccl"])
         .kind::<MultiTensorL2normSpec>(&["torch_foreach"])
         .kind::<MultiTensorAdamSpec>(&["torch_fused"])
 }
 
-/// FSDP2 的两条通信 stream：参数 all-gather 一条，梯度 reduce-scatter（和 HSDP 的跨副本 all-reduce）一条。
+/// The two FSDP2 communication streams: parameter all-gather, and gradient reduce-scatter (with the HSDP all-reduce over replicas).
 const ALL_GATHER_STREAM: AsyncStream = AsyncStream::new("fsdp_all_gather");
 const REDUCE_SCATTER_STREAM: AsyncStream = AsyncStream::new("fsdp_reduce_scatter");
 
-// ───────────────────────── 部署 ─────────────────────────
+// ───────────────────────── Deployment ─────────────────────────
 
-/// 训练部署。rank 编号：稠密网格 (dense_replicate, dense_fsdp, cp) 里 cp 最内层；专家网格 (expert_fsdp, ep) 里 ep 最内层。
-/// 一个组的 rank 跨度（组大小 × 步长）不超过每节点 GPU 数时走 NVLink，否则走 Infiniband。
+/// Training deployment. Rank order: cp is innermost in the dense grid (dense_replicate, dense_fsdp, cp), ep in the expert grid
+/// (expert_fsdp, ep). A group uses NVLink when its rank span (size × stride) fits in a node, Infiniband otherwise.
 #[derive(Clone, Debug)]
 pub struct Glm53FlashTrainDeployment {
     pub gpu_name: String,
@@ -129,26 +126,26 @@ pub struct Glm53FlashTrainDeployment {
     pub context_parallel_size: u32,
     pub expert_fsdp_size: u32,
     pub expert_parallel_size: u32,
-    /// 一条训练序列的长度（全序列，CP 之前）。一个 micro-batch 是一条序列。
+    /// Length of one training sequence (whole sequence, before CP). A micro-batch is one sequence.
     pub sequence_length: u32,
-    /// train_step 里一个 step 的 micro-batch 数（梯度累加）。
+    /// Micro-batches per step in train_step (gradient accumulation).
     pub micro_batch_count: u32,
-    /// 分块 cross entropy 每块的 token 数（每 rank）。None 取 Liger 的默认（见 [`liger_cross_entropy_chunk_tokens`]）。
+    /// Tokens per cross entropy chunk, per rank. None takes Liger's default (see [`liger_cross_entropy_chunk_tokens`]).
     pub cross_entropy_chunk_tokens: Option<u32>,
-    /// 跨节点的组查哪块 GPU 的 `p2p_inter` 曲线，默认 [`op::DEFAULT_CROSS_NODE_PROFILE_GPU`]（"NVIDIA H200"）。跨节点的时间受
-    /// 网卡限制（400G，约 48.7 GB/s），GPU 型号不影响；profile.db 里还没有 B200 的跨节点行，B200 实测后改回部署的 GPU。
+    /// GPU whose `p2p_inter` curve prices groups across nodes, [`op::DEFAULT_CROSS_NODE_PROFILE_GPU`] ("NVIDIA H200") by default. The NIC
+    /// is the limit (400G, about 48.7 GB/s), not the GPU. profile.db has no cross-node B200 rows; once measured, use the deployment's GPU.
     pub cross_node_profile_gpu: String,
 }
 
-/// 仓库里 GLM-5.3-Flash 的模型配置（`model/config/glm53_flash.json`，路径在编译时按 crate 目录定）。
+/// The repository's GLM-5.3-Flash model config (`model/config/glm53_flash.json`, relative to the crate directory at compile time).
 pub fn repository_model_cfg() -> Result<Glm53FlashModelCfg, String> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/glm53_flash.json");
     Glm53FlashModelCfg::from_json(&path).map_err(|error| format!("读 {} 失败：{error:?}", path.display()))
 }
 
 impl Glm53FlashTrainDeployment {
-    /// 默认部署：64 张 B200（每节点 8 张），稠密网格 (dense_replicate, dense_fsdp, cp) = (8, 1, 8)，专家网格 (expert_fsdp, ep)
-    /// 由参数给；一个 micro-batch，cross entropy 块大小取 Liger 默认，跨节点曲线用 [`crate::unison::op::DEFAULT_CROSS_NODE_PROFILE_GPU`]。
+    /// Default deployment: 64 B200 (8 per node), dense grid (dense_replicate, dense_fsdp, cp) = (8, 1, 8), expert grid (expert_fsdp, ep)
+    /// from the arguments, one micro-batch, Liger's chunk size, cross-node curve of [`crate::unison::op::DEFAULT_CROSS_NODE_PROFILE_GPU`].
     pub fn b200_64_gpus(expert_fsdp_size: u32, expert_parallel_size: u32, sequence_length: u32) -> Self {
         Glm53FlashTrainDeployment {
             gpu_name: "NVIDIA B200".into(),
@@ -166,16 +163,16 @@ impl Glm53FlashTrainDeployment {
     }
 }
 
-/// Liger-Kernel fused linear cross entropy 的默认块大小（`src/liger_kernel/ops/fused_linear_cross_entropy.py` 的
-/// `fused_linear_cross_entropy_forward`：`inc_factor = cdiv(V, H)`，`chunk_size = next_power_of_2(cdiv(BT, inc_factor))`），
-/// 让一块 logits [chunk, V] 与输入 [BT, H] 差不多大。GLM-5.3-Flash（V 154880，H 4096）：每 rank 16384 token 时 512，32768 时 1024。
+/// Default chunk size of Liger-Kernel's fused linear cross entropy (`src/liger_kernel/ops/fused_linear_cross_entropy.py`,
+/// `fused_linear_cross_entropy_forward`: `inc_factor = cdiv(V, H)`, `chunk_size = next_power_of_2(cdiv(BT, inc_factor))`): one chunk of
+/// logits [chunk, V] is about as large as the input [BT, H]. GLM-5.3-Flash (V 154880, H 4096): 512 at 16384 tokens per rank, 1024 at 32768.
 pub fn liger_cross_entropy_chunk_tokens(tokens: u32, vocab: u32, hidden: u32) -> u32 {
     let increase_factor = vocab.div_ceil(hidden);
     tokens.div_ceil(increase_factor).next_power_of_two()
 }
 
 impl Glm53FlashTrainDeployment {
-    /// 每 rank 一个 micro-batch 的 token 数：序列长度 / cp。
+    /// Tokens of one micro-batch per rank: sequence length / cp.
     pub fn tokens_per_rank(&self) -> u32 {
         self.sequence_length / self.context_parallel_size
     }
@@ -197,12 +194,12 @@ impl Glm53FlashTrainDeployment {
         self.group(self.context_parallel_size, 1)
     }
 
-    /// 非专家参数的分片组：dense_fsdp × cp。
+    /// Shard group of non-expert parameters: dense_fsdp × cp.
     pub fn dense_shard_group(&self) -> CommunicationGroup {
         self.group(self.dense_fsdp_size * self.context_parallel_size, 1)
     }
 
-    /// 非专家参数的副本组（跨节点）。
+    /// Replica group of non-expert parameters (across nodes).
     pub fn dense_replicate_group(&self) -> CommunicationGroup {
         self.group(self.dense_replicate_size, self.dense_fsdp_size * self.context_parallel_size)
     }
@@ -211,7 +208,7 @@ impl Glm53FlashTrainDeployment {
         self.group(self.expert_parallel_size, 1)
     }
 
-    /// 专家参数的分片组：步长 ep。
+    /// Shard group of expert parameters: stride ep.
     pub fn expert_shard_group(&self) -> CommunicationGroup {
         self.group(self.expert_fsdp_size, self.expert_parallel_size)
     }
@@ -220,7 +217,7 @@ impl Glm53FlashTrainDeployment {
         self.group(self.world_size(), 1)
     }
 
-    /// 录制之前能查的条件。
+    /// Conditions that can be checked before recording.
     fn validate(&self, model: &Glm53FlashModelCfg) -> Result<(), String> {
         let expert_world = self.expert_fsdp_size * self.expert_parallel_size;
         if expert_world != self.world_size() {
@@ -248,7 +245,7 @@ impl Glm53FlashTrainDeployment {
     }
 }
 
-/// 一个 micro-batch：一条长 sequence_length 的序列，CP 切成每 rank sequence_length / cp 个 token。
+/// One micro-batch: one sequence of sequence_length, split by CP into sequence_length / cp tokens per rank.
 pub fn context_parallel_micro_batch(sequence_length: u32, context_parallel_size: u32) -> IterationBatch {
     let token_count = sequence_length / context_parallel_size;
     IterationBatch {
@@ -259,7 +256,7 @@ pub fn context_parallel_micro_batch(sequence_length: u32, context_parallel_size:
     }
 }
 
-// ───────────────────────── 层 ─────────────────────────
+// ───────────────────────── Layer ─────────────────────────
 
 enum AttentionTrain {
     Kda(KdaTrainBlock),
@@ -281,7 +278,7 @@ enum FfnWeights {
     Moe(MoeWeights),
 }
 
-/// 一层 all-gather 之后的完整权重。
+/// Full weights of one layer after the all-gather.
 struct LayerWeights {
     attention: AttentionWeights,
     ffn: FfnWeights,
@@ -311,14 +308,14 @@ enum FfnSaved {
     Moe(MoeSaved),
 }
 
-/// 层内重算之后 backward 要读的张量。
+/// Tensors that backward reads after the in-layer recompute.
 struct LayerSaved {
     attention: AttentionSaved,
     after_attention: Tensor,
     ffn: FfnSaved,
 }
 
-/// 一层的完整 fp32 梯度：稠密组的（顺序同 [`TrainLayer::trained_dense_shards`]）和专家组的。
+/// Full fp32 gradients of one layer: dense group (in the order of [`TrainLayer::trained_dense_shards`]) and expert group.
 struct LayerGradients {
     dense: Vec<Tensor>,
     experts: Vec<Tensor>,
@@ -332,7 +329,7 @@ pub(super) struct TrainLayer {
 }
 
 impl TrainLayer {
-    /// 稠密组 all-gather 的分片（含 indexer 的），顺序同 [`gather`](Self::gather) 里重建权重的顺序。
+    /// Shards of the dense all-gather (indexer included), in the order in which [`gather`](Self::gather) rebuilds the weights.
     pub(super) fn dense_shards(&self) -> Vec<&ShardedParameter> {
         let mut shards = match &self.attention {
             AttentionTrain::Kda(attention) => attention.shards(),
@@ -349,7 +346,7 @@ impl TrainLayer {
         }
     }
 
-    /// 有梯度的稠密分片：dense_shards 去掉 indexer 的。
+    /// Dense shards with a gradient: dense_shards without the indexer's.
     pub(super) fn trained_dense_shards(&self) -> Vec<&ShardedParameter> {
         let mut shards = match &self.attention {
             AttentionTrain::Kda(attention) => attention.shards(),
@@ -366,14 +363,14 @@ impl TrainLayer {
         }
     }
 
-    /// 有梯度的全部分片（optimizer 的参数）。
+    /// All shards with a gradient (the optimizer's parameters).
     pub(super) fn trained_shards(&self) -> Vec<&ShardedParameter> {
         let mut shards = self.trained_dense_shards();
         shards.extend(self.expert_shards());
         shards
     }
 
-    /// FSDP all-gather 这一层：稠密组一次（`{name}.dense_all_gather`），MoE 层专家组再一次（`{name}.expert_all_gather`）。
+    /// FSDP all-gather of this layer: the dense group (`{name}.dense_all_gather`) and, for MoE, the experts (`{name}.expert_all_gather`).
     fn gather(&self, name: &str, plan: &ShardingPlan) -> LayerWeights {
         let dense = plan.all_gather(&format!("{name}.dense_all_gather"), &gather_list(&self.dense_shards()), plan.dense_group);
         let expert_shards = self.expert_shards();
@@ -395,7 +392,7 @@ impl TrainLayer {
         LayerWeights { attention, ffn }
     }
 
-    /// FSDP reduce-scatter 这一层的完整 fp32 梯度，累加进分片的梯度缓冲。
+    /// FSDP reduce-scatter of this layer's full fp32 gradients, accumulated into the shards' gradient buffers.
     fn reduce_scatter(&self, name: &str, gradients: &LayerGradients, plan: &ShardingPlan) {
         plan.reduce_scatter(&format!("{name}.dense_reduce_scatter"), &gradients.dense, &shard_ids(&self.trained_dense_shards()), plan.dense_group);
         if !gradients.experts.is_empty() {
@@ -403,7 +400,7 @@ impl TrainLayer {
         }
     }
 
-    /// stream: 4 路 mHC 流 [Tokens, hc_mult, hidden]。返回 (下一层的流, backward 要读的张量)。
+    /// stream: the 4 mHC streams [Tokens, hc_mult, hidden]. Returns (streams for the next layer, tensors backward reads).
     fn forward(&self, weights: &LayerWeights, stream: Tensor) -> (Tensor, LayerSaved) {
         let attention_input = op::mhc_pre_rms_norm_without_weights("attn_mhc_pre", stream);
         let (attention_output, attention) = match (&self.attention, &weights.attention) {
@@ -417,7 +414,7 @@ impl TrainLayer {
             }
             _ => unreachable!("attention 的权重与组件不配"),
         };
-        // mHC post 字节占位（训练不原地写流）：每 token 读子层输出（hidden·2）和流（hc_mult·hidden·2），写新的流（hc_mult·hidden·2）。
+        // mHC post, byte placeholder: per token reads output (hidden·2) and streams (hc_mult·hidden·2), writes new streams (not in place).
         let after_attention = op::elementwise("attn_mhc_post", &[attention_output, stream], vec![self.hc_mult.clone(), self.hidden.clone()], DType::Bf16);
         let ffn_input = op::mhc_pre_rms_norm_without_weights("ffn_mhc_pre", after_attention);
         let (ffn_output, ffn) = match (&self.ffn, &weights.ffn) {
@@ -431,19 +428,20 @@ impl TrainLayer {
             }
             _ => unreachable!("FFN 的权重与组件不配"),
         };
-        // 同 attn_mhc_post。
+        // Byte placeholder with the same reads and writes as attn_mhc_post.
         let output = op::elementwise("ffn_mhc_post", &[ffn_output, after_attention], vec![self.hc_mult.clone(), self.hidden.clone()], DType::Bf16);
         (output, LayerSaved { attention, after_attention, ffn })
     }
 
-    /// 整层重算，再 backward。返回 (层输入（流）的梯度，完整 fp32 梯度)。
+    /// Recomputes the whole layer, then runs backward. Returns (gradient of the layer input streams, full fp32 gradients).
     fn backward(&self, weights: &LayerWeights, layer_input: Tensor, output_grad: Tensor) -> (Tensor, LayerGradients) {
-        // 重跑整层 forward（含 CP 的状态 / KV all-gather 和 EP 的 all-to-all）。最后一个 mHC post 的输出没有人读，照样发射。
+        // Rerun the forward (with the CP state / KV all-gathers and the EP all-to-all). The last mHC post is unread but still launches.
         let (_, saved) = self.forward(weights, layer_input);
         let stream_shape = vec![self.hc_mult.clone(), self.hidden.clone()];
 
-        // FFN 的 mHC post backward 字节占位：子层输出的梯度读流的梯度（hc_mult·hidden·2）、写 hidden·2；流的直通梯度读流的梯度和
-        // forward 的流（2·hc_mult·hidden·2，混合系数的梯度要流），写 hc_mult·hidden·2。
+        // FFN mHC post backward, byte placeholders: the sublayer output gradient reads the stream gradient (hc_mult·hidden·2), writes
+        // hidden·2; the direct gradient reads it and the forward streams (2·hc_mult·hidden·2, for mixing coefficients), writes
+        // hc_mult·hidden·2.
         let ffn_output_grad = op::elementwise("ffn_mhc_post.backward.sublayer", &[output_grad], vec![self.hidden.clone()], DType::Bf16);
         let after_attention_direct_grad = op::elementwise("ffn_mhc_post.backward.stream", &[output_grad, saved.after_attention], stream_shape.clone(), DType::Bf16);
         let (ffn_input_grad, mut dense, experts) = match (&self.ffn, &weights.ffn, &saved.ffn) {
@@ -454,12 +452,12 @@ impl TrainLayer {
             (FfnTrain::Moe(block), FfnWeights::Moe(weights), FfnSaved::Moe(saved)) => block.backward(weights, saved, ffn_output_grad),
             _ => unreachable!("FFN 的权重与组件不配"),
         };
-        // mHC pre（混合 + RMSNorm）backward 字节占位：每 token 读子层输入的梯度（hidden·2）、forward 的流和流的直通梯度
-        // （各 hc_mult·hidden·2），写流的梯度（hc_mult·hidden·2）。
+        // mHC pre (mixing + RMSNorm) backward, byte placeholder: per token reads the sublayer input gradient (hidden·2), the forward
+        // streams and their direct gradient (hc_mult·hidden·2 each), writes the stream gradient (hc_mult·hidden·2).
         let after_attention_grad = op::elementwise("ffn_mhc_pre.backward", &[ffn_input_grad, saved.after_attention, after_attention_direct_grad],
             stream_shape.clone(), DType::Bf16);
 
-        // attention 的 mHC post / pre backward：同 FFN 的。
+        // Attention mHC post / pre backward: same byte placeholders as for the FFN.
         let attention_output_grad = op::elementwise("attn_mhc_post.backward.sublayer", &[after_attention_grad], vec![self.hidden.clone()], DType::Bf16);
         let input_direct_grad = op::elementwise("attn_mhc_post.backward.stream", &[after_attention_grad, layer_input], stream_shape.clone(), DType::Bf16);
         let (attention_input_grad, attention_grads) = match (&self.attention, &weights.attention, &saved.attention) {
@@ -474,9 +472,9 @@ impl TrainLayer {
     }
 }
 
-// ───────────────────────── 模型 ─────────────────────────
+// ───────────────────────── Model ─────────────────────────
 
-/// embedding、final norm、lm_head：都是稠密组的分片参数（vocab 154880 不切，FSDP 按元素切）。
+/// embedding, final norm, lm_head: sharded in the dense group (vocab 154880 is not split; FSDP splits by element).
 pub(super) struct HeadParameters {
     pub(super) embedding: ShardedParameter,
     pub(super) final_norm: ShardedParameter,
@@ -485,21 +483,21 @@ pub(super) struct HeadParameters {
 
 #[derive(Clone, Stash)]
 struct HeadSaved {
-    /// final norm 的输入（hc_contract 的输出）。
+    /// Input of final norm (output of hc_contract).
     contracted: Tensor,
     rstd: Tensor,
-    /// lm_head 的输入（分块 cross entropy 的 backward 按块重算 logits）。
+    /// Input of lm_head (the chunked cross entropy backward recomputes logits from it).
     normed: Tensor,
-    /// 每块 token 的 logsumexp [chunk] fp32：backward 由重算的 logits 和它求 softmax。
+    /// Per chunk, the tokens' logsumexp [chunk] fp32: backward gets the softmax from it and the recomputed logits.
     logsumexps: Vec<Tensor>,
     labels: Tensor,
 }
 
-/// forward 交给 backward 的全部东西（输出端口 "stash"）。
+/// Everything forward hands to backward (output port "stash").
 #[derive(Clone, Stash)]
 pub struct ModelStash {
     token_ids: Tensor,
-    /// 第 i 个是第 i 层的输入流 [Tokens, hc_mult, hidden] bf16（整层重算）。
+    /// Element i is the input streams of layer i, [Tokens, hc_mult, hidden] bf16 (full-layer recompute).
     layer_inputs: Vec<Tensor>,
     head: HeadSaved,
 }
@@ -515,13 +513,13 @@ impl ModelStash {
     }
 }
 
-/// 一个 micro-batch 的 backward 在 reduce-scatter stream 上发出的梯度同步：optimizer 的各段 wait 它们。
+/// Gradient syncs one micro-batch's backward starts on the reduce-scatter stream: the optimizer chunks wait for them.
 struct BackwardHandles {
-    /// 第 i 个是第 i 层的梯度同步：reduce-scatter，最后一个 micro-batch 还有接在后面的跨副本 all-reduce（handle 是 all-reduce 的；
-    /// 同一条 stream 按顺序执行，等到它也就等到了这层的 reduce-scatter）。
+    /// Element i is layer i's gradient sync: its reduce-scatter or, in the last micro-batch, the all-reduce over replicas that follows it
+    /// (the stream runs in order, so waiting for the all-reduce also waits for the reduce-scatter).
     layers: Vec<AsyncHandle>,
-    /// embedding 的 reduce-scatter：一个 micro-batch 里最后发出的（final norm 和 lm_head 的 reduce-scatter 在它之前，
-    /// 等到它也就等到了它们）。
+    /// The embedding's reduce-scatter, the last one started in a micro-batch: waiting for it also waits for those of final norm and
+    /// lm_head.
     embedding: AsyncHandle,
 }
 
@@ -532,7 +530,7 @@ pub(super) struct Glm53FlashTrain {
     hidden: Dim,
     hc_mult: Dim,
     vocab: Dim,
-    /// 分块 cross entropy：每块的 token 数和块数（录制时 micro-batch 的 token 数已知）。
+    /// Chunked cross entropy: tokens per chunk and chunk count (the micro-batch's token count is known when recording).
     cross_entropy_chunk_tokens: u32,
     cross_entropy_chunk_count: u32,
     replicate_group: CommunicationGroup,
@@ -592,23 +590,23 @@ impl Glm53FlashTrain {
         stash
     }
 
-    /// 一个 micro-batch 的 forward。FSDP2 的 prefetch：第 i 层开始时 wait 第 i 层的 all-gather，再在 all-gather stream 上
-    /// 发出第 i+1 层的（最后一层发出 final norm 和 lm_head 的），然后算第 i 层；模块结束时 reshard。返回 (stash, 各块的 loss)。
+    /// Forward of one micro-batch. FSDP2 prefetch: layer i waits for its all-gather, starts that of layer i+1 on the all-gather stream (the
+    /// last layer starts final norm and lm_head), computes, and reshards at the end of the module. Returns (stash, loss of each chunk).
     fn forward_pass(&self) -> (ModelStash, Vec<Tensor>) {
-        // Sim 的 DType 没有整数 32 位；token id 和 label 借 Fp32 表示每个 4 字节。
+        // The Sim DType has no 32-bit integer: token ids and labels use Fp32 to stand for 4 bytes each.
         let token_ids = dsl::input_port(&dsl::layer_qualified_name("token_ids"), vec![Extent::BatchRows(RowCountSource::Tokens)], DType::Fp32, false);
         let labels = dsl::input_port(&dsl::layer_qualified_name("labels"), vec![Extent::BatchRows(RowCountSource::Tokens)], DType::Fp32, false);
-        // 序言：embedding 的 all-gather 和第 0 层的 all-gather 先后发在 all-gather stream 上；embedding 只等自己那个，
-        // 第 0 层的与 embedding 的计算重叠。
+        // Prologue: the all-gathers of the embedding and then layer 0 start on the all-gather stream. The embedding waits only for its own,
+        // so layer 0's overlaps the embedding's computation.
         let (embedding_gather, embedding_table) = dsl::start_async(ALL_GATHER_STREAM, || {
             self.plan.all_gather("embedding.all_gather", &gather_list(&[&self.head.embedding]), self.plan.dense_group)[0]
         });
         let (mut layer_gather, mut weights) = dsl::start_async(ALL_GATHER_STREAM, || self.layers[0].gather("prologue", &self.plan));
         dsl::wait(embedding_gather);
-        // embedding 字节占位：每 token 读表的一行 hidden·2、写 hidden·2（op::embedding）。
+        // embedding, byte placeholder: per token reads one table row hidden·2, writes hidden·2 (op::embedding).
         let embedded = op::embedding("embedding", token_ids, embedding_table);
         op::reshard_parameters("embedding.reshard", &[embedding_table]);
-        // 展开成 4 路流字节占位：每 token 读 hidden·2、写 hc_mult·hidden·2。
+        // Expand to the 4 streams, byte placeholder: per token reads hidden·2, writes hc_mult·hidden·2.
         let mut stream = op::elementwise("hc_expand", &[embedded], vec![self.hc_mult.clone(), self.hidden.clone()], DType::Bf16);
 
         let mut layer_inputs = Vec::new();
@@ -640,11 +638,11 @@ impl Glm53FlashTrain {
         let (head_handle, head_weights) = head_gather.expect("最后一层发出了 head 的 all-gather");
         dsl::wait(head_handle);
         let (final_norm, lm_head) = (head_weights[0], head_weights[1]);
-        // 4 路流合成一路字节占位：每 token 读 hc_mult·hidden·2、写 hidden·2。
+        // Merge the 4 streams into one, byte placeholder: per token reads hc_mult·hidden·2, writes hidden·2.
         let contracted = op::elementwise("hc_contract", &[stream], vec![self.hidden.clone()], DType::Bf16);
         let (normed, rstd) = op::rms_norm_with_rstd("final_norm", contracted, final_norm);
-        // 分块 cross entropy（Liger fused linear cross entropy 的做法）：每块算 [chunk, vocab] 的 logits 和 loss，只存 logsumexp，
-        // 不存 fp32 softmax；backward 按块重算 logits。同一时刻只有一块 logits 活着。
+        // Chunked cross entropy (as in Liger's fused linear cross entropy): each chunk computes logits [chunk, vocab] and the loss, and
+        // keeps only the logsumexp, not the fp32 softmax; backward recomputes logits per chunk. One logits chunk is alive at a time.
         let mut losses = Vec::new();
         let mut logsumexps = Vec::new();
         for chunk in 0..self.cross_entropy_chunk_count {
@@ -660,22 +658,22 @@ impl Glm53FlashTrain {
         (stash, losses)
     }
 
-    /// 一个 micro-batch 的 backward：完整梯度 reduce-scatter 进分片的 fp32 梯度缓冲。FSDP2 在 backward 结束时
-    /// （root 的 post-backward 回调）等 reduce-scatter 完成，所以最后 wait 最后发出的那个（embedding 的）。
+    /// Backward of one micro-batch: full gradients are reduce-scattered into the shards' fp32 gradient buffers. FSDP2 waits for them at the
+    /// end of backward (the root's post-backward callback), so the program ends by waiting for the last one started, the embedding's.
     #[program("backward")]
     fn backward(&self, stash: &ModelStash) {
         let handles = self.backward_pass(stash, false);
         dsl::wait(handles.embedding);
     }
 
-    /// 一个 micro-batch 的 backward。prefetch：开始时发出 head 和第 44 层的 all-gather；第 i 层开始时 wait 第 i 层的，再发出
-    /// 第 i−1 层的。第 i 层算完后在 reduce-scatter stream 上发出本层的 reduce-scatter（不推迟），不 wait：完整梯度在
-    /// reduce-scatter 结束时释放（按时间的内存账里它活到最后一个读它的调用结束）。
+    /// Backward of one micro-batch. Prefetch: it starts with the all-gathers of the head and layer 44; layer i waits for its own, then
+    /// starts that of layer i−1. When layer i is done it starts its reduce-scatter on the reduce-scatter stream at once, without waiting:
+    /// the full gradients are freed when the reduce-scatter ends (in the memory account by time they live until their last reader ends).
     ///
-    /// all_reduce_replicas：最后一个 micro-batch 在每层的 reduce-scatter 后面接一次稠密分片梯度的跨副本 all-reduce（HSDP，
-    /// 像 DDP 的 bucket；前面的 micro-batch 只累加，不 all-reduce）。all-reduce 和 reduce-scatter 排在同一条 stream 上
-    /// （FSDP2 用单独的 all-reduce stream 等 reduce-scatter stream；这里的写法让下一层的 reduce-scatter 排在这次
-    /// all-reduce 后面，偏保守）。all-reduce 录在层外：各 micro-batch 的层保持同构，折叠成一份 slot。
+    /// all_reduce_replicas: in the last micro-batch an all-reduce over replicas of the dense shard gradients follows each layer's
+    /// reduce-scatter (HSDP, like a DDP bucket; earlier micro-batches only accumulate). It shares the reduce-scatter stream (FSDP2 has a
+    /// separate all-reduce stream that waits for the reduce-scatter stream), so the next layer's reduce-scatter queues behind it, which is
+    /// conservative. It is recorded outside the layer, so the layers of all micro-batches stay identical and fold into one set of slots.
     fn backward_pass(&self, stash: &ModelStash, all_reduce_replicas: bool) -> BackwardHandles {
         let head = &stash.head;
         let loss_grad = dsl::input_port(&dsl::layer_qualified_name("loss_grad"), vec![Extent::BatchRows(RowCountSource::Tokens)], DType::Fp32, true);
@@ -687,8 +685,8 @@ impl Glm53FlashTrain {
         dsl::wait(head_gather);
         let (final_norm, lm_head) = (head_weights[0], head_weights[1]);
 
-        // 分块 cross entropy 的 backward：每块重算 logits，由 logsumexp 求 logits 的梯度，dgrad 写进完整的 lm_head 输入梯度
-        // （一块块写满，按块的 dgrad 输出存进去的拷贝没有计价），wgrad 累加进完整的 fp32 lm_head 梯度。
+        // Backward of the chunked cross entropy: each chunk recomputes logits and gets their gradient from the logsumexp; dgrad fills the
+        // full lm_head input gradient chunk by chunk (that copy is not priced); wgrad accumulates into the full fp32 gradient.
         let normed_grad = dsl::uninitialized_activation("lm_head.dgrad.output", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(self.hidden.clone())],
             DType::Bf16, true);
         let mut lm_head_grad = None;
@@ -713,7 +711,7 @@ impl Glm53FlashTrain {
             self.plan.reduce_scatter("head.dense_reduce_scatter", &[final_norm_grad, lm_head_grad],
                 &[self.head.final_norm.shard, self.head.lm_head.shard], self.plan.dense_group)
         });
-        // hc_contract backward 字节占位：每 token 读 hidden·2、写 hc_mult·hidden·2。
+        // hc_contract backward, byte placeholder: per token reads hidden·2, writes hc_mult·hidden·2.
         let mut stream_grad = op::elementwise("hc_contract.backward", &[contracted_grad], vec![self.hc_mult.clone(), self.hidden.clone()], DType::Bf16);
 
         let mut layer_handles = vec![head_reduce_scatter; self.layers.len()];
@@ -728,8 +726,8 @@ impl Glm53FlashTrain {
                 let (reduce_scatter, ()) = dsl::start_async(REDUCE_SCATTER_STREAM, || layer.reduce_scatter("reduce_scatter", &gradients, &self.plan));
                 (input_grad, reduce_scatter, previous_gather)
             });
-            // 第 0 层的 all-reduce 不在这里发：它后面紧跟着 micro-batch 尾声的层外调用，录在一起会让最后一个 micro-batch 的尾声
-            // 与其他 micro-batch 的不同构（多铸一份 slot）。train_step 在 micro-batch 之后发它（只晚了 embedding 的 backward）。
+            // Layer 0's all-reduce does not start here: the micro-batch's out-of-layer epilogue follows it, and recording them together
+            // would make the last micro-batch's epilogue differ from the others (extra slots). train_step starts it after that.
             layer_handles[index] = if all_reduce_replicas && self.replicate_group.rank_count > 1 && index > 0 {
                 self.replica_all_reduce("replica_grad_all_reduce", &layer.trained_dense_shards())
             } else {
@@ -742,8 +740,8 @@ impl Glm53FlashTrain {
             }
         }
 
-        // 尾声：embedding 的 backward 和 reduce-scatter。
-        // hc_expand backward 字节占位：每 token 读 hc_mult·hidden·2、写 hidden·2。
+        // Epilogue: backward and reduce-scatter of the embedding.
+        // hc_expand backward, byte placeholder: per token reads hc_mult·hidden·2, writes hidden·2.
         let embedded_grad = op::elementwise("hc_expand.backward", &[stream_grad], vec![self.hidden.clone()], DType::Bf16);
         let table_grad = op::embedding_backward_new_gradient("embedding.backward", embedded_grad, stash.token_ids, vec![self.vocab.clone(), self.hidden.clone()]);
         let (embedding_reduce_scatter, ()) = dsl::start_async(REDUCE_SCATTER_STREAM, || {
@@ -752,11 +750,11 @@ impl Glm53FlashTrain {
         BackwardHandles { layers: layer_handles, embedding: embedding_reduce_scatter }
     }
 
-    /// 一个 step：micro_batch_count 个 micro-batch 依次 forward + backward，然后 optimizer。
-    /// - 前面的 micro-batch：backward 结束时 wait 最后发出的 reduce-scatter（FSDP2 的 post-backward 回调），梯度只在分片缓冲里累加；
-    /// - 最后一个 micro-batch：每层的 reduce-scatter 后面接跨副本 all-reduce，不在 backward 结束时 wait；head 和 embedding 的
-    ///   跨副本 all-reduce 在 backward 之后发出（FSDP2 的 root 模块最后 reduce）；optimizer 的各段各自 wait 自己的梯度同步，
-    ///   于是先就绪的层（backward 从第 44 层往回走）的 grad norm 能与后面层的通信重叠。
+    /// One step: forward + backward for micro_batch_count micro-batches, then the optimizer.
+    /// - Earlier micro-batches wait for the last reduce-scatter at the end (FSDP2 post-backward callback); gradients only accumulate.
+    /// - The last micro-batch follows each layer's reduce-scatter with the all-reduce over replicas and does not wait at the end; those of
+    ///   head and embedding start after backward (FSDP2 reduces the root module last). Each optimizer chunk waits for its own gradient
+    ///   sync, so the grad norm of layers that are ready first (backward runs from layer 44 down) can overlap later layers' communication.
     #[program("train_step")]
     fn train_step(&self, optimizer: &AdamOptimizerBlock, micro_batch_count: u32) {
         let mut last_handles = None;
@@ -783,14 +781,14 @@ impl Glm53FlashTrain {
         optimizer.step_after_gradient_sync(&handles.layers, head_gradients_ready);
     }
 
-    /// 在 reduce-scatter stream 上发出这些稠密分片梯度的跨副本 all-reduce（HSDP 的 replicate 维），返回 handle。
+    /// Starts the all-reduce over replicas of these dense shard gradients (HSDP replicate axis) on the reduce-scatter stream.
     fn replica_all_reduce(&self, name: &str, shards: &[&ShardedParameter]) -> AsyncHandle {
         let buffers: Vec<Tensor> = shard_ids(shards).into_iter().map(dsl::parameter_gradient_buffer).collect();
         dsl::start_async(REDUCE_SCATTER_STREAM, || all_reduce_replica_gradients(name, &buffers, self.replicate_group, &self.plan.cross_node_profile_gpu)).0
     }
 }
 
-/// 稠密分片梯度的跨副本 all-reduce：副本组跨节点时用 ring over `p2p_inter` 计价，节点内用 L1 `all_reduce`。
+/// All-reduce of dense shard gradients over replicas: ring over `p2p_inter` when the group spans nodes, L1 `all_reduce` within a node.
 fn all_reduce_replica_gradients(name: &str, gradient_buffers: &[Tensor], replicate_group: CommunicationGroup, cross_node_profile_gpu: &str) {
     match replicate_group.fabric {
         Fabric::Infiniband => op::all_reduce_gradients_across_nodes(name, gradient_buffers, replicate_group, cross_node_profile_gpu),
@@ -800,9 +798,9 @@ fn all_reduce_replica_gradients(name: &str, gradient_buffers: &[Tensor], replica
 
 // ───────────────────────── optimizer ─────────────────────────
 
-/// 一段参数的 Adam：参数分片和三份 fp32 状态（master、exp_avg、exp_avg_sq，元素数 = 这些分片之和）。
-/// 每层一段（加上 embedding / final norm / lm_head 一段）：一个 rank 的全部参数超过 u32（Dim）的范围，multi-tensor kernel
-/// 也按 chunk 发射。
+/// Adam for one chunk of parameters: the shards and three fp32 states (master, exp_avg, exp_avg_sq; elements = sum over the shards).
+/// One chunk per layer, plus one for embedding / final norm / lm_head: all parameters of a rank exceed u32 (Dim), and the multi-tensor
+/// kernel launches by chunk anyway.
 struct AdamChunk {
     parameters: Vec<Tensor>,
     optimizer_states: Vec<Tensor>,
@@ -820,10 +818,10 @@ impl AdamChunk {
 }
 
 struct AdamOptimizerBlock {
-    /// 第 i 个是第 i 层的。
+    /// Element i is layer i's.
     layers: Vec<AdamChunk>,
     head: AdamChunk,
-    /// 跨副本 all-reduce 的稠密梯度（有梯度的非专家分片）。专家分片没有副本：每个 (expert_fsdp, ep) 位置只有一个 rank。
+    /// Dense gradients all-reduced over replicas (trained non-expert shards). Experts have no replica: one rank per (expert_fsdp, ep).
     replicated_parameters: Vec<Tensor>,
     replicate_group: CommunicationGroup,
     world_group: CommunicationGroup,
@@ -848,17 +846,17 @@ impl AdamOptimizerBlock {
         }
     }
 
-    /// 每个 step 一次，在所有 micro-batch 的 backward 之后（单独的程序：梯度同步已在 backward 程序里结束）。
+    /// Once per step, after backward of all micro-batches (a separate program: gradient syncs already ended in the backward program).
     #[program("optimizer")]
     fn step(&self) {
-        // HSDP：稠密分片的梯度跨副本求和，一次调用，不与别的重叠。
+        // HSDP: sum the dense shard gradients over replicas in one call, without overlap.
         let replicated_buffers: Vec<Tensor> = self.replicated_parameters.iter().map(|parameter| dsl::parameter_gradient_buffer(*parameter)).collect();
         all_reduce_replica_gradients("replica_grad_all_reduce", &replicated_buffers, self.replicate_group, &self.cross_node_profile_gpu);
         let mut squared_norms: Vec<Tensor> = self.layers.iter().enumerate()
             .map(|(index, chunk)| dsl::in_layer(index, || op::multi_tensor_l2norm("grad_norm", &chunk.parameters)))
             .collect();
         squared_norms.push(op::multi_tensor_l2norm("head.grad_norm", &self.head.parameters));
-        // 各段的平方范数拼成一个小包，全部 rank 求和一次。
+        // The chunks' squared norms form one small packet, summed over all ranks once.
         let norm = op::all_reduce_scalars("grad_norm_all_reduce", &squared_norms, self.world_group);
         for (index, chunk) in self.layers.iter().enumerate() {
             dsl::in_layer(index, || op::multi_tensor_adam("adam", &chunk.parameters, &chunk.optimizer_states, norm));
@@ -866,9 +864,9 @@ impl AdamOptimizerBlock {
         op::multi_tensor_adam("head.adam", &self.head.parameters, &self.head.optimizer_states, norm);
     }
 
-    /// train_step 里的 optimizer：各段的 grad norm 先 wait 自己那段的梯度同步（layer_handles[i] 是第 i 层的，head_handle 是
-    /// embedding / final norm / lm_head 的），按梯度就绪的顺序（第 44 层 → 第 0 层 → head）排，先就绪的段与后面的通信重叠。
-    /// 梯度范数要全部段，所以 Adam 在范数的 all-reduce 之后，不与通信重叠。
+    /// Optimizer inside train_step: each chunk's grad norm first waits for its gradient sync (layer_handles[i] is layer i's, head_handle
+    /// that of embedding / final norm / lm_head). Chunks run in the order gradients become ready (layer 44 → layer 0 → head), so early ones
+    /// overlap later communication. The gradient norm needs every chunk, so Adam comes after its all-reduce and overlaps no communication.
     fn step_after_gradient_sync(&self, layer_handles: &[AsyncHandle], head_handle: AsyncHandle) {
         let mut squared_norms = Vec::new();
         for (index, chunk) in self.layers.iter().enumerate().rev() {
@@ -887,23 +885,23 @@ impl AdamOptimizerBlock {
     }
 }
 
-// ───────────────────────── 接到 Sim ─────────────────────────
+// ───────────────────────── Connecting to the simulator ─────────────────────────
 
-/// 一层每个 micro-batch 的通信字节（每 rank）。
+/// Communication bytes of one layer per micro-batch, per rank.
 #[derive(Clone, Debug)]
 pub struct LayerCommunication {
-    /// 稠密组 all-gather 的完整权重 bf16 字节（forward 和 backward 各一次）。
+    /// Full bf16 weights of the dense all-gather, in bytes (once in forward, once in backward).
     pub dense_gather_bytes: u64,
-    /// 专家组 all-gather 的完整权重 bf16 字节（forward 和 backward 各一次）。
+    /// Full bf16 weights of the expert all-gather, in bytes (once in forward, once in backward).
     pub expert_gather_bytes: u64,
-    /// 稠密组 reduce-scatter 的完整 fp32 梯度字节（backward 一次）。
+    /// Full fp32 gradients of the dense reduce-scatter, in bytes (once in backward).
     pub dense_reduce_scatter_bytes: u64,
-    /// 专家组 reduce-scatter 的完整 fp32 梯度字节（backward 一次）。
+    /// Full fp32 gradients of the expert reduce-scatter, in bytes (once in backward).
     pub expert_reduce_scatter_bytes: u64,
     pub is_moe: bool,
 }
 
-/// 编译好的训练模型：四个程序（forward、backward、optimizer 各一个 micro-batch / 一步；train_step 是整个 step）和录制结果（给 `unison::report` 做检查和内存账）。
+/// Compiled training model: forward, backward, optimizer, train_step (the whole step), and the recording (for `unison::report`).
 pub struct UnisonGlm53FlashTrainModel {
     pub name: String,
     pub deployment: Glm53FlashTrainDeployment,
@@ -922,7 +920,7 @@ fn full_bytes(parameters: &[&ShardedParameter], dtype: DType) -> u64 {
     parameters.iter().map(|parameter| parameter.full_element_count() * u64::from(dtype.size_bytes())).sum()
 }
 
-/// 均匀路由：本 rank 的 288 / ep 个专家每个 1e6 / 288 ppm。
+/// Uniform routing: each of this rank's 288 / ep experts gets 1e6 / 288 ppm.
 fn uniform_expert_parallel(model: &Glm53FlashModelCfg, deployment: &Glm53FlashTrainDeployment) -> ExpertParallelTraining {
     let local_experts = model.n_routed_experts / deployment.expert_parallel_size;
     ExpertParallelTraining {
@@ -941,7 +939,7 @@ pub fn build(model_name: String, model: &Glm53FlashModelCfg, deployment: &Glm53F
     let mut sharding_errors = Vec::new();
     let recording = dsl::record(&deployment.gpu_name, || {
         let train_model = Glm53FlashTrain::new(model, deployment, &expert_parallel);
-        // 切分不整除时不录程序（all-gather 会因元素数对不上而 panic），由下面报错。
+        // With an indivisible shard, record no program (the all-gather would panic on the element count); the error is returned below.
         sharding_errors = train_model.plan.take_errors();
         if !sharding_errors.is_empty() {
             return;
@@ -996,7 +994,7 @@ impl UnisonGlm53FlashTrainModel {
     pub fn optimizer_program(&self) -> &CompiledProgram {
         &self.optimizer
     }
-    /// 整个 step（micro_batch_count 个 micro-batch 的 forward + backward，再 optimizer）：用 `schedule` 按 stream 排时间。
+    /// The whole step (forward + backward of micro_batch_count micro-batches, then the optimizer): `schedule` lays it out by stream.
     pub fn train_step_program(&self) -> &CompiledProgram {
         &self.train_step
     }
@@ -1006,11 +1004,11 @@ impl UnisonGlm53FlashTrainModel {
     pub fn stash(&self) -> &ModelStash {
         &self.stash
     }
-    /// 分块 cross entropy 每块的 token 数（每 rank）。
+    /// Tokens per cross entropy chunk, per rank.
     pub fn cross_entropy_chunk_tokens(&self) -> u32 {
         self.cross_entropy_chunk_tokens
     }
-    /// 这个部署的一个 micro-batch。
+    /// One micro-batch of this deployment.
     pub fn micro_batch(&self) -> IterationBatch {
         context_parallel_micro_batch(self.deployment.sequence_length, self.deployment.context_parallel_size)
     }

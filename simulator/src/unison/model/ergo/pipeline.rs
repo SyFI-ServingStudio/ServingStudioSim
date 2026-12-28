@@ -1,8 +1,8 @@
-//! 流水线并行：层按 vLLM 的规则切成 pp 段，每段一个 stage，一张卡（TP1 / EP1），录的是同一份网络的一段。排队、重叠和 stage 之间的
-//! 传输由 stage worker 计。
+//! Pipeline parallelism: layers are split into pp runs by vLLM's rule, each a stage on one GPU (TP1 / EP1) that records its part of the
+//! same network. The stage worker counts queueing, overlap and transfers between stages.
 //!
-//! stage 之间每 token 送多少字节由 stage 程序的输出端口算出：fp32 的残差流和 bf16 的下一层输入，6·hidden 字节。原 arch 手写的是
-//! 4·hidden（两者都当 bf16）。残差流是 fp32 见 L1 `sandwich_gated_residual_rms_norm` 的 `residual_dtype`。
+//! Bytes sent per token come from the stage program's output ports: the fp32 residual stream and the bf16 input of the next layer,
+//! 6·hidden bytes. For the fp32 residual see `residual_dtype` of the L1 kernel `sandwich_gated_residual_rms_norm`.
 
 use std::sync::Arc;
 
@@ -15,14 +15,14 @@ use crate::unison::model::pipeline::{pp_indices, with_slot_offset};
 use crate::unison::model::ergo::config::{ErgoBackends, ErgoModelCfg, KV_BLOCK_TOKENS, POOL0_NULL_BLOCK_BYTES_PER_GPU};
 use crate::contract::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision};
 
-/// 一个 stage。
+/// One stage.
 pub struct PipelineStage {
     model: UnisonErgoModel,
-    /// 树根的标签：stage 编号和层的范围。
+    /// The label of the tree's root: stage index and layer range.
     label: String,
 }
 
-/// 整条流水线。作为 [`IterwiseUnifiedModel`]，一次迭代依次跑完全部 stage，不含传输。
+/// The whole pipeline. As an [`IterwiseUnifiedModel`], one iteration runs all stages in sequence, transfers excluded.
 pub struct Pipeline {
     stages: Vec<Arc<PipelineStage>>,
     sent_bytes_per_token: u64,
@@ -30,7 +30,7 @@ pub struct Pipeline {
     flat_cost_nodes: Vec<FlatCostNode>,
 }
 
-/// 程序的全部输出端口每行多少字节（各张量第一维之外的元素数 × dtype）。
+/// Bytes per row of all the program's output ports (elements past the first dimension × dtype, over the tensors).
 fn output_bytes_per_row(recording: &Recording) -> u64 {
     recording.programs[recording.program_index("forward")].output_ports.iter()
         .flat_map(|(_, tensors)| tensors)
@@ -106,7 +106,7 @@ impl Pipeline {
         self.stages.iter().map(|stage| &stage.model.kv_cache_layout)
     }
 
-    /// 最紧的 stage 的 cache：每 token 字节最多的那个。
+    /// The cache of the tightest stage: the one with the most bytes per token.
     pub fn pipeline_kv_cache_layout(&self) -> KvCacheLayout {
         self.stage_kv_cache_layouts().max_by_key(|layout| layout.per_token_bytes()).expect("a pipeline has stages").clone()
     }
@@ -115,12 +115,12 @@ impl Pipeline {
         PipelineKvShares::without_copies(self.stage_kv_cache_layouts().cloned().collect())
     }
 
-    /// stage 送给下一个 stage 的每 token 字节数，由输出端口的张量算出；只有一个 stage 时没有传输，是 0。
+    /// Bytes per token a stage sends to the next, from its output ports' tensors; 0 with a single stage, which sends nothing.
     pub fn activation_bytes_per_token(&self) -> u64 {
         self.sent_bytes_per_token
     }
 
-    /// 依次求每个 stage，slot（和 Input）按 stage 的顺序接起来。
+    /// Evaluates the stages in order; slots (and Inputs) are joined in stage order.
     fn eval_stages(&self, batch: &UnifiedArchInput, slots: &mut Vec<LeafMetrics>, scratch: &mut Vec<LeafMetrics>, mut inputs: Option<&mut Vec<SlotInput>>) -> LeafMetrics {
         let batch = self.stages[0].model.iterwise_batch(batch).expect("invalid Ergo pipeline input");
         let (mut stage_slots, mut stage_inputs) = (Vec::new(), Vec::new());

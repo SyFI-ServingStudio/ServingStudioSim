@@ -1,8 +1,9 @@
-//! `simulator unison-trace` 的生成入口：一个 case（模型 + 部署参数 + 层折叠 + 输出路径）→ 建模型、按 profile.db 查混合时长
-//! （[`trace::mixed_durations`]）、排时间、写 Chrome trace JSON（[`trace::chrome_trace`]），返回摘要 JSON。
+//! What `simulator unison-trace` runs: takes a case (model, deployment parameters, layer folding, output path), builds the model, looks
+//! up durations in profile.db ([`trace::mixed_durations`]), schedules, writes the Chrome trace JSON ([`trace::chrome_trace`]) and returns
+//! a summary.
 //!
-//! 和 `glm53_flash_train::tests::export_train_step_traces`（`#[ignore]` 测试）做的一样，只是参数由调用方给。需要真实 bridge
-//! （Python perf_api 读 profile.db）：PYO3_PYTHON、LD_LIBRARY_PATH（libpython）、PYTHONPATH=<worktree>。
+//! `glm53_flash_train::tests::export_train_step_traces` (an `#[ignore]` test) does the same with fixed parameters. Needs a real bridge
+//! (Python perf_api reads profile.db): PYO3_PYTHON, LD_LIBRARY_PATH (libpython), PYTHONPATH=<worktree>.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -16,17 +17,17 @@ use crate::unison::model::glm53_flash_train::{self, Glm53FlashTrainDeployment};
 use crate::unison::report;
 use crate::unison::trace::{self, DurationSource};
 
-/// 可生成时间线的训练模型。
+/// Training models with a timeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TraceModel {
-    /// GLM-5.3-Flash 训练（FSDP + CP + EP），64 × B200。
+    /// GLM-5.3-Flash training (FSDP + CP + EP) on 64 × B200.
     Glm53FlashTrain,
-    /// Llama-3 稠密 TP 训练：还没接到这个入口。
+    /// Dense Llama-3 TP training; not connected here yet.
     Llama3DenseTpTrain,
 }
 
-/// 编译时的层折叠（[`LayerFolding`]）。
+/// Layer folding for the compile ([`LayerFolding`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TraceLayerFolding {
@@ -43,42 +44,44 @@ impl TraceLayerFolding {
     }
 }
 
-/// 一个 case：生成一条 train_step 时间线需要的全部参数。
+/// A case: all parameters of one train_step timeline.
 #[derive(Clone, Debug, clap::Args, Serialize)]
 pub struct TraceCase {
-    /// 模型。
+    /// Model.
     #[arg(long, value_enum, default_value = "glm53-flash-train")]
     pub model: TraceModel,
-    /// 专家参数的 FSDP 分片数（专家网格 expert_fsdp × ep 要等于 64）。
+    /// FSDP shards of the expert parameters (the expert grid expert_fsdp × ep must equal 64).
     #[arg(long)]
     pub expert_fsdp_size: u32,
-    /// 专家并行数（288 个专家要能被它整除）。
+    /// Expert parallel size (must divide the 288 experts).
     #[arg(long)]
     pub expert_parallel_size: u32,
-    /// 一条训练序列的长度（全序列，CP 之前）。
+    /// Length of one training sequence (the full sequence, before CP).
     #[arg(long)]
     pub sequence_length: u32,
-    /// 一个 step 的 micro-batch 数（梯度累加）。
+    /// Micro-batches per step (gradient accumulation).
     #[arg(long, default_value_t = 1)]
     pub micro_batch_count: u32,
-    /// 分块 cross entropy 每块的 token 数（每 rank）；不给取 Liger 默认。
+    /// Tokens per chunk (and rank) of the chunked cross entropy; Liger's default if not given.
     #[arg(long)]
     pub cross_entropy_chunk_tokens: Option<u32>,
-    /// 跨节点通信查哪块 GPU 的 p2p_inter 曲线；不给用默认（"NVIDIA H200"）。
+    /// GPU whose p2p_inter curve prices communication across nodes; "NVIDIA H200" by default.
     #[arg(long)]
     pub cross_node_profile_gpu: Option<String>,
-    /// 层折叠。
+    /// Layer folding.
     #[arg(long, value_enum, default_value = "all-identical")]
     pub layer_folding: TraceLayerFolding,
-    /// trace JSON 写到哪。
+    /// Where to write the trace JSON.
     #[arg(long)]
     #[serde(skip)]
     pub output: PathBuf,
 }
 
-/// 只支持训练：内存账按一份批次代入字节数，且 `op::repeat` 的区域只录一份权重；推理程序的命名子批次和 draft 层会算错。
+/// Writes a case's timeline to `case.output` and returns the summary. Invalid parameters return an error (EP does not divide the experts,
+/// the grid does not match the ranks).
 ///
-/// 生成一个 case 的时间线，写到 `case.output`，返回摘要 JSON。参数不合法（专家数不能被 EP 整除、网格 rank 数对不上等）返回错误。
+/// Training only: the memory account takes its bytes from one batch and a region of `op::repeat` records only one set of weights, so
+/// named sub-batches and draft layers of an inference program would come out wrong.
 pub fn generate(case: &TraceCase) -> Result<Value, String> {
     match case.model {
         TraceModel::Glm53FlashTrain => generate_glm53_flash_train(case),
@@ -95,7 +98,8 @@ fn generate_glm53_flash_train(case: &TraceCase) -> Result<Value, String> {
         deployment.cross_node_profile_gpu = gpu.clone();
     }
 
-    // 先用 structure_only 建（不读 profile.db），部署不合法在这里报错；时长再逐 slot 用真实 bridge 查。
+    // Built with structure_only first (no profile.db), which rejects an invalid deployment; durations are then looked up per slot on the
+    // real bridge.
     let structure_bridge = PerfApiBridge::structure_only();
     let model = glm53_flash_train::build("glm53_train".to_string(), &model_config, &deployment, case.layer_folding.layer_folding(), &structure_bridge)
         .map_err(|error| format!("部署不合法：{error}"))?;
@@ -112,7 +116,7 @@ fn generate_glm53_flash_train(case: &TraceCase) -> Result<Value, String> {
         .map_err(|error| format!("排时间失败：{error}"))?;
     trace::write_chrome_trace(&case.output, &trace_json).map_err(|error| format!("写 {} 失败：{error}", case.output.display()))?;
 
-    // 内存：按时间的激活峰值（不含常驻），常驻 = 参数 + 梯度缓冲 + optimizer 状态。
+    // Memory: the activation peak by time (without resident tensors); resident = parameters + gradient buffers + optimizer state.
     let program_index = recording.program_index("train_step");
     let activation_memory = report::scheduled_memory(recording, program_index, &batch, &schedule);
     let [parameter_bytes, gradient_bytes, optimizer_state_bytes] = report::resident_bytes(recording, &[program_index]);
@@ -147,9 +151,9 @@ fn generate_glm53_flash_train(case: &TraceCase) -> Result<Value, String> {
         "measured_slot_count": measured_slot_count,
         "placeholder_slot_count": placeholder_slot_count,
         "not_executed_slot_count": not_executed_slot_count,
-        // 实测 slot 占比：分母是这一迭代执行的 slot（实测 + 占位）。
+        // Share of measured slots among those that run in this iteration (measured + placeholder).
         "measured_slot_fraction": measured_slot_count as f64 / (measured_slot_count + placeholder_slot_count).max(1) as f64,
-        // 实测时间占比：所有 stream 的实测 ms / 忙 ms。
+        // Share of measured time: measured ms / busy ms over all streams.
         "measured_time_fraction": measured_ms / busy_ms.max(1e-9),
         "measured_slots_by_kind": measured_slots_by_kind,
         "activation_peak_gib": report::gib(activation_memory.peak),

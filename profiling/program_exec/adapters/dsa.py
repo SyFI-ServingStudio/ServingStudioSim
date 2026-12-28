@@ -1,8 +1,9 @@
-"""DSA（稀疏 MLA）attention：indexer、top-k、下标展开和稀疏 attention。
+"""DSA (sparse MLA) attention: indexer, top-k, index expansion and the sparse attention.
 
-indexer 的池 cache、尾部环和 MLA cache 是 IR 的请求状态，由第一个读它们的适配器建；
-页表 IR 没有，这里按批次算。
-indexer 的写入和打分共用一块池 cache 和同一张页表（:class:`_IndexPages`），没写过的池是随机的 key。
+The indexer's pool cache and tail ring and the MLA cache are request state in the IR; the first
+adapter that reads one builds it. Page tables are not in the IR: they are computed here per batch.
+Indexer writes and scoring share a pool cache and page table (:class:`_IndexPages`); its pools hold
+random keys until written.
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ PREFILL_ONLY = "只有 prefill 行"
 
 
 class _IndexPages:
-    """批次里每个请求的池放在池 cache 的哪一页：按最长的请求每个请求分同样多页，隔一页用一页。"""
+    """Pool cache pages of each request: as many as the longest one needs, every other page used."""
 
     def __init__(self, torch, batch, pool_size, pools_per_page):
         rows = batch.requests_and_positions()
@@ -51,9 +52,9 @@ class _IndexPages:
         pool = self.position // pool_size
         slot = self.table[request, pool // pools_per_page].long() * pools_per_page
         ends_pool = self.position % pool_size == pool_size - 1
-        #: 每行结束的那个池写到哪；不结束一池的行是 -1。
+        #: Where to write the pool that ends at this row; -1 when no pool ends here.
         self.slot = torch.where(ends_pool, slot + pool % pools_per_page, -1)
-        #: 每行在尾部环里的位置。环正好一池长。
+        #: Each row's place in the tail ring, which is exactly one pool long.
         self.tail_slot = (request * pool_size + self.position % pool_size).to(torch.int32)
 
     def pool_cache(self, torch, dim):
@@ -66,7 +67,7 @@ class _IndexPages:
         keys, scales = runner._page_views(torch, cache, **page)
         generator = torch.Generator(device="cuda").manual_seed(0)
         runner._fill_random_pages(torch, keys, scales, generator=generator)
-        # SM100 的 kernel 要 4 个相同的 UE8M0 字节。
+        # The SM100 kernel wants 4 identical UE8M0 bytes.
         scales.view(torch.int32).copy_(ue8m0_x4(torch, scales))
         return Value(
             cache.view(torch.float8_e4m3fn),
@@ -77,7 +78,7 @@ class _IndexPages:
 
 
 def _check_pool_cache(operands, batch, dim):
-    """[请求, 最多多少池, key ‖ 4 个 scale 字节]；第二维由部署定，这里不核对。"""
+    """[requests, most pools, key ‖ 4 scale bytes]; the deployment sets dim 1, not checked here."""
     requests = len(batch.decode_contexts) + len(batch.prefill_chunks)
     cache = operands["pool_cache"]
     if (cache.shape[0], cache.shape[2], cache.dtype) != (requests, dim + 4, FP8):
@@ -99,19 +100,19 @@ def _position_bias(torch, pool_size, dim):
 
 
 def _split_heads(tensor, heads):
-    """[行, heads·宽] → [行, heads, 宽]。"""
+    """[rows, heads·width] → [rows, heads, width]."""
     return tensor.reshape(tensor.shape[0], heads, -1)
 
 
 def _launch_args(call, kind):
-    """复合 op 里一个 slot 的参数；要求只发射一次。"""
+    """Args of one slot of a composite op, which must launch only once."""
     (slot,) = (slot for slot in call.slots if slot.kind == kind)
     if len(slot.launches) != 1 or slot.repeat != 1:
         raise ProgramError(f"{kind} 发射 {len(slot.launches)} 次，适配器只支持一次")
     return slot.launches[0]
 
 
-# ───── 投影和量化 ─────
+# ───── Projections and quantization ─────
 
 
 @register
@@ -148,7 +149,7 @@ class QKvRmsNorm(Adapter):
 
 
 class _MlaBmm(Adapter):
-    """逐头的投影：一次 torch.bmm。"""
+    """Per-head projection: one torch.bmm."""
 
     kind = "batched_gemm"
 
@@ -238,7 +239,7 @@ class StaticFp8Quant(Adapter):
         return Launch(run)
 
 
-# ───── indexer：query、key、每头权重 ─────
+# ───── Indexer: query, key, head weights ─────
 
 
 @register
@@ -273,7 +274,7 @@ class HadamardFp8Quant(Adapter):
 
 
 class _TorchOp(Adapter):
-    """没有 L1 kind 的真实操作，用来替换占位；孤立列是空的。"""
+    """A real operation without an L1 kind that replaces a placeholder; no isolated time."""
 
     registered = False
 
@@ -299,7 +300,7 @@ class IndexerKeyNorm(_TorchOp):
         from vllm.models.glm5next.common.attention import _fused_indexer_k_norm
 
         dim = args["dim"]
-        # 不是 Parameter 时 inductor 编出另一种 reduction kernel，和引擎的不同。
+        # Without Parameter, inductor compiles a different reduction kernel from the engine's.
         weight = torch.nn.Parameter(torch.ones(dim, device="cuda"), requires_grad=False)
         bias = torch.nn.Parameter(torch.zeros(dim, device="cuda"), requires_grad=False)
 
@@ -334,7 +335,7 @@ class IndexerWeightScale(_TorchOp):
         return Launch(run)
 
 
-# ───── indexer：把 key 汇进 cache ─────
+# ───── Indexer: pool keys into the cache ─────
 
 
 @register
@@ -401,7 +402,7 @@ class PooledIndexCacheUpdate(Adapter):
 
 @register
 class PrefillPoolGather(_TorchOp):
-    """每个 prefill token 取出以它结尾的一池 key 和 gate score。"""
+    """For each prefill token, gather the pool of keys and gate scores that ends at it."""
 
     kind, backend = "prefill_pool_gather", "torch_index"
     supplies = ("取数的下标",)
@@ -522,11 +523,11 @@ class KpoolTailSeed(_TorchOp):
         return Launch(run, owned={"tail_cache": _tail_cache(torch, batch, pool, dim)})
 
 
-# ───── indexer：打分和 top-k ─────
+# ───── Indexer: score and top-k ─────
 
 
 def _pool_columns(call, args):
-    """打分的输出有几列：最长的上下文有几个池。"""
+    """Columns in the scoring output: the pools in the longest context."""
     return args["max_model_len"] // call.math["tokens_per_pool"]
 
 
@@ -719,12 +720,12 @@ class PrefillIndexer(Adapter):
 
 
 def _rows_of(batch, group):
-    """一次发射算的行：decode 在前、prefill 在后。"""
+    """Rows one launch computes: decode first, then prefill."""
     return slice(0, batch.decode_rows) if group == "decode" else slice(batch.decode_rows, None)
 
 
 def _partial(batch, group):
-    """批次里还有另一组行时，输出只有一部分。"""
+    """The output is partial when the batch also has rows of the other group."""
     if group == "decode":
         return DECODE_ONLY if batch.prefill_rows else None
     return PREFILL_ONLY if batch.decode_rows else None
@@ -737,7 +738,7 @@ def _positions(torch, batch, group):
 
 @register
 class PoolKeyGather(_TorchOp):
-    """把 prefill 请求的池 key 和 scale 从各页取成连续的两块。"""
+    """Gather the prefill request's pool keys and scales from pages into two contiguous buffers."""
 
     kind, backend = "pool_key_gather", "vllm_cuda"
     supplies = ("页表",)
@@ -788,7 +789,7 @@ class PoolIdsToInt64(_TorchOp):
     kind, backend = "pool_ids_to_int64", "torch"
 
     def check(self, args, operands):
-        # IR 里一个 int64 借两列 fp32 表示。
+        # The IR holds an int64 as two fp32 columns.
         rows, width = operands["input"].shape
         check_shapes(
             {"input": ((rows, width), FP32), "output": ((rows, 2 * width), FP32)}, operands
@@ -812,13 +813,13 @@ class PoolIdsToInt64(_TorchOp):
 
 @register
 class ExpandPools(_TorchOp):
-    """decode 行或 prefill 行选中的池展开成 token 下标，补上还没满的池。"""
+    """Expand the decode or prefill rows' selected pools into token indices, plus the open pool."""
 
     kind, backend = "expand_pools_and_append_tail", "vllm_glm5next"
     supplies = ("每行的长度（位置 + 1）",)
 
     def check(self, args, operands):
-        rows, columns = operands["pools"].shape  # int64 的池号，一个占两列
+        rows, columns = operands["pools"].shape  # int64 pool ids, two columns each
         width = columns // 2 * args["tokens_per_pool"] + args["tokens_per_pool"] - 1
         check_shapes({"pools": ((rows, columns), FP32), "output": ((rows, width), FP32)}, operands)
 
@@ -842,7 +843,7 @@ class ExpandPools(_TorchOp):
 
 @register
 class TokenIndicesClear(_TorchOp):
-    """稀疏 attention 读的下标缓冲：由它建，每次执行填满空位值。"""
+    """The index buffer the sparse attention reads: built here, cleared on every execution."""
 
     kind, backend = "token_indices_clear", "torch"
 
@@ -865,7 +866,7 @@ class TokenIndicesClear(_TorchOp):
 
 @register
 class TokenIndicesWrite(_TorchOp):
-    """展开的下标拷进缓冲里这组行的前几列。"""
+    """Copy the expanded indices into the first columns of this group's rows in the buffer."""
 
     kind, backend = "token_indices_write", "torch"
 
@@ -887,7 +888,7 @@ class TokenIndicesWrite(_TorchOp):
 
 @register
 class TokenIndicesCausalFill(_TorchOp):
-    """不打分时：每行写自己和之前的全部位置。一次执行发射四个 kernel。"""
+    """Without scoring, each row writes itself and all earlier positions. Launches four kernels."""
 
     kind, backend = "token_indices_causal_fill", "torch"
     supplies = ("每行的位置（int32；引擎里那次转换是 IR 的另一次发射）",)
@@ -912,7 +913,7 @@ class TokenIndicesCausalFill(_TorchOp):
         return Launch(run)
 
 
-# ───── 稀疏 attention ─────
+# ───── Sparse attention ─────
 
 
 def _aligned_bytes(size, alignment=256):
@@ -920,9 +921,9 @@ def _aligned_bytes(size, alignment=256):
 
 
 def _mla_page_table(torch, batch, block, columns=None):
-    """每个请求的页放在 MLA cache 的哪里，和总页数。
+    """Where each request's pages are in the MLA cache, and the total page count.
 
-    种子固定：写 cache 和读 cache 的适配器各建一份，内容相同。
+    The seed is fixed: the adapters that write and read the cache build the same table.
     """
     lengths = [*batch.decode_contexts, *(prefix + new for prefix, new in batch.prefill_chunks)]
     counts = [math.ceil(length / block) for length in lengths]
@@ -937,7 +938,7 @@ def _mla_page_table(torch, batch, block, columns=None):
 
 @register
 class MlaCacheAppend(Adapter):
-    """这一迭代的 latent KV 写进 cache；cache 由它建。"""
+    """Write this iteration's latent KV into the cache, which this adapter builds."""
 
     kind, backend = "mla_cache_append", "vllm_cuda"
     supplies = ("页表和每行写入的位置",)
@@ -959,7 +960,7 @@ class MlaCacheAppend(Adapter):
         args = only_launch(call)
         block, latent = args["block_size"], args["kv_lora_rank"]
         table, total_pages = _mla_page_table(torch, batch, block)
-        # 随机的历史：一页一页的标准正态，和孤立 runner 的取值相同；整块 cache 约 1 GiB，分批填。
+        # Random history: standard normal, as in the isolated runner; about 1 GiB, filled in chunks.
         generator = torch.Generator(device="cuda").manual_seed(1)
         cache = torch.empty((total_pages, block, latent), dtype=torch.float8_e4m3fn, device="cuda")
         for chunk in cache.split(4096):
@@ -1068,7 +1069,7 @@ class SparseMla(Adapter):
                 attend = functools.partial(attend, out=out)
                 counters = workspace_buffer("multi_cta_counters")
                 if counters is not None:
-                    # FlashInfer 要求进 kernel 时全是 0；声明里标了，拿到的已经清过。
+                    # FlashInfer needs zeros on entry; the declaration says so and it comes cleared.
                     attend = functools.partial(attend, multi_ctas_kv_counter_buffer=counters)
             operands = attention_runner._TrtllmFp8Operands(
                 query=query,

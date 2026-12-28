@@ -1,4 +1,5 @@
-//! Engram（n-gram 哈希表条件记忆）→ L1 `engram_lookup`（查分块 FP8 表、反量化）和 `engram_gate`（查到的 value 按门控写进残差流）。
+//! Engram (conditional memory in an n-gram hash table) → L1 `engram_lookup` (read the block-scaled FP8 table, dequantize) and `engram_gate`
+//! (write the values into the residual stream through a gate).
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{EngramLookupKernel, EngramLookupKernelConfig, EngramLookupKernelInput, EngramLookupSpec, EngramGateKernel, EngramGateKernelConfig, EngramGateKernelInput, EngramGateSpec};
@@ -7,20 +8,20 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 
-/// 一张 Engram 表在这个 rank 上的切片。
+/// This rank's shard of one Engram table.
 #[derive(Clone, Debug)]
 pub struct EngramTable {
     pub local_heads: u32,
     pub head_dim: u32,
     pub quant_block_size: u32,
     pub table_rows: u64,
-    /// 表放在哪（L1 的 `residency`，例如 host_uva）。
+    /// Where the table lives (L1's `residency`, e.g. host_uva).
     pub residency: &'static str,
     pub weight_dtype: DType,
 }
 
-/// 按哈希 ID 查表：每行 local_heads 个 head_dim 宽的条目，反量化成 bf16。返回 [rows, local_heads, head_dim]。
-/// 表不是 DSL 的张量（放在 host 内存里，不占显存）。
+/// Looks up hash ids: local_heads entries of width head_dim per row, dequantized to bf16. Returns [rows, local_heads, head_dim].
+/// The table is not a DSL tensor (it is in host memory and takes no GPU memory).
 pub fn engram_lookup(name: &str, hash_ids: Tensor, table: &EngramTable) -> Tensor {
     let ids_info = dsl::tensor_info(hash_ids);
     let description = EngramLookupOpDescription {
@@ -72,7 +73,8 @@ impl BuiltOp for BuiltEngramLookupOp {
     }
 }
 
-/// 门控写回：key_value 是每路残差流的 key 加一份 value（wkv 的输出），算出每路的门后原地加到 [rows, hc_mult, hidden] 的残差流上。
+/// Gated write-back: key_value is a key per residual stream plus one value (the wkv output); computes each stream's gate and adds in place
+/// to the residual stream [rows, hc_mult, hidden].
 pub fn engram_gate(name: &str, key_value: Tensor, residual_stream: Tensor, max_rows: u32) {
     let stream_info = dsl::tensor_info(residual_stream);
     let [_, hc_mult, hidden] = stream_info.shape.as_slice() else { panic!("{name}: 残差流应为 [rows, hc_mult, hidden]") };

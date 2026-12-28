@@ -1,11 +1,12 @@
-//! MLA 不走 latent 吸收的那条路：latent 展开成每头的 key 和 value，对 prefill 请求做稠密 attention（vLLM 的 `forward_mha`）。
+//! MLA without latent absorption (vLLM's `forward_mha`): latents expand into per-head keys and values for dense attention on prefill
+//! requests.
 //!
-//! - `dense_attention` → L1 `contiguous_varlen_attention`；
-//! - `gather_latent_cache` → L1 `mla_cache_gather_dequant`；
-//! - `merge_attention_states` → L1 `attention_state_merge`。
+//! - `dense_attention` → L1 `contiguous_varlen_attention`;
+//! - `gather_latent_cache` → L1 `mla_cache_gather_dequant`;
+//! - `merge_attention_states` → L1 `attention_state_merge`.
 //!
-//! 这三个 kind 还没有 profile.db 的行：选了这条路的部署建模会报错，不会按 0 ms 或别的 kernel 计价。
-//! 这里的行都是 prefill 行（[`RowCountSource::PrefillTokens`]）；没有 prefill 行的迭代要由调用者放在 `dsl::when` 里。
+//! These three kinds have no rows in profile.db yet: a deployment that takes this path gets an error, not 0 ms or another kernel's price.
+//! All rows here are prefill rows ([`RowCountSource::PrefillTokens`]); the caller must use `dsl::when` for iterations without any.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
@@ -19,18 +20,18 @@ use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::math::{DenseAttentionKeys, OpMath};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
 
-/// 这个 rank 的头和每头的宽度。
+/// This rank's heads and the width of each.
 #[derive(Clone, Debug)]
 pub struct DenseAttentionHeads {
     pub heads: Dim,
     pub key_dim: Dim,
     pub value_dim: Dim,
-    /// 一个请求最多多少个 key：kernel 的网格只铺到这里。
+    /// The most keys per request: the kernel's grid goes only this far.
     pub max_key_tokens: u32,
 }
 
-/// query 是 [PrefillTokens, heads·key_dim]；keys_and_values 每行是逐头的 key ‖ value（[行, heads·(key_dim + value_dim)]，行是新 token 或前文）。
-/// 返回 ([PrefillTokens, heads·value_dim], returns_lse 时的 logsumexp [PrefillTokens, heads] fp32)。
+/// query is [PrefillTokens, heads·key_dim]; each row of keys_and_values is key ‖ value per head ([rows, heads·(key_dim + value_dim)], rows
+/// being new tokens or the prefix). Returns ([PrefillTokens, heads·value_dim], logsumexp [PrefillTokens, heads] fp32 when returns_lse).
 pub fn dense_attention(name: &str, query: Tensor, keys_and_values: Tensor, heads: &DenseAttentionHeads, keys: DenseAttentionKeys, returns_lse: bool) -> (Tensor, Option<Tensor>) {
     let rows = Extent::BatchRows(RowCountSource::PrefillTokens);
     dsl::expect_shape(name, query, &[rows.clone(), Extent::Fixed(heads.heads.clone() * heads.key_dim.clone())]);
@@ -86,7 +87,7 @@ struct BuiltDenseAttentionOp {
 }
 
 impl BuiltDenseAttentionOp {
-    /// 一次发射算全部请求：总 query 数，和按 query 加权平均的 key 数（总的 query × key 不变）。
+    /// One launch for all requests: total queries, and the mean key count weighted by queries (keeping total query × key).
     fn input(&self, batch: &IterationBatch) -> ContiguousVarlenAttentionKernelInput {
         let requests = batch.prefill_chunk_pairs.iter().map(|&(prefix_tokens, appended_tokens)| match self.keys {
             DenseAttentionKeys::NewTokensCausal => (appended_tokens, appended_tokens),
@@ -106,7 +107,7 @@ impl BuiltOp for BuiltDenseAttentionOp {
     }
 }
 
-/// 前文的 latent [PrefillPrefixTokens, latent]，转成 output_dtype。cache 是 [Requests, 上下文上限, latent]。
+/// The prefix's latents [PrefillPrefixTokens, latent], converted to output_dtype. cache is [Requests, maximum context, latent].
 pub fn gather_latent_cache(name: &str, cache: Tensor, block_size: u32, cache_scale: f64, output_dtype: DType) -> Tensor {
     let op_description = GatherLatentCacheOpDescription {
         config: MlaCacheGatherDequantKernelConfig {
@@ -155,7 +156,7 @@ impl BuiltOp for BuiltGatherLatentCacheOp {
     }
 }
 
-/// 两次 [`dense_attention`] 的 (输出, logsumexp) 合成一次，写进 output 的 prefill 行。
+/// Merges the (output, logsumexp) of two [`dense_attention`] calls into output's prefill rows.
 pub fn merge_attention_states(name: &str, prefix: (Tensor, Tensor), suffix: (Tensor, Tensor), heads: &DenseAttentionHeads, output: Tensor) {
     let op_description = MergeAttentionStatesOpDescription {
         config: AttentionStateMergeKernelConfig {

@@ -1,5 +1,6 @@
-//! 子层前后带短卷积的两个融合 kernel：attention 前把 QKV 投影输出过短卷积、norm、写 KV → L1 `sconv_qkvr_prep`；
-//! 子层输出的 reduce-scatter + 短卷积 + all-gather + 残差加 + RMSNorm → L1 `rs_sconv_ag_residual_rms_norm`。
+//! Two fused kernels with short convolution around a sublayer. Before attention, the QKV projection output goes through short
+//! convolution, norm and the KV write → L1 `sconv_qkvr_prep`. On the sublayer output, reduce-scatter + short convolution +
+//! all-gather + residual add + RMSNorm → L1 `rs_sconv_ag_residual_rms_norm`.
 
 use crate::unison::dsl::Extent;
 use crate::timing::kernels::{
@@ -11,22 +12,23 @@ use crate::unison::dsl::{self, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 use crate::unison::op::{CommunicationGroup, VarlenAttentionHeads};
 
-/// 相对位置特征：每个 query 头 width 个数，覆盖 extent 个距离。
+/// Relative position features: `width` numbers per query head, covering `extent` distances.
 #[derive(Clone, Copy, Debug)]
 pub struct RelativeFeature {
     pub width: u32,
     pub extent: u32,
 }
 
-/// [`sconv_qkvr_prep`] 的输出。
+/// The outputs of [`sconv_qkvr_prep`].
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedQuery {
     pub query: Tensor,
     pub relative: Tensor,
 }
 
-/// 打包的 [rows, query + key + value + query_heads·relative.width] 过短卷积（历史在 conv_state）、QK norm，key/value 写进分页 KV cache，
-/// 一次发射。applies_log_scaling：query 再乘按上下文长度算的系数。
+/// Applies short convolution (history in conv_state) and QK norm to the packed [rows, query + key + value +
+/// query_heads·relative.width] and writes key/value to the paged KV cache, in one launch. applies_log_scaling: query is also
+/// multiplied by a factor computed from the context length.
 pub fn sconv_qkvr_prep(name: &str, packed: Tensor, conv_state: Tensor, heads: &VarlenAttentionHeads, relative: RelativeFeature, applies_log_scaling: bool,
     conv_kernel_size: u32, page_size: u32) -> PreparedQuery {
     let info = dsl::tensor_info(packed);
@@ -57,8 +59,9 @@ pub fn sconv_qkvr_prep(name: &str, packed: Tensor, conv_state: Tensor, heads: &V
     PreparedQuery { query: outputs[0], relative: outputs[1] }
 }
 
-/// 各 rank 的部分和 partial [rows, hidden] 在组内 reduce-scatter、过短卷积（历史在 conv_state）、all-gather，加进残差流 residual，
-/// 再过下一个子层的 RMSNorm，一次发射。shared 是同时加进去的第二份部分和（MoE 的常驻专家）。返回 (新的残差流, norm 后的激活)。
+/// Reduce-scatters the ranks' partial sums partial [rows, hidden] in the group, applies short convolution (history in
+/// conv_state), all-gathers, adds to residual and applies the next sublayer's RMSNorm, in one launch. shared is a second partial
+/// sum added along (MoE's always-on experts). Returns (new residual stream, normalized activation).
 pub fn rs_sconv_ag_residual_rms_norm(name: &str, partial: Tensor, shared: Option<Tensor>, residual: Tensor, conv_state: Tensor, norm_weight: Tensor,
     conv_kernel_size: u32, group: CommunicationGroup) -> (Tensor, Tensor) {
     let info = dsl::tensor_info(partial);

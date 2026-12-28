@@ -1,19 +1,19 @@
-//! 流水线并行的 prefill：层按顺序均分成 pp 段，每段一个 stage，每个 stage 录一个程序，跑在 dp 张卡上（DP attention + EP MoE，
-//! 与 DP 部署是同一份网络）。对应原 arch 的 `minimax_m4_ep_moe_dspark::pp`；排队、重叠和 stage 之间的传输由 stage worker 计。
+//! Pipeline-parallel prefill: the layers are split in order into pp even stages, each recorded as one program on dp GPUs (DP attention +
+//! EP MoE, the same network as the DP deployment). The stage worker prices queueing, overlap and the transfers between stages.
 
 use std::sync::Arc;
 
 use super::*;
 use crate::contract::kv_layout::PipelineKvShares;
 
-/// 一个 stage（或作为 [`Pipeline::whole`]，全部层在一次迭代里依次跑完）。
+/// One stage, or as [`Pipeline::whole`] all the layers, run in order in one iteration.
 pub struct PipelineModel {
     model: UnisonMinimaxM4Model,
     stage_count: u16,
     hidden_size: u32,
-    /// 整条流水线才有。
+    /// Only for the whole pipeline.
     weights: Option<WeightLayout>,
-    /// 树根的标签。analyzer 从它读出 stage 和层的范围（`analyzer/rust/src/optimality/pipeline.rs`）。
+    /// Label of the tree's root. The analyzer reads the stage and layer range from it (`analyzer/rust/src/optimality/pipeline.rs`).
     label: Option<String>,
 }
 
@@ -23,7 +23,7 @@ pub struct Pipeline {
     hidden_size: u32,
 }
 
-/// 层按顺序均分，多出来的给最前面的 stage。
+/// Splits the layers evenly in order; the first stages get the extra ones.
 fn split_layers(layer_count: u32, stage_count: u32) -> Vec<Range<u32>> {
     let mut start = 0;
     (0..stage_count)
@@ -34,7 +34,8 @@ fn split_layers(layer_count: u32, stage_count: u32) -> Vec<Range<u32>> {
         .collect()
 }
 
-/// 每层之后送 FFN 输出和它之前的残差给下一次加和 + norm；头两个本地 indexer 还要 x'_(j-1) 和 x'_j（报告式 6），后者就是残差。
+/// After each layer, the FFN output and the residual before it go to the next add + norm; the first two local indexers also need x'_(j-1)
+/// and x'_j (report eq. 6), and the latter is the residual.
 fn activation_bytes_per_token(hidden_size: u32) -> u64 {
     3 * 2 * u64::from(hidden_size)
 }
@@ -87,7 +88,7 @@ impl Pipeline {
         self.stages.iter().map(|stage| &stage.model.kv_cache_layout)
     }
 
-    /// 最紧的 stage 的 cache：多出来的层给最前面的 stage，所以是第 0 个。
+    /// The cache of the tightest stage: stage 0, since the first stages get the extra layers.
     pub fn pipeline_kv_cache_layout(&self) -> KvCacheLayout {
         self.stages[0].model.kv_cache_layout.clone()
     }
@@ -102,7 +103,7 @@ impl Pipeline {
 }
 
 impl PipelineModel {
-    /// 每个 attention rank 一组 prefill，各在 token 预算之内。
+    /// One prefill group per attention rank, each within the token budget.
     fn batch(&self, input: &UnifiedArchInput) -> Result<IterationBatch, String> {
         let parallel = &self.model.rules.parallel;
         for group in &input.groups {
@@ -149,7 +150,7 @@ impl IterwiseUnifiedModel for PipelineModel {
         self.weights.clone()
     }
 
-    /// 每个 rank 把自己的行送给下一个 stage 的同号 rank，各条链路同时传，行最多的 rank 决定时间。
+    /// Each rank sends its rows to the same rank of the next stage, all links at once; the rank with the most rows sets the time.
     fn pipeline_send_bytes(&self, batch: &UnifiedArchInput) -> Option<u64> {
         let batch = self.batch(batch).ok()?;
         let rows = batch.rank_batches.iter().map(|group| group.padded_token_count).max()?;

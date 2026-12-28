@@ -1,5 +1,5 @@
-//! 对照手写 arch：两边用同一份专家需求和部署参数构建，同一批次各算一次，规则见 `arch_comparison`（执行的 kernel 逐位相同，次数相同，
-//! 没执行的 slot 记的 Input 也相同）。
+//! Tests against the golden. Both models are built from the same expert demand and deployment parameters and evaluate the same batches.
+//! By the rules in `arch_comparison`, the kernels that run match bit for bit and in count, and slots that did not run log the same Input.
 
 use crate::arch::build::dflash2_draft_resolved;
 use crate::arch_selector::routing::resolve_routing_source;
@@ -27,17 +27,17 @@ pub(super) fn model_cfg() -> Glm52ModelCfg {
     Glm52ModelCfg::from_json(&config_file("glm52_nvfp4.json")).unwrap()
 }
 
-/// 部署的专家路由证据。
+/// The deployment's expert routing evidence.
 #[derive(Clone, Copy)]
 pub(super) enum Routing {
     Popularity(&'static str),
     Corpus(&'static str),
-    /// 没有 capture 时：只比结构。
+    /// No capture: only the structure is compared.
     Uniform,
 }
 
 impl Routing {
-    /// layers 是 75 个主体 sparse 层加 MTP 层里的一段；group_size 是每个请求连续的行数。规则同 `arch::build` 的 `ExpertDemandSource`。
+    /// layers is a range of the 75 sparse body layers plus the MTP layer; group_size is the consecutive rows per request.
     pub(super) fn demand(self, layers: std::ops::Range<usize>, group_size: u32, rank_count: u16) -> ExpertDemand {
         let (kind, path) = match self {
             Routing::Corpus(path) => return ExpertDemand::corpus(&hub_file(&format!("{SNAPSHOT}/{path}")), group_size, layers).unwrap(),
@@ -53,7 +53,7 @@ fn parallel(rank_count: u16, max_model_len: u32) -> Glm52VllmNvfp4DsaMoeParallel
     Glm52VllmNvfp4DsaMoeParallel { ep_size: rank_count, nvl_num_gpu: rank_count, max_model_len, gpu_name: GPU.to_string() }
 }
 
-// ───────────────────────── 不投机 ─────────────────────────
+// ───────────────────────── Without speculation ─────────────────────────
 
 pub(super) const POPULARITY_LONG: &str = "glm52_nvfp4/vllm/c32_long/capture/20260824/popularity.json";
 pub(super) const POPULARITY_DIVERSE: &str = "glm52_nvfp4/vllm/diverse_100/capture/20260830/popularity.json";
@@ -108,7 +108,7 @@ fn tensor_parallel_indexer_launches_match_original() {
     golden.finish();
 }
 
-/// 纯 decode、纯 prefill、混合、一个 token 的短 append、all-reduce 融合上限和共享专家阈值两侧。
+/// Decode only, prefill only, mixed, one-token appends, both sides of the all-reduce fusion limit and the shared-expert threshold.
 pub(super) fn batches(max_model_len: u32) -> Vec<(&'static str, crate::contract::ArchGroupInput)> {
     let context = |value: u32| value.min(max_model_len);
     let decode = |count: u32| contexts(count, 3_000).into_iter().map(context).collect::<Vec<_>>();
@@ -152,7 +152,7 @@ fn tensor_parallel_metrics_match_original() {
     golden.finish();
 }
 
-// ───────────────────────── MTP 投机 ─────────────────────────
+// ───────────────────────── MTP speculation ─────────────────────────
 
 const MTP_POPULARITY: &str = "glm52_nvfp4/vllm_mtp_k5/diverse_100/capture/20260922/popularity.json";
 const MTP_POPULARITY_EARLIER: &str = "glm52_nvfp4/vllm_mtp_k5/diverse_100/capture/20260902/popularity.json";
@@ -174,7 +174,7 @@ fn build_speculative(rank_count: u16, max_model_len: u32, draft_tokens: u32, mod
     (before, tensor_parallel::build_speculative("glm".to_string(), &model, &parallel, &body, &mtp, LayerFolding::AllIdentical, bridge).unwrap())
 }
 
-/// 一个组的投机输入。decodes 是 (上下文, verify 行数)。
+/// One group's speculative input. decodes is (context, verify rows).
 pub(super) fn speculative_group(prefill_chunk_pairs: &[(u32, u32)], decodes: &[(u32, u32)]) -> SpeculativeArchGroupInput {
     let prefill_tokens: u32 = prefill_chunk_pairs.iter().map(|&(_, appended)| appended).sum();
     let decode_tokens: u32 = decodes.iter().map(|&(_, rows)| rows).sum();
@@ -192,7 +192,7 @@ pub(super) fn speculative_iteration(draft_tokens: u32, groups: Vec<SpeculativeAr
     SpeculativeArchInput { draft_tokens, tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups, ..Default::default() }
 }
 
-/// 同 [`batches`]，每个 decode 请求 width 行；另加被 max_model_len 裁短的 verify。
+/// As [`batches`], with width rows per decode request, plus verify requests shortened by max_model_len.
 pub(super) fn speculative_batches(max_model_len: u32, width: u32) -> Vec<(&'static str, SpeculativeArchGroupInput)> {
     let decode = |count: u32| contexts(count, 3_000).into_iter().map(|context| (context.min(max_model_len - 1), width)).collect::<Vec<_>>();
     let mut batches = vec![
@@ -265,7 +265,7 @@ fn mtp_metrics_match_original() {
     golden.finish();
 }
 
-// ───────────────────────── 输入检查和耗时 ─────────────────────────
+// ───────────────────────── Input checks and timing ─────────────────────────
 
 #[test]
 fn rejects_the_same_inputs() {
@@ -286,7 +286,7 @@ fn rejects_the_same_inputs() {
     golden.original_answer("check_input", accepted(&inputs, |input| SpeculativeUnifiedModel::check_input(&before, input)));
     golden.check_answer("check_input", accepted(&inputs, |input| SpeculativeUnifiedModel::check_input(&after, input)));
     golden.finish();
-    // 有意的差别：空迭代原 arch 收下、全部写零，DSL 版拒绝（TP 只有一个组，没有要跟着跑的空 rank）。
+    // An empty iteration is rejected: TP has a single group, so no empty rank has to run along.
     assert!(SpeculativeUnifiedModel::check_input(&after, &speculative_iteration(5, vec![speculative_group(&[], &[])])).is_err());
 }
 

@@ -1,15 +1,19 @@
-//! Kimi-K3.1-Pro（NVFP4）+ DSpark 投机解码：TP attention × DP 组 × EP MoE，`arch/kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark.rs`
-//! 的 DSL 版本，建模逐项照搬（vLLM 源码和 capture 出处见原 arch 的文档）。
+//! Kimi-K3.1-Pro (NVFP4) with DSpark speculation in the vLLM Kimi-K3 fork: TP attention × DP groups × EP MoE.
 //!
-//! 同一批 token 有几种 rank 划分，每种是一份 named batch（[`batch`] 由部署算好），forward 只写在哪份上跑：
-//! - 整个迭代的批次：attention 之外一个 GPU 上的行（序列并行时是 DP 组的行再按 TP 切开）；
-//! - [`batch::ATTENTION_GROUPS`]：每个 DP 组一份，attention 和 lm_head 用；
-//! - [`batch::TENSOR_PARALLEL_RANKS`]：一个 DP 组内每个 TP rank 一份，序列并行的 all-gather / reduce-scatter 用；
-//! - [`batch::EXPERT_RANKS`]：每个 EP rank（全部 GPU）一份，MoE 的 dispatch、experts、combine 用；
-//! - [`batch::DRAFT`]：每个 DP 组一份 draft 批次，行数是 请求数 × draft 块长。
+//! The same tokens are split over ranks in several ways, each a named batch that [`batch`] builds; `forward` says which one it runs on:
+//! - the iteration's own batch: one GPU's rows outside attention (with sequence parallelism, a DP group's rows split again over TP);
+//! - [`batch::ATTENTION_GROUPS`]: one per DP group, for attention and lm_head;
+//! - [`batch::TENSOR_PARALLEL_RANKS`]: one per TP rank of a DP group, for the all-gather / reduce-scatter of sequence parallelism;
+//! - [`batch::EXPERT_RANKS`]: one per EP rank (every GPU), for the MoE's dispatch, experts and combine;
+//! - [`batch::DRAFT`]: one draft batch per DP group, with requests × draft block length rows.
 //!
-//! 两种部署：dp = 1 是纯 TP（子层末尾 all-reduce，MoE 在 fused kernel 里路由）；dp > 1 是序列并行（进出 attention 换分片，
-//! MoE 走 EP 的 all-gather / reduce-scatter，共享专家在每个 GPU 上是完整一份）。
+//! dp = 1 (GB200 NVL72, TP16) is TP only: sublayers end in an all-reduce, and the fused MoE kernel does the routing. dp > 1 (two B200
+//! nodes, TP8 × DP2, `--all2all-backend allgather_reducescatter`) is sequence parallel: rows are gathered before attention and scattered
+//! after it, the MoE uses the EP all-gather / reduce-scatter, and every GPU has the whole shared experts.
+//!
+//! Stand-ins: the MXFP4 indexer scores are priced from the rows of an fp8 query (`deepgemm_fp8`), the packed prefill convolution from
+//! `causal_conv1d_fn`, SiTU from `silu_and_mul`; the attention residual and the glue copies are byte placeholders. The prefill path's
+//! fused o_proj GEMM + all-reduce is priced as a GEMM, then an all-reduce. The RecoverSSM commit is not modeled.
 
 mod batch;
 pub mod config;

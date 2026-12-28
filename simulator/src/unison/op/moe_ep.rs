@@ -1,13 +1,13 @@
-//! DP attention + EP MoE 的跨 rank 段：dispatch → L1 `moe_ep_all_gather`（FP8）或 `moe_ep_quantized_all_gather`（NVFP4），
-//! combine → L1 `moe_ep_reduce_scatter`，收齐 token 之后一个 EP rank 的 routed experts → L1 `nvfp4_fused_moe`，
-//! NVFP4 dispatch 之前每个 DP rank 的 grouped top-k → L1 `elementwise`。
+//! The cross-rank part of DP attention + EP MoE: dispatch → L1 `moe_ep_all_gather` (FP8) or `moe_ep_quantized_all_gather`
+//! (NVFP4); combine → L1 `moe_ep_reduce_scatter`; one EP rank's routed experts on the gathered tokens → L1 `nvfp4_fused_moe`;
+//! each DP rank's grouped top-k before an NVFP4 dispatch → L1 `elementwise`.
 //!
-//! vLLM 的 `allgather_reducescatter` 后端（`prepare_finalize/naive_dp_ep.py`）：每个 DP rank 量化自己的 token，
-//! all_gatherv 把各 rank 的激活（FP8 连同 router logits，NVFP4 连同选好的 top-k）收到每个 rank，每个 EP rank 对
-//! 收齐的全部 token 跑 fused MoE，reduce_scatterv 把 bf16 输出求和、按 rank 还回去。
+//! This is vLLM's `allgather_reducescatter` backend (`prepare_finalize/naive_dp_ep.py`): each DP rank quantizes its own tokens; all_gatherv
+//! brings all ranks' activations (with router logits for FP8, with the selected top-k for NVFP4) to every rank; each EP rank runs the fused
+//! MoE on all gathered tokens; reduce_scatterv sums the bf16 outputs and returns them by rank.
 //!
-//! 通信按各 rank 的 token 数计价（ragged）：Input 是 `IterationBatch::rank_batches` 里每个 rank 的行数，所以这些签名
-//! 要在 `dsl::per_rank_with_local_batch` 之外调用（在整个迭代的批次上求值）。
+//! Communication is priced by each rank's token count (ragged): the Input is every rank's row count in `IterationBatch::rank_batches`,
+//! so call these signatures outside `dsl::per_rank_with_local_batch` (they are evaluated on the whole iteration's batch).
 
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
@@ -28,28 +28,29 @@ use crate::unison::op::{ExpertRouting, ExpertWeights};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
 use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 
-/// 各自持有不同行的一组 rank（EP 的 DP rank，或者按行切开残差流的 TP rank）：rank 数、互联、profile 的 token 网格上限
-/// （所有 rank 合计）。部署决定。
+/// Ranks that hold different rows (EP's DP ranks, or TP ranks that split the residual stream by row): rank count, fabric, and the
+/// upper bound of the profile's token grid (summed over ranks). Set by the deployment.
 #[derive(Clone, Debug)]
 pub struct ExpertParallelGroup {
     pub rank_count: u32,
     pub fabric: Fabric,
     pub max_total_tokens: u32,
-    /// 网格之外另测的合计行数（例如每个 CUDA graph 捕获尺寸对应的合计），等分到各 rank。没有就留空。
+    /// Total row counts measured in addition to the grid (such as the total for each CUDA graph capture size), split evenly over
+    /// ranks; empty if none.
     pub extra_total_tokens: Vec<u32>,
-    /// 一次发射里一个 rank 最多多少行；超过就分几次发，每次各 rank 均分（见 [`RowsPerRank`](crate::unison::op::RowsPerRank)）。
-    /// None 不分。只有按行收发的 op 看它。
+    /// The most rows one rank can have in a launch; above it there are several launches, each rank's rows split evenly over them (see
+    /// [`RowsPerRank`](crate::unison::op::RowsPerRank)). None does not split. Only ops that send and receive by row read it.
     pub max_rank_tokens_per_launch: Option<u32>,
 }
 
 impl ExpertParallelGroup {
-    /// 只用标准网格、每次通信一次发射。
+    /// Only the standard grid, with one launch per communication.
     pub fn new(rank_count: u32, fabric: Fabric, max_total_tokens: u32) -> Self {
         ExpertParallelGroup { rank_count, fabric, max_total_tokens, extra_total_tokens: Vec::new(), max_rank_tokens_per_launch: None }
     }
 }
 
-/// 各 rank 的 Input 行数必须是同一个符号（每个 rank 一份张量，形状相同）。
+/// All ranks' row counts must be the same symbol (one tensor per rank, with equal shapes).
 fn rank_rows(name: &str, per_rank: &[Tensor], group: &ExpertParallelGroup) -> RowCountSource {
     assert_eq!(per_rank.len(), group.rank_count as usize, "{name}: 每个 DP rank 一个张量");
     let row_count_source = dsl::tensor_info(per_rank[0]).row_count_source();
@@ -66,7 +67,7 @@ fn per_rank_tokens(batch: &IterationBatch, row_count_source: RowCountSource) -> 
     }
 }
 
-/// 收齐后的张量：[GatheredTokens, 宽]。
+/// A gathered tensor: [GatheredTokens, width].
 fn gathered_output(name: String, like: Tensor) -> NewOutput {
     let like_info = dsl::tensor_info(like);
     let mut shape = like_info.shape.clone();
@@ -74,10 +75,10 @@ fn gathered_output(name: String, like: Tensor) -> NewOutput {
     NewOutput { name, shape, dtype: like_info.dtype }
 }
 
-// ───────────────────────── dispatch：FP8 ─────────────────────────
+// ───────────────────────── Dispatch: FP8 ─────────────────────────
 
-/// FP8 dispatch：每个 rank 的 FP8 激活 [rows, hidden]（每 128 个元素一个 fp32 scale，L1 kind 自己计入）和 fp32 router
-/// logits [rows, experts] 收到每个 rank。返回 (收齐的激活, 收齐的 logits)，都是 [GatheredTokens, …]。
+/// FP8 dispatch: brings every rank's FP8 activations [rows, hidden] (one fp32 scale per 128 elements, counted by the L1 kind) and
+/// fp32 router logits [rows, experts] to every rank. Returns (gathered activations, gathered logits), both [GatheredTokens, …].
 pub fn moe_ep_all_gather(name: &str, activations: &[Tensor], router_logits: &[Tensor], group: &ExpertParallelGroup) -> (Tensor, Tensor) {
     let row_count_source = rank_rows(name, activations, group);
     assert_eq!(rank_rows(name, router_logits, group), row_count_source, "{name}: 激活和 logits 的行数不同");
@@ -136,10 +137,10 @@ impl BuiltOp for BuiltMoeEpAllGatherOp {
     }
 }
 
-// ───────────────────────── dispatch：NVFP4 ─────────────────────────
+// ───────────────────────── Dispatch: NVFP4 ─────────────────────────
 
-/// NVFP4 dispatch：每个 rank 的 packed NVFP4 激活 [rows, hidden]（E4M3 group scale 由 L1 kind 计入）和预先选好的
-/// top-k 权重、ID [rows, top_k] 收到每个 rank。返回 (收齐的激活, 收齐的 top-k 权重, 收齐的 top-k ID)。
+/// NVFP4 dispatch: brings every rank's packed NVFP4 activations [rows, hidden] (E4M3 group scales are counted by the L1 kind) and selected
+/// top-k weights and IDs [rows, top_k] to every rank. Returns (gathered activations, gathered top-k weights, gathered top-k IDs).
 pub fn moe_ep_quantized_all_gather(name: &str, activations: &[Tensor], topk_weights: &[Tensor], topk_ids: &[Tensor],
     group: &ExpertParallelGroup) -> (Tensor, Tensor, Tensor) {
     let row_count_source = rank_rows(name, activations, group);
@@ -208,9 +209,9 @@ impl BuiltOp for BuiltMoeEpQuantizedAllGatherOp {
 
 // ───────────────────────── combine ─────────────────────────
 
-/// combine：每个 EP rank 对收齐 token 的部分输出 [GatheredTokens, hidden] 求和，按 DP rank 切回去。
-/// 返回每个 DP rank 的输出 [rank_row_count_source, hidden]（rank_row_count_source 是 dispatch 前各 rank 的行数符号，各取自己批次上的）。
-/// 和 [`row_reduce_scatter`](crate::unison::op::row_reduce_scatter) 是同一次发射，那边只写出一个 rank 的行。
+/// Combine: sums the EP ranks' partial outputs on the gathered tokens [GatheredTokens, hidden] and splits them back by DP rank.
+/// Returns each DP rank's output [rank_row_count_source, hidden] (the ranks' row count symbol before dispatch, resolved on each rank's
+/// own batch). The same launch as [`row_reduce_scatter`](crate::unison::op::row_reduce_scatter), which returns only one rank's rows.
 pub fn moe_ep_reduce_scatter(name: &str, partial_outputs: &[Tensor], rank_row_count_source: RowCountSource, group: &ExpertParallelGroup) -> Vec<Tensor> {
     let partial_info = dsl::tensor_info(partial_outputs[0]);
     assert_eq!(partial_info.row_count_source(), RowCountSource::GatheredTokens, "{name}: 部分输出应为收齐的行");
@@ -238,18 +239,19 @@ pub fn moe_ep_reduce_scatter(name: &str, partial_outputs: &[Tensor], rank_row_co
     dsl::record_op(name, Box::new(op_description), partial_outputs.to_vec(), outputs, vec![])
 }
 
-// ───────────────────────── 收齐之后的 routed experts ─────────────────────────
+// ───────────────────────── Routed experts on the gathered tokens ─────────────────────────
 
-/// 一个 EP rank 对收齐的全部 token 跑 fused MoE。quantized 是收齐的量化激活 [GatheredTokens, hidden]
-/// （group_size 是它的量化组宽），activation_dtype 是量化前激活的 dtype（L1 config 的 input_dtype），
-/// routing_inputs 是收齐的路由：FP8 是 router logits [GatheredTokens, experts]（kernel 里做路由），NVFP4 是
-/// 预先选好的 top-k 权重和 ID，各 [GatheredTokens, top_k]（backend 是吃现成路由的 `*_routed_*`）。输出 [GatheredTokens, hidden]。
+/// One EP rank's fused MoE on all gathered tokens. quantized is the gathered quantized activation [GatheredTokens, hidden] with group
+/// width group_size; activation_dtype is the dtype before quantization (the L1 config's input_dtype). routing_inputs is the gathered
+/// routing: router logits [GatheredTokens, experts] for FP8 (the kernel routes), or the selected top-k weights and IDs, each
+/// [GatheredTokens, top_k], for NVFP4 (the `*_routed_*` backends, which take finished routing). Output [GatheredTokens, hidden].
 ///
-/// 和 [`fused_moe`](crate::unison::op::fused_moe) 同一个 L1 kind；不同在于输入是收齐的行、input_dtype 显式给出。
+/// The same L1 kind as [`fused_moe`](crate::unison::op::fused_moe), but on gathered rows and with an explicit input_dtype.
 pub fn gathered_fused_moe(name: &str, quantized: Tensor, activation_dtype: DType, group_size: u32, routing_inputs: &[Tensor],
     weights: ExpertWeights, routing: &ExpertRouting, rank_by_load: u32) -> Tensor {
     let quantized_info = dsl::tensor_info(quantized);
-    // 收齐的行里只有一部分真的路由（补齐的行 ID 为 −1）时，调用方用 `dsl::view_with_rows` 换成那个行数。
+    // When only some gathered rows are really routed (padding rows have ID −1), the caller switches to that row count with
+    // `dsl::view_with_rows`.
     let row_count_source = quantized_info.row_count_source();
     let hidden = quantized_info.last_fixed_dimension().clone();
     let gate_up_info = dsl::tensor_info(weights.gate_up);
@@ -336,11 +338,11 @@ impl BuiltOp for BuiltGatheredFusedMoeOp {
     }
 }
 
-// ───────────────────────── NVFP4 dispatch 前的 top-k ─────────────────────────
+// ───────────────────────── Top-k before NVFP4 dispatch ─────────────────────────
 
-/// vLLM 的 grouped top-k（`moe_runner.py`）：每 token 读 fp32 router logits 和 fp32 的 e_score_correction bias
-/// （triton kernel 每个 token 读一遍 bias，按每 token 计），写 top_k 个 fp32 权重和 int32 ID。
-/// 返回 (top-k 权重, top-k ID)，都是 [rows, top_k]；ID 借 Fp32 表示每个 4 字节（Sim 的 DType 没有 int32）。
+/// vLLM's grouped top-k (`moe_runner.py`): per token it reads fp32 router logits and the fp32 e_score_correction bias (the triton
+/// kernel reads the bias once per token, so it is counted per token) and writes top_k fp32 weights and int32 IDs. Returns (top-k
+/// weights, top-k IDs), both [rows, top_k]; IDs are held as Fp32 for their 4 bytes (the Sim's DType has no int32).
 pub fn grouped_topk_select(name: &str, router_logits: Tensor, score_bias: Tensor, routing: &ExpertRouting) -> (Tensor, Tensor) {
     let top_k = Dim::param("top_k", routing.top_k);
     let logits_info = dsl::tensor_info(router_logits);

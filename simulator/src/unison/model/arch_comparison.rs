@@ -1,8 +1,8 @@
-//! 对照手写 arch 的测试工具。
+//! Test tools for checking a model against its golden file ([`golden`](super::golden)).
 //!
-//! 两边各把一次迭代的 slot 汇总成“同一个 kernel、同样的 Input、同样的结果（逐位）算了几次”的表，两张表都必须和 golden 文件
-//! （[`golden`](super::golden)）里手写 arch 的表完全相同；再比总和（f64 汇总差 ≤1e-13，f32 汇总只差在舍入范围内：相加顺序和
-//! 折叠方式不同）。slot 的名字和先后不要求相同。
+//! An iteration's slots are summarized as a table of how many times each (kernel, Input, bit-exact result) is computed, which must equal
+//! the golden's table. Totals are compared too: f64 sums within 1e-13, f32 sums within rounding, since the order of addition and the
+//! folding differ. Slot names and order may differ.
 
 use std::time::Instant;
 
@@ -13,7 +13,7 @@ use crate::unison::model::golden::Golden;
 use crate::unison::model::iterwise::UnisonIterwiseModel;
 use crate::timing::{CostManifest, CostNode, CostTree, CoverageFlags, FlatCostNode, LeafMetrics, PerfApiBridge, SlotInput};
 
-/// 一边的一次求值。
+/// One side's evaluation.
 pub struct Evaluated {
     pub tree: CostTree,
     pub slots: Vec<LeafMetrics>,
@@ -22,7 +22,7 @@ pub struct Evaluated {
 }
 
 impl Evaluated {
-    /// eval(slots, scratch, inputs) 是带 Input 的求值。
+    /// eval(slots, scratch, inputs) evaluates with Inputs.
     pub fn new(tree: CostTree, eval: impl FnOnce(&mut Vec<LeafMetrics>, &mut Vec<LeafMetrics>, &mut Vec<SlotInput>) -> LeafMetrics) -> Self {
         let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
         let total = eval(&mut slots, &mut scratch, &mut inputs);
@@ -118,12 +118,12 @@ pub fn accepted<Input: std::fmt::Debug>(inputs: &[Input], check_input: impl Fn(&
     inputs.iter().map(|input| (format!("{input:?}"), Value::Bool(check_input(input).is_ok()))).collect::<serde_json::Map<_, _>>().into()
 }
 
-/// [`accepted`] with the reason of each rejection, for a program that gives the original's own.
+/// [`accepted`] with the reason of each rejection, for a program that gives the same reasons.
 pub fn accepted_or_why<Input: std::fmt::Debug>(inputs: &[Input], check_input: impl Fn(&Input) -> Result<(), String>) -> Value {
     inputs.iter().map(|input| (format!("{input:?}"), check_input(input).err().map_or(Value::Bool(true), Value::String))).collect::<serde_json::Map<_, _>>().into()
 }
 
-/// 一个部署的两边：手写 arch 和 DSL 版。
+/// Both sides of one deployment: `before`, which records the golden, and the DSL's `after`.
 pub struct ComparedDeployment {
     pub name: String,
     pub before: Box<dyn IterwiseUnifiedModel>,
@@ -136,7 +136,7 @@ impl ComparedDeployment {
         ComparedDeployment { name: name.to_string(), before: Box::new(before), before_tree, after }
     }
 
-    /// kernel（kind、config、次数）、KV 布局和部署事实相同。
+    /// Same kernels (kind, config, count), KV layout and deployment facts.
     pub fn assert_same_structure(&self, golden: &mut Golden) {
         golden.original_kernels(&self.name, &self.before_tree);
         golden.check_kernels(&self.name, self.after.forward.tree());
@@ -144,7 +144,7 @@ impl ComparedDeployment {
         golden.check_answer(&self.name, iterwise_answers(&self.after));
     }
 
-    /// 每个批次的 kernel 逐位相同；没执行的 slot 记的 Input 也相同。
+    /// Bit-exact kernels for every batch; the Inputs recorded for slots that did not run match too.
     pub fn assert_same_metrics(&self, golden: &mut Golden, batches: &[(&str, Vec<ArchGroupInput>)]) {
         for (batch_name, groups) in batches {
             let batch = self.batch(groups);
@@ -154,7 +154,7 @@ impl ComparedDeployment {
         }
     }
 
-    /// 单组部署：两边拒绝同样的坏输入。
+    /// Single-group deployments: both sides reject the same bad inputs.
     pub fn assert_same_rejections(&self, golden: &mut Golden, max_model_len: u32) {
         let good = group(&[(0, 5)], &[9]);
         let wrong_total = ArchGroupInput { batch_tokens: 7, ..good.clone() };
@@ -181,7 +181,7 @@ impl ComparedDeployment {
         }
     }
 
-    /// 只有一个组的部署没有源 rank（有的 arch 要求这一项为空）。
+    /// A deployment with one group has no source ranks (some models require the field to be empty).
     pub fn batch(&self, groups: &[ArchGroupInput]) -> UnifiedArchInput {
         let mut batch = iteration(self.before.num_attn_dp_groups(), groups);
         if batch.groups.len() == 1 {
@@ -191,19 +191,19 @@ impl ComparedDeployment {
     }
 }
 
-/// `simulator/model/config/` 下的模型配置。
+/// A model config under `simulator/model/config/`.
 pub fn config_file(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config").join(name)
 }
 
-/// workload 数据集在本地 HF 缓存里的文件（`snapshot/路径`；`hf://` 由 launcher 解析，这里直接读缓存）。
+/// A workload dataset file in the local HF cache (`snapshot/path`; the launcher resolves `hf://`, this reads the cache directly).
 pub fn hub_file(path: &str) -> String {
     let hub_cache = std::env::var("HF_HUB_CACHE").or_else(|_| std::env::var("HF_HOME").map(|home| format!("{home}/hub")))
         .unwrap_or_else(|_| format!("{}/.cache/huggingface/hub", std::env::var("HOME").unwrap()));
     format!("{hub_cache}/datasets--UW-SyFI--servingstudio-workload/snapshots/{path}")
 }
 
-/// build 在 profile.db 里缺的行（只数不测）："kind 缺/总"。
+/// Rows `build` lacks in profile.db (counted, not measured): "kind missing/total".
 pub fn missing_profile_rows(build: impl FnOnce(&PerfApiBridge)) -> Vec<String> {
     let bridge = PerfApiBridge::new().unwrap();
     bridge.enable_dry_run();
@@ -214,7 +214,8 @@ pub fn missing_profile_rows(build: impl FnOnce(&PerfApiBridge)) -> Vec<String> {
     missing
 }
 
-/// 对照用的 bridge：profile 行齐全时查库；缺行时不查库，只逐 slot 比较执行了哪些 kernel、Input 和次数，并打印缺哪些。
+/// Bridge for a comparison: queries profile.db if it has every row. Otherwise it compares only which kernels run, their Inputs and counts,
+/// and prints the missing rows.
 pub fn comparison_bridge(deployment: &str, build: impl FnOnce(&PerfApiBridge)) -> PerfApiBridge {
     let missing = missing_profile_rows(build);
     if missing.is_empty() {
@@ -233,12 +234,12 @@ pub fn priced_or_structure<Sides>(deployment: &str, bridge: &PerfApiBridge, buil
     })
 }
 
-/// 每次求值的中位数时间（us），--release 下跑。
+/// Median time of one evaluation (us); run with --release.
 pub fn median_eval_us(model: &dyn IterwiseUnifiedModel, batch: &UnifiedArchInput) -> f64 {
     median_us(|slots, scratch| model.eval_iter(batch, slots, scratch))
 }
 
-/// 同 [`median_eval_us`]，求值由 eval 给（投机的模型走另一个入口）。
+/// [`median_eval_us`] with the evaluation given by `eval` (speculative models have another entry point).
 pub fn median_us(eval: impl Fn(&mut Vec<LeafMetrics>, &mut Vec<LeafMetrics>) -> LeafMetrics) -> f64 {
     let (mut slots, mut scratch) = (Vec::new(), Vec::new());
     let mut samples: Vec<f64> = (0..4001).map(|_| {
@@ -250,7 +251,7 @@ pub fn median_us(eval: impl Fn(&mut Vec<LeafMetrics>, &mut Vec<LeafMetrics>) -> 
     samples[samples.len() / 2]
 }
 
-/// 一个组的迭代输入。
+/// One group's iteration input.
 pub fn group(prefill_chunk_pairs: &[(u32, u32)], decode_kv_lens: &[u32]) -> ArchGroupInput {
     let prefill_tokens: u32 = prefill_chunk_pairs.iter().map(|&(_, appended_tokens)| appended_tokens).sum();
     let decode_tokens = decode_kv_lens.len() as u32;
@@ -264,22 +265,22 @@ pub fn group(prefill_chunk_pairs: &[(u32, u32)], decode_kv_lens: &[u32]) -> Arch
     }
 }
 
-/// 一次迭代：groups 循环铺满 group_count 个组。
+/// One iteration: `groups` repeat to fill group_count groups.
 pub fn iteration(group_count: u16, groups: &[ArchGroupInput]) -> UnifiedArchInput {
     let groups: Vec<_> = (0..usize::from(group_count)).map(|index| groups[index % groups.len()].clone()).collect();
     UnifiedArchInput { tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups, redistributed_prefix_tokens: Vec::new(), back_pass: None }
 }
 
-/// count 个 decode 请求的上下文长度，各不相同。
+/// Context lengths of `count` decode requests, all different.
 pub fn contexts(count: u32, first: u32) -> Vec<u32> {
     (0..count).map(|index| first + 397 * index % 30_000).collect()
 }
 
-/// 每个 slot 在一次迭代里算几次：外层所有 Scale 的乘积。
+/// How many times an iteration computes each slot: the product of its outer Scales.
 pub fn slot_multipliers(tree: &CostTree) -> Vec<u64> {
     fn walk(node: &CostNode, factor: u64, multipliers: &mut [u64]) {
         match node {
-            // 同一个 slot 可以出现在树的几处（原 arch 的余数层复用 slot），次数相加。
+            // A slot can appear in several places in the tree (remainder layers reuse slots); its counts add up.
             CostNode::Leaf(slot) => multipliers[*slot] += factor,
             CostNode::Sum(children) | CostNode::Max { children, .. } | CostNode::Parallel { children, .. } => children.iter().for_each(|child| walk(child, factor, multipliers)),
             CostNode::Scale { n, child } => walk(child, factor * u64::from(*n), multipliers),
@@ -291,7 +292,7 @@ pub fn slot_multipliers(tree: &CostTree) -> Vec<u64> {
     multipliers
 }
 
-/// manifest 里的 Dim 是 {value, expression, bindings}：只留值。
+/// A Dim in the manifest is {value, expression, bindings}: keep only the value.
 pub fn config_values(config: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     match config {
@@ -302,7 +303,7 @@ pub fn config_values(config: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// cost tree 用 f64 汇总出的 [time, flops, bytes]，规则同 `CostTree::aggregate`。
+/// [time, flops, bytes] of the cost tree summed in f64, by the rules of `CostTree::aggregate`.
 pub fn exact_totals(node: &CostNode, slots: &[LeafMetrics]) -> [f64; 3] {
     let sum = |children: &[CostNode]| children.iter().map(|child| exact_totals(child, slots)).fold([0.0; 3], |sum, child| [0, 1, 2].map(|index| sum[index] + child[index]));
     match node {

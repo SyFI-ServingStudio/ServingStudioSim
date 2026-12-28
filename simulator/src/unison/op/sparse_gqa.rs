@@ -1,8 +1,10 @@
-//! 稀疏 GQA：indexer 给每行挑出要看的 token 组，attention 只看这些组 → 现有的复合 L2 op `SparseGqaIndexerOp`（prepare、decode / prefill
-//! logits、top-k、展开）和 `SparseGqaAttentionOp`（KV 写入、输出清零、一次覆盖全部行的稀疏 attention）。
+//! Sparse GQA: the indexer picks token groups for each row and attention reads only those → the composite L2 ops
+//! `SparseGqaIndexerOp` (prepare, decode / prefill logits, top-k, expansion) and `SparseGqaAttentionOp` (KV write, output clear,
+//! one sparse attention over all rows).
 //!
-//! 请求取当前批次的 `prefill_chunk_pairs` 和 `decode_requests`；每个 decode 请求固定跑 [`SparseGqaDecode::query_len`] 行，行数更少的
-//! 请求由部署归进 prefill。谓词不成立时按两个 L2 op 的 `plan` 构造 Input，写零，不求时。
+//! The requests are the current batch's `prefill_chunk_pairs` and `decode_requests`. Every decode request runs
+//! [`SparseGqaDecode::query_len`] rows; the deployment puts requests with fewer rows into prefill. When the predicate does not
+//! hold, the Inputs come from the two L2 ops' `plan`, and the slots are written as zero without timing.
 
 use crate::unison::op::compound::sparse_gqa::{SparseGqaAttentionPlan, plan as attention_plan};
 use crate::unison::op::compound::sparse_gqa_indexer::{TopkBackend, plan as indexer_plan};
@@ -19,38 +21,39 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{AttentionHeads, BuiltOp, OpDescription, PagedKvCache};
 
-/// decode 请求的发射约定。
+/// How decode requests are launched.
 #[derive(Clone, Copy, Debug)]
 pub struct SparseGqaDecode {
-    /// 每个 decode 请求的 query 行数（投机验证是 1 + draft 数）。
+    /// Query rows per decode request (1 + draft count under speculative verify).
     pub query_len: u32,
-    /// 引擎最长的 decode query；一步里有更长的 query 时 attention 换用 prefill 的发射表。
+    /// The engine's longest decode query; when a step has a longer one, attention uses the prefill launch table.
     pub longest_query_len: u32,
-    /// indexer 的 decode 发射覆盖的请求数（整图重放时含补齐的请求）。
+    /// Requests covered by the indexer's decode launch (including padding when a whole graph is replayed).
     pub launched_requests: RowCountSource,
 }
 
-/// indexer 的结构和部署约定。
+/// The indexer's structure and deployment settings.
 #[derive(Clone, Debug)]
 pub struct SparseGqaIndexer {
     pub query_heads: u32,
     pub head_dim: u32,
-    /// 几个 token 的 key 压成一个。
+    /// How many tokens' keys are compressed into one.
     pub compress_ratio: u32,
-    /// 每行选出的 token 数。
+    /// Tokens selected per row.
     pub token_topk: u32,
     pub max_position_embeddings: u32,
     pub max_model_len: u32,
     pub kv_block_size: u32,
-    /// 压缩后的 key 在 cache 里的 dtype。
+    /// dtype of the compressed keys in the cache.
     pub cache_dtype: DType,
-    /// 行数少时用的 cooperative top-k；平台没有这个 kernel 时为空。和常规 top-k 是同一个 L1 kind，部署的 backend 表给常规的那个。
+    /// The cooperative top-k used for few rows; empty on platforms without that kernel. It is the same L1 kind as the regular
+    /// top-k, whose backend is the one in the deployment's table.
     pub cooperative_topk_backends: Vec<&'static str>,
 }
 
-/// 给每行选出 token_topk 个 token。query_key 是 [rows, (query_heads + 1)·head_dim]（key 只有一个头），
-/// raw_key_ring 是每请求留着、还没凑满一组的原始 key [Requests, ring, head_dim]（原地更新）。返回 token 下标 [rows, token_topk]
-/// （int32，借 Fp32 表示 4 字节）。
+/// Selects token_topk tokens for each row. query_key is [rows, (query_heads + 1)·head_dim] (the key has one head). raw_key_ring
+/// holds each request's raw keys that do not fill a group yet, [Requests, ring, head_dim], updated in place. Returns token
+/// indices [rows, token_topk] (int32, held as Fp32 for their 4 bytes).
 pub fn sparse_gqa_indexer(name: &str, query_key: Tensor, raw_key_ring: Tensor, indexer: &SparseGqaIndexer, decode: SparseGqaDecode) -> Tensor {
     let info = dsl::tensor_info(query_key);
     assert_eq!(info.last_fixed_dimension().get(), (indexer.query_heads + 1) * indexer.head_dim, "{name}: 输入宽度应为 (query_heads + 1)·head_dim");
@@ -79,8 +82,8 @@ pub fn sparse_gqa_indexer(name: &str, query_key: Tensor, raw_key_ring: Tensor, i
     dsl::record_op(name, Box::new(op_description), vec![query_key, raw_key_ring], vec![output], vec![raw_key_ring])[0]
 }
 
-/// 把新 token 的 key/value 写进 KV cache，再让每行只看 selection 选出的 token。一次发射覆盖全部行。输出缓冲有 output_rows 行
-/// （图里补齐后的行数），先整块清零。返回 [output_rows, query_heads·head_dim]。
+/// Writes the new tokens' key/value to the KV cache, then each row attends only to the tokens in selection; one launch covers all rows.
+/// The output buffer has output_rows rows (padded, in a graph) and is cleared first. Returns [output_rows, query_heads·head_dim].
 #[allow(clippy::too_many_arguments)]
 pub fn sparse_gqa_attention(name: &str, query: Tensor, key: Tensor, value: Tensor, selection: Tensor, heads: &AttentionHeads, cache: &PagedKvCache, compress_ratio: u32,
     output_rows: RowCountSource, decode: SparseGqaDecode) -> Tensor {
@@ -159,7 +162,7 @@ impl BuiltOp for BuiltSparseGqaIndexerOp {
         if active {
             return self.op.eval(&input, evaluator);
         }
-        // slot 的顺序和 Input 照 SparseGqaIndexerOp::eval。
+        // Slot order and Inputs as in SparseGqaIndexerOp::eval.
         let has_cooperative_topk = self.resolved.cooperative_topk_decode.is_some();
         let plan = indexer_plan(&self.resolved, &input, has_cooperative_topk);
         let (batch_size, num_keys) = plan.logits_decode.unwrap_or((0, 0));
@@ -226,7 +229,7 @@ impl BuiltOp for BuiltSparseGqaAttentionOp {
         if active {
             return self.op.eval(&input, evaluator);
         }
-        // slot 的顺序和 Input 照 SparseGqaAttentionOp::eval。
+        // Slot order and Inputs as in SparseGqaAttentionOp::eval.
         let SparseGqaAttentionPlan { append_rows, output_rows, attention_rows, context_groups, .. } = attention_plan(&self.resolved, &input);
         evaluator.push(LeafMetrics::ZERO, || KvCacheAppendKernelInput { num_tokens: append_rows }.into());
         evaluator.push(LeafMetrics::ZERO, || ElementwiseKernelInput { num_tokens: output_rows }.into());

@@ -1,5 +1,5 @@
-//! routed experts 的加权求和单独发射，顺便把共享专家的输出加进去 → L1 `moe_finalize_fuse_shared`（SGLang：fused MoE 只算到每个
-//! (token, 专家) 一行，求和推迟到这里）。
+//! The weighted sum of the routed experts as its own launch, which also adds the shared expert's output → L1 `moe_finalize_fuse_shared`
+//! (SGLang: the fused MoE stops at one row per (token, expert) and leaves the sum to this kernel).
 
 use crate::timing::kernels::{MoeFinalizeFuseSharedKernel, MoeFinalizeFuseSharedKernelConfig, MoeFinalizeFuseSharedKernelInput, MoeFinalizeFuseSharedSpec};
 use crate::timing::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Evaluator, KernelConfig, PerfApiBridge, Probe};
@@ -7,7 +7,8 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 
-/// routed: 推迟求和的 fused MoE 的输出（形状按 token 记，[rows, hidden]），shared: 共享专家的输出，None 时只求和。返回 [rows, hidden]。
+/// routed: the output of the fused MoE without its final sum (shape counted by token, [rows, hidden]). shared: the shared
+/// expert's output; None only sums. Returns [rows, hidden].
 pub fn moe_finalize_fuse_shared(name: &str, routed: Tensor, shared: Option<Tensor>, experts_per_token: u32) -> Tensor {
     let routed_info = dsl::tensor_info(routed);
     let op_description = MoeFinalizeFuseSharedOpDescription {

@@ -1,4 +1,4 @@
-//! KDA（Kimi Delta Attention）子层：`worklet/glm53_kda_attn_local.rs` 的 DSL 版本，一个 TP rank 的视角。
+//! The KDA (Kimi Delta Attention) sublayer, seen from one TP rank. Source: the vLLM fork's `glm5next/nvidia/kda.py`.
 
 use crate::unison::model::glm53_flash_config::Glm53FlashModelCfg;
 use crate::timing::bridge::DType;
@@ -10,34 +10,34 @@ use crate::unison::dsl::{self, Approximation, Extent, Tensor};
 use crate::unison::op::math::FUSED_RMS_NORM_GATED_EPS;
 use crate::unison::op::{self, GdnVerifyLaunch, GemmOutput, KdaDecay, ShortConvWeight, StateCopy};
 
-/// vLLM 按 4096 字节一段 gather / scatter 递推状态。
+/// vLLM gathers and scatters the recurrent state in units of 4096 bytes.
 const STATE_TRANSFER_UNIT_BYTES: u32 = 4096;
 
-/// 投机验证部署里 KDA 怎么跑；普通解码不给（[`KdaAttentionBlock::new`]）。
+/// How KDA runs in a speculative verify deployment; plain decoding does not set it ([`KdaAttentionBlock::new`]).
 #[derive(Clone, Copy, Debug)]
 pub struct KdaVerify {
-    /// 每个 decode 请求的行数：1 + draft 数。
+    /// Rows per decode request: 1 + draft tokens.
     pub width: u32,
     pub method: KdaVerifyMethod,
-    /// 请求状态池里递推状态的 dtype。
+    /// Dtype of the recurrent state in the request state pool.
     pub state_dtype: DType,
-    /// f_b 和 g_b 两个门的上投影合成一次 batched gemm。
+    /// The up-projections of the two gates, f_b and g_b, are one batched gemm.
     pub merged_gate_up: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KdaVerifyMethod {
-    /// 每个位置各存一份完整状态，不需要提交。
+    /// Stores a full state at every position; no commit.
     RecurrentPerPosition,
-    /// 每行只存修正量，接受后另有一次提交（[`KdaAttentionBlock::commit`]）。fused_conv：短卷积和验证一次发射。
+    /// Stores a correction per row; accepting needs a [`KdaAttentionBlock::commit`]. fused_conv: short conv and verify in one launch.
     RecoverSsm { fused_conv: bool },
 }
 
-/// 投机验证时 attention 批次里只含 prefill 请求的那部分（[`kda_verify_batch`]）。
+/// The part of a speculative verify attention batch that has only the prefill requests ([`kda_verify_batch`]).
 pub(super) const PREFILL_BATCH: &str = "prefill_requests";
 
-/// 投机验证的 attention 批次再加上只含 prefill 请求的 named batch：prefill 请求走 chunk kernel、decode 请求走验证 kernel，
-/// 两边各按自己的请求计价。
+/// Adds to a speculative verify attention batch the named batch of its prefill requests: prefill requests use the chunk kernel and decode
+/// requests the verify kernel, each priced on its own requests.
 pub fn kda_verify_batch(attention: IterationBatch) -> IterationBatch {
     let token_count = attention.prefill_token_count();
     let prefill = IterationBatch {
@@ -50,20 +50,20 @@ pub fn kda_verify_batch(attention: IterationBatch) -> IterationBatch {
     attention.with_named_batch(PREFILL_BATCH, prefill)
 }
 
-/// 一个 rank 的 attention 批次里 [`PREFILL_BATCH`] 的行：排在 decode 行之后。在 attention 批次上调用。
+/// The [`PREFILL_BATCH`] rows of one rank's attention batch, which follow its decode rows. Call it on the attention batch.
 pub(super) fn prefill_rows(value: Tensor, name: &str) -> Tensor {
     let after_decode = dsl::view_rows_after(value, RowCountSource::DecodeRows, RowCountSource::PrefillTokens, &format!("{name}.after_decode"));
     dsl::on_batch(PREFILL_BATCH, || dsl::view_leading_rows(after_decode, RowCountSource::Tokens, name))
 }
 
-/// 一个 rank 替自己的请求保留的状态。
+/// The state one rank keeps for its own requests.
 #[derive(Clone, Copy)]
 struct KdaRequestStates {
-    /// 递推状态 [Requests, heads, head_dim, head_dim]。
+    /// Recurrent state [Requests, heads, head_dim, head_dim].
     ssm: Tensor,
-    /// 卷积窗口 [Requests, 3·value_width, kernel_size - 1]；验证时窗口多留 width - 1 行，好退回到接受的位置。
+    /// Convolution window [Requests, 3·value_width, kernel_size - 1]; verify keeps width - 1 more rows, to step back to the accepted one.
     conv: Tensor,
-    /// RecoverSSM 验证每行存的修正量（fp32）和 key / gate，提交时读。
+    /// The per-row corrections (fp32) and key / gate that RecoverSSM verify stores and the commit reads.
     verify_cache: Option<[Tensor; 2]>,
 }
 
@@ -96,18 +96,18 @@ pub struct KdaAttentionBlock {
     f_b_proj: Tensor,
     g_b_proj: Tensor,
     o_proj: Tensor,
-    /// 输出 norm 的权重 [head_dim]，各头共用。
+    /// Output norm weight [head_dim], shared by the heads.
     output_norm: Tensor,
-    /// q‖k‖v 的短卷积。checkpoint 里是分开的三份 bf16（q_conv1d、k_conv1d、v_conv1d），引擎转成 fp32 拼在一起。
+    /// Short convolution of q‖k‖v. The checkpoint has three bf16 weights (q_conv1d, k_conv1d, v_conv1d); the engine joins them as fp32.
     conv: ShortConvWeight,
     decay: KdaDecay,
-    /// 这个 rank 保留的状态。头切给一组 rank 时仍是全部头（[`KdaAttentionBlock::sharing_requests`]）。
+    /// The state this rank keeps: all heads even when the heads are split over a group of ranks ([`KdaAttentionBlock::sharing_requests`]).
     states: KdaRequestStates,
-    /// 合并的 f_b ‖ g_b [2, value_width, gate_rank]，代替 f_b_proj 和 g_b_proj。
+    /// The merged f_b ‖ g_b [2, value_width, gate_rank], used instead of f_b_proj and g_b_proj.
     gate_up_proj: Option<Tensor>,
     conv_kernel_size: Dim,
     verify: Option<KdaVerify>,
-    /// 引擎把有间隔的 q/k/v 直接交给 FlashKDA（没有部署选项 `kda_qkv_copies`）。
+    /// The engine passes the strided q/k/v straight to FlashKDA (the deployment option `kda_qkv_copies` is off).
     strided_qkv: bool,
     num_heads: Dim,
     value_width: Dim,
@@ -119,15 +119,15 @@ impl KdaAttentionBlock {
         Self::with_verify(layer, model, tensor_parallel_size, None, strided_qkv, constants)
     }
 
-    /// 几个 DP rank 合成一组，把组里全部请求的头切开算（每个 rank heads / group_size 个头）；请求的状态仍整份归它所在的 rank，
-    /// 所以 cache 布局和提交都按全部头算。
+    /// Several DP ranks form a group that splits the heads of all its requests (heads / group_size per rank). A request's state still
+    /// belongs whole to its own rank, so the cache layout and the commit count all heads.
     pub fn sharing_requests(layer: usize, model: &Glm53FlashModelCfg, group_size: &Dim, verify: Option<KdaVerify>, strided_qkv: bool, constants: &ConfigConstants) -> Self {
         let prefix = format!("layers.{layer}.kda");
         let states = KdaRequestStates::new(&prefix, model, &Dim::param("kda_heads", model.kda_num_heads), verify);
         Self::assemble(&prefix, model, group_size, verify, states, strided_qkv, constants)
     }
 
-    /// 同一层、同一份请求状态，不切头的那套权重：整层 context parallel 的一段在一个 rank 上算全部头。
+    /// Unsplit-head weights for the same layer and request state: a whole-layer context-parallel segment runs all heads on one rank.
     pub fn whole_heads(&self, layer: usize, model: &Glm53FlashModelCfg, constants: &ConfigConstants) -> Self {
         Self::assemble(&format!("layers.{layer}.kda.whole_heads"), model, &Dim::lit(1), self.verify, self.states, self.strided_qkv, constants)
     }
@@ -142,7 +142,7 @@ impl KdaAttentionBlock {
         strided_qkv: bool, constants: &ConfigConstants) -> Self {
         assert!(model.kda_num_heads % tensor_parallel_size.get() == 0, "KDA 头数 {} 不能被 tp {} 整除", model.kda_num_heads, tensor_parallel_size.get());
         let hidden = Dim::param("hidden", model.hidden);
-        // 头按 TP 切分；head_dim 和 gate 的低秩宽度（= head_dim）不切。
+        // The heads are split by TP; head_dim and the gates' low rank (= head_dim) are not.
         let num_heads = Dim::param("kda_heads", model.kda_num_heads) / tensor_parallel_size.clone();
         let head_dim = Dim::param("kda_head_dim", model.kda_head_dim);
         let gate_rank = Dim::param("kda_gate_rank", model.kda_head_dim);
@@ -150,7 +150,7 @@ impl KdaAttentionBlock {
         let conv_channels = 3 * value_width.clone();
         let conv_kernel_size = Dim::param("short_conv_kernel_size", model.short_conv_kernel_size);
         let dtype = DType::Bf16;
-        // in_proj 一次算出 q‖k‖v、每头的 beta 和两个门的低秩输入。
+        // One in_proj gives q‖k‖v, each head's beta and the two gates' low-rank inputs.
         let in_proj_width = conv_channels.clone() + num_heads.clone() + 2 * gate_rank.clone();
         KdaAttentionBlock {
             in_proj: dsl::parameter(&format!("{prefix}.in_proj.weight"), vec![in_proj_width, hidden.clone()], dtype),
@@ -173,23 +173,23 @@ impl KdaAttentionBlock {
         }
     }
 
-    /// 每请求跨迭代保留的状态字节（递推状态 + 卷积窗口），给 KV cache 布局用。
+    /// Bytes of state one request keeps across iterations (recurrent state + convolution window), for the KV cache layout.
     pub fn state_bytes_per_request(&self) -> u64 {
         dsl::bytes_per_request(self.states.ssm) + dsl::bytes_per_request(self.states.conv)
             + self.states.verify_cache.iter().flatten().map(|&cache| dsl::bytes_per_request(cache)).sum::<u64>()
     }
 
-    /// 一个请求占几份 [`Self::state_bytes_per_request`]：逐位置验证每个位置一份。
+    /// How many times a request holds [`Self::state_bytes_per_request`]: one per position under per-position verify.
     pub fn states_per_request(&self) -> u32 {
         self.verify.filter(|verify| verify.method == KdaVerifyMethod::RecurrentPerPosition).map_or(1, |verify| verify.width)
     }
 
-    /// 每请求的递推状态，全部头。
+    /// Each request's recurrent state, all heads.
     pub fn ssm_state(&self) -> Tensor {
         self.states.ssm
     }
 
-    /// 状态各部分的存储精度，给 KV cache 布局用。
+    /// Storage precision of each part of the state, for the KV cache layout.
     pub fn state_precision(&self) -> KvPrecision {
         let elements = |state: Tensor| KvElements::of(dsl::tensor_info(state).dtype);
         let mut tensors = vec![("ssm state", elements(self.states.ssm)), ("conv window", elements(self.states.conv))];
@@ -199,14 +199,13 @@ impl KdaAttentionBlock {
         KvPrecision::mixed(&tensors)
     }
 
-    /// 头切给一组 rank、请求的状态整份归其中一个。
+    /// The heads are split over a group of ranks while each request's state belongs whole to one of them.
     fn shares_requests(&self) -> bool {
         dsl::tensor_info(self.states.ssm).shape[1].fixed().get() != self.num_heads.get()
     }
 
-    /// 这个 rank 算的那些头的 (递推状态, 卷积窗口)。状态整份归请求所在的 rank、头切给一组 rank 时，是其中一段：段怎么到各 rank
-    /// 手里原 arch 不计价。
-    /// 状态是当前批次里那些请求的。
+    /// (recurrent state, convolution window) of the heads this rank computes, for the current batch's requests. When a request's state is
+    /// whole on its own rank and the heads are split over a group, this is a slice; moving the slices to the ranks is not priced.
     fn head_states(&self) -> (Tensor, Tensor) {
         let KdaRequestStates { ssm, conv, .. } = self.states;
         let (ssm_info, conv_info) = (dsl::tensor_info(ssm), dsl::tensor_info(conv));
@@ -222,19 +221,20 @@ impl KdaAttentionBlock {
         (op::approximate_view("kda.ssm_state_heads", ssm, ssm_shape, ssm_info.dtype, slice), op::approximate_view("kda.conv_state_heads", conv, conv_shape, conv_info.dtype, slice))
     }
 
-    /// 整层 context parallel 的一段（批次里只有这个 rank 的各段，都是 prefill）：在这个 rank 上算全部头。chunk prefill 跑三遍：
-    /// 从零状态算输出、算这一段的状态映射、拿到前面各段的状态之后修正。
+    /// Segments of whole-layer context parallelism (the batch has only this rank's segments, all prefill), with all heads on this rank.
+    /// Chunk prefill runs three times: outputs from a zero state, the segments' state maps, and the correction once the earlier segments'
+    /// states are known.
     pub fn forward_segments(&self, hidden: Tensor) -> Tensor {
         self.verify.expect("整层 context parallel 只有投机验证的部署有");
         self.forward_with(hidden, &["kda.chunk_prefill_map", "kda.chunk_prefill_correction"])
     }
 
-    /// hidden: [Tokens, hidden]（真实行）。返回 o_proj 的部分和 [Tokens, hidden]。
+    /// hidden: [Tokens, hidden] (real rows). Returns o_proj's partial sum [Tokens, hidden].
     pub fn forward(&self, hidden: Tensor) -> Tensor {
         self.forward_with(hidden, &[])
     }
 
-    /// extra_chunk_passes：chunk prefill 之后按同样的形状再跑的几遍。
+    /// extra_chunk_passes: more passes at the same shape after the chunk prefill.
     fn forward_with(&self, hidden: Tensor, extra_chunk_passes: &[&str]) -> Tensor {
         let projected = op::gemm("kda.in_proj", hidden, self.in_proj.transposed(), GemmOutput::New);
         dsl::define_parts(projected, &[
@@ -254,9 +254,9 @@ impl KdaAttentionBlock {
         let (query, key, value) = (dsl::part(convolved, "query"), dsl::part(convolved, "key"), dsl::part(convolved, "value"));
         let beta_logits = dsl::part(projected, "beta");
 
-        // 有 prefill 的迭代走 chunk kernel（顺带处理 decode 序列），前后 gather / scatter 递推状态；
-        // 纯 decode 迭代走递推 kernel。chunk kernel 不吃 beta logits 时前面多一个 sigmoid（编译时按 chunk kernel 的
-        // backend 决定是否计价，slot 恒在）。
+        // An iteration with prefill uses the chunk kernel, which also handles the decode sequences, with a state gather before and a
+        // scatter after; a pure decode iteration uses the recurrent kernel. If the chunk kernel does not take beta logits, a sigmoid comes
+        // first (its slot always exists; the chunk kernel's backend decides at compile time whether it is priced).
         let has_prefill = BatchPredicate::has_prefill();
         let prefill_output = dsl::when(&has_prefill, || {
             let beta = op::kda_beta_sigmoid("kda.prefill_glue", beta_logits, "kda.chunk_prefill", query);
@@ -273,11 +273,12 @@ impl KdaAttentionBlock {
         op::gemm("kda.o_proj", gated, self.o_proj.transposed(), GemmOutput::New)
     }
 
-    /// 投机验证：prefill 请求走 chunk kernel（[`PREFILL_BATCH`]），decode 请求每个 width 行走验证 kernel；两者是各自的发射，混合批次都跑。
+    /// Speculative verify: prefill requests use the chunk kernel ([`PREFILL_BATCH`]), decode requests the verify kernel at width rows each;
+    /// the launches are separate and a mixed batch runs both.
     fn verify_forward(&self, projected: Tensor, verify: KdaVerify, extra_chunk_passes: &[&str]) -> Tensor {
         let (forget_gate, output_gate) = match self.gate_up_proj {
             Some(weight) => {
-                // f_a 和 g_a 在 in_proj 的输出里相邻，两个低秩输入一次 batched gemm 展开。
+                // f_a and g_a are adjacent in in_proj's output, so one batched gemm expands both low-rank inputs.
                 dsl::define_parts(projected, &[("qkv", 3 * self.value_width.clone()), ("beta", self.num_heads.clone()), ("gate_a", 2 * self.gate_rank.clone())]);
                 let gates = op::dsa::batched_gemm("kda.gate_b_proj", dsl::part(projected, "gate_a"), weight);
                 dsl::define_parts(gates, &[("forget", self.value_width.clone()), ("output", self.value_width.clone())]);
@@ -297,7 +298,7 @@ impl KdaAttentionBlock {
         let (ssm_state, conv_state) = self.head_states();
         let has_prefill = BatchPredicate::has_prefill();
         let prefill = |value: Tensor, name: &str| if self.shares_requests() {
-            // 收齐的行先按 rank 排，每个 rank 里各有 decode 行和 prefill 行：prefill 行不相连。
+            // Gathered rows are ordered by rank, and each rank has decode rows and prefill rows, so the prefill rows are not contiguous.
             dsl::on_batch(PREFILL_BATCH, || dsl::view_with_rows(value, RowCountSource::Tokens, name))
         } else {
             prefill_rows(value, name)
@@ -318,7 +319,7 @@ impl KdaAttentionBlock {
             op::copy_request_state("kda.state_scatter", ssm_state, StateCopy::Scatter, STATE_TRANSFER_UNIT_BYTES);
             output
         }));
-        // 后面按整批的行读它，其中只有 prefill 行有值。
+        // Read below with the whole batch's rows, of which only the prefill rows have values.
         let prefill_output = dsl::view_with_rows(prefill_output, RowCountSource::Tokens, "kda.prefill_output");
         let conv_decode = || op::gdn_causal_conv_decode("kda.short_conv_decode", qkv, &self.conv, conv_state, self.conv_kernel_size.clone(),
             Some(&GdnVerifyLaunch { requests: RowCountSource::DecodeRequests, tokens_per_request: verify.width.into() }));
@@ -332,13 +333,13 @@ impl KdaAttentionBlock {
             (KdaVerifyMethod::RecoverSsm { fused_conv: true }, &|| op::kda_recoverssm_conv_verify("kda.recoverssm_conv_verify", qkv, beta_logits, forget_gate,
                 &self.decay, ssm_state, &self.conv, conv_state, verify.width)),
         ]);
-        // 混合批次里 prefill 行和 decode 行各取各的输出；汇合不发射 kernel。
+        // In a mixed batch the prefill rows and decode rows each take their own output; the join launches no kernel.
         let attended = dsl::select(&has_prefill, prefill_output, decode_output, "kda.core_output");
         let gated = op::sigmoid_gated_rms_norm("kda.gated_norm", attended, output_gate, self.output_norm, Some(FUSED_RMS_NORM_GATED_EPS));
         op::gemm("kda.o_proj", gated, self.o_proj.transposed(), GemmOutput::New)
     }
 
-    /// RecoverSSM 验证之后把接受的行折进状态：layers 是同一个 KV cache 组的各层，一次发射。
+    /// Folds the accepted rows into the state after RecoverSSM verify; `layers` are the layers of one KV cache group, in one launch.
     pub fn commit(name: &str, layers: &[&KdaAttentionBlock]) {
         let verify = layers[0].verify.expect("只有投机验证要提交");
         let states: Vec<Tensor> = layers.iter().map(|layer| layer.states.ssm).collect();

@@ -136,14 +136,15 @@ enum Cmd {
     /// Print the input file formats a run reads and the tags each can add, with
     /// their columns, as JSON.
     TraceFormats,
-    /// 生成一个 Unison 训练 step 的时间线（Chrome trace JSON，Perfetto 打开）：
-    /// 按参数建模型，每个 slot 能从 profile.db 查到就用实测、否则用占位时长，
-    /// 按 stream 排时间，trace 写到 `--output`，摘要 JSON 打到 stdout。需要
-    /// Python perf_api（PYO3_PYTHON、libpython 的 LD_LIBRARY_PATH、PYTHONPATH）。
+    /// Write the timeline of a Unison training step as Chrome trace JSON (for
+    /// Perfetto) to `--output`, scheduled by stream, and print a JSON summary. A
+    /// slot has its measured time if profile.db has it, else a placeholder. Needs
+    /// Python perf_api (PYO3_PYTHON, libpython's LD_LIBRARY_PATH, PYTHONPATH).
     UnisonTrace(simulator::unison::trace_case::TraceCase),
-    /// 导出 Unison 程序在一次迭代上的执行 IR（张量、调用、每个 slot 的 kernel
-    /// 参数和 profile.db 预测）到 `--output`，给 `profiling/program_exec` 在 GPU
-    /// 上逐个发射真实 kernel。环境要求同 `unison-trace`。
+    /// Export a Unison program's execution IR for one iteration (tensors, calls,
+    /// each slot's kernel arguments and profile.db prediction) to `--output`;
+    /// `profiling/program_exec` launches its kernels on a GPU. Same environment as
+    /// `unison-trace`.
     UnisonExport(simulator::unison::export::ExportCase),
     /// List what an arch's Unison program launches for each case of a
     /// timing-predict config, call by call, as JSON. Reads no profile.db;
@@ -294,7 +295,7 @@ fn workload_schema(workload: &WorkloadSpec) -> Result<(Vec<PathBuf>, InputFileSc
 }
 
 /// Compact wall-clock log timestamp: `[MM:SS.mmm]` (UTC minute-of-hour). Drops
-/// the date/hour/微秒 noise from the default RFC3339 stamp so log lines read as
+/// the date/hour/microsecond noise from the default stamp so log lines read as
 /// `[17:06.300] INFO …`. Uses `SystemTime` directly to avoid a chrono/time dep.
 struct CompactTime;
 

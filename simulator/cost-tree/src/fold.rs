@@ -1,21 +1,24 @@
-//! 自底向上求值。[`combine`] 是一个节点由它的孩子算出来的唯一规则，[`contention_divisor`] 是争用规则的唯一实现；
-//! [`aggregate`]（整个数组反向走一遍，不递归不分配）和 [`subtree_value`]（只递归一棵子树）只是两种走法。
+//! Bottom-up evaluation. [`combine`] is the only rule for a node's value from its children, [`contention_divisor`] the
+//! only contention rule; [`aggregate`] (one backward pass over the array, no recursion or allocation) and
+//! [`subtree_value`] (recursion over one subtree) only walk differently.
 //!
-//! 值的类型由调用方定（[`NodeValue`]）：simulator 是 f32 的 `LeafMetrics`，analyzer 是整数纳秒、f64 或一次几份的 f64。
+//! The caller chooses the value type ([`NodeValue`]): f32 `LeafMetrics` in the simulator; integer nanoseconds, f64 or
+//! several f64 at once in the analyzer.
 
 use crate::node::{ContentionRule, FlatCostNode};
 
-/// 各 rank 的 `Max` 怎么折。
+/// How a `Max` over ranks folds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RankFold {
-    /// 墙钟：最慢的 rank。
+    /// Wall time: the slowest rank.
     Slowest,
-    /// 负载均衡的假想：各 rank 平分，取平均。`Parallel` 不受影响（孩子是不同的活，没有可均衡的）。
+    /// What if the load were balanced: the average over ranks. `Parallel` stays (its children do different work).
     Balanced,
 }
 
-/// 同时跑的几个孩子，最慢的那个再除以多少。`busy` 是时间大于 0 的孩子数。
-/// `Max`（rank）总是除以它的 overlap；`Parallel`（同一块 GPU 上的 stream）至少两个孩子有活才除，没有活的 stream 不和谁争。
+/// What the slowest of the children running together is divided by; `busy` counts children with time above 0. `Max`
+/// (ranks) always divides by its overlap; `Parallel` (streams on one GPU) only if two children have work, since an idle
+/// stream contends with none.
 #[inline]
 pub fn contention_divisor(node: &FlatCostNode, rule: ContentionRule, busy: u32) -> f32 {
     match node {
@@ -27,7 +30,7 @@ pub fn contention_divisor(node: &FlatCostNode, rule: ContentionRule, busy: u32) 
     }
 }
 
-/// [`RankFold::Balanced`]：各 rank 的时间之和除以多少（rank 数 × overlap）。
+/// [`RankFold::Balanced`]: the divisor of the ranks' summed time (rank count × overlap).
 #[inline]
 pub(crate) fn balanced_divisor(
     node: &FlatCostNode,
@@ -37,7 +40,7 @@ pub(crate) fn balanced_divisor(
     rank_count.max(1) as f64 * f64::from(contention_divisor(node, rule, rank_count as u32))
 }
 
-/// 一个时长。
+/// A duration.
 pub trait Duration: Copy + PartialOrd {
     const ZERO: Self;
     fn longer(self, other: Self) -> Self;
@@ -68,7 +71,7 @@ impl Duration for f64 {
     }
 }
 
-/// 整数纳秒。
+/// Integer nanoseconds.
 impl Duration for i64 {
     const ZERO: i64 = 0;
     #[inline]
@@ -81,7 +84,7 @@ impl Duration for i64 {
     }
 }
 
-/// 同时跑的孩子里最慢的时长，和有活的孩子数。
+/// The slowest of the children running together, and how many have work.
 #[derive(Clone, Copy, Debug)]
 pub struct Slowest<T> {
     time: T,
@@ -100,29 +103,29 @@ impl<T: Duration> Slowest<T> {
         self.busy += u32::from(time > T::ZERO);
     }
 
-    /// 争用之后的墙钟。
+    /// Wall time after contention.
     #[inline]
     pub fn wallclock(self, node: &FlatCostNode, rule: ContentionRule) -> T {
         self.time.over(contention_divisor(node, rule, self.busy))
     }
 }
 
-/// 树上流动的值：至少有时间，也可以带着工作量（只相加，INV-4）或一次几份。
+/// A value on the tree: a time, possibly with work (which only adds up, INV-4) or several at once.
 pub trait NodeValue: Copy {
-    /// 求 `Max` / `Parallel` 时每份时间的 [`Slowest`]。
+    /// The [`Slowest`] of each time, for `Max` / `Parallel`.
     type Slowest: Copy;
     const ZERO: Self;
     const NONE_RUNNING: Self::Slowest;
 
-    /// 各字段相加。
+    /// Adds every field.
     fn add(&mut self, child: Self);
-    /// 各字段乘 n。
+    /// Multiplies every field by n.
     fn repeat(&mut self, n: u32);
-    /// 把孩子的时间记进 slowest。
+    /// Counts a child's time in slowest.
     fn observe(slowest: &mut Self::Slowest, child: &Self);
-    /// 把（已经相加的）时间换成同时跑的墙钟；工作量不动。
+    /// Replaces the summed time by the wall time of running together; work stays.
     fn set_wallclock(&mut self, slowest: Self::Slowest, node: &FlatCostNode, rule: ContentionRule);
-    /// 把（已经相加的）时间除以 divisor；工作量不动。
+    /// Divides the summed time by divisor; work stays.
     fn divide_time(&mut self, divisor: f64);
 }
 
@@ -168,7 +171,7 @@ duration_is_node_value!(
 );
 duration_is_node_value!(f64, f64::from, |time: f64, divisor: f64| time / divisor);
 
-/// 一次求 R 份互相独立的时间（analyzer 的各档）。
+/// R independent times at once (the analyzer's variants).
 impl<const R: usize> NodeValue for [f64; R] {
     type Slowest = [Slowest<f64>; R];
     const ZERO: Self = [0.0; R];
@@ -203,7 +206,7 @@ impl<const R: usize> NodeValue for [f64; R] {
     }
 }
 
-/// 一个复合节点的值，由它的孩子算出。
+/// A composite node's value from its children.
 #[inline(always)]
 fn combine<V: NodeValue>(
     node: &FlatCostNode,
@@ -236,8 +239,9 @@ fn combine<V: NodeValue>(
     total
 }
 
-/// 反向走一遍 `nodes[root..]`，把每个节点的值写进 `values`（同下标），返回 `nodes[root]` 的值。父节点的下标总在孩子前面，
-/// 所以走到父节点时孩子都已算好。`values` 只在树变大时分配；每个 worker 迭代都走这里（百万次）。
+/// One backward pass over `nodes[root..]`: writes each node's value into `values` (same index) and returns
+/// `nodes[root]`'s. Parents have lower indices, so children are ready first. `values` allocates only when the tree
+/// grows; every worker iteration comes through here (millions).
 #[inline]
 pub fn aggregate<V: NodeValue>(
     nodes: &[FlatCostNode],
@@ -268,7 +272,7 @@ pub fn aggregate<V: NodeValue>(
     values[root]
 }
 
-/// 只求 `root` 下面这棵子树的值，不用缓冲。
+/// The value of the subtree under `root` alone, without a buffer.
 pub fn subtree_value<V: NodeValue>(
     nodes: &[FlatCostNode],
     root: usize,
@@ -318,7 +322,7 @@ mod tests {
             parallel(&[0.0, 6.0, 1.0], 0.5, ContentionRule::BusyStreams),
             12.0
         );
-        // 旧日志：有没有活都除。
+        // Older logs divide whether or not there is work.
         assert_eq!(
             parallel(&[0.0, 6.0], 0.5, ContentionRule::AlwaysDivide),
             12.0

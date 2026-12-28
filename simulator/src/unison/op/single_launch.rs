@@ -1,4 +1,5 @@
-//! 一次发射、一个 slot 的 op 的公共部分：config 由签名从张量推出，每迭代的 Input 由 [`LaunchRule`] 从批次算。
+//! The common part of ops with one launch and one slot: the signature derives the config from the tensors, and a [`LaunchRule`]
+//! computes each iteration's Input from the batch.
 
 use std::fmt::Debug;
 
@@ -7,12 +8,12 @@ use crate::timing::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Eval
 use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 
-/// 一个 kernel 每迭代的 Input，和这一迭代发不发射（例如没有 decode 请求时不发射）。
+/// A kernel's Input for an iteration, and whether it launches in it (without decode requests, for example, it may not).
 pub(super) trait LaunchRule<Spec: KernelSpec>: Clone + Debug + Send + Sync + 'static {
     fn launch(&self, config: &Spec::Config, batch: &IterationBatch) -> (Spec::Input, bool);
 }
 
-/// Input 只有一个行数。
+/// The Input is a single row count.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Rows(pub RowCountSource);
 

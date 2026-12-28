@@ -1,15 +1,15 @@
-//! `dsa_sparse_mla_train_backward`：DSA 稀疏 MLA attention（MQA 形式：latent KV 在所有头间共享）的训练反向，一次调用。
+//! `dsa_sparse_mla_train_backward`: the training backward of DSA sparse MLA attention (MQA form: all heads share the latent KV), one call.
 //!
-//! 读 forward 的 latent query、全序列的 latent KV、indexer 选出的下标、forward 的输出和 logsumexp、输出梯度；
-//! 写 latent query 的梯度和全序列 latent KV 的梯度（fp32 累加：不同 query 选中同一个 key 时原子加）。
-//! 对应 DeepSeek V3.2 训练里 FlashMLA sparse 的 backward。
+//! Reads the forward's latent query, the full-sequence latent KV, the indices the indexer selected, the forward output and
+//! logsumexp, and the output gradient. Writes the gradients of the latent query and of the full-sequence latent KV (accumulated
+//! in fp32, atomically because several queries can select the same key). This is the FlashMLA sparse backward of DeepSeek V3.2 training.
 //!
-//! 训练 kernel，Rust 侧先定契约：Python 的 `DsaSparseMlaTrainBackwardArgs` 以后照这里的 payload 字段（backend,
-//! num_queries, num_cache_tokens, num_heads, latent_dim, rope_dim, value_dim, selected_k, dtype）实现 runner。
+//! The payload fields (backend, num_queries, num_cache_tokens, num_heads, latent_dim, rope_dim, value_dim, selected_k, dtype)
+//! match the Python `DsaSparseMlaTrainBackwardArgs`.
 //!
-//! CP 下每个 rank 的 query 是本地 token，key 侧是 all-gather 来的全序列：num_queries 是本地 token 数，
-//! num_cache_tokens 是全序列长度。每个 query 读 selected_k 个 key（远大于 selected_k 的序列里几乎每行都读满），
-//! 所以工作量约与 num_queries 成正比，num_cache_tokens 决定梯度缓冲和下标散布的范围。
+//! Under CP a rank's queries are its local tokens (num_queries) and the keys are the all-gathered full sequence
+//! (num_cache_tokens). Each query reads selected_k keys (nearly every row is full when the sequence is much longer than that),
+//! so the work grows with num_queries; num_cache_tokens sets the gradient buffer and how widely the indices scatter.
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::{CacheKind, Extrapolation};
@@ -22,15 +22,15 @@ pub struct DsaSparseMlaTrainBackwardKernelConfig {
     #[serde(deserialize_with = "de_backends")]
     pub backends: Vec<&'static str>,
     pub gpu_name: String,
-    /// query 头数（CP 不切头）。
+    /// Query heads (CP does not shard heads).
     pub num_heads: Dim,
-    /// latent KV 宽度（kv_lora_rank）。
+    /// Latent KV width (kv_lora_rank).
     pub latent_dim: Dim,
-    /// 位置部分的宽度（GLM-5.3-Flash 是 0）。
+    /// Width of the position part (0 in GLM-5.3-Flash).
     pub rope_dim: Dim,
-    /// value 宽度：MQA 形式下就是 latent。
+    /// Value width: in the MQA form this is the latent.
     pub value_dim: Dim,
-    /// 每个 query 选中的 key 数。
+    /// Keys each query selects.
     pub selected_k: u32,
     #[compute_dtype]
     pub dtype: DType,
@@ -51,12 +51,12 @@ impl KernelSpec for DsaSparseMlaTrainBackwardSpec {
     const KIND: KernelKind = "dsa_sparse_mla_train_backward";
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        // query 1024 .. 65536（本地 token）；key 4096 .. 1048576（全序列）。
+        // Queries 1024 .. 65536 (local tokens); keys 4096 .. 1048576 (full sequence).
         SweepGrid::new(vec![Axis::pow2(10, 16), Axis::pow2(12, 20)])
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        // 工作量 ≈ query 数 × selected_k，key 数只加一份与它无关的梯度缓冲清零 / 散布：两轴相加。
+        // Work ≈ queries × selected_k; the keys only add a separate cost (clearing the gradient buffer, scattering), so the axes add.
         CacheKind::Cache2DLinear(Extrapolation::Weighted)
     }
 
@@ -113,7 +113,7 @@ mod tests {
         assert!(matches!(SlotInput::from(input), SlotInput::DsaSparseMlaTrainBackward(_)));
     }
 
-    /// 线上字段是给 Python `DsaSparseMlaTrainBackwardArgs` 的契约。
+    /// These payload fields are the contract with the Python `DsaSparseMlaTrainBackwardArgs`.
     #[test]
     fn enumerate_emits_contract_fields() {
         let config = config();

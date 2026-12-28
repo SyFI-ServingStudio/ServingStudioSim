@@ -1,7 +1,7 @@
-//! 按行切残差流的 tensor parallel（SP / MNNVL 一类部署）：残差流的行分在组内各 rank 上，投影前按行 all-gather，投影后把
-//! 部分和按行 reduce-scatter。→ L1 `row_all_gather`、`moe_ep_reduce_scatter`，和把通信与 GEMM 合成一次发射的
-//! `fused_ag_gemm`、`cute_gemm_rs`；字节等量的 NCCL 通信 → L1 `fixed_collective`；
-//! 拿 bf16 all-gather 的带宽给 kernel 内的 NVLink 直写计价的 [`in_kernel_exchange`]。
+//! Tensor parallelism that splits the residual stream by row (SP / MNNVL deployments): its rows are spread over the group's ranks,
+//! all-gathered by row before a projection and reduce-scattered as partial sums after it. → L1 `row_all_gather`, `moe_ep_reduce_scatter`,
+//! and `fused_ag_gemm` and `cute_gemm_rs`, which fuse the communication with the GEMM in one launch; NCCL communication with equal bytes
+//! → L1 `fixed_collective`; [`in_kernel_exchange`] prices direct NVLink writes inside a kernel with the bandwidth of a bf16 all-gather.
 
 use crate::contract::kv_layout::KvCachePart;
 use crate::timing::bridge::DType;
@@ -22,12 +22,12 @@ use crate::unison::op::moe_ep::ExpertParallelGroup;
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 
-/// 一次通信里各 rank 贡献多少行。
+/// How many rows each rank contributes to a communication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowsPerRank {
-    /// 每个 rank 一样多：当前批次的这个行数。
+    /// The same for every rank: this row count of the current batch.
     Even(RowCountSource),
-    /// 各 rank 不同：当前批次的 `rank_batches` 里各自的这个行数。
+    /// Different per rank: this row count of each batch in the current batch's `rank_batches`.
     RankBatches(RowCountSource),
 }
 
@@ -44,7 +44,8 @@ impl RowsPerRank {
     }
 }
 
-/// 一次集合通信；rank 的行数超过一次发射的上限时分 k 次，每次每个 rank ceil(行数 / k) 行。Input 记没分之前的行数。
+/// One collective; when a rank's rows exceed the per-launch limit it takes k launches of ceil(rows / k) rows per rank. The Input
+/// records the rows before splitting.
 fn eval_in_launches<K: Probe<Input = MoeEpCollectiveKernelInput>>(kernel: &K, input: MoeEpCollectiveKernelInput, max_rank_tokens_per_launch: Option<u32>,
     active: bool, evaluator: &mut Evaluator) {
     let largest = input.per_rank_tokens.iter().copied().max().unwrap_or(0);
@@ -63,10 +64,10 @@ fn with_rows(shape: &[Extent], row_count_source: RowCountSource) -> Vec<Extent> 
     shape
 }
 
-/// 各 rank 的行收齐到每个 rank，返回 [gathered_rows, …]。shards 是组里每个 rank 的行（形状相同）；程序只写一个 rank 的视角时就给
-/// 这个 rank 的一份。
+/// Gathers all ranks' rows on every rank and returns [gathered_rows, …]. shards are the rows of every rank in the group (equal
+/// shapes), or only this rank's when the program is written from one rank's view.
 ///
-/// 量化的行（FP8）按同样字节数的 bf16 计价（L1 只测 bf16）：宽度折半。
+/// Quantized rows (FP8) are priced as bf16 with the same bytes (L1 only measured bf16): half the width.
 pub fn row_all_gather(name: &str, shards: &[Tensor], rows_per_rank: RowsPerRank, gathered_rows: RowCountSource, group: &ExpertParallelGroup) -> Tensor {
     let shard_info = dsl::tensor_info(shards[0]);
     assert!(shards.len() == 1 || shards.len() == group.rank_count as usize, "{name}: 给一个 rank 的行，或组里每个 rank 各一份");
@@ -89,7 +90,7 @@ pub fn row_all_gather(name: &str, shards: &[Tensor], rows_per_rank: RowsPerRank,
     dsl::record_op(name, Box::new(description), shards.to_vec(), vec![output], vec![])[0]
 }
 
-/// 一行的字节数折成多少个 bf16 元素。
+/// One row's bytes as a number of bf16 elements.
 fn bf16_equivalent_width(name: &str, info: &dsl::TensorInfo) -> Dim {
     let width = info.last_fixed_dimension();
     match info.dtype.size_bytes() {
@@ -137,8 +138,8 @@ impl BuiltOp for BuiltRowAllGatherOp {
     }
 }
 
-/// 每个 rank 对全部行的部分输出求和，按行切回各 rank：partial 是 [全部行, 宽]，返回这个 rank 的行 [shard_rows, 宽]。
-/// 量化的行按同样字节数的 bf16 计价（同 [`row_all_gather`]）。
+/// Sums every rank's partial output over all rows and splits it by row to the ranks: partial is [all rows, width]; returns this rank's rows
+/// [shard_rows, width]. Quantized rows are priced as bf16 with the same bytes (as in [`row_all_gather`]).
 pub fn row_reduce_scatter(name: &str, partial: Tensor, rows_per_rank: RowsPerRank, shard_rows: RowCountSource, group: &ExpertParallelGroup) -> Tensor {
     let partial_info = dsl::tensor_info(partial);
     let description = RowReduceScatterOpDescription {
@@ -194,8 +195,9 @@ impl BuiltOp for BuiltRowReduceScatterOp {
     }
 }
 
-/// all-gather 和它后面的 GEMM 合成一次发射（GEMM 从 peer 的显存直接读行）：shard 是这个 rank 的 bf16 行，weight 是 [n, k]。
-/// 每个 rank 的行补齐到一样多，所以按补齐后的总行数 padded_rows 计价；输出 [gathered_rows, n]。
+/// An all-gather and the GEMM after it in one launch (the GEMM reads rows directly from the peers' memory): shard is this rank's
+/// bf16 rows, weight is [n, k]. Every rank's rows are padded to the same count, so it is priced by the padded total padded_rows.
+/// Output [gathered_rows, n].
 pub fn fused_all_gather_gemm(name: &str, shard: Tensor, weight: Tensor, padded_rows: RowCountSource, gathered_rows: RowCountSource, group: &ExpertParallelGroup) -> Tensor {
     let (shard_info, weight_info) = (dsl::tensor_info(shard), dsl::tensor_info(weight));
     let [output_width, input_width] = weight_info.shape.as_slice() else { panic!("{name}: weight 应为 [n, k]") };
@@ -248,8 +250,8 @@ impl BuiltOp for BuiltFusedAllGatherGemmOp {
     }
 }
 
-/// GEMM 和它后面的 reduce-scatter 合成一次发射：input 是全部行 [rows, k]，weight 是 [n, k]，返回这个 rank 的行 [shard_rows, n]。
-/// 按补齐后的总行数 padded_rows 计价。
+/// A GEMM and the reduce-scatter after it in one launch: input is all rows [rows, k], weight is [n, k]; returns this rank's rows
+/// [shard_rows, n]. Priced by the padded total row count padded_rows.
 pub fn fused_gemm_reduce_scatter(name: &str, input: Tensor, weight: Tensor, padded_rows: RowCountSource, shard_rows: RowCountSource, group: &ExpertParallelGroup) -> Tensor {
     let (input_info, weight_info) = (dsl::tensor_info(input), dsl::tensor_info(weight));
     let [output_width, input_width] = weight_info.shape.as_slice() else { panic!("{name}: weight 应为 [n, k]") };
@@ -302,18 +304,19 @@ impl BuiltOp for BuiltFusedGemmReduceScatterOp {
     }
 }
 
-/// [`fixed_collective`] 的消息按谁的行数算。
+/// Whose row count sets the message size of [`fixed_collective`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MessageRows {
-    /// 当前批次的行数。
+    /// The current batch's row count.
     ThisBatch,
-    /// 当前批次的 `rank_batches` 里字节最多的那个 rank（等量通信把每个 rank 补齐到它）。
+    /// The rank with the most bytes in the current batch's `rank_batches` (an equal-size communication pads every rank to it).
     BusiestRank,
 }
 
-/// 每个 peer 收发同样字节数的 NCCL 通信。消息是 sent 里每个张量的全部行（按各自的行数符号）的字节之和；
-/// 返回收到的张量，行数不变（all-gather 收齐后的布局由调用方用 `dsl::view_with_rows` 看）。没有字节时写零。
-/// extra_bytes_per_peer 是标准网格以外直接测的消息大小。
+/// NCCL communication in which every peer sends and receives the same bytes. The message is the total bytes of all rows of every
+/// tensor in sent (each by its own row count symbol). Returns the received tensors with unchanged row counts (the caller views an
+/// all-gather's gathered layout with `dsl::view_with_rows`). Writes zero without bytes. extra_bytes_per_peer are message sizes
+/// measured in addition to the standard grid.
 pub fn fixed_collective(name: &str, operation: FixedCollectiveOp, sent: &[Tensor], message_rows: MessageRows, group: CommunicationGroup, extra_bytes_per_peer: Vec<u64>) -> Vec<Tensor> {
     let sent_info: Vec<dsl::TensorInfo> = sent.iter().map(|&tensor| dsl::tensor_info(tensor)).collect();
     let row_bytes = |info: &dsl::TensorInfo| info.shape[1..].iter().map(|extent| u64::from(extent.fixed().get())).product::<u64>() * u64::from(info.dtype.size_bytes());
@@ -378,8 +381,8 @@ impl BuiltOp for BuiltFixedCollectiveOp {
     }
 }
 
-/// 把请求已有前缀的 cache 从一个 rank 广播到组里其他 rank：当前批次的每个 `(prefix, _)` 一次广播，消息是 cache 各部分
-/// 这么多 token 的一份字节。一个 slot 记全部广播之和。
+/// Broadcasts the cache of the requests' existing prefixes from one rank to the others in the group: one broadcast per `(prefix, _)`
+/// of the current batch, whose message is that many tokens' bytes over all cache parts. One slot records the sum of all broadcasts.
 pub fn broadcast_prefixes(name: &str, cache_parts: &[KvCachePart], group: CommunicationGroup) {
     copy_prefixes(name, FixedCollectiveOp::Broadcast, cache_parts, group);
 }
@@ -459,9 +462,10 @@ impl BuiltOp for BuiltCopyPrefixesOp {
     }
 }
 
-/// 写在 kernel 里的跨 rank 交换（NVLink 直写 peer 的显存），每个 rank 发 sent 的全部行：没有单独的 launch，按同样字节数的
-/// bf16 all-gather 减去它一行时的时间（launch 和同步的固定开销）计价，再加实测的跨 rank 等待 sync_ms。
-/// gather_width 是拿来计价的 all-gather 一行多少个 bf16 元素。返回收到的张量。
+/// A cross-rank exchange inside a kernel (direct NVLink writes to the peers' memory), where each rank sends all rows of sent. It
+/// has no launch of its own: the price is a bf16 all-gather of the same bytes minus that all-gather's time at one row (the fixed
+/// cost of launch and synchronization), plus the measured cross-rank wait sync_ms. gather_width is the bf16 elements per row of
+/// that all-gather. Returns the received tensor.
 pub fn in_kernel_exchange(name: &str, sent: Tensor, gather_width: Dim, sync_ms: f32, group: &ExpertParallelGroup) -> Tensor {
     let sent_info = dsl::tensor_info(sent);
     let row_bytes = u64::from(sent_info.last_fixed_dimension().get()) * u64::from(sent_info.dtype.size_bytes());
@@ -536,19 +540,20 @@ impl BuiltOp for BuiltInKernelExchangeOp {
     }
 }
 
-/// TP all-reduce 走哪条实现。部署决定。
+/// Which implementation the TP all-reduce takes; set by the deployment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AllReducePath {
-    /// 消息放得进 FlashInfer workspace 时走 `all_reduce_fusion`，超过时走 NCCL（`all_reduce`）。max_rows 是部署一次最多多少行：
-    /// 全都放得进时不建 NCCL 的 slot。
+    /// `all_reduce_fusion` when the message fits FlashInfer's workspace, NCCL (`all_reduce`) when it does not. max_rows is the
+    /// most rows the deployment sends at once; when all of them fit, the NCCL slot is not created.
     FusionThenNccl { max_rows: u32 },
     Nccl,
 }
 
-/// 组内求和，消息是 input 的全部字节，按行数选实现（见 [`AllReducePath`]）。没有行时写零。
+/// Sums input within the group. The message is all of input's bytes and the row count picks the implementation (see
+/// [`AllReducePath`]). Writes zero without rows.
 ///
-/// 和 [`fusion_or_nccl_all_reduce`](crate::unison::op::fusion_or_nccl_all_reduce) 是同一个选择规则；这里是一个 op，
-/// 可以放进 [`repeat`](crate::unison::op::repeat)，并且不建用不到的 slot。
+/// It follows the same rule as [`fusion_or_nccl_all_reduce`](crate::unison::op::fusion_or_nccl_all_reduce), but as a single op:
+/// it can go inside [`repeat`](crate::unison::op::repeat) and does not create slots that are never used.
 pub fn tensor_parallel_all_reduce(name: &str, input: Tensor, path: AllReducePath, group: CommunicationGroup) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let fused = AllReduceFusionKernelConfig {

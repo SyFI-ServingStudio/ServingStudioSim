@@ -1,8 +1,8 @@
-//! MiMo-V2 在 vLLM 上的 fp8 部署（TP = EP）：全局层和滑窗层交替，FFN 是 dense MLP 或只有 routed experts 的 MoE。
-//! 对照 `arch/mimo_v2_vllm_fp8_swa_moe.rs`。
+//! MiMo-V2's fp8 deployment on vLLM (TP = EP): global and sliding-window layers, with a dense MLP or an MoE that has only routed experts.
 //!
-//! 每个子层的输出在 TP 组内求和、加残差、过下一个子层的 norm：行数在融合 kernel 上限内时是一次发射，否则拆开。
-//! embedding 后面也有一次这样的边界（每个 rank 只有自己那份词表的结果）。
+//! Each sublayer's output is summed over the TP group, added to the residual and normalized for the next sublayer: one launch while the
+//! rows fit the fused kernel's limit, separate launches above it (vLLM's `allreduce_rms` pass). The embedding ends in the same boundary,
+//! since each rank only looks up its own part of the vocabulary.
 
 pub mod config;
 
@@ -27,7 +27,7 @@ use crate::unison::op::{self, AllReduceNormNames, CommunicationGroup, ExpertRout
 const ACTIVATION: DType = DType::Bf16;
 const FUSED_ALL_REDUCE_NORM_BACKENDS: &[&str] = &["flashinfer_mnnvl"];
 
-/// 每个 kernel 的默认候选 backend，与原 arch 的常量相同。
+/// Default candidate backends of each kernel.
 fn backend_defaults() -> BackendDefaults {
     BackendDefaults::new()
         .kind::<ElementwiseSpec>(&["triton"])
@@ -46,7 +46,7 @@ struct MimoV2<'a> {
     model: &'a MimoV2ModelCfg,
     hidden: Dim,
     tensor_parallel: CommunicationGroup,
-    /// 这个 GPU 和 TP 数有没有融合的 all-reduce + norm。
+    /// Whether a fused all-reduce + norm exists for this GPU and TP size.
     fuses_all_reduce_norm: bool,
     routing: ExpertRouting,
     embedding: Tensor,
@@ -92,7 +92,7 @@ impl MlpBlock {
     }
 }
 
-/// 一个 rank 的 attention：QKV 是 fp8 linear，rope 只转每个头的前 rotary_dim 维，value 的头宽和 query/key 不同。
+/// One rank's attention: QKV is an fp8 linear, rope rotates each head's first rotary_dim dims, value heads have their own width.
 struct AttentionBlock {
     qkv_proj: Tensor,
     o_proj: Tensor,
@@ -110,7 +110,7 @@ impl AttentionBlock {
         let VarlenAttentionHeads { query_heads, kv_heads, head_dim, value_head_dim } = &self.heads;
         let quantized = op::fp8_per_token_group_quant("attn.qkv_proj.input_quant", normed, self.quant_group_size, "ue8m0_packed_int32");
         let qkv = op::gemm("attn.qkv_proj.gemm", quantized, self.qkv_proj.transposed(), GemmOutput::New);
-        // rope 读 QKV、每 token 的位置（8 字节）和一行 cos/sin。
+        // rope reads QKV, each token's position (8 bytes) and one row of cos/sin.
         let qkv_bytes = qkv.last_dim() * ACTIVATION.size_bytes();
         let rope_input_bytes = qkv_bytes.clone() + 8 + self.rotary_dim * ACTIVATION.size_bytes();
         let rotated = op::elementwise_with_bytes("attn.rope", &[qkv], RowCountSource::PaddedTokens, rope_input_bytes, qkv_bytes, qkv.last_dim(), ACTIVATION);
@@ -201,8 +201,9 @@ impl<'a> MimoV2<'a> {
         })
     }
 
-    /// 求和、加残差、过 norm_weight 的 norm。拆开时后两步是一个 Triton kernel：每行读写 separate_norm_tensors 个 hidden
-    /// （子层边界是求和结果和残差，embedding 边界没有残差）。返回 (新的残差流, norm 后的激活)。
+    /// Sums over the ranks, adds the residual, applies the norm of norm_weight. When split, the last two are one Triton kernel that reads
+    /// separate_norm_tensors hiddens per row (sum and residual at a sublayer boundary; the embedding has no residual). Returns (new
+    /// residual stream, normalized activation).
     fn reduce_and_normalize(&self, boundary: &str, partial: Tensor, residual: Tensor, norm_weight: Tensor, separate_norm_tensors: u32) -> (Tensor, Tensor) {
         let fused = format!("{boundary}.ar_norm.fused");
         let names = AllReduceNormNames { all_reduce: &format!("{boundary}.ar_norm.all_reduce"), fused: self.fuses_all_reduce_norm.then_some(fused.as_str()) };
@@ -217,7 +218,7 @@ impl<'a> MimoV2<'a> {
             Ffn::Dense(mlp) => mlp.forward(normed),
             Ffn::Moe { router, experts } => {
                 let router_logits = op::gemm_fp32_output("moe.router", normed, *router);
-                // 权重是 MXFP4，激活不量化。墙钟取负载最重的 EP rank。
+                // MXFP4 weights, activation not quantized. Wall time is that of the busiest EP rank.
                 dsl::own_rank("moe.ranks", dsl::per_rank(experts.len() as u32, |rank| {
                     op::fused_moe(&format!("moe.routed_rank{rank}"), normed, normed, self.model.mxfp4_block_size, router_logits, experts[rank as usize], &self.routing, rank)
                 }))
@@ -228,7 +229,7 @@ impl<'a> MimoV2<'a> {
     #[program("forward")]
     fn forward(&self) {
         let hidden_bytes = self.hidden.clone() * ACTIVATION.size_bytes();
-        // token id 不计价，借 Fp32 表示每个 4 字节。
+        // Token ids are not priced; Fp32 stands for their 4 bytes.
         let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(RowCountSource::PaddedTokens)], DType::Fp32, false);
         let embedded = op::elementwise_with_bytes("embed", &[token_ids, self.embedding], RowCountSource::PaddedTokens, hidden_bytes.clone() + 4, hidden_bytes.clone(), self.hidden.clone(), ACTIVATION);
         let (mut residual, mut normed) = self.reduce_and_normalize("embed", embedded, embedded, self.layers[0].input_norm, 1);
@@ -240,7 +241,7 @@ impl<'a> MimoV2<'a> {
                 self.reduce_and_normalize("ffn", self.ffn(&layer.ffn, normed), residual, next_norm, 2)
             });
         }
-        // 每个请求取最后一个 token：读它的 8 字节下标和一行 hidden。
+        // The last token of each request: reads its 8-byte index and one hidden row.
         let last_tokens = op::elementwise_with_bytes("logits_select", &[normed], RowCountSource::Requests, hidden_bytes.clone() + 8, hidden_bytes, self.hidden.clone(), ACTIVATION);
         let logits = op::gemm("lm_head", last_tokens, self.lm_head.transposed(), GemmOutput::New);
         dsl::output_port("logits", vec![op::all_gather_as_all_reduce("logits_all_gather", logits, self.tensor_parallel)]);
@@ -303,12 +304,12 @@ mod tests {
         ComparedDeployment::new(name, before, tree, build("mimo".into(), &model(), parallel, demand, bridge).unwrap())
     }
 
-    /// 公开 preset 的捕获尺寸。
+    /// Capture sizes of the public preset.
     fn capture_sizes() -> Vec<u32> {
         [1, 2, 4, 100].into_iter().chain((8..=200).step_by(8)).collect()
     }
 
-    /// 公开 preset（tp4，语料里的真实路由）。
+    /// The public preset (tp4, real routing from the corpus).
     fn public(bridge: &PerfApiBridge) -> ComparedDeployment {
         let corpus = hub_file("18506fd7afbaf925da2d31821287d079fffba5a6/mimo_v26_flash_rl/vllm/diverse_100/capture/20261007/manifest.json");
         let demand = ExpertDemand::corpus(&corpus, 1, 0..model().num_moe_layers() as usize).unwrap();

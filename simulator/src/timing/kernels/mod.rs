@@ -1,7 +1,7 @@
 //! Per-kind L1 kernel structs.
 
 pub mod all_reduce;
-// 训练 kernel（Rust 侧先定契约，Python runner 待实现）。
+// Training kernels.
 pub mod all_gather;
 pub mod reduce_scatter;
 pub mod gemm_dgrad;
@@ -14,7 +14,7 @@ pub mod multi_tensor_l2norm;
 pub mod kda_chunk_train_backward;
 pub mod dsa_sparse_mla_train_backward;
 pub mod grouped_gemm_wgrad;
-// 稠密的 latent attention（Rust 侧先定契约，还没有 Python runner 和 profile.db 的行）。
+// Dense latent attention (no Python runner and no rows in profile.db yet).
 pub mod contiguous_varlen_attention;
 pub mod mla_cache_gather_dequant;
 pub mod attention_state_merge;

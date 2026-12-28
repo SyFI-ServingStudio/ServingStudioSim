@@ -1,7 +1,7 @@
-//! `multi_tensor_l2norm`：梯度的 L2 范数（给 gradient clipping）。每个元素读一次 fp32 main_grad，输出一个标量。
+//! `multi_tensor_l2norm`: L2 norm of the gradients, for gradient clipping. Reads each fp32 main_grad element once and outputs one scalar.
 //!
-//! Apex / Transformer Engine 的 multi-tensor kernel：一次 launch 处理一串 tensor，成本由总元素数决定，与 tensor 怎么分无关。
-//! 训练 kernel，Rust 侧先定契约：Python 的 `MultiTensorL2normArgs` 以后照这里的 payload 字段（backend, num_elements）实现。
+//! The multi-tensor kernel of Apex / Transformer Engine: one launch covers a list of tensors, and its cost depends on the total
+//! element count, not on how the tensors split it. The payload fields (backend, num_elements) match the Python `MultiTensorL2normArgs`.
 
 use crate::timing::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::timing::cache::CacheKind;
@@ -18,7 +18,7 @@ pub struct MultiTensorL2normKernelConfig {
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
 pub struct MultiTensorL2normKernelInput {
-    /// 这一次 launch 处理的元素总数（这个 rank 持有的那份）。
+    /// Elements this launch covers (the rank's own share).
     pub num_elements: u64,
 }
 
@@ -31,7 +31,7 @@ impl KernelSpec for MultiTensorL2normSpec {
     const KIND: KernelKind = "multi_tensor_l2norm";
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        // 2^16 .. 2^34 个元素（一个 rank 的参数从一层的几十万到整个模型的百亿级）。
+        // 2^16 .. 2^34 elements (from a few hundred thousand in one layer to over ten billion in a whole model, per rank).
         SweepGrid::new(vec![Axis::pow2(16, 34)])
     }
 
@@ -67,7 +67,7 @@ mod tests {
         assert_eq!(grid.axes()[0].len(), 19);
     }
 
-    /// 线上字段是给 Python `MultiTensorL2normArgs` 的契约。
+    /// These payload fields are the contract with the Python `MultiTensorL2normArgs`.
     #[test]
     fn enumerate_emits_contract_fields() {
         let config = config();

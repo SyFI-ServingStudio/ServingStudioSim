@@ -1,5 +1,6 @@
-//! `cost_manifest/worker_<pool_tag>_<worker_id>.json` 的格式：simulator 写，analyzer 读，同一份类型。
-//! 读的一侧还认两种旧写法（见 [`LeafDesc`] 的反序列化和 [`CostManifest::contention_rule`]）。
+//! The format of `cost_manifest/worker_<pool_tag>_<worker_id>.json`: the simulator writes it and the analyzer reads it,
+//! with the same types. Reading also accepts two older forms (see [`LeafDesc`]'s deserialization and
+//! [`CostManifest::contention_rule`]).
 
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -136,16 +137,17 @@ pub struct CostManifest {
     pub slots: Vec<LeafDesc>,
     pub nodes: Vec<FlatCostNode>,
     pub node_labels: Vec<Option<String>>,
-    /// 写这份日志的 simulator 用的争用规则。没有这个字段的是旧日志，按旧规则重算。
+    /// The contention rule of the simulator that wrote this log. Older logs lack the field and are recomputed with the
+    /// old rule.
     #[serde(default)]
     pub contention_rule: ContentionRule,
-    /// Per slot, the recorded calls it prices; empty for a hand-written tree.
+    /// Per slot, the recorded calls it prices; empty for a tree built without a recording.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slot_origins: Vec<SlotOrigin>,
 }
 
 impl CostManifest {
-    /// 当前 simulator 编出的一棵树。
+    /// A tree compiled by the current simulator.
     pub fn of_tree(slots: Vec<LeafDesc>, root: &CostNode) -> Self {
         let (nodes, node_labels) = root.flatten();
         CostManifest {
@@ -162,7 +164,7 @@ impl CostManifest {
         CostManifest { slot_origins, ..self }
     }
 
-    /// 没有编译出树的模型。
+    /// A model that compiled no tree.
     pub fn empty() -> Self {
         CostManifest {
             slots: Vec::new(),
@@ -183,7 +185,7 @@ impl CostManifest {
         })
     }
 
-    /// [`Attribution::attribute`]，按这份日志的争用规则。
+    /// [`Attribution::attribute`] with this log's contention rule.
     #[allow(clippy::too_many_arguments)]
     pub fn attribute<const R: usize>(
         &self,
@@ -270,7 +272,8 @@ impl CostManifestDoc {
 mod tests {
     use super::*;
 
-    /// 一份争用规则修正之前写的 manifest（没有 `contention_rule`）：共享专家的 stream 空着时也除过 overlap。
+    /// A manifest from before the contention fix (no `contention_rule`): it divided by overlap even when the shared
+    /// expert's stream was empty.
     const BEFORE_CONTENTION_FIX: &str = r#"{"sections": [{
       "section": "iter",
       "slots": [

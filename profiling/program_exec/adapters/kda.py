@@ -1,6 +1,6 @@
-"""KDA attention 的 kernel。
+"""KDA attention kernels.
 
-递推状态池是 [请求 + 1, 头, head_dim, head_dim]，slot 0 是 vLLM 的 NULL slot。
+The recurrent state pool is [requests + 1, heads, head_dim, head_dim]; slot 0 is vLLM's NULL slot.
 """
 
 from __future__ import annotations
@@ -27,12 +27,12 @@ from profiling.program_exec.ir import ProgramError
 
 
 def _decay_shapes(heads, head_dim):
-    """遗忘门的两个参数。"""
+    """The two parameters of the forget gate."""
     return {"a_log": ((heads,), FP32), "dt_bias": ((heads * head_dim,), FP32)}
 
 
 def _owned_decay(own, shape):
-    """runner 造的那份；它的布局多几个长 1 的维或把头拆开，元素相同。"""
+    """The runner's copy: same elements, with extra length-1 dimensions or the heads split out."""
     expected = _decay_shapes(shape.num_heads, shape.head_dim)
     return {
         name: Value(getattr(own, name), ir_shape=ir_shape)
@@ -80,7 +80,7 @@ class CausalConvDecode(Adapter):
             )
             source = bound.x
             launch = fused
-            # 引擎不给 out，结果写回输入；静态执行写到 IR 的输出，输入不动。
+            # The engine passes no out and overwrites the input; a static run has its own output.
             if (out := output_address("output", source.shape, source.dtype)) is not None:
                 launch = functools.partial(fused, out=out)
             output = segment("", lambda: runner._invoke_fused(launch, bound))
@@ -190,17 +190,17 @@ class SigmoidGatedRmsNorm(Adapter):
         return Launch(run, owned={"weight": Value(weight)})
 
 
-# ───── 有 prefill 的迭代 ─────
+# ───── Iterations with prefill ─────
 
 
 def _boundaries(torch, batch, *, device):
-    """各序列的起始行（vLLM 的 query_start_loc）：decode 每个一行，然后各个 prefill chunk。"""
+    """First row of each sequence (vLLM's query_start_loc): one per decode, then prefill chunks."""
     lengths = [1] * batch.decode_rows + [tokens for _, tokens in batch.prefill_chunks]
     return torch.tensor([0, *itertools.accumulate(lengths)], dtype=torch.int32, device=device)
 
 
 def _state_slots(torch, batch):
-    """每个序列的 (状态 slot, 有没有旧状态)：从头开始的 prefill 没有。"""
+    """Each sequence's (state slot, has old state); a prefill that starts at 0 has none."""
     has_state = [True] * batch.decode_rows + [prefix > 0 for prefix, _ in batch.prefill_chunks]
     slots = torch.arange(1, len(has_state) + 1, dtype=torch.int32, device="cuda")
     return slots, torch.tensor(has_state, dtype=torch.bool, device="cuda")
@@ -242,7 +242,7 @@ class CausalConvPrefill(Adapter):
         fused, metadata_helper = runner._load_vllm_components()
         device = torch.device("cuda", torch.cuda.current_device())
         requests = batch.decode_rows + len(batch.prefill_chunks)
-        # 这个形状只决定状态池的 slot 数和权重；行、边界和元数据换成这次迭代的。
+        # This shape only sets the state pool slots and weights; the rest is this iteration's.
         pool = dataclasses.replace(args, batch_size=requests, sequence_length=1)
         own = runner._build_operands(
             torch, pool, metadata_helper, device=device, state_dim_first=conv_state_dim_first()
@@ -279,7 +279,7 @@ class CausalConvPrefill(Adapter):
 
 @register
 class KdaBetaSigmoid(Adapter):
-    """vLLM 的 ``_cast_sigmoid``：bf16 logits → fp32 beta，一个 torch.compile 的 kernel。"""
+    """vLLM's ``_cast_sigmoid``: bf16 logits → fp32 beta, one torch.compile kernel."""
 
     kind, backend = "kda_beta_sigmoid", "vllm_glm5next"
     registered = False
@@ -312,7 +312,7 @@ class _StateCopy(Adapter):
 
 @register
 class KdaStateGather(_StateCopy):
-    """chunk kernel 之前把各请求的递推状态收成连续的一份；没有旧状态的请求填 0。"""
+    """Gather the recurrent states for the chunk kernel into one buffer, 0 for new requests."""
 
     kind, backend = "kda_state_gather", "vllm_triton"
     supplies = ("状态池的 slot 索引、NULL slot 0 和每个请求有没有旧状态",)
@@ -344,7 +344,7 @@ class KdaStateGather(_StateCopy):
 
 @register
 class KdaStateScatter(_StateCopy):
-    """chunk kernel 之后把新状态写回状态池。"""
+    """Write the chunk kernel's new states back to the state pool."""
 
     kind, backend = "kda_state_scatter", "vllm_triton"
     supplies = ("状态池的 slot 索引",)
@@ -383,7 +383,7 @@ class _KdaChunkPrefill(Adapter):
 
     @staticmethod
     def _views(inputs, heads):
-        """[1, 行, 头, head_dim] 的 q、k、v、gate；q/k/v 是卷积输出里的段，行之间不连续。"""
+        """q, k, v, gate as [1, rows, heads, head_dim]; q/k/v are strided convolution outputs."""
         return [inputs[name].tensor.reshape(heads) for name in ("query", "key", "value", "gate")]
 
 
@@ -447,7 +447,7 @@ class KdaChunkPrefillFlashKda(_KdaChunkPrefill):
     )
 
     def check_call(self, call, operands, batch):
-        # kernel 自己做 sigmoid：IR 里 beta 的 dtype 是 sigmoid 之后的，读到的是上游的 bf16 logits。
+        # The kernel applies the sigmoid: the IR's beta dtype is the result's, the input is bf16.
         beta = dataclasses.replace(operands["beta"], dtype=BF16)
         super().check_call(call, {**operands, "beta": beta}, batch)
 
@@ -491,7 +491,7 @@ class KdaChunkPrefillFlashKda(_KdaChunkPrefill):
                 None,
             )
 
-        # 有间隔的输入和连续的拷贝要算出同样的结果。
+        # Strided inputs and contiguous copies must give the same result.
         initial_state = torch.zeros(state, dtype=torch.float32, device=device)
         results = []
         for q, k, v in (

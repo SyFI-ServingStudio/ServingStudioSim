@@ -1,21 +1,24 @@
-//! 把按 stream 排出的时间（[`CompiledProgram::schedule_from_slots`]）导出成 Chrome trace event JSON：Perfetto
-//! （<https://ui.perfetto.dev>）或 chrome://tracing 直接打开，和 nsys 的泳道视图一样看一个训练 step。
+//! Exports the times scheduled by stream ([`CompiledProgram::schedule_from_slots`]) as Chrome trace event JSON, for Perfetto
+//! (<https://ui.perfetto.dev>) or chrome://tracing: a training step in lanes, as in nsys.
 //!
-//! 格式（Chrome trace event format 的 JSON object 形式，时间单位微秒）：
-//! - 进程 pid 1，进程名写程序和部署；
-//! - 每条 stream 一条泳道（tid = 1 + stream 下标），默认 stream 叫 "compute"，其余用 `dsl::start_async` 的 stream 名；
-//!   tid 0 是"层"泳道：默认 stream 上同一层（同一 micro-batch）的连续调用标成一个区间，像 NVTX range；
-//! - 每个发射 kernel 的调用一个 "X" 事件：name = 调用名（带 micro-batch 和层号），args 里有 kind、backend、层号、micro-batch、
-//!   读写字节、时长来源；时长来源不是全实测的调用名字前加 "~ "（Perfetto 按名字上色，前缀也让颜色分开）；
-//! - 默认 stream 上 wait 的空等（暴露的通信）画成单独的 "X" 事件，名字 "wait <stream>: <等的调用>"；不空等的 wait 不画；
-//! - 内存：两条 "C"（counter）曲线，"activation GiB"（按时间的激活占用，`report::scheduled_memory_curve`）和
-//!   "resident GiB"（参数、梯度缓冲、optimizer 状态，常数）。
+//! The format (JSON object form of the Chrome trace event format, times in microseconds):
+//! - one process, pid 1, named after the program and deployment;
+//! - a lane per stream (tid = 1 + stream index): the default stream is "compute", the others have their `dsl::start_async` name. tid 0 is
+//!   the layer lane: consecutive calls of one layer (and micro-batch) on the default stream form a range, like an NVTX range;
+//! - an "X" event per call that launches kernels, named after the call (with micro-batch and layer number); args has kind, backend,
+//!   layer, micro-batch, bytes read and written, and duration source. A call not fully measured gets the prefix "~ " (Perfetto colors by
+//!   name, so the prefix also separates the colors);
+//! - idle time in a wait on the default stream (exposed communication) is its own "X" event, "wait <stream>: <awaited call>"; a wait
+//!   without idle time is not drawn;
+//! - memory: two "C" (counter) curves, "activation GiB" (activations by time, `report::scheduled_memory_curve`) and "resident GiB"
+//!   (parameters, gradient buffers, optimizer state; constant).
 //!
-//! 时长来源（[`mixed_durations`]）：大多数训练 kernel 在 profile.db 里还没有行。每个 slot 单独查：用 slot 的 kind 和
-//! config（cost tree 的 `LeafDesc.kernel_config`）经 kernel 注册表（`kernel-query` 用的同一个）在真实 bridge 上建 kernel，
-//! 能建出来（profile.db 有这个 config 的全部行）且查到的点有覆盖就用实测；否则用占位时长表（[`placeholder_kind_time_ms`]）。
-//! bridge 在 `PerfApiBridge::new()` 下关着 JIT profiling：缺行时 `get_times` 报 MissingEntry，`Kernel::build` 返回错误，
-//! 不会去测（见 `timing/bridge/core.rs` 的 `disable_jit_profiling`）；这里不改 bridge。
+//! Duration sources ([`mixed_durations`]): most training kernels have no rows in profile.db yet. Each slot is looked up on its own: its
+//! kind and config (`LeafDesc.kernel_config` in the cost tree) build a kernel on the real bridge through the kernel registry that
+//! `kernel-query` uses. If it builds (profile.db has all rows of the config) and the point is covered, the time is measured; otherwise it
+//! comes from the placeholder table ([`placeholder_kind_time_ms`]). `PerfApiBridge::new()` has JIT profiling off, so with a missing row
+//! `get_times` reports MissingEntry and `Kernel::build` returns an error instead of profiling (see `disable_jit_profiling` in
+//! `timing/bridge/core.rs`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -29,10 +32,10 @@ use crate::unison::compile::{CompiledProgram, ScheduleResult};
 use crate::unison::dsl::{async_scope_of, CallKind, Recording};
 use crate::unison::report;
 
-/// 占位时长（毫秒，每个 L1 kind 一个固定值）：不来自 profile.db，只用来检验排时间、内存账的结构与方向，和在时间线里给没有
-/// profile 行的 kernel 一个量级。量级照 B200 上 131072 序列（每 rank 16384 token）的粗估：一层的计算十几毫秒，一次 FSDP
-/// all-gather 几毫秒，fp32 reduce-scatter 和跨节点 all-reduce 更长。`p2p_inter` 是 ring 的一步（跨节点的 op 乘步数）。
-/// 原来是 GLM 训练测试里的 `fake_kind_time_ms`，挪到这里给模型外用。
+/// Placeholder durations (milliseconds, one per L1 kind), not from profile.db. They only check the structure and direction of the
+/// schedule and the memory account, and give kernels without profile rows a magnitude. Rough estimates for a 131072 sequence on B200
+/// (16384 tokens per rank): a layer computes for over ten milliseconds, an FSDP all-gather takes a few, fp32 reduce-scatter and
+/// all-reduce across nodes take longer. `p2p_inter` is one step of the ring (an op across nodes multiplies by the steps).
 pub fn placeholder_kind_time_ms(kind: &str) -> f32 {
     match kind {
         "all_gather" => 3.0,
@@ -51,29 +54,29 @@ pub fn placeholder_kind_time_ms(kind: &str) -> f32 {
     }
 }
 
-/// 一个 slot 的时长从哪来。
+/// Where a slot's duration comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DurationSource {
-    /// profile.db 的实测（插值）。
+    /// Measured (interpolated from profile.db).
     Measured,
-    /// 占位时长表。
+    /// The placeholder table.
     Placeholder,
-    /// 这一迭代不执行（`dsl::when` 不成立）：时长为零。
+    /// Does not run in this iteration (its `dsl::when` fails): zero.
     NotExecuted,
 }
 
-/// 每个 slot 的时长和来源，按 slot 顺序。
+/// Each slot's duration and source, in slot order.
 pub struct MixedDurations {
     pub slots: Vec<LeafMetrics>,
     pub sources: Vec<DurationSource>,
     /// The fastest backend of each launch of a measured slot. Launches of one slot can differ; empty when not measured.
     pub measured_backends: Vec<Vec<String>>,
-    /// 用了占位的 (kind, 原因) → slot 数。原因是 kernel 建不出来时错误信息的第一行，或 "查到的点没有覆盖"。
+    /// (kind, reason) → slots with placeholders. The reason is the first line of the build error, or that the point is not covered.
     pub placeholder_reasons: BTreeMap<(String, String), usize>,
 }
 
 impl MixedDurations {
-    /// 全部用占位时长（不查 profile.db）。
+    /// Only placeholder durations, without profile.db.
     pub fn placeholder_only(compiled: &CompiledProgram, batch: &IterationBatch, placeholder_time_ms: impl Fn(&str) -> f32) -> Self {
         let (_, executed) = compiled.slot_inputs(batch);
         let mut durations = MixedDurations {
@@ -96,9 +99,9 @@ impl MixedDurations {
     }
 }
 
-/// 混合时长：每个 slot 能从 profile.db 查到就用实测，否则用占位（规则见模块注释）。compiled 可以是 structure_only 编出的
-/// （slot 的 Input 由 [`CompiledProgram::slot_inputs`] 求，不对 kernel 求时）；bridge 是真实的 `PerfApiBridge::new()`。
-/// 同一 (kind, config) 的 kernel 只建一次。
+/// Each slot's duration, measured if profile.db has it and a placeholder otherwise (rules in the module comment). compiled may be built
+/// with structure_only, since [`CompiledProgram::slot_inputs`] gives the Inputs without timing a kernel; bridge is the real
+/// `PerfApiBridge::new()`. A kernel is built once per (kind, config).
 pub fn mixed_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridge: &PerfApiBridge, placeholder_time_ms: impl Fn(&str) -> f32)
     -> MixedDurations {
     let launches = compiled.slot_launches(batch);
@@ -119,7 +122,7 @@ pub fn mixed_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridg
         let build = |config: &Value| {
             let entry = inventory::iter::<KernelQueryEntry>.into_iter().find(|entry| entry.kind == slot.kind)
                 .ok_or_else(|| format!("kernel 注册表里没有 kind {}", slot.kind))?;
-            // 原因只留第一行、去掉缺的那个 spec 的明细（每个 spec 不同，留着会把同一种原因拆成很多条）。
+            // Only the first line, without the missing spec: specs differ, and keeping them would split one reason into many entries.
             (entry.build)(config.clone(), bridge).map_err(|error| {
                 let message = error.to_string();
                 let first_line = message.lines().next().unwrap_or("");
@@ -127,7 +130,7 @@ pub fn mixed_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridg
             })
         };
         let mut backends = Vec::with_capacity(launches.inputs.len());
-        // 一个 slot 发射几次时逐次查、求和；`repeat` 已经在 cost tree 的 Scale 里。
+        // A slot with several launches sums over them; `repeat` is already in the cost tree's Scale.
         let measured = launches.inputs.iter().enumerate().try_fold(LeafMetrics::ZERO, |mut sum, (launch, input)| {
             let mut config = slot.kernel_config.clone();
             if let Some(backends) = launches.restricted_to(launch) {
@@ -163,7 +166,7 @@ pub fn mixed_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridg
     durations
 }
 
-/// 一条 stream 的忙时间，按时长来源拆开。
+/// A stream's busy time, split by duration source.
 #[derive(Clone, Debug)]
 pub struct StreamTimeSplit {
     pub name: String,
@@ -172,17 +175,16 @@ pub struct StreamTimeSplit {
     pub placeholder_ms: f64,
 }
 
-/// 时间线的汇总。
 #[derive(Clone, Debug)]
 pub struct TraceSummary {
     pub total_ms: f64,
-    /// 默认 stream 因 wait 空等的时间（暴露的通信）。
+    /// Idle time of the default stream in waits (exposed communication).
     pub exposed_wait_ms: f64,
-    /// 第 0 个是默认（计算）stream。
+    /// The first is the default (compute) stream.
     pub streams: Vec<StreamTimeSplit>,
 }
 
-/// 时间线里默认 stream 的名字（nsys 里一般叫 compute stream）。
+/// The default stream's name in the timeline (nsys usually calls it the compute stream).
 const COMPUTE_STREAM: &str = "compute";
 const PROCESS_ID: u32 = 1;
 const LAYER_LANE: u32 = 0;
@@ -191,12 +193,14 @@ fn microseconds(time_ms: f64) -> f64 {
     time_ms * 1000.0
 }
 
-/// 排时间并导出时间线。返回 (Chrome trace JSON, 排出的时间, 汇总)。program 是 `recording` 里的程序名，title 写进进程名。
+/// Schedules and exports the timeline: (Chrome trace JSON, schedule, summary). program names a program of `recording`; title goes into
+/// the process name.
 pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledProgram, batch: &IterationBatch, durations: &MixedDurations, title: &str)
     -> Result<(Value, ScheduleResult, TraceSummary), BuildError> {
     let program_index = recording.program_index(program);
     let schedule = compiled.schedule_from_slots(&durations.slots);
-    // 只留实测 slot 再排一次：每个调用的时长（end − start，async 调用的推迟不改变时长）就是它的实测部分。调用顺序与上面相同。
+    // A second schedule with only the measured slots: a call's duration in it (end − start, which delays of async calls do not change) is
+    // its measured part. The calls are in the same order.
     let measured_only: Vec<LeafMetrics> = durations.slots.iter().zip(&durations.sources)
         .map(|(metrics, source)| if *source == DurationSource::Measured { *metrics } else { LeafMetrics::ZERO })
         .collect();
@@ -204,7 +208,7 @@ pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledPro
     let call_slots = compiled.call_slot_indices();
     let tree = compiled.tree();
 
-    // 每个 handle 的 stream 名和最后一个调用：wait 事件的名字用。
+    // Each handle's stream name and last call, for the names of wait events.
     let mut handle_last_call: HashMap<usize, (String, usize)> = HashMap::new();
     for scheduled in &schedule.calls {
         if let Some((handle_id, stream)) = async_scope_of(&recording.calls[scheduled.call_index]) {
@@ -301,8 +305,9 @@ pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledPro
         }
     }
 
-    // 层泳道：默认 stream 上同一 (micro-batch, 层) 的连续调用（含 wait）是一个区间。train_step 里同一层在一个 micro-batch 里出现
-    // 两次（forward、backward）；不在 micro-batch 里的（单独的程序，或 train_step 里 optimizer 的分段）按出现次序加 "#2"、"#3"。
+    // Layer lane: consecutive calls (waits included) of one (micro-batch, layer) on the default stream form a range. In a train_step a
+    // layer appears twice per micro-batch (forward, backward). Outside micro-batches (a separate program, or the optimizer's segments of
+    // a train_step) repeats get "#2", "#3".
     let mut layer_ranges: Vec<(Option<usize>, usize, f64, f64)> = Vec::new();
     for scheduled in schedule.calls.iter().filter(|scheduled| scheduled.stream_index == 0) {
         let call = &recording.calls[scheduled.call_index];
@@ -332,7 +337,7 @@ pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledPro
         }));
     }
 
-    // 内存 counter：激活（按时间）和常驻（常数）。
+    // Memory counters: activations (by time) and resident (constant).
     for (time_ms, bytes) in report::scheduled_memory_curve(recording, program_index, batch, &schedule) {
         events.push(json!({"name": "activation GiB", "ph": "C", "pid": PROCESS_ID, "ts": microseconds(time_ms), "args": {"activation": report::gib(bytes)}}));
     }
@@ -359,7 +364,7 @@ pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledPro
     Ok((trace, schedule, summary))
 }
 
-/// 写成 JSON 文件（建好上级目录）。
+/// Writes the JSON file, creating its directory.
 pub fn write_chrome_trace(path: &Path, trace: &Value) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -367,7 +372,8 @@ pub fn write_chrome_trace(path: &Path, trace: &Value) -> std::io::Result<()> {
     std::fs::write(path, serde_json::to_string(trace).expect("trace 能序列化"))
 }
 
-/// 时间线的格式：泳道、调用事件、wait 事件、层区间和内存 counter。自造 3 层 prefetch 程序，全部占位时长。
+/// The timeline's format: lanes, call events, wait events, layer ranges and memory counters, on a made-up 3-layer prefetch program with
+/// only placeholder durations.
 #[cfg(test)]
 mod tests {
     use super::{chrome_trace, DurationSource, MixedDurations};
@@ -413,7 +419,7 @@ mod tests {
         let backend_defaults = BackendDefaults::new().kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["torch"]);
         let compiled = CompiledProgram::build(&recording, "forward", "test", LayerFolding::AdjacentIdentical, &backend_defaults,
             &PerfApiBridge::structure_only()).unwrap();
-        // 计算 2 ms、通信 5 ms（按调用名）：通信比计算长，每层开始都空等。
+        // Compute 2 ms, communication 5 ms (by call name): communication is longer, so every layer starts with an idle wait.
         let mut durations = MixedDurations::placeholder_only(&compiled, &batch(), |_| 0.0);
         for (slot, metrics) in compiled.tree().slots.iter().zip(&mut durations.slots) {
             metrics.m.time_ms = if slot.name.ends_with(".communication") { 5.0 } else { 2.0 };
@@ -430,7 +436,7 @@ mod tests {
         assert_eq!(calls.len(), 3 + 3, "3 次计算 + 3 次通信");
         assert!(calls.iter().all(|event| event["name"].as_str().unwrap().starts_with("~ ")));
         assert_eq!(calls.iter().find(|event| event["args"]["call"] == "layers.1.compute").unwrap()["args"]["layer"], 1);
-        // 空等：序言的 5 + 两层各 5 − 2 = 11，三个 wait 事件。
+        // Idle: 5 in the prologue + 5 − 2 in each of two layers = 11, in three wait events.
         let waits: Vec<&serde_json::Value> = events.iter().filter(|event| event["cat"] == "wait").collect();
         assert_eq!(waits.len(), 3);
         let waited: f64 = waits.iter().map(|event| event["dur"].as_f64().unwrap()).sum();

@@ -1,5 +1,5 @@
-//! GLM-5.3-Flash 训练模型的结构测试（`structure_only`，不读 profile.db）：录制和编译、每个 kind 的 slot 数、一致性检查、
-//! 内存账，以及打印的摘要表；dry-run 列出 profile.db 缺的行（`#[ignore]`）。
+//! Structure tests of the GLM-5.3-Flash training model (`structure_only`, no profile.db): recording and compiling, slots per kind,
+//! consistency check, memory account and printed summary tables; a dry run lists the rows profile.db lacks (`#[ignore]`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -20,7 +20,7 @@ fn model_cfg() -> Glm53FlashModelCfg {
     repository_model_cfg().unwrap()
 }
 
-/// 64 张 B200：稠密网格 (dense_replicate, dense_fsdp, cp) = (8, 1, 8)，专家网格 (expert_fsdp, ep) 由参数给。
+/// 64 B200: dense grid (dense_replicate, dense_fsdp, cp) = (8, 1, 8), expert grid (expert_fsdp, ep) from the arguments.
 fn deployment(expert_fsdp_size: u32, expert_parallel_size: u32, sequence_length: u32) -> Glm53FlashTrainDeployment {
     Glm53FlashTrainDeployment::b200_64_gpus(expert_fsdp_size, expert_parallel_size, sequence_length)
 }
@@ -31,7 +31,7 @@ fn build_with(expert_fsdp_size: u32, expert_parallel_size: u32, sequence_length:
         .unwrap_or_else(|error| panic!("({expert_fsdp_size}, {expert_parallel_size}) 序列 {sequence_length} 构建失败：{error:?}"))
 }
 
-/// 每个 slot 在一次执行里算几次：外层所有 Scale 的乘积。
+/// How often each slot counts in one execution: the product of all enclosing Scales.
 fn slot_multipliers(tree: &CostTree) -> Vec<u32> {
     fn walk(node: &CostNode, factor: u32, multipliers: &mut Vec<u32>) {
         match node {
@@ -48,7 +48,7 @@ fn slot_multipliers(tree: &CostTree) -> Vec<u32> {
     multipliers
 }
 
-/// 每个 L1 kind 的 (slot 数, 乘上 Scale 后的执行次数)。
+/// Per L1 kind: (slots, executions after applying Scale).
 fn kind_counts(tree: &CostTree) -> BTreeMap<String, (u32, u32)> {
     let mut counts = BTreeMap::new();
     for (slot, multiplier) in tree.slots.iter().zip(slot_multipliers(tree)) {
@@ -84,84 +84,81 @@ fn records_and_compiles_both_expert_grids() {
     }
 }
 
-// ───────────────────────── slot 数 ─────────────────────────
+// ───────────────────────── Slot counts ─────────────────────────
 //
-// 层的种类（45 层）：attention 是 KDA（K）或 DSA（D，第 3、7、…、43 层，共 11 层）；FFN 是 dense（d，第 0–2 层）或
-// MoE（m，第 3–44 层，共 42 层）。KDA 共 34 层。
+// Layer types (45 layers): attention is KDA (K, 34 layers) or DSA (D, layers 3, 7, …, 43, 11 layers); the FFN is dense (d, layers 0–2)
+// or MoE (m, layers 3–44, 42 layers).
 //
-// AllIdentical 折叠（层的调用序列相同就归成一组，一组一份 slot）：
-// - forward 第 i 层 = wait 第 i 层的 all-gather + 发出第 i+1 层的 all-gather（稠密，下一层是 MoE 时再加专家；第 44 层发出
-//   head 的）+ 算第 i 层，所以按 (本层, 下一层) 分组：{0,1} (Kd, Kd)、{2} (Kd, Dm)、{3,7,…,43} (Dm, Km) 11 层、
-//   {4,5,8,9,…,40,41} (Km, Km) 20 层、{6,10,…,42} (Km, Dm) 10 层、{44} (Km, head)。共 6 组。
-// - backward 第 i 层 = wait + 发出第 i−1 层的 all-gather + 重算并 backward 第 i 层 + 发出本层的 reduce-scatter（第一版把
-//   第 i+1 层的 reduce-scatter 推迟到第 i 层，按 (上一层, 本层, 下一层) 分 9 组；现在本层算完就发出，按 (上一层, 本层)
-//   分组）：{0} (无, Kd)、{1,2} (Kd, Kd)、{3} (Kd, Dm)、{4,8,…,40,44} (Dm, Km) 11 层、{5,6,9,10,…,41,42} (Km, Km) 20 层、
-//   {7,11,…,43} (Km, Dm) 10 层。共 6 组。
+// AllIdentical folding (layers with the same call sequence form a group, one set of slots per group):
+// - forward layer i = wait for layer i's all-gather + start layer i+1's (dense, plus experts if the next layer is MoE; layer 44 starts the
+//   head's) + compute layer i, so groups follow (this layer, next layer): {0,1} (Kd, Kd), {2} (Kd, Dm), {3,7,…,43} (Dm, Km) 11 layers,
+//   {4,5,8,9,…,40,41} (Km, Km) 20 layers, {6,10,…,42} (Km, Dm) 10 layers, {44} (Km, head). 6 groups.
+// - backward layer i = wait + start layer i−1's all-gather + recompute and backward of layer i + start this layer's reduce-scatter, so
+//   groups follow (previous layer, this layer): {0} (none, Kd), {1,2} (Kd, Kd), {3} (Kd, Dm), {4,8,…,40,44} (Dm, Km) 11 layers,
+//   {5,6,9,10,…,41,42} (Km, Km) 20 layers, {7,11,…,43} (Km, Dm) 10 layers. 6 groups.
 //
-// 每层的调用：
-// - KDA forward：CP 段末状态 all-gather 1 次。DSA forward：indexer key、latent KV 的 all-gather 共 2 次。
-// - MoE forward：dispatch、combine 两次 moe_alltoall；gate_up、down 两次 grouped_gemm。
-// - backward 每层先整层重算（forward 的全部调用再来一次），再：KDA 多一次段初始状态梯度的 all-gather 和一次
-//   kda_chunk_train_backward；DSA 多一次 latent KV 梯度的 reduce-scatter 和一次 dsa_sparse_mla_train_backward；MoE 多
-//   combine / dispatch 的 backward 两次 moe_alltoall、两次 grouped_gemm（dgrad）、两次 grouped_gemm_wgrad。
+// Calls per layer:
+// - KDA forward: 1 CP all-gather of segment final states. DSA forward: 2 all-gathers, indexer keys and latent KV.
+// - MoE forward: 2 moe_alltoall (dispatch, combine); 2 grouped_gemm (gate_up, down).
+// - backward first recomputes the layer (all forward calls again), then: KDA adds an all-gather of the segments' initial-state gradients
+//   and a kda_chunk_train_backward; DSA adds a reduce-scatter of the latent KV gradient and a dsa_sparse_mla_train_backward; MoE adds 2
+//   moe_alltoall (backward of combine / dispatch), 2 grouped_gemm (dgrad) and 2 grouped_gemm_wgrad.
 //
-// 跨节点的组改用 p2p_inter 计价之后（两种网格的 eFSDP 组都跨节点；EP16 跨两个节点，EP8 在节点内）：
-// - 专家的 all-gather / reduce-scatter 从 all_gather / reduce_scatter 里移到 p2p_inter：一次调用一个 slot，执行次数乘 ring
-//   的步数 eFSDP − 1（(4,16) 3 步，(8,8) 7 步）；
-// - EP16 的每次 all-to-all 是两个 leaf：p2p_inter（跨节点）+ moe_alltoall（节点内），moe_alltoall 的个数不变，p2p_inter 多一个；
-// - 稠密的跨副本 all-reduce（副本组 8 个 rank 跨节点）从 all_reduce 移到 p2p_inter：一次调用 2·(8 − 1) = 14 步。
+// Groups across nodes are priced by p2p_inter (the eFSDP group in both grids; EP16 spans two nodes, EP8 stays in one):
+// - expert all-gather / reduce-scatter: one slot per call, executed once per ring step, eFSDP − 1 ((4,16) 3 steps, (8,8) 7 steps);
+// - each EP16 all-to-all is two leaves: p2p_inter (across nodes) + moe_alltoall (within a node);
+// - the dense all-reduce over replicas (8 ranks across nodes): 2·(8 − 1) = 14 steps per call.
 
-/// forward，(slot 数, 执行次数)。
+/// forward, (slots, executions).
 const FORWARD: [(&str, u32, u32); 6] = [
-    // slot：层外 2 个（embedding、序言第 0 层）+ 每组：{0,1} 2（prefetch 稠密 + 状态）、{2} 2、DSA 组 3（2 + prefetch 稠密）、
-    //   (Km,Km) 2、(Km,Dm) 2、{44} 2（状态 + head 的 all-gather）= 2 + 13 = 15（专家的 prefetch 移到 p2p_inter 之前是 19）。
-    // 执行：层外 2 + head 1 + prefetch 稠密 44（第 1–44 层）+ KDA 状态 34 + DSA 22 = 103（之前多 prefetch 专家 42，145）。
+    // Slots: 2 outside layers (embedding, prologue layer 0) + per group {0,1} 2 (dense prefetch + state), {2} 2, DSA group 3 (2 + dense
+    //   prefetch), (Km,Km) 2, (Km,Dm) 2, {44} 2 (state + the head's all-gather) = 2 + 13 = 15.
+    // Executions: 2 outside layers + head 1 + dense prefetch 44 (layers 1–44) + KDA state 34 + DSA 22 = 103.
     ("all_gather", 2 + 2 + 2 + 3 + 2 + 2 + 2, 3 + 44 + 34 + 2 * 11),
-    // slot：4 个 MoE 组各 2；执行：42 层各 2。
+    // Slots: 2 in each of the 4 MoE groups; executions: 2 in each of 42 layers.
     ("moe_alltoall", 4 * 2, 42 * 2),
     ("grouped_gemm", 4 * 2, 42 * 2),
-    // forward 没有新 kind。
+    // Kinds of the attention cores; forward has no reduce_scatter.
     ("kda_chunk_prefill", 5, 34),
     ("dsa_sparse_mla_attention", 1, 11),
     ("reduce_scatter", 0, 0),
 ];
 
-/// backward，(slot 数, 执行次数)。
+/// backward, (slots, executions).
 const BACKWARD: [(&str, u32, u32); 8] = [
-    // slot：层外 3 个（head 的 all-gather、prefetch 第 44 层的稠密和专家）+ 每组 [all-gather 上一层（上一层是 MoE 时多专家）+
-    //   重算的 CP all-gather（K 1、D 2）+ KDA 状态梯度 1]：{0} 0+2、{1,2} 1+2、{3} 1+2、(Dm,Km) 2+2、(Km,Km) 2+2、(Km,Dm) 2+2
-    //   = 3 + 20 = 23（第一版 9 组 34）。
-    // 执行：层外 3 + 第 i−1 层稠密 44 + 专家 41（第 3–43 层）+ 重算 CP 56（34 + 22）+ KDA 状态梯度 34 = 178（不变）。
-    // 专家的 all-gather 移到 p2p_inter 之后：层外少 1（第 44 层的专家），上一层是 MoE 的三组（(Dm,Km)、(Km,Km)、(Km,Dm)）各少 1，
-    //   23 − 4 = 19；执行少 42（层外 1 + 第 3–43 层 41），178 − 42 = 136。
+    // Slots: 2 outside layers (the head's all-gather, dense prefetch of layer 44) + per group [dense all-gather of the previous layer +
+    //   recomputed CP all-gathers (K 1, D 2) + KDA state gradient 1]: {0} 0+2, {1,2} 1+2, {3} 1+2, (Dm,Km) 1+2, (Km,Km) 1+2, (Km,Dm) 1+2
+    //   = 2 + 17 = 19. The expert all-gathers are in p2p_inter.
+    // Executions: 2 outside layers + 44 dense all-gathers of layer i−1 + 56 recomputed CP (34 + 22) + 34 KDA state gradients = 136.
     ("all_gather", 2 + 2 + 2 + 2 + 3 + 3 + 3 + 2, 2 + 44 + 56 + 34),
-    // slot：层外 2 个（head、embedding）+ 每组 [本层稠密 + DSA 的 KV 梯度 1]：{0} 1、{1,2} 1、{3} 1+1、
-    //   (Dm,Km) 1、(Km,Km) 1、(Km,Dm) 1+1 = 2 + 8 = 10（专家的 reduce-scatter 移到 p2p_inter 之前 14，第一版 19）。
-    // 执行：层稠密 45 + head 1 + KV 梯度 11 + embedding 1 = 58（之前多层专家 42，100）。
+    // Slots: 2 outside layers (head, embedding) + per group [this layer's dense + DSA's KV gradient 1]: {0} 1, {1,2} 1, {3} 1+1, (Dm,Km) 1,
+    //   (Km,Km) 1, (Km,Dm) 1+1 = 2 + 8 = 10. The expert reduce-scatters are in p2p_inter.
+    // Executions: 45 dense layers + head 1 + 11 KV gradients + embedding 1 = 58.
     ("reduce_scatter", 2 + 1 + 1 + 2 + 1 + 1 + 2, 45 + 1 + 11 + 1),
-    // slot：4 个 MoE 组（{3}、(Dm,Km)、(Km,Km)、(Km,Dm)）各 4（重算 2 + backward 2）；执行：42 层各 4。
+    // Slots: 4 in each of the 4 MoE groups ({3}, (Dm,Km), (Km,Km), (Km,Dm)), recompute 2 + backward 2; executions: 4 in each of 42 layers.
     ("moe_alltoall", 4 * 4, 42 * 4),
-    // 重算 2 + dgrad 2（复用 grouped_gemm）。
+    // Recompute 2 + dgrad 2 (which reuses grouped_gemm).
     ("grouped_gemm", 4 * 4, 42 * 4),
-    // 新 kind。gate_up、down 各一次。
+    // Once for gate_up and once for down.
     ("grouped_gemm_wgrad", 4 * 2, 42 * 2),
-    // 新 kind。KDA 组：{0}、{1,2}、(Dm,Km)、(Km,Km) 共 4 组。
+    // 4 KDA groups: {0}, {1,2}, (Dm,Km), (Km,Km).
     ("kda_chunk_train_backward", 4, 34),
-    // 新 kind。DSA 组：{3}、(Km,Dm)。
+    // 2 DSA groups: {3}, (Km,Dm).
     ("dsa_sparse_mla_train_backward", 2, 11),
-    // 重算的 forward 也在 backward 程序里。
+    // The recomputed forward is also in the backward program.
     ("kda_chunk_prefill", 4, 34),
 ];
 
-/// optimizer：梯度范数 all-reduce 1 次；跨副本梯度 all-reduce 1 次（跨节点，p2p_inter 的 ring：2·(8 − 1) = 14 步）；l2norm 和
-/// Adam 每层一段加 lm_head 一段（46 次），按元素数折成 4 个 slot（Kd 的第 0–2 层、Dm、Km、lm_head 段）。
+/// optimizer: 1 gradient norm all-reduce; 1 gradient all-reduce over replicas (across nodes, p2p_inter ring: 2·(8 − 1) = 14 steps); l2norm
+/// and Adam once per layer plus once for lm_head (46), folded by element count into 4 slots (Kd layers 0–2, Dm, Km, the lm_head chunk).
 const OPTIMIZER: [(&str, u32, u32); 4] = [("all_reduce", 1, 1), ("p2p_inter", 1, 14), ("multi_tensor_adam", 4, 46), ("multi_tensor_l2norm", 4, 46)];
 
-/// p2p_inter 的 (slot 数, 执行次数)，执行次数含 ring 的步数。forward、backward 依网格而定：
-/// - 专家 all-gather：forward 4 个 slot（下一层是 MoE 的四组 {2}、(Dm,Km)、(Km,Km)、(Km,Dm)），42 次；backward 4 个 slot（层外第 44
-///   层 + 上一层是 MoE 的三组），42 次；每次 eFSDP − 1 步；
-/// - 专家 reduce-scatter（backward）：4 个 MoE 组 4 个 slot，42 次，每次 eFSDP − 1 步；
-/// - EP16 的 all-to-all 跨节点部分：forward 4 个 MoE 组 × 2 = 8 个 slot、84 次；backward × 4（重算 2 + 反向 2）= 16 个 slot、168 次。
+/// p2p_inter (slots, executions), executions including ring steps. forward and backward depend on the grid:
+/// - expert all-gather, eFSDP − 1 steps each: forward 4 slots (the groups whose next layer is MoE: {2}, (Dm,Km), (Km,Km), (Km,Dm)), 42
+///   calls; backward 4 slots (layer 44 outside layers + the three groups whose previous layer is MoE), 42 calls;
+/// - expert reduce-scatter (backward): 4 slots for the 4 MoE groups, 42 calls of eFSDP − 1 steps;
+/// - cross-node part of the EP16 all-to-all: forward 4 MoE groups × 2 = 8 slots, 84 calls; backward × 4 (recompute 2 + backward 2) = 16,
+///   168.
 fn p2p_inter_counts(expert_fsdp_size: u32, expert_parallel_size: u32) -> ((u32, u32), (u32, u32)) {
     let ring_steps = expert_fsdp_size - 1;
     let ep_across_nodes = expert_parallel_size > 8;
@@ -194,7 +191,7 @@ fn slot_counts_per_kind() {
     }
 }
 
-/// 不折叠时执行次数相同（AdjacentIdentical 只合并相邻的同构层：(Km, Km) 的 4、5 层这种）。
+/// Executions do not depend on folding (AdjacentIdentical merges only adjacent identical layers, such as the (Km, Km) layers 4 and 5).
 #[test]
 fn executions_do_not_depend_on_folding() {
     let bridge = PerfApiBridge::structure_only();
@@ -208,9 +205,9 @@ fn executions_do_not_depend_on_folding() {
         adjacent.forward_program().n_slots(), all.backward_program().n_slots(), adjacent.backward_program().n_slots());
 }
 
-// ───────────────────────── 一致性检查 ─────────────────────────
+// ───────────────────────── Consistency check ─────────────────────────
 
-/// 唯一的错误是 DSA indexer 的四个参数没有梯度（indexer 只有 forward，见 dsa.rs）；没有警告（stash 全被 backward 读到）。
+/// The only errors: DSA's four indexer parameters have no gradient (forward only, see dsa.rs). No warnings (backward reads all the stash).
 #[test]
 fn consistency_check_reports_only_indexer_parameters() {
     let bridge = PerfApiBridge::structure_only();
@@ -230,20 +227,20 @@ fn consistency_check_reports_only_indexer_parameters() {
     }
 }
 
-// ───────────────────────── 内存 ─────────────────────────
+// ───────────────────────── Memory ─────────────────────────
 //
-// 每层的参数元素数（完整，未切分）：
-// - KDA（64 头 × 128）：in_proj (3·8192 + 64 + 2·128)·4096 = 24896·4096 = 101,974,016；f_b_proj、g_b_proj 各 8192·128
-//   = 1,048,576；o_proj 4096·8192 = 33,554,432。合计 137,625,600。
-// - DSA（有梯度的）：fused_qkv_a (1536 + 512)·4096 = 8,388,608；q_b_proj 64·256·1536 = 25,165,824；q_absorb 64·512·256
-//   = 8,388,608；v_up 64·256·512 = 8,388,608；o_proj 4096·64·256 = 67,108,864。合计 117,440,512。
-// - DSA indexer（没有梯度）：wq_b 32·128·1536 = 6,291,456；wk_weights (128 + 32)·4096 = 655,360；head_weights 32·4096
-//   = 131,072；kpool_gate_score 128·4096 = 524,288。合计 7,602,176。
-// - dense MLP：3·12288·4096 = 150,994,944。
-// - MoE 的稠密部分：router 288·4096 = 1,179,648；共享专家 3·2048·4096 = 25,165,824。合计 26,345,472。
-// - MoE 的专家：每个专家 3·2048·4096 = 25,165,824；288 个分到 64 个 rank（ep × expert_fsdp = 64），每 rank 一层
-//   288·25,165,824 / 64 = 113,246,208（两种网格相同）。
-// - embedding、lm_head 各 154880·4096 = 634,388,480；final norm 4096。合计 1,268,781,056。
+// Parameter elements per layer (full, before sharding):
+// - KDA (64 heads × 128): in_proj (3·8192 + 64 + 2·128)·4096 = 24896·4096 = 101,974,016; f_b_proj, g_b_proj 8192·128 = 1,048,576 each;
+//   o_proj 4096·8192 = 33,554,432. Sum 137,625,600.
+// - DSA (with gradient): fused_qkv_a (1536 + 512)·4096 = 8,388,608; q_b_proj 64·256·1536 = 25,165,824; q_absorb 64·512·256 = 8,388,608;
+//   v_up 64·256·512 = 8,388,608; o_proj 4096·64·256 = 67,108,864. Sum 117,440,512.
+// - DSA indexer (no gradient): wq_b 32·128·1536 = 6,291,456; wk_weights (128 + 32)·4096 = 655,360; head_weights 32·4096 = 131,072;
+//   kpool_gate_score 128·4096 = 524,288. Sum 7,602,176.
+// - dense MLP: 3·12288·4096 = 150,994,944.
+// - dense part of MoE: router 288·4096 = 1,179,648; shared expert 3·2048·4096 = 25,165,824. Sum 26,345,472.
+// - MoE experts: 3·2048·4096 = 25,165,824 each; 288 spread over 64 ranks (ep × expert_fsdp = 64) give
+//   288·25,165,824 / 64 = 113,246,208 per rank and layer (the same in both grids).
+// - embedding, lm_head 154880·4096 = 634,388,480 each; final norm 4096. Sum 1,268,781,056.
 const KDA_PARAMETERS: u64 = 137_625_600;
 const DSA_TRAINED_PARAMETERS: u64 = 117_440_512;
 const DSA_INDEXER_PARAMETERS: u64 = 7_602_176;
@@ -252,9 +249,9 @@ const MOE_DENSE_PARAMETERS: u64 = 26_345_472;
 const EXPERT_PARAMETERS_PER_RANK_PER_LAYER: u64 = 113_246_208;
 const HEAD_PARAMETERS: u64 = 1_268_781_056;
 
-/// 稠密参数在 CP 组（8 个 rank）内切。有梯度的每 rank：
-/// (34·137,625,600 + 11·117,440,512 + 3·150,994,944 + 42·26,345,472 + 1,268,781,056) / 8 = 8,799,391,744 / 8 = 1,099,923,968；
-/// 加上专家 42·113,246,208 = 4,756,340,736，共 5,856,264,704。indexer 每 rank 11·7,602,176 / 8 = 10,452,992。
+/// Dense parameters are sharded in the CP group (8 ranks). With gradient, per rank:
+/// (34·137,625,600 + 11·117,440,512 + 3·150,994,944 + 42·26,345,472 + 1,268,781,056) / 8 = 8,799,391,744 / 8 = 1,099,923,968;
+/// with experts, 42·113,246,208 = 4,756,340,736, the sum is 5,856,264,704. indexer per rank: 11·7,602,176 / 8 = 10,452,992.
 fn trained_parameters_per_rank() -> u64 {
     let dense = 34 * KDA_PARAMETERS + 11 * DSA_TRAINED_PARAMETERS + 3 * DENSE_MLP_PARAMETERS + 42 * MOE_DENSE_PARAMETERS + HEAD_PARAMETERS;
     dense / 8 + 42 * EXPERT_PARAMETERS_PER_RANK_PER_LAYER
@@ -280,29 +277,29 @@ fn resident_memory_matches_hand_count() {
         let [parameters, gradients, optimizer_states] = report::resident_bytes(recording, &programs);
         let context = format!("({expert_fsdp_size}, {expert_parallel_size})");
         let trained = trained_parameters_per_rank();
-        // bf16 参数（含 indexer）≈ 10.93 GiB；fp32 梯度缓冲（只有有梯度的）≈ 21.82 GiB；fp32 master + exp_avg + exp_avg_sq ≈ 65.45 GiB。
+        // bf16 parameters (with indexer) ≈ 10.93 GiB; fp32 gradient buffers (trained only) ≈ 21.82 GiB; fp32 master + exp_avg + exp_avg_sq
+        // ≈ 65.45 GiB.
         assert!(within_one_percent(parameters, (trained + indexer_parameters_per_rank()) * 2), "{context} bf16 参数 {parameters}");
         assert!(within_one_percent(gradients, trained * 4), "{context} fp32 梯度缓冲 {gradients}");
         assert!(within_one_percent(optimizer_states, trained * 3 * 4), "{context} fp32 Adam 状态 {optimizer_states}");
     }
 }
 
-// ───────────────────────── 假时长：按 stream 排时间 ─────────────────────────
+// ───────────────────────── Fake durations: schedule by stream ─────────────────────────
 
-/// 假时长：每个 L1 kind 一个固定值，见 `unison::trace::placeholder_kind_time_ms`（原来在这里，挪过去给时间线的占位用；加了
-/// `p2p_inter` 一步 1 ms）。
+/// Fake duration: one fixed value per L1 kind, see `unison::trace::placeholder_kind_time_ms`.
 fn fake_kind_time_ms(kind: &str) -> f32 {
     crate::unison::trace::placeholder_kind_time_ms(kind)
 }
 
-/// FSDP 的通信 slot（参数 all-gather、梯度 reduce-scatter、跨副本 all-reduce）：按名字认，CP 的 all-gather / reduce-scatter
-/// 和梯度范数的 all-reduce 在计算 stream 上，不算。
+/// FSDP communication slots (parameter all-gather, gradient reduce-scatter, all-reduce over replicas), recognized by name. The CP
+/// all-gather / reduce-scatter and the gradient norm all-reduce are on the compute stream and do not count.
 fn is_fsdp_communication(slot_name: &str) -> bool {
     [".dense_all_gather", ".expert_all_gather", "embedding.all_gather", ".dense_reduce_scatter", ".expert_reduce_scatter",
         "embedding.reduce_scatter", "replica_grad_all_reduce"].iter().any(|pattern| slot_name.contains(pattern))
 }
 
-/// 每个 slot 的假时长；FSDP 通信乘 communication_scale。
+/// Fake duration of each slot; FSDP communication is multiplied by communication_scale.
 fn fake_slots(compiled: &CompiledProgram, communication_scale: f32) -> Vec<LeafMetrics> {
     compiled.tree().slots.iter().map(|slot| {
         let mut metrics = LeafMetrics::ZERO;
@@ -320,7 +317,7 @@ fn gathered_weight_bytes(live: &[(String, u64, bool)]) -> u64 {
     live.iter().filter(|(name, _, _)| name.contains(".dense_all_gather.") || name.contains(".expert_all_gather.")).map(|(_, bytes, _)| bytes).sum()
 }
 
-/// wgrad 等写出的完整 fp32 梯度（reduce-scatter 之前的临时张量）：(名字, 字节)。
+/// Full fp32 gradients written by wgrad and others (temporary tensors before the reduce-scatter): (name, bytes).
 fn full_gradients<'a>(recording: &Recording, live: &'a [(String, u64, bool)]) -> Vec<&'a (String, u64, bool)> {
     let fp32_gradient_names: BTreeSet<&str> = recording.tensors.iter()
         .filter(|value| value.is_gradient && value.dtype == DType::Fp32 && value.view.is_none() && value.shape.iter().all(|extent| matches!(extent, Extent::Fixed(_))))
@@ -329,11 +326,11 @@ fn full_gradients<'a>(recording: &Recording, live: &'a [(String, u64, bool)]) ->
     live.iter().filter(|(name, _, _)| fp32_gradient_names.contains(name.as_str())).collect()
 }
 
-/// forward 第 5 层（KDA + MoE，下一层也是 KDA + MoE）里按时间的峰值：本层的完整权重（第 4 层发出的 all-gather，到本层
-/// reshard 才释放）和第 6 层的完整权重（本层开始时发出）同时活着。每层 bf16：稠密 (137,625,600 + 26,345,472)·2 = 327,942,144
-/// 字节，专家 (288 / ep)·25,165,824·2 字节（EP16 905,969,664，EP8 1,811,939,328）。
-/// 第一版用按录制顺序的时间线（`report::layer_memory`）测同一件事；现在 prefetch 在 async stream 上，顺序时间线只是近似，
-/// 改用 schedule 排出的时间（`report::scheduled_layer_memory`），期望值不变。
+/// Peak by time inside forward layer 5 (KDA + MoE, as is the next layer): the full weights of this layer (all-gather started by layer 4,
+/// freed only at this layer's reshard) and of layer 6 (started when this layer begins) are alive together. bf16 per layer: dense
+/// (137,625,600 + 26,345,472)·2 = 327,942,144 bytes, experts (288 / ep)·25,165,824·2 bytes (EP16 905,969,664, EP8 1,811,939,328).
+/// The prefetch is on an async stream, where memory in recording order (`report::layer_memory`) is only approximate, so the peak comes
+/// from the schedule (`report::scheduled_layer_memory`).
 #[test]
 fn forward_layer_peak_holds_two_full_layers_of_weights() {
     let bridge = PerfApiBridge::structure_only();
@@ -357,10 +354,11 @@ fn forward_layer_peak_holds_two_full_layers_of_weights() {
     }
 }
 
-/// backward 第 5 层里按时间的峰值：本层的完整权重和第 4 层 prefetch 来的完整权重（两份），加上同时活着的完整 fp32 梯度。
-/// 假时长下（通信×1）reduce-scatter 比一层的 backward 短，第 6 层的完整梯度在第 5 层的峰值之前就释放了，峰值处只有本层的；
-/// 通信慢（×10，一层 MoE 的 reduce-scatter 120 ms，比一层 backward 长）时 reduce-scatter 排队，第 6 层（和更早的层）的完整
-/// 梯度与第 5 层的计算同时活着，按时间的峰值高于按录制顺序的时间线（第一版就是按录制顺序排的，没有这部分）。
+/// Peak by time inside backward layer 5: full weights of this layer and those prefetched for layer 4, plus the full fp32 gradients alive.
+/// With fake durations (communication ×1) a reduce-scatter is shorter than a layer's backward: layer 6's gradients are freed before layer
+/// 5's peak, which holds only its own. With slow communication (×10, an MoE layer's reduce-scatter takes 120 ms, longer than its backward)
+/// they queue: gradients of layer 6 (and of layers above it) overlap layer 5's compute, and the peak by time exceeds the recording-order
+/// one.
 #[test]
 fn backward_layer_peak_holds_weights_and_concurrent_gradients() {
     let bridge = PerfApiBridge::structure_only();
@@ -394,11 +392,11 @@ fn backward_layer_peak_holds_weights_and_concurrent_gradients() {
     }
 }
 
-/// train_step 的跨副本 all-reduce：45 层 + head 共 46 次，每次 ring 2·(8 − 1) = 14 步。
+/// All-reduce over replicas in train_step: 45 layers + head = 46 calls, each a ring of 2·(8 − 1) = 14 steps.
 const REPLICA_ALL_REDUCE_STEPS: u32 = 46 * 14;
 
-/// train_step：micro_batch_count = 1 和 4 都能编译；各 micro-batch 的同构部分（层、embedding、head）由 AllIdentical 折叠合并，
-/// slot 数与 micro_batch_count 无关；执行次数按倍数增长，optimizer 和跨副本 all-reduce 每 step 一次。
+/// train_step compiles for micro_batch_count = 1 and 4. AllIdentical merges the identical parts of the micro-batches (layers, embedding,
+/// head), so slots do not depend on micro_batch_count; executions scale with it, except the optimizer and all-reduce over replicas.
 #[test]
 fn train_step_folds_micro_batches() {
     let bridge = PerfApiBridge::structure_only();
@@ -416,18 +414,18 @@ fn train_step_folds_micro_batches() {
             let (four_slots, four_executions) = four_counts[kind];
             assert_eq!(*slots, four_slots, "{context} {kind} slot 数");
             let expected = match kind.as_str() {
-                // 每 step 一次：optimizer 的两种 kernel 和梯度范数的 all-reduce。
+                // Once per step: the two optimizer kernels and the gradient norm all-reduce.
                 "multi_tensor_adam" | "multi_tensor_l2norm" | "all_reduce" => *executions,
-                // p2p_inter 里的跨副本 all-reduce 每 step 一次（最后一个 micro-batch，45 层各一次 + head 一次，各 14 步），其余
-                // （专家的 all-gather / reduce-scatter、EP16 的 all-to-all）每个 micro-batch 一次。
+                // In p2p_inter the all-reduce over replicas runs once per step (last micro-batch: 45 layers + head, 14 steps each); the
+                // rest (expert all-gather / reduce-scatter, EP16 all-to-all) runs once per micro-batch.
                 "p2p_inter" => 4 * (executions - REPLICA_ALL_REDUCE_STEPS) + REPLICA_ALL_REDUCE_STEPS,
                 _ => 4 * executions,
             };
             assert_eq!(four_executions, expected, "{context} {kind} 执行次数（1 个 micro-batch {executions} 次）");
         }
         assert_eq!(single_counts["all_reduce"].1, 1, "{context} 只有梯度范数的 all-reduce（跨副本的在 p2p_inter 里）");
-        // 一个 micro-batch 的 train_step = forward + backward + optimizer 三个程序（all_reduce 除外：单独的 optimizer 程序把跨副本
-        // all-reduce 合成一次）。
+        // With one micro-batch, train_step = the forward + backward + optimizer programs, except that the separate optimizer program does
+        // the all-reduce over replicas in one call.
         let separate: BTreeMap<String, u32> = [single.forward_program(), single.backward_program(), single.optimizer_program()].iter()
             .flat_map(|compiled| kind_counts(compiled.tree()))
             .fold(BTreeMap::new(), |mut total, (kind, (_, executions))| {
@@ -435,7 +433,7 @@ fn train_step_folds_micro_batches() {
                 total
             });
         for (kind, (_, executions)) in &single_counts {
-            // 单独的 optimizer 程序把跨副本 all-reduce 合成一次（14 步），train_step 按层 46 次。
+            // The optimizer program's single all-reduce over replicas is 14 steps; train_step makes 46 calls, one per layer plus head.
             let expected = if kind == "p2p_inter" { separate[kind] - 14 + REPLICA_ALL_REDUCE_STEPS } else { separate[kind] };
             assert_eq!(*executions, expected, "{context} {kind}：train_step(1) 与三个程序之和");
         }
@@ -445,8 +443,8 @@ fn train_step_folds_micro_batches() {
     }
 }
 
-/// 假时长下的 step：总时间、各 stream 的忙时间、暴露的通信（默认 stream 因 wait 空等）。方向性：FSDP 通信的时长加倍，暴露的
-/// 通信时间增加，step 时间不减。
+/// The step with fake durations: total time, busy time of each stream, exposed communication (default stream idle in a wait). Direction:
+/// doubling FSDP communication time increases the exposed communication and does not shorten the step.
 #[test]
 fn print_schedule_with_fake_durations() {
     let bridge = PerfApiBridge::structure_only();
@@ -463,7 +461,7 @@ fn print_schedule_with_fake_durations() {
                 let schedule = fake_schedule(compiled, communication_scale);
                 let busy = |name: &str| schedule.streams.iter().find(|stream| stream.name == name).map_or(0.0, |stream| stream.busy_ms);
                 let serial_sum: f64 = schedule.streams.iter().map(|stream| stream.busy_ms).sum();
-                // CostTree 的 eval 把 async 调用串行相加：它是排时间的上界。
+                // CostTree's eval adds async calls serially, an upper bound of the schedule.
                 assert!(schedule.total_ms <= serial_sum + 1e-6 && schedule.total_ms >= busy("default") - 1e-6);
                 println!("({expert_fsdp_size},{expert_parallel_size}){:<5} {micro_batch_count:>4} {communication_scale:>6} {:>10.1} {:>10.1} {:>12.1} {:>12.1} {:>10.1} {:>10.1}", "",
                     schedule.total_ms, busy("default"), busy("fsdp_all_gather"), busy("fsdp_reduce_scatter"), schedule.exposed_wait_ms, serial_sum);
@@ -475,7 +473,7 @@ fn print_schedule_with_fake_durations() {
     }
 }
 
-/// 整层重算：每层的 stash 只有层输入 [Tokens, 4, 4096] bf16，每 token 45·4·4096·2 = 1,474,560 字节。
+/// Full-layer recompute: a layer's stash is only its input [Tokens, 4, 4096] bf16, 45·4·4096·2 = 1,474,560 bytes per token in total.
 #[test]
 fn stash_is_layer_inputs_only() {
     let bridge = PerfApiBridge::structure_only();
@@ -498,20 +496,20 @@ fn invalid_deployments_are_rejected() {
         Err(other) => panic!("应是 InvalidProgram：{other:?}"),
         Ok(_) => panic!("{deployment:?} 应被拒绝"),
     };
-    // 288 个专家不能被 EP64 整除。
+    // 288 experts are not divisible by EP64.
     println!("{}", invalid(deployment(1, 64, 131072)));
-    // 专家网格的 rank 数与稠密网格不同。
+    // The expert grid has a different rank count from the dense grid.
     println!("{}", invalid(deployment(2, 16, 131072)));
-    // CP3：稠密组 3 个 rank，KDA in_proj 等大多数稠密参数不能平分（专家网格 (3, 8) 的 36 个本地专家能平分）。
+    // CP3: the dense group has 3 ranks, which cannot split KDA in_proj and most dense parameters (the 36 local experts of grid (3, 8) can).
     let reason = invalid(Glm53FlashTrainDeployment { context_parallel_size: 3, expert_fsdp_size: 3, sequence_length: 6 * 1024, ..deployment(3, 8, 131072) });
     assert!(reason.contains("FSDP 切分不整除") && reason.contains("不能被 3 个分片整除"), "{reason}");
     println!("{reason}");
 }
 
-// ───────────────────────── 摘要 ─────────────────────────
+// ───────────────────────── Summary ─────────────────────────
 
-/// 第一版（prefetch 在 parallel 里、按录制顺序的时间线、存 fp32 softmax 的 cross entropy）打印的激活峰值，GiB：
-/// ((eFSDP, EP), 序列, forward, backward)。留作对照。
+/// Activation peaks (GiB) of the first version: prefetch in `parallel`, memory in recording order, cross entropy storing the fp32 softmax.
+/// ((eFSDP, EP), sequence, forward, backward). Printed for reference only.
 const FIRST_VERSION_PEAKS: [((u32, u32), u32, f64, f64); 4] = [
     ((4, 16), 131072, 36.93, 39.26),
     ((4, 16), 262144, 73.86, 76.19),
@@ -519,8 +517,8 @@ const FIRST_VERSION_PEAKS: [((u32, u32), u32, f64, f64); 4] = [
     ((8, 8), 262144, 73.86, 77.03),
 ];
 
-/// 2 个专家网格 × 2 个序列长度：常驻、forward / backward 的激活峰值（第一版、按录制顺序的近似、按时间的可靠张量）、train_step
-/// 的按时间峰值（假时长，micro_batch_count 1）、stash，以及每层每个 micro-batch 的通信字节（每 rank）。
+/// 2 expert grids × 2 sequence lengths: resident memory, forward / backward activation peaks (first version, recording order, by time),
+/// train_step peak by time (fake durations, micro_batch_count 1), stash, and communication bytes per layer and micro-batch (per rank).
 #[test]
 fn print_memory_and_communication_summary() {
     let bridge = PerfApiBridge::structure_only();
@@ -584,9 +582,9 @@ fn print_memory_and_communication_summary() {
 
 // ───────────────────────── dry-run ─────────────────────────
 
-/// 打印这个模型在 profile.db 里缺的行：Python 侧的待办清单。整个程序一起编译时，第一个 Python 侧没注册的 (kind, backend)
-/// 就会让 build 报错，所以这里把每个不同的 op（按折叠键去重）单独 build：Python 已注册的进 dry-run 报告（缺多少行），
-/// 没注册的单列出来。
+/// Prints the rows this model needs that profile.db lacks (the to-do list on the Python side). Compiling a whole program would fail at the
+/// first (kind, backend) not registered in Python, so each distinct op (by fold key) builds separately: registered ones go into the
+/// dry-run report (missing rows), unregistered ones are listed apart.
 #[test]
 #[ignore = "需要 Python perf_api（读 profile.db）：PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
 fn dry_run_lists_missing_profile_rows() {
@@ -624,9 +622,9 @@ fn dry_run_lists_missing_profile_rows() {
 }
 
 
-// ───────────────────────── 时间线：实测 / 占位混合时长 ─────────────────────────
+// ───────────────────────── Timeline: measured and placeholder durations ─────────────────────────
 
-/// 时间线写到哪：`UNISON_TRACE_DIR`，默认 workspace 根的 `tmp/unison-trace/`。
+/// Where timelines go: `UNISON_TRACE_DIR`, by default `tmp/unison-trace/` in the workspace root.
 fn trace_directory() -> std::path::PathBuf {
     match std::env::var("UNISON_TRACE_DIR") {
         Ok(directory) => std::path::PathBuf::from(directory),
@@ -634,24 +632,22 @@ fn trace_directory() -> std::path::PathBuf {
     }
 }
 
-/// p2p_inter 的手算：每步 = 小消息的延迟 0.030 ms（profile.db 里 1 KB–64 KB 的行都是 0.030–0.031 ms）+ 字节 / 48.7 GB/s
-/// （256 MB 那一行的带宽，400G 网卡）。
+/// p2p_inter by hand: a step = small-message latency 0.030 ms (profile.db rows from 1 KB to 64 KB are 0.030–0.031 ms) + bytes / 48.7 GB/s
+/// (bandwidth of the 256 MB row, 400G NIC).
 fn hand_p2p_inter_ms(message_size_bytes: u64) -> f64 {
     0.030 + message_size_bytes as f64 / 48.7e9 * 1e3
 }
 
-/// GLM train_step（131072 序列，micro_batch_count 2）在两档专家网格下的时间线：每个 slot 能从 profile.db 查到就用实测，
-/// 否则用占位（`unison::trace`）。写 Chrome trace JSON（Perfetto 打开），打印 step 时间、各 stream 忙时间（实测 / 占位）、暴露的通信，
-/// 以及跨节点通信（p2p_inter）的计价与手算的对照。
+/// Timelines of the GLM train_step (sequence 131072, micro_batch_count 2) in both expert grids. Each slot takes its measured time if
+/// profile.db has it, else a placeholder (`unison::trace`). Writes Chrome trace JSON (open in Perfetto) and prints the step time, busy time
+/// of each stream (measured / placeholder), exposed communication, and p2p_inter prices against the hand count.
 ///
-/// p2p_inter 计价与手算（每步 0.030 ms + 字节 / 48.7 GB/s）的对照（2026-11-25，wt-unison 的 profile.db，H200 nccl 曲线；
-/// 误差 = (计价 − 手算) / 手算）：
-/// - eFSDP 的专家 all-gather，每步 226.5 MB（每层本地专家 bf16 / eFSDP）：插值在 128 MB 与 256 MB 两行之间，−0.4%；
-/// - eFSDP 的专家 reduce-scatter，每步 453.0 MB（fp32）：超过 256 MB，按末段斜率线性外推，−0.9%；
-/// - EP16 all-to-all 的跨节点段，每次 133.7 MB（16384 token × 0.9965 个远端节点 × 8192 字节）：+0.4%；
-/// - head 的跨副本 all-reduce，每步 79.3 MB：+1.6%；每层的跨副本 all-reduce，每步 9.0–18.0 MB：+8% 到 +10%（落在网卡带宽爬升段，
-///   16 MB 那行只有 41 GB/s，手算按 48.7 GB/s 偏乐观）。
-/// 每次运行把对照表打印出来（误差一列）。
+/// Prices against the hand count (per step 0.030 ms + bytes / 48.7 GB/s; 2026-11-25, H200 nccl curve; error = (price − hand) / hand):
+/// - eFSDP expert all-gather, 226.5 MB per step (a layer's local experts in bf16 / eFSDP): between the 128 MB and 256 MB rows, −0.4%;
+/// - eFSDP expert reduce-scatter, 453.0 MB per step (fp32): above 256 MB, extrapolated with the last slope, −0.9%;
+/// - cross-node segment of the EP16 all-to-all, 133.7 MB each (16384 tokens × 0.9965 remote nodes × 8192 bytes): +0.4%;
+/// - all-reduce over replicas: head, 79.3 MB per step, +1.6%; layers, 9.0–18.0 MB per step, +8% to +10% (bandwidth still ramps up there:
+///   the 16 MB row reaches only 41 GB/s, so the hand count at 48.7 GB/s is optimistic).
 #[test]
 #[ignore = "需要 Python perf_api（读 profile.db）：PYTHONPATH=<worktree> cargo test --lib glm53_flash_train::tests::export_train_step_traces -- --ignored --nocapture"]
 fn export_train_step_traces() {
@@ -693,7 +689,7 @@ fn export_train_step_traces() {
                 100.0 * stream.measured_ms / stream.busy_ms.max(1e-9));
         }
 
-        // 跨节点通信的计价：micro-batch 0 第 5 层（KDA + MoE）相关的调用和最后的 head 跨副本 all-reduce，每个 p2p_inter slot 一行。
+        // Prices of cross-node communication, one line per p2p_inter slot.
         let (inputs, _) = compiled.slot_inputs(&batch);
         let call_slots = compiled.call_slot_indices();
         println!("跨节点通信（p2p_inter，H200 nccl 曲线）：一次调用的计价与手算");
@@ -701,8 +697,8 @@ fn export_train_step_traces() {
         let mut printed = BTreeSet::new();
         for scheduled in &schedule.calls {
             let call = &recording.calls[scheduled.call_index];
-            // 第 4、5 层的专家 all-gather、reduce-scatter 和 all-to-all（micro-batch 1），以及跨副本 all-reduce（按消息大小去重：
-            // 稠密 MLP 层、KDA + MoE、DSA + MoE、head 各不同）。
+            // Expert all-gather, reduce-scatter and all-to-all of layers 4 and 5 (micro-batch 1), and the all-reduces over replicas, one
+            // per message size (dense MLP layers, KDA + MoE, DSA + MoE and head all differ).
             let interesting_layer = call.micro_batch_index.unwrap_or(1) == 1 && matches!(call.layer_index, Some(4) | Some(5));
             if !(interesting_layer || call.name.contains("replica_grad_all_reduce")) {
                 continue;
@@ -711,7 +707,7 @@ fn export_train_step_traces() {
             for slot in slot_indices.iter().filter(|slot| compiled.tree().slots[**slot].kind == "p2p_inter") {
                 let message_size_bytes = serde_json::to_value(&inputs[*slot]).unwrap()["message_size_bytes"].as_u64().unwrap();
                 let description = report::describe_call_name(call);
-                // 跨副本 all-reduce 录在层外（名字不带层号），按消息大小去重；其余按名字去重。
+                // The all-reduce over replicas is recorded outside layers (no layer in its name): dedupe by message size, others by name.
                 let first_time = if call.name.contains("replica_grad_all_reduce") {
                     printed.insert(format!("{} {message_size_bytes}", call.name))
                 } else {
@@ -721,8 +717,8 @@ fn export_train_step_traces() {
                     continue;
                 }
                 let step_ms = f64::from(durations.slots[*slot].m.time_ms);
-                // 一次调用里 p2p_inter 的部分 = 步数 × 每步；步数由调用名定：all-to-all 1 步，ring all-gather / reduce-scatter
-                // eFSDP − 1 步，跨副本 all-reduce 2·(8 − 1) 步。
+                // The call's p2p_inter time = steps × time per step. Steps follow the call name: all-to-all 1, ring all-gather /
+                // reduce-scatter eFSDP − 1, all-reduce over replicas 2·(8 − 1).
                 let steps = if call.name.starts_with("moe.") {
                     1
                 } else if call.name.contains("replica_grad_all_reduce") {

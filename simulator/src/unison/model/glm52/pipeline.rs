@@ -1,5 +1,5 @@
-//! GLM-5.2 NVFP4 的流水线并行：`arch/glm52_vllm_nvfp4_pp_dsa_moe.rs` 的 DSL 版本。每个 stage 是 TP1 / EP1 的一段层，录的是
-//! [`super::tensor_parallel`] 的同一份网络；一张卡，没有集合通信。embedding 只在第一段，输出头只在最后一段。
+//! Pipeline parallelism for GLM-5.2 NVFP4. Each stage is a range of layers at TP1 / EP1 and records the same network as
+//! [`super::tensor_parallel`]; on one GPU there is no collective. Only the first stage has the embedding, only the last the output head.
 
 use crate::contract::UnifiedArchInput;
 use crate::unison::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
@@ -27,7 +27,7 @@ impl PipelineBatches for Batches {
     }
 }
 
-/// demand 是主体 75 个 sparse 层的，每个请求一行；一张卡放得下全部专家。
+/// demand is that of the 75 sparse body layers, one row per request; one GPU holds all the experts.
 pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4PpParallel, demand: &ExpertDemand, folding: LayerFolding, bridge: &PerfApiBridge)
     -> Result<Pipeline<Batches>, BuildError> {
     let invalid = |reason: String| Err(BuildError::InvalidProgram { program: name.clone(), reason });
@@ -49,7 +49,8 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4PpPar
         Ok((start..end, forward, mla_dsa_kv_cache_layout(end - start, index_layers, 1, ModelRole::Target, ModelRole::Target)))
     }).collect::<Result<Vec<_>, BuildError>>()?;
     let whole_layout = kv_cache_layout(1, Glm52MtpMode::Off).sharded(u32::from(parallel.pp_size));
-    // 送给下一段的是残差流和还没加进去的子层输出，都是 bf16。共享上一段 top-k 的 stage 还要收下标，原 arch 不计。
+    // A stage sends the residual stream and the sublayer output not yet added to it, both bf16. The indices for a next stage that shares
+    // this one's top-k are not priced.
     let activation_bytes = 2 * u64::from(model.hidden_dim.get()) * u64::from(DType::Bf16.size_bytes());
     Ok(Pipeline::new(name, Batches { max_model_len: parallel.max_model_len }, stages, whole_layout, activation_bytes))
 }

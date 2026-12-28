@@ -1,12 +1,11 @@
-//! Qwen4Exp（Qwen3.8-Flash-Next-NVFP4）在 vLLM 上的单卡部署，带 MTP 投机解码：`arch/qwen4_exp_vllm_nvfp4_gdn_qsa_moe.rs` 的 DSL
-//! 版本，建模逐项照搬（vLLM 源码和 capture 出处见原 arch 的文档）。
+//! Qwen4Exp (Qwen3.8-Flash-Next-NVFP4) on the vLLM fork, one GPU, with MTP speculative decoding. Modeled from the diverse_100 capture of
+//! `nvidia/Qwen3.8-Flash-Next-NVFP4` at TP1 on B200 (Model Runner V2, breakable CUDA graphs, FULL_AND_PIECEWISE, MTP k = 3).
 //!
-//! 每层是 Gated DeltaNet（[`gdn`]）或稀疏 GQA（[`qsa`]）加 MoE（[`moe`]），子层之间是几路残差流的低秩 hyper-connection
-//! （[`residual`]，其中一层另加 n-gram embedding）。目标模型之后，同一个 MTP 层先在整批行上跑一遍，再在每个请求的末尾一行上跑
-//! draft 数 - 1 遍。
-//!
-//! 引擎规则（补齐、整图重放、裁短的 verify 归到哪条路）都在 [`batch`]：整个迭代的批次是 QSA 看到的样子，GDN 和 MTP 的后几遍各有一份
-//! 命名批次。
+//! Each layer is Gated DeltaNet ([`gdn`]) or sparse GQA ([`qsa`]) plus an MoE ([`moe`]); between sublayers there is a low-rank
+//! hyper-connection over several residual streams ([`residual`]; one layer also adds an n-gram embedding). After the target model, the
+//! same MTP layer runs once on every row of the batch, then draft tokens - 1 more times on each request's last row. The engine rules
+//! (padding, full-graph replay, which path a shortened verify takes) are in [`batch`]: the iteration's batch is what QSA sees, and GDN
+//! and the later MTP passes each have a named batch.
 
 mod batch;
 pub mod config;
@@ -28,7 +27,7 @@ use crate::unison::dsl::{self, Tensor};
 
 const ACTIVATION: DType = DType::Bf16;
 
-/// bf16 线性层的权重 [输出宽, 输入宽]。
+/// Weight of a bf16 linear layer, [output width, input width].
 fn linear_weight(name: &str, output_width: Dim, input_width: Dim) -> Tensor {
     dsl::parameter(&format!("{name}.weight"), vec![output_width, input_width], ACTIVATION)
 }

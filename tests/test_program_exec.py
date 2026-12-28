@@ -1,4 +1,4 @@
-"""执行 IR 的读入、占位替换和不碰 GPU 的 shape 检查。"""
+"""Loading the execution IR, replacing placeholders, and the shape checks that need no GPU."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def _slot(kind, backend, args, time_ms=0.01, executed=True, repeat=1):
 
 @pytest.fixture
 def document():
-    """linear → 取一段 → 门控（占位），两支条件里只执行了一支。"""
+    """linear → take a part → gate (a placeholder); only one of the two branches runs."""
     linear = {"m": T, "n": 2 * H, "k": H, "dtype": "bf16"}
     placeholder = {"input_size_bytes": T * 2 * H * 2, "output_size_bytes": T * H * 2}
     return {
@@ -187,7 +187,7 @@ def test_worker_environment_collects_registry_requirements(document):
 
 
 def _all_reduce_ranks(document, ranks=2, num_gpus=2):
-    """在 fixture 的程序后面加一次 all-reduce，每个 rank 一份。"""
+    """Add one all-reduce after the fixture's program, one copy per rank."""
     args = {
         "num_gpus": num_gpus, "num_tokens": T, "hidden_dim": H, "dtype": "bf16", "fabric": "nvlink",
     }  # fmt: skip
@@ -287,12 +287,12 @@ def test_comparison_keeps_simulator_and_real_kernel_predictions_apart(document):
     assert "gate + copy" in report.render(comparison)
 
 
-# ───── 静态地址执行（CPU 上用小程序） ─────
+# ───── Execution at static addresses (a small program on the CPU) ─────
 
 
 @pytest.fixture
 def static_case(monkeypatch):
-    """y = x·w；z = y + y；out = z + y。加法直接写到位，乘法跑完拷贝。"""
+    """y = x·w; z = y + y; out = z + y. Adds write in place; the product is copied afterwards."""
     torch = pytest.importorskip("torch")
     from types import SimpleNamespace
 

@@ -1,4 +1,5 @@
-//! 1～3 项相加再过 RMSNorm，一次发射里按需写出和、bf16 norm、fp8 norm → L1 `multi_add_rms_norm`。
+//! Adds 1 to 3 terms and applies RMSNorm, writing the sum, the bf16 norm and the fp8 norm as needed in one launch → L1
+//! `multi_add_rms_norm`.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
@@ -9,7 +10,7 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 
-/// [`multi_add_rms_norm`] 要写出哪几个结果。
+/// Which results [`multi_add_rms_norm`] writes.
 #[derive(Clone, Copy, Debug)]
 pub struct MultiAddNormStores {
     pub sum: bool,
@@ -17,7 +18,7 @@ pub struct MultiAddNormStores {
     pub fp8: bool,
 }
 
-/// [`multi_add_rms_norm`] 写出的张量；没要的是 None。
+/// The tensors [`multi_add_rms_norm`] writes; None for those not requested.
 #[derive(Clone, Copy, Debug)]
 pub struct MultiAddNormOutput {
     pub sum: Option<Tensor>,
@@ -25,8 +26,8 @@ pub struct MultiAddNormOutput {
     pub fp8: Option<Tensor>,
 }
 
-/// addends 逐元素相加、过 RMSNorm，一次发射里按 stores 写出：和（新的残差流）、norm 后的激活、它的静态 scale fp8 量化。
-/// 只要一项时就是普通 norm。
+/// Adds the addends elementwise, applies RMSNorm, and writes what `stores` asks for in one launch: the sum (the new residual stream), the
+/// normalized activation, and its static-scale fp8 quantization. With one addend it is a plain norm.
 pub fn multi_add_rms_norm(name: &str, addends: &[Tensor], norm_weight: Tensor, stores: MultiAddNormStores) -> MultiAddNormOutput {
     let info = dsl::tensor_info(addends[0]);
     addends.iter().for_each(|&addend| dsl::expect_shape(name, addend, &info.shape));

@@ -1,4 +1,4 @@
-//! 激活量化 → L1 `fp8_per_token_group_quant`、`nvfp4_quant`、`static_fp8_quant`、`hadamard_fp8_quant`。
+//! Activation quantization → L1 `fp8_per_token_group_quant`, `nvfp4_quant`, `static_fp8_quant`, `hadamard_fp8_quant`.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
@@ -15,12 +15,12 @@ use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
 use crate::unison::op::elementwise::record_in_place_elementwise;
 use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 
-/// 逐 token、每 group_size 个元素一个 scale 的 FP8 (e4m3) 量化。scale_format 选计价查的那种 scale 布局。
+/// FP8 (e4m3) quantization per token with one scale per group_size elements. scale_format picks the scale layout that pricing queries.
 pub fn fp8_per_token_group_quant(name: &str, input: Tensor, group_size: u32, scale_format: &str) -> Tensor {
     record_block_quant(name, input, group_size, scale_format, None)
 }
 
-/// 同 [`fp8_per_token_group_quant`]，另外在 `math` 里写明引擎实际的 scale 布局（在源码里核对过的模型用）。
+/// [`fp8_per_token_group_quant`] that also writes the engine's real scale layout into `math`, for models checked against the source.
 pub fn fp8_quant_with_scale_layout(name: &str, input: Tensor, group_size: u32, scale_format: &str, scale_layout: BlockScaleLayout) -> Tensor {
     record_block_quant(name, input, group_size, scale_format, Some(OpMath::BlockFp8Quant { group_size, quant: BLOCK_FP8_QUANT, scale_layout }))
 }
@@ -74,8 +74,9 @@ pub(super) fn record_scale(quantized: Tensor, group_size: u32, scale_format: &st
     dsl::attach_buffer(quantized, "scale", bytes_per_row, row_multiple);
 }
 
-/// 把 [`fp8_per_token_group_quant`] 按行写的 scale 转置成 [groups, rows]：[rows, hidden / group_size] 个 fp32 读一遍写一遍。
-/// scale 跟着量化结果走，不是单独的操作数，所以调用记成原地改写 quantized；真实引擎新开的那块 scale 另记成 [`dsl::AttachedBuffer`]。
+/// Transposes the scales that [`fp8_per_token_group_quant`] wrote by row to [groups, rows]: one read and one write of [rows,
+/// hidden / group_size] fp32. The scales belong to the quantized result and are not an operand, so the call is recorded as
+/// rewriting quantized in place; the scale buffer the engine really allocates is recorded as a [`dsl::AttachedBuffer`].
 pub fn transpose_block_scale(name: &str, quantized: Tensor, group_size: u32) {
     let scale_bytes = quantized.last_dim() / Dim::lit(group_size) * DType::Fp32.size_bytes();
     let bytes_per_row = u64::from(scale_bytes.get());
@@ -83,7 +84,7 @@ pub fn transpose_block_scale(name: &str, quantized: Tensor, group_size: u32) {
     dsl::attach_buffer(quantized, "transposed_scale", Some(bytes_per_row), 1);
 }
 
-/// NVFP4 (e2m1，每 group_size 个元素一个 fp8 scale) 量化。
+/// NVFP4 quantization (e2m1, one fp8 scale per group_size elements).
 pub fn nvfp4_quant(name: &str, input: Tensor, group_size: u32, scale_format: &str) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let op_description = Nvfp4QuantOpDescription {
@@ -101,13 +102,14 @@ pub fn nvfp4_quant(name: &str, input: Tensor, group_size: u32, scale_format: &st
     dsl::record_op(name, Box::new(op_description), vec![input], vec![output], vec![])[0]
 }
 
-/// 静态 scale 的 fp8 量化 → L1 `static_fp8_quant`：把几段 bf16 输入（例如 MLA query 的 latent 段和 rope 段）量化进一个连续的
-/// fp8 张量，宽度是各段之和。scale 是引擎用的常数，只进 `math`；没有核对过的模型给 None。
+/// fp8 quantization with a static scale → L1 `static_fp8_quant`: quantizes several bf16 inputs (such as the latent and rope parts
+/// of an MLA query) into one contiguous fp8 tensor as wide as all of them. scale is the engine's constant and only goes into
+/// `math`; None for models not checked.
 pub fn static_fp8_quant(name: &str, inputs: &[Tensor], scale: Option<f64>) -> Tensor {
     record_static_fp8_quant(name, inputs, None, scale)
 }
 
-/// 同 [`static_fp8_quant`]，量化前先乘 sigmoid(gate)（和 input 同形），一次发射。
+/// [`static_fp8_quant`] that first multiplies by sigmoid(gate) (gate has input's shape), in one launch.
 pub fn gated_static_fp8_quant(name: &str, input: Tensor, gate: Tensor) -> Tensor {
     dsl::expect_shape(name, gate, &input.shape());
     record_static_fp8_quant(name, &[input], Some(gate), None)
@@ -129,8 +131,8 @@ fn record_static_fp8_quant(name: &str, inputs: &[Tensor], gate: Option<Tensor>, 
     dsl::record_op_with_math(name, Box::new(op_description), OpMath::StaticFp8Quant { scale }, inputs.iter().copied().chain(gate).collect(), vec![output], vec![])[0]
 }
 
-/// 每个头一行做 Hadamard 旋转，再按行 FP8 量化。input [rows, heads·head_dim]，L1 的行数是 rows·heads。
-/// 返回 (量化后的 [rows, heads·head_dim] fp8, 每头的 scale [rows, heads] fp32)。
+/// Hadamard rotation with one row per head, then FP8 quantization by row. input is [rows, heads·head_dim]; L1's row count is rows·heads.
+/// Returns (quantized [rows, heads·head_dim] fp8, per-head scale [rows, heads] fp32).
 pub fn hadamard_fp8_quant(name: &str, input: Tensor, heads: Dim, head_dim: Dim) -> (Tensor, Tensor) {
     let input_info = dsl::tensor_info(input);
     assert_eq!(input_info.last_fixed_dimension().get(), heads.get() * head_dim.get(), "{name}: {} 的宽度应为 heads·head_dim", input_info.name);
@@ -228,7 +230,7 @@ impl BuiltOp for BuiltNvfp4QuantOp {
 struct StaticFp8QuantOpDescription {
     config: StaticFp8QuantKernelConfig,
     row_count_source: RowCountSource,
-    /// 输入分几段；多段时个数不定，不给形参名。
+    /// How many inputs there are; with several, the number varies and the operands have no names.
     segment_count: usize,
 }
 

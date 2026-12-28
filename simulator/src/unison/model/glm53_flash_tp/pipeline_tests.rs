@@ -1,4 +1,4 @@
-//! 流水线并行部署对照手写 arch，规则见 `arch_comparison`。
+//! Checks of the pipeline-parallel deployments against the golden files; see `arch_comparison` for the rules.
 
 use serde_json::json;
 
@@ -93,8 +93,9 @@ fn batches() -> Vec<(&'static str, ArchGroupInput)> {
     ]
 }
 
-/// routed experts（连同第二次 gate 和 scale 转置）有和共享专家重叠、串行两条分支，每次迭代走一条。没走的那条原 arch 记 0 行
-/// （`Glm53…MoeWorklet::eval` 传 num_tokens 0），DSL 记走的话会用的行数；两边都写零，不影响计价，所以不比没执行的 slot 的 Input。
+/// The routed experts (with the second gate and the scale transpose) have two branches, overlapping the shared expert or in series; an
+/// iteration takes one. The branch not taken records 0 rows on one side and the rows it would use on the other. Both write zero, so the
+/// Inputs of slots that did not run are not compared.
 #[test]
 #[ignore = "要 profile.db"]
 fn metrics_match_original() {

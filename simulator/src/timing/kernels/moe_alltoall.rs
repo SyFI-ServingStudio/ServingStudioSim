@@ -118,9 +118,10 @@ pub struct MoeAlltoallKernelConfig {
     pub direction: MoeAlltoallDirection,
     /// Row/cache key only: MNNVL is NVLink by construction.
     pub fabric: Fabric,
-    /// 训练用：两条行轴要扫到的上界（含）。训练一个 micro-batch 每 rank 的线上行数是 8.6–10.7 万（128k 序列、CP8），
-    /// 256k 翻倍，超过推理行轴的 65536；超出网格只能按拟合斜率外推。设了就在 65536 之后按同样的 1.25 倍率
-    /// （取 256 的倍数）接到不小于上界的那一点。`None`（推理）不改网格，也不进序列化的 config 身份，已有的推理行不用重测。
+    /// Training only: the (inclusive) bound both row axes must reach. A training micro-batch puts 86–107 thousand rows on the wire
+    /// per rank (128k sequence, CP8), twice that at 256k; the inference row axis ends at 65536. When set, the axis continues by the
+    /// same factor of 1.25 (multiples of 256) to the first point ≥ the bound. `None` (inference) leaves the grid and the
+    /// serialized config identity unchanged, so existing rows stay valid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rows: Option<u32>,
 }

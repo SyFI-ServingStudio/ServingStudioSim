@@ -1,21 +1,27 @@
-//! 把录制的程序编成块级 DAG（[`cost_tree::BlockDag`]），并从求出的块时间得到每个调用的起止。
+//! Compiles a recorded program into a DAG of blocks ([`cost_tree::BlockDag`]) and turns block times into each call's start and end.
 //!
-//! 时间语义（建模决策）：
-//! - 每条 stream 一次跑一件事，按录制顺序；async 的工作最早从发出点开始（GPU 上计算走到发出点，通信才能开始，对应 FSDP2 在
-//!   pre-forward hook 里发 prefetch），并排在同一条 stream 上更早发出的工作之后；
-//! - wait 等的是那个 handle 的最后一个调用，不是整条 stream。暴露的等待 = max(0, 完成 − 到达)。handle 里没有调用时不等；
-//! - `dsl::per_rank` 的各 rank 从同一时刻开始，结束后每条 stream 取最慢的 rank；
-//! - 争用：async 窗口（发出 → wait）里两边都有活时，这一段除以 stream 的 overlap，规则在 cost tree 的 `Parallel` 里。overlap 为 1
-//!   的 stream（训练的通信）不建模争用（SM、显存带宽、NVLink 和 PCIe 的共享），重叠得越多越乐观。
+//! Timing (modeling decisions):
+//! - A stream runs one thing at a time, in recording order. Async work starts no earlier than where it is started (communication begins
+//!   only when compute on the GPU gets there, as FSDP2 starts its prefetch in the pre-forward hook), and after earlier work on its
+//!   stream;
+//! - a wait is for the handle's last call, not for the whole stream. Exposed wait = max(0, done − arrival). A handle without calls is not
+//!   waited for;
+//! - the ranks of `dsl::per_rank` start together; afterwards every stream takes the slowest rank;
+//! - contention: while both sides of an async window (start → wait) have work, that stretch is divided by the stream's overlap, as
+//!   `Parallel` in the cost tree does. A stream with overlap 1 (training communication) has no modeled contention (SMs, memory bandwidth,
+//!   shared NVLink and PCIe), so the more it overlaps the more optimistic the time.
 //!
-//! 编法：自成一体的窗口编成 `Parallel`，留在块里。自成一体 = 发出和 wait 在同一层 per_rank 里，和别的窗口两两不相交、嵌套或同时
-//! （同时发出并且同时 wait，编成一个多路 `Parallel`），发出时它那条 stream 上没有积压。其余的窗口在发出点和 wait 处切块：
-//! async 的块等发出点的块和同一条 stream 上的前一个块；wait 之后的块等计算的前一个块和那个 handle 的最后一个块。含切口的
-//! per_rank 区域逐 rank 复制各 stream 的前沿，出来时每条 stream 取各 rank 的并集。推理程序没有切口，就是单个块。
+//! A self-contained window compiles to a `Parallel` inside a block. That means: its start and wait are at the same per_rank level; it is
+//! disjoint from, nested with or simultaneous to every other window (started and awaited together: one `Parallel` with several branches);
+//! its stream has no backlog when it starts. Any other window is cut into blocks at its start and its wait: the async block waits for the
+//! block at its start and the previous block of its stream, and the block after the wait for the previous compute block and the handle's
+//! last block. A per_rank region with a cut copies each stream's frontier per rank and takes the union over the ranks on exit. An
+//! inference program has no cuts: one block.
 //!
-//! 块之间不表示争用，所以 overlap 小于 1 的窗口必须自成一体，交叉时构建报错。唯一的例外是只有积压不满足的窗口：计算这边仍按
-//! 没有积压的窗口算（`Parallel`），另外让 async 的工作自己排队成块，wait 等两者。于是空窗口（`dsl::when` 不成立）不产生争用，
-//! 只等积压清完。
+//! Blocks have no contention between them, so a window with overlap below 1 must be self-contained, and the build fails if it crosses.
+//! The one exception is a window that fails only for its backlog: the compute side is priced as a window without backlog (`Parallel`),
+//! the async work also queues as a block, and the wait is for both. An empty window (its `dsl::when` fails) then has no contention and
+//! only waits for the backlog.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -24,74 +30,74 @@ use cost_tree::{BlockDag, BlockTimes, CostNode};
 use crate::timing::LeafMetrics;
 use crate::unison::dsl::{async_scope_of, AsyncStream, CallKind, Recording, Scope, DEFAULT_STREAM};
 
-/// 一个调用排出来的时间（毫秒，从程序开始算）。
+/// When one call runs (milliseconds from the start of the program).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScheduledCall {
-    /// 在 `recording.calls` 里的下标。
+    /// Index into `recording.calls`.
     pub call_index: usize,
-    /// 在 [`ScheduleResult::streams`] 里的下标；0 是默认 stream。
+    /// Index into [`ScheduleResult::streams`]; 0 is the default stream.
     pub stream_index: usize,
     pub start_ms: f64,
     pub end_ms: f64,
 }
 
-/// 一条 stream 的汇总。
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamSummary {
     pub name: String,
-    /// 这条 stream 上调用的时长之和（per_rank 区域取最大的 rank）。
+    /// Summed duration of the stream's calls (the largest rank of a per_rank region).
     pub busy_ms: f64,
-    /// 最后一个调用结束的时刻。
+    /// When its last call ends.
     pub end_ms: f64,
 }
 
-/// 每个调用和每条 stream 的时间。
+/// The times of every call and stream.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScheduleResult {
-    /// 所有 stream 结束的最大值。
+    /// The latest end over all streams.
     pub total_ms: f64,
-    /// 第 0 个是默认（计算）stream。
+    /// The first is the default (compute) stream.
     pub streams: Vec<StreamSummary>,
-    /// 默认 stream 上因 wait 空等的时间（暴露的通信；per_rank 区域取最大的 rank）。
+    /// Idle time of the default stream in waits (exposed communication; the largest rank of a per_rank region).
     pub exposed_wait_ms: f64,
-    /// 每个调用（含恒等和 wait），按录制顺序。wait 的区间是空等的那段，加上它结束的窗口因争用多出的时间。
+    /// Every call in recording order, identities and waits included. A wait lasts its idle time plus what contention adds to the window
+    /// it closes.
     pub calls: Vec<ScheduledCall>,
 }
 
-/// 程序的块级 DAG，和从块时间得到每个调用起止的步骤。
+/// A program's DAG of blocks, and the steps from block times to each call's start and end.
 pub struct ProgramBlocks {
     dag: BlockDag,
     steps: Vec<Step>,
     stream_names: Vec<String>,
 }
 
-/// 得到调用起止的一步。
+/// One step of placing calls in time.
 enum Step {
-    /// 发射 kernel 的调用（或恒等调用）是第 block 块里的节点 node。
+    /// A call that launches kernels (or an identity call) is node `node` of block `block`.
     Call { call_index: usize, stream_index: usize, block: usize, node: usize },
     Wait { call_index: usize, arrival: Arrival, handle_done: Option<Moment>, closes: Option<Moment> },
     Ranks(Vec<Vec<Step>>),
 }
 
-/// 默认 stream 走到 wait 的时刻。
+/// When the default stream reaches a wait.
 enum Arrival {
     At(Moment),
-    /// 紧接着上一个 wait。
+    /// Right after the previous wait.
     AfterPreviousWait,
 }
 
 enum Moment {
-    /// 第 block 块里节点 node 结束。
+    /// Node `node` of block `block` ends.
     NodeEnd { block: usize, node: usize },
-    /// 这些块都结束。
+    /// All these blocks have ended.
     BlocksEnd(Vec<usize>),
 }
 
-// ───── 程序的结构 ─────
+// ───── Program structure ─────
 
-/// 一条 stream 上（一个 rank 里）依次发生的事。
+/// What happens in turn on one stream (within one rank).
 enum Item {
-    /// 发射 kernel 的调用或恒等调用。
+    /// A call that launches kernels, or an identity call.
     Call(usize),
     Async { handle_id: usize, stream: AsyncStream, body: Vec<Item> },
     Wait { call_index: usize, handle_id: usize },
@@ -137,16 +143,16 @@ fn region_id(scope: &Scope) -> usize {
     }
 }
 
-/// 每个 handle 发出时排在谁后面，每个 wait 让哪些 handle 完成。
+/// What each handle queues behind when it starts, and which handles each wait completes.
 #[derive(Default)]
 struct Pending {
-    /// handle → 发出时同一条 stream 上还没等过的 handle。
+    /// handle → handles on its stream not yet waited for when it starts.
     backlog: HashMap<usize, BTreeSet<usize>>,
-    /// wait 调用 → 它等完的 handle：自己和排在自己前面的。空 = 不用等（handle 没有调用，或早已等过）。
+    /// wait call → the handles it completes: its own and those queued before. Empty: nothing to wait for (no calls, or awaited before).
     completes: HashMap<usize, BTreeSet<usize>>,
 }
 
-/// stream 名 → 发出了、还没等过的 handle。
+/// stream name → handles started and not yet waited for.
 type OpenHandles = BTreeMap<&'static str, BTreeSet<usize>>;
 
 impl Pending {
@@ -175,7 +181,7 @@ impl Pending {
                     for rank in ranks {
                         let mut rank_open = before.clone();
                         self.visit(rank, &mut rank_open);
-                        // 区域之后的时刻不早于任何一个 rank，所以有一个 rank 等过就算等过。
+                        // The time after the region is no earlier than any rank, so a handle one rank has waited for is done.
                         for (stream, queue) in &mut after {
                             queue.retain(|handle| rank_open[stream].contains(handle));
                         }
@@ -194,10 +200,10 @@ impl Pending {
     }
 }
 
-// ───── 哪些窗口能编成树 ─────
+// ───── Windows that compile into the tree ─────
 
-/// 一串 [`Item`] 里的一个 async 窗口。时刻按"拍"数：连续的发出算同一拍，连续的 wait 算同一拍，每段工作自己一拍，
-/// 恒等调用和不用等的 wait 不占拍。
+/// An async window in a list of [`Item`]s. Time is counted in beats: consecutive starts share a beat, consecutive waits share one, each
+/// piece of work has its own. Identity calls and waits with nothing to wait for take none.
 #[derive(Clone)]
 struct Window {
     handle_id: usize,
@@ -223,16 +229,16 @@ impl Window {
 struct Classifier<'a> {
     recording: &'a Recording,
     pending: &'a Pending,
-    /// 编成 `Parallel` 的窗口。
+    /// Windows that become a `Parallel`.
     tree_windows: HashMap<usize, Window>,
-    /// overlap 小于 1、只有积压不满足的窗口（模块注释里的例外）。
+    /// Windows with overlap below 1 that fail only for their backlog (the exception in the module comment).
     backlogged_windows: HashMap<usize, Window>,
-    /// 含切口的 per_rank 区域。
+    /// per_rank regions that contain a cut.
     split_regions: BTreeSet<usize>,
 }
 
 impl Classifier<'_> {
-    /// 判断这一串里的窗口，返回里面有没有切口。
+    /// Decides on the windows of this list; returns whether it contains a cut.
     fn classify(&mut self, items: &[Item]) -> Result<bool, String> {
         for item in items {
             if let Item::Ranks { region_id, ranks } = item {
@@ -290,7 +296,7 @@ impl Classifier<'_> {
         &first.expect("async 区域至少有一个调用").name
     }
 
-    /// 这一串里发出、也在这一串里等完的窗口。
+    /// The windows that both start and complete in this list.
     fn windows(&self, items: &[Item]) -> Vec<Window> {
         #[derive(PartialEq)]
         enum Beat {
@@ -341,7 +347,7 @@ impl Classifier<'_> {
         }
     }
 
-    /// 除了积压，这个窗口为什么不自成一体。
+    /// Why this window is not self-contained, apart from its backlog.
     fn conflict(&self, items: &[Item], windows: &[Window], in_tree: &[Result<(), String>], index: usize) -> Option<String> {
         let window = &windows[index];
         let verdict_of = |handle_id: usize| windows.iter().position(|other| other.handle_id == handle_id).map(|position| in_tree[position].is_ok());
@@ -376,7 +382,8 @@ impl Classifier<'_> {
             })
     }
 
-    /// 发出时 stream 上有积压（同时发出、同时 wait、也编成树的不算，它们在同一路里接着排）。
+    /// Its stream has a backlog when it starts. Windows with the same start and wait that are also in the tree do not count: they queue
+    /// in the same branch.
     fn behind_backlog(&self, windows: &[Window], in_tree: &[Result<(), String>], index: usize) -> Option<String> {
         let window = &windows[index];
         self.pending.backlog[&window.handle_id].iter()
@@ -394,41 +401,41 @@ impl Classifier<'_> {
     }
 }
 
-// ───── 块里的树 ─────
+// ───── The tree in a block ─────
 
-/// 块里的树，叶子是调用。
+/// The tree in a block; its leaves are calls.
 enum TreePlan {
-    /// 发射 kernel 的调用、恒等调用，或不用等的 wait（后两种时长为零）。
+    /// A call that launches kernels, an identity call, or a wait with nothing to wait for (the last two last zero).
     Call(usize),
     Ranks { region_id: usize, ranks: Vec<Vec<TreePlan>> },
-    /// 一个或几个同时的 async 窗口。
+    /// One or several simultaneous async windows.
     Window(WindowPlan),
 }
 
 struct WindowPlan {
     overlap: f32,
-    /// 每条 async stream 一路，路里按发出顺序是各 handle 的调用。
+    /// One branch per async stream, with the calls of each handle in the order they start.
     branches: Vec<(&'static str, Vec<(usize, Vec<TreePlan>)>)>,
-    /// 窗口里默认 stream 上的工作。
+    /// Work on the default stream inside the window.
     main: Vec<TreePlan>,
-    /// 结束窗口的一串 wait（中间可以夹着不占时间的调用，handle 为 None）。几个嵌套的窗口在同一串 wait 里结束时，只记在最外面
-    /// 那个上，里面的为空。
+    /// The run of waits that ends the window (calls that take no time may be among them, with handle None). When nested windows end in
+    /// the same run, only the outermost has it and the inner ones are empty.
     waits: Vec<(usize, Option<usize>)>,
 }
 
-/// 正在收集的窗口。
+/// A window still being collected.
 struct OpenWindow {
     wait_beat: usize,
     plan: WindowPlan,
 }
 
 impl Classifier<'_> {
-    /// 把没有切口的一段编成树。
+    /// Compiles a stretch without cuts into a tree.
     fn plan_tree(&self, items: &[Item]) -> Vec<TreePlan> {
         let mut finished = Vec::new();
         let mut open: Vec<OpenWindow> = Vec::new();
         let mut opened_beat = None;
-        // 正在进行的一串 wait：（拍, 各 wait）。
+        // The run of waits under way: (beat, its waits).
         let mut waits: Option<(usize, Vec<(usize, Option<usize>)>)> = None;
         for item in items {
             if self.takes_no_beat(item) {
@@ -464,7 +471,8 @@ impl Classifier<'_> {
         finished
     }
 
-    /// 同一拍发出的窗口，由外到内：结束得晚的在外；同时结束的合成一个多路窗口，其中不争用的（overlap 为 1）单独放在外层。
+    /// The windows started in one beat, outermost first: later ends go outside. Those that end together become one window with several
+    /// branches, except that the ones without contention (overlap 1) form their own, further out.
     fn windows_issued_at(&self, items: &[Item], beat: usize) -> Vec<OpenWindow> {
         let mut issued: Vec<(&Window, &[Item])> = items.iter()
             .filter_map(|item| match item {
@@ -490,7 +498,7 @@ impl Classifier<'_> {
             .collect()
     }
 
-    /// 一串 wait 结束：从里到外关掉在这一拍结束的窗口。
+    /// A run of waits is over: closes the windows that end in this beat, innermost first.
     fn close_windows(waits: Option<(usize, Vec<(usize, Option<usize>)>)>, open: &mut Vec<OpenWindow>, finished: &mut Vec<TreePlan>) {
         let Some((beat, mut waits)) = waits else { return };
         while open.last().is_some_and(|window| window.wait_beat == beat) {
@@ -503,10 +511,11 @@ impl Classifier<'_> {
     }
 }
 
-/// 调用在 cost tree 里所在的结构区域（由外到内）。
+/// A structural region around a call in the cost tree, outermost first.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TreeScope {
-    /// 一个 async 窗口（或几个同时的）：前几路是 async stream 上的调用，最后一路是窗口里默认 stream 上的调用。
+    /// An async window (or simultaneous ones): the first branches are calls on async streams, the last is the default stream's in the
+    /// window.
     Stream { region_id: usize, overlap: f32, branch_index: u32 },
     Rank { region_id: usize, rank_index: u32 },
 }
@@ -526,26 +535,26 @@ impl TreeScope {
     }
 }
 
-// ───── 切块 ─────
+// ───── Cutting into blocks ─────
 
-/// 程序切好的结构：先由它得到折叠的 cost tree 的结构区域，每个调用的子树铸好之后再编成 DAG。
+/// The cut program. It first gives the regions for the folded cost tree, and compiles into the DAG once every call has its subtree.
 pub struct BlockPlan {
     steps: Vec<PlannedStep>,
     stream_names: Vec<String>,
 }
 
 enum PlannedStep {
-    /// 默认 stream 上没有切口的一段。
+    /// A stretch of the default stream without cuts.
     Stretch(Vec<TreePlan>),
     Issue { handle_id: usize, stream: &'static str, body: Vec<TreePlan> },
     Wait { call_index: usize, handle_id: usize },
-    /// 发出时有积压的争用窗口，到它的 wait 为止。
+    /// A window with contention that starts behind a backlog, up to its wait.
     BackloggedWindow { stream: &'static str, window: WindowPlan },
     Ranks(Vec<Vec<PlannedStep>>),
 }
 
 impl BlockPlan {
-    /// 切开 `recording` 的第 program_index 个程序。有争用的窗口不自成一体时返回原因。
+    /// Cuts program program_index of `recording`. Returns the reason if a window with contention is not self-contained.
     pub fn new(recording: &Recording, program_index: usize) -> Result<Self, String> {
         let call_indices: Vec<usize> = (0..recording.calls.len()).filter(|&index| recording.calls[index].program_index == program_index).collect();
         let items = parse(recording, &call_indices, 0);
@@ -562,8 +571,8 @@ impl BlockPlan {
         Ok(BlockPlan { steps: classifier.plan_steps(&items), stream_names })
     }
 
-    /// 单个块、而且每个窗口都在同一层（同一个 micro-batch）里时，每个调用在 cost tree 里的结构区域（下标同 `recording.calls`）：
-    /// 按层折叠的一棵树就能表示这个程序的时间。否则返回原因。
+    /// Each call's structural regions in the cost tree (indexed like `recording.calls`), if the program is one block and every window
+    /// stays in one layer (of one micro-batch), so that one tree folded by layer gives its time. Otherwise returns the reason.
     pub fn tree_scopes(&self, recording: &Recording) -> Result<Vec<Vec<TreeScope>>, String> {
         let mut scopes = vec![Vec::new(); recording.calls.len()];
         match self.steps.as_slice() {
@@ -574,8 +583,8 @@ impl BlockPlan {
         Ok(scopes)
     }
 
-    /// 编成 DAG。`call_nodes` 是每个发射 kernel 的调用（`recording.calls` 的下标）的子树，折叠的层共享代表层的 slot，于是相同的层
-    /// 编出相同的树，DAG 里只存一份。
+    /// Compiles into the DAG. `call_nodes` has the subtree of each call that launches kernels (an index into `recording.calls`). Folded
+    /// layers share their representative's slots, so identical layers give identical trees, which the DAG stores once.
     pub fn lower(self, call_nodes: &HashMap<usize, CostNode>) -> ProgramBlocks {
         let mut lowering = Lowering { call_nodes, stream_names: &self.stream_names, dag: BlockDag::default() };
         let mut frontier = Frontier::default();
@@ -668,12 +677,12 @@ impl Classifier<'_> {
     }
 }
 
-/// 每条 stream 接下来的工作要等的块。
+/// The blocks that the next work on each stream waits for.
 #[derive(Clone, Default)]
 struct Frontier {
     default_stream: Vec<usize>,
     streams: BTreeMap<&'static str, Vec<usize>>,
-    /// 每个 handle 的最后一个块。
+    /// The last block of each handle.
     handles: BTreeMap<usize, Vec<usize>>,
 }
 
@@ -743,7 +752,7 @@ impl Lowering<'_> {
         steps
     }
 
-    /// 在 stream 上发出一块工作：等发出点和这条 stream 上的前一个块。
+    /// Starts a block of work on a stream: it waits for the point of the start and for the stream's previous block.
     fn issue(&mut self, stream: &'static str, body: &[TreePlan], frontier: &mut Frontier, steps: &mut Vec<Step>) -> usize {
         let queue = frontier.streams.entry(stream).or_default();
         let mut after = frontier.default_stream.clone();
@@ -758,7 +767,7 @@ impl Lowering<'_> {
         self.stream_names.iter().position(|name| name == stream).expect("stream 名都登记过")
     }
 
-    /// 返回 (块, 它的树根在 DAG 节点里的下标)。
+    /// Returns (block, the index of its tree's root among the DAG's nodes).
     fn add_block(&mut self, tree: CostNode, after: Vec<usize>) -> (usize, usize) {
         let tree = self.dag.add_tree(&tree);
         (self.dag.add_block(tree, after), self.dag.root(tree))
@@ -780,8 +789,8 @@ impl Lowering<'_> {
         CostNode::Parallel { overlap: window.overlap, children }
     }
 
-    /// 记下 tree 里每个调用是哪个节点。sum_node 是 [`Self::tree_nodes`] 外面那层 `Sum` 在 DAG 里的下标，stream_index 是这些调用
-    /// 所在的 stream。
+    /// Records which node each call of tree is. sum_node is the DAG index of the `Sum` around [`Self::tree_nodes`]; stream_index is the
+    /// stream of these calls.
     fn locate(&self, tree: &[TreePlan], stream_index: usize, block: usize, sum_node: usize, steps: &mut Vec<Step>) {
         let child = |parent: usize, position: usize| self.dag.nodes()[parent].children().start + position;
         for (position, plan) in tree.iter().enumerate() {
@@ -805,8 +814,8 @@ impl Lowering<'_> {
         }
     }
 
-    /// 窗口里各路的调用。返回默认 stream 走到结束这个窗口的 wait 时所在的 `Sum`：窗口的主路；主路以同一串 wait 结束的内层窗口收尾时，
-    /// 是最内层那个的主路。
+    /// Places the calls of a window's branches. Returns the `Sum` the default stream is in when it reaches the waits that end the window:
+    /// its main branch, or that of the innermost window if the main branch finishes with inner windows ended by the same waits.
     fn locate_window(&self, window: &WindowPlan, block: usize, node: usize, handle_nodes: &mut HashMap<usize, usize>, steps: &mut Vec<Step>) -> usize {
         let child = |parent: usize, position: usize| self.dag.nodes()[parent].children().start + position;
         for (branch_index, (stream, handles)) in window.branches.iter().enumerate() {
@@ -830,7 +839,7 @@ impl Lowering<'_> {
     }
 
     fn locate_waits(&self, window: &WindowPlan, block: usize, node: usize, arrival_node: usize, handle_nodes: &HashMap<usize, usize>, steps: &mut Vec<Step>) {
-        // 争用多出的时间记在最后一个 wait 上。
+        // The time contention adds counts toward the last wait.
         let last_wait = window.waits.iter().rposition(|(_, handle_id)| handle_id.is_some());
         for (position, (call_index, handle_id)) in window.waits.iter().enumerate() {
             steps.push(Step::Wait {
@@ -843,7 +852,7 @@ impl Lowering<'_> {
     }
 }
 
-// ───── 求值 ─────
+// ───── Evaluation ─────
 
 impl ProgramBlocks {
     pub fn dag(&self) -> &BlockDag {
@@ -856,12 +865,11 @@ impl ProgramBlocks {
         times
     }
 
-    /// 总时间（毫秒）。
     pub fn total_ms(&self, slots: &[LeafMetrics]) -> f64 {
         self.evaluate(slots).total_ms
     }
 
-    /// 每个调用的起止和各 stream 的汇总。
+    /// Each call's start and end, and the summary of each stream.
     pub fn schedule(&self, slots: &[LeafMetrics]) -> ScheduleResult {
         let times = self.evaluate(slots);
         let placement = Placement { offsets_ms: self.dag.node_offsets_ms(&times), times };
@@ -878,7 +886,8 @@ impl ProgramBlocks {
         ScheduleResult { total_ms: placement.times.total_ms, streams, exposed_wait_ms: summary.exposed_wait_ms, calls }
     }
 
-    /// 每个发射 kernel 的调用（`recording.calls` 的下标）用到的 slot（折叠的层用代表层的 slot），按在子树里出现的顺序。
+    /// The slots of each call that launches kernels (an index into `recording.calls`; a folded layer has its representative's), in
+    /// subtree order.
     pub fn call_slot_indices(&self) -> HashMap<usize, Vec<usize>> {
         fn leaves(dag: &BlockDag, node: usize, slots: &mut Vec<usize>) {
             if let cost_tree::FlatCostNode::Leaf(slot) = &dag.nodes()[node] {

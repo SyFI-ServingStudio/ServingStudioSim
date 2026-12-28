@@ -51,12 +51,12 @@ pub enum BuildError {
     #[error("cache fit failed for {kind}: {reason}")]
     FitFailed { kind: KernelKind, reason: String },
 
-    /// Unison 程序（或录制它的模型）不成立：区域跨层、部署的 backend 表里有录制中没有的调用名、
-    /// 模型的部署配置不支持等。`program` 是程序或模型的名字。
+    /// A Unison program, or the model that records it, is invalid: a region crosses layers, the deployment's backend table names
+    /// a call the recording lacks, the model does not support the deployment. `program` names the program or the model.
     #[error("invalid program {program}: {reason}")]
     InvalidProgram { program: String, reason: String },
 
-    /// 部署的 `BackendDefaults` 没有给这个 kernel 候选 backend（调用名、kind + compute dtype、kind 都没有条目）。
+    /// The deployment's `BackendDefaults` has no entry for this kernel by call name, by kind + compute dtype, or by kind.
     #[error(
         "no default backends for call {call} ({kind}, compute dtype {compute_dtype:?}); \
          add a call, kind_with_dtype or kind entry to the deployment's BackendDefaults"

@@ -1,4 +1,4 @@
-"""把 IR 的预测和一次执行的测量合成对照表。只读 profile_db，不写。"""
+"""Compare the IR's predictions with one run's measurements. Reads profile_db, never writes it."""
 
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ from profiling.program_exec.ir import Call, Program, Slot
 
 
 def profile_row_ms(database_dir: Path, gpu_name: str, slot: Slot) -> float | None:
-    """替换后的 kernel 在 profile_db 里同一份参数的行；没有就是 None。IR 里的 kernel
-    用仿真的预测，不走这里。"""
+    """The profile_db row of a substituted kernel with these args, or None. Kernels already in the
+    IR use the simulator's prediction instead."""
     path = database_dir / f"{slot.kind}.db"
     if not path.exists():
         return None
@@ -33,11 +33,11 @@ def profile_row_ms(database_dir: Path, gpu_name: str, slot: Slot) -> float | Non
 
 
 def compare(program: Program, measured: Mapping[str, Any], database_dir: Path) -> dict[str, Any]:
-    """每个 slot 一行，IR 外的发射也各一行：仿真预测、同镜像孤立、串行，和串行但每段前清 L2。
-    单位 ms。
+    """One row per slot and per launch that the IR lacks: predicted, isolated in the same image,
+    serial, and serial with L2 cleared before each segment. In ms.
 
-    替换掉占位的调用仍保留仿真实际用的占位预测（``sim_ms``），真实 kernel 的 profile_db 行
-    另列（``db_ms``）。
+    A call whose placeholder was replaced keeps the placeholder prediction the simulator used
+    (``sim_ms``); the real kernel's profile_db row is in ``db_ms``.
     """
     by_index = {entry["index"]: entry for entry in measured["calls"]}
     rows = []
@@ -85,7 +85,7 @@ def compare(program: Program, measured: Mapping[str, Any], database_dir: Path) -
         column: [row["call"] for row in rows if row[column] is None and row["launches"]]
         for column in columns
     }
-    # 几列都有数的行单独求和，这样总和之间可比。
+    # Sum the rows that have all of these columns, so that the totals are comparable.
     common = [
         row
         for row in rows
@@ -142,7 +142,7 @@ def _times(sim: str, row: Mapping[str, Any]) -> list[str]:
 
 
 def render(comparison: Mapping[str, Any]) -> str:
-    """Markdown 表，单位 µs。"""
+    """Markdown table, in µs."""
     header = ("调用", "kernel", "状态", "发射", "仿真", "DB 行", "孤立", "串行", "串行+清 L2")
     header += ("孤立/DB", "串行/孤立")
     table = [list(header), ["---"] * 3 + ["---:"] * 8]
@@ -172,7 +172,7 @@ def render(comparison: Mapping[str, Any]) -> str:
 
 
 def compare_group(comparisons: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """TP 组：同一步各 rank 的仿真和串行时间，再按层、按通信与否求和。单位 ms。"""
+    """TP group: predicted and serial ms per step and rank, summed by layer and collective."""
     rows = []
     for ranks in zip(*(comparison["rows"] for comparison in comparisons), strict=True):
         rows.append(
@@ -229,7 +229,7 @@ def _ranks_us(values: Sequence[float | None]) -> str:
 
 
 def render_group(comparison: Mapping[str, Any]) -> str:
-    """Markdown，单位 µs；"a / b / …" 依次是 rank 0、1、…"""
+    """Markdown, in µs; "a / b / …" are ranks 0, 1, …"""
     lines = ["| 层 | 部分 | 仿真（各 rank） | 串行（各 rank） |", "| --- | --- | ---: | ---: |"]
     for total in comparison["totals"]:
         layer = "全部" if total["layer"] is None else f"L{total['layer']}"
@@ -261,9 +261,9 @@ def _write(name: str, comparison: Mapping[str, Any], text: str, directory: Path)
 
 
 def write(comparisons: Sequence[Mapping[str, Any]], directory: Path) -> str:
-    """写对照表，返回 ``comparison.md`` 的内容。
+    """Write the comparison and return the text of ``comparison.md``.
 
-    多个 rank 时每个 rank 另写一份 ``comparison.rank<r>.*``，``comparison.*`` 是全组的。
+    With several ranks, each also gets ``comparison.rank<r>.*`` and ``comparison.*`` is the group's.
     """
     if len(comparisons) == 1:
         text = render(comparisons[0])

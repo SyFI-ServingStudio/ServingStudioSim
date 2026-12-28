@@ -1,7 +1,7 @@
-//! kpool DSA 前段的融合 kernel：把引擎分开发射的几个 kernel 合成一次发射。每个融合 kernel 只能用部署指定的那个 backend 定价
-//! （同原 worklet 的 `check_front_backends`）：preset 换成别的 backend 就是另一个 kernel，构建时报错。
+//! Fused kernels for the front of kpool DSA, each replacing several of the engine's launches with one. Each can be priced only by the
+//! backend the deployment names: another backend in the preset would be another kernel, so the build fails.
 //!
-//! 不带融合的那几次发射见 [`dsa`](crate::unison::op::dsa)。
+//! For the launches without fusion see [`dsa`](crate::unison::op::dsa).
 
 use crate::timing::bridge::{DType, KernelKind};
 use crate::timing::kernels::{
@@ -26,7 +26,7 @@ fn check_pinned_backend(built: &[&'static str], pinned: &[&'static str], kind: K
     Err(BuildError::NoBackendForLaunch { kind, role: role.to_string(), backends: built.to_vec(), launch: "a fused DSA launch, which only its configured backend prices" })
 }
 
-/// 融合投影一行的各列（fp32）：q 和 latent kv 的下投影、indexer key、池化门控分数、indexer 每头权重。
+/// Columns of one fused-projection row (fp32): the q and latent kv down-projections, indexer key, pooling gate score, indexer head weights.
 #[derive(Clone, Debug)]
 pub struct SplitRowColumns {
     pub q_lora: Dim,
@@ -35,14 +35,14 @@ pub struct SplitRowColumns {
     pub index_heads: Dim,
 }
 
-/// 融合投影拆开之后的各段。
+/// The parts of the fused projection after the split.
 #[derive(Clone, Copy)]
 pub struct SplitRows {
-    /// [rows, q_lora + kv_lora] bf16，两段叫 "q"、"kv"。
+    /// [rows, q_lora + kv_lora] bf16, with parts "q" and "kv".
     pub latents: Tensor,
     pub index_key: Tensor,
     pub gate_score: Tensor,
-    /// [rows, index_heads] fp32。
+    /// [rows, index_heads] fp32.
     pub head_weights: Tensor,
 }
 
@@ -66,8 +66,8 @@ fn split_rows(outputs: Vec<Tensor>, columns: &SplitRowColumns) -> SplitRows {
     SplitRows { latents, index_key, gate_score, head_weights }
 }
 
-/// 把融合投影的 prefill 行拆成 bf16 各段，同时对 indexer key 做 LayerNorm（index_key_norm 是它的 [weight, bias]）→ L1 `fp32_row_split_layer_norm`。
-/// 只处理 prefill 的行：没有 prefill 时写零。latents 还没做 RMSNorm。
+/// Splits the fused projection's prefill rows into bf16 parts and applies LayerNorm to the indexer key (index_key_norm is its [weight,
+/// bias]) → L1 `fp32_row_split_layer_norm`. Prefill rows only: writes zero without prefill. latents have not had their RMSNorm yet.
 pub fn fp32_row_split_layer_norm(name: &str, packed: Tensor, index_key_norm: [Tensor; 2], columns: &SplitRowColumns) -> SplitRows {
     let op_description = Fp32RowSplitLayerNormOpDescription {
         config: Fp32RowSplitLayerNormKernelConfig {
@@ -117,10 +117,11 @@ impl BuiltOp for BuiltFp32RowSplitLayerNormOp {
     }
 }
 
-/// 融合投影的 decode 行一次写完状态 → L1 `dsa_fp32_split_state_update`：拆成 bf16 各段、indexer key 的 LayerNorm、q / kv 的
-/// RMSNorm、latent kv 写进 MLA cache、池化 key 写进 indexer cache。每个 decode 请求 `indexer.verify_width` 行；没有 decode 时写零。
-/// prefill_rows 是已经处理好的 prefill 行（latents 已归一化），原样并进返回的整批各段。
-/// latent_norms 是 [q, kv] 的 norm 权重，index_key_norm 是 [weight, bias]。mla_cache 和 pools 的两个 cache 原地写。
+/// Writes all state for the fused projection's decode rows at once → L1 `dsa_fp32_split_state_update`: the split into bf16 parts, LayerNorm
+/// on the indexer key, RMSNorm on q / kv, latent kv into the MLA cache, pooled keys into the indexer cache. `indexer.verify_width` rows per
+/// decode request; writes zero without decode. prefill_rows are the finished prefill rows (latents normalized), merged unchanged into the
+/// returned whole-batch parts. latent_norms is the [q, kv] norm weights, index_key_norm is [weight, bias]. mla_cache and both caches in
+/// pools are written in place.
 #[allow(clippy::too_many_arguments)]
 pub fn fp32_split_state_update(name: &str, packed: Tensor, prefill_rows: &SplitRows, latent_norms: [Tensor; 2], latent_norm_eps: f64, index_key_norm: [Tensor; 2],
     columns: &SplitRowColumns, mla_cache: Tensor, pools: &IndexPools, indexer: &KpoolIndexer) -> SplitRows {
@@ -185,8 +186,9 @@ impl BuiltOp for BuiltFp32SplitStateUpdateOp {
     }
 }
 
-/// 从拼接投影 [rows, lead + heads·head_dim] 里原地读 indexer query（"index_query" 段，前面的列跳过），做 Hadamard 旋转、
-/// 按头 FP8 量化，并把每头权重乘上量化 scale → L1 `hadamard_fp8_quant_weight_scale`。返回 (量化后的 query, 乘好的权重 fp32)。
+/// Reads the indexer query in place from the concatenated projection [rows, lead + heads·head_dim] (part "index_query"; the columns before
+/// it are skipped), applies the Hadamard rotation and per-head FP8 quantization, and multiplies each head's weight by the scale → L1
+/// `hadamard_fp8_quant_weight_scale`. Returns (quantized query, scaled weights fp32).
 pub fn hadamard_fp8_quant_weight_scale(name: &str, packed: Tensor, head_weights: Tensor, indexer: &KpoolIndexer) -> (Tensor, Tensor) {
     let index_head_dim = indexer.index_head_dim.clone();
     let packed_info = dsl::tensor_info(packed);
@@ -245,8 +247,8 @@ impl BuiltOp for BuiltHadamardFp8QuantWeightScaleOp {
     }
 }
 
-/// 按头的 batched gemm，输出在 epilogue 里按静态 scale 量化成 FP8 → L1 `batched_gemm_static_fp8_quant`。
-/// input [rows, heads·k]，weight [heads, n, k]，输出 [rows, heads·n] fp8。scale 只进 `math`。
+/// Per-head batched gemm whose epilogue quantizes the output to FP8 with a static scale → L1 `batched_gemm_static_fp8_quant`.
+/// input [rows, heads·k], weight [heads, n, k], output [rows, heads·n] fp8. scale appears only in `math`.
 pub fn batched_gemm_static_fp8_quant(name: &str, input: Tensor, weight: Tensor, scale: f64) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let weight_shape = weight.shape();
@@ -301,8 +303,9 @@ impl BuiltOp for BuiltBatchedGemmStaticFp8QuantOp {
     }
 }
 
-/// decode 行选出的池直接写成最终的物理 page table 和有效个数 → L1 `dsa_pooled_topk_page_table`，按最长上下文的池数计价。
-/// 没有 decode 时写零。返回 [rows, page_table_width] 的下标（int32，借 fp32 表示）。
+/// Writes the pools selected for decode rows straight into the final physical page table and valid counts → L1
+/// `dsa_pooled_topk_page_table`, priced at the longest context's pool count. Writes zero without decode. Returns indices [rows,
+/// page_table_width] (int32, declared as fp32).
 pub fn pooled_topk_page_table(name: &str, selected_pools: Tensor, indexer: &KpoolIndexer, page_table_width: u32) -> Tensor {
     let op_description = PooledTopkPageTableOpDescription {
         config: DsaPooledTopkPageTableKernelConfig {

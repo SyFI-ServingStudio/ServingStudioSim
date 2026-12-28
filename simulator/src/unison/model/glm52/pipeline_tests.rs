@@ -1,4 +1,4 @@
-//! 流水线并行部署对照手写 arch，规则同 [`super::tests`]。
+//! The pipeline-parallel deployment against its golden, by the rules in [`super::tests`].
 
 use serde_json::json;
 
@@ -15,7 +15,7 @@ use crate::unison::model::pipeline::Pipeline;
 use super::pipeline::{self, Batches};
 use super::tests::{batches, model_cfg, Routing, BODY_LAYERS, GPU};
 
-/// 一张卡放全部专家，用 SGLang TP 的 EP1 capture（同 public preset）。
+/// One GPU holds all the experts, so this is the EP1 capture of SGLang TP (as in the public preset).
 const POPULARITY: &str = "glm52_nvfp4/sglang/diverse_100/capture/20260829/popularity.json";
 
 fn build_pair(pp_size: u16, max_model_len: u32, routing: Routing, bridge: &PerfApiBridge) -> (Glm52VllmNvfp4PpDsaMoeModel, Pipeline<Batches>) {

@@ -1,5 +1,6 @@
-//! DSpark draft：每个 DP 组一份，TP 跨整组。整块 mask query 一次过几层滑窗 attention，再由 Markov 头逐个位置采样。
-//! 在 draft 自己的批次上求值（请求数 × 块长 行）；这一步目标模型新算的行先投影、写进 draft 的 KV。
+//! DSpark draft: one per DP group, with TP across the whole group. A block of mask queries passes through a few sliding-window attention
+//! layers at once, then a Markov head samples position by position. Runs on the draft's own batch (requests × block length rows); the
+//! rows the target just computed are first projected and written to the draft's KV.
 
 use crate::unison::model::kimi_k31::config::KimiDsparkCfg;
 use crate::timing::bridge::DType;
@@ -79,13 +80,13 @@ impl DsparkDraft {
         }
     }
 
-    /// 目标模型的几个 aux 层的输出拼成一行。拼接不发射 kernel，拼好的张量作为端口进来。
+    /// The outputs of the target's aux layers, concatenated per row. The concat launches no kernel, so the result is a port.
     fn aux_hidden_states(&self, dp_group: u32) -> Tensor {
         dsl::input_port(&format!("draft.aux_hidden_states.dp_group{dp_group}"),
             vec![Extent::BatchRows(CONTEXT_ROWS), Extent::Fixed(self.aux_projection.last_dim())], DType::Bf16, false)
     }
 
-    /// 返回 draft 出的 token id [Requests, draft_tokens]。没有请求的组全部写零。
+    /// Returns the drafted token ids [Requests, draft_tokens]. A group with no requests writes zero throughout.
     pub fn forward(&self, dp_group: u32) -> Tensor {
         let has_context = has_rows(CONTEXT_ROWS);
         let aux_hidden = self.aux_hidden_states(dp_group);
@@ -94,7 +95,7 @@ impl DsparkDraft {
             let mask_tokens = dsl::input_port(&format!("draft.mask_tokens.dp_group{dp_group}"), vec![Extent::BatchRows(RowCountSource::Tokens)], DType::Fp32, false);
             let embedded = op::embedding("draft.mask_embedding", mask_tokens, self.embedding);
             let mut hidden = self.group.all_reduce("draft.embedding_all_reduce", embedded);
-            // 每个 DP 组跑完整个 draft 再等齐：层在 rank 区域里面。
+            // Each DP group finishes its whole draft before they wait for each other, so the layers are inside the rank region.
             for (index, layer) in self.layers.iter().enumerate() {
                 hidden = dsl::in_layer(index, || self.layer_forward(layer, hidden, context));
             }
@@ -110,7 +111,7 @@ impl DsparkDraft {
         let query_width = self.heads.query_heads.clone() * self.heads.head_dim.clone();
         let normed = op::rms_norm(&name("input_norm"), hidden, layer.input_norm, None);
         let context_kv = dsl::when(&has_rows(CONTEXT_ROWS), || op::gemm(&name("context_kv"), context, layer.context_kv.transposed(), GemmOutput::New));
-        // 新上下文和 draft 块的 KV 一起写进 fp8 的滑窗 cache。
+        // The KV of the new context and of the draft block is written to the fp8 sliding-window cache together.
         let new_kv = dsl::view_with_rows(context_kv, CONTEXT_AND_BLOCK_ROWS, &name("new_kv"));
         op::elementwise(&name("context_kv_store"), &[new_kv], vec![2 * kv_width.clone()], DType::Fp8E4m3);
         let qkv = op::gemm(&name("qkv_proj"), normed, layer.qkv_proj.transposed(), GemmOutput::New);

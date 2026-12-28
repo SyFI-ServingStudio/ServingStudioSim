@@ -1,5 +1,5 @@
-//! GLM-5.3-Flash vLLM DP attention + EP MoE：`arch/glm53_flash_vllm_fp8_dp_attn_ep_moe.rs` 的 DSL 版本，
-//! 以及用 DFlash2 draft 做投机解码的部署（[`speculative`]）。
+//! GLM-5.3-Flash on vLLM with DP attention and EP MoE, and the deployments that add speculative decoding with a DFlash2 draft
+//! ([`speculative`]).
 
 pub mod config;
 pub(crate) mod context_parallel;

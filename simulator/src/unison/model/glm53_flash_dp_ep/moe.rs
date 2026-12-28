@@ -1,17 +1,17 @@
-//! DP attention 下的 MoE 子层：原 arch `MoeBlock` 的 DSL 版本（vLLM `allgather_reducescatter` + TRT-LLM experts）。
+//! The MoE sublayer under DP attention (vLLM's `allgather_reducescatter` + TRT-LLM experts; `prepare_finalize/naive_dp_ep.py`).
 //!
 //! ```text
-//! 每个 DP rank   共享专家（T_r > 256 时在主 stream 上，先于 gate）
-//! 每个 DP rank   gate ×2、（NVFP4）grouped top-k、input glue、dispatch 量化                  ┐ T_r ≤ 256 时共享专家在
-//! 整组           all_gatherv → 每个 EP rank 对收齐的 token 跑 fused MoE → reduce_scatterv ┘ aux stream 上和这两段重叠
-//! 每个 DP rank   共享 + routed 相加
+//! each DP rank   shared expert (on the main stream, before the gate, when T_r > 256)
+//! each DP rank   gate ×2, (NVFP4) grouped top-k, input glue, dispatch quantization                  ┐ with T_r ≤ 256 the shared
+//! whole group    all_gatherv → fused MoE over all gathered tokens on each EP rank → reduce_scatterv ┘ expert overlaps, aux stream
+//! each DP rank   shared + routed add
 //! ```
 //!
-//! 没有 rank 用 aux stream 的迭代里，那条 stream 时间为 0，`Parallel` 不除 overlap（`timing/cost_tree.rs`），所以主 stream
-//! 只录一份。原 arch 把它编两份（窗口里、窗口外各一份），每次迭代恰有一份写零，计价相同。
+//! In an iteration where no rank uses the aux stream, that stream takes 0 time and `Parallel` does not divide by the overlap
+//! (`timing/cost_tree.rs`), so the main stream is recorded only once.
 //!
-//! 和 TP 版（`glm53_flash_tp/ffn.rs` 的 `MoeBlock`）的差别：量化和 fused MoE 被 dispatch 隔开（量化在各 rank 本地行上，
-//! fused MoE 在收齐的行上），共享专家的两种位置分在 dispatch 之前的 rank 段和 aux 窗口里。
+//! Unlike `MoeBlock` of the TP version (`glm53_flash_tp/ffn.rs`), the dispatch separates quantization (each rank's local rows) from the
+//! fused MoE (the gathered rows), and the shared expert's two positions are in the rank section before the dispatch and in the aux window.
 
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
@@ -22,31 +22,31 @@ use crate::unison::dsl::{self, Tensor};
 use crate::unison::op::{self, ExpertGroup, ExpertParallelGroup, ExpertRouting, ExpertWeights, FusedSharedExperts, MegaMoeRankInputs};
 use crate::unison::model::glm53_flash_tp::ffn::{declare_score_bias, expert_weight, MlpBlock, WeightPrecision, SCALE_TRANSPOSE_CALL, SHARED_EXPERTS_STREAM, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD};
 
-/// 每个 rank 调度的行数：CUDA graph 补齐的行和空 rank 的 dummy 行不算。
+/// Rows each rank schedules, without CUDA graph padding or an empty rank's dummy row.
 pub(super) const SCHEDULED_ROWS: &str = "scheduled_rows";
 
-/// routed experts 怎么跨 EP rank。
+/// How the routed experts cross EP ranks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MoeExchange {
-    /// 收齐各 rank 的激活 → 每个 EP rank 的 fused MoE → 求和分回；三次发射。通信用哪种 backend 看部署的表。
+    /// All-gather the activations → fused MoE on each EP rank → reduce-scatter: three launches. The deployment's table picks the backends.
     GatherScatter,
-    /// 一次 MegaMoE 发射，共享专家也在里面。
+    /// One MegaMoE launch that includes the shared expert.
     MegaMoe,
 }
 
-/// 部署怎么跑 MoE 层的那几次小发射。`Default` 是对齐过的 vLLM TP4 capture。
+/// How the deployment runs the MoE layer's small launches. `Default` is the aligned vLLM TP4 capture.
 #[derive(Clone, Copy, Debug)]
 pub struct MoeKernelPath {
-    /// router gate 每层只算一次；否则算两次（一次给路由，一次给 fused MoE 的 logits）。
+    /// Compute the router gate once per layer; otherwise twice (for routing, and for the fused MoE's logits).
     pub router_gate_once: bool,
-    /// FP8 的 fused MoE 之前把收齐的 scale 转置一次（`moe.routed_scale_transpose`）；NVFP4 没有。
+    /// Transpose the gathered scales once before the FP8 fused MoE (`moe.routed_scale_transpose`); NVFP4 has no such step.
     pub input_copy: bool,
-    /// 共享专家在 aux stream 上和 routed 那一路并行时的 overlap：每套 kernel 拟合一个。
+    /// Overlap of the shared expert on the aux stream with the routed chain, fitted once per kernel set.
     pub shared_experts_overlap: f32,
-    /// 一个 rank 的调度预算（vLLM 的 `max_num_batched_tokens`），决定通信 profile 的 token 网格上限。
+    /// One rank's scheduling budget (vLLM's `max_num_batched_tokens`); it sets the top of the exchange profiles' token grid.
     pub rank_token_budget: u32,
     pub exchange: MoeExchange,
-    /// 共享 + routed 的相加放进下一个 mHC post（MegaMoe 时没有这次相加）。
+    /// Do the shared + routed add inside the next mHC post (MegaMoE has no such add).
     pub sum_in_next_post: bool,
 }
 
@@ -63,25 +63,25 @@ impl Default for MoeKernelPath {
     }
 }
 
-/// 一层的 FFN 交给下一个 mHC post 的东西，[PaddedTokens, hidden]。
+/// What a layer's FFN hands to the next mHC post, [PaddedTokens, hidden].
 #[derive(Clone, Copy)]
 pub enum FeedForwardOutput {
     Whole(Tensor),
-    /// 还没相加，由 post 求和。
+    /// Not added yet; the post sums them.
     Addends { routed: Tensor, shared: Tensor },
 }
 
-/// 一个 DP rank 进入 aux 窗口时的状态。
+/// One DP rank's state when it enters the aux window.
 #[derive(Clone, Copy)]
 pub struct MoeRankInputs {
-    /// FFN 的输入 [PaddedTokens, hidden]：gate、input glue 和共享专家都读它。
+    /// The FFN input [PaddedTokens, hidden], read by the gate, the input glue and the shared expert.
     hidden: Tensor,
-    /// T_r > 256 时主 stream 上的共享专家输出（否则写零）。MegaMoe 时共享专家在那次发射里，没有。
+    /// Shared expert output on the main stream when T_r > 256 (zero otherwise). None with MegaMoe, whose launch includes the shared expert.
     serial_shared: Option<Tensor>,
 }
 
 impl MoeRankInputs {
-    /// 同一段写了两种走法时，取这一迭代走的那种的结果。
+    /// When a section is written in two ways, takes the result of the one this iteration runs.
     pub fn select(predicate: &BatchPredicate, when_true: Self, when_false: Self) -> Self {
         MoeRankInputs {
             hidden: dsl::select(predicate, when_true.hidden, when_false.hidden, "moe.input"),
@@ -91,12 +91,12 @@ impl MoeRankInputs {
     }
 }
 
-/// 一个 DP rank 发给 dispatch 的东西。
+/// What one DP rank sends to the dispatch.
 struct DispatchInputs {
-    /// 量化后的激活。
+    /// The quantized activations.
     quantized: Tensor,
-    /// FP8：router logits [PaddedTokens, experts]，随激活一起 gather，路由在 fused MoE 里做。
-    /// NVFP4：dispatch 前选好的 (top-k 权重, top-k ID)。
+    /// FP8: router logits [PaddedTokens, experts], gathered with the activations; the fused MoE does the routing.
+    /// NVFP4: (top-k weights, top-k IDs) selected before the dispatch.
     routing: RankRouting,
 }
 
@@ -107,11 +107,12 @@ enum RankRouting {
 
 pub struct ExpertParallelMoeBlock {
     router: Tensor,
-    /// NVFP4 由 dispatch 之前的 grouped top-k 读；FP8 在 fused MoE 里路由，由它读（[`ExpertWeights::score_bias`]）。
+    /// Read by the grouped top-k before the dispatch for NVFP4; FP8 routes inside the fused MoE, which reads it
+    /// ([`ExpertWeights::score_bias`]).
     score_bias: Tensor,
     shared_expert: MlpBlock,
     shared_expert_count: u32,
-    /// 每个 EP rank 一份（288 / dp 个完整专家），按负载排名（0 = 最忙）。
+    /// One per EP rank (288 / dp whole experts), ranked by load (0 = busiest).
     experts: Vec<ExpertWeights>,
     routing: ExpertRouting,
     precision: WeightPrecision,
@@ -148,33 +149,34 @@ impl ExpertParallelMoeBlock {
         }
     }
 
-    /// 共享专家在 aux stream 上和 gate → dispatch → experts → combine 重叠：这个 rank 的行数不超过阈值时（按 rank 求值）。
+    /// The shared expert overlaps gate → dispatch → experts → combine on the aux stream on ranks within the row threshold.
     fn overlapped() -> BatchPredicate {
         BatchPredicate::row_count_at_most(RowCountSource::PaddedTokens, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD)
     }
 
-    /// 一个 DP rank 在 aux 窗口之前的部分（在 `dsl::per_rank_with_local_batch` 里调用）：主 stream 上的共享专家。
-    /// hidden: [PaddedTokens, hidden]。
+    /// One DP rank's part before the aux window (call it in `dsl::per_rank_with_local_batch`): the shared expert on the main stream.
+    /// hidden: [PaddedTokens, hidden].
     pub fn before_exchange(&self, hidden: Tensor) -> MoeRankInputs {
         let serial_shared = (self.path.exchange == MoeExchange::GatherScatter)
             .then(|| dsl::when(&Self::overlapped().negated(), || self.shared_expert.forward(hidden)));
         MoeRankInputs { hidden, serial_shared }
     }
 
-    /// 一个 DP rank 上 dispatch 之前的主 stream 部分：gate、（NVFP4）top-k、量化。
+    /// One DP rank's main-stream part before the dispatch: gate, (NVFP4) top-k, quantization.
     fn before_dispatch(&self, hidden: Tensor) -> DispatchInputs {
         let router_logits = op::router_gate("moe.router.gate", hidden, self.router);
         if !self.path.router_gate_once {
             op::router_gate("moe.router.gate_recompute", hidden, self.router);
         }
-        // NVFP4 的 modular experts 不接 DP + EP 的 monolithic 路由：dispatch 前每个 rank 先选好 top-k。
+        // vLLM's monolithic NVFP4 kernel declines DP + EP (`experts/trtllm_nvfp4_moe.py:476-481`): each rank selects its top-k before the
+        // dispatch.
         let routing = if self.precision == WeightPrecision::Nvfp4 {
             let (weights, ids) = op::grouped_topk_select("moe.router_select", router_logits, self.score_bias, &self.routing);
             RankRouting::Selected { weights, ids }
         } else {
             RankRouting::Logits(router_logits)
         };
-        // trtllm fused MoE 要 row-major ue8m0 scale（FP8）或 linear e4m3 scale（NVFP4）。
+        // The trtllm fused MoE takes row-major ue8m0 scales (FP8) or linear e4m3 scales (NVFP4).
         let quantized = match self.precision {
             WeightPrecision::Fp8Block => op::fp8_per_token_group_quant("moe.dispatch_quant", hidden, 128, "ue8m0_row_major"),
             WeightPrecision::Nvfp4 => op::nvfp4_quant("moe.dispatch_quant", hidden, 16, "linear_e4m3"),
@@ -183,7 +185,7 @@ impl ExpertParallelMoeBlock {
         DispatchInputs { quantized, routing }
     }
 
-    /// 整组跨 EP rank 的部分，部署选一种实现（[`MoeExchange`]）。返回每个 DP rank 交给下一个 mHC post 的东西。
+    /// The part that crosses EP ranks, as the deployment picks ([`MoeExchange`]). Returns what each DP rank hands to the next mHC post.
     pub fn exchange_and_combine(&self, rank_inputs: &[MoeRankInputs]) -> Vec<FeedForwardOutput> {
         dsl::variant("moe", self.path.exchange, [
             (MoeExchange::GatherScatter, &|| self.gather_scatter(rank_inputs)),
@@ -191,11 +193,11 @@ impl ExpertParallelMoeBlock {
         ])
     }
 
-    /// 各 rank 的 gate 和量化 → dispatch → 每个 EP rank 的 fused MoE → combine，旁边是 aux stream 上的共享专家
-    /// （各 DP rank 各一份，在 gate 之前发出，combine 之后等）。
-    /// 之后每个 DP rank 把共享和 routed 相加，或留给下一个 mHC post。
+    /// Each rank's gate and quantization → dispatch → fused MoE on each EP rank → combine, beside the shared experts on the aux stream
+    /// (one per DP rank, started before the gate and waited for after the combine).
+    /// Each DP rank then adds shared and routed, or leaves the add to the next mHC post.
     fn gather_scatter(&self, rank_inputs: &[MoeRankInputs]) -> Vec<FeedForwardOutput> {
-        // fused MoE 的 input_dtype 是量化前激活的 dtype。
+        // The fused MoE's input_dtype is the activations' dtype before quantization.
         let activation_dtype = rank_inputs[0].hidden.dtype();
         let (shared_done, concurrent_shared) = dsl::start_async(dsl::AsyncStream { overlap: self.path.shared_experts_overlap, ..SHARED_EXPERTS_STREAM }, || {
             dsl::per_rank_with_local_batch(self.group.rank_count, |rank| {
@@ -224,7 +226,7 @@ impl ExpertParallelMoeBlock {
             }
             WeightPrecision::Bf16 => unreachable!(),
         };
-        // EP rank 按负载排名，不对应具体 GPU：每个都对收齐的全部 token 计价，墙钟取最慢的。
+        // EP ranks are ordered by load, not tied to a GPU: each is priced over all gathered tokens, and the wall time is the slowest one's.
         let partial_outputs = dsl::per_rank(self.group.rank_count, |rank| {
             if self.path.input_copy && self.precision == WeightPrecision::Fp8Block {
                 op::transpose_block_scale(SCALE_TRANSPOSE_CALL, gathered, group_size);
@@ -246,7 +248,7 @@ impl ExpertParallelMoeBlock {
         })
     }
 
-    /// 各 rank 的 gate、top-k、量化，然后整组一次 MegaMoE。
+    /// Each rank's gate, top-k and quantization, then one MegaMoE launch for the whole group.
     fn mega_moe(&self, rank_inputs: &[MoeRankInputs]) -> Vec<Tensor> {
         assert_eq!(self.precision, WeightPrecision::Nvfp4, "MegaMoE 只有 NVFP4 checkpoint 的版本");
         let dispatch_inputs = dsl::per_rank_with_local_batch(self.group.rank_count, |rank| self.before_dispatch(rank_inputs[rank as usize].hidden));
@@ -272,7 +274,7 @@ impl ExpertParallelMoeBlock {
             max_rows_per_rank: self.path.rank_token_budget,
             swiglu_limit: self.routing.swiglu_limit,
         };
-        // 原 arch 不单列路由不均衡的时间。
+        // The `false`: the time of routing imbalance is not reported separately.
         op::mega_moe("moe.mega_moe", &ranks, RowCountSource::Named(SCHEDULED_ROWS), Some(FusedSharedExperts { count: self.shared_expert_count, weights: shared_weights }),
             shared_dtype, &experts, false)
     }

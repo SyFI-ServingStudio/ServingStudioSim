@@ -1,4 +1,4 @@
-//! 对照原 arch：公开 preset 的部署，加几个只为边界情况的部署。
+//! Golden checks: the public presets' deployments, plus a few that only cover edge cases.
 
 use std::path::Path;
 
@@ -29,12 +29,12 @@ fn uniform(model: &MoeModelCfg) -> RoutingDistribution {
     RoutingDistribution::uniform(model.num_experts.get())
 }
 
-/// 公开 preset 的 popularity 路由。
+/// The public presets' popularity routing.
 fn popularity(model: &MoeModelCfg, ep_size: u16) -> RoutingDistribution {
     resolve_routing_source(RoutingKind::Popularity, None, model.num_experts.get(), ep_size, model.num_layers, model.top_k, Some(&hub_file(POPULARITY))).unwrap()
 }
 
-// ───────────────────────── 整迭代 ─────────────────────────
+// ───────────────────────── Whole iterations ─────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Flavor {
@@ -43,7 +43,7 @@ enum Flavor {
     Vllm,
 }
 
-/// (哪一种, attn_tp, ep, hp, nvl)。
+/// (flavor, attn_tp, ep, hp, nvl).
 const DEPLOYMENTS: [(Flavor, u16, u16, u16, u16); 9] = [
     (Flavor::Bf16, 4, 8, 1, 8),
     (Flavor::Bf16, 4, 32, 1, 8),
@@ -52,7 +52,7 @@ const DEPLOYMENTS: [(Flavor, u16, u16, u16, u16); 9] = [
     (Flavor::Fp8, 1, 8, 1, 8),
     (Flavor::Fp8, 2, 8, 1, 8),
     (Flavor::Fp8, 4, 8, 1, 8),
-    // 不在 preset 里：hp>1、跨 NVLink 域。
+    // Not in any preset: hp > 1, across NVLink domains.
     (Flavor::Fp8, 4, 8, 4, 4),
     (Flavor::Vllm, 4, 4, 1, 4),
 ];
@@ -104,7 +104,7 @@ fn batches() -> Vec<(&'static str, Vec<ArchGroupInput>)> {
     ]
 }
 
-/// 融合 all-reduce 的行数上限两侧（vLLM 的部署只有一个组）。
+/// Both sides of the fused all-reduce's row limit (the vLLM deployment has only one group).
 fn batches_around_the_fused_limit() -> Vec<(String, Vec<ArchGroupInput>)> {
     let limit = {
         let model = model(true);
@@ -169,9 +169,9 @@ fn qwen3_moe_eval_time() {
 
 // ───────────────────────── AFD ─────────────────────────
 
-/// (fp8, attn_tp)。
+/// (fp8, attn_tp).
 const ATTENTION_DEPLOYMENTS: [(bool, u16); 5] = [(false, 2), (false, 4), (true, 2), (true, 4), (true, 1)];
-/// (fp8, attn_tp, ep)。
+/// (fp8, attn_tp, ep).
 const FFN_DEPLOYMENTS: [(bool, u16, u16); 6] = [(false, 4, 8), (true, 2, 8), (true, 4, 8), (true, 4, 4), (true, 1, 4), (false, 4, 4)];
 
 fn attention_pair(fp8: bool, attn_tp_size: u16, bridge: &PerfApiBridge) -> [Box<dyn AttnLayerwiseModel>; 2] {
@@ -181,7 +181,7 @@ fn attention_pair(fp8: bool, attn_tp_size: u16, bridge: &PerfApiBridge) -> [Box<
         Box::new(layerwise::build_attention("qwen".into(), &model, &parallel, bridge).unwrap())]
 }
 
-/// 随机路由（公开 preset 用 seed 1）或均匀路由。
+/// Random routing (the public preset uses seed 1) or uniform routing.
 fn ffn_pair(fp8: bool, attn_tp_size: u16, ep_size: u16, random_routing: bool, bridge: &PerfApiBridge) -> [Box<dyn FfnLayerwiseModel>; 2] {
     let model = model(fp8);
     let routing = if random_routing { RoutingDistribution::random(model.num_experts.get(), 1) } else { uniform(&model) };
@@ -249,7 +249,7 @@ fn layerwise_kernels_and_transfers_match_original_arch() {
     golden.finish();
 }
 
-/// One section of one layer, on both sides (0: the original, 1: the DSL program).
+/// One section of one layer, on both sides (index 0: `before`, 1: `after`).
 fn compare_section(golden: &mut Golden, context: &str, sections: [&CostManifestSection; 2],
     eval: impl Fn(usize, &mut Vec<LeafMetrics>, &mut Vec<LeafMetrics>, &mut Vec<SlotInput>) -> LeafMetrics) {
     let evaluated = |side: usize| section_evaluated(&sections[side].manifest, |slots, scratch, inputs| eval(side, slots, scratch, inputs));
@@ -298,7 +298,7 @@ fn qwen3_layerwise_metrics_match_original_arch() {
     golden.finish();
 }
 
-/// Everything one attention side of an AFD deployment answers (0: the original, 1: the DSL program).
+/// Everything one attention side of an AFD deployment answers (index 0: `before`, 1: `after`).
 pub(in crate::unison) fn compare_attention_side(golden: &mut Golden, context: &str, models: [&dyn AttnLayerwiseModel; 2]) {
     golden.original_answer(context, attention_answers(models[0]));
     golden.check_answer(context, attention_answers(models[1]));
@@ -330,7 +330,7 @@ pub(in crate::unison) fn compare_ffn_side(golden: &mut Golden, context: &str, mo
     }
 }
 
-/// 一层的一次来回：post_attn（FFN 侧）和 attention。
+/// One round trip of a layer: post_attn (FFN side) and attention.
 #[test]
 #[ignore = "计时，用 --release"]
 fn qwen3_layerwise_eval_time() {

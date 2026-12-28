@@ -1,7 +1,7 @@
-//! 按字节计价的逐行 kernel → L1 `elementwise`：embedding 查表、SwiGLU、通用的逐行 glue、请求状态搬运；
-//! 训练里没有专门 L1 kind 的访存型 kernel（rope backward、embedding backward、cross entropy）。
+//! Row-wise kernels priced by bytes → L1 `elementwise`: embedding lookup, SwiGLU, general row-wise glue, moving request state;
+//! and training's memory-bound kernels without an L1 kind of their own (rope backward, embedding backward, cross entropy).
 //!
-//! 每个签名各写各的：它们的建模（每行读多少、写多少字节）不同，写在签名里显式可读。
+//! Each signature is written out separately: how many bytes a row reads and writes differs, and should be visible in the signature.
 
 use crate::unison::op::compound::deepseek_v41_indexer::byte_rate_placeholder_shape;
 use crate::timing::bridge::DType;
@@ -13,8 +13,8 @@ use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::math::{OpMath, GATHER_STATE_KERNEL, SCATTER_STATE_KERNEL};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 
-/// embedding 查表：每个 token 读 table 的一行、写一行。按 elementwise 的字节占位计价
-/// （读 hidden·bytes、写 hidden·bytes），与现有 arch 的 embedding placeholder 相同。
+/// Embedding lookup: each token reads one row of table and writes one. Priced as an elementwise byte placeholder
+/// (reads hidden·bytes, writes hidden·bytes).
 pub fn embedding(name: &str, token_ids: Tensor, table: Tensor) -> Tensor {
     let table_info: dsl::TensorInfo = dsl::tensor_info(table);
     let hidden = table_info.last_fixed_dimension().clone();
@@ -33,7 +33,8 @@ pub fn embedding(name: &str, token_ids: Tensor, table: Tensor) -> Tensor {
     dsl::record_op(name, Box::new(op_description), vec![token_ids, table], vec![output], vec![])[0].approximated(dsl::PRICED_BY_BYTES)
 }
 
-/// 同 [`embedding`]，另外计入读 token id 的字节：token_ids 是 [rows, id 宽]，每行读 id 和 table 的一行、写一行。
+/// Like [`embedding`], also counting the token id bytes: token_ids is [rows, id width]; each row reads its id and a row of table, and
+/// writes one.
 pub fn embedding_with_token_ids(name: &str, token_ids: Tensor, table: Tensor) -> Tensor {
     let (id_info, table_info) = (dsl::tensor_info(token_ids), dsl::tensor_info(table));
     let hidden = table_info.last_fixed_dimension().clone();
@@ -51,8 +52,8 @@ pub fn embedding_with_token_ids(name: &str, token_ids: Tensor, table: Tensor) ->
     dsl::record_op(name, Box::new(op_description), vec![token_ids, table], vec![output], vec![])[0].approximated(dsl::PRICED_BY_BYTES)
 }
 
-/// 同 [`elementwise`]，但总字节数折成固定 (读, 写) 字节一份的若干份来计价：L1 没有测每行这么宽的 config 时，用一个测过的
-/// 份大小代替，份数 = 总字节数 / 份大小，向上取整。
+/// Like [`elementwise`], but priced as a number of units of fixed (read, write) bytes: when L1 has not measured a config this wide per row,
+/// a measured unit size is used instead, with units = total bytes / unit size, rounded up.
 pub fn elementwise_in_units(name: &str, reads: &[Tensor], output_row: Vec<Dim>, output_dtype: DType, unit_bytes: (u32, u32)) -> Tensor {
     let rows = dsl::tensor_info(reads[0]).shape[0].clone();
     let read_bytes: u64 = reads.iter()
@@ -118,8 +119,8 @@ impl BuiltOp for BuiltElementwiseInUnitsOp {
     }
 }
 
-/// 每行从很宽的输入归约出很小的输出（argmax）：总字节数不变，读写各按一半计价。L1 的 `elementwise` 每个输出字节
-/// 一条 lane，照实写窄输出量到的是循环延迟，不是带宽（见 `byte_rate_placeholder_shape`）。
+/// Reduces a very wide input row to a tiny output (argmax): same total bytes, priced as half read and half written. L1 `elementwise` has
+/// one lane per output byte, so a true narrow output would measure loop latency, not bandwidth (see `byte_rate_placeholder_shape`).
 pub fn row_reduction(name: &str, input: Tensor, output_width: Dim, output_dtype: DType) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let (input_bytes, output_bytes) = byte_rate_placeholder_shape(
@@ -137,8 +138,8 @@ pub fn row_reduction(name: &str, input: Tensor, output_width: Dim, output_dtype:
     dsl::record_op(name, Box::new(op_description), vec![input], vec![output], vec![])[0]
 }
 
-/// SwiGLU：gate_up 是 [rows, 2·intermediate] 的打包输入，输出 [rows, intermediate]。
-/// 每 token 读 2·intermediate·bytes、写 intermediate·bytes。
+/// SwiGLU: gate_up is the packed input [rows, 2·intermediate], the output is [rows, intermediate].
+/// Each token reads 2·intermediate·bytes and writes intermediate·bytes.
 pub fn swiglu(name: &str, gate_up: Tensor, intermediate: Dim) -> Tensor {
     let gate_up_info = dsl::tensor_info(gate_up);
     assert_eq!(gate_up_info.last_fixed_dimension().get(), 2 * intermediate.get(), "{name}: {} 的宽度应为 2·intermediate", gate_up_info.name);
@@ -156,14 +157,15 @@ pub fn swiglu(name: &str, gate_up: Tensor, intermediate: Dim) -> Tensor {
     dsl::record_op(name, Box::new(op_description), vec![gate_up], vec![output], vec![])[0].approximated(dsl::PRICED_BY_BYTES)
 }
 
-/// 逐行 glue（cast、mean、加和、sigmoid 这类没有专门 L1 kind 的小 kernel）：每行读 reads 各自的一行、写一行
-/// output_row 形状的 output_dtype。字节数从 shape 推出（一行 = 第一维之外的全部元素）。reads 的行数必须相同。
+/// Row-wise glue (small kernels without an L1 kind, such as cast, mean, add, sigmoid): each row reads one row of every tensor in reads and
+/// writes one of shape output_row in output_dtype. Bytes follow from the shapes (a row is everything past the first dimension). All reads
+/// have equal row counts.
 pub fn elementwise(name: &str, reads: &[Tensor], output_row: Vec<Dim>, output_dtype: DType) -> Tensor {
     let (op_description, output) = describe_elementwise(name, reads, output_row, output_dtype);
     dsl::record_op(name, Box::new(op_description), reads.to_vec(), vec![output], vec![])[0]
 }
 
-/// [`elementwise`] 的计价，另外写明它算的是什么。
+/// Priced as [`elementwise`], and also states what it computes.
 fn elementwise_with_math(name: &str, math: OpMath, reads: &[Tensor], output_row: Vec<Dim>, output_dtype: DType) -> Tensor {
     let (op_description, output) = describe_elementwise(name, reads, output_row, output_dtype);
     dsl::record_op_with_math(name, Box::new(op_description), math, reads.to_vec(), vec![output], vec![])[0]
@@ -194,7 +196,7 @@ fn describe_elementwise(name: &str, reads: &[Tensor], output_row: Vec<Dim>, outp
     (op_description, output)
 }
 
-/// 逐元素相加：形状和 dtype 相同的两个张量，结果 [rows, …] 同 dtype。按 [`elementwise`] 的字节计价。
+/// Elementwise sum of two tensors of the same shape and dtype; the result [rows, …] keeps the dtype. Priced by bytes as [`elementwise`].
 pub fn add(name: &str, left: Tensor, right: Tensor) -> Tensor {
     dsl::expect_shape(name, right, &left.shape());
     assert_eq!(left.dtype(), right.dtype(), "{name}: 两个加数的 dtype 不同");
@@ -202,21 +204,22 @@ pub fn add(name: &str, left: Tensor, right: Tensor) -> Tensor {
     elementwise_with_math(name, OpMath::Add, &[left, right], row, left.dtype())
 }
 
-/// 残差流展开：[rows, hidden] 复制成 [rows, copies, hidden]（mHC 每行 copies 路流）。按 [`elementwise`] 的字节计价。
+/// Expands the residual stream: copies [rows, hidden] into [rows, copies, hidden] (mHC's streams). Priced as [`elementwise`].
 pub fn copy_streams(name: &str, input: Tensor, copies: Dim) -> Tensor {
     let row = std::iter::once(copies.clone()).chain(input.shape()[1..].iter().map(|extent| extent.fixed().clone())).collect();
     elementwise_with_math(name, OpMath::CopyStreams { copies: copies.get() }, &[input], row, input.dtype())
 }
 
-/// 残差流收缩：[rows, count, hidden] 沿第二维取平均成 [rows, hidden]。按 [`elementwise`] 的字节计价。
+/// Contracts the residual streams: the mean of [rows, count, hidden] over the second dimension, [rows, hidden]. Priced as [`elementwise`].
 pub fn mean_of_streams(name: &str, streams: Tensor) -> Tensor {
     let shape = streams.shape();
     let row = shape[2..].iter().map(|extent| extent.fixed().clone()).collect();
     elementwise_with_math(name, OpMath::MeanOfStreams { count: shape[1].fixed().get() }, &[streams], row, streams.dtype())
 }
 
-/// 带截断的 SwiGLU（vLLM `SiluAndMulWithClamp`）：silu(clamp(gate, max = limit)) · clamp(up, −limit, limit)，limit 是模型 config 的 `swiglu_limit`（None：还没接进来），不影响计价。
-/// gate_up 是 [rows, 2·intermediate] 的打包输入（前一半是 gate），输出 [rows, intermediate]。按 [`elementwise`] 的字节计价。
+/// Clamped SwiGLU (vLLM `SiluAndMulWithClamp`): silu(clamp(gate, max = limit)) · clamp(up, −limit, limit). limit is the model config's
+/// `swiglu_limit` (None: not wired yet) and does not affect the price. gate_up is the packed input [rows, 2·intermediate] (gate first);
+/// output [rows, intermediate]. Priced as [`elementwise`].
 pub fn clamped_swiglu_by_bytes(name: &str, gate_up: Tensor, intermediate: Dim, limit: Option<f64>) -> Tensor {
     assert_eq!(gate_up.last_dim().get(), 2 * intermediate.get(), "{name}: 输入宽度应为 2·intermediate");
     elementwise_with_math(name, OpMath::ClampedSwiglu { limit }, &[gate_up], vec![intermediate], gate_up.dtype())
@@ -226,15 +229,15 @@ fn row_elements(dims: impl Iterator<Item = Dim>) -> Dim {
     dims.reduce(|product, dim| product * dim).expect("一行至少有一维")
 }
 
-/// [`copy_request_state`] 从状态池取出来，还是写回去；计价相同。
+/// Whether [`copy_request_state`] takes state out of the pool or writes it back; both have the same price.
 #[derive(Clone, Copy, Debug)]
 pub enum StateCopy {
     Gather,
     Scatter,
 }
 
-/// 搬运这一迭代每个请求的状态（例如 chunk kernel 前后 gather / scatter KDA 递推状态）：按 unit_bytes 一段计价，
-/// 每段读 unit_bytes、写 unit_bytes，段数 = 请求数 × 每请求状态字节 / unit_bytes。原地读写 state。
+/// Moves the state of every request in this iteration (e.g. gather / scatter of KDA recurrent state around the chunk kernel), priced in
+/// units that read and write unit_bytes each; units = requests × state bytes per request / unit_bytes. Reads and writes state in place.
 pub fn copy_request_state(name: &str, state: Tensor, direction: StateCopy, unit_bytes: u32) -> Tensor {
     let bytes_per_request = dsl::bytes_per_request(state);
     assert_eq!(bytes_per_request % u64::from(unit_bytes), 0, "{name}: 每请求状态 {bytes_per_request} 字节不是 {unit_bytes} 的整数倍");
@@ -255,8 +258,9 @@ pub fn copy_request_state(name: &str, state: Tensor, direction: StateCopy, unit_
     state
 }
 
-/// 训练的 rope backward：对打包梯度里的 rotated_parts 各段原地做反向旋转（Transformer Engine 的 fused rope 原地写）。
-/// 每行读、写这些段各一次（段宽之和 × dtype）；cos/sin 表不计。返回打包梯度的别名（同一块存储）。
+/// Training rope backward: rotates the rotated_parts of the packed gradient back, in place (as Transformer Engine's fused rope does). Each
+/// row reads and writes those parts once (sum of widths × dtype); the cos/sin tables are not counted. Returns an alias of the packed
+/// gradient (same storage).
 pub fn rope_backward(name: &str, packed_gradient: Tensor, rotated_parts: &[&str]) -> Tensor {
     let packed_info = dsl::tensor_info(packed_gradient);
     let rotated_width = rotated_parts.iter().map(|part| packed_info.part_width(part).clone()).reduce(|sum, width| sum + width)
@@ -278,9 +282,9 @@ pub fn rope_backward(name: &str, packed_gradient: Tensor, rotated_parts: &[&str]
     output
 }
 
-/// 训练的 embedding backward：把输出梯度按 token id 散加进表的 fp32 梯度缓冲（原地）。
-/// 每 token 读一行输出梯度（hidden·dtype）和梯度缓冲的一行（hidden·4，累加要读旧值），写回缓冲的一行（hidden·4）；
-/// token id 不计（同 forward 的 embedding 占位）。
+/// Training embedding backward: scatter-adds the output gradient by token id into the table's fp32 gradient buffer (in place). Each token
+/// reads one row of the output gradient (hidden·dtype) and one of the buffer (hidden·4, the old value to add to), and writes one row back
+/// (hidden·4); token ids are not counted, as in the forward embedding placeholder.
 pub fn embedding_backward(name: &str, output_grad: Tensor, token_ids: Tensor, table_gradient: Tensor) {
     let gradient_info = dsl::tensor_info(output_grad);
     let table_info = dsl::tensor_info(table_gradient);
@@ -302,9 +306,10 @@ pub fn embedding_backward(name: &str, output_grad: Tensor, token_ids: Tensor, ta
     dsl::approximate_last_call(dsl::PRICED_BY_BYTES);
 }
 
-/// 训练的 embedding backward（FSDP：表是 all-gather 来的临时张量）：把输出梯度按 token id 散加进新分配的 fp32 完整表梯度
-/// [vocab, hidden]，之后 reduce-scatter 进分片的梯度缓冲。计价同 [`embedding_backward`]（每 token 读一行梯度和一行
-/// 表梯度、写一行表梯度）；完整表梯度的清零（vocab·hidden·4 字节，不随 token 数变）没有计价。返回完整表梯度。
+/// Training embedding backward under FSDP (the table is an all-gathered temporary): scatter-adds the output gradient by token id into a new
+/// full fp32 table gradient [vocab, hidden], later reduce-scattered into the shard's gradient buffer. Priced as [`embedding_backward`]
+/// (each token reads a gradient row and a table row, writes a table row); zeroing the full table gradient (vocab·hidden·4 bytes,
+/// independent of token count) is not priced. Returns that gradient.
 pub fn embedding_backward_new_gradient(name: &str, output_grad: Tensor, token_ids: Tensor, table_shape: Vec<Dim>) -> Tensor {
     let gradient_info = dsl::tensor_info(output_grad);
     let hidden = table_shape.last().expect("表是二维").clone();
@@ -325,9 +330,9 @@ pub fn embedding_backward_new_gradient(name: &str, output_grad: Tensor, token_id
     dsl::record_op(name, Box::new(op_description), vec![output_grad, token_ids], vec![table_gradient], vec![])[0].approximated(dsl::PRICED_BY_BYTES)
 }
 
-/// 训练的 cross entropy forward（每 rank 一段 vocab）：读 logits 和 labels，新输出每 token 的 loss（[rows] fp32）和
-/// softmax（与 logits 同 shape，fp32，存给 backward）。每 token 读 vocab·dtype（logits）+ 4（label），
-/// 写 vocab·4（softmax）+ 4（loss）。返回 (loss, softmax)。
+/// Training cross entropy forward (one vocab shard per rank): reads logits and labels, outputs the loss per token ([rows] fp32) and the
+/// softmax (shape of logits, fp32, kept for backward). Each token reads vocab·dtype (logits) + 4 (label) and writes vocab·4 (softmax) + 4
+/// (loss). Returns (loss, softmax).
 pub fn cross_entropy(name: &str, logits: Tensor, labels: Tensor) -> (Tensor, Tensor) {
     let logits_info = dsl::tensor_info(logits);
     let labels_info = dsl::tensor_info(labels);
@@ -352,8 +357,8 @@ pub fn cross_entropy(name: &str, logits: Tensor, labels: Tensor) -> (Tensor, Ten
     (outputs[0], outputs[1])
 }
 
-/// cross entropy backward：读 loss 的梯度（[rows] fp32）、softmax 和 labels，新输出 logits 的梯度（bf16）。
-/// 每 token 读 4（loss 梯度）+ vocab·4（softmax）+ 4（label），写 vocab·2。
+/// Cross entropy backward: reads the loss gradient ([rows] fp32), softmax and labels, and outputs the logits gradient (bf16).
+/// Each token reads 4 (loss gradient) + vocab·4 (softmax) + 4 (label) and writes vocab·2.
 pub fn cross_entropy_backward(name: &str, loss_grad: Tensor, softmax: Tensor, labels: Tensor) -> Tensor {
     let softmax_info = dsl::tensor_info(softmax);
     let loss_grad_info = dsl::tensor_info(loss_grad);
@@ -377,9 +382,9 @@ pub fn cross_entropy_backward(name: &str, loss_grad: Tensor, softmax: Tensor, la
     dsl::record_op(name, Box::new(op_description), vec![loss_grad, softmax, labels], vec![logits_grad], vec![])[0].approximated(dsl::PRICED_BY_BYTES)
 }
 
-/// 分块 cross entropy 的一块 forward（Liger 的 fused linear cross entropy 那种：logits 一块一块算，不存 softmax）：读这一块的
-/// logits（[chunk, vocab] bf16）和 labels，新输出每 token 的 loss 和 logsumexp（各 [chunk] fp32，logsumexp 存给 backward
-/// 重算 softmax）。每 token 读 vocab·dtype + 4（label），写 4 + 4。返回 (loss, logsumexp)。
+/// Forward of one cross entropy chunk (as in Liger's fused linear cross entropy: logits are computed chunk by chunk and softmax is not
+/// stored). Reads the chunk's logits ([chunk, vocab] bf16) and labels, outputs loss and logsumexp per token ([chunk] fp32 each; backward
+/// recomputes softmax from logsumexp). Each token reads vocab·dtype + 4 (label) and writes 4 + 4. Returns (loss, logsumexp).
 pub fn cross_entropy_chunk_forward(name: &str, logits: Tensor, labels: Tensor) -> (Tensor, Tensor) {
     let logits_info = dsl::tensor_info(logits);
     let labels_info = dsl::tensor_info(labels);
@@ -404,8 +409,8 @@ pub fn cross_entropy_chunk_forward(name: &str, logits: Tensor, labels: Tensor) -
     (outputs[0], outputs[1])
 }
 
-/// 分块 cross entropy 的一块 backward：读 loss 的梯度、重算的这一块 logits、forward 存的 logsumexp 和 labels，新输出 logits
-/// 的梯度（bf16，softmax − onehot，乘 loss 梯度）。每 token 读 4 + vocab·dtype + 4 + 4，写 vocab·2。
+/// Backward of one cross entropy chunk: reads the loss gradient, the chunk's recomputed logits, forward's logsumexp and the labels; outputs
+/// the logits gradient (bf16, softmax − onehot, times the loss gradient). Each token reads 4 + vocab·dtype + 4 + 4 and writes vocab·2.
 pub fn cross_entropy_chunk_backward(name: &str, loss_grad: Tensor, logits: Tensor, logsumexp: Tensor, labels: Tensor) -> Tensor {
     let logits_info = dsl::tensor_info(logits);
     dsl::expect_shape(name, loss_grad, &[logits_info.shape[0].clone()]);
@@ -499,8 +504,8 @@ impl BuiltOp for BuiltElementwiseOp {
     }
 }
 
-/// 逐行 glue，读写字节都由调用方给（字节数不能从 shape 推出时用：先 cast 再拷贝、按固定单位搬状态、占位模型按别的 dtype 计）：
-/// 输出 [rows, output_width] 的 output_dtype，计价按 input_bytes / output_bytes。
+/// Row-wise glue with read and write bytes given by the caller, for when shapes do not determine them (cast then copy, moving state in
+/// fixed units, a placeholder model counting another dtype). Output [rows, output_width] in output_dtype; the caller's bytes set the price.
 pub fn elementwise_with_bytes(name: &str, reads: &[Tensor], rows: RowCountSource, input_bytes: Dim, output_bytes: Dim, output_width: Dim, output_dtype: DType) -> Tensor {
     let op_description = ElementwiseOpDescription {
         config: ElementwiseKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), input_bytes_per_token: input_bytes, output_bytes_per_token: output_bytes },
@@ -510,7 +515,7 @@ pub fn elementwise_with_bytes(name: &str, reads: &[Tensor], rows: RowCountSource
     dsl::record_op(name, Box::new(op_description), reads.to_vec(), vec![output], vec![])[0]
 }
 
-/// 在 tensor 里原地改写一部分：每行读、写各 row_bytes 字节。
+/// Rewrites part of tensor in place: each row reads and writes row_bytes bytes.
 pub(super) fn record_in_place_elementwise(name: &str, tensor: Tensor, row_bytes: Dim) {
     let op_description = ElementwiseOpDescription {
         config: ElementwiseKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), input_bytes_per_token: row_bytes.clone(), output_bytes_per_token: row_bytes },
@@ -519,12 +524,13 @@ pub(super) fn record_in_place_elementwise(name: &str, tensor: Tensor, row_bytes:
     dsl::record_op(name, Box::new(op_description), vec![tensor], vec![], vec![tensor]);
 }
 
-/// [`row_stream`] 的一个输出：名字、行之外的 shape、dtype。
+/// One output of [`row_stream`]: name, shape past the rows, dtype.
 pub type RowStreamOutput<'a> = (&'a str, Vec<Dim>, DType);
 
-/// 逐行读几块、写几块的 glue，每行的读写字节都由张量的 shape 推出：读 = 各输入一行的字节之和（常驻的权重不计，只列出来说明读了谁），
-/// 写 = 各输出一行的字节之和。读远多于写时按 [`byte_rate_placeholder_shape`] 折成等字节的配置。发射 rows 行：和输入的行数不同时表示
-/// 只取其中 rows 行（gather）或把它们写回 rows 行里（scatter）。
+/// Glue that reads and writes several tensors row by row, with bytes per row from their shapes: read = the sum of one row of each input
+/// (resident weights are not counted, only listed as reads), write = the sum of one row of each output. When reads far exceed writes,
+/// [`byte_rate_placeholder_shape`] folds it into a config of equal bytes. It launches `rows` rows: a count different from the inputs' means
+/// it takes only that many of their rows (gather) or writes them back into that many (scatter).
 pub fn row_stream(name: &str, rows: RowCountSource, reads: &[Tensor], outputs: &[RowStreamOutput]) -> Vec<Tensor> {
     let row_bytes = |shape: &mut dyn Iterator<Item = u32>, dtype: DType| shape.product::<u32>() * dtype.size_bytes();
     let read_bytes = reads.iter()

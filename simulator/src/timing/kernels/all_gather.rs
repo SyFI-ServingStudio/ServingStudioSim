@@ -1,7 +1,7 @@
-//! `all_gather`：每个 rank 给出 1/num_gpus，所有 rank 得到拼起来的完整缓冲。
+//! `all_gather`: each rank contributes 1/num_gpus of a buffer and every rank gets the whole buffer.
 //!
-//! 训练用的集合通信（Megatron 的 sequence parallel、分布式 optimizer）。Rust 侧先定契约：Python runner 以后照
-//! payload 字段（backend, num_gpus, message_size_bytes, dtype, fabric）实现，计价方式同 `all_reduce`：按字节、bf16 测一条曲线。
+//! A training collective (Megatron sequence parallelism, distributed optimizers). The payload fields (backend, num_gpus,
+//! message_size_bytes, dtype, fabric) match the Python `AllGatherArgs`. Priced like `all_reduce`: by bytes, one curve measured in bf16.
 
 use crate::common::Fabric;
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
@@ -21,7 +21,7 @@ pub struct AllGatherKernelConfig {
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
 pub struct AllGatherKernelInput {
-    /// 完整（未切分）缓冲的字节数：all-gather 之后每个 rank 拿到的整个缓冲。
+    /// Bytes of the whole (unsharded) buffer, which every rank holds after the all-gather.
     pub message_size_bytes: u64,
 }
 
@@ -34,7 +34,7 @@ impl KernelSpec for AllGatherSpec {
     const KIND: KernelKind = "all_gather";
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        // 4 KB .. 4 GB（分布式 optimizer 一次搬整个 stage 的参数 / 梯度桶）。
+        // 4 KB .. 4 GB (a distributed optimizer moves a whole stage's parameter / gradient bucket at once).
         SweepGrid::new(vec![Axis::pow2(12, 32)])
     }
 
@@ -74,7 +74,7 @@ mod tests {
         assert_eq!(grid.axes()[0].len(), 21);
     }
 
-    /// 线上字段是给 Python `AllGatherArgs` 的契约。
+    /// These payload fields are the contract with the Python `AllGatherArgs`.
     #[test]
     fn enumerate_emits_contract_fields() {
         let config = config();

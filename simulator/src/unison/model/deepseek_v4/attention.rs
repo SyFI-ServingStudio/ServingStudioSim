@@ -1,4 +1,4 @@
-//! 一层的 attention：滑窗加压缩 KV 的 MLA。ratio 1 的层只有滑窗；ratio 128 的层看全部压缩条目；ratio 4 的层由 indexer 选 top-k。
+//! One layer's attention: MLA over a sliding window plus compressed KV: none at ratio 1, all entries at 128, the indexer's top-k at 4.
 
 use crate::unison::model::deepseek_v4::config::DeepseekV4ModelCfg;
 use crate::timing::bridge::DType;
@@ -8,7 +8,7 @@ use crate::unison::dsl::{self, Approximation, AsyncStream, Extent, Tensor};
 use crate::unison::op::{self, CompressedEntry, CompressedIndexer, DecodeContext, DecodeIndexing, GemmOutput, PagedIndexCache, StepLimits, TokenIndexer, WindowedLatentAttention};
 
 pub const ROWS: RowCountSource = RowCountSource::Tokens;
-/// 输出投影分组做：每行变成 o_groups 行。
+/// The output projection runs in groups: each row becomes o_groups rows.
 pub const PROJECTION_GROUP_ROWS: RowCountSource = RowCountSource::Named("projection_group_rows");
 
 const MAIN_STREAM: AsyncStream = AsyncStream::new("main");
@@ -19,21 +19,21 @@ const INDEXER_COMPRESSOR_STREAM: AsyncStream = AsyncStream::new("indexer_compres
 const NORM_EPSILON: f64 = 1.0e-6;
 const KV_BLOCK_SIZE: u32 = 256;
 const PREFILL_CHUNK_SIZE: u32 = 4;
-/// 有 indexer 的 ratio。
+/// The ratio whose layers have an indexer.
 const INDEXED_RATIO: u32 = 4;
 
-/// 给 GEMM 的逐 token fp8 量化：每 128 个元素一个 scale。
+/// Per-token fp8 quantization for a GEMM: one scale per 128 elements.
 pub fn quantized(name: &str, input: Tensor) -> Tensor {
     op::fp8_per_token_group_quant(name, input, 128, "ue8m0_column_major")
 }
 
-/// FP8 linear：先量化输入。
+/// FP8 linear: quantizes its input first.
 pub fn fp8_linear(name: &str, input: Tensor, weight: Tensor) -> Tensor {
     let input = quantized(&format!("{name}.input_quant"), input);
     op::gemm(name, input, weight.transposed(), GemmOutput::New)
 }
 
-/// 在 stream 上和后面的活同时跑；关掉 stream 时就地跑完。
+/// Runs region on the stream, beside the work that follows; runs it in place when streams are off.
 fn issue<Output>(streams_on: bool, stream: AsyncStream, region: impl FnOnce() -> Output) -> (Option<dsl::AsyncHandle>, Output) {
     if streams_on {
         let (handle, output) = dsl::start_async(stream, region);
@@ -43,11 +43,11 @@ fn issue<Output>(streams_on: bool, stream: AsyncStream, region: impl FnOnce() ->
     }
 }
 
-/// 一层在引擎里的角色。
+/// What a layer does in the engine.
 #[derive(Clone, Copy, Debug)]
 pub struct LayerRole {
     pub compress_ratio: u32,
-    /// decode 的 attention 自己建分块计划；否则沿用前面同样 ratio 的层的。
+    /// Decode attention builds its own chunk plan; otherwise it reuses the plan of an earlier layer with the same ratio.
     pub builds_plan: bool,
 }
 
@@ -64,7 +64,7 @@ pub struct AttentionBlock {
     model: DeepseekV4ModelCfg,
     down: Tensor,
     query_up: Tensor,
-    /// [q_a 的, kv 的] RMSNorm 权重。
+    /// RMSNorm weights: [q_a, kv].
     latent_norms: [Tensor; 2],
     compressor: Option<Tensor>,
     indexer: Option<IndexerWeights>,
@@ -79,7 +79,7 @@ impl AttentionBlock {
         let hidden = || model.hidden_size.clone();
         let heads_width = model.num_attention_heads.clone() * model.head_dim.clone();
         let indexed = role.compress_ratio == INDEXED_RATIO;
-        // compressor 每 token 出 value 和 score；ratio 4 的窗口重叠，各要两份。
+        // The compressor writes a value and a score per token; at ratio 4 the windows overlap, so it writes two of each.
         let copies = if indexed { 4 } else { 2 };
         AttentionBlock {
             down: fp8("q_a_kv", model.q_lora_rank.clone() + model.head_dim.clone(), hidden()),
@@ -101,13 +101,13 @@ impl AttentionBlock {
         }
     }
 
-    /// input 是 mHC 混好、归一化过的 [rows, hidden]，返回同 shape 的输出。
+    /// input is [rows, hidden], already mixed by mHC and normalized; the output has the same shape.
     pub fn forward(&self, input: Tensor) -> Tensor {
         let model = &self.model;
-        // 输入投影和 compressor、indexer 的投影同时跑，全部完成之后才做 norm。
+        // The input projection runs beside the compressor and indexer projections; the norm waits for all of them.
         let compressed = self.compressor.map(|weight| issue(self.streams_on, COMPRESSOR_STREAM, || op::gemm_fp32_output("attn.compressor", input, weight)));
         let indexer_inputs = self.indexer.as_ref().map(|weights| {
-            // 权重投影吃主投影量化好的输入，量化不另计价（原 arch 的约定）。
+            // The weights projection reads the input the main projection quantized, so that quantization is not priced again.
             let head_weights = issue(self.streams_on, INDEXER_WEIGHTS_STREAM, || {
                 let quantized = op::approximate_dtype("attn.indexer.input", input, DType::Fp8E4m3,
                     Approximation::PriceOnly("reuses the quantized input of attn.q_a_kv, whose price includes the quantization"));
@@ -119,7 +119,7 @@ impl AttentionBlock {
         let windows = [compressed.and_then(|(handle, _)| handle), indexer_inputs.and_then(|((handle, _), _)| handle), indexer_inputs.and_then(|(_, (handle, _))| handle)];
         windows.into_iter().flatten().for_each(dsl::wait);
 
-        // 原 arch 给 norm 的 q 宽度是整个打包的输出（q 加 kv），kv 又另算一份；照搬。
+        // The norm's q width is priced as the whole packed output (q plus kv), and kv is counted once more.
         let query_width = model.q_lora_rank.clone() + model.head_dim.clone();
         let norm_input = op::approximate_view("attn.norm_input", packed, vec![Extent::BatchRows(ROWS), Extent::Fixed(query_width.clone() + model.head_dim.clone())], DType::Bf16,
             Approximation::PriceOnly("the norm reads attn.q_a_kv's output, [q_lora_rank | head_dim] wide; it is priced head_dim wider"));
@@ -128,7 +128,7 @@ impl AttentionBlock {
         dsl::define_parts(normed, &[("latent_query", model.q_lora_rank.clone()), ("key_value", model.head_dim.clone())]);
         let (latent_query, key_value) = (dsl::part(normed, "latent_query"), dsl::part(normed, "key_value"));
 
-        // 主路径、compressor 写 cache、indexer 三路同时跑。
+        // The main path, the compressor's cache write and the indexer run at the same time.
         let insert = || {
             let query = fp8_linear("attn.q_b", latent_query, self.query_up);
             op::qnorm_rope_kv_insert("attn.qnorm_rope_kv_insert", query, key_value, model.rope_dim.clone(), KV_BLOCK_SIZE, NORM_EPSILON)
@@ -160,7 +160,7 @@ impl AttentionBlock {
         fp8_linear("attn.o_b", op::reshape("attn.output_latent", latent, joined), self.output_up)
     }
 
-    /// 每行从压缩 KV 里选 top-k 条：index key 写进 cache（和 query 的投影同时跑），再打分、选。
+    /// Selects each row's top-k compressed KV entries: writes index keys to the cache beside the query projection, scores, selects.
     fn select_entries(&self, weights: &IndexerWeights, latent_query: Tensor, head_weights: Tensor, index_state: Tensor) -> Tensor {
         let model = &self.model;
         let indexer = CompressedIndexer {
@@ -193,7 +193,7 @@ impl AttentionBlock {
             },
             prefill_budget: None,
         };
-        // 两个 kernel 都按最长的上下文计价。
+        // Both kernels are priced at the longest context.
         let decode = DecodeIndexing {
             rows_per_request: 1,
             tokens_per_key: indexer.compress_ratio,
@@ -218,7 +218,7 @@ impl AttentionBlock {
             selected_entries: model.selected_k,
             limits: self.limits,
         };
-        // decode 的下标缓冲：indexer 选的 top-k；没有 indexer 时放得下全部压缩条目，补齐到 128。
+        // Decode's index buffer: the indexer's top-k, or without an indexer room for every compressed entry, padded to 128.
         let entry_capacity = match ratio {
             1 => 0,
             INDEXED_RATIO => model.selected_k,

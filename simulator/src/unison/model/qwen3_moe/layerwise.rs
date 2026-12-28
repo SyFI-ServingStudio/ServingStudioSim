@@ -1,6 +1,6 @@
-//! AFD：attention 和 FFN 部署在不同的卡上，每层来回传一次激活。attention 侧一个程序；FFN 侧五个：
-//! prologue（embedding）、pre_attn（第 0 层 attention 前的 norm + QKV）、post_attn（一层的 o_proj、路由、专家，接着下一层的 norm + QKV）、
-//! post_attn_last（最后一层，没有下一层的那段）、epilogue（final norm + lm_head）。
+//! AFD: attention and FFN run on different GPUs and exchange activations both ways in every layer. The attention side is one program,
+//! the FFN side five: prologue (embedding), pre_attn (norm + QKV before layer 0's attention), post_attn (a layer's o_proj, router and
+//! experts, then the next layer's norm + QKV), post_attn_last (the last layer, without that next part), epilogue (final norm + lm_head).
 
 use crate::contract::{AttnArchInput, AttnLayerwiseModel, FfnArchInput, FfnLayerwiseModel};
 use crate::contract::kv_layout::KvCacheLayout;
@@ -25,7 +25,7 @@ use crate::unison::op::{CommunicationGroup, PointToPointExchange};
 
 const COMMUNICATION_BACKENDS: &[&str] = &["nccl", "nvshmem"];
 
-// ───────────────────────── attention 侧 ─────────────────────────
+// ───────────────────────── Attention side ─────────────────────────
 
 #[program("attn")]
 fn attention_layer(shape: &GqaShape) {
@@ -40,7 +40,7 @@ pub struct UnisonQwen3AttnLayerwiseModel {
     num_layers: u32,
     attn_tp_size: u16,
     kv_cache_layout: KvCacheLayout,
-    /// 传给 FFN 侧的 attention 输出，每 token、整个 TP 组。
+    /// Attention output sent to the FFN side, per token, for the whole TP group.
     attn_to_ffn_bytes_per_token: u64,
 }
 
@@ -89,16 +89,16 @@ impl AttnLayerwiseModel for UnisonQwen3AttnLayerwiseModel {
     }
 }
 
-// ───────────────────────── FFN 侧 ─────────────────────────
+// ───────────────────────── FFN side ─────────────────────────
 
-/// 五个程序共用的组件；层都一样，只建一层。
+/// Shared by the five programs; all layers are the same, so only one is built.
 struct FfnPrograms<'a> {
     network: Qwen3Moe<'a>,
     attention_shape: GqaShape,
 }
 
 impl FfnPrograms<'_> {
-    /// 收到的一块激活，一个 DP 组自己的行（在组的区域里调用）。
+    /// A received activation holding one DP group's own rows (call it inside the group's region).
     fn received(&self, name: &str, width: crate::timing::Dim) -> Tensor {
         dsl::input_port(name, vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(width)], self.attention_shape.activation_dtype, false)
     }
@@ -115,13 +115,13 @@ impl FfnPrograms<'_> {
         self.normalize_and_project(&hidden);
     }
 
-    /// 激活留在 FFN 侧，只把 q、k、v 传给 attention 侧。
+    /// The activation stays on the FFN side; only q, k and v go to the attention side.
     fn normalize_and_project(&self, hidden: &[Tensor]) {
         let qkv = self.network.each_dp_group(|group| self.network.pre_attention(&self.network.layers[0], hidden[group as usize]));
         dsl::output_port("query_key_value", qkv.iter().flat_map(|qkv| [qkv.query, qkv.key, qkv.value]).collect());
     }
 
-    /// 返回每个 DP 组自己的行。
+    /// Returns each DP group's own rows.
     fn ffn_after_attention(&self) -> Vec<Tensor> {
         let (network, layer) = (&self.network, &self.network.layers[0]);
         let routed = network.each_dp_group(|_| {
@@ -144,7 +144,7 @@ impl FfnPrograms<'_> {
         dsl::output_port("hidden", hidden);
     }
 
-    /// 每个 token 都算 logits（不只最后一个），照搬原 arch。
+    /// Computes logits for every token, not only each request's last one.
     #[program("epilogue")]
     fn epilogue(&self) {
         let logits = self.network.each_dp_group(|_| {
@@ -166,18 +166,18 @@ pub struct UnisonQwen3FfnLayerwiseModel {
     num_layers: u32,
     ep_size: u16,
     dp_groups: u16,
-    /// 传给 attention 侧的 q、k、v，每 token、整个 TP 组。
+    /// q, k and v sent to the attention side, per token, for the whole TP group.
     ffn_to_attn_bytes_per_token: u64,
 }
 
-/// 对照 `arch/qwen3_ffn_moe_layerwise.rs`。
+/// bf16.
 pub fn build_ffn_bf16(model_name: String, model: &MoeModelCfg, parallel: &Qwen3FfnMoeParallel, routing: &RoutingDistribution, bridge: &PerfApiBridge)
     -> Result<UnisonQwen3FfnLayerwiseModel, BuildError> {
     assert!(!model.fp8, "bf16 部署不接受 fp8 权重");
     build_ffn(model_name, model, (parallel.attn_tp_size, parallel.ep_size, parallel.nvl_num_gpu), &parallel.gpu_name, routing, bridge)
 }
 
-/// 对照 `arch/qwen3_fp8_ffn_moe_layerwise.rs`。
+/// fp8.
 pub fn build_ffn_fp8(model_name: String, model: &MoeModelCfg, parallel: &Qwen3Fp8FfnMoeParallel, routing: &RoutingDistribution, bridge: &PerfApiBridge)
     -> Result<UnisonQwen3FfnLayerwiseModel, BuildError> {
     assert!(model.fp8, "fp8 部署要求 fp8 权重");
@@ -189,7 +189,7 @@ fn build_ffn(model_name: String, model: &MoeModelCfg, (attn_tp_size, ep_size, nv
     assert!(ep_size % attn_tp_size == 0, "ep {ep_size} 应是 attention tp {attn_tp_size} 的整数倍");
     assert_eq!(routing.num_experts(), model.num_experts.get(), "路由分布和模型的专家数不同");
     let expert_count = model.num_experts.get();
-    // 照搬原 arch：交换按 routing 算，专家的负载总按均匀分布算。
+    // The exchange follows the routing, but the experts' load is always priced with a uniform distribution.
     let uniform_ppm = vec![RoutingDistribution::TOTAL_PPM / expert_count; expert_count as usize];
     let dp_groups = ep_size / attn_tp_size;
     let deployment = Deployment {
@@ -250,7 +250,7 @@ impl UnisonQwen3FfnLayerwiseModel {
         }
     }
 
-    /// 只有第 0 层的 norm + QKV 单独跑；之后各层的并在前一层的 post_attn 里。
+    /// Only layer 0's norm + QKV runs on its own; every later layer's is part of the previous layer's post_attn.
     fn eval_pre_attention(&self, layer_index: usize, batch: &FfnArchInput, slots: &mut Vec<LeafMetrics>, scratch: &mut Vec<LeafMetrics>, inputs: Option<&mut Vec<SlotInput>>)
         -> LeafMetrics {
         if layer_index == 0 {

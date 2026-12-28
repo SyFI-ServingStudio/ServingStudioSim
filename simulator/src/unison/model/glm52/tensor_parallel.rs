@@ -1,12 +1,15 @@
-//! GLM-5.2 NVFP4，TP = EP：`arch/glm52_vllm_nvfp4_dsa_moe.rs` 的 DSL 版本。每个 GPU 有全部行、切头和专家，每个子层末尾 all-reduce。
+//! GLM-5.2 NVFP4 with TP = EP. Every GPU has all the rows and a share of the heads and experts; each sublayer ends in an all-reduce.
 //!
 //! ```text
-//! embedding → all-reduce → 78 层（attention → all-reduce+norm → dense FFN 或 router、共享 ∥ routed 专家 → all-reduce）→ final norm → lm_head
-//! 投机时再加一种 proposer：
-//!   MTP 层：对全部行跑一次（填自己的 KV），再对每个请求一行递推 draft_tokens − 1 次
-//!   DFlash2：单独的 draft checkpoint，和 target 用同一个 TP 组，一次算完整块（GLM-5.3，`arch/glm53_vllm_nvfp4_dsa_moe_dflash2.rs`）
+//! embedding → all-reduce
+//! 78 layers: attention → all-reduce+norm → dense FFN, or router, shared ∥ routed experts → all-reduce
+//! → final norm → lm_head
+//! Speculation adds one proposer:
+//!   MTP layer: one pass over all rows (fills its own KV), then draft_tokens − 1 recurrent passes with one row per request
+//!   DFlash2: a separate draft checkpoint on the target's TP group that computes the whole block at once (GLM-5.3)
 //! ```
-//! 各 rank 做同样的事（routed experts 除外，按负载排名），墙钟取最慢的 rank，所以每段是一个 `dsl::per_rank` 区域。
+//! All ranks do the same work, except the routed experts, which are ordered by load. Wall time is the slowest rank's, so each part is a
+//! `dsl::per_rank` region.
 
 use std::ops::Range;
 
@@ -38,7 +41,7 @@ use super::batch::{group_batch, request_endpoint_batch, ATTENTION, LOGITS_ROWS};
 use super::ffn::{routing, ExpertSplit, MoeWeights, SwigluMlp};
 use super::mtp::MtpEnds;
 
-/// 递推的那几次 MTP：每个请求一行。
+/// The recurrent MTP passes: one row per request.
 const RECURRENT_DRAFT: &str = "recurrent_draft";
 
 const FUSED_ALL_REDUCE_BACKENDS: &[&str] = &["flashinfer_trtllm"];
@@ -57,14 +60,14 @@ fn rank_local_backends() -> BackendDefaults {
         .kind::<AllReduceResidualRmsNormSpec>(FUSED_ALL_REDUCE_BACKENDS)
 }
 
-/// vLLM 的 GLM-5.2 NVFP4 图里和切法无关的 backend。separate_shared_experts：共享专家是单独的几次发射（MegaMoE 时不是）。
+/// Backends of vLLM's GLM-5.2 NVFP4 graph that do not depend on the sharding. separate_shared_experts: false when MegaMoE fuses them.
 pub fn common_backends(separate_shared_experts: bool) -> BackendDefaults {
     with_torch_linear(common_backends_by_kind(&["flashinfer_trtllm_fp8"]), if separate_shared_experts { &MOE_LINEAR_CALLS } else { &MOE_LINEAR_CALLS[..1] })
 }
 
 const MOE_LINEAR_CALLS: [&str; 3] = ["moe.router", "moe.shared_experts.gate_up", "moe.shared_experts.down"];
 
-/// 只按 kernel 种类给的那些。sparse_attention 是 decode 的稀疏 attention kernel。
+/// Only the entries given by kernel kind. sparse_attention is the sparse attention kernel for decode.
 pub fn common_backends_by_kind(sparse_attention: &[&'static str]) -> BackendDefaults {
     BackendDefaults::new()
         .kind::<ResidualRmsNormSpec>(&["vllm_cuda"])
@@ -85,12 +88,12 @@ pub fn common_backends_by_kind(sparse_attention: &[&'static str]) -> BackendDefa
         .kind::<Nvfp4QuantSpec>(&["vllm_cuda"])
 }
 
-/// 没量化的 router 和共享专家在 vLLM 自带的 Torch / CUDA 环境里跑 F.linear。
+/// The unquantized router and shared experts run F.linear in the Torch / CUDA environment vLLM ships with.
 fn with_torch_linear(backends: BackendDefaults, calls: &[&str]) -> BackendDefaults {
     calls.iter().fold(backends, |backends, name| backends.call(name, &["torch_linear_vllm"]))
 }
 
-/// 一个流水线 stage 的表：没有集合通信。
+/// The table for one pipeline stage: no collectives.
 pub fn single_gpu_backends(has_moe: bool) -> BackendDefaults {
     if has_moe { backend_defaults() } else { rank_local_backends() }
 }
@@ -100,7 +103,7 @@ pub enum FeedForward {
     Moe(MoeWeights),
 }
 
-/// 一个 decoder 层：两个子层的权重。attention 的输入 norm 在 attention 块里。
+/// One decoder layer: the weights of its two sublayers. Attention's input norm is in the attention block.
 pub struct DecoderLayer {
     pub attention: SparseMlaBlock,
     pub post_attention_norm: Tensor,
@@ -112,8 +115,8 @@ impl DecoderLayer {
         dsl::parameter(&format!("layers.{layer}.post_attention_norm.weight"), vec![model.hidden_dim.clone()], DType::Bf16)
     }
 
-    /// 主体的一层：checkpoint 的层表决定 dense / sparse、自己算 top-k 还是共享前一层的。头数、dense 和共享专家的宽度按
-    /// path.tensor_parallel_size 切，专家分到 expert_rank_count 个 rank。
+    /// A body layer: the checkpoint's layer tables decide dense or sparse, and whether it computes top-k or shares an earlier layer's.
+    /// Heads and the dense and shared-expert widths are split by path.tensor_parallel_size, the experts over expert_rank_count ranks.
     pub fn body(layer: usize, model: &Glm52ModelCfg, expert_rank_count: u32, demand: &ExpertDemand, path: &AttentionPath) -> Self {
         let dense = model.mlp_layer_types[layer] == "dense";
         DecoderLayer {
@@ -128,14 +131,14 @@ impl DecoderLayer {
     }
 }
 
-/// 残差流和最近一个子层的输出（下一个 norm 的那次发射才把它加进残差流）。
+/// The residual stream and the latest sublayer output (the next norm's launch adds it to the residual stream).
 #[derive(Clone, Copy)]
 pub struct Hidden {
     pub sublayer_output: Tensor,
     pub residual: Tensor,
 }
 
-/// TP 组：每个 GPU 有全部行。
+/// The TP group: every GPU has all the rows.
 #[derive(Clone, Copy)]
 struct TensorParallel {
     group: CommunicationGroup,
@@ -146,12 +149,12 @@ impl TensorParallel {
         self.group.rank_count
     }
 
-    /// 每个 rank 做同样的事，返回一个 rank 的输出。
+    /// Every rank does the same work; returns one rank's output.
     fn each_rank<Output: dsl::Stash>(&self, region: impl FnMut(u32) -> Output) -> Output {
         dsl::own_rank("tensor_parallel_ranks", dsl::per_rank(self.rank_count(), region))
     }
 
-    /// 一个 rank 时没有集合通信。
+    /// No collective with a single rank.
     fn all_reduce(&self, name: &str, partial: Tensor) -> Tensor {
         if self.rank_count() == 1 { partial } else { op::fusion_or_nccl_all_reduce(name, partial, self.group) }
     }
@@ -163,7 +166,7 @@ impl TensorParallel {
             (layer.attention.forward(hidden.sublayer_output, hidden.residual, &mut rank_selected), rank_selected)
         }));
         *selected = layer_index;
-        // attention 按 verify 的整个宽度发射，这里回到真实的行。
+        // Attention launches at the full verify width; from here on only the real rows.
         let partial = dsl::view_with_rows(partial, RowCountSource::Tokens, "attention.output_rows");
         let names = AllReduceNormNames { all_reduce: "attention.all_reduce", fused: Some("attention.all_reduce_residual_norm") };
         let (residual, normed) = op::all_reduce_then_norm(&names, partial, hidden.residual, layer.post_attention_norm, self.group, None,
@@ -179,7 +182,7 @@ impl TensorParallel {
     }
 }
 
-/// MTP 的一次前向：拼输入 → bf16 的 sparse 层 → 采样头。
+/// One MTP pass: combine inputs → bf16 sparse layer → sampling head.
 struct MtpPass {
     ends: MtpEnds,
     layer: DecoderLayer,
@@ -197,7 +200,7 @@ impl MtpPass {
         }
     }
 
-    /// previous_hidden: 前一次前向的 hidden。只有每个请求的最后一行进采样头。返回这一次的 hidden（没有归一化）。
+    /// Takes the previous pass's hidden, returns this pass's, not normalized. Only each request's last row enters the sampling head.
     fn forward(&self, tensor_parallel: &TensorParallel, previous_hidden: Tensor, selected: &mut Option<SelectedTokens>) -> Tensor {
         let combined = tensor_parallel.each_rank(|_| self.ends.combine_inputs(previous_hidden));
         let hidden = tensor_parallel.layer(&self.layer, Hidden { sublayer_output: combined, residual: combined }, selected);
@@ -207,13 +210,13 @@ impl MtpPass {
 }
 
 struct MtpDraft {
-    /// 第一次对这一迭代的全部行跑。
+    /// Runs first, on all rows of the iteration.
     first: MtpPass,
-    /// 之后每次每个请求一行。几次的图和形状相同，只差上下文长了几个 token，都按平均的那次计价，编译时折成一份。
+    /// Then one row per request. They differ only by a few tokens of context, so all are priced at the mean and compile into one fold.
     recurrent: Vec<MtpPass>,
 }
 
-/// 目标模型：78 层加输出头。
+/// The target model: 78 layers and the output head.
 pub struct Target {
     embedding: Tensor,
     layers: Vec<DecoderLayer>,
@@ -236,13 +239,14 @@ impl Target {
         }
     }
 
-    /// 返回末层归一化之后的 hidden [Tokens, hidden] 和 logits。
+    /// Returns the hidden after the final norm [Tokens, hidden] and the logits.
     pub fn forward(&self) -> (Tensor, Tensor) {
         let hidden = self.forward_layers(0..self.layers.len(), self.embed(), &mut None);
         self.output_head(hidden)
     }
 
-    /// 流水线的一段。中间的 stage 从端口收残差流和还没加进去的子层输出；第一层共享 top-k 时还收上一段选好的下标。
+    /// One pipeline stage. A later stage receives the residual stream and the sublayer output not yet added to it, plus the selected
+    /// indices if its first layer shares top-k.
     #[program("stage")]
     pub fn stage(&self, layers: Range<usize>) {
         let row = |width: Dim| vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(width)];
@@ -312,7 +316,7 @@ impl Glm52 {
         let mut selected = None;
         let hidden = dsl::in_layer(first_layer, || draft.first.forward(&tensor_parallel, hidden, &mut selected));
         dsl::on_batch(RECURRENT_DRAFT, || {
-            // 每个请求只接着跑它的最后一行；共享的下标也取那一行。
+            // Only each request's last row goes on; the shared indices are taken at that row too.
             let last_rows = |value: Tensor, name: &str| dsl::view_with_rows(value, RowCountSource::Tokens, name);
             let hidden = last_rows(hidden, "mtp.last_hidden");
             let first = selected.expect("第一次 MTP 前向自己算 top-k");
@@ -324,23 +328,23 @@ impl Glm52 {
     }
 }
 
-/// 投机部署：MTP 每次 draft 几个 token，各次前向的专家需求。
+/// MTP speculation: tokens drafted per round, and the expert demand of the passes.
 #[derive(Clone)]
 pub struct MtpDeployment {
     pub draft_tokens: u32,
-    /// 第一次总是自己算 top-k；IndexShare 时递推的几次共享它的。
+    /// The first pass always computes top-k; with IndexShare the recurrent passes share it.
     pub mode: Glm52MtpMode,
-    /// 第一次前向，每个请求 draft_tokens + 1 个连续行。
+    /// First pass: draft_tokens + 1 consecutive rows per request.
     pub first_demand: ExpertDemand,
-    /// 递推的几次，每个请求一行。
+    /// Recurrent passes: one row per request.
     pub recurrent_demand: ExpertDemand,
 }
 
-/// DFlash2 投机部署（GLM-5.3 的 draft checkpoint）。
+/// DFlash2 speculation (the GLM-5.3 draft checkpoint).
 #[derive(Clone)]
 pub struct Dflash2Deployment {
     pub draft_tokens: u32,
-    /// draft 每层最多看多长的上下文。
+    /// Longest context each draft layer reads.
     pub sliding_window: u32,
     pub chain: Dflash2DraftChain,
 }
@@ -382,7 +386,7 @@ fn check_partition(name: &str, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4D
     let reason = match divisions.iter().find(|(_, value)| rank_count < 2 || value % rank_count != 0) {
         Some((what, value)) => format!("{what} {value} 不能按 ep_size {rank_count} 切（至少 2）"),
         None if parallel.max_model_len == 0 || parallel.max_model_len > model.max_context.get() => format!("max_model_len {} 超出 checkpoint 的范围", parallel.max_model_len),
-        // 融合的 all-reduce 只在几个 TP 上测过，别的没有 profile 行可查。
+        // The fused all-reduce has been measured at a few TP sizes only; the others have no row in profile.db.
         None => match fused_all_reduce_refusal(FUSED_ALL_REDUCE_BACKENDS, &parallel.gpu_name, rank_count) {
             Some(reason) => reason,
             None => return Ok(()),
@@ -391,13 +395,13 @@ fn check_partition(name: &str, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4D
     Err(BuildError::InvalidProgram { program: name.to_string(), reason })
 }
 
-/// 不投机的部署：每个 decode 请求一行。
+/// Deployment without speculation: one row per decode request.
 pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DsaMoeParallel, demand: &ExpertDemand, folding: LayerFolding, bridge: &PerfApiBridge)
     -> Result<UnisonGlm52TpModel, BuildError> {
     build_program(name, model, parallel, demand, Proposer::None, folding, bridge)
 }
 
-/// 带 MTP 投机的部署。demand 是主体 75 个 sparse 层的，每个请求 draft_tokens + 1 个连续行。
+/// Deployment with MTP speculation. demand is that of the 75 sparse body layers, draft_tokens + 1 consecutive rows per request.
 pub fn build_speculative(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DsaMoeParallel, demand: &ExpertDemand, mtp: &MtpDeployment, folding: LayerFolding,
     bridge: &PerfApiBridge) -> Result<UnisonGlm52TpModel, BuildError> {
     if mtp.draft_tokens == 0 || mtp.mode == Glm52MtpMode::Off {
@@ -406,14 +410,14 @@ pub fn build_speculative(name: String, model: &Glm52ModelCfg, parallel: &Glm52Vl
     build_program(name, model, parallel, demand, Proposer::Mtp(mtp), folding, bridge)
 }
 
-/// 带 DFlash2 投机的部署。demand 同 [`build_speculative`]。
+/// Deployment with DFlash2 speculation. demand is as in [`build_speculative`].
 pub fn build_dflash2(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DsaMoeParallel, demand: &ExpertDemand, dflash2: &Dflash2Deployment, folding: LayerFolding,
     bridge: &PerfApiBridge) -> Result<UnisonGlm52TpModel, BuildError> {
     check_dflash2(&name, dflash2)?;
     build_program(name, model, parallel, demand, Proposer::Dflash2(dflash2), folding, bridge)
 }
 
-/// draft_tokens 不限于 checkpoint 的块长（同原 arch）。
+/// draft_tokens may exceed the checkpoint's block length.
 pub fn check_dflash2(name: &str, dflash2: &Dflash2Deployment) -> Result<(), BuildError> {
     let reason = if dflash2.draft_tokens == 0 || dflash2.sliding_window == 0 {
         "DFlash2 的 draft_tokens 和 sliding_window 都要大于 0".to_string()
@@ -449,7 +453,7 @@ fn build_program(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4D
             }),
             Proposer::Dflash2(dflash2) => {
                 let draft = Dflash2Draft::new(&GLM53_DFLASH2, target.tensor_parallel.group, dflash2.draft_tokens, dflash2.sliding_window, &dflash2.chain);
-                // vLLM 把 draft 的层按 full attention 从同一个池里分配，窗口只限制每个 query 读多少。
+                // vLLM allocates the draft's layers as full attention from the same pool; the window only limits what a query reads.
                 layout = layout.clone().with_part(KvCachePart::per_token("dflash2_draft", draft.kv_bytes_per_token(), KvPrecision::of(draft.kv_dtype()))
                     .held_by(ModelRole::Draft).sharded(rank_count));
                 Draft::Dflash2(Box::new(draft))
@@ -473,21 +477,21 @@ fn build_program(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4D
     })
 }
 
-// ───────────────────────── 接到 Sim ─────────────────────────
+// ───────────────────────── Sim interface ─────────────────────────
 
-/// draft_tokens 为 0 时按 [`IterwiseUnifiedModel`] 跑，否则按 [`SpeculativeUnifiedModel`] 跑。
+/// Runs as [`IterwiseUnifiedModel`] when draft_tokens is 0, otherwise as [`SpeculativeUnifiedModel`].
 pub struct UnisonGlm52TpModel {
     pub name: String,
     pub forward: CompiledProgram,
     pub draft_tokens: u32,
-    /// DFlash2；否则（draft_tokens > 0 时）是 MTP。
+    /// DFlash2; otherwise MTP (when draft_tokens > 0).
     block_draft: bool,
     max_model_len: u32,
     rank_count: u16,
     kv_cache_layout: KvCacheLayout,
 }
 
-/// 空迭代不跑（TP 只有一个组，没有需要跟着跑的空 rank）。
+/// An empty iteration does not run (TP has a single group, so no empty rank has to run along).
 fn only_group(batch: NormalizedBatch) -> Result<crate::unison::model::glm52::vllm_rules::NormalizedGroup, String> {
     let group = batch.groups.into_iter().next().expect("normalize 检查过只有一个组");
     if group.batch_tokens == 0 { Err("一次迭代至少一个 token".to_string()) } else { Ok(group) }
@@ -499,7 +503,7 @@ impl UnisonGlm52TpModel {
     }
 
     fn speculative_batch(&self, input: &SpeculativeArchInput) -> Result<IterationBatch, String> {
-        // MTP 部署里一组的 verify 要么都是整个宽度，要么都归到 prefill 那边；DFlash2 部署只把被裁短的请求归过去（同原 arch）。
+        // With MTP a group's verify requests all have full width or all go to the prefill side; with DFlash2 only shortened ones do.
         let split = if self.block_draft { VerifyDecodeSplit::ByQueryLength } else { VerifyDecodeSplit::UniformQueryLength };
         let group = only_group(normalize_speculative_input(input, self.draft_tokens, self.max_model_len, split)?)?;
         let batch = group_batch(&group, self.draft_tokens + 1);
@@ -509,7 +513,7 @@ impl UnisonGlm52TpModel {
         if self.draft_tokens == 1 {
             return Ok(batch);
         }
-        // 第 i 次递推时每个请求已经多了 i 个 token；折叠成一次计价，取 1..=draft_tokens − 1 的平均（上取整）。
+        // At recurrent pass i each request is i tokens longer; the fold is priced once, at the mean of 1..=draft_tokens − 1, rounded up.
         Ok(batch.with_named_batch(RECURRENT_DRAFT, request_endpoint_batch(&group, self.draft_tokens.div_ceil(2), self.max_model_len)))
     }
 }
@@ -566,7 +570,7 @@ impl SpeculativeUnifiedModel for UnisonGlm52TpModel {
     fn max_model_len(&self) -> u32 {
         self.max_model_len
     }
-    /// DFlash2 的 mask query 占调度预算。
+    /// DFlash2's mask queries take up scheduling budget.
     fn drafting_slots_per_request(&self) -> u32 {
         if self.block_draft { self.draft_tokens } else { 0 }
     }

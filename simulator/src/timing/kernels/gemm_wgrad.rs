@@ -1,9 +1,9 @@
-//! `gemm_wgrad`：linear 的 weight 梯度 weight_grad[n, k] (fp32) += output_grad[m, n]ᵀ · input[m, k]（TN 布局，beta = 1）。
+//! `gemm_wgrad`: weight gradient of a linear, weight_grad[n, k] (fp32) += output_grad[m, n]ᵀ · input[m, k] (TN layout, beta = 1).
 //!
-//! 训练 kernel（Megatron-LM / Transformer Engine 的 linear backward）。Rust 侧先定契约：Python 的
-//! `GemmWgradArgs` 以后照这里的 payload 字段（backend, m, n, k, dtype）实现 runner。
+//! A training kernel (the linear backward of Megatron-LM / Transformer Engine). The payload fields (backend, m, n, k, dtype)
+//! match the Python `GemmWgradArgs`.
 //!
-//! m（token 数）是归约维，输出大小固定；Megatron 的 gradient_accumulation_fusion 直接累加进 fp32 main_grad。
+//! m (tokens) is the reduction dimension, so the output size is fixed. Megatron's gradient_accumulation_fusion adds into fp32 main_grad.
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::CacheKind;
@@ -16,9 +16,9 @@ pub struct GemmWgradKernelConfig {
     #[serde(deserialize_with = "de_backends")]
     pub backends: Vec<&'static str>,
     pub gpu_name: String,
-    /// forward linear 的输出宽度（weight 的行数）。
+    /// Output width of the forward linear (rows of weight).
     pub n: Dim,
-    /// forward linear 的输入宽度（weight 的列数）。
+    /// Input width of the forward linear (columns of weight).
     pub k: Dim,
     #[compute_dtype]
     pub dtype: DType,
@@ -26,7 +26,7 @@ pub struct GemmWgradKernelConfig {
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
 pub struct GemmWgradKernelInput {
-    /// token 数（forward 的 m）。
+    /// Token count (the forward's m).
     pub m: u32,
 }
 
@@ -79,7 +79,7 @@ mod tests {
         assert_eq!(grid.axes()[0].len(), 63);
     }
 
-    /// 线上字段是给 Python `GemmWgradArgs` 的契约。
+    /// These payload fields are the contract with the Python `GemmWgradArgs`.
     #[test]
     fn enumerate_emits_contract_fields() {
         let config = config();

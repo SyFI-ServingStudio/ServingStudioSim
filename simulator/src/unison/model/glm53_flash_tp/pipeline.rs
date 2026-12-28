@@ -1,8 +1,9 @@
-//! GLM-5.3-Flash 的流水线并行：`arch/glm53_flash_vllm_fp8_pp_kda_dsa_moe.rs` 的 DSL 版本。每个 stage 是 TP1 / EP1 的一段层，录的是
-//! [`super::model`] 的同一份网络；一张卡，没有集合通信。
+//! Pipeline parallelism for GLM-5.3-Flash. Each stage is a range of layers at TP1 / EP1, recorded from the same network as
+//! [`super::model`]; it runs on one GPU, so it has no collectives.
 //!
-//! 边界两侧的 mHC：上一段做完 post 再把残差流送出去，下一段只做 pre，但两者按融合的 post + pre 一次发射算在下一段（同原 arch），所以
-//! 程序的输入端口仍有上一个子层的输出和混合系数，送的字节只算残差流。
+//! mHC at a stage boundary: the earlier stage finishes the post before it sends the residual stream, and the later stage runs only the pre.
+//! The two are priced in the later stage as one fused post + pre launch, so its program still has input ports for the previous sublayer's
+//! output and mixing coefficients, while the bytes sent are the residual stream's alone.
 
 use crate::contract::UnifiedArchInput;
 use crate::unison::model::glm53_flash_config::{hybrid_block_tokens, hybrid_kv_cache_layout, normalize_input};
@@ -65,7 +66,7 @@ pub fn build(name: String, model: &Glm53FlashModelCfg, parallel: &Glm53FlashVllm
     }
     let (state_bytes, state_precision) = kda_state.expect("至少一个 stage");
     let block_tokens = hybrid_block_tokens(state_bytes, u64::from(model.kv_lora_rank));
-    // 一个 KDA cache 组里各 stage 的层数不同，组数取最紧的 stage 要的。
+    // The stages have different numbers of layers per KDA cache group; the group count is what the tightest stage needs.
     let layout = |dsa_layers: u32, kda_layers: u32| hybrid_kv_cache_layout(model, state_bytes, state_precision.clone(), dsa_layers, kda_layers, kda_groups, 1, block_tokens, 1);
     let stages = ranges.iter().zip(programs).map(|(&(start, end), forward)| {
         let counts = StageLayerCounts::of(model, (start, end));

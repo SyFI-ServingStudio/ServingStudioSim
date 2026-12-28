@@ -1,4 +1,4 @@
-//! MLA + DSA indexer（一个 TP rank 的头，indexer 每个 rank 一份完整的）。照 `worklet/kimi_k31_local.rs` 的 `KimiMlaAttnLocal`。
+//! MLA + DSA indexer, for one TP rank's heads (every rank has the whole indexer).
 
 use crate::unison::model::kimi_k31::config::KimiK31ModelCfg;
 use crate::timing::bridge::DType;
@@ -13,7 +13,7 @@ use crate::unison::model::query_shard::SHARED_PREFILL_ROWS;
 const FP8_SCORING: Approximation = Approximation::PriceOnly("the query is MXFP4; only the scoring kernels of an fp8 query are measured");
 const CACHE_BLOCK_SIZE: u32 = 64;
 
-/// vLLM `trtllm_gen_query_heads`：trtllm-gen 的 MLA 不收 64 到 128 之间的头数，补零到 128。
+/// vLLM `trtllm_gen_query_heads`: trtllm-gen's MLA does not accept head counts between 64 and 128, so they are zero-padded to 128.
 fn trtllm_gen_query_heads(gathered_heads: &Dim) -> Dim {
     if 64 < gathered_heads.get() && gathered_heads.get() < 128 { Dim::param("padded_query_heads", 128) } else { gathered_heads.clone() }
 }
@@ -42,7 +42,7 @@ pub struct MlaAttentionBlock {
     verify_width: u32,
 }
 
-/// 在 [`PREFILL_SHARE`] 上：这个 rank 分到的 prefill 行。ShardQ 时每个请求按 zigzag 分块，不是连续的一段。
+/// On [`PREFILL_SHARE`]: the prefill rows this rank gets. With ShardQ each request is split in zigzag blocks, not one contiguous range.
 fn shared_rows(value: Tensor, name: &str) -> Tensor {
     dsl::view_with_rows(value, RowCountSource::PaddedTokens, name)
 }
@@ -101,7 +101,7 @@ impl MlaAttentionBlock {
         }
     }
 
-    /// input: [PaddedTokens, hidden]。返回同样行数的输出（还没有跨 TP 求和）。
+    /// input: [PaddedTokens, hidden]. Returns an output with the same rows, not yet summed over TP.
     pub fn forward(&self, input: Tensor) -> Tensor {
         let compressed = op::gemm("mla.fused_qkv_a", input, self.fused_qkv_a.transposed(), GemmOutput::New);
         dsl::define_parts(compressed, &[("q", self.q_lora.clone()), ("kv", self.kv_lora.clone()), ("k_rope", self.rope.clone())]);
@@ -120,22 +120,22 @@ impl MlaAttentionBlock {
 
         let value = batched_gemm("mla.v_up", attended, self.v_up);
         let gate = op::gemm("mla.g_proj", input, self.g_proj.transposed(), GemmOutput::New);
-        // 两次发射合在一起计价：sigmoid(gate)（读写各一行），再乘（读 value 和 sigmoid 的结果，写一行）。
+        // Two launches priced together: sigmoid(gate) reads and writes one row; the multiply reads value and sigmoid, writes one row.
         let gated = op::elementwise("mla.gate_mul", &[gate, gate, value], vec![2 * self.value.clone()], DType::Bf16);
         dsl::define_parts(gated, &[("sigmoid", self.value.clone()), ("product", self.value.clone())]);
         op::gemm("mla.o_proj", dsl::part(gated, "product"), self.o_proj.transposed(), GemmOutput::New)
     }
 
-    /// DSA indexer：每行选出 index_topk 个 token。返回下标 [PaddedTokens, index_topk]。
+    /// DSA indexer: selects index_topk tokens for each row. Returns the indices [PaddedTokens, index_topk].
     fn select_tokens(&self, input: Tensor, q_a: Tensor) -> Tensor {
         let indexer = &self.indexer;
-        // key 和每个 indexer 头一个权重打包在一个投影里。
+        // One projection gives the key and one weight per indexer head.
         let key_and_weights = op::gemm("mla.index_wk", input, self.index_wk.transposed(), GemmOutput::New);
         dsl::define_parts(key_and_weights, &[("key", indexer.head_dim.clone()), ("weights", indexer.heads.clone())]);
         let weights = dsl::part(key_and_weights, "weights");
         let query = op::gemm("mla.index_wq", q_a, self.index_wq.transposed(), GemmOutput::New);
         op::dsa_index_cache_append("mla.index_cache_append", dsl::part(key_and_weights, "key"), indexer.cache);
-        // MXFP4 query：e2m1 每元素半字节，每 32 个元素一个 ue8m0 scale。
+        // MXFP4 query: e2m1 takes half a byte per element, plus one ue8m0 scale per 32 elements.
         let quantized_width = indexer.heads.clone() * (indexer.head_dim.clone() / 2 + indexer.head_dim.clone() / 32);
         let query = op::elementwise("mla.index_q_quant", &[query], vec![quantized_width], DType::Fp8E4m3);
         let indices = dsl::uninitialized_activation("mla.token_indices", vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(Dim::param("index_topk", indexer.top_k))], DType::Fp32, false);
@@ -163,7 +163,7 @@ impl MlaAttentionBlock {
         }
     }
 
-    /// prefill（按头分片，或 ShardQ 按 token 分片、每个 rank 算全部头），然后 decode。返回 [PaddedTokens, heads·kv_lora]。
+    /// Prefill (split by head, or with ShardQ by token with all heads on each rank), then decode. Returns [PaddedTokens, heads·kv_lora].
     fn sparse_attention(&self, query: Tensor, indices: Tensor) -> Tensor {
         let latent_width = self.kv_lora.clone() + self.rope.clone();
         let by_heads = dsl::when(&shard_q().negated(), || op::sparse_mla_prefill("mla.sparse_prefill", query, indices, self.heads.clone(), &self.sparse));
@@ -174,7 +174,7 @@ impl MlaAttentionBlock {
             let gathered_heads = self.heads.clone() * rank_count;
             let padded_heads = trtllm_gen_query_heads(&gathered_heads);
             let all_heads_output = dsl::on_batch(PREFILL_SHARE, || {
-                // 换过来的就是这个 rank 的行，从头排起。
+                // The exchange returns this rank's rows, from the first row on.
                 let all_heads_query = dsl::view_leading_rows(all_heads_query, RowCountSource::Tokens, "mla.shared_query");
                 let padded_query = if padded_heads == gathered_heads {
                     all_heads_query

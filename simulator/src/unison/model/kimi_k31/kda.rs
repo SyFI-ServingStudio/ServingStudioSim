@@ -1,4 +1,4 @@
-//! KDA attention（一个 TP rank 的头）。发射顺序和字节数照 `worklet/kimi_k31_local.rs` 的 `KimiKdaAttnLocal`。
+//! KDA attention, for one TP rank's heads.
 
 use crate::unison::model::kimi_k31::config::KimiK31ModelCfg;
 use crate::timing::bridge::DType;
@@ -11,7 +11,7 @@ use crate::unison::op::{self, GdnVerifyLaunch, GemmOutput, KdaDecay, ShortConvWe
 
 use super::batch::{PREFILL_REQUESTS, PREFILL_TOKENS};
 
-/// 请求状态按 4 KiB 一段计价，每个 prefill 请求一段。
+/// Request state is priced in 4 KiB units, one unit per prefill request.
 const STATE_UNIT_BYTES: u32 = 4096;
 
 pub struct KdaAttentionBlock {
@@ -36,15 +36,16 @@ impl KdaAttentionBlock {
         let head_dim = Dim::param("kda_head_dim", model.kda_head_dim);
         let conv_kernel_size = Dim::param("conv_kernel_size", model.conv_kernel_size);
         let value = heads.clone() * head_dim.clone();
-        // q、k、v、输出 gate 各 heads·head_dim，f_a 的 rank（= head_dim），每头一个 beta；vLLM 补齐到 16 的倍数。
+        // q, k, v and output gate at heads·head_dim each, f_a's rank (= head_dim), one beta per head; vLLM pads to a multiple of 16.
         let in_proj_width = Dim::param("kda_in_proj_width", (4 * value.get() + head_dim.get() + heads.get()).div_ceil(16) * 16);
         KdaAttentionBlock {
             in_proj: dsl::parameter(&format!("layers.{layer}.kda.in_proj.weight"), vec![in_proj_width, hidden.clone()], DType::Mxfp8E4m3),
             f_b: dsl::parameter(&format!("layers.{layer}.kda.f_b.weight"), vec![value.clone(), head_dim.clone()], DType::Bf16),
             output_norm: dsl::parameter(&format!("layers.{layer}.kda.output_norm.weight"), vec![head_dim.clone()], DType::Bf16),
             o_proj: dsl::parameter(&format!("layers.{layer}.kda.o_proj.weight"), vec![hidden, value.clone()], DType::Mxfp8E4m3),
-            // 权重引擎里是 fp32；checkpoint 里的 dtype 没有核对。decode 的卷积写进另开的一块（vLLM `models/kimi_k3/nvidia/kda.py` 给了 `out`）。
-            // 计价仍查 bf16 权重的行，已知偏低：GB200 上没有 fp32 权重的行（见 `worklet/kimi_k31_local.rs`）。
+            // The engine's weight is fp32 (vLLM `models/kimi_k3/nvidia/kda.py`: `params_dtype=torch.float32`); the checkpoint's dtype is
+            // unverified. In decode the convolution writes to a separate buffer (the same file passes `out`). Priced from the bf16-weight
+            // rows, known to be low: GB200 has no fp32-weight rows (144 prefill and 13 decode specs, `vllm_triton`, 2304 channels).
             conv: ShortConvWeight::declare(&format!("layers.{layer}.kda"), 3 * value.clone(), conv_kernel_size.clone(), DType::Fp32, None, false)
                 .priced_with_activation_dtype(),
             decay: KdaDecay::declare(&format!("layers.{layer}.kda"), heads.clone(), head_dim.clone(), constants),
@@ -59,20 +60,20 @@ impl KdaAttentionBlock {
         }
     }
 
-    /// input: [PaddedTokens, hidden]。返回同样行数的输出（还没有跨 TP 求和）。
+    /// input: [PaddedTokens, hidden]. Returns an output with the same rows, not yet summed over TP.
     pub fn forward(&self, input: Tensor) -> Tensor {
         let value = self.heads.clone() * self.head_dim.clone();
         let projected = op::gemm_quantizing_input("kda.in_proj", input, self.in_proj);
         dsl::define_parts(projected, &[("qkv", 3 * value.clone()), ("output_gate", value.clone()), ("f_a", self.head_dim.clone()), ("beta", self.heads.clone())]);
         let beta = dsl::part(projected, "beta");
         let decay_gate = op::gemm("kda.f_b", dsl::part(projected, "f_a"), self.f_b.transposed(), GemmOutput::New);
-        // 递推核心之前把每头的 gate 参数拷成 fp32；读写都按 fp32 的一行计。
+        // Copies the per-head gate parameters to fp32 before the recurrence; both the read and the write are counted as fp32 rows.
         let decay_gate = op::elementwise_with_bytes("kda.glue_copy", &[decay_gate], RowCountSource::PaddedTokens, 4 * value.clone(), 4 * value.clone(), value.clone(), DType::Fp32);
-        // decode 请求：varlen 卷积和 RecoverSSM 验证。
+        // Decode requests: varlen convolution and RecoverSSM verify.
         let convolved = op::gdn_causal_conv_decode("kda.conv_decode", dsl::part(projected, "qkv"), &self.conv, self.conv_state, self.conv_kernel_size.clone(),
             Some(&GdnVerifyLaunch { requests: RowCountSource::DecodeRequests, tokens_per_request: self.verify_width.into() }));
         let attended = op::kda_recoverssm_verify("kda.recoverssm_verify", convolved, beta, decay_gate, &self.decay, self.ssm_state, self.heads.clone(), self.head_dim.clone(), self.verify_width);
-        // prefill 请求：打包的卷积、读初始状态并写 checkpoint、分块递推，再把结果放回各自的行。
+        // Prefill requests: packed convolution, state read and checkpoint write, chunked recurrence, results put back in their rows.
         dsl::when(&BatchPredicate::has_prefill(), || {
             op::short_conv_packed_prefill("kda.conv_prefill", dsl::part(projected, "qkv"), &self.conv, convolved, self.conv_kernel_size.clone());
             op::elementwise_with_bytes("kda.state_io", &[self.ssm_state], PREFILL_REQUESTS, STATE_UNIT_BYTES.into(), STATE_UNIT_BYTES.into(), (STATE_UNIT_BYTES / 4).into(), DType::Fp32);

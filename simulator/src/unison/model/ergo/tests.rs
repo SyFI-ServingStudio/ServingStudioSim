@@ -1,4 +1,4 @@
-//! 对照原 arch：规则见 [`arch_comparison`](crate::unison::model::arch_comparison)，没执行的 slot 记的 Input 也相同。
+//! Compares with the goldens by the rules in [`arch_comparison`](crate::unison::model::arch_comparison), Inputs of idle slots included.
 
 use std::path::Path;
 
@@ -31,7 +31,8 @@ fn uniform_demand(model: &ErgoModelCfg) -> ExpertDemand {
     ExpertDemand::popularity(&RoutingDistribution::uniform(model.num_experts), model.num_moe_layers())
 }
 
-/// 公开 preset（`presets/public/Ergo`）用的录制路由。profile_db 的 MegaMoE 行：k = 8、每 rank 至多 1024 行的按它测，k = 0 的按均匀热度测。rows_per_request 是 k + 1。
+/// The recorded routing of the public presets (`presets/public/Ergo`). MegaMoE rows in profile_db: k = 8, at most 1024 rows per rank, were
+/// measured with it; k = 0 with uniform popularity. rows_per_request is k + 1.
 fn corpus_demand(model: &ErgoModelCfg, rows_per_request: u32) -> ExpertDemand {
     let hub = std::env::var("HF_HUB_CACHE").expect("HF_HUB_CACHE 指向存着 UW-SyFI/servingstudio-workload 的 hub cache");
     let manifest = Path::new(&hub).join("datasets--UW-SyFI--servingstudio-workload/snapshots/e4bdbd1ecbea4b5b962b3a2b9f5a5da6e235de2b")
@@ -39,7 +40,7 @@ fn corpus_demand(model: &ErgoModelCfg, rows_per_request: u32) -> ExpertDemand {
     ExpertDemand::corpus(manifest.to_str().unwrap(), rows_per_request, 0..model.num_moe_layers() as usize).unwrap()
 }
 
-// ───────────────────────── 部署 ─────────────────────────
+// ───────────────────────── Deployments ─────────────────────────
 
 fn parallel(tp: u16, dp: u16, draft_tokens: u32) -> ErgoParallel {
     ErgoParallel {
@@ -57,7 +58,7 @@ fn parallel(tp: u16, dp: u16, draft_tokens: u32) -> ErgoParallel {
     }
 }
 
-/// 全部 TP × DP 形状，加捕获尺寸、门槛、融合全开和全关的变体。
+/// Every TP × DP shape, plus variants of capture sizes, thresholds, and fusion always on or off.
 fn deployments(draft_tokens: u32) -> Vec<(String, ErgoParallel)> {
     let base = |tp, dp| parallel(tp, dp, draft_tokens);
     vec![
@@ -66,7 +67,7 @@ fn deployments(draft_tokens: u32) -> Vec<(String, ErgoParallel)> {
         ("tp2_dp4".to_string(), base(2, 4)),
         ("tp1_dp8".to_string(), base(1, 8)),
         ("tp1".to_string(), base(1, 1)),
-        // 捕获尺寸 508 不是 8 的倍数：505..=508 行补到 508，每 rank 64 行，按 512 行到 AG 的门槛，按 508 行到 RS 的门槛。
+        // Capture size 508 is not a multiple of 8: 505..=508 rows pad to 508, 64 per rank; AG compares 512 rows with its threshold, RS 508.
         ("tp8_capture".to_string(), ErgoParallel { cudagraph_capture_sizes: vec![8, 64, 256, 508], fused_ag_min_rows: 512, fused_rs_min_rows: 508, ..base(8, 1) }),
         ("tp8_always_fused".to_string(), ErgoParallel { fused_ag_min_rows: 0, fused_rs_min_rows: 0, ..base(8, 1) }),
         ("tp4_dp2_never_fused".to_string(), ErgoParallel { fused_ag_min_rows: u32::MAX, fused_rs_min_rows: u32::MAX, max_batch_tokens: 2048, ..base(4, 2) }),
@@ -78,7 +79,7 @@ fn speculative_deployments() -> Vec<(String, ErgoParallel)> {
     deployments(8).into_iter().chain([("tp8_draft_nccl".to_string(), nccl_only)]).collect()
 }
 
-/// 两边都建；都因为 profile_db 缺行建不出来时打印缺的行，没有可对照的数。
+/// Builds both; when both fail on rows missing from profile_db, prints what is missing, since there is nothing to compare.
 fn both<Before, After>(name: &str, before: Result<Before, BuildError>, after: Result<After, BuildError>) -> Option<(Before, After)> {
     match (before, after) {
         (Ok(before), Ok(after)) => Some((before, after)),
@@ -91,7 +92,7 @@ fn both<Before, After>(name: &str, before: Result<Before, BuildError>, after: Re
     }
 }
 
-// ───────────────────────── 批次 ─────────────────────────
+// ───────────────────────── Batches ─────────────────────────
 
 /// One attention DP group: prefill chunks, and decode requests as (context, verify rows).
 #[derive(Clone, Default)]
@@ -143,7 +144,8 @@ fn iterwise_input(groups: Vec<ArchGroupInput>) -> UnifiedArchInput {
     UnifiedArchInput { redistributed_prefix_tokens: vec![], back_pass: None, tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups }
 }
 
-/// 纯 decode、纯 prefill、混合、空组、短 append、门槛和捕获尺寸两侧的行数、倾斜的全局 decode、被裁短的验证。
+/// Pure decode, pure prefill, mixed, empty groups, short appends, rows on both sides of thresholds and capture sizes, skewed global decode,
+/// shortened verifies.
 fn batches(rows: u32) -> Vec<(String, Vec<Group>)> {
     let decode = |count: u32, first: u32| Group { prefills: vec![], decodes: decodes(count, first, rows) };
     let exact = |total: u32| Group { prefills: vec![], decodes: (0..total / rows).map(|index| (5000 + 37 * index, rows)).chain((0..total % rows).map(|index| (9000 + index, 1))).collect() };
@@ -168,7 +170,7 @@ fn batches(rows: u32) -> Vec<(String, Vec<Group>)> {
     batches
 }
 
-// ───────────────────────── 对照 ─────────────────────────
+// ───────────────────────── Comparison ─────────────────────────
 
 /// The evaluation without inputs must give the same total.
 fn evaluate_iterwise(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInput) -> Evaluated {
@@ -222,7 +224,7 @@ fn compare_with_draft(golden: &mut Golden, label: &str, deployments: Vec<(String
     }
 }
 
-/// 每个 stage 和整条流水线。每 token 的传输字节有意不同，见 [`pipeline`]。
+/// Every stage and the whole pipeline. Bytes sent per token are asserted here, not in the golden: see [`pipeline`].
 fn compare_pipelines(golden: &mut Golden, bridge: &PerfApiBridge, demand: &ExpertDemand) {
     let model = load_target();
     for (stage_count, cudagraph_capture_sizes) in [(8, vec![]), (1, vec![]), (3, vec![]), (5, vec![8, 64, 256, 508])] {
@@ -274,7 +276,7 @@ fn root_label(root: &CostNode) -> &str {
     }
 }
 
-/// 一个组的部署都要拒绝的输入：空、append 为 0、上下文为 0 或超限、行数对不上、组数不对。
+/// Inputs every one-group deployment rejects: empty, append 0, context 0 or over the limit, wrong rows, wrong number of groups.
 fn rejected_groups() -> Vec<Vec<Group>> {
     let prefill = |chunk: (u32, u32)| vec![Group { prefills: vec![chunk], decodes: vec![] }];
     let decode = |context: u32| vec![Group { prefills: vec![], decodes: vec![(context, 1)] }];
@@ -288,7 +290,7 @@ fn rejected_iterwise_inputs() -> Vec<UnifiedArchInput> {
         .chain([iterwise_input(vec![wrong_rows])]).collect()
 }
 
-// ───────────────────────── 测试 ─────────────────────────
+// ───────────────────────── Tests ─────────────────────────
 
 #[test]
 fn structure_matches_original_without_draft() {
@@ -310,7 +312,7 @@ fn structure_matches_original_with_draft() {
     let mut golden = Golden::open("ergo/structure_matches_original_with_draft");
     let (bridge, demand) = (PerfApiBridge::structure_only(), uniform_demand(&load_target()));
     compare_with_draft(&mut golden, "spec k=8", speculative_deployments(), &load_draft(), &bridge, &demand);
-    // 不出满整块，和 MXFP8 的 draft 层。
+    // A block that is not full, and MXFP8 draft layers.
     compare_with_draft(&mut golden, "k=3", deployments(3), &load_draft(), &bridge, &demand);
     let quantized = DsparkConfig { layer_dtype: DType::Mxfp8E4m3, ..load_draft() };
     compare_with_draft(&mut golden, "MXFP8 draft", deployments(8), &quantized, &bridge, &demand);
@@ -342,7 +344,7 @@ fn pipeline_metrics_match_original() {
     golden.finish();
 }
 
-/// 两边拒绝同样的输入和部署。
+/// Inputs and deployments that must be rejected.
 #[test]
 fn rejects_what_the_original_rejects() {
     let bridge = PerfApiBridge::structure_only();
@@ -380,7 +382,7 @@ fn rejects_what_the_original_rejects() {
     }
 }
 
-/// 一次求值的时间：两边交替跑，各取中位数。用 release 跑。
+/// Time of one evaluation: the two alternate and each takes its median. Run with release.
 #[test]
 #[ignore = "计时，需要 profile_db 和 release"]
 fn evaluation_time() {

@@ -1,25 +1,25 @@
-//! 一个 EP rank 上的专家子网：gate‖up → SiLU·mul → down，全部本地专家一次发射（grouped gemm），最后加权加回 token。
-//! 负载（每个专家的比例、落到本 rank 的行数）由部署给，见 [`ExpertLoad`]。
+//! The expert network on one EP rank: gate‖up → SiLU·mul → down, one launch for all local experts (grouped GEMM), then the weighted
+//! sum back to tokens. The deployment gives the load (each expert's share and the rows routed to this rank), see [`ExpertLoad`].
 
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::dsl::{self, Tensor};
 use crate::unison::op::{self, ExpertLoad};
 
-/// 专家子网的 kernel 组合。
+/// Which kernels the expert network runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExpertKernels {
-    /// `grouped_gemm`，权重的 dtype 决定 backend。
+    /// `grouped_gemm`; the weight dtype decides the backend.
     GroupedGemm,
-    /// vLLM 的 fp8：逐专家量化激活，block-scale grouped gemm（输出 bf16），最后 `moe_finalize_routing` 加回 token。
+    /// vLLM's fp8: per-expert activation quantize, block-scale grouped GEMM (bf16 output), then `moe_finalize_routing` back to tokens.
     BlockScaleFp8,
 }
 
-/// 一个 EP rank 的专家权重。
+/// Expert weights on one EP rank.
 pub struct Experts {
-    /// 打包的 gate‖up：[本地专家数, 2·intermediate, hidden]。
+    /// Packed gate‖up: [local experts, 2·intermediate, hidden].
     gate_up: Tensor,
-    /// [本地专家数, hidden, intermediate]。
+    /// [local experts, hidden, intermediate].
     down: Tensor,
     load: ExpertLoad,
     kernels: ExpertKernels,
@@ -39,7 +39,7 @@ impl Experts {
         }
     }
 
-    /// 返回按 (token, 专家) 行排的专家输出 [routed_rows, hidden]。
+    /// Returns the expert output [routed_rows, hidden], one row per (token, expert).
     pub fn forward(&self, prefix: &str, dispatched: Tensor) -> Tensor {
         let intermediate = self.intermediate.clone();
         match self.kernels {
@@ -58,7 +58,7 @@ impl Experts {
         }
     }
 
-    /// 本 rank 的专家输出加权加回 token。
+    /// Weighted sum of this rank's expert output back to tokens.
     pub fn finalize(&self, name: &str, expert_output: Tensor) -> Tensor {
         op::moe_finalize_routing(name, expert_output, &self.load)
     }

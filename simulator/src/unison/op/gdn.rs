@@ -1,7 +1,7 @@
-//! Gated DeltaNet 的核心 → prefill 是现有的复合 L2 op `GdnPrefillOp`（causal conv、conv 之后的整理、chunk delta rule 三个 slot）；
-//! decode 的 causal conv 和单步递推 → L1 `gdn_causal_conv_decode`、`gdn_recurrent_decode`；输出的按头门控 norm → `gdn_gated_rms_norm`；
-//! 投机验证时递推和输出 norm 合成一次 → `gdn_recurrent_decode_gated_norm`；每请求递推状态的取出、清零、写回和 token 行的
-//! 挑选、写回 → `indexed_row_copy`。
+//! The core of Gated DeltaNet → prefill is the composite L2 op `GdnPrefillOp` (three slots: causal conv, rearranging its output, chunk
+//! delta rule); decode's causal conv and single-step recurrence → L1 `gdn_causal_conv_decode`, `gdn_recurrent_decode`; per-head gated
+//! output norm → `gdn_gated_rms_norm`; for verify, recurrence and output norm in one launch → `gdn_recurrent_decode_gated_norm`; taking
+//! out, zeroing and writing back per-request recurrent state, and selecting and writing back token rows → `indexed_row_copy`.
 
 use crate::timing::kernels::{
     GdnCausalConvDecodeKernel, GdnCausalConvDecodeKernelConfig, GdnCausalConvDecodeKernelInput, GdnCausalConvDecodeSpec, GdnGatedRmsNormKernel, GdnGatedRmsNormKernelConfig, GdnGatedRmsNormKernelInput, GdnGatedRmsNormSpec, GdnRecurrentDecodeKernel, GdnRecurrentDecodeKernelConfig, GdnRecurrentDecodeKernelInput, GdnRecurrentDecodeSpec, IndexedRowCopyKernel, IndexedRowCopyKernelConfig, IndexedRowCopyKernelInput, IndexedRowCopySpec,
@@ -20,7 +20,7 @@ use crate::timing::kernels::{
 };
 use crate::timing::{GdnCausalConvPrefillLog, LeafMetrics};
 
-/// GDN 的头：key_heads 是 query/key 的头数，value_heads 是递推状态的头数（key_heads 按组重复）。
+/// GDN heads: key_heads for query/key, value_heads for the recurrent state (key_heads repeated by group).
 #[derive(Clone, Debug)]
 pub struct GdnHeads {
     pub key_heads: Dim,
@@ -30,7 +30,7 @@ pub struct GdnHeads {
 }
 
 impl GdnHeads {
-    /// query 或 key 的一行宽度。
+    /// Width of one query or key row.
     pub fn key_width(&self) -> Dim {
         self.key_heads.clone() * self.key_head_dim.clone()
     }
@@ -39,29 +39,29 @@ impl GdnHeads {
         self.value_heads.clone() * self.value_head_dim.clone()
     }
 
-    /// 过 causal conv 的通道数：query、key、value。
+    /// Channels through the causal conv: query, key, value.
     pub fn conv_channels(&self) -> Dim {
         2 * self.key_width() + self.value_width()
     }
 }
 
-/// 每请求的两份状态。
+/// The two states of each request.
 #[derive(Clone, Copy, Debug)]
 pub struct GdnState {
-    /// causal conv 的历史 [Requests, channels, kernel_size - 1]。
+    /// Causal conv history [Requests, channels, kernel_size - 1].
     pub conv: Tensor,
-    /// 递推状态 [Requests, value_heads, key_head_dim, value_head_dim]。
+    /// Recurrent state [Requests, value_heads, key_head_dim, value_head_dim].
     pub recurrent: Tensor,
 }
 
-/// 投机验证的 decode 发射：requests 个请求，每个固定跑 tokens_per_request 行（个别请求实际验证的行更少时也一样）。
+/// A decode launch for verify: requests requests, each always running tokens_per_request rows (even when some verify fewer).
 #[derive(Clone, Debug)]
 pub struct GdnVerifyLaunch {
     pub requests: RowCountSource,
     pub tokens_per_request: Dim,
 }
 
-/// L1 的 batch_size 从哪来、每请求几行：没有 verify 时输入的每一行是一个请求。
+/// Where L1's batch_size comes from, and rows per request: without verify every input row is one request.
 fn decode_launch(rows: RowCountSource, verify: Option<&GdnVerifyLaunch>) -> (RowCountSource, Option<Dim>) {
     match verify {
         Some(verify) => (verify.requests, Some(verify.tokens_per_request.clone())),
@@ -69,9 +69,9 @@ fn decode_launch(rows: RowCountSource, verify: Option<&GdnVerifyLaunch>) -> (Row
     }
 }
 
-/// prefill 请求的整段：causal conv、把 conv 输出整理成 query/key/value/beta/gate、chunk delta rule。qkv 是 [rows, conv_channels]，
-/// 返回 [rows, value_width]。conv_runs_decode_rows：混合批次里 conv kernel 把 decode 请求的行也一起跑了（vLLM 的写法）。
-/// 没有 prefill 请求时三个 slot 都是零。
+/// The whole prefill part: causal conv, rearranging its output into query/key/value/beta/gate, chunk delta rule. qkv is [rows,
+/// conv_channels]; returns [rows, value_width]. conv_runs_decode_rows: in a mixed batch the conv kernel also runs the decode requests' rows
+/// (as in vLLM). Without prefill requests all three slots are zero.
 #[allow(clippy::too_many_arguments)]
 pub fn gdn_prefill(name: &str, qkv: Tensor, conv: &ShortConvWeight, beta_gate: Tensor, state: GdnState, heads: &GdnHeads, conv_kernel_size: Dim, conv_runs_decode_rows: bool) -> Tensor {
     let qkv_info = dsl::tensor_info(qkv);
@@ -114,8 +114,9 @@ pub fn gdn_prefill(name: &str, qkv: Tensor, conv: &ShortConvWeight, beta_gate: T
     dsl::record_op(name, Box::new(op_description), vec![qkv, conv.weight, beta_gate, state.conv, state.recurrent], vec![output], vec![state.conv, state.recurrent])[0]
 }
 
-/// decode 的 causal conv：每个请求一个 token（投机验证时见 [`GdnVerifyLaunch`]），原地更新 conv 历史。返回同形的 qkv，可能就是
-/// 输入那块存储（[`ShortConvMath::decode_writes_input`](crate::unison::op::math::ShortConvMath::decode_writes_input)）。
+/// Decode's causal conv: one token per request (for verify see [`GdnVerifyLaunch`]), updating the conv history in place. Returns a qkv of
+/// the same shape, possibly in the input's storage
+/// ([`ShortConvMath::decode_writes_input`](crate::unison::op::math::ShortConvMath::decode_writes_input)).
 pub fn gdn_causal_conv_decode(name: &str, qkv: Tensor, conv: &ShortConvWeight, conv_state: Tensor, kernel_size: Dim, verify: Option<&GdnVerifyLaunch>) -> Tensor {
     let info = dsl::tensor_info(qkv);
     conv.check(name, info.last_fixed_dimension(), &kernel_size);
@@ -137,7 +138,8 @@ pub fn gdn_causal_conv_decode(name: &str, qkv: Tensor, conv: &ShortConvWeight, c
     dsl::record_op_with_math(name, Box::new(op_description), OpMath::ShortConv(conv.math), vec![qkv, conv.weight, conv_state], vec![output], vec![conv_state])[0]
 }
 
-/// decode 的递推：qkv [rows, conv_channels] 每行一个请求（投机验证时见 [`GdnVerifyLaunch`]），原地更新递推状态，返回 [rows, value_width]。
+/// Decode's recurrence: each row of qkv [rows, conv_channels] is one request (for verify see [`GdnVerifyLaunch`]). Updates the recurrent
+/// state in place; returns [rows, value_width].
 pub fn gdn_recurrent_decode(name: &str, qkv: Tensor, beta_gate: Tensor, recurrent_state: Tensor, heads: &GdnHeads, verify: Option<&GdnVerifyLaunch>) -> Tensor {
     let info = dsl::tensor_info(qkv);
     let (row_count_source, tokens_per_request) = decode_launch(info.row_count_source(), verify);
@@ -160,8 +162,8 @@ pub fn gdn_recurrent_decode(name: &str, qkv: Tensor, beta_gate: Tensor, recurren
     dsl::record_op(name, Box::new(op_description), vec![qkv, beta_gate, recurrent_state], vec![output], vec![recurrent_state])[0]
 }
 
-/// 投机验证的递推和输出的门控 norm 合成一次发射：qkv 是 causal conv 的输出，output_gate 是 [rows, value_width]，norm_weight 是
-/// [value_head_dim]。原地更新递推状态，返回门控后的 [rows, value_width]。
+/// For verify, the recurrence and the gated output norm in one launch: qkv is the causal conv's output, output_gate is [rows, value_width],
+/// norm_weight is [value_head_dim]. Updates the recurrent state in place; returns the gated [rows, value_width].
 pub fn gdn_recurrent_decode_gated_norm(name: &str, qkv: Tensor, beta_gate: Tensor, output_gate: Tensor, norm_weight: Tensor, recurrent_state: Tensor,
     heads: &GdnHeads, verify: &GdnVerifyLaunch) -> Tensor {
     let info = dsl::tensor_info(qkv);
@@ -185,7 +187,8 @@ pub fn gdn_recurrent_decode_gated_norm(name: &str, qkv: Tensor, beta_gate: Tenso
     dsl::record_op(name, Box::new(op_description), vec![qkv, beta_gate, output_gate, norm_weight, recurrent_state], vec![output], vec![recurrent_state])[0]
 }
 
-/// 每个 value 头一行做 RMSNorm，再乘门。core_output 和 gate 是 [rows, value_width]，weight 是 [value_head_dim]，L1 的行数是 rows·value_heads。
+/// RMSNorm on each value head's row, then the gate. core_output and gate are [rows, value_width], weight is [value_head_dim]; L1 counts
+/// rows·value_heads rows.
 pub fn gdn_gated_rms_norm(name: &str, core_output: Tensor, gate: Tensor, weight: Tensor) -> Tensor {
     let info = dsl::tensor_info(core_output);
     dsl::expect_shape(name, gate, &info.shape);
@@ -199,16 +202,17 @@ pub fn gdn_gated_rms_norm(name: &str, core_output: Tensor, gate: Tensor, weight:
     dsl::record_op(name, Box::new(op_description), vec![core_output, gate, weight], vec![output], vec![])[0]
 }
 
-/// 按下标搬行的结果写到哪里。
+/// Where copying rows by index writes its result.
 pub enum RowCopyOutput {
-    /// 取出的行拼成新张量 [rows, …]。
+    /// The rows taken out form a new tensor [rows, …].
     New,
-    /// 原地写已有的张量。
+    /// Writes an existing tensor in place.
     Into(Tensor),
 }
 
-/// 按下标整行搬：operation 是 L1 的 "gather"（取出请求状态）、"masked_zero"（按掩码清零）、"scatter"（写回）、
-/// "index_select"（挑出 token 行）、"index_copy"（写回 token 行）。rows 是搬的行数。返回写的张量。
+/// Copies whole rows by index: operation is L1's "gather" (take out request state), "masked_zero" (zero by mask), "scatter" (write back),
+/// "index_select" (select token rows) or "index_copy" (write token rows back). rows is the number of rows copied. Returns the written
+/// tensor.
 pub fn indexed_row_copy(name: &str, source: Tensor, rows: RowCountSource, operation: &str, output: RowCopyOutput) -> Tensor {
     let info = dsl::tensor_info(source);
     let row_elements = info.shape[1..].iter().map(|extent| extent.fixed().clone()).reduce(|product, extent| product * extent).expect("至少两维");
@@ -267,7 +271,7 @@ impl BuiltOp for BuiltGdnPrefillOp {
         if active {
             return self.op.eval(&input, evaluator);
         }
-        // 三个 slot 的顺序和 Input 照 GdnPrefillOp::eval；没有 prefill 时它不记 decode 行。
+        // The three slots' order and Inputs follow GdnPrefillOp::eval; without prefill it records no decode rows.
         let num_tokens = input.sequence_lengths.iter().sum();
         let max_sequence_length = input.sequence_lengths.iter().copied().max().unwrap_or(0);
         let decode_rows = if num_tokens == 0 { 0 } else { input.decode_rows };

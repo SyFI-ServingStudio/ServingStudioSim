@@ -1,7 +1,8 @@
-//! 拆开发射的 MXFP4 Marlin MoE（vLLM `mxfp4_marlin`）：选专家 → 按专家对齐成块（[`moe_align_block_size`](super::moe_align_block_size)）→ fc1 → 激活 → fc2 → 每行的 top-k 份求和。
-//! L1：`moe_topk_softplus_sqrt`、`mxfp4_marlin_moe_gemm`、`clamped_swiglu`、`moe_sum`。
+//! MXFP4 Marlin MoE in separate launches (vLLM `mxfp4_marlin`): select experts → align into blocks per expert
+//! ([`moe_align_block_size`](super::moe_align_block_size)) → fc1 → activation → fc2 → sum each row's top-k outputs.
+//! L1: `moe_topk_softplus_sqrt`, `mxfp4_marlin_moe_gemm`, `clamped_swiglu`, `moe_sum`.
 //!
-//! fc1 的输出按 (行, 第几个专家) 展开：行数是输入行数乘 top_k，由调用方给一个命名的行数。
+//! fc1's output has one row per (row, expert choice): input rows times top_k, which the caller passes as a named row count.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
@@ -16,15 +17,15 @@ use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use super::math::OpMath;
 use super::single_launch::{LaunchRule, Rows, SingleLaunch};
 
-/// 一个 rank 持有的专家：各专家的热度（ppm，长度是专家数）和每行选几个。
+/// The experts one rank holds: each expert's popularity (ppm, one entry per expert) and how many experts a row selects.
 #[derive(Clone, Debug)]
 pub struct LocalExperts {
     pub popularity_ppm: Vec<u32>,
     pub top_k: u32,
 }
 
-/// 每行选 top_k 个专家，分数是 sqrt(softplus(logits))。hash_vocab_size 给出时专家由 token ID 查表定，logits 只用来算权重。
-/// logits [rows, experts] fp32。返回 (权重, 专家 ID)，各 [rows, top_k]（ID 是 int32，借 Fp32 表示 4 字节）。
+/// top_k experts per row, scored sqrt(softplus(logits)); with hash_vocab_size a table maps token ID to experts and logits only give
+/// weights. logits [rows, experts] fp32. Returns (weights, expert IDs), each [rows, top_k] (int32 IDs, held as Fp32 for their 4 bytes).
 pub fn sqrt_softplus_topk(name: &str, logits: Tensor, top_k: u32, hash_vocab_size: Option<u32>) -> (Tensor, Tensor) {
     let logits_info = dsl::tensor_info(logits);
     let description = SingleLaunch::<MoeTopkSoftplusSqrtSpec, _> {
@@ -50,8 +51,8 @@ impl LaunchRule<MoeTopkSoftplusSqrtSpec> for Rows {
     }
 }
 
-/// fc1：收齐的每行 [rows, hidden] 送进它选中的本地专家，weight [专家, 2·intermediate, hidden]。
-/// 输出按 (行, 第几个专家) 展开：[routed_rows, 2·intermediate]。
+/// fc1: sends each gathered row [rows, hidden] to the local experts it selected; weight [experts, 2·intermediate, hidden].
+/// The output has one row per (row, expert choice): [routed_rows, 2·intermediate].
 pub fn marlin_expert_fc1(name: &str, input: Tensor, blocks: Tensor, weight: Tensor, routed_rows: RowCountSource, experts: &LocalExperts) -> Tensor {
     let output = vec![Extent::BatchRows(routed_rows), dsl::tensor_info(weight).shape[1].clone()];
     let info = dsl::tensor_info(input);
@@ -59,8 +60,8 @@ pub fn marlin_expert_fc1(name: &str, input: Tensor, blocks: Tensor, weight: Tens
     dsl::record_op(name, Box::new(description), vec![input, blocks, weight], vec![NewOutput { name: format!("{name}.output"), shape: output, dtype: info.dtype }], vec![])[0]
 }
 
-/// fc2：激活过的 [routed_rows, intermediate] 乘 weight [专家, hidden, intermediate]，写进事先清零的 output [rows, top_k, hidden]
-/// （别的 rank 的专家对应的位置保持零）。
+/// fc2: multiplies the activated [routed_rows, intermediate] by weight [experts, hidden, intermediate] into output [rows, top_k,
+/// hidden], which the caller has zeroed (positions of other ranks' experts stay zero).
 pub fn marlin_expert_fc2(name: &str, activated: Tensor, blocks: Tensor, weight: Tensor, output: Tensor, experts: &LocalExperts) {
     let info = dsl::tensor_info(activated);
     let rows = dsl::tensor_info(output).row_count_source();
@@ -94,7 +95,7 @@ impl LaunchRule<Mxfp4MarlinMoeGemmSpec> for Rows {
     }
 }
 
-/// 截断的 SwiGLU：gate_up [rows, 2·intermediate] → [rows, intermediate]。
+/// Clamped SwiGLU: gate_up [rows, 2·intermediate] → [rows, intermediate].
 pub fn clamped_swiglu(name: &str, gate_up: Tensor, intermediate: Dim, limit: Option<f64>) -> Tensor {
     let info = dsl::tensor_info(gate_up);
     assert_eq!(info.last_fixed_dimension().get(), 2 * intermediate.get(), "{name}: {} 的宽度应为 2·intermediate", info.name);
@@ -112,7 +113,7 @@ impl LaunchRule<ClampedSwigluSpec> for Rows {
     }
 }
 
-/// 每行的 top_k 份输出按权重求和：[rows, top_k, hidden] → [rows, hidden]。
+/// Weighted sum of each row's top_k outputs: [rows, top_k, hidden] → [rows, hidden].
 pub fn sum_expert_outputs(name: &str, expert_outputs: Tensor, weights: Tensor) -> Tensor {
     let info = dsl::tensor_info(expert_outputs);
     let [rows, top_k, hidden] = info.shape.as_slice() else { panic!("{name}: {} 应为 [rows, top_k, hidden]", info.name) };

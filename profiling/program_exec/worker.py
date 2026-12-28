@@ -1,8 +1,9 @@
-"""容器里的入口：``python -m profiling.program_exec.worker --input IN --output OUT``。
+"""In the container: ``python -m profiling.program_exec.worker --input IN --output OUT``.
 
-输入 ``{irs, substitutions, mode, ...}``：``irs`` 是 TP 组每个 rank 一份程序，多于一个时每个 rank
-一个进程、一张卡。输出每个 rank 每个调用的测量和这次执行的说明；预测和对照表在宿主机上由
-``report.py`` 合成。``mode``：``smoke`` 逐个适配器执行一次；``layer`` 另做全部计时。
+Input ``{irs, substitutions, mode, ...}``: ``irs`` has one program per rank of the TP group; with
+more than one, each rank gets a process and a GPU. Output: every rank's measurements per call and a
+description of the run; ``report.py`` adds the predictions on the host. ``mode``: ``smoke`` runs
+each adapter once; ``layer`` also takes all timings.
 """
 
 from __future__ import annotations
@@ -56,7 +57,7 @@ def _environment(torch: Any) -> dict[str, Any]:
 
 
 def _smoke_isolated(program: program_ir.Program) -> list[dict[str, Any]]:
-    """每种适配器单独准备一次：一个失败不挡住其他的。"""
+    """Prepare each adapter once on its own, so one failure does not hide the others."""
     import torch
 
     results = []
@@ -93,7 +94,7 @@ def _measure_program(program: program_ir.Program, request: dict[str, Any]) -> di
     pattern = [(key, record.name) for key, record in captured]
     if request["mode"] == "layer":
         iterations = request["iterations"]
-        # 多 rank 时整个 burst 要先排进 GPU 的发射队列再放行，遍数少一些。
+        # With several ranks the whole burst is queued before the GPU is released: fewer repeats.
         repeats = 8 if len(request["irs"]) == 1 else 3
         serial, layer = measure.timed(
             _log,
@@ -125,7 +126,7 @@ def _measure_program(program: program_ir.Program, request: dict[str, Any]) -> di
             ),
         }
     else:
-        # 只核对背靠背执行的 kernel 能按段切开，不留计时。
+        # Only check that a back-to-back run splits into segments; keep no timings.
         measure.measure_serial(executor, profiler, pattern, captures=1, repeats=3)
         segments = {}
     output["check_last"] = executor.check_once()
@@ -150,9 +151,9 @@ def _measure_program(program: program_ir.Program, request: dict[str, Any]) -> di
 def _measure_isolated(
     program: program_ir.Program, repeats: int, output: dict[str, Any], *, collective: bool
 ) -> None:
-    """每个调用的 ``isolated``：段名 → 各遍的时间。``collective`` 选只量通信，还是只量其他 kernel。
+    """Each call's ``isolated``: segment → time per repeat, for collectives only or all the others.
 
-    一个 runner 失败不丢掉其他测量，它的孤立列是空的。
+    A failing runner does not lose the other measurements; its isolated column stays empty.
     """
     import torch
 
@@ -184,7 +185,7 @@ def _measure_isolated(
 
 
 def _measure_rank(program: program_ir.Program, request: dict[str, Any]) -> dict[str, Any]:
-    """一个 rank 的全部测量。"""
+    """All measurements of one rank."""
     autotune_guard.install()
     import torch
 
@@ -204,7 +205,7 @@ def _measure_rank(program: program_ir.Program, request: dict[str, Any]) -> dict[
     gc.collect()
     torch.cuda.empty_cache()
     if request["mode"] == "layer":
-        # 孤立测量自己造操作数：先放掉程序的参数和状态。
+        # Isolated runs build their own operands: free the program's parameters and state first.
         _measure_isolated(program, request["isolated_repeats"], output, collective=False)
     output["autotuned"] = autotune_guard.tuned()
     return output
@@ -213,7 +214,7 @@ def _measure_rank(program: program_ir.Program, request: dict[str, Any]) -> dict[
 def _rank_entry(
     *, rank: int, world_size: int, programs: list[program_ir.Program], request: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    """一个 rank 的进程；每个 rank 都返回全组的结果。"""
+    """One rank's process; every rank returns the whole group's results."""
     from profiling.program_exec import group
 
     member = group.start(rank, world_size)
@@ -236,11 +237,11 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
     else:
         from profiling.runners.comm._launcher import TorchMpLauncher
 
-        # gloo 做同步，nccl 做 GPU 通信；和注册的 all-reduce runner 一样。
+        # gloo to synchronize, nccl for GPU communication, like the registered all-reduce runner.
         launcher = TorchMpLauncher(len(programs), backend="cpu:gloo,cuda:nccl")
         ranks = launcher.run(_rank_entry, programs=programs, request=request)
         if request["mode"] == "layer":
-            # 通信的 runner 自己起一组进程，所以在各 rank 退出之后量；一次的结果给所有 rank。
+            # Collective runners start their own processes: run once after the ranks exit, for all.
             _measure_isolated(programs[0], request["isolated_repeats"], ranks[0], collective=True)
             for program, output in zip(programs[1:], ranks[1:], strict=True):
                 _copy_collectives(program, ranks[0], output)

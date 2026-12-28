@@ -1,18 +1,18 @@
-//! vLLM 的 ShardQ（`attention_config.sparse_mla_shard_q`）：稀疏 MLA 的 prefill query 按 token 而不是按头分给 TP 组。
-//! 这里是部署规则：哪些迭代走它、一个 rank 分到哪些行。GLM-5.3-Flash 和 Kimi K3.1 共用。
+//! vLLM's ShardQ (`attention_config.sparse_mla_shard_q`): sparse MLA's prefill queries are split over the TP group by token, not head.
+//! This file has the deployment rules: which iterations use it and which rows a rank gets. GLM-5.3-Flash and Kimi K3.1 share it.
 //!
-//! 出处（vLLM 5629b2614）：`v1/attention/ops/shardq.py` 的 `build_shardq_split`、`zigzag_split`。Kimi 的参考引擎 c5db9bd35 里这两个函数逐行相同。
+//! Source (vLLM 5629b2614): `build_shardq_split` and `zigzag_split` in `v1/attention/ops/shardq.py`, the same in Kimi's engine c5db9bd35.
 
 use crate::unison::batch::{BatchPredicate, IterationBatch, RowCountSource};
 
-/// `attention_config.sparse_mla_shard_q_min_tokens` 的默认值。
+/// Default of `attention_config.sparse_mla_shard_q_min_tokens`.
 pub const DEFAULT_MIN_PREFILL_TOKENS: u32 = 1024;
 
-/// 一个 rank 分到的 prefill 块（[`QueryShardRule::rank_share`]），没有 decode 请求。
+/// The prefill chunks one rank gets ([`QueryShardRule::rank_share`]), without decode requests.
 pub const PREFILL_SHARE: &str = "prefill_share";
-/// 一个 rank 分到的 prefill 行数；不走 ShardQ 的迭代是全部 prefill 行。
+/// Prefill rows one rank gets; all prefill rows when the iteration does not use ShardQ.
 pub const SHARED_PREFILL_ROWS: RowCountSource = RowCountSource::Named("shared_prefill_rows");
-/// 全部 decode 行，后面接这个 rank 分到的 prefill 行。
+/// All decode rows, then the prefill rows this rank gets.
 pub const DECODE_AND_SHARED_ROWS: RowCountSource = RowCountSource::Named("decode_and_shared_rows");
 
 /// Row counts every batch gets from [`QueryShardRule::attach_share_and_rows`].
@@ -20,7 +20,7 @@ pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[SHARED_PREFILL_ROWS, DECODE
 
 const SHARD_Q: &str = "shard_q";
 
-/// 这一迭代的 prefill query 按 token 重新分片。
+/// This iteration reshards its prefill queries by token.
 pub fn shard_q() -> BatchPredicate {
     BatchPredicate::flag(SHARD_Q)
 }
@@ -29,25 +29,25 @@ pub fn shard_q() -> BatchPredicate {
 pub struct QueryShardRule {
     pub tp_size: u32,
     pub index_topk: u32,
-    /// `attention_config.sparse_mla_shard_q_min_tokens`。
+    /// `attention_config.sparse_mla_shard_q_min_tokens`.
     pub min_prefill_tokens: u32,
-    /// 这一步不超过这么多行的请求算 decode，不分片也不计入行数：1 + num_speculative_tokens。引擎把它们排在 prefill 之前
-    /// （V2 model runner 的 `sort_batch_req_ids` 按行数排），`split_decodes_and_prefills` 只看行数，不看请求有没有前文。
+    /// A request with at most this many rows in the step is a decode, neither sharded nor counted: 1 + num_speculative_tokens. The engine
+    /// sorts them before the prefills (by rows, V2 model runner `sort_batch_req_ids`); `split_decodes_and_prefills` looks at rows only.
     pub max_decode_rows: u32,
 }
 
-/// 一个 rank 分到的一段连续的 prefill 行。
+/// Consecutive prefill rows one rank gets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ShardedRows {
-    /// 第几个 prefill 请求。
+    /// Index of the prefill request.
     pub request: u32,
-    /// 从这一迭代的第一个 prefill 行数起。
+    /// Counted from the iteration's first prefill row.
     pub first_row: u32,
     pub rows: u32,
 }
 
 impl QueryShardRule {
-    /// prefill 行够多、有 prefill 请求的上下文超过 top-k、每个 rank 至少分到一行。prefill_chunk_pairs 是 (前文, 这一步的行数)。
+    /// Enough prefill rows, a prefill context longer than top-k, and at least one row per rank. Pairs are (prefix, rows now).
     pub fn applies(&self, prefill_chunk_pairs: &[(u32, u32)]) -> bool {
         let prefills: Vec<(u32, u32)> = prefill_chunk_pairs.iter().copied().filter(|&(_, appended_tokens)| !self.runs_as_decode(appended_tokens)).collect();
         self.tp_size > 1
@@ -65,8 +65,9 @@ impl QueryShardRule {
         2 * self.tp_size
     }
 
-    /// 每个 rank 真正分到的行，按行号升序：每个请求的 len 行切成 2·tp 块，第 b 块是 [⌊b·len/2tp⌋, ⌊(b+1)·len/2tp⌋)，归第 min(b, 2tp−1−b) 个 rank。
-    /// 空块和当 decode 跑的请求（[`Self::runs_as_decode`]）不列；first_row 只数其余的请求。
+    /// The rows each rank really gets, in ascending order: a request's `len` rows are cut into 2·tp blocks, block b is [⌊b·len/2tp⌋,
+    /// ⌊(b+1)·len/2tp⌋) and goes to rank min(b, 2tp−1−b). Empty blocks and requests that run as decodes ([`Self::runs_as_decode`]) are left
+    /// out, also of first_row.
     pub fn rows_by_rank(&self, prefill_chunk_pairs: &[(u32, u32)]) -> Vec<Vec<ShardedRows>> {
         let blocks = self.blocks_per_request();
         let mut ranks = vec![Vec::new(); self.tp_size as usize];
@@ -85,8 +86,9 @@ impl QueryShardRule {
         ranks
     }
 
-    /// 一个 rank 分到的 prefill 块；sharded 为假时是全部 prefill 块。每块的 query 按 zigzag 分给各 rank，平均因果跨度不变
-    /// （`上下文 − append/2`），所以一个 rank 的那份等价于 `q' = ceil(append / tp)` 个 query、结尾在 `上下文 − append/2 + q'/2` 的一块。
+    /// The prefill chunks one rank gets; all of them when `sharded` is false. Zigzag keeps a chunk's mean causal span
+    /// (`context − append/2`), so a rank's share equals one chunk of `q' = ceil(append / tp)` queries that ends at
+    /// `context − append/2 + q'/2`.
     pub fn rank_share(&self, batch: &IterationBatch, sharded: bool) -> IterationBatch {
         let prefill_chunk_pairs: Vec<(u32, u32)> = batch.prefill_chunk_pairs.iter()
             .map(|&(prefix_tokens, appended_tokens)| {
@@ -104,7 +106,7 @@ impl QueryShardRule {
         IterationBatch { token_count, padded_token_count: token_count, request_count: batch.request_count, prefill_chunk_pairs, ..Default::default() }
     }
 
-    /// 把这一迭代走不走 ShardQ（[`shard_q`]）和一个 rank 的那份（[`PREFILL_SHARE`]）加进批次。
+    /// Adds to the batch whether the iteration uses ShardQ ([`shard_q`]) and one rank's share ([`PREFILL_SHARE`]).
     pub fn attach_share(&self, batch: IterationBatch) -> IterationBatch {
         let sharded = self.applies(&batch.prefill_chunk_pairs);
         let share = self.rank_share(&batch, sharded);
@@ -112,7 +114,7 @@ impl QueryShardRule {
         IterationBatch { query_shard: sharded.then_some(*self), ..batch }
     }
 
-    /// [`Self::attach_share`]，另外给出按行数写 shape 要的 [`SHARED_PREFILL_ROWS`] 和 [`DECODE_AND_SHARED_ROWS`]。
+    /// [`Self::attach_share`], plus [`SHARED_PREFILL_ROWS`] and [`DECODE_AND_SHARED_ROWS`] for shapes written in rows.
     pub fn attach_share_and_rows(&self, batch: IterationBatch) -> IterationBatch {
         let decode_rows = batch.decode_row_count();
         let batch = self.attach_share(batch);
@@ -165,7 +167,7 @@ mod tests {
             decode_requests: vec![DecodeRequest::single(3000); decode_requests], ..Default::default() }
     }
 
-    /// 引擎 `zigzag_split` 的写法：逐行算它在哪一块。
+    /// As the engine's `zigzag_split` computes it: the block of each row.
     fn engine_owners(chunk_rows: &[u32], tp_size: u32) -> Vec<u32> {
         chunk_rows.iter()
             .flat_map(|&rows| (0..rows).map(move |position| {
@@ -188,16 +190,17 @@ mod tests {
         assert!(!QueryShardRule { min_prefill_tokens: 2049, ..RULE }.applies(&[(2048, 2048)]));
     }
 
-    /// 全部块都短于 2·tp 行时，看的是有没有 rank 一行也分不到：TP4 的 4、6、7 行每个 rank 都有，5 行缺第 2 个 rank，2、3 行缺更多。
+    /// With every chunk shorter than 2·tp rows, what counts is whether some rank gets no row: at TP4, chunks of 4, 6 and 7 rows reach every
+    /// rank, 5 rows miss rank 2, and 2 or 3 rows miss more.
     #[test]
     fn short_chunks_apply_when_every_rank_owns_a_row() {
         let chunks = |rows: u32| vec![(3000, rows); 1024_u32.div_ceil(rows) as usize];
         for (rows, expected) in [(2, false), (3, false), (4, true), (5, false), (6, true), (7, true), (8, true)] {
             assert_eq!(RULE.applies(&chunks(rows)), expected, "{rows} 行");
         }
-        // 合计刚好 1024 行和少一块。
+        // Exactly 1024 rows in total, and one chunk less.
         assert!(RULE.applies(&vec![(3000, 4); 256]) && !RULE.applies(&vec![(3000, 4); 255]));
-        // 别的块给那个 rank 补上一行。
+        // Another chunk gives that rank a row.
         assert!(RULE.applies(&[chunks(5), vec![(3000, 4)]].concat()));
     }
 
@@ -218,14 +221,14 @@ mod tests {
         }
     }
 
-    /// 行数不超过 max_decode_rows 的请求在引擎里算 decode：不计入 prefill 行数，它的长上下文也不算。
+    /// Requests with at most max_decode_rows rows are decodes in the engine: neither their rows nor their long contexts count.
     #[test]
     fn requests_short_enough_to_decode_do_not_count() {
         assert!(!RULE.applies(&[(5000, 1), (2048, 1023)]), "1023 + 1 行的续接");
         assert!(!RULE.applies(&[(2048, 1023), (0, 1)]), "1 个 token 的新请求也一样");
         assert!(!RULE.applies(&[(5000, 1), (0, 2048)]), "只有那个续接的上下文超过 top-k");
         assert!(RULE.applies(&[(5000, 1), (2048, 1024)]));
-        // 7 个 draft token：8 行以内算 decode。
+        // 7 draft tokens: up to 8 rows is a decode.
         let speculative = QueryShardRule { max_decode_rows: 8, ..RULE };
         assert!(!speculative.applies(&[(3000, 8); 256]) && speculative.applies(&[(3000, 9); 256]));
         assert!(!speculative.applies(&[(5000, 8), (2048, 1016)]));
@@ -250,7 +253,7 @@ mod tests {
     fn a_share_keeps_the_mean_causal_span() {
         let sharded = RULE.attach_share_and_rows(batch(vec![(2048, 2048), (100, 10)], 64));
         assert!(shard_q().is_met(&sharded));
-        // 512 行，位置平均值 2048 + 1024：和整块相同。
+        // 512 rows with mean position 2048 + 1024, the same as the whole chunk.
         assert_eq!(sharded.step(crate::unison::batch::BatchStep::Named(PREFILL_SHARE)).prefill_chunk_pairs, [(2816, 512), (103, 3)]);
         assert_eq!((sharded.resolve_row_count(SHARED_PREFILL_ROWS), sharded.resolve_row_count(DECODE_AND_SHARED_ROWS)), (515, 579));
         let whole = RULE.attach_share_and_rows(batch(vec![(0, 2000)], 3));

@@ -1,17 +1,17 @@
-//! 导出 GLM-5.3-Flash 训练模型在 profile.db 里缺的 kernel spec（`kernel-profile fill --work` 的工作清单），不测。
+//! Exports the kernel specs of the GLM-5.3-Flash training model that profile.db lacks, as a work list for `kernel-profile fill --work`.
+//! Measures nothing.
 //!
-//! 和 `tests.rs::dry_run_lists_missing_profile_rows` 同样的走法（每个不同的 op 单独 build，Python 没注册的单列），区别是
-//! 打开 Python 侧的 collector（`begin_collect` / `issue_collected`），`VIBESIM_COLLECT_EXPORT` 让 `issue_collected` 把缺的
-//! spec 写成工作清单而不是测量。节点内的多卡 kind（all_gather、reduce_scatter、moe_alltoall 等，最多一个节点 8 卡）留在
-//! 清单里；单节点集群测不了的从清单里去掉：跨节点的 `p2p_inter`，以及组大于一个节点的集合通信（梯度范数的 64 卡
-//! `all_reduce`）。
+//! Like `tests.rs::dry_run_lists_missing_profile_rows` it builds each distinct op separately and lists the ones Python has not registered.
+//! It also turns on the Python collector (`begin_collect` / `issue_collected`): `VIBESIM_COLLECT_EXPORT` makes `issue_collected` write the
+//! missing specs to a work list instead of measuring them. Multi-GPU kinds within a node (all_gather, reduce_scatter, moe_alltoall, ...; at
+//! most 8 GPUs) stay in the list. Specs a single-node cluster cannot measure are dropped: `p2p_inter` across nodes, and collectives whose
+//! group is larger than a node (the 64-GPU `all_reduce` of the gradient norm).
 //!
 //! ```text
 //! VIBESIM_COLLECT_EXPORT=$TMPDIR/unison-profile/work.json PYTHONPATH=<worktree> \
 //!   cargo test --lib glm53_flash_train::profile_fill -- --ignored --nocapture
 //! ```
-//!
-//! 再按 run-gpu-job 用 8 卡整节点跑 `kernel-profile fill --work <清单>`。
+//! Then run `kernel-profile fill --work <list>` on a whole 8-GPU node, following run-gpu-job.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -24,10 +24,10 @@ use crate::unison::compile::LayerFolding;
 const EXPERT_GRIDS: [(u32, u32); 2] = [(4, 16), (8, 8)];
 const SEQUENCE_LENGTHS: [u32; 2] = [131072, 262144];
 
-/// 一个节点的 GPU 数：组更大的集合通信单节点测不了。
+/// GPUs in a node: collectives over a larger group cannot be measured on one node.
 const GPUS_PER_NODE: u64 = 8;
 
-/// 单节点测不了的 spec：跨节点的 p2p_inter（另一个节点上的 GPU），以及 num_gpus / ep_size 大于一个节点的。
+/// Specs one node cannot measure: p2p_inter (its peer GPU is on another node), and num_gpus / ep_size larger than a node.
 fn needs_more_than_one_node(kernel_kind: &str, spec: &serde_json::Value) -> bool {
     if kernel_kind == "p2p_inter" {
         return true;
@@ -36,7 +36,7 @@ fn needs_more_than_one_node(kernel_kind: &str, spec: &serde_json::Value) -> bool
     group_size > GPUS_PER_NODE
 }
 
-/// 导出用模型自己的部署默认表（backend 已换成实测过的实现，见 `model.rs` 的 `backend_defaults()`）。
+/// The model's own deployment defaults (measured backends, see `backend_defaults()` in `model.rs`).
 fn backend_defaults_for_profile_fill() -> BackendDefaults {
     super::model::backend_defaults_for_tests()
 }
@@ -46,7 +46,7 @@ fn model_cfg() -> Glm53FlashModelCfg {
     Glm53FlashModelCfg::from_json(&path).unwrap()
 }
 
-/// 和 `tests.rs` 的部署相同：64 张 B200，稠密网格 (8, 1, 8)，专家网格由参数给。
+/// The deployment of `tests.rs`: 64 B200, dense grid (8, 1, 8), expert grid from the arguments.
 fn deployment(expert_fsdp_size: u32, expert_parallel_size: u32, sequence_length: u32) -> Glm53FlashTrainDeployment {
     Glm53FlashTrainDeployment {
         gpu_name: "NVIDIA B200".into(),
@@ -63,8 +63,8 @@ fn deployment(expert_fsdp_size: u32, expert_parallel_size: u32, sequence_length:
     }
 }
 
-/// 去掉工作清单里单节点测不了的 spec（见 [`needs_more_than_one_node`]），返回去掉的 (kind, spec 数)；
-/// spec 全被去掉的 unit 整个删掉。
+/// Drops the specs one node cannot measure (see [`needs_more_than_one_node`]) from the work list and returns the dropped
+/// (kind, spec count); a unit with no spec left is removed.
 fn drop_multi_node_specs(work_path: &Path) -> Vec<(String, usize)> {
     let text = std::fs::read_to_string(work_path).unwrap();
     let mut document: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -87,13 +87,13 @@ fn drop_multi_node_specs(work_path: &Path) -> Vec<(String, usize)> {
 #[test]
 #[ignore = "需要 Python perf_api 和 VIBESIM_COLLECT_EXPORT（写工作清单，不测）：见模块注释"]
 fn export_missing_profile_work() {
-    // 没设时不跑：否则 issue_collected 会直接测量。`--include-ignored` 跑全套时走这里。
+    // Do not run when unset: issue_collected would then measure. A full run with `--include-ignored` gets here.
     let Ok(work_path) = std::env::var("VIBESIM_COLLECT_EXPORT") else {
         println!("没设 VIBESIM_COLLECT_EXPORT，跳过导出（见模块注释）");
         return;
     };
     let work_path = Path::new(&work_path);
-    // write_units 是追加的：从空清单开始。
+    // write_units appends: start from an empty list.
     let _ = std::fs::remove_file(work_path);
 
     let structure_bridge = PerfApiBridge::structure_only();
@@ -108,7 +108,7 @@ fn export_missing_profile_work() {
             let model = build("glm53_train".to_string(), &model_cfg(), &deployment(expert_fsdp_size, expert_parallel_size, sequence_length),
                 LayerFolding::AllIdentical, &structure_bridge)
                 .unwrap_or_else(|error| panic!("({expert_fsdp_size}, {expert_parallel_size}) 序列 {sequence_length} 构建失败：{error:?}"));
-            // recording 含 forward / backward / optimizer / train_step 四个程序的全部调用。
+            // The recording holds every call of the forward / backward / optimizer / train_step programs.
             for call in &model.recording().calls {
                 let Some(op_description) = &call.op_description else { continue };
                 if !seen_fold_keys.insert(op_description.fold_key()) {

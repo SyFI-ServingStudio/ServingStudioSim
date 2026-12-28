@@ -1,5 +1,6 @@
-//! 投机的一步在 forward 之外的小发射（元数据、索引、采样和 draft 的记账）。没有各自的 L1 kernel，按读写字节计价；
-//! 每项是 (名字, 连续几次, 行数, 每行读的字节, 每行写的字节)。字节数出自两个引擎的源码，和原 arch 的表相同。
+//! Small launches of a speculative step outside the forward, priced by bytes: (name, launches, rows, bytes read / written per row).
+//! vLLM: fork MRV2 call sites, `logs/20261106_0_dsv41_dspark_capture`. DeepInfer a679bb8 + CPU-Engram patches: `layers/sampler.py`,
+//! `models/mtp/dflash.py` (in `model_executor/`), Slurm job 24554 (`logs/20261120_0_deepinfer_decode_nsys`).
 
 use crate::unison::model::deepseek_v41::config::{DeepseekV41ModelCfg, KV_BLOCK_SIZE, SWA_BLOCK_SIZE};
 use crate::timing::bridge::DType;
@@ -22,7 +23,6 @@ const DRAFT_REQUESTS: RowCountSource = RowCountSource::Requests;
 
 type Launch = (&'static str, u32, RowCountSource, u32, u32);
 
-/// 依次发射；没有行的跳过。
 pub fn launch(phase: &str, launches: &[Launch]) {
     for &(local, count, rows, reads, writes) in launches.iter().filter(|(_, count, ..)| *count > 0) {
         let name = format!("{phase}.{local}");
@@ -35,13 +35,13 @@ pub fn launch(phase: &str, launches: &[Launch]) {
     }
 }
 
-/// 不同的压缩比有几种；`compressed_only` 时只数大于 1 的。
+/// How many distinct compression ratios there are; `compressed_only` counts only those above 1.
 fn distinct_ratios(model: &DeepseekV41ModelCfg, layers: &[u32], compressed_only: bool) -> u32 {
     let ratios: std::collections::BTreeSet<u32> = layers.iter().map(|&layer| model.compress_ratios[layer as usize]).filter(|&ratio| !compressed_only || ratio > 1).collect();
     ratios.len() as u32
 }
 
-/// vLLM 的一步：模型前的元数据、forward 里的填充、采样、draft 的输入输出、收尾。
+/// A vLLM step: metadata before the model, fills in the forward, sampling, the draft's inputs and outputs, bookkeeping.
 pub fn vllm(geometry: &Geometry, groups: &DraftGroups, draft_tokens: u32) {
     let model = &geometry.model;
     let window = model.sliding_window;
@@ -50,7 +50,7 @@ pub fn vllm(geometry: &Geometry, groups: &DraftGroups, draft_tokens: u32) {
     let index_table = geometry.max_model_len.div_ceil(KV_BLOCK_SIZE);
     let index_specs = distinct_ratios(model, &model.index_source_layer_ids, false);
     let compressed_builders = distinct_ratios(model, &model.kv_source_layer_ids, true) + distinct_ratios(model, &model.index_source_layer_ids, true);
-    // TP 时 logits 收齐之后另拷一份。
+    // Under TP the gathered logits are copied once more.
     let gathers = u32::from(geometry.tensor_parallel.rank_count > 1);
     let (logits, hidden) = (BF16 * model.vocab_size, BF16 * model.hidden_size);
     let window_blocks = I32 * window.div_ceil(SWA_BLOCK_SIZE);
@@ -90,7 +90,7 @@ pub fn vllm(geometry: &Geometry, groups: &DraftGroups, draft_tokens: u32) {
     launch("plumbing.bookkeep", &[("post_update", 1, STEP_REQUESTS, verify * I64 + I64, verify * I32 + 2 * I64)]);
 }
 
-/// DeepInfer 的一步。draft 的 embedding 由 forward 自己写，不在这里。
+/// A DeepInfer step. The draft's embedding is not here: its forward records it.
 pub fn deepinfer(geometry: &Geometry, page_tokens: u32, sampler: &DeepInferSampler, draft_layers: u32, draft_tokens: u32, markov_rank: u32) {
     let model = &geometry.model;
     let hidden = BF16 * model.hidden_size;

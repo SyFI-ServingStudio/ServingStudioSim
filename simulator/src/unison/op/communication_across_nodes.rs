@@ -1,20 +1,20 @@
-//! 跨节点的集合通信：都用 L1 `p2p_inter`（两块不同节点的 GPU 之间一次 send / recv，经网卡）的实测曲线，在 L2 组合计价。
+//! Cross-node collectives, priced in L2 from the measured curve of L1 `p2p_inter` (one send / recv between GPUs on two nodes, via the NIC).
 //!
-//! 为什么不用 L1 `all_gather` / `reduce_scatter` / `all_reduce` / `moe_alltoall`：profile.db 里跨节点（fabric infiniband）
-//! 只有 `p2p_inter` 的行（NVIDIA H200，nccl，1 KB–256 MB，大消息约 48.7 GB/s，即 400G 网卡），没有跨节点的集合通信行。
-//! 所以这里把集合通信拆成点对点的步数：
-//! - ring all-gather / reduce-scatter，组大小 N：N−1 步，每步每块 GPU 向下一块发 消息/N、从上一块收 消息/N（同时进行，
-//!   网卡全双工）。时间 = (N−1) × p2p(消息/N)。reduce-scatter 每步的加法不计（显存带宽上远快于网卡）；
-//! - ring all-reduce = reduce-scatter + all-gather：2(N−1) 步，时间 = 2(N−1) × p2p(消息/N)；
-//! - EP 的 all-to-all 跨节点部分：见 [`moe_alltoall_across_nodes`]。
+//! Why not L1 `all_gather` / `reduce_scatter` / `all_reduce` / `moe_alltoall`: the only cross-node (fabric infiniband) rows in profile.db
+//! are `p2p_inter` (NVIDIA H200, nccl, 1 KB–256 MB, about 48.7 GB/s for large messages, i.e. a 400G NIC); there are none for collectives.
+//! So collectives are broken into point-to-point steps here:
+//! - ring all-gather / reduce-scatter, group size N: N−1 steps, each GPU sending message/N to the next while receiving message/N from the
+//!   previous (the NIC is full duplex). Time = (N−1) × p2p(message/N). Reduce-scatter's adds are not priced (memory far outruns the NIC);
+//! - ring all-reduce = reduce-scatter + all-gather: 2(N−1) steps, time = 2(N−1) × p2p(message/N);
+//! - the cross-node part of EP all-to-all: see [`moe_alltoall_across_nodes`].
 //!
-//! cost tree 的形状：ring 是 `Scale{步数}` 包一个 `p2p_inter` leaf（leaf 是一步的时间）。
+//! Cost tree: a ring is `Scale{steps}` around one `p2p_inter` leaf (the leaf is the time of one step).
 //!
-//! 每块 GPU 有自己的网卡（DGX B200：8 × 400G），同一节点的 8 块 GPU 各跑各的 ring，互不分带宽，所以用单对 GPU 的
-//! p2p 曲线。
+//! Every GPU has its own NIC (DGX B200: 8 × 400G), and the 8 GPUs of a node each run their own ring without sharing bandwidth, so the
+//! single-pair p2p curve applies.
 //!
-//! GPU 型号：p2p_inter 的 config 的 `gpu_name` 取部署参数 `cross_node_profile_gpu`（默认 "NVIDIA H200"），不是部署的
-//! GPU。跨节点的时间受网卡限制，GPU 型号不影响；B200 上实测之后改回部署的 GPU。
+//! GPU model: the p2p_inter config's `gpu_name` is the deployment parameter `cross_node_profile_gpu` (default "NVIDIA H200"), not the
+//! deployment's GPU. Cross-node time is NIC-bound, so the GPU does not matter; switch to the deployment's GPU once B200 is measured.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::moe_alltoall::MoeAlltoallDirection;
@@ -29,10 +29,10 @@ use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::moe_train::ExpertParallelTraining;
 use crate::unison::op::{eval_atomic_op, BuiltOp, CommunicationGroup, OpDescription};
 
-/// 部署没给时 p2p_inter 查哪块 GPU 的曲线：profile.db 里只有 H200 的跨节点行。
+/// Which GPU's p2p_inter curve to use when the deployment gives none: only H200 has cross-node rows in profile.db.
 pub const DEFAULT_CROSS_NODE_PROFILE_GPU: &str = "NVIDIA H200";
 
-/// 常数 shape 的字节数（每一维都必须是常数）。同 communication.rs 的 `fixed_bytes`（重复优于抽象）。
+/// Bytes of a constant shape (every dimension must be constant). Same as `fixed_bytes` in communication.rs (repetition over abstraction).
 fn fixed_bytes(name: &str, shape: &[Extent], dtype: DType) -> u64 {
     let elements: u64 = shape.iter().map(|extent| match extent {
         Extent::Fixed(dim) => u64::from(dim.get()),
@@ -46,11 +46,11 @@ fn p2p_inter_config(group: CommunicationGroup, cross_node_profile_gpu: &str) -> 
     P2pInterKernelConfig { backends: Vec::new(), gpu_name: cross_node_profile_gpu.to_string(), fabric: group.fabric }
 }
 
-// ───────────────────────── ring：all-gather / reduce-scatter / all-reduce ─────────────────────────
+// ───────────────────────── ring: all-gather / reduce-scatter / all-reduce ─────────────────────────
 
-/// FSDP 的参数 all-gather，组跨节点：值的语义同 [`all_gather_parameters`](crate::unison::op::all_gather_parameters)
-/// （shards 里每个 (分片参数, 完整 shape)，输出各自的完整权重，按 shards 的顺序返回）。
-/// 计价：ring，消息 = 全部完整权重的字节之和，时间 = (N−1) × p2p_inter(消息 / N)。
+/// FSDP parameter all-gather with the group across nodes. Values as in [`all_gather_parameters`](crate::unison::op::all_gather_parameters)
+/// (shards holds (sharded parameter, full shape); returns the full weights in shards order).
+/// Priced as a ring: message = the sum of all full weights' bytes, time = (N−1) × p2p_inter(message / N).
 pub fn all_gather_parameters_across_nodes(name: &str, shards: &[(Tensor, Vec<Dim>)], group: CommunicationGroup, cross_node_profile_gpu: &str)
     -> Vec<Tensor> {
     assert!(!shards.is_empty(), "{name}: 至少一个分片");
@@ -75,9 +75,9 @@ pub fn all_gather_parameters_across_nodes(name: &str, shards: &[(Tensor, Vec<Dim
     dsl::record_op(name, Box::new(op_description), reads, outputs, vec![])
 }
 
-/// FSDP 的梯度 reduce-scatter，组跨节点：值的语义同 [`reduce_scatter_gradients`](crate::unison::op::reduce_scatter_gradients)
-/// （full_gradients[i] 求和后本 rank 的一段累加进 shards[i] 的常驻 fp32 梯度缓冲）。
-/// 计价：ring，消息 = 全部完整 fp32 梯度的字节之和，时间 = (N−1) × p2p_inter(消息 / N)；每步的加法不计。
+/// FSDP gradient reduce-scatter, group across nodes. Values as in [`reduce_scatter_gradients`](crate::unison::op::reduce_scatter_gradients)
+/// (this rank's part of the summed full_gradients[i] is added into shards[i]'s resident fp32 gradient buffer).
+/// Priced as a ring: message = the sum of all full fp32 gradients' bytes, time = (N−1) × p2p_inter(message / N); the adds are not priced.
 pub fn reduce_scatter_gradients_across_nodes(name: &str, full_gradients: &[Tensor], shards: &[Tensor], group: CommunicationGroup,
     cross_node_profile_gpu: &str) {
     assert_eq!(full_gradients.len(), shards.len(), "{name}: 每个分片一个完整梯度");
@@ -104,10 +104,10 @@ pub fn reduce_scatter_gradients_across_nodes(name: &str, full_gradients: &[Tenso
     dsl::record_op(name, Box::new(op_description), reads, vec![], writes);
 }
 
-/// 跨副本的梯度 all-reduce（HSDP 的 replicate 维），组跨节点：值的语义同
-/// [`all_reduce_gradients`](crate::unison::op::all_reduce_gradients)（这些常驻 fp32 梯度缓冲原地求和）。
-/// 计价：ring all-reduce（reduce-scatter + all-gather），消息 = 缓冲的字节之和，时间 = 2(N−1) × p2p_inter(消息 / N)。
-/// 组只有一个 rank 时不发射 kernel。
+/// Gradient all-reduce across replicas (HSDP's replicate dimension) with the group across nodes. Values as in
+/// [`all_reduce_gradients`](crate::unison::op::all_reduce_gradients) (sums these resident fp32 gradient buffers in place). Priced as a ring
+/// all-reduce (reduce-scatter + all-gather): message = the sum of the buffers' bytes, time = 2(N−1) × p2p_inter(message / N). With one rank
+/// it launches no kernel.
 pub fn all_reduce_gradients_across_nodes(name: &str, gradient_buffers: &[Tensor], group: CommunicationGroup, cross_node_profile_gpu: &str) {
     if group.rank_count == 1 {
         return;
@@ -125,9 +125,9 @@ pub fn all_reduce_gradients_across_nodes(name: &str, gradient_buffers: &[Tensor]
     dsl::record_op(name, Box::new(op_description), gradient_buffers.to_vec(), vec![], gradient_buffers.to_vec());
 }
 
-/// ring 上的一个集合通信：step_count 步，每步一次 bytes_per_step 字节的 p2p_inter。
+/// One collective on a ring: step_count steps, each one p2p_inter of bytes_per_step bytes.
 struct RingOverP2pInterOpDescription {
-    /// 只用于折叠键和描述："all_gather"、"reduce_scatter"、"all_reduce"。
+    /// Used only in the fold key and the description: "all_gather", "reduce_scatter", "all_reduce".
     collective: &'static str,
     config: P2pInterKernelConfig,
     step_count: u32,
@@ -154,7 +154,7 @@ struct BuiltRingOverP2pInterOp {
 }
 
 impl BuiltOp for BuiltRingOverP2pInterOp {
-    /// 一个 leaf（一步的 p2p），外面乘步数。
+    /// One leaf (the p2p of one step) times the step count.
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         let step = builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config());
         CostNode::Scale { n: self.step_count, child: Box::new(step) }
@@ -164,32 +164,32 @@ impl BuiltOp for BuiltRingOverP2pInterOp {
     }
 }
 
-// ───────────────────────── EP 的 all-to-all，组跨节点 ─────────────────────────
+// ───────────────────────── EP all-to-all with the group across nodes ─────────────────────────
 
-/// EP 组跨节点时的 all-to-all（dispatch / combine）。值的语义同 [`moe_alltoall`](crate::unison::op::moe_train::moe_alltoall)。
+/// All-to-all (dispatch / combine) when the EP group crosses nodes. Values as in
+/// [`moe_alltoall`](crate::unison::op::moe_train::moe_alltoall).
 ///
-/// 按 DeepEP internode 的做法分两段：
-/// 1. 跨节点（RDMA）：每个 token 对每个它要去的远端节点只发一行（按节点去重），发给远端节点上同号的 GPU，走本 GPU
-///    自己的网卡；
-/// 2. 节点内（NVLink）：收到的行由同号 GPU 转发给本节点里真正持有专家的 GPU（本节点的 token 直接走这一段）。
+/// Two segments, as in DeepEP internode:
+/// 1. across nodes (RDMA): each token sends one row to each remote node it needs (deduplicated by node), to the GPU with the same index
+///    there, through this GPU's own NIC;
+/// 2. within the node (NVLink): the same-index GPU forwards received rows to the GPUs holding the experts (local tokens start here).
 ///
-/// combine 是镜像：先在节点内把同一节点上几个专家的输出归成一行（NVLink），再按节点发回（RDMA），字节相同。
+/// Combine is the mirror: first merge the outputs of a node's experts into one row (NVLink), then send it back by node (RDMA); same bytes.
 ///
-/// 跨节点那段每块 GPU 经网卡发出的字节（均匀路由，按节点去重；节点数 G = ep / 每节点 GPU 数，每节点专家数
-/// E_node = 专家数 E / G，top_k = k）：
-///   一个 token 选中某个远端节点的概率 p = 1 − Π_{i=0}^{k−1} (E − E_node − i) / (E − i)（k 个专家无放回地都不在那个节点上
-///   的概率取补），
-///   每 token 平均去的远端节点数 = (G − 1) · p，
-///   字节 B = 本地 token 数 · (G − 1) · p · hidden · 2（bf16）。
-/// 时间 = p2p_inter(B)：发往 G − 1 个远端节点的行都经同一块网卡，按一次发 B 字节算（网卡受限）。
+/// Bytes each GPU sends through its NIC in the cross-node segment (uniform routing, deduplicated by node; node count G = ep / GPUs per
+/// node, experts per node E_node = experts E / G, top_k = k): probability that a token selects a given remote node p = 1 − Π_{i=0}^{k−1} (E
+/// − E_node − i) / (E − i) (complement of all k experts, drawn without replacement, missing that node), mean remote nodes per token = (G −
+/// 1) · p, bytes B = local tokens · (G − 1) · p · hidden · 2 (bf16). Time = p2p_inter(B): rows to all G − 1 remote nodes go through the
+/// same NIC, so they count as one send of B bytes (NIC-bound).
 ///
-/// 节点内那段用现有 L1 `moe_alltoall`（NVLink，ep_size = 每节点 GPU 数，slot_count = E_node）：每块 GPU 转发的行数 =
-/// 本地 token 数 × 每 token 在整个 EP 组里的不同目标 GPU 数（[`ExpertParallelTraining::wire_rows`]：每个 token 到达的每个
-/// 节点上，由同号 GPU 转发给那个节点里被选中的每块 GPU 一行；按对称，每块 GPU 转发的行数等于它自己 token 的全部目标数）。
-/// 近似：转发给自己的那行没有扣掉；`moe_alltoall` 的 fan-out 按 (top_k, E_node) 测，比真实的节点内 fan-out 偏大。
+/// The in-node segment uses L1 `moe_alltoall` (NVLink, ep_size = GPUs per node, slot_count = E_node). Rows each GPU forwards = local tokens
+/// × distinct target GPUs per token in the whole EP group ([`ExpertParallelTraining::wire_rows`]: on each node a token reaches, the
+/// same-index GPU forwards one row to every selected GPU; by symmetry each GPU forwards as many rows as its own tokens have targets).
+/// Approximations: the row a GPU forwards to itself is not subtracted; `moe_alltoall` fan-out is measured at (top_k, E_node), larger than
+/// the real in-node one.
 ///
-/// 两段串行相加（cost tree 是 Sum）。DeepEP internode 实际上两段流水（RDMA 收到一块就开始 NVLink 转发），时间更接近
-/// 两段的较大者；先按串行算，偏保守。
+/// The segments add up in series (Sum in the cost tree). DeepEP internode actually pipelines them (NVLink forwarding starts as soon as an
+/// RDMA chunk arrives), so the real time is closer to the larger of the two; the serial sum is conservative.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_alltoall_across_nodes(name: &str, input: Tensor, routing: Tensor, output_shape: Vec<Extent>, direction: MoeAlltoallDirection,
     expert_parallel: &ExpertParallelTraining, gpus_per_node: u32, cross_node_profile_gpu: &str) -> Tensor {
@@ -222,7 +222,7 @@ pub fn moe_alltoall_across_nodes(name: &str, input: Tensor, routing: Tensor, out
     dsl::record_op(name, Box::new(op_description), vec![input, routing], vec![output], vec![])[0]
 }
 
-/// 每 token 平均去的远端节点数 (G − 1) · p，p 见 [`moe_alltoall_across_nodes`]。
+/// Mean remote nodes per token, (G − 1) · p; for p see [`moe_alltoall_across_nodes`].
 pub fn remote_nodes_per_token(num_experts: u32, experts_per_node: u32, top_k: u32, node_count: u32) -> f64 {
     let mut none_on_node = 1.0_f64;
     for selection in 0..top_k {
@@ -280,7 +280,7 @@ struct BuiltMoeAlltoallAcrossNodesOp {
 }
 
 impl BuiltOp for BuiltMoeAlltoallAcrossNodesOp {
-    /// 两个 leaf 串行：跨节点（p2p_inter）、节点内（moe_alltoall）。
+    /// Two leaves in series: across nodes (p2p_inter), within the node (moe_alltoall).
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         CostNode::Sum(vec![
             builder.leaf(format!("{}.across_nodes", self.name), self.across_nodes.kind(), self.across_nodes.describe_config()),

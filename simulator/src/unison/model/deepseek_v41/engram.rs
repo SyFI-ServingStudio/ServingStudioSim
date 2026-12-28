@@ -1,4 +1,4 @@
-//! Engram：prologue 之后查两张 n-gram 哈希表，查到的条目在两个固定的层前面写进残差流。
+//! Engram: after the prologue, look up two n-gram hash tables; the entries enter the residual stream before two fixed layers.
 
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
@@ -8,11 +8,11 @@ use crate::unison::op::{self, EngramTable, GemmOutput};
 
 use super::attention::{Geometry, ResidualStream, SublayerInput, ROWS};
 
-/// wkv 的输出宽度：每路残差流的 key 加一份 value（checkpoint 里张量的 shape，config 没写）。
+/// Output width of wkv: a key per residual stream plus one value (the tensor's shape in the checkpoint; not in the config).
 const KEY_VALUE_WIDTH: u32 = 25_600;
 const QUANT_BLOCK_SIZE: u32 = 32;
 
-/// 查一层的表：每个 rank 查自己的那几个头。
+/// Looks up one layer's table: each rank looks up its own heads.
 pub fn lookup(layer: u32, geometry: &Geometry, hash_ids: Tensor, table_rows: u64) -> Tensor {
     let model = &geometry.model;
     let table = EngramTable {
@@ -26,7 +26,7 @@ pub fn lookup(layer: u32, geometry: &Geometry, hash_ids: Tensor, table_rows: u64
     op::engram_lookup(&format!("engram.lookup.layer{layer}"), hash_ids, &table)
 }
 
-/// 没有给查表计价的部署：条目由没录的发射写。consumed：后面读不读这些条目。
+/// For deployments that do not price the lookup: an unrecorded launch writes the entries. consumed: whether anything reads them later.
 pub fn fetch_not_priced(layer: u32, geometry: &Geometry, hash_ids: Tensor, consumed: bool) -> Tensor {
     let model = &geometry.model;
     let heads = model.engram_hash_heads / geometry.tensor_parallel.rank_count;
@@ -39,11 +39,11 @@ pub fn fetch_not_priced(layer: u32, geometry: &Geometry, hash_ids: Tensor, consu
         vec![Extent::BatchRows(ROWS), Extent::Fixed(heads.into()), Extent::Fixed(model.engram_head_dim.into())], DType::Bf16, what)
 }
 
-/// 一个 Engram 层里 attention 前面的一块。
+/// The block before attention in an Engram layer.
 pub struct EngramBlock {
     key_value: Tensor,
     norm: Tensor,
-    /// 投影和写回算不算。
+    /// Whether the projection and write-back are priced.
     consumed: bool,
 }
 
@@ -57,7 +57,7 @@ impl EngramBlock {
         }
     }
 
-    /// 写回上一个子层、加上 Engram、再混出 attention 的输入。
+    /// Writes the previous sublayer back, adds Engram, and mixes the attention input.
     pub fn forward(&self, geometry: &Geometry, stream: &mut ResidualStream, entries: Tensor) -> SublayerInput {
         stream.streams = geometry.standalone_post("engram.mhc_post", ROWS, stream);
         let width = self.key_value.last_dim();
@@ -67,7 +67,7 @@ impl EngramBlock {
             local
         } else {
             debug_assert_eq!(geometry.tensor_parallel.fabric, Fabric::Nvlink);
-            // 收齐后是按 rank 排的，再拷成按头排。
+            // The gathered entries are ordered by rank; copy them into head order.
             let gathered = op::all_gather_as_all_reduce("engram.all_gather", local, geometry.tensor_parallel);
             op::row_stream("engram.gather_copy", ROWS, &[gathered], &[("entries", vec![width], gathered.dtype())])[0]
         };

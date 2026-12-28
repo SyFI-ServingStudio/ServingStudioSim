@@ -1,4 +1,4 @@
-"""计时：同镜像孤立、整个程序串行、以及区分缓存影响用的"每段之前清 L2"。只在 worker 里 import。"""
+"""Timing: isolated in the same image, serial, and serial with L2 cleared. Worker only."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from profiling.program_exec.adapters import find_adapter
 from profiling.program_exec.executor import Executor
 from profiling.program_exec.ir import Call, Slot
 
-#: 一段 = (调用在录制里的下标, 段名)。段名见 ``Call.slot_of``。
+#: A segment: (the call's index in the recording, segment name). Names: ``Call.slot_of``.
 SegmentKey = tuple[int, str]
 
 
@@ -33,7 +33,7 @@ def _plain(_call: Call) -> Callable[[str, Callable[[], Any]], Any]:
 
 
 def segment_ms(call: Call, segment: str, records: list[KernelRecord]) -> float:
-    """一段的 kernel 时间，和这个 kind 的 runner 用同一个口径（求和，或重叠只算一次）。"""
+    """Kernel time of a segment, counted as this kind's runner does (sum, or overlap once)."""
     if segment in find_adapter(call.key).interval_union:
         return interval_union_duration_ns(records) / 1e6
     return sum(record.duration_ns for record in records) / 1e6
@@ -42,9 +42,10 @@ def segment_ms(call: Call, segment: str, records: list[KernelRecord]) -> float:
 def capture_segments(
     executor: Executor, profiler: CuptiKernelProfiler, *, clear_l2: bool
 ) -> list[tuple[SegmentKey, KernelRecord]]:
-    """执行一次程序，每段单独捕获（段之间同步）；按发射顺序返回每个 kernel 属于哪一段。
+    """Run once, capture each segment on its own (synchronized in between), and return the segment
+    of every kernel in launch order.
 
-    runner 只计某个 kernel 时（``counted_kernel``），同一段里的其他 kernel 另成一段。
+    When the runner counts only one kernel (``counted_kernel``), the others form their own segment.
     """
     captured: list[tuple[SegmentKey, KernelRecord]] = []
 
@@ -61,7 +62,7 @@ def capture_segments(
 
             def measured() -> None:
                 if collective:
-                    # 各 rank 同时开始，时间里才不含等别的 rank 做完前一段。
+                    # Start all ranks together, so the time excludes waiting for their last segment.
                     tp_group.barrier()
                 results.append(launch())
 
@@ -111,10 +112,10 @@ def measure_segments(
 
 
 class _GpuStall:
-    """多 rank 时先占住 GPU，等 host 把整段都排进队列再放行。
+    """With several ranks, block the GPU until the host has queued the whole segment.
 
-    不这样做，kernel 很短的批次里 GPU 一直在等 host；各 rank 的 host 快慢不一，先到的 all-reduce
-    就把别的 rank 的发射延迟也算进自己的时间。
+    Otherwise a batch of short kernels keeps the GPU waiting for the host. Hosts differ in speed, so
+    the first all-reduce to arrive would count the other ranks' launch delay as its own time.
     """
 
     SIZE = 8192
@@ -127,7 +128,7 @@ class _GpuStall:
         torch.cuda.synchronize()
         stall_s = self._seconds(self)
         run_s = self._seconds(lambda: [executor.run(_plain) for _ in range(repeats)])
-        # run_s 不小于 host 发射这几遍的时间；各 rank 用同一个次数，取最大的。
+        # run_s bounds the host's launch time for these runs; all ranks use the largest count.
         needed = math.ceil(1.5 * run_s / stall_s)
         group = tp_group.current()
         self._count = needed if group is None else max(group.gather(needed))
@@ -157,11 +158,11 @@ def measure_serial(
     captures: int,
     repeats: int,
 ) -> tuple[dict[SegmentKey, dict[str, float]], dict[str, Any]]:
-    """连续执行程序：每次捕获里背靠背 ``repeats`` 遍，各 rank 同时开始。
+    """Run the program back to back, ``repeats`` times per capture, all ranks starting together.
 
-    丢掉第一遍（host 还没跑到 GPU 前面）。多 rank 时先用 ``_GpuStall`` 占住 GPU，它的 kernel 不计。
-
-    按 ``expected``（每个 kernel 属于哪段、叫什么，逐段捕获得到）把记录切给各段，名字对不上就报错。
+    The first run is dropped (the host is not ahead of the GPU yet). With several ranks,
+    ``_GpuStall`` blocks the GPU first; its kernels do not count. ``expected`` (each kernel's
+    segment and name, from the per-segment capture) splits the records; a name mismatch is an error.
     """
     calls = {call.index: call for call, _ in executor.launches}
     names = Counter(name for _, name in expected)
@@ -202,8 +203,8 @@ def measure_serial(
                 sum(segment_ms(calls[k[0]], k[1], g) for k, g in split.items())
             )
             totals["gpu_active"].append(interval_union_duration_ns(window) / 1e6)
-            # 从这一遍的第一个 kernel 开始，到下一遍的第一个，含 kernel 之间的空隙；
-            # 最后一遍没有下一遍，不计。
+            # From this run's first kernel to the next run's first, gaps between kernels included;
+            # the last run has no next one and is skipped.
             following = (
                 records[(repeat + 1) * len(expected)].start_ns if repeat + 1 < repeats else None
             )
@@ -221,8 +222,8 @@ def warm_up(executor: Executor, runs: int) -> None:
 
 
 def measure_isolated(slot: Slot, known: dict[str, float]) -> float:
-    """注册表里的 runner 在同一进程里量同样的参数（自己的操作数，每次发射前清 L2）：一个 slot 的
-    各次发射求和，再乘 ``repeat``。``known`` 缓存量过的参数。"""
+    """The registered runner on the same args in this process (own operands, L2 cleared before each
+    launch): sum over a slot's launches, times ``repeat``. ``known`` caches measured args."""
     spec = find_kernel_profiler_spec(slot.kind, slot.backend)
     total = 0.0
     for args in slot.launches:

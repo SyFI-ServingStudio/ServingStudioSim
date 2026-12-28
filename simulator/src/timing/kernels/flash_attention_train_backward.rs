@@ -1,10 +1,10 @@
-//! `flash_attention_train_backward`：attention 的反向，读 query/key/value/output/output_grad/logsumexp，写 query_grad/key_grad/value_grad。
+//! `flash_attention_train_backward`: reads query/key/value/output/output_grad/logsumexp, writes query_grad/key_grad/value_grad.
 //!
-//! 训练用的定长 causal attention（Megatron-LM 经 Transformer Engine 调 FlashAttention / cuDNN）：一个 micro-batch 里
-//! 每条序列长度相同，所以序列长度是 Config，序列条数是运行时 Input。
+//! Fixed-length causal attention for training (Megatron-LM through Transformer Engine, on FlashAttention / cuDNN). All
+//! sequences of a micro-batch have the same length, so the length is in the Config and the sequence count is the Input.
 //!
-//! 训练 kernel，Rust 侧先定契约：Python 的 `FlashAttentionTrainBackwardArgs` 以后照这里的 payload 字段（backend, num_sequences,
-//! sequence_length, num_qo_heads, num_kv_heads, head_dim, causal, dtype）实现。
+//! The payload fields (backend, num_sequences, sequence_length, num_qo_heads, num_kv_heads, head_dim, causal, dtype) match
+//! the Python `FlashAttentionTrainBackwardArgs`.
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::CacheKind;
@@ -17,12 +17,12 @@ pub struct FlashAttentionTrainBackwardKernelConfig {
     #[serde(deserialize_with = "de_backends")]
     pub backends: Vec<&'static str>,
     pub gpu_name: String,
-    /// 这个 rank 上的 query 头数（TP 切分后）。
+    /// Query heads on this rank (after the TP split).
     pub num_qo_heads: Dim,
-    /// 这个 rank 上的 key/value 头数（TP 切分后）。
+    /// Key/value heads on this rank (after the TP split).
     pub num_kv_heads: Dim,
     pub head_dim: Dim,
-    /// 每条序列的 token 数（训练的 sequence length）。
+    /// Tokens per sequence (the training sequence length).
     pub sequence_length: u32,
     pub causal: bool,
     #[compute_dtype]
@@ -31,7 +31,7 @@ pub struct FlashAttentionTrainBackwardKernelConfig {
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
 pub struct FlashAttentionTrainBackwardKernelInput {
-    /// 一个 micro-batch 的序列条数。
+    /// Sequences in one micro-batch.
     pub num_sequences: u32,
 }
 
@@ -44,7 +44,7 @@ impl KernelSpec for FlashAttentionTrainBackwardSpec {
     const KIND: KernelKind = "flash_attention_train_backward";
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        // 1 .. 512 条序列。
+        // 1 .. 512 sequences.
         SweepGrid::new(vec![Axis::pow2(0, 9)])
     }
 
@@ -88,7 +88,7 @@ mod tests {
         assert_eq!(grid.axes()[0].len(), 10);
     }
 
-    /// 线上字段是给 Python `FlashAttentionTrainBackwardArgs` 的契约。
+    /// These payload fields are the contract with the Python `FlashAttentionTrainBackwardArgs`.
     #[test]
     fn enumerate_emits_contract_fields() {
         let config = config();

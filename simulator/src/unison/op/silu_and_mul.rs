@@ -1,4 +1,5 @@
-//! vLLM 自己的 SiLU-and-mul → L1 `silu_and_mul`。没有专门实现的 SwiGLU 占位见 [`swiglu`](crate::unison::op::swiglu)。
+//! vLLM's own SiLU-and-mul → L1 `silu_and_mul`. For the placeholder of a SwiGLU without its own implementation see
+//! [`swiglu`](crate::unison::op::swiglu).
 
 use crate::timing::kernels::{SiluAndMulKernel, SiluAndMulKernelConfig, SiluAndMulKernelInput, SiluAndMulSpec};
 use crate::timing::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
@@ -6,7 +7,7 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 
-/// gate_up 是 [rows, 2·intermediate] 的打包输入，输出 silu(gate)·up，[rows, intermediate]。
+/// gate_up is the packed input [rows, 2·intermediate]; the output is silu(gate)·up, [rows, intermediate].
 pub fn silu_and_mul(name: &str, gate_up: Tensor, intermediate: Dim) -> Tensor {
     let gate_up_info = dsl::tensor_info(gate_up);
     assert_eq!(gate_up_info.last_fixed_dimension().get(), 2 * intermediate.get(), "{name}: {} 的宽度应为 2·intermediate", gate_up_info.name);

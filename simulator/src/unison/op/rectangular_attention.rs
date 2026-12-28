@@ -1,4 +1,5 @@
-//! 每个请求的几行 query 对同一段 KV 做矩形 attention（块扩散 / DSpark 这类 draft：一块 query 一次算完）→ L1 `flashinfer_attn_rect`。
+//! Rectangular attention: each request's few query rows over one stretch of KV (block diffusion / DSpark drafts compute a whole
+//! query block at once) → L1 `flashinfer_attn_rect`.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{FlashinferAttnRectKernel, FlashinferAttnRectKernelConfig, FlashinferAttnRectKernelInput, FlashinferAttnRectSpec};
@@ -8,8 +9,8 @@ use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 use crate::unison::op::AttentionHeads;
 
-/// 当前批次的每个请求 rows_per_request 行 query，各自看 kv_len 长的 KV（L1 的 Input 只有一个长度，部署给平均值）。
-/// 输出 [rows, query_heads·head_dim]，dtype 同 query。没有请求时写零。
+/// Each request of the current batch has rows_per_request query rows over a KV of length kv_len (the L1 Input has a single length;
+/// the deployment passes the mean). The output is [rows, query_heads·head_dim] in query's dtype. Writes zero without requests.
 pub fn rectangular_attention(name: &str, query: Tensor, key: Tensor, value: Tensor, rows_per_request: u32, kv_len: RowCountSource, heads: &AttentionHeads) -> Tensor {
     let (query_info, key_info) = (dsl::tensor_info(query), dsl::tensor_info(key));
     let output_width = heads.query_heads.clone() * heads.head_dim.clone();

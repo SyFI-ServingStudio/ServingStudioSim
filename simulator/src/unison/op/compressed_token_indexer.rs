@@ -1,5 +1,5 @@
-//! 压缩 KV 上的 token indexer：每行对它能看到的 index key 打分、取 top-k，可选地经过候选块。
-//! 两个引擎的实现各包一个复合 L2 op：vLLM → `DeepseekV41IndexerOp`，DeepInfer → `DeepseekV41DeepInferIndexerOp`。
+//! Token indexer over compressed KV: each row scores the index keys it can see and takes the top-k, optionally through candidate blocks.
+//! Each engine's implementation wraps one composite L2 op: vLLM → `DeepseekV41IndexerOp`, DeepInfer → `DeepseekV41DeepInferIndexerOp`.
 
 use crate::unison::op::compound::deepseek_v41_deepinfer_indexer::{ChunkWork, DecodeWork, DeepseekV41DeepInferIndexerOpResolved, chunk_plan, decode_work};
 use crate::unison::op::compound::deepseek_v41_indexer::derive_work;
@@ -18,10 +18,10 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{BuiltOp, OpDescription, SlotLaunches};
 
-/// 层在候选块方案里的角色（写候选、读候选、不参与）。
+/// The layer's role in the candidate-block scheme (writes candidates, reads them, or neither).
 pub type CandidateRole = DeepseekV41CandidateRole;
 
-/// indexer 的几何。
+/// Indexer geometry.
 #[derive(Clone, Debug)]
 pub struct CompressedTokenIndexer {
     pub heads: Dim,
@@ -32,7 +32,8 @@ pub struct CompressedTokenIndexer {
     pub max_model_len: u32,
 }
 
-/// DeepInfer 的 indexer 另外要的：候选块的几何、这一层要不要建本步的打分 schedule、每个 decode 请求几行、KV 页大小。
+/// DeepInfer's extra inputs: candidate-block geometry, whether this layer builds the step's schedule, rows per decode request, KV page
+/// size.
 #[derive(Clone, Debug)]
 pub struct ChunkedIndexerSchedule {
     pub candidate_topk_blocks: u32,
@@ -43,7 +44,7 @@ pub struct ChunkedIndexerSchedule {
     pub kv_page_tokens: u32,
 }
 
-/// prefill 请求 (query 行数, 含 query 的上下文)，和每个 decode 行之前已有的 KV。
+/// Prefill requests (query rows, context including the query), and the KV that already exists before each decode row.
 fn split_requests(batch: &IterationBatch) -> (Vec<(u32, u32)>, Vec<u32>) {
     let prefill = batch.prefill_chunk_pairs.iter().map(|&(prefix, append)| (append, prefix + append)).collect();
     let decode = batch.decode_requests.iter()
@@ -53,12 +54,13 @@ fn split_requests(batch: &IterationBatch) -> (Vec<(u32, u32)>, Vec<u32>) {
 }
 
 fn index_output(name: &str, query: Tensor, top_k: u32) -> NewOutput {
-    // 下标是 int32，Sim 的 DType 没有，借 Fp32 表示 4 字节。
+    // Indices are int32, which the Sim's DType lacks; Fp32 stands in for the 4 bytes.
     NewOutput { name: format!("{name}.topk_index"), shape: vec![dsl::tensor_info(query).shape[0].clone(), Extent::Fixed(top_k.into())], dtype: DType::Fp32 }
 }
 
-/// vLLM 的 indexer：prefill 每个请求 gather key、打分、top-k；decode 对分页 cache 打分、top-k。query 是量化并 RoPE 过的 [rows, heads·head_dim]，
-/// weights 是每头权重。返回每行的 top-k 下标 [rows, top_k]。index_page_keys 是一页放几个 key。
+/// vLLM's indexer: prefill gathers keys, scores and takes the top-k per request; decode scores the paged cache, then top-k. query [rows,
+/// heads·head_dim] is quantized with RoPE applied, weights are per head. Returns top-k indices [rows, top_k]. index_page_keys: keys per
+/// page.
 pub fn paged_token_indexer(name: &str, query: Tensor, weights: Tensor, indexer: &CompressedTokenIndexer, index_page_keys: u32) -> Tensor {
     let description = PagedTokenIndexerOpDescription {
         config: DeepseekV41IndexerOpConfig {
@@ -101,7 +103,7 @@ struct BuiltPagedTokenIndexerOp {
 }
 
 impl BuiltPagedTokenIndexerOp {
-    /// 每个 slot 的发射，照 `DeepseekV41IndexerOp::compile` 铸 slot 的顺序；空的是不发射。
+    /// Launches of each slot, in the order `DeepseekV41IndexerOp::compile` creates slots; empty means no launch.
     fn launches(&self, batch: &IterationBatch) -> Vec<Vec<SlotInput>> {
         let (prefill_query_context_pairs, decode_kv_lens) = split_requests(batch);
         let work = derive_work(&DeepseekV41IndexerOpInput { prefill_query_context_pairs, decode_kv_lens }, self.compress_ratio);
@@ -127,7 +129,7 @@ impl BuiltOp for BuiltPagedTokenIndexerOp {
             let (prefill_query_context_pairs, decode_kv_lens) = split_requests(batch);
             DeepseekV41IndexerOpInput { prefill_query_context_pairs, decode_kv_lens }
         } else {
-            // 没执行：这个复合 op 对空输入的每个 slot 都写零、不求时，Input 记空的一步。
+            // Not executed: for empty input this composite op writes zero in every slot without timing; Inputs record an empty step.
             DeepseekV41IndexerOpInput::default()
         };
         self.op.eval(&input, evaluator);
@@ -140,8 +142,8 @@ impl BuiltOp for BuiltPagedTokenIndexerOp {
     }
 }
 
-/// DeepInfer 的 indexer：prefill 行跨请求切块打分（候选层走稀疏打分），decode 每 rows_per_request 行一个请求。
-/// decode_rows 是 decode 段发射的行数（图里是补齐后的）。返回每行的 top-k 下标。
+/// DeepInfer's indexer: prefill rows are chunked across requests for scoring (candidate layers score sparsely); decode has rows_per_request
+/// rows per request. decode_rows is the rows the decode part launches (padded under a graph). Returns each row's top-k indices.
 pub fn chunked_token_indexer(name: &str, query: Tensor, weights: Tensor, indexer: &CompressedTokenIndexer, schedule: &ChunkedIndexerSchedule,
     decode_rows: RowCountSource) -> Tensor {
     let description = ChunkedTokenIndexerOpDescription {
@@ -180,7 +182,7 @@ impl OpDescription for ChunkedTokenIndexerOpDescription {
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut config = self.config.clone();
-        // 打分和它的 schedule 是同一组 kernel，用打分 kind 的条目。
+        // Scoring and its schedule are one set of kernels and use the scoring kind's entry.
         config.logits_backends = backend_defaults.backends_for::<MqaLogitsPrefillChunkSpec>(call_name, None)?;
         config.candidate_block_max_backends = backend_defaults.backends_for::<CandidateBlockMaxSpec>(call_name, None)?;
         config.topk_backends = backend_defaults.backends_for::<DeepSelectTopkSpec>(call_name, None)?;
@@ -201,7 +203,8 @@ struct BuiltChunkedTokenIndexerOp {
 }
 
 impl BuiltChunkedTokenIndexerOp {
-    /// 每个 slot 的发射，照 `DeepseekV41DeepInferIndexerOp::compile` 铸 slot 的顺序；空的是不发射。prefill 每块一次，decode 一次。
+    /// Each slot's launches, in `DeepseekV41DeepInferIndexerOp::compile`'s slot order; empty means none. Prefill has one per chunk, decode
+    /// one.
     fn launches(&self, batch: &IterationBatch) -> Vec<Vec<SlotInput>> {
         let (prefill_query_context_pairs, decode_kv_lens) = split_requests(batch);
         let input = DeepseekV41DeepInferIndexerOpInput { prefill_query_context_pairs, decode_kv_lens, decode_rows: batch.resolve_row_count(self.decode_rows) };
@@ -240,7 +243,7 @@ impl BuiltOp for BuiltChunkedTokenIndexerOp {
             let (prefill_query_context_pairs, decode_kv_lens) = split_requests(batch);
             DeepseekV41DeepInferIndexerOpInput { prefill_query_context_pairs, decode_kv_lens, decode_rows: batch.resolve_row_count(self.decode_rows) }
         } else {
-            // 没执行：这个复合 op 对空输入的每个 slot 都写零、不求时，Input 记空的一步。
+            // Not executed: for empty input this composite op writes zero in every slot without timing; Inputs record an empty step.
             DeepseekV41DeepInferIndexerOpInput::default()
         };
         self.op.eval(&input, evaluator);

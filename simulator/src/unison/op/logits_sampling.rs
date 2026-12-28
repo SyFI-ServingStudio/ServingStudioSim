@@ -1,4 +1,4 @@
-//! 从 logits 采样：先取每行最大的 k 个，再在候选里过滤、（验证时）拒绝采样。
+//! Sampling from logits: take the k largest of each row, then filter and (when verifying) rejection-sample among those candidates.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
@@ -10,7 +10,8 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 
-/// 每行 logits 取最大的 top_k 个 → `deep_select_logits_topk`。logits: [rows, columns]。返回 [rows, top_k] 的分数（ID 在旁边，同样大）。
+/// Each row's top_k largest logits → `deep_select_logits_topk`. logits: [rows, columns]. Returns scores [rows, top_k] (the IDs
+/// are as large).
 pub fn select_logits_topk(name: &str, logits: Tensor, top_k: u32, sorted: bool) -> Tensor {
     let info = dsl::tensor_info(logits);
     let description = SelectLogitsTopkOpDescription {
@@ -53,15 +54,15 @@ impl BuiltOp for BuiltSelectLogitsTopkOp {
     }
 }
 
-/// 采样前开着哪些过滤。
+/// Which filters are on before sampling.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SamplingFilters {
     pub top_p: bool,
     pub top_k: bool,
 }
 
-/// 一次发射里做 softmax、过滤、采样 → `fused_sample`；`rejects` 时每行还拿 draft 的 token 做拒绝采样。
-/// candidates: [rows, 候选数]。返回每行一个 token。
+/// Softmax, filtering and sampling in one launch → `fused_sample`; with `rejects`, each row also rejection-samples against its
+/// draft token. candidates: [rows, candidate count]. Returns one token per row.
 pub fn fused_sample(name: &str, candidates: Tensor, filters: SamplingFilters, rejects: bool) -> Tensor {
     let info = dsl::tensor_info(candidates);
     let description = FusedSampleOpDescription {

@@ -1,16 +1,16 @@
-"""宿主机入口。
+"""Host entry point.
 
     python -m profiling.program_exec.launch export CASE.json --output DIR [--set NAME=VALUE ...]
     python -m profiling.program_exec.launch run DIR --mode smoke|layer
     python -m profiling.program_exec.launch static DIR compare [moe] [propagate] [counterexample]
     python -m profiling.program_exec.launch report DIR
 
-``export``（CPU）建 simulator，每个 rank 写一份 ``DIR/ir.rank<r>.json``，并做不碰 GPU 的检查；
-``run``（Slurm 作业里）在 case 指定的 profiler 镜像里执行（每个 rank 一个进程、一张卡），写
-``DIR/<mode>.json``；``static``（同样在作业里，单卡）按静态地址执行并和普通分配逐位比较
-（``static_run.py``），写 ``DIR/static.<阶段>.json``；``report``（CPU）写
-``DIR/comparison.{json,md}``。
-实测只写到 DIR，不进 profile_db。
+``export`` (CPU) builds the simulator, writes ``DIR/ir.rank<r>.json`` for each rank and runs the
+checks that need no GPU. ``run`` (in a Slurm job) executes in the profiler image the case names, one
+process and GPU per rank, and writes ``DIR/<mode>.json``. ``static`` (also in a job, one GPU)
+executes at static addresses, compares with normal allocation bit by bit (``static_run.py``) and
+writes ``DIR/static.<stages>.json``. ``report`` (CPU) writes ``DIR/comparison.{json,md}``.
+Measurements go only to DIR, never to profile_db.
 """
 
 from __future__ import annotations
@@ -71,13 +71,13 @@ def export(case_path: Path, directory: Path, overrides: dict[str, str]) -> None:
 
 
 def _ir_paths(directory: Path) -> list[Path]:
-    """每个 rank 一份，按 rank 排。"""
+    """One per rank, in rank order."""
     count = len(list(directory.glob("ir.rank*.json")))
     return [directory / f"ir.rank{rank}.json" for rank in range(count)]
 
 
 def _programs(directory: Path) -> list[program_ir.Program]:
-    """各 rank 换掉占位、检查过的程序。"""
+    """Each rank's program, with placeholders replaced and checked."""
     case = json.loads((directory / "case.json").read_text(encoding="utf-8"))
     programs = [
         program_ir.substitute(program_ir.load(path), case["substitutions"])
@@ -90,8 +90,8 @@ def _programs(directory: Path) -> list[program_ir.Program]:
 
 
 def worker_environment(program: program_ir.Program) -> dict[str, str]:
-    """程序里每个注册的 kernel 要求的 worker 环境之并；互相矛盾就拒绝。autotune 一律允许并持久化：
-    这里的预热就是有意的调优。"""
+    """Union of the worker environments the registered kernels need; a conflict is an error.
+    Autotune is always allowed and persisted: the warm-up here is deliberate tuning."""
     from profiling.db.registry import find_kernel_profiler_spec
     from profiling.program_exec.adapters import find_adapter
 
@@ -110,7 +110,7 @@ def worker_environment(program: program_ir.Program) -> dict[str, str]:
 
 
 def _needs_imex_channel(program: program_ir.Program) -> bool:
-    """有没有 kernel 要分配跨卡的 fabric 内存。"""
+    """Whether a kernel allocates fabric memory across GPUs."""
     from profiling.db.registry import find_kernel_profiler_spec
     from profiling.program_exec.adapters import find_adapter
 
@@ -128,7 +128,7 @@ def _in_container(
     request: Mapping[str, Any],
     output_name: str,
 ) -> int:
-    """在 case 指定的镜像里跑一个 worker 模块，结果写到 ``directory/output_name``；返回退出码。"""
+    """Run a worker in the case's image, write ``directory/output_name``, return the exit code."""
     from profiling.exec.env import ContainerProfileEnv, resolve_profile_env
     from profiling.exec.local import _container_worker_command
 

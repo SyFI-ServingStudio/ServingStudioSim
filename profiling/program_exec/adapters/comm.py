@@ -1,4 +1,4 @@
-"""TP 组内的 all-reduce。每个 rank 一个进程，都执行到这里才会返回。"""
+"""All-reduce within a TP group: one process per rank; it returns once every rank gets here."""
 
 from __future__ import annotations
 

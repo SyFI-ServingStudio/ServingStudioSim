@@ -1,4 +1,4 @@
-"""在一张 GPU 上按录制顺序发射一个程序的全部 kernel。只在 worker 里 import（要 torch 和 CUDA）。"""
+"""Launch all kernels of a program on one GPU in recorded order. Worker only (torch and CUDA)."""
 
 from __future__ import annotations
 
@@ -22,13 +22,13 @@ _TORCH_DTYPES = {
 
 @dataclass
 class Executor:
-    """程序的执行状态：输入端口（每次执行重新开始）、参数和请求状态（跨执行保留）。"""
+    """Execution state: input ports (reset every run), parameters and request state (kept)."""
 
     program: Program
     launches: list[tuple[Call, Launch]] = field(default_factory=list)
     ports: dict[int, Value] = field(default_factory=dict)
     resident: dict[int, Value] = field(default_factory=dict)
-    #: 占位 op 的输出：固定的有限数据。
+    #: Outputs of placeholder ops: fixed, finite data.
     placeholder_outputs: dict[int, Value] = field(default_factory=dict)
     layout_differences: list[str] = field(default_factory=list)
 
@@ -43,7 +43,7 @@ class Executor:
                 if operand in launch.owned and storage not in executor.resident:
                     owned = launch.owned[operand]
                     if owned.partial and owned.ir_shape is None:
-                        # 只建了一部分的状态：适配器的 check_call 核对过 IR 的 shape。
+                        # Partly built state: the adapter's check_call checked the IR shape.
                         owned = replace(owned, ir_shape=program.tensors[storage].shape)
                     executor.resident[storage] = owned
                 if operand in launch.port_values and program.tensors[storage].kind == "input_port":
@@ -68,7 +68,7 @@ class Executor:
         return Value(data.to(_TORCH_DTYPES[spec.dtype]))
 
     def _check_resident(self) -> None:
-        """参数和请求状态：每个都要有适配器造，元素个数、dtype 与 IR 相同。"""
+        """Every parameter and request state needs an adapter that builds it as the IR says."""
         for call, _ in self.launches:
             for operand, tensor in call.reads:
                 spec = self.program.tensors[self.program.storage_of(tensor)]
@@ -82,7 +82,7 @@ class Executor:
         actual = value.tensor
         dtypes = {_TORCH_DTYPES[spec.dtype]}
         if spec.dtype == "fp32":
-            # Rust 的 DType 没有整数：int32 和 int64 的下标张量在 IR 里都记成 fp32。
+            # Rust's DType has no integers: the IR records int32 and int64 index tensors as fp32.
             dtypes |= {torch.int32, torch.int64}
         if value.shape != spec.shape or actual.dtype not in dtypes:
             raise ProgramError(
@@ -103,7 +103,7 @@ class Executor:
                 self.layout_differences.append(note)
 
     def _read(self, values: dict[int, Value], tensor: int) -> Value | None:
-        """按 IR 的视图从存储取一个张量；这一迭代没有执行写它的调用时是 None。"""
+        """A tensor through its IR views; None when the call that writes it did not run."""
         spec = self.program.tensors[tensor]
         if spec.view is None:
             return None if tensor in self.program.unwritten else values[tensor]
@@ -122,7 +122,7 @@ class Executor:
     def run(
         self, segment_for: Callable[[Call], Segment], *, check: bool = False
     ) -> dict[int, Value]:
-        """执行一次程序，返回执行完各存储的值。``segment_for(call)`` 给这个调用的计时段。"""
+        """Run once and return every storage's value. ``segment_for(call)`` times its segments."""
         values = {**self.resident, **self.ports}
         for call, launch in self.launches:
             inputs = {operand: self._read(values, tensor) for operand, tensor in call.reads}
@@ -138,7 +138,7 @@ class Executor:
         return values
 
     def check_once(self) -> dict[str, Any]:
-        """执行一次并核对每个输出的 shape / dtype，再看输出端口和状态有没有 NaN / Inf。"""
+        """Run once, check every output's shape and dtype, then ports and state for NaN / Inf."""
         values = self.run(lambda call: lambda label, launch: launch(), check=True)
         torch.cuda.synchronize()
         report = {}

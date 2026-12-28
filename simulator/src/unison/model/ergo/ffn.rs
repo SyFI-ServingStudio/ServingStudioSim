@@ -1,5 +1,5 @@
-//! FFN 子层：第 0 层是切在投影组上的 dense ReLU² MLP，其余层是切在全部 EP rank 上的 MegaMoE。子层输出的夹心 norm 也在这里，
-//! 它同时写出下一层 attention 的输入（最后一层写出 LM head 的输入）。
+//! The FFN sublayer: layer 0 is a dense ReLU² MLP split over the projection group, the other layers are MegaMoE over all EP ranks. The
+//! sandwich norm after the sublayer is here too; it also writes the next layer's attention input (the last layer's: the LM head input).
 
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
@@ -32,7 +32,7 @@ impl DenseMlpBlock {
         }
     }
 
-    /// 一个投影组的 MLP。这里的通信没有融合的路。
+    /// One projection group's MLP. Its collectives have no fused path.
     pub fn forward(&self, stream: GroupStream) -> GroupStream {
         let group = &self.deployment.row_group;
         let each_shard = RowsPerRank::Even(SHARD_ROWS);
@@ -53,13 +53,14 @@ impl DenseMlpBlock {
     }
 }
 
-/// MoE 层：routed 专家 MXFP4（激活 MXFP8），共享专家 bf16，融合在同一次发射里。
+/// The MoE layer: routed experts in MXFP4 (activations MXFP8) and a bf16 shared expert, fused in one launch.
 ///
-/// 每个 EP rank 带着自己的残差行进来，MegaMoE 在组内同步，各 rank 补齐到同样的行数，所以整层只写一份，不在 rank 区域里。
+/// Every EP rank brings its own residual rows, MegaMoE synchronizes the group and all ranks are padded to the same rows, so the layer is
+/// written once, outside any rank region.
 pub struct MegaMoeBlock {
     experts: ExpertGroup,
     router: Tensor,
-    /// 这个 rank 的专家：[槽位 · 2 · intermediate, hidden]，和每个专家输出 norm 的 scale。
+    /// This rank's experts: [slots · 2 · intermediate, hidden], and the scale of each expert's output norm.
     experts_weight: Tensor,
     output_norm: Tensor,
     shared: Relu2SharedExperts,
@@ -103,10 +104,10 @@ impl MegaMoeBlock {
 
     fn moe(&self, stream: GroupStream) -> GroupStream {
         let logits = op::gemm_fp32_output("router", stream.hidden, self.router);
-        // logits 是 fp32；L1 的 top-k 只测了 bf16 的，按它计价（原 arch 同）。
+        // The logits are fp32; L1 measured the top-k only on bf16, so it is priced as that.
         let selected = op::moe_fused_topk("topk", logits, self.experts.experts_per_token, DType::Bf16);
         dsl::approximate_last_call(Approximation::PriceOnly("the logits are fp32; the top-k is only measured on bf16"));
-        // 共享专家读没量化的那份。
+        // The shared expert reads the unquantized copy.
         let quantized = op::approximate_dtype("moe_input_mxfp8", stream.hidden, DType::Mxfp8E4m3, Approximation::PriceOnly("the quantization to MXFP8 is not priced"));
         let output = op::mega_moe_relu2_postnorm("mega_moe", quantized, stream.hidden, selected, self.experts_weight, self.output_norm, &self.shared, &self.experts);
         self.norm.forward("post_ffn_norm", GroupStream { hidden: output, ..stream })

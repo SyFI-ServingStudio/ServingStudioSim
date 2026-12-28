@@ -1,16 +1,16 @@
-//! DSA 子层的训练（CP）：一个 rank 的视角。投影的形状照推理的 `glm53_flash_tp/dsa.rs`（这里不切头），attention 部分换成
-//! 训练的签名（`op::dsa_train`）：本地 query 对 all-gather 来的全序列 latent KV。
+//! Training of the DSA sublayer (CP), as one rank sees it. The projections have the shapes of inference in `glm53_flash_tp/dsa.rs` (heads
+//! are not split here); attention uses the training signatures (`op::dsa_train`): local queries against the all-gathered full-sequence
+//! latent KV.
 //!
-//! CP：latent KV [本地 token, 512] 和池化的 indexer key 在 CP 组内 all-gather 成全序列；backward 里全序列 latent KV 的
-//! fp32 梯度在 CP 组内 reduce-scatter 回本地 token。
+//! CP: the latent KV [local tokens, 512] and the pooled indexer keys are all-gathered in the CP group into the full sequence; in backward
+//! the fp32 gradient of the full-sequence latent KV is reduce-scattered in the CP group back to the local tokens.
 //!
-//! 近似（注释即建模决策）：
-//! - indexer 只有 forward（DeepSeek V3.2 的 indexer 用单独的 KL 损失训练，GLM-5.3 的配方待查）：indexer 的四个参数
-//!   (wq_b、wk_weights、head_weights、kpool_gate_score) 没有梯度，也不进 optimizer；indexer 的 query 是 bf16
-//!   （推理是 FP8 + FWHT，训练框架的做法待查），没有推理的 FWHT 量化 glue；
-//! - q_absorb / v_up 当成两个独立参数（真实 checkpoint 是一个 kv_b_proj，参数量相同）；
-//! - q/kv a norm、indexer k norm 的 weight 没有建成参数；q/kv a norm 的 backward 是 elementwise 字节占位；
-//! - 推理 worklet 拟合 capture 的 glue 常数（17 次杂项 kernel 等）没有搬过来：那是推理路径的。
+//! Approximations (each one is a modeling decision):
+//! - The indexer has only a forward (DeepSeek V3.2 trains its indexer with a separate KL loss; the GLM-5.3 recipe is unverified): its four
+//!   parameters (wq_b, wk_weights, head_weights, kpool_gate_score) have no gradient and stay out of the optimizer. Its query is bf16, with
+//!   no FWHT quantization glue (inference uses FP8 + FWHT; what training frameworks do is unverified).
+//! - q_absorb / v_up are two independent parameters (the real checkpoint has one kv_b_proj with the same parameter count). The weights of
+//!   the q/kv a norm and the indexer k norm are not parameters; the backward of the q/kv a norm is an elementwise byte placeholder.
 
 use crate::unison::model::glm53_flash_config::SELECTED_K;
 use crate::unison::model::glm53_flash_config::Glm53FlashModelCfg;
@@ -25,7 +25,7 @@ use crate::unison::op::{self, CommunicationGroup, GemmOutput};
 use super::sharding::{ShardedParameter, ShardingPlan};
 
 const ACTIVATION_DTYPE: DType = DType::Bf16;
-/// Sim 的 DType 没有 int32：下标借 Fp32 表示每个 4 字节。
+/// The Sim DType has no int32: indices use Fp32 to stand for 4 bytes each.
 const INDEX_STANDIN_DTYPE: DType = DType::Fp32;
 
 pub struct DsaTrainBlock {
@@ -48,7 +48,7 @@ pub struct DsaTrainBlock {
     context_parallel: CommunicationGroup,
 }
 
-/// all-gather 之后的完整权重。
+/// Full weights after the all-gather.
 pub struct DsaWeights {
     fused_qkv_a: Tensor,
     q_b_proj: Tensor,
@@ -68,7 +68,7 @@ impl DsaWeights {
     }
 }
 
-/// 层内重算之后 backward 要读的 forward 张量。
+/// Forward tensors that backward reads after the in-layer recompute.
 pub struct DsaSaved {
     input: Tensor,
     compressed: Tensor,
@@ -131,17 +131,17 @@ impl DsaTrainBlock {
         }
     }
 
-    /// 有梯度的分片，顺序同 backward 返回的梯度。
+    /// Shards with a gradient, in the order of the gradients `backward` returns.
     pub fn trained_shards(&self) -> Vec<&ShardedParameter> {
         vec![&self.fused_qkv_a, &self.q_b_proj, &self.q_absorb, &self.v_up, &self.o_proj]
     }
 
-    /// indexer 的分片：forward 要 all-gather，没有梯度。
+    /// Indexer shards: all-gathered for forward, no gradient.
     pub fn indexer_shards(&self) -> Vec<&ShardedParameter> {
         vec![&self.indexer_wq_b, &self.indexer_wk_weights, &self.indexer_head_weights, &self.kpool_gate_score]
     }
 
-    /// all-gather 的顺序：先有梯度的，再 indexer 的（同 [`weights_from`](Self::weights_from)）。
+    /// All-gather order: shards with a gradient first, then the indexer's (as in [`weights_from`](Self::weights_from)).
     pub fn shards(&self) -> Vec<&ShardedParameter> {
         let mut shards = self.trained_shards();
         shards.extend(self.indexer_shards());
@@ -163,12 +163,12 @@ impl DsaTrainBlock {
         }
     }
 
-    /// hidden: [Tokens, hidden]（本地 token）。返回 o_proj 的输出 [Tokens, hidden]。
+    /// hidden: [Tokens, hidden] (local tokens). Returns the o_proj output [Tokens, hidden].
     pub fn forward(&self, weights: &DsaWeights, hidden: Tensor) -> (Tensor, DsaSaved) {
         let sequence_length = Dim::param("sequence_length", self.indexer.sequence_length);
         let tokens_per_pool = self.indexer.tokens_per_pool;
 
-        // q 和 latent kv 的下投影，一次 norm 两段（同推理）。
+        // Down projections of q and the latent kv in one gemm; one norm call covers both parts.
         let compressed = op::gemm("dsa.fused_qkv_a", hidden, weights.fused_qkv_a.transposed(), GemmOutput::New);
         dsl::define_parts(compressed, &[("q", self.q_lora_rank.clone()), ("kv", self.kv_lora_rank.clone())]);
         let normed = dsa::q_kv_rms_norm("dsa.q_kv_a_norm", compressed, None, self.rms_eps);
@@ -176,31 +176,31 @@ impl DsaTrainBlock {
         let query_lora = dsl::part(normed, "q");
         let query_nope = op::gemm("dsa.q_b_proj", query_lora, weights.q_b_proj.transposed(), GemmOutput::New);
 
-        // indexer（只有 forward）：query、key、每头权重；key 先按 tokens_per_pool 池化，再在 CP 组内 all-gather 成全序列。
+        // Indexer (forward only): query, key, per-head weights. Keys are pooled by tokens_per_pool, then all-gathered over the CP group.
         let index_query = op::gemm("dsa.indexer.wq_b", query_lora, weights.indexer_wq_b.transposed(), GemmOutput::New);
         let index_key_weights = op::gemm("dsa.indexer.wk_weights", hidden, weights.indexer_wk_weights.transposed(), GemmOutput::New);
         dsl::define_parts(index_key_weights, &[("key", self.index_head_dim.clone()), ("weights", self.index_heads.clone())]);
         let head_weights = dsa::indexer_head_weights("dsa.indexer.head_weights", hidden, weights.indexer_head_weights);
-        // k norm 字节占位：每 token 读写 index_head_dim·2。
+        // k norm, byte placeholder: per token reads and writes index_head_dim·2.
         let index_key = op::elementwise("dsa.indexer.k_norm", &[dsl::part(index_key_weights, "key")], vec![self.index_head_dim.clone()], ACTIVATION_DTYPE);
-        // 每头权重的缩放字节占位：每 token 读 index_heads·4、写 index_heads·4。
+        // Per-head weight scaling, byte placeholder: per token reads index_heads·4, writes index_heads·4.
         let index_weights = op::elementwise("dsa.indexer.weight_scale", &[head_weights], vec![self.index_heads.clone()], DType::Fp32);
         let gate_score = op::gemm("dsa.indexer.kpool_gate_score", hidden, weights.kpool_gate_score.transposed(), GemmOutput::New);
-        // 池化字节占位：每 token 读 key 和门分数（各 index_head_dim·2），写 index_head_dim / tokens_per_pool 个 bf16
-        // （每 tokens_per_pool 个 token 一个池的 key，摊到每个 token）。
+        // Pooling, byte placeholder: per token reads the key and the gate score (index_head_dim·2 each) and writes
+        // index_head_dim / tokens_per_pool bf16 values (one pool key per tokens_per_pool tokens, spread over the tokens).
         let pooled_keys = op::elementwise("dsa.indexer.kpool_compress", &[index_key, gate_score],
             vec![self.index_head_dim.clone() / Dim::param("index_kpool", tokens_per_pool)], ACTIVATION_DTYPE);
-        // 全序列的池化 key：[sequence_length / tokens_per_pool, index_head_dim] bf16（131072 时 8 MiB）。
+        // Pooled keys of the full sequence: [sequence_length / tokens_per_pool, index_head_dim] bf16 (8 MiB at 131072).
         let gathered_keys = op::all_gather("dsa.indexer.key_all_gather", pooled_keys,
             vec![Extent::Fixed(sequence_length.clone() / Dim::param("index_kpool", tokens_per_pool)), Extent::Fixed(self.index_head_dim.clone())],
             self.context_parallel);
         let selected_pools = dsa_train::indexer_train("dsa.indexer", index_query, index_weights, gathered_keys, &self.indexer);
-        // 池下标展开成 token 下标字节占位：每 token 读 selected_pools（index_topk / tokens_per_pool 个 4 字节），
-        // 写 keys_per_query 个 4 字节下标。
+        // Expand pool indices to token indices, byte placeholder: per token reads selected_pools (index_topk / tokens_per_pool values of
+        // 4 bytes) and writes keys_per_query indices of 4 bytes.
         let token_indices = op::elementwise("dsa.indexer.expand_pools", &[selected_pools], vec![Dim::lit(self.sparse_attention.keys_per_query())],
             INDEX_STANDIN_DTYPE);
 
-        // MLA：本地 latent kv 在 CP 组内 all-gather 成全序列 [sequence_length, kv_lora_rank] bf16（131072 时 128 MiB）。
+        // MLA: the local latent kv is all-gathered over the CP group into [sequence_length, kv_lora_rank] bf16 (128 MiB at 131072).
         let gathered_kv = op::all_gather("dsa.kv_all_gather", dsl::part(normed, "kv"),
             vec![Extent::Fixed(sequence_length), Extent::Fixed(self.kv_lora_rank.clone())], self.context_parallel);
         let query_latent = dsa::batched_gemm("dsa.q_absorb", query_nope, weights.q_absorb);
@@ -211,21 +211,21 @@ impl DsaTrainBlock {
         (output, saved)
     }
 
-    /// 返回 (hidden 的梯度，完整 fp32 梯度：顺序同 [`trained_shards`](Self::trained_shards))。indexer 不回传梯度。
+    /// Returns (gradient of hidden, full fp32 gradients in the order of [`trained_shards`](Self::trained_shards)); none for the indexer.
     pub fn backward(&self, weights: &DsaWeights, saved: &DsaSaved, output_grad: Tensor) -> (Tensor, Vec<Tensor>) {
         let values_grad = op::gemm("dsa.o_proj.dgrad", output_grad, weights.o_proj, GemmOutput::New);
         let o_proj_grad = op::gemm_wgrad_new_gradient("dsa.o_proj.wgrad", output_grad, saved.values);
         let (attention_grad, v_up_grad) = dsa_train::batched_gemm_backward("dsa.v_up", values_grad, saved.attention, weights.v_up);
         let (query_latent_grad, full_kv_grad) = dsa_train::sparse_mla_train_backward("dsa.sparse_mla.backward", attention_grad, saved.query_latent,
             saved.gathered_kv, saved.token_indices, saved.attention, saved.logsumexp, &self.sparse_attention);
-        // 全序列 latent KV 的梯度 [sequence_length, kv_lora_rank] fp32（131072 时 256 MiB）在 CP 组内求和，每个 rank 拿回自己的 token。
+        // Latent KV gradient [sequence_length, kv_lora_rank] fp32 (256 MiB at 131072), summed over CP; each rank keeps its own tokens.
         let local_kv_grad = op::reduce_scatter("dsa.kv_grad_reduce_scatter", full_kv_grad,
             vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(self.kv_lora_rank.clone())], self.context_parallel);
         let (query_nope_grad, q_absorb_grad) = dsa_train::batched_gemm_backward("dsa.q_absorb", query_latent_grad, saved.query_nope, weights.q_absorb);
         let query_lora_grad = op::gemm("dsa.q_b_proj.dgrad", query_nope_grad, weights.q_b_proj, GemmOutput::New);
         let q_b_proj_grad = op::gemm_wgrad_new_gradient("dsa.q_b_proj.wgrad", query_nope_grad, dsl::part(saved.normed, "q"));
-        // q/kv a norm backward 字节占位：每 token 读 q 段梯度（q_lora·2）、kv 段梯度（kv_lora·4，fp32）和 forward 的输入
-        // （(q_lora + kv_lora)·2），写输入的梯度（(q_lora + kv_lora)·2）。
+        // q/kv a norm backward, byte placeholder: per token reads the gradients of the q part (q_lora·2) and kv part (kv_lora·4, fp32)
+        // and the forward input ((q_lora + kv_lora)·2), and writes the input gradient ((q_lora + kv_lora)·2).
         let compressed_grad = op::elementwise("dsa.q_kv_a_norm.backward", &[query_lora_grad, local_kv_grad, saved.compressed],
             vec![self.q_lora_rank.clone() + self.kv_lora_rank.clone()], ACTIVATION_DTYPE);
         let input_grad = op::gemm("dsa.fused_qkv_a.dgrad", compressed_grad, weights.fused_qkv_a, GemmOutput::New);

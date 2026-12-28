@@ -1,12 +1,12 @@
-//! 流水线并行：每个 stage 一个 GPU，拿一段或几段连续的层，录一个程序；层、cut 和头和整个模型用同一份代码。
+//! Pipeline parallelism: each stage is one GPU with one or more contiguous runs of layers, recorded as one program. Layers, cut and
+//! head use the same code as the whole model.
 //!
-//! 一个程序的输出端口就是它送给别的 stage 的张量：`to_next` 给下一个 stage，`to_first`（折叠的切法）由最后一个 stage 送回第一个。
-//! 传多少字节由端口里张量的 shape 和 dtype 在这一步的批次上算（[`value_bytes`]），不另写公式。哪些张量要传，由层在哪个 stage、
-//! 谁读谁写推出（[`Placement::to_next`]）。
+//! A program's output ports are the tensors it sends: `to_next` to the next stage, `to_first` (folded split) from the last stage back
+//! to the first. Bytes come from the ports' shapes and dtypes on this step's batch ([`value_bytes`]), not from a separate formula.
+//! What to send follows from which stage holds each layer and who reads what ([`Placement::to_next`]).
 //!
-//! 切开的边界上，发送方单独做 post、接收方单独做 pre；和不切时一样按融合的一次计价，记在接收方的层上（原 arch 的约定）。
-//!
-//! 排队、重叠和传输时间由流水线的 worker 计；[`Pipeline::whole`] 只把各 stage 依次相加。
+//! At a stage boundary the sender runs post and the receiver pre; the pair is priced as one fused launch, on the receiver's layer.
+//! The pipeline worker counts queueing, overlap and transfer time; [`Pipeline::whole`] only sums the stages.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -32,45 +32,45 @@ use super::batch::{BatchRules, EVERY_ROW, HEAD_POST_ROWS, LATE, RUNS};
 use super::model::{DeepseekV41, Deployment, RankState};
 use crate::unison::model::deepseek_v41::stages;
 
-// ───────────────────────── stage 之间传什么 ─────────────────────────
+// ───────────────────────── What stages send each other ─────────────────────────
 
-/// 在 cut 之后还要接着跑的行（每个请求的最后 window 行）。
+/// Rows that continue past the cut (the last window rows of each request).
 const CONTINUING_ROWS: RowCountSource = RowCountSource::Named("continuing_rows");
-/// cut 之前的行里其余的。
+/// The other rows before the cut.
 const ENDING_ROWS: RowCountSource = RowCountSource::Named("ending_rows");
-/// cut 层的滑窗里，接着跑的行要读、又不在它们自己里面的记录。
+/// Records of the cut layer's sliding window that the continuing rows read but do not contain.
 const WINDOW_RECORDS: RowCountSource = RowCountSource::Named("window_records");
-/// cut 之后的层跑的行，在整个迭代的批次上（和写回头部的行数是同一个量）。
+/// Rows of the layers after the cut, counted on the whole iteration's batch (the same number as the head's post rows).
 const LATE_ROWS: RowCountSource = HEAD_POST_ROWS;
 
-/// 这一步的新 token 凑满了几条压缩 KV（按位置算，和一次发射写几条不同：那里每个块至少写一条）。
+/// Compressed KV entries this step's new tokens complete, by position (a launch's count differs: at least one per chunk).
 fn new_entries(compress_ratio: u32) -> RowCountSource {
     RowCountSource::Named(if compress_ratio == 2 { "new_entries_ratio2" } else { "new_entries_ratio1" })
 }
 
-/// 一段层接着上一个 stage 跑时，除了残差流还要的东西。
+/// What a run of layers needs from the previous stage besides the residual stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Reused {
-    /// 上游 indexer 选出的 top-k 下标：接手的第一层自己不选。
+    /// The top-k index an upstream indexer selected: the first layer here does not select its own.
     selected_index: bool,
-    /// 上游算好的候选块：后面还有层在候选块里选。
+    /// Candidate blocks computed upstream: a later layer still selects within them.
     candidate_blocks: bool,
 }
 
-/// 两个 stage 之间的一次传输。
+/// One transfer between two stages.
 #[derive(Clone, Debug, Default)]
 struct Hop {
-    /// cut 之前的行还要在后面的 stage 上接着跑。
+    /// Rows before the cut continue on a later stage.
     front: Option<Reused>,
-    /// cut 之后的行同上。
+    /// Rows after the cut continue on a later stage.
     late: Option<Reused>,
-    /// cut 层的输入过这个边界。
+    /// The cut layer's input crosses this boundary.
     cut_input: Option<CutHandoff>,
-    /// 上游写、下游读的压缩 KV：(写它的层, 要不要带 index key)。
+    /// Compressed KV written upstream and read downstream: (layer that writes it, whether its index keys go too).
     kv_sources: Vec<(u32, bool)>,
 }
 
-/// 层在哪个 stage，和 cut 在哪。
+/// Which stage holds each layer, and where the cut is.
 struct Placement<'a> {
     model: &'a DeepseekV41ModelCfg,
     stage_of: Vec<u16>,
@@ -83,7 +83,7 @@ impl Placement<'_> {
         self.cut.is_none_or(|cut| layer < cut)
     }
 
-    /// 在哪个 stage 上写 cut 层的 KV：V3 在 cut 前一层的 stage 上写好再传。
+    /// The stage that writes the cut layer's KV: with V3, the stage of the layer before the cut, which then sends it.
     fn cut_writer(&self) -> Option<u16> {
         self.cut.map(|cut| self.stage_of[if self.handoff == CutHandoff::V3 { cut as usize - 1 } else { cut as usize }])
     }
@@ -92,7 +92,7 @@ impl Placement<'_> {
         if self.cut == Some(source) { self.cut_writer().unwrap() } else { self.stage_of[source as usize] }
     }
 
-    /// 满足条件的层读哪些压缩 KV。
+    /// The compressed KV read by the layers that satisfy reads.
     fn kv_sources(&self, reads: impl Fn(u32, u16) -> bool) -> Vec<(u32, bool)> {
         self.model.kv_source_layer_ids.iter().filter_map(|&source| {
             let readers: Vec<u32> = (0..self.model.num_layers).filter(|&layer| kv_source_of(self.model, layer) == Some(source) && reads(layer, self.writer(source))).collect();
@@ -100,7 +100,7 @@ impl Placement<'_> {
         }).collect()
     }
 
-    /// 从 stage 到 stage + 1。
+    /// From stage to stage + 1.
     fn to_next(&self, stage: u16) -> Hop {
         let model = self.model;
         let is_upstream = |layer: u32| self.stage_of[layer as usize] <= stage;
@@ -121,7 +121,7 @@ impl Placement<'_> {
         }
     }
 
-    /// 折叠的切法：最后一个 stage 送回第一个，给下一个 microbatch 的 back pass。
+    /// Folded split: what the last stage returns to the first, for the next microbatch's back pass.
     fn to_first(&self) -> Option<Hop> {
         let hop = Hop {
             cut_input: self.cut.filter(|&cut| self.stage_of[cut as usize] < self.stage_of[cut as usize - 1]).map(|_| self.handoff),
@@ -132,22 +132,22 @@ impl Placement<'_> {
     }
 }
 
-// ───────────────────────── 一个 stage 的 forward ─────────────────────────
+// ───────────────────────── One stage's forward ─────────────────────────
 
 struct StageProgram {
     model: DeepseekV41,
-    /// 持有的层，在 cut 处分开。
+    /// The layers it holds, split at the cut.
     front: Vec<usize>,
     late: Vec<usize>,
-    /// 在这个 stage 上写 cut 层的 KV、收集接着跑的行。cut 层自己在别的 stage 上时另有它的 attention 权重。
+    /// This stage writes the cut layer's KV and gathers the continuing rows; it has its own attention weights if another holds that layer.
     cut_attention: Option<(usize, Option<AttentionBlock>)>,
     to_next: Option<Hop>,
     to_first: Option<Hop>,
 }
 
 impl StageProgram {
-    /// 从别的 stage 收到的残差流：hc 路的流和 pre 系数。发送方已经写回最后一个子层，pending 只为融合计价而在。next 是接着跑的第一层，
-    /// 它自己不选下标时，前面选好的也一起送来（[`Self::incoming_index`]）。
+    /// The residual stream from another stage: hc streams and pre coefficients. The sender wrote back its last sublayer; pending only
+    /// prices the fused launch. next is the first layer to run; if it does not select an index, one is received ([`Self::incoming_index`]).
     fn incoming(&self, name: &str, next: usize) -> RankState {
         let geometry = &self.model.deployment.geometry;
         let row = |dims: Vec<Dim>| std::iter::once(Extent::BatchRows(ROWS)).chain(dims.into_iter().map(Extent::Fixed)).collect::<Vec<_>>();
@@ -187,9 +187,9 @@ impl StageProgram {
                 late = Some(match &self.cut_attention {
                     None => vec![self.incoming("late", self.late[0])],
                     Some((cut, elsewhere)) => {
-                        // cut 前一层不在这里时，它的输出是传来的。
+                        // If the layer before the cut is not here, its output was received.
                         let input = if self.front.contains(&(cut - 1)) { front.clone().unwrap() } else {
-                            // cut 之前那份行的状态。V2 只传来接着跑的行的，其余的行只有合并后的 hidden；计价都按完整的一份。
+                            // Rows before the cut. V2 sends it only for continuing rows, merged hidden for the rest; priced in full.
                             vec![dsl::on_batch(EVERY_ROW, || self.incoming("cut_input", *cut))]
                         };
                         match elsewhere {
@@ -199,7 +199,7 @@ impl StageProgram {
                             }
                             Some(attention) => {
                                 let mut stream = dsl::in_layer(*cut, || model.cut(attention, input[0].stream));
-                                // cut 层在别的 stage 上选下标。
+                                // The cut layer selects its index on another stage.
                                 stream.selected_index = remaining.first().and_then(|&next| self.incoming_index("late", next));
                                 vec![RankState { stream, engram: Vec::new() }]
                             }
@@ -224,7 +224,7 @@ impl StageProgram {
         }
     }
 
-    /// 一次传输里的张量。行数都是整个迭代的批次上的量，所以端口可以直接在这一步的批次上算字节。
+    /// The tensors of one transfer. All row counts are on the whole iteration's batch, so this step's batch gives a port's bytes.
     fn sent(&self, port: &str, hop: &Hop, front: Option<ResidualStream>, late: Option<ResidualStream>) -> Vec<Tensor> {
         let geometry = &self.model.deployment.geometry;
         let model = &geometry.model;
@@ -232,7 +232,7 @@ impl StageProgram {
             let shape = std::iter::once(Extent::BatchRows(rows)).chain(dims.into_iter().map(Extent::Fixed)).collect();
             dsl::uninitialized_activation(&format!("{port}.{name}"), shape, dtype, false)
         };
-        // 一行的状态：hc 路的流和 pre 系数。从更早的 stage 传来、这里没碰过的，按同样的 shape 转发。
+        // A row's state: hc streams and pre coefficients. State from earlier stages, untouched here, is forwarded at the same shape.
         let state = |name: &str, stream: Option<ResidualStream>, rows: RowCountSource| match stream {
             Some(stream) => [
                 dsl::view_with_rows(stream.streams, rows, &format!("{port}.{name}.streams")),
@@ -253,14 +253,14 @@ impl StageProgram {
         }
         match hop.cut_input {
             None => {}
-            // 全部行的状态。
+            // State of every row.
             Some(CutHandoff::V1) => sent.extend(state("cut_input", front, ROWS)),
-            // 接着跑的行带完整状态，其余的行只带合并后的 hidden，够 cut 层写 KV。
+            // Continuing rows carry their full state; the others only merged hidden, enough for the cut layer to write KV.
             Some(CutHandoff::V2) => {
                 sent.extend(state("cut_input", front, CONTINUING_ROWS));
                 sent.push(buffer("cut_input.collapsed", ENDING_ROWS, vec![geometry.hidden.clone()], DType::Bf16));
             }
-            // KV 已经写好：只传接着跑的行，和它们的滑窗里更早的记录。
+            // KV is already written: send only the continuing rows and the earlier records in their windows.
             Some(CutHandoff::V3) => {
                 sent.extend(state("cut_input", late, CONTINUING_ROWS));
                 sent.push(buffer("cut_input.window", WINDOW_RECORDS, vec![Dim::lit(MXFP8_RECORD_BYTES)], DType::Int8));
@@ -277,14 +277,14 @@ impl StageProgram {
     }
 }
 
-// ───────────────────────── 编译和求值 ─────────────────────────
+// ───────────────────────── Compile and evaluate ─────────────────────────
 
-/// 流水线的一个 stage。
+/// One stage of the pipeline.
 pub struct StageModel {
     rules: BatchRules,
-    /// 每个请求过 cut 的行数上限。
+    /// The most rows per request that pass the cut.
     window: u32,
-    /// 折叠的切法：cut 之后的层在它们的输入到达之前就排在前面的 stage 上，prefill 只能带着 deferred back pass 跑。
+    /// Folded split: layers after the cut sit on an earlier stage than their input, so prefill needs a deferred back pass.
     deferred_only: bool,
     kv_cache_layout: KvCacheLayout,
     label: String,
@@ -296,7 +296,7 @@ pub struct StageModel {
 impl StageModel {
     fn step(&self, input: &UnifiedArchInput) -> Result<(DeepseekV41Step, NormalizedInput), String> {
         let step = DeepseekV41Step::from_unified(input, self.rules.max_model_len)?;
-        // 整个在 cut 之前的 stage 不管 back pass：那不是它的活。
+        // A stage entirely before the cut ignores the back pass: it has no work in it.
         let back = if self.rules.replay.is_some() { group_back_pairs(input, self.rules.max_model_len)? } else { None };
         if self.deferred_only && back.is_none() && !step.prefill.is_empty() {
             return Err("a folded split runs prefill only with a deferred back pass".into());
@@ -334,12 +334,12 @@ impl StageModel {
         Some(values.iter().map(|value| value_bytes(value, &batch).unwrap_or_else(|| panic!("{}: no row count", value.name))).sum())
     }
 
-    /// 送给下一个 stage 的字节；最后一个 stage 没有。
+    /// Bytes sent to the next stage; None for the last stage.
     pub fn send_bytes(&self, input: &UnifiedArchInput) -> Option<u64> {
         self.port_bytes(&self.to_next, input)
     }
 
-    /// 折叠的切法里最后一个 stage 送回第一个的字节。
+    /// Bytes the last stage returns to the first in a folded split.
     pub fn return_bytes(&self, input: &UnifiedArchInput) -> Option<u64> {
         self.port_bytes(&self.to_first, input)
     }
@@ -390,7 +390,7 @@ impl IterwiseUnifiedModel for StageModel {
     }
 }
 
-/// 整条流水线看成一次迭代：各 stage 依次跑完，不含传输。
+/// The whole pipeline as one iteration: the stages run in sequence, transfers excluded.
 pub struct Pipeline {
     stages: Vec<Arc<StageModel>>,
     tree: CostTree,
@@ -401,7 +401,7 @@ pub struct Pipeline {
     hidden_row_bytes: u64,
 }
 
-/// 各 stage 的树依次相加，slot 号顺延。
+/// Sums the stages' trees in order, shifting slot numbers.
 fn sum_of_trees(trees: Vec<CostTree>, label: String) -> CostTree {
     fn shifted(node: CostNode, offset: usize) -> CostNode {
         let all = |children: Vec<CostNode>| children.into_iter().map(|child| shifted(child, offset)).collect();
@@ -424,7 +424,7 @@ fn sum_of_trees(trees: Vec<CostTree>, label: String) -> CostTree {
 
 impl Pipeline {
     pub fn build(name: &str, model: &DeepseekV41ModelCfg, parallel: &DeepseekV41VllmPpParallel, demand: &ExpertDemand, constants: &ConfigConstants, fetch: EngramFetch, bridge: &PerfApiBridge) -> Result<Self, BuildError> {
-        // 能不能这样切、replay 规则、各 stage 的 KV 布局都是引擎的规则，和原 arch 用同一份。
+        // Whether this split is allowed, the replay rule and each stage's KV layout are engine rules.
         let engine = stages::pipeline_rules(model, parallel, demand)?;
         let cut = engine.replay.map(|rule| rule.cut_layer);
         let placement = Placement { model, stage_of: engine.place, cut, handoff: parallel.cut_handoff };
@@ -455,7 +455,7 @@ impl Pipeline {
                 .map(|(_, values)| values.iter().map(|value| recording.tensor_info(*value).clone()).collect::<Vec<_>>());
             let (to_next, to_first) = (port("to_next"), port("to_first"));
             let compiled = CompiledProgram::build(&recording, "forward", &format!("{name}.stage{index}"), LayerFolding::AllIdentical, &deployment.backend_defaults(&recording), bridge)?;
-            // analyzer 从标签读 stage 和层的范围。
+            // The analyzer reads the stage and layer range from this label.
             let label = format!("{name} pipeline stage {index} of {} (DeepseekV41VllmPpStageModel) [layers {:?}; TP1/EP1 on one GPU, no collectives]", last + 1, stage.layers);
             Ok(Arc::new(StageModel { rules, window: engine.window, deferred_only: engine.deferred_only, kv_cache_layout: stage.kv_cache_layout.clone(), label, compiled, to_next, to_first }))
         }).collect::<Result<Vec<_>, BuildError>>()?;
@@ -472,12 +472,12 @@ impl Pipeline {
         self.stages.len() as u16
     }
 
-    /// vLLM 的 fork 能不能跑这种切法。
+    /// Whether vLLM's fork can run this split.
     pub fn fork_accepts(&self) -> bool {
         self.fork_accepts
     }
 
-    /// 每 token 字节最多的 stage 的 cache：流水线的一个块池在每个 stage 上放同样多的 token。
+    /// The cache of the stage with the most bytes per token: the pipeline's block pool holds the same number of tokens on every stage.
     pub fn pipeline_kv_cache_layout(&self) -> KvCacheLayout {
         self.stages.iter().map(|stage| &stage.kv_cache_layout).max_by_key(|layout| layout.per_token_bytes()).expect("流水线有 stage").clone()
     }
@@ -486,7 +486,7 @@ impl Pipeline {
         PipelineKvShares { stages: self.stages.iter().map(|stage| stage.kv_cache_layout.clone()).collect(), unique: self.unique_kv_cache_layout.clone() }
     }
 
-    /// 边界上一行残差流的字节；只给没有报出 `pipeline_send_bytes` 的 stage 用。
+    /// Bytes of one residual-stream row at a boundary; used only for stages that do not report `pipeline_send_bytes`.
     pub fn activation_bytes_per_token(&self) -> u64 {
         self.hidden_row_bytes
     }

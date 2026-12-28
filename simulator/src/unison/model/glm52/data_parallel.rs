@@ -1,13 +1,14 @@
-//! GLM-5.2 NVFP4，每个 GPU 一个 attention DP rank（TP 1），专家跨全部 rank 切（EP）：`arch/glm52_vllm_nvfp4_dp_attn_dsa_moe.rs` 的 DSL 版本；
-//! 加上每个 rank 一个 DFlash2 draft 就是 GLM-5.3 的 `arch/glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2.rs`。
+//! GLM-5.2 NVFP4 with one attention DP rank per GPU (TP 1) and the experts split across all ranks (EP). With one DFlash2 draft per rank
+//! it is the GLM-5.3 deployment.
 //!
 //! ```text
-//! 每个 DP rank   attention（自己的行）→ post norm → dense MLP
-//!                或 → router、选 top-k、（行数 > 256）共享专家、NVFP4 量化
-//! 整组           indexer 分片时的两次收发 → [ 收齐 → 每个 EP rank 的 routed experts → 求和分回 ∥ （行数 ≤ 256）各 rank 的共享专家 ]
-//!                MegaMoE 部署把后面这一段换成一次发射
+//! each DP rank   attention (own rows) → post norm → dense MLP
+//!                or → router, top-k selection, shared experts (rows > 256), NVFP4 quantization
+//! whole group    two exchanges if the indexer is sharded
+//!                → [ gather → routed experts per EP rank → reduce-scatter ∥ shared experts per rank (rows ≤ 256) ]
+//!                a MegaMoE deployment replaces this last part with one launch
 //! ```
-//! 没有跨 rank 的 all-reduce。CUDA graph 只补齐 attention 以外的行；attention 用 rank 自己的真实行。
+//! There is no all-reduce across ranks. The CUDA graph pads only the rows outside attention; attention runs on the rank's real rows.
 
 use crate::contract::{IterwiseUnifiedModel, KvHostOffload, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
 use crate::unison::model::expert_exchange::ExpertExchange;
@@ -40,19 +41,20 @@ use super::batch::{group_batch, has_rows, verify_batch, ATTENTION, LOGITS_ROWS};
 use super::ffn::{MoeWeights, NVFP4_GROUP, SHARED_EXPERTS_STREAM};
 use super::tensor_parallel::{check_dflash2, common_backends, DecoderLayer, Dflash2Deployment, FeedForward, Hidden};
 
-/// 一个 rank 在 attention 以外发射的行数：CUDA graph 装得下最忙的 rank 时，每个 rank 都补齐到同一个捕获尺寸；否则是自己的行，没有请求时为 0。
-/// 批次的 `PaddedTokens` 是它带进 EP 收发的行数：同上，只是没有请求的 rank 也带一行假 token。
+/// Rows a rank launches outside attention: if the busiest rank fits in a CUDA graph, every rank pads to that capture size; otherwise the
+/// rank's own rows, 0 with no requests. The batch's `PaddedTokens` are the rows it brings to the EP exchange: the same, but an empty rank
+/// brings one dummy token.
 const GRAPH_ROWS: RowCountSource = RowCountSource::Named("graph_rows");
-/// 这一迭代有 prefill 请求的 indexer 按上下文分片。
+/// Iterations where the indexer is sharded by context for the prefill requests.
 const INDEXER_SHARDED: &str = "indexer_sharded";
-/// 一个 rank 发出的分片 query、收回的候选，折成多少个 8 KiB 的行。
+/// The query shards a rank sends and the candidates it gets back, counted in 8 KiB rows.
 const SHARD_QUERY_ROWS: RowCountSource = RowCountSource::Named("indexer_shard_query_rows");
 const SHARD_CANDIDATE_ROWS: RowCountSource = RowCountSource::Named("indexer_shard_candidate_rows");
 
-/// 一个 rank 在 EP 收发之前算好的东西。
+/// What a rank computes before the EP exchange.
 #[derive(Clone, Copy)]
 struct ExpertInputs {
-    /// 归一化后的激活 [GRAPH_ROWS, hidden]：共享专家读它。
+    /// Normalized activation [GRAPH_ROWS, hidden], read by the shared experts.
     normed: Tensor,
     quantized: Tensor,
     topk_weights: Tensor,
@@ -62,7 +64,7 @@ struct ExpertInputs {
 struct Glm52DataParallel {
     embedding: Tensor,
     layers: Vec<DecoderLayer>,
-    /// router 选 top-k 时加的 bias，每个 sparse 层形状相同。
+    /// Bias the router adds before top-k; the same shape in every sparse layer.
     score_bias: Tensor,
     final_norm: Tensor,
     lm_head: Tensor,
@@ -110,7 +112,7 @@ impl Glm52DataParallel {
             self.each_rank(|_| op::host_kv_miss_copy("hisparse", hisparse, mla_bytes_per_layer_token(), self.layers.len() as u32, self.verify_width));
         }
         if let Some(draft) = &self.draft {
-            // 各 rank 同时在 TP 1 下 draft 自己的请求。
+            // Every rank drafts for its own requests at the same time, at TP 1.
             let scores = self.each_rank(|rank| draft.forward(with_rows(outputs[rank as usize].0, RowCountSource::Tokens, "draft_hidden")));
             dsl::output_port("draft_scores", scores);
         }
@@ -139,7 +141,7 @@ impl Glm52DataParallel {
         }
     }
 
-    /// 一个 rank 的 attention 子层和后面的 norm。返回 (残差流, 归一化后的激活)。
+    /// One rank's attention sublayer and the norm after it. Returns (residual stream, normalized activation).
     fn attention(&self, layer: &DecoderLayer, hidden: Hidden, selected: &mut Option<SelectedTokens>) -> (Tensor, Tensor) {
         let output = dsl::on_batch(ATTENTION, || layer.attention.forward(
             with_rows(hidden.sublayer_output, RowCountSource::Tokens, "attention.input_rows"), with_rows(hidden.residual, RowCountSource::Tokens, "attention.residual_rows"), selected));
@@ -148,7 +150,7 @@ impl Glm52DataParallel {
         (output, normed)
     }
 
-    /// 带 indexer 的层：分片的 query 发给每个 rank、各 rank 的候选收回来。
+    /// In a layer with an indexer: send the query shards to every rank and collect each rank's candidates.
     fn exchange_sharded_index(&self, layer: &DecoderLayer, selected: &[Option<SelectedTokens>]) {
         if !self.shards_indexer || !layer.attention.computes_index() {
             return;
@@ -166,7 +168,7 @@ impl Glm52DataParallel {
         });
     }
 
-    /// 一个 rank 在 EP 收发之前的主 stream：打分、选 top-k、（行数多时）共享专家、量化。
+    /// One rank's main stream before the EP exchange: scores, top-k, shared experts (when there are many rows), quantization.
     fn before_exchange(&self, moe: &MoeWeights, normed: Tensor) -> ExpertInputs {
         dsl::when(&has_rows(GRAPH_ROWS), || {
             let logits = moe.router_logits(normed);
@@ -179,8 +181,8 @@ impl Glm52DataParallel {
         })
     }
 
-    /// 收齐 → 每个 EP rank 的 routed experts → 求和分回，旁边是 aux stream 上各 rank 的共享专家。返回各 rank 的 routed 输出；加上共享专家
-    /// 的那次相加原 arch 不计。
+    /// Gather → routed experts of each EP rank → reduce-scatter, with each rank's shared experts beside it on the aux stream. Returns
+    /// each rank's routed output; adding the shared experts' output is not priced.
     fn exchange_and_combine(&self, moe: &MoeWeights, inputs: &[ExpertInputs]) -> Vec<Tensor> {
         let (shared_done, _) = dsl::start_async(SHARED_EXPERTS_STREAM, || self.each_rank(|rank| {
             dsl::when(&has_rows(GRAPH_ROWS), || dsl::when(&shared_experts_overlap(), || moe.shared_experts.forward(inputs[rank as usize].normed)))
@@ -191,7 +193,7 @@ impl Glm52DataParallel {
         let (quantized, weights, ids) = (entered("moe.entered_activations", |rank| rank.quantized), entered("moe.entered_weights", |rank| rank.topk_weights),
             entered("moe.entered_ids", |rank| rank.topk_ids));
         let (gathered, gathered_weights, gathered_ids) = op::moe_ep_quantized_all_gather("moe.dispatch", &quantized, &weights, &ids, &self.group);
-        // EP rank 按负载排名，每个都对收齐的全部行计价。
+        // EP ranks are ordered by load; each is priced on all the gathered rows.
         let partial = dsl::per_rank(self.rank_count(), |rank| {
             op::gathered_fused_moe("moe.routed_experts", gathered, DType::Bf16, NVFP4_GROUP, &[gathered_weights, gathered_ids], moe.experts[rank as usize], &moe.routing, rank)
         });
@@ -200,7 +202,7 @@ impl Glm52DataParallel {
         routed
     }
 
-    /// 收发、routed 和共享专家一次发射。
+    /// The exchange, the routed experts and the shared experts in one launch.
     fn mega_moe(&self, moe: &MoeWeights, inputs: &[ExpertInputs]) -> Vec<Tensor> {
         let selected: Vec<[Tensor; 2]> = inputs.iter().map(|rank| [rank.topk_weights, rank.topk_ids]).collect();
         let weights: Vec<[Tensor; 2]> = moe.experts.iter().map(|experts| [experts.gate_up, experts.down]).collect();
@@ -224,7 +226,7 @@ impl Glm52DataParallel {
     }
 }
 
-/// 共享专家在 aux stream 上和 EP 收发、routed experts 重叠：按 rank 自己的行数。
+/// The shared experts overlap the EP exchange and the routed experts on the aux stream; decided by the rank's own rows.
 fn shared_experts_overlap() -> BatchPredicate {
     MoeWeights::shared_experts_overlap(GRAPH_ROWS)
 }
@@ -240,16 +242,16 @@ fn backend_defaults(parallel: &Glm52VllmNvfp4DpAttnParallel) -> BackendDefaults 
         .kind::<RowAllGatherSpec>(&["mnnvl_lamport", "mnnvl_pull"])
 }
 
-/// 在普通部署上再加的东西。
+/// What a deployment can add to the plain one.
 #[derive(Clone, Default)]
 pub struct DataParallelOptions {
-    /// latent KV 放 host DRAM（SGLang HiSparse）。
+    /// Keep the latent KV in host DRAM (SGLang HiSparse).
     pub hisparse: Option<HisparseConfig>,
-    /// GLM-5.3 的 DFlash2：每个 rank 一个 TP 1 的 draft。
+    /// DFlash2 of GLM-5.3: one TP 1 draft per rank.
     pub dflash2: Option<Dflash2Deployment>,
 }
 
-/// demand 是主体 75 个 sparse 层的：投机时每个请求 draft_tokens + 1 个连续行，否则一行。
+/// demand is that of the 75 sparse body layers: draft_tokens + 1 consecutive rows per request with speculation, otherwise one row.
 pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DpAttnParallel, demand: &ExpertDemand, options: &DataParallelOptions, folding: LayerFolding,
     bridge: &PerfApiBridge) -> Result<UnisonGlm52DpModel, BuildError> {
     let invalid = |reason: String| BuildError::InvalidProgram { program: name.clone(), reason };
@@ -322,7 +324,7 @@ fn check_parallel(model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DpAttnParallel
     Ok(())
 }
 
-/// 一个 rank 的 target KV；latent 在 host 上时 GPU 只留每个请求的缓冲。
+/// One rank's target KV; with the latent on the host, the GPU keeps only a buffer per request.
 fn target_kv_layout(host_offload: Option<KvHostOffload>) -> KvCacheLayout {
     let mut layout = kv_cache_layout(1, Glm52MtpMode::Off);
     if let Some(offload) = host_offload {
@@ -332,7 +334,8 @@ fn target_kv_layout(host_offload: Option<KvHostOffload>) -> KvCacheLayout {
     layout
 }
 
-/// vLLM 把 draft 的层按 full attention 分配，每个 token 都存；latent 按请求分页的引擎假设只留窗口（同原 arch）。
+/// vLLM allocates the draft's layers as full attention, so every token is stored; an engine that pages the latent per request is assumed
+/// to keep only the window.
 fn draft_kv_part(draft: &Dflash2Draft, sliding_window: u32, windowed: bool) -> KvCachePart {
     let (bytes_per_token, precision) = (draft.kv_bytes_per_token(), KvPrecision::of(draft.kv_dtype()));
     if windowed {
@@ -342,9 +345,9 @@ fn draft_kv_part(draft: &Dflash2Draft, sliding_window: u32, windowed: bool) -> K
     }
 }
 
-// ───────────────────────── 接到 Sim ─────────────────────────
+// ───────────────────────── Sim interface ─────────────────────────
 
-/// draft_tokens 为 0 时按 [`IterwiseUnifiedModel`] 跑，否则按 [`SpeculativeUnifiedModel`] 跑。
+/// Runs as [`IterwiseUnifiedModel`] when draft_tokens is 0, otherwise as [`SpeculativeUnifiedModel`].
 pub struct UnisonGlm52DpModel {
     pub name: String,
     pub forward: CompiledProgram,
@@ -360,7 +363,7 @@ impl UnisonGlm52DpModel {
         if batch.gathered_tokens == 0 { Err("一次迭代至少一个 token".to_string()) } else { Ok(batch) }
     }
 
-    /// 各 rank 的批次。补齐、假 token、分片都由原 arch 的部署规则算好。
+    /// Each rank's batch. Padding, dummy tokens and shards come from the deployment rules.
     fn rank_batches(&self, input: &UnifiedArchInput) -> Result<Vec<IterationBatch>, String> {
         let mut batch = self.normalize(input)?;
         let shard_rows = match self.parallel.indexer_shard_min_context {
@@ -451,7 +454,7 @@ impl SpeculativeUnifiedModel for UnisonGlm52DpModel {
     fn kv_cache_layout(&self) -> KvCacheLayout {
         self.kv_cache_layout.clone()
     }
-    /// latent 在 host 上时，PD 交接过来的 latent 也落在 host，按 token 计。
+    /// With the latent on the host, a latent handed over by PD also lands on the host, counted per token.
     fn handoff_receiver_layout(&self) -> KvCacheLayout {
         match self.host_offload {
             Some(offload) => self.kv_cache_layout.clone().with_part(KvCachePart::per_token(MLA_LATENT_PART, offload.host_bytes_per_token, KvPrecision::FP8_E4M3)),

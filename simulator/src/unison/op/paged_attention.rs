@@ -1,7 +1,7 @@
-//! 整批一次发射、从分页 KV cache 直接读的 attention → L1 `paged_attn_batch_decode`、`paged_attn_batch_prefill`。
-//! 请求取自当前批次的 `decode_requests` / `prefill_chunk_pairs`；
-//! 同一迭代分几次发射时，部署把请求分到几份命名批次，各写一个 `dsl::on_batch`。
-//! 以及 attention 前把 QK norm、rope、输出门融在一起的 kernel → L1 `qk_rms_norm_rope_gate`。
+//! Attention that reads the paged KV cache directly, one launch per batch → L1 `paged_attn_batch_decode`,
+//! `paged_attn_batch_prefill`. The requests are the current batch's `decode_requests` / `prefill_chunk_pairs`. When an iteration
+//! needs several launches, the deployment splits the requests into named batches, with one `dsl::on_batch` each. Also the kernel
+//! before attention that fuses QK norm, rope and the output gate → L1 `qk_rms_norm_rope_gate`.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
@@ -15,9 +15,10 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, AttentionHeads, BuiltOp, OpDescription};
 
-/// 当前批次的 decode 请求一次发射，每个请求 rows_per_request 行 query。sliding_window 含 query 自己那一行，所以一个请求最多读
-/// `sliding_window + rows_per_request − 1` 个 key。output 是全部行的 attention 输出（和 query 同 shape），这次发射写其中
-/// 这些请求的行。没有 decode 请求时写零。launched_requests 是发射的请求数：部署补齐到捕获尺寸时大于真实请求数，不补齐时给 None。
+/// One launch for the current batch's decode requests, rows_per_request query rows each. sliding_window includes the query's own
+/// row, so a request reads at most `sliding_window + rows_per_request − 1` keys. output is the attention output of all rows
+/// (query's shape), of which this launch writes these requests' rows. Writes zero without decode requests. launched_requests is
+/// the launched request count: above the real count when the deployment pads to a capture size, None without padding.
 pub fn paged_batch_decode(name: &str, query: Tensor, kv_dtype: DType, output: Tensor, rows_per_request: u32, sliding_window: Option<u32>, launched_requests: Option<RowCountSource>, heads: &AttentionHeads) {
     let (query_dtype, output_dtype) = check_query(name, query, output, heads);
     let description = PagedBatchDecodeOpDescription {
@@ -48,7 +49,7 @@ fn check_query(name: &str, query: Tensor, output: Tensor, heads: &AttentionHeads
 
 struct PagedBatchDecodeOpDescription {
     config: PagedAttnBatchDecodeKernelConfig,
-    /// 一个请求最多读多少个 key。
+    /// The most keys one request reads.
     longest_read: u32,
     launched_requests: Option<RowCountSource>,
 }
@@ -87,8 +88,8 @@ impl BuiltOp for BuiltPagedBatchDecodeOp {
     }
 }
 
-/// 当前批次的 prefill chunk 一次发射，因果 attention。sliding_window 含 query 自己那一行，所以前缀最多读 `sliding_window − 1` 个 key。
-/// output 同 [`paged_batch_decode`]。没有 prefill 请求时写零。
+/// One launch for the current batch's prefill chunks, causal attention. sliding_window includes the query's own row, so at most
+/// `sliding_window − 1` prefix keys are read. output is as in [`paged_batch_decode`]. Writes zero without prefill requests.
 pub fn paged_batch_prefill(name: &str, query: Tensor, kv_dtype: DType, output: Tensor, sliding_window: Option<u32>, heads: &AttentionHeads) {
     let (query_dtype, output_dtype) = check_query(name, query, output, heads);
     let description = PagedBatchPrefillOpDescription {
@@ -110,7 +111,7 @@ pub fn paged_batch_prefill(name: &str, query: Tensor, kv_dtype: DType, output: T
 
 struct PagedBatchPrefillOpDescription {
     config: PagedAttnBatchPrefillKernelConfig,
-    /// 一个请求最多读多少个已缓存的 key。
+    /// The most cached keys one request reads.
     longest_prefix: u32,
 }
 
@@ -142,8 +143,9 @@ impl BuiltOp for BuiltPagedBatchPrefillOp {
     }
 }
 
-/// 打包的投影输出 [rows, (query 门 + query + key + value)] 一次过 QK 的 RMSNorm、rope，并切出输出门。rotary_dim 是每个头里旋转的维数，
-/// mrope 是多段位置。返回同宽的 [rows, 2·query + 2·kv]，各段由调用方用 `dsl::define_parts` 标。
+/// Applies the QK RMSNorm and rope to the packed projection output [rows, (query gate + query + key + value)] in one launch and
+/// splits off the output gate. rotary_dim is the rotated dimensions per head; mrope means multi-section positions. Returns [rows,
+/// 2·query + 2·kv], equally wide; the caller names the parts with `dsl::define_parts`.
 pub fn qk_rms_norm_rope_gate(name: &str, packed: Tensor, heads: &AttentionHeads, rotary_dim: Dim, mrope: bool) -> Tensor {
     let info = dsl::tensor_info(packed);
     let width = 2 * (heads.query_heads.get() + heads.kv_heads.get()) * heads.head_dim.get();

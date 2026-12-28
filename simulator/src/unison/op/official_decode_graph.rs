@@ -1,8 +1,9 @@
-//! 厂商（MSA）在自己的 decode 图里逐次发射测出来的四个 L1 kind：`official_target_attention`、`official_target_moe`、
-//! `official_verify_head`、`official_dspark`。每次发射是图里的一整个融合 kernel（权重、KV 和跨 rank 的交换都在里面，由 config 说明），
-//! 所以签名里只有它读写的 hidden states 和 token，权重不单列。
+//! Four L1 kinds the vendor (MSA) measured launch by launch in its own decode graph: `official_target_attention`, `official_target_moe`,
+//! `official_verify_head`, `official_dspark`. A launch is one whole fused kernel of the graph (weights, KV and cross-rank exchange are
+//! inside it, as the config describes), so the signatures only have the hidden states and tokens it reads and writes, not the weights.
 //!
-//! 图按请求数的区间各捕获一份：一次发射在每个区间是不同的特化，运行时按请求数选（[`BatchDispatch`]，共用一个 slot）。
+//! A graph is captured per range of request counts: a launch has a different specialization in each range, picked at run time by
+//! request count ([`BatchDispatch`], sharing one slot).
 
 use crate::unison::op::compound::batch_dispatch::BatchDispatch;
 use crate::unison::op::compound::Op;
@@ -19,7 +20,7 @@ use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 use std::sync::Arc;
 
-/// 一次发射在一段请求数上的特化。
+/// A launch's specialization for one range of request counts.
 #[derive(Clone, Debug)]
 pub struct CapturedSegment<Config> {
     pub min_requests: u32,
@@ -27,14 +28,14 @@ pub struct CapturedSegment<Config> {
     pub config: Config,
 }
 
-/// 一个 target 层里的 attention 或 indexer 发射：就地更新 hidden 和选中的块。Input 是每个请求这一步之前已有的上下文
-/// （批次里 decode 请求的 `kv_len`）。
+/// An attention or indexer launch in a target layer: updates hidden and the selected blocks in place. The Input is each request's
+/// context before this step (`kv_len` of the batch's decode requests).
 pub fn official_target_attention(name: &str, segments: Vec<CapturedSegment<OfficialTargetAttentionKernelConfig>>, hidden: Tensor, selected_blocks: Tensor) {
     let input = |batch: &IterationBatch| OfficialTargetAttentionKernelInput { histories: batch.decode_kv_lens() };
     dsl::record_op(name, Box::new(SegmentedDescription::<OfficialTargetAttentionSpec> { segments, input }), vec![hidden], vec![], vec![hidden, selected_blocks]);
 }
 
-/// verify 图的输入、LM head 和收尾的一次发射：读 reads，产生一个 [reads[0] 的行, output] 的张量。
+/// One launch of the verify graph's input, LM head or finish: reads `reads` and produces a tensor [reads[0]'s rows, output].
 pub fn official_verify_head(name: &str, segments: Vec<CapturedSegment<OfficialVerifyHeadKernelConfig>>, reads: Vec<Tensor>, output: NewOutput) -> Tensor {
     let input = |batch: &IterationBatch| OfficialVerifyHeadKernelInput { batch_size: batch.request_count };
     dsl::record_op(name, Box::new(SegmentedDescription::<OfficialVerifyHeadSpec> { segments, input }), reads, vec![output], vec![])[0]
@@ -89,14 +90,15 @@ where
     }
 }
 
-/// 连续几层的 FFN 发射。这几层的 kernel 相同，只是各层这一批命中的不同专家数不同：每层各查一次价，slot 里是平均值，
-/// 调用者把它放在盖住这几层的 [`repeat`](crate::unison::op::repeat) 里，乘回层数就是各层之和。
+/// The FFN launches of consecutive layers. They use the same kernel but this batch hits a different number of distinct experts in
+/// each layer: each layer is priced once and the slot holds the mean. The caller puts it in a
+/// [`repeat`](crate::unison::op::repeat) over these layers, which multiplies it back to their sum.
 #[derive(Clone, Debug)]
 pub struct OfficialMoeLayers {
     pub first_layer: u32,
-    /// `[请求数 - 1][第几层]`：一批请求的验证行一共命中多少个不同的专家。
+    /// `[requests - 1][layer]`: how many distinct experts the verify rows of a batch hit in total.
     pub distinct_experts: Vec<Vec<u32>>,
-    /// 价格还取决于上下文长度（只服务一个请求的图）。
+    /// The price also depends on the context length (graphs that serve a single request).
     pub depends_on_history: bool,
 }
 
@@ -148,8 +150,8 @@ impl BuiltOp for BuiltMoeOp {
     }
 }
 
-/// draft 图的一次发射：读 rows，产生 [rows 的行, output] 的张量。`work` 是全部请求合计的工作量（退役的行或窗口内的上下文），
-/// kernel 按每个请求的平均计价；None 是固定工作量的发射。
+/// One launch of the draft graph: reads rows and produces a tensor [rows' rows, output]. `work` is the total work of all requests
+/// (retired rows, or context in the window), which the kernel prices by its mean per request; None is a launch with fixed work.
 pub fn official_dspark(name: &str, config: OfficialDsparkKernelConfig, work: Option<RowCountSource>, rows: Tensor, output: Vec<Extent>) -> Tensor {
     let output = NewOutput { name: format!("{name}.output"), shape: output, dtype: rows.dtype() };
     dsl::record_op(name, Box::new(DsparkDescription { config, work }), vec![rows], vec![output], vec![])[0]

@@ -1,20 +1,22 @@
-//! DSA kpool 稀疏 MLA attention 的 op 签名（GLM-5.3）。建模照搬 `worklet/glm53_dsa_attn_local.rs`。
+//! Op signatures of DSA kpool sparse MLA attention (GLM-5.3).
 //!
-//! - `q_kv_rms_norm` → L1 `q_kv_rms_norm`；`batched_gemm` → L1 `batched_gemm`（MLA 的 q absorb / v up）；
-//! - `indexer_head_weights` → L1 `gemm_fp32_output`（fp32 输入）；
-//! - `pooled_index_cache_update` → L1 `dsa_pooled_index_cache_update`（decode 请求的池化 key 写进 indexer cache）；
-//! - `paged_mqa_logits_decode` / `persistent_topk_decode` → 对应的 decode L1；
-//! - `prefill_indexer` → `dsa_mqa_logits_prefill` + `dsa_topk_prefill` 两个 slot（按 logits 预算分块，每块各发射一次）；
-//! - `mla_cache_append` → L1 `mla_cache_append`（在 q 吸收之前写）；
-//! - `kpool_sparse_mla` → 现有复合 L2 op `Glm53KpoolSparseMlaOp`（index remap、prefill、decode 三个 slot）；
-//!   在 `dsl::when` 里且谓词不成立时不调用它的 eval：三个 slot 写零，Input 照它的 `derive_shape` 在这里重写（那个函数是私有的）；
-//! - `indexer_weight_scale` / `gather_pools` / `write_pools` / `seed_pool_tail` / `expand_pools` / `index_key_layer_norm`：引擎里各有专门的
-//!   kernel，还没有 L1 kind，按 `elementwise` 的字节占位计价；操作数和 `math` 写明真实的计算；
-//! - 其余没有专门 L1 kind 的小发射（[`launch`] 和它上面的几个函数）：逐次列出，按 `elementwise` 的字节计价，`math` 写明各算什么；
-//! - `glue`：只知道读写多少字节的 layout copy，每行字节数是原 worklet 测出来的常数。
+//! - `q_kv_rms_norm` → L1 `q_kv_rms_norm`; `batched_gemm` → L1 `batched_gemm` (MLA's q absorb / v up);
+//! - `indexer_head_weights` → L1 `gemm_fp32_output` (fp32 input);
+//! - `pooled_index_cache_update` → L1 `dsa_pooled_index_cache_update` (decode requests' pooled keys into the indexer cache);
+//! - `paged_mqa_logits_decode` / `persistent_topk_decode` → the matching decode L1;
+//! - `prefill_indexer` → two slots, `dsa_mqa_logits_prefill` + `dsa_topk_prefill` (one launch each per logits-budget chunk);
+//! - `mla_cache_append` → L1 `mla_cache_append` (written before q absorb);
+//! - `kpool_sparse_mla` → the composite L2 op `Glm53KpoolSparseMlaOp` (three slots: index remap, prefill, decode). Inside `dsl::when` with
+//!   a false predicate its eval is not called: the three slots write zero, with Inputs derived here as in its private `derive_shape`;
+//! - `indexer_weight_scale` / `gather_pools` / `write_pools` / `seed_pool_tail` / `expand_pools` / `index_key_layer_norm`: each has its own
+//!   kernel in the engine but no L1 kind yet, so it is priced as an `elementwise` byte placeholder; operands and `math` give the real
+//!   computation;
+//! - other small launches without an L1 kind ([`launch`] and the functions built on it): listed one by one, priced by `elementwise` bytes,
+//!   with `math` stating what each computes;
+//! - `glue`: layout copies known only by the bytes they read and write; bytes per row are measured constants.
 //!
-//! indexer 的池 cache、尾部环和 MLA cache 是请求状态（`dsl::request_state`），读写它们的 op 都列作操作数。KV 容量另由部署的 cache 布局算，
-//! 不从这里的 shape 推。
+//! The indexer's pool cache and tail ring and the MLA cache are request state (`dsl::request_state`), listed as operands of the ops that
+//! read or write them. KV capacity comes from the deployment's cache layout, not from the shapes here.
 
 use crate::common::gpu::{compute_capability, sm_count};
 use crate::unison::op::compound::glm53_kpool_sparse_mla::{Glm53KpoolSparseMlaConfig, Glm53KpoolSparseMlaInput, Glm53KpoolSparseMlaOp};
@@ -44,16 +46,16 @@ use crate::unison::op::math::{OpMath, PoolCompressionMath, ReductionKernel, RowG
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SlotLaunches};
 use crate::unison::op::workspace::{Workspace, WorkspaceKind, WorkspaceQuery};
 
-/// Sim 的 DType 没有 int32：索引类输出（top-k 下标、展开后的池下标）借 Fp32 表示每个 4 字节。不计价。
+/// The Sim's DType has no int32: index outputs (top-k indices, expanded pool indices) use Fp32 for its 4 bytes each. Not priced.
 const INDEX_STANDIN_DTYPE: DType = DType::Fp32;
 
-/// prefill indexer 的 key 工作区：每个 max_model_len 40 个 key（照原 worklet `PREFILL_KEY_WORKSPACE_PER_MODEL_LEN`）。
+/// Key workspace of the prefill indexer: 40 keys per max_model_len, as in vLLM's `get_max_prefill_buffer_size`.
 const PREFILL_KEY_WORKSPACE_PER_MODEL_LEN: u64 = 40;
 
-// ───────────────────────── q / kv 的 RMSNorm ─────────────────────────
+// ───────────────────────── RMSNorm on q / kv ─────────────────────────
 
-/// 一次 launch 同时归一化打包张量的 "q" 段和 "kv" 段（vLLM 的 fused q/kv a norm）。输出与输入同 shape。
-/// weights 是 [q 的 norm 权重, kv 的 norm 权重]；训练给 None：backward 还没有写它们的梯度。
+/// One launch normalizes both the "q" and "kv" parts of a packed tensor (vLLM's fused q/kv a norm). The output has the input's shape.
+/// weights is [q norm weight, kv norm weight]; training passes None because its backward does not write their gradients yet.
 pub fn q_kv_rms_norm(name: &str, packed: Tensor, weights: Option<[Tensor; 2]>, epsilon: f64) -> Tensor {
     let packed_info = dsl::tensor_info(packed);
     let op_description = QKvRmsNormOpDescription {
@@ -76,7 +78,7 @@ pub fn q_kv_rms_norm(name: &str, packed: Tensor, weights: Option<[Tensor; 2]>, e
 struct QKvRmsNormOpDescription {
     config: QKvRmsNormKernelConfig,
     row_count_source: RowCountSource,
-    /// 只影响操作数名。
+    /// Affects only operand names.
     has_weights: bool,
 }
 
@@ -114,16 +116,16 @@ impl BuiltOp for BuiltQKvRmsNormOp {
     }
 }
 
-// ───────────────────────── 按头的 batched gemm ─────────────────────────
+// ───────────────────────── Per-head batched gemm ─────────────────────────
 
-/// 每个头一个 gemm：input [rows, heads·k]，weight [heads, n, k]，输出 [rows, heads·n]。
-/// MLA 的 q absorb（k = qk_nope，n = latent）和 v up（k = latent，n = v_head_dim）各用自己的 backend，
-/// 由部署的 `BackendDefaults` 按调用名区分（`.call("dsa.q_absorb", …)`）。
+/// One gemm per head: input [rows, heads·k], weight [heads, n, k], output [rows, heads·n].
+/// MLA's q absorb (k = qk_nope, n = latent) and v up (k = latent, n = v_head_dim) use different backends, told apart by call name in the
+/// deployment's `BackendDefaults` (`.call("dsa.q_absorb", …)`).
 pub fn batched_gemm(name: &str, input: Tensor, weight: Tensor) -> Tensor {
     record_batched_gemm(name, input, weight, None)
 }
 
-/// 同 [`batched_gemm`]，结果写进已有的 output（可以是一段行的视图：`dsl::view_with_rows`）。
+/// Like [`batched_gemm`], writing into an existing output (which may be a view of some rows: `dsl::view_with_rows`).
 pub fn batched_gemm_into(name: &str, input: Tensor, weight: Tensor, output: Tensor) {
     record_batched_gemm(name, input, weight, Some(output));
 }
@@ -198,11 +200,11 @@ impl BuiltOp for BuiltBatchedGemmOp {
     }
 }
 
-// ───────────────────────── indexer 的 head weights ─────────────────────────
+// ───────────────────────── Indexer head weights ─────────────────────────
 
-/// indexer 的每头权重：vLLM 在 fp32 里算 `weights_proj(hidden.float())`。L1 是 fp32 输入的 `gemm_fp32_output`；
-/// 那次 cast 是另一次发射（[`cast_to_fp32`]），这里读它的输出；训练的模型没有单列它，直接给 bf16 的 hidden。
-/// weight [index_heads, hidden]，输出 [rows, index_heads] fp32。
+/// The indexer's per-head weights: vLLM computes `weights_proj(hidden.float())` in fp32. The L1 is `gemm_fp32_output` with fp32 input; that
+/// cast is a separate launch ([`cast_to_fp32`]) whose output is read here. The training model does not list the cast and passes the bf16
+/// hidden directly. weight [index_heads, hidden], output [rows, index_heads] fp32.
 pub fn indexer_head_weights(name: &str, hidden: Tensor, weight: Tensor) -> Tensor {
     let hidden_info = dsl::tensor_info(hidden);
     let weight_info = dsl::tensor_info(weight);
@@ -264,37 +266,39 @@ impl BuiltOp for BuiltIndexerHeadWeightsOp {
     }
 }
 
-// ───────────────────────── 字节占位的 glue ─────────────────────────
+// ───────────────────────── Byte-placeholder glue ─────────────────────────
 
-/// glue 按多少行发射、发射几次。没有行的迭代不发射。
+/// How many rows a glue launches with, and how many times. Iterations without rows do not launch it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RowwiseOpRowCount {
-    /// 这一迭代的全部真实 token。
+    /// All real tokens of the iteration.
     Tokens,
-    /// prefill（含 chunked）请求的新 token 数。
+    /// New tokens of prefill requests (including chunked ones).
     PrefillTokens,
-    /// rows 的每行 row_bytes 字节，合成每行 priced_row_bytes 字节来计价（向上取整）。elementwise 的行按总字节存，这样用得上已测的行。
+    /// rows rows of row_bytes bytes, repacked to priced_row_bytes per row (rounded up). elementwise rows are stored by total bytes, so
+    /// measured rows fit.
     Repacked { rows: RowCountSource, row_bytes: u32, priced_row_bytes: u32 },
-    /// prefill token 数除以它，向上取整：每行字节数很小的发射，按几行合成一行计价。
+    /// Prefill tokens divided by this, rounded up: launches with very few bytes per row are priced several rows at a time.
     PrefillTokensDividedBy(u32),
-    /// 有 prefill 的迭代里固定这么多行，和批次大小无关。
+    /// This fixed row count in iterations with prefill, whatever the batch size.
     FixedWithPrefill(u32),
-    /// 全部 prefill 行，只在 prefill indexer 被跳过（全部选中，host 直接写因果下标）的迭代发射。
+    /// All prefill rows, only in iterations that skip the prefill indexer (everything is selected; the host writes causal indices
+    /// directly).
     CausalPrefillTokens { index_topk: u32 },
-    /// prefill indexer 的每次打分各发射一次，行数是那次打分的行数。
+    /// One launch per scoring pass of the prefill indexer, with that pass's rows.
     PrefillIndexerChunks(PrefillIndexerPlan),
-    /// prefill indexer 每打一包请求发射一次，行数是这一包请求的池数。
+    /// One launch per pack of requests the prefill indexer scores, with that pack's pools as rows.
     PrefillIndexerPacks(PrefillIndexerPlan),
-    /// decode 请求的全部行（投机验证时多于请求数）。
+    /// All rows of decode requests (more than the requests under verify).
     DecodeRows,
-    /// decode 行，只在 decode indexer 跑的迭代发射（见 [`decode_indexer_runs`]）。
+    /// Decode rows, only in iterations where the decode indexer runs (see [`decode_indexer_runs`]).
     IndexedDecodeRows { index_topk: u32 },
-    /// decode 行，只在 decode indexer 被跳过（全部选中，host 直接写因果下标）的迭代发射。
+    /// Decode rows, only in iterations that skip the decode indexer (everything is selected; the host writes causal indices directly).
     CausalDecodeRows { index_topk: u32 },
 }
 
 impl RowwiseOpRowCount {
-    /// 每次发射的行数；不发射时为空。同样的发射重复几遍另由 [`RowwiseOpCost::launch_count`] 记。
+    /// Rows of each launch; empty when it does not launch. Repeats of an identical launch are in [`RowwiseOpCost::launch_count`].
     fn launches(self, batch: &IterationBatch) -> Vec<u32> {
         let when = |runs: bool, rows: u32| if runs { rows } else { 0 };
         let prefill_tokens = batch.prefill_token_count();
@@ -319,26 +323,26 @@ impl RowwiseOpRowCount {
     }
 }
 
-/// 一个 glue 的计价：每行读写多少字节（原 worklet 测出的常数）、按什么行发射、发射几次。
+/// Price of one glue: bytes read and written per row (measured constants), which rows it launches with, and how often.
 #[derive(Clone, Copy, Debug)]
 pub struct RowwiseOpCost {
     pub input_bytes_per_row: u32,
     pub output_bytes_per_row: u32,
     pub rows: RowwiseOpRowCount,
-    /// 同样的 launch 发几次：编成 `Scale{launch_count}`。
+    /// How many times the same launch repeats: compiled as `Scale{launch_count}`.
     pub launch_count: u32,
-    /// 部署的 kernel path 不发射它时为假：slot 照样在，写零（照原 worklet 的 push_or_zero）。
+    /// False when the deployment's kernel path does not launch it: the slot is still created and writes zero.
     pub kernel_runs: bool,
 }
 
-/// 字节占位的 glue，产生一个新张量 [reads[0] 的行, output_width]。行数为零的迭代写零。
+/// Byte-placeholder glue that makes a new tensor [rows of reads[0], output_width]. Writes zero in iterations without rows.
 pub fn glue(name: &str, reads: &[Tensor], output_width: Dim, output_dtype: DType, cost: RowwiseOpCost) -> Tensor {
     let op_description = glue_op_description(cost, OperandNames::default());
     let output = NewOutput { name: format!("{name}.output"), shape: vec![reads[0].shape()[0].clone(), Extent::Fixed(output_width)], dtype: output_dtype };
     dsl::record_op(name, Box::new(op_description), reads.to_vec(), vec![output], vec![])[0]
 }
 
-/// indexer key 的 LayerNorm（weight 和 bias 都是 [index_dim] fp32），按 cost 的字节计价。
+/// LayerNorm on the indexer key (weight and bias are both [index_dim] fp32), priced by cost's bytes.
 pub fn index_key_layer_norm(name: &str, key: Tensor, [weight, bias]: [Tensor; 2], cost: RowwiseOpCost) -> Tensor {
     let output = NewOutput { name: format!("{name}.output"), shape: key.shape(), dtype: key.dtype() };
     let math = OpMath::LayerNorm { eps: INDEX_KEY_LAYER_NORM_EPS, reduction: ReductionKernel::Persistent };
@@ -346,8 +350,8 @@ pub fn index_key_layer_norm(name: &str, key: Tensor, [weight, bias]: [Tensor; 2]
     dsl::record_op_with_math(name, Box::new(glue_op_description(cost, names)), math, vec![key, weight, bias], vec![output], vec![])[0]
 }
 
-/// 每头权重乘上 query 的量化 scale 和 softmax scale（index_head_dim^-0.5 · index_heads^-0.5），按 cost 的字节计价。
-/// head_weights、query_scale 和输出都是 [rows, index_heads] fp32。
+/// Multiplies each head's weight by the query's quantization scale and the softmax scale (index_head_dim^-0.5 · index_heads^-0.5), priced
+/// by cost's bytes. head_weights, query_scale and the output are all [rows, index_heads] fp32.
 pub fn indexer_weight_scale(name: &str, head_weights: Tensor, query_scale: Tensor, indexer: &KpoolIndexer, cost: RowwiseOpCost) -> Tensor {
     dsl::expect_shape(name, query_scale, &head_weights.shape());
     let math = OpMath::IndexerWeightScale { scale: indexer.softmax_scale() };
@@ -356,16 +360,19 @@ pub fn indexer_weight_scale(name: &str, head_weights: Tensor, query_scale: Tenso
     dsl::record_op_with_math(name, Box::new(glue_op_description(cost, names)), math, vec![head_weights, query_scale], vec![output], vec![])[0]
 }
 
-/// 没有专门 L1 kind 的一次发射，按 cost 的字节计价。math 写明算什么。outputs 是新张量，in_place 是原地写的（也要列在 reads 里，除非
-/// 这次发射把它整个写满）；names 和 reads / outputs‖in_place 逐位对应。返回新张量。
+/// One launch without an L1 kind, priced by cost's bytes. math states what it computes. outputs are new tensors; in_place are written in
+/// place (list them in reads too, unless this launch overwrites them entirely); names matches reads and outputs‖in_place position by
+/// position. Returns the new tensors.
 pub fn launch(name: &str, math: OpMath, names: OperandNames, reads: &[Tensor], outputs: Vec<NewOutput>, in_place: &[Tensor], cost: RowwiseOpCost) -> Vec<Tensor> {
     dsl::record_op_with_math(name, Box::new(glue_op_description(cost, names)), math, reads.to_vec(), outputs, in_place.to_vec())
 }
 
-/// 只给别的发射准备下标、掩码、长度的小发射：没有 IR 张量，formula 写明算什么。行数为零的迭代写零。
+/// Small launches that only prepare indices, masks or lengths for others: no IR tensors; formula says what they compute. Writes zero
+/// without rows.
 ///
-/// 读写不接成 IR 张量：读的是批次的元数据（每行的位置、每请求的长度），IR 用批次描述它们，不当张量传；接上输出就要给读它的
-/// kernel 加操作数。所以清单里没有它们的输出（每行 4 字节的 int32），workspace 也保持未知。
+/// They are not wired as IR tensors because they read batch metadata (each row's position, each request's length), which the IR describes
+/// through the batch; wiring their outputs would add operands to the kernels that read them. So the listing lacks their outputs (int32, 4
+/// bytes per row) and their workspace stays unknown.
 pub fn helper_launch(name: &str, formula: &'static str, cost: RowwiseOpCost) {
     launch(name, OpMath::Launch { formula }, OperandNames::default(), &[], vec![], &[], cost);
 }
@@ -446,39 +453,41 @@ impl BuiltOp for BuiltGlueOp {
 
 // ───────────────────────── kpool indexer ─────────────────────────
 
-/// kpool indexer 的形状和物理约定：indexer 头在 TP rank 间复制（不切）。
+/// Shape and physical layout of the kpool indexer: its heads are replicated across TP ranks, not sharded.
 #[derive(Clone, Debug)]
 pub struct KpoolIndexer {
     pub index_heads: Dim,
     pub index_head_dim: Dim,
     pub index_topk: u32,
-    /// 每 tokens_per_pool 个 token 汇成一个池（模型 config 的 index_kpool）；top-k 在池上选（index_topk / tokens_per_pool 个池）。
+    /// Every tokens_per_pool tokens form one pool (index_kpool in the model config); top-k runs over pools (index_topk / tokens_per_pool).
     pub tokens_per_pool: u32,
     pub max_model_len: u32,
     pub cache_block_size: u32,
-    /// prefill logits 一块最多多少字节（部署的 kernel path 设定）。
+    /// The most bytes in one chunk of prefill logits (set by the deployment's kernel path).
     pub max_logits_bytes: u64,
-    /// 每个 decode 请求这一迭代的行数：普通解码 1，投机验证 1 + draft 数。部署定，进 kernel config。
+    /// Rows per decode request in this iteration: 1 in plain decode, 1 + draft tokens under verify. Set by the deployment, in the kernel
+    /// config.
     pub verify_width: u32,
-    /// 上下文长短不一的 decode 批次怎么计价。
+    /// How a decode batch with unequal contexts is priced.
     pub decode_pricing: DecodeIndexerPricing,
-    /// 有 prefill 就打分，不看批次里的上下文长度：在 ShardQ 的那份批次上用，它的上下文是折算过的，要不要打分已由整批决定。
+    /// Scores whenever there is prefill, ignoring context lengths in the batch. For ShardQ's own batch, whose contexts are converted; the
+    /// whole batch already decided whether to score.
     pub scores_every_prefill: bool,
 }
 
-/// 上下文长短不一的 decode 批次，indexer 的 logits 和 top-k 怎么计价。
+/// How the indexer's logits and top-k are priced for a decode batch with unequal contexts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeIndexerPricing {
-    /// 两个 kernel 都按最长的上下文，top-k 用均匀随机分数的网格。
+    /// Both kernels at the longest context, top-k on the grid with uniform random scores.
     LongestContext,
-    /// 按每个 kernel 怎么分摊不等长的请求计价：logits 按平均池数；top-k 一行一个 CTA，一波放得下时按最长的行，
-    /// 放不下时把各行依次派给最早空出来的 SM。
-    /// cooperative：引擎对不超过 64 行的批次改用 cooperative top-k（给出它的候选 backend），
-    /// 只在长行 kernel 是引擎 auto 链上的那几个、且 GPU 支持时生效。
+    /// Each kernel by how it spreads unequal requests: logits at the mean pool count; top-k has one CTA per row, priced at the longest row
+    /// when one wave holds them all, otherwise by assigning rows in order to the first free SM. cooperative: the engine uses cooperative
+    /// top-k (these are its candidate backends) for batches of at most 64 rows. It applies only when the long-row kernel is one on the
+    /// engine's auto chain and the GPU supports it.
     PerRequest { cooperative: Option<&'static [&'static str]> },
 }
 
-/// prefill indexer 怎么分块（vLLM 的 `_split_indexer_prefill_chunks`）要用的量。
+/// What chunking the prefill indexer needs (vLLM's `_split_indexer_prefill_chunks`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PrefillIndexerPlan {
     index_topk: u32,
@@ -494,7 +503,7 @@ impl KpoolIndexer {
             scores_every_prefill: self.scores_every_prefill }
     }
 
-    /// 选出的池展开之后一行多少个下标：index_topk 个，加上还没满的池里最多 tokens_per_pool − 1 个。
+    /// Indices per row after selected pools are expanded: index_topk, plus up to tokens_per_pool − 1 from the incomplete pool.
     pub fn expanded_width(&self) -> u32 {
         self.index_topk + self.tokens_per_pool - 1
     }
@@ -503,7 +512,7 @@ impl KpoolIndexer {
         self.index_topk / self.tokens_per_pool
     }
 
-    /// 出处（vLLM 5629b2614）：`models/glm5next/common/attention.py` 的 `self.softmax_scale`。
+    /// Source (vLLM 5629b2614): `self.softmax_scale` in `models/glm5next/common/attention.py`.
     pub(super) fn softmax_scale(&self) -> f64 {
         f64::from(self.index_head_dim.get()).powf(-0.5) * f64::from(self.index_heads.get()).powf(-0.5)
     }
@@ -513,20 +522,20 @@ impl KpoolIndexer {
     }
 }
 
-/// indexer 每个请求的状态，和压缩一池时用的参数。
+/// The indexer's state per request, and the parameter used to compress a pool.
 #[derive(Clone, Copy)]
 pub struct IndexPools {
-    /// [Requests, max_model_len / tokens_per_pool, index_dim + 4] fp8：每池一个旋转并量化后的 key（"key" 段）和它的 scale
-    /// （"scale" 段，4 个相同的 UE8M0 字节，借 fp8 表示）。
+    /// [Requests, max_model_len / tokens_per_pool, index_dim + 4] fp8: per pool, one rotated and quantized key (part "key") and its scale
+    /// (part "scale": 4 identical UE8M0 bytes, declared as fp8).
     pub pool_cache: Tensor,
-    /// [Requests, 2, ring, index_dim] bf16：最近 ring 个 token 的 key（0）和 gate_score（1），token 位置 p 在 p % ring。
+    /// [Requests, 2, ring, index_dim] bf16: key (0) and gate_score (1) of the last ring tokens; token position p is at p % ring.
     pub tail_cache: Tensor,
-    /// [tokens_per_pool, index_dim] fp32 参数：加在 gate_score 上。
+    /// [tokens_per_pool, index_dim] fp32 parameter, added to gate_score.
     pub position_bias: Tensor,
 }
 
 impl IndexPools {
-    /// prefix 是层内的名字前缀，例如 `layers.3.dsa.indexer`。
+    /// prefix is the name prefix within the layer, e.g. `layers.3.dsa.indexer`.
     pub fn new(prefix: &str, indexer: &KpoolIndexer) -> Self {
         let (tokens_per_pool, index_dim) = (Dim::param("index_kpool", indexer.tokens_per_pool), indexer.index_head_dim.clone());
         let pools = Dim::param("max_model_len", indexer.max_model_len) / tokens_per_pool.clone();
@@ -544,7 +553,8 @@ impl IndexPools {
     }
 }
 
-/// 每个 prefill token 取出以它结尾的一池 (key, gate_score)，各 [PrefillTokens, tokens_per_pool, index_dim]；按 cost 的字节计价。
+/// For each prefill token, the (key, gate_score) pool ending at it, each [PrefillTokens, tokens_per_pool, index_dim]; priced by cost's
+/// bytes.
 pub fn gather_pools(name: &str, index_key: Tensor, gate_score: Tensor, indexer: &KpoolIndexer, cost: RowwiseOpCost) -> (Tensor, Tensor) {
     let pools = |suffix: &str| NewOutput {
         name: format!("{name}.{suffix}"),
@@ -558,41 +568,43 @@ pub fn gather_pools(name: &str, index_key: Tensor, gate_score: Tensor, indexer: 
     (outputs[0], outputs[1])
 }
 
-/// 把 prefill 里凑满的池各压成一个 key，原地写进 pool_cache；按 cost 的字节计价。
+/// Compresses each pool completed in prefill into one key, written in place into pool_cache; priced by cost's bytes.
 pub fn write_pools(name: &str, (key_pools, gate_score_pools): (Tensor, Tensor), pools: &IndexPools, indexer: &KpoolIndexer, cost: RowwiseOpCost) {
     let names = OperandNames { reads: &["key_pools", "gate_score_pools", "position_bias", "pool_cache"], writes: &["pool_cache"] };
     dsl::record_op_with_math(name, Box::new(glue_op_description(cost, names)), OpMath::WritePools(indexer.pool_compression()),
         vec![key_pools, gate_score_pools, pools.position_bias, pools.pool_cache], vec![], vec![pools.pool_cache]);
 }
 
-/// 把每个 prefill 请求最后几个 token 的 key 和 gate_score 原地写进 tail_cache；按 cost 的字节计价。
+/// Writes the key and gate_score of each prefill request's last tokens in place into tail_cache; priced by cost's bytes.
 pub fn seed_pool_tail(name: &str, index_key: Tensor, gate_score: Tensor, pools: &IndexPools, indexer: &KpoolIndexer, cost: RowwiseOpCost) {
     let names = OperandNames { reads: &["key", "gate_score", "tail_cache"], writes: &["tail_cache"] };
     dsl::record_op_with_math(name, Box::new(glue_op_description(cost, names)), OpMath::SeedPoolTail { tokens_per_pool: indexer.tokens_per_pool },
         vec![index_key, gate_score, pools.tail_cache], vec![], vec![pools.tail_cache]);
 }
 
-/// 选中的池展开成 token 下标 [pools 的行数, index_topk + tokens_per_pool − 1]（int32，借 fp32 表示）；按 cost 的字节计价。
-/// decode 行和 prefill 行各发射一次（先 prefill），rows 说明这次是哪些行，输出里只有这些行有内容。
+/// Expands selected pools into token indices [rows of pools, index_topk + tokens_per_pool − 1] (int32, declared as fp32); priced by cost's
+/// bytes. Decode rows and prefill rows launch separately (prefill first); rows says which this launch covers, and only those rows of the
+/// output are filled.
 pub fn expand_pools(name: &str, pools: Tensor, rows: RowGroup, indexer: &KpoolIndexer, cost: RowwiseOpCost) -> Tensor {
     let names = OperandNames { reads: &["pools"], writes: &["output"] };
     let math = OpMath::ExpandPools { tokens_per_pool: indexer.tokens_per_pool, rows };
     launch(name, math, names, &[pools], vec![index_output(name, pools, indexer.expanded_width())], &[], cost)[0]
 }
 
-/// 选中的池号转成 int64，给 [`expand_pools`] 读。Sim 的 DType 没有整数，借 fp32 表示：输出的一个 int64 占两列。
+/// Converts selected pool ids to int64 for [`expand_pools`]. The Sim's DType has no integers, so fp32 stands in: an int64 takes two
+/// columns.
 pub fn pool_ids_to_int64(name: &str, pools: Tensor, rows: RowGroup, indexer: &KpoolIndexer, cost: RowwiseOpCost) -> Tensor {
     let names = OperandNames { reads: &["input"], writes: &["output"] };
     launch(name, OpMath::ToInt64 { rows }, names, &[pools], vec![index_output(name, pools, 2 * indexer.selected_pool_count())], &[], cost)[0]
 }
 
-/// 和 rows_like 行数相同的下标张量。
+/// An index tensor with as many rows as rows_like.
 fn index_output(name: &str, rows_like: Tensor, width: u32) -> NewOutput {
     NewOutput { name: format!("{name}.output"), shape: vec![rows_like.shape()[0].clone(), Extent::Fixed(Dim::lit(width))], dtype: INDEX_STANDIN_DTYPE }
 }
 
-/// 稀疏 attention 读的下标缓冲 [Tokens, width]（int32，借 fp32 表示）：请求内的 token 位置，−1 是空位。
-/// 先由 [`clear_token_indices`] 填满 −1，再由 [`write_token_indices`] 或 [`write_causal_indices`] 写进各行。
+/// The index buffer sparse attention reads, [Tokens, width] (int32, declared as fp32): token positions within the request, −1 for empty.
+/// [`clear_token_indices`] fills it with −1, then [`write_token_indices`] or [`write_causal_indices`] writes the rows.
 pub fn token_indices(name: &str, width: u32) -> Tensor {
     dsl::uninitialized_activation(name, vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::lit(width))], INDEX_STANDIN_DTYPE, false)
 }
@@ -601,36 +613,37 @@ pub fn clear_token_indices(name: &str, buffer: Tensor, cost: RowwiseOpCost) {
     launch(name, OpMath::ClearTokenIndices { value: -1 }, OperandNames { reads: &[], writes: &["token_indices"] }, &[], vec![], &[buffer], cost);
 }
 
-/// 展开的下标拷进缓冲这些行的前几列。
+/// Copies expanded indices into the first columns of these rows in the buffer.
 pub fn write_token_indices(name: &str, expanded: Tensor, buffer: Tensor, rows: RowGroup, cost: RowwiseOpCost) {
     let names = OperandNames { reads: &["indices", "token_indices"], writes: &["token_indices"] };
     launch(name, OpMath::WriteTokenIndices { rows }, names, &[expanded, buffer], vec![], &[buffer], cost);
 }
 
-/// 不打分：这些行看自己和之前的全部 token。
+/// Without scoring: these rows see themselves and every earlier token.
 pub fn write_causal_indices(name: &str, buffer: Tensor, rows: RowGroup, cost: RowwiseOpCost) {
     let names = OperandNames { reads: &["token_indices"], writes: &["token_indices"] };
     launch(name, OpMath::WriteCausalIndices { rows }, names, &[buffer], vec![], &[buffer], cost);
 }
 
-/// 打分之前把 prefill 请求散在各页的池 key 和 scale 拷成连续的一份（形状同 pool_cache，每个请求只有前几个池有内容）；按 cost 的字节计价。
+/// Before scoring, copies the prefill requests' pool keys and scales from scattered pages into one contiguous tensor (shaped like
+/// pool_cache; only each request's first pools are filled). Priced by cost's bytes.
 pub fn gather_pool_keys(name: &str, pools: &IndexPools, indexer: &KpoolIndexer, cost: RowwiseOpCost) -> Tensor {
     let names = OperandNames { reads: &["pool_cache"], writes: &["pool_keys"] };
-    // pool_cache 的请求数是声明它的那份批次的；拷出来的只有当前批次的请求。
+    // pool_cache counts the requests of the batch that declared it; the copy holds only the current batch's requests.
     let mut shape = pools.pool_cache.shape();
     shape[0] = Extent::BatchRows(shape[0].row_count_source());
     let output = NewOutput { name: format!("{name}.pool_keys"), shape, dtype: pools.pool_cache.dtype() };
     launch(name, OpMath::GatherPoolKeys { tokens_per_pool: indexer.tokens_per_pool }, names, &[pools.pool_cache], vec![output], &[], cost)[0]
 }
 
-/// hidden 转成 fp32（indexer 的 head_weights 读它）；按 cost 的字节计价。
+/// Casts hidden to fp32 (read by the indexer's head_weights); priced by cost's bytes.
 pub fn cast_to_fp32(name: &str, input: Tensor, cost: RowwiseOpCost) -> Tensor {
     let output = NewOutput { name: format!("{name}.output"), shape: input.shape(), dtype: DType::Fp32 };
     launch(name, OpMath::ToFp32, OperandNames { reads: &["input"], writes: &["output"] }, &[input], vec![output], &[], cost)[0]
 }
 
-/// 把每个 decode 请求这一步的 key 写进请求的尾部环，凑满一池就压缩进 fp8 的 indexer cache；两个 cache 都原地写。
-/// 每请求 `verify_width` 个 token；尾部环按正好一池长计价。没有 decode 时写零。
+/// Writes each decode request's keys of this step into its tail ring and compresses completed pools into the fp8 indexer cache, both in
+/// place. `verify_width` tokens per request; the tail ring is priced as exactly one pool long. Writes zero without decode.
 pub fn pooled_index_cache_update(name: &str, index_key: Tensor, gate_score: Tensor, pools: &IndexPools, indexer: &KpoolIndexer) {
     let key_info = dsl::tensor_info(index_key);
     assert_eq!(key_info.last_fixed_dimension(), &indexer.index_head_dim, "{name}: {} 的宽度应为 index_head_dim", key_info.name);
@@ -692,8 +705,9 @@ impl BuiltOp for BuiltPooledIndexCacheUpdateOp {
     }
 }
 
-/// decode 请求的池 logits：每个 decode 请求一行，对最长的上下文的池数计价。没有 decode 时写零。
-/// query 是 fp8 量化后的 indexer query，weights 是每头的 fp32 权重，池的 key 从 pool_cache 读。输出 logits [Tokens, max_model_len / tokens_per_pool]。
+/// Pool logits for decode requests: priced at the longest context's pool count. Writes zero without decode. query is the fp8-quantized
+/// indexer query, weights the per-head fp32 weights, pool keys come from pool_cache. One row per decode request; output logits [Tokens,
+/// max_model_len / tokens_per_pool].
 pub fn paged_mqa_logits_decode(name: &str, query: Tensor, weights: Tensor, pool_cache: Tensor, indexer: &KpoolIndexer) -> Tensor {
     let max_model_len = Dim::param("max_model_len", indexer.max_model_len);
     let op_description = PagedMqaLogitsDecodeOpDescription {
@@ -719,32 +733,34 @@ pub fn paged_mqa_logits_decode(name: &str, query: Tensor, weights: Tensor, pool_
         index_topk: indexer.index_topk,
         pricing: indexer.decode_pricing,
     };
-    // 一列是一个池；config 里的 max_model_len 是 L1 profile 的键，照测量时的写法留着。
+    // One column per pool; the config's max_model_len is a key of the L1 profile and stays as measured.
     let pools = max_model_len / Dim::param("index_kpool", indexer.tokens_per_pool);
     let output = NewOutput { name: format!("{name}.output"), shape: vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(pools)], dtype: DType::Fp32 };
     let math = OpMath::PoolLogits { tokens_per_pool: indexer.tokens_per_pool };
     dsl::record_op_with_math(name, Box::new(op_description), math, vec![query, weights, pool_cache], vec![output], vec![])[0]
 }
 
-/// decode 的 logits 和 top-k 这一迭代要不要跑：整个批次（含 prefill 请求）没有请求超过 index_topk 个 token 时全部选中，
-/// host 直接写下标；这个分支在 host 上，重放整张 CUDA graph 时仍然跑捕获的长路径。
+/// Whether decode logits and top-k run in this iteration. When no request in the whole batch (prefill included) exceeds index_topk tokens,
+/// everything is selected and the host writes the indices directly. That branch is on the host, so replaying a full CUDA graph still runs
+/// the captured long path.
 fn decode_indexer_runs(batch: &IterationBatch, index_topk: u32) -> bool {
     batch.longest_decode_context()
         .is_some_and(|longest| batch.replays_full_graph || longest > index_topk || prefill_indexer_rows(batch, index_topk) > 0)
 }
 
-/// 一个 decode 请求打分的池数：只算凑满的（vLLM 的 indexer metadata 是 `seq_lens //= compress_ratio`），至少 1，好让 kernel 有形状。
+/// Pools scored for a decode request: only complete ones (vLLM's indexer metadata does `seq_lens //= compress_ratio`), at least 1 so the
+/// kernel has a shape.
 pub(super) fn decode_pool_count(context: u32, tokens_per_pool: u32) -> u32 {
     (context / tokens_per_pool).max(u32::from(context > 0))
 }
 
-/// 每个请求的池数之和除以请求数，向上取整：总池数相同的等长批次。
+/// Total pools over requests, rounded up: the equal-length batch with the same total.
 fn mean_decode_pools(batch: &IterationBatch, tokens_per_pool: u32) -> u32 {
     let total: u64 = batch.decode_requests.iter().map(|request| u64::from(decode_pool_count(request.kv_len, tokens_per_pool))).sum();
     total.div_ceil(u64::from(batch.decode_request_count().max(1))) as u32
 }
 
-/// decode 的 kernel 按 (decode 请求数, 最长上下文的池数) 计价。
+/// Decode kernels are priced at (decode requests, pools of the longest context).
 fn decode_shape(batch: &IterationBatch, tokens_per_pool: u32) -> (u32, u32) {
     let longest = batch.longest_decode_context().unwrap_or(0);
     (batch.decode_request_count(), decode_pool_count(longest, tokens_per_pool))
@@ -809,7 +825,8 @@ impl BuiltOp for BuiltPagedMqaLogitsDecodeOp {
     }
 }
 
-/// decode 请求的池 top-k（index_topk / tokens_per_pool 个池），怎么计价见 [`DecodeIndexerPricing`]。没有 decode 时写零。输出池下标。
+/// Pool top-k for decode requests (index_topk / tokens_per_pool pools), priced as [`DecodeIndexerPricing`] says. Writes zero without
+/// decode. Outputs pool indices.
 pub fn persistent_topk_decode(name: &str, logits: Tensor, indexer: &KpoolIndexer) -> Tensor {
     let max_model_len = Dim::param("max_model_len", indexer.max_model_len);
     let op_description = PersistentTopkDecodeOpDescription {
@@ -862,7 +879,8 @@ impl OpDescription for PersistentTopkDecodeOpDescription {
             DecodeIndexerPricing::LongestContext => (None, None),
             DecodeIndexerPricing::PerRequest { cooperative } => (sm_count(&kernel.config.gpu_name), cooperative),
         };
-        // 引擎的 auto 链：不超过 64 行用 cooperative，再长用长行 kernel。按覆盖之后的 backend 判断；SM90 以前和 SM12x 不走它。
+        // The engine's auto chain: cooperative up to 64 rows, the long-row kernel beyond. Decided on the backends after overrides; GPUs
+        // before SM90 and SM12x do not take it.
         let gpu_supports = compute_capability(&kernel.config.gpu_name).is_some_and(|(major, _)| major >= 9 && major != 12);
         let on_auto_chain = kernel.config.backends.iter().all(|backend| LONG_ROW_BACKENDS.contains(backend));
         let cooperative_kernel = cooperative_backends.filter(|_| gpu_supports && on_auto_chain)
@@ -886,23 +904,25 @@ impl OpDescription for PersistentTopkDecodeOpDescription {
 struct BuiltPersistentTopkDecodeOp {
     name: String,
     kernel: DsaPersistentTopkDecodeKernel,
-    /// 不超过 `COOPERATIVE_MAX_ROWS` 行时用它；它的时间写在同一个 slot 里。
+    /// Used for at most `COOPERATIVE_MAX_ROWS` rows; its time goes into the same slot.
     cooperative_kernel: Option<DsaPersistentTopkDecodeKernel>,
-    /// 同时跑多少行（GPU 的 SM 数）；None：整个批次按一波计价。
+    /// Rows that run at once (the GPU's SM count). None: the whole batch is priced as one wave.
     parallel_rows: Option<u32>,
-    /// 每行时间的缓存，按池数下标（NaN 表示还没算）。只是 kernel 和池数的函数；只存落在测量网格内的，网格外的每次重查才能每次标出来。
-    /// 用 `Mutex` 只因为建好的模型要 `Sync`。
+    /// Cache of per-row times, indexed by pool count (NaN: not computed yet); they depend only on the kernel and the pool count. Only
+    /// values inside the measured grid are stored, so an off-grid one is looked up, and flagged, every time. A `Mutex` only because a built
+    /// model must be `Sync`.
     row_time_ms: Mutex<Vec<f64>>,
     tokens_per_pool: u32,
     index_topk: u32,
 }
 
 impl BuiltPersistentTopkDecodeOp {
-    /// 行数超过一波（parallel_rows）时：一次发射的固定时间 + 各行依次派给最早空出来的 SM 的完工时间。
+    /// For more rows than one wave (parallel_rows): a launch's fixed time + the finish time of assigning rows in order to the first free
+    /// SM.
     fn many_waves(&self, batch: &IterationBatch, parallel_rows: u32) -> LeafMetrics {
         let verify_width = self.kernel.config.next_n;
         let input = |batch_size, context_len| DsaPersistentTopkDecodeKernelInput { batch_size, context_len };
-        // 每行的时间从装满 TOPK_WAVE_ROWS 行的一波里取。
+        // Per-row time comes from a wave filled with TOPK_WAVE_ROWS rows.
         let wave_requests = (TOPK_WAVE_ROWS / verify_width).max(1);
         let fixed = self.kernel.eval(&input(wave_requests, self.index_topk / self.tokens_per_pool));
         let fixed_ms = f64::from(fixed.m.time_ms);
@@ -924,7 +944,7 @@ impl BuiltPersistentTopkDecodeOp {
         };
         let pools = batch.decode_requests.iter().map(|request| decode_pool_count(request.kv_len, self.tokens_per_pool));
         let time_ms = fixed_ms + list_schedule_ms(pools, verify_width, parallel_rows, row_ms);
-        // flops 和 bytes 按总池数；能量随时间缩放。
+        // flops and bytes follow the total pool count; energy scales with time.
         let mut metrics = self.kernel.eval(&input(batch.decode_request_count(), mean_decode_pools(batch, self.tokens_per_pool)));
         let scale = time_ms as f32 / metrics.m.time_ms;
         metrics.m.time_ms = time_ms as f32;
@@ -942,12 +962,12 @@ impl BuiltOp for BuiltPersistentTopkDecodeOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let (batch_size, context_len) = decode_shape(batch, self.tokens_per_pool);
         let longest = DsaPersistentTopkDecodeKernelInput { batch_size, context_len };
-        // config 的 next_n 是每请求的行数，发射的行数按它算。
+        // The config's next_n is rows per request; the launched rows follow from it.
         let rows = batch_size * self.kernel.config.next_n;
         let metrics = if !active || !decode_indexer_runs(batch, self.index_topk) {
             LeafMetrics::ZERO
         } else if let Some(cooperative_kernel) = self.cooperative_kernel.as_ref().filter(|_| rows <= COOPERATIVE_MAX_ROWS) {
-            // 选中的 backend 不在这个 slot 的候选列表里。
+            // The chosen backend is not in this slot's candidate list.
             LeafMetrics { backend_index: LeafMetrics::NO_BACKEND, ..cooperative_kernel.eval(&longest) }
         } else {
             match self.parallel_rows {
@@ -966,9 +986,9 @@ impl BuiltOp for BuiltPersistentTopkDecodeOp {
     }
 }
 
-/// prefill 的 indexer：只有某个 prefill 请求的上下文超过 index_topk 时才跑。按 logits 预算把 prefill 的行切块，
-/// 每块发射一次 logits 和一次 top-k，各自加到一个 slot 里（`{name}.mqa_logits_prefill`、`{name}.topk_prefill`）。
-/// 一块打包多个请求时 top-k 只能用接受 row starts 的 backend。输出池下标。
+/// The prefill indexer: runs only when some prefill request's context exceeds index_topk. Prefill rows are chunked by the logits budget;
+/// each chunk launches logits once and top-k once, each summed into its slot (`{name}.mqa_logits_prefill`, `{name}.topk_prefill`). When a
+/// chunk packs several requests, top-k can use only backends that take row starts. Outputs pool indices.
 pub fn prefill_indexer(name: &str, query: Tensor, weights: Tensor, pool_keys: Tensor, indexer: &KpoolIndexer) -> Tensor {
     let op_description = PrefillIndexerOpDescription {
         logits: DsaMqaLogitsPrefillKernelConfig {
@@ -1029,7 +1049,7 @@ impl OpDescription for PrefillIndexerOpDescription {
         topk_config.backends = backend_defaults.backends_for::<DsaTopkPrefillSpec>(call_name, topk_config.compute_dtype())?;
         let logits_kernel = DsaMqaLogitsPrefillKernel::build(logits_name.clone(), logits_config, bridge)?;
         let topk_kernel = DsaTopkPrefillKernel::build(topk_name.clone(), topk_config, bridge)?;
-        // 打包多个请求的块只能用接受 row starts 的 backend；全部候选都接受时不需要单独的 kernel。
+        // Chunks that pack several requests need a backend that takes row starts; no separate kernel is needed when every candidate does.
         let backends = topk_kernel.config.backends.clone();
         let packed_backends: Vec<&'static str> = backends.iter().copied().filter(|&backend| takes_row_starts(backend)).collect();
         if packed_backends.is_empty() {
@@ -1062,7 +1082,7 @@ struct BuiltPrefillIndexerOp {
     logits_kernel: DsaMqaLogitsPrefillKernel,
     topk_name: String,
     topk_kernel: DsaTopkPrefillKernel,
-    /// 打包多个请求的块用的 top-k：只保留接受 row starts 的候选 backend。全部候选都接受时为 None。
+    /// Top-k for chunks that pack several requests: only the candidate backends that take row starts. None when every candidate does.
     packed_topk_kernel: Option<DsaTopkPrefillKernel>,
     plan: PrefillIndexerPlan,
 }
@@ -1076,7 +1096,7 @@ impl BuiltOp for BuiltPrefillIndexerOp {
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         if !active {
-            // 两个 slot 写零；Input 是这一迭代的分块，只在记录 Input 时规划（不求时）。
+            // Both slots write zero; the Input is this iteration's chunks, planned only when Inputs are recorded (no timing).
             let shapes = || SlotInput::from(DsaIndexerPrefillLog {
                 prefill_query_key_pairs: indexer_chunks(batch, &self.plan).iter().map(|chunk| (chunk.query_count, chunk.key_count)).collect(),
             });
@@ -1092,7 +1112,7 @@ impl BuiltOp for BuiltPrefillIndexerOp {
             let input = DsaTopkPrefillKernelInput { num_queries: chunk.query_count, num_keys: chunk.key_count };
             topk_metrics.add_fanin(match (&self.packed_topk_kernel, chunk.single_request) {
                 (Some(packed_kernel), false) => {
-                    // 打包块用 packed kernel；backend 下标换回完整候选列表里的位置。
+                    // Packed chunks use the packed kernel; map its backend index back to the full candidate list.
                     let mut metrics = packed_kernel.eval(&input);
                     let picked = packed_kernel.config.backends.get(usize::from(metrics.backend_index));
                     metrics.backend_index = self.topk_kernel.config.backends.iter().position(|backend| Some(backend) == picked)
@@ -1126,7 +1146,7 @@ impl BuiltOp for BuiltPrefillIndexerOp {
     }
 }
 
-/// 这一迭代 prefill indexer 的分块：不需要跑 indexer 时为空。
+/// The prefill indexer's chunks in this iteration; empty when the indexer does not run.
 fn indexer_chunks(batch: &IterationBatch, plan: &PrefillIndexerPlan) -> Vec<IndexerChunk> {
     if plan.scores_every_prefill || prefill_indexer_rows(batch, plan.index_topk) > 0 {
         plan_indexer_chunks(&batch.prefill_chunk_pairs, plan)
@@ -1135,23 +1155,24 @@ fn indexer_chunks(batch: &IterationBatch, plan: &PrefillIndexerPlan) -> Vec<Inde
     }
 }
 
-/// prefill indexer 要跑的行：某个 prefill 请求的上下文超过 index_topk 时是全部 prefill token，否则 0。
+/// Rows the prefill indexer runs: all prefill tokens when some prefill request's context exceeds index_topk, otherwise 0.
 fn prefill_indexer_rows(batch: &IterationBatch, index_topk: u32) -> u32 {
     let needed = batch.prefill_chunk_pairs.iter().any(|&(prefix_tokens, appended_tokens)| prefix_tokens + appended_tokens > index_topk);
     if needed { batch.prefill_chunk_pairs.iter().map(|&(_, appended_tokens)| appended_tokens).sum() } else { 0 }
 }
 
-/// 一次 prefill indexer launch：多少行 query、按多少个 key 计价、是否只含一个请求。
+/// One prefill indexer launch: query rows, the key count it is priced at, and whether it holds a single request.
 #[derive(Clone, Copy, Debug)]
 struct IndexerChunk {
     query_count: u32,
     key_count: u32,
     single_request: bool,
-    /// 打分之前拷成连续一份的池数：一包请求只在第一个切片拷一次，之后的切片接着用，是 0。
+    /// Pools copied into one contiguous tensor before scoring: a pack copies once, on its first slice; later slices reuse it and have 0.
     gathered_pools: u32,
 }
 
-/// 照原 worklet 的 `plan_indexer_chunks`：先把请求按 key 工作区和 logits 预算打包，再把每个包的行按预算切片。
+/// Packs requests by the key workspace and the logits budget, then slices each pack's rows by the budget (vLLM's
+/// `_split_indexer_prefill_chunks`).
 fn plan_indexer_chunks(pairs: &[(u32, u32)], plan: &PrefillIndexerPlan) -> Vec<IndexerChunk> {
     let tokens_per_pool = plan.tokens_per_pool;
     let max_logits_elems = plan.max_logits_bytes / u64::from(DType::Fp32.size_bytes());
@@ -1190,8 +1211,9 @@ fn plan_indexer_chunks(pairs: &[(u32, u32)], plan: &PrefillIndexerPlan) -> Vec<I
     chunks
 }
 
-/// 一个切片：行 [offset, offset + slice_query_count)。key 数取成同样多 (行, 池) 对的池化因果三角形（倒数第 i 行少看
-/// ceil(i / tokens_per_pool) 个池）；一个请求、结尾落在池边界上时就是它的池数。
+/// One slice: rows [offset, offset + slice_query_count). The key count is that of the pooled causal triangle with as many (row, pool) pairs
+/// (the i-th row from the end sees ceil(i / tokens_per_pool) fewer pools); for one request ending on a pool boundary it is that request's
+/// pool count.
 fn indexer_chunk(packed_requests: &[(u32, u32)], offset: u64, slice_query_count: u64, tokens_per_pool: u32) -> IndexerChunk {
     let mut pooled_pairs = 0_u64;
     let mut first_row = 0_u64;
@@ -1207,7 +1229,7 @@ fn indexer_chunk(packed_requests: &[(u32, u32)], offset: u64, slice_query_count:
     }
     let missing_pairs = pool_prefix_sum(slice_query_count as u32 + tokens_per_pool - 2, tokens_per_pool);
     let key_count = (pooled_pairs + missing_pairs).div_ceil(slice_query_count);
-    // 三角形装得下的行数有上限；几个新请求打包成一块时会碰到。
+    // A triangle holds only so many rows; several new requests packed into one chunk can reach that limit.
     let least_key_count = (slice_query_count / u64::from(tokens_per_pool)).max(1);
     IndexerChunk {
         query_count: u32::try_from(slice_query_count).expect("prefill indexer query_count overflow u32"),
@@ -1217,16 +1239,16 @@ fn indexer_chunk(packed_requests: &[(u32, u32)], offset: u64, slice_query_count:
     }
 }
 
-/// 位置 0..count 的每个 query 能看到的池数之和。
+/// Total pools visible to the queries at positions 0..count.
 fn pool_prefix_sum(count: u32, kpool: u32) -> u64 {
     let (count, kpool) = (u64::from(count), u64::from(kpool));
     let (whole_pools, remainder) = (count / kpool, count % kpool);
     kpool * whole_pools * whole_pools.saturating_sub(1) / 2 + whole_pools * (remainder + 1)
 }
 
-// ───────────────────────── kpool 稀疏 MLA ─────────────────────────
+// ───────────────────────── kpool sparse MLA ─────────────────────────
 
-/// 稀疏 MLA 的形状和物理约定（照原 worklet；字符串是 vLLM GLM-5.3 的 cache / page table 约定）。
+/// Shape and physical layout of the sparse MLA (the strings are vLLM GLM-5.3's cache / page table conventions).
 #[derive(Clone, Debug)]
 pub struct KpoolSparseMla {
     pub heads: Dim,
@@ -1237,24 +1259,24 @@ pub struct KpoolSparseMla {
     pub index_kpool: u32,
     pub softmax_scale_denominator: u32,
     pub cache_dtype: DType,
-    /// latent KV 转成 cache_dtype 时除以它。只进 `math`。
+    /// Latent KV is divided by this when converted to cache_dtype. Only in `math`.
     pub cache_scale: f64,
     pub cache_block_size: u32,
     pub max_model_len: u32,
-    /// decode 行的 page table 由这个 op 之外的融合 kernel 建：index remap 只算 prefill 行。
+    /// A fused kernel outside this op builds the page table for decode rows, so index remap covers only prefill rows.
     pub decode_remap_elsewhere: bool,
-    /// query 只有 ShardQ 分给这个 rank 的 prefill 行（按行号升序、全部头）。只进 `math`。
+    /// query holds only the prefill rows ShardQ gave this rank (ascending row order, all heads). Only in `math`.
     pub query_is_shard: bool,
 }
 
-/// 每个请求的 latent KV：[Requests, max_model_len, latent]。
+/// Latent KV of every request: [Requests, max_model_len, latent].
 pub fn mla_cache(name: &str, attention: &KpoolSparseMla) -> Tensor {
     let shape = vec![Extent::BatchRows(RowCountSource::Requests), Extent::Fixed(Dim::param("max_model_len", attention.max_model_len)), Extent::Fixed(attention.latent_dim.clone())];
     dsl::request_state(name, shape, attention.cache_dtype)
 }
 
-/// 把 rows 这些行（[`RowCountSource::Tokens`]，或 decode 行已由融合 kernel 写了时的 [`RowCountSource::PrefillTokens`]）的 latent KV 原地写进
-/// cache（[`mla_cache`]）。引擎在 q 吸收之前写。
+/// Writes the latent KV of rows ([`RowCountSource::Tokens`], or [`RowCountSource::PrefillTokens`] when a fused kernel already wrote the
+/// decode rows) in place into cache ([`mla_cache`]). The engine writes it before q absorb.
 pub fn mla_cache_append(name: &str, latent_kv: Tensor, cache: Tensor, rows: RowCountSource, attention: &KpoolSparseMla) {
     let op_description = KpoolMlaCacheAppendOpDescription {
         config: MlaCacheAppendKernelConfig {
@@ -1315,9 +1337,10 @@ impl BuiltOp for BuiltKpoolMlaCacheAppendOp {
     }
 }
 
-/// 按 indexer 选出的 token 做稀疏 attention，k 和 v 都从 cache 读（[`mla_cache_append`] 先写）。token_indices 见 [`token_indices`]；
-/// decode 行的 page table 由别的 kernel 建好时（[`KpoolSparseMla::decode_remap_elsewhere`]）另给 decode_page_table。
-/// query 是 fp8 的 [rows, heads·latent]；输出同 shape，output_dtype。query 只有 decode 行（[`RowCountSource::DecodeRequests`]）时，混合批次也只算它们。
+/// Sparse attention over the tokens the indexer selected, reading both k and v from cache (written first by [`mla_cache_append`]). For
+/// token_indices see [`token_indices`]; when another kernel built the decode rows' page table ([`KpoolSparseMla::decode_remap_elsewhere`]),
+/// pass decode_page_table too. query is fp8 [rows, heads·latent]; the output has its shape in output_dtype. When query has only decode rows
+/// ([`RowCountSource::DecodeRequests`]), only those are computed even in a mixed batch.
 pub fn kpool_sparse_mla(name: &str, query: Tensor, token_indices: Tensor, decode_page_table: Option<Tensor>, cache: Tensor, output_dtype: DType, attention: &KpoolSparseMla) -> Tensor {
     assert_eq!(decode_page_table.is_some(), attention.decode_remap_elsewhere, "{name}: decode_page_table 和 decode_remap_elsewhere 不一致");
     let query_info = dsl::tensor_info(query);
@@ -1373,8 +1396,8 @@ impl OpDescription for KpoolSparseMlaOpDescription {
         OperandNames { reads, writes: &["output"] }
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        // 内部两个 kernel 各查一次。compute dtype 照 Glm53KpoolSparseMlaOp 建 config 的规则：稀疏 attention 是 q_dtype，
-        // index remap 没有 compute dtype。
+        // Look up each of the two inner kernels. Compute dtypes follow how Glm53KpoolSparseMlaOp builds its configs: sparse attention uses
+        // q_dtype, index remap has none.
         let mut config = self.config.clone();
         config.sparse_attention_backends = backend_defaults.backends_for::<DsaSparseMlaAttentionSpec>(call_name, Some(config.q_dtype))?;
         config.index_remap_backends = backend_defaults.backends_for::<DsaSparseIndexRemapSpec>(call_name, None)?;
@@ -1397,11 +1420,11 @@ struct BuiltKpoolSparseMlaOp {
     op: Glm53KpoolSparseMlaOp,
     decode_remap_elsewhere: bool,
     decode_rows_only: bool,
-    // 下面几项只给谓词不成立时构造 Input 用，取值同原 op 的 build。
+    // The rest is used only to build Inputs when the predicate is false; values as in Glm53KpoolSparseMlaOp's build.
     index_topk: u32,
     index_kpool: u32,
     selected_k: u32,
-    /// 一次 prefill launch 最多多少行（backend 有上限时）。
+    /// The most rows per prefill launch (when the backend has a limit).
     max_prefill_rows_per_launch: Option<u32>,
     max_model_len: u32,
     cache_block_size: u32,
@@ -1414,7 +1437,7 @@ impl BuiltOp for BuiltKpoolSparseMlaOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let prefill_query_cache_pairs = self.prefill_query_cache_pairs(batch);
         if !active {
-            // 三个 slot 写零；Input 第一次被要的时候才推（只在记录 Input 时），三个 slot 共用一份。
+            // The three slots write zero; Inputs are derived once, when first asked for (only when recording), and shared by the three.
             let slot_inputs = OnceCell::new();
             let slot_inputs = || slot_inputs.get_or_init(|| self.inactive_slot_inputs(&prefill_query_cache_pairs, &decode_row_contexts(batch)));
             evaluator.push(LeafMetrics::ZERO, || slot_inputs().index_remap.clone().into());
@@ -1429,7 +1452,7 @@ impl BuiltOp for BuiltKpoolSparseMlaOp {
         };
         self.op.eval(&input, evaluator);
     }
-    /// 有 prefill 的迭代里 decode 行和 prefill 行一起发射（第 1 个 slot），没有单独的 decode launch。
+    /// In iterations with prefill, decode rows launch together with the prefill rows (slot 1); there is no separate decode launch.
     fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
         let (has_prefill, has_decode) = (!self.prefill_query_cache_pairs(batch).is_empty(), batch.decode_request_count() > 0);
         [has_prefill || has_decode, has_prefill, has_decode && !has_prefill][slot]
@@ -1483,12 +1506,12 @@ fn block_table_workspace(batch: &IterationBatch, max_model_len: u32, tokens_per_
     Workspace::shared("block_table", u64::from(requests) * u64::from(pages) * 4, WorkspaceKind::Persistent)
 }
 
-/// 每个 decode 行自己看到的上下文长度：一个请求的各行是它末尾的 query_len 个位置。
+/// The context each decode row sees: a request's rows are its last query_len positions.
 fn decode_row_contexts(batch: &IterationBatch) -> Vec<u32> {
     batch.decode_requests.iter().flat_map(|request| request.kv_len + 1 - request.query_len..=request.kv_len).collect()
 }
 
-/// kpool 稀疏 MLA 三个 slot 的 Input（谓词不成立时记录用）。
+/// Inputs of kpool sparse MLA's three slots (recorded when the predicate is false).
 struct KpoolSparseMlaSlotInputs {
     index_remap: DsaSparseIndexRemapKernelInput,
     prefill: DsaSparseMlaPrefillLog,
@@ -1496,7 +1519,7 @@ struct KpoolSparseMlaSlotInputs {
 }
 
 impl BuiltKpoolSparseMlaOp {
-    /// 每个 prefill 请求的 (query 行数, 上下文长度)；只算 decode 行时是空的。
+    /// (query rows, context length) of each prefill request; empty when only decode rows are computed.
     fn prefill_query_cache_pairs(&self, batch: &IterationBatch) -> Vec<(u32, u32)> {
         if self.decode_rows_only {
             return Vec::new();
@@ -1504,15 +1527,15 @@ impl BuiltKpoolSparseMlaOp {
         batch.prefill_chunk_pairs.iter().map(|&(prefix_tokens, appended_tokens)| (appended_tokens, prefix_tokens + appended_tokens)).collect()
     }
 
-    /// 照 `op/attention/glm53_kpool_sparse_mla.rs` 的 `derive_shape` 推三个 slot 的 Input，不求时。
-    /// 行的顺序同 vLLM：decode 行在前、prefill 行在后；prefill 的行按 launch 上限依次装满，每次 launch 合成一格
-    /// (行数, 等效 cache 长度)；有 prefill 的迭代没有单独的 decode launch。
+    /// Derives the three slots' Inputs by the rules of `derive_shape` in `compound/glm53_kpool_sparse_mla.rs`, without timing. Row order as
+    /// in vLLM: decode rows, then prefill rows. Prefill rows fill launches in turn up to the launch limit, each launch merged into one
+    /// (rows, equivalent cache length) cell; iterations with prefill have no separate decode launch.
     fn inactive_slot_inputs(&self, prefill_query_cache_pairs: &[(u32, u32)], decode_context_lens: &[u32]) -> KpoolSparseMlaSlotInputs {
         let (index_topk, index_kpool) = (self.index_topk, self.index_kpool);
         let max_rows_per_launch = self.max_prefill_rows_per_launch.map_or(u64::MAX, u64::from);
         let (mut row_count, mut decode_valid_count): (u64, u64) = (0, 0);
         let mut total_valid_count: u64 = 0;
-        // 正在装的 launch 的 (行数, 有效槽数)，和装满（或结束）的 launch。
+        // (rows, valid slots) of the launch being filled, and the launches already full (or finished).
         let (mut launch_rows, mut launch_valid_count) = (0_u64, 0_u64);
         let mut launches: Vec<(u64, u64)> = Vec::new();
         for (request, &context) in decode_context_lens.iter().enumerate() {
@@ -1532,7 +1555,7 @@ impl BuiltKpoolSparseMlaOp {
             assert!(query_count > 0 && query_count <= context,
                 "invalid Glm53KpoolSparseMlaInput: prefill request {request} requires 0 < Q <= S, got ({query_count}, {context})");
             row_count += u64::from(query_count);
-            // 这个请求的行看到的因果长度是 first..=context，在 launch 装满处切开。
+            // This request's rows see causal lengths first..=context; split where a launch fills up.
             let mut first_span = context - query_count + 1;
             while first_span <= context {
                 let taken_rows = (max_rows_per_launch - launch_rows).min(u64::from(context - first_span + 1)) as u32;
@@ -1574,10 +1597,10 @@ impl BuiltKpoolSparseMlaOp {
     }
 }
 
-// 下面四个函数逐字照搬 `op/attention/glm53_kpool_sparse_mla.rs` 的同名私有函数（只改了变量名）。
+// The next four functions match the private functions of the same names in `compound/glm53_kpool_sparse_mla.rs`.
 
-/// 一次 launch 的 query_count 行合成一格 `CausalTail` query：选 cache 长度，使因果尾部的槽数尽量接近 target_slot_count。
-/// 槽数随 cache 长度单调增（从 Q(Q+1)/2 到 Q·cap），所以二分查找。
+/// Merges a launch's query_count rows into one `CausalTail` query: picks the cache length whose causal tail has a slot count closest to
+/// target_slot_count. Slots grow monotonically with cache length (from Q(Q+1)/2 to Q·cap), hence the binary search.
 fn combined_causal_query(query_count: u32, target_slot_count: u64, cap: u32) -> DsaSparseMlaAttentionKernelInput {
     let (mut low, mut high) = (query_count, query_count + cap - 1);
     while low < high {
@@ -1597,7 +1620,7 @@ fn combined_causal_query(query_count: u32, target_slot_count: u64, cap: u32) -> 
     DsaSparseMlaAttentionKernelInput { num_queries: query_count, num_cache_tokens }
 }
 
-/// query_count 行、结束在 cache_token_count 的因果尾部，每行最多 cap 个槽：槽数之和（`CausalTail` 编码读的量）。
+/// Total slots of a causal tail of query_count rows ending at cache_token_count, at most cap slots per row (as `CausalTail` reads them).
 fn causal_tail_slots(query_count: u32, cache_token_count: u32, cap: u32) -> u64 {
     let first = u64::from(cache_token_count - query_count + 1);
     let last = u64::from(cache_token_count);
@@ -1610,17 +1633,17 @@ fn causal_tail_slots(query_count: u32, cache_token_count: u32, cap: u32) -> u64 
     ramp + (last - ramp_last) * cap
 }
 
-/// 因果位置 span（从 1 起）的一行在 kpool 规则下读的槽数。
+/// Slots read under the kpool rule by a row at causal position span (counted from 1).
 fn pooled_valid_count(span: u32, index_topk: u32, index_kpool: u32) -> u32 {
     span.min(index_topk + span % index_kpool)
 }
 
-/// [`pooled_valid_count`] 在 first..=last 上的和：span ≤ index_topk 和 span ≥ index_topk + index_kpool 两段用闭式，
-/// 中间不到 index_kpool 个 span 逐个加。
+/// Sum of [`pooled_valid_count`] over first..=last: closed form for span ≤ index_topk and for span ≥ index_topk + index_kpool; the fewer
+/// than index_kpool spans between are added one by one.
 fn pooled_valid_total(first: u32, last: u32, index_topk: u32, index_kpool: u32) -> u64 {
     let (first, last) = (u64::from(first), u64::from(last));
     let (topk, kpool) = (u64::from(index_topk), u64::from(index_kpool));
-    // span % kpool 在 count 以下各 span 上的和。
+    // Sum of span % kpool over the spans below count.
     let remainders_below = |count: u64| {
         let partial = count % kpool;
         count / kpool * (kpool * (kpool - 1) / 2) + partial * partial.saturating_sub(1) / 2

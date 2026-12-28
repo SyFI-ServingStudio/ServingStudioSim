@@ -1,12 +1,12 @@
-//! 引擎规则：每次迭代由调度器的输入算出各份批次（补齐到捕获尺寸、短 append 按 decode 跑、按 rank 均分、投影走哪条路、
-//! 全局 attention 的均衡 decode）。模型代码只引用这里的名字。
+//! Engine rules: turn the scheduler's input into each iteration's batches (padding to capture sizes, short appends run as decode, even
+//! split over ranks, which projection path runs, balanced decode for global attention). Model code only uses the names defined here.
 //!
-//! 批次的树：
+//! The batch tree:
 //! ```text
-//! 整个迭代
-//! ├─ rank_batches[g]      第 g 个投影组（attention DP 组）：Tokens 是真实行，PaddedTokens 是补齐后的行
-//! │  └─ DECODE_*          这个组的 decode 请求按均衡规则分成的三次发射（全局 attention 层用）
-//! └─ EXPERT_RANK          MoE 看的批次：每个 EP rank 行数相同，按最忙的组补齐
+//! whole iteration
+//! ├─ rank_batches[g]      projection group g (an attention DP group): Tokens are real rows, PaddedTokens the padded rows
+//! │  └─ DECODE_*          the group's decode requests split over three launches by the balancing rule (global attention layers)
+//! └─ EXPERT_RANK          the batch the MoE sees: equal rows on every EP rank, padded to the busiest group
 //! ```
 
 use crate::contract::{SpeculativeArchInput, UnifiedArchInput, split_short_appends};
@@ -14,30 +14,30 @@ use crate::unison::model::ergo::config::{ErgoParallel, graph_padded};
 use crate::unison::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use crate::unison::model::dspark_draft::with_draft_rows;
 
-// ───── 批次名 ─────
+// ───── Batch names ─────
 pub const EXPERT_RANK: &str = "expert_rank";
-/// 全局 attention 的 decode：大部分请求一次发射，最长的 1 个和其次的至多 3 个各自单独发射。
+/// Global attention's decode: most requests share one launch; the longest one, and up to 3 next longest, each get a launch of their own.
 pub const DECODE_MAIN: &str = "decode_main";
 pub const DECODE_LONGEST: &str = "decode_longest";
 pub const DECODE_LONG: &str = "decode_long";
 
-// ───── 组批次的行数 ─────
-/// 残差流在组里每个 rank 上的行数。
+// ───── Row counts of a group's batch ─────
+/// Rows of the residual stream on each rank of the group.
 pub const SHARD_ROWS: RowCountSource = RowCountSource::Named("shard_rows");
-/// QKV 投影的两条路，部署按行数门槛选一条，没走的那条行数是 0：all-gather（每 rank 的行）再 GEMM（全部行），或融合的一次发射
-/// （全部行补齐到 rank 数的倍数）。
+/// Two paths for the QKV projection, chosen by a row threshold; the path not taken has 0 rows: all-gather (each rank's rows) then GEMM
+/// (all rows), or one fused launch (all rows, padded to a multiple of the rank count).
 pub const GATHERED_SHARD_ROWS: RowCountSource = RowCountSource::Named("gathered_shard_rows");
 pub const GATHERED_ROWS: RowCountSource = RowCountSource::Named("gathered_rows");
 pub const FUSED_GATHER_ROWS: RowCountSource = RowCountSource::Named("fused_gather_rows");
-/// 输出投影的两条路，同上：GEMM（全部行）再 reduce-scatter（每 rank 的行），或融合的一次发射。
+/// The output projection's two paths, chosen the same way: GEMM (all rows) then reduce-scatter (each rank's rows), or one fused launch.
 pub const SCATTERED_ROWS: RowCountSource = RowCountSource::Named("scattered_rows");
 pub const SCATTERED_SHARD_ROWS: RowCountSource = RowCountSource::Named("scattered_shard_rows");
 pub const FUSED_SCATTER_ROWS: RowCountSource = RowCountSource::Named("fused_scatter_rows");
-/// prefill 请求已缓存的前缀之和。
+/// Sum of the prefill requests' cached prefixes.
 pub const CACHED_PREFIX_ROWS: RowCountSource = RowCountSource::Named("cached_prefix_rows");
-/// 要算 logits 的行：decode 的全部验证行，加每个 prefill 请求一行。
+/// Rows that need logits: every decode verify row, plus one row per prefill request.
 pub const LOGITS_ROWS: RowCountSource = RowCountSource::Named("logits_rows");
-/// 采样按 batch 切到组内各 rank：最忙的 rank 采的行、汇报的请求。
+/// Sampling is split over the group's ranks by batch: rows sampled and requests reported by the busiest rank.
 pub const SAMPLED_ROWS: RowCountSource = RowCountSource::Named("sampled_rows");
 pub const SAMPLED_REQUESTS: RowCountSource = RowCountSource::Named("sampled_requests");
 /// Row counts the batches built here give (some only the named batch they are counted on).
@@ -46,12 +46,12 @@ pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
     CACHED_PREFIX_ROWS, LOGITS_ROWS, SAMPLED_ROWS, SAMPLED_REQUESTS,
 ];
 
-/// 当前批次有行（没有请求的组、没走的路整段写零）。
+/// The current batch has rows (a group without requests, or a path not taken, writes zero throughout).
 pub fn has_rows(rows: RowCountSource) -> BatchPredicate {
     BatchPredicate::row_count_at_most(rows, 0).negated()
 }
 
-/// 部署里和批次有关的几个数。
+/// The deployment numbers the batches depend on.
 #[derive(Clone, Debug)]
 pub struct BatchRules {
     pub parallel: ErgoParallel,
@@ -59,7 +59,7 @@ pub struct BatchRules {
 }
 
 impl BatchRules {
-    /// 不投机：每个 decode 请求一行。
+    /// No speculation: one row per decode request.
     pub fn iterwise(&self, input: &UnifiedArchInput) -> Result<IterationBatch, String> {
         self.iteration(input.groups.iter().map(IterationBatch::from_group).collect())
     }
@@ -71,7 +71,7 @@ impl BatchRules {
         self.iteration(input.groups.iter().map(IterationBatch::from_speculative_group).collect())
     }
 
-    /// 拒绝的输入与原 arch 的 `normalize_*` 相同。
+    /// Rejects a wrong number of groups, invalid requests and an empty iteration.
     fn iteration(&self, groups: Vec<IterationBatch>) -> Result<IterationBatch, String> {
         let expected = usize::from(self.parallel.dp_size);
         if groups.len() != expected {
@@ -91,7 +91,7 @@ impl BatchRules {
         graph_padded(&self.parallel.cudagraph_capture_sizes, rows)
     }
 
-    /// 一个投影组自己的步：检查、短 append 变 decode、补齐，再补上模型引用的行数和子批次。
+    /// One projection group's step: check it, turn short appends into decode, pad, then add the row counts and sub-batches the model uses.
     fn group(&self, mut batch: IterationBatch) -> Result<IterationBatch, String> {
         let parallel = &self.parallel;
         let context_sum = check_group(&batch, parallel.max_model_len)?;
@@ -99,7 +99,7 @@ impl BatchRules {
         let logits_rows = batch.decode_row_count() + batch.prefill_chunk_pairs.len() as u32;
         let mean_context = context_sum.checked_div(u64::from(batch.request_count)).unwrap_or(0) as u32;
 
-        // 短 append 按 decode 跑：和 decode 请求一样占 k + 1 行的位置，所以上下文不短于它。
+        // Short appends run as decode and, like a decode request, take k + 1 rows of positions, so their context is at least that long.
         let (prefills, short_appends) = split_short_appends(&batch.prefill_chunk_pairs);
         batch.prefill_chunk_pairs = prefills;
         batch.decode_requests.extend(short_appends.into_iter().map(|context| DecodeRequest::single(context.max(parallel.draft_tokens + 1))));
@@ -139,7 +139,7 @@ impl BatchRules {
     }
 }
 
-/// 检查一个组的输入，返回全部请求的上下文之和。
+/// Checks one group's input and returns the sum of all its requests' contexts.
 fn check_group(batch: &IterationBatch, max_model_len: u32) -> Result<u64, String> {
     let mut context_sum = 0_u64;
     for &(prefix, append) in &batch.prefill_chunk_pairs {

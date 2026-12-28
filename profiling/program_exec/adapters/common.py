@@ -1,4 +1,4 @@
-"""稠密 GEMM、量化、mHC、MoE，和没有 L1 kind 的小操作。"""
+"""Dense GEMM, quantization, mHC, MoE, and small operations that have no L1 kind."""
 
 from __future__ import annotations
 
@@ -43,14 +43,14 @@ class TorchLinear(Adapter):
             out = output_address("output", (source.shape[0], weight.shape[0]), source.dtype)
             if out is None:
                 launch = LinearLaunch(source, weight).run
-            else:  # F.linear 就是这个函数，没有露出 out=
+            else:  # what F.linear calls; F.linear itself does not expose out=
 
                 def launch():
                     return torch._C._nn.linear(source, weight, out=out)
 
             return {"output": Value(segment("", launch))}
 
-        # randn 权重会让输出放大 sqrt(k) 倍；缩小它，让激活在整层里保持有限。
+        # randn weights scale the output by sqrt(k); shrink them so a whole layer stays finite.
         return Launch(run, owned={"weight": Value(own.weight.mul_(args["k"] ** -0.5))})
 
 
@@ -117,7 +117,7 @@ class GemmFp32Output(Adapter):
         return Launch(run, owned={"weight": Value(own.weight_transposed.T)})
 
 
-# ───── 量化 ─────
+# ───── Quantization ─────
 
 
 def expect_scale(value: Value, scale_format: str) -> None:
@@ -273,7 +273,7 @@ class Fp8BlockFusedMoe(Adapter):
             scale = source.aux["scale"].t()
             if (
                 not scale.is_contiguous()
-            ):  # 上游按列写 scale 时（vLLM 如此）转置就是连续的，不发 kernel
+            ):  # already contiguous, so no kernel, when the scale is column-major (as in vLLM)
                 expect_scale(source, "ue8m0_row_major")
                 scale = segment("scale_transpose", scale.contiguous)
             bound = {
@@ -295,7 +295,7 @@ class Fp8BlockFusedMoe(Adapter):
             return {"output": Value(output[0] if isinstance(output, (list, tuple)) else output)}
 
         shapes = self.shapes(args)
-        # runner 对同一形状只造一份权重；每层拷一份，连续执行多层时各读各的显存。
+        # The runner builds one set of weights per shape; copy it so each layer reads its own.
         owned = {
             name: Value(
                 own[f"{weights}_weights"].clone(),
@@ -340,12 +340,12 @@ class ClampedSwiglu(Adapter):
         return Launch(run)
 
 
-# ───── 没有 L1 kind 的真实操作 ─────
+# ───── Real operations without an L1 kind ─────
 
 
 @register
 class TorchAdd(Adapter):
-    """vLLM 直接写的 ``a + b``（共享专家与 routed 输出相加）。"""
+    """vLLM's plain ``a + b`` (shared experts plus routed output)."""
 
     kind, backend = "tensor_add", "torch"
     registered = False
@@ -387,7 +387,7 @@ class TensorToFp32(Adapter):
         return Launch(run)
 
 
-# ───── 占位 ─────
+# ───── Placeholders ─────
 
 
 class _ElementwisePlaceholder(Adapter):
@@ -403,7 +403,7 @@ class _ElementwisePlaceholder(Adapter):
             raise ProgramError("占位只支持一个 slot、一种参数")
 
     def byte_launch(self, torch, input_size_bytes, output_size_bytes):
-        """和注册的 runner 相同的一次发射。"""
+        """The same single launch as the registered runner."""
         raise NotImplementedError
 
     def prepare_call(self, torch, call, batch):

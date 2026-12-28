@@ -1,23 +1,27 @@
-//! 自顶向下归因：总时间由哪些叶子占着。先按 [`crate::fold`] 求出每个节点的值，再把权重从根往下推：`Sum` 原样给每个孩子，
-//! `Scale{n}` 乘 n，`Max` / `Parallel` 只给占着关键路径的（最慢的）孩子，并除以同一个争用除数。叶子的贡献 = 权重 × 自己的值，
-//! 各叶子的贡献之和等于总时间。
+//! Top-down attribution: which leaves the total time is spent in. [`crate::fold`] gives every node's value, then
+//! weights go down from the root: `Sum` passes its weight to every child, `Scale{n}` times n, and `Max` / `Parallel`
+//! only to the child on the critical path (the slowest), divided by the same contention divisor. A leaf contributes
+//! weight × value; the contributions add up to the total.
 
 use crate::fold::{aggregate, balanced_divisor, contention_divisor, RankFold};
 use crate::node::{ContentionRule, FlatCostNode};
 
-/// 几个孩子一样慢时，关键路径归谁。
+/// Who gets the critical path when several children are equally slow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TieBreak {
-    /// 平分。相差不超过 [`TIE_TOLERANCE`] 算一样慢（同样的数按不同顺序相加会差最后几位）。
+    /// Split evenly. Within [`TIE_TOLERANCE`] counts as equal: the same numbers added in another order differ in the
+    /// last digits.
     Split,
-    /// 归第一个（下标最小的）。analyzer 的对齐视图用：各 EP rank 完全对称时固定看 rank 0 的 slot。
+    /// The first (lowest index). For the analyzer's alignment view: with symmetric EP ranks it always shows rank 0's
+    /// slots.
     First,
 }
 
-/// 相对误差；最慢的时间不到 1 时按绝对误差算。
+/// Relative error; absolute when the slowest time is below 1.
 pub const TIE_TOLERANCE: f64 = 1e-9;
 
-/// 把 weight 分给一组候选：最慢的拿全部，并列时按 ties。`give(序号, 权重)` 只对拿到的调用。
+/// Splits weight among candidates: the slowest gets all, ties as in ties. Calls `give(index, weight)` only for those
+/// who get some.
 #[inline]
 pub(crate) fn split_to_slowest(
     times: impl Iterator<Item = f64> + Clone,
@@ -43,7 +47,7 @@ pub(crate) fn split_to_slowest(
     }
 }
 
-/// 归因用的缓冲，一次做 R 份互相独立的归因。反复用同一个，只在树变大时分配。
+/// Buffers for R independent attributions at once. Reuse one: it allocates only when the tree grows.
 #[derive(Clone, Debug, Default)]
 pub struct Attribution<const R: usize> {
     pub(crate) values: Vec<[f64; R]>,
@@ -51,8 +55,9 @@ pub struct Attribution<const R: usize> {
 }
 
 impl<const R: usize> Attribution<R> {
-    /// 求 `nodes[root]` 这棵子树的值（乘 scale），并归因：对每个叶子调用 `visit(slot, 贡献)`，不在关键路径上的贡献是 0
-    /// （子树之外的叶子也会以 0 调到）。返回值等于各贡献之和。
+    /// Evaluates the subtree at `nodes[root]` (times scale) and attributes it: calls `visit(slot, contribution)` for
+    /// every leaf, with 0 off the critical path (leaves outside the subtree may also get a 0). Returns the sum of the
+    /// contributions.
     #[allow(clippy::too_many_arguments)]
     pub fn attribute(
         &mut self,
@@ -80,7 +85,7 @@ impl<const R: usize> Attribution<R> {
         self.weights.resize(node_count, [0.0; R]);
     }
 
-    /// 正向走一遍 `nodes[root..]`：每个节点的权重在走到它时已经收齐（父节点在前）。
+    /// Walks `nodes[root..]` forward: parents come first, so a node's weight is complete when it is reached.
     pub(crate) fn push_down(
         &mut self,
         nodes: &[FlatCostNode],
@@ -101,7 +106,7 @@ impl<const R: usize> Attribution<R> {
                 continue;
             }
             let children = node.children();
-            // 每个孩子拿到同样的权重（乘、除）：串行的、重复的，和取平均的 rank。
+            // Every child gets the same (multiplier, divisor): serial or repeated children, and averaged ranks.
             let share = match node {
                 FlatCostNode::Sum { .. } => Some((1.0, 1.0)),
                 FlatCostNode::Scale { n, .. } => Some((f64::from(*n), 1.0)),

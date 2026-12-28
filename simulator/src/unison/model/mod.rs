@@ -1,4 +1,4 @@
-//! 用 DSL 写的模型。推理模型每个文件对照一个现有 arch，建模逐项照搬；训练模型（`*_train`）对照 `unison-sketch/prototype` 的训练原型。
+//! Models written in the DSL: serving models and training models (`*_train`, after the training prototype in `unison-sketch/prototype`).
 
 pub mod deepseek_v4;
 pub mod deepseek_v41;

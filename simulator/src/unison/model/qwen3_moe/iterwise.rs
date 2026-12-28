@@ -1,4 +1,4 @@
-//! 整迭代部署：attention 是 ep / attn_tp 个 DP 组，FFN 是全部卡上的 EP。
+//! Whole-iteration deployments: attention runs as ep / attn_tp DP groups, and the FFN is EP over all GPUs.
 
 use crate::unison::model::qwen3_moe::config::MoeModelCfg;
 use crate::unison::model::qwen3_moe::config::Qwen3MoeParallel;
@@ -22,7 +22,7 @@ use crate::unison::model::qwen3_moe::experts::ExpertPlacement;
 use crate::unison::model::qwen3_moe::model::{Deployment, Qwen3Moe};
 use crate::unison::op::{self, CommunicationGroup, PointToPointExchange};
 
-/// 每个 kernel 的默认候选 backend，与原 arch 的常量相同。通信的 backend 由部署给。
+/// Default candidate backends of every kernel. The deployment gives the communication backends.
 pub fn backend_defaults(communication: &[&'static str]) -> BackendDefaults {
     BackendDefaults::new()
         .kind::<RmsNormSpec>(&["flashinfer"])
@@ -36,7 +36,7 @@ pub fn backend_defaults(communication: &[&'static str]) -> BackendDefaults {
         .kind::<Fp8BlockscaleGroupedGemmSpec>(&["flashinfer_trtllm"])
         .kind::<MoeFinalizeRoutingSpec>(&["flashinfer_trtllm"])
         .kind::<AllReduceResidualRmsNormSpec>(&["flashinfer_trtllm"])
-        // FlashInfer 的实现注册在 fa2 / fa3 名下；prefill 和 decode 共用一组。
+        // FlashInfer's implementation is registered as fa2 / fa3; prefill and decode share one set.
         .kind::<FlashinferAttnPrefillSpec>(&["fa2", "fa3"])
         .kind::<FlashinferAttnDecodeSpec>(&["fa2", "fa3"])
         .kind::<KvCacheAppendSpec>(&["vllm_cuda"])
@@ -45,7 +45,7 @@ pub fn backend_defaults(communication: &[&'static str]) -> BackendDefaults {
         .kind::<P2pInterSpec>(communication)
 }
 
-/// bf16，对照 `arch/qwen3_moe_dp_attn_ep_ffn.rs`。
+/// bf16.
 pub fn build_bf16(model_name: String, model: &MoeModelCfg, parallel: &Qwen3MoeParallel, routing: &RoutingDistribution, bridge: &PerfApiBridge)
     -> Result<UnisonIterwiseModel, BuildError> {
     assert!(!model.fp8, "bf16 部署不接受 fp8 权重");
@@ -53,7 +53,7 @@ pub fn build_bf16(model_name: String, model: &MoeModelCfg, parallel: &Qwen3MoePa
     build(model_name, model, &Parallel { attn_tp_size: *attn_tp_size, ep_size: *ep_size, hp_size: *hp_size, nvl_num_gpu: *nvl_num_gpu, gpu_name }, routing, Engine::PointToPoint, bridge)
 }
 
-/// fp8（DeepGEMM 的 kernel），对照 `arch/qwen3_moe_fp8_dp_attn_ep_ffn.rs`。
+/// fp8 with DeepGEMM kernels.
 pub fn build_fp8(model_name: String, model: &MoeModelCfg, parallel: &Qwen3MoeFp8Parallel, routing: &RoutingDistribution, bridge: &PerfApiBridge)
     -> Result<UnisonIterwiseModel, BuildError> {
     assert!(model.fp8, "fp8 部署要求 fp8 权重");
@@ -61,7 +61,7 @@ pub fn build_fp8(model_name: String, model: &MoeModelCfg, parallel: &Qwen3MoeFp8
     build(model_name, model, &Parallel { attn_tp_size: *attn_tp_size, ep_size: *ep_size, hp_size: *hp_size, nvl_num_gpu: *nvl_num_gpu, gpu_name }, routing, Engine::PointToPoint, bridge)
 }
 
-/// vLLM 的 fp8，没有 DP，对照 `arch/qwen3_vllm_moe_dp_attn_ep_ffn.rs`。
+/// vLLM's fp8, without DP.
 pub fn build_vllm_fp8(model_name: String, model: &MoeModelCfg, parallel: &Qwen3VllmMoeParallel, routing: &RoutingDistribution, bridge: &PerfApiBridge)
     -> Result<UnisonIterwiseModel, BuildError> {
     assert!(model.fp8, "vLLM 的部署要求 fp8 权重");
@@ -78,12 +78,12 @@ struct Parallel<'a> {
     gpu_name: &'a str,
 }
 
-/// 一层里引擎的走法。
+/// How the engine runs a layer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Engine {
-    /// attention 之后单独 all-reduce 和 norm；专家的输出点对点送回并归约。
+    /// A separate all-reduce and norm after attention; expert outputs are sent back point to point and reduced.
     PointToPoint,
-    /// vLLM：求和 + 残差 + norm 融合成一个 kernel；专家的输出在 EP 组内 all-reduce。
+    /// vLLM: all-reduce + residual + norm fused into one kernel; expert outputs are all-reduced in the EP group.
     Vllm,
 }
 
@@ -97,7 +97,7 @@ impl Forward<'_> {
     fn forward(&self) {
         let network = &self.network;
         let embedded = network.embed();
-        // 每个 DP 组自己的行，排在前面各组的行之后。
+        // Each DP group's own rows, after the rows of the groups before it.
         let mut hidden = network.each_dp_group(|_| dsl::view_with_rows(embedded, RowCountSource::Tokens, "embedding.group_rows"));
         for (index, layer) in network.layers.iter().enumerate() {
             hidden = dsl::in_layer(index, || match self.engine {
@@ -111,7 +111,7 @@ impl Forward<'_> {
                     let normed = network.each_dp_group(|group| network.attention_with_fused_norm(layer, hidden[group as usize]));
                     let routed = network.each_dp_group(|group| network.route("moe_router", layer, normed[group as usize]));
                     let expert_outputs = network.run_experts(layer, &routed);
-                    // 只有一个 DP 组。
+                    // There is only one DP group.
                     vec![network.finalize_and_all_reduce(layer, &expert_outputs, hidden[0], network.norm_after_layer(index))]
                 }
             });
@@ -158,7 +158,7 @@ fn build(model_name: String, model: &MoeModelCfg, parallel: &Parallel, routing: 
     });
     let mut backends = backend_defaults(&["nvshmem"]);
     if engine == Engine::Vllm {
-        // vLLM 的 EP 求和走 NCCL，attention 的 TP 求和按 nvshmem 计。
+        // vLLM's EP all-reduce goes through NCCL; the attention TP all-reduce is priced as nvshmem.
         backends = backends.call("moe_combine_allreduce", &["nccl"]);
     }
     let forward = CompiledProgram::build(&recording, "forward", &model_name, LayerFolding::AllIdentical, &backends, bridge)?;

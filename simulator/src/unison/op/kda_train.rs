@@ -1,12 +1,14 @@
-//! KDA 训练（CP）的 op 签名：forward 复用推理的 L1 kind `gdn_causal_conv_prefill`（短卷积）和 `kda_chunk_prefill`
-//! （chunk forward），backward 是新契约 kind `kda_chunk_train_backward`；CP 的前缀修正按 L1 `elementwise` 字节占位。
+//! Op signatures for KDA training under context parallelism (CP). Forward uses the inference L1 kinds `gdn_causal_conv_prefill`
+//! (short convolution) and `kda_chunk_prefill`; backward is `kda_chunk_train_backward`; the CP prefix correction is an
+//! `elementwise` byte placeholder.
 //!
-//! 推理的 `op::short_conv` / `op::kda_chunk_prefill` 从批次的 prefill 列表推 Input，训练批次没有 prefill 列表（一条长序列
-//! 按 CP 切到各 rank），所以这里另写签名：Input 从本地 token 数和每个 rank 的段数推出。
+//! The inference `op::short_conv` / `op::kda_chunk_prefill` derive their Input from the prefill list, which a training batch does not have
+//! (CP shards one long sequence). These signatures derive it from the local token count and the segments per rank.
 //!
-//! CP 的段：zigzag 切分下每个 rank 持有两块等长的序列块（第 r 块和第 2·cp−1−r 块），各自从零状态跑 chunk forward，
-//! 所以段数是 build 参数 `segments_per_rank`，每段 token 数 = 本地 token 数 / 段数。
-//! KDA 的 CP 实现（KCP / FLA 是否有现成的 context-parallel KDA、前缀修正是一个还是几个 kernel）待 dev-explore-kernel 查证。
+//! CP segments: with zigzag sharding a rank holds blocks r and 2·cp−1−r, equally long, and runs chunk forward on each from a zero state.
+//! The count is the build parameter `segments_per_rank`; a segment has local tokens / segments tokens.
+//! Unverified: how KDA is implemented under CP (whether KCP / FLA have a context-parallel KDA, and whether the prefix correction is one
+//! kernel or several).
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
@@ -20,24 +22,24 @@ use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 use crate::unison::op::kda::{check_core_inputs, state_heads};
 
-/// 每段 token 数：本地 token 数 / 段数（zigzag 两块等长）。
+/// Tokens per segment: local tokens / segments (the two zigzag blocks are equally long).
 fn segment_length(batch: &IterationBatch, row_count_source: RowCountSource, segments_per_rank: u32) -> u32 {
     let tokens = batch.resolve_row_count(row_count_source);
     assert_eq!(tokens % segments_per_rank, 0, "本地 {tokens} 个 token 不能平分成 {segments_per_rank} 段");
     tokens / segments_per_rank
 }
 
-/// 一个 rank 的全部段末状态（或它们的梯度）：[segments_per_rank, heads, head_dim, head_dim] fp32。
+/// All segment-end states of one rank (or their gradients): [segments_per_rank, heads, head_dim, head_dim] fp32.
 pub fn kda_segment_state_shape(segments_per_rank: u32, num_heads: &Dim, head_dim: &Dim) -> Vec<Extent> {
     vec![Extent::Fixed(Dim::param("segments_per_rank", segments_per_rank)), Extent::Fixed(num_heads.clone()),
         Extent::Fixed(head_dim.clone()), Extent::Fixed(head_dim.clone())]
 }
 
-// ───────────────────────── 短卷积 ─────────────────────────
+// ───────────────────────── Short convolution ─────────────────────────
 
-/// 训练的 causal 短卷积（forward）：input [Tokens, channels]，每段从零窗口开始（CP 下段首要邻居 rank 的最后
-/// kernel_size − 1 个 token，这次很小的点对点交换没有建模）。→ L1 `gdn_causal_conv_prefill`，一次 varlen 发射：
-/// batch_size = 段数，sequence_length = 每段 token 数。返回 [Tokens, channels]。
+/// The training causal short convolution (forward): input [Tokens, channels], every segment starting from a zero window (under CP a
+/// segment's start needs the neighbor rank's last kernel_size − 1 tokens; that small point-to-point exchange is not modeled). → L1
+/// `gdn_causal_conv_prefill`, one varlen launch: batch_size = segments, sequence_length = tokens per segment. Returns [Tokens, channels].
 pub fn short_conv_train(name: &str, input: Tensor, kernel_size: Dim, segments_per_rank: u32) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let op_description = ShortConvTrainOpDescription {
@@ -47,7 +49,7 @@ pub fn short_conv_train(name: &str, input: Tensor, kernel_size: Dim, segments_pe
             channels: input_info.last_fixed_dimension().clone(),
             kernel_size,
             dtype: input_info.dtype,
-            // 训练没有跨迭代的卷积窗口；state_dtype 取激活 dtype。
+            // Training has no convolution window across iterations; state_dtype is the activation dtype.
             state_dtype: input_info.dtype,
             weight_dtype: None,
         },
@@ -98,14 +100,14 @@ impl BuiltOp for BuiltShortConvTrainOp {
 
 // ───────────────────────── chunk forward ─────────────────────────
 
-/// 训练的 chunk KDA forward：每段从零状态跑（FLA `chunk_kda`，`initial_state = None`，`output_final_state = True`）。
-/// 读 query / key / value [Tokens, heads·head_dim]、beta [Tokens, heads]、每通道 gate [Tokens, heads·head_dim]；
-/// 返回 (输出 [Tokens, heads·head_dim]，各段末状态 [段数, heads, head_dim, head_dim] fp32)。
+/// The training chunk KDA forward: every segment runs from a zero state (FLA `chunk_kda`, `initial_state = None`,
+/// `output_final_state = True`). Reads query / key / value [Tokens, heads·head_dim], beta [Tokens, heads] and the per-channel gate
+/// [Tokens, heads·head_dim]. Returns (output [Tokens, heads·head_dim], segment-end states [segments, heads, head_dim, head_dim] fp32).
 ///
-/// → L1 `kda_chunk_prefill`（推理的同一个 callable）：num_tokens = 本地 token 数，max_sequence_length = 每段 token 数，
-/// 没有 decode 行。末状态在推理里原地写进请求状态，这里是新输出（之后在 CP 组内交换）。
+/// → L1 `kda_chunk_prefill` (the callable inference uses): num_tokens = local tokens, max_sequence_length = tokens per segment, no
+/// decode rows. Inference writes the end state into the request state in place; here it is a new output, exchanged in the CP group later.
 #[allow(clippy::too_many_arguments)]
-/// 头数取自 beta 的宽度，head_dim = query 宽度 / 头数（这里没有递推状态可读）。
+/// heads is beta's width and head_dim = query width / heads (there is no recurrent state to read them from).
 pub fn kda_chunk_train_forward(name: &str, query: Tensor, key: Tensor, value: Tensor, beta: Tensor, gate: Tensor,
     segments_per_rank: u32) -> (Tensor, Tensor) {
     let query_info = dsl::tensor_info(query);
@@ -174,12 +176,12 @@ impl BuiltOp for BuiltKdaChunkTrainForwardOp {
     }
 }
 
-// ───────────────────────── CP 前缀修正（字节占位）─────────────────────────
+// ───────────────────────── CP prefix correction (byte placeholder) ─────────────────────────
 
-/// CP 的前缀修正（forward）：用 all-gather 来的各段末状态按前缀（带衰减）合出每段真正的初始状态 S₀，再对本段加上
-/// q·S₀ 的贡献。elementwise 字节占位：每 token 读 query 和 chunk 输出（各 heads·head_dim·2）、写修正后的输出
-/// （heads·head_dim·2）；读 gathered_states（每层每 rank 几 MiB，不随 token 数变）和前缀衰减的计算没有计价。
-/// 返回修正后的输出 [Tokens, heads·head_dim]。
+/// The CP prefix correction (forward): combines the all-gathered segment-end states by prefix (with decay) into each segment's true
+/// initial state S₀, then adds q·S₀ to the segment. Elementwise byte placeholder: per token it reads query and the chunk output
+/// (heads·head_dim·2 each) and writes the corrected output (heads·head_dim·2). Not priced: reading gathered_states (a few MiB per layer
+/// and rank, independent of the token count) and computing the prefix decay. Returns the corrected output [Tokens, heads·head_dim].
 pub fn kda_prefix_correction(name: &str, chunk_output: Tensor, query: Tensor, gathered_states: Tensor) -> Tensor {
     let output_info = dsl::tensor_info(chunk_output);
     let width = output_info.last_fixed_dimension().clone();
@@ -197,10 +199,10 @@ pub fn kda_prefix_correction(name: &str, chunk_output: Tensor, query: Tensor, ga
     dsl::record_op(name, Box::new(op_description), vec![chunk_output, query, gathered_states], vec![output], vec![])[0]
 }
 
-/// 前缀修正的反向：o += q·S₀ 给出 dq += do·S₀ᵀ，以及本 rank 各段对 S₀ 的梯度 dS₀ = qᵀ·do（之后在 CP 组内交换给前面的
-/// rank，作为它们段末状态的梯度）。elementwise 字节占位：每 token 读输出梯度和 query（各 heads·head_dim·2）、
-/// 写 dq 的修正项（heads·head_dim·2）；dS₀ 的写出不随 token 数变，没有计价。
-/// 返回 (dq 的修正项 [Tokens, heads·head_dim]，各段初始状态的梯度 [段数, heads, head_dim, head_dim] fp32)。
+/// Backward of the prefix correction: o += q·S₀ gives dq += do·S₀ᵀ and each segment's dS₀ = qᵀ·do (exchanged in the CP group later as the
+/// gradient of earlier ranks' segment-end states). Elementwise byte placeholder: per token, reads the output gradient and query and writes
+/// dq's correction (heads·head_dim·2 each); writing dS₀ does not scale with tokens and is not priced. Returns (dq's correction
+/// [Tokens, heads·head_dim], gradients of the segments' initial states [segments, heads, head_dim, head_dim] fp32).
 pub fn kda_prefix_correction_backward(name: &str, output_grad: Tensor, query: Tensor, gathered_states: Tensor,
     segments_per_rank: u32) -> (Tensor, Tensor) {
     let (num_heads, head_dim) = state_heads(name, gathered_states);
@@ -261,10 +263,10 @@ impl BuiltOp for BuiltKdaRowwiseOp {
 
 // ───────────────────────── chunk backward ─────────────────────────
 
-/// 训练的 chunk KDA backward → 新契约 L1 `kda_chunk_train_backward`。读 forward 的 query / key / value / beta / gate、
-/// 修正后输出的梯度、各段末状态的梯度（CP 组内交换来的 dS，FLA 的 `dht`；本 rank 用其中属于自己各段的那份）；
-/// 新输出一块打包的梯度 [Tokens, 3·heads·head_dim + heads + heads·head_dim]，各段命名 "query"、"key"、"value"、
-/// "beta"、"gate"（beta 的梯度按激活 dtype 记，真实是 fp32，差 heads·2 字节每 token）。
+/// The training chunk KDA backward → L1 `kda_chunk_train_backward`. Reads forward's query / key / value / beta / gate, the corrected
+/// output's gradient, and the segment-end states' gradients (dS exchanged in the CP group, FLA's `dht`; a rank uses its own segments'
+/// part). Outputs one packed gradient [Tokens, 3·heads·head_dim + heads + heads·head_dim] with parts "query", "key", "value", "beta",
+/// "gate". beta's gradient is counted in the activation dtype but is really fp32, a difference of heads·2 bytes per token.
 #[allow(clippy::too_many_arguments)]
 pub fn kda_chunk_train_backward(name: &str, output_grad: Tensor, query: Tensor, key: Tensor, value: Tensor, beta: Tensor, gate: Tensor,
     gathered_state_grads: Tensor, segments_per_rank: u32) -> Tensor {

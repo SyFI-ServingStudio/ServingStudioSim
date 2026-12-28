@@ -1,5 +1,5 @@
-//! 把 dispatch、routed experts 和 combine 合成一次跨 EP 组发射的 MegaMoE → L1 `mega_moe`；配它的 gate → L1 `mega_gate`。
-//! ReLU²、每个专家输出再做 RMSNorm 的那种 → L1 `mega_moe_relu2_postnorm`；从 router logits 选 top-k → L1 `moe_fused_topk`。
+//! MegaMoE: dispatch, routed experts and combine in one launch across the EP group → L1 `mega_moe`; its gate → L1 `mega_gate`. With ReLU²
+//! and an RMSNorm on each expert output → L1 `mega_moe_relu2_postnorm`; top-k from router logits → L1 `moe_fused_topk`.
 
 use crate::unison::op::compound::mega_moe_balanced::MegaMoeBalancedReference;
 use crate::timing::bridge::DType;
@@ -18,22 +18,22 @@ use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::math::OpMath;
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 
-/// 一个 EP 组上的 MoE 层：专家怎么放、怎么选、请求的专家分布。
+/// A MoE layer on one EP group: how experts are placed and selected, and the requests' expert distribution.
 #[derive(Clone, Debug)]
 pub struct ExpertGroup {
     pub rank_count: u32,
-    /// 逻辑专家数；物理槽位数由 placement 定（EPLB 会多出冗余槽位）。
+    /// Logical experts; placement sets the physical slot count (EPLB adds redundant slots).
     pub num_experts: u32,
     pub experts_per_token: u32,
     pub intermediate: Dim,
     pub scoring: String,
     pub demand: ExpertDemand,
     pub placement: SlotPlacement,
-    /// 不均衡那部分按哪份专家分布测（L1 的 `skew_demand`）；None 时用 demand 自己。
+    /// The expert distribution the imbalanced part is measured with (L1's `skew_demand`); None uses `demand`.
     pub skew_demand: Option<ExpertDemand>,
-    /// 一个 rank 最多多少行（profile 网格的上限）。
+    /// The most rows one rank can have (the upper bound of the profile grid).
     pub max_rows_per_rank: u32,
-    /// 专家 SwiGLU 的截断，只写进录制。None：还没接进来。
+    /// The clamp of the experts' SwiGLU, only written into the recording. None: not wired yet.
     pub swiglu_limit: Option<f64>,
 }
 
@@ -43,7 +43,7 @@ impl ExpertGroup {
     }
 }
 
-/// 选专家：hidden [rows, hidden] bf16 → 每行 experts_per_token 个 (物理槽位, 权重)。weight 是 [num_experts, hidden]。
+/// Selects experts: hidden [rows, hidden] bf16 → experts_per_token (physical slot, weight) pairs per row. weight is [num_experts, hidden].
 pub fn mega_gate(name: &str, hidden: Tensor, weight: Tensor, experts: &ExpertGroup) -> Tensor {
     let hidden_info = dsl::tensor_info(hidden);
     dsl::expect_shape(name, weight, &[Extent::Fixed(Dim::lit(experts.num_experts)), Extent::Fixed(hidden_info.last_fixed_dimension().clone())]);
@@ -61,7 +61,7 @@ pub fn mega_gate(name: &str, hidden: Tensor, weight: Tensor, experts: &ExpertGro
         },
         row_count_source: hidden_info.row_count_source(),
     };
-    // 每个选中的专家一个 fp32 权重和一个 int32 槽位号；Sim 的 DType 没有 int32，借 Fp32 表示 4 字节。
+    // One fp32 weight and one int32 slot index per selected expert; the Sim's DType has no int32, so Fp32 stands for its 4 bytes.
     let output = NewOutput { name: format!("{name}.selected"), shape: vec![hidden_info.shape[0].clone(), Extent::Fixed(Dim::lit(2 * experts.experts_per_token))], dtype: DType::Fp32 };
     dsl::record_op(name, Box::new(description), vec![hidden, weight], vec![output], vec![])[0]
 }
@@ -98,28 +98,28 @@ impl BuiltOp for BuiltMegaGateOp {
     }
 }
 
-/// 这次发射里另外算的共享专家。
+/// Shared experts that the same launch computes in addition.
 pub struct FusedSharedExperts {
     pub count: u32,
     pub weights: Vec<Tensor>,
 }
 
-/// 一个 EP rank 带进 [`mega_moe`] 的东西。
+/// What one EP rank passes to [`mega_moe`].
 #[derive(Clone, Copy)]
 pub struct MegaMoeRankInputs<'a> {
-    /// 量化后的激活 [rows, hidden]。
+    /// Quantized activations [rows, hidden].
     pub activations: Tensor,
-    /// 选好的专家：[`mega_gate`] 的输出，或分开的 top-k 权重和编号。
+    /// The selected experts: the output of [`mega_gate`], or separate top-k weights and indices.
     pub selected: &'a [Tensor],
     pub experts: &'a [Tensor],
 }
 
-/// 整个 EP 组的一次 MegaMoE：每个 rank 带自己的行（当前批次的 `rank_batches` 各自的行数）进来，其中 routed_rows 行分给专家（补齐的行、
-/// 空 rank 的 dummy 行可以不算），组内同步，一次发射里完成 dispatch、专家和 combine。ranks 是组里每个 rank 的一份；各 rank 做同样的事、
-/// 程序只写一份时就给行最多的那个 rank。返回和 ranks 一一对应的输出，bf16，行同激活。
+/// One MegaMoE launch for the whole EP group. Every rank enters with its own rows (from the batch's `rank_batches`), of which routed_rows
+/// go to experts (padding and an empty rank's dummy rows may be left out). `ranks` has one entry per rank, or only the rank with the most
+/// rows when all ranks do the same and the program is written once. Returns one bf16 output per entry, with the activations' rows.
 ///
-/// report_routing_imbalance：把时间里高出“路由完全均衡”的部分记在 slot 的 `routing_imbalance_ms`，flops 和 bytes 改记均衡时的（见
-/// [`MegaMoeBalancedReference`]），时间本身不变。为假时照 L1 测的记。
+/// report_routing_imbalance: record the time above perfectly balanced routing as the slot's `routing_imbalance_ms`, and the balanced case's
+/// flops and bytes (see [`MegaMoeBalancedReference`]); the time is unchanged. When false, everything is as L1 measured it.
 #[allow(clippy::too_many_arguments)]
 pub fn mega_moe(name: &str, ranks: &[MegaMoeRankInputs<'_>], routed_rows: RowCountSource, shared: Option<FusedSharedExperts>, shared_dtype: DType,
     experts: &ExpertGroup, report_routing_imbalance: bool) -> Vec<Tensor> {
@@ -192,7 +192,7 @@ impl BuiltOp for BuiltMegaMoeOp {
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         assert_eq!(batch.rank_batches.len().max(1), self.rank_count as usize, "MegaMoE 要在带各 EP rank 批次的迭代里求值");
-        // EP 组只有一块 GPU 时批次可以不分 rank：它的行就是整组的行。
+        // With one GPU in the EP group the batch may have no ranks: its rows are the group's rows.
         let ranks = if batch.rank_batches.is_empty() { std::slice::from_ref(batch) } else { &batch.rank_batches[..] };
         let rows = |source| ranks.iter().map(|rank_batch| rank_batch.resolve_row_count(source)).collect::<Vec<u32>>();
         let input = MegaMoeKernelInput::from_rank_rows(&rows(self.entered_rows), &rows(self.routed_rows));
@@ -207,8 +207,8 @@ impl BuiltOp for BuiltMegaMoeOp {
     }
 }
 
-/// 从 router logits [rows, 专家数] 选每行 experts_per_token 个 (权重, 专家号)，两段叫 "weights"、"expert_ids"。profiled_dtype 是
-/// L1 行按哪种 logits 测的。
+/// Selects experts_per_token (weight, expert index) pairs per row from router logits [rows, experts]; the parts are "weights" and
+/// "expert_ids". profiled_dtype is the logits dtype the L1 rows were measured with.
 pub fn moe_fused_topk(name: &str, router_logits: Tensor, experts_per_token: u32, profiled_dtype: DType) -> Tensor {
     let logits_info = dsl::tensor_info(router_logits);
     let description = MoeFusedTopkOpDescription {
@@ -221,7 +221,7 @@ pub fn moe_fused_topk(name: &str, router_logits: Tensor, experts_per_token: u32,
         },
         row_count_source: logits_info.row_count_source(),
     };
-    // 每个选中的专家一个 fp32 权重和一个 int32 编号；Sim 的 DType 没有 int32，借 Fp32 表示 4 字节。
+    // One fp32 weight and one int32 index per selected expert; the Sim's DType has no int32, so Fp32 stands for its 4 bytes.
     let output = NewOutput { name: format!("{name}.selected"), shape: vec![logits_info.shape[0].clone(), Extent::Fixed(Dim::lit(2 * experts_per_token))], dtype: DType::Fp32 };
     let selected = dsl::record_op(name, Box::new(description), vec![router_logits], vec![output], vec![])[0];
     dsl::define_parts(selected, &[("weights", Dim::lit(experts_per_token)), ("expert_ids", Dim::lit(experts_per_token))]);
@@ -260,16 +260,16 @@ impl BuiltOp for BuiltMoeFusedTopkOp {
     }
 }
 
-/// [`mega_moe_relu2_postnorm`] 融合进同一次发射的共享专家：个数、每个的宽度和权重。
+/// The shared experts fused into the [`mega_moe_relu2_postnorm`] launch: their count, the width of each, and the weight.
 pub struct Relu2SharedExperts {
     pub count: u32,
     pub intermediate: Dim,
     pub weight: Tensor,
 }
 
-/// 整个 EP 组的一次 ReLU² MegaMoE：每个 rank 带同样多的行进来，组内同步，一次发射里完成 dispatch、专家、每个专家输出的 RMSNorm、
-/// 融合的共享专家和 combine。activations 是量化后的激活，shared_activations 是共享专家读的那份没量化的激活（行相同），
-/// selected 来自 [`moe_fused_topk`]。输出 dtype 同 shared_activations。
+/// One ReLU² MegaMoE launch for the whole EP group, all ranks entering with equally many rows: dispatch, experts, each expert output's
+/// RMSNorm, the fused shared experts and combine. activations are quantized; shared_activations are the same rows unquantized, for the
+/// shared experts. selected comes from [`moe_fused_topk`]. The output has shared_activations' dtype.
 pub fn mega_moe_relu2_postnorm(name: &str, activations: Tensor, shared_activations: Tensor, selected: Tensor, experts_weight: Tensor, output_norm: Tensor,
     shared: &Relu2SharedExperts, experts: &ExpertGroup) -> Tensor {
     let (activation_info, shared_info) = (dsl::tensor_info(activations), dsl::tensor_info(shared_activations));

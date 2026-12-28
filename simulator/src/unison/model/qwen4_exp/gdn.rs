@@ -1,7 +1,7 @@
-//! Gated DeltaNet 层的投机验证版本。整个 forward 在 [`batch::GDN`](super::batch::GDN) 批次上跑，按批次走三条路：
-//! - 只有 verify 请求：一次 causal conv，加一次递推和输出 norm 合在一起的 kernel（形状不支持时走下一条的 verify 部分）；
-//! - verify 和 prefill 混合：两类行各自挑出来算，结果按行写回；
-//! - 只有 prefill：chunk delta rule。
+//! Gated DeltaNet layer with speculative verify, run on the [`batch::GDN`](super::batch::GDN) batch along one of three paths:
+//! - only verify: one causal conv, then the recurrence and output norm in one kernel (unsupported shapes take the next path's verify part);
+//! - verify and prefill mixed: each class's rows are selected and computed apart, and the results are written back by row;
+//! - only prefill: the chunk delta rule.
 
 use crate::unison::model::qwen4_exp::config::Qwen4ExpModelCfg;
 use crate::timing::bridge::DType;
@@ -16,14 +16,14 @@ use super::batch::{
 };
 use super::{linear_weight, ACTIVATION};
 
-/// vLLM `MAX_FUSED_GDN_MTP_TOKENS`：融合 kernel 每请求最多几行。
+/// vLLM `MAX_FUSED_GDN_MTP_TOKENS`: the most rows per request the fused kernel takes.
 const LONGEST_FUSED_VERIFY: u32 = 8;
-/// 融合 kernel 实例化过的 value 头数 / key 头数。
+/// The value heads / key heads ratios the fused kernel is instantiated for.
 const FUSED_VERIFY_HEAD_RATIOS: [u32; 5] = [1, 2, 3, 4, 8];
-/// 序列边界是 int64。
+/// Sequence boundaries are int64.
 const INDEX_BYTES: u32 = 8;
 
-/// 只有 verify 请求的一步能不能用融合 kernel。
+/// Whether a step with only verify requests can use the fused kernel.
 pub fn supports_fused_verify(model: &Qwen4ExpModelCfg, verify_width: u32) -> bool {
     verify_width <= LONGEST_FUSED_VERIFY && FUSED_VERIFY_HEAD_RATIOS.contains(&(model.gdn_value_heads / model.gdn_key_heads))
 }
@@ -79,7 +79,7 @@ impl GatedDeltaNet {
         let beta_gate = op::gemm("gdn.ba_proj", input, self.beta_gate_proj.transposed(), GemmOutput::New);
         let core_output = op::elementwise_with_bytes("gdn.core_output_zero", &[], RowCountSource::PaddedTokens, 0.into(), value_bytes, value_width, ACTIVATION);
 
-        // 投影在图里按补齐的行数跑，中间这段在图外按真实行数跑。
+        // The projections run in the graph on the padded rows; this middle part runs outside it on the real rows.
         let real_rows = |tensor: Tensor, name: &str| dsl::view_with_rows(tensor, RowCountSource::Tokens, &format!("gdn.real_{name}"));
         let (qkv, output_gate) = (real_rows(dsl::part(qkvz, "qkv"), "qkv"), real_rows(dsl::part(qkvz, "output_gate"), "output_gate"));
         let (beta_gate, core_output) = (real_rows(beta_gate, "beta_gate"), real_rows(core_output, "core_output"));
@@ -87,7 +87,7 @@ impl GatedDeltaNet {
         let fused = dsl::when(&fused_verify(), || self.fused_verify(qkv, beta_gate, output_gate));
         let unfused = dsl::when(&fused_verify().negated(), || self.separate_core(qkv, beta_gate, output_gate, core_output));
         let gated = dsl::select(&fused_verify(), fused, unfused, "gdn.gated_output");
-        // 补齐的行在清零的 core_output 里保持 0。
+        // Padded rows stay 0 in the zeroed core_output.
         op::gemm("gdn.out_proj", dsl::view_with_rows(gated, RowCountSource::PaddedTokens, "gdn.padded_output"), self.out_proj.transposed(), GemmOutput::New)
     }
 
@@ -101,7 +101,7 @@ impl GatedDeltaNet {
         op::gdn_recurrent_decode_gated_norm("gdn.fused_verify.recurrent_norm", convolved, beta_gate, output_gate, self.output_norm, self.state.recurrent, &self.heads, &launch)
     }
 
-    /// verify 和 prefill 各自算 core，再一起过门控的 norm。
+    /// Verify and prefill each compute their core, then go through the gated norm together.
     fn separate_core(&self, qkv: Tensor, beta_gate: Tensor, output_gate: Tensor, core_output: Tensor) -> Tensor {
         let value_heads = self.heads.value_heads.clone();
         for name in ["beta", "gate"] {
@@ -110,7 +110,7 @@ impl GatedDeltaNet {
         let (verify_qkv, verify_beta_gate) = self.rows_of_class("verify", VERIFY_ROWS, qkv, beta_gate);
         let (prefill_qkv, prefill_beta_gate) = self.rows_of_class("prefill", PREFILL_ROWS, qkv, beta_gate);
         let verified = dsl::when(&unfused_verify(), || self.verify(verify_qkv, verify_beta_gate));
-        // 没有 prefill 时里面的三个 slot 自己写零。
+        // Without prefill its three slots write zero on their own.
         let prefilled = op::gdn_prefill("gdn.prefill", prefill_qkv, &self.conv, prefill_beta_gate, self.state, &self.heads, self.conv_kernel_size.clone(), false);
         dsl::when(&has_prefill_rows(), || self.prefill_glue(prefill_beta_gate));
 
@@ -124,14 +124,14 @@ impl GatedDeltaNet {
         op::gdn_gated_rms_norm("gdn.gated_norm", core_output, output_gate, self.output_norm)
     }
 
-    /// 混合批次里按下标挑出一类请求的行；只有一类请求时就是全部行。
+    /// In a mixed batch, selects one class's rows by index; with only one class, that is every row.
     fn rows_of_class(&self, class: &str, rows: RowCountSource, qkv: Tensor, beta_gate: Tensor) -> (Tensor, Tensor) {
         let mixed = verify_beside_prefill();
         let (selected_qkv, selected_beta_gate) = dsl::when(&mixed, || {
             let select = |name: &str, tensor: Tensor| op::indexed_row_copy(&format!("gdn.{class}_{name}_select"), tensor, rows, "index_select", RowCopyOutput::New);
             let qkv = select("qkv", qkv);
             let [beta, gate] = ["beta", "gate"].map(|part| select(part, dsl::part(beta_gate, part)));
-            // beta 和 gate 之后一直成对读，看成一个打包张量。
+            // beta and gate are always read as a pair from here on, so they count as one packed tensor.
             (qkv, op::packed(&format!("gdn.{class}_beta_gate"), &[beta, gate], 1))
         });
         let whole = |tensor: Tensor, name: &str| dsl::view_with_rows(tensor, rows, &format!("gdn.{class}_all_{name}"));
@@ -141,7 +141,7 @@ impl GatedDeltaNet {
         (qkv, beta_gate)
     }
 
-    /// causal conv；query、key、value 各抄成连续的再拼起来；递推。
+    /// Causal conv; query, key and value each copied to be contiguous and joined; recurrence.
     fn verify(&self, qkv: Tensor, beta_gate: Tensor) -> Tensor {
         let launch = self.verify_launch(UNFUSED_VERIFY_REQUESTS);
         let convolved = op::gdn_causal_conv_decode("gdn.verify.causal_conv", qkv, &self.conv, self.state.conv, self.conv_kernel_size.clone(), Some(&launch));
@@ -154,7 +154,8 @@ impl GatedDeltaNet {
         op::gdn_recurrent_decode("gdn.verify.recurrent", packed, beta_gate, self.state.recurrent, &self.heads, Some(&launch))
     }
 
-    /// chunk delta rule 前后的零碎：递推状态取出、把新请求的清零、写回，序列边界转 dtype，gate 取指数。
+    /// The small kernels around the chunk delta rule: gather the recurrent state, zero the new requests' state, scatter it back, cast the
+    /// sequence boundaries, exponentiate the gate.
     fn prefill_glue(&self, beta_gate: Tensor) {
         for (name, operation) in [("state_gather", "gather"), ("state_zero", "masked_zero"), ("state_scatter", "scatter")] {
             op::indexed_row_copy(&format!("gdn.{name}"), self.state.recurrent, PREFILL_REQUESTS, operation, RowCopyOutput::Into(self.state.recurrent));

@@ -1,10 +1,11 @@
-//! 滑窗加压缩 KV 的 MLA，各步分开发射、cache 是 fp8_ds_mla（vLLM 的 DeepSeek-V4 路径）。L1：
-//! - 写 cache：`qnorm_rope_kv_insert`（每 token 一行，q 的 norm 和 RoPE 在同一次发射里）、`kv_compress_store`（每 ratio 个 token 一行）；
-//! - indexer：`dsa_indexer_q_rope_quant_weight_fold`，prefill 的 `dsa_compressed_mqa_logits_prefill` / `dsa_compressed_topk_prefill`，
-//!   decode 用 [`paged_index_logits_decode`](super::paged_index_logits_decode) / [`paged_index_topk_decode`](super::paged_index_topk_decode)；
-//! - attention：`compressed_sparse_mla_prefill`、`compressed_sparse_mla_decode`，输出的反向 RoPE 和量化是 `inv_rope_fp8_quant`。
+//! MLA with a sliding window plus compressed KV, one launch per step, fp8_ds_mla cache (vLLM's DeepSeek-V4 path). L1:
+//! - cache writes: `qnorm_rope_kv_insert` (a row per token, with q's norm and RoPE), `kv_compress_store` (a row per ratio tokens);
+//! - indexer: `dsa_indexer_q_rope_quant_weight_fold`; prefill `dsa_compressed_mqa_logits_prefill` / `dsa_compressed_topk_prefill`;
+//!   decode [`paged_index_logits_decode`](super::paged_index_logits_decode) / [`paged_index_topk_decode`](super::paged_index_topk_decode);
+//! - attention: `compressed_sparse_mla_prefill`, `compressed_sparse_mla_decode`; `inv_rope_fp8_quant` for the output's inverse RoPE and
+//!   quantize.
 //!
-//! 批次的 decode 请求的 kv_len 是含这一步的上下文。压缩 KV 只能看到凑满了的条目，所以条目数向下取整。
+//! A decode request's kv_len in the batch includes this step. Only complete compressed entries are visible, so entry counts round down.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
@@ -22,27 +23,27 @@ use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use super::single_launch::{LaunchRule, Rows, SingleLaunch};
 
 const CACHE_LAYOUT: &str = "block_segregated_data_then_scales";
-/// 下标是 int32，DType 里没有，借 Fp32 表示 4 字节。
+/// Indices are int32, which DType lacks; Fp32 stands in for the 4 bytes.
 const INDEX_DTYPE: DType = DType::Fp32;
-/// prefill 的打分一次最多写多少字节的 logits。
+/// The most bytes of logits one prefill scoring pass writes.
 const MAX_LOGITS_BYTES: u64 = 512 * 1024 * 1024;
 
-/// 引擎给的上限：上下文长度，和一步最多几个 token（定缓冲的大小和 prefill 怎么分块）。
+/// Engine limits: context length and most tokens per step (they set buffer sizes and how prefill is chunked).
 #[derive(Clone, Copy, Debug)]
 pub struct StepLimits {
     pub max_model_len: u32,
     pub max_num_batched_tokens: u32,
 }
 
-/// (query 行数, 含 query 的上下文)。
+/// (query rows, context including the query).
 fn query_context_pairs(batch: &IterationBatch) -> Vec<(u32, u32)> {
     batch.prefill_chunk_pairs.iter().map(|&(prefix, append)| (append, prefix + append)).collect()
 }
 
-// ───────────────────────── 写 cache ─────────────────────────
+// ───────────────────────── Cache writes ─────────────────────────
 
-/// 一次发射：q 的 RMSNorm 和 RoPE，kv 的 RoPE、量化并写进分页的 cache。query [rows, heads·head_dim]，key_value [rows, head_dim]。
-/// 返回处理好的 query。block_size 是一页几个 token。
+/// One launch: RMSNorm and RoPE on q; RoPE and quantize kv and write it to the paged cache. query [rows, heads·head_dim], key_value [rows,
+/// head_dim]. Returns the processed query. block_size is tokens per page.
 pub fn qnorm_rope_kv_insert(name: &str, query: Tensor, key_value: Tensor, rope_dim: Dim, block_size: u32, epsilon: f64) -> Tensor {
     let (query_info, head_dim) = (dsl::tensor_info(query), dsl::tensor_info(key_value).last_fixed_dimension().clone());
     let num_heads = query_info.last_fixed_dimension().get() / head_dim.get();
@@ -74,17 +75,18 @@ impl LaunchRule<QnormRopeKvInsertSpec> for Rows {
     }
 }
 
-/// 压缩后的条目存成什么。
+/// What a compressed entry is stored as.
 #[derive(Clone, Copy, Debug)]
 pub enum CompressedEntry {
-    /// attention 读的 latent KV。
+    /// The latent KV that attention reads.
     Latent,
-    /// indexer 打分用的 key。
+    /// The key the indexer scores.
     IndexKey,
 }
 
-/// 把每 compress_ratio 个 token 的 [value, score] 加权合成一条，量化写进压缩 cache；没凑满的留在 compressor state 里。
-/// projected 是 compressor 投影的 fp32 输出，最后一维是 head_dim 的整数倍。cache 不是 DSL 的张量，所以没有输出。
+/// Merges every compress_ratio tokens' [value, score] into one weighted entry, quantized into the compressed cache; incomplete groups stay
+/// in the compressor state. projected is the compressor projection's fp32 output, width a multiple of head_dim. The cache is not a DSL
+/// tensor, so there is no output.
 pub fn kv_compress_store(name: &str, projected: Tensor, entry: CompressedEntry, compress_ratio: u32, head_dim: Dim, rope_dim: Dim, block_size: u32) {
     let info = dsl::tensor_info(projected);
     assert_eq!(info.last_fixed_dimension().get() % head_dim.get(), 0, "{name}: 投影宽度应为 head_dim 的整数倍");
@@ -113,7 +115,7 @@ pub fn kv_compress_store(name: &str, projected: Tensor, entry: CompressedEntry, 
     dsl::record_op(name, Box::new(description), vec![projected], vec![], vec![]);
 }
 
-/// 每行的位置和请求。vLLM 把 decode 的行排在前面。
+/// Position and request of each row. vLLM puts decode rows first.
 #[derive(Clone, Copy, Debug)]
 struct CompressedRows;
 
@@ -125,7 +127,7 @@ impl LaunchRule<KvCompressStoreSpec> for CompressedRows {
             row_positions.extend(start..start + rows);
             row_request_ids.extend(std::iter::repeat_n(request as u32, rows as usize));
         }
-        // compressor state 的页：ratio 4 每页 4 个 token，ratio 128 每页 8 个。
+        // Pages of the compressor state: 4 tokens per page at ratio 4, 8 at ratio 128.
         let state_block = if config.compress_ratio == 4 { 4 } else { 8 };
         let state_block_table_width = row_positions.iter().max().map_or(1, |&position| position / state_block + 1);
         let launches = !row_positions.is_empty();
@@ -135,7 +137,7 @@ impl LaunchRule<KvCompressStoreSpec> for CompressedRows {
 
 // ───────────────────────── indexer ─────────────────────────
 
-/// 压缩 KV 上的 indexer。
+/// Indexer over compressed KV.
 #[derive(Clone, Debug)]
 pub struct CompressedIndexer {
     pub heads: Dim,
@@ -146,7 +148,7 @@ pub struct CompressedIndexer {
     pub limits: StepLimits,
 }
 
-/// indexer 的 q：RoPE、每头量化成 fp8，scale 乘进每头的权重。返回 (query fp8, 权重 fp32)。
+/// The indexer's q: RoPE and per-head fp8 quantization, its scale multiplied into the head's weight. Returns (query fp8, weights fp32).
 pub fn index_query_rope_quant(name: &str, query: Tensor, weights: Tensor, indexer: &CompressedIndexer) -> (Tensor, Tensor) {
     let (query_info, weights_info) = (dsl::tensor_info(query), dsl::tensor_info(weights));
     let description = SingleLaunch::<DsaIndexerQRopeQuantWeightFoldSpec, _> {
@@ -188,7 +190,7 @@ fn logits_output(name: &str, query: Tensor, indexer: &CompressedIndexer) -> NewO
     NewOutput { name: format!("{name}.logits"), shape: vec![dsl::tensor_info(query).shape[0].clone(), Extent::Fixed(entries)], dtype: DType::Fp32 }
 }
 
-/// prefill 请求的打分：每行对它能看到的压缩 key。没有 prefill 时不发射。
+/// Scoring for prefill requests: each row against the compressed keys it can see. Does not launch without prefill.
 pub fn compressed_index_logits_prefill(name: &str, query: Tensor, weights: Tensor, indexer: &CompressedIndexer) -> Tensor {
     let description = SingleLaunch::<DsaCompressedMqaLogitsPrefillSpec, _> {
         config: DsaCompressedMqaLogitsPrefillKernelConfig {
@@ -212,7 +214,7 @@ pub fn compressed_index_logits_prefill(name: &str, query: Tensor, weights: Tenso
     dsl::record_op(name, Box::new(description), vec![query, weights], vec![logits_output(name, query, indexer)], vec![])[0]
 }
 
-/// prefill 请求的 top-k。返回每行选中的条目 [rows, top_k]；decode 的行由 [`compressed_index_topk_decode`] 写进同一块。
+/// Prefill top-k. Returns each row's entries [rows, top_k]; [`compressed_index_topk_decode`] writes the decode rows into the same tensor.
 pub fn compressed_index_topk_prefill(name: &str, logits: Tensor, indexer: &CompressedIndexer) -> Tensor {
     let logits_info = dsl::tensor_info(logits);
     let description = SingleLaunch::<DsaCompressedTopkPrefillSpec, _> {
@@ -233,7 +235,7 @@ pub fn compressed_index_topk_prefill(name: &str, logits: Tensor, indexer: &Compr
     dsl::record_op(name, Box::new(description), vec![logits], vec![output], vec![])[0]
 }
 
-/// 当前批次的 prefill 请求，一次发射。
+/// The batch's prefill requests, in one launch.
 #[derive(Clone, Copy, Debug)]
 struct PrefillRequests;
 
@@ -257,14 +259,14 @@ impl LaunchRule<DsaCompressedTopkPrefillSpec> for PrefillRequests {
 
 // ───────────────────────── attention ─────────────────────────
 
-/// 每行看滑窗里的 token，加压缩 KV 里的条目：有 indexer 时是它选的 top-k，没有时是全部。
+/// Each row sees the tokens in the sliding window plus compressed KV entries: the indexer's top-k when there is one, otherwise all.
 #[derive(Clone, Debug)]
 pub struct WindowedLatentAttention {
     pub head_dim: Dim,
     pub window_size: u32,
-    /// 1：没有压缩 KV。
+    /// 1: no compressed KV.
     pub compress_ratio: u32,
-    /// prefill 的 kernel 每行最多看几条压缩条目。
+    /// The most compressed entries per row in the prefill kernel.
     pub selected_entries: u32,
     pub limits: StepLimits,
 }
@@ -275,8 +277,8 @@ impl WindowedLatentAttention {
     }
 }
 
-/// prefill 请求，一次发射（kernel 内部每 prefill_chunk_size 个请求一组）。query [rows, heads·head_dim]，输出同 shape；
-/// decode 的行由 [`windowed_latent_attention_decode`] 写进同一个输出。没有 prefill 时不发射。
+/// Prefill requests, one launch (the kernel groups them by prefill_chunk_size requests). query [rows, heads·head_dim], output the same
+/// shape; [`windowed_latent_attention_decode`] writes the decode rows into the same output. Does not launch without prefill.
 pub fn windowed_latent_attention_prefill(name: &str, query: Tensor, indices: Option<Tensor>, attention: &WindowedLatentAttention, prefill_chunk_size: u32) -> Tensor {
     let query_info = dsl::tensor_info(query);
     let description = SingleLaunch::<CompressedSparseMlaPrefillSpec, _> {
@@ -312,8 +314,9 @@ impl LaunchRule<CompressedSparseMlaPrefillSpec> for PrefillRequests {
     }
 }
 
-/// decode 请求，一次发射，写进 output 里 decode 的行。entry_capacity 是下标缓冲给压缩条目留的宽度；builds_plan 是这次发射要不要
-/// 自己建分块计划（否则沿用同一步里前面同样 ratio 的层建好的）。没有 decode 时不发射。
+/// Decode requests, one launch, into output's decode rows. entry_capacity is the index buffer's width for compressed entries; builds_plan:
+/// this launch builds its own chunk plan (otherwise it reuses this step's from an earlier same-ratio layer). Does not launch without
+/// decode.
 pub fn windowed_latent_attention_decode(name: &str, query: Tensor, indices: Option<Tensor>, output: Tensor, attention: &WindowedLatentAttention, entry_capacity: u32, builds_plan: bool) {
     let description = SingleLaunch::<CompressedSparseMlaDecodeSpec, _> {
         config: CompressedSparseMlaDecodeKernelConfig {
@@ -336,7 +339,7 @@ pub fn windowed_latent_attention_decode(name: &str, query: Tensor, indices: Opti
     dsl::record_op(name, Box::new(description), std::iter::once(query).chain(indices).collect(), vec![], vec![output]);
 }
 
-/// 每个 decode 请求一行。
+/// One row per decode request.
 #[derive(Clone, Copy, Debug)]
 struct DecodeRequests;
 
@@ -351,7 +354,7 @@ impl LaunchRule<CompressedSparseMlaDecodeSpec> for DecodeRequests {
     }
 }
 
-/// attention 输出的反向 RoPE，和给下一个 GEMM 的 fp8 量化。
+/// Inverse RoPE on the attention output, and fp8 quantization for the next GEMM.
 pub fn inverse_rope_fp8_quant(name: &str, attention_output: Tensor) -> Tensor {
     let info = dsl::tensor_info(attention_output);
     let description = SingleLaunch::<InvRopeFp8QuantSpec, _> {

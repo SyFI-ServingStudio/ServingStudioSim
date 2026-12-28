@@ -1,7 +1,7 @@
-//! MLA 的 RoPE，query 的 rope 段和 rope key 一起转：
-//! - [`mla_query_rope`]：整个 query 重写一遍 → L1 `vllm_mla_rope`（见 L1 文件的说明）；
-//! - [`mla_rope_quantize`]：在 q_absorb 之后，同一次发射把 query 拼好、query 和 KV 都量化 → L1 `mla_rope_quantize_fp8`；
-//! - [`dsa_index_query_rope_quant`]：DSA indexer 的 query，转完就量化 → L1 `dsa_indexer_q_rope_quant`。
+//! RoPE for MLA, rotating the query's rope part and the rope key together:
+//! - [`mla_query_rope`]: rewrites the whole query → L1 `vllm_mla_rope` (see the L1 file);
+//! - [`mla_rope_quantize`]: after q_absorb, one launch assembles the query and quantizes query and KV → L1 `mla_rope_quantize_fp8`;
+//! - [`dsa_index_query_rope_quant`]: the DSA indexer's query, quantized right after rotation → L1 `dsa_indexer_q_rope_quant`.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
@@ -14,7 +14,8 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 
-/// query: [rows, heads·(nope + rope)]，rope_key: [rows, rope]（原地转）。max_position 是 cos/sin 表的行数。返回转过的 query。
+/// query: [rows, heads·(nope + rope)]; rope_key: [rows, rope], rotated in place. max_position: cos/sin table rows. Returns the
+/// rotated query.
 pub fn mla_query_rope(name: &str, query: Tensor, rope_key: Tensor, heads: Dim, max_position: Dim) -> Tensor {
     let query_info = dsl::tensor_info(query);
     let rope_dim = dsl::tensor_info(rope_key).last_fixed_dimension().clone();
@@ -69,16 +70,16 @@ impl BuiltOp for BuiltMlaQueryRopeOp {
     }
 }
 
-/// [`mla_rope_quantize`] 的输出，都是 fp8。
+/// The outputs of [`mla_rope_quantize`], all fp8.
 pub struct QuantizedMla {
-    /// 拼好的 [rows, heads·(latent + rope)]。
+    /// The assembled [rows, heads·(latent + rope)].
     pub query: Tensor,
     pub latent: Tensor,
     pub rope_key: Tensor,
 }
 
-/// absorbed_query: [rows, heads·latent]，query_rope: [rows, heads·rope]，latent: [rows, latent]，rope_key: [rows, rope]。
-/// max_position 是 cos/sin 表的行数。
+/// absorbed_query: [rows, heads·latent], query_rope: [rows, heads·rope], latent: [rows, latent], rope_key: [rows, rope].
+/// max_position is the row count of the cos/sin table.
 pub fn mla_rope_quantize(name: &str, absorbed_query: Tensor, query_rope: Tensor, latent: Tensor, rope_key: Tensor, heads: Dim, max_position: Dim) -> QuantizedMla {
     let (query_info, latent_info, rope_info) = (dsl::tensor_info(absorbed_query), dsl::tensor_info(latent), dsl::tensor_info(rope_key));
     let (latent_dim, rope_dim) = (latent_info.last_fixed_dimension().clone(), rope_info.last_fixed_dimension().clone());
@@ -136,8 +137,8 @@ impl BuiltOp for BuiltMlaRopeQuantizeOp {
     }
 }
 
-/// query: [rows, heads·head_dim]，weights: 每个头一个 [rows, heads]。每个头的前 rope_dim 维转 RoPE，再整个头量化成 fp8，scale 乘进权重。
-/// 返回 (query fp8, 权重 fp32)。
+/// query: [rows, heads·head_dim]; weights: one per head, [rows, heads]. Rotates the first rope_dim dimensions of each head, then
+/// quantizes the whole head to fp8 and multiplies the scale into the weights. Returns (query fp8, weights fp32).
 pub fn dsa_index_query_rope_quant(name: &str, query: Tensor, weights: Tensor, rope_dim: Dim) -> (Tensor, Tensor) {
     let (query_info, weights_info) = (dsl::tensor_info(query), dsl::tensor_info(weights));
     let heads = weights_info.last_fixed_dimension().clone();

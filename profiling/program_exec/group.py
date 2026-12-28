@@ -1,4 +1,4 @@
-"""TP 组：每个 rank 一个进程，进程里共用的通信资源。只在 worker 里用；一个 rank 时不建组。"""
+"""TP group: one process per rank, and its shared resources. Worker only; none for one rank."""
 
 from __future__ import annotations
 
@@ -10,9 +10,9 @@ from typing import Any
 class Group:
     rank: int
     world_size: int
-    #: 同步和交换对象走 CPU（gloo），不发射 GPU kernel。
+    #: Barriers and object exchange go through the CPU (gloo) and launch no GPU kernel.
     cpu_group: Any
-    #: MNNVL all-reduce 的 workspace，按 (hidden, dtype)；各层共用一份，和 vLLM 一样。
+    #: MNNVL all-reduce workspaces by (hidden, dtype); all layers share one, as in vLLM.
     workspaces: dict[tuple[int, Any], Any] = field(default_factory=dict)
 
     def barrier(self) -> None:
@@ -37,7 +37,7 @@ _current: Group | None = None
 
 
 def start(rank: int, world_size: int) -> Group:
-    """在 torch.distributed 已初始化的进程里登记本 rank。"""
+    """Register this rank, in a process where torch.distributed is initialized."""
     global _current
     import torch.distributed as dist
 
@@ -50,6 +50,6 @@ def current() -> Group | None:
 
 
 def barrier() -> None:
-    """让各 rank 同时开始；一个 rank 时什么都不做。"""
+    """Start all ranks together; does nothing with one rank."""
     if _current is not None:
         _current.barrier()

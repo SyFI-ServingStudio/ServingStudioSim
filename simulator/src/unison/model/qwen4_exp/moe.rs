@@ -1,4 +1,5 @@
-//! MoE 块：router 选专家的 routed experts，加带 sigmoid 门的 bf16 共享专家。行数不多时共享专家在另一条 stream 上和 routed 一路并行。
+//! MoE block: a router and routed experts, plus a bf16 shared expert with a sigmoid gate. With few rows the shared expert runs in
+//! parallel with the routed path on another stream.
 
 use crate::unison::model::qwen4_exp::config::Qwen4ExpModelCfg;
 use crate::timing::bridge::DType;
@@ -14,15 +15,15 @@ use super::{linear_weight, ACTIVATION};
 const SHARED_EXPERTS_STREAM: AsyncStream = AsyncStream::new("shared_experts");
 /// vLLM's default: the shared experts overlap the routed ones up to this many rows.
 const SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: u32 = 256;
-/// `RoutingMethodType.Renormalize`，权重在 top-k 里重新归一化。
+/// `RoutingMethodType.Renormalize`: the weights are renormalized within the top-k.
 const ROUTING_METHOD: &str = "renormalize_naive";
 
-/// routed experts 的权重精度。激活在进 kernel 前按同样的格式量化。
+/// Weight precision of the routed experts. The activation is quantized to the same format before the kernel.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ExpertPrecision {
-    /// 目标模型的层：NVFP4，每 16 个元素一个 scale。
+    /// The target model's layers: NVFP4, one scale per 16 elements.
     Nvfp4,
-    /// MTP 层：FP8，128 一块。量化写出的 scale 是按行排的，进 kernel 前转置一次。
+    /// The MTP layer: FP8 in blocks of 128. The quantize writes its scales by row, so they are transposed once before the kernel.
     Fp8Block,
 }
 
@@ -70,7 +71,7 @@ impl MoeBlock {
         }
     }
 
-    /// demand 是这一遍 forward 的专家负载分布（同一个 MTP 层在第一遍和之后各遍上的分布不同）。
+    /// demand is the expert load of this forward pass (the MTP layer has one distribution for its first pass, another for later ones).
     pub fn forward(&self, input: Tensor, demand: &ExpertDemand) -> Tensor {
         let on_aux_stream = BatchPredicate::row_count_at_most(RowCountSource::PaddedTokens, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD);
         let (shared_done, concurrent_shared) = dsl::start_async(SHARED_EXPERTS_STREAM, || dsl::when(&on_aux_stream, || self.shared.forward(input)));
@@ -78,7 +79,7 @@ impl MoeBlock {
         dsl::wait(shared_done);
         let serial_shared = dsl::when(&on_aux_stream.negated(), || self.shared.forward(input));
         let shared = dsl::select(&on_aux_stream, concurrent_shared, serial_shared, "moe.shared_output");
-        // 按写出的一份字节计价。
+        // Priced by the one copy it writes.
         let row_bytes = input.last_dim() * ACTIVATION.size_bytes();
         op::elementwise_with_bytes("moe.add", &[shared, routed], RowCountSource::PaddedTokens, row_bytes.clone(), row_bytes, input.last_dim(), ACTIVATION)
     }
@@ -114,7 +115,7 @@ impl MoeBlock {
     }
 }
 
-/// bf16 SwiGLU，输出再乘一个每 token 一个数的 sigmoid 门。
+/// bf16 SwiGLU whose output is multiplied by a sigmoid gate, one number per token.
 struct GatedSharedExpert {
     gate_up: Tensor,
     down: Tensor,
@@ -141,7 +142,7 @@ impl GatedSharedExpert {
         let output = op::gemm("moe.shared.down", activated, self.down.transposed(), GemmOutput::New);
         let gate = op::gemm("moe.shared.gate", input, self.output_gate.transposed(), GemmOutput::New);
         let gate = op::elementwise("moe.shared.gate_sigmoid", &[gate], vec![1.into()], ACTIVATION);
-        // 按写出的一份字节计价。
+        // Priced by the one copy it writes.
         let row_bytes = hidden.clone() * ACTIVATION.size_bytes();
         op::elementwise_with_bytes("moe.shared.gate_mul", &[output, gate], RowCountSource::PaddedTokens, row_bytes.clone(), row_bytes, hidden, ACTIVATION)
     }

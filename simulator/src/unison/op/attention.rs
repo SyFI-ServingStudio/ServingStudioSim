@@ -1,7 +1,7 @@
-//! 推理 attention → 现有复合 L2 op `FlashInferAttentionOp`（kv_cache_append + prefill + decode 三个 slot）。
+//! Inference attention → the composite L2 op `FlashInferAttentionOp` (three slots: kv_cache_append, prefill, decode).
 //!
-//! 在 `dsl::when` 里且谓词不成立时不调用 `FlashInferAttentionOp::eval`：按它铸 slot 的顺序写三个零指标，
-//! 每个 slot 的 Input 照它的规则构造（只在记录 Input 时构造），不对任何 kernel 求时。
+//! Inside `dsl::when` with a false predicate, `FlashInferAttentionOp::eval` is not called: three zero metrics are written in its slot
+//! order, each with the Input its rules give (built only when Inputs are recorded), and no kernel is timed.
 
 use crate::unison::op::compound::flashinfer_attention::{FlashInferAttentionConfig, FlashInferAttentionInput, FlashInferAttentionOp};
 use crate::timing::bridge::DType;
@@ -11,7 +11,7 @@ use crate::unison::batch::{IterationBatch, RequestSet};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{BuiltOp, OpDescription};
 
-/// 这个 rank 上的头数。组件按 TP 切好再传进来，公式来源跟着 `Dim` 走。
+/// Head counts on this rank. The component shards by TP before passing them in, so the formula's source stays with the `Dim`.
 #[derive(Clone, Debug)]
 pub struct AttentionHeads {
     pub query_heads: Dim,
@@ -19,7 +19,7 @@ pub struct AttentionHeads {
     pub head_dim: Dim,
 }
 
-/// 分页 KV cache 的物理约定。部署决定。
+/// Physical layout of the paged KV cache. Set by the deployment.
 #[derive(Clone, Debug)]
 pub struct PagedKvCache {
     pub dtype: DType,
@@ -28,8 +28,8 @@ pub struct PagedKvCache {
     pub scale_granularity: String,
 }
 
-/// causal attention：先把这一迭代新 token 的 key/value 写进 KV cache，再对每个请求做 prefill 或 decode。
-/// 输出 [rows, query_heads·head_dim]。
+/// Causal attention: writes this iteration's new keys/values into the KV cache, then runs prefill or decode for each request.
+/// Output [rows, query_heads·head_dim].
 pub fn attention(name: &str, query: Tensor, key: Tensor, value: Tensor, heads: &AttentionHeads, cache: &PagedKvCache, requests: RequestSet) -> Tensor {
     let query_info = dsl::tensor_info(query);
     let query_width = heads.query_heads.get() * heads.head_dim.get();
@@ -69,8 +69,8 @@ impl OpDescription for AttentionOpDescription {
         format!("flashinfer_attention {:?} requests={:?}", self.config, self.requests)
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        // 内部三个 kernel 各查一次。compute dtype 照 FlashInferAttentionOp 建 config 的规则：append 是输入 dtype，
-        // prefill 的 query 在 fp8 时是 fp8，decode 的 query 是 dtype。prefill 和 decode 共用 config 的一组 backends。
+        // Look up each of the three inner kernels. Compute dtypes follow how FlashInferAttentionOp builds its configs: append uses the
+        // input dtype, the prefill query is fp8 when fp8 is on, the decode query is dtype. Prefill and decode share one backend list.
         let mut config = self.config.clone();
         config.kv_cache_append_backends = backend_defaults.backends_for::<KvCacheAppendSpec>(call_name, Some(config.dtype))?;
         let prefill_query_dtype = if config.fp8 { DType::Fp8E4m3 } else { config.dtype };
@@ -100,9 +100,9 @@ impl BuiltOp for BuiltAttentionOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let RequestSet::All = self.requests;
         if !active {
-            // 照 FlashInferAttentionOp::eval 的三个 slot 和 Input：append 记这一迭代新写进 cache 的 token 数
-            // （prefill 的 append 之和 + 每个 decode 请求一个），prefill 记全部 (prefix, append)，
-            // decode 合成一格 (请求数, KV 长度之和)。没有对应请求时都是 0，与原 op 一致。
+            // Same three slots and Inputs as FlashInferAttentionOp::eval: append records the tokens newly written to the cache (the sum of
+            // prefill appends plus one per decode request), prefill records every (prefix, append), and decode is one cell (requests, sum
+            // of KV lengths). Each is 0 when it has no requests.
             evaluator.push(LeafMetrics::ZERO, || {
                 let prefill_tokens: u32 = batch.prefill_chunk_pairs.iter().map(|&(_, appended_tokens)| appended_tokens).sum();
                 KvCacheAppendKernelInput { num_tokens: prefill_tokens + batch.decode_request_count() }.into()

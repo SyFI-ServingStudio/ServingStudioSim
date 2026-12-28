@@ -1,4 +1,4 @@
-//! rms_norm → L1 `rms_norm`（推理和训练的 forward）、`rms_norm_backward`（训练）、`sigmoid_gated_rms_norm`（KDA 的输出 norm）。
+//! rms_norm → L1 `rms_norm` (inference and training forward), `rms_norm_backward` (training), `sigmoid_gated_rms_norm` (KDA's output norm).
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
@@ -13,8 +13,8 @@ use crate::unison::op::math::OpMath;
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
 use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 
-/// 推理的 RMSNorm：output = input / rms(input) · weight。hidden 和 dtype 取自 input。
-/// eps 只写进录制，不影响计价；None 是还没从模型的 config 接进来。
+/// Inference RMSNorm: output = input / rms(input) · weight. hidden and dtype come from input.
+/// eps is only written into the recording and does not affect the price; None means it is not wired from the model's config yet.
 pub fn rms_norm(name: &str, input: Tensor, weight: Tensor, eps: Option<f64>) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let hidden = input_info.last_fixed_dimension().clone();
@@ -33,8 +33,8 @@ pub fn rms_norm(name: &str, input: Tensor, weight: Tensor, eps: Option<f64>) -> 
     dsl::record_op_with_math(name, Box::new(op_description), OpMath::RmsNorm { eps }, vec![input, weight], vec![output], vec![])[0]
 }
 
-/// 每个头一行的 RMSNorm（QK norm）：input 是 [rows, heads·head_dim]，weight 是 [head_dim]（各头共用），L1 的行数是 rows·heads。
-/// 几层的头拼在一行里一起归一化时，weight 是 [层数, head_dim]，heads 含全部层。
+/// RMSNorm with one row per head (QK norm): input is [rows, heads·head_dim], weight is [head_dim] (shared by the heads); L1's row count is
+/// rows·heads. When several layers' heads are normalized together in one row, weight is [layers, head_dim] and heads covers all layers.
 pub fn per_head_rms_norm(name: &str, input: Tensor, weight: Tensor) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let head_dim = weight.last_dim();
@@ -49,8 +49,8 @@ pub fn per_head_rms_norm(name: &str, input: Tensor, weight: Tensor) -> Tensor {
     dsl::record_op(name, Box::new(op_description), vec![input, weight], vec![output], vec![])[0]
 }
 
-/// 按头的 RMSNorm 带 sigmoid 门：output = rmsnorm(input) · weight · sigmoid(gate)。input 和 gate 是 [rows, heads·head_dim]，
-/// weight 是 [head_dim]（各头共用），每个头一行，L1 的行数是 rows·heads。
+/// Per-head RMSNorm with a sigmoid gate: output = rmsnorm(input) · weight · sigmoid(gate). input and gate are [rows, heads·head_dim],
+/// weight is [head_dim] (shared by the heads); one row per head, so L1's row count is rows·heads.
 pub fn sigmoid_gated_rms_norm(name: &str, input: Tensor, gate: Tensor, weight: Tensor, eps: Option<f64>) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let head_dim = dsl::tensor_info(weight).shape[0].fixed().clone();
@@ -71,9 +71,8 @@ pub fn sigmoid_gated_rms_norm(name: &str, input: Tensor, gate: Tensor, weight: T
     dsl::record_op_with_math(name, Box::new(op_description), OpMath::SigmoidGatedRmsNorm { eps }, vec![input, gate, weight], vec![output], vec![])[0]
 }
 
-/// 训练 forward 的 RMSNorm：同 [`rms_norm`]，另外输出每行的 rstd（[rows] fp32），存给 backward。
-/// 计价同推理的 `rms_norm`（同一个 L1 kind、同一个 config）：rstd 每行 4 字节，相对 hidden·2 字节的输出可以忽略。
-/// 返回 (output, rstd)。
+/// The training forward's RMSNorm: [`rms_norm`] that also outputs each row's rstd ([rows] fp32) for backward. Priced as inference
+/// `rms_norm` (same L1 kind and config): rstd's 4 bytes per row are negligible beside the hidden·2 bytes of output. Returns (output, rstd).
 pub fn rms_norm_with_rstd(name: &str, input: Tensor, weight: Tensor) -> (Tensor, Tensor) {
     let input_info = dsl::tensor_info(input);
     let hidden = input_info.last_fixed_dimension().clone();
@@ -94,8 +93,8 @@ pub fn rms_norm_with_rstd(name: &str, input: Tensor, weight: Tensor) -> (Tensor,
     (outputs[0], outputs[1])
 }
 
-/// RMSNorm 的反向：读 output_grad、forward 的 input 和 rstd、weight，新输出 input_grad；
-/// weight 的梯度原地累加进 weight_gradient（fp32 梯度缓冲，Transformer Engine 的 `rmsnorm_bwd` 按 token 分块归约）。
+/// RMSNorm backward: reads output_grad, forward's input and rstd, and weight; outputs a new input_grad. The weight's gradient
+/// accumulates in place in weight_gradient (the fp32 gradient buffer; Transformer Engine's `rmsnorm_bwd` reduces it by token blocks).
 pub fn rms_norm_backward(name: &str, output_grad: Tensor, input: Tensor, rstd: Tensor, weight: Tensor, weight_gradient: Tensor) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let hidden = input_info.last_fixed_dimension().clone();
@@ -115,9 +114,9 @@ pub fn rms_norm_backward(name: &str, output_grad: Tensor, input: Tensor, rstd: T
     dsl::record_op(name, Box::new(op_description), vec![output_grad, input, rstd, weight, weight_gradient], vec![input_grad], vec![weight_gradient])[0]
 }
 
-/// 同 [`rms_norm_backward`]，但 weight 的梯度写进新分配的 fp32 [hidden]（FSDP 下 weight 是 all-gather 来的临时张量，
-/// 没有常驻的完整梯度缓冲可累加，完整梯度之后 reduce-scatter 进分片的缓冲）。计价相同（同一个 L1 kind、同一个 config）。
-/// 返回 (input_grad, weight_grad)。
+/// [`rms_norm_backward`] that writes the weight's gradient to a new fp32 [hidden]: under FSDP the weight is a temporary tensor
+/// from an all-gather with no resident full gradient buffer, and the full gradient is later reduce-scattered into the sharded
+/// buffer. Same price (same L1 kind and config). Returns (input_grad, weight_grad).
 pub fn rms_norm_backward_new_gradient(name: &str, output_grad: Tensor, input: Tensor, rstd: Tensor, weight: Tensor) -> (Tensor, Tensor) {
     let input_info = dsl::tensor_info(input);
     let hidden = input_info.last_fixed_dimension().clone();
@@ -173,7 +172,7 @@ impl BuiltOp for BuiltRmsNormBackwardOp {
 struct RmsNormOpDescription {
     config: RmsNormKernelConfig,
     row_count_source: RowCountSource,
-    /// 每行切成几个头分别做 norm；整行一次是 1。
+    /// How many heads each row is split into for separate norms; 1 normalizes the whole row.
     heads_per_row: u32,
 }
 

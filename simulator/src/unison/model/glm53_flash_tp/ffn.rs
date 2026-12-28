@@ -1,5 +1,5 @@
-//! FFN 子层：dense MLP（`worklet/glm53_mlp_local.rs`）和 MoE（router + 共享专家 + 按 EP rank 的 routed experts，
-//! `worklet/glm53_moe_local.rs` 与 arch 里的 `MoeBlock`）的 DSL 版本，一个 TP rank 的视角。
+//! FFN sublayers seen from one TP rank: the dense MLP (`Glm5NextMLP`, `glm5next/nvidia/model.py`), and the MoE with its router, shared
+//! expert and the routed experts of each EP rank.
 
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
@@ -8,13 +8,13 @@ use crate::unison::dsl::{self, AsyncStream, Tensor};
 use crate::unison::op::math::BlockScaleLayout;
 use crate::unison::op::{self, ExpertRouting, ExpertWeights, GemmOutput};
 
-/// 权重精度：决定激活要不要先量化、量化成什么。
+/// Weight precision: decides whether and how the activations are quantized first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WeightPrecision {
     Bf16,
-    /// 128×128 block FP8。
+    /// 128×128 block FP8.
     Fp8Block,
-    /// NVFP4 W4A4。
+    /// NVFP4 W4A4.
     Nvfp4,
 }
 
@@ -28,7 +28,7 @@ impl WeightPrecision {
     }
 }
 
-/// gate‖up → SiLU·mul → down，gemm 前按精度量化激活。
+/// gate‖up → SiLU·mul → down, with the activations quantized for the precision before each gemm.
 pub struct MlpBlock {
     name_prefix: String,
     gate_up: Tensor,
@@ -39,7 +39,7 @@ pub struct MlpBlock {
 }
 
 impl MlpBlock {
-    /// name_prefix 是 slot 路径前缀（"dense_ffn"、"moe.shared_expert"）；intermediate 是这个 rank 的宽度。
+    /// name_prefix starts the slot paths ("dense_ffn", "moe.shared_expert"); intermediate is this rank's width.
     pub fn new(layer: usize, name_prefix: &str, hidden: &Dim, intermediate: Dim, precision: WeightPrecision, swiglu_limit: Option<f64>) -> Self {
         let weight = |name: &str, shape: Vec<Dim>| {
             let weight = dsl::parameter(&format!("layers.{layer}.{name_prefix}.{name}.weight"), shape, precision.weight_dtype());
@@ -58,14 +58,14 @@ impl MlpBlock {
         }
     }
 
-    /// (gate_up, down)。
+    /// (gate_up, down).
     pub fn weights(&self) -> [Tensor; 2] {
         [self.gate_up, self.down]
     }
 
     pub fn forward(&self, hidden: Tensor) -> Tensor {
         let name_prefix = &self.name_prefix;
-        // vLLM 的 FP8 linear 要 packed ue8m0 scale；NVFP4 linear 要 swizzled e4m3 scale。
+        // vLLM's FP8 linear takes packed ue8m0 scales, its NVFP4 linear swizzled e4m3 scales.
         let quantize = |suffix: &str, input: Tensor| match self.precision {
             WeightPrecision::Bf16 => input,
             WeightPrecision::Fp8Block => op::fp8_quant_with_scale_layout(&format!("{name_prefix}.{suffix}"), input, 128, "ue8m0_packed_int32", BlockScaleLayout::PackedUe8m0),
@@ -77,7 +77,7 @@ impl MlpBlock {
     }
 }
 
-/// 专家权重 [专家, 输出, 输入]；FP8 的另带 block scale。
+/// Expert weights [experts, output, input]; FP8 ones also have block scales.
 pub fn expert_weight(name: &str, shape: Vec<Dim>, precision: WeightPrecision) -> Tensor {
     let weight = dsl::parameter(name, shape, precision.weight_dtype());
     if precision == WeightPrecision::Fp8Block {
@@ -86,7 +86,7 @@ pub fn expert_weight(name: &str, shape: Vec<Dim>, precision: WeightPrecision) ->
     weight
 }
 
-/// 一个 EP rank 的 routed experts：量化激活，然后一次 fused MoE。
+/// One EP rank's routed experts: quantize the activations, then one fused MoE.
 pub struct RoutedExpertsBlock {
     name_prefix: String,
     weights: ExpertWeights,
@@ -95,10 +95,10 @@ pub struct RoutedExpertsBlock {
 }
 
 impl RoutedExpertsBlock {
-    /// transpose_scale：见 [`MoeKernelPath::input_copy`]。
+    /// transpose_scale: see [`MoeKernelPath::input_copy`].
     fn forward(&self, hidden: Tensor, router_logits: Tensor, routing: &ExpertRouting, transpose_scale: bool) -> Tensor {
         let name_prefix = &self.name_prefix;
-        // trtllm fused MoE 要 [groups, rows] 的 fp32 scale（FP8；计价查的是 row-major 那组行）或 linear e4m3 scale（NVFP4）。
+        // The trtllm fused MoE takes [groups, rows] fp32 scales (FP8; priced from the row-major rows) or linear e4m3 scales (NVFP4).
         let (quantized, group_size) = match self.precision {
             WeightPrecision::Fp8Block => {
                 let layout = if transpose_scale { BlockScaleLayout::RowsByGroups } else { BlockScaleLayout::GroupsByRows };
@@ -115,18 +115,21 @@ impl RoutedExpertsBlock {
     }
 }
 
-/// 共享专家在 aux stream 上和 routed experts 重叠的 token 上限（vLLM `shared_experts.py`）。
+/// Most tokens for which the shared expert overlaps the routed experts on the aux stream (vLLM `shared_experts.py`).
 pub const SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: u32 = 256;
-/// 共享专家的 aux stream；overlap 照搬原 arch 的测量值。
+/// The shared expert's aux stream. Overlap: measured decode union / isolated max 1.091 (20260924_0, bs 32) and 1.129 (20260925_0, bs
+/// 1-24) → 1/0.9.
 pub const SHARED_EXPERTS_STREAM: AsyncStream = AsyncStream { name: "shared_experts", overlap: 0.9 };
 
-/// 部署怎么跑 MoE 层的那几次小发射。`Default` 是对齐过的 vLLM TP4 capture（`presets/alignment/glm53_flash_fp8_b200_tp4_ep4`）。
+/// How the deployment runs the MoE layer's small launches. `Default` is the aligned vLLM TP4 capture
+/// (`presets/alignment/glm53_flash_fp8_b200_tp4_ep4`).
 #[derive(Clone, Copy, Debug)]
 pub struct MoeKernelPath {
-    /// router gate 每层只算一次。capture 用的 fork 算两次（一次给路由，一次给 fused MoE 的 logits；见它的 label_rules/gen_rules.py），
-    /// 之后的版本（fork 提交 1768273c13）只算一次。
+    /// Compute the router gate once per layer. The captured fork computes it twice (for routing, and for the fused MoE's logits; see its
+    /// label_rules/gen_rules.py); later versions (fork commit 1768273c13) compute it once.
     pub router_gate_once: bool,
-    /// FP8 的 fused MoE 之前把量化的 scale 转置一次（`moe.routed_scale_transpose`）：3f667d7eb 有，5629b2614 直接写成转置好的。NVFP4 没有这一步。
+    /// Transpose the quantization scales once before the FP8 fused MoE (`moe.routed_scale_transpose`): 3f667d7eb does, 5629b2614 writes
+    /// them transposed. NVFP4 has no such step.
     pub input_copy: bool,
 }
 
@@ -136,19 +139,19 @@ impl Default for MoeKernelPath {
     }
 }
 
-/// FP8 的 fused MoE 之前那次 scale 转置的调用名。
+/// Call name of the scale transpose before the FP8 fused MoE.
 pub const SCALE_TRANSPOSE_CALL: &str = "moe.routed_scale_transpose";
 
 pub struct MoeBlock {
     router: Tensor,
     shared_expert: MlpBlock,
-    /// 每个 EP rank 一份，按负载排名（0 = 最忙）。
+    /// One per EP rank, ranked by load (0 = busiest).
     routed_experts_per_rank: Vec<RoutedExpertsBlock>,
     routing: ExpertRouting,
     path: MoeKernelPath,
 }
 
-/// MoE 的切分：EP 开时每个 rank 拿 num_experts/ep 个完整专家；关时每个 rank 拿全部专家、intermediate/tp 宽。
+/// The MoE's split: with EP each rank has num_experts/ep whole experts; without it, all experts at width intermediate/tp.
 pub struct MoePartition {
     pub ep_size: u32,
     pub local_expert_count: Dim,
@@ -156,7 +159,7 @@ pub struct MoePartition {
     pub shared_intermediate_width: Dim,
 }
 
-/// 路由 bias [num_experts] fp32：选专家时加在分数上。
+/// Router bias [num_experts] fp32, added to the scores when experts are selected.
 pub fn declare_score_bias(layer: usize, routing: &ExpertRouting) -> Tensor {
     dsl::parameter(&format!("layers.{layer}.moe.router.e_score_correction_bias"), vec![routing.num_experts.clone()], DType::Fp32)
 }
@@ -191,21 +194,23 @@ impl MoeBlock {
         }
     }
 
-    /// hidden: [PaddedTokens, hidden]。返回共享专家与 routed experts 的和（TP all-reduce 由调用方做）。
+    /// hidden: [PaddedTokens, hidden]. Returns shared expert + routed experts (the caller does the TP all-reduce).
     pub fn forward(&self, hidden: Tensor) -> Tensor {
-        // 只算一次 gate 的版本先发出共享专家再算 gate；算两次的版本先算 gate（给路由用），第二次在 fused MoE 之前。
+        // One gate: the shared expert starts before it. Two: the first gate (for routing) comes first, the second right before the fused
+        // MoE.
         let gate = || op::router_gate("moe.router.gate", hidden, self.router);
         let first_logits = (!self.path.router_gate_once).then(gate);
         let routed_logits = || match first_logits {
             None => gate(),
             Some(logits) => {
-                // 和第一次的值相同：结果只有一份有用。
+                // Same values as the first time: only one result is used.
                 op::router_gate("moe.router.gate_recompute", hidden, self.router);
                 logits
             }
         };
 
-        // 每个 EP rank：批次不超过阈值时共享专家在 aux stream 上和 routed 重叠，否则两者串行。两种都铸 slot，不走的写零。
+        // Per EP rank: up to the threshold the shared expert overlaps the routed experts on the aux stream, beyond it they run in series.
+        // Both have slots; the path not taken writes zero.
         let overlapped = BatchPredicate::row_count_at_most(RowCountSource::PaddedTokens, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD);
         let rank_outputs = dsl::per_rank(self.routed_experts_per_rank.len() as u32, |rank| {
             let routed_experts = |logits| self.routed_experts_per_rank[rank as usize].forward(hidden, logits, &self.routing, self.path.input_copy);
@@ -226,7 +231,7 @@ impl MoeBlock {
             (dsl::select(&overlapped, concurrent_shared, serial_shared, "moe.shared_output"),
              dsl::select(&overlapped, concurrent_routed, serial_routed, "moe.routed_output"))
         });
-        // rank 按负载排名，不对应具体 GPU；合并读这个 rank 的输出，取最忙的位置代表。
+        // Ranks are ordered by load, not tied to a GPU; the merge reads this rank's output, represented by the busiest position.
         let (shared_output, routed_output) = dsl::own_rank("moe.ranks", rank_outputs);
         op::add("moe.combine_glue", shared_output, routed_output)
     }

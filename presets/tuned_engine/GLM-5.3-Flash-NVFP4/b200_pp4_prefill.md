@@ -12,7 +12,7 @@ No real engine run of this configuration exists. The runs compared with the meas
 preset ([Variant compared with the real engine](#variant-compared-with-the-real-engine)); every anchor number below
 was obtained on that variant.
 
-Paths below are relative to `pp-impl/lanes/release`. "未验证" marks a value whose engine source was not found or that
+Paths below are relative to `pp-impl/lanes/release`. "unverified" marks a value whose engine source was not found or that
 the simulator models differently; the right column says how to check it.
 
 ## Keys and their engine source
@@ -28,14 +28,14 @@ the simulator models differently; the right column says how to check it.
 | `load_budget_low_tokens`, `load_budget_backlog_lo_tokens`, `load_budget_backlog_hi_tokens` | 4,096 / 1e6 / 3e6 | `good`: `load_budget=True`, `load_budget_low=4096`, `backlog_lo=1_000_000`, `backlog_hi=3_000_000` | remove the three |
 | `microbatch_split`, `min_microbatch_tokens` | `even`, 512 | `good`: `even_split=True`, `even_min=512`, `depth=MAX_IN_FLIGHT=4` | `greedy`, 0 |
 | `force_schedule_after_ms` | 60,000 | `good`: `force_after_ms=60_000.0` | 0 |
-| `force_schedule_hits_first(_when_at_risk)` | absent (off) | `engine/scheduler.py` docstring: "a request whose wait since it arrived has reached the bound goes first", with no hit/miss split named. 未验证 in code: read `Scheduler.form` | `true` |
+| `force_schedule_hits_first(_when_at_risk)` | absent (off) | `engine/scheduler.py` docstring: "a request whose wait since it arrived has reached the bound goes first", with no hit/miss split named. Unverified in code: read `Scheduler.form` | `true` |
 | `long_prefill_token_threshold` | 0 | `SchedulerConfig` has no long-prompt cap | – |
-| `prefill_chunk_alignment` | `plain` | chunks of `min(remaining, budget)`; 未验证 in code (docstring "Budget" only): read `Scheduler.form` | – |
-| `attn_gpu_memory_gb` | 100.18 | eval_m6.md: hbmonly = 61.26M tokens = the simulator's pool at 100.18 GB in 8,576-token blocks (7,143 blocks). With 128-token pages the engine profiles its free memory (`model/stage.py` `_profile_blocks`); whether that pool is still 100.18 GB is 未验证: compare a pages run's `Ready.num_blocks` x 128 x 1,635 B | – |
+| `prefill_chunk_alignment` | `plain` | chunks of `min(remaining, budget)`; unverified in code (docstring "Budget" only): read `Scheduler.form` | – |
+| `attn_gpu_memory_gb` | 100.18 | eval_m6.md: hbmonly = 61.26M tokens = the simulator's pool at 100.18 GB in 8,576-token blocks (7,143 blocks). With 128-token pages the engine profiles its free memory (`model/stage.py` `_profile_blocks`); whether that pool is still 100.18 GB is unverified: compare a pages run's `Ready.num_blocks` x 128 x 1,635 B | – |
 | `kv_block_tokens` | 128 | `config.py` `PAGE_TOKENS = 128` (HBM KV in pages; eval_m6.md "HBM KV in 128-token pages", lane-m6-pack 8d50066) | absent (8,576-token blocks, the eval engine a78dc6f) |
 | `kv_part_padding` | `[kda=66969600, kpool_tail=0]` | `docs/design/kept_states.md` "compact": a state is c = 64 x R = 5 = 320 pages of every KV tensor on a stage, the kpool tails inside it. A page on the binding 3-DSA stage is 128 x 1,635 B = 209,280 B, so 320 pages = 66,969,600 B (notes.md unit 2) | absent (vLLM padding: kda 5 blocks + kpool tail 1 block) |
 | `prefix_resume_points` | `context_end` | a kept context keeps its end state (`kept_states.md` k1/k2). The simulator requires it only above one kept state (`kv_accounting.rs`: "recurrent_state_checkpoints > 1 … need prefix_resume_points: context_end"), but it also sets where a round resumes at k = 1: absent, it follows `kv_overhead: vllm` to `prompt_end`, the prompt minus one floored to a 128-token page, so a next round would not resume at the context's end. Kept | – |
-| `recurrent_state_checkpoints` | 1 | the measured evaluation engine (eval_m6.md "Real code: commit a78dc6f") kept one state per context. The release's `config.py` `RunConfig.kept_states = 2` (k2: also the state its round resumed from) is the variant: no measured run of it exists here, and whether the simulator's `Latest{k: 2}` charges HBM as the engine's k2 (copy-on-resume, `drop_stale`) does is 未验证: compare per-session kept states on a short session trace | 2 (the release's k2) |
+| `recurrent_state_checkpoints` | 1 | the measured evaluation engine (eval_m6.md "Real code: commit a78dc6f") kept one state per context. The release's `config.py` `RunConfig.kept_states = 2` (k2: also the state its round resumed from) is the variant: no measured run of it exists here, and whether the simulator's `Latest{k: 2}` charges HBM as the engine's k2 (copy-on-resume, `drop_stale`) does is unverified: compare per-session kept states on a short session trace | 2 (the release's k2) |
 | `dram_tier_gb` | 150 | `TierConfig` default 150 (the long-run setting; `serve/launch.py` `--dram-gb` help gives 50 as "the evaluation's full setting", which the comparison variant uses) | 0 (with `dram_tier_writes: every-context`, `ssd_tier_writes: every-context`) |
 | `dram_tier_gb_per_s` | 50 | `TierConfig.dram_read_gb_s = 50.0` | – |
 | `dram_tier_writes` | `hbm-evictions-exclusive` | `DESIGN_TIERS["dram_writes"]`; `TierConfig` comment: a DRAM read releases the entry, HBM writes a context when it evicts it | `hbm-evictions` (inclusive victim) |
@@ -97,31 +97,31 @@ The results in this file predate four default changes that the backends file now
   a check of the steady state's throughput, hit mix or tier occupancy. In particular the SSD channel and DRAM/SSD
   write volume at this scale, and the warm-start assumption (a joining session's context sits in SSD), are untested
   against hardware.
-- Not stationary: in the 8 h and 24 h runs below, r/s declines and recompute rises hour by hour (cause 未验证), and
+- Not stationary: in the 8 h and 24 h runs below, r/s declines and recompute rises hour by hour (cause unverified), and
   SSD occupancy grows the whole time. A single "steady-state" number from this preset depends on the window; the
   results give the whole run and its second half. Past about 24.8 h the SSD would start evicting: not run.
 - Not trusted: HBM only (no DRAM or SSD tier) at high concurrency. At N = 400 the simulator gives 22.95 r/s
   against the engine's measured 12.97 (+76.9%) with recompute/new 0.692 against 1.757; at N = 300, 30.44 against
-  27.24 (+11.7%) (`logs/20261114_9_pp_u7_equiv/anchors/report.md` §6, `k1`). The cause is 未验证.
+  27.24 (+11.7%) (`logs/20261114_9_pp_u7_equiv/anchors/report.md` §6, `k1`). The cause is unverified.
 - Not trusted: exclusive DRAM without a loading area (`excl tiers`), where the simulator charges no tier write time
-  (eval_m6.md item 5); at k = 2 it read +7.0% at N = 400 (report.md §5), at k = 1 未跑.
+  (eval_m6.md item 5); at k = 2 it read +7.0% at N = 400 (report.md §5), at k = 1 not run.
 - Tiered settings (full, tiers, ssdheavy) at N = 300 / 400 of the comparison variant are within -2.0..+1.4% of the
   measured rows (anchors below).
 
 ## What the simulator does not model, or models differently
 
-- **Tier slot granularity (未验证 impact).** The server stores a context in slots of one 8,576-token block on all
+- **Tier slot granularity (impact unverified).** The server stores a context in slots of one 8,576-token block on all
   stages plus 3 state slots of 12.86 MB per GPU (`TierConfig.slot_bytes`, `state_slots = 3`, `kept_states.md` "Cost").
   The simulator charges tiers by the byte: tokens x balanced bytes per token plus the state's bytes.
 - **Write-ahead (not modeled).** `TierConfig.hbm_write_ahead` / `dram_write_ahead = 0.9`: a level writes its LRU tail
   ahead of eviction past 90% occupancy. Exclusive DRAM writes from HBM only at eviction ("no write-ahead, as the
-  simulator"); whether DRAM -> SSD still writes ahead under exclusive DRAM is 未验证 (read `kvpool/writeback.py`). The simulator writes at eviction and charges no write time
+  simulator"); whether DRAM -> SSD still writes ahead under exclusive DRAM is unverified (read `kvpool/writeback.py`). The simulator writes at eviction and charges no write time
   (eval_m6.md item 5: "the sim charges no write cost").
-- **CUDA graphs (未验证 impact).** `RunConfig.cuda_graphs`: microbatches up to 8,192 tokens replay a graph per
+- **CUDA graphs (impact unverified).** `RunConfig.cuda_graphs`: microbatches up to 8,192 tokens replay a graph per
   power-of-2 bucket (padded to it). The preset sets no `cudagraph_capture_sizes`, so the simulator times every
   microbatch eagerly at its own size.
 - **Null block.** The simulator's engine overhead is one null block of 128 tokens (204 KiB). The engine's reserved
-  pages are 未验证 (`FakeConfig.num_blocks` comment counts one null block of 8,576 tokens before pages).
+  pages are unverified (`FakeConfig.num_blocks` comment counts one null block of 8,576 tokens before pages).
 - **External decode and the kept states.** The engine has no hand-back: a round adds one state, and a tier read moves
   only the state the round resumes from (`kept_states.md`). The simulator's round under `external_decode` adds two
   (its pass's end and the handed-back decode's end), and an HBM take and a tier read both keep the states that
@@ -156,13 +156,13 @@ committed):
 
 The k = 2 numbers predate the unified state count (an HBM take then counted one added state under
 `external_decode`, a tier read two); the current code carries one state fewer per running round there, so they are
-not what k = 2 gives now (未跑 at the current code). The k = 1 numbers are unaffected: one kept state carries no
+not what k = 2 gives now (not run at the current code). The k = 1 numbers are unaffected: one kept state carries no
 earlier state, and the unit-8 regression's `external_decode` k = 1 runs are byte-identical across the change
 (`logs/20261114_10_pp_u8_preset/regress/compare.txt`).
 
 | Anchor | Comparison variant (k = 1) | Target | Deviation and where it comes from |
 | --- | --- | --- | --- |
-| Scheduling check, `good` | 58 microbatches, all 58 chunk for chunk; 128k TTFT 1,875.1 ms | 58; 1,862.8 ms | +0.66% worst TTFT. Every microbatch's compute is 0.0-0.9% above T (41 of 58 above); the order is exact. The per-kernel source of the 0.9% (profile.db rows vs T's 20261016 profile.db.new) is 未验证: compare the two runs' cost_log kernel times. k = 2 gives the same request table byte for byte |
+| Scheduling check, `good` | 58 microbatches, all 58 chunk for chunk; 128k TTFT 1,875.1 ms | 58; 1,862.8 ms | +0.66% worst TTFT. Every microbatch's compute is 0.0-0.9% above T (41 of 58 above); the order is exact. The per-kernel source of the 0.9% (profile.db rows vs T's 20261016 profile.db.new) is unverified: compare the two runs' cost_log kernel times. k = 2 gives the same request table byte for byte |
 | Force check, `good` | 32k TTFT 60.90 s; 1k p50 / p99 17.93 / 33.45 s; 1,300 microbatches | 61.02 s; 17.73 / 33.18 s; 1,303 | -0.2% / +1.1% / +0.8%; 3 fewer microbatches. k = 2: byte-identical request table |
 | Sessions good_hbm N = 400 (v2 trace) | 25.18 r/s, TTFT p99 18.6 s | 25.06 r/s, p99 25.5 s (engine measured 24.76) | +0.5% r/s. k = 2: 24.26 (-3.2%); `evaleng`: 25.12 (+0.2%) |
 | Sessions h12d19_ssd128 N = 500 (v2 trace) | 27.98 r/s | 27.69 r/s | +1.0%. With T's own tier mode (every-context writes, no loading area): 27.76 (+0.2%). k = 2: 28.61 (+3.3%) |
@@ -170,21 +170,21 @@ earlier state, and the unit-8 regression's `external_decode` k = 1 runs are byte
 | eval_m6 full N = 300 / 400 | 34.18 / 39.71 r/s | real 33.70 / 40.51 | +1.4% / -2.0% (k = 2: 34.15 / 39.65) |
 | eval_m6 tiers N = 300 / 400 | 33.80 / 37.66 | real 33.45 / 37.66 | +1.0% / 0.0% (k = 2: 33.66 / 35.47) |
 | eval_m6 ssdheavy N = 300 / 400 | 33.76 / 36.95 | real 33.76 / 36.71 | 0.0% / +0.7% (k = 2: 33.70 / 34.69) |
-| eval_m6 excl tiers N = 300 / 400 | 未跑 | real 32.88 / 33.10 | k = 2: 33.68 / 35.42 (+2.4% / +7.0%): the simulator charges no write cost (eval_m6.md item 5) |
+| eval_m6 excl tiers N = 300 / 400 | not run | real 32.88 / 33.10 | k = 2: 33.68 / 35.42 (+2.4% / +7.0%): the simulator charges no write cost (eval_m6.md item 5) |
 | eval_m6 hbmonly N = 300 / 400 | 30.44 / 22.95 (recompute/new 0.212 / 0.692) | real 27.24 / 12.97 (0.397 / 1.757) | +11.7% / +76.9%. k = 2: 25.49 / 3.56 (recompute/new 7.931 at N = 400, a collapse); `evaleng`: 29.82 / 19.59 |
 
 The second kept state is what moves the N = 400 rows: in the 2026-11-14 localization (report.md §6, one key changed
 at a time from the k = 2 preset) `recurrent_state_checkpoints` alone takes hbmonly N = 400 from 3.56 to 22.95 r/s and
 tiers from 35.47 to 37.66, while `kv_block_tokens` absent or `kv_part_padding` absent alone change little (hbmonly
 3.11 / 2.81). At k = 1 the tiered rows sit within -2.0..+1.4% of real; hbmonly overshoots real (+11.7% / +76.9%,
-less recompute than measured), whose cause is 未验证. No measured run of the release's k2 exists here (the pages run
-8475, hbmonly N = 400, 16.16 r/s, is lane-m6-pack 8d50066; whether it kept two states is 未验证: check that commit's
+less recompute than measured), whose cause is unverified. No measured run of the release's k2 exists here (the pages run
+8475, hbmonly N = 400, 16.16 r/s, is lane-m6-pack 8d50066; whether it kept two states is unverified: check that commit's
 `RunConfig.kept_states`).
 
 `external_decode: false` gave per-request identical results in all 18 tiered/untiered pairs run at k = 2 (sessions
 v2 and eval_m6, 2026-11-14, when an HBM take still counted one added state): on these traces every round resumes
 at its context's end, where a tier read moves no earlier state under either count (`StateRetention::survivors`). At k = 1 no earlier state is kept at all; the
-`ed_off` pairs were not rerun at k = 1 (未跑).
+`ed_off` pairs were not rerun at k = 1 (not run).
 
 ## 8 h and 24 h runs of this preset
 
@@ -221,7 +221,7 @@ tier's `prefix_cache_event` rows. DRAM holds 135 GB: 150 GB less its 10% loading
 
 Neither run reaches a steady state on these metrics. By hour of the 24 h run, r/s falls from 50-56 (hours 0-5) to
 32-37 (hours 16-23), and recompute/new rises from 0.14-0.25 to 0.48-0.71. The SSD share of reads rises from 36% to
-40.6-42.5%, and SSD occupancy grows for the whole run. The cause of the decline is 未验证. Two candidates are that the
+40.6-42.5%, and SSD occupancy grows for the whole run. The cause of the decline is unverified. Two candidates are that the
 sessions in the slots grow longer contexts as they age, and that the run's own state drifts. To check, compare
 each hour's declared-prefix distribution with the trace's.
 

@@ -1,7 +1,7 @@
-//! 流水线并行的部署：层切成几段，每段一个 stage、一张卡，各编一个程序；整条流水线作为一个模型时，一次迭代依次跑完全部 stage。
-//! stage 之间的传输、排队和重叠由 stage worker 计。
+//! Pipeline-parallel deployments: the layers are cut into stages, each on one GPU with its own compiled program. As one model, the pipeline
+//! runs all its stages in sequence in an iteration; the stage worker accounts for transfers, queueing and overlap between stages.
 //!
-//! 和模型有关的只有 [`PipelineBatches`]：怎么把一次迭代的输入变成批次（每个 stage 用同一份）。
+//! Only [`PipelineBatches`] depends on the model: how an iteration's input becomes a batch (all stages use the same one).
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use crate::timing::{CostManifest, CostNode, CostTree, FlatCostNode, LeafMetrics,
 use crate::unison::batch::IterationBatch;
 use crate::unison::compile::CompiledProgram;
 
-/// 部署的批次规则。
+/// The deployment's batch rules.
 pub trait PipelineBatches: Send + Sync + 'static {
     fn iteration_batch(&self, input: &UnifiedArchInput) -> Result<IterationBatch, String>;
     fn logs_decode_kv_lens(&self) -> bool {
@@ -21,7 +21,7 @@ pub trait PipelineBatches: Send + Sync + 'static {
     }
 }
 
-/// 一个 stage：一张卡，TP1 / EP1。
+/// One stage: one GPU, TP1 / EP1.
 pub struct PipelineStage<Batches> {
     batches: Arc<Batches>,
     pub layers: Range<u32>,
@@ -32,12 +32,12 @@ pub struct PipelineStage<Batches> {
     pub kv_cache_layout: KvCacheLayout,
 }
 
-/// 整条流水线。
+/// The whole pipeline.
 pub struct Pipeline<Batches> {
     name: String,
     batches: Arc<Batches>,
     stages: Vec<Arc<PipelineStage<Batches>>>,
-    /// 各 stage 的 cache 合起来，每 token 的字节摊在全部 stage 上。
+    /// All stages' caches together, with the bytes per token spread over all stages.
     kv_cache_layout: KvCacheLayout,
     activation_bytes_per_token: u64,
     pub weights: Option<WeightLayout>,
@@ -60,7 +60,7 @@ pub fn pp_indices(layer_count: u32, stage_count: u16) -> Vec<(u32, u32)> {
     }).collect()
 }
 
-/// 拼接几棵树时，第二棵起的 slot 编号往后移。
+/// Shifts the slot indices of a tree that is appended after others.
 pub fn with_slot_offset(node: &CostNode, offset: usize) -> CostNode {
     let shifted = |children: &[CostNode]| children.iter().map(|child| with_slot_offset(child, offset)).collect();
     match node {
@@ -74,7 +74,7 @@ pub fn with_slot_offset(node: &CostNode, offset: usize) -> CostNode {
 }
 
 impl<Batches: PipelineBatches> Pipeline<Batches> {
-    /// stages 是每段的 (层的范围, 程序, 这一段的 cache)，按顺序。activation_bytes_per_token 是一个 token 送给下一段多少字节。
+    /// `stages` are (layer range, program, cache), in order. `activation_bytes_per_token`: bytes a token sends to the next stage.
     pub fn new(name: String, batches: Batches, stages: Vec<(Range<u32>, CompiledProgram, KvCacheLayout)>, kv_cache_layout: KvCacheLayout, activation_bytes_per_token: u64) -> Self {
         let batches = Arc::new(batches);
         let stage_count = stages.len();
@@ -111,7 +111,7 @@ impl<Batches: PipelineBatches> Pipeline<Batches> {
         self.stages.iter().map(|stage| &stage.kv_cache_layout)
     }
 
-    /// 最紧的 stage 的 cache：每 token 字节最多的那个。
+    /// The cache of the tightest stage: the one with the most bytes per token.
     pub fn pipeline_kv_cache_layout(&self) -> KvCacheLayout {
         self.stage_kv_cache_layouts().max_by_key(|layout| layout.per_token_bytes()).expect("至少一个 stage").clone()
     }
@@ -124,7 +124,7 @@ impl<Batches: PipelineBatches> Pipeline<Batches> {
         self.activation_bytes_per_token
     }
 
-    /// 依次求每个 stage，slot（和 Input）按 stage 的顺序接起来。
+    /// Evaluates the stages in order; slots (and Inputs) are concatenated in stage order.
     fn eval_stages(&self, input: &UnifiedArchInput, slots: &mut Vec<LeafMetrics>, scratch: &mut Vec<LeafMetrics>, mut inputs: Option<&mut Vec<SlotInput>>) -> LeafMetrics {
         let batch = self.batches.iteration_batch(input).unwrap_or_else(|reason| panic!("{}: {reason}", self.name));
         let (mut stage_slots, mut stage_inputs) = (Vec::new(), Vec::new());

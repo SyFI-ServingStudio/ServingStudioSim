@@ -1,5 +1,5 @@
-//! 逐层 n-gram embedding（PLE）→ L1 `ple_ngram_ids`、`embedding_row_gather`、`ple_gate`、`ple_short_conv`。
-//! `embedding_row_gather` 也用于词表 embedding：从大表里按行取，表的行数和放在哪里是它的 config。
+//! Per-layer n-gram embedding (PLE) → L1 `ple_ngram_ids`, `embedding_row_gather`, `ple_gate`, `ple_short_conv`. `embedding_row_gather`
+//! also serves the vocabulary embedding: it gathers rows from a large table whose row count and location are in its config.
 
 use crate::timing::kernels::{
     EmbeddingRowGatherKernel, EmbeddingRowGatherKernelConfig, EmbeddingRowGatherKernelInput, EmbeddingRowGatherSpec, PleGateKernel, PleGateKernelConfig, PleGateKernelInput,
@@ -12,16 +12,16 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 
-/// 按行取的大表。table 是 [行数, head_dim]；一个 token 取 heads 行。
+/// A large table gathered by row. table is [table rows, head_dim]; a token takes `heads` rows.
 #[derive(Clone, Debug)]
 pub struct RowGatherTable {
     pub table: Tensor,
     pub heads: u32,
-    /// "device"（显存）或 "host_uva"（锁页内存，GPU 经 UVA 读）。
+    /// "device" (GPU memory) or "host_uva" (pinned host memory that the GPU reads through UVA).
     pub residency: String,
 }
 
-/// 每个 token 按 row_ids [rows, heads] 从表里取 heads 行，原样拼成 [rows, heads·head_dim]。
+/// For each token, gathers `heads` rows from the table by row_ids [rows, heads] and concatenates them unchanged to [rows, heads·head_dim].
 pub fn embedding_row_gather(name: &str, row_ids: Tensor, source: &RowGatherTable) -> Tensor {
     let (id_info, table_info) = (dsl::tensor_info(row_ids), dsl::tensor_info(source.table));
     assert_eq!(id_info.last_fixed_dimension().get(), source.heads, "{name}: 每个 token 应有 {} 个行号", source.heads);
@@ -42,8 +42,9 @@ pub fn embedding_row_gather(name: &str, row_ids: Tensor, source: &RowGatherTable
     dsl::record_op(name, Box::new(op_description), vec![row_ids, source.table], vec![output], vec![])[0]
 }
 
-/// 每个 token 的 n-gram 行号：看前面 context_length 个 token，每种 n-gram 有 heads_per_ngram 个头。每个 token 要先找到自己的请求，
-/// 所以 L1 的 Input 带请求数 requests。返回 [rows, context_length·heads_per_ngram]（行号是整数，借 Fp32 表示 4 字节）。
+/// Each token's n-gram row indices, from the context_length tokens before it, with heads_per_ngram heads per n-gram size. A token
+/// first has to find its request, so the L1 Input includes `requests`. Returns [rows, context_length·heads_per_ngram] (integer
+/// indices, held as Fp32 for their 4 bytes).
 pub fn ple_ngram_ids(name: &str, token_ids: Tensor, requests: RowCountSource, context_length: u32, heads_per_ngram: u32) -> Tensor {
     let info = dsl::tensor_info(token_ids);
     let op_description = PleNgramIdsOpDescription {
@@ -55,8 +56,8 @@ pub fn ple_ngram_ids(name: &str, token_ids: Tensor, requests: RowCountSource, co
     dsl::record_op(name, Box::new(op_description), vec![token_ids], vec![output], vec![])[0]
 }
 
-/// 查到的 key 和每路残差流的相似度算出门，乘上各路共用的 value 再归一化。key 和 streams 是 [rows, stream_count·hidden]，
-/// value 是 [rows, hidden]。返回和流同形的门控 value。
+/// Computes a gate from the similarity of the looked-up key to each residual stream, multiplies it with the value all streams share, and
+/// normalizes. key and streams are [rows, stream_count·hidden], value is [rows, hidden]. Returns the gated value in the streams' shape.
 pub fn ple_gate(name: &str, key: Tensor, value: Tensor, streams: Tensor, stream_count: u32) -> Tensor {
     let (info, hidden) = (dsl::tensor_info(streams), value.last_dim());
     dsl::expect_shape(name, key, &info.shape);
@@ -69,16 +70,17 @@ pub fn ple_gate(name: &str, key: Tensor, value: Tensor, streams: Tensor, stream_
     dsl::record_op(name, Box::new(op_description), vec![key, value, streams], vec![output], vec![])[0]
 }
 
-/// 一次短卷积发射覆盖的请求。
+/// The requests one short convolution launch covers.
 #[derive(Clone, Copy, Debug)]
 pub struct PleShortConvRequests {
-    /// L1 的 mode："decode"（每请求一个 token）、"spec"（投机验证，状态按接受的位置回滚）、"prefill"。
+    /// L1's mode: "decode" (one token per request), "spec" (speculative verify; the state rolls back to the accepted position), "prefill".
     pub mode: &'static str,
     pub requests: RowCountSource,
     pub tokens_per_request: RowCountSource,
 }
 
-/// 逐通道的空洞因果短卷积：原地更新每请求的历史 state [Requests, channels, (kernel_size-1)·dilation]，结果加进 streams（原地）。
+/// Depthwise dilated causal short convolution: updates each request's history state [Requests, channels,
+/// (kernel_size-1)·dilation] in place and adds the result to streams (in place).
 pub fn ple_short_conv(name: &str, input: Tensor, streams: Tensor, state: Tensor, dilation: u32, launch: PleShortConvRequests) {
     let info = dsl::tensor_info(input);
     let state_length = state.last_dim().get();

@@ -1,7 +1,7 @@
-//! Llama-3 dense 的另外两种部署，模型与 [`super::llama3_dense_tp`] 是同一份：
-//! - [`build_local`] 对照 `arch/llama3_dense.rs`：单卡；
-//! - [`build_dp_attention_tp_ffn`] 对照 `arch/llama3_dp_attn_tp_ffn.rs`：attention 是 ffn_tp / attn_tp 个独立的 DP 组，
-//!   每组 attn_tp 张卡，FFN 在全部卡上做 TP。
+//! Two more deployments of the Llama-3 dense model in [`super::llama3_dense_tp`]:
+//! - [`build_local`]: one GPU;
+//! - [`build_dp_attention_tp_ffn`]: attention runs as ffn_tp / attn_tp independent DP groups of attn_tp GPUs each, and the FFN is TP
+//!   over all GPUs.
 
 use crate::unison::model::llama3_config::DenseParallel;
 use crate::unison::model::llama3_config::DpAttnTpFfnParallel;
@@ -46,7 +46,7 @@ mod tests {
     use crate::unison::model::arch_comparison::{contexts, group, iteration, iterwise_answers, median_eval_us, missing_profile_rows, Evaluated};
     use crate::unison::model::golden::Golden;
 
-    /// 公开 preset 的部署是 4 / 8；其余是同一形状的边界情况。
+    /// The public preset deploys 4 / 8; the others are edge cases of the same shape.
     const TP_SIZES: [(u16, u16); 4] = [(4, 8), (1, 8), (2, 4), (8, 8)];
     const GPU: &str = "NVIDIA H200";
 

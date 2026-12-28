@@ -1,23 +1,23 @@
-//! 一个部署下每个 L1 kernel 的默认候选 backend：部署的建模决策，构建 kernel 时按它填 config 的 `backends`。
+//! Default candidate backends of each L1 kernel in a deployment: its modeling decision, which fills `backends` in the kernel configs.
 //!
-//! 三级条目，越具体越优先：
-//! - [`BackendDefaults::call`]：按不带层号的调用名（例如 `"dsa.q_absorb"`）；一个调用里有几个 kernel 时对每个都生效；
-//! - [`BackendDefaults::kind_with_dtype`]：按 L1 kind 加 config 的 `compute_dtype()`；
-//! - [`BackendDefaults::kind`]：按 L1 kind。
+//! Three kinds of entry, the most specific first:
+//! - [`BackendDefaults::call`]: by call name without the layer number (such as `"dsa.q_absorb"`); covers every kernel in the call;
+//! - [`BackendDefaults::kind_with_dtype`]: by L1 kind and the config's `compute_dtype()`;
+//! - [`BackendDefaults::kind`]: by L1 kind.
 //!
-//! 查找顺序：调用名 → kind + dtype → kind，都没有时报错（不用隐式默认）。preset 的 `backends:` 文件按完整 slot 名
-//! 覆盖，在这之上，由 `Kernel::build` 处理。kind 用 `Spec` 类型参数写（取 `Spec::KIND`），写错 kind 编译不过。
+//! No match is an error; there is no implicit default. A preset's `backends:` file overrides these by full slot name, in
+//! `Kernel::build`. The kind is given as a `Spec` type parameter (`Spec::KIND`), so a misspelled kind does not compile.
 
 use crate::timing::bridge::{BuildError, DType, KernelKind};
 use crate::timing::kernels::engine::KernelSpec;
 
 #[derive(Clone, Debug, Default)]
 pub struct BackendDefaults {
-    /// (调用名, 候选 backend)。
+    /// (call name, candidate backends).
     by_call: Vec<(String, Vec<&'static str>)>,
-    /// (L1 kind, compute dtype, 候选 backend)。
+    /// (L1 kind, compute dtype, candidate backends).
     by_kind_and_dtype: Vec<(KernelKind, DType, Vec<&'static str>)>,
-    /// (L1 kind, 候选 backend)。
+    /// (L1 kind, candidate backends).
     by_kind: Vec<(KernelKind, Vec<&'static str>)>,
 }
 
@@ -26,7 +26,7 @@ impl BackendDefaults {
         Self::default()
     }
 
-    /// 按 L1 kind 的条目。同一个 kind 只能写一次。
+    /// Entry for an L1 kind. Each kind may appear once.
     pub fn kind<Spec: KernelSpec>(mut self, backends: &[&'static str]) -> Self {
         assert!(!backends.is_empty(), "{} 的默认 backend 不能为空", Spec::KIND);
         assert!(self.by_kind.iter().all(|(kind, _)| *kind != Spec::KIND), "{} 的 kind 条目写了两次", Spec::KIND);
@@ -34,7 +34,7 @@ impl BackendDefaults {
         self
     }
 
-    /// 按 L1 kind 和 config 的 compute dtype 的条目。同一对 (kind, dtype) 只能写一次。
+    /// Entry for an L1 kind and the config's compute dtype. Each (kind, dtype) pair may appear once.
     pub fn kind_with_dtype<Spec: KernelSpec>(mut self, dtype: DType, backends: &[&'static str]) -> Self {
         assert!(!backends.is_empty(), "{}/{} 的默认 backend 不能为空", Spec::KIND, dtype.as_str());
         assert!(self.by_kind_and_dtype.iter().all(|(kind, entry_dtype, _)| (*kind, *entry_dtype) != (Spec::KIND, dtype)),
@@ -43,8 +43,8 @@ impl BackendDefaults {
         self
     }
 
-    /// 按调用名（`RecordedCall.name`，不带层号）的条目。同一个调用名只能写一次。
-    /// 编译程序时检查：调用名没有匹配到录制里的任何调用就报错（防拼错）。
+    /// Entry for a call name (`RecordedCall.name`, without the layer number). Each name may appear once.
+    /// Compiling a program fails when the name matches no call in the recording, which catches typos.
     pub fn call(mut self, call_name: &str, backends: &[&'static str]) -> Self {
         assert!(!backends.is_empty(), "调用 {call_name} 的默认 backend 不能为空");
         assert!(self.by_call.iter().all(|(name, _)| name != call_name), "调用 {call_name} 的条目写了两次");
@@ -52,7 +52,7 @@ impl BackendDefaults {
         self
     }
 
-    /// 调用 `call_name` 里一个 `Spec` kernel 的默认候选 backend：调用名 → kind + compute_dtype → kind。
+    /// Default candidate backends for one `Spec` kernel in the call `call_name`: call name → kind + compute_dtype → kind.
     pub fn backends_for<Spec: KernelSpec>(&self, call_name: &str, compute_dtype: Option<DType>) -> Result<Vec<&'static str>, BuildError> {
         if let Some((_, backends)) = self.by_call.iter().find(|(name, _)| name == call_name) {
             return Ok(backends.clone());
@@ -68,7 +68,7 @@ impl BackendDefaults {
         Err(BuildError::MissingBackendDefaults { call: call_name.to_string(), kind: Spec::KIND, compute_dtype })
     }
 
-    /// 表里所有的调用名条目。编译时拿它对照录制的调用。
+    /// Every call name in the table; compilation checks them against the recorded calls.
     pub fn call_names(&self) -> impl Iterator<Item = &str> {
         self.by_call.iter().map(|(name, _)| name.as_str())
     }
@@ -96,7 +96,7 @@ mod tests {
             .kind::<SingleGemmSpec>(&["torch"])
             .kind_with_dtype::<SingleGemmSpec>(DType::Fp8E4m3, &["deepgemm"]);
         assert_eq!(defaults.backends_for::<SingleGemmSpec>("proj", Some(DType::Fp8E4m3)).unwrap(), vec!["deepgemm"]);
-        // dtype 不匹配、或 kernel 没有 compute dtype 时落到 kind 条目。
+        // A different dtype, or a kernel without a compute dtype, falls back to the kind entry.
         assert_eq!(defaults.backends_for::<SingleGemmSpec>("proj", Some(DType::Bf16)).unwrap(), vec!["torch"]);
         assert_eq!(defaults.backends_for::<SingleGemmSpec>("proj", None).unwrap(), vec!["torch"]);
     }
@@ -106,7 +106,7 @@ mod tests {
         let defaults = BackendDefaults::new().kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["torch"]);
         let error = defaults.backends_for::<RmsNormSpec>("input_norm", Some(DType::Bf16)).unwrap_err();
         assert!(matches!(&error, BuildError::MissingBackendDefaults { call, kind: "rms_norm", .. } if call == "input_norm"), "{error}");
-        // 有 kind+dtype 条目但 dtype 不同，也没有 kind 条目：报错。
+        // A kind+dtype entry for another dtype and no kind entry: an error.
         let error = defaults.backends_for::<SingleGemmSpec>("proj", Some(DType::Fp8E4m3)).unwrap_err();
         assert!(matches!(error, BuildError::MissingBackendDefaults { kind: "single_gemm", compute_dtype: Some(DType::Fp8E4m3), .. }), "{error}");
     }

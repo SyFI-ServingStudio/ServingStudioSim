@@ -1,7 +1,8 @@
-//! 点对点 MoE 交换：dispatch / combine 各步 → L1 `p2p_intra`（NVLink 域内）和 `p2p_inter`（跨域）。
+//! Point-to-point MoE exchange: the steps of dispatch / combine → L1 `p2p_intra` (within an NVLink domain) and `p2p_inter`
+//! (across domains).
 //!
-//! 每一步的消息大小 = 最忙的 rank 收发的字节，随 token 数的曲线由 [`simulate_moe_comm`] 在编译时按路由分布模拟出来
-//! （和 `crate::op::moe::{MoeDispatchOp, MoeCombineOp}` 同一条曲线、同样的 slot）。
+//! A step's message size is the bytes the busiest rank sends or receives. [`simulate_moe_comm`] simulates its curve over the token count at
+//! build time from the routing distribution.
 
 use std::sync::{Arc, OnceLock};
 
@@ -13,9 +14,10 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{BuiltOp, OpDescription};
 
-/// 一个 EP 组的交换：配置，和按它模拟出的各步曲线（dispatch、combine、每层、每个程序共用一次模拟）。
+/// One EP group's exchange: its config and the curves simulated from it (one simulation shared by dispatch, combine, all layers
+/// and all programs).
 pub struct PointToPointExchange {
-    /// backends 和 gpu_name 由部署 / 录制填，这里忽略。
+    /// backends and gpu_name are ignored here; the deployment and the recording fill them in.
     pub config: MoeNetConfig,
     curves: OnceLock<Vec<BottleneckCurve>>,
 }
@@ -33,13 +35,14 @@ impl PointToPointExchange {
     }
 }
 
-/// 按路由分布把激活发到有命中专家的 rank。inputs 是各 DP 组的激活 [rows, hidden]；返回每个 EP rank 收到的激活
-/// [Tokens, hidden]（Tokens 是调用处的批次的，即全部 DP 组的 token）。
+/// Sends activations to the ranks that hold a selected expert, by the routing distribution. inputs are the DP groups' activations
+/// [rows, hidden]. Returns the activations each EP rank receives [Tokens, hidden], where Tokens is the calling batch's: the
+/// tokens of all DP groups.
 pub fn moe_p2p_dispatch(name: &str, inputs: &[Tensor], exchange: &Arc<PointToPointExchange>) -> Vec<Tensor> {
     record(name, inputs, exchange, Direction::Dispatch, exchange.config.ep_size)
 }
 
-/// 把各 EP rank 的部分输出送回并归约。返回每个 DP 组的输出 [这个组的 Tokens, hidden]，共 output_count 份。
+/// Sends the EP ranks' partial outputs back and reduces them. Returns output_count outputs, one per DP group [the group's Tokens, hidden].
 pub fn moe_p2p_combine(name: &str, inputs: &[Tensor], exchange: &Arc<PointToPointExchange>, output_count: u32) -> Vec<Tensor> {
     record(name, inputs, exchange, Direction::Combine, output_count)
 }
@@ -53,7 +56,7 @@ fn record(name: &str, inputs: &[Tensor], exchange: &Arc<PointToPointExchange>, d
         gpu_name: dsl::gpu_name(),
         direction,
     };
-    // dispatch 之后每个 EP rank 手里是全部 token；combine 之后每个 DP 组只有自己的。
+    // After dispatch every EP rank holds all tokens; after combine each DP group holds only its own.
     let rows = |index: u32| match direction {
         Direction::Dispatch => Extent::BatchRows(RowCountSource::Tokens),
         Direction::Combine => dsl::rank_rows(RowCountSource::Tokens, index),
@@ -73,7 +76,7 @@ enum Direction {
 }
 
 impl Direction {
-    /// (slot 名, `simulate_moe_comm` 返回的第几条曲线)，按执行顺序。
+    /// (slot name, index of the curve returned by `simulate_moe_comm`), in execution order.
     fn steps(self) -> &'static [(&'static str, usize)] {
         match self {
             Direction::Dispatch => &[("dispatch_inter", 0), ("dispatch_intra", 1)],
@@ -123,7 +126,7 @@ impl BuiltOp for BuiltMoeP2pOp {
         let tokens = u64::from(batch.resolve_row_count(RowCountSource::Tokens));
         for (_, curve) in &self.steps {
             let message_size_bytes = curve.bottleneck(tokens);
-            // 没有字节要传的一步不发射（例如单个 NVLink 域没有跨域步骤）。
+            // A step with no bytes to send does not launch (a single NVLink domain has no cross-domain steps).
             let launches = active && message_size_bytes > 0;
             match curve.tier {
                 P2pTier::IntraDomain => {

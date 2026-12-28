@@ -1,9 +1,9 @@
-//! DSpark / DFlash 投机：验证完上一轮的 draft，再给每个请求 draft 一整块 token。
+//! DSpark / DFlash speculation: verify the previous draft, then draft a whole block of tokens for every request.
 //!
-//! draft 模型是几层只有滑窗 attention 的 target 层（专家更少），embedding 和 lm_head 用 target 的；它的 KV 由 target 选定的几层的
-//! 残差流投影出来（context KV）。一块里的 token 一次 forward 算出 base logits，再由 Markov 头按位置串行修正。
-//!
-//! vLLM 和 DeepInfer 的 draft 层相同（换各自的 kernel），两边的采样、context KV、Markov 头和记账发射不同。
+//! The draft model is a few target layers with sliding-window attention only (and fewer experts), using the target's embedding and
+//! lm_head. Its KV is projected from the residual streams after chosen target layers (context KV). One forward gives the block's base
+//! logits, then a Markov head corrects them position by position. vLLM and DeepInfer have the same draft layers (each with its own
+//! kernels) but launch sampling, context KV, the Markov head and the bookkeeping differently.
 
 use crate::unison::model::deepseek_v41::dspark::{DsparkCfg, draft_kind};
 use crate::timing::bridge::DType;
@@ -19,31 +19,31 @@ use super::ffn::{MoeBlock, MoeExchange};
 use super::model::{exchange, sublayers, DeepseekV41, RankState};
 use super::plumbing;
 
-/// 投机的部署参数。
+/// Deployment parameters of speculation.
 #[derive(Clone, Debug)]
 pub struct Speculation {
     pub dspark: DsparkCfg,
-    /// 一块 draft 几个 token；验证宽度是它加一。
+    /// Tokens in a draft block; the verify width is one more.
     pub draft_tokens: u32,
-    /// draft 层的宽度和部署上限（专家数是 draft 自己的）。
+    /// Widths and deployment limits of the draft layers (the expert count is the draft's own).
     pub geometry: Geometry,
     pub moe: MoeExchange,
     pub kv_groups: DraftGroups,
-    /// DeepInfer 的采样器；vLLM 时为 None。
+    /// DeepInfer's sampler; None for vLLM.
     pub deepinfer_sampler: Option<DeepInferSampler>,
 }
 
-/// DeepInfer 采样器的设定。
+/// DeepInfer's sampler settings.
 #[derive(Clone, Copy, Debug)]
 pub struct DeepInferSampler {
-    /// 每行 logits 先留多少个候选。
+    /// Candidates kept from each row of logits.
     pub kept_logits: u32,
     pub filters: SamplingFilters,
-    /// 每行返回几个 top logprobs；0 不算。
+    /// Top logprobs returned per row; 0 skips them.
     pub top_logprobs: u32,
 }
 
-/// 投影成 draft 的 KV 和修正 logits 的权重。
+/// Weights that project the draft's KV and correct its logits.
 struct ProposerWeights {
     projection: Tensor,
     projection_norm: Tensor,
@@ -66,7 +66,7 @@ impl Proposer {
         let layers = (0..spec.dspark.num_draft_layers).map(|layer| {
             let name = format!("draft.layers.{layer}");
             let entry = if layer == 0 { DeepseekV41AttentionEntry::Layer0Pre } else { DeepseekV41AttentionEntry::FusedPostPre };
-            // 路由都按 draft 的同一份分布。
+            // Every layer routes by the draft's single distribution.
             (AttentionBlock::new(&format!("{name}.attention"), geometry, draft_kind(entry), false), MoeBlock::new(&format!("{name}.ffn"), 0, geometry, &spec.moe))
         }).collect();
         let (hidden, head_dim) = (geometry.hidden.clone(), Dim::param("head_dim", model.head_dim));
@@ -87,7 +87,7 @@ impl Proposer {
         }
     }
 
-    /// 各 draft 层的 KV 拼在一起投影出来，按层分段。
+    /// All draft layers' KV is projected together; splits it by layer.
     fn split_by_layer(&self, context_kv: Tensor) -> Vec<Tensor> {
         let head_dim = Dim::param("head_dim", self.spec.geometry.model.head_dim);
         let names: Vec<String> = (0..self.layers.len()).map(|layer| format!("layer{layer}")).collect();
@@ -99,22 +99,22 @@ impl Proposer {
         self.spec.geometry.gemm_input(&format!("{name}.mxfp8"), value)
     }
 
-    /// vLLM 的拒绝采样：验证的每行按 8192 宽的块求最大值和指数和，每个请求再按 1024 宽的块重采一行。
+    /// vLLM's rejection sampling: max and exp-sum per 8192-wide block of a verified row, then one resampled row per request (1024-wide).
     fn rejection_sample(&self, logits: Tensor) {
         const STATS_BLOCK: u32 = 8192;
         const RESAMPLE_BLOCK: u32 = 1024;
         let vocab = self.spec.geometry.model.vocab_size;
         dsl::when(&has_rows(REJECTION_ROWS), || {
-            // 每块一个 fp32 最大值和一个 fp32 指数和。
+            // One fp32 max and one fp32 exp-sum per block.
             let verified = dsl::view_with_rows(logits, REJECTION_ROWS, "sample.verified_logits");
             op::row_stream("sample.rejection_logits_stats", REJECTION_ROWS, &[verified], &[("stats", vec![Dim::lit(2 * vocab.div_ceil(STATS_BLOCK))], DType::Fp32)]);
-            // 每块一个 int64 下标和一个 fp32 最大值。
+            // One int64 index and one fp32 max per block.
             let resampled = dsl::view_with_rows(logits, RESAMPLED_REQUESTS, "sample.resampled_logits");
             op::row_stream("sample.resample", RESAMPLED_REQUESTS, &[resampled], &[("block_max", vec![Dim::lit(3 * vocab.div_ceil(RESAMPLE_BLOCK))], DType::Fp32)]);
         });
     }
 
-    /// vLLM：这一步排进来的每行 target 写一份 draft KV。sources 是选定的几层之后的残差流 [rows, hc, hidden]。
+    /// vLLM: writes draft KV for each target row scheduled this step. sources: residual streams after the chosen layers [rows, hc, hidden].
     fn write_context_kv(&self, sources: &[Tensor], layout: &VllmLayout) {
         let geometry = &self.spec.geometry;
         let hidden = geometry.hidden.clone();
@@ -130,7 +130,7 @@ impl Proposer {
         }
     }
 
-    /// DeepInfer：target 的每行（含补齐）写一份 draft KV。流已经在 target 里合并、存成 [rows, 层数·hidden]。
+    /// DeepInfer: draft KV for every target row, padding included. The target already merged the streams, stored as [rows, layers·hidden].
     fn write_main_cache(&self, sources: &[Tensor], layout: &DeepInferLayout) {
         let geometry = &self.spec.geometry;
         let shape = vec![Extent::BatchRows(TARGET_ROWS), Extent::Fixed(geometry.hidden.clone() * self.spec.dspark.target_layer_ids.len() as u32)];
@@ -148,7 +148,7 @@ impl Proposer {
         });
     }
 
-    /// DeepInfer 的验证采样：每行留 kept_logits 个候选，拒绝采样。
+    /// DeepInfer's verification: keeps kept_logits candidates per row, then rejection-samples.
     fn verify(&self, logits: Tensor, sampler: &DeepInferSampler) {
         let logits = dsl::view_with_rows(logits, SAMPLED_ROWS, "dflash.verify.logits");
         dsl::when(&has_rows(SAMPLED_ROWS), || {
@@ -160,7 +160,7 @@ impl Proposer {
         });
     }
 
-    /// DeepInfer 的 Markov 头：每个位置把 w2 的修正加到 base logits 上，再取候选、采样。
+    /// DeepInfer's Markov head: at each position, add w2's correction to the base logits, then pick candidates and sample.
     fn markov_loop(&self, sampler: &DeepInferSampler) {
         let row = |width: Dim| vec![Extent::BatchRows(RowCountSource::Requests), Extent::Fixed(width)];
         let base_logits = dsl::omitted_writer("dflash.markov.base_logits", &[], row(Dim::lit(self.spec.geometry.model.vocab_size)), DType::Fp32,
@@ -176,13 +176,13 @@ impl Proposer {
 }
 
 impl DeepseekV41 {
-    /// 在 DRAFT 批次上：行是 draft 的行，另有 target 各段的命名行数。
-    /// logits 是各 rank 验证的 logits，sources[rank] 是选定的几层之后的残差流。
+    /// Runs on the DRAFT batch: its rows are the draft's, with named row counts for the target's parts.
+    /// logits are each rank's verified logits; sources[rank] are the residual streams after the chosen layers.
     pub(super) fn propose(&self, proposer: &Proposer, logits: &[Tensor], sources: &[Vec<Tensor>]) {
         let spec = &proposer.spec;
         let geometry = &spec.geometry;
         let runs = BatchPredicate::flag(RUNS);
-        // 各 rank 自己的采样和 draft 的准备，之后等齐。
+        // Each rank samples and prepares its own draft; the ranks then wait for each other.
         let mut states: Vec<ResidualStream> = self.on_ranks(|rank| {
             match (&geometry.engine, &spec.deepinfer_sampler) {
                 (EngineLayout::Vllm(layout), _) => {
@@ -192,7 +192,7 @@ impl DeepseekV41 {
                 (EngineLayout::DeepInfer(layout), Some(sampler)) => {
                     proposer.verify(logits[rank], sampler);
                     proposer.write_main_cache(&sources[rank], layout);
-                    // Markov 循环在 draft 的 forward 之后；它是各 rank 自己的发射，原 arch 把它和采样、准备放在同一次等齐之前，这里相同。
+                    // The Markov loop runs after the draft's forward; as each rank's own work it is recorded here, before the ranks' wait.
                     proposer.markov_loop(sampler);
                     plumbing::deepinfer(geometry, layout.kv_page_tokens, sampler, spec.dspark.num_draft_layers, spec.draft_tokens, spec.dspark.markov_rank);
                 }
@@ -201,11 +201,11 @@ impl DeepseekV41 {
             let token_ids = dsl::omitted_writer("draft.prepare_token_ids", &[], geometry.row(1), DType::Fp32,
                 "writes each request's block of draft inputs: the token just sampled, then noise tokens");
             let embedded = dsl::when(&runs, || self.embed("draft", token_ids));
-            // 第一层把它铺成 hc 路。
+            // The first layer expands it to hc streams.
             ResidualStream { streams: embedded, mixes: embedded, pending: embedded, selected_index: None }
         });
         for (index, (attention, ffn)) in proposer.layers.iter().enumerate() {
-            // 接在 target 的层后面编号。
+            // Numbered after the target's layers.
             states = dsl::in_layer(geometry.model.num_layers as usize + index, || {
                 let ranks = self.on_ranks(|rank| dsl::when(&runs, || {
                     let mut stream = if index == 0 { geometry.open_stream(states[rank].pending) } else { states[rank] };

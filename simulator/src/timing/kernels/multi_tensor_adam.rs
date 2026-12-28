@@ -1,7 +1,7 @@
-//! `multi_tensor_adam`：AdamW 一步。每个元素读 fp32 的 main_grad、master param、exp_avg、exp_avg_sq，写回后三者，并写一份 bf16 的模型 param。
+//! `multi_tensor_adam`: one AdamW step. Updates the fp32 master param, exp_avg and exp_avg_sq from main_grad and writes a bf16 model param.
 //!
-//! Apex / Transformer Engine 的 multi-tensor kernel：一次 launch 处理一串 tensor，成本由总元素数决定，与 tensor 怎么分无关。
-//! 训练 kernel，Rust 侧先定契约：Python 的 `MultiTensorAdamArgs` 以后照这里的 payload 字段（backend, num_elements）实现。
+//! The multi-tensor kernel of Apex / Transformer Engine: one launch covers a list of tensors, and its cost depends on the total
+//! element count, not on how the tensors split it. The payload fields (backend, num_elements) match the Python `MultiTensorAdamArgs`.
 
 use crate::timing::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::timing::cache::CacheKind;
@@ -18,7 +18,7 @@ pub struct MultiTensorAdamKernelConfig {
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
 pub struct MultiTensorAdamKernelInput {
-    /// 这一次 launch 处理的元素总数（这个 rank 持有的那份）。
+    /// Elements this launch covers (the rank's own share).
     pub num_elements: u64,
 }
 
@@ -31,12 +31,12 @@ impl KernelSpec for MultiTensorAdamSpec {
     const KIND: KernelKind = "multi_tensor_adam";
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        // 2^16 .. 2^33 个元素（一个 rank 的参数从一层的几十万到整个模型的几十亿）。
-        // 上界 2^33：一次 launch 要 fp32 的参数、梯度、两个动量各一份（runner 只分配这四份，都是 kernel 必需的），
-        // 2^34 时是 4 × 64 GiB = 256 GiB，超过 B200 的 180 GB；2^33 是 128 GiB，能放下。训练里每 rank 也到不了 2^34：
-        // 那样光 fp32 的 master 参数和两个动量就要 192 GiB。GLM-5.3-Flash 训练按层各调一次（每次是一层的分片），
-        // EP16 × eFSDP4 每 rank 的优化器状态全部加起来也只有 65 GiB（约 5.9e9 个元素 < 2^33）。
-        // 超出网格按最后一段线性外推（这一段已是带宽受限的直线）。
+        // 2^16 .. 2^33 elements (from a few hundred thousand in one layer to billions in a whole model, per rank).
+        // Why 2^33: a launch needs the fp32 parameters, gradients and two moments (the runner allocates only these four). At 2^34
+        // they take 4 × 64 GiB = 256 GiB, more than a B200's 180 GB; at 2^33 they take 128 GiB. No training rank reaches 2^34: the
+        // fp32 master parameters and two moments alone would be 192 GiB. GLM-5.3-Flash steps layer by layer (one layer's shard per
+        // call), and at EP16 × eFSDP4 a rank's whole optimizer state is 65 GiB (about 5.9e9 elements < 2^33).
+        // Beyond the grid, extrapolate linearly from the last segment, which is already a bandwidth-limited line.
         SweepGrid::new(vec![Axis::pow2(16, 33)])
     }
 
@@ -72,7 +72,7 @@ mod tests {
         assert_eq!(grid.axes()[0].len(), 18);
     }
 
-    /// 线上字段是给 Python `MultiTensorAdamArgs` 的契约。
+    /// These payload fields are the contract with the Python `MultiTensorAdamArgs`.
     #[test]
     fn enumerate_emits_contract_fields() {
         let config = config();

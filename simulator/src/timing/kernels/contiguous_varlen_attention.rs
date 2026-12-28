@@ -1,10 +1,10 @@
-//! `contiguous_varlen_attention`：一批长短不一的请求各做一次稠密 attention，key 和 value 是连续张量（不是分页的 KV cache）。
-//! vLLM 的 `flash_attn_varlen_func(fa_version=4)`，MLA 的 `forward_mha` 用它：先只看这一迭代的新 token（causal），续接的 chunk 再看一次
-//! cache 里取出来的前文（非 causal），两次的结果按 logsumexp 合并。
+//! `contiguous_varlen_attention`: dense attention over a batch of requests of different lengths, with keys and values in contiguous
+//! tensors rather than a paged KV cache. This is vLLM's `flash_attn_varlen_func(fa_version=4)`, used by MLA's `forward_mha`: one
+//! causal call over the iteration's new tokens, one non-causal call over the prefix gathered from the cache for continued chunks,
+//! then a merge of the two by logsumexp. A batch is priced by (total queries, average keys per query). In a causal call a request
+//! has as many keys as tokens (the grid does not halve them).
 //!
-//! 一批请求按 (总 query 数, 每个 query 平均看多少个 key) 计价。causal 时一个请求的 key 数就是它的 token 数（计价网格不减半）。
-//!
-//! Rust 侧先定契约：profile.db 还没有它的行，Python 的 `ContiguousVarlenAttentionArgs` 以后照这里的 payload 字段实现。没有行时建 kernel 会报错。
+//! No Python `ContiguousVarlenAttentionArgs` and no row in profile.db yet: the kernel does not build until a runner fills these fields.
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::{CacheKind, Extrapolation};
@@ -18,14 +18,14 @@ pub struct ContiguousVarlenAttentionKernelConfig {
     pub backends: Vec<&'static str>,
     pub gpu_name: String,
     pub num_heads: Dim,
-    /// query 和 key 每头的宽度。
+    /// Query and key width per head.
     pub head_dim_qk: Dim,
     pub head_dim_v: Dim,
-    /// 每个 query 只看自己和之前的 token；假：看全部 key。
+    /// Each query sees only itself and earlier tokens; false: it sees every key.
     pub causal: bool,
-    /// 另外写出每个 (query, 头) 的 logsumexp（fp32）。
+    /// Also write the logsumexp of every (query, head), in fp32.
     pub return_lse: bool,
-    /// 一个请求最多多少个 key：key 轴的上限。不进 payload。
+    /// Most keys one request can have: the top of the key axis. Not in the payload.
     pub max_key_tokens: u32,
     #[compute_dtype]
     pub dtype: DType,
@@ -33,9 +33,9 @@ pub struct ContiguousVarlenAttentionKernelConfig {
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
 pub struct ContiguousVarlenAttentionKernelInput {
-    /// 全部请求的 query 数之和。
+    /// Queries summed over all requests.
     pub num_query_tokens: u32,
-    /// 每个 query 平均看多少个 key。causal 时网格点是 ⌈num_query_tokens / num_key_tokens⌉ 个等长请求。
+    /// Average keys per query. A causal grid point is ⌈num_query_tokens / num_key_tokens⌉ requests of equal length.
     pub num_key_tokens: u32,
 }
 
@@ -78,7 +78,7 @@ register_kernel!(ContiguousVarlenAttentionKernel, ContiguousVarlenAttentionSpec)
 mod tests {
     use super::*;
 
-    /// 线上字段是给 Python 的契约。
+    /// These payload fields are the contract with Python.
     #[test]
     fn enumerate_emits_contract_fields() {
         let config = ContiguousVarlenAttentionKernelConfig { backends: vec!["placeholder"], gpu_name: "NVIDIA B200".into(), num_heads: Dim::lit(16), head_dim_qk: Dim::lit(256), head_dim_v: Dim::lit(256), causal: true, return_lse: false, max_key_tokens: 2048, dtype: DType::Bf16 };

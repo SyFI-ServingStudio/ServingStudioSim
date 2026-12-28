@@ -1,6 +1,6 @@
-//! GLM-5.3-Flash vLLM TP：`arch/glm53_flash_vllm_fp8_kda_dsa_moe.rs` 的 DSL 版本。
+//! GLM-5.3-Flash on vLLM with TP.
 
-// DP attention 的模型（`glm53_flash_dp_ep`）复用这三个子层。
+// The DP attention model (`glm53_flash_dp_ep`) reuses these three sublayers.
 pub(crate) mod dsa;
 pub(crate) mod ffn;
 pub(crate) mod kda;

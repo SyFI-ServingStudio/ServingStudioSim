@@ -1,21 +1,22 @@
-"""容器里的入口：``python -m profiling.program_exec.static_run --input IN --output OUT``。
+"""In the container: ``python -m profiling.program_exec.static_run --input IN --output OUT``.
 
-静态地址执行的核对和 workspace 实测，单 rank。``stages``：
+Checks execution at static addresses and measures workspaces, on one rank. ``stages``:
 
-- ``compare``（总是做）：普通分配跑三遍，静态地址跑三遍，每个调用的输出、
-输出端口和请求状态逐位比较。
+- ``compare`` (always): three runs with normal allocation and three at static addresses; every
+  call's outputs, the output ports and the request state are compared bit by bit.
 
-  普通分配的第 1、3 遍把空闲显存填 0xFF，第 2 遍填 0x00。1 和 3 不同的调用自己就不确定；1 和 3
-  相同、
-  和 2 不同的读了没写过的内存。某个字节第 1 遍是 0xFF、第 2 遍是 0x00，就是 kernel 没有写它，
-  不比较，
-  只报个数。静态地址的三遍：池填 0xFF；填 0x00；填 0xFF，且每块过了最后一次使用就再填一次。
-  不确定的调用另列；它的输出换成第 1 遍的，后面的调用照样能逐位比较。
-- ``moe``：fused MoE 的 workspace 大小、选中的 tactic，和从外面传入的 workspace 是不是真的用了。
-- ``propagate``：普通分配再跑一遍，不确定的调用的输出不换回第 1 遍的，看差别传到哪一个调用为止。
-- ``counterexample``：让一块缓冲压住另一块还活着的，比较必须失败。
+  Free memory is filled with 0xFF in normal runs 1 and 3 and with 0x00 in run 2. A call that differs
+  between 1 and 3 is not deterministic: it is listed apart and its outputs are replaced by run 1's,
+  so later calls still compare bit by bit. One that differs only in 2 reads memory nobody wrote. A
+  byte that is 0xFF in 1 and 0x00 in 2 was not written by the kernel: counted, not compared. The
+  static runs fill the pool with 0xFF; 0x00; and 0xFF again after each buffer's last use.
+- ``moe``: the fused MoE's workspace size and tactic, and whether a given workspace is really used.
+- ``propagate``: one more normal run that keeps the outputs of the non-deterministic calls, to see
+  how far the differences travel.
+- ``counterexample``: put one buffer on top of another live one; the comparison must fail.
 
-每次发射的显存用 torch 的计数量，torch 之外的用驱动的已用显存量。每个阶段做完就写一次结果。
+Memory per launch comes from torch's counters, outside torch from the driver's used memory. Results
+are written after every stage.
 """
 
 from __future__ import annotations
@@ -46,14 +47,14 @@ def _log(message: str) -> None:
     print(f"[static +{time.time() - _STARTED:7.1f}s] {message}", file=sys.stderr, flush=True)
 
 
-# ───── 程序 ─────
+# ───── Program ─────
 
 
 def engine_scale_layout(program: Program) -> Program:
-    """routed 专家的输入 scale 按列写。
+    """Write the routed experts' input scale column-major.
 
-    IR 的参数是计价那一行的 ``ue8m0_row_major``，要多一次转置拷贝；vLLM 5629b2614 按列写，
-    它的转置本来就连续。
+    The IR has the priced row's ``ue8m0_row_major``, which needs an extra transpose copy; vLLM
+    5629b2614 writes it column-major, so its transpose is already contiguous.
     """
     consumed = {
         program.storage_of(dict(call.reads)["quantized"])
@@ -76,7 +77,7 @@ def engine_scale_layout(program: Program) -> Program:
 
 
 def without_unnamed_launches(program: Program) -> tuple[Program, list[str]]:
-    """去掉还是占位、且 IR 没有写操作数的调用：(程序, 去掉的)。有操作数的占位不能执行，报错。"""
+    """Drop placeholders without operands: (program, dropped). One with operands is an error."""
     skipped = []
     for call in program.calls:
         if not call.is_placeholder:
@@ -88,12 +89,12 @@ def without_unnamed_launches(program: Program) -> tuple[Program, list[str]]:
     return dataclasses.replace(program, calls=calls), skipped
 
 
-# ───── 比较 ─────
+# ───── Comparison ─────
 
 
 @dataclasses.dataclass
 class Reference:
-    """普通分配第 1 遍每个调用的输出，和哪些字节 kernel 没有写。"""
+    """Each call's outputs in normal run 1, and the bytes that no kernel wrote."""
 
     outputs: dict[tuple[int, str, str], Any] = dataclasses.field(default_factory=dict)
     unwritten: dict[tuple[int, str, str], Any] = dataclasses.field(default_factory=dict)
@@ -110,7 +111,7 @@ class Reference:
         find_unwritten: bool = False,
         replace: bool = True,
     ) -> static.Observe:
-        """逐位比较的观察者。不同的记进 ``differences``；``replace`` 时再把输出换成参照的。"""
+        """Observer that records bit differences in ``differences``; ``replace`` restores them."""
 
         def observe(call: Call, found: list[tuple[str, int, Value]]) -> None:
             for operand, _, value in found:
@@ -154,14 +155,14 @@ class Reference:
 
 
 def _same_rows(expected: Any, actual: Any) -> bool | None:
-    """整数输出（选中的下标）：每行排序后是否相同。"""
+    """For integer outputs (selected indices): whether each row is the same after sorting."""
     if expected.dtype not in (torch.int32, torch.int64) or expected.dim() != 2:
         return None
     return bool(torch.equal(expected.sort(dim=1).values, actual.sort(dim=1).values))
 
 
 def final_values(executor: Executor, values: Mapping[int, Value]) -> dict[str, Any]:
-    """输出端口（最后的 hidden 在里面）和请求状态。"""
+    """The output ports (the final hidden states among them) and the request state."""
     program = executor.program
     found = {
         f"port {name}[{index}]": executor._read(values, tensor).tensor
@@ -175,7 +176,7 @@ def final_values(executor: Executor, values: Mapping[int, Value]) -> dict[str, A
 
 
 def compare_final(expected: Mapping[str, Any], actual: Mapping[str, Any]) -> dict[str, int]:
-    """名字 → 不同的字节数。"""
+    """Name → bytes that differ."""
 
     def flat(tensor: Any) -> Any:
         return tensor.contiguous().view(torch.uint8)
@@ -183,20 +184,20 @@ def compare_final(expected: Mapping[str, Any], actual: Mapping[str, Any]) -> dic
     return {name: int((flat(t) != flat(actual[name])).sum()) for name, t in expected.items()}
 
 
-# ───── 显存 ─────
+# ───── Memory ─────
 
 
 def outside_torch() -> int:
-    """驱动报告的已用显存里不归 torch 缓存分配器的部分：上下文、代码、库自己的分配。
+    """Used memory, per the driver, outside torch's caching allocator: context, code, libraries.
 
-    驱动按 2 MiB 给。
+    The driver reports it in units of 2 MiB.
     """
     free, total = torch.cuda.mem_get_info()
     return total - free - torch.cuda.memory_reserved()
 
 
 class MemoryMeter:
-    """包住每次发射，记它在 torch 分配器里分配了什么。发射前后各同步一次。"""
+    """Wraps each launch and records its torch allocations. Synchronizes before and after."""
 
     def __init__(self) -> None:
         self.records: list[dict[str, Any]] = []
@@ -225,11 +226,11 @@ class MemoryMeter:
             self.records.append(
                 {
                     "call": call.label, "segment": label,
-                    # 发射后还在的：函数自己分配的输出，和库留下的缓存。
+                    # Still there after the launch: the function's own outputs and library caches.
                     "retained": retained,
                     "peak": peak,
                     "peak_beyond_retained": peak - max(retained, 0),
-                    # 每次分配按分配器取整后的大小。
+                    # Each allocation as rounded by the allocator.
                     "allocations": [
                         event["size"]
                         for event in self._trace()[events:]
@@ -247,7 +248,7 @@ class MemoryMeter:
 
 
 class MoeProbe:
-    """记下 FlashInfer 给 fused MoE 选的 tactic，和一次真实调用的全部参数。"""
+    """Records the tactic FlashInfer picks for the fused MoE and all arguments of one real call."""
 
     def __init__(self) -> None:
         from flashinfer.autotuner import AutoTuner
@@ -303,7 +304,7 @@ class MoeProbe:
 
 
 def moe_workspace(probe: MoeProbe, declared: int | None) -> dict[str, Any]:
-    """从外面传入 workspace：够大时不该再分配，且缓冲里有字节被改；小了会悄悄改回现分配。"""
+    """Pass a workspace in: a big one is used, a small one is silently replaced by an allocation."""
     tactic = probe.tactic()
     needed = probe.workspace_bytes(tactic)
     rows = probe.arguments["hidden_states"].shape[0]
@@ -360,14 +361,14 @@ def moe_workspace(probe: MoeProbe, declared: int | None) -> dict[str, Any]:
     return report
 
 
-# ───── 反例 ─────
+# ───── Counterexample ─────
 
 
 def overlapping(layout: Any, program: Program, listing: static.Listing) -> tuple[Any, str, str]:
-    """把一块缓冲挪到另一块还活着的上面：(坏的排布, 被压的, 压上去的)。
+    """Move a buffer onto another live one: (broken layout, overwritten, overwriting).
 
-    只弄坏一个浮点激活：被压的那块在它存活期间独占那段地址，所以挪过去的不会碰到别的，下标不会坏，
-    GPU 不会访问越界。
+    Only one float activation is damaged: the victim owns those addresses while it is live, so the
+    moved buffer touches nothing else, indices stay valid and the GPU makes no illegal access.
     """
     activations = {
         listing.names[tensor.id]: tensor
@@ -394,7 +395,7 @@ def overlapping(layout: Any, program: Program, listing: static.Listing) -> tuple
     return dataclasses.replace(layout, offsets=offsets), victim.name, other.name
 
 
-# ───── 全部 ─────
+# ───── Everything ─────
 
 
 def _bytes_by_region(layout: Any) -> dict[str, int]:
@@ -436,11 +437,11 @@ def run(request: Mapping[str, Any], save: Callable[[dict[str, Any]], None]) -> b
         for storage, value in executor.resident.items()
         if program.tensors[storage].kind == "request_state"
     }
-    # 先占一大块再放掉：后面新分配的都从填过的空闲块里切，不会拿到驱动刚给的新页。
+    # Take and release a big block: later allocations come from filled free blocks, not new pages.
     del_me = torch.empty(8 << 30, dtype=torch.uint8, device="cuda")
     del del_me
 
-    # ── 普通分配三遍 ──
+    # ── Three runs with normal allocation ──
     reference = Reference()
     meters = {"plain_first": MemoryMeter()}
     values = static.run_plain(
@@ -492,7 +493,7 @@ def run(request: Mapping[str, Any], save: Callable[[dict[str, Any]], None]) -> b
         del values
         _log(f"propagate {[entry['call'] for entry in reached]} {result['propagate']['final']}")
 
-    # ── 排布 ──
+    # ── Layout ──
     declared = {call.label: listing.declared_bytes(call) for call in program.calls}
     moe_calls = [call for call in program.calls if call.key[0][0] == "nvfp4_fused_moe"]
     for call in moe_calls:
@@ -514,7 +515,7 @@ def run(request: Mapping[str, Any], save: Callable[[dict[str, Any]], None]) -> b
     _log(f"layout {_bytes_by_region(layout)}")
     save(result)
 
-    # ── 静态地址三遍 ──
+    # ── Three runs at static addresses ──
     memory = static.StaticMemory.allocate(executor, listing, layout)
     resident = {storage: memory.place(storage, v)[0] for storage, v in executor.resident.items()}
     result["static"] = {}

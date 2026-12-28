@@ -1,9 +1,9 @@
-//! 由别的 op 组成的 op：[`fastest`]（几条路都查价，取最快的一条）和 [`repeat`]（同一段连续跑 n 次）。
+//! Ops made of other ops: [`fastest`] (price several candidates, take the fastest) and [`repeat`] (run the same region n times in a row).
 //!
-//! 两者都接受写着普通 op 调用的 region。region 里的调用先照常录制，再由 [`dsl::take_calls`] 取走，合成录制里的一次调用。所以：
-//! - region 里不能写 `dsl::when` / `dsl::on_batch` / `dsl::per_rank` / `dsl::start_async`（录制时 panic）：整个组合在一份批次、
-//!   一个谓词下求值，这些写在组合外面；
-//! - 部署的 [`BackendDefaults`] 里按调用名的条目只认组合的名字，里面的 op 按 kind / dtype 取。
+//! Both take a region of ordinary op calls, record it, then [`dsl::take_calls`] turns those calls into one call in the recording. So:
+//! - a region cannot use `dsl::when` / `dsl::on_batch` / `dsl::per_rank` / `dsl::start_async` (recording panics): the whole composite is
+//!   evaluated on one batch under one predicate, so these go outside it;
+//! - entries by call name in the deployment's [`BackendDefaults`] match only the composite's name; ops inside go by kind / dtype.
 
 use std::cell::OnceCell;
 
@@ -12,7 +12,7 @@ use crate::unison::batch::{BatchPredicate, IterationBatch};
 use crate::unison::dsl::{self, Approximation, RecordedCall, Tensor};
 use crate::unison::op::{BuiltOp, OpDescription};
 
-/// 组合对外读的张量（里面自己产生的不算，读它的一段或一部分行也不算）和写的张量。
+/// Tensors the composite reads from outside (not what it produced itself, nor a part or some rows of that) and tensors it writes.
 fn external_access<'a>(calls: impl Iterator<Item = &'a RecordedCall>) -> (Vec<Tensor>, Vec<Tensor>) {
     let (mut reads, mut writes): (Vec<Tensor>, Vec<Tensor>) = (Vec::new(), Vec::new());
     for call in calls {
@@ -34,7 +34,7 @@ fn approximations_of(ops: &[RecordedCall]) -> Vec<(String, Approximation)> {
     ops.iter().flat_map(|op| op.approximations.clone()).collect()
 }
 
-/// 建好的一串 op：slot 名是 `{组合的 slot 名}.{op 名}`。
+/// The built ops, in order; slot names are `{composite slot name}.{op name}`.
 fn build_ops(name: &str, ops: &[RecordedCall], backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Vec<Box<dyn BuiltOp>>, BuildError> {
     ops.iter()
         .filter_map(|op| op.op_description.as_ref().map(|description| description.build(format!("{name}.{}", op.name), &op.name, backend_defaults, bridge)))
@@ -45,7 +45,7 @@ fn fold_keys(ops: &[RecordedCall]) -> Vec<String> {
     ops.iter().filter_map(|op| op.op_description.as_ref().map(|description| format!("{} {}", op.name, description.fold_key()))).collect()
 }
 
-/// 一个 op 铸了几个 slot。[`fastest`] 把 slot 的时间直接相加，所以 op 的子树只能是 leaf 的和。
+/// How many slots an op created. [`fastest`] adds slot times directly, so an op's subtree can only be a sum of leaves.
 fn slot_count(node: &CostNode) -> usize {
     match node {
         CostNode::Leaf(_) => 1,
@@ -57,7 +57,7 @@ fn slot_count(node: &CostNode) -> usize {
 
 // ───────────────────────── fastest ─────────────────────────
 
-/// [`fastest`] 的一条路。
+/// One candidate of [`fastest`].
 pub struct Candidate<'a> {
     region: Box<dyn FnOnce() -> Vec<Tensor> + 'a>,
     only_if: Option<BatchPredicate>,
@@ -65,29 +65,29 @@ pub struct Candidate<'a> {
 }
 
 impl<'a> Candidate<'a> {
-    /// region 里的 op 就是这条路，返回这条路的输出；各条路的输出个数和 shape 必须相同。
+    /// The ops in the region are this candidate, and it returns their outputs; all candidates must agree on output count and shapes.
     pub fn new(region: impl FnOnce() -> Vec<Tensor> + 'a) -> Self {
         Candidate { region: Box::new(region), only_if: None, backends: None }
     }
-    /// 只在谓词成立的迭代里参加比较（例如行数到了某个门槛才考虑融合 kernel）。
+    /// Competes only in iterations where the predicate holds (e.g. a fused kernel considered only from some row count up).
     pub fn only_if(mut self, predicate: BatchPredicate) -> Self {
         self.only_if = Some(predicate);
         self
     }
-    /// 这条路自己的 backend 表，整个代替部署的表：两条路用同一个 L1 kind、同一个 dtype 的不同 backend 时用。
+    /// This candidate's own backend table, replacing the deployment's: for candidates on different backends of one L1 kind and dtype.
     pub fn with_backends(mut self, backends: BackendDefaults) -> Self {
         self.backends = Some(backends);
         self
     }
 }
 
-/// 几条路算同一个结果，每迭代各查一次价，留最快的，其余写零（slot 都铸出，Input 照常记录）。
+/// Candidates for the same result: each iteration prices all, keeps the fastest and writes zero for the rest (slots and Inputs are kept).
 ///
-/// 一条路的时间是它全部 slot 的时间之和（所以里面不能有 [`repeat`]）。规则：
-/// - 缺覆盖（有 slot 是 NO_COVERAGE）的路不能赢；都缺时留第一条，缺行照常报出；
-/// - 一样快时留写在前面的。
+/// A candidate's time is the sum of its slots (so it cannot contain [`repeat`]). Rules:
+/// - one with missing coverage (some slot is NO_COVERAGE) cannot win; when all miss, the first is kept and its missing rows are reported;
+/// - on a tie the earlier one is kept.
 ///
-/// 返回第一条路的输出，代表这一迭代走的那条路的结果。
+/// Returns the first candidate's outputs, standing for the result of whichever candidate the iteration took.
 pub fn fastest(name: &str, candidates: Vec<Candidate<'_>>) -> Vec<Tensor> {
     assert!(candidates.len() >= 2, "{name}: fastest 至少两条路");
     let mut chosen_outputs: Option<Vec<Tensor>> = None;
@@ -138,7 +138,7 @@ impl OpDescription for FastestOpDescription {
         Some(Approximation::Undefined("keeps whichever path is priced fastest; the condition on which the engine switches is not recorded"))
     }
     fn build(&self, name: String, _call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        // 每条路的 slot 数要等铸 slot 才知道；铸在一个临时的 builder 上数。
+        // A candidate's slot count is known only after its slots are created, so count on a temporary builder.
         let mut counting = CostTreeBuilder::new();
         let mut first_slot = 0;
         let candidates = self.candidates.iter()
@@ -155,13 +155,13 @@ impl OpDescription for FastestOpDescription {
     }
 }
 
-/// 求值时先把各条路写进栈上的缓冲再比较，不在每次迭代里分配。
+/// Evaluation writes every candidate into a stack buffer before comparing, to avoid allocating per iteration.
 const MAX_FASTEST_SLOTS: usize = 16;
 
 struct BuiltCandidate {
     ops: Vec<Box<dyn BuiltOp>>,
     only_if: Option<BatchPredicate>,
-    /// 在这个组合的 slot 里的区间。
+    /// Range within this composite's slots.
     slots: std::ops::Range<usize>,
 }
 
@@ -170,7 +170,7 @@ struct BuiltFastestOp {
     slot_count: usize,
 }
 
-/// 候选 (缺覆盖, 时间) 能不能赢过现在的最好。
+/// Whether a candidate (missing coverage, time) beats the current best.
 fn beats(candidate: (bool, f32), best: (bool, f32)) -> bool {
     !candidate.0 && (best.0 || candidate.1 < best.1)
 }
@@ -215,7 +215,7 @@ impl BuiltOp for BuiltFastestOp {
             }
             assert!(best.is_some(), "fastest 这一迭代没有一条路的条件成立");
         }
-        // Input 只在记录时才构造，全部 slot 一起构造一次。
+        // Inputs are built only when recording, all slots at once.
         let inputs = OnceCell::new();
         for (index, metrics) in slots[..self.slot_count].iter().enumerate() {
             evaluator.push(*metrics, || inputs.get_or_init(|| self.inputs(batch))[index].clone());
@@ -225,10 +225,10 @@ impl BuiltOp for BuiltFastestOp {
 
 // ───────────────────────── repeat ─────────────────────────
 
-/// region 里的 op 连续跑 count 次，每次的 config 和 Input 都相同：slot 只铸一份，编成 `Scale{count}`。
+/// Runs the region's ops count times in a row with the same config and Input: slots are created once and compiled as `Scale{count}`.
 ///
-/// 层外用它表达相同的 launch 序列。target 的层用 `dsl::in_layer`（折叠由编译选项决定）；一个 `dsl::per_rank` 区域要盖住
-/// 好几层时（一个 rank 的整张图、整个 draft 模型）层不能写成 `in_layer`，就用它。返回最后一次的输出。
+/// For identical launch sequences outside layers. Target layers use `dsl::in_layer` (a compile option decides folding), but layers inside
+/// one `dsl::per_rank` region that spans several (a rank's whole graph, a draft model) cannot, so they use this. Returns the last output.
 pub fn repeat<Output>(name: &str, count: u32, region: impl FnOnce() -> Output) -> Output {
     let (output, ops) = dsl::take_calls(name, region);
     let (reads, writes) = external_access(ops.iter());
@@ -274,7 +274,7 @@ mod tests {
     use crate::unison::batch::RowCountSource;
     use crate::unison::dsl::{self, Extent};
 
-    /// 读里面写出的张量的一段，不是读外面的；没在里面写过的那一段仍然是。
+    /// Reading a part of a tensor written inside is not an outside read; reading a part of one never written inside still is.
     #[test]
     fn a_part_of_what_the_composite_wrote_is_not_read_from_outside() {
         let recording = dsl::record("NVIDIA B200", || {
@@ -293,7 +293,7 @@ mod tests {
         assert_eq!(reads, ["outside.left", "outside.right"]);
     }
 
-    /// 缺覆盖的路不能靠 0 ms 赢；一样快留前面的；前面的缺覆盖时后面的赢。
+    /// A candidate with missing coverage cannot win with 0 ms; a tie keeps the earlier one; a later one beats one without coverage.
     #[test]
     fn missing_candidates_never_win_and_ties_keep_the_first() {
         assert!(beats((false, 1.0), (false, 2.0)));

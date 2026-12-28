@@ -1,4 +1,4 @@
-//! 整个网络：prologue（embedding）→ 层 → epilogue（LM head、按 batch 切的采样）→ draft。
+//! The whole network: prologue (embedding) → layers → epilogue (LM head, batch-sharded sampling) → draft.
 
 use std::ops::Range;
 
@@ -19,7 +19,7 @@ use super::batch::{has_rows, LOGITS_ROWS, REDISTRIBUTED_PREFIXES, SAMPLED_REQUES
 use super::ffn::{DenseMlpBlock, MegaMoeBlock};
 use super::host_kv::HostKv;
 
-/// 录制时已知的部署：组的大小、一个 rank 上的宽度、profile 网格的上限。
+/// The deployment as known when recording: group sizes, widths on one rank, limits of the profile grid.
 #[derive(Clone)]
 pub struct Deployment {
     pub model: MinimaxM4ModelCfg,
@@ -29,7 +29,7 @@ pub struct Deployment {
     pub expert_parallel_size: u32,
     pub rows_per_request: u32,
     pub hidden: Dim,
-    /// q 和 o 投影在一个 rank 上的头数。
+    /// Heads of the q and o projections on one rank.
     pub heads_per_rank: Dim,
     pub row_group: ExpertParallelGroup,
     /// The K/V cache in host memory (`hisparse_*`); None keeps it on the GPU.
@@ -40,7 +40,7 @@ impl Deployment {
     pub fn new(model: &MinimaxM4ModelCfg, parallel: &MinimaxM4Parallel, host_kv: Option<HostKv>) -> Self {
         let (tensor_parallel_size, data_parallel_size) = (u32::from(parallel.tp_size), u32::from(parallel.dp_size));
         let context_parallel = parallel.attention == AttentionPlacement::ContextParallel;
-        // 一个投影组一次最多多少行：DP 组自己的预算；context parallel 是全体的一个批次，每组分到一份。
+        // Most rows of a projection group in one step: a DP group's budget, or its share of the single context-parallel batch.
         // Request-owned attention gathers the rows of every owner, each with its own budget.
         let group_budget = match parallel.attention {
             AttentionPlacement::ContextParallel => parallel.max_step_rows().div_ceil(data_parallel_size),
@@ -61,7 +61,7 @@ impl Deployment {
                 rank_count: tensor_parallel_size,
                 fabric: Fabric::Nvlink,
                 max_total_tokens,
-                // 满 chunk 每 rank 一样多，总行数可能落在标准网格点之间。
+                // Full chunks give every rank the same rows, so their total can fall between standard grid points.
                 extra_total_tokens: context_parallel.then_some(max_total_tokens).into_iter().collect(),
                 max_rank_tokens_per_launch: None,
             },
@@ -73,7 +73,7 @@ impl Deployment {
         CommunicationGroup { rank_count: self.tensor_parallel_size, fabric: self.row_group.fabric }
     }
 
-    /// 残差流怎么分在组内各 rank 上：把组的行均分，或者每个 rank 是自己请求 / 自己那段的行。
+    /// How the residual stream is spread over the group's ranks: split evenly, or each rank with its own requests or range.
     pub fn rows_per_rank(&self) -> RowsPerRank {
         match self.parallel.attention {
             AttentionPlacement::HeadParallel | AttentionPlacement::DecodeContextParallel { .. } => RowsPerRank::Even(SHARD_ROWS),
@@ -81,7 +81,7 @@ impl Deployment {
         }
     }
 
-    /// 一个 EP rank 最多带多少行进 MoE。
+    /// Most rows one EP rank brings to the MoE.
     pub fn max_expert_rank_rows(&self) -> u32 {
         match self.parallel.attention {
             AttentionPlacement::RequestOwned => self.parallel.max_step_rows(),
@@ -90,7 +90,7 @@ impl Deployment {
     }
 }
 
-/// 一个投影组的残差流：上一个子层的输出还没加进去，下一个子层的 norm 做这个加法。
+/// One projection group's residual stream. The previous sublayer's output is not yet added; the next sublayer's norm does that.
 #[derive(Clone, Copy)]
 pub struct GroupStream {
     pub residual: Tensor,
@@ -125,15 +125,15 @@ struct OutputHead {
     lm_head: Tensor,
 }
 
-/// 整个网络，或者流水线一个 stage 持有的连续一段层。
+/// The whole network, or the contiguous layers one pipeline stage holds.
 pub struct MinimaxM4 {
     deployment: Deployment,
-    /// 第一层在 checkpoint 里的编号。
+    /// The first layer's index in the checkpoint.
     first_layer: usize,
     layers: Vec<DecoderLayer>,
-    /// 持有第 0 层的那段才有。
+    /// Only in the part that holds layer 0.
     embedding: Option<Tensor>,
-    /// 持有最后一层的那段才有。
+    /// Only in the part that holds the last layer.
     head: Option<OutputHead>,
     num_aux_layers: u32,
     draft: Option<DsparkDraft>,
@@ -141,7 +141,8 @@ pub struct MinimaxM4 {
     redistributed_cache: Option<Vec<KvCachePart>>,
 }
 
-/// DeepGEMM 的 mega gate 只支持 `sqrtsoftplus`：拿它代 M4 的 `sigmoid`（GEMM、top-k、槽位映射相同，只有逐 logit 的打分不同）。
+/// DeepGEMM's mega gate supports only `sqrtsoftplus`, which stands for M4's `sigmoid`: the GEMM, top-k and slot mapping are the same,
+/// only the per-logit score differs.
 fn gate_scoring(scoring: &str) -> String {
     if scoring == "sigmoid" { "sqrtsoftplus".to_string() } else { scoring.to_string() }
 }
@@ -235,12 +236,12 @@ impl MinimaxM4 {
         }
     }
 
-    /// 各投影组同时跑，墙钟取最慢的；没有行的组写零。
+    /// The projection groups run at the same time and wall time is the slowest one's; a group with no rows writes zero.
     fn per_group<Output>(&self, region: impl Fn(usize) -> Output) -> Vec<Output> {
         dsl::per_rank_with_local_batch(self.deployment.data_parallel_size, |group| dsl::when(&has_rows(RowCountSource::PaddedTokens), || region(group as usize)))
     }
 
-    /// 上一个 stage 送来的残差流和还没加进去的 FFN 输出（传输由 stage worker 计）。
+    /// The residual stream and the FFN output not yet added to it, from the previous stage (the stage worker prices the transfer).
     fn receive_streams(&self) -> Vec<GroupStream> {
         (0..self.deployment.data_parallel_size)
             .map(|group| {
@@ -252,7 +253,7 @@ impl MinimaxM4 {
             .collect()
     }
 
-    /// 词表按 rank 切：查到的部分和 reduce-scatter 到各 rank 的残差行上。
+    /// The vocabulary is split over the ranks: the looked-up parts are reduce-scattered to each rank's residual rows.
     fn embed(&self, embedding: Tensor) -> GroupStream {
         let deployment = &self.deployment;
         let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(Dim::lit(2))], DType::Fp32, false);
@@ -262,13 +263,13 @@ impl MinimaxM4 {
         } else {
             op::row_reduce_scatter("embed_rs", embedded, deployment.rows_per_rank(), SHARD_ROWS, &deployment.row_group)
         };
-        // 残差流从零开始，第 0 层的 norm 把 embedding 加进去。
+        // The residual stream starts at zero; layer 0's norm adds the embedding to it.
         let residual = dsl::omitted_writer("empty_residual", &[], sublayer_output.shape(), DType::Bf16,
             "stands for a residual stream nothing has been added to; whether the engine fills one with zeros or runs layer 0's norm without it is not verified");
         GroupStream { residual, sublayer_output }
     }
 
-    /// draft 读的几层隐状态，收齐到组里每个 rank：[Tokens, num_aux_layers·hidden]。
+    /// The hidden states of the layers the draft reads, gathered on every rank of the group: [Tokens, num_aux_layers·hidden].
     fn gather_aux_hidden(&self, stream: GroupStream) -> Tensor {
         let deployment = &self.deployment;
         let gathered = if deployment.tensor_parallel_size == 1 {
@@ -283,7 +284,8 @@ impl MinimaxM4 {
             Approximation::Undefined("stands for the rows of num_aux_layers different layers side by side; the recording gathers one layer that many times"))
     }
 
-    /// 最后的 norm、按词表切的 LM head，再按 batch 切的采样：all-to-all 把 [L, V/tp] 换成 [L/tp, V]，各自采样，收齐 token id。
+    /// Final norm, LM head split by vocabulary, then batch-sharded sampling: an all-to-all turns [L, V/tp] into [L/tp, V], each rank
+    /// samples, and the token ids are gathered.
     fn sample(&self, head: &OutputHead, stream: GroupStream) -> Tensor {
         let deployment = &self.deployment;
         let has_tensor_parallel = deployment.tensor_parallel_size > 1;
@@ -304,12 +306,12 @@ impl MinimaxM4 {
             } else {
                 op::reshape("own_logits", sharded, own_shape)
             };
-            // 一个 int64 token id：两个 4 字节的列。
+            // One int64 token id: two 4-byte columns.
             let sampled = op::elementwise("batch_sharded_sample", &[own_logits], vec![Dim::lit(2)], DType::Fp32);
             if !has_tensor_parallel {
                 return sampled;
             }
-            // 每个请求汇报 k + 1 个 token id 和两个计数，都是 int64。
+            // Each request reports k + 1 token ids and two counts, all int64.
             let report_width = Dim::lit(2 * (deployment.rows_per_request + 2));
             let report = op::approximate_view("request_report", sampled, vec![Extent::BatchRows(SAMPLED_REQUESTS), Extent::Fixed(report_width.clone())], DType::Fp32,
                 Approximation::Undefined("each request reports its accepted tokens and two counts; how they are made from the sampled ids is not recorded"));

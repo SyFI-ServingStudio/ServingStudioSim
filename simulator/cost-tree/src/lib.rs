@@ -1,13 +1,15 @@
-//! 计时规则的唯一实现，纯数据和算法。simulator（每迭代求值）、Unison（训练的块级 DAG）和 analyzer（用 manifest 重算
-//! cost_log）都调用这里，任何一方都不另写一份。
+//! The only implementation of the timing rules, as plain data and algorithms. The simulator (every iteration), Unison
+//! (the DAG of blocks for training) and the analyzer (recomputing cost_log from the manifest) all call it; none has its
+//! own copy.
 //!
-//! - [`node`]：节点类型和铺平；
-//! - [`fold`]：自底向上求值，争用规则只在这里（[`fold::contention_divisor`]）；
-//! - [`attribution`]：自顶向下，把总时间分给占着关键路径的叶子；
-//! - [`dag`]：块级 DAG。每个块是一棵 cost tree，块结束 = max(所等各块的结束) + 块耗时；推理就是单个块；
-//! - [`manifest`]：`cost_manifest/*.json` 的格式。
+//! - [`node`]: node types and flattening;
+//! - [`fold`]: bottom-up evaluation, and the only contention rule ([`fold::contention_divisor`]);
+//! - [`attribution`]: top-down, gives the total time to the leaves on the critical path;
+//! - [`dag`]: the DAG of blocks. Each block is a cost tree and ends at max(end of the blocks it waits for) + its time;
+//!   inference is one block;
+//! - [`manifest`]: the format of `cost_manifest/*.json`.
 //!
-//! 设计说明见 `simulator/src/timing/COST_TREE.md`。
+//! Design: `simulator/src/timing/COST_TREE.md`.
 
 pub mod attribution;
 pub mod dag;

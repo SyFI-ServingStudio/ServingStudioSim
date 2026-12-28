@@ -1,12 +1,12 @@
-//! DeepSeek-V4.1-Flash：一份 forward，部署差异全在 [`Deployment`](model::Deployment) 里：
+//! DeepSeek-V4.1-Flash: one forward; everything that differs between deployments is in [`Deployment`](model::Deployment):
 //!
-//! | 原 arch | 部署 |
+//! | arch tag | deployment |
 //! | --- | --- |
 //! | `deepseek_v41_vllm` | `Deployment::tensor_parallel` |
-//! | `deepseek_v41_vllm_dp_attn_ep_moe`（vLLM 或 DeepInfer 的 kernel） | `Deployment::data_parallel` |
+//! | `deepseek_v41_vllm_dp_attn_ep_moe` (vLLM or DeepInfer kernels) | `Deployment::data_parallel` |
 //! | `deepseek_v41_vllm_dspark` | `Deployment::tensor_parallel_dspark` |
-//! | `deepseek_v41_vllm_dp_attn_ep_moe_dspark`（DeepInfer 时是 `deepseek_v41_deepinfer_dflash`） | `Deployment::data_parallel_dspark` |
-//! | `deepseek_v41_vllm_pp` | [`Pipeline`](pipeline::Pipeline)：每个 stage 一个程序，录同样的层 |
+//! | `deepseek_v41_vllm_dp_attn_ep_moe_dspark` (with DeepInfer: [`deepinfer_dflash`]) | `Deployment::data_parallel_dspark` |
+//! | `deepseek_v41_vllm_pp` | [`Pipeline`](pipeline::Pipeline): one program per stage, recording the same layers |
 
 pub mod attention;
 pub mod batch;

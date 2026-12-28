@@ -1,12 +1,13 @@
-//! DSA 训练（CP，all-gather KV）的 op 签名：本地 query × 全序列 key。
+//! Op signatures for DSA training (CP, all-gathered KV): local queries × full-sequence keys.
 //!
-//! - `indexer_train` → 推理的 L1 `dsa_mqa_logits_prefill` + `dsa_topk_prefill`（两个 slot），只有 forward；
-//! - `sparse_mla_train_forward` → 推理的 L1 `dsa_sparse_mla_attention`（MQA 形式，latent KV 在各头间共享）；
-//! - `sparse_mla_train_backward` → 新契约 L1 `dsa_sparse_mla_train_backward`；
-//! - `batched_gemm_backward` → dgrad 复用 L1 `batched_gemm`（n、k 对调），wgrad 借 L1 `gemm_wgrad`。
+//! - `indexer_train` → the inference L1 `dsa_mqa_logits_prefill` + `dsa_topk_prefill` (two slots), forward only;
+//! - `sparse_mla_train_forward` → the inference L1 `dsa_sparse_mla_attention` (MQA form, latent KV shared by the heads);
+//! - `sparse_mla_train_backward` → its own L1 `dsa_sparse_mla_train_backward`;
+//! - `batched_gemm_backward` → dgrad reuses L1 `batched_gemm` (n and k swapped), wgrad borrows L1 `gemm_wgrad`.
 //!
-//! 推理的 `op::dsa::prefill_indexer` / `kpool_sparse_mla` 从批次的 prefill 列表和 KV cache 推 Input，训练批次没有这些
-//! （一条长序列按 CP zigzag 切到各 rank），所以另写签名：query 数是本地 token 数，key 数由全序列长度推出。
+//! Inference's `op::dsa::prefill_indexer` / `kpool_sparse_mla` derive their Input from the batch's prefill list and KV cache, which a
+//! training batch lacks (one long sequence sharded over ranks by CP zigzag). Hence separate signatures: queries are the local tokens, keys
+//! follow from the sequence length.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::dsa_sparse_mla_attention::ValidCountsPattern;
@@ -22,19 +23,19 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 
-/// Sim 的 DType 没有 int32：下标借 Fp32 表示每个 4 字节。
+/// The Sim's DType has no int32: Fp32 stands in for an index's 4 bytes.
 const INDEX_STANDIN_DTYPE: DType = DType::Fp32;
 
 // ───────────────────────── indexer ─────────────────────────
 
-/// 训练 indexer 的形状：池化的 key（每 tokens_per_pool 个 token 一个池），top-k 在池上选。
+/// Shape of the training indexer: pooled keys (one pool per tokens_per_pool tokens), with top-k over pools.
 #[derive(Clone, Debug)]
 pub struct TrainIndexer {
     pub index_heads: Dim,
     pub index_head_dim: Dim,
     pub index_topk: u32,
     pub tokens_per_pool: u32,
-    /// 全序列长度。
+    /// Full sequence length.
     pub sequence_length: u32,
     pub context_parallel_size: u32,
 }
@@ -45,16 +46,17 @@ impl TrainIndexer {
     }
 }
 
-/// 位置 0..count 的每个 query 能看到的池数之和（照抄 `op::dsa` 里推理 indexer 的同名私有函数）。
+/// Total pools visible to the queries at positions 0..count (the same formula as the private function of this name in `op::dsa`).
 fn pool_prefix_sum(count: u32, tokens_per_pool: u32) -> u64 {
     let (count, kpool) = (u64::from(count), u64::from(tokens_per_pool));
     let (whole_pools, remainder) = (count / kpool, count % kpool);
     kpool * whole_pools * whole_pools.saturating_sub(1) / 2 + whole_pools * (remainder + 1)
 }
 
-/// 一个 rank 的 indexer launch 的 (query 数, key 数)。zigzag 下各 rank 的因果 (query, 池) 对数相同，等于全序列的
-/// 总数 / cp；按每行多看一个 key 的 `single_causal_tail` 三角形折成等效的 key 数：key = (2·对数 + Q·(Q − 1)) / (2·Q)。
-/// 近似：整个 rank 一次 launch（推理按 512 MB logits 预算分块，训练框架的分块待查）。
+/// (queries, keys) of one rank's indexer launch. Under zigzag every rank has the same number of causal (query, pool) pairs, the full
+/// sequence's total / cp; it is folded into an equivalent key count on the `single_causal_tail` triangle, where each row sees one more key:
+/// keys = (2·pairs + Q·(Q − 1)) / (2·Q). Approximation: one launch per rank (inference chunks by a 512 MB logits budget; the training
+/// framework's chunking is unverified).
 fn indexer_launch(batch: &IterationBatch, row_count_source: RowCountSource, indexer: &TrainIndexer) -> (u32, u32) {
     let query_count = u64::from(batch.resolve_row_count(row_count_source));
     let pairs_per_rank = pool_prefix_sum(indexer.sequence_length, indexer.tokens_per_pool) / u64::from(indexer.context_parallel_size);
@@ -62,12 +64,12 @@ fn indexer_launch(batch: &IterationBatch, row_count_source: RowCountSource, inde
     (query_count as u32, u32::try_from(key_count.max(query_count)).expect("indexer key 数超过 u32"))
 }
 
-/// 训练的 indexer（forward，不回传梯度）：本地 query [Tokens, heads·head_dim] 和每头权重 [Tokens, heads] fp32 在
-/// all-gather 来的全序列池化 key 上打分（`{name}.mqa_logits_prefill`），每行取 top 池（`{name}.topk_prefill`）。
-/// 返回选中的池下标 [Tokens, index_topk / tokens_per_pool]。
+/// The training indexer (forward, no gradient): local queries [Tokens, heads·head_dim] and per-head weights [Tokens, heads] fp32 score the
+/// all-gathered full-sequence pooled keys (`{name}.mqa_logits_prefill`), then each row takes its top pools (`{name}.topk_prefill`). Returns
+/// the selected pool indices [Tokens, index_topk / tokens_per_pool].
 ///
-/// indexer 第一版只有 forward：DeepSeek V3.2 的 indexer 用单独的 KL 损失（对齐主 attention 分布）训练，GLM-5.3 的
-/// 训练配方待查；这里既没有 KL 损失，也没有 indexer 参数的梯度。
+/// Forward only for now: DeepSeek V3.2 trains its indexer with a separate KL loss (matching the main attention distribution), and GLM-5.3's
+/// training recipe is unverified; neither the KL loss nor gradients of the indexer parameters are modeled here.
 pub fn indexer_train(name: &str, query: Tensor, weights: Tensor, gathered_keys: Tensor, indexer: &TrainIndexer) -> Tensor {
     let query_info = dsl::tensor_info(query);
     let op_description = TrainIndexerOpDescription {
@@ -159,35 +161,35 @@ impl BuiltOp for BuiltTrainIndexerOp {
     }
 }
 
-// ───────────────────────── 稀疏 MLA ─────────────────────────
+// ───────────────────────── Sparse MLA ─────────────────────────
 
-/// 训练稀疏 MLA 的形状（MQA 形式：一个 latent KV 头，query 在 latent 空间）。
+/// Shape of the training sparse MLA (MQA form: one latent KV head, queries in latent space).
 #[derive(Clone, Debug)]
 pub struct TrainSparseMla {
     pub heads: Dim,
     pub latent_dim: Dim,
     pub rope_dim: Dim,
-    /// 下标表的宽度（推理的页表宽度 2176）。
+    /// Width of the index table (inference's page table width, 2176).
     pub selected_k: u32,
     pub index_topk: u32,
     pub tokens_per_pool: u32,
     pub softmax_scale_denominator: u32,
-    /// 全序列长度。
+    /// Full sequence length.
     pub sequence_length: u32,
 }
 
 impl TrainSparseMla {
-    /// 每个 query 实际读的 key 数：index_topk 个池展开后的 token，加上尾部不满的池（上限 index_topk + tokens_per_pool − 1）。
+    /// Keys each query reads: the tokens of index_topk pools plus the incomplete tail pool (at most index_topk + tokens_per_pool − 1).
     pub fn keys_per_query(&self) -> u32 {
         self.index_topk + self.tokens_per_pool - 1
     }
 }
 
-/// 训练的稀疏 MLA forward：本地 latent query [Tokens, heads·latent] 只读 token_indices [Tokens, keys_per_query] 选中的
-/// 全序列 latent KV（gathered_kv [sequence_length, latent]，all-gather 来的）。→ L1 `dsa_sparse_mla_attention`，
-/// `PooledUniformFull` 形状：每行读满 index_topk + tokens_per_pool − 1 个 key。
-/// 近似：位置小于 index_topk 的 query 实际读得更少（因果），序列远长于 index_topk 时可忽略（131072 里不到 2%）。
-/// 返回 (输出 [Tokens, heads·latent]，logsumexp [Tokens, heads] fp32，存给 backward)。
+/// Training sparse MLA forward: local latent queries [Tokens, heads·latent] read only the all-gathered full-sequence latent KV (gathered_kv
+/// [sequence_length, latent]) that token_indices [Tokens, keys_per_query] selects → L1 `dsa_sparse_mla_attention`, `PooledUniformFull`
+/// shape: every row reads all index_topk + tokens_per_pool − 1 keys. Approximation: queries at positions below index_topk really read fewer
+/// (causal), negligible when the sequence is much longer than index_topk (under 2% at 131072). Returns (output [Tokens, heads·latent],
+/// logsumexp [Tokens, heads] fp32, kept for backward).
 pub fn sparse_mla_train_forward(name: &str, query: Tensor, gathered_kv: Tensor, token_indices: Tensor, attention: &TrainSparseMla) -> (Tensor, Tensor) {
     let query_info = dsl::tensor_info(query);
     assert_eq!(query_info.last_fixed_dimension().get(), attention.heads.get() * attention.latent_dim.get(), "{name}: query 宽度应为 heads·latent");
@@ -208,8 +210,9 @@ pub fn sparse_mla_train_forward(name: &str, query: Tensor, gathered_kv: Tensor, 
             index_dtype: "int32".into(),
             output_dtype: query_info.dtype,
             valid_counts_pattern: ValidCountsPattern::PooledUniformFull { index_topk: attention.index_topk, index_kpool: attention.tokens_per_pool },
-            // 下标分布照推理的约定字符串。cache 布局：训练是连续的 bf16 latent（token 主序、一个 MQA 头、无 rope 的 512 维），
-            // 没有页表，即 FlashMLA sparse forward（vllm_flashmla_bf16，d_qk 512）读的布局。
+            // The index distribution uses inference's string. Cache layout: training has contiguous bf16 latents (token-major, one MQA
+            // head, 512 dimensions without rope) and no page table, which is the layout FlashMLA sparse forward reads (vllm_flashmla_bf16,
+            // d_qk 512).
             index_distribution: "unique_scattered_pages".into(),
             cache_layout: "token_major_mqa_bf16_latent".into(),
         },
@@ -259,9 +262,9 @@ impl BuiltOp for BuiltSparseMlaTrainForwardOp {
     }
 }
 
-/// 训练的稀疏 MLA backward → 新契约 L1 `dsa_sparse_mla_train_backward`。读输出梯度、forward 的 latent query、全序列
-/// latent KV、下标、输出和 logsumexp；返回 (latent query 的梯度 [Tokens, heads·latent]，全序列 latent KV 的梯度
-/// [sequence_length, latent] fp32，之后在 CP 组内 reduce-scatter 回各 rank)。
+/// Training sparse MLA backward → L1 `dsa_sparse_mla_train_backward`. Reads the output gradient, forward's latent queries, full-sequence
+/// latent KV, indices, output and logsumexp; returns (gradient of the latent queries [Tokens, heads·latent], gradient of the full-sequence
+/// latent KV [sequence_length, latent] fp32, which is then reduce-scattered to the ranks of the CP group).
 #[allow(clippy::too_many_arguments)]
 pub fn sparse_mla_train_backward(name: &str, output_grad: Tensor, query: Tensor, gathered_kv: Tensor, token_indices: Tensor, output: Tensor,
     logsumexp: Tensor, attention: &TrainSparseMla) -> (Tensor, Tensor) {
@@ -326,15 +329,15 @@ impl BuiltOp for BuiltSparseMlaTrainBackwardOp {
     }
 }
 
-// ───────────────────────── 按头 batched gemm 的 backward ─────────────────────────
+// ───────────────────────── Backward of the per-head batched gemm ─────────────────────────
 
-/// MLA 的 q absorb / v up（`op::dsa::batched_gemm`：input [rows, heads·k] · weight[heads, n, k]ᵀ）的 backward：
-/// - dgrad `{name}.dgrad`：output_grad [rows, heads·n] · weight → [rows, heads·k]。复用 L1 `batched_gemm`，n、k 对调
-///   （flops 相同；布局从 NT 换成 NN，没有单独测）。
-/// - wgrad `{name}.wgrad`：每头 weight_grad[n, k] = output_gradᵀ · input，写进新的 fp32 [heads, n, k]。借 L1
-///   `gemm_wgrad`（n = heads·n、k = k、m = 行数：flops 相同，但真实是 heads 个小 gemm，input 每头只读自己那段）。
+/// Backward of MLA's q absorb / v up (`op::dsa::batched_gemm`: input [rows, heads·k] · weight[heads, n, k]ᵀ):
+/// - dgrad `{name}.dgrad`: output_grad [rows, heads·n] · weight → [rows, heads·k]. Reuses L1 `batched_gemm` with n and k swapped
+///   (same flops; the layout changes from NT to NN, which is not measured separately).
+/// - wgrad `{name}.wgrad`: per head weight_grad[n, k] = output_gradᵀ · input, written to a new fp32 [heads, n, k]. Borrows L1 `gemm_wgrad`
+///   (n = heads·n, k = k, m = rows: same flops, but really heads small gemms, each head reading only its part of input).
 ///
-/// 返回 (input_grad, weight_grad)。
+/// Returns (input_grad, weight_grad).
 pub fn batched_gemm_backward(name: &str, output_grad: Tensor, input: Tensor, weight: Tensor) -> (Tensor, Tensor) {
     let gradient_info = dsl::tensor_info(output_grad);
     let weight_info = dsl::tensor_info(weight);

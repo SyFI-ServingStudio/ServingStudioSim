@@ -1,10 +1,12 @@
-//! GLM-5.3-Flash NVFP4 DP attention + EP MoE 用 DFlash2 块 draft 做投机解码：`arch/glm53_flash_vllm_nvfp4_dflash2.rs` 的 DSL 版本。
+//! GLM-5.3-Flash NVFP4 with DP attention and EP MoE, decoding speculatively with a DFlash2 block draft (`incoai/GLM-5.3-Flash-DFlash2`).
+//! Not aligned against a speculative capture.
 //!
-//! 一次迭代：target 对每个 decode 请求验证 draft_tokens + 1 行（与普通解码同一个 [`Glm53FlashDpEp`]，宽度是部署参数）→
-//! RecoverSSM 验证时把接受的行提交进 KDA 状态 → 每个 DP rank 各自 draft 下一块。后两段都是各 rank 并发，墙钟取最慢的。
+//! One iteration: the target verifies draft_tokens + 1 rows per decode request (the [`Glm53FlashDpEp`] of plain decoding; the width is a
+//! deployment parameter) → RecoverSSM verify commits the accepted rows into the KDA state → each DP rank drafts its next block. In the last
+//! two steps the ranks run concurrently and the wall time is the slowest rank's.
 //!
-//! 引擎规则在 [`UnisonGlm53FlashDflash2Model::iteration_batch`] 里算好：attention 的行、提交用的请求、draft 三段的行各是一个
-//! named batch。
+//! [`UnisonGlm53FlashDflash2Model::iteration_batch`] applies the engine's rules: attention's rows, the requests to commit and the rows of
+//! the draft's three sections are each a named batch.
 
 use crate::contract::{DsaCpFacts, DsaCpScope, SpeculativeArchInput, SpeculativeUnifiedModel};
 use crate::unison::model::glm53_flash_dp_ep::config::design_kernels;
@@ -42,35 +44,35 @@ use super::context_parallel::{self, check_chunks};
 use super::model::{check, check_deployment, shared_backends, sorted_capture_sizes, verify_rank_batches, Glm53FlashDpEp, ServingPath, LOGITS_ROWS, Q_ABSORB_BACKENDS};
 use super::moe::{MoeExchange, MoeKernelPath, SCHEDULED_ROWS};
 
-/// 这一迭代调度的 decode 请求和它们接受的行数，RecoverSSM 的提交按它计价（attention 批次还含并进来的短 append）。
+/// The scheduled decode requests and their accepted rows, which price the RecoverSSM commit (attention's batch adds the one-token appends).
 const COMMIT_BATCH: &str = "commit";
-/// vLLM fork 对不超过 64 行的 decode indexer 批次用的 top-k。
+/// The vLLM fork's top-k for decode indexer batches of at most 64 rows.
 const COOPERATIVE_TOPK: &[&str] = &["vllm_cuda_cooperative"];
 
-/// 投机部署在 DP / EP 形状之外的选择。
+/// A speculative deployment's choices beyond the DP / EP shape.
 #[derive(Clone)]
 pub struct Dflash2Deployment {
     pub draft_tokens: u32,
     pub kda_verify: KdaSpecVerify,
-    /// KDA 状态池的 dtype。
+    /// Dtype of the KDA state pool.
     pub kda_state_dtype: DType,
     pub kda_gate_up_merged: bool,
-    /// DSA 前段哪几次发射合成一次，各自的 backend。
+    /// Which launches at the front of DSA are fused, and the backend of each.
     pub dsa_front: Glm53DsaFront,
-    /// router、共享专家的走法；overlap 取 kernels 的。
+    /// How the router and shared expert run; the overlap comes from `kernels`.
     pub moe: MoeKernelPath,
-    /// EP 的收发走固定模式的 MNNVL 交换，而不是 vLLM 的 pynccl 集合通信（MegaMoe 时没有这两次收发）。
+    /// EP exchanges use the fixed-pattern MNNVL exchange instead of vLLM's pynccl collectives (MegaMoe has neither exchange).
     pub fixed_expert_exchange: bool,
-    /// 见 [`ServingPath::kda_group_size`]。
+    /// See [`ServingPath::kda_group_size`].
     pub kda_group_size: u32,
-    /// 见 [`ServingPath::context_parallel`]。
+    /// See [`ServingPath::context_parallel`].
     pub context_parallel: Option<DsaCpScope>,
     pub draft_chain: Dflash2DraftChain,
     pub kernels: Glm53FlashDflash2Kernels,
 }
 
 impl Dflash2Deployment {
-    /// vLLM fork 实际跑的部署（selector 的默认值）：KDA 逐位置验证、fp32 状态池、DSA 逐个发射。
+    /// What the vLLM fork really runs (the selector's defaults): per-position KDA verify, an fp32 state pool, DSA launched one by one.
     pub fn vllm_fork(draft_tokens: u32) -> Self {
         Dflash2Deployment {
             draft_tokens,
@@ -93,9 +95,9 @@ impl Dflash2Deployment {
         }
     }
 
-    /// 设计部署（`arch/glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2.rs` 的 `target_selector`）：KDA 用 RecoverSSM 在 bf16
-    /// 状态池上验证、每 kda_group_size 个 rank 一组切头，DSA 前段、draft 链和 MoE 之后的相加都用融合的 kernel。exchange 是固定
-    /// 模式的收发，或 MegaMoe。
+    /// The design deployment (`glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2`), not a vLLM layout: KDA verifies with RecoverSSM on
+    /// a bf16 state pool and splits its heads over groups of kda_group_size ranks; the front of DSA, the draft chain and the add after the
+    /// MoE use fused kernels. `exchange` is the fixed-pattern exchange or MegaMoe.
     pub fn fused_design(draft_tokens: u32, kda_group_size: u32, exchange: MoeExchange) -> Self {
         Dflash2Deployment {
             kda_verify: KdaSpecVerify::Recoverssm,
@@ -126,7 +128,7 @@ impl Dflash2Deployment {
         self.draft_tokens + 1
     }
 
-    /// fork 的 `can_use_cute_recoverssm`：不满足时短卷积和验证分两次发射。
+    /// The fork's `can_use_cute_recoverssm`; when it is false, the short convolution and the verify are two launches.
     fn conv_verify_is_fused(&self, model: &Glm53FlashModelCfg, gpu_name: &str) -> bool {
         cute_recoverssm_serves(gpu_name, model.kda_head_dim, model.short_conv_kernel_size, self.verify_width(), self.kda_state_dtype)
     }
@@ -195,7 +197,7 @@ impl Dflash2Deployment {
             backends = backends.call("moe.dispatch_all_gather", &["mnnvl_lamport"]).call("moe.combine_reduce_scatter", &["mnnvl_lamport"]);
         }
         if !self.moe.sum_in_next_post {
-            // 末层之后单独的 post 按 fused − pre 计价，两边都用 pre 的 backend（同原 arch），不跟 mhc_post_pre 的候选走。
+            // The lone post after the last layer is priced as fused − pre, both on pre's backend, not mhc_post_pre's candidates.
             backends = backends.call("final_mhc_post", &["vllm_tilelang"]);
         }
         if let Some(writer) = front.hidden_split_state_writer {
@@ -219,7 +221,7 @@ impl Dflash2Deployment {
 struct Glm53FlashDflash2 {
     target: Glm53FlashDpEp,
     draft: Dflash2Draft,
-    /// RecoverSSM 提交时每个 KV cache 组各有几层 KDA；逐位置验证没有提交，为空。
+    /// KDA layers in each KV cache group for the RecoverSSM commit; empty for per-position verify, which commits nothing.
     commit_groups: Vec<u32>,
 }
 
@@ -232,12 +234,12 @@ impl Glm53FlashDflash2 {
         if !self.commit_groups.is_empty() {
             dsl::per_rank_with_local_batch(dp_size, |_| dsl::on_batch(COMMIT_BATCH, || self.commit_accepted_rows()));
         }
-        // 每个 rank 在 TP 1 下 draft 自己的请求。
+        // Each rank drafts its own requests at TP 1.
         let scores = dsl::per_rank_with_local_batch(dp_size, |rank| self.draft.forward(outputs.hidden[rank as usize]));
         dsl::output_port("draft_scores", scores);
     }
 
-    /// 每个 KDA cache 组一次发射。vLLM 分组时第 i 组取从第 i 层起每隔“组数”的一层。
+    /// One launch per KDA cache group. vLLM's group i takes every (group count)-th layer, starting from layer i.
     fn commit_accepted_rows(&self) {
         let layers = self.target.kda_layers();
         let group_count = self.commit_groups.len();
@@ -249,7 +251,7 @@ impl Glm53FlashDflash2 {
     }
 }
 
-// ───────────────────────── 接到 Sim ─────────────────────────
+// ───────────────────────── Sim interface ─────────────────────────
 
 pub struct UnisonGlm53FlashDflash2Model {
     pub name: String,
@@ -259,18 +261,18 @@ pub struct UnisonGlm53FlashDflash2Model {
     cudagraph_capture_sizes: Vec<u32>,
     kda_group_size: u32,
     kv_cache_layout: KvCacheLayout,
-    /// target 和 draft 的权重；不看权重的调用者留 None。
+    /// Weights of the target and the draft; callers that do not need them leave None.
     pub weight_layout: Option<WeightLayout>,
     context_parallel: Option<ContextParallelModel>,
     forward: CompiledProgram,
 }
 
-/// 部署编译了拆 chunk 的形状时，worker 决定怎么拆要用的东西。
+/// What the worker needs to decide how to split chunks, when the deployment compiles the shapes for it.
 struct ContextParallelModel {
     scope: DsaCpScope,
-    /// 其余 rank 为一个拆开的请求保留的 cache。
+    /// The cache the other ranks hold for a split request.
     copy_layout: KvCacheLayout,
-    /// 单独一个 DSA 子层。
+    /// A single DSA sublayer.
     dsa_layer: CompiledProgram,
 }
 
@@ -304,7 +306,7 @@ pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53Fla
                 KdaSpecVerify::RecurrentPerPosition => Vec::new(),
             },
         };
-        // draft 每层只看 sliding_window，vLLM 按请求给它留这么多。
+        // Each draft layer sees only sliding_window tokens, and vLLM reserves that much per request.
         let window_bytes = network.draft.kv_bytes_per_token() * u64::from(checkpoint.sliding_window);
         let target_layout = network.target.kv_cache_layout(model);
         copy_layout = Some(network.target.dsa_copy_layout(&target_layout));
@@ -361,7 +363,8 @@ impl SpeculativeUnifiedModel for UnisonGlm53FlashDflash2Model {
         self.weight_layout.clone()
     }
 
-    /// 每个 decode 请求必须正好 draft_tokens + 1 行：验证 kernel 按这个宽度编译，被裁短的请求不接受（同原 arch）。
+    /// Each decode request needs exactly draft_tokens + 1 rows: the verify kernels are compiled at this width. Shortened requests are
+    /// rejected.
     fn check_input(&self, batch: &SpeculativeArchInput) -> Result<(), String> {
         let width = self.draft_tokens + 1;
         if batch.draft_tokens != self.draft_tokens {
@@ -408,7 +411,7 @@ impl SpeculativeUnifiedModel for UnisonGlm53FlashDflash2Model {
         self.dp_size
     }
 
-    /// 每个被调度的请求另有 draft_tokens 个 mask query，vLLM 在调度预算里给它们留位置。
+    /// Each scheduled request also has draft_tokens mask queries, for which vLLM reserves room in the scheduling budget.
     fn drafting_slots_per_request(&self) -> u32 {
         self.draft_tokens
     }

@@ -1,5 +1,5 @@
-//! 融合的 all-reduce + 残差加 + RMSNorm → L1 `all_reduce_residual_rms_norm`（FlashInfer / TRT-LLM 的 allreduce_fusion）。
-//! 行数超过 kernel 的上限（[`fused_all_reduce_norm_max_rows`]）时引擎退回分开的 all-reduce 和 norm，由模型用 `dsl::when` 写。
+//! Fused all-reduce + residual add + RMSNorm → L1 `all_reduce_residual_rms_norm` (allreduce_fusion in FlashInfer / TRT-LLM). Above its row
+//! limit ([`fused_all_reduce_norm_max_rows`]) the engine launches all-reduce and norm separately; models write that with `dsl::when`.
 
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{AllReduceResidualRmsNormKernel, AllReduceResidualRmsNormKernelConfig, AllReduceResidualRmsNormKernelInput, AllReduceResidualRmsNormSpec};
@@ -23,12 +23,12 @@ fn config(gpu_name: String, hidden: u32, dtype: DType, group: CommunicationGroup
     }
 }
 
-/// 一次融合发射最多多少行：fused_token_limit 给了就用它，否则按 FlashInfer 的消息上限推。
+/// The most rows one fused launch takes: fused_token_limit when given, otherwise derived from FlashInfer's message limit.
 pub fn fused_all_reduce_norm_max_rows(hidden: &Dim, dtype: DType, group: CommunicationGroup, fused_token_limit: Option<u32>) -> u32 {
     AllReduceResidualRmsNormSpec::max_fused_tokens(&config(dsl::gpu_name(), hidden.get(), dtype, group, fused_token_limit))
 }
 
-/// 各 rank 的部分和 partial [rows, hidden] 求和、加进残差流 residual、再过下一个子层的 RMSNorm。返回 (新的残差流, norm 后的激活)。
+/// Sums the ranks' partial [rows, hidden] into the residual stream, then applies the next sublayer's norm. Returns (residual, normalized).
 pub fn all_reduce_residual_rms_norm(name: &str, partial: Tensor, residual: Tensor, norm_weight: Tensor, group: CommunicationGroup, fused_token_limit: Option<u32>)
     -> (Tensor, Tensor) {
     let partial_info = dsl::tensor_info(partial);
@@ -42,16 +42,16 @@ pub fn all_reduce_residual_rms_norm(name: &str, partial: Tensor, residual: Tenso
     (outputs[0], outputs[1])
 }
 
-/// [`all_reduce_then_norm`] 里通信调用的名字。
+/// Names of the communication calls in [`all_reduce_then_norm`].
 pub struct AllReduceNormNames<'a> {
     pub all_reduce: &'a str,
-    /// None：这个部署没有融合 kernel，总是拆开。
+    /// None: this deployment has no fused kernel and always splits.
     pub fused: Option<&'a str>,
 }
 
-/// 一次“求和、加残差、norm”的边界：行数不超过融合 kernel 的上限时发射 names.fused，否则发射 names.all_reduce，再由 separate_norm 发射
-/// 拆开时的 norm（输入是求和后的张量；引擎拆开时不另计 norm 就原样返回）。组只有一个 rank 时只有 separate_norm；空批次什么都不发射。
-/// 返回 (新的残差流, norm 后的激活)。拆开时的残差加法由 separate_norm 决定计不计。
+/// One "sum, add residual, norm" boundary. Up to the fused kernel's row limit names.fused launches; above it names.all_reduce launches,
+/// then separate_norm launches the norm on the summed tensor (or returns it as is when the engine counts no norm there) and decides whether
+/// to price the residual add. A one-rank group has only separate_norm; an empty batch launches nothing. Returns (residual, normalized).
 pub fn all_reduce_then_norm(names: &AllReduceNormNames, partial: Tensor, residual: Tensor, norm_weight: Tensor, group: CommunicationGroup, fused_token_limit: Option<u32>,
     separate_norm: impl Fn(Tensor) -> Tensor) -> (Tensor, Tensor) {
     let partial_info = dsl::tensor_info(partial);

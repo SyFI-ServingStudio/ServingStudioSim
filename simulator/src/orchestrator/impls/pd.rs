@@ -5,7 +5,7 @@
 //! (`send_gid`, `kv_tokens`); this flow forwards that to a placement-chosen
 //! decode worker as a `WorkerMsg::Handoff`, which the decode worker assembles
 //! into a full `TransferPlan` by combining the sender side with its own pre-
-//! resolved destination block (L6 design.md §「PD handoff」).
+//! resolved destination block (L6 design.md, "PD handoff").
 //!
 //! Workers own their own GPU id ranges (self-allocated from the shared cluster
 //! at construction), so there is no flow-side endpoint lookup table — `tick`

@@ -1,8 +1,10 @@
-//! EP 的双边 all-to-all（FlashInfer MNNVL）：每个 token 发到它选中的专家所在的 rank，专家输出再发回来。
-//! 数发送行和建索引 → L1 `moe_alltoall_prepare`，传输 → L1 `moe_alltoall`（dispatch 和 combine 是两个方向）。
+//! EP's two-sided all-to-all (FlashInfer MNNVL): each token goes to the ranks of its selected experts, and the expert outputs
+//! come back. Counting send rows and building indices → L1 `moe_alltoall_prepare`; the transfer → L1 `moe_alltoall` (dispatch and
+//! combine are its directions).
 //!
-//! 一次集合通信等最慢的 rank，所以 Input 是最忙的发送方和最忙的接收方各多少行。训练按均衡路由从本 rank 的 token 数算
-//! （[`moe_alltoall`](crate::unison::op::moe_train::moe_alltoall)）；推理的部署按各 rank 的 token 和专家负载算好放进批次。
+//! A collective waits for the slowest rank, so the Input is the rows of the busiest sender and the busiest receiver. Training
+//! computes them from the rank's token count with balanced routing ([`moe_alltoall`](crate::unison::op::moe_train::moe_alltoall));
+//! an inference deployment computes them from each rank's tokens and expert load and puts them in the batch.
 
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
@@ -16,7 +18,7 @@ use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
 
-/// 做 all-to-all 的 EP 组和路由规则。
+/// The EP group that does the all-to-all, and its routing rule.
 #[derive(Clone, Copy, Debug)]
 pub struct ExpertAlltoall {
     pub ep_size: u32,
@@ -25,8 +27,9 @@ pub struct ExpertAlltoall {
     pub fabric: Fabric,
 }
 
-/// dispatch 之前：每个 rank 数出发给各 rank 的行、建发送索引。各 rank 的缓冲按最忙的 rank 开，所以行数是 busiest_rank_rows。
-/// topk_ids: 各 rank 选中的专家。返回发送索引 [busiest_rank_rows, experts_per_token]（int32，借 Fp32 表示 4 字节）。
+/// Before dispatch: each rank counts the rows for every other rank and builds the send indices. Buffers are sized for the busiest
+/// rank, so the row count is busiest_rank_rows. topk_ids: the experts each rank selected. Returns the send indices
+/// [busiest_rank_rows, experts_per_token] (int32, held as Fp32 for their 4 bytes).
 pub fn moe_alltoall_prepare(name: &str, topk_ids: &[Tensor], busiest_rank_rows: RowCountSource, exchange: &ExpertAlltoall) -> Tensor {
     let op_description = MoeAlltoallPrepareOpDescription {
         config: MoeAlltoallPrepareKernelConfig {
@@ -44,7 +47,7 @@ pub fn moe_alltoall_prepare(name: &str, topk_ids: &[Tensor], busiest_rank_rows: 
     dsl::record_op(name, Box::new(op_description), topk_ids.to_vec(), vec![output], vec![])[0]
 }
 
-/// 传输本身。rows: 各 rank 要发的行（同宽）；返回一个 rank 收到的行 [最忙的接收方, 宽]。
+/// The transfer itself. rows: what each rank sends (equal widths). Returns the rows one rank receives [busiest receiver, width].
 pub fn moe_alltoall_with_rows(name: &str, rows: &[Tensor], send_indices: Tensor, direction: MoeAlltoallDirection, busiest_sender: RowCountSource, busiest_receiver: RowCountSource,
     exchange: &ExpertAlltoall) -> Tensor {
     let sent = dsl::tensor_info(rows[0]);
@@ -55,12 +58,12 @@ pub fn moe_alltoall_with_rows(name: &str, rows: &[Tensor], send_indices: Tensor,
     dsl::record_op(name, Box::new(op_description), inputs, vec![output], vec![])[0]
 }
 
-/// 线上的行数从哪来。
+/// Where the row counts on the wire come from.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum WireRows {
-    /// 各 rank 一样忙：本 rank 的行数 × 每行去几个不同的 rank，发送和接收相同。
+    /// All ranks equally busy: the rank's own rows × the distinct ranks each row goes to, the same for sending and receiving.
     Balanced { local_rows: RowCountSource, destinations_per_token: f64 },
-    /// 部署算好的最忙发送方和最忙接收方。
+    /// The busiest sender and busiest receiver, computed by the deployment.
     Busiest { sender: RowCountSource, receiver: RowCountSource },
 }
 

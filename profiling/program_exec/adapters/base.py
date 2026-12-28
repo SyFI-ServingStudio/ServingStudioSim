@@ -1,18 +1,18 @@
-"""每个 (kind, backend)，或复合 op 的一组 (kind, backend)，一个适配器：把 IR 绑定的张量接到
-``profiling/runners`` 已有的准备和发射代码上。
+"""One adapter per (kind, backend), or per tuple of them for a composite op. It connects the tensors
+the IR binds to the prepare and launch code already in ``profiling/runners``.
 
-适配器只认 kernel，不认模型：
+An adapter knows its kernel, never the model:
 
-- ``shapes(args)`` 是 args 决定的操作数 shape 和 dtype，不需要 torch，CPU 上就能和 IR 对；
-- ``prepare(torch, args)`` 用 runner 自己的函数造一整套操作数，返回 :class:`Launch`。它的
-  ``owned`` 是适配器造好、交给执行器保管的参数和请求状态；``run`` 只从 ``inputs`` 读 IR 绑定的
-  张量，其余用 runner 造的那份；
-- 一次调用发射多个 slot，或行为取决于批次（哪些行是 decode）的 op 覆盖 ``check_call`` 和
-  ``prepare_call``；
-- ``supplies`` 说明 IR 里没有、由适配器补的东西，执行器写进输出。
+- ``shapes(args)`` gives the operand shapes and dtypes that args imply, without torch, so the IR can
+  be checked on a CPU;
+- ``prepare(torch, args)`` builds all operands with the runner's own functions and returns a
+  :class:`Launch`. Its ``owned`` holds the parameters and request state the adapter built, for the
+  executor to keep. ``run`` takes IR-bound tensors from ``inputs`` and the rest from the runner;
+- an op whose call launches several slots, or depends on the batch (which rows are decode),
+  overrides ``check_call`` and ``prepare_call``;
+- ``supplies`` names what the adapter adds because the IR lacks it; it goes into the output.
 
-一个张量除了数据还可能带着 IR 没有的伴随数据（FP8 的 scale、状态池的索引），放在
-:attr:`Value.aux`。
+Companion data that the IR lacks (FP8 scales, state pool indices) is in :attr:`Value.aux`.
 """
 
 from __future__ import annotations
@@ -26,10 +26,10 @@ from profiling.program_exec.ir import Batch, Call, ProgramError, TensorSpec
 
 BF16, FP32, FP8 = DType.BF16.value, DType.FP32.value, DType.FP8_E4M3.value
 Shapes = dict[str, tuple[tuple[int, ...], str]]
-#: ``segment(name, launch)`` 执行一段发射并返回它的结果；计时器据此把 kernel 记到段上。段名见
-#: :meth:`~profiling.program_exec.ir.Call.slot_of`；其他名字是 IR 没有、但这条路径
-#: 真的会发射的 kernel。
-#: 一次执行里同一个段名只能用一次，段外不能有任何 GPU 发射。
+#: ``segment(name, launch)`` runs one set of launches and returns its result; the timer uses it to
+#: attribute kernels to segments. Names: :meth:`~profiling.program_exec.ir.Call.slot_of`; any other
+#: name is a kernel that the IR lacks but this path really launches. Each name is used once per
+#: execution, and nothing may launch on the GPU outside a segment.
 Segment = Callable[[str, Callable[[], Any]], Any]
 
 
@@ -37,13 +37,13 @@ Segment = Callable[[str, Callable[[], Any]], Any]
 class Value:
     tensor: Any
     aux: Mapping[str, Any] = field(default_factory=dict)
-    #: IR 看到的 shape，当 tensor 的布局不同（状态池多一个 NULL slot、权重打乱）时给。
+    #: The shape the IR sees, when tensor's layout differs (an extra NULL slot, shuffled weights).
     ir_shape: tuple[int, ...] | None = None
-    #: 最后一维分成几块、各自一个张量（kernel 分开输出）。这时 ``tensor`` 是第一块。
+    #: The last dimension split into separate kernel outputs; ``tensor`` is the first of them.
     pieces: tuple[Any, ...] | None = None
-    #: 只有 IR 那个张量的一部分时：是哪一部分。
+    #: Which part of the IR tensor this is, when it holds only a part.
     partial: str | None = None
-    #: 核对 NaN / Inf 时只看它，给混着别种字节（fp8 key 旁边的 UE8M0 scale）的 tensor。
+    #: Check only this for NaN / Inf, when tensor mixes in other bytes (UE8M0 scales by fp8 keys).
     checked: Any | None = None
 
     @property
@@ -59,7 +59,7 @@ class Value:
         return sum(piece.numel() for piece in self.pieces or (self.tensor,))
 
     def part(self, start: int, width: int) -> Value:
-        """最后一维的 [start, start + width)。"""
+        """[start, start + width) of the last dimension."""
         if self.pieces is None:
             return Value(self.tensor[..., start : start + width])
         offset = 0
@@ -72,25 +72,25 @@ class Value:
 
 @dataclass(frozen=True)
 class Launch:
-    #: inputs（按 IR 读操作数的名字）→ 输出（按写操作数的名字）。原地写的操作数也要返回。
-    #: 返回读操作数的名字会换掉那个张量的值，用来给它加伴随数据。
+    #: inputs (by the IR's read operand) → outputs (by written operand), in-place writes included.
+    #: Returning a read operand's name replaces that tensor's value, to add companion data.
     run: Callable[[Mapping[str, Value], Segment], dict[str, Value]]
     owned: Mapping[str, Value] = field(default_factory=dict)
-    #: 操作数是程序的输入端口时用的值，给不能随机填的张量；没给的端口是随机数。
+    #: Values for operands that are input ports and cannot be random; other ports get random data.
     port_values: Mapping[str, Value] = field(default_factory=dict)
-    #: IR 没有的状态（例如 MLA cache），执行器核对时一起看有没有 NaN / Inf。
+    #: State the IR lacks (such as the MLA cache), included in the executor's NaN / Inf check.
     watched: Mapping[str, Any] = field(default_factory=dict)
 
 
 class Addresses:
-    """静态地址执行时（``static_executor.py``）当前调用的输出和 workspace 放在哪。"""
+    """Static addresses of the current call's outputs and workspaces (``static_executor.py``)."""
 
     def output(self, operand: str, shape: Any, stride: Any, dtype: Any, part: str) -> Any:
-        """这个输出在静态地址上的视图。"""
+        """View of this output at its static address."""
         raise NotImplementedError
 
     def workspace(self, name: str) -> Any | None:
-        """这个调用声明的 workspace（uint8）；清单里没有这个名字时是 None。"""
+        """A workspace the call declares (uint8); None when the listing has no such name."""
         raise NotImplementedError
 
 
@@ -98,15 +98,16 @@ _addresses: Addresses | None = None
 
 
 def use_addresses(addresses: Addresses | None) -> None:
-    """之后的 ``run`` 都把输出写到 ``addresses`` 给的地方；None 恢复成各自分配。"""
+    """Later ``run`` calls write outputs where ``addresses`` says; None: each allocates its own."""
     global _addresses
     _addresses = addresses
 
 
 def output_buffer(operand: str, template: Any, part: str = "") -> Any:
-    """引擎里由调用者分配的输出：平时就是 ``template``，静态执行时是形状和 stride 相同的静态视图。
+    """An output that the engine's caller allocates: ``template``, or in a static run a static view
+    of the same shape and stride.
 
-    ``part`` 是伴随数据的名字（``Value.aux`` 的键）。
+    ``part`` names companion data (a key of ``Value.aux``).
     """
     if _addresses is None:
         return template
@@ -114,7 +115,7 @@ def output_buffer(operand: str, template: Any, part: str = "") -> Any:
 
 
 def output_address(operand: str, shape: Any, dtype: Any) -> Any | None:
-    """引擎函数自己分配输出、但也接受 ``out=`` 时用：静态执行时是连续的静态视图，平时是 None。"""
+    """For engine functions with ``out=``: contiguous static view, or None outside a static run."""
     if _addresses is None:
         return None
     stride = [1] * len(shape)
@@ -124,13 +125,13 @@ def output_address(operand: str, shape: Any, dtype: Any) -> Any | None:
 
 
 def workspace_buffer(name: str, template: Any = None) -> Any:
-    """调用者给的 workspace：静态执行时是声明的那块静态地址，否则是 ``template``。"""
+    """A workspace the caller gives: its declared address in a static run, else ``template``."""
     buffer = None if _addresses is None else _addresses.workspace(name)
     return template if buffer is None else buffer
 
 
 def only_launch(call: Call) -> Mapping[str, Any]:
-    """只有一个 slot、只发射一次的调用的参数。"""
+    """Args of a call with one slot that launches once."""
     if len(call.slots) != 1 or len(call.slots[0].launches) != 1 or call.slots[0].repeat != 1:
         raise ProgramError(f"{call.label}：这个适配器只支持一次发射")
     return call.slots[0].launches[0]
@@ -151,19 +152,19 @@ def check_shapes(expected: Shapes, operands: Mapping[str, TensorSpec]) -> None:
 class Adapter:
     kind: ClassVar[str]
     backend: ClassVar[str]
-    #: 复合 op：它的 slot 依次是哪些 (kind, backend)。空的就是 (kind, backend) 一个。
+    #: Composite op: the (kind, backend) of each slot in order. Empty means just (kind, backend).
     slots: ClassVar[tuple[tuple[str, str], ...]] = ()
     supplies: ClassVar[tuple[str, ...]] = ()
-    #: 和 IR 语义不同、但不影响能不能执行的地方。
+    #: Where it differs from the IR's meaning without affecting whether it can run.
     notes: ClassVar[tuple[str, ...]] = ()
-    #: 多个 kernel 重叠时按并集算时间的段；和注册的 runner 用的口径一致。
+    #: Segments timed as the union of overlapping kernels, as the registered runner does.
     interval_union: ClassVar[frozenset[str]] = frozenset()
-    #: 段 → 注册的 runner 只计名字含它的 kernel（``Timer.cupti`` 的 ``kernel_name``）；
-    #: 同段其他 kernel 另列。
+    #: Segment → the registered runner counts only kernels whose name contains this (``kernel_name``
+    #: of ``Timer.cupti``); the segment's other kernels are listed apart.
     counted_kernel: ClassVar[Mapping[str, str]] = {}
-    #: 同镜像孤立时间能不能用注册表里的 runner 量。
+    #: Whether a registered runner can measure the isolated time in the same image.
     registered: ClassVar[bool] = True
-    #: 各 rank 一起发射、互相等待的 kernel；孤立测量要另起一组进程。
+    #: Ranks launch it together and wait for each other; isolated runs need their own processes.
     collective: ClassVar[bool] = False
 
     @property

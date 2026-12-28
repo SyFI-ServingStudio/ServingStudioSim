@@ -1,26 +1,25 @@
-//! 读录制结果：一致性检查、每个程序的内存时间线、常驻账本。照 `unison-sketch/prototype` 的 `report.rs` 移植，
-//! 在 Sim 的 [`Recording`] 上工作；只移植原型已有的检查和账目。原型的 cost tree 打印没有移植：Sim 由
-//! [`CompiledProgram`](crate::unison::compile::CompiledProgram) 编出真正的 cost tree（`tree().describe()`）。
+//! Reads a recording: consistency checks, each program's memory timeline, and the resident account.
 //!
-//! 每迭代变化的维度（`RowCountSource`）在这里用一个具体的 [`IterationBatch`] 代入成字节数。
+//! Dimensions that change per iteration (`RowCountSource`) become bytes on one concrete [`IterationBatch`].
 //!
-//! 内存时间线（[`program_memory`]）的适用范围：它把程序的调用按录制顺序排成一条时间线，每个张量从写它的调用活到
-//! 最后一个读它的调用。这只对顺序程序成立，结果里的 [`MemoryAccuracy`] 写明是哪种：
-//! - 顺序程序（只有 op 调用、`dsl::in_layer`、`dsl::include_cost_if`，例如 llama3_dense_tp_train 的三个程序）：可靠；
-//! - 含 `dsl::when`：互斥分支的调用都排进时间线，两个分支的张量会同时计入（偏大）；
-//! - 含 `dsl::select`：汇合张量的存储只沿 when_true 一侧找（`Recording::storage_of`），when_false 一侧的张量在汇合之后
-//!   就不再被看作在用（偏小）；
-//! - 含 `dsl::per_rank` / `dsl::per_rank_with_local_batch`：各 rank 的调用排在同一条时间线上，结果不是任何一块 GPU
-//!   的内存。
+//! The memory timeline ([`program_memory`]) puts a program's calls in recording order; a tensor lives from the call that writes it to the
+//! last call that reads it. That only holds for sequential programs, and [`MemoryAccuracy`] in the result says which kind it is:
+//! - sequential (only op calls, `dsl::in_layer` and `dsl::include_cost_if`, such as the three programs of llama3_dense_tp_train):
+//!   reliable;
+//! - with `dsl::when`: the calls of exclusive branches are all on the timeline, so both branches' tensors count (too high);
+//! - with `dsl::select`: the join's storage is looked up only on the when_true side (`Recording::storage_of`), so the when_false tensor
+//!   no longer counts as in use after the join (too low);
+//! - with `dsl::per_rank` / `dsl::per_rank_with_local_batch`: all ranks' calls share one timeline, which is no single GPU's memory;
+//! - with `dsl::start_async`: calls on async streams sit between compute calls in recording order, and tensors alive at the same time as
+//!   compute are not added up (too low).
 //!
-//! - 含 `dsl::start_async`：async stream 上的调用按录制顺序排在计算中间，与计算同时活着的张量没有叠加（偏小）。
+//! Programs with any of the last four are marked approximate, with the reasons.
 //!
-//! 含后四种结构的程序标为近似，并列出原因。
-//!
-//! 按时间的内存账（[`scheduled_memory`]）用 [`CompiledProgram::schedule`](crate::unison::compile::CompiledProgram::schedule)
-//! 排出的时间：张量在生产它的调用开始时分配，在最后一个读或写它的调用（任一 stream）结束时释放，于是两条 stream 上同时
-//! 活着的张量正好叠加。不再依赖录制顺序，所以对只有顺序调用和 start_async / wait 的程序记为可靠；PyTorch caching
-//! allocator 的碎片和按 stream 分池（`record_stream`）不计。
+//! The account by time ([`scheduled_memory`]) uses the times of
+//! [`CompiledProgram::schedule`](crate::unison::compile::CompiledProgram::schedule): a tensor is allocated when the call that produces it
+//! starts and freed when the last call that reads or writes it ends, on any stream. Tensors alive on two streams at once therefore add
+//! up, and a program with only sequential calls and start_async / wait is reliable. Fragmentation of the PyTorch caching allocator and
+//! its pools per stream (`record_stream`) are not counted.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -49,9 +48,9 @@ fn known_bytes<'a>(recording: &Recording, storages: impl Iterator<Item = &'a Ten
     (bytes, unknown)
 }
 
-// ───────────────────────── 程序之间的关系 ─────────────────────────
+// ───────────────────────── Relations between programs ─────────────────────────
 
-/// 一个程序输出端口里的张量（按底层存储）。port 为 None 时取全部端口。
+/// The tensors in a program's output ports, by storage. All ports when port is None.
 fn output_storages(recording: &Recording, program: usize, port: Option<&str>) -> HashSet<Tensor> {
     recording.programs[program]
         .output_ports
@@ -61,7 +60,7 @@ fn output_storages(recording: &Recording, program: usize, port: Option<&str>) ->
         .collect()
 }
 
-/// 这个程序读了哪个程序的 stash：那个程序就是它的 forward。不读 stash 的程序（forward、optimizer）返回 None。
+/// The program whose stash this one reads, which is its forward. None for one that reads no stash (forward, optimizer).
 fn forward_of(recording: &Recording, program: usize) -> Option<usize> {
     let read: HashSet<Tensor> = recording.calls.iter().filter(|call| call.program_index == program)
         .flat_map(|call| call.reads.iter().map(|read| recording.storage_of(*read))).collect();
@@ -69,7 +68,7 @@ fn forward_of(recording: &Recording, program: usize) -> Option<usize> {
         .find(|other| *other != program && !output_storages(recording, *other, Some("stash")).is_disjoint(&read))
 }
 
-// ───────────────────────── 一致性检查 ─────────────────────────
+// ───────────────────────── Consistency checks ─────────────────────────
 
 pub struct CheckResult {
     pub errors: Vec<String>,
@@ -82,7 +81,8 @@ pub fn check(recording: &Recording) -> CheckResult {
     let mut read_storages: HashSet<Tensor> = HashSet::new();
     let mut read_by_other_program: HashSet<Tensor> = HashSet::new();
 
-    // 一个程序只能通过输出端口拿到别的程序的张量。常驻的张量（参数、梯度缓冲、optimizer 状态）不属于任何程序，谁都能读。
+    // A program gets another program's tensors only through output ports. Resident tensors (parameters, gradient buffers, optimizer
+    // state) belong to no program and anyone may read them.
     for call in &recording.calls {
         for read in &call.reads {
             let storage = recording.storage_of(*read);
@@ -100,8 +100,9 @@ pub fn check(recording: &Recording) -> CheckResult {
         }
     }
 
-    // 每个 backward 程序对它的参数各写一次梯度：它的 forward 读到的每个参数，在这个 backward 里恰有一次
-    // "由梯度算出参数梯度"的写入（读了梯度、写了梯度缓冲）。梯度通信只在缓冲上原地搬运，不算。
+    // A backward writes each parameter's gradient once: every parameter its forward reads has exactly one write in it that turns
+    // gradients into a parameter gradient (reads a gradient, writes the buffer). Gradient communication only moves the buffer in place
+    // and does not count.
     for backward in 0..recording.programs.len() {
         let Some(forward) = forward_of(recording, backward) else { continue };
         let parameters: BTreeSet<Tensor> = recording.calls.iter().filter(|call| call.program_index == forward)
@@ -125,10 +126,10 @@ pub fn check(recording: &Recording) -> CheckResult {
         }
     }
 
-    // 有梯度输入却没读任何 forward 的 stash：它不会被认作 backward，上面的梯度写入检查就漏了它。
-    // 自己带着 forward 的程序（一个 step 里多个 micro-batch 的 forward + backward，例如 GLM 训练的 train_step：
-    // 有不读梯度、只读参数的调用）不报：它的梯度来自它自己的 forward，不需要 stash。上面的逐参数梯度写入检查不覆盖
-    // 这种程序（由单独的 forward / backward 程序覆盖）。
+    // A program with gradient inputs that reads no forward's stash would not be recognized as a backward, and the check above would miss
+    // it. A program that contains its own forward (forward + backward of several micro-batches, as in GLM's train_step: it has calls that
+    // read parameters but no gradient) is fine: its gradients come from that forward. The per-parameter check does not cover such a
+    // program; the separate forward / backward programs do.
     for program in 0..recording.programs.len() {
         let has_gradient_port = recording.tensors.iter()
             .any(|value| value.program_index == Some(program) && value.kind == TensorKind::InputPort && value.is_gradient);
@@ -141,7 +142,7 @@ pub fn check(recording: &Recording) -> CheckResult {
         }
     }
 
-    // 算出来却没人用的梯度。
+    // Gradients computed and never used.
     let all_outputs: HashSet<Tensor> = (0..recording.programs.len()).flat_map(|program| output_storages(recording, program, None)).collect();
     for (index, value) in recording.tensors.iter().enumerate() {
         let id = Tensor(index);
@@ -152,17 +153,18 @@ pub fn check(recording: &Recording) -> CheckResult {
         }
     }
 
-    // 异步 stream：默认 stream 上的调用读了 async 调用写的张量，而它之前没有 wait 那个 handle → 竞争（CUDA 里两条 stream
-    // 之间没有同步）。反过来 async 调用读默认 stream 的张量不需要 wait：它读的是发出点之前已经写好的张量。
-    // 等到一个 handle 也等到了同一条 stream 上更早发出的 handle（stream 内按顺序执行）。没有调用的 handle（例如组只有
-    // 一个 rank、通信没有发射）不算发出。程序结束时还没 wait 的 handle 记一条警告（下一个程序看不到这段通信是否结束）。
+    // Async streams: a call on the default stream that reads what an async call wrote, without an earlier wait for that handle, is a race
+    // (CUDA does not synchronize two streams). An async call reading the default stream's tensors needs no wait: they were written before
+    // it started. Waiting for a handle also covers the earlier handles of its stream, which runs in order. A handle without calls (such
+    // as a group of one rank, where no communication launches) does not count as started. A handle not awaited by the end of the program
+    // is a warning: the next program cannot tell whether it is done.
     for program in 0..recording.programs.len() {
         let mut pending_writer: HashMap<Tensor, (usize, String)> = HashMap::new();
         let mut waited: HashSet<usize> = HashSet::new();
         let mut issued: Vec<(usize, String)> = Vec::new();
         for call in recording.calls.iter().filter(|call| call.program_index == program) {
             if let CallKind::Wait { handle_id } = call.kind {
-                // 同一条 stream 上的调用按发出顺序执行：等到一个 handle，也就等到了这条 stream 上更早发出的 handle。
+                // A stream runs in the order of the starts, so waiting for a handle also waits for the earlier ones on its stream.
                 if let Some((_, stream)) = issued.iter().find(|(issued_id, _)| *issued_id == handle_id) {
                     let stream = stream.clone();
                     waited.extend(issued.iter().filter(|(issued_id, issued_stream)| *issued_id <= handle_id && *issued_stream == stream)
@@ -201,7 +203,7 @@ pub fn check(recording: &Recording) -> CheckResult {
         }
     }
 
-    // stash 里没被读的张量。
+    // Stashed tensors that nobody reads.
     for program in 0..recording.programs.len() {
         for storage in output_storages(recording, program, Some("stash")) {
             if !read_by_other_program.contains(&storage) {
@@ -212,7 +214,7 @@ pub fn check(recording: &Recording) -> CheckResult {
     CheckResult { errors, warnings }
 }
 
-/// 调用的名字带层号（不带程序名）。
+/// The call's name with its layer number, without the program's name.
 pub fn describe_call_name(call: &RecordedCall) -> String {
     let in_layer = match call.layer_index {
         Some(layer) => format!("layers.{layer}.{}", call.name),
@@ -224,7 +226,7 @@ pub fn describe_call_name(call: &RecordedCall) -> String {
     }
 }
 
-// ───────────────────────── 内存 ─────────────────────────
+// ───────────────────────── Memory ─────────────────────────
 
 pub fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 20) as f64
@@ -233,12 +235,12 @@ pub fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
 
-/// 内存时间线对这个程序是否可靠（规则见模块注释）。
+/// Whether the memory timeline is reliable for this program (the rules are in the module comment).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MemoryAccuracy {
-    /// 顺序程序：录制顺序就是执行顺序，峰值可靠。
+    /// Sequential: recording order is execution order, and the peak is reliable.
     Reliable,
-    /// 程序里有时间线没建模的结构，峰值只是近似。每条原因说明一种结构和它怎么偏。
+    /// The program has structures the timeline does not model. Each reason names one and how it is off.
     Approximate { reasons: Vec<String> },
 }
 
@@ -251,7 +253,7 @@ impl fmt::Display for MemoryAccuracy {
     }
 }
 
-/// 看程序里有没有时间线没建模的结构：`dsl::when`、`dsl::select`、`dsl::per_rank`、`dsl::start_async`。
+/// Looks for structures the timeline does not model: `dsl::when`, `dsl::select`, `dsl::per_rank`, `dsl::start_async`.
 pub fn memory_accuracy(recording: &Recording, program: usize) -> MemoryAccuracy {
     let calls: Vec<_> = recording.calls.iter().filter(|call| call.program_index == program).collect();
     let has_when = calls.iter().any(|call| !call.predicates.is_empty());
@@ -276,8 +278,8 @@ pub fn memory_accuracy(recording: &Recording, program: usize) -> MemoryAccuracy 
     if reasons.is_empty() { MemoryAccuracy::Reliable } else { MemoryAccuracy::Approximate { reasons } }
 }
 
-/// 按时间的内存账对这个程序是否可靠：不再依赖录制顺序，async 的原因不适用；`dsl::when`、`dsl::select`、
-/// `dsl::per_rank`（各 rank 的张量叠在一起）与顺序无关，原因照旧。
+/// Whether the account by time is reliable. It does not depend on recording order, so the async reason does not apply; those for
+/// `dsl::when`, `dsl::select` and `dsl::per_rank` (the ranks' tensors pile up) have nothing to do with order and stay.
 fn scheduled_memory_accuracy(recording: &Recording, program: usize) -> MemoryAccuracy {
     match memory_accuracy(recording, program) {
         MemoryAccuracy::Reliable => MemoryAccuracy::Reliable,
@@ -304,7 +306,7 @@ impl MemoryAccuracy {
     }
 }
 
-/// 这个张量本身或它底下的某层视图是不是 select 的汇合张量。
+/// Whether this tensor, or a view underneath it, is the join of a select.
 fn passes_through_select(recording: &Recording, id: Tensor) -> bool {
     match &recording.tensor_info(id).view {
         None => false,
@@ -314,26 +316,26 @@ fn passes_through_select(recording: &Recording, id: Tensor) -> bool {
 }
 
 pub struct ProgramMemory {
-    /// 这个结果是否可靠：程序含 when / select / per_rank / start_async 时是近似，原因列在里面。
+    /// Whether the result is reliable: approximate, with reasons, if the program has when / select / per_rank / start_async.
     pub accuracy: MemoryAccuracy,
     pub peak: u64,
-    /// 峰值所在调用在 `recording.calls` 里的下标。
+    /// The call at the peak, an index into `recording.calls`.
     pub peak_call: usize,
-    /// 峰值时刻在用的存储，(名字, 字节, 是否来自别的程序)。
+    /// Storage in use at the peak: (name, bytes, whether it comes from another program).
     pub live_at_peak: Vec<(String, u64, bool)>,
 }
 
-/// 一个程序自己的时间线：本程序分配的张量在写它的调用处分配，在最后一个读它（或读它的视图）的调用之后释放；
-/// 交给后续程序的张量活到程序结束；从别的程序来的张量（stash、端口）从开始活到最后一次读。常驻的张量不在这里算。
-/// 只对顺序程序可靠，见模块注释和结果里的 `accuracy`。
+/// One program's own timeline. A tensor it allocates lives from the call that writes it to the last call that reads it or a view of it;
+/// one handed to later programs lives to the end; one from another program (stash, port) from the start to its last read. Resident
+/// tensors are not counted. Reliable only for sequential programs: see the module comment and `accuracy` in the result.
 pub fn program_memory(recording: &Recording, program: usize, batch: &IterationBatch) -> ProgramMemory {
     let timeline = usage_timeline(recording, program, batch);
     let (peak_position, _) = timeline.usage.iter().copied().enumerate().max_by_key(|(_, bytes)| *bytes).unwrap();
     memory_at(recording, program, &timeline, peak_position)
 }
 
-/// 同 [`program_memory`] 的时间线，但峰值只在第 layer_index 层的调用里找（例如看 FSDP prefetch 时层内同时活着几层的完整权重；
-/// 整个程序的峰值可能在层外，例如 lm_head 的 logits）。
+/// [`program_memory`] with the peak only among the calls of layer layer_index, for example to see how many layers' full weights are alive
+/// with FSDP prefetch. The whole program's peak may be outside the layers, such as at lm_head's logits.
 pub fn layer_memory(recording: &Recording, program: usize, layer_index: usize, batch: &IterationBatch) -> ProgramMemory {
     let timeline = usage_timeline(recording, program, batch);
     let (peak_position, _) = timeline.usage.iter().copied().enumerate()
@@ -343,7 +345,7 @@ pub fn layer_memory(recording: &Recording, program: usize, layer_index: usize, b
     memory_at(recording, program, &timeline, peak_position)
 }
 
-/// 调用 call_index（`recording.calls` 的下标）处在用的存储，(名字, 字节, 是否来自别的程序)，按字节从大到小。
+/// Storage in use at call call_index (an index into `recording.calls`): (name, bytes, whether from another program), largest first.
 pub fn live_at_call(recording: &Recording, program: usize, call_index: usize, batch: &IterationBatch) -> Vec<(String, u64, bool)> {
     let timeline = usage_timeline(recording, program, batch);
     let position = timeline.calls.iter().position(|index| *index == call_index).expect("调用不在这个程序里");
@@ -351,14 +353,14 @@ pub fn live_at_call(recording: &Recording, program: usize, call_index: usize, ba
 }
 
 struct UsageTimeline {
-    /// 本程序的调用在 `recording.calls` 里的下标，按录制顺序。
+    /// This program's calls, as indices into `recording.calls`, in recording order.
     calls: Vec<usize>,
     start: HashMap<Tensor, usize>,
     end: HashMap<Tensor, usize>,
     bytes: HashMap<Tensor, u64>,
-    /// 行数不知道的张量，不在上面三张表里。
+    /// Tensors with an unknown row count; not in the three tables above.
     unknown: Vec<String>,
-    /// 每个调用处在用的字节。
+    /// Bytes in use at each call.
     usage: Vec<u64>,
 }
 
@@ -464,27 +466,28 @@ fn memory_at(recording: &Recording, program: usize, timeline: &UsageTimeline, po
     ProgramMemory { accuracy: memory_accuracy(recording, program).with_unknown_sizes(&timeline.unknown), peak: timeline.usage[position], peak_call: timeline.calls[position], live_at_peak: live }
 }
 
-// ───────────────────────── 按时间的内存账 ─────────────────────────
+// ───────────────────────── Memory by time ─────────────────────────
 
-/// 按时间的内存峰值。
+/// The memory peak by time.
 pub struct ScheduledMemory {
-    /// 由 schedule 得出：可靠（`dsl::when` / `dsl::select` 的原因照旧）。
+    /// From the schedule: reliable, except for the reasons of `dsl::when` / `dsl::select`.
     pub accuracy: MemoryAccuracy,
     pub peak: u64,
     pub peak_time_ms: f64,
-    /// 峰值时刻在跑的调用（优先默认 stream；`recording.calls` 的下标）。
+    /// The call running at the peak (the default stream's if there is one), an index into `recording.calls`.
     pub peak_call: usize,
-    /// 峰值时刻在用的存储，(名字, 字节, 是否来自别的程序)，按字节从大到小（同 [`live_at_call`]）。
+    /// Storage in use at the peak: (name, bytes, whether from another program), largest first, as in [`live_at_call`].
     pub live_at_peak: Vec<(String, u64, bool)>,
 }
 
-/// 每块存储的 [分配时刻, 释放时刻]：本程序写的张量在第一个写它的调用开始时分配；从别的程序来的张量（stash、端口）从
-/// 程序开始就在；最后一个读或写它的调用（任一 stream）结束时释放；交给后续程序的张量活到程序结束。常驻的张量不在这里算。
+/// When each storage is allocated and freed. One this program writes is allocated when its first writer starts; one from another program
+/// (stash, port) is there from the start. It is freed when the last call that reads or writes it ends, on any stream; one handed to later
+/// programs lives to the end. Resident tensors are not counted.
 struct ScheduledLifetimes {
     start: HashMap<Tensor, f64>,
     end: HashMap<Tensor, f64>,
     bytes: HashMap<Tensor, u64>,
-    /// 行数不知道的张量，不在上面三张表里。
+    /// Tensors with an unknown row count; not in the three tables above.
     unknown: Vec<String>,
 }
 
@@ -525,14 +528,14 @@ fn scheduled_lifetimes(recording: &Recording, program: usize, batch: &IterationB
     ScheduledLifetimes { start, end, bytes, unknown }
 }
 
-/// 整个程序按时间的内存峰值。
+/// The memory peak by time of a whole program.
 pub fn scheduled_memory(recording: &Recording, program: usize, batch: &IterationBatch, schedule: &ScheduleResult) -> ScheduledMemory {
     scheduled_peak(recording, program, batch, schedule, (f64::NEG_INFINITY, f64::INFINITY))
 }
 
-/// 同 [`scheduled_memory`]，但峰值只在第 layer_index 层（train_step 里还要是第 micro_batch_index 个 micro-batch；不在
-/// micro-batch 里的程序传 None）在默认 stream 上的调用从开始到结束的时间段里找（这层发出的通信可能排队到很久以后，不算进
-/// 时间段）。
+/// [`scheduled_memory`] with the peak only while layer layer_index has calls on the default stream, from the first start to the last end
+/// (communication it starts may queue until much later and does not extend this). In a train_step the calls must also be in micro-batch
+/// micro_batch_index; None for a program without micro-batches.
 pub fn scheduled_layer_memory(recording: &Recording, program: usize, micro_batch_index: Option<usize>, layer_index: usize, batch: &IterationBatch,
     schedule: &ScheduleResult) -> ScheduledMemory {
     let layer_calls: Vec<_> = schedule.calls.iter()
@@ -547,14 +550,15 @@ pub fn scheduled_layer_memory(recording: &Recording, program: usize, micro_batch
     scheduled_peak(recording, program, batch, schedule, (window_start, window_end))
 }
 
-/// 同 [`scheduled_memory`]，但峰值只在 [start_ms, end_ms) 里找（例如分块 cross entropy 那一段）。
+/// [`scheduled_memory`] with the peak only in [start_ms, end_ms), such as the stretch of the chunked cross entropy.
 pub fn scheduled_memory_in_window(recording: &Recording, program: usize, batch: &IterationBatch, schedule: &ScheduleResult, start_ms: f64, end_ms: f64)
     -> ScheduledMemory {
     scheduled_peak(recording, program, batch, schedule, (start_ms, end_ms))
 }
 
-/// 扫一遍分配 / 释放事件，在 window 里找峰值。同一时刻先释放（区间 [分配, 释放) 在这一刻结束的），再分配，再看峰值，
-/// 最后释放零长度的张量（生产和最后一次使用都是零时长调用的张量，只在这一刻计入）。
+/// Goes through the allocations and frees and finds the peak in window. At one moment, first the frees (of [allocated, freed) intervals
+/// that end there), then the allocations, then the peak is read, and last the zero-length tensors are freed (produced and last used by
+/// zero-length calls, they count only at that moment).
 fn scheduled_peak(recording: &Recording, program: usize, batch: &IterationBatch, schedule: &ScheduleResult, window: (f64, f64)) -> ScheduledMemory {
     const FREE: u8 = 0;
     const ALLOCATE: u8 = 1;
@@ -590,7 +594,7 @@ fn scheduled_peak(recording: &Recording, program: usize, batch: &IterationBatch,
             position += 1;
         }
     }
-    // 窗口里没有任何分配事件：取窗口开始时的占用。
+    // No allocation event in the window: take the usage at its start.
     let peak_time_ms = peak_time_ms.unwrap_or(window.0.max(0.0));
     let mut live_at_peak: Vec<(String, u64, bool)> = lifetimes.start.iter()
         .filter(|(storage, value_start)| {
@@ -613,9 +617,10 @@ fn scheduled_peak(recording: &Recording, program: usize, batch: &IterationBatch,
     ScheduledMemory { accuracy: scheduled_memory_accuracy(recording, program).with_unknown_sizes(&lifetimes.unknown), peak, peak_time_ms, peak_call, live_at_peak }
 }
 
-/// 按时间的激活内存曲线（时间线的 counter 用）：每个有分配 / 释放的时刻之后的占用（字节），按时间排。常驻的张量不在里面。
-/// 规则同 [`scheduled_memory`]：同一时刻先释放、再分配，记一个点；零长度的张量（只在这一刻活着）释放之后再记一个点。
-/// 行数不知道的张量不在曲线里，[`scheduled_memory`] 的 accuracy 列出它们。
+/// Activation memory over time, for the timeline's counter: bytes in use after each moment with an allocation or a free, in time order,
+/// without resident tensors. Same rules as [`scheduled_memory`]: frees, then allocations, then a point; freeing zero-length tensors
+/// (alive only at that moment) adds another point. Tensors with an unknown row count are missing here; the accuracy of
+/// [`scheduled_memory`] lists them.
 pub fn scheduled_memory_curve(recording: &Recording, program: usize, batch: &IterationBatch, schedule: &ScheduleResult) -> Vec<(f64, u64)> {
     const FREE: u8 = 0;
     const ALLOCATE: u8 = 1;
@@ -655,7 +660,7 @@ pub fn scheduled_memory_curve(recording: &Recording, program: usize, batch: &Ite
     curve
 }
 
-/// 一组张量实际占用的存储字节（视图按底层存储算，同一存储只算一次）。有一个行数不知道就是 None。
+/// Storage bytes of a group of tensors (views count as their storage, each storage once). None if any row count is unknown.
 pub fn storage_bytes(recording: &Recording, values: &[Tensor], batch: &IterationBatch) -> Option<u64> {
     let storages: BTreeSet<Tensor> = values.iter().map(|value| recording.storage_of(*value)).collect();
     storages.iter().map(|storage| value_bytes(recording.tensor_info(*storage), batch)).sum()
@@ -670,7 +675,7 @@ fn mib_or_unknown(bytes: Option<u64>) -> String {
     bytes.map_or_else(|| "未知".to_string(), |bytes| format!("{:.2}", mib(bytes)))
 }
 
-/// 某层 stash 的明细：每块存储、字节、backward 里第一个读它的调用。
+/// A layer's stash in detail: each storage, its bytes, and the first call of the backward that reads it.
 pub fn print_layer_stash(recording: &Recording, values: &[Tensor], backward_program: usize, batch: &IterationBatch) {
     let mut seen = BTreeSet::new();
     for value in values {
@@ -692,7 +697,8 @@ pub fn print_layer_stash(recording: &Recording, values: &[Tensor], backward_prog
     println!("    {:<30} {:>27} MiB", "合计", mib_or_unknown(storage_bytes(recording, values, batch)));
 }
 
-/// 常驻字节 [参数, 梯度缓冲, optimizer 状态]：这组程序读写到的（按各自实际 shape，切分后的只算本 rank 那一片）。
+/// Resident bytes [parameters, gradient buffers, optimizer state] these programs read or write, in actual shapes (only this rank's
+/// shard).
 pub fn resident_bytes(recording: &Recording, programs: &[usize]) -> [u64; 3] {
     let resident: BTreeSet<Tensor> = recording.calls.iter().filter(|call| programs.contains(&call.program_index))
         .flat_map(|call| call.reads.iter().chain(&call.writes).copied()).collect();
@@ -710,7 +716,7 @@ pub fn resident_bytes(recording: &Recording, programs: &[usize]) -> [u64; 3] {
     totals
 }
 
-/// 参数个数：被这组程序读到的参数。
+/// How many parameters these programs read.
 pub fn parameter_count(recording: &Recording, programs: &[usize]) -> u64 {
     let parameters: BTreeSet<Tensor> = recording.calls.iter()
         .filter(|call| programs.contains(&call.program_index))
@@ -720,7 +726,7 @@ pub fn parameter_count(recording: &Recording, programs: &[usize]) -> u64 {
     parameters.iter().map(|parameter| recording.tensor_info(*parameter).fixed_element_count()).sum()
 }
 
-/// 原型的一致性检查测试：一个迷你层 input → rms_norm → gemm，backward 由测试写，有的故意写错。
+/// Consistency checks on a tiny layer, input → rms_norm → gemm; each test writes the backward, some wrong on purpose.
 #[cfg(test)]
 mod tests {
     use super::check;
@@ -813,7 +819,7 @@ mod tests {
         let errors = errors_of(|tiny, output_grad| {
             let normed_grad = dgrad(tiny, output_grad);
             wgrad(tiny, output_grad);
-            norm_backward(tiny, normed_grad); // 算了输入梯度却没交出去
+            norm_backward(tiny, normed_grad); // computes the input gradient but does not hand it on
         });
         assert!(errors.iter().any(|error| error.contains("没有被任何调用读到")), "{errors:?}");
     }
@@ -830,7 +836,7 @@ mod tests {
         assert!(errors.iter().any(|error| error.contains("不在那个程序的输出端口里")), "{errors:?}");
     }
 
-    // ───── 异步 stream：漏 wait 和按时间的内存账 ─────
+    // ───── Async streams: missing waits and memory by time ─────
 
     use super::{program_memory, scheduled_memory, MemoryAccuracy};
     use crate::timing::kernels::{ElementwiseSpec, SingleGemmSpec};
@@ -839,7 +845,7 @@ mod tests {
     use crate::unison::compile::{CompiledProgram, LayerFolding};
     use crate::unison::dsl::{AsyncStream, Recording};
 
-    /// async stream 上算 communicated，默认 stream 上算 computed，再把两者合起来。wait_before_use 为假时漏了 wait。
+    /// communicated on an async stream, computed on the default stream, then combined. Without wait_before_use the wait is missing.
     #[program("forward")]
     fn async_combine(wait_before_use: bool) {
         let input = dsl::input_port("input", rows_by(128), DType::Bf16, false);
@@ -865,7 +871,7 @@ mod tests {
         assert!(result.errors.is_empty() && result.warnings.is_empty(), "{:?} {:?}", result.errors, result.warnings);
     }
 
-    /// 两条 stream 各算两步：async 上 first → second，默认 stream 上 first → second，最后 wait。
+    /// Two streams of two steps each: first → second on the async one, first → second on the default one, then the wait.
     #[program("forward")]
     fn two_streams() {
         let input = dsl::input_port("input", rows_by(128), DType::Bf16, false);
@@ -895,14 +901,14 @@ mod tests {
         let schedule = compiled.schedule_from_slots(&vec![unit; compiled.n_slots()]);
         let batch = IterationBatch { token_count: 16, padded_token_count: 16, request_count: 1, ..Default::default() };
         let tokens = 16u64;
-        // 每 token：input 128·2 = 256 字节，每个 gemm 输出 1024·2 = 2048 字节。
-        // 按录制顺序：async 的两步排在前面，communication.first 的输出在 compute.first 之前就释放，峰值在 compute.second：
-        // communication.second + compute.first + compute.second = 3·2048。
+        // Per token: input 128·2 = 256 bytes, each gemm output 1024·2 = 2048 bytes. In recording order the two async steps come first,
+        // communication.first's output is freed before compute.first, and the peak is at compute.second: communication.second +
+        // compute.first + compute.second = 3·2048.
         let sequential = program_memory(&recording, 0, &batch);
         assert_eq!(sequential.peak, 3 * 2048 * tokens);
         assert!(matches!(&sequential.accuracy, MemoryAccuracy::Approximate { reasons } if reasons.iter().any(|reason| reason.contains("start_async"))));
-        // 按时间（每步 1 ms）：t = 1 时两条 stream 的 first 输出（各被自己的 second 读到 t = 2）和两个 second 的输出同时活着，
-        // 正好比按顺序多出 async 一侧的 first：4·2048。
+        // By time (1 ms a step): at t = 1 both streams' first outputs (each read by its second until t = 2) and both second outputs are
+        // alive, one async first more than in recording order: 4·2048.
         let scheduled = scheduled_memory(&recording, 0, &batch, &schedule);
         assert_eq!(scheduled.peak, 4 * 2048 * tokens);
         assert!(scheduled.peak >= sequential.peak);
@@ -911,9 +917,9 @@ mod tests {
         let names: Vec<&str> = scheduled.live_at_peak.iter().map(|(name, _, _)| name.as_str()).collect();
         assert_eq!(names.len(), 4);
         assert!(names.contains(&"communication.first.output") && names.contains(&"compute.first.output"), "{names:?}");
-        // 通信很慢（每步 10 ms）：t = 1 时 input（还被 communication.first 读着，到 t = 10）、communication.first 的输出、
-        // compute.first 的输出（被 compute.second 读到 t = 2）和 compute.second 的输出同时活着：256 + 3·2048。默认 stream 在
-        // t = 2 算完，wait 空等到 t = 20。
+        // Slow communication (10 ms a step): at t = 1 input (read by communication.first until t = 10), communication.first's output,
+        // compute.first's output (read by compute.second until t = 2) and compute.second's output are alive: 256 + 3·2048. The default
+        // stream finishes computing at t = 2 and waits idle until t = 20.
         let mut slow = vec![unit; compiled.n_slots()];
         for (slot, metrics) in compiled.tree().slots.iter().zip(slow.iter_mut()) {
             if slot.name.contains("communication") {

@@ -1,11 +1,11 @@
-//! MiniMax 官方（MSA）的两张 decode 图，一台八卡机，对应原 arch 的 `minimax_m4_official`：
+//! MiniMax's two official decode graphs (MSA nv_dev) on one eight-GPU B300 node, priced from launches measured inside those graphs:
 //!
-//! - DCP8：一个请求，target 的 K 和 index key 按序列切到八个 rank；draft 在 verify 之后跑；
-//! - TP7-batch：最多 max_requests 个请求，rank 0 只做 index，rank 1..8 做 attention；draft 在 verify 之前跑，一个请求和多个请求走
-//!   两张不同的 draft 图。
+//! - DCP8: one request; the target's K and index keys are split by sequence over the eight ranks; the draft runs after verify;
+//! - TP7-batch: up to max_requests requests; rank 0 only does the index, ranks 1..8 the attention; the draft runs before verify, through
+//!   one draft graph for a single request and another for several.
 //!
-//! 每个 rank 跑自己的整张图，墙钟是最慢的 rank：rank 区域盖住全部层，所以层不写成 `dsl::in_layer`，连续相同的层用 [`op::repeat`]。
-//! 发射的种类和顺序、config、规则都照搬原 arch；读配置、KV 和权重的布局直接用它的函数。
+//! Every rank runs its own whole graph and wall time is the slowest rank's. The rank region therefore spans all layers, so layers are not
+//! `dsl::in_layer`; runs of equal layers use [`op::repeat`].
 
 pub mod config;
 pub mod kv;
@@ -37,12 +37,12 @@ use crate::unison::model::minimax_m4::official::target_attention::{
     OfficialTargetAttentionTpWorklet, OfficialTargetAttentionTpWorkletConfig, official_target_ia_roles,
 };
 
-// ───────────────────────── 引擎规则 ─────────────────────────
+// ───────────────────────── Engine rules ─────────────────────────
 
-/// 两张 draft 图各自的批次：这一步不走的那张没有请求。
+/// One batch for each draft graph: the graph that does not run in this step has no requests.
 const SINGLE_REQUEST_DRAFT: &str = "single_request_draft";
 const BATCHED_DRAFT: &str = "batched_draft";
-/// draft 批次里：commit 退役的行、窗口裁过的上下文，都是全部请求之和。
+/// In a draft batch: the rows retired by the commit and the contexts after window clipping, each summed over all requests.
 const RETIRED_ROWS: RowCountSource = RowCountSource::Named("retired_rows");
 const DRAFT_CONTEXT: RowCountSource = RowCountSource::Named("draft_context");
 /// Row counts the batches built here give (some only the named batch they are counted on).
@@ -56,12 +56,12 @@ struct BatchRules {
     max_requests: u32,
     verify_rows: u32,
     draft_rows: u32,
-    /// draft 的滑窗里除去它自己的行。
+    /// The draft's sliding window minus its own rows.
     draft_context_limit: u32,
 }
 
 impl BatchRules {
-    /// 拒绝的输入与原 arch 的 `check_input` 相同。批次里每个请求的 kv_len 是这一步之前已有的上下文。
+    /// Each request's kv_len in the batch is the context it had before this step.
     fn iteration(&self, input: &SpeculativeArchInput) -> Result<IterationBatch, String> {
         let [group] = input.groups.as_slice() else {
             return Err("an official MSA plan is one eight-rank group".into());
@@ -85,7 +85,7 @@ impl BatchRules {
         if let Some(request) = requests.iter().find(|request| request.history > self.max_context) {
             return Err(format!("history {} exceeds the plan's {}-token context", request.history, self.max_context));
         }
-        // DCP8 的 draft 在 verify 之后跑，看到的是这一步刚接受的行；TP7 的在之前跑，看到的是上一步的。
+        // DCP8's draft runs after verify and sees the rows this step accepted; TP7's runs before it and sees those of the previous step.
         let after_verify = self.stack == OfficialStack::Dcp8;
         let retired_rows = requests.iter().map(|request| if after_verify { request.committed } else { request.previous_commit }).sum();
         let draft_context = requests.iter()
@@ -109,9 +109,9 @@ impl BatchRules {
     }
 }
 
-// ───────────────────────── 网络 ─────────────────────────
+// ───────────────────────── Network ─────────────────────────
 
-/// 一段 hidden states 或 token id：[批次的行, width]。token id 是 int64，两个 4 字节的列。
+/// Hidden states or token ids: [the batch's rows, width]. A token id is int64, two 4-byte columns.
 fn rows_of(width: Dim) -> Vec<Extent> {
     vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(width)]
 }
@@ -120,7 +120,7 @@ fn token_ids() -> Vec<Extent> {
     rows_of(Dim::lit(2))
 }
 
-/// 一个 rank 上的整张图。
+/// The whole graph of one rank.
 struct RankGraph<'a> {
     config: &'a ModelConfig,
     rank: u32,
@@ -140,7 +140,7 @@ impl RankGraph<'_> {
         let request_tokens = dsl::input_port("request_tokens", token_ids(), DType::Fp32, false);
         let proposals = if self.is_dcp() { vec![] } else { self.draft_before_verify() };
         let hidden = self.embed(request_tokens, proposals);
-        // indexer 给每行选的块；TP7 里由 rank 0 的发射送到各 attention rank。
+        // The blocks the indexer selects for each row; in TP7 a launch on rank 0 sends them to the attention ranks.
         let selected_blocks = dsl::uninitialized_activation("selected_blocks", rows_of(Dim::lit(self.config.target.sparse_topk_blocks)), DType::Fp32, false);
         for layers in self.layer_groups() {
             op::repeat(&format!("layers_{}_{}", layers.start, layers.end), layers.end - layers.start, || self.decoder_layers(layers.clone(), hidden, selected_blocks));
@@ -150,14 +150,14 @@ impl RankGraph<'_> {
         let mut tokens = self.head("head_finish_pdl", 1, vec![logits], token_ids(), DType::Fp32);
         if self.is_dcp() {
             tokens = self.head("advance_emit_next_anchor", 1, vec![tokens], token_ids(), DType::Fp32);
-            // 唯一的请求这一步接受的行，是它的验证行里开头的几行。
+            // The rows this step accepted for the only request: the first of its verify rows.
             let next = dsl::on_batch(SINGLE_REQUEST_DRAFT, || self.draft("dcp8", dsl::view_leading_rows(hidden, RETIRED_ROWS, "dcp8.accepted_hidden")));
             dsl::output_port(&format!("rank{}.draft_tokens", self.rank), vec![next]);
         }
         dsl::output_port(&format!("rank{}.tokens", self.rank), vec![tokens]);
     }
 
-    /// TP7：一个请求走分页的单请求 draft 图，多个走批量图；这一步不走的那张写零。
+    /// TP7: one request uses the paged single-request draft graph, several use the batched one; the graph that does not run writes zero.
     fn draft_before_verify(&self) -> Vec<Tensor> {
         let has_requests = BatchPredicate::row_count_at_most(RowCountSource::Requests, 0).negated();
         let mut graphs = vec![(SINGLE_REQUEST_DRAFT, "tp7_paged")];
@@ -174,7 +174,7 @@ impl RankGraph<'_> {
             .collect()
     }
 
-    /// verify 的输入：把 draft 的 token 拼进来，查 embedding。
+    /// Verify's input: insert the drafted tokens, then look up the embedding.
     fn embed(&self, request_tokens: Tensor, proposals: Vec<Tensor>) -> Tensor {
         let hidden = rows_of(self.hidden_size());
         if self.is_dcp() {
@@ -183,7 +183,7 @@ impl RankGraph<'_> {
         }
         let mut drafted = proposals[0];
         if let Some(&batched_draft) = proposals.get(1) {
-            // 只有批量图有 gather_tokens；一个请求时直接读单请求图选的 token。
+            // Only the batched graph has gather_tokens; with one request the tokens picked by the single-request graph are read directly.
             let batched = BatchPredicate::row_count_at_most(RowCountSource::Requests, 1).negated();
             let gathered = dsl::when(&batched, || self.head("gather_tokens", 2, vec![request_tokens, batched_draft], token_ids(), DType::Fp32));
             let paged = dsl::when(&batched.negated(), || op::approximate_view("paged_tokens", drafted, token_ids(), DType::Fp32,
@@ -193,7 +193,7 @@ impl RankGraph<'_> {
         self.head("gather_embeddings", 1, vec![request_tokens, drafted], hidden, DType::Bf16)
     }
 
-    /// verify head 的一次发射。`first_request_count` 是第一份捕获从几个请求开始。
+    /// One launch of the verify head. `first_request_count` is the request count its first capture starts at.
     fn head(&self, role: &str, first_request_count: u32, reads: Vec<Tensor>, output: Vec<Extent>, dtype: DType) -> Tensor {
         let (model, max_requests) = (&self.config.target, self.config.plan.max_requests);
         let segments = TP7_BATCH_SEGMENTS.iter()
@@ -232,7 +232,7 @@ impl RankGraph<'_> {
         official_target_ia_roles(self.config.plan.stack.name(), self.rank, layer, self.config.target.num_hidden_layers, self.config.lookahead)
     }
 
-    /// 连续的、发射相同的层；最后一层的 FFN 不同，单独一组。
+    /// Runs of consecutive layers with the same launches; the last layer's FFN differs, so it is its own group.
     fn layer_groups(&self) -> Vec<Range<u32>> {
         let model = &self.config.target;
         let kind = |layer: u32| (layer < model.first_k_dense_replace, layer + 1 == model.num_hidden_layers, self.attention_roles(layer));
@@ -246,7 +246,7 @@ impl RankGraph<'_> {
         groups
     }
 
-    /// 一层：先 attention / indexer 的几次发射，再 FFN。
+    /// One layer: the attention / indexer launches, then the FFN.
     fn decoder_layers(&self, layers: Range<u32>, hidden: Tensor, selected_blocks: Tensor) {
         for role in self.attention_roles(layers.start) {
             official_target_attention(role, self.attention_segments(role), hidden, selected_blocks);
@@ -264,7 +264,7 @@ impl RankGraph<'_> {
             rank: self.rank,
             max_requests: plan.max_requests,
             max_context_len: self.config.positions,
-            // 计划限制已提交的上下文；L1 的范围还要含验证行。
+            // The plan limits the committed context; L1's range must also hold the verify rows.
             deployment_max_context_len: Some(plan.max_context.saturating_add(self.verify_rows()).min(self.config.positions)),
             verify_width: self.verify_rows(),
             block_size: model.sparse_block_size,
@@ -306,7 +306,7 @@ impl RankGraph<'_> {
         official_target_moe("ffn", config, OfficialMoeLayers { first_layer: layers.start, distinct_experts, depends_on_history: self.is_dcp() }, hidden);
     }
 
-    /// 一张 draft 图：把接受的行提交进 draft 的 KV，几层 block，Markov head。`path` 是哪张图。
+    /// One draft graph: commit the accepted rows to the draft's KV, a few blocks, the Markov head. `path` names the graph.
     fn draft(&self, path: &str, accepted_hidden: Tensor) -> Tensor {
         let draft = &self.config.draft;
         let launch = |name: &str, role: &str, work: Option<RowCountSource>, rows: Tensor, output: Vec<Extent>| {
@@ -333,7 +333,7 @@ impl RankGraph<'_> {
         let hidden = || rows_of(self.hidden_size());
         let mut rows = launch("commit", "commit", Some(RETIRED_ROWS), accepted_hidden, hidden());
         for layer in 0..draft.num_hidden_layers {
-            // 批量图一层一次发射；单请求图 attention 和 FFN 分开。
+            // The batched graph launches once per layer; the single-request graph launches attention and FFN separately.
             let (attention, ffn) = if path == "tp7_batch" { ("layer", None) } else { ("attention", Some("ffn")) };
             let attention_role = if layer == 0 { format!("{attention}_first") } else { attention.to_string() };
             rows = launch(&format!("layer_{layer}.{attention}"), &attention_role, Some(DRAFT_CONTEXT), rows, hidden());
@@ -356,7 +356,7 @@ impl OfficialGraph<'_> {
     }
 }
 
-// ───────────────────────── 部署 ─────────────────────────
+// ───────────────────────── Deployment ─────────────────────────
 
 pub struct UnisonOfficialModel {
     rules: BatchRules,
@@ -365,7 +365,6 @@ pub struct UnisonOfficialModel {
     forward: CompiledProgram,
 }
 
-/// 参数同原 arch 的 `minimax_m4_official::build`。
 pub fn build(name: &str, gpu_name: &str, target: &std::path::Path, draft: &std::path::Path, plan: Plan, draft_tokens: u32, bridge: &PerfApiBridge) -> Result<UnisonOfficialModel> {
     let config = ModelConfig::read(target, draft, plan, draft_tokens)?;
     let stack = config.plan.stack;
@@ -381,7 +380,7 @@ pub fn build(name: &str, gpu_name: &str, target: &std::path::Path, draft: &std::
         .kind::<OfficialTargetMoeSpec>(&[BACKEND])
         .kind::<OfficialVerifyHeadSpec>(&[BACKEND])
         .kind::<OfficialDsparkSpec>(&[BACKEND]);
-    // 图里没有 `in_layer` 的层，折叠方式不起作用。
+    // The graph has no `in_layer` layers, so the folding mode has no effect.
     let forward = CompiledProgram::build(&recording, "forward", name, LayerFolding::AllIdentical, &backend_defaults, bridge)?;
     let planned_slots = if stack == OfficialStack::Dcp8 { 1 } else { config.plan.max_requests.max(2) };
     let kv_cache_layout = kv::layout(&config.target, &config.draft, stack, config.plan.pool_pages, planned_slots);

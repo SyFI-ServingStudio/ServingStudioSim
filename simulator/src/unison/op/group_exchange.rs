@@ -1,9 +1,10 @@
-//! 一组 rank 之间按行收发的 NCCL 版本：每个有行的 rank 各作一次 root。结果和
-//! [`row_all_gather`](crate::unison::op::row_all_gather)、[`moe_ep_reduce_scatter`](crate::unison::op::moe_ep_reduce_scatter)（每个 rank 直接写
-//! 或读对方的显存）相同，哪种快看各 rank 的行数，部署用 [`fastest`](crate::unison::op::fastest) 逐次选。
+//! NCCL version of exchanging rows within a group of ranks: every rank that has rows acts as root once. The result equals
+//! [`row_all_gather`](crate::unison::op::row_all_gather) and [`moe_ep_reduce_scatter`](crate::unison::op::moe_ep_reduce_scatter) (where
+//! ranks write or read each other's memory directly); which is faster depends on the ranks' row counts, so deployments choose per iteration
+//! with [`fastest`](crate::unison::op::fastest).
 //!
-//! 几个 root 的调用放在一个 NCCL group 里共用环，每个字节仍各过环一次，所以按全组总字节的一次调用计价。全组没有行时不发射，调用处用
-//! `only_if` 排除。
+//! The roots' calls share the ring in one NCCL group and every byte still goes around once, so they are priced as one call of the group's
+//! total bytes. A group with no rows does not launch; callers exclude it with `only_if`.
 
 use crate::timing::kernels::{
     NcclBroadcastKernel, NcclBroadcastKernelConfig, NcclBroadcastKernelInput, NcclBroadcastSpec, NcclReduceKernel, NcclReduceKernelConfig,
@@ -22,7 +23,7 @@ fn group_bytes(batch: &IterationBatch, rows: RowsPerRank, rank_count: u32, bytes
     rows.resolve(batch, rank_count).per_rank_tokens.into_iter().map(u64::from).sum::<u64>() * bytes_per_row
 }
 
-/// 组里每个 rank 的行 shards（形状相同）收齐到每个 rank，返回 [gathered_rows, width]。
+/// Gathers every rank's rows, shards (all the same shape), onto every rank; returns [gathered_rows, width].
 pub fn broadcast_rows(name: &str, shards: &[Tensor], rows_per_rank: RowsPerRank, gathered_rows: RowCountSource, group: CommunicationGroup) -> Tensor {
     let mut shape = shards[0].shape();
     shards.iter().for_each(|&shard| dsl::expect_shape(name, shard, &shape));
@@ -70,7 +71,8 @@ impl BuiltOp for BuiltBroadcastRowsOp {
     }
 }
 
-/// 各 rank 对全组的行算出的部分和相加，每个 rank 取回自己的行 [shard_rows, width]。partial 代表各 rank 的那份（形状相同）。
+/// Sums the partial results the ranks computed for the group's rows; each rank gets its own rows back [shard_rows, width]. partial stands
+/// for every rank's copy (same shape).
 pub fn reduce_rows(name: &str, partial: Tensor, shard_rows: RowCountSource, group: CommunicationGroup) -> Vec<Tensor> {
     let rank_shape = |rank: u32| std::iter::once(dsl::rank_rows(shard_rows, rank)).chain(partial.shape().into_iter().skip(1)).collect();
     let outputs = (0..group.rank_count).map(|rank| NewOutput { name: format!("{name}.output.dp_rank{rank}"), shape: rank_shape(rank), dtype: partial.dtype() }).collect();

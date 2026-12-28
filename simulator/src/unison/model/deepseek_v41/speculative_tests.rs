@@ -1,4 +1,4 @@
-//! 对照三个投机的原 arch：TP + DSpark、DP + DSpark（vLLM）、DP + DFlash（DeepInfer）。比较方法见 [`comparison`](super::comparison)。
+//! TP + DSpark, DP + DSpark (vLLM) and DP + DFlash (DeepInfer) against their goldens. See [`comparison`](super::comparison).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -28,7 +28,7 @@ use crate::unison::model::arch_comparison::{accepted_or_why, exact_totals, slot_
 use crate::unison::model::deepseek_v41::config as deepseek_v41_config;
 
 const DRAFT_TOKENS: u32 = 5;
-/// target 的专家按 EPLB 放：验证宽度 6 的分布在 profile.db 里没有行，只比结构。
+/// EPLB places the target's experts: profile.db has no rows for the distribution at verify width 6, so only the structure is compared.
 const EPLB_CASE: &str = "dp4_dflash_fetch_eplb";
 const VERIFY: u32 = DRAFT_TOKENS + 1;
 
@@ -36,7 +36,7 @@ fn dspark() -> DsparkCfg {
     DsparkCfg::from_json(&Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/deepseek_v41_flash.json")).unwrap()
 }
 
-/// draft 的路由没有录，按均匀的算（和 `arch::build` 相同）。
+/// The draft's routing was not recorded; uniform routing stands in for it.
 fn draft_demand() -> ExpertDemand {
     let routing = resolve_routing_source(RoutingKind::Uniform, None, dspark().num_experts, 4, 1, dspark().top_k, None).unwrap();
     ExpertDemand::popularity(&routing, 1)
@@ -88,7 +88,7 @@ fn cases() -> Vec<Case> {
         max_num_batched_tokens: 2048,
         cudagraph_capture_sizes: deepseek_v41_config::vllm_default_cudagraph_capture_sizes(2048),
     });
-    // 公开 preset 的 DeepInfer 设定：强制均衡、不算 Engram、top_p 加 5 个 top logprobs。
+    // The public preset's DeepInfer settings: forced balance, no Engram, top_p, and 5 top logprobs.
     let bench = DeepInferSampling { top_p: true, top_k: false, top_logprobs: 5 };
     let plain = DeepInferSampling::default();
     vec![
@@ -133,13 +133,13 @@ fn build_unison(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> D
     DeepseekV41SpeculativeModel::build("v41", deployment.unwrap(), bridge).unwrap()
 }
 
-// ───────────────────────── 批次 ─────────────────────────
+// ───────────────────────── Batches ─────────────────────────
 
 fn verifies(count: u32, first: u32) -> Vec<SpeculativeDecodeInput> {
     (0..count).map(|index| SpeculativeDecodeInput { kv_len: first + 397 * index % 40_000, query_len: VERIFY, committed_rows: 1 + index % VERIFY }).collect()
 }
 
-/// 快到模型长度上限的请求：验证行裁短，末行停在 max_model_len − 1。
+/// A request near the model's length limit: its verify rows are shortened, and the last row stops at max_model_len − 1.
 fn clipped(case: &Case, query_len: u32) -> SpeculativeDecodeInput {
     SpeculativeDecodeInput { kv_len: case.max_model_len() - 1, query_len, committed_rows: 1 }
 }
@@ -162,7 +162,7 @@ fn step(groups: Vec<SpeculativeArchGroupInput>) -> SpeculativeArchInput {
     SpeculativeArchInput { draft_tokens: DRAFT_TOKENS, tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups, dsa_cp: Vec::new() }
 }
 
-/// 行数门槛（每请求 6 行）：swap-AB 的 16 行、共享专家的 256 行、投影的 1024 行、replay 的 768 行、最大捕获 2048 和 64 个请求的 FULL graph。
+/// Thresholds in rows (6 per request): swap-AB 16, shared experts 256, projections 1024, replay 768, capture 2048; FULL graph 64 requests.
 fn batches(case: &Case) -> Vec<(&'static str, SpeculativeArchInput)> {
     let ranks = if matches!(case.parallel, Parallel::Tensor(_)) { 1 } else { 4 };
     let groups = vec![
@@ -209,7 +209,7 @@ fn evaluate(model: &dyn SpeculativeUnifiedModel, input: &SpeculativeArchInput) -
     Evaluated::new(tree_from(model.cost_log_manifest()), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(input, slots, scratch, inputs))
 }
 
-// ───────────────────────── 结构和批次 ─────────────────────────
+// ───────────────────────── Structure and batches ─────────────────────────
 
 #[test]
 fn speculative_structure_matches_original_arch() {
@@ -230,7 +230,7 @@ fn speculative_structure_matches_original_arch() {
         missing_group.groups.pop();
         let mut wrong_rows = full(900, VERIFY);
         wrong_rows.groups[0].batch_tokens += 1;
-        // 没到长度上限却裁短、比验证宽度还宽、超过上限。
+        // Shortened below the length limit, wider than the verify width, and past the limit.
         let rejected = [wrong_width, missing_group, wrong_rows, full(900, 3), full(900, VERIFY + 1), full(case.max_model_len() + 1, VERIFY)];
         let inputs: Vec<_> = batches(&case).into_iter().map(|(_, batch)| batch).chain(rejected).collect();
         let context = format!("{} check_input", case.name);
@@ -240,12 +240,12 @@ fn speculative_structure_matches_original_arch() {
     golden.finish();
 }
 
-/// draft 批次：每个请求（prefill 的也算）draft 一整块，补齐到 graph；context KV 按 target 排进来的行，replay 不影响它。
+/// Every request, prefill included, drafts a full block, padded to the graph; context KV has all rows the target scheduled, replay or not.
 #[test]
 fn every_request_drafts_a_block_padded_to_the_graph() {
     let case = &cases()[0];
     let rules = build_unison(case, &uniform_demand(), &PerfApiBridge::structure_only()).deployment.batch_rules();
-    // 第一个要补齐的请求数。
+    // The first request count that needs padding.
     let live = (3..64).find(|&live| rules.graphs.full_decode_requests(live, VERIFY).unwrap() > live).unwrap();
     let padded = rules.graphs.full_decode_requests(live, VERIFY).unwrap();
     let verified = (live - 2) * VERIFY + 2;
@@ -257,11 +257,11 @@ fn every_request_drafts_a_block_padded_to_the_graph() {
     let rows = |source| draft.resolve_row_count(source);
     assert_eq!((rows(CONTEXT_ROWS), rows(TARGET_ROWS)), (1000 + verified, batch.padded_token_count));
     assert_eq!((rows(SAMPLED_ROWS), rows(REJECTION_ROWS), rows(STEP_REQUESTS)), (1 + verified, 1 + verified, live));
-    // 验证的 6 行全部留到 cut 之后，prefill 只留 128 行。
+    // All 6 verify rows continue past the cut; the prefill keeps only 128 rows.
     assert_eq!(batch.step(BatchStep::Named(LATE)).token_count, 128 + verified);
 }
 
-// ───────────────────────── 数值 ─────────────────────────
+// ───────────────────────── Metrics ─────────────────────────
 
 #[test]
 #[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus"]

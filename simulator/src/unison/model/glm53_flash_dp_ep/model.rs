@@ -1,20 +1,15 @@
-//! GLM-5.3-Flash（FP8 block 或 NVFP4 checkpoint）在 vLLM 上的 DP attention + EP MoE：
-//! `arch/glm53_flash_vllm_fp8_dp_attn_ep_moe.rs` 的 DSL 版本，建模逐项照搬（vLLM 源码出处见原 arch 的文档）。
+//! GLM-5.3-Flash (FP8 block or NVFP4 checkpoint) on vLLM with DP attention and EP MoE (`--data-parallel-size N --enable-expert-parallel`).
 //!
-//! - 每个 DP rank 是独立的 EngineCore，有自己的批次（`UnifiedArchInput.groups[r]`）：attention、dense FFN、共享专家、
-//!   embedding 和 lm_head 都在 TP 1 下在自己的 token 上跑，没有 TP 通信。这些段写在 `dsl::per_rank_with_local_batch` 里：
-//!   每个 rank 在自己的批次上求值，墙钟取最慢的 rank。
-//! - routed experts 分到 dp 个 EP rank（288 / dp 个专家），MoE 层的跨 rank 段见 [`super::moe`]。
-//! - rank 在每个 MoE 通信处同步，所以两次通信之间的 rank 段各是一个 Max；dense 层的 rank 段并进同一个子层的 Max
-//!   （各 rank 负载不均时略高估真实的“各段之和取最大”，同原 arch）。
-//! - CUDA graph：最忙的 rank 放得进最大捕获尺寸时，所有 rank 补齐到它的图尺寸；否则全部 eager、用真实行。
-//!   没有请求的 rank 仍跑 `execute_dummy_batch`（一个 decode token），通信才能完成；按这样计价。
-//!
-//! 与原 arch 的结构差别（计价相同）：
-//! - 原 arch 把 MoE 主 stream 的一段编两份（见 [`super::moe`]），这里一份；
-//! - 层折叠由 [`LayerFolding`] 决定（原 arch 把不相邻的同构层也归成一组，相当于 `AllIdentical`）；
-//! - 原 arch 的 Max/Parallel 只有一个孩子时直接放 leaf，DSL 多一层 Sum（求值相同）；
-//! - lm_head 在“这个 rank 有请求”的 `dsl::when` 里：dummy rank 写零指标，Input 记 m=0，同原 arch。
+//! - Each DP rank is its own EngineCore with its own batch (`UnifiedArchInput.groups[r]`; `v1/engine/core.py` `DPEngineCoreProc`):
+//!   attention, dense FFN, shared expert, embedding and lm_head run at TP 1 on its own tokens, with no TP communication. These sections are
+//!   written in `dsl::per_rank_with_local_batch`: each rank is evaluated on its own batch and the wall time is the slowest rank's.
+//! - The routed experts are split over dp EP ranks (288 / dp each); [`super::moe`] has the sections of an MoE layer that cross ranks.
+//! - Ranks synchronize at every MoE exchange, so each rank section between two exchanges is one Max. Each dense layer's rank section is a
+//!   Max too, although no exchange ends it: with uneven load that slightly overestimates the true max of the sums.
+//! - CUDA graph: when the busiest rank fits the largest capture size, all ranks pad to its graph size; otherwise all run eager with their
+//!   real rows (`v1/worker/gpu/dp_utils.py`). A rank without requests still runs `execute_dummy_batch` (one decode token) so the exchanges
+//!   can complete, and is priced that way.
+//! - lm_head is inside a `dsl::when` on "this rank has requests": a dummy rank writes zero metrics and its Input has m=0.
 
 use crate::contract::{DsaCpScope, IterwiseUnifiedModel, SpeculativeArchInput, UnifiedArchInput, split_short_appends};
 use crate::unison::model::glm53_flash_dp_ep::config::{DSA_COPY_PARTS, Glm53FlashDpAttnEpParallel};
@@ -44,24 +39,24 @@ use crate::unison::model::glm53_flash_tp::{declare_layer_mhc, with_strided_copy_
 use super::context_parallel::{self, ContextParallelExchange, KdaGroup, RankWork};
 use super::moe::{ExpertParallelMoeBlock, FeedForwardOutput, MoeKernelPath, MoeRankInputs, SCHEDULED_ROWS};
 
-/// 部署在 DP / EP 形状之外的选择：attention 和 MoE 走哪些 kernel，每个 kernel 的默认候选 backend。
+/// Deployment choices beyond the DP / EP shape: the kernels attention and MoE use, and each kernel's default candidate backends.
 pub struct ServingPath {
-    /// 投机验证时 KDA 怎么跑；None 是普通解码（每个 decode 请求一行）。
+    /// How KDA runs under speculative verify; None is plain decoding (one row per decode request).
     pub kda_verify: Option<KdaVerify>,
-    /// `verify_width` 必须与 kda_verify 的相同（没有时为 1）。
+    /// Its `verify_width` must equal that of kda_verify (1 without it).
     pub dsa: DsaKernelPath,
     pub moe: MoeKernelPath,
-    /// KDA 层把相邻几个 DP rank 的请求合成一组切头算；1 是各 rank 自己算。
+    /// KDA layers merge the requests of this many adjacent DP ranks into one group that splits the heads; 1 means each rank runs its own.
     pub kda_group_size: u32,
-    /// 编译长 prefill chunk 拆到各 rank 的形状：只拆 DSA，或整层（含 DSA）。None 不接受拆开的 chunk。
+    /// Compiles the shapes for long prefill chunks split over the ranks: DSA only, or whole layers with DSA. None rejects such chunks.
     pub context_parallel: Option<DsaCpScope>,
     pub backends: BackendDefaults,
 }
 
 impl ServingPath {
-    /// 普通解码，对齐过的 vLLM kernel（与原 arch 的常量相同）。
+    /// Plain decoding on the aligned vLLM kernels.
     pub fn decode(quant: Glm53FlashQuant) -> Self {
-        // NVFP4 的 modular experts 吃 dispatch 前选好的路由。
+        // The NVFP4 modular experts take routing selected before the dispatch.
         let fused_moe: &[&'static str] = match quant {
             Glm53FlashQuant::Fp8Block => &["flashinfer_trtllm_fp8_block_sm100"],
             Glm53FlashQuant::Nvfp4 => &["flashinfer_trtllm_routed_sm100"],
@@ -81,7 +76,7 @@ impl ServingPath {
                 .kind::<Nvfp4FusedMoeSpec>(fused_moe)
                 .kind::<MhcFusedPostPreRmsNormSpec>(&["vllm_tilelang"])
                 .kind::<DsaPersistentTopkDecodeSpec>(&["vllm_cuda"])
-                // vLLM 的 `top_k_per_row_prefill`。
+                // vLLM's `top_k_per_row_prefill`.
                 .kind::<DsaTopkPrefillSpec>(&["vllm_cuda"]),
         }
     }
@@ -91,10 +86,10 @@ impl ServingPath {
     }
 }
 
-/// q_absorb 单独发射（不带量化）时用的。
+/// For q_absorb launched on its own (without the quantization).
 pub(super) const Q_ABSORB_BACKENDS: &[&str] = &["torch_mla_q_absorb_no_rope"];
 
-/// 不随部署变的候选 backend。没有 TP 通信，多了 EP 的 all-gather / reduce-scatter。
+/// Candidate backends that do not depend on the deployment. No TP communication; EP all-gather / reduce-scatter instead.
 pub(super) fn shared_backends() -> BackendDefaults {
     BackendDefaults::new()
         .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["torch_linear_vllm"])
@@ -111,11 +106,11 @@ pub(super) fn shared_backends() -> BackendDefaults {
         .kind::<MoeEpAllGatherSpec>(&["vllm_pynccl"])
         .kind::<MoeEpQuantizedAllGatherSpec>(&["vllm_pynccl"])
         .kind::<MoeEpReduceScatterSpec>(&["vllm_pynccl"])
-        // DSA 子层（值照 `arch/glm53_flash_vllm_fp8_kda_dsa_moe.rs` 的常量）。
+        // The DSA sublayer.
         .kind::<QKvRmsNormSpec>(&["vllm_triton"])
         .call("dsa.v_up", &["torch_mla_v_up_unpadded"])
         .kind::<DsaPagedMqaLogitsDecodeSpec>(&["deepgemm_fp8"])
-        // vLLM fork 的 `fp8_fp4_mqa_logits` 就是 DeepGEMM 的 `sm100_mqa_logits`。
+        // `fp8_fp4_mqa_logits` in the vLLM fork is DeepGEMM's `sm100_mqa_logits`.
         .kind::<DsaMqaLogitsPrefillSpec>(&["deepgemm_fp8"])
         .kind::<DsaSparseMlaAttentionSpec>(&["flashinfer_trtllm_fp8"])
         .kind::<MlaCacheAppendSpec>(&["vllm_cuda"])
@@ -123,9 +118,9 @@ pub(super) fn shared_backends() -> BackendDefaults {
         .kind::<HadamardFp8QuantSpec>(&["vllm_triton"])
         .kind::<StaticFp8QuantSpec>(&["vllm_cuda"])
         .kind::<DsaPooledIndexCacheUpdateSpec>(&["vllm_fork_triton"])
-        // KDA 的输出 norm（FLA 的 `rms_norm_gated(activation="sigmoid")`）。
+        // KDA's output norm (FLA's `rms_norm_gated(activation="sigmoid")`).
         .kind::<SigmoidGatedRmsNormSpec>(&["vllm_fla_triton"])
-        // KDA 组和 context parallel 的收发。
+        // Exchanges of the KDA groups and of context parallelism.
         .kind::<RowAllGatherSpec>(&["mnnvl_lamport", "mnnvl_pull"])
         .kind::<NcclBroadcastSpec>(&["nccl"])
         .kind::<NcclReduceSpec>(&["nccl"])
@@ -134,7 +129,7 @@ pub(super) fn shared_backends() -> BackendDefaults {
         .kind::<P2pIntraSpec>(&["nccl"])
 }
 
-// ───────────────────────── 层 ─────────────────────────
+// ───────────────────────── Layers ─────────────────────────
 
 enum Attention {
     Kda(KdaAttentionBlock),
@@ -151,11 +146,11 @@ struct DecoderLayerBlock {
     attention: Attention,
     ffn_mhc: MhcBoundary,
     ffn: Ffn,
-    /// attention 用的批次；None 是 rank 自己的批次。
+    /// The batch attention runs on; None is the rank's own batch.
     attention_batch: Option<&'static str>,
-    /// KDA 层几个 rank 合成一组切头算。
+    /// Set when this KDA layer merges several ranks into a group that splits the heads.
     kda_group: Option<KdaGroup>,
-    /// 部署编译了 context parallel 时才有；整层拆开时 KDA 层另有不切头的权重。
+    /// Set when the deployment compiles context parallelism; with whole-layer splits a KDA layer also has weights with unsplit heads.
     context_parallel: Option<LayerContextParallel>,
 }
 
@@ -164,7 +159,8 @@ struct LayerContextParallel {
     whole_head_kda: Option<KdaAttentionBlock>,
 }
 
-/// 一个 DP rank 的残差流 [PaddedTokens, hc_mult, hidden]，和上一个 mHC pre 算出、下一个 post 要用的混合系数（第 0 层之前没有）。
+/// One DP rank's residual stream [PaddedTokens, hc_mult, hidden], and the last mHC pre's mixing coefficients for the next post (None at
+/// first).
 #[derive(Clone, Copy)]
 struct ResidualState {
     stream: Tensor,
@@ -176,15 +172,15 @@ impl ResidualState {
         self.mix.expect("上一个子层的 mHC pre 给了混合系数")
     }
 
-    /// 同一段写了两种走法时，取这一迭代走的那种的结果。
+    /// When a section is written in two ways, takes the result of the one this iteration runs.
     fn select(predicate: &BatchPredicate, when_true: Self, when_false: Self) -> Self {
         ResidualState { stream: dsl::select(predicate, when_true.stream, when_false.stream, "mhc.residual_stream"), mix: Some(MhcMix::select(predicate, when_true.mix(), when_false.mix())) }
     }
 }
 
 impl DecoderLayerBlock {
-    /// residual_streams: 每个 DP rank 的残差流；previous_outputs: 每个 rank 上一层 FFN 的输出
-    /// （第 0 层没有）。返回 (每个 rank 的流, 每个 rank 这一层 FFN 的输出)。
+    /// residual_streams: each DP rank's residual stream; previous_outputs: each rank's FFN output from the previous layer (None at layer
+    /// 0). Returns (each rank's stream, each rank's FFN output of this layer).
     fn forward(&self, residual_streams: &[ResidualState], previous_outputs: Option<&[FeedForwardOutput]>) -> (Vec<ResidualState>, Vec<FeedForwardOutput>) {
         let per_rank_results = match (&self.kda_group, &self.context_parallel) {
             (Some(group), _) => self.forward_kda_group(group, residual_streams, previous_outputs),
@@ -209,7 +205,8 @@ impl DecoderLayerBlock {
         (residual_streams, outputs)
     }
 
-    /// 一个 rank 的 attention 之前：上一层的输出写回流，混出 attention 的输入。返回 (流, 输入 [PaddedTokens, hidden])。
+    /// One rank before attention: adds the last layer's output to the stream, mixes the input. Returns (stream, input [PaddedTokens,
+    /// hidden]).
     fn attention_input(&self, residual: ResidualState, previous_output: Option<FeedForwardOutput>) -> (ResidualState, Tensor) {
         let boundary = &self.attention_mhc;
         let (stream, attention_input, mix) = match previous_output {
@@ -225,17 +222,17 @@ impl DecoderLayerBlock {
         (ResidualState { stream, mix: Some(mix) }, attention_input)
     }
 
-    /// attention 本身，在它的批次上读真实行 [Tokens, hidden]。
+    /// Attention itself, on its batch, over the real rows [Tokens, hidden].
     fn attend(&self, hidden: Tensor) -> Tensor {
         match &self.attention {
-            // 只有整层拆开的段、没有自己的 KDA 工作的 rank 这里写零。
+            // A rank with only whole-layer split segments and no KDA work of its own writes zero here.
             Attention::Kda(attention) if self.context_parallel.is_some() => dsl::when(&context_parallel::has_own_kda_rows(), || attention.forward(hidden)),
             Attention::Kda(attention) => attention.forward(hidden),
             Attention::Dsa(attention) => attention.forward(hidden),
         }
     }
 
-    /// 一个 rank 的 attention 之后：到 dense FFN 的末尾，或 MoE 的 aux 窗口之前。
+    /// One rank after attention: to the end of the dense FFN, or up to the MoE's aux window.
     fn feed_forward(&self, attended: Tensor, residual: ResidualState) -> (ResidualState, RankFeedForwardResult) {
         let (stream, ffn_input, mix) = op::mhc_fused_post_pre_rms_norm("ffn_mhc_post_pre", attended, residual.stream, residual.mix(), &self.ffn_mhc);
         let ffn = match &self.ffn {
@@ -245,13 +242,14 @@ impl DecoderLayerBlock {
         (ResidualState { stream, mix: Some(mix) }, ffn)
     }
 
-    /// 每个 rank 自己算 attention：attention 子层到 FFN 的 rank 内部分是一段。
+    /// Each rank runs its own attention: from the attention sublayer through the FFN's rank-local part is one section.
     fn forward_rank_local(&self, residual_streams: &[ResidualState], previous_outputs: Option<&[FeedForwardOutput]>) -> Vec<(ResidualState, RankFeedForwardResult)> {
         let data_parallel_size = residual_streams.len() as u32;
         let (attention_inputs, results): (Vec<Tensor>, Vec<_>) = dsl::per_rank_with_local_batch(data_parallel_size, |rank| {
             let index = rank as usize;
             let (residual_stream, attention_input) = self.attention_input(residual_streams[index], previous_outputs.map(|outputs| outputs[index]));
-            // attention 在 CUDA graph 外，读这个 rank 的真实行（dummy rank 是 1 个 decode token）；出来以后回到补齐的行。
+            // Attention is outside the CUDA graph and reads the rank's real rows (1 decode token on a dummy rank); its output is padded
+            // again.
             let unpadded_attention_input = dsl::view_with_rows(attention_input, RowCountSource::Tokens, "attention_input");
             let attended = match self.attention_batch {
                 Some(batch) => dsl::on_batch(batch, || self.attend(unpadded_attention_input)),
@@ -264,7 +262,7 @@ impl DecoderLayerBlock {
         results
     }
 
-    /// KDA 层几个 rank 合成一组：各 rank 混出输入 → 每组收齐、切头算、分回 → 各 rank 的 FFN。
+    /// A KDA layer with grouped ranks: each rank mixes its input → each group gathers, splits the heads, scatters back → each rank's FFN.
     fn forward_kda_group(&self, group: &KdaGroup, residual_streams: &[ResidualState], previous_outputs: Option<&[FeedForwardOutput]>) -> Vec<(ResidualState, RankFeedForwardResult)> {
         let data_parallel_size = residual_streams.len() as u32;
         let (residual_streams, attention_inputs): (Vec<ResidualState>, Vec<Tensor>) = dsl::per_rank_with_local_batch(data_parallel_size, |rank| {
@@ -275,14 +273,15 @@ impl DecoderLayerBlock {
         dsl::per_rank_with_local_batch(data_parallel_size, |rank| self.feed_forward(attended[rank as usize], residual_streams[rank as usize]))
     }
 
-    /// 整层拆开的 chunk 在这一 KDA 层的部分。
+    /// This KDA layer's part of the whole-layer split chunks.
     fn kda_segments(&self, attention_inputs: &[Tensor]) {
         if let Some(LayerContextParallel { exchange, whole_head_kda: Some(whole_heads) }) = &self.context_parallel {
             exchange.kda_segments(attention_inputs, whole_heads);
         }
     }
 
-    /// DSA 层的两种走法：没有拆开的 chunk 时各 rank 自己算；有时 DSA 前后都要同步，rank 内的部分断成三段。
+    /// A DSA layer's two paths: each rank on its own without split chunks; with them, syncs before and after DSA cut the rank's work into
+    /// three.
     fn forward_dsa_context_parallel(&self, exchange: &ContextParallelExchange, residual_streams: &[ResidualState], previous_outputs: Option<&[FeedForwardOutput]>)
         -> Vec<(ResidualState, RankFeedForwardResult)> {
         let split = context_parallel::has_chunks();
@@ -303,11 +302,11 @@ impl DecoderLayerBlock {
     }
 }
 
-/// 一个 rank 的 FFN 在 rank 内的段结束时的状态。
+/// One rank's FFN state at the end of its rank-local section.
 enum RankFeedForwardResult {
-    /// dense FFN 已经算完。
+    /// The dense FFN is finished.
     DenseOutput(Tensor),
-    /// MoE 停在 aux 窗口（gate 和共享专家的 aux stream）之前。
+    /// The MoE stops before the aux window (the gate, with the shared expert on the aux stream).
     MoeInputs(MoeRankInputs),
 }
 
@@ -321,16 +320,17 @@ impl RankFeedForwardResult {
     }
 }
 
-// ───────────────────────── 模型 ─────────────────────────
+// ───────────────────────── Model ─────────────────────────
 
-/// 投机验证时 rank 批次里 attention 用的那份：短 append 的请求也补成 verify_width 行，所以行数可能比 rank 调度的多。
+/// Attention's batch inside a rank's batch under speculative verify: one-token appends also get verify_width rows, so it can exceed the
+/// scheduled rows.
 pub(super) const ATTENTION_BATCH: &str = "attention";
-/// 投机验证时要算 logits 的行：每个 prefill 请求一行，每个 decode 请求全部验证行。
+/// Rows that need logits under speculative verify: one per prefill request, all verify rows of each decode request.
 pub(super) const LOGITS_ROWS: &str = "logits";
 
-/// target 前向的输出，各 DP rank 一份。
+/// The target forward's outputs, one per DP rank.
 pub(super) struct TargetOutputs {
-    /// [PaddedTokens, hidden]，最后一层 norm 之后。
+    /// [PaddedTokens, hidden], after the final norm.
     pub(super) hidden: Vec<Tensor>,
     pub(super) logits: Vec<Tensor>,
 }
@@ -344,9 +344,9 @@ pub(super) struct Glm53FlashDpEp {
     hidden: Dim,
     hc_mult: Dim,
     rms_norm_eps: Option<f64>,
-    /// lm_head 的行数：普通解码每个请求一行。
+    /// Rows of lm_head: one per request in plain decoding.
     logits_rows: RowCountSource,
-    /// 编译了 context parallel 时，前向开头广播的那几份 cache。
+    /// With context parallelism compiled: the caches broadcast at the start of the forward.
     prefix_broadcast: Option<(ContextParallelExchange, Vec<KvCachePart>)>,
 }
 
@@ -355,7 +355,7 @@ impl Glm53FlashDpEp {
         assert_eq!(path.dsa.verify_width, path.verify_width(), "DSA 和 KDA 的验证宽度不同");
         let dp_size = u32::from(parallel.dp_size);
         assert!(dp_size >= 2 && model.n_routed_experts % dp_size == 0, "DP {dp_size} 至少为 2 且整除 {} 个专家", model.n_routed_experts);
-        // rank 内的子层都是 TP 1：照原 arch 用 tp_size 1 的 TP 部署描述 attention。
+        // The rank-local sublayers are all TP 1, so attention is described by a TP deployment with tp_size 1.
         let rank_local = Glm53FlashVllmParallel {
             tp_size: 1,
             enable_expert_parallel: true,
@@ -442,7 +442,7 @@ impl Glm53FlashDpEp {
         network
     }
 
-    /// 算别的 rank 的段要有的那份 cache：DSA 的几部分。
+    /// The cache a rank needs to run another rank's segments: the DSA parts.
     pub(super) fn dsa_copy_layout(&self, layout: &KvCacheLayout) -> KvCacheLayout {
         layout.parts.iter().filter(|part| DSA_COPY_PARTS.contains(&part.name))
             .fold(KvCacheLayout::new().with_engine(layout.engine), |copy, part| copy.with_part(part.clone()))
@@ -452,7 +452,7 @@ impl Glm53FlashDpEp {
         self.dp_size
     }
 
-    /// KDA 层，按层号升序。
+    /// The KDA layers, in layer order.
     pub(super) fn kda_layers(&self) -> Vec<&KdaAttentionBlock> {
         self.layers.iter().filter_map(|layer| match &layer.attention {
             Attention::Kda(attention) => Some(attention),
@@ -460,7 +460,7 @@ impl Glm53FlashDpEp {
         }).collect()
     }
 
-    /// 单独一个 DSA 子层（各层相同）：拆 chunk 时用它的时间把各 rank 的负载摊平。
+    /// A single DSA sublayer (all layers are the same): its time is used to balance the ranks' load when a chunk is split.
     #[program("dsa_layer")]
     pub(super) fn dsa_layer(&self) {
         let hidden = dsl::input_port("hidden", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(self.hidden.clone())], DType::Bf16, false);
@@ -471,7 +471,7 @@ impl Glm53FlashDpEp {
         dsl::output_port("attended", vec![attention.forward(hidden)]);
     }
 
-    /// 一个请求的 cache 只在它所在的 rank 上：TP 1 的布局（全部 64 个头）。
+    /// A request's cache is only on its own rank: the TP 1 layout (all 64 heads).
     pub(super) fn kv_cache_layout(&self, model: &Glm53FlashModelCfg) -> KvCacheLayout {
         let (state_bytes, state_precision, states_per_request) = self.kda_layers().first()
             .map_or((0, KvPrecision::FP32, 1), |layer| (layer.state_bytes_per_request(), layer.state_precision(), layer.states_per_request()));
@@ -486,11 +486,11 @@ impl Glm53FlashDpEp {
         dsl::output_port("logits", self.forward_ranks().logits);
     }
 
-    /// 整个前向；投机部署的程序在它后面接提交和 draft。
+    /// The whole forward; a speculative deployment's program appends the commit and the draft.
     pub(super) fn forward_ranks(&self) -> TargetOutputs {
-        // 每个 rank 查完整的 vocab（TP 1，没有 all-reduce），展开成 mHC 流。
+        // Each rank looks up the full vocab (TP 1, no all-reduce) and expands to the mHC streams.
         let mut residual_streams = dsl::per_rank_with_local_batch(self.dp_size, |rank| {
-            // Sim 的 DType 没有整数 32 位；token id 不计价，借 Fp32 表示每个 4 字节。
+            // Sim's DType has no 32-bit integer; token ids are not priced, so Fp32 stands for their 4 bytes each.
             let token_ids = dsl::input_port(&format!("token_ids.dp_rank{rank}"), vec![Extent::BatchRows(RowCountSource::PaddedTokens)], DType::Fp32, false);
             let embedded = op::embedding("embedding", token_ids, self.embedding);
             ResidualState { stream: op::copy_streams("hc_expand", embedded, self.hc_mult.clone()), mix: None }
@@ -505,7 +505,7 @@ impl Glm53FlashDpEp {
             previous_outputs = Some(outputs);
         }
         let previous_outputs = previous_outputs.expect("至少一层");
-        // dummy rank 没有请求：lm_head 写零（Input 记 m=0）。
+        // A dummy rank has no requests: lm_head writes zero (its Input has m=0).
         let has_requests = BatchPredicate::row_count_at_most(self.logits_rows, 0).negated();
         let (hidden, logits) = dsl::per_rank_with_local_batch(self.dp_size, |rank| {
             let index = rank as usize;
@@ -524,7 +524,7 @@ impl Glm53FlashDpEp {
     }
 }
 
-// ───────────────────────── 接到 Sim ─────────────────────────
+// ───────────────────────── Sim interface ─────────────────────────
 
 pub struct UnisonGlm53FlashDpEpModel {
     pub name: String,
@@ -532,7 +532,7 @@ pub struct UnisonGlm53FlashDpEpModel {
     max_model_len: u32,
     cudagraph_capture_sizes: Vec<u32>,
     kv_cache_layout: KvCacheLayout,
-    /// 部署给的权重布局（`unison::deployment` 填）；只用于报告，不参与计时。
+    /// The deployment's weight layout (set by `unison::deployment`); only for reports, not for timing.
     pub weight_layout: Option<WeightLayout>,
     forward: CompiledProgram,
 }
@@ -560,7 +560,7 @@ pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53Fla
 }
 
 pub(super) fn check_deployment(model_name: &str, model: &Glm53FlashModelCfg, parallel: &Glm53FlashDpAttnEpParallel) -> Result<(), BuildError> {
-    // 这几项由 ServingPath 定；parallel 里另给了值就是接线错误，不能悄悄忽略。
+    // ServingPath sets these; a value given in `parallel` is a wiring error and must not be ignored silently.
     let layout = Glm53FlashDpAttnEpParallel::new(parallel.dp_size, parallel.max_model_len, String::new(), Vec::new(), Default::default());
     let chosen = |parallel: &Glm53FlashDpAttnEpParallel| (parallel.expert_exchange, parallel.kda_tp_gpus, parallel.rank_token_budget, parallel.kda_gate_b_merged,
         parallel.router_gate_once, parallel.moe_input_copy, parallel.moe_combine_add_in_mhc_post, (parallel.dsa_context_parallel, parallel.layer_context_parallel),
@@ -585,7 +585,7 @@ pub(super) fn sorted_capture_sizes(parallel: &Glm53FlashDpAttnEpParallel) -> Vec
     sizes
 }
 
-/// 检查一次迭代的输入（与原 arch 的 `normalize_input` 相同的规则）。
+/// Checks one iteration's input.
 pub(super) fn check(input: &UnifiedArchInput, dp_size: u16, max_model_len: u32, verify_width: u32) -> Result<(), String> {
     let data_parallel_size = usize::from(dp_size);
     if input.groups.len() != data_parallel_size {
@@ -635,8 +635,8 @@ impl UnisonGlm53FlashDpEpModel {
         &self.forward
     }
 
-    /// 各 rank 的批次：没有请求的 rank 是 dummy 批次（一个 KV 长 1 的 decode token，没有要采样的请求）；
-    /// 最忙的 rank 放得进最大捕获尺寸时所有 rank 补齐到同一个图尺寸，否则 eager、用真实行。
+    /// The ranks' batches. A rank without requests gets a dummy batch (one decode token at KV length 1, no request to sample); when the
+    /// busiest rank fits the largest capture size all ranks pad to the same graph size, otherwise they run eager with their real rows.
     pub(super) fn iteration_batch(&self, input: &UnifiedArchInput) -> IterationBatch {
         check(input, self.dp_size, self.max_model_len, 1).unwrap_or_else(|reason| panic!("invalid GLM-5.3 DP input: {reason}"));
         let rank_batches = input.groups.iter()
@@ -649,8 +649,8 @@ impl UnisonGlm53FlashDpEpModel {
     }
 }
 
-/// 各 rank 统一 CUDA graph：最忙的 rank 放得进最大捕获尺寸时全部补齐到同一个图尺寸，否则 eager、用真实行；
-/// 放得进且各 rank 都是纯 decode 时重放整图。
+/// One CUDA graph for all ranks: if the busiest rank fits the largest capture size, all pad to the same graph size, otherwise all run eager
+/// with their real rows. If it fits and every rank is pure decode, the full graph is replayed.
 fn coordinate_graphs(mut rank_batches: Vec<IterationBatch>, capture_sizes: &[u32]) -> Vec<IterationBatch> {
     let busiest = rank_batches.iter().map(|rank_batch| rank_batch.padded_token_count).max().unwrap_or(1);
     let fits = fits_capture(capture_sizes, busiest);
@@ -664,8 +664,8 @@ fn coordinate_graphs(mut rank_batches: Vec<IterationBatch>, capture_sizes: &[u32
     rank_batches
 }
 
-/// 投机验证的各 rank 批次：每个 decode 请求 verify_width 行。rank 的行按调度算（空 rank 跑一个 dummy 请求），attention 的行
-/// 另给一份 [`ATTENTION_BATCH`]。context_parallel：部署编译了拆 chunk 的形状。
+/// The ranks' batches for speculative verify, verify_width rows per decode request. A rank's rows are the scheduled ones (an empty rank
+/// runs a dummy request); attention's rows are separate, in [`ATTENTION_BATCH`]. context_parallel: split chunks are compiled.
 pub(super) fn verify_rank_batches(input: &SpeculativeArchInput, verify_width: u32, capture_sizes: &[u32], context_parallel: bool) -> Vec<IterationBatch> {
     let work: Vec<RankWork> = (0..input.groups.len()).map(|rank| RankWork::new(input, rank)).collect();
     let rank_batches = input.groups.iter().zip(&work)
@@ -680,7 +680,7 @@ pub(super) fn verify_rank_batches(input: &SpeculativeArchInput, verify_width: u3
         .collect();
     coordinate_graphs(rank_batches, capture_sizes).into_iter().zip(&input.groups).zip(&work).enumerate()
         .map(|(rank, ((mut rank_batch, group), work))| {
-            // 有拆开的 chunk 就有 rank 在算 prefill 行，不能重放整图。
+            // With a split chunk some rank runs prefill rows, so the full graph cannot be replayed.
             rank_batch.replays_full_graph &= input.dsa_cp.is_empty();
             let attention = own_attention_batch(work, group.decode_requests.iter().map(|request| request.kv_len), verify_width);
             let mut attention = kda_verify_batch(IterationBatch { replays_full_graph: rank_batch.replays_full_graph, ..attention });
@@ -695,7 +695,7 @@ pub(super) fn verify_rank_batches(input: &SpeculativeArchInput, verify_width: u3
         .collect()
 }
 
-/// 一个 rank 自己的 attention 请求：已有前缀、只追加一个 token 的 prefill 请求并进 decode；没有请求时是一个 dummy decode 请求。
+/// A rank's own attention requests: one-token appends to a prefix join the decodes; without any request, one dummy decode.
 fn own_attention_batch(work: &RankWork, decode_kv_lens: impl Iterator<Item = u32>, verify_width: u32) -> IterationBatch {
     let (prefill_chunk_pairs, appended_contexts) = split_short_appends(&work.prefill_chunk_pairs);
     let mut contexts: Vec<u32> = decode_kv_lens.chain(appended_contexts).collect();
@@ -705,7 +705,7 @@ fn own_attention_batch(work: &RankWork, decode_kv_lens: impl Iterator<Item = u32
     verify_attention_batch(prefill_chunk_pairs, contexts.into_iter(), verify_width)
 }
 
-/// 每个 decode 请求 verify_width 行，上下文不足 verify_width 的按 verify_width 算。
+/// verify_width rows per decode request; a context shorter than verify_width counts as verify_width.
 pub(super) fn verify_attention_batch(prefill_chunk_pairs: Vec<(u32, u32)>, decode_kv_lens: impl Iterator<Item = u32>, verify_width: u32) -> IterationBatch {
     let decode_requests: Vec<DecodeRequest> = decode_kv_lens
         .map(|context| DecodeRequest { kv_len: context.max(verify_width), query_len: verify_width, committed_rows: 1 })
@@ -721,7 +721,7 @@ impl IterwiseUnifiedModel for UnisonGlm53FlashDpEpModel {
         check(batch, self.dp_size, self.max_model_len, 1)
     }
 
-    /// 一个 DP rank 上一个请求的 cache（请求所在的 rank）：DSA 层的 KV 和 KDA 层全部 64 个头的状态。
+    /// One request's cache on its DP rank: the KV of the DSA layers and the state of the KDA layers' 64 heads.
     fn kv_cache_layout(&self) -> KvCacheLayout {
         self.kv_cache_layout.clone()
     }
@@ -730,7 +730,7 @@ impl IterwiseUnifiedModel for UnisonGlm53FlashDpEpModel {
         self.weight_layout.clone()
     }
 
-    /// kpool DSA 的 top-k 上限让必要工作量随每个请求的上下文变化。
+    /// The kpool DSA's top-k cap makes the necessary work vary with each request's context.
     fn logs_decode_kv_lens(&self) -> bool {
         true
     }
@@ -756,8 +756,8 @@ impl IterwiseUnifiedModel for UnisonGlm53FlashDpEpModel {
     }
 }
 
-/// 对照原 arch。两边的层折叠和 slot 名不同，所以按 (L1 kind, config 的值) 分组比较：每组的 slot 次数
-/// （乘上外层 Scale）、每组的 time/flops/bytes 总量，以及迭代总和。
+/// Checks against the golden files. Folding and slot names may differ, so comparison is by (L1 kind, config values): each group's slot
+/// count (times its outer Scales) and time/flops/bytes totals, and the iteration's total.
 #[cfg(test)]
 pub(super) mod tests {
     use std::path::Path;
@@ -775,7 +775,7 @@ pub(super) mod tests {
         Glm53FlashModelCfg::from_json(&path).unwrap()
     }
 
-    /// 与 public preset 相同的 CUDA graph 捕获尺寸。
+    /// The CUDA graph capture sizes of the public preset.
     pub(in super::super) fn capture_sizes() -> Vec<u32> {
         let mut sizes = vec![1, 2, 4];
         sizes.extend((8..=256).step_by(8));
@@ -787,12 +787,12 @@ pub(super) mod tests {
         Glm53FlashDpAttnEpParallel::new(dp_size, 131072, "NVIDIA B200".into(), capture_sizes(), Default::default())
     }
 
-    /// public preset 的 balanced_c32 路由 corpus。
+    /// The balanced_c32 routing corpus of the public preset.
     pub(in super::super) fn corpus_path() -> String {
         hub_file("c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm53_flash_fp8/vllm/balanced_c32/capture/20260924/manifest.json")
     }
 
-    /// 数值测试用 corpus（profile.db 的行按它采样），结构测试用 uniform。
+    /// Metric tests use the corpus (profile.db's rows were sampled from it), structure tests a uniform distribution.
     pub(in super::super) fn demand(model: &Glm53FlashModelCfg, verify_tokens: u32, uses_corpus: bool) -> ExpertDemand {
         if !uses_corpus {
             return ExpertDemand::popularity(&RoutingDistribution::uniform(288), 42);
@@ -800,7 +800,7 @@ pub(super) mod tests {
         ExpertDemand::corpus(&corpus_path(), verify_tokens, 0..model.num_moe_layers() as usize).unwrap()
     }
 
-    /// (checkpoint, dp)。
+    /// (checkpoint, dp).
     const DEPLOYMENTS: [(&str, u16); 3] = [("glm53_flash", 4), ("glm53_flash", 8), ("glm53_flash_nvfp4", 4)];
 
     const FOLDINGS: [LayerFolding; 2] = [LayerFolding::AdjacentIdentical, LayerFolding::AllIdentical];
@@ -816,18 +816,18 @@ pub(super) mod tests {
         (before, after)
     }
 
-    /// 原 arch 一个 MoE 层组里编了两份的主 stream 段（gate → 量化 → dispatch → experts → combine）的 slot。
+    /// Slots of the main-stream section (gate → quantize → dispatch → experts → combine), compiled twice per MoE layer group.
     struct MainStreamCopies {
-        /// 窗口里、和 aux stream 共享专家并排的那份。
+        /// The copy inside the window, beside the aux stream's shared expert.
         beside_shared: Vec<usize>,
-        /// 同一个窗口里 aux stream 上的共享专家。
+        /// The shared expert on the aux stream of the same window.
         aux_stream_shared: Vec<usize>,
-        /// 窗口外单独的那份：没有 rank 用 aux stream 时计价。
+        /// The copy outside the window, priced when no rank uses the aux stream.
         alone: Vec<usize>,
     }
 
-    /// 按结构找原 arch 的两份：`Parallel[主 stream, 共享专家]` 的下一个兄弟就是单独那份。两份的树形和逐 slot 的
-    /// (名字, kind, config) 必须完全相同，否则报错。
+    /// Finds the two copies by structure: the next sibling of `Parallel[main stream, shared expert]` is the copy alone. Their tree shapes
+    /// and each slot's (name, kind, config) must be identical, otherwise this fails.
     fn main_stream_copies(tree: &CostTree) -> Vec<MainStreamCopies> {
         fn unlabeled(node: &CostNode) -> &CostNode {
             match node {
@@ -842,7 +842,7 @@ pub(super) mod tests {
                 CostNode::Scale { child, .. } | CostNode::Labeled { child, .. } => leaves(child, slots),
             }
         }
-        /// 去掉标签的树形，叶子写成 (名字, kind, config)。
+        /// The tree shape without labels, each leaf written as (name, kind, config).
         fn shape(tree: &CostTree, node: &CostNode) -> String {
             let list = |children: &[CostNode]| children.iter().map(|child| shape(tree, child)).collect::<Vec<_>>().join(", ");
             match node {
@@ -882,8 +882,9 @@ pub(super) mod tests {
         found
     }
 
-    /// 原 arch 的树，MoE 主 stream 单独的那份记 0 次：两份逐 slot 相同（[`main_stream_copies`] 检查），每次迭代恰有一份计价
-    /// （[`compare_batch`] 检查），DSL 录一份。只去掉这一段，别处的次数差别照样报错。
+    /// `original`'s tree with the MoE main stream's lone copy counted 0 times: the copies are identical slot by slot
+    /// ([`main_stream_copies`] checks) and exactly one is priced per iteration ([`compare_batch`] checks), while the DSL records one. Other
+    /// differences still fail.
     fn with_one_main_stream(tree: &CostTree) -> CostTree {
         fn walk(node: &CostNode, alone: &std::collections::BTreeSet<usize>) -> CostNode {
             let list = |children: &[CostNode]| children.iter().map(|child| walk(child, alone)).collect::<Vec<_>>();
@@ -930,13 +931,13 @@ pub(super) mod tests {
         (0..count).map(|request| first + 97 * request).collect()
     }
 
-    /// 一个迭代：给的 rank 依次铺满 dp 个 rank（不够时循环）。
+    /// One iteration: the given ranks fill the dp ranks in order, repeated as needed.
     fn iteration(dp_size: u16, pattern: &[ArchGroupInput]) -> UnifiedArchInput {
         let groups: Vec<ArchGroupInput> = (0..usize::from(dp_size)).map(|index| pattern[index % pattern.len()].clone()).collect();
         UnifiedArchInput { redistributed_prefix_tokens: Vec::new(), back_pass: None, tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups }
     }
 
-    /// 均衡 decode、不均衡 decode（含空 rank，补齐到同一个图尺寸）、prefill 级的 rank 迫使 eager（含空 rank 和混合批次）。
+    /// Balanced decode; unbalanced decode with an empty rank, padded to one graph size; a prefill-sized rank that forces eager.
     fn batches(dp_size: u16) -> Vec<(&'static str, UnifiedArchInput)> {
         vec![
             ("decode_balanced_37", iteration(dp_size, &[rank(vec![], decodes(37, 900))])),
@@ -949,14 +950,14 @@ pub(super) mod tests {
         ]
     }
 
-    /// 这次迭代走哪条路径：decode 的 indexer（logits 和 top-k）跑不跑、KDA 走 chunk prefill 还是逐步递推。
+    /// The path an iteration takes: whether the decode indexer (logits, top-k) runs, and whether KDA uses chunk prefill or the recurrence.
     struct ExpectedPath {
         decode_indexer: bool,
         chunk_prefill: bool,
         recurrent_decode: bool,
     }
 
-    /// 确认批次真的走到了要测的路径，免得对照在别的路径上空过。
+    /// Checks that the batch really takes the path under test, so the comparison does not pass on another one.
     fn assert_path(context: &str, evaluated: &Evaluated, expected: &ExpectedPath) {
         for (kind, runs) in [("dsa_paged_mqa_logits_decode", expected.decode_indexer), ("dsa_persistent_topk_decode", expected.decode_indexer),
             ("kda_chunk_prefill", expected.chunk_prefill), ("kda_recurrent_decode", expected.recurrent_decode)] {
@@ -964,10 +965,11 @@ pub(super) mod tests {
         }
     }
 
-    /// 同一批次在两边各算一次；返回 DSL 一侧的求值。
+    /// Evaluates one batch on both sides; returns the DSL side.
     fn compare_batch(golden: &mut Golden, context: &str, before: &original::Glm53FlashDpAttnEpModel, after: &UnisonGlm53FlashDpEpModel, batch: &UnifiedArchInput) -> Evaluated {
         let expected = Evaluated::iterwise(before, before.cost_tree(), batch);
-        // 次数对照里只算一份的依据：主 stream 的两份每次恰有一份计价，且有 rank 用 aux stream 时是窗口里那份。
+        // Why the counts take one copy only: each time exactly one main-stream copy is priced, the window's if any rank uses the aux
+        // stream.
         let runs = |slots: &[usize]| slots.iter().any(|&slot| {
             let metrics = &expected.slots[slot].m;
             metrics.time_ms != 0.0 || metrics.flops != 0.0 || metrics.bytes != 0.0
@@ -979,7 +981,7 @@ pub(super) mod tests {
         golden.original(context, &expected);
         let actual = Evaluated::iterwise(after, after.forward_program().tree().clone(), batch);
         golden.check(context, &actual);
-        // cost tree 是按 stream 排时间的化简：同一组 slot 两种算法应相等（f32 与 f64 累加的差在 1e-5 以内）。
+        // The cost tree is a reduction of the per-stream schedule: on the same slots both agree (f32 and f64 sums within 1e-5).
         let scheduled_ms = after.forward_program().schedule_from_slots(&actual.slots).total_ms;
         let tree_ms = f64::from(actual.total.m.time_ms);
         assert!((scheduled_ms - tree_ms).abs() <= 1e-5 * tree_ms, "{context} schedule {scheduled_ms} vs cost tree {tree_ms}");
@@ -1002,8 +1004,8 @@ pub(super) mod tests {
         golden.finish();
     }
 
-    /// 短 append（前缀后只追加 1 个 token）按 decode 跑，以及上下文都不超过 index_topk（2048）的 decode。跳不跳 indexer
-    /// 按 rank 判断（这个 rank 有没有更长的请求），重放整图要所有 rank 都是纯 decode 且放得进图。
+    /// One-token appends to a prefix, which run as decodes, and decodes whose contexts are all within index_topk (2048). A rank skips the
+    /// indexer if it has no longer request; replaying the full graph needs every rank to be pure decode and fit the graph.
     fn short_batches(dp_size: u16) -> Vec<(&'static str, UnifiedArchInput, ExpectedPath)> {
         let short_contexts = |count: u32| (0..count).map(|request| 300 + request * 7 % 1700).collect::<Vec<u32>>();
         vec![

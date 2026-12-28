@@ -1,10 +1,9 @@
-//! Ergo MXFP4（vLLM）：`arch/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark.rs` 和 `arch/ergo_vllm_mxfp4_pp.rs` 的 DSL 版本，建模逐项照搬
-//! （各 kernel 的取舍和出处见原 arch 和它的 worklet 的文档）。
+//! Ergo MXFP4 (vLLM). One network ([`model`]) covers every deployment: TP × DP attention + EP MoE, with or without the DSpark draft
+//! ([`dspark_draft`](super::dspark_draft)), and pipeline parallelism ([`pipeline`]: each stage is a run of layers at TP1 / EP1). Engine
+//! rules are in [`batch`].
 //!
-//! 一份网络（[`model`]）覆盖全部部署：TP × DP attention + EP MoE，带或不带 DSpark draft（draft 见
-//! [`dspark_draft`](super::dspark_draft)），流水线并行（[`pipeline`]：每个 stage 是 TP1 / EP1 的一段层）。引擎规则在 [`batch`]。
-//!
-//! 与原 arch 的差别：流水线每 token 的传输字节由 stage 输出端口的张量算出，残差流是 fp32，见 [`pipeline`]。
+//! Source: `vllm/models/ergo/model.py` (`ErgoReluSquaredFeedForward`, `ErgoMoEFeedForward.forward_mega_moe`). Fused projections:
+//! `torch.ops.symm_mem.fused_all_gather_matmul` from 2048 rows, `Sm100GemmRsAr` from 1024. Attention: `flashinfer_trtllm_gen`.
 
 mod attention;
 pub(crate) mod batch;
@@ -39,7 +38,8 @@ use crate::unison::op::AllReducePath;
 use self::batch::BatchRules;
 use self::model::{Deployment, Ergo};
 
-/// 部署：每个 kernel 的候选 backend，取自 `parallel.backends`。`samples`：录的这段层后面有采样（流水线只有最后一个 stage 有）。
+/// Candidate backends of every kernel, from `parallel.backends`. `samples`: sampling follows the recorded layers (in a pipeline only the
+/// last stage).
 fn backend_defaults(parallel: &ErgoParallel, samples: bool) -> BackendDefaults {
     let backends = &parallel.backends;
     let mut defaults = BackendDefaults::new()
@@ -70,7 +70,7 @@ fn backend_defaults(parallel: &ErgoParallel, samples: bool) -> BackendDefaults {
     defaults
 }
 
-/// 编译好的 Ergo（整个网络，或流水线的一个 stage）。不带 draft 时走 [`IterwiseUnifiedModel`]，带 draft 走 [`SpeculativeUnifiedModel`]。
+/// A compiled Ergo (whole network or one pipeline stage): [`IterwiseUnifiedModel`] without a draft, else [`SpeculativeUnifiedModel`].
 pub struct UnisonErgoModel {
     pub name: String,
     rules: BatchRules,
@@ -78,7 +78,7 @@ pub struct UnisonErgoModel {
     forward: CompiledProgram,
 }
 
-/// `draft` 为 None 时不投机，要求 `parallel.draft_tokens == 0`。
+/// With `draft` None there is no speculation, and `parallel.draft_tokens == 0` is required.
 #[allow(clippy::too_many_arguments)]
 pub fn build(name: String, model: &ErgoModelCfg, draft: Option<&DsparkConfig>, parallel: ErgoParallel, demand: &ExpertDemand, folding: LayerFolding,
     bridge: &PerfApiBridge) -> Result<UnisonErgoModel, BuildError> {
@@ -93,14 +93,14 @@ pub fn build(name: String, model: &ErgoModelCfg, draft: Option<&DsparkConfig>, p
     Ok(UnisonErgoModel { name, rules, kv_cache_layout, forward })
 }
 
-/// 录制网络的一段层：第 0 层前面的 embedding、最后一层后面的采样和 draft 跟着它们的层走。
+/// Records a run of layers. The embedding goes with layer 0; sampling and the draft go with the last layer.
 fn record_layers(model: &ErgoModelCfg, draft: Option<&DsparkConfig>, parallel: &ErgoParallel, demand: &ExpertDemand, layers: Range<u32>) -> Recording {
     let deployment = Deployment::new(model, parallel);
     dsl::record(&parallel.gpu_name, || {
         dsl::provide_row_counts(batch::PROVIDED_ROW_COUNTS);
         dsl::provide_row_counts(crate::unison::model::dspark_draft::PROVIDED_ROW_COUNTS);
         let draft = draft.map(|config| {
-            // 没有融合 all-reduce 的 backend：全走 NCCL。
+            // No backend for the fused all-reduce: everything goes through NCCL.
             let path = if parallel.backends.draft_ar_fusion.is_empty() { AllReducePath::Nccl } else { AllReducePath::FusionThenNccl { max_rows: parallel.max_step_rows() } };
             (DsparkDraft::new(config, parallel.draft_tokens, deployment.group(), path), config.num_aux_layers)
         });
@@ -108,7 +108,7 @@ fn record_layers(model: &ErgoModelCfg, draft: Option<&DsparkConfig>, parallel: &
     })
 }
 
-/// 拒绝的部署与原 arch 的 `build` / `build_nospec` 相同。
+/// Rejects sizes that do not divide over the ranks and draft settings that do not fit.
 fn check_deployment(model: &ErgoModelCfg, draft: Option<&DsparkConfig>, parallel: &ErgoParallel) -> Result<(), String> {
     let (tp, dp) = (u32::from(parallel.tp_size), u32::from(parallel.dp_size));
     if tp == 0 || dp == 0 {

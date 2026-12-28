@@ -1,157 +1,175 @@
-//! 一次调用算的是什么、常数是多少：只给读录制和执行 IR 的人和执行器看（[`crate::unison::export`] 写成调用的 `math`）。
+//! What a call computes and with which constants, for readers of the recording and the execution IR and for the executor
+//! ([`crate::unison::export`] writes it as the call's `math`).
 //!
-//! 不进 kernel 的 config、profile 查询键和 `fold_key`：改常数不改计价。值为 None 的字段是还没查到出处、或还没从模型的 config
-//! 接进来，不要当成“没有这个常数”。
+//! Not part of the kernel config, the profile query key or `fold_key`: changing a constant does not change the price. A field that is None
+//! has no source found yet, or is not wired from the model's config yet; do not read it as "this constant does not exist".
 
 use serde::Serialize;
 
 use crate::unison::op::QueryShardExchange;
 
-/// mHC 的 post multiplier：checkpoint 和 config 都没有，引擎里写死。
-/// 出处（vLLM 5629b2614）：`models/glm5next/common/model.py` 的 `_MHC_POST_MULT_VALUE`，
-/// `models/deepseek_v4/nvidia/model.py`、`models/deepseek_v41/nvidia/model.py` 的 `hc_post_alpha`。
+/// mHC's post multiplier, hard-coded in the engine: neither the checkpoint nor the config has it.
+/// Source (vLLM 5629b2614): `_MHC_POST_MULT_VALUE` in `models/glm5next/common/model.py`; `hc_post_alpha` in
+/// `models/deepseek_v4/nvidia/model.py` and `models/deepseek_v41/nvidia/model.py`.
 pub const MHC_POST_MULTIPLIER: f64 = 2.0;
 
-/// 带门的输出 norm 的 eps：`FusedRMSNormGated` 的默认参数，GLM-5.3-Flash 和 Kimi K3 建它时都没有另给。
-/// 出处（vLLM 5629b2614）：`third_party/flash_linear_attention/ops/kda.py`、`models/glm5next/common/kda.py`、`models/kimi_k3/nvidia/kda.py`。
+/// eps of the gated output norm: the default of `FusedRMSNormGated`, which GLM-5.3-Flash and Kimi K3 build without passing one. Source
+/// (vLLM 5629b2614): `third_party/flash_linear_attention/ops/kda.py`, `models/glm5next/common/kda.py`, `models/kimi_k3/nvidia/kda.py`.
 pub const FUSED_RMS_NORM_GATED_EPS: f64 = 1e-5;
 
-/// gate 行数不超过它时，vLLM 换成 bf16 输入、fp32 输出的低延迟 kernel（和 cuBLAS 的差在末几位）。
-/// 出处（vLLM 5629b2614）：`model_executor/layers/fused_moe/router/gate_linear.py` 的 `GateLinear.LL_BF16_MAX_TOKENS`、
-/// `model_executor/kernels/linear/cute_dsl/ll_bf16.py` 的 `ll_bf16_gemm`。
+/// Up to this many gate rows, vLLM switches to a low-latency kernel with bf16 input and fp32 output (it differs from cuBLAS in the
+/// last bits). Source (vLLM 5629b2614): `GateLinear.LL_BF16_MAX_TOKENS` in
+/// `model_executor/layers/fused_moe/router/gate_linear.py`, `ll_bf16_gemm` in `model_executor/kernels/linear/cute_dsl/ll_bf16.py`.
 pub const ROUTER_GATE_LOW_LATENCY_MAX_ROWS: u32 = 16;
 pub const ROUTER_GATE_LOW_LATENCY_KERNEL: &str = "vllm.model_executor.kernels.linear.cute_dsl.ll_bf16.ll_bf16_gemm";
 
-/// kpool indexer 的 key 那个 LayerNorm 的 eps，config 里没有。
-/// 出处（vLLM 5629b2614）：`models/glm5next/common/attention.py` 的 `self.k_norm = LayerNorm(self.head_dim, eps=1e-6, dtype=torch.float32)`。
+/// eps of the LayerNorm on the kpool indexer's key; the config does not have it.
+/// Source (vLLM 5629b2614): `models/glm5next/common/attention.py`, `self.k_norm = LayerNorm(self.head_dim, eps=1e-6, dtype=torch.float32)`.
 pub const INDEX_KEY_LAYER_NORM_EPS: f64 = 1e-6;
 
-/// indexer 的 query 和池 key 按行量化成 fp8 的两个常数：scale = 2^⌈log2(max(absmax, absmax_floor) / fp8_max)⌉，存的是 y / scale。
-/// 出处（vLLM 5629b2614）：`models/glm5next/nvidia/ops/kpool_compress.py`，query 的 `_fwht_quant_kernel` 和写池的两个 kernel 都写死这一组。
+/// The constants that quantize the indexer's query and pool keys to fp8 by row: scale = 2^⌈log2(max(absmax, absmax_floor) /
+/// fp8_max)⌉, stored y / scale. Source (vLLM 5629b2614): `models/glm5next/nvidia/ops/kpool_compress.py`; the query's
+/// `_fwht_quant_kernel` and both pool-writing kernels hard-code them.
 pub const INDEX_FP8_QUANT: PowerOfTwoFp8Quant = PowerOfTwoFp8Quant { absmax_floor: 1e-4, fp8_max: 448.0 };
 
-/// 状态搬运在 vLLM 里的真实 kernel；计价按 elementwise 的字节，backend 不是它们。
-/// 出处（vLLM 5629b2614）：`models/glm5next/common/kda.py` 的 `_forward` 在 chunk kernel 前后各调一次。
+/// The kernels that really move the state in vLLM. The price is elementwise by bytes, so the backend is not one of them.
+/// Source (vLLM 5629b2614): `_forward` in `models/glm5next/common/kda.py` calls one before and one after the chunk kernel.
 pub const GATHER_STATE_KERNEL: &str = "vllm.model_executor.layers.mamba.ops.gather_initial_states.gather_initial_states";
 pub const SCATTER_STATE_KERNEL: &str = "vllm.model_executor.layers.mamba.ops.scatter_states.scatter_states";
 
-/// 逐块量化的常数。出处（vLLM 5629b2614）：`model_executor/layers/quantization/utils/fp8_utils.py` 的 `per_token_group_quant_fp8`。
+/// Constants of blockwise quantization. Source (vLLM 5629b2614): `per_token_group_quant_fp8` in
+/// `model_executor/layers/quantization/utils/fp8_utils.py`.
 pub const BLOCK_FP8_QUANT: PowerOfTwoFp8Quant = PowerOfTwoFp8Quant { absmax_floor: 1e-10, fp8_max: 448.0 };
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum OpMath {
-    /// left + right。
+    /// left + right.
     Add,
-    /// silu(min(gate, limit)) · clamp(up, −limit, limit)；输入前一半是 gate。
+    /// silu(min(gate, limit)) · clamp(up, −limit, limit); the first half of the input is gate.
     ClampedSwiglu { limit: Option<f64> },
     Sigmoid,
-    /// 把这一迭代 prefill 请求的状态从状态池取出来，值不变；这一段是请求的第一段（之前没有状态）时不读状态池，用 new_request_state。
+    /// Reads the iteration's prefill requests' states from the state pool, values unchanged. A request's first chunk has no
+    /// earlier state: it uses new_request_state instead of the pool.
     GatherRequestState { new_request_state: f64, kernel: &'static str },
-    /// 把 prefill 请求的新状态写回状态池，值不变。
+    /// Writes the prefill requests' new states back to the state pool, values unchanged.
     ScatterRequestState { kernel: &'static str },
-    /// 每行每 group_size 个元素一组，按 [`PowerOfTwoFp8Quant`] 量化成 fp8。
+    /// Quantizes every group_size elements of a row to fp8 by [`PowerOfTwoFp8Quant`].
     BlockFp8Quant { group_size: u32, #[serde(flatten)] quant: PowerOfTwoFp8Quant, scale_layout: BlockScaleLayout },
-    /// x / sqrt(mean(x²) + eps) · weight。
+    /// x / sqrt(mean(x²) + eps) · weight.
     RmsNorm { eps: Option<f64> },
-    /// (x − mean) / sqrt(var + eps) · weight + bias，在 fp32 里算。
+    /// (x − mean) / sqrt(var + eps) · weight + bias, computed in fp32.
     LayerNorm { eps: f64, reduction: ReductionKernel },
-    /// 同一个张量复制成 copies 份，放在新的一维（[rows, copies, …]）。
+    /// `copies` copies of one tensor along a new dimension ([rows, copies, …]).
     CopyStreams { copies: u32 },
-    /// 沿 [rows, count, …] 的第二维取平均。
+    /// The mean over the second dimension of [rows, count, …].
     MeanOfStreams { count: u32 },
     ToFp32,
-    /// 没有自己的 IR 张量的小发射（下标、掩码、长度）：formula 是它算的式子。
+    /// A small launch without IR tensors of its own (indices, masks, lengths); formula is what it computes.
     Launch { formula: &'static str },
-    /// 把融合投影的一行拆开：latents 做 RMSNorm（latent_norm_eps 为 None 时不做，由后面的 norm 做），index_key 做 LayerNorm。
-    /// pool_update 有值时另外把 latent kv 写进 MLA cache、把 index_key 和 gate_score 写进 indexer 的 cache（同 [`OpMath::UpdatePools`]）。
+    /// Splits a row of the fused projection: RMSNorm on latents (skipped when latent_norm_eps is None; a later norm does it),
+    /// LayerNorm on index_key. With pool_update it also writes the latent KV to the MLA cache, and index_key and gate_score to
+    /// the indexer's cache (as [`OpMath::UpdatePools`]).
     SplitHiddenRows { latent_norm_eps: Option<f64>, index_key_norm_eps: f64, pool_update: Option<PoolCompressionMath> },
-    /// 每行（一个头）y = H·x / sqrt(列数)，H 是 ±1 的 Hadamard 矩阵（Sylvester 次序），y 舍入到 bf16 再按 [`PowerOfTwoFp8Quant`] 量化。
-    /// weight_scale 有值时另外算 [`OpMath::IndexerWeightScale`]。
+    /// Per row (one head), y = H·x / sqrt(columns), where H is the ±1 Hadamard matrix in Sylvester order; y is rounded to bf16,
+    /// then quantized by [`PowerOfTwoFp8Quant`]. With weight_scale it also computes [`OpMath::IndexerWeightScale`].
     HadamardFp8Quant { #[serde(flatten)] quant: PowerOfTwoFp8Quant, weight_scale: Option<f64> },
-    /// 每头权重 · 这个头的 query 量化 scale · scale；scale = index_head_dim^-0.5 · index_heads^-0.5。
+    /// Per-head weight · that head's query quantization scale · scale, with scale = index_head_dim^-0.5 · index_heads^-0.5.
     IndexerWeightScale { scale: f64 },
-    /// prefill 的第 i 行取出以它结尾的一池：out[i, o] = x[max(i − (tokens_per_pool − 1), 0) + o]。i 从这一迭代的第一个 prefill 行数起，
-    /// decode 行不读；key 和 gate_score 各取一次。
+    /// Prefill row i gathers the pool that ends at it: out[i, o] = x[max(i − (tokens_per_pool − 1), 0) + o]. i counts from the
+    /// iteration's first prefill row and decode rows are not read. key and gate_score are gathered once each.
     GatherPools { tokens_per_pool: u32 },
-    /// 位置 p 满足 p % tokens_per_pool = tokens_per_pool − 1 的 prefill 行（且不是这一迭代最前面的 tokens_per_pool − 1 个 prefill 行）结束第 p / tokens_per_pool 个池：
-    /// 按 [`PoolCompressionMath`] 压成一个 key 写进 pool_cache。其余行不写。
+    /// A prefill row at position p with p % tokens_per_pool = tokens_per_pool − 1 ends pool p / tokens_per_pool, unless it is
+    /// among the iteration's first tokens_per_pool − 1 prefill rows. That pool is compressed by [`PoolCompressionMath`] into one
+    /// key in pool_cache. Other rows write nothing.
     WritePools(PoolCompressionMath),
-    /// 每个 prefill 请求这一段的最后 tokens_per_pool 个 token：tail_cache[请求, 0, p % ring] = key，tail_cache[请求, 1, p % ring] = gate_score，
-    /// 供 decode 接着凑池。ring 是 tail_cache 的第三维。
+    /// The last tokens_per_pool tokens of each prefill request's chunk: tail_cache[request, 0, p % ring] = key,
+    /// tail_cache[request, 1, p % ring] = gate_score, from which decode continues the pool. ring is tail_cache's third dimension.
     SeedPoolTail { tokens_per_pool: u32 },
-    /// 每个 decode 行：把 key 和 gate_score 写进 tail_cache（位置同 [`OpMath::SeedPoolTail`]）；这个 token 结束一池时，从 tail_cache 读回整池，
-    /// 按 [`PoolCompressionMath`] 压成一个 key 写进 pool_cache。
+    /// Each decode row writes key and gate_score to tail_cache (positions as in [`OpMath::SeedPoolTail`]). When its token ends a pool,
+    /// it reads the pool back from tail_cache, compresses it by [`PoolCompressionMath`] into one key and writes that to pool_cache.
     UpdatePools(PoolCompressionMath),
-    /// logits[行, 池] = Σ_头 weights[头] · max(query[头] · 池的 key, 0) · 池的 scale；位置 p 的行看得到 (p + 1) / tokens_per_pool 个池（向下取整）。
+    /// logits[row, pool] = Σ_head weights[head] · max(query[head] · the pool's key, 0) · the pool's scale. A row at position p
+    /// sees (p + 1) / tokens_per_pool pools, rounded down.
     PoolLogits { tokens_per_pool: u32 },
-    /// 每行选 logits 最大的 count 个池，次序不定；看得到的不足 count 个时其余填 −1。
+    /// Selects the `count` pools with the largest logits per row, in no fixed order; when fewer are visible, the rest is −1.
     SelectPools { count: u32 },
-    /// prefill 行的 [`OpMath::PoolLogits`] 和 [`OpMath::SelectPools`]，key 读 [`OpMath::GatherPoolKeys`] 取好的那一份。
+    /// [`OpMath::PoolLogits`] and [`OpMath::SelectPools`] for prefill rows, reading the keys that [`OpMath::GatherPoolKeys`] gathered.
     ScoreAndSelectPools { tokens_per_pool: u32, count: u32 },
-    /// 打分前把 prefill 请求散在各页的池 key 和 scale 拷成连续的一份，每个请求 ⌊上下文长度 / tokens_per_pool⌋ 个池：vLLM 的 `cp_gather_indexer_k_quant_cache`。
+    /// Before scoring, copies the prefill requests' pool keys and scales from their scattered pages into contiguous storage,
+    /// ⌊context length / tokens_per_pool⌋ pools per request: vLLM's `cp_gather_indexer_k_quant_cache`.
     GatherPoolKeys { tokens_per_pool: u32 },
-    /// 选中的池号从 int32 转成 int64。
+    /// Converts the selected pool indices from int32 to int64.
     ToInt64 { rows: RowGroup },
-    /// 池 → token 下标：第 j 个池给出 pool · tokens_per_pool + o（o < tokens_per_pool；pool 是 −1 时全为 −1），后面接还没满的池里的 token
-    /// [⌊长度 / tokens_per_pool⌋ · tokens_per_pool, 长度)，不足填 −1；长度 = 位置 + 1。只算 rows 这些行：prefill 行和 decode 行各发射一次，先 prefill。
+    /// Pools → token indices: pool j gives pool · tokens_per_pool + o (o < tokens_per_pool; all −1 when pool is −1), followed by
+    /// the tokens of the unfinished pool [⌊length / tokens_per_pool⌋ · tokens_per_pool, length), padded with −1; length =
+    /// position + 1. Covers only `rows`: prefill rows and decode rows are one launch each, prefill first.
     ExpandPools { tokens_per_pool: u32, rows: RowGroup },
-    /// 整个下标缓冲（全部行、全部列）写成 value。
+    /// Fills the whole index buffer (every row and column) with value.
     ClearTokenIndices { value: i32 },
-    /// 展开的下标拷进下标缓冲 rows 这些行的前几列，其余列保持 −1。
+    /// Copies the expanded indices into the first columns of `rows` in the index buffer; the other columns stay −1.
     WriteTokenIndices { rows: RowGroup },
-    /// 上下文都不超过 index_topk、没有打分时：rows 这些行的第 c 列写 c（c ≤ 位置），其余写 −1。
+    /// For when no context exceeds index_topk and nothing is scored: column c of `rows` gets c if c ≤ position, else −1.
     WriteCausalIndices { rows: RowGroup },
-    /// latent_kv / cache_scale 转成 fp8，按每行的 (请求, 位置) 写进 MLA cache。
+    /// Converts latent_kv / cache_scale to fp8 and writes it to the MLA cache at each row's (request, position).
     WriteLatentCache { cache_scale: f64 },
-    /// 输出 = softmax(query · kᵀ · softmax_scale) · v，k 和 v 都是 cache 里同一份 latent，只看 token_indices 里不是 −1 的位置；没有 rope。
-    /// 读出来的 k、v 乘 cache_scale。这一迭代的 latent 已由前面的 [`OpMath::WriteLatentCache`] 写进去。
+    /// output = softmax(query · kᵀ · softmax_scale) · v, where k and v are the same latent in the cache, over the positions in
+    /// token_indices that are not −1, without rope. k and v are multiplied by cache_scale when read. [`OpMath::WriteLatentCache`]
+    /// has already written this iteration's latents.
     SparseMla { softmax_scale: f64, cache_scale: f64, rows: SparseMlaRows },
-    /// 每个 prefill 请求的稠密 attention：softmax(q · kᵀ · softmax_scale) · v。keys 说明看哪些 key；returns_lse 时另外给出每个 (行, 头) 的 logsumexp。
+    /// Dense attention per prefill request: softmax(q · kᵀ · softmax_scale) · v. `keys` says which keys are visible; with
+    /// returns_lse it also returns the logsumexp of each (row, head).
     DenseAttention { softmax_scale: f64, keys: DenseAttentionKeys, returns_lse: bool },
-    /// 把 prefill 请求已经在 MLA cache 里的前文按请求拷成连续的 [前文 token 数之和, latent]，fp8 乘 cache_scale 还原成激活的 dtype。
+    /// Copies the prefill requests' prefixes from the MLA cache into contiguous [total prefix tokens, latent], one request after
+    /// another, converting fp8 back to the activation dtype by multiplying cache_scale.
     GatherLatentCache { cache_scale: f64 },
-    /// 两段不相交的 key 各算的 attention 合成一次：w = exp(lse − max(lse_a, lse_b))，输出 = (w_a · a + w_b · b) / (w_a + w_b)。
+    /// Merges two attentions over disjoint keys: w = exp(lse − max(lse_a, lse_b)), output = (w_a · a + w_b · b) / (w_a + w_b).
     MergeByLogsumexp,
-    /// 把输入写进输出的同一段行，数值不变。
+    /// Writes the input to the same rows of the output, values unchanged.
     CopyRows,
-    /// 取这个 rank 要算的行：输出先是全部 decode 行，再是 ShardQ 分给这个 rank 的 prefill 行（[`OpMath::QueryShardExchange`] 的分法，行号升序）。
+    /// Selects the rows this rank computes: all decode rows, then the prefill rows ShardQ gives this rank (sharded as in
+    /// [`OpMath::QueryShardExchange`], ascending row index).
     SelectShardRows { rank_count: u32, blocks_per_request: u32 },
-    /// ShardQ 的跨 rank 换分片，只换 prefill 行。每个 prefill 请求这一段的 len 个 token 切成 blocks_per_request = 2 · rank_count 块，第 b 块是
-    /// [⌊b · len / 块数⌋, ⌊(b + 1) · len / 块数⌋)，归第 min(b, 块数 − 1 − b) 个 rank。
-    /// - HeadsToTokens：每个 rank 有全部 prefill 行、自己的 heads_per_rank 个头 → 自己分到的行（行号升序）、全部头（第 r · heads_per_rank 个头起是 rank r 的）；
-    /// - TokensToHeads：反过来，每行写回它原来的行号。
+    /// ShardQ's resharding across ranks, prefill rows only. A prefill request's chunk of len tokens is cut into blocks_per_request =
+    /// 2 · rank_count blocks. Block b is [⌊b · len / blocks⌋, ⌊(b + 1) · len / blocks⌋) and belongs to rank min(b, blocks − 1 − b).
+    /// - HeadsToTokens: from all prefill rows with the rank's own heads_per_rank heads, to the rank's own rows (ascending) with all
+    ///   heads (rank r's start at head r · heads_per_rank);
+    /// - TokensToHeads: the reverse; every row goes back to its original row index.
     QueryShardExchange { direction: QueryShardExchange, rank_count: u32, heads_per_rank: u32, blocks_per_request: u32 },
-    /// 各 rank 的 [rows, shard] 收到每个 rank：输出的第 r · shard 列起是 rank r 的。
+    /// Every rank receives all ranks' [rows, shard]; rank r's columns start at r · shard in the output.
     AllGatherColumns { rank_count: u32 },
-    /// all-gather 收来的是一个 rank 接一个 rank 的 [rank_count, rows, shard]：拷成每行连续的 [rows, rank_count · shard]，数值不变。
+    /// The all-gather receives [rank_count, rows, shard], one rank after another; copies it to [rows, rank_count · shard],
+    /// contiguous per row, values unchanged.
     GatheredRanksToRows { rank_count: u32 },
-    /// x / scale 转成 fp8；None 是没有核对过这个模型的 scale。
+    /// x / scale converted to fp8. None: this model's scale has not been checked.
     StaticFp8Quant { scale: Option<f64> },
-    /// RMSNorm 再乘 sigmoid(gate)，每个头一行。
+    /// RMSNorm, then times sigmoid(gate); one row per head.
     SigmoidGatedRmsNorm { eps: Option<f64> },
     ShortConv(ShortConvMath),
-    /// gate = gate_lower_bound · sigmoid(exp(a_log) · (gate_logits + dt_bias))。q 和 k 的 L2 归一化、beta 的 sigmoid 都在 kernel 里。
+    /// gate = gate_lower_bound · sigmoid(exp(a_log) · (gate_logits + dt_bias)). The L2 normalization of q and k and beta's
+    /// sigmoid are in the kernel.
     Kda { gate_lower_bound: Option<f64> },
-    /// 短卷积和 KDA 一次发射。
+    /// Short convolution and KDA in one launch.
     ShortConvKda { conv: ShortConvMath, gate_lower_bound: Option<f64> },
     Mhc(MhcMath),
-    /// 流[j] = Σᵢ comb_mix[i, j] · 流[i] + post_mix[j] · 子层输出；post_multiplier 已经乘在 post_mix 里。
+    /// stream[j] = Σᵢ comb_mix[i, j] · stream[i] + post_mix[j] · sublayer output; post_mix already contains post_multiplier.
     MhcPost,
-    /// 先 post（同 [`OpMath::MhcPost`]），再把各路混成一路（系数同 [`MhcMath`] 的 pre，scale 只有一个），最后 RMSNorm。
+    /// Post (as [`OpMath::MhcPost`]), then mix the streams into one (coefficients as [`MhcMath`]'s pre, with a single scale), then RMSNorm.
     MhcHead { mixing_norm_eps: Option<f64>, pre_eps: Option<f64>, output_norm_eps: Option<f64> },
-    /// logits = hidden · weightᵀ，输出 fp32。引擎按行数选 kernel：不超过 low_latency_max_rows 行用 low_latency_kernel（直接输出 fp32，
-    /// 和另一个差在末几位），再多用 fp32 输出的 cuBLAS GEMM。slot 的 backend 是计价查的那个，部署可以对所有行数都用同一个。
+    /// logits = hidden · weightᵀ, fp32 output. The engine picks the kernel by row count: up to low_latency_max_rows,
+    /// low_latency_kernel (fp32 output directly, differing in the last bits); above, a cuBLAS GEMM with fp32 output. The slot's
+    /// backend is the one pricing queries, and a deployment may use one for all row counts.
     RouterGate { low_latency_max_rows: u32, low_latency_kernel: &'static str },
-    /// 从 logits 选 top-k 专家和它们的权重。
+    /// Selects the top-k experts and their weights from logits.
     SelectExperts(RouterMath),
-    /// 选专家、专家的 SwiGLU MLP、按权重合并。操作数已经是选好的 top-k 时，router 记的是选它们用的规则。
+    /// Selects experts, runs their SwiGLU MLPs and merges by weight. When the operand is an already selected top-k, router
+    /// records the rule that selected it.
     FusedMoe(FusedMoeMath),
-    /// 同 [`OpMath::FusedMoe`]，专家已经选好，跨 EP rank 的收发和共享专家也在这次发射里。
+    /// [`OpMath::FusedMoe`] with experts already selected; the launch also does the transfers across EP ranks and the shared experts.
     MegaMoe { swiglu_limit: Option<f64> },
 }
 
-/// 一次发射算这一迭代的哪些行。行序是 decode 在前、prefill 在后。
+/// Which of the iteration's rows a launch computes. Rows are ordered decode first, then prefill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RowGroup {
@@ -159,32 +177,33 @@ pub enum RowGroup {
     Prefill,
 }
 
-/// 一次稀疏 attention 算这一迭代的哪些行。
+/// Which of the iteration's rows a sparse attention computes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SparseMlaRows {
-    /// decode 行，接着 prefill 行。
+    /// Decode rows, then prefill rows.
     All,
     Decode,
-    /// ShardQ 分给这个 rank 的 prefill 行，行号升序（见 [`OpMath::QueryShardExchange`]）。
+    /// The prefill rows ShardQ gives this rank, by ascending row index (see [`OpMath::QueryShardExchange`]).
     PrefillShard,
 }
 
-/// 稠密 attention 的一行看哪些 key。
+/// Which keys a dense attention row sees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DenseAttentionKeys {
-    /// 同一个请求这一迭代的 token 里，自己和之前的。
+    /// The same request's tokens in this iteration, up to and including itself.
     NewTokensCausal,
-    /// 同一个请求已经在 cache 里的全部前文。
+    /// The same request's whole prefix already in the cache.
     CachedPrefix,
 }
 
-/// torch.compile 生成的 reduction kernel 是哪一种：两种的末位可以不同。
+/// Which reduction kernel torch.compile generates; the two kinds can differ in the last bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReductionKernel {
-    /// 一次把整行放进一个 block 求和（inductor 的 `triton_per_*`）。权重不是 `torch.nn.Parameter` 时 inductor 会改用循环求和的 `triton_red_*`。
+    /// Sums a whole row in one block (inductor's `triton_per_*`). When the weight is not a `torch.nn.Parameter`, inductor uses
+    /// the looping `triton_red_*` instead.
     Persistent,
 }
 
@@ -197,7 +216,7 @@ impl OpMath {
             | OpMath::ToInt64 { .. } | OpMath::ExpandPools { .. } | OpMath::ClearTokenIndices { .. } | OpMath::WriteTokenIndices { .. })
     }
 
-    /// 只看公式容易写错的地方。和 `math` 一起导出（调用的 `note`）。
+    /// Only where the formula is easy to get wrong. Exported with `math` (the call's `note`).
     pub fn note(&self) -> Option<&'static str> {
         Some(match self {
             OpMath::LayerNorm { reduction: ReductionKernel::Persistent, .. } =>
@@ -248,44 +267,47 @@ impl OpMath {
     }
 }
 
-/// 逐通道的因果卷积，没有 bias。
+/// Depthwise causal convolution without bias.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct ShortConvMath {
-    /// 卷积之后的激活。
+    /// The activation after the convolution.
     pub activation: &'static str,
-    /// 请求的第一段（之前没有状态）不读 conv_state，窗口全用这个值。
+    /// A request's first chunk has no earlier state: it does not read conv_state and fills the window with this value.
     pub new_request_state: f64,
-    /// decode（含投机验证）的 kernel 把结果写回输入那块存储：输出张量就是输入那块存储，调用者之后不能再读输入。
-    /// prefill 的 kernel 总是写新张量。
+    /// The decode kernel (speculative verify included) writes its result into the input's storage, so the output tensor is that
+    /// storage and the caller can no longer read the input. The prefill kernel always writes a new tensor.
     pub decode_writes_input: bool,
 }
 
-/// 按行量化成 fp8，scale 是 2 的幂：scale = 2^⌈log2(max(absmax, absmax_floor) / fp8_max)⌉，存的是 y / scale 和 scale。
+/// Quantizes by row to fp8 with a power-of-2 scale: scale = 2^⌈log2(max(absmax, absmax_floor) / fp8_max)⌉; stores y / scale and scale.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct PowerOfTwoFp8Quant {
     pub absmax_floor: f64,
     pub fp8_max: f64,
 }
 
-/// 逐块量化的 scale 怎么放：下游 kernel 实际要的布局。计价字段 `scale_format` 的名字是查 profile.db 用的，可能和这里不同，以这里为准。
+/// The scale layout of blockwise quantization that the downstream kernel really needs. The pricing field `scale_format` holds
+/// names for querying profile.db and may differ; this one is right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockScaleLayout {
-    /// [groups, rows] fp32，连续；量化 kernel 直接这样写，之后没有转置的发射。TRT-LLM 的 fused MoE 要它
-    /// （5629b2614：`fused_moe/oracle/fp8.py` 的 `is_scale_transposed`）。
+    /// [groups, rows] fp32, contiguous. The quantization kernel writes it this way, with no transpose launch after it. TRT-LLM's
+    /// fused MoE needs it (5629b2614: `is_scale_transposed` in `fused_moe/oracle/fp8.py`).
     GroupsByRows,
-    /// [rows, groups] fp32，连续。3f667d7eb 的 fused MoE 路径先这样写，再由 `op::transpose_block_scale` 转置成 [`Self::GroupsByRows`]。
+    /// [rows, groups] fp32, contiguous. 3f667d7eb's fused MoE path writes this first; `op::transpose_block_scale` then transposes
+    /// it to [`Self::GroupsByRows`].
     RowsByGroups,
-    /// [rows, ⌈groups / 4⌉] int32，每个 int32 装 4 个 UE8M0 字节；第二维的步长是 rows 向上取到 4 的倍数。DeepGEMM 要它。
+    /// [rows, ⌈groups / 4⌉] int32, 4 UE8M0 bytes per int32; the second dimension's stride is rows rounded up to a multiple of 4.
+    /// DeepGEMM needs it.
     PackedUe8m0,
 }
 
-/// 把一池 tokens_per_pool 个 token 压成一个 indexer key：逐维 w = softmax(gate_score + position_bias，沿池内的 token)，
-/// k = Σ w · key（fp32 里算，舍入到 bf16），再做同 query 的 Hadamard 旋转和 [`PowerOfTwoFp8Quant`]。
-/// pool_cache 一页里先是全部池的 key 字节，再是每池 4 个相同的 UE8M0 scale 字节。pools_per_page 是计价用的页大小（部署的 cache_block_size）；
-/// 引擎一页是 block_size / tokens_per_pool 个池。
+/// Compresses the tokens_per_pool tokens of a pool into one indexer key: per dimension, w = softmax(gate_score + position_bias, over
+/// the pool's tokens) and k = Σ w · key (in fp32, rounded to bf16), then the query's Hadamard rotation and [`PowerOfTwoFp8Quant`]. A
+/// page of pool_cache holds all pools' key bytes, then 4 identical UE8M0 scale bytes per pool. pools_per_page is the page size for
+/// pricing (the deployment's cache_block_size); an engine page has block_size / tokens_per_pool pools.
 ///
-/// 出处（vLLM 5629b2614）：`models/glm5next/nvidia/ops/kpool_compress.py`。
+/// Source (vLLM 5629b2614): `models/glm5next/nvidia/ops/kpool_compress.py`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct PoolCompressionMath {
     pub tokens_per_pool: u32,
@@ -294,24 +316,24 @@ pub struct PoolCompressionMath {
     pub quant: PowerOfTwoFp8Quant,
 }
 
-/// pre：x = 流摊平成 [rows, hc·hidden] 的 fp32；mixes = x · fnᵀ / sqrt(mean(x²) + mixing_norm_eps)，分成 [hc, hc, hc²] 三段，
-/// 各乘 scale[0..3] 再加 base 的对应段，得到三组 logits：
-/// - pre = sigmoid(·) + pre_eps，子层输入 = rmsnorm(Σᵢ pre[i] · 流[i]) · norm；
-/// - post_mix = sigmoid(·) · post_multiplier，[rows, hc, 1]；
-/// - comb_mix = softmax(·, 最后一维) + sinkhorn_eps，[rows, hc, hc]，再归一化：先按倒数第二维除以和，之后（最后一维，倒数第二维）交替
-///   sinkhorn_iterations − 1 遍；每次的分母都加 sinkhorn_eps。
+/// pre: x = the streams flattened to [rows, hc·hidden] in fp32; mixes = x · fnᵀ / sqrt(mean(x²) + mixing_norm_eps), split into parts
+/// [hc, hc, hc²], each times scale[0..3] plus its part of base, giving three groups of logits:
+/// - pre = sigmoid(·) + pre_eps, sublayer input = rmsnorm(Σᵢ pre[i] · stream[i]) · norm;
+/// - post_mix = sigmoid(·) · post_multiplier, [rows, hc, 1];
+/// - comb_mix = softmax(·, last dimension) + sinkhorn_eps, [rows, hc, hc], then normalized: divide by the sum over the second-to-last
+///   dimension, then alternate (last, second-to-last) sinkhorn_iterations − 1 times; every denominator adds sinkhorn_eps.
 ///
-/// 出处（vLLM 5629b2614）：`model_executor/kernels/mhc/torch.py`。
+/// Source (vLLM 5629b2614): `model_executor/kernels/mhc/torch.py`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct MhcMath {
-    /// 算混合系数之前，把流归一化的 eps。
+    /// eps for normalizing the streams before computing the mix coefficients.
     pub mixing_norm_eps: Option<f64>,
-    /// 加在 pre 系数上。
+    /// Added to the pre coefficients.
     pub pre_eps: Option<f64>,
     pub sinkhorn_eps: Option<f64>,
     pub sinkhorn_iterations: Option<u32>,
     pub post_multiplier: f64,
-    /// 子层输入那个 RMSNorm 的 eps。
+    /// eps of the sublayer input's RMSNorm.
     pub output_norm_eps: Option<f64>,
 }
 
@@ -320,7 +342,7 @@ pub struct RouterMath {
     pub top_k: u32,
     pub n_group: u32,
     pub topk_group: u32,
-    /// 选中的专家权重最后乘它。
+    /// The selected experts' weights are multiplied by it at the end.
     pub routed_scaling_factor: f64,
     #[serde(flatten)]
     pub rule: RoutingRule,
@@ -330,17 +352,17 @@ pub struct RouterMath {
 pub struct FusedMoeMath {
     #[serde(flatten)]
     pub router: RouterMath,
-    /// 专家的 SwiGLU 截断（同 [`OpMath::ClampedSwiglu`]）。
+    /// The clamp of the experts' SwiGLU (as [`OpMath::ClampedSwiglu`]).
     pub swiglu_limit: Option<f64>,
 }
 
-/// 模型的 config 给的路由规则。
+/// The routing rule from the model's config.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct RoutingRule {
-    /// logits → 分数。
+    /// logits → scores.
     pub scoring: Option<String>,
-    /// 选中的 top-k 权重归一化到和为 1。
+    /// Normalize the selected top-k weights to sum to 1.
     pub normalize_selected: Option<bool>,
-    /// score_bias 只加在用来排序的分数上，加权用不带 bias 的分数。
+    /// score_bias is added only to the scores used for ranking; the weights use the scores without it.
     pub bias_only_selects: Option<bool>,
 }

@@ -1,5 +1,5 @@
-//! Kimi Delta Attention 的核心 kernel → L1 `gdn_causal_conv_prefill` + `gdn_causal_conv_decode`（短卷积）、
-//! `kda_chunk_prefill`、`kda_recurrent_decode`。
+//! The core kernels of Kimi Delta Attention → L1 `gdn_causal_conv_prefill` + `gdn_causal_conv_decode` (short convolution),
+//! `kda_chunk_prefill`, `kda_recurrent_decode`.
 
 use crate::timing::kernels::gdn_causal_conv_prefill::launches_per_sequence;
 use crate::timing::kernels::kda_chunk_prefill::takes_beta_logits;
@@ -22,8 +22,8 @@ use crate::unison::op::math::{OpMath, ShortConvMath};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SlotLaunches};
 use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
 
-/// KDA 递推状态 [行, heads, head_dim, head_dim] 的 (头数, head_dim)：KDA kernel 的 config 从这里取，
-/// 因为 query / key / value 是扁平的 [Tokens, heads·head_dim]，宽度拆不出两个因子。
+/// (heads, head_dim) from the KDA recurrent state [rows, heads, head_dim, head_dim]. The KDA kernel configs take them from here
+/// because query / key / value are flat [Tokens, heads·head_dim], whose width does not give the two factors.
 pub(crate) fn state_heads(name: &str, state: Tensor) -> (Dim, Dim) {
     let shape = state.shape();
     assert_eq!(shape.len(), 4, "{name}: 递推状态应为 [行, heads, head_dim, head_dim]，实际是 {shape:?}");
@@ -32,7 +32,7 @@ pub(crate) fn state_heads(name: &str, state: Tensor) -> (Dim, Dim) {
     (num_heads, head_dim)
 }
 
-/// q / k / v（以及 gate，如果给了）宽度是 heads·head_dim，beta 宽度是 heads。
+/// q / k / v (and gate, if given) are heads·head_dim wide; beta is heads wide.
 pub(crate) fn check_core_inputs(name: &str, operands: &[Tensor], beta: Tensor, num_heads: &Dim, head_dim: &Dim) {
     let width = num_heads.get() * head_dim.get();
     for &operand in operands {
@@ -41,17 +41,18 @@ pub(crate) fn check_core_inputs(name: &str, operands: &[Tensor], beta: Tensor, n
     assert_eq!(&beta.last_dim(), num_heads, "{name}: {} 的宽度应为 heads", dsl::tensor_info(beta).name);
 }
 
-/// 短卷积的权重 [channels, kernel_size]：逐通道，没有 bias。q、k、v 的卷积沿通道拼成一份。
+/// The short convolution's weight [channels, kernel_size]: depthwise, no bias. The q, k and v convolutions are concatenated by channel.
 #[derive(Clone, Copy, Debug)]
 pub struct ShortConvWeight {
     pub weight: Tensor,
     pub math: ShortConvMath,
-    /// 见 [`Self::priced_with_activation_dtype`]。
+    /// See [`Self::priced_with_activation_dtype`].
     price_as_activation_dtype: bool,
 }
 
 impl ShortConvWeight {
-    /// 声明 `{prefix}.conv1d.weight`。checkpoint_dtype 同 [`dsl::parameter_converted_from`]。decode_writes_input 见 [`ShortConvMath`]。
+    /// Declares `{prefix}.conv1d.weight`. See [`dsl::parameter_converted_from`] for checkpoint_dtype, [`ShortConvMath`] for
+    /// decode_writes_input.
     pub fn declare(prefix: &str, channels: Dim, kernel_size: Dim, dtype: DType, checkpoint_dtype: Option<DType>, decode_writes_input: bool) -> Self {
         ShortConvWeight {
             weight: dsl::parameter_converted_from(&format!("{prefix}.conv1d.weight"), vec![channels, kernel_size], dtype, checkpoint_dtype),
@@ -60,12 +61,12 @@ impl ShortConvWeight {
         }
     }
 
-    /// 已知偏低：权重的 dtype 不进查询键，查权重和激活同 dtype 的行。给 fp32 权重的行还没有测齐的模型用。
+    /// Known to be low: queries rows whose weight has the activation dtype. For models whose fp32-weight rows are not all measured.
     pub fn priced_with_activation_dtype(self) -> Self {
         ShortConvWeight { price_as_activation_dtype: true, ..self }
     }
 
-    /// 计价用的权重 dtype；和激活相同时是 None（L1 的 `weight_dtype` 就是这么约定的）。
+    /// The weight dtype used for pricing; None when it equals the activation's (the convention of L1's `weight_dtype`).
     pub(super) fn dtype_unless(&self, activation_dtype: DType) -> Option<DType> {
         Some(self.weight.dtype()).filter(|&dtype| dtype != activation_dtype && !self.price_as_activation_dtype)
     }
@@ -76,7 +77,7 @@ impl ShortConvWeight {
     }
 }
 
-/// KDA 的遗忘门参数，都是 fp32：a_log [heads]，dt_bias [heads·head_dim]。
+/// KDA's forget-gate parameters, all fp32: a_log [heads], dt_bias [heads·head_dim].
 #[derive(Clone, Copy, Debug)]
 pub struct KdaDecay {
     pub a_log: Tensor,
@@ -102,14 +103,15 @@ impl KdaDecay {
     }
 }
 
-/// causal 短卷积（vLLM 的 causal_conv1d）：读 input [Tokens, channels] 和每请求的卷积窗口 conv_state
-/// [Requests, channels, kernel_size - 1]，原地更新窗口，返回卷积后的 [Tokens, channels]。
+/// Causal short convolution (vLLM's causal_conv1d): reads input [Tokens, channels] and each request's convolution window conv_state
+/// [Requests, channels, kernel_size - 1], updates the window in place, and returns the convolved [Tokens, channels].
 ///
-/// 一次调用两个 slot：prefill 卷积和 decode 卷积。发射规则照搬 vLLM 的分派：
-/// - prefill backend 逐序列发射（`launches_per_sequence`）时，prefill slot 是每个 prefill 序列一次的和，decode 另发一次；
-/// - 否则 prefill 是一次 varlen 发射，有 prefill 的迭代里顺带处理 decode 行，decode 只在纯 decode 迭代发射。
+/// One call has two slots, prefill and decode, launched as vLLM dispatches them:
+/// - prefill backend launches per sequence (`launches_per_sequence`): the prefill slot sums one launch per prefill sequence, decode
+///   adds one;
+/// - otherwise one varlen prefill launch also handles the iteration's decode rows, and decode launches only in decode-only iterations.
 ///
-/// 返回的张量在 decode 发射时可能就是 input 那块存储（[`ShortConvMath::decode_writes_input`]）。
+/// When decode launches, the returned tensor may share the input's storage ([`ShortConvMath::decode_writes_input`]).
 pub fn short_conv(name: &str, input: Tensor, conv: &ShortConvWeight, conv_state: Tensor) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let convolution_state_info = dsl::tensor_info(conv_state);
@@ -142,11 +144,11 @@ pub fn short_conv(name: &str, input: Tensor, conv: &ShortConvWeight, conv_state:
     dsl::record_op_with_math(name, Box::new(op_description), OpMath::ShortConv(conv.math), vec![input, conv.weight, conv_state], vec![output], vec![conv_state])[0]
 }
 
-/// chunk prefill 前的 beta sigmoid（elementwise 字节占位）：beta_logits [rows, heads] → beta [rows, heads] fp32。
-/// chunk kernel 的 backend 直接吃 beta logits 时它不发射。录制时不知道 backend，所以 slot 恒在；编译时按
-/// `chunk_prefill_call` 那次调用的候选 backend（preset 的按 slot 名覆盖优先，否则查部署的 `BackendDefaults`）决定：
-/// 吃 logits 就编成 `Scale{0}`（同 `dsl::include_cost_if(false, …)`）。候选 backend 在这一点上不一致时构建报错。
-/// `chunk_prefill_query` 是 chunk kernel 的 query，它的 dtype 是 chunk kernel 的 compute dtype。
+/// The beta sigmoid before chunk prefill (elementwise byte placeholder): beta_logits [rows, heads] → beta [rows, heads] fp32. It
+/// does not launch when the chunk kernel's backend takes beta logits. Recording does not know the backend, so the slot always
+/// exists; the build checks the candidate backends of `chunk_prefill_call` (the preset's override by slot name, else the
+/// deployment's `BackendDefaults`). If they take logits, the slot compiles to `Scale{0}` (like `dsl::include_cost_if(false, …)`);
+/// if they disagree, the build fails. `chunk_prefill_query` is the chunk kernel's query; its dtype is that kernel's compute dtype.
 pub fn kda_beta_sigmoid(name: &str, beta_logits: Tensor, chunk_prefill_call: &str, chunk_prefill_query: Tensor) -> Tensor {
     let beta_logits_info = dsl::tensor_info(beta_logits);
     let heads = beta_logits_info.last_fixed_dimension().clone();
@@ -166,10 +168,11 @@ pub fn kda_beta_sigmoid(name: &str, beta_logits: Tensor, chunk_prefill_call: &st
     dsl::record_op_with_math(name, Box::new(op_description), OpMath::Sigmoid, vec![beta_logits], vec![output], vec![])[0]
 }
 
-/// chunk 形式的 KDA（有 prefill 的迭代用；同一次发射也处理这一迭代的 decode 序列）：读 query/key/value
-/// [Tokens, heads·head_dim]、beta [Tokens, heads]、gate 和每请求的递推状态 [Requests, heads, head_dim, head_dim]，
-/// 原地更新状态，返回 [Tokens, heads·head_dim]。头数和 head_dim 取自状态的 shape。gate 是还没过遗忘门的 logits。
-/// strided_qkv：引擎把卷积输出里按行有间隔的 q/k/v 直接交给 FlashKDA，不先各拷贝成连续的；只影响 `flashkda` 的行。
+/// KDA in chunk form, for iterations with prefill; the launch also handles their decode sequences. Reads query/key/value
+/// [Tokens, heads·head_dim], beta [Tokens, heads], gate (the logits before the forget gate) and each request's recurrent state
+/// [Requests, heads, head_dim, head_dim], which it updates in place and which gives heads and head_dim. Returns [Tokens, heads·head_dim].
+/// strided_qkv: the engine passes the convolution output's row-strided q/k/v straight to FlashKDA instead of copying each to be contiguous;
+/// only `flashkda` rows depend on it.
 #[allow(clippy::too_many_arguments)]
 pub fn kda_chunk_prefill(name: &str, query: Tensor, key: Tensor, value: Tensor, beta: Tensor, gate: Tensor, decay: &KdaDecay, state: Tensor, strided_qkv: bool) -> Tensor {
     let (num_heads, head_dim) = state_heads(name, state);
@@ -190,8 +193,8 @@ pub fn kda_chunk_prefill(name: &str, query: Tensor, key: Tensor, value: Tensor, 
     dsl::record_op_with_math(name, Box::new(KdaChunkPrefillOpDescription { config }), decay.math(), reads, vec![output], vec![state])[0]
 }
 
-/// 递推形式的 KDA：每个 decode 请求 rows_per_request 步，读写同 [`kda_chunk_prefill`]。1 是普通解码；投机验证多于 1，每步之后的状态各存
-/// 一份，不需要提交。没有 decode 请求时写零。
+/// KDA in recurrent form: rows_per_request steps per decode request, with the reads and writes of [`kda_chunk_prefill`]. 1 is plain decode.
+/// Speculative verify has more than 1 and stores the state after every step, so it needs no commit. Writes zero without decode requests.
 #[allow(clippy::too_many_arguments)]
 pub fn kda_recurrent_decode(name: &str, query: Tensor, key: Tensor, value: Tensor, beta: Tensor, gate: Tensor, decay: &KdaDecay, state: Tensor, rows_per_request: u32) -> Tensor {
     let (num_heads, head_dim) = state_heads(name, state);
@@ -212,7 +215,7 @@ pub fn kda_recurrent_decode(name: &str, query: Tensor, key: Tensor, value: Tenso
     dsl::record_op_with_math(name, Box::new(KdaRecurrentDecodeOpDescription { config }), decay.math(), reads, vec![output], vec![state])[0]
 }
 
-/// 这一迭代的 prefill 序列长度（每个 prefill 请求追加的 token 数）。
+/// The iteration's prefill sequence lengths (tokens each prefill request appends).
 fn prefill_lengths(batch: &IterationBatch) -> Vec<u32> {
     batch.prefill_chunk_pairs.iter().map(|&(_, appended_tokens)| appended_tokens).collect()
 }
@@ -221,7 +224,7 @@ fn decode_count(batch: &IterationBatch) -> u32 {
     batch.decode_request_count()
 }
 
-/// 短卷积的 decode kernel 这一迭代要不要单独发射：varlen 的 prefill 发射顺带处理 decode 行。
+/// Whether the short convolution's decode kernel launches on its own: a varlen prefill launch also handles the decode rows.
 fn decode_runs(batch: &IterationBatch, prefill_per_sequence: bool) -> bool {
     decode_count(batch) > 0 && (prefill_per_sequence || batch.prefill_chunk_pairs.is_empty())
 }
@@ -229,7 +232,7 @@ fn decode_runs(batch: &IterationBatch, prefill_per_sequence: bool) -> bool {
 struct KdaBetaSigmoidOpDescription {
     config: ElementwiseKernelConfig,
     row_count_source: RowCountSource,
-    /// 决定这个 kernel 是否发射的 chunk prefill 调用（不带层号的调用名）和它的 compute dtype。
+    /// The chunk prefill call that decides whether this kernel launches (its call name, without a layer index), and its compute dtype.
     chunk_prefill_call: String,
     chunk_prefill_dtype: DType,
 }
@@ -245,7 +248,8 @@ impl OpDescription for KdaBetaSigmoidOpDescription {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<ElementwiseSpec>(call_name, config.compute_dtype())?;
         let kernel = ElementwiseKernel::build(name.clone(), config, bridge)?;
-        // chunk prefill 的 slot 名与这个 slot 同一个模型前缀；它的候选 backend 照 Kernel::build 的顺序取：先 preset 的覆盖，再部署的默认。
+        // The chunk prefill slot has this slot's model prefix. Backends in `Kernel::build`'s order: preset override, then
+        // deployment default.
         let model_prefix = name.strip_suffix(call_name).expect("slot 名应以调用名结尾");
         let chunk_prefill_slot = format!("{model_prefix}{}", self.chunk_prefill_call);
         let chunk_prefill_backends = match bridge.backend_override_for(&chunk_prefill_slot) {
@@ -269,7 +273,7 @@ struct BuiltKdaBetaSigmoidOp {
     name: String,
     kernel: ElementwiseKernel,
     row_count_source: RowCountSource,
-    /// chunk kernel 自己做 sigmoid 时为假：slot 照样铸出、照样求值，编成 `Scale{0}`。
+    /// False when the chunk kernel does the sigmoid itself: the slot is still created and evaluated, but compiles to `Scale{0}`.
     counted: bool,
 }
 
@@ -310,7 +314,7 @@ impl OpDescription for ShortConvOpDescription {
         decode_config.backends = backend_defaults.backends_for::<GdnCausalConvDecodeSpec>(call_name, decode_config.compute_dtype())?;
         let prefill_kernel = GdnCausalConvPrefillKernel::build(prefill_name.clone(), prefill_config, bridge)?;
         let decode_kernel = GdnCausalConvDecodeKernel::build(decode_name.clone(), decode_config, bridge)?;
-        // 覆盖之后的候选 backend 决定发射方式；不一致时报错（同原 worklet 的 backends_agree）。
+        // The candidate backends after overrides decide how prefill launches; a disagreement is an error.
         let backends = prefill_kernel.config.backends().to_vec();
         let per_sequence = launches_per_sequence(backends[0]);
         if backends.iter().any(|backend| launches_per_sequence(backend) != per_sequence) {
@@ -365,7 +369,7 @@ impl BuiltOp for BuiltShortConvOp {
             _ => decode_runs(batch, self.per_sequence),
         }
     }
-    /// prefill slot 逐序列发射时每个 prefill 序列一次，否则一次 varlen 发射（顺带 decode 行）。
+    /// A per-sequence prefill slot launches once per prefill sequence; otherwise it is one varlen launch that includes the decode rows.
     fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<SlotLaunches> {
         (slot == 0 && self.per_sequence).then(|| SlotLaunches {
             inputs: prefill_lengths(batch).into_iter().map(|sequence_length| GdnCausalConvPrefillKernelInput { batch_size: 1, sequence_length }.into()).collect(),

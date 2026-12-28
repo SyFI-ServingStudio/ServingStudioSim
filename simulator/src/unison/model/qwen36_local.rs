@@ -1,7 +1,7 @@
-//! Qwen3.6-35B-A3B-FP8 在 vLLM 上的单卡部署：每 4 层里 3 层 Gated DeltaNet（GDN）、1 层带输出门的 GQA，FFN 全是
-//! routed experts 加一个带 sigmoid 门的共享专家。对照 `arch/qwen36_local.rs`。
+//! Qwen3.6-35B-A3B-FP8 on vLLM, one GPU: of every 4 layers, 3 are Gated DeltaNet (GDN) and 1 is output-gated GQA; every FFN is routed
+//! experts plus a shared expert with a sigmoid gate.
 //!
-//! 每个 norm 和它前面的残差相加是一个 kernel。全部 eager，不补齐。
+//! Each norm and the residual addition before it are one kernel. Everything is eager, without padding.
 
 pub mod config;
 
@@ -22,24 +22,24 @@ use crate::unison::model::iterwise::{single_group, UnisonIterwiseModel};
 use crate::unison::op::{self, AttentionHeads, ExpertLoad, FusedMoeLaunch, GdnHeads, GdnState, ShortConvWeight};
 
 const ROWS: RowCountSource = RowCountSource::Tokens;
-/// 专家权重每 128×128 一个 scale。
+/// The expert weights have one scale per 128×128 block.
 const WEIGHT_BLOCK: u32 = 128;
-/// 递推状态按 4 KiB 一段搬。
+/// The recurrent state is moved in units of 4 KiB.
 const STATE_UNIT_BYTES: u32 = 4096;
-/// token 数不到这么多时，对齐下标在 CPU 上算，不发射 kernel。
+/// Below this many tokens the alignment indices are computed on the CPU and no kernel launches.
 const ALIGNMENT_MIN_TOKENS: u32 = 9;
 
-// 部署按批次算好的行数（见 DeploymentRows）。
+// Row counts the deployment computes per batch (see DeploymentRows).
 const DECODES: RowCountSource = RowCountSource::Named("decodes");
-/// prefill 请求的递推状态、其中没有前缀（要清零）的那些，各合多少个 STATE_UNIT_BYTES。
+/// Recurrent state in units of STATE_UNIT_BYTES: of all prefill requests, and of those without a prefix (to be zeroed).
 const PREFILL_STATE_UNITS: RowCountSource = RowCountSource::Named("prefill_state_units");
 const FRESH_STATE_UNITS: RowCountSource = RowCountSource::Named("fresh_state_units");
-/// 递推输出抄回 core_output 的行数：混合批次里 prefill 和 decode 各抄一遍整段。
+/// Rows copied from the recurrence output into core_output: in a mixed batch prefill and decode each copy the whole range.
 const CORE_COPY_ROWS: RowCountSource = RowCountSource::Named("core_copy_rows");
-/// (token, 专家) 行数；gate‖up 的量化最多做 token 那么多行。
+/// (token, expert) rows; the gate‖up quantize handles at most as many rows as there are tokens.
 const ROUTED_ROWS: RowCountSource = RowCountSource::Named("routed_rows");
 const GATE_UP_QUANT_ROWS: RowCountSource = RowCountSource::Named("gate_up_quant_rows");
-/// 激活 kernel 的行数：按分配比例之和向上取整，不经过逐专家取整。
+/// Rows of the activation kernel: the sum of the shares, rounded up once instead of per expert.
 const ACTIVATION_ROWS: RowCountSource = RowCountSource::Named("activation_rows");
 /// Row counts the batches built here give (some only the named batch they are counted on).
 const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
@@ -47,7 +47,7 @@ const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
 ];
 const HAS_DECODE: &str = "has_decode";
 
-/// 每个 kernel 的默认候选 backend，与原 arch 的常量相同。
+/// Default candidate backends of every kernel.
 fn backend_defaults() -> BackendDefaults {
     BackendDefaults::new()
         .kind::<ElementwiseSpec>(&["triton"])
@@ -145,7 +145,7 @@ impl GatedDeltaNet {
         }
         let core_output = op::elementwise_with_bytes("gdn.core_output_zero", &[], ROWS, 0.into(), value_bytes.clone(), value_width.clone(), dtype);
 
-        // 递推状态：prefill 请求的取出来、把新请求的清零、跑完写回；decode 请求在 kernel 里原地更新。
+        // Recurrent state: gathered for prefill requests, zeroed for new ones, scattered back; decode kernels update it in place.
         let has_prefill = BatchPredicate::has_prefill();
         dsl::when(&has_prefill, || self.move_state("gdn.state_gather", PREFILL_STATE_UNITS, STATE_UNIT_BYTES));
         dsl::when(&BatchPredicate::row_count_at_most(FRESH_STATE_UNITS, 0).negated(), || self.move_state("gdn.state_zero", FRESH_STATE_UNITS, 0));
@@ -156,23 +156,23 @@ impl GatedDeltaNet {
             let convolved = op::gdn_causal_conv_decode("gdn.decode.causal_conv", qkv, &self.conv, self.state.conv, self.conv_kernel_size.clone(), None);
             op::gdn_recurrent_decode("gdn.decode.recurrent", convolved, beta_gate, self.state.recurrent, &self.heads, None)
         });
-        // 没有 decode 请求时只抄 prefill 的行。
+        // Without decode requests only the prefill rows are copied.
         let decoded = dsl::select(&BatchPredicate::flag(HAS_DECODE), decoded, dsl::view_with_rows(prefilled, DECODES, "gdn.no_decode_rows"), "gdn.decoded_or_none");
         op::elementwise_with_bytes("gdn.core_output_copy", &[prefilled, decoded], CORE_COPY_ROWS, value_bytes.clone(), value_bytes, value_width, dtype);
 
-        // 上一行抄进清零的 core_output。
+        // The copy above fills the zeroed core_output.
         let gated = op::gdn_gated_rms_norm("gdn.gated_norm", core_output, dsl::part(qkvz, "z"), self.output_norm);
         self.out_proj.forward("gdn.out_proj", gated)
     }
 
-    /// 搬 units 段递推状态；read_bytes 是每段读的字节，清零时是 0。
+    /// Moves `units` units of recurrent state; read_bytes is what each unit reads, 0 when zeroing.
     fn move_state(&self, name: &str, units: RowCountSource, read_bytes: u32) {
         let unit_elements = Dim::from(STATE_UNIT_BYTES / self.state.recurrent.dtype().size_bytes());
         op::elementwise_with_bytes(name, &[self.state.recurrent], units, read_bytes.into(), STATE_UNIT_BYTES.into(), unit_elements, self.state.recurrent.dtype());
     }
 }
 
-/// 带输出门的 GQA：QKV 投影多出一份和 query 同宽的门；QK norm、部分旋转的 rope、门各是单独的 kernel。
+/// Output-gated GQA: the QKV projection also yields a query-wide gate; QK norm, partial RoPE and the gate are separate kernels.
 struct GatedAttention {
     qkv_gate_proj: Linear,
     query_norm: Tensor,
@@ -205,7 +205,7 @@ impl GatedAttention {
         dsl::define_parts(packed, &[("query", query_width.clone()), ("gate", query_width.clone()), ("key", kv_width.clone()), ("value", kv_width.clone())]);
         let query = op::per_head_rms_norm("gqa.query_norm", dsl::part(packed, "query"), self.query_norm);
         let key = op::per_head_rms_norm("gqa.key_norm", dsl::part(packed, "key"), self.key_norm);
-        // rope 只读写每个头里旋转的那几维。
+        // RoPE reads and writes only the rotated dimensions of each head.
         let rotated_bytes = (query_heads.clone() + kv_heads.clone()) * self.rope_dim.clone() * dtype.size_bytes();
         let rotated = op::elementwise_with_bytes("gqa.partial_rope", &[query, key], ROWS, rotated_bytes.clone(), rotated_bytes, query_width.clone() + kv_width.clone(), dtype);
         dsl::define_parts(rotated, &[("query", query_width.clone()), ("key", kv_width)]);
@@ -215,7 +215,8 @@ impl GatedAttention {
     }
 }
 
-/// router 选专家，routed experts 按专家分组算，共享专家每个 token 都算再乘 sigmoid 门。两部分先后执行。
+/// The router selects experts, the routed experts run grouped by expert, and the shared expert runs on every token and is multiplied by
+/// a sigmoid gate. The two parts run one after the other.
 struct MoeBlock {
     router: Linear,
     routed_gate_up: Tensor,
@@ -258,7 +259,7 @@ impl MoeBlock {
         op::elementwise("moe.shared_routed_add", &[shared, routed], vec![normed.last_dim()], normed.dtype())
     }
 
-    /// 返回还没加回 token 的专家输出 [routed_rows, hidden]。
+    /// Returns the expert output [routed_rows, hidden], not yet summed back to tokens.
     fn routed_experts(&self, normed: Tensor) -> Tensor {
         let quantize = |name: &str, input: Tensor| op::fp8_per_token_group_quant(name, input, WEIGHT_BLOCK, "ue8m0_column_major");
         let input = quantize("moe.routed.gate_up.input_quant", dsl::view_with_rows(normed, GATE_UP_QUANT_ROWS, "moe.routed.quantized_rows"));
@@ -301,10 +302,10 @@ impl Qwen36 {
     #[program("forward")]
     fn forward(&self) {
         let hidden_bytes = self.hidden.clone() * self.activation.size_bytes();
-        // token id 是 int64，借两列 Fp32 声明，字节在 embedding 里按 8 计。
+        // Token ids are int64, declared as two Fp32 columns; the embedding counts them as 8 bytes.
         let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(ROWS), Extent::Fixed(Dim::lit(2))], DType::Fp32, false);
         let embedded = op::elementwise_with_bytes("embedding", &[token_ids, self.embedding], ROWS, hidden_bytes.clone() + 8, hidden_bytes, self.hidden.clone(), self.activation);
-        // 每个 norm 顺便加上一个子层的输出。第一层没有上一个子层，发射的仍是同一个 kernel（原 arch 的建模）。
+        // Each norm also adds a sublayer's output. The first layer has no previous sublayer but is modeled with the same kernel.
         let (mut residual, mut output) = (embedded, embedded);
         for (index, layer) in self.layers.iter().enumerate() {
             (residual, output) = dsl::in_layer(index, || {
@@ -324,7 +325,7 @@ impl Qwen36 {
     }
 }
 
-/// 部署按批次算的行数。
+/// Row counts the deployment computes per batch.
 struct DeploymentRows {
     experts_per_token: u32,
     expert_ppm: Vec<u32>,
@@ -365,7 +366,7 @@ pub fn build(model_name: String, model: &Qwen36ModelCfg, parallel: &Qwen36LocalP
     Ok(UnisonIterwiseModel {
         name: model_name,
         forward,
-        // 原 arch 不限制上下文长度，另外要求没有源 rank、total_kv_len 只计 decode。
+        // The context length is not limited. There are no source ranks, and total_kv_len counts only the decode requests.
         batch_rule: Box::new(move |input| {
             let batch = single_group(input, u32::MAX)?;
             if !input.tokens_per_source_rank.is_empty() {
@@ -405,14 +406,14 @@ mod tests {
         ComparedDeployment::new(name, before, tree, build("qwen36".into(), &model, &parallel, routing, bridge).unwrap())
     }
 
-    /// 公开 preset（profile 里的真实专家热度）。
+    /// The public preset (measured expert popularity from a profile).
     fn public(bridge: &PerfApiBridge) -> ComparedDeployment {
         let path = hub_file("c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/qwen36_35b_a3b_fp8/vllm/ctx8k_out1k/capture/20260818/popularity.json");
         let routing = resolve_routing_source(RoutingKind::Popularity, None, 256, 1, 40, 8, Some(&path)).unwrap();
         compare("公开部署 popularity", None, &routing, bridge)
     }
 
-    /// 这个 arch 的 total_kv_len 只计 decode。
+    /// total_kv_len counts only the decode requests in this deployment.
     fn group(prefills: &[(u32, u32)], decodes: &[u32]) -> ArchGroupInput {
         ArchGroupInput { total_kv_len: decodes.iter().sum(), ..unified_group(prefills, decodes) }
     }
@@ -431,7 +432,7 @@ mod tests {
         ]
     }
 
-    /// 不同层数前缀（不到一个周期、整周期、带余数）都相同。
+    /// Layer prefixes shorter than one period, whole periods, and with a remainder.
     #[test]
     fn kernels_and_layouts_match_original_arch() {
         let mut golden = Golden::open("qwen36_local/kernels_and_layouts_match_original_arch");

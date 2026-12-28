@@ -1,7 +1,7 @@
-//! `reduce_scatter`：每个 rank 给出完整缓冲，求和后每个 rank 得到 1/num_gpus。
+//! `reduce_scatter`: each rank contributes a whole buffer and gets 1/num_gpus of the sum.
 //!
-//! 训练用的集合通信（Megatron 的 sequence parallel、分布式 optimizer）。Rust 侧先定契约：Python runner 以后照
-//! payload 字段（backend, num_gpus, message_size_bytes, dtype, fabric）实现，计价方式同 `all_reduce`：按字节、bf16 测一条曲线。
+//! A training collective (Megatron sequence parallelism, distributed optimizers). The payload fields (backend, num_gpus,
+//! message_size_bytes, dtype, fabric) match the Python `ReduceScatterArgs`. Priced like `all_reduce`: by bytes, one curve measured in bf16.
 
 use crate::common::Fabric;
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
@@ -21,7 +21,7 @@ pub struct ReduceScatterKernelConfig {
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
 pub struct ReduceScatterKernelInput {
-    /// 完整（未切分）缓冲的字节数：reduce-scatter 之前每个 rank 交出的整个缓冲。
+    /// Bytes of the whole (unsharded) buffer, which every rank contributes to the reduce-scatter.
     pub message_size_bytes: u64,
 }
 
@@ -34,7 +34,7 @@ impl KernelSpec for ReduceScatterSpec {
     const KIND: KernelKind = "reduce_scatter";
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        // 4 KB .. 4 GB（分布式 optimizer 一次搬整个 stage 的参数 / 梯度桶）。
+        // 4 KB .. 4 GB (a distributed optimizer moves a whole stage's parameter / gradient bucket at once).
         SweepGrid::new(vec![Axis::pow2(12, 32)])
     }
 
@@ -74,7 +74,7 @@ mod tests {
         assert_eq!(grid.axes()[0].len(), 21);
     }
 
-    /// 线上字段是给 Python `ReduceScatterArgs` 的契约。
+    /// These payload fields are the contract with the Python `ReduceScatterArgs`.
     #[test]
     fn enumerate_emits_contract_fields() {
         let config = config();

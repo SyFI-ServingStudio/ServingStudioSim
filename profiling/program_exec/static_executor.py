@@ -1,10 +1,10 @@
-"""按 ``launcher/memory_layout.py`` 排好的静态地址执行一个程序。只在 worker 里 import（要 torch
-和 CUDA）。
+"""Execute a program at the static addresses that ``launcher/memory_layout.py`` laid out. Worker
+only (torch and CUDA).
 
-三个区（长期、固定、池）各一块 torch 缓冲，程序的每个张量是其中按偏移切的视图。引擎函数接受
-``out=`` 的直接写到位
-（适配器里的 ``output_buffer`` / ``output_address``）；不接受的跑完拷到静态地址，丢掉原输出。
-后面的调用只从静态地址读。
+Each of the three regions (long-lived, fixed, pool) is one torch buffer, and every tensor is a view
+at an offset in it. Engine functions that accept ``out=`` write in place (``output_buffer`` /
+``output_address`` in the adapters); for the others the output is copied to its static address and
+dropped. Later calls read only from static addresses.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from profiling.program_exec.ir import Call, ProgramError
 
 
 def _memory_layout() -> Any:
-    """按文件载入：``launcher`` 包的 __init__ 要引擎镜像里没有的依赖。"""
+    """Loaded by file path: importing ``launcher`` needs packages that the engine image lacks."""
     import sys
 
     path = Path(__file__).resolve().parents[2] / "launcher/memory_layout.py"
@@ -37,10 +37,10 @@ def _memory_layout() -> Any:
 
 memory_layout = _memory_layout()
 
-#: 引擎的 block table：声明成 workspace，执行器里是池 cache 的伴随数据。
+#: The engine's block table: a declared workspace, held here as companion data of the pool cache.
 BLOCK_TABLE = "block_table"
 
-#: 测试里换成 "cpu"。
+#: Tests set it to "cpu".
 DEVICE = "cuda"
 
 
@@ -54,15 +54,15 @@ def item_bytes(tensor: Any) -> int:
 
 
 def span_elements(shape: Any, stride: Any) -> int:
-    """第一个到最后一个元素跨多少个元素。"""
+    """Elements spanned from the first to the last one."""
     if 0 in tuple(shape):
         return 0
     return 1 + sum((size - 1) * step for size, step in zip(shape, stride, strict=True))
 
 
 def packed_stride(shape: Any, stride: Any) -> tuple[int, ...]:
-    """放到静态地址时用的 stride：原来就没有空隙的保持原样，有空隙的（别人输出里的一段）
-    改成按行连续。"""
+    """The stride at a static address: unchanged when the tensor has no gaps, otherwise (a part of
+    another output) row-major contiguous."""
     if span_elements(shape, stride) == math.prod(shape):
         return tuple(stride)
     packed = [1] * len(shape)
@@ -72,13 +72,13 @@ def packed_stride(shape: Any, stride: Any) -> tuple[int, ...]:
 
 
 def raw_bytes(tensor: Any) -> Any:
-    """没有空隙的张量占的字节，按地址次序。"""
+    """The bytes of a tensor without gaps, in address order."""
     flat = tensor.as_strided((span_elements(tensor.shape, tensor.stride()),), (1,))
     return flat.view(torch.uint8)
 
 
 def tensors_of(value: Value) -> list[tuple[str, Any]]:
-    """一个值的全部张量：(名字, 张量)。"""
+    """All tensors of a value: (name, tensor)."""
     if value.pieces is not None:
         parts = [(f"piece{index}", piece) for index, piece in enumerate(value.pieces)]
     else:
@@ -87,8 +87,8 @@ def tensors_of(value: Value) -> list[tuple[str, Any]]:
 
 
 def fill_free_blocks(pattern: int) -> int:
-    """把 torch 缓存分配器里空闲的块全填成 ``pattern``：
-    引擎函数自己新分配的输出里没写到的地方就看得出来。"""
+    """Fill every free block of torch's caching allocator with ``pattern``, so bytes that an engine
+    function leaves unwritten in its own new output show up."""
     if DEVICE != "cuda":
         return 0
     torch.cuda.synchronize()
@@ -99,7 +99,7 @@ def fill_free_blocks(pattern: int) -> int:
         for block in segment["blocks"]:
             if block["state"] == "inactive":
                 start = block.get("address", address)
-                # 指向这块的张量，不归它释放；torch 自己的 CUDA graph 也这样重建张量。
+                # A tensor over the block that does not own it, as torch's own CUDA graphs do.
                 storage = torch._C._construct_storage_from_data_pointer(
                     start, device, block["size"]
                 )
@@ -110,19 +110,19 @@ def fill_free_blocks(pattern: int) -> int:
     return filled
 
 
-# ───── 清单和排布 ─────
+# ───── Listing and layout ─────
 
 
 @dataclass
 class Listing:
-    """``unison-export --listing`` 的清单；它的张量编号和 IR 相同。"""
+    """The listing of ``unison-export --listing``; its tensor ids are the IR's."""
 
     run: Mapping[str, Any]
-    #: IR 的调用下标 → 清单里的位置。
+    #: Call index in the IR → position in the listing.
     positions: Mapping[int, int]
-    #: 存储编号 → 清单里的名字。
+    #: Storage id → name in the listing.
     names: Mapping[int, str]
-    #: 存储编号 → 附属缓冲（FP8 的 scale）的名字。
+    #: Storage id → name of its attached buffer (FP8 scale).
     attached: Mapping[int, str]
 
     @classmethod
@@ -143,7 +143,7 @@ class Listing:
         return cls(run, positions, names, attached)
 
     def workspaces(self, call: Call) -> dict[str, str]:
-        """这个调用声明的 workspace：名字 → 它在排布里的缓冲。"""
+        """Workspaces this call declares: name → its buffer in the layout."""
         position = self.positions[call.index]
         return {
             workspace["name"]: workspace["share_key"]
@@ -154,7 +154,7 @@ class Listing:
         }
 
     def declared_bytes(self, call: Call) -> dict[str, int | None] | None:
-        """每个声明的 workspace 的字节；有 kernel 没声明时是 None。"""
+        """Bytes of each declared workspace; None when a kernel declares nothing."""
         kernels = self.run["calls"][self.positions[call.index]]["kernels"]
         kernels = [kernel for kernel in kernels if kernel["launches"]]
         if any(kernel["workspaces"] is None for kernel in kernels):
@@ -165,9 +165,10 @@ class Listing:
 def measured_sizes(
     executor: Executor, listing: Listing, values: Mapping[int, Value]
 ) -> tuple[dict[str, int], list[dict[str, Any]], list[dict[str, Any]]]:
-    """实际张量比清单大、或清单没有大小的：(名字 → 实际字节, 逐条说明, 清单里没有的伴随数据)。
+    """Tensors larger than listed, or listed without a size: (name → actual bytes, a note per
+    difference, companion data that the listing lacks).
 
-    ``values`` 是普通分配执行一遍后每个存储的值。
+    ``values`` holds every storage's value after one run with normal allocation.
     """
     declared = {
         entry["storage"]: entry["bytes"] for entry in memory_layout.named_storages(listing.run)
@@ -177,7 +178,7 @@ def measured_sizes(
     unlisted: list[dict[str, Any]] = []
 
     def note(name: str, tensors: list[Any]) -> None:
-        # 一个存储分几个张量输出时首尾相接。
+        # Tensors that make up one storage are placed end to end.
         actual = sum(tensor.numel() * item_bytes(tensor) for tensor in tensors)
         listed = declared[name]
         if listed is None or actual > listed:
@@ -195,7 +196,7 @@ def measured_sizes(
     for storage, value in values.items():
         name = listing.names.get(storage)
         if name is None:
-            continue  # 这一批没有 kernel 碰的
+            continue  # no kernel touches it in this batch
         note(name, list(value.pieces or (value.tensor,)))
         for part, tensor in tensors_of(value):
             if part not in value.aux:
@@ -208,19 +209,19 @@ def measured_sizes(
     return sizes, notes, unlisted
 
 
-# ───── 执行 ─────
+# ───── Execution ─────
 
 
 @dataclass
 class StaticMemory(Addresses):
-    """三个区的缓冲，和当前调用的输出、workspace 在哪。"""
+    """The buffers of the three regions, and where the current call's outputs and workspaces are."""
 
     executor: Executor
     listing: Listing
     layout: Any
     regions: dict[str, Any] = field(default_factory=dict)
     call: Call | None = None
-    #: 声明了、但引擎函数不接受外面传入的 workspace 就不会出现在这里。
+    #: A declared workspace that the engine function does not accept from outside never shows here.
     given_workspaces: set[tuple[str, str]] = field(default_factory=set)
 
     @classmethod
@@ -245,7 +246,7 @@ class StaticMemory(Addresses):
         return self.regions[buffer.region][start : start + buffer.bytes]
 
     def view(self, name: str, shape: Any, stride: Any, dtype: Any, offset: int = 0) -> Any:
-        """``name`` 那块里从第 ``offset`` 字节开始的一个张量。"""
+        """A tensor that starts at byte ``offset`` of the buffer ``name``."""
         size = span_elements(shape, stride) * torch.empty(0, dtype=dtype).element_size()
         buffer = self.buffer(name)
         if offset + size > buffer.numel():
@@ -265,11 +266,11 @@ class StaticMemory(Addresses):
             return None
         self.given_workspaces.add((self.call.label, name))
         given = self.buffer(buffer)
-        # 池里别的调用用过；声明了进 kernel 时要全是 0 的，每次先清。
+        # Other calls use the pool too; clear it first when the kernel declares zeros on entry.
         return given.zero_() if self.buffers[buffer].zero_on_entry else given
 
     def place(self, storage: int, value: Value) -> tuple[Value, list[str]]:
-        """把一个值放到它的静态地址：(静态地址上的值, 拷贝了哪些部分)。已经在那里的不拷贝。"""
+        """Move a value to its static address: (value there, parts copied). No copy if in place."""
         copied: list[str] = []
 
         def put(name: str, tensor: Any, part: str, offset: int = 0) -> Any:
@@ -282,7 +283,7 @@ class StaticMemory(Addresses):
                 raise ProgramError(f"{name}：写到位了，但 stride 不同")
             if isinstance(
                 tensor, torch.nn.Parameter
-            ):  # inductor 按是不是 Parameter 编出不同的 kernel
+            ):  # inductor compiles a different kernel for a Parameter
                 target = torch.nn.Parameter(target, requires_grad=False)
             return target
 
@@ -297,7 +298,7 @@ class StaticMemory(Addresses):
         if "page_table" in aux and BLOCK_TABLE in self.buffers:
             aux["page_table"] = put(BLOCK_TABLE, aux["page_table"], "page_table")
         checked = None
-        if value.checked is not None:  # 从同一块里取的视图：按它在原张量里的位置
+        if value.checked is not None:  # a view of the same buffer: keep its offset in the tensor
             start = value.checked.data_ptr() - value.tensor.data_ptr()
             checked = self.view(
                 name, value.checked.shape, value.checked.stride(), value.checked.dtype, start
@@ -312,9 +313,9 @@ class StaticMemory(Addresses):
         return placed, copied
 
 
-#: ``observe(call, outputs)``：一个调用跑完后看它的输出，(操作数, 存储编号, 值)。
+#: ``observe(call, outputs)``: sees a call's outputs after it ran, as (operand, storage id, value).
 Observe = Callable[[Call, list[tuple[str, int, Value]]], None]
-#: ``segment_for(call)``：包住这个调用的每次发射，测内存用。
+#: ``segment_for(call)``: wraps every launch of the call, to measure memory.
 SegmentFor = Callable[[Call], Callable[[str, Callable[[], Any]], Any]]
 
 
@@ -323,7 +324,7 @@ def _plain_segments(_call: Call) -> Callable[[str, Callable[[], Any]], Any]:
 
 
 def outputs_of(executor: Executor, call: Call, outputs: Mapping[str, Value]) -> list:
-    """适配器的返回值对应的存储：写操作数，和原地写的读操作数。"""
+    """Storages of an adapter's results: written operands, and read operands written in place."""
     program = executor.program
     written = {operand: program.storage_of(tensor) for operand, tensor in call.writes}
     found = []
@@ -338,7 +339,7 @@ def outputs_of(executor: Executor, call: Call, outputs: Mapping[str, Value]) -> 
 
 
 def snapshot(value: Value) -> Value:
-    """张量各拷一份，伴随数据也是；保留布局。"""
+    """Copy every tensor, companion data included; layouts are kept."""
 
     def copy(tensor: Any) -> Any:
         stride = packed_stride(tensor.shape, tensor.stride())
@@ -362,8 +363,8 @@ def run_plain(
     observe: Observe,
     segment_for: SegmentFor = _plain_segments,
 ) -> dict[int, Value]:
-    """普通分配执行一遍，从同一份请求状态开始。全部输出留到最后；每次发射前空闲显存填成
-    ``pattern``。"""
+    """Run once with normal allocation from the same request state. All outputs are kept to the end;
+    free memory is filled with ``pattern`` before each launch."""
     use_addresses(None)
     for storage, value in initial_state.items():
         executor.resident[storage].tensor.copy_(value.tensor)
@@ -384,7 +385,7 @@ def run_plain(
 @dataclass
 class StaticRun:
     values: dict[int, Value]
-    #: 调用 → 拷贝到位的输出；不在这里的直接写到静态地址。
+    #: Call → outputs that were copied into place; the others were written there directly.
     copied: dict[str, list[str]]
 
 
@@ -399,11 +400,11 @@ def run_static(
     segment_for: SegmentFor = _plain_segments,
     poison_dead: bool = False,
 ) -> StaticRun:
-    """在静态地址上执行一遍。先把固定区和池填成 ``pattern``，再放请求状态和输入端口。
+    """Run once at static addresses. Fills the fixed region and the pool with ``pattern``, then
+    places the request state and input ports.
 
-    ``resident`` 是 :meth:`StaticMemory.place` 放好的参数和状态。``poison_dead``：
-    每个池缓冲过了排布里的
-    最后一次使用就填成 ``pattern``，寿命排短了的会暴露。
+    ``resident``: parameters and state placed by :meth:`StaticMemory.place`. ``poison_dead`` refills
+    each pool buffer after its last use in the layout, which exposes a lifetime that is too short.
     """
     for region in (memory_layout.FIXED, memory_layout.POOL):
         memory.regions[region].fill_(pattern)
