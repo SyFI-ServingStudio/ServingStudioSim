@@ -544,6 +544,7 @@ const INTER_FABRIC_CHOICES: [&str; 4] = ["infiniband", "roce", "ethernet", "pcie
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::llama3::archs::{Llama3DenseTp, Llama3DpAttnTpFfn};
     use crate::orchestrator::PlacementPolicy;
 
     // A complete unified config (launcher writes complete configs — no defaults
@@ -590,7 +591,7 @@ pools:
         // G8: flatten(ModelSpec) + internally-tagged enum — both model_config and
         // tp_size resolved under the same `arch` map.
         match &g.arch {
-            IterArchSel::Llama3DenseTp { model, tp_size } => {
+            IterArchSel::Llama3DenseTp(Llama3DenseTp { model, tp_size }) => {
                 assert_eq!(model.model_config, "model/config/llama3_8b.json");
                 assert!(!model.fp8);
                 assert_eq!(*tp_size, 4);
@@ -825,11 +826,11 @@ pools:
         };
         let g = &u.pools.main.groups[0];
         match &g.arch {
-            IterArchSel::Llama3DpAttnTpFfn {
+            IterArchSel::Llama3DpAttnTpFfn(Llama3DpAttnTpFfn {
                 model,
                 attn_tp_size,
                 ffn_tp_size,
-            } => {
+            }) => {
                 assert_eq!(model.model_config, "m.json");
                 assert_eq!(*attn_tp_size, 4);
                 assert_eq!(*ffn_tp_size, 8);

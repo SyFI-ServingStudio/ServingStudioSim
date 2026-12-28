@@ -33,7 +33,7 @@ use schema_derive::ProviderSchema;
 pub use engine::model::spec::{ModelSpec, RoutingKind};
 use engine::model::spec::{ArchParams, MARGINAL_ROUTING_KINDS, ROUTING_KINDS};
 
-use crate::model::{glm52, qwen35, qwen36_local};
+use crate::model::{glm52, llama3, qwen35, qwen36_local};
 use crate::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpCacheDtype};
 
 // ── iter-wise contract (unified, pd) ────────────────────────────────────────
@@ -323,30 +323,9 @@ const fn default_fa4_fp8_split32() -> crate::model::dflash2_draft::DraftAttentio
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IterArchSel {
     Qwen36Local(qwen36_local::archs::Qwen36Local),
-    Llama3Dense {
-        #[serde(flatten)]
-        model: ModelSpec,
-    },
-    /// Megatron TP over dense Llama 3. `tp_size` must divide the KV heads (8).
-    Llama3DenseTp {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Tensor parallelism size.
-        #[param(default = 2, cache_key)]
-        tp_size: u16,
-    },
-    Llama3DpAttnTpFfn {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Attention tensor-parallelism size (heads sharded across these ranks).
-        /// DP groups = `ffn_tp_size / attn_tp_size`.
-        #[param(default = 4, cache_key)]
-        attn_tp_size: u16,
-        /// FFN tensor-parallelism size (hidden/intermediate sharded; spans the
-        /// whole replica).
-        #[param(default = 8, cache_key)]
-        ffn_tp_size: u16,
-    },
+    Llama3Dense(llama3::archs::Llama3Dense),
+    Llama3DenseTp(llama3::archs::Llama3DenseTp),
+    Llama3DpAttnTpFfn(llama3::archs::Llama3DpAttnTpFfn),
     Qwen3MoeDpAttnEpFfn {
         #[serde(flatten)]
         model: ModelSpec,
@@ -2403,6 +2382,9 @@ impl IterArchSel {
         match self {
             Self::Qwen35VllmNvfp4GdnDense(arch) => arch.model(),
             Self::Qwen36Local(arch) => arch.model(),
+            Self::Llama3Dense(arch) => arch.model(),
+            Self::Llama3DenseTp(arch) => arch.model(),
+            Self::Llama3DpAttnTpFfn(arch) => arch.model(),
             Self::Glm52VllmNvfp4DsaMoe(arch) => arch.model(),
             Self::Glm52VllmNvfp4PpDsaMoe(arch) => arch.model(),
             Self::Glm52VllmNvfp4DsaMoeSpeculative(arch) => arch.model(),
@@ -2411,10 +2393,7 @@ impl IterArchSel {
             Self::Glm52VllmNvfp4DpAttnDsaMoe(arch) => arch.model(),
             Self::Glm53VllmNvfp4DpAttnEpMoeDflash2(arch) => arch.model(),
             Self::Glm53VllmNvfp4DsaMoeDflash2(arch) => arch.model(),
-            Self::Llama3Dense { model }
-            | Self::Llama3DenseTp { model, .. }
-            | Self::Llama3DpAttnTpFfn { model, .. }
-            | Self::Qwen3MoeDpAttnEpFfn { model, .. }
+            Self::Qwen3MoeDpAttnEpFfn { model, .. }
             | Self::Qwen3MoeFp8DpAttnEpFfn { model, .. }
             | Self::Qwen3VllmMoeDpAttnEpFfn { model, .. }
             | Self::DeepseekV4Vllm { model, .. }
@@ -2458,6 +2437,9 @@ impl IterArchSel {
         match self {
             Self::Qwen35VllmNvfp4GdnDense(arch) => arch.max_model_len(),
             Self::Qwen36Local(arch) => arch.max_model_len(),
+            Self::Llama3Dense(arch) => arch.max_model_len(),
+            Self::Llama3DenseTp(arch) => arch.max_model_len(),
+            Self::Llama3DpAttnTpFfn(arch) => arch.max_model_len(),
             Self::Glm52VllmNvfp4DsaMoe(arch) => arch.max_model_len(),
             Self::Glm52VllmNvfp4PpDsaMoe(arch) => arch.max_model_len(),
             Self::Glm52VllmNvfp4DsaMoeSpeculative(arch) => arch.max_model_len(),
@@ -2521,10 +2503,7 @@ impl IterArchSel {
                 *max_model_len,
                 model.max_position_embeddings()?,
             ),
-            Self::Llama3Dense { model }
-            | Self::Llama3DenseTp { model, .. }
-            | Self::Llama3DpAttnTpFfn { model, .. }
-            | Self::Qwen3MoeDpAttnEpFfn { model, .. }
+            Self::Qwen3MoeDpAttnEpFfn { model, .. }
             | Self::Qwen3MoeFp8DpAttnEpFfn { model, .. }
             | Self::Qwen3VllmMoeDpAttnEpFfn { model, .. }
             | Self::DeepseekV4Vllm { model, .. }

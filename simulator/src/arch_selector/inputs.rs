@@ -39,10 +39,6 @@ use crate::model::glm53_flash::tp::pipeline;
 use crate::model::glm53_flash::tp::pipeline::Glm53FlashVllmFp8PpParallel;
 use crate::model::inkling::config::{InklingExpertDemand, InklingVllmParallel};
 use crate::model::inkling::config::{InklingExpertPrecision, InklingModelCfg};
-use crate::model::llama3::config::DenseParallel;
-use crate::model::llama3::config::DenseTpParallel;
-use crate::model::llama3::config::DpAttnTpFfnParallel;
-use crate::model::llama3::config::{DenseWeightPlacement, ModelCfg};
 use crate::model::mimo_v2::config::MimoV2ModelCfg;
 use crate::model::mimo_v2::config::MimoV2VllmParallel;
 use crate::model::qwen3_moe::config::MoeModelCfg;
@@ -56,19 +52,7 @@ use crate::model::qwen4_exp::config as qwen4_exp_config;
 use crate::model::qwen4_exp::config::Qwen4ExpModelCfg;
 use crate::model::qwen4_exp::config::Qwen4ExpVllmParallel;
 
-/// `ModelSpec` → dense [`ModelCfg`], applying the `sim_num_layers` / `num_layers`
-/// override that truncates layer COUNT before `build_configs` (per-layer shape
-/// is unchanged, so it is not a cache key).
-pub fn dense_model_cfg(model_spec: &ModelSpec) -> Result<ModelCfg> {
-    let mut cfg = ModelCfg::from_json(Path::new(&model_spec.model_config))?;
-    if let Some(n) = model_spec.sim_num_layers.or(model_spec.num_layers) {
-        cfg.num_layers = n;
-    }
-    Ok(cfg)
-}
-
-/// `ModelSpec` → [`MoeModelCfg`] (separate from [`dense_model_cfg`]: MoE configs
-/// add `num_experts` / `num_experts_per_tok` / `moe_intermediate_size`).
+/// `ModelSpec` → [`MoeModelCfg`].
 pub fn moe_model_cfg(model_spec: &ModelSpec) -> Result<MoeModelCfg> {
     let mut cfg = MoeModelCfg::from_json(Path::new(&model_spec.model_config))?;
     if let Some(n) = model_spec.sim_num_layers.or(model_spec.num_layers) {
@@ -88,87 +72,6 @@ pub(crate) struct ArchInputs<Model, Parallel, Demand = ()> {
     pub demand: Demand,
     /// The weights it keeps, for an arch whose builder does not derive them.
     pub weights: Option<WeightLayout>,
-}
-
-pub(crate) fn dense_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<ModelCfg, DenseParallel>> {
-    let IterArchSel::Llama3Dense { model: model_spec } = sel else {
-        bail!("{sel:?} is not llama3_dense");
-    };
-    let model = dense_model_cfg(model_spec)?;
-    let weights = Some(model.weight_layout(DenseWeightPlacement {
-        attn_tp: 1,
-        attn_dp: 1,
-    }));
-    let parallel = DenseParallel {
-        gpu_name: gpu.to_string(),
-    };
-    Ok(ArchInputs {
-        model,
-        parallel,
-        demand: (),
-        weights,
-    })
-}
-
-pub(crate) fn dense_tp_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<ModelCfg, DenseTpParallel>> {
-    let IterArchSel::Llama3DenseTp {
-        model: model_spec,
-        tp_size,
-    } = sel
-    else {
-        bail!("{sel:?} is not llama3_dense_tp");
-    };
-    let model = dense_model_cfg(model_spec)?;
-    let weights = Some(model.weight_layout(DenseWeightPlacement {
-        attn_tp: u32::from(*tp_size),
-        attn_dp: 1,
-    }));
-    let parallel = DenseTpParallel {
-        tp_size: *tp_size,
-        gpu_name: gpu.to_string(),
-    };
-    Ok(ArchInputs {
-        model,
-        parallel,
-        demand: (),
-        weights,
-    })
-}
-
-pub(crate) fn dp_attn_tp_ffn_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<ModelCfg, DpAttnTpFfnParallel>> {
-    let IterArchSel::Llama3DpAttnTpFfn {
-        model: model_spec,
-        attn_tp_size,
-        ffn_tp_size,
-    } = sel
-    else {
-        bail!("{sel:?} is not llama3_dp_attn_tp_ffn");
-    };
-    let model = dense_model_cfg(model_spec)?;
-    let weights = Some(model.weight_layout(DenseWeightPlacement {
-        attn_tp: u32::from(*attn_tp_size),
-        attn_dp: u32::from(ffn_tp_size / attn_tp_size),
-    }));
-    let parallel = DpAttnTpFfnParallel {
-        attn_tp_size: *attn_tp_size,
-        ffn_tp_size: *ffn_tp_size,
-        gpu_name: gpu.to_string(),
-    };
-    Ok(ArchInputs {
-        model,
-        parallel,
-        demand: (),
-        weights,
-    })
 }
 
 pub(crate) fn qwen3_moe_inputs(

@@ -28,7 +28,7 @@ use crate::model::glm53_flash::dp_ep::moe::{MoeExchange, MoeKernelPath};
 use crate::model::iterwise::UnisonIterwiseModel;
 use crate::model::qwen3_moe::layerwise::{UnisonQwen3AttnLayerwiseModel, UnisonQwen3FfnLayerwiseModel};
 use crate::model::{
-    ergo, glm53_flash, inkling, kimi_k31, llama3, mimo_v2, minimax_m4, qwen3_moe,
+    ergo, glm53_flash, inkling, kimi_k31, mimo_v2, minimax_m4, qwen3_moe,
     qwen4_exp,
 };
 
@@ -42,18 +42,9 @@ pub fn iterwise(sel: &IterArchSel, step_tokens: Option<u32>, gpu: &str, name: &s
     let name = name.to_string();
     let with_weights = |model: UnisonIterwiseModel, weight_layout| Arc::new(UnisonIterwiseModel { weight_layout, ..model });
     Ok(match sel {
-        IterArchSel::Llama3Dense { .. } => {
-            let ArchInputs { model, parallel, weights, .. } = arch_build::dense_inputs(sel, gpu)?;
-            with_weights(llama3::dense::build_local(name, &model, &parallel, bridge).context(BUILD_CONTEXT)?, weights)
-        }
-        IterArchSel::Llama3DenseTp { .. } => {
-            let ArchInputs { model, parallel, weights, .. } = arch_build::dense_tp_inputs(sel, gpu)?;
-            with_weights(llama3::dense_tp::build(name, &model, &parallel, bridge).context(BUILD_CONTEXT)?, weights)
-        }
-        IterArchSel::Llama3DpAttnTpFfn { .. } => {
-            let ArchInputs { model, parallel, weights, .. } = arch_build::dp_attn_tp_ffn_inputs(sel, gpu)?;
-            with_weights(llama3::dense::build_dp_attention_tp_ffn(name, &model, &parallel, bridge).context(BUILD_CONTEXT)?, weights)
-        }
+        IterArchSel::Llama3Dense(arch) => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::Llama3DenseTp(arch) => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::Llama3DpAttnTpFfn(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Qwen3MoeDpAttnEpFfn { .. } => {
             let ArchInputs { model, parallel, demand, weights } = arch_build::qwen3_moe_inputs(sel, gpu)?;
             with_weights(qwen3_moe::iterwise::build_bf16(name, &model, &parallel, &demand, bridge).context(BUILD_CONTEXT)?, weights)
