@@ -10,7 +10,7 @@
 //! In an iteration where no rank uses the aux stream, that stream takes 0 time and `Parallel` has no contention
 //! (`timing/cost_tree.rs`), so the main stream is recorded only once.
 //!
-//! Unlike `MoeBlock` of the TP version (`tp/ffn.rs`), the dispatch separates quantization (each rank's local rows) from the
+//! Unlike `MoeBlock` of the TP version (`tensor_parallel/moe.rs`), the dispatch separates quantization (each rank's local rows) from the
 //! fused MoE (the gathered rows), and the shared expert's two positions are in the rank section before the dispatch and in the aux window.
 
 use cost_tree::StreamContention;
@@ -23,7 +23,7 @@ use engine::unison::batch::{BatchPredicate, RowCountSource};
 use engine::unison::dsl::{self, Stash, Tensor};
 use engine::op::{self, ExpertGroup, ExpertParallelGroup, ExpertRouting, ExpertWeights, FusedSharedExperts, MegaMoeRankInputs};
 use crate::config::SHARED_EXPERTS_CONTENTION_DP_EP8;
-use crate::tp::ffn::{declare_score_bias, expert_weight, MlpBlock, WeightPrecision, SCALE_TRANSPOSE_CALL, SHARED_EXPERTS_STREAM, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD};
+use crate::layers::ffn::{declare_score_bias, expert_weight, MlpBlock, WeightPrecision, SCALE_TRANSPOSE_CALL, SHARED_EXPERTS_STREAM, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD};
 
 /// Rows each rank schedules, without CUDA graph padding or an empty rank's dummy row.
 pub(super) const SCHEDULED_ROWS: &str = "scheduled_rows";

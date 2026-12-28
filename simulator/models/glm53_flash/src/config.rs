@@ -347,6 +347,7 @@ impl Glm53FlashModelCfg {
         (0..self.num_layers).filter(|&l| !self.is_kda(l)).count() as u32
     }
 
+    /// The body's routed layers. A corpus captured with MTP off records exactly these.
     pub fn num_moe_layers(&self) -> u32 {
         self.num_layers - self.first_k_dense_replace
     }

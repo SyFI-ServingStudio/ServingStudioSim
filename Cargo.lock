@@ -2224,6 +2224,7 @@ dependencies = [
  "cost-tree",
  "engine",
  "model-testing",
+ "schema-derive",
  "serde",
  "serde_json",
  "serde_yaml",

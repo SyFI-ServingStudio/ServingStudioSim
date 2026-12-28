@@ -3,15 +3,9 @@
 use cost_tree::StreamContention;
 
 use engine::contract::{ArchGroupInput, SpeculativeArchInput, UnifiedArchInput};
-use engine::model::expert_exchange::ExpertExchange;
 use crate::config;
 use crate::config::{SHARED_EXPERTS_CONTENTION_DP_EP8, SHARED_EXPERTS_CONTENTION_DP_EP8_CAPPED};
 use crate::config::SSENGINE_PREFILL_KERNELS;
-
-/// vLLM V1's default `max_num_batched_tokens` for chunked prefill: one rank's
-/// scheduler budget, the default top of the collectives' and the mega MoE's
-/// profiled token grids ([`Glm53FlashDpAttnEpParallel::rank_token_budget`]).
-pub const RANK_TOKEN_BUDGET: u32 = 8192;
 
 /// Deployment layout: `dp_size` engine cores, one GPU each, forming one EP group.
 #[derive(Clone, Debug)]
@@ -22,78 +16,6 @@ pub struct Glm53FlashDpAttnEpParallel {
     /// vLLM `--cudagraph-capture-sizes`; empty runs eager (no padding).
     pub cudagraph_capture_sizes: Vec<u32>,
     pub kernel_path: config::Glm53FlashKernelPath,
-    pub expert_exchange: ExpertExchange,
-    /// KDA-only attention TP group size (module doc); 1 is plain DP attention.
-    pub kda_tp_gpus: u16,
-    /// Most tokens one rank runs in a step: the top of the per-rank token
-    /// grids of the exchange, the mega MoE and the KDA group gather. A larger
-    /// step is priced at this edge (2026-11-28: a DP prefill rank at 16,384
-    /// tokens priced at the 8,192-token mega MoE row), so it must cover the
-    /// worker's `max_batch_tokens`. [`RANK_TOKEN_BUDGET`] by default.
-    pub rank_token_budget: u32,
-    /// KDA `f_b` / `g_b` as one batched GEMM.
-    pub kda_gate_b_merged: bool,
-    /// Compute the router gate once per MoE layer (the fork since #55736)
-    /// instead of twice (the 2026-09 alignment capture's line).
-    pub router_gate_once: bool,
-    /// Price the scale transpose between the FP8 dispatch and each EP rank's
-    /// fused MoE (`moe.routed_scale_transpose`; vLLM 3f667d7eb, the 2026-09
-    /// capture). Later versions quantize straight into the transposed layout
-    /// and the NVFP4 path has none; `false` drops the leaf.
-    pub moe_input_copy: bool,
-    /// Fold the MoE block's shared + routed add into the next mHC post
-    /// (`MHC_POST_ADDEND_BACKENDS`): the boundary after each MoE layer and the
-    /// last layer's post take the sum kind, and `combine_glue` is not billed.
-    pub moe_combine_add_in_mhc_post: bool,
-    /// Contention of the aux-stream shared expert (local rows <= 256) with
-    /// the main-stream chain it runs beside: router, dispatch quant,
-    /// dispatch, routed experts and combine. Each kernel set states its own
-    /// ([`Glm53FlashDflash2Kernels`]); the vLLM fork's by default, which is
-    /// unmeasured for FP8.
-    ///
-    /// [`Glm53FlashDflash2Kernels`]: crate::dp_ep::config::Glm53FlashDflash2Kernels
-    pub shared_experts_contention: &'static StreamContention,
-    /// Compile the DSA context-parallel shape ([`DsaCpChunk`]): each DSA
-    /// layer can run a long chunk's DSA over every rank between a hidden
-    /// scatter and the KV all-gathers and output gather, after the owner's
-    /// prefix broadcast (`op::comm::dsa_cp_exchange`). Off compiles nothing
-    /// new.
-    pub dsa_context_parallel: bool,
-    /// Also compile the whole-layer context-parallel shape
-    /// ([`DsaCpScope::Layer`]): each KDA layer runs a chunk's segments on
-    /// their ranks at every head ([`KdaCpSegments`]), then the state
-    /// exchange and the final state's return (`op::comm::kda_cp_exchange`).
-    /// Needs `dsa_context_parallel`; off compiles nothing new.
-    pub layer_context_parallel: bool,
-}
-
-impl Glm53FlashDpAttnEpParallel {
-    /// vLLM's layout (module doc), every option off.
-    pub fn new(
-        dp_size: u16,
-        max_model_len: u32,
-        gpu_name: String,
-        cudagraph_capture_sizes: Vec<u32>,
-        kernel_path: config::Glm53FlashKernelPath,
-    ) -> Self {
-        Self {
-            dp_size,
-            max_model_len,
-            gpu_name,
-            cudagraph_capture_sizes,
-            kernel_path,
-            expert_exchange: ExpertExchange::MeasuredAllgather,
-            kda_tp_gpus: 1,
-            rank_token_budget: RANK_TOKEN_BUDGET,
-            kda_gate_b_merged: false,
-            router_gate_once: false,
-            moe_input_copy: true,
-            moe_combine_add_in_mhc_post: false,
-            shared_experts_contention: &SHARED_EXPERTS_CONTENTION_DP_EP8,
-            dsa_context_parallel: false,
-            layer_context_parallel: false,
-        }
-    }
 }
 
 /// The KV parts a DSA context-parallel peer copies.
@@ -131,7 +53,7 @@ pub struct Glm53FlashDflash2Kernels {
     pub mhc_sum_post_pre: &'static [&'static str],
     /// The DSA glue launches of the fork's launch list (`dsa.glue.*`).
     pub dsa_fork_glue: &'static [&'static str],
-    /// `Glm53FlashDpAttnEpParallel::shared_experts_contention` of this set.
+    /// Contention of the aux-stream shared expert with the main-stream chain it runs beside.
     pub shared_experts_contention: &'static StreamContention,
 }
 

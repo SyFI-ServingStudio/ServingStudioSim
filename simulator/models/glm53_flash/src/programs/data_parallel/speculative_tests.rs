@@ -7,7 +7,7 @@ use super::model::tests::{capture_sizes, demand, model_cfg};
 use super::speculative::{build, Dflash2Deployment, UnisonGlm53FlashDflash2Model};
 use super::moe::MoeExchange;
 use engine::contract::{DsaCpChunk, DsaCpScope, DsaCpSegment, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
-use crate::dp_ep::config::Glm53FlashDpAttnEpParallel;
+use super::rules::Glm53FlashDpAttnEpParallel;
 use engine::model::dflash2_draft::{DraftAttention, DraftTopk};
 use engine::timing::bridge::DType;
 use engine::timing::{CostTree, PerfApiBridge};
@@ -77,7 +77,7 @@ fn fork_cases() -> Vec<Case> {
 
 fn build_model(case: &Case, folding: LayerFolding, uses_corpus: bool, bridge: &PerfApiBridge) -> UnisonGlm53FlashDflash2Model {
     let model = model_cfg("glm53_flash_nvfp4");
-    let mut parallel = Glm53FlashDpAttnEpParallel::new(DP_SIZE, MAX_MODEL_LEN, GPU.into(), capture_sizes(), Default::default());
+    let mut parallel = Glm53FlashDpAttnEpParallel { dp_size: DP_SIZE, max_model_len: MAX_MODEL_LEN, gpu_name: GPU.into(), cudagraph_capture_sizes: capture_sizes(), kernel_path: Default::default() };
     parallel.kernel_path.mla_layout_copies = false;
     // A request's rows are consecutive tokens, so expert demand is counted over that many rows together.
     let demand = demand(&model, case.deployment.draft_tokens + 1, uses_corpus);
@@ -297,7 +297,7 @@ fn one_rank_runs_mega_moe_alone() {
     let bridge = PerfApiBridge::structure_only().answering_misses();
     let model = model_cfg("glm53_flash_nvfp4");
     let build_one = |case: Case| {
-        let parallel = Glm53FlashDpAttnEpParallel::new(1, MAX_MODEL_LEN, GPU.into(), capture_sizes(), Default::default());
+        let parallel = Glm53FlashDpAttnEpParallel { dp_size: 1, max_model_len: MAX_MODEL_LEN, gpu_name: GPU.into(), cudagraph_capture_sizes: capture_sizes(), kernel_path: Default::default() };
         build("glm".to_string(), &model, &parallel, &case.deployment, &demand(&model, 8, false), &ConfigConstants::default(), LayerFolding::AllIdentical, &bridge)
     };
     let built = build_one(design_case(1, MoeExchange::MegaMoe, 7, None)).unwrap();

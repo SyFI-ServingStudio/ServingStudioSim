@@ -36,11 +36,14 @@ use engine::model::query_shard::{self, QueryShardRule};
 use engine::unison::dsl::{self, program, Extent, NewOutput, Recording, Tensor};
 use engine::op::dsa::{launch, RowwiseOpCost, RowwiseOpRowCount};
 use engine::op::math::OpMath;
-use engine::op::{self, CommunicationGroup, ExpertRouting, GemmOutput, MhcBoundary, MhcMix, OperandNames, StreamUpdate};
+use engine::op::{self, CommunicationGroup, ExpertRouting, GemmOutput, MhcBoundary, MhcMix, OperandNames};
 
-use super::dsa::{DsaAttentionBlock, DsaKernelPath, PrefillQuerySharding, ShortPrefillAttention, COPY_PRICED_ROW_BYTES};
-use super::ffn::{MlpBlock, MoeBlock, MoeKernelPath, MoePartition, WeightPrecision, SCALE_TRANSPOSE_CALL};
-use super::kda::KdaAttentionBlock;
+use crate::layers::decoder::{declare_layer_mhc, MHC_STREAM_UPDATE};
+use crate::layers::dsa::{DsaAttentionBlock, DsaKernelPath, PrefillQuerySharding, ShortPrefillAttention, COPY_PRICED_ROW_BYTES};
+use crate::layers::ffn::{MlpBlock, WeightPrecision};
+use crate::layers::kda::KdaAttentionBlock;
+use crate::vllm_backends::{with_strided_copy_backends, LOGITS_LAYOUT_COPY_CALL};
+use super::moe::{MoeBlock, MoeKernelPath, MoePartition};
 
 /// Deployment: each kernel's default candidate backends.
 #[cfg(test)]
@@ -49,7 +52,7 @@ fn backend_defaults(quant: Glm53FlashQuant) -> BackendDefaults {
 }
 
 /// dsa: how this program's DSA layers run; None if it has none.
-pub(super) fn backend_defaults_for(quant: Glm53FlashQuant, dsa: Option<&DsaKernelPath>) -> BackendDefaults {
+pub(crate) fn backend_defaults_for(quant: Glm53FlashQuant, dsa: Option<&DsaKernelPath>) -> BackendDefaults {
     let defaults = backend_defaults_by_kind(quant);
     match dsa {
         Some(dsa) => with_dsa_call_backends(defaults, dsa),
@@ -78,17 +81,6 @@ fn with_dsa_call_backends(defaults: BackendDefaults, dsa: &DsaKernelPath) -> Bac
 pub struct KernelPaths {
     pub moe: MoeKernelPath,
     pub dsa: DsaKernelPath,
-}
-
-/// The call that copies the logits into contiguous rows after the all-gather.
-const LOGITS_LAYOUT_COPY_CALL: &str = "logits_layout_copy";
-
-/// Torch's strided copies. The scale transpose is recorded only for FP8 experts whose quantization does not write the transposed layout,
-/// the logits copy only in programs that have lm_head and split the vocab.
-pub(crate) fn with_strided_copy_backends(defaults: BackendDefaults, recording: &Recording) -> BackendDefaults {
-    [SCALE_TRANSPOSE_CALL, LOGITS_LAYOUT_COPY_CALL].into_iter()
-        .filter(|copy| recording.calls.iter().any(|call| call.name == *copy))
-        .fold(defaults, |defaults, copy| defaults.call(copy, &["torch_strided_copy"]))
 }
 
 fn backend_defaults_by_kind(quant: Glm53FlashQuant) -> BackendDefaults {
@@ -132,9 +124,6 @@ fn backend_defaults_by_kind(quant: Glm53FlashQuant) -> BackendDefaults {
         .kind::<SigmoidGatedRmsNormSpec>(&["vllm_fla_triton"])
 }
 
-/// vLLM's `mhc_fused_post_pre_tilelang` does not pass `reuse_residual`, and `mhc_post_tilelang` always allocates its output.
-pub(crate) const MHC_STREAM_UPDATE: StreamUpdate = StreamUpdate::NewTensor;
-
 const TENSOR_PARALLEL_FABRIC: Fabric = Fabric::Nvlink;
 
 // ───────────────────────── Layers ─────────────────────────
@@ -163,13 +152,6 @@ struct PendingPost {
     output: Tensor,
     /// The mixing coefficients of the previous pre, used by the write-back.
     mix: MhcMix,
-}
-
-/// mHC weights of a layer's two sublayer boundaries: fn is bf16 in the checkpoint and the engine converts it to fp32.
-pub(crate) fn declare_layer_mhc(layer: usize, hc_mult: &Dim, hidden: &Dim, constants: &ConfigConstants) -> [MhcBoundary; 2] {
-    let prefix = format!("layers.{layer}");
-    [("attn", "input_layernorm"), ("ffn", "post_attention_layernorm")]
-        .map(|(sublayer, norm)| MhcBoundary::declare(&prefix, sublayer, norm, hc_mult, hidden, Some(DType::Bf16), constants, MHC_STREAM_UPDATE))
 }
 
 /// The TP all-reduce that ends a sublayer; with one rank there is no collective.
@@ -210,7 +192,7 @@ impl DecoderLayerBlock {
 
 // ───────────────────────── Model ─────────────────────────
 
-pub(super) struct Glm53Flash {
+pub(crate) struct Glm53Flash {
     embedding: Tensor,
     layers: Vec<DecoderLayerBlock>,
     final_norm: Tensor,
@@ -222,7 +204,7 @@ pub(super) struct Glm53Flash {
 }
 
 impl Glm53Flash {
-    pub(super) fn new(model: &Glm53FlashModelCfg, parallel: &Glm53FlashVllmParallel, demand: &ExpertDemand, constants: &ConfigConstants, paths: KernelPaths) -> Self {
+    pub(crate) fn new(model: &Glm53FlashModelCfg, parallel: &Glm53FlashVllmParallel, demand: &ExpertDemand, constants: &ConfigConstants, paths: KernelPaths) -> Self {
         let tp_size = u32::from(parallel.tp_size);
         let tensor_parallel_size = Dim::param("tp", tp_size);
         let hidden = Dim::param("hidden", model.hidden);
@@ -293,16 +275,16 @@ impl Glm53Flash {
     }
 
     /// One KDA layer's state bytes per request and their precision; 0 without KDA layers.
-    pub(super) fn kda_state(&self) -> (u64, KvPrecision) {
+    pub(crate) fn kda_state(&self) -> (u64, KvPrecision) {
         self.layers.iter().find_map(|layer| match &layer.attention {
             Attention::Kda(attention) => Some((attention.state_bytes_per_request(), attention.state_precision())),
             Attention::Dsa(_) => None,
         }).unwrap_or((0, KvPrecision::FP32))
     }
 
-    /// One pipeline stage ([`super::pipeline`]). Later stages take the residual stream and the previous sublayer's output from ports.
+    /// One pipeline stage ([`crate::programs::pipeline`]). Later stages take the residual stream and the previous sublayer's output from ports.
     #[program("stage")]
-    pub(super) fn stage(&self, layers: Range<usize>) {
+    pub(crate) fn stage(&self, layers: Range<usize>) {
         let (residual_stream, previous) = if layers.start == 0 { (self.embed(), None) } else { self.boundary_ports() };
         let last = layers.end == self.layers.len();
         let (residual_stream, last_output) = self.forward_layers(layers, residual_stream, previous);
@@ -408,7 +390,7 @@ pub struct UnisonGlm53FlashTpModel {
     cudagraph_capture_sizes: Vec<u32>,
     query_shard_rule: Option<QueryShardRule>,
     kv_cache_layout: KvCacheLayout,
-    /// The deployment's weight layout (set by `unison::deployment`); only for reports, not for timing.
+    /// The deployment's weight layout (set by [`crate::archs`]); only for reports, not for timing.
     pub weight_layout: Option<WeightLayout>,
     forward: CompiledProgram,
 }
@@ -487,7 +469,7 @@ impl UnisonGlm53FlashTpModel {
 
 /// One rank's batch (input already checked): one-token appends become decodes, rows pad to a capture size, and a pure decode batch that
 /// fits replays the full graph.
-pub(super) fn graph_batch(batch: &UnifiedArchInput, cudagraph_capture_sizes: &[u32]) -> IterationBatch {
+pub(crate) fn graph_batch(batch: &UnifiedArchInput, cudagraph_capture_sizes: &[u32]) -> IterationBatch {
     let mut iteration = IterationBatch::from_group(&batch.groups[0]).with_short_appends_as_decodes().with_graph_padding(cudagraph_capture_sizes);
     iteration.replays_full_graph = iteration.is_pure_decode() && fits_capture(cudagraph_capture_sizes, iteration.token_count);
     iteration

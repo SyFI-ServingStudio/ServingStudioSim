@@ -12,7 +12,7 @@
 //! - lm_head is inside a `dsl::when` on "this rank has requests": a dummy rank writes zero metrics and its Input has m=0.
 
 use engine::contract::{DsaCpScope, IterwiseUnifiedModel, SpeculativeArchInput, UnifiedArchInput, split_short_appends};
-use crate::dp_ep::config::{DSA_COPY_PARTS, Glm53FlashDpAttnEpParallel};
+use super::rules::{DSA_COPY_PARTS, Glm53FlashDpAttnEpParallel};
 use crate::config::{EAGER_TORCH_BACKENDS, graph_padded_tokens, hybrid_block_tokens, hybrid_kv_cache_layout};
 use engine::contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision};
 use engine::contract::weight_layout::WeightLayout;
@@ -31,10 +31,11 @@ use engine::unison::compile::{CompiledProgram, LayerFolding};
 use engine::unison::config_constants::ConfigConstants;
 use engine::unison::dsl::{self, program, Extent, Stash, Tensor};
 use engine::op::{self, ExpertRouting, GemmOutput, MhcBoundary, MhcMix};
-use crate::tp::dsa::{DsaAttentionBlock, DsaKernelPath};
-use crate::tp::ffn::{MlpBlock, WeightPrecision};
-use crate::tp::kda::{kda_verify_batch, KdaAttentionBlock, KdaVerify};
-use crate::tp::{declare_layer_mhc, with_strided_copy_backends, MHC_STREAM_UPDATE};
+use crate::layers::dsa::{DsaAttentionBlock, DsaKernelPath};
+use crate::layers::ffn::{MlpBlock, WeightPrecision};
+use crate::layers::kda::{kda_verify_batch, KdaAttentionBlock, KdaVerify};
+use crate::layers::decoder::{declare_layer_mhc, MHC_STREAM_UPDATE};
+use crate::vllm_backends::with_strided_copy_backends;
 
 use super::context_parallel::{self, ContextParallelExchange, KdaGroup, RankWork};
 use super::moe::{ExpertParallelMoeBlock, FeedForwardOutput, MoeExchange, MoeKernelPath, MoeRankInputs, SCHEDULED_ROWS};
@@ -520,7 +521,7 @@ pub struct UnisonGlm53FlashDpEpModel {
     max_model_len: u32,
     cudagraph_capture_sizes: Vec<u32>,
     kv_cache_layout: KvCacheLayout,
-    /// The deployment's weight layout (set by `unison::deployment`); only for reports, not for timing.
+    /// The deployment's weight layout (set by [`crate::archs`]); only for reports, not for timing.
     pub weight_layout: Option<WeightLayout>,
     forward: CompiledProgram,
 }
@@ -549,14 +550,6 @@ pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53Fla
 
 pub(super) fn check_deployment(model_name: &str, model: &Glm53FlashModelCfg, parallel: &Glm53FlashDpAttnEpParallel, exchange: MoeExchange, context_parallel: Option<DsaCpScope>)
     -> Result<(), BuildError> {
-    // ServingPath sets these; a value given in `parallel` is a wiring error and must not be ignored silently.
-    let layout = Glm53FlashDpAttnEpParallel::new(parallel.dp_size, parallel.max_model_len, String::new(), Vec::new(), Default::default());
-    let chosen = |parallel: &Glm53FlashDpAttnEpParallel| (parallel.expert_exchange, parallel.kda_tp_gpus, parallel.rank_token_budget, parallel.kda_gate_b_merged,
-        parallel.router_gate_once, parallel.moe_input_copy, parallel.moe_combine_add_in_mhc_post, (parallel.dsa_context_parallel, parallel.layer_context_parallel),
-        parallel.shared_experts_contention);
-    if chosen(parallel) != chosen(&layout) {
-        return Err(BuildError::InvalidProgram { program: model_name.to_string(), reason: format!("kernel and layout choices are set on the serving path, not on the parallel layout: {parallel:?}") });
-    }
     let dp_size = u32::from(parallel.dp_size);
     let reason = if dp_size == 0 || model.n_routed_experts % dp_size != 0 {
         format!("DP {dp_size} must be positive and divide {} routed experts", model.n_routed_experts)
@@ -773,7 +766,7 @@ pub(super) mod tests {
     }
 
     fn parallel(dp_size: u16) -> Glm53FlashDpAttnEpParallel {
-        Glm53FlashDpAttnEpParallel::new(dp_size, 131072, "NVIDIA B200".into(), capture_sizes(), Default::default())
+        Glm53FlashDpAttnEpParallel { dp_size, max_model_len: 131072, gpu_name: "NVIDIA B200".into(), cudagraph_capture_sizes: capture_sizes(), kernel_path: Default::default() }
     }
 
     /// The balanced_c32 routing corpus of the public preset.

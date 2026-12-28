@@ -33,7 +33,7 @@ use schema_derive::ProviderSchema;
 pub use engine::model::spec::{ModelSpec, RoutingKind};
 use engine::model::spec::{ArchParams, MARGINAL_ROUTING_KINDS, ROUTING_KINDS};
 
-use crate::model::{glm52, qwen35};
+use crate::model::{glm52, glm53_flash, qwen35};
 use crate::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpCacheDtype};
 
 // ── iter-wise contract (unified, pd) ────────────────────────────────────────
@@ -177,9 +177,12 @@ const fn default_glm52_nvfp4_parallel_size() -> u16 {
     4
 }
 
-/// The captured GLM-5.3-Flash deployment's `--max-model-len`.
-const fn default_glm53_flash_max_model_len() -> u32 {
+const fn default_inkling_max_model_len() -> u32 {
     8192
+}
+
+const fn default_inkling_enable_expert_parallel() -> bool {
+    true
 }
 
 /// The MiMo-V2.6-Flash capture's `--max-model-len` (its attention rows'
@@ -203,117 +206,9 @@ const QWEN4_EXP_CACHE_DTYPES: [&str; 2] = Qwen4ExpCacheDtype::CHOICES;
 /// [`PleTableResidency`]'s serde representation.
 const PLE_TABLE_RESIDENCIES: [&str; 2] = PleTableResidency::CHOICES;
 
-/// The captured GLM-5.3-Flash deployment ran `--enable-expert-parallel`.
-const fn default_glm53_flash_enable_expert_parallel() -> bool {
-    true
-}
-
-const fn default_glm53_flash_mla_layout_copies() -> bool {
-    true
-}
-
-const fn default_glm53_flash_indexer_max_logits_mb() -> u32 {
-    crate::op::compound::vllm_prefill_chunks::VLLM_INDEXER_MAX_LOGITS_MB
-}
-
-/// The DFlash2 checkpoint's own block size is 8: one bonus token plus seven
-/// drafted positions.
-const fn default_dflash2_draft_tokens() -> u32 {
-    7
-}
-
 /// DeepSeek-V4.1-Flash's `dspark_block_size`.
 const fn default_dspark_draft_tokens() -> u32 {
     5
-}
-
-/// KDA recurrent state pool dtype (vLLM `--mamba-ssm-cache-dtype`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum KdaStateDtype {
-    #[default]
-    Fp32,
-    Bf16,
-}
-
-impl KdaStateDtype {
-    pub fn dtype(self) -> crate::timing::bridge::DType {
-        match self {
-            Self::Fp32 => crate::timing::bridge::DType::Fp32,
-            Self::Bf16 => crate::timing::bridge::DType::Bf16,
-        }
-    }
-}
-
-/// [`KdaStateDtype`]'s serde representation.
-const KDA_STATE_DTYPES: [&str; 2] = ["fp32", "bf16"];
-/// [`crate::model::glm53_flash::config::KdaSpecVerify`]'s serde representation.
-const KDA_SPEC_VERIFIES: [&str; 2] = ["recoverssm", "recurrent_per_position"];
-
-/// DSA front cut A (`dsa_hidden_gemm`): the GEMMs reading the hidden state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DsaHiddenGemmMode {
-    /// The fork's separate projections.
-    #[default]
-    Separate,
-    /// [`crate::model::glm53_flash::config::Glm53DsaFront::hidden_split_state_writer`], priced by
-    /// `dsa_hidden_gemm_backend`.
-    Fp32SplitStateWriter,
-}
-
-const DSA_HIDDEN_GEMM_MODES: [&str; 2] = ["separate", "fp32_split_state_writer"];
-
-/// DSA front cut B (`dsa_q_lora_gemm`): the GEMMs reading the normed q latent.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DsaQLoraGemmMode {
-    /// The fork's separate `q_b_proj` and indexer `wq_b`.
-    #[default]
-    Separate,
-    /// [`crate::model::glm53_flash::config::Glm53DsaFront::q_lora_hadamard_epilogue`], priced by
-    /// `dsa_q_lora_gemm_backend`.
-    ConcatHadamardEpilogue,
-}
-
-const DSA_Q_LORA_GEMM_MODES: [&str; 2] = ["separate", "concat_hadamard_epilogue"];
-
-const EXPERT_EXCHANGES: [&str; 3] = crate::model::expert_exchange::EXPERT_EXCHANGES;
-const DRAFT_ATTENTIONS: [&str; 3] = crate::model::dflash2_draft::DRAFT_ATTENTIONS;
-const DRAFT_TOPKS: [&str; 2] = crate::model::dflash2_draft::DRAFT_TOPKS;
-
-const fn default_true() -> bool {
-    true
-}
-
-const fn default_kda_tp_gpus() -> u16 {
-    1
-}
-
-const fn default_rank_token_budget() -> u32 {
-    8192
-}
-
-/// The KDA-TP design's one-node EP group.
-const KDA_TP_FUSED_EXPERT_EXCHANGES: [&str; 2] = ["fixed_pattern", "mega_moe"];
-
-const fn default_fixed_pattern() -> crate::model::expert_exchange::ExpertExchange {
-    crate::model::expert_exchange::ExpertExchange::FixedPattern
-}
-
-const fn default_kda_tp_fused_ep_size() -> u16 {
-    8
-}
-
-/// The vLLM fork's GLM-5.3-Flash speculative verify.
-const fn default_recurrent_per_position() -> crate::model::glm53_flash::config::KdaSpecVerify
-{
-    crate::model::glm53_flash::config::KdaSpecVerify::RecurrentPerPosition
-}
-
-/// The engine's DFlash2 draft attention call.
-const fn default_fa4_fp8_split32() -> crate::model::dflash2_draft::DraftAttention {
-    crate::model::dflash2_draft::DraftAttention::Fa4Fp8Split32
 }
 
 /// Iteration-wise arch provider. Sharding parameters live only on the variants
@@ -911,617 +806,14 @@ pub enum IterArchSel {
     Glm52VllmNvfp4PpDsaMoe(glm52::archs::Glm52VllmNvfp4PpDsaMoe),
     Glm52VllmNvfp4DsaMoeSpeculative(glm52::archs::Glm52VllmNvfp4DsaMoeSpeculative),
     Glm53VllmNvfp4DsaMoeDflash2(glm52::archs::Glm53VllmNvfp4DsaMoeDflash2),
-    /// GLM-5.3-Flash FP8 block checkpoint on B200 through the vLLM fork: 34 KDA
-    /// + 11 DSA (kpool indexer) layers, 3 dense + 42 MoE FFNs, 4-wide mHC. One
-    /// tensor-parallel rank group whose routed experts are either expert- or
-    /// tensor-parallel; MTP is not run.
-    Glm53FlashVllmFp8KdaDsaMoe {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Tensor-parallel rank count: attention heads, the dense FFN and the
-        /// shared expert are split over it, and so are the routed experts.
-        #[serde(default = "default_glm52_nvfp4_parallel_size")]
-        #[param(default = 4, cache_key)]
-        tp_size: u16,
-        /// vLLM `--enable-expert-parallel`. On, each rank owns
-        /// `n_routed_experts / tp_size` whole experts (EP = TP). Off, each rank
-        /// owns every expert, sliced to `moe_intermediate_size / tp_size` on
-        /// the intermediate axis (MoE TP).
-        #[serde(default = "default_glm53_flash_enable_expert_parallel")]
-        #[param(default = true, cache_key)]
-        enable_expert_parallel: bool,
-        /// Configured context cap: the indexer's logits row stride and the
-        /// sparse-index page-table extent.
-        #[serde(default = "default_glm53_flash_max_model_len")]
-        #[param(default = 8192, cache_key)]
-        max_model_len: u32,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token expert routes from a `token_corpus` pass, as a
-        /// manifest path. Requires `routing = corpus`.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// vLLM `--cudagraph-capture-sizes`. The engine pads an iteration's
-        /// token count up to the next captured size, and every kernel outside
-        /// the attention graph break runs on the padded rows. Empty: no
-        /// padding (eager).
-        #[serde(default)]
-        cudagraph_capture_sizes: Vec<u32>,
-        /// The two sparse-MLA layout copies of vLLM fork 3f667d7: the
-        /// `q_concat` transpose copy of the absorbed query and the `masked_fill_`
-        /// over the attention output. vLLM 04730e8 and later write the query
-        /// token-major and fill only under DCP or HiSparse; false models that.
-        #[serde(default = "default_glm53_flash_mla_layout_copies")]
-        #[param(default = true, cache_key)]
-        mla_layout_copies: bool,
-        /// Where the KDA prefill runs FlashKDA: whether vLLM first copies each of
-        /// q, k and v to a contiguous tensor. GLM-5.3-Flash did so from its first
-        /// FlashKDA version (b443c1cc4e) until 602811546b (2026-10-31), which
-        /// hands over the row-strided views; the captured 3f667d7 has only the
-        /// Triton path. No other backend reads this.
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        kda_qkv_copies: bool,
-        /// vLLM `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`: the prefill indexer splits
-        /// its queries so each MQA-logits call's fp32 `[rows, pools]` matrix
-        /// fits this many MiB, and runs logits and top-k once per piece.
-        #[serde(default = "default_glm53_flash_indexer_max_logits_mb")]
-        #[param(default = 512, cache_key)]
-        indexer_max_logits_mb: u32,
-    },
-    /// [`Self::Glm53FlashVllmFp8KdaDsaMoe`]'s kernels under pure pipeline
-    /// parallelism. Each of `pp_size` stages is one GPU running a contiguous
-    /// layer range (vLLM's `get_pp_indices`) at TP1 / EP1: every head and
-    /// expert is local, so a stage has no collective. Each stage caches only
-    /// its own KDA (per request) and DSA (per token) layers; from PP12 a stage
-    /// has KDA layers but no DSA layer, which vLLM's hybrid cache rejects. MTP
-    /// is not run. Runs only under deployment `pp`.
-    Glm53FlashVllmFp8PpKdaDsaMoe {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Pipeline stages, one GPU each.
-        #[param(cache_key)]
-        pp_size: u16,
-        /// Configured context cap: the indexer's logits row stride and the
-        /// sparse-index page-table extent.
-        #[serde(default = "default_glm53_flash_max_model_len")]
-        #[param(default = 8192, cache_key)]
-        max_model_len: u32,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        /// Measured per-expert popularity captured at EP1 (one rank owns all
-        /// 288 experts). Requires `routing = popularity`.
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token expert routes from a `token_corpus` pass, as a
-        /// manifest path. Requires `routing = corpus`. Routes are per token, so
-        /// a corpus captured at any EP size folds to EP1.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// vLLM `--cudagraph-capture-sizes`, as for the TP = EP graph. Empty:
-        /// no padding (eager).
-        #[serde(default)]
-        cudagraph_capture_sizes: Vec<u32>,
-        /// vLLM `VLLM_PP_LAYER_PARTITION`: layers per stage, `pp_size` counts
-        /// summing to 45. Empty: vLLM's default `get_pp_indices` split.
-        #[serde(default)]
-        layer_partition: Vec<u32>,
-        /// The two sparse-MLA layout copies of vLLM fork 3f667d7: the
-        /// `q_concat` transpose copy of the absorbed query and the `masked_fill_`
-        /// over the attention output. vLLM 04730e8 and later write the query
-        /// token-major and fill only under DCP or HiSparse; false models that.
-        #[serde(default = "default_glm53_flash_mla_layout_copies")]
-        #[param(default = true, cache_key)]
-        mla_layout_copies: bool,
-        /// FlashKDA's q/k/v copies, as for the TP graph.
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        kda_qkv_copies: bool,
-        /// vLLM `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`: the prefill indexer splits
-        /// its queries so each MQA-logits call's fp32 `[rows, pools]` matrix
-        /// fits this many MiB, and runs logits and top-k once per piece.
-        #[serde(default = "default_glm53_flash_indexer_max_logits_mb")]
-        #[param(default = 512, cache_key)]
-        indexer_max_logits_mb: u32,
-    },
-    /// [`Self::Glm53FlashVllmFp8KdaDsaMoe`]'s kernels under data-parallel
-    /// attention and expert-parallel MoE (vLLM `--data-parallel-size ep_size
-    /// --enable-expert-parallel`, TP1). Every GPU is its own engine with its
-    /// own batch, KV and KDA state; attention, dense FFN, shared expert and
-    /// lm_head run whole on each GPU's tokens, and only the routed experts are
-    /// sharded, behind an FP8 all-gather and a bf16 reduce-scatter.
-    Glm53FlashVllmFp8DpAttnEpMoe {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Data-parallel attention ranks, which are also the expert-parallel
-        /// group: one GPU each.
-        #[serde(default = "default_glm52_nvfp4_parallel_size")]
-        #[param(default = 4, cache_key)]
-        ep_size: u16,
-        /// Configured context cap: the indexer's logits row stride and the
-        /// sparse-index page-table extent.
-        #[serde(default = "default_glm53_flash_max_model_len")]
-        #[param(default = 8192, cache_key)]
-        max_model_len: u32,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        /// Measured per-expert popularity captured at the same
-        /// `expert_parallel_size`. Requires `routing = popularity`.
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token expert routes from a `token_corpus` pass, as a
-        /// manifest path. Requires `routing = corpus`.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// vLLM `--cudagraph-capture-sizes`. When every rank's batch fits a
-        /// captured size, all ranks pad to the busiest rank's graph; otherwise
-        /// they run eager on their own rows. Empty: always eager.
-        #[serde(default)]
-        cudagraph_capture_sizes: Vec<u32>,
-        /// The two sparse-MLA layout copies of vLLM fork 3f667d7: the
-        /// `q_concat` transpose copy of the absorbed query and the `masked_fill_`
-        /// over the attention output. vLLM 04730e8 and later write the query
-        /// token-major and fill only under DCP or HiSparse; false models that.
-        #[serde(default = "default_glm53_flash_mla_layout_copies")]
-        #[param(default = true, cache_key)]
-        mla_layout_copies: bool,
-        /// FlashKDA's q/k/v copies, as for the TP graph.
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        kda_qkv_copies: bool,
-        /// vLLM `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`: the prefill indexer splits
-        /// its queries so each MQA-logits call's fp32 `[rows, pools]` matrix
-        /// fits this many MiB, and runs logits and top-k once per piece.
-        #[serde(default = "default_glm53_flash_indexer_max_logits_mb")]
-        #[param(default = 512, cache_key)]
-        indexer_max_logits_mb: u32,
-    },
-    /// [`Self::Glm53FlashVllmFp8KdaDsaMoe`]'s graph for NVIDIA's ModelOpt NVFP4
-    /// checkpoint (`nvidia/GLM-5.3-Flash-NVFP4`): NVFP4 routed experts and
-    /// dense FFN, BF16 shared expert; attention and the router as in FP8.
-    Glm53FlashVllmNvfp4KdaDsaMoe {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Tensor-parallel rank count: attention heads, the dense FFN and the
-        /// shared expert are split over it, and so are the routed experts.
-        #[serde(default = "default_glm52_nvfp4_parallel_size")]
-        #[param(default = 4, cache_key)]
-        tp_size: u16,
-        /// vLLM `--enable-expert-parallel`. On, each rank owns
-        /// `n_routed_experts / tp_size` whole experts (EP = TP). Off, each rank
-        /// owns every expert, sliced to `moe_intermediate_size / tp_size` on
-        /// the intermediate axis (MoE TP).
-        #[serde(default = "default_glm53_flash_enable_expert_parallel")]
-        #[param(default = true, cache_key)]
-        enable_expert_parallel: bool,
-        /// Configured context cap: the indexer's logits row stride and the
-        /// sparse-index page-table extent.
-        #[serde(default = "default_glm53_flash_max_model_len")]
-        #[param(default = 8192, cache_key)]
-        max_model_len: u32,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token expert routes from a `token_corpus` pass, as a
-        /// manifest path. Requires `routing = corpus`.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// vLLM `--cudagraph-capture-sizes`. The engine pads an iteration's
-        /// token count up to the next captured size, and every kernel outside
-        /// the attention graph break runs on the padded rows. Empty: no
-        /// padding (eager).
-        #[serde(default)]
-        cudagraph_capture_sizes: Vec<u32>,
-        /// The two sparse-MLA layout copies of vLLM fork 3f667d7: the
-        /// `q_concat` transpose copy of the absorbed query and the `masked_fill_`
-        /// over the attention output. vLLM 04730e8 and later write the query
-        /// token-major and fill only under DCP or HiSparse; false models that.
-        #[serde(default = "default_glm53_flash_mla_layout_copies")]
-        #[param(default = true, cache_key)]
-        mla_layout_copies: bool,
-        /// FlashKDA's q/k/v copies, as for the TP graph.
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        kda_qkv_copies: bool,
-        /// vLLM `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`: the prefill indexer splits
-        /// its queries so each MQA-logits call's fp32 `[rows, pools]` matrix
-        /// fits this many MiB, and runs logits and top-k once per piece.
-        #[serde(default = "default_glm53_flash_indexer_max_logits_mb")]
-        #[param(default = 512, cache_key)]
-        indexer_max_logits_mb: u32,
-    },
-    /// [`Self::Glm53FlashVllmFp8PpKdaDsaMoe`] for the NVFP4 checkpoint (see
-    /// [`Self::Glm53FlashVllmNvfp4KdaDsaMoe`]). Runs only under deployment `pp`.
-    Glm53FlashVllmNvfp4PpKdaDsaMoe {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Pipeline stages, one GPU each.
-        #[param(cache_key)]
-        pp_size: u16,
-        /// Configured context cap: the indexer's logits row stride and the
-        /// sparse-index page-table extent.
-        #[serde(default = "default_glm53_flash_max_model_len")]
-        #[param(default = 8192, cache_key)]
-        max_model_len: u32,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        /// Measured per-expert popularity captured at EP1 (one rank owns all
-        /// 288 experts). Requires `routing = popularity`.
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token expert routes from a `token_corpus` pass, as a
-        /// manifest path. Requires `routing = corpus`. Routes are per token, so
-        /// a corpus captured at any EP size folds to EP1.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// vLLM `--cudagraph-capture-sizes`, as for the TP = EP graph. Empty:
-        /// no padding (eager).
-        #[serde(default)]
-        cudagraph_capture_sizes: Vec<u32>,
-        /// vLLM `VLLM_PP_LAYER_PARTITION`: layers per stage, `pp_size` counts
-        /// summing to 45. Empty: vLLM's default `get_pp_indices` split.
-        #[serde(default)]
-        layer_partition: Vec<u32>,
-        /// The two sparse-MLA layout copies of vLLM fork 3f667d7: the
-        /// `q_concat` transpose copy of the absorbed query and the `masked_fill_`
-        /// over the attention output. vLLM 04730e8 and later write the query
-        /// token-major and fill only under DCP or HiSparse; false models that.
-        #[serde(default = "default_glm53_flash_mla_layout_copies")]
-        #[param(default = true, cache_key)]
-        mla_layout_copies: bool,
-        /// FlashKDA's q/k/v copies, as for the TP graph.
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        kda_qkv_copies: bool,
-        /// vLLM `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`: the prefill indexer splits
-        /// its queries so each MQA-logits call's fp32 `[rows, pools]` matrix
-        /// fits this many MiB, and runs logits and top-k once per piece.
-        #[serde(default = "default_glm53_flash_indexer_max_logits_mb")]
-        #[param(default = 512, cache_key)]
-        indexer_max_logits_mb: u32,
-    },
-    /// [`Self::Glm53FlashVllmFp8DpAttnEpMoe`] for the NVFP4 checkpoint (see
-    /// [`Self::Glm53FlashVllmNvfp4KdaDsaMoe`]): the routed experts sit behind
-    /// an NVFP4 all-gather and a bf16 reduce-scatter.
-    Glm53FlashVllmNvfp4DpAttnEpMoe {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Data-parallel attention ranks, which are also the expert-parallel
-        /// group: one GPU each.
-        #[serde(default = "default_glm52_nvfp4_parallel_size")]
-        #[param(default = 4, cache_key)]
-        ep_size: u16,
-        /// Configured context cap: the indexer's logits row stride and the
-        /// sparse-index page-table extent.
-        #[serde(default = "default_glm53_flash_max_model_len")]
-        #[param(default = 8192, cache_key)]
-        max_model_len: u32,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        /// Measured per-expert popularity captured at the same
-        /// `expert_parallel_size`. Requires `routing = popularity`.
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token expert routes from a `token_corpus` pass, as a
-        /// manifest path. Requires `routing = corpus`.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// vLLM `--cudagraph-capture-sizes`. When every rank's batch fits a
-        /// captured size, all ranks pad to the busiest rank's graph; otherwise
-        /// they run eager on their own rows. Empty: always eager.
-        #[serde(default)]
-        cudagraph_capture_sizes: Vec<u32>,
-        /// The two sparse-MLA layout copies of vLLM fork 3f667d7: the
-        /// `q_concat` transpose copy of the absorbed query and the `masked_fill_`
-        /// over the attention output. vLLM 04730e8 and later write the query
-        /// token-major and fill only under DCP or HiSparse; false models that.
-        #[serde(default = "default_glm53_flash_mla_layout_copies")]
-        #[param(default = true, cache_key)]
-        mla_layout_copies: bool,
-        /// FlashKDA's q/k/v copies, as for the TP graph.
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        kda_qkv_copies: bool,
-        /// vLLM `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`: the prefill indexer splits
-        /// its queries so each MQA-logits call's fp32 `[rows, pools]` matrix
-        /// fits this many MiB, and runs logits and top-k once per piece.
-        #[serde(default = "default_glm53_flash_indexer_max_logits_mb")]
-        #[param(default = 512, cache_key)]
-        indexer_max_logits_mb: u32,
-    },
-    /// [`Self::Glm53FlashVllmNvfp4DpAttnEpMoe`] verifying a DFlash2
-    /// proposer's drafts (`arch::glm53_flash_vllm_nvfp4_dflash2`), one TP1
-    /// proposer per attention DP rank, with the DP graph's options.
-    Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 {
-        #[serde(flatten)]
-        model: ModelSpec,
-        #[serde(default = "default_glm52_nvfp4_parallel_size")]
-        #[param(default = 4, cache_key)]
-        ep_size: u16,
-        /// KDA layers tensor-parallel over groups of this many owner ranks
-        /// (the MLA layers stay on each request's owner rank); 1 is plain DP
-        /// attention. Must divide `ep_size`.
-        #[serde(default = "default_kda_tp_gpus")]
-        #[param(default = 1, cache_key)]
-        kda_tp_gpus: u16,
-        /// Most tokens one DP rank runs in a step (the worker's
-        /// `max_batch_tokens`): the top of the per-rank token grids the MoE
-        /// exchange, the mega MoE and the KDA group gather are priced on. A
-        /// step above it is priced at this edge, so set it to the worker's
-        /// `max_batch_tokens` when that is larger. Default 8192 (vLLM's
-        /// `max_num_batched_tokens`).
-        #[serde(default = "default_rank_token_budget")]
-        #[param(default = 8192, cache_key)]
-        rank_token_budget: u32,
-        /// Each KDA layer's two low-rank gate up-projections (`f_b`, `g_b`) as
-        /// one batched GEMM. Not a vLLM path.
-        #[serde(default)]
-        #[param(cache_key)]
-        kda_gate_b_merged: bool,
-        #[serde(default = "default_glm53_flash_max_model_len")]
-        #[param(default = 8192, cache_key)]
-        max_model_len: u32,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        /// Measured per-expert popularity captured at the same EP size.
-        /// Requires `routing = popularity`.
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token expert routes, as a manifest path. Requires
-        /// `routing = corpus`.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// vLLM `--cudagraph-capture-sizes`, as for the DP graph.
-        #[serde(default)]
-        cudagraph_capture_sizes: Vec<u32>,
-        /// The fork's two sparse-MLA layout copies; the DFlash2 fork is past
-        /// vLLM 04730e8 and has none.
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        mla_layout_copies: bool,
-        /// FlashKDA's q/k/v copies, as for the TP graph.
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        kda_qkv_copies: bool,
-        #[serde(default = "default_glm53_flash_indexer_max_logits_mb")]
-        #[param(default = 512, cache_key)]
-        indexer_max_logits_mb: u32,
-        /// Candidate positions drafted per request per iteration, at most the
-        /// Flash draft checkpoint's `block_size - 1` (7). The speculative
-        /// worker's `draft_tokens` must match.
-        #[serde(default = "default_dflash2_draft_tokens")]
-        #[param(default = 7, cache_key)]
-        draft_tokens: u32,
-        /// KDA recurrent state pool dtype (vLLM `--mamba-ssm-cache-dtype`).
-        #[serde(default)]
-        #[param(string, default = "fp32", choices = KDA_STATE_DTYPES, cache_key)]
-        kda_state_dtype: KdaStateDtype,
-        /// How the verify advances the KDA state: `recurrent_per_position` (the
-        /// fork's GLM path, the default: a state per position, `1 + draft_tokens`
-        /// state pages per request, no commit) or `recoverssm` (verify +
-        /// commit, one state per request).
-        #[serde(default = "default_recurrent_per_position")]
-        #[param(string, default = "recurrent_per_position", choices = KDA_SPEC_VERIFIES, cache_key)]
-        kda_spec_verify: crate::model::glm53_flash::config::KdaSpecVerify,
-        /// Expert exchange: `measured_allgather` (vLLM's all-gatherv and
-        /// reduce-scatterv), `fixed_pattern` (the fixed-pattern MNNVL
-        /// exchange as measured; NVFP4 EP 8) or `mega_moe` (DeepGEMM's NVFP4
-        /// mega MoE: dispatch, routed and shared experts and combine in one
-        /// kernel; a what-if, vLLM runs GLM mega MoE only in MXFP8).
-        #[serde(default)]
-        #[param(string, default = "measured_allgather", choices = EXPERT_EXCHANGES, cache_key)]
-        expert_exchange: crate::model::expert_exchange::ExpertExchange,
-        /// Not a fork path: DSA front cut A ([`DsaHiddenGemmMode`]).
-        #[serde(default)]
-        #[param(string, default = "separate", choices = DSA_HIDDEN_GEMM_MODES, cache_key)]
-        dsa_hidden_gemm: DsaHiddenGemmMode,
-        /// `dsa_hidden_gemm: fp32_split_state_writer` only (required there):
-        /// the epilogue's backend.
-        #[serde(default)]
-        #[param(cache_key)]
-        dsa_hidden_gemm_backend: Option<String>,
-        /// Not a fork path: DSA front cut B ([`DsaQLoraGemmMode`]).
-        #[serde(default)]
-        #[param(string, default = "separate", choices = DSA_Q_LORA_GEMM_MODES, cache_key)]
-        dsa_q_lora_gemm: DsaQLoraGemmMode,
-        /// `dsa_q_lora_gemm: concat_hadamard_epilogue` only (required there):
-        /// the epilogue's backend.
-        #[serde(default)]
-        #[param(cache_key)]
-        dsa_q_lora_gemm_backend: Option<String>,
-        /// Not a fork path: DSA front cut C, `q_absorb` with the fp8 quant in
-        /// its epilogue ([`crate::model::glm53_flash::config::Glm53DsaFront::q_absorb_fp8`]), on
-        /// this backend.
-        #[serde(default)]
-        #[param(cache_key)]
-        dsa_q_absorb_fp8_backend: Option<String>,
-        /// Not a fork path: DSA indexer cut E, the decode rows' selected pools
-        /// to the final page table in one launch
-        /// ([`crate::model::glm53_flash::config::Glm53DsaFront::topk_page_table`]), on this
-        /// backend.
-        #[serde(default)]
-        #[param(cache_key)]
-        dsa_topk_page_table_backend: Option<String>,
-        /// Compute the MoE router gate once per layer (the fork since #55736)
-        /// instead of twice (the 2026-09 capture's line).
-        #[serde(default = "default_true")]
-        #[param(default = true, cache_key)]
-        router_gate_once: bool,
-        /// Price the FP8 scale transpose ahead of each EP rank's fused MoE
-        /// (`moe.routed_scale_transpose`; vLLM 3f667d7eb, the 2026-09
-        /// capture). Later versions and the NVFP4 path do not launch it.
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        moe_input_copy: bool,
-        /// Fold the MoE block's shared + routed add into the next mHC post
-        /// (`mhc_fused_sum_post_pre_rms_norm` `vllm_tilelang_post_addend`);
-        /// the add is not billed.
-        #[serde(default)]
-        #[param(cache_key)]
-        moe_combine_add_in_mhc_post: bool,
-        /// DFlash2 draft attention leaf
-        /// ([`crate::model::dflash2_draft::DraftAttention`]).
-        #[serde(default = "default_fa4_fp8_split32")]
-        #[param(string, default = "fa4_fp8_split32", choices = DRAFT_ATTENTIONS, cache_key)]
-        draft_attention: crate::model::dflash2_draft::DraftAttention,
-        /// DFlash2 draft vocabulary top-k
-        /// ([`crate::model::dflash2_draft::DraftTopk`]).
-        #[serde(default)]
-        #[param(string, default = "flashinfer", choices = DRAFT_TOPKS, cache_key)]
-        draft_topk: crate::model::dflash2_draft::DraftTopk,
-        /// DFlash2 context K/V: one launch normalizes, rotates and writes every
-        /// draft layer's cache (`layered_kv_norm_rope_cache_write`).
-        #[serde(default)]
-        #[param(cache_key)]
-        draft_context_kv_store: bool,
-        /// DFlash2 draft layers: one launch for q/k norm, RoPE, the fp8 query
-        /// quant and the block's K/V write. Needs an fp8 `draft_attention`.
-        #[serde(default)]
-        #[param(cache_key)]
-        draft_qk_norm_rope_kv_write: bool,
-        /// DFlash2 draft layers: each conv finish fused with the residual
-        /// RMSNorm after it.
-        #[serde(default)]
-        #[param(cache_key)]
-        draft_conv_residual_norm: bool,
-        /// Compile the DSA context-parallel shape
-        /// ([`crate::model::glm53_flash::dp_ep::config::Glm53FlashDpAttnEpParallel::dsa_context_parallel`]);
-        /// the speculative worker's `dsa_cp` needs it. Off compiles nothing
-        /// new.
-        #[serde(default)]
-        #[param(cache_key)]
-        dsa_context_parallel: bool,
-        /// Also compile the whole-layer context-parallel shape
-        /// ([`crate::model::glm53_flash::dp_ep::config::Glm53FlashDpAttnEpParallel::layer_context_parallel`]);
-        /// the worker's `dsa_cp_scope: layer` needs it. Needs
-        /// `dsa_context_parallel`; off compiles nothing new.
-        #[serde(default)]
-        #[param(cache_key)]
-        layer_context_parallel: bool,
-    },
-    /// GLM-5.3-Flash NVFP4 + DFlash2 under attention DP with the KDA layers
-    /// tensor-parallel in groups of `kda_tp_gpus`, the fixed-pattern expert
-    /// exchange and the design's kernels. Not a vLLM layout: a fixed
-    /// configuration of [`Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2`]
-    /// (`arch::glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2`); only
-    /// the deployment's shape is a parameter.
-    Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Attention DP ranks, which are also the EP group: one GPU each.
-        /// 1 is one GPU running every expert: `expert_exchange: mega_moe` only.
-        #[serde(default = "default_kda_tp_fused_ep_size")]
-        #[param(default = 8, cache_key)]
-        ep_size: u16,
-        /// GPUs per KDA tensor-parallel group (1 = plain DP attention). Must
-        /// divide `ep_size`; the fastest group size depends on the load.
-        #[param(cache_key)]
-        kda_tp_gpus: u16,
-        /// Most tokens one DP rank runs in a step (the worker's
-        /// `max_batch_tokens`): the top of the per-rank token grids the MoE
-        /// exchange, the mega MoE and the KDA group gather are priced on. A
-        /// step above it is priced at this edge, so set it to the worker's
-        /// `max_batch_tokens` when that is larger. Default 8192 (vLLM's
-        /// `max_num_batched_tokens`).
-        #[serde(default = "default_rank_token_budget")]
-        #[param(default = 8192, cache_key)]
-        rank_token_budget: u32,
-        #[serde(default = "default_glm53_flash_max_model_len")]
-        #[param(default = 8192, cache_key)]
-        max_model_len: u32,
-        /// MoE routing; no default (a synthetic default would hide a missing
-        /// corpus).
-        #[param(string, choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        /// Measured per-expert popularity captured at the same EP size.
-        /// Requires `routing = popularity`.
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token expert routes, as a manifest path. Requires
-        /// `routing = corpus`.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// vLLM `--cudagraph-capture-sizes`, as for the DP graph.
-        #[serde(default)]
-        cudagraph_capture_sizes: Vec<u32>,
-        #[serde(default = "default_glm53_flash_indexer_max_logits_mb")]
-        #[param(default = 512, cache_key)]
-        indexer_max_logits_mb: u32,
-        /// Candidate positions drafted per request per iteration, at most the
-        /// Flash draft checkpoint's `block_size - 1` (7). The speculative
-        /// worker's `draft_tokens` must match.
-        #[serde(default = "default_dflash2_draft_tokens")]
-        #[param(default = 7, cache_key)]
-        draft_tokens: u32,
-        /// The MoE layer's kernels, fixed at engine startup: `fixed_pattern`
-        /// (the design's fused routed experts behind the fixed-pattern
-        /// exchange, the shared expert beside them) or `mega_moe` (DeepGEMM's
-        /// nvfp4 mega MoE: dispatch, routed and shared experts and combine in
-        /// one launch).
-        #[serde(default = "default_fixed_pattern")]
-        #[param(string, default = "fixed_pattern", choices = KDA_TP_FUSED_EXPERT_EXCHANGES, cache_key)]
-        expert_exchange: crate::model::expert_exchange::ExpertExchange,
-        /// See the same field of
-        /// [`Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2`].
-        #[serde(default)]
-        #[param(cache_key)]
-        dsa_context_parallel: bool,
-        /// See the same field of
-        /// [`Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2`].
-        #[serde(default)]
-        #[param(cache_key)]
-        layer_context_parallel: bool,
-    },
+    Glm53FlashVllmFp8KdaDsaMoe(glm53_flash::archs::Glm53FlashVllmFp8KdaDsaMoe),
+    Glm53FlashVllmFp8PpKdaDsaMoe(glm53_flash::archs::Glm53FlashVllmFp8PpKdaDsaMoe),
+    Glm53FlashVllmFp8DpAttnEpMoe(glm53_flash::archs::Glm53FlashVllmFp8DpAttnEpMoe),
+    Glm53FlashVllmNvfp4KdaDsaMoe(glm53_flash::archs::Glm53FlashVllmNvfp4KdaDsaMoe),
+    Glm53FlashVllmNvfp4PpKdaDsaMoe(glm53_flash::archs::Glm53FlashVllmNvfp4PpKdaDsaMoe),
+    Glm53FlashVllmNvfp4DpAttnEpMoe(glm53_flash::archs::Glm53FlashVllmNvfp4DpAttnEpMoe),
+    Glm53FlashVllmNvfp4DpAttnEpMoeDflash2(glm53_flash::archs::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2),
+    Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2(glm53_flash::archs::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2),
     Glm52SglangNvfp4TpDsaMoe(glm52::archs::Glm52SglangNvfp4TpDsaMoe),
     /// Inkling's ModelOpt NVFP4 checkpoints (`thinkingmachines/Inkling-NVFP4`,
     /// `Inkling-Small-NVFP4`) under the vLLM fork's TP group: TP attention,
@@ -1538,14 +830,14 @@ pub enum IterArchSel {
         /// vLLM `--enable-expert-parallel`. On, each rank owns
         /// `n_routed_experts / tp_size` whole experts (EP = TP). Off, each rank
         /// owns every expert, sliced on the intermediate axis (MoE TP).
-        #[serde(default = "default_glm53_flash_enable_expert_parallel")]
+        #[serde(default = "default_inkling_enable_expert_parallel")]
         #[param(default = true, cache_key)]
         enable_expert_parallel: bool,
         /// Configured context cap: the global layers' FA4 split count. It is
         /// also part of every attention layer's kernel config, local layers
         /// included (their context axis stops at it), and each request's
         /// context is validated against it.
-        #[serde(default = "default_glm53_flash_max_model_len")]
+        #[serde(default = "default_inkling_max_model_len")]
         #[param(default = 8192, cache_key)]
         max_model_len: u32,
         #[serde(default)]
@@ -2398,11 +1690,11 @@ impl IterArchSel {
             Self::Glm52VllmNvfp4DsaMoeSpeculative(arch) => arch.draft_tokens(),
             Self::Glm53VllmNvfp4DpAttnEpMoeDflash2(arch) => arch.draft_tokens(),
             Self::Glm53VllmNvfp4DsaMoeDflash2(arch) => arch.draft_tokens(),
+            Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2(arch) => arch.draft_tokens(),
+            Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2(arch) => arch.draft_tokens(),
             Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { draft_tokens, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
             | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { draft_tokens, .. }
-            | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
-            | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
             | Self::DeepseekV41VllmDspark { draft_tokens, .. }
             | Self::DeepseekV41VllmDpAttnEpMoeDspark { draft_tokens, .. }
             | Self::MinimaxM4OfficialDcp8 { draft_tokens, .. }
@@ -2429,6 +1721,14 @@ impl IterArchSel {
             Self::Glm52VllmNvfp4DpAttnDsaMoe(arch) => arch.model(),
             Self::Glm53VllmNvfp4DpAttnEpMoeDflash2(arch) => arch.model(),
             Self::Glm53VllmNvfp4DsaMoeDflash2(arch) => arch.model(),
+            Self::Glm53FlashVllmFp8KdaDsaMoe(arch) => arch.model(),
+            Self::Glm53FlashVllmFp8PpKdaDsaMoe(arch) => arch.model(),
+            Self::Glm53FlashVllmFp8DpAttnEpMoe(arch) => arch.model(),
+            Self::Glm53FlashVllmNvfp4KdaDsaMoe(arch) => arch.model(),
+            Self::Glm53FlashVllmNvfp4PpKdaDsaMoe(arch) => arch.model(),
+            Self::Glm53FlashVllmNvfp4DpAttnEpMoe(arch) => arch.model(),
+            Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2(arch) => arch.model(),
+            Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2(arch) => arch.model(),
             Self::Qwen36Local { model, .. }
             | Self::Llama3Dense { model }
             | Self::Llama3DenseTp { model, .. }
@@ -2444,14 +1744,6 @@ impl IterArchSel {
             | Self::DeepseekV41VllmDpAttnEpMoeDspark { model, .. }
             | Self::DeepseekV41VllmDpAttnEpMoe { model, .. }
             | Self::DeepseekV41VllmPp { model, .. }
-            | Self::Glm53FlashVllmFp8KdaDsaMoe { model, .. }
-            | Self::Glm53FlashVllmFp8PpKdaDsaMoe { model, .. }
-            | Self::Glm53FlashVllmFp8DpAttnEpMoe { model, .. }
-            | Self::Glm53FlashVllmNvfp4KdaDsaMoe { model, .. }
-            | Self::Glm53FlashVllmNvfp4PpKdaDsaMoe { model, .. }
-            | Self::Glm53FlashVllmNvfp4DpAttnEpMoe { model, .. }
-            | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { model, .. }
-            | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { model, .. }
             | Self::InklingVllmNvfp4RelAttnMoe { model, .. }
             | Self::MimoV2VllmFp8SwaMoe { model, .. }
             | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { model, .. }
@@ -2484,15 +1776,15 @@ impl IterArchSel {
             Self::Glm52VllmNvfp4DpAttnDsaMoe(arch) => arch.max_model_len(),
             Self::Glm53VllmNvfp4DpAttnEpMoeDflash2(arch) => arch.max_model_len(),
             Self::Glm53VllmNvfp4DsaMoeDflash2(arch) => arch.max_model_len(),
-            Self::Glm53FlashVllmFp8KdaDsaMoe { max_model_len, .. }
-            | Self::Glm53FlashVllmFp8PpKdaDsaMoe { max_model_len, .. }
-            | Self::Glm53FlashVllmFp8DpAttnEpMoe { max_model_len, .. }
-            | Self::Glm53FlashVllmNvfp4KdaDsaMoe { max_model_len, .. }
-            | Self::Glm53FlashVllmNvfp4PpKdaDsaMoe { max_model_len, .. }
-            | Self::Glm53FlashVllmNvfp4DpAttnEpMoe { max_model_len, .. }
-            | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { max_model_len, .. }
-            | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { max_model_len, .. }
-            | Self::InklingVllmNvfp4RelAttnMoe { max_model_len, .. }
+            Self::Glm53FlashVllmFp8KdaDsaMoe(arch) => arch.max_model_len(),
+            Self::Glm53FlashVllmFp8PpKdaDsaMoe(arch) => arch.max_model_len(),
+            Self::Glm53FlashVllmFp8DpAttnEpMoe(arch) => arch.max_model_len(),
+            Self::Glm53FlashVllmNvfp4KdaDsaMoe(arch) => arch.max_model_len(),
+            Self::Glm53FlashVllmNvfp4PpKdaDsaMoe(arch) => arch.max_model_len(),
+            Self::Glm53FlashVllmNvfp4DpAttnEpMoe(arch) => arch.max_model_len(),
+            Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2(arch) => arch.max_model_len(),
+            Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2(arch) => arch.max_model_len(),
+            Self::InklingVllmNvfp4RelAttnMoe { max_model_len, .. }
             | Self::MimoV2VllmFp8SwaMoe { max_model_len, .. }
             | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { max_model_len, .. }
             | Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { max_model_len, .. }
