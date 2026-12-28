@@ -2,10 +2,10 @@
 //! [`swiglu`](crate::swiglu).
 
 use kernel::kernels::{SiluAndMulKernel, SiluAndMulKernelConfig, SiluAndMulKernelInput, SiluAndMulSpec};
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
-use language::batch::{IterationBatch, RowCountSource};
+use kernel::{BackendDefaults, BuildError, Dim, KernelConfig, PerfApiBridge};
+use language::batch::RowCountSource;
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::{AtomicOp, BuiltOp, OpDescription};
 
 /// gate_up is the packed input [rows, 2·intermediate]; the output is silu(gate)·up, [rows, intermediate].
 pub fn silu_and_mul(name: &str, gate_up: Tensor, intermediate: Dim) -> Tensor {
@@ -32,21 +32,7 @@ impl OpDescription for SiluAndMulOpDescription {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<SiluAndMulSpec>(call_name, config.compute_dtype())?;
         let kernel = SiluAndMulKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltSiluAndMulOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
-
-struct BuiltSiluAndMulOp {
-    name: String,
-    kernel: SiluAndMulKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltSiluAndMulOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, SiluAndMulKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+        let rows = self.row_count_source;
+        Ok(Box::new(AtomicOp::new(name, kernel, move |batch| SiluAndMulKernelInput { num_tokens: batch.resolve_row_count(rows) })))
     }
 }

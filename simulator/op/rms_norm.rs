@@ -10,7 +10,7 @@ use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilde
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::OpMath;
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
+use crate::{eval_atomic_op, AtomicOp, BuiltOp, OpDescription, OperandNames};
 use language::workspace::{Workspace, WorkspaceQuery};
 
 /// Inference RMSNorm: output = input / rms(input) · weight. hidden and dtype come from input.
@@ -184,27 +184,11 @@ impl OpDescription for RmsNormOpDescription {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<RmsNormSpec>(call_name, config.compute_dtype())?;
         let kernel = RmsNormKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltRmsNormOp { name, kernel, row_count_source: self.row_count_source, heads_per_row: self.heads_per_row }))
-    }
-}
-
-struct BuiltRmsNormOp {
-    name: String,
-    kernel: RmsNormKernel,
-    row_count_source: RowCountSource,
-    heads_per_row: u32,
-}
-
-impl BuiltOp for BuiltRmsNormOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, RmsNormKernelInput { m: batch.resolve_row_count(self.row_count_source) * self.heads_per_row }, active, evaluator);
-    }
-    /// vLLM `csrc/layernorm_kernels.cu`, `rms_norm`: one launch on its operands (only an input strided along its last dimension is copied first).
-    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
-        (query.backend == "vllm_cuda").then(Vec::new)
+        let (rows, heads_per_row) = (self.row_count_source, self.heads_per_row);
+        Ok(Box::new(AtomicOp::new(name, kernel, move |batch| RmsNormKernelInput { m: batch.resolve_row_count(rows) * heads_per_row })
+            // vLLM `csrc/layernorm_kernels.cu`, `rms_norm`: one launch on its operands (only an input strided along its last dimension is
+            // copied first).
+            .with_workspace(|query| (query.backend == "vllm_cuda").then(Vec::new))))
     }
 }
 

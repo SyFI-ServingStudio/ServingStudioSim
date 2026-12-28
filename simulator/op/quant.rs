@@ -11,7 +11,7 @@ use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilde
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::{BlockScaleLayout, OpMath, BLOCK_FP8_QUANT, INDEX_FP8_QUANT};
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
+use crate::{eval_atomic_op, AtomicOp, BuiltOp, OpDescription, OperandNames};
 use crate::elementwise::record_in_place_elementwise;
 use language::workspace::{Workspace, WorkspaceQuery};
 
@@ -174,26 +174,10 @@ impl OpDescription for Fp8PerTokenGroupQuantOpDescription {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<Fp8PerTokenGroupQuantSpec>(call_name, config.compute_dtype())?;
         let kernel = Fp8PerTokenGroupQuantKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltFp8PerTokenGroupQuantOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
-
-struct BuiltFp8PerTokenGroupQuantOp {
-    name: String,
-    kernel: Fp8PerTokenGroupQuantKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltFp8PerTokenGroupQuantOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, Fp8PerTokenGroupQuantKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-    /// vLLM `quantization/utils/fp8_utils.py`: it allocates its outputs only, the scales among them ([`record_scale`]).
-    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
-        (query.backend == "vllm_cuda").then(Vec::new)
+        let rows = self.row_count_source;
+        Ok(Box::new(AtomicOp::new(name, kernel, move |batch| Fp8PerTokenGroupQuantKernelInput { num_tokens: batch.resolve_row_count(rows) })
+            // vLLM `quantization/utils/fp8_utils.py`: it allocates its outputs only, the scales among them ([`record_scale`]).
+            .with_workspace(|query| (query.backend == "vllm_cuda").then(Vec::new))))
     }
 }
 
