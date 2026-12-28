@@ -29,7 +29,6 @@ use crate::model::iterwise::UnisonIterwiseModel;
 use crate::model::qwen3_moe::layerwise::{UnisonQwen3AttnLayerwiseModel, UnisonQwen3FfnLayerwiseModel};
 use crate::model::{
     ergo, glm53_flash, kimi_k31, llama3, minimax_m4, qwen36_local, qwen3_moe,
-    qwen4_exp,
 };
 
 /// Non-adjacent identical layers also merge into one group: the fewest slots.
@@ -160,10 +159,7 @@ pub fn speculative(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBri
         IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. } | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { .. } => {
             Arc::new(glm53_flash_dflash2(sel, gpu, name, bridge)?)
         }
-        IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. } => {
-            let ArchInputs { model, parallel, demand, .. } = arch_build::qwen4_exp_inputs(sel, gpu)?;
-            Arc::new(qwen4_exp::build(name, &model, &parallel, &demand, bridge).context(BUILD_CONTEXT)?)
-        }
+        IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         other => bail!(not_built(other, "speculative model")),
     })
 }

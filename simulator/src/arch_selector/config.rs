@@ -33,8 +33,7 @@ use schema_derive::ProviderSchema;
 pub use engine::model::spec::{ModelSpec, RoutingKind};
 use engine::model::spec::{ArchParams, MARGINAL_ROUTING_KINDS, ROUTING_KINDS};
 
-use crate::model::{glm52, inkling, mimo_v2, qwen35};
-use crate::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpCacheDtype};
+use crate::model::{glm52, inkling, mimo_v2, qwen35, qwen4_exp};
 
 // ── iter-wise contract (unified, pd) ────────────────────────────────────────
 
@@ -181,21 +180,6 @@ const fn default_glm52_nvfp4_parallel_size() -> u16 {
 const fn default_glm53_flash_max_model_len() -> u32 {
     8192
 }
-
-/// The Qwen3.8-Flash-Next capture's `--max-model-len`.
-const fn default_qwen4_exp_max_model_len() -> u32 {
-    131_072
-}
-
-/// The Qwen3.8-Flash-Next capture's MTP `num_speculative_tokens`.
-const fn default_qwen4_exp_draft_tokens() -> u32 {
-    3
-}
-
-/// [`Qwen4ExpCacheDtype`]'s serde representation.
-const QWEN4_EXP_CACHE_DTYPES: [&str; 2] = Qwen4ExpCacheDtype::CHOICES;
-/// [`PleTableResidency`]'s serde representation.
-const PLE_TABLE_RESIDENCIES: [&str; 2] = PleTableResidency::CHOICES;
 
 /// The captured GLM-5.3-Flash deployment ran `--enable-expert-parallel`.
 const fn default_glm53_flash_enable_expert_parallel() -> bool {
@@ -2170,61 +2154,7 @@ pub enum IterArchSel {
         #[serde(default)]
         cudagraph_capture_sizes: Vec<u32>,
     },
-    /// Qwen4Exp hybrid decoders (`Qwen4ExpForConditionalGeneration`, text
-    /// only; Qwen3.8-Flash-Next) with ModelOpt mixed-precision weights on one
-    /// GPU under the vLLM fork, drafting with the checkpoint's MTP layer:
-    /// Gated DeltaNet and QSA (sparse GQA with a compressed indexer) layers
-    /// joined by hyper-connections, PLE n-gram blocks, NVFP4 routed experts
-    /// with a BF16 shared expert, and an FP8-block MTP layer. Precisions come
-    /// from the checkpoint's `quantization_config`; `fp8` is not read.
-    Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Configured context cap; each request's context is validated
-        /// against it, and it sizes the QSA top-k and block-table rows.
-        #[serde(default = "default_qwen4_exp_max_model_len")]
-        #[param(default = 131072, cache_key)]
-        max_model_len: u32,
-        /// MTP `num_speculative_tokens`: fixes the verify width at
-        /// `draft_tokens + 1`, a profiled kernel shape.
-        #[serde(default = "default_qwen4_exp_draft_tokens")]
-        #[param(default = 3, cache_key)]
-        draft_tokens: u32,
-        /// vLLM `--kv-cache-dtype` of the QSA KV.
-        #[serde(default)]
-        #[param(string, default = "fp8", choices = QWEN4_EXP_CACHE_DTYPES, cache_key)]
-        kv_cache_dtype: Qwen4ExpCacheDtype,
-        /// The QSA indexer's key-cache dtype.
-        #[serde(default)]
-        #[param(string, default = "fp8", choices = QWEN4_EXP_CACHE_DTYPES, cache_key)]
-        indexer_kv_dtype: Qwen4ExpCacheDtype,
-        /// Where the PLE n-gram table lives: pinned host memory over UVA
-        /// (the fork's CPU offload) or HBM.
-        #[serde(default)]
-        #[param(string, default = "host_uva", choices = PLE_TABLE_RESIDENCIES, cache_key)]
-        ple_table_residency: PleTableResidency,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token expert routes from a `token_corpus` pass, as a
-        /// manifest path. Requires `routing = corpus`. Its layer axis is the
-        /// body's MoE layers, then the MTP layer.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// vLLM `--cudagraph-capture-sizes` (FULL_AND_PIECEWISE). The graph
-        /// pieces run on the token count padded up to the next captured size;
-        /// a uniform verify step replays a FULL graph, so its eager breaks run
-        /// padded too. Empty: no padding (eager).
-        #[serde(default)]
-        cudagraph_capture_sizes: Vec<u32>,
-    },
+    Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative(qwen4_exp::archs::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative),
 }
 
 impl IterArchSel {
@@ -2303,9 +2233,9 @@ impl IterArchSel {
             Self::Glm52VllmNvfp4DsaMoeSpeculative(arch) => arch.draft_tokens(),
             Self::Glm53VllmNvfp4DpAttnEpMoeDflash2(arch) => arch.draft_tokens(),
             Self::Glm53VllmNvfp4DsaMoeDflash2(arch) => arch.draft_tokens(),
+            Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative(arch) => arch.draft_tokens(),
             Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { draft_tokens, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
-            | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { draft_tokens, .. }
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
             | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
             | Self::DeepseekV41VllmDspark { draft_tokens, .. }
@@ -2336,6 +2266,7 @@ impl IterArchSel {
             Self::Glm53VllmNvfp4DsaMoeDflash2(arch) => arch.model(),
             Self::InklingVllmNvfp4RelAttnMoe(arch) => arch.model(),
             Self::MimoV2VllmFp8SwaMoe(arch) => arch.model(),
+            Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative(arch) => arch.model(),
             Self::Qwen36Local { model, .. }
             | Self::Llama3Dense { model }
             | Self::Llama3DenseTp { model, .. }
@@ -2359,7 +2290,6 @@ impl IterArchSel {
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoe { model, .. }
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { model, .. }
             | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { model, .. }
-            | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { model, .. }
             | Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { model, .. }
             | Self::ErgoVllmMxfp4Pp { model, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoe { model, .. }
@@ -2391,6 +2321,7 @@ impl IterArchSel {
             Self::Glm53VllmNvfp4DsaMoeDflash2(arch) => arch.max_model_len(),
             Self::InklingVllmNvfp4RelAttnMoe(arch) => arch.max_model_len(),
             Self::MimoV2VllmFp8SwaMoe(arch) => arch.max_model_len(),
+            Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative(arch) => arch.max_model_len(),
             Self::Glm53FlashVllmFp8KdaDsaMoe { max_model_len, .. }
             | Self::Glm53FlashVllmFp8PpKdaDsaMoe { max_model_len, .. }
             | Self::Glm53FlashVllmFp8DpAttnEpMoe { max_model_len, .. }
@@ -2399,7 +2330,6 @@ impl IterArchSel {
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoe { max_model_len, .. }
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { max_model_len, .. }
             | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { max_model_len, .. }
-            | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { max_model_len, .. }
             | Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { max_model_len, .. }
             | Self::ErgoVllmMxfp4Pp { max_model_len, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoe { max_model_len, .. }

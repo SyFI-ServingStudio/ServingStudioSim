@@ -6,7 +6,10 @@
 //! same MTP layer runs once on every row of the batch, then draft tokens - 1 more times on each request's last row. The engine rules
 //! (padding, full-graph replay, which path a shortened verify takes) are in [`batch`]: the iteration's batch is what QSA sees, and GDN
 //! and the later MTP passes each have a named batch.
+//!
+//! From a config to its forward: `arch.type` → the file of that name in [`archs`] → [`build`].
 
+pub mod archs;
 mod batch;
 pub mod config;
 mod gdn;

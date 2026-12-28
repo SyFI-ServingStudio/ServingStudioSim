@@ -49,9 +49,6 @@ use crate::model::qwen3_moe::config::Qwen3Fp8FfnMoeParallel;
 use crate::model::qwen3_moe::config::Qwen3MoeFp8Parallel;
 use crate::model::qwen3_moe::config::Qwen3MoeParallel;
 use crate::model::qwen3_moe::config::Qwen3VllmMoeParallel;
-use crate::model::qwen4_exp::config as qwen4_exp_config;
-use crate::model::qwen4_exp::config::Qwen4ExpModelCfg;
-use crate::model::qwen4_exp::config::Qwen4ExpVllmParallel;
 
 /// `ModelSpec` → dense [`ModelCfg`], applying the `sim_num_layers` / `num_layers`
 /// override that truncates layer COUNT before `build_configs` (per-layer shape
@@ -933,76 +930,6 @@ fn glm53_flash_model_and_demand(
     Ok((model_cfg, demand))
 }
 
-
-/// The checkpoint's layer schedule is exact, so layer-count overrides are
-/// rejected. Routing is resolved over the body's routed layers; a corpus
-/// captured with MTP on records the MTP layer as one more.
-pub(crate) fn qwen4_exp_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<Qwen4ExpModelCfg, Qwen4ExpVllmParallel, qwen4_exp_config::Qwen4ExpDemand>> {
-    let IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative {
-        model: model_spec,
-        max_model_len,
-        draft_tokens,
-        kv_cache_dtype,
-        indexer_kv_dtype,
-        ple_table_residency,
-        routing,
-        routing_seed,
-        expert_popularity_file,
-        token_corpus_file,
-        cudagraph_capture_sizes,
-    } = sel
-    else {
-        bail!("{sel:?} is not qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative");
-    };
-    if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
-        bail!(
-            "Qwen4Exp architecture rejects num_layers/sim_num_layers overrides; the exact \
-             GDN/QSA layer schedule is required"
-        );
-    }
-    let model = Qwen4ExpModelCfg::from_json(Path::new(&model_spec.model_config))
-        .context("loading Qwen4Exp config")?;
-    let routed_layers = model.num_layers();
-    let source = ExpertDemandSource {
-        kind: *routing,
-        seed: *routing_seed,
-        num_experts: model.num_experts,
-        experts_per_token: model.experts_per_token,
-        ep_size: 1,
-        expert_popularity_file: expert_popularity_file.as_deref(),
-        token_corpus_file: token_corpus_file.as_deref(),
-        num_routed_layers: routed_layers,
-    };
-    // A verify step carries `draft_tokens + 1` rows per request, as does the
-    // MTP's first pass; its later passes carry one.
-    let verify_width = draft_tokens
-        .checked_add(1)
-        .context("speculative draft_tokens + 1 overflows u32")?;
-    let body = routed_layers as usize;
-    let demand = qwen4_exp_config::Qwen4ExpDemand {
-        body: source.demand(0..body, verify_width)?,
-        mtp: source.demand(body..body + 1, verify_width)?,
-        mtp_recurrent: source.demand(body..body + 1, 1)?,
-    };
-    let parallel = Qwen4ExpVllmParallel {
-        max_model_len: *max_model_len,
-        gpu_name: gpu.to_string(),
-        cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
-        draft_tokens: *draft_tokens,
-        kv_cache_dtype: *kv_cache_dtype,
-        indexer_kv_dtype: *indexer_kv_dtype,
-        ple_table_residency: *ple_table_residency,
-    };
-    Ok(ArchInputs {
-        model,
-        parallel,
-        demand,
-        weights: None,
-    })
-}
 
 /// Routing is resolved at EP1 because one GPU owns all 288 experts.
 pub(crate) fn glm53_flash_pp_inputs(
