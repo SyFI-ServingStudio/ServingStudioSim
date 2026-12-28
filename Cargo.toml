@@ -143,6 +143,16 @@ lto = false
 codegen-units = 16
 debug = true
 
+# For the arch goldens (`tests/golden/arch/run.py`): they run for seconds, so the build matters more than the
+# speed of the code. After an edit it takes seconds where `release` takes minutes.
+[profile.golden]
+inherits = "release"
+lto = "off"
+opt-level = 1
+codegen-units = 256
+incremental = true
+debug = false
+
 # Optimize dependencies even in dev/test builds so unoptimized deps don't
 # dominate the tick loop during `cargo test`.
 [profile.dev.package."*"]

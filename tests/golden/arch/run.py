@@ -23,12 +23,12 @@ MOST_LINES, LONGEST_LINE = 200, 600
 
 
 def build() -> str:
-    """The release test binary: a debug one takes minutes for the priced tests."""
-    command = ["cargo", "test", "--release", "-p", "simulator", "--lib", "--no-run"]
+    """The test binary: optimized a little, because a debug one takes minutes for the priced tests."""
+    command = ["cargo", "test", "--profile", "golden", "-p", "simulator", "--lib", "--no-run"]
     done = subprocess.run(command, cwd=ROOT, stderr=subprocess.PIPE, text=True)
     if done.returncode:
         sys.exit(done.stderr)
-    return str(ROOT / re.findall(r"\((target/release/deps/simulator-[0-9a-f]+)\)", done.stderr)[-1])
+    return str(ROOT / re.findall(r"\((target/golden/deps/simulator-[0-9a-f]+)\)", done.stderr)[-1])
 
 
 def main() -> None:
