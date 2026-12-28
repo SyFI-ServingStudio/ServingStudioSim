@@ -6,7 +6,7 @@
 //! post_norm (the same for the attention output) also runs in this sublayer's rank region: each group goes on to it without waiting for
 //! the others. An MoE layer's post_norm is part of the MoE launch (see `ffn`).
 
-use crate::config::{AttentionPlacement, AttentionPrologue};
+use crate::config::{index_key_bytes, AttentionPlacement, AttentionPrologue, DcpExchange, IndexerSplit};
 use engine::timing::bridge::DType;
 use engine::timing::kernels::{FixedCollectiveOp, FusedBlockIndexerDecodeSpec};
 use engine::timing::{BackendDefaults, Dim};
@@ -497,74 +497,3 @@ pub const OFFICIAL_INDEX_PAGE_TOKENS: u32 = 128;
 
 /// The official MSA v2 Q4KV4 indexer backend of both fused selection kinds.
 pub const OFFICIAL_INDEXER_BACKEND: &str = "msa2_official_q4kv4";
-
-/// How the block indexer's work is placed on the TP ranks (module docs).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum IndexerSplit {
-    /// Every rank runs the whole indexer on every row.
-    #[default]
-    Replicated,
-    /// Each rank scores a 1/tp slice of the query rows; block ids all-gathered.
-    Rows,
-}
-
-impl IndexerSplit {
-    pub fn parse(s: &str) -> anyhow::Result<Self> {
-        match s {
-            "replicated" => Ok(Self::Replicated),
-            "rows" => Ok(Self::Rows),
-            other => anyhow::bail!("indexer_split must be replicated or rows, got {other:?}"),
-        }
-    }
-}
-
-/// Bytes of one compressed index key (centroid row) in the cache: NVFP4, E2M1
-/// codes plus one E4M3 scale per 16 values (MSA nv_dev E2E_DEFINITIONS.md
-/// section 1.1 "Index-K compression"; `idx_cache` [blocks, 4, 64] +
-/// `idx_cache_scales` [blocks, 4, 8]).
-pub fn index_key_bytes(index_head_dim: u32) -> u32 {
-    index_head_dim / 2 + index_head_dim.div_ceil(16)
-}
-
-/// How the DCP exchanges are priced.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DcpExchange {
-    /// In-kernel NVLink peer writes: bytes at the one-shot NVLink all-gather
-    /// rate plus `sync_ns` of cross-rank waits per layer.
-    Fused { sync_ns: u32 },
-    /// Four standalone NCCL collectives.
-    Nccl,
-    /// Free exchanges (upper bound).
-    Off,
-}
-
-impl DcpExchange {
-    /// `dcp_exchange` (`fused` | `nccl` | `none`) with its
-    /// `dcp_exchange_sync_us`: positive for `fused`, 0 otherwise.
-    pub fn parse(mode: &str, sync_us: f64) -> anyhow::Result<Self> {
-        Ok(match mode {
-            "fused" => {
-                anyhow::ensure!(
-                    sync_us.is_finite() && sync_us > 0.0,
-                    "fused DCP exchanges need dcp_exchange_sync_us > 0 (the measured per-layer \
-                     cross-rank wait), got {sync_us}"
-                );
-                Self::Fused {
-                    sync_ns: (sync_us * 1e3).round() as u32,
-                }
-            }
-            "nccl" | "none" => {
-                anyhow::ensure!(
-                    sync_us == 0.0,
-                    "dcp_exchange_sync_us applies to fused exchanges only"
-                );
-                if mode == "nccl" {
-                    Self::Nccl
-                } else {
-                    Self::Off
-                }
-            }
-            other => anyhow::bail!("dcp_exchange must be fused, nccl or none, got {other:?}"),
-        })
-    }
-}

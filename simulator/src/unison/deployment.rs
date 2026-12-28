@@ -28,7 +28,7 @@ use crate::model::glm53_flash::dp_ep::moe::{MoeExchange, MoeKernelPath};
 use crate::model::iterwise::UnisonIterwiseModel;
 use crate::model::qwen3_moe::layerwise::{UnisonQwen3AttnLayerwiseModel, UnisonQwen3FfnLayerwiseModel};
 use crate::model::{
-    ergo, glm53_flash, inkling, llama3, mimo_v2, minimax_m4, qwen36_local, qwen3_moe,
+    ergo, glm53_flash, inkling, llama3, mimo_v2, qwen36_local, qwen3_moe,
     qwen4_exp,
 };
 
@@ -112,16 +112,17 @@ pub fn iterwise(sel: &IterArchSel, step_tokens: Option<u32>, gpu: &str, name: &s
         IterArchSel::Glm52VllmNvfp4DsaMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Glm52SglangNvfp4TpDsaMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
-        IterArchSel::MinimaxM4Pp { .. } => Arc::new(minimax_m4_whole_pipeline(sel, gpu, name, bridge)?),
+        IterArchSel::MinimaxM4Pp(arch) => Arc::new(arch.build_whole(name, gpu, bridge)?),
         IterArchSel::ErgoVllmMxfp4Pp { .. }
         | IterArchSel::Glm52VllmNvfp4PpDsaMoe { .. }
         | IterArchSel::DeepseekV41VllmPp { .. }
         | IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe { .. }
         | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe { .. } => pipeline(sel, gpu, &name, bridge)?.whole.expect("these pipelines run their own stages in turn"),
-        IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens: 0, .. }
-        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens: 0, .. }
-        | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens: 0, .. }
-        | IterArchSel::MinimaxM4CpPrefillEpMoe { .. } => Arc::new(minimax_m4(sel, gpu, name, bridge)?),
+        // Without a draft these three run the target alone.
+        IterArchSel::MinimaxM4TpAttnEpMoeDspark(arch) if arch.draft_tokens == 0 => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::MinimaxM4DpAttnEpMoeDspark(arch) if arch.draft_tokens == 0 => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::MinimaxM4OwnerAttnEpMoeDspark(arch) if arch.draft_tokens == 0 => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::MinimaxM4CpPrefillEpMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         other => bail!(not_built(other, "iter-wise model (one that drafts builds as a speculative model)")),
     })
 }
@@ -140,13 +141,11 @@ pub fn speculative(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBri
             let ArchInputs { model: (model, draft), parallel, demand, .. } = arch_build::ergo_dspark_inputs(sel, gpu)?;
             Arc::new(ergo::build(name, &model, Some(&draft), parallel, &demand, FOLDING, bridge).context(BUILD_CONTEXT)?)
         }
-        IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens: 1.., .. }
-        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens: 1.., .. }
-        | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens: 1.., .. } => Arc::new(minimax_m4(sel, gpu, name, bridge)?),
-        IterArchSel::MinimaxM4OfficialDcp8 { .. } | IterArchSel::MinimaxM4OfficialTp7Batch { .. } => {
-            let inputs = arch_build::minimax_m4_official_inputs(sel)?;
-            Arc::new(minimax_m4::official::build(&name, gpu, inputs.target_config.as_ref(), inputs.draft_config.as_ref(), inputs.plan, inputs.draft_tokens, bridge)?)
-        }
+        IterArchSel::MinimaxM4TpAttnEpMoeDspark(arch) if arch.draft_tokens > 0 => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::MinimaxM4DpAttnEpMoeDspark(arch) if arch.draft_tokens > 0 => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::MinimaxM4OwnerAttnEpMoeDspark(arch) if arch.draft_tokens > 0 => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::MinimaxM4OfficialDcp8(arch) => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::MinimaxM4OfficialTp7Batch(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::DeepseekV41VllmDspark { .. } => {
             let ArchInputs { model: (model, dspark), parallel, demand, .. } = arch_build::deepseek_v41_dspark_inputs(sel, gpu)?;
             let deployment = deepseek_v41::model::Deployment::tensor_parallel_dspark(&model, &parallel, &demand, &dspark.cfg, &dspark.demand, dspark.draft_tokens)?;
@@ -203,7 +202,7 @@ pub fn pipeline(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge
     }
     Ok(match sel {
         IterArchSel::ErgoVllmMxfp4Pp { .. } => parts!(ergo_pipeline(sel, gpu, name, bridge)?),
-        IterArchSel::MinimaxM4Pp { .. } => parts!(minimax_m4_pipeline(sel, gpu, name, bridge)?, |_| None),
+        IterArchSel::MinimaxM4Pp(arch) => parts!(arch.build(name, gpu, bridge)?, |_| None),
         IterArchSel::Glm52VllmNvfp4PpDsaMoe(arch) => parts!(arch.build(name, gpu, bridge)?),
         IterArchSel::DeepseekV41VllmPp { .. } => {
             let ArchInputs { model, parallel: (parallel, engram_fetch), demand, .. } = arch_build::deepseek_v41_pp_inputs(sel, gpu)?;
@@ -238,24 +237,6 @@ pub fn ffn_side(sel: &FfnArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge)
         }
     }
     .context(BUILD_CONTEXT)
-}
-
-fn minimax_m4(sel: &IterArchSel, gpu: &str, name: String, bridge: &PerfApiBridge) -> Result<minimax_m4::UnisonMinimaxM4Model> {
-    let hisparse = sel.minimax_m4_hisparse().map_err(anyhow::Error::msg)?;
-    let ArchInputs { model: (model, draft), parallel, demand, .. } = arch_build::minimax_m4_inputs(sel, gpu)?;
-    minimax_m4::build(name, &model, &draft, parallel, &demand, hisparse, FOLDING, bridge).context(BUILD_CONTEXT)
-}
-
-fn minimax_m4_pipeline(sel: &IterArchSel, gpu: &str, name: String, bridge: &PerfApiBridge) -> Result<minimax_m4::pipeline::Pipeline> {
-    let IterArchSel::MinimaxM4Pp { pp_size, .. } = sel else { bail!(not_built(sel, "pipeline-parallel stage model")) };
-    let ArchInputs { model: (model, draft), parallel, demand, .. } = arch_build::minimax_m4_inputs(sel, gpu)?;
-    minimax_m4::pipeline::Pipeline::build(name, &model, &draft, parallel, &demand, *pp_size, FOLDING, bridge).context(BUILD_CONTEXT)
-}
-
-fn minimax_m4_whole_pipeline(sel: &IterArchSel, gpu: &str, name: String, bridge: &PerfApiBridge) -> Result<minimax_m4::pipeline::PipelineModel> {
-    let IterArchSel::MinimaxM4Pp { pp_size, .. } = sel else { bail!(not_built(sel, "pipeline-parallel stage model")) };
-    let ArchInputs { model: (model, draft), parallel, demand, .. } = arch_build::minimax_m4_inputs(sel, gpu)?;
-    minimax_m4::pipeline::build_whole(name, &model, &draft, parallel, &demand, *pp_size, FOLDING, bridge).context(BUILD_CONTEXT)
 }
 
 fn ergo_pipeline(sel: &IterArchSel, gpu: &str, name: String, bridge: &PerfApiBridge) -> Result<ergo::pipeline::Pipeline> {

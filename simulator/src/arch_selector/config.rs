@@ -33,7 +33,7 @@ use schema_derive::ProviderSchema;
 pub use engine::model::spec::{ModelSpec, RoutingKind};
 use engine::model::spec::{ArchParams, MARGINAL_ROUTING_KINDS, ROUTING_KINDS};
 
-use crate::model::{glm52, kimi_k31, qwen35};
+use crate::model::{glm52, kimi_k31, minimax_m4, qwen35};
 use crate::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpCacheDtype};
 
 // ── iter-wise contract (unified, pd) ────────────────────────────────────────
@@ -1750,466 +1750,13 @@ pub enum IterArchSel {
         #[serde(default)]
         cudagraph_capture_sizes: Vec<u32>,
     },
-    /// MiniMax's own eight-rank DCP8 decode graph for one request
-    /// (`arch::minimax_m4_official`), on the `speculative` worker.
-    MinimaxM4OfficialDcp8 {
-        #[serde(flatten)]
-        model: ModelSpec,
-        #[param(cache_key)]
-        draft_config: String,
-        #[param(cache_key)]
-        draft_tokens: u32,
-        max_model_len: u32,
-        /// Per-layer expert inclusion over whole verify blocks of a workload
-        /// (`model/expert_popularity/*.request_blocks.json`). Unset: routed
-        /// rows draw equiprobable top-k experts.
-        #[serde(default)]
-        #[param(cache_key)]
-        request_block_popularity_file: Option<String>,
-    },
-    /// MiniMax's own eight-rank TP7-batch decode graphs
-    /// (`arch::minimax_m4_official`): index on rank 0, attention on ranks
-    /// 1..8, request-count segments up to `max_requests`, on the
-    /// `speculative` worker.
-    MinimaxM4OfficialTp7Batch {
-        #[serde(flatten)]
-        model: ModelSpec,
-        #[param(cache_key)]
-        draft_config: String,
-        #[param(cache_key)]
-        draft_tokens: u32,
-        max_model_len: u32,
-        /// Per-layer expert inclusion over whole verify blocks of a workload
-        /// (single- and multi-request populations). Unset: routed rows draw
-        /// equiprobable top-k experts.
-        #[serde(default)]
-        #[param(cache_key)]
-        request_block_popularity_file: Option<String>,
-        /// Requests the captured graphs hold (1..=64): the most that run.
-        #[param(cache_key)]
-        max_requests: u32,
-        /// 512-token pages in the plan's fixed target page pool.
-        #[param(cache_key)]
-        kv_pool_pages: u64,
-        /// Router bias scale the request-block population was drawn with.
-        #[serde(default)]
-        #[param(default = 0.0, cache_key)]
-        router_bias_scale: f64,
-    },
-    /// MiniMax-M4 (`arch::minimax_m4_ep_moe_dspark`, released precision:
-    /// MXFP8 projections, NVFP4 routed experts and index cache) verifying its
-    /// DSpark block proposer: TP attention and dense FFN with a
-    /// sequence-parallel residual over `dp_size` attention groups, NVFP4
-    /// MegaMoE EP = `tp_size * dp_size`, MSA2 sparse attention.
-    /// `draft_tokens: 0` runs the target alone (chunked-prefill worker).
-    MinimaxM4TpAttnEpMoeDspark {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// The DSpark checkpoint config (default `model/config/minimax_m4_dspark.json`).
-        #[serde(default)]
-        #[param(cache_key)]
-        draft_config: Option<String>,
-        /// TP of attention and the dense FFN.
-        #[serde(default = "default_minimax_m4_parallel")]
-        #[param(default = 8, cache_key)]
-        tp_size: u16,
-        /// Attention TP groups sharing the routed expert group.
-        #[serde(default = "default_minimax_m4_tp_dp_size")]
-        #[param(default = 1, cache_key)]
-        dp_size: u16,
-        /// Padded rows from which the fused BF16 all-gather + GEMM
-        /// (`fused_ag_gemm`) competes with all-gather + MXFP8 GEMM; the faster
-        /// at each step's shape is charged. Default 0: always compared.
-        #[serde(default)]
-        #[param(default = 0, cache_key)]
-        fused_ag_min_rows: u32,
-        /// Padded rows from which the fused BF16 GEMM + reduce-scatter
-        /// (`cute_gemm_rs`) competes with MXFP8 GEMM + reduce-scatter.
-        /// Default 0: always compared.
-        #[serde(default)]
-        #[param(default = 0, cache_key)]
-        fused_rs_min_rows: u32,
-        /// Placement of the MSA2 block indexer on the TP ranks: `replicated`
-        /// (every rank scores every row) or `rows` (each rank scores and
-        /// selects 1/tp of the query rows, then the ranks all-gather the
-        /// selected block ids).
-        #[serde(default = "default_minimax_m4_indexer_split")]
-        #[param(string, default = "replicated", choices = MINIMAX_M4_INDEXER_SPLITS, cache_key)]
-        indexer_split: String,
-        /// The MSA2 attention prologue: `fused` (one launch writes the FP8
-        /// q / KV and the pooled NVFP4 index keys) or `separate` (the q/k glue,
-        /// the indexer compressing and storing its own keys), for a rank
-        /// geometry the fused launch has no rows for (TP8's 16 q heads).
-        #[serde(default = "default_minimax_m4_attention_prologue")]
-        #[param(string, default = "fused", choices = MINIMAX_M4_ATTENTION_PROLOGUES, cache_key)]
-        attention_prologue: String,
-        #[serde(default = "default_minimax_m4_max_model_len")]
-        #[param(default = 1048576, cache_key)]
-        max_model_len: u32,
-        /// The per-step token budget (sizes the collectives' and MegaMoE's
-        /// buffers; the worker's `max_batch_tokens` sets the schedule).
-        #[serde(default = "default_ergo_max_batch_tokens")]
-        #[param(default = 8192, cache_key)]
-        max_batch_tokens: u32,
-        #[serde(default = "default_minimax_m4_draft_tokens")]
-        #[param(default = 7, cache_key)]
-        draft_tokens: u32,
-        /// No M4 routing corpus exists: synthetic uniform by default.
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Redundant (EPLB) expert slots over the EP group: each rank holds
-        /// `(n_routed_experts + num_redundant_experts) / ep` slots, which must
-        /// be whole. 0 keeps one slot per expert unless `force_load_balance`.
-        #[serde(default)]
-        #[param(default = 0, cache_key)]
-        num_redundant_experts: u32,
-        /// Forced load balance: every token takes `top_k` distinct slots
-        /// uniformly over all slots (`SlotPlacement::ForcedBalance`).
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        force_load_balance: bool,
-        /// Graph token sizes: rows pad up to the next one. Empty: no padding.
-        #[serde(default)]
-        cudagraph_capture_sizes: Vec<u32>,
-        /// SGLang HiSparse KV offload of the MSA2 shared KV
-        /// (`arch::minimax_m4_ep_moe_dspark::MinimaxM4Model::with_hisparse`),
-        /// enabled by setting `hisparse_buffer_tokens` (the per-request LRU
-        /// device buffer, KV token slots per layer, rounded up to whole
-        /// 16-token blocks). Absent: the whole cache stays on the GPU. The
-        /// selection (top-k) comes from the model config; no M4 analytic
-        /// miss curve or kernel model exists, so `hisparse_miss_table` is
-        /// required.
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_buffer_tokens: Option<u32>,
-        /// Host DRAM per node for the offloaded KV, GB (default 2000).
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_host_dram_gb_per_node: Option<f64>,
-        /// GPUs sharing one node's host DRAM (required with HiSparse: the M4
-        /// tags carry no NVLink-domain size to default from).
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_gpus_per_node: Option<u16>,
-        /// Host -> device bandwidth per GPU, GB/s (default 50).
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_h2d_gb_per_s: Option<f64>,
-        /// Share of the miss copy not hidden by the lookahead-2 indexer's
-        /// prefetch (default 0.5; unmeasured for M4).
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_exposed_io_fraction: Option<f64>,
-        /// Replay-measured miss table (JSON, `op::hisparse::MissTable`) of
-        /// M4 MSA2 block selections at top_k = 2048 tokens; required with
-        /// HiSparse.
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_miss_table: Option<String>,
-        /// How a prefill chunk reads a host-resident prefix: `none` (default)
-        /// or `load_once` (`op::hisparse::HisparsePrefill`).
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_prefill: Option<String>,
-    },
-    /// MiniMax-M4 (`arch::minimax_m4_ep_moe_dspark`) verifying its DSpark
-    /// block proposer under DP attention (each rank its own requests, all
-    /// heads), NVFP4 MegaMoE EP = `dp_size`. `draft_tokens: 0` runs the
-    /// target alone (chunked-prefill worker).
-    MinimaxM4DpAttnEpMoeDspark {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// The DSpark checkpoint config (default `model/config/minimax_m4_dspark.json`).
-        #[serde(default)]
-        #[param(cache_key)]
-        draft_config: Option<String>,
-        /// Attention DP ranks; EP = dp_size.
-        #[serde(default = "default_minimax_m4_parallel")]
-        #[param(default = 8, cache_key)]
-        dp_size: u16,
-        #[serde(default = "default_minimax_m4_max_model_len")]
-        #[param(default = 1048576, cache_key)]
-        max_model_len: u32,
-        /// The per-rank step token budget.
-        #[serde(default = "default_ergo_max_batch_tokens")]
-        #[param(default = 8192, cache_key)]
-        max_batch_tokens: u32,
-        #[serde(default = "default_minimax_m4_draft_tokens")]
-        #[param(default = 7, cache_key)]
-        draft_tokens: u32,
-        /// No M4 routing corpus exists: synthetic uniform by default.
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Redundant (EPLB) expert slots, as the TP tag.
-        #[serde(default)]
-        #[param(default = 0, cache_key)]
-        num_redundant_experts: u32,
-        /// Forced load balance, as the TP tag.
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        force_load_balance: bool,
-        /// Graph token sizes: rows pad up to the next one. Empty: no padding.
-        #[serde(default)]
-        cudagraph_capture_sizes: Vec<u32>,
-        /// SGLang HiSparse KV offload of the MSA2 shared KV
-        /// (`arch::minimax_m4_ep_moe_dspark::MinimaxM4Model::with_hisparse`),
-        /// enabled by setting `hisparse_buffer_tokens` (the per-request LRU
-        /// device buffer, KV token slots per layer, rounded up to whole
-        /// 16-token blocks). Absent: the whole cache stays on the GPU. The
-        /// selection (top-k) comes from the model config; no M4 analytic
-        /// miss curve or kernel model exists, so `hisparse_miss_table` is
-        /// required.
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_buffer_tokens: Option<u32>,
-        /// Host DRAM per node for the offloaded KV, GB (default 2000).
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_host_dram_gb_per_node: Option<f64>,
-        /// GPUs sharing one node's host DRAM (required with HiSparse: the M4
-        /// tags carry no NVLink-domain size to default from).
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_gpus_per_node: Option<u16>,
-        /// Host -> device bandwidth per GPU, GB/s (default 50).
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_h2d_gb_per_s: Option<f64>,
-        /// Share of the miss copy not hidden by the lookahead-2 indexer's
-        /// prefetch (default 0.5; unmeasured for M4).
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_exposed_io_fraction: Option<f64>,
-        /// Replay-measured miss table (JSON, `op::hisparse::MissTable`) of
-        /// M4 MSA2 block selections at top_k = 2048 tokens; required with
-        /// HiSparse.
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_miss_table: Option<String>,
-        /// How a prefill chunk reads a host-resident prefix: `none` (default)
-        /// or `load_once` (`op::hisparse::HisparsePrefill`).
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_prefill: Option<String>,
-    },
-    /// MiniMax-M4 (`arch::minimax_m4_ep_moe_dspark`) under request-owned
-    /// attention (tech report §3.3.1): every rank owns its requests' KV,
-    /// index cache, indexer and all-head MSA2 attention; W_q / W_o and the
-    /// dense FFN are TP over projection groups of `tp_size` ranks, `dp_size`
-    /// groups; NVFP4 MegaMoE EP = `tp_size * dp_size` on each owner's rows.
-    /// `draft_tokens: 0` runs the target alone (chunked-prefill worker).
-    MinimaxM4OwnerAttnEpMoeDspark {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// The DSpark checkpoint config (default `model/config/minimax_m4_dspark.json`).
-        #[serde(default)]
-        #[param(cache_key)]
-        draft_config: Option<String>,
-        /// Projection group width (W_q / W_o / dense FFN TP).
-        #[serde(default = "default_minimax_m4_parallel")]
-        #[param(default = 8, cache_key)]
-        tp_size: u16,
-        /// Projection groups sharing the routed expert group.
-        #[serde(default = "default_minimax_m4_tp_dp_size")]
-        #[param(default = 1, cache_key)]
-        dp_size: u16,
-        /// Which ranks attend a request: `owner` (the rank that holds it) or
-        /// `dcp` (decode only: KV and index keys sharded by selection block
-        /// over one projection group; needs `dp_size: 1` and
-        /// `attention_prologue: separate`).
-        #[serde(default = "default_minimax_m4_attention_placement")]
-        #[param(string, default = "owner", choices = MINIMAX_M4_ATTENTION_PLACEMENTS, cache_key)]
-        attention_placement: String,
-        /// How the `dcp` exchanges are priced: `fused` (in-kernel NVLink peer
-        /// writes: measured all-gather bandwidth plus `dcp_exchange_sync_us`),
-        /// `nccl` (standalone collectives) or `none` (free, an upper bound).
-        #[serde(default = "default_minimax_m4_dcp_exchange")]
-        #[param(string, default = "fused", choices = MINIMAX_M4_DCP_EXCHANGES, cache_key)]
-        dcp_exchange: String,
-        /// Cross-rank wait per layer (us) of the `fused` DCP exchanges;
-        /// required there, 0 for the other modes.
-        #[serde(default)]
-        #[param(default = 0.0, cache_key)]
-        dcp_exchange_sync_us: f64,
-        /// The MSA2 attention prologue, as the TP tag (`fused` | `separate`).
-        #[serde(default = "default_minimax_m4_attention_prologue")]
-        #[param(string, default = "fused", choices = MINIMAX_M4_ATTENTION_PROLOGUES, cache_key)]
-        attention_prologue: String,
-        #[serde(default = "default_minimax_m4_max_model_len")]
-        #[param(default = 1048576, cache_key)]
-        max_model_len: u32,
-        /// The per-rank step token budget (each owner's own rows).
-        #[serde(default = "default_ergo_max_batch_tokens")]
-        #[param(default = 8192, cache_key)]
-        max_batch_tokens: u32,
-        #[serde(default = "default_minimax_m4_draft_tokens")]
-        #[param(default = 7, cache_key)]
-        draft_tokens: u32,
-        /// Every DSpark draft TP all-reduce as an NCCL all-reduce instead of
-        /// the fused all-reduce + norm launch.
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        draft_nccl_all_reduce: bool,
-        /// No M4 routing corpus exists: synthetic uniform by default.
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Redundant (EPLB) expert slots, as the TP tag.
-        #[serde(default)]
-        #[param(default = 0, cache_key)]
-        num_redundant_experts: u32,
-        /// Forced load balance, as the TP tag.
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        force_load_balance: bool,
-        /// Graph token sizes: each owner's rows pad up to the next one.
-        /// Empty: no padding.
-        #[serde(default)]
-        cudagraph_capture_sizes: Vec<u32>,
-        /// SGLang HiSparse KV offload of the MSA2 shared KV, `owner` placement only
-        /// (`arch::minimax_m4_ep_moe_dspark::MinimaxM4Model::with_hisparse`),
-        /// enabled by setting `hisparse_buffer_tokens` (the per-request LRU
-        /// device buffer, KV token slots per layer, rounded up to whole
-        /// 16-token blocks). Absent: the whole cache stays on the GPU. The
-        /// selection (top-k) comes from the model config; no M4 analytic
-        /// miss curve or kernel model exists, so `hisparse_miss_table` is
-        /// required.
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_buffer_tokens: Option<u32>,
-        /// Host DRAM per node for the offloaded KV, GB (default 2000).
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_host_dram_gb_per_node: Option<f64>,
-        /// GPUs sharing one node's host DRAM (required with HiSparse: the M4
-        /// tags carry no NVLink-domain size to default from).
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_gpus_per_node: Option<u16>,
-        /// Host -> device bandwidth per GPU, GB/s (default 50).
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_h2d_gb_per_s: Option<f64>,
-        /// Share of the miss copy not hidden by the lookahead-2 indexer's
-        /// prefetch (default 0.5; unmeasured for M4).
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_exposed_io_fraction: Option<f64>,
-        /// Replay-measured miss table (JSON, `op::hisparse::MissTable`) of
-        /// M4 MSA2 block selections at top_k = 2048 tokens; required with
-        /// HiSparse.
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_miss_table: Option<String>,
-        /// How a prefill chunk reads a host-resident prefix: `none` (default)
-        /// or `load_once` (`op::hisparse::HisparsePrefill`).
-        #[serde(default)]
-        #[param(cache_key)]
-        hisparse_prefill: Option<String>,
-    },
-    /// MiniMax-M4 context-parallel prefill (`arch::minimax_m4_ep_moe_dspark`)
-    /// on one eight-GPU NVLink group: every chunk's rows are split over the
-    /// eight ranks, which all hold the request's whole KV and index cache; a
-    /// resident prefix is broadcast to them before its first chunk. W_q / W_o
-    /// and the dense FFN are TP over projection groups of `tp_size`; NVFP4
-    /// MegaMoE EP = 8 on each rank's rows. Prefill rows only
-    /// (chunked-prefill worker).
-    MinimaxM4CpPrefillEpMoe {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Projection group width (W_q / W_o / dense FFN TP): 1, 2, 4 or 8.
-        #[serde(default = "default_minimax_m4_parallel")]
-        #[param(default = 8, cache_key)]
-        tp_size: u16,
-        /// The MSA2 attention prologue, as the TP tag (`fused` | `separate`).
-        #[serde(default = "default_minimax_m4_attention_prologue")]
-        #[param(string, default = "fused", choices = MINIMAX_M4_ATTENTION_PROLOGUES, cache_key)]
-        attention_prologue: String,
-        #[serde(default = "default_minimax_m4_max_model_len")]
-        #[param(default = 1048576, cache_key)]
-        max_model_len: u32,
-        /// New rows the eight ranks run together per iteration.
-        #[serde(default = "default_ergo_max_batch_tokens")]
-        #[param(default = 8192, cache_key)]
-        max_batch_tokens: u32,
-        /// No M4 routing corpus exists: synthetic uniform by default.
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Redundant (EPLB) expert slots, as the TP tag.
-        #[serde(default)]
-        #[param(default = 0, cache_key)]
-        num_redundant_experts: u32,
-        /// Forced load balance, as the TP tag.
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        force_load_balance: bool,
-    },
-    /// MiniMax-M4 prefill under pipeline parallelism
-    /// (`arch::minimax_m4_ep_moe_dspark::pp`): `pp_size` contiguous layer
-    /// stages, each `dp_size` DP-attention ranks with NVFP4 MegaMoE EP =
-    /// `dp_size` over them. Prefill rows only.
-    MinimaxM4Pp {
-        #[serde(flatten)]
-        model: ModelSpec,
-        #[serde(default = "default_minimax_m4_parallel")]
-        #[param(default = 8, cache_key)]
-        pp_size: u16,
-        /// DP attention ranks (and the EP width) inside each stage.
-        #[serde(default = "default_minimax_m4_tp_dp_size")]
-        #[param(default = 1, cache_key)]
-        dp_size: u16,
-        #[serde(default = "default_minimax_m4_max_model_len")]
-        #[param(default = 1048576, cache_key)]
-        max_model_len: u32,
-        /// Maximum number of new tokens in one rank's pipeline microbatch.
-        #[serde(default = "default_ergo_max_batch_tokens")]
-        #[param(default = 8192, cache_key)]
-        max_batch_tokens: u32,
-        /// No M4 routing corpus exists: synthetic uniform by default.
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Redundant (EPLB) expert slots over each stage's EP group.
-        #[serde(default)]
-        #[param(default = 0, cache_key)]
-        num_redundant_experts: u32,
-        #[serde(default)]
-        #[param(default = false, cache_key)]
-        force_load_balance: bool,
-    },
+    MinimaxM4OfficialDcp8(minimax_m4::archs::MinimaxM4OfficialDcp8),
+    MinimaxM4OfficialTp7Batch(minimax_m4::archs::MinimaxM4OfficialTp7Batch),
+    MinimaxM4TpAttnEpMoeDspark(minimax_m4::archs::MinimaxM4TpAttnEpMoeDspark),
+    MinimaxM4DpAttnEpMoeDspark(minimax_m4::archs::MinimaxM4DpAttnEpMoeDspark),
+    MinimaxM4OwnerAttnEpMoeDspark(minimax_m4::archs::MinimaxM4OwnerAttnEpMoeDspark),
+    MinimaxM4CpPrefillEpMoe(minimax_m4::archs::MinimaxM4CpPrefillEpMoe),
+    MinimaxM4Pp(minimax_m4::archs::MinimaxM4Pp),
     KimiK31VllmNvfp4TpAttnEpMoeDspark(kimi_k31::archs::KimiK31VllmNvfp4TpAttnEpMoeDspark),
     /// Qwen4Exp hybrid decoders (`Qwen4ExpForConditionalGeneration`, text
     /// only; Qwen3.8-Flash-Next) with ModelOpt mixed-precision weights on one
@@ -2269,72 +1816,6 @@ pub enum IterArchSel {
 }
 
 impl IterArchSel {
-    /// The MiniMax-M4 TP/DP/owner tags' `hisparse_*` params as one config, `None`
-    /// unless `hisparse_buffer_tokens` is set. Not yet validated: the model's
-    /// block selection fixes `top_k` and rounds the buffer to whole blocks,
-    /// then `MinimaxM4Model::with_hisparse` validates and rejects what M4
-    /// cannot price (no miss table, no `gpus_per_node`).
-    pub fn minimax_m4_hisparse(
-        &self,
-    ) -> Result<Option<crate::op::hisparse::HisparseConfig>, String> {
-        let (Self::MinimaxM4TpAttnEpMoeDspark {
-            hisparse_buffer_tokens,
-            hisparse_host_dram_gb_per_node,
-            hisparse_gpus_per_node,
-            hisparse_h2d_gb_per_s,
-            hisparse_exposed_io_fraction,
-            hisparse_miss_table,
-            hisparse_prefill,
-            ..
-        }
-        | Self::MinimaxM4DpAttnEpMoeDspark {
-            hisparse_buffer_tokens,
-            hisparse_host_dram_gb_per_node,
-            hisparse_gpus_per_node,
-            hisparse_h2d_gb_per_s,
-            hisparse_exposed_io_fraction,
-            hisparse_miss_table,
-            hisparse_prefill,
-            ..
-        }
-        | Self::MinimaxM4OwnerAttnEpMoeDspark {
-            hisparse_buffer_tokens,
-            hisparse_host_dram_gb_per_node,
-            hisparse_gpus_per_node,
-            hisparse_h2d_gb_per_s,
-            hisparse_exposed_io_fraction,
-            hisparse_miss_table,
-            hisparse_prefill,
-            ..
-        }) = self
-        else {
-            return Ok(None);
-        };
-        let Some(buffer_tokens) = *hisparse_buffer_tokens else {
-            return Ok(None);
-        };
-        let defaults = crate::op::hisparse::HisparseConfig::default();
-        Ok(Some(crate::op::hisparse::HisparseConfig {
-            buffer_tokens,
-            host_dram_gb_per_node: hisparse_host_dram_gb_per_node
-                .unwrap_or(defaults.host_dram_gb_per_node),
-            gpus_per_node: *hisparse_gpus_per_node,
-            h2d_gb_per_s: hisparse_h2d_gb_per_s.unwrap_or(defaults.h2d_gb_per_s),
-            exposed_io_fraction: hisparse_exposed_io_fraction
-                .unwrap_or(defaults.exposed_io_fraction),
-            miss_table: match hisparse_miss_table {
-                None => None,
-                Some(path) => Some(std::sync::Arc::new(
-                    crate::op::hisparse::MissTable::load(path)?,
-                )),
-            },
-            prefill: crate::op::hisparse::HisparsePrefill::parse(
-                hisparse_prefill.as_deref(),
-            )?,
-            ..defaults
-        }))
-    }
-
     /// The verify width less one of an arch that runs on the `speculative`
     /// worker (it builds a
     /// [`SpeculativeUnifiedModel`](crate::contract::SpeculativeUnifiedModel));
@@ -2345,20 +1826,17 @@ impl IterArchSel {
             Self::Glm53VllmNvfp4DpAttnEpMoeDflash2(arch) => arch.draft_tokens(),
             Self::Glm53VllmNvfp4DsaMoeDflash2(arch) => arch.draft_tokens(),
             Self::KimiK31VllmNvfp4TpAttnEpMoeDspark(arch) => arch.draft_tokens(),
+            Self::MinimaxM4OfficialDcp8(arch) => arch.draft_tokens(),
+            Self::MinimaxM4OfficialTp7Batch(arch) => arch.draft_tokens(),
+            Self::MinimaxM4TpAttnEpMoeDspark(arch) => arch.draft_tokens(),
+            Self::MinimaxM4DpAttnEpMoeDspark(arch) => arch.draft_tokens(),
+            Self::MinimaxM4OwnerAttnEpMoeDspark(arch) => arch.draft_tokens(),
             Self::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
             | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { draft_tokens, .. }
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
             | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
             | Self::DeepseekV41VllmDspark { draft_tokens, .. }
-            | Self::DeepseekV41VllmDpAttnEpMoeDspark { draft_tokens, .. }
-            | Self::MinimaxM4OfficialDcp8 { draft_tokens, .. }
-            | Self::MinimaxM4OfficialTp7Batch { draft_tokens, .. } => Some(*draft_tokens),
-            // At draft_tokens 0 the M4 archs run the target alone on the chunked worker.
-            Self::MinimaxM4TpAttnEpMoeDspark { draft_tokens, .. }
-            | Self::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. }
-            | Self::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens, .. } => {
-                (*draft_tokens > 0).then_some(*draft_tokens)
-            }
+            | Self::DeepseekV41VllmDpAttnEpMoeDspark { draft_tokens, .. } => Some(*draft_tokens),
             _ => None,
         }
     }
@@ -2368,6 +1846,13 @@ impl IterArchSel {
         match self {
             Self::Qwen35VllmNvfp4GdnDense(arch) => arch.model(),
             Self::KimiK31VllmNvfp4TpAttnEpMoeDspark(arch) => arch.model(),
+            Self::MinimaxM4OfficialDcp8(arch) => arch.model(),
+            Self::MinimaxM4OfficialTp7Batch(arch) => arch.model(),
+            Self::MinimaxM4TpAttnEpMoeDspark(arch) => arch.model(),
+            Self::MinimaxM4DpAttnEpMoeDspark(arch) => arch.model(),
+            Self::MinimaxM4OwnerAttnEpMoeDspark(arch) => arch.model(),
+            Self::MinimaxM4CpPrefillEpMoe(arch) => arch.model(),
+            Self::MinimaxM4Pp(arch) => arch.model(),
             Self::Glm52VllmNvfp4DsaMoe(arch) => arch.model(),
             Self::Glm52VllmNvfp4PpDsaMoe(arch) => arch.model(),
             Self::Glm52VllmNvfp4DsaMoeSpeculative(arch) => arch.model(),
@@ -2404,14 +1889,7 @@ impl IterArchSel {
             | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { model, .. }
             | Self::ErgoVllmMxfp4Pp { model, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoe { model, .. }
-            | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { model, .. }
-            | Self::MinimaxM4OfficialDcp8 { model, .. }
-            | Self::MinimaxM4OfficialTp7Batch { model, .. }
-            | Self::MinimaxM4TpAttnEpMoeDspark { model, .. }
-            | Self::MinimaxM4OwnerAttnEpMoeDspark { model, .. }
-            | Self::MinimaxM4CpPrefillEpMoe { model, .. }
-            | Self::MinimaxM4DpAttnEpMoeDspark { model, .. }
-            | Self::MinimaxM4Pp { model, .. } => model,
+            | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { model, .. } => model,
         }
     }
 
@@ -2423,6 +1901,13 @@ impl IterArchSel {
         match self {
             Self::Qwen35VllmNvfp4GdnDense(arch) => arch.max_model_len(),
             Self::KimiK31VllmNvfp4TpAttnEpMoeDspark(arch) => arch.max_model_len(),
+            Self::MinimaxM4OfficialDcp8(arch) => arch.max_model_len(),
+            Self::MinimaxM4OfficialTp7Batch(arch) => arch.max_model_len(),
+            Self::MinimaxM4TpAttnEpMoeDspark(arch) => arch.max_model_len(),
+            Self::MinimaxM4DpAttnEpMoeDspark(arch) => arch.max_model_len(),
+            Self::MinimaxM4OwnerAttnEpMoeDspark(arch) => arch.max_model_len(),
+            Self::MinimaxM4CpPrefillEpMoe(arch) => arch.max_model_len(),
+            Self::MinimaxM4Pp(arch) => arch.max_model_len(),
             Self::Glm52VllmNvfp4DsaMoe(arch) => arch.max_model_len(),
             Self::Glm52VllmNvfp4PpDsaMoe(arch) => arch.max_model_len(),
             Self::Glm52VllmNvfp4DsaMoeSpeculative(arch) => arch.max_model_len(),
@@ -2444,14 +1929,7 @@ impl IterArchSel {
             | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { max_model_len, .. }
             | Self::ErgoVllmMxfp4Pp { max_model_len, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoe { max_model_len, .. }
-            | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { max_model_len, .. }
-            | Self::MinimaxM4OfficialDcp8 { max_model_len, .. }
-            | Self::MinimaxM4OfficialTp7Batch { max_model_len, .. }
-            | Self::MinimaxM4TpAttnEpMoeDspark { max_model_len, .. }
-            | Self::MinimaxM4OwnerAttnEpMoeDspark { max_model_len, .. }
-            | Self::MinimaxM4CpPrefillEpMoe { max_model_len, .. }
-            | Self::MinimaxM4DpAttnEpMoeDspark { max_model_len, .. }
-            | Self::MinimaxM4Pp { max_model_len, .. } => Ok(*max_model_len),
+            | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { max_model_len, .. } => Ok(*max_model_len),
             Self::DeepseekV41Vllm {
                 model,
                 max_model_len,
@@ -3162,43 +2640,6 @@ fn default_ergo_max_model_len() -> u32 {
 
 fn default_ergo_max_batch_tokens() -> u32 {
     8192
-}
-
-const MINIMAX_M4_INDEXER_SPLITS: [&str; 2] = ["replicated", "rows"];
-const MINIMAX_M4_ATTENTION_PROLOGUES: [&str; 2] = ["fused", "separate"];
-const MINIMAX_M4_ATTENTION_PLACEMENTS: [&str; 2] = ["owner", "dcp"];
-const MINIMAX_M4_DCP_EXCHANGES: [&str; 3] = ["fused", "nccl", "none"];
-
-fn default_minimax_m4_dcp_exchange() -> String {
-    "fused".to_string()
-}
-
-fn default_minimax_m4_attention_placement() -> String {
-    "owner".to_string()
-}
-
-fn default_minimax_m4_parallel() -> u16 {
-    8
-}
-
-fn default_minimax_m4_tp_dp_size() -> u16 {
-    1
-}
-
-fn default_minimax_m4_indexer_split() -> String {
-    "replicated".to_string()
-}
-
-fn default_minimax_m4_attention_prologue() -> String {
-    "fused".to_string()
-}
-
-fn default_minimax_m4_max_model_len() -> u32 {
-    1_048_576
-}
-
-const fn default_minimax_m4_draft_tokens() -> u32 {
-    7
 }
 
 const fn default_ergo_draft_tokens() -> u32 {

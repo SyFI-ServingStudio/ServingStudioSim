@@ -101,7 +101,7 @@ pub fn official_target_ia_roles(
 
 #[cfg(test)]
 mod tests {
-    use crate::official::target_attention::*;
+    use crate::programs::official::target_attention::*;
     use std::collections::BTreeMap;
 
     #[test]
