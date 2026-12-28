@@ -256,6 +256,9 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DpAtt
     bridge: &PerfApiBridge) -> Result<UnisonGlm52DpModel, BuildError> {
     let invalid = |reason: String| BuildError::InvalidProgram { program: name.clone(), reason };
     check_parallel(model, parallel).map_err(invalid)?;
+    if demand.num_experts() != model.num_experts.get() as usize {
+        return Err(invalid(format!("the expert demand covers {} experts, but the model has {}", demand.num_experts(), model.num_experts.get())));
+    }
     if let Some(hisparse) = &options.hisparse {
         hisparse.validate().map_err(invalid)?;
     }

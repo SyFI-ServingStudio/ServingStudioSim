@@ -172,6 +172,7 @@ pub fn moe_ep_quantized_all_gather(name: &str, activations: &[Tensor], topk_weig
         gathered_output(format!("{name}.topk_ids"), topk_ids[0]),
     ];
     let gathered = dsl::record_op(name, Box::new(op_description), reads, outputs, vec![]);
+    record_scale(gathered[0], 16, "linear_e4m3");
     (gathered[0], gathered[1], gathered[2])
 }
 

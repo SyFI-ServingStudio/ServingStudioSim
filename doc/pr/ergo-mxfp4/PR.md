@@ -30,7 +30,7 @@ What it adds:
       + `--kv-cache-dtype-skip-layers sliding_window` (48 SWA-512 layers in
       BF16, 16 global NoPE layers in FP8, plus 5 DSpark draft SWA-32768 layers
       in BF16; 50.00 GiB/GPU Pool 0 -> `56.39x` @ 131K vs live vLLM `56.34x`)
-      and exact per-GPU weight footprint (88.40 GiB/GPU with TP-sharded
+      and exact per-GPU weight footprint (88.42 GiB/GPU with whole
       `markov_w2` weights);
     - `contract::split_short_appends` (`runs_as_decode`) across all three Ergo
       archs so 1-token cached-prefix appends route through `attn_decode` rather

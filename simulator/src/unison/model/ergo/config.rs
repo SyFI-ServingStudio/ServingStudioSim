@@ -378,12 +378,12 @@ mod tests {
             "expected target weights ~86.88 GiB/GPU, got {target_gib:.2} GiB"
         );
         assert!(
-            (draft_gib - 1.41).abs() < 0.15,
-            "expected draft weights ~1.41 GiB/GPU (markov_w2 TP-sharded), got {draft_gib:.2} GiB"
+            (draft_gib - 1.54).abs() < 0.01,
+            "expected draft weights ~1.54 GiB/GPU (both Markov matrices whole), got {draft_gib:.2} GiB"
         );
         assert!(
-            (total_gib - 88.29).abs() < 0.6,
-            "expected total weights ~88.29 GiB/GPU, got {total_gib:.2} GiB"
+            (total_gib - 88.42).abs() < 0.6,
+            "expected total weights ~88.42 GiB/GPU, got {total_gib:.2} GiB"
         );
     }
 

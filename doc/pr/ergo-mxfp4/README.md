@@ -13,7 +13,7 @@
 
 ## 2. Memory & KV Cache Accounting
 
-- **Per-GPU model weights:** `88.40 GiB/GPU` (`86.88 GiB` target + `1.52 GiB` DSpark draft), verified by Rust unit test `per_gpu_weight_bytes_match_live_capture`.
+- **Per-GPU model weights:** `88.42 GiB/GPU` (`86.88 GiB` target + `1.54 GiB` DSpark draft, both Markov matrices whole on every rank), verified by Rust unit test `per_gpu_weight_bytes_match_live_capture`.
 - **KV cache layout** (matching vLLM `--kv-cache-dtype fp8 --kv-cache-dtype-skip-layers sliding_window` + `--draft-kv-pool`):
   - 48 SWA-512 layers: BF16 KV (`24,576 B/tok/GPU`).
   - 16 global NoPE layers: FP8 KV (`4,096 B/tok/GPU`).

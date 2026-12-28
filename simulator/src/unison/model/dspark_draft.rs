@@ -270,7 +270,7 @@ impl DsparkConfig {
     }
 
     /// Exact per-GPU resident DSpark draft weight bytes under TP `tp`.
-    /// Matches live `8×B200` capture (`~1.52 GiB/GPU`; draft shares target embed/lm_head).
+    /// About 1.54 GiB/GPU for Ergo at TP8; the draft shares the target's embed and lm_head.
     pub fn per_gpu_weight_bytes(&self, tp: u32) -> u64 {
         let h = u64::from(self.hidden_size);
         let tp64 = u64::from(tp);
@@ -282,11 +282,10 @@ impl DsparkConfig {
         let mlp = 3 * (u64::from(self.intermediate_size) / tp64) * h;
         let layers = u64::from(self.num_hidden_layers)
             * dense_weight_bytes(self.layer_dtype, qkv + ctx_kv + o_proj + mlp);
-        // Markov head: markov_w1 (V x r, replicated) + markov_w2 ((V / tp) x r,
-        // ParallelLMHead TP-sharded) in BF16.
-        let markov_w1 = u64::from(self.vocab_size) * u64::from(self.markov_rank) * 2;
-        let markov_w2 = (u64::from(self.vocab_size) / tp64) * u64::from(self.markov_rank) * 2;
-        fc + layers + markov_w1 + markov_w2
+        // markov_w1 and markov_w2, V x r in BF16, whole on every rank: vLLM's
+        // `DSparkMarkovHead` builds markov_w2 with `disable_tp=True`.
+        let markov = 2 * u64::from(self.vocab_size) * u64::from(self.markov_rank) * 2;
+        fc + layers + markov
     }
 }
 

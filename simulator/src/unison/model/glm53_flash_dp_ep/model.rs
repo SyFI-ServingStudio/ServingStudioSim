@@ -37,7 +37,7 @@ use crate::unison::model::glm53_flash_tp::kda::{kda_verify_batch, KdaAttentionBl
 use crate::unison::model::glm53_flash_tp::{declare_layer_mhc, with_strided_copy_backends, MHC_STREAM_UPDATE};
 
 use super::context_parallel::{self, ContextParallelExchange, KdaGroup, RankWork};
-use super::moe::{ExpertParallelMoeBlock, FeedForwardOutput, MoeKernelPath, MoeRankInputs, SCHEDULED_ROWS};
+use super::moe::{ExpertParallelMoeBlock, FeedForwardOutput, MoeExchange, MoeKernelPath, MoeRankInputs, SCHEDULED_ROWS};
 
 /// Deployment choices beyond the DP / EP shape: the kernels attention and MoE use, and each kernel's default candidate backends.
 pub struct ServingPath {
@@ -184,7 +184,8 @@ impl DecoderLayerBlock {
             }
             _ => self.forward_rank_local(residual_streams, previous_outputs),
         };
-        let (residual_streams, feed_forward_results): (Vec<ResidualState>, Vec<RankFeedForwardResult>) = per_rank_results.into_iter().unzip();
+        let (residual_streams, feed_forward_results): (Vec<ResidualState>, Vec<RankFeedForwardResult>) =
+            per_rank_results.into_iter().map(|rank| (rank.residual, rank.ffn)).unzip();
         let mut dense_outputs = Vec::new();
         let mut moe_inputs = Vec::new();
         for feed_forward_result in feed_forward_results {
@@ -228,17 +229,17 @@ impl DecoderLayerBlock {
     }
 
     /// One rank after attention: to the end of the dense FFN, or up to the MoE's aux window.
-    fn feed_forward(&self, attended: Tensor, residual: ResidualState) -> (ResidualState, RankFeedForwardResult) {
+    fn feed_forward(&self, attended: Tensor, residual: ResidualState) -> RankState {
         let (stream, ffn_input, mix) = op::mhc_fused_post_pre_rms_norm("ffn_mhc_post_pre", attended, residual.stream, residual.mix(), &self.ffn_mhc);
         let ffn = match &self.ffn {
             Ffn::Dense(mlp) => RankFeedForwardResult::DenseOutput(mlp.forward(ffn_input)),
             Ffn::Moe(moe) => RankFeedForwardResult::MoeInputs(moe.before_exchange(ffn_input)),
         };
-        (ResidualState { stream, mix: Some(mix) }, ffn)
+        RankState { residual: ResidualState { stream, mix: Some(mix) }, ffn }
     }
 
     /// Each rank runs its own attention: from the attention sublayer through the FFN's rank-local part is one section.
-    fn forward_rank_local(&self, residual_streams: &[ResidualState], previous_outputs: Option<&[FeedForwardOutput]>) -> Vec<(ResidualState, RankFeedForwardResult)> {
+    fn forward_rank_local(&self, residual_streams: &[ResidualState], previous_outputs: Option<&[FeedForwardOutput]>) -> Vec<RankState> {
         let data_parallel_size = residual_streams.len() as u32;
         let (attention_inputs, results): (Vec<Tensor>, Vec<_>) = dsl::per_rank_with_local_batch(data_parallel_size, |rank| {
             let index = rank as usize;
@@ -258,7 +259,7 @@ impl DecoderLayerBlock {
     }
 
     /// A KDA layer with grouped ranks: each rank mixes its input → each group gathers, splits the heads, scatters back → each rank's FFN.
-    fn forward_kda_group(&self, group: &KdaGroup, residual_streams: &[ResidualState], previous_outputs: Option<&[FeedForwardOutput]>) -> Vec<(ResidualState, RankFeedForwardResult)> {
+    fn forward_kda_group(&self, group: &KdaGroup, residual_streams: &[ResidualState], previous_outputs: Option<&[FeedForwardOutput]>) -> Vec<RankState> {
         let data_parallel_size = residual_streams.len() as u32;
         let (residual_streams, attention_inputs): (Vec<ResidualState>, Vec<Tensor>) = dsl::per_rank_with_local_batch(data_parallel_size, |rank| {
             self.attention_input(residual_streams[rank as usize], previous_outputs.map(|outputs| outputs[rank as usize]))
@@ -278,7 +279,7 @@ impl DecoderLayerBlock {
     /// A DSA layer's two paths: each rank on its own without split chunks; with them, syncs before and after DSA cut the rank's work into
     /// three.
     fn forward_dsa_context_parallel(&self, exchange: &ContextParallelExchange, residual_streams: &[ResidualState], previous_outputs: Option<&[FeedForwardOutput]>)
-        -> Vec<(ResidualState, RankFeedForwardResult)> {
+        -> Vec<RankState> {
         let data_parallel_size = residual_streams.len() as u32;
         let every_rank_alone = context_parallel::has_chunks().negated();
         dsl::if_else(&every_rank_alone, "context_parallel.ranks", || self.forward_rank_local(residual_streams, previous_outputs), || {
@@ -289,6 +290,13 @@ impl DecoderLayerBlock {
             dsl::per_rank_with_local_batch(data_parallel_size, |rank| self.feed_forward(attended[rank as usize], residual_streams[rank as usize]))
         })
     }
+}
+
+/// One rank at the end of its rank-local section.
+#[derive(Stash)]
+struct RankState {
+    residual: ResidualState,
+    ffn: RankFeedForwardResult,
 }
 
 /// One rank's FFN state at the end of its rank-local section.
@@ -334,7 +342,7 @@ impl Glm53FlashDpEp {
     pub(super) fn new(model: &Glm53FlashModelCfg, parallel: &Glm53FlashDpAttnEpParallel, demand: &ExpertDemand, constants: &ConfigConstants, path: &ServingPath) -> Self {
         assert_eq!(path.dsa.verify_width, path.verify_width(), "DSA and KDA have different verify widths");
         let dp_size = u32::from(parallel.dp_size);
-        assert!(dp_size >= 2 && model.n_routed_experts % dp_size == 0, "DP {dp_size} must be at least 2 and divide {} experts", model.n_routed_experts);
+        assert!(dp_size >= 1 && model.n_routed_experts % dp_size == 0, "DP {dp_size} must divide {} routed experts", model.n_routed_experts);
         // The rank-local sublayers are all TP 1, so attention is described by a TP deployment with tp_size 1.
         let rank_local = Glm53FlashVllmParallel {
             tp_size: 1,
@@ -519,8 +527,8 @@ pub struct UnisonGlm53FlashDpEpModel {
 
 pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53FlashDpAttnEpParallel, demand: &ExpertDemand, constants: &ConfigConstants, folding: LayerFolding,
     bridge: &PerfApiBridge) -> Result<UnisonGlm53FlashDpEpModel, BuildError> {
-    check_deployment(&model_name, model, parallel)?;
     let path = ServingPath::decode(model.quant);
+    check_deployment(&model_name, model, parallel, path.moe.exchange, path.context_parallel)?;
     let mut kv_cache_layout = None;
     let recording = dsl::record(&parallel.gpu_name, || {
         let network = Glm53FlashDpEp::new(model, parallel, demand, constants, &path);
@@ -539,7 +547,8 @@ pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53Fla
     })
 }
 
-pub(super) fn check_deployment(model_name: &str, model: &Glm53FlashModelCfg, parallel: &Glm53FlashDpAttnEpParallel) -> Result<(), BuildError> {
+pub(super) fn check_deployment(model_name: &str, model: &Glm53FlashModelCfg, parallel: &Glm53FlashDpAttnEpParallel, exchange: MoeExchange, context_parallel: Option<DsaCpScope>)
+    -> Result<(), BuildError> {
     // ServingPath sets these; a value given in `parallel` is a wiring error and must not be ignored silently.
     let layout = Glm53FlashDpAttnEpParallel::new(parallel.dp_size, parallel.max_model_len, String::new(), Vec::new(), Default::default());
     let chosen = |parallel: &Glm53FlashDpAttnEpParallel| (parallel.expert_exchange, parallel.kda_tp_gpus, parallel.rank_token_budget, parallel.kda_gate_b_merged,
@@ -549,13 +558,17 @@ pub(super) fn check_deployment(model_name: &str, model: &Glm53FlashModelCfg, par
         return Err(BuildError::InvalidProgram { program: model_name.to_string(), reason: format!("kernel and layout choices are set on the serving path, not on the parallel layout: {parallel:?}") });
     }
     let dp_size = u32::from(parallel.dp_size);
-    if dp_size >= 2 && model.n_routed_experts % dp_size == 0 {
+    let reason = if dp_size == 0 || model.n_routed_experts % dp_size != 0 {
+        format!("DP {dp_size} must be positive and divide {} routed experts", model.n_routed_experts)
+    } else if dp_size == 1 && exchange != MoeExchange::MegaMoe {
+        // One GPU runs every expert in one MegaMoE launch; the other exchanges are collectives between GPUs.
+        "DP 1 needs the mega_moe expert exchange: the others are collectives, which one GPU does not run".to_string()
+    } else if dp_size == 1 && context_parallel.is_some() {
+        "DP 1 cannot use dsa_context_parallel: there is no other rank to split a chunk with".to_string()
+    } else {
         return Ok(());
-    }
-    Err(BuildError::InvalidProgram {
-        program: model_name.to_string(),
-        reason: format!("DP {dp_size} must be at least 2 and divide {} routed experts", model.n_routed_experts),
-    })
+    };
+    Err(BuildError::InvalidProgram { program: model_name.to_string(), reason })
 }
 
 pub(super) fn sorted_capture_sizes(parallel: &Glm53FlashDpAttnEpParallel) -> Vec<u32> {
@@ -571,8 +584,10 @@ pub(super) fn check(input: &UnifiedArchInput, dp_size: u16, max_model_len: u32, 
     if input.groups.len() != data_parallel_size {
         return Err(format!("expected {data_parallel_size} attention-DP groups, got {}", input.groups.len()));
     }
-    if input.tokens_per_source_rank.len() != data_parallel_size {
-        return Err(format!("expected {data_parallel_size} EP source-rank token counts, got {}", input.tokens_per_source_rank.len()));
+    // The worker sends no per-source-rank counts to a deployment with one DP group.
+    let source_rank_tokens = if dp_size == 1 && input.tokens_per_source_rank.is_empty() { &[input.groups[0].batch_tokens] } else { input.tokens_per_source_rank.as_slice() };
+    if source_rank_tokens.len() != data_parallel_size {
+        return Err(format!("expected {data_parallel_size} EP source-rank token counts, got {}", source_rank_tokens.len()));
     }
     for (rank, group) in input.groups.iter().enumerate() {
         let mut prefill_tokens = 0_u32;
@@ -599,9 +614,9 @@ pub(super) fn check(input: &UnifiedArchInput, dp_size: u16, max_model_len: u32, 
             return Err(format!("rank {rank} decode_tokens {} must equal decode_kv_lens length x verify width {verify_width}", group.decode_tokens));
         }
         let total = prefill_tokens + decode_tokens;
-        if group.batch_tokens != total || input.tokens_per_source_rank[rank] != total {
+        if group.batch_tokens != total || source_rank_tokens[rank] != total {
             return Err(format!("rank {rank} batch_tokens {} and source-rank tokens {} must equal prefill+decode {total}",
-                group.batch_tokens, input.tokens_per_source_rank[rank]));
+                group.batch_tokens, source_rank_tokens[rank]));
         }
     }
     if input.groups.iter().all(|group| group.request_count() == 0) {

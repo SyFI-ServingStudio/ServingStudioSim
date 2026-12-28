@@ -6,7 +6,7 @@ use crate::timing::kernels::{Nvfp4FusedMoeKernel, Nvfp4FusedMoeKernelConfig, Nvf
 use crate::timing::kernels::{Bf16FusedMoeKernel, Bf16FusedMoeKernelConfig, Bf16FusedMoeKernelInput, Bf16FusedMoeSpec, Nvfp4FusedMoeSpec};
 use crate::timing::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge, Probe};
 use crate::unison::batch::{IterationBatch, RowCountSource};
-use crate::unison::dsl::{self, NewOutput, Tensor};
+use crate::unison::dsl::{self, NewOutput, Stash, Tensor};
 use crate::unison::op::math::{FusedMoeMath, OpMath, RouterMath, RoutingRule};
 use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
 use crate::unison::op::workspace::{Workspace, WorkspaceQuery};
@@ -48,6 +48,13 @@ impl ExpertRouting {
     pub(super) fn math(&self) -> OpMath {
         OpMath::FusedMoe(FusedMoeMath { router: self.router_math(), swiglu_limit: self.swiglu_limit })
     }
+}
+
+/// The two outputs an MoE block adds up.
+#[derive(Clone, Copy, Debug, Stash)]
+pub struct MoeOutputs {
+    pub shared: Tensor,
+    pub routed: Tensor,
 }
 
 /// The expert weights on one rank. gate_up: [local_experts, 2·intermediate, hidden], down: [local_experts, hidden, intermediate].

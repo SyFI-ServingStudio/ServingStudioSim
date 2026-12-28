@@ -532,8 +532,23 @@ fn new_tensor(name: &str, shape: Vec<Extent>, dtype: DType, kind: TensorKind) ->
     })
 }
 
+/// A 4-bit weight [.., out, in] comes with one scale byte per group of inputs, as stored in the checkpoint: 16 for NVFP4 (E4M3), 32 for
+/// MXFP4 (UE8M0). A kernel's own padded scale layout is not counted.
 pub fn parameter(name: &str, shape: Vec<Dim>, dtype: DType) -> Tensor {
-    new_tensor(name, shape.into_iter().map(Extent::Fixed).collect(), dtype, TensorKind::Parameter)
+    let scale_group = match dtype {
+        DType::Nvfp4E2m1 => Some(16),
+        DType::Mxfp4E2m1 => Some(32),
+        _ => None,
+    };
+    let scales_per_row = scale_group.map(|group| {
+        let (inputs, outer) = shape[1..].split_last().expect("a 4-bit weight has at least two dimensions");
+        outer.iter().map(|extent| u64::from(extent.get())).product::<u64>() * u64::from(inputs.get().div_ceil(group))
+    });
+    let parameter = new_tensor(name, shape.into_iter().map(Extent::Fixed).collect(), dtype, TensorKind::Parameter);
+    if let Some(scale_bytes) = scales_per_row {
+        attach_loaded_buffer(parameter, "scale", scale_bytes, 1);
+    }
+    parameter
 }
 
 /// A parameter that loading converts from checkpoint_dtype to dtype. None: the checkpoint was not checked.
@@ -700,9 +715,11 @@ pub fn when<Output>(predicate: &BatchPredicate, region: impl FnOnce() -> Output)
 /// Two ways to one result, chosen by the batch: `when_true` where predicate holds, `when_false` elsewhere. Both are recorded, in this
 /// order, and both keep their slots ([`when`]); later calls read the returned value, which is the side the batch takes. A branch may
 /// return a tensor that exists either way and launch nothing. Both return the same shapes; for the joins' names see [`Stash::select`].
+/// Return a struct that derives Stash rather than a tuple: its field names go into the export.
 ///
 /// ```ignore
-/// let (shared, routed) = dsl::if_else(&few_rows, "moe", || self.overlapped(hidden), || (self.shared(hidden), self.routed(hidden)));
+/// let MoeOutputs { shared, routed } = dsl::if_else(&few_rows, "moe", || self.overlapped(hidden),
+///     || MoeOutputs { shared: self.shared(hidden), routed: self.routed(hidden) });
 /// ```
 pub fn if_else<Output: Stash>(predicate: &BatchPredicate, name: &str, when_true: impl FnOnce() -> Output, when_false: impl FnOnce() -> Output) -> Output {
     let taken = when(predicate, when_true);
@@ -1193,7 +1210,7 @@ mod tests {
             assert!(none.is_none());
             let joined = [pair.tensor_ids(), many.tensor_ids(), one.tensor_ids()].concat();
             let names: Vec<String> = joined.iter().map(|&tensor| tensor_info(tensor).name).collect();
-            assert_eq!(names, ["ffn.0.hidden", "ffn.0.extra", "ffn.1.0.rows.0", "ffn.1.0.rows.1", "ffn.1.1.0.0"]);
+            assert_eq!(names, ["ffn.0.hidden", "ffn.0.extra", "ffn.1.0.rows.0", "ffn.1.0.rows.1", "ffn.1.1.0"]);
             output_port("outputs", joined);
         });
         for (rows, taken) in [(8, "fast"), (32, "slow")] {

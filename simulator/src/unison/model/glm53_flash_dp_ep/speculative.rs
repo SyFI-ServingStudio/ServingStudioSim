@@ -278,7 +278,7 @@ struct ContextParallelModel {
 
 pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53FlashDpAttnEpParallel, deployment: &Dflash2Deployment, demand: &ExpertDemand,
     constants: &ConfigConstants, folding: LayerFolding, bridge: &PerfApiBridge) -> Result<UnisonGlm53FlashDflash2Model, BuildError> {
-    check_deployment(&model_name, model, parallel)?;
+    check_deployment(&model_name, model, parallel, deployment.moe.exchange, deployment.context_parallel)?;
     let checkpoint = &GLM53_FLASH_DFLASH2;
     let draft_tokens = deployment.draft_tokens;
     if !(1..=checkpoint.draft_tokens()).contains(&draft_tokens) {

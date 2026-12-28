@@ -7,7 +7,7 @@ use crate::unison::model::qwen4_exp::config::Qwen4ExpModelCfg;
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;
-use crate::unison::dsl::{self, Extent, Tensor};
+use crate::unison::dsl::{self, Extent, Stash, Tensor};
 use crate::unison::op::{self, GdnHeads, GdnState, GdnVerifyLaunch, GemmOutput, RowCopyOutput, ShortConvWeight};
 
 use super::batch::{
@@ -38,6 +38,14 @@ pub struct GatedDeltaNet {
     state: GdnState,
     conv_kernel_size: Dim,
     verify_width: Dim,
+}
+
+/// One class's rows (verify or prefill), projected.
+#[derive(Stash)]
+struct ClassRows {
+    qkv: Tensor,
+    /// Parts beta and gate.
+    beta_gate: Tensor,
 }
 
 impl GatedDeltaNet {
@@ -106,12 +114,12 @@ impl GatedDeltaNet {
         for name in ["beta", "gate"] {
             op::elementwise(&format!("gdn.ba_contiguous.{name}"), &[dsl::part(beta_gate, name)], vec![value_heads.clone()], ACTIVATION);
         }
-        let (verify_qkv, verify_beta_gate) = self.rows_of_class("verify", VERIFY_ROWS, qkv, beta_gate);
-        let (prefill_qkv, prefill_beta_gate) = self.rows_of_class("prefill", PREFILL_ROWS, qkv, beta_gate);
-        let verified = dsl::when(&unfused_verify(), || self.verify(verify_qkv, verify_beta_gate));
+        let verify_rows = self.rows_of_class("verify", VERIFY_ROWS, qkv, beta_gate);
+        let prefill_rows = self.rows_of_class("prefill", PREFILL_ROWS, qkv, beta_gate);
+        let verified = dsl::when(&unfused_verify(), || self.verify(verify_rows.qkv, verify_rows.beta_gate));
         // Without prefill its three slots write zero on their own.
-        let prefilled = op::gdn_prefill("gdn.prefill", prefill_qkv, &self.conv, prefill_beta_gate, self.state, &self.heads, self.conv_kernel_size.clone(), false);
-        dsl::when(&has_prefill_rows(), || self.prefill_glue(prefill_beta_gate));
+        let prefilled = op::gdn_prefill("gdn.prefill", prefill_rows.qkv, &self.conv, prefill_rows.beta_gate, self.state, &self.heads, self.conv_kernel_size.clone(), false);
+        dsl::when(&has_prefill_rows(), || self.prefill_glue(prefill_rows.beta_gate));
 
         dsl::when(&verify_beside_prefill(), || {
             for (name, output, rows) in [("verify", verified, VERIFY_ROWS), ("prefill", prefilled, PREFILL_ROWS)] {
@@ -124,17 +132,18 @@ impl GatedDeltaNet {
     }
 
     /// In a mixed batch, selects one class's rows by index; with only one class, that is every row.
-    fn rows_of_class(&self, class: &str, rows: RowCountSource, qkv: Tensor, beta_gate: Tensor) -> (Tensor, Tensor) {
+    fn rows_of_class(&self, class: &str, rows: RowCountSource, qkv: Tensor, beta_gate: Tensor) -> ClassRows {
         let whole = |tensor: Tensor, name: &str| dsl::view_with_rows(tensor, rows, &format!("gdn.{class}_all_{name}"));
-        let (qkv, beta_gate) = dsl::if_else(&verify_beside_prefill(), &format!("gdn.{class}_rows"), || {
+        let class_rows = dsl::if_else(&verify_beside_prefill(), &format!("gdn.{class}_rows"), || {
             let select = |name: &str, tensor: Tensor| op::indexed_row_copy(&format!("gdn.{class}_{name}_select"), tensor, rows, "index_select", RowCopyOutput::New);
             let qkv = select("qkv", qkv);
             let [beta, gate] = ["beta", "gate"].map(|part| select(part, dsl::part(beta_gate, part)));
             // beta and gate are always read as a pair from here on, so they count as one packed tensor.
-            (qkv, op::packed(&format!("gdn.{class}_beta_gate"), &[beta, gate], 1))
-        }, || (whole(qkv, "qkv"), whole(beta_gate, "beta_gate")));
+            ClassRows { qkv, beta_gate: op::packed(&format!("gdn.{class}_beta_gate"), &[beta, gate], 1) }
+        }, || ClassRows { qkv: whole(qkv, "qkv"), beta_gate: whole(beta_gate, "beta_gate") });
+        let beta_gate = class_rows.beta_gate;
         dsl::define_parts(beta_gate, &[("beta", self.heads.value_heads.clone()), ("gate", self.heads.value_heads.clone())]);
-        (qkv, beta_gate)
+        class_rows
     }
 
     /// Causal conv; query, key and value each copied to be contiguous and joined; recurrence.

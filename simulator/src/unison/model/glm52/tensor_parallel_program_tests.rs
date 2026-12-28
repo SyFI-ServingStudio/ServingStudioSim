@@ -5,6 +5,8 @@ use serde_json::{json, Value};
 
 use crate::contract::kv_layout::KvCacheLayout;
 use crate::contract::SpeculativeUnifiedModel;
+use crate::timing::expert_demand::ExpertDemand;
+use crate::timing::routing::RoutingDistribution;
 use crate::timing::{BuildError, CostTree, PerfApiBridge};
 use crate::unison::compile::LayerFolding;
 use crate::unison::model::test_support::{config_values, group, iteration, slot_multipliers, Evaluated};
@@ -76,6 +78,17 @@ fn refuses_deployments_it_cannot_split() {
     for (rank_count, max_model_len) in [(0, 8_192), (1, 8_192), (3, 8_192), (4, 0), (4, 1_048_577)] {
         assert!(unison(&parallel(rank_count, max_model_len)).is_err(), "tp{rank_count} max_model_len={max_model_len}");
     }
+    let refusal = |nvl_num_gpu, demand: &ExpertDemand| {
+        let parallel = Glm52VllmNvfp4DsaMoeParallel { nvl_num_gpu, ..parallel(4, 8_192) };
+        tensor_parallel::build("glm".to_string(), &model_cfg(), &parallel, demand, LayerFolding::AllIdentical, &PerfApiBridge::structure_only()).err().map(|error| error.to_string())
+    };
+    let demand = Routing::Uniform.demand(0..BODY_LAYERS, 1, 4);
+    assert_eq!(refusal(2, &demand), None);
+    for nvl_num_gpu in [0, 3, 8] {
+        assert!(refusal(nvl_num_gpu, &demand).unwrap().contains("must be a positive divisor of ep_size 4"), "nvl_num_gpu={nvl_num_gpu}");
+    }
+    let too_few = ExpertDemand::popularity(&RoutingDistribution::uniform(128), 42);
+    assert!(refusal(4, &too_few).unwrap().contains("covers 128 experts, but the model has 256"));
     assert!(unison_mtp(&parallel(4, 8_192), 1, Glm52MtpMode::FullIndex).is_ok());
     assert!(unison_mtp(&parallel(4, 8_192), 0, Glm52MtpMode::FullIndex).is_err());
     assert!(unison_mtp(&parallel(4, 8_192), 1, Glm52MtpMode::Off).is_err());

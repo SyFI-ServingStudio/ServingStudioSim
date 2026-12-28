@@ -123,7 +123,7 @@ pub use mhc::{
 };
 pub use mla_rope::{dsa_index_query_rope_quant, mla_query_rope, mla_rope_quantize, QuantizedMla};
 pub use moe_finalize_shared::moe_finalize_fuse_shared;
-pub use moe::{bf16_fused_moe, fused_moe, ExpertRouting, ExpertWeights};
+pub use moe::{bf16_fused_moe, fused_moe, ExpertRouting, ExpertWeights, MoeOutputs};
 pub use moe_ep::{gathered_fused_moe, grouped_topk_select, moe_ep_all_gather, moe_ep_quantized_all_gather, moe_ep_reduce_scatter, ExpertParallelGroup};
 pub use moe_p2p::{moe_p2p_combine, moe_p2p_dispatch, PointToPointExchange};
 pub use moe_select::{moe_align_block_size, moe_sink_gate_select, ExpertBlockRows};

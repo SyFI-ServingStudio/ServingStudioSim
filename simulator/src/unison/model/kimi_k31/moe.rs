@@ -5,7 +5,7 @@ use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::RowCountSource;
 use crate::unison::dsl::{self, AsyncStream, Tensor};
-use crate::unison::op::{self, ExpertParallelGroup, ExpertRouting, ExpertWeights, GemmOutput};
+use crate::unison::op::{self, ExpertParallelGroup, ExpertRouting, ExpertWeights, GemmOutput, MoeOutputs};
 
 use super::batch::{shared_experts_on_aux_stream, EXPERT_RANKS};
 use super::model::TensorParallelGroup;
@@ -94,12 +94,12 @@ impl LatentMoeBlock {
     /// input: [PaddedTokens, hidden].
     pub fn forward(&self, input: Tensor) -> Tensor {
         let on_aux_stream = shared_experts_on_aux_stream();
-        let (shared, routed) = dsl::if_else(&on_aux_stream, "moe", || {
+        let MoeOutputs { shared, routed } = dsl::if_else(&on_aux_stream, "moe", || {
             let (shared_done, shared) = dsl::start_async(SHARED_EXPERTS_STREAM, || self.shared_experts.forward(input));
             let routed = self.routed_experts(input);
             dsl::wait(shared_done);
-            (shared, routed)
-        }, || (self.shared_experts.forward(input), self.routed_experts(input)));
+            MoeOutputs { shared, routed }
+        }, || MoeOutputs { shared: self.shared_experts.forward(input), routed: self.routed_experts(input) });
 
         let reduce = |name: &str, value: Tensor| match &self.exchange {
             MoeExchange::TensorParallel(group) => group.all_reduce(name, value),

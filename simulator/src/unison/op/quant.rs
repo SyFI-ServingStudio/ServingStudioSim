@@ -63,12 +63,15 @@ pub fn attach_expert_weight_scale(weight: Tensor) {
 }
 
 /// The scales the call just recorded writes beside `quantized`, one per row and group. The packed format is one byte each, four to an
-/// int32, with the rows padded to a multiple of 4 (vLLM `per_token_group_quant_fp8_packed_for_deepgemm`); the others are fp32.
+/// int32, with the rows padded to a multiple of 4 (vLLM `per_token_group_quant_fp8_packed_for_deepgemm`); the other ue8m0 ones are fp32.
+/// The e4m3 ones are one byte each; the swizzled layout pads to whole tiles of 128 rows by 4 groups.
 pub(super) fn record_scale(quantized: Tensor, group_size: u32, scale_format: &str) {
-    let groups = u64::from(quantized.last_dim().get() / group_size);
+    let groups = u64::from(quantized.last_dim().get().div_ceil(group_size));
     let (bytes_per_row, row_multiple) = match scale_format {
         "ue8m0_row_major" | "ue8m0_column_major" => (Some(groups * 4), 1),
         "ue8m0_packed_int32" => (Some(groups.next_multiple_of(4)), 4),
+        "linear_e4m3" => (Some(groups), 1),
+        "swizzled_e4m3" => (Some(groups.next_multiple_of(4)), 128),
         _ => (None, 1),
     };
     dsl::attach_buffer(quantized, "scale", bytes_per_row, row_multiple);
@@ -99,7 +102,9 @@ pub fn nvfp4_quant(name: &str, input: Tensor, group_size: u32, scale_format: &st
         row_count_source: input_info.row_count_source(),
     };
     let output = NewOutput { name: format!("{name}.output"), shape: input_info.shape.clone(), dtype: DType::Nvfp4E2m1 };
-    dsl::record_op(name, Box::new(op_description), vec![input], vec![output], vec![])[0]
+    let quantized = dsl::record_op(name, Box::new(op_description), vec![input], vec![output], vec![])[0];
+    record_scale(quantized, group_size, scale_format);
+    quantized
 }
 
 /// fp8 quantization with a static scale → L1 `static_fp8_quant`: quantizes several bf16 inputs (such as the latent and rope parts

@@ -532,7 +532,7 @@ mod tests {
     use super::*;
     use crate::timing::cache::interp::CoverageFlags;
     use crate::timing::dims::Dim;
-    use crate::timing::kernels::{ElementwiseSpec, Fp8PerTokenGroupQuantSpec, SingleGemmSpec};
+    use crate::timing::kernels::{ElementwiseSpec, Fp8PerTokenGroupQuantSpec, Nvfp4QuantSpec, SingleGemmSpec};
     use crate::timing::{BackendDefaults, DType, PerfApiBridge};
     use crate::unison::batch::RowCountSource;
     use crate::unison::compile::LayerFolding;
@@ -647,6 +647,32 @@ mod tests {
         ]);
         let workspaces: Vec<&Value> = runs[0]["calls"].as_array().unwrap().iter().map(|call| &call["kernels"][0]["workspaces"]).collect();
         assert_eq!(workspaces, [&json!([]), &Value::Null, &json!([]), &Value::Null, &json!([])]);
+    }
+
+    /// A 4-bit value takes half a byte; its scales are listed beside it.
+    #[test]
+    fn four_bit_tensors_are_listed_at_half_a_byte() {
+        let recording = dsl::record("NVIDIA B200", || {
+            let weight = |name: &str, dtype| dsl::parameter(name, vec![Dim::lit(64), Dim::lit(256)], dtype);
+            let (nvfp4, mxfp4) = (weight("nvfp4", DType::Nvfp4E2m1), weight("mxfp4", DType::Mxfp4E2m1));
+            dsl::begin_program("forward".into());
+            let input = dsl::input_port("input", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::lit(256))], DType::Bf16, false);
+            let linear = op::nvfp4_quant("linear", input, 16, "linear_e4m3");
+            let swizzled = op::nvfp4_quant("swizzled", input, 16, "swizzled_e4m3");
+            dsl::record_call(CallKind::Identity, "read", vec![nvfp4, mxfp4], vec![], None);
+            dsl::output_port("outputs", vec![linear, swizzled]);
+            dsl::end_program();
+        });
+        let backends = BackendDefaults::new().kind::<Nvfp4QuantSpec>(&["vllm_cuda"]);
+        let ((), runs) = collect(None, WorkspaceParams::default(), || {
+            let program = CompiledProgram::build(&recording, "forward", "model", LayerFolding::AdjacentIdentical, &backends, &PerfApiBridge::structure_only()).unwrap();
+            program.eval(&IterationBatch { token_count: 6, ..Default::default() }, &mut Vec::new(), &mut Vec::new());
+        });
+        let bytes = |name: &str| runs[0]["storages"].as_array().unwrap().iter().find(|storage| storage["storage"] == name).map(|storage| storage["bytes"].clone());
+        for (name, expected) in [("linear.output", 6 * 128), ("linear.output.scale", 6 * 16), ("swizzled.output", 6 * 128), ("swizzled.output.scale", 128 * 16),
+            ("nvfp4", 64 * 128), ("nvfp4.scale", 64 * 16), ("mxfp4", 64 * 128), ("mxfp4.scale", 64 * 8)] {
+            assert_eq!(bytes(name), Some(json!(expected)), "{name}");
+        }
     }
 
     /// One rank's own program goes on with its own output of a region, and says where the recording names only another's.

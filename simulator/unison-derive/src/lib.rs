@@ -5,7 +5,8 @@
 //!
 //! `#[derive(Stash)]` generates `dsl::Stash` field by field, in declaration order: `tensor_ids` lists every field's tensors, `select`
 //! joins every field of two values as `{name}.{field}`. Field types must implement `dsl::Stash` (`Tensor`, `Option<_>`, `Vec<_>` and
-//! other types that derive Stash). An enum expands per variant; `select` needs the same variant on both sides.
+//! other types that derive Stash). The only field of `Type(value)` or `Variant(value)` joins as `{name}`. An enum expands per variant;
+//! `select` needs the same variant on both sides.
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
@@ -116,10 +117,11 @@ fn select_members(members: &[Member], value: impl Fn(&Ident, &Member) -> proc_ma
     let joined = members.iter().map(|member| {
         let (when_true, when_false) = (value(&format_ident!("when_true"), member), value(&format_ident!("when_false"), member));
         let field = match member {
-            Member::Named(field) => field.to_string(),
-            Member::Unnamed(index) => index.index.to_string(),
+            Member::Named(field) => format!(".{field}"),
+            Member::Unnamed(_) if members.len() == 1 => String::new(),
+            Member::Unnamed(index) => format!(".{}", index.index),
         };
-        quote! { #member: crate::unison::dsl::Stash::select(predicate, #when_true, #when_false, &::std::format!("{name}.{}", #field)) }
+        quote! { #member: crate::unison::dsl::Stash::select(predicate, #when_true, #when_false, &::std::format!("{name}{}", #field)) }
     });
     quote! { #(#joined),* }
 }

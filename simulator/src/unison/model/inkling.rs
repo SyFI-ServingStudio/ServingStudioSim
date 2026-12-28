@@ -18,7 +18,7 @@ use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::dsl::{self, program, AsyncStream, Extent, Tensor};
 use crate::unison::model::iterwise::{is_uniform_decode, single_group, sorted_capture_sizes, with_uniform_decode_rows, UnisonIterwiseModel, UNIFORM_DECODE_ROWS};
 use crate::unison::op::math::RoutingRule;
-use crate::unison::op::{self, CommunicationGroup, ExpertRouting, ExpertWeights, GemmOutput, RelativeFeature, VarlenAttentionHeads, VarlenKvCache};
+use crate::unison::op::{self, CommunicationGroup, ExpertRouting, ExpertWeights, GemmOutput, MoeOutputs, RelativeFeature, VarlenAttentionHeads, VarlenKvCache};
 
 const ACTIVATION: DType = DType::Bf16;
 const PAGE_SIZE: u32 = 32;
@@ -123,8 +123,8 @@ struct MoeBlock {
 }
 
 impl MoeBlock {
-    /// Returns (routed partial sum, sink partial sum); the wall time is the busiest EP rank's.
-    fn forward(&self, model: &InklingModelCfg, normed: Tensor) -> (Tensor, Tensor) {
+    /// Returns this rank's partial sums, the sinks' as `shared`; the wall time is the busiest EP rank's.
+    fn forward(&self, model: &InklingModelCfg, normed: Tensor) -> MoeOutputs {
         let router_logits = op::gemm_fp32_output("moe.router", normed, self.router);
         let (weights, expert_ids) = op::moe_sink_gate_select("moe.gate_select", router_logits, model.n_routed_experts, model.n_shared_experts, model.num_experts_per_tok, self.score_bias, self.global_scale);
         // The select kernel writes strided slices, which are copied to contiguous ones; a single row is already contiguous: no launch.
@@ -134,11 +134,14 @@ impl MoeBlock {
         let overlapped = BatchPredicate::flag(SINKS_ON_AUX_STREAM);
         dsl::own_rank("moe.ranks", dsl::per_rank(self.experts.len() as u32, |rank| {
             dsl::if_else(&overlapped, &format!("moe.rank{rank}"), || {
-                let (sinks_done, sinks) = dsl::start_async(SINK_STREAM, || self.sinks.forward(normed));
+                let (sinks_done, shared) = dsl::start_async(SINK_STREAM, || self.sinks.forward(normed));
                 let routed = self.routed_experts(rank, normed, selected[1]);
                 dsl::wait(sinks_done);
-                (routed, sinks)
-            }, || (self.routed_experts(rank, normed, selected[1]), self.sinks.forward(normed)))
+                MoeOutputs { shared, routed }
+            }, || {
+                let routed = self.routed_experts(rank, normed, selected[1]);
+                MoeOutputs { shared: self.sinks.forward(normed), routed }
+            })
         }))
     }
 
@@ -264,8 +267,8 @@ impl<'a> Inkling<'a> {
                 (if *scales_output { op::elementwise("ffn.global_scale", &[output], vec![self.hidden.clone()], ACTIVATION) } else { output }, None)
             }
             Ffn::Moe(moe) => {
-                let (routed, sinks) = moe.forward(self.model, normed);
-                (routed, Some(sinks))
+                let MoeOutputs { shared, routed } = moe.forward(self.model, normed);
+                (routed, Some(shared))
             }
         };
         self.cross_boundary("ffn.rs_sconv_ag_norm", &layer.ffn_boundary, partial, shared, residual)

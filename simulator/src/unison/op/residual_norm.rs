@@ -104,11 +104,17 @@ pub fn residual_rms_norm_cast(name: &str, sublayer_output: Tensor, residual: Ten
     new_outputs.extend(outputs.bf16.then(|| output("bf16", residual_info.dtype)));
     new_outputs.extend(outputs.nvfp4.then(|| output("nvfp4", DType::Nvfp4E2m1)));
     let mut written = dsl::record_op(name, Box::new(description), vec![sublayer_output, residual, weight], new_outputs, vec![residual]).into_iter();
-    NormCast {
+    let cast = NormCast {
         mxfp8: written.next().expect("the MXFP8 output is always written"),
         bf16: outputs.bf16.then(|| written.next().expect("bf16 was requested")),
         nvfp4: outputs.nvfp4.then(|| written.next().expect("NVFP4 was requested")),
+    };
+    // An E4M3 scale per 16 elements and an fp32 factor per row (`sf4` and `ts` in profiling/runners/attention/deepinfer_kv_tilelang.py).
+    if let Some(nvfp4) = cast.nvfp4 {
+        let group_scales = u64::from(residual_info.last_fixed_dimension().get() / 16);
+        dsl::attach_buffer(nvfp4, "scale", Some(group_scales + 4), 1);
     }
+    cast
 }
 
 /// Without a residual: RMSNorm cast to MXFP8; with return_bf16 the same launch also writes bf16. Returns (MXFP8, bf16).

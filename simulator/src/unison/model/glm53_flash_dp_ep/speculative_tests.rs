@@ -15,7 +15,7 @@ use crate::unison::model::glm53_flash_dp_ep::config::Glm53FlashDpAttnEpParallel;
 use crate::unison::model::dflash2_draft::{DraftAttention, DraftTopk};
 use crate::timing::bridge::DType;
 use crate::timing::{CostTree, PerfApiBridge};
-use crate::unison::model::test_support::{accepted, speculative_answers, without_weights, Evaluated};
+use crate::unison::model::test_support::{accepted, config_values, speculative_answers, without_weights, Evaluated};
 use crate::unison::model::golden::Golden;
 use crate::unison::config_constants::ConfigConstants;
 use crate::unison::compile::LayerFolding;
@@ -253,6 +253,38 @@ fn check_interface(golden: &mut Golden, name: &str, model: &UnisonGlm53FlashDfla
     let inputs: Vec<_> = cases.into_iter().map(|(_, batch, _)| batch).chain(scopes).collect();
     let context = format!("{name} check_input");
     golden.check_answer(&context, accepted(&inputs, |input| model.check_input(input)));
+}
+
+/// One GPU runs every expert in one MegaMoE launch and no collective; the other exchanges and context parallel need a second rank.
+#[test]
+fn one_rank_runs_mega_moe_alone() {
+    let bridge = PerfApiBridge::structure_only();
+    let model = model_cfg("glm53_flash_nvfp4");
+    let build_one = |case: Case| {
+        let parallel = Glm53FlashDpAttnEpParallel::new(1, MAX_MODEL_LEN, GPU.into(), capture_sizes(), Default::default());
+        build("glm".to_string(), &model, &parallel, &case.deployment, &demand(&model, 8, false), &ConfigConstants::default(), LayerFolding::AllIdentical, &bridge)
+    };
+    let built = build_one(design_case(1, MoeExchange::MegaMoe, 7, None)).unwrap();
+    assert_eq!((built.gpus_per_replica(), built.num_attn_dp_groups()), (1, 1));
+    let slots = &built.forward_program().tree().slots;
+    let mega_moe: Vec<_> = slots.iter().filter(|slot| slot.kind == "mega_moe").map(|slot| config_values(&slot.kernel_config)["ep_size"].clone()).collect();
+    assert!(!mega_moe.is_empty() && mega_moe.iter().all(|ep_size| *ep_size == 1), "{mega_moe:?}");
+    for slot in slots {
+        assert!(!["moe_ep_", "row_all_gather", "all_gather", "all_reduce"].iter().any(|collective| slot.kind.starts_with(collective)), "{} ({}) is a collective", slot.name, slot.kind);
+    }
+
+    let groups = vec![rank(8, vec![(0, 4096)], decodes(8, 3, 9000, 7))];
+    let mut batch = SpeculativeArchInput { draft_tokens: 7, tokens_per_source_rank: vec![groups[0].batch_tokens], groups, ..Default::default() };
+    built.check_input(&batch).unwrap();
+    batch.tokens_per_source_rank[0] += 1;
+    assert!(built.check_input(&batch).is_err());
+    // The worker leaves the counts out for a single group.
+    batch.tokens_per_source_rank.clear();
+    built.check_input(&batch).unwrap();
+
+    let refusal = |case: Case| build_one(case).err().expect("refused").to_string();
+    assert!(refusal(design_case(1, MoeExchange::GatherScatter, 7, None)).contains("DP 1 needs the mega_moe"));
+    assert!(refusal(design_case(1, MoeExchange::MegaMoe, 7, Some(DsaCpScope::Dsa))).contains("dsa_context_parallel"));
 }
 
 fn compare_cases(golden_name: &str, cases: Vec<Case>) {

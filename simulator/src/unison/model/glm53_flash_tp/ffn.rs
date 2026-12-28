@@ -6,7 +6,7 @@ use crate::timing::Dim;
 use crate::unison::batch::{BatchPredicate, RowCountSource};
 use crate::unison::dsl::{self, AsyncStream, Tensor};
 use crate::unison::op::math::BlockScaleLayout;
-use crate::unison::op::{self, ExpertRouting, ExpertWeights, GemmOutput};
+use crate::unison::op::{self, ExpertRouting, ExpertWeights, GemmOutput, MoeOutputs};
 
 /// Weight precision: decides whether and how the activations are quantized first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,18 +218,18 @@ impl MoeBlock {
                 let (shared_done, shared) = dsl::start_async(SHARED_EXPERTS_STREAM, || self.shared_expert.forward(hidden));
                 let routed = routed_experts(routed_logits());
                 dsl::wait(shared_done);
-                (shared, routed)
+                MoeOutputs { shared, routed }
             }, || {
                 if self.path.router_gate_once {
                     let logits = gate();
-                    return (self.shared_expert.forward(hidden), routed_experts(logits));
+                    return MoeOutputs { shared: self.shared_expert.forward(hidden), routed: routed_experts(logits) };
                 }
                 let shared = self.shared_expert.forward(hidden);
-                (shared, routed_experts(routed_logits()))
+                MoeOutputs { shared, routed: routed_experts(routed_logits()) }
             })
         });
         // Ranks are ordered by load, not tied to a GPU; the merge reads this rank's output, represented by the busiest position.
-        let (shared_output, routed_output) = dsl::own_rank("moe.ranks", rank_outputs);
-        op::add("moe.combine_glue", shared_output, routed_output)
+        let MoeOutputs { shared, routed } = dsl::own_rank("moe.ranks", rank_outputs);
+        op::add("moe.combine_glue", shared, routed)
     }
 }

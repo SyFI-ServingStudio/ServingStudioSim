@@ -22,7 +22,7 @@ use crate::timing::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics,
 use crate::unison::batch::BatchPredicate;
 use crate::unison::compile::{CompiledProgram, LayerFolding};
 use crate::unison::config_constants::ConfigConstants;
-use crate::unison::dsl::{self, program, Extent, Recording, Tensor};
+use crate::unison::dsl::{self, program, Extent, Recording, Stash, Tensor};
 use crate::unison::op::{self, CommunicationGroup, ExpertGroup, ExpertParallelGroup, GemmOutput, SamplingFilters};
 
 use super::attention::{AttentionBlock, DeepInferLayout, EngineLayout, Geometry, ResidualStream, SublayerInput, VllmLayout, ROWS};
@@ -392,6 +392,13 @@ struct HeadWeights {
     lm_head: Tensor,
 }
 
+/// What the head reads: the merged hc streams and the mix that collapses them.
+#[derive(Stash)]
+struct HeadInputs {
+    streams: Tensor,
+    pre: Tensor,
+}
+
 impl DeepseekV41 {
     pub fn new(deployment: Deployment) -> Self {
         let layers = 0..deployment.geometry.model.num_layers;
@@ -599,10 +606,10 @@ impl DeepseekV41 {
                     "each of these layers averages its residual paths on the rows that ran, before they are scattered; the averaging is priced later, on the draft's rows"));
                 outputs.push(("draft_hidden", row, DType::Bf16));
             }
-            (streams, joined_pre) = dsl::if_else(&scatters, "head.joined", || {
+            HeadInputs { streams, pre: joined_pre } = dsl::if_else(&scatters, "head.joined", || {
                 let scattered = op::row_stream("replay.scatter", ROWS, &moved, &outputs);
-                (scattered[0], scattered[1])
-            }, || (dsl::view_with_rows(streams, ROWS, "head.streams"), dsl::view_with_rows(pre, ROWS, "head.kept_pre")));
+                HeadInputs { streams: scattered[0], pre: scattered[1] }
+            }, || HeadInputs { streams: dsl::view_with_rows(streams, ROWS, "head.streams"), pre: dsl::view_with_rows(pre, ROWS, "head.kept_pre") });
         }
         self.logits("head", streams, joined_pre)
     }

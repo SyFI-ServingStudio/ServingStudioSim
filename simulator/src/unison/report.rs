@@ -24,6 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
+use crate::timing::bridge::DType;
 use crate::unison::batch::IterationBatch;
 use crate::unison::compile::ScheduleResult;
 use crate::unison::dsl::{async_scope_of, strip_layer_prefix, CallKind, Extent, RecordedCall, Recording, Scope, Tensor, TensorInfo, TensorKind, View};
@@ -31,7 +32,16 @@ use crate::unison::dsl::{async_scope_of, strip_layer_prefix, CallKind, Extent, R
 /// The bytes of a tensor that owns its storage, or None when the deployment did not give its row count.
 pub fn value_bytes(value: &TensorInfo, batch: &IterationBatch) -> Option<u64> {
     let elements: u64 = value.shape.iter().map(|extent| extent.resolve(batch).map(u64::from)).product::<Option<u64>>()?;
-    Some(elements * u64::from(value.dtype.size_bytes()))
+    Some(data_bytes(elements, value.dtype))
+}
+
+/// The bytes of `elements` values, two 4-bit values to a byte ([`DType::size_bytes`] rounds those up to a byte each). The scales of a
+/// block format are a storage of their own ([`crate::unison::dsl::AttachedBuffer`]).
+fn data_bytes(elements: u64, dtype: DType) -> u64 {
+    match dtype {
+        DType::Int4 | DType::Nvfp4E2m1 | DType::Mxfp4E2m1 => elements.div_ceil(2),
+        _ => elements * u64::from(dtype.size_bytes()),
+    }
 }
 
 /// The bytes of each storage, and the names of those with an unknown row count (sorted).
@@ -698,7 +708,7 @@ pub fn print_layer_stash(recording: &Recording, values: &[Tensor], backward_prog
 }
 
 /// Resident bytes [parameters, gradient buffers, optimizer state] these programs read or write, in actual shapes (only this rank's
-/// shard).
+/// shard), without the scales of block formats.
 pub fn resident_bytes(recording: &Recording, programs: &[usize]) -> [u64; 3] {
     let resident: BTreeSet<Tensor> = recording.calls.iter().filter(|call| programs.contains(&call.program_index))
         .flat_map(|call| call.reads.iter().chain(&call.writes).copied()).collect();
@@ -711,7 +721,7 @@ pub fn resident_bytes(recording: &Recording, programs: &[usize]) -> [u64; 3] {
             TensorKind::OptimizerState => 2,
             _ => continue,
         };
-        totals[slot] += info.fixed_element_count() * u64::from(info.dtype.size_bytes());
+        totals[slot] += data_bytes(info.fixed_element_count(), info.dtype);
     }
     totals
 }

@@ -379,13 +379,18 @@ pub fn attention_path(parallel: &Glm52VllmNvfp4DsaMoeParallel, verify_width: u32
     }
 }
 
-fn check_partition(name: &str, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DsaMoeParallel) -> Result<(), BuildError> {
+fn check_partition(name: &str, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DsaMoeParallel, demand: &ExpertDemand, proposer: Proposer) -> Result<(), BuildError> {
     let rank_count = u32::from(parallel.ep_size);
+    let gpus_per_node = u32::from(parallel.nvl_num_gpu);
+    let mtp_demands = if let Proposer::Mtp(mtp) = proposer { vec![&mtp.first_demand, &mtp.recurrent_demand] } else { Vec::new() };
+    let demanded_experts = std::iter::once(demand).chain(mtp_demands).map(ExpertDemand::num_experts).find(|&experts| experts != model.num_experts.get() as usize);
     let divisions = [("experts", model.num_experts.get()), ("attention heads", model.num_attention_heads.get()), ("vocab", model.vocab_size.get()),
         ("dense width", model.dense_intermediate_dim.get()), ("shared expert width", model.moe_intermediate_dim.get() * model.num_shared_experts)];
     let reason = match divisions.iter().find(|(_, value)| rank_count < 2 || value % rank_count != 0) {
         Some((what, value)) => format!("{what} {value} cannot be split over ep_size {rank_count} (at least 2)"),
         None if parallel.max_model_len == 0 || parallel.max_model_len > model.max_context.get() => format!("max_model_len {} is outside the checkpoint's range", parallel.max_model_len),
+        None if gpus_per_node == 0 || rank_count % gpus_per_node != 0 => format!("nvl_num_gpu {gpus_per_node} must be a positive divisor of ep_size {rank_count}"),
+        None if demanded_experts.is_some() => format!("the expert demand covers {} experts, but the model has {}", demanded_experts.unwrap_or_default(), model.num_experts.get()),
         // The fused all-reduce has been measured at a few TP sizes only; the others have no row in profile.db.
         None => match fused_all_reduce_refusal(FUSED_ALL_REDUCE_BACKENDS, &parallel.gpu_name, rank_count) {
             Some(reason) => reason,
@@ -432,7 +437,7 @@ pub fn check_dflash2(name: &str, dflash2: &Dflash2Deployment) -> Result<(), Buil
 
 fn build_program(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DsaMoeParallel, demand: &ExpertDemand, proposer: Proposer, folding: LayerFolding,
     bridge: &PerfApiBridge) -> Result<UnisonGlm52TpModel, BuildError> {
-    check_partition(&name, model, parallel)?;
+    check_partition(&name, model, parallel, demand, proposer)?;
     let rank_count = u32::from(parallel.ep_size);
     let draft_tokens = proposer.draft_tokens();
     let path = attention_path(parallel, draft_tokens + 1);
