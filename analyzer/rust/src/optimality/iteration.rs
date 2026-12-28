@@ -126,12 +126,10 @@ async fn iteration_kernel_ladder_with_gpu(
     let mut caveats = analysis.caveats.clone();
     let attribution = match analysis.label.as_ref() {
         Some(label) => {
-            // Location maps belong to the checkout that produced this run.
-            let catalog = owning_repo_root(log_dir)
-                .and_then(|repo_root| location::LocationCatalog::load(&repo_root, log_dir));
+            let call_maps = std::mem::take(&mut analysis.exact.call_maps);
+            let catalog = location::LocationCatalog::load(log_dir, call_maps);
             match catalog.and_then(|catalog| {
-                let call_maps = std::mem::take(&mut analysis.exact.call_maps);
-                catalog.with_call_maps(call_maps).attribute_ladder(
+                catalog.attribute_ladder(
                     pool_tag,
                     worker_id,
                     &analysis.exact.kernel_locations,

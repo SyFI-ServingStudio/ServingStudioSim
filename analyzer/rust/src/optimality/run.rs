@@ -333,12 +333,7 @@ pub async fn run_optimality(
     let mut composed_location_mapping_ids = BTreeSet::new();
     let mut attributed_worker_count = 0usize;
     if let Some(labels) = run_labels.as_ref() {
-        let catalog = repository_root
-            .as_deref()
-            .context("repo root unavailable for semantic-location maps")
-            .and_then(|repository_root| location::LocationCatalog::load(repository_root, log_dir))
-            .map(|catalog| catalog.with_call_maps(call_maps));
-        match catalog {
+        match location::LocationCatalog::load(log_dir, call_maps) {
             Ok(catalog) => {
                 for ladder in &mut worker_kernel_ladders {
                     let (pool_tag, worker_id) = ladder

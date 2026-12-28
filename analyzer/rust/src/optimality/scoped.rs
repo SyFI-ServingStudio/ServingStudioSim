@@ -32,8 +32,7 @@ use super::compute_dtype::ComputeDtypeFields;
 use super::floors::{self, SemanticWork};
 use super::fold;
 use super::grid_peaks;
-use super::location::LocationMap;
-use super::pipeline;
+use super::location::{validate_semantics, LocationMap};
 use super::prepare::{self, is_communication_kind, SectionFoldPlan};
 use super::spec::{load_gpu_spec, GpuSpec};
 use super::{
@@ -1258,7 +1257,6 @@ async fn compute_semantic_floors(
         .as_ref()
         .context("raw/params.json is required to prove semantic model.work scope")?;
     let root = repo_root().context("repository root is required for location maps")?;
-    let maps = load_location_maps(&root)?;
     let mut manifests = manifests.clone();
     let call_maps = call_locations::name_call_locations(Some(&root), log_dir, &mut manifests);
     // R6/R7 label the same workload the run-level ladder of this mode does:
@@ -1277,9 +1275,6 @@ async fn compute_semantic_floors(
         floors::compute_saturated_run_labels(ctx, log_dir, UNLOCKED_ITERATION_REPLICATION_FACTOR)
             .await?
     };
-    // A pipeline stage's label is its own share of the model, mapped through its
-    // part of the whole-pipeline map.
-    let stages = pipeline::pipeline_stages(&manifests)?;
 
     let mut mapping_ids = BTreeSet::new();
     let mut semantic_names = BTreeSet::new();
@@ -1307,15 +1302,7 @@ async fn compute_semantic_floors(
             })?;
         let manifest_doc = &manifests[&occurrence.worker];
         let (pool_tag, worker_id) = &occurrence.worker;
-        let map = match call_maps.get(pool_tag, *worker_id) {
-            Some(call_map) => call_map?,
-            None => select_location_map(
-                &maps,
-                &pool_spec.arch_type,
-                manifest_doc,
-                stages.contains_key(&occurrence.worker),
-            )?,
-        };
+        let map = call_maps.get(pool_tag, *worker_id)?;
         mapping_ids.insert(map.mapping_id.clone());
         let hardware_key = (
             pool_spec.arch_type.clone(),
@@ -1354,6 +1341,7 @@ async fn compute_semantic_floors(
             .labels
             .first()
             .context("model.work returned no worker label")?;
+        validate_semantics(map, &label.label.segments)?;
         let (occurrence_segmented_gpu_s, occurrence_compute_s, _) = semantic_floor_values(
             &label.label.segments,
             &selected,
@@ -1406,89 +1394,6 @@ fn pool_spec(params: &ParamsDocument, pool: &str) -> Option<PoolSpec> {
         arch_type: group.arch.arch_type.clone(),
         dtype: if group.arch.fp8 { "fp8" } else { "bf16" }.to_owned(),
     })
-}
-
-fn load_location_maps(root: &Path) -> Result<Vec<LocationMap>> {
-    let directory = root.join("model/work/location_maps");
-    let mut maps = Vec::new();
-    for entry in fs::read_dir(&directory)
-        .with_context(|| format!("read location-map directory {}", directory.display()))?
-    {
-        let path = entry?.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
-            continue;
-        }
-        let map: LocationMap = serde_json::from_slice(&fs::read(&path)?)
-            .with_context(|| format!("parse location map {}", path.display()))?;
-        if map.schema_version != 1 {
-            bail!(
-                "unsupported location-map schema {} in {}",
-                map.schema_version,
-                path.display()
-            );
-        }
-        let mut names = BTreeSet::new();
-        for location in &map.locations {
-            if !names.insert(location.location.as_str()) {
-                bail!(
-                    "location map {:?} contains duplicate location",
-                    map.mapping_id
-                );
-            }
-        }
-        maps.push(map);
-    }
-    Ok(maps)
-}
-
-/// The map whose locations are exactly the worker's; a pipeline stage's map need
-/// only contain its locations (see `location.rs`).
-fn select_location_map<'a>(
-    maps: &'a [LocationMap],
-    arch_type: &str,
-    manifest_doc: &ManifestDoc,
-    pipeline_stage: bool,
-) -> Result<&'a LocationMap> {
-    let expected = manifest_doc
-        .sections
-        .iter()
-        .flat_map(|section| section.manifest.slots.iter())
-        .filter(|leaf| !is_communication_kind(&leaf.kind))
-        .map(|leaf| leaf.name.as_str())
-        .collect::<BTreeSet<_>>();
-    let candidates = maps
-        .iter()
-        .filter(|map| {
-            map.arch_types
-                .iter()
-                .any(|candidate| candidate == arch_type)
-        })
-        .filter(|map| {
-            let mapped = map
-                .locations
-                .iter()
-                .map(|location| location.location.as_str())
-                .collect::<BTreeSet<_>>();
-            if pipeline_stage {
-                mapped.is_superset(&expected)
-            } else {
-                mapped == expected
-            }
-        })
-        .collect::<Vec<_>>();
-    match candidates.as_slice() {
-        [map] => Ok(map),
-        [] => bail!(
-            "no exact semantic location map for arch type {arch_type:?} and selected run manifest"
-        ),
-        _ => bail!(
-            "multiple exact semantic location maps for arch type {arch_type:?}: {:?}",
-            candidates
-                .iter()
-                .map(|map| map.mapping_id.as_str())
-                .collect::<Vec<_>>()
-        ),
-    }
 }
 
 fn selected_semantics(

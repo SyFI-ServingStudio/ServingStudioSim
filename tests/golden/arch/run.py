@@ -15,9 +15,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-# Timing printouts and trace exports compare nothing; `eval_*` are manual evaluations of the exchange model;
-# `minimax_m4_tensor_parallel*_calls_have_locations` fail until model/work names those calls.
-SKIPPED = ("time", "export", "::eval_", "work_map_tests::minimax_m4_tensor_parallel")
+# Timing printouts and trace exports compare nothing; `eval_*` are manual evaluations of the exchange model.
+SKIPPED = ("time", "export", "::eval_")
 # Of a failing test's output: some tests print whole kernel configs.
 MOST_LINES, LONGEST_LINE = 200, 600
 

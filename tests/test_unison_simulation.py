@@ -412,7 +412,6 @@ UNATTRIBUTED: dict[str, tuple[str, ...]] = {
             "afd_smoke.yaml",
             "afd_smoke_fp8.json",
             "glm53_flash_b200_dflash2_colocated_smoke.yaml",
-            "minimax_m4_study/decode/v31_tp8_k7.yaml",
             "minimax_m4_study/decode_official/v31_dcp8_k7.yaml",
             "minimax_m4_study/decode_official/v31_tp7_batch_k7.yaml",
             *(name for name in CASES if name.startswith("deepseek_v41_")),

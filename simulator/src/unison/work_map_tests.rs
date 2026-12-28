@@ -1,13 +1,12 @@
-//! The necessary-work accounting reaches every call a DSL deployment launches: each call has a location in the deployment's
-//! `model/work/location_maps` file, and each location with necessary work has a call.
+//! The necessary-work accounting reaches every call a DSL deployment launches: each call is in a location of the deployment's
+//! `model/work/location_maps` file or in its `no_work`, and each semantic row the deployment has is in a location a call reaches.
 //!
-//! The analyzer joins the two when it reads a run (`analyzer/rust/src/optimality/call_locations.rs`): it takes the location that ends
-//! in the call, translated by `model/work/call_names`, and also matches layers. These tests check the names, before anything runs.
+//! The analyzer joins the two when it reads a run (`analyzer/rust/src/optimality/call_locations.rs`), and also matches layers. These
+//! tests check the names, before anything runs.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 
-use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -29,49 +28,14 @@ fn is_communication(kind: &str) -> bool {
 #[derive(Deserialize)]
 struct LocationMap {
     arch_types: Vec<String>,
-    locations: Vec<LocationRow>,
+    locations: Vec<Location>,
+    no_work: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
-struct LocationRow {
-    location: String,
-    semantics: Vec<Value>,
-}
-
-/// How a model family's program spells the calls of its location maps.
-#[derive(Deserialize)]
-struct CallNames {
-    arch_types: Vec<String>,
-    calls: BTreeMap<String, Endings>,
-}
-
-/// The end of a location's name, or the ends of several: maps of one family may name a call differently.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Endings {
-    One(String),
-    Several(Vec<String>),
-}
-
-fn read<Content: DeserializeOwned>(path: &Path) -> Content {
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
-}
-
-fn work_directory(name: &str) -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("model/work").join(name)
-}
-
-/// Empty for an arch type no file lists: its calls are spelled as in the map.
-fn call_names(tag: &str) -> BTreeMap<String, Vec<String>> {
-    let files = std::fs::read_dir(work_directory("call_names")).unwrap().map(|entry| read::<CallNames>(&entry.unwrap().path()));
-    let families: Vec<_> = files.filter(|names| names.arch_types.iter().any(|name| name == tag)).collect();
-    assert!(families.len() <= 1, "{tag}: several model/work/call_names files list it");
-    families.into_iter().flat_map(|names| names.calls)
-        .map(|(call, endings)| (call, match endings {
-            Endings::One(ending) => vec![ending],
-            Endings::Several(endings) => endings,
-        }))
-        .collect()
+struct Location {
+    calls: Vec<String>,
+    semantics: Vec<String>,
 }
 
 /// The selector a run parses: every param left out at its schema default.
@@ -86,10 +50,12 @@ fn selector(tag: &str, model_config: &str, params: &Value) -> IterArchSel {
     serde_json::from_value(Value::Object(arch)).unwrap_or_else(|error| panic!("{tag} {params}: {error}"))
 }
 
-/// The deployment's calls and the locations of `map` cover each other.
-fn assert_covers(map: &str, tag: &str, gpu: &str, model_config: &str, params: Value) {
+/// The deployment's calls and `map` cover each other. One map serves every variant of a family: `absent` are the prefixes of the
+/// semantic rows this deployment does not have.
+fn assert_covers(map: &str, tag: &str, gpu: &str, model_config: &str, absent: &[&str], params: Value) {
     let context = format!("{map}: {tag} {params}");
-    let LocationMap { arch_types, locations } = read(&work_directory("location_maps").join(format!("{map}.json")));
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/work/location_maps").join(format!("{map}.json"));
+    let LocationMap { arch_types, locations, no_work } = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     assert!(arch_types.iter().any(|name| name == tag), "{context}: the map is not for this arch type");
     let (selector, bridge) = (selector(tag, model_config, &params), PerfApiBridge::structure_only());
     let manifest = if builds_speculative_model(&selector) {
@@ -99,89 +65,93 @@ fn assert_covers(map: &str, tag: &str, gpu: &str, model_config: &str, params: Va
     };
     assert_eq!(manifest.slots.len(), manifest.slot_origins.len(), "{context}");
 
-    let names = call_names(tag);
-    // Each call as the slot spells it (`<call>[.<leaf>]`), and the ends its locations' names may have.
-    let calls: BTreeMap<&str, Vec<&str>> = manifest.slots.iter().zip(&manifest.slot_origins)
+    // Each call as the slot spells it: `<call>[.<leaf>]`.
+    let calls: BTreeSet<&str> = manifest.slots.iter().zip(&manifest.slot_origins)
         .filter(|(slot, _)| !is_communication(&slot.kind))
         .map(|(slot, origin)| {
             let start = slot.name.find(&format!(".{}", origin.call)).unwrap_or_else(|| panic!("{context}: slot {} is not named by its call", slot.name));
-            let call = &slot.name[start + 1..];
-            (call, names.get(call).map_or_else(|| vec![call], |endings| endings.iter().map(String::as_str).collect()))
+            &slot.name[start + 1..]
         })
         .collect();
-    let ends_in = |location: &str, call: &str| location.strip_suffix(call).is_some_and(|group| group.is_empty() || group.ends_with('.'));
-    // A location that ends in several calls belongs to the longest (`draft.lm_head` is not the target's `lm_head`).
-    let owner_of = |location: &str| calls.values().flatten().copied().filter(|end| ends_in(location, end)).max_by_key(|end| end.len());
-    let owners: Vec<(&LocationRow, Option<&str>)> = locations.iter().map(|row| (row, owner_of(&row.location))).collect();
-    let without_call: Vec<_> = owners.iter().filter(|(row, owner)| owner.is_none() && !row.semantics.is_empty()).map(|(row, _)| &row.location).collect();
-    let without_location: Vec<_> = calls.iter().filter(|(_, ends)| !owners.iter().any(|(_, owner)| owner.is_some_and(|owner| ends.contains(&owner)))).map(|(call, _)| call).collect();
-    assert!(without_call.is_empty() && without_location.is_empty(), "{context}\nlocations no call reaches: {without_call:#?}\ncalls without a location: {without_location:#?}");
+    let reached: Vec<&Location> = locations.iter().filter(|location| location.calls.iter().any(|call| calls.contains(call.as_str()))).collect();
+    let without_location: Vec<_> = calls.iter().filter(|&&call| !no_work.contains(call) && !reached.iter().any(|location| location.calls.iter().any(|name| name == call))).collect();
+    let reached_rows: BTreeSet<&str> = reached.iter().flat_map(|location| &location.semantics).map(String::as_str).collect();
+    let without_call: BTreeSet<_> = locations.iter().flat_map(|location| &location.semantics)
+        .filter(|row| !reached_rows.contains(row.as_str()) && !absent.iter().any(|prefix| row.starts_with(prefix))).collect();
+    assert!(without_call.is_empty() && without_location.is_empty(), "{context}\nrows no call reaches: {without_call:#?}\ncalls without a location: {without_location:#?}");
 }
 
 const B200: &str = "NVIDIA B200";
 const B300: &str = "NVIDIA B300";
+/// The rows of GLM-5.2's proposers.
+const GLM52_DRAFTS: &[&str] = &["mtp_", "dflash2_"];
 
 #[test]
 fn glm52_all_to_all_calls_have_locations() {
-    assert_covers("glm52_vllm_dsa_moe_unified", "glm52_vllm_dsa_moe", "NVIDIA H200", "glm52_fp8.json", json!({"fp8": true}));
+    assert_covers("glm52", "glm52_vllm_dsa_moe", "NVIDIA H200", "glm52_fp8.json", GLM52_DRAFTS, json!({"fp8": true}));
 }
 
 #[test]
 fn glm52_tensor_parallel_calls_have_locations() {
     for ep_size in [4, 8] {
-        assert_covers("glm52_vllm_nvfp4_dsa_moe_unified", "glm52_vllm_nvfp4_dsa_moe", B200, "glm52_nvfp4.json", json!({"ep_size": ep_size, "nvl_num_gpu": ep_size}));
+        assert_covers("glm52", "glm52_vllm_nvfp4_dsa_moe", B200, "glm52_nvfp4.json", GLM52_DRAFTS, json!({"ep_size": ep_size, "nvl_num_gpu": ep_size}));
     }
 }
 
 #[test]
 fn glm52_data_parallel_calls_have_locations() {
     for ep_size in [4, 8] {
-        assert_covers("glm52_vllm_nvfp4_dp_attn_dsa_moe_unified", "glm52_vllm_nvfp4_dp_attn_dsa_moe", B200, "glm52_nvfp4.json", json!({"ep_size": ep_size, "nvl_num_gpu": ep_size}));
+        assert_covers("glm52", "glm52_vllm_nvfp4_dp_attn_dsa_moe", B200, "glm52_nvfp4.json", GLM52_DRAFTS, json!({"ep_size": ep_size, "nvl_num_gpu": ep_size}));
     }
 }
 
 /// The recurrent passes are absent at one draft token, and compute no index of their own when they share the first pass's.
 #[test]
 fn glm52_mtp_calls_have_locations() {
-    for (map, mtp_mode, draft_tokens) in [("full_index", "full_index", 5), ("index_share", "index_share", 5), ("single_draft", "full_index", 1), ("single_draft", "index_share", 1)] {
-        assert_covers(&format!("glm52_speculative_{map}"), "glm52_vllm_nvfp4_dsa_moe_speculative", B200, "glm52_nvfp4.json", json!({"mtp_mode": mtp_mode, "draft_tokens": draft_tokens}));
+    let deployments: [(&str, u32, &[&str]); 4] = [
+        ("full_index", 5, &["dflash2_"]),
+        ("index_share", 5, &["dflash2_", "mtp_recurrent.index"]),
+        ("full_index", 1, &["dflash2_", "mtp_recurrent."]),
+        ("index_share", 1, &["dflash2_", "mtp_recurrent."]),
+    ];
+    for (mtp_mode, draft_tokens, absent) in deployments {
+        assert_covers("glm52", "glm52_vllm_nvfp4_dsa_moe_speculative", B200, "glm52_nvfp4.json", absent, json!({"mtp_mode": mtp_mode, "draft_tokens": draft_tokens}));
     }
 }
 
 #[test]
 fn glm52_pipeline_calls_have_locations() {
     for pp_size in [4, 8] {
-        assert_covers("glm52_vllm_nvfp4_pp_dsa_moe_pp", "glm52_vllm_nvfp4_pp_dsa_moe", B200, "glm52_nvfp4.json", json!({"pp_size": pp_size}));
+        assert_covers("glm52", "glm52_vllm_nvfp4_pp_dsa_moe", B200, "glm52_nvfp4.json", GLM52_DRAFTS, json!({"pp_size": pp_size}));
     }
 }
 
 #[test]
 fn glm53_dflash2_calls_have_locations() {
     for ep_size in [4, 8] {
-        assert_covers("glm53_vllm_nvfp4_dsa_moe_dflash2", "glm53_vllm_nvfp4_dsa_moe_dflash2", B200, "glm52_nvfp4.json",
+        assert_covers("glm52", "glm53_vllm_nvfp4_dsa_moe_dflash2", B200, "glm52_nvfp4.json", &["mtp_"],
             json!({"ep_size": ep_size, "nvl_num_gpu": ep_size, "max_model_len": 8192, "draft_tokens": 7, "draft_sliding_window": 2048}));
     }
 }
 
-/// Each routed rank is a location of its own, so EP4 and EP8 have their own maps; without expert parallelism one map serves both.
 fn assert_glm53_flash_tensor_parallel(precision: &str, model_config: &str, fp8: bool) {
     let tag = format!("glm53_flash_vllm_{precision}_kda_dsa_moe");
-    for (suffix, tp_size, expert_parallel) in [("", 4, true), ("_ep8", 8, true), ("_moe_tp", 4, false), ("_moe_tp", 8, false)] {
-        assert_covers(&format!("{tag}_unified{suffix}"), &tag, B200, model_config, json!({"fp8": fp8, "tp_size": tp_size, "enable_expert_parallel": expert_parallel}));
+    for (tp_size, expert_parallel) in [(4, true), (8, true), (4, false), (8, false)] {
+        assert_covers("glm53_flash", &tag, B200, model_config, &[], json!({"fp8": fp8, "tp_size": tp_size, "enable_expert_parallel": expert_parallel}));
     }
 }
 
 fn assert_glm53_flash_data_parallel(precision: &str, model_config: &str, fp8: bool) {
     let tag = format!("glm53_flash_vllm_{precision}_dp_attn_ep_moe");
     for ep_size in [4, 8] {
-        assert_covers(&format!("{tag}_ep{ep_size}"), &tag, B200, model_config, json!({"fp8": fp8, "ep_size": ep_size}));
+        assert_covers("glm53_flash", &tag, B200, model_config, &[], json!({"fp8": fp8, "ep_size": ep_size}));
     }
 }
 
 fn assert_glm53_flash_pipeline(precision: &str, model_config: &str, fp8: bool) {
     let tag = format!("glm53_flash_vllm_{precision}_pp_kda_dsa_moe");
     for pp_size in [4, 8] {
-        assert_covers(&format!("{tag}_pp"), &tag, B200, model_config, json!({"fp8": fp8, "pp_size": pp_size}));
+        assert_covers("glm53_flash", &tag, B200, model_config, &[], json!({"fp8": fp8, "pp_size": pp_size}));
     }
 }
 
@@ -217,95 +187,98 @@ fn glm53_flash_nvfp4_pipeline_calls_have_locations() {
 
 #[test]
 fn inkling_calls_have_locations() {
-    for (map, model_config, tp_size) in [("tp4_ep4", "inkling_small_nvfp4.json", 4), ("tp8_ep8", "inkling_nvfp4.json", 8)] {
-        assert_covers(&format!("inkling_vllm_nvfp4_{map}_unified"), "inkling_vllm_nvfp4_rel_attn_moe", B200, model_config, json!({"tp_size": tp_size}));
+    for (model_config, tp_size) in [("inkling_small_nvfp4.json", 4), ("inkling_nvfp4.json", 8)] {
+        assert_covers("inkling", "inkling_vllm_nvfp4_rel_attn_moe", B200, model_config, &[], json!({"tp_size": tp_size}));
     }
 }
 
 #[test]
 fn mimo_v2_calls_have_locations() {
-    assert_covers("mimo_v2_vllm_fp8_swa_moe_tp4_ep4_unified", "mimo_v2_vllm_fp8_swa_moe", B200, "mimo_v2_6_flash_rl.json", json!({"fp8": true}));
+    assert_covers("mimo_v2", "mimo_v2_vllm_fp8_swa_moe", B200, "mimo_v2_6_flash_rl.json", &[], json!({"fp8": true}));
 }
 
 fn assert_minimax_m4(map: &str, tag: &str, mut params: Value) {
     params["fp8"] = true.into();
-    assert_covers(&format!("minimax_m4_{map}"), &format!("minimax_m4_{tag}"), B300, "minimax_m4.json", params);
+    // The target alone has no draft rows.
+    let absent: &[&str] = if params["draft_tokens"].as_u64().unwrap_or(0) == 0 { &["dspark_"] } else { &[] };
+    assert_covers(map, &format!("minimax_m4_{tag}"), B300, "minimax_m4.json", absent, params);
 }
 
 #[test]
-#[ignore = "model/work names neither the calls inside in_projection, out_projection, mlp_in_projection and mlp_out_projection nor batch_sharded_all_to_all and batch_sharded_gather"]
 fn minimax_m4_tensor_parallel_calls_have_locations() {
-    assert_minimax_m4("tp_attn_ep_moe_target", "tp_attn_ep_moe_dspark", json!({"draft_tokens": 0}));
+    for (map, prologue) in [("minimax_m4", "fused"), ("minimax_m4_separate_prologue", "separate")] {
+        assert_minimax_m4(map, "tp_attn_ep_moe_dspark", json!({"draft_tokens": 0, "attention_prologue": prologue}));
+    }
 }
 
 #[test]
-#[ignore = "model/work names neither the calls inside in_projection, out_projection, mlp_in_projection and mlp_out_projection nor batch_sharded_all_to_all and batch_sharded_gather"]
 fn minimax_m4_tensor_parallel_dspark_calls_have_locations() {
-    assert_minimax_m4("tp_attn_ep_moe_dspark", "tp_attn_ep_moe_dspark", json!({"draft_tokens": 7}));
+    for (map, prologue) in [("minimax_m4", "fused"), ("minimax_m4_separate_prologue", "separate")] {
+        assert_minimax_m4(map, "tp_attn_ep_moe_dspark", json!({"draft_tokens": 7, "attention_prologue": prologue}));
+    }
 }
 
 #[test]
 fn minimax_m4_data_parallel_calls_have_locations() {
-    for (map, draft_tokens) in [("dspark", 7), ("target", 0)] {
-        assert_minimax_m4(&format!("dp_attn_ep_moe_{map}"), "dp_attn_ep_moe_dspark", json!({"draft_tokens": draft_tokens}));
+    for draft_tokens in [7, 0] {
+        assert_minimax_m4("minimax_m4", "dp_attn_ep_moe_dspark", json!({"draft_tokens": draft_tokens}));
     }
 }
 
 #[test]
 fn minimax_m4_owner_calls_have_locations() {
-    assert_minimax_m4("owner_attn_ep_moe_target", "owner_attn_ep_moe_dspark", json!({"draft_tokens": 0}));
+    assert_minimax_m4("minimax_m4", "owner_attn_ep_moe_dspark", json!({"draft_tokens": 0}));
 }
 
 #[test]
 fn minimax_m4_owner_dspark_calls_have_locations() {
-    assert_minimax_m4("owner_attn_ep_moe_dspark", "owner_attn_ep_moe_dspark", json!({"draft_tokens": 7}));
+    assert_minimax_m4("minimax_m4", "owner_attn_ep_moe_dspark", json!({"draft_tokens": 7}));
 }
 
 #[test]
 fn minimax_m4_document_context_parallel_calls_have_locations() {
-    assert_minimax_m4("owner_attn_ep_moe_dcp_dspark", "owner_attn_ep_moe_dspark",
+    assert_minimax_m4("minimax_m4_separate_prologue", "owner_attn_ep_moe_dspark",
         json!({"draft_tokens": 7, "attention_placement": "dcp", "attention_prologue": "separate", "dcp_exchange_sync_us": 20.34}));
 }
 
 #[test]
 fn minimax_m4_context_parallel_prefill_tp1_calls_have_locations() {
-    assert_minimax_m4("cp_prefill_ep_moe_tp1", "cp_prefill_ep_moe", json!({"tp_size": 1}));
+    assert_minimax_m4("minimax_m4_cp_prefill", "cp_prefill_ep_moe", json!({"tp_size": 1}));
 }
 
 #[test]
 fn minimax_m4_context_parallel_prefill_calls_have_locations() {
-    assert_minimax_m4("cp_prefill_ep_moe", "cp_prefill_ep_moe", json!({"tp_size": 4}));
+    assert_minimax_m4("minimax_m4_cp_prefill", "cp_prefill_ep_moe", json!({"tp_size": 4}));
 }
 
 #[test]
 fn minimax_m4_pipeline_calls_have_locations() {
-    assert_minimax_m4("pp", "pp", json!({}));
+    assert_minimax_m4("minimax_m4", "pp", json!({}));
 }
 
 #[test]
 fn qwen35_calls_have_locations() {
-    assert_covers("qwen35_vllm_nvfp4_gdn_dense_unified", "qwen35_vllm_nvfp4_gdn_dense", B200, "qwen3_8_27b_nvfp4.json", json!({}));
+    assert_covers("qwen35", "qwen35_vllm_nvfp4_gdn_dense", B200, "qwen3_8_27b_nvfp4.json", &[], json!({}));
 }
 
 #[test]
 fn qwen36_local_calls_have_locations() {
-    assert_covers("qwen36_local_unified", "qwen36_local", "NVIDIA H200", "qwen3_6_35b_a3b_fp8.json", json!({"fp8": true}));
+    assert_covers("qwen36_local", "qwen36_local", "NVIDIA H200", "qwen3_6_35b_a3b_fp8.json", &[], json!({"fp8": true}));
 }
 
 #[test]
 fn glm52_sglang_calls_have_locations() {
-    assert_covers("glm52_sglang_nvfp4_tp_dsa_moe_unified", "glm52_sglang_nvfp4_tp_dsa_moe", B200, "glm52_nvfp4.json", json!({"tp_size": 4, "max_model_len": 8192}));
+    assert_covers("glm52_sglang", "glm52_sglang_nvfp4_tp_dsa_moe", B200, "glm52_nvfp4.json", &[], json!({"tp_size": 4, "max_model_len": 8192}));
 }
 
 #[test]
 fn qwen3_vllm_moe_calls_have_locations() {
-    assert_covers("qwen3_vllm_moe_dp_attn_ep_ffn", "qwen3_vllm_moe_dp_attn_ep_ffn", B200, "qwen3_235b_fp8.json", json!({"fp8": true, "attn_tp_size": 4, "ep_size": 4}));
+    assert_covers("qwen3_moe", "qwen3_vllm_moe_dp_attn_ep_ffn", B200, "qwen3_235b_fp8.json", &[], json!({"fp8": true, "attn_tp_size": 4, "ep_size": 4}));
 }
 
 #[test]
 fn qwen4_exp_calls_have_locations() {
-    for (map, draft_tokens) in [("", 3), ("_single_draft", 1)] {
-        assert_covers(&format!("qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative{map}_unified"), "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative", B200,
-            "qwen3_8_flash_next_nvfp4.json", json!({"draft_tokens": draft_tokens}));
+    for (draft_tokens, absent) in [(3, &[][..]), (1, &["mtp_recurrent."])] {
+        assert_covers("qwen4_exp", "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative", B200, "qwen3_8_flash_next_nvfp4.json", absent, json!({"draft_tokens": draft_tokens}));
     }
 }

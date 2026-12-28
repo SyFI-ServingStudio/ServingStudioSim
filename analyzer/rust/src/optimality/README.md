@@ -67,8 +67,7 @@ Speculative GLM-5.2 uses the executed draft/verify trajectory as its workload:
 rejected candidates remain necessary work. Raw request geometry in `groups`
 preserves query width, per-request sparse saturation and the MTP stages before
 Python derives work from the model config. Speculative shapes bypass the ordinary
-scalar affine approximation. Location maps cover index-share/full-index recurrent
-passes and the single-draft layout, for TP4 and TP8. FP4 target experts, BF16 MTP
+scalar affine approximation. FP4 target experts, BF16 MTP
 experts and FP8 index logits retain distinct hardware peaks through attribution.
 Historical logs without the required geometry remain unavailable rather than
 being interpreted as single-token decode workloads.
@@ -109,12 +108,9 @@ counterfactual, then divides every result by 10,000; it never multiplies sequenc
 
 For an exact iteration, a versioned semantic-location map provides the attribution
 rule. The independent labeler emits minimum FLOPs/bytes per semantic
-operation; the map assigns each row exactly once to a location. `call_locations.rs`
-first gives every slot, which the simulator names by its call, the location its call and
-its layers (`slot_origins`) belong to (`model/work/README.md`).
-Maps are selected by both model `arch_type` and the exact non-communication
-manifest location set, because unified and PD layouts may share one model arch
-type while using different location namespaces.
+operation; the map assigns each row exactly once to a location: the calls of the
+recorded tree that do its work. The worker takes the one map of its `arch_type` that
+fits its calls and their layers (`call_locations.rs`).
 Only a complete, reconciling map extends the kernel ladder with a
 location-attributed segmented-necessary rung. Otherwise the endpoint remains the
 unchanged R0..R5 ladder and records a caveat. Per-location redundancy is
@@ -182,9 +178,10 @@ hub (module doc + shared rung constants/helpers + `pub use run::run_optimality`)
   checks that each pipelined pool's stages are exactly `0..N` and tile from layer 0.
 - `location.rs` — strict exact-iteration semantic-location mapping. It validates
   complete coverage, computes per-location `max(FLOPs/TFLOPS, bytes/BW)`, and
-  attaches R6 plus redundant/under-accounted diagnostics atomically. A PP stage uses
-  the whole-pipeline map of its arch type restricted to the locations the stage ran; the
-  coverage check is unchanged.
+  attaches R6 plus redundant/under-accounted diagnostics atomically.
+- `call_locations.rs` — joins the map (`model/work/location_maps/`) with the slots'
+  origins and the model's layer stacks, and names each slot by its location. A PP stage
+  answers for its own layers only.
 
 ## Offline scoped analysis
 

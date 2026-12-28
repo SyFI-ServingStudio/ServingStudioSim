@@ -148,8 +148,6 @@ struct ParsedLabels {
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct LayerStack {
     pub(super) tag: String,
-    /// Not decoder layers: a speculative proposer's.
-    pub(super) staged: bool,
     /// Its layers, when the model definition names them; an MTP pass counts as one past
     /// the decoder's. Empty for a stack this deployment never runs.
     pub(super) layers: Option<Vec<u32>>,

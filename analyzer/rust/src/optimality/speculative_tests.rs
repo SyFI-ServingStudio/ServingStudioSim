@@ -1,17 +1,12 @@
 //! CPU handoff test: Arrow request geometry -> Python accountant -> R6/R7.
-//! Location sets are independently checked against real compiled trees by the
-//! simulator's speculative_necessary_work_maps_cover_the_compiled_locations and
-//! dflash2_necessary_work_map_covers_the_compiled_locations tests.
 
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::{arrow::json::ReaderBuilder, prelude::SessionContext};
-use serde_json::{json, Value};
+use serde_json::json;
 
-use super::{
-    floors, ladder, levels::BaseRungs, location::LocationCatalog, prepare::KernelLocation, spec,
-};
+use super::{floors, ladder, levels::BaseRungs, location::LocationCatalog, spec};
 
 #[tokio::test]
 async fn speculative_exact_iteration_handoff_reconciles_r6_r7() {
@@ -29,16 +24,15 @@ async fn speculative_exact_iteration_handoff_reconciles_r6_r7() {
         json!({"type":"glm52_vllm_nvfp4_dsa_moe_speculative",
             "model_config":"model/config/glm52_nvfp4.json", "mtp_mode":mode,"draft_tokens":depth})
     };
-    for (arch, depth, mapping) in [
-        (mtp("index_share", 5), 5, "glm52_speculative_index_share"),
-        (mtp("full_index", 5), 5, "glm52_speculative_full_index"),
-        (mtp("index_share", 1), 1, "glm52_speculative_single_draft"),
+    for (arch, depth) in [
+        (mtp("index_share", 5), 5),
+        (mtp("full_index", 5), 5),
+        (mtp("index_share", 1), 1),
         (
             json!({"type":"glm53_vllm_nvfp4_dsa_moe_dflash2",
                 "model_config":"model/config/glm52_nvfp4.json",
                 "draft_tokens":7, "draft_sliding_window":2048}),
             7,
-            "glm53_vllm_nvfp4_dsa_moe_dflash2",
         ),
         // Qwen3.8-Flash-Next: the preset omits draft_tokens, which the simulator
         // and the floors both resolve to the arch default of 3.
@@ -46,13 +40,11 @@ async fn speculative_exact_iteration_handoff_reconciles_r6_r7() {
             json!({"type":"qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative",
                 "model_config":"model/config/qwen3_8_flash_next_nvfp4.json"}),
             3,
-            "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative_unified",
         ),
         (
             json!({"type":"qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative",
                 "model_config":"model/config/qwen3_8_flash_next_nvfp4.json", "draft_tokens":1}),
             1,
-            "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative_single_draft_unified",
         ),
     ] {
         let dir = tempfile::tempdir_in(&logs).unwrap();
@@ -103,25 +95,11 @@ async fn speculative_exact_iteration_handoff_reconciles_r6_r7() {
         let label = floors::compute_iteration_label(&ctx, dir.path(), "main", 0, 7, 1)
             .await
             .unwrap();
-        let map: Value = serde_json::from_slice(
-            &std::fs::read(repo.join(format!("model/work/location_maps/{mapping}.json"))).unwrap(),
-        )
-        .unwrap();
-        let locations: Vec<_> = map["locations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| KernelLocation {
-                name: row["location"].as_str().unwrap().into(),
-                kind: "single_gemm".into(),
-                is_communication: false,
-            })
-            .collect();
-        let catalog = LocationCatalog::load(repo, dir.path()).unwrap();
+        let (catalog, locations) = LocationCatalog::one_location_per_row("main", &label);
         let (_, gpu) = spec::load_gpu_spec(repo, "NVIDIA B200").unwrap();
         for gpu_count in [4.0, 8.0] {
             let mut ladder = ladder::KernelLadder::worker("main", 0, &BaseRungs::default(), vec![]);
-            let attribution = catalog
+            catalog
                 .attribute_ladder(
                     "main",
                     0,
@@ -133,7 +111,6 @@ async fn speculative_exact_iteration_handoff_reconciles_r6_r7() {
                     ladder::NecessaryWorkPolicy::BatchLocked,
                 )
                 .unwrap();
-            assert_eq!(attribution.mapping_id, map["mapping_id"].as_str().unwrap());
             assert!(
                 (ladder.rungs.segmented_necessary.unwrap() - label.floors.segmented).abs() < 1e-12
             );

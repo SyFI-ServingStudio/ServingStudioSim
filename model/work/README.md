@@ -31,34 +31,42 @@ label.work_efficiency(achieved_flops)           # F_min / achieved ∈ (0, 1]
 For fixed-batch per-location attribution, `segments` are stable semantic work
 rows, not simulator shapes. Causal GQA emits separate `attn.prefill` and
 `attn.decode` rows plus `kv_cache_append`; the latter counts compulsory K/V
-cache writes that remain even when adjacent leaves fuse. Versioned files under
-`location_maps/` map these semantic rows to location names. A map
-must consume every semantic row exactly once and explicitly list every
-non-communication location. An empty semantic list means that location has zero
-minimum under the cross-leaf-fusion convention. The mapping never derives
-minimum work from simulator shapes.
+cache writes that remain even when adjacent leaves fuse.
 
-The simulator names a slot by the call that recorded it (`unified.kda.in_proj`),
-while a location's name also carries the layer kind (`unified.kda_moe.kda.in_proj`).
-The run's manifest states which checkpoint layers each slot prices (`slot_origins`).
-The analyzer joins the two (`analyzer/rust/src/optimality/call_locations.rs`): a slot
-belongs to the location whose name ends in its call and whose semantic rows cover its
-layers. Locations that are priced as one slot become one, `a + b`, with the rows of
-both.
+`location_maps/<family>.json` maps the semantic rows to the calls of the family's
+programs. One file covers every variant of the family (rank counts, precisions,
+pipeline stages, draft depths):
 
-`call_names/<family>.json` lists only the calls whose name differs from the
-location's; an arch type without a file has none. A call may list several endings: its
-layers choose among the locations, and a call outside the layers stands for all of
-them, which then become one. A stack should declare its `layers`. A call that no
-location fits, or a location with semantic rows that no call reaches, leaves the worker
-without attribution and with the reason in `caveats`. `tests/test_unison_simulation.py`
-checks the ladder and the work per row, and lists the deployments no map covers.
+```json
+{
+  "schema_version": 2,
+  "mapping_id": "llama3",
+  "arch_types": ["llama3_dense", "llama3_dense_tp"],
+  "locations": [
+    {"calls": ["qkv_proj"], "semantics": ["qkv"]}
+  ],
+  "no_work": ["activation"]
+}
+```
 
-One arch type needs one map. `glm52_vllm_dsa_moe_unified.json` (166 locations)
-and `glm52_vllm_nvfp4_dsa_moe_unified.json` (114) share all 82 semantic rows.
-Their different precision and decompositions split the same necessary work into
-different leaves; quantize, gather, and fill leaves have zero minimum, while
-communication leaves never appear in a map.
+- `calls` are slot names without the model's: `<call>` or `<call>.<leaf>`. A location
+  with several calls sums their time: they share its rows, or are alternatives.
+- The same call may be in several locations. A slot's manifest states which checkpoint
+  layers it prices (`slot_origins`), and the slot belongs to the location whose rows are
+  in those layers. A row's layers are its stack's (`LayerStack.layers`), so a stack
+  should declare them. If pricing folds layers of two stacks into one slot, one location
+  holds the rows of both.
+- `no_work` lists the calls with zero minimum under the cross-leaf-fusion convention.
+  Communication leaves never appear in a map.
+- `"optional": true` marks rows that only some deployments of the family have (the
+  recurrent index rows of GLM-5.2's `mtp_mode: full_index`).
+
+The analyzer joins the map, the origins and the layers
+(`analyzer/rust/src/optimality/call_locations.rs`). A worker stays without attribution,
+with the reason in `caveats`, if a call has no location and is not in `no_work`, if a row
+has a layer that no call reaches, if a row of the label is not consumed exactly once, or
+if not exactly one map of the arch type fits. The mapping never derives minimum work from
+simulator shapes. `tests/test_unison_simulation.py` lists the deployments no map covers.
 
 Learned normalization scales are compulsory model weights and therefore remain
 in the minimum at their norm locations. Only the intermediate norm/activation
@@ -256,11 +264,11 @@ sigmoid `noaux_tc` with an FP32 selection bias). The FP8 config's `ignored_layer
 routed experts as E2M1 plus one E8M0 scale per 32 weights, multiplied by BF16
 activations; the router and `lm_head` are BF16 in the checkpoint though unlisted.
 Text-path parameters reconcile exactly with the safetensors headers (308,778,780,864).
-`mimo_v2_vllm_fp8_swa_moe_tp4_ep4_unified.json` maps it onto the TP4 = EP4 deployment. Its
-RMSNorms run only inside the fused all-reduce leaves (communication), so each learned
-scale sits at the GEMM its output feeds (input norm -> `qkv_proj.gemm`, post-attention
-norm -> dense `gate_up` / MoE `router`, final norm -> `lm_head`); the sinks join the
-attention row and the FP32 selection bias the rank-0 routed leaf.
+`location_maps/mimo_v2.json` maps it. Its RMSNorms run only inside the fused all-reduce
+leaves (communication), so each learned scale sits at the GEMM its output feeds (input
+norm -> `qkv_proj.gemm`, post-attention norm -> dense `gate_up` / MoE `router`, final
+norm -> `lm_head`); the sinks join the attention row and the FP32 selection bias the
+routed leaf.
 
 Qwen3.8-Flash-Next (`Qwen4ExpForConditionalGeneration`, text decoder only) interleaves
 36 Gated DeltaNet and 12 QSA layers over a 4-stream gated low-rank hyper-connection
@@ -277,10 +285,8 @@ history per request. Every layer is a 512-expert top-10
 MoE with a sigmoid-gated shared expert (NVFP4 experts); the staged MTP layer has
 FP8 128-block experts and shares the target's embedding and `lm_head`. Parameters
 reconcile exactly with the safetensors header (176,943,899,520 body,
-2,607,150,848 MTP). `qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative_unified.json`
-(340 locations) maps `draft_tokens >= 2`;
-`qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative_single_draft_unified.json` (286) maps
-`draft_tokens = 1`, which compiles no recurrent MTP pass.
+2,607,150,848 MTP). `location_maps/qwen4_exp.json` maps every draft depth;
+`draft_tokens = 1` runs no recurrent MTP pass, so its rows are left out.
 
 MiniMax-M4 (`MiniMaxM4ForCausalLM`, from the released definition; no checkpoint) is
 one first dense layer, three more dense layers and 64 MoE layers, all on MSA2
@@ -291,15 +297,16 @@ not linear in the KV total, so every M4 model logs per-request decode KV lengths
 speculative deployment run at `draft_tokens: 0` is labelled as a plain causal LM. The
 pooling row is split by phase (`index_pool.prefill` / `.decode`). Under
 `moe_path: mega_moe` the routed leaf also runs the shared expert, so `floors.py`
-takes the shared rows' work from that leaf's R5 too (`_MEGA_MOE_SHARED_ARCHS`)
-instead of counting it twice. Maps cover the shipped knob set (fused attention
-prologue, `nvfp4_shared_expert: best`): `minimax_m4_{tp,dp}_attn_ep_moe_dspark.json`
-(DSpark, draft locations included) and `..._target.json` (`draft_tokens: 0`) per
-attention layout, and `minimax_m4_pp.json` for the PP stages. The fused prologue
+takes the shared rows' work from that leaf's R5 too (`_MEGA_MOE_SHARED_ARCHS`) instead
+of counting it twice. Maps cover `nvfp4_shared_expert: best`: `minimax_m4.json` for the
+TP, DP and owner attention layouts and the PP stages,
+`minimax_m4_separate_prologue.json` for `attention_prologue: separate`, whose indexer
+pools and stores its own keys, and `minimax_m4_cp_prefill.json` for context-parallel
+prefill, whose attention and indexer run both phases in one call. The fused prologue
 location carries the QK norms, the KV append and the whole pooled index-key path.
 Where the simulator charges the faster of two leaves per step (the fused prefill
 and decode indexers, the fused-shared MegaMoE launch under `best`), the rows sit at
-the unfused leaf and the alternative maps to `[]`, so the per-kernel view of a step
+the unfused leaf and the alternative is in `no_work`, so the per-kernel view of a step
 that ran the other one shows the work beside it; worker and pool totals are
 unaffected. A `best` step that runs the separate shared GEMMs prices its routed
 leaf without the shared expert, so that step's floors omit the shared expert's work
@@ -341,7 +348,7 @@ top). Ceiling throughput is reported from the segmented bound.
 
 For a mapped CostTree, the per-location segmented floor is recomputed after
 semantic rows are assigned: each location first sums its minimum FLOPs/bytes and
-then applies its own `max(FLOPs/peak, bytes/bandwidth)`. Llama's v1 mapping is
+then applies its own `max(FLOPs/peak, bytes/bandwidth)`. Llama's mapping is
 one-to-one for non-zero semantic rows, so this reconciles exactly with the
 semantic segmented lower bound.
 
@@ -383,7 +390,7 @@ Sparse top-k saturation is applied per interaction, before aggregation. Geometry
 histograms preserve multiplicity without expanding whole-run request lists.
 The ordinary scalar affine shortcut is not applied to these staged workloads.
 
-The index-share, full-index, and single-draft location maps cover TP4 and TP8.
+`location_maps/glm52.json` covers both index modes and every draft depth.
 Weights follow the accountant's existing read-once lower-bound convention;
 serial dependence alone does not prove that a shared weight must leave cache
 and be fetched again. Kernel timing and CostTree approximations never determine
@@ -418,7 +425,7 @@ and `speculative.py` builds three stages from the same geometry:
 The draft's embedding (the target's table) and its convolution, norm, RoPE,
 top-k and selector-walk math carry no row, by the same conventions as above.
 Every scheduled request drafts, prefilling or verifying. The simulator prices
-no separate draft final norm, so `glm53_vllm_nvfp4_dsa_moe_dflash2.json` maps
+no separate draft final norm, so `location_maps/glm52.json` maps
 that learned scale to the selector's `lm_head` location it feeds.
 
 ### DSpark proposer
