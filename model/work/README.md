@@ -43,9 +43,13 @@ A worker recorded by the Unison DSL names its slots by call, not by layer kind
 prices (`slot_origins`). The analyzer finds such a slot's location by the end of the
 location's name and by the layers of the location's semantic rows, then uses the same
 map (`analyzer/rust/src/optimality/call_locations.rs`). `call_names/<family>.json`
-lists only the calls whose name differs from the location's. A stack should therefore
-declare its `layers`. A call that no location fits, or a location that no call
-reaches, leaves the worker without attribution and with the reason in `caveats`.
+lists only the calls whose name differs from the location's; an arch type without a
+file has none. A call may list several endings: its layers choose among the locations,
+and a call outside the layers stands for all of them, which then become one. A stack
+should declare its `layers`. A call that no location fits, or a location with semantic
+rows that no call reaches, leaves the worker without attribution and with the reason in
+`caveats`. `tests/test_unison_simulation.py` holds both builds of a deployment to the
+same ladder and the same work per row, and lists the deployments no map covers.
 
 One arch type needs one map. `glm52_vllm_dsa_moe_unified.json` (166 locations)
 and `glm52_vllm_nvfp4_dsa_moe_unified.json` (114) share all 82 semantic rows.

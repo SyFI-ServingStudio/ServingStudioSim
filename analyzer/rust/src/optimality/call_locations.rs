@@ -11,13 +11,15 @@
 //!
 //! - The longest call a location ends in owns it.
 //! - A call the recording spells differently is translated by
-//!   `model/work/call_names/*.json`, once per model family.
+//!   `model/work/call_names/*.json`, once per model family. A call outside the
+//!   layers that is spelled several ways stands for all those locations, and they
+//!   become one like the merged ones below.
 //! - Pricing may fold layers the map keeps apart, and the map may keep apart layers
 //!   the model definition does not. The slot's time cannot be divided between those
 //!   locations, so they become one: `a + b`, with the semantic rows of both.
 //! - The join must be total: a slot without a location (a location with no semantic
-//!   rows is one), a location no call reaches, or a layer of a row no call covers
-//!   leaves the worker unattributed.
+//!   rows is one), a location with rows no call reaches, or a layer of a row no call
+//!   covers leaves the worker unattributed.
 //!
 //! A manifest without origins is untouched.
 
@@ -53,8 +55,30 @@ impl CallMaps {
 struct CallNames {
     arch_types: Vec<String>,
     /// `<call>[.<leaf>]` -> the end of the location's name.
-    calls: BTreeMap<String, String>,
+    calls: BTreeMap<String, Endings>,
 }
+
+/// Several endings: the maps of one family name the call differently, or a call outside
+/// the layers does the work of several locations (SGLang's first input norm: every
+/// later one is computed by the layer before). Such a call makes them one location.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Endings {
+    One(String),
+    Several(Vec<String>),
+}
+
+impl Endings {
+    fn as_slice(&self) -> &[String] {
+        match self {
+            Endings::One(ending) => std::slice::from_ref(ending),
+            Endings::Several(endings) => endings,
+        }
+    }
+}
+
+/// The endings of each call that is spelled differently.
+type CallEndings<'a> = BTreeMap<&'a str, &'a [String]>;
 
 /// One priced, non-communication slot.
 struct Slot<'a> {
@@ -62,6 +86,8 @@ struct Slot<'a> {
     /// `<call>[.<leaf>]`: the name without the model's.
     call: &'a str,
     layers: &'a [u32],
+    /// It stands for every location it could belong to ([`Endings::Several`]).
+    takes_all: bool,
 }
 
 /// What a location's semantic rows cover.
@@ -119,7 +145,7 @@ pub(super) fn name_call_locations(
                     .iter()
                     .filter(|names| names.arch_types.iter().any(|name| name == arch_type))
                     .flat_map(|names| &names.calls)
-                    .map(|(call, location)| (call.as_str(), location.as_str()))
+                    .map(|(call, endings)| (call.as_str(), endings.as_slice()))
                     .collect();
                 join_doc(doc, arch_type, &maps, &calls, stacks)
             })()
@@ -136,7 +162,7 @@ fn join_doc(
     doc: &mut ManifestDoc,
     arch_type: &str,
     maps: &[&LocationMap],
-    calls: &BTreeMap<&str, &str>,
+    calls: &CallEndings,
     stacks: &[LayerStack],
 ) -> Result<LocationMap> {
     let stage = manifest_stage(doc)?;
@@ -164,6 +190,10 @@ fn join_doc(
                 name: &leaf.name,
                 call: &leaf.name[start + 1..],
                 layers: &origin.layers,
+                takes_all: origin.layers.is_empty()
+                    && calls
+                        .get(&leaf.name[start + 1..])
+                        .is_some_and(|endings| endings.len() > 1),
             });
             positions.push((section_index, slot_index));
         }
@@ -229,7 +259,7 @@ fn rows_by_slot<'a>(
 fn join_map(
     map: &LocationMap,
     slots: &[Slot],
-    calls: &BTreeMap<&str, &str>,
+    calls: &CallEndings,
     stacks: &[LayerStack],
     stage: Option<PipelineStage>,
 ) -> Result<(Vec<String>, LocationMap)> {
@@ -245,8 +275,13 @@ fn join_map(
             .flat_map(|rule| &rule.semantics)
             .any(|row| owns(stack, row))
     };
-    for stack in stacks.iter().filter(|stack| !has_rows(stack)) {
-        problems.insert(format!("it has no row of {:?}", stack.tag));
+    for stack in stacks {
+        let idle = stack.layers.as_ref().is_some_and(Vec::is_empty);
+        match (idle, has_rows(&stack)) {
+            (true, true) => problems.insert(format!("it has rows of the idle {:?}", stack.tag)),
+            (false, false) => problems.insert(format!("it has no row of {:?}", stack.tag)),
+            _ => false,
+        };
     }
     // Each rule's merged location, by the first rule of it.
     let mut merged: Vec<usize> = (0..rules.len()).collect();
@@ -314,6 +349,9 @@ fn join_map(
             // against the rows the stage's label owns (`validate_mapping`).
             (None, None) if stage.is_some() => {}
             (None, Some(owned)) if stage.is_some() && owned.is_empty() => {}
+            // It has no necessary work to lose: an alternative this deployment does not
+            // run, or one the recording gives the same call as its counterpart.
+            (None, _) if rule.semantics.is_empty() => {}
             (None, _) => {
                 problems.insert(format!("no call reaches {:?}", rule.location));
             }
@@ -364,23 +402,31 @@ fn candidates_by_slot(
     slots: &[Slot],
     rules: &[LocationRule],
     reaches: &[Reach],
-    calls: &BTreeMap<&str, &str>,
+    calls: &CallEndings,
 ) -> Vec<Vec<usize>> {
-    let endings: Vec<&str> = slots
+    let endings: Vec<Vec<&str>> = slots
         .iter()
-        .map(|slot| calls.get(slot.call).copied().unwrap_or(slot.call))
+        .map(|slot| match calls.get(slot.call) {
+            Some(endings) => endings.iter().map(String::as_str).collect(),
+            None => vec![slot.call],
+        })
         .collect();
     let mut out = vec![Vec::new(); slots.len()];
     for (rule, reach) in reaches.iter().enumerate() {
         let location = rules[rule].location.as_str();
-        let named: Vec<usize> = (0..slots.len())
-            .filter(|&slot| {
-                let group = location.strip_suffix(endings[slot]);
-                group.is_some_and(|group| group.is_empty() || group.ends_with('.'))
+        let ends_in = |ending: &&str| {
+            let group = location.strip_suffix(ending);
+            group.is_some_and(|group| group.is_empty() || group.ends_with('.'))
+        };
+        // Each slot the location could be named by, with the length of its ending.
+        let named: Vec<(usize, usize)> = (0..slots.len())
+            .filter_map(|slot| {
+                let ending = endings[slot].iter().copied().find(ends_in)?;
+                Some((slot, ending.len()))
             })
             .collect();
-        let shares_layer = |slot: &&usize| {
-            let layers = slots[**slot].layers;
+        let shares_layer = |slot: usize| {
+            let layers = slots[slot].layers;
             layers.is_empty()
                 || reach
                     .layers
@@ -389,11 +435,11 @@ fn candidates_by_slot(
         };
         let longest = named
             .iter()
-            .filter(shares_layer)
-            .map(|&slot| endings[slot].len())
+            .filter(|(slot, _)| shares_layer(*slot))
+            .map(|(_, length)| *length)
             .max();
-        for slot in named {
-            if longest.is_none_or(|longest| endings[slot].len() >= longest) {
+        for (slot, length) in named {
+            if longest.is_none_or(|longest| length >= longest) {
                 out[slot].push(rule);
             }
         }
@@ -411,6 +457,9 @@ fn targets(
 ) -> Result<Vec<usize>> {
     if candidates.is_empty() {
         bail!("call {:?} has no location", slot.call);
+    }
+    if slot.takes_all {
+        return Ok(candidates.to_vec());
     }
     let layers: BTreeSet<u32> = slot.layers.iter().copied().collect();
     let layers_of = |index: &usize| reaches[*index].layers.as_ref();

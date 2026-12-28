@@ -194,6 +194,8 @@ When the section is omitted it must resolve unambiguously. `--label` matches
 the node label exactly; `section::label` qualifies a label whose text occurs in
 more than one section. Supplying both flags is allowed only when they resolve
 to the same node. No-match and ambiguous selectors are errors.
+A Unison run labels every layer `layer` (or `micro_batch`), so select its layers by
+`--path`.
 
 The command recursively includes every descendant leaf, including leaves below
 `Scale` nodes, and writes only

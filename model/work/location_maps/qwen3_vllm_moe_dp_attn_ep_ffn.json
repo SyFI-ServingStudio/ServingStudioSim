@@ -12,7 +12,6 @@
     {"location": "unified.attn_block.attn.decode", "semantics": ["attn.decode"]},
     {"location": "unified.attn_block.o_proj.input_quant", "semantics": []},
     {"location": "unified.attn_block.o_proj.gemm", "semantics": ["o"]},
-    {"location": "unified.attn_block.tp_allreduce_residual_norm", "semantics": []},
     {"location": "unified.attn_block.tp_allreduce_fallback_norm", "semantics": []},
     {"location": "unified.moe_router.router_gemm.input_quant", "semantics": []},
     {"location": "unified.moe_router.router_gemm.gemm", "semantics": ["router"]},
@@ -22,7 +21,6 @@
     {"location": "unified.moe_expert_compute.down.input_quant", "semantics": []},
     {"location": "unified.moe_expert_compute.down.gemm", "semantics": ["expert_down"]},
     {"location": "unified.moe_finalize", "semantics": []},
-    {"location": "unified.moe_combine_allreduce_residual_norm", "semantics": []},
     {"location": "unified.lm_head.gemm", "semantics": ["lm_head"]},
     {"location": "unified.final_norm", "semantics": []},
     {"location": "unified.lm_head.input_quant", "semantics": []}

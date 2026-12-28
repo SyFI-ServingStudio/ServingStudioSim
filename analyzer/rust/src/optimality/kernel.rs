@@ -56,7 +56,10 @@ pub(super) fn kernel_levels_json(
     routing_imbalance_by_location: &[f64],
 ) -> Vec<Value> {
     let mut location_indices: Vec<usize> = (0..kernel_locations.len())
-        .filter(|&location_index| kernel_rungs_by_location[location_index][0] > 0.0)
+        .filter(|&location_index| {
+            let rungs = &kernel_rungs_by_location[location_index];
+            rungs.iter().any(|&value| value > 0.0)
+        })
         .collect();
     location_indices.sort_by(|&left, &right| {
         kernel_rungs_by_location[right][0].total_cmp(&kernel_rungs_by_location[left][0])
@@ -81,7 +84,7 @@ pub(super) fn kernel_levels_json(
             other_routing_imbalance += routing_imbalance_by_location[location_index];
         }
     }
-    if other_rungs[0] > 0.0 {
+    if other_rungs.iter().any(|&value| value > 0.0) {
         kernel_entries.push(kernel_entry_json(
             "other",
             "other",
@@ -200,7 +203,9 @@ pub(super) fn worker_kernel_ladders(
                     let cell = sampled_rungs_by_location_worker
                         .get(&(location_index as u32, worker_index))?;
                     let anchored_rungs = cell.rungs_ms.map(|value| value * anchor_factor);
-                    (anchored_rungs[0] > 0.0).then_some((
+                    // A leaf off the critical path at R2 can be on it at a lower rung,
+                    // where another stream is the slowest.
+                    anchored_rungs.iter().any(|&value| value > 0.0).then_some((
                         location_index,
                         anchored_rungs,
                         cell.routed_ms.scaled(anchor_factor),
@@ -269,7 +274,7 @@ pub(super) fn aggregate_kernel_ladders(
 
 #[cfg(test)]
 mod tests {
-    use super::kernel_entry_json;
+    use super::{kernel_entry_json, kernel_levels_json, KernelLocation};
 
     /// A routed leaf's `real` stays the balanced reference and gains the time
     /// it was priced at; any other leaf's entry carries neither field.
@@ -283,5 +288,22 @@ mod tests {
         let plain = kernel_entry_json("attn", "attn", false, &rungs, 0.0);
         assert!(plain.get("routing_imbalance").is_none());
         assert!(plain.get("observed_gpu_s").is_none());
+    }
+
+    /// A stream that is not the slowest at R2 can be the slowest at a lower rung.
+    #[test]
+    fn a_kernel_off_the_critical_path_at_r2_keeps_its_lower_rungs() {
+        let rungs = [
+            [2000.0, 1000.0, 1000.0, 1000.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 800.0],
+        ];
+        let locations = ["shared", "routed"].map(|name| KernelLocation {
+            name: name.to_string(),
+            kind: "gemm".to_string(),
+            is_communication: false,
+        });
+        let entries = kernel_levels_json(&locations, &rungs, &[0.0, 0.0]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1]["buckets"]["hardware_optimal"], 0.8);
     }
 }

@@ -44,6 +44,8 @@
     "moe.shared_experts.down": "moe.shared_expert.down_proj",
     "moe.routed_input_quant": "moe.routed_experts.input_quant",
     "moe.routed_experts": "moe.routed_experts.fused_moe",
+    "moe.routed_experts.gate_up": "moe.routed_experts.gate_up.gemm",
+    "moe.routed_experts.down": "moe.routed_experts.down.gemm",
     "final_norm": "main.final_residual_rms_norm",
     "mtp.token_embedding": "prelude.token_embedding",
     "mtp.position_zero_mask": "prelude.position_zero_mask",

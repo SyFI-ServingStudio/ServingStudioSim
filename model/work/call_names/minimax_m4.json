@@ -7,7 +7,17 @@
     "minimax_m4_tp_attn_ep_moe_dspark"
   ],
   "calls": {
-    "prologue": "attn.qk_norm_rope_fp8_kv_write_pooled_index",
+    "kv_index_proj": [
+      "attn.kv_index_proj",
+      "attn.owner_proj"
+    ],
+    "prologue": [
+      "attn.qk_norm_rope_fp8_kv_write_pooled_index",
+      "attn.qk_norm_rope_kv_write"
+    ],
+    "index_key_compress": "attn.indexer.k_compress",
+    "index_key_compress_decode": "attn.indexer.k_compress_decode",
+    "index_key_store": "attn.indexer.k_store",
     "indexer_prefill": "attn.indexer.prefill_fused",
     "indexer_decode.official": "attn.indexer.decode_fused",
     "indexer_decode.persistent": "attn.indexer.decode_stream"

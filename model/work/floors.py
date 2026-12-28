@@ -1742,8 +1742,9 @@ def layer_stacks(log_dir: Path, pools: list[str]) -> dict[str, dict]:
     A row is named ``<stack tag>.<row>``; ``layers`` are that stack's checkpoint
     layers. An MTP proposer's pass ``p`` counts as layer ``num_layers + p``, the number
     a recording gives it. ``layers`` is null for a stack that names none: another
-    proposer's, or a model's that does not declare them. A stage the deployment never
-    runs (recurrent passes at one draft token) is left out.
+    proposer's, or a model's that does not declare them. It is empty for a stage the
+    deployment never runs (recurrent passes at one draft token): a map with its rows is
+    another deployment's.
     """
     from .speculative import DRAFT_FIRST_STAGE, DRAFT_RECURRENT_STAGE
 
@@ -1759,8 +1760,11 @@ def layer_stacks(log_dir: Path, pools: list[str]) -> dict[str, dict]:
             for stack in model.layers:
                 staged = stack.stage is not None
                 layers = list(stage_layers.get(stack.stage, stack.layers))
+                if not stack.tag:
+                    continue
                 idle = stack.stage in stage_layers and not layers
-                if not stack.tag or idle or (staged and not _runs_speculatively(spec)):
+                if idle or (staged and not _runs_speculatively(spec)):
+                    stacks.append({"tag": stack.tag, "staged": staged, "layers": []})
                     continue
                 stacks.append({"tag": stack.tag, "staged": staged, "layers": layers or None})
             out[pool_tag] = {"stacks": stacks}

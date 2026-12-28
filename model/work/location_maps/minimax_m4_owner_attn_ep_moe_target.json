@@ -297,6 +297,14 @@
       ]
     },
     {
+      "location": "unified.epilogue.batch_sharded_all_to_all",
+      "semantics": []
+    },
+    {
+      "location": "unified.epilogue.batch_sharded_gather",
+      "semantics": []
+    },
+    {
       "location": "unified.epilogue.batch_sharded_sample",
       "semantics": []
     }

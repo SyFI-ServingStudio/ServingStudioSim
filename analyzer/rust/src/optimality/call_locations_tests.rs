@@ -96,17 +96,25 @@ fn join(
     map: &LocationMap,
     calls: &[(&str, &str, &[u32])],
 ) -> Result<(Vec<String>, LocationMap), String> {
-    join_labeled("unified [forward]", map, calls)
+    join_labeled("unified [forward]", map, calls, &[])
 }
 
 fn join_labeled(
     label: &str,
     map: &LocationMap,
     calls: &[(&str, &str, &[u32])],
+    spelled: &[(&str, &[&str])],
 ) -> Result<(Vec<String>, LocationMap), String> {
+    let spelled: BTreeMap<&str, Vec<String>> = spelled
+        .iter()
+        .map(|(call, endings)| (*call, endings.iter().map(|name| name.to_string()).collect()))
+        .collect();
+    let spelled = spelled
+        .iter()
+        .map(|(call, endings)| (*call, endings.as_slice()));
     let mut doc = doc(label, calls);
     let before = doc.clone();
-    match join_doc(&mut doc, "test", &[map], &BTreeMap::new(), &stacks(map)) {
+    match join_doc(&mut doc, "test", &[map], &spelled.collect(), &stacks(map)) {
         Ok(joined) => {
             let slots = &doc.sections[0].manifest.slots;
             Ok((slots.iter().map(|slot| slot.name.clone()).collect(), joined))
@@ -196,6 +204,55 @@ fn a_lost_call_or_layer_fails() {
         join(&norms(), &[dense, ("norm", "", &[2, 3, 4, 5]), head]),
         "no location in layers [5]",
     );
+}
+
+/// Its layers choose among the locations a call may be named by; a call outside the layers
+/// stands for all of them.
+#[test]
+fn a_call_spelled_several_ways() {
+    let rules = map(&[
+        ("unified.dense.input_norm", &["dense.input_norm"]),
+        ("unified.moe.input_norm", &["moe.input_norm"]),
+        ("unified.final_norm", &["final_norm"]),
+    ]);
+    let calls: &[(&str, &str, &[u32])] = &[("first", "", &[]), ("next", "", &[0, 1])];
+    let calls = &[calls, &[("next", "", &[2, 3, 4])]].concat();
+    let join = |spelled| join_labeled("unified [forward]", &rules, calls, spelled);
+    let every = "unified.dense.input_norm + unified.moe.input_norm + unified.final_norm";
+    let (names, joined) = join(&[
+        ("first", &["input_norm", "final_norm"]),
+        ("next", &["input_norm"]),
+    ])
+    .unwrap();
+    assert_eq!(names, [every; 3]);
+    assert_eq!(rows(&joined, every).len(), 3);
+
+    let (names, _) = join(&[
+        ("first", &["final_norm"]),
+        ("next", &["other_norm", "input_norm"]),
+    ])
+    .unwrap();
+    assert_eq!(
+        names,
+        [
+            "unified.final_norm",
+            "unified.dense.input_norm",
+            "unified.moe.input_norm"
+        ]
+    );
+}
+
+/// A hand-written arch lists an alternative apart (the same kernels off the auxiliary
+/// stream); the recording has no other name for it, or does not run it.
+#[test]
+fn an_unreached_location_without_rows_is_dropped() {
+    let rules = map(&[
+        ("unified.dense.norm", &["dense.norm"]),
+        ("unified.dense.serial.norm", &[]),
+    ]);
+    let (names, joined) = join(&rules, &[("dense.norm", "", &[0, 1])]).unwrap();
+    assert_eq!(names, ["unified.dense.norm"]);
+    assert_eq!(joined.locations.len(), 1);
 }
 
 /// An empty row states that a kernel does no necessary work; a kernel no row names is an
@@ -347,6 +404,25 @@ fn a_map_without_the_rows_of_a_stack_does_not_fit() {
     );
 }
 
+/// Nor is a map written for more passes the map of a run with one.
+#[test]
+fn a_map_with_the_rows_of_an_idle_stack_does_not_fit() {
+    let several = map(&[
+        ("unified.draft.step_0.down", &["draft_first.down"]),
+        ("unified.draft.recurrent.down", &["draft_next.down"]),
+    ]);
+    let run = [
+        stack("draft_first", Some(&[5])),
+        stack("draft_next", Some(&[])),
+    ];
+    let mut doc = doc("unified [forward]", &[("down", "", &[5])]);
+    let error = join_doc(&mut doc, "test", &[&several], &BTreeMap::new(), &run).unwrap_err();
+    assert!(
+        format!("{error}").contains("rows of the idle \"draft_next\""),
+        "{error}"
+    );
+}
+
 /// The target's and the proposer's calls may share a name: layers past the decoder's
 /// are the proposer's.
 #[test]
@@ -379,11 +455,11 @@ fn proposer_calls_match_by_name_alone() {
 fn a_pipeline_stage_answers_for_its_own_layers() {
     let label = "unified pipeline stage 1 of 2 [layers 3..5]";
     let head: (&str, &str, &[u32]) = ("head", "", &[]);
-    let (names, map) = join_labeled(label, &norms(), &[("norm", "", &[3, 4]), head]).unwrap();
+    let (names, map) = join_labeled(label, &norms(), &[("norm", "", &[3, 4]), head], &[]).unwrap();
     assert_eq!(names, ["unified.moe.norm", "unified.head"]);
     assert_eq!(map.locations.len(), 2);
     assert_fails(
-        join_labeled(label, &norms(), &[("norm", "", &[4]), head]),
+        join_labeled(label, &norms(), &[("norm", "", &[4]), head], &[]),
         "in layers [3]",
     );
 }

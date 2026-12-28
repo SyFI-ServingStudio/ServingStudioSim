@@ -151,7 +151,7 @@ pub(super) struct LayerStack {
     /// Not decoder layers: a speculative proposer's.
     pub(super) staged: bool,
     /// Its layers, when the model definition names them; an MTP pass counts as one past
-    /// the decoder's.
+    /// the decoder's. Empty for a stack this deployment never runs.
     pub(super) layers: Option<Vec<u32>>,
 }
 

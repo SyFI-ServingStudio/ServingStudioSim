@@ -2993,6 +2993,9 @@ mod work_map_tests {
             .unwrap()
             .iter()
             .map(|row| row["location"].as_str().unwrap().to_string())
+            // The analyzer goes by kind: the epilogue's collectives are elementwise
+            // kernels, which the maps of the TP layouts list.
+            .filter(|name| !COMMUNICATION.iter().any(|c| name.ends_with(c)))
             .collect()
     }
 

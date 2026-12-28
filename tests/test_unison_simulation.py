@@ -2,7 +2,8 @@
 
 ``arch.unison`` only changes how an iteration is priced, so the hand-written and
 the Unison run must schedule alike: the same iterations, and the same time for
-every request up to the float order of the per-iteration sums.
+every request up to the float order of the per-iteration sums. The analyzer must
+give both the same optimality ladder, and attribute both to the same semantic rows.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import copy
 import csv
 import json
 import subprocess
+from datetime import datetime
 from functools import cache
 from pathlib import Path
 
@@ -19,7 +21,14 @@ import pytest
 import yaml
 
 from launcher.__main__ import expand_preset
-from launcher.exec import REPO_ROOT, _build_subprocess_env, binary_path
+from launcher.exec import (
+    REPO_ROOT,
+    _build_subprocess_env,
+    analyzer_binary_path,
+    binary_path,
+    cargo_build,
+)
+from launcher.metadata import save_params_json
 from launcher.schema import build_cli_command
 from launcher.schema.loader import Registry, schema_from_dict
 from public_api import preset as public_preset
@@ -90,6 +99,7 @@ TRACKED = [
     "minimax_m4_study/prefill/v31w300_dp8.yaml",
     "minimax_m4_study/prefill/v31w300_pp2dp4.yaml",
     "minimax_m4_study/decode/v31_owner_g8_k7.yaml",
+    "minimax_m4_study/decode/v31_dcp8_batch_k7.yaml",
     "minimax_m4_study/decode/v31_tp8_k7.yaml",
     "minimax_m4_study/decode_official/v31_dcp8_k7.yaml",
     "minimax_m4_study/decode_official/v31_tp7_batch_k7.yaml",
@@ -371,7 +381,10 @@ def _config(deployment: dict, directory: Path, unison: bool) -> dict:
     speculative = any("speculative" in group["worker"]["type"] for group in groups)
     trace = directory / "trace.csv"
     # These graphs run no prefill chunk.
-    decode_only = any("official" in group["arch"]["type"] for group in groups)
+    decode_only = any(
+        "official" in group["arch"]["type"] or group["arch"].get("attention_placement") == "dcp"
+        for group in groups
+    )
     _write_trace(trace, speculative, decode_only)
     tree["workload"] = {
         "trace_files": [str(trace)],
@@ -398,7 +411,10 @@ def _run(tree: dict, directory: Path, unison: bool) -> Path:
     config = _config(tree, directory, unison)
     result = _simulator(config, directory, "run")
     assert result.returncode == 0, result.stderr[-4000:]
-    return Path(config["io"]["log_dir"])
+    log_dir = Path(config["io"]["log_dir"])
+    # The deployment as the launcher records it, which the analyzer reads.
+    save_params_json(log_dir, config, datetime.now())
+    return log_dir
 
 
 def _iterations(run: Path) -> dict[str, int]:
@@ -407,8 +423,134 @@ def _iterations(run: Path) -> dict[str, int]:
     return {log.stem: pq.read_metadata(log).num_rows for log in logs}
 
 
+# Cases whose workers no location map covers, hand-written or Unison: all of them, or
+# the pools named. Every other Unison worker must be attributed.
+UNATTRIBUTED: dict[str, tuple[str, ...]] = {
+    **dict.fromkeys(
+        [
+            *(name for name in PUBLIC if name.startswith("DeepSeek-")),
+            "Kimi-K3.1-Pro-NVFP4/kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark_speculative",
+            GLM53_FLASH_DESIGN,
+            GLM53_FLASH_FORK,
+            "Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_hp_unified",
+            "Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_hp_unified",
+            "afd_smoke.yaml",
+            "afd_smoke_fp8.json",
+            "glm53_flash_b200_dflash2_colocated_smoke.yaml",
+            "minimax_m4_study/decode/v31_tp8_k7.yaml",
+            "minimax_m4_study/decode_official/v31_dcp8_k7.yaml",
+            "minimax_m4_study/decode_official/v31_tp7_batch_k7.yaml",
+            *(name for name in CASES if name.startswith("deepseek_v41_")),
+            "glm52_dp_hisparse",
+            *(name for name in CASES if name.startswith(("glm53_dp_", "glm53_flash_design_"))),
+            "ergo_tp8",
+            "ergo_pp1",
+            "minimax_m4_owner_hisparse",
+            "minimax_m4_dp8_hisparse_load_once",
+        ],
+        (),
+    ),
+    "glm53_flash_b200_pd_pp4_dflash2_smoke.yaml": ("decode",),
+    "glm53_pd_pp4_dp_dflash2_hisparse": ("decode",),
+    "llama_dp_decode": ("decode",),
+}
+# Cases whose hand-written ladder is not the reference, and why.
+LADDER_DIFFERS = {
+    # The concurrent shared and routed experts are a rank `Max`, whose balanced time
+    # is their mean; they are two streams of one GPU (`Parallel`).
+    "Kimi-K3.1-Pro-NVFP4/kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark_speculative",
+    # Some zero-row launches of the idle ranks are free by hand and priced by Unison.
+    "deepseek_v41_dp_deepinfer",
+    "deepseek_v41_dp_deepinfer_best",
+    "deepseek_v41_dp_dspark_deepinfer",
+}
+# The hand-written arch lists the shared experts a second time, off the auxiliary
+# stream, as locations without rows: their time is not at the rows' location.
+SECOND_LOCATION = {
+    "Qwen3.8-Flash-Next-NVFP4/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative": (
+        ".shared_serial.",
+        ".shared.",
+    )
+}
+LADDER_TOLERANCE = 1e-6
+
+
+@pytest.fixture(scope="module")
+def analyzer() -> Path:
+    assert cargo_build("release"), "the release build failed"
+    return analyzer_binary_path("release")
+
+
+def _worker_ladders(analyzer: Path, run: Path) -> dict[str, list[dict]]:
+    """Each optimality mode's worker ladders."""
+    command = [str(analyzer), "run", str(run), "optimality", "kernel-time-share"]
+    env = {**_build_subprocess_env(), "CUDA_VISIBLE_DEVICES": ""}
+    result = subprocess.run(command, cwd=REPO_ROOT, env=env, capture_output=True, text=True)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0 and " failed: " not in output, output[-4000:]
+    return {
+        mode: json.loads((run / "payloads" / f"{mode}_waterfall.json").read_text())[
+            "worker_kernel_ladders"
+        ]
+        for mode in ("optimality", "optimality_batch_locked")
+    }
+
+
+def _locations(ladder: dict, second: tuple[str, str] = (" ", " ")) -> list[tuple]:
+    """(names without the model's, semantic rows, rungs and necessary work) of each kernel."""
+    locations = []
+    for kernel in ladder["kernels"]:
+        work = kernel.get("necessary_work") or {}
+        names = {name.split(".", 1)[1].replace(*second) for name in kernel["name"].split(" + ")}
+        values = {
+            rung: value or 0.0
+            for rung, value in kernel["rungs"].items()
+            if rung != "necessary_limit"
+        }
+        values |= {field: work.get(field, 0.0) for field in ("min_flops", "min_bytes")}
+        values["necessary_gpu_s"] = work.get("necessary_gpu_s", 0.0)
+        locations.append((names, frozenset(work.get("semantics", ())), values))
+    return locations
+
+
+def _assert_same_attribution(name: str, by_hand: dict, unison: dict) -> None:
+    for mode, ladders in by_hand.items():
+        for expected, found in zip(ladders, unison[mode], strict=True):
+            worker = (name, mode, found["key"])
+            assert found["key"] == expected["key"]
+            if name not in LADDER_DIFFERS:
+                for rung, value in expected["rungs"].items():
+                    if value is not None:
+                        close = pytest.approx(value, rel=LADDER_TOLERANCE)
+                        assert found["rungs"][rung] == close, (*worker, rung)
+            attributed = [location for location in _locations(found) if location[1]]
+            unattributed = UNATTRIBUTED.get(name)
+            pool = found["key"].split("/")[0]
+            covered = unattributed is None or (unattributed != () and pool not in unattributed)
+            assert bool(attributed) == covered, worker
+            hand_locations = _locations(expected, *filter(None, [SECOND_LOCATION.get(name)]))
+            if not any(rows for _, rows, _ in hand_locations):
+                continue  # only the Unison build is attributed
+            rows = [
+                frozenset().union(*(row[1] for row in side))
+                for side in (attributed, hand_locations)
+            ]
+            assert rows[0] == rows[1], worker
+            for names, semantics, values in attributed:
+                # A Unison location can be several of the hand-written ones; the smoke
+                # model's two maps name the same rows differently.
+                parts = [part for part in hand_locations if part[0] <= names]
+                parts = parts or [
+                    part for part in hand_locations if part[1] and part[1] <= semantics
+                ]
+                for field, value in values.items():
+                    total = sum(part[2][field] for part in parts)
+                    close = pytest.approx(total, rel=LADDER_TOLERANCE, abs=1e-12)
+                    assert value == close, (*worker, sorted(names), field)
+
+
 @pytest.mark.parametrize("name", CASES)
-def test_a_unison_run_equals_the_hand_written_one(name, sim_bin, tmp_path):
+def test_a_unison_run_equals_the_hand_written_one(name, sim_bin, analyzer, tmp_path):
     tree = CASES[name]()
     before = _run(tree, tmp_path / "hand_written", False)
     after = _run(tree, tmp_path / "unison", True)
@@ -427,6 +569,8 @@ def test_a_unison_run_equals_the_hand_written_one(name, sim_bin, tmp_path):
         absolute = 1.001 * TICK_MS if column == "logging_time" else 2 * timestamp_step
         for expected, found in zip(*(table[column].to_pylist() for table in tables), strict=True):
             assert found == pytest.approx(expected, rel=RELATIVE_TOLERANCE, abs=absolute), column
+
+    _assert_same_attribution(name, *(_worker_ladders(analyzer, run) for run in (before, after)))
 
 
 # Options of a wired arch that only the hand-written build prices.

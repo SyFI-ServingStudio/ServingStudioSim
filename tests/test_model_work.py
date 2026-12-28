@@ -2727,7 +2727,7 @@ def test_layer_stacks_count_mtp_passes_past_the_decoder_layers(tmp_path):
 
     assert stacks(5) == {"mtp_first_index": [78], "mtp_recurrent": [79, 80, 81, 82]}
     # One draft token runs no recurrent pass.
-    assert stacks(1) == {"mtp_first_index": [78]}
+    assert stacks(1) == {"mtp_first_index": [78], "mtp_recurrent": []}
 
 
 def test_call_names_point_at_locations_of_their_arch_types():
@@ -2744,9 +2744,11 @@ def test_call_names_point_at_locations_of_their_arch_types():
             if set(mapping["arch_types"]) & set(document["arch_types"])
             for row in mapping["locations"]
         ]
-        for call, ending in document["calls"].items():
-            assert call != ending, f"{path}: {call} needs no entry"
-            assert any(location.endswith("." + ending) for location in locations), (path, ending)
+        for call, spelled in document["calls"].items():
+            for ending in [spelled] if isinstance(spelled, str) else spelled:
+                assert call != ending, f"{path}: {call} needs no entry"
+                found = any(location.endswith("." + ending) for location in locations)
+                assert found, (path, ending)
     assert len(named) == len(set(named)), "an arch type has one list of call names"
 
 
@@ -5340,10 +5342,10 @@ _M4_MAPS = {
     "minimax_m4_tp_attn_ep_moe_target": ("minimax_m4_tp_attn_ep_moe_dspark", 44, False),
     "minimax_m4_dp_attn_ep_moe_dspark": ("minimax_m4_dp_attn_ep_moe_dspark", 64, True),
     "minimax_m4_dp_attn_ep_moe_target": ("minimax_m4_dp_attn_ep_moe_dspark", 44, False),
-    "minimax_m4_owner_attn_ep_moe_dspark": ("minimax_m4_owner_attn_ep_moe_dspark", 67, True),
-    "minimax_m4_owner_attn_ep_moe_dcp_dspark": ("minimax_m4_owner_attn_ep_moe_dspark", 82, True),
-    "minimax_m4_owner_attn_ep_moe_target": ("minimax_m4_owner_attn_ep_moe_dspark", 47, False),
-    "minimax_m4_cp_prefill_ep_moe": ("minimax_m4_cp_prefill_ep_moe", 38, False),
+    "minimax_m4_owner_attn_ep_moe_dspark": ("minimax_m4_owner_attn_ep_moe_dspark", 69, True),
+    "minimax_m4_owner_attn_ep_moe_dcp_dspark": ("minimax_m4_owner_attn_ep_moe_dspark", 84, True),
+    "minimax_m4_owner_attn_ep_moe_target": ("minimax_m4_owner_attn_ep_moe_dspark", 49, False),
+    "minimax_m4_cp_prefill_ep_moe": ("minimax_m4_cp_prefill_ep_moe", 40, False),
     "minimax_m4_cp_prefill_ep_moe_tp1": ("minimax_m4_cp_prefill_ep_moe", 35, False),
     "minimax_m4_pp": ("minimax_m4_pp", 44, False),
 }

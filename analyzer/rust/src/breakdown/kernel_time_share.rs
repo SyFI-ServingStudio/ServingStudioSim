@@ -17,7 +17,7 @@
 //! flat plan, and repeated slot vectors (common across AFD layers) reuse the last
 //! computed position shares instead of replaying the tree again.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -393,6 +393,8 @@ fn compile_plans(
     let mut worker_ids: WorkerIds = HashMap::new();
     let mut worker_specs = Vec::new();
 
+    let sections = manifests.values().flat_map(|doc| &doc.sections);
+    let several_kinds = names_of_several_kinds(sections.map(|section| &section.manifest));
     for ((pool_tag, worker_id), doc) in manifests {
         let Some(scan) = worker_scans.get(&(pool_tag.clone(), *worker_id)) else {
             continue;
@@ -404,8 +406,12 @@ fn compile_plans(
             .or_default()
             .insert(*worker_id, worker_index);
         for section in &doc.sections {
-            let slot_position_ids =
-                slot_positions(&section.manifest, &mut positions, &mut position_ids)?;
+            let slot_position_ids = slot_positions(
+                &section.manifest,
+                &several_kinds,
+                &mut positions,
+                &mut position_ids,
+            );
             let plan_index = plans.len();
             plans.push(SectionPlan::new(&section.manifest, slot_position_ids)?);
             let old = plan_ids
@@ -446,36 +452,43 @@ fn compile_plans(
     Ok((positions, plans, plan_ids, worker_ids, workers))
 }
 
+/// Slot names that stand for kernels of more than one kind. A recorded (Unison) tree
+/// names a slot by its call, and one call can run another kernel in other layers
+/// (NVFP4 experts in the target, BF16 in the MTP layer).
+fn names_of_several_kinds<'a>(manifests: impl Iterator<Item = &'a Manifest>) -> HashSet<&'a str> {
+    let mut kind_by_name: HashMap<&str, &str> = HashMap::new();
+    manifests
+        .flat_map(|manifest| &manifest.slots)
+        .filter(|leaf| *kind_by_name.entry(&leaf.name).or_insert(&leaf.kind) != leaf.kind)
+        .map(|leaf| leaf.name.as_str())
+        .collect()
+}
+
 /// Each slot's position id, registering positions not seen before. A position
-/// is a leaf's full semantic name, so slots sharing a name pool into one.
+/// is a leaf's full semantic name, so slots sharing a name pool into one; a name in
+/// `several_kinds` is one position per kind, `<name> (<kind>)`.
 fn slot_positions(
     manifest: &Manifest,
+    several_kinds: &HashSet<&str>,
     positions: &mut Vec<Position>,
     position_ids: &mut HashMap<String, usize>,
-) -> Result<Vec<usize>> {
+) -> Vec<usize> {
     manifest
         .slots
         .iter()
         .map(|leaf| {
-            if let Some(&position_id) = position_ids.get(&leaf.name) {
-                if positions[position_id].kind != leaf.kind {
-                    bail!(
-                        "leaf position {:?} has conflicting kinds {:?} and {:?}",
-                        leaf.name,
-                        positions[position_id].kind,
-                        leaf.kind
-                    );
-                }
-                Ok(position_id)
+            let name = if several_kinds.contains(leaf.name.as_str()) {
+                format!("{} ({})", leaf.name, leaf.kind)
             } else {
-                let position_id = positions.len();
-                position_ids.insert(leaf.name.clone(), position_id);
+                leaf.name.clone()
+            };
+            *position_ids.entry(name).or_insert_with_key(|name| {
                 positions.push(Position {
-                    name: leaf.name.clone(),
+                    name: name.clone(),
                     kind: leaf.kind.clone(),
                 });
-                Ok(position_id)
-            }
+                positions.len() - 1
+            })
         })
         .collect()
 }
@@ -493,7 +506,13 @@ pub(crate) fn row_composition(
         bail!("cost-log row has invalid root time {total_time_ms}");
     }
     let mut positions = Vec::new();
-    let slot_position_ids = slot_positions(manifest, &mut positions, &mut HashMap::new())?;
+    let several_kinds = names_of_several_kinds(std::iter::once(manifest));
+    let slot_position_ids = slot_positions(
+        manifest,
+        &several_kinds,
+        &mut positions,
+        &mut HashMap::new(),
+    );
     let mut plan = SectionPlan::new(manifest, slot_position_ids)?;
     let mut totals = ScopeTotals::with_positions(positions.len());
     totals.kernel_time_ms = total_time_ms;
@@ -802,6 +821,23 @@ mod tests {
             contention_rule: cost_tree::ContentionRule::CURRENT,
             slot_origins: Vec::new(),
         }
+    }
+
+    /// One call, NVFP4 in some layers and BF16 in others.
+    #[test]
+    fn a_name_of_two_kinds_is_one_position_per_kind() {
+        let mut manifest = mixed_manifest();
+        manifest.slots[1].name = "m.a".into();
+        manifest.slots[1].kind = "other".into();
+        let several_kinds = names_of_several_kinds([&manifest].into_iter());
+        let (mut positions, mut position_ids) = (Vec::new(), HashMap::new());
+        let ids = slot_positions(&manifest, &several_kinds, &mut positions, &mut position_ids);
+        assert_eq!(ids, [0, 1, 2]);
+        let names: Vec<&str> = positions
+            .iter()
+            .map(|position| position.name.as_str())
+            .collect();
+        assert_eq!(names, ["m.a (k)", "m.a (other)", "m.c"]);
     }
 
     #[test]

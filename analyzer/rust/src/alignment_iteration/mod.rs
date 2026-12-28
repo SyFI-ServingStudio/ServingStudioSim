@@ -2217,6 +2217,16 @@ fn slot_contexts(manifest: &Manifest) -> Result<Vec<Option<String>>> {
             for (index, chain) in indices.iter().zip(&chains) {
                 contexts[*index] = Some(chain[depth].to_owned());
             }
+            continue;
+        }
+        // Every layer of a recorded (Unison) tree is labeled "layer"; the slot's origin
+        // says which ones it prices.
+        for &index in indices {
+            if let Some(origin) = manifest.slot_origins.get(index) {
+                if !origin.layers.is_empty() {
+                    contexts[index] = Some(format!("layers {:?}", origin.layers));
+                }
+            }
         }
     }
     Ok(contexts)
@@ -3442,6 +3452,39 @@ mod tests {
                 None,
                 Some("GDN layer".to_owned()),
                 Some("gated-GQA layer".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn slots_under_one_label_are_told_apart_by_their_layers() {
+        let slot = LeafDesc {
+            name: "unified.norm".into(),
+            kind: "rms_norm".into(),
+            kernel_config: json!({}),
+        };
+        let origin = |layers: &[u32]| cost_tree::SlotOrigin {
+            call: "norm".into(),
+            layers: layers.to_vec(),
+            ..Default::default()
+        };
+        let manifest = Manifest {
+            slots: vec![slot.clone(), slot],
+            nodes: vec![
+                FlatCostNode::Sum { children: 1..3 },
+                FlatCostNode::Leaf(0),
+                FlatCostNode::Leaf(1),
+            ],
+            node_labels: vec![None, Some("layer".into()), Some("layer".into())],
+            contention_rule: cost_tree::ContentionRule::CURRENT,
+            slot_origins: vec![origin(&[0]), origin(&[1, 2])],
+        };
+        let contexts = slot_contexts(&manifest).unwrap();
+        assert_eq!(
+            contexts,
+            [
+                Some("layers [0]".to_owned()),
+                Some("layers [1, 2]".to_owned())
             ]
         );
     }
