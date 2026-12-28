@@ -738,7 +738,7 @@ pub use sparse_indexer_prepare::{
     SparseIndexerPrepareKernel, SparseIndexerPrepareKernelConfig, SparseIndexerPrepareKernelInput,
     SparseIndexerPrepareSpec,
 };
-pub use sparse_indexer_topk::{SparseIndexerTopkKernel, SparseIndexerTopkSpec};
+pub use sparse_indexer_topk::{SparseIndexerTopkKernel, SparseIndexerTopkSpec, COOPERATIVE_BACKEND, COOPERATIVE_MAX_ROWS};
 pub use sparse_mqa_logits_decode::{
     SparseMqaLogitsDecodeKernel, SparseMqaLogitsDecodeKernelConfig,
     SparseMqaLogitsDecodeKernelInput, SparseMqaLogitsDecodeSpec,

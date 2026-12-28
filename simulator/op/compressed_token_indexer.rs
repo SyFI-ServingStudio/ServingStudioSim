@@ -2,7 +2,7 @@
 //! Each engine's implementation wraps one composite L2 op: vLLM → `DeepseekV41IndexerOp`, DeepInfer → `DeepseekV41DeepInferIndexerOp`.
 
 use crate::compound::deepseek_v41_deepinfer_indexer::{ChunkWork, DecodeWork, DeepseekV41DeepInferIndexerOpResolved, chunk_plan, decode_work};
-use crate::compound::deepseek_v41_indexer::derive_work;
+use crate::compound::deepseek_v41_indexer::{derive_work, runs_cooperative};
 use crate::compound::deepseek_v41_indexer::{DeepseekV41CandidateRole, DeepseekV41IndexerOp, DeepseekV41IndexerOpConfig, DeepseekV41IndexerOpInput};
 use crate::compound::deepseek_v41_deepinfer_indexer::{
     DeepseekV41DeepInferIndexerOp, DeepseekV41DeepInferIndexerOpConfig, DeepseekV41DeepInferIndexerOpInput,
@@ -10,10 +10,10 @@ use crate::compound::deepseek_v41_deepinfer_indexer::{
 use kernel::bridge::DType;
 use kernel::kernels::{
     CandidateBlockMaxKernelInput, CandidateBlockMaxSpec, DeepSelectTopkKernelInput, DeepSelectTopkSpec, DsaMqaLogitsPrefillSpec, DsaPagedMqaLogitsDecodeKernelInput,
-    DsaPagedMqaLogitsDecodeSpec, ElementwiseKernelInput, ElementwiseSpec, MqaLogitsPrefillChunkKernelInput, MqaLogitsPrefillChunkSpec, PagedMqaLogitsMetadataKernelInput,
+    DsaPagedMqaLogitsDecodeSpec, DsaTopkPrefillSpec, SparseIndexerTopkSpec, ElementwiseKernelInput, ElementwiseSpec, MqaLogitsPrefillChunkKernelInput, MqaLogitsPrefillChunkSpec, PagedMqaLogitsMetadataKernelInput,
     SparseMqaLogitsDecodeKernelInput, SparseMqaLogitsDecodeMetadataKernelInput, SparseMqaLogitsMetadataKernelInput, SparseMqaLogitsPrefillKernelInput,
 };
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge, SlotInput};
+use kernel::{BackendDefaults, BuildError, CacheProbe, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge, SlotInput};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use crate::{BuiltOp, OpDescription, OpLaunches};
@@ -74,6 +74,8 @@ pub fn paged_token_indexer(name: &str, query: Tensor, weights: Tensor, indexer: 
             candidate: indexer.candidate,
             logits_prefill_backends: Vec::new(),
             logits_decode_backends: Vec::new(),
+            topk_prefill_backends: Vec::new(),
+            topk_decode_backends: Vec::new(),
             elementwise_backends: Vec::new(),
         },
     };
@@ -92,6 +94,8 @@ impl OpDescription for PagedTokenIndexerOpDescription {
         let mut config = self.config.clone();
         config.logits_prefill_backends = backend_defaults.backends_for::<DsaMqaLogitsPrefillSpec>(call_name, Some(DType::Fp8E4m3))?;
         config.logits_decode_backends = backend_defaults.backends_for::<DsaPagedMqaLogitsDecodeSpec>(call_name, Some(DType::Fp8E4m3))?;
+        config.topk_prefill_backends = backend_defaults.backends_for::<DsaTopkPrefillSpec>(call_name, None)?;
+        config.topk_decode_backends = backend_defaults.backends_for::<SparseIndexerTopkSpec>(call_name, None)?;
         config.elementwise_backends = backend_defaults.backends_for::<ElementwiseSpec>(call_name, None)?;
         Ok(Box::new(BuiltPagedTokenIndexerOp { op: DeepseekV41IndexerOp::build(name, DeepseekV41IndexerOp::resolve(&config), bridge)?, compress_ratio: config.compress_ratio }))
     }
@@ -104,18 +108,21 @@ struct BuiltPagedTokenIndexerOp {
 
 impl BuiltPagedTokenIndexerOp {
     /// Launches of each slot, in the order `DeepseekV41IndexerOp::compile` creates slots; empty means no launch.
-    fn launches(&self, batch: &IterationBatch) -> Vec<Vec<SlotInput>> {
+    fn launches(&self, batch: &IterationBatch) -> Vec<OpLaunches> {
         let (prefill_query_context_pairs, decode_kv_lens) = split_requests(batch);
         let work = derive_work(&DeepseekV41IndexerOpInput { prefill_query_context_pairs, decode_kv_lens }, self.compress_ratio);
-        let copy = |input: ElementwiseKernelInput| if input.num_tokens > 0 { vec![input.into()] } else { vec![] };
+        let copy = |input: ElementwiseKernelInput| OpLaunches::of((input.num_tokens > 0).then_some(input));
         let mut slots = vec![
             copy(work.prefill_k_gather),
-            work.prefill_logits.into_iter().map(Into::into).collect(),
-            copy(work.prefill_topk),
-            work.decode_logits.into_iter().map(Into::into).collect(),
+            OpLaunches::of(work.prefill_logits),
+            OpLaunches::of(work.prefill_topk),
+            OpLaunches::of(work.decode_logits),
         ];
         slots.extend(self.op.candidates.is_some().then(|| copy(work.candidates)));
-        slots.push(copy(work.decode_topk));
+        slots.push(OpLaunches::on_kernels(work.decode_topk.map(|topk| {
+            let cooperative = runs_cooperative(&topk).then(|| self.op.decode_topk_cooperative.describe_config());
+            (topk.into(), cooperative)
+        })));
         slots
     }
 }
@@ -135,10 +142,10 @@ impl BuiltOp for BuiltPagedTokenIndexerOp {
         self.op.eval(&input, evaluator);
     }
     fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
-        !self.launches(batch)[slot].is_empty()
+        !self.launches(batch)[slot].inputs.is_empty()
     }
     fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<OpLaunches> {
-        Some(OpLaunches::of(self.launches(batch).swap_remove(slot)))
+        Some(self.launches(batch).swap_remove(slot))
     }
 }
 

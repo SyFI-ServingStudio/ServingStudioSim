@@ -331,6 +331,8 @@ impl Deployment {
             .kind::<QPadKvRopeMxfp8InsertSpec>(vllm::KV_INSERT_BACKENDS)
             .kind::<DsaMqaLogitsPrefillSpec>(vllm::INDEX_LOGITS_BACKENDS)
             .kind::<DsaPagedMqaLogitsDecodeSpec>(vllm::INDEX_LOGITS_BACKENDS)
+            .kind::<DsaTopkPrefillSpec>(vllm::INDEX_TOPK_BACKENDS)
+            .kind::<SparseIndexerTopkSpec>(vllm::INDEX_TOPK_BACKENDS)
             .kind::<CompressedSparseMlaRopeCastSpec>(vllm::MEGA_ATTN_BACKENDS);
         // The kernel before the first three has already quantized their input, so these GEMMs do not quantize.
         [

@@ -106,6 +106,7 @@ pub(crate) const ALL_REDUCE_BACKENDS: &[&str] = &["flashinfer_mnnvl"];
 pub(crate) const ALL_GATHER_PROXY_BACKENDS: &[&str] = &["nccl"];
 
 pub(crate) const INDEX_LOGITS_BACKENDS: &[&str] = &["deepgemm_fp8"];
+pub(crate) const INDEX_TOPK_BACKENDS: &[&str] = &["vllm_cuda"];
 
 pub(crate) const ELEMENTWISE_BACKENDS: &[&str] = &["triton"];
 

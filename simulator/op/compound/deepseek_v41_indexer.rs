@@ -15,8 +15,8 @@
 //!    `single_causal_tail`). One `num_sequences = 1` call per request, summed;
 //!    a request whose logits pass vLLM's 512 MiB budget runs as query
 //!    sub-chunks, one call each (see [`INDEXER_MAX_LOGITS_ELEMS`]).
-//! 3. `prefill_topk` (placeholder): `topKPerRowPrefill` (top-512). No B200
-//!    `dsa_topk_prefill` rows exist at `top_k = 512` (only 2048).
+//! 3. `prefill_topk`: `topKPerRowPrefill` (top-512) over the logits of each
+//!    call of (2), priced from `dsa_topk_prefill`.
 //! 4. `decode_logits`: DeepGEMM `sm100_paged_mqa_logits`, reusing
 //!    `dsa_paged_mqa_logits_decode` at `page_block_size = 128 / ratio`.
 //! 5. `candidates` (placeholder, layer 20 and 24/28/32/36 only): layer 20 runs
@@ -24,16 +24,17 @@
 //!    non-owning index layers run `_candidate_flags` -> `_mask_candidates`
 //!    (fork `model_executor/kernels/attention/dsa/candidate_blocks.py:164,180,
 //!    181,208,221`).
-//! 6. `decode_topk` (placeholder): `cooperative_topk_cs*<512>`. No B200
-//!    `dsa_persistent_topk_decode` rows exist at `top_k = 512` (only 2048).
+//! 6. `decode_topk`: `cooperative_topk_cs*<512>` up to 64 rows, the persistent
+//!    top-k past them (fork `model_executor/layers/indexer_topk.py`), priced
+//!    from `sparse_indexer_topk`.
 //!
-//! Top-k and candidate placeholders are sized by the logits they stream: one
+//! The candidate placeholder is sized by the logits it streams: one
 //! elementwise "token" is a 4 KiB tile (1024 fp32 logits). A row with `c`
 //! compressed keys reads `4c` bytes and writes its 512 int32 indices, so the
 //! placeholder token count is `ceil(sum(4c + 2048) / 4096)`. The elementwise
 //! kind cannot see a context length, so the tile is the unit that carries it.
 //!
-//! A long prefill context sizes the prefill placeholders past the elementwise
+//! A long prefill context sizes the candidate placeholder past the elementwise
 //! sweep (65536 tokens: a 2048-token chunk at a 128K-key context already
 //! streams 134K tiles). Past it `elementwise` holds the edge's bandwidth.
 
@@ -45,8 +46,10 @@ use kernel::bridge::DType;
 use kernel::kernels::{
     DsaMqaLogitsPrefillKernel, DsaMqaLogitsPrefillKernelConfig, DsaMqaLogitsPrefillKernelInput,
     DsaPagedMqaLogitsDecodeKernel, DsaPagedMqaLogitsDecodeKernelConfig,
-    DsaPagedMqaLogitsDecodeKernelInput, ElementwiseKernel, ElementwiseKernelConfig,
-    ElementwiseKernelInput,
+    DsaPagedMqaLogitsDecodeKernelInput, DsaPersistentTopkDecodeKernelConfig,
+    DsaPersistentTopkDecodeKernelInput, DsaTopkPrefillKernel, DsaTopkPrefillKernelConfig,
+    DsaTopkPrefillKernelInput, ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
+    SparseIndexerTopkKernel, COOPERATIVE_BACKEND, COOPERATIVE_MAX_ROWS,
 };
 use kernel::{
     BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics,
@@ -55,7 +58,7 @@ use kernel::{
 
 /// Bytes of one placeholder tile: 1024 fp32 logits.
 pub const LOGIT_TILE_BYTES: u32 = 4096;
-/// Write side of a read-only tile (top-k, candidate writer). The per-row index
+/// Write side of a read-only tile (candidate writer). The per-row index
 /// write is already folded into the tile count; the `elementwise` runner
 /// rejects a zero-byte output, so these tiles write one int32.
 pub const READ_TILE_OUTPUT_BYTES: u32 = 4;
@@ -69,6 +72,10 @@ const INDEX_KEY_BYTES: u32 = 132;
 /// once (`skip_kv_gather` for every later sub-chunk). A 2048-token chunk
 /// splits past 65536 compressed keys.
 const INDEXER_MAX_LOGITS_ELEMS: u32 = 512 * 1024 * 1024 / 4;
+
+/// Row stride of the measured decode top-k. With random scores it only spaces
+/// the rows, so it is not the deployment's logits width (`sparse_indexer_topk`).
+const TOPK_ROW_STRIDE: u32 = 65536;
 
 /// Where a layer sits in the layer-20 candidate-block scheme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +103,9 @@ pub struct DeepseekV41IndexerOpConfig {
     pub candidate: DeepseekV41CandidateRole,
     pub logits_prefill_backends: Vec<&'static str>,
     pub logits_decode_backends: Vec<&'static str>,
+    pub topk_prefill_backends: Vec<&'static str>,
+    /// The top-k of a decode call past [`COOPERATIVE_MAX_ROWS`] rows.
+    pub topk_decode_backends: Vec<&'static str>,
     pub elementwise_backends: Vec<&'static str>,
 }
 
@@ -111,10 +121,10 @@ pub struct DeepseekV41IndexerOpInput {
 pub struct DeepseekV41IndexerOpResolved {
     pub prefill_k_gather: ElementwiseKernelConfig,
     pub prefill_logits: DsaMqaLogitsPrefillKernelConfig,
-    pub prefill_topk: ElementwiseKernelConfig,
+    pub prefill_topk: DsaTopkPrefillKernelConfig,
     pub decode_logits: DsaPagedMqaLogitsDecodeKernelConfig,
     pub candidates: Option<ElementwiseKernelConfig>,
-    pub decode_topk: ElementwiseKernelConfig,
+    pub decode_topk: DsaPersistentTopkDecodeKernelConfig,
     pub compress_ratio: u32,
 }
 
@@ -122,10 +132,13 @@ pub struct DeepseekV41IndexerOp {
     pub name: String,
     pub prefill_k_gather: Arc<ElementwiseKernel>,
     pub prefill_logits: Arc<DsaMqaLogitsPrefillKernel>,
-    pub prefill_topk: Arc<ElementwiseKernel>,
+    pub prefill_topk: Arc<DsaTopkPrefillKernel>,
     pub decode_logits: Arc<DsaPagedMqaLogitsDecodeKernel>,
     pub candidates: Option<Arc<ElementwiseKernel>>,
-    pub decode_topk: Arc<ElementwiseKernel>,
+    /// The persistent top-k; the slot's kernel.
+    pub decode_topk: Arc<SparseIndexerTopkKernel>,
+    /// Runs instead of it up to [`COOPERATIVE_MAX_ROWS`] rows, into the same slot.
+    pub decode_topk_cooperative: Arc<SparseIndexerTopkKernel>,
     compress_ratio: u32,
 }
 
@@ -168,7 +181,16 @@ impl DeepseekV41IndexerOp {
                 clean_logits: false,
                 queries_per_key: None,
             },
-            prefill_topk: elementwise(LOGIT_TILE_BYTES, READ_TILE_OUTPUT_BYTES),
+            prefill_topk: DsaTopkPrefillKernelConfig {
+                backends: cfg.topk_prefill_backends.clone(),
+                gpu_name: cfg.gpu_name.clone(),
+                num_sequences: 1,
+                top_k: cfg.index_topk,
+                logits_dtype: DType::Fp32,
+                index_dtype: "int32".to_string(),
+                span_mode: "single_causal_tail".to_string(),
+                queries_per_key: None,
+            },
             decode_logits: DsaPagedMqaLogitsDecodeKernelConfig {
                 backends: cfg.logits_decode_backends.clone(),
                 gpu_name: cfg.gpu_name.clone(),
@@ -199,7 +221,17 @@ impl DeepseekV41IndexerOp {
                     Some(elementwise(LOGIT_TILE_BYTES, LOGIT_TILE_BYTES))
                 }
             },
-            decode_topk: elementwise(LOGIT_TILE_BYTES, READ_TILE_OUTPUT_BYTES),
+            decode_topk: DsaPersistentTopkDecodeKernelConfig {
+                backends: cfg.topk_decode_backends.clone(),
+                gpu_name: cfg.gpu_name.clone(),
+                next_n: 1,
+                max_model_len: TOPK_ROW_STRIDE.into(),
+                top_k: cfg.index_topk,
+                logits_row_stride: TOPK_ROW_STRIDE.into(),
+                logits_dtype: DType::Fp32,
+                index_dtype: "int32".to_string(),
+                context_mode: "uniform_random".to_string(),
+            },
             compress_ratio: cfg.compress_ratio,
         }
     }
@@ -221,7 +253,7 @@ impl DeepseekV41IndexerOp {
                 resolved.prefill_logits,
                 bridge,
             )?),
-            prefill_topk: Arc::new(ElementwiseKernel::build(
+            prefill_topk: Arc::new(DsaTopkPrefillKernel::build(
                 slot("prefill_topk"),
                 resolved.prefill_topk,
                 bridge,
@@ -236,7 +268,15 @@ impl DeepseekV41IndexerOp {
                 .map(|config| ElementwiseKernel::build(slot("candidates"), config, bridge))
                 .transpose()?
                 .map(Arc::new),
-            decode_topk: Arc::new(ElementwiseKernel::build(
+            decode_topk_cooperative: Arc::new(SparseIndexerTopkKernel::build(
+                slot("decode_topk.cooperative"),
+                DsaPersistentTopkDecodeKernelConfig {
+                    backends: vec![COOPERATIVE_BACKEND],
+                    ..resolved.decode_topk.clone()
+                },
+                bridge,
+            )?),
+            decode_topk: Arc::new(SparseIndexerTopkKernel::build(
                 slot("decode_topk"),
                 resolved.decode_topk,
                 bridge,
@@ -277,7 +317,15 @@ impl DeepseekV41IndexerOp {
         );
         ev.push(prefill_logits, || logged.into());
 
-        push(&self.prefill_topk, work.prefill_topk, ev);
+        let mut prefill_topk = LeafMetrics::ZERO;
+        for shape in &work.prefill_topk {
+            prefill_topk.add_fanin(self.prefill_topk.eval(shape));
+        }
+        let logged = work.prefill_topk.first().cloned().unwrap_or(DsaTopkPrefillKernelInput {
+            num_queries: 0,
+            num_keys: 0,
+        });
+        ev.push(prefill_topk, || logged.into());
 
         let decode_logits = match &work.decode_logits {
             Some(shape) => self.decode_logits.eval(shape),
@@ -295,8 +343,26 @@ impl DeepseekV41IndexerOp {
         if let Some(candidates) = &self.candidates {
             push(candidates, work.candidates, ev);
         }
-        push(&self.decode_topk, work.decode_topk, ev);
+        let decode_topk = match &work.decode_topk {
+            Some(shape) if runs_cooperative(shape) => LeafMetrics {
+                // The chosen backend is not in this slot's candidate list.
+                backend_index: LeafMetrics::NO_BACKEND,
+                ..self.decode_topk_cooperative.eval(shape)
+            },
+            Some(shape) => self.decode_topk.eval(shape),
+            None => LeafMetrics::ZERO,
+        };
+        let logged = work.decode_topk.clone().unwrap_or(DsaPersistentTopkDecodeKernelInput {
+            batch_size: 0,
+            context_len: 0,
+        });
+        ev.push(decode_topk, || logged.into());
     }
+}
+
+/// Whether vLLM selects this decode call's top-k with the cooperative kernel.
+pub(crate) fn runs_cooperative(input: &DsaPersistentTopkDecodeKernelInput) -> bool {
+    input.batch_size <= COOPERATIVE_MAX_ROWS
 }
 
 fn leaf<K: Probe>(builder: &mut CostTreeBuilder, name: &str, suffix: &str, kernel: &K) -> CostNode {
@@ -320,10 +386,10 @@ fn push(kernel: &ElementwiseKernel, input: ElementwiseKernelInput, ev: &mut Eval
 pub(crate) struct IndexerWork {
     pub prefill_k_gather: ElementwiseKernelInput,
     pub prefill_logits: Vec<DsaMqaLogitsPrefillKernelInput>,
-    pub prefill_topk: ElementwiseKernelInput,
+    pub prefill_topk: Vec<DsaTopkPrefillKernelInput>,
     pub decode_logits: Option<DsaPagedMqaLogitsDecodeKernelInput>,
     pub candidates: ElementwiseKernelInput,
-    pub decode_topk: ElementwiseKernelInput,
+    pub decode_topk: Option<DsaPersistentTopkDecodeKernelInput>,
 }
 
 fn tiles(bytes: u64) -> u32 {
@@ -366,16 +432,31 @@ pub(crate) fn derive_work(input: &DeepseekV41IndexerOpInput, ratio: u32) -> Inde
     }
 
     let rows = input.decode_kv_lens.len() as u64;
-    let decode_keys: u64 = input
+    let row_keys = input
         .decode_kv_lens
         .iter()
-        .map(|&kv| (u64::from(kv) + 1) / u64::from(ratio))
-        .map(|keys| keys.max(1))
-        .sum();
+        .map(|&kv| ((u64::from(kv) + 1) / u64::from(ratio)).max(1));
+    let decode_keys: u64 = row_keys.clone().sum();
     let decode_logits = (rows > 0).then(|| DsaPagedMqaLogitsDecodeKernelInput {
         batch_size: rows as u32,
         context_len: u32::try_from(decode_keys.div_ceil(rows))
             .expect("mean decode context must fit u32"),
+    });
+    // The cooperative top-k runs every row in one wave, so it lasts as long as
+    // its longest row; the persistent one streams rows and follows the mean.
+    let decode_topk = decode_logits.as_ref().map(|logits| {
+        let mean = DsaPersistentTopkDecodeKernelInput {
+            batch_size: logits.batch_size,
+            context_len: logits.context_len,
+        };
+        if !runs_cooperative(&mean) {
+            return mean;
+        }
+        let longest = row_keys.max().unwrap_or(1);
+        DsaPersistentTopkDecodeKernelInput {
+            context_len: u32::try_from(longest).expect("decode context must fit u32"),
+            ..mean
+        }
     });
     let decode_tile_bytes = 4 * decode_keys + rows * topk_output;
 
@@ -383,17 +464,19 @@ pub(crate) fn derive_work(input: &DeepseekV41IndexerOpInput, ratio: u32) -> Inde
         prefill_k_gather: ElementwiseKernelInput {
             num_tokens: gathered_keys,
         },
+        prefill_topk: prefill_logits
+            .iter()
+            .map(|call| DsaTopkPrefillKernelInput {
+                num_queries: call.num_queries,
+                num_keys: call.num_keys,
+            })
+            .collect(),
         prefill_logits,
-        prefill_topk: ElementwiseKernelInput {
-            num_tokens: tiles(prefill_tile_bytes),
-        },
         decode_logits,
         candidates: ElementwiseKernelInput {
             num_tokens: tiles(prefill_tile_bytes + decode_tile_bytes),
         },
-        decode_topk: ElementwiseKernelInput {
-            num_tokens: tiles(decode_tile_bytes),
-        },
+        decode_topk,
     }
 }
 
@@ -413,6 +496,8 @@ mod tests {
             candidate,
             logits_prefill_backends: vec!["deepgemm_fp8"],
             logits_decode_backends: vec!["deepgemm_fp8"],
+            topk_prefill_backends: vec!["vllm_cuda"],
+            topk_decode_backends: vec!["vllm_cuda"],
             elementwise_backends: vec!["triton"],
         }
     }
@@ -436,8 +521,10 @@ mod tests {
         // 64 compressed keys < 128 queries: priced at num_keys = num_queries.
         assert_eq!(shapes, vec![(128, 128), (3, 500)]);
         assert_eq!(work.prefill_k_gather.num_tokens, 564);
-        // decode: (4 * 2774 + 2 * 2048) / 4096 -> 4 tiles.
-        assert_eq!(work.decode_topk.num_tokens, 4);
+        // Each logits call selects once; the cooperative top-k lasts as long as its longest row.
+        assert_eq!(work.prefill_topk.iter().map(|s| (s.num_queries, s.num_keys)).collect::<Vec<_>>(), shapes);
+        let topk = work.decode_topk.unwrap();
+        assert_eq!((topk.batch_size, topk.context_len), (2, 2122));
     }
 
     #[test]
@@ -485,8 +572,21 @@ mod tests {
 
     #[test]
     fn high_fan_in_placeholders_stream_the_same_bytes_evenly() {
-        let r = DeepseekV41IndexerOp::resolve(&cfg(2, DeepseekV41CandidateRole::None));
-        assert_eq!(r.decode_topk.input_bytes_per_token.get(), 2050);
-        assert_eq!(r.decode_topk.output_bytes_per_token.get(), 2050);
+        let r = DeepseekV41IndexerOp::resolve(&cfg(2, DeepseekV41CandidateRole::Writer));
+        let candidates = r.candidates.unwrap();
+        assert_eq!(candidates.input_bytes_per_token.get(), 2050);
+        assert_eq!(candidates.output_bytes_per_token.get(), 2050);
+    }
+
+    #[test]
+    fn decode_topk_past_the_cooperative_rows_follows_the_mean() {
+        let topk = |rows: usize| {
+            let mut decode_kv_lens = vec![1999; rows - 1];
+            decode_kv_lens.push(9999);
+            let input = DeepseekV41IndexerOpInput { prefill_query_context_pairs: vec![], decode_kv_lens };
+            derive_work(&input, 1).decode_topk.unwrap()
+        };
+        assert!(runs_cooperative(&topk(64)) && topk(64).context_len == 10_000);
+        assert!(!runs_cooperative(&topk(65)) && topk(65).context_len == 2124);
     }
 }
