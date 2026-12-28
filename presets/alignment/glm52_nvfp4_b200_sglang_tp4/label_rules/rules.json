@@ -345,7 +345,6 @@
       "role": "fused all-reduce + residual + RMSNorm after the MoE",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "post_attention_norm",
         "ffn.all_reduce_residual_norm"
       ],
       "note": "The MoE-side collective, identified by following moeFinalize. M4: SGLang executes it in the NEXT layer's prepare_attn, so its layer attribution is shifted by one -- irrelevant to a per-op total, which is what this comparison is.",
@@ -534,13 +533,12 @@
       "operation": "attention.tp_allreduce_residual_norm",
       "name": "trtllm_allreduce_fusion::allreduce_fusion_kernel",
       "type": "model",
-      "role": "attention TP all-reduce fused with the residual add and RMSNorm, and the separate residual RMSNorm after an unfused FFN all-reduce",
+      "role": "attention TP all-reduce with the residual add and the post-attention RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "first_input_norm",
-        "next_input_norm",
         "attention.all_reduce",
-        "attention.all_reduce_residual_norm"
+        "attention.all_reduce_residual_norm",
+        "post_attention_norm"
       ],
       "note": "Read forward instead of back: the collective immediately before the MoE router is the attention-side one. `after` cannot express this -- it compares against the IMMEDIATELY preceding kernel, which in these layers is a tile no rule names yet.",
       "source_experiment": "20260828_0_glm52_nvfp4_pure_tp_sglang_alignment",
@@ -553,7 +551,6 @@
       "role": "fused all-reduce + residual + RMSNorm after the MoE",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "post_attention_norm",
         "ffn.all_reduce_residual_norm"
       ],
       "note": "The collective immediately before the next layer's fused QKV-A projection is the MoE-side one -- M4's shifted attribution stated as a position rather than worked around.",
@@ -564,13 +561,12 @@
       "operation": "attention.tp_allreduce_residual_norm",
       "name": "trtllm_allreduce_fusion::allreduce_fusion_kernel",
       "type": "model",
-      "role": "attention TP all-reduce fused with the residual add and RMSNorm, and the separate residual RMSNorm after an unfused FFN all-reduce",
+      "role": "attention TP all-reduce with the residual add and the post-attention RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "first_input_norm",
-        "next_input_norm",
         "attention.all_reduce",
-        "attention.all_reduce_residual_norm"
+        "attention.all_reduce_residual_norm",
+        "post_attention_norm"
       ],
       "note": "Layers where the router GEMM took the cuBLASLt split-K path instead of SGLang's own router kernel: the collective still sits between the attention output and the router.",
       "source_experiment": "20260828_0_glm52_nvfp4_pure_tp_sglang_alignment",
@@ -634,20 +630,17 @@
       "before_name": "_all_gather_kernel_inner"
     },
     {
-      "operation": "attention.tp_allreduce_residual_norm",
+      "operation": "main.final_residual_rms_norm",
       "name": "flashinfernormkernelsfused_add_rmsnormFusedAddRMSNorm",
       "type": "model",
-      "role": "attention TP all-reduce fused with the residual add and RMSNorm, and the separate residual RMSNorm after an unfused FFN all-reduce",
+      "role": "separate residual RMSNorm after an unfused FFN all-reduce: the final norm, or the next attention's input norm",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "first_input_norm",
-        "next_input_norm",
-        "attention.all_reduce",
-        "attention.all_reduce_residual_norm"
+        "next_input_norm"
       ],
-      "note": "The last layer's collective is unfused (its residual and norm are not absorbed), so this norm is a launch of its own; the sampler's gather of the last token per request follows it.",
+      "note": "SGLang never fuses the last layer's FFN all-reduce, and no FFN all-reduce above 2048 tokens; the residual add and the norm are then a launch of their own.",
       "source_experiment": "20260828_0_glm52_nvfp4_pure_tp_sglang_alignment",
-      "before_name": "at::native::unrolled_elementwise_kernel"
+      "after": "moe.tp_allreduce_fallback"
     },
     {
       "operation": "attention.indexer.wk_weights_proj",
@@ -844,7 +837,6 @@
       "role": "fused all-reduce + residual + RMSNorm after the MoE",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "post_attention_norm",
         "ffn.all_reduce_residual_norm"
       ],
       "note": "The repeat-body boundary, where there is no preceding kernel to key on. The successor separates the two collectives: the MoE-side one opens the next layer with the QKV-A projection (a `tst` tile), the attention-side one is followed by the router GEMM (`tss`).",
@@ -910,13 +902,12 @@
       "operation": "attention.tp_allreduce_residual_norm",
       "name": "trtllm_allreduce_fusion::allreduce_fusion_kernel",
       "type": "model",
-      "role": "attention TP all-reduce fused with the residual add and RMSNorm, and the separate residual RMSNorm after an unfused FFN all-reduce",
+      "role": "attention TP all-reduce with the residual add and the post-attention RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "first_input_norm",
-        "next_input_norm",
         "attention.all_reduce",
-        "attention.all_reduce_residual_norm"
+        "attention.all_reduce_residual_norm",
+        "post_attention_norm"
       ],
       "note": "The attention-side collective: the fused AR is the first one after the sparse MLA in every layer. Pattern kARResidualRMSNorm, so the residual add and the norm are inside this launch and the model's separate add_rms_norm slots have no kernel of their own.",
       "source_experiment": "20260828_0_glm52_nvfp4_pure_tp_sglang_alignment",
@@ -957,7 +948,6 @@
       "role": "fused all-reduce + residual + RMSNorm after the MoE",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "post_attention_norm",
         "ffn.all_reduce_residual_norm"
       ],
       "note": "The shared expert and the routed experts join before the collective; either can be the launch immediately before it.",
@@ -968,13 +958,12 @@
       "operation": "attention.tp_allreduce_residual_norm",
       "name": "trtllm_allreduce_fusion::allreduce_fusion_kernel",
       "type": "model",
-      "role": "attention TP all-reduce fused with the residual add and RMSNorm, and the separate residual RMSNorm after an unfused FFN all-reduce",
+      "role": "attention TP all-reduce with the residual add and the post-attention RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "first_input_norm",
-        "next_input_norm",
         "attention.all_reduce",
-        "attention.all_reduce_residual_norm"
+        "attention.all_reduce_residual_norm",
+        "post_attention_norm"
       ],
       "note": "Layers where the o projection used a tile no rule names yet, so the value up-projection is the operation immediately before.",
       "source_experiment": "20260828_0_glm52_nvfp4_pure_tp_sglang_alignment",
@@ -1058,6 +1047,19 @@
       "note": "The indexer block opens right after the Q up-projection. In the clean SGLang graph this companion launch belongs to the fused query-RoPE/weight-scale boundary.",
       "source_experiment": "20260828_0_glm52_nvfp4_pure_tp_sglang_alignment",
       "after": "attention.q_b_proj"
+    },
+    {
+      "operation": "main.first_input_norm",
+      "name": "flashinfernormkernelsrmsnormRMSNormKernel",
+      "type": "model",
+      "role": "first layer's input RMSNorm, after the embedding all-reduce",
+      "cross_rank": "independent",
+      "slot_suffixes": [
+        "first_input_norm"
+      ],
+      "note": "The only plain RMSNorm that follows an elementwise kernel; the latent norms follow a GEMM.",
+      "source_experiment": "20260828_0_glm52_nvfp4_pure_tp_sglang_alignment",
+      "after_name": "at::native::vectorized_elementwise_kernel"
     }
   ]
 }

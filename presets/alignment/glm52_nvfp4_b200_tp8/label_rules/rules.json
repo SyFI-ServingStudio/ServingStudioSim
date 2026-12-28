@@ -1082,6 +1082,7 @@
       "cross_rank": "synchronizing",
       "slot_suffixes": [
         "ffn.all_reduce",
+        "attention.input_add_rms_norm",
         "final_norm"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
@@ -1095,6 +1096,7 @@
       "cross_rank": "synchronizing",
       "slot_suffixes": [
         "ffn.all_reduce",
+        "attention.input_add_rms_norm",
         "final_norm"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
@@ -1109,6 +1111,7 @@
       "cross_rank": "synchronizing",
       "slot_suffixes": [
         "ffn.all_reduce",
+        "attention.input_add_rms_norm",
         "final_norm"
       ],
       "note": "The collective is the only launch between dense down-projection and the next layer's QKV projection. Pattern 1 owns residual addition and RMSNorm. The folded dense slot includes layer 0, whose norm is fused with the embedding boundary; that boundary exception is recorded separately.",
@@ -1125,6 +1128,7 @@
       "cross_rank": "synchronizing",
       "slot_suffixes": [
         "ffn.all_reduce",
+        "attention.input_add_rms_norm",
         "final_norm"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
@@ -1154,7 +1158,6 @@
       "role": "vocabulary-parallel embedding output all-reduce",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "embedding_all_reduce_large",
         "embedding_all_reduce"
       ],
       "note": "VocabParallelEmbedding reduces partial vocabulary-shard outputs before layer 0.",
@@ -1773,6 +1776,7 @@
       "cross_rank": "synchronizing",
       "slot_suffixes": [
         "ffn.all_reduce",
+        "attention.input_add_rms_norm",
         "final_norm"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
@@ -1787,6 +1791,7 @@
       "cross_rank": "synchronizing",
       "slot_suffixes": [
         "ffn.all_reduce",
+        "attention.input_add_rms_norm",
         "final_norm"
       ],
       "note": "The intervening add/multiply kernel combines routed and shared outputs; the following Pattern-1 collective owns the residual/RMSNorm boundary. Sparse-initial layer 3 is the one folded boundary whose predecessor is dense FFN rather than MoE.",
@@ -1803,10 +1808,224 @@
       "cross_rank": "synchronizing",
       "slot_suffixes": [
         "ffn.all_reduce",
+        "attention.input_add_rms_norm",
         "final_norm"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
+    },
+    {
+      "operation": "main.embedding.allreduce_fallback",
+      "name": "ncclDevKernel_AllReduce_Sum_bf16_RING_LL",
+      "phase": "forward",
+      "stream_role": "primary",
+      "type": "collective",
+      "role": "main.embedding.allreduce_fallback",
+      "cross_rank": "synchronizing",
+      "slot_suffixes": [
+        "embedding_all_reduce_large"
+      ],
+      "after_name": "embedding_ge_lt_masked_fill",
+      "before_name": "triton_red_fused_rms_norm_1",
+      "note": "NCCL variant of the reviewed vocabulary embedding sum: masked embedding producer and first input norm constrain ownership. This is the main model, not the unmodeled draft embedding reduction."
+    },
+    {
+      "operation": "ffn.allreduce_fallback",
+      "name": "ncclDevKernel_AllReduce_Sum_bf16_RING_LL",
+      "phase": "forward",
+      "stream_role": "primary",
+      "type": "collective",
+      "role": "unfused dense FFN or MoE TP all-reduce",
+      "cross_rank": "synchronizing",
+      "slot_suffixes": [
+        "ffn.all_reduce_large"
+      ],
+      "after_name": "nvjet_sm100_tst_",
+      "before_name": "triton_red_fused_fused_add_rms_norm_2",
+      "note": "NCCL variant of the reviewed dense FFN down-projection reduction. Its following next-layer input norm distinguishes it from attention output reduction. Positions without that successor remain unmapped."
+    },
+    {
+      "operation": "ffn.allreduce_fallback",
+      "name": "ncclDevKernel_AllReduce_Sum_bf16_RING_LL",
+      "phase": "forward",
+      "stream_role": "primary",
+      "type": "collective",
+      "role": "unfused dense FFN or MoE TP all-reduce",
+      "cross_rank": "synchronizing",
+      "slot_suffixes": [
+        "ffn.all_reduce_large"
+      ],
+      "after_name": "triton_poi_fused_add_mul_1",
+      "before_name": "triton_red_fused_fused_add_rms_norm_2",
+      "note": "NCCL variant of the reviewed MoE sum following shared/routed output combination and preceding the next decoder input norm. Does not absorb the neighboring pointwise work."
+    },
+    {
+      "operation": "attention.input_norm_fallback",
+      "name": "triton_red_fused_fused_add_rms_norm_2",
+      "phase": "forward",
+      "stream_role": "primary",
+      "type": "model",
+      "role": "separate residual RMSNorm after an unfused embedding or FFN all-reduce: the next attention's input norm, or the final norm",
+      "cross_rank": "independent",
+      "slot_suffixes": [
+        "attention.input_add_rms_norm",
+        "final_norm"
+      ],
+      "after_name": "ncclDevKernel_AllReduce_Sum_bf16_RING_LL",
+      "before_name": "nvjet_sm100_tst_",
+      "note": "Next-layer input residual norm after the unfused NCCL reduction, with a following projection. Same boundary as the reviewed multimem rule; a terminal norm without a successor remains unmapped."
+    },
+    {
+      "operation": "attention.allreduce_fallback",
+      "name": "ncclDevKernel_AllReduce_Sum_bf16_RING_LL",
+      "phase": "forward",
+      "stream_role": "primary",
+      "type": "collective",
+      "role": "attention.allreduce_fallback",
+      "cross_rank": "synchronizing",
+      "slot_suffixes": [
+        "attention.all_reduce"
+      ],
+      "after": "attention.o_proj",
+      "before_name": "triton_red_fused_fused_add_rms_norm",
+      "note": "The BF16 NCCL sum follows the mapped attention output projection and precedes residual RMSNorm. This is the unfused attention TP reduction; the following norm remains a separate operation. Same ownership as the multimem fallback, with a distinct measured implementation."
+    },
+    {
+      "operation": "main.embedding.allreduce_fallback",
+      "name": "multimem_all_reduce_kernel",
+      "phase": "forward",
+      "stream_role": "primary",
+      "type": "collective",
+      "role": "main.embedding.allreduce_fallback",
+      "cross_rank": "synchronizing",
+      "slot_suffixes": [
+        "embedding_all_reduce_large"
+      ],
+      "after_name": "embedding_ge_lt_masked_fill",
+      "before_name": "triton_red_fused_rms_norm_1",
+      "note": "SymmMemCommunicator.all_reduce invokes multimem_all_reduce_ with sum. Same-stream producer and following norm distinguish embedding, attention, dense FFN and MoE ownership. This is the unfused collective only; independent residual RMSNorm is not charged to it. CostTree fallback slots are separate from fusion slots. Synchronizing reduction must be recomputed by Analyzer."
+    },
+    {
+      "operation": "attention.allreduce_fallback",
+      "name": "multimem_all_reduce_kernel",
+      "phase": "forward",
+      "stream_role": "primary",
+      "type": "collective",
+      "role": "attention.allreduce_fallback",
+      "cross_rank": "synchronizing",
+      "slot_suffixes": [
+        "attention.all_reduce"
+      ],
+      "after": "attention.o_proj",
+      "before_name": "triton_red_fused_fused_add_rms_norm",
+      "note": "SymmMemCommunicator.all_reduce invokes multimem_all_reduce_ with sum. Same-stream producer and following norm distinguish embedding, attention, dense FFN and MoE ownership. This is the unfused collective only; independent residual RMSNorm is not charged to it. CostTree fallback slots are separate from fusion slots. Synchronizing reduction must be recomputed by Analyzer."
+    },
+    {
+      "operation": "ffn.allreduce_fallback",
+      "name": "multimem_all_reduce_kernel",
+      "phase": "forward",
+      "stream_role": "primary",
+      "type": "collective",
+      "role": "unfused dense FFN or MoE TP all-reduce",
+      "cross_rank": "synchronizing",
+      "slot_suffixes": [
+        "ffn.all_reduce_large"
+      ],
+      "after_name": "triton_poi_fused_add_mul_1",
+      "before_name": "triton_red_fused_fused_add_rms_norm_2",
+      "note": "SymmMemCommunicator.all_reduce invokes multimem_all_reduce_ with sum. Same-stream producer and following norm distinguish embedding, attention, dense FFN and MoE ownership. This is the unfused collective only; independent residual RMSNorm is not charged to it. CostTree fallback slots are separate from fusion slots. Synchronizing reduction must be recomputed by Analyzer."
+    },
+    {
+      "operation": "ffn.allreduce_fallback",
+      "name": "multimem_all_reduce_kernel",
+      "phase": "forward",
+      "stream_role": "primary",
+      "type": "collective",
+      "role": "unfused dense FFN or MoE TP all-reduce",
+      "cross_rank": "synchronizing",
+      "slot_suffixes": [
+        "ffn.all_reduce_large"
+      ],
+      "after_name": "nvjet_sm100_tst_",
+      "before_name": "triton_red_fused_fused_add_rms_norm_2",
+      "note": "SymmMemCommunicator.all_reduce invokes multimem_all_reduce_ with sum. Same-stream producer and following norm distinguish embedding, attention, dense FFN and MoE ownership. This is the unfused collective only; independent residual RMSNorm is not charged to it. CostTree fallback slots are separate from fusion slots. Synchronizing reduction must be recomputed by Analyzer."
+    },
+    {
+      "operation": "ffn.post_attention_norm_fallback",
+      "name": "triton_red_fused_fused_add_rms_norm_0",
+      "phase": "forward",
+      "stream_role": "primary",
+      "type": "model",
+      "role": "post-attention RMSNorm of an unfused attention all-reduce",
+      "cross_rank": "independent",
+      "slot_suffixes": [
+        "post_attention_norm"
+      ],
+      "after": "attention.allreduce_fallback",
+      "note": "The decoder executes input_layernorm before attention and post_attention_layernorm between attention and MLP. Same-stream fallback collective plus projection/router distinguishes these boundaries. A terminal norm without a successor remains unmapped because folded-body end can be either a model boundary or a repeat boundary."
+    },
+    {
+      "operation": "ffn.post_attention_norm_fallback",
+      "name": "triton_red_fused_fused_add_rms_norm_moe_forward_shared_0",
+      "phase": "forward",
+      "stream_role": "primary",
+      "type": "model",
+      "role": "post-attention RMSNorm of an unfused attention all-reduce",
+      "cross_rank": "independent",
+      "slot_suffixes": [
+        "post_attention_norm"
+      ],
+      "after": "attention.allreduce_fallback",
+      "before": "moe.router",
+      "note": "The decoder executes input_layernorm before attention and post_attention_layernorm between attention and MLP. Same-stream fallback collective plus projection/router distinguishes these boundaries. A terminal norm without a successor remains unmapped because folded-body end can be either a model boundary or a repeat boundary."
+    },
+    {
+      "operation": "attention.input_norm_fallback",
+      "name": "triton_red_fused_fused_add_rms_norm_2",
+      "phase": "forward",
+      "stream_role": "primary",
+      "type": "model",
+      "role": "separate residual RMSNorm after an unfused embedding or FFN all-reduce: the next attention's input norm, or the final norm",
+      "cross_rank": "independent",
+      "slot_suffixes": [
+        "attention.input_add_rms_norm",
+        "final_norm"
+      ],
+      "after_name": "multimem_all_reduce_kernel",
+      "before_name": "nvjet_sm100_tst_",
+      "note": "The decoder executes input_layernorm before attention and post_attention_layernorm between attention and MLP. Same-stream fallback collective plus projection/router distinguishes these boundaries. A terminal norm without a successor remains unmapped because folded-body end can be either a model boundary or a repeat boundary."
+    },
+    {
+      "operation": "attention.input_norm_fallback",
+      "name": "triton_red_fused_rms_norm_1",
+      "phase": "forward",
+      "stream_role": "primary",
+      "type": "model",
+      "role": "separate residual RMSNorm after an unfused embedding or FFN all-reduce: the next attention's input norm, or the final norm",
+      "cross_rank": "independent",
+      "slot_suffixes": [
+        "attention.input_add_rms_norm",
+        "final_norm"
+      ],
+      "after": "main.embedding.allreduce_fallback",
+      "before_name": "nvjet_sm100_tst_",
+      "note": "The decoder executes input_layernorm before attention and post_attention_layernorm between attention and MLP. Same-stream fallback collective plus projection/router distinguishes these boundaries. A terminal norm without a successor remains unmapped because folded-body end can be either a model boundary or a repeat boundary."
+    },
+    {
+      "operation": "attention.input_norm_fallback",
+      "name": "triton_red_fused_fused_add_rms_norm_2",
+      "phase": "forward",
+      "stream_role": "primary",
+      "type": "model",
+      "role": "separate residual RMSNorm after an unfused embedding or FFN all-reduce: the next attention's input norm, or the final norm",
+      "cross_rank": "independent",
+      "slot_suffixes": [
+        "attention.input_add_rms_norm",
+        "final_norm"
+      ],
+      "after_name": "multimem_all_reduce_kernel",
+      "before_name": "<none>",
+      "note": "A folded body can end on this norm; it follows the FFN all-reduce."
     }
   ]
 }
