@@ -952,12 +952,12 @@ pools:
             panic!("expected unified config")
         };
         let group = &cfg.pools.main.groups[0];
-        let IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative {
+        let IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative(crate::model::glm52::archs::VllmNvfp4DsaMoeSpeculative {
             draft_tokens,
             mtp_mode,
             max_model_len,
             ..
-        } = &group.arch
+        }) = &group.arch
         else {
             panic!("expected the speculative GLM arch")
         };

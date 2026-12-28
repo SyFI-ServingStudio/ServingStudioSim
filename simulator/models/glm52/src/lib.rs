@@ -12,6 +12,7 @@
 
 pub mod all_to_all;
 pub mod all_to_all_rules;
+pub mod archs;
 pub mod attention;
 pub mod batch;
 pub mod config;

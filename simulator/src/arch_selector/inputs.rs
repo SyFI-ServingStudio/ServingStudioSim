@@ -29,11 +29,10 @@ use crate::model::dflash2_draft::checkpoint::{
 use crate::model::dflash2_draft::Dflash2DraftChain;
 use crate::model::dflash2_draft::{DraftAttention, DraftTopk};
 use crate::model::expert_exchange::ExpertExchange;
+use crate::model::glm52;
 use crate::model::glm52::all_to_all_rules::Glm52VllmDsaMoeParallel;
 use crate::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
 use crate::model::glm52::data_parallel_rules::Glm52VllmNvfp4DpAttnParallel;
-use crate::model::glm52::pipeline::Glm52VllmNvfp4PpParallel;
-use crate::model::glm52::sglang_rules::Glm52SglangNvfp4TpDsaMoeParallel;
 use crate::model::glm52::vllm_rules::Glm52VllmNvfp4DsaMoeParallel;
 use crate::model::glm53_flash::config::Glm53DsaFront;
 use crate::model::glm53_flash::config::Glm53FlashWeightPlacement;
@@ -53,8 +52,6 @@ use crate::model::llama3::config::DpAttnTpFfnParallel;
 use crate::model::llama3::config::{DenseWeightPlacement, ModelCfg};
 use crate::model::mimo_v2::config::MimoV2ModelCfg;
 use crate::model::mimo_v2::config::MimoV2VllmParallel;
-use crate::model::qwen35::config::Qwen35ModelCfg;
-use crate::model::qwen35::config::Qwen35VllmParallel;
 use crate::model::qwen36_local::config::{Qwen36LocalParallel, Qwen36ModelCfg};
 use crate::model::qwen3_moe::config::MoeModelCfg;
 use crate::model::qwen3_moe::config::Qwen3AttnParallel;
@@ -90,34 +87,6 @@ pub fn moe_model_cfg(model_spec: &ModelSpec) -> Result<MoeModelCfg> {
     // (unified + both AFD sides) passes through — so FP8 backend/dtype selection
     // is uniform across archs.
     Ok(cfg.with_fp8(model_spec.fp8))
-}
-
-/// `ModelSpec` → exact heterogeneous GLM-5.2 model identity. Unlike the
-/// homogeneous dense/MoE helpers, this architecture cannot truncate or scale a
-/// representative subset of layers: its full-index and dense/sparse schedules
-/// are tied to exact layer numbers.
-/// Sparse (MoE) decoder layers, read off the checkpoint's own layer schedule
-/// rather than assumed. An expert-popularity profile is keyed by this count.
-fn num_sparse_layers(model_cfg: &Glm52ModelCfg) -> u32 {
-    model_cfg
-        .mlp_layer_types
-        .iter()
-        .filter(|kind| kind.as_str() == "sparse")
-        .count() as u32
-}
-
-pub fn glm52_model_cfg(model_spec: &ModelSpec) -> Result<Glm52ModelCfg> {
-    ensure_glm52_model_spec(model_spec)?;
-    Glm52ModelCfg::from_json(Path::new(&model_spec.model_config))
-}
-
-fn ensure_glm52_model_spec(model_spec: &ModelSpec) -> Result<()> {
-    if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
-        bail!(
-            "GLM-5.2 architecture rejects num_layers/sim_num_layers overrides; the exact heterogeneous 78-layer schedule is required"
-        );
-    }
-    Ok(())
 }
 
 /// What an arch selector expands to before any kernel is priced.
@@ -870,7 +839,7 @@ pub(crate) fn glm52_all_to_all_inputs(
     else {
         bail!("{sel:?} is not glm52_vllm_dsa_moe");
     };
-    let model = glm52_model_cfg(model_spec).context("loading exact GLM-5.2 model config")?;
+    let model = glm52::archs::model_cfg(model_spec).context("loading exact GLM-5.2 model config")?;
     let demand = resolve_routing_source(
         *routing,
         *routing_seed,
@@ -879,7 +848,7 @@ pub(crate) fn glm52_all_to_all_inputs(
         // GLM's first three decoder layers are dense, so the MoE-layer count a
         // popularity profile is keyed by is NOT `num_layers` (unlike Qwen,
         // where every layer is sparse).
-        num_sparse_layers(&model),
+        glm52::archs::num_sparse_layers(&model),
         model.router_top_k,
         expert_popularity_file.as_deref(),
     )?;
@@ -894,67 +863,6 @@ pub(crate) fn glm52_all_to_all_inputs(
         demand,
         weights: None,
     })
-}
-
-pub(crate) fn glm52_nvfp4_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<Glm52ModelCfg, Glm52VllmNvfp4DsaMoeParallel, ExpertDemand>> {
-    let IterArchSel::Glm52VllmNvfp4DsaMoe {
-        model: model_spec,
-        ep_size,
-        nvl_num_gpu,
-        max_model_len,
-        routing,
-        routing_seed,
-        mtp_mode,
-        expert_popularity_file,
-        token_corpus_file,
-    } = sel
-    else {
-        bail!("{sel:?} is not glm52_vllm_nvfp4_dsa_moe");
-    };
-    ensure!(
-        *mtp_mode == Glm52MtpMode::Off,
-        "glm52_vllm_nvfp4_dsa_moe runs no MTP layer: mtp_mode must be off \
-         (glm52_vllm_nvfp4_dsa_moe_speculative runs one)"
-    );
-    let model = glm52_nvfp4_model_cfg(model_spec)?;
-    let source = ExpertDemandSource {
-        kind: *routing,
-        seed: *routing_seed,
-        num_experts: model.num_experts.get(),
-        experts_per_token: model.router_top_k,
-        ep_size: *ep_size,
-        expert_popularity_file: expert_popularity_file.as_deref(),
-        token_corpus_file: token_corpus_file.as_deref(),
-        num_routed_layers: num_sparse_layers(&model),
-    };
-    // Ordinary decode submits one row per request, so a verify block is one
-    // token wide and a contiguous draw is a single draw.
-    let demand = source.demand(0..num_sparse_layers(&model) as usize, 1)?;
-    let parallel = Glm52VllmNvfp4DsaMoeParallel {
-        ep_size: *ep_size,
-        nvl_num_gpu: *nvl_num_gpu,
-        max_model_len: *max_model_len,
-        gpu_name: gpu.to_string(),
-    };
-    Ok(ArchInputs {
-        model,
-        parallel,
-        demand,
-        weights: None,
-    })
-}
-
-/// [`glm52_model_cfg`] of an NVFP4 arch: the arch encodes the routed weights'
-/// quantization itself, so `fp8` must be off.
-fn glm52_nvfp4_model_cfg(model_spec: &ModelSpec) -> Result<Glm52ModelCfg> {
-    ensure!(
-        !model_spec.fp8,
-        "a GLM NVFP4 arch requires fp8=false; it encodes the routed weights itself"
-    );
-    glm52_model_cfg(model_spec).context("loading exact GLM NVFP4 config")
 }
 
 /// Routing is folded over `ep_size` ranks, so a popularity profile must have
@@ -1000,7 +908,7 @@ pub(crate) fn glm52_dp_inputs(
     else {
         bail!("{sel:?} is not a GLM-5.2/5.3 NVFP4 DP-attention selector");
     };
-    let model = glm52_nvfp4_model_cfg(model_spec)?;
+    let model = glm52::archs::nvfp4_model_cfg(model_spec)?;
     let verify_width = sel
         .draft_tokens()
         .unwrap_or(0)
@@ -1014,9 +922,9 @@ pub(crate) fn glm52_dp_inputs(
         ep_size: *ep_size,
         expert_popularity_file: expert_popularity_file.as_deref(),
         token_corpus_file: token_corpus_file.as_deref(),
-        num_routed_layers: num_sparse_layers(&model),
+        num_routed_layers: glm52::archs::num_sparse_layers(&model),
     }
-    .demand(0..num_sparse_layers(&model) as usize, verify_width)?;
+    .demand(0..glm52::archs::num_sparse_layers(&model) as usize, verify_width)?;
     let parallel = Glm52VllmNvfp4DpAttnParallel {
         ep_size: *ep_size,
         nvl_num_gpu: *nvl_num_gpu,
@@ -1097,123 +1005,6 @@ fn ensure_dflash2_depth(checkpoint: &Dflash2Checkpoint, draft_tokens: u32) -> Re
         checkpoint.draft_tokens()
     );
     Ok(())
-}
-
-/// Routing is resolved at EP1 because one GPU owns all experts, so a
-/// popularity profile must have been captured with `expert_parallel_size == 1`.
-pub(crate) fn glm52_pp_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<Glm52ModelCfg, Glm52VllmNvfp4PpParallel, ExpertDemand>> {
-    let IterArchSel::Glm52VllmNvfp4PpDsaMoe {
-        model: model_spec,
-        pp_size,
-        max_model_len,
-        routing,
-        routing_seed,
-        expert_popularity_file,
-        token_corpus_file,
-    } = sel
-    else {
-        bail!("{sel:?} is not glm52_vllm_nvfp4_pp_dsa_moe");
-    };
-    let model = glm52_nvfp4_model_cfg(model_spec)?;
-    let demand = ExpertDemandSource {
-        kind: *routing,
-        seed: *routing_seed,
-        num_experts: model.num_experts.get(),
-        experts_per_token: model.router_top_k,
-        ep_size: 1,
-        expert_popularity_file: expert_popularity_file.as_deref(),
-        token_corpus_file: token_corpus_file.as_deref(),
-        num_routed_layers: num_sparse_layers(&model),
-    }
-    .demand(0..num_sparse_layers(&model) as usize, 1)?;
-    let parallel = Glm52VllmNvfp4PpParallel {
-        pp_size: *pp_size,
-        max_model_len: *max_model_len,
-        gpu_name: gpu.to_string(),
-    };
-    Ok(ArchInputs {
-        model,
-        parallel,
-        demand,
-        weights: None,
-    })
-}
-
-/// The MTP proposer of a `glm52_vllm_nvfp4_dsa_moe_speculative` deployment.
-pub(crate) struct Glm52MtpDraft {
-    pub mode: Glm52MtpMode,
-    pub draft_tokens: u32,
-    /// The proposer's first call forwards the target's verify rows through the
-    /// MTP layer; only its later calls submit one row per request.
-    pub first_demand: ExpertDemand,
-    pub recurrent_demand: ExpertDemand,
-}
-
-pub(crate) fn glm52_mtp_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<(Glm52ModelCfg, Glm52MtpDraft), Glm52VllmNvfp4DsaMoeParallel, ExpertDemand>>
-{
-    let IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative {
-        model: model_spec,
-        ep_size,
-        nvl_num_gpu,
-        max_model_len,
-        routing,
-        routing_seed,
-        mtp_mode,
-        draft_tokens,
-        expert_popularity_file,
-        token_corpus_file,
-    } = sel
-    else {
-        bail!("{sel:?} is not glm52_vllm_nvfp4_dsa_moe_speculative");
-    };
-    ensure!(
-        *mtp_mode != Glm52MtpMode::Off,
-        "a speculative GLM must run its MTP layer; mtp_mode=off leaves it with nothing to \
-         draft with"
-    );
-    let model = glm52_nvfp4_model_cfg(model_spec)?;
-    let source = ExpertDemandSource {
-        kind: *routing,
-        seed: *routing_seed,
-        num_experts: model.num_experts.get(),
-        experts_per_token: model.router_top_k,
-        ep_size: *ep_size,
-        expert_popularity_file: expert_popularity_file.as_deref(),
-        token_corpus_file: token_corpus_file.as_deref(),
-        num_routed_layers: num_sparse_layers(&model),
-    };
-    // The target verifies the drafted positions plus the token they extend, so
-    // one request contributes `draft_tokens + 1` consecutive rows to a body
-    // step.
-    let verify_width = draft_tokens
-        .checked_add(1)
-        .context("speculative draft_tokens + 1 overflows u32")?;
-    let body = num_sparse_layers(&model) as usize;
-    let demand = source.demand(0..body, verify_width)?;
-    let mtp = Glm52MtpDraft {
-        mode: *mtp_mode,
-        draft_tokens: *draft_tokens,
-        first_demand: source.demand(body..body + 1, verify_width)?,
-        recurrent_demand: source.demand(body..body + 1, 1)?,
-    };
-    let parallel = Glm52VllmNvfp4DsaMoeParallel {
-        ep_size: *ep_size,
-        nvl_num_gpu: *nvl_num_gpu,
-        max_model_len: *max_model_len,
-        gpu_name: gpu.to_string(),
-    };
-    Ok(ArchInputs {
-        model: (model, mtp),
-        parallel,
-        demand,
-        weights: None,
-    })
 }
 
 pub(crate) fn glm53_flash_tp_inputs(
@@ -1460,38 +1251,6 @@ pub(crate) fn mimo_v2_inputs(
     })
 }
 
-pub(crate) fn qwen35_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<Qwen35ModelCfg, Qwen35VllmParallel>> {
-    let IterArchSel::Qwen35VllmNvfp4GdnDense {
-        model: model_spec,
-        max_model_len,
-        cudagraph_capture_sizes,
-    } = sel
-    else {
-        bail!("{sel:?} is not qwen35_vllm_nvfp4_gdn_dense");
-    };
-    if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
-        bail!(
-            "Qwen3.5 GDN architecture rejects num_layers/sim_num_layers overrides; the exact \
-             GDN/GQA layer schedule is required"
-        );
-    }
-    let model_cfg = Qwen35ModelCfg::from_json(Path::new(&model_spec.model_config))
-        .context("loading Qwen3.5 config")?;
-    let parallel = Qwen35VllmParallel {
-        max_model_len: *max_model_len,
-        gpu_name: gpu.to_string(),
-        cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
-    };
-    Ok(ArchInputs {
-        model: model_cfg,
-        parallel,
-        demand: (),
-        weights: None,
-    })
-}
 
 /// The checkpoint's layer schedule is exact, so layer-count overrides are
 /// rejected. Routing is resolved over the body's routed layers; a corpus
@@ -1888,7 +1647,7 @@ pub(crate) fn glm53_dflash2_inputs(
     else {
         bail!("{sel:?} is not glm53_vllm_nvfp4_dsa_moe_dflash2");
     };
-    let model = glm52_nvfp4_model_cfg(model_spec)?;
+    let model = glm52::archs::nvfp4_model_cfg(model_spec)?;
     let proposer = glm53_dflash2_draft(sel)?;
     let verify_width = proposer
         .draft_tokens
@@ -1902,9 +1661,9 @@ pub(crate) fn glm53_dflash2_inputs(
         ep_size: *ep_size,
         expert_popularity_file: expert_popularity_file.as_deref(),
         token_corpus_file: token_corpus_file.as_deref(),
-        num_routed_layers: num_sparse_layers(&model),
+        num_routed_layers: glm52::archs::num_sparse_layers(&model),
     }
-    .demand(0..num_sparse_layers(&model) as usize, verify_width)?;
+    .demand(0..glm52::archs::num_sparse_layers(&model) as usize, verify_width)?;
     let parallel = Glm52VllmNvfp4DsaMoeParallel {
         ep_size: *ep_size,
         nvl_num_gpu: *nvl_num_gpu,
@@ -1913,50 +1672,6 @@ pub(crate) fn glm53_dflash2_inputs(
     };
     Ok(ArchInputs {
         model: (model, proposer),
-        parallel,
-        demand,
-        weights: None,
-    })
-}
-
-/// Routing is resolved at EP1 because every TP rank owns all experts.
-pub(crate) fn glm52_sglang_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<(Glm52ModelCfg, Glm52MtpMode), Glm52SglangNvfp4TpDsaMoeParallel, ExpertDemand>>
-{
-    let IterArchSel::Glm52SglangNvfp4TpDsaMoe {
-        model: model_spec,
-        tp_size,
-        max_model_len,
-        routing,
-        routing_seed,
-        mtp_mode,
-        expert_popularity_file,
-        token_corpus_file,
-    } = sel
-    else {
-        bail!("{sel:?} is not glm52_sglang_nvfp4_tp_dsa_moe");
-    };
-    let model = glm52_nvfp4_model_cfg(model_spec)?;
-    let demand = ExpertDemandSource {
-        kind: *routing,
-        seed: *routing_seed,
-        num_experts: model.num_experts.get(),
-        experts_per_token: model.router_top_k,
-        ep_size: 1,
-        expert_popularity_file: expert_popularity_file.as_deref(),
-        token_corpus_file: token_corpus_file.as_deref(),
-        num_routed_layers: num_sparse_layers(&model),
-    }
-    .demand(0..num_sparse_layers(&model) as usize, 1)?;
-    let parallel = Glm52SglangNvfp4TpDsaMoeParallel {
-        tp_size: *tp_size,
-        max_model_len: *max_model_len,
-        gpu_name: gpu.to_string(),
-    };
-    Ok(ArchInputs {
-        model: (model, *mtp_mode),
         parallel,
         demand,
         weights: None,
@@ -2239,48 +1954,6 @@ mod tests {
         assert!(wrong.contains("declares a fp8 checkpoint"), "{wrong}");
         assert!(build(fp8, "glm53_flash_nvfp4", true).is_err());
         assert!(build(nvfp4, "glm53_flash_nvfp4", true).is_err());
-    }
-
-    fn glm52_model_spec() -> ModelSpec {
-        ModelSpec {
-            model_config: Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("model/config/glm52.json")
-                .to_string_lossy()
-                .into_owned(),
-            num_layers: None,
-            sim_num_layers: None,
-            fp8: false,
-        }
-    }
-
-    #[test]
-    fn glm52_sparse_layer_count_matches_the_checkpoint_schedule() {
-        // A popularity profile is keyed by MoE layers, not decoder layers.
-        // GLM's first three are dense, so these must differ by exactly three.
-        let model = glm52_model_cfg(&glm52_model_spec()).unwrap();
-        assert_eq!(model.num_layers, 78);
-        assert_eq!(num_sparse_layers(&model), 75);
-    }
-
-    #[test]
-    fn glm52_model_spec_loads_exact_identity_and_rejects_layer_overrides() {
-        let model = glm52_model_cfg(&glm52_model_spec()).unwrap();
-        assert_eq!(model.num_layers, 78);
-        assert_eq!(model.num_experts.get(), 256);
-        assert_eq!(model.full_index_layers.len(), 21);
-
-        let mut fp8 = glm52_model_spec();
-        fp8.fp8 = true;
-        assert_eq!(glm52_model_cfg(&fp8).unwrap().dtype, model.dtype);
-        for (num_layers, sim_num_layers) in [(Some(78), None), (None, Some(78))] {
-            let mut overridden = glm52_model_spec();
-            overridden.num_layers = num_layers;
-            overridden.sim_num_layers = sim_num_layers;
-            assert!(glm52_model_cfg(&overridden)
-                .unwrap_err()
-                .to_string()
-                .contains("rejects num_layers/sim_num_layers"));
-        }
     }
 
     /// Catches a group size the EP group cannot split into and a tag with no

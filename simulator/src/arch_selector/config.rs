@@ -31,24 +31,20 @@ use serde::Deserialize;
 use schema_derive::ProviderSchema;
 
 pub use engine::model::spec::{ModelSpec, RoutingKind};
+use engine::model::spec::{ArchParams, ROUTING_KINDS};
 
+use crate::model::glm52::archs::MTP_MODES as GLM52_MTP_MODES;
 use crate::model::glm52::config::Glm52MtpMode;
+use crate::model::{glm52, qwen35};
 use crate::model::qwen4_exp::config::{PleTableResidency, Qwen4ExpCacheDtype};
 
 // ── iter-wise contract (unified, pd) ────────────────────────────────────────
-
-/// The `routing` choices the launcher schema advertises (mirror of [`RoutingKind`]).
-const ROUTING_KINDS: [&str; 4] = ["uniform", "random", "popularity", "corpus"];
 
 // An arch that cannot read a token corpus advertises the marginal-backed kinds.
 const MARGINAL_ROUTING_KINDS: [&str; 3] = ["uniform", "random", "popularity"];
 
 // AFD FFN selectors do not yet accept popularity files.
 const SYNTHETIC_ROUTING_KINDS: [&str; 2] = ["uniform", "random"];
-
-/// GLM-5.2 proposer modes exposed by the iter selector. This mirrors
-/// [`Glm52MtpMode`]'s serde representation.
-const GLM52_MTP_MODES: [&str; 3] = ["off", "full_index", "index_share"];
 
 const fn default_deepseek_v41_dp_size() -> u32 {
     4
@@ -205,11 +201,6 @@ const fn default_mimo_v2_max_model_len() -> u32 {
     131_072
 }
 
-/// The Qwen3.8-27B capture's `--max-model-len`.
-const fn default_qwen35_max_model_len() -> u32 {
-    131_072
-}
-
 /// The Qwen3.8-Flash-Next capture's `--max-model-len`.
 const fn default_qwen4_exp_max_model_len() -> u32 {
     131_072
@@ -236,17 +227,6 @@ const fn default_glm53_flash_mla_layout_copies() -> bool {
 
 const fn default_glm53_flash_indexer_max_logits_mb() -> u32 {
     crate::op::compound::vllm_prefill_chunks::VLLM_INDEXER_MAX_LOGITS_MB
-}
-
-/// A speculative GLM must actually run its MTP layer, so unlike the ordinary
-/// selector it cannot default to `off`.
-const fn default_glm52_speculative_mtp_mode() -> Glm52MtpMode {
-    Glm52MtpMode::IndexShare
-}
-
-/// Default to the measured Spec5 workload; depth remains an execution choice.
-const fn default_glm52_draft_tokens() -> u32 {
-    5
 }
 
 /// The DFlash2 checkpoint's own block size is 8: one bonus token plus seven
@@ -976,42 +956,7 @@ pub enum IterArchSel {
         #[param(cache_key)]
         expert_popularity_file: Option<String>,
     },
-    /// B200 execution graph for NVIDIA's GLM-5.2 NVFP4 checkpoint. Tensor and
-    /// expert parallelism share one rank group, as observed in vLLM.
-    Glm52VllmNvfp4DsaMoe {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Shared tensor/expert-parallel rank count.
-        #[serde(default = "default_glm52_nvfp4_parallel_size")]
-        #[param(default = 4, cache_key)]
-        ep_size: u16,
-        #[serde(default = "default_glm52_nvfp4_parallel_size")]
-        #[param(default = 4, cache_key)]
-        nvl_num_gpu: u16,
-        /// Configured context cap and padded DSA-logits row stride.
-        #[serde(default = "default_glm52_nvfp4_max_model_len")]
-        #[param(default = 1048576, cache_key)]
-        max_model_len: u32,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(string, default = "off", choices = GLM52_MTP_MODES, cache_key)]
-        mtp_mode: Glm52MtpMode,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token expert routes from a `token_corpus` pass, as
-        /// a manifest path. Requires `routing = corpus`. One artifact covers
-        /// every routed layer, so the body MoE and the MTP MoE read slices
-        /// of it rather than separate files.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-    },
+    Glm52VllmNvfp4DsaMoe(glm52::archs::VllmNvfp4DsaMoe),
     /// [`Self::Glm52VllmNvfp4DsaMoe`]'s kernels under data-parallel attention
     /// and expert-parallel MoE (vLLM `--data-parallel-size ep_size
     /// --enable-expert-parallel`, TP1). Every GPU is its own engine with its
@@ -1286,89 +1231,8 @@ pub enum IterArchSel {
         #[param(cache_key)]
         draft_conv_residual_norm: bool,
     },
-    /// [`Self::Glm52VllmNvfp4DsaMoe`]'s kernels under pure pipeline
-    /// parallelism. Each of `pp_size` stages is one GPU running a contiguous
-    /// layer range (vLLM's `get_pp_indices`) at EP1: every head and expert is
-    /// local, so a stage has no collective. MTP is not run. GLM-5.3 NVFP4 is
-    /// the same graph. Runs only under deployment `pp`.
-    Glm52VllmNvfp4PpDsaMoe {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Pipeline stages, one GPU each.
-        #[param(cache_key)]
-        pp_size: u16,
-        /// Configured context cap and padded DSA-logits row stride.
-        #[serde(default = "default_glm52_nvfp4_max_model_len")]
-        #[param(default = 1048576, cache_key)]
-        max_model_len: u32,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        /// Measured per-expert popularity captured at EP1 (one rank owns all
-        /// 256 experts). Requires `routing = popularity`.
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token expert routes from a `token_corpus` pass, as a
-        /// manifest path. Requires `routing = corpus`. Only the body slice is
-        /// read: a stage runs no MTP layer.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-    },
-    /// [`Self::Glm52VllmNvfp4DsaMoe`] driving its MTP layer as a real drafter:
-    /// one target verify pass over `draft_tokens + 1` rows per decode request,
-    /// then `draft_tokens` draft passes.
-    ///
-    /// A separate selector because it builds a different model type, not the
-    /// same one with speculation switched on — the two compile different cost
-    /// trees, so nothing can read one's cost log as the other's. It pairs only
-    /// with the `speculative` worker.
-    Glm52VllmNvfp4DsaMoeSpeculative {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Shared tensor/expert-parallel rank count.
-        #[serde(default = "default_glm52_nvfp4_parallel_size")]
-        #[param(default = 4, cache_key)]
-        ep_size: u16,
-        #[serde(default = "default_glm52_nvfp4_parallel_size")]
-        #[param(default = 4, cache_key)]
-        nvl_num_gpu: u16,
-        /// Configured context cap and padded DSA-logits row stride.
-        #[serde(default = "default_glm52_nvfp4_max_model_len")]
-        #[param(default = 1048576, cache_key)]
-        max_model_len: u32,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        /// The draft layer's own execution mode. `off` is rejected here: a
-        /// speculative arch with no MTP layer has nothing to draft with.
-        #[serde(default = "default_glm52_speculative_mtp_mode")]
-        #[param(string, default = "index_share", choices = GLM52_MTP_MODES, cache_key)]
-        mtp_mode: Glm52MtpMode,
-        /// Candidate positions drafted per request per iteration. Fixes the
-        /// verify width at `draft_tokens + 1`, which selects a profiled kernel
-        /// shape and so cannot vary per iteration.
-        #[serde(default = "default_glm52_draft_tokens")]
-        #[param(default = 5, cache_key)]
-        draft_tokens: u32,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token expert routes from a `token_corpus` pass, as
-        /// a manifest path. Requires `routing = corpus`. One artifact covers
-        /// every routed layer, so the body MoE and the MTP MoE read slices
-        /// of it rather than separate files.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-    },
+    Glm52VllmNvfp4PpDsaMoe(glm52::archs::VllmNvfp4PpDsaMoe),
+    Glm52VllmNvfp4DsaMoeSpeculative(glm52::archs::VllmNvfp4DsaMoeSpeculative),
     /// The same GLM target graph driven by a **DFlash2** proposer instead of the
     /// MTP layer.
     ///
@@ -2030,37 +1894,7 @@ pub enum IterArchSel {
         #[param(cache_key)]
         layer_context_parallel: bool,
     },
-    /// SGLang's B200 NVFP4 launch graph under pure tensor parallelism. Every
-    /// rank owns all experts (EP1) and shards the routed intermediate axis by
-    /// TP, so there is no expert-parallel or NVLink-domain selector.
-    Glm52SglangNvfp4TpDsaMoe {
-        #[serde(flatten)]
-        model: ModelSpec,
-        #[param(cache_key)]
-        tp_size: u16,
-        /// Configured context cap and padded DSA-logits row stride.
-        #[param(cache_key)]
-        max_model_len: u32,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(string, default = "off", choices = GLM52_MTP_MODES, cache_key)]
-        mtp_mode: Glm52MtpMode,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token expert routes from a `token_corpus` pass, as
-        /// a manifest path. Requires `routing = corpus`. One artifact covers
-        /// every routed layer, so the body MoE and the MTP MoE read slices
-        /// of it rather than separate files.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-    },
+    Glm52SglangNvfp4TpDsaMoe(glm52::archs::SglangNvfp4TpDsaMoe),
     /// Inkling's ModelOpt NVFP4 checkpoints (`thinkingmachines/Inkling-NVFP4`,
     /// `Inkling-Small-NVFP4`) under the vLLM fork's TP group: TP attention,
     /// dense FFN and sink experts, replicated router, routed experts EP = TP
@@ -2152,27 +1986,7 @@ pub enum IterArchSel {
         #[serde(default)]
         cudagraph_capture_sizes: Vec<u32>,
     },
-    /// Qwen3.5-family hybrid decoders (`Qwen3_5ForConditionalGeneration`,
-    /// text only) with ModelOpt mixed-precision weights (FP8 per-tensor
-    /// attention projections, NVFP4 MLP and lm_head) on one GPU under vLLM:
-    /// Gated DeltaNet and gated-GQA layers (FlashInfer trtllm-gen, FP8 KV),
-    /// each with a dense SwiGLU MLP. Precisions come from the checkpoint's
-    /// `quantization_config`; `fp8` is not read.
-    Qwen35VllmNvfp4GdnDense {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// Configured context cap; each request's context is validated
-        /// against it.
-        #[serde(default = "default_qwen35_max_model_len")]
-        #[param(default = 131072, cache_key)]
-        max_model_len: u32,
-        /// vLLM `--cudagraph-capture-sizes` (FULL_AND_PIECEWISE). The compiled
-        /// pieces run on the token count padded up to the next captured size;
-        /// a uniform decode replays a FULL graph, so the GDN core and decode
-        /// attention run padded too. Empty: no padding (eager).
-        #[serde(default)]
-        cudagraph_capture_sizes: Vec<u32>,
-    },
+    Qwen35VllmNvfp4GdnDense(qwen35::archs::VllmNvfp4GdnDense),
     /// Amazon Ergo MXFP4 (`ErgoForCausalLM`, 64 layers: 1 dense + 47 SWA-512 MoE
     /// + 16 Global NoPE MoE) under pure pipeline parallelism (`PP`, `TP=1, EP=1`),
     /// aligned to vLLM on B200. Runs under `deployment: pp`.
@@ -3020,8 +2834,8 @@ impl IterArchSel {
     /// `None` for any other arch.
     pub fn draft_tokens(&self) -> Option<u32> {
         match self {
-            Self::Glm52VllmNvfp4DsaMoeSpeculative { draft_tokens, .. }
-            | Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { draft_tokens, .. }
+            Self::Glm52VllmNvfp4DsaMoeSpeculative(arch) => arch.draft_tokens(),
+            Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { draft_tokens, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
             | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { draft_tokens, .. }
             | Self::Glm53VllmNvfp4DsaMoeDflash2 { draft_tokens, .. }
@@ -3045,6 +2859,11 @@ impl IterArchSel {
     /// The model identity/dims this arch operates on (every variant carries it).
     pub fn model(&self) -> &ModelSpec {
         match self {
+            Self::Qwen35VllmNvfp4GdnDense(arch) => arch.model(),
+            Self::Glm52VllmNvfp4DsaMoe(arch) => arch.model(),
+            Self::Glm52VllmNvfp4PpDsaMoe(arch) => arch.model(),
+            Self::Glm52VllmNvfp4DsaMoeSpeculative(arch) => arch.model(),
+            Self::Glm52SglangNvfp4TpDsaMoe(arch) => arch.model(),
             Self::Qwen36Local { model, .. }
             | Self::Llama3Dense { model }
             | Self::Llama3DenseTp { model, .. }
@@ -3061,11 +2880,8 @@ impl IterArchSel {
             | Self::DeepseekV41VllmDpAttnEpMoe { model, .. }
             | Self::DeepseekV41VllmPp { model, .. }
             | Self::Glm52VllmDsaMoe { model, .. }
-            | Self::Glm52VllmNvfp4DsaMoe { model, .. }
-            | Self::Glm52VllmNvfp4PpDsaMoe { model, .. }
             | Self::Glm52VllmNvfp4DpAttnDsaMoe { model, .. }
             | Self::Glm53VllmNvfp4DpAttnEpMoeDflash2 { model, .. }
-            | Self::Glm52VllmNvfp4DsaMoeSpeculative { model, .. }
             | Self::Glm53VllmNvfp4DsaMoeDflash2 { model, .. }
             | Self::Glm53FlashVllmFp8KdaDsaMoe { model, .. }
             | Self::Glm53FlashVllmFp8PpKdaDsaMoe { model, .. }
@@ -3075,10 +2891,8 @@ impl IterArchSel {
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoe { model, .. }
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { model, .. }
             | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { model, .. }
-            | Self::Glm52SglangNvfp4TpDsaMoe { model, .. }
             | Self::InklingVllmNvfp4RelAttnMoe { model, .. }
             | Self::MimoV2VllmFp8SwaMoe { model, .. }
-            | Self::Qwen35VllmNvfp4GdnDense { model, .. }
             | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { model, .. }
             | Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { model, .. }
             | Self::ErgoVllmMxfp4Pp { model, .. }
@@ -3100,11 +2914,13 @@ impl IterArchSel {
     /// vLLM defaults it. Every variant is listed so a new one decides which.
     pub fn max_model_len(&self) -> anyhow::Result<u32> {
         match self {
-            Self::Glm52VllmNvfp4DsaMoe { max_model_len, .. }
-            | Self::Glm52VllmNvfp4PpDsaMoe { max_model_len, .. }
-            | Self::Glm52VllmNvfp4DpAttnDsaMoe { max_model_len, .. }
+            Self::Qwen35VllmNvfp4GdnDense(arch) => arch.max_model_len(),
+            Self::Glm52VllmNvfp4DsaMoe(arch) => arch.max_model_len(),
+            Self::Glm52VllmNvfp4PpDsaMoe(arch) => arch.max_model_len(),
+            Self::Glm52VllmNvfp4DsaMoeSpeculative(arch) => arch.max_model_len(),
+            Self::Glm52SglangNvfp4TpDsaMoe(arch) => arch.max_model_len(),
+            Self::Glm52VllmNvfp4DpAttnDsaMoe { max_model_len, .. }
             | Self::Glm53VllmNvfp4DpAttnEpMoeDflash2 { max_model_len, .. }
-            | Self::Glm52VllmNvfp4DsaMoeSpeculative { max_model_len, .. }
             | Self::Glm53VllmNvfp4DsaMoeDflash2 { max_model_len, .. }
             | Self::Glm53FlashVllmFp8KdaDsaMoe { max_model_len, .. }
             | Self::Glm53FlashVllmFp8PpKdaDsaMoe { max_model_len, .. }
@@ -3114,10 +2930,8 @@ impl IterArchSel {
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoe { max_model_len, .. }
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { max_model_len, .. }
             | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { max_model_len, .. }
-            | Self::Glm52SglangNvfp4TpDsaMoe { max_model_len, .. }
             | Self::InklingVllmNvfp4RelAttnMoe { max_model_len, .. }
             | Self::MimoV2VllmFp8SwaMoe { max_model_len, .. }
-            | Self::Qwen35VllmNvfp4GdnDense { max_model_len, .. }
             | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { max_model_len, .. }
             | Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { max_model_len, .. }
             | Self::ErgoVllmMxfp4Pp { max_model_len, .. }
@@ -3384,13 +3198,34 @@ mod iter_tests {
         assert!(tags.contains(&"glm52_vllm_dsa_moe"));
     }
 
+    /// `list-params` publishes the default draft depth; serde applies it. They are written separately on each field.
+    #[test]
+    fn published_draft_depths_are_the_ones_parsed() {
+        let mut checked = 0;
+        for (tag, params) in IterArchSel::SCHEMA {
+            let schema = serde_json::to_value(params).unwrap();
+            let schema = schema.as_array().unwrap();
+            let Some(depth) = schema.iter().find(|p| p["name"] == "draft_tokens").and_then(|p| p["default"].as_u64()) else {
+                continue;
+            };
+            let mut arch = serde_json::json!({"type": tag, "model_config": "unread", "fp8": false});
+            for param in schema.iter().filter(|p| p["required"] == true) {
+                arch[param["name"].as_str().unwrap()] = param["choices"].get(0).cloned().unwrap_or(1.into());
+            }
+            let parsed: IterArchSel = serde_json::from_value(arch).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            assert_eq!(parsed.draft_tokens().map(u64::from), Some(depth), "{tag}");
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
     #[test]
     fn glm52_nvfp4_selector_defaults_to_tp4_ep4() {
         let parsed: IterArchSel = serde_json::from_str(
             r#"{"type":"glm52_vllm_nvfp4_dsa_moe","model_config":"model/config/glm52_nvfp4.json","fp8":false}"#,
         )
         .expect("B200 NVFP4 GLM selector parses");
-        let IterArchSel::Glm52VllmNvfp4DsaMoe {
+        let IterArchSel::Glm52VllmNvfp4DsaMoe(glm52::archs::VllmNvfp4DsaMoe {
             model,
             ep_size,
             nvl_num_gpu,
@@ -3400,7 +3235,7 @@ mod iter_tests {
             mtp_mode,
             expert_popularity_file,
             token_corpus_file,
-        } = &parsed
+        }) = &parsed
         else {
             panic!("expected glm52_vllm_nvfp4_dsa_moe")
         };
@@ -3425,7 +3260,7 @@ mod iter_tests {
             r#"{"type":"glm52_sglang_nvfp4_tp_dsa_moe","model_config":"model/config/glm52_nvfp4.json","fp8":false,"tp_size":4,"max_model_len":8192}"#,
         )
         .expect("SGLang NVFP4 pure-TP selector parses");
-        let IterArchSel::Glm52SglangNvfp4TpDsaMoe {
+        let IterArchSel::Glm52SglangNvfp4TpDsaMoe(glm52::archs::SglangNvfp4TpDsaMoe {
             model,
             tp_size,
             max_model_len,
@@ -3434,7 +3269,7 @@ mod iter_tests {
             mtp_mode,
             expert_popularity_file,
             token_corpus_file,
-        } = &parsed
+        }) = &parsed
         else {
             panic!("expected glm52_sglang_nvfp4_tp_dsa_moe")
         };

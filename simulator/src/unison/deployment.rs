@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
+use engine::model::spec::BUILD_CONTEXT;
 
 use crate::arch_selector::inputs as arch_build;
 use crate::arch_selector::inputs::{ArchInputs, Glm53Dflash2Draft};
@@ -27,14 +28,12 @@ use crate::model::glm53_flash::dp_ep::moe::{MoeExchange, MoeKernelPath};
 use crate::model::iterwise::UnisonIterwiseModel;
 use crate::model::qwen3_moe::layerwise::{UnisonQwen3AttnLayerwiseModel, UnisonQwen3FfnLayerwiseModel};
 use crate::model::{
-    ergo, glm52, glm53_flash, inkling, kimi_k31, llama3, mimo_v2, minimax_m4, qwen35, qwen36_local, qwen3_moe,
+    ergo, glm52, glm53_flash, inkling, kimi_k31, llama3, mimo_v2, minimax_m4, qwen36_local, qwen3_moe,
     qwen4_exp,
 };
 
 /// Non-adjacent identical layers also merge into one group: the fewest slots.
 const FOLDING: LayerFolding = LayerFolding::AllIdentical;
-
-const BUILD_CONTEXT: &str = "building the Unison model (often a missing profile.db row)";
 
 /// A model of plain iterations (one row per decode request). For a pipeline arch it is one iteration run through all stages in turn, for
 /// offline prediction. `step_tokens` is the most tokens the scheduler runs in a step (None: no chunking); only programs that size a
@@ -71,10 +70,7 @@ pub fn iterwise(sel: &IterArchSel, step_tokens: Option<u32>, gpu: &str, name: &s
             let ArchInputs { model, parallel, demand, .. } = arch_build::qwen36_local_inputs(sel, gpu)?;
             Arc::new(qwen36_local::build(name, &model, &parallel, &demand, bridge).context(BUILD_CONTEXT)?)
         }
-        IterArchSel::Qwen35VllmNvfp4GdnDense { .. } => {
-            let ArchInputs { model, parallel, .. } = arch_build::qwen35_inputs(sel, gpu)?;
-            Arc::new(qwen35::build(name, &model, &parallel, bridge).context(BUILD_CONTEXT)?)
-        }
+        IterArchSel::Qwen35VllmNvfp4GdnDense(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::InklingVllmNvfp4RelAttnMoe { .. } => {
             let ArchInputs { model, parallel, demand, .. } = arch_build::inkling_inputs(sel, gpu)?;
             ensure!(parallel.tp_size >= 2, "Inkling needs tp_size >= 2: only its fused tensor-parallel boundaries are modelled");
@@ -116,15 +112,9 @@ pub fn iterwise(sel: &IterArchSel, step_tokens: Option<u32>, gpu: &str, name: &s
             let ArchInputs { model: (model, mtp_mode), parallel, demand, .. } = arch_build::glm52_all_to_all_inputs(sel, gpu)?;
             Arc::new(glm52::all_to_all::build(name, &model, &parallel, &demand, sel.model().fp8, mtp_mode, FOLDING, bridge).context(BUILD_CONTEXT)?)
         }
-        IterArchSel::Glm52VllmNvfp4DsaMoe { .. } => {
-            let ArchInputs { model, parallel, demand, .. } = arch_build::glm52_nvfp4_inputs(sel, gpu)?;
-            Arc::new(glm52::tensor_parallel::build(name, &model, &parallel, &demand, FOLDING, bridge).context(BUILD_CONTEXT)?)
-        }
+        IterArchSel::Glm52VllmNvfp4DsaMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe { .. } => Arc::new(glm52_data_parallel(sel, None, gpu, name, bridge)?),
-        IterArchSel::Glm52SglangNvfp4TpDsaMoe { .. } => {
-            let ArchInputs { model: (model, mtp_mode), parallel, demand, .. } = arch_build::glm52_sglang_inputs(sel, gpu)?;
-            Arc::new(glm52::sglang_tensor_parallel::build(name, &model, &parallel, &demand, mtp_mode, FOLDING, bridge).context(BUILD_CONTEXT)?)
-        }
+        IterArchSel::Glm52SglangNvfp4TpDsaMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::MinimaxM4Pp { .. } => Arc::new(minimax_m4_whole_pipeline(sel, gpu, name, bridge)?),
         IterArchSel::ErgoVllmMxfp4Pp { .. }
         | IterArchSel::Glm52VllmNvfp4PpDsaMoe { .. }
@@ -174,16 +164,7 @@ pub fn speculative(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBri
                 &model, &parallel.target, &demand, parallel.engram_fetch, &dspark.cfg, &dspark.demand, dspark.draft_tokens, parallel.dflash)?;
             Arc::new(DeepseekV41SpeculativeModel::build(&name, deployment.with_constants(constants(sel)?), bridge).context(BUILD_CONTEXT)?)
         }
-        IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { .. } => {
-            let ArchInputs { model: (model, mtp), parallel, demand, .. } = arch_build::glm52_mtp_inputs(sel, gpu)?;
-            let mtp = glm52::tensor_parallel::MtpDeployment {
-                draft_tokens: mtp.draft_tokens,
-                mode: mtp.mode,
-                first_demand: mtp.first_demand,
-                recurrent_demand: mtp.recurrent_demand,
-            };
-            Arc::new(glm52::tensor_parallel::build_speculative(name, &model, &parallel, &demand, &mtp, FOLDING, bridge).context(BUILD_CONTEXT)?)
-        }
+        IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. } => {
             let ArchInputs { model: (model, draft), parallel, demand, .. } = arch_build::glm53_dflash2_inputs(sel, gpu)?;
             Arc::new(glm52::tensor_parallel::build_dflash2(name, &model, &parallel, &demand, &dflash2_deployment(draft), FOLDING, bridge).context(BUILD_CONTEXT)?)
@@ -235,10 +216,7 @@ pub fn pipeline(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge
     Ok(match sel {
         IterArchSel::ErgoVllmMxfp4Pp { .. } => parts!(ergo_pipeline(sel, gpu, name, bridge)?),
         IterArchSel::MinimaxM4Pp { .. } => parts!(minimax_m4_pipeline(sel, gpu, name, bridge)?, |_| None),
-        IterArchSel::Glm52VllmNvfp4PpDsaMoe { .. } => {
-            let ArchInputs { model, parallel, demand, .. } = arch_build::glm52_pp_inputs(sel, gpu)?;
-            parts!(glm52::pipeline::build(name, &model, &parallel, &demand, FOLDING, bridge).context(BUILD_CONTEXT)?)
-        }
+        IterArchSel::Glm52VllmNvfp4PpDsaMoe(arch) => parts!(arch.build(name, gpu, bridge)?),
         IterArchSel::DeepseekV41VllmPp { .. } => {
             let ArchInputs { model, parallel: (parallel, engram_fetch), demand, .. } = arch_build::deepseek_v41_pp_inputs(sel, gpu)?;
             parts!(deepseek_v41::pipeline::Pipeline::build(&name, &model, &parallel, &demand, &constants(sel)?, engram_fetch, bridge).context(BUILD_CONTEXT)?)

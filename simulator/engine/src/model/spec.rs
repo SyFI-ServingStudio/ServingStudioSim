@@ -67,6 +67,25 @@ pub fn max_position_embeddings(path: &Path) -> Result<u32> {
         })
 }
 
+/// What every `arch` type tells the deployment about itself, whatever model it is.
+pub trait ArchParams {
+    fn model(&self) -> &ModelSpec;
+
+    /// The longest request it serves, in tokens (prompt, output and any tokens a verify reads ahead).
+    fn max_model_len(&self) -> Result<u32>;
+
+    /// The verify width less one, for an arch that drafts; it runs on the `speculative` worker.
+    fn draft_tokens(&self) -> Option<u32> {
+        None
+    }
+}
+
+/// The error context of building an arch's model.
+pub const BUILD_CONTEXT: &str = "building the Unison model (often a missing profile.db row)";
+
+/// The `routing` choices of an arch (mirror of [`RoutingKind`]).
+pub const ROUTING_KINDS: [&str; 4] = ["uniform", "random", "popularity", "corpus"];
+
 /// Where a MoE arch's expert demand comes from: synthetic uniform/random
 /// demand, or a measured distribution loaded from `expert_popularity_file`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]

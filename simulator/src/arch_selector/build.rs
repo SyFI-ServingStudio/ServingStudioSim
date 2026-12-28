@@ -483,7 +483,7 @@ pub(crate) fn slot_configs(
 mod tests {
     use super::*;
     use crate::arch_selector::config::{ModelSpec, RoutingKind};
-    use crate::model::glm52::config::Glm52MtpMode;
+    use crate::model::glm52::{self, config::Glm52MtpMode};
     use std::path::Path;
 
     fn glm52_model_spec() -> ModelSpec {
@@ -501,7 +501,7 @@ mod tests {
     #[test]
     fn speculative_glm52_builds_through_its_typed_predict_dispatch() {
         let bridge = PerfApiBridge::structure_only();
-        let selector = IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative {
+        let selector = IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative(glm52::archs::VllmNvfp4DsaMoeSpeculative {
             model: glm52_model_spec(),
             ep_size: 4,
             nvl_num_gpu: 4,
@@ -512,7 +512,7 @@ mod tests {
             draft_tokens: 5,
             expert_popularity_file: None,
             token_corpus_file: None,
-        };
+        });
         let (built, drafts) =
             build_speculative_iter_model(&selector, "NVIDIA B200", "test", &bridge)
                 .expect("build the speculative NVFP4 GLM");
@@ -524,7 +524,7 @@ mod tests {
         // A speculative iteration bills the target's slots plus five draft
         // passes, so its cost log is a different shape and no consumer can
         // read one as the other.
-        let target = IterArchSel::Glm52VllmNvfp4DsaMoe {
+        let target = IterArchSel::Glm52VllmNvfp4DsaMoe(glm52::archs::VllmNvfp4DsaMoe {
             model: glm52_model_spec(),
             ep_size: 4,
             nvl_num_gpu: 4,
@@ -534,7 +534,7 @@ mod tests {
             mtp_mode: Glm52MtpMode::Off,
             expert_popularity_file: None,
             token_corpus_file: None,
-        };
+        });
         let target = build_iter_model(&target, "NVIDIA B200", "test", &bridge).unwrap();
         assert!(built.cost_log_manifest().slots.len() > target.cost_log_manifest().slots.len());
         assert_eq!(built.num_attn_shards(), 4);

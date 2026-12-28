@@ -9,6 +9,7 @@
 //!   - `#[derive(ProviderSchema)]` on a `#[serde(tag = "type")]` enum →
 //!     `pub const SCHEMA: &[(&str, &[ParamDef])]`, one row per variant: the
 //!     serde-snake_case tag plus that variant's own (non-flatten) field params.
+//!     A `Variant(Params)` takes the `PARAMS` of its `ParamStruct`.
 //!
 //! Name + wire type are inferred from the field's Rust type; the description is
 //! the field's `///` doc comment. Everything serde/clap cannot express rides on
@@ -115,10 +116,15 @@ pub fn derive_provider_schema(input: TokenStream) -> TokenStream {
         let fields = match &v.fields {
             Fields::Named(named) => named.named.iter().collect::<Vec<_>>(),
             Fields::Unit => Vec::new(),
+            Fields::Unnamed(one) if one.unnamed.len() == 1 => {
+                let params = &one.unnamed[0].ty;
+                rows.push(quote! { ( #tag, <#params>::PARAMS ) });
+                continue;
+            }
             Fields::Unnamed(_) => {
                 errors.push(syn::Error::new(
                     v.span(),
-                    "ProviderSchema needs struct-like or unit variants",
+                    "ProviderSchema needs struct-like, unit or single-field variants",
                 ));
                 continue;
             }

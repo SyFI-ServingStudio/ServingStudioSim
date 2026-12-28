@@ -4,6 +4,7 @@
 //! The GDN recurrence takes one of three paths: a pure decode batch is one packed launch; prefill runs the chunk delta rule; in a mixed
 //! batch the decode rows are copied out, run through their own recurrence and put back by request.
 
+pub mod archs;
 pub mod config;
 
 use crate::config::{Qwen35LinearPrecision, Qwen35Mixer, Qwen35ModelCfg, Qwen35Precisions};

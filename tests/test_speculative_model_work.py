@@ -1,6 +1,7 @@
 """Spec5 floors count executed candidates, including subsequently rejected ones."""
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -194,25 +195,18 @@ def test_dflash2_geometry_needs_its_arch(tmp_path):
     assert "requires a speculative architecture" in result["main"]["error"]
 
 
-def test_default_draft_depths_match_the_simulator_serde_defaults():
+def test_default_draft_depths_match_the_simulator_defaults(debug_sim_bin):
     """params.json omits a defaulted ``draft_tokens``; floors must resolve it to
-    the depth the simulator ran, so the hand copy tracks ``arch_selector/config.rs``."""
-    import re
-
-    source = (ROOT / "simulator/src/arch_selector/config.rs").read_text()
-    defaults = {
-        name: int(value.replace("_", ""))
-        for name, value in re.findall(r"const fn (\w+)\(\) -> u32 \{\s*([\d_]+)\s*\}", source)
+    the depth the simulator ran, so the hand copy tracks ``list-params``."""
+    listing = subprocess.run(
+        [debug_sim_bin, "list-params"], capture_output=True, text=True, check=True
+    )
+    archs = json.loads(listing.stdout)["providers"]["arch"]["iter_wise"]
+    rust = {
+        arch_type: param["default"]
+        for arch_type, arch in archs.items()
+        for param in arch["params"]
+        if param["name"] == "draft_tokens" and "default" in param
     }
-    rust = {}
-    # A variant opens at four-space indentation; its fields follow until the next one.
-    for variant, body in re.findall(r"\n    (\w+) \{\n(.*?)\n    \}", source, re.S):
-        default = re.search(
-            r'#\[serde\(default = "(\w+)"\)\][^\n]*\n(?:\s*#\[[^\n]*\n)*\s*draft_tokens: u32',
-            body,
-        )
-        if default:
-            arch_type = re.sub(r"(?<!^)(?=[A-Z])", "_", variant).lower()
-            rust[arch_type] = defaults[default.group(1)]
     assert rust == floors._DEFAULT_DRAFT_TOKENS
     assert set(rust) == floors._SPECULATIVE_ARCHS
