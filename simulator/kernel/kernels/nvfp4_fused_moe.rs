@@ -112,6 +112,19 @@ pub struct Nvfp4FusedMoeKernelInput {
     pub num_tokens: u32,
 }
 
+/// Whether these backends compute the top-k from router logits inside the call, or are given expert ids. A call that selects by itself
+/// sends every row it gets to experts, a CUDA graph's padding rows too; one that is given ids skips the rows with id -1, which vLLM's
+/// routers write for padding (0.36.0 `fused_moe/runner/moe_runner.py` 649-677, `experts/trtllm_nvfp4_moe.py`). None: some do, some do not.
+pub fn selects_experts_itself(backends: &[&str]) -> Option<bool> {
+    let given_ids = |backend: &&str| match *backend {
+        "flashinfer_trtllm_routed_sm100" | "flashinfer_trtllm_routed_sm100_fork" | "flashinfer_trtllm_sm100_mxfp4" | "cutedsl_routed_fused_fc1_fc2_sm100" => true,
+        "flashinfer_trtllm_sm100" | "flashinfer_trtllm_sm100_deferred_finalize" | "flashinfer_trtllm_fp8_block_sm100" | "flashinfer_trtllm_sm100_mxfp4_bf16" => false,
+        other => panic!("nvfp4_fused_moe backend {other}: say here whether it selects the experts itself"),
+    };
+    let count = backends.iter().filter(|backend| given_ids(backend)).count();
+    if count == 0 { Some(true) } else if count == backends.len() { Some(false) } else { None }
+}
+
 pub struct Nvfp4FusedMoeSpec;
 
 impl KernelSpec for Nvfp4FusedMoeSpec {
@@ -251,6 +264,13 @@ mod tests {
             extra_token_points: Vec::new(),
             gated_activation: None,
         }
+    }
+
+    #[test]
+    fn the_backend_says_who_selects_the_experts() {
+        assert_eq!(selects_experts_itself(&["flashinfer_trtllm_sm100"]), Some(true));
+        assert_eq!(selects_experts_itself(&["cutedsl_routed_fused_fc1_fc2_sm100", "flashinfer_trtllm_routed_sm100"]), Some(false));
+        assert_eq!(selects_experts_itself(&["flashinfer_trtllm_sm100", "flashinfer_trtllm_routed_sm100"]), None);
     }
 
     #[test]
