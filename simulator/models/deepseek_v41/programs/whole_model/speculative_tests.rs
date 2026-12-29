@@ -133,7 +133,7 @@ fn group(prefill: &[(u32, u32)], decode_requests: Vec<SpeculativeDecodeInput>) -
 }
 
 fn step(groups: Vec<SpeculativeArchGroupInput>) -> SpeculativeArchInput {
-    SpeculativeArchInput { draft_tokens: DRAFT_TOKENS, tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups, dsa_cp: Vec::new() }
+    SpeculativeArchInput { draft_tokens: DRAFT_TOKENS, tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups, drafts_unused: false, dsa_cp: Vec::new() }
 }
 
 /// Thresholds in rows (6 per request): swap-AB 16, shared experts 256, projections 1024, replay 768, capture 2048; FULL graph 64 requests.

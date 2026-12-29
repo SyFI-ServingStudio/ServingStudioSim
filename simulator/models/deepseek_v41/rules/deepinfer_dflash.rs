@@ -363,6 +363,7 @@ mod tests {
                 group(&[(3000, 6); 2]),
             ],
             tokens_per_source_rank: Vec::new(),
+            drafts_unused: false,
             dsa_cp: Vec::new(),
         };
         let (target, ranks, draft) = normalize_dp_dspark_input(

@@ -49,6 +49,7 @@ fn step(prefills: Vec<(u32, u32)>, decodes: Vec<u32>) -> SpeculativeArchInput {
             decode_requests: decodes.into_iter().map(|kv_len| SpeculativeDecodeInput { kv_len, query_len: 9, committed_rows: 1 }).collect(),
         }],
         tokens_per_source_rank: vec![],
+        drafts_unused: false,
         dsa_cp: Vec::new(),
     }
 }

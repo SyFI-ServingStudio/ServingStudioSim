@@ -352,6 +352,7 @@ fn verify_step(draft_tokens: u32, groups: u32, requests: u32) -> SpeculativeArch
             })
             .collect(),
         tokens_per_source_rank: Vec::new(),
+        drafts_unused: false,
         dsa_cp: Vec::new(),
     }
 }

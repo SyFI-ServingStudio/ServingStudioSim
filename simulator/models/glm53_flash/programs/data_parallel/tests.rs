@@ -62,7 +62,7 @@ pub(super) fn verify_input(width: u32, ranks: Ranks) -> SpeculativeArchInput {
             }
         })
         .collect();
-    SpeculativeArchInput { draft_tokens: width - 1, tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups, dsa_cp: Vec::new() }
+    SpeculativeArchInput { draft_tokens: width - 1, tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups, drafts_unused: false, dsa_cp: Vec::new() }
 }
 
 fn padded_rows(ranks: &[IterationBatch]) -> Vec<u32> {

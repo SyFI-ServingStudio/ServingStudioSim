@@ -377,6 +377,7 @@ mod tests {
                     .sum(),
             }],
             tokens_per_source_rank: Vec::new(),
+            drafts_unused: false,
             dsa_cp: Vec::new(),
         }
     }

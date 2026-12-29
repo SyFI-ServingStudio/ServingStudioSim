@@ -99,7 +99,7 @@ fn groups_of(pattern: &[Group], count: u16) -> Vec<Group> {
 }
 
 fn speculative_input(groups: &[Group], draft_tokens: u32) -> SpeculativeArchInput {
-    SpeculativeArchInput { draft_tokens, groups: groups.iter().map(Group::speculative).collect(), tokens_per_source_rank: vec![], dsa_cp: Vec::new() }
+    SpeculativeArchInput { draft_tokens, groups: groups.iter().map(Group::speculative).collect(), tokens_per_source_rank: vec![], drafts_unused: false, dsa_cp: Vec::new() }
 }
 
 fn iterwise_input(groups: Vec<ArchGroupInput>) -> UnifiedArchInput {

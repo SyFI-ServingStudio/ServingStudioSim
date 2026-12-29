@@ -24,7 +24,7 @@ fn draft_context_kv_shapes_and_no_swapab() {
     // Two requests verifying 6 rows each.
     let request = SpeculativeDecodeInput { kv_len: 900, query_len: 6, committed_rows: 1 };
     let group = SpeculativeArchGroupInput { batch_tokens: 12, decode_tokens: 12, total_kv_len: 1800, decode_requests: vec![request; 2], ..Default::default() };
-    let step = SpeculativeArchInput { draft_tokens: 5, tokens_per_source_rank: vec![12], groups: vec![group], dsa_cp: Vec::new() };
+    let step = SpeculativeArchInput { draft_tokens: 5, tokens_per_source_rank: vec![12], groups: vec![group], drafts_unused: false, dsa_cp: Vec::new() };
     let batch = model.rules().speculative_batch(&step).unwrap();
     assert!(batch.step(BatchStep::Named(DRAFT)).padded_token_count <= 16);
     let run = launches(&model.compiled, &batch);

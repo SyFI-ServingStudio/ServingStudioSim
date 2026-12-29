@@ -24,7 +24,7 @@
 use crate::worker::kv::KvCacheStore;
 use std::sync::Arc;
 
-use common::{DecodingStrategy, SharedRequests, Time};
+use common::{DecodingStrategy, RequestRecord, SharedRequests, Time};
 use contract::{
     DsaCpChunk, DsaCpScope, SpeculativeArchGroupInput, SpeculativeArchInput,
     SpeculativeDecodeInput, SpeculativeUnifiedModel,
@@ -35,6 +35,15 @@ use crate::worker::execution::IterModelExecution;
 use crate::worker::types::IterBatchPlan;
 
 use super::dsa_cp_split::{contiguous_segments, water_fill_shares};
+
+/// Output tokens `record`'s request has still to emit.
+fn outputs_left(record: &RequestRecord) -> u32 {
+    record
+        .request
+        .definition
+        .target_output_tokens
+        .saturating_sub(record.progress.output_tokens_emitted)
+}
 
 pub struct SpeculativeIterExecution<M: SpeculativeUnifiedModel> {
     model: Arc<M>,
@@ -103,12 +112,15 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
         out.groups.truncate(num_partitions);
 
         let max_model_len = self.model.max_model_len();
+        out.drafts_unused = true;
         for partition in 0..num_partitions as u16 {
             let group = &mut out.groups[partition as usize];
             group.clear();
             for request in kv_store.prefill_admits(partition) {
                 let resolved_prefill = kv_store.resolved_prefill_context(request);
                 let (prefix_tokens, chunk_tokens) = resolved_prefill.active_chunk();
+                let finishes = chunk_tokens == resolved_prefill.remaining_prefill_tokens();
+                out.drafts_unused &= !finishes || outputs_left(&requests.borrow()[request]) <= 1;
                 group
                     .prefill_chunk_pairs
                     .push((prefix_tokens, chunk_tokens));
@@ -130,13 +142,9 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
                         "speculative worker received standard request {}",
                         request.0
                     );
+                    let outputs_left = outputs_left(record);
                     assert!(
-                        record
-                            .request
-                            .definition
-                            .target_output_tokens
-                            .saturating_sub(record.progress.output_tokens_emitted)
-                            > 0,
+                        outputs_left > 0,
                         "completed request {} remained in speculative decode membership",
                         request.0
                     );
@@ -164,13 +172,12 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
                         request,
                         record.progress.output_tokens_emitted,
                         accept_rate,
-                        record
-                            .request
-                            .definition
-                            .target_output_tokens
-                            .saturating_sub(record.progress.output_tokens_emitted),
+                        outputs_left,
                         query_len,
                     );
+                    // Its drafts may all be rejected, so only the last token is
+                    // sure to end it.
+                    out.drafts_unused &= outputs_left <= 1;
                     let current_kv = current_kv as u32;
                     group.decode_requests.push(SpeculativeDecodeInput {
                         // Resident KV excludes the pending target input token.
@@ -331,7 +338,7 @@ where
 mod tests {
     use super::*;
 
-    use common::{AcceptanceProfile, RequestId, SharedRequests, WorkerId};
+    use common::{AcceptanceProfile, RequestId, SessionInput, SharedRequests, WorkerId};
     use crate::test_helpers::shared_with;
     use kernel::{CostManifest, CostManifestDoc, LeafMetrics};
     use crate::worker::kv::{KvAccounting, KvCacheStore};
@@ -449,6 +456,44 @@ mod tests {
             "away from max_model_len the width is the profiled kernel shape"
         );
         assert_eq!(input.draft_tokens, DRAFT_TOKENS);
+    }
+
+    /// Drafts are of use to a decode with more than its last token to sample,
+    /// and to a prompt that ends this step and has more than one; one such
+    /// request in the step is enough.
+    #[test]
+    fn a_step_says_when_no_request_can_use_its_drafts() {
+        // A decode that has emitted one of its `outputs[0]` tokens, and a
+        // prompt of 8 that computes `chunk` of it.
+        let step = |outputs: [u32; 2], chunk: u32| {
+            let (mut kv_store, requests) = resident_decodes(2, PROMPT_TOKENS);
+            let prompt = RequestId(1);
+            {
+                let mut store = requests.borrow_mut();
+                for id in 0..2 {
+                    store[RequestId(id)].request.definition.target_output_tokens =
+                        outputs[id as usize];
+                }
+                store[prompt].progress = Default::default();
+            }
+            kv_store.release(prompt, 0);
+            if chunk > 0 {
+                let context =
+                    kv_store.preview_prefill_context(0, PROMPT_TOKENS, SessionInput::Standalone);
+                let footprint = kv_store.footprint(prompt, PROMPT_TOKENS, outputs[1]);
+                kv_store.reserve_chunked_prefill_context(prompt, 0, context, footprint, Time::ZERO);
+                kv_store.schedule_prefill_chunk(prompt, 0, chunk);
+            }
+            let mut input = SpeculativeArchInput::default();
+            execution().build_input(&kv_store, &requests, &plan_running_decode(true), &mut input);
+            input.drafts_unused
+        };
+        assert!(!step([3, 9], 0));
+        assert!(step([2, 9], 0), "the decode samples its last token");
+        assert!(step([2, 9], 4), "and the prompt goes on");
+        assert!(!step([2, 9], 8), "the prompt ends");
+        assert!(step([2, 1], 8), "its only token is this one");
+        assert!(!step([3, 9], 4), "the decode has a verify to come");
     }
 
     #[test]

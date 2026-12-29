@@ -35,7 +35,7 @@ fn step(prefills: Vec<(u32, u32)>, requests: u32) -> SpeculativeArchInput {
         prefill_chunk_pairs: prefills,
         decode_requests: vec![request; requests as usize],
     };
-    SpeculativeArchInput { draft_tokens: 7, tokens_per_source_rank: vec![group.batch_tokens], groups: vec![group], dsa_cp: Vec::new() }
+    SpeculativeArchInput { draft_tokens: 7, tokens_per_source_rank: vec![group.batch_tokens], groups: vec![group], drafts_unused: false, dsa_cp: Vec::new() }
 }
 
 /// vLLM's decode top-k: cooperative up to 64 rows, then the graph's own in a FULL graph, else the persistent one.

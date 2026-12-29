@@ -953,6 +953,7 @@ mod tests {
                 ..Default::default()
             }],
             tokens_per_source_rank: Vec::new(),
+            drafts_unused: false,
             dsa_cp: Vec::new(),
         };
         let mut mixed = decode.clone();

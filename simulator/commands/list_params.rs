@@ -14,6 +14,7 @@
 //!     (`network`);
 //!   - `predict_cases`: per `timing-predict` arch selector, the fields of one
 //!     case. `groups`: a case is `{groups: [...]}`, each group these fields;
+//!     a speculative case may also set `drafts_unused` beside them;
 //!     `case`: a case is an object of these fields. How many groups a model
 //!     takes is the model's (`cost-trees` gives it as `predict.groups`).
 //!

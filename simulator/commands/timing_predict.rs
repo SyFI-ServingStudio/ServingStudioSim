@@ -311,6 +311,10 @@ impl PredictCase {
 #[serde(deny_unknown_fields)]
 struct SpeculativePredictCase {
     groups: Vec<SpeculativePredictGroup>,
+    /// `SpeculativeArchInput::drafts_unused`: no request can use drafts proposed
+    /// after this step.
+    #[serde(default)]
+    drafts_unused: bool,
 }
 
 /// Decode is EITHER the exact `[final verify-row KV length, query width]` pairs
@@ -825,6 +829,7 @@ fn speculative_iter_inputs(
                 draft_tokens,
                 groups,
                 tokens_per_source_rank,
+                drafts_unused: case.drafts_unused,
                 dsa_cp: Vec::new(),
             };
             model

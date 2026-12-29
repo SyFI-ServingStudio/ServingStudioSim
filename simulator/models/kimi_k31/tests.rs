@@ -114,7 +114,7 @@ fn clipped_verifies(count: u32, first_context: u32) -> Vec<SpeculativeDecodeInpu
 /// One iteration: groups repeat until all dp groups are filled.
 fn iteration(dp_size: u16, groups: &[SpeculativeArchGroupInput]) -> SpeculativeArchInput {
     let groups: Vec<_> = (0..usize::from(dp_size)).map(|index| groups[index % groups.len()].clone()).collect();
-    SpeculativeArchInput { draft_tokens: DRAFT_TOKENS, tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups, dsa_cp: Vec::new() }
+    SpeculativeArchInput { draft_tokens: DRAFT_TOKENS, tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups, drafts_unused: false, dsa_cp: Vec::new() }
 }
 
 /// Covers decode only, prefill only, mixed, an empty DP group, one-token appends, shortened verify, unbalanced groups, and both sides of

@@ -149,7 +149,7 @@ fn speculative_step(groups: u16, pattern: &[ArchGroupInput], width: u32) -> Spec
             total_kv_len: group.total_kv_len,
         }
     }).collect();
-    SpeculativeArchInput { draft_tokens: width - 1, tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups, dsa_cp: Vec::new() }
+    SpeculativeArchInput { draft_tokens: width - 1, tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups, drafts_unused: false, dsa_cp: Vec::new() }
 }
 
 // ───────────────────────── one model ─────────────────────────

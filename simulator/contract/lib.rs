@@ -196,6 +196,7 @@ impl UnifiedArchInput {
             draft_tokens: 0,
             groups,
             tokens_per_source_rank: self.tokens_per_source_rank.clone(),
+            drafts_unused: false,
             dsa_cp: Vec::new(),
         }
     }
@@ -600,6 +601,12 @@ pub struct SpeculativeArchInput {
     pub draft_tokens: u32,
     pub groups: Vec<SpeculativeArchGroupInput>,
     pub tokens_per_source_rank: Vec<u32>,
+    /// No request of any group can use drafts proposed after this step: each is
+    /// a prompt chunk short of the prompt's end, or samples its request's last
+    /// output token. An engine that looks ahead then runs only the drafter's
+    /// first pass, which keeps its KV in step (vLLM `Scheduler._drafts_unused`,
+    /// agreed over the DP ranks); whether one does is the model's to say.
+    pub drafts_unused: bool,
     /// Prefill chunks whose DSA layers run context-parallel this iteration
     /// (empty: every chunk's DSA runs on its owner rank). Only a model whose
     /// [`SpeculativeUnifiedModel::dsa_context_parallel`] is `Some` accepts any.

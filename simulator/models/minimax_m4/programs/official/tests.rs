@@ -16,7 +16,7 @@ fn build_official(stack: OfficialStack, max_requests: u32, pool_pages: Option<u6
 fn official_step(appends: &[u32], decodes: &[(u32, u32, u32)]) -> SpeculativeArchInput {
     let mut group = Group { prefills: appends.iter().map(|&prefix| (prefix, 1)).collect(), decodes: decodes.iter().map(|&(history, rows, _)| (history + rows, rows)).collect() }.speculative();
     group.decode_requests.iter_mut().zip(decodes).for_each(|(request, decode)| request.committed_rows = decode.2);
-    SpeculativeArchInput { draft_tokens: 7, groups: vec![group], tokens_per_source_rank: vec![], dsa_cp: Vec::new() }
+    SpeculativeArchInput { draft_tokens: 7, groups: vec![group], tokens_per_source_rank: vec![], drafts_unused: false, dsa_cp: Vec::new() }
 }
 
 /// Eight verify rows per request at most, one-row appends after a prefix, one group, and the engine's own draft width.

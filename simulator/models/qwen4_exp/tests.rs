@@ -124,6 +124,7 @@ fn step(draft_tokens: u32, prefill_chunk_pairs: &[(u32, u32)], decode_requests: 
             total_kv_len: 0,
         }],
         tokens_per_source_rank: Vec::new(),
+        drafts_unused: false,
         dsa_cp: Vec::new(),
     }
 }
