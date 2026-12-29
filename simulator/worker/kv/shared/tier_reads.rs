@@ -18,7 +18,8 @@ use serde::Serialize;
 use common::{IdMap, RequestId, Time};
 use crate::worker::shared::advance_scope::PartitionId;
 
-use super::tier_chain::{LoadingReport, StagedCharge, TierBytes, TierHit, TierRead, TierReport};
+use super::loading_area::{LoadingReport, StagedCharge};
+use super::tier_chain::{TierBytes, TierHit, TierRead, TierReport};
 
 /// Where a read is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

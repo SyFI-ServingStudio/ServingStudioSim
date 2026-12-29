@@ -35,6 +35,7 @@ use std::collections::HashMap;
 
 use common::{RequestId, Time};
 use crate::log::{PrefixCacheEventKind, PrefixCacheEvictionReason};
+use crate::worker::kv::shared::prefix_tiers::PrefixTiers;
 use crate::worker::kv::shared::state_retention::{normalize, RoundState};
 use crate::worker::kv::shared::tier_chain::RoundContext;
 use crate::worker::kv::HandBack;
@@ -93,13 +94,10 @@ impl KvCacheStore {
     /// session's next request, else the one with its longest copy (the lower
     /// on a tie), else, with no copy left, `held_by`.
     fn session_rank(&self, session_id: u32, held_by: PartitionId) -> PartitionId {
-        if self.stage_tiers.is_none() {
+        let Some(tiers) = self.tiers.as_ref().filter(|tiers| tiers.shares_space()) else {
             return held_by;
-        }
-        let reading = self
-            .tier_reads
-            .as_ref()
-            .and_then(|reads| reads.latest_for(session_id));
+        };
+        let reading = tiers.reads().latest_for(session_id);
         let admitted = self.ledger.latest_of_session(session_id);
         if let Some((_, partition)) = reading.max(admitted) {
             return partition;
@@ -113,9 +111,10 @@ impl KvCacheStore {
 
     /// The partitions a session of `partition` may have copies on.
     fn session_ranks(&self, partition: PartitionId) -> std::ops::Range<PartitionId> {
-        match self.stage_tiers {
-            Some(_) => 0..self.prefix_caches.len() as PartitionId,
-            None => partition..partition + 1,
+        if self.tiers.as_ref().is_some_and(PrefixTiers::shares_space) {
+            0..self.prefix_caches.len() as PartitionId
+        } else {
+            partition..partition + 1
         }
     }
 
@@ -135,9 +134,9 @@ impl KvCacheStore {
     fn resident_tokens_on(&self, partition: PartitionId, session_id: u32, limit: u64) -> u64 {
         let hbm = self.prefix_caches[partition as usize].entry_tokens(session_id);
         let tier = self
-            .tier_chains
-            .get(partition as usize)
-            .and_then(|chain| chain.lookup(session_id, limit))
+            .tiers
+            .as_ref()
+            .and_then(|tiers| tiers.chain(partition).lookup(session_id, limit))
             .map_or(0, |hit| hit.tokens);
         hbm.max(tier).min(limit)
     }
@@ -194,7 +193,7 @@ impl KvCacheStore {
             prompt_end,
             shared,
         };
-        let Some(chain) = self.tier_chains.get_mut(partition as usize) else {
+        let Some(tiers) = self.tiers.as_mut() else {
             return;
         };
         // The entry keeps the round's resume positions: a cache without a
@@ -202,14 +201,17 @@ impl KvCacheStore {
         // can be shorter than the context. Supersede by what it holds, or the
         // landing would invalidate itself.
         let stored = context.positions.end();
-        chain.land_round(session_id, context, &lineage);
-        // Logging also moves what the stage's shared space spills to a
+        tiers
+            .chain_mut(partition)
+            .land_round(session_id, context, &lineage);
+        // Settling also moves what the stage's shared space spills to a
         // sibling rank, the round itself if this rank's tiers cannot hold it.
-        self.log_tier_events(partition, request, now);
+        self.settle_tiers(partition, request, now);
         let ranks = self.session_ranks(partition);
-        let kept = ranks
-            .clone()
-            .any(|rank| self.tier_chains[rank as usize].holds(session_id, stored));
+        let kept = self.tiers.as_ref().is_some_and(|tiers| {
+            let mut ranks = ranks.clone();
+            ranks.any(|rank| tiers.chain(rank).holds(session_id, stored))
+        });
         if kept {
             for rank in ranks {
                 self.invalidate_older_copies(rank, request, session_id, stored, now);
@@ -241,9 +243,11 @@ impl KvCacheStore {
                 );
             }
         }
-        if let Some(chain) = self.tier_chains.get_mut(partition as usize) {
-            chain.invalidate_older(session_id, tokens);
-            self.log_tier_events(partition, request, now);
+        if let Some(tiers) = self.tiers.as_mut() {
+            tiers
+                .chain_mut(partition)
+                .invalidate_older(session_id, tokens);
+            self.settle_tiers(partition, request, now);
         }
     }
 
@@ -259,8 +263,8 @@ impl KvCacheStore {
         let mut lineage = Vec::new();
         for rank in self.session_ranks(partition) {
             lineage.extend(self.prefix_caches[rank as usize].states_within(session_id, limit));
-            if let Some(chain) = self.tier_chains.get(rank as usize) {
-                lineage.extend(chain.states_within(session_id, limit));
+            if let Some(tiers) = self.tiers.as_ref() {
+                lineage.extend(tiers.chain(rank).states_within(session_id, limit));
             }
         }
         normalize(&mut lineage);
@@ -442,7 +446,7 @@ mod tests {
     /// Tokens session 7's next round, declaring `declared`, finds in HBM and
     /// in the fastest tier copy, and the copies each tier keeps.
     fn copies(kv_store: &KvCacheStore, declared: u64) -> (u32, Option<u64>, [u64; 2]) {
-        let chain = &kv_store.tier_chains[0];
+        let chain = &kv_store.tiers.as_ref().unwrap().chain(0);
         (
             kv_store.prefix_caches[0].peek(7, declared as u32),
             chain.lookup(7, declared).map(|hit| hit.tokens),
@@ -465,7 +469,13 @@ mod tests {
         // prompt is superseded.
         assert_eq!(copies(&kv_store, 45), (0, Some(44), [44, 0]));
         assert_eq!(
-            kv_store.tier_chains[0].lookup(7, 45).map(|hit| hit.tier),
+            kv_store
+                .tiers
+                .as_ref()
+                .unwrap()
+                .chain(0)
+                .lookup(7, 45)
+                .map(|hit| hit.tier),
             Some(0)
         );
     }
@@ -480,7 +490,7 @@ mod tests {
         assert_eq!(copies(&kv_store, 45), (40, Some(40), [40, 40]));
         land(&mut kv_store, 0, round, 44, true);
         assert_eq!(copies(&kv_store, 45), (0, Some(44), [44, 44]));
-        let chain = &kv_store.tier_chains[0];
+        let chain = &kv_store.tiers.as_ref().unwrap().chain(0);
         for tier in 0..2 {
             assert_eq!(chain.counters(tier).written_tokens, 44, "tier {tier}");
         }
@@ -511,7 +521,11 @@ mod tests {
         kv_store.complete_handoff(RequestId(0), t(1.0));
         land(&mut kv_store, 0, round, 44, true);
         assert_eq!(
-            kv_store.tier_chains[0]
+            kv_store
+                .tiers
+                .as_ref()
+                .unwrap()
+                .chain(0)
                 .lookup(7, 45)
                 .map(|hit| (hit.tier, hit.tokens)),
             Some((0, 32))
@@ -543,10 +557,10 @@ mod tests {
         let second = hand_off(&mut kv_store, 0, 0, 45);
         kv_store.drop_handoff(RequestId(0), t(1.0));
         land(&mut kv_store, 1, first, 60, true);
-        let chain = &kv_store.tier_chains[0];
+        let chain = &kv_store.tiers.as_ref().unwrap().chain(0);
         assert_eq!([chain.used_units(0), chain.used_units(1)], [60, 0]);
         land(&mut kv_store, 0, second, 50, true);
-        let chain = &kv_store.tier_chains[0];
+        let chain = &kv_store.tiers.as_ref().unwrap().chain(0);
         assert_eq!([chain.used_units(0), chain.used_units(1)], [50, 60]);
         assert_eq!(
             chain.lookup(7, 51).map(|hit| (hit.tier, hit.tokens)),
@@ -614,7 +628,12 @@ mod tests {
         let round = hand_off(&mut kv_store, 0, 0, 40);
         kv_store.complete_handoff(RequestId(0), t(1.0));
         kv_store.prefix_caches[0].shrink_to(0);
-        kv_store.tier_chains[0].invalidate_older(7, 1_000);
+        kv_store
+            .tiers
+            .as_mut()
+            .unwrap()
+            .chain_mut(0)
+            .invalidate_older(7, 1_000);
         keep_the_prompt_in_ssd_only(&mut kv_store);
         let read = kv_store
             .plan_tier_read(0, RequestId(1), 6, 1, session(7, 45), t(2.99))
@@ -630,7 +649,11 @@ mod tests {
         // HBM holds the read prompt for round 1; DRAM still the landed round.
         assert_eq!(kv_store.prefix_caches[0].peek(7, 45), 40);
         assert_eq!(
-            kv_store.tier_chains[0]
+            kv_store
+                .tiers
+                .as_ref()
+                .unwrap()
+                .chain(0)
                 .lookup(7, 45)
                 .map(|hit| (hit.tier, hit.tokens)),
             Some((0, 44))
@@ -640,7 +663,7 @@ mod tests {
     /// Put session 7's 40-token prompt back in SSD alone, as a write-through
     /// of a finished round.
     fn keep_the_prompt_in_ssd_only(kv_store: &mut KvCacheStore) {
-        kv_store.tier_chains[0].store_round(
+        kv_store.tiers.as_mut().unwrap().chain_mut(0).store_round(
             7,
             RoundContext {
                 positions: kv_store.accounting.resume_positions(40, 40),
@@ -679,7 +702,13 @@ mod tests {
         (0..3)
             .map(|rank| {
                 let mut held = [kv_store.prefix_caches[rank].entry_tokens(7), 0, 0];
-                for (tier, context) in kv_store.tier_chains[rank].copy_session(7) {
+                for (tier, context) in kv_store
+                    .tiers
+                    .as_ref()
+                    .unwrap()
+                    .chain(rank as PartitionId)
+                    .copy_session(7)
+                {
                     held[tier + 1] = context.positions.end();
                 }
                 held
@@ -715,7 +744,12 @@ mod tests {
         let evicted = kv_store.prefix_caches[0].shrink_to(0);
         assert_eq!(evicted.len(), 1);
         for context in evicted {
-            kv_store.tier_chains[0].take_hbm_eviction(context.removed.unwrap());
+            kv_store
+                .tiers
+                .as_mut()
+                .unwrap()
+                .chain_mut(0)
+                .take_hbm_eviction(context.removed.unwrap());
         }
         let round_1 = session(7, 45);
         kv_store.migrate_session(RequestId(1), round_1, 2, t(2.99));
@@ -737,7 +771,12 @@ mod tests {
         kv_store.migrate_session(RequestId(1), session(7, 45), 1, t(2.0));
         let evicted = kv_store.prefix_caches[1].shrink_to(0);
         for context in evicted {
-            kv_store.tier_chains[1].take_hbm_eviction(context.removed.unwrap());
+            kv_store
+                .tiers
+                .as_mut()
+                .unwrap()
+                .chain_mut(1)
+                .take_hbm_eviction(context.removed.unwrap());
         }
         assert_eq!(session_7(&kv_store), [NOWHERE, [0, 40, 0], NOWHERE]);
         land_round_0(&mut kv_store);
@@ -762,7 +801,12 @@ mod tests {
                 prompt_end: tokens,
                 shared: 0,
             };
-            kv_store.tier_chains[rank].land_round(7, round, &[]);
+            kv_store
+                .tiers
+                .as_mut()
+                .unwrap()
+                .chain_mut(rank as PartitionId)
+                .land_round(7, round, &[]);
         };
         // Older copies a sibling's tiers took from the shared space, whichever
         // rank has the session.

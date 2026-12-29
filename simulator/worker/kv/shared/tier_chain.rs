@@ -92,6 +92,7 @@ use common::{IdMap, Time};
 use contract::kv_layout::{KvCacheLayout, KvGrowth};
 
 use super::kv_accounting::ResumePositions;
+use super::loading_area::{LoadingAreas, LoadingQueue, StagedCharge};
 use super::state_retention::{normalize, RoundState, StateRetention, StateTag};
 
 /// What a tier is written.
@@ -249,65 +250,6 @@ impl TierBytes {
             })
             .unwrap_or_default()
     }
-}
-
-/// The loading area a staged read lands in first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LoadingQueue {
-    /// HBM's: a read from the fastest tier, or from SSD without a DRAM area.
-    Hbm,
-    /// DRAM's: an SSD read, which then hops on to HBM's.
-    Dram,
-}
-
-/// What a staged read holds in the loading areas, in tier tokens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StagedCharge {
-    pub queue: LoadingQueue,
-    /// In HBM's area: what lands in HBM.
-    pub(crate) landed: u64,
-    /// In DRAM's area (an SSD read): what the tier reads.
-    pub(crate) read: u64,
-}
-
-impl StagedCharge {
-    /// Its share of `queue`'s area.
-    fn in_area(self, queue: LoadingQueue) -> u64 {
-        match queue {
-            LoadingQueue::Hbm => self.landed,
-            LoadingQueue::Dram => self.read,
-        }
-    }
-}
-
-/// Room staged reads land in, in tier tokens.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct LoadingArea {
-    size: u64,
-    used: u64,
-}
-
-impl LoadingArea {
-    /// Whether a read of `charge` may start: it fits, or the area is empty.
-    fn fits(self, charge: u64) -> bool {
-        self.used == 0 || self.used + charge <= self.size
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct LoadingAreas {
-    fraction: f64,
-    hbm: LoadingArea,
-    /// Size 0 without an SSD behind DRAM.
-    dram: LoadingArea,
-}
-
-/// A chain's loading areas, for `kv_cache.json`; in tier tokens.
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct LoadingReport {
-    pub fraction: f64,
-    pub hbm_area: u64,
-    pub dram_area: u64,
 }
 
 /// A finished request's context, as a write-through tier stores it.
@@ -499,6 +441,38 @@ impl TierEntry {
     }
 }
 
+/// A tier's read channel: reads queue on it first in, first out.
+#[derive(Clone, Copy, Debug)]
+struct ReadChannel {
+    bytes_per_s: f64,
+    /// When it is next free.
+    free: Time,
+}
+
+impl ReadChannel {
+    /// Queue a read of `bytes` behind the earlier ones; returns when it lands.
+    fn queue(&mut self, bytes: f64, now: Time) -> Time {
+        self.free = self.free.max(now) + Time::from_s(bytes / self.bytes_per_s);
+        self.free
+    }
+
+    /// How long a read queued now waits before it starts.
+    fn wait(&self, now: Time) -> Time {
+        Time(self.free.0.saturating_sub(now.0))
+    }
+}
+
+/// An entry change about to be made: what the tier and the session's entry
+/// hold before it ([`TierChain::before`]).
+#[derive(Clone, Copy)]
+struct Before {
+    tier: usize,
+    session_id: u32,
+    entry_tokens: u64,
+    used_tokens: u64,
+    used_units: u64,
+}
+
 struct Tier {
     spec: TierSpec,
     /// Tier tokens.
@@ -512,8 +486,7 @@ struct Tier {
     /// ([`StageTierSpace`]) one per tier across the stage's ranks, so stamps
     /// order entries across ranks too.
     clock: Rc<Cell<u64>>,
-    /// When the read channel is next free.
-    channel_free: Time,
+    channel: ReadChannel,
     counters: TierCounters,
 }
 
@@ -585,6 +558,11 @@ impl Tier {
         stamp
     }
 
+    /// Context tokens of the session's entry, 0 without one.
+    fn entry_tokens(&self, session_id: u32) -> u64 {
+        self.entries.get(&session_id).map_or(0, TierEntry::tokens)
+    }
+
     /// Room left, in tier tokens.
     fn room(&self) -> u64 {
         self.capacity.saturating_sub(self.used)
@@ -607,7 +585,7 @@ pub(crate) struct TierChain {
     added_per_round: u32,
     options: TierStateOptions,
     /// Staged loading; `None`: reads land straight in HBM.
-    loading: Option<LoadingAreas>,
+    pub(crate) loading: Option<LoadingAreas>,
     /// Entry changes since the last [`Self::take_events`], when recorded.
     events: Option<Vec<TierEvent>>,
     /// In a stage's shared space ([`StageTierSpace`]): entries the last tier
@@ -653,7 +631,10 @@ impl TierChain {
                     lru: BTreeMap::new(),
                     earlier_states: 0,
                     clock: Rc::new(Cell::new(0)),
-                    channel_free: Time::ZERO,
+                    channel: ReadChannel {
+                        bytes_per_s: spec.read_gb_per_s * 1e9,
+                        free: Time::ZERO,
+                    },
                     counters: TierCounters::default(),
                 }
             })
@@ -687,28 +668,13 @@ impl TierChain {
         } else {
             0
         };
-        self.loading = Some(LoadingAreas {
-            fraction,
-            hbm: LoadingArea {
-                size: hbm_area_bytes / self.bytes.per_token.max(1),
-                used: 0,
-            },
-            dram: LoadingArea {
-                size: dram,
-                used: 0,
-            },
-        });
+        let hbm = hbm_area_bytes / self.bytes.per_token.max(1);
+        self.loading = Some(LoadingAreas::new(fraction, hbm, dram));
     }
 
-    /// Whether reads stage through loading areas.
-    pub(crate) fn is_staged(&self) -> bool {
-        self.loading.is_some()
-    }
-
-    /// Whether [`Self::staged_charge`] can put a read on DRAM's loading
-    /// queue: DRAM's area is in use (an SSD sits behind it).
-    pub(crate) fn dram_queue_in_use(&self) -> bool {
-        self.loading.is_some_and(|loading| loading.dram.size > 0)
+    /// The loading areas of a chain that stages its reads.
+    pub(crate) fn areas_mut(&mut self) -> &mut LoadingAreas {
+        self.loading.as_mut().expect("staged loading")
     }
 
     /// What a staged read from `tier` of `kv` context tokens and `states`
@@ -716,8 +682,8 @@ impl TierChain {
     /// when there is one, every other read in HBM's. `None` without staged
     /// loading.
     pub(crate) fn staged_charge(&self, tier: usize, kv: u64, states: u64) -> Option<StagedCharge> {
-        let loading = self.loading?;
-        let queue = if tier == 1 && loading.dram.size > 0 {
+        let loading = self.loading.as_ref()?;
+        let queue = if tier == 1 && loading.has_dram() {
             LoadingQueue::Dram
         } else {
             LoadingQueue::Hbm
@@ -727,37 +693,6 @@ impl TierChain {
             landed: self.landed_units_of(kv, states),
             read: self.read_units_of(tier, kv, states),
         })
-    }
-
-    fn area(&self, queue: LoadingQueue) -> LoadingArea {
-        let loading = self.loading.expect("staged loading");
-        match queue {
-            LoadingQueue::Hbm => loading.hbm,
-            LoadingQueue::Dram => loading.dram,
-        }
-    }
-
-    fn area_mut(&mut self, queue: LoadingQueue) -> &mut LoadingArea {
-        let loading = self.loading.as_mut().expect("staged loading");
-        match queue {
-            LoadingQueue::Hbm => &mut loading.hbm,
-            LoadingQueue::Dram => &mut loading.dram,
-        }
-    }
-
-    /// Whether `queue`'s area has room for the read `charge` describes.
-    pub(crate) fn area_fits(&self, queue: LoadingQueue, charge: StagedCharge) -> bool {
-        self.area(queue).fits(charge.in_area(queue))
-    }
-
-    /// The read `charge` describes takes its share of `queue`'s area.
-    pub(crate) fn take_area(&mut self, queue: LoadingQueue, charge: StagedCharge) {
-        self.area_mut(queue).used += charge.in_area(queue);
-    }
-
-    /// The read `charge` describes gives its share of `queue`'s area back.
-    pub(crate) fn release_area(&mut self, queue: LoadingQueue, charge: StagedCharge) {
-        self.area_mut(queue).used -= charge.in_area(queue);
     }
 
     /// Hop an SSD read of `hit_tokens` from DRAM's area on to HBM's: queue
@@ -771,31 +706,11 @@ impl TierChain {
         now: Time,
     ) -> Time {
         let per_token = self.bytes.per_token.max(1) as f64;
-        let before = self.used(0);
-        let dram = &mut self.tiers[0];
-        let started = dram.channel_free.max(now);
-        let ready = started
-            + Time::from_s(charge.landed as f64 * per_token / (dram.spec.read_gb_per_s * 1e9));
-        dram.channel_free = ready;
-        let entry_tokens = dram.entries.get(&session_id).map_or(0, TierEntry::tokens);
-        self.log(
-            0,
-            TierEventKind::Hop,
-            session_id,
-            (entry_tokens, entry_tokens),
-            before,
-            hit_tokens,
-            Some(ready),
-        );
+        let before = self.before(0, session_id);
+        let bytes = charge.landed as f64 * per_token;
+        let ready = self.tiers[0].channel.queue(bytes, now);
+        self.log_read(before, TierEventKind::Hop, hit_tokens, ready);
         ready
-    }
-
-    pub(crate) fn loading_report(&self) -> Option<LoadingReport> {
-        self.loading.map(|loading| LoadingReport {
-            fraction: loading.fraction,
-            hbm_area: loading.hbm.size,
-            dram_area: loading.dram.size,
-        })
     }
 
     /// Keep every entry change from now on, for [`Self::take_events`].
@@ -853,38 +768,64 @@ impl TierChain {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn log(
+    fn before(&self, tier: usize, session_id: u32) -> Before {
+        let state = &self.tiers[tier];
+        Before {
+            tier,
+            session_id,
+            entry_tokens: state.entry_tokens(session_id),
+            used_tokens: state.used_tokens,
+            used_units: state.used,
+        }
+    }
+
+    /// Log the change made since `before`.
+    fn log(&mut self, before: Before, kind: TierEventKind) {
+        self.log_event(before, kind, 0, None);
+    }
+
+    /// Log a read of `hit_tokens` that lands at `ready`.
+    fn log_read(&mut self, before: Before, kind: TierEventKind, hit_tokens: u64, ready: Time) {
+        self.log_event(before, kind, hit_tokens, Some(ready));
+    }
+
+    fn log_event(
         &mut self,
-        tier: usize,
+        before: Before,
         kind: TierEventKind,
-        session_id: u32,
-        entry_tokens: (u64, u64),
-        before: (u64, u64),
         hit_tokens: u64,
         ready: Option<Time>,
     ) {
         let Some(events) = &mut self.events else {
             return;
         };
-        let state = &self.tiers[tier];
+        let state = &self.tiers[before.tier];
         events.push(TierEvent {
-            tier,
+            tier: before.tier,
             kind,
-            session_id,
-            entry_tokens_before: entry_tokens.0,
-            entry_tokens_after: entry_tokens.1,
-            used_tokens_before: before.0,
+            session_id: before.session_id,
+            entry_tokens_before: before.entry_tokens,
+            entry_tokens_after: state.entry_tokens(before.session_id),
+            used_tokens_before: before.used_tokens,
             used_tokens_after: state.used_tokens,
-            used_units_before: before.1,
+            used_units_before: before.used_units,
             used_units_after: state.used,
             hit_tokens,
             ready,
         });
     }
 
-    fn used(&self, tier: usize) -> (u64, u64) {
-        (self.tiers[tier].used_tokens, self.tiers[tier].used)
+    /// Evict `session_id`'s entry from `tier`.
+    fn evict(&mut self, tier: usize, session_id: u32) -> TierEntry {
+        let before = self.before(tier, session_id);
+        let state = &mut self.tiers[tier];
+        let entry = state
+            .remove(session_id, self.state_tokens)
+            .expect("indexed entry");
+        state.counters.evicted_entries += 1;
+        state.counters.evicted_tokens += entry.tokens();
+        self.log(before, TierEventKind::Evict);
+        entry
     }
 
     /// Of `states` (each below `end`), those the retention keeps beside the
@@ -932,21 +873,13 @@ impl TierChain {
         earlier: Vec<RoundState>,
     ) {
         let state_tokens = self.state_tokens;
-        let before = self.used(tier);
+        let mut before = self.before(tier, session_id);
         let previous = self.tiers[tier].remove(session_id, state_tokens);
         let previous_tokens = previous.as_ref().map_or(0, TierEntry::tokens);
         let tokens = positions.end();
         let charge = self.tiers[tier].charge(tokens, 1 + earlier.len(), state_tokens);
         if charge > self.tiers[tier].capacity {
-            self.log(
-                tier,
-                TierEventKind::TooLarge,
-                session_id,
-                (previous_tokens, 0),
-                before,
-                0,
-                None,
-            );
+            self.log(before, TierEventKind::TooLarge);
             self.pass_down(
                 tier,
                 LeavingContext {
@@ -965,21 +898,7 @@ impl TierChain {
                 .values()
                 .next()
                 .expect("a full tier has an entry to evict");
-            let used_before = self.used(tier);
-            let entry = self.tiers[tier]
-                .remove(victim, state_tokens)
-                .expect("indexed entry");
-            self.tiers[tier].counters.evicted_entries += 1;
-            self.tiers[tier].counters.evicted_tokens += entry.tokens();
-            self.log(
-                tier,
-                TierEventKind::Evict,
-                victim,
-                (entry.tokens(), 0),
-                used_before,
-                0,
-                None,
-            );
+            let entry = self.evict(tier, victim);
             if tier + 1 == self.tiers.len() {
                 if let Some(overflow) = &mut self.overflow {
                     overflow.push((tier, victim, entry));
@@ -1009,8 +928,8 @@ impl TierChain {
         let previous_units = previous.as_ref().map_or(0, |entry| {
             self.tiers[tier].charge(entry.tokens(), 1 + entry.earlier.len(), state_tokens)
         });
-        let (used_tokens, used_units) = self.used(tier);
-        let before = (used_tokens + previous_tokens, used_units + previous_units);
+        before.used_tokens = self.tiers[tier].used_tokens + previous_tokens;
+        before.used_units = self.tiers[tier].used + previous_units;
         let stamp = self.tiers[tier].take_stamp();
         self.tiers[tier].insert(
             session_id,
@@ -1027,15 +946,7 @@ impl TierChain {
         counters.stored_entries += 1;
         counters.written_tokens += tokens.saturating_sub(previous_tokens);
         counters.written_states += written_states;
-        self.log(
-            tier,
-            kind,
-            session_id,
-            (previous_tokens, tokens),
-            before,
-            0,
-            None,
-        );
+        self.log(before, kind);
         for (leaving, anchors_only) in left {
             self.pass_down_evicted(tier, leaving, anchors_only);
         }
@@ -1362,10 +1273,7 @@ impl TierChain {
     /// store's would.
     pub(crate) fn implant_session(&mut self, moved: Vec<(usize, LeavingContext)>) {
         for (tier, context) in moved {
-            let held = self.tiers[tier]
-                .entries
-                .get(&context.session_id)
-                .map_or(0, TierEntry::tokens);
+            let held = self.tiers[tier].entry_tokens(context.session_id);
             if held >= context.positions.end() {
                 continue;
             }
@@ -1456,7 +1364,7 @@ impl TierChain {
 
     /// How long a read queued on `tier` now waits for its channel.
     pub(crate) fn queue_wait(&self, tier: usize, now: Time) -> Time {
-        Time(self.tiers[tier].channel_free.0.saturating_sub(now.0))
+        self.tiers[tier].channel.wait(now)
     }
 
     /// Queue a read of `hit`, of what HBM's `resident` tokens lack, behind the
@@ -1517,17 +1425,13 @@ impl TierChain {
             kept
         });
         let per_token = self.bytes.per_token.max(1) as f64;
-        let before = self.used(hit.tier);
+        let before = self.before(hit.tier, session_id);
         let tier = &mut self.tiers[hit.tier];
-        let started = tier.channel_free.max(now);
-        let ready =
-            started + Time::from_s(units as f64 * per_token / (tier.spec.read_gb_per_s * 1e9));
-        tier.channel_free = ready;
+        let ready = tier.channel.queue(units as f64 * per_token, now);
         tier.counters.loads += 1;
         tier.counters.loaded_tokens += hit.tokens.saturating_sub(resident);
         tier.counters.loaded_states += 1 + earlier.len() as u64;
         tier.touch(session_id);
-        let entry_tokens = tier.entries[&session_id].tokens();
         if shared {
             // A copy for another session: the entry stays as it is.
         } else if tier.spec.writes == TierWrites::EvictionsExclusive {
@@ -1551,16 +1455,7 @@ impl TierChain {
                 tier.keep_only(session_id, &entry, states, entry.anchors_only, state_tokens);
             }
         }
-        let entry_tokens_after = tier.entries.get(&session_id).map_or(0, TierEntry::tokens);
-        self.log(
-            hit.tier,
-            TierEventKind::Read,
-            session_id,
-            (entry_tokens, entry_tokens_after),
-            before,
-            hit.tokens,
-            Some(ready),
-        );
+        self.log_read(before, TierEventKind::Read, hit.tokens, ready);
         for faster in 0..hit.tier {
             if !shared && self.tiers[faster].spec.writes == TierWrites::EveryContext {
                 // The copy is a prefix of the session's latest context, as is
@@ -1610,19 +1505,9 @@ impl TierChain {
             {
                 continue;
             }
-            let before = self.used(tier);
-            let entry = self.tiers[tier]
-                .remove(session_id, state_tokens)
-                .expect("checked above");
-            self.log(
-                tier,
-                TierEventKind::Invalidate,
-                session_id,
-                (entry.tokens(), 0),
-                before,
-                0,
-                None,
-            );
+            let before = self.before(tier, session_id);
+            self.tiers[tier].remove(session_id, state_tokens);
+            self.log(before, TierEventKind::Invalidate);
         }
     }
 
@@ -1637,12 +1522,11 @@ impl TierChain {
             let Some(entry) = self.tiers[tier].entries.get(&session_id) else {
                 continue;
             };
-            let tokens = entry.tokens();
             let kept = entry.resume_state(declared).map_or(0, |state| state.at);
-            if kept >= tokens {
+            if kept >= entry.tokens() {
                 continue;
             }
-            let before = self.used(tier);
+            let before = self.before(tier, session_id);
             let mut entry = self.tiers[tier]
                 .remove(session_id, state_tokens)
                 .expect("checked above");
@@ -1655,15 +1539,7 @@ impl TierChain {
                 entry.positions = entry.positions_cut_at(kept);
                 self.tiers[tier].insert(session_id, entry, state_tokens);
             }
-            self.log(
-                tier,
-                TierEventKind::Cut,
-                session_id,
-                (tokens, kept),
-                before,
-                0,
-                None,
-            );
+            self.log(before, TierEventKind::Cut);
         }
     }
 }
@@ -1761,46 +1637,14 @@ impl StageTierSpace {
                 continue;
             };
             let chain = &mut chains[rank];
-            let before = chain.used(tier);
-            let tokens = entry.tokens();
-            let state_tokens = chain.state_tokens;
-            chain.tiers[tier].insert(session_id, entry, state_tokens);
-            chain.log(
-                tier,
-                TierEventKind::Migrated,
-                session_id,
-                (0, tokens),
-                before,
-                0,
-                None,
-            );
+            let before = chain.before(tier, session_id);
+            chain.tiers[tier].insert(session_id, entry, chain.state_tokens);
+            chain.log(before, TierEventKind::Migrated);
             if !took.contains(&rank) {
                 took.push(rank);
             }
         }
         took
-    }
-}
-
-impl TierChain {
-    /// Evict `session_id`'s entry from `tier`; it leaves the chain.
-    fn evict(&mut self, tier: usize, session_id: u32) {
-        let used_before = self.used(tier);
-        let state_tokens = self.state_tokens;
-        let dropped = self.tiers[tier]
-            .remove(session_id, state_tokens)
-            .expect("indexed entry");
-        self.tiers[tier].counters.evicted_entries += 1;
-        self.tiers[tier].counters.evicted_tokens += dropped.tokens();
-        self.log(
-            tier,
-            TierEventKind::Evict,
-            session_id,
-            (dropped.tokens(), 0),
-            used_before,
-            0,
-            None,
-        );
     }
 }
 
@@ -1982,7 +1826,10 @@ mod tests {
         let mut ranks = two_ssd_ranks();
         ranks[0].store_round(1, round(3_000, 0));
         let moved = ranks[0].extract_session(1);
-        assert_eq!(ranks[0].used(0), (0, 0));
+        assert_eq!(
+            (ranks[0].tiers[0].used_tokens, ranks[0].tiers[0].used),
+            (0, 0)
+        );
         assert_eq!(
             ranks[0].counters(0).evicted_entries,
             0,
@@ -2742,20 +2589,12 @@ mod tests {
                 contract::kv_layout::KvPrecision::FP8_E4M3,
             ))
             .with_part(
-                KvCachePart::per_request(
-                    "kda",
-                    1_000,
-                    contract::kv_layout::KvPrecision::FP8_E4M3,
-                )
-                .padded_to(4_096),
+                KvCachePart::per_request("kda", 1_000, contract::kv_layout::KvPrecision::FP8_E4M3)
+                    .padded_to(4_096),
             )
             .with_part(
-                KvCachePart::per_request(
-                    "tail",
-                    64,
-                    contract::kv_layout::KvPrecision::FP8_E4M3,
-                )
-                .not_prefix_reusable(),
+                KvCachePart::per_request("tail", 64, contract::kv_layout::KvPrecision::FP8_E4M3)
+                    .not_prefix_reusable(),
             );
         assert_eq!(
             TierBytes::of_layout(&layout),
@@ -2838,7 +2677,7 @@ mod tests {
         );
         let capacity = chain.tiers[0].capacity;
         chain.set_loading_area(0.05, 100_000_500);
-        let report = chain.loading_report().unwrap();
+        let report = chain.loading.unwrap().report();
         assert_eq!(report.dram_area, capacity / 20);
         assert_eq!(chain.tiers[0].capacity, capacity - capacity / 20);
         assert_eq!(report.hbm_area, 100_000, "whole tier tokens");
@@ -2972,13 +2811,5 @@ mod tests {
             TierStateOptions::default().stored_state_bytes(36_904_960),
             36_904_960
         );
-    }
-
-    #[test]
-    fn a_read_starts_in_an_area_it_fits_in_or_an_empty_one() {
-        let area = |used| LoadingArea { size: 100, used };
-        assert!(area(0).fits(500));
-        assert!(area(40).fits(60));
-        assert!(!area(41).fits(60));
     }
 }

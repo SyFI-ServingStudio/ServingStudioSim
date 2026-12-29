@@ -3067,7 +3067,7 @@ mod tests {
         assert_eq!(hit_tokens(&store, 4), Some(54));
         let loads: u64 = worker
             .kv_store
-            .tiers_reports()
+            .tiers_report()
             .iter()
             .map(|report| report.tiers[0].counters.loads)
             .sum();

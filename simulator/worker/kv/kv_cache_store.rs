@@ -40,17 +40,16 @@ use crate::worker::kv::shared::prefix_cache::{
     PrefixCache, PrefixCacheBudget, PrefixCacheInsertResult, PrefixCacheMutation,
     PrefixCacheMutationKind, PrefixCacheReturnMetadata,
 };
+use crate::worker::kv::shared::loading_area::LoadingQueue;
 use crate::worker::kv::shared::prefix_cache_journal::PrefixCacheJournal;
 use crate::worker::kv::shared::request_ledger::RequestLedger;
 use crate::worker::kv::shared::resident_partition::ResidentPartitionState;
 use crate::worker::kv::shared::state_retention::{Carried, RoundState, StateTag};
+use crate::worker::kv::shared::prefix_tiers::{NewRead, PrefixTiers, TierFind};
 use crate::worker::kv::shared::tier_chain::{
-    LeavingContext, LoadingQueue, RoundContext, StageTierSpace, TierBytes, TierChain, TierHit,
-    TierSpec, TierStateOptions,
+    LeavingContext, RoundContext, TierBytes, TierSpec, TierStateOptions,
 };
-use crate::worker::kv::shared::tier_reads::{
-    ReadPhase, ReadRecord, SharedTiersReports, TierReads, TiersReport,
-};
+use crate::worker::kv::shared::tier_reads::{ReadPhase, SharedTiersReports};
 use crate::worker::kv::{HandBack, ResolvedPrefillContext, TierReadPlan};
 use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
 
@@ -88,21 +87,10 @@ pub struct KvCacheStore {
     ledger: RequestLedger,
     /// Evictable completed-session KV, local to each attention partition.
     prefix_caches: Vec<PrefixCache>,
-    /// Host DRAM/SSD tiers behind each partition's prefix cache; empty
-    /// without tiers.
-    tier_chains: Vec<TierChain>,
-    /// Late binding: the partitions' tiers as one stage-wide space
-    /// ([`Self::share_tier_space`]); `None`: each partition's its own.
-    stage_tiers: Option<StageTierSpace>,
-    /// Reads from those tiers; `None` without tiers.
-    tier_reads: Option<TierReads>,
+    /// Host DRAM/SSD tiers behind the prefix caches, if any.
+    tiers: Option<PrefixTiers>,
     /// A PD prefill's inbound decode write-backs (`kv_cache_store/writeback.rs`).
     writebacks: InboundWritebacks,
-    /// Whether a declared prefix longer than anything the run stored for the
-    /// session is a pre-run context, read from the slowest tier.
-    tier_warm_start: bool,
-    /// Where the tiers' end-of-run report goes when the store is dropped.
-    tiers_reports: Option<SharedTiersReports>,
     journal: PrefixCacheJournal,
     sampler: Option<KvSampler>,
     /// A HiSparse-style host tier for the requests' context
@@ -379,8 +367,8 @@ impl KvCacheStore {
         session_input: SessionInput,
     ) -> u32 {
         let resident = self.resident_prefix_tokens(fresh_prompt_tokens, session_input);
-        self.session_tier_lookup(partition, session_input)
-            .map_or(resident, |(hit, _, _)| resident.max(hit.tokens as u32))
+        self.find_in_tiers(partition, session_input)
+            .map_or(resident, |find| resident.max(find.hit.tokens as u32))
     }
 
     /// The read the request needs before admission: a tier holds more of its
@@ -399,8 +387,9 @@ impl KvCacheStore {
         }
         let resolved = self.preview_prefill_context(partition, fresh_prompt_tokens, session_input);
         let resident = u64::from(resolved.resident_prefix_tokens());
-        let reads = self.tier_reads.as_ref()?;
-        if let Some(record) = reads
+        let tiers = self.tiers.as_ref()?;
+        if let Some(record) = tiers
+            .reads()
             .record(request)
             .filter(|record| record.phase == ReadPhase::Restored)
         {
@@ -415,22 +404,24 @@ impl KvCacheStore {
         } else {
             resident
         };
-        // `session_id`: the session whose context the read moves (a
-        // cross-stream prefix's source, or the request's own).
-        let (hit, seeded, session_id) = self
-            .session_tier_lookup(partition, session_input)
-            .filter(|(hit, _, _)| hit.tokens > resident)?;
-        let chain = &self.tier_chains[partition as usize];
+        let TierFind {
+            hit,
+            pre_run,
+            session_id,
+        } = self
+            .find_in_tiers(partition, session_input)
+            .filter(|find| find.hit.tokens > resident)?;
+        let chain = tiers.chain(partition);
         // With anchors in place a round resuming from an anchor a tier holds
         // moves only that state: the KV of HBM's entry up to the hit counts
         // as resident.
-        let resident = if chain.anchors_in_place() && !seeded {
+        let resident = if chain.anchors_in_place() && !pre_run {
             let retained = self.prefix_caches[partition as usize].entry_tokens(session_id);
             resident.max(retained.min(hit.tokens))
         } else {
             resident
         };
-        let earlier = if seeded {
+        let earlier = if pre_run {
             0
         } else {
             chain.read_states(session_id, hit).len() as u64
@@ -466,28 +457,30 @@ impl KvCacheStore {
     /// victims first (an LRU tier's stack distance to eviction). Empty
     /// without tiers.
     pub(crate) fn tier_sessions_at_risk(&self, partition: PartitionId, horizon: u64) -> Vec<u32> {
-        self.tier_chains
-            .get(partition as usize)
-            .map_or_else(Vec::new, |chain| chain.sessions_at_risk(horizon))
+        self.tiers.as_ref().map_or_else(Vec::new, |tiers| {
+            tiers.chain(partition).sessions_at_risk(horizon)
+        })
     }
 
     /// Whether HBM's evictions go to `partition`'s fastest tier (a victim
     /// tier), so a context HBM holds survives HBM's own evictions.
     pub(crate) fn tiers_take_hbm_evictions(&self, partition: PartitionId) -> bool {
-        self.tier_chains
-            .get(partition as usize)
-            .is_some_and(TierChain::takes_hbm_evictions)
+        self.tiers
+            .as_ref()
+            .is_some_and(|tiers| tiers.chain(partition).takes_hbm_evictions())
     }
 
     /// Whether reads stage through loading areas.
     pub(crate) fn stages_tier_reads(&self) -> bool {
-        self.tier_chains.first().is_some_and(TierChain::is_staged)
+        self.tiers
+            .as_ref()
+            .is_some_and(|tiers| tiers.chain(0).loading.is_some())
     }
 
     /// A cheap necessary condition for [`Self::plan_tier_read`] to plan a
     /// staged read on DRAM's loading queue (an SSD read that hops on):
     /// `false` means it plans none, or one on HBM's queue. Lets a loading
-    /// pass whose HBM queue has stopped skip the full plan. Default: it may.
+    /// pass whose HBM queue has stopped skip the full plan.
     pub(crate) fn may_plan_dram_read(
         &self,
         partition: PartitionId,
@@ -503,19 +496,25 @@ impl KvCacheStore {
         };
         // `plan_tier_read` stages a read on DRAM's queue only for a hit in
         // tier 1 while DRAM's area is in use (`TierChain::staged_charge`).
-        self.tier_chains
-            .get(partition as usize)
-            .is_some_and(TierChain::dram_queue_in_use)
-            && self
-                .tier_lookup(partition, session_id, u64::from(declared_prefix_tokens))
-                .is_some_and(|(hit, _)| hit.tier == 1)
+        self.tiers.as_ref().is_some_and(|tiers| {
+            let areas = tiers.chain(partition).loading.as_ref();
+            let declared = u64::from(declared_prefix_tokens);
+            areas.is_some_and(|areas| areas.has_dram())
+                && tiers
+                    .find_own(partition, session_id, declared, &self.accounting)
+                    .is_some_and(|find| find.hit.tier == 1)
+        })
     }
 
     /// Staged loading: whether the planned read may start, in an area it
     /// fits in or an empty one.
     pub(crate) fn has_loading_room(&self, partition: PartitionId, plan: &TierReadPlan) -> bool {
         let staged = plan.staged.expect("a staged read");
-        self.tier_chains[partition as usize].area_fits(staged.queue, staged)
+        self.tiers
+            .as_ref()
+            .and_then(|tiers| tiers.chain(partition).loading.as_ref())
+            .expect("staged loading")
+            .fits(staged.queue, staged)
     }
 
     /// Start the planned read, holding its footprint until the context is
@@ -530,92 +529,59 @@ impl KvCacheStore {
         plan: TierReadPlan,
         now: Time,
     ) {
-        let session_id = session_input
+        let reader = session_input
             .session_id()
             .expect("only a session request reads from a tier");
-        let resident = plan.resident_tokens;
-        let (hit, seeded, read_session) = self
-            .session_tier_lookup(partition, session_input)
+        let find = self
+            .find_in_tiers(partition, session_input)
             .expect("a planned read has a hit");
-        debug_assert_eq!((hit.tier, hit.tokens), (plan.tier, plan.hit_tokens));
+        debug_assert_eq!(
+            (find.hit.tier, find.hit.tokens),
+            (plan.tier, plan.hit_tokens)
+        );
         let hold_units = plan.hold.reserved_units();
+        let tiers = self.tiers.as_mut().expect("a read implies tiers");
+        if let Some(staged) = plan.staged {
+            let areas = tiers.chain_mut(partition).areas_mut();
+            areas.take(staged.queue, staged);
+        }
+        // One landing in DRAM holds HBM from its hop on.
         let into_dram = plan
             .staged
             .is_some_and(|staged| staged.queue == LoadingQueue::Dram);
-        if let Some(staged) = plan.staged {
-            self.tier_chains[partition as usize].take_area(staged.queue, staged);
-        }
-        // One landing in DRAM holds HBM from its hop on.
         let evicted = if into_dram {
             Vec::new()
         } else {
-            self.hold_for_read(request, partition, hold_units, hit.tokens, now)
+            self.hold_for_read(request, partition, hold_units, find.hit.tokens, now)
         };
-        let reads = self.tier_reads.as_mut().expect("a read implies tiers");
-        let chain = &mut self.tier_chains[partition as usize];
-        if seeded {
-            chain.seed(
-                session_id,
-                self.accounting.resume_positions(hit.tokens, hit.tokens),
-            );
-            reads.note_stored(partition, session_id, hit.tokens);
-            reads.note_warm_start(partition, hit.tokens);
-        }
-        // A cross-stream prefix copies its source's context (the source's
-        // tier entry stays whole), which lands in HBM as the source session's
-        // entry, for the request's admission to read in place.
-        let read = if read_session == session_id {
-            chain.read(session_id, hit, resident, now)
-        } else {
-            chain.read_shared(read_session, hit, resident, now)
+        let tiers = self.tiers.as_mut().expect("a read implies tiers");
+        let read = NewRead {
+            partition,
+            reader,
+            find,
+            resident_tokens: plan.resident_tokens,
+            hold_units,
+            staged: plan.staged,
         };
-        reads.start(
-            request,
-            ReadRecord {
-                partition,
-                reader: session_id,
-                session_id: read_session,
-                hit,
-                resident_tokens: resident,
-                read,
-                phase: if into_dram {
-                    ReadPhase::IntoDram
-                } else {
-                    ReadPhase::Reading
-                },
-                hold_units,
-                staged: plan.staged,
-            },
-        );
+        tiers.start_read(request, read, &self.accounting, now);
         for context in evicted {
-            chain.take_hbm_eviction(context);
+            tiers.chain_mut(partition).take_hbm_eviction(context);
         }
-        self.log_tier_events(partition, request, now);
+        self.settle_tiers(partition, request, now);
     }
 
     /// When the next read lands.
     pub(crate) fn next_tier_landing(&self) -> Option<Time> {
-        self.tier_reads.as_ref()?.next_landing()
+        self.tiers.as_ref()?.reads().next_landing()
     }
 
     /// The requests whose reads landed in HBM by `now`, in landing order,
     /// each with its landing time; then the hops that now fit start.
     pub(crate) fn take_landed_reads(&mut self, now: Time) -> Vec<(RequestId, Time)> {
-        let Some(reads) = self.tier_reads.as_mut() else {
+        let Some(tiers) = self.tiers.as_mut() else {
             return Vec::new();
         };
-        let landed = reads.land(now);
-        for (request, _) in &landed {
-            let record = reads.record(*request).expect("a landed read");
-            if let Some(staged) = record
-                .staged
-                .filter(|staged| staged.queue == LoadingQueue::Dram)
-            {
-                // Its hop landed: DRAM's area is free of it.
-                self.tier_chains[record.partition as usize]
-                    .release_area(LoadingQueue::Dram, staged);
-            }
-        }
+        let landed = tiers.land(now);
         self.start_hops(now);
         landed
     }
@@ -630,15 +596,8 @@ impl KvCacheStore {
         now: Time,
     ) {
         self.ledger.take_held(request);
-        let record = self
-            .tier_reads
-            .as_mut()
-            .expect("a landed read implies tiers")
-            .restore(request)
-            .clone();
-        if let Some(staged) = record.staged {
-            self.tier_chains[partition as usize].release_area(LoadingQueue::Hbm, staged);
-        }
+        let tiers = self.tiers.as_mut().expect("a landed read implies tiers");
+        let record = tiers.finish_read(request);
         // Dropping the read's hold frees no room under staged loading (the
         // loading area is a floor of what the partition holds), and the
         // physical limit, which decode KV can drive to zero, would bounce the
@@ -699,8 +658,8 @@ impl KvCacheStore {
                 source,
             ));
             let tier = self
-                .session_tier_lookup(partition, session_input)
-                .map_or(0, |(hit, _, _)| hit.tokens);
+                .find_in_tiers(partition, session_input)
+                .map_or(0, |find| find.hit.tokens);
             let held = hbm.max(tier);
             if held > best.map_or(0, |(_, tokens)| tokens) {
                 best = Some((partition, held));
@@ -732,7 +691,8 @@ impl KvCacheStore {
         )?;
         // The session's context moves along with it at no cost, so only the
         // channel the read waits on changes.
-        plan.queue_wait = self.tier_chains[usize::from(target)].queue_wait(plan.tier, now);
+        let tiers = self.tiers.as_ref().expect("a read implies tiers");
+        plan.queue_wait = tiers.chain(target).queue_wait(plan.tier, now);
         Some(plan)
     }
 
@@ -771,11 +731,9 @@ impl KvCacheStore {
             {
                 self.restore_moved(request, to, session_id, positions, end, earlier, now);
             }
-            if let Some(chain) = self.tier_chains.get_mut(usize::from(from)) {
-                let moved = chain.extract_session(session_id);
-                if !moved.is_empty() {
-                    self.tier_chains[usize::from(to)].implant_session(moved);
-                    self.log_tier_events(to, request, now);
+            if let Some(tiers) = self.tiers.as_mut() {
+                if tiers.move_session(session_id, from, to, false) {
+                    self.settle_tiers(to, request, now);
                 }
             }
         }
@@ -878,18 +836,18 @@ impl KvCacheStore {
             resolved_prefill =
                 resolved_prefill.with_cache_return_metadata(take_result.return_metadata);
         }
-        if let Some(reads) = self.tier_reads.as_ref() {
+        if let Some(tiers) = self.tiers.as_ref() {
             let resident = u64::from(resolved_prefill.resident_prefix_tokens());
-            resolved_prefill =
-                resolved_prefill.with_tier_read_tokens(reads.tokens_read(request, resident) as u32);
+            let read = tiers.reads().tokens_read(request, resident);
+            resolved_prefill = resolved_prefill.with_tier_read_tokens(read as u32);
         }
         self.ledger.set_prefill_context(request, resolved_prefill);
         self.reserve(request, partition, footprint, now);
-        if let (Some(session_id), Some(reads)) =
-            (resolved_prefill.session_id(), self.tier_reads.as_mut())
+        if let (Some(session_id), Some(tiers)) =
+            (resolved_prefill.session_id(), self.tiers.as_mut())
         {
             let declared = u64::from(resolved_prefill.declared_prefix_tokens());
-            reads.admit(
+            tiers.reads_mut().admit(
                 partition,
                 request,
                 declared,
@@ -897,8 +855,8 @@ impl KvCacheStore {
             );
             // The session's own copies keep what the round shares with them.
             let own = u64::from(resolved_prefill.own_prefix_tokens());
-            self.tier_chains[partition as usize].cut(session_id, own);
-            self.log_tier_events(partition, request, now);
+            tiers.chain_mut(partition).cut(session_id, own);
+            self.settle_tiers(partition, request, now);
         }
     }
 
@@ -1083,12 +1041,8 @@ impl KvCacheStore {
             prefix_caches: (0..num_partitions)
                 .map(|_| PrefixCache::new(accounting.clone(), prefix_cache))
                 .collect(),
-            tier_chains: Vec::new(),
-            stage_tiers: None,
-            tier_reads: None,
+            tiers: None,
             writebacks: InboundWritebacks::default(),
-            tier_warm_start: false,
-            tiers_reports: None,
             journal: PrefixCacheJournal::new(prefix_cache_logger),
             sampler,
             host_tier: None,
@@ -1148,7 +1102,7 @@ impl KvCacheStore {
     /// survive that many.
     pub(crate) fn with_external_decode(mut self, external_decode: bool) -> Self {
         assert!(
-            self.tier_chains.is_empty(),
+            self.tiers.is_none(),
             "set external decode before the host tiers, which take its state count"
         );
         for cache in &mut self.prefix_caches {
@@ -1168,23 +1122,19 @@ impl KvCacheStore {
         options: TierStateOptions,
     ) -> Self {
         if !specs.is_empty() {
-            let retention = self.accounting.state_retention();
-            let logging = self.journal.is_logging();
             let added_per_round = self
                 .prefix_caches
                 .first()
                 .map_or(1, PrefixCache::states_added_per_round);
-            self.tier_chains = (0..self.partitions.len())
-                .map(|_| {
-                    let mut chain =
-                        TierChain::new(specs, bytes, retention, added_per_round, options);
-                    if logging {
-                        chain.record_events();
-                    }
-                    chain
-                })
-                .collect();
-            self.tier_reads = Some(TierReads::new(self.partitions.len(), specs.len()));
+            self.tiers = Some(PrefixTiers::new(
+                self.partitions.len(),
+                specs,
+                bytes,
+                self.accounting.state_retention(),
+                added_per_round,
+                options,
+                self.journal.is_logging(),
+            ));
         }
         self
     }
@@ -1194,12 +1144,15 @@ impl KvCacheStore {
     /// area is also kept free of admission and retained prefixes: a
     /// partition holds at least that much.
     pub(crate) fn with_loading_area(mut self, fraction: f64) -> Self {
-        assert!(!self.tier_chains.is_empty(), "a loading area needs a tier");
+        let tiers = self.tiers.as_mut().expect("a loading area needs a tier");
         let bytes_per_unit = self.accounting.bytes_per_unit();
-        for (partition, chain) in self.tier_chains.iter_mut().enumerate() {
-            let area = (self.partitions[partition].capacity_units() as f64 * fraction) as u64;
-            self.ledger.set_loading_area(partition as PartitionId, area);
-            chain.set_loading_area(fraction, area * bytes_per_unit);
+        for (partition, state) in self.partitions.iter().enumerate() {
+            let partition = partition as PartitionId;
+            let area = (state.capacity_units() as f64 * fraction) as u64;
+            self.ledger.set_loading_area(partition, area);
+            tiers
+                .chain_mut(partition)
+                .set_loading_area(fraction, area * bytes_per_unit);
         }
         self
     }
@@ -1274,64 +1227,33 @@ impl KvCacheStore {
     /// `tokens`-token context, as an eviction would.
     #[cfg(test)]
     pub(crate) fn evict_to_victim_tier_for_test(&mut self, session_id: u32, tokens: u64) {
-        self.tier_chains[0].take_hbm_eviction(LeavingContext {
-            session_id,
-            positions: self.accounting.resume_positions(tokens, tokens),
-            end: crate::worker::kv::shared::state_retention::StateTag::default(),
-            earlier: Vec::new(),
-        });
+        self.tiers
+            .as_mut()
+            .unwrap()
+            .chain_mut(0)
+            .take_hbm_eviction(LeavingContext {
+                session_id,
+                positions: self.accounting.resume_positions(tokens, tokens),
+                end: crate::worker::kv::shared::state_retention::StateTag::default(),
+                earlier: Vec::new(),
+            });
     }
 
-    /// Treat a declared prefix longer than anything the run stored for the
-    /// session, by more than one token, as a conversation that began before
-    /// the run: its context is in the slowest tier, as a long-lived session's
-    /// would be in steady state. (A stored context lacks its last output
-    /// token, whose KV the next request computes, so that request may declare
-    /// one token more.)
+    /// See [`PrefixTiers::set_warm_start`].
     pub(crate) fn with_tier_warm_start(mut self) -> Self {
-        self.tier_warm_start = true;
+        if let Some(tiers) = &mut self.tiers {
+            tiers.set_warm_start();
+        }
         self
     }
 
     /// Leave each partition's [`TiersReport`] in `reports` when the store is
-    /// dropped.
+    /// dropped; nothing without tiers.
     pub(crate) fn with_tiers_reports(mut self, reports: SharedTiersReports) -> Self {
-        self.tiers_reports = Some(reports);
+        if let Some(tiers) = &mut self.tiers {
+            tiers.set_reports(reports);
+        }
         self
-    }
-
-    /// Each partition's tiers now; empty without tiers.
-    pub(crate) fn tiers_reports(&self) -> Vec<TiersReport> {
-        let Some(reads) = &self.tier_reads else {
-            return Vec::new();
-        };
-        self.tier_chains
-            .iter()
-            .enumerate()
-            .map(|(partition, chain)| {
-                let stats = reads.stats(partition as PartitionId);
-                TiersReport {
-                    bytes: chain.bytes(),
-                    session_requests: stats.session_requests,
-                    declared_tokens: stats.declared_tokens,
-                    hbm_hit_tokens: stats.hbm_hit_tokens,
-                    resident_tokens_at_admission: stats.resident_tokens,
-                    warm_start_reads: stats.warm_start_reads,
-                    warm_start_tokens: stats.warm_start_tokens,
-                    rereads: stats.rereads,
-                    loading: chain.loading_report(),
-                    tiers: (0..chain.len())
-                        .map(|tier| {
-                            chain.report(
-                                tier,
-                                stats.tier_hit_requests[tier],
-                                stats.tier_hit_tokens[tier],
-                            )
-                        })
-                        .collect(),
-                }
-            })
-            .collect()
     }
 
     /// Hold `units` of `partition` for `request`'s read of `kv_tokens`; what
@@ -1364,89 +1286,36 @@ impl KvCacheStore {
     /// Hop the reads waiting in each partition's DRAM loading area on to
     /// HBM's, in landing order, while HBM's area has room.
     fn start_hops(&mut self, now: Time) {
-        for partition in 0..self.tier_chains.len() {
-            let partition = partition as PartitionId;
-            loop {
-                let reads = self.tier_reads.as_ref().expect("a hop implies tiers");
-                let Some((request, record)) = reads.next_hop(partition) else {
-                    break;
-                };
-                let staged = record.staged.expect("a hop is staged");
-                let chain = &self.tier_chains[partition as usize];
-                if !chain.area_fits(LoadingQueue::Hbm, staged) {
-                    break;
-                }
-                let (session_id, hit_tokens, hold_units) =
-                    (record.session_id, record.hit.tokens, record.hold_units);
-                let evicted = self.hold_for_read(request, partition, hold_units, hit_tokens, now);
-                let chain = &mut self.tier_chains[partition as usize];
-                chain.take_area(LoadingQueue::Hbm, staged);
-                let ready = chain.hop(session_id, hit_tokens, staged, now);
+        for partition in 0..self.partitions.len() as PartitionId {
+            while let Some(hop) = self.tiers.as_ref().and_then(|t| t.ready_hop(partition)) {
+                let evicted =
+                    self.hold_for_read(hop.request, partition, hop.hold_units, hop.hit_tokens, now);
+                let tiers = self.tiers.as_mut().expect("a hop implies tiers");
+                tiers.start_hop(partition, &hop, now);
                 for context in evicted {
-                    chain.take_hbm_eviction(context);
+                    tiers.chain_mut(partition).take_hbm_eviction(context);
                 }
-                self.tier_reads
-                    .as_mut()
-                    .expect("a hop implies tiers")
-                    .start_hop(partition, ready);
-                self.log_tier_events(partition, request, now);
+                self.settle_tiers(partition, hop.request, now);
             }
         }
     }
 
-    /// [`Self::tier_lookup`] of a session request's declared prefix, also in
-    /// a cross-stream prefix's source session (never a pre-run context
-    /// there), and the session whose entry serves it: the source only when
-    /// it resumes more.
-    fn session_tier_lookup(
+    /// Where `session_input`'s prefix is in `partition`'s host tiers.
+    fn find_in_tiers(
         &self,
         partition: PartitionId,
         session_input: SessionInput,
-    ) -> Option<(TierHit, bool, u32)> {
-        let session_id = session_input.session_id()?;
-        let declared = u64::from(session_input.declared_prefix_tokens());
-        let own = self
-            .tier_lookup(
-                partition,
-                session_id,
-                u64::from(session_input.own_prefix_tokens()),
-            )
-            .map(|(hit, seeded)| (hit, seeded, session_id));
-        let shared = session_input.prefix_source().and_then(|source| {
-            self.tier_reads.as_ref()?;
-            self.tier_chains
-                .get(partition as usize)?
-                .lookup(source, declared)
-                .map(|hit| (hit, false, source))
-        });
-        match (own, shared) {
-            (Some(own), Some(shared)) if shared.0.tokens > own.0.tokens => Some(shared),
-            (None, shared) => shared,
-            (own, _) => own,
-        }
+    ) -> Option<TierFind> {
+        self.tiers
+            .as_ref()?
+            .find(partition, session_input, &self.accounting)
     }
 
-    /// Where a read of the session's `declared` prefix on `partition` would
-    /// come from, and whether it is a pre-run context.
-    fn tier_lookup(
-        &self,
-        partition: PartitionId,
-        session_id: u32,
-        declared: u64,
-    ) -> Option<(TierHit, bool)> {
-        let chain = self.tier_chains.get(partition as usize)?;
-        let reads = self.tier_reads.as_ref()?;
-        if self.tier_warm_start && declared > reads.stored(partition, session_id) + 1 {
-            let tokens = self.accounting.resume_positions(declared, declared).end();
-            return (tokens > 0).then_some((
-                TierHit {
-                    tier: chain.len() - 1,
-                    tokens,
-                },
-                true,
-            ));
+    /// [`PrefixTiers::settle`] after a change to `partition`'s tiers.
+    fn settle_tiers(&mut self, partition: PartitionId, request: RequestId, now: Time) {
+        if let Some(tiers) = &mut self.tiers {
+            tiers.settle(partition, request, now, &mut self.journal);
         }
-        chain.lookup(session_id, declared).map(|hit| (hit, false))
     }
 
     #[inline]
@@ -1679,21 +1548,21 @@ impl KvCacheStore {
         round: FinishedRound,
         now: Time,
     ) {
-        if let Some(reads) = self.tier_reads.as_mut() {
-            reads.note_stored(partition, round.session_id, round.tokens);
-        }
-        if let Some(chain) = self.tier_chains.get_mut(partition as usize) {
-            chain.store_round(
+        if let Some(tiers) = self.tiers.as_mut() {
+            let positions = self
+                .accounting
+                .resume_positions(round.prompt_end, round.tokens);
+            tiers.store_round(
+                partition,
                 round.session_id,
+                round.tokens,
                 RoundContext {
-                    positions: self
-                        .accounting
-                        .resume_positions(round.prompt_end, round.tokens),
+                    positions,
                     prompt_end: round.prompt_end,
                     shared: round.shared,
                 },
             );
-            self.log_tier_events(partition, request, now);
+            self.settle_tiers(partition, request, now);
         }
     }
 
@@ -1950,45 +1819,37 @@ impl KvCacheStore {
             event_kind,
             retain_requested_tokens,
         );
-        if let (Some(evicted), Some(chain)) =
-            (evicted, self.tier_chains.get_mut(partition as usize))
-        {
-            chain.take_hbm_eviction(evicted);
-            self.log_tier_events(partition, request, now);
+        if let Some(evicted) = evicted {
+            self.evict_to_tiers(partition, request, evicted, now);
         }
     }
 
-    /// Journal the entry changes `partition`'s tiers made on behalf of
-    /// `request`.
-    fn log_tier_events(&mut self, partition: PartitionId, request: RequestId, now: Time) {
-        if self.tier_chains.is_empty() {
-            return;
-        }
-        // Shared tier space: what this partition's last tier let go of moves
-        // to a sibling with room before anything is logged.
-        let took = self.stage_tiers.as_ref().map_or_else(Vec::new, |space| {
-            space.spill(&mut self.tier_chains, usize::from(partition))
-        });
-        for rank in
-            std::iter::once(partition).chain(took.into_iter().map(|rank| rank as PartitionId))
-        {
-            let chain = &mut self.tier_chains[usize::from(rank)];
-            for event in chain.take_events() {
-                let tier = chain.tier_name(event.tier);
-                self.journal
-                    .record_tier_event(request, rank, now, tier, event);
-            }
+    /// HBM let go of `context`: a victim tier behind it takes it.
+    fn evict_to_tiers(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        context: LeavingContext,
+        now: Time,
+    ) {
+        if let Some(tiers) = &mut self.tiers {
+            tiers.chain_mut(partition).take_hbm_eviction(context);
+            self.settle_tiers(partition, request, now);
         }
     }
 
-    /// Late binding: the partitions (a pipeline stage's attention-DP ranks)
-    /// share their host tiers' space ([`StageTierSpace`]). Call before
-    /// anything is stored.
+    #[cfg(test)]
+    pub(crate) fn tiers_report(&self) -> Vec<crate::worker::kv::TiersReport> {
+        self.tiers
+            .as_ref()
+            .map_or_else(Vec::new, PrefixTiers::report)
+    }
+
+    /// See [`PrefixTiers::share_space`].
     pub(crate) fn share_tier_space(&mut self) {
-        if self.tier_chains.is_empty() {
-            return;
+        if let Some(tiers) = &mut self.tiers {
+            tiers.share_space();
         }
-        self.stage_tiers = Some(StageTierSpace::share(&mut self.tier_chains));
     }
 
     /// Copy cross-stream source `source`'s context to partition `to` for a
@@ -2006,14 +1867,11 @@ impl KvCacheStore {
         {
             self.restore_moved(request, to, source, positions, end, earlier, now);
         }
-        for from in 0..self.tier_chains.len() {
-            if from == usize::from(to) {
-                continue;
-            }
-            let copied = self.tier_chains[from].copy_session(source);
-            if !copied.is_empty() {
-                self.tier_chains[usize::from(to)].implant_session(copied);
-                self.log_tier_events(to, request, now);
+        for from in (0..self.prefix_caches.len() as PartitionId).filter(|&from| from != to) {
+            if let Some(tiers) = self.tiers.as_mut() {
+                if tiers.move_session(source, from, to, true) {
+                    self.settle_tiers(to, request, now);
+                }
             }
         }
     }
@@ -2096,10 +1954,7 @@ impl KvCacheStore {
             self.record_mutation(request, partition, now, mutation, event_kind, tokens);
         }
         if let Some(unkept) = insert_result.unkept {
-            if let Some(chain) = self.tier_chains.get_mut(partition as usize) {
-                chain.take_hbm_eviction(unkept);
-                self.log_tier_events(partition, request, now);
-            }
+            self.evict_to_tiers(partition, request, unkept, now);
         }
         if insert_result.retained_tokens == 0 {
             let cache_used = self.prefix_caches[partition as usize].used_tokens();
@@ -2156,14 +2011,6 @@ impl KvCacheStore {
             now,
             retain_reason,
         );
-    }
-}
-
-impl Drop for KvCacheStore {
-    fn drop(&mut self) {
-        if let Some(reports) = &self.tiers_reports {
-            *reports.borrow_mut() = self.tiers_reports();
-        }
     }
 }
 
@@ -2298,7 +2145,11 @@ mod tests {
     }
 
     fn tier_hit(kv_store: &KvCacheStore, session_id: u32, declared: u64) -> Option<(usize, u64)> {
-        kv_store.tier_chains[0]
+        kv_store
+            .tiers
+            .as_ref()
+            .unwrap()
+            .chain(0)
             .lookup(session_id, declared)
             .map(|hit| (hit.tier, hit.tokens))
     }
@@ -2338,11 +2189,23 @@ mod tests {
         assert_eq!(kv_store.retained_prefix_partition(round_1), Some(1));
         assert_eq!(kv_store.session_home(round_1), Some(1));
         assert_eq!(
-            kv_store.tier_chains[0].lookup(7, 300).map(|hit| hit.tokens),
+            kv_store
+                .tiers
+                .as_ref()
+                .unwrap()
+                .chain(0)
+                .lookup(7, 300)
+                .map(|hit| hit.tokens),
             None
         );
         assert_eq!(
-            kv_store.tier_chains[1].lookup(7, 300).map(|hit| hit.tokens),
+            kv_store
+                .tiers
+                .as_ref()
+                .unwrap()
+                .chain(1)
+                .lookup(7, 300)
+                .map(|hit| hit.tokens),
             Some(300)
         );
         // A read planned for another partition waits on that one's channel.
@@ -2399,12 +2262,17 @@ mod tests {
             Some((1, 300)),
             "SSD is written through"
         );
-        kv_store.tier_chains[0].take_hbm_eviction(LeavingContext {
-            session_id: 7,
-            positions: kv_store.accounting.resume_positions(300, 300),
-            end: StateTag::default(),
-            earlier: Vec::new(),
-        });
+        kv_store
+            .tiers
+            .as_mut()
+            .unwrap()
+            .chain_mut(0)
+            .take_hbm_eviction(LeavingContext {
+                session_id: 7,
+                positions: kv_store.accounting.resume_positions(300, 300),
+                end: StateTag::default(),
+                earlier: Vec::new(),
+            });
         assert_eq!(tier_hit(&kv_store, 7, 300), Some((0, 300)));
         // The next request shares only 200 tokens: DRAM's entry is cut there.
         admit(&mut kv_store, 2, session(7, 200), 50);
@@ -2453,7 +2321,7 @@ mod tests {
         assert_eq!(kv_store.prefix_caches[0].peek(1, 6_000), 6_000);
         assert!(plan(&kv_store, 2, session(1, 6_000), 10, Time::from_ms(7.0)).is_none());
         admit(&mut kv_store, 2, session(1, 6_000), 10);
-        let stats = kv_store.tier_reads.as_ref().unwrap().stats(0);
+        let stats = kv_store.tiers.as_ref().unwrap().reads().stats(0);
         assert_eq!(
             (stats.tier_hit_requests[0], stats.tier_hit_tokens[0]),
             (1, 6_000)
@@ -2489,7 +2357,7 @@ mod tests {
             10_000,
             "inside the area it adds nothing"
         );
-        let reports = kv_store.tiers_reports();
+        let reports = kv_store.tiers_report();
         let json = serde_json::to_value(&reports[0]).unwrap();
         assert_eq!(
             (&json["fraction"], &json["hbm_area"], &json["dram_area"]),
@@ -2545,7 +2413,7 @@ mod tests {
         assert!(stage(&mut kv_store, 2, 5_000, Time::ZERO));
         assert!(stage(&mut kv_store, 3, 5_000, Time::ZERO));
         assert_eq!(
-            kv_store.tiers_reports()[0].loading.unwrap().dram_area,
+            kv_store.tiers_report()[0].loading.unwrap().dram_area,
             100_000
         );
         assert_eq!(
@@ -2573,7 +2441,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            kv_store.tier_chains[0].counters(0).loads,
+            kv_store.tiers.as_ref().unwrap().chain(0).counters(0).loads,
             1,
             "hops are no DRAM reads"
         );
@@ -2685,7 +2553,7 @@ mod tests {
         kv_store.prefix_caches[0].shrink_to(0);
         let again = plan(&kv_store, 2, session(1, 6_000), 10, at).expect("read again");
         kv_store.start_tier_read(0, RequestId(2), session(1, 6_000), again, at);
-        assert_eq!(kv_store.tier_reads.as_ref().unwrap().stats(0).rereads, 1);
+        assert_eq!(kv_store.tiers.as_ref().unwrap().reads().stats(0).rereads, 1);
         assert_eq!(kv_store.next_tier_landing(), Some(Time::from_ms(12.0)));
     }
 
@@ -2704,9 +2572,18 @@ mod tests {
         assert_eq!((read.tier, read.hit_tokens), (1, 500));
         assert_eq!(kv_store.reusable_prefix_tokens(0, 10, session(7, 500)), 500);
         kv_store.start_tier_read(0, RequestId(1), session(7, 500), read, Time::ZERO);
-        let stats = kv_store.tier_reads.as_ref().unwrap().stats(0);
+        let stats = kv_store.tiers.as_ref().unwrap().reads().stats(0);
         assert_eq!((stats.warm_start_reads, stats.warm_start_tokens), (1, 500));
-        assert_eq!(kv_store.tier_chains[0].counters(1).stored_entries, 1);
+        assert_eq!(
+            kv_store
+                .tiers
+                .as_ref()
+                .unwrap()
+                .chain(0)
+                .counters(1)
+                .stored_entries,
+            1
+        );
         // The next request declares one token more than the stored context
         // (the last output's KV): an ordinary hit from the fastest tier.
         complete(&mut kv_store, 2, session(8, 0), 554);
@@ -4002,12 +3879,17 @@ mod tests {
         );
         complete(&mut kv_store, 1, session(1, 0), 3_000);
         kv_store.prefix_caches[0].shrink_to(0);
-        kv_store.tier_chains[0].take_hbm_eviction(LeavingContext {
-            session_id: 1,
-            positions: kv_store.accounting.resume_positions(3_000, 3_000),
-            end: StateTag::default(),
-            earlier: Vec::new(),
-        });
+        kv_store
+            .tiers
+            .as_mut()
+            .unwrap()
+            .chain_mut(0)
+            .take_hbm_eviction(LeavingContext {
+                session_id: 1,
+                positions: kv_store.accounting.resume_positions(3_000, 3_000),
+                end: StateTag::default(),
+                earlier: Vec::new(),
+            });
         assert_eq!(tier_hit(&kv_store, 1, 3_000), Some((0, 3_000)));
         assert_eq!(
             kv_store.reusable_prefix_tokens(0, 500, cross(2, 2_000, 1)),

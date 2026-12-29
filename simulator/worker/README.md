@@ -113,8 +113,9 @@ Iteration and slot input builders iterate over borrowed membership
 (`prefill_admits`, `decode_members`), so the live batch is never cloned on the
 hot path.
 
-The partition-local implementation is split by ownership: resident decode state
-and capacity live in `kv/shared/resident_partition.rs`, while
+The implementation is split by ownership: resident decode state and capacity
+live in `kv/shared/resident_partition.rs`; the host DRAM/SSD tiers, and the reads
+from them, in `kv/shared/prefix_tiers.rs`, which knows nothing of HBM; while
 `KvCacheStore::fits` directly owns the only strict capacity gate. Partition placement and the prefill
 token gate belong to admission (`admission/placement.rs` and
 `admission/token_budget.rs`).

@@ -21,6 +21,9 @@
 //!   its stages, and the copy-engine pull a hit makes.
 //! - [`state_retention`] — which round-end recurrent states a retained
 //!   context keeps.
+//! - [`prefix_tiers`] — the host DRAM/SSD tiers behind every partition's
+//!   prefix cache, and the reads from them.
+//! - [`loading_area`] — the room staged reads land in.
 //! - [`tier_chain`] — the host DRAM/SSD tiers behind one partition's prefix
 //!   cache: writes, victim merges, cuts and read channels.
 //! - [`tier_reads`] — reads from those tiers in flight, and what admissions
@@ -31,8 +34,10 @@ pub(crate) mod handoff_bytes;
 pub(crate) mod host_tier;
 pub(crate) use ledger::kv_accounting;
 pub(crate) mod kv_cache_report;
+pub(crate) mod loading_area;
 pub(crate) mod prefix_cache;
 pub(crate) mod prefix_cache_journal;
+pub(crate) mod prefix_tiers;
 pub(crate) mod request_ledger;
 pub(crate) mod resident_partition;
 pub(crate) use ledger::state_retention;
