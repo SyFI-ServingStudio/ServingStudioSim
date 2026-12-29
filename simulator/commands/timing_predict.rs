@@ -75,7 +75,7 @@ const PREDICT_POOL_TAG: &str = "predict";
 /// first-class prediction resource. Timing-predict has no L5 worker allocation,
 /// so it must not manufacture `run_meta.json`; L4 remains authoritative for the
 /// physical GPU extent of the model replica being costed.
-const PREDICTION_PROVENANCE_FILE: &str = "prediction_provenance.json";
+pub const PREDICTION_PROVENANCE_FILE: &str = "prediction_provenance.json";
 
 #[derive(Serialize)]
 struct PredictionProvenance<'a> {

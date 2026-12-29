@@ -236,7 +236,7 @@ pub fn clear_previous_run(log_dir: &Path) -> Result<()> {
         .try_for_each(|path| remove_file_if_present(path))
 }
 
-/// The `worker_*.<extension>` files of `dir`; none if it does not exist.
+/// The `worker_<pool_tag>_<id>.<extension>` files of `dir`; none if it does not exist.
 fn worker_files(dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     if !is_own_dir(dir)? {
@@ -246,12 +246,19 @@ fn worker_files(dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
         let path = entry?.path();
         let of_a_worker = path
             .file_stem()
-            .is_some_and(|stem| stem.to_string_lossy().starts_with(WORKER_FILE_PREFIX));
+            .is_some_and(|stem| is_worker_stem(&stem.to_string_lossy()));
         if of_a_worker && path.extension().is_some_and(|e| e == extension) {
             files.push(path);
         }
     }
     Ok(files)
+}
+
+/// Whether [`worker_stem`] makes `stem`: `worker_<pool_tag>_<id>`.
+fn is_worker_stem(stem: &str) -> bool {
+    stem.strip_prefix(WORKER_FILE_PREFIX)
+        .and_then(|rest| rest.rsplit_once('_'))
+        .is_some_and(|(_, id)| id.parse::<u16>().is_ok())
 }
 
 /// Whether `path` is a directory; an error if it is a link.
@@ -392,6 +399,7 @@ mod tests {
             "raw/table.parquet",
             "raw/cost_log/table.parquet",
             "raw/cost_manifest/table.json",
+            "raw/cost_manifest/worker_notes.json",
             "raw/other/worker_main_7.parquet",
         ]
         .map(|name| write(dir.path(), name));
