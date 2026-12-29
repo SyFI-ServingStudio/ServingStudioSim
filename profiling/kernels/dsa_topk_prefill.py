@@ -61,11 +61,12 @@ DOC = KernelDoc(
     method=(
         "torch masks and selects as separate launches, timed with CUDA events: "
         "five warm-up calls, then a loop of back-to-back calls, taking the "
-        "median of three runs. vllm_cuda, deep_select and sglang_cuda run once "
+        "median of three runs. vllm_cuda, deep_select, flashinfer_gvr2 and sglang_cuda run once "
         "before the capture; CUPTI then counts only topKPerRowPrefill or "
-        "topk_transform_prefill_kernel launches, or every DeepSelect launch, "
-        "with the L2 cache flushed before each. deep_select's selection is "
-        "checked against torch.topk on three rows after the warm-up call."
+        "topk_transform_prefill_kernel launches, or every launch of a deep_select "
+        "or flashinfer_gvr2 call, with the L2 cache flushed before each. Those "
+        "two selections are checked against torch.topk on three rows after the "
+        "warm-up call."
     ),
     caveats=(
         "Only one sequence is measured, on seeded standard-normal scores: "
@@ -153,6 +154,35 @@ register(
                 "which vLLM uses for the decode indexer, over each row's prefix."
             ),
             url="https://github.com/vllm-project/DeepSelect",
+        ),
+    )
+)
+
+# FlashInfer's gvr2 is built for the SM10x family (vLLM
+# models/qwen4_exp/nvidia/ops/qsa_indexer.py `use_gvr2_topk`).
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_gvr2",
+        supports=BackendSupport(
+            compute=frozenset({DType.FP32}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.dsa_topk_prefill",
+            function_name="profile_dsa_topk_prefill_flashinfer_gvr2",
+        ),
+        table_name=KIND,
+        args_schema=DsaTopkPrefillArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        doc=BackendDoc(
+            summary=(
+                "FlashInfer's gvr2 exact top-k over a window of each row "
+                "(run_varlen with row starts), as a prefill indexer calls it."
+            ),
+            url="https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/topk_varlen/kernels/gvr2_topk_host.py",
         ),
     )
 )

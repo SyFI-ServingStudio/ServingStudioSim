@@ -23,6 +23,7 @@ pub mod all_reduce_residual_rms_norm;
 pub mod batched_gemm;
 pub mod batched_gemm_static_fp8_quant;
 pub mod bf16_fused_moe;
+pub mod block_sparse_gqa_prefill;
 pub mod candidate_block_mask;
 pub mod candidate_block_max;
 pub mod candidate_block_topk;
@@ -178,11 +179,10 @@ pub mod sconv_qkvr_prep;
 pub mod sigmoid_gated_rms_norm;
 pub mod silu_and_mul;
 pub mod single_gemm;
+pub mod sparse_attention_prepare;
 pub mod sparse_gqa_paged_attention;
-pub mod sparse_index_expand;
 pub mod sparse_indexer_logits_decode;
 pub mod sparse_indexer_logits_prefill;
-pub mod sparse_indexer_prepare;
 pub mod sparse_mla_norm_rope_cast_prefill;
 pub mod sparse_indexer_topk;
 pub mod sparse_mqa_logits_decode;
@@ -743,13 +743,17 @@ pub use silu_and_mul::{
 pub use single_gemm::{
     SingleGemmKernel, SingleGemmKernelConfig, SingleGemmKernelInput, SingleGemmSpec,
 };
+pub use block_sparse_gqa_prefill::{
+    BlockSparseGqaPrefillKernel, BlockSparseGqaPrefillKernelConfig,
+    BlockSparseGqaPrefillKernelInput, BlockSparseGqaPrefillSpec,
+};
+pub use sparse_attention_prepare::{
+    SparseAttentionPrepareKernel, SparseAttentionPrepareKernelConfig,
+    SparseAttentionPrepareKernelInput, SparseAttentionPrepareSpec,
+};
 pub use sparse_gqa_paged_attention::{
     SparseGqaPagedAttentionKernel, SparseGqaPagedAttentionKernelConfig,
     SparseGqaPagedAttentionKernelInput, SparseGqaPagedAttentionSpec,
-};
-pub use sparse_index_expand::{
-    SparseIndexExpandKernel, SparseIndexExpandKernelConfig, SparseIndexExpandKernelInput,
-    SparseIndexExpandSpec,
 };
 pub use sparse_mla_norm_rope_cast_prefill::{
     SparseMlaNormRopeCastPrefillKernel, SparseMlaNormRopeCastPrefillKernelConfig,
@@ -762,10 +766,6 @@ pub use sparse_indexer_logits_decode::{
 pub use sparse_indexer_logits_prefill::{
     SparseIndexerLogitsPrefillKernel, SparseIndexerLogitsPrefillKernelConfig,
     SparseIndexerLogitsPrefillKernelInput, SparseIndexerLogitsPrefillSpec,
-};
-pub use sparse_indexer_prepare::{
-    SparseIndexerPrepareKernel, SparseIndexerPrepareKernelConfig, SparseIndexerPrepareKernelInput,
-    SparseIndexerPrepareSpec,
 };
 pub use sparse_indexer_topk::{DsaPersistentTopkDecodeKernelInput, SparseIndexerTopkKernel, SparseIndexerTopkSpec, COOPERATIVE_BACKEND, COOPERATIVE_MAX_ROWS};
 pub use sparse_mqa_logits_decode::{

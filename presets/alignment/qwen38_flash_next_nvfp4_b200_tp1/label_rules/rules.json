@@ -187,160 +187,101 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "qsa.qkv_proj",
+   "operation": "qsa.qkv_index_proj",
    "name": "nvjet_sm100_tst_",
    "type": "attention",
-   "role": "q/k/v + gate BF16 GEMM (2560 -> 13312)",
+   "role": "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
    "slot_suffixes": [
-    "qsa.qkv_proj"
+    "qsa.qkv_index_proj"
    ],
    "phase": "forward",
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
-   "before_name": "_fused_qk_rmsnorm_rope_gate_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "before_name": "_qsa_prepare_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "qsa.qkv_proj",
+   "operation": "qsa.qkv_index_proj",
    "name": "nvjet_sm100_tst_",
    "type": "attention",
-   "role": "q/k/v + gate BF16 GEMM (2560 -> 13312)",
+   "role": "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
    "slot_suffixes": [
-    "qsa.qkv_proj"
+    "qsa.qkv_index_proj"
    ],
    "phase": "forward",
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
-   "before": "qsa.qkv_proj",
+   "before": "qsa.qkv_index_proj",
    "before_name": "cublasLt::splitKreduce_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "qsa.qkv_proj",
+   "operation": "qsa.qkv_index_proj",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
    "type": "attention",
-   "role": "q/k/v + gate BF16 GEMM (2560 -> 13312)",
+   "role": "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
    "slot_suffixes": [
-    "qsa.qkv_proj"
+    "qsa.qkv_index_proj"
    ],
    "phase": "forward",
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
-   "before_name": "_fused_qk_rmsnorm_rope_gate_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "before_name": "_qsa_prepare_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "qsa.qkv_proj",
+   "operation": "qsa.qkv_index_proj",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
    "type": "attention",
-   "role": "q/k/v + gate BF16 GEMM (2560 -> 13312)",
+   "role": "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
    "slot_suffixes": [
-    "qsa.qkv_proj"
+    "qsa.qkv_index_proj"
    ],
    "phase": "forward",
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
-   "before": "qsa.qkv_proj",
+   "before": "qsa.qkv_index_proj",
    "before_name": "cublasLt::splitKreduce_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "qsa.qkv_proj",
+   "operation": "qsa.qkv_index_proj",
    "name": "cublasLt::splitKreduce_kernel",
    "type": "attention",
-   "role": "q/k/v + gate BF16 GEMM (2560 -> 13312)",
+   "role": "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
    "slot_suffixes": [
-    "qsa.qkv_proj"
+    "qsa.qkv_index_proj"
    ],
    "phase": "forward",
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
-   "before_name": "_fused_qk_rmsnorm_rope_gate_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "before_name": "_qsa_prepare_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "qsa.qk_norm_rope_gate",
-   "name": "_fused_qk_rmsnorm_rope_gate_kernel",
+   "operation": "qsa.prepare",
+   "name": "_qsa_prepare_kernel",
    "type": "attention",
-   "role": "q/k RMSNorm + partial RoPE + gate split",
+   "role": "norms, partial RoPE, gate split, KV append and compressed index keys in one kernel",
    "slot_suffixes": [
-    "qsa.qk_norm_rope_gate"
+    "qsa.prepare"
    ],
    "phase": "forward",
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "qsa.index_qk_proj",
-   "name": "nvjet_sm100_tst_",
-   "type": "attention",
-   "role": "indexer q/k BF16 GEMM (2560 -> 640)",
-   "slot_suffixes": [
-    "qsa.index_qk_proj"
-   ],
-   "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "after_name": "_fused_qk_rmsnorm_rope_gate_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "qsa.index_qk_proj",
-   "name": "cutlass_80_tensorop_s16816gemm_bf16",
-   "type": "attention",
-   "role": "indexer q/k BF16 GEMM (2560 -> 640)",
-   "slot_suffixes": [
-    "qsa.index_qk_proj"
-   ],
-   "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "after_name": "_fused_qk_rmsnorm_rope_gate_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "qsa.index_qk_proj",
-   "name": "cublasLt::splitKreduce_kernel",
-   "type": "attention",
-   "role": "indexer q/k BF16 GEMM (2560 -> 640)",
-   "slot_suffixes": [
-    "qsa.index_qk_proj"
-   ],
-   "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "after": "qsa.index_qk_proj",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "qsa.indexer.prepare",
-   "name": "_qsa_pre_indexer_kernel",
-   "type": "attention",
-   "role": "qsa_pre_indexer: indexer q norm + RoPE, compressed key cache, ring",
-   "slot_suffixes": [
-    "qsa.indexer.prepare"
-   ],
-   "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "qsa.indexer.logits_decode",
    "name": "_qsa_mqa_paged_uniform_kernel",
    "type": "attention",
-   "role": "indexer ReLU-sum logits over the paged compressed keys (uniform rows)",
+   "role": "indexer ReLU-sum logits of the decode / verify rows",
    "slot_suffixes": [
     "qsa.indexer.logits_decode"
    ],
@@ -348,13 +289,13 @@
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "qsa.indexer.logits_prefill",
    "name": "_qsa_mqa_paged_prefill_kernel",
    "type": "attention",
-   "role": "indexer logits of prefill rows (per chunk)",
+   "role": "indexer logits of the prefill rows",
    "slot_suffixes": [
     "qsa.indexer.logits_prefill"
    ],
@@ -362,122 +303,135 @@
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "qsa.indexer.topk_cooperative",
-   "name": "vllm::cooperative::cooperative_topk",
+   "operation": "qsa.indexer.topk_decode",
+   "name": "gvr2_topk_decode",
    "type": "attention",
-   "role": "cooperative top-512 (<= 64 rows)",
+   "role": "top-512 of the decode / verify rows",
    "slot_suffixes": [
-    "qsa.indexer.topk_cooperative"
+    "qsa.indexer.topk_decode"
    ],
    "phase": "forward",
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "after": "qsa.indexer.logits_decode",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "qsa.indexer.topk_persistent",
-   "name": "vllm::filtered_topk::FilteredTopKUnifiedKernel",
+   "operation": "qsa.indexer.topk_prefill",
+   "name": "gvr2_topk_decode",
    "type": "attention",
-   "role": "filtered / persistent top-512",
+   "role": "top-512 of the prefill rows",
    "slot_suffixes": [
-    "qsa.indexer.topk_persistent"
+    "qsa.indexer.topk_prefill"
    ],
    "phase": "forward",
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "after": "qsa.indexer.logits_prefill",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "qsa.indexer.topk_persistent",
-   "name": "persistent_topk",
+   "operation": "qsa.attention.decode",
+   "name": "_qsa_physical_slots_kernel",
    "type": "attention",
-   "role": "filtered / persistent top-512",
+   "role": "sparse GQA paged split-K attention of the decode rows (+ split merge)",
    "slot_suffixes": [
-    "qsa.indexer.topk_persistent"
+    "qsa.attention.attn_decode"
    ],
    "phase": "forward",
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "qsa.indexer.expand",
-   "name": "_expand_qsa_indices_kernel",
+   "operation": "qsa.attention.decode",
+   "name": "_qsa_sparse_paged_decode_kernel",
    "type": "attention",
-   "role": "expand compressed block indices to token indices",
+   "role": "sparse GQA paged split-K attention of the decode rows (+ split merge)",
    "slot_suffixes": [
-    "qsa.indexer.expand"
+    "qsa.attention.attn_decode"
    ],
    "phase": "forward",
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "qsa.attention.kv_append",
-   "name": "vllm::reshape_and_cache_flash_kernel",
-   "type": "attention",
-   "role": "FP8 paged KV append (reshape_and_cache_flash)",
-   "slot_suffixes": [
-    "qsa.attention.kv_append"
-   ],
-   "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "qsa.attention.out_zero",
-   "name": "FillFunctor<c10::BFloat16>",
-   "type": "attention",
-   "role": "output.zero_() before the sparse attention",
-   "slot_suffixes": [
-    "qsa.attention.out_zero"
-   ],
-   "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "after": "qsa.attention.kv_append",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "qsa.attention",
-   "name": "_qsa_sparse_paged_gqa_splitk_kernel",
-   "type": "attention",
-   "role": "sparse GQA paged split-K attention with the sigmoid gate (+ split merge)",
-   "slot_suffixes": [
-    "qsa.attention.attn_uniform",
-    "qsa.attention.attn_prefill_cfg"
-   ],
-   "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "qsa.attention",
+   "operation": "qsa.attention.decode",
    "name": "_qsa_merge_splitk_kernel",
    "type": "attention",
-   "role": "sparse GQA paged split-K attention with the sigmoid gate (+ split merge)",
+   "role": "sparse GQA paged split-K attention of the decode rows (+ split merge)",
    "slot_suffixes": [
-    "qsa.attention.attn_uniform",
-    "qsa.attention.attn_prefill_cfg"
+    "qsa.attention.attn_decode"
    ],
    "phase": "forward",
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "qsa.attention.prefill",
+   "name": "_zero_partial_tail_kernel",
+   "type": "attention",
+   "role": "prefill rows: clear the partial tail blocks, FlashInfer block-sparse attention, sigmoid gate",
+   "slot_suffixes": [
+    "qsa.attention.attn_prefill"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "qsa.attention.prefill",
+   "name": "QTokenKvBlockSparseBitmapMetadataKernel",
+   "type": "attention",
+   "role": "prefill rows: clear the partial tail blocks, FlashInfer block-sparse attention, sigmoid gate",
+   "slot_suffixes": [
+    "qsa.attention.attn_prefill"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "qsa.attention.prefill",
+   "name": "kernel_cutlass_decode_gen_kernel_",
+   "type": "attention",
+   "role": "prefill rows: clear the partial tail blocks, FlashInfer block-sparse attention, sigmoid gate",
+   "slot_suffixes": [
+    "qsa.attention.attn_prefill"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "qsa.attention.prefill",
+   "name": "_sigmoid_gate_mul_kernel",
+   "type": "attention",
+   "role": "prefill rows: clear the partial tail blocks, FlashInfer block-sparse attention, sigmoid gate",
+   "slot_suffixes": [
+    "qsa.attention.attn_prefill"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "qsa.o_proj",
@@ -492,7 +446,7 @@
     "unified.mtp."
    ],
    "after_name": "_qsa_merge_splitk_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "qsa.o_proj",
@@ -507,7 +461,7 @@
     "unified.mtp."
    ],
    "after_name": "_qsa_merge_splitk_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "qsa.o_proj",
@@ -522,7 +476,7 @@
     "unified.mtp."
    ],
    "after": "qsa.o_proj",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "qsa.o_proj",
@@ -536,8 +490,8 @@
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
-   "after_name": "_qsa_sparse_paged_gqa_splitk_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "after_name": "_qsa_sparse_paged_decode_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "qsa.o_proj",
@@ -551,8 +505,8 @@
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
-   "after_name": "_qsa_sparse_paged_gqa_splitk_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "after_name": "_qsa_sparse_paged_decode_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "qsa.o_proj",
@@ -567,7 +521,52 @@
     "unified.mtp."
    ],
    "after": "qsa.o_proj",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "qsa.o_proj",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "o_proj BF16 GEMM (6144 -> 2560)",
+   "slot_suffixes": [
+    "qsa.o_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "_sigmoid_gate_mul_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "qsa.o_proj",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "o_proj BF16 GEMM (6144 -> 2560)",
+   "slot_suffixes": [
+    "qsa.o_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "_sigmoid_gate_mul_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "qsa.o_proj",
+   "name": "cublasLt::splitKreduce_kernel",
+   "type": "attention",
+   "role": "o_proj BF16 GEMM (6144 -> 2560)",
+   "slot_suffixes": [
+    "qsa.o_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "qsa.o_proj",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "moe.router",
@@ -2305,237 +2304,200 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "mtp.qsa.qkv_proj",
+   "operation": "mtp.qsa.qkv_index_proj",
    "name": "nvjet_sm100_tst_",
    "type": "attention",
-   "role": "q/k/v + gate BF16 GEMM (2560 -> 13312)",
+   "role": "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
    "slot_suffixes": [
-    "mtp.qsa.qkv_proj"
+    "mtp.qsa.qkv_index_proj"
    ],
    "phase": "draft",
-   "before_name": "_fused_qk_rmsnorm_rope_gate_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "before_name": "_qsa_prepare_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "mtp.qsa.qkv_proj",
+   "operation": "mtp.qsa.qkv_index_proj",
    "name": "nvjet_sm100_tst_",
    "type": "attention",
-   "role": "q/k/v + gate BF16 GEMM (2560 -> 13312)",
+   "role": "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
    "slot_suffixes": [
-    "mtp.qsa.qkv_proj"
+    "mtp.qsa.qkv_index_proj"
    ],
    "phase": "draft",
-   "before": "mtp.qsa.qkv_proj",
+   "before": "mtp.qsa.qkv_index_proj",
    "before_name": "cublasLt::splitKreduce_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "mtp.qsa.qkv_proj",
+   "operation": "mtp.qsa.qkv_index_proj",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
    "type": "attention",
-   "role": "q/k/v + gate BF16 GEMM (2560 -> 13312)",
+   "role": "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
    "slot_suffixes": [
-    "mtp.qsa.qkv_proj"
+    "mtp.qsa.qkv_index_proj"
    ],
    "phase": "draft",
-   "before_name": "_fused_qk_rmsnorm_rope_gate_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "before_name": "_qsa_prepare_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "mtp.qsa.qkv_proj",
+   "operation": "mtp.qsa.qkv_index_proj",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
    "type": "attention",
-   "role": "q/k/v + gate BF16 GEMM (2560 -> 13312)",
+   "role": "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
    "slot_suffixes": [
-    "mtp.qsa.qkv_proj"
+    "mtp.qsa.qkv_index_proj"
    ],
    "phase": "draft",
-   "before": "mtp.qsa.qkv_proj",
+   "before": "mtp.qsa.qkv_index_proj",
    "before_name": "cublasLt::splitKreduce_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "mtp.qsa.qkv_proj",
+   "operation": "mtp.qsa.qkv_index_proj",
    "name": "cublasLt::splitKreduce_kernel",
    "type": "attention",
-   "role": "q/k/v + gate BF16 GEMM (2560 -> 13312)",
+   "role": "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
    "slot_suffixes": [
-    "mtp.qsa.qkv_proj"
+    "mtp.qsa.qkv_index_proj"
    ],
    "phase": "draft",
-   "before_name": "_fused_qk_rmsnorm_rope_gate_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "before_name": "_qsa_prepare_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "mtp.qsa.qk_norm_rope_gate",
-   "name": "_fused_qk_rmsnorm_rope_gate_kernel",
+   "operation": "mtp.qsa.prepare",
+   "name": "_qsa_prepare_kernel",
    "type": "attention",
-   "role": "q/k RMSNorm + partial RoPE + gate split",
+   "role": "norms, partial RoPE, gate split, KV append and compressed index keys in one kernel",
    "slot_suffixes": [
-    "mtp.qsa.qk_norm_rope_gate"
+    "mtp.qsa.prepare"
    ],
    "phase": "draft",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "mtp.qsa.index_qk_proj",
-   "name": "nvjet_sm100_tst_",
-   "type": "attention",
-   "role": "indexer q/k BF16 GEMM (2560 -> 640)",
-   "slot_suffixes": [
-    "mtp.qsa.index_qk_proj"
-   ],
-   "phase": "draft",
-   "after_name": "_fused_qk_rmsnorm_rope_gate_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "mtp.qsa.index_qk_proj",
-   "name": "cutlass_80_tensorop_s16816gemm_bf16",
-   "type": "attention",
-   "role": "indexer q/k BF16 GEMM (2560 -> 640)",
-   "slot_suffixes": [
-    "mtp.qsa.index_qk_proj"
-   ],
-   "phase": "draft",
-   "after_name": "_fused_qk_rmsnorm_rope_gate_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "mtp.qsa.index_qk_proj",
-   "name": "cublasLt::splitKreduce_kernel",
-   "type": "attention",
-   "role": "indexer q/k BF16 GEMM (2560 -> 640)",
-   "slot_suffixes": [
-    "mtp.qsa.index_qk_proj"
-   ],
-   "phase": "draft",
-   "after": "mtp.qsa.index_qk_proj",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "mtp.qsa.indexer.prepare",
-   "name": "_qsa_pre_indexer_kernel",
-   "type": "attention",
-   "role": "qsa_pre_indexer: indexer q norm + RoPE, compressed key cache, ring",
-   "slot_suffixes": [
-    "mtp.qsa.indexer.prepare"
-   ],
-   "phase": "draft",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "mtp.qsa.indexer.logits_decode",
    "name": "_qsa_mqa_paged_uniform_kernel",
    "type": "attention",
-   "role": "indexer ReLU-sum logits over the paged compressed keys (uniform rows)",
+   "role": "indexer ReLU-sum logits of the decode / verify rows",
    "slot_suffixes": [
     "mtp.qsa.indexer.logits_decode"
    ],
    "phase": "draft",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "mtp.qsa.indexer.logits_prefill",
    "name": "_qsa_mqa_paged_prefill_kernel",
    "type": "attention",
-   "role": "indexer logits of prefill rows (per chunk)",
+   "role": "indexer logits of the prefill rows",
    "slot_suffixes": [
     "mtp.qsa.indexer.logits_prefill"
    ],
    "phase": "draft",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "mtp.qsa.indexer.topk_cooperative",
-   "name": "vllm::cooperative::cooperative_topk",
+   "operation": "mtp.qsa.indexer.topk_decode",
+   "name": "gvr2_topk_decode",
    "type": "attention",
-   "role": "cooperative top-512 (<= 64 rows)",
+   "role": "top-512 of the decode / verify rows",
    "slot_suffixes": [
-    "mtp.qsa.indexer.topk_cooperative"
+    "mtp.qsa.indexer.topk_decode"
    ],
    "phase": "draft",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "after": "mtp.qsa.indexer.logits_decode",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "mtp.qsa.indexer.topk_persistent",
-   "name": "vllm::filtered_topk::FilteredTopKUnifiedKernel",
+   "operation": "mtp.qsa.indexer.topk_prefill",
+   "name": "gvr2_topk_decode",
    "type": "attention",
-   "role": "filtered / persistent top-512",
+   "role": "top-512 of the prefill rows",
    "slot_suffixes": [
-    "mtp.qsa.indexer.topk_persistent"
+    "mtp.qsa.indexer.topk_prefill"
    ],
    "phase": "draft",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "after": "mtp.qsa.indexer.logits_prefill",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "mtp.qsa.indexer.topk_persistent",
-   "name": "persistent_topk",
+   "operation": "mtp.qsa.attention.decode",
+   "name": "_qsa_physical_slots_kernel",
    "type": "attention",
-   "role": "filtered / persistent top-512",
+   "role": "sparse GQA paged split-K attention of the decode rows (+ split merge)",
    "slot_suffixes": [
-    "mtp.qsa.indexer.topk_persistent"
+    "mtp.qsa.attention.attn_decode"
    ],
    "phase": "draft",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "mtp.qsa.indexer.expand",
-   "name": "_expand_qsa_indices_kernel",
+   "operation": "mtp.qsa.attention.decode",
+   "name": "_qsa_sparse_paged_decode_kernel",
    "type": "attention",
-   "role": "expand compressed block indices to token indices",
+   "role": "sparse GQA paged split-K attention of the decode rows (+ split merge)",
    "slot_suffixes": [
-    "mtp.qsa.indexer.expand"
+    "mtp.qsa.attention.attn_decode"
    ],
    "phase": "draft",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
-   "operation": "mtp.qsa.attention.kv_append",
-   "name": "vllm::reshape_and_cache_flash_kernel",
-   "type": "attention",
-   "role": "FP8 paged KV append (reshape_and_cache_flash)",
-   "slot_suffixes": [
-    "mtp.qsa.attention.kv_append"
-   ],
-   "phase": "draft",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "mtp.qsa.attention.out_zero",
-   "name": "FillFunctor<c10::BFloat16>",
-   "type": "attention",
-   "role": "output.zero_() before the sparse attention",
-   "slot_suffixes": [
-    "mtp.qsa.attention.out_zero"
-   ],
-   "phase": "draft",
-   "after": "mtp.qsa.attention.kv_append",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "mtp.qsa.attention",
-   "name": "_qsa_sparse_paged_gqa_splitk_kernel",
-   "type": "attention",
-   "role": "sparse GQA paged split-K attention with the sigmoid gate (+ split merge)",
-   "slot_suffixes": [
-    "mtp.qsa.attention.attn_uniform",
-    "mtp.qsa.attention.attn_prefill_cfg"
-   ],
-   "phase": "draft",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "mtp.qsa.attention",
+   "operation": "mtp.qsa.attention.decode",
    "name": "_qsa_merge_splitk_kernel",
    "type": "attention",
-   "role": "sparse GQA paged split-K attention with the sigmoid gate (+ split merge)",
+   "role": "sparse GQA paged split-K attention of the decode rows (+ split merge)",
    "slot_suffixes": [
-    "mtp.qsa.attention.attn_uniform",
-    "mtp.qsa.attention.attn_prefill_cfg"
+    "mtp.qsa.attention.attn_decode"
    ],
    "phase": "draft",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "mtp.qsa.attention.prefill",
+   "name": "_zero_partial_tail_kernel",
+   "type": "attention",
+   "role": "prefill rows: clear the partial tail blocks, FlashInfer block-sparse attention, sigmoid gate",
+   "slot_suffixes": [
+    "mtp.qsa.attention.attn_prefill"
+   ],
+   "phase": "draft",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "mtp.qsa.attention.prefill",
+   "name": "QTokenKvBlockSparseBitmapMetadataKernel",
+   "type": "attention",
+   "role": "prefill rows: clear the partial tail blocks, FlashInfer block-sparse attention, sigmoid gate",
+   "slot_suffixes": [
+    "mtp.qsa.attention.attn_prefill"
+   ],
+   "phase": "draft",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "mtp.qsa.attention.prefill",
+   "name": "kernel_cutlass_decode_gen_kernel_",
+   "type": "attention",
+   "role": "prefill rows: clear the partial tail blocks, FlashInfer block-sparse attention, sigmoid gate",
+   "slot_suffixes": [
+    "mtp.qsa.attention.attn_prefill"
+   ],
+   "phase": "draft",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "mtp.qsa.attention.prefill",
+   "name": "_sigmoid_gate_mul_kernel",
+   "type": "attention",
+   "role": "prefill rows: clear the partial tail blocks, FlashInfer block-sparse attention, sigmoid gate",
+   "slot_suffixes": [
+    "mtp.qsa.attention.attn_prefill"
+   ],
+   "phase": "draft",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "mtp.qsa.o_proj",
@@ -2547,7 +2509,7 @@
    ],
    "phase": "draft",
    "after_name": "_qsa_merge_splitk_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "mtp.qsa.o_proj",
@@ -2559,7 +2521,7 @@
    ],
    "phase": "draft",
    "after_name": "_qsa_merge_splitk_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "mtp.qsa.o_proj",
@@ -2571,7 +2533,7 @@
    ],
    "phase": "draft",
    "after": "mtp.qsa.o_proj",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "mtp.qsa.o_proj",
@@ -2582,8 +2544,8 @@
     "mtp.qsa.o_proj"
    ],
    "phase": "draft",
-   "after_name": "_qsa_sparse_paged_gqa_splitk_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "after_name": "_qsa_sparse_paged_decode_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "mtp.qsa.o_proj",
@@ -2594,8 +2556,8 @@
     "mtp.qsa.o_proj"
    ],
    "phase": "draft",
-   "after_name": "_qsa_sparse_paged_gqa_splitk_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "after_name": "_qsa_sparse_paged_decode_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "mtp.qsa.o_proj",
@@ -2607,7 +2569,43 @@
    ],
    "phase": "draft",
    "after": "mtp.qsa.o_proj",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "mtp.qsa.o_proj",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "o_proj BF16 GEMM (6144 -> 2560)",
+   "slot_suffixes": [
+    "mtp.qsa.o_proj"
+   ],
+   "phase": "draft",
+   "after_name": "_sigmoid_gate_mul_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "mtp.qsa.o_proj",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "o_proj BF16 GEMM (6144 -> 2560)",
+   "slot_suffixes": [
+    "mtp.qsa.o_proj"
+   ],
+   "phase": "draft",
+   "after_name": "_sigmoid_gate_mul_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "mtp.qsa.o_proj",
+   "name": "cublasLt::splitKreduce_kernel",
+   "type": "attention",
+   "role": "o_proj BF16 GEMM (6144 -> 2560)",
+   "slot_suffixes": [
+    "mtp.qsa.o_proj"
+   ],
+   "phase": "draft",
+   "after": "mtp.qsa.o_proj",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
   },
   {
    "operation": "mtp.moe.router",

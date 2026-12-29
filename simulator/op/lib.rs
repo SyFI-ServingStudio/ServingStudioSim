@@ -110,7 +110,7 @@ pub use gdn::{
 };
 pub use hyper_connection::{grouped_rms_norm, hc_combine, hc_combine_norm, hc_gate_mix, scaled_silu, PendingCombine};
 pub use ngram_embedding::{embedding_row_gather, ple_gate, ple_ngram_ids, ple_short_conv, PleShortConvRequests, RowGatherTable};
-pub use sparse_gqa::{sparse_gqa_attention, sparse_gqa_indexer, SparseGqaDecode, SparseGqaIndexer};
+pub use sparse_gqa::{sparse_attention_prepare, sparse_gqa_attention, sparse_gqa_indexer, PreparedSparseAttention, SparseGqaDecode, SparseGqaIndexer};
 pub use grouped_gemm::{fp8_block_quant, fp8_blockscale_grouped_gemm, grouped_gemm, moe_finalize_routing, vllm_fused_moe, ExpertLoad, FusedMoeLaunch};
 pub use kda::{kda_beta_sigmoid, kda_chunk_prefill, kda_recurrent_decode, short_conv, KdaDecay, ShortConvWeight};
 pub use kda_spec_verify::{

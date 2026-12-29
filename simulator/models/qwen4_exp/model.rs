@@ -7,10 +7,11 @@ use crate::config::{Qwen4ExpDemand, Qwen4ExpVllmParallel, kv_cache_layout};
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{
-    ElementwiseSpec, EmbeddingRowGatherSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec, GdnChunkDeltaRuleSpec, GdnGatedRmsNormSpec,
-    GdnPrefillPostConvSpec, GdnRecurrentDecodeGatedNormSpec, GdnRecurrentDecodeSpec, GroupedRmsNormSpec, HcCombineNormSpec, HcCombineSpec, HcGateMixSpec, IndexedRowCopySpec,
-    KvCacheAppendSpec, Nvfp4FusedMoeSpec, Nvfp4QuantSpec, PleGateSpec, PleNgramIdsSpec, PleShortConvSpec, QkRmsNormRopeGateSpec, RmsNormSpec, ScaledSiluSpec, SiluAndMulSpec,
-    SingleGemmSpec, SparseGqaPagedAttentionSpec, SparseIndexExpandSpec, SparseIndexerLogitsDecodeSpec, SparseIndexerLogitsPrefillSpec, SparseIndexerPrepareSpec, SparseIndexerTopkSpec,
+    BlockSparseGqaPrefillSpec, DsaTopkPrefillSpec, ElementwiseSpec, EmbeddingRowGatherSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec,
+    GdnChunkDeltaRuleSpec, GdnGatedRmsNormSpec, GdnPrefillPostConvSpec, GdnRecurrentDecodeGatedNormSpec, GdnRecurrentDecodeSpec, GroupedRmsNormSpec, HcCombineNormSpec,
+    HcCombineSpec, HcGateMixSpec, IndexedRowCopySpec, Nvfp4FusedMoeSpec, Nvfp4QuantSpec, PleGateSpec, PleNgramIdsSpec, PleShortConvSpec, RmsNormSpec, ScaledSiluSpec,
+    SiluAndMulSpec, SingleGemmSpec, SparseAttentionPrepareSpec, SparseGqaPagedAttentionSpec, SparseIndexerLogitsDecodeSpec, SparseIndexerLogitsPrefillSpec,
+    SparseIndexerTopkSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics, PerfApiBridge, SlotInput};
 use language::batch::{IterationBatch, RowCountSource};
@@ -55,14 +56,13 @@ fn backend_defaults(model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmParallel) -
         .kind::<GdnRecurrentDecodeGatedNormSpec>(CUDA)
         .kind::<GdnGatedRmsNormSpec>(TRITON)
         .kind::<IndexedRowCopySpec>(EAGER_TORCH)
-        .kind::<QkRmsNormRopeGateSpec>(TRITON)
-        .kind::<SparseIndexerPrepareSpec>(TRITON)
+        .kind::<SparseAttentionPrepareSpec>(TRITON)
         .kind::<SparseIndexerLogitsDecodeSpec>(TRITON)
         .kind::<SparseIndexerLogitsPrefillSpec>(TRITON)
-        .kind::<SparseIndexerTopkSpec>(CUDA)
-        .kind::<SparseIndexExpandSpec>(TRITON)
-        .kind::<KvCacheAppendSpec>(CUDA)
+        .kind::<SparseIndexerTopkSpec>(&["flashinfer_gvr2"])
+        .kind::<DsaTopkPrefillSpec>(&["flashinfer_gvr2"])
         .kind::<SparseGqaPagedAttentionSpec>(TRITON)
+        .kind::<BlockSparseGqaPrefillSpec>(&["flashinfer_prims_ts"])
         .kind::<SiluAndMulSpec>(CUDA)
         .kind::<Nvfp4QuantSpec>(CUDA)
         .kind::<Fp8PerTokenGroupQuantSpec>(CUDA)

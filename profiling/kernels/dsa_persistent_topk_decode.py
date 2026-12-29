@@ -77,8 +77,8 @@ DOC = KernelDoc(
         "back-to-back calls, taking the median of three runs. vllm_cuda and "
         "vllm_fork_cuda use CUPTI kernel time with the L2 cache flushed before "
         "each call and count every launch of the call, the workspace memset and"
-        " the persistent kernel; deep_select is timed the same way over every "
-        "DeepSelect launch. Operand construction and the output checks run "
+        " the persistent kernel; deep_select and flashinfer_gvr2 are timed the same "
+        "way over every launch of their call. Operand construction and the output checks run "
         "before timing."
     ),
     caveats=(
@@ -174,8 +174,7 @@ register(
 
 
 # The same indexer call sites dispatch here for at most 64 rows: vLLM
-# model_executor/layers/indexer_topk.py:215-254 and the QSA indexer
-# models/qwen4_exp/nvidia/ops/qsa_indexer.py:471-499. The op picks this backend
+# model_executor/layers/indexer_topk.py:215-254. The op picks this backend
 # by row count, as the framework does; it is never a min over backends. The
 # kernel is built for SM90 and newer (CMakeLists.txt COOPERATIVE_TOPK_ARCHS,
 # SM12x included); only vLLM's dispatch skips it on the SM12x family.
@@ -263,6 +262,36 @@ register(
                 "op as vllm_cuda, launched with the capture-time host bound "
                 "max_seq_len = max_model_len instead of the row length."
             ),
+        ),
+    )
+)
+
+
+# FlashInfer's gvr2 is built for the SM10x family (vLLM ops/qsa_indexer.py
+# `use_gvr2_topk`). It picks its engine from the logits width, max_model_len.
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_gvr2",
+        supports=BackendSupport(
+            compute=frozenset({DType.FP32}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.dsa_persistent_topk_decode_gvr2",
+            function_name="profile_dsa_persistent_topk_decode_flashinfer_gvr2",
+        ),
+        table_name=KIND,
+        args_schema=DsaPersistentTopkDecodeArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        doc=BackendDoc(
+            summary=(
+                "FlashInfer's gvr2 exact top-k (run_varlen, no hint): one launch over "
+                "all rows, each with its own valid length."
+            ),
+            url="https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/topk_varlen/kernels/gvr2_topk_host.py",
         ),
     )
 )
