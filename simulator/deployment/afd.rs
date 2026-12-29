@@ -23,8 +23,8 @@ use anyhow::{ensure, Context};
 
 use crate::arch_selector::config::FfnArchSel;
 use common::{Fabric, SharedRequests};
-use crate::deployment::config::AfdConfig;
-use crate::orchestrator::config::{GroupSpec, PoolSpec};
+use crate::deployment::config::{AfdConfig, IoSpec};
+use crate::orchestrator::config::{GroupSpec, PlacementPolicy, PoolSpec};
 use crate::orchestrator::{
     AfdAttnPoolController, AfdFfnPoolController, AfdFlow, Flow, AFD_ATTN_POOL, AFD_FFN_POOL,
 };
@@ -33,7 +33,7 @@ use kernel::PerfApiBridge;
 use crate::arch_selector::programs;
 use crate::worker::{
     resolve_prefix_cache_config, AttnWorkerSel, CostSource, FfnWorkerSel, GpuCluster,
-    PrefixCacheConfig, SharedGpuCluster, WorkerConfig,
+    SharedGpuCluster, WorkerConfig,
 };
 
 use super::Deployment;
@@ -55,26 +55,18 @@ impl Deployment for AfdDeployment {
         let ag = single_group(&cfg.pools.attn, "attn")?;
         let fg = single_group(&cfg.pools.ffn, "ffn")?;
 
-        ensure_disagg_attn(&ag.worker)?;
-        ensure_disagg_ffn(&fg.worker)?;
+        ensure!(
+            cfg.pools.attn.placement == PlacementPolicy::LeastQueued
+                && cfg.pools.ffn.placement == PlacementPolicy::LeastQueued,
+            "afd: placement applies to neither pool: a request goes to the attention worker \
+             with the least projected KV, and FFN tasks rotate over the FFN workers"
+        );
 
-        // Topology: ≥1 attn DP shard and ≥1 ffn replica. Multiple ffn replicas are
-        // data-parallel: the attn controller's aggregated per-layer `FfnTask`s
-        // round-robin across them (see `AfdFfnPoolController`), so concurrent slots'
-        // layers run on different replicas. Each replica is itself a full EP-`ep_size`
-        // group. NOTE: the round-robin cursor is slot-agnostic, so it can break a
-        // worker's per-slot double-buffer pull/compute locality — the overlap model is
-        // optimistic under scatter until the route is made slot-affine / least-queued.
-        ensure!(
-            ag.replicas >= 1,
-            "afd: attn pool needs ≥1 replica (got {})",
-            ag.replicas
-        );
-        ensure!(
-            fg.replicas >= 1,
-            "afd: ffn pool needs ≥1 replica (got {})",
-            fg.replicas
-        );
+        // Several ffn replicas share the attn controller's per-layer tasks, each
+        // replica a full EP-`ep_size` group. The rotation ignores slots, so a
+        // slot's next layer can land on another replica than the one that would
+        // pull it while computing: the overlap is optimistic there.
+        //
         // Attn and ffn must share the same model_config — the QKV they exchange is
         // one logical tensor split across the attn/ffn boundary.
         ensure!(
@@ -84,35 +76,32 @@ impl Deployment for AfdDeployment {
             fg.arch.model().model_config,
         );
 
-        let attn_gpu_memory_gb = attn_gpu_memory_gb(&ag.worker);
-        let prefix_cache = resolve_prefix_cache_config(
-            "afd attention",
-            attn_prefix_cache_mode(&ag.worker),
-            attn_prefix_cache_policy(&ag.worker),
-            attn_prefix_cache_max_gpu_memory_gb(&ag.worker),
+        let AttnWorkerSel::DisaggAttn {
             attn_gpu_memory_gb,
-        )?;
-        let mut attn_wc = worker_config(
-            attn_gpu_memory_gb,
-            attn_gpu_time_multiplier(&ag.worker),
-            prefix_cache,
-            cfg.io.log_output_token_times,
-            cfg.io.log_stage_transitions,
-            cfg.io.kv_log_stride,
-            cfg.io.cost_log_policy()?,
-        );
-        attn_wc.max_model_len = ag.arch.max_model_len().ok();
-        let AttnWorkerSel::DisaggAttn { kv_accounting, .. } = &ag.worker;
+            kv_accounting,
+            gpu_time_multiplier: attn_time_multiplier,
+            prefix_cache_mode,
+            prefix_cache_policy,
+            prefix_cache_max_gpu_memory_gb,
+        } = &ag.worker;
+        let FfnWorkerSel::DisaggFfn {
+            gpu_time_multiplier: ffn_time_multiplier,
+        } = &fg.worker;
+        let mut attn_wc = WorkerConfig {
+            attn_kv_bytes: (attn_gpu_memory_gb * 1e9) as u64,
+            prefix_cache: resolve_prefix_cache_config(
+                "afd attention",
+                *prefix_cache_mode,
+                *prefix_cache_policy,
+                *prefix_cache_max_gpu_memory_gb,
+                *attn_gpu_memory_gb,
+            )?,
+            max_model_len: ag.arch.max_model_len().ok(),
+            ..worker_config(&cfg.io, *attn_time_multiplier)?
+        };
         kv_accounting.apply("afd attention", &mut attn_wc)?;
-        let ffn_wc = worker_config(
-            80.0, // ffn has no KV
-            ffn_gpu_time_multiplier(&fg.worker),
-            PrefixCacheConfig::Disabled,
-            cfg.io.log_output_token_times,
-            cfg.io.log_stage_transitions,
-            cfg.io.kv_log_stride,
-            cfg.io.cost_log_policy()?,
-        );
+        // The ffn workers hold no KV.
+        let ffn_wc = worker_config(&cfg.io, *ffn_time_multiplier)?;
 
         // attn↔ffn transfer cost: profiled p2p curve, keyed on the ffn GPU (the
         // aggregation receiver). Built once here (the bridge lives at L7).
@@ -191,88 +180,16 @@ fn single_group<'a, A, W>(
     Ok(&pool.groups[0])
 }
 
-fn ensure_disagg_attn(worker: &AttnWorkerSel) -> anyhow::Result<()> {
-    match worker {
-        AttnWorkerSel::DisaggAttn { .. } => Ok(()),
-    }
-}
-
-fn ensure_disagg_ffn(worker: &FfnWorkerSel) -> anyhow::Result<()> {
-    match worker {
-        FfnWorkerSel::DisaggFfn { .. } => Ok(()),
-    }
-}
-
-fn attn_gpu_memory_gb(worker: &AttnWorkerSel) -> f64 {
-    match worker {
-        AttnWorkerSel::DisaggAttn {
-            attn_gpu_memory_gb, ..
-        } => *attn_gpu_memory_gb,
-    }
-}
-
-fn attn_gpu_time_multiplier(worker: &AttnWorkerSel) -> f64 {
-    match worker {
-        AttnWorkerSel::DisaggAttn {
-            gpu_time_multiplier,
-            ..
-        } => *gpu_time_multiplier,
-    }
-}
-
-fn attn_prefix_cache_mode(worker: &AttnWorkerSel) -> crate::worker::PrefixCacheMode {
-    match worker {
-        AttnWorkerSel::DisaggAttn {
-            prefix_cache_mode, ..
-        } => *prefix_cache_mode,
-    }
-}
-
-fn attn_prefix_cache_policy(worker: &AttnWorkerSel) -> crate::worker::PrefixCachePolicy {
-    match worker {
-        AttnWorkerSel::DisaggAttn {
-            prefix_cache_policy,
-            ..
-        } => *prefix_cache_policy,
-    }
-}
-
-fn attn_prefix_cache_max_gpu_memory_gb(worker: &AttnWorkerSel) -> Option<f64> {
-    match worker {
-        AttnWorkerSel::DisaggAttn {
-            prefix_cache_max_gpu_memory_gb,
-            ..
-        } => *prefix_cache_max_gpu_memory_gb,
-    }
-}
-
-fn ffn_gpu_time_multiplier(worker: &FfnWorkerSel) -> f64 {
-    match worker {
-        FfnWorkerSel::DisaggFfn {
-            gpu_time_multiplier,
-        } => *gpu_time_multiplier,
-    }
-}
-
-fn worker_config(
-    attn_gpu_memory_gb: f64,
-    gpu_time_multiplier: f64,
-    prefix_cache: PrefixCacheConfig,
-    log_output_token_times: bool,
-    log_stage_transitions: bool,
-    kv_log_stride: u32,
-    cost_log: crate::log::CostLogPolicy,
-) -> WorkerConfig {
-    WorkerConfig {
-        attn_kv_bytes: (attn_gpu_memory_gb * 1e9) as u64,
-        log_output_token_times,
-        log_stage_transitions,
-        kv_log_stride,
-        cost_log,
+/// What both pools' workers share.
+fn worker_config(io: &IoSpec, gpu_time_multiplier: f64) -> anyhow::Result<WorkerConfig> {
+    Ok(WorkerConfig {
+        log_output_token_times: io.log_output_token_times,
+        log_stage_transitions: io.log_stage_transitions,
+        kv_log_stride: io.kv_log_stride,
+        cost_log: io.cost_log_policy()?,
         gpu_time_multiplier,
-        prefix_cache,
         ..WorkerConfig::default()
-    }
+    })
 }
 
 /// Assemble an [`AfdFlow`] from the two built models. Creates the shared cluster,

@@ -4,11 +4,9 @@
 //! one partition per attention-DP rank of the stage (`num_attn_dp_groups`);
 //! later stages pull activations over NVLink and compute their layers.
 //!
-//! Wired pairs: `glm52_vllm_nvfp4_pp_dsa_moe`, the hybrid
-//! `glm53_flash_vllm_fp8_pp_kda_dsa_moe` and `deepseek_v41_vllm_pp`, each with
-//! `pipeline_chunked_prefill`. A stage model may size what it sends to the
-//! next stage itself (`pipeline_send_bytes`); otherwise a microbatch carries
-//! its tokens times the layout's activation bytes per token.
+//! A stage model may size what it sends to the next stage itself
+//! (`pipeline_send_bytes`); otherwise a microbatch carries its tokens times the
+//! layout's activation bytes per token.
 //! The arch builds every stage's model once; the stage models are shared across
 //! replicas. The head sizes the pipeline's KV from the arch's
 //! `pipeline_kv_cache_layout`: the most constrained stage's cache. Its host
@@ -223,6 +221,7 @@ pub(super) fn tier_bytes(
     }
     Ok(bytes)
 }
+
 /// The stage workers' config of a `pipeline_chunked_prefill` selector: a pp
 /// deployment's pipelines, or a pd deployment's prefill pipelines.
 pub(super) fn worker_config(

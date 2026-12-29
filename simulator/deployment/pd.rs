@@ -181,7 +181,7 @@ fn build_pd(
     prefill_wc.pd_early_handoff = early.is_some();
     decode_wc.pd_handoff_queue = options.pd_handoff_queue.unwrap_or_default();
     decode_wc.pd_decode_rank_cap = options.pd_decode_rank_cap;
-    // Late binding hands off per rank, but takes no write-back or early hand-off.
+    // Checked again now that the PD options are set.
     super::pp::validate_late_binding("pd", &prefill_wc)?;
     let pipeline = {
         let _scope =

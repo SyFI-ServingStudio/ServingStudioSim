@@ -403,9 +403,8 @@ pub struct PdConfig {
     /// Per-kernel backend overrides (see [`BackendOverrides`]); absent = none.
     #[serde(default)]
     pub backends: BackendOverrides,
-    /// Where the GPUs sit and what links them. Absent = the KV transfer is
-    /// priced on one inter-node curve for every pair; present = per pair by
-    /// NVLink domain. Wired for a pipeline prefill pool only.
+    /// Where the GPUs sit and what links them. Absent = [`NetworkSpec::default`]:
+    /// domains packed in GPU order, infiniband between them.
     #[serde(default)]
     pub network: Option<NetworkSpec>,
 }

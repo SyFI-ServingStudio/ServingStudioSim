@@ -322,40 +322,41 @@ pub(super) fn colocated_worker_config(
             external_decode,
             prefix_tiers,
             ..
-        } => apply_rank_tiers(*external_decode, prefix_tiers, &mut worker_config)?,
+        } => apply_rank_tiers(owner, *external_decode, prefix_tiers, &mut worker_config)?,
         IterWorkerSel::Speculative {
             external_decode,
             prefix_tiers,
             ..
-        } => apply_rank_tiers(*external_decode, prefix_tiers, &mut worker_config)?,
+        } => apply_rank_tiers(owner, *external_decode, prefix_tiers, &mut worker_config)?,
         _ => {}
     }
     Ok(worker_config)
 }
 
-/// `chunked_prefill`'s per-rank host tiers and external decode. The tiers
+/// A chunked or speculative worker's per-rank host tiers and external decode. The tiers
 /// reserve every request's whole footprint, a loading area needs a resumable
 /// recurrent state (checked against the layout at build), and the stages'
 /// balanced load is a pipeline what-if.
 fn apply_rank_tiers(
+    owner: &str,
     external_decode: bool,
     prefix_tiers: &PrefixTierSpec,
     config: &mut WorkerConfig,
 ) -> anyhow::Result<()> {
-    prefix_tiers.apply("unified", config)?;
+    prefix_tiers.apply(owner, config)?;
     config.external_decode = external_decode;
     ensure!(
         !config.prefix_tier_balanced_load,
-        "unified: prefix_tier_balanced_load is a pipeline what-if (pipeline_chunked_prefill)"
+        "{owner}: prefix_tier_balanced_load is a pipeline what-if (pipeline_chunked_prefill)"
     );
     ensure!(
         !config.prefix_tier_unique_bytes,
-        "unified: prefix_tier_unique_bytes is pipeline-only (pipeline_chunked_prefill)"
+        "{owner}: prefix_tier_unique_bytes is pipeline-only (pipeline_chunked_prefill)"
     );
     ensure!(
         config.prefix_tiers.is_empty()
             || matches!(config.kv_admission, KvAdmissionConfig::FullFootprint),
-        "unified: host tiers need full-footprint KV admission"
+        "{owner}: host tiers need full-footprint KV admission"
     );
     Ok(())
 }
@@ -795,10 +796,11 @@ pools:
     fn rank_tiers_reject_pipeline_and_bounded_future_options() {
         let tiers = |yaml: &str| -> PrefixTierSpec { serde_yaml::from_str(yaml).unwrap() };
         let mut config = WorkerConfig::default();
-        apply_rank_tiers(true, &tiers("dram_tier_gb: 50.0"), &mut config).unwrap();
+        apply_rank_tiers("unified", true, &tiers("dram_tier_gb: 50.0"), &mut config).unwrap();
         assert_eq!(config.prefix_tiers.len(), 1);
         assert!(config.external_decode);
         let error = apply_rank_tiers(
+            "unified",
             false,
             &tiers("{dram_tier_gb: 50.0, prefix_tier_balanced_load: true}"),
             &mut WorkerConfig::default(),
@@ -819,11 +821,11 @@ pools:
             ),
             ..WorkerConfig::default()
         };
-        let error =
-            apply_rank_tiers(false, &tiers("dram_tier_gb: 50.0"), &mut bounded).unwrap_err();
+        let error = apply_rank_tiers("unified", false, &tiers("dram_tier_gb: 50.0"), &mut bounded)
+            .unwrap_err();
         assert!(error.to_string().contains("full-footprint"), "{error}");
         // Without tiers bounded-future admission stays legal.
-        apply_rank_tiers(false, &tiers("{}"), &mut bounded).unwrap();
+        apply_rank_tiers("unified", false, &tiers("{}"), &mut bounded).unwrap();
     }
 
     #[test]
@@ -849,7 +851,7 @@ pools:
         worker
             .apply_chunked_scheduling("unified", &mut config)
             .unwrap();
-        apply_rank_tiers(false, prefix_tiers, &mut config).unwrap();
+        apply_rank_tiers("unified", false, prefix_tiers, &mut config).unwrap();
         let resolved = |c: &WorkerConfig| {
             format!(
                 "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
