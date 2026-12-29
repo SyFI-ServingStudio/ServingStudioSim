@@ -245,7 +245,11 @@ pub struct MinimaxM4Backends {
     /// that also writes the routed NVFP4 operand (`nvfp4_out`).
     pub post_norm_nvfp4: Vec<&'static str>,
     pub act: Vec<&'static str>,
-    pub sp_collective: Vec<&'static str>,
+    /// The row exchanges within a group. FlashInfer's kernels take equal splits
+    /// only; ours takes the uneven ones.
+    pub row_all_gather: Vec<&'static str>,
+    pub row_reduce_scatter: Vec<&'static str>,
+    pub partial_all_to_all: Vec<&'static str>,
     pub mega_gate: Vec<&'static str>,
     /// NVFP4 W4A4 MegaMoE without the shared expert: SGLang's sgl-deep-gemm
     /// `nvfp4_mega_moe`.
@@ -281,7 +285,9 @@ impl Default for MinimaxM4Backends {
             attn_in_norm_mxfp8: vec!["tilelang"],
             post_norm_nvfp4: vec!["tilelang"],
             act: vec!["vllm_cuda"],
-            sp_collective: vec!["mnnvl_lamport"],
+            row_all_gather: vec!["flashinfer_mixed_comm_multicast", "mnnvl_lamport"],
+            row_reduce_scatter: vec!["flashinfer_mixed_comm_unicast", "mnnvl_lamport"],
+            partial_all_to_all: vec!["flashinfer_mnnvl"],
             mega_gate: vec!["deepgemm_sm100"],
             mega_moe_nvfp4: vec!["sgl_deepgemm_nvfp4"],
             mega_moe_nvfp4_fused_shared: vec!["deepgemm_sm100_upstream_nvfp4_gs"],
