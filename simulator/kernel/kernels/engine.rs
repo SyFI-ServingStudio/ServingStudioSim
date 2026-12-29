@@ -977,7 +977,7 @@ impl KernelCaches {
                     None,
                 )
             } else if cache.contains(coords) {
-                ("in-grid lookup".to_string(), None)
+                ("inside the grid, but not read from the cells around the input".to_string(), None)
             } else {
                 let policy = match off_grid(backend) {
                     OffGrid::Trend => match basis {

@@ -65,11 +65,16 @@ pub(crate) fn sweep_grid(max_model_len: u32, max_num_batched_tokens: u32) -> Swe
 /// rows in a matrix of the same width: `requests` for a piece is the matrix's
 /// width in its own contexts. No launch ends before the slowest request alone.
 ///
-/// Measured for the top-k on H200, 2048 rows each: 1024 at 1024 tokens beside
-/// 1024 at 65536 take 62 us (59 here), 1900 at 8192 beside 148 at 65536 57 (72),
-/// 2000 at 2048 beside one at 100000 31 (26). The mean context gives 92, 105
-/// and 156. So this is an approximation, off by -5%, +26% and -17% there, and
-/// the price is flagged `EXTRAPOLATED`. The logits have no measured mixed batch.
+/// This is an approximation, so the price is flagged `EXTRAPOLATED`. Measured on
+/// H200, 2048 rows in all, in us (this price in brackets):
+///
+/// | rows x context | top-k | logits |
+/// |---|---|---|
+/// | 1024 x 1024 beside 1024 x 65536 | 62 (59) | 266 (257) |
+/// | 1900 x 8192 beside 148 x 65536 | 57 (72) | 121 (95) |
+/// | 2000 x 2048 beside 1 x 100000 | 31 (26) | 105 (85) |
+///
+/// For the top-k the mean context gives 92, 105 and 156.
 pub(crate) fn price_batch(
     input: &DsaCompressedPrefillKernelInput,
     max_num_batched_tokens: u32,
