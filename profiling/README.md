@@ -351,7 +351,7 @@ The files are tracked in git, so each stores each repeated value once (schema v3
 and backend versions — is a `run_key` into `_profile_run`; `profiler_run_at` and
 `created_at` are epoch seconds. The backend version ends in the image that
 measured the row (`image vllm:<inputs hash>`), whose hash covers the engine's base
-and patches. Readers still get the v2 columns: `Table.rows_for`
+and patches; a derived image adds its own suffix. Readers still get the v2 columns: `Table.rows_for`
 and `storage.logical_select(conn, table)` join the run and render the timestamps.
 Ad-hoc SQL does the same:
 
