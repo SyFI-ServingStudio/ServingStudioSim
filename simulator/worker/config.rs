@@ -1198,8 +1198,8 @@ impl DsaCpSpec {
 pub struct PdDecodeSpec {
     /// The most requests a rank decodes or pulls at once; a hand-off placed
     /// on a rank at the cap waits in its queue (its pull does not start) until
-    /// a request leaves. Unset: only KV capacity bounds it. A
-    /// `max_num_seqs`-like admission bound, not a vLLM knob.
+    /// a request leaves. The step's token budget and the engine's running cap
+    /// bound it as well; unset: only they and KV capacity do.
     #[serde(default)]
     pub(crate) pd_decode_rank_cap: Option<u32>,
     /// How hand-offs wait for a rank before their pull. `rank-fifo` (default):

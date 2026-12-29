@@ -62,6 +62,7 @@ pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
         parts.flow.kv_store.num_partitions() as u16,
         parts.allocation_base,
         parts.num_attn_shards,
+        parts.flow.verifies_per_step(),
         parts.flow.max_running_requests,
     );
     PdSpeculativeDecodeWorker {
@@ -82,6 +83,7 @@ pub(super) fn pd_handoffs(
     ranks: u16,
     allocation_base: u16,
     num_attn_shards: u16,
+    decodes_per_step: u32,
     max_running_requests: Option<u32>,
 ) -> Handoffs {
     let receive_group_ids = (0..ranks)
@@ -94,11 +96,12 @@ pub(super) fn pd_handoffs(
             )
         })
         .collect();
-    let rank_cap = config
-        .pd_decode_rank_cap
+    // A rank takes in no more than it runs: every resident decode is in every
+    // step, so one past the step's token budget would exceed it.
+    let rank_cap = [config.pd_decode_rank_cap, max_running_requests]
         .into_iter()
-        .chain(max_running_requests)
-        .min();
+        .flatten()
+        .fold(decodes_per_step, u32::min);
     let handoffs = Handoffs::new(cluster, receive_group_ids)
         .with_rank_cap(rank_cap)
         .with_handoff_queue(config.pd_handoff_queue);
@@ -366,16 +369,17 @@ mod tests {
     #[test]
     fn a_rank_at_its_cap_starts_no_pull_until_a_request_leaves() {
         // Round robin: 0, 2 and 4 on rank 0, 1 on rank 1, room for all. With
-        // pd_decode_rank_cap 2, rank 0 pulls 0 and 2 and holds 4's pull until
-        // one of them finishes; rank 1 is not held. Without the cap 4 pulls at
-        // once.
-        let run_with = |cap| {
+        // pd_decode_rank_cap 2, or a step budget of two verifies, rank 0 pulls
+        // 0 and 2 and holds 4's pull until one of them finishes; rank 1 is not
+        // held. With neither 4 pulls at once.
+        let run_with = |cap, max_batch_tokens| {
             let cluster = slow_cluster();
             let store = handed_off(&[(0, 10, 40), (1, 10, 9), (2, 10, 40), (3, 10, 9), (4, 10, 9)]);
             let mut worker = build(
                 Rc::clone(&store),
                 WorkerConfig {
                     pd_decode_rank_cap: cap,
+                    max_batch_tokens: Some(max_batch_tokens),
                     ..config(DpPlacement::RoundRobin, 1_000_000)
                 },
                 &cluster,
@@ -389,14 +393,18 @@ mod tests {
             assert!(store.borrow()[RequestId(4)].lifecycle.completed);
             log
         };
-        let capped = run_with(Some(2));
-        let first_done = completed_at(&capped, 0).min(completed_at(&capped, 2));
-        assert!(
-            pulled_at(&capped, 4) > first_done,
-            "held until a request left"
-        );
-        assert!(pulled_at(&capped, 3) < first_done, "rank 1 is not held");
-        let free = run_with(None);
+        for capped in [
+            run_with(Some(2), 256),
+            run_with(None, 2 * (DRAFT_TOKENS + 1)),
+        ] {
+            let first_done = completed_at(&capped, 0).min(completed_at(&capped, 2));
+            assert!(
+                pulled_at(&capped, 4) > first_done,
+                "held until a request left"
+            );
+            assert!(pulled_at(&capped, 3) < first_done, "rank 1 is not held");
+        }
+        let free = run_with(None, 256);
         assert!(pulled_at(&free, 4) < completed_at(&free, 0));
     }
 }

@@ -181,7 +181,7 @@ pub struct Handoffs {
     pulled: Option<HashMap<RequestId, (WorkerId, u64)>>,
     /// `pd_decode_rank_cap`: the most requests a rank decodes or pulls at
     /// once; a pull does not start on a rank at the cap.
-    rank_cap: Option<u32>,
+    rank_cap: u32,
     /// `pd_handoff_queue`.
     queue: HandoffQueue,
     /// With a per-worker queue: hand-offs not yet bound to a rank, in
@@ -207,7 +207,7 @@ impl Handoffs {
             receive_group_ids,
             landed: Vec::new(),
             pulled: None,
-            rank_cap: None,
+            rank_cap: u32::MAX,
             queue: HandoffQueue::RankFifo,
             shared: VecDeque::new(),
             updates: Vec::new(),
@@ -223,7 +223,7 @@ impl Handoffs {
 
     /// Start no pull on a rank already decoding or pulling `cap` requests
     /// (`pd_decode_rank_cap`); the hand-off waits in the rank's queue.
-    pub(crate) fn with_rank_cap(mut self, cap: Option<u32>) -> Self {
+    pub(crate) fn with_rank_cap(mut self, cap: u32) -> Self {
         self.rank_cap = cap;
         self
     }
@@ -363,9 +363,7 @@ impl Handoffs {
 
     /// Whether `partition` is below the rank cap (`pd_decode_rank_cap`).
     fn rank_open(&self, kv_store: &KvCacheStore, partition: u16) -> bool {
-        !self
-            .rank_cap
-            .is_some_and(|cap| kv_store.status_active(partition) >= cap)
+        kv_store.status_active(partition) < self.rank_cap
     }
 
     /// Reserve `handoff`'s footprint on `partition` and start its pull.

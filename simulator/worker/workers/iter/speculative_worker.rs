@@ -194,6 +194,12 @@ impl<M: SpeculativeUnifiedModel> SpeculativeFlow<M> {
         runs
     }
 
+    /// Requests whose full-width verify one step's token budget holds.
+    pub(super) fn verifies_per_step(&self) -> u32 {
+        self.prompts.max_batch_tokens
+            / (self.decode.query_tokens_per_request() + self.prompts.drafting_slots)
+    }
+
     fn start_slots(&self, rank: u16, admits: bool) -> StartSlots {
         let prompts = &self.prompts;
         let started = &prompts.ranks[usize::from(rank)].started;
@@ -203,11 +209,10 @@ impl<M: SpeculativeUnifiedModel> SpeculativeFlow<M> {
             .iter()
             .filter(|candidate| candidate.remaining_output_tokens > 1)
             .count() as u32;
-        let verifies = prompts.max_batch_tokens
-            / (self.decode.query_tokens_per_request() + prompts.drafting_slots);
         StartSlots {
             admits,
-            verifies: verifies
+            verifies: self
+                .verifies_per_step()
                 .saturating_sub(decoding)
                 .saturating_sub(will_verify),
             running: self.max_running_requests.map(|most| {
