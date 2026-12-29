@@ -108,7 +108,7 @@ pub(crate) fn price_batch(
     total
 }
 
-const REQUEST_AXIS: [f64; 4] = [1.0, 4.0, 16.0, 64.0];
+const REQUEST_AXIS: [f64; 5] = [1.0, 4.0, 16.0, 64.0, 256.0];
 
 pub(crate) fn canonical_pairs(
     num_queries: u32,
