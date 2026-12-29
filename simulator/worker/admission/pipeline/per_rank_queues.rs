@@ -25,32 +25,21 @@
 
 use crate::worker::kv::KvCacheStore;
 
-use crate::worker::admission::fresh_reads::{FreshSource, HeadPass, PolicyQueue};
+use crate::worker::admission::fresh_reads::{FreshSource, HeadPass};
 use crate::worker::admission::placement::SessionPlacement;
 use crate::worker::admission::policy::Queued;
 use crate::worker::admission::prefill_rank::Rank;
-use crate::worker::admission::request_steps::refresh_queue;
+use crate::worker::admission::request_steps::{refresh_queue, RankPrompts};
 use crate::worker::admission::started_order::{Admitted, FillPrefillBudget, FreshGate, StartedOrder};
-use crate::worker::admission::{
-    AdmissionCandidate, Deadline, EnqueueSequence, LoadBalance, PendingOrderPolicy,
-};
+use crate::worker::admission::{AdmissionCandidate, EnqueueSequence, LoadBalance, PendingOrderPolicy};
 use crate::worker::shared::advance_scope::PartitionId;
 use crate::worker::shared::context::WorkerContext;
 use common::{RequestId, Time};
 
 use super::{remaining_tokens, Arrival, MicrobatchPlanner, MicrobatchSizing, PipelineLifecycle};
 
-/// One rank's prompts.
-struct RankPrompts<P: PendingOrderPolicy> {
-    queue: Deadline<P>,
-    queue_context: P::Context,
-    /// Prompts that have started and still have prefill tokens to schedule, in
-    /// start order.
-    started: Vec<AdmissionCandidate>,
-}
-
-pub(crate) struct PerRankQueues<P: PendingOrderPolicy> {
-    ranks: Vec<RankPrompts<P>>,
+pub(crate) struct PerRankQueues {
+    ranks: Vec<RankPrompts>,
     pub(super) sizing: MicrobatchSizing,
     /// Order of started prompts against queued ones.
     started_order: StartedOrder,
@@ -58,24 +47,17 @@ pub(crate) struct PerRankQueues<P: PendingOrderPolicy> {
     enqueue_sequence: EnqueueSequence,
 }
 
-impl<P: PendingOrderPolicy> PerRankQueues<P> {
-    /// One queue per rank (`queues`); `balance` places new requests.
-    pub(crate) fn new(
-        queues: Vec<(Deadline<P>, P::Context)>,
+impl PerRankQueues {
+    /// `ranks` holds each rank's queue; `balance` places new requests.
+    pub(in crate::worker) fn new(
+        ranks: Vec<RankPrompts>,
         sizing: MicrobatchSizing,
         started_order: StartedOrder,
         balance: LoadBalance,
     ) -> Self {
-        assert!(!queues.is_empty(), "a pipeline head needs a rank");
+        assert!(!ranks.is_empty(), "a pipeline head needs a rank");
         Self {
-            ranks: queues
-                .into_iter()
-                .map(|(queue, queue_context)| RankPrompts {
-                    queue,
-                    queue_context,
-                    started: Vec::new(),
-                })
-                .collect(),
+            ranks,
             sizing,
             started_order,
             placement: SessionPlacement::new(balance),
@@ -115,7 +97,7 @@ impl<P: PendingOrderPolicy> PerRankQueues<P> {
         now: Time,
     ) {
         for (rank, &left) in left.iter().enumerate() {
-            let RankPrompts { queue, started, .. } = &self.ranks[rank];
+            let RankPrompts { queue, started } = &self.ranks[rank];
             let rank = rank as PartitionId;
             let round = || {
                 remaining_tokens(kv_store, started)
@@ -140,10 +122,7 @@ impl<P: PendingOrderPolicy> PerRankQueues<P> {
     }
 }
 
-impl<P> MicrobatchPlanner for PerRankQueues<P>
-where
-    P: PendingOrderPolicy,
-{
+impl MicrobatchPlanner for PerRankQueues {
     fn accept(&mut self, kv_store: &KvCacheStore, arrival: Arrival) {
         debug_assert_eq!(kv_store.num_partitions(), self.ranks.len());
         // Placement is frozen when the request enters the head.
@@ -168,9 +147,7 @@ where
         );
         let prompts = &mut self.ranks[rank];
         debug_assert!(!prompts.queue.contains(arrival.request));
-        prompts
-            .queue
-            .push_arrived(candidate, arrival.arrival_time, &mut prompts.queue_context);
+        prompts.queue.push_arrived(candidate, arrival.arrival_time);
     }
 
     fn form(
@@ -198,10 +175,7 @@ where
     }
 }
 
-impl<P> FillPrefillBudget for PerRankQueues<P>
-where
-    P: PendingOrderPolicy,
-{
+impl FillPrefillBudget for PerRankQueues {
     type Step = PipelineLifecycle;
 
     fn is_overdue(&self, rank: u16, arrival: Time, now: Time) -> bool {
@@ -236,24 +210,19 @@ where
         now: Time,
         gate: FreshGate,
     ) -> Admitted {
-        let RankPrompts {
-            queue,
-            queue_context,
-            started,
-        } = &mut self.ranks[usize::from(rank)];
+        let RankPrompts { queue, started } = &mut self.ranks[usize::from(rank)];
         if kv_store.stages_tier_reads() && gate.queues.takes_pending() {
             lifecycle
                 .reads
-                .start_staged_reads(rank, queue, queue_context, kv_store, now);
+                .start_staged_reads(rank, queue, kv_store, now);
         }
-        let mut queue = PolicyQueue::new(queue, queue_context);
         let mut finished = 0;
         let mut remaining_budget = budget;
         let mut pass = HeadPass::new(gate.queues);
         while remaining_budget > 0 {
             let Some((source, candidate)) = lifecycle
                 .reads
-                .next_admissible(rank, &mut queue, kv_store, &mut pass, now)
+                .next_admissible(rank, queue, kv_store, &mut pass, now)
             else {
                 break;
             };
@@ -263,7 +232,7 @@ where
                 candidate.session_input,
             );
             let remaining = resolved.remaining_prefill_tokens();
-            let head_rank = queue.rank_from(source);
+            let head_rank = source.rank_in(queue);
             let pending = source == FreshSource::Queued(Queued::Pending);
             let chunk = gate.first_chunk(pending, remaining, head_rank, finished, || {
                 self.sizing.chunk_tokens(resolved, remaining_budget)
@@ -279,7 +248,7 @@ where
             if !kv_store.fits(rank, &footprint) {
                 break;
             }
-            lifecycle.reads.take(rank, &mut queue, source, candidate);
+            lifecycle.reads.take(rank, queue, source, candidate);
             if !lifecycle.admit(kv_store, context, rank, candidate, resolved, footprint, now) {
                 // Its copies come back first; it takes no budget now.
                 continue;
@@ -292,7 +261,7 @@ where
                 finished += 1;
             }
         }
-        pass.end(&mut queue);
+        pass.end(queue);
         Admitted {
             taken: budget - remaining_budget,
             finished,

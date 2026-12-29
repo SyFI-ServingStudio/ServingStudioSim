@@ -13,7 +13,7 @@ use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::WorkerConfig;
 
 use super::pipeline_stage_worker::PipelineStageWorker;
-use super::{register_rank_send_groups, PipelineStage};
+use super::register_rank_send_groups;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_pipeline_stage_worker<M: IterwiseUnifiedModel>(
@@ -26,7 +26,7 @@ pub(crate) fn build_pipeline_stage_worker<M: IterwiseUnifiedModel>(
     pool: PoolId,
     gpu_name: &str,
     cluster: SharedGpuCluster,
-) -> PipelineStage<M> {
+) -> PipelineStageWorker<M> {
     // A stage runs on its model's GPUs (one per attention-DP rank and shard).
     let gpus = stage_model.gpus_per_replica();
     let (communication_group_id, allocation_base) = {

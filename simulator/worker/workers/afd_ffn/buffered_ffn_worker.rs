@@ -1,9 +1,9 @@
-//! `BufferedFfnWorker<E>` — production AFD-FFN shell.
+//! `BufferedFfnWorker<M>` — production AFD-FFN shell.
 //!
 //! This family has no KV store and no admission lifecycle: L6 sends complete
 //! `FfnTask`s. The shell overlaps at most one attention→FFN pull with at most one
 //! FFN compute, queues excess tasks, consumes controller-aggregated task token
-//! counts, and owns Terminal token/completion bookkeeping. `E` alone owns DP
+//! counts, and owns Terminal token/completion bookkeeping. `FfnTaskExecution` owns DP
 //! input construction and model-section cost evaluation.
 //!
 //! Reading order: types → construction → `IterWorker` message dispatch → message
@@ -12,7 +12,8 @@
 use std::collections::VecDeque;
 
 use common::{AfdStage, Time, WorkerId};
-use crate::worker::execution::{FfnSectionExecutionAdapter, FfnTaskExecution};
+use contract::{FfnArchInput, FfnLayerwiseModel};
+use crate::worker::execution::FfnTaskExecution;
 use crate::worker::gpu_cluster::{SharedGpuCluster, TransferId};
 use crate::worker::iter_worker::IterWorker;
 use crate::worker::shared::context::WorkerContext;
@@ -29,10 +30,10 @@ struct ComputingTask {
     compute_end: Time,
 }
 
-pub struct BufferedFfnWorker<E: FfnTaskExecution> {
+pub struct BufferedFfnWorker<M: FfnLayerwiseModel> {
     context: WorkerContext,
-    execution: E,
-    input: E::Input,
+    execution: FfnTaskExecution<M>,
+    input: FfnArchInput,
     cluster: SharedGpuCluster,
     communication_group_id: u16,
     incoming: VecDeque<FfnTask>,
@@ -41,13 +42,10 @@ pub struct BufferedFfnWorker<E: FfnTaskExecution> {
     iteration_by_slot: Vec<u64>,
 }
 
-/// Compatibility name retained at the L6 FFN pool surface.
-pub type DisaggFfnWorker<M> = BufferedFfnWorker<FfnSectionExecutionAdapter<M>>;
-
-impl<E: FfnTaskExecution> BufferedFfnWorker<E> {
+impl<M: FfnLayerwiseModel> BufferedFfnWorker<M> {
     pub(super) fn from_components(
         context: WorkerContext,
-        execution: E,
+        execution: FfnTaskExecution<M>,
         cluster: SharedGpuCluster,
         communication_group_id: u16,
     ) -> Self {
@@ -65,7 +63,7 @@ impl<E: FfnTaskExecution> BufferedFfnWorker<E> {
     }
 }
 
-impl<E: FfnTaskExecution> IterWorker for BufferedFfnWorker<E> {
+impl<M: FfnLayerwiseModel> IterWorker for BufferedFfnWorker<M> {
     type Msg = FfnWorkerMsg;
     type Event = FfnWorkerEvent;
 
@@ -92,7 +90,7 @@ impl<E: FfnTaskExecution> IterWorker for BufferedFfnWorker<E> {
     }
 }
 
-impl<E: FfnTaskExecution> BufferedFfnWorker<E> {
+impl<M: FfnLayerwiseModel> BufferedFfnWorker<M> {
     fn on_msg_task(&mut self, task: FfnTask) {
         self.incoming.push_back(task);
     }
@@ -272,7 +270,7 @@ mod tests {
     use crate::worker::gpu_cluster::SharedGpuCluster;
     use crate::worker::types::{FfnPullSource, WorkerConfig};
 
-    fn worker(store: SharedRequests, cluster: SharedGpuCluster) -> DisaggFfnWorker<FakeFfn> {
+    fn worker(store: SharedRequests, cluster: SharedGpuCluster) -> BufferedFfnWorker<FakeFfn> {
         build_afd_ffn_worker(
             WorkerId(0),
             Arc::new(FakeFfn { ms: 1.0, layers: 2 }),

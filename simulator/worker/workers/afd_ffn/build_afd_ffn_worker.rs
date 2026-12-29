@@ -6,12 +6,12 @@ use std::sync::Arc;
 use common::{PoolId, SharedRequests, WorkerId};
 use contract::FfnLayerwiseModel;
 use crate::worker::cost_buffers::CostBuffers;
-use crate::worker::execution::FfnSectionExecutionAdapter;
+use crate::worker::execution::FfnTaskExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::WorkerConfig;
 
-use super::buffered_ffn_worker::{BufferedFfnWorker, DisaggFfnWorker};
+use super::buffered_ffn_worker::BufferedFfnWorker;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_afd_ffn_worker<M: FfnLayerwiseModel>(
@@ -24,7 +24,7 @@ pub(crate) fn build_afd_ffn_worker<M: FfnLayerwiseModel>(
     cluster: SharedGpuCluster,
     cost_log_dir: Option<PathBuf>,
     pool_tag: &'static str,
-) -> DisaggFfnWorker<M> {
+) -> BufferedFfnWorker<M> {
     let communication_group_id = {
         let mut cluster = cluster.borrow_mut();
         let allocation_base =
@@ -48,7 +48,7 @@ pub(crate) fn build_afd_ffn_worker<M: FfnLayerwiseModel>(
     };
     BufferedFfnWorker::from_components(
         context,
-        FfnSectionExecutionAdapter::new(model, cost),
+        FfnTaskExecution::new(model, cost),
         cluster,
         communication_group_id,
     )

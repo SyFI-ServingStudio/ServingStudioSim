@@ -15,15 +15,17 @@ use crate::worker::admission::prefill_rank::Rank;
 use crate::worker::admission::started_order::{
     Admitted, FillPrefillBudget, FreshGate, StartedOrder, WorkAhead,
 };
-use crate::worker::admission::{AdmissionCandidate, Deadline, EnqueueSequence, PendingOrderPolicy};
+use crate::worker::admission::{
+    AdmissionCandidate, Deadline, EnqueueSequence, PendingOrder, PendingOrderPolicy,
+};
 use crate::worker::shared::context::WorkerContext;
 use common::{RequestId, Time};
 
 use self::late_binding::{most_reusable_prefix_tokens, LateBinding};
 use super::{remaining_tokens, Arrival, MicrobatchPlanner, MicrobatchSizing, PipelineLifecycle};
 
-pub(crate) struct SharedQueue<P: PendingOrderPolicy> {
-    late: LateBinding<P>,
+pub(crate) struct SharedQueue {
+    late: LateBinding,
     /// Per rank: prompts that have started and still have prefill tokens to
     /// schedule, in start order.
     started: Vec<Vec<AdmissionCandidate>>,
@@ -36,10 +38,9 @@ pub(crate) struct SharedQueue<P: PendingOrderPolicy> {
     enqueue_sequence: EnqueueSequence,
 }
 
-impl<P: PendingOrderPolicy> SharedQueue<P> {
+impl SharedQueue {
     pub(crate) fn new(
-        queue: Deadline<P>,
-        queue_context: P::Context,
+        queue: Deadline<PendingOrder>,
         ranks: usize,
         sizing: MicrobatchSizing,
         started_order: StartedOrder,
@@ -50,7 +51,7 @@ impl<P: PendingOrderPolicy> SharedQueue<P> {
             "a shared queue does not support a prefill rank"
         );
         Self {
-            late: LateBinding::new(queue, queue_context, ranks),
+            late: LateBinding::new(queue, ranks),
             started: vec![Vec::new(); ranks],
             sizing,
             started_order,
@@ -165,10 +166,7 @@ impl<P: PendingOrderPolicy> SharedQueue<P> {
     }
 }
 
-impl<P> MicrobatchPlanner for SharedQueue<P>
-where
-    P: PendingOrderPolicy,
-{
+impl MicrobatchPlanner for SharedQueue {
     fn accept(&mut self, kv_store: &KvCacheStore, arrival: Arrival) {
         debug_assert_eq!(kv_store.num_partitions(), self.started.len());
         // No rank yet; the queue ranks it by the most any rank could reuse,
@@ -187,8 +185,7 @@ where
         );
         let late = &mut self.late;
         debug_assert!(!late.queue.contains(arrival.request));
-        late.queue
-            .push_arrived(candidate, arrival.arrival_time, &mut late.context);
+        late.queue.push_arrived(candidate, arrival.arrival_time);
     }
 
     fn form(
@@ -212,10 +209,7 @@ where
     }
 }
 
-impl<P> FillPrefillBudget for SharedQueue<P>
-where
-    P: PendingOrderPolicy,
-{
+impl FillPrefillBudget for SharedQueue {
     type Step = PipelineLifecycle;
 
     fn is_overdue(&self, _rank: u16, arrival: Time, now: Time) -> bool {

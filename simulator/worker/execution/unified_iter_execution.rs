@@ -12,7 +12,7 @@ use contract::{
     ArchGroupInput, IterwiseUnifiedModel, PrefixRedistribution, UnifiedArchInput,
 };
 use crate::worker::cost_buffers::CostBuffers;
-use crate::worker::execution::{IterModelExecution, PipelineStageExecution};
+use crate::worker::execution::IterModelExecution;
 use crate::worker::types::IterBatchPlan;
 
 pub struct UnifiedIterExecution<M: IterwiseUnifiedModel> {
@@ -91,6 +91,13 @@ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
         self.cost
             .run_iter(self.model.as_ref(), input, iteration, now)
     }
+
+    /// Bytes this pipeline stage sends to the next for `input`, when the model
+    /// gives them ([`IterwiseUnifiedModel::pipeline_send_bytes`]); `None` keeps
+    /// the size the microbatch carries.
+    pub(crate) fn stage_send_bytes(&self, input: &UnifiedArchInput) -> Option<u64> {
+        self.model.pipeline_send_bytes(input)
+    }
 }
 
 impl<M> IterModelExecution for UnifiedIterExecution<M>
@@ -111,15 +118,5 @@ where
 
     fn evaluate_iteration(&mut self, input: &Self::Input, iteration: u64, now: Time) -> Time {
         UnifiedIterExecution::evaluate_iteration(self, input, iteration, now)
-    }
-}
-
-impl<M: IterwiseUnifiedModel> PipelineStageExecution for UnifiedIterExecution<M> {
-    fn evaluate_stage(&mut self, input: &UnifiedArchInput, microbatch: u64, start: Time) -> Time {
-        UnifiedIterExecution::evaluate_iteration(self, input, microbatch, start)
-    }
-
-    fn stage_send_bytes(&self, input: &UnifiedArchInput) -> Option<u64> {
-        self.model.pipeline_send_bytes(input)
     }
 }

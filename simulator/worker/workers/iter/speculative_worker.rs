@@ -28,7 +28,7 @@ use contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
 use crate::worker::admission::bounded_future::{footprint_if_fits, BoundedFuture};
 use crate::worker::admission::dsa_placement::DsaPlacement;
 use crate::worker::admission::external_decode::ExternalDecode;
-use crate::worker::admission::fresh_reads::{FreshReads, FreshSource, HeadPass, PolicyQueue};
+use crate::worker::admission::fresh_reads::{FreshReads, FreshSource, HeadPass};
 use crate::worker::admission::handoffs::{Handoff, Handoffs};
 use crate::worker::admission::placement::SessionPlacement;
 use crate::worker::admission::prefill_rank::Rank;
@@ -438,18 +438,15 @@ impl FillPrefillBudget for Prompts {
         now: Time,
         gate: FreshGate,
     ) -> Admitted {
-        let mut no_context = ();
         if kv_store.stages_tier_reads() && gate.queues.takes_pending() {
             let queue = &mut self.ranks[usize::from(rank)].queue;
-            self.reads
-                .start_staged_reads(rank, queue, &mut no_context, kv_store, now);
+            self.reads.start_staged_reads(rank, queue, kv_store, now);
         }
         let mut pass = HeadPass::new(gate.queues);
         let mut finished = 0;
         let mut left = budget;
         while slots.admits && left > self.drafting_slots && slots.running != Some(0) {
             let queue = &mut self.ranks[usize::from(rank)].queue;
-            let queue = &mut PolicyQueue::new(queue, &mut no_context);
             let Some((source, candidate)) = self
                 .reads
                 .next_admissible(rank, queue, kv_store, &mut pass, now)
@@ -466,7 +463,7 @@ impl FillPrefillBudget for Prompts {
                 candidate.session_input,
             );
             let remaining = resolved.remaining_prefill_tokens();
-            let head_rank = queue.rank_from(source);
+            let head_rank = source.rank_in(queue);
             let pending = source == FreshSource::Queued(Queued::Pending);
             // A prompt whose first chunk cannot end on a checkpoint boundary
             // within the budget stops admission (vLLM breaks its waiting loop
@@ -524,7 +521,7 @@ impl FillPrefillBudget for Prompts {
             }
         }
         let queue = &mut self.ranks[usize::from(rank)].queue;
-        pass.end(&mut PolicyQueue::new(queue, &mut no_context));
+        pass.end(queue);
         Admitted {
             taken: budget - left,
             finished,

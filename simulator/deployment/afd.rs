@@ -1,6 +1,6 @@
 //! `afd` deployment — attention-FFN disaggregation. Two pools: a data-parallel
-//! pool of [`DisaggAttnWorker`](crate::worker::DisaggAttnWorker)s (one DP shard
-//! each) and a single aggregated [`DisaggFfnWorker`](crate::worker::DisaggFfnWorker)
+//! pool of [`SlotAttentionWorker`](crate::worker::SlotAttentionWorker)s (one DP shard
+//! each) and a single aggregated [`BufferedFfnWorker`](crate::worker::BufferedFfnWorker)
 //! replica, wired into an [`AfdFlow`]. The attn pool's controller aggregates every
 //! shard's same-slot output into one big ffn batch (the defining AFD mechanism)
 //! and holds the per-layer flush barrier that keeps the shards in lockstep.

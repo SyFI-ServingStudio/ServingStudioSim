@@ -672,8 +672,8 @@ mod tests {
     use common::{RequestStore, SessionInput};
     use crate::test_helpers::{text_request, FakeModel};
     use crate::worker::{
-        build_pipeline_head_worker, build_pipeline_stage_worker, CostSource, PipelineHead,
-        PipelineLayout, PipelineStage, WorkerConfig,
+        build_pipeline_head_worker, build_pipeline_stage_worker, CostSource, PipelineHeadWorker,
+        PipelineLayout, PipelineStageWorker, WorkerConfig,
     };
 
     const STAGE_MS: f64 = 1.0;
@@ -683,7 +683,7 @@ mod tests {
         depth: u16,
         max_batch_tokens: u32,
     ) -> (
-        PpFlow<PipelineHead<FakeModel>, PipelineStage<FakeModel>>,
+        PpFlow<PipelineHeadWorker<FakeModel>, PipelineStageWorker<FakeModel>>,
         SharedRequests,
     ) {
         let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
@@ -749,7 +749,7 @@ mod tests {
     }
 
     fn run(
-        flow: &mut PpFlow<PipelineHead<FakeModel>, PipelineStage<FakeModel>>,
+        flow: &mut PpFlow<PipelineHeadWorker<FakeModel>, PipelineStageWorker<FakeModel>>,
         steps: u64,
         step_ms: f64,
     ) -> Vec<(RequestId, Time)> {

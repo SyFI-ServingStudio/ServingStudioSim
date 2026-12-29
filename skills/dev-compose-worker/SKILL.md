@@ -186,9 +186,9 @@ predictive worker.
 
 ### Execution
 
-Keep model/input ownership in the matching sibling trait:
+Keep model/input ownership in the matching execution type:
 
-- `IterModelExecution<K>`;
+- `UnifiedIterExecution` or `SpeculativeIterExecution`;
 - `AttentionLayerExecution`;
 - `FfnTaskExecution`.
 
@@ -196,17 +196,8 @@ Build `UnifiedArchInput`, `AttnArchInput`, or `FfnArchInput` only here. Reuse
 input and cost buffers. Keep transfer submission in the shell because overlap is
 a cadence fact.
 
-When another axis needs a KV fact, carry it through the narrowest production
-seam:
-
-- an iteration execution adapter places it on its
-  `IterModelExecution<K>` implementation;
-- a family trait that cannot express the needed fact requires a Class B seam
-  extension, not a shell-side downcast or duplicated calculation.
-
-Check method-generic family traits such as `AttentionLayerExecution` explicitly:
-if the required capability cannot be named at the implementation boundary,
-report that as real seam work rather than claiming the tuple already composes.
+When input construction needs another KV fact, read it there from
+`KvCacheStore`; do not compute it again in the worker.
 
 ### Shell
 

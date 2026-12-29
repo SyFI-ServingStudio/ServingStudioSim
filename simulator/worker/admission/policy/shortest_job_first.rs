@@ -76,9 +76,7 @@ impl ShortestJobFirst {
 }
 
 impl PendingOrderPolicy for ShortestJobFirst {
-    type Context = ();
-
-    fn push(&mut self, candidate: AdmissionCandidate, _context: &mut Self::Context) {
+    fn push(&mut self, candidate: AdmissionCandidate) {
         self.queued_kv_tokens += candidate.queued_kv_tokens();
         self.queued_prompt_tokens += u64::from(candidate.fresh_prompt_tokens);
         let place = (
@@ -101,7 +99,7 @@ impl PendingOrderPolicy for ShortestJobFirst {
             .map(|(_, &candidate)| candidate)
     }
 
-    fn pop(&mut self, _context: &mut Self::Context) -> Option<AdmissionCandidate> {
+    fn pop(&mut self) -> Option<AdmissionCandidate> {
         let place = *self.queue.first_key_value()?.0;
         Some(self.take(place))
     }
@@ -163,21 +161,21 @@ mod tests {
     #[test]
     fn selects_the_smallest_total_job() {
         let mut policy = ShortestJobFirst::new();
-        policy.push(candidate(0, 0, 10, 2), &mut ());
-        policy.push(candidate(1, 1, 4, 1), &mut ());
+        policy.push(candidate(0, 0, 10, 2));
+        policy.push(candidate(1, 1, 4, 1));
 
         assert_eq!(policy.peek().unwrap().request_id, RequestId(1));
-        assert_eq!(policy.pop(&mut ()).unwrap().request_id, RequestId(1));
+        assert_eq!(policy.pop().unwrap().request_id, RequestId(1));
         assert_eq!(policy.queued_kv_tokens(), 12);
     }
 
     #[test]
     fn equal_work_uses_monotonic_enqueue_sequence() {
         let mut policy = ShortestJobFirst::new();
-        policy.push(candidate(0, 7, 4, 1), &mut ());
-        policy.push(candidate(1, 8, 3, 2), &mut ());
+        policy.push(candidate(0, 7, 4, 1));
+        policy.push(candidate(1, 8, 3, 2));
 
-        assert_eq!(policy.pop(&mut ()).unwrap().request_id, RequestId(0));
+        assert_eq!(policy.pop().unwrap().request_id, RequestId(0));
     }
 
     #[test]
@@ -194,11 +192,11 @@ mod tests {
         evicted.session_input = SessionInput::PinnedPrefix {
             prefix_tokens: 1_000,
         };
-        policy.push(evicted, &mut ());
-        policy.push(cached, &mut ());
+        policy.push(evicted);
+        policy.push(cached);
 
-        assert_eq!(policy.pop(&mut ()).unwrap().request_id, RequestId(0));
-        assert_eq!(policy.pop(&mut ()).unwrap().request_id, RequestId(1));
+        assert_eq!(policy.pop().unwrap().request_id, RequestId(0));
+        assert_eq!(policy.pop().unwrap().request_id, RequestId(1));
     }
 
     /// The ordered map serves exactly what a max-heap on (shortest work,
@@ -231,14 +229,14 @@ mod tests {
                         };
                         c.resident_prefix_tokens = next(3) as u32;
                         sequence += 1;
-                        policy.push(c, &mut ());
+                        policy.push(c);
                         heap.push(Reverse((size.of(&c), c.enqueue_sequence, step)));
                         queued.push(c);
                     }
                     5..=7 => {
                         let expected = heap.pop().map(|Reverse((_, _, id))| RequestId(id));
                         assert_eq!(policy.peek().map(|c| c.request_id), expected);
-                        assert_eq!(policy.pop(&mut ()).map(|c| c.request_id), expected);
+                        assert_eq!(policy.pop().map(|c| c.request_id), expected);
                         queued.retain(|c| Some(c.request_id) != expected);
                     }
                     _ if !queued.is_empty() => {
@@ -258,7 +256,7 @@ mod tests {
                 visited.push(c.request_id);
                 true
             }));
-            let popped: Vec<RequestId> = std::iter::from_fn(|| policy.pop(&mut ()))
+            let popped: Vec<RequestId> = std::iter::from_fn(|| policy.pop())
                 .map(|c| c.request_id)
                 .collect();
             assert_eq!(visited, popped);
@@ -268,8 +266,8 @@ mod tests {
     #[test]
     fn remove_updates_membership_and_queued_kv() {
         let mut policy = ShortestJobFirst::new();
-        policy.push(candidate(0, 0, 10, 2), &mut ());
-        policy.push(candidate(1, 1, 4, 1), &mut ());
+        policy.push(candidate(0, 0, 10, 2));
+        policy.push(candidate(1, 1, 4, 1));
 
         assert_eq!(
             policy.remove(RequestId(0)).unwrap().request_id,

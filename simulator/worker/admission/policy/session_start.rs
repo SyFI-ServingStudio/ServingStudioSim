@@ -50,9 +50,7 @@ impl SessionStartOrder {
 }
 
 impl PendingOrderPolicy for SessionStartOrder {
-    type Context = ();
-
-    fn push(&mut self, candidate: AdmissionCandidate, _context: &mut Self::Context) {
+    fn push(&mut self, candidate: AdmissionCandidate) {
         self.queued_kv_tokens += candidate.queued_kv_tokens();
         self.queued_prompt_tokens += u64::from(candidate.fresh_prompt_tokens);
         self.queue.push(EarliestSessionStart(candidate));
@@ -62,7 +60,7 @@ impl PendingOrderPolicy for SessionStartOrder {
         self.queue.peek().map(|entry| entry.0)
     }
 
-    fn pop(&mut self, _context: &mut Self::Context) -> Option<AdmissionCandidate> {
+    fn pop(&mut self) -> Option<AdmissionCandidate> {
         let candidate = self.queue.pop()?.0;
         self.queued_kv_tokens -= candidate.queued_kv_tokens();
         self.queued_prompt_tokens -= u64::from(candidate.fresh_prompt_tokens);
@@ -139,26 +137,26 @@ mod tests {
     #[test]
     fn later_round_of_older_session_ranks_ahead_of_newer_session() {
         let mut policy = SessionStartOrder::new();
-        policy.push(candidate(0, 0, Time::from_ms_u64(20), 10, 2), &mut ());
-        policy.push(candidate(1, 1, Time::from_ms_u64(5), 4, 1), &mut ());
+        policy.push(candidate(0, 0, Time::from_ms_u64(20), 10, 2));
+        policy.push(candidate(1, 1, Time::from_ms_u64(5), 4, 1));
 
-        assert_eq!(policy.pop(&mut ()).unwrap().request_id, RequestId(1));
+        assert_eq!(policy.pop().unwrap().request_id, RequestId(1));
     }
 
     #[test]
     fn equal_session_start_uses_monotonic_enqueue_sequence() {
         let mut policy = SessionStartOrder::new();
-        policy.push(candidate(0, 7, Time::from_ms_u64(5), 4, 1), &mut ());
-        policy.push(candidate(1, 8, Time::from_ms_u64(5), 4, 1), &mut ());
+        policy.push(candidate(0, 7, Time::from_ms_u64(5), 4, 1));
+        policy.push(candidate(1, 8, Time::from_ms_u64(5), 4, 1));
 
-        assert_eq!(policy.pop(&mut ()).unwrap().request_id, RequestId(0));
+        assert_eq!(policy.pop().unwrap().request_id, RequestId(0));
     }
 
     #[test]
     fn remove_updates_membership_and_queued_kv() {
         let mut policy = SessionStartOrder::new();
-        policy.push(candidate(0, 0, Time::ZERO, 10, 2), &mut ());
-        policy.push(candidate(1, 1, Time::ZERO, 4, 1), &mut ());
+        policy.push(candidate(0, 0, Time::ZERO, 10, 2));
+        policy.push(candidate(1, 1, Time::ZERO, 4, 1));
 
         assert_eq!(
             policy.remove(RequestId(0)).unwrap().request_id,

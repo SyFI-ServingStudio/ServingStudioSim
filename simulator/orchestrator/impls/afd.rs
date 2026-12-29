@@ -140,7 +140,7 @@ mod tests {
     use super::*;
     use common::{RequestId, RequestStore, SessionInput};
     use crate::test_helpers::{test_cluster, text_request, FakeAttn, FakeFfn};
-    use crate::worker::{DisaggAttnWorker, WorkerConfig};
+    use crate::worker::{SlotAttentionWorker, WorkerConfig};
     use std::cell::RefCell;
     use std::sync::Arc;
 
@@ -155,7 +155,7 @@ mod tests {
     fn flow(
         attn_workers: u16,
         store: SharedRequests,
-    ) -> AfdFlow<DisaggAttnWorker<FakeAttn>, crate::worker::DisaggFfnWorker<FakeFfn>> {
+    ) -> AfdFlow<SlotAttentionWorker<FakeAttn>, crate::worker::BufferedFfnWorker<FakeFfn>> {
         flow_with_attn_config(attn_workers, store, WorkerConfig::default())
     }
 
@@ -163,7 +163,7 @@ mod tests {
         attn_workers: u16,
         store: SharedRequests,
         attn_config: WorkerConfig,
-    ) -> AfdFlow<DisaggAttnWorker<FakeAttn>, crate::worker::DisaggFfnWorker<FakeFfn>> {
+    ) -> AfdFlow<SlotAttentionWorker<FakeAttn>, crate::worker::BufferedFfnWorker<FakeFfn>> {
         let cluster = test_cluster();
         let attn = AfdAttnPoolController::new(
             attn_workers,

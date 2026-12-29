@@ -5,28 +5,23 @@ use std::sync::Arc;
 use common::Time;
 use contract::{FfnArchInput, FfnLayerwiseModel};
 use crate::worker::cost_buffers::CostBuffers;
-use crate::worker::execution::FfnTaskExecution;
 use crate::worker::types::FfnTaskKind;
 
-pub struct FfnSectionExecutionAdapter<M: FfnLayerwiseModel> {
+pub struct FfnTaskExecution<M: FfnLayerwiseModel> {
     model: Arc<M>,
     cost: CostBuffers,
 }
 
-impl<M: FfnLayerwiseModel> FfnSectionExecutionAdapter<M> {
+impl<M: FfnLayerwiseModel> FfnTaskExecution<M> {
     pub(crate) fn new(model: Arc<M>, cost: CostBuffers) -> Self {
         Self { model, cost }
     }
-}
 
-impl<M: FfnLayerwiseModel> FfnTaskExecution for FfnSectionExecutionAdapter<M> {
-    type Input = FfnArchInput;
-
-    fn ffn_to_attn_bytes_per_token(&self) -> u64 {
+    pub(crate) fn ffn_to_attn_bytes_per_token(&self) -> u64 {
         self.model.ffn_to_attn_bytes_per_token()
     }
 
-    fn build_task_input(&self, tokens: u64, output: &mut Self::Input) {
+    pub(crate) fn build_task_input(&self, tokens: u64, output: &mut FfnArchInput) {
         let num_groups = self.model.num_dp_groups().max(1) as u64;
         let base = (tokens / num_groups) as u32;
         let remainder = tokens % num_groups;
@@ -36,12 +31,12 @@ impl<M: FfnLayerwiseModel> FfnTaskExecution for FfnSectionExecutionAdapter<M> {
             .extend((0..num_groups).map(|group| base + u32::from(group < remainder)));
     }
 
-    fn evaluate_ffn_task(
+    pub(crate) fn evaluate_ffn_task(
         &mut self,
         kind: FfnTaskKind,
         slot: u8,
         iteration: u64,
-        input: &Self::Input,
+        input: &FfnArchInput,
         start: Time,
     ) -> Time {
         let model = Arc::clone(&self.model);

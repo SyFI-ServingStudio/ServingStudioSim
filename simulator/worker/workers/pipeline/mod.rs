@@ -14,7 +14,7 @@ pub use pipeline_stage_worker::PipelineStageWorker;
 use std::rc::Rc;
 
 use common::WorkerId;
-use crate::worker::execution::{IterModelExecution, PipelineStageExecution};
+use contract::IterwiseUnifiedModel;
 use crate::worker::gpu_cluster::SharedGpuCluster;
 
 /// The comm groups a pipeline stage sends from. L6 reads them once per stage
@@ -54,10 +54,7 @@ fn register_rank_send_groups(
         .collect()
 }
 
-impl<E> PipelineSendGroup for PipelineHeadWorker<E>
-where
-    E: IterModelExecution<Input = contract::UnifiedArchInput> + PipelineStageExecution,
-{
+impl<M: IterwiseUnifiedModel> PipelineSendGroup for PipelineHeadWorker<M> {
     fn send_group(&self) -> u16 {
         self.send_gid()
     }
@@ -67,7 +64,7 @@ where
     }
 }
 
-impl<E: PipelineStageExecution> PipelineSendGroup for PipelineStageWorker<E> {
+impl<M: IterwiseUnifiedModel> PipelineSendGroup for PipelineStageWorker<M> {
     fn send_group(&self) -> u16 {
         self.send_gid()
     }
@@ -76,11 +73,3 @@ impl<E: PipelineStageExecution> PipelineSendGroup for PipelineStageWorker<E> {
         self.rank_send_gids()
     }
 }
-use crate::worker::execution::UnifiedIterExecution;
-
-/// Production pipeline head: KV sized for the stage with the most KV per
-/// token, the pipeline admission with the planner the config chose, and
-/// stage-0 execution.
-pub type PipelineHead<M> = PipelineHeadWorker<UnifiedIterExecution<M>>;
-/// Production follower stage.
-pub type PipelineStage<M> = PipelineStageWorker<UnifiedIterExecution<M>>;

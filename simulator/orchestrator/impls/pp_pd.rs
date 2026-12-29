@@ -294,14 +294,15 @@ mod tests {
     use crate::worker::workers::iter::build_pd_speculative_decode_worker;
     use crate::worker::{
         build_pipeline_head_worker, build_pipeline_stage_worker, CostSource,
-        PdSpeculativeDecodeWorker, PipelineHead, PipelineLayout, PipelineStage, WorkerConfig,
+        PdSpeculativeDecodeWorker, PipelineHeadWorker, PipelineLayout, PipelineStageWorker,
+        WorkerConfig,
     };
 
     use super::super::pp::PpPlacement;
 
     type Flow2 = PpPdFlow<
-        PipelineHead<FakeModel>,
-        PipelineStage<FakeModel>,
+        PipelineHeadWorker<FakeModel>,
+        PipelineStageWorker<FakeModel>,
         PdSpeculativeDecodeWorker<FakeSpeculativeModel>,
     >;
 

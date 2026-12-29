@@ -97,7 +97,7 @@ impl<M: IterwiseUnifiedModel> WholePromptWorker<M> {
         if !self.kv_store.fits(partition, &footprint) {
             return None;
         }
-        self.queue.pop(&mut ());
+        self.queue.pop();
         self.kv_store.reserve_prefill_context(
             candidate.request_id,
             partition,
@@ -184,7 +184,7 @@ impl<M: IterwiseUnifiedModel> IterWorker for WholePromptWorker<M> {
             request,
             STAGES.pending,
         );
-        self.queue.push(candidate, &mut ());
+        self.queue.push(candidate);
     }
 
     fn tick(&mut self, now: Time, events: &mut Vec<WorkerEventCommon>) -> Option<Time> {

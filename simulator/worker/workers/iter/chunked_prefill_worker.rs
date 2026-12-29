@@ -27,7 +27,7 @@ use contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::worker::admission::back_batching::BackBatching;
 use crate::worker::admission::bounded_future::{footprint_if_fits, BoundedFuture};
 use crate::worker::admission::external_decode::ExternalDecode;
-use crate::worker::admission::fresh_reads::{FreshReads, FreshSource, HeadPass, PolicyQueue};
+use crate::worker::admission::fresh_reads::{FreshReads, FreshSource, HeadPass};
 use crate::worker::admission::placement::SessionPlacement;
 use crate::worker::admission::prefill_rank::Rank;
 use crate::worker::admission::request_steps::{
@@ -394,18 +394,15 @@ impl FillPrefillBudget for Prompts {
     ) -> Admitted {
         let RankPrompts { queue, started } = &mut self.ranks[usize::from(rank)];
         if kv_store.stages_tier_reads() && gate.queues.takes_pending() {
-            self.reads
-                .start_staged_reads(rank, queue, &mut (), kv_store, now);
+            self.reads.start_staged_reads(rank, queue, kv_store, now);
         }
-        let mut no_context = ();
-        let mut queue = PolicyQueue::new(queue, &mut no_context);
         let mut pass = HeadPass::new(gate.queues);
         let mut finished = 0;
         let mut left = budget;
         while *admits && left > 0 {
             let Some((source, candidate)) = self
                 .reads
-                .next_admissible(rank, &mut queue, kv_store, &mut pass, now)
+                .next_admissible(rank, queue, kv_store, &mut pass, now)
             else {
                 break;
             };
@@ -415,7 +412,7 @@ impl FillPrefillBudget for Prompts {
                 candidate.session_input,
             );
             let remaining = resolved.remaining_prefill_tokens();
-            let head_rank = queue.rank_from(source);
+            let head_rank = source.rank_in(queue);
             let pending = source == FreshSource::Queued(Queued::Pending);
             let chunk = gate.first_chunk(pending, remaining, head_rank, finished, || {
                 self.budget.chunk_tokens(
@@ -440,7 +437,7 @@ impl FillPrefillBudget for Prompts {
                 break;
             };
 
-            self.reads.take(rank, &mut queue, source, candidate);
+            self.reads.take(rank, queue, source, candidate);
             if let Some(bounded) = &mut self.bounded {
                 bounded.enter(candidate.request_id);
             }
@@ -464,7 +461,7 @@ impl FillPrefillBudget for Prompts {
                 finished += 1;
             }
         }
-        pass.end(&mut queue);
+        pass.end(queue);
         Admitted {
             taken: budget - left,
             finished,

@@ -41,9 +41,9 @@ pub use types::{
     WorkerEventCommon, WorkerFsmState, WorkerMsgCommon, WorkerStatus,
 };
 pub(crate) use workers::afd_attention::build_afd_attention_worker;
-pub use workers::afd_attention::DisaggAttnWorker;
+pub use workers::afd_attention::SlotAttentionWorker;
 pub(crate) use workers::afd_ffn::build_afd_ffn_worker;
-pub use workers::afd_ffn::DisaggFfnWorker;
+pub use workers::afd_ffn::BufferedFfnWorker;
 pub(crate) use workers::iter::{
     build_chunked_prefill_worker, build_pd_prefill_worker, build_whole_prompt_worker,
     build_speculative_worker,
@@ -55,4 +55,6 @@ pub use workers::iter::{
 pub(crate) use workers::pd_decode::build_pd_decode_worker;
 pub use workers::pd_decode::PdDecodeWorker;
 pub(crate) use workers::pipeline::{build_pipeline_head_worker, build_pipeline_stage_worker};
-pub use workers::pipeline::{PipelineHead, PipelineLayout, PipelineSendGroup, PipelineStage};
+pub use workers::pipeline::{
+    PipelineHeadWorker, PipelineLayout, PipelineSendGroup, PipelineStageWorker,
+};

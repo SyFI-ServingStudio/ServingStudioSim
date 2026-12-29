@@ -1,4 +1,4 @@
-//! `PipelineHeadWorker<E>` — stage 0 of a pipeline-parallel replica.
+//! `PipelineHeadWorker<M>` — stage 0 of a pipeline-parallel replica.
 //!
 //! Owns: request admission and KV for the whole pipeline, microbatch formation,
 //! stage 0's compute timeline, the in-flight window, and request completion.
@@ -52,12 +52,10 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use common::{RequestId, Time, WorkerId};
-use contract::UnifiedArchInput;
+use contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::worker::admission::pipeline::MicrobatchTicket;
-use crate::worker::admission::{
-    EarlyHandoffNote, LandedWriteback, PipelineAdmission, PrefillHandoff,
-};
-use crate::worker::execution::{IterModelExecution, PipelineStageExecution};
+use crate::worker::admission::{EarlyHandoffNote, LandedWriteback, PipelineAdmission, PrefillHandoff};
+use crate::worker::execution::{IterModelExecution, UnifiedIterExecution};
 use crate::worker::iter_worker::IterWorker;
 use crate::worker::kv::{KvCacheStore, TierBytes};
 use crate::worker::shared::context::WorkerContext;
@@ -83,14 +81,11 @@ struct ComputingMicrobatch {
     compute_end: Time,
 }
 
-pub struct PipelineHeadWorker<E>
-where
-    E: IterModelExecution<Input = UnifiedArchInput> + PipelineStageExecution,
-{
+pub struct PipelineHeadWorker<M: IterwiseUnifiedModel> {
     context: WorkerContext,
     kv_store: KvCacheStore,
     admission: PipelineAdmission,
-    execution: E,
+    execution: UnifiedIterExecution<M>,
     layout: PipelineLayout,
     /// Communication group the next stage pulls stage 0's output from.
     send_gid: u16,
@@ -131,15 +126,12 @@ where
     landed_writebacks: Vec<LandedWriteback>,
 }
 
-impl<E> PipelineHeadWorker<E>
-where
-    E: IterModelExecution<Input = UnifiedArchInput> + PipelineStageExecution,
-{
+impl<M: IterwiseUnifiedModel> PipelineHeadWorker<M> {
     pub(super) fn from_components(
         context: WorkerContext,
         kv_store: KvCacheStore,
         admission: PipelineAdmission,
-        execution: E,
+        execution: UnifiedIterExecution<M>,
         layout: PipelineLayout,
         send_gid: u16,
     ) -> Self {
@@ -200,10 +192,7 @@ where
     }
 }
 
-impl<E> IterWorker for PipelineHeadWorker<E>
-where
-    E: IterModelExecution<Input = UnifiedArchInput> + PipelineStageExecution,
-{
+impl<M: IterwiseUnifiedModel> IterWorker for PipelineHeadWorker<M> {
     type Msg = PipelineHeadMsg;
     type Event = PipelineHeadEvent;
 
@@ -240,10 +229,7 @@ where
     }
 }
 
-impl<E> PipelineHeadWorker<E>
-where
-    E: IterModelExecution<Input = UnifiedArchInput> + PipelineStageExecution,
-{
+impl<M: IterwiseUnifiedModel> PipelineHeadWorker<M> {
     fn on_msg_request(&mut self, request: RequestId) {
         self.admission
             .accept_request(&self.kv_store, request, &self.context);
@@ -520,24 +506,15 @@ mod tests {
     use common::{PoolId, SessionInput, SharedRequests, UnifiedStage};
     use crate::test_helpers::{shared_with, test_cluster, FakeModel};
     use crate::worker::admission::pipeline::batch_prefill_first::BatchPrefillFirst;
-    use crate::worker::admission::pipeline::{
-        MicrobatchPlanner, MicrobatchSizing, PerRankQueues, SharedQueue,
-    };
+    use crate::worker::admission::pipeline::{MicrobatchSizing, PerRankQueues, SharedQueue};
     use crate::worker::admission::{
-        Deadline, FifoOrder, ForceSchedule, HitsFirst, LoadBalance, LoadBudget, MicrobatchBudget,
-        PendingOrderKind, PrefillSplit, ReadWait, ReadWaitPolicy, StartedOrder,
+        Deadline, ForceSchedule, HitsFirst, LoadBalance, LoadBudget, MicrobatchBudget,
+        PendingOrder, PendingOrderKind, PrefillSplit, ReadWait, ReadWaitPolicy, StartedOrder,
     };
+    use crate::worker::admission::request_steps::RankPrompts;
     use crate::worker::config::PdRelease;
     use crate::worker::types::WorkerConfig;
-    use crate::worker::workers::pipeline::{build_pipeline_head_worker, PipelineHead};
-
-    fn assert_planner<P: MicrobatchPlanner>() {}
-
-    #[test]
-    fn the_pending_order_is_a_type_axis_of_both_planners() {
-        assert_planner::<PerRankQueues<FifoOrder>>();
-        assert_planner::<SharedQueue<FifoOrder>>();
-    }
+    use crate::worker::workers::pipeline::{build_pipeline_head_worker, PipelineHeadWorker};
 
     const LAYOUT: PipelineLayout = PipelineLayout {
         depth: 2,
@@ -563,7 +540,7 @@ mod tests {
         store: SharedRequests,
         max_batch_tokens: u32,
         attn_kv_bytes: u64,
-    ) -> PipelineHead<FakeModel> {
+    ) -> PipelineHeadWorker<FakeModel> {
         head_with(
             store,
             WorkerConfig {
@@ -574,7 +551,7 @@ mod tests {
         )
     }
 
-    fn head_with(store: SharedRequests, config: WorkerConfig) -> PipelineHead<FakeModel> {
+    fn head_with(store: SharedRequests, config: WorkerConfig) -> PipelineHeadWorker<FakeModel> {
         build_pipeline_head_worker(
             WorkerId(0),
             "stage",
@@ -892,7 +869,7 @@ mod tests {
         max_batch_tokens: u32,
         attn_kv_bytes: u64,
         block_aligned_chunks: bool,
-    ) -> PipelineHead<FakeModel> {
+    ) -> PipelineHeadWorker<FakeModel> {
         hybrid_head_charging(
             store,
             max_batch_tokens,
@@ -909,7 +886,7 @@ mod tests {
         attn_kv_bytes: u64,
         block_aligned_chunks: bool,
         kv_part_padding: Vec<crate::worker::kv::PartPadding>,
-    ) -> PipelineHead<FakeModel> {
+    ) -> PipelineHeadWorker<FakeModel> {
         use contract::kv_layout::{EngineOverhead, KvCachePart};
         use crate::worker::config::PrefillChunkAlignment;
         use crate::worker::kv::{PrefixCacheConfig, PrefixCachePolicy};
@@ -1090,12 +1067,12 @@ mod tests {
                 attn_kv_bytes: 1_000,
                 ..WorkerConfig::default()
             };
-            let queue = || Deadline::new(FifoOrder::default());
+            let queue = || Deadline::new(PendingOrder::new(PendingOrderKind::Fifo));
             let sizing = MicrobatchSizing::new(8, MicrobatchBudget::default(), 2, 0);
             let order = StartedOrder::default();
             let mut worker = dp2_head(Rc::clone(&store), 2, config);
             worker.admission.replace_planner(if shared {
-                let planner = SharedQueue::new(queue(), (), 2, sizing, order);
+                let planner = SharedQueue::new(queue(), 2, sizing, order);
                 if prefill_first {
                     Box::new(BatchPrefillFirst(planner))
                 } else {
@@ -1103,7 +1080,12 @@ mod tests {
                 }
             } else {
                 let planner = PerRankQueues::new(
-                    vec![(queue(), ()), (queue(), ())],
+                    (0..2)
+                        .map(|_| RankPrompts {
+                            queue: queue(),
+                            started: Vec::new(),
+                        })
+                        .collect(),
                     sizing,
                     order,
                     LoadBalance::RoundRobin { next: 0 },
@@ -1321,7 +1303,7 @@ mod tests {
     // ── Microbatch budget, srpt and force-schedule ───────────────────────────
 
     /// A four-stage head with `max_batch_tokens` 2048 over `config`.
-    fn depth4_head(store: SharedRequests, config: WorkerConfig) -> PipelineHead<FakeModel> {
+    fn depth4_head(store: SharedRequests, config: WorkerConfig) -> PipelineHeadWorker<FakeModel> {
         build_pipeline_head_worker(
             WorkerId(0),
             "stage",
@@ -1626,7 +1608,7 @@ mod tests {
 
     /// Tick at every wakeup and stage-1 exit (1 ms after stage 0) up to `until`.
     fn run_until(
-        worker: &mut PipelineHead<FakeModel>,
+        worker: &mut PipelineHeadWorker<FakeModel>,
         from: Time,
         until: Time,
         events: &mut Vec<PipelineHeadEvent>,
@@ -1876,7 +1858,7 @@ mod tests {
         behind: bool,
     ) -> (
         SharedRequests,
-        PipelineHead<FakeModel>,
+        PipelineHeadWorker<FakeModel>,
         Vec<PipelineHeadEvent>,
     ) {
         let store = shared_with(&[(0, 4, 1), (1, 2, 1), (2, 8, 1)]);
@@ -2025,7 +2007,7 @@ mod tests {
 
     /// A head whose tiers store a recurrent state of 2 bytes (one tier
     /// token) per context, as a loading area needs.
-    fn staged_head(store: SharedRequests, config: WorkerConfig) -> PipelineHead<FakeModel> {
+    fn staged_head(store: SharedRequests, config: WorkerConfig) -> PipelineHeadWorker<FakeModel> {
         build_pipeline_head_worker(
             WorkerId(0),
             "stage",
@@ -2360,7 +2342,7 @@ mod tests {
 
     /// A PD prefill head with 120 tokens of HBM (2 B/token), 64-token
     /// microbatches and `release`.
-    fn pd_head(store: SharedRequests, release: PdRelease) -> PipelineHead<FakeModel> {
+    fn pd_head(store: SharedRequests, release: PdRelease) -> PipelineHeadWorker<FakeModel> {
         head_with(
             store,
             WorkerConfig {
@@ -2465,7 +2447,7 @@ mod tests {
     fn writeback_head(
         store: SharedRequests,
         config: WorkerConfig,
-    ) -> (PipelineHead<FakeModel>, Rc<[u16]>, u16) {
+    ) -> (PipelineHeadWorker<FakeModel>, Rc<[u16]>, u16) {
         let cluster: crate::worker::gpu_cluster::SharedGpuCluster =
             Rc::new(std::cell::RefCell::new(crate::worker::GpuCluster::new(
                 crate::worker::CostSource::analytic(1e-4),
@@ -2544,7 +2526,7 @@ mod tests {
     /// Session 7's round 0 (a 50-token prompt, 5 outputs) is handed off at
     /// about 2 ms and pulled at 30 ms.
     fn first_round_pulled(
-        worker: &mut PipelineHead<FakeModel>,
+        worker: &mut PipelineHeadWorker<FakeModel>,
         events: &mut Vec<PipelineHeadEvent>,
     ) {
         worker.enqueue(PipelineHeadMsg::Request(RequestId(0)));
@@ -2703,7 +2685,7 @@ mod tests {
         store: SharedRequests,
         depth: u16,
         config: WorkerConfig,
-    ) -> PipelineHead<FakeModel> {
+    ) -> PipelineHeadWorker<FakeModel> {
         build_pipeline_head_worker(
             WorkerId(0),
             "stage",
@@ -2998,7 +2980,7 @@ mod tests {
     /// elsewhere. Round 0 of session 7 (50 tokens, 5 outputs) beside a
     /// 30-token prompt: the prompt takes rank 0, the session rank 1, whose
     /// hand-back retains 55 tokens there.
-    fn late_session_on_rank_1(store: &SharedRequests) -> PipelineHead<FakeModel> {
+    fn late_session_on_rank_1(store: &SharedRequests) -> PipelineHeadWorker<FakeModel> {
         as_session(store, 1, 7, 0, 0.0);
         let mut worker = dp2_head(
             Rc::clone(store),

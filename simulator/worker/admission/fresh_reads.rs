@@ -52,6 +52,20 @@ pub(in crate::worker) enum FreshSource {
     Queued(Queued),
 }
 
+impl FreshSource {
+    /// The rank, in ranked mode, of the candidate at the head of `queue`: a
+    /// landed read goes first, whatever its key.
+    pub(in crate::worker) fn rank_in<P: PendingOrderPolicy>(
+        self,
+        queue: &Deadline<P>,
+    ) -> Option<Rank> {
+        match self {
+            FreshSource::Landed => None,
+            FreshSource::Queued(_) => queue.head_rank(),
+        }
+    }
+}
+
 /// What admission does with the candidate at the head of a pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::worker) enum AtHead {
@@ -72,7 +86,7 @@ struct Landed {
 }
 
 /// The fresh-request queue an admission pass draws from: a partition's own
-/// `Deadline` policy ([`PolicyQueue`]), or, under late binding, the requests a
+/// [`Deadline`], or, under late binding, the requests a
 /// formation offered the partition out of the shared queue
 /// (`pipeline::shared_queue`).
 pub(in crate::worker) trait FreshQueue {
@@ -90,29 +104,6 @@ pub(in crate::worker) trait FreshQueue {
     fn return_fresh(&mut self, candidate: AdmissionCandidate, from: Queued);
     /// Put back what a hits-only pass went past.
     fn restore_set_aside(&mut self);
-}
-
-/// A partition's own pending policy as a [`FreshQueue`].
-pub(in crate::worker) struct PolicyQueue<'a, P: PendingOrderPolicy> {
-    policy: &'a mut Deadline<P>,
-    context: &'a mut P::Context,
-}
-
-impl<'a, P: PendingOrderPolicy> PolicyQueue<'a, P> {
-    pub(in crate::worker) fn new(policy: &'a mut Deadline<P>, context: &'a mut P::Context) -> Self {
-        Self { policy, context }
-    }
-}
-
-impl<P: PendingOrderPolicy> PolicyQueue<'_, P> {
-    /// The rank, in ranked mode, of a candidate from `source`: a landed read
-    /// goes first, whatever its key.
-    pub(in crate::worker) fn rank_from(&self, source: FreshSource) -> Option<Rank> {
-        match source {
-            FreshSource::Landed => None,
-            FreshSource::Queued(_) => self.policy.head_rank(),
-        }
-    }
 }
 
 /// One walk of a partition's fresh requests, best first
@@ -139,9 +130,10 @@ impl HeadPass {
     }
 }
 
-impl<P: PendingOrderPolicy> FreshQueue for PolicyQueue<'_, P> {
+/// A partition's own queue.
+impl<P: PendingOrderPolicy> FreshQueue for Deadline<P> {
     fn has_bound(&self) -> bool {
-        self.policy.has_bound()
+        Deadline::has_bound(self)
     }
 
     fn peek_fresh(
@@ -149,19 +141,19 @@ impl<P: PendingOrderPolicy> FreshQueue for PolicyQueue<'_, P> {
         access: QueueAccess,
         held: &mut dyn FnMut(AdmissionCandidate) -> u32,
     ) -> Option<(AdmissionCandidate, Queued)> {
-        self.policy.peek_head(access, self.context, held)
+        self.peek_head(access, held)
     }
 
     fn take_fresh(&mut self, from: Queued) -> AdmissionCandidate {
-        self.policy.take_head(from, self.context)
+        self.take_head(from)
     }
 
     fn return_fresh(&mut self, candidate: AdmissionCandidate, from: Queued) {
-        self.policy.return_head(candidate, from, self.context);
+        self.return_head(candidate, from);
     }
 
     fn restore_set_aside(&mut self) {
-        self.policy.restore_set_aside(self.context);
+        Deadline::restore_set_aside(self);
     }
 }
 
@@ -424,7 +416,6 @@ impl FreshReads {
         &mut self,
         partition: PartitionId,
         policy: &mut Deadline<P>,
-        policy_context: &mut P::Context,
         kv_store: &mut KvCacheStore,
         now: Time,
     ) {
@@ -438,18 +429,16 @@ impl FreshReads {
                     break;
                 }
             }
-            let Some((candidate, queued)) =
-                policy.peek_head(QueueAccess::All, policy_context, &mut |candidate| {
-                    kv_store.reusable_prefix_tokens(
-                        partition,
-                        candidate.fresh_prompt_tokens,
-                        candidate.session_input,
-                    )
-                })
-            else {
+            let Some((candidate, queued)) = policy.peek_head(QueueAccess::All, &mut |candidate| {
+                kv_store.reusable_prefix_tokens(
+                    partition,
+                    candidate.fresh_prompt_tokens,
+                    candidate.session_input,
+                )
+            }) else {
                 break;
             };
-            policy.take_head(queued, policy_context);
+            policy.take_head(queued);
             let source = FreshSource::Queued(queued);
             let Some(read) = kv_store.plan_tier_read(
                 partition,
@@ -473,7 +462,7 @@ impl FreshReads {
             }
             self.start_read(partition, candidate, read, kv_store, now);
         }
-        Self::return_passed_over(&mut PolicyQueue::new(policy, policy_context), kept);
+        Self::return_passed_over(policy, kept);
     }
 
     /// The rest of a loading pass whose HBM queue has stopped: only a read
@@ -661,20 +650,18 @@ mod tests {
     /// request out and puts it back, the walk the in-place one replaces.
     struct TakingWalk<P>(P);
 
-    impl<P: PendingOrderPolicy<Context = ()>> PendingOrderPolicy for TakingWalk<P> {
-        type Context = ();
-
-        fn push(&mut self, candidate: AdmissionCandidate, context: &mut ()) {
-            self.0.push(candidate, context);
+    impl<P: PendingOrderPolicy> PendingOrderPolicy for TakingWalk<P> {
+        fn push(&mut self, candidate: AdmissionCandidate) {
+            self.0.push(candidate);
         }
-        fn push_front(&mut self, candidate: AdmissionCandidate, context: &mut ()) {
-            self.0.push_front(candidate, context);
+        fn push_front(&mut self, candidate: AdmissionCandidate) {
+            self.0.push_front(candidate);
         }
         fn peek(&self) -> Option<AdmissionCandidate> {
             self.0.peek()
         }
-        fn pop(&mut self, context: &mut ()) -> Option<AdmissionCandidate> {
-            self.0.pop(context)
+        fn pop(&mut self) -> Option<AdmissionCandidate> {
+            self.0.pop()
         }
         fn remove(&mut self, request: RequestId) -> Option<AdmissionCandidate> {
             self.0.remove(request)
@@ -698,7 +685,7 @@ mod tests {
     /// the staged store with an SSD: sessions in `in_dram` read from DRAM onto
     /// HBM's queue, the others from SSD onto DRAM's. Returns what a pass
     /// leaves behind: every read's landing, in order, and the queue's order.
-    fn loading_pass<P: PendingOrderPolicy<Context = ()>>(
+    fn loading_pass<P: PendingOrderPolicy>(
         inner: P,
         contexts: &[u32],
         in_dram: &[u32],
@@ -732,15 +719,15 @@ mod tests {
                 Time::ZERO,
                 0,
             );
-            policy.push_arrived(candidate, Time::from_ms(i as f64), &mut ());
+            policy.push_arrived(candidate, Time::from_ms(i as f64));
         }
         let now = Time::from_ms(requests.len() as f64 / 2.0 + 10.0);
         policy.promote(now, |candidate| candidate.request_id.0 % 3);
         let mut fresh = FreshReads::new(1);
-        fresh.start_staged_reads(0, &mut policy, &mut (), &mut kv_store, now);
+        fresh.start_staged_reads(0, &mut policy, &mut kv_store, now);
         let started = fresh.reading();
         let landings = kv_store.take_landed_reads(Time::from_ms(1e9));
-        let order = std::iter::from_fn(|| policy.pop(&mut ()))
+        let order = std::iter::from_fn(|| policy.pop())
             .map(|candidate| candidate.request_id)
             .collect();
         (landings, order, started)
@@ -818,11 +805,8 @@ mod tests {
             } else {
                 Deadline::new(inner)
             };
-            deadline.push_arrived(short, Time::from_ms(10.0), &mut ());
-            FreshReads::return_passed_over(
-                &mut PolicyQueue::new(&mut deadline, &mut ()),
-                vec![(FreshSource::Landed, long)],
-            );
+            deadline.push_arrived(short, Time::from_ms(10.0));
+            FreshReads::return_passed_over(&mut deadline, vec![(FreshSource::Landed, long)]);
             let head = deadline.peek().map(|candidate| candidate.request_id);
             assert_eq!(head, Some(RequestId(if bound { 0 } else { 1 })));
             assert_eq!(deadline.head_is_overdue(), bound);
@@ -869,13 +853,7 @@ mod tests {
         });
         let mut peek = |reads: &FreshReads, queues, unblocking| {
             reads
-                .peek(
-                    0,
-                    &mut PolicyQueue::new(&mut deadline, &mut ()),
-                    &kv_store,
-                    queues,
-                    unblocking,
-                )
+                .peek(0, &mut deadline, &kv_store, queues, unblocking)
                 .map(|(source, candidate)| (source, candidate.request_id))
         };
         assert!(matches!(
@@ -944,20 +922,14 @@ mod tests {
             candidate(10, 10, session(1, 3_000)),
             candidate(20, 10, session(2, 6_000)),
         ] {
-            deadline.push(request, &mut ());
+            deadline.push(request);
             let (source, head) = reads
-                .peek(
-                    0,
-                    &mut PolicyQueue::new(&mut deadline, &mut ()),
-                    &kv_store,
-                    QueueAccess::All,
-                    false,
-                )
+                .peek(0, &mut deadline, &kv_store, QueueAccess::All, false)
                 .unwrap();
             assert_eq!(head, request);
             let at = reads.at_head(
                 0,
-                &mut PolicyQueue::new(&mut deadline, &mut ()),
+                &mut deadline,
                 &mut kv_store,
                 source,
                 head,
@@ -973,7 +945,7 @@ mod tests {
         assert_eq!(
             reads.at_head(
                 0,
-                &mut PolicyQueue::new(&mut deadline, &mut ()),
+                &mut deadline,
                 &mut kv_store,
                 FreshSource::Landed,
                 first,
@@ -989,7 +961,7 @@ mod tests {
         assert_eq!(
             reads.at_head(
                 0,
-                &mut PolicyQueue::new(&mut deadline, &mut ()),
+                &mut deadline,
                 &mut kv_store,
                 FreshSource::Landed,
                 first,
@@ -1000,13 +972,7 @@ mod tests {
         );
         assert_eq!(passed_over, vec![(FreshSource::Landed, first)]);
         let next = reads
-            .peek(
-                0,
-                &mut PolicyQueue::new(&mut deadline, &mut ()),
-                &kv_store,
-                QueueAccess::All,
-                false,
-            )
+            .peek(0, &mut deadline, &kv_store, QueueAccess::All, false)
             .map(|(source, candidate)| (source, candidate.request_id));
         assert_eq!(next, Some((FreshSource::Landed, RequestId(20))));
     }

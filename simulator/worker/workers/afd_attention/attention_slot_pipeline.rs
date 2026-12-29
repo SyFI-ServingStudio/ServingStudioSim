@@ -2,11 +2,12 @@
 //!
 //! This family-private core owns slot membership, the per-layer lockstep FSM,
 //! and the attention↔FFN communication seam. It does not own request admission
-//! or L6 message dispatch. KV membership lives in `K`; layer input construction
-//! and cost evaluation live in `E`.
+//! or L6 message dispatch. Layer input construction and cost evaluation live in
+//! `AttentionLayerExecution`.
 
 use crate::worker::kv::KvCacheStore;
 use common::{IdMap, RequestId, Time};
+use contract::{AttnArchInput, AttnLayerwiseModel};
 use crate::worker::execution::AttentionLayerExecution;
 use crate::worker::gpu_cluster::{SharedGpuCluster, TransferId};
 use crate::worker::shared::advance_scope::AdvanceScope;
@@ -68,27 +69,21 @@ impl AttentionSlot {
     }
 }
 
-pub(super) struct AttentionSlotPipeline<E>
-where
-    E: AttentionLayerExecution,
-{
+pub(super) struct AttentionSlotPipeline<M: AttnLayerwiseModel> {
     kv_store: KvCacheStore,
-    execution: E,
+    execution: AttentionLayerExecution<M>,
     slots: [AttentionSlot; NUM_SLOTS],
-    slot_inputs: [E::Input; NUM_SLOTS],
+    slot_inputs: [AttnArchInput; NUM_SLOTS],
     request_to_slot: IdMap<RequestId, usize>,
     cluster: SharedGpuCluster,
     receive_group_id: u16,
     num_layers: u16,
 }
 
-impl<E> AttentionSlotPipeline<E>
-where
-    E: AttentionLayerExecution,
-{
+impl<M: AttnLayerwiseModel> AttentionSlotPipeline<M> {
     pub(super) fn from_components(
         kv_store: KvCacheStore,
-        execution: E,
+        execution: AttentionLayerExecution<M>,
         cluster: SharedGpuCluster,
         receive_group_id: u16,
     ) -> Self {
@@ -97,7 +92,7 @@ where
             kv_store,
             execution,
             slots: std::array::from_fn(|_| AttentionSlot::new()),
-            slot_inputs: std::array::from_fn(|_| E::Input::default()),
+            slot_inputs: std::array::from_fn(|_| AttnArchInput::default()),
             request_to_slot: IdMap::default(),
             cluster,
             receive_group_id,

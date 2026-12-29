@@ -1,5 +1,5 @@
 //! `afd_attn_pool` — the attn half **and the cross-attn aggregator** of the AFD
-//! flow (L6a, ref `AttentionScheduler`). It owns the [`DisaggAttnWorker`](crate::worker::DisaggAttnWorker)s
+//! flow (L6a, ref `AttentionScheduler`). It owns the [`SlotAttentionWorker`](crate::worker::SlotAttentionWorker)s
 //! and does the three jobs that make AFD aggregation work. It does NOT reuse
 //! `SimpleDpPoolController` (per the AFD plan): aggregation + the per-layer flush
 //! barrier are the whole point, and that controller has neither.
@@ -25,7 +25,7 @@
 //! `SlotFlushed` to ALL workers. So a worker whose slot is EMPTY for an active batch
 //! still runs each layer as a 0-token no-op and reports it — keeping it a barrier
 //! member. The empty slot does not burst ahead because the worker parks it in
-//! `AwaitFlush` after each layer (see [`DisaggAttnWorker`]); it advances exactly one
+//! `AwaitFlush` after each layer (see [`SlotAttentionWorker`]); it advances exactly one
 //! layer per `SlotFlushed`. There is therefore NO per-iteration membership set: the
 //! barrier divisor is the constant `workers.len()`.
 //!
@@ -54,7 +54,7 @@ use std::sync::Arc;
 use common::{IdMap, PoolId, RequestId, SharedRequests, Time, WorkerId};
 use contract::AttnLayerwiseModel;
 use crate::worker::{
-    build_afd_attention_worker, AfdAttnWorker, AttnWorkerEvent, AttnWorkerMsg, DisaggAttnWorker,
+    build_afd_attention_worker, AfdAttnWorker, AttnWorkerEvent, AttnWorkerMsg, SlotAttentionWorker,
     FfnPullSource, FfnTask, FfnTaskKind, FfnWorkerEvent, SharedGpuCluster, WorkerConfig,
 };
 
@@ -165,7 +165,7 @@ where
     req_worker: IdMap<RequestId, WorkerId>,
 }
 
-impl<M: AttnLayerwiseModel> AfdAttnPoolController<DisaggAttnWorker<M>> {
+impl<M: AttnLayerwiseModel> AfdAttnPoolController<SlotAttentionWorker<M>> {
     // ── Construction ──────────────────────────────────────────────────────────
     /// Build the attn pool's `num_workers` workers (one DP shard each), each handed
     /// the shared `cluster` so it self-registers its GPU block + comm group. The
@@ -184,7 +184,7 @@ impl<M: AttnLayerwiseModel> AfdAttnPoolController<DisaggAttnWorker<M>> {
     ) -> Self {
         assert!(num_workers > 0, "afd attn pool needs at least one worker");
         let num_layers = model.num_layers() as u16;
-        let workers: Vec<DisaggAttnWorker<M>> = (0..num_workers)
+        let workers: Vec<SlotAttentionWorker<M>> = (0..num_workers)
             .map(|i| {
                 build_afd_attention_worker(
                     WorkerId(i),
@@ -623,7 +623,7 @@ mod tests {
     fn pool(
         num_workers: u16,
         store: SharedRequests,
-    ) -> AfdAttnPoolController<DisaggAttnWorker<FakeAttn>> {
+    ) -> AfdAttnPoolController<SlotAttentionWorker<FakeAttn>> {
         AfdAttnPoolController::new(
             num_workers,
             Arc::new(FakeAttn { ms: 1.0, layers: 2 }),
@@ -638,7 +638,7 @@ mod tests {
 
     /// One drive step: tick the workers, then aggregate their events into ffn tasks.
     fn step(
-        p: &mut AfdAttnPoolController<DisaggAttnWorker<FakeAttn>>,
+        p: &mut AfdAttnPoolController<SlotAttentionWorker<FakeAttn>>,
         now: Time,
         tasks: &mut Vec<FfnTask>,
     ) {
@@ -661,7 +661,7 @@ mod tests {
     /// in — and are released from — `AwaitFlush`. `upstream` is the ffn task whose output
     /// feeds this layer (`Bootstrap → 0`, `Bridge{u} → u+1`). Returns the flushed tasks.
     fn run_layer(
-        p: &mut AfdAttnPoolController<DisaggAttnWorker<FakeAttn>>,
+        p: &mut AfdAttnPoolController<SlotAttentionWorker<FakeAttn>>,
         slot: usize,
         upstream: FfnTaskKind,
         t0: u64,

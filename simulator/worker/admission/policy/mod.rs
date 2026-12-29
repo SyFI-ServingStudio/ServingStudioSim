@@ -95,18 +95,14 @@ macro_rules! dispatch {
 }
 
 impl PendingOrderPolicy for PendingOrder {
-    /// Every variant carries `Context = ()`, so the enum can too. A variant that
-    /// needed real context would have to widen this to a matching enum.
-    type Context = ();
-
     #[inline]
-    fn push(&mut self, candidate: AdmissionCandidate, context: &mut Self::Context) {
-        dispatch!(self, inner => inner.push(candidate, context))
+    fn push(&mut self, candidate: AdmissionCandidate) {
+        dispatch!(self, inner => inner.push(candidate))
     }
 
     #[inline]
-    fn push_front(&mut self, candidate: AdmissionCandidate, context: &mut Self::Context) {
-        dispatch!(self, inner => inner.push_front(candidate, context))
+    fn push_front(&mut self, candidate: AdmissionCandidate) {
+        dispatch!(self, inner => inner.push_front(candidate))
     }
 
     #[inline]
@@ -120,8 +116,8 @@ impl PendingOrderPolicy for PendingOrder {
     }
 
     #[inline]
-    fn pop(&mut self, context: &mut Self::Context) -> Option<AdmissionCandidate> {
-        dispatch!(self, inner => inner.pop(context))
+    fn pop(&mut self) -> Option<AdmissionCandidate> {
+        dispatch!(self, inner => inner.pop())
     }
 
     fn remove(&mut self, request: RequestId) -> Option<AdmissionCandidate> {
@@ -249,14 +245,12 @@ impl EnqueueSequence {
 
 /// Owns the pending set and selects one stable head for the lifecycle to gate.
 pub trait PendingOrderPolicy {
-    type Context;
-
-    fn push(&mut self, candidate: AdmissionCandidate, context: &mut Self::Context);
+    fn push(&mut self, candidate: AdmissionCandidate);
 
     /// Return a preempted request ahead of every waiting one. Default: a
     /// policy that ranks on its own key has no front, so this is `push`.
-    fn push_front(&mut self, candidate: AdmissionCandidate, context: &mut Self::Context) {
-        self.push(candidate, context);
+    fn push_front(&mut self, candidate: AdmissionCandidate) {
+        self.push(candidate);
     }
 
     /// Reconcile the head with live KV state before the lifecycle reads it.
@@ -269,7 +263,7 @@ pub trait PendingOrderPolicy {
     }
 
     fn peek(&self) -> Option<AdmissionCandidate>;
-    fn pop(&mut self, context: &mut Self::Context) -> Option<AdmissionCandidate>;
+    fn pop(&mut self) -> Option<AdmissionCandidate>;
     fn remove(&mut self, request: RequestId) -> Option<AdmissionCandidate>;
     fn contains(&self, request: RequestId) -> bool;
     /// Visit the queued requests in the order successive `peek`/`pop` pairs

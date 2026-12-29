@@ -20,17 +20,15 @@ impl FifoOrder {
 }
 
 impl PendingOrderPolicy for FifoOrder {
-    type Context = ();
-
     #[inline]
-    fn push(&mut self, candidate: AdmissionCandidate, _context: &mut Self::Context) {
+    fn push(&mut self, candidate: AdmissionCandidate) {
         self.queued_kv_tokens += candidate.queued_kv_tokens();
         self.queued_prompt_tokens += u64::from(candidate.fresh_prompt_tokens);
         self.queue.push_back(candidate);
     }
 
     #[inline]
-    fn push_front(&mut self, candidate: AdmissionCandidate, _context: &mut Self::Context) {
+    fn push_front(&mut self, candidate: AdmissionCandidate) {
         self.queued_kv_tokens += candidate.queued_kv_tokens();
         self.queued_prompt_tokens += u64::from(candidate.fresh_prompt_tokens);
         self.queue.push_front(candidate);
@@ -42,7 +40,7 @@ impl PendingOrderPolicy for FifoOrder {
     }
 
     #[inline]
-    fn pop(&mut self, _context: &mut Self::Context) -> Option<AdmissionCandidate> {
+    fn pop(&mut self) -> Option<AdmissionCandidate> {
         let candidate = self.queue.pop_front()?;
         self.queued_kv_tokens -= candidate.queued_kv_tokens();
         self.queued_prompt_tokens -= u64::from(candidate.fresh_prompt_tokens);
@@ -120,21 +118,21 @@ mod tests {
     #[test]
     fn preserves_arrival_order_and_tracks_queued_kv() {
         let mut policy = FifoOrder::new();
-        policy.push(candidate(0, 10, 2), &mut ());
-        policy.push(candidate(1, 4, 1), &mut ());
+        policy.push(candidate(0, 10, 2));
+        policy.push(candidate(1, 4, 1));
 
         assert_eq!(policy.peek().unwrap().request_id, RequestId(0));
         assert_eq!(policy.queued_kv_tokens(), 17);
         assert_eq!(policy.queued_prompt_tokens(), 14);
-        assert_eq!(policy.pop(&mut ()).unwrap().request_id, RequestId(0));
+        assert_eq!(policy.pop().unwrap().request_id, RequestId(0));
         assert_eq!(policy.queued_kv_tokens(), 5);
     }
 
     #[test]
     fn remove_updates_membership_and_queued_kv() {
         let mut policy = FifoOrder::new();
-        policy.push(candidate(0, 10, 2), &mut ());
-        policy.push(candidate(1, 4, 1), &mut ());
+        policy.push(candidate(0, 10, 2));
+        policy.push(candidate(1, 4, 1));
 
         assert_eq!(
             policy.remove(RequestId(1)).unwrap().request_id,

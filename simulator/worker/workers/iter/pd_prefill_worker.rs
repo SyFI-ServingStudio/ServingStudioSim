@@ -56,7 +56,7 @@ impl<M: IterwiseUnifiedModel> PdPrefillWorker<M> {
         if !self.kv_store.fits(PARTITION, &footprint) {
             return false;
         }
-        self.queue.pop(&mut ());
+        self.queue.pop();
         self.kv_store.reserve_prefill_context(
             candidate.request_id,
             PARTITION,
@@ -144,7 +144,7 @@ impl<M: IterwiseUnifiedModel> IterWorker for PdPrefillWorker<M> {
                     remaining_output_tokens: 0,
                     ..candidate
                 };
-                self.queue.push(candidate, &mut ());
+                self.queue.push(candidate);
             }
             PdPrefillMsg::ReleaseKv { req, at } => self.kv_store.complete_handoff(req, at),
         }

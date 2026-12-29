@@ -507,12 +507,7 @@ impl<P> Deadline<P> {
 impl<P: PendingOrderPolicy> Deadline<P> {
     /// Enqueue a fresh request that arrived at `arrival`. Arrivals reach a
     /// worker in time order.
-    pub fn push_arrived(
-        &mut self,
-        candidate: AdmissionCandidate,
-        arrival: Time,
-        context: &mut P::Context,
-    ) {
+    pub fn push_arrived(&mut self, candidate: AdmissionCandidate, arrival: Time) {
         if let Some(ranked) = self.ranked.as_mut() {
             ranked
                 .entries
@@ -532,20 +527,14 @@ impl<P: PendingOrderPolicy> Deadline<P> {
         {
             index.latest.insert(session_id, candidate);
         }
-        self.inner.push(candidate, context);
+        self.inner.push(candidate);
     }
 
     /// Put a request taken out earlier back at its place in the order (late
     /// binding: a landed read rejoins the shared queue): among the overdue
     /// by arrival if it has waited past the bound by `now`, else into the
     /// inner order under its own key (a FIFO order takes it at the back).
-    pub fn reinsert(
-        &mut self,
-        candidate: AdmissionCandidate,
-        arrival: Time,
-        now: Time,
-        context: &mut P::Context,
-    ) {
+    pub fn reinsert(&mut self, candidate: AdmissionCandidate, arrival: Time, now: Time) {
         assert!(
             self.ranked.is_none() && self.hits_first == HitsFirst::Off,
             "reinsert keeps the plain deadline order"
@@ -558,7 +547,7 @@ impl<P: PendingOrderPolicy> Deadline<P> {
                 .partition_point(|queued| queued.enqueue_sequence < candidate.enqueue_sequence);
             self.overdue.insert(at, candidate);
         } else {
-            self.inner.push(candidate, context);
+            self.inner.push(candidate);
         }
     }
 
@@ -602,7 +591,6 @@ impl<P: PendingOrderPolicy> Deadline<P> {
     pub fn peek_head(
         &mut self,
         access: QueueAccess,
-        context: &mut P::Context,
         resident_prefix_tokens: &mut dyn FnMut(AdmissionCandidate) -> u32,
     ) -> Option<(AdmissionCandidate, Queued)> {
         if !matches!(access, QueueAccess::Pending | QueueAccess::PendingHits) {
@@ -619,7 +607,7 @@ impl<P: PendingOrderPolicy> Deadline<P> {
             if access != QueueAccess::PendingHits || candidate.resident_prefix_tokens > 0 {
                 return Some((candidate, Queued::Pending));
             }
-            self.inner.pop(context);
+            self.inner.pop();
             self.set_aside.push(candidate);
             self.inner.refresh_head(resident_prefix_tokens);
         }
@@ -652,10 +640,10 @@ impl<P: PendingOrderPolicy> Deadline<P> {
     }
 
     /// Take the candidate [`Self::peek_head`] offered out of `from`.
-    pub fn take_head(&mut self, from: Queued, context: &mut P::Context) -> AdmissionCandidate {
+    pub fn take_head(&mut self, from: Queued) -> AdmissionCandidate {
         match from {
             Queued::Overdue { hit } => self.take_overdue(hit, 0),
-            Queued::Pending => self.inner.pop(context).expect("a peeked head"),
+            Queued::Pending => self.inner.pop().expect("a peeked head"),
         }
     }
 
@@ -666,43 +654,36 @@ impl<P: PendingOrderPolicy> Deadline<P> {
     }
 
     /// Put a candidate taken this pass back at the front of `from`.
-    pub fn return_head(
-        &mut self,
-        candidate: AdmissionCandidate,
-        from: Queued,
-        context: &mut P::Context,
-    ) {
+    pub fn return_head(&mut self, candidate: AdmissionCandidate, from: Queued) {
         match from {
             Queued::Overdue { hit } => self.push_front_overdue(candidate, hit),
-            Queued::Pending => self.inner.push_front(candidate, context),
+            Queued::Pending => self.inner.push_front(candidate),
         }
     }
 
     /// Put the requests a [`QueueAccess::PendingHits`] pass went past back at
     /// the front of the inner order, in their order.
-    pub fn restore_set_aside(&mut self, context: &mut P::Context) {
+    pub fn restore_set_aside(&mut self) {
         for candidate in std::mem::take(&mut self.set_aside).into_iter().rev() {
-            self.inner.push_front(candidate, context);
+            self.inner.push_front(candidate);
         }
     }
 }
 
 impl<P: PendingOrderPolicy> PendingOrderPolicy for Deadline<P> {
-    type Context = P::Context;
-
-    fn push(&mut self, candidate: AdmissionCandidate, context: &mut Self::Context) {
+    fn push(&mut self, candidate: AdmissionCandidate) {
         if self.rank_active() {
             self.push_ranked(candidate);
         } else {
-            self.inner.push(candidate, context);
+            self.inner.push(candidate);
         }
     }
 
-    fn push_front(&mut self, candidate: AdmissionCandidate, context: &mut Self::Context) {
+    fn push_front(&mut self, candidate: AdmissionCandidate) {
         if self.rank_active() {
             self.push_ranked(candidate);
         } else {
-            self.inner.push_front(candidate, context);
+            self.inner.push_front(candidate);
         }
     }
 
@@ -720,10 +701,10 @@ impl<P: PendingOrderPolicy> PendingOrderPolicy for Deadline<P> {
         }
     }
 
-    fn pop(&mut self, context: &mut Self::Context) -> Option<AdmissionCandidate> {
+    fn pop(&mut self) -> Option<AdmissionCandidate> {
         match self.overdue_head(false) {
             Some((_, hit)) => Some(self.take_overdue(hit, 0)),
-            None => self.inner.pop(context),
+            None => self.inner.pop(),
         }
     }
 
@@ -780,7 +761,7 @@ mod tests {
     use super::*;
     use common::SessionInput;
 
-    fn enqueue<P: PendingOrderPolicy<Context = ()>>(
+    fn enqueue<P: PendingOrderPolicy>(
         deadline: &mut Deadline<P>,
         sequence: &mut EnqueueSequence,
         requests: &[(u32, u32, f64)],
@@ -794,7 +775,7 @@ mod tests {
                 Time::ZERO,
                 0,
             );
-            deadline.push_arrived(candidate, Time::from_ms(arrival_ms), &mut ());
+            deadline.push_arrived(candidate, Time::from_ms(arrival_ms));
         }
     }
 
@@ -808,13 +789,10 @@ mod tests {
             &[(0, 100, 0.0), (1, 100, 4.0), (2, 100, 8.0)],
         );
         // Request 0 was admitted the normal way before it became overdue.
-        deadline.pop(&mut ());
+        deadline.pop();
         deadline.promote(Time::from_ms(15.0), |_| 0);
         assert!(deadline.head_is_overdue());
-        assert_eq!(
-            deadline.pop(&mut ()).map(|c| c.request_id),
-            Some(RequestId(1))
-        );
+        assert_eq!(deadline.pop().map(|c| c.request_id), Some(RequestId(1)));
         assert!(!deadline.head_is_overdue(), "request 2 has waited 7 ms");
         deadline.promote(Time::from_ms(18.0), |_| 0);
         assert!(deadline.head_is_overdue());
@@ -846,7 +824,7 @@ mod tests {
         deadline.promote(Time::from_ms(5.0), |_| 0);
         assert_eq!(deadline.peek().map(|c| c.request_id), Some(RequestId(1)));
         deadline.promote(Time::from_ms(10.0), |_| 0);
-        let order: Vec<_> = std::iter::from_fn(|| deadline.pop(&mut ()))
+        let order: Vec<_> = std::iter::from_fn(|| deadline.pop())
             .map(|c| c.request_id.0)
             .collect();
         assert_eq!(order, [0, 1, 2]);
@@ -883,7 +861,7 @@ mod tests {
     }
 
     fn drain(deadline: &mut Deadline<FifoOrder>) -> Vec<u32> {
-        std::iter::from_fn(|| deadline.pop(&mut ()))
+        std::iter::from_fn(|| deadline.pop())
             .map(|c| c.request_id.0)
             .collect()
     }
@@ -904,24 +882,24 @@ mod tests {
         let mut deadline = split_overdue(HitsFirst::Always, 50);
         let hits_only = |deadline: &mut Deadline<FifoOrder>| {
             deadline
-                .peek_head(QueueAccess::OverdueHits, &mut (), &mut |_| 0)
+                .peek_head(QueueAccess::OverdueHits, &mut |_| 0)
                 .map(|(c, queued)| (c.request_id.0, queued))
         };
         assert_eq!(
             hits_only(&mut deadline),
             Some((1, Queued::Overdue { hit: true }))
         );
-        let first = deadline.take_head(Queued::Overdue { hit: true }, &mut ());
-        let second = deadline.take_head(Queued::Overdue { hit: true }, &mut ());
+        let first = deadline.take_head(Queued::Overdue { hit: true });
+        let second = deadline.take_head(Queued::Overdue { hit: true });
         assert_eq!(hits_only(&mut deadline), None);
         assert_eq!(
             deadline
-                .peek_head(QueueAccess::Overdue, &mut (), &mut |_| 0)
+                .peek_head(QueueAccess::Overdue, &mut |_| 0)
                 .map(|(c, queued)| (c.request_id.0, queued)),
             Some((0, Queued::Overdue { hit: false }))
         );
-        deadline.return_head(second, Queued::Overdue { hit: true }, &mut ());
-        deadline.return_head(first, Queued::Overdue { hit: true }, &mut ());
+        deadline.return_head(second, Queued::Overdue { hit: true });
+        deadline.return_head(first, Queued::Overdue { hit: true });
         assert_eq!(hits_only(&mut deadline).map(|(id, _)| id), Some(1));
         assert!(deadline.remove(RequestId(3)).is_some());
         assert!(deadline.remove(RequestId(0)).is_some());
@@ -941,21 +919,21 @@ mod tests {
                 Time::ZERO,
                 held,
             );
-            deadline.push(candidate, &mut ());
+            deadline.push(candidate);
         }
         let (candidate, queued) = deadline
-            .peek_head(QueueAccess::PendingHits, &mut (), &mut |_| 0)
+            .peek_head(QueueAccess::PendingHits, &mut |_| 0)
             .unwrap();
         assert_eq!(
             (candidate.request_id, queued),
             (RequestId(2), Queued::Pending)
         );
-        deadline.take_head(queued, &mut ());
+        deadline.take_head(queued);
         assert_eq!(
-            deadline.peek_head(QueueAccess::PendingHits, &mut (), &mut |_| 0),
+            deadline.peek_head(QueueAccess::PendingHits, &mut |_| 0),
             None
         );
-        deadline.restore_set_aside(&mut ());
+        deadline.restore_set_aside();
         assert_eq!(drain(&mut deadline), [0, 1, 3]);
     }
 
@@ -981,7 +959,7 @@ mod tests {
                 0,
             );
             let arrival = Time::from_ms(if id == 3 { 5.0 } else { 0.0 });
-            deadline.push_arrived(candidate, arrival, &mut ());
+            deadline.push_arrived(candidate, arrival);
         }
         // Each request computes its 100 fresh tokens and the part of its
         // 80-token prefix not held: request 1 holds all 80.
@@ -1003,7 +981,7 @@ mod tests {
         assert!(deadline.remove(RequestId(2)).is_some());
         assert_eq!(queued(&deadline, 2), None);
         assert_eq!(deadline.at_risk_horizon(), Some(280));
-        let first = deadline.pop(&mut ()).unwrap();
+        let first = deadline.pop().unwrap();
         assert_eq!(deadline.at_risk_horizon(), Some(100));
         deadline.push_front_overdue(first, false);
         assert_eq!(deadline.at_risk_horizon(), Some(280));
@@ -1039,10 +1017,7 @@ mod tests {
         // At 17 s request 0 projects 5 s past tau = 18 s: weight 11, key 54_546.
         deadline.promote(Time::from_ms(17_000.0), |_| 0);
         assert_eq!(deadline.head_rank().map(|r| r.key), Some(54_546));
-        assert_eq!(
-            deadline.pop(&mut ()).map(|c| c.request_id),
-            Some(RequestId(0))
-        );
+        assert_eq!(deadline.pop().map(|c| c.request_id), Some(RequestId(0)));
         assert_eq!(deadline.queued_prompt_tokens(), 100_000);
         assert!(deadline
             .rank_of(RequestId(0), 300_000, Time::from_ms(20_000.0))
@@ -1077,17 +1052,11 @@ mod tests {
         // Both 0 and 1 are late: 1 is due first. Its index key (1k / (1 + 2 *
         // 19.01)) = 26 beats 2's 50k.
         assert_eq!(deadline.peek().map(|c| c.request_id), Some(RequestId(1)));
-        assert_eq!(
-            deadline.pop(&mut ()).map(|c| c.request_id),
-            Some(RequestId(1))
-        );
+        assert_eq!(deadline.pop().map(|c| c.request_id), Some(RequestId(1)));
         // 0 heads the late tier: weight 1 + 2 * (30 + 6 - 18) = 37, key
         // 16_217 < 50_000.
         assert_eq!(deadline.head_rank().map(|r| r.key), Some(16_217));
-        assert_eq!(
-            deadline.pop(&mut ()).map(|c| c.request_id),
-            Some(RequestId(0))
-        );
+        assert_eq!(deadline.pop().map(|c| c.request_id), Some(RequestId(0)));
         assert_eq!(
             (deadline.len(), deadline.queued_prompt_tokens()),
             (1, 50_000)
@@ -1125,15 +1094,9 @@ mod tests {
         deadline.promote(Time::from_ms(9_600.0), |_| 0);
         assert!(deadline.has_late());
         // 0 is on time and shorter, so it goes first; 1 keeps the tier full.
-        assert_eq!(
-            deadline.pop(&mut ()).map(|c| c.request_id),
-            Some(RequestId(0))
-        );
+        assert_eq!(deadline.pop().map(|c| c.request_id), Some(RequestId(0)));
         assert!(deadline.has_late());
-        assert_eq!(
-            deadline.pop(&mut ()).map(|c| c.request_id),
-            Some(RequestId(1))
-        );
+        assert_eq!(deadline.pop().map(|c| c.request_id), Some(RequestId(1)));
         assert!(!deadline.has_late());
         // Outside ranked mode there is no late tier.
         let mut fifo = Deadline::new(FifoOrder::new());

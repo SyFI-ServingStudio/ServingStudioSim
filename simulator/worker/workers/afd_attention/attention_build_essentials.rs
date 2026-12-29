@@ -7,7 +7,7 @@ use common::{PoolId, SharedRequests, WorkerId};
 use contract::AttnLayerwiseModel;
 use crate::log::{KvSampler, PrefixCacheLogger};
 use crate::worker::cost_buffers::CostBuffers;
-use crate::worker::execution::AttentionLayerExecutionAdapter;
+use crate::worker::execution::AttentionLayerExecution;
 use crate::worker::gpu_cluster::{KvPoolFacts, SharedGpuCluster};
 use crate::worker::kv::KvCacheStore;
 use crate::worker::shared::context::WorkerContext;
@@ -17,7 +17,7 @@ use crate::worker::workers::iter_build_essentials::{kv_cache_store, resolve_kv_a
 pub(super) struct AttentionBuildEssentials<M: AttnLayerwiseModel> {
     pub(super) context: WorkerContext,
     pub(super) kv_store: KvCacheStore,
-    pub(super) execution: AttentionLayerExecutionAdapter<M>,
+    pub(super) execution: AttentionLayerExecution<M>,
     pub(super) cluster: SharedGpuCluster,
     pub(super) receive_group_id: u16,
 }
@@ -88,7 +88,7 @@ pub(super) fn prepare_attention_build_essentials<M: AttnLayerwiseModel>(
             sampler,
             prefix_cache_logger,
         ),
-        execution: AttentionLayerExecutionAdapter::new(model, cost),
+        execution: AttentionLayerExecution::new(model, cost),
         cluster,
         receive_group_id,
     }

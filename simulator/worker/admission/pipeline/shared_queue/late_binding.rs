@@ -56,12 +56,11 @@ use crate::worker::admission::fresh_reads::{FreshQueue, FreshReads};
 use crate::worker::admission::policy::{QueueAccess, Queued};
 use crate::worker::admission::read_wait::ReadWaitPolicy;
 use crate::worker::admission::started_order::WorkAhead;
-use crate::worker::admission::{AdmissionCandidate, Deadline, PendingOrderPolicy};
+use crate::worker::admission::{AdmissionCandidate, Deadline, PendingOrder, PendingOrderPolicy};
 
 /// The shared queue, this formation's offers, and the walk's bookkeeping.
-pub(super) struct LateBinding<P: PendingOrderPolicy> {
-    pub(super) queue: Deadline<P>,
-    pub(super) context: P::Context,
+pub(super) struct LateBinding {
+    pub(super) queue: Deadline<PendingOrder>,
     /// Per rank: the requests offered this formation and not yet admitted.
     offers: Vec<RankOffers>,
     /// Walk position of every request taken out of the queue this formation.
@@ -73,11 +72,10 @@ pub(super) struct LateBinding<P: PendingOrderPolicy> {
     pinned: HashMap<RequestId, (PartitionId, u32)>,
 }
 
-impl<P: PendingOrderPolicy> LateBinding<P> {
-    pub(super) fn new(queue: Deadline<P>, context: P::Context, ranks: usize) -> Self {
+impl LateBinding {
+    pub(super) fn new(queue: Deadline<PendingOrder>, ranks: usize) -> Self {
         Self {
             queue,
-            context,
             offers: (0..ranks).map(|_| RankOffers::default()).collect(),
             walk_index: HashMap::new(),
             kept: Vec::new(),
@@ -140,7 +138,7 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
             if !(0..num_ranks).any(|rank| reaches(ranks, rank, overdue, compute)) {
                 break;
             }
-            self.queue.take_head(from, &mut self.context);
+            self.queue.take_head(from);
             self.walk_index
                 .insert(candidate.request_id, self.walk_index.len() as u64);
             let target = if let Some((rank, _)) = pinned {
@@ -184,14 +182,13 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
 
     /// The shared queue's head, ranked by the most any rank could reuse.
     fn peek(&mut self, kv_store: &KvCacheStore) -> Option<(AdmissionCandidate, Queued)> {
-        self.queue
-            .peek_head(QueueAccess::All, &mut self.context, &mut |candidate| {
-                most_reusable_prefix_tokens(
-                    kv_store,
-                    candidate.fresh_prompt_tokens,
-                    candidate.session_input,
-                )
-            })
+        self.queue.peek_head(QueueAccess::All, &mut |candidate| {
+            most_reusable_prefix_tokens(
+                kv_store,
+                candidate.fresh_prompt_tokens,
+                candidate.session_input,
+            )
+        })
     }
 
     /// Landed reads rejoin the shared queue at their place in the order,
@@ -209,8 +206,7 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
                 .core
                 .arrival_time;
             self.pinned.insert(candidate.request_id, (rank, compute));
-            self.queue
-                .reinsert(candidate, arrival, now, &mut self.context);
+            self.queue.reinsert(candidate, arrival, now);
         }
     }
 
@@ -246,7 +242,7 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
             |plan: &TierReadPlan| read_wait.is_some_and(|wait| wait.exceeded(plan.queue_wait));
         let mut kept = Vec::new();
         while let Some((candidate, from)) = self.peek(kv_store) {
-            self.queue.take_head(from, &mut self.context);
+            self.queue.take_head(from);
             kept.push((from, candidate));
             if self.pinned.contains_key(&candidate.request_id) {
                 continue;
@@ -307,7 +303,7 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
             }
         }
         for (from, candidate) in kept.into_iter().rev() {
-            self.queue.return_head(candidate, from, &mut self.context);
+            self.queue.return_head(candidate, from);
         }
     }
 
@@ -323,7 +319,7 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
         unadmitted
             .sort_by_key(|(_, candidate)| self.walk_index.get(&candidate.request_id).copied());
         for (from, candidate) in unadmitted.into_iter().rev() {
-            self.queue.return_head(candidate, from, &mut self.context);
+            self.queue.return_head(candidate, from);
         }
         self.walk_index.clear();
     }

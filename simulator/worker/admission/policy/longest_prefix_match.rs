@@ -82,9 +82,7 @@ impl LongestPrefixMatch {
 }
 
 impl PendingOrderPolicy for LongestPrefixMatch {
-    type Context = ();
-
-    fn push(&mut self, candidate: AdmissionCandidate, _context: &mut Self::Context) {
+    fn push(&mut self, candidate: AdmissionCandidate) {
         self.queued_kv_tokens += candidate.queued_kv_tokens();
         self.queued_prompt_tokens += u64::from(candidate.fresh_prompt_tokens);
         self.queue.push(MostPrefixMatched {
@@ -114,7 +112,7 @@ impl PendingOrderPolicy for LongestPrefixMatch {
         self.queue.peek().map(|entry| entry.candidate)
     }
 
-    fn pop(&mut self, _context: &mut Self::Context) -> Option<AdmissionCandidate> {
+    fn pop(&mut self) -> Option<AdmissionCandidate> {
         let candidate = self.queue.pop()?.candidate;
         self.queued_kv_tokens -= candidate.queued_kv_tokens();
         self.queued_prompt_tokens -= u64::from(candidate.fresh_prompt_tokens);
@@ -226,8 +224,8 @@ mod tests {
         // Request 1 declares the largest prefix but holds none of it; request 2
         // declares less and holds all of it. Ranking on `declared` would put 1
         // first and recompute 100k tokens.
-        policy.push(candidate(1, 0, 10, 100_000, 0), &mut ());
-        policy.push(candidate(2, 1, 20, 40_000, 40_000), &mut ());
+        policy.push(candidate(1, 0, 10, 100_000, 0));
+        policy.push(candidate(2, 1, 20, 40_000, 40_000));
 
         assert_eq!(policy.peek().expect("a head").request_id, RequestId(2));
     }
@@ -235,12 +233,15 @@ mod tests {
     #[test]
     fn an_intact_head_costs_one_lookup_regardless_of_queue_depth() {
         let mut policy = LongestPrefixMatch::new();
-        policy.push(candidate(1, 0, 10, 90_000, 90_000), &mut ());
+        policy.push(candidate(1, 0, 10, 90_000, 90_000));
         for index in 1..64u32 {
-            policy.push(
-                candidate(index + 1, u64::from(index) + 1, 20 + index, 1_000, 1_000),
-                &mut (),
-            );
+            policy.push(candidate(
+                index + 1,
+                u64::from(index) + 1,
+                20 + index,
+                1_000,
+                1_000,
+            ));
         }
 
         let mut cache = resident(&[(10, 90_000)]);
@@ -255,8 +256,8 @@ mod tests {
     #[test]
     fn eviction_while_queued_demotes_the_head_and_promotes_the_next_best() {
         let mut policy = LongestPrefixMatch::new();
-        policy.push(candidate(1, 0, 10, 90_000, 90_000), &mut ());
-        policy.push(candidate(2, 1, 20, 50_000, 50_000), &mut ());
+        policy.push(candidate(1, 0, 10, 90_000, 90_000));
+        policy.push(candidate(2, 1, 20, 50_000, 50_000));
         assert_eq!(policy.peek().expect("a head").request_id, RequestId(1));
 
         // Session 10 is evicted while both requests are still queued, so the
@@ -272,8 +273,8 @@ mod tests {
     #[test]
     fn equal_matches_fall_back_to_arrival_order() {
         let mut policy = LongestPrefixMatch::new();
-        policy.push(candidate(7, 5, 10, 30_000, 30_000), &mut ());
-        policy.push(candidate(3, 2, 20, 30_000, 30_000), &mut ());
+        policy.push(candidate(7, 5, 10, 30_000, 30_000));
+        policy.push(candidate(3, 2, 20, 30_000, 30_000));
 
         let mut cache = resident(&[(10, 30_000), (20, 30_000)]);
         policy.refresh_head(&mut |c| cache.score(c));
@@ -285,8 +286,8 @@ mod tests {
     fn removing_a_queued_request_releases_its_queued_kv_tokens() {
         let mut policy = LongestPrefixMatch::new();
         let first = candidate(1, 0, 10, 90_000, 90_000);
-        policy.push(first, &mut ());
-        policy.push(candidate(2, 1, 20, 50_000, 50_000), &mut ());
+        policy.push(first);
+        policy.push(candidate(2, 1, 20, 50_000, 50_000));
         let total = policy.queued_kv_tokens();
 
         let removed = policy.remove(RequestId(1)).expect("request 1 was queued");

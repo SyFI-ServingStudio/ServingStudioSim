@@ -2,7 +2,7 @@
 //! admission, a chunk, the first token, retraction. Plain functions; the
 //! worker that calls them decides when.
 
-use common::{PdStage, RequestId, RequestRecord, SessionInput, Time, UnifiedStage};
+use common::{AfdStage, PdStage, RequestId, RequestRecord, SessionInput, Time, UnifiedStage};
 use crate::worker::config::DecodeRetractionPolicy;
 use crate::worker::kv::{KvCacheStore, ResolvedPrefillContext};
 use crate::worker::shared::context::WorkerContext;
@@ -38,6 +38,13 @@ impl LifecycleStages {
         prefill: PdStage::Prefill as u16,
         decode: PdStage::Decode as u16,
         done: PdStage::Done as u16,
+    };
+    /// The attention pool of an AFD deployment.
+    pub(crate) const AFD: Self = Self {
+        pending: AfdStage::Pending as u16,
+        prefill: AfdStage::Prefill as u16,
+        decode: AfdStage::Decode as u16,
+        done: AfdStage::Done as u16,
     };
 }
 
@@ -124,9 +131,7 @@ pub(in crate::worker) fn queue_new_request(
         session.session_start_or(arrival_time),
         kv_store.reusable_prefix_tokens(rank as u16, definition.prompt_tokens, session),
     );
-    ranks[rank]
-        .queue
-        .push_arrived(candidate, arrival_time, &mut ());
+    ranks[rank].queue.push_arrived(candidate, arrival_time);
 }
 
 /// Each rank's prefill budget: what its decodes, at `decode_tokens` each,
@@ -351,7 +356,7 @@ fn requeue_retracted(
         kv_store.resident_prefix_tokens(input_tokens, definition.session),
     );
     match retraction_policy {
-        DecodeRetractionPolicy::Length => queue.push(candidate, &mut ()),
-        DecodeRetractionPolicy::Fcfs => queue.push_front(candidate, &mut ()),
+        DecodeRetractionPolicy::Length => queue.push(candidate),
+        DecodeRetractionPolicy::Fcfs => queue.push_front(candidate),
     }
 }

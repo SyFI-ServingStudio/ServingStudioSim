@@ -18,12 +18,13 @@ use crate::worker::kv::{BalancedRetention, RetainedScale, StageHandoffBytes};
 use crate::worker::shared::back_stash::{back_window, BackProbe, BackStash};
 use crate::worker::types::WorkerConfig;
 use crate::worker::workers::iter_build_essentials::{
-    prompt_queue, started_order, kv_cache_store_with_retained_scale, prefill_chunk_end_quantum,
-    prepare_iter_build_essentials, resolve_kv_accounting, with_host_tiers,
+    prompt_queue, rank_prompts, started_order, kv_cache_store_with_retained_scale,
+    prefill_chunk_end_quantum, prepare_iter_build_essentials, resolve_kv_accounting,
+    with_host_tiers,
 };
 
 use super::pipeline_head_worker::{PipelineHeadWorker, PipelineLayout};
-use super::{register_rank_send_groups, PipelineHead};
+use super::register_rank_send_groups;
 
 /// `stage_model` is stage 0's layers. A stage runs on the model's
 /// `gpus_per_replica` GPUs in `num_attn_dp_groups` attention-DP ranks; the head
@@ -63,7 +64,7 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
     gpu_name: &str,
     cluster: SharedGpuCluster,
     back_probe: Option<BackProbe>,
-) -> PipelineHead<M> {
+) -> PipelineHeadWorker<M> {
     let max_batch_tokens = config
         .max_batch_tokens
         .expect("pipeline head requires max_batch_tokens");
@@ -156,7 +157,7 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
             "late binding does not combine with back batching or balanced retention"
         );
         let mut planner =
-            SharedQueue::new(prompt_queue(&config), (), partitions, sizing, started_order);
+            SharedQueue::new(prompt_queue(&config), partitions, sizing, started_order);
         if config.dp_even_rank_split {
             let PrefillSplit::Even { min_tokens } = config.microbatch_budget.split else {
                 panic!("the even rank split takes its floor from the even pipeline split");
@@ -166,9 +167,7 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
         Box::new(planner)
     } else {
         let mut planner = PerRankQueues::new(
-            (0..partitions)
-                .map(|_| (prompt_queue(&config), ()))
-                .collect(),
+            rank_prompts(&config, partitions),
             sizing,
             started_order,
             LoadBalance::for_dp(partitions, config.dp_placement),

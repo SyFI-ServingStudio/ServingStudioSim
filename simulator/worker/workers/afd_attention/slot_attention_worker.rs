@@ -1,74 +1,32 @@
-//! `SlotAttentionWorker<A, E>` — production AFD-attention shell.
+//! `SlotAttentionWorker<M>` — the attention side of an AFD deployment.
 //!
-//! The shell owns L6 message dispatch and combines a fresh-request admission
-//! ingress with the family-private `AttentionSlotPipeline`. The injected policy
-//! owns pending membership/order; admission owns the KV gate; the pipeline owns
-//! slot cadence and communication; `K` owns all reservation/resident KV facts;
-//! `E` owns attention inputs and cost evaluation.
-//! Completion remains FFN Terminal-owned: `Release` only drops this worker's KV.
+//! The worker owns L6 message dispatch and the queue of waiting requests, and
+//! admits every request that fits KV at each tick. `AttentionSlotPipeline` owns
+//! the slots, their KV and the exchange with the FFN pool. A request completes
+//! at the FFN pool's Terminal task: `Release` only drops this worker's KV.
 //!
 //! Reading order: type and construction → `IterWorker` message dispatch → message
-//! handlers → tick integration → placement/status helpers.
+//! handlers → tick → admission.
 
 use common::{RequestId, Time, WorkerId};
-use crate::worker::admission::{
-    FreshRequestSlotAdmission, SessionStartOrder, SlotPipelineAdmission,
-};
-use crate::worker::execution::{AttentionLayerExecution, AttentionLayerExecutionAdapter};
+use contract::AttnLayerwiseModel;
+use crate::worker::admission::request_steps::{new_candidate, record_admission, LifecycleStages};
+use crate::worker::admission::{EnqueueSequence, PendingOrderPolicy, SessionStartOrder};
 use crate::worker::iter_worker::{AfdAttnWorker, IterWorker};
-use crate::worker::kv::KvCacheStore;
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{AttnWorkerEvent, AttnWorkerMsg, WorkerStatus};
 
 use super::attention_slot_pipeline::AttentionSlotPipeline;
 
-pub struct SlotAttentionWorker<A, E>
-where
-    A: SlotPipelineAdmission,
-    E: AttentionLayerExecution,
-{
-    context: WorkerContext,
-    admission: A,
-    pipeline: AttentionSlotPipeline<E>,
+pub struct SlotAttentionWorker<M: AttnLayerwiseModel> {
+    pub(super) context: WorkerContext,
+    /// Requests waiting for KV, the earliest session first.
+    pub(super) queue: SessionStartOrder,
+    pub(super) enqueue_sequence: EnqueueSequence,
+    pub(super) pipeline: AttentionSlotPipeline<M>,
 }
 
-/// Compatibility name retained at the L6 controller surface.
-pub type DisaggAttnWorker<M> = SlotAttentionWorker<
-    FreshRequestSlotAdmission<SessionStartOrder>,
-    AttentionLayerExecutionAdapter<M>,
->;
-
-impl<A, E> SlotAttentionWorker<A, E>
-where
-    A: SlotPipelineAdmission,
-    E: AttentionLayerExecution,
-{
-    pub(super) fn from_components(
-        context: WorkerContext,
-        kv_store: KvCacheStore,
-        admission: A,
-        execution: E,
-        cluster: crate::worker::gpu_cluster::SharedGpuCluster,
-        receive_group_id: u16,
-    ) -> Self {
-        Self {
-            context,
-            admission,
-            pipeline: AttentionSlotPipeline::from_components(
-                kv_store,
-                execution,
-                cluster,
-                receive_group_id,
-            ),
-        }
-    }
-}
-
-impl<A, E> IterWorker for SlotAttentionWorker<A, E>
-where
-    A: SlotPipelineAdmission,
-    E: AttentionLayerExecution,
-{
+impl<M: AttnLayerwiseModel> IterWorker for SlotAttentionWorker<M> {
     type Msg = AttnWorkerMsg;
     type Event = AttnWorkerEvent;
 
@@ -98,36 +56,38 @@ where
 
     fn status(&self) -> WorkerStatus {
         WorkerStatus {
-            queued_requests: self.admission.queued_requests(),
+            queued_requests: self.queue.len() as u32,
             active_requests: self.pipeline.active_slot_count(),
         }
     }
 }
 
-impl<A, E> AfdAttnWorker for SlotAttentionWorker<A, E>
-where
-    A: SlotPipelineAdmission,
-    E: AttentionLayerExecution,
-{
+impl<M: AttnLayerwiseModel> AfdAttnWorker for SlotAttentionWorker<M> {
     fn estimated_peak_kv(&self) -> u64 {
-        self.pipeline.estimated_peak_kv() + self.admission.queued_kv_tokens()
+        self.pipeline.estimated_peak_kv() + self.queue.queued_kv_tokens()
     }
 }
 
-impl<A, E> SlotAttentionWorker<A, E>
-where
-    A: SlotPipelineAdmission,
-    E: AttentionLayerExecution,
-{
+impl<M: AttnLayerwiseModel> SlotAttentionWorker<M> {
     fn on_msg_admit(&mut self, request: RequestId) {
-        self.admission
-            .enqueue_fresh_request(self.pipeline.kv(), request, &self.context);
+        debug_assert!(
+            !self.queue.contains(request),
+            "AFD admits a request once; {request:?} is already queued"
+        );
+        let candidate = new_candidate(
+            &mut self.enqueue_sequence,
+            self.pipeline.kv(),
+            &self.context,
+            request,
+            LifecycleStages::AFD.pending,
+        );
+        self.queue.push(candidate);
     }
 
     fn on_msg_release(&mut self, request: RequestId, now: Time) {
         if !self.pipeline.release_slotted_request(request, now) {
             debug_assert!(
-                !self.admission.cancel_pending(request),
+                !self.queue.contains(request),
                 "a pending AFD request cannot complete before slot placement"
             );
         }
@@ -149,18 +109,48 @@ where
     }
 
     fn tick_inner(&mut self, now: Time, events: &mut Vec<AttnWorkerEvent>) -> Option<Time> {
-        if self.admission.queued_requests() == 0 && !self.pipeline.has_pending_slot_work() {
+        if self.queue.is_empty() && !self.pipeline.has_pending_slot_work() {
             return None;
         }
 
-        let admitted =
-            self.admission
-                .reserve_fitting_requests(self.pipeline.kv_mut(), &self.context, now);
-        for &request in admitted {
-            self.pipeline.place_request(request);
-        }
+        self.admit_fitting(now);
         self.pipeline.drive_slots(&self.context, now, events);
         self.pipeline.next_wakeup(now)
+    }
+
+    /// Give each queued request that fits KV its whole footprint and a slot,
+    /// in queue order, until one does not fit.
+    fn admit_fitting(&mut self, now: Time) {
+        while let Some(candidate) = self.queue.peek() {
+            if candidate.remaining_output_tokens == 0 {
+                self.queue.pop();
+                continue;
+            }
+            let kv_store = self.pipeline.kv_mut();
+            let resolved = kv_store.preview_prefill_context(
+                0,
+                candidate.fresh_prompt_tokens,
+                candidate.session_input,
+            );
+            let footprint = kv_store.footprint(
+                candidate.request_id,
+                resolved.post_prefill_context_tokens(),
+                candidate.remaining_output_tokens,
+            );
+            if !kv_store.fits(0, &footprint) {
+                break;
+            }
+            self.queue.pop();
+            kv_store.reserve_prefill_context(candidate.request_id, 0, resolved, footprint, now);
+            record_admission(
+                &self.context,
+                candidate,
+                resolved,
+                LifecycleStages::AFD,
+                now,
+            );
+            self.pipeline.place_request(candidate.request_id);
+        }
     }
 }
 
@@ -172,39 +162,15 @@ mod tests {
     use super::*;
     use common::{PoolId, SharedRequests};
     use crate::test_helpers::{prefilled_store, shared_with, test_cluster, FakeAttn};
-    use crate::worker::admission::{FifoOrder, ShortestJobFirst};
     use crate::worker::build_afd_attention_worker;
     use crate::worker::gpu_cluster::SharedGpuCluster;
     use crate::worker::types::WorkerConfig;
-
-    fn assert_afd_attn_worker<W>()
-    where
-        W: AfdAttnWorker,
-        W::Msg: From<AttnWorkerMsg>,
-    {
-    }
-
-    #[test]
-    fn pending_policy_is_a_composition_axis_for_afd_admission() {
-        assert_afd_attn_worker::<
-            SlotAttentionWorker<
-                FreshRequestSlotAdmission<FifoOrder>,
-                AttentionLayerExecutionAdapter<FakeAttn>,
-            >,
-        >();
-        assert_afd_attn_worker::<
-            SlotAttentionWorker<
-                FreshRequestSlotAdmission<ShortestJobFirst>,
-                AttentionLayerExecutionAdapter<FakeAttn>,
-            >,
-        >();
-    }
 
     fn worker_with_config(
         store: SharedRequests,
         cluster: SharedGpuCluster,
         config: WorkerConfig,
-    ) -> DisaggAttnWorker<FakeAttn> {
+    ) -> SlotAttentionWorker<FakeAttn> {
         build_afd_attention_worker(
             WorkerId(0),
             Arc::new(FakeAttn { ms: 1.0, layers: 2 }),
@@ -218,7 +184,7 @@ mod tests {
         )
     }
 
-    fn worker(store: SharedRequests, cluster: SharedGpuCluster) -> DisaggAttnWorker<FakeAttn> {
+    fn worker(store: SharedRequests, cluster: SharedGpuCluster) -> SlotAttentionWorker<FakeAttn> {
         worker_with_config(store, cluster, WorkerConfig::default())
     }
 
@@ -229,7 +195,7 @@ mod tests {
     }
 
     fn run_iteration(
-        worker: &mut DisaggAttnWorker<FakeAttn>,
+        worker: &mut SlotAttentionWorker<FakeAttn>,
         slot: u8,
         sender_group_id: u16,
         events: &mut Vec<AttnWorkerEvent>,

@@ -1,5 +1,5 @@
 //! `afd_ffn_pool` — the ffn half of the AFD flow (L6a, ref `FfnScheduler`'s
-//! worker-driving half). A thin pool over the [`DisaggFfnWorker`](crate::worker::DisaggFfnWorker)s:
+//! worker-driving half). A thin pool over the [`BufferedFfnWorker`](crate::worker::BufferedFfnWorker)s:
 //! the **attn** controller already did the cross-attn aggregation (it holds the
 //! per-layer flush barrier), so this pool just routes each pre-composed
 //! [`FfnTask`] to a worker, ticks the workers, and surfaces their
@@ -20,7 +20,7 @@
 use common::{PoolId, SharedRequests, Time};
 use contract::FfnLayerwiseModel;
 use crate::worker::{
-    build_afd_ffn_worker, AfdFfnWorker, DisaggFfnWorker, FfnTask, FfnWorkerEvent, FfnWorkerMsg,
+    build_afd_ffn_worker, AfdFfnWorker, BufferedFfnWorker, FfnTask, FfnWorkerEvent, FfnWorkerMsg,
     SharedGpuCluster, WorkerConfig,
 };
 
@@ -37,7 +37,7 @@ pub struct AfdFfnPoolController<W: AfdFfnWorker> {
     rr_next: usize,
 }
 
-impl<M: FfnLayerwiseModel> AfdFfnPoolController<DisaggFfnWorker<M>> {
+impl<M: FfnLayerwiseModel> AfdFfnPoolController<BufferedFfnWorker<M>> {
     // ── Construction ──────────────────────────────────────────────────────────
     /// Build the ffn pool's `num_workers` workers, each handed the shared `cluster`
     /// so it self-registers its GPU block + comm group, plus the run's `cost_log_dir`
@@ -55,7 +55,7 @@ impl<M: FfnLayerwiseModel> AfdFfnPoolController<DisaggFfnWorker<M>> {
         cost_log_dir: Option<std::path::PathBuf>,
     ) -> Self {
         assert!(num_workers > 0, "afd ffn pool needs at least one worker");
-        let workers: Vec<DisaggFfnWorker<M>> = (0..num_workers)
+        let workers: Vec<BufferedFfnWorker<M>> = (0..num_workers)
             .map(|i| {
                 build_afd_ffn_worker(
                     common::WorkerId(i),
@@ -126,7 +126,7 @@ mod tests {
     use crate::worker::{FfnTaskKind, FfnWorkerEvent};
     use std::sync::Arc;
 
-    fn pool(store: SharedRequests) -> AfdFfnPoolController<DisaggFfnWorker<FakeFfn>> {
+    fn pool(store: SharedRequests) -> AfdFfnPoolController<BufferedFfnWorker<FakeFfn>> {
         AfdFfnPoolController::new(
             1,
             Arc::new(FakeFfn { ms: 1.0, layers: 2 }),

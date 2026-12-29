@@ -1,4 +1,4 @@
-//! `PipelineStageWorker<E>` — a follower stage (1..N-1) of a pipeline replica.
+//! `PipelineStageWorker<M>` — a follower stage (1..N-1) of a pipeline replica.
 //!
 //! Owns: this stage's activation pull and compute timelines. Does not own: KV,
 //! admission, or request state (the head owns them), or routing (L6). It stamps
@@ -25,7 +25,8 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use common::{Time, WorkerId};
-use crate::worker::execution::PipelineStageExecution;
+use contract::IterwiseUnifiedModel;
+use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::{SharedGpuCluster, TransferId};
 use crate::worker::iter_worker::IterWorker;
 use crate::worker::shared::context::WorkerContext;
@@ -38,9 +39,9 @@ struct ScheduledMicrobatch {
     compute_end: Time,
 }
 
-pub struct PipelineStageWorker<E: PipelineStageExecution> {
+pub struct PipelineStageWorker<M: IterwiseUnifiedModel> {
     context: WorkerContext,
-    execution: E,
+    execution: UnifiedIterExecution<M>,
     cluster: SharedGpuCluster,
     communication_group_id: u16,
     /// Per rank, where its handed-off contexts are sent from.
@@ -54,10 +55,10 @@ pub struct PipelineStageWorker<E: PipelineStageExecution> {
     last_compute_end: Time,
 }
 
-impl<E: PipelineStageExecution> PipelineStageWorker<E> {
+impl<M: IterwiseUnifiedModel> PipelineStageWorker<M> {
     pub(super) fn from_components(
         context: WorkerContext,
-        execution: E,
+        execution: UnifiedIterExecution<M>,
         cluster: SharedGpuCluster,
         communication_group_id: u16,
     ) -> Self {
@@ -90,7 +91,7 @@ impl<E: PipelineStageExecution> PipelineStageWorker<E> {
     }
 }
 
-impl<E: PipelineStageExecution> IterWorker for PipelineStageWorker<E> {
+impl<M: IterwiseUnifiedModel> IterWorker for PipelineStageWorker<M> {
     type Msg = PipelineStageMsg;
     type Event = PipelineStageEvent;
 
@@ -118,7 +119,7 @@ impl<E: PipelineStageExecution> IterWorker for PipelineStageWorker<E> {
     }
 }
 
-impl<E: PipelineStageExecution> PipelineStageWorker<E> {
+impl<M: IterwiseUnifiedModel> PipelineStageWorker<M> {
     fn on_msg_microbatch(&mut self, microbatch: PipelineMicrobatch) {
         self.incoming.push_back(microbatch);
     }
@@ -190,9 +191,9 @@ impl<E: PipelineStageExecution> PipelineStageWorker<E> {
         landed: Time,
     ) -> ScheduledMicrobatch {
         let compute_start = landed.max(self.last_compute_end);
-        let cost = self
-            .execution
-            .evaluate_stage(&microbatch.input, microbatch.id, compute_start);
+        let cost =
+            self.execution
+                .evaluate_iteration(&microbatch.input, microbatch.id, compute_start);
         self.last_compute_start = compute_start;
         self.last_compute_end = compute_start + cost;
         ScheduledMicrobatch {
@@ -212,16 +213,16 @@ mod tests {
     use contract::{ArchGroupInput, UnifiedArchInput};
     use crate::test_helpers::{shared_with, test_cluster, FakeModel};
     use crate::worker::types::WorkerConfig;
-    use crate::worker::workers::pipeline::{build_pipeline_stage_worker, PipelineStage};
+    use crate::worker::workers::pipeline::{build_pipeline_stage_worker, PipelineStageWorker};
 
     fn assert_iter_worker<W: IterWorker>() {}
 
     #[test]
     fn the_follower_recipe_is_an_iter_worker() {
-        assert_iter_worker::<PipelineStage<FakeModel>>();
+        assert_iter_worker::<PipelineStageWorker<FakeModel>>();
     }
 
-    fn stage(cluster: SharedGpuCluster) -> PipelineStage<FakeModel> {
+    fn stage(cluster: SharedGpuCluster) -> PipelineStageWorker<FakeModel> {
         build_pipeline_stage_worker(
             WorkerId(1),
             "stage",

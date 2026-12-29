@@ -4,7 +4,6 @@
 //! microbatch, not for each rank as the single-worker `prefill_first` makes it.
 
 use crate::worker::kv::KvCacheStore;
-use crate::worker::admission::PendingOrderPolicy;
 use crate::worker::shared::advance_scope::PartitionId;
 use crate::worker::shared::context::WorkerContext;
 use common::Time;
@@ -17,10 +16,7 @@ fn any_prefill(kv_store: &KvCacheStore) -> bool {
     (0..kv_store.num_partitions() as PartitionId).any(|rank| kv_store.has_prefill_admit(rank))
 }
 
-impl<P> MicrobatchPlanner for BatchPrefillFirst<PerRankQueues<P>>
-where
-    P: PendingOrderPolicy,
-{
+impl MicrobatchPlanner for BatchPrefillFirst<PerRankQueues> {
     fn accept(&mut self, kv_store: &KvCacheStore, arrival: Arrival) {
         self.0.accept(kv_store, arrival);
     }
@@ -50,10 +46,7 @@ where
     }
 }
 
-impl<P> MicrobatchPlanner for BatchPrefillFirst<SharedQueue<P>>
-where
-    P: PendingOrderPolicy,
-{
+impl MicrobatchPlanner for BatchPrefillFirst<SharedQueue> {
     fn accept(&mut self, kv_store: &KvCacheStore, arrival: Arrival) {
         self.0.accept(kv_store, arrival);
     }

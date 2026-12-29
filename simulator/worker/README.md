@@ -40,16 +40,14 @@ different timelines and should not be hidden behind one giant FSM abstraction.
 | `speculative` as a `pd` decode pool (`build_pd_speculative_decode_worker`) | as `speculative` | the same flow, and `Handoffs` for the requests it takes over | `SpeculativeIterExecution` | `PdSpeculativeDecodeWorker` |
 | `pd_prefill` | `KvCacheStore` with held-KV ledger | own flow: one `PendingOrder` queue, one prompt per iteration, held until the decode pulls it | `UnifiedIterExecution` | `PdPrefillWorker` |
 | `pd_decode` | `KvCacheStore` less the reserved pull budget, no prefix tier | thin inline landed-request ingress | `UnifiedIterExecution` | `PullDecodeWorker` |
-| `disagg_attn` | `KvCacheStore` | `FreshRequestSlotAdmission<SessionStartOrder>` | `AttentionLayerExecutionAdapter` | `SlotAttentionWorker` + private `AttentionSlotPipeline` |
-| `disagg_ffn` | none | none; L6 sends complete tasks | `FfnSectionExecutionAdapter` | `BufferedFfnWorker` |
-| `pipeline_chunked_prefill`, stage 0 | `KvCacheStore`, one partition per attention-DP rank, sized by the most constrained stage's `KvCacheLayout`, optional host DRAM/SSD tiers; as a `pd` prefill pool, the held-KV ledger | `PipelineAdmission`: `PipelineLifecycle` (as a `pd` prefill pool, with a `PdHandoff` completion rule) and a `MicrobatchPlanner`, `PerRankQueues<PendingOrder>` or `SharedQueue<PendingOrder>` | `UnifiedIterExecution` | `PipelineHeadWorker` |
-| `pipeline_chunked_prefill`, stages 1..N-1 | none | none; L6 hands over microbatches | `UnifiedIterExecution` (as `PipelineStageExecution`) | `PipelineStageWorker` |
+| `disagg_attn` | `KvCacheStore` | own flow: one `SessionStartOrder` queue, each request that fits KV gets a slot | `AttentionLayerExecution` | `SlotAttentionWorker` + private `AttentionSlotPipeline` |
+| `disagg_ffn` | none | none; L6 sends complete tasks | `FfnTaskExecution` | `BufferedFfnWorker` |
+| `pipeline_chunked_prefill`, stage 0 | `KvCacheStore`, one partition per attention-DP rank, sized by the most constrained stage's `KvCacheLayout`, optional host DRAM/SSD tiers; as a `pd` prefill pool, the held-KV ledger | `PipelineAdmission`: `PipelineLifecycle` (as a `pd` prefill pool, with a `PdHandoff` completion rule) and a `MicrobatchPlanner`, `PerRankQueues` or `SharedQueue` | `UnifiedIterExecution` | `PipelineHeadWorker` |
+| `pipeline_chunked_prefill`, stages 1..N-1 | none | none; L6 hands over microbatches | `UnifiedIterExecution` | `PipelineStageWorker` |
 
 Hybrid models (sliding-window, recurrent, or compressed state: Inkling,
 Qwen3.6, GLM-5.3-Flash, DeepSeek-V4) use the same selectors and recipes; only
 their `KvCacheLayout` differs.
-
-Aliases such as `DisaggAttnWorker<M>` name these concrete generic compositions. They are not wrapper runtimes.
 
 ## L6-facing surface
 
@@ -239,14 +237,11 @@ store is dropped and rewritten after the run. Rules:
 ## Admission axis
 
 Admission owns lifecycle gates, not pending membership, KV arithmetic, or model
-input. Its `PendingOrderPolicy` type parameter owns the pending set and exposes
-one stable head through `peek`/`pop`:
+input. A `PendingOrderPolicy` owns the pending set and exposes one stable head
+through `peek`/`pop`.
 
-- `FreshRequestSlotAdmission<P>` implements AFD's two-level admission: enqueue
-  into `P` first, then reserve fitting heads and hand them to the slot shell.
-
-`WholePromptWorker`, `PdPrefillWorker` and `ChunkedPrefillWorker` compose no
-admission or shell: each file is a whole flow, from a request's arrival to its
+`WholePromptWorker`, `PdPrefillWorker`, `ChunkedPrefillWorker` and
+`SlotAttentionWorker` compose no admission or shell: each file is a whole flow, from a request's arrival to its
 release. They call the same functions (`admission/request_steps.rs`, `placement.rs`, `bounded_future.rs`,
 `fresh_reads.rs`) on the same `KvCacheStore`.
 
@@ -316,12 +311,12 @@ Execution owns the model, reusable input buffer shape, and `CostBuffers`:
   width price that rare ragged row on their prefill (varlen) path, which is
   also how vLLM leaves the uniform-decode graph. The mixed-iteration token
   budget still reserves the full width for it.
-- `AttentionLayerExecutionAdapter` builds one slot's `AttnArchInput` and costs
+- `AttentionLayerExecution` builds one slot's `AttnArchInput` and costs
   one attention layer.
-- `FfnSectionExecutionAdapter` splits token counts across FFN DP groups and
+- `FfnTaskExecution` splits token counts across FFN DP groups and
   costs Bootstrap/Bridge/Terminal sections.
 
-The shell treats `E::Input` as opaque. Transfer submission stays in the shell
+Transfer submission stays in the shell
 because it is part of cadence overlap, not model math.
 
 ## Production cadence families

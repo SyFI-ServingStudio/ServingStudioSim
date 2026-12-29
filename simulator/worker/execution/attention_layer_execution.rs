@@ -6,37 +6,32 @@ use std::sync::Arc;
 use common::{RequestId, SharedRequests, Time};
 use contract::{ArchGroupInput, AttnArchInput, AttnLayerwiseModel};
 use crate::worker::cost_buffers::CostBuffers;
-use crate::worker::execution::AttentionLayerExecution;
 use crate::worker::shared::advance_scope::AdvanceScope;
 
-pub struct AttentionLayerExecutionAdapter<M: AttnLayerwiseModel> {
+pub struct AttentionLayerExecution<M: AttnLayerwiseModel> {
     model: Arc<M>,
     cost: CostBuffers,
 }
 
-impl<M: AttnLayerwiseModel> AttentionLayerExecutionAdapter<M> {
+impl<M: AttnLayerwiseModel> AttentionLayerExecution<M> {
     pub(crate) fn new(model: Arc<M>, cost: CostBuffers) -> Self {
         Self { model, cost }
     }
-}
 
-impl<M: AttnLayerwiseModel> AttentionLayerExecution for AttentionLayerExecutionAdapter<M> {
-    type Input = AttnArchInput;
-
-    fn num_layers(&self) -> u16 {
+    pub(crate) fn num_layers(&self) -> u16 {
         self.model.num_layers() as u16
     }
 
-    fn attn_to_ffn_bytes_per_token(&self) -> u64 {
+    pub(crate) fn attn_to_ffn_bytes_per_token(&self) -> u64 {
         self.model.attn_to_ffn_bytes_per_token()
     }
 
-    fn build_slot_input(
+    pub(crate) fn build_slot_input(
         &self,
         scope: AdvanceScope<'_>,
         kv_store: &KvCacheStore,
         _requests: &SharedRequests,
-        output: &mut Self::Input,
+        output: &mut AttnArchInput,
     ) -> u64 {
         let request_ids: &[RequestId] = match scope {
             AdvanceScope::RequestSubset { request_ids, .. } => request_ids,
@@ -73,11 +68,11 @@ impl<M: AttnLayerwiseModel> AttentionLayerExecution for AttentionLayerExecutionA
         group.batch_tokens as u64
     }
 
-    fn evaluate_attention_layer(
+    pub(crate) fn evaluate_attention_layer(
         &mut self,
         layer: u16,
         slot: u8,
-        input: &Self::Input,
+        input: &AttnArchInput,
         iteration: u64,
         now: Time,
     ) -> Time {
