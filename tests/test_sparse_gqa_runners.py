@@ -7,12 +7,16 @@ import torch
 
 from profiling.db.args import DType
 from profiling.db.registry import find_kernel_profiler_spec
-from profiling.runners.attention.block_sparse_gqa_prefill_flashinfer import request_rows
+from profiling.runners.attention.block_sparse_gqa_prefill_flashinfer import (
+    recorded_block_selection,
+    request_rows,
+)
 from profiling.runners.attention.sparse_selection import (
     packed_token_ids,
     random_group_selection,
     selected_tokens,
 )
+from profiling.runners.exceptions import ProfilerNotImplemented
 
 
 @pytest.mark.parametrize("position", [0, 2, 3, 8, 30])
@@ -41,6 +45,26 @@ def test_prefill_rows_are_one_prompts_last_or_whole_prompts() -> None:
     assert request_rows(2048, 131072) == [(129024, 2048)]
     assert request_rows(64, 64) == [(0, 64)]
     assert request_rows(150, 64) == [(0, 64), (0, 64), (0, 22)]
+
+
+@pytest.mark.parametrize("context_len", [1, 64, 2048, 4096, 8192, 32768, 131072])
+def test_a_selection_is_recorded_for_every_row_the_grid_measures(context_len) -> None:
+    for num_rows in (1, 2048, 8192):
+        first, rows = request_rows(num_rows, context_len)[0]
+        positions = torch.arange(first, first + rows)
+        blocks = recorded_block_selection(torch, positions, 512, 4)
+        complete = (positions + 1) // 4
+        assert torch.equal((blocks >= 0).sum(1), complete.clamp(max=512))
+        assert bool((blocks.max(1).values < complete.clamp(min=1)).all())
+        held = blocks[:, 1:] >= 0
+        assert bool((blocks[:, 1:] > blocks[:, :-1])[held].all())
+
+
+def test_an_unrecorded_selection_is_not_measured() -> None:
+    with pytest.raises(ProfilerNotImplemented, match="position 60000"):
+        recorded_block_selection(torch, torch.tensor([60000]), 512, 4)
+    with pytest.raises(ProfilerNotImplemented, match="recorded for"):
+        recorded_block_selection(torch, torch.tensor([8000]), 256, 4)
 
 
 def test_flashinfer_backends_are_sm10x_only() -> None:

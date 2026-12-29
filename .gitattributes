@@ -14,3 +14,6 @@ presets/alignment/*/*popularity.json -diff linguist-generated=true
 # Recorded numbers of the arch deployments (tests/golden/arch/README.md).
 tests/golden/arch/**/*.json.zst binary linguist-generated=true
 tests/golden/arch/deployments.json -diff linguist-generated=true
+
+# Block ids a served model selected; the block-sparse prefill runner reads them.
+profiling/runners/attention/*_selection.npz.xz binary linguist-generated=true

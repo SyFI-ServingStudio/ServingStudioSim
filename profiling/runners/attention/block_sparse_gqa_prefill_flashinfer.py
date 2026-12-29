@@ -9,6 +9,10 @@ vLLM reserves.
 
 from __future__ import annotations
 
+import io
+import lzma
+from functools import cache
+from pathlib import Path
 from typing import Any
 
 from profiling.db.args import DType
@@ -23,18 +27,55 @@ _BACKEND = "block_sparse_gqa_prefill:flashinfer_prims_ts"
 # pool far larger than L2.
 _PAGE_SIZE = 1024
 _POOL_BYTES = 4 * 1024**3
+_SELECTION_FILE = Path(__file__).with_name("block_sparse_gqa_prefill_selection.npz.xz")
+_RECORDED_TOPK_AND_BLOCK = (512, 4)
+
+
+@cache
+def _recording() -> dict[int, Any]:
+    """First position -> ``[rows, blocks / 8]`` packed bits, a set bit per selected block."""
+    import numpy as np
+
+    with lzma.open(_SELECTION_FILE) as file:
+        arrays = np.load(io.BytesIO(file.read()))
+    return {int(first): arrays[first] for first in arrays.files}
 
 
 def recorded_block_selection(torch: Any, positions: Any, block_topk: int, block_size: int) -> Any:
-    """``[rows, block_topk]`` int32 block ids, ``-1`` padded, of rows at ``positions``.
+    """``[rows, block_topk]`` int32 block ids, ascending, ``-1`` padded, of rows at ``positions``.
 
     The kernel's time follows how many blocks the rows of a group share, so the
-    ids must come from an indexer that ran on real prompts.
+    ids are those a served model's indexer selected on a real prompt, recorded at
+    512 blocks of 4 tokens. A row's selection depends on the tokens before it
+    only, so one prompt gives the rows of every shorter context. A row that has
+    no more complete blocks than ``block_topk`` selects them all.
     """
-    raise ProfilerNotImplemented(
-        f"{_BACKEND}: no selection of real prompts is recorded, and the overlap of "
-        "neighbouring rows' blocks is unknown without one"
-    )
+    import numpy as np
+
+    wanted = positions.cpu().numpy()
+    ids = np.full((len(wanted), block_topk), -1, dtype=np.int32)
+    complete = (wanted + 1) // block_size
+    whole = complete <= block_topk
+    every_block = np.arange(block_topk, dtype=np.int32)
+    ids[whole] = np.where(every_block < complete[whole, None], every_block, -1)
+    if whole.all():
+        return torch.from_numpy(ids).to(positions.device)
+    if (block_topk, block_size) != _RECORDED_TOPK_AND_BLOCK:
+        raise ProfilerNotImplemented(
+            f"{_BACKEND}: selections are recorded for (block_topk, block_size) = "
+            f"{_RECORDED_TOPK_AND_BLOCK}, not {(block_topk, block_size)}"
+        )
+    found = whole.copy()
+    for first, packed in _recording().items():
+        rows = np.nonzero(~whole & (wanted >= first) & (wanted < first + len(packed)))[0]
+        selected = np.unpackbits(packed[wanted[rows] - first], axis=1).astype(bool)
+        ids[rows] = np.nonzero(selected)[1].reshape(len(rows), block_topk)
+        found[rows] = True
+    if not found.all():
+        raise ProfilerNotImplemented(
+            f"{_BACKEND}: no selection is recorded at position {int(wanted[~found][0])}"
+        )
+    return torch.from_numpy(ids).to(positions.device)
 
 
 def request_rows(num_rows: int, context_len: int) -> list[tuple[int, int]]:

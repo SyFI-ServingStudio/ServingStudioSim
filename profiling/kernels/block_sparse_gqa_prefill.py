@@ -71,8 +71,9 @@ DOC = KernelDoc(
         "partial tail block, the attention and the gate."
     ),
     caveats=(
-        "The time depends on how many blocks the rows of a group share. The selections "
-        "are recorded from a served model; without a recording the shape is not measured.",
+        "The time depends on how many blocks the rows of a group share. The selections are "
+        "one layer's on one real prompt, the closest to the mean over 12 layers and 4 prompts "
+        "in distinct blocks per 8 rows (0.94x to 1.10x of it over the recorded contexts).",
         "GB/s counts each row's K/V once, though a group reads a shared block once.",
     ),
     reference="profiling.runners.attention.sparse_gqa_paged_attention_reference",
