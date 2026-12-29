@@ -38,6 +38,7 @@ import atexit
 from types import SimpleNamespace
 from typing import Any
 
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
@@ -45,7 +46,6 @@ from profiling.runners.metrics import ComputeMetrics
 
 KIND = "engram_lookup"
 _BACKEND = f"{KIND}:vllm_triton"
-_KERNEL_NAME = "_engram_lookup_kernel"
 _HEAD_DIM = 256
 _QUANT_BLOCK = 32
 _RESIDENCIES = ("host_uva", "device")
@@ -288,7 +288,9 @@ def profile_engram_lookup_vllm_triton(
             cursor[0] = index + 1 if index + 1 < pool.shape[0] else 0
             lookup(pool[index], out)
 
-        time_ms = Timer.cupti(launch, kernel_name=_KERNEL_NAME)
+        # From 36,864 rows on, a call sorts the ids first: the sort's kernels, copy and fill
+        # are part of it.
+        time_ms = Timer.cupti(launch, copies=COUNT_COPIES)
         energy_j = Energy.perf(launch, per_iter_time_ms=time_ms)
     except torch.OutOfMemoryError as exc:
         _release_table()
