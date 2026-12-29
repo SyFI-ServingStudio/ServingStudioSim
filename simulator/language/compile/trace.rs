@@ -196,15 +196,16 @@ pub struct LaunchAudit {
 }
 
 thread_local! {
-    static AUDIT: RefCell<Option<LaunchAudit>> = const { RefCell::new(None) };
+    static AUDIT: RefCell<Option<(PerfApiBridge, LaunchAudit)>> = const { RefCell::new(None) };
 }
 
 /// Runs `run` and compares, in every program it evaluates with Inputs, the launches each slot states with the slot's price: their total
-/// time, and for a single launch the backend. Slow; for tests.
-pub fn audit_launches<Out>(run: impl FnOnce() -> Out) -> (Out, LaunchAudit) {
-    AUDIT.set(Some(LaunchAudit::default()));
-    let out = run();
-    (out, AUDIT.take().unwrap())
+/// time, and for a single launch the backend. `bridge` is the one the programs were built with: with other data, `fastest` keeps another
+/// candidate. Slow; for tests.
+pub fn audit_launches(bridge: &PerfApiBridge, run: impl FnOnce()) -> LaunchAudit {
+    AUDIT.set(Some((bridge.clone(), LaunchAudit::default())));
+    run();
+    AUDIT.take().unwrap().1
 }
 
 pub(crate) fn is_auditing() -> bool {
@@ -213,11 +214,11 @@ pub(crate) fn is_auditing() -> bool {
 
 pub(crate) fn audit(compiled: &CompiledProgram, batch: &IterationBatch, priced: &[LeafMetrics]) {
     const ROUNDING: f32 = 1e-4;
-    let bridge = PerfApiBridge::new().expect("a bridge to audit with");
+    let bridge = AUDIT.with_borrow(|audit| audit.as_ref().unwrap().0.clone());
     let relisted = measured_durations(compiled, batch, &bridge);
     let launches = compiled.slot_launches(batch);
     AUDIT.with_borrow_mut(|audit| {
-        let audit = audit.as_mut().unwrap();
+        let (_, audit) = audit.as_mut().unwrap();
         for (index, (leaf, own)) in compiled.tree().slots.iter().zip(priced).enumerate() {
             if own.coverage.contains(CoverageFlags::NO_COVERAGE) {
                 audit.without_data += 1;

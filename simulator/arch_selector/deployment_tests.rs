@@ -23,6 +23,7 @@ use contract::{
     ArchGroupInput, IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel, UnifiedArchInput,
 };
 use kernel::PerfApiBridge;
+use language::compile::trace::audit_launches;
 use crate::arch_selector::programs;
 
 #[derive(Deserialize)]
@@ -246,6 +247,14 @@ fn open_golden(tag: &str, name: &str) -> Golden {
     }
 }
 
+/// Holds the launches every slot states to its price, in what `run` evaluates of a deployment built with `bridge`.
+fn audited(name: &str, bridge: &PerfApiBridge, run: impl FnOnce()) {
+    let audit = audit_launches(bridge, run);
+    println!("AUDIT {name}: compared {}, by rule {}, without data {}", audit.compared, audit.by_rule, audit.without_data);
+    assert!(audit.mismatched.is_empty(), "{name}: the launches these slots state do not match their price: {:#?}", audit.mismatched);
+    assert!(audit.compared > 0, "{name}: no slot's launches were compared with its price");
+}
+
 /// Holds a deployment to the golden file.
 fn compare(golden: &mut Golden, name: &str, deployment: &Deployment) {
     match deployment.tag() {
@@ -253,16 +262,16 @@ fn compare(golden: &mut Golden, name: &str, deployment: &Deployment) {
             let build = |bridge: &PerfApiBridge| build_attn_model(&deployment.selector(), &deployment.gpu, "afd", bridge).unwrap();
             let bridge = bridge_for(golden, name, |bridge| drop(build(bridge)));
             let limits = unbudgeted(deployment.selector::<AttnArchSel>().max_model_len().unwrap());
-            compare_attention_side(golden, name, &*build(&bridge), &limits);
+            audited(name, &bridge, || compare_attention_side(golden, name, &*build(&bridge), &limits));
         }
         "qwen3_ffn_moe" | "qwen3_fp8_ffn_moe" => {
             let build = |bridge: &PerfApiBridge| build_ffn_model(&deployment.selector(), &deployment.gpu, "afd", bridge).unwrap();
             let bridge = bridge_for(golden, name, |bridge| drop(build(bridge)));
-            compare_ffn_side(golden, name, &*build(&bridge));
+            audited(name, &bridge, || compare_ffn_side(golden, name, &*build(&bridge)));
         }
         _ => {
             let bridge = bridge_for(golden, name, |bridge| visit(name, deployment, bridge, None));
-            visit(name, deployment, &bridge, Some(golden));
+            audited(name, &bridge, || visit(name, deployment, &bridge, Some(golden)));
         }
     }
 }
@@ -273,10 +282,7 @@ fn compare_type(tag: &str) {
         if deployment.reads_an_unpublished_capture() {
             println!("note: {name}: not built, its capture is not published: {:?}", deployment.presets);
         } else {
-            let (_, audit) = language::compile::trace::audit_launches(|| compare(&mut golden, name, deployment));
-            println!("AUDIT {name}: compared {}, by rule {}, without data {}", audit.compared, audit.by_rule, audit.without_data);
-            assert!(audit.mismatched.is_empty(), "{name}: the launches these slots state do not match their price: {:#?}", audit.mismatched);
-            assert!(audit.compared > 0, "{name}: no slot's launches were compared with its price");
+            compare(&mut golden, name, deployment);
         }
     }
     golden.finish();
