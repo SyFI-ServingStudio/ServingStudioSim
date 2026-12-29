@@ -1,23 +1,24 @@
-//! Multi-partition HP/DP whole-iteration worker recipe.
+//! Builds the worker behind `barebone` and `hp_unified`: one KV partition per
+//! attention-DP group of the model.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use common::{PoolId, SharedRequests, WorkerId};
-use contract::IterwiseUnifiedModel;
+use contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::log::PrefixCacheLogger;
-use crate::worker::admission::{LoadBalance, LocalPrefillDecodeAdmission, PendingOrder};
+use crate::worker::admission::{EnqueueSequence, LoadBalance, PendingOrder};
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
-use crate::worker::types::WorkerConfig;
+use crate::worker::types::{IterBatchPlan, WorkerConfig};
 
-use super::iter_batch_worker::{HpUnifiedWorker, IterBatchWorker};
+use super::whole_prompt_worker::WholePromptWorker;
 use crate::worker::workers::iter_build_essentials::{
     kv_cache_store, prepare_iter_build_essentials, resolve_kv_accounting,
 };
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_hp_worker<M: IterwiseUnifiedModel>(
+pub(crate) fn build_whole_prompt_worker<M: IterwiseUnifiedModel>(
     id: WorkerId,
     pool_tag: &'static str,
     model: Arc<M>,
@@ -27,7 +28,7 @@ pub(crate) fn build_hp_worker<M: IterwiseUnifiedModel>(
     pool: PoolId,
     gpu_name: &str,
     cluster: SharedGpuCluster,
-) -> HpUnifiedWorker<M> {
+) -> WholePromptWorker<M> {
     let prefix_cache_logger = PrefixCacheLogger::open_opt(cost_log_dir.as_deref(), pool_tag, id);
     let num_partitions = model.num_attn_dp_groups().max(1) as usize;
     let kv_accounting =
@@ -58,17 +59,18 @@ pub(crate) fn build_hp_worker<M: IterwiseUnifiedModel>(
         essentials.sampler,
         prefix_cache_logger,
     );
-    let admission = LocalPrefillDecodeAdmission::new(
-        PendingOrder::new(config.pending_order),
-        (),
-        config.max_batch_tokens,
-        balance,
-    );
 
-    IterBatchWorker::from_components(
-        essentials.context,
+    WholePromptWorker {
+        context: essentials.context,
         kv_store,
-        admission,
-        UnifiedIterExecution::new(model, essentials.cost),
-    )
+        execution: UnifiedIterExecution::new(model, essentials.cost),
+        queue: PendingOrder::new(config.pending_order),
+        enqueue_sequence: EnqueueSequence::default(),
+        balance,
+        max_batch_tokens: config.max_batch_tokens.unwrap_or(u32::MAX),
+        batch_plan: IterBatchPlan::default(),
+        input: UnifiedArchInput::default(),
+        iterations: 0,
+        compute_end: None,
+    }
 }

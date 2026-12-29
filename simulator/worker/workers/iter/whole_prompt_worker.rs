@@ -1,221 +1,218 @@
-//! `IterBatchWorker` — the whole-iteration L5 shell.
+//! `WholePromptWorker`: serves requests from their first token to their last,
+//! computing each prompt whole in one iteration.
 //!
-//! The shell owns cadence and cross-axis sequencing. KV, Admission, and Execution
-//! are statically composed; the FSM itself is deliberately not an axis.
+//! The whole flow is here, one iteration at a time: settle the batch that
+//! ended, form the next, run it. `barebone` and `hp_unified` are this worker
+//! with one KV partition and with one per attention-DP group.
+//!
+//! Requests wait in one queue and get a partition when they start. Running
+//! decodes always run; prompts start in queue order until the head does not
+//! fit its partition's token budget or KV.
 
-use common::{RequestId, Time, WorkerId};
+use common::{SessionInput, Time, WorkerId};
+use contract::{IterwiseUnifiedModel, UnifiedArchInput};
+use crate::worker::admission::request_steps::{
+    finish_prefill, new_candidate, record_admission, record_chunk, LifecycleStages,
+};
 use crate::worker::admission::{
-    IterAdmission, LocalPrefillDecodeAdmission, PendingOrder, PrefillHandoffAdmission,
+    advance_one_token, prefill_fits_budget, EnqueueSequence, LoadBalance, PendingOrder,
+    PendingOrderPolicy,
 };
 use crate::worker::execution::{IterModelExecution, UnifiedIterExecution};
 use crate::worker::iter_worker::IterWorker;
 use crate::worker::kv::KvCacheStore;
 use crate::worker::shared::context::WorkerContext;
-use crate::worker::types::{
-    BatchFsmState, IterBatchPlan, IterCursor, WorkerFsmState, WorkerStatus,
-};
+use crate::worker::types::{IterBatchPlan, WorkerEventCommon, WorkerMsgCommon, WorkerStatus};
 
-struct IterationFsm {
-    worker_state: WorkerFsmState,
-    batch_state: BatchFsmState,
-    iteration: u32,
+const STAGES: LifecycleStages = LifecycleStages::UNIFIED;
+
+pub struct WholePromptWorker<M: IterwiseUnifiedModel> {
+    pub(super) context: WorkerContext,
+    pub(super) kv_store: KvCacheStore,
+    pub(super) execution: UnifiedIterExecution<M>,
+    pub(super) queue: PendingOrder,
+    pub(super) enqueue_sequence: EnqueueSequence,
+    pub(super) balance: LoadBalance,
+    /// Tokens one iteration may run on a partition; one longer prompt may
+    /// still run alone beside the decodes.
+    pub(super) max_batch_tokens: u32,
+    pub(super) batch_plan: IterBatchPlan,
+    pub(super) input: UnifiedArchInput,
+    pub(super) iterations: u64,
+    /// When the batch on the GPU ends.
+    pub(super) compute_end: Option<Time>,
 }
 
-impl IterationFsm {
-    fn new() -> Self {
-        Self {
-            worker_state: WorkerFsmState::Idle,
-            batch_state: BatchFsmState {
-                cursor: IterCursor::Done,
-                compute_end: Time::ZERO,
-            },
-            iteration: 0,
-        }
-    }
-}
-
-pub struct IterBatchWorker<A, E>
-where
-    A: IterAdmission,
-    E: IterModelExecution,
-{
-    context: WorkerContext,
-    kv_store: KvCacheStore,
-    admission: A,
-    execution: E,
-    input: E::Input,
-    batch_plan: IterBatchPlan,
-    iteration_fsm: IterationFsm,
-}
-
-/// Compatibility name retained for L6 factories and deployment selectors.
-///
-/// The pending order is `PendingOrder` (a runtime dispatcher) rather than a
-/// concrete policy so the queue discipline stays a preset knob without fanning
-/// this alias — and every alias below it — out by one type per policy. The
-/// policy axis is still static: see `pending_policy_is_a_composition_axis_for_iter_lifecycles`.
-pub type BareboneWorker<M> =
-    IterBatchWorker<LocalPrefillDecodeAdmission<PendingOrder>, UnifiedIterExecution<M>>;
-/// Multi-partition HP/DP recipe uses the same whole-iteration shell.
-pub type HpUnifiedWorker<M> = BareboneWorker<M>;
-pub type PdPrefillWorker<M> =
-    IterBatchWorker<PrefillHandoffAdmission<PendingOrder>, UnifiedIterExecution<M>>;
-
-impl<A, E> IterBatchWorker<A, E>
-where
-    A: IterAdmission,
-    E: IterModelExecution,
-{
-    pub(super) fn from_components(
-        context: WorkerContext,
-        kv_store: KvCacheStore,
-        admission: A,
-        execution: E,
-    ) -> Self {
-        Self {
-            context,
-            kv_store,
-            admission,
-            execution,
-            input: Default::default(),
-            batch_plan: IterBatchPlan::default(),
-            iteration_fsm: IterationFsm::new(),
-        }
-    }
-
-    pub fn enqueue(&mut self, msg: A::Msg) {
-        self.admission
-            .accept_message(&mut self.kv_store, msg, &self.context);
-    }
-
-    pub fn tick(&mut self, now: Time, events: &mut Vec<A::Event>) -> Option<Time> {
-        use IterCursor::{Computing, Done, NotStarted};
-        use WorkerFsmState::{Active, Idle};
-
-        loop {
-            match self.iteration_fsm.worker_state {
-                Idle => {
-                    if !self.form_batch(now) {
-                        break;
-                    }
-                    self.iteration_fsm.worker_state = Active;
-                    self.iteration_fsm.batch_state.cursor = NotStarted;
-                    self.iteration_fsm.batch_state.compute_end = Time::ZERO;
-                }
-                Active => match self.iteration_fsm.batch_state.cursor {
-                    NotStarted => {
-                        let compute_end = self.start_iteration(now);
-                        self.iteration_fsm.batch_state.cursor = Computing;
-                        self.iteration_fsm.batch_state.compute_end = compute_end;
-                        break;
-                    }
-                    Computing if now < self.iteration_fsm.batch_state.compute_end => break,
-                    Computing => {
-                        self.iteration_fsm.batch_state.cursor = Done;
-                    }
-                    Done => {
-                        self.admission.complete_iteration(
-                            &mut self.kv_store,
-                            &self.context,
-                            &self.batch_plan,
-                            events,
-                            now,
-                        );
-                        self.iteration_fsm.worker_state = Idle;
-                    }
-                },
-            }
-        }
-
-        self.next_wakeup(now)
-    }
-
+impl<M: IterwiseUnifiedModel> WholePromptWorker<M> {
+    /// Start every waiting prompt that fits; `false`: nothing can run.
     fn form_batch(&mut self, now: Time) -> bool {
-        if !self
-            .admission
-            .form_batch(&mut self.kv_store, &self.context, &mut self.batch_plan, now)
-        {
-            return false;
+        let partitions = self.kv_store.num_partitions();
+        self.batch_plan.reset_decode_participation(partitions, true);
+        let mut started_tokens = vec![0u32; partitions];
+        while let Some((partition, tokens)) = self.start_head(&started_tokens, now) {
+            started_tokens[partition] += tokens;
         }
-        self.iteration_fsm.iteration += 1;
-        true
+        self.kv_store.drain_ready();
+        let runs = (0..partitions as u16).any(|partition| {
+            self.kv_store.has_live_decode(partition) || self.kv_store.has_prefill_admit(partition)
+        });
+        self.iterations += u64::from(runs);
+        runs
     }
 
-    fn start_iteration(&mut self, now: Time) -> Time {
+    /// Start the head of the queue if it fits; returns its partition and the
+    /// prompt tokens it computes. A blocked head blocks the queue.
+    fn start_head(&mut self, started_tokens: &[u32], now: Time) -> Option<(usize, u32)> {
+        // Every start can evict, and so change what the next head would reuse.
+        self.queue.refresh_head(&mut |candidate| {
+            self.kv_store
+                .resident_prefix_tokens(candidate.fresh_prompt_tokens, candidate.session_input)
+        });
+        let candidate = self.queue.peek()?;
+        // A session goes where its context is, even when it has to wait there:
+        // a second copy elsewhere would cost more.
+        let partition = self
+            .kv_store
+            .retained_prefix_partition(candidate.session_input)
+            .unwrap_or_else(|| self.balance.choose(started_tokens.len()) as u16);
+        let resolved = self.kv_store.preview_prefill_context(
+            partition,
+            candidate.fresh_prompt_tokens,
+            candidate.session_input,
+        );
+        let tokens = resolved.prefill_tokens_to_compute();
+        if !prefill_fits_budget(
+            self.max_batch_tokens,
+            self.kv_store.live_decode_count(partition),
+            started_tokens[usize::from(partition)],
+            tokens,
+        ) {
+            return None;
+        }
+        let footprint = self.kv_store.footprint(
+            candidate.request_id,
+            resolved.post_prefill_context_tokens(),
+            candidate.remaining_output_tokens,
+        );
+        if !self.kv_store.fits(partition, &footprint) {
+            return None;
+        }
+        self.queue.pop(&mut ());
+        self.kv_store.reserve_prefill_context(
+            candidate.request_id,
+            partition,
+            resolved,
+            footprint,
+            now,
+        );
+        record_admission(&self.context, candidate, resolved, STAGES, now);
+        Some((usize::from(partition), tokens))
+    }
+
+    /// Run the batch just formed; returns when it ends.
+    fn run_batch(&mut self, now: Time) -> Time {
         self.execution.build_iteration_input(
             &self.kv_store,
             &self.context.requests,
             &self.batch_plan,
             &mut self.input,
         );
-        let cost = self.execution.evaluate_iteration(
-            &self.input,
-            self.iteration_fsm.iteration as u64,
-            now,
-        );
-        now + cost
+        now + self
+            .execution
+            .evaluate_iteration(&self.input, self.iterations, now)
     }
 
-    fn next_wakeup(&self, now: Time) -> Option<Time> {
-        match self.iteration_fsm.worker_state {
-            WorkerFsmState::Idle => {
-                let status = self.status();
-                (status.active_requests > 0 || status.queued_requests > 0).then_some(now)
+    /// The batch ended: emit its tokens, then release what finished.
+    fn settle(&mut self, events: &mut Vec<WorkerEventCommon>, now: Time) {
+        for partition in 0..self.kv_store.num_partitions() as u16 {
+            let mut finished = Vec::new();
+            advance_one_token(
+                &mut self.kv_store,
+                partition,
+                &self.context,
+                &mut finished,
+                STAGES.done,
+                now,
+            );
+            let prefilled: Vec<_> = self.kv_store.prefill_admits(partition).collect();
+            self.kv_store.clear_prefill_admits(partition);
+            for request in prefilled {
+                let tokens = self.kv_store.prefill_tokens_to_compute(request);
+                record_chunk(
+                    &mut self.context.requests.borrow_mut()[request],
+                    tokens,
+                    false,
+                );
+                if finish_prefill(
+                    &mut self.kv_store,
+                    &self.context,
+                    request,
+                    partition,
+                    false,
+                    STAGES,
+                    now,
+                ) {
+                    finished.push(request);
+                }
             }
-            WorkerFsmState::Active => match self.iteration_fsm.batch_state.cursor {
-                IterCursor::NotStarted | IterCursor::Done => Some(now),
-                IterCursor::Computing => Some(self.iteration_fsm.batch_state.compute_end),
-            },
+            for request in finished {
+                self.kv_store
+                    .release_retaining_prefix(request, partition, now);
+                events.push(WorkerEventCommon::RequestComplete {
+                    worker: self.context.id,
+                    req: request,
+                });
+            }
+            self.kv_store.sample_submit(partition, now);
         }
-    }
-
-    pub fn status(&self) -> WorkerStatus {
-        let active_requests = (0..self.kv_store.num_partitions() as u16)
-            .map(|partition| self.kv_store.status_active(partition))
-            .sum();
-        WorkerStatus {
-            queued_requests: self.admission.queued_requests(),
-            active_requests,
-        }
-    }
-
-    pub fn release_request(&mut self, request: RequestId, current_kv: u64) -> Option<u16> {
-        if self.admission.cancel_pending(request) {
-            return None;
-        }
-        self.kv_store.release_external(request, current_kv)
-    }
-
-    pub fn id(&self) -> WorkerId {
-        self.context.id
     }
 }
 
-impl<A, E> IterWorker for IterBatchWorker<A, E>
-where
-    A: IterAdmission,
-    E: IterModelExecution,
-{
-    type Msg = A::Msg;
-    type Event = A::Event;
+impl<M: IterwiseUnifiedModel> IterWorker for WholePromptWorker<M> {
+    type Msg = WorkerMsgCommon;
+    type Event = WorkerEventCommon;
 
     fn id(&self) -> WorkerId {
         self.context.id
     }
 
-    fn enqueue(&mut self, msg: Self::Msg) {
-        IterBatchWorker::enqueue(self, msg);
+    fn enqueue(&mut self, WorkerMsgCommon::Request(request): WorkerMsgCommon) {
+        let candidate = new_candidate(
+            &mut self.enqueue_sequence,
+            &self.kv_store,
+            &self.context,
+            request,
+            STAGES.pending,
+        );
+        self.queue.push(candidate, &mut ());
     }
 
-    fn tick(&mut self, now: Time, events: &mut Vec<Self::Event>) -> Option<Time> {
-        IterBatchWorker::tick(self, now, events)
+    fn tick(&mut self, now: Time, events: &mut Vec<WorkerEventCommon>) -> Option<Time> {
+        if let Some(end) = self.compute_end {
+            if now < end {
+                return Some(end);
+            }
+            self.compute_end = None;
+            self.settle(events, now);
+        }
+        if self.form_batch(now) {
+            self.compute_end = Some(self.run_batch(now));
+            return self.compute_end;
+        }
+        let status = self.status();
+        (status.active_requests > 0 || status.queued_requests > 0).then_some(now)
     }
 
     fn status(&self) -> WorkerStatus {
-        IterBatchWorker::status(self)
+        WorkerStatus {
+            queued_requests: self.queue.len() as u32,
+            active_requests: (0..self.kv_store.num_partitions() as u16)
+                .map(|partition| self.kv_store.status_active(partition))
+                .sum(),
+        }
     }
 
-    fn retained_prefix_tokens(&self, session_input: common::SessionInput) -> u32 {
+    fn retained_prefix_tokens(&self, session_input: SessionInput) -> u32 {
         self.kv_store.retained_prefix_tokens(session_input)
     }
 }
@@ -226,43 +223,15 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use common::{PoolId, SessionInput, SharedRequests};
+    use common::{PoolId, RequestId, SharedRequests};
     use contract::IterwiseUnifiedModel;
     use crate::test_helpers::{shared_with, test_cluster, FakeModel};
-    use crate::worker::admission::{FifoOrder, ShortestJobFirst};
     use crate::worker::kv::PrefixCacheConfig;
-    use crate::worker::types::{WorkerConfig, WorkerEventCommon, WorkerMsgCommon};
-    use crate::worker::workers::iter::{build_barebone_worker, build_hp_worker};
-
-    fn assert_iter_worker<W: IterWorker>() {}
-
-    #[test]
-    fn pending_policy_is_a_composition_axis_for_iter_lifecycles() {
-        assert_iter_worker::<
-            IterBatchWorker<
-                LocalPrefillDecodeAdmission<FifoOrder>,
-                UnifiedIterExecution<FakeModel>,
-            >,
-        >();
-        assert_iter_worker::<
-            IterBatchWorker<
-                LocalPrefillDecodeAdmission<ShortestJobFirst>,
-                UnifiedIterExecution<FakeModel>,
-            >,
-        >();
-        assert_iter_worker::<
-            IterBatchWorker<PrefillHandoffAdmission<FifoOrder>, UnifiedIterExecution<FakeModel>>,
-        >();
-        assert_iter_worker::<
-            IterBatchWorker<
-                PrefillHandoffAdmission<ShortestJobFirst>,
-                UnifiedIterExecution<FakeModel>,
-            >,
-        >();
-    }
+    use crate::worker::types::WorkerConfig;
+    use crate::worker::workers::iter::build_whole_prompt_worker;
 
     fn run_to_quiescence<M: IterwiseUnifiedModel>(
-        worker: &mut BareboneWorker<M>,
+        worker: &mut WholePromptWorker<M>,
         max_steps: u64,
     ) -> Vec<WorkerEventCommon> {
         let mut events = Vec::new();
@@ -275,7 +244,7 @@ mod tests {
     #[test]
     fn single_request_prefill_then_decode_completes() {
         let store = shared_with(&[(0, 16, 3)]);
-        let mut worker = build_barebone_worker(
+        let mut worker = build_whole_prompt_worker(
             WorkerId(0),
             "main",
             Arc::new(FakeModel::for_ms(1.0)),
@@ -336,7 +305,7 @@ mod tests {
     #[test]
     fn three_requests_all_complete() {
         let store = shared_with(&[(0, 8, 2), (1, 8, 2), (2, 8, 2)]);
-        let mut worker = build_barebone_worker(
+        let mut worker = build_whole_prompt_worker(
             WorkerId(0),
             "main",
             Arc::new(FakeModel::for_ms(1.0)),
@@ -471,8 +440,8 @@ mod tests {
         }
     }
 
-    fn worker_with(store: SharedRequests, config: WorkerConfig) -> BareboneWorker<FakeModel> {
-        build_barebone_worker(
+    fn worker_with(store: SharedRequests, config: WorkerConfig) -> WholePromptWorker<FakeModel> {
+        build_whole_prompt_worker(
             WorkerId(0),
             "main",
             Arc::new(FakeModel::for_ms(1.0)),
@@ -495,7 +464,7 @@ mod tests {
 
         worker.form_batch(Time::ZERO);
         assert_eq!(worker.kv_store.prefill_admits(0).count(), 2);
-        assert_eq!(worker.admission.queued_requests(), 2);
+        assert_eq!(worker.status().queued_requests, 2);
     }
 
     #[test]
@@ -508,7 +477,7 @@ mod tests {
 
         worker.form_batch(Time::ZERO);
         assert_eq!(worker.kv_store.prefill_admits(0).count(), 3);
-        assert_eq!(worker.admission.queued_requests(), 0);
+        assert_eq!(worker.status().queued_requests, 0);
     }
 
     #[test]
@@ -521,15 +490,15 @@ mod tests {
 
         worker.form_batch(Time::ZERO);
         assert_eq!(worker.kv_store.prefill_admits(0).count(), 1);
-        assert_eq!(worker.admission.queued_requests(), 1);
+        assert_eq!(worker.status().queued_requests, 1);
     }
 
     fn hp_worker(
         store: SharedRequests,
         dp_groups: u16,
         config: WorkerConfig,
-    ) -> HpUnifiedWorker<FakeModel> {
-        build_hp_worker(
+    ) -> WholePromptWorker<FakeModel> {
+        build_whole_prompt_worker(
             WorkerId(0),
             "main",
             Arc::new(FakeModel::with_dp_groups(1.0, dp_groups)),
@@ -664,6 +633,6 @@ mod tests {
         worker.form_batch(Time::ZERO);
         assert_eq!(worker.kv_store.prefill_admits(0).count(), 2);
         assert_eq!(worker.kv_store.prefill_admits(1).count(), 2);
-        assert_eq!(worker.admission.queued_requests(), 2);
+        assert_eq!(worker.status().queued_requests, 2);
     }
 }

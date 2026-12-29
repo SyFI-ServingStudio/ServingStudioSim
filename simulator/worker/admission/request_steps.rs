@@ -1,4 +1,4 @@
-//! What happens to one request at each step of a chunked prefill: queueing,
+//! What happens to one request at each step of its prefill: queueing,
 //! admission, a chunk, the first token, retraction. Plain functions; the
 //! worker that calls them decides when.
 
@@ -72,6 +72,29 @@ pub(in crate::worker) fn choose_rank(
             u32::try_from(ranks[rank].queue.len()).expect("pending queue exceeds u32")
                 + waiting_elsewhere(rank)
         },
+    )
+}
+
+/// A request that just arrived, as its queue orders it, and stamped pending.
+pub(in crate::worker) fn new_candidate(
+    enqueue_sequence: &mut EnqueueSequence,
+    kv_store: &KvCacheStore,
+    context: &WorkerContext,
+    request: RequestId,
+    pending_stage: u16,
+) -> AdmissionCandidate {
+    let record = &mut context.requests.borrow_mut()[request];
+    let arrival_time = record.request.core.arrival_time;
+    context.stamp_stage(record, arrival_time, pending_stage);
+    let definition = &record.request.definition;
+    let session = definition.session;
+    enqueue_sequence.freeze(
+        request,
+        definition.prompt_tokens,
+        definition.target_output_tokens,
+        session,
+        session.session_start_or(arrival_time),
+        kv_store.resident_prefix_tokens(definition.prompt_tokens, session),
     )
 }
 

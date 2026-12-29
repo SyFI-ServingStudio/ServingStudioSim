@@ -50,8 +50,9 @@ Write down which owner changes:
 
 Identify the cadence family separately:
 
-- whole iteration → `workers/iter/IterBatchWorker`, or a flow of its own that
-  shares functions only (`chunked_prefill_worker.rs`, `speculative_worker.rs`);
+- whole iteration → a flow of its own in `workers/iter/` that shares functions
+  only (`whole_prompt_worker.rs`, `pd_prefill_worker.rs`,
+  `chunked_prefill_worker.rs`, `speculative_worker.rs`);
 - pull plus decode → `workers/pd_decode/PullDecodeWorker`;
 - layer-slot attention → `workers/afd_attention/SlotAttentionWorker` plus its
   private `AttentionSlotPipeline`;
@@ -171,9 +172,6 @@ Do not confuse a selection queue with active cadence state:
 - AFD slotted work → slot pipeline;
 - FFN tasks → `BufferedFfnWorker`.
 
-Use the family-specific admission surface. `SlotPipelineAdmission` is not an
-`IterAdmission` with missing callbacks.
-
 For future chunked prefill, keep fresh requests in the policy and at most one
 partially processed `active_chunk` per partition in lifecycle state. Never pop
 and push an active chunk through the policy: that rotates order and changes the
@@ -201,8 +199,6 @@ a cadence fact.
 When another axis needs a KV fact, carry it through the narrowest production
 seam:
 
-- an iteration lifecycle places the capability bound on its
-  `IterAdmission<K>` implementation;
 - an iteration execution adapter places it on its
   `IterModelExecution<K>` implementation;
 - a family trait that cannot express the needed fact requires a Class B seam
@@ -296,8 +292,7 @@ Order helpers by the call path, not by categories such as “all getters”.
 
 For a shell-specific message enum, keep `enqueue` as pure dispatch and map each
 variant 1:1 to `on_msg_<variant>`. Reserve `on_msg_*` for external message entry
-points. A generic shell such as `IterBatchWorker` may delegate its opaque
-`A::Msg` directly to admission; it must not inspect lifecycle-specific variants.
+points.
 
 An inner protocol object may use `on_msg_*` only when the outer handler delegates
 the same external message to it. Do not use `on_*` for an internal lifecycle

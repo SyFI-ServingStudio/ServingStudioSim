@@ -50,7 +50,7 @@ pub enum PendingOrderKind {
 ///
 /// This defines no ordering of its own: every method forwards to the policy the
 /// variant holds. A single concrete type keeps the worker aliases
-/// (`BareboneWorker<M>` and friends) monomorphic — making them generic over the
+/// (`WholePromptWorker<M>` and friends) monomorphic — making them generic over the
 /// policy would fan every downstream alias and factory out by three. The cost is
 /// one branch per queue operation, against a heap push or a deque rotation.
 pub enum PendingOrder {

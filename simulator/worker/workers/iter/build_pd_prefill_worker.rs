@@ -4,14 +4,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use common::{PoolId, SharedRequests, WorkerId};
-use contract::IterwiseUnifiedModel;
+use contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::log::PrefixCacheLogger;
-use crate::worker::admission::{PendingOrder, PrefillHandoffAdmission};
+use crate::worker::admission::{EnqueueSequence, PendingOrder};
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
-use crate::worker::types::WorkerConfig;
+use crate::worker::types::{IterBatchPlan, WorkerConfig};
 
-use super::iter_batch_worker::{IterBatchWorker, PdPrefillWorker};
+use super::pd_prefill_worker::PdPrefillWorker;
 use crate::worker::workers::iter_build_essentials::{
     kv_cache_store, prepare_iter_build_essentials, resolve_kv_accounting,
 };
@@ -60,15 +60,19 @@ pub(crate) fn build_pd_prefill_worker<M: IterwiseUnifiedModel>(
         essentials.sampler,
         prefix_cache_logger,
     );
-    let admission =
-        PrefillHandoffAdmission::new(PendingOrder::new(config.pending_order), (), send_group_id);
 
-    IterBatchWorker::from_components(
-        essentials.context,
+    PdPrefillWorker {
+        context: essentials.context,
         kv_store,
-        admission,
-        UnifiedIterExecution::new(model, essentials.cost),
-    )
+        execution: UnifiedIterExecution::new(model, essentials.cost),
+        queue: PendingOrder::new(config.pending_order),
+        enqueue_sequence: EnqueueSequence::default(),
+        send_group_id,
+        batch_plan: IterBatchPlan::default(),
+        input: UnifiedArchInput::default(),
+        iterations: 0,
+        compute_end: None,
+    }
 }
 
 #[cfg(test)]
@@ -83,6 +87,7 @@ mod tests {
     use super::*;
     use common::{RequestId, SessionInput, Time};
     use crate::test_helpers::{shared_with, test_cluster, FakeModel};
+    use crate::worker::iter_worker::IterWorker;
     use crate::worker::types::{PdPrefillEvent, PdPrefillMsg};
 
     #[test]

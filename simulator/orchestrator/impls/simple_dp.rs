@@ -308,7 +308,7 @@ mod tests {
     use common::RequestStore;
     use crate::orchestrator::UnifiedWorkerFactory;
     use crate::test_helpers::{text_request, FakeModel};
-    use crate::worker::{build_barebone_worker, BareboneWorker, WorkerConfig};
+    use crate::worker::{build_whole_prompt_worker, WholePromptWorker, WorkerConfig};
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::Arc;
@@ -316,7 +316,7 @@ mod tests {
     fn build_flow(
         num_workers: u16,
         placement: DpPlacementPolicy,
-    ) -> (SimpleDpFlow<BareboneWorker<FakeModel>>, SharedRequests) {
+    ) -> (SimpleDpFlow<WholePromptWorker<FakeModel>>, SharedRequests) {
         let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
         let factory = UnifiedWorkerFactory::new(
             Arc::new(FakeModel::for_ms(1.0)),
@@ -325,7 +325,7 @@ mod tests {
             None,
             "test-gpu".to_string(),
             "main",
-            build_barebone_worker::<FakeModel>,
+            build_whole_prompt_worker::<FakeModel>,
         );
         let cfg = SimpleDpConfig {
             dp_pool: SimpleDpPoolConfig {
@@ -349,7 +349,7 @@ mod tests {
         req
     }
 
-    fn queued_per_worker(flow: &SimpleDpFlow<BareboneWorker<FakeModel>>) -> Vec<usize> {
+    fn queued_per_worker(flow: &SimpleDpFlow<WholePromptWorker<FakeModel>>) -> Vec<usize> {
         flow.dp_pool
             .workers
             .iter()

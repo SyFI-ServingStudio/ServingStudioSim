@@ -34,12 +34,11 @@ different timelines and should not be hidden behind one giant FSM abstraction.
 
 | Worker selector | KV | Admission | Execution | Shell |
 |---|---|---|---|---|
-| `barebone` | `KvCacheStore` | `LocalPrefillDecodeAdmission<SessionStartOrder>` | `UnifiedIterExecution` | `IterBatchWorker` |
-| `hp_unified` | `KvCacheStore` with N partitions | `LocalPrefillDecodeAdmission<SessionStartOrder>` with prefix affinity then RR misses | `UnifiedIterExecution` | `IterBatchWorker` |
+| `barebone`, `hp_unified` | `KvCacheStore`, one partition per attention-DP group | own flow: one `PendingOrder` queue; a prompt takes its partition when it starts, its session's if one holds its context, else round-robin | `UnifiedIterExecution` | `WholePromptWorker` |
 | `chunked_prefill` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | own flow: per-rank `Deadline<PendingOrder>` queues, started prompts and reads | `UnifiedIterExecution` | `ChunkedPrefillWorker` |
 | `speculative` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | own flow (`SpeculativeFlow`): per-rank queues, started prompts and reads, the verify and running caps | `SpeculativeIterExecution` | `SpeculativeWorker` |
 | `speculative` as a `pd` decode pool (`build_pd_speculative_decode_worker`) | as `speculative` | the same flow, and `Handoffs` for the requests it takes over | `SpeculativeIterExecution` | `PdSpeculativeDecodeWorker` |
-| `pd_prefill` | `KvCacheStore` with held-KV ledger | `PrefillHandoffAdmission<SessionStartOrder>` | `UnifiedIterExecution` | `IterBatchWorker` |
+| `pd_prefill` | `KvCacheStore` with held-KV ledger | own flow: one `PendingOrder` queue, one prompt per iteration, held until the decode pulls it | `UnifiedIterExecution` | `PdPrefillWorker` |
 | `pd_decode` | `KvCacheStore` less the reserved pull budget, no prefix tier | thin inline landed-request ingress | `UnifiedIterExecution` | `PullDecodeWorker` |
 | `disagg_attn` | `KvCacheStore` | `FreshRequestSlotAdmission<SessionStartOrder>` | `AttentionLayerExecutionAdapter` | `SlotAttentionWorker` + private `AttentionSlotPipeline` |
 | `disagg_ffn` | none | none; L6 sends complete tasks | `FfnSectionExecutionAdapter` | `BufferedFfnWorker` |
@@ -50,8 +49,7 @@ Hybrid models (sliding-window, recurrent, or compressed state: Inkling,
 Qwen3.6, GLM-5.3-Flash, DeepSeek-V4) use the same selectors and recipes; only
 their `KvCacheLayout` differs.
 
-Aliases such as `BareboneWorker<M>` and `DisaggAttnWorker<M>` name these concrete
-generic compositions. They are not wrapper runtimes.
+Aliases such as `DisaggAttnWorker<M>` name these concrete generic compositions. They are not wrapper runtimes.
 
 ## L6-facing surface
 
@@ -244,16 +242,12 @@ Admission owns lifecycle gates, not pending membership, KV arithmetic, or model
 input. Its `PendingOrderPolicy` type parameter owns the pending set and exposes
 one stable head through `peek`/`pop`:
 
-- `LocalPrefillDecodeAdmission<P>` admits local prefills and completes the
-  prefill→decode→done lifecycle.
-- `PrefillHandoffAdmission<P>` completes prefill, holds KV until decode acks the
-  pull, and emits the handoff.
 - `FreshRequestSlotAdmission<P>` implements AFD's two-level admission: enqueue
   into `P` first, then reserve fitting heads and hand them to the slot shell.
 
-`ChunkedPrefillWorker` composes no admission or shell: its file is its whole
-flow, from a request's arrival to its release. It calls the functions the other
-workers call (`admission/request_steps.rs`, `placement.rs`, `bounded_future.rs`,
+`WholePromptWorker`, `PdPrefillWorker` and `ChunkedPrefillWorker` compose no
+admission or shell: each file is a whole flow, from a request's arrival to its
+release. They call the same functions (`admission/request_steps.rs`, `placement.rs`, `bounded_future.rs`,
 `fresh_reads.rs`) on the same `KvCacheStore`.
 
 The speculative workers are whole flows too, in one file
@@ -334,16 +328,14 @@ because it is part of cadence overlap, not model math.
 
 ### 1. Whole iteration: `workers/iter/`
 
-`IterBatchWorker` runs:
+Every worker here runs
 
 ```text
-form_batch → build/evaluate iteration → complete_iteration → repeat
+settle the batch that ended → form the next → run it → repeat
 ```
 
-Barebone, HP, and PD-prefill differ only in their build recipe. HP changes the
-number of KV partitions and placement; PD-prefill changes admission and adds a
-send comm group. `ChunkedPrefillWorker` and the speculative workers have the
-same cadence but write it themselves.
+and writes that loop itself. They share functions, not an interface, so a change
+to one worker's order cannot reach another's.
 
 ### 2. Pull plus decode: `workers/pd_decode/`
 
@@ -490,7 +482,7 @@ stage's layout (`pipeline_kv_cache_layout`).
 
 Deployments and pool controllers only call those recipes:
 
-- unified → `build_barebone_worker` / `build_hp_worker` /
+- unified → `build_whole_prompt_worker` /
   `build_chunked_prefill_worker` / `build_speculative_worker`
 - PD → `build_pd_prefill_worker` / `build_pd_decode_worker` /
   `build_pd_speculative_decode_worker` (decode of a pipeline prefill pool);

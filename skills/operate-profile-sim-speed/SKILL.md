@@ -273,7 +273,7 @@ Optional: export a flamegraph SVG from an existing `perf.data` with the
 
 ## Interpreting — known cost centers and what they mean
 
-- `sim::run::run_sim`, `SimpleDpFlow::tick`, `BareboneWorker::tick` — the real
+- `sim::run::run_sim`, `SimpleDpFlow::tick`, `WholePromptWorker::tick` — the real
   per-tick simulation loop. If these dominate, the lever is the loop itself
   (e.g. event-driven next-event advance instead of fixed 100µs ticks), not I/O.
 - `vibesim-logger` thread / `parquet::*` / `Interner::intern` /

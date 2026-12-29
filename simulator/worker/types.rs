@@ -1,6 +1,6 @@
 //! Shared L5 worker vocabulary — the iter-wise FSM scaffolding plus the L6-facing
 //! message / event / status / config types reused by every iter-wise worker
-//! (`BareboneWorker`, `HpUnifiedWorker`, `PdPrefillWorker`, `PdDecodeWorker`) and
+//! (`WholePromptWorker`, `PdPrefillWorker`, `PdDecodeWorker`) and
 //! the [`IterWorker`](crate::worker::iter_worker::IterWorker) trait.
 //!
 //! These used to live in the former monolithic barebone worker file. They have a
@@ -125,7 +125,7 @@ impl IterBatchPlan {
 // flat enum once, but every call site is single-level (no `::Common(...)`).
 
 /// Universal request admission. Worker types that have no role-specific
-/// messages (`BareboneWorker`, `HpUnifiedWorker`) use this as their `Msg`
+/// messages (`WholePromptWorker`) use this as their `Msg`
 /// directly; PD workers inline the `Request` variant in their own enum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkerMsgCommon {
@@ -133,7 +133,7 @@ pub enum WorkerMsgCommon {
 }
 
 /// Universal completion event. Worker types that have no role-specific events
-/// (`BareboneWorker`, `HpUnifiedWorker`) use this as their `Event` directly;
+/// (`WholePromptWorker`) use this as their `Event` directly;
 /// PD workers inline the `RequestComplete` variant in their own enum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkerEventCommon {

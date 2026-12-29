@@ -38,7 +38,7 @@ use kernel::PerfApiBridge;
 use crate::arch_selector::programs;
 use crate::worker::config::PrefixTierSpec;
 use crate::worker::{
-    build_barebone_worker, build_chunked_prefill_worker, build_hp_worker, build_speculative_worker,
+    build_chunked_prefill_worker, build_speculative_worker, build_whole_prompt_worker,
     resolve_prefix_cache_config, BatchPolicy, DpPlacement, IterWorker, IterWorkerSel,
     KvAdmissionConfig, PrefixCacheMode, PrefixCachePolicy, WorkerConfig,
 };
@@ -269,8 +269,9 @@ where
         };
     }
     match worker {
-        IterWorkerSel::Barebone { .. } => assemble!(build_barebone_worker),
-        IterWorkerSel::HpUnified { .. } => assemble!(build_hp_worker),
+        IterWorkerSel::Barebone { .. } | IterWorkerSel::HpUnified { .. } => {
+            assemble!(build_whole_prompt_worker)
+        }
         IterWorkerSel::ChunkedPrefill { .. } => assemble!(build_chunked_prefill_worker),
         other => bail!("unified: no iter-wise model runs on worker {other:?}"),
     }
@@ -641,7 +642,7 @@ mod tests {
     use common::RequestId;
     use contract::SpeculativeUnifiedModel;
     use crate::models::glm52::config::Glm52MtpMode;
-    use crate::worker::{BareboneWorker, ChunkedPrefillWorker, HpUnifiedWorker, WorkerEventCommon};
+    use crate::worker::{ChunkedPrefillWorker, WholePromptWorker, WorkerEventCommon};
 
     /// What `programs::iterwise` and `programs::speculative` hand a worker, for
     /// every arch.
@@ -712,7 +713,7 @@ mod tests {
 
     #[test]
     fn glm52_hp_unified_pair_satisfies_the_iter_worker_contract() {
-        assert_iter_worker_contract::<HpUnifiedWorker<IterwiseModel>>();
+        assert_iter_worker_contract::<WholePromptWorker<IterwiseModel>>();
         ensure_hp_unified(&hp_worker()).expect("GLM accepts hp_unified");
     }
 
@@ -725,7 +726,7 @@ mod tests {
 
     #[test]
     fn qwen36_local_barebone_pair_satisfies_the_iter_worker_contract() {
-        assert_iter_worker_contract::<BareboneWorker<IterwiseModel>>();
+        assert_iter_worker_contract::<WholePromptWorker<IterwiseModel>>();
         ensure_barebone(&barebone_worker()).expect("Qwen3.6 local accepts barebone");
         let error = ensure_barebone(&hp_worker()).unwrap_err().to_string();
         assert!(error.contains("requires worker `barebone`"));
@@ -734,7 +735,7 @@ mod tests {
     /// Both recurrent-state archs run under either lifecycle.
     #[test]
     fn recurrent_state_archs_pair_with_barebone_or_chunked_prefill() {
-        assert_iter_worker_contract::<BareboneWorker<IterwiseModel>>();
+        assert_iter_worker_contract::<WholePromptWorker<IterwiseModel>>();
         assert_iter_worker_contract::<ChunkedPrefillWorker<IterwiseModel>>();
         for worker in [barebone_worker(), chunked_prefill_worker()] {
             ensure_barebone_or_chunked_worker("GLM-5.3-Flash", &worker).expect("hybrid lifecycle");
