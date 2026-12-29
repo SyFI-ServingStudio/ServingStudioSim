@@ -129,7 +129,8 @@ pub const MAX_RANK_TOKENS: u32 = RANK_TOKEN_POINTS[RANK_TOKEN_POINTS.len() - 1];
 const TOTAL_TOKEN_POINTS: [u32; 11] = [1, 4, 16, 64, 256, 1024, 4096, 8192, 16384, 32768, 65536];
 
 /// The (total tokens, ragged largest rank tokens) grid shared by the naive
-/// DP/EP MoE collectives. The total axis stops at `max_total_tokens`.
+/// DP/EP MoE collectives. The total axis ends at the first point at or past
+/// `max_total_tokens`.
 pub(crate) fn collective_grid(max_total_tokens: u32) -> SweepGrid {
     collective_grid_with_totals(max_total_tokens, &[])
 }
@@ -139,14 +140,17 @@ pub(crate) fn collective_grid(max_total_tokens: u32) -> SweepGrid {
 /// The extra totals are measured on the equal-split line only: see
 /// [`extra_total_off_the_zero_line`].
 pub(crate) fn collective_grid_with_totals(max_total_tokens: u32, extra_totals: &[u32]) -> SweepGrid {
-    let mut totals: Vec<u32> = TOTAL_TOKEN_POINTS
-        .into_iter()
-        .chain(extra_totals.iter().copied())
-        .filter(|&tokens| tokens <= max_total_tokens)
-        .collect();
-    totals.sort_unstable();
-    totals.dedup();
-    SweepGrid::new(vec![Axis::values(totals), Axis::values(RANK_TOKEN_POINTS)])
+    let totals = with_extra_totals(Axis::values(TOTAL_TOKEN_POINTS), max_total_tokens, extra_totals);
+    SweepGrid::new(vec![totals, Axis::values(RANK_TOKEN_POINTS)])
+}
+
+/// `points` through the first at or past `max_total_tokens`, plus the extra
+/// totals up to it.
+fn with_extra_totals(points: Vec<f64>, max_total_tokens: u32, extra_totals: &[u32]) -> Vec<f64> {
+    let extra = extra_totals.iter().copied().filter(|&total| total <= max_total_tokens);
+    let mut totals = Axis::chain([Axis::through(points, max_total_tokens), Axis::values(extra)]);
+    totals.sort_by(f64::total_cmp);
+    totals
 }
 
 /// Whether a grid cell is a ragged cell at an arch-added total. Those totals
@@ -225,18 +229,13 @@ pub(crate) fn split_ratio_grid(
         }
         return None;
     }
-    let mut totals: Vec<u32> = TOTAL_TOKEN_POINTS
-        .into_iter()
-        .chain([512, 2048])
-        .chain(extra_total_tokens.iter().copied())
-        .filter(|&total| total <= max_total_tokens)
-        .collect();
-    totals.sort_unstable();
-    totals.dedup();
+    let mut points = Axis::values(TOTAL_TOKEN_POINTS.into_iter().chain([512, 2048]));
+    points.sort_by(f64::total_cmp);
+    let totals = with_extra_totals(points, max_total_tokens, extra_total_tokens);
     let mut ratios = vec![1.0];
     ratios.extend(SPLIT_RATIOS.into_iter().filter(|&r| r < f64::from(num_gpus)));
     ratios.push(f64::from(num_gpus));
-    let grid = SweepGrid::new(vec![totals.into_iter().map(f64::from).collect(), ratios]);
+    let grid = SweepGrid::new(vec![totals, ratios]);
     let specs = grid.expand_2d(|total, ratio| {
         let largest = total * ratio / f64::from(num_gpus);
         if largest.fract() != 0.0 {
@@ -362,6 +361,8 @@ mod tests {
     fn collective_grid_extends_totals_only_to_the_requested_bound() {
         let small = collective_grid(8192);
         assert_eq!(small.axes()[0].last(), Some(&8192.0));
+        // A budget between points keeps the point above it.
+        assert_eq!(collective_grid(3072).axes()[0].last(), Some(&4096.0));
         let large = collective_grid(65536);
         assert_eq!(large.axes()[0].last(), Some(&65536.0));
         assert_eq!(large.axes()[1].first(), Some(&0.0));

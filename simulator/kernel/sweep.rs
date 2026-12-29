@@ -207,6 +207,14 @@ impl Axis {
         out
     }
 
+    /// The increasing `points` through the first at or past `limit`, so the
+    /// largest input the limit admits lies between points.
+    pub fn through(mut points: Vec<f64>, limit: u32) -> Vec<f64> {
+        let last = points.iter().position(|&point| point >= f64::from(limit));
+        points.truncate(last.map_or(points.len(), |index| index + 1));
+        points
+    }
+
     /// Hand-picked values; preserves declaration order.
     pub fn values(vs: impl IntoIterator<Item = u32>) -> Vec<f64> {
         vs.into_iter().map(|v| v as f64).collect()

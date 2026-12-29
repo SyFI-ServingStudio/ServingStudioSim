@@ -514,7 +514,7 @@ const SMALL_TOKENS: [u32; 5] = [1, 2, 4, 8, 16];
 /// The generic per-rank token axis, cut after the first point at or above
 /// `max_tokens_per_rank` so the deployment's largest batch interpolates.
 pub(crate) fn token_points(max_tokens_per_rank: u32) -> Vec<f64> {
-    cut_at_capacity(
+    Axis::through(
         Axis::chain([
             Axis::values(SMALL_TOKENS),
             Axis::token_axis(),
@@ -532,15 +532,7 @@ const MEGA_TOKENS: [u32; 25] = [
 ];
 
 fn mega_token_points(max_tokens_per_rank: u32) -> Vec<f64> {
-    cut_at_capacity(Axis::values(MEGA_TOKENS), max_tokens_per_rank)
-}
-
-fn cut_at_capacity(full: Vec<f64>, max_tokens_per_rank: u32) -> Vec<f64> {
-    let cut = full
-        .iter()
-        .position(|&tokens| tokens >= f64::from(max_tokens_per_rank))
-        .map_or(full.len(), |index| index + 1);
-    full[..cut].to_vec()
+    Axis::through(Axis::values(MEGA_TOKENS), max_tokens_per_rank)
 }
 
 impl KernelSpec for MegaMoeSpec {
