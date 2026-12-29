@@ -246,7 +246,7 @@ def _query_tokens(input_size_bytes: int, output_size_bytes: int, realization: st
     tokens, rest = divmod(elements, _QUERY_HEADS * _QUERY_LATENT)
     if rest or tokens < 2:
         raise ValueError(
-            f"{realization} needs a whole number of {2 * _QUERY_HEADS * _QUERY_LATENT}-byte rows, at least two"
+            f"{realization} needs at least two whole rows of {2 * _QUERY_HEADS * _QUERY_LATENT} bytes"
         )
     return tokens
 
