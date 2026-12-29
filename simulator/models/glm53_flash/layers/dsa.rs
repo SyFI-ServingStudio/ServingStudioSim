@@ -665,10 +665,11 @@ fn repacked(rows: RowCountSource, row_bytes: u32) -> RowwiseOpCost {
     launch_cost(RowwiseOpRowCount::Repacked { rows, row_bytes, priced_row_bytes: COPY_PRICED_ROW_BYTES }, COPY_PRICED_ROW_BYTES, COPY_PRICED_ROW_BYTES)
 }
 
-/// Mean of the four launches: the copy writes 4 bytes per element; the compare reads them, writes a 1-byte mask; the −1 fill reads that,
-/// writes the row.
+/// The four launches together read 5 bytes per element and write 9: the copy writes 4; the compare reads them, writes a 1-byte mask; the
+/// −1 fill reads that, writes the row. Each is priced as a copy of a quarter of those bytes, half read and half written.
 fn causal_fill_cost(rows: RowwiseOpRowCount) -> RowwiseOpCost {
-    RowwiseOpCost { launch_count: CAUSAL_FILL_LAUNCHES, ..launch_cost(rows, 5 * SELECTED_K / CAUSAL_FILL_LAUNCHES, 9 * SELECTED_K / CAUSAL_FILL_LAUNCHES) }
+    let copied_bytes = (5 + 9) * SELECTED_K / (2 * CAUSAL_FILL_LAUNCHES);
+    RowwiseOpCost { launch_count: CAUSAL_FILL_LAUNCHES, ..launch_cost(rows, copied_bytes, copied_bytes) }
 }
 
 fn integer_sqrt(value: u32) -> u32 {

@@ -334,8 +334,7 @@ impl Qwen35 {
         }
         let stores = MultiAddNormStores { sum: false, normed: true, fp8: false };
         let normed = op::multi_add_rms_norm("final_norm", &addends, self.final_norm, stores).normed.expect("the bf16 output was requested");
-        let hidden_bytes = self.hidden.clone() * ACTIVATION.size_bytes();
-        let last_tokens = op::elementwise_with_bytes("logits_select", &[normed], RowCountSource::Requests, hidden_bytes.clone() + INDEX_BYTES, hidden_bytes, self.hidden.clone(), ACTIVATION);
+        let last_tokens = op::indexed_row_copy("logits_select", normed, RowCountSource::Requests, "index_select", RowCopyOutput::New);
         dsl::output_port("logits", vec![nvfp4_linear("lm_head", last_tokens, self.lm_head)]);
     }
 }

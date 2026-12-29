@@ -42,6 +42,9 @@ pub struct ElementwiseSpec;
 /// First point of `Axis::token_axis()`, the grid's lower edge.
 const MIN_GRID_TOKENS: u32 = 32;
 
+/// The backends that run one eager torch TensorIterator op.
+const EAGER_TORCH: [&str; 2] = ["torch", "torch_vllm"];
+
 /// Bytes the profiler counts for `tokens`: input plus output.
 fn total_bytes(config: &ElementwiseKernelConfig, tokens: u32) -> u64 {
     (config.input_bytes_per_token.get() as u64 + config.output_bytes_per_token.get() as u64)
@@ -54,6 +57,24 @@ impl KernelSpec for ElementwiseSpec {
 
     const KIND: KernelKind = "elementwise";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
+
+    /// The eager torch op reduces whole output-sized chunks of the input, or
+    /// widens every element 2, 4 or 8 times; it has no op for another ratio.
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        let (input, output) = (
+            config.input_bytes_per_token.get(),
+            config.output_bytes_per_token.get(),
+        );
+        let widens = input > 0 && [2, 4, 8].iter().any(|times| input * times == output);
+        for backend in config.backends.iter().filter(|name| EAGER_TORCH.contains(name)) {
+            anyhow::ensure!(
+                input % output == 0 || widens,
+                "elementwise backend {backend} cannot read {input} bytes and write {output} \
+                 bytes a token: the input must be a multiple of the output, or 1/2, 1/4 or 1/8 of it"
+            );
+        }
+        Ok(())
+    }
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::token_axis()])

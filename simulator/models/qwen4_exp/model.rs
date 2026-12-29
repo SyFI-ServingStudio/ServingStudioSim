@@ -17,7 +17,7 @@ use language::batch::{IterationBatch, RowCountSource};
 use language::compile::{CompiledProgram, LayerFolding};
 use language::dsl::{self, program, Extent, Tensor};
 use model_shared::iterwise::sorted_capture_sizes;
-use op::{self, GemmOutput, PendingCombine, RowGatherTable};
+use op::{self, GemmOutput, PendingCombine, RowCopyOutput, RowGatherTable};
 
 use super::batch::{greedy_target, BatchRules, ENDPOINTS, GDN, LOGITS_ROWS, STREAM_ROWS};
 use super::gdn::{supports_fused_verify, GatedDeltaNet};
@@ -205,8 +205,7 @@ impl<'a> Qwen4Exp<'a> {
 
     /// Gathers the rows to compute and runs lm_head. Returns logits [rows, vocab].
     fn lm_head(&self, name: &str, hidden: Tensor, rows: RowCountSource) -> Tensor {
-        let hidden_bytes = self.hidden.clone() * ACTIVATION.size_bytes();
-        let gathered = op::elementwise_with_bytes(&format!("{name}.logits_gather"), &[hidden], rows, hidden_bytes.clone() + INT64_BYTES, hidden_bytes, self.hidden.clone(), ACTIVATION);
+        let gathered = op::indexed_row_copy(&format!("{name}.logits_gather"), hidden, rows, "index_select", RowCopyOutput::New);
         op::gemm(&format!("{name}.lm_head"), gathered, self.lm_head.transposed(), GemmOutput::New)
     }
 
