@@ -74,6 +74,8 @@ DOC = KernelDoc(
         "The time depends on how many blocks the rows of a group share. The selections are "
         "one layer's on one real prompt, the closest to the mean over 12 layers and 4 prompts "
         "in distinct blocks per 8 rows (0.94x to 1.10x of it over the recorded contexts).",
+        "Summed over the 12 layers of one model, these selections are 0 to 2% off the mean of "
+        "the 4 prompts and -10% to +17% off a single prompt.",
         "GB/s counts each row's K/V once, though a group reads a shared block once.",
     ),
     reference="profiling.runners.attention.sparse_gqa_paged_attention_reference",
