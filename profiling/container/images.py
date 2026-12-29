@@ -308,12 +308,12 @@ def _require_pinned_checkouts(image: Image, root: Path) -> None:
 
 
 def _image_exists(tag: str) -> bool:
-    return (
-        subprocess.run(
-            ["docker", "image", "inspect", tag], capture_output=True, check=False
-        ).returncode
-        == 0
+    found = subprocess.run(
+        ["docker", "image", "inspect", tag], capture_output=True, text=True, check=False
     )
+    if found.returncode and "no such image" not in found.stderr.lower():
+        raise RuntimeError(f"docker image inspect {tag} failed: {found.stderr.strip()}")
+    return found.returncode == 0
 
 
 def build_plan(name: str, root: Path = REPO_ROOT) -> tuple[str, dict[str, str]]:
