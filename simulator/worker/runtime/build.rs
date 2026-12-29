@@ -26,9 +26,9 @@ use crate::worker::workers::iter_build_essentials::{
 use super::local_worker::LocalWorker;
 use super::place::Place;
 
-/// Everything about a worker that is a choice.
+/// The choices that can be exchanged alone. The row budget is not one: the KV
+/// charge of a sliding window depends on it, so it comes from the config.
 pub struct Policy {
-    pub rows_per_rank: u32,
     pub schedule: Schedule,
     pub rules: Rules,
     pub reserve: Box<dyn Reserve>,
@@ -39,9 +39,6 @@ pub struct Policy {
 impl Policy {
     /// The policy `config` names for a worker of `ranks` ranks.
     fn of(config: &WorkerConfig, ranks: usize, cut_every: Option<u32>) -> anyhow::Result<Self> {
-        let rows_per_rank = config
-            .max_batch_tokens
-            .ok_or_else(|| anyhow::anyhow!("the ledger worker needs max_batch_tokens"))?;
         let (reserve, victim): (Box<dyn Reserve>, Victim) = match config.kv_admission {
             KvAdmissionConfig::FullFootprint => (Box::new(WholeOutput), newest),
             KvAdmissionConfig::BoundedFuture(bounded) => {
@@ -77,7 +74,6 @@ impl Policy {
             }
         };
         Ok(Self {
-            rows_per_rank,
             schedule: match config.batch_policy {
                 BatchPolicy::Mix => mixed,
                 BatchPolicy::SeparatePrefillPriority => prefill_first,
@@ -234,6 +230,11 @@ pub fn build_local_worker<M: IterwiseUnifiedModel>(
             && model.prefix_redistribution() != PrefixRedistribution::WholePrefix,
         "the ledger worker keeps each context whole in its rank's GPU memory"
     );
+    let rows_per_rank = config.max_batch_tokens.unwrap_or(0);
+    ensure!(
+        rows_per_rank > 0,
+        "the ledger worker needs a positive max_batch_tokens"
+    );
     let ranks = usize::from(model.num_attn_dp_groups().max(1));
     let shards = model.num_attn_shards();
     let accounting = resolve_kv_accounting(&model.kv_cache_layout(), shards, &config);
@@ -264,7 +265,7 @@ pub fn build_local_worker<M: IterwiseUnifiedModel>(
         model,
         ledger: Ledger::new(
             ranks,
-            policy.rows_per_rank,
+            rows_per_rank,
             accounting,
             retained.max_retained_units,
             policy.evict_first,

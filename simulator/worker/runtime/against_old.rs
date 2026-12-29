@@ -365,6 +365,31 @@ fn both_workers_run_the_same_steps_where_their_rules_agree() {
     );
 }
 
+#[test]
+fn a_step_without_rows_is_refused() {
+    let build = |max_batch_tokens| {
+        let config = WorkerConfig {
+            max_batch_tokens,
+            ..WorkerConfig::default()
+        };
+        let (store, model) = (shared_with(&[]), Probe::new(1, plain()));
+        build_local_worker(
+            WorkerId(0),
+            "main",
+            model,
+            store,
+            config,
+            None,
+            PoolId(0),
+            "test-gpu",
+            test_cluster(),
+            |_| {},
+        )
+        .is_ok()
+    };
+    assert_eq!([None, Some(0), Some(1)].map(build), [false, false, true]);
+}
+
 /// Prints every differing case; `cargo test against_old -- --ignored --nocapture`.
 #[test]
 #[ignore = "a report, not a check"]
