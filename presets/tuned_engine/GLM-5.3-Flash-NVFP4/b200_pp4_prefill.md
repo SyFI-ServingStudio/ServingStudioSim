@@ -118,9 +118,9 @@ The results in this file predate four default changes that the backends file now
   ahead of eviction past 90% occupancy. Exclusive DRAM writes from HBM only at eviction ("no write-ahead, as the
   simulator"); whether DRAM -> SSD still writes ahead under exclusive DRAM is unverified (read `kvpool/writeback.py`). The simulator writes at eviction and charges no write time
   (eval_m6.md item 5: "the sim charges no write cost").
-- **CUDA graphs (impact unverified).** `RunConfig.cuda_graphs`: microbatches up to 8,192 tokens replay a graph per
-  power-of-2 bucket (padded to it). The preset sets no `cudagraph_capture_sizes`, so the simulator times every
-  microbatch eagerly at its own size.
+- **CUDA graphs.** `RunConfig.cuda_graphs`: the engine captures graphs of 128 tokens and of every multiple of 256 up to
+  8,192, and a microbatch replays the smallest one that holds it. The preset gives the same sizes in
+  `cudagraph_capture_sizes`.
 - **Null block.** The simulator's engine overhead is one null block of 128 tokens (204 KiB). The engine's reserved
   pages are unverified (`FakeConfig.num_blocks` comment counts one null block of 8,576 tokens before pages).
 - **External decode and the kept states.** The engine has no hand-back: a round adds one state, and a tier read moves

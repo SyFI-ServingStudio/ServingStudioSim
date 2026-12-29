@@ -21,6 +21,9 @@ pools:
         replicas: 1
         arch:
           type: minimax_m4_dp_attn_ep_moe_dspark
+          # No engine runs MiniMax-M4, so nothing says which CUDA graphs it would have. [] prices it eager, an
+          # assumption: an engine with graphs pads small decode batches, so they look cheaper here.
+          cudagraph_capture_sizes: []
           model_config: model/config/minimax_m4.json
           fp8: true
           dp_size: 8
