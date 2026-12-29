@@ -68,11 +68,9 @@ DOC = KernelDoc(
     ),
     default_metric="memory_bandwidth_gbps",
     method=(
-        "torch is timed with CUDA events: five warm-up calls, then a loop of "
-        "back-to-back calls, taking the median of three runs. vllm_cuda and "
-        "vllm_fork_cuda use CUPTI kernel time with the L2 cache flushed before "
-        "each call and count every launch of the call, the workspace memset and"
-        " the persistent kernel. A vllm_cuda, vllm_cuda_graph or vllm_cuda_cooperative time is the "
+        "CUPTI kernel time with the L2 cache flushed before each call, over every launch of "
+        "the call: for vllm_cuda and vllm_fork_cuda the workspace memset and the persistent "
+        "kernel, for torch its separate launches, after five warm-up calls. A vllm_cuda, vllm_cuda_graph or vllm_cuda_cooperative time is the "
         "mean over 32 draws of the scores, launched equally often; deep_select and flashinfer_gvr2 "
         "are timed over every launch of their call with one draw. Operand construction and "
         "the output checks run "

@@ -59,9 +59,8 @@ DOC = KernelDoc(
     ),
     default_metric="time_ms",
     method=(
-        "torch masks and selects as separate launches, timed with CUDA events: "
-        "five warm-up calls, then a loop of back-to-back calls, taking the "
-        "median of three runs. vllm_cuda, deep_select, flashinfer_gvr2 and sglang_cuda run once "
+        "torch masks and selects as separate launches, and CUPTI counts all of them "
+        "after five warm-up calls. vllm_cuda, deep_select, flashinfer_gvr2 and sglang_cuda run once "
         "before the capture; CUPTI then counts only topKPerRowPrefill or "
         "topk_transform_prefill_kernel launches, or every launch of a deep_select "
         "or flashinfer_gvr2 call, with the L2 cache flushed before each. Those "

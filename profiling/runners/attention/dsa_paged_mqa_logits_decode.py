@@ -739,7 +739,7 @@ def profile_dsa_paged_mqa_logits_decode_torch(
                 max_model_len=max_model_len,
             )
 
-        time_ms = Timer.cuda_event(kernel, warmup=5)
+        time_ms = Timer.cupti(kernel, warmup=5)
         energy_j = Energy.perf(
             kernel,
             warmup=5,

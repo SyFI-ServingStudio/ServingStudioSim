@@ -556,7 +556,7 @@ def test_ragged_requests_keep_the_longest_context_and_the_fill() -> None:
     assert operands[2].tolist() == [[n - 1, n] for n in last]
 
 
-def test_profile_uses_cuda_event_total_and_returns_compute_metrics(monkeypatch) -> None:
+def test_profile_times_every_launch_and_returns_compute_metrics(monkeypatch) -> None:
     from profiling.runners.attention import dsa_persistent_topk_decode as runner
 
     operands = runner._build_operands(
@@ -574,7 +574,7 @@ def test_profile_uses_cuda_event_total_and_returns_compute_metrics(monkeypatch) 
 
     calls = []
 
-    def fake_cuda_event(kernel, *, warmup):
+    def fake_cupti(kernel, *, warmup):
         calls.append(("timer", warmup, kernel()))
         return 0.5
 
@@ -582,7 +582,7 @@ def test_profile_uses_cuda_event_total_and_returns_compute_metrics(monkeypatch) 
         calls.append(("energy", warmup, per_iter_time_ms, kernel()))
         return 0.25
 
-    monkeypatch.setattr(runner.Timer, "cuda_event", fake_cuda_event)
+    monkeypatch.setattr(runner.Timer, "cupti", fake_cupti)
     monkeypatch.setattr(runner.Energy, "perf", fake_energy)
 
     metrics = runner.profile_dsa_persistent_topk_decode_torch(
@@ -617,7 +617,7 @@ def test_profile_translates_runtime_failure(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         runner.Timer,
-        "cuda_event",
+        "cupti",
         lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("synthetic failure")),
     )
     with pytest.raises(KernelLaunchFailed, match="synthetic failure"):

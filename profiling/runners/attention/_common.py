@@ -13,8 +13,8 @@ prefill + rect share one caller in ``flashinfer_attn_prefill_and_rect.py`` (they
 ``causal``); decode keeps its own (different wrapper) in ``flashinfer_decode.py``.
 FLOPs/byte accounting mirrors ``ref/profile/attention/flashinfer_profiler.py``
 (FlashInfer-style ``attention_flops``), minus all DB / sweep / CLI machinery (L1b
-owns those). NOTE: timing now uses Timer.cupti (cold-L2, kernel-only) rather than
-the ref's Timer.do_bench, so absolute times diverge from that reference.
+owns those). NOTE: timing uses Timer.cupti (cold-L2, kernel-only) rather than
+the ref's Triton benchmark loop, so absolute times diverge from that reference.
 """
 
 from __future__ import annotations
@@ -274,8 +274,8 @@ def measure(
 
     Timer.cupti measures kernel-only time with cold L2, sampling adaptively until
     the mean converges (no warmup). kernel_name=None sums every kernel the closure
-    launches in the window. NOTE: this diverges from the ref's do_bench (warm,
-    wall-clock) measurement -- the recorded numbers are cold-L2 kernel-only.
+    launches in the window. NOTE: the ref times a warm loop by
+    wall clock; the recorded numbers are cold-L2 kernel-only.
     """
     time_ms = Timer.cupti(benchmark_fn)
     energy_j = Energy.perf(
