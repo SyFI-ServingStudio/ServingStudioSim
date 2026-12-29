@@ -18,7 +18,11 @@ from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.attention._dsa_causal_tail import reject_queries_per_key
-from profiling.runners.attention.dsa_mqa_logits_prefill import _scheduled_work
+from profiling.runners.attention.dsa_mqa_logits_prefill import (
+    BF16_BYTES,
+    _logical_scheduled_bytes,
+    _scheduled_work,
+)
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
@@ -161,15 +165,15 @@ def profile_dsa_mqa_logits_prefill_cudnn_dsa(
         raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     # The kind's FLOP and byte conventions (DeepGEMM's tile schedule), with bf16 q and k.
-    _sum_w, scheduled_cells, flops = _scheduled_work(
+    _sum_w, _scheduled_cells, flops = _scheduled_work(
         num_queries=num_queries, num_keys=num_keys, num_heads=num_heads, head_dim=head_dim
     )
-    # bf16 queries and keys read once, fp32 weights, two span ints per query, fp32 logits.
-    logical_bytes = (
-        2 * (num_queries * num_heads + num_keys) * head_dim
-        + 4 * num_queries * num_heads
-        + 8 * num_queries
-        + 4 * scheduled_cells
+    logical_bytes = _logical_scheduled_bytes(
+        num_queries=num_queries,
+        num_keys=num_keys,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        **BF16_BYTES,
     )
     seconds = time_ms / 1000.0
     return ComputeMetrics(

@@ -5,17 +5,11 @@ import math
 import numpy as np
 import torch
 
+from profiling.runners.attention.distinct_rows import distinct_block_tokens
 
-def make_inputs(
-    rows, context, heads, qk_dim, v_dim, page, topk, rows_per_request, *, device="cuda"
-):
-    """context is the final visible length in a group of successive query rows.
 
-    Each request's page table is randomly permuted. Bound the synthetic cache,
-    not the queried geometry: if the nominal cache exceeds 1 GiB, cycle request
-    tables. Random choices per row are still independent. Never store an R×C
-    tensor of scores or a full projection tensor for the KV input.
-    """
+def select_blocks(rows, context, qk_dim, page, topk, rows_per_request):
+    """Numpy ``(blocks, table, request, position)`` of :func:`make_inputs`, from a fixed seed."""
     width = min(topk, math.ceil(context / page))
     group = min(rows, context, rows_per_request or rows)
     pages = math.ceil(context / page)
@@ -35,13 +29,35 @@ def make_inputs(
             fixed = [last, 0, last - 1][:width]
             rest = rng.choice(last - 2, width - len(fixed), replace=False) + 1 if width > 3 else []
             blocks[i] = rng.permutation(np.asarray([*fixed, *rest], dtype=np.int32))
+    return blocks, table, req, pos
+
+
+def tokens_read(blocks, table, req, pos, page):
+    """``(pairs, distinct)`` visible tokens of the selected blocks: summed over
+    the rows, and each physical cache token once."""
+    visible = (pos[:, None] - blocks * page + 1).clamp(0, page) * (blocks >= 0)
+    physical = torch.where(blocks >= 0, table[req.long()].gather(1, blocks.clamp(min=0).long()), -1)
+    return int(visible.sum()), distinct_block_tokens(torch, physical, visible)
+
+
+def make_inputs(
+    rows, context, heads, qk_dim, v_dim, page, topk, rows_per_request, *, device="cuda"
+):
+    """context is the final visible length in a group of successive query rows.
+
+    Each request's page table is randomly permuted. Bound the synthetic cache,
+    not the queried geometry: if the nominal cache exceeds 1 GiB, cycle request
+    tables. Random choices per row are still independent. Never store an R×C
+    tensor of scores or a full projection tensor for the KV input.
+    """
+    selection = select_blocks(rows, context, qk_dim, page, topk, rows_per_request)
     generator = torch.Generator(device=device).manual_seed(1719)
     # Bounded, signed E4M3 bytes; initialize directly without a large FP32 cache.
     cache = (
         torch.randint(
             0,
             256,
-            (pages * tables * page, qk_dim),
+            (selection[1].size * page, qk_dim),
             dtype=torch.uint8,
             generator=generator,
             device=device,
@@ -52,7 +68,7 @@ def make_inputs(
     q = torch.randn(
         (rows, heads, qk_dim), generator=generator, device=device, dtype=torch.bfloat16
     ).to(torch.float8_e4m3fn)
-    meta = [torch.as_tensor(a, device=device) for a in (blocks, table, req, pos)]
+    meta = [torch.as_tensor(a, device=device) for a in selection]
     out = torch.empty((rows, heads, v_dim), dtype=torch.bfloat16, device=device)
     return q, cache, *meta, out
 

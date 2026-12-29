@@ -3,7 +3,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::causal_rows;
-use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -79,7 +79,7 @@ fn rows_read(config: &CompressedSparseMlaPrefillKernelConfig, pairs: &[(u32, u32
         .map(|&(queries, context)| {
             let window = causal_rows::capped(queries, context, config.window_size);
             let selected = if config.compress_ratio > 1 {
-                causal_rows::compressed(queries, context, config.compress_ratio, Some(config.selected_k))
+                causal_rows::compressed(queries, context, config.compress_ratio, config.selected_k)
             } else {
                 0.0
             };
@@ -144,27 +144,8 @@ fn canonical_pairs(
         .then_some(pairs)
 }
 
-/// The most requests a profiled batch holds: 16 launches of four.
-const PROFILED_REQUESTS: usize = 64;
-
-/// The profiler's logical bytes: q, the padded top-k plus window indices and
-/// their lengths, the selected cache rows (compressed top-k and window), the
-/// output, and the max/lse rows.
-fn logical_bytes(
-    config: &CompressedSparseMlaPrefillKernelConfig,
-    input: &CompressedSparseMlaPrefillKernelInput,
-) -> f64 {
-    let heads = f64::from(config.num_heads.get());
-    let head_dim = f64::from(config.head_dim.get());
-    let queries: f64 = input.query_context_pairs.iter().map(|&(queries, _)| f64::from(queries)).sum();
-    let valid = rows_read(config, &input.query_context_pairs);
-    let per_query = f64::from(config.q_dtype.size_bytes()) * heads * head_dim
-        + 4.0 * f64::from(config.window_size + config.selected_k)
-        + 4.0
-        + f64::from(config.output_dtype.size_bytes()) * heads * f64::from(config.value_dim.get())
-        + 8.0 * heads;
-    queries * per_query + f64::from(config.cache_dtype.size_bytes()) * valid * head_dim
-}
+/// The context points the kernel is measured at, up to `max_model_len`.
+const CONTEXTS: [u32; 10] = [1, 32, 128, 512, 2048, 8192, 32768, 65536, 262144, 1048576];
 
 pub struct CompressedSparseMlaPrefillSpec;
 
@@ -173,7 +154,7 @@ impl KernelSpec for CompressedSparseMlaPrefillSpec {
     type Input = CompressedSparseMlaPrefillKernelInput;
 
     const KIND: KernelKind = "compressed_sparse_mla_prefill";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         // Neither is a kernel limit: the runner takes any chunk and any positive top-k (`compressed_sparse_mla_prefill_flashmla.py`).
@@ -191,10 +172,7 @@ impl KernelSpec for CompressedSparseMlaPrefillSpec {
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![
             causal_rows::query_axis(&causal_rows::PREFILL_QUERIES, config.max_num_batched_tokens),
-            Axis::values([1, 32, 128, 512, 2048, 8192, 32768, 65536, 262144, 1048576])
-                .into_iter()
-                .filter(|&context| context <= f64::from(config.max_model_len))
-                .collect(),
+            causal_rows::context_axis(&CONTEXTS, config.max_model_len),
             Axis::values([1, 2, 4, 8, 16]),
         ])
     }
@@ -205,7 +183,15 @@ impl KernelSpec for CompressedSparseMlaPrefillSpec {
 
     fn cache_coords(config: &Self::Config, input: &Self::Input) -> Coords {
         let (num_queries, _, launches) = input.work();
-        Coords::new([f64::from(num_queries), equivalent_context(config, input), f64::from(launches)])
+        let compressed = if config.compress_ratio > 1 { config.selected_k * config.compress_ratio } else { 0 };
+        let requests = request_count(num_queries, launches).expect("every request has a query row");
+        let context = causal_rows::within_axis(
+            equivalent_context(config, input),
+            causal_rows::last_context(&CONTEXTS, config.max_model_len),
+            num_queries.div_ceil(requests),
+            config.window_size.max(compressed),
+        );
+        Coords::new([f64::from(num_queries), context, f64::from(launches)])
     }
 
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
@@ -261,33 +247,6 @@ impl KernelSpec for CompressedSparseMlaPrefillSpec {
     }
 }
 
-impl CompressedSparseMlaPrefillSpec {
-    /// Requests run four to a launch, one launch after another, so a batch
-    /// past the profiled 16 launches is the sum of 64-request batches. Past
-    /// the query and context axes the launch holds its bandwidth: on H200 the
-    /// largest measured points sit within 9% of their neighbor's bandwidth and
-    /// up to 39% off its TFLOPS.
-    fn off_grid(
-        config: &<Self as KernelSpec>::Config,
-        _grid: &SweepGrid,
-        input: &<Self as KernelSpec>::Input,
-        _backend: &'static str,
-    ) -> OffGrid<<Self as KernelSpec>::Input> {
-        if input.query_context_pairs.len() > PROFILED_REQUESTS {
-            return OffGrid::Launches(
-                input
-                    .query_context_pairs
-                    .chunks(PROFILED_REQUESTS)
-                    .map(|pairs| CompressedSparseMlaPrefillKernelInput {
-                        query_context_pairs: pairs.to_vec(),
-                    })
-                    .collect(),
-            );
-        }
-        OffGrid::Bandwidth(logical_bytes(config, input))
-    }
-}
-
 register_kernel!(
     CompressedSparseMlaPrefillKernel,
     CompressedSparseMlaPrefillSpec
@@ -309,16 +268,6 @@ mod tests {
         };
         assert_eq!(input.coords()[0], 15.0);
         assert_eq!(input.coords()[2], 2.0);
-    }
-
-    #[test]
-    fn logical_bytes_match_a_measured_row() {
-        // A profiled H200 row's logged bandwidth x time.
-        let config = config();
-        let input = CompressedSparseMlaPrefillKernelInput {
-            query_context_pairs: vec![(1, 8192); 4],
-        };
-        assert_eq!(logical_bytes(&config, &input), 3_158_032.0);
     }
 
     #[test]
@@ -347,20 +296,19 @@ mod tests {
     }
 
     #[test]
-    fn more_than_sixteen_launches_split_into_profiled_batches() {
-        let config = config();
-        let input = CompressedSparseMlaPrefillKernelInput {
-            query_context_pairs: vec![(16, 4096); 130],
+    fn a_context_past_the_axis_keeps_its_end_once_every_row_reads_its_cap() {
+        // Defect caught: a launch that reads the same rows priced as more work because its context is longer.
+        let context = |compress_ratio: u32, max_model_len: u32, pairs: Vec<(u32, u32)>| {
+            let selected_k = if compress_ratio == 1 { 0 } else { 512 };
+            let config = CompressedSparseMlaPrefillKernelConfig { compress_ratio, selected_k, max_model_len, ..config() };
+            CompressedSparseMlaPrefillSpec::cache_coords(&config, &CompressedSparseMlaPrefillKernelInput { query_context_pairs: pairs })[1]
         };
-        let OffGrid::Launches(launches) =
-            CompressedSparseMlaPrefillSpec::off_grid(&config, &CompressedSparseMlaPrefillSpec::sweep_grid(&config), &input, "vllm_flashmla_bf16")
-        else {
-            panic!("130 requests must split into launches");
-        };
-        let sizes: Vec<_> = launches
-            .iter()
-            .map(|l| l.query_context_pairs.len())
-            .collect();
-        assert_eq!(sizes, [64, 64, 2]);
+        // 4:1 fills 512 at 2048 tokens; the axis ends at 65536 for a limit of 131072.
+        assert_eq!(context(4, 131_072, vec![(2048, 131_072)]), 65536.0);
+        // 128:1 fills 512 at 65536 tokens: at the axis's end four requests of one row have it, of two rows not.
+        assert_eq!(context(128, 131_072, vec![(1, 131_072); 4]), 65536.0);
+        assert_eq!(context(128, 131_072, vec![(2, 131_072); 4]), 131_072.0);
+        // The window alone fills at 128 tokens.
+        assert_eq!(context(1, 131_072, vec![(2048, 131_072)]), 65536.0);
     }
 }

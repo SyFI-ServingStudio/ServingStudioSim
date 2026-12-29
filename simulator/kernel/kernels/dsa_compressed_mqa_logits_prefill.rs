@@ -4,7 +4,7 @@ use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::interp::{CoverageFlags, LeafMetrics};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::causal_rows;
-use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -86,7 +86,7 @@ pub(crate) fn price_batch(
     let (num_queries, ..) = input.work();
     let most_queries = causal_rows::PREFILL_QUERIES[causal_rows::PREFILL_QUERIES.len() - 1].min(max_num_batched_tokens);
     let one_context = pairs.iter().all(|&(_, context)| context == pairs[0].1);
-    // Past the query axis `off_grid` answers for the whole batch, not for a piece.
+    // Past the query axis the trend is asked about the whole batch, not about a piece.
     if one_context || num_queries > most_queries {
         return point(coords);
     }
@@ -108,7 +108,7 @@ pub(crate) fn price_batch(
     total
 }
 
-const REQUEST_AXIS: [f64; 4] = [1.0, 4.0, 16.0, 64.0];
+const REQUEST_AXIS: [f64; 5] = [1.0, 4.0, 16.0, 64.0, 256.0];
 
 pub(crate) fn canonical_pairs(
     num_queries: u32,
@@ -164,27 +164,6 @@ pub struct DsaCompressedMqaLogitsPrefillKernelConfig {
     pub clean_logits: bool,
 }
 
-/// The profiler's logical bytes: q, each (query, compressed key) pair's key,
-/// key scale and logit, and each query's head weights and row bounds.
-fn logical_bytes(
-    config: &DsaCompressedMqaLogitsPrefillKernelConfig,
-    input: &DsaCompressedPrefillKernelInput,
-) -> f64 {
-    let heads = f64::from(config.num_heads.get());
-    let head_dim = f64::from(config.head_dim.get());
-    let (mut queries, mut pairs) = (0.0, 0.0);
-    for &(request_queries, context) in &input.query_context_pairs {
-        queries += f64::from(request_queries);
-        pairs += causal_rows::compressed(request_queries, context, config.compress_ratio, None);
-    }
-    let size = |dtype: DType| f64::from(dtype.size_bytes());
-    queries * (size(config.q_dtype) * heads * head_dim + size(config.weight_dtype) * heads + 8.0)
-        + pairs
-            * (size(config.k_dtype) * head_dim
-                + size(config.k_scale_dtype)
-                + size(config.output_dtype))
-}
-
 pub struct DsaCompressedMqaLogitsPrefillSpec;
 
 impl KernelSpec for DsaCompressedMqaLogitsPrefillSpec {
@@ -192,7 +171,7 @@ impl KernelSpec for DsaCompressedMqaLogitsPrefillSpec {
     type Input = DsaCompressedPrefillKernelInput;
 
     const KIND: KernelKind = "dsa_compressed_mqa_logits_prefill";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         // Not a kernel limit: it splits the step into launches, and every row was measured under this budget.
@@ -258,21 +237,6 @@ impl KernelSpec for DsaCompressedMqaLogitsPrefillSpec {
     }
 }
 
-impl DsaCompressedMqaLogitsPrefillSpec {
-    /// Past the grid the launches hold their bandwidth. On H200 the largest
-    /// measured points sit closer to their neighbor's bandwidth than to its
-    /// TFLOPS, and the 64-request edge already runs in the chunked regime
-    /// that more requests stay in.
-    fn off_grid(
-        config: &<Self as KernelSpec>::Config,
-        _grid: &SweepGrid,
-        input: &<Self as KernelSpec>::Input,
-        _backend: &'static str,
-    ) -> OffGrid<<Self as KernelSpec>::Input> {
-        OffGrid::Bandwidth(logical_bytes(config, input))
-    }
-}
-
 register_kernel!(
     DsaCompressedMqaLogitsPrefillKernel,
     DsaCompressedMqaLogitsPrefillSpec
@@ -309,17 +273,5 @@ mod tests {
         assert!((price(&[(2000, 2048), (1, 65536)]) - 101.0).abs() < 0.1);
         // Equal contexts read one point.
         assert!((price(&[(1024, 65536); 2]) - 2148.0).abs() < 0.1);
-    }
-
-    #[test]
-    fn logical_bytes_match_a_measured_row() {
-        // A profiled H200 row's logged bandwidth x time.
-        let config: DsaCompressedMqaLogitsPrefillKernelConfig =
-            serde_json::from_value(serde_json::json!({"gpu_name": "NVIDIA H200", "max_model_len": 1048576, "max_num_batched_tokens": 8192, "max_logits_bytes": 536870912, "compress_ratio": 4, "num_heads": 64, "head_dim": 128, "q_dtype": "fp8_e4m3", "k_dtype": "fp8_e4m3", "k_scale_dtype": "fp32", "weight_dtype": "fp32", "output_dtype": "fp32", "clean_logits": false, "backends": ["vllm_deepgemm_fp8"]}))
-            .unwrap();
-        let input = DsaCompressedPrefillKernelInput {
-            query_context_pairs: vec![(4, 512); 4],
-        };
-        assert_eq!(logical_bytes(&config, &input), 412_192.0);
     }
 }

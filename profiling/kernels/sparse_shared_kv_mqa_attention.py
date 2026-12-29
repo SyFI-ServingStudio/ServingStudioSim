@@ -16,6 +16,7 @@ from profiling.db.registry import (
 )
 
 KIND = "sparse_shared_kv_mqa_attention"
+MOVED_BYTES = RunnerRef("profiling.runners.attention.sparse_shared_kv_mqa_attention", "moved_bytes")
 
 
 @dataclass(frozen=True)
@@ -71,8 +72,9 @@ DOC = KernelDoc(
             "available."
         ),
         (
-            "GB/s counts logical selected KV bytes per row plus Q and BF16 output, "
-            "not measured DRAM traffic; shared pages can be served from L2."
+            "GB/s counts the selected KV tokens plus Q and BF16 output, not measured "
+            "DRAM traffic. A token that several rows select is counted once: after "
+            "its first read it stays in L2."
         ),
     ),
     reference="profiling.runners.attention.sparse_shared_kv_inputs",

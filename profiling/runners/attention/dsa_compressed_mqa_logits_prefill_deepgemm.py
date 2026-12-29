@@ -182,6 +182,24 @@ def _check_output(torch: Any, launch: Callable[[], Any], operands: _Operands) ->
         )
 
 
+def _logical_bytes(chunks: tuple[IndexerPrefillChunk, ...], num_heads: int, head_dim: int) -> int:
+    """Queries, weights and row bounds; the keys and scales each launch scores,
+    each read once by it; and one FP32 logit per (query, key) pair."""
+    queries = sum(chunk.num_queries for chunk in chunks)
+    return (
+        queries * num_heads * head_dim
+        + sum(chunk.keys_read for chunk in chunks) * (head_dim + 4)
+        + sum(chunk.valid_key_pairs for chunk in chunks) * 4
+        + queries * (num_heads * 4 + 8)
+    )
+
+
+def moved_bytes(*, backend: str, num_heads: int, head_dim: int, **args: Any) -> int:
+    """The bytes a stored row's call moves, from its args alone."""
+    chunks = _validate_args(num_heads=num_heads, head_dim=head_dim, **args)
+    return _logical_bytes(chunks, num_heads, head_dim)
+
+
 def profile_dsa_compressed_mqa_logits_prefill_deepgemm(
     query_context_pairs: tuple[tuple[int, int], ...],
     max_model_len: int,
@@ -232,13 +250,8 @@ def profile_dsa_compressed_mqa_logits_prefill_deepgemm(
 
         time_ms = Timer.cupti(run, kernel_name=None)
         energy_j = Energy.perf(run, per_iter_time_ms=time_ms)
-        total_queries = sum(chunk.num_queries for chunk in chunks)
         valid_key_pairs = sum(chunk.valid_key_pairs for chunk in chunks)
-        logical_bytes = (
-            total_queries * num_heads * head_dim
-            + valid_key_pairs * (head_dim + 4 + 4)
-            + total_queries * (num_heads * 4 + 8)
-        )
+        logical_bytes = _logical_bytes(chunks, num_heads, head_dim)
         nominal_flops = 2 * valid_key_pairs * num_heads * head_dim
         elapsed_seconds = time_ms / 1000.0
         return ComputeMetrics(

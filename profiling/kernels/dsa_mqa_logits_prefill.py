@@ -16,6 +16,7 @@ from profiling.db.registry import (
 )
 
 KIND: str = "dsa_mqa_logits_prefill"
+MOVED_BYTES = RunnerRef("profiling.runners.attention.dsa_mqa_logits_prefill", "moved_bytes")
 
 
 @dataclass(frozen=True)

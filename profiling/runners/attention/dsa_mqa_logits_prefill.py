@@ -39,6 +39,10 @@ _FP8_E4M3_MAX = 448.0
 _OPERAND_SEED = 0
 
 
+# The BF16 indexer's keys have no scale.
+BF16_BYTES = {"element_bytes": 2, "key_scale_bytes": 0}
+
+
 @dataclass(frozen=True)
 class _DsaMqaLogitsPrefillOperands:
     q: Any
@@ -315,6 +319,8 @@ def _logical_scheduled_bytes(
     num_heads: int,
     head_dim: int,
     queries_per_key: int = 1,
+    element_bytes: int = 1,
+    key_scale_bytes: int = 4,
 ) -> int:
     """Return the call's compulsory HBM traffic, excluding Torch/TMA intermediates.
 
@@ -333,12 +339,34 @@ def _logical_scheduled_bytes(
         queries_per_key=queries_per_key,
     )
     return (
-        num_queries * num_heads * head_dim
-        + head_dim * num_keys
-        + 4 * num_keys
+        element_bytes * num_queries * num_heads * head_dim
+        + element_bytes * head_dim * num_keys
+        + key_scale_bytes * num_keys
         + 4 * num_queries * num_heads
         + 8 * num_queries
         + 4 * scheduled_cells
+    )
+
+
+def moved_bytes(
+    *,
+    backend: str,
+    num_queries: int,
+    num_keys: int,
+    num_heads: int,
+    head_dim: int,
+    q_dtype: DType | str,
+    queries_per_key: int | None = None,
+    **_: Any,
+) -> int:
+    """The bytes a stored row's call moves, from its args alone."""
+    return _logical_scheduled_bytes(
+        num_queries=num_queries,
+        num_keys=num_keys,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        queries_per_key=queries_per_key or 1,
+        **(BF16_BYTES if DType.from_value(q_dtype) is DType.BF16 else {}),
     )
 
 

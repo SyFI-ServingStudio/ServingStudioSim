@@ -16,6 +16,7 @@ from profiling.db.registry import (
 )
 
 KIND = "dsa_sparse_mla_prefill"
+MOVED_BYTES = RunnerRef("profiling.runners.attention.dsa_sparse_mla_prefill", "moved_bytes")
 
 
 @dataclass(frozen=True)
@@ -61,7 +62,8 @@ DOC = KernelDoc(
         "O = softmax(softmax_scale · q · K_selectedᵀ) · V_selected",
         "Q = Σ request query counts; H = num_heads; K = selected_k; D = latent_dim + rope_dim",
         "TFLOPS = 2·H·Σvalid_counts·(D + value_dim) / time",
-        "logical bytes = Q·H·D + 4·Q·K + Σvalid_counts·D + 2·Q·H·value_dim + 8·Q·H",
+        "logical bytes = Q·H·D + 4·Q·K + R·D + 2·Q·H·value_dim + 8·Q·H",
+        "R = distinct cache tokens the selected indices name",
         "GB/s = logical bytes / time",
     ),
     default_metric="memory_bandwidth_gbps",
@@ -75,7 +77,12 @@ DOC = KernelDoc(
     ),
     caveats=(
         "Selected positions follow index_distribution within each row's causal "
-        "range; they are not recorded indexer selections.",
+        "range; they are not recorded indexer selections. Those spread wider than "
+        "recent_contiguous, which changes GB/s but not the time while the rows a launch "
+        "reads fit L2: on B200 fully scattered rows took within 4% of it over 262,144 "
+        "different cache rows, and 1.7 to 1.9 times as long over 524,288. Recorded "
+        "selections of one model at 65,000 to 230,000 tokens of context named 24,000 "
+        "to 60,000 different rows for 512 to 2,048 queries and up to 117,000 for 8,192 (medians).",
         "flashinfer_trtllm_fp8's output check covers shape and finiteness only. "
         "vllm_flashmla_upconvert_bf16 checks sampled workspace rows against a Torch"
         " dequantization and sampled query rows against Torch softmax attention.",
@@ -85,6 +92,9 @@ DOC = KernelDoc(
         "smaller workspace (5 x up to 256k) and so more chunks. Its query is BF16, "
         "not FP8, and its fp8_ds_mla cache row is 656 bytes, not 576; neither the query-quant slot "
         "nor KV capacity changes with the backend.",
+        "A key that several queries read is counted once per launch in GB/s: after its first "
+        "read it is in L2, or could be: a launch that takes the keys a block at a time keeps "
+        "each block there until every query has read it.",
         "TFLOPS counts only valid slots; masked selected_k slots take time but do "
         "no attention work. GB/s includes 8 bytes per query head for outputs this "
         "call does not return. For vllm_flashmla_upconvert_bf16 the bytes use BF16"
@@ -153,6 +163,8 @@ register(
                 "vLLM FLASHMLA_SPARSE prefill: cp_gather_and_upconvert_fp8_kv_cache of every"
                 " prefill request's fp8_ds_mla context to a BF16 workspace, FlashMLA"
                 " flash_mla_sparse_fwd (BF16, topk_length) over it, then the output copy."
+                " The gather copies the whole context, so a longer context is more work even"
+                " when no query selects more rows."
                 " Needs 64 or 128 heads and selected_k a multiple of FlashMLA's top-k tile."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/v1/attention/backends/mla/flashmla_sparse.py",

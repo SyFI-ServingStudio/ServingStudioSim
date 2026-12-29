@@ -152,8 +152,13 @@ input past the profiled grid, and what that rests on.
   flat across its largest shapes. An input nowhere below the grid never costs less
   than the edge, and one without bytes takes the trend. `OffGrid::Launches` splits
   an input the kernel runs as independent sequential launches and sums them.
-  `OffGrid::Trend` is the trend. `dsa_sparse_mla_prefill` (bandwidth) and
-  `compressed_sparse_mla_prefill` (64-request launches, then bandwidth) are examples.
+  `OffGrid::Trend` is the trend. `kv_compress_store` (bandwidth) and
+  `sparse_indexer_logits_prefill` (launches) are examples.
+
+An axis can end where the work does: a query row reads at most its top-k and window,
+so once every row reads that many, a longer context is the same launch. There
+`cache_coords` stays at the axis's last point (`causal_rows::within_axis`), which is not
+extrapolation.
 
 A missing grid point is never a reason to reject a shape the production kernel runs.
 
