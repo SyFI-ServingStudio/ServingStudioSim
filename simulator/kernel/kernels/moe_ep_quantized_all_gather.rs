@@ -5,10 +5,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
-use crate::kernels::moe_ep_all_gather::{
-    canonical_tokens, collective_grid_with_totals, extra_total_off_the_zero_line,
-    MoeEpCollectiveKernelInput,
-};
+use crate::kernels::moe_ep_all_gather::{collective_grid, split_tokens, MoeEpCollectiveKernelInput};
 use crate::sweep::SweepGrid;
 use crate::{Dim, KernelConfig};
 
@@ -58,18 +55,15 @@ impl KernelSpec for MoeEpQuantizedAllGatherSpec {
     }
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        collective_grid_with_totals(config.max_total_tokens, &config.extra_total_tokens)
+        collective_grid(config.num_gpus, config.max_total_tokens, &config.extra_total_tokens)
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache2DLinear(Extrapolation::Sum)
+        CacheKind::Cache2DLinear(Extrapolation::Product)
     }
 
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
-        grid.expand_2d(|total, ragged_max| {
-            canonical_tokens(config.num_gpus, total as u32, ragged_max as u32).is_none()
-                || extra_total_off_the_zero_line(total as u32, ragged_max as u32)
-        })
+        grid.expand_2d(|total, split| split_tokens(config.num_gpus, total, split).is_none())
     }
 
     fn enumerate(
@@ -77,10 +71,9 @@ impl KernelSpec for MoeEpQuantizedAllGatherSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        grid.expand_2d(|total, ragged_max| {
-            let per_rank_tokens =
-                canonical_tokens(config.num_gpus, total as u32, ragged_max as u32)
-                    .unwrap_or_else(|| vec![total as u32; config.num_gpus as usize]);
+        grid.expand_2d(|total, split| {
+            let per_rank_tokens = split_tokens(config.num_gpus, total, split)
+                .unwrap_or_else(|| vec![total as u32; config.num_gpus as usize]);
             ArgsPayload::new()
                 .with("backend", backend)
                 .with("num_gpus", config.num_gpus)
