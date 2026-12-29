@@ -2927,6 +2927,41 @@ mod tests {
         assert_eq!(chunks, vec![vec![400, 600, 1048], vec![500, 700]]);
     }
 
+    /// A per-request cap leaves room beside a long prompt. Catches late
+    /// binding counting the whole prompt as this step's work, which keeps a
+    /// request waiting that a rank could take now.
+    #[test]
+    fn late_binding_counts_a_long_prompt_by_what_it_takes_this_step() {
+        let config = WorkerConfig {
+            microbatch_budget: MicrobatchBudget {
+                long_prefill_token_threshold: Some(1000),
+                ..MicrobatchBudget::default()
+            },
+            ..late(WorkerConfig::default())
+        };
+        // Both long prompts are queued, then offered.
+        let (chunks, queued) = first_microbatch(&[3000, 3000, 500], config.clone());
+        assert_eq!(chunks, vec![vec![1000, 500], vec![1000]]);
+        assert_eq!(queued, 0);
+        // Both have started when the short one arrives.
+        let store = shared_with(&[(0, 3000, 1), (1, 3000, 1), (2, 500, 1)]);
+        let mut worker = dp2_head(store, 4, wide(config));
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(0)));
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(1)));
+        let mut events = Vec::new();
+        worker.tick(Time::ZERO, &mut events);
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(2)));
+        worker.tick(Time::from_ms(1.0), &mut events);
+        worker.tick(Time::from_ms(2.0), &mut events);
+        assert_eq!(
+            launched_rank_chunks(&events),
+            vec![
+                vec![vec![1000], vec![1000]],
+                vec![vec![1000, 500], vec![1000]],
+            ]
+        );
+    }
+
     #[test]
     fn even_rank_split_cuts_every_rank_to_the_least_loaded_one() {
         let config = WorkerConfig {

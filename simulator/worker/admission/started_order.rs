@@ -281,25 +281,30 @@ fn shortest_first(
 }
 
 /// The prefill work a fill schedules ahead of a queued request, for late
-/// binding: a request offered to the partition is admitted this step exactly
-/// when the work ahead of it is under the partition's budget (each admitted
-/// prompt takes the rest of the budget up to its remaining tokens). Every
-/// amount is prefill tokens to compute. A landed read is in the shared queue
-/// under late binding, so among the offers.
+/// binding: a request offered to the partition should be admitted this step
+/// when the work ahead of it is under the partition's budget. Who goes first
+/// is the fill's own rule; the amounts are an estimate, the prefill tokens a
+/// prompt computes up to the per-request cap (a chunk that ends early on a
+/// checkpoint takes fewer). A landed read is in the shared queue under late
+/// binding, so among the offers.
 #[derive(Clone, Debug)]
 pub(in crate::worker) struct WorkAhead {
     /// The partition's fill, offers aside. Not ranked, and not by class: late
     /// binding combines with neither.
     steps: Vec<FillStep>,
-    /// Requests offered so far this step, overdue and pending.
+    /// The most tokens one prompt takes in a step.
+    most_per_prompt: u32,
+    /// Tokens the requests offered so far take this step,
+    /// overdue and pending.
     offered_overdue: u64,
     offered_pending: u64,
 }
 
 impl WorkAhead {
-    pub(in crate::worker) fn new(steps: Vec<FillStep>) -> Self {
+    pub(in crate::worker) fn new(steps: Vec<FillStep>, most_per_prompt: u32) -> Self {
         Self {
             steps,
+            most_per_prompt,
             offered_overdue: 0,
             offered_pending: 0,
         }
@@ -320,7 +325,7 @@ impl WorkAhead {
                 }
                 FillStep::Started(_) => true,
             })
-            .map(FillStep::started_tokens)
+            .map(|step| self.started_tokens(step))
             .sum();
         let pending = if overdue { 0 } else { self.offered_pending };
         started + self.offered_overdue + pending
@@ -328,26 +333,24 @@ impl WorkAhead {
 
     /// The partition was offered a request that computes `tokens`.
     pub(in crate::worker) fn offer(&mut self, overdue: bool, tokens: u32) {
+        let takes = u64::from(tokens.min(self.most_per_prompt));
         if overdue {
-            self.offered_overdue += u64::from(tokens);
+            self.offered_overdue += takes;
         } else {
-            self.offered_pending += u64::from(tokens);
+            self.offered_pending += takes;
         }
     }
 
-    /// All the work the partition holds this step.
+    /// All the work the partition can take this step.
     pub(in crate::worker) fn total(&self) -> u64 {
-        self.steps.iter().map(FillStep::started_tokens).sum::<u64>()
-            + self.offered_overdue
-            + self.offered_pending
+        let started = self.steps.iter().map(|step| self.started_tokens(step));
+        started.sum::<u64>() + self.offered_overdue + self.offered_pending
     }
-}
 
-impl FillStep {
-    fn started_tokens(&self) -> u64 {
-        match self {
-            Self::Started(prompt) => u64::from(prompt.remaining),
-            Self::Queued(_) => 0,
+    fn started_tokens(&self, step: &FillStep) -> u64 {
+        match step {
+            FillStep::Started(prompt) => u64::from(prompt.remaining.min(self.most_per_prompt)),
+            FillStep::Queued(_) => 0,
         }
     }
 }
@@ -548,7 +551,7 @@ mod tests {
             prompt(1, 1000, false),
             prompt(2, 100, true),
         ];
-        let mut ahead = WorkAhead::new(fill_steps(order, QueueRules::default(), started));
+        let mut ahead = WorkAhead::new(fill_steps(order, QueueRules::default(), started), u32::MAX);
         ahead.offer(true, 10_000);
         ahead.offer(false, 100_000);
         ahead

@@ -84,7 +84,8 @@ impl<P: PendingOrderPolicy> SharedQueue<P> {
             .zip(&self.started)
             .map(|(rank, started)| {
                 let order = self.started_order;
-                WorkAhead::new(self.steps_of(order, kv_store, context, rank, started, now))
+                let steps = self.steps_of(order, kv_store, context, rank, started, now);
+                WorkAhead::new(steps, self.sizing.budget.most_per_prompt())
             })
             .collect();
         self.late.offer(kv_store, &mut ranks, budgets, now);

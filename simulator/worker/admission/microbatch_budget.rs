@@ -136,6 +136,11 @@ impl MicrobatchBudget {
         budget
     }
 
+    /// The most prefill tokens one prompt takes in an iteration.
+    pub(crate) fn most_per_prompt(&self) -> u32 {
+        self.long_prefill_token_threshold.unwrap_or(u32::MAX)
+    }
+
     /// The next chunk of `resolved_prefill` within `budget`, capped per request
     /// by the threshold. The threshold also lowers the chunk cap the checkpoint
     /// alignment compares its quantum against, as vLLM's
@@ -147,7 +152,7 @@ impl MicrobatchBudget {
         alignment: Option<ChunkEndAlignment>,
         max_batch_tokens: u32,
     ) -> u32 {
-        let threshold = self.long_prefill_token_threshold.unwrap_or(u32::MAX);
+        let threshold = self.most_per_prompt();
         next_chunk_tokens(
             resolved_prefill,
             budget.min(threshold),
