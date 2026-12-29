@@ -215,7 +215,6 @@ def _launch(public_op: Any, operands: _Operands, schedule_metadata: Any, max_mod
         operands.block_table,
         schedule_metadata,
         max_model_len,
-        clean_logits=False,
     )
 
 

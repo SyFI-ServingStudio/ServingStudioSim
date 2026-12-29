@@ -351,7 +351,7 @@ def profile_gdn_causal_conv_prefill_dao_channellast(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     flops = _semantic_flops(
         batch_size=args.batch_size,

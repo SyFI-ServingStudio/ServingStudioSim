@@ -82,7 +82,7 @@ def profile_clamped_swiglu_vllm_inductor(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     elapsed_seconds = time_ms / 1000.0
     logical_bytes = 6 * num_rows * hidden_dim

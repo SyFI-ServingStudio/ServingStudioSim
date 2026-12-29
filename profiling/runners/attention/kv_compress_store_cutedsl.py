@@ -424,21 +424,23 @@ def profile_kv_compress_store_cutedsl(
     except ImportError as exc:
         raise ProfilerNotImplemented(f"{_BACKEND} requires PyTorch") from exc
     try:
-        from vllm.models.deepseek_v4.common.ops.save_partial_states import save_partial_states
+        from vllm.models.deepseek_v4.common.ops.save_partial_states import (
+            _SAVE_PARTIAL_STATES_KERNEL as save_op,
+        )
         from vllm.models.deepseek_v4.nvidia.ops.sparse_attn_compress_cutedsl import (
-            compress_norm_rope_store_cutedsl,
+            _SPARSE_ATTN_COMPRESSOR_CUTEDSL_KERNEL as compress_op,
         )
 
         require_cutedsl(_BACKEND)
         device = torch.device("cuda", torch.cuda.current_device())
         operands = _build_operands(torch, shape, device)
-        _check_output(torch, save_partial_states, compress_norm_rope_store_cutedsl, operands, shape)
+        _check_output(torch, save_op, compress_op, operands, shape)
 
         def run() -> None:
-            _launch(save_partial_states, compress_norm_rope_store_cutedsl, operands, shape)
+            _launch(save_op, compress_op, operands, shape)
 
-        # The semantic tail includes save_partial_states followed by the public
-        # compressor/store callable: two launches for C4, three for C128.
+        # The semantic tail includes the partial-state store followed by the
+        # compressor/store launcher: two launches for C4, three for C128.
         time_ms = Timer.cupti(run, kernel_name=None)
         energy_j = Energy.perf(run, per_iter_time_ms=time_ms)
         flops, logical_bytes = _logical_work(shape)

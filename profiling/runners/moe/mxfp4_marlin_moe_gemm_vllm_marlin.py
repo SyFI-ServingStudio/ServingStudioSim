@@ -257,7 +257,7 @@ def profile_mxfp4_marlin_moe_gemm_vllm_marlin(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     elapsed_seconds = time_ms / 1000.0
     flops = 2 * sum(shape.per_group_batches) * shape.n * shape.k

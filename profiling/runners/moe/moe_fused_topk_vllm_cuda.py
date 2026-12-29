@@ -248,7 +248,7 @@ def profile_moe_fused_topk_vllm_cuda(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     flops = _semantic_flops(
         num_tokens=args.num_tokens,

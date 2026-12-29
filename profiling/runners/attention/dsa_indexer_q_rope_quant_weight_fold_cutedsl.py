@@ -16,7 +16,7 @@ _ROPE_DIM = 64
 # fp8_max and the amax floor are literals in IndexerQFp8Kernel.kernel.
 _FP8_MAX = 448.0
 _SCALE_EPSILON = 1.0e-4
-# fused_indexer_q_rope_quant_fp8_cutedsl compiles coarsen 1 and 4 for every
+# The launcher (vLLM _INDEXER_Q_FP8_KERNEL) compiles coarsen 1 and 4 for every
 # call, and the kernel asserts num_heads % coarsen == 0.
 _HEAD_MULTIPLE = 4
 _STORAGE_IDENTITY = (
@@ -164,14 +164,14 @@ def _build_operands(torch: Any, shape: _Shape, device: Any) -> _Operands:
 
 def _launch(public_op: Any, operands: _Operands, shape: _Shape) -> None:
     public_op(
-        operands.positions,
-        operands.q,
-        operands.cos_sin_cache,
-        operands.weights,
-        shape.softmax_scale,
-        shape.head_scale,
-        operands.q_fp8,
-        operands.weights_out,
+        positions=operands.positions,
+        q=operands.q,
+        cos_sin_cache=operands.cos_sin_cache,
+        weights=operands.weights,
+        weights_softmax_scale=shape.softmax_scale,
+        weights_head_scale=shape.head_scale,
+        q_fp8=operands.q_fp8,
+        weights_out=operands.weights_out,
     )
 
 
@@ -261,7 +261,7 @@ def profile_dsa_indexer_q_rope_quant_weight_fold_cutedsl(
     try:
         import torch
         from vllm.models.deepseek_v4.nvidia.ops.fused_indexer_q_cutedsl import (
-            fused_indexer_q_rope_quant_fp8_cutedsl,
+            _INDEXER_Q_FP8_KERNEL as launcher,
         )
     except ImportError as exc:
         raise ProfilerNotImplemented(f"{_BACKEND} requires pinned vLLM CuteDSL") from exc
@@ -269,10 +269,10 @@ def profile_dsa_indexer_q_rope_quant_weight_fold_cutedsl(
         require_cutedsl(_BACKEND)
         device = torch.device("cuda", torch.cuda.current_device())
         operands = _build_operands(torch, shape, device)
-        _check_output(torch, fused_indexer_q_rope_quant_fp8_cutedsl, operands, shape)
+        _check_output(torch, launcher, operands, shape)
 
         def run() -> None:
-            _launch(fused_indexer_q_rope_quant_fp8_cutedsl, operands, shape)
+            _launch(launcher, operands, shape)
 
         time_ms = Timer.cupti(run, kernel_name=None)
         energy_j = Energy.perf(run, per_iter_time_ms=time_ms)

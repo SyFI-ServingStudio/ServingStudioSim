@@ -230,7 +230,7 @@ def profile_gdn_gated_rms_norm_vllm_triton(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     flops = _semantic_flops(m=args.m, hidden=args.hidden)
     logical_bytes = _logical_bytes(m=args.m, hidden=args.hidden, dtype=args.dtype)

@@ -197,7 +197,7 @@ def profile_gdn_chunk_delta_rule_flashinfer(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     flops = _semantic_flops(args)
     logical_bytes = _logical_bytes(args)

@@ -90,14 +90,10 @@ def test_public_launches_preserve_production_argument_order():
         weights="weights",
         row_starts="starts",
         row_ends="ends",
+        max_row_keys=7,
     )
-    launch_mqa(lambda *args, **kwargs: calls.append((args, kwargs)), mqa_operands)
-    assert calls == [
-        (
-            (("q", None), ("k", "scale"), "weights", "starts", "ends"),
-            {"clean_logits": False},
-        )
-    ]
+    launch_mqa(lambda *args: calls.append(args), mqa_operands)
+    assert calls == [(("q", None), ("k", "scale"), "weights", "starts", "ends", 7)]
 
     class Logits:
         shape = (3, 5)

@@ -187,7 +187,7 @@ def profile_mla_rope_quantize_fp8_flashinfer(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     elapsed_seconds = time_ms / 1000.0
     row_width = kv_lora_rank + rope_dim

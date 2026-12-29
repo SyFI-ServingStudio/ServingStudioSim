@@ -61,6 +61,7 @@ class _Operands:
     weights: Any
     row_starts: Any
     row_ends: Any
+    max_row_keys: int
 
 
 def _validate_args(
@@ -133,6 +134,7 @@ def _build_operands(
         weights,
         torch.tensor(chunk.row_starts, dtype=torch.int32, device=device),
         torch.tensor(chunk.row_ends, dtype=torch.int32, device=device),
+        max(stop - start for start, stop in zip(chunk.row_starts, chunk.row_ends, strict=True)),
     )
 
 
@@ -143,14 +145,14 @@ def _launch(public_op: Any, operands: _Operands) -> Any:
         operands.weights,
         operands.row_starts,
         operands.row_ends,
-        clean_logits=False,
+        operands.max_row_keys,
     )
 
 
 def _check_output(torch: Any, public_op: Any, operands: _Operands) -> None:
     actual = _launch(public_op, operands)
     torch.cuda.synchronize(operands.q.device)
-    if actual.shape[:2] != (operands.q.shape[0], operands.k.shape[0]):
+    if actual.shape != (operands.q.shape[0], operands.max_row_keys):
         raise KernelLaunchFailed(f"{_BACKEND} returned the wrong logits shape")
     sampled_rows = sorted({0, operands.q.shape[0] // 2, operands.q.shape[0] - 1})
     for row_index in sampled_rows:
@@ -164,8 +166,9 @@ def _check_output(torch: Any, public_op: Any, operands: _Operands) -> None:
         dequantized_k *= operands.k_scale.index_select(0, column_tensor)[:, None]
         per_head = operands.q[row_index].float() @ dequantized_k.T
         expected = (per_head.relu() * operands.weights[row_index, :, None]).sum(dim=0)
+        # A row's logits start at column zero, whatever its first key.
         torch.testing.assert_close(
-            actual[row_index].index_select(0, column_tensor), expected, atol=2e-4, rtol=2e-4
+            actual[row_index].index_select(0, column_tensor - start), expected, atol=2e-4, rtol=2e-4
         )
 
 
