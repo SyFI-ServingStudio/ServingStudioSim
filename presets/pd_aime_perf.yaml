@@ -12,6 +12,9 @@ workload:
 io:
   log_dir: logs/20260527_1_pd_aime_perf
 
+network:
+  inter_fabric: infiniband
+
 pools:
   prefill:
     groups:

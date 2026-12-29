@@ -10,6 +10,9 @@ workload:
 io:
   log_dir: logs/pd_smoke
 
+network:
+  inter_fabric: infiniband
+
 pools:
   prefill:
     groups:

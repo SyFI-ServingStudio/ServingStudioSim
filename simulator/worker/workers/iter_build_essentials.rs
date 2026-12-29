@@ -371,7 +371,9 @@ pub(super) fn prepare_iter_build_essentials(
 
 /// The most requests a PD decode rank decodes, pulls or prefills again at once:
 /// every one of them is in every step once it decodes, so no more than one
-/// step's token budget holds (`decodes_per_step`).
+/// step's token budget holds (`decodes_per_step`). vLLM would take more in and
+/// let them share its steps' budget by turns; here the rest wait in the rank's
+/// queue.
 pub(super) fn pd_rank_cap(
     config: &WorkerConfig,
     decodes_per_step: u32,

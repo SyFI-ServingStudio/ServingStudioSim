@@ -12,6 +12,9 @@ workload:
 io:
   log_dir: "logs/20260528_threadprobe_sweep_20ks/p{prefill_replicas}_d{decode_replicas}"
 
+network:
+  inter_fabric: infiniband
+
 pools:
   prefill:
     groups:
