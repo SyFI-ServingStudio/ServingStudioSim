@@ -1,6 +1,7 @@
 //! Inkling on the vLLM fork: attention with a relative position bias (sliding-window and global layers), a short convolution after QKV
 //! and on every sublayer output, and an MoE of NVFP4 or bf16 routed experts plus sink experts that every token uses. The reduce-scatter,
 //! short convolution, all-gather, residual add and next norm are one kernel (lamport), so there is no separate all-reduce or norm.
+//! Follows the fork of its captures, 892da082.
 //!
 //! From a config to its forward: `arch.type` → the file of that name in [`archs`] → [`build`].
 

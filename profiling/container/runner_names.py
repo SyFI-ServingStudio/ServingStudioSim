@@ -26,7 +26,7 @@ from collections.abc import Iterator
 
 RUNNERS = "profiling.runners"
 # Ours, or not an engine: these do not change with the image.
-_NOT_CHECKED = {"profiling", "launcher", "gpu", "reference_engines"}
+_NOT_CHECKED = {"profiling", "launcher", "gpu", "reference_engines", "alignment"}
 
 
 class _Source:

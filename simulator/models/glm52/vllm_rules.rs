@@ -208,12 +208,14 @@ pub(crate) fn attention_input(
 pub(crate) enum VerifyDecodeSplit {
     /// `require_uniform`: a request whose query length differs from the
     /// leading verify is a prefill, so both run the prefill indexer.
-    /// Fork 4b0cab646 (the GLM-5.2 NVFP4 MTP capture) on B200 without the FP4
-    /// indexer cache (`require_uniform = not use_flattening`).
+    /// Fork 0b8edfb56 (the GLM-5.2 NVFP4 MTP capture; the version in the server
+    /// logs of `20260905_2_spec5_matrix`) on B200 without the FP4 indexer cache
+    /// (`require_uniform = not use_flattening`).
     UniformQueryLength,
     /// Every request with at most `1 + k` query tokens is a decode, so both
-    /// join the decodes. Fork 79838a5a18 (the GLM-5.3 NVFP4 DFlash2
-    /// capture) on B200 (`require_uniform = not (use_flattening or
+    /// join the decodes. Fork 3f667d7eb (the GLM-5.3 NVFP4 DFlash2
+    /// capture; the version in the server logs of
+    /// `20260923_4_glm53_dflash2_pack`) on B200 (`require_uniform = not (use_flattening or
     /// supports_varlen)`, varlen paged MQA logits on SM100).
     ByQueryLength,
 }

@@ -1,4 +1,4 @@
-//! The hyper-connection mixer's projection widths.
+//! The hyper-connection mixer's launches and their widths.
 
 use std::collections::BTreeSet;
 
@@ -9,10 +9,9 @@ use kernel::routing::RoutingDistribution;
 use kernel::PerfApiBridge;
 use model_testing::test_support::config_file;
 
-/// The mixer's down projection makes the 320 low-rank columns and, when a sublayer output is still to be injected, one logit per
-/// stream (4) padded to 16; the last mixer has nothing to inject.
+/// A mixer with a sublayer after it runs both projections fused; the last one injects nothing, so only its up projection is.
 #[test]
-fn mixer_down_width_pads_only_the_injection() {
+fn only_the_last_mixer_projects_down_alone() {
     let config = Qwen4ExpModelCfg::from_json(&config_file("qwen3_8_flash_next_nvfp4.json")).unwrap();
     let parallel = Qwen4ExpVllmParallel {
         max_model_len: 131_072,
@@ -26,13 +25,17 @@ fn mixer_down_width_pads_only_the_injection() {
     let demand = || ExpertDemand::popularity(&RoutingDistribution::uniform(config.num_experts), 1);
     let demand = Qwen4ExpDemand { body: demand(), mtp: demand(), mtp_recurrent: demand() };
     let model = build("qwen4".into(), &config, &parallel, &demand, &PerfApiBridge::structure_only()).unwrap();
-    let shapes = |mixer: &dyn Fn(&str) -> bool, step: &str| {
-        let slots = model.forward_program().tree().slots.iter().filter(|slot| slot.name.ends_with(step) && mixer(&slot.name));
-        slots.map(|slot| (slot.kernel_config["k"]["value"].as_u64().unwrap(), slot.kernel_config["n"]["value"].as_u64().unwrap())).collect::<BTreeSet<_>>()
-    };
-    let is_final = |name: &str| name.contains("final_mixer");
-    let injects = |name: &str| name.contains("attn_hc") || name.contains("mlp_hc");
-    assert_eq!(shapes(&injects, ".down"), BTreeSet::from([(10_240, 336)]));
-    assert_eq!(shapes(&is_final, ".down"), BTreeSet::from([(10_240, 320)]));
-    assert_eq!(shapes(&|name| injects(name) || is_final(name), ".up"), BTreeSet::from([(320, 10_240)]));
+    let slots = model.forward_program().tree().slots.iter().filter(|slot| slot.name.contains("_hc.") || slot.name.contains("final_mixer"));
+    let mut widths = BTreeSet::new();
+    for slot in slots {
+        let field = |name: &str| slot.kernel_config[name]["value"].as_u64().unwrap();
+        let step = slot.name.rsplit('.').next().unwrap();
+        match step {
+            "down" => widths.insert((slot.name.contains("final_mixer"), step, field("k"), field("n"))),
+            "down_silu" | "up_gate_mix" => widths.insert((slot.name.contains("final_mixer"), step, field("hidden_size"), field("low_rank"))),
+            _ => false,
+        };
+    }
+    let expected = [(false, "down_silu", 2_560, 320), (false, "up_gate_mix", 2_560, 320), (true, "down", 10_240, 320), (true, "up_gate_mix", 2_560, 320)];
+    assert_eq!(widths, BTreeSet::from(expected));
 }

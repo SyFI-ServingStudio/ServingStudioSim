@@ -1,5 +1,6 @@
 //! Qwen3.6-35B-A3B-FP8 on vLLM, one GPU: of every 4 layers, 3 are Gated DeltaNet (GDN) and 1 is output-gated GQA; every FFN is routed
 //! experts plus a shared expert with a sigmoid gate.
+//! Follows the vLLM fork at 0b8edfb56, the commit pinned when it was aligned (2026-08-19).
 //!
 //! Each norm and the residual addition before it are one kernel. Everything is eager, without padding.
 //!

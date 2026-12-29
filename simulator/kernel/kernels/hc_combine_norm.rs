@@ -1,23 +1,18 @@
 //! Delayed hyper-connection combine fused with the next HC module's per-stream
-//! Gemma RMSNorm: the vLLM fork's (892da082) `hc_combine_norm` Triton op, one
-//! program per (token, stream).
-//!
-//! The schema is the multi-stream residual one the mHC kinds use (`hidden_size`,
-//! `hc_mult`, `hidden_dtype`, swept over `num_tokens`), so the Config, Input,
-//! grid and payload are shared with them.
+//! Gemma RMSNorm: vLLM's `hc_combine_norm` Triton op, one program per (token,
+//! stream).
 
 use crate::bridge::{ArgsPayload, KernelKind};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
-use crate::kernels::mhc_pre_rms_norm::{infeasible_mask, 
-    enumerate, sweep_grid, MhcRmsNormKernelConfig, MhcRmsNormKernelInput,
-};
+use crate::kernels::hc_combine::{enumerate, sweep_grid, HcCombineKernelConfig};
+use crate::kernels::mhc_pre_rms_norm::{infeasible_mask, MhcRmsNormKernelInput};
 use crate::sweep::SweepGrid;
 
 pub struct HcCombineNormSpec;
 
 impl KernelSpec for HcCombineNormSpec {
-    type Config = MhcRmsNormKernelConfig;
+    type Config = HcCombineKernelConfig;
     type Input = MhcRmsNormKernelInput;
 
     const KIND: KernelKind = "hc_combine_norm";
