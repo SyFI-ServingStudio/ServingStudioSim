@@ -209,8 +209,12 @@ fn a_tp_prefill_gathers_its_tier_reads() {
         let evaluated = evaluate_iterwise(&model, &chunk_input(&[(200_000, 4096)], &[read as u32]));
         assert_eq!(call_inputs(&evaluated, "tier_read_all_gather", "bytes_per_peer"), [read * 68 * 274 / 8]);
     }
-    // More than the request's prefix cannot have been read.
-    assert!(IterwiseUnifiedModel::check_input(&model, &chunk_input(&[(200_000, 4096)], &[200_001])).is_err());
+    // More than the request's prefix cannot have been read, nor one prefix twice.
+    let accepts = |chunks: &[(u32, u32)], reads: &[u32]| IterwiseUnifiedModel::check_input(&model, &chunk_input(chunks, reads)).is_ok();
+    assert!(!accepts(&[(200_000, 4096)], &[200_001]));
+    assert!(!accepts(&[(200_000, 4096)], &[200_000, 200_000]));
+    assert!(!accepts(&[(200_000, 2048), (1000, 2048)], &[100_000, 100_000]));
+    assert!(accepts(&[(1000, 2048), (200_000, 2048)], &[100_000, 1000]));
     for parallel in [report(1, 8, 0), owner(8, 1, 0), owner(4, 2, 0)] {
         let model = build_structure(parallel);
         assert_eq!(IterwiseUnifiedModel::prefix_redistribution(&model), PrefixRedistribution::None);

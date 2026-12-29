@@ -93,10 +93,16 @@ impl BatchRules {
     /// [`Self::speculative`] of a step that also read these prefixes (tokens) from the host tiers.
     pub fn with_tier_reads(&self, input: &SpeculativeArchInput, reads: &[u32]) -> Result<IterationBatch, String> {
         let batch = self.groups(input)?;
-        let longest = input.groups.iter().flat_map(|group| &group.prefill_chunk_pairs).map(|&(prefix, _)| prefix).max().unwrap_or(0);
-        let redistributes = self.parallel.prefix_redistribution() != PrefixRedistribution::None;
-        if let Some(read) = reads.iter().find(|&&read| !redistributes || read > longest) {
-            return Err(format!("a tier read of {read} tokens fits no request's prefix, or this layout redistributes none"));
+        if !reads.is_empty() && self.parallel.prefix_redistribution() == PrefixRedistribution::None {
+            return Err("this layout redistributes no prefixes read from the host tiers".into());
+        }
+        // Each read is part of another request's prefix: the longest read fits the longest prefix, the next the next.
+        let descending = |mut lengths: Vec<u32>| { lengths.sort_unstable_by(|a, b| b.cmp(a)); lengths };
+        let mut prefixes_left = descending(input.groups.iter().flat_map(|group| &group.prefill_chunk_pairs).map(|&(prefix, _)| prefix).collect()).into_iter();
+        for read in descending(reads.to_vec()) {
+            if prefixes_left.next().is_none_or(|prefix| read > prefix) {
+                return Err(format!("a tier read of {read} tokens fits no request's prefix that is still without a read"));
+            }
         }
         if self.kv_in_host_memory && !reads.is_empty() {
             return Err("prefixes read from the host tiers under tensor parallelism are not modeled with hisparse_*: which bytes the ranks exchange is undecided".into());
