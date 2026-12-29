@@ -114,9 +114,10 @@ impl BatchRules {
         let sequence_parallel = self.dp_size > 1;
         let group_rows = if sequence_parallel { padded_rows.div_ceil(self.tp_size) * self.tp_size } else { padded_rows };
         let rows_per_gpu = if sequence_parallel { group_rows / self.tp_size } else { group_rows };
-        // If one group has prefill, every group runs the piecewise graph with eager attention.
+        // If one group has prefill or a verify clipped at the model limit, every group runs the piecewise graph with eager attention.
         let replays_full_graph = input.groups.iter()
-            .all(|group| group.prefill_chunk_pairs.is_empty() && fits_capture(&self.capture_sizes, group.batch_tokens));
+            .all(|group| group.prefill_chunk_pairs.is_empty() && group.decode_requests.iter().all(|request| request.query_len == self.verify_width())
+                && fits_capture(&self.capture_sizes, group.batch_tokens));
 
         let attention_groups = input.groups.iter().map(|group| self.attention_batch(group, group_rows, replays_full_graph)).collect();
         let draft = input.groups.iter().map(|group| self.draft_batch(group)).collect();
@@ -157,13 +158,15 @@ impl BatchRules {
     fn attention_batch(&self, group: &SpeculativeArchGroupInput, group_rows: u32, replays_full_graph: bool) -> IterationBatch {
         let mut batch = IterationBatch::from_speculative_group(group);
         batch.padded_token_count = group_rows;
-        batch.replays_full_graph = replays_full_graph;
+        let logits_rows = batch.decode_row_count() + batch.prefill_chunk_pairs.len() as u32;
+        if replays_full_graph {
+            batch = batch.with_whole_graph_replay(self.verify_width());
+        }
         let prefill_tokens = batch.prefill_token_count();
         let prefill_requests = batch.prefill_chunk_pairs.len() as u32;
         // vLLM `indexer_topk.py` picks the kernel by launched verify rows; a graph replays persistent top-k at its capture's max_seq_len.
         let verify_rows = batch.decode_request_count() * self.verify_width();
         let above_cooperative = verify_rows > COOPERATIVE_MAX_ROWS;
-        let logits_rows = batch.decode_row_count() + prefill_requests;
         QueryShardRule { tp_size: self.tp_size, index_topk: self.index_topk, min_prefill_tokens: self.shard_q_min_tokens, max_decode_rows: self.verify_width() }.attach_share_and_rows(batch)
             .with_row_count("prefill_tokens", prefill_tokens)
             .with_row_count("prefill_requests", prefill_requests)

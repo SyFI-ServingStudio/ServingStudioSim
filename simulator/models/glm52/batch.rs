@@ -1,7 +1,7 @@
 //! Turns one iteration's input into the batch `forward` runs on. The `normalize_*` functions in the deployment rules have already checked
 //! the input and decided which side short appends and shortened verify requests go to; this file only builds the [`IterationBatch`].
 
-use language::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
+use language::batch::{BatchPredicate, BatchStep, DecodeRequest, IterationBatch, RowCountSource};
 
 #[derive(Clone, Debug)]
 pub(crate) struct NormalizedGroup {
@@ -19,6 +19,7 @@ pub(crate) struct NormalizedGroup {
 }
 
 /// Attention's rows, grouped by the engine's decode / prefill split. Verify requests count at full width, so rows can exceed tokens.
+/// `PaddedTokens` are the CUDA graph's, for the kernels that stay inside it ([`with_graph_rows`]).
 pub const ATTENTION: &str = "attention";
 /// Rows that need logits: every verify row, plus one per prefill request.
 pub const LOGITS_ROWS: RowCountSource = RowCountSource::Named("logits_rows");
@@ -66,6 +67,32 @@ pub(crate) fn group_batch(group: &NormalizedGroup, verify_width: u32) -> Iterati
 pub(crate) fn group_batch_with_host_latent(group: &NormalizedGroup, verify_width: u32, decode_kv_lens: &[u32]) -> IterationBatch {
     let readers = IterationBatch { decode_requests: decode_kv_lens.iter().map(|&kv_len| DecodeRequest::single(kv_len)).collect(), ..Default::default() };
     group_batch_with(group, attention_batch(&group.attention_input, group.request_count, verify_width).with_named_batch(HOST_KV_READERS, readers))
+}
+
+/// How far a step replays CUDA graphs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GraphReplay {
+    /// Graphs with a break inside attention: from the cache writes through V-up the step runs on its own rows. Also an eager step, whose
+    /// graph rows are its own.
+    BrokenAtAttention,
+    /// One graph for the whole step, captured with uniform decode requests: the step pads with requests, and attention runs them too.
+    WholeStep,
+}
+
+/// Whether a step of `graph_rows` rows can replay one whole graph: attention has only decode requests, all at the full width.
+pub(crate) fn is_uniform_decode(batch: &IterationBatch) -> bool {
+    let attention = batch.step(BatchStep::Named(ATTENTION));
+    attention.is_pure_decode() && attention.token_count == batch.token_count
+}
+
+/// Gives the [`ATTENTION`] batch the rows of the step's CUDA graph.
+pub(crate) fn with_graph_rows(mut batch: IterationBatch, graph_rows: u32, replay: GraphReplay, verify_width: u32) -> IterationBatch {
+    let (_, attention) = batch.named_batches.iter_mut().find(|(name, _)| *name == ATTENTION).expect("built with an attention batch");
+    attention.padded_token_count = graph_rows.max(attention.token_count);
+    if replay == GraphReplay::WholeStep {
+        *attention = std::mem::take(attention).with_whole_graph_replay(verify_width);
+    }
+    batch
 }
 
 fn group_batch_with(group: &NormalizedGroup, attention: IterationBatch) -> IterationBatch {

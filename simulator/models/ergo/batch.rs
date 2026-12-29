@@ -12,6 +12,7 @@
 use contract::{SpeculativeArchInput, UnifiedArchInput, split_short_appends};
 use crate::config::ErgoParallel;
 use language::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
+use model_shared::cuda_graphs::GraphMode;
 use model_shared::dspark_draft::{context_in_window, with_draft_rows};
 
 // ───── Batch names ─────
@@ -90,9 +91,9 @@ impl BatchRules {
             let lens: Vec<u32> = prefills.chain(group.decode_requests.iter().map(|request| request.query_len)).collect();
             if lens.is_empty() { vec![verify_width] } else { lens }
         }).collect();
-        let (_, padded_rows) = self.parallel.graphs.data_parallel_step(&query_lens, verify_width);
+        let (mode, padded_rows) = self.parallel.graphs.data_parallel_step(&query_lens, verify_width);
         let busiest = padded_rows.iter().copied().max().unwrap_or(0);
-        let groups = groups.into_iter().zip(padded_rows).map(|(group, rows)| self.group(group, rows)).collect();
+        let groups = groups.into_iter().zip(padded_rows).map(|(group, rows)| self.group(group, rows, mode)).collect();
         let expert_rows = busiest.div_ceil(u32::from(self.parallel.tp_size));
         let expert_rank = IterationBatch { token_count: expert_rows, padded_token_count: expert_rows, ..IterationBatch::default() };
         Ok(IterationBatch::from_rank_batches(groups).with_named_batch(EXPERT_RANK, expert_rank))
@@ -100,7 +101,7 @@ impl BatchRules {
 
     /// One projection group's step, padded to `padded_rows` unless it is idle: turn short appends into decode, then add the row counts and
     /// sub-batches the model uses.
-    fn group(&self, mut batch: IterationBatch, padded_rows: u32) -> IterationBatch {
+    fn group(&self, mut batch: IterationBatch, padded_rows: u32, mode: GraphMode) -> IterationBatch {
         let parallel = &self.parallel;
         let ranks = u32::from(parallel.tp_size);
         let logits_rows = batch.decode_row_count() + batch.prefill_chunk_pairs.len() as u32;
@@ -121,7 +122,10 @@ impl BatchRules {
         let taken = |path: bool, rows: u32| if path { rows } else { 0 };
 
         let cached_prefix_rows = batch.prefill_chunk_pairs.iter().fold(0_u32, |sum, &(prefix, _)| sum.saturating_add(prefix));
-        let (main, longest, long) = split_balanced_decode(&batch.decode_kv_lens());
+        // The decode attention of a whole graph runs its padding requests too; the draft and the sampler do not.
+        let whole_graph = mode == GraphMode::Full && batch.token_count > 0;
+        let decode_kv_lens = if whole_graph { batch.clone().with_whole_graph_replay(parallel.draft_tokens + 1).decode_kv_lens() } else { batch.decode_kv_lens() };
+        let (main, longest, long) = split_balanced_decode(&decode_kv_lens);
         let launch = |contexts: Vec<u32>| {
             let rows = contexts.len() as u32 * (parallel.draft_tokens + 1);
             IterationBatch { token_count: rows, padded_token_count: rows, decode_requests: contexts.into_iter().map(DecodeRequest::single).collect(), ..IterationBatch::default() }

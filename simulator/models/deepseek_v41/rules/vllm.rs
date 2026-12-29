@@ -529,13 +529,19 @@ pub(crate) fn layer_input(
         .map(|&(q, _)| q)
         .sum::<u32>()
         .min(rows);
+    let mut decode = decode.to_vec();
+    if let (true, Some(&(width, _))) = (full_graph, decode.first()) {
+        // A FULL graph pads with whole requests, and attention runs them too: a replayed launch keeps its captured size. Their context is
+        // empty in the engine; here one token, as in a dummy batch.
+        decode.resize((rows / width) as usize, (width, width + 1));
+    }
     LayerInput {
         rows,
         scheduled_rows,
         attention: DeepseekV41AttentionInput {
             num_tokens: rows,
             prefill_query_context_pairs: prefill,
-            decode_kv_lens: decode_rows(decode),
+            decode_kv_lens: decode_rows(&decode),
             // The attention aux stream exists only outside breakable capture
             // (`utils/multi_stream_utils.py`), i.e. in FULL graphs.
             aux_stream_live: full_graph && rows > 0,

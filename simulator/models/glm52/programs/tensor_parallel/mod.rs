@@ -11,8 +11,8 @@
 //! All ranks do the same work, except the routed experts, which are ordered by load. Wall time is the slowest rank's, so each part is a
 //! `dsl::per_rank` region.
 //!
-//! A step that replays a CUDA graph launches the graph's rows (`PaddedTokens`) outside attention. Attention is priced on the real rows; in
-//! the engine only the indexer's search, the sparse attention and V-up run on those, and the projections around them on the graph's.
+//! A step that replays a CUDA graph launches the graph's rows (`PaddedTokens`). In a step with prefill only the middle of attention runs on
+//! the real rows ([`crate::layers::attention`]); a uniform decode step has no such break. MTP's passes always have it.
 
 #[cfg(test)]
 pub(crate) mod program_tests;
@@ -30,7 +30,7 @@ use kernel::kernels::{
     AllReduceFusionSpec, AllReduceResidualRmsNormSpec, AllReduceSpec, Bf16FusedMoeSpec, DsaPersistentTopkDecodeSpec, Nvfp4FusedMoeSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics, PerfApiBridge, SlotInput};
-use language::batch::{IterationBatch, RowCountSource};
+use language::batch::{fits_capture, IterationBatch, RowCountSource};
 use language::compile::{CompiledProgram, LayerFolding};
 use language::dsl::{self, program, Extent, Tensor};
 use model_shared::dflash2_draft::{draft_batches, Dflash2Draft};
@@ -42,10 +42,13 @@ use crate::dflash2::{check_dflash2, Dflash2Deployment};
 use crate::layers::decoder::{DecoderLayer, FeedForward, Hidden};
 use crate::vllm_backends::{common_backends_by_kind, with_torch_linear, MOE_LINEAR_CALLS};
 use crate::layers::attention::{AttentionKernels, AttentionPath, SelectedTokens, SparseMlaBlock};
-use crate::batch::{group_batch, NormalizedGroup, request_endpoint_batch, ATTENTION, LOGITS_ROWS};
+use crate::batch::{group_batch, is_uniform_decode, request_endpoint_batch, with_graph_rows, GraphReplay, NormalizedGroup, ATTENTION, LOGITS_ROWS};
 use crate::layers::ffn::{routing, ExpertSplit, MoeWeights};
 use crate::layers::mtp::MtpEnds;
 
+/// The first MTP pass: the iteration's rows. A draft pass breaks its graph at attention even in a uniform decode step, where the target
+/// does not (GLM-5.2 speculative capture on B200: 17 launches replay graphs around each pass's attention).
+const FIRST_DRAFT: &str = "first_draft";
 /// The recurrent MTP passes: one row per request.
 pub(crate) const RECURRENT_DRAFT: &str = "recurrent_draft";
 
@@ -93,14 +96,12 @@ impl TensorParallel {
 
     fn layer(&self, layer: &DecoderLayer, hidden: Hidden, selected: &mut Option<SelectedTokens>) -> Hidden {
         let shared_index = *selected;
-        // Attention reads the real rows, at the full verify width; everything else launches with the CUDA graph's rows.
         let (partial, layer_index) = dsl::on_batch(ATTENTION, || self.each_rank(|_| {
             let mut rank_selected = shared_index;
-            let input = |value: Tensor, name: &str| dsl::view_with_rows(value, RowCountSource::Tokens, name);
-            (layer.attention.forward(input(hidden.sublayer_output, "attention.input_rows"), input(hidden.residual, "attention.residual_rows"), &mut rank_selected), rank_selected)
+            (layer.attention.forward(hidden.sublayer_output, hidden.residual, &mut rank_selected), rank_selected)
         }));
         *selected = layer_index;
-        let partial = dsl::view_with_rows(partial, RowCountSource::PaddedTokens, "attention.output_rows");
+        let partial = dsl::view_with_rows(partial, RowCountSource::PaddedTokens, "attention.partial_rows");
         let names = AllReduceNormNames { all_reduce: "attention.all_reduce", fused: Some("attention.all_reduce_residual_norm") };
         let (residual, normed) = op::all_reduce_then_norm(&names, partial, hidden.residual, layer.post_attention_norm, self.group, FusedAllReduceLimit::VllmMessageSize,
             |summed| self.each_rank(|_| op::residual_rms_norm("post_attention_norm", summed, hidden.residual, layer.post_attention_norm)));
@@ -267,7 +268,10 @@ impl Glm52 {
         };
         let (tensor_parallel, first_layer) = (self.target.tensor_parallel, self.target.layers.len());
         let mut selected = None;
-        let hidden = dsl::in_layer(first_layer, || draft.first.forward(&tensor_parallel, hidden, &mut selected));
+        let hidden = dsl::on_batch(FIRST_DRAFT, || {
+            let hidden = dsl::view_with_rows(hidden, RowCountSource::PaddedTokens, "mtp.target_hidden");
+            dsl::in_layer(first_layer, || draft.first.forward(&tensor_parallel, hidden, &mut selected))
+        });
         dsl::on_batch(RECURRENT_DRAFT, || {
             // Only each request's last row goes on; the shared indices are taken at that row too.
             let hidden = dsl::view_with_rows(hidden, RowCountSource::PaddedTokens, "mtp.last_hidden");
@@ -435,22 +439,36 @@ fn only_group(batch: NormalizedBatch) -> Result<NormalizedGroup, String> {
 
 impl UnisonGlm52TpModel {
     fn iteration_batch(&self, input: &UnifiedArchInput) -> Result<IterationBatch, String> {
-        Ok(group_batch(&only_group(normalize_input(input, self.rank_count, self.max_model_len)?)?, 1).with_graph_padding(&self.capture_sizes))
+        Ok(self.target_batch(group_batch(&only_group(normalize_input(input, self.rank_count, self.max_model_len)?)?, 1)))
+    }
+
+    /// Pads a step of the target to its CUDA graph; a uniform decode step replays a whole one.
+    fn target_batch(&self, batch: IterationBatch) -> IterationBatch {
+        let whole = fits_capture(&self.capture_sizes, batch.token_count) && is_uniform_decode(&batch);
+        self.padded(batch, if whole { GraphReplay::WholeStep } else { GraphReplay::BrokenAtAttention }, self.draft_tokens + 1)
+    }
+
+    fn padded(&self, batch: IterationBatch, replay: GraphReplay, rows_per_request: u32) -> IterationBatch {
+        let batch = batch.with_graph_padding(&self.capture_sizes);
+        let graph_rows = batch.padded_token_count;
+        with_graph_rows(batch, graph_rows, replay, rows_per_request)
     }
 
     pub(crate) fn speculative_batch(&self, input: &SpeculativeArchInput) -> Result<IterationBatch, String> {
         // With MTP a group's verify requests all have full width or all go to the prefill side; with DFlash2 only shortened ones do.
         let split = if self.block_draft { VerifyDecodeSplit::ByQueryLength } else { VerifyDecodeSplit::UniformQueryLength };
         let group = only_group(normalize_speculative_input(input, self.draft_tokens, self.max_model_len, split)?)?;
-        let batch = group_batch(&group, self.draft_tokens + 1).with_graph_padding(&self.capture_sizes);
+        let own_rows = group_batch(&group, self.draft_tokens + 1);
+        let batch = self.target_batch(own_rows.clone());
         if self.block_draft {
             return Ok(draft_batches(batch, &input.groups[0], self.draft_tokens));
         }
+        let batch = batch.with_named_batch(FIRST_DRAFT, self.padded(own_rows, GraphReplay::BrokenAtAttention, self.draft_tokens + 1));
         if self.draft_tokens == 1 {
             return Ok(batch);
         }
         // At recurrent pass i each request is i tokens longer; the fold is priced once, at the mean of 1..=draft_tokens − 1, rounded up.
-        let recurrent = request_endpoint_batch(&group, self.draft_tokens.div_ceil(2), self.max_model_len).with_graph_padding(&self.capture_sizes);
+        let recurrent = self.padded(request_endpoint_batch(&group, self.draft_tokens.div_ceil(2), self.max_model_len), GraphReplay::BrokenAtAttention, 1);
         Ok(batch.with_named_batch(RECURRENT_DRAFT, recurrent))
     }
 }

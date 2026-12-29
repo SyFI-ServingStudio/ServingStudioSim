@@ -103,15 +103,18 @@ pub(crate) struct DpBatch {
     pub(crate) rows: Vec<u32>,
     /// Tokens each rank contributes to the gather and receives from the
     /// scatter: the shared graph size when padded, else its batch, or vLLM's
-    /// one-token dummy batch when it has none.
+    /// dummy batch when it has none: one decode request, with its verify rows
+    /// (`execute_dummy_batch` in `vllm/v1/worker/gpu_worker.py`).
     pub(crate) collective_tokens: Vec<u32>,
     /// Every token the routed experts see on each rank; zero only when no
     /// rank has work.
     pub(crate) gathered_tokens: u32,
+    /// The ranks replay one graph size.
+    pub(crate) replays_graph: bool,
 }
 
 /// vLLM's DP step agreement (`vllm/v1/worker/dp_utils.py`
-/// `_synchronize_dp_ranks`): each rank, an idle one with its one-token dummy
+/// `_synchronize_dp_ranks`): each rank, an idle one with its dummy
 /// batch, dispatches a CUDA graph only if its count fits the largest captured
 /// size; the ranks keep the minimum mode, and pad to the largest padded count
 /// unless that minimum is eager. Padding is monotone, so the shared size is
@@ -160,11 +163,12 @@ pub(crate) fn normalize_input(
         .iter()
         .map(|group| match (any_work, group.batch_tokens) {
             (false, _) => 0,
-            (true, 0) => 1,
+            (true, 0) => input.draft_tokens + 1,
             (true, tokens) => tokens,
         })
         .collect();
-    let rows = match dp_graph_rows(sorted_capture_sizes, &collective_tokens) {
+    let graph_rows = dp_graph_rows(sorted_capture_sizes, &collective_tokens);
+    let rows = match graph_rows {
         Some(padded) => {
             collective_tokens.fill(padded);
             vec![padded; ranks]
@@ -180,6 +184,7 @@ pub(crate) fn normalize_input(
         rows,
         collective_tokens,
         gathered_tokens,
+        replays_graph: graph_rows.is_some(),
     })
 }
 
@@ -314,7 +319,7 @@ mod tests {
             let batch = step(rows);
             let group = &batch.groups[0];
             assert_eq!((group.batch_tokens, group.request_count, group.logits_rows), (4 + rows, 2, 4 + rows));
-            assert_eq!(batch.gathered_tokens, 4 + rows + 4 + 2);
+            assert_eq!(batch.gathered_tokens, 4 + rows + 4 + 2 * 4);
             let decode = group.attention_input.decode.as_ref().unwrap();
             assert_eq!(decode.context_lens.as_deref(), Some(&[5_000, limit - 1][..]));
             assert_eq!(group.attention_input.num_new_tokens, 8);

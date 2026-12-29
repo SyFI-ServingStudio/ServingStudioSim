@@ -8,7 +8,8 @@
 //!                → [ gather → routed experts per EP rank → reduce-scatter ∥ shared experts per rank (rows ≤ 256) ]
 //!                a MegaMoE deployment replaces this last part with one launch
 //! ```
-//! There is no all-reduce across ranks. The CUDA graph pads only the rows outside attention; attention runs on the rank's real rows.
+//! There is no all-reduce across ranks. The ranks replay CUDA graphs together, padded to one size; which
+//! part of attention keeps the rank's own rows is in [`crate::layers::attention`].
 
 pub mod rules;
 #[cfg(test)]
@@ -44,7 +45,7 @@ use op::{self, CommunicationGroup, ExpertGroup, ExpertParallelGroup, FusedShared
 use model_shared::dflash2_draft::checkpoint::GLM53_DFLASH2;
 
 use crate::layers::attention::{AttentionKernels, AttentionPath, SelectedTokens};
-use crate::batch::{group_batch, group_batch_with_host_latent, has_rows, HOST_KV_READERS, ATTENTION, LOGITS_ROWS};
+use crate::batch::{group_batch, group_batch_with_host_latent, has_rows, is_uniform_decode, with_graph_rows, GraphReplay, HOST_KV_READERS, ATTENTION, LOGITS_ROWS};
 use crate::layers::ffn::{MoeWeights, NVFP4_GROUP, SHARED_EXPERTS_STREAM};
 use crate::dflash2::{check_dflash2, Dflash2Deployment};
 use crate::layers::decoder::{DecoderLayer, FeedForward, Hidden};
@@ -52,7 +53,7 @@ use crate::vllm_backends::common_backends;
 
 /// Rows a rank launches outside attention: if the busiest rank fits in a CUDA graph, every rank pads to that capture size; otherwise the
 /// rank's own rows, 0 with no requests. The batch's `PaddedTokens` are the rows it brings to the EP exchange: the same, but an empty rank
-/// brings one dummy token.
+/// brings its dummy batch.
 const GRAPH_ROWS: RowCountSource = RowCountSource::Named("graph_rows");
 /// Iterations where the indexer is sharded by context for the prefill requests.
 const INDEXER_SHARDED: &str = "indexer_sharded";
@@ -171,9 +172,8 @@ impl Glm52DataParallel {
 
     /// One rank's attention sublayer and the norm after it. Returns (residual stream, normalized activation).
     fn attention(&self, layer: &DecoderLayer, hidden: Hidden, selected: &mut Option<SelectedTokens>) -> (Tensor, Tensor) {
-        let output = dsl::on_batch(ATTENTION, || layer.attention.forward(
-            with_rows(hidden.sublayer_output, RowCountSource::Tokens, "attention.input_rows"), with_rows(hidden.residual, RowCountSource::Tokens, "attention.residual_rows"), selected));
-        let output = with_rows(output, GRAPH_ROWS, "attention.output_rows");
+        let output = dsl::on_batch(ATTENTION, || layer.attention.forward(hidden.sublayer_output, hidden.residual, selected));
+        let output = with_rows(output, GRAPH_ROWS, "attention.sublayer_rows");
         let normed = dsl::when(&has_rows(GRAPH_ROWS), || op::residual_rms_norm("post_attention_norm", output, hidden.residual, layer.post_attention_norm));
         (output, normed)
     }
@@ -410,11 +410,12 @@ impl UnisonGlm52DpModel {
             None => vec![0; batch.groups.len()],
         };
         let eight_kib_rows = |rows: u32, bytes: u32| (u64::from(rows) * u64::from(bytes)).div_ceil(u64::from(INDEXER_SHARD_ROW_VALUES * 2)) as u32;
-        Ok(batch.groups.iter().enumerate().map(|(rank, group)| {
+        let verify_width = self.draft_tokens + 1;
+        let rank_batches: Vec<IterationBatch> = batch.groups.iter().enumerate().map(|(rank, group)| {
             let decode_kv_lens: Vec<u32> = input.groups[rank].decode_requests.iter().map(|request| request.kv_len).collect();
             let rank_batch = match self.host_offload {
-                Some(_) => group_batch_with_host_latent(group, self.draft_tokens + 1, &decode_kv_lens),
-                None => group_batch(group, self.draft_tokens + 1),
+                Some(_) => group_batch_with_host_latent(group, verify_width, &decode_kv_lens),
+                None => group_batch(group, verify_width),
             };
             let mut rank_batch = rank_batch
                 .with_row_count("graph_rows", batch.rows[rank])
@@ -423,7 +424,10 @@ impl UnisonGlm52DpModel {
             rank_batch.padded_token_count = batch.collective_tokens[rank];
             rank_batch.decode_requests = decode_kv_lens.into_iter().map(DecodeRequest::single).collect();
             rank_batch
-        }).collect())
+        }).collect();
+        // The ranks agree on the lowest mode, and an idle rank's dummy batch is a uniform decode.
+        let replay = if batch.replays_graph && rank_batches.iter().all(is_uniform_decode) { GraphReplay::WholeStep } else { GraphReplay::BrokenAtAttention };
+        Ok(rank_batches.into_iter().zip(&batch.rows).map(|(rank_batch, &graph_rows)| with_graph_rows(rank_batch, graph_rows, replay, verify_width)).collect())
     }
 
     fn iteration_batch(&self, rank_batches: Vec<IterationBatch>) -> IterationBatch {

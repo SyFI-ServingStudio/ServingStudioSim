@@ -834,7 +834,9 @@ mod tests {
         assert!(step.full.ranks.iter().all(|rank| rank.rows == 16));
         assert_eq!(rows(&step.full), vec![16; 4]);
         assert_eq!(step.logits_rows, vec![12, 5, 0, 1]);
-        assert_eq!(step.full.ranks[2].attention.decode_kv_lens, vec![1]);
+        // The idle rank's graph has 16 requests like the others', all at one token of context.
+        assert_eq!(step.full.ranks[2].attention.decode_kv_lens, vec![1; 16]);
+        assert_eq!(step.full.ranks[0].attention.decode_kv_lens.len(), 16);
         // FULL graph at 16 rows: aux stream and mHC overlap on every rank.
         assert!(step.full.ranks.iter().all(|r| r.attention.aux_stream_live));
         assert!(step.full.ranks.iter().all(|r| r.attention.mhc_overlap));
@@ -987,7 +989,7 @@ mod tests {
         assert!(step.full.ranks.iter().all(|rank| rank.rows == padded));
         assert_eq!(
             step.full.ranks[2].attention.decode_kv_lens,
-            vec![1, 2, 3, 4, 5, 6]
+            [1, 2, 3, 4, 5, 6].repeat(padded as usize / 6)
         );
     }
 

@@ -117,6 +117,7 @@ impl Glm52Sglang {
     /// Attention (with its sum and norm) and the FFN. Returns the FFN output, not summed over the ranks, and the residual stream.
     fn sublayers(&self, layer: &DecoderLayer, residual: Tensor, normed: Tensor, selected: &mut Option<SelectedTokens>) -> (Tensor, Tensor) {
         let partial = dsl::on_batch(ATTENTION, || layer.attention.forward_normed(normed, selected));
+        let partial = dsl::view_with_rows(partial, RowCountSource::Tokens, "attention.sublayer_rows");
         let norm = layer.post_attention_norm;
         let (residual, normed) = self.all_reduce_and_norm("attention", partial, residual, norm, |summed| op::residual_rms_norm("post_attention_norm", summed, residual, norm));
         let partial = match &layer.feed_forward {

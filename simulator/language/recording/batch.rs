@@ -232,6 +232,21 @@ impl IterationBatch {
         self
     }
 
+    /// A uniform decode step that replays one whole graph. The engine pads such a step with requests, and a replayed launch keeps the size
+    /// it was captured at, so attention runs the padding requests too: `token_count` and the decode requests grow to `padded_token_count`,
+    /// request_count stays. The padding requests have an empty context in the engine; here the shortest that holds their rows.
+    ///
+    /// Source: vLLM `compilation/breakable_cudagraph.py` (a FULL graph is captured without the eager break in attention) and the B200
+    /// captures of GLM-5.2 and GLM-5.3-Flash, where a decode step's whole forward is one graph launch.
+    pub fn with_whole_graph_replay(mut self, rows_per_request: u32) -> Self {
+        let requests = (self.padded_token_count / rows_per_request) as usize;
+        assert!(self.is_pure_decode() && requests >= self.decode_requests.len(), "a whole graph holds {requests} requests, not {self:?}");
+        self.token_count = self.padded_token_count;
+        self.replays_full_graph = true;
+        self.decode_requests.resize(requests, DecodeRequest { kv_len: rows_per_request, query_len: rows_per_request, committed_rows: 0 });
+        self
+    }
+
     pub fn resolve_row_count(&self, source: RowCountSource) -> u32 {
         self.find_row_count(source).unwrap_or_else(|| match source {
             RowCountSource::Named(name) => not_given(&self.named_row_counts, name, "row count"),
@@ -363,6 +378,14 @@ mod tests {
         let padded = [1, 3, 5, 16, 17, 24, 25].map(|tokens| graph_padded_tokens(&sizes, tokens));
         assert_eq!(padded, [1, 4, 8, 16, 24, 24, 25]);
         assert_eq!(graph_padded_tokens(&[], 7), 7);
+    }
+
+    #[test]
+    fn a_whole_graph_pads_with_requests() {
+        let batch = IterationBatch { token_count: 12, request_count: 2, decode_requests: vec![DecodeRequest { kv_len: 900, query_len: 6, committed_rows: 1 }; 2], ..Default::default() };
+        let padded = batch.with_graph_padding(&[6, 24]).with_whole_graph_replay(6);
+        assert_eq!((padded.token_count, padded.request_count, padded.decode_request_count(), padded.decode_row_count()), (24, 2, 4, 24));
+        assert_eq!(padded.decode_kv_lens(), [900, 900, 6, 6]);
     }
 
     /// Speculative verify counts rows and requests apart; a short append becomes a one-row decode and changes neither count.
