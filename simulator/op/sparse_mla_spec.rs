@@ -214,7 +214,7 @@ fn prefill_launches(batch: &IterationBatch, budget: Option<&VllmPrefillBudget>) 
         None => batch.prefill_chunk_pairs.iter()
             .map(|&(prefix_tokens, appended_tokens)| {
                 let keys = prefix_tokens + appended_tokens;
-                PrefillChunk { rows: appended_tokens, keys, gathered_keys: keys, single_request: true }
+                PrefillChunk { rows: appended_tokens, keys, matrix_keys: keys, gathered_keys: keys, single_request: true }
             })
             .collect(),
     }

@@ -44,6 +44,11 @@ pub struct VllmLayout {
     /// Keys per index page at ratio 1 (the most the kernel supports).
     pub ratio1_index_page_keys: u32,
     pub prefill_chunk_size: u32,
+    /// Whether the build has DeepSelect. With it the candidate source layer selects blocks on DeepSelect, and the layers after it score only
+    /// the keys of those blocks instead of masking dense logits. That sparse scoring is not modeled: their logits and top-k are
+    /// priced dense and nothing is masked. In the 2026-11 TP4 capture the two cost the same per layer (26.8 us at decode), and what the
+    /// layers share once per step (expanding the candidates and their schedule, about 25 us) has no price.
+    pub deep_select: bool,
     /// Counterfactual switch: run all side-stream work serially.
     pub serialize_streams: bool,
 }
@@ -507,7 +512,12 @@ impl AttentionBlock {
         let top_k = self.attention.index_topk;
         let selected = self.indexer.as_ref().map(|indexer| {
             let kv_block = if indexer.compress_ratio == 1 { layout.ratio1_index_page_keys } else { layout.kv_block_size };
-            op::paged_token_indexer("attn.indexer", projected.index_query.unwrap(), projected.index_weights.unwrap(), indexer, kv_block / indexer.compress_ratio)
+            let mut indexer = indexer.clone();
+            if layout.deep_select && indexer.candidate == CandidateRole::Consumer {
+                indexer.candidate = CandidateRole::None;
+            }
+            let blocks = CandidateBlocks { topk_blocks: geometry.model.candidate_topk_blocks, block_size: geometry.model.candidate_block_size };
+            op::paged_token_indexer("attn.indexer", projected.index_query.unwrap(), projected.index_weights.unwrap(), &indexer, kv_block / indexer.compress_ratio, blocks)
         });
         let has_decode = BatchPredicate::flag(HAS_DECODE);
         let index = self.topk_index(selected, shared_index);

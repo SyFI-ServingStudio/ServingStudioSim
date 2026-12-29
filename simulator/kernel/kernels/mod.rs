@@ -23,7 +23,9 @@ pub mod all_reduce_residual_rms_norm;
 pub mod batched_gemm;
 pub mod batched_gemm_static_fp8_quant;
 pub mod bf16_fused_moe;
+pub mod candidate_block_mask;
 pub mod candidate_block_max;
+pub mod candidate_block_topk;
 pub mod candidate_compact_lens;
 pub mod candidate_index_restore;
 mod causal_rows;
@@ -222,9 +224,14 @@ pub use batched_gemm_static_fp8_quant::{
 pub use bf16_fused_moe::{
     Bf16FusedMoeKernel, Bf16FusedMoeKernelConfig, Bf16FusedMoeKernelInput, Bf16FusedMoeSpec,
 };
+pub use candidate_block_mask::{CandidateBlockMaskKernel, CandidateBlockMaskSpec};
 pub use candidate_block_max::{
     CandidateBlockMaxKernel, CandidateBlockMaxKernelConfig, CandidateBlockMaxKernelInput,
     CandidateBlockMaxSpec,
+};
+pub use candidate_block_topk::{
+    CandidateBlockKernelConfig, CandidateBlockKernelInput, CandidateBlockTopkKernel,
+    CandidateBlockTopkSpec, CandidateRows,
 };
 pub use candidate_compact_lens::{
     CandidateCompactLensKernel, CandidateCompactLensKernelConfig, CandidateCompactLensKernelInput,

@@ -87,7 +87,7 @@ use crate::kernels::{
     RmsNormMxfp8KernelInput,
 };
 use crate::kernels::{
-    CandidateBlockMaxKernelInput, DeepSelectTopkKernelInput, FixedCollectiveKernelInput,
+    CandidateBlockKernelInput, CandidateBlockMaxKernelInput, DeepSelectTopkKernelInput, FixedCollectiveKernelInput,
     FusedBlockIndexerDecodeKernelInput, FusedBlockIndexerPrefillKernelInput,
     MqaLogitsPrefillChunkKernelInput, SparseMqaLogitsMetadataKernelInput, SparseMqaLogitsPrefillKernelInput,
     SparseSharedKvMqaAttentionKernelInput,
@@ -270,6 +270,7 @@ log_inputs! {
     DeepSelectLogitsTopk => DeepSelectLogitsTopkKernelInput,
     FusedSample => FusedSampleKernelInput,
     GemmFp32Accumulate => GemmFp32AccumulateKernelInput,
+    CandidateBlock => CandidateBlockKernelInput,
     CandidateBlockMax => CandidateBlockMaxKernelInput,
     DeepSelectTopk => DeepSelectTopkKernelInput,
     FixedCollective => FixedCollectiveKernelInput,

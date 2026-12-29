@@ -3,20 +3,20 @@
 
 use crate::compound::chunked_token_indexer::{ChunkWork, DecodeWork, ChunkedTokenIndexerOpResolved, chunk_plan, decode_work};
 pub use crate::compound::paged_token_indexer::CandidateRole;
-use crate::compound::paged_token_indexer::{PagedTokenIndexerOp, PagedTokenIndexerOpConfig, PagedTokenIndexerOpInput, derive_work, runs_cooperative};
+use crate::compound::paged_token_indexer::{PagedTokenIndexerOp, PagedTokenIndexerOpConfig, PagedTokenIndexerOpInput, runs_cooperative};
 use crate::compound::chunked_token_indexer::{
     ChunkedTokenIndexerOp, ChunkedTokenIndexerOpConfig, ChunkedTokenIndexerOpInput,
 };
 use kernel::bridge::DType;
 use kernel::kernels::{
-    CandidateBlockMaxKernelInput, CandidateBlockMaxSpec, DeepSelectTopkKernelInput, DeepSelectTopkSpec, DsaMqaLogitsPrefillSpec, DsaPagedMqaLogitsDecodeKernelInput,
+    CandidateBlockMaskSpec, CandidateBlockMaxKernelInput, CandidateBlockMaxSpec, CandidateBlockTopkSpec, DeepSelectTopkKernelInput, DeepSelectTopkSpec, DsaMqaLogitsPrefillSpec, DsaPagedMqaLogitsDecodeKernelInput,
     DsaPagedMqaLogitsDecodeSpec, DsaTopkPrefillSpec, SparseIndexerTopkSpec, ElementwiseKernelInput, ElementwiseSpec, MqaLogitsPrefillChunkKernelInput, MqaLogitsPrefillChunkSpec, PagedMqaLogitsMetadataKernelInput,
     SparseMqaLogitsDecodeKernelInput, SparseMqaLogitsDecodeMetadataKernelInput, SparseMqaLogitsMetadataKernelInput, SparseMqaLogitsPrefillKernelInput,
 };
 use kernel::{BackendDefaults, BuildError, CacheProbe, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge, SlotInput};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{BuiltOp, OpDescription, OpLaunches};
+use crate::{BuiltOp, CandidateBlocks, OpDescription, OpLaunches};
 
 /// Indexer geometry.
 #[derive(Clone, Debug)]
@@ -58,7 +58,8 @@ fn index_output(name: &str, query: Tensor, top_k: u32) -> NewOutput {
 /// vLLM's indexer: prefill gathers keys, scores and takes the top-k per request; decode scores the paged cache, then top-k. query [rows,
 /// heads·head_dim] is quantized with RoPE applied, weights are per head. Returns top-k indices [rows, top_k]. index_page_keys: keys per
 /// page.
-pub fn paged_token_indexer(name: &str, query: Tensor, weights: Tensor, indexer: &CompressedTokenIndexer, index_page_keys: u32) -> Tensor {
+pub fn paged_token_indexer(name: &str, query: Tensor, weights: Tensor, indexer: &CompressedTokenIndexer, index_page_keys: u32,
+    candidate_blocks: CandidateBlocks) -> Tensor {
     let description = PagedTokenIndexerOpDescription {
         config: PagedTokenIndexerOpConfig {
             gpu_name: dsl::gpu_name(),
@@ -69,11 +70,14 @@ pub fn paged_token_indexer(name: &str, query: Tensor, weights: Tensor, indexer: 
             page_block_size: index_page_keys,
             max_model_len: indexer.max_model_len,
             candidate: indexer.candidate,
+            candidate_blocks,
             logits_prefill_backends: Vec::new(),
             logits_decode_backends: Vec::new(),
             topk_prefill_backends: Vec::new(),
             topk_decode_backends: Vec::new(),
             elementwise_backends: Vec::new(),
+            candidate_topk_backends: Vec::new(),
+            candidate_mask_backends: Vec::new(),
         },
     };
     dsl::record_op(name, Box::new(description), vec![query, weights], vec![index_output(name, query, indexer.top_k)], vec![])[0]
@@ -94,20 +98,24 @@ impl OpDescription for PagedTokenIndexerOpDescription {
         config.topk_prefill_backends = backend_defaults.backends_for::<DsaTopkPrefillSpec>(call_name, None)?;
         config.topk_decode_backends = backend_defaults.backends_for::<SparseIndexerTopkSpec>(call_name, None)?;
         config.elementwise_backends = backend_defaults.backends_for::<ElementwiseSpec>(call_name, None)?;
-        Ok(Box::new(BuiltPagedTokenIndexerOp { op: PagedTokenIndexerOp::build(name, PagedTokenIndexerOp::resolve(&config), bridge)?, compress_ratio: config.compress_ratio }))
+        match config.candidate {
+            CandidateRole::None => {}
+            CandidateRole::Writer => config.candidate_topk_backends = backend_defaults.backends_for::<CandidateBlockTopkSpec>(call_name, None)?,
+            CandidateRole::Consumer => config.candidate_mask_backends = backend_defaults.backends_for::<CandidateBlockMaskSpec>(call_name, None)?,
+        }
+        Ok(Box::new(BuiltPagedTokenIndexerOp { op: PagedTokenIndexerOp::build(name, PagedTokenIndexerOp::resolve(&config), bridge)? }))
     }
 }
 
 struct BuiltPagedTokenIndexerOp {
     op: PagedTokenIndexerOp,
-    compress_ratio: u32,
 }
 
 impl BuiltPagedTokenIndexerOp {
     /// Launches of each slot, in the order `PagedTokenIndexerOp::compile` creates slots; empty means no launch.
     fn launches(&self, batch: &IterationBatch) -> Vec<OpLaunches> {
         let (prefill_query_context_pairs, decode_kv_lens) = split_requests(batch);
-        let work = derive_work(&PagedTokenIndexerOpInput { prefill_query_context_pairs, decode_kv_lens }, self.compress_ratio);
+        let work = self.op.work(&PagedTokenIndexerOpInput { prefill_query_context_pairs, decode_kv_lens });
         let copy = |input: ElementwiseKernelInput| OpLaunches::of((input.num_tokens > 0).then_some(input));
         let mut slots = vec![
             copy(work.prefill_k_gather),
@@ -115,7 +123,11 @@ impl BuiltPagedTokenIndexerOp {
             OpLaunches::of(work.prefill_topk),
             OpLaunches::of(work.decode_logits),
         ];
-        slots.extend(self.op.candidates.is_some().then(|| copy(work.candidates)));
+        slots.extend(self.op.candidates.as_ref().map(|kernels| {
+            let prefill = work.candidates.prefill.iter().map(|&call| (call.into(), Some(kernels.prefill_config())));
+            let decode = work.candidates.decode.map(|call| (call.into(), None));
+            OpLaunches::on_kernels(prefill.chain(decode))
+        }));
         slots.push(OpLaunches::on_kernels(work.decode_topk.map(|topk| {
             let cooperative = runs_cooperative(&topk).then(|| self.op.decode_topk_cooperative.describe_config());
             (topk.into(), cooperative)

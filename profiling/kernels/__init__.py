@@ -18,7 +18,9 @@ from profiling.kernels import (
     batched_gemm,  # noqa: F401
     batched_gemm_static_fp8_quant,  # noqa: F401
     bf16_fused_moe,  # noqa: F401
+    candidate_block_mask,  # noqa: F401
     candidate_block_max,  # noqa: F401
+    candidate_block_topk,  # noqa: F401
     candidate_compact_lens,  # noqa: F401
     candidate_index_restore,  # noqa: F401
     clamped_swiglu,  # noqa: F401

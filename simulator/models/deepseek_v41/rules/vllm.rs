@@ -107,6 +107,11 @@ pub(crate) const ALL_GATHER_PROXY_BACKENDS: &[&str] = &["nccl"];
 pub(crate) const INDEX_LOGITS_BACKENDS: &[&str] = &["deepgemm_fp8"];
 pub(crate) const INDEX_TOPK_BACKENDS: &[&str] = &["vllm_cuda"];
 
+/// Candidate block selection of a build with DeepSelect, and of one without.
+pub(crate) const CANDIDATE_DEEP_SELECT_BACKENDS: &[&str] = &["vllm_deep_select"];
+pub(crate) const CANDIDATE_TORCH_TOPK_BACKENDS: &[&str] = &["vllm_torch_topk"];
+pub(crate) const CANDIDATE_MASK_BACKENDS: &[&str] = &["vllm_triton"];
+
 pub(crate) const ELEMENTWISE_BACKENDS: &[&str] = &["triton"];
 
 pub(crate) const MOE_BACKENDS: &[&str] = &["flashinfer_trtllm_sm100_mxfp4"];

@@ -73,13 +73,14 @@ pub struct Deployment {
     pub deepinfer_graphs: Option<(Vec<u32>, Vec<u32>)>,
 }
 
-fn vllm_layout(serialize_streams: bool) -> EngineLayout {
+fn vllm_layout(deep_select: bool, serialize_streams: bool) -> EngineLayout {
     EngineLayout::Vllm(VllmLayout {
         padded_heads: vllm::PADDED_HEADS,
         swa_page_rows: kv_layout::SWA_BLOCK_SIZE,
         kv_block_size: kv_layout::KV_BLOCK_SIZE,
         ratio1_index_page_keys: vllm::RATIO1_INDEX_PAGE_FALLBACK,
         prefill_chunk_size: vllm::PREFILL_CHUNK_SIZE,
+        deep_select,
         serialize_streams,
     })
 }
@@ -91,7 +92,8 @@ impl Deployment {
         self
     }
 
-    /// vLLM: TP attention + EP experts on the same GPUs.
+    /// vLLM: TP attention + EP experts on the same GPUs. Aligned to the 2026-09-24 capture, whose vLLM (892da0822f) had no DeepSelect; the
+    /// vLLM of every later capture has it.
     pub fn tensor_parallel(model: &DeepseekV41ModelCfg, parallel: &DeepseekV41VllmParallel, demand: &ExpertDemand) -> Result<Self, BuildError> {
         // Whether it can be deployed, the graphs, the replay rule and the KV layout are engine rules.
         let engine = vllm::engine_rules(model, parallel, demand)?;
@@ -105,7 +107,7 @@ impl Deployment {
                 max_model_len: parallel.max_model_len,
                 max_num_batched_tokens: parallel.max_num_batched_tokens,
                 constants: ConfigConstants::default(),
-                engine: vllm_layout(parallel.serialize_streams),
+                engine: vllm_layout(false, parallel.serialize_streams),
             },
             gpu_name: parallel.gpu_name.clone(),
             data_parallel: None,
@@ -135,7 +137,7 @@ impl Deployment {
                 max_model_len: parallel.max_model_len,
                 max_num_batched_tokens: parallel.max_num_batched_tokens,
                 constants: ConfigConstants::default(),
-                engine: if parallel.deepinfer.is_some() { deepinfer_layout(model, 1) } else { vllm_layout(false) },
+                engine: if parallel.deepinfer.is_some() { deepinfer_layout(model, 1) } else { vllm_layout(true, false) },
             },
             gpu_name: parallel.gpu_name.clone(),
             data_parallel: None,
@@ -170,7 +172,7 @@ impl Deployment {
                 max_num_batched_tokens: parallel.max_num_batched_tokens,
                 constants: ConfigConstants::default(),
                 engine: match &parallel.deepinfer {
-                    None => vllm_layout(false),
+                    None => vllm_layout(true, false),
                     Some(_) => deepinfer_layout(model, 1),
                 },
             },
@@ -198,6 +200,7 @@ impl Deployment {
     pub fn tensor_parallel_dspark(model: &DeepseekV41ModelCfg, parallel: &DeepseekV41VllmParallel, demand: &ExpertDemand, dspark: &DsparkCfg, draft_demand: &ExpertDemand,
         draft_tokens: u32) -> Result<Self, BuildError> {
         let mut deployment = Self::tensor_parallel(model, parallel, demand)?;
+        deployment.geometry.engine = vllm_layout(true, parallel.serialize_streams);
         dspark::check_draft(dspark, draft_demand, draft_tokens)?;
         deployment.graphs = DeepseekV41CudaGraphs::new(&parallel.cudagraph_capture_sizes, vllm::MAX_NUM_SEQS, &[draft_tokens + 1]);
         deployment.kv_cache_layout = kv_layout::kv_cache_layout(model, parallel.tp_size, dspark.num_draft_layers);
@@ -290,7 +293,7 @@ impl Deployment {
             .kind::<Nvfp4FusedMoeSpec>(vllm::MOE_BACKENDS)
             .kind::<MoeEpQuantizedAllGatherSpec>(data_parallel::COLLECTIVE_BACKENDS)
             .kind::<MoeEpReduceScatterSpec>(data_parallel::COLLECTIVE_BACKENDS);
-        if self.is_deepinfer() {
+        let Some(layout) = self.geometry.vllm() else {
             let defaults = call(defaults, "draft.head.lm_head", data_parallel::DEEPINFER_LM_HEAD_BACKENDS);
             let defaults = call(defaults, "head.lm_head", data_parallel::DEEPINFER_LM_HEAD_BACKENDS);
             let defaults = call(defaults, "attn.kv.window_copy", data_parallel::DEEPINFER_MEMCPY_BACKENDS);
@@ -321,7 +324,7 @@ impl Deployment {
                 .kind::<CompressedSparseMlaRopeCastSpec>(data_parallel::DEEPINFER_DECODE_ATTN_BACKENDS)
                 .kind::<MegaGateSpec>(data_parallel::DEEPINFER_MEGA_GATE_BACKENDS)
                 .kind::<MegaMoeSpec>(data_parallel::DEEPINFER_MEGA_MOE_BACKENDS);
-        }
+        };
         let defaults = defaults
             .kind_with_dtype::<SingleGemmSpec>(DType::Mxfp8E4m3, vllm::MXFP8_GEMM_BACKENDS)
             .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, vllm::LM_HEAD_BACKENDS)
@@ -334,6 +337,8 @@ impl Deployment {
             .kind::<DsaPagedMqaLogitsDecodeSpec>(vllm::INDEX_LOGITS_BACKENDS)
             .kind::<DsaTopkPrefillSpec>(vllm::INDEX_TOPK_BACKENDS)
             .kind::<SparseIndexerTopkSpec>(vllm::INDEX_TOPK_BACKENDS)
+            .kind::<CandidateBlockTopkSpec>(if layout.deep_select { vllm::CANDIDATE_DEEP_SELECT_BACKENDS } else { vllm::CANDIDATE_TORCH_TOPK_BACKENDS })
+            .kind::<CandidateBlockMaskSpec>(vllm::CANDIDATE_MASK_BACKENDS)
             .kind::<CompressedSparseMlaRopeCastSpec>(vllm::MEGA_ATTN_BACKENDS);
         // The kernel before the first three has already quantized their input, so these GEMMs do not quantize.
         [

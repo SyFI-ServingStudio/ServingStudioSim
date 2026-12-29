@@ -19,32 +19,30 @@
 //!    call of (2), priced from `dsa_topk_prefill`.
 //! 4. `decode_logits`: DeepGEMM `sm100_paged_mqa_logits`, reusing
 //!    `dsa_paged_mqa_logits_decode` at `page_block_size = 128 / ratio`.
-//! 5. `candidates` (placeholder, layer 20 and 24/28/32/36 only): layer 20 runs
-//!    the block-score -> `torch.topk(2048)` -> `_store_candidates` chain; the
-//!    non-owning index layers run `_candidate_flags` -> `_mask_candidates`
-//!    (fork `model_executor/kernels/attention/dsa/candidate_blocks.py:164,180,
-//!    181,208,221`).
+//! 5. `candidates` (candidate layers only): the writer selects each row's best
+//!    key blocks (`select_candidate_blocks`, priced from `candidate_block_topk`)
+//!    and the consumers mask their logits to them (`apply_candidate_mask`,
+//!    `candidate_block_mask`). One call for the decode rows and one per prefill
+//!    logits matrix; both land in this slot.
 //! 6. `decode_topk`: `cooperative_topk_cs*<512>` up to 64 rows, the persistent
 //!    top-k past them (fork `model_executor/layers/indexer_topk.py`), priced
 //!    from `sparse_indexer_topk`.
 //!
-//! The candidate placeholder is sized by the logits it streams: one
-//! elementwise "token" is a 4 KiB tile (1024 fp32 logits). A row with `c`
-//! compressed keys reads `4c` bytes and writes its 512 int32 indices, so the
-//! placeholder token count is `ceil(sum(4c + 2048) / 4096)`. The elementwise
-//! kind cannot see a context length, so the tile is the unit that carries it.
-//!
-//! A long prefill context sizes the candidate placeholder past the elementwise
-//! sweep (65536 tokens: a 2048-token chunk at a 128K-key context already
-//! streams 134K tiles). Past it `elementwise` holds the edge's bandwidth.
+//! The candidate calls' prefill matrices are the ones vLLM builds, which pack
+//! several requests ([`plan_prefill_chunks`]); (2) and (3) still price one call
+//! per request. A call on DeepSelect follows the keys the rows hold rather than
+//! the matrix, so a pack of several long requests is priced high there: 1.4 to
+//! 7 times on the packs measured, 60 to 360 us per call.
 
 use std::sync::Arc;
 
-use crate::compound::vllm_prefill_chunks::VLLM_INDEXER_MAX_LOGITS_MB;
+use crate::compound::vllm_prefill_chunks::{plan_prefill_chunks, VllmPrefillBudget, VLLM_INDEXER_MAX_LOGITS_MB};
 use crate::elementwise::byte_rate_placeholder_shape;
+use crate::CandidateBlocks;
 
 use kernel::bridge::DType;
 use kernel::kernels::{
+    CandidateBlockKernelConfig, CandidateBlockKernelInput, CandidateBlockMaskKernel, CandidateBlockTopkKernel, CandidateRows,
     DsaMqaLogitsPrefillKernel, DsaMqaLogitsPrefillKernelConfig, DsaMqaLogitsPrefillKernelInput,
     DsaPagedMqaLogitsDecodeKernel, DsaPagedMqaLogitsDecodeKernelConfig,
     DsaPagedMqaLogitsDecodeKernelInput, DsaPersistentTopkDecodeKernelConfig,
@@ -57,12 +55,6 @@ use kernel::{
     PerfApiBridge, Probe, SlotInput,
 };
 
-/// Bytes of one placeholder tile: 1024 fp32 logits.
-pub const LOGIT_TILE_BYTES: u32 = 4096;
-/// Write side of a read-only tile (candidate writer). The per-row index
-/// write is already folded into the tile count; the `elementwise` runner
-/// rejects a zero-byte output, so these tiles write one int32.
-pub const READ_TILE_OUTPUT_BYTES: u32 = 4;
 /// One index-cache key: 128 FP8 bytes plus one fp32 scale.
 const INDEX_KEY_BYTES: u32 = 132;
 /// fp32 logits one prefill logits call may hold: vLLM's
@@ -102,12 +94,17 @@ pub struct PagedTokenIndexerOpConfig {
     /// The model's `max_model_len`; the indexer sees `max_model_len / ratio`.
     pub max_model_len: u32,
     pub candidate: CandidateRole,
+    pub candidate_blocks: CandidateBlocks,
     pub logits_prefill_backends: Vec<&'static str>,
     pub logits_decode_backends: Vec<&'static str>,
     pub topk_prefill_backends: Vec<&'static str>,
     /// The top-k of a decode call past [`COOPERATIVE_MAX_ROWS`] rows.
     pub topk_decode_backends: Vec<&'static str>,
     pub elementwise_backends: Vec<&'static str>,
+    /// The writer's block selection.
+    pub candidate_topk_backends: Vec<&'static str>,
+    /// The consumers' mask.
+    pub candidate_mask_backends: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -124,9 +121,73 @@ pub struct PagedTokenIndexerOpResolved {
     pub prefill_logits: DsaMqaLogitsPrefillKernelConfig,
     pub prefill_topk: DsaTopkPrefillKernelConfig,
     pub decode_logits: DsaPagedMqaLogitsDecodeKernelConfig,
-    pub candidates: Option<ElementwiseKernelConfig>,
+    pub candidates: Option<CandidateConfig>,
     pub decode_topk: DsaPersistentTopkDecodeKernelConfig,
     pub compress_ratio: u32,
+    pub max_model_len: u32,
+}
+
+/// The decode call of a candidate layer; its prefill calls differ only in `rows`.
+#[derive(Clone, Debug)]
+pub enum CandidateConfig {
+    Select(CandidateBlockKernelConfig),
+    Mask(CandidateBlockKernelConfig),
+}
+
+/// One candidate callable on decode rows and on prefill matrices. Both have the
+/// same candidate backends, so a backend index means the same in either.
+pub enum CandidateKernels {
+    Select { decode: Arc<CandidateBlockTopkKernel>, prefill: Arc<CandidateBlockTopkKernel> },
+    Mask { decode: Arc<CandidateBlockMaskKernel>, prefill: Arc<CandidateBlockMaskKernel> },
+}
+
+impl CandidateKernels {
+    fn build(name: String, config: CandidateConfig, bridge: &PerfApiBridge) -> Result<Self, BuildError> {
+        let prefill_name = format!("{name}.prefill");
+        let prefill = |config: &CandidateBlockKernelConfig| CandidateBlockKernelConfig { rows: CandidateRows::Prefill, ..config.clone() };
+        Ok(match config {
+            CandidateConfig::Select(config) => CandidateKernels::Select {
+                prefill: Arc::new(CandidateBlockTopkKernel::build(prefill_name, prefill(&config), bridge)?),
+                decode: Arc::new(CandidateBlockTopkKernel::build(name, config, bridge)?),
+            },
+            CandidateConfig::Mask(config) => CandidateKernels::Mask {
+                prefill: Arc::new(CandidateBlockMaskKernel::build(prefill_name, prefill(&config), bridge)?),
+                decode: Arc::new(CandidateBlockMaskKernel::build(name, config, bridge)?),
+            },
+        })
+    }
+
+    fn leaf(&self, builder: &mut CostTreeBuilder, name: &str) -> CostNode {
+        match self {
+            CandidateKernels::Select { decode, .. } => leaf(builder, name, "candidates", &**decode),
+            CandidateKernels::Mask { decode, .. } => leaf(builder, name, "candidates", &**decode),
+        }
+    }
+
+    fn eval(&self, work: &CandidateWork) -> LeafMetrics {
+        fn sum<K: Probe<Input = CandidateBlockKernelInput>>(decode: &K, prefill: &K, work: &CandidateWork) -> LeafMetrics {
+            let mut metrics = LeafMetrics::ZERO;
+            for call in &work.prefill {
+                metrics.add_fanin(prefill.eval(call));
+            }
+            if let Some(call) = &work.decode {
+                metrics.add_fanin(decode.eval(call));
+            }
+            metrics
+        }
+        match self {
+            CandidateKernels::Select { decode, prefill } => sum(&**decode, &**prefill, work),
+            CandidateKernels::Mask { decode, prefill } => sum(&**decode, &**prefill, work),
+        }
+    }
+
+    /// The config of the prefill calls, which is not the slot's.
+    pub(crate) fn prefill_config(&self) -> serde_json::Value {
+        match self {
+            CandidateKernels::Select { prefill, .. } => prefill.describe_config(),
+            CandidateKernels::Mask { prefill, .. } => prefill.describe_config(),
+        }
+    }
 }
 
 pub struct PagedTokenIndexerOp {
@@ -135,12 +196,13 @@ pub struct PagedTokenIndexerOp {
     pub prefill_logits: Arc<DsaMqaLogitsPrefillKernel>,
     pub prefill_topk: Arc<DsaTopkPrefillKernel>,
     pub decode_logits: Arc<DsaPagedMqaLogitsDecodeKernel>,
-    pub candidates: Option<Arc<ElementwiseKernel>>,
+    pub candidates: Option<CandidateKernels>,
     /// The persistent top-k; the slot's kernel.
     pub decode_topk: Arc<SparseIndexerTopkKernel>,
     /// Runs instead of it up to [`COOPERATIVE_MAX_ROWS`] rows, into the same slot.
     pub decode_topk_cooperative: Arc<SparseIndexerTopkKernel>,
     compress_ratio: u32,
+    max_model_len: u32,
 }
 
 impl PagedTokenIndexerOp {
@@ -164,6 +226,14 @@ impl PagedTokenIndexerOp {
                 input_bytes_per_token: input.into(),
                 output_bytes_per_token: output.into(),
             }
+        };
+        let candidate_config = |backends: &Vec<&'static str>| CandidateBlockKernelConfig {
+            backends: backends.clone(),
+            gpu_name: cfg.gpu_name.clone(),
+            block_size: cfg.candidate_blocks.block_size,
+            candidate_blocks: cfg.candidate_blocks.topk_blocks,
+            logits_dtype: DType::Fp32,
+            rows: CandidateRows::Decode { row_width: cfg.max_model_len / cfg.compress_ratio },
         };
         PagedTokenIndexerOpResolved {
             prefill_k_gather: elementwise(INDEX_KEY_BYTES, INDEX_KEY_BYTES),
@@ -212,15 +282,8 @@ impl PagedTokenIndexerOp {
             },
             candidates: match cfg.candidate {
                 CandidateRole::None => None,
-                // Block scores read the logits once; the candidate top-k and
-                // store are small next to that read.
-                CandidateRole::Writer => {
-                    Some(elementwise(LOGIT_TILE_BYTES, READ_TILE_OUTPUT_BYTES))
-                }
-                // The mask rewrites non-candidate logits in place.
-                CandidateRole::Consumer => {
-                    Some(elementwise(LOGIT_TILE_BYTES, LOGIT_TILE_BYTES))
-                }
+                CandidateRole::Writer => Some(CandidateConfig::Select(candidate_config(&cfg.candidate_topk_backends))),
+                CandidateRole::Consumer => Some(CandidateConfig::Mask(candidate_config(&cfg.candidate_mask_backends))),
             },
             decode_topk: DsaPersistentTopkDecodeKernelConfig {
                 backends: cfg.topk_decode_backends.clone(),
@@ -234,6 +297,7 @@ impl PagedTokenIndexerOp {
                 context_mode: "uniform_random".to_string(),
             },
             compress_ratio: cfg.compress_ratio,
+            max_model_len: cfg.max_model_len,
         }
     }
 
@@ -266,9 +330,8 @@ impl PagedTokenIndexerOp {
             )?),
             candidates: resolved
                 .candidates
-                .map(|config| ElementwiseKernel::build(slot("candidates"), config, bridge))
-                .transpose()?
-                .map(Arc::new),
+                .map(|config| CandidateKernels::build(slot("candidates"), config, bridge))
+                .transpose()?,
             decode_topk_cooperative: Arc::new(SparseIndexerTopkKernel::build(
                 slot("decode_topk.cooperative"),
                 DsaPersistentTopkDecodeKernelConfig {
@@ -283,6 +346,7 @@ impl PagedTokenIndexerOp {
                 bridge,
             )?),
             compress_ratio: resolved.compress_ratio,
+            max_model_len: resolved.max_model_len,
             name,
         })
     }
@@ -295,14 +359,18 @@ impl PagedTokenIndexerOp {
             leaf(builder, &self.name, "decode_logits", &*self.decode_logits),
         ];
         if let Some(candidates) = &self.candidates {
-            leaves.push(leaf(builder, &self.name, "candidates", &**candidates));
+            leaves.push(candidates.leaf(builder, &self.name));
         }
         leaves.push(leaf(builder, &self.name, "decode_topk", &*self.decode_topk));
         CostNode::Sum(leaves)
     }
 
+    pub(crate) fn work(&self, input: &PagedTokenIndexerOpInput) -> IndexerWork {
+        derive_work(input, self.compress_ratio, self.max_model_len)
+    }
+
     pub fn eval(&self, input: &PagedTokenIndexerOpInput, ev: &mut Evaluator) {
-        let work = derive_work(input, self.compress_ratio);
+        let work = self.work(input);
 
         push(&self.prefill_k_gather, work.prefill_k_gather, ev);
 
@@ -342,7 +410,8 @@ impl PagedTokenIndexerOp {
         ev.push(decode_logits, || logged.into());
 
         if let Some(candidates) = &self.candidates {
-            push(candidates, work.candidates, ev);
+            let logged = work.candidates.decode.or(work.candidates.prefill.first().copied());
+            ev.push(candidates.eval(&work.candidates), || logged.unwrap_or(CandidateBlockKernelInput { num_queries: 0, context_len: 0 }).into());
         }
         let decode_topk = match &work.decode_topk {
             Some(shape) if runs_cooperative(shape) => LeafMetrics {
@@ -389,13 +458,14 @@ pub(crate) struct IndexerWork {
     pub prefill_logits: Vec<DsaMqaLogitsPrefillKernelInput>,
     pub prefill_topk: Vec<DsaTopkPrefillKernelInput>,
     pub decode_logits: Option<DsaPagedMqaLogitsDecodeKernelInput>,
-    pub candidates: ElementwiseKernelInput,
+    pub candidates: CandidateWork,
     pub decode_topk: Option<DsaPersistentTopkDecodeKernelInput>,
 }
 
-fn tiles(bytes: u64) -> u32 {
-    u32::try_from(bytes.div_ceil(u64::from(LOGIT_TILE_BYTES)))
-        .expect("indexer placeholder tile count must fit u32")
+/// The candidate calls of a step: one per prefill logits matrix, one for the decode rows.
+pub(crate) struct CandidateWork {
+    pub prefill: Vec<CandidateBlockKernelInput>,
+    pub decode: Option<CandidateBlockKernelInput>,
 }
 
 /// Pure input collapse.
@@ -406,11 +476,12 @@ fn tiles(bytes: u64) -> u32 {
 /// - Decode rows collapse to one uniform `(batch, mean compressed context)`
 ///   cell: the paged kernel's scheduler splits the summed context evenly over
 ///   SMs, so total work follows the sum, which the mean preserves.
-pub(crate) fn derive_work(input: &PagedTokenIndexerOpInput, ratio: u32) -> IndexerWork {
-    let topk_output = u64::from(512_u32 * 4);
+/// - The candidate calls take the longest decode row: DeepSelect lasts as long as
+///   it (24 rows of 1000 keys beside 24 of 100000: 31.4 us, 30.5 for 48 of 100000,
+///   12.4 for 48 of their mean); the others hardly depend on the rows' keys.
+pub(crate) fn derive_work(input: &PagedTokenIndexerOpInput, ratio: u32, max_model_len: u32) -> IndexerWork {
     let mut gathered_keys = 0_u32;
     let mut prefill_logits = Vec::with_capacity(input.prefill_query_context_pairs.len());
-    let mut prefill_tile_bytes = 0_u64;
     for &(queries, context) in &input.prefill_query_context_pairs {
         let keys = (context / ratio).max(1);
         gathered_keys = gathered_keys
@@ -429,7 +500,6 @@ pub(crate) fn derive_work(input: &PagedTokenIndexerOpInput, ratio: u32) -> Index
                 num_keys: keys.max(num_queries),
             }
         }));
-        prefill_tile_bytes += u64::from(queries) * (4 * u64::from(keys) + topk_output);
     }
 
     let rows = input.decode_kv_lens.len() as u64;
@@ -453,13 +523,25 @@ pub(crate) fn derive_work(input: &PagedTokenIndexerOpInput, ratio: u32) -> Index
         if !runs_cooperative(&mean) {
             return mean;
         }
-        let longest = row_keys.max().unwrap_or(1);
+        let longest = row_keys.clone().max().unwrap_or(1);
         DsaPersistentTopkDecodeKernelInput {
             context_len: u32::try_from(longest).expect("decode context must fit u32"),
             ..mean
         }
     });
-    let decode_tile_bytes = 4 * decode_keys + rows * topk_output;
+    let requests: Vec<_> = input.prefill_query_context_pairs.iter().map(|&(queries, context)| (context - queries, queries)).collect();
+    let budget = VllmPrefillBudget::new(ratio, u64::from(VLLM_INDEXER_MAX_LOGITS_MB) << 20, max_model_len);
+    let candidates = CandidateWork {
+        prefill: plan_prefill_chunks(&requests, &budget)
+            .unwrap_or_else(|reason| panic!("invalid prefill indexer batch: {reason}"))
+            .iter()
+            .map(|chunk| CandidateBlockKernelInput { num_queries: chunk.rows, context_len: chunk.matrix_keys })
+            .collect(),
+        decode: row_keys.clone().max().map(|longest| CandidateBlockKernelInput {
+            num_queries: rows as u32,
+            context_len: u32::try_from(longest).expect("decode context must fit u32"),
+        }),
+    };
 
     IndexerWork {
         prefill_k_gather: ElementwiseKernelInput {
@@ -474,9 +556,7 @@ pub(crate) fn derive_work(input: &PagedTokenIndexerOpInput, ratio: u32) -> Index
             .collect(),
         prefill_logits,
         decode_logits,
-        candidates: ElementwiseKernelInput {
-            num_tokens: tiles(prefill_tile_bytes + decode_tile_bytes),
-        },
+        candidates,
         decode_topk,
     }
 }
@@ -500,6 +580,9 @@ mod tests {
             topk_prefill_backends: vec!["vllm_cuda"],
             topk_decode_backends: vec!["vllm_cuda"],
             elementwise_backends: vec!["triton"],
+            candidate_blocks: CandidateBlocks { topk_blocks: 2048, block_size: 8 },
+            candidate_topk_backends: vec!["vllm_torch_topk"],
+            candidate_mask_backends: vec!["vllm_triton"],
         }
     }
 
@@ -511,6 +594,7 @@ mod tests {
                 decode_kv_lens: vec![1303, 4243],
             },
             2,
+            131_072,
         );
         let decode = work.decode_logits.unwrap();
         assert_eq!((decode.batch_size, decode.context_len), (2, 1387));
@@ -537,6 +621,7 @@ mod tests {
                     decode_kv_lens: vec![],
                 },
                 ratio,
+                1 << 20,
             )
             .prefill_logits
             .iter()
@@ -565,18 +650,25 @@ mod tests {
             (r1.decode_logits.max_model_len.get(), r1.decode_logits.block_size),
             (131_072, 128)
         );
-        assert_eq!(
-            r1.candidates.unwrap().output_bytes_per_token.get(),
-            LOGIT_TILE_BYTES
-        );
+        let Some(CandidateConfig::Mask(mask)) = r1.candidates else { panic!("a consumer masks") };
+        assert_eq!(mask.rows, CandidateRows::Decode { row_width: 131_072 });
     }
 
+    /// Catches a candidate call per prefill request (vLLM packs them into one
+    /// matrix), a pack priced at the keys its rows see instead of its width, and
+    /// a decode batch priced at its mean row.
     #[test]
-    fn high_fan_in_placeholders_stream_the_same_bytes_evenly() {
-        let r = PagedTokenIndexerOp::resolve(&cfg(2, CandidateRole::Writer));
-        let candidates = r.candidates.unwrap();
-        assert_eq!(candidates.input_bytes_per_token.get(), 2050);
-        assert_eq!(candidates.output_bytes_per_token.get(), 2050);
+    fn candidate_calls_follow_the_packed_matrix_and_the_longest_decode_row() {
+        let work = derive_work(
+            &PagedTokenIndexerOpInput {
+                prefill_query_context_pairs: vec![(128, 8_128), (1000, 1000)],
+                decode_kv_lens: vec![999, 99_999],
+            },
+            1,
+            131_072,
+        );
+        assert_eq!(work.candidates.prefill, [CandidateBlockKernelInput { num_queries: 1128, context_len: 9_128 }]);
+        assert_eq!(work.candidates.decode, Some(CandidateBlockKernelInput { num_queries: 2, context_len: 100_000 }));
     }
 
     #[test]
@@ -585,7 +677,7 @@ mod tests {
             let mut decode_kv_lens = vec![1999; rows - 1];
             decode_kv_lens.push(9999);
             let input = PagedTokenIndexerOpInput { prefill_query_context_pairs: vec![], decode_kv_lens };
-            derive_work(&input, 1).decode_topk.unwrap()
+            derive_work(&input, 1, 131_072).decode_topk.unwrap()
         };
         assert!(runs_cooperative(&topk(64)) && topk(64).context_len == 10_000);
         assert!(!runs_cooperative(&topk(65)) && topk(65).context_len == 2124);

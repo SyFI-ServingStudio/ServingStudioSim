@@ -63,6 +63,9 @@ pub struct PrefillChunk {
     /// kernel's span contract; a pack of several fresh requests can hit that
     /// floor.
     pub keys: u32,
+    /// Columns of the logits matrix: the keys of every request in the pack. No row
+    /// of a pack of several sees them all.
+    pub matrix_keys: u32,
     /// Keys gathered ahead of this launch: the whole pack's before its first
     /// slice, 0 before the later ones (vLLM `skip_kv_gather`).
     pub gathered_keys: u32,
@@ -110,7 +113,7 @@ pub fn plan_prefill_chunks(
         while offset < rows {
             let slice = slice_rows.min(rows - offset);
             let gathered = if offset == 0 { keys } else { 0 };
-            chunks.push(chunk(pack, offset, slice, gathered, kpool)?);
+            chunks.push(chunk(pack, offset, slice, keys, gathered, kpool)?);
             offset += slice;
         }
     }
@@ -123,6 +126,7 @@ fn chunk(
     pack: &[(u32, u32)],
     offset: u64,
     slice: u64,
+    matrix_keys: u64,
     gathered: u64,
     kpool: u32,
 ) -> Result<PrefillChunk, String> {
@@ -150,6 +154,7 @@ fn chunk(
     Ok(PrefillChunk {
         rows: narrow(slice, "rows")?,
         keys: narrow(keys.max(floor), "keys")?,
+        matrix_keys: narrow(matrix_keys, "matrix keys")?,
         gathered_keys: narrow(gathered, "gathered keys")?,
         single_request: pack.len() == 1,
     })
