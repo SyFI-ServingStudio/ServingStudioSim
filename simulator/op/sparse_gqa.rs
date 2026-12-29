@@ -20,7 +20,7 @@ use kernel::kernels::{
 use kernel::slot_input::{SparseGqaAttentionLog, SparseIndexerTopkLog};
 use kernel::{AttnPrefillLog, BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge};
 use language::batch::{IterationBatch, RowCountSource};
-use language::dsl::{self, Extent, NewOutput, Tensor};
+use language::dsl::{self, Approximation, Extent, NewOutput, Tensor};
 use crate::{AttentionHeads, BuiltOp, OpDescription, OpLaunches, PagedKvCache};
 
 /// How decode requests are launched.
@@ -216,6 +216,9 @@ struct SparseGqaAttentionOpDescription {
 impl OpDescription for SparseGqaAttentionOpDescription {
     fn fold_key(&self) -> String {
         format!("sparse_gqa_attention {:?} rows={:?} output_rows={:?}", self.resolved, self.row_count_source, self.output_rows)
+    }
+    fn approximation(&self) -> Option<Approximation> {
+        Some(Approximation::PriceOnly("the output's zero fill is priced by the bytes it writes; the cache write and the attention are measured"))
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut resolved = self.resolved.clone();

@@ -8,7 +8,7 @@ use kernel::kernels::{
 };
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dflash2DraftAttnLog, Dim, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
-use language::dsl::{self, Extent, NewOutput, Tensor};
+use language::dsl::{self, Approximation, Extent, NewOutput, Tensor};
 use crate::{BuiltOp, OpDescription, OpLaunches};
 use crate::AttentionHeads;
 
@@ -137,6 +137,9 @@ struct DsparkMarkovStepsOpDescription {
 impl OpDescription for DsparkMarkovStepsOpDescription {
     fn fold_key(&self) -> String {
         format!("dspark_markov_steps {:?} ×{}", self.config, self.step_count)
+    }
+    fn approximation(&self) -> Option<Approximation> {
+        Some(Approximation::PriceOnly("the previous token's embedding row, the bias addition and the argmax are priced by the bytes they read and write; only the projection is measured"))
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut config = self.config.clone();

@@ -25,7 +25,7 @@ use kernel::kernels::{
 };
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
-use language::dsl::{self, Extent, NewOutput, Tensor};
+use language::dsl::{self, Approximation, Extent, NewOutput, Tensor};
 use crate::moe_train::ExpertParallelTraining;
 use crate::{eval_atomic_op, BuiltOp, CommunicationGroup, OpDescription};
 
@@ -137,6 +137,9 @@ struct RingOverP2pInterOpDescription {
 impl OpDescription for RingOverP2pInterOpDescription {
     fn fold_key(&self) -> String {
         format!("{}_across_nodes {:?} steps={} bytes_per_step={}", self.collective, self.config, self.step_count, self.bytes_per_step)
+    }
+    fn approximation(&self) -> Option<Approximation> {
+        Some(Approximation::PriceOnly("no cross-node collective is measured: a ring of sends, each at the measured rate of one send between two nodes"))
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut config = self.config.clone();
@@ -255,6 +258,9 @@ impl OpDescription for MoeAlltoallAcrossNodesOpDescription {
     fn fold_key(&self) -> String {
         format!("moe_alltoall_across_nodes {:?} {:?} rows={:?} remote_nodes_per_token={} hidden_bytes={} destinations_per_token={}", self.across_nodes,
             self.within_node, self.row_count_source, self.remote_nodes_per_token, self.hidden_bytes, self.expert_parallel.destinations_per_token())
+    }
+    fn approximation(&self) -> Option<Approximation> {
+        Some(Approximation::PriceOnly("no cross-node all-to-all is measured: one send between two nodes, then an all-to-all in the node, one after the other though the engine overlaps them"))
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut across_nodes_config = self.across_nodes.clone();
