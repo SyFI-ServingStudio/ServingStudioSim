@@ -21,6 +21,9 @@ pub struct Glm52VllmNvfp4DsaMoeParallel {
     pub nvl_num_gpu: u16,
     pub max_model_len: u32,
     pub gpu_name: String,
+    /// vLLM `--cudagraph-capture-sizes`; empty runs eager (no padding). A speculative deployment captures them at whole requests
+    /// ([`verify_capture_sizes`](model_shared::iterwise::verify_capture_sizes)).
+    pub cudagraph_capture_sizes: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]

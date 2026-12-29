@@ -128,7 +128,7 @@ impl MoeWeights {
     /// are few rows; otherwise after them) and its routed experts. Returns the routed output: the sum of the two is not recorded, and the
     /// all-reduce reads this tensor.
     pub fn shared_and_routed(&self, input: Tensor, router_logits: Tensor, rank: u32) -> Tensor {
-        let overlap = Self::shared_experts_overlap(RowCountSource::Tokens);
+        let overlap = Self::shared_experts_overlap(RowCountSource::PaddedTokens);
         let (shared_done, _) = dsl::start_async(SHARED_EXPERTS_STREAM, || dsl::when(&overlap, || self.shared_experts.forward(input)));
         let experts = self.experts[rank as usize];
         let routed = if experts.down.dtype() == input.dtype() {

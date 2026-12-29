@@ -14,7 +14,7 @@ use crate::worker::kv::{KvAccounting, KvAccountingOptions};
 
 fn dflash2_tp4(sliding_window: u32) -> UnisonGlm52TpModel {
     let config = Glm52ModelCfg::from_json(&config_file("glm52_nvfp4.json")).unwrap();
-    let parallel = Glm52VllmNvfp4DsaMoeParallel { ep_size: 4, nvl_num_gpu: 4, max_model_len: 131_072, gpu_name: "NVIDIA B200".to_string() };
+    let parallel = Glm52VllmNvfp4DsaMoeParallel { ep_size: 4, nvl_num_gpu: 4, max_model_len: 131_072, gpu_name: "NVIDIA B200".to_string(), cudagraph_capture_sizes: Vec::new() };
     let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(256), 75);
     let dflash2 = Dflash2Deployment { draft_tokens: 7, sliding_window, chain: Dflash2DraftChain::default() };
     tensor_parallel::build_dflash2("glm".to_string(), &config, &parallel, &demand, &dflash2, LayerFolding::AllIdentical, &PerfApiBridge::structure_only().answering_misses()).unwrap()

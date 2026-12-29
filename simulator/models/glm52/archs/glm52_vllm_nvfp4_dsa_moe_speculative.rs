@@ -82,6 +82,10 @@ pub struct Glm52VllmNvfp4DsaMoeSpeculative {
     #[serde(default)]
     #[param(cache_key)]
     pub token_corpus_file: Option<String>,
+    /// vLLM `--cudagraph-capture-sizes`: rows outside attention launch at the
+    /// next captured size. Empty: eager (no padding).
+    #[serde(default)]
+    pub cudagraph_capture_sizes: Vec<u32>,
 }
 
 impl Glm52VllmNvfp4DsaMoeSpeculative {
@@ -116,6 +120,7 @@ impl Glm52VllmNvfp4DsaMoeSpeculative {
             nvl_num_gpu: self.nvl_num_gpu,
             max_model_len: self.max_model_len,
             gpu_name: gpu.to_string(),
+            cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),
         };
         tensor_parallel::build_speculative(name, &model, &parallel, &demand, &mtp, LayerFolding::AllIdentical, bridge).context(BUILD_CONTEXT)
     }

@@ -494,6 +494,7 @@ mod iter_tests {
             mtp_mode,
             expert_popularity_file,
             token_corpus_file,
+            cudagraph_capture_sizes,
         }) = &parsed
         else {
             panic!("expected glm52_vllm_nvfp4_dsa_moe")
@@ -507,6 +508,7 @@ mod iter_tests {
         assert_eq!(*mtp_mode, Glm52MtpMode::Off);
         assert_eq!(*expert_popularity_file, None);
         assert_eq!(*token_corpus_file, None);
+        assert!(cudagraph_capture_sizes.is_empty());
         assert!(std::ptr::eq(parsed.model(), model));
         assert!(IterArchSel::SCHEMA
             .iter()

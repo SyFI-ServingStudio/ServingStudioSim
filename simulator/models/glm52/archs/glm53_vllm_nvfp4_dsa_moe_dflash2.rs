@@ -83,6 +83,10 @@ pub struct Glm53VllmNvfp4DsaMoeDflash2 {
     #[serde(default)]
     #[param(cache_key)]
     pub token_corpus_file: Option<String>,
+    /// vLLM `--cudagraph-capture-sizes`: rows outside attention launch at the
+    /// next captured size. Empty: eager (no padding).
+    #[serde(default)]
+    pub cudagraph_capture_sizes: Vec<u32>,
 }
 
 impl Glm53VllmNvfp4DsaMoeDflash2 {
@@ -112,6 +116,7 @@ impl Glm53VllmNvfp4DsaMoeDflash2 {
             nvl_num_gpu: self.nvl_num_gpu,
             max_model_len: self.max_model_len,
             gpu_name: gpu.to_string(),
+            cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),
         };
         tensor_parallel::build_dflash2(name, &model, &parallel, &demand, &dflash2, LayerFolding::AllIdentical, bridge).context(BUILD_CONTEXT)
     }
