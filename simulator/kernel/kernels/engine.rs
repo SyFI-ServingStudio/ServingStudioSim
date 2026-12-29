@@ -249,13 +249,6 @@ pub trait KernelSpec: 'static {
         backend: &'static str,
     ) -> Vec<ArgsPayload>;
 
-    /// The input that the `enumerate` row `cell` measures. Only a kernel that
-    /// answers [`OffGrid::Rate`] defines it: the engine asks that rule about
-    /// every cell to learn the cell's work.
-    fn cell_input(_cell: &ArgsPayload) -> Option<Self::Input> {
-        None
-    }
-
     /// Refuse a config this kind cannot price: one the real kernel does not
     /// run, one that contradicts itself, one outside the values its rows were
     /// measured at, or one whose external inputs cannot be read. The message
@@ -360,12 +353,6 @@ pub enum OffGrid<I> {
     /// profiler's own counts. A spec picks it when its kernel's bandwidth
     /// measured flat across its largest shapes.
     Bandwidth(f64),
-    /// Hold the nearest grid point's rate of `work`; the answer moves `bytes`.
-    /// For a kernel whose time follows how often its rows are read, while a row
-    /// that many queries read is fetched from HBM once: its bytes grow slower
-    /// than its time. The work of the grid's cells is counted by this same rule,
-    /// on [`KernelSpec::cell_input`].
-    Rate { work: f64, bytes: f64 },
     /// The input runs as these independent launches, one after another: the
     /// answer is the sum of theirs.
     Launches(Vec<I>),
@@ -378,7 +365,6 @@ impl<I> OffGrid<I> {
             OffGrid::Trend => OffGrid::Trend,
             OffGrid::Edge => OffGrid::Edge,
             OffGrid::Bandwidth(bytes) => OffGrid::Bandwidth(bytes),
-            OffGrid::Rate { work, bytes } => OffGrid::Rate { work, bytes },
             OffGrid::Launches(launches) => OffGrid::Launches(vec![(); launches.len()]),
         }
     }
@@ -415,8 +401,6 @@ trait ConfiguredSpec {
     fn backend_runs(&self, backend: &'static str, spec: &ArgsPayload) -> bool;
     fn backend_limit(&self, backend: &'static str) -> Option<String>;
     fn enumerate(&self, grid: &SweepGrid, backend: &'static str) -> Vec<ArgsPayload>;
-    /// The work of one cell, for a kernel that answers [`OffGrid::Rate`].
-    fn cell_work(&self, backend: &'static str, cell: &ArgsPayload) -> Option<f64>;
     fn spec_type(&self) -> TypeId;
     fn config_hash(&self) -> u64;
     fn is_config(&self, other: &dyn Any) -> bool;
@@ -482,12 +466,6 @@ impl<S: KernelSpec> ConfiguredSpec for Configured<'_, S> {
     }
     fn enumerate(&self, grid: &SweepGrid, backend: &'static str) -> Vec<ArgsPayload> {
         S::enumerate(self.0, grid, backend)
-    }
-    fn cell_work(&self, backend: &'static str, cell: &ArgsPayload) -> Option<f64> {
-        match S::PAST_GRID.answer(self.0, &S::cell_input(cell)?, backend) {
-            OffGrid::Rate { work, .. } => Some(work),
-            _ => None,
-        }
     }
     fn spec_type(&self) -> TypeId {
         TypeId::of::<S>()
@@ -672,7 +650,6 @@ impl<S: KernelSpec> Kernel<S> {
             OffGrid::Trend => backend_cache.eval(coords),
             OffGrid::Edge => backend_cache.eval_at_edge(coords),
             OffGrid::Bandwidth(bytes) => backend_cache.eval_at_edge_bandwidth(coords, bytes),
-            OffGrid::Rate { work, bytes } => backend_cache.eval_at_edge_rate(coords, work, bytes),
             OffGrid::Launches(launches) => {
                 let mut total = LeafMetrics::ZERO;
                 for launch in &launches {
@@ -853,7 +830,6 @@ impl KernelCaches {
                 .map(|args| args.fields().is_empty() || spec.backend_runs(backend, args))
                 .collect();
             let limited = runs.iter().any(|&ok| !ok);
-            let work: Option<Vec<f64>> = specs.iter().map(|args| spec.cell_work(backend, args)).collect();
             let skipped: Vec<bool> = if limited {
                 runs.iter()
                     .enumerate()
@@ -916,10 +892,6 @@ impl KernelCaches {
                     &runs,
                     &samples,
                 ));
-            }
-            if let Some(work) = &work {
-                assert!(!limited, "{}: OffGrid::Rate on a backend that runs part of the grid is not supported", spec.kind());
-                cache.count_work(cache_kind, sweep_grid, &samples, work);
             }
             for warning in warnings.iter().filter(|warning| warning.kind != OutlierKind::NonFinite) {
                 tracing::debug!("[build]   kernel {name} ({}) backend={backend}: {}", spec.kind(), warning.detail);
@@ -1051,9 +1023,6 @@ impl KernelCaches {
                         "OffGrid::Bandwidth, the input's bytes at the nearest grid point's \
                          bandwidth"
                             .to_string()
-                    }
-                    OffGrid::Rate { .. } => {
-                        "OffGrid::Rate, the input's work at the nearest grid point's rate".to_string()
                     }
                     OffGrid::Launches(launches) => format!(
                         "OffGrid::Launches, {} sequential launches priced from the cache",

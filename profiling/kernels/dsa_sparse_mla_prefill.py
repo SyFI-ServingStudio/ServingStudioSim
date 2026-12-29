@@ -88,7 +88,8 @@ DOC = KernelDoc(
         "not FP8, and its fp8_ds_mla cache row is 656 bytes, not 576; neither the query-quant slot "
         "nor KV capacity changes with the backend.",
         "A key that several queries read is counted once per launch in GB/s: after its first "
-        "read it stays in L2.",
+        "read it is in L2, or could be: a launch that takes the keys a block at a time keeps "
+        "each block there until every query has read it.",
         "TFLOPS counts only valid slots; masked selected_k slots take time but do "
         "no attention work. GB/s includes 8 bytes per query head for outputs this "
         "call does not return. For vllm_flashmla_upconvert_bf16 the bytes use BF16"
@@ -157,6 +158,8 @@ register(
                 "vLLM FLASHMLA_SPARSE prefill: cp_gather_and_upconvert_fp8_kv_cache of every"
                 " prefill request's fp8_ds_mla context to a BF16 workspace, FlashMLA"
                 " flash_mla_sparse_fwd (BF16, topk_length) over it, then the output copy."
+                " The gather copies the whole context, so a longer context is more work even"
+                " when no query selects more rows."
                 " Needs 64 or 128 heads and selected_k a multiple of FlashMLA's top-k tile."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/v1/attention/backends/mla/flashmla_sparse.py",

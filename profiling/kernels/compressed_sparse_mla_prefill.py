@@ -77,7 +77,8 @@ DOC = KernelDoc(
     ),
     caveats=(
         "A key that several queries read is counted once per launch in GB/s: after its first "
-        "read it stays in L2.",
+        "read it is in L2, or could be: a launch that takes the keys a block at a time keeps "
+        "each block there until every query has read it.",
         "Selected keys are spread evenly rather than chosen by an indexer.",
         "Gathering the cache and combining the indices are separate kinds and are not included.",
     ),

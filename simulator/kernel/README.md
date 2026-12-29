@@ -150,15 +150,15 @@ input past the profiled grid, and what that rests on.
   point's achieved bandwidth: the input's logical bytes, counted as the backend's
   profiler counts them, over that point's own, for a kernel whose bandwidth measured
   flat across its largest shapes. An input nowhere below the grid never costs less
-  than the edge, and one without bytes takes the trend. `OffGrid::Rate` holds the
-  rate of some other count of `work` and states the `bytes` apart, for a kernel
-  whose queries read the same rows again: its time follows the reads, but a row
-  that stays in L2 crosses HBM once. The kernel gives the input each cell measures
-  (`cell_input`), and the engine counts the cells' work by the same rule.
-  `OffGrid::Launches` splits
+  than the edge, and one without bytes takes the trend. `OffGrid::Launches` splits
   an input the kernel runs as independent sequential launches and sums them.
-  `OffGrid::Trend` is the trend. `kv_compress_store` (bandwidth), `dsa_sparse_mla_prefill`
-  (rate) and `compressed_sparse_mla_prefill` (64-request launches, then rate) are examples.
+  `OffGrid::Trend` is the trend. `kv_compress_store` (bandwidth) and
+  `sparse_indexer_logits_prefill` (launches) are examples.
+
+An axis can end where the work does: a query row reads at most its top-k and window,
+so once every row reads that many, a longer context is the same launch. There
+`cache_coords` stays at the axis's last point (`causal_rows::within_axis`), which is not
+extrapolation.
 
 A missing grid point is never a reason to reject a shape the production kernel runs.
 

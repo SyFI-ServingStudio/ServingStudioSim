@@ -3,7 +3,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::causal_rows;
-use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -71,63 +71,19 @@ impl SweepCoords for CompressedSparseMlaPrefillKernelInput {
     }
 }
 
-/// Cache rows the batch's query rows read, summed over the query rows: each
-/// reads its window and, on a compressed layer, the compressed rows before it
-/// up to `selected_k`.
-fn row_reads(config: &CompressedSparseMlaPrefillKernelConfig, pairs: &[(u32, u32)]) -> f64 {
+/// Cache rows the batch reads: each query row reads its window and, on a
+/// compressed layer, the compressed rows before it up to `selected_k`.
+fn rows_read(config: &CompressedSparseMlaPrefillKernelConfig, pairs: &[(u32, u32)]) -> f64 {
     pairs
         .iter()
         .map(|&(queries, context)| {
             let window = causal_rows::capped(queries, context, config.window_size);
             let selected = if config.compress_ratio > 1 {
-                causal_rows::compressed(queries, context, config.compress_ratio, Some(config.selected_k))
+                causal_rows::compressed(queries, context, config.compress_ratio, config.selected_k)
             } else {
                 0.0
             };
             window + selected
-        })
-        .sum()
-}
-
-/// Different cache rows among those the batch reads. The simulator does not know
-/// which compressed rows an indexer selects: it assumes, as the profiler does,
-/// that each query row spreads its `selected_k` evenly over the ones it can see.
-fn rows_read(config: &CompressedSparseMlaPrefillKernelConfig, pairs: &[(u32, u32)]) -> f64 {
-    pairs
-        .iter()
-        .map(|&(queries, context)| {
-            let window = causal_rows::recent_rows(queries, context, config.window_size);
-            let selected = if config.compress_ratio > 1 {
-                spread_rows(
-                    ((context - queries + 1) / config.compress_ratio).into(),
-                    (context / config.compress_ratio).into(),
-                    config.selected_k.into(),
-                )
-            } else {
-                0
-            };
-            window + selected as f64
-        })
-        .sum()
-}
-
-/// Different rows among those selected when each query row that can see
-/// `n` rows, for every `n` in `first..=last`, takes all of them up to `k` and
-/// past that the rows `j * (n - 1) / (k - 1)`, `j < k`. One more visible row
-/// moves a pick by at most one, so pick `j` covers every row between its first
-/// and its last place, and both grow with `j`.
-fn spread_rows(first: u64, last: u64, k: u64) -> u64 {
-    if last <= k {
-        return last;
-    }
-    let first = first.max(k);
-    let place = |j: u64, n: u64| j * (n - 1) / (k - 1).max(1);
-    let mut covered = 0; // rows below this are counted or not selected
-    (0..k)
-        .map(|j| {
-            let (from, to) = (place(j, first).max(covered), place(j, last) + 1);
-            covered = covered.max(to);
-            to.saturating_sub(from)
         })
         .sum()
 }
@@ -144,9 +100,9 @@ fn equivalent_context(
     input: &CompressedSparseMlaPrefillKernelInput,
 ) -> f64 {
     let (num_queries, mean_context, launches) = input.work();
-    let reads = row_reads(config, &input.query_context_pairs);
+    let reads = rows_read(config, &input.query_context_pairs);
     let canonical = |context: u32| {
-        canonical_pairs(num_queries, context, launches).map(|pairs| row_reads(config, &pairs))
+        canonical_pairs(num_queries, context, launches).map(|pairs| rows_read(config, &pairs))
     };
     if canonical(mean_context.round() as u32) == Some(reads) {
         return mean_context;
@@ -188,27 +144,8 @@ fn canonical_pairs(
         .then_some(pairs)
 }
 
-/// The most requests a profiled batch holds: 16 launches of four.
-const PROFILED_REQUESTS: usize = 64;
-
-/// The bytes of the batch as the profiler counts them, when it fetches
-/// `cache_rows` rows of the cache: q, the padded top-k plus window indices and
-/// their lengths, those cache rows, the output, and the max/lse rows.
-fn logical_bytes(
-    config: &CompressedSparseMlaPrefillKernelConfig,
-    input: &CompressedSparseMlaPrefillKernelInput,
-    cache_rows: f64,
-) -> f64 {
-    let heads = f64::from(config.num_heads.get());
-    let head_dim = f64::from(config.head_dim.get());
-    let queries: f64 = input.query_context_pairs.iter().map(|&(queries, _)| f64::from(queries)).sum();
-    let per_query = f64::from(config.q_dtype.size_bytes()) * heads * head_dim
-        + 4.0 * f64::from(config.window_size + config.selected_k)
-        + 4.0
-        + f64::from(config.output_dtype.size_bytes()) * heads * f64::from(config.value_dim.get())
-        + 8.0 * heads;
-    queries * per_query + f64::from(config.cache_dtype.size_bytes()) * cache_rows * head_dim
-}
+/// The context points the kernel is measured at, up to `max_model_len`.
+const CONTEXTS: [u32; 10] = [1, 32, 128, 512, 2048, 8192, 32768, 65536, 262144, 1048576];
 
 pub struct CompressedSparseMlaPrefillSpec;
 
@@ -217,7 +154,7 @@ impl KernelSpec for CompressedSparseMlaPrefillSpec {
     type Input = CompressedSparseMlaPrefillKernelInput;
 
     const KIND: KernelKind = "compressed_sparse_mla_prefill";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         // Neither is a kernel limit: the runner takes any chunk and any positive top-k (`compressed_sparse_mla_prefill_flashmla.py`).
@@ -235,10 +172,7 @@ impl KernelSpec for CompressedSparseMlaPrefillSpec {
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![
             causal_rows::query_axis(&causal_rows::PREFILL_QUERIES, config.max_num_batched_tokens),
-            Axis::values([1, 32, 128, 512, 2048, 8192, 32768, 65536, 262144, 1048576])
-                .into_iter()
-                .filter(|&context| context <= f64::from(config.max_model_len))
-                .collect(),
+            causal_rows::context_axis(&CONTEXTS, config.max_model_len),
             Axis::values([1, 2, 4, 8, 16]),
         ])
     }
@@ -249,7 +183,15 @@ impl KernelSpec for CompressedSparseMlaPrefillSpec {
 
     fn cache_coords(config: &Self::Config, input: &Self::Input) -> Coords {
         let (num_queries, _, launches) = input.work();
-        Coords::new([f64::from(num_queries), equivalent_context(config, input), f64::from(launches)])
+        let compressed = if config.compress_ratio > 1 { config.selected_k * config.compress_ratio } else { 0 };
+        let requests = request_count(num_queries, launches).expect("every request has a query row");
+        let context = causal_rows::within_axis(
+            equivalent_context(config, input),
+            causal_rows::last_context(&CONTEXTS, config.max_model_len),
+            num_queries.div_ceil(requests),
+            config.window_size.max(compressed),
+        );
+        Coords::new([f64::from(num_queries), context, f64::from(launches)])
     }
 
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
@@ -303,42 +245,6 @@ impl KernelSpec for CompressedSparseMlaPrefillSpec {
                 .with("cache_layout", config.cache_layout.clone())
         })
     }
-
-    fn cell_input(cell: &ArgsPayload) -> Option<Self::Input> {
-        Some(CompressedSparseMlaPrefillKernelInput { query_context_pairs: causal_rows::cell_pairs(cell) })
-    }
-}
-
-impl CompressedSparseMlaPrefillSpec {
-    /// Requests run four to a launch, one launch after another, so a batch
-    /// past the profiled 16 launches is the sum of 64-request batches. Past
-    /// the query and context axes the launch keeps its rate over the bytes its
-    /// query rows read, a cache row counted for every one that reads it: on H200
-    /// the largest measured points sit within 9% of their neighbor's rate and up
-    /// to 39% off its TFLOPS.
-    fn off_grid(
-        config: &<Self as KernelSpec>::Config,
-        _grid: &SweepGrid,
-        input: &<Self as KernelSpec>::Input,
-        _backend: &'static str,
-    ) -> OffGrid<<Self as KernelSpec>::Input> {
-        if input.query_context_pairs.len() > PROFILED_REQUESTS {
-            return OffGrid::Launches(
-                input
-                    .query_context_pairs
-                    .chunks(PROFILED_REQUESTS)
-                    .map(|pairs| CompressedSparseMlaPrefillKernelInput {
-                        query_context_pairs: pairs.to_vec(),
-                    })
-                    .collect(),
-            );
-        }
-        let pairs = &input.query_context_pairs;
-        OffGrid::Rate {
-            work: logical_bytes(config, input, row_reads(config, pairs)),
-            bytes: logical_bytes(config, input, rows_read(config, pairs)),
-        }
-    }
 }
 
 register_kernel!(
@@ -365,31 +271,6 @@ mod tests {
     }
 
     #[test]
-    fn logical_bytes_match_the_profiler() {
-        // compressed_sparse_mla_prefill_flashmla.py `moved_bytes`.
-        for (ratio, pairs, expected) in [
-            (4, vec![(1, 8192); 4], 3_158_032.0),
-            (4, vec![(3000, 8192), (500, 500), (2048, 1048576)], 887_421_616.0),
-            (128, vec![(3000, 3000), (700, 70000)], 500_849_104.0),
-        ] {
-            let config = CompressedSparseMlaPrefillKernelConfig { compress_ratio: ratio, ..config() };
-            let read = rows_read(&config, &pairs);
-            let input = CompressedSparseMlaPrefillKernelInput { query_context_pairs: pairs };
-            assert_eq!(logical_bytes(&config, &input, read), expected);
-        }
-    }
-
-    #[test]
-    fn spread_rows_counts_the_rows_that_are_picked() {
-        for (first, last, k) in [(0, 0, 4), (1, 3, 4), (2, 9, 4), (4, 4, 4), (50, 50, 7), (50, 61, 7), (3, 400, 16), (300, 400, 1)] {
-            let picked: std::collections::BTreeSet<u64> = (first..=last)
-                .flat_map(|n| (0..k.min(n)).map(move |j| if n <= k { j } else { j * (n - 1) / (k - 1).max(1) }))
-                .collect();
-            assert_eq!(spread_rows(first, last, k), picked.len() as u64, "{first} {last} {k}");
-        }
-    }
-
-    #[test]
     fn a_batch_is_priced_at_the_context_that_reads_as_many_rows() {
         // Defect caught: the mean context, which lets a long request's rows past its cap make up for a short one's.
         for (compress_ratio, selected_k) in [(1, 0), (4, 512), (128, 512)] {
@@ -400,10 +281,10 @@ mod tests {
                 vec![(2048, 2048)],
             ] {
                 let input = CompressedSparseMlaPrefillKernelInput { query_context_pairs: pairs };
-                let reads = row_reads(&config, &input.query_context_pairs);
+                let reads = rows_read(&config, &input.query_context_pairs);
                 let (queries, _, launches) = input.work();
                 let context = equivalent_context(&config, &input).round() as u32;
-                let equal = row_reads(&config, &canonical_pairs(queries, context, launches).unwrap());
+                let equal = rows_read(&config, &canonical_pairs(queries, context, launches).unwrap());
                 assert!((equal / reads - 1.0).abs() < 0.01, "ratio {compress_ratio} {input:?} reads {reads}, equal requests of {context} read {equal}");
             }
             // A measured batch keeps its own point.
@@ -415,20 +296,19 @@ mod tests {
     }
 
     #[test]
-    fn more_than_sixteen_launches_split_into_profiled_batches() {
-        let config = config();
-        let input = CompressedSparseMlaPrefillKernelInput {
-            query_context_pairs: vec![(16, 4096); 130],
+    fn a_context_past_the_axis_keeps_its_end_once_every_row_reads_its_cap() {
+        // Defect caught: a launch that reads the same rows priced as more work because its context is longer.
+        let context = |compress_ratio: u32, max_model_len: u32, pairs: Vec<(u32, u32)>| {
+            let selected_k = if compress_ratio == 1 { 0 } else { 512 };
+            let config = CompressedSparseMlaPrefillKernelConfig { compress_ratio, selected_k, max_model_len, ..config() };
+            CompressedSparseMlaPrefillSpec::cache_coords(&config, &CompressedSparseMlaPrefillKernelInput { query_context_pairs: pairs })[1]
         };
-        let OffGrid::Launches(launches) =
-            CompressedSparseMlaPrefillSpec::off_grid(&config, &CompressedSparseMlaPrefillSpec::sweep_grid(&config), &input, "vllm_flashmla_bf16")
-        else {
-            panic!("130 requests must split into launches");
-        };
-        let sizes: Vec<_> = launches
-            .iter()
-            .map(|l| l.query_context_pairs.len())
-            .collect();
-        assert_eq!(sizes, [64, 64, 2]);
+        // 4:1 fills 512 at 2048 tokens; the axis ends at 65536 for a limit of 131072.
+        assert_eq!(context(4, 131_072, vec![(2048, 131_072)]), 65536.0);
+        // 128:1 fills 512 at 65536 tokens: at the axis's end four requests of one row have it, of two rows not.
+        assert_eq!(context(128, 131_072, vec![(1, 131_072); 4]), 65536.0);
+        assert_eq!(context(128, 131_072, vec![(2, 131_072); 4]), 131_072.0);
+        // The window alone fills at 128 tokens.
+        assert_eq!(context(1, 131_072, vec![(2048, 131_072)]), 65536.0);
     }
 }

@@ -55,8 +55,10 @@ DOC = KernelDoc(
         "per compress_ratio context tokens: the ReLU of each head's query-key "
         "dot product, weighted and summed over the heads, times the key's "
         "scale. query_context_pairs sets each request's query count and "
-        "context. When the gathered keys or the logits buffer (max_logits_bytes)"
-        " would overflow, the batch is split into several calls, as vLLM does."
+        "context. vLLM takes requests into one call while their queries times "
+        "their gathered keys fit the FP32 logits buffer (max_logits_bytes) and the "
+        "keys fit theirs; a single request too large for the logits buffer runs "
+        "its queries in slices. One row times all the calls of its batch."
     ),
     category="Attention",
     subcategory="DSA",
@@ -78,7 +80,8 @@ DOC = KernelDoc(
         "Queries and keys are deterministic FP8 values; projection, "
         "quantization and key gathering are not included.",
         "A key that several queries read is counted once per launch in GB/s: after its first "
-        "read it stays in L2.",
+        "read it is in L2, or could be: a launch that takes the keys a block at a time keeps "
+        "each block there until every query has read it.",
     ),
     reference=None,
 )

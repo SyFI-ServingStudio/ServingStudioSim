@@ -4,6 +4,11 @@ The queries of one launch select overlapping rows, and a row that several of
 them read is fetched from HBM once: the later reads hit L2. A runner's bytes
 therefore count the distinct rows its index operands name, not the
 (query, row) pairs, which its FLOPs count.
+
+This stays the least a launch must fetch when its rows together outgrow L2: it
+can take the cache a block at a time, let every query read the block while it
+is in L2, and keep only each query's running sums between blocks. A kernel that
+walks its queries first fetches rows again, and that is a loss, not needed work.
 """
 
 from __future__ import annotations

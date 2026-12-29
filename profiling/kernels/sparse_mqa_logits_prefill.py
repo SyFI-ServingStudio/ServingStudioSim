@@ -75,7 +75,8 @@ DOC = KernelDoc(
     + " Four rows are checked against fp32 math on the dequantized operands first.",
     caveats=(
         "A key that several queries read is counted once per launch in GB/s: after its first "
-        "read it stays in L2.",
+        "read it is in L2, or could be: a launch that takes the keys a block at a time keeps "
+        "each block there until every query has read it.",
         "Real candidate sets come from the source layer's scores; the measured rows "
         "share a per-request block ranking perturbed per row.",
     ),
