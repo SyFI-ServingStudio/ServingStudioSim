@@ -65,9 +65,7 @@
   "no_work": [
     "attention.rope_quantize",
     "dense_ffn.act_and_mul",
-    "indexer.decode_pack",
     "indexer.decode_topk",
-    "indexer.decode_unpack",
     "indexer.prefill_key_gather",
     "indexer.prefill_topk",
     "indexer.query_rope_quant",

@@ -15,28 +15,6 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 
 use kernel::{CoverageFlags, LeafMetrics};
 
-/// Legacy ref-style scalar envelope helper. The current writer uses
-/// [`cost_log_schema`] below; do not infer the live parquet columns from this
-/// compatibility surface.
-pub fn cost_log_envelope_schema() -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
-        Field::new("pool_tag", DataType::Utf8, false),
-        Field::new("worker_id", DataType::UInt16, false),
-        Field::new("worker_kind", DataType::Utf8, false),
-        // Iteration index (one forward-pass cycle); shared by every batch a worker
-        // runs in that iteration. `batch_id` distinguishes those batches.
-        Field::new("iter_id", DataType::UInt64, false),
-        Field::new("batch_id", DataType::UInt64, false),
-        Field::new("call_seq", DataType::UInt32, false),
-        Field::new("layer", DataType::Int16, false),
-        Field::new("group_id", DataType::Int16, false),
-        Field::new("wall_start_ms", DataType::Float64, false),
-        Field::new("wall_end_ms", DataType::Float64, false),
-        Field::new("total_time_ms", DataType::Float64, false),
-        Field::new("energy_j", DataType::Float64, false),
-    ]))
-}
-
 /// The per-group `input_section` struct (see `simulator/log/README.md`): one struct per
 /// `ArchGroupInput` the worker fed to the model_arch this iteration. Prefill is
 /// kept at full per-request fidelity (the two parallel `prefill_*_lens` lists);

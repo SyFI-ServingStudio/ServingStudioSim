@@ -182,7 +182,6 @@ pub(crate) fn attention_input(
             batch_size: decode_requests,
             context_len,
             context_lens: Some(decode_context_lens),
-            requires_padding: false,
         });
     Glm52DsaAttnLocalInput {
         num_new_tokens: prefill_rows + decode_requests * verify_width,
@@ -335,7 +334,6 @@ mod tests {
         assert_eq!(decode.batch_size, 2);
         assert_eq!(decode.context_len, 91);
         assert_eq!(decode.context_lens.as_deref(), Some(&[64, 91][..]));
-        assert!(!decode.requires_padding);
         assert_eq!(normalized.groups[0].request_count, 4);
         // Without speculation the sampler scores one row per request.
         assert_eq!(normalized.groups[0].logits_rows, 4);

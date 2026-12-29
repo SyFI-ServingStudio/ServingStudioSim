@@ -65,8 +65,6 @@ fn glue_launches_move_the_hand_counted_bytes() {
         ("indexer.weight_scale", 32 * (2 + 4), 32 * 4),
         ("indexer.topk_buffer_fill", 0, 2_048 * 4),
         ("indexer.prefill_key_gather", 128 + 4 + 4, 128 + 4),
-        ("indexer.decode_pack", 32 * (128 + 4), 32 * (128 + 4)),
-        ("indexer.decode_unpack", 2_048 * 4, 2_048 * 4),
         // 64 heads x (512 latent + 64 rope).
         ("attention.query_concat", 64 * 576 * 2, 64 * 576 * 2),
         // 2048 selected 8-byte positions and a 4-byte page entry per 128 of them, to 4-byte ones.

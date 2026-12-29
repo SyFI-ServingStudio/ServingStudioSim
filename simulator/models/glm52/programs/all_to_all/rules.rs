@@ -71,7 +71,6 @@ impl NormalizedBatch {
                             batch_size: group.decode_tokens,
                             context_len,
                             context_lens: None,
-                            requires_padding: false,
                         }
                     }),
                     indexer_logits_pairs: None,
@@ -113,7 +112,6 @@ pub(crate) fn attention_input(
             batch_size: decode_requests,
             context_len,
             context_lens: None,
-            requires_padding: false,
         }),
         indexer_logits_pairs: None,
     }
@@ -407,14 +405,6 @@ mod tests {
                 .unwrap()
                 .context_len,
             91
-        );
-        assert!(
-            !normalized.groups[0]
-                .attention_input
-                .decode
-                .as_ref()
-                .unwrap()
-                .requires_padding
         );
         assert_eq!(normalized.groups[0].request_count, 4);
         assert_eq!(normalized.groups[1].batch_tokens, 0);

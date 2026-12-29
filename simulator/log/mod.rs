@@ -33,7 +33,7 @@ pub use rows::{
     RequestSloEntry, RequestStateEntry,
 };
 pub use schemas::{
-    cost_log_envelope_schema, cost_log_schema, gpu_cluster_schema, kv_snapshot_schema,
+    cost_log_schema, gpu_cluster_schema, kv_snapshot_schema,
     network_event_schema, prefix_cache_event_schema, request_slo_schema, request_state_schema,
     ALL_STREAMS,
 };
