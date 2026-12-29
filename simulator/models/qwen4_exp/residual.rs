@@ -57,7 +57,9 @@ impl HyperConnection {
             None => op::grouped_rms_norm(&call("grouped_norm"), residual.streams, self.norm),
         };
         let projected = op::gemm(&call("down"), normed, self.down.transposed(), GemmOutput::New);
-        dsl::define_parts(projected, &[("low_rank", self.low_rank.clone()), ("injection", self.stream_count.into())]);
+        // The last module writes nothing back, so its projection has no injection columns.
+        let injection = self.injects.then(|| ("injection", self.stream_count.into()));
+        dsl::define_parts(projected, &[("low_rank", self.low_rank.clone())].into_iter().chain(injection).collect::<Vec<_>>());
         let activated = op::scaled_silu(&call("silu"), dsl::part(projected, "low_rank"));
         let gate = op::gemm(&call("up"), activated, self.up.transposed(), GemmOutput::New);
         (op::hc_gate_mix(&call("gate_mix"), normed, gate, self.stream_count), self.injects.then(|| dsl::part(projected, "injection")))
