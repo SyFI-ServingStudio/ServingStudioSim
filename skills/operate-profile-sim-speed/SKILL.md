@@ -190,7 +190,7 @@ Do NOT present a literal nested call tree from it. Two consequences:
 - **Self-time absorbs inlined callees.** A fat self-time on an outer function is
   often inlined work, not the function's own body. **Confirm
   inlining by absence:** if a function
-  you expect (`drain_due`, `settle_peak`) does NOT appear as
+  you expect (`drain_due`, `projected_peak_units`) does NOT appear as
   its own symbol in the flat list, it was inlined into its caller's self-time.
   Then read the *source* of the hot outer function to find what it inlines.
 
@@ -288,7 +288,7 @@ Optional: export a flamegraph SVG from an existing `perf.data` with the
 - `_PyEval_EvalFrameDefault` — the one-time L4 build. Should be
   small at 20000s; if large, you ran too short.
 - `slice::sort` — the projected-peak decode sort
-  (`ResidentPartitionState::settle_peak`, once per step). The TPOT sort
+  (`ResidentPartitionState::projected_peak_units`, once per step). The TPOT sort
   (`log::rows::tpot_stats_ms`) belongs on the writer thread; on `simulator` it is a regression.
   Check `--comm` to see which thread.
 
@@ -305,9 +305,9 @@ A change that breaks one of these shows up as a new hot symbol.
   (`CHANNEL_CAP`).
 - **A speculative decode advances the KV once per step**: `KvCacheStore::advance(scope, steps)`,
   not once per accepted token.
-- **The projected KV peak is computed once per step, not per request.** Entry and exit only
-  invalidate it. If `held_while_running`, `slice::sort` or `settle_peak` climb with batch
-  size, something between entries and exits reads the peak per request.
+- **The projected KV peak is computed once per step, not per request.** Entry, exit and
+  advance only invalidate it. If `held_while_running`, `slice::sort` or `projected_peak_units` climb with batch
+  size, something reads the peak between two changes to the decodes.
 - **`io.cost_log_mode` changes the wall time, not the results.** With many cost-tree slots at
   high concurrency, a `full` run's slot capture and writer thread can dominate. `stride`
   (`cost_log_stride_iterations: 16`) or `"off"` removes most of it. Check which mode the run
