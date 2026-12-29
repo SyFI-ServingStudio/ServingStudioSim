@@ -334,6 +334,7 @@ class _Layer:
             num_shared_experts=self.dg_num_shared_experts,
             mma_type=MMA_TYPE,
             activation=ACTIVATION,
+            with_post_expert_norm=True,
             **buf_kwargs,
         )
         if hasattr(self.dg, "destroy_localizer"):
