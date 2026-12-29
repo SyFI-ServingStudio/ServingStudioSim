@@ -321,12 +321,17 @@ impl Dflash2Draft {
                 ])
             }
         };
-        // Each rank selects within its vocabulary shard; the candidates are gathered (that all-gather is not priced) and selected again.
+        // Each rank selects within its vocabulary shard; the scores and the int64 ids are gathered and the scores selected again
+        // (vLLM `LogitsProcessor.get_top_k_tokens`).
         let candidate_ids = if self.tensor_parallel.rank_count == 1 { candidates[1] } else {
-            let gathered = op::approximate_view("dflash2.gathered_candidates", candidates[0],
-                vec![dsl::tensor_info(candidates[0]).shape[0].clone(), Extent::Fixed(Dim::lit(top_k * self.tensor_parallel.rank_count))], DTYPE,
-                Approximation::Undefined("the all-gather of every rank's candidates, scores and ids, is not recorded"));
-            op::logits_topk("dflash2.candidate_topk_merge", gathered, top_k).1
+            let rows = candidates[1].shape()[0].clone();
+            let ids = op::approximate_view("dflash2.vocabulary_ids", candidates[1], vec![rows, Extent::Fixed(Dim::lit(2 * top_k))], candidates[1].dtype(),
+                Approximation::Undefined("the ids become int64 (two 4-byte columns) and count from the shard's first token; that launch is not priced"));
+            let scores = op::all_gather_as_all_reduce("dflash2.candidate_scores_all_gather", candidates[0], self.tensor_parallel);
+            let ids = op::all_gather_as_all_reduce("dflash2.candidate_ids_all_gather", ids, self.tensor_parallel);
+            let selected = op::logits_topk("dflash2.candidate_topk_merge", scores, top_k).1;
+            dsl::omitted_launch("dflash2.select_candidate_ids", &[ids, selected], "reads the ids of the selected candidates");
+            selected
         };
         let projected = op::gemm("dflash2.hidden_projection", hidden, self.hidden_projection.transposed(), GemmOutput::New);
         // Each candidate reads two codebook rows, predecessor and successor, each rank wide. As many bytes are written as read.
