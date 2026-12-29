@@ -5,9 +5,11 @@ rounds (assistant spans) are replayed as decode steps of width w: a step
 queries w consecutive positions [t, t+w) and needs the union U of their
 top-k selections. The per-request device buffer of B latent slots per layer
 is simulated; a selected position not in the buffer is a miss (one
-host->device row copy for this layer). Replacement: LRU at step granularity
-(every position of U is touched at the step), which is what vLLM's
-`hisparse_resolve_residency` does per request.
+host->device row copy for this layer). Replacement: the ring of our
+`host_row_cache_admit` kernel (profiling/runners/attention/host_row_cache_vendor):
+a hand moves forward over the slots, skips those holding a row this step
+selected, and takes the others for the missing rows. A hit does not protect a
+row in later steps, so this is first in, first out, and misses more than LRU.
 
 What the step sees:
 * keys at positions >= t (the step's own rows, written this step) are on the
@@ -38,7 +40,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -73,45 +74,45 @@ def load_layer(cdir: Path, layer: int):
     return pos[keep], idx[keep]
 
 
-class LRU:
-    """Exact step-granular LRU over integer positions."""
+class Ring:
+    """The admission kernel's buffer: slots in a ring, rows replaced in the order they came in."""
 
-    def __init__(self, capacity: int, size: int):
-        self.cap = capacity
-        self.last = np.full(size, -1, dtype=np.int64)
-        self.count = 0
-        self.fifo: deque = deque()  # (step, positions touched at step)
+    def __init__(self, slots: int, positions: int):
+        self.slots = slots
+        self.hand = 0
+        self.slot_of = np.full(positions, -1, dtype=np.int32)
+        self.row_in = np.full(slots, -1, dtype=np.int32)
+        self.selected_at = np.full(slots, -1, dtype=np.int32)
 
-    def preload(self, positions: np.ndarray, step: int):
-        positions = positions[-self.cap :]
-        self.last[positions] = step
-        self.count = len(positions)
-        self.fifo.append((step, positions))
+    def preload(self, positions: np.ndarray):
+        """Fill an empty buffer with the last `slots` of `positions`, the oldest first."""
+        positions = positions[-self.slots :]
+        self.slot_of[positions] = np.arange(len(positions))
+        self.row_in[: len(positions)] = positions
+        self.hand = len(positions) % self.slots
 
-    def access(self, u: np.ndarray, step: int) -> int:
-        hit = self.last[u] >= 0
-        miss = int(len(u) - hit.sum())
-        self.last[u] = step
-        self.count += miss
-        self.fifo.append((step, u))
-        need = self.count - self.cap
-        while need > 0:
-            s, arr = self.fifo[0]
-            if s == step:
-                raise RuntimeError(f"buffer {self.cap} smaller than one step's union {len(u)}")
-            valid = arr[self.last[arr] == s]
-            if len(valid) <= need:
-                self.last[valid] = -1
-                self.count -= len(valid)
-                need -= len(valid)
-                self.fifo.popleft()
-            else:
-                ev = valid[:need]
-                self.last[ev] = -1
-                self.count -= need
-                self.fifo[0] = (s, valid[need:])
-                need = 0
-        return miss
+    def access(self, selected: np.ndarray, step: int) -> int:
+        """Admit one step's distinct selections; returns how many were missing."""
+        slot = self.slot_of[selected]
+        self.selected_at[slot[slot >= 0]] = step
+        missing = selected[slot < 0]
+        if len(selected) > self.slots:
+            raise RuntimeError(f"buffer {self.slots} smaller than one step's union {len(selected)}")
+        admitted = 0
+        while admitted < len(missing):
+            left = len(missing) - admitted
+            window = (self.hand + np.arange(min(self.slots, max(512, 2 * left)))) % self.slots
+            free = window[self.selected_at[window] != step][:left]
+            replaced = self.row_in[free]
+            self.slot_of[replaced[replaced >= 0]] = -1
+            rows = missing[admitted : admitted + len(free)]
+            self.row_in[free] = rows
+            self.slot_of[rows] = free
+            self.selected_at[free] = step
+            admitted += len(free)
+            last = free[-1] if admitted == len(missing) else window[-1]
+            self.hand = int(last + 1) % self.slots
+        return len(missing)
 
 
 def step_unions(pos, idx, rounds, w, stride, resident_tail):
@@ -143,26 +144,25 @@ def step_unions(pos, idx, rounds, w, stride, resident_tail):
 
 def replay_steps(steps, rounds, B, init, length):
     """Return (ctx, round, union, miss) arrays for one leader layer."""
-    lru = None
+    ring = None
     out_ctx, out_round, out_u, out_m = [], [], [], []
     step = 0
     cur = -1
     for r, t, u in steps:
         if r != cur:
             cur = r
-            if init != "carry" or lru is None:
-                lru = LRU(B, length + 8)
+            if init != "carry" or ring is None:
+                ring = Ring(B, length + 8)
                 if init == "warm":
                     a = rounds[r][0]
-                    lru.preload(np.arange(max(0, a - B), a), step)
-                    step += 1
+                    ring.preload(np.arange(max(0, a - B), a))
         if u is not None:
             if t <= B:
                 miss = 0
                 if init == "carry":
-                    lru.access(u, step)
+                    ring.access(u, step)
             else:
-                miss = lru.access(u, step)
+                miss = ring.access(u, step)
             out_ctx.append(t)
             out_round.append(r)
             out_u.append(len(u))
@@ -200,19 +200,15 @@ def main():
     ap.add_argument("--captures", required=True, help="<work>/captures")
     ap.add_argument("--transcripts", required=True, help="<work>/transcripts")
     ap.add_argument("--out", required=True, help="<work>/replay")
-    ap.add_argument("--buffers", type=int, nargs="+", default=[16384, 24576, 49152, 98304])
+    ap.add_argument("--buffers", type=int, nargs="+", default=[16384, 24576, 32768, 49152, 65536, 98304])
     # width:stride -- stride = tokens committed per verify step. 1, 1.75, 2.64
     # and 3.52 tokens/step are the expected accepted + 1 at k = 0/1/3/7 under
     # the AgentX trace's DFlash2 per-position acceptance
     # [0.754, 0.689, 0.703, 0.762, 0.822, 0.864, 0.909], rounded.
     ap.add_argument("--widths", nargs="+", default=["1:1", "2:2", "4:3", "8:4"])
     ap.add_argument("--inits", nargs="+", default=["cold", "warm", "carry"])
-    ap.add_argument("--extra", nargs="*",
-                    default=["49152:8:cold:8:0", "49152:8:cold:4:256",
-                             # the paper's operating points (B / k = 1, 2, 4 at width 1)
-                             "2048:1:cold:1:0", "4096:1:cold:1:0", "8192:1:cold:1:0",
-                             "2048:1:carry:1:0", "4096:1:carry:1:0", "8192:1:carry:1:0"],
-                    help="B:w:init:stride:resident_tail sensitivity configs")
+    ap.add_argument("--extra", nargs="*", default=[],
+                    help="further configs, B:w:init:stride:resident_tail, e.g. 49152:8:cold:4:256")
     ap.add_argument("--jobs", type=int, default=64)
     ap.add_argument("--only", nargs="*")
     args = ap.parse_args()

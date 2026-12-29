@@ -17,7 +17,7 @@ would select there. A verify step of width `w` is `w` consecutive positions
 | `capture.py` | vLLM image, 4x B200 | Driver: TP4 + EP, fp8 KV, eager, no prefix cache, one request at a time, `sparse_mla_force_mqa` (else short prefills take the dense-MHA path and fill no top-k). `validate`: decode N tokens, then teacher-force the same tokens, capture both. `capture`: every transcript, resumable. |
 | `run_capture.sbatch` | Slurm | Podman run of the reference image (`vibesim-profiler-vllm:7985875755474f91`, vLLM 5629b26) with the overlay mounted. |
 | `validate_report.py` | CPU | Decode-vs-prefill selection overlap per layer; IndexShare reuse counts. |
-| `replay.py` | CPU | Step-granular LRU per request and leader layer; buffers 16k/24k/49k/96k (+ the paper's 2k/4k/8k at w=1), widths 1/2/4/8, round start cold / warm (last B tokens) / carry (previous round's buffer). |
+| `replay.py` | CPU | Step-granular ring replacement per request and leader layer; buffers 16k/24k/32k/48k/64k/96k, widths 1/2/4/8, round start cold / warm (last B tokens) / carry (previous round's buffer). |
 | `miss_table.py` | CPU | Aggregates to misses per layer per request-step by context bucket, the prefetchable (IndexShare follower) share, and the JSON table the simulator reads. |
 
 Data lives under one work dir (`DSA_TOPK_WORK`: `transcripts/`, `captures/`,
@@ -31,6 +31,10 @@ layer; each follower layer has the same selections and, as in vLLM's
 `HiSparseIndexGroup`, the same residency state, so the same misses, known
 when the leader runs (prefetchable). The step's own rows (positions `>= t`)
 never miss; a context `<= B` takes the no-miss fast path, as in the simulator.
+The buffer replaces rows in ring order, as the `cuda_cluster_ring` backend of
+`host_row_cache_admit` does: a hand goes round the slots and skips only those
+this step selects, so a row that keeps hitting is still replaced when the hand
+comes to it.
 
 ```bash
 # prep (CPU, in the image), capture (GPU), replay + table (CPU)
@@ -40,11 +44,13 @@ DSA_TOPK_WORK=$W MODEL=<snapshot> sbatch --partition=main --time=00:58:00 --outp
 uv run python tools/dsa-topk-capture/replay.py --captures $W/captures --transcripts $W/transcripts --out $W/replay --jobs 128
 uv run python tools/dsa-topk-capture/miss_table.py --replay $W/replay --transcripts $W/transcripts \
   --trace trace/pd_cluster/agentx_decode_k7.csv --init cold \
-  --table model/hisparse/glm53_swe_rebench_lru_cold.json --summary $W/summary.json
+  --table model/hisparse/glm53_swe_rebench_ring_cold.json --summary $W/summary.json
 ```
 
-The shipped tables `model/hisparse/glm53_swe_rebench_lru_{cold,warm,carry}.json`
-are this pipeline's output with `--init cold|warm|carry`; each table's `source`
-field records the replay policy, widths:strides and the trace it is reweighted
-to (`warm`: width:stride 8:4 only, buffers 16384, 24576, 32768, 49152, 65536
-and 98304; the other two: widths 1, 2, 4, 8 at buffers 16384-98304).
+The shipped tables `model/hisparse/glm53_swe_rebench_ring_{cold,warm,carry}.json`
+are this pipeline's output with `--init cold|warm|carry` and the defaults (widths
+1, 2, 4, 8, buffers 16384-98304); each table's `source` field records the replay
+policy, widths:strides and the trace it is reweighted to. The trace is generated:
+`trace/pd_cluster/make_all.sh agentx_decode_k7`. The captures are not tracked
+(358 GB); `run_capture.sbatch` makes them again. `replay.py` reads plain `.npz`
+files, so decompress captures kept as `.npz.zst` first.
