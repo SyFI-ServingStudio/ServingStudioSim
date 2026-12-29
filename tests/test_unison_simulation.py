@@ -318,6 +318,7 @@ CASES = {
         "stage",
         {"type": "pipeline_chunked_prefill", "max_batch_tokens": 4096},
         pp_size=1,
+        max_batch_tokens=4096,
     ),
     "minimax_m4_owner_hisparse": _minimax_m4_hisparse,
     "minimax_m4_dp8_hisparse_load_once": lambda: _minimax_m4_hisparse(
