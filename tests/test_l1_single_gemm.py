@@ -36,7 +36,6 @@ from profiling.db import (
 from profiling.db.metadata import get_db_metadata, get_profiler_versions
 from profiling.db.registry import iter_kernel_profiler_specs
 from profiling.db.table import MissingEntry
-from profiling.profilers.copies import COUNT_COPIES
 from profiling.exec import (
     ENV_REGISTRY,
     ChunkResult,
@@ -50,6 +49,7 @@ from profiling.exec import (
 )
 from profiling.exec.local import LocalGpuChunk, find_idle_gpus
 from profiling.kernels.single_gemm import SingleGemmArgs
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.runners.comm._launcher import (
     MultiGpuLauncher,
     NvshmemLauncher,
