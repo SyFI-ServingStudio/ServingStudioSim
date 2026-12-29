@@ -95,6 +95,21 @@
   },
   {
    "operation": "hc.final_down",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "model",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
+   "slot_suffixes": [
+    "final_mixer.down"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "_hc_combine_norm_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "hc.final_down",
    "name": "cublasLt::splitKreduce_kernel",
    "type": "model",
    "role": "final mixer's down BF16 GEMM (10240 -> 320)",
@@ -203,6 +218,37 @@
   {
    "operation": "qsa.qkv_index_proj",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
+   "slot_suffixes": [
+    "qsa.qkv_index_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "qsa.qkv_index_proj",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "qsa.qkv_index_proj",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
+   "slot_suffixes": [
+    "qsa.qkv_index_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before_name": "_qsa_prepare_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "qsa.qkv_index_proj",
+   "name": "cute_dsl_skinny_gemm",
    "type": "attention",
    "role": "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
    "slot_suffixes": [
@@ -433,6 +479,21 @@
   },
   {
    "operation": "qsa.o_proj",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "o_proj BF16 GEMM (6144 -> 2560)",
+   "slot_suffixes": [
+    "qsa.o_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "_qsa_merge_splitk_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "qsa.o_proj",
    "name": "cublasLt::splitKreduce_kernel",
    "type": "attention",
    "role": "o_proj BF16 GEMM (6144 -> 2560)",
@@ -464,6 +525,21 @@
   {
    "operation": "qsa.o_proj",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "o_proj BF16 GEMM (6144 -> 2560)",
+   "slot_suffixes": [
+    "qsa.o_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "_qsa_sparse_paged_decode_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "qsa.o_proj",
+   "name": "cute_dsl_skinny_gemm",
    "type": "attention",
    "role": "o_proj BF16 GEMM (6144 -> 2560)",
    "slot_suffixes": [
@@ -509,6 +585,21 @@
   {
    "operation": "qsa.o_proj",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "o_proj BF16 GEMM (6144 -> 2560)",
+   "slot_suffixes": [
+    "qsa.o_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "_sigmoid_gate_mul_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "qsa.o_proj",
+   "name": "cute_dsl_skinny_gemm",
    "type": "attention",
    "role": "o_proj BF16 GEMM (6144 -> 2560)",
    "slot_suffixes": [
@@ -585,6 +676,37 @@
   {
    "operation": "moe.router",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "ffn",
+   "role": "router BF16 GEMM (2560 -> 512)",
+   "slot_suffixes": [
+    "moe.router"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "moe.router",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "moe.router",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "ffn",
+   "role": "router BF16 GEMM (2560 -> 512)",
+   "slot_suffixes": [
+    "moe.router"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before_name": "vllm::cvt_fp16_to_fp4",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "moe.router",
+   "name": "cute_dsl_skinny_gemm",
    "type": "ffn",
    "role": "router BF16 GEMM (2560 -> 512)",
    "slot_suffixes": [
@@ -643,6 +765,22 @@
    ],
    "before": "moe.shared.gate_up",
    "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "moe.router",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "ffn",
+   "role": "router BF16 GEMM (2560 -> 512)",
+   "slot_suffixes": [
+    "moe.router"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "moe.shared.gate_up",
+   "before_name": "cute_dsl_skinny_gemm",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
@@ -765,6 +903,37 @@
   },
   {
    "operation": "moe.shared.gate_up",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "ffn",
+   "role": "shared expert gate_up BF16 GEMM (2560 -> 1280)",
+   "slot_suffixes": [
+    "moe.shared.gate_up"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before_name": "vllm::act_and_mul_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "moe.shared.gate_up",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "ffn",
+   "role": "shared expert gate_up BF16 GEMM (2560 -> 1280)",
+   "slot_suffixes": [
+    "moe.shared.gate_up"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "moe.shared.gate_up",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "moe.shared.gate_up",
    "name": "cublasLt::splitKreduce_kernel",
    "type": "ffn",
    "role": "shared expert gate_up BF16 GEMM (2560 -> 1280)",
@@ -824,6 +993,21 @@
   },
   {
    "operation": "moe.shared.down",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "ffn",
+   "role": "shared expert down BF16 GEMM (640 -> 2560)",
+   "slot_suffixes": [
+    "moe.shared.down"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "vllm::act_and_mul_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "moe.shared.down",
    "name": "cublasLt::splitKreduce_kernel",
    "type": "ffn",
    "role": "shared expert down BF16 GEMM (640 -> 2560)",
@@ -855,6 +1039,21 @@
   {
    "operation": "moe.shared.gate",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "ffn",
+   "role": "shared_expert_gate BF16 GEMM / gemv (2560 -> 1)",
+   "slot_suffixes": [
+    "moe.shared.gate"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "moe.shared.down",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "moe.shared.gate",
+   "name": "cute_dsl_skinny_gemm",
    "type": "ffn",
    "role": "shared_expert_gate BF16 GEMM / gemv (2560 -> 1)",
    "slot_suffixes": [
@@ -1121,6 +1320,37 @@
   },
   {
    "operation": "ple.kv_proj",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "model",
+   "role": "PLE key/value BF16 GEMM (2560 -> 12800)",
+   "slot_suffixes": [
+    "ple.kv_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before_name": "_ple_gate_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "ple.kv_proj",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "model",
+   "role": "PLE key/value BF16 GEMM (2560 -> 12800)",
+   "slot_suffixes": [
+    "ple.kv_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "ple.kv_proj",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "ple.kv_proj",
    "name": "cublasLt::splitKreduce_kernel",
    "type": "model",
    "role": "PLE key/value BF16 GEMM (2560 -> 12800)",
@@ -1214,6 +1444,22 @@
   },
   {
    "operation": "gdn.qkvz",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "gdn.ba",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
    "type": "attention",
    "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
@@ -1245,6 +1491,70 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
+   "operation": "gdn.qkvz",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "gdn.ba",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "gdn.ba",
+   "before_name": "nvjet_sm100_tst_",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "gdn.ba",
+   "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "gdn.ba",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
    "operation": "gdn.ba",
    "name": "nvjet_sm100_tst_",
    "type": "attention",
@@ -1293,6 +1603,37 @@
   {
    "operation": "gdn.ba",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_ba BF16 GEMM (2560 -> 96), with its split-K reduce",
+   "slot_suffixes": [
+    "gdn.ba_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "gdn.ba",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.ba",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_ba BF16 GEMM (2560 -> 96), with its split-K reduce",
+   "slot_suffixes": [
+    "gdn.ba_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before_name": "vectorized_gather_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.ba",
+   "name": "cute_dsl_skinny_gemm",
    "type": "attention",
    "role": "in_proj_ba BF16 GEMM (2560 -> 96), with its split-K reduce",
    "slot_suffixes": [
@@ -1385,6 +1726,37 @@
   },
   {
    "operation": "gdn.ba",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_ba BF16 GEMM (2560 -> 96), with its split-K reduce",
+   "slot_suffixes": [
+    "gdn.ba_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before_name": "indexSelectSmallIndex",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.ba",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_ba BF16 GEMM (2560 -> 96), with its split-K reduce",
+   "slot_suffixes": [
+    "gdn.ba_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "gdn.ba",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.ba",
    "name": "cublasLt::splitKreduce_kernel",
    "type": "attention",
    "role": "in_proj_ba BF16 GEMM (2560 -> 96), with its split-K reduce",
@@ -1447,6 +1819,37 @@
   {
    "operation": "gdn.ba",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_ba BF16 GEMM (2560 -> 96), with its split-K reduce",
+   "slot_suffixes": [
+    "gdn.ba_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "gdn.ba",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.ba",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_ba BF16 GEMM (2560 -> 96), with its split-K reduce",
+   "slot_suffixes": [
+    "gdn.ba_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before_name": "_causal_conv1d_update_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.ba",
+   "name": "cute_dsl_skinny_gemm",
    "type": "attention",
    "role": "in_proj_ba BF16 GEMM (2560 -> 96), with its split-K reduce",
    "slot_suffixes": [
@@ -1524,6 +1927,37 @@
   {
    "operation": "gdn.ba",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_ba BF16 GEMM (2560 -> 96), with its split-K reduce",
+   "slot_suffixes": [
+    "gdn.ba_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "gdn.ba",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.ba",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_ba BF16 GEMM (2560 -> 96), with its split-K reduce",
+   "slot_suffixes": [
+    "gdn.ba_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before_name": "gdn_prefill_conv_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.ba",
+   "name": "cute_dsl_skinny_gemm",
    "type": "attention",
    "role": "in_proj_ba BF16 GEMM (2560 -> 96), with its split-K reduce",
    "slot_suffixes": [
@@ -2118,6 +2552,21 @@
   },
   {
    "operation": "gdn.out_proj",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "out_proj BF16 GEMM (6144 -> 2560)",
+   "slot_suffixes": [
+    "gdn.out_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "layer_norm_fwd_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.out_proj",
    "name": "cublasLt::splitKreduce_kernel",
    "type": "attention",
    "role": "out_proj BF16 GEMM (6144 -> 2560)",
@@ -2149,6 +2598,21 @@
   {
    "operation": "gdn.out_proj",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "out_proj BF16 GEMM (6144 -> 2560)",
+   "slot_suffixes": [
+    "gdn.out_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "gdn_decode_post_conv_mtp_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.out_proj",
+   "name": "cute_dsl_skinny_gemm",
    "type": "attention",
    "role": "out_proj BF16 GEMM (6144 -> 2560)",
    "slot_suffixes": [
@@ -2251,6 +2715,18 @@
   },
   {
    "operation": "mtp.hc.final_down",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "model",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
+   "slot_suffixes": [
+    "mtp.final_mixer.down"
+   ],
+   "phase": "draft",
+   "after_name": "_hc_combine_norm_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.hc.final_down",
    "name": "cublasLt::splitKreduce_kernel",
    "type": "model",
    "role": "final mixer's down BF16 GEMM (10240 -> 320)",
@@ -2338,6 +2814,31 @@
   {
    "operation": "mtp.qsa.qkv_index_proj",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
+   "slot_suffixes": [
+    "mtp.qsa.qkv_index_proj"
+   ],
+   "phase": "draft",
+   "before": "mtp.qsa.qkv_index_proj",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "mtp.qsa.qkv_index_proj",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
+   "slot_suffixes": [
+    "mtp.qsa.qkv_index_proj"
+   ],
+   "phase": "draft",
+   "before_name": "_qsa_prepare_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "mtp.qsa.qkv_index_proj",
+   "name": "cute_dsl_skinny_gemm",
    "type": "attention",
    "role": "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
    "slot_suffixes": [
@@ -2520,6 +3021,18 @@
   },
   {
    "operation": "mtp.qsa.o_proj",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "o_proj BF16 GEMM (6144 -> 2560)",
+   "slot_suffixes": [
+    "mtp.qsa.o_proj"
+   ],
+   "phase": "draft",
+   "after_name": "_qsa_merge_splitk_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "mtp.qsa.o_proj",
    "name": "cublasLt::splitKreduce_kernel",
    "type": "attention",
    "role": "o_proj BF16 GEMM (6144 -> 2560)",
@@ -2545,6 +3058,18 @@
   {
    "operation": "mtp.qsa.o_proj",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "o_proj BF16 GEMM (6144 -> 2560)",
+   "slot_suffixes": [
+    "mtp.qsa.o_proj"
+   ],
+   "phase": "draft",
+   "after_name": "_qsa_sparse_paged_decode_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "mtp.qsa.o_proj",
+   "name": "cute_dsl_skinny_gemm",
    "type": "attention",
    "role": "o_proj BF16 GEMM (6144 -> 2560)",
    "slot_suffixes": [
@@ -2592,6 +3117,18 @@
   },
   {
    "operation": "mtp.qsa.o_proj",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "o_proj BF16 GEMM (6144 -> 2560)",
+   "slot_suffixes": [
+    "mtp.qsa.o_proj"
+   ],
+   "phase": "draft",
+   "after_name": "_sigmoid_gate_mul_kernel",
+   "source_experiment": "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
+  },
+  {
+   "operation": "mtp.qsa.o_proj",
    "name": "cublasLt::splitKreduce_kernel",
    "type": "attention",
    "role": "o_proj BF16 GEMM (6144 -> 2560)",
@@ -2611,7 +3148,7 @@
     "mtp.moe.router"
    ],
    "phase": "draft",
-   "before_name": "per_token_group_quant_8bit_kernel",
+   "before_name": "per_token_group_quant_8bit_register_kernel",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
@@ -2636,12 +3173,37 @@
     "mtp.moe.router"
    ],
    "phase": "draft",
-   "before_name": "per_token_group_quant_8bit_kernel",
+   "before_name": "per_token_group_quant_8bit_register_kernel",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
    "operation": "mtp.moe.router",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "ffn",
+   "role": "router BF16 GEMM (2560 -> 512)",
+   "slot_suffixes": [
+    "mtp.moe.router"
+   ],
+   "phase": "draft",
+   "before": "mtp.moe.router",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.moe.router",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "ffn",
+   "role": "router BF16 GEMM (2560 -> 512)",
+   "slot_suffixes": [
+    "mtp.moe.router"
+   ],
+   "phase": "draft",
+   "before_name": "per_token_group_quant_8bit_register_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.moe.router",
+   "name": "cute_dsl_skinny_gemm",
    "type": "ffn",
    "role": "router BF16 GEMM (2560 -> 512)",
    "slot_suffixes": [
@@ -2661,7 +3223,7 @@
     "mtp.moe.router"
    ],
    "phase": "draft",
-   "before_name": "per_token_group_quant_8bit_kernel",
+   "before_name": "per_token_group_quant_8bit_register_kernel",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
@@ -2691,8 +3253,21 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
+   "operation": "mtp.moe.router",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "ffn",
+   "role": "router BF16 GEMM (2560 -> 512)",
+   "slot_suffixes": [
+    "mtp.moe.router"
+   ],
+   "phase": "draft",
+   "before": "mtp.moe.shared.gate_up",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
    "operation": "mtp.moe.routed.input_quant",
-   "name": "per_token_group_quant_8bit_kernel",
+   "name": "per_token_group_quant_8bit_register_kernel",
    "type": "ffn",
    "role": "FP8 block-128 activation quant",
    "slot_suffixes": [
@@ -2754,7 +3329,7 @@
     "mtp.moe.scale_transpose"
    ],
    "phase": "draft",
-   "after_name": "per_token_group_quant_8bit_kernel",
+   "after_name": "per_token_group_quant_8bit_register_kernel",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
@@ -2797,6 +3372,31 @@
   {
    "operation": "mtp.moe.shared.gate_up",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "ffn",
+   "role": "shared expert gate_up BF16 GEMM (2560 -> 1280)",
+   "slot_suffixes": [
+    "mtp.moe.shared.gate_up"
+   ],
+   "phase": "draft",
+   "before": "mtp.moe.shared.gate_up",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.moe.shared.gate_up",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "ffn",
+   "role": "shared expert gate_up BF16 GEMM (2560 -> 1280)",
+   "slot_suffixes": [
+    "mtp.moe.shared.gate_up"
+   ],
+   "phase": "draft",
+   "before_name": "vllm::act_and_mul_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.moe.shared.gate_up",
+   "name": "cute_dsl_skinny_gemm",
    "type": "ffn",
    "role": "shared expert gate_up BF16 GEMM (2560 -> 1280)",
    "slot_suffixes": [
@@ -2856,6 +3456,18 @@
   },
   {
    "operation": "mtp.moe.shared.down",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "ffn",
+   "role": "shared expert down BF16 GEMM (640 -> 2560)",
+   "slot_suffixes": [
+    "mtp.moe.shared.down"
+   ],
+   "phase": "draft",
+   "after_name": "vllm::act_and_mul_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.moe.shared.down",
    "name": "cublasLt::splitKreduce_kernel",
    "type": "ffn",
    "role": "shared expert down BF16 GEMM (640 -> 2560)",
@@ -2881,6 +3493,18 @@
   {
    "operation": "mtp.moe.shared.gate",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "ffn",
+   "role": "shared_expert_gate BF16 GEMM / gemv (2560 -> 1)",
+   "slot_suffixes": [
+    "mtp.moe.shared.gate"
+   ],
+   "phase": "draft",
+   "after": "mtp.moe.shared.down",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.moe.shared.gate",
+   "name": "cute_dsl_skinny_gemm",
    "type": "ffn",
    "role": "shared_expert_gate BF16 GEMM / gemv (2560 -> 1)",
    "slot_suffixes": [
@@ -2935,7 +3559,7 @@
     "mtp.token_embedding"
    ],
    "phase": "draft",
-   "before_name": "at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda",
+   "before_name": "_fused_pre_fc_norms_split_kernel",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
@@ -2947,31 +3571,19 @@
     "mtp.token_embedding"
    ],
    "phase": "draft",
-   "before_name": "at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda",
+   "before_name": "_fused_pre_fc_norms_split_kernel",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "mtp.prelude.embedding_norm",
-   "name": "at::native::",
+   "operation": "mtp.prelude.norms",
+   "name": "_fused_pre_fc_norms_split_kernel",
    "type": "model",
-   "role": "pre_fc_norm_embedding: Gemma RMSNorm as native torch launches",
+   "role": "pre_fc_norm_embedding and pre_fc_norm_hidden: one Triton launch for both Gemma RMSNorms",
    "slot_suffixes": [
-    "mtp.embedding_norm"
+    "mtp.embedding_norm",
+    "mtp.streams_norm"
    ],
    "phase": "draft",
-   "after": "mtp.prelude.token_embedding",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "mtp.prelude.embedding_norm",
-   "name": "at::native::",
-   "type": "model",
-   "role": "pre_fc_norm_embedding: Gemma RMSNorm as native torch launches",
-   "slot_suffixes": [
-    "mtp.embedding_norm"
-   ],
-   "phase": "draft",
-   "after": "mtp.prelude.embedding_norm",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
@@ -2983,7 +3595,7 @@
     "mtp.embedding_proj"
    ],
    "phase": "draft",
-   "after": "mtp.prelude.embedding_norm",
+   "after_name": "_fused_pre_fc_norms_split_kernel",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
@@ -2995,7 +3607,19 @@
     "mtp.embedding_proj"
    ],
    "phase": "draft",
-   "after": "mtp.prelude.embedding_norm",
+   "after_name": "_fused_pre_fc_norms_split_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.prelude.fc_embedding",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "model",
+   "role": "fc_embedding BF16 GEMM (2560 -> 2560)",
+   "slot_suffixes": [
+    "mtp.embedding_proj"
+   ],
+   "phase": "draft",
+   "after_name": "_fused_pre_fc_norms_split_kernel",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
@@ -3011,30 +3635,6 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "mtp.prelude.hidden_norm",
-   "name": "at::native::",
-   "type": "model",
-   "role": "pre_fc_norm_hidden over the 4 streams: native Gemma RMSNorm",
-   "slot_suffixes": [
-    "mtp.streams_norm"
-   ],
-   "phase": "draft",
-   "after": "mtp.prelude.fc_embedding",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "mtp.prelude.hidden_norm",
-   "name": "at::native::",
-   "type": "model",
-   "role": "pre_fc_norm_hidden over the 4 streams: native Gemma RMSNorm",
-   "slot_suffixes": [
-    "mtp.streams_norm"
-   ],
-   "phase": "draft",
-   "after": "mtp.prelude.hidden_norm",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
    "operation": "mtp.prelude.fc_hidden",
    "name": "nvjet_sm100_tst_",
    "type": "model",
@@ -3043,7 +3643,7 @@
     "mtp.streams_proj"
    ],
    "phase": "draft",
-   "after": "mtp.prelude.hidden_norm",
+   "after": "mtp.prelude.fc_embedding",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
@@ -3055,7 +3655,19 @@
     "mtp.streams_proj"
    ],
    "phase": "draft",
-   "after": "mtp.prelude.hidden_norm",
+   "after": "mtp.prelude.fc_embedding",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.prelude.fc_hidden",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "model",
+   "role": "fc_hidden BF16 GEMM (2560 -> 2560 per stream)",
+   "slot_suffixes": [
+    "mtp.streams_proj"
+   ],
+   "phase": "draft",
+   "after": "mtp.prelude.fc_embedding",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
@@ -3119,6 +3731,30 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
+   "operation": "mtp.head.logits_gather",
+   "name": "vectorized_gather_kernel",
+   "type": "model",
+   "role": "endpoint row gather before the draft lm_head",
+   "slot_suffixes": [
+    "mtp.head.logits_gather"
+   ],
+   "phase": "draft",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.head.logits_gather",
+   "name": "indexSelectSmallIndex",
+   "type": "model",
+   "role": "endpoint row gather before the draft lm_head",
+   "slot_suffixes": [
+    "mtp.head.logits_gather"
+   ],
+   "phase": "draft",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
    "operation": "mtp.head.lm_head",
    "name": "nvjet_sm100_tst_",
    "type": "model",
@@ -3127,7 +3763,7 @@
     "mtp.head.lm_head"
    ],
    "phase": "draft",
-   "before_name": "ArgMaxOps",
+   "before_name": "_argmax_partial",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
@@ -3152,12 +3788,37 @@
     "mtp.head.lm_head"
    ],
    "phase": "draft",
-   "before_name": "ArgMaxOps",
+   "before_name": "_argmax_partial",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
    "operation": "mtp.head.lm_head",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "model",
+   "role": "draft lm_head BF16 GEMM (2560 -> 248320)",
+   "slot_suffixes": [
+    "mtp.head.lm_head"
+   ],
+   "phase": "draft",
+   "before": "mtp.head.lm_head",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.head.lm_head",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "model",
+   "role": "draft lm_head BF16 GEMM (2560 -> 248320)",
+   "slot_suffixes": [
+    "mtp.head.lm_head"
+   ],
+   "phase": "draft",
+   "before_name": "_argmax_partial",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.head.lm_head",
+   "name": "cute_dsl_skinny_gemm",
    "type": "model",
    "role": "draft lm_head BF16 GEMM (2560 -> 248320)",
    "slot_suffixes": [
@@ -3177,12 +3838,23 @@
     "mtp.head.lm_head"
    ],
    "phase": "draft",
-   "before_name": "ArgMaxOps",
+   "before_name": "_argmax_partial",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
    "operation": "mtp.head.logits_reduce",
-   "name": "ArgMaxOps",
+   "name": "_argmax_partial",
+   "type": "model",
+   "role": "greedy argmax over the draft logits",
+   "slot_suffixes": [
+    "mtp.head.logits_reduce"
+   ],
+   "phase": "draft",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.head.logits_reduce",
+   "name": "_argmax_finish",
    "type": "model",
    "role": "greedy argmax over the draft logits",
    "slot_suffixes": [
@@ -3252,6 +3924,36 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
+   "operation": "head.logits_gather",
+   "name": "vectorized_gather_kernel",
+   "type": "model",
+   "role": "hidden[logits_indices] row gather",
+   "slot_suffixes": [
+    "head.logits_gather"
+   ],
+   "phase": "sample",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "head.logits_gather",
+   "name": "index_kernel_impl",
+   "type": "model",
+   "role": "hidden[logits_indices] row gather",
+   "slot_suffixes": [
+    "head.logits_gather"
+   ],
+   "phase": "sample",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
    "operation": "head.lm_head",
    "name": "nvjet_sm100_tst_",
    "type": "model",
@@ -3268,6 +3970,20 @@
   {
    "operation": "head.lm_head",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "model",
+   "role": "target lm_head BF16 GEMM (2560 -> 248320)",
+   "slot_suffixes": [
+    "head.lm_head"
+   ],
+   "phase": "sample",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "head.lm_head",
+   "name": "cute_dsl_skinny_gemm",
    "type": "model",
    "role": "target lm_head BF16 GEMM (2560 -> 248320)",
    "slot_suffixes": [

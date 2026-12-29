@@ -46,7 +46,7 @@ NONE = "<none>"
 rules: list[dict] = []
 bodies: dict[str, tuple] = {}
 
-GEMMS = ("nvjet_sm100_tst_", "cutlass_80_tensorop_s16816gemm_bf16")
+GEMMS = ("nvjet_sm100_tst_", "cutlass_80_tensorop_s16816gemm_bf16", "cute_dsl_skinny_gemm")
 SPLITK = "cublasLt::splitKreduce_kernel"
 GEMV = "dot_kernel<float, (int)128, (int)0, cublasDotParams<cublasGemvTensorStridedBatched<const __nv_bfloat16>"
 GEMV_REDUCE = "reduce_1Block_kernel<float, (int)128, (int)7, cublasGemvTensorStridedBatched<float>"
@@ -56,7 +56,7 @@ HC_SILU = "_hc_silu_kernel"
 DOWN_SILU = ("HcDownSiluFma", "HcDownSiluMma", "::hc_down_silu_kernel<")
 UP_GATE_MIX = ("HcUpGateMixSmallM", "::hc_up_gate_mix_kernel<")
 FP4_QUANT = "vllm::cvt_fp16_to_fp4"
-FP8_QUANT = "per_token_group_quant_8bit_kernel"
+FP8_QUANT = "per_token_group_quant_8bit_register_kernel"
 ACT_MUL = "vllm::act_and_mul_kernel"
 MUL_BF16 = "BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, at::native::binary_internal::MulFunctor"
 BF16_COPY = "at::native::elementwise_kernel<(int)128, (int)4, void at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda"
@@ -79,7 +79,9 @@ POST_CONV_MTP = "gdn_decode_post_conv_mtp_kernel"
 GATED_NORM = "layer_norm_fwd_kernel"
 ROUTING = "moe::dev::routing::"
 FINALIZE = "moe::dev::finalize::"
-ARGMAX = "ArgMaxOps"
+ARGMAX = "_argmax_partial"
+ARGMAX_FINISH = "_argmax_finish"
+PRE_FC_NORMS = "_fused_pre_fc_norms_split_kernel"
 
 
 def op(operation, type_, role, slots, phase="forward", exclude_mtp=True):
@@ -288,22 +290,16 @@ gemm(outp, "gdn.out_proj", after_name=POST_CONV_MTP)
 dr = layer("draft")
 tok = op("mtp.prelude.token_embedding", "model", "MTP embed_tokens row gather", ["mtp.token_embedding"],
          phase="draft", exclude_mtp=False)
-tok(GATHER, before_name=UNROLLED_COPY)
-tok(ISEL, before_name=UNROLLED_COPY)
-en = op("mtp.prelude.embedding_norm", "model", "pre_fc_norm_embedding: Gemma RMSNorm as native torch launches",
-        ["mtp.embedding_norm"], phase="draft", exclude_mtp=False)
-en("at::native::", after="mtp.prelude.token_embedding")
-en("at::native::", after="mtp.prelude.embedding_norm")
+tok(GATHER, before_name=PRE_FC_NORMS)
+tok(ISEL, before_name=PRE_FC_NORMS)
+op("mtp.prelude.norms", "model", "pre_fc_norm_embedding and pre_fc_norm_hidden: one Triton launch for both Gemma RMSNorms",
+   ["mtp.embedding_norm", "mtp.streams_norm"], phase="draft", exclude_mtp=False)(PRE_FC_NORMS)
 fce = op("mtp.prelude.fc_embedding", "model", "fc_embedding BF16 GEMM (2560 -> 2560)", ["mtp.embedding_proj"],
          phase="draft", exclude_mtp=False)
-gemm(fce, "mtp.prelude.fc_embedding", after="mtp.prelude.embedding_norm")
-hn = op("mtp.prelude.hidden_norm", "model", "pre_fc_norm_hidden over the 4 streams: native Gemma RMSNorm",
-        ["mtp.streams_norm"], phase="draft", exclude_mtp=False)
-hn("at::native::", after="mtp.prelude.fc_embedding")
-hn("at::native::", after="mtp.prelude.hidden_norm")
+gemm(fce, "mtp.prelude.fc_embedding", after_name=PRE_FC_NORMS)
 fch = op("mtp.prelude.fc_hidden", "model", "fc_hidden BF16 GEMM (2560 -> 2560 per stream)", ["mtp.streams_proj"],
          phase="draft", exclude_mtp=False)
-gemm(fch, "mtp.prelude.fc_hidden", after="mtp.prelude.hidden_norm")
+gemm(fch, "mtp.prelude.fc_hidden", after="mtp.prelude.fc_embedding")
 lg = op("mtp.head.logits_gather", "model", "endpoint row gather before the draft lm_head", ["mtp.head.logits_gather"],
         phase="draft", exclude_mtp=False)
 for g in GEMMS:
@@ -312,8 +308,10 @@ for g in GEMMS:
 dlm = op("mtp.head.lm_head", "model", "draft lm_head BF16 GEMM (2560 -> 248320)", ["mtp.head.lm_head"], phase="draft",
          exclude_mtp=False)
 gemm_before(dlm, "mtp.head.lm_head", before_name=ARGMAX)
-op("mtp.head.logits_reduce", "model", "greedy argmax over the draft logits", ["mtp.head.logits_reduce"],
-   phase="draft", exclude_mtp=False)(ARGMAX)
+reduce = op("mtp.head.logits_reduce", "model", "greedy argmax over the draft logits", ["mtp.head.logits_reduce"],
+            phase="draft", exclude_mtp=False)
+reduce(ARGMAX)
+reduce(ARGMAX_FINISH)
 
 # ---------------------------------------------------------------- sample (target head + rejection sampler)
 sel_rows = op("head.logits_gather", "model", "hidden[logits_indices] row gather", ["head.logits_gather"],
