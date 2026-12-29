@@ -8,6 +8,7 @@ build does not know, is a capture defect rather than something to assume about.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from typing import Any
 
 #: Schema 5 adds per-forward `forward_ordinal` / `is_dummy` (DP dummy forwards
@@ -145,6 +146,49 @@ def _dp_group_count(parsed: dict[str, Any]) -> int:
     return len(ranks)
 
 
+def _iterations_with_drafts_unused(details: list[dict[str, Any]]) -> set[int]:
+    """Iterations in which no request can use the drafts proposed after them.
+
+    Those are the steps of prompt chunks alone, each short of its prompt's end.
+    A record gives neither a chunk's request nor its prompt length, so the later
+    records decide: a chunk ending at position C is the last of its prompt when a
+    request's first decode row then starts from C, and is not when another chunk
+    does. A chunk followed by neither (the end of the window, a request of one
+    output token) counts as its prompt's last.
+
+    A step with a decode is never listed. The engine also skips the drafts of a
+    request on its last output token, but the records do not hold max_tokens.
+    """
+    records = [
+        (int(detail["iteration"]), detail["metrics"])
+        for detail in details
+        if isinstance(detail.get("metrics"), dict)
+    ]
+    records.sort(key=lambda record: record[0])
+    if any(m.get("decode_kv_lens") and not m.get("decode_request_progress") for _, m in records):
+        return set()  # Before schema 4 the decode rows do not name their requests.
+    unused = {
+        iteration
+        for iteration, metric in records
+        if metric.get("prefill_chunk_pairs") and not metric.get("decode_kv_lens")
+    }
+    open_chunks: dict[int, list[int]] = defaultdict(list)  # end position -> iterations
+    decoding: set[str] = set()
+    for iteration, metric in records:
+        for row in metric.get("decode_request_progress") or []:
+            request = row.get("engine_request_id")
+            if request not in decoding and open_chunks[row["kv_len"]]:
+                unused.discard(open_chunks[row["kv_len"]].pop())
+            decoding.add(request)
+        pairs = metric.get("prefill_chunk_pairs") or []
+        for prefix, _ in pairs:
+            if open_chunks[prefix]:
+                open_chunks[prefix].pop()
+        for prefix, append in pairs:
+            open_chunks[prefix + append].append(iteration)
+    return unused.difference(*open_chunks.values())
+
+
 def build_cases(
     parsed: dict[str, Any],
     measured_phase: str,
@@ -162,6 +206,9 @@ def build_cases(
       batch. Under data parallelism the ranks run *different* batches inside one
       synchronized step, so collapsing them into one group would model a batch
       that no rank ever executed.
+
+    A speculative case also says whether any request, on any rank, can use the
+    step's drafts (`drafts_unused`).
     """
     if group_assignment not in {"single", "per_dp_rank"}:
         raise ValueError(f"unknown group_assignment {group_assignment!r}")
@@ -170,10 +217,12 @@ def build_cases(
     decode_key = "decode_kv_lens" if draft_tokens is None else "decode_requests"
 
     group_count = _dp_group_count(parsed) if group_assignment == "per_dp_rank" else 1
+    details = parsed.get("iteration_details", [])
+    drafts_unused = _iterations_with_drafts_unused(details) if draft_tokens is not None else set()
     cases: list[dict[str, Any]] = []
     case_map: list[dict[str, Any]] = []
     excluded: list[dict[str, Any]] = []
-    for detail in parsed.get("iteration_details", []):
+    for detail in details:
         iteration = detail.get("iteration")
         metric = detail.get("metrics")
         phase_ranges = [
@@ -221,7 +270,10 @@ def build_cases(
                 groups.append({"prefill_chunk_pairs": pairs, decode_key: decode})
 
         case_index = len(cases)
-        cases.append({"groups": groups})
+        case: dict[str, Any] = {"groups": groups}
+        if draft_tokens is not None:
+            case["drafts_unused"] = iteration in drafts_unused
+        cases.append(case)
         case_map.append(
             {
                 "case_index": case_index,

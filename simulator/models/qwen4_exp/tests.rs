@@ -312,6 +312,33 @@ fn beta_gate_projection_overlaps_only_in_small_captured_graphs() {
     }
 }
 
+/// Without a request that can use the drafts, vLLM v0.36.0 runs the first MTP pass alone, and its head only where a full graph holds it.
+/// Every other call runs as before.
+#[test]
+fn unused_drafts_leave_the_first_draft_pass() {
+    let model = Deployment::public().build(false, &PerfApiBridge::structure_only().answering_misses());
+    let tree = model.forward_program().tree().clone();
+    let verify = SpeculativeDecodeInput { kv_len: 5000, query_len: 4, committed_rows: 1 };
+    let ran = |input: &SpeculativeArchInput| {
+        let evaluated = Evaluated::new(tree.clone(), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(input, slots, scratch, inputs));
+        // On this bridge a kernel that ran is a flagged miss.
+        (0..tree.slots.len()).filter(|&slot| evaluated.slots[slot].coverage.contains(CoverageFlags::NO_COVERAGE)).collect::<BTreeSet<_>>()
+    };
+    for (prefills, decodes, replays_full_graph) in [(vec![(0, 2048)], vec![], false), (vec![(4096, 1152), (0, 896)], vec![], false), (vec![(0, 100)], vec![verify; 2], false), (vec![], vec![verify; 5], true)] {
+        let used = step(3, &prefills, decodes);
+        let unused = SpeculativeArchInput { drafts_unused: true, ..used.clone() };
+        let (used, unused) = (ran(&used), ran(&unused));
+        assert!(unused.is_subset(&used));
+        let count = |slots: &BTreeSet<usize>, part: &str| slots.iter().filter(|&&slot| tree.slots[slot].name.contains(part)).count();
+        // The first pass and the folded later ones.
+        assert_eq!((count(&used, "mtp.head.lm_head"), count(&unused, "mtp.head.lm_head")), (2, usize::from(replays_full_graph)), "{prefills:?}");
+        assert_eq!((count(&used, "mtp.embedding_proj"), count(&unused, "mtp.embedding_proj")), (2, 1), "{prefills:?}");
+        for skipped in used.difference(&unused).map(|&slot| &tree.slots[slot].name) {
+            assert!(skipped.contains("mtp.") || skipped.contains("prep.draft."), "{skipped}");
+        }
+    }
+}
+
 /// The kernel shapes the Qwen3.8-Flash-Next capture runs (they are the profiled rows).
 #[test]
 fn shapes_match_the_profiled_rows() {

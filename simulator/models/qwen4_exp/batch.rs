@@ -80,6 +80,8 @@ const ONLY_UNFUSED_VERIFY: &str = "only_unfused_verify";
 const BETA_GATE_OVERLAPS: &str = "beta_gate_overlaps";
 const ONLY_VERIFY: &str = "only_verify";
 const GREEDY_TARGET: &str = "greedy_target";
+const DRAFTS_USED: &str = "drafts_used";
+const FIRST_DRAFT_SAMPLED: &str = "first_draft_sampled";
 
 /// The beta and gate projection runs beside the larger projection of its layer: in a captured graph of at most
 /// [`BETA_GATE_OVERLAP_MAX_ROWS`] rows.
@@ -118,6 +120,18 @@ pub fn only_unfused_verify() -> BatchPredicate {
 /// `model_runner.py:1560-1584`).
 pub fn greedy_target() -> BatchPredicate {
     BatchPredicate::flag(GREEDY_TARGET)
+}
+
+/// Some request can use the drafts of this step. Without one vLLM v0.36.0 proposes none (`Scheduler._drafts_unused`, then K = 0 in
+/// `v1/worker/gpu/model_runner.py:2353-2369`): only the first MTP pass runs, to keep the drafter's KV in step.
+pub fn drafts_used() -> BatchPredicate {
+    BatchPredicate::flag(DRAFTS_USED)
+}
+
+/// The first MTP pass runs its head. Without drafts to propose it returns before it (`skip_sample` in
+/// `spec_decode/target_dependent_ar/speculator.py` `_prefill`), except in a full graph, which was captured with the head.
+pub fn first_draft_sampled() -> BatchPredicate {
+    BatchPredicate::flag(FIRST_DRAFT_SAMPLED)
 }
 
 /// The numbers of the deployment and the model that shape a batch.
@@ -226,10 +240,14 @@ impl BatchRules {
         let state_copy_requests = state_copy_requests as u32;
         let gdn = self.gdn_batch(&batch, &group.prefill_chunk_pairs, &verify);
         let prefill_requests = group.prefill_chunk_pairs.len() as u32;
+        let drafts_used = !input.drafts_unused;
+        let first_draft_sampled = drafts_used || batch.replays_full_graph;
         Ok(self.with_short_convolutions(batch, prefill_requests, prefill_tokens, &verify)
             .with_row_count("logits_rows", prefill_requests + decode_tokens)
             .with_row_count("state_copy_requests", state_copy_requests)
             .with_flag(GREEDY_TARGET, false)
+            .with_flag(DRAFTS_USED, drafts_used)
+            .with_flag(FIRST_DRAFT_SAMPLED, first_draft_sampled)
             .with_named_batch(GDN, gdn)
             .with_named_batch(ENDPOINTS, endpoints))
     }

@@ -20,7 +20,7 @@ use language::dsl::{self, program, Extent, Tensor};
 use model_shared::iterwise::sorted_capture_sizes;
 use op::{self, GemmOutput, PendingCombine, RecurrentStateBytes, RowCopyOutput, RowGatherTable};
 
-use super::batch::{greedy_target, BatchRules, ENDPOINTS, GDN, LOGITS_ROWS, STATE_COPY_REQUESTS, STREAM_ROWS};
+use super::batch::{drafts_used, first_draft_sampled, greedy_target, BatchRules, ENDPOINTS, GDN, LOGITS_ROWS, STATE_COPY_REQUESTS, STREAM_ROWS};
 use super::input_build;
 use super::gdn::{supports_fused_verify, GatedDeltaNet};
 use super::moe::{ExpertPrecision, MoeBlock};
@@ -218,21 +218,28 @@ impl<'a> Qwen4Exp<'a> {
     }
 
     /// The first pass runs on all of the target's rows; then one pass per further draft position on each request's last row. The identical
-    /// later passes fold into one when compiled.
+    /// later passes fold into one when compiled. A step whose drafts no request can use runs only the first pass, which writes the
+    /// drafter's KV for the target's rows.
     fn draft(&self, streams: Tensor) {
         let first_pass = self.layers.len();
-        let streams = dsl::in_layer(first_pass, || self.mtp_pass(streams, self.draft_tokens + 1, &self.demand.mtp));
+        let streams = dsl::in_layer(first_pass, || {
+            let (streams, merged) = self.mtp_pass(streams, self.draft_tokens + 1, &self.demand.mtp);
+            dsl::when(&first_draft_sampled(), || self.mtp_head(merged));
+            streams
+        });
         let mut streams = dsl::on_batch(ENDPOINTS, || dsl::view_with_rows(streams, RowCountSource::PaddedTokens, "mtp.endpoint_streams"));
         for pass in 1..self.draft_tokens as usize {
-            streams = dsl::in_layer(first_pass + pass, || dsl::on_batch(ENDPOINTS, || {
+            streams = dsl::in_layer(first_pass + pass, || dsl::when(&drafts_used(), || dsl::on_batch(ENDPOINTS, || {
                 input_build::build_draft_input();
-                self.mtp_pass(streams, 1, &self.demand.mtp_recurrent)
-            }));
+                let (streams, merged) = self.mtp_pass(streams, 1, &self.demand.mtp_recurrent);
+                self.mtp_head(merged);
+                streams
+            })));
         }
     }
 
-    /// Returns the residual streams after this pass.
-    fn mtp_pass(&self, streams: Tensor, query_len: u32, demand: &ExpertDemand) -> Tensor {
+    /// Returns the residual streams after this pass, and their merge for the head.
+    fn mtp_pass(&self, streams: Tensor, query_len: u32, demand: &ExpertDemand) -> (Tensor, Tensor) {
         let mtp = &self.mtp;
         let streams_shape = streams.shape();
         let token_ids = dsl::input_port("mtp.token_ids", vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(1.into())], DType::Fp32, false);
@@ -250,9 +257,13 @@ impl<'a> Qwen4Exp<'a> {
             let residual = mtp.mlp_input.around(residual, |input| mtp.moe.forward(input, demand));
             (residual, mtp.final_mixer.merge(residual))
         });
+        (residual.streams, merged)
+    }
+
+    /// Drafts one token per request.
+    fn mtp_head(&self, merged: Tensor) {
         let logits = self.lm_head("mtp.head", merged, RowCountSource::Requests);
         self.greedy_reduce("mtp.head", logits);
-        residual.streams
     }
 
     /// Checks every request's recurrent states, and copies those of a request that enters a new cache block.
