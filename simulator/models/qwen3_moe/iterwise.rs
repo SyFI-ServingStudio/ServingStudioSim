@@ -64,6 +64,7 @@ pub fn build_fp8(model_name: String, model: &MoeModelCfg, parallel: &Qwen3MoeFp8
 }
 
 /// vLLM's fp8, without DP.
+/// Follows the vLLM fork at 4492fff9a, the commit pinned when it was written (2026-08-04).
 pub fn build_vllm_fp8(model_name: String, model: &MoeModelCfg, parallel: &Qwen3VllmMoeParallel, routing: &RoutingDistribution, bridge: &PerfApiBridge)
     -> Result<UnisonIterwiseModel, BuildError> {
     assert!(model.fp8, "the vLLM deployment needs fp8 weights");
