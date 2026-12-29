@@ -211,8 +211,8 @@ pub struct KernelMetrics {
 impl KernelMetrics {
     /// A non-finite sentinel for a grid cell that is physically infeasible (no
     /// shape exists to profile). `Cache2DLinear::from_samples` treats this as a
-    /// dropped cell (`!is_finite()`), so lookups renormalize over the feasible
-    /// corners instead of trusting fabricated data. Used to slot placeholders
+    /// dropped cell (`!is_finite()`), so lookups read the feasible corners
+    /// instead of trusting fabricated data. Used to slot placeholders
     /// back into a sample vector after the infeasible cells were excluded from
     /// profiling — see `KernelSpec::infeasible_mask`.
     pub fn non_finite() -> Self {

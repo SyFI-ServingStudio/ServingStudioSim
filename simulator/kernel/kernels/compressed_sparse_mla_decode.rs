@@ -195,6 +195,7 @@ impl CompressedSparseMlaDecodeSpec {
     /// bandwidth and up to 29% off its TFLOPS; along batch the two agree.
     fn off_grid(
         config: &<Self as KernelSpec>::Config,
+        _grid: &SweepGrid,
         input: &<Self as KernelSpec>::Input,
         _backend: &'static str,
     ) -> OffGrid<<Self as KernelSpec>::Input> {

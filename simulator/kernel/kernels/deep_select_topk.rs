@@ -136,11 +136,12 @@ impl DeepSelectTopkSpec {
     /// scores). Rows past the row axis still extend linearly, as one
     /// launch at the lifted row length.
     fn off_grid(
-        config: &<Self as KernelSpec>::Config,
+        _config: &<Self as KernelSpec>::Config,
+        grid: &SweepGrid,
         input: &<Self as KernelSpec>::Input,
         _backend: &'static str,
     ) -> OffGrid<<Self as KernelSpec>::Input> {
-        let first = row_len_points(config.top_k, config.max_row_len)[0];
+        let first = grid.axes()[1][0] as u32;
         if input.row_len >= first {
             return OffGrid::Trend;
         }
@@ -229,7 +230,7 @@ mod tests {
     fn short_rows_hold_the_row_length_edge() {
         let c = config(131072);
         let at = |num_rows, row_len| {
-            DeepSelectTopkSpec::off_grid(&c, &DeepSelectTopkKernelInput { num_rows, row_len }, "deep_select")
+            DeepSelectTopkSpec::off_grid(&c, &DeepSelectTopkSpec::sweep_grid(&c), &DeepSelectTopkKernelInput { num_rows, row_len }, "deep_select")
         };
         assert!(matches!(at(64, 512), OffGrid::Trend));
         assert!(matches!(at(64, 200), OffGrid::Edge));

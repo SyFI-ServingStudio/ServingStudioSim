@@ -116,6 +116,7 @@ impl ElementwiseSpec {
     /// against B200 rows measured at 1..16 and 2^17..2^24 tokens.
     fn off_grid(
         config: &<Self as KernelSpec>::Config,
+        _grid: &SweepGrid,
         input: &<Self as KernelSpec>::Input,
         _backend: &'static str,
     ) -> OffGrid<<Self as KernelSpec>::Input> {
@@ -216,7 +217,7 @@ mod tests {
     }
 
     fn off_grid(num_tokens: u32) -> OffGrid<ElementwiseKernelInput> {
-        ElementwiseSpec::off_grid(&config(), &ElementwiseKernelInput { num_tokens }, "triton")
+        ElementwiseSpec::off_grid(&config(), &ElementwiseSpec::sweep_grid(&config()), &ElementwiseKernelInput { num_tokens }, "triton")
     }
 
     #[test]

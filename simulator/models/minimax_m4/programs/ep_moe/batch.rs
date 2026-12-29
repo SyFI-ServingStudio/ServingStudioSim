@@ -74,6 +74,13 @@ struct Step {
     draft_context: u64,
 }
 
+impl Step {
+    /// The rows that go to experts. A dummy batch has rows and no request; the engine marks its rows as padding.
+    fn routed_rows(&self) -> u32 {
+        if self.batch.request_count == 0 { 0 } else { self.batch.token_count }
+    }
+}
+
 impl BatchRules {
     fn tensor_parallel_size(&self) -> u32 {
         u32::from(self.parallel.tp_size)
@@ -120,19 +127,28 @@ impl BatchRules {
         if input.groups.len() != expected {
             return Err(format!("expected {expected} attention DP group(s), got {}", input.groups.len()));
         }
-        let steps = input.groups.iter().map(|group| self.attention_step(IterationBatch::from_speculative_group(group))).collect::<Result<Vec<_>, _>>()?;
+        let mut steps = input.groups.iter().map(|group| self.attention_step(IterationBatch::from_speculative_group(group))).collect::<Result<Vec<_>, _>>()?;
         if steps.iter().all(|step| step.batch.token_count == 0) {
             return Err("an iteration must carry at least one token".into());
         }
         let tensor_parallel_size = self.tensor_parallel_size();
+        // What each rank brings to MegaMoE, which is slow when one rank is almost empty. No engine runs this layout, so the rules are our
+        // choice: a rank enters with its own rows, padded to its own graph if it has one, and a DP rank without requests enters with one
+        // dummy request, as in vLLM. vLLM would pad all ranks to the busiest one's graph (`dp_utils.py`, `sync_cudagraph_and_dp_padding`).
+        // A GPU that owns none of its group's requests enters with no rows.
+        // A DP rank is one of these steps, or, when each GPU owns requests, the steps of a tensor-parallel group.
+        let steps_per_group = if parallel.attention == AttentionPlacement::RequestOwned { tensor_parallel_size as usize } else { 1 };
+        for idle in steps.chunks_mut(steps_per_group).filter(|group| group.iter().all(|step| step.batch.token_count == 0)) {
+            idle[0] = self.attention_step(IterationBatch::dummy_decode(self.rows_per_request()))?;
+        }
         if parallel.attention == AttentionPlacement::RequestOwned {
-            let expert_ranks = steps.iter().map(|step| expert_rank(step.batch.token_count, step.batch.padded_token_count)).collect();
+            let expert_ranks = steps.iter().map(|step| expert_rank(step.routed_rows(), step.batch.padded_token_count)).collect();
             let groups = into_chunks(steps, tensor_parallel_size as usize).into_iter().map(|owners| self.finish_group(merge_ranks(owners))).collect();
             return Ok(iteration(groups, expert_ranks));
         }
         let expert_ranks = steps.iter()
             .flat_map(|step| {
-                let [routed, entered] = [step.batch.token_count, step.batch.padded_token_count].map(|rows| rows.div_ceil(tensor_parallel_size));
+                let [routed, entered] = [step.routed_rows(), step.batch.padded_token_count].map(|rows| rows.div_ceil(tensor_parallel_size));
                 std::iter::repeat_n(expert_rank(routed, entered), tensor_parallel_size as usize)
             })
             .collect();
@@ -158,7 +174,7 @@ impl BatchRules {
         if rows != batch.token_count {
             return Err(format!("batch_tokens {} != prefill+decode rows {rows}", batch.token_count));
         }
-        let logits_rows = batch.decode_row_count() + batch.prefill_chunk_pairs.len() as u32;
+        let logits_rows = if batch.request_count == 0 { 0 } else { batch.decode_row_count() + batch.prefill_chunk_pairs.len() as u32 };
         let draft_context = context_in_window(&batch, self.draft_window);
         // A short append runs as decode: it takes k + 1 row positions like a decode request, so its context is at least that long.
         let (prefills, short_appends) = split_short_appends(&batch.prefill_chunk_pairs);
@@ -173,7 +189,7 @@ impl BatchRules {
         }
         batch.prefill_chunk_pairs = prefills;
         batch.decode_requests.extend(short_appends.into_iter().map(|context| DecodeRequest::single(context.max(self.rows_per_request()))));
-        // A group with no rows is not padded: it runs nothing.
+        // A GPU that owns none of its group's requests has no rows to pad.
         if rows > 0 {
             batch.padded_token_count = graph_padded_tokens(&self.parallel.cudagraph_capture_sizes, rows);
         }
@@ -189,7 +205,7 @@ impl BatchRules {
             None => batch.padded_token_count.div_ceil(tensor_parallel_size),
         };
         let sampled_requests = if logits_rows == 0 { 0 } else { batch.request_count.div_ceil(tensor_parallel_size).max(1) };
-        let batch = with_draft_rows(batch, draft_context, self.parallel.draft_tokens)
+        let batch = with_draft_rows(batch, draft_context, self.parallel.draft_tokens, tensor_parallel_size)
             .with_row_count(name(SHARD_ROWS), shard_rows)
             .with_row_count(name(EVEN_GROUP_ROWS), shard_rows * tensor_parallel_size)
             .with_row_count(name(LOGITS_ROWS), logits_rows)

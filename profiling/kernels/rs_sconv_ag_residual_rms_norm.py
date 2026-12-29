@@ -27,6 +27,7 @@ from profiling.db.registry import (
     register,
 )
 from profiling.db.work import KernelWork
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND: str = "rs_sconv_ag_residual_rms_norm"
 
@@ -82,10 +83,8 @@ DOC = KernelDoc(
     ),
     default_metric="time_ms",
     method=(
-        "Host time of CUDA graph replays (vLLM runs the call inside a graph) of "
-        "30 back-to-back calls, divided by the call count, as the other "
-        "graph-captured PDL collectives are timed. After a reference check and 50 "
-        "direct calls, a host barrier aligns the GPUs; the slowest GPU is kept."
+        "Every shape is first checked against a Torch reference. "
+        + COLLECTIVE_METHOD
     ),
     caveats=(
         "Every GPU arrives together, so the time excludes the cross-GPU skew "

@@ -355,6 +355,7 @@ mod tests {
     }
 
     /// Neighboring grid points are found by value even if the axis is not ascending (the corpus's small token counts come last).
+    /// The last point is the longest call the FP8 kernel takes at 8 experts a token.
     #[test]
     fn rows_read_does_not_assume_an_ascending_axis() {
         let entry = inventory::iter::<KernelQueryEntry>.into_iter().find(|entry| entry.kind == "nvfp4_fused_moe").unwrap();
@@ -366,7 +367,7 @@ mod tests {
         let read = |index: usize| -> Vec<f64> {
             rows["inputs"][index]["rows"].as_array().unwrap().iter().map(|row| rows["rows"][row.as_u64().unwrap() as usize]["coords"][0].as_f64().unwrap()).collect()
         };
-        assert_eq!((read(0), read(1), read(2)), (vec![512.0], vec![256.0, 384.0], vec![1048576.0]));
+        assert_eq!((read(0), read(1), read(2)), (vec![512.0], vec![256.0, 384.0], vec![524288.0]));
         assert_eq!(rows["inputs"][2]["extrapolated"], true);
         assert_eq!(rows["inputs"][0]["extrapolated"], false);
     }

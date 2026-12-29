@@ -39,7 +39,7 @@
     {"calls": ["lm_head"], "semantics": ["lm_head"]},
     {"calls": ["draft.fc"], "semantics": ["dspark_context.fc"]},
     {"calls": ["draft.hidden_norm"], "semantics": ["dspark_context.hidden_norm"]},
-    {"calls": ["draft.layers.input_norm"], "semantics": ["dspark_draft.input_norm"]},
+    {"calls": ["draft.first_input_norm", "draft.layers.next_input_norm"], "semantics": ["dspark_draft.input_norm", "dspark_draft.final_norm"]},
     {"calls": ["draft.layers.context_kv"], "semantics": ["dspark_context_kv.kv_proj"]},
     {"calls": ["draft.layers.context_kv_store"], "semantics": ["dspark_context_kv.k_norm", "dspark_context_kv.kv_cache_append"]},
     {"calls": ["draft.layers.qkv_proj"], "semantics": ["dspark_draft.qkv"]},
@@ -49,7 +49,6 @@
     {"calls": ["draft.layers.post_norm"], "semantics": ["dspark_draft.post_norm"]},
     {"calls": ["draft.layers.gate_up"], "semantics": ["dspark_draft.gate_up"]},
     {"calls": ["draft.layers.down"], "semantics": ["dspark_draft.down"]},
-    {"calls": ["draft.final_norm"], "semantics": ["dspark_draft.final_norm"]},
     {"calls": ["draft.lm_head"], "semantics": ["dspark_draft.lm_head"]},
     {"calls": ["draft.markov.markov_w1_gather"], "semantics": ["dspark_markov.markov_embed"]},
     {"calls": ["draft.markov.markov_w2"], "semantics": ["dspark_markov.markov_head"]}

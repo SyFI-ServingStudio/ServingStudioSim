@@ -217,7 +217,7 @@ impl KernelSpec for OfficialTargetMoeSpec {
 impl OfficialTargetMoeSpec {
     // Only the actually measured D range is supported by the grid at a given B. An outside
     // query uses the nearest boundary with EXTRAPOLATED coverage, not an unconstrained slope.
-    fn off_grid(_: &<Self as KernelSpec>::Config, _: &<Self as KernelSpec>::Input, _: &'static str) -> OffGrid<<Self as KernelSpec>::Input> {
+    fn off_grid(_: &<Self as KernelSpec>::Config, _grid: &SweepGrid, _: &<Self as KernelSpec>::Input, _: &'static str) -> OffGrid<<Self as KernelSpec>::Input> {
         OffGrid::Edge
     }
 }

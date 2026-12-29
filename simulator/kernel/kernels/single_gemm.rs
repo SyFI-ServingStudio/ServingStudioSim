@@ -35,6 +35,16 @@ pub struct SingleGemmSpec;
 /// holds the same bound (`MAX_M`); `tests/test_l1_single_gemm.py` compares the two.
 const CUTEDSL_BF16_M_MAX: u32 = 32;
 
+/// `flashinfer_mxfp8` and `flashinfer_mxfp8_prequantized` take an activation of
+/// fewer than this many elements (`m * k`): at 2^31 FlashInfer's CuTe-DSL MXFP8
+/// GEMM reads outside its operands and the process dies.
+/// On a B200 (FlashInfer 0.7.6.post1, k = 5120, n = 1152) m = 419,431 runs and
+/// m = 419,584 dies, as a 32-bit offset of its last 128-row tile would.
+/// The limit follows m * k: 131,072 x 25,600 x 6,144 runs, whose m * n is larger.
+/// `profiling/runners/gemm/flashinfer_mxfp8.py` holds the same bound
+/// (`MAX_ACTIVATION_ELEMENTS`); `tests/test_l1_single_gemm.py` compares the two.
+const CUTEDSL_MXFP8_ACTIVATION_ELEMENTS: u64 = 2_147_483_648;
+
 /// `m` axis of the backends FlashInfer tunes per hybrid token bucket
 /// (`flashinfer_mxfp8*`'s `mm_mxfp8`, `flashinfer_fp8_tensor`'s `bmm_fp8`).
 ///
@@ -103,7 +113,7 @@ impl KernelSpec for SingleGemmSpec {
         let grid = SweepGrid::new(vec![Axis::values(axis)]);
         let infeasible = Self::infeasible_mask(config, &grid);
         let rows = Self::enumerate(config, &grid, backend);
-        Some(BackendGrid::new(grid, &["m"], Self::cache_kind(backend), &infeasible, rows))
+        Some(BackendGrid::new(grid, &["m"], Self::cache_kind(backend), infeasible, rows))
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
@@ -118,8 +128,12 @@ impl KernelSpec for SingleGemmSpec {
     }
 
     fn backend_runs(_config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
-        let m = spec.fields()["m"].as_u64().expect("m is a u32");
-        backend != "flashinfer_cutedsl_bf16" || m <= u64::from(CUTEDSL_BF16_M_MAX)
+        let dim = |name: &str| spec.fields()[name].as_u64().expect("a u32");
+        match backend {
+            "flashinfer_cutedsl_bf16" => dim("m") <= u64::from(CUTEDSL_BF16_M_MAX),
+            "flashinfer_mxfp8" | "flashinfer_mxfp8_prequantized" => dim("m") * dim("k") < CUTEDSL_MXFP8_ACTIVATION_ELEMENTS,
+            _ => true,
+        }
     }
 
     fn enumerate(
@@ -147,6 +161,23 @@ mod tests {
     use crate::kernels::engine::{KernelConfig, KernelSpec};
     use crate::SweepCoords;
     use serde_json::Value;
+
+    #[test]
+    fn mxfp8_stops_where_flashinfer_reads_outside_its_operands() {
+        let config = SingleGemmKernelConfig {
+            backends: vec!["flashinfer_mxfp8", "deepgemm_mxfp8"],
+            gpu_name: "NVIDIA B200".to_string(),
+            n: 1152.into(),
+            k: 5120.into(),
+            dtype: DType::Mxfp8E4m3,
+        };
+        let runs = |backend, m: u32| {
+            let args = crate::bridge::ArgsPayload::new().with("m", m).with("k", 5120);
+            SingleGemmSpec::backend_runs(&config, backend, &args)
+        };
+        assert!(runs("flashinfer_mxfp8", 419_430) && !runs("flashinfer_mxfp8", 419_584));
+        assert!(!runs("flashinfer_mxfp8_prequantized", 1 << 20) && runs("deepgemm_mxfp8", 1 << 20));
+    }
 
     #[test]
     fn config_identity_includes_backend_and_shape() {
@@ -220,6 +251,25 @@ mod tests {
         };
         assert_eq!(most_rows("flashinfer_cutedsl_bf16"), Some(32));
         assert!(most_rows("torch_linear_vllm") > Some(8192));
+    }
+
+    /// The build asks `backend_runs` about every cell, those too large to
+    /// profile included.
+    #[test]
+    fn a_tuned_backends_unmeasured_cells_keep_their_shape() {
+        let backend = "flashinfer_mxfp8";
+        let cfg = SingleGemmKernelConfig {
+            backends: vec![backend],
+            gpu_name: "NVIDIA B200".to_string(),
+            n: 65536.into(),
+            k: 65536.into(),
+            dtype: DType::Fp8E4m3,
+        };
+        let own = SingleGemmSpec::backend_grid(&cfg, backend).unwrap();
+        assert!(own.infeasible.contains(&true));
+        // Panics where a cell has no arguments.
+        let runs = own.specs.iter().filter(|args| SingleGemmSpec::backend_runs(&cfg, backend, args.as_ref().unwrap()));
+        assert!(runs.count() > 0);
     }
 
     #[test]

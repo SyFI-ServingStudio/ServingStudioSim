@@ -34,6 +34,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND: str = "kda_cp_state_exchange"
 
@@ -92,11 +93,10 @@ DOC = KernelDoc(
     ),
     default_metric="time_ms",
     method=(
-        "Each rank's maps are a scaled orthogonal Q and a unit-scale B. Every shape is "
-        "first checked against an fp64 sequential scan of all ranks' maps (relative "
-        "error below 1e-2 at TF32). Then 20 calls are captured back to back in one CUDA "
-        "graph; each of 20 replays starts after a flag reset and a barrier, its CUDA-event "
-        "time is divided by 20, and the median replay of the slowest rank is kept."
+        "Each rank's maps are a scaled orthogonal Q and a unit-scale B. Every shape is first "
+        "checked against an fp64 sequential scan of all ranks' maps (relative error below 1e-2 "
+        "at TF32). "
+        + COLLECTIVE_METHOD
     ),
     caveats=(
         "Back-to-back calls in one graph let rank 0, which waits on nobody, run ahead; "

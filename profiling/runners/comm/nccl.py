@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from profiling.db.args import DType
 from profiling.runners.comm._batch import all_error, run_comm_batch
-from profiling.runners.comm._graph import graph_time_ms
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
 from profiling.runners.comm._multinode import MultiNodeTorchLauncher, spans_nodes
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
@@ -45,8 +45,6 @@ def _all_reduce_per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     """Runs inside each spawned rank (torch.distributed already initialized by
     ``TorchMpLauncher``). Loops every size in the live group — allocating/freeing
@@ -69,19 +67,7 @@ def _all_reduce_per_rank_batch(
             actual_bytes = num_elements * element_size
             tensor = torch.randn(num_elements, dtype=torch_dtype, device="cuda")
 
-            for _ in range(warmup):
-                dist.all_reduce(tensor)
-            torch.cuda.synchronize()
-
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            dist.barrier()
-            start.record()
-            for _ in range(rep):
-                dist.all_reduce(tensor)
-            end.record()
-            torch.cuda.synchronize()
-            time_ms = start.elapsed_time(end) / rep
+            time_ms = collective_time_ms(torch, lambda t=tensor: dist.all_reduce(t))
 
             del tensor  # free this size before the next alloc
 
@@ -123,15 +109,13 @@ def _broadcast_per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     """Runs inside each spawned rank. Per size: check bit-exact delivery of the
     root's buffer once (outside timing), then time the broadcast under CUDA-graph
     replay (``_graph``) and keep the slowest rank's mean (the root's send can
     retire before the last receiver has its copy). Graph replay keeps the eager
     host launch cost (14-26 us per call, varying run to run) out of small sizes."""
-    del world_size, warmup, rep
+    del world_size
     try:
         import torch
         import torch.distributed as dist
@@ -161,7 +145,7 @@ def _broadcast_per_rank_batch(
                     )
                 del expected
 
-            time_ms = graph_time_ms(torch, lambda t=tensor: dist.broadcast(t, src=0), actual_bytes)
+            time_ms = collective_time_ms(torch, lambda t=tensor: dist.broadcast(t, src=0))
 
             del tensor, raw
             torch.cuda.empty_cache()
@@ -222,14 +206,11 @@ def _reduce_per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     """Runs inside each spawned rank. Per size: check that the root holds the
     exact sum of every rank's buffer once (outside timing), then time the reduce
     under CUDA-graph replay (``_graph``) on a zeroed buffer (the in-place sum
     would otherwise grow every replay) and keep the slowest rank's mean."""
-    del warmup, rep
     try:
         import torch
         import torch.distributed as dist
@@ -254,10 +235,8 @@ def _reduce_per_rank_batch(
                 )
             tensor.zero_()
 
-            time_ms = graph_time_ms(
-                torch,
-                lambda t=tensor: dist.reduce(t, dst=0, op=dist.ReduceOp.SUM),
-                actual_bytes,
+            time_ms = collective_time_ms(
+                torch, lambda t=tensor: dist.reduce(t, dst=0, op=dist.ReduceOp.SUM)
             )
 
             del tensor
@@ -306,8 +285,6 @@ def _all_gather_per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     """As ``_all_reduce_per_rank_batch``, timing ``dist.all_gather_into_tensor`` from a
     ``1 / world_size`` shard into the full buffer. The full buffer is
@@ -330,19 +307,9 @@ def _all_gather_per_rank_batch(
             full_buffer = torch.randn(full_elements, dtype=torch_dtype, device="cuda")
             shard = torch.randn(shard_elements, dtype=torch_dtype, device="cuda")
 
-            for _ in range(warmup):
-                dist.all_gather_into_tensor(full_buffer, shard)
-            torch.cuda.synchronize()
-
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            dist.barrier()
-            start.record()
-            for _ in range(rep):
-                dist.all_gather_into_tensor(full_buffer, shard)
-            end.record()
-            torch.cuda.synchronize()
-            time_ms = start.elapsed_time(end) / rep
+            time_ms = collective_time_ms(
+                torch, lambda full=full_buffer, part=shard: dist.all_gather_into_tensor(full, part)
+            )
 
             del full_buffer, shard  # free this size before the next alloc
 
@@ -365,8 +332,6 @@ def _reduce_scatter_per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     """As ``_all_reduce_per_rank_batch``, timing ``dist.reduce_scatter_tensor`` (sum)
     from the full buffer into a ``1 / world_size`` shard. The full buffer is
@@ -391,19 +356,9 @@ def _reduce_scatter_per_rank_batch(
             full_buffer = torch.randn(full_elements, dtype=torch_dtype, device="cuda")
             shard = torch.randn(shard_elements, dtype=torch_dtype, device="cuda")
 
-            for _ in range(warmup):
-                dist.reduce_scatter_tensor(shard, full_buffer)
-            torch.cuda.synchronize()
-
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            dist.barrier()
-            start.record()
-            for _ in range(rep):
-                dist.reduce_scatter_tensor(shard, full_buffer)
-            end.record()
-            torch.cuda.synchronize()
-            time_ms = start.elapsed_time(end) / rep
+            time_ms = collective_time_ms(
+                torch, lambda part=shard, full=full_buffer: dist.reduce_scatter_tensor(part, full)
+            )
 
             del full_buffer, shard  # free this size before the next alloc
 

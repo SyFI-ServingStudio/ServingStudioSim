@@ -561,7 +561,6 @@ def _prepare_varlen_mx_call(
     with its own query passes ``kernel((q, q_scale), weights)``.
     """
     import inspect
-
     from dataclasses import replace
 
     import torch
@@ -802,11 +801,18 @@ def _check_first_request(
     expected = _torch_composite(first, context_len=context_len, max_model_len=max_model_len)
     expected = expected[:, :context_len]
     actual = output[:next_n, :context_len].float()
-    if not torch.allclose(actual, expected, rtol=_CHECK_TOLERANCE, atol=_CHECK_TOLERANCE):
-        max_abs = float((actual - expected).abs().max())
+    # The head weights have both signs, so a logit can be far smaller than the
+    # terms it sums; the rounding error follows the terms.
+    term_sizes = _torch_composite(
+        replace(first, weights=first.weights.abs()),
+        context_len=context_len,
+        max_model_len=max_model_len,
+    )[:, :context_len]
+    error = (actual - expected).abs() / term_sizes.clamp_min(1e-30)
+    if not bool((error <= _CHECK_TOLERANCE).all()):
         raise KernelLaunchFailed(
-            "dsa_paged_mqa_logits_decode:deepgemm_fp8 disagrees with the Torch "
-            f"composite: max abs error {max_abs:.6f}"
+            "dsa_paged_mqa_logits_decode:deepgemm_fp8 disagrees with the Torch composite: "
+            f"max error {error.max().item():.1e} of the summed terms"
         )
 
 

@@ -53,7 +53,7 @@ Prefill tab, scheduling of the attention-DP pipelines: vLLM least-loaded, late b
 
 Decode tab: 8-GPU layouts with real HBM, ideal8/32/64 references, DSpark k = 7. Source runs: `/home/kanzhu/m4_runs/20261209_norm/b300/runs/<file>_c<concurrency>`.
 
-DCP8 batch is a hypothetical layout, priced too slow: MiniMax's DCP8 attention kernel fuses all of one request's attention in one launch, none was found for a batch, and here every compute step and exchange is a launch of its own. The three all-gathers are direct NVLink writes (`row_all_gather`); the all-to-all of partial outputs is NCCL's (`fixed_collective`), because no direct-write all-to-all is measured.
+DCP8 batch is a hypothetical layout, priced too slow: MiniMax's DCP8 attention kernel fuses all of one request's attention in one launch, none was found for a batch, and here every compute step and exchange is a launch of its own. All four exchanges are direct NVLink writes, priced on the measured `row_all_gather`. The all-to-all of partial outputs is priced as an all-gather that sends each peer the same number of bytes. FlashInfer has a direct-write kernel for it (`decode_cp_a2a_alltoall`, profiled as `partial_output_all_to_all`); no model is priced on it yet.
 
 | Deployment | File | Settings | Load points |
 |---|---|---|---|

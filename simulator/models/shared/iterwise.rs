@@ -60,12 +60,25 @@ impl IterwiseUnifiedModel for UnisonIterwiseModel {
     }
 }
 
+/// What a DP rank without requests runs while another rank has work, by the engine that the program follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleRank {
+    /// vLLM: one dummy decode request ([`IterationBatch::dummy_decode`]).
+    DummyDecode,
+    /// SGLang: a batch of no tokens (`schedule_batch.py`, `prepare_for_idle`). The rank only takes part in the exchanges.
+    NoTokens,
+}
+
 /// One batch per DP group; a wrong group count is a wiring error.
-pub fn one_batch_per_group(input: &UnifiedArchInput, group_count: u16) -> Result<IterationBatch, String> {
+pub fn one_batch_per_group(input: &UnifiedArchInput, group_count: u16, idle_rank: IdleRank) -> Result<IterationBatch, String> {
     if input.groups.len() != usize::from(group_count) {
         return Err(format!("expected {group_count} groups, got {}", input.groups.len()));
     }
-    Ok(IterationBatch::from_rank_batches(input.groups.iter().map(IterationBatch::from_group).collect()))
+    let groups = input.groups.iter().map(IterationBatch::from_group).collect();
+    Ok(match idle_rank {
+        IdleRank::DummyDecode => IterationBatch::from_data_parallel_ranks(groups),
+        IdleRank::NoTokens => IterationBatch::from_rank_batches(groups),
+    })
 }
 
 /// Deployments with one TP group: checks that the input is consistent and no context exceeds max_model_len, and returns the batch.

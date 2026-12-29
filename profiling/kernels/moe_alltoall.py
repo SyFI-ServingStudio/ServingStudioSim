@@ -48,6 +48,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND: str = "moe_alltoall"
 
@@ -97,11 +98,7 @@ DOC = KernelDoc(
         "busbw = algbw",
     ),
     default_metric="time_ms",
-    method=(
-        "Mean time per call from CUDA events around 20 replays of a CUDA graph "
-        "that captures 4 to 100 moe_comm calls, fewer for larger transfers. Ten "
-        "eager calls and two replays warm up first. Rank 0's time is kept."
-    ),
+    method=COLLECTIVE_METHOD,
     caveats=(
         "Combine's zero fill and top-k sum, which vLLM runs around the transfer, "
         "are not included; the simulator prices them as separate elementwise "

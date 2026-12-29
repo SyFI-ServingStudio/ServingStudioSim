@@ -25,7 +25,7 @@ DRAFT_COMPUTE_SLOTS = [
     "draft.fc",
     "draft.hidden_norm",
     "draft.mask_embedding",
-    "draft.layers.input_norm",
+    "draft.first_input_norm",
     "draft.layers.context_kv",
     "draft.layers.context_kv_store",
     "draft.layers.qkv_proj",
@@ -36,7 +36,7 @@ DRAFT_COMPUTE_SLOTS = [
     "draft.layers.gate_up",
     "draft.layers.silu_and_mul",
     "draft.layers.down",
-    "draft.final_norm",
+    "draft.layers.next_input_norm",
     "draft.lm_head",
     "draft.markov.markov_w1_gather",
     "draft.markov.markov_w2",
@@ -51,6 +51,7 @@ DRAFT_COLLECTIVE_SLOTS = [
     "draft.layers.attn_all_reduce_large",
     "draft.layers.mlp_all_reduce",
     "draft.layers.mlp_all_reduce_large",
+    "draft.logits_all_to_all",
 ]
 
 
@@ -337,7 +338,7 @@ def build_rules() -> list[dict]:
         R(
             frag,
             "mega_moe.topk",
-            ["topk"],
+            ["topk", "moe_input_mxfp8"],
             "ffn",
             "MoE top-8 routing + Mega-MoE input preparation",
         )
@@ -441,7 +442,7 @@ def build_rules() -> list[dict]:
             "dspark.collectives",
             DRAFT_COLLECTIVE_SLOTS,
             "collective",
-            "DSpark draft TP all-reduces and logits all-gather",
+            "DSpark draft TP all-reduces and batch-sharded logits exchange",
             excl=None,
             phase="draft",
             sync=True,

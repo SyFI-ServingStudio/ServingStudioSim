@@ -160,6 +160,15 @@ fn the_21_selecting_layers_admit_and_the_57_others_copy() {
     }
 }
 
+/// vLLM adds the shared experts' output to the routed one after the reduce-scatter, once per sparse layer and rank.
+#[test]
+fn every_rank_adds_the_shared_experts() {
+    let model = unison(&parallel(4), &PLAIN).unwrap();
+    let batch = iteration(4, &[group(&[], &[100; 5]), group(&[], &[]), group(&[], &[200]), group(&[], &[])]);
+    let evaluated = Evaluated::iterwise(&model, model.forward.tree().clone(), &batch);
+    assert_eq!(call_inputs(&evaluated, "moe.add_shared", "num_tokens"), vec![json!(8); 2 * 4], "layers that search and layers that reuse a selection");
+}
+
 /// MegaMoE is one launch per sparse layer that holds the exchange, the routed experts and the shared expert.
 #[test]
 fn mega_moe_leaves_no_other_expert_launch() {
@@ -212,7 +221,7 @@ fn dflash2_accepts_only_full_width_verifies() {
 }
 
 /// All ranks replay one graph. When each only decodes, attention runs the graph's rows on every rank, idle ones included; when one prefills,
-/// the search and the sparse attention run each rank's own rows, and the projections the graph's.
+/// the search and the sparse attention run each rank's own rows, an idle one its dummy request, and the projections the graph's.
 #[test]
 fn attention_pads_with_the_graph_all_ranks_replay() {
     let model = unison(&parallel(4), &PLAIN).unwrap();
@@ -229,5 +238,5 @@ fn attention_pads_with_the_graph_all_ranks_replay() {
     assert_eq!(launched(&decodes, "indexer.decode_logits", "batch_size"), [8]);
     let one_prefills = [group(&[(0, 6)], &[]), group(&[], &[3_000; 2]), idle(), idle()];
     assert_eq!(launched(&one_prefills, "attention.o_proj", "m"), [8]);
-    assert_eq!(launched(&one_prefills, "indexer.decode_logits", "batch_size"), [2]);
+    assert_eq!(launched(&one_prefills, "indexer.decode_logits", "batch_size"), [1, 2]);
 }

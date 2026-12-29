@@ -191,7 +191,25 @@ pub(crate) fn canonical_tokens(
 /// (`profiling/runners/comm/csrc/mnnvl_fixed_exchange.cuh`).
 const FIXED_EXCHANGE_BACKENDS: [&str; 2] = ["mnnvl_lamport", "mnnvl_pull"];
 
-/// [`collective_grid`] for [`FIXED_EXCHANGE_BACKENDS`], `None` for the others.
+/// Backends of FlashInfer's MixedComm kernels, which take equal splits only.
+const EQUAL_SPLIT_BACKENDS: &str = "flashinfer_mixed_comm_";
+
+/// Whether `backend` runs the exchange `spec`: the MixedComm kernels run groups
+/// of 2, 4 or 8 with the same rows on every rank and rows of whole 16-byte
+/// vectors (`profiling/runners/comm/flashinfer_direct_exchange.py`); the other
+/// backends run every split.
+pub(crate) fn runs_split(backend: &str, hidden_size: u32, spec: &ArgsPayload) -> bool {
+    if !backend.starts_with(EQUAL_SPLIT_BACKENDS) {
+        return true;
+    }
+    let Some(ranks) = spec.fields().get("per_rank_tokens").and_then(|ranks| ranks.as_array()) else {
+        return false;
+    };
+    matches!(ranks.len(), 2 | 4 | 8) && ranks.iter().all(|rows| *rows == ranks[0]) && hidden_size % 8 == 0
+}
+
+/// [`collective_grid`] for [`FIXED_EXCHANGE_BACKENDS`] and the MixedComm kernels,
+/// which run only its even end ([`runs_split`]); `None` for the others.
 /// They are one launch whose work follows the ranks' counts, with no separate
 /// path for equal ones, so the even split is the ratio-1 end of the split axis
 /// and a nearly even one is priced next to it.
@@ -202,7 +220,7 @@ pub(crate) fn fixed_exchange_grid(
     extra_total_tokens: &[u32],
     spec: impl Fn(Vec<u32>) -> ArgsPayload,
 ) -> Option<BackendGrid> {
-    if !FIXED_EXCHANGE_BACKENDS.contains(&backend) {
+    if !(backend.starts_with(EQUAL_SPLIT_BACKENDS) || FIXED_EXCHANGE_BACKENDS.contains(&backend)) {
         return None;
     }
     let shared = collective_grid(num_gpus, max_total_tokens, extra_total_tokens);
@@ -216,6 +234,7 @@ pub(crate) fn fixed_exchange_grid(
         axis_names: &["total_tokens", "max_over_mean_rank_tokens"],
         cache_kind: CacheKind::Cache2DLinear(Extrapolation::Product),
         specs,
+        infeasible: Vec::new(),
     })
 }
 
@@ -312,5 +331,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// FlashInfer's MixedComm kernels are measured on equal splits only, from one row per rank, and an uneven split is out of their
+    /// reach, so best-of-N takes a backend that runs it.
+    #[test]
+    fn an_equal_split_kernel_does_not_reach_an_uneven_split() {
+        use crate::kernels::{KernelSpec, RowAllGatherKernelConfig, RowAllGatherSpec};
+        let backend = "flashinfer_mixed_comm_multicast";
+        let config = |num_gpus| RowAllGatherKernelConfig {
+            backends: vec![backend],
+            gpu_name: "NVIDIA B200".into(),
+            num_gpus,
+            hidden_size: crate::Dim::lit(7168),
+            dtype: DType::Bf16,
+            fabric: "nvlink".into(),
+            max_total_tokens: 8192,
+            extra_total_tokens: Vec::new(),
+        };
+        let own = RowAllGatherSpec::backend_grid(&config(8), backend).unwrap();
+        let runs: Vec<u64> = own.specs.iter().flatten().filter(|spec| RowAllGatherSpec::backend_runs(&config(8), backend, spec))
+            .map(|spec| {
+                let ranks = spec.fields()["per_rank_tokens"].as_array().unwrap();
+                assert!(ranks.iter().all(|rows| *rows == ranks[0]));
+                ranks[0].as_u64().unwrap()
+            }).collect();
+        assert_eq!(runs, [1, 2, 8, 32, 64, 128, 256, 512, 1024]);
+        let grid = RowAllGatherSpec::sweep_grid(&config(6));
+        assert!(RowAllGatherSpec::enumerate(&config(6), &grid, backend).iter().all(|spec| !RowAllGatherSpec::backend_runs(&config(6), backend, spec)));
     }
 }

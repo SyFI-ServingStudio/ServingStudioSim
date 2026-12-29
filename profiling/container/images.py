@@ -221,7 +221,7 @@ IMAGES = {
 
 
 # A derived image is a built image with a few installed files patched
-# (profiling/container/<name>/ holds its Dockerfile and patches). It serves an
+# (`build` is the directory with its Dockerfile, build.sh and patches). It serves an
 # env of its own, inherits the base image's manifest (envs, inputs) and is
 # identified by the digests of the files it replaces, which an in-image worker
 # checks before it runs (`exec/env.py`).

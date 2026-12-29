@@ -6,12 +6,11 @@ from collections import defaultdict
 
 from profiling.db.args import DType
 from profiling.runners.comm._batch import all_error, run_comm_batch
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import VllmTpGroupLauncher
 from profiling.runners.comm._multinode import MultiNodeVllmTpGroupLauncher, spans_nodes
 from profiling.runners.comm.moe_ep_collectives_vllm_pynccl import (
-    _gather_rank_times,
     _metric_payload,
-    _time_launch,
 )
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
@@ -72,7 +71,7 @@ def _torch_dtype(torch, value) -> object:
 
 
 def _per_rank_batch(
-    *, rank: int, world_size: int, specs: list[dict], warmup: int, rep: int
+    *, rank: int, world_size: int, specs: list[dict]
 ) -> list[dict] | None:
     np, torch, dist, get_tp_group, shardq, direct_cp_enabled = _imports()
     group = get_tp_group()
@@ -142,10 +141,9 @@ def _per_rank_batch(
                 moved = num_local * (world_size - 1) * heads * dim * out.element_size()
             launch()
             torch.cuda.synchronize()
-            rank_time_ms = _time_launch(torch, dist, launch, warmup, rep)
-            rank_times = _gather_rank_times(dist, rank, world_size, rank_time_ms)
+            time_ms = collective_time_ms(torch, launch)
             if rank == 0:
-                results[index] = _metric_payload(rank_times, moved, moved)
+                results[index] = _metric_payload(time_ms, moved, moved)
         torch.cuda.synchronize()
         group.barrier()
         shardq._workspace = None

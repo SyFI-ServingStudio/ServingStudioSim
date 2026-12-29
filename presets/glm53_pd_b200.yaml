@@ -150,6 +150,7 @@ backends:
   prefill/pd.stage0.moe.shared_experts.gate_up: *dense_gemm
   prefill/pd.stage0.moe.shared_experts.act_and_mul: [vllm_cuda]
   prefill/pd.stage0.moe.shared_experts.down: *dense_gemm
+  prefill/pd.stage0.moe.add_shared: [triton]
   prefill/pd.stage0.moe.routed_input_quant: &fp4_input_quant [vllm_cuda, flashinfer_cutedsl]
   prefill/pd.stage0.moe.routed_experts: &routed_moe [flashinfer_trtllm_sm100, flashinfer_trtllm_routed_sm100, flashinfer_trtllm_routed_sm100_fork]
   prefill/pd.stage1.attention.input_add_rms_norm: [vllm_cuda]
@@ -171,6 +172,7 @@ backends:
   prefill/pd.stage1.moe.shared_experts.gate_up: *dense_gemm
   prefill/pd.stage1.moe.shared_experts.act_and_mul: [vllm_cuda]
   prefill/pd.stage1.moe.shared_experts.down: *dense_gemm
+  prefill/pd.stage1.moe.add_shared: [triton]
   prefill/pd.stage1.moe.routed_input_quant: *fp4_input_quant
   prefill/pd.stage1.moe.routed_experts: *routed_moe
   prefill/pd.stage1.indexer.q_proj: *dense_gemm
@@ -205,6 +207,7 @@ backends:
   prefill/pd.stage2.moe.shared_experts.gate_up: *dense_gemm
   prefill/pd.stage2.moe.shared_experts.act_and_mul: [vllm_cuda]
   prefill/pd.stage2.moe.shared_experts.down: *dense_gemm
+  prefill/pd.stage2.moe.add_shared: [triton]
   prefill/pd.stage2.moe.routed_input_quant: *fp4_input_quant
   prefill/pd.stage2.moe.routed_experts: *routed_moe
   prefill/pd.stage2.indexer.q_proj: *dense_gemm
@@ -239,6 +242,7 @@ backends:
   prefill/pd.stage3.moe.shared_experts.gate_up: *dense_gemm
   prefill/pd.stage3.moe.shared_experts.act_and_mul: [vllm_cuda]
   prefill/pd.stage3.moe.shared_experts.down: *dense_gemm
+  prefill/pd.stage3.moe.add_shared: [triton]
   prefill/pd.stage3.moe.routed_input_quant: *fp4_input_quant
   prefill/pd.stage3.moe.routed_experts: *routed_moe
   prefill/pd.stage3.indexer.q_proj: *dense_gemm
@@ -273,6 +277,7 @@ backends:
   prefill/pd.stage4.moe.shared_experts.gate_up: *dense_gemm
   prefill/pd.stage4.moe.shared_experts.act_and_mul: [vllm_cuda]
   prefill/pd.stage4.moe.shared_experts.down: *dense_gemm
+  prefill/pd.stage4.moe.add_shared: [triton]
   prefill/pd.stage4.moe.routed_input_quant: *fp4_input_quant
   prefill/pd.stage4.moe.routed_experts: *routed_moe
   prefill/pd.stage4.indexer.q_proj: *dense_gemm
@@ -307,6 +312,7 @@ backends:
   prefill/pd.stage5.moe.shared_experts.gate_up: *dense_gemm
   prefill/pd.stage5.moe.shared_experts.act_and_mul: [vllm_cuda]
   prefill/pd.stage5.moe.shared_experts.down: *dense_gemm
+  prefill/pd.stage5.moe.add_shared: [triton]
   prefill/pd.stage5.moe.routed_input_quant: *fp4_input_quant
   prefill/pd.stage5.moe.routed_experts: *routed_moe
   prefill/pd.stage5.indexer.q_proj: *dense_gemm
@@ -341,6 +347,7 @@ backends:
   prefill/pd.stage6.moe.shared_experts.gate_up: *dense_gemm
   prefill/pd.stage6.moe.shared_experts.act_and_mul: [vllm_cuda]
   prefill/pd.stage6.moe.shared_experts.down: *dense_gemm
+  prefill/pd.stage6.moe.add_shared: [triton]
   prefill/pd.stage6.moe.routed_input_quant: *fp4_input_quant
   prefill/pd.stage6.moe.routed_experts: *routed_moe
   prefill/pd.stage6.indexer.q_proj: *dense_gemm
@@ -375,6 +382,7 @@ backends:
   prefill/pd.stage7.moe.shared_experts.gate_up: *dense_gemm
   prefill/pd.stage7.moe.shared_experts.act_and_mul: [vllm_cuda]
   prefill/pd.stage7.moe.shared_experts.down: *dense_gemm
+  prefill/pd.stage7.moe.add_shared: [triton]
   prefill/pd.stage7.moe.routed_input_quant: *fp4_input_quant
   prefill/pd.stage7.moe.routed_experts: *routed_moe
   prefill/pd.stage7.indexer.q_proj: *dense_gemm

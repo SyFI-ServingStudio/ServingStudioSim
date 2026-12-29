@@ -37,9 +37,10 @@ from functools import partial
 
 from profiling.db.args import DType
 from profiling.runners.comm._batch import run_comm_batch
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
 from profiling.runners.comm._multinode import MultiNodeTorchLauncher, spans_nodes
-from profiling.runners.comm.flashinfer_trtllm import _comm_payload, _time_cuda_graph
+from profiling.runners.comm.flashinfer_trtllm import _comm_payload
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
 
@@ -70,11 +71,6 @@ PDL_ADVANCE_LAUNCH_TOKENS = 16
 RMS_EPS = 1e-6
 # FlashInfer ``MNNVL_ONE_SHOT_THRESHOLD`` (bytes of num_tokens*hidden*tp*elem).
 ONE_SHOT_THRESHOLD_BYTES = 64 * 1024 * 8 * 2
-# Graph replay amortizes host launch cost over several back-to-back collectives.
-OPERATIONS_PER_GRAPH = 10
-# The family default (100 timed ops, about 1 ms at small T) leaves microsecond
-# rows at +-30% run to run; time at least this many ops per shape instead.
-MIN_TIMED_OPERATIONS = 1000
 
 _ELEM_SIZE = {DType.BF16: 2, DType.FP16: 2, DType.FP32: 4}
 
@@ -208,8 +204,6 @@ def _all_reduce_per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
     sized: bool = False,
     use_oneshot: bool | None = None,
 ) -> list[dict] | None:
@@ -220,16 +214,14 @@ def _all_reduce_per_rank_batch(
         rank,
         world_size,
         specs,
-        warmup,
-        rep,
         sized=sized,
     )
 
 
 def _fused_per_rank_batch(
-    *, rank: int, world_size: int, specs: list[dict], warmup: int, rep: int
+    *, rank: int, world_size: int, specs: list[dict]
 ) -> list[dict] | None:
-    return _per_rank_batch(_profile_one_fused_shape, rank, world_size, specs, warmup, rep)
+    return _per_rank_batch(_profile_one_fused_shape, rank, world_size, specs)
 
 
 def _per_rank_batch(
@@ -237,8 +229,6 @@ def _per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
     *,
     sized: bool = False,
 ) -> list[dict] | None:
@@ -281,8 +271,6 @@ def _per_rank_batch(
                         world_size=world_size,
                         spec=spec,
                         torch_dtype=torch_dtype,
-                        warmup=warmup,
-                        rep=rep,
                     )
             finally:
                 workspace.destroy()
@@ -319,8 +307,6 @@ def _profile_one_shape(
     world_size: int,
     spec: dict,
     torch_dtype,
-    warmup: int,
-    rep: int,
     use_oneshot: bool | None = None,
 ) -> dict:
     from flashinfer.comm.trtllm_mnnvl_ar import MNNVLAllreduceFusionStrategy as Strategy
@@ -363,15 +349,7 @@ def _profile_one_shape(
         world_size=world_size,
     )
 
-    time_ms = _time_cuda_graph(
-        torch=torch,
-        dist=dist,
-        launch=launch,
-        input_tensor=input_tensor,
-        warmup=warmup,
-        rep=max(rep, MIN_TIMED_OPERATIONS),
-        operations_per_graph=OPERATIONS_PER_GRAPH,
-    )
+    time_ms = collective_time_ms(torch, launch)
     return _comm_payload(
         time_ms=time_ms,
         message_size_bytes=input_tensor.numel() * input_tensor.element_size(),
@@ -389,8 +367,6 @@ def _profile_one_fused_shape(
     world_size: int,
     spec: dict,
     torch_dtype,
-    warmup: int,
-    rep: int,
 ) -> dict:
     num_tokens = int(spec["num_tokens"])
     hidden_dim = int(spec["hidden_dim"])
@@ -444,15 +420,7 @@ def _profile_one_fused_shape(
     _check_close(torch=torch, dist=dist, actual=residual_out, reference=summed, what="residual")
     _check_close(torch=torch, dist=dist, actual=norm_out, reference=normed, what="RMSNorm")
 
-    time_ms = _time_cuda_graph(
-        torch=torch,
-        dist=dist,
-        launch=launch,
-        input_tensor=input_tensor,
-        warmup=warmup,
-        rep=max(rep, MIN_TIMED_OPERATIONS),
-        operations_per_graph=OPERATIONS_PER_GRAPH,
-    )
+    time_ms = collective_time_ms(torch, launch)
     return _comm_payload(
         time_ms=time_ms,
         message_size_bytes=input_tensor.numel() * input_tensor.element_size(),

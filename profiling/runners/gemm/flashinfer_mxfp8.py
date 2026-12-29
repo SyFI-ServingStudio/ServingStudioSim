@@ -46,6 +46,14 @@ from profiling.runners.metrics import ComputeMetrics
 MXFP8_BLOCK = 32
 # ``apply_weights`` asserts both K and N are at least this.
 MIN_DIM = 128
+# At this many activation elements (m * k) the CuTe-DSL GEMM reads outside its
+# operands (CUDA_ERROR_ILLEGAL_ADDRESS), which ends the process and every other
+# row of its batch.
+# On a B200 (FlashInfer 0.7.6.post1, k = 5120, n = 1152) m = 419,431 runs and
+# m = 419,584 dies, as a 32-bit offset of its last 128-row tile would.
+# The limit follows m * k: 131,072 x 25,600 x 6,144 runs, whose m * n is larger.
+# `simulator/kernel/kernels/single_gemm.rs` skips the same shapes.
+MAX_ACTIVATION_ELEMENTS = 2_147_483_648
 # bf16 output rounding (2^-8 relative) plus accumulation-order differences.
 REL_FROBENIUS_TOL = 1e-2
 
@@ -62,6 +70,10 @@ def _validate(m: int, n: int, k: int, dtype: DType | str) -> tuple[int, int, int
         )
     if n < MIN_DIM:
         raise ValueError(f"flashinfer_mxfp8 requires n >= {MIN_DIM}, got n={n}")
+    if m * k >= MAX_ACTIVATION_ELEMENTS:
+        raise ValueError(
+            f"flashinfer_mxfp8 requires m * k < {MAX_ACTIVATION_ELEMENTS}, got {m} x {k}"
+        )
     return m, n, k
 
 

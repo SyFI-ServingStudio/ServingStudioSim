@@ -13,12 +13,15 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-/// Row counts the deployment gives through [`with_draft_rows`]: the draft's query rows (requests · k) and its KV length.
+/// Row counts the deployment gives through [`with_draft_rows`]: the draft's query rows (requests · k), its KV length, and the requests and
+/// query rows whose tokens one rank picks.
 pub const DRAFT_QUERY_ROWS: RowCountSource = RowCountSource::Named("draft_query_rows");
 pub const DRAFT_KV_LEN: RowCountSource = RowCountSource::Named("draft_kv_len");
+const DRAFT_OWN_REQUESTS: RowCountSource = RowCountSource::Named("draft_own_requests");
+const DRAFT_OWN_QUERY_ROWS: RowCountSource = RowCountSource::Named("draft_own_query_rows");
 /// Row counts the batches built here give (some only the named batch they are counted on).
 pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
-    DRAFT_QUERY_ROWS, DRAFT_KV_LEN,
+    DRAFT_QUERY_ROWS, DRAFT_KV_LEN, DRAFT_OWN_REQUESTS, DRAFT_OWN_QUERY_ROWS,
 ];
 
 /// The context the draft reads for all requests together: each request's context after this step, clipped to the sliding window.
@@ -30,11 +33,18 @@ pub fn context_in_window(batch: &IterationBatch, sliding_window: u32) -> u64 {
 }
 
 /// Adds a group's draft rows: draft_tokens per request, each reading its context in the window (the mean of [`context_in_window`]: L1
-/// takes one length) plus the block.
-pub fn with_draft_rows(batch: IterationBatch, context_in_window: u64, draft_tokens: u32) -> IterationBatch {
-    let query_rows = batch.request_count * draft_tokens;
-    let kv_len = if query_rows == 0 { 0 } else { (context_in_window / u64::from(batch.request_count)) as u32 + draft_tokens };
-    batch.with_row_count("draft_query_rows", query_rows).with_row_count("draft_kv_len", kv_len)
+/// takes one length) plus the block. Each of the group's `ranks` picks the tokens of its share of the requests.
+pub fn with_draft_rows(batch: IterationBatch, context_in_window: u64, draft_tokens: u32, ranks: u32) -> IterationBatch {
+    // An idle rank's dummy batch has rows and no request to sample; the engine drafts for its one dummy request.
+    let requests = if batch.token_count > 0 { batch.request_count.max(1) } else { 0 };
+    let query_rows = requests * draft_tokens;
+    let kv_len = if requests == 0 { 0 } else { (context_in_window / u64::from(requests)) as u32 + draft_tokens };
+    let own_requests = requests.div_ceil(ranks);
+    batch
+        .with_row_count("draft_query_rows", query_rows)
+        .with_row_count("draft_kv_len", kv_len)
+        .with_row_count("draft_own_requests", own_requests)
+        .with_row_count("draft_own_query_rows", own_requests * draft_tokens)
 }
 
 /// Whether this draft can produce draft_tokens tokens at once on tensor_parallel_size ranks.
@@ -68,7 +78,6 @@ pub struct DsparkDraft {
     context_norm: Tensor,
     mask_embedding: Tensor,
     layer: DraftLayer,
-    final_norm: Tensor,
     lm_head: Tensor,
     markov_embedding: Tensor,
     markov_head: Tensor,
@@ -77,6 +86,8 @@ pub struct DsparkDraft {
 /// One layer's weights; the layers have the same config, so one is recorded.
 struct DraftLayer {
     input_norm: Tensor,
+    /// The next layer's input norm; after the last layer, the final norm.
+    next_input_norm: Tensor,
     context_kv: Tensor,
     qkv: Tensor,
     o_proj: Tensor,
@@ -109,6 +120,7 @@ impl DsparkDraft {
             mask_embedding: weight("mask_embedding", vec![Dim::lit(1), hidden.clone()], DType::Bf16),
             layer: DraftLayer {
                 input_norm: norm("layers.input_norm"),
+                next_input_norm: norm("layers.next_input_norm"),
                 context_kv: weight("layers.context_kv", vec![kv_width.clone(), hidden.clone()], layer),
                 qkv: weight("layers.qkv_proj", vec![query_width.clone() + kv_width, hidden.clone()], layer),
                 o_proj: weight("layers.o_proj", vec![hidden.clone(), query_width], layer),
@@ -116,7 +128,6 @@ impl DsparkDraft {
                 gate_up: weight("layers.gate_up", vec![intermediate.clone() * 2, hidden.clone()], layer),
                 down: weight("layers.down", vec![hidden.clone(), intermediate.clone()], layer),
             },
-            final_norm: norm("final_norm"),
             lm_head: weight("lm_head", vec![vocab.clone() / ranks, hidden.clone()], DType::Bf16),
             markov_embedding: weight("markov_w1", vec![vocab.clone(), rank.clone()], DType::Bf16),
             markov_head: weight("markov_w2", vec![vocab, rank], DType::Bf16),
@@ -138,17 +149,23 @@ impl DsparkDraft {
             "writes each request's block of draft inputs: the token just sampled, then noise tokens");
         let embedded = op::embedding("draft.mask_embedding", mask_ids, self.mask_embedding);
         let embedded = self.all_reduce("draft.embedding_all_reduce", embedded);
-        let hidden = op::repeat("draft.layers", self.config.num_hidden_layers, || self.layer(embedded, context));
-        let normed = op::rms_norm("draft.final_norm", hidden, self.final_norm, None);
+        let first_input = op::rms_norm("draft.first_input_norm", embedded, self.layer.input_norm, None);
+        let normed = op::repeat("draft.layers", self.config.num_hidden_layers, || self.layer(embedded, first_input, context));
         let logits = op::gemm("draft.lm_head", normed, self.lm_head.transposed(), GemmOutput::New);
-        op::repeat("draft.markov", self.draft_tokens, || self.markov_step(logits))
+        // The ranks trade vocabulary shards for requests, then each picks its own requests' tokens.
+        let logits = op::all_to_all_as_all_reduce("draft.logits_all_to_all", logits, DRAFT_OWN_QUERY_ROWS, self.group);
+        let token = op::repeat("draft.markov", self.draft_tokens, || self.markov_step(logits));
+        dsl::omitted_launch("draft.gather_tokens", &[token], "gathers the token ids every rank picked; measured 16 µs on B300 with TP8");
+        token
     }
 
     fn all_reduce(&self, name: &str, input: Tensor) -> Tensor {
         if self.group.rank_count == 1 { input } else { op::tensor_parallel_all_reduce(name, input, self.all_reduce_path, self.group) }
     }
 
-    fn layer(&self, hidden: Tensor, context: Tensor) -> Tensor {
+    /// Takes the residual stream and this layer's normalized input, returns the next layer's (after the last layer, the final norm's output).
+    /// Each norm also adds the sublayer's output to the residual, in one launch: Ergo's capture has two `fused_add_rms_norm` per layer.
+    fn layer(&self, residual: Tensor, normed: Tensor, context: Tensor) -> Tensor {
         let layer = &self.layer;
         let rows = |name: &str, input: Tensor| op::approximate_dtype(name, input, self.config.layer_dtype,
             Approximation::PriceOnly("the kernel before writes the quantized rows; it is priced without that"));
@@ -156,7 +173,6 @@ impl DsparkDraft {
         let kv_width = self.heads.kv_heads.clone() * head_dim.clone();
         let query_width = self.heads.query_heads.clone() * head_dim.clone();
 
-        let normed = op::rms_norm("input_norm", hidden, layer.input_norm, None);
         // This iteration's new context is written to the sliding-window KV first.
         let context_kv = op::gemm("context_kv", rows("context_rows", context), layer.context_kv.transposed(), GemmOutput::New);
         op::elementwise("context_kv_store", &[context_kv], vec![kv_width.clone() * 2], DType::Bf16);
@@ -168,29 +184,25 @@ impl DsparkDraft {
             self.draft_tokens, DRAFT_KV_LEN, &self.heads);
         let output = op::gemm("o_proj", rows("attended_rows", attended), layer.o_proj.transposed(), GemmOutput::New);
         let output = self.all_reduce("attn_all_reduce", output);
-        let not_added = "adds the sublayer's output to the residual stream; the addition is not recorded and the next call reads the output alone";
-        dsl::omitted_launch("attn_residual_add", &[hidden, output], not_added);
-
-        let normed = op::rms_norm("post_norm", output, layer.post_norm, None);
+        let normed = op::residual_rms_norm("post_norm", output, residual, layer.post_norm);
         let gate_up = op::gemm("gate_up", rows("mlp_rows", normed), layer.gate_up.transposed(), GemmOutput::New);
         let activated = op::silu_and_mul("silu_and_mul", gate_up, self.intermediate.clone());
         let output = op::gemm("down", rows("activated_rows", activated), layer.down.transposed(), GemmOutput::New);
         dsl::expect_shape("down", output, &[Extent::BatchRows(DRAFT_QUERY_ROWS), Extent::Fixed(self.hidden.clone())]);
         let output = self.all_reduce("mlp_all_reduce", output);
-        dsl::omitted_launch("mlp_residual_add", &[output], not_added);
-        output
+        op::residual_rms_norm("next_input_norm", output, residual, layer.next_input_norm)
     }
 
-    /// One row per request: the previous token's rank-wide vector → a vocabulary-wide bias, added to this position's logits, then argmax.
+    /// One row for each of this rank's requests: the previous token's rank-wide vector → a vocabulary-wide bias, added to this position's logits, then argmax.
     fn markov_step(&self, logits: Tensor) -> Tensor {
-        let row = |width: Dim| vec![Extent::BatchRows(RowCountSource::Requests), Extent::Fixed(width)];
+        let row = |width: Dim| vec![Extent::BatchRows(DRAFT_OWN_REQUESTS), Extent::Fixed(width)];
         let vocab = Dim::param("vocab", self.config.vocab_size);
         // A token id is int64, which the sim's DType lacks; two 4-byte columns stand for it.
         let previous_token = dsl::omitted_writer("previous_token", &[], row(Dim::lit(2)), DType::Fp32, "the token the step before picked; for the first step, the one the target sampled");
         let factor = op::embedding_with_token_ids("markov_w1_gather", previous_token, self.markov_embedding);
         let bias = op::gemm("markov_w2", factor, self.markov_head.transposed(), GemmOutput::New);
         let logits = op::approximate_view("position_logits", logits, row(vocab.clone()), DType::Fp32,
-            Approximation::Undefined("one position's row of each request, over the whole vocabulary; how the ranks' vocabulary shards are gathered is not recorded"));
+            Approximation::Undefined("the row of one position of each request"));
         let biased = op::elementwise("bias_add", &[logits, bias], vec![vocab], DType::Fp32);
         op::row_reduction("greedy_argmax", biased, Dim::lit(2), DType::Fp32)
     }

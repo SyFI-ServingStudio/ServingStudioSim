@@ -28,6 +28,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND: str = "reduce_scatter"
 
@@ -73,12 +74,7 @@ DOC = KernelDoc(
         "(N − 1) / N of the buffer each GPU sends to the others.",
         "Cost is keyed by bytes, not dtype: rows are measured at bf16.",
     ),
-    method=(
-        "Wall time between two CUDA events around repeated calls, as all_reduce: each "
-        "size runs 50 warm-up calls, a barrier, then 100 timed calls back to back in the "
-        "same live process group; the time is rank 0's mean per call. Energy is not "
-        "measured for collectives."
-    ),
+    method=COLLECTIVE_METHOD,
     reference=None,
 )
 

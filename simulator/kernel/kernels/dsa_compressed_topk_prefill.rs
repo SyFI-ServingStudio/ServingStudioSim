@@ -117,6 +117,7 @@ impl DsaCompressedTopkPrefillSpec {
     /// along queries, 18% vs 43% along requests).
     fn off_grid(
         config: &<Self as KernelSpec>::Config,
+        _grid: &SweepGrid,
         input: &<Self as KernelSpec>::Input,
         _backend: &'static str,
     ) -> OffGrid<<Self as KernelSpec>::Input> {

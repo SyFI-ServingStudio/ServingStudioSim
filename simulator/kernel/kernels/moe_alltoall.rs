@@ -52,8 +52,7 @@
 //! `max_recv >= total / ep_size`. The ratio between the two axes is bounded by
 //! `ep_size` in both directions, and the rectangular cache grid's far corners
 //! describe transfers that cannot exist. `infeasible_mask` strips them so the
-//! cache renormalizes over the feasible corners rather than storing a
-//! fabricated time.
+//! cache reads the feasible corners rather than storing a fabricated time.
 //!
 //! ## Shape split
 //!

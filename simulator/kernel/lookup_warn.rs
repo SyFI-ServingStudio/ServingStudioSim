@@ -30,10 +30,10 @@ pub enum LookupKind {
     /// Off the grid, answered with a value carried past the data (a line, a
     /// slope, a held bandwidth or a launch split).
     Extrapolate,
-    /// Inside the grid, but a bracketing cell was masked or dropped: a
-    /// renormalized blend of the surviving neighbours.
+    /// Inside the grid, but a bracketing cell was masked or dropped: read past
+    /// the plane of the surviving neighbours, or their average.
     MaskedCell,
-    /// No backend had data: priced at zero.
+    /// No backend had data: a placeholder zero, which ends a run.
     NoCoverage,
     /// The selected backend's code cannot run the grid cells around the input
     /// (`KernelSpec::backend_runs`), and no backend that can reached it: an
@@ -59,6 +59,8 @@ pub struct SiteInfo {
 /// What the engine knows about a lookup when one of its keys first fires.
 pub struct FireContext {
     pub backend: &'static str,
+    /// Whether any listed backend's code can run the input.
+    pub runs: bool,
     /// The backend's off-grid rule, in words.
     pub policy: String,
     /// The time the lookup returned.
@@ -224,14 +226,16 @@ impl LookupSite {
         );
         let got = ctx.got_ms;
         let (kind, message) = if key_index == self.no_coverage_key() {
-            (
-                LookupKind::NoCoverage,
+            let remedy = if ctx.runs {
+                format!("no coverage at ({at}), priced 0 ms (grid {grid}); profile the missing `{}` rows", info.profile_kind)
+            } else {
                 format!(
-                    "{head}: no coverage at ({at}), priced 0 ms (grid {grid}); profile the \
-                     missing `{}` rows",
+                    "no listed backend can run ({at}), priced 0 ms (grid {grid}): the size is past \
+                     the kernel's own limit, no row is missing; list a `{}` backend that runs it",
                     info.profile_kind
-                ),
-            )
+                )
+            };
+            (LookupKind::NoCoverage, format!("{head}: {remedy}"))
         } else if key_index == self.reach_key() {
             (
                 LookupKind::Reach,
@@ -444,6 +448,7 @@ mod tests {
     fn context(got_ms: f32, edge_ms: f32) -> impl FnOnce() -> FireContext {
         move || FireContext {
             backend: "b",
+            runs: true,
             policy: "p".into(),
             got_ms,
             edge_ms: Some(edge_ms),
@@ -508,6 +513,18 @@ mod tests {
         site.note(&[64.0], CoverageFlags::NO_COVERAGE, false, context(0.0, 0.0));
         let kinds: Vec<LookupKind> = site.entries().iter().map(|e| e.kind).collect();
         assert_eq!(kinds, [LookupKind::MaskedCell, LookupKind::NoCoverage]);
+    }
+
+    /// A size no kernel takes must not send the reader to profile it.
+    #[test]
+    fn a_size_no_backend_runs_is_not_called_a_missing_row() {
+        let message = |runs| {
+            let site = site_1d();
+            site.note(&[64.0], CoverageFlags::NO_COVERAGE, false, || FireContext { runs, ..context(0.0, 0.0)() });
+            site.keys.iter().find_map(|key| key.first.get()).unwrap().message.clone()
+        };
+        assert!(message(true).contains("profile the missing"));
+        assert!(message(false).contains("no listed backend can run") && !message(false).contains("profile the missing"));
     }
 
     /// An answer from beyond the backend's runnable cells is its own `reach`

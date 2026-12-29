@@ -3,7 +3,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, BackendGrid, register_kernel};
-use crate::kernels::moe_ep_all_gather::{fixed_exchange_coords, fixed_exchange_grid, collective_grid, split_tokens, MoeEpCollectiveKernelInput};
+use crate::kernels::moe_ep_all_gather::{fixed_exchange_coords, fixed_exchange_grid, collective_grid, runs_split, split_tokens, MoeEpCollectiveKernelInput};
 use crate::sweep::{Coords, SweepGrid};
 use crate::{Dim, KernelConfig};
 
@@ -86,6 +86,10 @@ impl KernelSpec for MoeEpReduceScatterSpec {
 
     fn backend_coords(_config: &Self::Config, kind_coords: &Coords) -> Coords {
         fixed_exchange_coords(kind_coords)
+    }
+
+    fn backend_runs(config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        runs_split(backend, config.hidden_size.get(), spec)
     }
 
     fn enumerate(

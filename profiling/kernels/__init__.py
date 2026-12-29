@@ -154,6 +154,7 @@ from profiling.kernels import (
     paged_kv_cache_load,  # noqa: F401
     paged_kv_cache_store,  # noqa: F401
     paged_mqa_logits_metadata,  # noqa: F401
+    partial_output_all_to_all,  # noqa: F401
     ple_gate,  # noqa: F401
     ple_ngram_ids,  # noqa: F401
     ple_short_conv,  # noqa: F401
