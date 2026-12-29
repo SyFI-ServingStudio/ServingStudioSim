@@ -262,7 +262,10 @@ def _records_from_dicts(raw_records: list[dict]) -> list[KernelRecord]:
 def match_kernel_records(
     records: list[KernelRecord],
     kernel_name_contains: str | None = None,
+    other_kernels_left_out: str | None = None,
 ) -> list[KernelRecord]:
+    """The records that count: all, or those of the named kernel. Records of another name beside
+    it are an error unless ``other_kernels_left_out`` says why they are not the operation's work."""
     if not records:
         raise RuntimeError("No CUPTI kernel records captured for this iteration")
 
@@ -272,6 +275,15 @@ def match_kernel_records(
             names = ", ".join(sorted({record.name for record in records}))
             raise RuntimeError(
                 f"No kernel matched substring {kernel_name_contains!r}. Captured kernels: {names}"
+            )
+        others = [record for record in records if kernel_name_contains not in record.name]
+        if others and other_kernels_left_out is None:
+            names = ", ".join(sorted({record.name for record in others}))
+            raise RuntimeError(
+                f"the timed callable also launches {names}"
+                f" ({sum(r.duration_ns for r in others) / 1e3:.1f} us next to"
+                f" {sum(r.duration_ns for r in matches) / 1e3:.1f} us of {kernel_name_contains!r}):"
+                f" drop kernel_name to count them, or pass other_kernels_left_out=REASON"
             )
         return matches
 
@@ -358,6 +370,7 @@ def _prepare_launch_pattern(
     match_kernel_records(
         callable_records,
         kernel_name_contains=kernel_name_contains,
+        other_kernels_left_out=profiler.other_kernels_left_out,
     )
 
     clear_records: list[KernelRecord] = []
@@ -440,6 +453,7 @@ def _capture_launch_unit(
         matched = match_kernel_records(
             records,
             kernel_name_contains=kernel_name_contains,
+            other_kernels_left_out=profiler.other_kernels_left_out,
         )
         return _launch_unit(records, [matched], interval_union=interval_union)
 
@@ -479,6 +493,7 @@ def _capture_launch_unit(
         matched = match_kernel_records(
             callable_records,
             kernel_name_contains=kernel_name_contains,
+            other_kernels_left_out=profiler.other_kernels_left_out,
         )
         launches.append(matched)
 
@@ -571,6 +586,7 @@ class CuptiKernelProfiler:
         device: int | str | Any = "cuda",
         clear_l2_bytes: int | None = None,
         copies: Copies | None = None,
+        other_kernels_left_out: str | None = None,
     ) -> None:
         torch_mod = _require_torch()
         if not torch_mod.cuda.is_available():
@@ -582,6 +598,7 @@ class CuptiKernelProfiler:
 
         self._profiler = _get_extension().CuptiKernelActivityProfiler()
         self.copies = copies
+        self.other_kernels_left_out = other_kernels_left_out
         self.clear_l2_bytes = (
             default_l2_flush_bytes(self.device) if clear_l2_bytes is None else clear_l2_bytes
         )
@@ -688,7 +705,11 @@ class CuptiKernelProfiler:
                 clear_l2_before_run=clear_l2_before_run,
                 clear_l2_between_launches=clear_l2_between_launches,
             )
-            matched = match_kernel_records(records, kernel_name_contains=kernel_name_contains)
+            matched = match_kernel_records(
+                records,
+                kernel_name_contains=kernel_name_contains,
+                other_kernels_left_out=self.other_kernels_left_out,
+            )
             per_iter_ms.append(_duration_ms(matched, interval_union=interval_union))
             matched_kernel_names.update(record.name for record in matched)
             matched_kernel_count_per_run.append(len(matched))
@@ -1069,8 +1090,14 @@ def profile_kernel(
     kernel_name_contains: str | None = None,
     interval_union: bool = False,
     copies: Copies | None = None,
+    other_kernels_left_out: str | None = None,
 ) -> KernelProfileSummary:
-    profiler = CuptiKernelProfiler(device=device, clear_l2_bytes=clear_l2_bytes, copies=copies)
+    profiler = CuptiKernelProfiler(
+        device=device,
+        clear_l2_bytes=clear_l2_bytes,
+        copies=copies,
+        other_kernels_left_out=other_kernels_left_out,
+    )
     return profiler.profile(
         fn,
         num_warmup=num_warmup,
@@ -1100,8 +1127,14 @@ def profile_kernel_until_converged(
     kernel_name_contains: str | None = None,
     interval_union: bool = False,
     copies: Copies | None = None,
+    other_kernels_left_out: str | None = None,
 ) -> KernelProfileSummary:
-    profiler = CuptiKernelProfiler(device=device, clear_l2_bytes=clear_l2_bytes, copies=copies)
+    profiler = CuptiKernelProfiler(
+        device=device,
+        clear_l2_bytes=clear_l2_bytes,
+        copies=copies,
+        other_kernels_left_out=other_kernels_left_out,
+    )
     return profiler.profile_until_converged(
         fn,
         num_warmup=num_warmup,
@@ -1135,8 +1168,14 @@ def profile_kernel_for_duration(
     kernel_name_contains: str | None = None,
     interval_union: bool = False,
     copies: Copies | None = None,
+    other_kernels_left_out: str | None = None,
 ) -> KernelProfileSummary:
-    profiler = CuptiKernelProfiler(device=device, clear_l2_bytes=clear_l2_bytes, copies=copies)
+    profiler = CuptiKernelProfiler(
+        device=device,
+        clear_l2_bytes=clear_l2_bytes,
+        copies=copies,
+        other_kernels_left_out=other_kernels_left_out,
+    )
     return profiler.profile_for_duration(
         fn,
         num_warmup=num_warmup,

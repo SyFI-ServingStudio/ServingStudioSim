@@ -67,8 +67,9 @@ DOC = KernelDoc(
     default_metric="memory_bandwidth_gbps",
     method=(
         f"{CUPTI_METHOD} "
-        "flashinfer_trtllm_fp8 counts only the fmhaSm100 launch; "
-        "vllm_flashmla_upconvert_bf16 counts every launch of the gather, the "
+        "Every launch of the call counts: for flashinfer_trtllm_fp8 the fill that "
+        "resets FlashInfer's tile counter and the attention kernel, for "
+        "vllm_flashmla_upconvert_bf16 the gather, the "
         "FlashMLA sparse prefill and the output copy. Query, cache, indices and "
         "workspace are built first, and one call checks the output before "
         "timing."

@@ -202,6 +202,8 @@ def test_interval_union_capture_accepts_either_stream_starting_first():
     ]
 
     class _Profiler:
+        other_kernels_left_out = None
+
         def capture_once(self, fn, **_):
             return records
 

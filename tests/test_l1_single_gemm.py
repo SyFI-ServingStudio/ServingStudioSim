@@ -36,6 +36,7 @@ from profiling.db import (
 from profiling.db.metadata import get_db_metadata, get_profiler_versions
 from profiling.db.registry import iter_kernel_profiler_specs
 from profiling.db.table import MissingEntry
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.exec import (
     ENV_REGISTRY,
     ChunkResult,
@@ -846,7 +847,7 @@ def test_torch_linear_single_gemm_uses_model_weight_layout(
     assert captured_shapes == [((2, 4), (3, 4)), ((2, 4), (3, 4))]
     assert metrics.time_ms == 2.0
     assert metrics.energy_j == 0.2
-    assert captured_timer_kwargs == {"interval_union": True}
+    assert captured_timer_kwargs == {"interval_union": True, "copies": COUNT_COPIES}
 
 
 def test_single_gemm_perf_api_query_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

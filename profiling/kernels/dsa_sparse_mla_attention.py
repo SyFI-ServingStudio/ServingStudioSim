@@ -65,9 +65,9 @@ DOC = KernelDoc(
     default_metric="memory_bandwidth_gbps",
     method=(
         f"{CUPTI_METHOD} "
-        "torch counts every launch of its composite; flashinfer_trtllm_fp8 "
-        "counts only fmhaSm100, and vllm_flashmla_bf16 only "
-        "sparse_attn_fwd_kernel. Setup and output checks run before timing."
+        "Every launch of the call counts, for flashinfer_trtllm_fp8 with the fill "
+        "that resets FlashInfer's tile counter. Setup and output checks run before "
+        "timing."
     ),
     caveats=(
         "Selected positions and tensor values are constructed, not taken from "

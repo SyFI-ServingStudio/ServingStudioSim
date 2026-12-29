@@ -29,6 +29,7 @@ _TOKEN_TOPK = 2048
 _DECODE_COMPRESS_RATIO = 4
 _DECODE_KERNEL = "_qsa_mqa_paged_uniform_kernel"
 _PREFILL_KERNEL = "_qsa_mqa_paged_prefill_kernel"
+_TOPK_ELSEWHERE = "the call's top-k is priced as dsa_persistent_topk_decode"
 
 
 def _torch_dtype(torch: Any, dtype: Any, label: str) -> Any:
@@ -139,7 +140,9 @@ def profile_sparse_indexer_logits_decode_vllm_triton(
         got = expected.gather(1, picked[:, :k].clamp_min(0)).sort(dim=1).values
         _check(torch, got, best)
 
-        time_ms = Timer.cupti(launch, warmup=3, kernel_name=_DECODE_KERNEL)
+        time_ms = Timer.cupti(
+            launch, warmup=3, kernel_name=_DECODE_KERNEL, other_kernels_left_out=_TOPK_ELSEWHERE
+        )
         energy_j = Energy.perf(launch, warmup=3, per_iter_time_ms=time_ms)
     except torch.OutOfMemoryError as exc:
         raise OOMError(f"{label} ran out of CUDA memory") from exc
@@ -240,7 +243,9 @@ def profile_sparse_indexer_logits_prefill_vllm_triton(
             got = expected.gather(1, blocks[-1:, :k].long().clamp_min(0)).sort(dim=1).values
             _check(torch, got, best)
 
-        time_ms = Timer.cupti(launch, warmup=3, kernel_name=_PREFILL_KERNEL)
+        time_ms = Timer.cupti(
+            launch, warmup=3, kernel_name=_PREFILL_KERNEL, other_kernels_left_out=_TOPK_ELSEWHERE
+        )
         energy_j = Energy.perf(launch, warmup=3, per_iter_time_ms=time_ms)
     except torch.OutOfMemoryError as exc:
         raise OOMError(f"{label} ran out of CUDA memory") from exc

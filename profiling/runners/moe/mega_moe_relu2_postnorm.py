@@ -508,7 +508,11 @@ class _Layer:
         for _ in range(_ITERS):
             self._write_inputs(inputs, num_tokens)
             records = profiler.capture_once(launch, clear_l2_before_run=True)
-            matched = match_kernel_records(records, kernel_name_contains=KERNEL_NAME)
+            matched = match_kernel_records(
+                records,
+                kernel_name_contains=KERNEL_NAME,
+                other_kernels_left_out="a delay and an all-reduce start the ranks together",
+            )
             if len(matched) != 1:
                 raise KernelLaunchFailed(
                     f"expected one mega_moe launch, got {len(matched)}"

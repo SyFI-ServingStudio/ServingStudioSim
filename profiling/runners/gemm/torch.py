@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from profiling.db.args import DType
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
@@ -54,7 +55,8 @@ def profile_single_gemm(
         # A logical GEMM can be an overlapping split-K producer/reduction
         # assembly on Blackwell. Price its GPU-active union, not the sum of
         # concurrent physical launches.
-        time_ms = Timer.cupti(kernel, interval_union=True)
+        # At some shapes cuBLASLt fills a workspace first.
+        time_ms = Timer.cupti(kernel, interval_union=True, copies=COUNT_COPIES)
         energy_j = Energy.perf(
             kernel,
             warmup=5,
@@ -121,7 +123,8 @@ def profile_single_gemm_linear(
         kernel = launch.run
 
         # Match alignment's effective-duration boundary for split-K assemblies.
-        time_ms = Timer.cupti(kernel, interval_union=True)
+        # At some shapes cuBLASLt fills a workspace first.
+        time_ms = Timer.cupti(kernel, interval_union=True, copies=COUNT_COPIES)
         energy_j = Energy.perf(
             kernel,
             warmup=5,
@@ -189,7 +192,8 @@ def profile_grouped_gemm(
 
         # cupti applies the shared read-displacement policy and reports only the
         # grouped callable's kernel time.
-        time_ms = Timer.cupti(kernel)
+        # At some shapes cuBLASLt fills a workspace first.
+        time_ms = Timer.cupti(kernel, copies=COUNT_COPIES)
         energy_j = Energy.perf(
             kernel,
             warmup=5,

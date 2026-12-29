@@ -140,6 +140,7 @@ class Timer:
         clear_l2_bytes: int | None = None,
         interval_union: bool = False,
         copies: Copies | None = None,
+        other_kernels_left_out: str | None = None,
     ) -> float:
         """Return average kernel-only runtime in milliseconds using CUPTI.
 
@@ -165,6 +166,8 @@ class Timer:
         ``copies`` says whether the callable's memcpys and memsets count
         (`profiling.profilers.copies`); one in device memory that is not declared is an error,
         looked for in one launch of ``fn``: with ``cycle``, of its first input only.
+        Every kernel of the callable counts. ``kernel_name`` says which one it launches, and
+        another beside it is an error unless ``other_kernels_left_out`` gives the reason.
 
         When a ``MeasureContext`` is active (only ever set by ``python -m profiling
         measure``), this call is diverted to a sustained trend+telemetry capture
@@ -190,6 +193,8 @@ class Timer:
             duration_kwargs["clear_l2_bytes"] = clear_l2_bytes
         if copies is not None:
             duration_kwargs["copies"] = copies
+        if other_kernels_left_out is not None:
+            duration_kwargs["other_kernels_left_out"] = other_kernels_left_out
 
         if rep is not None:
             if rep <= 0:

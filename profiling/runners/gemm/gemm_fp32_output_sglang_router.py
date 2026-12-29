@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from profiling.db.args import DType
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
@@ -61,7 +62,8 @@ def profile_gemm_fp32_output_sglang_router(
         torch.cuda.synchronize()
         if first.dtype is not torch.float32:
             raise AssertionError(f"expected FP32 output, got {first.dtype}")
-        time_ms = Timer.cupti(launch, interval_union=True)
+        # At some shapes cuBLASLt fills a workspace first.
+        time_ms = Timer.cupti(launch, interval_union=True, copies=COUNT_COPIES)
         energy_j = Energy.perf(launch, warmup=5, per_iter_time_ms=time_ms)
     except torch.OutOfMemoryError as exc:
         raise OOMError(f"{_BACKEND} ran out of CUDA memory") from exc
