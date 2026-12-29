@@ -106,7 +106,9 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
             .is_some_and(|width| width <= max_batch_tokens),
         "speculative verify width must fit max_batch_tokens"
     );
-    let prefix_cache_logger = PrefixCacheLogger::open_opt(cost_log_dir.as_deref(), pool_tag, id);
+    let prefix_cache_logger = cost_log_dir
+        .as_deref()
+        .map(|dir| PrefixCacheLogger::open(dir, pool_tag, id));
     let num_partitions = model.num_attn_dp_groups().max(1) as usize;
     let num_attn_shards = model.num_attn_shards();
     let kv_cache_layout = model.kv_cache_layout();

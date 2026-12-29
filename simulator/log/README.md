@@ -10,22 +10,21 @@ parquet encode + ZSTD compression off the critical path.
 This is the practical, code-matching reference; the code is the ground truth.
 This README specifies the *tables* — the schemas, the two-tier (per-request
 vs. cost_log) split, the replay flow, and the split between the sim thread and the
-writer thread (also in the `session.rs` / `cost_logger.rs` headers).
+writer thread.
 
-## The threading model (both sessions share it)
+## The threading model (`stream.rs`, shared by every stream)
 
 ```
-sim thread                         bounded sync_channel (CHANNEL_CAP=64)        writer thread
+sim thread                         bounded sync_channel (64 chunks)            writer thread
   push Entry into Vec  ──fill──▶    [chunk] [chunk] ...  ──backpressure──▶   *_to_record_batch
-  at STREAM_FLUSH_ROWS (8192):                                              ArrowWriter::write
+  at ROWS_PER_CHUNK (8192):                                                 ArrowWriter::write
   send the chunk, swap a fresh Vec                                          (dict / RLE / stats / ZSTD-L3)
 ```
 
 The channel is **bounded**, so a slow writer applies backpressure instead of
 growing memory without limit (sized so a dense `request_state` snapshot — tens of
-chunks in one tick — queues without stalling the sim). `flush_all` (also `Drop`)
-sends the buffer tails, closes the channel, and joins the writer, propagating its
-first error. Files are created **lazily** on the first non-empty write, so a
+chunks in one tick — queues without stalling the sim). Dropping a stream sends
+the buffered rows, closes the channel and waits for the file. Files are created **lazily** on the first non-empty write, so a
 stream that never produces a row leaves no file behind.
 
 `cost_log` chunks are recycled instead of swapped for fresh ones: after converting
@@ -42,11 +41,11 @@ per row, not just per write: a kernel input logs totals over its query rows, not
 value per row (`DsaSparseIndexRemapKernelInput`). As a writer-side guard the writer still converts one chunk into as many
 record batches as keep each batch's `slot_input` under 1 GiB
 (`MAX_SLOT_INPUT_BYTES_PER_BATCH`).
-A `CostLogger` never stops the sim, but a failed writer deletes its partial
-parquet and leaves `cost_log/worker_<pool_tag>_<worker_id>.error`; `main` and
-timing-predict drop the workers, read those markers (`cost_log_failures`) and exit
-with an error, so a run can't succeed with an incomplete `cost_log`. Opening a
-stream first deletes the previous run's parquet and marker in that `log_dir`.
+A failed write never stops the sim, but a run can't succeed with incomplete logs:
+the stream deletes its partial parquet and leaves an `.error` marker in its place;
+`main` and timing-predict close every stream, read the markers (`log_failures`) and
+exit with an error. Opening a stream first deletes the previous run's parquet and
+marker in that `log_dir`; a `log_dir` that cannot be written panics there.
 
 ## Directory map
 
@@ -74,6 +73,8 @@ rows.rs           Per-table row types (RequestStateEntry, RequestSloEntry,
                   `*_to_record_batch` Arrow conversions + CostLogChunk.
 parquet_writer.rs StreamingParquetWriter: append RecordBatches to one file, lazy
                   create on first row, ZSTD-L3. The shared low-level writer.
+stream.rs         BackgroundWriter + RowStream: the writer thread, the bounded
+                  channel and the failure rule every stream below uses.
 session.rs        LoggerSession — the per-REQUEST streams (request_state +
                   request_slo). Opened by the L7 run loop.
 cost_logger.rs    CostLogger — the per-ITERATION cost_log stream, standalone so it

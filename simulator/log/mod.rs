@@ -1,10 +1,7 @@
 //! Cross-layer logging — Arrow schemas (`schemas`), the streaming parquet writer
 //! (`parquet_writer`), per-table row types + Arrow conversions (`rows`), and the
-//! `LoggerSession` row-buffer / flush / Drop lifecycle (`session`).
+//! background writer every stream uses (`stream`).
 //!
-//! Shape follows `ref/moesim-rs/src/logging/{parquet_writer.rs,mod.rs}`: each
-//! stream buffers rows and flushes a `RecordBatch` once it reaches
-//! `STREAM_FLUSH_ROWS`; `flush_all` (also on `Drop`) force-flushes and closes.
 //! L7 owns the per-request tables (`request_state` / `request_slo`), while L5
 //! workers own per-worker `cost_log` streams (via `CostLogger`) and per-worker
 //! KV observation streams (`KvSampler` plus `PrefixCacheLogger`), and the run's single shared
@@ -19,8 +16,9 @@ pub mod prefix_cache_logger;
 pub mod rows;
 pub mod schemas;
 pub mod session;
+mod stream;
 
-pub use cost_logger::{cost_log_failures, remove_stale_cost_artifacts, CostLogPolicy, CostLogger};
+pub use cost_logger::{remove_stale_cost_artifacts, CostLogPolicy, CostLogger};
 pub use kv_sampler::{KvSampler, KvSubmit};
 pub use network_logger::NetworkLogger;
 pub use parquet_writer::StreamingParquetWriter;
@@ -38,3 +36,4 @@ pub use schemas::{
     ALL_STREAMS,
 };
 pub use session::LoggerSession;
+pub use stream::log_failures;

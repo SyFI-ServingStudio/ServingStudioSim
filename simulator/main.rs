@@ -477,7 +477,7 @@ fn cmd_run(config: &Path) -> anyhow::Result<()> {
         log_dir,
         cfg.io().log_output_token_times,
         cfg.io().log_stage_transitions,
-    )?;
+    );
     // Run-level GPU facts sidecar (L7): written before the tick loop so the
     // analyzer can normalize per-GPU even if the run later fails.
     simulator::sim::report::write_run_meta(
@@ -496,9 +496,6 @@ fn cmd_run(config: &Path) -> anyhow::Result<()> {
     // coverage): one line per key, and `raw/lookup_warnings.json`.
     let lookup_warnings = kernel::lookup_warn::log_summary();
     kernel::lookup_warn::write_json(log_dir, &lookup_warnings)?;
-    // Dropping the flow drops every worker, which flushes and joins its
-    // `cost_log` writer; a writer that failed fails the run here instead of
-    // leaving an incomplete cost_log behind a successful exit.
     let cluster = Rc::clone(flow.cluster());
     drop(flow);
     if cluster
@@ -508,10 +505,13 @@ fn cmd_run(config: &Path) -> anyhow::Result<()> {
     {
         simulator::sim::report::write_kv_cache(log_dir, &cluster.borrow())?;
     }
-    let failures = simulator::log::cost_log_failures(log_dir)?;
+    // With the workers and the cluster gone every log stream is closed; one that
+    // failed fails the run here instead of hiding behind a successful exit.
+    drop(cluster);
+    let failures = simulator::log::log_failures(log_dir)?;
     anyhow::ensure!(
         failures.is_empty(),
-        "cost_log writer failed: {}",
+        "writing the logs failed: {}",
         failures.join("; ")
     );
     tracing::info!(

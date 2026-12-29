@@ -93,7 +93,9 @@ pub(super) fn chunked_prefill_parts<M: IterwiseUnifiedModel>(
     let max_batch_tokens = config
         .max_batch_tokens
         .expect("chunked-prefill worker requires max_batch_tokens");
-    let prefix_cache_logger = PrefixCacheLogger::open_opt(cost_log_dir.as_deref(), pool_tag, id);
+    let prefix_cache_logger = cost_log_dir
+        .as_deref()
+        .map(|dir| PrefixCacheLogger::open(dir, pool_tag, id));
     let num_partitions = model.num_attn_dp_groups().max(1) as usize;
     let kv_cache_layout = model.kv_cache_layout();
     let kv_accounting = resolve_kv_accounting(&kv_cache_layout, model.num_attn_shards(), config);

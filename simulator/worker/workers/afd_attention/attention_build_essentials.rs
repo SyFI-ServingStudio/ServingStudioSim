@@ -54,14 +54,12 @@ pub(super) fn prepare_attention_build_essentials<M: AttnLayerwiseModel>(
         0,
         KvPoolFacts::of(&kv_accounting, config.max_model_len),
     );
-    let sampler = KvSampler::open_opt(
-        cost_log_dir.as_deref(),
-        pool_tag,
-        id,
-        1,
-        config.kv_log_stride,
-    );
-    let prefix_cache_logger = PrefixCacheLogger::open_opt(cost_log_dir.as_deref(), pool_tag, id);
+    let sampler = cost_log_dir
+        .as_deref()
+        .map(|dir| KvSampler::open(dir, pool_tag, id, 1, config.kv_log_stride));
+    let prefix_cache_logger = cost_log_dir
+        .as_deref()
+        .map(|dir| PrefixCacheLogger::open(dir, pool_tag, id));
     let cost = CostBuffers::new(
         cost_log_dir,
         config.cost_log,

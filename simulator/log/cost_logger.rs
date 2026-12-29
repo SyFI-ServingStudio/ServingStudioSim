@@ -1,22 +1,15 @@
 //! `CostLogger` — an isolated per-iteration `cost_log` writer owned by a worker.
 //!
-//! Mirrors [`LoggerSession`](crate::log::session::LoggerSession)'s threading
-//! (sim thread buffers rows; a background thread encodes + ZSTD-compresses +
-//! writes the parquet), but stands alone so cost logging doesn't perturb the
-//! per-request streams or the run loop. The worker constructs one when a log dir
-//! is available, writes its matching `cost_manifest/worker_<pool>_<id>.json`
-//! sidecar once (slots + aggregation structure, for reproducing the total), then
-//! pushes a `CostLogEntry` per iteration.
-//!
-//! The sim never stops for a logging failure, but the run must not pass with a
-//! wrong `cost_log` either: a failed writer deletes its partial parquet and leaves
-//! `cost_log/worker_<pool>_<id>.error`, which the run driver turns into a failed
-//! run once the workers are dropped ([`cost_log_failures`]).
+//! Stands alone so cost logging doesn't perturb the per-request streams or the run
+//! loop. The worker constructs one when a log dir is available, writes its matching
+//! `cost_manifest/worker_<pool>_<id>.json` sidecar once (slots + aggregation
+//! structure, for reproducing the total), then pushes a `CostLogEntry` per
+//! iteration. The thread, the channel and what a failed write means are
+//! [`stream`](crate::log::stream)'s; this file owns the columnar chunk.
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
-use std::thread::JoinHandle;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
 use anyhow::{anyhow, Result};
 
@@ -26,6 +19,9 @@ use common::WorkerId;
 use crate::log::parquet_writer::{EncodeThreads, StreamingParquetWriter};
 use crate::log::rows::{cost_to_record_batches, CostLogChunk, CostLogEntry, GroupInputLog};
 use crate::log::schemas::cost_log_schema;
+use crate::log::stream::{
+    remove_file_if_present, remove_stream, worker_parquet, worker_stem, BackgroundWriter,
+};
 use kernel::{CostManifestDoc, LeafMetrics, SlotInput};
 use parquet::schema::types::ColumnPath;
 
@@ -200,51 +196,12 @@ fn write_stream(
     })
 }
 
-pub(crate) fn cost_artifact_stem(pool_tag: &str, worker_id: WorkerId) -> String {
-    assert!(
-        !pool_tag.contains('/') && !pool_tag.contains('\\'),
-        "pool_tag must be path-segment safe"
-    );
-    format!("worker_{}_{}", pool_tag, worker_id.0)
-}
-
-/// Extension of the marker a failed writer leaves beside where its parquet was.
-const FAILURE_MARKER_EXTENSION: &str = "error";
-
-/// The `cost_log` streams of the run in `log_dir` whose writer failed, as
-/// `"<stem>: <error>"`. Read after every worker has been dropped (which flushes
-/// and joins its writer); a non-empty list means the run's `cost_log` is
-/// incomplete and the run has failed.
-pub fn cost_log_failures(log_dir: &Path) -> Result<Vec<String>> {
-    let cost_dir = log_dir.join("raw").join("cost_log");
-    if !cost_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut failures = Vec::new();
-    for entry in std::fs::read_dir(&cost_dir)? {
-        let path = entry?.path();
-        if path
-            .extension()
-            .is_some_and(|ext| ext == FAILURE_MARKER_EXTENSION)
-        {
-            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-            let error = std::fs::read_to_string(&path)?;
-            failures.push(format!("{stem}: {}", error.trim()));
-        }
-    }
-    failures.sort();
-    Ok(failures)
-}
-
-fn remove_files_if_present(paths: &[&PathBuf]) -> std::io::Result<()> {
-    for path in paths {
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
+fn cost_manifest_path(log_dir: &Path, pool_tag: &str, worker_id: WorkerId) -> PathBuf {
+    let stem = worker_stem(pool_tag, worker_id);
+    log_dir
+        .join("raw")
+        .join("cost_manifest")
+        .join(format!("{stem}.json"))
 }
 
 /// Remove one worker's cost-log parquet, failure marker and manifest sidecar
@@ -256,29 +213,19 @@ pub fn remove_stale_cost_artifacts(
     pool_tag: &str,
     worker_id: WorkerId,
 ) -> std::io::Result<()> {
-    let raw = log_dir.join("raw");
-    let stem = cost_artifact_stem(pool_tag, worker_id);
-    remove_files_if_present(&[
-        &raw.join("cost_log").join(format!("{stem}.parquet")),
-        &raw.join("cost_log")
-            .join(format!("{stem}.{FAILURE_MARKER_EXTENSION}")),
-        &raw.join("cost_manifest").join(format!("{stem}.json")),
-    ])
+    remove_stream(&worker_parquet(log_dir, "cost_log", pool_tag, worker_id))?;
+    remove_file_if_present(&cost_manifest_path(log_dir, pool_tag, worker_id))
 }
 
 /// Sim-thread handle: buffers `CostLogEntry` rows and offloads encode/write to a
-/// background thread. `flush_all` (also `Drop`) sends the tail and joins.
+/// background thread. Dropping it sends the tail and closes the file.
 pub struct CostLogger {
-    tx: Option<SyncSender<CostLogChunk>>,
-    handle: Option<JoinHandle<Result<()>>>,
+    writer: BackgroundWriter<CostLogChunk>,
     buf: CostLogChunk,
     /// Converted chunks the writer handed back, emptied, for [`Self::send`] to
     /// refill ([`RECYCLE_CAP`]).
     recycled: Receiver<CostLogChunk>,
     pool_tag: &'static str,
-    /// This stream's parquet and the marker written in its place if the writer fails.
-    parquet_path: PathBuf,
-    failure_marker_path: PathBuf,
     /// Per-row flat-buffer sizes, learned from the first recorded row (all rows
     /// of one worker share the same compiled CostTree, so these are constant).
     /// Used to size a freshly-rotated chunk's buffers in [`Self::send`].
@@ -287,15 +234,9 @@ pub struct CostLogger {
     slot_inputs_per_row: usize,
     /// Rows that close a chunk ([`rows_per_chunk`] of the per-row sizes).
     chunk_rows: usize,
-    /// Set after the first backpressure warning, so a writer-bound run logs it once.
-    backpressure_warned: bool,
     /// The writer's column-encode threads, raised one at a time while the
     /// channel is full.
     encode_threads: EncodeThreads,
-    closed: bool,
-    /// Set once the writer has failed: later rows are dropped, since the stream's
-    /// file is already gone and the failure is on record.
-    failed: bool,
 }
 
 impl CostLogger {
@@ -303,11 +244,7 @@ impl CostLogger {
     /// file under a shared `cost_log/` directory) + spawn the writer thread, and
     /// write the matching [`CostManifest`] to
     /// `<log_dir>/raw/cost_manifest/worker_<pool_tag>_<id>.json`.
-    /// Per-worker files avoid a race: all workers ran `File::create` on one
-    /// shared `cost_log.parquet` and trampled each other's writes — only the
-    /// last worker's footer ever survived. The `pool_tag` disambiguates across
-    /// pools whose `WorkerId`s both restart at 0 (PD has prefill worker 0 *and*
-    /// decode worker 0). The manifest carries the ordered slots (positions map
+    /// The manifest carries the ordered slots (positions map
     /// to the parquet's `slot_*` lists) *and* the flattened aggregation nodes,
     /// so a consumer can reproduce `total_time_ms` from a row's per-slot
     /// breakdown for that specific `(pool_tag, worker_id)` stream. The manifest is
@@ -318,52 +255,31 @@ impl CostLogger {
         pool_tag: &'static str,
         worker_id: WorkerId,
         manifest: &CostManifestDoc,
-    ) -> Result<Self> {
-        let raw = log_dir.join("raw");
-        let cost_dir = raw.join("cost_log");
-        let manifest_dir = raw.join("cost_manifest");
-        std::fs::create_dir_all(&cost_dir)?;
-        std::fs::create_dir_all(&manifest_dir)?;
+    ) -> Self {
+        let manifest_path = cost_manifest_path(log_dir, pool_tag, worker_id);
+        write_manifest(&manifest_path, manifest)
+            .unwrap_or_else(|e| panic!("cannot write {}: {e:#}", manifest_path.display()));
 
-        let stem = cost_artifact_stem(pool_tag, worker_id);
-        std::fs::write(
-            manifest_dir.join(format!("{stem}.json")),
-            serde_json::to_vec_pretty(manifest)?,
-        )?;
-
-        let parquet_path = cost_dir.join(format!("{stem}.parquet"));
-        let failure_marker_path = cost_dir.join(format!("{stem}.{FAILURE_MARKER_EXTENSION}"));
-        // The parquet is created on the first write, so a file left by an earlier
-        // run in this log_dir would otherwise survive a run that fails before it.
-        remove_files_if_present(&[&parquet_path, &failure_marker_path])?;
+        let parquet_path = worker_parquet(log_dir, "cost_log", pool_tag, worker_id);
         let encode_threads = EncodeThreads::new(MAX_ENCODE_THREADS);
-        let writer = StreamingParquetWriter::new(parquet_path.clone(), cost_log_schema())
+        let parquet = StreamingParquetWriter::new(parquet_path.clone(), cost_log_schema())
             .with_column_dictionary_disabled(high_cardinality_slot_columns())
             .with_column_statistics_disabled(slot_list_columns())
             .with_encode_threads(encode_threads.handle());
-        let (tx, rx) = sync_channel::<CostLogChunk>(CHANNEL_CAP);
         let (recycle, recycled) = sync_channel::<CostLogChunk>(RECYCLE_CAP);
-        let handle = std::thread::Builder::new()
-            .name("vibesim-cost-logger".to_string())
-            .spawn(move || write_stream(rx, recycle, writer))?;
-
-        Ok(Self {
-            tx: Some(tx),
-            handle: Some(handle),
+        Self {
+            writer: BackgroundWriter::spawn(parquet_path, CHANNEL_CAP, move |rx| {
+                write_stream(rx, recycle, parquet)
+            }),
             buf: CostLogChunk::with_capacity(pool_tag, STREAM_FLUSH_ROWS, 0, 0, 0),
             recycled,
             pool_tag,
-            parquet_path,
-            failure_marker_path,
             groups_per_row: 0,
             slots_per_row: 0,
             slot_inputs_per_row: 0,
             chunk_rows: STREAM_FLUSH_ROWS,
-            backpressure_warned: false,
             encode_threads,
-            closed: false,
-            failed: false,
-        })
+        }
     }
 
     /// Buffer one cost-log row. The variable-length fields are appended into the
@@ -379,11 +295,7 @@ impl CostLogger {
         slots: &[LeafMetrics],
         groups: &mut Vec<GroupInputLog>,
         slot_inputs: &[SlotInput],
-    ) -> Result<()> {
-        if self.failed {
-            groups.clear();
-            return Ok(());
-        }
+    ) {
         let (group_len, slot_len, slot_input_len) = (groups.len(), slots.len(), slot_inputs.len());
         if self.slots_per_row == 0 && slot_len > 0 {
             self.groups_per_row = group_len;
@@ -421,17 +333,11 @@ impl CostLogger {
         self.buf.slot_inputs.extend_from_slice(slot_inputs);
         self.buf.entries.push(entry);
         if self.buf.len() >= self.chunk_rows {
-            if let Err(e) = self.send() {
-                return Err(self.fail(e));
-            }
+            self.send();
         }
-        Ok(())
     }
 
-    fn send(&mut self) -> Result<()> {
-        if self.buf.is_empty() {
-            return Ok(());
-        }
+    fn send(&mut self) {
         // Refill a chunk the writer has finished with (already cleared, its
         // capacity kept) before allocating a fresh one.
         let next = self.recycled.try_recv().unwrap_or_else(|_| {
@@ -444,104 +350,35 @@ impl CostLogger {
             )
         });
         let chunk = std::mem::replace(&mut self.buf, next);
-        let tx = self.tx.as_ref().expect("tx present until flush");
-        // `try_send` first so a full channel (writer behind) warns about
-        // backpressure before falling back to the blocking `send` that stalls the
-        // sim thread until the writer drains a slot. Mirrors `LoggerSession::send`.
-        let chunk = match tx.try_send(chunk) {
-            Ok(()) => return Ok(()),
-            Err(TrySendError::Full(chunk)) => {
-                // A full channel means the writer is behind: give it another
-                // column-encode thread before blocking the sim thread.
-                if let Some(threads) = self.encode_threads.grow() {
-                    tracing::debug!("cost-log writer behind: encoding on {threads} threads");
-                }
-                if !self.backpressure_warned {
-                    self.backpressure_warned = true;
-                    tracing::warn!(
-                        "cost-log channel full ({CHANNEL_CAP} chunks in flight): sim thread \
-                         blocking on cost-logger backpressure (warned once per stream)"
-                    );
-                }
-                chunk
+        if let Some(chunk) = self.writer.try_send(chunk) {
+            // The writer is behind: give it another column-encode thread before
+            // blocking the sim thread.
+            if let Some(threads) = self.encode_threads.grow() {
+                tracing::debug!("cost-log writer behind: encoding on {threads} threads");
             }
-            Err(TrySendError::Disconnected(_)) => {
-                return Err(self
-                    .join_writer()
-                    .err()
-                    .unwrap_or_else(|| anyhow!("cost-logger writer thread disconnected")))
-            }
-        };
-        match self.tx.as_ref().expect("tx present").send(chunk) {
-            Ok(()) => Ok(()),
-            Err(_) => Err(self
-                .join_writer()
-                .err()
-                .unwrap_or_else(|| anyhow!("cost-logger writer thread disconnected"))),
-        }
-    }
-
-    fn join_writer(&mut self) -> Result<()> {
-        drop(self.tx.take());
-        match self.handle.take() {
-            Some(h) => h.join().map_err(|payload| {
-                let message = payload
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_default();
-                anyhow!("cost-logger writer thread panicked: {message}")
-            })?,
-            None => Ok(()),
-        }
-    }
-
-    /// Record a writer failure: stop the writer, delete the partial parquet (it
-    /// has no footer, or holds only a prefix of the rows), and leave the marker
-    /// [`cost_log_failures`] reports. Returns `error` for the caller to propagate.
-    fn fail(&mut self, error: anyhow::Error) -> anyhow::Error {
-        self.failed = true;
-        // Already joined when the error came from the writer itself.
-        let _ = self.join_writer();
-        self.buf = CostLogChunk::with_capacity(self.pool_tag, 0, 0, 0, 0);
-        let _ = std::fs::remove_file(&self.parquet_path);
-        if let Err(e) = std::fs::write(&self.failure_marker_path, format!("{error:#}\n")) {
-            tracing::error!(
-                "cost_log writer failed ({error:#}) and its marker could not be written: {e}"
-            );
-        }
-        tracing::error!(
-            "cost_log {} failed, file removed: {error:#}",
-            self.parquet_path.display()
-        );
-        error
-    }
-
-    /// Flush the buffer tail, close the channel, and join the writer. Idempotent.
-    pub fn flush_all(&mut self) -> Result<()> {
-        if self.closed {
-            return Ok(());
-        }
-        self.closed = true;
-        if self.failed {
-            return Ok(());
-        }
-        match self.send().and_then(|()| self.join_writer()) {
-            Ok(()) => Ok(()),
-            Err(e) => Err(self.fail(e)),
+            self.writer.send_blocking(chunk);
         }
     }
 }
 
 impl Drop for CostLogger {
     fn drop(&mut self) {
-        let _ = self.flush_all();
+        if !self.buf.is_empty() {
+            self.send();
+        }
     }
+}
+
+fn write_manifest(path: &Path, manifest: &CostManifestDoc) -> Result<()> {
+    std::fs::create_dir_all(path.parent().expect("a manifest has a directory"))?;
+    std::fs::write(path, serde_json::to_vec_pretty(manifest)?)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log::log_failures;
 
     use std::fs::File;
 
@@ -857,7 +694,7 @@ mod tests {
             &CostNode::Leaf(0),
         );
         let doc = CostManifestDoc::single("iter", manifest);
-        let mut logger = CostLogger::open(dir.path(), "main", WorkerId(0), &doc).unwrap();
+        let mut logger = CostLogger::open(dir.path(), "main", WorkerId(0), &doc);
         for iter_id in 0..64u64 {
             let entry = CostLogEntry {
                 worker_id: 0,
@@ -885,11 +722,9 @@ mod tests {
             }];
             let mut groups = Vec::new();
             let slot_inputs = vec![SingleGemmKernelInput { m: 1 }.into()];
-            logger
-                .record(entry, &slots, &mut groups, &slot_inputs)
-                .unwrap();
+            logger.record(entry, &slots, &mut groups, &slot_inputs);
         }
-        logger.flush_all().unwrap();
+        drop(logger);
 
         let path = dir.path().join("raw/cost_log/worker_main_0.parquet");
         let metadata = ParquetRecordBatchReaderBuilder::try_new(File::open(&path).unwrap())
@@ -961,7 +796,7 @@ mod tests {
         );
 
         let doc = CostManifestDoc::single("iter", manifest);
-        let mut logger = CostLogger::open(dir.path(), "decode", WorkerId(7), &doc).unwrap();
+        let mut logger = CostLogger::open(dir.path(), "decode", WorkerId(7), &doc);
         let entry = CostLogEntry {
             worker_id: 7,
             iter_id: 3,
@@ -988,10 +823,8 @@ mod tests {
         }];
         let mut groups = Vec::new();
         let slot_inputs = Vec::new();
-        logger
-            .record(entry, &slots, &mut groups, &slot_inputs)
-            .unwrap();
-        logger.flush_all().unwrap();
+        logger.record(entry, &slots, &mut groups, &slot_inputs);
+        drop(logger);
 
         let manifest_path = dir.path().join("raw/cost_manifest/worker_decode_7.json");
         assert!(manifest_path.exists());
@@ -1040,7 +873,7 @@ mod tests {
         )
     }
 
-    fn record_rows(logger: &mut CostLogger, rows: u64) -> Result<()> {
+    fn record_rows(logger: &mut CostLogger, rows: u64) {
         let slots = vec![LeafMetrics {
             m: Metrics4 {
                 time_ms: 1.0,
@@ -1066,9 +899,8 @@ mod tests {
                 slot_len: 0,
                 slot_input_len: 0,
             };
-            logger.record(entry, &slots, &mut Vec::new(), &[])?;
+            logger.record(entry, &slots, &mut Vec::new(), &[]);
         }
-        Ok(())
     }
 
     /// Catches a chunk sized by row count alone: a wide row (GLM-5.3 EP64,
@@ -1089,10 +921,9 @@ mod tests {
     #[test]
     fn the_writer_hands_converted_chunks_back_for_reuse() {
         let dir = tempdir().unwrap();
-        let mut logger =
-            CostLogger::open(dir.path(), "main", WorkerId(0), &one_slot_doc()).unwrap();
+        let mut logger = CostLogger::open(dir.path(), "main", WorkerId(0), &one_slot_doc());
         let rows = STREAM_FLUSH_ROWS as u64;
-        record_rows(&mut logger, rows).unwrap();
+        record_rows(&mut logger, rows);
         let returned = logger
             .recycled
             .recv_timeout(std::time::Duration::from_secs(30))
@@ -1101,8 +932,7 @@ mod tests {
         assert!(returned.entries.capacity() >= STREAM_FLUSH_ROWS);
         assert!(returned.slot_times.capacity() >= STREAM_FLUSH_ROWS);
         drop(returned);
-        record_rows(&mut logger, 3 * rows + 5).unwrap();
-        logger.flush_all().unwrap();
+        record_rows(&mut logger, 3 * rows + 5);
         drop(logger);
 
         let file = File::open(dir.path().join("raw/cost_log/worker_main_0.parquet")).unwrap();
@@ -1114,44 +944,19 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_writer_leaves_a_marker_and_no_parquet() {
+    fn a_failed_encode_reaches_the_run_driver() {
         let dir = tempdir().unwrap();
-        let mut logger =
-            CostLogger::open(dir.path(), "main", WorkerId(0), &one_slot_doc()).unwrap();
+        let mut logger = CostLogger::open(dir.path(), "main", WorkerId(0), &one_slot_doc());
         // A directory where the parquet goes: the writer's first `File::create` fails.
-        let parquet_path = dir.path().join("raw/cost_log/worker_main_0.parquet");
-        std::fs::create_dir(&parquet_path).unwrap();
-        record_rows(&mut logger, 3).unwrap();
-
-        let error = logger.flush_all().unwrap_err();
-        // Later rows and flushes are no-ops: the failure is already on record.
-        record_rows(&mut logger, STREAM_FLUSH_ROWS as u64 + 1).unwrap();
-        logger.flush_all().unwrap();
+        std::fs::create_dir(dir.path().join("raw/cost_log/worker_main_0.parquet")).unwrap();
+        record_rows(&mut logger, STREAM_FLUSH_ROWS as u64 + 1);
         drop(logger);
 
-        let failures = cost_log_failures(dir.path()).unwrap();
+        let failures = log_failures(dir.path()).unwrap();
         assert_eq!(failures.len(), 1, "{failures:?}");
-        assert!(failures[0].starts_with("worker_main_0: "), "{failures:?}");
         assert!(
-            failures[0].contains(&format!("{error:#}")),
-            "{failures:?} vs {error:#}"
+            failures[0].starts_with("cost_log/worker_main_0: "),
+            "{failures:?}"
         );
-    }
-
-    #[test]
-    fn opening_a_stream_removes_the_previous_runs_files() {
-        let dir = tempdir().unwrap();
-        let cost_dir = dir.path().join("raw/cost_log");
-        std::fs::create_dir_all(&cost_dir).unwrap();
-        std::fs::write(cost_dir.join("worker_main_0.parquet"), b"stale").unwrap();
-        std::fs::write(cost_dir.join("worker_main_0.error"), b"stale").unwrap();
-
-        // A run whose worker never records a row writes no parquet at all.
-        let mut logger =
-            CostLogger::open(dir.path(), "main", WorkerId(0), &one_slot_doc()).unwrap();
-        logger.flush_all().unwrap();
-
-        assert!(!cost_dir.join("worker_main_0.parquet").exists());
-        assert!(cost_log_failures(dir.path()).unwrap().is_empty());
     }
 }

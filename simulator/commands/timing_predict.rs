@@ -525,10 +525,10 @@ pub fn run_timing_predict(
     let lookup_warnings = kernel::lookup_warn::log_summary();
     kernel::lookup_warn::write_json(&cfg.log_dir, &lookup_warnings)?;
     // Each `run_*_cases` dropped its `CostBuffers`, flushing and joining the writer.
-    let failures = crate::log::cost_log_failures(&cfg.log_dir)?;
+    let failures = crate::log::log_failures(&cfg.log_dir)?;
     ensure!(
         failures.is_empty(),
-        "cost_log writer failed: {}",
+        "writing the logs failed: {}",
         failures.join("; ")
     );
 

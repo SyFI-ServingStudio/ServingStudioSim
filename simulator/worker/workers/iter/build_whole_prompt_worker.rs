@@ -30,7 +30,9 @@ pub(crate) fn build_whole_prompt_worker<M: IterwiseUnifiedModel>(
     gpu_name: &str,
     cluster: SharedGpuCluster,
 ) -> WholePromptWorker<M> {
-    let prefix_cache_logger = PrefixCacheLogger::open_opt(cost_log_dir.as_deref(), pool_tag, id);
+    let prefix_cache_logger = cost_log_dir
+        .as_deref()
+        .map(|dir| PrefixCacheLogger::open(dir, pool_tag, id));
     let num_partitions = model.num_attn_dp_groups().max(1) as usize;
     let kv_accounting =
         resolve_kv_accounting(&model.kv_cache_layout(), model.num_attn_shards(), &config);

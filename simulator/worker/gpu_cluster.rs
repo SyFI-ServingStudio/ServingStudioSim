@@ -759,14 +759,9 @@ impl GpuCluster {
     /// Attach the `gpu_cluster` log writer for this run, opening
     /// `<log_dir>/raw/gpu_cluster.parquet`. Called by the flow after building the
     /// cluster (PD / AFD) when `cfg.io.log_dir` is set; every subsequent transfer
-    /// then records its rows when it lands. A
-    /// failed open is logged and left as `None` (transfer timing still runs; only
-    /// the log is absent) so a logging problem never aborts the sim.
+    /// then records its rows when it lands.
     pub fn attach_logger(&mut self, log_dir: &Path) {
-        match NetworkLogger::open(log_dir) {
-            Ok(l) => self.logger = Some(l),
-            Err(e) => tracing::warn!("failed to open gpu_cluster log: {e:#}"),
-        }
+        self.logger = Some(NetworkLogger::open(log_dir));
     }
 
     /// Register `n` contiguous-id GPUs owned by `(pool, worker_id)`, all sharing
@@ -1273,8 +1268,7 @@ impl GpuCluster {
         Time::from_ms((link_time.as_ms() - self.hop_latency(hop).as_ms()).max(0.0))
     }
 
-    /// One `gpu_cluster` row per endpoint pair of a landed flow. A logging
-    /// failure warns but never aborts the run.
+    /// One `gpu_cluster` row per endpoint pair of a landed flow.
     fn log(&mut self, record: &FlowRecord, work_end: Time, landed: Time) {
         let Some(logger) = self.logger.as_mut() else {
             return;
@@ -1300,9 +1294,7 @@ impl GpuCluster {
                 fabric,
                 solo_ms: record.solo.as_ms(),
             };
-            if let Err(e) = logger.record(entry) {
-                tracing::warn!("gpu_cluster log record failed: {e:#}");
-            }
+            logger.record(entry);
         }
     }
 

@@ -72,7 +72,9 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
     let gpus = stage_model.gpus_per_replica();
     let partitions = usize::from(stage_model.num_attn_dp_groups().max(1));
     let attn_shards = stage_model.num_attn_shards();
-    let prefix_cache_logger = PrefixCacheLogger::open_opt(cost_log_dir.as_deref(), pool_tag, id);
+    let prefix_cache_logger = cost_log_dir
+        .as_deref()
+        .map(|dir| PrefixCacheLogger::open(dir, pool_tag, id));
     let kv_accounting = resolve_kv_accounting(kv_cache_layout, attn_shards, &config);
     let chunk_end_quantum = prefill_chunk_end_quantum(&kv_accounting, &config);
     tracing::info!(

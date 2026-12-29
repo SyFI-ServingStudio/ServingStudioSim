@@ -1511,8 +1511,7 @@ mod tests {
     #[test]
     fn tier_changes_are_logged_beside_hbm_and_reported_when_the_store_drops() {
         let log_directory = tempdir().unwrap();
-        let logger =
-            PrefixCacheLogger::open(log_directory.path(), "main", common::WorkerId(0)).unwrap();
+        let logger = PrefixCacheLogger::open(log_directory.path(), "main", common::WorkerId(0));
         let reports = SharedTiersReports::default();
         let mut kv_store = KvCacheStore::new(
             1,
@@ -1753,7 +1752,7 @@ mod tests {
     fn direct_reservation_logs_active_kv_pressure_eviction() {
         let log_directory = tempdir().unwrap();
         let prefix_cache_logger =
-            PrefixCacheLogger::open(log_directory.path(), "main", common::WorkerId(0)).unwrap();
+            PrefixCacheLogger::open(log_directory.path(), "main", common::WorkerId(0));
         let mut kv_store = KvCacheStore::new(
             1,
             KvAccounting::tokens_for_test(100),
@@ -1868,7 +1867,7 @@ mod tests {
     fn pinned_prefix_is_reserved_with_the_request_and_released_without_retention() {
         let log_directory = tempdir().unwrap();
         let prefix_cache_logger =
-            PrefixCacheLogger::open(log_directory.path(), "main", common::WorkerId(0)).unwrap();
+            PrefixCacheLogger::open(log_directory.path(), "main", common::WorkerId(0));
         let mut kv_store = KvCacheStore::new(
             1,
             KvAccounting::tokens_for_test(400),

@@ -152,16 +152,9 @@ impl CostBuffers {
                 tracing::warn!("cost_log off: failed to remove an earlier run's files: {e}");
             }
         }
-        let logger = match log_dir.filter(|_| policy.writes()) {
-            Some(dir) => match CostLogger::open(&dir, pool_tag, worker_id, manifest) {
-                Ok(logger) => Some(logger),
-                Err(e) => {
-                    tracing::warn!("cost_log disabled: failed to open writer: {e}");
-                    None
-                }
-            },
-            None => None,
-        };
+        let logger = log_dir
+            .filter(|_| policy.writes())
+            .map(|dir| CostLogger::open(&dir, pool_tag, worker_id, manifest));
         Self {
             slots: Vec::new(),
             scratch: Vec::new(),
@@ -319,11 +312,7 @@ impl CostBuffers {
                         slot_len: 0,
                         slot_input_len: 0,
                     };
-                    if let Err(e) =
-                        logger.record(entry, &snap.slots, &mut self.groups, &snap.slot_inputs)
-                    {
-                        tracing::warn!("cost_log record failed: {e}");
-                    }
+                    logger.record(entry, &snap.slots, &mut self.groups, &snap.slot_inputs);
                 }
                 return wall_time(&agg, multiplier);
             }
@@ -367,9 +356,7 @@ impl CostBuffers {
                 slot_len: 0,
                 slot_input_len: 0,
             };
-            if let Err(e) = logger.record(entry, &self.slots, &mut self.groups, &self.slot_inputs) {
-                tracing::warn!("cost_log record failed: {e}");
-            }
+            logger.record(entry, &self.slots, &mut self.groups, &self.slot_inputs);
         }
         // Memoize for future hits (`key_scratch` still holds this call's key, untouched
         // by eval/record). With no logger, hits emit no row, so keep just `agg` (empty
@@ -1208,8 +1195,6 @@ mod tests {
             assert!(!path.exists(), "{path:?} survived");
         }
         assert!(other.exists());
-        assert!(crate::log::cost_log_failures(dir.path())
-            .unwrap()
-            .is_empty());
+        assert!(crate::log::log_failures(dir.path()).unwrap().is_empty());
     }
 }

@@ -189,7 +189,7 @@ pub fn run_sim(
             let OrchAction::Complete { req } = action;
             frontend.record_completion(req, clock);
             let s = store.borrow();
-            logger.record_request_slo(slo_entry(req, clock, &s[req]))?;
+            logger.record_request_slo(slo_entry(req, clock, &s[req]));
         }
 
         // 2b. Periodic `request_state` snapshot — one AGGREGATE row per tick over
@@ -202,7 +202,7 @@ pub fn run_sim(
         //     trace, this is one row, not ~150k.
         if snapshot.fire() {
             let s = store.borrow();
-            logger.record_request_state(state_agg(&s, clock))?;
+            logger.record_request_state(state_agg(&s, clock));
             last_state_clock = Some(clock);
         }
 
@@ -255,7 +255,7 @@ pub fn run_sim(
     };
 
     finalize(store, logger, clock, last_state_clock)?;
-    logger.flush_all()?;
+    logger.close();
 
     // End-of-run summary: finished count, then prefill / decode / total token
     // counts each with their own throughput, then sim + wall time. Built into a
@@ -391,11 +391,11 @@ fn finalize(
     let s = store.borrow();
     let census_already_written = last_state_clock == Some(clock);
     if !census_already_written {
-        logger.record_request_state(state_agg(&s, clock))?;
+        logger.record_request_state(state_agg(&s, clock));
     }
     for (id, rec) in s.iter_arrived() {
         if !rec.lifecycle.completed {
-            logger.record_request_slo(slo_entry(id, clock, rec))?;
+            logger.record_request_slo(slo_entry(id, clock, rec));
         }
     }
     Ok(())
@@ -605,7 +605,7 @@ mod tests {
             CapacityLimit::unlimited(),
         )
         .unwrap();
-        let mut logger = LoggerSession::open(dir.path(), true, false).unwrap();
+        let mut logger = LoggerSession::open(dir.path(), true, false);
 
         let summary = run_sim(
             &mut flow,
@@ -672,7 +672,7 @@ mod tests {
             cap,
         )
         .unwrap();
-        let mut logger = LoggerSession::open(dir.path(), false, false).unwrap();
+        let mut logger = LoggerSession::open(dir.path(), false, false);
         let cfg = TickCfg::new(1000.0, true, 10_000);
         run_sim(&mut flow, &store, &mut frontend, &mut logger, &cfg)
             .unwrap()
@@ -737,7 +737,7 @@ mod tests {
             CapacityLimit::unlimited(),
         )
         .unwrap();
-        let mut logger = LoggerSession::open(dir.path(), true, false).unwrap();
+        let mut logger = LoggerSession::open(dir.path(), true, false);
 
         let summary = run_sim(
             &mut flow,
@@ -804,7 +804,7 @@ mod tests {
             CapacityLimit::unlimited(),
         )
         .unwrap();
-        let mut logger = LoggerSession::open(dir.path(), false, false).unwrap();
+        let mut logger = LoggerSession::open(dir.path(), false, false);
 
         let summary = run_sim(
             &mut flow,
@@ -856,9 +856,9 @@ mod tests {
         }
         assert_eq!(store.borrow().num_admitted(), 0);
 
-        let mut logger = LoggerSession::open(dir.path(), false, true).unwrap();
+        let mut logger = LoggerSession::open(dir.path(), false, true);
         finalize(&store, &mut logger, Time::from_ms(10.0), None).unwrap();
-        logger.flush_all().unwrap();
+        logger.close();
 
         let slo_path = dir.path().join("raw/request_slo.parquet");
         let batch =

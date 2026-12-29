@@ -334,13 +334,9 @@ pub(super) fn prepare_iter_build_essentials(
         }
     }
 
-    let sampler = KvSampler::open_opt(
-        cost_log_dir.as_deref(),
-        pool_tag,
-        id,
-        num_partitions,
-        config.kv_log_stride,
-    );
+    let sampler = cost_log_dir
+        .as_deref()
+        .map(|dir| KvSampler::open(dir, pool_tag, id, num_partitions, config.kv_log_stride));
     // Every iter-family worker evaluates one whole iteration, so its manifest is
     // the degenerate single-`iter` document.
     let cost = CostBuffers::new(
