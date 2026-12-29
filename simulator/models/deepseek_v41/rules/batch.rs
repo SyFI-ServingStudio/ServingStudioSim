@@ -18,7 +18,7 @@ use crate::rules::data_parallel::{DpStep, normalize_ranks};
 use crate::rules::deepinfer_dflash::normalize_dp_dspark_input;
 use crate::rules::dspark::{PlumbingShape, normalize_dspark_input};
 use crate::rules::vllm::{
-    BoundedReplay, DeepseekV41CudaGraphs, DeepseekV41Step, LayerInput, NormalizedInput, group_back_pairs, normalize_step, MAX_NUM_SEQS,
+    BoundedReplay, DeepseekV41AttentionInput, DeepseekV41CudaGraphs, DeepseekV41Step, LayerInput, NormalizedInput, group_back_pairs, normalize_step, MAX_NUM_SEQS,
 };
 use language::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 
@@ -251,10 +251,7 @@ impl BatchRules {
         let pairs = &attention.prefill_query_context_pairs;
         let live_decode_rows = attention.decode_kv_lens.len() as u32;
         let prefill_rows: u32 = pairs.iter().map(|&(query, _)| query).sum();
-        let stored = |ratio: u32| {
-            pairs.iter().map(|&(query, context)| (context / ratio - (context - query) / ratio).max(1)).sum::<u32>()
-                + attention.decode_kv_lens.iter().filter(|&&kv| kv % ratio == 0).count() as u32
-        };
+        let stored = |ratio: u32| stored_key_count(attention, ratio);
         let loaded = |ratio: u32| pairs.iter().map(|&(_, context)| (context / ratio).max(1)).sum::<u32>();
         let decode_segment_rows = if live_decode_rows == 0 { 0 } else { layer.rows.saturating_sub(prefill_rows) };
         IterationBatch {
@@ -289,8 +286,30 @@ impl BatchRules {
     }
 }
 
+/// Keys written this step: one when the last of its `ratio` tokens is written. A decode row writes position kv, so it completes a key at
+/// (kv + 1) % ratio == 0 (DeepInfer `compress_and_update_state_decode`: `abs_pos % compress_ratio == compress_ratio - 1`).
+fn stored_key_count(attention: &DeepseekV41AttentionInput, ratio: u32) -> u32 {
+    attention.prefill_query_context_pairs.iter().map(|&(query, context)| (context / ratio - (context - query) / ratio).max(1)).sum::<u32>()
+        + attention.decode_kv_lens.iter().filter(|&&kv| (kv + 1) % ratio == 0).count() as u32
+}
+
 /// Joins the ranks' batches; the group runs when any rank has rows.
 pub fn over_ranks(ranks: Vec<IterationBatch>) -> IterationBatch {
     let runs = ranks.iter().any(|rank| rank.flag(RUNS));
     IterationBatch::from_rank_batches(ranks).with_flag(RUNS, runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Positions 6 and 7: at ratio 2 only position 7 completes a key, the pair (6, 7). A prefill of positions 0..=6 completes three.
+    #[test]
+    fn a_decode_row_stores_a_key_when_it_writes_the_last_of_its_tokens() {
+        let decode = |kv| DeepseekV41AttentionInput { decode_kv_lens: vec![kv], ..Default::default() };
+        assert_eq!((stored_key_count(&decode(6), 2), stored_key_count(&decode(7), 2)), (0, 1));
+        assert_eq!((stored_key_count(&decode(6), 1), stored_key_count(&decode(7), 1)), (1, 1));
+        let prefill = DeepseekV41AttentionInput { prefill_query_context_pairs: vec![(7, 7)], ..Default::default() };
+        assert_eq!(stored_key_count(&prefill, 2), 3);
+    }
 }
