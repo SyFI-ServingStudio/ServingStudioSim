@@ -12,7 +12,7 @@ use crate::config::{PleTableResidency, Qwen4ExpCacheDtype, Qwen4ExpModelCfg};
 use crate::config::{Qwen4ExpDemand, Qwen4ExpVllmParallel};
 use kernel::expert_demand::ExpertDemand;
 use kernel::routing::RoutingDistribution;
-use kernel::{CostNode, CoverageFlags, PerfApiBridge};
+use kernel::{CostNode, CostTree, CoverageFlags, PerfApiBridge};
 use language::batch::BatchStep;
 use model_testing::test_support::{call_configs, call_inputs, call_ran, config_file, contexts, hub_file, missing_profile_rows, Evaluated};
 
@@ -246,22 +246,14 @@ fn clipped_verifies_are_classed_per_mixer() {
     assert_eq!((endpoints.token_count, endpoints.request_count, endpoints.replays_full_graph), (4, 4, true));
 }
 
-/// The shared experts run beside the routed ones up to 256 rows and after them above. vLLM fork: envs.py:299
-/// `VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD` = 256, compared with the padded rows in runner/shared_experts.py:104-116.
-#[test]
-fn shared_experts_leave_the_aux_stream_past_256_rows() {
-    // Without captured graphs no step is padded.
-    let deployment = Deployment::variant("no CUDA graph", |deployment| deployment.parallel.cudagraph_capture_sizes.clear());
-    let model = deployment.build(false, &PerfApiBridge::structure_only().answering_misses());
-    let tree = model.forward_program().tree().clone();
-    // The shared-expert slots, on the aux stream (under a `Parallel` node) and off it.
+/// The slots with `part` in their name, on the aux stream (under a `Parallel` node) and off it.
+fn slots_by_stream(tree: &CostTree, part: &str) -> (BTreeSet<usize>, BTreeSet<usize>) {
     let (mut concurrent, mut serial) = (BTreeSet::new(), BTreeSet::new());
     let mut nodes = vec![(&tree.root, false)];
     while let Some((node, on_stream)) = nodes.pop() {
         match node {
             CostNode::Leaf(slot) => {
-                let name = &tree.slots[*slot].name;
-                if name.contains(".moe.shared.") {
+                if tree.slots[*slot].name.contains(part) {
                     if on_stream { &mut concurrent } else { &mut serial }.insert(*slot);
                 }
             }
@@ -270,6 +262,18 @@ fn shared_experts_leave_the_aux_stream_past_256_rows() {
             CostNode::Scale { child, .. } | CostNode::Labeled { child, .. } => nodes.push((child, on_stream)),
         }
     }
+    (concurrent, serial)
+}
+
+/// The shared experts run beside the routed ones up to 256 rows and after them above. vLLM fork: envs.py:299
+/// `VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD` = 256, compared with the padded rows in runner/shared_experts.py:104-116.
+#[test]
+fn shared_experts_leave_the_aux_stream_past_256_rows() {
+    // Without captured graphs no step is padded.
+    let deployment = Deployment::variant("no CUDA graph", |deployment| deployment.parallel.cudagraph_capture_sizes.clear());
+    let model = deployment.build(false, &PerfApiBridge::structure_only().answering_misses());
+    let tree = model.forward_program().tree().clone();
+    let (concurrent, serial) = slots_by_stream(&tree, ".moe.shared.");
     assert!(!concurrent.is_empty() && concurrent.len() == serial.len(), "{concurrent:?} {serial:?}");
     for rows in [1, 256, 257, 8192] {
         let batch = step(3, &[(0, rows)], vec![]);
@@ -288,6 +292,22 @@ fn shared_experts_leave_the_aux_stream_past_256_rows() {
             }
         }
         assert!(slots_at_all_rows > 0, "{rows} rows");
+    }
+}
+
+/// vLLM 0.36.0 `overlap_ba_proj` (layers/mamba/gdn/qwen_gdn_linear_attn.py): the beta/gate projection overlaps the larger projection
+/// only in a captured graph, and only up to 256 padded rows.
+#[test]
+fn beta_gate_projection_overlaps_only_in_small_captured_graphs() {
+    for (has_graphs, rows, overlaps) in [(true, 4, true), (true, 256, true), (true, 257, false), (false, 4, false)] {
+        let deployment = Deployment::variant("beta/gate overlap", |deployment| if !has_graphs { deployment.parallel.cudagraph_capture_sizes.clear() });
+        let model = deployment.build(false, &PerfApiBridge::structure_only().answering_misses());
+        let tree = model.forward_program().tree().clone();
+        let (concurrent, serial) = slots_by_stream(&tree, "gdn.ba_proj");
+        assert!(!concurrent.is_empty() && concurrent.len() == serial.len(), "{concurrent:?} {serial:?}");
+        let evaluated = Evaluated::new(tree, |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(&step(3, &[(0, rows)], vec![]), slots, scratch, inputs));
+        let ran = |slot: &usize| evaluated.slots[*slot].coverage.contains(CoverageFlags::NO_COVERAGE);
+        assert!(concurrent.iter().all(|slot| ran(slot) == overlaps) && serial.iter().all(|slot| ran(slot) != overlaps), "{rows} rows, graphs: {has_graphs}");
     }
 }
 

@@ -9,18 +9,19 @@ use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{
     BlockSparseGqaPrefillSpec, DsaTopkPrefillSpec, ElementwiseSpec, EmbeddingRowGatherSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec,
     GdnChunkDeltaRuleSpec, GdnGatedRmsNormSpec, GdnPrefillConvPrepSpec, GdnRecurrentDecodeGatedNormSpec, GdnRecurrentDecodeSpec, GroupedRmsNormSpec, HcCombineNormSpec,
-    HcCombineSpec, HcDownSiluSpec, HcUpGateMixSpec, IndexedRowCopySpec, Nvfp4FusedMoeSpec, Nvfp4QuantSpec, PleGateSpec, PleNgramIdsSpec, PleShortConvSpec, PairedRmsNormSpec, ScaledSiluSpec,
+    HcCombineSpec, HcDownSiluSpec, HcUpGateMixSpec, IndexedRowCopySpec, Nvfp4FusedMoeSpec, Nvfp4QuantSpec, PleGateSpec, PleNgramIdsSpec, PleShortConvSpec, PairedRmsNormSpec, RecurrentStateCopySpec, ScaledSiluSpec,
     SiluAndMulSpec, SingleGemmSpec, SparseAttentionPrepareSpec, SparseGqaPagedAttentionSpec, SparseIndexerLogitsDecodeSpec, SparseIndexerLogitsPrefillSpec,
-    SparseIndexerTopkSpec,
+    SparseIndexerTopkSpec, SpeculativeRejectionSampleSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics, PerfApiBridge, SlotInput};
 use language::batch::{IterationBatch, RowCountSource};
 use language::compile::{CompiledProgram, LayerFolding};
 use language::dsl::{self, program, Extent, Tensor};
 use model_shared::iterwise::sorted_capture_sizes;
-use op::{self, GemmOutput, PendingCombine, RowCopyOutput, RowGatherTable};
+use op::{self, GemmOutput, PendingCombine, RecurrentStateBytes, RowCopyOutput, RowGatherTable};
 
-use super::batch::{greedy_target, BatchRules, ENDPOINTS, GDN, LOGITS_ROWS, STREAM_ROWS};
+use super::batch::{greedy_target, BatchRules, ENDPOINTS, GDN, LOGITS_ROWS, STATE_COPY_REQUESTS, STREAM_ROWS};
+use super::input_build;
 use super::gdn::{supports_fused_verify, GatedDeltaNet};
 use super::moe::{ExpertPrecision, MoeBlock};
 use super::qsa::SparseAttention;
@@ -28,8 +29,6 @@ use super::residual::{HyperConnection, NgramEmbedding, ResidualStreams};
 use super::{linear_weight, ACTIVATION};
 
 const MODEL_KIND: &str = "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative";
-const INT32_BYTES: u32 = 4;
-const INT64_BYTES: u32 = 8;
 
 /// Default candidate backends of every kernel.
 fn backend_defaults(model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmParallel) -> BackendDefaults {
@@ -55,6 +54,8 @@ fn backend_defaults(model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmParallel) -
         .kind::<GdnRecurrentDecodeSpec>(&["vllm_triton_sigmoid_gating"])
         .kind::<GdnRecurrentDecodeGatedNormSpec>(CUDA)
         .kind::<GdnGatedRmsNormSpec>(TRITON)
+        .kind::<SpeculativeRejectionSampleSpec>(TRITON)
+        .kind::<RecurrentStateCopySpec>(TRITON)
         .kind::<IndexedRowCopySpec>(EAGER_TORCH)
         .kind::<SparseAttentionPrepareSpec>(TRITON)
         .kind::<SparseIndexerLogitsDecodeSpec>(TRITON)
@@ -77,10 +78,6 @@ fn backend_defaults(model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmParallel) -
     }
     for call in strided_copies {
         defaults = defaults.call(call, &["torch_strided_copy_vllm"]);
-    }
-    // Sampling and input preparation are Triton launches, estimated from bytes.
-    for call in ["sample.logits_stats", "sample.rejection_resample", "prep.input", "prep.qsa_metadata", "prep.state_align_precopy"] {
-        defaults = defaults.call(call, &["triton"]);
     }
     if !model.ple_layers.is_empty() && parallel.ple_table_residency == PleTableResidency::HostUva {
         defaults = defaults.call("ple.lookup", TRITON);
@@ -118,8 +115,6 @@ struct MtpLayer {
 struct Qwen4Exp<'a> {
     model: &'a Qwen4ExpModelCfg,
     demand: &'a Qwen4ExpDemand,
-    max_model_len: u32,
-    kv_block_size: u32,
     draft_tokens: u32,
     hidden: Dim,
     embedding: RowGatherTable,
@@ -137,8 +132,6 @@ impl<'a> Qwen4Exp<'a> {
         Qwen4Exp {
             model,
             demand,
-            max_model_len: parallel.max_model_len,
-            kv_block_size,
             draft_tokens: parallel.draft_tokens,
             embedding: RowGatherTable { table: dsl::parameter("embedding.weight", vec![vocab_size.clone(), hidden.clone()], ACTIVATION), heads: 1, residency: "device".to_string() },
             layers: model.mixers.iter().enumerate().map(|(index, mixer)| {
@@ -189,7 +182,10 @@ impl<'a> Qwen4Exp<'a> {
         dsl::when(&greedy_target(), || self.greedy_reduce("head", logits));
         self.sample(logits);
         self.draft(mtp_streams);
-        self.prepare_next_step();
+        input_build::store_drafts(self.draft_tokens);
+        self.copy_states("prep.state_copy_after_step", None);
+        input_build::build_input(self.draft_tokens, self.model.ngram_size - 1);
+        self.copy_states("prep.state_copy_before_step", Some(STATE_COPY_REQUESTS));
     }
 
     fn layer(&self, layer: &Layer, mut residual: ResidualStreams, token_ids: Tensor) -> ResidualStreams {
@@ -214,11 +210,10 @@ impl<'a> Qwen4Exp<'a> {
         op::elementwise(&format!("{name}.logits_reduce"), &[logits], vec![logits.last_dim()], ACTIVATION);
     }
 
-    /// Rejection sampling: statistics of each logits row, then one token resampled per request.
+    /// Verifies the drafts and samples one token per request. Every request counts as one that verifies, so a finishing prompt, with one
+    /// row of logits, is priced high; there are few of them in a step.
     fn sample(&self, logits: Tensor) {
-        let statistics = op::elementwise("sample.logits_stats", &[logits], vec![logits.last_dim()], ACTIVATION);
-        let rejected = dsl::view_with_rows(statistics, RowCountSource::Requests, "sample.rejected_rows");
-        let next_tokens = op::elementwise("sample.rejection_resample", &[rejected], vec![logits.last_dim()], ACTIVATION);
+        let next_tokens = op::speculative_rejection_sample("sample.rejection", logits, self.draft_tokens + 1);
         dsl::output_port("next_tokens", vec![next_tokens]);
     }
 
@@ -229,7 +224,10 @@ impl<'a> Qwen4Exp<'a> {
         let streams = dsl::in_layer(first_pass, || self.mtp_pass(streams, self.draft_tokens + 1, &self.demand.mtp));
         let mut streams = dsl::on_batch(ENDPOINTS, || dsl::view_with_rows(streams, RowCountSource::PaddedTokens, "mtp.endpoint_streams"));
         for pass in 1..self.draft_tokens as usize {
-            streams = dsl::in_layer(first_pass + pass, || dsl::on_batch(ENDPOINTS, || self.mtp_pass(streams, 1, &self.demand.mtp_recurrent)));
+            streams = dsl::in_layer(first_pass + pass, || dsl::on_batch(ENDPOINTS, || {
+                input_build::build_draft_input();
+                self.mtp_pass(streams, 1, &self.demand.mtp_recurrent)
+            }));
         }
     }
 
@@ -257,17 +255,18 @@ impl<'a> Qwen4Exp<'a> {
         residual.streams
     }
 
-    /// Indices the engine copies to the GPU: per request, a block table row and 4 int64 (token, position, sequence length, query start);
-    /// per token, a slot and a sparse attention work item; per request, a pair of recurrent state indices.
-    fn prepare_next_step(&self) {
-        let request_bytes = self.max_model_len.div_ceil(self.kv_block_size) * INT32_BYTES + 4 * INT64_BYTES;
-        for (name, rows, read_bytes, written_bytes) in [
-            ("prep.input", RowCountSource::Requests, request_bytes, request_bytes),
-            ("prep.qsa_metadata", RowCountSource::Tokens, INT64_BYTES, 2 * INT64_BYTES),
-            ("prep.state_align_precopy", RowCountSource::Requests, 2 * INT32_BYTES, 2 * INT32_BYTES),
-        ] {
-            op::elementwise_with_bytes(name, &[], rows, read_bytes.into(), written_bytes.into(), (written_bytes / INT32_BYTES).into(), DType::Fp32);
-        }
+    /// Checks every request's recurrent states, and copies those of a request that enters a new cache block.
+    fn copy_states(&self, name: &str, copied_requests: Option<RowCountSource>) {
+        let model = self.model;
+        let rows = |state: u32| (state + self.draft_tokens) * ACTIVATION.size_bytes();
+        let states = RecurrentStateBytes {
+            layers: model.layer_count(Qwen4ExpMixer::Gdn),
+            window: model.gdn_conv_channels() * rows(model.gdn_conv_kernel - 1),
+            matrix: model.gdn_value_heads * model.gdn_key_head_dim * model.gdn_value_head_dim * model.gdn_state_dtype.size_bytes(),
+            window_only_layers: model.ple_layers.len() as u32,
+            window_only: if model.ple_layers.is_empty() { 0 } else { model.hc_count * model.hidden * rows(model.ple_conv_state_len()) },
+        };
+        op::recurrent_state_copy(name, states, copied_requests);
     }
 }
 
@@ -296,6 +295,7 @@ pub fn build(name: String, model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmPara
     let rules = BatchRules {
         draft_tokens: parallel.draft_tokens,
         max_model_len: parallel.max_model_len,
+        state_block_tokens: kv_block_size,
         capture_sizes: sorted_capture_sizes(&parallel.cudagraph_capture_sizes),
         stream_count: model.hc_count,
         fused_verify_supported: supports_fused_verify(model, parallel.draft_tokens + 1),

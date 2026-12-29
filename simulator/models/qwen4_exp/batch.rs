@@ -27,6 +27,8 @@ pub const STREAM_ROWS: RowCountSource = RowCountSource::Named("stream_rows");
 pub const LOGITS_ROWS: RowCountSource = RowCountSource::Named("logits_rows");
 /// Requests searched when computing the n-gram row numbers.
 pub const NGRAM_REQUESTS: RowCountSource = RowCountSource::Named("ngram_requests");
+/// Requests whose recurrent states are copied because their tokens reach a new cache block.
+pub const STATE_COPY_REQUESTS: RowCountSource = RowCountSource::Named("state_copy_requests");
 
 /// One class of requests in the PLE short convolution: the L1 mode and the names of its row counts and condition.
 pub struct ShortConvClass {
@@ -63,16 +65,27 @@ pub const PREFILL_REQUESTS: RowCountSource = RowCountSource::Named("prefill_requ
 pub const PREFILL_ROWS: RowCountSource = RowCountSource::Named("prefill_rows");
 /// Row counts the batches built here give (some only the named batch they are counted on).
 pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
-    EAGER_ROWS, LAUNCHED_DECODES, STREAM_ROWS, LOGITS_ROWS, NGRAM_REQUESTS, VERIFY_REQUESTS, UNFUSED_VERIFY_REQUESTS, VERIFY_ROWS,
+    EAGER_ROWS, LAUNCHED_DECODES, STREAM_ROWS, LOGITS_ROWS, NGRAM_REQUESTS, STATE_COPY_REQUESTS, VERIFY_REQUESTS, UNFUSED_VERIFY_REQUESTS, VERIFY_ROWS,
     PREFILL_REQUESTS, PREFILL_ROWS,
 ];
+
+/// vLLM `_BA_PROJ_OVERLAP_MAX_TOKENS` (`layers/mamba/gdn/qwen_gdn_linear_attn.py:278`).
+const BETA_GATE_OVERLAP_MAX_ROWS: u32 = 256;
 
 const FUSED_VERIFY: &str = "fused_verify";
 const UNFUSED_VERIFY: &str = "unfused_verify";
 const HAS_PREFILL_ROWS: &str = "has_prefill_rows";
 const VERIFY_BESIDE_PREFILL: &str = "verify_beside_prefill";
 const ONLY_UNFUSED_VERIFY: &str = "only_unfused_verify";
+const BETA_GATE_OVERLAPS: &str = "beta_gate_overlaps";
+const ONLY_VERIFY: &str = "only_verify";
 const GREEDY_TARGET: &str = "greedy_target";
+
+/// The beta and gate projection runs beside the larger projection of its layer: in a captured graph of at most
+/// [`BETA_GATE_OVERLAP_MAX_ROWS`] rows.
+pub fn beta_gate_overlaps() -> BatchPredicate {
+    BatchPredicate::flag(BETA_GATE_OVERLAPS)
+}
 
 /// Only verify requests, and the fused recurrence + norm kernel supports their shape.
 pub fn fused_verify() -> BatchPredicate {
@@ -92,6 +105,11 @@ pub fn verify_beside_prefill() -> BatchPredicate {
     BatchPredicate::flag(VERIFY_BESIDE_PREFILL)
 }
 
+/// Only verify requests, whichever kernel runs their recurrence.
+pub fn only_verify() -> BatchPredicate {
+    BatchPredicate::flag(ONLY_VERIFY)
+}
+
 pub fn only_unfused_verify() -> BatchPredicate {
     BatchPredicate::flag(ONLY_UNFUSED_VERIFY)
 }
@@ -106,6 +124,8 @@ pub fn greedy_target() -> BatchPredicate {
 pub struct BatchRules {
     pub draft_tokens: u32,
     pub max_model_len: u32,
+    /// Tokens of a cache block; recurrent states are kept at its boundaries.
+    pub state_block_tokens: u32,
     /// Ascending without duplicates; empty means no CUDA graph.
     pub capture_sizes: Vec<u32>,
     pub stream_count: u32,
@@ -199,10 +219,16 @@ impl BatchRules {
         let mut prefill_chunk_pairs = group.prefill_chunk_pairs.clone();
         prefill_chunk_pairs.extend(clipped);
         let batch = self.pass(Requests { prefill_chunk_pairs, decode_kv_lens, query_len: self.verify_width() }, request_count);
+        let block_of = |tokens: u32| tokens.div_ceil(self.state_block_tokens);
+        let enters_block = |before: u32, after: u32| before > 0 && block_of(after) > block_of(before);
+        let state_copy_requests = group.prefill_chunk_pairs.iter().filter(|&&(before, appended)| enters_block(before, before + appended)).count()
+            + group.decode_requests.iter().filter(|decode| enters_block(decode.kv_len - decode.query_len, decode.kv_len)).count();
+        let state_copy_requests = state_copy_requests as u32;
         let gdn = self.gdn_batch(&batch, &group.prefill_chunk_pairs, &verify);
         let prefill_requests = group.prefill_chunk_pairs.len() as u32;
         Ok(self.with_short_convolutions(batch, prefill_requests, prefill_tokens, &verify)
             .with_row_count("logits_rows", prefill_requests + decode_tokens)
+            .with_row_count("state_copy_requests", state_copy_requests)
             .with_flag(GREEDY_TARGET, false)
             .with_named_batch(GDN, gdn)
             .with_named_batch(ENDPOINTS, endpoints))
@@ -257,16 +283,19 @@ impl BatchRules {
             ..Default::default()
         };
         let prefill_rows = batch.prefill_token_count();
+        let padded = batch.padded_token_count;
         batch
             .with_row_count("verify_requests", verify.requests)
             .with_row_count("unfused_verify_requests", if unfused { verify.requests } else { 0 })
             .with_row_count("verify_rows", verify.rows)
             .with_row_count("prefill_requests", prefill_requests)
             .with_row_count("prefill_rows", prefill_rows)
+            .with_flag(BETA_GATE_OVERLAPS, padded <= BETA_GATE_OVERLAP_MAX_ROWS && fits_capture(&self.capture_sizes, padded))
             .with_flag(FUSED_VERIFY, fused)
             .with_flag(UNFUSED_VERIFY, unfused)
             .with_flag(HAS_PREFILL_ROWS, has_prefill)
             .with_flag(VERIFY_BESIDE_PREFILL, has_verify && has_prefill)
+            .with_flag(ONLY_VERIFY, has_verify && !has_prefill)
             .with_flag(ONLY_UNFUSED_VERIFY, unfused && !has_prefill)
     }
 }

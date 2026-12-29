@@ -5136,12 +5136,12 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "sample.logits_stats",
+   "operation": "sample.rejection",
    "name": "_compute_local_logits_stats_kernel",
    "type": "model",
-   "role": "per-vocab-block logits stats of the rejection sampler",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
    "slot_suffixes": [
-    "sample.logits_stats"
+    "sample.rejection"
    ],
    "phase": "sample",
    "excluded_slot_prefixes": [
@@ -5150,12 +5150,12 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "sample.rejection_resample",
+   "operation": "sample.rejection",
    "name": "_gather_draft_sampled_kernel",
    "type": "model",
-   "role": "rejection, resample, insert and accepted-count kernels",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
    "slot_suffixes": [
-    "sample.rejection_resample"
+    "sample.rejection"
    ],
    "phase": "sample",
    "excluded_slot_prefixes": [
@@ -5164,12 +5164,12 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "sample.rejection_resample",
+   "operation": "sample.rejection",
    "name": "_rejection_kernel",
    "type": "model",
-   "role": "rejection, resample, insert and accepted-count kernels",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
    "slot_suffixes": [
-    "sample.rejection_resample"
+    "sample.rejection"
    ],
    "phase": "sample",
    "excluded_slot_prefixes": [
@@ -5178,12 +5178,12 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "sample.rejection_resample",
+   "operation": "sample.rejection",
    "name": "_resample_kernel",
    "type": "model",
-   "role": "rejection, resample, insert and accepted-count kernels",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
    "slot_suffixes": [
-    "sample.rejection_resample"
+    "sample.rejection"
    ],
    "phase": "sample",
    "excluded_slot_prefixes": [
@@ -5192,12 +5192,12 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "sample.rejection_resample",
+   "operation": "sample.rejection",
    "name": "_insert_resampled_kernel",
    "type": "model",
-   "role": "rejection, resample, insert and accepted-count kernels",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
    "slot_suffixes": [
-    "sample.rejection_resample"
+    "sample.rejection"
    ],
    "phase": "sample",
    "excluded_slot_prefixes": [
@@ -5206,12 +5206,12 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "sample.rejection_resample",
+   "operation": "sample.rejection",
    "name": "_get_num_sampled_and_rejected_kernel",
    "type": "model",
-   "role": "rejection, resample, insert and accepted-count kernels",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
    "slot_suffixes": [
-    "sample.rejection_resample"
+    "sample.rejection"
    ],
    "phase": "sample",
    "excluded_slot_prefixes": [
@@ -5220,12 +5220,12 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "sample.rejection_resample",
+   "operation": "sample.rejection",
    "name": "_gumbel_sample_kernel",
    "type": "model",
-   "role": "rejection, resample, insert and accepted-count kernels",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
    "slot_suffixes": [
-    "sample.rejection_resample"
+    "sample.rejection"
    ],
    "phase": "sample",
    "excluded_slot_prefixes": [
@@ -5234,12 +5234,12 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "sample.rejection_resample",
+   "operation": "sample.rejection",
    "name": "_gumbel_combine_kernel",
    "type": "model",
-   "role": "rejection, resample, insert and accepted-count kernels",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
    "slot_suffixes": [
-    "sample.rejection_resample"
+    "sample.rejection"
    ],
    "phase": "sample",
    "excluded_slot_prefixes": [
@@ -5248,12 +5248,12 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "sample.rejection_resample",
+   "operation": "sample.rejection",
    "name": "CUDAFunctorOnSelf_",
    "type": "model",
-   "role": "rejection, resample, insert and accepted-count kernels",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
    "slot_suffixes": [
-    "sample.rejection_resample"
+    "sample.rejection"
    ],
    "phase": "sample",
    "excluded_slot_prefixes": [
@@ -5262,12 +5262,12 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "sample.rejection_resample",
+   "operation": "sample.rejection",
    "name": "index_elementwise_kernel",
    "type": "model",
-   "role": "rejection, resample, insert and accepted-count kernels",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
    "slot_suffixes": [
-    "sample.rejection_resample"
+    "sample.rejection"
    ],
    "phase": "sample",
    "excluded_slot_prefixes": [
@@ -5277,12 +5277,12 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "sample.rejection_resample",
+   "operation": "sample.rejection",
    "name": "index_elementwise_kernel",
    "type": "model",
-   "role": "rejection, resample, insert and accepted-count kernels",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
    "slot_suffixes": [
-    "sample.rejection_resample"
+    "sample.rejection"
    ],
    "phase": "sample",
    "excluded_slot_prefixes": [
@@ -5292,26 +5292,12 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.qsa_metadata",
-   "name": "_build_qsa_metadata_kernel",
-   "type": "model",
-   "role": "QSA sparse-attention metadata build",
-   "slot_suffixes": [
-    "prep.qsa_metadata"
-   ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "prep.mamba_align_precopy",
+   "operation": "prep.state_copy_before_step",
    "name": "precopy_mamba_align_fused_kernel",
    "type": "model",
-   "role": "Mamba align-mode state pre-copy",
+   "role": "recurrent states copied to the cache block a request enters",
    "slot_suffixes": [
-    "prep.state_align_precopy"
+    "prep.state_copy_before_step"
    ],
    "phase": "preprocess",
    "excluded_slot_prefixes": [
@@ -5320,222 +5306,12 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "at::native::",
-   "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
-   "slot_suffixes": [
-    "prep.input"
-   ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "prep.input_prep",
-   "name": "at_cuda_detail::",
-   "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
-   "slot_suffixes": [
-    "prep.input"
-   ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "prep.input_prep",
-   "name": "_prepare_",
-   "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
-   "slot_suffixes": [
-    "prep.input"
-   ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "prep.input_prep",
-   "name": "_combine_sampled_and_draft_tokens_kernel",
-   "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
-   "slot_suffixes": [
-    "prep.input"
-   ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "prep.input_prep",
-   "name": "_gather_block_tables_kernel",
-   "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
-   "slot_suffixes": [
-    "prep.input"
-   ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "prep.input_prep",
-   "name": "_compute_slot_mappings_kernel",
-   "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
-   "slot_suffixes": [
-    "prep.input"
-   ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "prep.input_prep",
-   "name": "get_aligned_state_indices_multi_group_kernel",
-   "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
-   "slot_suffixes": [
-    "prep.input"
-   ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "prep.input_prep",
-   "name": "_mamba_align_block_table_kernel",
-   "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
-   "slot_suffixes": [
-    "prep.input"
-   ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "prep.input_prep",
-   "name": "_zero_kv_blocks_kernel",
-   "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
-   "slot_suffixes": [
-    "prep.input"
-   ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "prep.input_prep",
-   "name": "_apply_write_kernel",
-   "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
-   "slot_suffixes": [
-    "prep.input"
-   ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "prep.input_prep",
-   "name": "_expand_idx_mapping_kernel",
-   "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
-   "slot_suffixes": [
-    "prep.input"
-   ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "prep.input_prep",
-   "name": "compute_cuda_kernel",
-   "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
-   "slot_suffixes": [
-    "prep.input"
-   ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "prep.input_prep",
-   "name": "preprocess_mamba_align_fused_kernel",
-   "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
-   "slot_suffixes": [
-    "prep.input"
-   ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "prep.input_prep",
-   "name": "_post_update_kernel",
-   "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
-   "slot_suffixes": [
-    "prep.input"
-   ],
-   "phase": "bookkeep",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "prep.input_prep",
-   "name": "_scatter_num_accepted_kernel",
-   "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
-   "slot_suffixes": [
-    "prep.input"
-   ],
-   "phase": "bookkeep",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "prep.input_prep",
+   "operation": "prep.state_copy_after_step",
    "name": "postprocess_mamba_fused_kernel",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "recurrent states checked for a block boundary after the step",
    "slot_suffixes": [
-    "prep.input"
+    "prep.state_copy_after_step"
    ],
    "phase": "bookkeep",
    "excluded_slot_prefixes": [
@@ -5544,173 +5320,977 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "at::native::",
+   "operation": "prep.torch_launches",
+   "name": "at::native::vectorized_elementwise_kernel",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
+   ],
+   "phase": "preprocess",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "prep.torch_launches",
+   "name": "at::native::unrolled_elementwise_kernel",
+   "type": "model",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
+   "slot_suffixes": [
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
+   ],
+   "phase": "preprocess",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "prep.torch_launches",
+   "name": "at::native::index_elementwise_kernel",
+   "type": "model",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
+   "slot_suffixes": [
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
+   ],
+   "phase": "preprocess",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "prep.torch_launches",
+   "name": "at::native::elementwise_kernel<",
+   "type": "model",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
+   "slot_suffixes": [
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
+   ],
+   "phase": "preprocess",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "prep.torch_launches",
+   "name": "elementwise_kernel_with_index",
+   "type": "model",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
+   "slot_suffixes": [
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
+   ],
+   "phase": "preprocess",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "prep.torch_launches",
+   "name": "vectorized_gather_kernel",
+   "type": "model",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
+   "slot_suffixes": [
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
+   ],
+   "phase": "preprocess",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "prep.torch_launches",
+   "name": "at::native::vectorized_elementwise_kernel",
+   "type": "model",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
+   "slot_suffixes": [
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
    "phase": "bookkeep",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "_prepare_decode_inputs_kernel",
+   "operation": "prep.torch_launches",
+   "name": "at::native::unrolled_elementwise_kernel",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
-   "phase": "draft",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
+   "phase": "bookkeep",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "_prepare_prefill_inputs_kernel",
+   "operation": "prep.torch_launches",
+   "name": "at::native::index_elementwise_kernel",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
-   "phase": "draft",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
+   "phase": "bookkeep",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "_compute_slot_mappings_kernel",
+   "operation": "prep.torch_launches",
+   "name": "at::native::elementwise_kernel<",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
-   "phase": "draft",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
+   "phase": "bookkeep",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "_build_qsa_metadata_kernel",
+   "operation": "prep.torch_launches",
+   "name": "elementwise_kernel_with_index",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
-   "phase": "draft",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
+   "phase": "bookkeep",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "_update_draft_inputs_kernel",
+   "operation": "prep.torch_launches",
+   "name": "vectorized_gather_kernel",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
-   "phase": "draft",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
+   "phase": "bookkeep",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
+   "operation": "prep.torch_launches",
    "name": "FillFunctor<long>",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
    "phase": "draft",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
+   "operation": "prep.torch_launches",
    "name": "CUDAFunctorOnSelf_",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
    "phase": "draft",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
+   "operation": "prep.torch_launches",
    "name": "index_elementwise_kernel",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
    "phase": "draft",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
+   "operation": "prep.torch_launches",
    "name": "at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
    "phase": "draft",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
    "before": "mtp.prelude.token_embedding",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
+   "operation": "prep.torch_launches",
    "name": "at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
    "phase": "draft",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
    "after": "mtp.head.logits_reduce",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
+   "operation": "prep.torch_launches",
    "name": "vectorized_gather_kernel",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
    "phase": "draft",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
    "after_name": "at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   }

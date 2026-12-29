@@ -14,6 +14,7 @@ pub mod archs;
 mod batch;
 pub mod config;
 mod gdn;
+mod input_build;
 mod model;
 mod moe;
 mod qsa;
@@ -27,8 +28,10 @@ pub use model::{build, UnisonQwen4ExpModel};
 
 use kernel::bridge::DType;
 use kernel::Dim;
-use language::dsl::{self, Tensor};
+use language::dsl::{self, AsyncStream, Tensor};
 
+/// The second GPU stream, for work that overlaps the main one: the shared experts, or the beta and gate projection.
+const AUX_STREAM: AsyncStream = AsyncStream::new("aux");
 const ACTIVATION: DType = DType::Bf16;
 
 /// Weight of a bf16 linear layer, [output width, input width].
