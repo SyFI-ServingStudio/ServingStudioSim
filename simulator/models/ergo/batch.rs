@@ -14,7 +14,7 @@ use contract::{SpeculativeArchInput, UnifiedArchInput, split_short_appends};
 use crate::config::ErgoParallel;
 use language::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use model_shared::cuda_graphs::GraphMode;
-use model_shared::dspark_draft::{context_in_window, with_draft_rows};
+use model_shared::dspark_draft::{busiest_rank_sampled_rows, context_in_window, logits_rows_per_request, with_draft_rows};
 
 // ───── Batch names ─────
 pub const EXPERT_RANK: &str = "expert_rank";
@@ -106,8 +106,8 @@ impl BatchRules {
     fn group(&self, mut batch: IterationBatch, padded_rows: u32, mode: GraphMode) -> IterationBatch {
         let parallel = &self.parallel;
         let ranks = u32::from(parallel.tp_size);
-        // A dummy batch has rows but no request to sample.
-        let logits_rows = if batch.request_count == 0 { 0 } else { batch.decode_row_count() + batch.prefill_chunk_pairs.len() as u32 };
+        let rows_per_request = logits_rows_per_request(&batch);
+        let logits_rows = rows_per_request.iter().sum();
         let draft_context = context_in_window(&batch, self.draft_window);
 
         // Short appends run as decode and, like a decode request, take k + 1 rows of positions, so their context is at least that long.
@@ -144,7 +144,7 @@ impl BatchRules {
             .with_row_count("fused_scatter_rows", taken(fuses_scatter, rows))
             .with_row_count("cached_prefix_rows", cached_prefix_rows)
             .with_row_count("logits_rows", logits_rows)
-            .with_row_count("sampled_rows", logits_rows.div_ceil(ranks))
+            .with_row_count("sampled_rows", busiest_rank_sampled_rows(rows_per_request, ranks))
             .with_row_count("sampled_requests", sampled_requests)
             .with_named_batch(DECODE_MAIN, launch(main))
             .with_named_batch(DECODE_LONGEST, launch(longest))
