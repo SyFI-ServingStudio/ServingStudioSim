@@ -52,6 +52,13 @@ struct Reach {
     runnable: Option<Box<BackendCache>>,
 }
 
+/// An axis lists its points in declaration order; the first and last measured points are found by size.
+fn sorted(points: &[f64]) -> Vec<f64> {
+    let mut points = points.to_vec();
+    points.sort_by(f64::total_cmp);
+    points
+}
+
 impl BackendCache {
     pub(crate) fn fit(
         cache_kind: CacheKind,
@@ -73,7 +80,7 @@ impl BackendCache {
             Self {
                 cache,
                 bounds,
-                axes: axes.to_vec(),
+                axes: axes.iter().map(|points| sorted(points)).collect(),
                 product: matches!(cache_kind, CacheKind::Cache2DLinear(Extrapolation::Product) | CacheKind::Cache3DLinear(Extrapolation::Product)),
                 network_ratios: network_ratios(samples),
                 reach: None,
@@ -570,6 +577,14 @@ mod tests {
         assert_eq!(time(&slower, &[32.0]), 40.0);
         let falling = table(CacheKind::Cache1DLinear, &[&[1.0, 2.0]], |x| 3.0 - x[0]);
         assert_eq!(time(&falling, &[100.0]), 1.0);
+    }
+
+    /// The first point is the smallest one, wherever the axis lists it.
+    #[test]
+    fn the_order_of_the_points_does_not_change_a_price() {
+        let price = |points: &[f64]| time(&table(CacheKind::Cache1DLinear, &[points], |x| 5.0 + x[0]), &[32.0]);
+        assert_eq!(price(&[2.0, 1.0, 4.0]), 37.0);
+        assert_eq!(price(&[1.0, 2.0, 4.0]), 37.0);
     }
 
     /// The last grid point has no sample, so the edge is the one before it.
