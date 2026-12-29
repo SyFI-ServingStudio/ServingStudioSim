@@ -124,6 +124,114 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
+   "operation": "hc.final_down",
+   "name": "nvjet_sm100_tst_",
+   "type": "model",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
+   "slot_suffixes": [
+    "final_mixer.down"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before_name": "_hc_silu_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "hc.final_down",
+   "name": "nvjet_sm100_tst_",
+   "type": "model",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
+   "slot_suffixes": [
+    "final_mixer.down"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "hc.final_down",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "hc.final_down",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "model",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
+   "slot_suffixes": [
+    "final_mixer.down"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before_name": "_hc_silu_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "hc.final_down",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "model",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
+   "slot_suffixes": [
+    "final_mixer.down"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "hc.final_down",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "hc.final_down",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "model",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
+   "slot_suffixes": [
+    "final_mixer.down"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before_name": "_hc_silu_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "hc.final_down",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "model",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
+   "slot_suffixes": [
+    "final_mixer.down"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "hc.final_down",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "hc.final_down",
+   "name": "cublasLt::splitKreduce_kernel",
+   "type": "model",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
+   "slot_suffixes": [
+    "final_mixer.down"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before_name": "_hc_silu_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
    "operation": "hc.final_silu",
    "name": "_hc_silu_kernel",
    "type": "model",
@@ -1142,8 +1250,55 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
+   "operation": "model.embedding",
+   "name": "at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda",
+   "type": "model",
+   "role": "embed_tokens row gather (BF16 vocabulary)",
+   "slot_suffixes": [
+    "embedding"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "<none>",
+   "before_name": "vectorized_gather_kernel",
+   "note": "the token ids, copied just before the gather",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "model.embedding",
+   "name": "vectorized_gather_kernel",
+   "type": "model",
+   "role": "embed_tokens row gather (BF16 vocabulary)",
+   "slot_suffixes": [
+    "embedding"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before_name": "CatArrayBatchedCopy",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
    "operation": "model.hidden_repeat",
    "name": "at::native::elementwise_kernel<(int)128, (int)4, void at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda",
+   "type": "model",
+   "role": "hidden.repeat(1, hc_count)",
+   "slot_suffixes": [
+    "hidden_repeat"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before_name": "_ple_ngram_ids_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "model.hidden_repeat",
+   "name": "CatArrayBatchedCopy",
    "type": "model",
    "role": "hidden.repeat(1, hc_count)",
    "slot_suffixes": [
@@ -1438,7 +1593,169 @@
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
+   "after_name": "moe::dev::finalize::",
+   "before_name": "nvjet_sm100_tst_",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "_hc_combine_kernel",
+   "before_name": "nvjet_sm100_tst_",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "gdn.qkvz",
+   "before_name": "nvjet_sm100_tst_",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "<none>",
+   "before": "moe.router",
+   "before_name": "nvjet_sm100_tst_",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "hc.up_gate_mix",
+   "before_name": "nvjet_sm100_tst_",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
    "before": "gdn.ba",
+   "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "moe::dev::finalize::",
+   "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "_hc_combine_kernel",
+   "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "gdn.qkvz",
+   "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "<none>",
+   "before": "moe.router",
+   "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "hc.up_gate_mix",
    "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
@@ -1460,6 +1777,105 @@
   },
   {
    "operation": "gdn.qkvz",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "moe::dev::finalize::",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "_hc_combine_kernel",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "gdn.qkvz",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "<none>",
+   "before": "moe.router",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "hc.up_gate_mix",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "<none>",
+   "before_name": "<none>",
+   "stream_role": "concurrent",
+   "note": "a lone GEMM of the MoE stream; with it a step has its 36",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
    "type": "attention",
    "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
@@ -1471,6 +1887,87 @@
     "unified.mtp."
    ],
    "before": "gdn.ba",
+   "before_name": "nvjet_sm100_tst_",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "moe::dev::finalize::",
+   "before_name": "nvjet_sm100_tst_",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "_hc_combine_kernel",
+   "before_name": "nvjet_sm100_tst_",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "gdn.qkvz",
+   "before_name": "nvjet_sm100_tst_",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "<none>",
+   "before": "moe.router",
+   "before_name": "nvjet_sm100_tst_",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "hc.up_gate_mix",
    "before_name": "nvjet_sm100_tst_",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
@@ -1502,8 +1999,188 @@
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
+   "after_name": "moe::dev::finalize::",
+   "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "_hc_combine_kernel",
+   "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "gdn.qkvz",
+   "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "<none>",
+   "before": "moe.router",
+   "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "hc.up_gate_mix",
+   "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
    "before": "gdn.ba",
    "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "moe::dev::finalize::",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "_hc_combine_kernel",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "gdn.qkvz",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "<none>",
+   "before": "moe.router",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "hc.up_gate_mix",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "<none>",
+   "before_name": "<none>",
+   "stream_role": "concurrent",
+   "note": "a lone GEMM of the MoE stream; with it a step has its 36",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
@@ -1519,6 +2196,87 @@
     "unified.mtp."
    ],
    "before": "gdn.ba",
+   "before_name": "nvjet_sm100_tst_",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "moe::dev::finalize::",
+   "before_name": "nvjet_sm100_tst_",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "_hc_combine_kernel",
+   "before_name": "nvjet_sm100_tst_",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "gdn.qkvz",
+   "before_name": "nvjet_sm100_tst_",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "<none>",
+   "before": "moe.router",
+   "before_name": "nvjet_sm100_tst_",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "hc.up_gate_mix",
    "before_name": "nvjet_sm100_tst_",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
@@ -1550,11 +2308,191 @@
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
+   "after_name": "moe::dev::finalize::",
+   "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "_hc_combine_kernel",
+   "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "gdn.qkvz",
+   "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "<none>",
+   "before": "moe.router",
+   "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "hc.up_gate_mix",
+   "before_name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
    "before": "gdn.ba",
    "before_name": "cute_dsl_skinny_gemm",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "moe::dev::finalize::",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "_hc_combine_kernel",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "gdn.qkvz",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "<none>",
+   "before": "moe.router",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "hc.up_gate_mix",
+   "before_name": "cute_dsl_skinny_gemm",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.qkvz",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_qkvz BF16 GEMM (2560 -> 16384)",
+   "slot_suffixes": [
+    "gdn.qkvz_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "<none>",
+   "before_name": "<none>",
+   "stream_role": "concurrent",
+   "note": "a lone GEMM of the MoE stream; with it a step has its 36",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
    "operation": "gdn.ba",
    "name": "nvjet_sm100_tst_",
    "type": "attention",
@@ -1984,6 +2922,54 @@
     "unified.mtp."
    ],
    "before_name": "gdn_prefill_conv_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.ba",
+   "name": "nvjet_sm100_tst_",
+   "type": "attention",
+   "role": "in_proj_ba BF16 GEMM (2560 -> 96), with its split-K reduce",
+   "slot_suffixes": [
+    "gdn.ba_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "gdn.qkvz",
+   "before_name": "<none>",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.ba",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "attention",
+   "role": "in_proj_ba BF16 GEMM (2560 -> 96), with its split-K reduce",
+   "slot_suffixes": [
+    "gdn.ba_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "gdn.qkvz",
+   "before_name": "<none>",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.ba",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "attention",
+   "role": "in_proj_ba BF16 GEMM (2560 -> 96), with its split-K reduce",
+   "slot_suffixes": [
+    "gdn.ba_proj"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "gdn.qkvz",
+   "before_name": "<none>",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
@@ -2429,6 +3415,43 @@
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
+   "after_name": "at::native::elementwise_kernel<(int)128, (int)4, void at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.spec_rearrange",
+   "name": "CatArrayBatchedCopy",
+   "type": "attention",
+   "role": "rearrange_mixed_qkv of the spec rows: q / k / v copies and their cat",
+   "slot_suffixes": [
+    "gdn.verify.query_copy",
+    "gdn.verify.key_copy",
+    "gdn.verify.value_copy",
+    "gdn.verify.qkv_cat"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after_name": "CatArrayBatchedCopy",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.spec_rearrange",
+   "name": "CatArrayBatchedCopy",
+   "type": "attention",
+   "role": "rearrange_mixed_qkv of the spec rows: q / k / v copies and their cat",
+   "slot_suffixes": [
+    "gdn.verify.query_copy",
+    "gdn.verify.key_copy",
+    "gdn.verify.value_copy",
+    "gdn.verify.qkv_cat"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before": "gdn.spec_decode.recurrent",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
@@ -2459,6 +3482,22 @@
     "unified.mtp."
    ],
    "before_name": "where_kernel_impl",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "gdn.prefill.state_rows",
+   "name": "at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda",
+   "type": "attention",
+   "role": "torch.where(has_initial_state, state row, -1): a fill and the select",
+   "slot_suffixes": [
+    "gdn.prefill.no_state_row",
+    "gdn.prefill.state_row_select"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "gdn.prefill.conv_prep",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
@@ -2735,6 +3774,93 @@
    ],
    "phase": "draft",
    "after": "mtp.hc.final_down",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.hc.final_down",
+   "name": "nvjet_sm100_tst_",
+   "type": "model",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
+   "slot_suffixes": [
+    "mtp.final_mixer.down"
+   ],
+   "phase": "draft",
+   "before_name": "_hc_silu_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.hc.final_down",
+   "name": "nvjet_sm100_tst_",
+   "type": "model",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
+   "slot_suffixes": [
+    "mtp.final_mixer.down"
+   ],
+   "phase": "draft",
+   "before": "mtp.hc.final_down",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.hc.final_down",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "model",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
+   "slot_suffixes": [
+    "mtp.final_mixer.down"
+   ],
+   "phase": "draft",
+   "before_name": "_hc_silu_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.hc.final_down",
+   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "type": "model",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
+   "slot_suffixes": [
+    "mtp.final_mixer.down"
+   ],
+   "phase": "draft",
+   "before": "mtp.hc.final_down",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.hc.final_down",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "model",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
+   "slot_suffixes": [
+    "mtp.final_mixer.down"
+   ],
+   "phase": "draft",
+   "before_name": "_hc_silu_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.hc.final_down",
+   "name": "cute_dsl_skinny_gemm",
+   "type": "model",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
+   "slot_suffixes": [
+    "mtp.final_mixer.down"
+   ],
+   "phase": "draft",
+   "before": "mtp.hc.final_down",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.hc.final_down",
+   "name": "cublasLt::splitKreduce_kernel",
+   "type": "model",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
+   "slot_suffixes": [
+    "mtp.final_mixer.down"
+   ],
+   "phase": "draft",
+   "before_name": "_hc_silu_kernel",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
@@ -3580,8 +4706,7 @@
    "type": "model",
    "role": "pre_fc_norm_embedding and pre_fc_norm_hidden: one Triton launch for both Gemma RMSNorms",
    "slot_suffixes": [
-    "mtp.embedding_norm",
-    "mtp.streams_norm"
+    "mtp.input_norms"
    ],
    "phase": "draft",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
@@ -4011,12 +5136,12 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "sample.logits_stats",
+   "operation": "sample.rejection",
    "name": "_compute_local_logits_stats_kernel",
    "type": "model",
-   "role": "per-vocab-block logits stats of the rejection sampler",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
    "slot_suffixes": [
-    "sample.logits_stats"
+    "sample.rejection"
    ],
    "phase": "sample",
    "excluded_slot_prefixes": [
@@ -4025,12 +5150,26 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "sample.rejection_resample",
+   "operation": "sample.rejection",
+   "name": "_gather_draft_sampled_kernel",
+   "type": "model",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
+   "slot_suffixes": [
+    "sample.rejection"
+   ],
+   "phase": "sample",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "sample.rejection",
    "name": "_rejection_kernel",
    "type": "model",
-   "role": "rejection, resample, insert and accepted-count kernels",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
    "slot_suffixes": [
-    "sample.rejection_resample"
+    "sample.rejection"
    ],
    "phase": "sample",
    "excluded_slot_prefixes": [
@@ -4039,12 +5178,12 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "sample.rejection_resample",
+   "operation": "sample.rejection",
    "name": "_resample_kernel",
    "type": "model",
-   "role": "rejection, resample, insert and accepted-count kernels",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
    "slot_suffixes": [
-    "sample.rejection_resample"
+    "sample.rejection"
    ],
    "phase": "sample",
    "excluded_slot_prefixes": [
@@ -4053,12 +5192,12 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "sample.rejection_resample",
+   "operation": "sample.rejection",
    "name": "_insert_resampled_kernel",
    "type": "model",
-   "role": "rejection, resample, insert and accepted-count kernels",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
    "slot_suffixes": [
-    "sample.rejection_resample"
+    "sample.rejection"
    ],
    "phase": "sample",
    "excluded_slot_prefixes": [
@@ -4067,12 +5206,12 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "sample.rejection_resample",
+   "operation": "sample.rejection",
    "name": "_get_num_sampled_and_rejected_kernel",
    "type": "model",
-   "role": "rejection, resample, insert and accepted-count kernels",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
    "slot_suffixes": [
-    "sample.rejection_resample"
+    "sample.rejection"
    ],
    "phase": "sample",
    "excluded_slot_prefixes": [
@@ -4081,26 +5220,84 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.qsa_metadata",
-   "name": "_build_qsa_metadata_kernel",
+   "operation": "sample.rejection",
+   "name": "_gumbel_sample_kernel",
    "type": "model",
-   "role": "QSA sparse-attention metadata build",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
    "slot_suffixes": [
-    "prep.qsa_metadata"
+    "sample.rejection"
    ],
-   "phase": "preprocess",
+   "phase": "sample",
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.mamba_align_precopy",
+   "operation": "sample.rejection",
+   "name": "_gumbel_combine_kernel",
+   "type": "model",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
+   "slot_suffixes": [
+    "sample.rejection"
+   ],
+   "phase": "sample",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "sample.rejection",
+   "name": "CUDAFunctorOnSelf_",
+   "type": "model",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
+   "slot_suffixes": [
+    "sample.rejection"
+   ],
+   "phase": "sample",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "sample.rejection",
+   "name": "index_elementwise_kernel",
+   "type": "model",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
+   "slot_suffixes": [
+    "sample.rejection"
+   ],
+   "phase": "sample",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "after": "head.lm_head",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "sample.rejection",
+   "name": "index_elementwise_kernel",
+   "type": "model",
+   "role": "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
+   "slot_suffixes": [
+    "sample.rejection"
+   ],
+   "phase": "sample",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "before_name": "_gumbel_sample_kernel",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "prep.state_copy_before_step",
    "name": "precopy_mamba_align_fused_kernel",
    "type": "model",
-   "role": "Mamba align-mode state pre-copy",
+   "role": "recurrent states copied to the cache block a request enters",
    "slot_suffixes": [
-    "prep.state_align_precopy"
+    "prep.state_copy_before_step"
    ],
    "phase": "preprocess",
    "excluded_slot_prefixes": [
@@ -4109,157 +5306,992 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "at::native::",
+   "operation": "prep.state_copy_after_step",
+   "name": "postprocess_mamba_fused_kernel",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "recurrent states checked for a block boundary after the step",
    "slot_suffixes": [
-    "prep.input"
+    "prep.state_copy_after_step"
    ],
-   "phase": "preprocess",
+   "phase": "bookkeep",
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "at_cuda_detail::",
+   "operation": "prep.torch_launches",
+   "name": "at::native::vectorized_elementwise_kernel",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
    "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "_prepare_",
+   "operation": "prep.torch_launches",
+   "name": "at::native::unrolled_elementwise_kernel",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
    "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "_combine_sampled_and_draft_tokens_kernel",
+   "operation": "prep.torch_launches",
+   "name": "at::native::index_elementwise_kernel",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
    "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "_gather_block_tables_kernel",
+   "operation": "prep.torch_launches",
+   "name": "at::native::elementwise_kernel<",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
    "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "_compute_slot_mappings_kernel",
+   "operation": "prep.torch_launches",
+   "name": "elementwise_kernel_with_index",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
    "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "_zero_kv_blocks_kernel",
+   "operation": "prep.torch_launches",
+   "name": "vectorized_gather_kernel",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
    "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "_apply_write_kernel",
+   "operation": "prep.torch_launches",
+   "name": "at::native::vectorized_elementwise_kernel",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
+   "phase": "bookkeep",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "_expand_idx_mapping_kernel",
+   "operation": "prep.torch_launches",
+   "name": "at::native::unrolled_elementwise_kernel",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
+   "phase": "bookkeep",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "compute_cuda_kernel",
+   "operation": "prep.torch_launches",
+   "name": "at::native::index_elementwise_kernel",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
+   "phase": "bookkeep",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "prep.input_prep",
-   "name": "preprocess_mamba_align_fused_kernel",
+   "operation": "prep.torch_launches",
+   "name": "at::native::elementwise_kernel<",
    "type": "model",
-   "role": "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
    "slot_suffixes": [
-    "prep.input"
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
-   "phase": "preprocess",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
+   "phase": "bookkeep",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "prep.torch_launches",
+   "name": "elementwise_kernel_with_index",
+   "type": "model",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
+   "slot_suffixes": [
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
    ],
+   "phase": "bookkeep",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "prep.torch_launches",
+   "name": "vectorized_gather_kernel",
+   "type": "model",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
+   "slot_suffixes": [
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
+   ],
+   "phase": "bookkeep",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "prep.torch_launches",
+   "name": "FillFunctor<long>",
+   "type": "model",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
+   "slot_suffixes": [
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
+   ],
+   "phase": "draft",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "prep.torch_launches",
+   "name": "CUDAFunctorOnSelf_",
+   "type": "model",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
+   "slot_suffixes": [
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
+   ],
+   "phase": "draft",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "prep.torch_launches",
+   "name": "index_elementwise_kernel",
+   "type": "model",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
+   "slot_suffixes": [
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
+   ],
+   "phase": "draft",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "prep.torch_launches",
+   "name": "at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda",
+   "type": "model",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
+   "slot_suffixes": [
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
+   ],
+   "phase": "draft",
+   "before": "mtp.prelude.token_embedding",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "prep.torch_launches",
+   "name": "at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda",
+   "type": "model",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
+   "slot_suffixes": [
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
+   ],
+   "phase": "draft",
+   "after": "mtp.head.logits_reduce",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "prep.torch_launches",
+   "name": "vectorized_gather_kernel",
+   "type": "model",
+   "role": "PyTorch fill, copy, index and arithmetic launches of the input build",
+   "slot_suffixes": [
+    "prep.is_padding",
+    "prep.accepted_tokens",
+    "prep.query_lengths",
+    "prep.verify_rows",
+    "prep.verify_states",
+    "prep.gdn_split.request_mask",
+    "prep.gdn_split.sorted_rows",
+    "prep.gdn_split.verify_states",
+    "prep.gdn_split.prefill_states",
+    "prep.gdn_split.verify_starts",
+    "prep.gdn_split.verify_lengths",
+    "prep.gdn_split.prefill_starts",
+    "prep.gdn_split.prefill_lengths",
+    "prep.gdn_split.verify_accepted",
+    "prep.gdn_split.query_lengths",
+    "prep.gdn_split.computed_tokens",
+    "prep.gdn_split.has_state",
+    "prep.gdn_split.prefill_has_state",
+    "prep.ple_conv_split.request_mask",
+    "prep.ple_conv_split.sorted_rows",
+    "prep.ple_conv_split.verify_states",
+    "prep.ple_conv_split.prefill_states",
+    "prep.ple_conv_split.verify_starts",
+    "prep.ple_conv_split.verify_lengths",
+    "prep.ple_conv_split.prefill_starts",
+    "prep.ple_conv_split.prefill_lengths",
+    "prep.ple_conv_split.verify_accepted",
+    "prep.ple_conv_split.query_lengths",
+    "prep.ple_conv_split.computed_tokens",
+    "prep.ple_conv_split.has_state",
+    "prep.ple_conv_split.prefill_has_state",
+    "prep.ngram.fill",
+    "prep.ngram.computed_tokens",
+    "prep.ngram.computed_tokens_int64",
+    "prep.ngram.positions",
+    "prep.ngram.is_valid",
+    "prep.ngram.clamp",
+    "prep.ngram.tokens",
+    "prep.ngram.select",
+    "prep.ngram.store",
+    "prep.draft.fill",
+    "prep.draft.token_ids",
+    "prep.drafts.store",
+    "prep.drafts.read"
+   ],
+   "phase": "draft",
+   "after_name": "at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   }
  ]

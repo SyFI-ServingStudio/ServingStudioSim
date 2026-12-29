@@ -11,10 +11,10 @@ use language::dsl::{self, Extent, Stash, Tensor};
 use op::{self, GdnHeads, GdnState, GdnVerifyLaunch, GemmOutput, RowCopyOutput, ShortConvWeight};
 
 use super::batch::{
-    fused_verify, has_prefill_rows, only_unfused_verify, unfused_verify, verify_beside_prefill, PREFILL_REQUESTS, PREFILL_ROWS, UNFUSED_VERIFY_REQUESTS,
+    beta_gate_overlaps, fused_verify, has_prefill_rows, only_unfused_verify, unfused_verify, verify_beside_prefill, PREFILL_REQUESTS, PREFILL_ROWS, UNFUSED_VERIFY_REQUESTS,
     VERIFY_REQUESTS, VERIFY_ROWS,
 };
-use super::{linear_weight, ACTIVATION};
+use super::{linear_weight, ACTIVATION, AUX_STREAM};
 
 /// vLLM `MAX_FUSED_GDN_MTP_TOKENS`: the most rows per request the fused kernel takes.
 const LONGEST_FUSED_VERIFY: u32 = 8;
@@ -81,9 +81,13 @@ impl GatedDeltaNet {
 
     pub fn forward(&self, input: Tensor) -> Tensor {
         let value_width = self.heads.value_width();
+        let project_beta_gate = || op::gemm("gdn.ba_proj", input, self.beta_gate_proj.transposed(), GemmOutput::New);
+        let (beta_gate_done, concurrent_beta_gate) = dsl::start_async(AUX_STREAM, || dsl::when(&beta_gate_overlaps(), project_beta_gate));
         let qkvz = op::gemm("gdn.qkvz_proj", input, self.qkvz_proj.transposed(), GemmOutput::New);
         dsl::define_parts(qkvz, &[("qkv", self.heads.conv_channels()), ("output_gate", value_width)]);
-        let beta_gate = op::gemm("gdn.ba_proj", input, self.beta_gate_proj.transposed(), GemmOutput::New);
+        dsl::wait(beta_gate_done);
+        let serial_beta_gate = dsl::when(&beta_gate_overlaps().negated(), project_beta_gate);
+        let beta_gate = dsl::select(&beta_gate_overlaps(), concurrent_beta_gate, serial_beta_gate, "gdn.beta_gate");
 
         // The projections run in the graph on the padded rows; this middle part runs outside it on the real rows.
         let real_rows = |tensor: Tensor, name: &str| dsl::view_with_rows(tensor, RowCountSource::Tokens, &format!("gdn.real_{name}"));

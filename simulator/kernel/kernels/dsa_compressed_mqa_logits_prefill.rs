@@ -66,7 +66,8 @@ pub(crate) fn sweep_grid(max_model_len: u32, max_num_batched_tokens: u32) -> Swe
 /// width in its own contexts. No launch ends before the slowest request alone.
 ///
 /// This is an approximation, so the price is flagged `EXTRAPOLATED`. Measured on
-/// H200, 2048 rows in all, in us (this price in brackets):
+/// H200, 2048 rows in all, in us (this price in brackets); over these three it is off by
+/// -16% to +26% for the top-k and by -21% to -3% for the logits:
 ///
 /// | rows x context | top-k | logits |
 /// |---|---|---|

@@ -529,7 +529,7 @@ mod tests {
     use crate::kernels::fa4_varlen_projection::makespan;
     use serde_json::Value;
 
-    /// The two MiMo-V2.6-Flash TP4 attention layers the kind was built for:
+    /// The two TP4 attention layers the kind was built for:
     /// full causal (16 Q / 1 KV head, page 32) and the 128-token window with
     /// sinks (16 Q / 2 KV heads, page 16).
     fn config(window: bool) -> Fa4VarlenAttentionKernelConfig {

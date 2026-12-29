@@ -48,7 +48,7 @@ DOC = KernelDoc(
         "packed NVFP4 (hidden_size/2 bytes per token, one fp8 e4m3 block scale per "
         "16 elements) or MXFP8 (hidden_size bytes, one ue8m0 scale per 32 elements), "
         "the fp32 top-k weights, the int32 top-k expert IDs and the block scales. "
-        "MXFP8 is DeepSeek-V4.1's TRT-LLM MXFP4 experts' dispatch. GPU r "
+        "MXFP8 is the dispatch of TRT-LLM's MXFP4 experts. GPU r "
         "contributes per_rank_tokens[r] tokens. The four gathers run in one NCCL "
         "group: all_gather when the counts are equal, all_gatherv otherwise."
     ),

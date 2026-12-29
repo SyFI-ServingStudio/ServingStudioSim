@@ -23,7 +23,8 @@ use common::Fabric;
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{
-    ClampedSwigluSpec,AttentionStateMergeSpec, ContiguousVarlenAttentionSpec, MlaCacheGatherDequantSpec};
+    AttentionStateMergeSpec, ClampedSwigluSpec, ContiguousVarlenAttentionSpec, MlaCacheGatherDequantSpec,
+};
 use kernel::kernels::{
     AllReduceFusionSpec, AllReduceSpec, DsaMqaLogitsPrefillSpec, DsaPagedMqaLogitsDecodeSpec, DsaPersistentTopkDecodeSpec, DsaPooledIndexCacheUpdateSpec, DsaSparseIndexRemapSpec,
     DsaSparseMlaAttentionSpec, DsaTopkPrefillSpec, ElementwiseSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec,

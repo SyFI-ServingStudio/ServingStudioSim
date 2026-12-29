@@ -64,6 +64,9 @@ mod paged_attention;
 mod quant;
 mod rectangular_attention;
 mod residual_norm;
+mod paired_norm;
+mod recurrent_state_copy;
+mod speculative_sampling;
 mod rms_norm;
 mod silu_and_mul;
 mod short_conv_sublayer;
@@ -108,6 +111,9 @@ pub use gdn::{
     gdn_causal_conv_decode, gdn_chunk_delta_rule, gdn_gated_rms_norm, gdn_prefill, gdn_prefill_conv_prep, gdn_recurrent_decode, gdn_recurrent_decode_gated_norm, indexed_row_copy, GdnHeads, GdnState,
     GdnVerifyLaunch, RowCopyOutput,
 };
+pub use paired_norm::paired_rms_norm;
+pub use recurrent_state_copy::{recurrent_state_copy, RecurrentStateBytes};
+pub use speculative_sampling::speculative_rejection_sample;
 pub use hyper_connection::{grouped_rms_norm, hc_combine, hc_combine_norm, hc_down_silu, hc_up_gate_mix, scaled_silu, GatedAddend, PendingCombine, SublayerOutput};
 pub use ngram_embedding::{embedding_row_gather, ple_gate, ple_ngram_ids, ple_short_conv, PleShortConvRequests, RowGatherTable};
 pub use sparse_gqa::{sparse_attention_prepare, sparse_gqa_attention, sparse_gqa_indexer, PreparedSparseAttention, SparseGqaDecode, SparseGqaIndexer};

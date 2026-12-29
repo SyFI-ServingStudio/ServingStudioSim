@@ -157,6 +157,7 @@ from profiling.kernels import (
     paged_kv_cache_load,  # noqa: F401
     paged_kv_cache_store,  # noqa: F401
     paged_mqa_logits_metadata,  # noqa: F401
+    paired_rms_norm,  # noqa: F401
     partial_output_all_to_all,  # noqa: F401
     ple_gate,  # noqa: F401
     ple_ngram_ids,  # noqa: F401
@@ -167,6 +168,7 @@ from profiling.kernels import (
     qk_norm_rope_fp8_kv_write_pooled_index,  # noqa: F401
     qk_rms_norm_rope_gate,  # noqa: F401
     qnorm_rope_kv_insert,  # noqa: F401
+    recurrent_state_copy,  # noqa: F401
     reduce_scatter,  # noqa: F401
     rel_bias_attention,  # noqa: F401
     residual_rms_norm,  # noqa: F401
@@ -193,6 +195,7 @@ from profiling.kernels import (
     sparse_mqa_logits_metadata,  # noqa: F401
     sparse_mqa_logits_prefill,  # noqa: F401
     sparse_shared_kv_mqa_attention,  # noqa: F401
+    speculative_rejection_sample,  # noqa: F401
     static_fp8_quant,  # noqa: F401
     vllm_fused_moe,  # noqa: F401
     vllm_mla_rope,  # noqa: F401

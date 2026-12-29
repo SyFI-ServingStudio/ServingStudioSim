@@ -74,7 +74,7 @@ DOC = KernelDoc(
         "an indexer or a serving KV cache.",
         "TFLOPS counts only valid slots; masked selected_k slots take time but do "
         "no attention work.",
-        "rope_dim is 64 (GLM-5.2's latent+rope) or 0 (GLM-5.3-Flash's rope-free "
+        "rope_dim is 64 (the cache holds latent and rope keys) or 0 (a rope-free "
         "latent), each with its own cache_layout: torch and vllm_flashmla_bf16 "
         "use token_major_mqa_bf16_latent_rope / token_major_mqa_bf16_latent, "
         "flashinfer_trtllm_fp8 hnd_paged_mqa_fp8_latent_rope / "

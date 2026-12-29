@@ -13,6 +13,7 @@ use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
 use crate::expert_demand::ExpertDemand;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
+use crate::kernels::nvfp4_fused_moe::routed_rows_per_call;
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -76,10 +77,13 @@ impl KernelSpec for Bf16FusedMoeSpec {
         config.expert_demand.prepare().map(|_| ())
     }
 
-    /// TRT-LLM's batched GEMM runner refuses the launch at 524,288 tokens and runs
-    /// 262,144 (B200); where between them it stops was not located.
-    fn backend_runs(_config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
-        backend != "flashinfer_trtllm_sm100" || spec.uint("num_tokens") < 524_288
+    /// The runner's rows per call ([`routed_rows_per_call`]).
+    fn backend_runs(config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        routed_rows_per_call(backend, DType::Bf16).is_none_or(|most| spec.uint("num_tokens") * u64::from(config.top_k) <= most)
+    }
+
+    fn backend_limit(_config: &Self::Config, backend: &'static str) -> Option<String> {
+        routed_rows_per_call(backend, DType::Bf16).map(|most| format!("{most} rows (tokens x top_k) per call"))
     }
 
     fn enumerate(

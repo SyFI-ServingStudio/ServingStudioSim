@@ -6,13 +6,12 @@ use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::Dim;
 use language::batch::{BatchPredicate, RowCountSource};
-use language::dsl::{self, AsyncStream, Stash, Tensor};
+use language::dsl::{self, Stash, Tensor};
 use language::math::RoutingRule;
 use op::{self, ExpertRouting, ExpertWeights, GatedAddend, GemmOutput, SublayerOutput};
 
-use super::linear_weight;
+use super::{linear_weight, AUX_STREAM};
 
-const SHARED_EXPERTS_STREAM: AsyncStream = AsyncStream::new("shared_experts");
 /// vLLM's default: the shared experts overlap the routed ones up to this many rows.
 const SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: u32 = 256;
 /// `RoutingMethodType.Renormalize`: the weights are renormalized within the top-k.
@@ -75,7 +74,7 @@ impl MoeBlock {
     /// The shared expert's gate and the sum of both outputs are left to the kernel that writes the result back to the streams.
     pub fn forward(&self, input: Tensor, demand: &ExpertDemand) -> SublayerOutput {
         let on_aux_stream = BatchPredicate::row_count_at_most(RowCountSource::PaddedTokens, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD);
-        let (shared_done, concurrent_shared) = dsl::start_async(SHARED_EXPERTS_STREAM, || dsl::when(&on_aux_stream, || self.shared.forward(input)));
+        let (shared_done, concurrent_shared) = dsl::start_async(AUX_STREAM, || dsl::when(&on_aux_stream, || self.shared.forward(input)));
         let routed = self.routed(input, demand);
         dsl::wait(shared_done);
         let serial_shared = dsl::when(&on_aux_stream.negated(), || self.shared.forward(input));

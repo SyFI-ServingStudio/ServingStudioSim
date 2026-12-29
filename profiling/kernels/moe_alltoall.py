@@ -10,7 +10,7 @@ on the way out and ``mnnvl_moe_alltoallv_combine`` on the way back, one
 sends and receives simultaneously, the rows it moves are gathered by index out
 of a workspace staged in fabric memory, and the achieved bandwidth is
 correspondingly well below a two-rank NCCL ``send``/``recv``. Pricing it off the
-``p2p_intra`` curve under-predicted a measured 8k-token GLM-5.2 prefill layer by
+``p2p_intra`` curve under-predicted a measured 8k-token prefill layer by
 ~1.4x even after the payload width was corrected, which is why this kind exists.
 
 The measured call is ``moe_comm`` itself, not the Python wrapper: combine's

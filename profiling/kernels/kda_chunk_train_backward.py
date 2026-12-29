@@ -45,8 +45,7 @@ DOC = KernelDoc(
         "the gate and beta gradients, and each segment's initial-state gradient (which "
         "context parallelism hands to the previous rank). FLA's chunk_kda is the reference "
         "training kernel; cuDNN frontend's kimi_delta_attention is its drop-in "
-        "(cudnn.fla.kda) on Blackwell, with fused q/k L2 norm and safe gate as GLM-5.3-Flash "
-        "uses them."
+        "(cudnn.fla.kda) on Blackwell, with fused q/k L2 norm and safe gate."
     ),
     category="Attention",
     subcategory="Gated DeltaNet",
