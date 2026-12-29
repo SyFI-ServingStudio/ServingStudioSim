@@ -987,10 +987,12 @@ impl KernelCaches {
         let beyond_reach = !cache.reaches(coords);
         site.note(&site_coords, leaf.coverage, beyond_reach, || {
             let backend = spec.backends()[index];
-            let runs = spec.backends().iter().any(|backend| runs_input(spec, backend, kind_coords));
-            let (policy, edge_ms) = if leaf.coverage.contains(CoverageFlags::NO_COVERAGE) && !runs {
+            // An input with a price has a backend that runs it.
+            let priced = !leaf.coverage.contains(CoverageFlags::NO_COVERAGE);
+            let runs = priced || spec.backends().iter().any(|backend| runs_input(spec, backend, kind_coords));
+            let (policy, edge_ms) = if !runs {
                 (self.runnable_ranges(spec), None)
-            } else if leaf.coverage.contains(CoverageFlags::NO_COVERAGE) {
+            } else if !priced {
                 ("none: no backend has a row it can price this input from".to_string(), None)
             } else if let Some((runnable, _)) =
                 cache.runnable(coords).filter(|_| beyond_reach)

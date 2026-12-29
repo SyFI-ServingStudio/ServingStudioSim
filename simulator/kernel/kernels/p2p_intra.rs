@@ -26,7 +26,7 @@
 //! 32 KiB a token, which is the largest hop of the presets in this repository.
 //! `Cache1DLinear` interpolates between adjacent points. A longer message goes on
 //! along the line from the 1 KiB point through the 1 GiB point, and is flagged
-//! `EXTRAPOLATED`: on B300 that is within 1% of `nccl` measured at 1.3 and 2.9 GiB.
+//! `EXTRAPOLATED`: on B300 that is 0.5 to 1.1% below `nccl` measured at 2.9 and 1.3 GiB.
 
 use common::Fabric;
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
