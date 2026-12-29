@@ -30,7 +30,7 @@ use crate::worker::admission::{BudgetTally, ChunkEndAlignment, EnqueueSequence};
 use crate::worker::config::BatchPolicy;
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
-use crate::worker::kv::{RetainedScale, SharedKvAccounting, TierBytes};
+use crate::worker::kv::{RetainedScale, TierBytes};
 use crate::worker::shared::back_stash::{back_window, model_probe, BackStash};
 use crate::worker::types::{IterBatchPlan, WorkerConfig};
 
@@ -75,8 +75,6 @@ pub(super) struct ChunkedPrefillParts<M: IterwiseUnifiedModel> {
     /// `allocation_base + r * num_attn_shards ..` the next `num_attn_shards`.
     pub(super) allocation_base: u16,
     pub(super) num_attn_shards: u16,
-    /// One rank's KV accounting, which also sizes a pulled context.
-    pub(super) kv_accounting: SharedKvAccounting,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -135,7 +133,7 @@ pub(super) fn chunked_prefill_parts<M: IterwiseUnifiedModel>(
         TierBytes::of_layout(&kv_cache_layout)
     };
     let kv_store = kv_cache_store_with_retained_scale(
-        Arc::clone(&kv_accounting),
+        kv_accounting,
         num_partitions,
         model.num_attn_shards(),
         config,
@@ -204,7 +202,6 @@ pub(super) fn chunked_prefill_parts<M: IterwiseUnifiedModel>(
         engine,
         allocation_base: essentials.allocation_base,
         num_attn_shards,
-        kv_accounting,
     }
 }
 

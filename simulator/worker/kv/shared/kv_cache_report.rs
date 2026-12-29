@@ -49,9 +49,6 @@ pub struct KvAccountingReport {
     pub charged_fixed_device_bytes: u64,
     pub bytes_per_unit: u64,
     pub capacity_units: u64,
-    /// Units the worker set aside out of the resolved capacity (PD decode's
-    /// pull backlog); `capacity_units` is what remains.
-    pub reserved_units: u64,
     /// Tokens per-token parts are allocated in; 1 when blocks are not charged.
     pub charged_block_tokens: u64,
     pub parts: Vec<KvPartChargeReport>,
@@ -179,11 +176,7 @@ pub(crate) fn kv_cache_report(
         },
         accounting.budget_bytes(),
     )
-    .ok()
-    .map(|other| {
-        let reserved_bytes = accounting.reserved_units() * accounting.bytes_per_unit();
-        other.reserving(reserved_bytes / other.bytes_per_unit())
-    });
+    .ok();
     let model_len = max_model_len.map(u64::from);
     let grows_per_token = layout
         .pool_parts()
@@ -242,7 +235,6 @@ pub(crate) fn kv_cache_report(
             charged_fixed_device_bytes,
             bytes_per_unit: accounting.bytes_per_unit(),
             capacity_units: accounting.capacity_units(),
-            reserved_units: accounting.reserved_units(),
             charged_block_tokens: accounting.block_tokens(),
             parts,
         },
@@ -395,14 +387,13 @@ mod tests {
         // L + 2 * ceil(L / 4) <= 10_000 units holds up to L = 6666.
         assert_eq!(kv_cache_report(&accounting, None).result.capacity_tokens, Some(6_666));
 
-        let reserved = kv_cache_report(&accounting.reserving(1_000), Some(1_000));
-        assert_eq!(reserved.accounting.capacity_units, 9_000);
-        assert_eq!(reserved.accounting.reserved_units, 1_000);
-        // Both modes charge 1500 units per 1000-token request from 9000.
-        assert_eq!(reserved.result.max_concurrency_at_max_model_len, Some(6.0));
+        // Both modes charge 1500 units per 1000-token request from 10_000.
+        let report = kv_cache_report(&accounting, Some(1_000));
+        let concurrency = report.result.max_concurrency_at_max_model_len;
+        assert_eq!(concurrency, Some(10_000.0 / 1_500.0));
         assert_eq!(
-            reserved.result.other_max_concurrency_at_max_model_len,
-            Some(6.0)
+            report.result.other_max_concurrency_at_max_model_len,
+            concurrency
         );
     }
 }

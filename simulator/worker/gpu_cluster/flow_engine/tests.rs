@@ -365,7 +365,7 @@ fn an_early_hand_offs_remainder_starts_at_the_first_token_and_shares_its_link() 
             cluster.register_comm_group(1_001, 1, "other", 10),
         )
     };
-    let held = |bytes| KvSource::Slices(vec![(sender, bytes)].into());
+    let held = |bytes| KvSource::from([(sender, bytes)]);
     let mut events = Vec::new();
 
     // All but the last 50 bytes, pulled alone over [0, 1.5) ms.

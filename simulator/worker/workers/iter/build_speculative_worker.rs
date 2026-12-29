@@ -26,7 +26,7 @@ use crate::worker::admission::{
 use crate::worker::config::BatchPolicy;
 use crate::worker::execution::SpeculativeIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
-use crate::worker::kv::{SharedKvAccounting, TierBytes};
+use crate::worker::kv::TierBytes;
 use crate::worker::types::{IterBatchPlan, WorkerConfig};
 
 use super::speculative_worker::{Prompts, SpeculativeFlow, SpeculativeWorker};
@@ -74,8 +74,6 @@ pub(super) struct SpeculativeParts<M: SpeculativeUnifiedModel> {
     /// `allocation_base + r * num_attn_shards ..` the next `num_attn_shards`.
     pub(super) allocation_base: u16,
     pub(super) num_attn_shards: u16,
-    /// One rank's KV accounting, which also sizes a pulled context.
-    pub(super) kv_accounting: SharedKvAccounting,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -142,7 +140,7 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
         num_partitions,
     );
     let kv_store = kv_cache_store(
-        Arc::clone(&kv_accounting),
+        kv_accounting,
         num_partitions,
         num_attn_shards,
         config,
@@ -227,7 +225,6 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
         flow,
         allocation_base: essentials.allocation_base,
         num_attn_shards,
-        kv_accounting,
     }
 }
 

@@ -406,7 +406,7 @@ where
                     head: worker,
                     req,
                     kv_tokens,
-                    source: KvSource::Slices(slices),
+                    source: slices,
                 });
             }
             PipelineHeadEvent::WritebackLanded {
@@ -440,7 +440,7 @@ where
                     head: worker,
                     req,
                     kv_tokens,
-                    ready: Some(KvSource::Slices(ready)),
+                    ready: Some(ready),
                     reservable: trigger == PdEarlyHandoff::Formation,
                 });
                 if let PdEarlyHandoff::AfterStage(_) = trigger {

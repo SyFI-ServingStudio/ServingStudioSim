@@ -7,7 +7,7 @@
 //! hands the request off with its context held on every stage
 //! (`PipelineHeadEvent::PrefillDone`). The stage pool turns that into a
 //! [`PipelineHandoff`] whose source is each stage's slice of the context and
-//! the stage's send group (`KvSource::Slices`); this flow forwards it to a
+//! the stage's send group (`KvSource`); this flow forwards it to a
 //! placement-chosen decode worker as `PdDecodeMsg::Handoff`. The decode
 //! worker pulls every slice at once (`GpuCluster::submit_kv_pull`, a gather
 //! into its receive group), decodes, and completes the request; its
@@ -729,14 +729,11 @@ mod tests {
         let mut senders: Vec<Vec<(u16, u16)>> = handed_off
             .iter()
             .map(|handoff| {
-                let KvSource::Slices(slices) = &handoff.source else {
-                    panic!("a pipeline hands off one slice per stage");
-                };
                 let block = |&(gid, _): &(u16, u64)| {
                     let (_, base, count, ..) = groups[usize::from(gid)];
                     (base, count)
                 };
-                slices.iter().map(block).collect()
+                handoff.source.iter().map(block).collect()
             })
             .collect();
         senders.sort_unstable();

@@ -51,7 +51,6 @@ pub(crate) fn build_pd_decode_worker<M: IterwiseUnifiedModel>(
         parts.engine.kv_store.num_partitions() as u16,
         parts.allocation_base,
         parts.num_attn_shards,
-        parts.kv_accounting,
         parts.engine.prompts.max_running_requests,
     );
     PdDecodeWorker {

@@ -130,20 +130,15 @@ pub enum PdDecodeMsg {
     /// PD handoff: this decode pool admits an already-prefilled request and must
     /// pull its KV from the sender's comm group. Only the sender side is in the
     /// wire message — the destination is the receiving decode worker's own
-    /// pre-registered comm group, which it already knows; the worker fills its
-    /// `recv_gid` in when assembling the internal `TransferPlan`.
+    /// pre-registered comm group, which it already knows.
     Handoff {
         req: RequestId,
-        /// Where the prefill side holds the KV: one sender comm group
-        /// (registered at prefill worker construction), or a pipeline's
-        /// per-stage slices with their bytes.
-        source: KvSource,
-        /// Total KV **tokens** produced by prefill and transferred for this
-        /// request. From a single sender group the decode side converts them
-        /// to wire bytes with its KV accounting's `transfer_bytes`; slices
-        /// carry the sender's bytes ([`GpuCluster::submit_kv_pull`]).
+        /// Where the prefill side holds the KV: its stages' slices, with
+        /// their bytes ([`GpuCluster::submit_kv_pull`]).
         ///
         /// [`GpuCluster::submit_kv_pull`]: crate::worker::GpuCluster::submit_kv_pull
+        source: KvSource,
+        /// Context tokens the prefill produced, which the decode reserves.
         tokens: u64,
         /// The prefill worker that holds this request's KV until the pull
         /// completes. Carried through the decode worker's pending-pull → in-
@@ -181,8 +176,8 @@ pub enum PdDecodeEvent {
     RequestComplete { worker: WorkerId, req: RequestId },
     /// A PD decode worker's pull just landed — the corresponding prefill worker
     /// can drop its held KV. `worker` is the decode worker (the emitter);
-    /// `prefill_worker` is the target prefill worker, copied from the pull's
-    /// `TransferPlan` so L6 can route the ack without consulting the request store.
+    /// `prefill_worker` is the target prefill worker, copied from the
+    /// hand-off so L6 can route the ack without consulting the request store.
     PullComplete {
         worker: WorkerId,
         req: RequestId,
@@ -222,21 +217,6 @@ impl From<RequestId> for PdDecodeMsg {
 }
 
 // ── PD transfer vocabulary ────────────────────────────────────────────────────
-
-/// Fully-resolved transfer plan used inside a decode worker's pending-pull
-/// queue. Sender side comes off the incoming `Handoff` message; destination
-/// side is the receiving decode worker's own comm-group id (pre-resolved at
-/// construction). `prefill_worker` is the owner of the held KV at the source
-/// side, threaded through so the decode worker can ack the prefill side once
-/// the pull lands. `tokens` is the wire KV count; from a single sender group
-/// `cluster.submit_kv_pull` sends its `transfer_bytes`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TransferPlan {
-    pub source: KvSource,
-    pub recv_gid: u16,
-    pub tokens: u64,
-    pub prefill_worker: WorkerId,
-}
 
 // ── layer-wise AFD vocabulary (disagg attn / ffn workers) ──────────────────────
 //

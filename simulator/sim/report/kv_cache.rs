@@ -144,18 +144,10 @@ fn write_report(out: &mut String, report: &KvCacheReport, partitions: usize) {
     let vllm = options.kv_overhead == KvOverhead::Vllm;
 
     // Shape, budget and options.
-    let mut budget = format!(
+    let budget = format!(
         "budget {} per GPU",
         human_bytes(per_gpu(accounting.budget_bytes))
     );
-    if accounting.reserved_units > 0 {
-        let reserved = accounting.reserved_units * accounting.bytes_per_unit;
-        let _ = write!(
-            budget,
-            ", {} set aside by the worker",
-            human_bytes(per_gpu(reserved))
-        );
-    }
     let _ = writeln!(
         out,
         "  {} × {} · {budget}",

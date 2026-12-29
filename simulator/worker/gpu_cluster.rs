@@ -21,7 +21,7 @@
 //! Why per-group state (not per-GPU): the members of a comm group always sync,
 //! so a group's links fill and drain together. Workers register their group
 //! once at construction ([`GpuCluster::register_comm_group`]) and receive a
-//! `u16` id that flows through `PrefillDone` / `Handoff` / `TransferPlan` — no
+//! `u16` id that flows through `PrefillDone` / `Handoff` — no
 //! `(base, count)` plumbing anymore.
 //!
 //! Why merge registry + timing: the two grow together as workers come online.
@@ -821,7 +821,7 @@ impl GpuCluster {
     /// Register one comm group covering `[base, base+count)`, owned by worker
     /// `(pool_tag, worker_id)`, and return its id. Workers register their
     /// attn-shard endpoint set once at construction; the returned id is what flows
-    /// through `PrefillDone` / `Handoff` / `TransferPlan`. The owner identity is
+    /// through `PrefillDone` / `Handoff`. The owner identity is
     /// carried so `submit_transfer` can label both ends of a transfer in the
     /// `gpu_cluster` log — `pool_tag` is the worker's cost-log pool literal.
     pub fn register_comm_group(
@@ -952,10 +952,9 @@ impl GpuCluster {
         self.submit_legs(at, kind, vec![(leg, tag.to_string(), Vec::new())])
     }
 
-    /// Pull a handed-off request's KV from `source` into `recv_gid`: one
-    /// transfer of `receiver_bytes` from a single sender group, or the slices a
-    /// pipeline's stages each hold. It lands when every byte is resident at
-    /// `recv_gid`.
+    /// Pull a handed-off request's KV from `source`, the slices a pipeline's
+    /// stages each hold, into `recv_gid`. It lands when every byte is resident
+    /// there.
     ///
     /// Slices that stay inside `recv_gid`'s NVLink domain, or any pull under
     /// [`PdTransfer::Owner`] / a NIC cap / a receiver with no rail peers, are one
@@ -972,18 +971,11 @@ impl GpuCluster {
         at: Time,
         source: &KvSource,
         recv_gid: u16,
-        receiver_bytes: impl FnOnce() -> u64,
         kind: &'static str,
         tag: &str,
     ) -> TransferId {
-        let slices = match source {
-            KvSource::Group(send_gid) => {
-                return self.submit_transfer(at, *send_gid, recv_gid, receiver_bytes(), kind, tag)
-            }
-            KvSource::Slices(slices) => slices,
-        };
-        let Some((peers, owner, buckets)) = self.rail_buckets(recv_gid, slices) else {
-            return self.submit_gather(at, slices, recv_gid, kind, tag);
+        let Some((peers, owner, buckets)) = self.rail_buckets(recv_gid, source) else {
+            return self.submit_gather(at, source, recv_gid, kind, tag);
         };
         let mut legs = Vec::with_capacity(buckets.len());
         for (p, bucket) in buckets.into_iter().enumerate() {
@@ -1423,17 +1415,10 @@ fn per_link(bytes: u64, links: u16) -> u64 {
 }
 
 /// Where a handed-off request's KV sits on the prefill side, as a PD hand-off
-/// carries it ([`GpuCluster::submit_kv_pull`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KvSource {
-    /// One sender comm group holding the whole context; the receiver sizes the
-    /// pull with its own KV accounting (`KvAccounting::transfer_bytes`).
-    Group(u16),
-    /// One `(send group, bytes)` slice per sender, sized by the sender: a
-    /// pipeline whose stages each hold only their own layers' KV. Each slice
-    /// routes on its own (sender, receiver) hop.
-    Slices(Rc<[(u16, u64)]>),
-}
+/// carries it ([`GpuCluster::submit_kv_pull`]): one `(send group, bytes)` slice
+/// per pipeline stage, which holds only its own layers' KV and sizes it. Each
+/// slice routes on its own (sender, receiver) hop.
+pub type KvSource = Rc<[(u16, u64)]>;
 
 /// `gpu_cluster` log tags of a rail-balanced PD transfer's legs: the inter
 /// fabric crossing, and the NVLink hop between a rail peer and the owner.
@@ -1914,11 +1899,11 @@ mod tests {
     }
 
     fn slices(stages: &[u16], bytes: u64) -> KvSource {
-        KvSource::Slices(stages.iter().map(|&s| (s, bytes)).collect())
+        stages.iter().map(|&s| (s, bytes)).collect()
     }
 
     fn pull(c: &mut GpuCluster, source: &KvSource, owner: u16) -> Time {
-        let id = c.submit_kv_pull(Time::ZERO, source, owner, || 0, "pd_kv_pull", "");
+        let id = c.submit_kv_pull(Time::ZERO, source, owner, "pd_kv_pull", "");
         land(c, id)
     }
 
@@ -1953,7 +1938,7 @@ mod tests {
         let source = slices(&stages, 1_000_000);
         let ids = [0, 2].map(|owner| {
             let owner = ranks[owner];
-            c.submit_kv_pull(Time::ZERO, &source, owner, || 0, "pd_kv_pull", "")
+            c.submit_kv_pull(Time::ZERO, &source, owner, "pd_kv_pull", "")
         });
         assert_eq!(ids.map(|id| land(&mut c, id)), [Time::from_ms(2.3); 2]);
     }
@@ -1995,14 +1980,7 @@ mod tests {
         // A pull into the replica's whole group (no single domain) is the
         // owner gather: 4 MB over its 64 NICs.
         let at = Time::from_ms(2e6);
-        let whole = c.submit_kv_pull(
-            at,
-            &slices(&stages, 1_000_000),
-            replica,
-            || 0,
-            "pd_kv_pull",
-            "",
-        );
+        let whole = c.submit_kv_pull(at, &slices(&stages, 1_000_000), replica, "pd_kv_pull", "");
         assert!(c.rail_buckets(replica, &[(stages[0], 1)]).is_none());
         assert_eq!(c.earliest_landing(whole), at + Time::from_ms(1.0));
     }

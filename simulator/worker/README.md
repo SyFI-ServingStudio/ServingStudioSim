@@ -249,8 +249,7 @@ write their own `tick` around it, so a colocated worker and a PD decode pool
 decode alike. The PD worker also holds `Handoffs` (`admission/handoffs.rs`). A
 `PdDecodeMsg::Handoff` is placed on a rank as a new request is (`dp_placement`)
 when it arrives, waits in that rank's FIFO until its whole footprint fits,
-reserves it (`KvCacheStore::reserve`), and pulls its context
-(`KvAccounting::transfer_bytes`) into that rank's own receive comm group. At the
+reserves it (`KvCacheStore::reserve`), and pulls its context into that rank's own receive comm group. At the
 first formation at or after the pull lands it is committed resident, enters
 decode with the prefill's first token already emitted, and
 `PdDecodeEvent::PullComplete` lets the prefill release its KV.
@@ -559,7 +558,7 @@ left is held (`KvCacheStore::hold`, still counted in capacity) and emitted as
 slice of them (`StageHandoffBytes`, `kv/shared/handoff_bytes.rs`: every stage
 layout's one-copy model bytes at the context). The decode rank gathers the
 slices into its receive group (`GpuCluster::submit_kv_pull`,
-`KvSource::Slices`); its `PullComplete` returns as `PipelineHeadMsg::ReleaseKv`,
+`KvSource`); its `PullComplete` returns as `PipelineHeadMsg::ReleaseKv`,
 which `pd_release: retain` (default) turns into the session's retained prefix
 and `drop` frees. The stages carry `PdStage`. A one-output request completes
 at the head. With `writeback_target: sticky-prefill` (`pd_writeback`) the

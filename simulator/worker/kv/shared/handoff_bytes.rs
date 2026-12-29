@@ -2,7 +2,7 @@
 //!
 //! Each pipeline stage caches only its own layers, so a decode rank pulls one
 //! slice from every stage ([`GpuCluster::submit_kv_pull`] with
-//! `KvSource::Slices`). A slice is the model's own bytes of that stage's
+//! `KvSource`). A slice is the model's own bytes of that stage's
 //! layout for the request's context ([`KvCachePart::one_copy_bytes_at`]):
 //! every per-token and compressed part up to the context, each sliding window
 //! up to its window, and one copy of each per-request state. Engine padding,

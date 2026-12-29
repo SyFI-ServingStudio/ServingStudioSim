@@ -4,14 +4,12 @@
 //! The worker places a hand-off on a rank when it arrives, as it places a new
 //! request; the hand-off waits in that rank's FIFO until its whole footprint
 //! fits, reserves it there, and pulls its prompt KV into the rank's own receive
-//! comm group: from a prefill instance's send group, every part of this layout,
-//! recurrent state included (`KvAccounting::transfer_bytes`); or, from a
-//! prefill pipeline, one gather of the slices its stages hold, sized by the
-//! sender (`KvSource::Slices`, `kv/shared/handoff_bytes.rs`). A head that does
-//! not fit stops only its own rank ([`HandoffQueue`] has the other orders). At the first formation at or after the pull lands it enters
-//! decode with the prefill's first token already emitted, which the client
-//! sees only now (`record_decode_takeover`), and the prefill
-//! instance is told (`PullComplete`) that it may release the source KV. As with
+//! comm group: one gather of the slices the prefill pipeline's stages hold, sized
+//! by the sender (`KvSource`, `kv/shared/handoff_bytes.rs`). A head that does
+//! not fit stops only its own rank ([`HandoffQueue`] has the other orders). At
+//! the first formation at or after the pull lands it enters decode with the
+//! prefill's first token already emitted, which the client sees only now
+//! (`record_decode_takeover`), and the prefill instance is told (`PullComplete`) that it may release the source KV. As with
 //! vLLM's KV connector, pulls start and land on scheduling steps: the worker
 //! calls [`Handoffs::advance`] at each step boundary. Several
 //! pulls may be in flight; the cluster serializes those sharing a link.
@@ -35,7 +33,7 @@ use crate::worker::admission::bounded_future::BoundedFuture;
 use crate::worker::admission::placement::SessionPlacement;
 use crate::worker::admission::request_steps::{choose_rank, RankPrompts};
 use crate::worker::gpu_cluster::{KvSource, SharedGpuCluster, TransferId};
-use crate::worker::kv::{KvCacheStore, KvFootprint, SharedKvAccounting};
+use crate::worker::kv::{KvCacheStore, KvFootprint};
 use crate::worker::shared::advance_scope::PartitionId;
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::PdDecodeEvent;
@@ -116,28 +114,20 @@ struct InFlightPull {
 }
 
 /// The per-stage bytes `full` holds beyond `part`, each stage's remainder on
-/// its own group; a single-group source has no parts, so its remainder is
-/// `full` itself.
+/// its own group.
 fn remainder_source(full: &KvSource, part: &KvSource) -> KvSource {
-    match (full, part) {
-        (KvSource::Slices(full), KvSource::Slices(part)) => {
-            assert_eq!(
-                full.len(),
-                part.len(),
-                "early and final hand-offs list the same stages"
-            );
-            KvSource::Slices(
-                full.iter()
-                    .zip(part.iter())
-                    .map(|(&(group, all), &(part_group, some))| {
-                        debug_assert_eq!(group, part_group, "a stage's slice keeps its group");
-                        (group, all.saturating_sub(some))
-                    })
-                    .collect(),
-            )
-        }
-        _ => full.clone(),
-    }
+    assert_eq!(
+        full.len(),
+        part.len(),
+        "early and final hand-offs list the same stages"
+    );
+    full.iter()
+        .zip(part.iter())
+        .map(|(&(group, all), &(part_group, some))| {
+            debug_assert_eq!(group, part_group, "a stage's slice keeps its group");
+            (group, all.saturating_sub(some))
+        })
+        .collect()
 }
 
 /// How a PD decode worker queues hand-offs before their pull
@@ -183,7 +173,6 @@ pub struct Handoffs {
     /// Per rank: the comm group over the rank's GPUs that receives its pulls.
     receive_group_ids: Vec<u16>,
     /// Sizes a pull: every part of the layout for the context.
-    kv_accounting: SharedKvAccounting,
     /// Scratch for the pulls landing at one formation.
     landed: Vec<InFlightPull>,
     /// With a write-back: each request that entered decode through a pull,
@@ -206,11 +195,7 @@ pub struct Handoffs {
 }
 
 impl Handoffs {
-    pub(crate) fn new(
-        cluster: SharedGpuCluster,
-        receive_group_ids: Vec<u16>,
-        kv_accounting: SharedKvAccounting,
-    ) -> Self {
+    pub(crate) fn new(cluster: SharedGpuCluster, receive_group_ids: Vec<u16>) -> Self {
         assert!(
             !receive_group_ids.is_empty(),
             "a PD decode worker needs one receive group per rank"
@@ -220,7 +205,6 @@ impl Handoffs {
             in_flight: Vec::new(),
             cluster,
             receive_group_ids,
-            kv_accounting,
             landed: Vec::new(),
             pulled: None,
             rank_cap: None,
@@ -397,7 +381,7 @@ impl Handoffs {
         kv_store.reserve(handoff.request, partition, footprint, now);
         // Reserved before the prefill holds anything: nothing to pull yet.
         let transfers = match &handoff.source {
-            Some(source) => vec![self.pull(now, source, partition, handoff.context_tokens, "")],
+            Some(source) => vec![self.pull(now, source, partition, "")],
             None => Vec::new(),
         };
         let request = handoff.request;
@@ -416,19 +400,11 @@ impl Handoffs {
     }
 
     /// Pull `source` into `partition`'s receive group from `at`.
-    fn pull(
-        &self,
-        at: Time,
-        source: &KvSource,
-        partition: u16,
-        context_tokens: u64,
-        tag: &str,
-    ) -> TransferId {
+    fn pull(&self, at: Time, source: &KvSource, partition: u16, tag: &str) -> TransferId {
         self.cluster.borrow_mut().submit_kv_pull(
             at,
             source,
             self.receive_group_ids[usize::from(partition)],
-            || self.kv_accounting.transfer_bytes(context_tokens),
             "pd_kv_pull",
             tag,
         )
@@ -450,7 +426,7 @@ impl Handoffs {
         };
         let pull = &self.in_flight[position];
         let rest = remainder_source(source, pull.pulled.as_ref().unwrap());
-        let transfer = self.pull(at, &rest, pull.partition, handoff.context_tokens, "final");
+        let transfer = self.pull(at, &rest, pull.partition, "final");
         let pull = &mut self.in_flight[position];
         pull.transfers.push(transfer);
         pull.rest_sent = true;
@@ -471,7 +447,7 @@ impl Handoffs {
                 .source
                 .filter(|_| self.in_flight[position].pulled.is_none())
             {
-                let transfer = self.pull(now, &source, partition, handoff.context_tokens, "");
+                let transfer = self.pull(now, &source, partition, "");
                 let pull = &mut self.in_flight[position];
                 pull.transfers.push(transfer);
                 pull.pulled = Some(source);
@@ -487,7 +463,7 @@ impl Handoffs {
                 Some(part) => (remainder_source(source, part), "final"),
                 None => (source.clone(), ""),
             };
-            let transfer = self.pull(now, &source, partition, handoff.context_tokens, tag);
+            let transfer = self.pull(now, &source, partition, tag);
             self.in_flight[position].transfers.push(transfer);
         }
         let request = handoff.request;

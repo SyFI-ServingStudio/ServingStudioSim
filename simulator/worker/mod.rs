@@ -36,8 +36,8 @@ pub use kv::{PrefixCacheConfig, PrefixCacheMode, PrefixCachePolicy};
 pub use types::{
     AttnWorkerEvent, AttnWorkerMsg, DecodeWriteback, FfnPullSource, FfnTask, FfnTaskKind,
     FfnWorkerEvent, FfnWorkerMsg, IterEndState, PdDecodeEvent, PdDecodeMsg, PipelineHeadEvent,
-    PipelineHeadMsg, PipelineMicrobatch, PipelineStageEvent, PipelineStageMsg, TransferPlan,
-    WorkerConfig, WorkerEventCommon, WorkerMsgCommon, WorkerStatus,
+    PipelineHeadMsg, PipelineMicrobatch, PipelineStageEvent, PipelineStageMsg, WorkerConfig,
+    WorkerEventCommon, WorkerMsgCommon, WorkerStatus,
 };
 pub(crate) use workers::afd_attention::build_afd_attention_worker;
 pub use workers::afd_attention::SlotAttentionWorker;

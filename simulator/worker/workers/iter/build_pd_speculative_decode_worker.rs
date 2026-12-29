@@ -17,7 +17,6 @@ use contract::SpeculativeUnifiedModel;
 use crate::worker::admission::handoffs::Handoffs;
 use crate::worker::admission::request_steps::LifecycleStages;
 use crate::worker::gpu_cluster::SharedGpuCluster;
-use crate::worker::kv::SharedKvAccounting;
 use crate::worker::types::WorkerConfig;
 
 use super::build_speculative_worker::speculative_parts;
@@ -63,7 +62,6 @@ pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
         parts.flow.kv_store.num_partitions() as u16,
         parts.allocation_base,
         parts.num_attn_shards,
-        parts.kv_accounting,
         parts.flow.max_running_requests,
     );
     PdSpeculativeDecodeWorker {
@@ -84,7 +82,6 @@ pub(super) fn pd_handoffs(
     ranks: u16,
     allocation_base: u16,
     num_attn_shards: u16,
-    kv_accounting: SharedKvAccounting,
     max_running_requests: Option<u32>,
 ) -> Handoffs {
     let receive_group_ids = (0..ranks)
@@ -102,7 +99,7 @@ pub(super) fn pd_handoffs(
         .into_iter()
         .chain(max_running_requests)
         .min();
-    let handoffs = Handoffs::new(cluster, receive_group_ids, kv_accounting)
+    let handoffs = Handoffs::new(cluster, receive_group_ids)
         .with_rank_cap(rank_cap)
         .with_handoff_queue(config.pd_handoff_queue);
     if config.pd_writeback {
@@ -201,7 +198,8 @@ mod tests {
     fn handoff(req: u32, send_gid: u16, tokens: u64) -> PdDecodeMsg {
         PdDecodeMsg::Handoff {
             req: RequestId(req),
-            source: crate::worker::gpu_cluster::KvSource::Group(send_gid),
+            // The fake model caches one byte per token.
+            source: [(send_gid, tokens)].into(),
             tokens,
             prefill_worker: PREFILL,
         }

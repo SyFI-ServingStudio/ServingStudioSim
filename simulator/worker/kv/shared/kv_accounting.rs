@@ -217,8 +217,6 @@ pub struct KvAccounting {
     budget_bytes: u64,
     /// GPUs one partition's budget spans, kept only for the report.
     attention_shards: u16,
-    /// Units [`Self::reserving`] set aside out of the resolved capacity.
-    reserved_units: u64,
     overhead: KvOverhead,
     bytes_per_unit: u64,
     capacity_units: u64,
@@ -390,7 +388,6 @@ impl KvAccounting {
             options,
             budget_bytes,
             attention_shards: 1,
-            reserved_units: 0,
             bytes_per_unit,
             capacity_units,
             per_token,
@@ -425,16 +422,6 @@ impl KvAccounting {
         self.needed_to_admit(prompt_tokens) + self.align_estimate_units
     }
 
-    /// The same accounting with `units` of capacity set aside, as PD decode
-    /// does for its pull backlog.
-    pub fn reserving(&self, units: u64) -> Self {
-        Self {
-            capacity_units: self.capacity_units.saturating_sub(units).max(1),
-            reserved_units: self.reserved_units + units,
-            ..self.clone()
-        }
-    }
-
     /// The same accounting, recorded as spanning `attention_shards` GPUs: the
     /// report divides the partition's bytes by them. Charges do not change.
     pub fn over_attention_shards(self, attention_shards: u16) -> Self {
@@ -458,10 +445,6 @@ impl KvAccounting {
 
     pub fn budget_bytes(&self) -> u64 {
         self.budget_bytes
-    }
-
-    pub fn reserved_units(&self) -> u64 {
-        self.reserved_units
     }
 
     /// Allocation and resume granularity; 1 when blocks are not modeled.
@@ -626,11 +609,6 @@ impl KvAccounting {
     /// Whether every charge grows linearly with context.
     pub fn linear_units_per_token(&self) -> Option<u64> {
         self.linear_units_per_token
-    }
-
-    /// Bytes of a request at `len` context tokens, as a KV transfer moves them.
-    pub fn transfer_bytes(&self, len: u64) -> u64 {
-        self.held_while_running(len, 1) * self.bytes_per_unit
     }
 
     fn sparse(&self) -> bool {
@@ -986,7 +964,6 @@ mod tests {
         assert_eq!(accounting.needed_to_admit(1_234), 1_234);
         assert_eq!(accounting.footprint(100, 50), 150);
         assert_eq!(accounting.growth_over(100, 7), 7);
-        assert_eq!(accounting.transfer_bytes(10), 10_000);
         let positions = accounting.resume_positions(80, 120);
         assert_eq!(positions.floor(100), 100, "any length resumes");
         assert_eq!(accounting.entry_charge(&positions), 120);
@@ -1434,7 +1411,10 @@ mod tests {
                     pooled.estimated_request_units(len)
                 );
                 assert_eq!(outside.needed_to_admit(len), pooled.needed_to_admit(len));
-                assert_eq!(outside.transfer_bytes(len), pooled.transfer_bytes(len));
+                assert_eq!(
+                    outside.held_while_running(len, 1),
+                    pooled.held_while_running(len, 1)
+                );
                 assert_eq!(
                     outside.estimated_request_by_part(len).len(),
                     pooled.estimated_request_by_part(len).len()
