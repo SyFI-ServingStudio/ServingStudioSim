@@ -19,7 +19,7 @@
 //! context limit, whose window vLLM clips
 //! ([`SpeculativeDecodeInput::verify_query_len`]); `decode_tokens` sums the
 //! per-request widths. It does not own how far a request advances after the
-//! verify: that is the lifecycle's `DecodeCompletion`.
+//! verify: that is the lifecycle's `SpeculativeDecodeCompletion`.
 
 use crate::worker::kv::KvCacheStore;
 use std::sync::Arc;

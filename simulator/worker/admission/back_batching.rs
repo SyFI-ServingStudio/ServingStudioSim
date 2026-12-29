@@ -12,7 +12,7 @@ use crate::worker::kv::KvCacheStore;
 use crate::worker::shared::back_stash::{BackEntry, BackStash};
 use crate::worker::types::IterBatchPlan;
 
-pub(super) struct BackBatching {
+pub(in crate::worker) struct BackBatching {
     stash: BackStash,
     /// Steps formed so far.
     step: u64,
@@ -24,7 +24,7 @@ pub(super) struct BackBatching {
 }
 
 impl BackBatching {
-    pub(super) fn new(stash: BackStash) -> Self {
+    pub(in crate::worker) fn new(stash: BackStash) -> Self {
         Self {
             stash,
             step: 0,
@@ -39,7 +39,7 @@ impl BackBatching {
     /// run (e.g. every waiting prompt blocked on KV the stash's own requests
     /// hold) counts as not pending, so the stash flushes instead of waiting
     /// for a step that never comes. Returns whether the step runs at all.
-    pub(super) fn plan(
+    pub(in crate::worker) fn plan(
         &mut self,
         kv_store: &KvCacheStore,
         batch_plan: &mut IterBatchPlan,
@@ -90,7 +90,7 @@ impl BackBatching {
 
     /// The prompts of `partition` that waited for the back pass this step
     /// carried, each with whether it was reprocessed.
-    pub(super) fn take_flushed(&mut self, partition: u16) -> Vec<(RequestId, bool)> {
+    pub(in crate::worker) fn take_flushed(&mut self, partition: u16) -> Vec<(RequestId, bool)> {
         let flushed: Vec<(RequestId, bool)> = self
             .waiting
             .iter()
@@ -105,7 +105,12 @@ impl BackBatching {
 
     /// `request`'s final chunk ran in this step: whether it now waits for a
     /// later step's back pass.
-    pub(super) fn defers(&mut self, request: RequestId, partition: u16, reprocessed: bool) -> bool {
+    pub(in crate::worker) fn defers(
+        &mut self,
+        request: RequestId,
+        partition: u16,
+        reprocessed: bool,
+    ) -> bool {
         let defers = !self.flushing.contains(&request);
         if defers {
             self.waiting.insert(request, (partition, reprocessed));

@@ -24,8 +24,8 @@ pub enum DpPlacementPolicy {
 }
 
 /// Session-affine placement over HBM-retained prefixes, the first step of the
-/// pool-level form of the in-worker rule (`ChunkedPrefillAdmission::
-/// choose_partition`: `retained_prefix_partition`, then a sticky session's
+/// pool-level form of the in-worker rule (`SessionPlacement::place`:
+/// `retained_prefix_partition`, then a sticky session's
 /// last partition): a session whose prefix KV is retained in some worker's HBM
 /// prefix cache goes back to the worker retaining the most of it (ties to the
 /// lower index). `retained_prefix_tokens` peeks HBM only, so `None` covers a

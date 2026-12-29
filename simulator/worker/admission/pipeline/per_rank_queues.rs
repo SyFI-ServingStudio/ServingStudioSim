@@ -25,13 +25,12 @@
 
 use crate::worker::kv::KvCacheStore;
 
-use crate::worker::admission::fresh_reads::{AtHead, FreshQueue, FreshReads, FreshSource, PolicyQueue};
+use crate::worker::admission::fresh_reads::{FreshSource, HeadPass, PolicyQueue};
 use crate::worker::admission::placement::SessionPlacement;
 use crate::worker::admission::policy::Queued;
 use crate::worker::admission::prefill_rank::Rank;
-use crate::worker::admission::started_order::{
-    Admitted, FillPrefillBudget, FreshGate, StartedOrder,
-};
+use crate::worker::admission::request_steps::refresh_queue;
+use crate::worker::admission::started_order::{Admitted, FillPrefillBudget, FreshGate, StartedOrder};
 use crate::worker::admission::{
     AdmissionCandidate, Deadline, EnqueueSequence, LoadBalance, PendingOrderPolicy,
 };
@@ -99,22 +98,7 @@ impl<P: PendingOrderPolicy> PerRankQueues<P> {
         now: Time,
     ) {
         for (rank, prompts) in self.ranks.iter_mut().enumerate() {
-            let rank = rank as PartitionId;
-            let queue = &mut prompts.queue;
-            // A hit computes only its new tokens: its context is in HBM or a
-            // tier.
-            queue.promote(now, |candidate| {
-                kv_store.reusable_prefix_tokens(
-                    rank,
-                    candidate.fresh_prompt_tokens,
-                    candidate.session_input,
-                )
-            });
-            if let Some(horizon) = queue.at_risk_horizon() {
-                let at_risk =
-                    horizon > 0 && FreshReads::held_context_at_risk(rank, queue, kv_store, horizon);
-                queue.set_hits_first(at_risk);
-            }
+            refresh_queue(&mut prompts.queue, kv_store, rank as PartitionId, now);
         }
         for (rank, candidate) in lifecycle.land_copies(now) {
             self.ranks[usize::from(rank)].started.push(candidate);
@@ -265,48 +249,21 @@ where
         let mut queue = PolicyQueue::new(queue, queue_context);
         let mut finished = 0;
         let mut remaining_budget = budget;
-        let mut passed_over = Vec::new();
-        // Set once an overdue-only pass goes on with the landed reads.
-        let mut unblocking = false;
+        let mut pass = HeadPass::new(gate.queues);
         while remaining_budget > 0 {
-            let Some((source, candidate)) =
-                lifecycle
-                    .reads
-                    .peek(rank, &mut queue, kv_store, gate.queues, unblocking)
+            let Some((source, candidate)) = lifecycle
+                .reads
+                .next_admissible(rank, &mut queue, kv_store, &mut pass, now)
             else {
                 break;
             };
-            match lifecycle.reads.at_head(
-                rank,
-                &mut queue,
-                kv_store,
-                source,
-                candidate,
-                &mut passed_over,
-                now,
-            ) {
-                AtHead::Admit => {}
-                AtHead::Moved => continue,
-                AtHead::Stop
-                    if lifecycle
-                        .reads
-                        .unblock_with_landed(rank, gate.queues, &mut unblocking) =>
-                {
-                    continue
-                }
-                AtHead::Stop => break,
-            }
             let resolved = kv_store.preview_prefill_context(
                 rank,
                 candidate.fresh_prompt_tokens,
                 candidate.session_input,
             );
             let remaining = resolved.remaining_prefill_tokens();
-            // A landed read goes first, whatever its key.
-            let head_rank = match source {
-                FreshSource::Landed => None,
-                FreshSource::Queued(_) => queue.head_rank(),
-            };
+            let head_rank = queue.rank_from(source);
             let pending = source == FreshSource::Queued(Queued::Pending);
             if !gate.admits(pending, remaining, head_rank) {
                 break;
@@ -336,7 +293,7 @@ where
                 finished += 1;
             }
         }
-        FreshReads::return_passed_over(&mut queue, passed_over);
+        pass.end(&mut queue);
         Admitted {
             taken: budget - remaining_budget,
             finished,

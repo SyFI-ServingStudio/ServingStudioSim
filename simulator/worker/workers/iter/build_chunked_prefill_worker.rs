@@ -20,63 +20,30 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use common::{PoolId, SharedRequests, WorkerId};
-use contract::{IterwiseUnifiedModel, PrefixRedistribution};
+use common::{IdMap, PoolId, SharedRequests, WorkerId};
+use contract::{IterwiseUnifiedModel, PrefixRedistribution, UnifiedArchInput};
 use crate::log::PrefixCacheLogger;
+use crate::worker::admission::back_batching::BackBatching;
+use crate::worker::admission::bounded_future::BoundedFuture;
+use crate::worker::admission::external_decode::ExternalDecode;
+use crate::worker::admission::fresh_reads::FreshReads;
+use crate::worker::admission::placement::SessionPlacement;
 use crate::worker::admission::{
-    ChunkEndAlignment, ChunkedPrefillAdmission, LoadBalance, PendingOrder,
+    BudgetTally, ChunkEndAlignment, Deadline, EnqueueSequence, LoadBalance, PendingOrder,
+    PrefillSplit, StartedOrder,
 };
+use crate::worker::config::{BatchPolicy, KvAdmissionConfig};
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::kv::{RetainedScale, TierBytes};
 use crate::worker::shared::back_stash::{back_window, model_probe, BackStash};
-use crate::worker::types::WorkerConfig;
+use crate::worker::types::{IterBatchPlan, WorkerConfig};
 
-use super::iter_batch_worker::{ChunkedPrefillWorker, IterBatchWorker};
+use super::chunked_prefill_worker::{ChunkedPrefillWorker, Prompts, RankPrompts};
 use crate::worker::workers::iter_build_essentials::{
     kv_cache_store_with_retained_scale, prefill_chunk_end_quantum, prepare_iter_build_essentials,
     resolve_kv_accounting, with_hisparse_host_tier, with_host_tiers,
 };
-
-/// The config's per-rank scheduling options on a chunked lifecycle: chunk-end
-/// alignment, prefill budget, started order, force-schedule bound, ranked
-/// order, sticky sessions under host tiers or `external_decode`, the tier
-/// read-wait bound, and `external_decode`. Shared with the speculative recipe,
-/// so a speculating engine schedules prompts by the same rules.
-pub(super) fn with_chunked_scheduling<D>(
-    admission: ChunkedPrefillAdmission<PendingOrder, D>,
-    chunk_end_alignment: Option<ChunkEndAlignment>,
-    config: &WorkerConfig,
-    id: WorkerId,
-) -> ChunkedPrefillAdmission<PendingOrder, D> {
-    let admission = match chunk_end_alignment {
-        Some(alignment) => admission.with_chunk_end_alignment(alignment),
-        None => admission,
-    }
-    .with_microbatch_budget(config.microbatch_budget)
-    .with_budget_tally(id.0)
-    .with_started_order(config.started_order);
-    let mut admission = match config.force_schedule {
-        Some(schedule) => admission.with_force_schedule(schedule),
-        None => admission,
-    };
-    if let Some(rank) = config.prefill_rank {
-        admission = admission.with_prefill_rank(rank);
-    }
-    if config.sticky_sessions() {
-        admission = admission.with_sticky_sessions();
-    }
-    if let Some(slack) = config.cross_prefix_affinity_slack {
-        admission = admission.with_soft_cross_affinity(slack);
-    }
-    if let Some(read_wait) = config.prefix_tier_read_wait {
-        admission = admission.with_read_wait(read_wait);
-    }
-    if config.external_decode {
-        admission = admission.with_external_decode();
-    }
-    admission
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
@@ -149,40 +116,95 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         &config,
     );
     let kv_store = with_host_tiers(kv_store, tier_bytes, &config, essentials.tiers_reports);
-    let balance = LoadBalance::for_dp(num_partitions, config.dp_placement);
-    let admission = ChunkedPrefillAdmission::new(
-        (0..num_partitions)
-            .map(|_| (PendingOrder::new(config.pending_order), ()))
-            .collect(),
-        max_batch_tokens,
-        config.batch_policy,
-        config.kv_admission,
-        balance,
+    assert!(max_batch_tokens > 0, "chunked prefill cap must be positive");
+    let bounded = match config.kv_admission {
+        KvAdmissionConfig::FullFootprint => None,
+        KvAdmissionConfig::BoundedFuture(bounded) => {
+            assert_eq!(
+                num_partitions, 1,
+                "bounded-future KV admission is validated only for one attention partition"
+            );
+            Some(BoundedFuture::new(bounded))
+        }
+    };
+    assert_eq!(
+        config.microbatch_budget.split,
+        PrefillSplit::Greedy,
+        "an even split needs a pipeline"
     );
-    let admission = with_chunked_scheduling(
-        admission,
-        chunk_end_quantum.map(ChunkEndAlignment::on_blocks),
-        &config,
-        id,
-    );
-    let admission = match config.back_batching {
-        Some(spec) => admission.with_back_stash(BackStash::new(
+    let queue = || {
+        let mut queue = Deadline::new(PendingOrder::new(config.pending_order));
+        if let Some(schedule) = config.force_schedule {
+            queue = queue.with_force_schedule(schedule);
+        }
+        if let Some(rank) = config.prefill_rank {
+            queue = queue.with_rank(rank);
+        }
+        queue
+    };
+    let mut reads = FreshReads::new(num_partitions);
+    if let Some(read_wait) = config.prefix_tier_read_wait {
+        reads.set_read_wait(read_wait);
+    }
+    let mut placement =
+        SessionPlacement::new(LoadBalance::for_dp(num_partitions, config.dp_placement));
+    if config.sticky_sessions() {
+        placement.set_sticky_sessions();
+    }
+    if let Some(slack) = config.cross_prefix_affinity_slack {
+        placement.set_soft_cross_affinity(slack);
+    }
+    let back = config.back_batching.map(|spec| {
+        BackBatching::new(BackStash::new(
             spec,
             model
                 .back_pass_window()
                 .unwrap_or_else(|| back_window(&model.kv_cache_layout())),
             num_partitions,
             model_probe(Arc::clone(&model), num_partitions),
-        )),
-        None => admission,
-    };
+        ))
+    });
 
-    IterBatchWorker::from_components(
-        essentials.context,
+    ChunkedPrefillWorker {
+        context: essentials.context,
         kv_store,
-        admission,
-        UnifiedIterExecution::new(model, essentials.cost),
-    )
+        execution: UnifiedIterExecution::new(model, essentials.cost),
+        prompts: Prompts {
+            ranks: (0..num_partitions)
+                .map(|_| RankPrompts {
+                    queue: queue(),
+                    started: Vec::new(),
+                })
+                .collect(),
+            started_order: match config.prefill_rank {
+                Some(_) => StartedOrder::Ranked,
+                None => config.started_order,
+            },
+            reads,
+            bounded,
+            budget: config.microbatch_budget,
+            max_batch_tokens,
+            chunk_end_alignment: chunk_end_quantum.map(ChunkEndAlignment::on_blocks),
+            decode_rows: match config.batch_policy {
+                BatchPolicy::Mix => 1,
+                BatchPolicy::SeparatePrefillPriority => 0,
+            },
+            prefilling: IdMap::default(),
+        },
+        placement,
+        enqueue_sequence: EnqueueSequence::default(),
+        batch_policy: config.batch_policy,
+        tally: config
+            .microbatch_budget
+            .varies()
+            .then(|| BudgetTally::new(id.0)),
+        external_decode: config.external_decode.then(ExternalDecode::default),
+        back,
+        batch_plan: IterBatchPlan::default(),
+        input: UnifiedArchInput::default(),
+        iterations: 0,
+        compute_end: None,
+    }
 }
 
 #[cfg(test)]
@@ -193,7 +215,6 @@ mod tests {
     use super::*;
     use common::{RequestId, SessionInput, Time};
     use contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision};
-    use contract::UnifiedArchInput;
     use crate::test_helpers::{shared_with, test_cluster, FakeModel};
     use kernel::LeafMetrics;
     use crate::worker::iter_worker::IterWorker;

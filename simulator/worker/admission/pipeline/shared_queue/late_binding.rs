@@ -54,7 +54,6 @@ use crate::worker::shared::advance_scope::PartitionId;
 
 use crate::worker::admission::fresh_reads::{FreshQueue, FreshReads};
 use crate::worker::admission::policy::{QueueAccess, Queued};
-use crate::worker::admission::prefill_rank::Rank;
 use crate::worker::admission::read_wait::ReadWaitPolicy;
 use crate::worker::admission::started_order::{StartedOrder, WorkAhead};
 use crate::worker::admission::{AdmissionCandidate, Deadline, PendingOrderPolicy};
@@ -390,10 +389,6 @@ impl FreshQueue for RankOffers {
     }
 
     fn restore_set_aside(&mut self) {}
-
-    fn head_rank(&self) -> Option<Rank> {
-        None
-    }
 }
 
 /// The most of `session_input`'s prefix any partition can reuse: how the

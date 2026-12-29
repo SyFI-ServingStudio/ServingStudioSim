@@ -39,9 +39,9 @@ different timelines and should not be hidden behind one giant FSM abstraction.
 |---|---|---|---|---|
 | `barebone` | `KvCacheStore` | `LocalPrefillDecodeAdmission<SessionStartOrder>` | `UnifiedIterExecution` | `IterBatchWorker` |
 | `hp_unified` | `KvCacheStore` with N partitions | `LocalPrefillDecodeAdmission<SessionStartOrder>` with prefix affinity then RR misses | `UnifiedIterExecution` | `IterBatchWorker` |
-| `chunked_prefill` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | `ChunkedPrefillAdmission<PendingOrder>` | `UnifiedIterExecution` | `IterBatchWorker` |
-| `speculative` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | `ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion>` | `SpeculativeIterExecution` | `IterBatchWorker` |
-| `speculative` as a `pd` decode pool (`build_pd_speculative_decode_worker`) | as `speculative` | `ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion, HandoffIngress>` | `SpeculativeIterExecution` | `IterBatchWorker` |
+| `chunked_prefill` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | own flow: per-rank `Deadline<PendingOrder>` queues, started prompts and reads | `UnifiedIterExecution` | `ChunkedPrefillWorker` |
+| `speculative` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | `ChunkedPrefillAdmission<PendingOrder>` | `SpeculativeIterExecution` | `IterBatchWorker` |
+| `speculative` as a `pd` decode pool (`build_pd_speculative_decode_worker`) | as `speculative` | `ChunkedPrefillAdmission<PendingOrder, HandoffIngress>` | `SpeculativeIterExecution` | `IterBatchWorker` |
 | `pd_prefill` | `KvCacheStore` with held-KV ledger | `PrefillHandoffAdmission<SessionStartOrder>` | `UnifiedIterExecution` | `IterBatchWorker` |
 | `pd_decode` | `KvCacheStore` less the reserved pull budget, no prefix tier | thin inline landed-request ingress | `UnifiedIterExecution` | `PullDecodeWorker` |
 | `disagg_attn` | `KvCacheStore` | `FreshRequestSlotAdmission<SessionStartOrder>` | `AttentionLayerExecutionAdapter` | `SlotAttentionWorker` + private `AttentionSlotPipeline` |
@@ -248,9 +248,13 @@ one stable head through `peek`/`pop`:
 - `FreshRequestSlotAdmission<P>` implements AFD's two-level admission: enqueue
   into `P` first, then reserve fitting heads and hand them to the slot shell.
 
-`DecodeCompletion` is a sub-axis of the chunked-prefill lifecycle, not a second
-lifecycle: it owns only how far one resident decode moves per iteration.
-`SingleTokenDecodeCompletion` is the ordinary one-row-in/one-token-out engine.
+`ChunkedPrefillWorker` composes no admission or shell: its file is its whole
+flow, from a request's arrival to its release. It calls the functions the other
+workers call (`admission/request_steps.rs`, `placement.rs`, `bounded_future.rs`,
+`fresh_reads.rs`) on the same `KvCacheStore`.
+
+`admission/decode_completion.rs` holds how far one resident decode moves per
+iteration: one token (`advance_one_token`), or a speculative verify.
 `SpeculativeDecodeCompletion` submits a `draft_tokens + 1` verify window per
 resident request (clipped at `max_model_len`, below) and retires the target's
 own token plus the leading run of accepted drafts, so its requests advance by
@@ -305,13 +309,13 @@ Execution owns the model, reusable input buffer shape, and `CostBuffers`:
   rows per resident decode, so `decode_tokens` counts query rows and request
   cardinality is no longer recoverable from it. The width is a worker-lifetime
   constant because it selects a profiled kernel shape; how far a request actually
-  advances after the verify belongs to the lifecycle's `DecodeCompletion`, not
+  advances after the verify belongs to the lifecycle's `SpeculativeDecodeCompletion`, not
   here.
   At the context limit the width follows vLLM's scheduler: a request with
   `resident` keys verifies `min(draft_tokens + 1, max_model_len - resident - 1)`
   rows (`SpeculativeDecodeInput::verify_query_len`), so the position it samples
   stays inside `max_model_len`. Its `kv_len` and `query_len` shrink together,
-  keeping necessary-work conservation, and `DecodeCompletion` retires no more
+  keeping necessary-work conservation, and `SpeculativeDecodeCompletion` retires no more
   tokens than those rows. Models whose decode kernels take one uniform
   width price that rare ragged row on their prefill (varlen) path, which is
   also how vLLM leaves the uniform-decode graph. The mixed-iteration token

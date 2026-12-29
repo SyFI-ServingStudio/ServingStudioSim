@@ -5,33 +5,32 @@ use common::{RequestId, Time};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::IterBatchPlan;
 
-mod back_batching;
-mod bounded_future;
+pub(in crate::worker) mod back_batching;
+pub(in crate::worker) mod bounded_future;
 mod chunked_prefill_admission;
 mod decode_completion;
 mod dsa_placement;
-mod external_decode;
-mod fresh_reads;
+pub(in crate::worker) mod external_decode;
+pub(in crate::worker) mod fresh_reads;
 mod fresh_request_slot_admission;
 mod local_prefill_decode_admission;
 mod microbatch_budget;
 mod pd_handoff;
 pub(crate) mod pipeline;
-mod placement;
+pub(in crate::worker) mod placement;
 mod policy;
 mod prefill_handoff_admission;
-mod prefill_rank;
+pub(in crate::worker) mod prefill_rank;
 mod read_wait;
 mod request_ingress;
-mod started_order;
+pub(in crate::worker) mod request_steps;
+pub(in crate::worker) mod started_order;
 mod token_budget;
 
 pub(crate) use chunked_prefill_admission::ChunkEndAlignment;
 pub use chunked_prefill_admission::ChunkedPrefillAdmission;
-pub(crate) use decode_completion::speculative_accepted_length;
-pub use decode_completion::{
-    DecodeCompletion, SingleTokenDecodeCompletion, SpeculativeDecodeCompletion,
-};
+pub use decode_completion::SpeculativeDecodeCompletion;
+pub(crate) use decode_completion::{advance_one_token, speculative_accepted_length};
 pub use dsa_placement::DsaCpConfig;
 pub use fresh_request_slot_admission::FreshRequestSlotAdmission;
 pub use local_prefill_decode_admission::LocalPrefillDecodeAdmission;
@@ -39,7 +38,9 @@ pub use microbatch_budget::{LateBudget, LoadBudget, MicrobatchBudget, PrefillSpl
 pub use pd_handoff::{EarlyHandoffNote, LandedWriteback, PrefillHandoff};
 pub use pipeline::PipelineAdmission;
 pub use placement::LoadBalance;
-pub(crate) use policy::EnqueueSequence;
+pub(crate) use microbatch_budget::BudgetTally;
+pub(crate) use policy::{EnqueueSequence, Queued};
+pub(crate) use request_ingress::LifecycleStages;
 pub use policy::{
     AdmissionCandidate, Deadline, FifoOrder, ForceSchedule, HitsFirst, LongestPrefixMatch,
     PendingOrder, PendingOrderKind, PendingOrderPolicy, SessionStartOrder, ShortestJobFirst,

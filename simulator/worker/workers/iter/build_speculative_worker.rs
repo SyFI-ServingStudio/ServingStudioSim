@@ -1,11 +1,11 @@
 //! Speculating chunked-prefill worker recipe.
 //!
-//! Same composition as `build_chunked_prefill_worker` on every axis but two: the
-//! lifecycle carries `SpeculativeDecodeCompletion` instead of the single-token
-//! one, and execution lowers a verify batch through `SpeculativeIterExecution`.
+//! It schedules prompts by the rules `ChunkedPrefillWorker` follows, with two
+//! differences: `SpeculativeDecodeCompletion` retires a verify instead of one
+//! token, and `SpeculativeIterExecution` lowers a verify batch.
 //! Both differences are the same underlying fact — a resident decode moves by a
-//! whole accepted chain per iteration rather than one token — split across the
-//! axis that owns advancement and the axis that owns model input. Chunk-end
+//! whole accepted chain per iteration rather than one token — split between
+//! what advances a request and what the model is given. Chunk-end
 //! alignment comes from the same `prefill_chunk_end_quantum`; the drafter adds
 //! whether the prompt's last checkpoint moves one block earlier
 //! (`SpeculativeUnifiedModel::prunes_last_prefix_block`). Only the chunk-end
@@ -35,7 +35,6 @@ use crate::worker::kv::{KvCacheStore, SharedKvAccounting, TierBytes};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::WorkerConfig;
 
-use super::build_chunked_prefill_worker::with_chunked_scheduling;
 use super::iter_batch_worker::{IterBatchWorker, SpeculativeWorker};
 use crate::worker::workers::iter_build_essentials::{
     kv_cache_store, prefill_chunk_end_quantum, prepare_iter_build_essentials,
@@ -80,7 +79,7 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
 pub(super) struct SpeculativeParts<M: SpeculativeUnifiedModel> {
     pub(super) context: WorkerContext,
     pub(super) kv_store: KvCacheStore,
-    pub(super) admission: ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion>,
+    pub(super) admission: ChunkedPrefillAdmission<PendingOrder>,
     pub(super) execution: SpeculativeIterExecution<M>,
     /// The worker's first GPU; attention DP rank `r` spans
     /// `allocation_base + r * num_attn_shards ..` the next `num_attn_shards`.
@@ -175,7 +174,7 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
     // One seed for the completion that retires each verify and the execution
     // that bills its commit.
     let acceptance_seed = config.speculative_acceptance_seed.unwrap_or(0);
-    let admission = ChunkedPrefillAdmission::with_decode_completion(
+    let admission = ChunkedPrefillAdmission::new(
         (0..num_partitions)
             .map(|_| (PendingOrder::new(config.pending_order), ()))
             .collect(),
@@ -225,6 +224,46 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
         kv_accounting,
         max_running_requests,
     }
+}
+
+/// The config's per-rank scheduling options on a chunked lifecycle: chunk-end
+/// alignment, prefill budget, started order, force-schedule bound, ranked
+/// order, sticky sessions under host tiers or `external_decode`, the tier
+/// read-wait bound, and `external_decode`. The same rules as
+/// `build_chunked_prefill_worker`.
+fn with_chunked_scheduling(
+    admission: ChunkedPrefillAdmission<PendingOrder>,
+    chunk_end_alignment: Option<ChunkEndAlignment>,
+    config: &WorkerConfig,
+    id: WorkerId,
+) -> ChunkedPrefillAdmission<PendingOrder> {
+    let admission = match chunk_end_alignment {
+        Some(alignment) => admission.with_chunk_end_alignment(alignment),
+        None => admission,
+    }
+    .with_microbatch_budget(config.microbatch_budget)
+    .with_budget_tally(id.0)
+    .with_started_order(config.started_order);
+    let mut admission = match config.force_schedule {
+        Some(schedule) => admission.with_force_schedule(schedule),
+        None => admission,
+    };
+    if let Some(rank) = config.prefill_rank {
+        admission = admission.with_prefill_rank(rank);
+    }
+    if config.sticky_sessions() {
+        admission = admission.with_sticky_sessions();
+    }
+    if let Some(slack) = config.cross_prefix_affinity_slack {
+        admission = admission.with_soft_cross_affinity(slack);
+    }
+    if let Some(read_wait) = config.prefix_tier_read_wait {
+        admission = admission.with_read_wait(read_wait);
+    }
+    if config.external_decode {
+        admission = admission.with_external_decode();
+    }
+    admission
 }
 
 #[cfg(test)]
@@ -352,7 +391,7 @@ mod tests {
 
     #[test]
     fn a_fully_accepting_engine_finishes_in_a_fraction_of_the_decode_steps() {
-        // The defect this catches: wiring `SingleTokenDecodeCompletion` into the
+        // The defect this catches: retiring one token per step in the
         // speculative recipe. The worker would still run and still emit the
         // right token count — it would just silently model no speedup at all.
         let accepting = iterations_to_complete(1.0);

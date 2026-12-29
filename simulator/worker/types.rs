@@ -685,7 +685,7 @@ pub struct WorkerConfig {
     /// head read it.
     pub pending_order: crate::worker::admission::PendingOrderKind,
     /// Whether chunked prefill may share an iteration with resident decode.
-    /// Only `ChunkedPrefillAdmission` reads this; other lifecycles state their
+    /// Only the chunked-prefill and speculative workers read this; other lifecycles state their
     /// fixed composition directly in the per-iteration batch plan.
     pub batch_policy: crate::worker::config::BatchPolicy,
     /// KV admission/retraction mechanics for chunked prefill. Other worker

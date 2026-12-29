@@ -47,14 +47,14 @@ type Keyed = Vec<(u64, AdmissionCandidate)>;
 
 /// Which queued prompts one fresh-admission pass may take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct FreshGate {
+pub(in crate::worker) struct FreshGate {
     /// The queues the pass reads (`Deadline::peek_head`); a lifecycle's landed
     /// reads come with the pending order.
-    pub(super) queues: QueueAccess,
+    pub(in crate::worker) queues: QueueAccess,
     /// A pending prompt with more prefill tokens left stops the pass.
-    pub(super) no_longer_than: Option<u32>,
+    pub(in crate::worker) no_longer_than: Option<u32>,
     /// Ranked mode; see [`RankedGate`].
-    pub(super) ranked: Option<RankedGate>,
+    pub(in crate::worker) ranked: Option<RankedGate>,
 }
 
 /// Ranked mode's gate: queued prompts with a key of at most `bound`. With
@@ -62,14 +62,14 @@ pub(super) struct FreshGate {
 /// finishes: a prompt whose chunk would not finish it and whose weight is at
 /// most the step's finishing count stops the pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RankedGate {
-    pub(super) bound: u64,
-    pub(super) finished: Option<u32>,
+pub(in crate::worker) struct RankedGate {
+    pub(in crate::worker) bound: u64,
+    pub(in crate::worker) finished: Option<u32>,
 }
 
 /// What one fresh-admission pass took.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Admitted {
+pub(in crate::worker) struct Admitted {
     /// Budget taken.
     pub taken: u32,
     /// Admitted prompts whose whole prefill is in this step.
@@ -78,11 +78,11 @@ pub(super) struct Admitted {
 
 impl FreshGate {
     /// Overdue requests only.
-    pub(super) const OVERDUE: Self = Self::of(QueueAccess::Overdue);
+    pub(in crate::worker) const OVERDUE: Self = Self::of(QueueAccess::Overdue);
     /// Overdue requests, then the pending order.
-    pub(super) const ANY: Self = Self::of(QueueAccess::All);
+    pub(in crate::worker) const ANY: Self = Self::of(QueueAccess::All);
 
-    pub(super) const fn of(queues: QueueAccess) -> Self {
+    pub(in crate::worker) const fn of(queues: QueueAccess) -> Self {
         Self {
             queues,
             no_longer_than: None,
@@ -91,7 +91,7 @@ impl FreshGate {
     }
 
     /// Ranked mode: every queued request, keyed (see [`RankedGate`]).
-    pub(super) const fn ranked(bound: u64, finished: Option<u32>) -> Self {
+    pub(in crate::worker) const fn ranked(bound: u64, finished: Option<u32>) -> Self {
         Self {
             ranked: Some(RankedGate { bound, finished }),
             ..Self::ANY
@@ -99,7 +99,7 @@ impl FreshGate {
     }
 
     /// `self`, stopping at a pending prompt with more than `bound` tokens left.
-    pub(super) const fn no_longer_than(self, bound: u32) -> Self {
+    pub(in crate::worker) const fn no_longer_than(self, bound: u32) -> Self {
         Self {
             no_longer_than: Some(bound),
             ..self
@@ -109,7 +109,12 @@ impl FreshGate {
     /// Whether the pass may take a queued head with `remaining` prefill
     /// tokens; `pending`: it comes from the pending order. `head` is the
     /// queued head's rank in ranked mode.
-    pub(super) fn admits(self, pending: bool, remaining: u32, head: Option<Rank>) -> bool {
+    pub(in crate::worker) fn admits(
+        self,
+        pending: bool,
+        remaining: u32,
+        head: Option<Rank>,
+    ) -> bool {
         if let Some(ranked) = self.ranked {
             return head.is_none_or(|rank| rank.key <= ranked.bound);
         }
@@ -119,7 +124,7 @@ impl FreshGate {
     /// Whether the pad rule refuses a chunk of `chunk_tokens` out of
     /// `remaining` for a head of rank `head`, `finished_now` prompts into this
     /// pass.
-    pub(super) fn pads_out(
+    pub(in crate::worker) fn pads_out(
         self,
         finished_now: u32,
         chunk_tokens: u32,
@@ -149,21 +154,26 @@ impl FreshGate {
 /// landed read is in the shared queue under late binding, so among the
 /// offers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct WorkAhead {
+pub(in crate::worker) struct WorkAhead {
     /// Started prompts past the force-schedule bound.
-    pub(super) overdue_started: u64,
+    pub(in crate::worker) overdue_started: u64,
     /// The other started prompts' remaining tokens.
-    pub(super) started: Vec<u32>,
+    pub(in crate::worker) started: Vec<u32>,
     /// Requests offered so far this step, overdue and pending.
-    pub(super) offered_overdue: u64,
-    pub(super) offered_pending: u64,
+    pub(in crate::worker) offered_overdue: u64,
+    pub(in crate::worker) offered_pending: u64,
 }
 
 impl WorkAhead {
     /// The work `order`'s fill schedules before a fresh request that is
     /// `overdue` (or pending with `remaining` prefill tokens) and comes after
     /// every request offered so far.
-    pub(super) fn before(&self, order: StartedOrder, overdue: bool, remaining: u32) -> u64 {
+    pub(in crate::worker) fn before(
+        &self,
+        order: StartedOrder,
+        overdue: bool,
+        remaining: u32,
+    ) -> u64 {
         match order {
             // Started chunks, then the queue (overdue first).
             StartedOrder::StartOrder => {
@@ -197,7 +207,7 @@ impl WorkAhead {
     }
 
     /// All the work the partition holds this step.
-    pub(super) fn total(&self) -> u64 {
+    pub(in crate::worker) fn total(&self) -> u64 {
         self.overdue_started
             + self
                 .started
@@ -210,7 +220,7 @@ impl WorkAhead {
 }
 
 /// How a chunked-prefill lifecycle fills one partition's prefill budget.
-pub(super) trait FillPrefillBudget {
+pub(in crate::worker) trait FillPrefillBudget {
     /// Per-formation admission state the lifecycle threads through its
     /// fresh-prompt pass (whatever gates admission beyond budget and KV).
     type Step;

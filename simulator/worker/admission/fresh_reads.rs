@@ -47,14 +47,14 @@ use super::{AdmissionCandidate, Deadline, PendingOrderPolicy};
 
 /// Where a fresh-admission pass found its candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FreshSource {
+pub(in crate::worker) enum FreshSource {
     Landed,
     Queued(Queued),
 }
 
 /// What admission does with the candidate at the head of a pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AtHead {
+pub(in crate::worker) enum AtHead {
     /// Its context is in HBM: admit it as any request.
     Admit,
     /// It left the head: its read started, or the pass went past it.
@@ -75,7 +75,7 @@ struct Landed {
 /// `Deadline` policy ([`PolicyQueue`]), or, under late binding, the requests a
 /// formation offered the partition out of the shared queue
 /// (`pipeline::shared_queue`).
-pub(super) trait FreshQueue {
+pub(in crate::worker) trait FreshQueue {
     /// Whether the queue has a force-schedule bound.
     fn has_bound(&self) -> bool;
     /// The next candidate `access` offers; `held` re-ranks a policy's head.
@@ -90,19 +90,52 @@ pub(super) trait FreshQueue {
     fn return_fresh(&mut self, candidate: AdmissionCandidate, from: Queued);
     /// Put back what a hits-only pass went past.
     fn restore_set_aside(&mut self);
-    /// Ranked mode: the head's rank.
-    fn head_rank(&self) -> Option<Rank>;
 }
 
 /// A partition's own pending policy as a [`FreshQueue`].
-pub(super) struct PolicyQueue<'a, P: PendingOrderPolicy> {
+pub(in crate::worker) struct PolicyQueue<'a, P: PendingOrderPolicy> {
     policy: &'a mut Deadline<P>,
     context: &'a mut P::Context,
 }
 
 impl<'a, P: PendingOrderPolicy> PolicyQueue<'a, P> {
-    pub(super) fn new(policy: &'a mut Deadline<P>, context: &'a mut P::Context) -> Self {
+    pub(in crate::worker) fn new(policy: &'a mut Deadline<P>, context: &'a mut P::Context) -> Self {
         Self { policy, context }
+    }
+}
+
+impl<P: PendingOrderPolicy> PolicyQueue<'_, P> {
+    /// The rank, in ranked mode, of a candidate from `source`: a landed read
+    /// goes first, whatever its key.
+    pub(in crate::worker) fn rank_from(&self, source: FreshSource) -> Option<Rank> {
+        match source {
+            FreshSource::Landed => None,
+            FreshSource::Queued(_) => self.policy.head_rank(),
+        }
+    }
+}
+
+/// One walk of a partition's fresh requests, best first
+/// ([`FreshReads::next_admissible`]).
+pub(in crate::worker) struct HeadPass {
+    queues: QueueAccess,
+    passed_over: Vec<(FreshSource, AdmissionCandidate)>,
+    /// Set once an overdue-only pass goes on with the landed reads.
+    unblocking: bool,
+}
+
+impl HeadPass {
+    pub(in crate::worker) fn new(queues: QueueAccess) -> Self {
+        Self {
+            queues,
+            passed_over: Vec::new(),
+            unblocking: false,
+        }
+    }
+
+    /// Put what the walk went past back where it came from.
+    pub(in crate::worker) fn end<Q: FreshQueue>(self, queue: &mut Q) {
+        FreshReads::return_passed_over(queue, self.passed_over);
     }
 }
 
@@ -130,14 +163,10 @@ impl<P: PendingOrderPolicy> FreshQueue for PolicyQueue<'_, P> {
     fn restore_set_aside(&mut self) {
         self.policy.restore_set_aside(self.context);
     }
-
-    fn head_rank(&self) -> Option<Rank> {
-        self.policy.head_rank()
-    }
 }
 
 #[derive(Debug)]
-pub(super) struct FreshReads {
+pub(in crate::worker) struct FreshReads {
     /// Fresh requests out of their queue while their host-tier read runs.
     reading: IdMap<RequestId, (PartitionId, AdmissionCandidate)>,
     /// Late binding: the prefill tokens each reading request computes once
@@ -152,7 +181,7 @@ pub(super) struct FreshReads {
 }
 
 impl FreshReads {
-    pub(super) fn new(partitions: usize) -> Self {
+    pub(in crate::worker) fn new(partitions: usize) -> Self {
         Self {
             reading: IdMap::default(),
             compute_tokens: IdMap::default(),
@@ -162,7 +191,7 @@ impl FreshReads {
     }
 
     /// Start a read only within `read_wait` of its tier's channel.
-    pub(super) fn set_read_wait(&mut self, read_wait: ReadWait) {
+    pub(in crate::worker) fn set_read_wait(&mut self, read_wait: ReadWait) {
         assert!(
             read_wait.max > Time::ZERO,
             "a read-wait bound must be positive"
@@ -171,17 +200,17 @@ impl FreshReads {
     }
 
     /// Requests out of their queue while their read runs.
-    pub(super) fn reading(&self) -> usize {
+    pub(in crate::worker) fn reading(&self) -> usize {
         self.reading.len()
     }
 
     /// Requests reading or landed and not yet admitted.
-    pub(super) fn len(&self) -> usize {
+    pub(in crate::worker) fn len(&self) -> usize {
         self.reading.len() + self.landed.iter().map(VecDeque::len).sum::<usize>()
     }
 
     /// The read-wait bound, if any.
-    pub(super) fn read_wait(&self) -> Option<ReadWait> {
+    pub(in crate::worker) fn read_wait(&self) -> Option<ReadWait> {
         self.read_wait
     }
 
@@ -208,7 +237,7 @@ impl FreshReads {
 
     /// Late binding: [`Self::start_read`] from the shared queue, for a request
     /// that computes `compute_tokens` once admitted on `partition`.
-    pub(super) fn start_shared_read(
+    pub(in crate::worker) fn start_shared_read(
         &mut self,
         partition: PartitionId,
         candidate: AdmissionCandidate,
@@ -224,7 +253,7 @@ impl FreshReads {
 
     /// Late binding: the prefill tokens of the reads running to each of
     /// `partitions` partitions.
-    pub(super) fn reading_compute_tokens(&self, partitions: usize) -> Vec<u64> {
+    pub(in crate::worker) fn reading_compute_tokens(&self, partitions: usize) -> Vec<u64> {
         let mut tokens = vec![0; partitions];
         for (request, &(partition, _)) in &self.reading {
             tokens[usize::from(partition)] +=
@@ -236,7 +265,9 @@ impl FreshReads {
     /// Late binding: every landed read, out of the landed queues, with its
     /// partition and the prefill tokens it computes once admitted; it rejoins
     /// the shared queue at its place in the order.
-    pub(super) fn drain_landed(&mut self) -> Vec<(PartitionId, AdmissionCandidate, u32)> {
+    pub(in crate::worker) fn drain_landed(
+        &mut self,
+    ) -> Vec<(PartitionId, AdmissionCandidate, u32)> {
         let mut drained = Vec::new();
         for (partition, landed) in self.landed.iter_mut().enumerate() {
             for Landed {
@@ -260,7 +291,7 @@ impl FreshReads {
     /// head is re-ranked by what HBM or a tier now holds. Landed reads come
     /// only with the pending order, or once an overdue-only pass is
     /// `unblocking` ([`Self::unblock_with_landed`]).
-    pub(super) fn peek<Q: FreshQueue>(
+    pub(in crate::worker) fn peek<Q: FreshQueue>(
         &self,
         partition: PartitionId,
         queue: &mut Q,
@@ -290,7 +321,7 @@ impl FreshReads {
     /// read because landed reads hold the KV it needs, and landed reads come
     /// only with the pending order, so without this the rank would never
     /// admit again.
-    pub(super) fn unblock_with_landed(
+    pub(in crate::worker) fn unblock_with_landed(
         &self,
         partition: PartitionId,
         queues: QueueAccess,
@@ -303,8 +334,43 @@ impl FreshReads {
         true
     }
 
+    /// The next request of `pass` whose context is all in HBM, still at the
+    /// head of its source: starts the reads of those before it that need one,
+    /// or goes past them. `None`: the pass ends here.
+    pub(in crate::worker) fn next_admissible<Q: FreshQueue>(
+        &mut self,
+        partition: PartitionId,
+        queue: &mut Q,
+        kv_store: &mut KvCacheStore,
+        pass: &mut HeadPass,
+        now: Time,
+    ) -> Option<(FreshSource, AdmissionCandidate)> {
+        loop {
+            let (source, candidate) =
+                self.peek(partition, queue, kv_store, pass.queues, pass.unblocking)?;
+            let passed_over = &mut pass.passed_over;
+            match self.at_head(
+                partition,
+                queue,
+                kv_store,
+                source,
+                candidate,
+                passed_over,
+                now,
+            ) {
+                AtHead::Admit => return Some((source, candidate)),
+                AtHead::Moved => {}
+                AtHead::Stop => {
+                    if !self.unblock_with_landed(partition, pass.queues, &mut pass.unblocking) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
     /// Take the candidate [`Self::peek`] returned out of its source.
-    pub(super) fn take<Q: FreshQueue>(
+    pub(in crate::worker) fn take<Q: FreshQueue>(
         &mut self,
         partition: PartitionId,
         queue: &mut Q,
@@ -331,7 +397,7 @@ impl FreshReads {
     /// tracking when its read took it out of the queue, so back in the pending
     /// order nothing would make it overdue and a shortest-first order could
     /// pass it over for good (each pass re-reading it).
-    pub(super) fn return_passed_over<Q: FreshQueue>(
+    pub(in crate::worker) fn return_passed_over<Q: FreshQueue>(
         queue: &mut Q,
         passed_over: Vec<(FreshSource, AdmissionCandidate)>,
     ) {
@@ -354,7 +420,7 @@ impl FreshReads {
     /// then of the pending order, in order, while the loading area each lands
     /// in has room (module docs). The pass ends once both landing queues have
     /// stopped.
-    pub(super) fn start_staged_reads<P: PendingOrderPolicy>(
+    pub(in crate::worker) fn start_staged_reads<P: PendingOrderPolicy>(
         &mut self,
         partition: PartitionId,
         policy: &mut Deadline<P>,
@@ -460,7 +526,11 @@ impl FreshReads {
 
     /// Move the reads landed by `now` from reading to their partition's
     /// landed queue; returns the latest landing.
-    pub(super) fn land(&mut self, kv_store: &mut KvCacheStore, now: Time) -> Option<Time> {
+    pub(in crate::worker) fn land(
+        &mut self,
+        kv_store: &mut KvCacheStore,
+        now: Time,
+    ) -> Option<Time> {
         let mut latest = None;
         for (request, ready) in kv_store.take_landed_reads(now) {
             let (partition, candidate) = self
@@ -481,7 +551,7 @@ impl FreshReads {
     /// whose partition's tiers hold more than HBM starts its read or is
     /// passed over (`passed_over` takes it), or stops admission.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn at_head<Q: FreshQueue>(
+    pub(in crate::worker) fn at_head<Q: FreshQueue>(
         &mut self,
         partition: PartitionId,
         queue: &mut Q,
@@ -555,7 +625,7 @@ impl FreshReads {
     /// horizon. A context is at risk if it evicts it from every tier holding
     /// it, its session's queued request resumes from it, and HBM does not
     /// hold it for a victim tier to take.
-    pub(super) fn held_context_at_risk<P: PendingOrderPolicy>(
+    pub(in crate::worker) fn held_context_at_risk<P: PendingOrderPolicy>(
         partition: PartitionId,
         policy: &Deadline<P>,
         kv_store: &KvCacheStore,

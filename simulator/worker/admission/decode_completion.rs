@@ -1,29 +1,14 @@
-//! How many tokens one resident decode request retires per iteration.
+//! How far one resident decode moves per iteration.
 //!
-//! This is the one thing speculative decoding changes about a lifecycle: an
-//! ordinary engine emits exactly one token per resident request per iteration,
-//! a speculating engine verifies a `draft_tokens + 1` window (clipped at the
-//! context limit) and retires between one and that many. Everything else about
-//! admission — placement, chunking, capacity gates, retraction — is identical,
-//! so the difference is a sub-axis of the lifecycle rather than a second
-//! lifecycle.
+//! An ordinary engine emits one token per resident request
+//! ([`advance_one_token`]). A speculating one
+//! ([`SpeculativeDecodeCompletion`]) verifies a `draft_tokens + 1` window,
+//! clipped at the context limit, and retires between one token and all of it.
+//! The window is a batch-shape fact its worker needs before the iteration
+//! runs, to size its token budget; the budget reserves the full width even for
+//! a request the context limit clips.
 //!
-//! A policy owns exactly two facts:
-//!
-//! - [`DecodeCompletion::query_tokens_per_request`], the full query width the
-//!   engine reserves per resident request. It is a batch-shape fact the
-//!   lifecycle needs before the iteration runs (to size its token budget) and
-//!   the execution adapter needs to lower the L4 input. It does not depend on
-//!   how many tokens are ultimately accepted. A request at the context limit
-//!   submits fewer ([`DecodeCompletion::query_tokens_at`]); the budget keeps
-//!   reserving the full width for it, at most `draft_tokens` spare rows in the
-//!   rare step that clips.
-//! - [`DecodeCompletion::complete_decodes`], the post-iteration transition:
-//!   emit the retired tokens, stamp finished requests, and grow KV by exactly
-//!   as many positions as were retired.
-//!
-//! It does not own membership, capacity, or batch composition. The lifecycle
-//! decides *whether* a partition runs decode; this decides *how far* it moves.
+//! Neither decides whether a partition runs decode, only how far it moves.
 
 use crate::worker::kv::KvCacheStore;
 use common::{AcceptanceProfile, DecodingStrategy, RequestId, Time};
@@ -31,71 +16,29 @@ use contract::SpeculativeDecodeInput;
 use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
 use crate::worker::shared::context::WorkerContext;
 
-/// Per-iteration decode advancement, as a lifecycle sub-axis.
-pub trait DecodeCompletion {
-    /// Query rows the engine submits per resident decode request each
-    /// iteration. Fixed for the worker's lifetime; the token budget and the
-    /// L4 input lowering both read it.
-    fn query_tokens_per_request(&self) -> u32;
-
-    /// Query rows one resident request with `resident_kv` keys submits this
-    /// iteration: [`Self::query_tokens_per_request`] unless the context limit
-    /// clips it.
-    fn query_tokens_at(&self, resident_kv: u64) -> u32;
-
-    /// Retire this iteration's accepted tokens on one partition, appending any
-    /// request that finished to `completed` (stamped `done_stage`, the
-    /// lifecycle's terminal stage in its deployment's vocabulary), and advance
-    /// KV to match.
-    fn complete_decodes(
-        &mut self,
-        kv_store: &mut KvCacheStore,
-        partition: PartitionId,
-        context: &WorkerContext,
-        completed: &mut Vec<RequestId>,
-        done_stage: u16,
-        now: Time,
-    );
-}
-
-/// The ordinary engine: one query row in, one token out, every resident request
-/// moving the same single position.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SingleTokenDecodeCompletion;
-
-impl DecodeCompletion for SingleTokenDecodeCompletion {
-    fn query_tokens_per_request(&self) -> u32 {
-        1
-    }
-
-    fn query_tokens_at(&self, _resident_kv: u64) -> u32 {
-        1
-    }
-
-    fn complete_decodes(
-        &mut self,
-        kv_store: &mut KvCacheStore,
-        partition: PartitionId,
-        context: &WorkerContext,
-        completed: &mut Vec<RequestId>,
-        done_stage: u16,
-        now: Time,
-    ) {
-        {
-            let mut store = context.requests.borrow_mut();
-            for (request, _) in kv_store.decode_members(partition) {
-                let record = &mut store[request];
-                record.record_token(now, context.log_tokens());
-                if record.is_complete() {
-                    context.stamp_stage(record, now, done_stage);
-                    completed.push(request);
-                }
+/// The ordinary engine: every resident request of `partition` emits one token
+/// and grows by one position. Requests that finish go to `completed`, stamped
+/// `done_stage`.
+pub(crate) fn advance_one_token(
+    kv_store: &mut KvCacheStore,
+    partition: PartitionId,
+    context: &WorkerContext,
+    completed: &mut Vec<RequestId>,
+    done_stage: u16,
+    now: Time,
+) {
+    {
+        let mut store = context.requests.borrow_mut();
+        for (request, _) in kv_store.decode_members(partition) {
+            let record = &mut store[request];
+            record.record_token(now, context.log_tokens());
+            if record.is_complete() {
+                context.stamp_stage(record, now, done_stage);
+                completed.push(request);
             }
         }
-        // Every member moved the same distance, so one whole-partition advance
-        // is exact — no need to enumerate the membership a second time.
-        kv_store.advance(AdvanceScope::WholePartition(partition), 1);
     }
+    kv_store.advance(AdvanceScope::WholePartition(partition), 1);
 }
 
 /// The speculating engine: a `draft_tokens + 1` verify window per resident
@@ -185,16 +128,26 @@ pub(crate) fn speculative_accepted_length(
     accepted.min(remaining_output_tokens).min(query_rows)
 }
 
-impl DecodeCompletion for SpeculativeDecodeCompletion {
-    fn query_tokens_per_request(&self) -> u32 {
+impl SpeculativeDecodeCompletion {
+    /// Query rows the engine submits per resident decode request each
+    /// iteration. Fixed for the worker's lifetime; the token budget and the
+    /// L4 input lowering both read it.
+    pub(crate) fn query_tokens_per_request(&self) -> u32 {
         self.draft_tokens + 1
     }
 
-    fn query_tokens_at(&self, resident_kv: u64) -> u32 {
+    /// Query rows one resident request with `resident_kv` keys submits this
+    /// iteration: [`Self::query_tokens_per_request`] unless the context limit
+    /// clips it.
+    pub(crate) fn query_tokens_at(&self, resident_kv: u64) -> u32 {
         SpeculativeDecodeInput::verify_query_len(resident_kv, self.draft_tokens, self.max_model_len)
     }
 
-    fn complete_decodes(
+    /// Retire this iteration's accepted tokens on one partition, appending any
+    /// request that finished to `completed` (stamped `done_stage`, the
+    /// lifecycle's terminal stage in its deployment's vocabulary), and advance
+    /// KV to match.
+    pub(crate) fn complete_decodes(
         &mut self,
         kv_store: &mut KvCacheStore,
         partition: PartitionId,
@@ -437,7 +390,7 @@ mod tests {
     /// They must agree: KV that outruns emission is exactly the silent
     /// over-allocation this policy exists to avoid.
     fn run_one_iteration(
-        policy: &mut impl DecodeCompletion,
+        policy: &mut SpeculativeDecodeCompletion,
         kv_store: &mut KvCacheStore,
         context: &WorkerContext,
     ) -> (u32, u64) {
@@ -468,15 +421,8 @@ mod tests {
     #[test]
     fn a_verify_window_is_wider_than_an_ordinary_decode_row() {
         assert_eq!(
-            DecodeCompletion::query_tokens_per_request(&SingleTokenDecodeCompletion),
-            1
-        );
-        assert_eq!(
-            DecodeCompletion::query_tokens_per_request(&SpeculativeDecodeCompletion::new(
-                DRAFT_TOKENS,
-                MAX_MODEL_LEN,
-                0
-            )),
+            SpeculativeDecodeCompletion::new(DRAFT_TOKENS, MAX_MODEL_LEN, 0)
+                .query_tokens_per_request(),
             DRAFT_TOKENS + 1,
             "the engine verifies every draft plus the target's own position"
         );
@@ -510,7 +456,7 @@ mod tests {
         // Every draft would be accepted, but the clipped ones never ran.
         let (mut kv_store, context) = one_resident_decode(64, 63, uniform(1.0));
         let mut policy = SpeculativeDecodeCompletion::new(DRAFT_TOKENS, 11, 7);
-        assert_eq!(DecodeCompletion::query_tokens_at(&policy, 8), 2);
+        assert_eq!(policy.query_tokens_at(8), 2);
         assert_eq!(
             run_one_iteration(&mut policy, &mut kv_store, &context),
             (2, 2)
@@ -715,7 +661,7 @@ mod tests {
         kv_store.commit_resident(request, 0, 8, 64);
 
         let mut completed = Vec::new();
-        SingleTokenDecodeCompletion.complete_decodes(
+        advance_one_token(
             &mut kv_store,
             0,
             &context,

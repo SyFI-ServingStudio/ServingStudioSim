@@ -2,7 +2,7 @@
 //! prefilled here, or handed off by a prefill instance with their prompt KV.
 //!
 //! An ingress is a sub-axis of [`ChunkedPrefillAdmission`](super::ChunkedPrefillAdmission),
-//! like its `DecodeCompletion`: the lifecycle keeps placement (retained-prefix
+//! the speculative workers' lifecycle: it keeps placement (retained-prefix
 //! affinity, sticky sessions, the `dp_placement` balancer), the per-rank
 //! queues, decode membership, retraction and completion, so a request decodes
 //! the same way whichever way it arrived. The ingress owns only what depends on
@@ -60,6 +60,16 @@ pub struct LifecycleStages {
     pub prefill: u16,
     pub decode: u16,
     pub done: u16,
+}
+
+impl LifecycleStages {
+    /// A worker that both prefills and decodes its requests.
+    pub(crate) const UNIFIED: Self = Self {
+        pending: UnifiedStage::Pending as u16,
+        prefill: UnifiedStage::Prefill as u16,
+        decode: UnifiedStage::Decode as u16,
+        done: UnifiedStage::Done as u16,
+    };
 }
 
 /// A message as the lifecycle sees it.
@@ -132,12 +142,7 @@ impl RequestIngress for LocalIngress {
     type Msg = WorkerMsgCommon;
     type Event = WorkerEventCommon;
     type Handoff = std::convert::Infallible;
-    const STAGES: LifecycleStages = LifecycleStages {
-        pending: UnifiedStage::Pending as u16,
-        prefill: UnifiedStage::Prefill as u16,
-        decode: UnifiedStage::Decode as u16,
-        done: UnifiedStage::Done as u16,
-    };
+    const STAGES: LifecycleStages = LifecycleStages::UNIFIED;
 
     fn route(msg: Self::Msg) -> Inbound<Self::Handoff> {
         let WorkerMsgCommon::Request(request) = msg;

@@ -17,7 +17,7 @@ use crate::worker::shared::context::WorkerContext;
 
 use super::AdmissionCandidate;
 
-pub(super) struct BoundedFuture {
+pub(in crate::worker) struct BoundedFuture {
     config: BoundedFutureKvAdmissionConfig,
     new_token_ratio: f64,
     /// Order in which each running request last entered the running set; FCFS
@@ -27,7 +27,7 @@ pub(super) struct BoundedFuture {
 }
 
 impl BoundedFuture {
-    pub(super) fn new(config: BoundedFutureKvAdmissionConfig) -> Self {
+    pub(in crate::worker) fn new(config: BoundedFutureKvAdmissionConfig) -> Self {
         assert_eq!(
             config.page_size, 1,
             "bounded-future currently requires page_size=1; larger pages need allocated-length state"
@@ -42,7 +42,7 @@ impl BoundedFuture {
 
     /// What `candidate` reserves, or `None` when it does not fit.
     /// `decode_step_tokens` as [`KvCacheStore::fits_bounded_future`] takes it.
-    pub(super) fn footprint_if_fits(
+    pub(in crate::worker) fn footprint_if_fits(
         &self,
         kv_store: &KvCacheStore,
         partition: u16,
@@ -69,25 +69,25 @@ impl BoundedFuture {
     }
 
     /// `request` joined the running set.
-    pub(super) fn enter(&mut self, request: RequestId) {
+    pub(in crate::worker) fn enter(&mut self, request: RequestId) {
         self.entered.insert(request, self.next);
         self.next += 1;
     }
 
-    pub(super) fn leave(&mut self, request: RequestId) {
+    pub(in crate::worker) fn leave(&mut self, request: RequestId) {
         self.entered.remove(&request);
     }
 
     /// Nothing runs or waits: SGLang starts its estimate over
     /// (`Scheduler::on_idle`).
-    pub(super) fn reset(&mut self) {
+    pub(in crate::worker) fn reset(&mut self) {
         self.new_token_ratio = self.config.initial_new_token_ratio;
     }
 
     /// Retract decodes until every partition fits its next decode step, each
     /// request advancing up to `step_tokens`; `requeue` puts each back in its
     /// partition's queue. Returns whether it retracted.
-    pub(super) fn make_room(
+    pub(in crate::worker) fn make_room(
         &mut self,
         kv_store: &mut KvCacheStore,
         context: &WorkerContext,
@@ -158,7 +158,7 @@ impl BoundedFuture {
     }
 
     #[cfg(test)]
-    pub(super) fn new_token_ratio(&self) -> f64 {
+    pub(in crate::worker) fn new_token_ratio(&self) -> f64 {
         self.new_token_ratio
     }
 }
