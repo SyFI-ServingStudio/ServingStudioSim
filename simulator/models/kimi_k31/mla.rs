@@ -5,6 +5,7 @@ use kernel::bridge::DType;
 use kernel::Dim;
 use language::batch::RowCountSource;
 use language::dsl::{self, Approximation, Extent, Tensor};
+use op::compound::vllm_prefill_chunks::{VllmPrefillBudget, VLLM_INDEXER_MAX_LOGITS_MB};
 use op::{self, dsa::batched_gemm, DecodeIndexing, GemmOutput, PagedIndexCache, QueryShardExchange, SparseLatentAttention, TokenIndexer};
 
 use super::batch::{cooperative_topk, graph_topk, persistent_topk, shard_q, PREFILL_SHARE, PREFILL_TOKENS};
@@ -81,7 +82,8 @@ impl MlaAttentionBlock {
                     append_scale_format: "ue8m0",
                     cache_format: "page_planar_fp8_fp32_scale",
                 },
-                prefill_budget: None,
+                // torch.ops.vllm.sparse_attn_indexer over DeepseekV32IndexerCache, whose metadata packs and slices prefills.
+                prefill_budget: Some(VllmPrefillBudget::new(1, u64::from(VLLM_INDEXER_MAX_LOGITS_MB) << 20, max_model_len)),
             },
             sparse: SparseLatentAttention {
                 latent_dim: kv_lora.clone(),
