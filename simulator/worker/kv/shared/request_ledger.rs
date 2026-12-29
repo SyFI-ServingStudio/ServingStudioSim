@@ -56,7 +56,7 @@ pub(crate) struct RequestLedger {
     resolved_prefill_contexts: IdMap<RequestId, ResolvedPrefillContext>,
     /// DSA context-parallel copies of a request's DSA KV on the ranks other
     /// than its owner, as `(partition mask, units per partition)`
-    /// (`kv_cache_store/dsa_cp.rs`). Empty for every other worker.
+    /// (`active_kv/dsa_cp.rs`). Empty for every other worker.
     cp_copies: IdMap<RequestId, (u64, u64)>,
     /// Units of `cp_copies` on each partition.
     cp_copy_by_partition: Vec<u64>,

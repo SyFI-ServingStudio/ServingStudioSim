@@ -93,7 +93,9 @@ itself.
 footprint → fits → reserve → commit_resident → advance → release
 ```
 
-It is the only store (`kv/kv_cache_store.rs`). It owns:
+It is the only store (`kv/kv_cache_store.rs`). What requests hold or have
+reserved is its `ActiveKv` (`kv/active_kv.rs`), which knows nothing of retained
+context and only says how much room it leaves. The store owns:
 
 - one private `ResidentPartitionState` per independent KV partition;
 - the promised reservation ledger;
@@ -113,10 +115,10 @@ Iteration and slot input builders iterate over borrowed membership
 (`prefill_admits`, `decode_members`), so the live batch is never cloned on the
 hot path.
 
-The implementation is split by ownership: resident decode state and capacity
-live in `kv/shared/resident_partition.rs`; the host DRAM/SSD tiers, and the reads
-from them, in `kv/shared/prefix_tiers.rs`, which knows nothing of HBM; while
-`KvCacheStore::fits` directly owns the only strict capacity gate. Partition placement and the prefill
+The implementation is split by ownership: requests' KV and the only strict
+capacity gate live in `kv/active_kv.rs`, each partition's resident decodes in
+`kv/shared/resident_partition.rs`; the host DRAM/SSD tiers, and the reads
+from them, in `kv/shared/prefix_tiers.rs`, which knows nothing of HBM. Partition placement and the prefill
 token gate belong to admission (`admission/placement.rs` and
 `admission/token_budget.rs`).
 
@@ -174,7 +176,7 @@ A running request's tails and states at positions it has already passed are
 live checkpoints: like retained entries they are a soft, evictable tier that
 never enters `fits` or `kv_usage`, and they win the slack over retained
 entries. The implementation lives in `kv/shared/prefix_cache.rs`;
-`kv/kv_cache_store.rs` owns the combined ledger and capacity gate.
+`kv/active_kv.rs` owns the ledger and the capacity gate.
 
 The same combined accounting feeds `kv_snapshot`, in KV units: `active_kv`
 remains total committed attention KV (live checkpoints included), while `retained_prefix_kv` exposes its retained-cache

@@ -79,7 +79,7 @@ impl KvCacheStore {
     /// Read at the hand-off, while the store still knows its prefill; `None`
     /// for a standalone request.
     pub(crate) fn writeback_round(&self, request: RequestId) -> Option<HandBack> {
-        let resolved = self.ledger.prefill_context(request)?;
+        let resolved = self.active.prefill_context(request)?;
         Some(HandBack {
             request,
             session_id: resolved.session_id()?,
@@ -98,7 +98,7 @@ impl KvCacheStore {
             return held_by;
         };
         let reading = tiers.reads().latest_for(session_id);
-        let admitted = self.ledger.latest_of_session(session_id);
+        let admitted = self.active.latest_of_session(session_id);
         if let Some((_, partition)) = reading.max(admitted) {
             return partition;
         }
@@ -422,7 +422,7 @@ mod tests {
         let request = RequestId(id);
         let round = kv_store.writeback_round(request).expect("a session round");
         let tokens = kv_store
-            .ledger
+            .active
             .prefill_context(request)
             .unwrap()
             .post_prefill_context_tokens();
@@ -461,9 +461,9 @@ mod tests {
         let round = hand_off(&mut kv_store, 0, 0, 40);
         kv_store.complete_handoff(RequestId(0), t(1.0));
         assert_eq!(copies(&kv_store, 45), (40, None, [0, 0]));
-        let held = kv_store.ledger.partition_held(0);
+        let held = kv_store.active.ledger().partition_held(0);
         kv_store.start_writeback(0, RequestId(0), round, 44);
-        assert_eq!(kv_store.ledger.partition_held(0), held);
+        assert_eq!(kv_store.active.ledger().partition_held(0), held);
         kv_store.restore_writeback(RequestId(0), true, t(3.0));
         // The prompt and 4 of its 5 outputs are DRAM's entry; the retained
         // prompt is superseded.

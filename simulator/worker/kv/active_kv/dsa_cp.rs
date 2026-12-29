@@ -1,4 +1,4 @@
-//! The store side of DSA context-parallel prefill: a chunk that runs
+//! The KV side of DSA context-parallel prefill: a chunk that runs
 //! context-parallel over every attention DP rank leaves a copy of the
 //! request's DSA KV (MLA latent, indexer, kpool tail: the model's
 //! [`DsaCpFacts::copy_layout`](contract::DsaCpFacts)) on every
@@ -16,12 +16,12 @@
 //! the full capacity. Without it a full store (projected decode horizons at
 //! capacity) refuses every copy and the chunk stays on its owner.
 
-use common::{RequestId, Time};
+use common::RequestId;
 use contract::kv_layout::KvCacheLayout;
 use crate::worker::kv::shared::kv_accounting::KvAccounting;
 use crate::worker::shared::advance_scope::PartitionId;
 
-use super::KvCacheStore;
+use super::ActiveKv;
 
 /// A side layout is resolved only for its per-entry charges, never its
 /// capacity.
@@ -43,11 +43,15 @@ impl DsaCpCopyCharge {
     }
 }
 
-impl KvCacheStore {
+impl ActiveKv {
     /// Charge DSA context-parallel copies of `copy_layout` on the ranks a
     /// context-parallel chunk does not belong to, keeping `reserve` (a share
     /// of each rank's capacity) for them.
-    pub(crate) fn with_dsa_cp_copy(mut self, copy_layout: &KvCacheLayout, reserve: f64) -> Self {
+    pub(in crate::worker::kv) fn set_dsa_cp_copy_charge(
+        &mut self,
+        copy_layout: &KvCacheLayout,
+        reserve: f64,
+    ) {
         assert!(
             (0.0..1.0).contains(&reserve),
             "DSA copy reserve {reserve} must be in [0, 1)"
@@ -67,7 +71,6 @@ impl KvCacheStore {
             store_bytes_per_unit: self.accounting.bytes_per_unit(),
             reserve_units,
         });
-        self
     }
 
     /// The part of `partition`'s copy reserve its copies do not hold.
@@ -82,7 +85,7 @@ impl KvCacheStore {
     fn dsa_cp_copy_charge(&self) -> &DsaCpCopyCharge {
         self.dsa_cp_copy
             .as_ref()
-            .expect("DSA context-parallel copies need with_dsa_cp_copy")
+            .expect("DSA context-parallel copies need their charge")
     }
 
     /// Every rank but `owner`.
@@ -93,7 +96,7 @@ impl KvCacheStore {
 
     /// Whether every rank but `owner` takes a DSA copy of `context_tokens`
     /// for `request`, counting the copy it already holds.
-    pub(crate) fn dsa_cp_copy_fits(
+    pub(in crate::worker::kv) fn dsa_cp_copy_fits(
         &self,
         request: RequestId,
         owner: PartitionId,
@@ -113,30 +116,21 @@ impl KvCacheStore {
     }
 
     /// Charge every rank but `owner` a DSA copy of `context_tokens` for
-    /// `request` (replacing its earlier copy), trimming what the copy pushes
-    /// out of each rank's prefix cache.
-    pub(crate) fn set_dsa_cp_copy(
+    /// `request` (replacing its earlier copy).
+    pub(in crate::worker::kv) fn set_dsa_cp_copy(
         &mut self,
         request: RequestId,
         owner: PartitionId,
         context_tokens: u32,
-        now: Time,
     ) {
         let units = self.dsa_cp_copy_charge().units(context_tokens);
         let mask = self.dsa_cp_peer_mask(owner);
         self.ledger.set_cp_copy(request, mask, units);
-        for partition in 0..self.num_partitions() as PartitionId {
-            if mask >> partition & 1 == 1 {
-                let evictions = self.trim_prefix_cache_to_physical_slack(partition);
-                self.record_pressure_evictions(request, partition, now, evictions);
-            }
-        }
     }
 
-    /// `request`'s DSA copy as `(mask, units per rank)`.
-    #[cfg(test)]
-    pub(crate) fn dsa_cp_copy_of(&self, request: RequestId) -> Option<(u64, u64)> {
-        self.ledger.cp_copy(request)
+    /// Drop `request`'s copies.
+    pub(in crate::worker::kv) fn clear_dsa_cp_copy(&mut self, request: RequestId) {
+        self.ledger.clear_cp_copy(request);
     }
 }
 
@@ -150,35 +144,36 @@ mod tests {
     }
 
     /// 4 ranks of 1000 one-token units; a copy charges one unit per token.
-    fn store(reserve: f64) -> KvCacheStore {
-        KvCacheStore::without_prefix_cache(4, KvAccounting::tokens_for_test(1000), None)
-            .with_dsa_cp_copy(&KvCacheLayout::new().with_part(kv_part("kv", 1)), reserve)
+    fn store(reserve: f64) -> ActiveKv {
+        let mut active = ActiveKv::new(4, KvAccounting::tokens_for_test(1000));
+        active.set_dsa_cp_copy_charge(&KvCacheLayout::new().with_part(kv_part("kv", 1)), reserve);
+        active
     }
 
     /// Catches a copy charged on its owner, left behind after it is cleared
     /// or the request released, or a grown copy charged twice.
     #[test]
     fn a_copy_charges_every_rank_but_the_owner_and_goes_on_release() {
-        let mut kv_store = store(0.0);
+        let mut active = store(0.0);
         let request = RequestId(7);
-        assert!(kv_store.dsa_cp_copy_fits(request, 1, 300));
-        KvCacheStore::set_dsa_cp_copy(&mut kv_store, request, 1, 300, Time::ZERO);
+        assert!(active.dsa_cp_copy_fits(request, 1, 300));
+        active.set_dsa_cp_copy(request, 1, 300);
         // 300 copy units of 1000 held on ranks 0, 2, 3: 701 more do not fit
         // there, they do on the owner; the request's own copy is credited back.
-        assert_eq!(kv_store.dsa_cp_copy_of(request), Some((0b1101, 300)));
-        assert!(!kv_store.fits_units(0, 701, 0));
-        assert!(kv_store.fits_units(1, 1000, 0));
-        assert!(kv_store.dsa_cp_copy_fits(request, 1, 1000));
-        assert!(!kv_store.dsa_cp_copy_fits(RequestId(8), 1, 701));
-        KvCacheStore::set_dsa_cp_copy(&mut kv_store, request, 1, 500, Time::ZERO);
-        assert_eq!(kv_store.dsa_cp_copy_of(request), Some((0b1101, 500)));
-        assert!(!kv_store.fits_units(0, 501, 0));
-        KvCacheStore::clear_dsa_cp_copy(&mut kv_store, request);
-        assert!(kv_store.fits_units(0, 1000, 0));
-        KvCacheStore::set_dsa_cp_copy(&mut kv_store, request, 1, 200, Time::ZERO);
-        kv_store.release(request, 1);
-        assert_eq!(kv_store.dsa_cp_copy_of(request), None);
-        assert!(kv_store.fits_units(0, 1000, 0));
+        assert_eq!(active.ledger.cp_copy(request), Some((0b1101, 300)));
+        assert!(!active.fits_units(0, 701));
+        assert!(active.fits_units(1, 1000));
+        assert!(active.dsa_cp_copy_fits(request, 1, 1000));
+        assert!(!active.dsa_cp_copy_fits(RequestId(8), 1, 701));
+        active.set_dsa_cp_copy(request, 1, 500);
+        assert_eq!(active.ledger.cp_copy(request), Some((0b1101, 500)));
+        assert!(!active.fits_units(0, 501));
+        active.clear_dsa_cp_copy(request);
+        assert!(active.fits_units(0, 1000));
+        active.set_dsa_cp_copy(request, 1, 200);
+        active.release(request, 1);
+        assert_eq!(active.ledger.cp_copy(request), None);
+        assert!(active.fits_units(0, 1000));
     }
 
     /// Catches the reserve being taken by ordinary charges, or not handed to
@@ -186,19 +181,19 @@ mod tests {
     #[test]
     fn the_reserve_keeps_room_only_copies_may_take() {
         // 1000 units a rank, 200 kept for copies.
-        let mut kv_store = store(0.2);
-        assert!(kv_store.fits_units(0, 800, 0));
-        assert!(!kv_store.fits_units(0, 801, 0));
-        assert!(kv_store.dsa_cp_copy_fits(RequestId(1), 1, 1000));
+        let mut active = store(0.2);
+        assert!(active.fits_units(0, 800));
+        assert!(!active.fits_units(0, 801));
+        assert!(active.dsa_cp_copy_fits(RequestId(1), 1, 1000));
         // A 150-unit copy uses 150 of the reserve: others still stop at 800.
-        KvCacheStore::set_dsa_cp_copy(&mut kv_store, RequestId(1), 1, 150, Time::ZERO);
-        assert!(kv_store.fits_units(0, 800, 0));
-        assert!(!kv_store.fits_units(0, 801, 0));
+        active.set_dsa_cp_copy(RequestId(1), 1, 150);
+        assert!(active.fits_units(0, 800));
+        assert!(!active.fits_units(0, 801));
         // A copy past the reserve eats into the shared part.
-        KvCacheStore::set_dsa_cp_copy(&mut kv_store, RequestId(1), 1, 300, Time::ZERO);
-        assert!(kv_store.fits_units(0, 700, 0));
-        assert!(!kv_store.fits_units(0, 701, 0));
+        active.set_dsa_cp_copy(RequestId(1), 1, 300);
+        assert!(active.fits_units(0, 700));
+        assert!(!active.fits_units(0, 701));
         // The owner holds no copy: its reserve stays whole.
-        assert!(!kv_store.fits_units(1, 801, 0));
+        assert!(!active.fits_units(1, 801));
     }
 }

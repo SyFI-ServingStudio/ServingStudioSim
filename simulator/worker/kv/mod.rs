@@ -7,10 +7,12 @@ use common::{RequestId, SessionInput, Time};
 
 use self::shared::prefix_cache::PrefixCacheReturnMetadata;
 
+mod active_kv;
 mod kv_cache_store;
 mod shared;
 
-pub use kv_cache_store::{KvCacheStore, KvFootprint};
+pub use active_kv::KvFootprint;
+pub use kv_cache_store::KvCacheStore;
 pub(crate) use shared::balanced_retention::RetainedScale;
 pub use shared::balanced_retention::{BalancedRetention, BalancedRetentionSpec};
 pub use shared::handoff_bytes::{check_handoff_layouts, StageHandoffBytes};
