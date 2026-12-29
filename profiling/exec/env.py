@@ -104,6 +104,10 @@ class ContainerProfileEnv:
             check=False,
             start_new_session=True,
         )
+        if inspect.returncode != 0 and "no such image" not in inspect.stderr.lower():
+            raise RuntimeError(
+                f"docker image inspect {self.image} failed: {inspect.stderr.strip()}"
+            )
         if inspect.returncode != 0:
             # Never pulled: the tag names this checkout's inputs, so a registry
             # copy under it would be some other build.
