@@ -144,3 +144,65 @@ register(
         ),
     )
 )
+
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_mixed_comm_multicast",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}), sm_targets=frozenset({"sm_90a", "sm_100a"})
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.comm.flashinfer_direct_exchange",
+            function_name="profile_row_all_gather_multicast_batch",
+        ),
+        table_name=KIND,
+        args_schema=RowAllGatherArgs,
+        metric_family=MetricFamily.COMM,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        gpu_count_fn=lambda spec: int(spec["num_gpus"]),
+        list_native=True,
+        doc=BackendDoc(
+            summary=(
+                "FlashInfer MixedComm all-gather, mode FUSED_OPT_WAITS_MC: every GPU stores its "
+                "rows once through an NVLink multicast mapping of all peers' buffers. A pair of "
+                "bf16 -0.0 arrives as +0.0, so rows that are not bf16 numbers can be altered. "
+                "Equal shards on 2, 4 or 8 GPUs of one node only. FlashInfer 0.7.6.post1."
+            ),
+            url="https://github.com/flashinfer-ai/flashinfer/blob/f0f9df2bc4f0f8115cc128a6ea15891b2cd152bd/include/flashinfer/comm/mixed_comm.cuh",
+        ),
+    )
+)
+
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_mixed_comm_unicast",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}), sm_targets=frozenset({"sm_90a", "sm_100a"})
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.comm.flashinfer_direct_exchange",
+            function_name="profile_row_all_gather_unicast_batch",
+        ),
+        table_name=KIND,
+        args_schema=RowAllGatherArgs,
+        metric_family=MetricFamily.COMM,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        gpu_count_fn=lambda spec: int(spec["num_gpus"]),
+        list_native=True,
+        doc=BackendDoc(
+            summary=(
+                "FlashInfer MixedComm all-gather, mode FUSED_OPT_WAITS_UC: every GPU stores its "
+                "rows to each peer's buffer in turn. A pair of bf16 -0.0 arrives as +0.0, so rows "
+                "that are not bf16 numbers can be altered. "
+                "Equal shards on 2, 4 or 8 GPUs of one node only. FlashInfer 0.7.6.post1."
+            ),
+            url="https://github.com/flashinfer-ai/flashinfer/blob/f0f9df2bc4f0f8115cc128a6ea15891b2cd152bd/include/flashinfer/comm/mixed_comm.cuh",
+        ),
+    )
+)
