@@ -56,8 +56,15 @@ impl KernelSpec for RmsNormSpec {
 
     /// `vllm_cuda` indexes elements in 32 bits: its output is wrong at 2^32
     /// (4096 x 1,048,576) and right at 3.8e9 (3584 x 1,048,576), B200.
+    /// `flashinfer` runs 2^31 elements (4096 x 524,288, 2048 x 1,048,576) and
+    /// reads an illegal address at 3.2e9 (6144 x 524,288), B200.
     fn backend_runs(_config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
-        backend != "vllm_cuda" || spec.uint("m") * spec.uint("hidden") < INDEX_32BIT_ELEMENTS
+        let elements = spec.uint("m") * spec.uint("hidden");
+        match backend {
+            "vllm_cuda" => elements < INDEX_32BIT_ELEMENTS,
+            "flashinfer" => elements <= INDEX_32BIT_ELEMENTS / 2,
+            _ => true,
+        }
     }
 
     fn enumerate(

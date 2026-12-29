@@ -2,7 +2,7 @@
 //! sparse attention call reads: every group's `compress_ratio` tokens, the
 //! row's open causal tail, and the valid count.
 
-use crate::bridge::{de_backends, ArgsPayload, KernelKind};
+use crate::bridge::{de_backends, ArgsPayload, KernelKind, INDEX_32BIT_ELEMENTS};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
@@ -37,6 +37,12 @@ impl KernelSpec for SparseIndexExpandSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    /// 524,288 rows of 2,048 tokens are right; 1,048,576 rows, 2^31 list
+    /// entries, read an illegal address (B200).
+    fn backend_runs(_config: &Self::Config, _backend: &'static str, spec: &ArgsPayload) -> bool {
+        spec.uint("num_rows") * spec.uint("token_topk") < INDEX_32BIT_ELEMENTS / 2
     }
 
     fn enumerate(

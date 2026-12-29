@@ -6,7 +6,7 @@
 //! Backend `triton` is a repo-vendored kernel (one program per row) whose row
 //! geometry is compiled in; its runner refuses any other geometry.
 
-use crate::bridge::{de_backends, ArgsPayload, KernelKind};
+use crate::bridge::{de_backends, ArgsPayload, KernelKind, INDEX_32BIT_ELEMENTS};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
@@ -50,6 +50,12 @@ impl KernelSpec for Fp32RowSplitLayerNormSpec {
 
     fn cache_kind(_: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    /// The launch fails at 1,048,576 rows, 2^31 elements of the 2,048-column
+    /// lead buffer, and runs at 919,300, 1.9e9 (B200).
+    fn backend_runs(_config: &Self::Config, _backend: &'static str, spec: &ArgsPayload) -> bool {
+        spec.uint("num_tokens") * spec.uint("bf16_lead_cols") < INDEX_32BIT_ELEMENTS / 2
     }
 
     fn enumerate(
