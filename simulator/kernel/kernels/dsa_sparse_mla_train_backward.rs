@@ -2,7 +2,7 @@
 //!
 //! Reads the forward's latent query, the full-sequence latent KV, the indices the indexer selected, the forward output and
 //! logsumexp, and the output gradient. Writes the gradients of the latent query and of the full-sequence latent KV (accumulated
-//! in fp32, atomically because several queries can select the same key). This is the FlashMLA sparse backward of DeepSeek V3.2 training.
+//! in fp32, atomically because several queries can select the same key). This is FlashMLA's sparse backward.
 //!
 //! The payload fields (backend, num_queries, num_cache_tokens, num_heads, latent_dim, rope_dim, value_dim, selected_k, dtype)
 //! match the Python `DsaSparseMlaTrainBackwardArgs`.
@@ -26,7 +26,7 @@ pub struct DsaSparseMlaTrainBackwardKernelConfig {
     pub num_heads: Dim,
     /// Latent KV width (kv_lora_rank).
     pub latent_dim: Dim,
-    /// Width of the position part (0 in GLM-5.3-Flash).
+    /// Width of the position part (0 if positions are not rotated).
     pub rope_dim: Dim,
     /// Value width: in the MQA form this is the latent.
     pub value_dim: Dim,

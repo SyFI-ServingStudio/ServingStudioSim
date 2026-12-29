@@ -1,4 +1,4 @@
-//! DeepSeek V4.1 Engram n-gram row lookup (FP8 rows + UE8M0 scales -> BF16).
+//! Engram n-gram row lookup (FP8 rows + UE8M0 scales -> BF16).
 //!
 //! One launch of the fork's `_engram_lookup_kernel`
 //! (`ParallelEngramEmbedding.lookup`) for one Engram layer: it gathers
@@ -28,13 +28,14 @@ use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
-/// The runner's only row geometry (V4.1-Flash): 256 FP8 values, 32 per scale.
+/// The runner's only row geometry (`engram_lookup` runner): 256 FP8 values, 32
+/// per scale.
 const HEAD_DIM: u32 = 256;
 const QUANT_BLOCK_SIZE: u32 = 32;
-/// `(max_ngram - 1) * n_heads` on V4.1-Flash; a rank never owns more columns.
+/// Hash columns of the whole table, `(max_ngram - 1) * n_heads`, at the largest
+/// measured config; a rank never owns more.
 const MAX_LOCAL_HEADS: u32 = 24;
-/// The runner's largest pinned table (400M rows, 98 GiB): above the TP1
-/// (DP-attention) tables of V4.1-Flash (about 384M rows per layer).
+/// The runner's largest pinned table (400M rows, 98 GiB).
 const MAX_TABLE_ROWS: u64 = 400_000_000;
 const RESIDENCIES: [&str; 2] = ["host_uva", "device"];
 
@@ -43,12 +44,11 @@ pub struct EngramLookupKernelConfig {
     #[serde(deserialize_with = "de_backends")]
     pub backends: Vec<&'static str>,
     pub gpu_name: String,
-    /// Hash columns this rank owns (`part_n_hash_cols`; 6 at TP4).
+    /// Hash columns this rank owns (`part_n_hash_cols`).
     pub local_heads: u32,
     pub head_dim: u32,
     pub quant_block_size: u32,
-    /// Rows of this rank's table slice (`part_num_embeddings`; 96,000,564 on
-    /// V4.1-Flash TP4 rank 0, the whole 384,006,168-row layer-1 table at TP1).
+    /// Rows of this rank's table slice (`part_num_embeddings`).
     /// Exact identity: sets the gather's TLB footprint.
     pub table_rows: u64,
     /// `host_uva` (pinned host, half-SM grid) or `device` (HBM, full grid).

@@ -9,7 +9,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::dsa_pooled_topk_page_table::batch_axis;
+use crate::kernels::dsa_pooled_topk_page_table::{batch_axis, min_pools};
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
@@ -69,7 +69,7 @@ impl KernelSpec for DsaPooledLogitsPageTableSpec {
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
         let max_pools = f64::from(config.max_model_len.get() / config.kpool.max(1))
             .min(f64::from(config.logits_row_stride.get()));
-        let min_pools = f64::from((config.next_n + 3).div_ceil(config.kpool.max(1)));
+        let min_pools = min_pools(config.next_n, config.kpool);
         grid.expand_2d(|_, context_len| context_len > max_pools || context_len < min_pools)
     }
 

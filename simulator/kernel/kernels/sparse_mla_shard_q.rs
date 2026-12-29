@@ -61,6 +61,8 @@ impl KernelSpec for SparseMlaShardQSpec {
         CacheKind::Cache1DLinear
     }
 
+    /// The zigzag split deals two chunks to every rank; the runner refuses a
+    /// batch that leaves a rank without one.
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
         grid.expand_1d(|tokens| (tokens as u32) < 2 * config.num_gpus)
     }

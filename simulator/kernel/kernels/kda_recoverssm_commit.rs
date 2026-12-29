@@ -1,5 +1,5 @@
 //! KDA RecoverSSM accepted-state commit, one `KDARecoverSSMCommitContext.commit`
-//! call (vLLM fork, Kimi-K3 ops; the GLM-5.3-Flash KDA layer is the same op).
+//! call (vLLM fork).
 //!
 //! One semantic call, three launches: the commit plan, the conv-window
 //! compaction of every layer, and the fused fold of every layer's accepted

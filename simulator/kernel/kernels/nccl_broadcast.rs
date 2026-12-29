@@ -9,8 +9,6 @@
 //! ladder spans 1 KiB .. 8 GiB in half-octave steps (2^k and 1.5·2^k): a
 //! prefix KV of a 1M-token request is several GB, and the latency-to-bandwidth
 //! bend in between is where linear interpolation over a doubling would err.
-//! Past 8 GiB the last segment extends linearly, i.e. at the largest sizes'
-//! incremental bandwidth.
 
 use common::Fabric;
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};

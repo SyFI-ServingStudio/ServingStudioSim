@@ -23,8 +23,8 @@ pub struct GdnCausalConvDecodeKernelConfig {
     #[compute_dtype]
     pub dtype: DType,
     pub state_dtype: DType,
-    /// Element type of the filter when it differs from `dtype` (fp32 beside bf16
-    /// activations in GLM-5.3-Flash and Kimi-K3.1). Unset keys the rows measured
+    /// Element type of the filter when it differs from `dtype` (e.g. fp32 beside
+    /// bf16 activations). Unset keys the rows measured
     /// with one dtype for both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight_dtype: Option<DType>,

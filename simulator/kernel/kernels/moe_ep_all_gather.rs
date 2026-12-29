@@ -190,13 +190,16 @@ pub(crate) fn canonical_tokens(
     (remaining == 0).then_some(tokens)
 }
 
+/// The fixed MNNVL exchange backends
+/// (`profiling/runners/comm/csrc/mnnvl_fixed_exchange.cuh`).
+const FIXED_EXCHANGE_BACKENDS: [&str; 2] = ["mnnvl_lamport", "mnnvl_pull"];
+
 /// max/mean lines of [`split_ratio_grid`] besides the even split (1) and all
 /// rows on one rank (the group size). The reduce-scatter turns from its send
 /// side to its busiest receiver between 1.25 and 2.
 const SPLIT_RATIOS: [f64; 3] = [1.25, 1.5, 2.0];
 
-/// The (total rows, max/mean rows) grid of the fixed MNNVL exchange kernels
-/// (`profiling/runners/comm/csrc/mnnvl_fixed_exchange.cuh`). They are one
+/// The (total rows, max/mean rows) grid of [`FIXED_EXCHANGE_BACKENDS`]. They are one
 /// launch whose work follows the ranks' counts, with no separate path for equal
 /// ones (unlike vLLM's NCCL calls, see [`MoeEpCollectiveKernelInput`]), so the
 /// even split is the ratio-1 end of the axis and a nearly even one is priced
@@ -209,7 +212,7 @@ pub(crate) fn split_ratio_grid(
     extra_total_tokens: &[u32],
     spec: impl Fn(Vec<u32>) -> ArgsPayload,
 ) -> Option<BackendGrid> {
-    if !backend.starts_with("mnnvl_") || num_gpus < 2 {
+    if !FIXED_EXCHANGE_BACKENDS.contains(&backend) || num_gpus < 2 {
         return None;
     }
     if !num_gpus.is_power_of_two() {

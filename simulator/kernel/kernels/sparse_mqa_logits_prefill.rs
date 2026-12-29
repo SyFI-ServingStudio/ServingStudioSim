@@ -3,14 +3,15 @@
 //! launch per consumer layer and query chunk).
 //!
 //! Each row scores the keys of its `candidate_blocks` blocks of
-//! `candidate_block_size` keys (`v4_modules/index_attn.py`
+//! `candidate_block_size` keys (`index_attn.py`
 //! `_compute_prefill_p_sum`, sparse branch). The coordinates are the chunk's
 //! rows and the context they are a tail of, as in
 //! [`mqa_logits_prefill_chunk`](super::mqa_logits_prefill_chunk); a packed
 //! chunk is queried at its
 //! [`equivalent_tail_context`](super::mqa_logits_prefill_chunk::equivalent_tail_context).
 //! Once a row has `candidate_blocks` valid blocks its work stops growing with
-//! the context, so the cache holds the edge past the grid.
+//! the context. The axis reaches the deployment's longest context; past it the
+//! cache follows the trend (`PAST_GRID`).
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
@@ -18,6 +19,7 @@ use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::mqa_logits_prefill_chunk::{
     context_points, tail_infeasible, CHUNK_QUERY_POINTS,
 };
+use crate::kernels::sparse_mqa_logits_decode::validate_candidates;
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -74,18 +76,11 @@ impl KernelSpec for SparseMqaLogitsPrefillSpec {
             "compress_ratio must be positive"
         );
         anyhow::ensure!(
-            config.candidate_blocks % 4 == 0 && (4..=4096).contains(&config.candidate_blocks),
-            "candidate_blocks must be a multiple of 4 in 4..=4096"
-        );
-        anyhow::ensure!(
-            matches!(config.candidate_block_size, 8 | 16),
-            "candidate_block_size must be 8 or 16"
-        );
-        anyhow::ensure!(
             config.max_context_len >= 1,
             "max_context_len must be positive"
         );
-        Ok(())
+        // Contiguous keys have no page; one candidate block is always whole.
+        validate_candidates(config.candidate_block_size, config.candidate_blocks, config.candidate_block_size)
     }
 
     fn enumerate(

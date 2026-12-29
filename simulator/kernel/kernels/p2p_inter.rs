@@ -16,7 +16,8 @@
 //!
 //! Identical shape to `p2p_intra` (no `num_gpus`; p2p is always 2 endpoints);
 //! the separate kernel keeps the NIC bandwidth curve distinct from the NVLink
-//! one, mirroring ref's two perf_api methods. Static config `(fabric, dtype)`;
+//! one, mirroring ref's two perf_api methods. Static config `fabric`
+//! (dtype is a fixed bf16 profiling field);
 //! runtime sweep axis `message_size_bytes` over a `pow2(10, 28)` ladder
 //! (1 KB .. 256 MB); `Cache1DLinear`.
 

@@ -124,12 +124,10 @@ def _make_weights(torch: Any, shape: _Shape, dependencies: dict[str, Any]) -> tu
     raw_scales = scale_bits.view(torch.float8_e8m0fnu)
     raw_fp4 = torch.randint(0, 256, (shape.n, shape.k // 2), dtype=torch.uint8, generator=generator)
     qweight = raw_fp4.view(torch.int32).T.contiguous().cuda()
-    packed = dependencies["repack"](
-        qweight, torch.empty(0, dtype=torch.int32, device="cuda"), shape.k, shape.n, 4
-    )
+    packed = dependencies["repack"](qweight, shape.k, shape.n, 4)
     packed_weights = packed.cpu().unsqueeze(0).repeat(shape.num_local_experts, 1, 1).cuda()
     permuted_scales = dependencies["permute_scales"](
-        raw_scales.T.to(torch.bfloat16), shape.k, shape.n, 32, False
+        raw_scales.T.to(torch.bfloat16), shape.k, shape.n, 32
     )
     processed_scales = dependencies["process_scales"](permuted_scales, input_dtype=torch.bfloat16)
     weight_scales = processed_scales.unsqueeze(0).repeat(shape.num_local_experts, 1, 1).cuda()
@@ -162,11 +160,8 @@ def _prepare(torch: Any, shape: _Shape, dependencies: dict[str, Any]) -> tuple[_
         "b_qweight": packed_weights,
         "b_bias": None,
         "b_scales": weight_scales,
-        "a_scales": None,
         "global_scale": None,
         "b_qzeros": None,
-        "g_idx": None,
-        "perm": None,
         "workspace": workspace,
         "sorted_token_ids": sorted_ids,
         "expert_ids": expert_ids,
@@ -179,7 +174,6 @@ def _prepare(torch: Any, shape: _Shape, dependencies: dict[str, Any]) -> tuple[_
         "size_m": shape.m,
         "size_n": shape.n,
         "size_k": shape.k,
-        "is_k_full": True,
         "use_atomic_add": False,
         "use_fp32_reduce": True,
         "is_zp_float": False,

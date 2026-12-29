@@ -12,13 +12,13 @@ use language::dsl::{self, Extent, NewOutput, Tensor};
 use crate::kda::ShortConvWeight;
 use language::math::OpMath;
 use crate::{BuiltOp, OpDescription, OperandNames, OpLaunches, SingleKernelOp};
-use crate::compound::gdn_prefill::{causal_conv_inputs, GdnPrefillOp, GdnPrefillOpConfig, GdnPrefillOpInput};
-use kernel::kernels::{GdnCausalConvPrefillKernelConfig, GdnCausalConvPrefillSpec, GdnChunkDeltaRuleKernelConfig, GdnChunkDeltaRuleKernelInput, GdnChunkDeltaRuleSpec};
+use crate::compound::gdn_prefill::{GdnPrefillOp, GdnPrefillOpConfig, GdnPrefillOpInput};
+use kernel::kernels::{GdnCausalConvPrefillKernelConfig, GdnCausalConvPrefillKernelInput, GdnCausalConvPrefillSpec, GdnChunkDeltaRuleKernelConfig, GdnChunkDeltaRuleKernelInput, GdnChunkDeltaRuleSpec};
 use kernel::kernels::{GdnPrefillPostConvKernelConfig, GdnPrefillPostConvKernelInput, GdnPrefillPostConvSpec};
 use kernel::kernels::{
     GdnRecurrentDecodeGatedNormKernelConfig, GdnRecurrentDecodeGatedNormKernelInput, GdnRecurrentDecodeGatedNormSpec,
 };
-use kernel::{GdnCausalConvPrefillLog, LeafMetrics};
+use kernel::LeafMetrics;
 
 /// GDN heads: key_heads for query/key, value_heads for the recurrent state (key_heads repeated by group).
 #[derive(Clone, Debug)]
@@ -281,7 +281,7 @@ impl BuiltOp for BuiltGdnPrefillOp {
         let num_tokens = input.sequence_lengths.iter().sum();
         let max_sequence_length = input.sequence_lengths.iter().copied().max().unwrap_or(0);
         let decode_rows = if num_tokens == 0 { 0 } else { input.decode_rows };
-        evaluator.push(LeafMetrics::ZERO, || GdnCausalConvPrefillLog { sequence_lengths: input.sequence_lengths, decode_rows }.into());
+        evaluator.push(LeafMetrics::ZERO, || GdnCausalConvPrefillKernelInput { sequence_lengths: input.sequence_lengths, decode_rows }.into());
         evaluator.push(LeafMetrics::ZERO, || GdnPrefillPostConvKernelInput { num_tokens }.into());
         evaluator.push(LeafMetrics::ZERO, || GdnChunkDeltaRuleKernelInput { num_tokens, max_sequence_length }.into());
     }
@@ -289,8 +289,7 @@ impl BuiltOp for BuiltGdnPrefillOp {
         batch.prefill_token_count() > 0
     }
     fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<OpLaunches> {
-        let input = self.input(batch);
-        (slot == 0).then(|| OpLaunches::of(causal_conv_inputs(&input.sequence_lengths, input.decode_rows)))
+        (slot == 0).then(|| OpLaunches::of(self.op.causal_conv_launches(&self.input(batch))))
     }
 }
 

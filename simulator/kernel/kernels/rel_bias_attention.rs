@@ -1,5 +1,5 @@
 //! Relative-position attention: the fork's tml FA4 call over one
-//! varlen batch (`InklingFA4RelAttentionKernel.kernel`).
+//! varlen batch (vLLM's `InklingFA4RelAttentionKernel.kernel`).
 //!
 //! Per layer the model makes ONE call for the whole scheduler step, decode and
 //! prefill requests together. The call issues ShearingBias, FlashAttention

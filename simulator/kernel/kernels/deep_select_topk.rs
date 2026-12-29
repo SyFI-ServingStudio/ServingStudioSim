@@ -132,8 +132,8 @@ impl KernelSpec for DeepSelectTopkSpec {
 impl DeepSelectTopkSpec {
     /// A row shorter than the row-length axis's first point (`top_k` or 512)
     /// is a copy of at most that many scores: hold that point's time. The
-    /// cache's Product extension below it ran to 0 ms (DSv4.1 decode rows of
-    /// 1-91 scores). Rows past the row axis still extend linearly, as one
+    /// cache's Product extension below it ran to 0 ms (decode rows of 1-91
+    /// scores). Rows past the row axis still extend linearly, as one
     /// launch at the lifted row length.
     fn off_grid(
         config: &<Self as KernelSpec>::Config,

@@ -75,8 +75,8 @@ impl SingleKernelOp for ShortConvTrain {
     }
     fn input(&self, batch: &IterationBatch) -> GdnCausalConvPrefillKernelInput {
         GdnCausalConvPrefillKernelInput {
-            batch_size: self.segments_per_rank,
-            sequence_length: segment_length(batch, self.row_count_source, self.segments_per_rank),
+            sequence_lengths: vec![segment_length(batch, self.row_count_source, self.segments_per_rank); self.segments_per_rank as usize],
+            decode_rows: 0,
         }
     }
 }

@@ -143,21 +143,6 @@ pub struct Dflash2DraftAttnLog {
     pub rectangles: Vec<(u32, u32)>,
 }
 
-/// Gated DeltaNet causal-convolution prefill fan-in: every request-local
-/// sequence length whose metrics were accumulated into the one fixed leaf.
-#[derive(Clone, Serialize)]
-pub struct GdnCausalConvPrefillLog {
-    pub sequence_lengths: Vec<u32>,
-    /// Single-token decode rows the same varlen launch convolves ahead of the
-    /// prefills (a mixed step); absent when there are none.
-    #[serde(skip_serializing_if = "is_zero")]
-    pub decode_rows: u32,
-}
-
-fn is_zero(value: &u32) -> bool {
-    *value == 0
-}
-
 /// Sparse-MLA prefill aggregating leaf input: every request-local `(Q, S)` cell
 /// whose metrics were summed into the one fixed prefill slot.
 #[derive(Clone, Serialize)]
@@ -269,7 +254,6 @@ log_inputs! {
     SparseMlaShardQ => SparseMlaShardQKernelInput,
     GdnCausalConvDecode => GdnCausalConvDecodeKernelInput,
     GdnCausalConvPrefill => GdnCausalConvPrefillKernelInput,
-    GdnCausalConvPrefillFanIn => GdnCausalConvPrefillLog,
     GdnChunkDeltaRule => GdnChunkDeltaRuleKernelInput,
     GdnGatedRmsNorm => GdnGatedRmsNormKernelInput,
     SigmoidGatedRmsNorm => SigmoidGatedRmsNormKernelInput,

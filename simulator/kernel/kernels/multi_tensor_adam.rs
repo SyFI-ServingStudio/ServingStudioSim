@@ -35,9 +35,7 @@ impl KernelSpec for MultiTensorAdamSpec {
         // 2^16 .. 2^33 elements (from a few hundred thousand in one layer to billions in a whole model, per rank).
         // Why 2^33: a launch needs the fp32 parameters, gradients and two moments (the runner allocates only these four). At 2^34
         // they take 4 × 64 GiB = 256 GiB, more than a B200's 180 GB; at 2^33 they take 128 GiB. No training rank reaches 2^34: the
-        // fp32 master parameters and two moments alone would be 192 GiB. GLM-5.3-Flash steps layer by layer (one layer's shard per
-        // call), and at EP16 × eFSDP4 a rank's whole optimizer state is 65 GiB (about 5.9e9 elements < 2^33).
-        // Beyond the grid, extrapolate linearly from the last segment, which is already a bandwidth-limited line.
+        // fp32 master parameters and two moments alone would be 192 GiB.
         SweepGrid::new(vec![Axis::pow2(16, 33)])
     }
 

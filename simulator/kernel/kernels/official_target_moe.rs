@@ -1,4 +1,4 @@
-//! MiniMax's persistent verify FFN: residual/norm, router, shared/routed projections and peer reduction.
+//! The official MSA stack's persistent verify FFN: residual/norm, router, shared/routed projections and peer reduction.
 //! Each batch control point names *observed* distinct-expert counts from an independent shape grid.
 //! DCP has fixed B=1 and uses prefix history as its other axis: the preceding attention/index
 //! launch overlaps this node through PDL. TP7 uses the active batch axis. Both expose the
@@ -9,6 +9,10 @@ use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
+
+/// Rows of one request in a verify step (`rows = 8 x batch_size`,
+/// `profiling/kernels/official_target_moe.py`).
+const VERIFY_WIDTH: u32 = 8;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OfficialMoeDemandPoint {
@@ -137,7 +141,7 @@ impl KernelSpec for OfficialTargetMoeSpec {
                     && c.top_k <= levels[0]
                     && levels.windows(2).all(|pair| pair[0] <= pair[1])
                     && levels[levels.len() - 1]
-                        <= c.num_experts.get().min(8 * p.batch_size * c.top_k),
+                        <= c.num_experts.get().min(VERIFY_WIDTH * p.batch_size * c.top_k),
                 "out-of-domain routing point {p:?}"
             );
             if c.weight_format == DType::Mxfp8E4m3 {

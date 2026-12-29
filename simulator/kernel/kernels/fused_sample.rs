@@ -60,6 +60,7 @@ impl KernelSpec for FusedSampleSpec {
     }
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // The runner's bound (`fused_sample`); the kernel's own is not known.
         anyhow::ensure!(
             config.num_columns.get() >= 32,
             "fused_sample needs num_columns >= 32"

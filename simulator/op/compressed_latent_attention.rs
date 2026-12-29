@@ -8,6 +8,7 @@
 //! A decode request's kv_len in the batch includes this step. Only complete compressed entries are visible, so entry counts round down.
 
 use kernel::bridge::DType;
+use kernel::kernels::kv_compress_store::state_block_tokens;
 use kernel::kernels::{
     CompressedSparseMlaDecodeKernelConfig, CompressedSparseMlaDecodeKernelInput, CompressedSparseMlaDecodeSpec, CompressedSparseMlaPrefillKernelConfig,
     CompressedSparseMlaPrefillKernelInput, CompressedSparseMlaPrefillSpec, DsaCompressedMqaLogitsPrefillKernelConfig, DsaCompressedMqaLogitsPrefillSpec,
@@ -144,8 +145,7 @@ impl SingleKernelOp for KvCompressStore {
             row_positions.extend(start..start + rows);
             row_request_ids.extend(std::iter::repeat_n(request as u32, rows as usize));
         }
-        // Pages of the compressor state: 4 tokens per page at ratio 4, 8 at ratio 128.
-        let state_block = if self.config.compress_ratio == 4 { 4 } else { 8 };
+        let state_block = state_block_tokens(self.config.compress_ratio);
         let state_block_table_width = row_positions.iter().max().map_or(1, |&position| position / state_block + 1);
         KvCompressStoreKernelInput { row_positions, row_request_ids, state_block_table_width }
     }

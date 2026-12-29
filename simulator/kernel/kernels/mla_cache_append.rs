@@ -41,14 +41,8 @@ impl KernelSpec for MlaCacheAppendSpec {
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        // Decode needs direct small-token coverage. On H200, 264 and 265
-        // preserve the adjacent two-block-per-SM wave boundary used by the
-        // closest paged cache-append kind.
-        SweepGrid::new(vec![Axis::chain([
-            Axis::pow2(0, 8),
-            Axis::values([264, 265]),
-            Axis::token_axis(),
-        ])])
+        // Decode needs direct small-token coverage.
+        SweepGrid::new(vec![Axis::chain([Axis::pow2(0, 8), Axis::token_axis()])])
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
@@ -160,16 +154,15 @@ mod tests {
     }
 
     #[test]
-    fn sweep_has_frozen_decode_wave_and_prefill_coverage() {
+    fn sweep_covers_decode_and_prefill() {
         let cfg = config();
         let grid = MlaCacheAppendSpec::sweep_grid(&cfg);
         let axis = &grid.axes()[0];
 
         assert_eq!(grid.axes().len(), 1);
         assert_eq!(&axis[..6], &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0]);
-        assert!(axis.windows(2).any(|pair| pair == [264.0, 265.0]));
         assert_eq!(axis.last(), Some(&1_048_576.0));
-        assert_eq!(axis.len(), 74);
+        assert_eq!(axis.len(), 72);
         assert!(axis.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(MlaCacheAppendSpec::infeasible_mask(&cfg, &grid).is_empty());
     }
@@ -193,7 +186,7 @@ mod tests {
 
         for backend in [TORCH_BACKEND, VLLM_BACKEND] {
             let payloads = MlaCacheAppendSpec::enumerate(&cfg, &grid, backend);
-            assert_eq!(payloads.len(), 74);
+            assert_eq!(payloads.len(), 72);
 
             let first = &payloads[0];
             let fields = first.fields();

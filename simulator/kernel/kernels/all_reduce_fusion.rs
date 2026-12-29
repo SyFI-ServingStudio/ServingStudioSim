@@ -319,7 +319,7 @@ mod tests {
         assert_eq!(tp8.axes()[0].last(), Some(&128.0));
     }
 
-    /// DeepSeek-V4.1-Flash TP4 (H=5120): the switch lands off the power-of-two
+    /// Four ranks at H=5120: the switch lands off the power-of-two
     /// grid (25/26) and the cap (3276) is not a token-axis point.
     #[test]
     fn mnnvl_sweep_at_hidden_5120_brackets_switch_and_cap() {

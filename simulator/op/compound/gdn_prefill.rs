@@ -15,13 +15,14 @@
 
 use std::sync::Arc;
 
+use kernel::kernels::gdn_causal_conv_prefill::{launches, launches_per_sequence};
 use kernel::kernels::{
     GdnCausalConvPrefillKernel, GdnCausalConvPrefillKernelConfig, GdnCausalConvPrefillKernelInput,
     GdnChunkDeltaRuleKernel, GdnChunkDeltaRuleKernelConfig, GdnChunkDeltaRuleKernelInput,
     GdnPrefillPostConvKernel, GdnPrefillPostConvKernelConfig, GdnPrefillPostConvKernelInput,
 };
 use kernel::{
-    BuildError, CostNode, CostTreeBuilder, Evaluator, GdnCausalConvPrefillLog, LeafMetrics,
+    BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics,
     PerfApiBridge, Probe,
 };
 
@@ -50,6 +51,7 @@ pub struct GdnPrefillOp {
     pub causal_conv: Arc<GdnCausalConvPrefillKernel>,
     pub post_conv: Arc<GdnPrefillPostConvKernel>,
     pub chunk_delta_rule: Arc<GdnChunkDeltaRuleKernel>,
+    conv_per_sequence: bool,
 }
 
 impl GdnPrefillOp {
@@ -63,6 +65,7 @@ impl GdnPrefillOp {
             config.causal_conv,
             bridge,
         )?);
+        let conv_per_sequence = conv_launches_per_sequence(&causal_conv, &format!("{name}.causal_conv"))?;
         let post_conv = Arc::new(GdnPrefillPostConvKernel::build(
             format!("{name}.post_conv"),
             config.post_conv,
@@ -78,7 +81,13 @@ impl GdnPrefillOp {
             causal_conv,
             post_conv,
             chunk_delta_rule,
+            conv_per_sequence,
         })
+    }
+
+    /// The convolution's launches: none without a prefill.
+    pub fn causal_conv_launches(&self, input: &GdnPrefillOpInput) -> Vec<GdnCausalConvPrefillKernelInput> {
+        launches(self.conv_per_sequence, input.sequence_lengths.clone(), input.decode_rows)
     }
 
     /// Three fixed leaves, independent of the number of prefill sequences.
@@ -102,15 +111,35 @@ impl GdnPrefillOp {
     }
 }
 
+/// Whether the convolution's candidate backends launch once per sequence; they must agree, as the call's slots depend on it.
+pub(crate) fn conv_launches_per_sequence(kernel: &GdnCausalConvPrefillKernel, role: &str) -> Result<bool, BuildError> {
+    let backends = &kernel.config.backends;
+    let per_sequence = launches_per_sequence(backends[0]);
+    if backends.iter().any(|backend| launches_per_sequence(backend) != per_sequence) {
+        return Err(BuildError::MixedBackendProperty {
+            kind: "gdn_causal_conv_prefill",
+            role: role.to_string(),
+            backends: backends.clone(),
+            property: "they launch once per sequence",
+        });
+    }
+    Ok(per_sequence)
+}
+
 /// Private evaluation seam: production delegates to the concrete cached
 /// kernels, while tests substitute deterministic probes without a bridge or DB.
 trait GdnPrefillEval {
+    fn causal_conv_launches(&self, input: &GdnPrefillOpInput) -> Vec<GdnCausalConvPrefillKernelInput>;
     fn causal_conv(&self, input: &GdnCausalConvPrefillKernelInput) -> LeafMetrics;
     fn post_conv(&self, input: &GdnPrefillPostConvKernelInput) -> LeafMetrics;
     fn chunk_delta_rule(&self, input: &GdnChunkDeltaRuleKernelInput) -> LeafMetrics;
 }
 
 impl GdnPrefillEval for GdnPrefillOp {
+    fn causal_conv_launches(&self, input: &GdnPrefillOpInput) -> Vec<GdnCausalConvPrefillKernelInput> {
+        GdnPrefillOp::causal_conv_launches(self, input)
+    }
+
     fn causal_conv(&self, input: &GdnCausalConvPrefillKernelInput) -> LeafMetrics {
         self.causal_conv.eval(input)
     }
@@ -135,12 +164,12 @@ fn eval_with(kernels: &impl GdnPrefillEval, input: &GdnPrefillOpInput, ev: &mut 
     };
     let mut causal_conv_metrics = LeafMetrics::ZERO;
     if geometry.is_some() {
-        for shape in causal_conv_inputs(&input.sequence_lengths, decode_rows) {
-            causal_conv_metrics.add_fanin(kernels.causal_conv(&shape));
+        for launch in kernels.causal_conv_launches(input) {
+            causal_conv_metrics.add_fanin(kernels.causal_conv(&launch));
         }
     }
     ev.push(causal_conv_metrics, || {
-        GdnCausalConvPrefillLog {
+        GdnCausalConvPrefillKernelInput {
             sequence_lengths: input.sequence_lengths.clone(),
             decode_rows,
         }
@@ -203,31 +232,6 @@ fn derive_geometry(sequence_lengths: &[u32]) -> Result<Option<GdnPrefillGeometry
         num_tokens,
         max_sequence_length,
     }))
-}
-
-/// Sums one `(1, L_i)` row per sequence. That is exact for a per-sequence
-/// backend (`gdn_causal_conv_prefill::launches_per_sequence`), but vLLM's
-/// `vllm_triton` covers the whole varlen batch in one launch, so this charges
-/// it a launch floor per sequence: +3% at 8 x 2048 tokens, +93% at 256 x 64 on
-/// the B200 24576-channel rows. Decode rows sharing the launch add one
-/// `(B, 1)` row: on the B200 10240-channel rows a 32-decode + 2016-token mixed
-/// launch measures 39.3 us against 5.5 + 36.8 us for the two rows, and one
-/// `(1, 2048)` launch 37.3 us.
-pub(crate) fn causal_conv_inputs(
-    sequence_lengths: &[u32],
-    decode_rows: u32,
-) -> impl Iterator<Item = GdnCausalConvPrefillKernelInput> + '_ {
-    let decode = (decode_rows > 0).then_some(GdnCausalConvPrefillKernelInput {
-        batch_size: decode_rows,
-        sequence_length: 1,
-    });
-    let prefill = sequence_lengths
-        .iter()
-        .map(|&sequence_length| GdnCausalConvPrefillKernelInput {
-            batch_size: 1,
-            sequence_length,
-        });
-    decode.into_iter().chain(prefill)
 }
 
 struct WorkInputs {
@@ -323,8 +327,12 @@ mod tests {
     }
 
     impl GdnPrefillEval for FakeEval {
+        fn causal_conv_launches(&self, input: &GdnPrefillOpInput) -> Vec<GdnCausalConvPrefillKernelInput> {
+            launches(false, input.sequence_lengths.clone(), input.decode_rows)
+        }
+
         fn causal_conv(&self, input: &GdnCausalConvPrefillKernelInput) -> LeafMetrics {
-            self.metric("causal_conv", input.sequence_length as f32)
+            self.metric("causal_conv", input.sequence_lengths.iter().sum::<u32>() as f32)
         }
 
         fn post_conv(&self, _input: &GdnPrefillPostConvKernelInput) -> LeafMetrics {
@@ -458,9 +466,8 @@ mod tests {
                 &buf[1..].iter().map(|m| m.m.time_ms).collect::<Vec<_>>(),
                 &[2.0, 3.0]
             );
-            let mut expected_calls = vec!["causal_conv"; lengths.len()];
-            expected_calls.extend_from_slice(&SLOT_SUFFIXES[1..]);
-            assert_eq!(*fake.calls.borrow(), expected_calls);
+            // One varlen launch, however many sequences it holds.
+            assert_eq!(*fake.calls.borrow(), SLOT_SUFFIXES);
 
             let json = serde_json::to_value(&inputs).unwrap();
             assert_eq!(json[0], serde_json::json!({"sequence_lengths": lengths}));
@@ -476,14 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn the_convolution_launches_b1_per_sequence_and_one_b_by_1_row_for_decode() {
-        let launches = |lengths: &[u32], decode_rows| {
-            causal_conv_inputs(lengths, decode_rows)
-                .map(|shape| (shape.batch_size, shape.sequence_length))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(launches(&[3, 65, 2], 0), [(1, 3), (1, 65), (1, 2)]);
-        assert_eq!(launches(&[65], 4), [(4, 1), (1, 65)]);
+    fn decode_rows_alone_launch_no_convolution() {
         // Without a prefill there is no varlen launch to join.
         let fake = FakeEval::default();
         let mut buf = vec![LeafMetrics::ZERO; 3];
@@ -506,7 +506,7 @@ mod tests {
 
     #[test]
     fn fanin_log_serializes_the_exact_sequence_vector() {
-        let slot: SlotInput = GdnCausalConvPrefillLog {
+        let slot: SlotInput = GdnCausalConvPrefillKernelInput {
             sequence_lengths: vec![3, 65, 2],
             decode_rows: 0,
         }
@@ -515,7 +515,7 @@ mod tests {
             serde_json::to_value(slot).unwrap(),
             serde_json::json!({"sequence_lengths":[3,65,2]})
         );
-        let mixed: SlotInput = GdnCausalConvPrefillLog {
+        let mixed: SlotInput = GdnCausalConvPrefillKernelInput {
             sequence_lengths: vec![65],
             decode_rows: 4,
         }

@@ -21,7 +21,7 @@ pub struct KdaChunkTrainBackwardKernelConfig {
     #[serde(deserialize_with = "de_backends")]
     pub backends: Vec<&'static str>,
     pub gpu_name: String,
-    /// KDA heads on this rank (CP does not shard heads; 64 in GLM-5.3-Flash).
+    /// KDA heads on this rank (CP does not shard heads).
     pub num_heads: Dim,
     /// Head dim, K = V (128).
     pub head_dim: Dim,
@@ -51,8 +51,8 @@ impl KernelSpec for KdaChunkTrainBackwardSpec {
         // Why 8: at 2^20 total tokens (segments × length) the autograd backward of cuDNN KDA runs out of memory on a B200 (180 GB).
         // q/k/v/gate with their gradients, the output and its gradient are 10 buffers of 2^20 × 64 heads × 128 × 2 B = 16 GiB, and the
         // forward's fp32 state per chunk is 2^14 chunks × 64 heads × 128 × 128 × 4 B = 64 GiB; the backward needs all of it. 8 × 65536 =
-        // 2^19 fits. Training stays far below 2^20 per call: GLM-5.3-Flash 128k / 256k at CP8 is 2 segments (zigzag) × 8192 / 16384
-        // tokens per rank, and 256k without CP is 1 segment × 2^18. Beyond the grid, extrapolate by the product of the two axes.
+        // 2^19 fits. A call stays far below that: 256k tokens are 2 segments (zigzag) × 16384 per rank at CP8, and
+        // 1 segment × 2^18 without CP.
         SweepGrid::new(vec![Axis::pow2(0, 3), Axis::pow2(6, 16)])
     }
 

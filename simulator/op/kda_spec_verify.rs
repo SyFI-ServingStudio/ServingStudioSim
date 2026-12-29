@@ -8,22 +8,23 @@
 //! engine launches `1 + draft count` rows even when a request verifies fewer.
 
 use kernel::bridge::DType;
-use kernel::kernels::gdn_causal_conv_prefill::launches_per_sequence;
+use crate::compound::gdn_prefill::conv_launches_per_sequence;
+use kernel::kernels::gdn_causal_conv_prefill::launches;
 use kernel::kernels::{
     KdaRecoverSSMCommitKernelConfig, KdaRecoverSSMCommitKernelInput, KdaRecoverSSMCommitSpec, KdaRecoverSSMConvVerifyKernelConfig, KdaRecoverSSMConvVerifyKernelInput, KdaRecoverSSMConvVerifySpec,
     GdnCausalConvPrefillKernel, GdnCausalConvPrefillKernelConfig, GdnCausalConvPrefillKernelInput, GdnCausalConvPrefillSpec, KdaRecoverSSMVerifyKernelConfig, KdaRecoverSSMVerifyKernelInput, KdaRecoverSSMVerifySpec, KdaChunkPrefillKernelConfig, KdaChunkPrefillKernelInput, KdaChunkPrefillSpec,
 };
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, GdnCausalConvPrefillLog, KernelConfig, LeafMetrics, PerfApiBridge, Probe};
+use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge, Probe};
 use language::batch::IterationBatch;
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use crate::kda::{state_heads, KdaDecay, ShortConvWeight};
 use language::math::OpMath;
-use crate::{eval_atomic_op, sum_launches, BuiltOp, OpDescription, OperandNames, OpLaunches, SingleKernelOp};
+use crate::{sum_launches, BuiltOp, OpDescription, OperandNames, OpLaunches, SingleKernelOp};
 
 // ───────────────────────── Causal convolution ─────────────────────────
 
-/// The prefill requests' causal convolution → L1 `gdn_causal_conv_prefill`: packed into one sequence and one launch (batch 1, sequence
-/// length = all prefill tokens), or the sum of one launch per sequence when the backend launches per sequence. Writes `output`, the prefill
+/// The prefill requests' causal convolution → L1 `gdn_causal_conv_prefill`: one varlen launch over all of them, or the sum of one launch
+/// per sequence when the backend launches per sequence. Writes `output`, the prefill
 /// rows of the convolution output. The initial window is concatenated to the input in the activation's dtype, so state_dtype is that dtype.
 pub fn short_conv_packed_prefill(name: &str, input: Tensor, conv: &ShortConvWeight, output: Tensor, kernel_size: Dim) {
     let input_info = dsl::tensor_info(input);
@@ -57,12 +58,7 @@ impl OpDescription for ShortConvPackedPrefillOpDescription {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<GdnCausalConvPrefillSpec>(call_name, config.compute_dtype())?;
         let kernel = GdnCausalConvPrefillKernel::build(name.clone(), config, bridge)?;
-        // The candidate backends after overrides decide how it launches; a disagreement is an error (as in `kda.rs`).
-        let backends = kernel.config.backends.clone();
-        let per_sequence = launches_per_sequence(backends[0]);
-        if backends.iter().any(|backend| launches_per_sequence(backend) != per_sequence) {
-            return Err(BuildError::MixedBackendProperty { kind: "gdn_causal_conv_prefill", role: name, backends, property: "they launch once per sequence" });
-        }
+        let per_sequence = conv_launches_per_sequence(&kernel, &name)?;
         Ok(Box::new(BuiltShortConvPackedPrefillOp { name, kernel, per_sequence }))
     }
 }
@@ -73,8 +69,8 @@ struct BuiltShortConvPackedPrefillOp {
     per_sequence: bool,
 }
 
-fn launch_per_sequence(batch: &IterationBatch) -> impl Iterator<Item = GdnCausalConvPrefillKernelInput> + '_ {
-    batch.prefill_chunk_pairs.iter().map(|&(_, sequence_length)| GdnCausalConvPrefillKernelInput { batch_size: 1, sequence_length })
+fn prefill_lengths(batch: &IterationBatch) -> Vec<u32> {
+    batch.prefill_chunk_pairs.iter().map(|&(_, appended_tokens)| appended_tokens).collect()
 }
 
 impl BuiltOp for BuiltShortConvPackedPrefillOp {
@@ -82,21 +78,14 @@ impl BuiltOp for BuiltShortConvPackedPrefillOp {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        if !self.per_sequence {
-            let sequence_length = batch.prefill_token_count();
-            return eval_atomic_op(&self.kernel, GdnCausalConvPrefillKernelInput { batch_size: 1, sequence_length }, active && self.launches_slot(batch, 0), evaluator);
-        }
-        let metrics = if active { sum_launches(&self.kernel, launch_per_sequence(batch)) } else { LeafMetrics::ZERO };
-        evaluator.push(metrics, || GdnCausalConvPrefillLog {
-            sequence_lengths: batch.prefill_chunk_pairs.iter().map(|&(_, appended_tokens)| appended_tokens).collect(),
-            decode_rows: 0,
-        }.into());
+        let metrics = if active { sum_launches(&self.kernel, launches(self.per_sequence, prefill_lengths(batch), 0)) } else { LeafMetrics::ZERO };
+        evaluator.push(metrics, || GdnCausalConvPrefillKernelInput { sequence_lengths: prefill_lengths(batch), decode_rows: 0 }.into());
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         !batch.prefill_chunk_pairs.is_empty()
     }
     fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
-        self.per_sequence.then(|| OpLaunches::of(launch_per_sequence(batch)))
+        self.per_sequence.then(|| OpLaunches::of(launches(true, prefill_lengths(batch), 0)))
     }
 }
 
