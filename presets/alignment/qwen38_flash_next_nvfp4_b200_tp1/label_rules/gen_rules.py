@@ -31,8 +31,8 @@ forward (one step, FULL graph for a pure verify step, breakable piecewise otherw
 draft: MTP step 0 then 2 endpoint passes: input prep (unmodeled), embed, Gemma RMSNorm (native launches) -> fc_embedding,
   Gemma RMSNorm over the 4 streams -> fc_hidden, then an HC + QSA + HC + FP8-block MoE layer, the final mixer and the
   greedy head (row gather, lm_head, argmax). The MTP layer has its own `mtp.` slots and operations.
-sample: logits row gather, lm_head, logits stats, rejection / resample / insert / count kernels.
-preprocess: the input build (placeholder input_prep), the QSA metadata build and the Mamba align pre-copy.
+sample: logits row gather, lm_head, rejection sampler.
+preprocess: the PyTorch launches of the input build, the recurrent state copy, and small launches without a price.
 
 Run from the repo root:
   uv run python presets/alignment/qwen38_flash_next_nvfp4_b200_tp1/label_rules/gen_rules.py
@@ -340,46 +340,48 @@ lm = op("head.lm_head", "model", "target lm_head BF16 GEMM (2560 -> 248320)", ["
 for g in GEMMS:
     lm(g)
 lm(SPLITK, after="head.lm_head")
-op("sample.logits_stats", "model", "per-vocab-block logits stats of the rejection sampler", ["sample.logits_stats"],
-   phase="sample")("_compute_local_logits_stats_kernel")
-rr = op("sample.rejection_resample", "model", "rejection, resample, insert and accepted-count kernels",
-        ["sample.rejection_resample"], phase="sample")
-for k in ("_gather_draft_sampled_kernel", "_rejection_kernel", "_resample_kernel", "_insert_resampled_kernel",
-          "_get_num_sampled_and_rejected_kernel"):
+rr = op("sample.rejection", "model", "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
+        ["sample.rejection"], phase="sample")
+for k in ("_compute_local_logits_stats_kernel", "_gather_draft_sampled_kernel", "_rejection_kernel", "_resample_kernel",
+          "_insert_resampled_kernel", "_get_num_sampled_and_rejected_kernel"):
     rr(k)
 for k in ("_gumbel_sample_kernel", "_gumbel_combine_kernel", "CUDAFunctorOnSelf_"):
     rr(k)
 rr("index_elementwise_kernel", after="head.lm_head")
 rr("index_elementwise_kernel", before_name="_gumbel_sample_kernel")
 
-# ---------------------------------------------------------------- preprocess (decision D8 placeholder group)
-op("prep.qsa_metadata", "model", "QSA sparse-attention metadata build", ["prep.qsa_metadata"],
-   phase="preprocess")("_build_qsa_metadata_kernel")
-op("prep.mamba_align_precopy", "model", "Mamba align-mode state pre-copy", ["prep.state_align_precopy"],
-   phase="preprocess")("precopy_mamba_align_fused_kernel")
-ip = op("prep.input_prep", "model", "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
-        ["prep.input"], phase="preprocess")
-for k in ("at::native::", "at_cuda_detail::", "_prepare_", "_combine_sampled_and_draft_tokens_kernel",
-          "_gather_block_tables_kernel", "_compute_slot_mappings_kernel",
-          "get_aligned_state_indices_multi_group_kernel", "_mamba_align_block_table_kernel",
-          "_zero_kv_blocks_kernel", "_apply_write_kernel",
-          "_expand_idx_mapping_kernel", "compute_cuda_kernel", "preprocess_mamba_align_fused_kernel"):
-    ip(k)
+# ---------------------------------------------------------------- input build, draft inputs and the update after a step
+op("prep.state_copy_before_step", "model", "recurrent states copied to the cache block a request enters",
+   ["prep.state_copy_before_step"], phase="preprocess")("precopy_mamba_align_fused_kernel")
+op("prep.state_copy_after_step", "model", "recurrent states checked for a block boundary after the step",
+   ["prep.state_copy_after_step"], phase="bookkeep")("postprocess_mamba_fused_kernel")
 
-# The state update after a step, the inputs of each draft forward and the draft tokens handed to the next step are the
-# same unmodeled group: one slot, so one operation.
-def input_prep(phase):
-    return op("prep.input_prep", "model",
-              "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)", ["prep.input"], phase=phase)
+# simulator/models/qwen4_exp/input_build.rs has one entry per launch; their order varies, so they are one operation.
+SPLIT = ("request_mask", "sorted_rows", "verify_states", "prefill_states", "verify_starts", "verify_lengths", "prefill_starts",
+         "prefill_lengths", "verify_accepted", "query_lengths", "computed_tokens", "has_state", "prefill_has_state")
+NGRAM = ("fill", "computed_tokens", "computed_tokens_int64", "positions", "is_valid", "clamp", "tokens", "select", "store")
+TORCH_SLOTS = [
+    "prep.is_padding", "prep.accepted_tokens", "prep.query_lengths", "prep.verify_rows", "prep.verify_states",
+    *(f"prep.{user}_split.{name}" for user in ("gdn", "ple_conv") for name in SPLIT),
+    *(f"prep.ngram.{name}" for name in NGRAM),
+    "prep.draft.fill", "prep.draft.token_ids", "prep.drafts.store", "prep.drafts.read",
+]
 
 
-up = input_prep("bookkeep")
-for k in ("_post_update_kernel", "_scatter_num_accepted_kernel", "postprocess_mamba_fused_kernel", "at::native::"):
-    up(k)
-di = input_prep("draft")
-for k in ("_prepare_decode_inputs_kernel", "_prepare_prefill_inputs_kernel", "_compute_slot_mappings_kernel",
-          "_build_qsa_metadata_kernel", "_update_draft_inputs_kernel", "FillFunctor<long>", "CUDAFunctorOnSelf_",
-          "index_elementwise_kernel"):
+def torch_launches(phase):
+    return op("prep.torch_launches", "model", "PyTorch fill, copy, index and arithmetic launches of the input build", TORCH_SLOTS,
+              phase=phase, exclude_mtp=False)
+
+
+for phase in ("preprocess", "bookkeep"):
+    for k in ("at::native::vectorized_elementwise_kernel", "at::native::unrolled_elementwise_kernel",
+              "at::native::index_elementwise_kernel", "at::native::elementwise_kernel<",
+              "elementwise_kernel_with_index", "vectorized_gather_kernel"):
+        torch_launches(phase)(k)
+# No rule, because no price: the small Triton kernels of the input build (`_prepare_*`, `_post_update_kernel`,
+# `_build_qsa_metadata_kernel`, block tables and slot mappings) and the scans and sorts (`at_cuda_detail::`).
+di = torch_launches("draft")
+for k in ("FillFunctor<long>", "CUDAFunctorOnSelf_", "index_elementwise_kernel"):
     di(k)
 di(UNROLLED_COPY, before="mtp.prelude.token_embedding")
 di(SCALE_COPY, after="mtp.head.logits_reduce")

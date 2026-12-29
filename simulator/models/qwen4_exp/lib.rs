@@ -14,6 +14,7 @@ pub mod archs;
 mod batch;
 pub mod config;
 mod gdn;
+mod input_build;
 mod model;
 mod moe;
 mod qsa;
