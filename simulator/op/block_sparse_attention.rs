@@ -8,7 +8,6 @@
 //!
 //! A decode request always runs rows_per_request rows (full-width even when verify is shortened); the model passes this kernel parameter.
 
-use crate::compound::chunked_token_indexer::{chunk_plan, chunk_rows};
 use crate::elementwise::byte_rate_placeholder_shape;
 use kernel::bridge::DType;
 use kernel::kernels::{
@@ -349,7 +348,10 @@ impl SingleKernelOp for IndexKeyStore {
 
 // ───────────────────────── Block selection ─────────────────────────
 
-/// Prefill block selection, chunked by the score buffer limit: one launch per chunk per request, summed in one slot (Input: the first).
+/// Prefill block selection: one call per request, summed in one slot (Input: the first). A call takes any number of rows: MiniMax's
+/// indexer cuts them to its own score budget inside the measured call (MiniMax-AI/MSA 8d4b5a1, `inference/msa_v2/indexer/interface.py`,
+/// `DEFAULT_MAX_SCORE_BYTES`), and `persistent_tiles` keeps no score buffer. Each request is priced alone; MiniMax's own call takes all
+/// requests of a step together.
 pub fn block_indexer_prefill(name: &str, index_query: Tensor, indexer: &BlockIndexer) -> Tensor {
     let description = BlockIndexerPrefillOpDescription {
         config: FusedBlockIndexerPrefillKernelConfig {
@@ -364,7 +366,6 @@ pub fn block_indexer_prefill(name: &str, index_query: Tensor, indexer: &BlockInd
             dtype: indexer.key_dtype,
             max_context_len: indexer.max_context,
         },
-        rows_per_launch: chunk_rows((indexer.max_context / indexer.pool_tokens).max(1)),
     };
     let output = indexer.selection(name, dsl::tensor_info(index_query).shape[0].clone());
     dsl::record_op(name, Box::new(description), vec![index_query], vec![output], vec![])[0]
@@ -372,32 +373,28 @@ pub fn block_indexer_prefill(name: &str, index_query: Tensor, indexer: &BlockInd
 
 struct BlockIndexerPrefillOpDescription {
     config: FusedBlockIndexerPrefillKernelConfig,
-    rows_per_launch: u32,
 }
 
 impl OpDescription for BlockIndexerPrefillOpDescription {
     fn fold_key(&self) -> String {
-        format!("fused_block_indexer_prefill {:?} rows_per_launch={:?}", self.config, self.rows_per_launch)
+        format!("fused_block_indexer_prefill {:?}", self.config)
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<FusedBlockIndexerPrefillSpec>(call_name, config.compute_dtype())?;
         let kernel = FusedBlockIndexerPrefillKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltBlockIndexerPrefillOp { name, kernel, rows_per_launch: self.rows_per_launch }))
+        Ok(Box::new(BuiltBlockIndexerPrefillOp { name, kernel }))
     }
 }
 
 struct BuiltBlockIndexerPrefillOp {
     name: String,
     kernel: FusedBlockIndexerPrefillKernel,
-    rows_per_launch: u32,
 }
 
 impl BuiltBlockIndexerPrefillOp {
-    fn launches(&self, batch: &IterationBatch) -> impl Iterator<Item = FusedBlockIndexerPrefillKernelInput> + '_ {
-        let query_context_pairs: Vec<(u32, u32)> = batch.prefill_chunk_pairs.iter().map(|&(prefix, append)| (append, prefix + append)).collect();
-        chunk_plan(&query_context_pairs, self.rows_per_launch).into_iter().flatten()
-            .map(|(num_queries, context_len)| FusedBlockIndexerPrefillKernelInput { num_queries, context_len })
+    fn launches(&self, batch: &IterationBatch) -> Vec<FusedBlockIndexerPrefillKernelInput> {
+        batch.prefill_chunk_pairs.iter().map(|&(prefix, append)| FusedBlockIndexerPrefillKernelInput { num_queries: append, context_len: prefix + append }).collect()
     }
 }
 
@@ -407,7 +404,7 @@ impl BuiltOp for BuiltBlockIndexerPrefillOp {
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let total = if active { sum_launches(&self.kernel, self.launches(batch)) } else { LeafMetrics::ZERO };
-        evaluator.push(total, || self.launches(batch).next().unwrap_or(FusedBlockIndexerPrefillKernelInput { num_queries: 0, context_len: 0 }).into());
+        evaluator.push(total, || self.launches(batch).into_iter().next().unwrap_or(FusedBlockIndexerPrefillKernelInput { num_queries: 0, context_len: 0 }).into());
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         !batch.prefill_chunk_pairs.is_empty()
