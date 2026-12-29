@@ -59,6 +59,7 @@ use crate::kernels::QkNormRopeFp8KvWritePooledIndexKernelInput;
 use crate::kernels::Fp32RowSplitLayerNormKernelInput;
 use crate::kernels::HadamardFp8QuantKernelInput;
 use crate::kernels::HadamardFp8QuantWeightScaleKernelInput;
+use crate::kernels::{HostRowCacheAdmitKernelInput, HostRowCacheCopyKernelInput};
 use crate::kernels::IndexedRowCopyKernelInput;
 use crate::kernels::MegaMoeKernelInput;
 use crate::kernels::KdaCpStateExchangeKernelInput;
@@ -375,6 +376,8 @@ log_inputs! {
     QkNormRopeFp8KvWritePooledIndex => QkNormRopeFp8KvWritePooledIndexKernelInput,
     ScaledSilu => ScaledSiluKernelInput,
     StaticFp8Quant => StaticFp8QuantKernelInput,
+    HostRowCacheAdmit => HostRowCacheAdmitKernelInput,
+    HostRowCacheCopy => HostRowCacheCopyKernelInput,
     IndexedRowCopy => IndexedRowCopyKernelInput,
     QkRmsNormRopeGate => QkRmsNormRopeGateKernelInput,
     SparseGqaPagedAttention => SparseGqaAttentionLog,
