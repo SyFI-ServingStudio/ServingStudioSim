@@ -48,6 +48,22 @@ the simulator models differently; the right column says how to check it.
 | `prefix_tier_warm_start` | `true` | the closed-loop trace joins its first 2,000 sessions mid-life; a declared prefix longer than anything the run stored is a pre-run context, read from the slowest tier, as a long-lived session's would be in steady state. The evaluation started empty (handoff `7_offloading.md` §5 "Start state"): `false` in the comparison variant | `false` |
 | workload | `trace/closed_c2000_v3.csv`, `arrival_mode: saturated`, `max_concurrency: 2000`, `duration_ms: 28800000` (8 h) | a closed loop: 2,000 sessions active, each finished one lets in the next. Not committed (~540 MB); `closed_c2000_v3.manifest.json` beside this file gives the generator (`trace/session_closed_loop.py --concurrency 2000 --after 40000 --seed 0`), its source and sha256. No engine run of it exists | – |
 
+## Kernel rows shared with vLLM
+
+The rows of three backends come from the vLLM image (v0.36.0, FlashInfer 0.7.6.post1), not from SSEngine's own
+environment (FlashInfer 0.7.2.dev20261008). Timed in both on one B200 on 2026-12-29, two runs each, vLLM image over
+SSEngine:
+
+| Backend | Shapes | Ratio |
+| --- | --- | --- |
+| `nvfp4_fused_moe/flashinfer_trtllm_sm100`, 288 local experts (one GPU per stage) | 64 to 32,768 tokens | 0.96 to 1.04 |
+| same, 1 token | 1 | 0.90 |
+| `single_gemm/torch_linear_vllm` | 8 shapes, 2 to 32,768 rows | 0.93 to 1.03 |
+| `dsa_topk_prefill/vllm_cuda` | 8 shapes, 1 to 4,096 queries | 0.99 to 1.03 |
+
+This holds for this layout only. With 36 local experts (EP8) the same MoE backend is 21 to 36% faster in the vLLM image
+at 1,280 and 2,944 tokens, so an EP8 replica of SSEngine needs rows from its own environment.
+
 ## Variant compared with the real engine
 
 The measured engine runs (eval_m6.md) are 20 minutes of the v3 M6 sessions at the evaluation's full tier setting.
