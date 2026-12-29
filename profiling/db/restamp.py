@@ -1,8 +1,10 @@
-"""Back-fill the profiler commit of rows stamped ``profiler_git_hash = "unknown"``.
+"""Back-fill the profiler commit of rows whose stamp does not name the code they ran.
 
 A row measured from a tree without git metadata (a code tarball on a remote
-node, an exported release directory) was stamped ``unknown``. When the code it
-ran is recorded elsewhere, a back-fill table names it. Each table line selects
+node, an exported release directory) was stamped ``unknown``, and one measured
+beside any uncommitted edit under ``profiling/`` was stamped ``<commit>-dirty``,
+whether or not its own runner was edited. When the code it ran is known, a
+back-fill table names it. Each table line selects
 rows by ``(table, gpu_name, backend, old run_key)`` and a ``profiler_run_at``
 window, and gives the commit to stamp (``-dirty`` when the tree carried edits
 on top of it). The line's ``rows`` count must match the database exactly, so a
@@ -35,6 +37,7 @@ from profiling.db import layout
 from profiling.db.storage import RUN_COLUMNS, RUN_TABLE, quote, run_key
 
 UNKNOWN_HASH = "unknown"
+DIRTY_SUFFIX = "-dirty"
 FIELDS = (
     "table",
     "gpu_name",
@@ -128,8 +131,8 @@ def _apply_line(conn: sqlite3.Connection, line: Restamp) -> tuple[int, int]:
     where = "gpu_name = ? AND backend = ? AND run_key = ? AND profiler_run_at BETWEEN ? AND ?"
     table = quote(line.table)
     if stored is not None:
-        if stored[0] != UNKNOWN_HASH:
-            raise ValueError(f"run {line.old_run_key} is stamped {stored[0]!r}, not unknown")
+        if stored[0] != UNKNOWN_HASH and not stored[0].endswith(DIRTY_SUFFIX):
+            raise ValueError(f"run {line.old_run_key} is stamped {stored[0]!r}, a commit already")
         new_key = run_key(conn, (line.profiler_git_hash, *stored[1:]))
         args = (line.gpu_name, line.backend, line.old_run_key, line.run_at_from, line.run_at_to)
         found = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", args).fetchone()[0]

@@ -15,15 +15,15 @@ UNKNOWN = ("unknown", "13.0", "580.196.07", None)
 COMMIT = "4eba78331fbc37cee9d3701c341ed14b65fa5973"
 
 
-def _make_db(root: Path, run_at: list[int]) -> int:
-    """One `toy` kind table on B300 with a row per `run_at`, all stamped unknown."""
+def _make_db(root: Path, run_at: list[int], stamp: str = "unknown") -> int:
+    """One `toy` kind table on B300 with a row per `run_at`, all stamped `stamp`."""
     root.mkdir()
     with closing(sqlite3.connect(root / "toy.db")) as conn, conn:
         conn.execute(RUN_SCHEMA)
         conn.execute(
             kind_table_schema("toy", ['"m" INTEGER NOT NULL'], ['"time_ms" REAL NOT NULL'])
         )
-        key = run_key(conn, UNKNOWN)
+        key = run_key(conn, (stamp, *UNKNOWN[1:]))
         for i, at in enumerate(run_at):
             conn.execute(
                 "INSERT INTO toy (gpu_name, backend, m, args_hash, run_key, profiler_run_at,"
@@ -97,6 +97,19 @@ def test_row_count_mismatch_refuses(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="rows"):
         restamp.apply(restamp.read_table(table), db)
     assert _stamps(db) == [(0, "unknown"), (1, "unknown")]
+
+
+def test_a_dirty_stamp_is_replaced_and_a_commit_is_not(tmp_path: Path) -> None:
+    line = ("2023-11-14T22:13:20Z", "2023-11-14T22:13:20Z", 1, COMMIT)
+    dirty = tmp_path / "dirty"
+    key = _make_db(dirty, [1_700_000_000], f"{COMMIT}-dirty")
+    restamp.apply(restamp.read_table(_csv(tmp_path / "d.csv", key, [line])), dirty)
+    assert _stamps(dirty) == [(0, COMMIT)]
+
+    clean = tmp_path / "clean"
+    key = _make_db(clean, [1_700_000_000], "a" * 40)
+    with pytest.raises(ValueError, match="a commit already"):
+        restamp.apply(restamp.read_table(_csv(tmp_path / "c.csv", key, [line])), clean)
 
 
 def test_line_without_commit_is_rejected(tmp_path: Path) -> None:
