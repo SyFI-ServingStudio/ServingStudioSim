@@ -263,7 +263,7 @@ register(
 )
 
 
-# MiniMax-M4's NVFP4 Mega MoE backends. Each runs in the SGLang image or in an
+# The NVFP4 Mega MoE backends. Each runs in the SGLang image or in an
 # image derived from the deepinfer image: the base env registers, every chunk
 # selects the derived env (batch_env), which resolves through
 # profiling/container/derived_images.json.
@@ -302,7 +302,7 @@ def _nvfp4_backend(
 
 # sgl-deep-gemm 0.2.6 (SGLang profiler image): nvfp4_mega_moe is fp8_fp4_mega_moe with mma_type
 # nvfp4xnvfp4 (sm100_fp8_fp4_mega_moe.cuh, arch_major == 10). Wider intermediates fall back to a
-# completion counter (scheduler/mega_moe.cuh), so MiniMax-M4's 5120 runs unpatched.
+# completion counter (scheduler/mega_moe.cuh), so a hidden size of 5120 runs unpatched.
 _nvfp4_backend(
     "sgl_deepgemm_nvfp4",
     "profile_mega_moe_batch_sgl_nvfp4",
@@ -330,8 +330,8 @@ _nvfp4_backend(
     "deepinfer_env",
     BackendDoc(
         summary=(
-            "Upstream DeepGEMM 09e7d8e Mega MoE inference ported to NVFP4 W4A4 (MiniMax-M4 "
-            "port): upstream dispatch/ring/scheduler/combine with sgl-deep-gemm 0.2.6's "
+            "Upstream DeepGEMM 09e7d8e Mega MoE inference ported to NVFP4 W4A4: "
+            "upstream dispatch/ring/scheduler/combine with sgl-deep-gemm 0.2.6's "
             "mxf4nvf4 MMA, E4M3-per-16 scales, per-token input factor, static per-expert "
             "SwiGLU-output factor after the top-k weight; SwiGLU clamp 10, fast math; shared "
             "expert fused in MXFP8 (upstream's FP8 path). At EP8 with one pull token, dispatch "

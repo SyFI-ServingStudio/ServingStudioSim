@@ -80,18 +80,16 @@ DOC = KernelDoc(
     ),
     caveats=(
         "Time follows the score distribution, and normal scores cost more than a served "
-        "indexer's. On B200 with vLLM v0.36.0, against draws from the recorded scores of one "
-        "GLM-5.3-Flash run: up to 32 rows 0 to 17% more, the most at 32,768 keys; 33 to 64 rows "
-        "up to 25% more. That is under 1% of a decode step, except 1.7% in GLM-5.2 with 8 "
-        "requests of 6 rows at 262,144 keys.",
+        "indexer's. On B200 with vLLM v0.36.0, against draws from the scores one served run "
+        "recorded: up to 32 rows 0 to 17% more, the most at 32,768 keys; 33 to 64 rows up to 25% "
+        "more, as 8 requests of 6 rows each at 262,144 keys.",
         "Above 64 rows and from 786,432 keys on, the sampled top-k often misses its cutoff and "
-        "rescans a whole row, about 9 times slower than the launch that does not. How "
-        "often depends on the "
-        "scores: the mean differs up to 2.4x between the two distributions, either way. By KV "
-        "capacity no deployment gets there unless its requests share a long prefix.",
-        "Real steps of GLM-5.3-Flash, replayed on another vLLM build than the capture's, came out "
-        "within 3% on average for 2 to 6 rows; the share of the build and that of the scores are "
-        "not separated. At 7 and 8 rows the replay is 32 to 35% below the capture, and part of "
+        "rescans a whole row, about 9 times slower than the launch that does not. How often "
+        "depends on the scores: the mean differs up to 2.4x between the two distributions, "
+        "either way.",
+        "Steps of that served run, replayed on another vLLM build than its own, came out within "
+        "3% on average for 2 to 6 rows; the share of the build and that of the scores are not "
+        "separated. At 7 and 8 rows the replay is 32 to 35% below the recorded time, and part of "
         "that is unexplained.",
         "Above 64 rows the op switches to a sampled top-k when the host max_seq_len "
         "reaches 98304 (K=512); serving passes the token max_seq_len, vllm_cuda the "

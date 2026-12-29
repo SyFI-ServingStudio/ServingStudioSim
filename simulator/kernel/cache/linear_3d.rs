@@ -1,6 +1,6 @@
 use crate::bridge::KernelMetrics;
-use crate::cache::interp::{blend_with_missing, 
-    locate, CoverageFlags, LeafMetrics, Metrics4, MONOTONICITY_TOLERANCE,
+use crate::cache::interp::{
+    blend_with_missing, locate, CoverageFlags, LeafMetrics, Metrics4, MONOTONICITY_TOLERANCE,
 };
 use crate::cache::{peak_over_cells, Cache, OutlierKind, OutlierWarning, PeakRates};
 use crate::sweep::SweepGrid;

@@ -14,9 +14,9 @@ writing 100% of q to change ``rope_dim / (qk_nope + rope_dim)`` of it.
 
 That is why it sustains ~0.9 TB/s where a streaming pointwise kernel reaches
 ~4.3 TB/s on the same GPU, and why pricing it as an elementwise leaf over the
-rope bytes under-predicted the GLM-5.2 prefill slot by 74%.
+rope bytes under-predicted a captured prefill slot by 74%.
 
-The measured anchor is the GLM-5.2 DP8+EP8 nsys capture: at 8192 tokens the
+The measured anchor is an nsys capture of a DP8+EP8 served run: at 8192 tokens the
 traced ``triton_poi_fused_add_copy_index_select_mul_slice_split_stack_sub_unsqueeze_view_*``
 runs 600.21 us, and this kind reproduces 558.75 us (-6.9%).
 

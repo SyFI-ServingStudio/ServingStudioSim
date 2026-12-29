@@ -232,7 +232,7 @@ impl RoutingDistribution {
     /// expert its mean maximizes the number of non-empty cells, while a real
     /// step's routing leaves a long tail empty. The grouped-GEMM kernels pad per
     /// expert, so non-empty cells *are* the cost, and the difference is
-    /// measurable rather than cosmetic. Against a vLLM Qwen3.6-35B-A3B-FP8
+    /// measurable rather than cosmetic. Against a vLLM FP8
     /// decode step (64 tokens, top-8, 256 experts, EP1) the full-spread form put
     /// 219 experts on the padded-block grid where vLLM used 173, and the same
     /// `vllm_fused_moe` kernel measured +18.5% (gate/up) and +21.6% (down) on

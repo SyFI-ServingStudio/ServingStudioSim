@@ -5,7 +5,7 @@ Wire string: ``"rms_norm_mxfp8"``.
 One ``_norm_kernel`` launch. With ``fp8_attn`` (asserted on in
 ``mla_attn.py``) DeepInfer's ``RMSNorm`` passes ``get_fp8_cast_params()``:
 E4M3, 32 elements per scale, rounded UE8M0 scales packed into int32 in the
-TMA-aligned column-major layout DeepGEMM reads. DeepSeek-V4.1 prefill runs it
+TMA-aligned column-major layout DeepGEMM reads. Prefill runs it
 as ``q_a_norm`` ([T, q_lora_rank], FP8 only) and as the attention layer norm
 after a shifted mHC pre ([T, hidden], FP8 plus the bf16 rows,
 ``return_bf16=True``).

@@ -32,8 +32,8 @@
 use crate::bridge::{ArgsPayload, KernelKind, INDEX_32BIT_ELEMENTS};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, BackendGrid, KernelSpec, PastGrid, register_kernel};
-use crate::kernels::mhc_pre_rms_norm::{infeasible_mask, 
-    enumerate, sweep_grid, MhcRmsNormKernelConfig, MhcRmsNormKernelInput,
+use crate::kernels::mhc_pre_rms_norm::{
+    enumerate, infeasible_mask, sweep_grid, MhcRmsNormKernelConfig, MhcRmsNormKernelInput,
 };
 use crate::sweep::{Axis, SweepGrid};
 

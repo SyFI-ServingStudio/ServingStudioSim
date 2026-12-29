@@ -8,7 +8,7 @@
 //! (`flashinfer_trtllm_sm100`, `flashinfer_trtllm_routed_sm100`) take
 //! `nvfp4_e2m1` / group 16. The FP8 block-scale
 //! backend `flashinfer_trtllm_fp8_block_sm100` (`trtllm_fp8_block_scale_moe`,
-//! DeepSeek-FP8) takes `fp8_e4m3` / group 128 (128x128 weight blocks,
+//! 128x128-block FP8) takes `fp8_e4m3` / group 128 (128x128 weight blocks,
 //! per-token-group-128 activations) with ungrouped `deepseek_v3` routing
 //! (`n_group = topk_group = 1`) or `renormalize_naive` routing
 //! (`n_group = topk_group = 0`). Its autotuner stops at 8192 tokens, so larger
@@ -99,7 +99,7 @@ pub struct Nvfp4FusedMoeKernelConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_token_points: Vec<u32>,
     /// GEMM1's gated activation, as the profiler's `gated_activation` arg
-    /// spells it: `situ:beta=<b>,linear_beta=<lb>` for Kimi's SiTU-GLU, with
+    /// spells it: `situ:beta=<b>,linear_beta=<lb>` for SiTU-GLU, with
     /// the model's `activation_situ_beta` / `activation_situ_linear_beta`.
     /// Unset (the default, and absent from the serialized config and from the
     /// profiler key, so existing identities and rows are unchanged) is SwiGLU.
@@ -182,7 +182,7 @@ impl KernelSpec for Nvfp4FusedMoeSpec {
         }
         match mxfp4_tokens_per_call(config, backend) {
             Some(most) => num_tokens <= u64::from(most),
-            None => routed_rows_per_call(backend)
+            None => routed_rows_per_call(backend, config.weight_format)
                 .is_none_or(|most| num_tokens * u64::from(config.top_k) <= most),
         }
     }
@@ -190,7 +190,7 @@ impl KernelSpec for Nvfp4FusedMoeSpec {
     fn backend_limit(config: &Self::Config, backend: &'static str) -> Option<String> {
         let experts = rows_per_expert(backend).map(|most| format!("{most} rows per expert"));
         let tokens = || mxfp4_tokens_per_call(config, backend).map(|most| format!("{most} tokens per call"));
-        experts.or_else(tokens).or_else(|| routed_rows_per_call(backend).map(|most| format!("{most} rows (tokens x top_k) per call")))
+        experts.or_else(tokens).or_else(|| routed_rows_per_call(backend, config.weight_format).map(|most| format!("{most} rows (tokens x top_k) per call")))
     }
 
     fn enumerate(
@@ -262,19 +262,20 @@ fn rows_per_expert(backend: &str) -> Option<u64> {
     (backend == "cutedsl_routed_fused_fc1_fc2_sm100").then_some(256 * 128)
 }
 
-/// Most routed rows (tokens x top_k) TRT-LLM's batched GEMM runner was seen to
-/// take in one call (B200); it refuses a longer one with an error. The FP8 backend
-/// ran 4,194,304 rows and refused 5,242,880; the NVFP4 ones ran 10,485,760 and
-/// refused 16,777,216. Where between them they stop was not located. Halving with
-/// each doubling of the weight width fits the 65,535-row launch grid that
-/// [`mxfp4_tokens_per_call`] keeps to, but the runner's source is not public.
-/// `None` for a kernel that is not TRT-LLM's.
-fn routed_rows_per_call(backend: &str) -> Option<u64> {
-    match backend {
-        "flashinfer_trtllm_fp8_block_sm100" => Some(4_194_304),
-        _ if backend.starts_with("flashinfer_trtllm") => Some(10_485_760),
-        _ => None,
+/// Most routed rows (tokens x top_k) TRT-LLM's batched GEMM runner was seen to take in one call (B200), by weight
+/// format; it refuses a longer one with an error. bf16 ran 2,097,152 rows and refused 3,145,728 (524,288 tokens at
+/// top-6), FP8 ran 4,194,304 and refused 5,242,880, NVFP4 ran 10,485,760 and refused 16,777,216. Where between them
+/// they stop was not located. Halving with each doubling of the weight width fits the 65,535-row launch grid that
+/// [`mxfp4_tokens_per_call`] keeps to, but the runner's source is not public. `None` for a kernel that is not TRT-LLM's.
+pub(super) fn routed_rows_per_call(backend: &str, weights: DType) -> Option<u64> {
+    if !backend.starts_with("flashinfer_trtllm") {
+        return None;
     }
+    Some(match weights {
+        DType::Bf16 => 2_097_152,
+        DType::Fp8E4m3 => 4_194_304,
+        _ => 10_485_760,
+    })
 }
 
 impl Nvfp4FusedMoeSpec {
@@ -347,7 +348,8 @@ mod tests {
     #[test]
     fn a_launch_past_the_runners_routed_rows_is_not_profiled() {
         let runs = |backend, top_k, num_tokens: u64| {
-            let config = Nvfp4FusedMoeKernelConfig { top_k, ..config() };
+            let weight_format = if backend == "flashinfer_trtllm_fp8_block_sm100" { DType::Fp8E4m3 } else { DType::Nvfp4E2m1 };
+            let config = Nvfp4FusedMoeKernelConfig { top_k, weight_format, ..config() };
             let spec = ArgsPayload::new().with("num_tokens", num_tokens);
             Nvfp4FusedMoeSpec::backend_runs(&config, backend, &spec)
         };
@@ -420,7 +422,7 @@ mod tests {
         assert!(!fields.contains_key("launch_role"));
     }
 
-    /// GLM-5.3-Flash EP4 on the DeepSeek-FP8 block-scale backend.
+    /// Four EP ranks on the FP8 block-scale backend.
     fn glm53_flash_ep4_fp8() -> Nvfp4FusedMoeKernelConfig {
         Nvfp4FusedMoeKernelConfig {
             backends: vec!["flashinfer_trtllm_fp8_block_sm100"],
@@ -628,7 +630,7 @@ mod tests {
         );
     }
 
-    /// DeepSeek-V4.1-Flash EP4 (384 experts, 96 local, top-6) on the MXFP4 backend.
+    /// Four EP ranks (384 experts, 96 local, top-6) on the MXFP4 backend.
     fn dsv41_flash_ep4_mxfp4(expert_demand: ExpertDemand) -> Nvfp4FusedMoeKernelConfig {
         Nvfp4FusedMoeKernelConfig {
             backends: vec!["flashinfer_trtllm_sm100_mxfp4"],

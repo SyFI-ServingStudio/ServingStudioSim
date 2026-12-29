@@ -17,7 +17,7 @@
 //!
 //! The backend is the op's choice, never the faster of two: vLLM's indexer
 //! dispatch (`model_executor/layers/indexer_topk.py:215-254`, mirrored by
-//! the Qwen4Exp QSA indexer `ops/qsa_indexer.py:471-499` of the alignment
+//! the QSA indexer `ops/qsa_indexer.py:471-499` of the alignment
 //! fork) runs `cooperative_topk` for at most 64 rows on SM90+ outside SM12x
 //! and `persistent_topk` otherwise. A config naming `vllm_cuda_cooperative`
 //! masks every cell past 64 rows.

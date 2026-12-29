@@ -14,7 +14,7 @@ The choice is not a tuning detail. `ChunkGatedDeltaRule._resolve_gdn_prefill_bac
 picks `flashinfer` for the default `auto` request on any SM90 part, and on
 SM100 when the head dim is 128 and CUDA is 13+, so a measured H200 or B200 vLLM
 run never launches the six Triton kernels at all. Costing the six-launch path
-against it over-predicted the operation by 110% on a Qwen3.6-35B-A3B-FP8
+against it over-predicted the operation by 110% on a served-run
 capture, because the split path
 round-trips h/w/u/A through HBM five extra times.
 

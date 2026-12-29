@@ -105,7 +105,7 @@ DOC = KernelDoc(
 # source is a non-contiguous view, which TensorIterator cannot vectorize and so
 # runs the legacy `elementwise_kernel` at about half the unary map's rate, and
 # `torch_cat` for `torch.cat`, which runs `CatArrayBatchedCopy`. Pricing a
-# vLLM Qwen3.8-27B strided core-output copy with the unary map under-predicted
+# vLLM strided core-output copy with the unary map under-predicted
 # it by 55% at 7.8k tokens, and its cat over-predicted by 54%.
 _SUMMARIES = {
     "triton": "Triton kernels: elementwise_fan_kernel sums the fan-in uint8 "

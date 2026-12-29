@@ -33,7 +33,7 @@ class DsaTopkPrefillArgs(KernelArgs):
         absent=1,
         doc=(
             "Consecutive queries per index key: a pooled indexer completes one key every N "
-            "positions (4 in GLM-5.3-Flash), so the valid range grows by one key every N "
+            "positions, so the valid range grows by one key every N "
             "queries. Absent at one key per token."
         ),
     )
