@@ -72,9 +72,10 @@ pub fn all_gather_as_all_reduce(name: &str, shard: Tensor, group: CommunicationG
         .approximated(Approximation::PriceOnly("an all-gather, priced as an all-reduce of half the gathered bytes"))
 }
 
-/// Trades shards of the columns for shards of the rows: the ranks' [rows, shard] become [own_rows, shard·rank_count] on each rank. No
-/// `all_to_all` row exists, so it is priced as an all-reduce that sends as many bytes: a ring all-reduce sends its message twice, so the
-/// message is half the shard's bytes. With one rank it returns input.
+/// Trades shards of the columns for shards of the rows: the ranks' [rows, shard] become [own_rows, shard·rank_count] on each rank.
+/// `all_to_all` rows exist only for B300 ([`fixed_collective`](crate::fixed_collective)), so this one is priced as
+/// an all-reduce that sends as many bytes: a ring all-reduce sends its message twice, so the message is half the shard's bytes. With one
+/// rank it returns input.
 pub fn all_to_all_as_all_reduce(name: &str, shard: Tensor, own_rows: RowCountSource, group: CommunicationGroup) -> Tensor {
     if group.rank_count == 1 {
         return shard;
