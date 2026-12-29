@@ -26,7 +26,10 @@
 //! `(tag, params)` rows; `schema::dump::list_params` aggregates them. Defaults /
 //! cache-key flags / descriptions live once, on the fields themselves.
 
-use serde::Deserialize;
+use common::schema::ParamDef;
+use serde::de::Error;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
 use schema_derive::ProviderSchema;
 
@@ -38,13 +41,41 @@ use crate::models::{
     qwen4_exp,
 };
 
+/// Refuse an arch that leaves out a param its schema requires, and say what may be written there. Serde alone names the
+/// field and not its choices.
+fn check_required(schema: &[(&str, &[ParamDef])], arch: &Value) -> Result<(), String> {
+    let Some((tag, params)) = schema.iter().find(|(tag, _)| arch["type"] == *tag) else {
+        return Ok(());
+    };
+    for param in params.iter().filter(|param| param.is_required() && arch[param.name].is_null()) {
+        let choices = if param.choices.is_empty() { String::new() } else { format!(", one of {}", param.choices.join(", ")) };
+        return Err(format!("arch `{tag}` requires `{}`{choices}. {}", param.name, param.description));
+    }
+    Ok(())
+}
+
+/// Parse a selector whose derive is `remote = "Self"`: [`check_required`] first.
+macro_rules! deserialize_checked {
+    ($($selector:ty),*) => {$(
+        impl<'de> Deserialize<'de> for $selector {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let arch = Value::deserialize(deserializer)?;
+                check_required(Self::SCHEMA, &arch).map_err(D::Error::custom)?;
+                Self::deserialize(arch).map_err(D::Error::custom)
+            }
+        }
+    )*};
+}
+
+deserialize_checked!(IterArchSel, AttnArchSel, FfnArchSel);
+
 // ── iter-wise contract (unified, pd) ────────────────────────────────────────
 
 /// Iteration-wise arch provider. Sharding parameters live only on the variants
 /// that consume them (provider-first: select the arch, then it exposes its own
 /// params).
 #[derive(Debug, Clone, Deserialize, ProviderSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", remote = "Self")]
 pub enum IterArchSel {
     Qwen36Local(qwen36_local::archs::Qwen36Local),
     Llama3Dense(llama3::archs::Llama3Dense),
@@ -166,12 +197,11 @@ impl IterArchSel {
 mod iter_tests {
     use crate::models::glm52::config::Glm52MtpMode;
     use crate::arch_selector::config::*;
-    use common::schema::ParamDef;
 
     #[test]
     fn qwen36_local_selector_publishes_only_routing_beyond_the_model() {
         let parsed: IterArchSel = serde_json::from_str(
-            r#"{"type":"qwen36_local","model_config":"model/config/qwen3_6_35b_a3b_fp8.json","num_layers":40,"sim_num_layers":4,"fp8":true}"#,
+            r#"{"type":"qwen36_local","model_config":"model/config/qwen3_6_35b_a3b_fp8.json","num_layers":40,"sim_num_layers":4,"fp8":true,"routing":"uniform"}"#,
         )
         .expect("qwen36_local selector parses");
         let IterArchSel::Qwen36Local(qwen36_local::archs::Qwen36Local {
@@ -183,8 +213,6 @@ mod iter_tests {
         else {
             panic!("expected qwen36_local")
         };
-        // Routing is optional on the wire and defaults to balanced, so an
-        // existing preset keeps its meaning.
         assert_eq!(*routing, RoutingKind::Uniform);
         assert!(routing_seed.is_none() && expert_popularity_file.is_none());
         assert_eq!(model.model_config, "model/config/qwen3_6_35b_a3b_fp8.json");
@@ -304,7 +332,7 @@ mod iter_tests {
     #[test]
     fn vllm_qwen_selector_is_a_distinct_public_arch_with_the_same_parallel_contract() {
         assert!(matches!(
-            parse_fp8_qwen(r#", "attn_tp_size":4,"ep_size":8,"hp_size":1,"nvl_num_gpu":8"#,)
+            parse_fp8_qwen(r#", "attn_tp_size":4,"ep_size":8,"hp_size":1,"nvl_num_gpu":8,"routing":"uniform""#,)
                 .unwrap(),
             IterArchSel::Qwen3MoeFp8DpAttnEpFfn { .. }
         ));
@@ -339,7 +367,7 @@ mod iter_tests {
         // `model/work/floors.py` rejects the mismatched combination, and this
         // literal is what gets copied into new presets.
         let parsed: IterArchSel = serde_json::from_str(
-            r#"{"type":"glm52_vllm_dsa_moe","model_config":"model/config/glm52_fp8.json","fp8":true}"#,
+            r#"{"type":"glm52_vllm_dsa_moe","model_config":"model/config/glm52_fp8.json","fp8":true,"routing":"uniform"}"#,
         )
         .expect("vLLM-granularity GLM selector parses");
         let IterArchSel::Glm52VllmDsaMoe(glm52::archs::Glm52VllmDsaMoe {
@@ -371,6 +399,23 @@ mod iter_tests {
         assert!(tags.contains(&"glm52_vllm_dsa_moe"));
     }
 
+    /// `arch: {type: tag}` with every param written: at its default, or at the first value a required one may take.
+    fn stated_in_full(tag: &str, params: &[Value]) -> Value {
+        let mut full = serde_json::json!({"type": tag, "model_config": "unread", "fp8": false});
+        for param in params {
+            if let Some(default) = param.get("default") {
+                full[param["name"].as_str().unwrap()] = default.clone();
+            } else if param["required"] == true {
+                full[param["name"].as_str().unwrap()] = match (param["choices"].get(0), param["type"].as_str().unwrap()) {
+                    (Some(choice), _) => choice.clone(),
+                    (None, "int") => 1.into(),
+                    (None, _) => "unread".into(),
+                };
+            }
+        }
+        full
+    }
+
     /// `list-params` publishes a default, which the launcher writes into every config; serde applies its own when a config leaves the
     /// param out. They are written separately on each field.
     fn check_published_defaults<Selector: serde::de::DeserializeOwned + std::fmt::Debug>(schema: &[(&str, &[ParamDef])]) -> Vec<String> {
@@ -378,18 +423,7 @@ mod iter_tests {
         for (tag, params) in schema {
             let params = serde_json::to_value(params).unwrap();
             let params = params.as_array().unwrap();
-            let mut full = serde_json::json!({"type": tag, "model_config": "unread", "fp8": false});
-            for param in params {
-                if let Some(default) = param.get("default") {
-                    full[param["name"].as_str().unwrap()] = default.clone();
-                } else if param["required"] == true {
-                    full[param["name"].as_str().unwrap()] = match (param["choices"].get(0), param["type"].as_str().unwrap()) {
-                        (Some(choice), _) => choice.clone(),
-                        (None, "int") => 1.into(),
-                        (None, _) => "unread".into(),
-                    };
-                }
-            }
+            let full = stated_in_full(tag, params);
             let parsed = |arch: &serde_json::Value| serde_json::from_value::<Selector>(arch.clone()).map(|selector| format!("{selector:?}"));
             let published = parsed(&full).unwrap_or_else(|error| panic!("{tag}: {error}"));
             for param in params.iter().filter(|param| param.get("default").is_some()) {
@@ -412,10 +446,39 @@ mod iter_tests {
         assert!(different.is_empty(), "parsed otherwise when left out:\n{}", different.join("\n"));
     }
 
+    /// Archs that route nothing: the dense ones, and the attention side of a split deployment.
+    const ROUTE_NOTHING: [&str; 5] = ["llama3_dense", "llama3_dense_tp", "llama3_dp_attn_tp_ffn", "qwen35_vllm_nvfp4_gdn_dense", "qwen3_attn_tp"];
+
+    fn check_routing_is_required<Selector: serde::de::DeserializeOwned + std::fmt::Debug>(schema: &[(&str, &[ParamDef])]) {
+        for (tag, params) in schema {
+            let routing = params.iter().find(|param| param.name == "routing");
+            assert_eq!(routing.is_none(), ROUTE_NOTHING.contains(tag), "{tag}");
+            let Some(routing) = routing else { continue };
+            assert!(routing.choices.contains(&"uniform"), "{tag}");
+            let params = serde_json::to_value(params).unwrap();
+            let mut arch = stated_in_full(tag, params.as_array().unwrap());
+            serde_json::from_value::<Selector>(arch.clone()).unwrap_or_else(|error| panic!("{tag}: {error}"));
+            arch["routing"] = Value::Null;
+            let null = serde_json::from_value::<Selector>(arch.clone()).unwrap_err().to_string();
+            arch.as_object_mut().unwrap().remove("routing");
+            let missing = serde_json::from_value::<Selector>(arch).unwrap_err().to_string();
+            let expected = format!("arch `{tag}` requires `routing`, one of {}. ", routing.choices.join(", "));
+            assert!(missing.starts_with(&expected) && missing.len() > expected.len(), "{missing}");
+            assert_eq!(null, missing);
+        }
+    }
+
+    #[test]
+    fn every_moe_arch_requires_its_routing() {
+        check_routing_is_required::<IterArchSel>(IterArchSel::SCHEMA);
+        check_routing_is_required::<AttnArchSel>(AttnArchSel::SCHEMA);
+        check_routing_is_required::<FfnArchSel>(FfnArchSel::SCHEMA);
+    }
+
     #[test]
     fn glm52_nvfp4_selector_defaults_to_tp4_ep4() {
         let parsed: IterArchSel = serde_json::from_str(
-            r#"{"type":"glm52_vllm_nvfp4_dsa_moe","model_config":"model/config/glm52_nvfp4.json","fp8":false}"#,
+            r#"{"type":"glm52_vllm_nvfp4_dsa_moe","model_config":"model/config/glm52_nvfp4.json","fp8":false,"routing":"uniform"}"#,
         )
         .expect("B200 NVFP4 GLM selector parses");
         let IterArchSel::Glm52VllmNvfp4DsaMoe(glm52::archs::Glm52VllmNvfp4DsaMoe {
@@ -450,7 +513,7 @@ mod iter_tests {
     #[test]
     fn glm52_sglang_nvfp4_selector_requires_explicit_tp_and_context_without_ep_knobs() {
         let parsed: IterArchSel = serde_json::from_str(
-            r#"{"type":"glm52_sglang_nvfp4_tp_dsa_moe","model_config":"model/config/glm52_nvfp4.json","fp8":false,"tp_size":4,"max_model_len":8192}"#,
+            r#"{"type":"glm52_sglang_nvfp4_tp_dsa_moe","model_config":"model/config/glm52_nvfp4.json","fp8":false,"tp_size":4,"max_model_len":8192,"routing":"uniform"}"#,
         )
         .expect("SGLang NVFP4 pure-TP selector parses");
         let IterArchSel::Glm52SglangNvfp4TpDsaMoe(glm52::archs::Glm52SglangNvfp4TpDsaMoe {
@@ -488,8 +551,8 @@ mod iter_tests {
         assert!(!names.contains(&"nvl_num_gpu"));
 
         for incomplete in [
-            r#"{"type":"glm52_sglang_nvfp4_tp_dsa_moe","model_config":"model/config/glm52_nvfp4.json","fp8":false,"max_model_len":8192}"#,
-            r#"{"type":"glm52_sglang_nvfp4_tp_dsa_moe","model_config":"model/config/glm52_nvfp4.json","fp8":false,"tp_size":4}"#,
+            r#"{"type":"glm52_sglang_nvfp4_tp_dsa_moe","model_config":"model/config/glm52_nvfp4.json","fp8":false,"max_model_len":8192,"routing":"uniform"}"#,
+            r#"{"type":"glm52_sglang_nvfp4_tp_dsa_moe","model_config":"model/config/glm52_nvfp4.json","fp8":false,"tp_size":4,"routing":"uniform"}"#,
         ] {
             assert!(serde_json::from_str::<IterArchSel>(incomplete).is_err());
         }
@@ -517,7 +580,7 @@ mod iter_tests {
 
     #[test]
     fn glm52_selector_defaults_and_model_are_exact() {
-        let parsed = parse_glm52("").expect("default GLM selector parses");
+        let parsed = parse_glm52(r#","routing":"uniform""#).expect("default GLM selector parses");
         let IterArchSel::Glm52VllmDsaMoe(glm52::archs::Glm52VllmDsaMoe {
             model,
             ep_size,
@@ -568,7 +631,7 @@ mod iter_tests {
 
     #[test]
     fn glm52_selector_rejects_malformed_mtp_mode() {
-        let error = parse_glm52(r#","mtp_mode":"shared""#).unwrap_err();
+        let error = parse_glm52(r#","routing":"uniform","mtp_mode":"shared""#).unwrap_err();
         assert!(error.to_string().contains("unknown variant"));
     }
 
@@ -593,7 +656,7 @@ mod iter_tests {
             assert_eq!(param["affects_cache"], true);
         }
         let routing = get("routing");
-        assert_eq!(routing["default"], "uniform");
+        assert_eq!(routing["required"], true);
         assert_eq!(
             routing["choices"],
             serde_json::json!(["uniform", "random", "popularity"])
@@ -635,25 +698,26 @@ mod iter_tests {
                 .max_model_len()
                 .unwrap()
         };
+        let routed = r#","routing":"uniform""#;
         assert_eq!(
             limit("llama3_dense_tp", "llama3_8b", r#","tp_size":2"#),
             131_072
         );
-        assert_eq!(limit("qwen36_local", "qwen3_6_35b_a3b_fp8", ""), 262_144);
+        assert_eq!(limit("qwen36_local", "qwen3_6_35b_a3b_fp8", routed), 262_144);
         assert_eq!(
-            limit("glm52_vllm_nvfp4_dsa_moe", "glm52_nvfp4", ""),
+            limit("glm52_vllm_nvfp4_dsa_moe", "glm52_nvfp4", routed),
             1_048_576
         );
         assert_eq!(
             limit(
                 "glm52_vllm_nvfp4_dsa_moe",
                 "glm52_nvfp4",
-                r#","max_model_len":8192"#
+                r#","max_model_len":8192,"routing":"uniform""#
             ),
             8192
         );
         assert_eq!(
-            limit("glm53_flash_vllm_fp8_kda_dsa_moe", "glm53_flash", ""),
+            limit("glm53_flash_vllm_fp8_kda_dsa_moe", "glm53_flash", routed),
             8192
         );
         // DeepSeek-V4.1 defaults to the checkpoint's 1M positions; the
@@ -663,9 +727,9 @@ mod iter_tests {
             "deepseek_v41_vllm_serial_streams",
             "deepseek_v41_vllm_dp_attn_ep_moe",
         ] {
-            assert_eq!(limit(arch, "deepseek_v41_flash", ""), 1_048_576);
+            assert_eq!(limit(arch, "deepseek_v41_flash", routed), 1_048_576);
             assert_eq!(
-                limit(arch, "deepseek_v41_flash", r#","max_model_len":131072"#),
+                limit(arch, "deepseek_v41_flash", r#","max_model_len":131072,"routing":"uniform""#),
                 131_072
             );
         }
@@ -682,7 +746,7 @@ mod iter_tests {
     #[test]
     fn deepseek_v41_refuses_a_max_model_len_past_its_positions() {
         let raw = format!(
-            r#"{{"type":"deepseek_v41_vllm","model_config":"{}","fp8":true,"max_model_len":1048577}}"#,
+            r#"{{"type":"deepseek_v41_vllm","model_config":"{}","fp8":true,"max_model_len":1048577,"routing":"uniform"}}"#,
             checked_in("deepseek_v41_flash")
         );
         let error = serde_json::from_str::<IterArchSel>(&raw)
@@ -716,7 +780,7 @@ mod iter_tests {
 // ── layer-wise attn / ffn contract (AFD) ────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize, ProviderSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", remote = "Self")]
 pub enum AttnArchSel {
     Qwen3AttnTp(qwen3_moe::archs::Qwen3AttnTp),
 }
@@ -739,7 +803,7 @@ impl AttnArchSel {
 }
 
 #[derive(Debug, Clone, Deserialize, ProviderSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", remote = "Self")]
 pub enum FfnArchSel {
     Qwen3FfnMoe(qwen3_moe::archs::Qwen3FfnMoe),
     Qwen3Fp8FfnMoe(qwen3_moe::archs::Qwen3Fp8FfnMoe),

@@ -38,7 +38,8 @@ struct Location {
     semantics: Vec<String>,
 }
 
-/// The selector a run parses: every param left out at its schema default.
+/// The selector a run parses: every param left out at its schema default. The calls do not depend on the experts' load, so an MoE
+/// arch that names no routing gets the synthetic even one.
 fn selector(tag: &str, model_config: &str, params: &Value) -> IterArchSel {
     let schema = crate::commands::list_params::list_params();
     let own = &schema["providers"]["arch"]["iter_wise"][tag]["params"];
@@ -46,6 +47,9 @@ fn selector(tag: &str, model_config: &str, params: &Value) -> IterArchSel {
         .filter_map(|param| Some((param["name"].as_str()?.to_string(), param.get("default")?.clone()))).collect();
     let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config").join(model_config);
     arch.extend([("type".into(), tag.into()), ("model_config".into(), config.to_str().unwrap().into())]);
+    if own.as_array().unwrap().iter().any(|param| param["name"] == "routing") {
+        arch.insert("routing".into(), "uniform".into());
+    }
     arch.extend(params.as_object().unwrap().clone());
     serde_json::from_value(Value::Object(arch)).unwrap_or_else(|error| panic!("{tag} {params}: {error}"))
 }

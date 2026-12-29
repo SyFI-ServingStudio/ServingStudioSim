@@ -111,6 +111,7 @@ CASES = [
         "NVIDIA B200",
         {
             "type": "qwen3_vllm_moe_dp_attn_ep_ffn",
+            "routing": "uniform",
             "model_config": "model/config/qwen3_235b_fp8.json",
             "fp8": True,
             "attn_tp_size": 4,
@@ -124,6 +125,7 @@ CASES = [
         "NVIDIA B200",
         {
             "type": "glm53_flash_vllm_nvfp4_dp_attn_ep_moe",
+            "routing": "uniform",
             "model_config": "model/config/glm53_flash_nvfp4.json",
             "ep_size": 8,
         },
@@ -135,6 +137,7 @@ CASES = [
         "NVIDIA B300",
         {
             "type": "minimax_m4_dp_attn_ep_moe_dspark",
+            "routing": "uniform",
             "model_config": "model/config/minimax_m4.json",
             "dp_size": 8,
             "draft_tokens": 0,

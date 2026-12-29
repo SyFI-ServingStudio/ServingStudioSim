@@ -152,7 +152,12 @@ def _ergo(arch_type: str, deployment: str, role: str, worker: dict, **arch_param
     (pool,) = _public_pools(ERGO_DSPARK)["pools"].values()
     (group,) = pool["groups"]
     kept = ("model_config", "max_model_len")
-    arch = {"type": arch_type, **{key: group["arch"][key] for key in kept}, **arch_params}
+    arch = {
+        "type": arch_type,
+        "routing": "uniform",
+        **{key: group["arch"][key] for key in kept},
+        **arch_params,
+    }
     return {
         "deployment": deployment,
         "pools": {role: {"groups": [{**group, "arch": arch, "worker": worker}]}},

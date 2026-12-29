@@ -99,6 +99,7 @@ fn the_m4_tags_parse_their_hisparse_params() {
                 "type": tag,
                 "model_config": "model/config/minimax_m4.json",
                 "fp8": true,
+                "routing": "uniform",
                 "hisparse_buffer_tokens": 8192,
                 "hisparse_gpus_per_node": 8,
                 "hisparse_h2d_gb_per_s": 64.0,
@@ -122,6 +123,7 @@ fn the_m4_tags_parse_their_hisparse_params() {
                 "type": tag,
                 "model_config": "model/config/minimax_m4.json",
                 "fp8": true,
+                "routing": "uniform",
             }))
             .unwrap();
         assert!(hisparse(&plain).is_none());

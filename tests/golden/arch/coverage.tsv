@@ -31,10 +31,10 @@ public_sim/DeepSeek-V4.1-Flash/deepseek_v41_vllm_serial_streams_chunked_prefill.
 public/DeepSeek-V4.1-Flash/deepseek_v41_vllm_serial_streams.yaml	deepseek_v41_vllm_serial_streams: max_model_len=131072	deployments/deepseek_v41_vllm_serial_streams	priced	5
 public_sim/DeepSeek-V4.1-Flash/deepseek_v41_vllm_serial_streams_chunked_prefill.yaml	deepseek_v41_vllm_serial_streams: max_model_len=131072	deployments/deepseek_v41_vllm_serial_streams	priced	5
 public_sim/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_chunked_prefill.yaml	deepseek_v4_vllm: routing=popularity expert_popularity_file=deepseek_v4_flash/vllm/shape_grid_128/20260822/popularity	deployments/deepseek_v4_vllm	priced	5
-public_sim/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_chunked_prefill.yaml	deepseek_v4_vllm: only	deployments/deepseek_v4_vllm	priced	5
+public_sim/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_chunked_prefill.yaml	deepseek_v4_vllm: routing=uniform	deployments/deepseek_v4_vllm	priced	5
 public_sim/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_serial_streams_chunked_prefill.yaml	deepseek_v4_vllm_serial_streams: step_tokens=8192 routing=popularity expert_popularity_file=deepseek_v4_flash/vllm/shape_grid_128/20260822/popularity	deployments/deepseek_v4_vllm_serial_streams	priced	5
-public_sim/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_serial_streams_chunked_prefill.yaml	deepseek_v4_vllm_serial_streams: step_tokens=8192	deployments/deepseek_v4_vllm_serial_streams	priced	10
-predict_deepseek_v4_vllm_serial.json	deepseek_v4_vllm_serial_streams: only	deployments/deepseek_v4_vllm_serial_streams	priced	5
+public_sim/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_serial_streams_chunked_prefill.yaml	deepseek_v4_vllm_serial_streams: step_tokens=8192 routing=uniform	deployments/deepseek_v4_vllm_serial_streams	priced	5
+predict_deepseek_v4_vllm_serial.json	deepseek_v4_vllm_serial_streams: routing=uniform	deployments/deepseek_v4_vllm_serial_streams	priced	5
 alignment/ergo_mxfp4_b200_tp8_ep8	ergo_vllm_mxfp4_tp_attn_ep_moe_dspark: draft_config=ergo_dspark	deployments/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark	priced	5
 public/Ergo/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark.yaml	ergo_vllm_mxfp4_tp_attn_ep_moe_dspark: only	deployments/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark	priced	5
 public_sim/Ergo/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark_speculative.yaml	ergo_vllm_mxfp4_tp_attn_ep_moe_dspark: only	deployments/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark	priced	5
@@ -65,10 +65,10 @@ public/GLM-5.2-NVFP4/glm52_sglang_nvfp4_tp_dsa_moe.yaml	glm52_sglang_nvfp4_tp_ds
 public/GLM-5.2-FP8/glm52_vllm_dsa_moe.yaml	glm52_vllm_dsa_moe: fp8=true routing=popularity expert_popularity_file=glm52_fp8/vllm/ctx8k_out1k/20260803/popularity model_config=glm52_fp8	deployments/glm52_vllm_dsa_moe	priced	5
 public_sim/GLM-5.2-FP8/glm52_vllm_dsa_moe_hp_unified.yaml	glm52_vllm_dsa_moe: fp8=true routing=popularity expert_popularity_file=glm52_fp8/vllm/ctx8k_out1k/20260803/popularity model_config=glm52_fp8	deployments/glm52_vllm_dsa_moe	priced	5
 public/GLM-5.2/glm52_vllm_dsa_moe.yaml	glm52_vllm_dsa_moe: routing=popularity expert_popularity_file=glm52_fp8/vllm/ctx8k_out1k/20260803/popularity model_config=glm52	deployments/glm52_vllm_dsa_moe	priced	5
-glm52_ep8_tracelab_preserving.yaml	glm52_vllm_dsa_moe: fp8=true model_config=glm52_fp8	deployments/glm52_vllm_dsa_moe	priced	5
-public/GLM-5.2-FP8/glm52_vllm_dsa_moe.yaml	glm52_vllm_dsa_moe: fp8=true model_config=glm52_fp8	deployments/glm52_vllm_dsa_moe	priced	5
-public_sim/GLM-5.2-FP8/glm52_vllm_dsa_moe_hp_unified.yaml	glm52_vllm_dsa_moe: fp8=true model_config=glm52_fp8	deployments/glm52_vllm_dsa_moe	priced	5
-public/GLM-5.2/glm52_vllm_dsa_moe.yaml	glm52_vllm_dsa_moe: model_config=glm52	deployments/glm52_vllm_dsa_moe	priced	5
+glm52_ep8_tracelab_preserving.yaml	glm52_vllm_dsa_moe: fp8=true routing=uniform model_config=glm52_fp8	deployments/glm52_vllm_dsa_moe	priced	5
+public/GLM-5.2-FP8/glm52_vllm_dsa_moe.yaml	glm52_vllm_dsa_moe: fp8=true routing=uniform model_config=glm52_fp8	deployments/glm52_vllm_dsa_moe	priced	5
+public_sim/GLM-5.2-FP8/glm52_vllm_dsa_moe_hp_unified.yaml	glm52_vllm_dsa_moe: fp8=true routing=uniform model_config=glm52_fp8	deployments/glm52_vllm_dsa_moe	priced	5
+public/GLM-5.2/glm52_vllm_dsa_moe.yaml	glm52_vllm_dsa_moe: routing=uniform model_config=glm52	deployments/glm52_vllm_dsa_moe	priced	5
 public/GLM-5.2-NVFP4/glm52_vllm_nvfp4_dp_attn_dsa_moe.yaml	glm52_vllm_nvfp4_dp_attn_dsa_moe: ep_size=8 nvl_num_gpu=8 max_model_len=131072	deployments/glm52_vllm_nvfp4_dp_attn_dsa_moe	priced	5
 public_sim/GLM-5.2-NVFP4/glm52_vllm_nvfp4_dp_attn_dsa_moe_chunked_prefill.yaml	glm52_vllm_nvfp4_dp_attn_dsa_moe: ep_size=8 nvl_num_gpu=8 max_model_len=131072	deployments/glm52_vllm_nvfp4_dp_attn_dsa_moe	priced	5
 public/GLM-5.2-NVFP4/glm52_vllm_nvfp4_dp_attn_dsa_moe.yaml	glm52_vllm_nvfp4_dp_attn_dsa_moe: ep_size=8 nvl_num_gpu=8 max_model_len=262144	deployments/glm52_vllm_nvfp4_dp_attn_dsa_moe	priced	5
@@ -145,8 +145,8 @@ public_sim/GLM-5.2-NVFP4/glm52_vllm_nvfp4_dsa_moe_chunked_prefill.yaml	glm52_vll
 public/GLM-5.2-NVFP4/glm52_vllm_nvfp4_dsa_moe.yaml	glm52_vllm_nvfp4_dsa_moe: max_model_len=8192 routing=popularity expert_popularity_file=glm52_nvfp4/vllm/diverse_100/20260830/popularity	deployments/glm52_vllm_nvfp4_dsa_moe	priced	5
 public_sim/GLM-5.2-NVFP4/glm52_vllm_nvfp4_dsa_moe_chunked_prefill.yaml	glm52_vllm_nvfp4_dsa_moe: max_model_len=8192 routing=popularity expert_popularity_file=glm52_nvfp4/vllm/diverse_100/20260830/popularity	deployments/glm52_vllm_nvfp4_dsa_moe	priced	5
 public/GLM-5.2-NVFP4/glm52_vllm_nvfp4_dsa_moe.yaml	glm52_vllm_nvfp4_dsa_moe: routing=popularity expert_popularity_file=glm52_nvfp4/vllm/diverse_100/20260830/popularity	deployments/glm52_vllm_nvfp4_dsa_moe	priced	5
-glm52_nvfp4_b200_ep4_diverse.yaml	glm52_vllm_nvfp4_dsa_moe: max_model_len=131072	deployments/glm52_vllm_nvfp4_dsa_moe	structure only: profile.db lacks rows	15
-glm52_nvfp4_b200_ep4.yaml	glm52_vllm_nvfp4_dsa_moe: max_model_len=8192	deployments/glm52_vllm_nvfp4_dsa_moe	structure only: profile.db lacks rows	15
+glm52_nvfp4_b200_ep4_diverse.yaml	glm52_vllm_nvfp4_dsa_moe: max_model_len=131072 routing=uniform	deployments/glm52_vllm_nvfp4_dsa_moe	structure only: profile.db lacks rows	5
+glm52_nvfp4_b200_ep4.yaml	glm52_vllm_nvfp4_dsa_moe: max_model_len=8192 routing=uniform	deployments/glm52_vllm_nvfp4_dsa_moe	structure only: profile.db lacks rows	5
 alignment/glm52_nvfp4_b200_spec5_reproduction	glm52_vllm_nvfp4_dsa_moe_speculative: ep_size=8 nvl_num_gpu=8 max_model_len=131072 mtp_mode=full_index routing=popularity expert_popularity_file=glm52_nvfp4/vllm_mtp_k5/diverse_100/20260902/popularity	deployments/glm52_vllm_nvfp4_dsa_moe_speculative	priced	5
 public/GLM-5.2-NVFP4/glm52_vllm_nvfp4_dsa_moe_speculative.yaml	glm52_vllm_nvfp4_dsa_moe_speculative: ep_size=8 nvl_num_gpu=8 max_model_len=131072 mtp_mode=full_index routing=popularity expert_popularity_file=glm52_nvfp4/vllm_mtp_k5/diverse_100/20260902/popularity	deployments/glm52_vllm_nvfp4_dsa_moe_speculative	priced	5
 public/GLM-5.2-NVFP4/glm52_vllm_nvfp4_dsa_moe_speculative.yaml	glm52_vllm_nvfp4_dsa_moe_speculative: ep_size=8 nvl_num_gpu=8 max_model_len=131072 mtp_mode=full_index routing=popularity expert_popularity_file=glm52_nvfp4/vllm_mtp_k5/diverse_100/20260922/popularity	deployments/glm52_vllm_nvfp4_dsa_moe_speculative	priced	5
@@ -515,7 +515,7 @@ minimax_m4_study/decode/agentx_dp8_k7.yaml	minimax_m4_dp_attn_ep_moe_dspark: exp
 minimax_m4_study/decode/v31_dp8_k7.yaml	minimax_m4_dp_attn_ep_moe_dspark: expert_popularity_file=minimax_m4_borrowed_dsv41flash_dspark_k5.popularity routing=popularity	deployments/minimax_m4_dp_attn_ep_moe_dspark	priced	15
 minimax_m4_study/decode_kvinf/agentx_dp8_k7.yaml	minimax_m4_dp_attn_ep_moe_dspark: expert_popularity_file=minimax_m4_borrowed_dsv41flash_dspark_k5.popularity routing=popularity	deployments/minimax_m4_dp_attn_ep_moe_dspark	priced	15
 minimax_m4_study/decode_kvinf/v31_dp8_k7.yaml	minimax_m4_dp_attn_ep_moe_dspark: expert_popularity_file=minimax_m4_borrowed_dsv41flash_dspark_k5.popularity routing=popularity	deployments/minimax_m4_dp_attn_ep_moe_dspark	priced	15
-minimax_m4_smoke.yaml	minimax_m4_dp_attn_ep_moe_dspark: only	deployments/minimax_m4_dp_attn_ep_moe_dspark	structure only: profile.db lacks rows	5
+minimax_m4_smoke.yaml	minimax_m4_dp_attn_ep_moe_dspark: routing=uniform	deployments/minimax_m4_dp_attn_ep_moe_dspark	structure only: profile.db lacks rows	5
 minimax_m4_study/decode_official/agentx_dcp8_k7.yaml	minimax_m4_official_dcp8: only	deployments/minimax_m4_official_dcp8	priced	1
 minimax_m4_study/decode_official/v31_dcp8_k7.yaml	minimax_m4_official_dcp8: only	deployments/minimax_m4_official_dcp8	priced	1
 minimax_m4_study/decode_official/agentx_tp7_batch_k7.yaml	minimax_m4_official_tp7_batch: only	deployments/minimax_m4_official_tp7_batch	priced	2
@@ -744,8 +744,8 @@ public/Qwen3.8-27B-NVFP4/qwen35_vllm_nvfp4_gdn_dense.yaml	qwen35_vllm_nvfp4_gdn_
 public_sim/Qwen3.8-27B-NVFP4/qwen35_vllm_nvfp4_gdn_dense_chunked_prefill.yaml	qwen35_vllm_nvfp4_gdn_dense: cudagraph_capture_sizes=up_to_2048_147_sizes	deployments/qwen35_vllm_nvfp4_gdn_dense	priced	5
 public/Qwen3.6-35B-A3B-FP8/qwen36_local.yaml	qwen36_local: routing=popularity expert_popularity_file=qwen36_35b_a3b_fp8/vllm/ctx8k_out1k/20260818/popularity	deployments/qwen36_local	priced	3
 public_sim/Qwen3.6-35B-A3B-FP8/qwen36_local_barebone.yaml	qwen36_local: routing=popularity expert_popularity_file=qwen36_35b_a3b_fp8/vllm/ctx8k_out1k/20260818/popularity	deployments/qwen36_local	priced	3
-predict_qwen36_local_iter.json	qwen36_local: only	deployments/qwen36_local	structure only: profile.db lacks rows	3
-unified_qwen36_local_hybrid.yaml	qwen36_local: only	deployments/qwen36_local	structure only: profile.db lacks rows	3
+predict_qwen36_local_iter.json	qwen36_local: routing=uniform	deployments/qwen36_local	structure only: profile.db lacks rows	3
+unified_qwen36_local_hybrid.yaml	qwen36_local: routing=uniform	deployments/qwen36_local	structure only: profile.db lacks rows	3
 public/Qwen3-235B-A22B-FP8/qwen3_attn_tp.yaml	qwen3_attn_tp: fp8=true attn_tp_size=2 model_config=qwen3_235b_fp8	deployments/qwen3_attn_tp	priced	6
 afd_smoke_asym.yaml	qwen3_attn_tp: attn_tp_size=2 model_config=qwen3_235b	deployments/qwen3_attn_tp	priced	6
 public/Qwen3-235B-A22B/qwen3_attn_tp.yaml	qwen3_attn_tp: attn_tp_size=2 model_config=qwen3_235b	deployments/qwen3_attn_tp	priced	6
@@ -761,14 +761,14 @@ predict_afd_attn.json	qwen3_attn_tp: model_config=qwen3_235b	deployments/qwen3_a
 predict_qwen3_235b_attn.json	qwen3_attn_tp: model_config=qwen3_235b	deployments/qwen3_attn_tp	priced	6
 public/Qwen3-235B-A22B/qwen3_attn_tp.yaml	qwen3_attn_tp: model_config=qwen3_235b	deployments/qwen3_attn_tp	priced	6
 public/Qwen3-235B-A22B/qwen3_ffn_moe.yaml	qwen3_ffn_moe: routing=random routing_seed=1	deployments/qwen3_ffn_moe	priced	15
-afd_8attn_2ffn_144g_bf16_samecode.json	qwen3_ffn_moe: only	deployments/qwen3_ffn_moe	priced	15
-afd_8attn_2ffn_144g_rerun.json	qwen3_ffn_moe: only	deployments/qwen3_ffn_moe	priced	15
-afd_aime.yaml	qwen3_ffn_moe: only	deployments/qwen3_ffn_moe	priced	15
-afd_smoke.yaml	qwen3_ffn_moe: only	deployments/qwen3_ffn_moe	priced	15
-afd_smoke_asym.yaml	qwen3_ffn_moe: only	deployments/qwen3_ffn_moe	priced	15
-predict_afd_ffn.json	qwen3_ffn_moe: only	deployments/qwen3_ffn_moe	priced	15
-predict_qwen3_235b_ffn.json	qwen3_ffn_moe: only	deployments/qwen3_ffn_moe	priced	15
-public/Qwen3-235B-A22B/qwen3_ffn_moe.yaml	qwen3_ffn_moe: only	deployments/qwen3_ffn_moe	priced	15
+afd_8attn_2ffn_144g_bf16_samecode.json	qwen3_ffn_moe: routing=uniform	deployments/qwen3_ffn_moe	priced	15
+afd_8attn_2ffn_144g_rerun.json	qwen3_ffn_moe: routing=uniform	deployments/qwen3_ffn_moe	priced	15
+afd_aime.yaml	qwen3_ffn_moe: routing=uniform	deployments/qwen3_ffn_moe	priced	15
+afd_smoke.yaml	qwen3_ffn_moe: routing=uniform	deployments/qwen3_ffn_moe	priced	15
+afd_smoke_asym.yaml	qwen3_ffn_moe: routing=uniform	deployments/qwen3_ffn_moe	priced	15
+predict_afd_ffn.json	qwen3_ffn_moe: routing=uniform	deployments/qwen3_ffn_moe	priced	15
+predict_qwen3_235b_ffn.json	qwen3_ffn_moe: routing=uniform	deployments/qwen3_ffn_moe	priced	15
+public/Qwen3-235B-A22B/qwen3_ffn_moe.yaml	qwen3_ffn_moe: routing=uniform	deployments/qwen3_ffn_moe	priced	15
 public/Qwen3-Coder-480B-A35B-Instruct/qwen3_fp8_ffn_moe.yaml	qwen3_fp8_ffn_moe: attn_tp_size=1 model_config=qwen3_coder_480b	deployments/qwen3_fp8_ffn_moe	priced	15
 public/Qwen3-235B-A22B-FP8/qwen3_fp8_ffn_moe.yaml	qwen3_fp8_ffn_moe: attn_tp_size=2 model_config=qwen3_235b_fp8	deployments/qwen3_fp8_ffn_moe	priced	15
 public/Qwen3-235B-A22B-FP8/qwen3_fp8_ffn_moe.yaml	qwen3_fp8_ffn_moe: model_config=qwen3_235b_fp8 ep_size=4 nvl_num_gpu=4	deployments/qwen3_fp8_ffn_moe	priced	15
@@ -778,42 +778,42 @@ public/Qwen3-235B-A22B-FP8/qwen3_fp8_ffn_moe.yaml	qwen3_fp8_ffn_moe: model_confi
 public/Qwen3-Coder-480B-A35B-Instruct/qwen3_fp8_ffn_moe.yaml	qwen3_fp8_ffn_moe: model_config=qwen3_coder_480b	deployments/qwen3_fp8_ffn_moe	priced	15
 public/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn.yaml	qwen3_moe_dp_attn_ep_ffn: ep_size=32 routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
 public_sim/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_hp_unified.yaml	qwen3_moe_dp_attn_ep_ffn: ep_size=32 routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
-public/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn.yaml	qwen3_moe_dp_attn_ep_ffn: ep_size=32	deployments/qwen3_moe_dp_attn_ep_ffn	priced	10
-public_sim/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_hp_unified.yaml	qwen3_moe_dp_attn_ep_ffn: ep_size=32	deployments/qwen3_moe_dp_attn_ep_ffn	priced	10
-qwen3_235b_ep32_fp16torch.yaml	qwen3_moe_dp_attn_ep_ffn: ep_size=32	deployments/qwen3_moe_dp_attn_ep_ffn	priced	10
-unified_qwen3_235b_ep32.yaml	qwen3_moe_dp_attn_ep_ffn: ep_size=32	deployments/qwen3_moe_dp_attn_ep_ffn	priced	10
+public/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn.yaml	qwen3_moe_dp_attn_ep_ffn: ep_size=32 routing=uniform	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
+public_sim/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_hp_unified.yaml	qwen3_moe_dp_attn_ep_ffn: ep_size=32 routing=uniform	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
+qwen3_235b_ep32_fp16torch.yaml	qwen3_moe_dp_attn_ep_ffn: ep_size=32 routing=uniform	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
+unified_qwen3_235b_ep32.yaml	qwen3_moe_dp_attn_ep_ffn: ep_size=32 routing=uniform	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
 public/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn.yaml	qwen3_moe_dp_attn_ep_ffn: routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
 public_sim/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_hp_unified.yaml	qwen3_moe_dp_attn_ep_ffn: routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
-predict_pd_iter.json	qwen3_moe_dp_attn_ep_ffn: only	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
-predict_qwen3_235b_iter.json	qwen3_moe_dp_attn_ep_ffn: only	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
-public/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn.yaml	qwen3_moe_dp_attn_ep_ffn: only	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
-public_sim/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_hp_unified.yaml	qwen3_moe_dp_attn_ep_ffn: only	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
-qwen3_235b_ep8_fp16torch.yaml	qwen3_moe_dp_attn_ep_ffn: only	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
-unified_qwen3_235b_ep8.yaml	qwen3_moe_dp_attn_ep_ffn: only	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
+predict_pd_iter.json	qwen3_moe_dp_attn_ep_ffn: routing=uniform	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
+predict_qwen3_235b_iter.json	qwen3_moe_dp_attn_ep_ffn: routing=uniform	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
+public/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn.yaml	qwen3_moe_dp_attn_ep_ffn: routing=uniform	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
+public_sim/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_hp_unified.yaml	qwen3_moe_dp_attn_ep_ffn: routing=uniform	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
+qwen3_235b_ep8_fp16torch.yaml	qwen3_moe_dp_attn_ep_ffn: routing=uniform	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
+unified_qwen3_235b_ep8.yaml	qwen3_moe_dp_attn_ep_ffn: routing=uniform	deployments/qwen3_moe_dp_attn_ep_ffn	priced	5
 public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: attn_tp_size=1 ep_size=4 nvl_num_gpu=4 routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
-public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: attn_tp_size=1 ep_size=4 nvl_num_gpu=4	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	10
+public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: attn_tp_size=1 ep_size=4 nvl_num_gpu=4 routing=uniform	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
 public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: attn_tp_size=1 routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
-public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: attn_tp_size=1	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	20
+public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: attn_tp_size=1 routing=uniform	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
 public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: attn_tp_size=2 routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
-public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: attn_tp_size=2	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	10
+public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: attn_tp_size=2 routing=uniform	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
 public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: ep_size=4 nvl_num_gpu=4 routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
 public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: ep_size=4 nvl_num_gpu=4 routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
 public_sim/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_hp_unified.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: ep_size=4 nvl_num_gpu=4 routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
 public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_hp_unified.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: ep_size=4 nvl_num_gpu=4 routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
-public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: ep_size=4 nvl_num_gpu=4	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	10
-public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: ep_size=4 nvl_num_gpu=4	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	10
-public_sim/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_hp_unified.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: ep_size=4 nvl_num_gpu=4	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	10
-public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_hp_unified.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: ep_size=4 nvl_num_gpu=4	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	10
+public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: ep_size=4 nvl_num_gpu=4 routing=uniform	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
+public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: ep_size=4 nvl_num_gpu=4 routing=uniform	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
+public_sim/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_hp_unified.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: ep_size=4 nvl_num_gpu=4 routing=uniform	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
+public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_hp_unified.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: ep_size=4 nvl_num_gpu=4 routing=uniform	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
 public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
-public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: only	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
+public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml	qwen3_moe_fp8_dp_attn_ep_ffn: routing=uniform	deployments/qwen3_moe_fp8_dp_attn_ep_ffn	priced	5
 public/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml	qwen3_vllm_moe_dp_attn_ep_ffn: routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity	deployments/qwen3_vllm_moe_dp_attn_ep_ffn	priced	5
 public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml	qwen3_vllm_moe_dp_attn_ep_ffn: routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity	deployments/qwen3_vllm_moe_dp_attn_ep_ffn	priced	5
 public_sim/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_hp_unified.yaml	qwen3_vllm_moe_dp_attn_ep_ffn: routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity	deployments/qwen3_vllm_moe_dp_attn_ep_ffn	priced	5
 public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_hp_unified.yaml	qwen3_vllm_moe_dp_attn_ep_ffn: routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity	deployments/qwen3_vllm_moe_dp_attn_ep_ffn	priced	5
-public/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml	qwen3_vllm_moe_dp_attn_ep_ffn: only	deployments/qwen3_vllm_moe_dp_attn_ep_ffn	priced	5
-public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml	qwen3_vllm_moe_dp_attn_ep_ffn: only	deployments/qwen3_vllm_moe_dp_attn_ep_ffn	priced	5
-public_sim/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_hp_unified.yaml	qwen3_vllm_moe_dp_attn_ep_ffn: only	deployments/qwen3_vllm_moe_dp_attn_ep_ffn	priced	5
-public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_hp_unified.yaml	qwen3_vllm_moe_dp_attn_ep_ffn: only	deployments/qwen3_vllm_moe_dp_attn_ep_ffn	priced	5
+public/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml	qwen3_vllm_moe_dp_attn_ep_ffn: routing=uniform	deployments/qwen3_vllm_moe_dp_attn_ep_ffn	priced	5
+public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml	qwen3_vllm_moe_dp_attn_ep_ffn: routing=uniform	deployments/qwen3_vllm_moe_dp_attn_ep_ffn	priced	5
+public_sim/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_hp_unified.yaml	qwen3_vllm_moe_dp_attn_ep_ffn: routing=uniform	deployments/qwen3_vllm_moe_dp_attn_ep_ffn	priced	5
+public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_hp_unified.yaml	qwen3_vllm_moe_dp_attn_ep_ffn: routing=uniform	deployments/qwen3_vllm_moe_dp_attn_ep_ffn	priced	5
 alignment/qwen38_flash_next_nvfp4_b200_tp1	qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative: cudagraph_capture_sizes=up_to_8192_195_sizes	deployments/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative	priced	5
 alignment/qwen38_flash_next_nvfp4_b200_tp1	qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative: cudagraph_capture_sizes=up_to_4096_163_sizes	deployments/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative	priced	5
 alignment/qwen38_flash_next_nvfp4_b200_tp1	qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative: cudagraph_capture_sizes=up_to_2048_147_sizes	deployments/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative	priced	5

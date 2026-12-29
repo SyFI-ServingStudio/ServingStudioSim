@@ -34,6 +34,7 @@ pools:
         model_config: model/config/minimax_m4.json
         request_block_popularity_file: model/expert_popularity/minimax_m4_official_tp7_batch.request_blocks.json
         router_bias_scale: 0.0
+        routing: request_blocks
         type: minimax_m4_official_tp7_batch
       gpu: B300-SXM-288GB
       replicas: 1

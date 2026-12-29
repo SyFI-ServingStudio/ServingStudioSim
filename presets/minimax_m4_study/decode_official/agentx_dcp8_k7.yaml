@@ -31,6 +31,7 @@ pools:
         max_model_len: 1048576
         model_config: model/config/minimax_m4.json
         request_block_popularity_file: model/expert_popularity/minimax_m4_official_dcp8.request_blocks.json
+        routing: request_blocks
         type: minimax_m4_official_dcp8
       gpu: B300-SXM-288GB
       replicas: 1

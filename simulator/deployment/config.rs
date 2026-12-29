@@ -778,7 +778,7 @@ pools:
   ffn:
     placement: least-queued
     groups:
-      - { gpu: "H200", replicas: 1, arch: {type: qwen3_ffn_moe, model_config: "m.json", fp8: false, attn_tp_size: 4, ep_size: 8, nvl_num_gpu: 8}, worker: {type: disagg_ffn} }
+      - { gpu: "H200", replicas: 1, arch: {type: qwen3_ffn_moe, routing: uniform, model_config: "m.json", fp8: false, attn_tp_size: 4, ep_size: 8, nvl_num_gpu: 8}, worker: {type: disagg_ffn} }
 "#;
         let cfg: RunConfig = serde_yaml::from_str(yaml).expect("parse afd");
         let RunConfig::Afd(a) = &cfg else {

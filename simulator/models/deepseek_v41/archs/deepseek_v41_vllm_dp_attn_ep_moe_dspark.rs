@@ -29,9 +29,10 @@ const fn default_deepinfer_graph_interval() -> u32 {
 pub struct DeepseekV41VllmDpAttnEpMoeDspark {
     #[serde(flatten)]
     pub model: ModelSpec,
-    /// Target routing; the draft MoE routes uniformly (no capture).
-    #[serde(default)]
-    #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
+    /// Which experts tokens go to: `uniform` (synthetic, even load), `random` (synthetic, skewed by `routing_seed`),
+    /// `popularity` (measured loads, `expert_popularity_file`) or `corpus` (recorded routes, `token_corpus_file`).
+    /// This is the target's; the draft MoE routes uniformly (no capture).
+    #[param(string, choices = ROUTING_KINDS, cache_key)]
     pub routing: RoutingKind,
     #[serde(default)]
     #[param(cache_key)]

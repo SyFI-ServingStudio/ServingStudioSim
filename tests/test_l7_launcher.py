@@ -12,6 +12,7 @@ metadata, and the sweep aggregator contract.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import sys
 
@@ -914,6 +915,27 @@ def test_validate_expanded_rejects_dynamic_tag_missing_required(schema):
     # the tag now concrete, the missing required param must be flagged.
     cand = _base(worker={"type": "chunked_prefill"})  # no max_batch_tokens
     assert any("max_batch_tokens" in e and "required" in e for e in validate_expanded(cand, schema))
+
+
+def test_a_missing_choice_is_refused_with_what_may_be_written():
+    """The error names the param, its choices for this arch and what they mean."""
+    document = copy.deepcopy(_FIXTURE)
+    routing = {
+        "name": "routing",
+        "type": "string",
+        "required": True,
+        "choices": ["uniform", "popularity"],
+        "description": "Which experts tokens go to.",
+    }
+    document["providers"]["arch"]["iter_wise"]["llama3_dense_tp"]["params"].append(routing)
+    schema = schema_from_dict(document)
+    missing = _base(arch={"type": "llama3_dense_tp", "model_config": "m.json"})
+    (error,) = validate_expanded(missing, schema)
+    assert "groups.0.arch.routing" in error
+    assert "one of ['uniform', 'popularity']. Which experts tokens go to." in error
+    # An arch that routes nothing refuses the param.
+    dense = _base(arch={"type": "llama3_dense", "model_config": "m.json", "routing": "uniform"})
+    assert any("routing" in error for error in validate_expanded(dense, schema))
 
 
 def test_main_rejects_placeholder_dynamic_tag_missing_required(tmp_path, schema, monkeypatch):

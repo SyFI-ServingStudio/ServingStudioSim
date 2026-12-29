@@ -244,7 +244,12 @@ def _check_leaves(candidate: dict, registry: Registry, *, defer_placeholders: bo
             required = slot.pdef.get("required", False)
             has_default = "default" in slot.pdef
             if required and not has_default:
-                errors.append(f"missing required param {path!r}")
+                choices = slot.pdef.get("choices")
+                may_be = f", one of {choices}" if choices else ""
+                meaning = slot.pdef.get("description")
+                errors.append(
+                    f"missing required param {path!r}{may_be}{f'. {meaning}' if meaning else ''}"
+                )
     return errors
 
 

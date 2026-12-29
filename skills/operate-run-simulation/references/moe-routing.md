@@ -4,9 +4,14 @@ Prefer a matching measured routing artifact over synthetic uniform demand — a
 token corpus first, an expert-popularity marginal otherwise. Apply this to every
 MoE arch that costs routed experts, including TP-only models.
 
+Every MoE arch requires `routing`: a config without it is refused, and the error
+lists the choices of that arch. A dense arch has no such field. The choice moves
+the price (`uniform` against a capture is often 10–40% on a prefill), so never
+write `uniform` only to make a config parse.
+
 1. Honor an explicit user routing choice. For uniform demand, set `routing:
    uniform` and remove corpus/popularity-file fields from the copied config. An
-   inherited preset default is not an explicit user request.
+   `uniform` inherited from a preset is not an explicit user request.
 2. Otherwise inspect any configured `token_corpus_file` or
    `expert_popularity_file`, then look for a published capture: the dataset
    repo `UW-SyFI/servingstudio-workload` (its `README.md` lists every capture)
@@ -74,5 +79,7 @@ that is a GPU campaign, not a config step.
 The runtime never falls back from a measured source to uniform. The agent chooses any
 permitted fallback while preparing the config and reports it with the result.
 `uv run python -m launcher list-params` shows which fields an arch has;
-`simulator/models/shared/routing.rs` validates the files. AFD FFN selectors without
-popularity-file fields cannot use measured routing.
+`simulator/models/shared/routing.rs` validates the files. The AFD FFN selectors have no
+popularity-file field and take only `uniform` or `random`. The two
+`minimax_m4_official_*` archs take `uniform` or `request_blocks`, which reads
+`request_block_popularity_file`.

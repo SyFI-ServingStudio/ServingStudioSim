@@ -288,11 +288,12 @@
    "step_tokens": 8192,
    "presets": ["public_sim/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_chunked_prefill.yaml"]
   },
-  "deepseek_v4_vllm: only": {
+  "deepseek_v4_vllm: routing=uniform": {
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "deepseek_v4_vllm",
     "fp8": true,
+    "routing": "uniform",
     "model_config": "model/config/deepseek_v4_flash_0731.json"
    },
    "step_tokens": 8192,
@@ -310,20 +311,22 @@
    "step_tokens": 8192,
    "presets": ["public_sim/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_serial_streams_chunked_prefill.yaml"]
   },
-  "deepseek_v4_vllm_serial_streams: step_tokens=8192": {
+  "deepseek_v4_vllm_serial_streams: step_tokens=8192 routing=uniform": {
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "deepseek_v4_vllm_serial_streams",
     "fp8": true,
+    "routing": "uniform",
     "model_config": "model/config/deepseek_v4_flash_0731.json"
    },
    "step_tokens": 8192,
    "presets": ["public_sim/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_serial_streams_chunked_prefill.yaml"]
   },
-  "deepseek_v4_vllm_serial_streams: only": {
+  "deepseek_v4_vllm_serial_streams: routing=uniform": {
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "deepseek_v4_vllm_serial_streams",
+    "routing": "uniform",
     "model_config": "model/config/deepseek_v4_flash_0731.json",
     "fp8": true
    },
@@ -517,19 +520,21 @@
    },
    "presets": ["public/GLM-5.2/glm52_vllm_dsa_moe.yaml"]
   },
-  "glm52_vllm_dsa_moe: fp8=true model_config=glm52_fp8": {
+  "glm52_vllm_dsa_moe: fp8=true routing=uniform model_config=glm52_fp8": {
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "glm52_vllm_dsa_moe",
     "model_config": "model/config/glm52_fp8.json",
-    "fp8": true
+    "fp8": true,
+    "routing": "uniform"
    },
    "presets": ["glm52_ep8_tracelab_preserving.yaml", "public/GLM-5.2-FP8/glm52_vllm_dsa_moe.yaml", "public_sim/GLM-5.2-FP8/glm52_vllm_dsa_moe_hp_unified.yaml"]
   },
-  "glm52_vllm_dsa_moe: model_config=glm52": {
+  "glm52_vllm_dsa_moe: routing=uniform model_config=glm52": {
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "glm52_vllm_dsa_moe",
+    "routing": "uniform",
     "model_config": "model/config/glm52.json"
    },
    "presets": ["public/GLM-5.2/glm52_vllm_dsa_moe.yaml"]
@@ -972,21 +977,23 @@
    },
    "presets": ["public/GLM-5.2-NVFP4/glm52_vllm_nvfp4_dsa_moe.yaml"]
   },
-  "glm52_vllm_nvfp4_dsa_moe: max_model_len=131072": {
+  "glm52_vllm_nvfp4_dsa_moe: max_model_len=131072 routing=uniform": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "glm52_vllm_nvfp4_dsa_moe",
     "model_config": "model/config/glm52_nvfp4.json",
-    "max_model_len": 131072
+    "max_model_len": 131072,
+    "routing": "uniform"
    },
    "presets": ["glm52_nvfp4_b200_ep4_diverse.yaml"]
   },
-  "glm52_vllm_nvfp4_dsa_moe: max_model_len=8192": {
+  "glm52_vllm_nvfp4_dsa_moe: max_model_len=8192 routing=uniform": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "glm52_vllm_nvfp4_dsa_moe",
     "model_config": "model/config/glm52_nvfp4.json",
-    "max_model_len": 8192
+    "max_model_len": 8192,
+    "routing": "uniform"
    },
    "presets": ["glm52_nvfp4_b200_ep4.yaml"]
   },
@@ -4495,12 +4502,13 @@
    },
    "presets": ["minimax_m4_study/decode/agentx_dp8_k7.yaml", "minimax_m4_study/decode/v31_dp8_k7.yaml", "minimax_m4_study/decode_kvinf/agentx_dp8_k7.yaml", "minimax_m4_study/decode_kvinf/v31_dp8_k7.yaml"]
   },
-  "minimax_m4_dp_attn_ep_moe_dspark: only": {
+  "minimax_m4_dp_attn_ep_moe_dspark: routing=uniform": {
    "gpu": "NVIDIA B300",
    "arch": {
     "type": "minimax_m4_dp_attn_ep_moe_dspark",
     "model_config": "model/config/minimax_m4.json",
-    "fp8": true
+    "fp8": true,
+    "routing": "uniform"
    },
    "presets": ["minimax_m4_smoke.yaml"]
   },
@@ -4513,6 +4521,7 @@
     "max_model_len": 1048576,
     "model_config": "model/config/minimax_m4.json",
     "request_block_popularity_file": "model/expert_popularity/minimax_m4_official_dcp8.request_blocks.json",
+    "routing": "request_blocks",
     "type": "minimax_m4_official_dcp8"
    },
    "presets": ["minimax_m4_study/decode_official/agentx_dcp8_k7.yaml", "minimax_m4_study/decode_official/v31_dcp8_k7.yaml"]
@@ -4528,6 +4537,7 @@
     "max_requests": 64,
     "model_config": "model/config/minimax_m4.json",
     "request_block_popularity_file": "model/expert_popularity/minimax_m4_official_tp7_batch.request_blocks.json",
+    "routing": "request_blocks",
     "type": "minimax_m4_official_tp7_batch"
    },
    "presets": ["minimax_m4_study/decode_official/agentx_tp7_batch_k7.yaml", "minimax_m4_study/decode_official/v31_tp7_batch_k7.yaml"]
@@ -5187,10 +5197,11 @@
    },
    "presets": ["public/Qwen3.6-35B-A3B-FP8/qwen36_local.yaml", "public_sim/Qwen3.6-35B-A3B-FP8/qwen36_local_barebone.yaml"]
   },
-  "qwen36_local: only": {
+  "qwen36_local: routing=uniform": {
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "qwen36_local",
+    "routing": "uniform",
     "model_config": "model/config/qwen3_6_35b_a3b_fp8.json",
     "fp8": true
    },
@@ -5251,10 +5262,11 @@
    },
    "presets": ["public/Qwen3-235B-A22B/qwen3_ffn_moe.yaml"]
   },
-  "qwen3_ffn_moe: only": {
+  "qwen3_ffn_moe: routing=uniform": {
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "qwen3_ffn_moe",
+    "routing": "uniform",
     "model_config": "model/config/qwen3_235b.json"
    },
    "presets": ["afd_8attn_2ffn_144g_bf16_samecode.json", "afd_8attn_2ffn_144g_rerun.json", "afd_aime.yaml", "afd_smoke.yaml", "afd_smoke_asym.yaml", "predict_afd_ffn.json", "predict_qwen3_235b_ffn.json", "public/Qwen3-235B-A22B/qwen3_ffn_moe.yaml"]
@@ -5265,6 +5277,7 @@
     "type": "qwen3_fp8_ffn_moe",
     "fp8": true,
     "attn_tp_size": 1,
+    "routing": "uniform",
     "model_config": "model/config/qwen3_coder_480b.json"
    },
    "presets": ["public/Qwen3-Coder-480B-A35B-Instruct/qwen3_fp8_ffn_moe.yaml"]
@@ -5275,6 +5288,7 @@
     "type": "qwen3_fp8_ffn_moe",
     "fp8": true,
     "attn_tp_size": 2,
+    "routing": "uniform",
     "model_config": "model/config/qwen3_235b_fp8.json"
    },
    "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_fp8_ffn_moe.yaml"]
@@ -5286,6 +5300,7 @@
     "fp8": true,
     "ep_size": 4,
     "nvl_num_gpu": 4,
+    "routing": "uniform",
     "model_config": "model/config/qwen3_235b_fp8.json"
    },
    "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_fp8_ffn_moe.yaml"]
@@ -5294,6 +5309,7 @@
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "qwen3_fp8_ffn_moe",
+    "routing": "uniform",
     "model_config": "model/config/qwen3_235b_fp8.json",
     "fp8": true
    },
@@ -5304,6 +5320,7 @@
    "arch": {
     "type": "qwen3_fp8_ffn_moe",
     "fp8": true,
+    "routing": "uniform",
     "model_config": "model/config/qwen3_coder_480b.json"
    },
    "presets": ["public/Qwen3-Coder-480B-A35B-Instruct/qwen3_fp8_ffn_moe.yaml"]
@@ -5319,10 +5336,11 @@
    },
    "presets": ["public/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_hp_unified.yaml"]
   },
-  "qwen3_moe_dp_attn_ep_ffn: ep_size=32": {
+  "qwen3_moe_dp_attn_ep_ffn: ep_size=32 routing=uniform": {
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "qwen3_moe_dp_attn_ep_ffn",
+    "routing": "uniform",
     "model_config": "model/config/qwen3_235b.json",
     "ep_size": 32
    },
@@ -5338,10 +5356,11 @@
    },
    "presets": ["public/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_hp_unified.yaml"]
   },
-  "qwen3_moe_dp_attn_ep_ffn: only": {
+  "qwen3_moe_dp_attn_ep_ffn: routing=uniform": {
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "qwen3_moe_dp_attn_ep_ffn",
+    "routing": "uniform",
     "model_config": "model/config/qwen3_235b.json"
    },
    "presets": ["predict_pd_iter.json", "predict_qwen3_235b_iter.json", "public/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_hp_unified.yaml", "qwen3_235b_ep8_fp16torch.yaml", "unified_qwen3_235b_ep8.yaml"]
@@ -5360,7 +5379,7 @@
    },
    "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml"]
   },
-  "qwen3_moe_fp8_dp_attn_ep_ffn: attn_tp_size=1 ep_size=4 nvl_num_gpu=4": {
+  "qwen3_moe_fp8_dp_attn_ep_ffn: attn_tp_size=1 ep_size=4 nvl_num_gpu=4 routing=uniform": {
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "qwen3_moe_fp8_dp_attn_ep_ffn",
@@ -5368,6 +5387,7 @@
     "attn_tp_size": 1,
     "ep_size": 4,
     "nvl_num_gpu": 4,
+    "routing": "uniform",
     "model_config": "model/config/qwen3_235b_fp8.json"
    },
    "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml"]
@@ -5384,12 +5404,13 @@
    },
    "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml"]
   },
-  "qwen3_moe_fp8_dp_attn_ep_ffn: attn_tp_size=1": {
+  "qwen3_moe_fp8_dp_attn_ep_ffn: attn_tp_size=1 routing=uniform": {
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "qwen3_moe_fp8_dp_attn_ep_ffn",
     "fp8": true,
     "attn_tp_size": 1,
+    "routing": "uniform",
     "model_config": "model/config/qwen3_235b_fp8.json"
    },
    "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml"]
@@ -5406,12 +5427,13 @@
    },
    "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml"]
   },
-  "qwen3_moe_fp8_dp_attn_ep_ffn: attn_tp_size=2": {
+  "qwen3_moe_fp8_dp_attn_ep_ffn: attn_tp_size=2 routing=uniform": {
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "qwen3_moe_fp8_dp_attn_ep_ffn",
     "fp8": true,
     "attn_tp_size": 2,
+    "routing": "uniform",
     "model_config": "model/config/qwen3_235b_fp8.json"
    },
    "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml"]
@@ -5429,13 +5451,14 @@
    },
    "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml", "public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_hp_unified.yaml", "public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_hp_unified.yaml"]
   },
-  "qwen3_moe_fp8_dp_attn_ep_ffn: ep_size=4 nvl_num_gpu=4": {
+  "qwen3_moe_fp8_dp_attn_ep_ffn: ep_size=4 nvl_num_gpu=4 routing=uniform": {
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "qwen3_moe_fp8_dp_attn_ep_ffn",
     "fp8": true,
     "ep_size": 4,
     "nvl_num_gpu": 4,
+    "routing": "uniform",
     "model_config": "model/config/qwen3_235b_fp8.json"
    },
    "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml", "public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_hp_unified.yaml", "public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_hp_unified.yaml"]
@@ -5451,11 +5474,12 @@
    },
    "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml"]
   },
-  "qwen3_moe_fp8_dp_attn_ep_ffn: only": {
+  "qwen3_moe_fp8_dp_attn_ep_ffn: routing=uniform": {
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "qwen3_moe_fp8_dp_attn_ep_ffn",
     "fp8": true,
+    "routing": "uniform",
     "model_config": "model/config/qwen3_235b_fp8.json"
    },
    "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml"]
@@ -5473,13 +5497,14 @@
    },
    "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml", "public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_hp_unified.yaml", "public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_hp_unified.yaml"]
   },
-  "qwen3_vllm_moe_dp_attn_ep_ffn: only": {
+  "qwen3_vllm_moe_dp_attn_ep_ffn: routing=uniform": {
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "qwen3_vllm_moe_dp_attn_ep_ffn",
     "fp8": true,
     "ep_size": 4,
     "nvl_num_gpu": 4,
+    "routing": "uniform",
     "model_config": "model/config/qwen3_235b_fp8.json"
    },
    "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml", "public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_hp_unified.yaml", "public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_hp_unified.yaml"]

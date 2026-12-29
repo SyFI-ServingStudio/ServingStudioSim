@@ -54,9 +54,10 @@ pub struct MinimaxM4CpPrefillEpMoe {
     #[serde(default = "default_max_batch_tokens")]
     #[param(default = 8192, cache_key)]
     pub max_batch_tokens: u32,
-    /// No M4 routing corpus exists: synthetic uniform by default.
-    #[serde(default)]
-    #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
+    /// Which experts tokens go to: `uniform` (synthetic, even load), `random` (synthetic, skewed by `routing_seed`)
+    /// or `popularity` (measured loads, `expert_popularity_file`).
+    /// No M4 routing corpus exists.
+    #[param(string, choices = MARGINAL_ROUTING_KINDS, cache_key)]
     pub routing: RoutingKind,
     #[serde(default)]
     #[param(cache_key)]

@@ -31,9 +31,9 @@ pub struct Glm52VllmDsaMoe {
     #[serde(default = "default_parallel_size")]
     #[param(default = 8, cache_key)]
     pub nvl_num_gpu: u16,
-    /// Expert routing distribution used by dispatch/combine.
-    #[serde(default)]
-    #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
+    /// Which experts tokens go to: `uniform` (synthetic, even load), `random` (synthetic, skewed by `routing_seed`)
+    /// or `popularity` (measured loads, `expert_popularity_file`).
+    #[param(string, choices = MARGINAL_ROUTING_KINDS, cache_key)]
     pub routing: RoutingKind,
     /// Seed for `routing = random`; ignored for uniform routing.
     #[serde(default)]

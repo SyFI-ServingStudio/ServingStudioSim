@@ -24,8 +24,8 @@ pub struct Qwen3Fp8FfnMoe {
     pub ep_size: u16,
     #[param(default = 8, cache_key)]
     pub nvl_num_gpu: u16,
-    #[serde(default)]
-    #[param(string, default = "uniform", choices = SYNTHETIC_ROUTING_KINDS, cache_key)]
+    /// Which experts tokens go to, both synthetic: `uniform` (even load) or `random` (skewed by `routing_seed`).
+    #[param(string, choices = SYNTHETIC_ROUTING_KINDS, cache_key)]
     pub routing: RoutingKind,
     #[serde(default)]
     #[param(cache_key)]

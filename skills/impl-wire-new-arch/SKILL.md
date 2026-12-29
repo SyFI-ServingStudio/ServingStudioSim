@@ -20,7 +20,10 @@ One file per `arch` type, named after it. It holds:
 
 - the params struct (`#[derive(Debug, Clone, Deserialize, ParamStruct)]`), named after the type in
   camel case, and its defaults. Mark every field that changes which kernel rows are needed with
-  `#[param(cache_key)]`. Give a field the same value in `#[serde(default)]` and `#[param(default)]`;
+  `#[param(cache_key)]`. Give a field the same value in `#[serde(default)]` and `#[param(default)]`.
+  An MoE arch has `routing` with neither default, only its `choices`: a config must say where the
+  expert load comes from. A dense arch has no `routing`, and goes in the `ROUTE_NOTHING` list of
+  the tests in `simulator/arch_selector/config.rs`;
 - `build(&self, name, gpu, bridge)`: reads the model config, checks the options, resolves expert
   routing, and calls the program;
 - `impl ArchParams`: `model()`, `max_model_len()`, and for a speculative model `draft_tokens()`.

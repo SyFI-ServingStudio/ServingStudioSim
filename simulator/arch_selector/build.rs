@@ -567,7 +567,7 @@ mod tests {
                 "NVIDIA B200",
                 "glm52_vllm_nvfp4_dsa_moe",
                 "glm52_nvfp4",
-                serde_json::json!({"ep_size": 4, "nvl_num_gpu": 4}),
+                serde_json::json!({"ep_size": 4, "nvl_num_gpu": 4, "routing": "uniform"}),
             ),
             arch_block(
                 "NVIDIA H200",
@@ -651,7 +651,7 @@ mod tests {
             "NVIDIA B200",
             "glm52_vllm_nvfp4_dsa_moe_speculative",
             "glm52_nvfp4",
-            serde_json::json!({"ep_size": 4, "nvl_num_gpu": 4, "draft_tokens": 5, "max_model_len": 8192}),
+            serde_json::json!({"ep_size": 4, "nvl_num_gpu": 4, "draft_tokens": 5, "max_model_len": 8192, "routing": "uniform"}),
         ));
         let shapes: Vec<_> = build_arch_blocks(&blocks, false)
             .into_iter()

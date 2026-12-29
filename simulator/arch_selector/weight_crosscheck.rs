@@ -52,7 +52,8 @@ fn prefill_step(groups: u32, rows: u32) -> UnifiedArchInput {
 }
 
 /// The DSL program of `block`, with every param it leaves out at its schema
-/// default, as `cost-trees` builds it.
+/// default, as `cost-trees` builds it. The weights do not depend on the experts'
+/// load, so an MoE block that names no routing gets the synthetic even one.
 fn selector(block: serde_json::Value) -> IterArchSel {
     let schema = crate::commands::list_params::list_params();
     let tag = block["type"].as_str().unwrap();
@@ -69,6 +70,9 @@ fn selector(block: serde_json::Value) -> IterArchSel {
         if let Some(default) = param.get("default") {
             arch.insert(param["name"].as_str().unwrap().into(), default.clone());
         }
+    }
+    if own.iter().any(|param| param["name"] == "routing") {
+        arch.insert("routing".into(), "uniform".into());
     }
     arch.extend(block.as_object().unwrap().clone());
     let selector: IterArchSel = serde_json::from_value(serde_json::Value::Object(arch)).unwrap();

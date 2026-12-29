@@ -104,9 +104,10 @@ pub struct MinimaxM4OwnerAttnEpMoeDspark {
     #[serde(default)]
     #[param(default = false, cache_key)]
     pub draft_nccl_all_reduce: bool,
-    /// No M4 routing corpus exists: synthetic uniform by default.
-    #[serde(default)]
-    #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
+    /// Which experts tokens go to: `uniform` (synthetic, even load), `random` (synthetic, skewed by `routing_seed`)
+    /// or `popularity` (measured loads, `expert_popularity_file`).
+    /// No M4 routing corpus exists.
+    #[param(string, choices = MARGINAL_ROUTING_KINDS, cache_key)]
     pub routing: RoutingKind,
     #[serde(default)]
     #[param(cache_key)]

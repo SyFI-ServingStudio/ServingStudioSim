@@ -67,8 +67,9 @@ pub struct ErgoVllmMxfp4TpAttnEpMoe {
     #[serde(default = "default_fused_rs_min_rows")]
     #[param(default = 1024, cache_key)]
     pub fused_rs_min_rows: u32,
-    #[serde(default)]
-    #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
+    /// Which experts tokens go to: `uniform` (synthetic, even load), `random` (synthetic, skewed by `routing_seed`),
+    /// `popularity` (measured loads, `expert_popularity_file`) or `corpus` (recorded routes, `token_corpus_file`).
+    #[param(string, choices = ROUTING_KINDS, cache_key)]
     pub routing: RoutingKind,
     #[serde(default)]
     #[param(cache_key)]

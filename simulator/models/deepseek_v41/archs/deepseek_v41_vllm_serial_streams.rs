@@ -22,8 +22,9 @@ use crate::rules::vllm::{resolve_max_model_len, DeepseekV41VllmParallel, EP_SIZE
 pub struct DeepseekV41VllmSerialStreams {
     #[serde(flatten)]
     pub model: ModelSpec,
-    #[serde(default)]
-    #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
+    /// Which experts tokens go to: `uniform` (synthetic, even load), `random` (synthetic, skewed by `routing_seed`),
+    /// `popularity` (measured loads, `expert_popularity_file`) or `corpus` (recorded routes, `token_corpus_file`).
+    #[param(string, choices = ROUTING_KINDS, cache_key)]
     pub routing: RoutingKind,
     #[serde(default)]
     #[param(cache_key)]

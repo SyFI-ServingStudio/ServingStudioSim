@@ -2,6 +2,7 @@
   "arch": {
     "iter": {
       "type": "qwen36_local",
+      "routing": "uniform",
       "model_config": "model/config/qwen3_6_35b_a3b_fp8.json",
       "fp8": true
     }

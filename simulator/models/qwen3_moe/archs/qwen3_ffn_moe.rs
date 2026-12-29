@@ -33,10 +33,8 @@ pub struct Qwen3FfnMoe {
     /// intra/inter split of MoE dispatch/combine.
     #[param(default = 8, cache_key)]
     pub nvl_num_gpu: u16,
-    /// Expert routing distribution: `uniform` (default) or `random` (seeded by
-    /// `routing_seed`). Drives the L2 MoE dispatch/combine simulation.
-    #[serde(default)]
-    #[param(string, default = "uniform", choices = SYNTHETIC_ROUTING_KINDS, cache_key)]
+    /// Which experts tokens go to, both synthetic: `uniform` (even load) or `random` (skewed by `routing_seed`).
+    #[param(string, choices = SYNTHETIC_ROUTING_KINDS, cache_key)]
     pub routing: RoutingKind,
     /// Seed for `routing = random` (ignored for `uniform`).
     #[serde(default)]

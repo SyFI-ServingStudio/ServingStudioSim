@@ -32,13 +32,10 @@ pub struct Qwen3MoeDpAttnEpFfn {
     /// for the intra/inter split of MoE dispatch/combine.
     #[param(default = 8, cache_key)]
     pub nvl_num_gpu: u16,
-    /// Expert routing distribution: `uniform` (default) spreads load evenly;
-    /// `random` draws a deterministic pseudo-random skew seeded by
-    /// `routing_seed`; `popularity` loads `expert_popularity_file`.
-    /// Drives the L2 MoE dispatch/combine `BottleneckCurve`
-    /// and the L3 grouped-GEMM `local_ppm` shards. Omitted → `uniform`.
-    #[serde(default)]
-    #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
+    /// Which experts tokens go to: `uniform` (synthetic, even load), `random` (synthetic, skewed by `routing_seed`)
+    /// or `popularity` (measured loads, `expert_popularity_file`).
+    /// Drives the L2 MoE dispatch/combine `BottleneckCurve` and the L3 grouped-GEMM `local_ppm` shards.
+    #[param(string, choices = MARGINAL_ROUTING_KINDS, cache_key)]
     pub routing: RoutingKind,
     /// Seed for `routing = random` (ignored for `uniform`). Fixed so a run is
     /// reproducible (the throughput golden is bit-identical); vary it to

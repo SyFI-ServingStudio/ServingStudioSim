@@ -30,12 +30,16 @@ struct Checkpoint {
     modules: &'static [Modules],
 }
 
-/// The declared weights of `arch`, with the dtype in the checkpoint.
+/// The declared weights of `arch`, with the dtype in the checkpoint. No dtype depends on the experts' load: an MoE arch gets the synthetic
+/// even one.
 fn declared(arch: &Value) -> Vec<(String, DType)> {
     let schema = crate::commands::list_params::list_params();
     let own = &schema["providers"]["arch"]["iter_wise"][arch["type"].as_str().unwrap()]["params"];
     let params = [&schema["arch_common"], own].into_iter().filter_map(Value::as_array).flatten();
     let mut selected: Map<String, Value> = params.filter_map(|param| Some((param["name"].as_str()?.to_string(), param.get("default")?.clone()))).collect();
+    if own.as_array().unwrap().iter().any(|param| param["name"] == "routing") {
+        selected.insert("routing".into(), "uniform".into());
+    }
     selected.extend(arch.as_object().unwrap().clone());
     let selector: IterArchSel = serde_json::from_value(Value::Object(selected)).unwrap();
     let bridge = PerfApiBridge::structure_only();

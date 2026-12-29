@@ -17,6 +17,7 @@ pools:
         replicas: 1
         arch:
           type: qwen3_moe_dp_attn_ep_ffn
+          routing: uniform
           model_config: model/config/qwen3_235b.json
           # Single-node 8-GPU EP. attn_tp_size=4 saturates num_kv_heads=4 (the
           # hard upper bound from the GQA head split) → num_dp_groups=2:

@@ -575,7 +575,7 @@ postponed to the concrete phase; only required-presence is meaningful now.
 | Structural | a required pool role is missing; a pool has no non-empty `groups`; a group / `arch` / `worker` is not a mapping |
 | Type | a concrete leaf value is not its ParamDef type — `tp_size: "x"`, `trace_files: "a.csv"` (scalar for a list), a `bool` given an int |
 | Closed set | a concrete `choices` leaf holds a value outside the set |
-| Required | a no-default, non-`optional` leaf is absent (even if its whole parent block was dropped) |
+| Required | a no-default, non-`optional` leaf is absent (even if its whole parent block was dropped), for example the `routing` of an MoE arch; the error lists its choices |
 | Structure is literal (params-only) | a `${...}` placeholder on `deployment`, an `arch.type` / `worker.type` tag, or a whole `arch` / `worker` block — structure selects the schema and must be literal; sweep the tag's params, or split variants into separate presets |
 | Control-block shape | `sweep` / `derived` / a `compound` group is not a mapping, `constraints` is not a list of strings, or a `compound` row is not a `{member: value}` mapping (a wrong shape must not silently degrade to a no-op — `sweep: []` is falsy — or crash downstream) |
 | Expression | `derived` / `constraints` use a construct outside {arithmetic, comparison, boolean, ternary, `min`/`max`/`abs`}, or a free variable not from sweep / compound / an earlier derived |

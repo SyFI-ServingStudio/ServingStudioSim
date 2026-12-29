@@ -3,6 +3,9 @@
 The `type` of an `arch:` block selects a model program. A tag names more than a model family: precision, parallel layout and the engine whose kernel
 boundaries the program follows are part of it. Parameters of a tag vary the layout within what the program supports.
 
+Every MoE tag requires `routing`, which says which experts tokens go to; the dense tags do not have it. `uniform` and `random` are synthetic,
+`popularity` and `corpus` read a capture. Not every tag takes all four.
+
 An unknown tag is a configuration error. `uv run python -m launcher list-params` prints every tag with its parameters, `model/arch_catalog.yaml` has the
 display names, and `simulator/arch_selector/config.rs` lists them (each one's parameters: `simulator/models/<name>/archs/<type>.rs`).
 

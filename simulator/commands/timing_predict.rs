@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use schema_derive::ParamStruct;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::arch_selector::build::{
@@ -105,52 +105,25 @@ enum PredictArchSel {
     Ffn(FfnArchSel),
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct IterPredictArch {
-    iter: IterArchSel,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SpeculativePredictArch {
-    speculative_iter: IterArchSel,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AttnPredictArch {
-    attn: AttnArchSel,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FfnPredictArch {
-    ffn: FfnArchSel,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum PredictArchWire {
-    Iter(IterPredictArch),
-    SpeculativeIter(SpeculativePredictArch),
-    Attn(AttnPredictArch),
-    Ffn(FfnPredictArch),
-}
-
 impl<'de> Deserialize<'de> for PredictArchSel {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        Ok(match PredictArchWire::deserialize(deserializer)? {
-            PredictArchWire::Iter(value) => Self::Iter(value.iter),
-            PredictArchWire::SpeculativeIter(value) => {
-                Self::SpeculativeIter(value.speculative_iter)
-            }
-            PredictArchWire::Attn(value) => Self::Attn(value.attn),
-            PredictArchWire::Ffn(value) => Self::Ffn(value.ffn),
-        })
+        let selectors = serde_json::Map::deserialize(deserializer)?;
+        let names = selectors.keys().cloned().collect::<Vec<_>>().join(", ");
+        let mut selectors = selectors.into_iter();
+        let (Some((name, arch)), None) = (selectors.next(), selectors.next()) else {
+            return Err(D::Error::custom(format!("arch takes one of iter, speculative_iter, attn, ffn; got [{names}]")));
+        };
+        match name.as_str() {
+            "iter" => serde_json::from_value(arch).map(Self::Iter),
+            "speculative_iter" => serde_json::from_value(arch).map(Self::SpeculativeIter),
+            "attn" => serde_json::from_value(arch).map(Self::Attn),
+            "ffn" => serde_json::from_value(arch).map(Self::Ffn),
+            other => return Err(D::Error::unknown_field(other, &["iter", "speculative_iter", "attn", "ffn"])),
+        }
+        .map_err(D::Error::custom)
     }
 }
 
@@ -1443,9 +1416,18 @@ mod tests {
         assert!(matches!(attn, PredictArchSel::Attn(_)));
 
         let spec: PredictArchSel = serde_json::from_str(
-            r#"{"speculative_iter": {"type": "glm52_vllm_nvfp4_dsa_moe_speculative", "model_config": "model/config/glm52_nvfp4.json", "ep_size": 4, "nvl_num_gpu": 4, "max_model_len": 8192, "fp8": false, "draft_tokens": 5}}"#,
+            r#"{"speculative_iter": {"type": "glm52_vllm_nvfp4_dsa_moe_speculative", "model_config": "model/config/glm52_nvfp4.json", "ep_size": 4, "nvl_num_gpu": 4, "max_model_len": 8192, "fp8": false, "draft_tokens": 5, "routing": "uniform"}}"#,
         ).unwrap();
         assert!(matches!(spec, PredictArchSel::SpeculativeIter(_)));
+
+        // What is wrong inside the arch is said, not only that no kind matched.
+        let unrouted: Result<PredictArchSel, _> = serde_json::from_str(
+            r#"{"ffn": {"type": "qwen3_ffn_moe", "model_config": "m.json", "fp8": false}}"#,
+        );
+        let error = unrouted.unwrap_err().to_string();
+        assert!(error.contains("requires `routing`, one of uniform, random"), "{error}");
+        let two: Result<PredictArchSel, _> = serde_json::from_str(r#"{"iter": {}, "ffn": {}}"#);
+        assert!(two.is_err());
 
         // An unknown kind is rejected (lists iter/attn/ffn).
         let bad: Result<PredictArchSel, _> = serde_json::from_str(r#"{"bogus": {"type": "x"}}"#);

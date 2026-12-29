@@ -37,6 +37,7 @@
      "replicas": 2,
      "arch": {
       "type": "qwen3_fp8_ffn_moe",
+      "routing": "uniform",
       "model_config": "model/config/qwen3_235b_fp8.json",
       "attn_tp_size": 4,
       "ep_size": 8,

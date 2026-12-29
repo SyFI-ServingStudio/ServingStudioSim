@@ -90,12 +90,12 @@ pub const ROUTING_KINDS: [&str; 4] = ["uniform", "random", "popularity", "corpus
 pub const MARGINAL_ROUTING_KINDS: [&str; 3] = ["uniform", "random", "popularity"];
 
 /// Where a MoE arch's expert demand comes from: synthetic uniform/random
-/// demand, or a measured distribution loaded from `expert_popularity_file`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+/// demand, or a measured one. It moves the price, so every MoE arch asks for
+/// it and none has a default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoutingKind {
-    /// Even load across all experts (the v1 default).
-    #[default]
+    /// Even load across all experts.
     Uniform,
     /// Deterministic pseudo-random skew seeded by `routing_seed`.
     Random,

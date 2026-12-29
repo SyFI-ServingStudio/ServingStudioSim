@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use model_shared::routing::ExpertDemandSource;
-use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT};
+use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
 use kernel::PerfApiBridge;
 use language::compile::LayerFolding;
 use schema_derive::ParamStruct;
@@ -39,8 +39,9 @@ pub struct ErgoVllmMxfp4Pp {
     #[serde(default = "default_max_batch_tokens")]
     #[param(default = 16_384, cache_key)]
     pub max_batch_tokens: u32,
-    #[serde(default)]
-    #[param(string, cache_key)]
+    /// Which experts tokens go to: `uniform` (synthetic, even load), `random` (synthetic, skewed by `routing_seed`),
+    /// `popularity` (measured loads, `expert_popularity_file`) or `corpus` (recorded routes, `token_corpus_file`).
+    #[param(string, choices = ROUTING_KINDS, cache_key)]
     pub routing: RoutingKind,
     #[serde(default)]
     #[param(cache_key)]

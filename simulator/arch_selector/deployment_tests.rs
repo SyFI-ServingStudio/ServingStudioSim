@@ -267,7 +267,7 @@ fn compare_type(tag: &str) {
 fn unlisted() -> [(&'static str, Value); 3] {
     [
         ("model/config/deepseek_v41_flash.json", json!({ "type": "deepseek_v41_vllm_pp", "fp8": true, "max_model_len": 131072, "routing": "uniform", "pp_size": 4 })),
-        ("model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_pp" })),
+        ("model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_pp", "routing": "uniform" })),
         ("model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_tp_attn_ep_moe", "ep_fabric": "nvlink", "routing": "uniform", "fused_ag_min_rows": 0, "fused_rs_min_rows": 0 })),
     ]
 }

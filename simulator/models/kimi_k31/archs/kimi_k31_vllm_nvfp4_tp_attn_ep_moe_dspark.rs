@@ -73,8 +73,9 @@ pub struct KimiK31VllmNvfp4TpAttnEpMoeDspark {
     #[serde(default = "default_sparse_mla_shard_q_min_tokens")]
     #[param(default = 1024)]
     pub sparse_mla_shard_q_min_tokens: u32,
-    #[serde(default)]
-    #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
+    /// Which experts tokens go to: `uniform` (synthetic, even load), `random` (synthetic, skewed by `routing_seed`),
+    /// `popularity` (measured loads, `expert_popularity_file`) or `corpus` (recorded routes, `token_corpus_file`).
+    #[param(string, choices = ROUTING_KINDS, cache_key)]
     pub routing: RoutingKind,
     #[serde(default)]
     #[param(cache_key)]
