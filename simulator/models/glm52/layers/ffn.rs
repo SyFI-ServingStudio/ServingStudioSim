@@ -5,7 +5,7 @@ use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::Dim;
 use language::batch::{BatchPredicate, RowCountSource};
-use language::dsl::{self, AsyncStream, Tensor};
+use language::dsl::{self, Approximation, AsyncStream, Tensor};
 use language::math::RoutingRule;
 use op::{self, ExpertRouting, ExpertWeights, GemmOutput};
 
@@ -115,7 +115,9 @@ impl MoeWeights {
 
     /// Router scores. In vLLM every rank has the whole router, unquantized.
     pub fn router_logits(&self, input: Tensor) -> Tensor {
-        op::gemm("moe.router", input, self.router.transposed(), GemmOutput::New)
+        let logits = op::gemm("moe.router", input, self.router.transposed(), GemmOutput::New);
+        dsl::approximate_last_call(Approximation::PriceOnly("vLLM's GateLinear writes fp32 scores; it is priced as a bf16 gemm, about 1% of a TP decode step too high (an estimate from other shapes)"));
+        logits
     }
 
     /// Iterations in which the shared experts overlap the routed experts.

@@ -106,7 +106,7 @@ impl MegaMoeBlock {
         let logits = op::gemm_fp32_output("router", stream.hidden, self.router);
         // The logits are fp32; L1 measured the top-k only on bf16, so it is priced as that.
         let selected = op::moe_fused_topk("topk", logits, self.experts.experts_per_token, DType::Bf16);
-        dsl::approximate_last_call(Approximation::PriceOnly("the logits are fp32; the top-k is only measured on bf16"));
+        dsl::approximate_last_call(Approximation::PriceOnly("the logits are fp32; the top-k is only measured on bf16, about 0.35% of a decode step too low (a B300 capture against B200 rows)"));
         // vLLM's `_prepare_megamoe_inputs_kernel` (`fused_moe/prepare_megamoe.py`) quantizes the input and repacks the top-k; the shared
         // expert reads the unquantized rows.
         let quantized = op::elementwise("moe_input_mxfp8", &[stream.hidden], vec![stream.hidden.last_dim()], DType::Mxfp8E4m3);

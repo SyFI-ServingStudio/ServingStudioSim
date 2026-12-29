@@ -254,7 +254,7 @@ impl Dflash2Draft {
             // Each block writes its own key / value to the cache too, and attention reads them there.
             self.append_kv("dflash2.query_kv_append", dsl::part(rotated, "key"), dsl::part(qkv, "value"));
             // FA4 reads an fp8 query; that quantization is not priced.
-            op::approximate_dtype("dflash2.attention_query", dsl::part(rotated, "query"), attention_dtype, Approximation::PriceOnly("the quantization of the query is not priced"))
+            op::approximate_dtype("dflash2.attention_query", dsl::part(rotated, "query"), attention_dtype, Approximation::PriceOnly("the quantization of the query is not priced; about 0.01 ms, under 0.1% of a decode step (an estimate from bytes)"))
         };
         let attended = self.block_attention(query);
         let output = self.reduce("attn_all_reduce", op::gemm("dflash2.o_proj", attended, layer.o_proj.transposed(), GemmOutput::New));
