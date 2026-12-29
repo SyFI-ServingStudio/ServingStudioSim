@@ -21,8 +21,8 @@ kept byte-identical, see its header) and one operand builder:
 Operands follow the decode verify layout: ``batch_size`` requests of
 ``next_n`` rows; row ``j`` of request ``b`` holds ``seq = 4 * context_len -
 (next_n - 1 - j) - (b mod 4)`` tokens (clipped at 1), so its logit row has
-``seq // kpool`` complete pools and the tails vary. Scores are drawn as the
-decode top-k kind draws them (``context_mode``); the page-table kind's pool ids
+``seq // kpool`` complete pools and the tails vary. Scores are seeded
+standard normals, as in the decode top-k kind; the page-table kind's pool ids
 are the reference top-k of those scores. The block table is a seeded
 permutation of pages, ``ceil(max_model_len / block_size)`` entries per
 request. Timing is CUPTI with L2 displaced before every launch.
@@ -50,7 +50,6 @@ _EXT_NAME = "dsa_indexer_back_vendor"
 _KPOOL, _TOP_K, _WIDTH, _BLOCK = 4, 512, 2176, 64
 _E2A_THREADS = 512  # threads per CTA of the measured variant
 _TOPK6_STAGE_SELECT, _TOPK6_STAGE_FUSED, _TOPK6_PF = 3, 4, 1
-_CONTEXT_MODES = ("uniform_measured", "uniform_random")
 _CHECK_ROWS = 64  # rows compared against the per-row torch.topk oracle
 _ext: Any = None
 
@@ -142,11 +141,7 @@ class Operands:
     valid: Any  # [rows] int32
 
 
-def build_operands(
-    torch: Any, shape: Shape, *, row_stride: int, context_mode: str, device: Any
-) -> Operands:
-    from profiling.runners.attention.dsa_persistent_topk_decode import _fill_measured_scores
-
+def build_operands(torch: Any, shape: Shape, *, row_stride: int, device: Any) -> Operands:
     rows = shape.rows
     b = torch.arange(shape.batch_size, device=device, dtype=torch.int64).repeat_interleave(
         shape.next_n
@@ -155,10 +150,7 @@ def build_operands(
     seq = (shape.kpool * shape.context_len - (shape.next_n - 1 - j) - (b % 4)).clamp_(min=1)
     lengths = torch.div(seq, shape.kpool, rounding_mode="floor")
     logits = torch.empty((rows, row_stride), dtype=torch.float32, device=device)
-    if context_mode == "uniform_measured":
-        _fill_measured_scores(torch, logits, device=device)
-    else:
-        logits.normal_(generator=torch.Generator(device=device).manual_seed(0))
+    logits.normal_(generator=torch.Generator(device=device).manual_seed(0))
     generator = torch.Generator(device=device).manual_seed(1)
     total = shape.batch_size * shape.max_blocks
     # Page ids below 2^25 keep every slot (page * 64 + offset) inside int32.
@@ -376,9 +368,7 @@ def profile_dsa_pooled_topk_page_table_cuda_row_scan_compact(
         ext = _extension()
         device = torch.device("cuda", torch.cuda.current_device())
         row_stride = shape.context_len + (-shape.context_len) % 4
-        op = build_operands(
-            torch, shape, row_stride=row_stride, context_mode="uniform_measured", device=device
-        )
+        op = build_operands(torch, shape, row_stride=row_stride, device=device)
         op.logits = None  # the selection is built; the kernel never reads scores
         torch.cuda.empty_cache()
         check_page_table(torch, ext, op, shape)
@@ -406,7 +396,6 @@ def profile_dsa_pooled_logits_page_table_cuda_threshold_filter_radix(
     block_size: int,
     logits_dtype: DType | str,
     index_dtype: str,
-    context_mode: str,
 ) -> ComputeMetrics:
     """Profile the fused pooled top-k + page table kernel (vendored ``topk6``, stage 4)."""
     shape = validate_shape(
@@ -422,8 +411,6 @@ def profile_dsa_pooled_logits_page_table_cuda_threshold_filter_radix(
     )
     if str(getattr(logits_dtype, "value", logits_dtype)) != "fp32":
         raise ValueError("logits_dtype must be fp32")
-    if context_mode not in _CONTEXT_MODES:
-        raise ValueError(f"context_mode must be one of {_CONTEXT_MODES}")
     if (
         type(logits_row_stride) is not int
         or logits_row_stride < context_len
@@ -434,9 +421,7 @@ def profile_dsa_pooled_logits_page_table_cuda_threshold_filter_radix(
     try:
         ext = _extension()
         device = torch.device("cuda", torch.cuda.current_device())
-        op = build_operands(
-            torch, shape, row_stride=logits_row_stride, context_mode=context_mode, device=device
-        )
+        op = build_operands(torch, shape, row_stride=logits_row_stride, device=device)
         check_logits_page_table(torch, ext, op, shape)
         kernel = topk6_call(torch, ext, op, shape)
         time_ms = Timer.cupti(kernel, warmup=5)

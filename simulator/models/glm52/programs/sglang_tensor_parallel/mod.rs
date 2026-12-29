@@ -199,7 +199,6 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52SglangNvfp4TpD
         max_model_len: parallel.max_model_len,
         verify_width: 1,
         linear_dtype: DType::Bf16,
-        decode_topk_measured: false,
         kernels: AttentionKernels::SglangFp8,
         scoring_heads: None,
         prefill_rows_follow_decode: false,

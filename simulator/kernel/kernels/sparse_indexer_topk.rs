@@ -7,8 +7,7 @@
 //! the decode grid stops at 256.
 //!
 //! The radix select's work follows the score distribution, so the op passes
-//! `context_mode: "uniform_random"` (independent normal scores, like a live
-//! indexer's): on B200 the increasing `uniform` template, whose valid values
+//! `context_mode: "uniform_random"` (independent normal scores): on B200 the increasing `uniform` template, whose valid values
 //! crowd together when a row is short of its padded width, was 20% slow at
 //! 1024 rows of 8192 and 10% fast at 1024 rows of 30000 against normal scores,
 //! which match the fork's own selection call within 3% on a long prefill

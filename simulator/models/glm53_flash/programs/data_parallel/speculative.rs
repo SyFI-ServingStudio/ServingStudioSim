@@ -137,7 +137,6 @@ impl Dflash2Deployment {
         let front = &self.dsa_front;
         DsaKernelPath {
             verify_width: self.verify_width(),
-            topk_context_mode: "uniform_measured",
             cooperative_topk: Some(COOPERATIVE_TOPK),
             fused_hidden_projection: front.hidden_split_state_writer.is_some(),
             fused_query_projection: front.q_lora_hadamard_epilogue.is_some(),

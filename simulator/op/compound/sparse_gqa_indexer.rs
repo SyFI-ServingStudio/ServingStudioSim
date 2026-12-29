@@ -47,7 +47,7 @@ use kernel::{
 /// The top-k selection scores and indices, as the framework allocates them.
 const LOGITS_DTYPE: DType = DType::Fp32;
 const INDEX_DTYPE: &str = "int32";
-/// Independent normal scores, like a live indexer's (see `sparse_indexer_topk`).
+/// Independent normal scores (see `sparse_indexer_topk`).
 const TOPK_CONTEXT_MODE: &str = "uniform_random";
 const PREFILL_SPAN: &str = "single_causal_tail";
 

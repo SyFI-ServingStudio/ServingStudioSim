@@ -40,10 +40,6 @@ class DsaPooledLogitsPageTableArgs(KernelArgs):
     block_size: int = arg(unit="tokens", doc="Tokens in each KV cache block.")
     logits_dtype: DType = arg(doc="Element type of the indexer logits.")
     index_dtype: str = arg(doc="Element type of the page-table slots.")
-    context_mode: str = arg(
-        doc="Score distribution: uniform_measured draws from a measured live-indexer distribution "
-        "(as dsa_persistent_topk_decode), uniform_random standard normals."
-    )
 
 
 DOC = KernelDoc(
@@ -77,7 +73,8 @@ DOC = KernelDoc(
     caveats=(
         "Rows whose top_k-th score is tied may select other pools than another top-k kernel; the "
         "selected values are the same.",
-        "Time follows the score distribution (as dsa_persistent_topk_decode).",
+        "Time follows the score distribution; the scores are seeded standard normals, as in "
+        "dsa_persistent_topk_decode.",
         "The vendored kernel is compiled for top_k 512, kpool 4, page_table_width 2176 and "
         "64-token blocks; the runner refuses other shapes.",
     ),

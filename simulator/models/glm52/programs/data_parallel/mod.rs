@@ -314,7 +314,6 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DpAtt
         max_model_len: parallel.max_model_len,
         verify_width: draft_tokens + 1,
         linear_dtype: DType::Bf16,
-        decode_topk_measured: parallel.dsa_topk_decode.context_mode().is_some(),
         kernels: AttentionKernels::TrtllmFp8,
         scoring_heads: None,
         prefill_rows_follow_decode: parallel.indexer_shard_min_context.is_none(),

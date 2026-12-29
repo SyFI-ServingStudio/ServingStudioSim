@@ -322,7 +322,6 @@ pub fn attention_path(parallel: &Glm52VllmNvfp4DsaMoeParallel, verify_width: u32
         max_model_len: parallel.max_model_len,
         verify_width,
         linear_dtype: DType::Bf16,
-        decode_topk_measured: false,
         kernels: AttentionKernels::TrtllmFp8,
         scoring_heads: None,
         prefill_rows_follow_decode: true,

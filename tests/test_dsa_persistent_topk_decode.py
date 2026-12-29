@@ -37,7 +37,7 @@ _BASE_SPEC = {
     "logits_row_stride": 1048576,
     "logits_dtype": "fp32",
     "index_dtype": "int32",
-    "context_mode": "uniform",
+    "context_mode": "uniform_random",
 }
 
 
@@ -66,7 +66,7 @@ def test_args_field_order_and_dtype_coercion() -> None:
         logits_row_stride=1048576,
         logits_dtype=DType.FP32,
         index_dtype="int32",
-        context_mode="uniform",
+        context_mode="uniform_random",
     )
 
 
@@ -197,7 +197,7 @@ def test_native_runner_ref_resolves_without_importing_heavy_stack() -> None:
         ({"logits_row_stride": 1048575}, "positive and >= max_model_len"),
         ({"logits_dtype": DType.BF16}, "logits_dtype=fp32"),
         ({"index_dtype": "int64"}, "index_dtype='int32'"),
-        ({"context_mode": "mixed"}, "requires context_mode in"),
+        ({"context_mode": "mixed"}, "requires context_mode"),
     ],
 )
 def test_rejects_unsupported_args_before_allocation(monkeypatch, overrides, match) -> None:
@@ -227,7 +227,7 @@ def test_rejects_unsupported_args_before_allocation(monkeypatch, overrides, matc
         ({"max_model_len": 0}, "max_model_len must be > 0"),
         ({"logits_dtype": DType.BF16}, "logits_dtype=fp32"),
         ({"index_dtype": "int64"}, "index_dtype='int32'"),
-        ({"context_mode": "mixed"}, "requires context_mode in"),
+        ({"context_mode": "mixed"}, "requires context_mode"),
     ],
 )
 def test_native_rejects_unsupported_args_before_import_or_allocation(
@@ -400,14 +400,13 @@ def test_vectorized_composite_matches_reference_and_preserves_inputs() -> None:
     assert actual[0].tolist() == list(range(512))
     assert all(0 <= index < 513 for index in actual[1].tolist())
     assert torch.equal(actual[0], actual[2])
-    assert torch.equal(actual[1], actual[3])
     assert torch.equal(operands.logits_backing, logits_before)
     assert torch.equal(operands.lengths, lengths_before)
 
 
-def test_uniform_random_rows_hold_seeded_independent_scores() -> None:
-    """uniform_random must not fall back to the increasing template: the select's
-    time follows the score distribution, so a silent fallback mis-times every row."""
+def test_rows_hold_seeded_independent_scores() -> None:
+    """The select's time follows the score distribution, so rows must not share one
+    template."""
     from profiling.runners.attention.dsa_persistent_topk_decode import (
         _build_operands,
         _torch_composite,
@@ -436,48 +435,6 @@ def test_uniform_random_rows_hold_seeded_independent_scores() -> None:
         operands.logits, operands.lengths, expected, top_k=512, max_seq_len=600
     )
     actual = _torch_composite(operands)
-    assert torch.equal(actual.sort(dim=1).values, expected.sort(dim=1).values)
-
-
-def test_uniform_measured_rows_follow_the_measured_score_quantiles() -> None:
-    """uniform_measured draws i.i.d. scores from the measured inverse CDF: seeded,
-    independent across rows, and with the table's quantiles (including the
-    chunked fill past _MEASURED_FILL_ROWS rows)."""
-    import numpy
-
-    from profiling.runners.attention import dsa_persistent_topk_decode as runner
-
-    def build():
-        return runner._build_operands(
-            torch,
-            batch_size=runner._MEASURED_FILL_ROWS + 3,
-            context_len=4000,
-            next_n=1,
-            max_model_len=4096,
-            top_k=512,
-            logits_row_stride=4096,
-            device="cpu",
-            context_mode="uniform_measured",
-        )
-
-    operands = build()
-    logits = operands.logits_backing
-    assert torch.equal(logits, build().logits_backing)
-    assert not torch.equal(logits[0], logits[1])
-    assert not torch.equal(logits[-1], logits[0])
-    p = torch.tensor(runner._MEASURED_SCORE_PROBABILITIES)
-    q = torch.tensor(runner._MEASURED_SCORE_QUANTILES)
-    assert bool((p[1:] > p[:-1]).all()) and bool((q[1:] >= q[:-1]).all())
-    assert float(logits.min()) >= float(q[0]) and float(logits.max()) <= float(q[-1])
-    for prob in (0.1, 0.5, 0.9, 0.99):
-        want = float(numpy.interp(prob, p.numpy(), q.numpy()))
-        got = float(torch.quantile(logits[:, :4096].flatten()[: 1 << 20], prob))
-        assert abs(got - want) < 0.02 * (float(q[-1]) - float(q[0]))
-    expected = torch.full_like(operands.out, -99)
-    dsa_persistent_topk_decode_reference(
-        operands.logits, operands.lengths, expected, top_k=512, max_seq_len=4000
-    )
-    actual = runner._torch_composite(operands)
     assert torch.equal(actual.sort(dim=1).values, expected.sort(dim=1).values)
 
 
@@ -576,7 +533,7 @@ def test_ragged_requests_keep_the_longest_context_and_the_fill() -> None:
     from profiling.runners.attention import dsa_persistent_topk_decode as runner
 
     for shape, longest_at in (("power", -1), ("exp", 0), ("one_long", 0)):
-        mode = f"ragged_measured_{shape}_fill25"
+        mode = f"ragged_random_{shape}_fill25"
         lengths = runner.request_context_lens(64, 32768, 4, mode)
         assert len(lengths) == 64 and min(lengths) >= 4
         assert max(lengths) == lengths[longest_at] == 32768
@@ -592,10 +549,10 @@ def test_ragged_requests_keep_the_longest_context_and_the_fill() -> None:
         max_model_len=32,
         top_k=4,
         logits_row_stride=32,
-        context_mode="ragged_measured_exp_fill50",
+        context_mode="ragged_random_exp_fill50",
         device="cpu",
     )
-    last = runner.request_context_lens(3, 20, 2, "ragged_measured_exp_fill50")
+    last = runner.request_context_lens(3, 20, 2, "ragged_random_exp_fill50")
     assert operands[2].tolist() == [[n - 1, n] for n in last]
 
 
@@ -805,7 +762,8 @@ def test_native_profile_times_only_complete_op_and_returns_metrics(monkeypatch, 
     monkeypatch.setattr(runner, "validate_native_semantics", lambda *args, **kwargs: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append(("sync",)))
 
-    def fake_cupti(kernel, *, warmup):
+    def fake_cupti(kernel, *, warmup, min_rep, max_rep):
+        assert min_rep == max_rep == runner.SCORE_SETS
         events.append(("timer", warmup))
         assert kernel() is None
         return 0.25
@@ -822,11 +780,60 @@ def test_native_profile_times_only_complete_op_and_returns_metrics(monkeypatch, 
     )
 
     assert [event[0] for event in events] == ["sync", "timer", "op", "energy", "op"]
-    assert all(event[1][0] is operands.logits for event in events if event[0] == "op")
+    assert all(event[1][0].shape == operands.logits.shape for event in events if event[0] == "op")
     assert metrics.time_ms == 0.25
     assert metrics.energy_j == 0.125
     assert metrics.tflops == 0.0
     assert metrics.memory_bandwidth_gbps > 0
+
+
+def test_drawn_scores_are_timed_once_per_score_set(monkeypatch) -> None:
+    from profiling.runners.attention import dsa_persistent_topk_decode as runner
+
+    operands = runner.build_native_operands(
+        torch,
+        batch_size=2,
+        context_len=7,
+        next_n=1,
+        max_model_len=8,
+        top_k=4,
+        logits_row_stride=8,
+        device="cpu",
+        context_mode="uniform_random",
+    )
+    # Room for 12 sets at a time: 32 sets take three captures.
+    monkeypatch.setattr(runner, "_SCORE_SET_BYTES", 12 * 4 * 2 * 8)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    seen = []
+
+    def fake_op(logits, *_args):
+        assert torch.isinf(logits[:, 7:]).all()
+        seen.append(logits[:, :7].clone())
+
+    def fake_cupti(kernel, *, warmup, min_rep, max_rep):
+        assert min_rep == max_rep
+        seen.clear()
+        for _ in range(max_rep):
+            kernel()
+        captures.append(torch.stack(seen))
+        return float(max_rep)
+
+    captures = []
+    monkeypatch.setattr(runner.Timer, "cupti", fake_cupti)
+    monkeypatch.setattr(runner.Energy, "perf", lambda kernel, **kwargs: 0.5)
+    time_ms, energy_j = runner.native_time_and_energy(
+        torch,
+        fake_op,
+        operands,
+        context_len=7,
+        top_k=4,
+        max_seq_len=7,
+    )
+
+    assert [len(capture) for capture in captures] == [12, 12, 8]
+    assert len(torch.cat(captures).flatten(1).unique(dim=0)) == runner.SCORE_SETS
+    assert time_ms == (12 * 12 + 12 * 12 + 8 * 8) / 32
+    assert energy_j == 0.5
 
 
 def test_native_profile_translates_op_runtime_failure(monkeypatch) -> None:

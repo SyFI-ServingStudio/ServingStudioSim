@@ -251,7 +251,6 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmDsaMoePara
         max_model_len: model.max_context.get(),
         verify_width: 1,
         linear_dtype,
-        decode_topk_measured: false,
         kernels: AttentionKernels::FlashMlaBf16,
         // Scoring with 32 heads has not been measured; the 64-head rows are used.
         scoring_heads: Some(64),

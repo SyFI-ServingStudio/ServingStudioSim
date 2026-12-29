@@ -31,7 +31,6 @@ pub struct DsaPooledLogitsPageTableKernelConfig {
     #[compute_dtype]
     pub logits_dtype: DType,
     pub index_dtype: String,
-    pub context_mode: String,
 }
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
@@ -92,7 +91,6 @@ impl KernelSpec for DsaPooledLogitsPageTableSpec {
                 .with("block_size", config.block_size)
                 .with("logits_dtype", config.logits_dtype.as_str())
                 .with("index_dtype", config.index_dtype.clone())
-                .with("context_mode", config.context_mode.clone())
         })
     }
 }
@@ -117,7 +115,6 @@ mod tests {
             block_size: 64,
             logits_dtype: DType::Fp32,
             index_dtype: "int32".to_string(),
-            context_mode: "uniform_measured".to_string(),
         }
     }
 
@@ -128,16 +125,12 @@ mod tests {
         let payloads =
             DsaPooledLogitsPageTableSpec::enumerate(&config, &grid, "cuda_threshold_filter_radix");
         let fields = payloads[0].fields();
-        assert_eq!(fields.len(), 13);
+        assert_eq!(fields.len(), 12);
         assert_eq!(
             fields.get("logits_row_stride"),
             Some(&Value::from(262_144_u32))
         );
         assert_eq!(fields.get("logits_dtype"), Some(&Value::from("fp32")));
-        assert_eq!(
-            fields.get("context_mode"),
-            Some(&Value::from("uniform_measured"))
-        );
     }
 
     #[test]

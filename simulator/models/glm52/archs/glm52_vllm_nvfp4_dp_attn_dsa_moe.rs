@@ -76,10 +76,9 @@ pub struct Glm52VllmNvfp4DpAttnDsaMoe {
     #[serde(default)]
     #[param(string, default = "measured_allgather", choices = EXPERT_EXCHANGES, cache_key)]
     pub expert_exchange: ExpertExchange,
-    /// DSA decode top-k: `vllm_cuda` (vLLM's persistent_topk),
+    /// DSA decode top-k: `vllm_cuda` (vLLM's persistent_topk) or
     /// `best_of_deep_select` (the faster of DeepSelect and persistent_topk
-    /// at each shape), or either priced on `uniform_measured` logits
-    /// (`*_measured`).
+    /// at each shape).
     #[serde(default)]
     #[param(string, default = "vllm_cuda", choices = DSA_TOPK_DECODES, cache_key)]
     pub dsa_topk_decode: DsaTopkDecode,

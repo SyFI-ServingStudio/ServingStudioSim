@@ -158,7 +158,7 @@ impl MlaAttentionBlock {
             rows_per_request: self.verify_width,
             tokens_per_key: 1,
             logits_context_mode: "uniform",
-            topk_context_mode: "uniform_measured",
+            topk_context_mode: "uniform_random",
             page_mapping: "unique_scattered",
         }
     }

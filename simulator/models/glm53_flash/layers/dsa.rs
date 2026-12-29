@@ -73,8 +73,6 @@ pub enum PrefillQuerySharding {
 pub struct DsaKernelPath {
     /// Rows per decode request: 1 for plain decoding, 1 + draft tokens for speculative verify.
     pub verify_width: u32,
-    /// The scores decode top-k's rows were measured on (`context_mode` of the L1 config).
-    pub topk_context_mode: &'static str,
     /// The candidate backends of cooperative top-k, when the engine selects at most 64 decode rows with it.
     pub cooperative_topk: Option<&'static [&'static str]>,
     /// The five projections of hidden are one fp32-output gemm; one kernel splits and normalizes the decode rows and writes both caches.
@@ -95,7 +93,6 @@ impl Default for DsaKernelPath {
     fn default() -> Self {
         DsaKernelPath {
             verify_width: 1,
-            topk_context_mode: "uniform",
             cooperative_topk: None,
             fused_hidden_projection: false,
             fused_query_projection: false,
@@ -234,7 +231,6 @@ impl DsaAttentionBlock {
             cache_block_size: CACHE_BLOCK_SIZE,
             max_logits_bytes: u64::from(parallel.kernel_path.indexer_max_logits_mb) * 1024 * 1024,
             verify_width: path.verify_width,
-            topk_context_mode: path.topk_context_mode,
             cooperative_topk: path.cooperative_topk,
             scores_every_prefill: false,
         };
