@@ -2,7 +2,8 @@
 
 All Python-side per-kernel knowledge for ``all_reduce`` lives here: the wire
 string ``KIND``, the ``AllReduceArgs`` schema, and the ``register(...)`` calls
-that wire the ``nccl`` and ``nvshmem`` backends into ``profiling.db.registry``.
+that wire the ``nccl``, ``nvshmem`` and ``vllm_communicator`` backends into
+``profiling.db.registry``.
 
 Wire string: ``"all_reduce"`` — matches Rust ``KernelSpec::KIND`` in
 ``simulator/kernel/kernels/all_reduce.rs`` and the Python facade stem used
@@ -95,6 +96,16 @@ _BACKEND_DOCS = {
         ),
         url="https://github.com/NVIDIA/nvshmem",
     ),
+    "vllm_communicator": BackendDoc(
+        summary=(
+            "CudaCommunicator.all_reduce of a vLLM tensor-parallel group with the engine's "
+            "defaults, on [rows, 2048] tensors. vLLM picks the implementation by size: "
+            "FlashInfer's all-reduce, its custom all-reduce, a copy through NVLink symmetric "
+            "memory, then PyNCCL. The time jumps where the choice changes. Groups other than "
+            "the tensor-parallel one always get PyNCCL."
+        ),
+        url="https://github.com/vllm-project/vllm/blob/main/vllm/distributed/device_communicators/cuda_communicator.py",
+    ),
 }
 
 
@@ -111,6 +122,7 @@ def _spec(backend: str, module_name: str) -> KernelProfilerSpec:
         table_name=KIND,
         args_schema=AllReduceArgs,
         metric_family=MetricFamily.COMM,
+        subprocess_env="vllm_env" if backend == "vllm_communicator" else None,
         batch_outlier_policy=BatchOutlierPolicy(),
         # NCCL spreads a group larger than a node over the job's nodes.
         gpu_count_fn=(
@@ -129,3 +141,4 @@ def _spec(backend: str, module_name: str) -> KernelProfilerSpec:
 
 register(_spec("nccl", "profiling.runners.comm.nccl"))
 register(_spec("nvshmem", "profiling.runners.comm.nvshmem"))
+register(_spec("vllm_communicator", "profiling.runners.comm.vllm_communicator"))
