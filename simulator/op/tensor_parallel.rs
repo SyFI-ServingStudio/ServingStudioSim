@@ -1,7 +1,7 @@
 //! Tensor parallelism that splits the residual stream by row (SP / MNNVL deployments): its rows are spread over the group's ranks,
 //! all-gathered by row before a projection and reduce-scattered as partial sums after it. → L1 `row_all_gather`, `moe_ep_reduce_scatter`,
 //! and `fused_ag_gemm` and `cute_gemm_rs`, which fuse the communication with the GEMM in one launch; NCCL communication with equal bytes
-//! → L1 `fixed_collective`; [`in_kernel_exchange`] prices direct NVLink writes inside a kernel with the bandwidth of a bf16 all-gather.
+//! → L1 `fixed_collective`; [`direct_write_all_gather`] is `row_all_gather` for rows of any width.
 
 use contract::kv_layout::KvCachePart;
 use kernel::bridge::DType;
@@ -16,7 +16,7 @@ use kernel::kernels::{
 use kernel::LeafMetrics;
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
-use language::dsl::{self, Approximation, Extent, NewOutput, Tensor};
+use language::dsl::{self, Extent, NewOutput, Tensor};
 use crate::communication::{all_reduce_fusion_config, vllm_mnnvl_all_reduce_workspace, CommunicationGroup};
 use crate::moe_ep::ExpertParallelGroup;
 use crate::{eval_atomic_op, sum_launches, BuiltOp, FusedAllReduceLimit, OpDescription, OpLaunches, SingleKernelOp};
@@ -452,14 +452,15 @@ impl BuiltOp for BuiltCopyPrefixesOp {
     }
 }
 
-/// A cross-rank exchange inside a kernel (direct NVLink writes to the peers' memory), where each rank sends all rows of sent. It
-/// has no launch of its own: the price is a bf16 all-gather of the same bytes minus that all-gather's time at one row (the fixed
-/// cost of launch and synchronization), plus the measured cross-rank wait sync_ms. gather_width is the bf16 elements per row of
-/// that all-gather. Returns the received tensor.
-pub fn in_kernel_exchange(name: &str, sent: Tensor, gather_width: Dim, sync_ms: f32, group: &ExpertParallelGroup) -> Tensor {
+/// An all-gather in one launch that stores each rank's bytes directly into its peers' memory over NVLink; every rank sends all rows of
+/// sent. Returns the received tensor with unchanged row counts.
+///
+/// L1 measured it on bf16 rows of gather_width elements; sent's bytes are padded to whole such rows. The kernel
+/// (`profiling/runners/comm/csrc/mnnvl_fixed_exchange.cuh`) moves 16-byte vectors and never computes on them. Another data type
+/// changes only which bit pattern it rewrites on the wire.
+pub fn direct_write_all_gather(name: &str, sent: Tensor, gather_width: Dim, group: &ExpertParallelGroup) -> Tensor {
     let sent_info = dsl::tensor_info(sent);
-    let row_bytes = u64::from(sent_info.last_fixed_dimension().get()) * u64::from(sent_info.dtype.size_bytes());
-    let description = InKernelExchangeOpDescription {
+    let mut description = DirectWriteAllGather {
         config: RowAllGatherKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -467,79 +468,45 @@ pub fn in_kernel_exchange(name: &str, sent: Tensor, gather_width: Dim, sync_ms: 
             hidden_size: gather_width,
             dtype: DType::Bf16,
             fabric: group.fabric.as_str().to_string(),
-            max_total_tokens: group.max_total_tokens,
-            extra_total_tokens: group.extra_total_tokens.clone(),
+            max_total_tokens: 0,
+            extra_total_tokens: Vec::new(),
         },
         row_count_source: sent_info.row_count_source(),
-        row_bytes,
-        sync_ms,
+        row_bytes: sent_info.bytes_per_row(),
     };
+    // The measured totals are powers of two: up to the first that covers every rank sending the group's largest batch.
+    description.config.max_total_tokens = (description.gathered_rows(group.max_total_tokens) * group.rank_count).next_power_of_two();
     let output = NewOutput { name: format!("{name}.output"), shape: sent_info.shape.clone(), dtype: sent_info.dtype };
     dsl::record_op(name, Box::new(description), vec![sent], vec![output], vec![])[0]
-        .approximated(Approximation::PriceOnly("peer writes inside the neighbouring kernel, no launch of their own; priced at an all-gather's rate plus a measured wait"))
 }
 
-struct InKernelExchangeOpDescription {
+#[derive(Clone, Debug)]
+struct DirectWriteAllGather {
     config: RowAllGatherKernelConfig,
     row_count_source: RowCountSource,
     row_bytes: u64,
-    sync_ms: f32,
 }
 
-impl OpDescription for InKernelExchangeOpDescription {
-    fn fold_key(&self) -> String {
-        format!("in_kernel_exchange row_all_gather {:?} row_count_source={:?} row_bytes={:?} sync_ms={:?}", self.config, self.row_count_source, self.row_bytes, self.sync_ms)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<RowAllGatherSpec>(call_name, config.compute_dtype())?;
-        let kernel = RowAllGatherKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltInKernelExchangeOp { rank_count: self.config.num_gpus, gather_row_bytes: 2 * u64::from(self.config.hidden_size.get()), name, kernel, row_count_source: self.row_count_source, row_bytes: self.row_bytes, sync_ms: self.sync_ms }))
+impl DirectWriteAllGather {
+    /// The measured rows that hold one rank's `rows` rows of sent.
+    fn gathered_rows(&self, rows: u32) -> u32 {
+        let bytes = u64::from(rows) * self.row_bytes;
+        u32::try_from(bytes.div_ceil(2 * u64::from(self.config.hidden_size.get()))).expect("the all-gather's rows fit u32")
     }
 }
 
-struct BuiltInKernelExchangeOp {
-    rank_count: u32,
-    gather_row_bytes: u64,
-    name: String,
-    kernel: RowAllGatherKernel,
-    row_count_source: RowCountSource,
-    row_bytes: u64,
-    sync_ms: f32,
-}
+impl SingleKernelOp for DirectWriteAllGather {
+    type Spec = RowAllGatherSpec;
 
-impl BuiltInKernelExchangeOp {
-    /// Rows per rank of the all-gather with the same bytes.
-    fn gathered_rows(&self, batch: &IterationBatch) -> u32 {
-        let bytes = u64::from(batch.resolve_row_count(self.row_count_source)) * self.row_bytes;
-        u32::try_from(bytes.div_ceil(self.gather_row_bytes)).unwrap_or(u32::MAX).max(1)
+    fn config(&self) -> &RowAllGatherKernelConfig {
+        &self.config
     }
-    fn gather(&self, rows: u32) -> MoeEpCollectiveKernelInput {
-        MoeEpCollectiveKernelInput { per_rank_tokens: vec![rows; self.rank_count as usize] }
+    fn input(&self, batch: &IterationBatch) -> MoeEpCollectiveKernelInput {
+        let rows = self.gathered_rows(batch.resolve_row_count(self.row_count_source));
+        MoeEpCollectiveKernelInput { per_rank_tokens: vec![rows; self.config.num_gpus as usize] }
     }
-}
-
-impl BuiltOp for BuiltInKernelExchangeOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let mut metrics = LeafMetrics::ZERO;
-        if active {
-            metrics = self.kernel.eval(&self.gather(self.gathered_rows(batch)));
-            let one_row = self.kernel.eval(&self.gather(1));
-            metrics.coverage |= one_row.coverage;
-            let (full_ms, launch_ms) = (metrics.m.time_ms, one_row.m.time_ms);
-            let time_ms = (full_ms - launch_ms).max(0.0) + self.sync_ms;
-            if full_ms > 0.0 {
-                metrics.m.energy_j = metrics.m.energy_j * time_ms / full_ms;
-            }
-            metrics.m.time_ms = time_ms;
-        }
-        evaluator.push(metrics, || self.gather(self.gathered_rows(batch)).into());
-    }
-    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
-        Some(OpLaunches::of([self.gather(self.gathered_rows(batch))]).priced_by("this all-gather's time minus the same at one row, plus the measured cross-rank wait"))
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        batch.resolve_row_count(self.row_count_source) > 0
     }
 }
 

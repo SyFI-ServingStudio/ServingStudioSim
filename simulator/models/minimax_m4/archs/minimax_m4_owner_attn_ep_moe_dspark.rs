@@ -13,7 +13,6 @@ use crate::config::{expert_placement, AttentionPlacement, AttentionPrologue, Ind
 use crate::programs::ep_moe::{self, UnisonMinimaxM4Model};
 
 const ATTENTION_PLACEMENTS: [&str; 2] = ["owner", "dcp"];
-const DCP_EXCHANGES: [&str; 3] = ["fused", "nccl", "none"];
 
 const fn default_tp_size() -> u16 {
     8
@@ -25,10 +24,6 @@ const fn default_dp_size() -> u16 {
 
 fn default_attention_placement() -> String {
     "owner".to_string()
-}
-
-fn default_dcp_exchange() -> String {
-    "fused".to_string()
 }
 
 fn default_attention_prologue() -> String {
@@ -74,17 +69,6 @@ pub struct MinimaxM4OwnerAttnEpMoeDspark {
     #[serde(default = "default_attention_placement")]
     #[param(string, default = "owner", choices = ATTENTION_PLACEMENTS, cache_key)]
     pub attention_placement: String,
-    /// How the `dcp` exchanges are priced: `fused` (in-kernel NVLink peer
-    /// writes: measured all-gather bandwidth plus `dcp_exchange_sync_us`),
-    /// `nccl` (standalone collectives) or `none` (free, an upper bound).
-    #[serde(default = "default_dcp_exchange")]
-    #[param(string, default = "fused", choices = DCP_EXCHANGES, cache_key)]
-    pub dcp_exchange: String,
-    /// Cross-rank wait per layer (us) of the `fused` DCP exchanges;
-    /// required there, 0 for the other modes.
-    #[serde(default)]
-    #[param(default = 0.0, cache_key)]
-    pub dcp_exchange_sync_us: f64,
     /// The MSA2 attention prologue, as the TP tag (`fused` | `separate`).
     #[serde(default = "default_attention_prologue")]
     #[param(string, default = "fused", choices = ATTENTION_PROLOGUES, cache_key)]
@@ -183,7 +167,7 @@ impl MinimaxM4OwnerAttnEpMoeDspark {
             fused_rs_min_rows: u32::MAX,
             attention_prologue: AttentionPrologue::parse(&self.attention_prologue)?,
             indexer_split: IndexerSplit::Replicated,
-            attention: AttentionPlacement::parse(&self.attention_placement, &self.dcp_exchange, self.dcp_exchange_sync_us)?,
+            attention: AttentionPlacement::parse(&self.attention_placement)?,
             draft_nccl_all_reduce: self.draft_nccl_all_reduce,
             expert_placement: expert_placement(self.num_redundant_experts, self.force_load_balance),
             backends: Default::default(),

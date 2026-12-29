@@ -6,7 +6,7 @@
 //! post_norm (the same for the attention output) also runs in this sublayer's rank region: each group goes on to it without waiting for
 //! the others. An MoE layer's post_norm is part of the MoE launch (see `ffn`).
 
-use crate::config::{index_key_bytes, AttentionPlacement, AttentionPrologue, DcpExchange, IndexerSplit};
+use crate::config::{index_key_bytes, AttentionPlacement, AttentionPrologue, IndexerSplit};
 use kernel::bridge::DType;
 use kernel::kernels::{FixedCollectiveOp, FusedBlockIndexerDecodeSpec};
 use kernel::{BackendDefaults, Dim};
@@ -74,7 +74,7 @@ impl Msa2AttentionBlock {
             AttentionPlacement::HeadParallel => false,
             // A projection group of one rank has no heads to split.
             AttentionPlacement::ContextParallel => deployment.tensor_parallel_size > 1,
-            AttentionPlacement::RequestOwned | AttentionPlacement::DecodeContextParallel { .. } => true,
+            AttentionPlacement::RequestOwned | AttentionPlacement::DecodeContextParallel => true,
         };
         Msa2AttentionBlock {
             cache: SharedKvGeometry { head_dim, rope_dim: model.qk_rope_head_dim, value_dim: value_dim.clone(), page_tokens: model.sparse_block_size },
@@ -107,7 +107,7 @@ impl Msa2AttentionBlock {
         match self.deployment.parallel.attention {
             AttentionPlacement::HeadParallel => self.per_group(streams, |stream| self.head_parallel(stream)),
             AttentionPlacement::RequestOwned => self.per_group(streams, |stream| self.request_owned(stream)),
-            AttentionPlacement::DecodeContextParallel { exchange } => self.per_group(streams, |stream| self.decode_context_parallel(stream, exchange)),
+            AttentionPlacement::DecodeContextParallel => self.per_group(streams, |stream| self.decode_context_parallel(stream)),
             AttentionPlacement::ContextParallel => self.context_parallel(streams),
         }
     }
@@ -322,7 +322,7 @@ impl Msa2AttentionBlock {
     /// Each rank stores 1/tp of each request's blocks. It scores its own blocks and picks candidates; after these are merged into the
     /// global top-k it attends only to its own blocks among them. The partial outputs (numerator and log-sum-exp) then go back by head
     /// and are combined.
-    fn decode_context_parallel(&self, stream: GroupStream, exchange: DcpExchange) -> Tensor {
+    fn decode_context_parallel(&self, stream: GroupStream) -> Tensor {
         let Projections::Split { query: query_projection, cache_and_index } = self.projections else { panic!("DCP has split projections") };
         let deployment = &self.deployment;
         let ranks = deployment.tensor_parallel_size;
@@ -340,10 +340,10 @@ impl Msa2AttentionBlock {
         let cache_row_bytes = self.indexer.heads * key_bytes + self.cache.head_dim.get() + key_bytes;
         let new_keys = self.with_width(projected, "new_kv_and_index", SHARD_ROWS, cache_row_bytes, DType::Fp8E4m3,
             Approximation::Undefined("stands for the NVFP4 index queries, the FP8 K/V row and the NVFP4 index key of this rank's rows; the buffer that holds them is not recorded"));
-        self.exchange("kv_index_all_gather", new_keys, FixedCollectiveOp::AllGather, exchange);
+        self.direct_write_all_gather("kv_index_all_gather", new_keys);
         let query_rows = self.with_width(own_query, "query_rows", RowCountSource::PaddedTokens, (heads.clone() * self.cache.head_dim.clone()).get(), DType::Fp8E4m3,
             Approximation::PriceOnly("this rank's query heads on all rows, which the prologue is priced on as all heads on its own rows"));
-        let gathered_query = self.exchange("q_all_gather", query_rows, FixedCollectiveOp::AllGather, exchange);
+        let gathered_query = self.direct_write_all_gather("q_all_gather", query_rows);
         let all_heads = self.with_width(gathered_query, "all_heads", RowCountSource::PaddedTokens, self.deployment.model.num_attention_heads * self.cache.head_dim.get(), DType::Fp8E4m3,
             Approximation::PriceOnly("the exchange before records what one rank sends; this is what it receives from all of them"));
         let local_blocks = dsl::on_batch(LOCAL_CONTEXTS, || {
@@ -354,7 +354,7 @@ impl Msa2AttentionBlock {
         // One candidate: a 4-byte score and a 4-byte block number.
         let candidates = self.with_width(local_blocks, "candidates", RowCountSource::PaddedTokens, self.indexer.selected_blocks * 2, DType::Fp32,
             Approximation::PriceOnly("the indexer writes the score next to each block id; its recorded output has only the ids"));
-        let candidates = self.exchange("candidate_all_gather", candidates, FixedCollectiveOp::AllGather, exchange);
+        let candidates = self.direct_write_all_gather("candidate_all_gather", candidates);
         let max_candidates = self.indexer.max_context.div_ceil(self.indexer.block_tokens);
         let blocks = sparse::merge_topk("candidate_merge", candidates, MERGED_CANDIDATES, max_candidates, &self.indexer);
         let attended = dsl::on_batch(ATTENDED_CONTEXTS, || self.attend(all_heads, blocks));
@@ -362,7 +362,8 @@ impl Msa2AttentionBlock {
         let partial_bytes = (heads.clone() * (self.cache.value_dim.clone() * 2_u32 + DType::Fp32.size_bytes())).get();
         let partial = self.with_width(attended, "partial_output", RowCountSource::PaddedTokens, partial_bytes, DType::Fp8E4m3,
             Approximation::Undefined("stands for one rank's heads of the partial output, bf16, and their fp32 log-sum-exp; the attention records only its FP8 output"));
-        let received = self.exchange("partial_all_to_all", partial, FixedCollectiveOp::AllToAll, exchange);
+        // NCCL: no all-to-all by direct writes is measured, and the measured reduce-scatter also sums.
+        let received = op::fixed_collective("partial_all_to_all", FixedCollectiveOp::AllToAll, &[partial], MessageRows::ThisBatch, self.group(), vec![])[0];
         let received = self.with_width(received, "partials_of_all_ranks", RowCountSource::PaddedTokens, ranks * partial_bytes, DType::Fp8E4m3,
             Approximation::PriceOnly("the exchange before records what one rank sends; this is what it receives from all of them"));
         // L1 has no config this wide for the combine kernel: it is priced in units the size of one index-key state read or write.
@@ -371,17 +372,8 @@ impl Msa2AttentionBlock {
         self.project_output_and_scatter(combined)
     }
 
-    /// One exchange across ranks.
-    fn exchange(&self, name: &str, sent: Tensor, operation: FixedCollectiveOp, exchange: DcpExchange) -> Tensor {
-        // A layer's four exchanges share the measured cross-rank wait equally.
-        const EXCHANGES: f32 = 4.0;
-        let nccl = || op::fixed_collective(name, operation, &[sent], MessageRows::ThisBatch, self.group(), vec![])[0];
-        match exchange {
-            DcpExchange::Fused { sync_ns } => op::in_kernel_exchange(name, sent, self.deployment.hidden.clone(), sync_ns as f32 * 1e-6 / EXCHANGES, &self.deployment.row_group),
-            DcpExchange::Nccl => nccl(),
-            // Ablation: the exchange takes no time, but its message size is still logged.
-            DcpExchange::Off => dsl::when(&has_rows(RowCountSource::PaddedTokens).negated(), nccl),
-        }
+    fn direct_write_all_gather(&self, name: &str, sent: Tensor) -> Tensor {
+        op::direct_write_all_gather(name, sent, self.deployment.hidden.clone(), &self.deployment.row_group)
     }
 
     fn with_width(&self, input: Tensor, name: &str, rows: RowCountSource, width: u32, dtype: DType, approximation: Approximation) -> Tensor {

@@ -31,8 +31,6 @@ pools:
     - arch:
         attention_placement: owner
         attention_prologue: fused
-        dcp_exchange: fused
-        dcp_exchange_sync_us: 0.0
         dp_size: 2
         draft_nccl_all_reduce: true
         draft_tokens: 0

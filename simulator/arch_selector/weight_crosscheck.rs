@@ -599,7 +599,7 @@ fn minimax_m4_dspark_archs_read_their_layout() {
         ),
         (
             json!({"type": owner, "model_config": m4, "tp_size": 8, "draft_tokens": 1,
-                   "attention_placement": "dcp", "dcp_exchange": "none",
+                   "attention_placement": "dcp",
                    "attention_prologue": "separate"}),
             2048,
         ),

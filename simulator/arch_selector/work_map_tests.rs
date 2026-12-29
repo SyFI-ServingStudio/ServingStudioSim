@@ -242,7 +242,7 @@ fn minimax_m4_owner_dspark_calls_have_locations() {
 #[test]
 fn minimax_m4_document_context_parallel_calls_have_locations() {
     assert_minimax_m4("minimax_m4_separate_prologue", "owner_attn_ep_moe_dspark",
-        json!({"draft_tokens": 7, "attention_placement": "dcp", "attention_prologue": "separate", "dcp_exchange_sync_us": 20.34}));
+        json!({"draft_tokens": 7, "attention_placement": "dcp", "attention_prologue": "separate"}));
 }
 
 #[test]

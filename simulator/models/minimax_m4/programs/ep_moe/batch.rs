@@ -162,7 +162,7 @@ impl BatchRules {
         let draft_context = context_in_window(&batch, self.draft_window);
         // A short append runs as decode: it takes k + 1 row positions like a decode request, so its context is at least that long.
         let (prefills, short_appends) = split_short_appends(&batch.prefill_chunk_pairs);
-        let decode_context_parallel = matches!(self.parallel.attention, AttentionPlacement::DecodeContextParallel { .. });
+        let decode_context_parallel = matches!(self.parallel.attention, AttentionPlacement::DecodeContextParallel);
         if decode_context_parallel && !prefills.is_empty() {
             return Err("decode context parallelism runs decode rows only, got a prefill chunk".into());
         }
@@ -198,7 +198,7 @@ impl BatchRules {
             .with_row_count(name(SAMPLED_REQUESTS), sampled_requests);
         match self.parallel.attention {
             AttentionPlacement::HeadParallel => self.with_indexer_slice(batch),
-            AttentionPlacement::DecodeContextParallel { .. } => self.with_context_shards(batch),
+            AttentionPlacement::DecodeContextParallel => self.with_context_shards(batch),
             AttentionPlacement::RequestOwned | AttentionPlacement::ContextParallel => batch,
         }
     }

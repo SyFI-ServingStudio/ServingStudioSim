@@ -27,8 +27,6 @@ pools:
     - arch:
         attention_placement: dcp
         attention_prologue: separate
-        dcp_exchange: fused
-        dcp_exchange_sync_us: 20.34
         dp_size: 1
         draft_tokens: 7
         expert_popularity_file: model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json

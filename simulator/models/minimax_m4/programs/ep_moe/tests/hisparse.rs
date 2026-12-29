@@ -60,7 +60,7 @@ fn rejects_bad_configs() {
         HisparseConfig { exposed_io_fraction: 1.5, ..config() },
     ];
     let deployments = configs.into_iter().map(|config| (data_parallel.clone(), config))
-        .chain([(decode_context_parallel(DcpExchange::Nccl), config()), (context_parallel(8), config())]);
+        .chain([(decode_context_parallel(), config()), (context_parallel(8), config())]);
     for (parallel, config) in deployments {
         let built = build("m4".into(), &model, &draft, parallel, &demand, Some(config.clone()), LayerFolding::AllIdentical, &bridge);
         assert!(built.is_err(), "{config:?}");

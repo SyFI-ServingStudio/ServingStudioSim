@@ -4569,12 +4569,11 @@
    },
    "presets": ["minimax_m4_study/decode_official/agentx_tp7_batch_k7.yaml", "minimax_m4_study/decode_official/v31_tp7_batch_k7.yaml"]
   },
-  "minimax_m4_owner_attn_ep_moe_dspark: attention_placement=dcp attention_prologue=separate dcp_exchange_sync_us=20.34": {
+  "minimax_m4_owner_attn_ep_moe_dspark: attention_placement=dcp attention_prologue=separate": {
    "gpu": "NVIDIA B300",
    "arch": {
     "attention_placement": "dcp",
     "attention_prologue": "separate",
-    "dcp_exchange_sync_us": 20.34,
     "expert_popularity_file": "model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json",
     "fp8": true,
     "model_config": "model/config/minimax_m4.json",

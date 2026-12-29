@@ -45,7 +45,7 @@ impl Deployment {
         let group_budget = match parallel.attention {
             AttentionPlacement::ContextParallel => parallel.max_step_rows().div_ceil(data_parallel_size),
             AttentionPlacement::RequestOwned => parallel.max_step_rows() * tensor_parallel_size,
-            AttentionPlacement::HeadParallel | AttentionPlacement::DecodeContextParallel { .. } => parallel.max_step_rows(),
+            AttentionPlacement::HeadParallel | AttentionPlacement::DecodeContextParallel => parallel.max_step_rows(),
         };
         let max_total_tokens = group_budget.next_multiple_of(tensor_parallel_size);
         Deployment {
@@ -76,7 +76,7 @@ impl Deployment {
     /// How the residual stream is spread over the group's ranks: split evenly, or each rank with its own requests or range.
     pub fn rows_per_rank(&self) -> RowsPerRank {
         match self.parallel.attention {
-            AttentionPlacement::HeadParallel | AttentionPlacement::DecodeContextParallel { .. } => RowsPerRank::Even(SHARD_ROWS),
+            AttentionPlacement::HeadParallel | AttentionPlacement::DecodeContextParallel => RowsPerRank::Even(SHARD_ROWS),
             AttentionPlacement::RequestOwned | AttentionPlacement::ContextParallel => RowsPerRank::RankBatches(RowCountSource::PaddedTokens),
         }
     }

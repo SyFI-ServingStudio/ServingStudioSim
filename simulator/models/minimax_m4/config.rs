@@ -350,49 +350,6 @@ impl IndexerSplit {
     }
 }
 
-/// How the DCP exchanges are priced.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DcpExchange {
-    /// In-kernel NVLink peer writes: bytes at the one-shot NVLink all-gather
-    /// rate plus `sync_ns` of cross-rank waits per layer.
-    Fused { sync_ns: u32 },
-    /// Four standalone NCCL collectives.
-    Nccl,
-    /// Free exchanges (upper bound).
-    Off,
-}
-
-impl DcpExchange {
-    /// `dcp_exchange` (`fused` | `nccl` | `none`) with its
-    /// `dcp_exchange_sync_us`: positive for `fused`, 0 otherwise.
-    pub fn parse(mode: &str, sync_us: f64) -> Result<Self> {
-        Ok(match mode {
-            "fused" => {
-                ensure!(
-                    sync_us.is_finite() && sync_us > 0.0,
-                    "fused DCP exchanges need dcp_exchange_sync_us > 0 (the measured per-layer \
-                     cross-rank wait), got {sync_us}"
-                );
-                Self::Fused {
-                    sync_ns: (sync_us * 1e3).round() as u32,
-                }
-            }
-            "nccl" | "none" => {
-                ensure!(
-                    sync_us == 0.0,
-                    "dcp_exchange_sync_us applies to fused exchanges only"
-                );
-                if mode == "nccl" {
-                    Self::Nccl
-                } else {
-                    Self::Off
-                }
-            }
-            other => bail!("dcp_exchange must be fused, nccl or none, got {other:?}"),
-        })
-    }
-}
-
 /// Where a request's attention state lives and which ranks run its attention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttentionPlacement {
@@ -407,7 +364,12 @@ pub enum AttentionPlacement {
     /// sharded by selection block over the `tp` ranks, which score, select
     /// and attend their own blocks and exchange candidates and partial
     /// outputs.
-    DecodeContextParallel { exchange: DcpExchange },
+    ///
+    /// A hypothetical layout, priced too slow: MiniMax's DCP8 kernel fuses
+    /// one request's whole attention half in one launch and none was found
+    /// for a batch, so every compute step and exchange here is a launch of
+    /// its own.
+    DecodeContextParallel,
     /// Prefill only, one attention group over every rank: each chunk's rows
     /// split into contiguous segments, one per rank, and the KV and index
     /// cache replicated on all of them.
@@ -415,15 +377,12 @@ pub enum AttentionPlacement {
 }
 
 impl AttentionPlacement {
-    /// The owner tag's `attention_placement`, with the DCP exchange keys
-    /// (`dcp_exchange`, `dcp_exchange_sync_us`; checked for `dcp` only).
-    pub fn parse(s: &str, dcp_exchange: &str, dcp_exchange_sync_us: f64) -> Result<Self> {
+    /// The owner tag's `attention_placement`.
+    pub fn parse(s: &str) -> Result<Self> {
         match s {
             "owner" => Ok(Self::RequestOwned),
-            "dcp" => Ok(Self::DecodeContextParallel {
-                exchange: DcpExchange::parse(dcp_exchange, dcp_exchange_sync_us)?,
-            }),
-            other => anyhow::bail!("attention_placement must be owner or dcp, got {other:?}"),
+            "dcp" => Ok(Self::DecodeContextParallel),
+            other => bail!("attention_placement must be owner or dcp, got {other:?}"),
         }
     }
 }
@@ -485,7 +444,7 @@ impl MinimaxM4Parallel {
     /// TP group.
     pub fn attn_dp_groups(&self) -> u16 {
         match self.attention {
-            AttentionPlacement::HeadParallel | AttentionPlacement::DecodeContextParallel { .. } => {
+            AttentionPlacement::HeadParallel | AttentionPlacement::DecodeContextParallel => {
                 self.dp_size
             }
             AttentionPlacement::RequestOwned => self.ep_size(),
@@ -496,7 +455,7 @@ impl MinimaxM4Parallel {
     /// Ranks one request's attention state is placed on.
     pub fn attn_shards(&self) -> u16 {
         match self.attention {
-            AttentionPlacement::HeadParallel | AttentionPlacement::DecodeContextParallel { .. } => {
+            AttentionPlacement::HeadParallel | AttentionPlacement::DecodeContextParallel => {
                 self.tp_size
             }
             AttentionPlacement::RequestOwned => 1,
@@ -516,7 +475,7 @@ impl MinimaxM4Parallel {
                 PrefixRedistribution::TierReads
             }
             AttentionPlacement::HeadParallel
-            | AttentionPlacement::DecodeContextParallel { .. }
+            | AttentionPlacement::DecodeContextParallel
             | AttentionPlacement::RequestOwned => PrefixRedistribution::None,
         }
     }

@@ -5,7 +5,7 @@ use contract::kv_layout::PartStorage;
 use model_testing::test_support::{assert_same_work, call_configs, call_inputs, call_ran, median_eval_us, median_us, repository_root, Evaluated};
 use serde_json::{json, Value};
 
-use crate::config::{expert_placement, DcpExchange};
+use crate::config::expert_placement;
 use crate::programs::official::{self, config::{OfficialStack, Plan}};
 use crate::programs::pipeline;
 use language::compile::listing;
@@ -27,8 +27,8 @@ fn context_parallel(tp: u16) -> MinimaxM4Parallel {
     MinimaxM4Parallel { attention: AttentionPlacement::ContextParallel, ..report(tp, 8 / tp, 0) }
 }
 
-fn decode_context_parallel(exchange: DcpExchange) -> MinimaxM4Parallel {
-    MinimaxM4Parallel { attention: AttentionPlacement::DecodeContextParallel { exchange }, attention_prologue: AttentionPrologue::Separate, ..report(8, 1, 7) }
+fn decode_context_parallel() -> MinimaxM4Parallel {
+    MinimaxM4Parallel { attention: AttentionPlacement::DecodeContextParallel, attention_prologue: AttentionPrologue::Separate, ..report(8, 1, 7) }
 }
 
 fn separate(parallel: MinimaxM4Parallel) -> MinimaxM4Parallel {
@@ -93,14 +93,12 @@ fn owner_kv_layout_places_each_request_on_one_rank() {
 #[test]
 fn dcp_needs_one_group_and_the_separate_prologue() {
     let (m, d) = (load_target(), load_draft());
-    let dcp = |tp_size, dp_size| MinimaxM4Parallel { tp_size, dp_size, ..decode_context_parallel(DcpExchange::Fused { sync_ns: 20_340 }) };
+    let dcp = |tp_size, dp_size| MinimaxM4Parallel { tp_size, dp_size, ..decode_context_parallel() };
     let fused = MinimaxM4Parallel { attention_prologue: AttentionPrologue::Fused, ..dcp(8, 1) };
     for p in [fused, dcp(4, 2), dcp(1, 1)] {
         assert!(build("x".into(), &m, &d, p, &demand(&m), None, LayerFolding::AllIdentical, &PerfApiBridge::structure_only().answering_misses()).is_err());
     }
-    assert!(AttentionPlacement::parse("dcp", "fused", 0.0).is_err());
-    assert!(AttentionPlacement::parse("ring", "fused", 1.0).is_err());
-    assert_eq!(AttentionPlacement::parse("owner", "fused", 0.0).unwrap(), AttentionPlacement::RequestOwned);
+    assert!(AttentionPlacement::parse("ring").is_err());
 }
 
 // ───────────────────────── Exchanges and splits ─────────────────────────
@@ -246,39 +244,28 @@ fn tp8_rows_indexer_split_scores_a_slice_and_gathers_block_ids() {
     assert!(SpeculativeUnifiedModel::cost_log_manifest(&one_rank).slots.iter().all(|slot| !slot.name.contains("indexer_select_ag")));
 }
 
-/// Decode context parallelism: NCCL and none price the bytes of each exchange, fused the one-shot all-gather at the byte-equivalent BF16
-/// hidden rows per rank plus a measured wait.
+/// The all-gathers are sized in measured rows of 7168 BF16 columns that hold the bytes, the all-to-all in bytes.
 #[test]
-fn exchange_pricing_modes_size_each_exchange() {
+fn decode_context_parallel_sizes_each_exchange() {
     let input = speculative_input(&[Group { prefills: vec![], decodes: vec![(65_536, 8); 8] }], 7);
-    let evaluate = |exchange| evaluate_speculative(&build_structure(decode_context_parallel(exchange)), &input);
-    // Own rows x (16 index heads x 72 + 256 + 72); all rows x 16 heads x 256; all rows x 128 x 8; all rows x 16 x (2 x 192 + 4).
-    let exchanges = [("kv_index_all_gather", 8 * (16 * 72 + 256 + 72)), ("q_all_gather", 64 * 16 * 256), ("candidate_all_gather", 64 * 128 * 8), ("partial_all_to_all", 64 * 16 * (2 * 192 + 4))];
-    let [nccl, off, fused] = [DcpExchange::Nccl, DcpExchange::Off, DcpExchange::Fused { sync_ns: 20_340 }].map(evaluate);
-    for (call, bytes) in exchanges {
-        assert_every_layer_group(&nccl, call, "bytes_per_peer", &[bytes]);
-        // Off keeps the size on record and never runs the exchange.
-        assert!(!call_ran(&off, call));
-        let sizes: Vec<&Value> = off.tree.slots.iter().zip(&off.inputs).filter(|(slot, _)| slot.name == format!("m4.{call}")).map(|(_, input)| &input["bytes_per_peer"]).collect();
-        assert!(!sizes.is_empty() && sizes.iter().all(|&size| *size == bytes), "{call}: {sizes:?}");
+    let evaluated = evaluate_speculative(&build_structure(decode_context_parallel()), &input);
+    // Own rows x (16 index heads x 72 + 256 + 72); all rows x 16 heads x 256; all rows x 128 x 8.
+    let gathers = [("kv_index_all_gather", 8 * (16 * 72 + 256 + 72)), ("q_all_gather", 64 * 16 * 256), ("candidate_all_gather", 64 * 128 * 8)];
+    for (call, bytes) in gathers {
+        let rows = u32::div_ceil(bytes, 2 * 7168);
+        assert!(call_inputs(&evaluated, call, "per_rank_tokens").iter().all(|ranks| *ranks == json!(vec![rows; 8])), "{call}");
     }
-    // Rows of 7168 BF16 columns: 11840, 262144, 65536 and 397312 B over 14336, rounded up.
-    for ((call, _), rows) in exchanges.into_iter().zip([1, 19, 5, 28]) {
-        assert!(call_inputs(&fused, call, "per_rank_tokens").iter().all(|ranks| *ranks == json!(vec![rows; 8])), "{call}");
-    }
-    // Without a profile.db only the waits take time: 20.34 us in each of the 68 layers.
-    let waits = fused.total.m.time_ms - nccl.total.m.time_ms;
-    assert!((waits - 68.0 * 0.020_34).abs() < 1e-4, "{waits}");
+    assert_every_layer_group(&evaluated, "partial_all_to_all", "bytes_per_peer", &[64 * 16 * (2 * 192 + 4)]);
     // The merge of a row reads 8 ranks x 16 heads x 388 B and writes 16 heads x 192 B. It is priced on a copy of 1024 B in, 1024 B out.
-    assert_eq!(call_configs(&nccl.tree, "combine", &["input_bytes_per_token", "output_bytes_per_token"]), json!([[1024, 1024]]));
-    assert_every_layer_group(&nccl, "combine", "num_tokens", &[64 * (8 * 16 * 388 + 16 * 192) / 2048]);
+    assert_eq!(call_configs(&evaluated.tree, "combine", &["input_bytes_per_token", "output_bytes_per_token"]), json!([[1024, 1024]]));
+    assert_every_layer_group(&evaluated, "combine", "num_tokens", &[64 * (8 * 16 * 388 + 16 * 192) / 2048]);
 }
 
 /// 262144 tokens = 16384 blocks, 2048 per rank, and 640 tokens = 40 blocks, 5 per rank.
 #[test]
 fn dcp_kernels_see_one_ranks_share_of_each_context() {
     let input = speculative_input(&[Group { prefills: vec![], decodes: vec![(262_144, 8), (640, 8)] }], 7);
-    let evaluated = evaluate_speculative(&build_structure(decode_context_parallel(DcpExchange::Nccl)), &input);
+    let evaluated = evaluate_speculative(&build_structure(decode_context_parallel()), &input);
     // The merge sees 8 lists of min(2048, 128) candidates.
     assert_every_layer_group(&evaluated, "candidate_merge", "num_rows", &[16]);
     assert_every_layer_group(&evaluated, "candidate_merge", "row_len", &[1024]);
@@ -343,7 +330,7 @@ fn rejects_bad_inputs_and_deployments() {
     for (index, input) in inputs.iter().enumerate() {
         assert!(SpeculativeUnifiedModel::check_input(&model, input).is_err(), "input {index}");
     }
-    let model = build_model("dcp8", &decode_context_parallel(DcpExchange::Nccl), LayerFolding::AllIdentical, &bridge);
+    let model = build_model("dcp8", &decode_context_parallel(), LayerFolding::AllIdentical, &bridge);
     let prefill = bad(Group { prefills: vec![(0, 9)], decodes: vec![] });
     assert!(SpeculativeUnifiedModel::check_input(&model, &prefill).is_err());
 
@@ -354,8 +341,8 @@ fn rejects_bad_inputs_and_deployments() {
         report(1, 5, 7),
         owner(1, 8, 7),
         MinimaxM4Parallel { indexer_split: IndexerSplit::Rows, ..owner(8, 1, 7) },
-        MinimaxM4Parallel { dp_size: 2, tp_size: 4, ..decode_context_parallel(DcpExchange::Nccl) },
-        MinimaxM4Parallel { attention_prologue: AttentionPrologue::Fused, ..decode_context_parallel(DcpExchange::Nccl) },
+        MinimaxM4Parallel { dp_size: 2, tp_size: 4, ..decode_context_parallel() },
+        MinimaxM4Parallel { attention_prologue: AttentionPrologue::Fused, ..decode_context_parallel() },
         MinimaxM4Parallel { draft_tokens: 7, ..context_parallel(8) },
         MinimaxM4Parallel { expert_placement: expert_placement(32, false), ..report(1, 64, 7) },
     ];
@@ -385,7 +372,7 @@ fn evaluation_time() {
         ("dec_dp8", report(1, 8, 7), decode(8)),
         ("dec_ep64_r64", MinimaxM4Parallel { expert_placement: expert_placement(64, false), ..report(1, 64, 7) }, decode(8)),
         ("dec_owner_g8", owner(8, 1, 7), decode(8)),
-        ("dec_dcp8", decode_context_parallel(DcpExchange::Fused { sync_ns: 20_340 }), decode(64)),
+        ("dec_dcp8", decode_context_parallel(), decode(64)),
     ];
     for (name, parallel, group) in speculative {
         let input = speculative_input(&groups_of(&[group], parallel.attn_dp_groups()), 7);

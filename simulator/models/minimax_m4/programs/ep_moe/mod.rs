@@ -86,7 +86,7 @@ fn backend_defaults(parallel: &MinimaxM4Parallel, samples: bool) -> BackendDefau
     if parallel.attention_prologue == AttentionPrologue::Separate {
         defaults = defaults.call("index_key_compress_decode", &backends.indexer_elementwise);
     }
-    if matches!(parallel.attention, AttentionPlacement::DecodeContextParallel { .. }) {
+    if matches!(parallel.attention, AttentionPlacement::DecodeContextParallel) {
         defaults = defaults.call("combine", &backends.indexer_elementwise);
     }
     defaults
@@ -117,7 +117,7 @@ pub(super) fn build_layers(name: String, model: &MinimaxM4ModelCfg, draft_config
     let invalid = |reason| BuildError::InvalidProgram { program: name.clone(), reason };
     check_deployment(model, draft_config, &parallel, demand).map_err(invalid)?;
     let drafting = parallel.draft_tokens > 0;
-    let decode_context_parallel = matches!(parallel.attention, AttentionPlacement::DecodeContextParallel { .. });
+    let decode_context_parallel = matches!(parallel.attention, AttentionPlacement::DecodeContextParallel);
     let mut kv_cache_layout = kv_cache_layout_placed(model, draft_config, parallel.attn_shards(), decode_context_parallel);
     if !drafting {
         kv_cache_layout.parts.retain(|part| part.model != ModelRole::Draft);
@@ -178,7 +178,7 @@ fn check_deployment(model: &MinimaxM4ModelCfg, draft: &DsparkConfig, parallel: &
         AttentionPlacement::HeadParallel => {}
         AttentionPlacement::RequestOwned if tp < 2 => return Err(format!("owner attention shards W_q / W_o over a projection group of >= 2 ranks, got tp {tp}")),
         AttentionPlacement::RequestOwned => {}
-        AttentionPlacement::DecodeContextParallel { .. } => {
+        AttentionPlacement::DecodeContextParallel => {
             if dp != 1 || tp < 2 {
                 return Err(format!("decode context parallelism shards attention over one group of >= 2 ranks, got tp {tp} x dp {dp}"));
             }

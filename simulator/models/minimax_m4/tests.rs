@@ -11,7 +11,7 @@ use kernel::routing::RoutingDistribution;
 use model_testing::test_support::{config_file, repository_root, tree_from, Evaluated};
 
 use crate::config::{
-    expert_placement, index_key_bytes, nvfp4_expert_bytes, AttentionPlacement, AttentionPrologue, DcpExchange, IndexerSplit, MinimaxM4Backends, MinimaxM4ModelCfg,
+    expert_placement, index_key_bytes, nvfp4_expert_bytes, AttentionPlacement, AttentionPrologue, IndexerSplit, MinimaxM4Backends, MinimaxM4ModelCfg,
     MinimaxM4Parallel,
 };
 
@@ -116,19 +116,6 @@ fn expert_placement_follows_the_dsv41_keys() {
         expert_placement(64, true),
         SlotPlacement::ForcedBalance { num_redundant: 64 }
     );
-}
-
-#[test]
-fn exchange_modes_parse_and_fused_needs_its_wait() {
-    assert_eq!(
-        DcpExchange::parse("fused", 26.5).unwrap(),
-        DcpExchange::Fused { sync_ns: 26_500 }
-    );
-    assert_eq!(DcpExchange::parse("nccl", 0.0).unwrap(), DcpExchange::Nccl);
-    assert_eq!(DcpExchange::parse("none", 0.0).unwrap(), DcpExchange::Off);
-    assert!(DcpExchange::parse("fused", 0.0).is_err());
-    assert!(DcpExchange::parse("nccl", 3.0).is_err());
-    assert!(DcpExchange::parse("ring", 0.0).is_err());
 }
 
 #[test]
