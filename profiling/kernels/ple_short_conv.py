@@ -1,6 +1,6 @@
 """PLE dilated depthwise short convolution with state update.
 
-Source: alignment fork, ``vllm/models/qwen4_exp/nvidia/ops/ple.py`` ``ple_conv``
+Source: alignment fork, ``vllm/models/qwen4_exp/common/ops/ple.py`` ``ple_conv``
 (called from ``ple_layer.py`` ``_short_conv`` -> ``_short_conv_dilated_dispatch``,
 an eager break under piecewise graphs). One call is ``_ple_conv_kernel``,
 grid ``(tokens, ceil(channels / 512))``, plus, in ``spec`` and ``prefill``

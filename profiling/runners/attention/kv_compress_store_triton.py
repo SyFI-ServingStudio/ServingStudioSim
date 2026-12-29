@@ -217,13 +217,17 @@ def profile_kv_compress_store_triton(
         from vllm.models.deepseek_v4.common.ops.fused_compress_quant_cache import (
             compress_norm_rope_store_triton,
         )
-        from vllm.models.deepseek_v4.common.ops.save_partial_states import save_partial_states
+        from vllm.models.deepseek_v4.common.ops.save_partial_states import (
+            _SAVE_PARTIAL_STATES_KERNEL,
+        )
 
         operands = _build_operands(torch, shape, torch.device("cuda", torch.cuda.current_device()))
-        _check_output(torch, save_partial_states, compress_norm_rope_store_triton, operands, shape)
+        _check_output(
+            torch, _SAVE_PARTIAL_STATES_KERNEL, compress_norm_rope_store_triton, operands, shape
+        )
 
         def run() -> None:
-            _launch(save_partial_states, compress_norm_rope_store_triton, operands, shape)
+            _launch(_SAVE_PARTIAL_STATES_KERNEL, compress_norm_rope_store_triton, operands, shape)
 
         time_ms = Timer.cupti(run, kernel_name=None)
         energy_j = Energy.perf(run, per_iter_time_ms=time_ms)
