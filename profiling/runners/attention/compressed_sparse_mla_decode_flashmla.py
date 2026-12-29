@@ -256,7 +256,7 @@ def _capture(
     with torch.cuda.graph(graph):
         graph_output, graph_lse = run()
     torch.cuda.synchronize()
-    return graph, graph_output, graph_lse
+    return graph, graph_output, graph_lse, scheduler
 
 
 def _check_output(torch: Any, graph: Any, operands: _Operands, lse: Any, shape: _Shape) -> None:
@@ -334,7 +334,9 @@ def profile_compressed_sparse_mla_decode_flashmla(
     try:
         device = torch.device("cuda", torch.cuda.current_device())
         operands = _prepare(torch, shape, device)
-        graph, _output, lse = _capture(
+        # The graph reads the scheduler's tensors at every replay; dropping the
+        # object would let a later allocation overwrite them.
+        graph, _output, lse, _scheduler = _capture(
             torch, flash_mla_with_kvcache, get_mla_metadata, operands, shape
         )
         _check_output(torch, graph, operands, lse, shape)
