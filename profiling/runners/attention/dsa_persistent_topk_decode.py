@@ -481,8 +481,8 @@ def native_time_and_energy(
 ) -> tuple[float, float]:
     """Mean kernel time (ms) and energy (J) of the op over ``SCORE_SETS`` score sets.
 
-    Each set is ``operands`` with scores drawn from its own seed, and is launched
-    once. As many sets as fit ``_SCORE_SET_BYTES`` are filled at a time.
+    Each set is ``operands`` with scores drawn from its own seed, and all are launched
+    equally often. As many sets as fit ``_SCORE_SET_BYTES`` are filled at a time.
     """
     rows, stride = operands.logits_backing.shape
     at_once = max(1, min(SCORE_SETS, _SCORE_SET_BYTES // (4 * rows * stride)))
@@ -506,8 +506,7 @@ def native_time_and_energy(
             return native_call(op, next(turn), top_k=top_k, max_seq_len=max_seq_len)
 
         torch.cuda.synchronize()
-        # Exactly one launch of each set in the formal capture.
-        mean_ms = Timer.cupti(next_set, warmup=5, min_rep=len(sets), max_rep=len(sets))
+        mean_ms = Timer.cupti(next_set, warmup=5, cycle=len(sets))
         total_ms += mean_ms * len(sets)
         if first == 0:
             energy_j = Energy.perf(next_set, warmup=5, per_iter_time_ms=mean_ms)

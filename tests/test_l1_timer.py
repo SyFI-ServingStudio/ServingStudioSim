@@ -177,7 +177,7 @@ def _fake_cupti_module(
     mean_ms: float = 3.0,
     per_iter_ms: list[float] | None = None,
     power_limited: bool = False,
-    full_queue_w: tuple[float, ...] = (650.0,),
+    full_queue_w: tuple[float | None, ...] = (650.0,),
 ):
     """Every window reads the same launches; ``full_queue_w`` goes window by window, and its
     last value stays."""
@@ -303,18 +303,14 @@ def test_timer_cupti_rejects_a_gpu_that_stays_starved(
     assert len(calls) == windows
 
 
-def test_timer_cupti_full_budget_count_honours_the_launch_bounds(
-    monkeypatch: pytest.MonkeyPatch,
-):
+def test_timer_cupti_judges_no_window_it_has_no_power_for(monkeypatch: pytest.MonkeyPatch):
     calls: list[dict[str, object]] = []
-    monkeypatch.setitem(
-        sys.modules,
-        "profiling.profilers.cupti_kernel_profiler",
-        _fake_cupti_module(calls, per_iter_ms=_DRIFTING_LAUNCHES),
-    )
+    module = _fake_cupti_module(calls, full_queue_w=(None,))
+    monkeypatch.setitem(sys.modules, "profiling.profilers.cupti_kernel_profiler", module)
 
-    assert Timer.cupti(lambda: None, max_rep=200) == 3.0
-    assert calls[1]["launch_count"] == 200
+    with pytest.raises(RuntimeError, match="too short to measure"):
+        Timer.cupti(lambda: None)
+    assert len(calls) == 4
 
 
 def test_timer_cupti_does_not_clear_a_kernel_it_could_not_sample(
@@ -405,24 +401,13 @@ def test_timer_cupti_explicit_budget_skips_the_probe(monkeypatch: pytest.MonkeyP
     assert [c["min_duration_ms"] for c in calls] == [5_000]
 
 
-def test_timer_cupti_duration_count_bounds_pass_through(monkeypatch: pytest.MonkeyPatch):
+def test_timer_cupti_tells_every_window_the_cycle(monkeypatch: pytest.MonkeyPatch):
     calls: list[dict[str, object]] = []
-    monkeypatch.setitem(
-        sys.modules, "profiling.profilers.cupti_kernel_profiler", _fake_cupti_module(calls)
-    )
+    module = _fake_cupti_module(calls, per_iter_ms=_DRIFTING_LAUNCHES)
+    monkeypatch.setitem(sys.modules, "profiling.profilers.cupti_kernel_profiler", module)
 
-    assert (
-        Timer.cupti(
-            lambda: None,
-            min_duration_ms=750,
-            min_rep=50,
-            max_rep=200,
-        )
-        == 3.0
-    )
-    c = calls[0]
-    assert c["min_duration_ms"] == 750
-    assert (c["min_iter"], c["max_iter"]) == (50, 200)
+    Timer.cupti(lambda: None, cycle=32)
+    assert [call["cycle"] for call in calls] == [32, 32]
 
 
 def test_timer_cupti_can_explicitly_disable_l2_displacement(
@@ -465,7 +450,7 @@ def test_timer_rep_is_mutually_exclusive_with_time_knobs():
     with pytest.raises(ValueError, match="mutually exclusive"):
         Timer.do_bench(lambda: None, warmup=0, rep=300, min_duration_ms=1000)
     with pytest.raises(ValueError, match="mutually exclusive"):
-        Timer.cupti(lambda: None, rep=300, min_rep=5)
+        Timer.cupti(lambda: None, rep=300, cycle=2)
     with pytest.raises(ValueError, match="mutually exclusive"):
         Timer.cupti(lambda: None, rep=300, min_duration_ms=2_000)
 
@@ -677,8 +662,9 @@ def test_cupti_duration_path_estimates_count_then_uses_one_formal_window(
     assert summary.mean_ms == 110.0
 
 
-def test_cupti_duration_path_clamps_estimated_count_to_cap(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(("cycle", "launches"), [(1, 100), (32, 128)])
+def test_cupti_duration_path_caps_the_count_at_whole_rounds(
+    monkeypatch: pytest.MonkeyPatch, cycle: int, launches: int
 ):
     from profiling.profilers import cupti_kernel_profiler as cupti
 
@@ -704,11 +690,12 @@ def test_cupti_duration_path_clamps_estimated_count_to_cap(
         min_duration_ms=2_000,
         min_iter=20,
         max_iter=100,
+        cycle=cycle,
     )
 
-    assert launch_counts == [10, 100]
-    assert summary.num_iter == 100
-    assert summary.launches_per_run == 100
+    assert launch_counts == [10, launches]
+    assert summary.num_iter == launches
+    assert summary.launches_per_run == launches
 
 
 def test_timer_cupti_rep_uses_fixed_path(monkeypatch: pytest.MonkeyPatch):
@@ -907,18 +894,6 @@ def test_a_fall_early_in_the_probe_is_drift(launches: int):
     before = max(1, launches // 8)
     assert timer._drifted([3.0] * before + [3.6] * (launches - before))
     assert not timer._drifted([3.0] * launches)
-
-
-def test_timer_cupti_max_rep_also_bounds_the_probe(monkeypatch: pytest.MonkeyPatch):
-    """``max_rep`` is a ceiling on every capture, the probe included."""
-
-    calls: list[dict[str, object]] = []
-    monkeypatch.setitem(
-        sys.modules, "profiling.profilers.cupti_kernel_profiler", _fake_cupti_module(calls)
-    )
-
-    Timer.cupti(lambda: None, max_rep=200)
-    assert calls[0]["max_iter"] == 200
 
 
 def test_default_l2_flush_reads_torch_l2_cache_size(monkeypatch: pytest.MonkeyPatch):

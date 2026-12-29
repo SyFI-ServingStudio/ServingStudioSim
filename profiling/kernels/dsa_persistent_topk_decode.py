@@ -73,7 +73,7 @@ DOC = KernelDoc(
         "vllm_fork_cuda use CUPTI kernel time with the L2 cache flushed before "
         "each call and count every launch of the call, the workspace memset and"
         " the persistent kernel. A vllm_cuda, vllm_cuda_graph or vllm_cuda_cooperative time is the "
-        "mean over 32 draws of the scores, each launched once; deep_select and flashinfer_gvr2 "
+        "mean over 32 draws of the scores, launched equally often; deep_select and flashinfer_gvr2 "
         "are timed over every launch of their call with one draw. Operand construction and "
         "the output checks run "
         "before timing."

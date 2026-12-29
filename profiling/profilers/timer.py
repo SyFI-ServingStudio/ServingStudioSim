@@ -271,8 +271,7 @@ class Timer:
         warmup: int = 0,
         rep: int | None = None,
         min_duration_ms: int | None = None,
-        min_rep: int | None = None,
-        max_rep: int | None = None,
+        cycle: int = 1,
         kernel_name: str | None = None,
         clear_l2: bool = True,
         clear_l2_bytes: int | None = None,
@@ -297,8 +296,8 @@ class Timer:
         a read-only reduction displaces L2 before every logical launch. Its size
         defaults to max(64 MiB, twice the device L2) and can be set with
         ``clear_l2_bytes``. Its CUPTI records are excluded from the returned callable time.
-        ``min_rep`` is a launch-count floor and ``max_rep`` caps the formal
-        launch count when the active-time estimate asks for more repetitions.
+        A callable that goes round ``cycle`` different inputs is launched a multiple of
+        that many times, so that each input weighs the same in the mean.
         Pass ``rep`` for the fixed-count median-of-three path instead.
         ``include_memcpy=True`` also counts copy-engine memcpy records (named
         ``memcpy_DtoD`` etc.), for a callable whose work is a ``cudaMemcpyAsync``.
@@ -319,12 +318,8 @@ class Timer:
 
         _validate_warmup("Timer.cupti", warmup)
         wait_for_full_clock()
-        if rep is not None and (
-            min_duration_ms is not None or min_rep is not None or max_rep is not None
-        ):
-            raise ValueError(
-                "Timer.cupti: rep is mutually exclusive with min_duration_ms / min_rep / max_rep"
-            )
+        if rep is not None and (min_duration_ms is not None or cycle != 1):
+            raise ValueError("Timer.cupti: rep is mutually exclusive with min_duration_ms / cycle")
         cupti = _load_cupti_module()
         duration_kwargs: dict[str, Any] = {"interval_union": True} if interval_union else {}
         if clear_l2_bytes is not None:
@@ -356,21 +351,15 @@ class Timer:
         if min_duration_ms is not None and min_duration_ms < 0:
             raise ValueError("Timer.cupti min_duration_ms must be >= 0")
 
-        iter_floor = _CUPTI_MIN_ITER if min_rep is None else min_rep
-        iter_cap = _CUPTI_MAX_ITER if max_rep is None else max_rep
-        # Never below the floor, which an explicit min_rep can raise past the default cap:
-        # `profile_kernel_for_duration` rejects max_iter < min_iter.
-        if max_rep is None:
-            iter_cap = max(iter_floor, iter_cap)
-
-        def capture_for_duration(duration_ms: int, cap: int) -> Any:
+        def capture_for_duration(duration_ms: int) -> Any:
             return cupti.profile_kernel_for_duration(
                 fn,
                 num_warmup=warmup,
                 estimate_iter=_CUPTI_ESTIMATE_ITERS,
                 min_duration_ms=duration_ms,
-                min_iter=iter_floor,
-                max_iter=cap,
+                min_iter=_CUPTI_MIN_ITER,
+                max_iter=_CUPTI_MAX_ITER,
+                cycle=cycle,
                 clear_l2_before_run=clear_l2,
                 clear_l2_between_launches=clear_l2,
                 kernel_name_contains=kernel_name,
@@ -389,8 +378,9 @@ class Timer:
                 num_warmup=warmup,
                 estimate_iter=_CUPTI_ESTIMATE_ITERS,
                 min_duration_ms=_CUPTI_MIN_DURATION_MS,
-                min_iter=iter_floor,
-                max_iter=iter_cap,
+                min_iter=_CUPTI_MIN_ITER,
+                max_iter=_CUPTI_MAX_ITER,
+                cycle=cycle,
                 launch_count=num_iter,
                 clear_l2_before_run=clear_l2,
                 clear_l2_between_launches=clear_l2,
@@ -403,6 +393,8 @@ class Timer:
                 summary = capture()
                 if not _starved(summary):
                     return summary
+            if summary.full_queue_w is None:
+                raise RuntimeError("the window was too short to measure the GPU's power")
             raise RuntimeError(
                 f"the GPU was busy {summary.busy_share:.0%} of the window in each of"
                 f" {_CUPTI_TRIES} tries; back to back these kernels would draw"
@@ -413,10 +405,10 @@ class Timer:
         if min_duration_ms is not None:
             # An explicit budget is an instruction, not a starting point.
             fixed_started_at = time.perf_counter()
-            fixed = capture_loaded(lambda: capture_for_duration(min_duration_ms, iter_cap))
+            fixed = capture_loaded(lambda: capture_for_duration(min_duration_ms))
             # Traced too, even though no verdict was made: the launch count a
             # budget actually bought is the thing you need to compare two
-            # budgets, and for a microsecond kernel it saturates at iter_cap
+            # budgets, and for a microsecond kernel it saturates at the cap
             # long before the budget is spent.
             _emit_trace(
                 {
@@ -432,7 +424,7 @@ class Timer:
             return float(fixed.mean_ms)
 
         probe_started_at = time.perf_counter()
-        probe = capture_for_duration(_CUPTI_PROBE_DURATION_MS, iter_cap)
+        probe = capture_for_duration(_CUPTI_PROBE_DURATION_MS)
         probe_wall_s = time.perf_counter() - probe_started_at
         probe_launches = probe.per_iter_ms
         drift_ratio = _drift_ratio(probe_launches)
@@ -463,7 +455,7 @@ class Timer:
         # 3.6361 -> 3.6442 ms) and a flat one not at all -- inside the +/-1%
         # throughput-regression band, and toward the sustained value rather than
         # away from it.
-        reps = _reps_from_probe(probe_launches, iter_floor, iter_cap)
+        reps = _reps_from_probe(probe_launches)
         full_started_at = time.perf_counter()
         full = capture_loaded(lambda: capture_for_count(reps))
         mean_ms = float(full.mean_ms)
@@ -473,10 +465,10 @@ class Timer:
 
 
 def _starved(summary: Any) -> bool:
-    """Whether the GPU idled so much that the kernel missed the power cap a full queue meets."""
-    if summary.full_queue_w is None:
-        return False
-    return summary.full_queue_w > _CUPTI_FULL_QUEUE_TOLERANCE * summary.power_limit_w
+    """Whether the GPU idled so much that the kernel missed the power cap a full queue meets.
+    A window too short to tell counts as one that did."""
+    watts = summary.full_queue_w
+    return watts is None or watts > _CUPTI_FULL_QUEUE_TOLERANCE * summary.power_limit_w
 
 
 def _window_trace(summary: Any) -> dict[str, Any]:
@@ -574,11 +566,7 @@ def _budget_override() -> int | None:
     return budget_ms
 
 
-def _reps_from_probe(
-    per_iter_ms: Sequence[float],
-    iter_floor: int,
-    iter_cap: int,
-) -> int:
+def _reps_from_probe(per_iter_ms: Sequence[float]) -> int:
     """Launch count covering the full budget at the probe's closing rate.
 
     Replaces the second ten-launch estimate a duration-sized capture would run:
@@ -588,7 +576,8 @@ def _reps_from_probe(
 
     tail = per_iter_ms[-max(len(per_iter_ms) // 4, 1) :]
     rate_ms = median(tail)
-    return min(iter_cap, max(iter_floor, iters_for_duration(_CUPTI_MIN_DURATION_MS, rate_ms)))
+    reps = iters_for_duration(_CUPTI_MIN_DURATION_MS, rate_ms)
+    return min(_CUPTI_MAX_ITER, max(_CUPTI_MIN_ITER, reps))
 
 
 def _resolve_loop_size(

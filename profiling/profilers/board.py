@@ -114,7 +114,7 @@ class BoardWindow:
 
     def full_queue_w(self, busy_share: float) -> float | None:
         """The power the window's kernels would draw back to back, ``None`` when the window
-        was too short to measure: only a caller that caps the launches has one."""
+        was too short to measure."""
         if self._mean_w is None:
             return None
         return self._idle_w + (self._mean_w - self._idle_w) / busy_share

@@ -794,6 +794,7 @@ class CuptiKernelProfiler:
         min_duration_ms: int = 2_000,
         min_iter: int = 20,
         max_iter: int = 50_000,
+        cycle: int = 1,
         launch_count: int | None = None,
         clear_l2_before_run: bool = True,
         clear_l2_between_launches: bool = True,
@@ -815,6 +816,9 @@ class CuptiKernelProfiler:
         ``num_iter=N`` opens N separate CUPTI windows, and the idle gaps between
         them let the board recover, which reads a power-capped kernel as much as
         13% faster than it sustains.
+
+        ``cycle`` is how many different inputs ``fn`` goes round: the count is rounded up
+        to whole rounds.
 
         By default every logical launch starts after a read-only reduction over
         the L2-displacement buffer. The clear kernels are captured for ordering
@@ -878,6 +882,7 @@ class CuptiKernelProfiler:
             # still a valid per-launch mean; it simply stops before exhausting the
             # requested active-time budget.
             formal_iter = min(estimated_iter, max_iter)
+        formal_iter = ceil(formal_iter / cycle) * cycle
 
         board = BoardWindow(_device_index(self.device))
         unit = _capture_launch_unit(
@@ -1085,6 +1090,7 @@ def profile_kernel_for_duration(
     min_duration_ms: int = 2_000,
     min_iter: int = 20,
     max_iter: int = 50_000,
+    cycle: int = 1,
     launch_count: int | None = None,
     clear_l2_bytes: int | None = None,
     clear_l2_before_run: bool = True,
@@ -1103,6 +1109,7 @@ def profile_kernel_for_duration(
         min_duration_ms=min_duration_ms,
         min_iter=min_iter,
         max_iter=max_iter,
+        cycle=cycle,
         launch_count=launch_count,
         clear_l2_before_run=clear_l2_before_run,
         clear_l2_between_launches=clear_l2_between_launches,
