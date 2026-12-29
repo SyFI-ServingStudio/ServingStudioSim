@@ -1694,7 +1694,12 @@ def test_flashinfer_cutedsl_bf16_is_a_pinned_tactic_bf16_sm10x_row():
     assert spec.supports.compute == frozenset({DType.BF16})
     assert spec.supports.sm_targets == frozenset({"sm_100f"})
     assert spec.tactic_label() == "single_gemm.flashinfer_cutedsl_bf16"
-    assert flashinfer_bf16.validate(128, 24896, 4096, "bf16") == (128, 24896, 4096)
-    for bad in [(128, 24896, 4000, "bf16"), (128, 24896, 4096, "fp16"), (0, 8, 128, "bf16")]:
+    assert flashinfer_bf16.validate(32, 24896, 4096, "bf16") == (32, 24896, 4096)
+    for bad in [
+        (32, 24896, 4000, "bf16"),
+        (32, 24896, 4096, "fp16"),
+        (33, 24896, 4096, "bf16"),
+        (0, 8, 128, "bf16"),
+    ]:
         with pytest.raises(ValueError):
             flashinfer_bf16.validate(*bad)
