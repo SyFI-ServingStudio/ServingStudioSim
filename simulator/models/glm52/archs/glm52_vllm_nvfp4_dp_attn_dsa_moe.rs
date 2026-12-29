@@ -4,14 +4,14 @@ use anyhow::{Context, Error, Result};
 use model_shared::expert_exchange::{ExpertExchange, EXPERT_EXCHANGES};
 use model_shared::iterwise::sorted_capture_sizes;
 use model_shared::routing::ExpertDemandSource;
-use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
+use model_shared::spec::{ArchParams, CheckpointFormat, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
 use op::hisparse::HisparseConfig;
 use kernel::PerfApiBridge;
 use language::compile::LayerFolding;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
-use super::{num_sparse_layers, nvfp4_model_cfg};
+use super::{model_cfg, num_sparse_layers};
 use crate::programs::data_parallel::{self, DataParallelOptions, UnisonGlm52DpModel};
 use crate::programs::data_parallel::rules::{DsaTopkDecode, Glm52VllmNvfp4DpAttnParallel, DSA_TOPK_DECODES};
 
@@ -123,7 +123,7 @@ pub struct Glm52VllmNvfp4DpAttnDsaMoe {
 
 impl Glm52VllmNvfp4DpAttnDsaMoe {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonGlm52DpModel> {
-        let model = nvfp4_model_cfg(&self.model)?;
+        let model = model_cfg(&self.model, CheckpointFormat::Nvfp4)?;
         let source = ExpertDemandSource {
             kind: self.routing,
             seed: self.routing_seed,

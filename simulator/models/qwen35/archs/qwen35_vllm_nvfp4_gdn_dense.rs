@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use model_shared::iterwise::UnisonIterwiseModel;
-use model_shared::spec::{ArchParams, ModelSpec, BUILD_CONTEXT};
+use model_shared::spec::{ArchParams, CheckpointFormat, ModelSpec, BUILD_CONTEXT};
 use kernel::PerfApiBridge;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
@@ -41,10 +41,8 @@ pub struct Qwen35VllmNvfp4GdnDense {
 
 impl Qwen35VllmNvfp4GdnDense {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel> {
-        ensure!(
-            self.model.num_layers.is_none() && self.model.sim_num_layers.is_none(),
-            "Qwen3.5 GDN architecture rejects num_layers/sim_num_layers overrides; the exact GDN/GQA layer schedule is required"
-        );
+        self.model.require_full_depth()?;
+        self.model.require_weights(CheckpointFormat::ModelOptMixed)?;
         let model = Qwen35ModelCfg::from_json(Path::new(&self.model.model_config)).context("loading Qwen3.5 config")?;
         let parallel = Qwen35VllmParallel {
             max_model_len: self.max_model_len,

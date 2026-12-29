@@ -6,7 +6,7 @@ use anyhow::{bail, ensure, Context, Result};
 use common::Fabric;
 use language::query_shard;
 use model_shared::routing::ExpertDemandSource;
-use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
+use model_shared::spec::{ArchParams, CheckpointFormat, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
 use kernel::PerfApiBridge;
 use language::compile::LayerFolding;
 use language::config_constants::ConfigConstants;
@@ -95,10 +95,8 @@ pub struct KimiK31VllmNvfp4TpAttnEpMoeDspark {
 
 impl KimiK31VllmNvfp4TpAttnEpMoeDspark {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonKimiK31Model> {
-        ensure!(
-            self.model.num_layers.is_none() && self.model.sim_num_layers.is_none(),
-            "Kimi-K3.1 rejects num_layers/sim_num_layers overrides: the hybrid schedule is fixed"
-        );
+        self.model.require_full_depth()?;
+        self.model.require_weights(CheckpointFormat::ModelOptMixed)?;
         let model = KimiK31ModelCfg::from_json(Path::new(&self.model.model_config))?;
         let draft = KimiDsparkCfg::from_json(Path::new(self.draft_config.as_deref().unwrap_or("model/config/kimi_k31_pro_dspark.json")))?;
         ensure!(

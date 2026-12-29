@@ -2,10 +2,10 @@
 
 use std::path::Path;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use model_shared::iterwise::UnisonIterwiseModel;
 use model_shared::routing::ExpertDemandSource;
-use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
+use model_shared::spec::{ArchParams, CheckpointFormat, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
 use kernel::PerfApiBridge;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
@@ -69,11 +69,8 @@ pub struct MimoV2VllmFp8SwaMoe {
 
 impl MimoV2VllmFp8SwaMoe {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel> {
-        ensure!(
-            self.model.num_layers.is_none() && self.model.sim_num_layers.is_none(),
-            "MiMo-V2 architecture rejects num_layers/sim_num_layers overrides; the exact global/sliding-window and dense/MoE layer schedule is required"
-        );
-        ensure!(self.model.fp8, "MiMo-V2: set fp8: true (the checkpoint's linears are block FP8)");
+        self.model.require_full_depth()?;
+        self.model.require_weights(CheckpointFormat::Fp8)?;
         let model = MimoV2ModelCfg::from_json(Path::new(&self.model.model_config)).context("loading MiMo-V2 config")?;
         let source = ExpertDemandSource {
             kind: self.routing,

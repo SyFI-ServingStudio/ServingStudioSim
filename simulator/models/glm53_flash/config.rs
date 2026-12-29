@@ -208,14 +208,6 @@ impl Glm53FlashQuant {
         }
         Ok(())
     }
-
-    /// The arch-tag word for this scheme.
-    pub fn tag(self) -> &'static str {
-        match self {
-            Self::Fp8Block => "fp8",
-            Self::Nvfp4 => "nvfp4",
-        }
-    }
 }
 
 impl Glm53FlashModelCfg {

@@ -131,7 +131,6 @@ _FIXTURE = {
             "description": "",
         },
         {"name": "num_layers", "type": "int", "required": False, "description": ""},
-        {"name": "sim_num_layers", "type": "int", "required": False, "description": ""},
         {"name": "fp8", "type": "bool", "default": False, "affects_cache": True, "description": ""},
     ],
     "group_common": [
@@ -1479,9 +1478,8 @@ def test_normalize_coerces_types(schema):
 
 def test_normalize_omits_absent_optionals(schema):
     out = normalize_params(_base(), schema)
-    # num_layers / sim_num_layers have no default → stay absent (serde Option).
+    # num_layers has no default → stays absent (serde Option).
     assert "num_layers" not in _arch(out)
-    assert "sim_num_layers" not in _arch(out)
 
 
 # ── argv (writes a concrete config file) ────────────────────────────────────

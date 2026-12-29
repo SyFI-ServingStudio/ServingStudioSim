@@ -8,7 +8,6 @@ fn model_cfg() -> DeepseekV4ModelCfg {
     let spec = ModelSpec {
         model_config: path.display().to_string(),
         num_layers: None,
-        sim_num_layers: None,
         fp8: true,
     };
     DeepseekV4ModelCfg::from_json(&path, &spec).unwrap()

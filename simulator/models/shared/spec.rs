@@ -2,26 +2,24 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
 /// Model identity + layer controls. Flattened into every arch tag (§4), so it
 /// carries no `deny_unknown_fields` (the flattened struct must let the arch's
 /// own sharding fields through). `model_config` / `fp8` are cache-key (model
-/// identity / dtype change which kernels are needed); `num_layers` /
-/// `sim_num_layers` change layer COUNT, not per-layer shape, so they are not.
+/// identity / dtype change which kernels are needed); `num_layers` changes the
+/// layer count, not a layer's shape, so it is not.
 #[derive(Debug, Clone, Deserialize, ParamStruct)]
 pub struct ModelSpec {
     /// Path to the model config JSON (or a known model name).
     #[param(cache_key)]
     pub model_config: String,
-    /// Number of transformer layers (omit to use the model config's value).
+    /// Build only the first `num_layers` layers; nothing scales the times back up. Omit for the
+    /// whole checkpoint. An arch whose layers differ refuses it.
     #[serde(default)]
     pub num_layers: Option<u32>,
-    /// Simulate only this many layers with scaled timing (omit = all layers).
-    #[serde(default)]
-    pub sim_num_layers: Option<u32>,
     /// Use FP8 precision (DeepGEMM / fp8 prefill, halved transfers).
     #[param(cache_key)]
     pub fp8: bool,
@@ -34,6 +32,66 @@ impl ModelSpec {
     pub fn max_position_embeddings(&self) -> anyhow::Result<u32> {
         max_position_embeddings(Path::new(&self.model_config))
     }
+
+    /// For an arch whose layers differ by position, so none can be cut.
+    pub fn require_full_depth(&self) -> Result<()> {
+        ensure!(self.num_layers.is_none(), "this arch rejects num_layers: its layer schedule is the checkpoint's");
+        Ok(())
+    }
+
+    /// Refuse a checkpoint whose weights are not in the format this arch's kernels read, and an `fp8` flag that says otherwise.
+    pub fn require_weights(&self, format: CheckpointFormat) -> Result<()> {
+        let declared = CheckpointFormat::of_checkpoint(Path::new(&self.model_config))?;
+        ensure!(
+            declared == format,
+            "{} declares {declared:?} weights, but this arch prices {format:?} weights",
+            self.model_config
+        );
+        self.require_fp8_flag(format == CheckpointFormat::Fp8)
+    }
+
+    pub fn require_fp8_flag(&self, fp8: bool) -> Result<()> {
+        ensure!(self.fp8 == fp8, "this arch needs fp8: {fp8}");
+        Ok(())
+    }
+}
+
+/// A checkpoint's weight quantization, as its `quantization_config` declares it. Which modules it covers and its block sizes are the
+/// model config's to check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckpointFormat {
+    /// No `quantization_config`.
+    Unquantized,
+    /// `quant_method: fp8`.
+    Fp8,
+    /// `quant_method: mxfp4`.
+    Mxfp4,
+    /// ModelOpt with one format for every quantized module, `quant_algo: NVFP4`.
+    Nvfp4,
+    /// ModelOpt with a format per module, `quant_algo: MIXED_PRECISION`.
+    ModelOptMixed,
+}
+
+impl CheckpointFormat {
+    pub fn of_checkpoint(path: &Path) -> Result<Self> {
+        let config = read_config(path)?;
+        let Some(quantization) = config.get("quantization_config") else {
+            return Ok(Self::Unquantized);
+        };
+        let field = |name: &str| quantization.get(name).and_then(serde_json::Value::as_str);
+        Ok(match (field("quant_method"), field("quant_algo")) {
+            (Some("fp8"), _) => Self::Fp8,
+            (Some("mxfp4"), _) => Self::Mxfp4,
+            (Some("modelopt"), Some("NVFP4")) => Self::Nvfp4,
+            (Some("modelopt" | "modelopt_mixed"), Some("MIXED_PRECISION")) => Self::ModelOptMixed,
+            (method, algo) => bail!("{}: no arch prices quant_method {method:?} with quant_algo {algo:?}", path.display()),
+        })
+    }
+}
+
+fn read_config(path: &Path) -> Result<serde_json::Value> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading model config {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parsing model config {}", path.display()))
 }
 
 /// A checkpoint's `max_position_embeddings`: the longest request vLLM serves
@@ -44,10 +102,7 @@ impl ModelSpec {
 /// config the result is this field (Llama 3's `llama3` scaling is exempt, and
 /// DeepSeek V4's YaRN `original_max_position_embeddings × factor` equals it).
 pub fn max_position_embeddings(path: &Path) -> Result<u32> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading model config {}", path.display()))?;
-    let raw: serde_json::Value = serde_json::from_str(&text)
-        .with_context(|| format!("parsing model config {}", path.display()))?;
+    let raw = read_config(path)?;
     let config = raw.get("text_config").unwrap_or(&raw);
     let value = config.get("max_position_embeddings").with_context(|| {
         format!(
@@ -111,4 +166,34 @@ pub enum RoutingKind {
     /// marginal it keeps whole tokens, so a batch's verify blocks can be
     /// sampled as the contiguous runs they are.
     Corpus,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(config: &str, fp8: bool) -> ModelSpec {
+        let model_config = format!("{}/../../../model/config/{config}.json", env!("CARGO_MANIFEST_DIR"));
+        ModelSpec { model_config, num_layers: None, fp8 }
+    }
+
+    #[test]
+    fn an_arch_takes_only_a_checkpoint_in_its_own_weight_format() {
+        use CheckpointFormat::*;
+        let formats = [
+            ("llama3_8b", Unquantized),
+            ("glm52_fp8", Fp8),
+            ("ergo_mxfp4", Mxfp4),
+            ("glm52_nvfp4", Nvfp4),
+            ("kimi_k31_pro_nvfp4", ModelOptMixed),
+        ];
+        for (config, declared) in formats {
+            for (_, format) in formats {
+                let spec = spec(config, format == Fp8);
+                assert_eq!(spec.require_weights(format).is_ok(), format == declared, "{config} as {format:?}");
+            }
+        }
+        assert!(spec("glm52_fp8", false).require_weights(Fp8).unwrap_err().to_string().contains("needs fp8: true"));
+        assert!(spec("glm52_nvfp4", true).require_weights(Nvfp4).unwrap_err().to_string().contains("needs fp8: false"));
+    }
 }

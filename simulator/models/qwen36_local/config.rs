@@ -1,6 +1,6 @@
 //! The Qwen3.6 checkpoint config, the deployment parameters and the KV cache layout.
 
-use model_shared::spec::ModelSpec;
+use model_shared::spec::{CheckpointFormat, ModelSpec};
 use contract::kv_layout::{
     hybrid_attention_state_layout, KvCacheLayout, KvElements, KvPrecision,
 };
@@ -48,9 +48,7 @@ pub(crate) const FP8_GROUP: u32 = 128;
 /// vLLM's attention KV block, in tokens.
 pub(crate) const KV_CACHE_BLOCK_SIZE: u32 = 16;
 
-/// Parsed and pinned text-only identity. `logical_num_layers` is the requested
-/// checkpoint prefix; `num_layers` is the effective simulated prefix after the
-/// standard `sim_num_layers` override.
+/// Parsed and pinned text-only identity, of the checkpoint's first `num_layers` layers.
 #[derive(Clone, Debug)]
 pub struct Qwen36ModelCfg {
     pub hidden: Dim,
@@ -80,10 +78,10 @@ pub struct Qwen36ModelCfg {
 
 impl Qwen36ModelCfg {
     pub fn from_json(path: &Path, spec: &ModelSpec) -> Result<Self> {
-        ensure!(spec.fp8, "qwen36_local requires fp8=true");
+        spec.require_weights(CheckpointFormat::Fp8)?;
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading Qwen3.6 config {}", path.display()))?;
-        parse_model_json(&text, spec.num_layers, spec.sim_num_layers)
+        parse_model_json(&text, spec.num_layers)
             .with_context(|| format!("validating Qwen3.6 config {}", path.display()))
     }
 }
@@ -140,7 +138,6 @@ pub(crate) struct JsonQwen36QuantConfig {
 pub fn parse_model_json(
     text: &str,
     requested_layers: Option<u32>,
-    simulated_layers: Option<u32>,
 ) -> Result<Qwen36ModelCfg> {
     let raw: JsonQwen36Config = serde_json::from_str(text).context("parsing JSON")?;
     ensure!(
@@ -271,15 +268,10 @@ pub fn parse_model_json(
         }
     }
 
-    let logical_num_layers = requested_layers.unwrap_or(CHECKPOINT_LAYERS);
-    let num_layers = simulated_layers.unwrap_or(logical_num_layers);
+    let num_layers = requested_layers.unwrap_or(CHECKPOINT_LAYERS);
     ensure!(
-        (1..=CHECKPOINT_LAYERS).contains(&logical_num_layers),
+        (1..=CHECKPOINT_LAYERS).contains(&num_layers),
         "num_layers must be in 1..=40"
-    );
-    ensure!(
-        (1..=logical_num_layers).contains(&num_layers),
-        "sim_num_layers must be in 1..=num_layers"
     );
     let num_gqa_layers = num_layers / 4;
     let num_gdn_layers = num_layers - num_gqa_layers;
@@ -446,12 +438,12 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn model(layers: u32) -> Qwen36ModelCfg {
-        parse_model_json(&fixture(), Some(layers), None).unwrap()
+        parse_model_json(&fixture(), Some(layers)).unwrap()
     }
 
     #[test]
     fn parses_pinned_nested_identity_and_layer_controls() {
-        let m = parse_model_json(&fixture(), None, None).unwrap();
+        let m = parse_model_json(&fixture(), None).unwrap();
         assert_eq!(
             (
                 m.hidden.get(),
@@ -462,18 +454,18 @@ pub(crate) mod tests {
             ),
             (2048, 248320, 40, 30, 10)
         );
-        for (logical, sim, expected) in [
-            (Some(1), None, (1, 1, 0)),
-            (Some(3), None, (3, 3, 0)),
-            (Some(4), None, (4, 3, 1)),
-            (Some(5), None, (5, 4, 1)),
-            (Some(40), Some(39), (39, 30, 9)),
+        for (layers, expected) in [
+            (Some(1), (1, 1, 0)),
+            (Some(3), (3, 3, 0)),
+            (Some(4), (4, 3, 1)),
+            (Some(5), (5, 4, 1)),
+            (Some(39), (39, 30, 9)),
         ] {
-            let m = parse_model_json(&fixture(), logical, sim).unwrap();
+            let m = parse_model_json(&fixture(), layers).unwrap();
             assert_eq!((m.num_layers, m.num_gdn_layers, m.num_gqa_layers), expected);
         }
-        assert!(parse_model_json(&fixture(), Some(0), None).is_err());
-        assert!(parse_model_json(&fixture(), Some(39), Some(40)).is_err());
+        assert!(parse_model_json(&fixture(), Some(0)).is_err());
+        assert!(parse_model_json(&fixture(), Some(41)).is_err());
     }
 
     #[test]
@@ -490,7 +482,7 @@ pub(crate) mod tests {
         ] {
             let mut value: serde_json::Value = serde_json::from_str(&fixture()).unwrap();
             mutate(&mut value);
-            assert!(parse_model_json(&value.to_string(), None, None).is_err());
+            assert!(parse_model_json(&value.to_string(), None).is_err());
         }
     }
 

@@ -398,7 +398,7 @@ mod tests {
 
     fn build_with(routing: &RoutingDistribution, bridge: &PerfApiBridge) -> UnisonIterwiseModel {
         let path = config_file("qwen3_6_35b_a3b_fp8.json");
-        let spec = ModelSpec { model_config: path.to_str().unwrap().into(), num_layers: None, sim_num_layers: None, fp8: true };
+        let spec = ModelSpec { model_config: path.to_str().unwrap().into(), num_layers: None, fp8: true };
         let model = Qwen36ModelCfg::from_json(&path, &spec).unwrap();
         build("qwen36".into(), &model, &Qwen36LocalParallel { gpu_name: "NVIDIA H200".into() }, routing, bridge).unwrap()
     }

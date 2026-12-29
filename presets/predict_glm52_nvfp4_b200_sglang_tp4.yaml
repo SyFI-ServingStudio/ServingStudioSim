@@ -3,7 +3,6 @@ arch:
     type: glm52_sglang_nvfp4_tp_dsa_moe
     model_config: model/config/glm52_nvfp4.json
     num_layers: null
-    sim_num_layers: null
     fp8: false
     tp_size: 4
     max_model_len: 8192

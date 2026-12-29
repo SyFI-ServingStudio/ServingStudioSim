@@ -206,7 +206,7 @@ mod iter_tests {
     #[test]
     fn qwen36_local_selector_publishes_only_routing_beyond_the_model() {
         let parsed: IterArchSel = serde_json::from_str(
-            r#"{"type":"qwen36_local","model_config":"model/config/qwen3_6_35b_a3b_fp8.json","num_layers":40,"sim_num_layers":4,"fp8":true,"routing":"uniform"}"#,
+            r#"{"type":"qwen36_local","model_config":"model/config/qwen3_6_35b_a3b_fp8.json","num_layers":4,"fp8":true,"routing":"uniform"}"#,
         )
         .expect("qwen36_local selector parses");
         let IterArchSel::Qwen36Local(qwen36_local::archs::Qwen36Local {
@@ -221,8 +221,7 @@ mod iter_tests {
         assert_eq!(*routing, RoutingKind::Uniform);
         assert!(routing_seed.is_none() && expert_popularity_file.is_none());
         assert_eq!(model.model_config, "model/config/qwen3_6_35b_a3b_fp8.json");
-        assert_eq!(model.num_layers, Some(40));
-        assert_eq!(model.sim_num_layers, Some(4));
+        assert_eq!(model.num_layers, Some(4));
         assert!(model.fp8);
         assert!(std::ptr::eq(parsed.model(), model));
 
@@ -268,7 +267,6 @@ mod iter_tests {
             [
                 "model_config",
                 "num_layers",
-                "sim_num_layers",
                 "fp8"
             ]
         );

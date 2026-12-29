@@ -41,7 +41,7 @@ fn fixture() -> String {
 /// one more state block per request.
 #[test]
 fn qwen36_local_kv_cache_layout_reproduces_vllms_logged_concurrency() {
-    let layout = kv_cache_layout(&parse_model_json(&fixture(), Some(40), None).unwrap());
+    let layout = kv_cache_layout(&parse_model_json(&fixture(), Some(40)).unwrap());
     for (gib, prefix_caching, logged) in [
         (88.88, false, 367.67),
         (57.34, false, 237.17),

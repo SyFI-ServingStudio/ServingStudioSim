@@ -2,13 +2,13 @@
 
 use anyhow::{ensure, Context, Result};
 use model_shared::routing::ExpertDemandSource;
-use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
+use model_shared::spec::{ArchParams, CheckpointFormat, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
 use kernel::PerfApiBridge;
 use language::compile::LayerFolding;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
-use super::{num_sparse_layers, nvfp4_model_cfg, MTP_MODES};
+use super::{num_sparse_layers, model_cfg, MTP_MODES};
 use crate::config::Glm52MtpMode;
 use crate::programs::tensor_parallel::{self, MtpDeployment, UnisonGlm52TpModel};
 use crate::vllm_rules::Glm52VllmNvfp4DsaMoeParallel;
@@ -90,7 +90,7 @@ impl Glm52VllmNvfp4DsaMoeSpeculative {
             self.mtp_mode != Glm52MtpMode::Off,
             "a speculative GLM must run its MTP layer; mtp_mode=off leaves it with nothing to draft with"
         );
-        let model = nvfp4_model_cfg(&self.model)?;
+        let model = model_cfg(&self.model, CheckpointFormat::Nvfp4)?;
         let source = ExpertDemandSource {
             kind: self.routing,
             seed: self.routing_seed,

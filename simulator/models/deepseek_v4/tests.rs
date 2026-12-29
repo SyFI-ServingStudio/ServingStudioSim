@@ -16,7 +16,7 @@ use language::compile::trace::mixed_durations;
 
 fn model_cfg() -> DeepseekV4ModelCfg {
     let config = config_file("deepseek_v4_flash_0731.json");
-    let spec = ModelSpec { model_config: config.to_str().unwrap().into(), num_layers: None, sim_num_layers: None, fp8: true };
+    let spec = ModelSpec { model_config: config.to_str().unwrap().into(), num_layers: None, fp8: true };
     DeepseekV4ModelCfg::from_json(&config, &spec).unwrap()
 }
 

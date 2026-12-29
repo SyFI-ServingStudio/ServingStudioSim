@@ -6,14 +6,14 @@ use model_shared::dflash2_draft::{Dflash2DraftChain, DraftAttention, DraftTopk, 
 use model_shared::expert_exchange::{ExpertExchange, EXPERT_EXCHANGES};
 use model_shared::iterwise::sorted_capture_sizes;
 use model_shared::routing::ExpertDemandSource;
-use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
+use model_shared::spec::{ArchParams, CheckpointFormat, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
 use op::hisparse::HisparseConfig;
 use kernel::PerfApiBridge;
 use language::compile::LayerFolding;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
-use super::{num_sparse_layers, nvfp4_model_cfg};
+use super::{model_cfg, num_sparse_layers};
 use crate::dflash2::Dflash2Deployment;
 use crate::programs::data_parallel::{self, DataParallelOptions, UnisonGlm52DpModel};
 use crate::programs::data_parallel::rules::{DsaTopkDecode, Glm52VllmNvfp4DpAttnParallel, DSA_TOPK_DECODES};
@@ -167,7 +167,7 @@ pub struct Glm53VllmNvfp4DpAttnEpMoeDflash2 {
 impl Glm53VllmNvfp4DpAttnEpMoeDflash2 {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonGlm52DpModel> {
         GLM53_DFLASH2.ensure_drafts(self.draft_tokens)?;
-        let model = nvfp4_model_cfg(&self.model)?;
+        let model = model_cfg(&self.model, CheckpointFormat::Nvfp4)?;
         let source = ExpertDemandSource {
             kind: self.routing,
             seed: self.routing_seed,

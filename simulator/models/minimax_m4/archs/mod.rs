@@ -11,7 +11,7 @@ mod minimax_m4_tp_attn_ep_moe_dspark;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, Result};
 use model_shared::dspark_draft::DsparkConfig;
 use model_shared::routing::ExpertDemandSource;
 use model_shared::spec::{ModelSpec, RoutingKind};
@@ -31,10 +31,11 @@ use crate::config::{MinimaxM4ModelCfg, MinimaxM4Parallel};
 /// The `attention_prologue` choices ([`AttentionPrologue::parse`](crate::config::AttentionPrologue::parse)).
 const ATTENTION_PROLOGUES: [&str; 2] = ["fused", "separate"];
 
-/// The official graphs are captured at the checkpoint's own depth.
-fn ensure_full_depth(spec: &ModelSpec) -> Result<()> {
-    ensure!(spec.num_layers.is_none() && spec.sim_num_layers.is_none(), "the official graphs run the full checkpoint depth");
-    Ok(())
+/// What every arch here asks of the model spec: all layers, and the checkpoint's own precision.
+fn check_spec(spec: &ModelSpec) -> Result<()> {
+    spec.require_full_depth()?;
+    // The config names a format per module, which the model config checks; the projections' is MXFP8.
+    spec.require_fp8_flag(true)
 }
 
 /// The `routing` choices of the official graphs (mirror of [`OfficialRouting`]).
@@ -62,10 +63,7 @@ impl OfficialRouting {
 
 /// The target's and the draft's config. An arch without a draft still reads the draft's: the build takes its numbers.
 fn load_configs(spec: &ModelSpec, draft_config: Option<&str>) -> Result<(MinimaxM4ModelCfg, DsparkConfig)> {
-    ensure!(
-        spec.num_layers.is_none() && spec.sim_num_layers.is_none(),
-        "MiniMax-M4 rejects num_layers/sim_num_layers overrides: the dense/MoE schedule is fixed"
-    );
+    check_spec(spec)?;
     let model = MinimaxM4ModelCfg::from_json(Path::new(&spec.model_config))?;
     let draft = DsparkConfig::from_json(Path::new(draft_config.unwrap_or("model/config/minimax_m4_dspark.json")))?;
     Ok((model, draft))

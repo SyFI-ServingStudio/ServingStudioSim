@@ -3,13 +3,13 @@
 use anyhow::{Context, Result};
 use model_shared::pipeline::Pipeline;
 use model_shared::routing::ExpertDemandSource;
-use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
+use model_shared::spec::{ArchParams, CheckpointFormat, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
 use kernel::PerfApiBridge;
 use language::compile::LayerFolding;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
-use super::{num_sparse_layers, nvfp4_model_cfg};
+use super::{num_sparse_layers, model_cfg};
 use crate::programs::pipeline::{self, Batches, Glm52VllmNvfp4PpParallel};
 
 const fn default_max_model_len() -> u32 {
@@ -54,7 +54,7 @@ pub struct Glm52VllmNvfp4PpDsaMoe {
 
 impl Glm52VllmNvfp4PpDsaMoe {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<Pipeline<Batches>> {
-        let model = nvfp4_model_cfg(&self.model)?;
+        let model = model_cfg(&self.model, CheckpointFormat::Nvfp4)?;
         // One GPU owns every expert, so a popularity profile must have been captured at expert_parallel_size 1.
         let source = ExpertDemandSource {
             kind: self.routing,

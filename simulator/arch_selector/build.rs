@@ -489,11 +489,10 @@ mod tests {
     fn glm52_model_spec() -> ModelSpec {
         ModelSpec {
             model_config: Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("model/config/glm52.json")
+                .join("model/config/glm52_nvfp4.json")
                 .to_string_lossy()
                 .into_owned(),
             num_layers: None,
-            sim_num_layers: None,
             fp8: false,
         }
     }

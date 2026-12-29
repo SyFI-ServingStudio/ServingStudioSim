@@ -535,24 +535,24 @@ fn minimax_m4_target_archs_read_their_layout() {
     let cp = "minimax_m4_cp_prefill_ep_moe";
     let owner = "minimax_m4_owner_attn_ep_moe_dspark";
     for block in [
-        json!({"type": dp, "model_config": m4, "dp_size": 8, "draft_tokens": 0}),
-        json!({"type": dp, "model_config": m4, "dp_size": 8, "draft_tokens": 0,
+        json!({"type": dp, "model_config": m4, "fp8": true, "dp_size": 8, "draft_tokens": 0}),
+        json!({"type": dp, "model_config": m4, "fp8": true, "dp_size": 8, "draft_tokens": 0,
                "num_redundant_experts": 8}),
-        json!({"type": tp, "model_config": m4, "tp_size": 8, "draft_tokens": 0,
+        json!({"type": tp, "model_config": m4, "fp8": true, "tp_size": 8, "draft_tokens": 0,
                "attention_prologue": "separate"}),
-        json!({"type": tp, "model_config": m4, "tp_size": 8, "draft_tokens": 0,
+        json!({"type": tp, "model_config": m4, "fp8": true, "tp_size": 8, "draft_tokens": 0,
                "attention_prologue": "separate", "indexer_split": "rows"}),
-        json!({"type": tp, "model_config": m4, "tp_size": 2, "dp_size": 4, "draft_tokens": 0}),
-        json!({"type": cp, "model_config": m4, "tp_size": 1}),
-        json!({"type": cp, "model_config": m4, "tp_size": 2}),
-        json!({"type": cp, "model_config": m4, "tp_size": 4}),
-        json!({"type": cp, "model_config": m4, "tp_size": 8}),
-        json!({"type": owner, "model_config": m4, "tp_size": 8, "draft_tokens": 0}),
-        json!({"type": owner, "model_config": m4, "tp_size": 4, "dp_size": 2, "draft_tokens": 0}),
-        json!({"type": "minimax_m4_pp", "model_config": m4, "pp_size": 1, "dp_size": 8}),
-        json!({"type": "minimax_m4_pp", "model_config": m4, "pp_size": 2, "dp_size": 4}),
-        json!({"type": "minimax_m4_pp", "model_config": m4, "pp_size": 4, "dp_size": 2}),
-        json!({"type": "minimax_m4_pp", "model_config": m4, "pp_size": 8, "dp_size": 1}),
+        json!({"type": tp, "model_config": m4, "fp8": true, "tp_size": 2, "dp_size": 4, "draft_tokens": 0}),
+        json!({"type": cp, "model_config": m4, "fp8": true, "tp_size": 1}),
+        json!({"type": cp, "model_config": m4, "fp8": true, "tp_size": 2}),
+        json!({"type": cp, "model_config": m4, "fp8": true, "tp_size": 4}),
+        json!({"type": cp, "model_config": m4, "fp8": true, "tp_size": 8}),
+        json!({"type": owner, "model_config": m4, "fp8": true, "tp_size": 8, "draft_tokens": 0}),
+        json!({"type": owner, "model_config": m4, "fp8": true, "tp_size": 4, "dp_size": 2, "draft_tokens": 0}),
+        json!({"type": "minimax_m4_pp", "model_config": m4, "fp8": true, "pp_size": 1, "dp_size": 8}),
+        json!({"type": "minimax_m4_pp", "model_config": m4, "fp8": true, "pp_size": 2, "dp_size": 4}),
+        json!({"type": "minimax_m4_pp", "model_config": m4, "fp8": true, "pp_size": 4, "dp_size": 2}),
+        json!({"type": "minimax_m4_pp", "model_config": m4, "fp8": true, "pp_size": 8, "dp_size": 1}),
     ] {
         assert_within_one_percent(block, "NVIDIA B300", M4_ROWS);
     }
@@ -578,27 +578,27 @@ fn minimax_m4_dspark_archs_read_their_layout() {
     let owner = "minimax_m4_owner_attn_ep_moe_dspark";
     for (block, requests) in [
         (
-            json!({"type": "minimax_m4_dp_attn_ep_moe_dspark", "model_config": m4,
+            json!({"type": "minimax_m4_dp_attn_ep_moe_dspark", "model_config": m4, "fp8": true,
                    "dp_size": 8, "draft_tokens": 1}),
             256,
         ),
         (
-            json!({"type": "minimax_m4_tp_attn_ep_moe_dspark", "model_config": m4,
+            json!({"type": "minimax_m4_tp_attn_ep_moe_dspark", "model_config": m4, "fp8": true,
                    "tp_size": 8, "draft_tokens": 1, "attention_prologue": "separate"}),
             2048,
         ),
         // Every rank of an owner projection group is an input group of its own.
         (
-            json!({"type": owner, "model_config": m4, "tp_size": 8, "draft_tokens": 1}),
+            json!({"type": owner, "model_config": m4, "fp8": true, "tp_size": 8, "draft_tokens": 1}),
             256,
         ),
         (
-            json!({"type": owner, "model_config": m4, "tp_size": 4, "dp_size": 2,
+            json!({"type": owner, "model_config": m4, "fp8": true, "tp_size": 4, "dp_size": 2,
                    "draft_tokens": 1}),
             256,
         ),
         (
-            json!({"type": owner, "model_config": m4, "tp_size": 8, "draft_tokens": 1,
+            json!({"type": owner, "model_config": m4, "fp8": true, "tp_size": 8, "draft_tokens": 1,
                    "attention_placement": "dcp",
                    "attention_prologue": "separate"}),
             2048,

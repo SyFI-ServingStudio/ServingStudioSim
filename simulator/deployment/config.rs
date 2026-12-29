@@ -11,7 +11,7 @@
 //! config file per run; the Rust binary only reads that concrete config. So
 //! these types carry NO `#[serde(default)]` for valued params (defaults live in
 //! each layer's launcher schema, filled by the launcher) — every such field is
-//! required. Genuinely-omittable fields (`num_layers`, `sim_num_layers`) are
+//! required. Genuinely-omittable fields (`num_layers`) are
 //! `Option` with `#[serde(default)]` (absence = None).
 //!
 //! Shape: `deployment` tag → per-deployment config → `pools: { <role>: pool }` →
@@ -708,7 +708,7 @@ pools:
 
     #[test]
     fn num_layers_omittable() {
-        // num_layers / sim_num_layers absent → None (genuine optionality).
+        // num_layers absent → None (genuine optionality).
         let cfg: RunConfig = serde_yaml::from_str(UNIFIED_YAML).unwrap();
         let RunConfig::Unified(u) = &cfg else {
             unreachable!()
