@@ -39,6 +39,9 @@ LISTED = Path(__file__).with_name("deployments.json")
 # A file of the workload dataset in the local cache.
 CACHED = re.compile(r".*/datasets--UW-SyFI--servingstudio-workload/snapshots/(\w+)/(.+)")
 
+# What a worker's params limit a rank's share of a step to.
+WORKER_LIMITS = ("max_batch_tokens", "pd_decode_rank_cap")
+
 
 def portable(value):
     """A file as every machine names it: by dataset reference, or relative to the repository."""
@@ -61,7 +64,7 @@ class Deployments:
         }
         self.found: dict[str, dict] = {}
 
-    def add(self, source: str, gpu: str, arch: dict, backends: dict | None = None) -> None:
+    def add(self, source: str, gpu: str, arch: dict, backends: dict | None = None, worker: dict | None = None) -> None:
         arch = {name: portable(value) for name, value in arch.items()}
         defaults = self.defaults[arch["type"]]
         kept = {name: value for name, value in arch.items() if defaults.get(name) != value}
@@ -69,13 +72,15 @@ class Deployments:
         if backends:
             # The keys start with the name the deployment gives its model.
             deployment["backends"] = backends
-        entry = self.found.setdefault(json.dumps(deployment, sort_keys=True), {**deployment, "presets": set()})
+        entry = self.found.setdefault(json.dumps(deployment, sort_keys=True), {**deployment, "workers": [], "presets": set()})
         entry["presets"].add(source)
+        if worker:
+            entry["workers"].append(worker)
 
     def add_run(self, source: str, run: dict) -> None:
         for role, pool in run["pools"].items():
             for group in pool["groups"]:
-                self.add(source, group["gpu"], group["arch"], (run.get("backends") or {}).get(role))
+                self.add(source, group["gpu"], group["arch"], (run.get("backends") or {}).get(role), group["worker"])
 
     def add_run_config(self, source: str, config: dict) -> None:
         config.pop("analyze_subjects", None)
@@ -106,7 +111,7 @@ class Deployments:
                 for pool in member["pools"].values():
                     for arch in archs[path.parent.name, pool["arch_preset"]]:
                         if all(arch["labels"][name] == value for name, value in pool["arch_params"].items()):
-                            self.add(source, arch["gpu"], resolve_hf_references(arch["arch"]))
+                            self.add(source, arch["gpu"], resolve_hf_references(arch["arch"]), worker=pool["worker"])
 
     def add_alignment(self) -> None:
         for campaign in sorted((PRESETS / "alignment").glob("*/campaign.yaml")):
@@ -141,6 +146,11 @@ class Deployments:
                 label = " ".join(f"{name}={short(params[name])}" for name in names if name in params) or "only"
                 name = f"{tag}: {label}"
                 assert name not in named, f"two deployments are named {name}: {entry} {named[name]}"
+                workers = entry.pop("workers")
+                # A run that sets no limit admits any step.
+                limits = {limit: max(worker[limit] for worker in workers) for limit in WORKER_LIMITS if workers and all(worker.get(limit) for worker in workers)}
+                if limits:
+                    entry["worker_limits"] = limits
                 named[name] = {**entry, "presets": sorted(entry["presets"])}
         return {"cudagraph_capture_sizes": {name: json.loads(sizes) for sizes, name in lists.items()}, "deployments": named}
 

@@ -157,7 +157,9 @@ register(
             summary=(
                 "One DeepGEMM mega_mhc launch without the shifted collapse (post, "
                 "TF32 pre GEMM, Sinkhorn mixes, collapse with this call's pre mix "
-                "and RMSNorm), the same math as vllm_tilelang."
+                "and RMSNorm), the same math as vllm_tilelang. Eight stored B200 rows "
+                "timed again in this image agree within 1.1% from 1729 tokens up and "
+                "read 3-5% (under 1 us) higher at 576 tokens and fewer."
             ),
             url="https://github.com/deepseek-ai/DeepGEMM",
         ),

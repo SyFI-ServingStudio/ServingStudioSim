@@ -12,7 +12,8 @@ use model_shared::dflash2_draft::{DraftAttention, DraftTopk};
 use kernel::bridge::DType;
 use kernel::{CostTree, PerfApiBridge};
 use model_testing::golden::Golden;
-use model_testing::test_support::{assert_same_work, config_values, Evaluated};
+use model_testing::limits::StepLimits;
+use model_testing::test_support::{group, assert_same_work, config_values, Evaluated};
 use language::config_constants::ConfigConstants;
 use language::compile::LayerFolding;
 use crate::config::KdaSpecVerify;
@@ -164,7 +165,7 @@ fn context_parallel_batches(width: u32) -> Vec<(String, SpeculativeArchInput)> {
             batch.dsa_cp = chunks.iter().map(|(owner, pair, prefix, split)| split_chunk(&batch, *owner, *pair, scope, *prefix, split)).collect();
             batches.push((format!("{scope:?}_{name}"), batch));
         };
-        add("alone", one_owner(vec![(100000, 8192)], vec![]), &[(0, 0, 100000, even(8192))]);
+        add("alone", one_owner(vec![(100000, 8184)], vec![]), &[(0, 0, 100000, even(8184))]);
         add("fits_graph", one_owner(vec![(0, 1600)], vec![]), &[(0, 0, 0, even(1600))]);
         add("with_decodes", iteration(width, &[rank(vec![(60000, 4096)], decodes(6, 9000, 971)), rank(vec![], decodes(12, 5000, 331)), rank(vec![], decodes(3, 700, 11)), idle()]),
             &[(0, 0, 0, vec![(0, 100), (1, 500), (2, 1496), (3, 2000)])]);
@@ -281,6 +282,19 @@ fn split_chunks_match_golden() {
         golden.check(&name, &evaluate(&model, model.forward_program().tree(), &batch));
     }
     golden.finish();
+}
+
+/// The batches of that golden file are steps its deployment runs.
+#[test]
+fn split_chunks_fit_the_deployment() {
+    let case = design_case(4, MoeExchange::GatherScatter, 7, Some(DsaCpScope::Layer));
+    let model = build_model(&case, LayerFolding::AllIdentical, true, &PerfApiBridge::structure_only().answering_misses());
+    let draft_tokens = case.deployment.draft_tokens;
+    let limits = StepLimits::speculative(&model, draft_tokens, Some(case.deployment.moe.rank_token_budget), None);
+    let work = |rank: &SpeculativeArchGroupInput| group(&rank.prefill_chunk_pairs, &rank.decode_requests.iter().map(|decode| decode.kv_len).collect::<Vec<_>>());
+    for (name, batch) in context_parallel_batches(draft_tokens + 1) {
+        limits.assert_admit(&name, &batch.groups.iter().map(work).collect::<Vec<_>>());
+    }
 }
 
 /// The scheduler splits chunks by this time of one rank: none without work, longer with more rows or context.
