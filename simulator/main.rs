@@ -37,7 +37,7 @@ use kernel::bridge::{
     dry_run_document, fill_missing_profiles, print_dry_run, write_dry_run_report,
 };
 use kernel::PerfApiBridge;
-use simulator::commands::timing_predict::PredictMode;
+use simulator::commands::timing_predict::{PredictMode, PREDICTION_PROVENANCE_FILE};
 
 // Heap profiling (opt-in, `--features dhat-heap`): dhat's allocator only
 // intercepts Rust's `GlobalAlloc`, so Python/torch C-side allocations bypass it
@@ -471,6 +471,14 @@ fn cmd_run(config: &Path) -> anyhow::Result<()> {
 
     let bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
     let log_dir = &cfg.io().log_dir;
+    anyhow::ensure!(
+        !log_dir
+            .join("raw")
+            .join(PREDICTION_PROVENANCE_FILE)
+            .exists(),
+        "{} holds a timing prediction; use another log_dir",
+        log_dir.display()
+    );
     simulator::log::clear_previous_run(log_dir)?;
     let mut flow = build_flow(&cfg, &bridge, Rc::clone(&store))?;
 

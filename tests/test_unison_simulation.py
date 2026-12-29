@@ -485,6 +485,20 @@ def test_a_run_whose_log_cannot_be_written_fails(sim_bin, tmp_path):
     assert not (log_dir / "summary.json").exists()
 
 
+def test_a_run_leaves_a_timing_prediction_alone(sim_bin, tmp_path):
+    config = _config(CASES["ergo_tp8"](), tmp_path)
+    raw = Path(config["io"]["log_dir"]) / "raw"
+    (raw / "cost_log").mkdir(parents=True)
+    prediction = [raw / "prediction_provenance.json", raw / "cost_log/worker_predict_0.parquet"]
+    for path in prediction:
+        path.write_text("{}")
+    result = _simulator(config, tmp_path, "run")
+
+    assert result.returncode != 0
+    assert "holds a timing prediction" in result.stderr
+    assert sorted(path for path in raw.rglob("*") if path.is_file()) == sorted(prediction)
+
+
 @pytest.mark.parametrize("name", ["glm53_dp_dflash2", GLM53_FLASH_FORK])
 def test_a_speculative_decode_runs_up_to_the_context_limit(name, sim_bin, tmp_path):
     """Requests that fill their context: their last verifies are clipped at max_model_len."""
