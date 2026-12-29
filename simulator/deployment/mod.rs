@@ -220,8 +220,10 @@ mod tests {
     fn a_worker_runs_the_step_budget_its_arch_is_built_for() {
         let arch = |extra: &str| serde_yaml::from_str::<IterArchSel>(&format!("{{model_config: model/config/deepseek_v41_flash.json, fp8: true, {extra}}}"));
         // An arch that sizes its buffers by the budget has no default for it.
-        assert!(arch("type: deepseek_v41_vllm").is_err() && arch("type: deepseek_v4_vllm").is_err());
-        for tag in ["type: deepseek_v41_vllm, max_num_seqs: 64", "type: deepseek_v4_vllm"] {
+        for tag in ["type: deepseek_v41_vllm, routing: uniform, max_num_seqs: 64", "type: deepseek_v4_vllm, routing: uniform"] {
+            assert!(arch(tag).unwrap_err().to_string().contains("max_num_batched_tokens"));
+        }
+        for tag in ["type: deepseek_v41_vllm, routing: uniform, max_num_seqs: 64", "type: deepseek_v4_vllm, routing: uniform"] {
             let arch = arch(&format!("{tag}, max_num_batched_tokens: 4096")).unwrap();
             assert!(ensure_step_budget(&arch, Some(4096)).is_ok());
             assert!(ensure_step_budget(&arch, Some(8192)).is_err() && ensure_step_budget(&arch, None).is_err());
