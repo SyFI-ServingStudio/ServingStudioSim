@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 use crate::config::{expert_placement, DcpExchange};
 use crate::programs::official::{self, config::{OfficialStack, Plan}};
 use crate::programs::pipeline;
+use language::compile::listing;
+use language::workspace::WorkspaceParams;
 use crate::tests::{
     chunk_input, decodes, demand, evaluate_iterwise, evaluate_speculative, groups_of, iterwise_input, load_draft, load_target, parallel, report, report_demand,
     speculative_input, Group,
@@ -406,6 +408,27 @@ fn evaluation_time() {
         let built = official::build("official", "B300-SXM-288GB", &target, &draft, plan, 7, &bridge).unwrap();
         time_speculative(&format!("{} b{requests}", stack.name()), built.forward_program().n_slots(), &built, &speculative_input(&[decode(requests)], 7));
     }
+}
+
+/// The checkpoint's gate scores with a sigmoid; the measured gate scores with sqrtsoftplus. The listing says so at every layer.
+#[test]
+fn the_gate_is_marked_when_its_score_is_not_the_measured_one() {
+    let bridge = PerfApiBridge::structure_only().answering_misses();
+    let gates = |scoring_func: &str| {
+        let model = MinimaxM4ModelCfg { scoring_func: scoring_func.into(), ..load_target() };
+        let parallel = report(1, 8, 7);
+        let input = speculative_input(&vec![Group { prefills: vec![], decodes: decodes(1, 50_000, 8) }; 8], 7);
+        let ((), runs) = listing::collect(Some(vec![0]), WorkspaceParams::default(), || {
+            let built = build("m4".into(), &model, &load_draft(), parallel.clone(), &demand(&model), None, LayerFolding::AllIdentical, &bridge).unwrap();
+            built.eval_speculative_iter(&input, &mut Vec::new(), &mut Vec::new());
+        });
+        let calls = runs[0]["calls"].as_array().unwrap();
+        calls.iter().filter(|call| call["name"] == "gate").map(|call| call["approximations"].as_array().unwrap().len()).collect::<Vec<_>>()
+    };
+    assert_eq!(load_target().scoring_func, "sigmoid");
+    let (own, measured) = (gates("sigmoid"), gates("sqrtsoftplus"));
+    assert!(!own.is_empty() && own.iter().all(|&marks| marks == 1), "{own:?}");
+    assert!(!measured.is_empty() && measured.iter().all(|&marks| marks == 0), "{measured:?}");
 }
 
 mod hisparse;
