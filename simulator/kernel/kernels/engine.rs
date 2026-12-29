@@ -283,6 +283,25 @@ pub struct BackendGrid {
     pub specs: Vec<Option<ArgsPayload>>,
 }
 
+impl BackendGrid {
+    /// A grid whose cells are `rows`, without the `infeasible` ones: a
+    /// [`KernelSpec::infeasible_mask`], empty when every cell can be measured.
+    pub fn new(
+        grid: SweepGrid,
+        axis_names: &'static [&'static str],
+        cache_kind: CacheKind,
+        infeasible: &[bool],
+        rows: Vec<ArgsPayload>,
+    ) -> Self {
+        let specs = rows
+            .into_iter()
+            .enumerate()
+            .map(|(cell, row)| (infeasible.get(cell) != Some(&true)).then_some(row))
+            .collect();
+        Self { grid, axis_names, cache_kind, specs }
+    }
+}
+
 /// A kernel's rule for inputs past its measured range ([`KernelSpec::PAST_GRID`]).
 pub enum PastGrid<C: 'static, I: 'static> {
     /// Every such input follows the table's trend ([`BackendCache::eval_past_grid`]).

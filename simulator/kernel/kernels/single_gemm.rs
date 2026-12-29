@@ -8,7 +8,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
+use crate::kernels::engine::{BackendGrid, Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -30,56 +30,49 @@ pub struct SingleGemmKernelInput {
 
 pub struct SingleGemmSpec;
 
-/// Largest `m` the hybrid-bucket grid measures; beyond it the cache extrapolates.
-const HYBRID_BUCKET_M_MAX: u32 = 8192;
-
-/// `m` axis for a GEMM autotuned per FlashInfer hybrid token bucket
-/// (`flashinfer_mxfp8`'s `mm_mxfp8`, `flashinfer_fp8_tensor`'s `bmm_fp8`).
+/// `m` axis of the backends FlashInfer tunes per hybrid token bucket
+/// (`flashinfer_mxfp8*`'s `mm_mxfp8`, `flashinfer_fp8_tensor`'s `bmm_fp8`).
 ///
 /// `get_hybrid_num_tokens_buckets` yields powers of two to 256, step 256 to
 /// 2048, step 512 to 4096, then powers of two, and a runtime `m` maps UP to its
 /// bucket (`map_to_hybrid_bucket_uncapped`), so the tactic is constant on each
-/// `(b_prev, b]` and may switch between `b` and `b + 1`. The axis measures every
-/// bucket `b` and `b + 1`, so linear interpolation never spans a tactic switch,
-/// plus mid-bucket points where a bucket is wider than 128 rows (tile-count
-/// steps inside one tactic).
-fn hybrid_bucket_m_axis() -> Vec<f64> {
-    let buckets: Vec<u32> = (0..=8)
+/// `(b_prev, b]` and may switch between `b` and `b + 1`. Up to 65,536 the axis
+/// measures every bucket `b` and `b + 1`, so linear interpolation never spans a
+/// tactic switch, and the middle of the wide ones (tile-count steps inside one
+/// tactic). From there to 1,048,576 it doubles.
+fn hybrid_bucket_m_axis() -> Vec<u32> {
+    let buckets = (0..=8)
         .map(|i| 1u32 << i)
         .chain((512..=2048).step_by(256))
         .chain((2560..=4096).step_by(512))
-        .chain([HYBRID_BUCKET_M_MAX])
-        .collect();
+        .chain((13..=16).map(|i| 1u32 << i));
     let mut m: Vec<u32> = buckets
-        .iter()
-        .flat_map(|&b| [b, b + 1])
+        .flat_map(|b| [b, b + 1])
         .chain((384..=2048).step_by(256))
         .chain((2304..=4096).step_by(512))
-        .chain((4608..=HYBRID_BUCKET_M_MAX).step_by(512))
-        .filter(|&v| v <= HYBRID_BUCKET_M_MAX)
+        .chain((4608..=8192).step_by(512))
+        .chain([12_288, 24_576, 49_152])
+        .chain((17..=20).map(|i| 1u32 << i))
         .collect();
     m.sort_unstable();
     m.dedup();
-    Axis::values(m)
+    m
 }
 
 /// `m` axis for `flashinfer_fp8_tensor`: the hybrid-bucket axis plus every
-/// multiple of 64 up to its top.
+/// multiple of 64 up to 8192.
 ///
 /// Its bucket winner is often a cuBLASLt or CUTLASS kernel whose tile count
 /// steps with the actual `m`, not the bucket, so time inside one wide bucket is
 /// a staircase (steps every 64-256 rows on B200). A step-8 scan of two
 /// projection shapes cut the mean linear-interpolation error from 2.7-3.3%
 /// (bucket points only) to 2.0%.
-fn fp8_tensor_m_axis() -> Vec<f64> {
-    let mut m: Vec<u32> = hybrid_bucket_m_axis()
-        .into_iter()
-        .map(|v| v as u32)
-        .chain((64..=HYBRID_BUCKET_M_MAX).step_by(64))
-        .collect();
+fn fp8_tensor_m_axis() -> Vec<u32> {
+    let mut m = hybrid_bucket_m_axis();
+    m.extend((64..=8192).step_by(64));
     m.sort_unstable();
     m.dedup();
-    Axis::values(m)
+    m
 }
 
 impl KernelSpec for SingleGemmSpec {
@@ -89,29 +82,23 @@ impl KernelSpec for SingleGemmSpec {
     const KIND: KernelKind = "single_gemm";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
-    fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        // FlashInfer's MXFP8 GEMM is tuned per hybrid bucket. DeepGEMM's
-        // (`deepgemm_mxfp8`) picks its tile per exact m with no tuner and runs
-        // prefill steps far past the bucket axis' 8192 top, so it keeps the
-        // generic axis below, as does a mixed backend list.
-        if config.dtype == DType::Mxfp8E4m3
-            && config
-                .backends
-                .iter()
-                .all(|b| b.starts_with("flashinfer_mxfp8"))
-        {
-            return SweepGrid::new(vec![hybrid_bucket_m_axis()]);
-        }
-        // A mixed backend list keeps the generic axis below.
-        if config.backends.as_slice() == ["flashinfer_fp8_tensor"] {
-            return SweepGrid::new(vec![fp8_tensor_m_axis()]);
-        }
-        // Dense decode routinely evaluates GEMMs below the shared token axis'
-        // m=32 floor. Keep those points measured instead of extrapolating the
-        // first [32, 64] segment into the scheduler's common 1..16 batches.
-        // This extension is GEMM-local so attention/norm/elementwise grids do
-        // not inherit forty unrelated Llama-3 profiling rows.
+    /// Dense decode routinely evaluates GEMMs below the shared token axis'
+    /// m=32 floor, so 1..16 are measured too.
+    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::chain([Axis::pow2(0, 4), Axis::token_axis()])])
+    }
+
+    /// The backends tuned per token bucket are measured around their buckets.
+    fn backend_grid(config: &Self::Config, backend: &'static str) -> Option<BackendGrid> {
+        let axis = match backend {
+            "flashinfer_mxfp8" | "flashinfer_mxfp8_prequantized" => hybrid_bucket_m_axis(),
+            "flashinfer_fp8_tensor" => fp8_tensor_m_axis(),
+            _ => return None,
+        };
+        let grid = SweepGrid::new(vec![Axis::values(axis)]);
+        let infeasible = Self::infeasible_mask(config, &grid);
+        let rows = Self::enumerate(config, &grid, backend);
+        Some(BackendGrid::new(grid, &["m"], Self::cache_kind(backend), &infeasible, rows))
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
@@ -265,81 +252,48 @@ mod tests {
         }
     }
 
+    /// The axis `backend` is measured on.
+    fn axis(cfg: &SingleGemmKernelConfig, backend: &'static str) -> Vec<f64> {
+        let own = SingleGemmSpec::backend_grid(cfg, backend).map(|own| own.grid);
+        own.unwrap_or_else(|| SingleGemmSpec::sweep_grid(cfg)).axes()[0].clone()
+    }
+
     /// FlashInfer rounds `m` up to its hybrid tuning bucket, so a tactic switch
     /// sits between bucket `b` and `b + 1`. Missing either side makes the
     /// linear cache interpolate across two different kernels.
     #[test]
-    fn mxfp8_grid_brackets_every_flashinfer_tuning_bucket() {
-        let grid = SingleGemmSpec::sweep_grid(&mxfp8_cfg());
-        let axis = &grid.axes()[0];
-        let has = |v: u32| axis.contains(&(v as f64));
-        let buckets = [
-            1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2560, 3072,
-            3584, 4096, 8192,
-        ];
-        for b in buckets {
-            assert!(has(b), "bucket {b} missing");
-            if b < 8192 {
-                assert!(has(b + 1), "first m past bucket {b} missing");
+    fn tuned_backends_are_measured_on_both_sides_of_every_bucket() {
+        let cfg = mxfp8_cfg();
+        for backend in ["flashinfer_mxfp8", "flashinfer_mxfp8_prequantized", "flashinfer_fp8_tensor"] {
+            let axis = axis(&cfg, backend);
+            for b in [
+                1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2560,
+                3072, 3584, 4096, 8192, 16_384, 32_768, 65_536,
+            ] {
+                assert!(axis.contains(&f64::from(b)), "{backend}: bucket {b} missing");
+                assert!(axis.contains(&f64::from(b + 1)), "{backend}: first m past bucket {b} missing");
             }
+            assert!(axis.windows(2).all(|w| w[0] < w[1]), "axis must be strictly increasing");
+            assert_eq!(axis.last(), Some(&1_048_576.0));
         }
-        assert!(axis.windows(2).all(|w| w[0] < w[1]), "axis must be strictly increasing");
-        assert_eq!(axis.first(), Some(&1.0));
-        assert_eq!(axis.last(), Some(&8192.0));
-        assert_eq!(axis.len(), 58);
+        let tensor = axis(&cfg, "flashinfer_fp8_tensor");
+        assert!(tensor.windows(2).all(|w| w[0] >= 8192.0 || w[1] - w[0] <= 64.0));
     }
 
-    /// Per-tensor FP8 `bmm_fp8(backend="auto")` is tuned per the same hybrid
-    /// buckets, so its axis must bracket every bucket; block-scaled DeepGEMM
-    /// shares the `fp8_e4m3` dtype but no tuner, and a mixed backend list must
-    /// not inherit one backend's axis.
+    /// A backend's rows are the same whichever candidates stand beside it. They
+    /// used to follow the list, so adding a candidate changed the price of the
+    /// ones already there.
     #[test]
-    fn fp8_tensor_axis_brackets_buckets_and_follows_the_backend() {
-        let fp8 = |backends: Vec<&'static str>| SingleGemmKernelConfig {
-            backends,
-            gpu_name: "NVIDIA B200".to_string(),
-            n: 16384.into(),
-            k: 5120.into(),
-            dtype: DType::Fp8E4m3,
-        };
-        let hybrid = SingleGemmSpec::sweep_grid(&mxfp8_cfg());
-        let generic = SingleGemmSpec::sweep_grid(&fp8(vec!["deepgemm"]));
-        let tensor = SingleGemmSpec::sweep_grid(&fp8(vec!["flashinfer_fp8_tensor"]));
-        let axis = &tensor.axes()[0];
-        assert!(hybrid.axes()[0].iter().all(|m| axis.contains(m)));
-        assert!(axis.windows(2).all(|w| w[0] < w[1] && w[1] - w[0] <= 64.0));
-        assert_eq!(axis.last(), Some(&8192.0));
-        assert!(axis.len() <= 500);
-        assert_ne!(generic.axes(), tensor.axes());
-        assert_eq!(
-            SingleGemmSpec::sweep_grid(&fp8(vec!["flashinfer_fp8_tensor", "deepgemm"])).axes(),
-            generic.axes()
-        );
-    }
-
-    /// DeepInfer's DeepGEMM MXFP8 linear has no tuning buckets and runs
-    /// prefill steps of far more than 8192 rows per rank; capping it at the FlashInfer
-    /// bucket axis' 8192 would extrapolate every long prefill.
-    #[test]
-    fn deepgemm_mxfp8_axis_spans_prefill_rows_and_ignores_flashinfer_buckets() {
-        let cfg = |backends: Vec<&'static str>| SingleGemmKernelConfig {
-            backends,
+    fn a_backends_axis_does_not_depend_on_the_other_candidates() {
+        let alone = mxfp8_cfg();
+        let mixed = SingleGemmKernelConfig {
+            backends: vec!["flashinfer_mxfp8", "deepgemm_mxfp8"],
             ..mxfp8_cfg()
         };
-        let generic = SingleGemmSpec::sweep_grid(&SingleGemmKernelConfig {
-            dtype: DType::Bf16,
-            ..cfg(vec!["torch"])
-        });
-        let deepgemm = SingleGemmSpec::sweep_grid(&cfg(vec!["deepgemm_mxfp8"]));
-        assert_eq!(deepgemm.axes(), generic.axes());
-        assert_eq!(deepgemm.axes()[0].last(), Some(&1_048_576.0));
-        let mixed = SingleGemmSpec::sweep_grid(&cfg(vec!["flashinfer_mxfp8", "deepgemm_mxfp8"]));
-        assert_eq!(mixed.axes(), generic.axes());
-        let flashinfer = SingleGemmSpec::sweep_grid(&cfg(vec![
-            "flashinfer_mxfp8",
-            "flashinfer_mxfp8_prequantized",
-        ]));
-        assert_eq!(flashinfer.axes()[0].last(), Some(&8192.0));
+        for backend in ["flashinfer_mxfp8", "deepgemm_mxfp8"] {
+            assert_eq!(axis(&alone, backend), axis(&mixed, backend), "{backend}");
+        }
+        assert_ne!(axis(&mixed, "flashinfer_mxfp8"), axis(&mixed, "deepgemm_mxfp8"));
     }
 
     #[test]

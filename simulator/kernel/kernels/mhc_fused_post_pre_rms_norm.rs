@@ -125,18 +125,8 @@ pub(crate) fn one_launch_grid(
         sweep_grid().axes()[0].clone(),
         Axis::wave_edges(ONE_LAUNCH_WAVE_TOKENS, ONE_LAUNCH_WAVES),
     ])]);
-    let infeasible = infeasible(&grid);
-    let specs = enumerate(&grid)
-        .into_iter()
-        .enumerate()
-        .map(|(cell, spec)| (infeasible.get(cell) != Some(&true)).then_some(spec))
-        .collect();
-    BackendGrid {
-        grid,
-        axis_names: &["num_tokens"],
-        cache_kind: CacheKind::Cache1DLinear,
-        specs,
-    }
+    let (infeasible, rows) = (infeasible(&grid), enumerate(&grid));
+    BackendGrid::new(grid, &["num_tokens"], CacheKind::Cache1DLinear, &infeasible, rows)
 }
 
 pub struct MhcFusedPostPreRmsNormSpec;
