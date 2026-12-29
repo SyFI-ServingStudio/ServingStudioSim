@@ -1,27 +1,24 @@
 //! Most-prefix-matched-first pending-request selection.
 //!
 //! Unlike the other policies, the ranking key here is not an enqueue-time fact:
-//! how much of a request's declared prefix is actually resident decays with
-//! every eviction. Re-scoring the whole pending set each time the lifecycle
-//! forms a batch would be O(n) per iteration, which this hot path cannot pay.
+//! how much of a request's declared prefix is resident changes while it waits.
+//! Requests queue in two heaps, by which way it can change.
 //!
-//! Instead the heap holds a cached key that is always an **upper bound** on the
-//! live value, and only the head is ever reconciled:
+//! **Its own session's context, or a pinned prefix (`own`)** only ever shrinks:
+//! the session returned its KV before this request was even enqueued. The heap
+//! holds a cached key that is always an upper bound on the live value, and only
+//! the head is ever reconciled. The seed is the exact resident length at
+//! enqueue (`AdmissionCandidate::resident_prefix_tokens`), deliberately not the
+//! declared length, which would over-state every request whose prefix has
+//! already been evicted and make the first reconciliation walk the queue. When
+//! the head's live value equals its cached key, it is a true maximum; when it is
+//! lower, the head is re-inserted at the corrected key and the check repeats.
+//! Each correction strictly lowers one key, so the work is O(1) amortized: one
+//! hash lookup in the common case.
 //!
-//! * the seed is the exact resident length measured at enqueue
-//!   (`AdmissionCandidate::resident_prefix_tokens`) — deliberately not the
-//!   declared length, which would over-state every request whose prefix has
-//!   already been evicted and make the first reconciliation walk the queue;
-//! * a queued request's resident prefix only ever shrinks — it grows only when
-//!   its own session returns KV, which happened before this request was even
-//!   enqueued.
-//!
-//! So every element's cached key dominates its live value, and the head's cached
-//! key dominates every other cached key. When the head's live value equals its
-//! cached key, the head is a true maximum and no other element needs to be
-//! looked at. When it is lower, the head is re-inserted at the corrected key and
-//! the check repeats. Each correction strictly lowers one key, so the work is
-//! O(1) amortized — one hash lookup in the common case.
+//! **Another session's context (`SessionInput::prefix_source`, `lent`)** also
+//! grows, when that session finishes a round. No cached key bounds it, so every
+//! such request is scored again each time, as SGLang scores its whole queue.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -30,10 +27,10 @@ use common::RequestId;
 
 use super::{AdmissionCandidate, PendingOrderPolicy};
 
-/// A candidate plus its cached upper bound on resident prefix tokens.
+/// A candidate plus its cached resident prefix tokens.
 struct MostPrefixMatched {
-    /// Upper bound on the live resident prefix. Lowered in place by
-    /// `refresh_head`; never raised.
+    /// In `own`, an upper bound on the live resident prefix; in `lent`, its
+    /// value at the last `refresh_head`.
     matched_prefix_tokens: u32,
     candidate: AdmissionCandidate,
 }
@@ -70,7 +67,8 @@ impl PartialEq for MostPrefixMatched {
 /// so a batch recomputes as few evicted tokens as possible.
 #[derive(Default)]
 pub struct LongestPrefixMatch {
-    queue: BinaryHeap<MostPrefixMatched>,
+    own: BinaryHeap<MostPrefixMatched>,
+    lent: BinaryHeap<MostPrefixMatched>,
     queued_kv_tokens: u64,
     queued_prompt_tokens: u64,
 }
@@ -79,22 +77,42 @@ impl LongestPrefixMatch {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// The heap whose head is next.
+    fn next(&mut self) -> &mut BinaryHeap<MostPrefixMatched> {
+        if self.lent.peek() > self.own.peek() {
+            &mut self.lent
+        } else {
+            &mut self.own
+        }
+    }
 }
 
 impl PendingOrderPolicy for LongestPrefixMatch {
     fn push(&mut self, candidate: AdmissionCandidate) {
         self.queued_kv_tokens += candidate.queued_kv_tokens();
         self.queued_prompt_tokens += u64::from(candidate.fresh_prompt_tokens);
-        self.queue.push(MostPrefixMatched {
+        let queue = match candidate.session_input.prefix_source() {
+            Some(_) => &mut self.lent,
+            None => &mut self.own,
+        };
+        queue.push(MostPrefixMatched {
             matched_prefix_tokens: candidate.resident_prefix_tokens,
             candidate,
         });
     }
 
     /// Reconcile the head against live KV state. See the module comment for why
-    /// touching only the head is exact.
+    /// touching only the head of `own` is exact.
     fn refresh_head(&mut self, matched_prefix_tokens: &mut dyn FnMut(AdmissionCandidate) -> u32) {
-        while let Some(head) = self.queue.peek() {
+        if !self.lent.is_empty() {
+            let mut lent = std::mem::take(&mut self.lent).into_vec();
+            for entry in &mut lent {
+                entry.matched_prefix_tokens = matched_prefix_tokens(entry.candidate);
+            }
+            self.lent = lent.into();
+        }
+        while let Some(head) = self.own.peek() {
             let live = matched_prefix_tokens(head.candidate);
             if live >= head.matched_prefix_tokens {
                 // Not an over-estimate, so the head is a true maximum. (A live
@@ -102,18 +120,21 @@ impl PendingOrderPolicy for LongestPrefixMatch {
                 // already dominates every other cached key.)
                 break;
             }
-            let mut stale = self.queue.pop().expect("peeked a head");
+            let mut stale = self.own.pop().expect("peeked a head");
             stale.matched_prefix_tokens = live;
-            self.queue.push(stale);
+            self.own.push(stale);
         }
     }
 
     fn peek(&self) -> Option<AdmissionCandidate> {
-        self.queue.peek().map(|entry| entry.candidate)
+        self.lent
+            .peek()
+            .max(self.own.peek())
+            .map(|entry| entry.candidate)
     }
 
     fn pop(&mut self) -> Option<AdmissionCandidate> {
-        let candidate = self.queue.pop()?.candidate;
+        let candidate = self.next().pop()?.candidate;
         self.queued_kv_tokens -= candidate.queued_kv_tokens();
         self.queued_prompt_tokens -= u64::from(candidate.fresh_prompt_tokens);
         Some(candidate)
@@ -123,19 +144,15 @@ impl PendingOrderPolicy for LongestPrefixMatch {
     /// keeps normal selection incremental and preserves one owner of membership.
     fn remove(&mut self, request: RequestId) -> Option<AdmissionCandidate> {
         let mut removed = None;
-        let retained = std::mem::take(&mut self.queue)
-            .into_vec()
-            .into_iter()
-            .filter_map(|entry| {
-                if entry.candidate.request_id == request {
+        for queue in [&mut self.own, &mut self.lent] {
+            queue.retain(|entry| {
+                let found = entry.candidate.request_id == request;
+                if found {
                     removed = Some(entry.candidate);
-                    None
-                } else {
-                    Some(entry)
                 }
-            })
-            .collect::<Vec<_>>();
-        self.queue = BinaryHeap::from(retained);
+                !found
+            });
+        }
         if let Some(candidate) = removed {
             self.queued_kv_tokens -= candidate.queued_kv_tokens();
             self.queued_prompt_tokens -= u64::from(candidate.fresh_prompt_tokens);
@@ -144,13 +161,14 @@ impl PendingOrderPolicy for LongestPrefixMatch {
     }
 
     fn contains(&self, request: RequestId) -> bool {
-        self.queue
+        self.own
             .iter()
+            .chain(&self.lent)
             .any(|entry| entry.candidate.request_id == request)
     }
 
     fn len(&self) -> usize {
-        self.queue.len()
+        self.own.len() + self.lent.len()
     }
 
     fn queued_kv_tokens(&self) -> u64 {
@@ -167,7 +185,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use common::{SessionInput, Time};
+    use common::{PrefixSource, SessionInput, Time};
 
     /// `declared` and `resident` are supplied separately on purpose: the whole
     /// point of the policy is that they differ once anything has been evicted.
@@ -228,6 +246,36 @@ mod tests {
         policy.push(candidate(2, 1, 20, 40_000, 40_000));
 
         assert_eq!(policy.peek().expect("a head").request_id, RequestId(2));
+    }
+
+    /// Catches a queue that only ever lowers a request's match: another session
+    /// can finish, and lend a queued request its prefix, while it waits.
+    #[test]
+    fn a_prefix_another_session_lends_while_queued_promotes_its_request() {
+        let mut policy = LongestPrefixMatch::new();
+        policy.push(candidate(1, 0, 10, 50_000, 50_000));
+        let mut borrower = candidate(2, 1, 20, 90_000, 0);
+        let SessionInput::Session { prefix_source, .. } = &mut borrower.session_input else {
+            unreachable!()
+        };
+        *prefix_source = Some(PrefixSource {
+            session_id: 30,
+            own_prefix_tokens: 0,
+        });
+        policy.push(borrower);
+        let mut before = resident(&[(10, 50_000), (20, 0)]);
+        policy.refresh_head(&mut |c| before.score(c));
+        assert_eq!(policy.peek().expect("a head").request_id, RequestId(1));
+
+        let mut lent = resident(&[(10, 50_000), (20, 90_000)]);
+        policy.refresh_head(&mut |c| lent.score(c));
+        assert_eq!(policy.peek().expect("a head").request_id, RequestId(2));
+
+        // And it is evicted again.
+        policy.refresh_head(&mut |c| before.score(c));
+        assert_eq!(policy.pop().expect("a head").request_id, RequestId(1));
+        assert_eq!(policy.pop().expect("a head").request_id, RequestId(2));
+        assert_eq!(policy.queued_kv_tokens(), 0);
     }
 
     #[test]

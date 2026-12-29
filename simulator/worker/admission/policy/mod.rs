@@ -4,10 +4,9 @@
 //! ranking facts once, at enqueue time, then use `peek` to test the selected
 //! request against token/KV gates. A rejected head stays queued.
 //!
-//! One fact — `resident_prefix_tokens` — decays while a request waits. Rather
-//! than re-measure the whole pending set (O(n) on the per-iteration hot path),
-//! the lifecycle offers `refresh_head`, and a policy that ranks on it keeps the
-//! frozen value as an upper bound and reconciles only its head. See
+//! One fact — `resident_prefix_tokens` — changes while a request waits. The
+//! lifecycle offers `refresh_head`, and a policy that ranks on it asks again
+//! there, for as few requests as keep its order exact. See
 //! [`LongestPrefixMatch`].
 
 use serde::Deserialize;
@@ -168,10 +167,9 @@ pub struct AdmissionCandidate {
     /// reuse this request would get, not the `declared_prefix_tokens` it claims.
     ///
     /// Frozen like every other field here, but unlike them it can go out of date:
-    /// the prefix may be evicted while the request waits. It only ever shrinks
-    /// (the session's own predecessor returned its KV before this request was
-    /// enqueued), so it stays an upper bound, which is what lets
-    /// [`PendingOrderPolicy::refresh_head`] reconcile just the head.
+    /// the prefix may be evicted while the request waits, or, when another
+    /// session lends it (`SessionInput::prefix_source`), arrive. A policy that
+    /// ranks on it asks again in [`PendingOrderPolicy::refresh_head`].
     pub resident_prefix_tokens: u32,
     /// True when this queue entry came from decode retraction and must
     /// re-prefill its emitted-output context without resetting TTFT.
@@ -255,7 +253,7 @@ pub trait PendingOrderPolicy {
 
     /// Reconcile the head with live KV state before the lifecycle reads it.
     /// `resident_prefix_tokens` re-answers what `AdmissionCandidate` froze at
-    /// enqueue, which decays as the prefix cache evicts.
+    /// enqueue, which changes as the prefix cache evicts and retains.
     ///
     /// Default no-op: a policy ranking on facts that cannot go stale pays
     /// nothing, and the lifecycle calls this unconditionally.
