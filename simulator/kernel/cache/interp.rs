@@ -79,6 +79,18 @@ impl Metrics4 {
         }
     }
 
+    /// A 2D cell that lacks one corner, read on the plane through the other
+    /// three: `opposite` faces the missing corner, `along0` and `along1` are its
+    /// neighbours, and `s`, `t` in `[0, 1]` the query's distance from it on each
+    /// axis. Also returns whether the query lies past the three points' triangle.
+    pub(crate) fn on_three_corners(opposite: Metrics4, along0: Metrics4, along1: Metrics4, s: f32, t: f32) -> (Metrics4, bool) {
+        let mut plane = Metrics4::ZERO;
+        plane.add_scaled(opposite, 1.0 - s - t);
+        plane.add_scaled(along0, s);
+        plane.add_scaled(along1, t);
+        (plane, s + t > 1.0 + 1e-5)
+    }
+
     pub fn scale(&mut self, factor: f32) {
         self.time_ms *= factor;
         self.flops *= factor;

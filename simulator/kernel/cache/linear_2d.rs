@@ -21,8 +21,9 @@ pub struct Cache2DLinear {
     /// R*C cells, row-major over `(xs0, xs1)`, stored *dense* (16B each, no
     /// `Option` discriminant) for cache density and a branch-free hot path. A
     /// cell whose fit-time sample was non-finite holds `Metrics4::ZERO` and is
-    /// marked `false` in `valid`; lookups leaning on it renormalize over the
-    /// surviving corners.
+    /// marked `false` in `valid`. A lookup in a cell that lacks one of its four
+    /// corners reads the plane through the other three; one that lacks more
+    /// averages the surviving corners and is flagged `EXTRAPOLATED`.
     cells: Vec<Metrics4>,
     /// Per-cell finiteness, parallel to `cells`. Only consulted on the
     /// dropped-corner slow path (`!all_finite`).
@@ -235,7 +236,21 @@ impl Cache2DLinear {
             return Some((acc, outside));
         }
 
-        // A weighted corner was dropped as non-finite. Blend the surviving
+        // One of four corners missing: the edge of the shapes that exist (a
+        // fresh prefill has as many queries as keys) cuts through this cell.
+        let inside = |t: f32| t > f32::EPSILON && t < 1.0 - f32::EPSILON;
+        let missing = |corner: &usize| corners[*corner].2.is_none();
+        if let (Some(gone), true, true) = ((0..4).find(missing), inside(t0), inside(t1)) {
+            let facing = 3 - gone;
+            if let (Some(facing_cell), Some(along0), Some(along1)) = (corners[facing].2, corners[facing ^ 2].2, corners[facing ^ 1].2) {
+                let s = if facing & 2 == 0 { t0 } else { 1.0 - t0 };
+                let t = if facing & 1 == 0 { t1 } else { 1.0 - t1 };
+                let (plane, past) = Metrics4::on_three_corners(facing_cell, along0, along1, s, t);
+                return Some((plane, outside || past));
+            }
+        }
+
+        // More corners were dropped. Blend the surviving
         // corners using their weights clamped to non-negative, so the result
         // stays a convex combination of real measurements. When no positive weight remains
         // (the query sits on the dropped corner itself), fall back to the
@@ -417,6 +432,14 @@ mod tests {
 
         for &x0 in &probes0 {
             for &x1 in &probes1 {
+                // One corner of four missing is the plane's, tested on its own.
+                let (i0, i1, t0, _) = crate::cache::interp::locate(&cache.xs0, x0);
+                let (j0, j1, t1, _) = crate::cache::interp::locate(&cache.xs1, x1);
+                let between = |t: f32| t > 0.0 && t < 1.0;
+                let gone = [(i0, j0), (i0, j1), (i1, j0), (i1, j1)].iter().filter(|&&(i, j)| opt_cells[i * c + j].is_none()).count();
+                if gone == 1 && between(t0) && between(t1) {
+                    continue;
+                }
                 let got = cache.interpolate_cell(x0, x1);
                 let want = interpolate_oracle(&cache.xs0, &cache.xs1, &opt_cells, x0, x1);
                 let (Some((got_m, got_ex)), Some((want_m, want_ex))) = (got, want) else {
@@ -634,13 +657,22 @@ mod tests {
     }
 
     #[test]
-    fn an_interior_lookup_that_leans_on_a_dropped_corner_is_flagged() {
-        let grid = SweepGrid::new(vec![vec![1.0, 2.0], vec![10.0, 20.0]]);
-        let samples = vec![sample(1.0), sample(2.0), sample(3.0), nan_sample()];
-        let (cache, _) = Cache2DLinear::from_samples(&grid, &samples);
-        let partial = cache.eval(&[1.5, 15.0]);
-        assert!(partial.m.time_ms > 0.0);
-        assert_eq!(partial.coverage, CoverageFlags::EXTRAPOLATED);
+    fn a_cell_missing_one_corner_reads_the_plane_of_the_other_three() {
+        // time = 1 + 2 * x0 + 3 * x1, a plane, whichever corner is missing.
+        let grid = SweepGrid::new(vec![vec![0.0, 1.0], vec![0.0, 1.0]]);
+        for gone in 0..4 {
+            let samples: Vec<_> = (0..4)
+                .map(|corner| if corner == gone { nan_sample() } else { sample(1.0 + 2.0 * f64::from(corner >> 1) + 3.0 * f64::from(corner & 1)) })
+                .collect();
+            let (cache, _) = Cache2DLinear::from_samples(&grid, &samples);
+            for (x0, x1) in [(0.5, 0.5), (0.25, 0.25), (0.75, 0.75), (0.25, 0.75), (0.75, 0.25)] {
+                let read = cache.eval(&[x0, x1]);
+                assert!((f64::from(read.m.time_ms) - (1.0 + 2.0 * x0 + 3.0 * x1)).abs() < 1e-5, "{gone} ({x0},{x1}) {}", read.m.time_ms);
+                // Nearer to the missing corner than the triangle of the three reaches.
+                let from_gone = (x0 - f64::from(gone >> 1)).abs() + (x1 - f64::from(gone & 1)).abs();
+                assert_eq!(read.coverage.contains(CoverageFlags::EXTRAPOLATED), from_gone < 1.0 - 1e-9, "{gone} ({x0},{x1})");
+            }
+        }
     }
 
     #[test]
