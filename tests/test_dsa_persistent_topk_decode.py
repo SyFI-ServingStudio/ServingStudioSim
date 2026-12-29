@@ -2,20 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
-import shutil
 import subprocess
 import sys
-import threading
-import time
 from dataclasses import fields
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
-from fixtures.fake_torch import fake_cuda_torch
 
 from profiling import perf_api
 from profiling.db.args import DType
@@ -171,9 +164,7 @@ def test_native_runner_ref_resolves_without_importing_heavy_stack() -> None:
                 "find_kernel_profiler_spec; runner = find_kernel_profiler_spec("
                 "'dsa_persistent_topk_decode', 'vllm_cuda').runner_ref.load(); "
                 "print(runner.__module__); print(runner.__name__); "
-                "print('torch' in sys.modules); print('vllm' in sys.modules); "
-                "print('profiling.runners.attention.dsa_persistent_topk_native.loader' "
-                "in sys.modules)"
+                "print('torch' in sys.modules); print('vllm' in sys.modules)"
             ),
         ],
         check=True,
@@ -185,264 +176,7 @@ def test_native_runner_ref_resolves_without_importing_heavy_stack() -> None:
         "profile_dsa_persistent_topk_decode_vllm_cuda",
         "False",
         "False",
-        "False",
     ]
-
-
-def test_native_source_manifest_and_required_hashes_are_enforced() -> None:
-    from profiling.runners.attention.dsa_persistent_topk_native import loader
-
-    asset_root = Path(loader.__file__).resolve().parent
-    manifest = json.loads((asset_root / "source_manifest.json").read_text(encoding="utf-8"))
-    verified = loader.verify_vendored_sources()
-    assert manifest["upstream"] == {
-        "project": "vLLM",
-        "version": "v0.23.0",
-        "commit": "0fc695fc6d1d82e9a5ac6835ac8e4e1c83703665",
-        "repository": "https://github.com/vllm-project/vllm",
-        "license": "Apache-2.0",
-    }
-    assert manifest["implementation"] == {
-        "kind": "corrected_v0_23_derived",
-        "correction_id": "all-cooperative-radix-with-radix-iteration-v1",
-        "correction_manifest": "correction_manifest.json",
-        "description": (
-            "The loader preserves byte-identical upstream assets and compiles "
-            "deterministic corrected copies in its worker-local cache."
-        ),
-    }
-    assert verified["upstream/topk.cu"] == (
-        "2c90ef9391e1d6bd6ca65c05841597569cf629451f25a1ed4446aa5b34f1d917"
-    )
-    assert verified["upstream/persistent_topk.cuh"] == (
-        "1d92c234493599e4d57d793eda2cf3b8efa246415425dd2ac881935b25b950ee"
-    )
-    assert verified["correction_manifest.json"] == (
-        "a6e00159afa31b110950e1fbfcbe3118df8c549bf56f01052f7eeb99c549d001"
-    )
-    assert set(verified) == {record["local_path"] for record in manifest["files"]}
-    for relative, expected in verified.items():
-        assert hashlib.sha256((asset_root / relative).read_bytes()).hexdigest() == expected
-
-
-def test_native_source_hash_failure_is_clear_and_precedes_build(tmp_path) -> None:
-    from profiling.runners.attention.dsa_persistent_topk_native import loader
-
-    copied = tmp_path / "native"
-    shutil.copytree(Path(loader.__file__).resolve().parent, copied)
-    with (copied / "upstream" / "topk.cu").open("ab") as handle:
-        handle.write(b"\n// tampered\n")
-    with pytest.raises(loader.NativeExtensionLoadError, match="source hash mismatch.*topk.cu"):
-        loader.verify_vendored_sources(copied)
-
-
-def test_native_correction_derivation_is_deterministic_and_preserves_upstream(
-    tmp_path,
-) -> None:
-    from profiling.runners.attention.dsa_persistent_topk_native import loader
-
-    asset_root = Path(loader.__file__).resolve().parent
-    upstream_hashes = {
-        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in (asset_root / "upstream").iterdir()
-    }
-    first = tmp_path / "first"
-    second = tmp_path / "second"
-    expected = {
-        "binding.cpp": "ea1b70c6f70fd2ce683706e5ea0f444a8d57b97747b07609fce74f3497839d6d",
-        "persistent_topk.cuh": ("e0aeea8a0bb7d4be12c45b7d643c24489054d8410aa0e07648cb291050411a94"),
-        "topk.cu": "937bece0a889b353b1c2e9148a55f00c37a1791cd1d5e6f05bb7fb98da675084",
-        "torch_utils.h": "f619e1943039a67a3254f7e0679e1f3e0faa9d8fccae795f3b20df9e91a8a429",
-    }
-
-    assert loader._derive_corrected_sources(first) == expected
-    assert loader._derive_corrected_sources(second) == expected
-    assert {
-        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in (asset_root / "upstream").iterdir()
-    } == upstream_hashes
-    assert (first / "topk.cu").read_bytes() == (second / "topk.cu").read_bytes()
-    assert (first / "persistent_topk.cuh").read_bytes() == (
-        second / "persistent_topk.cuh"
-    ).read_bytes()
-
-
-def test_corrected_source_encodes_all_radix_and_radix_iteration_invariants(
-    tmp_path,
-) -> None:
-    from profiling.runners.attention.dsa_persistent_topk_native import loader
-
-    source_dir = tmp_path / "corrected"
-    loader._derive_corrected_sources(source_dir)
-    host = (source_dir / "topk.cu").read_text(encoding="utf-8")
-    kernel = (source_dir / "persistent_topk.cuh").read_text(encoding="utf-8")
-
-    assert "if (num_rows > 32 && max_smem_per_block >= 128 * 1024)" not in host
-    assert "static_cast<uint32_t>(max_seq_len) > static_cast<uint32_t>(TopK)" in host
-    assert "FilteredTopK fallback failed" not in host
-    assert "if (cta_in_group != 0 && params.max_seq_len <= TopK) return;" in kernel
-    assert "uint32_t radix_iter = 0;" in kernel
-    assert "barrier_phase, radix_iter, tx);" in kernel
-    assert "radix_iter++;" in kernel
-    assert "barrier_phase, iter, tx);" not in kernel
-    dispatch = kernel[
-        kernel.index("for (uint32_t iter = 0;") : kernel.index("}  // namespace persistent")
-    ]
-    assert "histogram_2048_topk<TopK>" not in dispatch
-    assert "histogram_256_topk<TopK>" not in dispatch
-
-
-def test_native_correction_and_derived_source_tampering_fail(tmp_path) -> None:
-    from profiling.runners.attention.dsa_persistent_topk_native import loader
-
-    asset_root = Path(loader.__file__).resolve().parent
-    copied = tmp_path / "native"
-    shutil.copytree(asset_root, copied)
-    correction_path = copied / "correction_manifest.json"
-    correction_path.write_text(correction_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
-    with pytest.raises(
-        loader.NativeExtensionLoadError,
-        match="source hash mismatch for correction_manifest.json",
-    ):
-        loader.verify_vendored_sources(copied)
-
-    source_dir = tmp_path / "derived"
-    expected = loader._derive_corrected_sources(source_dir)
-    with (source_dir / "persistent_topk.cuh").open("ab") as handle:
-        handle.write(b"\n// tampered\n")
-    with pytest.raises(loader.NativeExtensionLoadError, match="build-source mismatch"):
-        loader._verify_derived_sources(source_dir, expected)
-
-
-def test_native_fingerprint_and_marker_include_correction_identity(tmp_path) -> None:
-    from profiling.runners.attention.dsa_persistent_topk_native import loader
-
-    fake_torch = SimpleNamespace(
-        __version__="2.10.0+cu128",
-        version=SimpleNamespace(cuda="12.8"),
-    )
-    source_hashes = loader.verify_vendored_sources()
-    correction = loader._read_correction_manifest()
-    fingerprint = loader._build_fingerprint(fake_torch, source_hashes, correction)
-    assert fingerprint == loader._build_fingerprint(fake_torch, source_hashes, correction)
-
-    source_dir = tmp_path / "corrected_source"
-    derived = loader._derive_corrected_sources(source_dir)
-    artifact = tmp_path / "extension.so"
-    artifact.write_bytes(b"synthetic extension")
-    marker = tmp_path / "complete.json"
-    loader._write_complete_marker(
-        marker,
-        artifact=artifact,
-        fingerprint=fingerprint,
-        source_hashes=source_hashes,
-        derived_source_hashes=derived,
-        correction=correction,
-    )
-    loader._validate_complete_marker(
-        marker,
-        artifact=artifact,
-        fingerprint=fingerprint,
-        source_hashes=source_hashes,
-        derived_source_hashes=derived,
-        correction=correction,
-        source_dir=source_dir,
-    )
-    payload = json.loads(marker.read_text(encoding="utf-8"))
-    payload["correction"]["id"] = "tampered"
-    marker.write_text(json.dumps(payload), encoding="utf-8")
-    with pytest.raises(loader.NativeExtensionLoadError, match="correction mismatch"):
-        loader._validate_complete_marker(
-            marker,
-            artifact=artifact,
-            fingerprint=fingerprint,
-            source_hashes=source_hashes,
-            derived_source_hashes=derived,
-            correction=correction,
-            source_dir=source_dir,
-        )
-
-
-def test_native_build_lock_serializes_concurrent_workers(tmp_path) -> None:
-    from profiling.runners.attention.dsa_persistent_topk_native.loader import (
-        _exclusive_build_lock,
-    )
-
-    lock = tmp_path / "extension.lock"
-    first_entered = threading.Event()
-    allow_first_exit = threading.Event()
-    order: list[str] = []
-
-    def first() -> None:
-        with _exclusive_build_lock(lock):
-            order.append("first-enter")
-            first_entered.set()
-            assert allow_first_exit.wait(timeout=5)
-            order.append("first-exit")
-
-    def second() -> None:
-        assert first_entered.wait(timeout=5)
-        with _exclusive_build_lock(lock):
-            order.append("second-enter")
-
-    first_thread = threading.Thread(target=first)
-    second_thread = threading.Thread(target=second)
-    first_thread.start()
-    second_thread.start()
-    assert first_entered.wait(timeout=5)
-    time.sleep(0.05)
-    assert order == ["first-enter"]
-    allow_first_exit.set()
-    first_thread.join(timeout=5)
-    second_thread.join(timeout=5)
-    assert not first_thread.is_alive()
-    assert not second_thread.is_alive()
-    assert order == ["first-enter", "first-exit", "second-enter"]
-
-
-def test_native_corrected_cache_builds_once_and_reuses_marker(monkeypatch, tmp_path) -> None:
-    from profiling.runners.attention.dsa_persistent_topk_native import loader
-
-    fake_torch = SimpleNamespace(
-        __version__="2.10.0+cu128",
-        version=SimpleNamespace(cuda="12.8"),
-    )
-    state: dict[str, object | None] = {"op": None}
-    build_count = 0
-    load_count = 0
-
-    monkeypatch.setattr(loader, "_cache_root", lambda: tmp_path / "cache")
-    monkeypatch.setattr(loader, "_validate_runtime", lambda _torch: None)
-    monkeypatch.setattr(loader, "_registered_op", lambda _torch: state["op"])
-
-    def fake_build(_torch, *, build_dir, source_dir, extension_name):
-        nonlocal build_count
-        build_count += 1
-        assert source_dir.is_dir()
-        artifact = build_dir / f"{extension_name}.so"
-        artifact.write_bytes(b"corrected native extension")
-        state["op"] = object()
-        return artifact
-
-    def fake_load(_torch, artifact):
-        nonlocal load_count
-        load_count += 1
-        assert artifact.read_bytes() == b"corrected native extension"
-        state["op"] = object()
-        return state["op"]
-
-    monkeypatch.setattr(loader, "_build_library", fake_build)
-    monkeypatch.setattr(loader, "_load_library", fake_load)
-
-    first = loader.load_persistent_topk_op(fake_torch)
-    assert first is state["op"]
-    state["op"] = None  # Model a fresh worker loading the completed cache.
-    second = loader.load_persistent_topk_op(fake_torch)
-    assert second is state["op"]
-    assert first is not second
-    assert build_count == 1
-    assert load_count == 1
-    assert len(list((tmp_path / "cache").glob("*/complete.json"))) == 1
 
 
 @pytest.mark.parametrize(
@@ -523,17 +257,6 @@ def test_validate_accepts_ordinary_speculative_and_zero_context() -> None:
     speculative = validate_args(**_BASE_SPEC)
     assert ordinary[:3] == (1, 0, 1)
     assert speculative[:3] == (16, 8192, 2)
-
-
-def test_path_choice_follows_compute_capability_not_gpu_name() -> None:
-    from profiling.runners.attention.dsa_persistent_topk_decode import _uses_native_extension
-
-    # Any sm_90 part runs the corrected extension (built for sm_90 only).
-    assert _uses_native_extension(fake_cuda_torch((9, 0), "NVIDIA H100"))
-    assert _uses_native_extension(fake_cuda_torch((9, 0), "NVIDIA H200"))
-    # Everything else uses the image vLLM op, with the overflow tolerance.
-    assert not _uses_native_extension(fake_cuda_torch((10, 0), "NVIDIA B200"))
-    assert not _uses_native_extension(fake_cuda_torch((12, 0), "NVIDIA RTX PRO 6000"))
 
 
 def test_large_batches_are_accepted() -> None:
@@ -1089,32 +812,6 @@ def test_native_semantic_validation_accepts_ties_and_rejects_lower_values() -> N
         )
 
 
-@pytest.mark.parametrize(
-    ("exception_name", "expected_type"),
-    [
-        ("NativeExtensionUnsupported", ProfilerNotImplemented),
-        ("NativeExtensionBuildError", KernelLaunchFailed),
-        ("NativeExtensionLoadError", KernelLaunchFailed),
-    ],
-)
-def test_native_loader_failures_translate_to_typed_profiler_errors(
-    monkeypatch, exception_name, expected_type
-) -> None:
-    from profiling.runners.attention import dsa_persistent_topk_decode as runner
-    from profiling.runners.attention import dsa_persistent_topk_native as native
-
-    exception_type = getattr(native, exception_name)
-
-    def fail(_torch):
-        raise exception_type("synthetic native failure")
-
-    monkeypatch.setattr(native, "load_persistent_topk_op", fail)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (9, 0))
-    with pytest.raises(expected_type, match="synthetic native failure"):
-        runner._load_native_op(torch)
-
-
 @pytest.mark.parametrize("next_n", [1, 6])
 def test_native_profile_times_only_complete_op_and_returns_metrics(monkeypatch, next_n) -> None:
     from profiling.runners.attention import dsa_persistent_topk_decode as runner
@@ -1135,7 +832,6 @@ def test_native_profile_times_only_complete_op_and_returns_metrics(monkeypatch, 
         events.append(("op", args))
         return None
 
-    monkeypatch.setattr(runner, "_uses_native_extension", lambda _torch: True)
     monkeypatch.setattr(runner, "_load_native_op", lambda _torch: fake_op)
     monkeypatch.setattr(runner, "build_native_operands", lambda *args, **kwargs: operands)
     monkeypatch.setattr(runner, "validate_native_semantics", lambda *args, **kwargs: None)
@@ -1182,7 +878,6 @@ def test_native_profile_translates_op_runtime_failure(monkeypatch) -> None:
     def fail_op(*args):
         raise RuntimeError("synthetic pinned op failure")
 
-    monkeypatch.setattr(runner, "_uses_native_extension", lambda _torch: True)
     monkeypatch.setattr(runner, "_load_native_op", lambda _torch: fail_op)
     monkeypatch.setattr(runner, "build_native_operands", lambda *args, **kwargs: operands)
     monkeypatch.setattr(runner, "validate_native_semantics", lambda *args, **kwargs: None)
@@ -1222,7 +917,6 @@ def test_graph_backend_passes_capture_time_max_seq_len(
         device="cpu",
     )
     seen = []
-    monkeypatch.setattr(runner, "_uses_native_extension", lambda _torch: True)
     monkeypatch.setattr(runner, "_load_native_op", lambda _torch: lambda *a: seen.append(a[5]))
     monkeypatch.setattr(runner, "build_native_operands", lambda *args, **kwargs: operands)
     monkeypatch.setattr(runner, "validate_native_semantics", lambda *args, **kwargs: None)

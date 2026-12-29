@@ -11,16 +11,11 @@ the call) are shared with ``dsa_persistent_topk_decode_cooperative``, which
 times vLLM's ``cooperative_topk`` on the same operands.
 
 The Torch backend times the complete vectorized semantic composite. The
-production backend packages a corrected vLLM v0.23-derived
-``persistent_topk``: lengths through ``top_k`` retain the pinned natural-index
-writer, while every longer row uses the bundled cooperative radix path. Its
+production backend is the image vLLM's own ``persistent_topk``, on every GPU: its
 workspace memset and one persistent kernel write all ``top_k`` slots. The
-indexer's separate outer global index-buffer fill remains excluded. The
-corrected extension is compiled for ``sm_90`` only, so every other device calls
-the image vLLM's own ``persistent_topk`` (the alignment fork, upstream base
-04730e8). The previous image's build (3f667d7eb) had a tie-overflow bug in its
-buffered selection paths (``_overflow_buffer``), which the correctness check
-still allows for.
+indexer's separate outer global index-buffer fill is excluded. The previous
+image's build (3f667d7eb) had a tie-overflow bug in its buffered selection paths
+(``_overflow_buffer``), which the correctness check still allows for.
 """
 
 from __future__ import annotations
@@ -104,9 +99,6 @@ _MEASURED_FILL_ROWS = 64
 # an indexer over 4-token key pools selects 2048 / 4. Every backend, the fork's and
 # the Torch reference's included, shares this bound and the workspace below.
 VLLM_TOP_K = frozenset({512, 1024, 2048})
-# The corrected extension builds SASS for sm_90 only
-# (dsa_persistent_topk_native/loader.py `_CUDA_CFLAGS`).
-_NATIVE_EXTENSION_CAPABILITY = (9, 0)
 # vLLM's RADIX_TOPK_WORKSPACE_SIZE (model_executor/layers/sparse_attn_indexer.py).
 WORKSPACE_BYTES = 1024 * 1024
 
@@ -229,12 +221,6 @@ def request_context_lens(
     if ragged is None:
         return (context_len,) * batch_size
     return ragged_context_lens(batch_size, context_len, ragged.group(1), least=next_n)
-
-
-def _uses_native_extension(torch: Any) -> bool:
-    """True when the device can run the corrected sm_90 extension."""
-    capability = tuple(torch.cuda.get_device_capability(torch.cuda.current_device()))
-    return capability == _NATIVE_EXTENSION_CAPABILITY
 
 
 def _fill_measured_scores(torch: Any, logits_backing: Any, *, device: str) -> None:
@@ -476,7 +462,7 @@ def native_call(
     max_seq_len: int,
 ) -> None:
     """Call a persistent or cooperative top-k op on the shared operands: the
-    corrected extension, the image vLLM's ``persistent_topk`` or its
+    image vLLM's ``persistent_topk`` or its
     ``cooperative_topk`` (same signature)."""
     return op(
         operands.logits,
@@ -746,29 +732,11 @@ def profile_dsa_persistent_topk_decode_torch(
 
 
 def _load_native_op(torch: Any) -> Any:
-    if not _uses_native_extension(torch):
-        try:
-            from vllm import _custom_ops  # noqa: F401
-        except ImportError as exc:
-            raise ProfilerNotImplemented(
-                "the image vLLM extension is required for persistent top-k on devices "
-                "other than sm_90, where the corrected extension is not built"
-            ) from exc
-        return torch.ops._C.persistent_topk
-
-    from profiling.runners.attention.dsa_persistent_topk_native import (
-        NativeExtensionBuildError,
-        NativeExtensionLoadError,
-        NativeExtensionUnsupported,
-        load_persistent_topk_op,
-    )
-
     try:
-        return load_persistent_topk_op(torch)
-    except NativeExtensionUnsupported as exc:
-        raise ProfilerNotImplemented(str(exc)) from exc
-    except (NativeExtensionBuildError, NativeExtensionLoadError) as exc:
-        raise KernelLaunchFailed(str(exc)) from exc
+        from vllm import _custom_ops  # noqa: F401
+    except ImportError as exc:
+        raise ProfilerNotImplemented("persistent_topk requires the vLLM environment") from exc
+    return torch.ops._C.persistent_topk
 
 
 def profile_dsa_persistent_topk_decode_vllm_cuda(
@@ -782,7 +750,7 @@ def profile_dsa_persistent_topk_decode_vllm_cuda(
     index_dtype: str,
     context_mode: str,
 ) -> ComputeMetrics:
-    """Profile the persistent callable (corrected v0.23 on sm_90, image vLLM elsewhere).
+    """Profile the persistent callable of the image vLLM.
 
     For an indexer over key pools (``top_k`` 512), ``context_len`` is the row's pool
     count and ``max_model_len`` the token-wide logits width. The call passes
@@ -882,9 +850,6 @@ def _profile_vllm_cuda(
             "torch is required for the vllm_cuda dsa_persistent_topk_decode backend"
         ) from exc
 
-    # The image vLLM op carries the known buffered-path overflow bug; the
-    # corrected sm_90 extension does not, so only the former is tolerated.
-    overflow_allowed = not _uses_native_extension(torch)
     op = _load_native_op(torch)
 
     try:
@@ -905,7 +870,7 @@ def _profile_vllm_cuda(
             operands,
             top_k=top_k,
             max_seq_len=max_seq_len,
-            overflow_allowed=overflow_allowed,
+            overflow_allowed=True,
         )
 
         def kernel() -> None:
@@ -917,7 +882,7 @@ def _profile_vllm_cuda(
             )
 
         # Correctness above is the exact-shape first launch. Synchronize before
-        # formal timing so source verification, build/load, and setup are absent.
+        # formal timing so setup is absent.
         torch.cuda.synchronize()
         # CUPTI, not CUDA events. This was the only production backend in the
         # table still on `Timer.cuda_event`; the other 97 runner call sites all
