@@ -77,7 +77,8 @@ pub fn build_input(draft_tokens: u32, context: u32) {
     ngram("is_valid", Map { read: context * INT64, written: context * BOOL });
     ngram("clamp", Map { read: context * INT64, written: context * INT64 });
     ngram("tokens", Take { elements: context });
-    ngram("select", Map { read: context * (BOOL + INT32), written: context * INT32 });
+    // A masked choice between the tokens and a constant, priced as a map of the tokens: the byte of mask a token also reads is left out.
+    ngram("select", Map { read: context * INT32, written: context * INT32 });
     ngram("store", Map { read: context * INT32, written: context * INT32 });
 }
 
