@@ -395,6 +395,40 @@ def test_deepgemm_cupti_filter_is_architecture_agnostic():
     assert _DEEPGEMM_KERNEL_NAME == "paged_mqa_logits"
 
 
+def test_ragged_requests_own_the_pages_of_their_own_keys():
+    from profiling.runners.attention import dsa_paged_mqa_logits_decode as runner
+
+    mode = "ragged_exp_fill50"
+    lengths = runner._request_context_lens(3, 40, mode)
+    operands = runner._build_operands(
+        torch,
+        batch_size=3,
+        context_len=40,
+        next_n=2,
+        max_model_len=64,
+        num_heads=2,
+        head_dim=8,
+        block_size=8,
+        device="cpu",
+        context_mode=mode,
+    )
+    assert lengths[0] == 40 and lengths[0] > lengths[1] > lengths[2]
+    assert operands.context_lens.tolist() == [[n, n] for n in lengths]
+    pages = [(n + 7) // 8 for n in lengths]
+    used = torch.cat([row[:n] for row, n in zip(operands.block_table, pages)])
+    assert used.unique().numel() == sum(pages)
+    total, cells, _flops = runner._scheduled_work(
+        batch_size=3,
+        context_len=40,
+        next_n=2,
+        num_heads=2,
+        head_dim=8,
+        block_size=8,
+        context_mode=mode,
+    )
+    assert (total, cells) == (sum(pages), 2 * sum(pages) * 8)
+
+
 def test_deepgemm_check_accepts_matching_and_rejects_wrong_logits():
     from profiling.runners.attention.dsa_paged_mqa_logits_decode import (
         _build_operands,

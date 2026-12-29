@@ -97,7 +97,11 @@ def profile_dsa_persistent_topk_decode_vllm_cuda_cooperative(
         time_ms = Timer.cupti(kernel, warmup=5)
         energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
         num_bytes = logical_bytes(
-            batch_size=batch_size, context_len=context_len, next_n=next_n, top_k=top_k
+            batch_size=batch_size,
+            context_len=context_len,
+            next_n=next_n,
+            top_k=top_k,
+            context_mode=context_mode,
         )
         return ComputeMetrics(
             time_ms=float(time_ms),

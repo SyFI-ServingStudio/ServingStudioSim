@@ -1,10 +1,11 @@
 """Profilers for persistent decode top-k: the DSA indexer (GLM-5.x) and the QSA
 indexer (Qwen4Exp) alike.
 
-Logits come in three context modes: ``uniform`` (every row holds the same
+Logits come in these context modes: ``uniform`` (every row holds the same
 increasing sequence), ``uniform_random`` (same lengths, seeded normal scores)
-and ``uniform_measured`` (same lengths, seeded draws from a measured live-indexer
-score distribution); the fork backend's ``max_ragged`` lives in
+``uniform_measured`` (same lengths, seeded draws from a measured live-indexer
+score distribution) and ``ragged_measured_*`` (the same scores, requests of
+different lengths, ``_ragged_contexts``); the fork backend's ``max_ragged`` lives in
 ``dsa_persistent_topk_decode_fork``. The helpers here (operands, reference check, logical bytes,
 the call) are shared with ``dsa_persistent_topk_decode_cooperative``, which
 times vLLM's ``cooperative_topk`` on the same operands.
@@ -24,12 +25,14 @@ still allows for.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
 from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
+from profiling.runners.attention._ragged_contexts import RAGGED_SHAPE, ragged_context_lens
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
@@ -52,6 +55,8 @@ _RANDOM_CONTEXT_MODE = "uniform_random"
 # increasing template +50..+59%.
 _MEASURED_CONTEXT_MODE = "uniform_measured"
 _CONTEXT_MODES = (_CONTEXT_MODE, _RANDOM_CONTEXT_MODE, _MEASURED_CONTEXT_MODE)
+# The measured scores over requests of different lengths.
+_RAGGED_CONTEXT_MODE = re.compile(rf"ragged_measured_({RAGGED_SHAPE})")
 # fmt: off
 _MEASURED_SCORE_PROBABILITIES = (
     0, 0.01875, 0.0375, 0.05625, 0.075, 0.09375, 0.1125, 0.13125,
@@ -197,10 +202,11 @@ def validate_args(
         raise ValueError(
             f"dsa_persistent_topk_decode requires index_dtype='int32', got {index_dtype!r}"
         )
-    if context_mode not in _CONTEXT_MODES:
+    if context_mode not in _CONTEXT_MODES and not _RAGGED_CONTEXT_MODE.fullmatch(context_mode):
         raise ValueError(
             "dsa_persistent_topk_decode requires context_mode in "
-            f"{_CONTEXT_MODES}, got {context_mode!r}"
+            f"{_CONTEXT_MODES} or ragged_measured_{{power,exp,one_long}}_fill<1-99>, "
+            f"got {context_mode!r}"
         )
     return (
         batch_size,
@@ -213,6 +219,16 @@ def validate_args(
         index_dtype,
         context_mode,
     )
+
+
+def request_context_lens(
+    batch_size: int, context_len: int, next_n: int, context_mode: str
+) -> tuple[int, ...]:
+    """Each request's context: the valid length of its last row."""
+    ragged = _RAGGED_CONTEXT_MODE.fullmatch(context_mode)
+    if ragged is None:
+        return (context_len,) * batch_size
+    return ragged_context_lens(batch_size, context_len, ragged.group(1), least=next_n)
 
 
 def _uses_native_extension(torch: Any) -> bool:
@@ -260,7 +276,7 @@ def _build_common_operands(
         # Filled in place: no second [B*next_n, row_stride] source.
         generator = torch.Generator(device=device).manual_seed(0)
         logits_backing.normal_(generator=generator)
-    elif context_mode == _MEASURED_CONTEXT_MODE:
+    elif context_mode == _MEASURED_CONTEXT_MODE or _RAGGED_CONTEXT_MODE.fullmatch(context_mode):
         _fill_measured_scores(torch, logits_backing, device=device)
     else:
         # One row-sized template broadcasts into the exact padded production
@@ -275,13 +291,13 @@ def _build_common_operands(
         logits_backing.copy_(column_template)
     logits = logits_backing[:, :max_model_len]
 
-    per_request_lengths = torch.arange(
-        context_len - next_n + 1,
-        context_len + 1,
+    last_rows = torch.tensor(
+        request_context_lens(batch_size, context_len, next_n, context_mode),
         dtype=torch.int32,
         device=device,
     )
-    lengths = per_request_lengths.unsqueeze(0).expand(batch_size, next_n).contiguous()
+    rows_before_last = torch.arange(next_n - 1, -1, -1, dtype=torch.int32, device=device)
+    lengths = last_rows.unsqueeze(1) - rows_before_last
     flat_lengths = lengths.view(-1)
     out = torch.empty((num_rows, top_k), dtype=torch.int32, device=device)
     return logits_backing, logits, lengths, flat_lengths, out
@@ -625,6 +641,7 @@ def logical_bytes(
     context_len: int,
     next_n: int,
     top_k: int,
+    context_mode: str = _CONTEXT_MODE,
 ) -> int:
     """Return valid-logit, length-metadata, and output logical traffic."""
     if batch_size <= 0:
@@ -636,8 +653,11 @@ def logical_bytes(
     if top_k <= 0:
         raise ValueError("top_k must be > 0")
     num_rows = batch_size * next_n
-    per_request_sum = next_n * (2 * context_len - next_n + 1) // 2
-    return 4 * batch_size * per_request_sum + 4 * num_rows + 4 * num_rows * top_k
+    valid_logits = sum(
+        next_n * (2 * length - next_n + 1) // 2
+        for length in request_context_lens(batch_size, context_len, next_n, context_mode)
+    )
+    return 4 * valid_logits + 4 * num_rows + 4 * num_rows * top_k
 
 
 def profile_dsa_persistent_topk_decode_torch(
@@ -712,6 +732,7 @@ def profile_dsa_persistent_topk_decode_torch(
             context_len=context_len,
             next_n=next_n,
             top_k=top_k,
+            context_mode=context_mode,
         )
         bandwidth_gbps = num_bytes / (time_ms / 1000.0) / 1e9 if time_ms > 0 else 0.0
         return ComputeMetrics(
@@ -920,6 +941,7 @@ def _profile_vllm_cuda(
             context_len=context_len,
             next_n=next_n,
             top_k=top_k,
+            context_mode=context_mode,
         )
         bandwidth_gbps = num_bytes / (time_ms / 1000.0) / 1e9 if time_ms > 0 else 0.0
         return ComputeMetrics(

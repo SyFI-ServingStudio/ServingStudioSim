@@ -31,7 +31,9 @@ class DsaPersistentTopkDecodeArgs(KernelArgs):
     context_mode: str = arg(
         doc="Pattern of valid prefix lengths across requests; uniform_random and "
         "uniform_measured also draw the scores at random (standard normal, or from a "
-        "measured live-indexer score distribution) instead of an increasing sequence."
+        "measured live-indexer score distribution) instead of an increasing sequence; "
+        "ragged_measured_<shape>_fill<NN> has measured scores and requests of unequal "
+        "length, the longest context_len."
     )
 
 
@@ -45,11 +47,15 @@ DOC = KernelDoc(
         "have valid lengths context_len − next_n + 1 to context_len; with "
         "max_ragged, next_n is 1 and request b has max(0, context_len − b) "
         "valid logits; uniform_random and uniform_measured have uniform lengths. "
+        "In ragged_measured_<shape>_fill<NN> the longest request has context_len and "
+        "all requests together NN% of batch_size · context_len: power rises to the "
+        "last request, exp falls from the first, one_long is the first long and the "
+        "rest equal. "
         "A row no longer than top_k yields only its own positions. "
         "The logits are FP32 in rows padded to logits_row_stride; "
         "uniform rows all hold the same increasing sequence, "
         "uniform_random rows seeded standard-normal scores, "
-        "uniform_measured rows seeded draws from a measured live-indexer score "
+        "uniform_measured and ragged_measured rows seeded draws from a measured live-indexer score "
         "distribution, max_ragged rows one seeded random template."
     ),
     category="Attention",
@@ -57,7 +63,8 @@ DOC = KernelDoc(
     formula=(
         "uniform, uniform_random, uniform_measured: "
         "length[j] = context_len − next_n + 1 + (j mod next_n); "
-        "max_ragged: length[b] = max(0, context_len − b)",
+        "max_ragged: length[b] = max(0, context_len − b); "
+        "ragged_measured: as uniform, from each request's own context",
         "output[j] = top_k positions from logits[j, :length[j]], or natural positions "
         "when length[j] ≤ top_k",
         "rows = batch_size · next_n; logical bytes = 4 · Σ_j length[j] + 4 · rows "

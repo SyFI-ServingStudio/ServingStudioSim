@@ -881,6 +881,33 @@ def test_logical_bytes_accounts_only_valid_prefixes_lengths_and_output() -> None
         logical_bytes(batch_size=1, context_len=0, next_n=2, top_k=4)
 
 
+def test_ragged_requests_keep_the_longest_context_and_the_fill() -> None:
+    from profiling.runners.attention import dsa_persistent_topk_decode as runner
+
+    for shape, longest_at in (("power", -1), ("exp", 0), ("one_long", 0)):
+        mode = f"ragged_measured_{shape}_fill25"
+        lengths = runner.request_context_lens(64, 32768, 4, mode)
+        assert len(lengths) == 64 and min(lengths) >= 4
+        assert max(lengths) == lengths[longest_at] == 32768
+        assert sum(lengths) == pytest.approx(0.25 * 64 * 32768, rel=0.01)
+        assert runner.logical_bytes(
+            batch_size=64, context_len=32768, next_n=4, top_k=512, context_mode=mode
+        ) == (4 * sum(4 * n - 6 for n in lengths) + 4 * 256 + 4 * 256 * 512)
+    operands = runner._build_common_operands(
+        torch,
+        batch_size=3,
+        context_len=20,
+        next_n=2,
+        max_model_len=32,
+        top_k=4,
+        logits_row_stride=32,
+        context_mode="ragged_measured_exp_fill50",
+        device="cpu",
+    )
+    last = runner.request_context_lens(3, 20, 2, "ragged_measured_exp_fill50")
+    assert operands[2].tolist() == [[n - 1, n] for n in last]
+
+
 def test_profile_uses_cuda_event_total_and_returns_compute_metrics(monkeypatch) -> None:
     from profiling.runners.attention import dsa_persistent_topk_decode as runner
 
