@@ -117,13 +117,7 @@ impl<W: IterWorker> SimpleDpPoolController<W> {
     /// worker — the receiver fills in its own destination block.
     pub fn admit_msg(&mut self, msg: W::Msg) -> WorkerId {
         let idx = self.choose_worker_idx();
-        self.workers[idx].enqueue(msg);
-        // An idle worker has no scheduled wakeup; new work must make it due
-        // immediately. A computing worker already has a `compute_end` wakeup, so
-        // keep that instead of forcing an early poll.
-        if self.worker_wakeup_times[idx] == NO_WAKEUP_TIME {
-            self.worker_wakeup_times[idx] = Time::ZERO;
-        }
+        self.deliver(idx, msg);
         WorkerId(idx as u16)
     }
 
@@ -133,11 +127,16 @@ impl<W: IterWorker> SimpleDpPoolController<W> {
     /// `worker_id` is outside this pool — silently dropping the ack would
     /// leak the held reservation forever, so a bad id is treated as a bug.
     pub fn route_msg_to(&mut self, worker_id: WorkerId, msg: W::Msg) {
-        let idx = worker_id.0 as usize;
+        self.deliver(worker_id.0 as usize, msg);
+    }
+
+    /// Hand `msg` to a worker and make it due. A wakeup it already has is no
+    /// reason to wait: the timer may be for something else (a read or a pull
+    /// landing, its iteration's end), and only the worker knows whether it can
+    /// act on the message before then.
+    fn deliver(&mut self, idx: usize, msg: W::Msg) {
         self.workers[idx].enqueue(msg);
-        if self.worker_wakeup_times[idx] == NO_WAKEUP_TIME {
-            self.worker_wakeup_times[idx] = Time::ZERO;
-        }
+        self.worker_wakeup_times[idx] = Time::ZERO;
     }
 
     fn choose_worker_idx(&mut self) -> usize {
@@ -220,10 +219,7 @@ where
         {
             workers.insert(session_id, idx);
         }
-        self.workers[idx].enqueue(W::Msg::from(rid));
-        if self.worker_wakeup_times[idx] == NO_WAKEUP_TIME {
-            self.worker_wakeup_times[idx] = Time::ZERO;
-        }
+        self.deliver(idx, W::Msg::from(rid));
     }
 
     /// A sticky pool's last worker for `session`; `None` when not sticky,
@@ -408,6 +404,60 @@ mod tests {
             writes: crate::worker::kv::TierWrites::EveryContext,
         });
         assert!(config.sticky_sessions());
+    }
+
+    /// Notes when it ticks, and always asks to be woken a second later.
+    struct SleepyWorker {
+        ticks: Rc<RefCell<Vec<Time>>>,
+    }
+
+    impl IterWorker for SleepyWorker {
+        type Msg = RequestId;
+        type Event = WorkerEventCommon;
+
+        fn id(&self) -> WorkerId {
+            WorkerId(0)
+        }
+
+        fn enqueue(&mut self, _request: RequestId) {}
+
+        fn tick(&mut self, now: Time, _events: &mut Vec<WorkerEventCommon>) -> Option<Time> {
+            self.ticks.borrow_mut().push(now);
+            Some(now + Time::from_ms(1_000.0))
+        }
+
+        fn status(&self) -> crate::worker::types::WorkerStatus {
+            Default::default()
+        }
+    }
+
+    /// A worker may wait on a timer it set for something else (a host-tier
+    /// read, a KV pull, its iteration's end). Only the worker knows whether a
+    /// message can be acted on before then, so each one makes it due.
+    #[test]
+    fn a_message_wakes_a_worker_that_waits_on_a_timer() {
+        let ticks = Rc::new(RefCell::new(Vec::new()));
+        let mut pool = SimpleDpPoolController {
+            pool: PoolId(0),
+            workers: vec![SleepyWorker {
+                ticks: Rc::clone(&ticks),
+            }],
+            worker_wakeup_times: vec![NO_WAKEUP_TIME],
+            placement: DpPlacementPolicy::LeastQueued,
+            rr_next: 0,
+            session_workers: None,
+        };
+        let mut events = Vec::new();
+        pool.admit(RequestId(0));
+        pool.tick_collect(Time::ZERO, &mut events);
+        pool.admit(RequestId(1));
+        pool.tick_collect(Time::from_ms(1.0), &mut events);
+        pool.route_msg_to(WorkerId(0), RequestId(2));
+        pool.tick_collect(Time::from_ms(2.0), &mut events);
+        pool.admit_session(RequestId(3), SessionInput::Standalone);
+        pool.tick_collect(Time::from_ms(3.0), &mut events);
+        pool.tick_collect(Time::from_ms(4.0), &mut events);
+        assert_eq!(*ticks.borrow(), [0.0, 1.0, 2.0, 3.0].map(Time::from_ms));
     }
 
     #[test]
