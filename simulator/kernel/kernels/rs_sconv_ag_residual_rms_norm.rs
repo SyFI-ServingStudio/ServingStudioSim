@@ -19,11 +19,12 @@ use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
-use crate::{KernelConfig, SweepCoords};
+use crate::{Coords, KernelConfig, LeafMetrics, SweepCoords};
 
 /// `lamport._MAX_TOKENS`: the Lamport symmetric buffers hold at most this many
-/// tokens; vLLM uses `min(16384, max_num_batched_tokens)` and falls back to
-/// NCCL above it. That NCCL fallback is not modelled; the grid ends here.
+/// tokens. A larger call takes another path in vLLM (`LamportRSConv.usable`):
+/// NCCL reduce-scatter, the short conv, NCCL all-gather, then add and RMSNorm.
+/// No row measures that path, so a larger call has no price here.
 const RS_SCONV_MAX_TOKENS: u32 = 16384;
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -55,6 +56,7 @@ impl KernelSpec for RsSconvAgResidualRmsNormSpec {
     type Input = RsSconvAgResidualRmsNormKernelInput;
 
     const KIND: KernelKind = "rs_sconv_ag_residual_rms_norm";
+    // The largest call is the grid's last point (`price`).
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
@@ -84,6 +86,18 @@ impl KernelSpec for RsSconvAgResidualRmsNormSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    fn price(
+        _config: &Self::Config,
+        input: &Self::Input,
+        coords: &Coords,
+        point: &mut impl FnMut(&Coords) -> LeafMetrics,
+    ) -> LeafMetrics {
+        if input.num_tokens > RS_SCONV_MAX_TOKENS {
+            return LeafMetrics::MISS;
+        }
+        point(coords)
     }
 
     fn enumerate(
@@ -137,6 +151,18 @@ mod tests {
             assert!(tokens.contains(&boundary), "missing warp switch {boundary}");
         }
         assert!(tokens.len() <= 500);
+    }
+
+    #[test]
+    fn a_call_past_the_symmetric_buffer_has_no_price() {
+        // Defect caught: the Lamport trend answering for the NCCL path.
+        let priced = |num_tokens| {
+            let input = RsSconvAgResidualRmsNormKernelInput { num_tokens };
+            let coords = RsSconvAgResidualRmsNormSpec::cache_coords(&config(false), &input);
+            RsSconvAgResidualRmsNormSpec::price(&config(false), &input, &coords, &mut |_| LeafMetrics::ZERO).coverage
+        };
+        assert_eq!(priced(RS_SCONV_MAX_TOKENS), LeafMetrics::ZERO.coverage);
+        assert_eq!(priced(RS_SCONV_MAX_TOKENS + 1), LeafMetrics::MISS.coverage);
     }
 
     #[test]
