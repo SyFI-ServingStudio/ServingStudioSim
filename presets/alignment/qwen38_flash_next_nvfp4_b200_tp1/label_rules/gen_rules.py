@@ -11,8 +11,8 @@ optional split-K reduce). GEMMs are told apart by their neighbours only.
 
 forward (one step, FULL graph for a pure verify step, breakable piecewise otherwise):
   prologue   input-id cast, embedding gather, hidden.repeat, PLE n-gram ids (+ the UVA lookup on a side stream)
-  HC module  entry norm (hc_combine_norm, or grouped Gemma RMSNorm for layer 0 / after PLE) -> down GEMM (+ reduce)
-             -> hc_silu -> up GEMM -> hc_gate_mix; two per layer plus the final mixer
+  HC module  entry norm (hc_combine_norm, or grouped Gemma RMSNorm for layer 0 / after PLE) -> hc_down_silu
+             -> hc_up_gate_mix; two per layer plus the final mixer, whose down GEMM and hc_silu are separate
   GDN        qkvz GEMM -> ba GEMM (+ reduce) -> core_attn_out zeros ->
                pure verify: causal_conv1d_update -> fused post-conv MTP recurrence + gated norm
                otherwise:   b / a contiguous copies, row index_selects (spec qkv/a/b, non-spec qkv/a/b),
@@ -54,7 +54,8 @@ GEMV_REDUCE = "reduce_1Block_kernel<float, (int)128, (int)7, cublasGemvTensorStr
 COMBINE_NORM = "_hc_combine_norm_kernel"
 GROUPED_NORM = "_grouped_gemma_rmsnorm_kernel"
 HC_SILU = "_hc_silu_kernel"
-GATE_MIX = "_hc_gate_mix_kernel"
+DOWN_SILU = ("HcDownSiluFma", "HcDownSiluMma", "::hc_down_silu_kernel<")
+UP_GATE_MIX = ("HcUpGateMixSmallM", "::hc_up_gate_mix_kernel<")
 FP4_QUANT = "vllm::cvt_fp16_to_fp4"
 FP8_QUANT = "per_token_group_quant_8bit_kernel"
 ACT_MUL = "vllm::act_and_mul_kernel"
@@ -130,18 +131,17 @@ def layer(phase):
     # HC module
     o("hc.combine_norm", "model", "hc_combine_norm: residual + injected block output, grouped norm",
       ["attn_hc.combine_norm", "mlp_hc.combine_norm", "final_mixer.combine_norm"])(COMBINE_NORM)
-    down = o("hc.down", "model", "HC mix down-projection BF16 GEMM (10240 -> 336, final mixer 320)",
-             ["attn_hc.down", "mlp_hc.down", "final_mixer.down"])
-    gemm(down, P + "hc.down", after_name=COMBINE_NORM)
-    if not draft:
-        for g in GEMMS:
-            down(g, after_name=GROUPED_NORM)
-    o("hc.silu", "model", "hc_silu (x/4 then SiLU)", ["attn_hc.silu", "mlp_hc.silu", "final_mixer.silu"])(HC_SILU)
-    up = o("hc.up", "model", "HC mix up-projection BF16 GEMM (320 -> 10240)",
-           ["attn_hc.up", "mlp_hc.up", "final_mixer.up"])
-    gemm(up, P + "hc.up", after_name=HC_SILU)
-    o("hc.gate_mix", "model", "hc_gate_mix: sigmoid-gated mean over the 4 streams",
-      ["attn_hc.gate_mix", "mlp_hc.gate_mix", "final_mixer.gate_mix"])(GATE_MIX)
+    down_silu = o("hc.down_silu", "model", "HC down projection (10240 -> 324) with SiLU, one launch",
+                  ["attn_hc.down_silu", "mlp_hc.down_silu"])
+    for kernel in DOWN_SILU:
+        down_silu(kernel)
+    down = o("hc.final_down", "model", "final mixer's down BF16 GEMM (10240 -> 320)", ["final_mixer.down"])
+    gemm(down, P + "hc.final_down", after_name=COMBINE_NORM)
+    o("hc.final_silu", "model", "final mixer's hc_silu (x/4 then SiLU)", ["final_mixer.silu"])(HC_SILU)
+    up_gate_mix = o("hc.up_gate_mix", "model", "HC up projection (320 -> 10240) with the gated mean over the 4 streams",
+                    ["attn_hc.up_gate_mix", "mlp_hc.up_gate_mix", "final_mixer.up_gate_mix"])
+    for kernel in UP_GATE_MIX:
+        up_gate_mix(kernel)
 
     # QSA
     qkv = o("qsa.qkv_index_proj", "attention", "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",

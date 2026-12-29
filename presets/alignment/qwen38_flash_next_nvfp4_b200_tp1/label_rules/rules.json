@@ -19,13 +19,56 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "hc.down",
+   "operation": "hc.down_silu",
+   "name": "HcDownSiluFma",
+   "type": "model",
+   "role": "HC down projection (10240 -> 324) with SiLU, one launch",
+   "slot_suffixes": [
+    "attn_hc.down_silu",
+    "mlp_hc.down_silu"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "hc.down_silu",
+   "name": "HcDownSiluMma",
+   "type": "model",
+   "role": "HC down projection (10240 -> 324) with SiLU, one launch",
+   "slot_suffixes": [
+    "attn_hc.down_silu",
+    "mlp_hc.down_silu"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "hc.down_silu",
+   "name": "::hc_down_silu_kernel<",
+   "type": "model",
+   "role": "HC down projection (10240 -> 324) with SiLU, one launch",
+   "slot_suffixes": [
+    "attn_hc.down_silu",
+    "mlp_hc.down_silu"
+   ],
+   "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.mtp."
+   ],
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "hc.final_down",
    "name": "nvjet_sm100_tst_",
    "type": "model",
-   "role": "HC mix down-projection BF16 GEMM (10240 -> 336, final mixer 320)",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
    "slot_suffixes": [
-    "attn_hc.down",
-    "mlp_hc.down",
     "final_mixer.down"
    ],
    "phase": "forward",
@@ -36,13 +79,11 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "hc.down",
+   "operation": "hc.final_down",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
    "type": "model",
-   "role": "HC mix down-projection BF16 GEMM (10240 -> 336, final mixer 320)",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
    "slot_suffixes": [
-    "attn_hc.down",
-    "mlp_hc.down",
     "final_mixer.down"
    ],
    "phase": "forward",
@@ -53,64 +94,26 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "hc.down",
+   "operation": "hc.final_down",
    "name": "cublasLt::splitKreduce_kernel",
    "type": "model",
-   "role": "HC mix down-projection BF16 GEMM (10240 -> 336, final mixer 320)",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
    "slot_suffixes": [
-    "attn_hc.down",
-    "mlp_hc.down",
     "final_mixer.down"
    ],
    "phase": "forward",
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
-   "after": "hc.down",
+   "after": "hc.final_down",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "hc.down",
-   "name": "nvjet_sm100_tst_",
-   "type": "model",
-   "role": "HC mix down-projection BF16 GEMM (10240 -> 336, final mixer 320)",
-   "slot_suffixes": [
-    "attn_hc.down",
-    "mlp_hc.down",
-    "final_mixer.down"
-   ],
-   "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "after_name": "_grouped_gemma_rmsnorm_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "hc.down",
-   "name": "cutlass_80_tensorop_s16816gemm_bf16",
-   "type": "model",
-   "role": "HC mix down-projection BF16 GEMM (10240 -> 336, final mixer 320)",
-   "slot_suffixes": [
-    "attn_hc.down",
-    "mlp_hc.down",
-    "final_mixer.down"
-   ],
-   "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "after_name": "_grouped_gemma_rmsnorm_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "hc.silu",
+   "operation": "hc.final_silu",
    "name": "_hc_silu_kernel",
    "type": "model",
-   "role": "hc_silu (x/4 then SiLU)",
+   "role": "final mixer's hc_silu (x/4 then SiLU)",
    "slot_suffixes": [
-    "attn_hc.silu",
-    "mlp_hc.silu",
     "final_mixer.silu"
    ],
    "phase": "forward",
@@ -120,65 +123,30 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "hc.up",
-   "name": "nvjet_sm100_tst_",
+   "operation": "hc.up_gate_mix",
+   "name": "HcUpGateMixSmallM",
    "type": "model",
-   "role": "HC mix up-projection BF16 GEMM (320 -> 10240)",
+   "role": "HC up projection (320 -> 10240) with the gated mean over the 4 streams",
    "slot_suffixes": [
-    "attn_hc.up",
-    "mlp_hc.up",
-    "final_mixer.up"
+    "attn_hc.up_gate_mix",
+    "mlp_hc.up_gate_mix",
+    "final_mixer.up_gate_mix"
    ],
    "phase": "forward",
    "excluded_slot_prefixes": [
     "unified.mtp."
    ],
-   "after_name": "_hc_silu_kernel",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "hc.up",
-   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "operation": "hc.up_gate_mix",
+   "name": "::hc_up_gate_mix_kernel<",
    "type": "model",
-   "role": "HC mix up-projection BF16 GEMM (320 -> 10240)",
+   "role": "HC up projection (320 -> 10240) with the gated mean over the 4 streams",
    "slot_suffixes": [
-    "attn_hc.up",
-    "mlp_hc.up",
-    "final_mixer.up"
-   ],
-   "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "after_name": "_hc_silu_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "hc.up",
-   "name": "cublasLt::splitKreduce_kernel",
-   "type": "model",
-   "role": "HC mix up-projection BF16 GEMM (320 -> 10240)",
-   "slot_suffixes": [
-    "attn_hc.up",
-    "mlp_hc.up",
-    "final_mixer.up"
-   ],
-   "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "after": "hc.up",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "hc.gate_mix",
-   "name": "_hc_gate_mix_kernel",
-   "type": "model",
-   "role": "hc_gate_mix: sigmoid-gated mean over the 4 streams",
-   "slot_suffixes": [
-    "attn_hc.gate_mix",
-    "mlp_hc.gate_mix",
-    "final_mixer.gate_mix"
+    "attn_hc.up_gate_mix",
+    "mlp_hc.up_gate_mix",
+    "final_mixer.up_gate_mix"
    ],
    "phase": "forward",
    "excluded_slot_prefixes": [
@@ -2194,13 +2162,47 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "mtp.hc.down",
+   "operation": "mtp.hc.down_silu",
+   "name": "HcDownSiluFma",
+   "type": "model",
+   "role": "HC down projection (10240 -> 324) with SiLU, one launch",
+   "slot_suffixes": [
+    "mtp.attn_hc.down_silu",
+    "mtp.mlp_hc.down_silu"
+   ],
+   "phase": "draft",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.hc.down_silu",
+   "name": "HcDownSiluMma",
+   "type": "model",
+   "role": "HC down projection (10240 -> 324) with SiLU, one launch",
+   "slot_suffixes": [
+    "mtp.attn_hc.down_silu",
+    "mtp.mlp_hc.down_silu"
+   ],
+   "phase": "draft",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.hc.down_silu",
+   "name": "::hc_down_silu_kernel<",
+   "type": "model",
+   "role": "HC down projection (10240 -> 324) with SiLU, one launch",
+   "slot_suffixes": [
+    "mtp.attn_hc.down_silu",
+    "mtp.mlp_hc.down_silu"
+   ],
+   "phase": "draft",
+   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+  },
+  {
+   "operation": "mtp.hc.final_down",
    "name": "nvjet_sm100_tst_",
    "type": "model",
-   "role": "HC mix down-projection BF16 GEMM (10240 -> 336, final mixer 320)",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
    "slot_suffixes": [
-    "mtp.attn_hc.down",
-    "mtp.mlp_hc.down",
     "mtp.final_mixer.down"
    ],
    "phase": "draft",
@@ -2208,13 +2210,11 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "mtp.hc.down",
+   "operation": "mtp.hc.final_down",
    "name": "cutlass_80_tensorop_s16816gemm_bf16",
    "type": "model",
-   "role": "HC mix down-projection BF16 GEMM (10240 -> 336, final mixer 320)",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
    "slot_suffixes": [
-    "mtp.attn_hc.down",
-    "mtp.mlp_hc.down",
     "mtp.final_mixer.down"
    ],
    "phase": "draft",
@@ -2222,83 +2222,50 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "mtp.hc.down",
+   "operation": "mtp.hc.final_down",
    "name": "cublasLt::splitKreduce_kernel",
    "type": "model",
-   "role": "HC mix down-projection BF16 GEMM (10240 -> 336, final mixer 320)",
+   "role": "final mixer's down BF16 GEMM (10240 -> 320)",
    "slot_suffixes": [
-    "mtp.attn_hc.down",
-    "mtp.mlp_hc.down",
     "mtp.final_mixer.down"
    ],
    "phase": "draft",
-   "after": "mtp.hc.down",
+   "after": "mtp.hc.final_down",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "mtp.hc.silu",
+   "operation": "mtp.hc.final_silu",
    "name": "_hc_silu_kernel",
    "type": "model",
-   "role": "hc_silu (x/4 then SiLU)",
+   "role": "final mixer's hc_silu (x/4 then SiLU)",
    "slot_suffixes": [
-    "mtp.attn_hc.silu",
-    "mtp.mlp_hc.silu",
     "mtp.final_mixer.silu"
    ],
    "phase": "draft",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "mtp.hc.up",
-   "name": "nvjet_sm100_tst_",
+   "operation": "mtp.hc.up_gate_mix",
+   "name": "HcUpGateMixSmallM",
    "type": "model",
-   "role": "HC mix up-projection BF16 GEMM (320 -> 10240)",
+   "role": "HC up projection (320 -> 10240) with the gated mean over the 4 streams",
    "slot_suffixes": [
-    "mtp.attn_hc.up",
-    "mtp.mlp_hc.up",
-    "mtp.final_mixer.up"
+    "mtp.attn_hc.up_gate_mix",
+    "mtp.mlp_hc.up_gate_mix",
+    "mtp.final_mixer.up_gate_mix"
    ],
    "phase": "draft",
-   "after_name": "_hc_silu_kernel",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "mtp.hc.up",
-   "name": "cutlass_80_tensorop_s16816gemm_bf16",
+   "operation": "mtp.hc.up_gate_mix",
+   "name": "::hc_up_gate_mix_kernel<",
    "type": "model",
-   "role": "HC mix up-projection BF16 GEMM (320 -> 10240)",
+   "role": "HC up projection (320 -> 10240) with the gated mean over the 4 streams",
    "slot_suffixes": [
-    "mtp.attn_hc.up",
-    "mtp.mlp_hc.up",
-    "mtp.final_mixer.up"
-   ],
-   "phase": "draft",
-   "after_name": "_hc_silu_kernel",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "mtp.hc.up",
-   "name": "cublasLt::splitKreduce_kernel",
-   "type": "model",
-   "role": "HC mix up-projection BF16 GEMM (320 -> 10240)",
-   "slot_suffixes": [
-    "mtp.attn_hc.up",
-    "mtp.mlp_hc.up",
-    "mtp.final_mixer.up"
-   ],
-   "phase": "draft",
-   "after": "mtp.hc.up",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "mtp.hc.gate_mix",
-   "name": "_hc_gate_mix_kernel",
-   "type": "model",
-   "role": "hc_gate_mix: sigmoid-gated mean over the 4 streams",
-   "slot_suffixes": [
-    "mtp.attn_hc.gate_mix",
-    "mtp.mlp_hc.gate_mix",
-    "mtp.final_mixer.gate_mix"
+    "mtp.attn_hc.up_gate_mix",
+    "mtp.mlp_hc.up_gate_mix",
+    "mtp.final_mixer.up_gate_mix"
    ],
    "phase": "draft",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"

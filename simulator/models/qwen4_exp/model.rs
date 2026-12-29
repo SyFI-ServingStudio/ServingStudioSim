@@ -9,7 +9,7 @@ use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{
     BlockSparseGqaPrefillSpec, DsaTopkPrefillSpec, ElementwiseSpec, EmbeddingRowGatherSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec,
     GdnChunkDeltaRuleSpec, GdnGatedRmsNormSpec, GdnPrefillPostConvSpec, GdnRecurrentDecodeGatedNormSpec, GdnRecurrentDecodeSpec, GroupedRmsNormSpec, HcCombineNormSpec,
-    HcCombineSpec, HcGateMixSpec, IndexedRowCopySpec, Nvfp4FusedMoeSpec, Nvfp4QuantSpec, PleGateSpec, PleNgramIdsSpec, PleShortConvSpec, RmsNormSpec, ScaledSiluSpec,
+    HcCombineSpec, HcDownSiluSpec, HcUpGateMixSpec, IndexedRowCopySpec, Nvfp4FusedMoeSpec, Nvfp4QuantSpec, PleGateSpec, PleNgramIdsSpec, PleShortConvSpec, RmsNormSpec, ScaledSiluSpec,
     SiluAndMulSpec, SingleGemmSpec, SparseAttentionPrepareSpec, SparseGqaPagedAttentionSpec, SparseIndexerLogitsDecodeSpec, SparseIndexerLogitsPrefillSpec,
     SparseIndexerTopkSpec,
 };
@@ -41,7 +41,8 @@ fn backend_defaults(model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmParallel) -
         .kind::<RmsNormSpec>(&["vllm_gemma_native"])
         .kind::<HcCombineNormSpec>(TRITON)
         .kind::<HcCombineSpec>(TRITON)
-        .kind::<HcGateMixSpec>(TRITON)
+        .kind::<HcDownSiluSpec>(&["vllm_auto"])
+        .kind::<HcUpGateMixSpec>(&["vllm_auto"])
         .kind::<GroupedRmsNormSpec>(TRITON)
         .kind::<ScaledSiluSpec>(TRITON)
         .kind::<EmbeddingRowGatherSpec>(&["torch"])

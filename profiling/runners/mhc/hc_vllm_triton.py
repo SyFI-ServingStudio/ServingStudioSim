@@ -151,28 +151,6 @@ def profile_hc_combine_norm_vllm_triton(
     return _measure(backend, build, logical_bytes)
 
 
-def profile_hc_gate_mix_vllm_triton(
-    num_tokens: int, hidden_size: int, hc_mult: int, hidden_dtype: DType | str
-) -> ComputeMetrics:
-    """``hc_gate_mix``: the block input from the normed streams and the up-projected gate."""
-    backend = "hc_gate_mix:vllm_triton"
-    _validate(
-        backend, hidden_dtype, num_tokens=num_tokens, hidden_size=hidden_size, hc_mult=hc_mult
-    )
-    width = hc_mult * hidden_size
-
-    def build(torch: Any, hc_ops: Any, randn: Callable[..., Any]) -> Callable[[], Any]:
-        x, gate = randn(num_tokens, width), randn(num_tokens, width)
-        torch.testing.assert_close(
-            hc_ops.hc_gate_mix(x, gate, hc_mult),
-            ref.hc_gate_mix_reference(torch, x, gate, hc_mult),
-            **_TOL,
-        )
-        return lambda: hc_ops.hc_gate_mix(x, gate, hc_mult)
-
-    return _measure(backend, build, _BF16 * num_tokens * (2 * width + hidden_size))
-
-
 def profile_scaled_silu_vllm_triton(
     num_tokens: int, width: int, hidden_dtype: DType | str
 ) -> ComputeMetrics:
@@ -198,6 +176,5 @@ __all__ = [
     "profile_grouped_rms_norm_vllm_triton",
     "profile_hc_combine_norm_vllm_triton",
     "profile_hc_combine_vllm_triton",
-    "profile_hc_gate_mix_vllm_triton",
     "profile_scaled_silu_vllm_triton",
 ]

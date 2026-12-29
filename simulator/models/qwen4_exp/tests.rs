@@ -298,8 +298,8 @@ fn shapes_match_the_profiled_rows() {
     let shapes = |call: &str, fields: &[&str]| call_configs(model.forward_program().tree(), call, fields);
     let sorted = |rows: Value| rows.as_array().unwrap().iter().map(Value::to_string).collect::<BTreeSet<_>>();
     // Hyper-connection mixers over four 2560-wide streams; the last one has no output gates.
-    assert_eq!(shapes("attn_hc.down", &["n", "k"]), json!([[336, 10240]]));
-    assert_eq!(shapes("mlp_hc.down", &["n", "k"]), json!([[336, 10240]]));
+    assert_eq!(shapes("attn_hc.down_silu", &["hidden_size", "hc_mult", "low_rank"]), json!([[2560, 4, 320]]));
+    assert_eq!(shapes("mlp_hc.up_gate_mix", &["hidden_size", "hc_mult", "low_rank"]), json!([[2560, 4, 320]]));
     assert_eq!(shapes("final_mixer.down", &["n", "k"]), json!([[320, 10240]]));
     assert_eq!(shapes("hidden_repeat", &["output_bytes_per_token"]), json!([[20480]]));
     assert_eq!(shapes("head.lm_head", &["n", "k"]), json!([[248320, 2560]]));

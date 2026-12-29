@@ -56,13 +56,14 @@ impl HyperConnection {
             Some(pending) => op::hc_combine_norm(&call("combine_norm"), pending, residual.streams, self.norm),
             None => op::grouped_rms_norm(&call("grouped_norm"), residual.streams, self.norm),
         };
-        let projected = op::gemm(&call("down"), normed, self.down.transposed(), GemmOutput::New);
-        // The last module writes nothing back, so its projection has no injection columns.
-        let injection = self.injects.then(|| ("injection", self.stream_count.into()));
-        dsl::define_parts(projected, &[("low_rank", self.low_rank.clone())].into_iter().chain(injection).collect::<Vec<_>>());
-        let activated = op::scaled_silu(&call("silu"), dsl::part(projected, "low_rank"));
-        let gate = op::gemm(&call("up"), activated, self.up.transposed(), GemmOutput::New);
-        (op::hc_gate_mix(&call("gate_mix"), normed, gate, self.stream_count), self.injects.then(|| dsl::part(projected, "injection")))
+        // The last module writes nothing back: it has no logits to compute, and its down projection and SiLU are separate launches.
+        let (low_rank, injection) = if self.injects {
+            let (low_rank, injection) = op::hc_down_silu(&call("down_silu"), normed, self.down, self.low_rank.clone(), self.stream_count);
+            (low_rank, Some(injection))
+        } else {
+            (op::scaled_silu(&call("silu"), op::gemm(&call("down"), normed, self.down.transposed(), GemmOutput::New)), None)
+        };
+        (op::hc_up_gate_mix(&call("up_gate_mix"), low_rank, normed, self.up, self.stream_count), injection)
     }
 
     /// Mixes the input and runs the sublayer; its output is left for the next HC module to write back.
