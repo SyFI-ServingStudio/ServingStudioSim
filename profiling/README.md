@@ -456,7 +456,7 @@ to the resource metadata/legacy payload; it never guesses a profiling resource
 from `curve.json`, `summary.json`, or managed-job metadata.
 
 `single_gemm` uses a GEMM-local extension of the shared token axis: measured
-points `m=1,2,4,8,16` precede the common `m=32..65536` grid. Dense decode must
+points `m=1,2,4,8,16` precede the common `m=32..1048576` grid. Dense decode must
 therefore use direct/interior small-batch samples rather than extrapolating the
 first `[32,64]` segment. Other token-shaped kernels retain the shared axis.
 

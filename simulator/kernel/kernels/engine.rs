@@ -1657,8 +1657,8 @@ pub(crate) use register_kernel;
 /// alone, yet one process builds the same config many times: every layer is its
 /// own kernel, and `timing-predict` walks the whole model twice (the collect
 /// pass, then the real build). Some specs search per cell for the batch a grid
-/// point stands for; `compressed_sparse_mla_rope_cast` alone was most of a
-/// DeepSeek V4.1 predict. Kept per spec type, since two specs may share a config
+/// point stands for; `compressed_sparse_mla_rope_cast` alone was most of
+/// one model's predict. Kept per spec type, since two specs may share a config
 /// type and still enumerate differently.
 struct GridPlan {
     grid: SweepGrid,

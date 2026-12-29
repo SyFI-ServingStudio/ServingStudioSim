@@ -259,8 +259,7 @@ impl Axis {
     /// Profiler-side contract: every value in this curve must be a row in the
     /// corresponding Python `perf_api` table. Adding or removing points here
     /// requires the Python profiler to resample, otherwise `Kernel::build` will
-    /// fail with `BuildError::MissingEntry`. Build-cache-only paths can
-    /// `enable_jit_profiling()` to fill missing rows on demand.
+    /// fail with `BuildError::MissingEntry`. A `build-cache-only` run fills the missing rows.
     pub fn token_axis() -> Vec<f64> {
         Self::chain([
             Self::pow2(5, 8),
