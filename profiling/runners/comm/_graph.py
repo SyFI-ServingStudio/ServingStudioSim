@@ -1,23 +1,27 @@
 """The one timer of the multi-GPU runners.
 
-A row is the time of the call inside a CUDA graph: the slowest rank, the median over
-replays. A gap a step may show before the call starts is not in it.
+A row is the time of one call that all ranks start together: from the moment every rank
+has arrived until the slowest one is done. A gap a step may show before the call starts is
+not in it.
 
-A serving step replays its collectives inside a CUDA graph. The timer captures one
-graph holding an untimed call, a one-element all-reduce, a start event, ``CALLS``
-back-to-back calls and an end event, replays it, and keeps the median over the replays
-of the slowest rank's time per call.
+A serving step replays its collectives inside a CUDA graph. The timer captures one graph
+holding ``CALLS`` times a call and a meeting, then ``CALLS`` meetings alone, with an event
+before, between and after the two loops. A replay gives the difference of the two per call;
+the row is the median over the replays of the slowest rank's.
 
-* The all-reduce is where the ranks meet. Their hosts launch a graph up to milliseconds
-  apart, and a barrier outside the graph leaves that inside the timed calls. The untimed
-  call cannot stand in for it: a root that only sends does not wait for the others, starts
-  its clock early and then stalls on them (one row gathered from one of 8 GPUs read
-  10-129 us over four runs; 10 us both times with the all-reduce). After the all-reduce
-  the first kernels of 8 B200s start within 6-7 us, also when the hosts launch 3.5 ms
-  apart; without it, 100-140 us and 3.5 ms.
-* The events sit in the graph, so neither the launch nor the replay is timed. One
-  event pair costs a few microseconds and ticks in about 2 us, hence ``CALLS`` calls
-  between them.
+* The meeting is a one-element all-reduce, in which every rank waits for the last. After
+  it the first kernels of 8 B200s start within 6-7 us, also when the hosts launch the
+  graph 3.5 ms apart; without it, 100-140 us and 3.5 ms.
+* Every call needs its own. Back to back, a rank that is done, or a root that only sends,
+  starts the next call while the others still work on this one, and the calls overlap: a
+  33.5 MB broadcast over 4 B200s read 78 us instead of 154, a reduce-scatter of 32,768
+  rows from one of 4 GPUs 534 instead of 629.
+* Against CUPTI's times of the kernels, from the last rank out of the meeting to the last
+  kernel's end, over 63 calls on 2 and 4 B200s: within 2% from 60 us, a median 0.2 us
+  lower at 12-60 us, and 0.5 us lower below 12 us (2.5 us at most), where the meeting
+  hides a part of the call's end. An event pair around each call reads 4-5 us higher.
+* The events sit in the graph, so neither the launch nor the replay is timed. They tick
+  in about 2 us, hence ``CALLS`` calls between them.
 
 The buffers are warm in L2, as in a step, where the exchange reads what the call before
 it just wrote.
@@ -45,7 +49,7 @@ _DROPPED_REPLAYS = 2
 
 def collective_time_ms(torch, run_once: Callable[[], None] | None, group=None) -> float:
     """Milliseconds per call. A rank that takes no part passes ``run_once=None``; it still
-    joins every barrier, the meeting and the reduction over the ranks (``group``, by
+    joins every barrier, every meeting and the reduction over the ranks (``group``, by
     default the whole world)."""
     import torch.distributed as dist
 
@@ -59,17 +63,19 @@ def collective_time_ms(torch, run_once: Callable[[], None] | None, group=None) -
             for _ in range(_EAGER_CALLS):
                 run_once()
     torch.cuda.synchronize()
-    start = torch.cuda.Event(enable_timing=True, external=True)
-    end = torch.cuda.Event(enable_timing=True, external=True)
+    start, called, end = (torch.cuda.Event(enable_timing=True, external=True) for _ in range(3))
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        if run_once is not None:
-            run_once()
-        dist.all_reduce(token, group=meeting)
-        start.record()
-        if run_once is not None:
-            for _ in range(CALLS):
+        # The first call is untimed: it brings the ranks to where the others start.
+        for i in range(GRAPH_CALLS):
+            if run_once is not None:
                 run_once()
+            dist.all_reduce(token, group=meeting)
+            if i == 0:
+                start.record()
+        called.record()
+        for _ in range(CALLS):
+            dist.all_reduce(token, group=meeting)
         end.record()
     # Each rank waits for its own GPU; the first barrier then holds them all.
     wait_for_full_clock()
@@ -79,8 +85,7 @@ def collective_time_ms(torch, run_once: Callable[[], None] | None, group=None) -
         dist.barrier(group=group)
         graph.replay()
         torch.cuda.synchronize()
-        if run_once is not None:
-            samples[replay] = start.elapsed_time(end) / CALLS
+        samples[replay] = (start.elapsed_time(called) - called.elapsed_time(end)) / CALLS
     del graph
     slowest = torch.tensor(samples[_DROPPED_REPLAYS:], dtype=torch.float64, device="cuda")
     dist.all_reduce(slowest, op=dist.ReduceOp.MAX, group=group)

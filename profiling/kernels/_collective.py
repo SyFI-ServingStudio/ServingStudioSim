@@ -1,10 +1,11 @@
 """Text shared by the kinds whose runners time with ``profiling.runners.comm._graph``."""
 
 COLLECTIVE_METHOD = (
-    "One CUDA graph holds an untimed call, in which the GPUs meet, and 23 back-to-back "
-    "calls between two CUDA events. Of 13 replays the first two are dropped; the row is the "
-    "median over the rest of the slowest GPU's time per call. Neither host launch time nor a "
-    "gap before the call starts is in it. Buffers are warm in L2, as after the call that "
-    "wrote them. "
+    "The row is the time from the moment every GPU has arrived until the slowest one is "
+    "done. One CUDA graph holds 23 calls, after each of which the GPUs meet in a "
+    "one-element all-reduce, and then 23 such meetings alone; the difference of the two, "
+    "read with CUDA events, is the calls' time. Of 13 replays the first two are dropped and "
+    "the median of the rest is kept. Host launch time is not in it, nor a gap before the "
+    "call starts. Buffers are warm in L2, as after the call that wrote them. "
     "Energy is not measured."
 )
