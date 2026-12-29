@@ -208,7 +208,9 @@ def profile_elementwise_cat(
 
     Eager ``cat`` lands on ``CatArrayBatchedCopy`` (vectorized when aligned), a
     different kernel from the unary map, and noticeably faster per byte at large
-    sizes. The bytes split into two near-equal bf16 inputs.
+    sizes. Past 2^31 elements ``cat`` copies each input on its own instead, with
+    ``cudaMemcpyAsync``, so the memory copies are timed too. The bytes split into
+    two near-equal bf16 inputs.
     """
     elements = _copy_elements(input_size_bytes, output_size_bytes, "cat")
     try:
@@ -230,7 +232,7 @@ def profile_elementwise_cat(
         torch.cuda.synchronize()
         if not torch.equal(destination[:first_elements], first):
             raise AssertionError("cat wrote the wrong values")
-        return _time_copy(run_once, int(output_size_bytes))
+        return _time_copy(run_once, int(output_size_bytes), include_memcpy=True)
     except RuntimeError as exc:
         raise KernelLaunchFailed(str(exc)) from exc
 
