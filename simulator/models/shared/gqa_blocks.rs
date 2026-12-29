@@ -158,7 +158,7 @@ impl SwigluMlpBlock {
     pub fn forward(&self, prefix: &str, hidden: Tensor) -> Tensor {
         let normed = op::rms_norm(&format!("{prefix}.post_norm"), hidden, self.post_norm, None);
         let gate_up = self.up_gate_proj.forward(&format!("{prefix}.up_gate_proj"), normed);
-        let activated = op::swiglu(&format!("{prefix}.activation"), gate_up, self.intermediate.clone());
+        let activated = op::silu_and_mul(&format!("{prefix}.activation"), gate_up, self.intermediate.clone());
         let partial_mlp_output = self.down_proj.forward(&format!("{prefix}.down_proj"), activated);
         op::all_reduce(&format!("{prefix}.tp_allreduce"), partial_mlp_output, self.tensor_parallel)
     }

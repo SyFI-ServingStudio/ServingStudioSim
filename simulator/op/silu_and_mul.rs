@@ -1,5 +1,4 @@
-//! vLLM's own SiLU-and-mul → L1 `silu_and_mul`. For the placeholder of a SwiGLU without its own implementation see
-//! [`swiglu`](crate::swiglu).
+//! The engine's SiLU-and-mul → L1 `silu_and_mul`. Training's SwiGLU, priced by bytes, is [`swiglu`](crate::swiglu).
 
 use kernel::kernels::{SiluAndMulKernelConfig, SiluAndMulKernelInput, SiluAndMulSpec};
 use kernel::Dim;
