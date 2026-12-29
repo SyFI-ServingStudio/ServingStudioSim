@@ -5,6 +5,8 @@ use common::{RequestId, Time};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::IterBatchPlan;
 
+mod back_batching;
+mod bounded_future;
 mod chunked_prefill_admission;
 mod decode_completion;
 mod dsa_placement;
@@ -37,7 +39,6 @@ pub use microbatch_budget::{LateBudget, LoadBudget, MicrobatchBudget, PrefillSpl
 pub use pd_handoff::{EarlyHandoffNote, LandedWriteback, PrefillHandoff};
 pub use pipeline::PipelineAdmission;
 pub use placement::LoadBalance;
-pub(crate) use placement::PartitionLoad;
 pub(crate) use policy::EnqueueSequence;
 pub use policy::{
     AdmissionCandidate, Deadline, FifoOrder, ForceSchedule, HitsFirst, LongestPrefixMatch,

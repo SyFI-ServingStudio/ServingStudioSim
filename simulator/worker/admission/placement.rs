@@ -1,4 +1,4 @@
-//! Partition placement policy used by local admission lifecycles.
+//! Which partition a request goes to when it arrives.
 
 use crate::worker::kv::KvCacheStore;
 use std::collections::HashMap;
@@ -106,23 +106,119 @@ impl LoadBalance {
     }
 }
 
-/// The partition a request has affinity to, before any balance policy: the
-/// partition retaining its session's (or its cross-stream prefix source's)
-/// context, else its session's last partition when `sessions` are sticky,
-/// else its prefix source session's, whose host-tier copy lives there.
-pub(super) fn affine_partition(
-    kv_store: &KvCacheStore,
-    sessions: Option<&HashMap<u32, usize>>,
-    session_input: SessionInput,
-) -> Option<usize> {
-    if let Some(partition) = kv_store.retained_prefix_partition(session_input) {
-        return Some(usize::from(partition));
+/// Which partition a new request goes to: the one holding its context, else
+/// the balance policy's.
+pub(crate) struct SessionPlacement {
+    balance: LoadBalance,
+    /// The partition each session last ran on, when sessions are sticky.
+    sessions: Option<HashMap<u32, usize>>,
+    /// Soft affinity of cross-stream heads
+    /// ([`Self::set_soft_cross_affinity`]); `None`: hard, as a session's own
+    /// retained context.
+    cross_slack: Option<u64>,
+}
+
+impl SessionPlacement {
+    pub(crate) fn new(balance: LoadBalance) -> Self {
+        Self {
+            balance,
+            sessions: None,
+            cross_slack: None,
+        }
     }
-    let sessions = sessions?;
-    [session_input.session_id(), session_input.prefix_source()]
-        .into_iter()
-        .flatten()
-        .find_map(|session_id| sessions.get(&session_id).copied())
+
+    /// Keep each session on the partition of its last request, as a router
+    /// that knows where the session's host-tier copy lives would.
+    pub(crate) fn set_sticky_sessions(&mut self) {
+        self.sessions = Some(HashMap::new());
+    }
+
+    /// A cross-stream head (a session's first request sharing a prefix with
+    /// another session's context, `SessionInput::Session::prefix_source`)
+    /// goes to the partition holding its source unless that partition's
+    /// prefill backlog exceeds the least-backlogged one's by more than the
+    /// shared prefix plus `slack_tokens`; it then goes there and recomputes
+    /// the prefix (each partition's tiers are its own). Not vLLM.
+    pub(crate) fn set_soft_cross_affinity(&mut self, slack_tokens: u64) {
+        self.cross_slack = Some(slack_tokens);
+    }
+
+    /// The partition of a new request of `session_input`. `backlog` is a
+    /// partition's prefill backlog in tokens, `waiting` its queued requests.
+    pub(crate) fn place(
+        &mut self,
+        kv_store: &KvCacheStore,
+        session_input: SessionInput,
+        backlog: impl Fn(usize) -> u64,
+        waiting: impl Fn(usize) -> u32,
+    ) -> usize {
+        let partitions = kv_store.num_partitions();
+        let partition = match self.affine(kv_store, session_input) {
+            Some(affine) => self.soften(kv_store, session_input, affine, backlog),
+            None if !self.balance.needs_load() => self.balance.choose(partitions),
+            None => {
+                let loads: Vec<PartitionLoad> = (0..partitions)
+                    .map(|partition| PartitionLoad {
+                        waiting: waiting(partition),
+                        running: kv_store.status_active(partition as u16),
+                        kv_usage: kv_store.kv_usage(partition as u16),
+                    })
+                    .collect();
+                self.balance.choose_by_load(&loads)
+            }
+        };
+        if let (Some(sessions), Some(session_id)) = (&mut self.sessions, session_input.session_id())
+        {
+            sessions.insert(session_id, partition);
+        }
+        partition
+    }
+
+    /// The partition retaining the session's (or its cross-stream prefix
+    /// source's) context, else a sticky session's last partition, else its
+    /// prefix source session's, whose host-tier copy lives there.
+    fn affine(&self, kv_store: &KvCacheStore, session_input: SessionInput) -> Option<usize> {
+        if let Some(partition) = kv_store.retained_prefix_partition(session_input) {
+            return Some(usize::from(partition));
+        }
+        let sessions = self.sessions.as_ref()?;
+        [session_input.session_id(), session_input.prefix_source()]
+            .into_iter()
+            .flatten()
+            .find_map(|session_id| sessions.get(&session_id).copied())
+    }
+
+    /// `affine`, or under soft cross affinity, for a cross-stream head whose
+    /// affinity comes from its source alone, the least-backlogged partition
+    /// (the lower on a tie) when `affine`'s backlog is too long.
+    fn soften(
+        &self,
+        kv_store: &KvCacheStore,
+        session_input: SessionInput,
+        affine: usize,
+        backlog: impl Fn(usize) -> u64,
+    ) -> usize {
+        let Some(slack) = self.cross_slack else {
+            return affine;
+        };
+        if session_input.prefix_source().is_none()
+            || self
+                .affine(kv_store, session_input.without_prefix_source())
+                .is_some()
+        {
+            return affine;
+        }
+        let (min, least) = (0..kv_store.num_partitions())
+            .map(|partition| (backlog(partition), partition))
+            .min()
+            .expect("at least one partition");
+        let shared = u64::from(session_input.declared_prefix_tokens());
+        if backlog(affine) > min + shared + slack {
+            least
+        } else {
+            affine
+        }
+    }
 }
 
 #[cfg(test)]

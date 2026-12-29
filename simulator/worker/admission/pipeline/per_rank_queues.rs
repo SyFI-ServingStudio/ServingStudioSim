@@ -24,23 +24,20 @@
 //! (`fresh_reads.rs`).
 
 use crate::worker::kv::KvCacheStore;
-use std::collections::HashMap;
 
-use crate::worker::admission::fresh_reads::{
-    AtHead, FreshQueue, FreshReads, FreshSource, PolicyQueue,
-};
-use crate::worker::admission::placement::affine_partition;
+use crate::worker::admission::fresh_reads::{AtHead, FreshQueue, FreshReads, FreshSource, PolicyQueue};
+use crate::worker::admission::placement::SessionPlacement;
 use crate::worker::admission::policy::Queued;
 use crate::worker::admission::prefill_rank::Rank;
 use crate::worker::admission::started_order::{
     Admitted, FillPrefillBudget, FreshGate, StartedOrder,
 };
 use crate::worker::admission::{
-    AdmissionCandidate, Deadline, EnqueueSequence, LoadBalance, PartitionLoad, PendingOrderPolicy,
+    AdmissionCandidate, Deadline, EnqueueSequence, LoadBalance, PendingOrderPolicy,
 };
 use crate::worker::shared::advance_scope::PartitionId;
 use crate::worker::shared::context::WorkerContext;
-use common::{RequestId, SessionInput, Time};
+use common::{RequestId, Time};
 
 use super::{remaining_tokens, Arrival, MicrobatchPlanner, MicrobatchSizing, PipelineLifecycle};
 
@@ -58,10 +55,7 @@ pub(crate) struct PerRankQueues<P: PendingOrderPolicy> {
     pub(super) sizing: MicrobatchSizing,
     /// Order of started prompts against queued ones.
     started_order: StartedOrder,
-    /// Where a new request goes when no retained prefix or session pins it.
-    balance: LoadBalance,
-    /// The rank each session last ran on, when sessions are sticky.
-    session_ranks: Option<HashMap<u32, usize>>,
+    placement: SessionPlacement,
     enqueue_sequence: EnqueueSequence,
 }
 
@@ -85,46 +79,15 @@ impl<P: PendingOrderPolicy> PerRankQueues<P> {
                 .collect(),
             sizing,
             started_order,
-            balance,
-            session_ranks: None,
+            placement: SessionPlacement::new(balance),
             enqueue_sequence: EnqueueSequence::default(),
         }
     }
 
-    /// Keep each session on the rank of its last request, as a router that
-    /// knows where the session's host-tier copy lives would.
+    /// See [`SessionPlacement::set_sticky_sessions`].
     pub(crate) fn with_sticky_sessions(mut self) -> Self {
-        self.session_ranks = Some(HashMap::new());
+        self.placement.set_sticky_sessions();
         self
-    }
-
-    /// The rank a new request goes to: its retained prefix's or sticky
-    /// session's ([`affine_partition`]), else the balance policy's.
-    fn choose_rank(&mut self, kv_store: &KvCacheStore, session_input: SessionInput) -> usize {
-        let rank = match affine_partition(kv_store, self.session_ranks.as_ref(), session_input) {
-            Some(rank) => rank,
-            None if !self.balance.needs_load() => self.balance.choose(self.ranks.len()),
-            None => {
-                let loads: Vec<PartitionLoad> = self
-                    .ranks
-                    .iter()
-                    .enumerate()
-                    .map(|(rank, prompts)| PartitionLoad {
-                        waiting: u32::try_from(prompts.queue.len())
-                            .expect("pending queue exceeds u32"),
-                        running: kv_store.status_active(rank as PartitionId),
-                        kv_usage: kv_store.kv_usage(rank as PartitionId),
-                    })
-                    .collect();
-                self.balance.choose_by_load(&loads)
-            }
-        };
-        if let (Some(sessions), Some(session_id)) =
-            (&mut self.session_ranks, session_input.session_id())
-        {
-            sessions.insert(session_id, rank);
-        }
-        rank
     }
 
     /// Bring every rank up to `now`: requests past the force-schedule bound
@@ -200,7 +163,13 @@ where
     fn accept(&mut self, kv_store: &KvCacheStore, arrival: Arrival) {
         debug_assert_eq!(kv_store.num_partitions(), self.ranks.len());
         // Placement is frozen when the request enters the head.
-        let rank = self.choose_rank(kv_store, arrival.session_input);
+        let ranks = &self.ranks;
+        let rank = self.placement.place(
+            kv_store,
+            arrival.session_input,
+            |_| unreachable!("a pipeline head has no soft cross affinity"),
+            |rank| u32::try_from(ranks[rank].queue.len()).expect("pending queue exceeds u32"),
+        );
         let candidate = self.enqueue_sequence.freeze(
             arrival.request,
             arrival.fresh_prompt_tokens,

@@ -43,23 +43,20 @@
 //! either way, so a request decodes the same whichever way it arrived; the
 //! ingress also fixes the message protocol and the stage vocabulary.
 
-use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
-
 use common::{IdMap, RequestId, SessionInput, Time};
-use crate::worker::config::{
-    BatchPolicy, BoundedFutureKvAdmissionConfig, DecodeRetractionPolicy, KvAdmissionConfig,
-};
+use crate::worker::config::{BatchPolicy, DecodeRetractionPolicy, KvAdmissionConfig};
 use crate::worker::kv::{KvCacheStore, ResolvedPrefillContext};
-use crate::worker::shared::back_stash::{BackEntry, BackStash};
+use crate::worker::shared::back_stash::BackStash;
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::IterBatchPlan;
 
+use super::back_batching::BackBatching;
+use super::bounded_future::BoundedFuture;
 use super::dsa_placement::{DsaCpConfig, DsaPlacement};
 use super::external_decode::ExternalDecode;
 use super::fresh_reads::{AtHead, FreshReads, FreshSource, PolicyQueue};
 use super::microbatch_budget::{BudgetTally, MicrobatchBudget, PrefillSplit};
-use super::placement::affine_partition;
+use super::placement::SessionPlacement;
 use super::policy::{ForceSchedule, Queued};
 use super::prefill_rank::{PrefillRank, Rank};
 use super::read_wait::ReadWait;
@@ -67,7 +64,7 @@ use super::request_ingress::{Inbound, LocalIngress, RequestIngress};
 use super::started_order::{Admitted, FillPrefillBudget, FreshGate, StartedOrder};
 use super::{
     AdmissionCandidate, Deadline, DecodeCompletion, EnqueueSequence, IterAdmission, LoadBalance,
-    PartitionLoad, PendingOrderPolicy, SingleTokenDecodeCompletion,
+    PendingOrderPolicy, SingleTokenDecodeCompletion,
 };
 
 /// Where a hybrid engine lets a prefill chunk end when it can checkpoint
@@ -113,9 +110,10 @@ pub struct ChunkedPrefillAdmission<
     /// Order of started prompts against queued ones, per partition.
     started_order: StartedOrder,
     batch_policy: BatchPolicy,
-    kv_admission: KvAdmissionConfig,
-    current_new_token_ratio: f64,
-    balance: LoadBalance,
+    /// Admission by estimate with retraction; `None` reserves each request's
+    /// whole footprint.
+    bounded: Option<BoundedFuture>,
+    placement: SessionPlacement,
     /// Per partition: prompts that have started and still have prefill tokens
     /// left to schedule, in start order.
     started_prefills: Vec<Vec<AdmissionCandidate>>,
@@ -125,10 +123,6 @@ pub struct ChunkedPrefillAdmission<
     /// state on block boundaries.
     chunk_end_alignment: Option<ChunkEndAlignment>,
     prefill_episodes: IdMap<RequestId, bool>,
-    /// Order in which each running request was last admitted from the waiting
-    /// queue; FCFS retraction evicts the most recent one.
-    admission_order: IdMap<RequestId, u64>,
-    next_admission: u64,
     /// How far one resident decode moves per iteration. Ordinary decode retires
     /// one token; speculative decode retires up to the verify width.
     decode_completion: D,
@@ -141,11 +135,6 @@ pub struct ChunkedPrefillAdmission<
     max_running_requests: Option<u32>,
     /// Fresh requests out of their rank's queue for a host-tier read.
     reads: FreshReads,
-    /// The partition each session last ran on, when sessions are sticky.
-    session_partitions: Option<HashMap<u32, usize>>,
-    /// Soft affinity of cross-stream heads ([`Self::with_soft_cross_affinity`]);
-    /// `None`: hard, as a session's own retained context.
-    cross_affinity_slack: Option<u64>,
     /// The decode runs elsewhere: a request completes at its first token.
     external_decode: Option<ExternalDecode>,
     /// Back-pass batching; `None` runs every step's rows through every layer.
@@ -163,21 +152,6 @@ pub(super) struct FreshAdmissionStep {
     future_decode_slots: Option<u32>,
     /// Requests the partition may still start running (`None`: no cap).
     running_slots: Option<u32>,
-}
-
-/// A chunked-prefill lifecycle's back-pass batching state (see
-/// [`crate::worker::shared::back_stash`]). A request whose final chunk has
-/// run waits here, out of the prefill and decode sets, until the step whose
-/// back pass carries its tail completes; that step emits its first token.
-struct BackBatching {
-    stash: BackStash,
-    /// Front steps formed so far.
-    step: u64,
-    /// Requests whose tail this step's back pass carries.
-    flushing: HashSet<RequestId>,
-    /// Finished prompts waiting for their back pass: partition and whether
-    /// the episode reprocessed a retracted request.
-    waiting: IdMap<RequestId, (u16, bool)>,
 }
 
 impl<P: PendingOrderPolicy> ChunkedPrefillAdmission<P, SingleTokenDecodeCompletion> {
@@ -220,16 +194,9 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
                 || partition_policies.len() == 1,
             "bounded-future KV admission is validated only for one attention partition"
         );
-        assert!(
-            !matches!(
-                kv_admission,
-                KvAdmissionConfig::BoundedFuture(config) if config.page_size != 1
-            ),
-            "bounded-future currently requires page_size=1; larger pages need allocated-length state"
-        );
-        let current_new_token_ratio = match kv_admission {
-            KvAdmissionConfig::FullFootprint => 1.0,
-            KvAdmissionConfig::BoundedFuture(config) => config.initial_new_token_ratio,
+        let bounded = match kv_admission {
+            KvAdmissionConfig::FullFootprint => None,
+            KvAdmissionConfig::BoundedFuture(config) => Some(BoundedFuture::new(config)),
         };
         let reads = FreshReads::new(partition_policies.len());
         Self {
@@ -243,21 +210,16 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
             tally: None,
             started_order: StartedOrder::default(),
             batch_policy,
-            kv_admission,
-            current_new_token_ratio,
-            balance,
+            bounded,
+            placement: SessionPlacement::new(balance),
             started_prefills: Vec::new(),
             dsa_cp: None,
             chunk_end_alignment: None,
             prefill_episodes: IdMap::default(),
-            admission_order: IdMap::default(),
-            next_admission: 0,
             decode_completion,
             drafting_slots,
             max_running_requests: None,
             reads,
-            session_partitions: None,
-            cross_affinity_slack: None,
             external_decode: None,
             back: None,
             ingress: LocalIngress,
@@ -277,21 +239,16 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
             tally: self.tally,
             started_order: self.started_order,
             batch_policy: self.batch_policy,
-            kv_admission: self.kv_admission,
-            current_new_token_ratio: self.current_new_token_ratio,
-            balance: self.balance,
+            bounded: self.bounded,
+            placement: self.placement,
             started_prefills: self.started_prefills,
             dsa_cp: self.dsa_cp,
             chunk_end_alignment: self.chunk_end_alignment,
             prefill_episodes: self.prefill_episodes,
-            admission_order: self.admission_order,
-            next_admission: self.next_admission,
             decode_completion: self.decode_completion,
             drafting_slots: self.drafting_slots,
             max_running_requests: self.max_running_requests,
             reads: self.reads,
-            session_partitions: self.session_partitions,
-            cross_affinity_slack: self.cross_affinity_slack,
             external_decode: self.external_decode,
             back: self.back,
             ingress,
@@ -309,70 +266,8 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
 
     /// Batch the back pass of a bounded-replay arch through `stash`.
     pub(crate) fn with_back_stash(mut self, stash: BackStash) -> Self {
-        self.back = Some(BackBatching {
-            stash,
-            step: 0,
-            flushing: HashSet::new(),
-            waiting: IdMap::default(),
-        });
+        self.back = Some(BackBatching::new(stash));
         self
-    }
-
-    /// Decide this step's back pass: stash this step's tails or flush them
-    /// with the stash. Returns whether a back pass runs.
-    /// `front_runs`: this step schedules front work. A front that cannot run
-    /// (e.g. every waiting prompt blocked on KV the stash's own requests hold)
-    /// counts as not pending, so the stash flushes instead of waiting for a
-    /// step that never comes.
-    fn plan_back_pass(
-        &mut self,
-        kv_store: &KvCacheStore,
-        batch_plan: &mut IterBatchPlan,
-        front_runs: bool,
-    ) -> bool {
-        let front_pending = front_runs
-            && (self.started_prefills.iter().any(|s| !s.is_empty())
-                || self.partition_policies.iter().any(|(p, _)| p.len() > 0));
-        let Some(back) = self.back.as_mut() else {
-            batch_plan.back_pass = None;
-            return false;
-        };
-        let step = back.step + 1;
-        let mut current = Vec::new();
-        for partition in 0..kv_store.num_partitions() as u16 {
-            for request in kv_store.prefill_admits(partition) {
-                let resolved = kv_store.resolved_prefill_context(request);
-                let (prefix, chunk) = resolved.active_chunk();
-                let finishes = chunk == resolved.remaining_prefill_tokens();
-                if let Some((prefix, rows)) = back.stash.chunk_entry(
-                    prefix,
-                    chunk,
-                    resolved.resident_prefix_tokens(),
-                    prefix + resolved.remaining_prefill_tokens(),
-                ) {
-                    current.push(BackEntry {
-                        group: usize::from(partition),
-                        prefix,
-                        rows,
-                        request: finishes.then_some(request),
-                        step,
-                    });
-                }
-            }
-        }
-        back.flushing.clear();
-        if back.stash.should_flush(&current, front_pending, step) {
-            let batch = back.stash.take(&current);
-            back.flushing.extend(batch.requests);
-            batch_plan.back_pass = Some(batch.groups);
-            true
-        } else {
-            for entry in current {
-                back.stash.push(entry);
-            }
-            batch_plan.back_pass = Some(back.stash.empty_pass());
-            false
-        }
     }
 
     /// Emit a finished prompt's first token and hand it to decode (or
@@ -421,21 +316,15 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
         }
     }
 
-    /// Keep each session on the partition of its last request, as a router
-    /// that knows where the session's host-tier copy lives would.
+    /// See [`SessionPlacement::set_sticky_sessions`].
     pub(crate) fn with_sticky_sessions(mut self) -> Self {
-        self.session_partitions = Some(HashMap::new());
+        self.placement.set_sticky_sessions();
         self
     }
 
-    /// A cross-stream head (a session's first request sharing a prefix with
-    /// another session's context, `SessionInput::Session::prefix_source`)
-    /// goes to the rank holding its source unless that rank's prefill backlog
-    /// exceeds the least-backlogged rank's by more than the shared prefix
-    /// plus `slack_tokens`; it then goes there and recomputes the prefix
-    /// (each rank's tiers are its own). Not vLLM.
+    /// See [`SessionPlacement::set_soft_cross_affinity`].
     pub(crate) fn with_soft_cross_affinity(mut self, slack_tokens: u64) -> Self {
-        self.cross_affinity_slack = Some(slack_tokens);
+        self.placement.set_soft_cross_affinity(slack_tokens);
         self
     }
 
@@ -515,100 +404,21 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
         self
     }
 
-    /// `partition`'s prefill backlog: its started prompts' unscheduled tokens
-    /// plus its queued prompts' tokens, before any prefix hit.
-    fn partition_backlog_tokens(&self, kv_store: &KvCacheStore, partition: usize) -> u64 {
-        let started: u64 = self.started_prefills[partition]
-            .iter()
-            .map(|candidate| {
-                u64::from(
-                    kv_store
-                        .resolved_prefill_context(candidate.request_id)
-                        .remaining_prefill_tokens(),
-                )
-            })
-            .sum();
-        started + self.partition_policies[partition].0.queued_prompt_tokens()
-    }
-
-    /// Retained KV has hard affinity, then a sticky session's last partition;
-    /// cold requests use the generic balance policy.
+    /// The partition a new request goes to ([`SessionPlacement::place`]).
     fn choose_partition(&mut self, kv_store: &KvCacheStore, session_input: SessionInput) -> usize {
-        let partition = self.place(kv_store, session_input);
-        if let (Some(sessions), Some(session_id)) =
-            (&mut self.session_partitions, session_input.session_id())
-        {
-            sessions.insert(session_id, partition);
-        }
-        partition
-    }
-
-    /// The partition retaining the session's (or a cross-stream prefix's
-    /// source's) context, else a sticky session's last partition, else a
-    /// cross-stream head's source session's, whose host-tier copy lives there.
-    fn affine_partition(
-        &self,
-        kv_store: &KvCacheStore,
-        session_input: SessionInput,
-    ) -> Option<usize> {
-        affine_partition(kv_store, self.session_partitions.as_ref(), session_input)
-    }
-
-    /// `affine`, or under soft cross affinity, for a cross-stream head whose
-    /// affinity comes from its source alone, the least-backlogged rank when
-    /// `affine`'s backlog exceeds it by more than the shared prefix plus the
-    /// slack (ties to the lower rank).
-    fn soften_cross_affinity(
-        &self,
-        kv_store: &KvCacheStore,
-        session_input: SessionInput,
-        affine: usize,
-    ) -> usize {
-        let Some(slack) = self.cross_affinity_slack else {
-            return affine;
-        };
-        if session_input.prefix_source().is_none()
-            || self
-                .affine_partition(kv_store, session_input.without_prefix_source())
-                .is_some()
-        {
-            return affine;
-        }
-        let backlogs: Vec<u64> = (0..self.partition_policies.len())
-            .map(|partition| self.partition_backlog_tokens(kv_store, partition))
-            .collect();
-        let (least, &min) = backlogs
-            .iter()
-            .enumerate()
-            .min_by_key(|&(partition, backlog)| (*backlog, partition))
-            .expect("at least one partition");
-        let shared = u64::from(session_input.declared_prefix_tokens());
-        if backlogs[affine] > min + shared + slack {
-            least
-        } else {
-            affine
-        }
-    }
-
-    fn place(&mut self, kv_store: &KvCacheStore, session_input: SessionInput) -> usize {
-        if let Some(partition) = self.affine_partition(kv_store, session_input) {
-            return self.soften_cross_affinity(kv_store, session_input, partition);
-        }
-        if !self.balance.needs_load() {
-            return self.balance.choose(self.partition_policies.len());
-        }
-        let loads: Vec<PartitionLoad> = self
-            .partition_policies
-            .iter()
-            .enumerate()
-            .map(|(partition, (policy, _))| PartitionLoad {
-                waiting: u32::try_from(policy.len()).expect("pending queue exceeds u32")
-                    + self.ingress.waiting_handoffs(partition),
-                running: kv_store.status_active(partition as u16),
-                kv_usage: kv_store.kv_usage(partition as u16),
-            })
-            .collect();
-        self.balance.choose_by_load(&loads)
+        let (queues, started) = (&self.partition_policies, &self.started_prefills);
+        let ingress = &self.ingress;
+        self.placement.place(
+            kv_store,
+            session_input,
+            |partition| {
+                prefill_backlog_tokens(kv_store, &queues[partition].0, started.get(partition))
+            },
+            |partition| {
+                u32::try_from(queues[partition].0.len()).expect("pending queue exceeds u32")
+                    + ingress.waiting_handoffs(partition)
+            },
+        )
     }
 
     /// Put the hand-offs whose pulls landed into decode, where they join the
@@ -624,99 +434,20 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
         let mut entered_decode = Vec::new();
         self.ingress
             .advance_handoffs(kv_store, context, events, &mut entered_decode, now);
-        for request in entered_decode {
-            self.admission_order.insert(request, self.next_admission);
-            self.next_admission += 1;
-        }
-    }
-
-    fn bounded_config(&self) -> Option<BoundedFutureKvAdmissionConfig> {
-        match self.kv_admission {
-            KvAdmissionConfig::FullFootprint => None,
-            KvAdmissionConfig::BoundedFuture(config) => Some(config),
-        }
-    }
-
-    fn decay_new_token_ratio(&mut self, config: BoundedFutureKvAdmissionConfig) {
-        let decay = (config.initial_new_token_ratio - config.minimum_new_token_ratio)
-            / f64::from(config.new_token_ratio_decay_steps);
-        self.current_new_token_ratio =
-            (self.current_new_token_ratio - decay).max(config.minimum_new_token_ratio);
-    }
-
-    fn update_ratio_after_retraction(
-        &mut self,
-        kv_store: &KvCacheStore,
-        context: &WorkerContext,
-        config: BoundedFutureKvAdmissionConfig,
-    ) {
-        let store = context.requests.borrow();
-        let mut decoded_tokens = 0u64;
-        let mut max_new_tokens = 0u64;
-        let mut requests = 0u64;
-        for partition in 0..kv_store.num_partitions() as u16 {
-            for (request, _, _) in kv_store.decode_states(partition) {
-                let record = &store[request];
-                decoded_tokens += u64::from(record.progress.output_tokens_emitted);
-                max_new_tokens += u64::from(record.request.definition.target_output_tokens);
-                requests += 1;
+        if let Some(bounded) = self.bounded.as_mut() {
+            for request in entered_decode {
+                bounded.enter(request);
             }
         }
-        let numerator = decoded_tokens
-            .checked_add(u64::from(config.retract_decode_steps) * requests)
-            .expect("post-retraction ratio numerator overflow");
-        self.current_new_token_ratio = (numerator as f64 / (max_new_tokens + 1) as f64).min(1.0);
     }
 
-    fn select_length_retraction(
-        &self,
-        kv_store: &KvCacheStore,
-        context: &WorkerContext,
-        partition: u16,
-    ) -> Option<RequestId> {
-        let mut candidates = Vec::new();
-        for (request, _, _) in kv_store.decode_states(partition) {
-            candidates.push(request);
-        }
-        let store = context.requests.borrow();
-        candidates
-            .into_iter()
-            .enumerate()
-            .min_by_key(|(index, request)| {
-                let record = &store[*request];
-                let input_tokens = record
-                    .request
-                    .definition
-                    .prompt_tokens
-                    .checked_add(record.request.definition.session.declared_prefix_tokens())
-                    .expect("retraction input length overflow");
-                (
-                    record.progress.output_tokens_emitted,
-                    Reverse(input_tokens),
-                    Reverse(*index),
-                )
-            })
-            .map(|(_, request)| request)
-    }
-
-    /// vLLM's FCFS preemption: the request that most recently entered the
-    /// running set goes first.
-    fn select_fcfs_retraction(&self, kv_store: &KvCacheStore, partition: u16) -> Option<RequestId> {
-        let mut victim = None;
-        for (request, _, _) in kv_store.decode_states(partition) {
-            let order = self.admission_order[&request];
-            if victim.is_none_or(|(best, _)| order > best) {
-                victim = Some((order, request));
-            }
-        }
-        victim.map(|(_, request)| request)
-    }
-
+    /// Put a retracted request back in its partition's queue, its prompt now
+    /// including the outputs it emitted.
     fn requeue_retracted(
-        &mut self,
+        queue: &mut (Deadline<P>, P::Context),
+        enqueue_sequence: &mut EnqueueSequence,
         kv_store: &KvCacheStore,
         context: &WorkerContext,
-        partition: u16,
         request: RequestId,
         retraction_policy: DecodeRetractionPolicy,
         now: Time,
@@ -753,7 +484,7 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
         };
         let resident_prefix_tokens =
             kv_store.resident_prefix_tokens(reprocessed_input_tokens, session_input);
-        let candidate = self.enqueue_sequence.freeze_retracted(
+        let candidate = enqueue_sequence.freeze_retracted(
             request,
             reprocessed_input_tokens,
             remaining_output_tokens,
@@ -761,66 +492,48 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
             conversation_start_time,
             resident_prefix_tokens,
         );
-        self.admission_order.remove(&request);
-        let (policy, policy_context) = &mut self.partition_policies[partition as usize];
+        let (policy, policy_context) = queue;
         match retraction_policy {
             DecodeRetractionPolicy::Length => policy.push(candidate, policy_context),
             DecodeRetractionPolicy::Fcfs => policy.push_front(candidate, policy_context),
         }
     }
 
-    /// Retract decodes until every partition fits its next decode step, each
-    /// request advancing up to `step_tokens`. Returns whether it retracted.
-    fn prepare_decode(
+    /// [`BoundedFuture::make_room`] for the next decode step, retracted
+    /// requests going back to their queues; `false` under whole footprints.
+    fn make_decode_room(
         &mut self,
         kv_store: &mut KvCacheStore,
         context: &WorkerContext,
-        now: Time,
-        config: BoundedFutureKvAdmissionConfig,
         step_tokens: u32,
+        now: Time,
     ) -> bool {
-        let mut retracted_any = false;
-        for partition in 0..kv_store.num_partitions() as u16 {
-            while kv_store.has_live_decode(partition)
-                && kv_store.prepare_next_decode(partition, config.page_size, step_tokens, now) > 0
-            {
-                let live_count = kv_store.live_decode_count(partition);
-                assert!(
-                    live_count > 1,
-                    "bounded-future decode cannot fit its last request; abort lifecycle is required"
-                );
-                let request = match config.retraction_policy {
-                    DecodeRetractionPolicy::Length => {
-                        self.select_length_retraction(kv_store, context, partition)
-                    }
-                    DecodeRetractionPolicy::Fcfs => {
-                        self.select_fcfs_retraction(kv_store, partition)
-                    }
-                }
-                .expect("decode shortfall requires a retraction candidate");
-                kv_store.release(request, partition);
-                self.requeue_retracted(
+        let Some(bounded) = self.bounded.as_mut() else {
+            return false;
+        };
+        let (queues, sequence) = (&mut self.partition_policies, &mut self.enqueue_sequence);
+        bounded.make_room(
+            kv_store,
+            context,
+            step_tokens,
+            now,
+            |kv_store, partition, request, policy| {
+                Self::requeue_retracted(
+                    &mut queues[usize::from(partition)],
+                    sequence,
                     kv_store,
                     context,
-                    partition,
                     request,
-                    config.retraction_policy,
+                    policy,
                     now,
-                );
-                retracted_any = true;
-            }
-        }
-        if retracted_any {
-            self.update_ratio_after_retraction(kv_store, context, config);
-        } else {
-            self.decay_new_token_ratio(config);
-        }
-        retracted_any
+                )
+            },
+        )
     }
 
     #[cfg(test)]
     pub(crate) fn current_new_token_ratio(&self) -> f64 {
-        self.current_new_token_ratio
+        self.bounded.as_ref().unwrap().new_token_ratio()
     }
 }
 
@@ -876,9 +589,11 @@ where
         gate: FreshGate,
     ) -> Admitted {
         let mut finished = 0;
-        let bounded_config = self.bounded_config();
-        let mixes_prefill_with_decode = self.batch_policy == BatchPolicy::Mix;
-        let query_width = self.decode_completion.query_tokens_per_request();
+        // A mixed step also grows every running decode.
+        let decode_step_tokens = match self.batch_policy {
+            BatchPolicy::Mix => self.decode_completion.query_tokens_per_request(),
+            _ => 0,
+        };
         let drafting_slots = self.drafting_slots;
         let partition_index = usize::from(partition);
         let mut remaining_budget = budget;
@@ -958,46 +673,36 @@ where
             {
                 break;
             }
-            let footprint = match bounded_config {
-                None => kv_store.footprint(
-                    candidate.request_id,
-                    resolved_prefill.post_prefill_context_tokens(),
-                    candidate.remaining_output_tokens,
-                ),
-                Some(config) => kv_store.bounded_future_footprint(
-                    candidate.request_id,
-                    resolved_prefill.post_prefill_context_tokens(),
-                    candidate.remaining_output_tokens,
-                    config.max_future_tokens,
-                    config.page_size,
-                ),
-            };
-            let fits = match bounded_config {
-                None => kv_store.fits(partition, &footprint),
-                Some(config) => kv_store.fits_bounded_future(
+            let context_tokens = resolved_prefill.post_prefill_context_tokens();
+            let footprint = match &self.bounded {
+                None => {
+                    let footprint = kv_store.footprint(
+                        candidate.request_id,
+                        context_tokens,
+                        candidate.remaining_output_tokens,
+                    );
+                    kv_store.fits(partition, &footprint).then_some(footprint)
+                }
+                Some(bounded) => bounded.footprint_if_fits(
+                    kv_store,
                     partition,
-                    &footprint,
-                    config.max_future_tokens,
-                    self.current_new_token_ratio,
-                    if mixes_prefill_with_decode {
-                        query_width
-                    } else {
-                        0
-                    },
+                    candidate,
+                    context_tokens,
+                    decode_step_tokens,
                 ),
             };
-            if !fits {
+            let Some(footprint) = footprint else {
                 break;
-            }
+            };
             self.reads.take(
                 partition,
                 &mut PolicyQueue::new(policy, policy_context),
                 source,
                 candidate,
             );
-            self.admission_order
-                .insert(candidate.request_id, self.next_admission);
-            self.next_admission += 1;
+            if let Some(bounded) = self.bounded.as_mut() {
+                bounded.enter(candidate.request_id);
+            }
             if let Some(slots) = step.running_slots.as_mut() {
                 *slots -= 1;
             }
@@ -1188,18 +893,14 @@ where
             (0..num_partitions as u16).any(|partition| kv_store.has_live_decode(partition))
         };
         let mixes_prefill_with_decode = self.batch_policy == BatchPolicy::Mix;
-        let bounded_config = self.bounded_config();
         let query_width = self.decode_completion.query_tokens_per_request();
         // A mixed engine (vLLM) schedules its running decodes first, each
         // claiming KV for its next step, and admits no waiting request in a step
         // that had to preempt. A separate-prefill engine (SGLang) checks decode
         // headroom only on the decode-only steps it runs, below.
-        let retracted_before_admission = match bounded_config {
-            Some(config) if mixes_prefill_with_decode && has_live_decode(kv_store) => {
-                self.prepare_decode(kv_store, context, now, config, query_width)
-            }
-            _ => false,
-        };
+        let retracted_before_admission = mixes_prefill_with_decode
+            && has_live_decode(kv_store)
+            && self.make_decode_room(kv_store, context, query_width, now);
         let had_decode = has_live_decode(kv_store);
         // Every scheduled request, decode or prefill chunk, also spends the
         // drafter's slots.
@@ -1253,10 +954,15 @@ where
                     .partition_policies
                     .iter()
                     .any(|(policy, _)| policy.has_late());
-            let backlogs = self.budget.round_backlogs(
-                (0..num_partitions)
-                    .map(|partition| self.partition_backlog_tokens(kv_store, partition)),
-            );
+            let backlogs = self
+                .budget
+                .round_backlogs((0..num_partitions).map(|partition| {
+                    prefill_backlog_tokens(
+                        kv_store,
+                        &self.partition_policies[partition].0,
+                        self.started_prefills.get(partition),
+                    )
+                }));
             for (partition, budget) in remaining_budgets.iter_mut().enumerate() {
                 let backlog = backlogs.get(partition).copied().unwrap_or(0);
                 let late = any_late || self.partition_policies[partition].0.has_late();
@@ -1302,13 +1008,11 @@ where
             }
         }
 
-        let had_decode = match bounded_config {
-            Some(config) if !mixes_prefill_with_decode && !had_prefill && had_decode => {
-                self.prepare_decode(kv_store, context, now, config, query_width);
-                has_live_decode(kv_store)
-            }
-            _ => had_decode,
-        };
+        let mut had_decode = had_decode;
+        if !mixes_prefill_with_decode && !had_prefill && had_decode {
+            self.make_decode_room(kv_store, context, query_width, now);
+            had_decode = has_live_decode(kv_store);
+        }
 
         let has_batch = had_decode || had_prefill;
         if !has_batch
@@ -1321,19 +1025,17 @@ where
             // SGLang resets its tracker only after running, chunked, and
             // waiting queues are all empty (`Scheduler::on_idle`). A blocked
             // waiting request is therefore deliberately not a reset boundary.
-            if let Some(config) = bounded_config {
-                self.current_new_token_ratio = config.initial_new_token_ratio;
+            if let Some(bounded) = self.bounded.as_mut() {
+                bounded.reset();
             }
         }
-        let has_batch = if self.back.is_some() {
-            let flushes = self.plan_back_pass(kv_store, batch_plan, has_batch);
-            let runs = has_batch || flushes;
-            if runs {
-                self.back.as_mut().unwrap().step += 1;
+        let has_batch = match self.back.as_mut() {
+            None => has_batch,
+            Some(back) => {
+                let front_waits = self.started_prefills.iter().any(|s| !s.is_empty())
+                    || self.partition_policies.iter().any(|(p, _)| p.len() > 0);
+                back.plan(kv_store, batch_plan, has_batch, front_waits)
             }
-            runs
-        } else {
-            has_batch
         };
         if has_batch && query_width > 1 {
             let decode_completion = &self.decode_completion;
@@ -1386,14 +1088,7 @@ where
             }
 
             if let Some(back) = self.back.as_mut() {
-                let ready: Vec<(RequestId, bool)> = back
-                    .waiting
-                    .iter()
-                    .filter(|(request, &(p, _))| p == partition && back.flushing.contains(request))
-                    .map(|(&request, &(_, reprocessed))| (request, reprocessed))
-                    .collect();
-                for (request, reprocessed) in ready {
-                    back.waiting.remove(&request);
+                for (request, reprocessed) in back.take_flushed(partition) {
                     Self::finish_prefill(
                         kv_store,
                         context,
@@ -1448,11 +1143,12 @@ where
                 }
                 if finished {
                     self.prefill_episodes.remove(&request);
-                    match self.back.as_mut() {
-                        Some(back) if !back.flushing.contains(&request) => {
-                            back.waiting.insert(request, (partition, reprocessed));
-                        }
-                        _ => Self::finish_prefill(
+                    let deferred = self
+                        .back
+                        .as_mut()
+                        .is_some_and(|back| back.defers(request, partition, reprocessed));
+                    if !deferred {
+                        Self::finish_prefill(
                             kv_store,
                             context,
                             request,
@@ -1460,14 +1156,16 @@ where
                             reprocessed,
                             &mut completed,
                             now,
-                        ),
+                        );
                     }
                 }
             }
             kv_store.clear_prefill_admits(partition);
 
             for request in completed {
-                self.admission_order.remove(&request);
+                if let Some(bounded) = self.bounded.as_mut() {
+                    bounded.leave(request);
+                }
                 match &mut self.external_decode {
                     Some(external_decode) => {
                         external_decode.release(kv_store, request, partition, now);
@@ -1523,6 +1221,27 @@ where
         }
         false
     }
+}
+
+/// A partition's prefill backlog: its started prompts' unscheduled tokens plus
+/// its queued prompts' tokens, before any prefix hit.
+fn prefill_backlog_tokens<P: PendingOrderPolicy>(
+    kv_store: &KvCacheStore,
+    queue: &Deadline<P>,
+    started: Option<&Vec<AdmissionCandidate>>,
+) -> u64 {
+    let started: u64 = started
+        .into_iter()
+        .flatten()
+        .map(|candidate| {
+            u64::from(
+                kv_store
+                    .resolved_prefill_context(candidate.request_id)
+                    .remaining_prefill_tokens(),
+            )
+        })
+        .sum();
+    started + queue.queued_prompt_tokens()
 }
 
 /// The next chunk of `resolved_prefill` that `budget` tokens can carry, ending
