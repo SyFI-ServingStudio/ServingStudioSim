@@ -172,10 +172,15 @@ impl KernelSpec for Nvfp4FusedMoeSpec {
         config.expert_demand.prepare().map(|_| ())
     }
 
-    /// One launch of an MXFP4 backend holds at most [`mxfp4_tokens_per_call`].
+    /// One launch of an MXFP4 backend holds at most [`mxfp4_tokens_per_call`], one
+    /// of the other TRT-LLM backends at most [`routed_rows_per_call`].
     fn backend_runs(config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
-        mxfp4_tokens_per_call(config, backend)
-            .is_none_or(|most| spec.uint("num_tokens") <= u64::from(most))
+        let num_tokens = spec.uint("num_tokens");
+        match mxfp4_tokens_per_call(config, backend) {
+            Some(most) => num_tokens <= u64::from(most),
+            None => routed_rows_per_call(backend)
+                .is_none_or(|most| num_tokens * u64::from(config.top_k) <= most),
+        }
     }
 
     fn enumerate(
@@ -239,6 +244,21 @@ fn mxfp4_tokens_per_call(config: &Nvfp4FusedMoeKernelConfig, backend: &str) -> O
     backend.contains("_mxfp4").then(|| {
         ((65_535 - config.num_experts.get()) * 8 / config.top_k).clamp(1, 300_000)
     })
+}
+
+/// Most routed rows (tokens x top_k) TRT-LLM's batched GEMM runner was seen to
+/// take in one call (B200); it refuses a longer one with an error. The FP8 backend
+/// ran 4,194,304 rows and refused 5,242,880; the NVFP4 ones ran 10,485,760 and
+/// refused 16,777,216. Where between them they stop was not located. Halving with
+/// each doubling of the weight width fits the 65,535-row launch grid that
+/// [`mxfp4_tokens_per_call`] keeps to, but the runner's source is not public.
+/// `None` for a kernel that is not TRT-LLM's.
+fn routed_rows_per_call(backend: &str) -> Option<u64> {
+    match backend {
+        "flashinfer_trtllm_fp8_block_sm100" => Some(4_194_304),
+        _ if backend.starts_with("flashinfer_trtllm") => Some(10_485_760),
+        _ => None,
+    }
 }
 
 impl Nvfp4FusedMoeSpec {
@@ -306,6 +326,20 @@ mod tests {
         assert_eq!(selects_experts_itself(&["flashinfer_trtllm_sm100"]), Some(true));
         assert_eq!(selects_experts_itself(&["cutedsl_routed_fused_fc1_fc2_sm100", "flashinfer_trtllm_routed_sm100"]), Some(false));
         assert_eq!(selects_experts_itself(&["flashinfer_trtllm_sm100", "flashinfer_trtllm_routed_sm100"]), None);
+    }
+
+    #[test]
+    fn a_launch_past_the_runners_routed_rows_is_not_profiled() {
+        let runs = |backend, top_k, num_tokens: u64| {
+            let config = Nvfp4FusedMoeKernelConfig { top_k, ..config() };
+            let spec = ArgsPayload::new().with("num_tokens", num_tokens);
+            Nvfp4FusedMoeSpec::backend_runs(&config, backend, &spec)
+        };
+        let fp8 = "flashinfer_trtllm_fp8_block_sm100";
+        assert!(runs(fp8, 8, 524_288) && !runs(fp8, 8, 1_048_576) && !runs(fp8, 10, 524_288));
+        let nvfp4 = "flashinfer_trtllm_routed_sm100";
+        assert!(runs(nvfp4, 10, 1_048_576) && runs(nvfp4, 16, 524_288) && !runs(nvfp4, 16, 1_048_576));
+        assert!(runs("cutedsl_routed_fused_fc1_fc2_sm100", 16, 1_048_576));
     }
 
     #[test]
