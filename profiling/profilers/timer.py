@@ -163,7 +163,8 @@ class Timer:
         that many times, so that each input weighs the same in the mean.
         Pass ``rep`` for the fixed-count median-of-three path instead.
         ``copies`` says whether the callable's memcpys and memsets count
-        (`profiling.profilers.copies`); one in device memory that is not declared is an error.
+        (`profiling.profilers.copies`); one in device memory that is not declared is an error,
+        looked for in one launch of ``fn``: with ``cycle``, of its first input only.
 
         When a ``MeasureContext`` is active (only ever set by ``python -m profiling
         measure``), this call is diverted to a sustained trend+telemetry capture

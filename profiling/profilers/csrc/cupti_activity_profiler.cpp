@@ -34,8 +34,8 @@ std::atomic<bool> g_capture_active = false;
 std::vector<KernelActivityRecord> g_records;
 std::string g_async_error;
 CUpti_ActivityKind g_enabled_activity_kind = CUPTI_ACTIVITY_KIND_INVALID;
-// Opt-in: also record memory copies (cudaMemcpyAsync device-to-device from a
-// contiguous Torch copy_ is a copy-engine record, not a kernel).
+// Memory copies and fills are recorded too: a contiguous Torch copy_ is a
+// copy-engine record, not a kernel.
 bool g_copies_enabled = false;
 
 std::string cupti_error_string(CUptiResult result) {

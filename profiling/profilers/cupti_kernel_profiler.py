@@ -48,15 +48,17 @@ BUILD_DIR = Path(
 
 
 def _build_dir() -> Path:
-    """One build per interpreter and Torch: the profile envs share BUILD_DIR.
+    """One build per interpreter, Torch and extension source: profile envs and checkouts of
+    different revisions share BUILD_DIR.
 
-    Torch's JIT build keys a directory on the extension's sources and flags, not
-    on the Torch it links. Envs with another Torch would rebuild over each
-    other's module and wait on each other's lock.
+    Torch's JIT build rebuilds a directory when the source file is newer than the module, so in
+    a shared one an older revision would load the module of a newer one, and envs with another
+    Torch would rebuild over each other's.
     """
 
     interpreter = hashlib.sha256(sys.prefix.encode()).hexdigest()[:8]
-    return BUILD_DIR / f"torch-{torch.__version__}-{interpreter}"
+    source = hashlib.sha256(EXT_SOURCE.read_bytes()).hexdigest()[:8]
+    return BUILD_DIR / f"torch-{torch.__version__}-{interpreter}-{source}"
 
 
 @dataclass(frozen=True)
