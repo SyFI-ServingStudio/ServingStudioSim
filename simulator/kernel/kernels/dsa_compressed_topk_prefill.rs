@@ -1,13 +1,14 @@
 //! DSA indexer-prefill top-k over compressed keys, for one complete request batch.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
+use crate::cache::interp::LeafMetrics;
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::causal_rows;
 use crate::kernels::dsa_compressed_mqa_logits_prefill::{
-    canonical_pairs, infeasible_mask, sweep_grid, DsaCompressedPrefillKernelInput,
+    canonical_pairs, infeasible_mask, price_batch, sweep_grid, DsaCompressedPrefillKernelInput,
 };
 use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
-use crate::sweep::SweepGrid;
+use crate::sweep::{Coords, SweepGrid};
 use crate::KernelConfig;
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -68,6 +69,15 @@ impl KernelSpec for DsaCompressedTopkPrefillSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache3DLinear(Extrapolation::Product)
+    }
+
+    fn price(
+        config: &Self::Config,
+        input: &Self::Input,
+        coords: &Coords,
+        point: &mut impl FnMut(&Coords) -> LeafMetrics,
+    ) -> LeafMetrics {
+        price_batch(input, config.max_num_batched_tokens, coords, point)
     }
 
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {

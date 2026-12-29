@@ -1,6 +1,7 @@
 //! DSA indexer-prefill MQA logits over compressed keys, for one complete request batch.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
+use crate::cache::interp::LeafMetrics;
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::causal_rows;
 use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
@@ -54,9 +55,52 @@ pub(crate) fn sweep_grid(max_model_len: u32, max_num_batched_tokens: u32) -> Swe
             .into_iter()
             .filter(|&context| context <= f64::from(max_model_len))
             .collect(),
-        Axis::values([1, 4, 16, 64]),
+        REQUEST_AXIS.to_vec(),
     ])
 }
+
+/// What a batch of short and long requests costs. The requests' keys lie side
+/// by side in one logits matrix and each query row works on its own request's
+/// span of it, so a request's rows take their share of a full batch of such
+/// rows in a matrix of the same width: `requests` for a piece is the matrix's
+/// width in its own contexts. No launch ends before the slowest request alone.
+///
+/// Measured for the top-k on H200, 2048 rows each: 1024 at 1024 tokens beside
+/// 1024 at 65536 take 62 us (59 here), 1900 at 8192 beside 148 at 65536 57 (72),
+/// 2000 at 2048 beside one at 100000 31 (26). The mean context gives 92, 105
+/// and 156. The logits have no measured mixed batch.
+pub(crate) fn price_batch(
+    input: &DsaCompressedPrefillKernelInput,
+    max_num_batched_tokens: u32,
+    coords: &Coords,
+    point: &mut impl FnMut(&Coords) -> LeafMetrics,
+) -> LeafMetrics {
+    let pairs = &input.query_context_pairs;
+    let (num_queries, ..) = input.work();
+    let most_queries = causal_rows::PREFILL_QUERIES[causal_rows::PREFILL_QUERIES.len() - 1].min(max_num_batched_tokens);
+    let one_context = pairs.iter().all(|&(_, context)| context == pairs[0].1);
+    // Past the query axis `off_grid` answers for the whole batch, not for a piece.
+    if one_context || num_queries > most_queries {
+        return point(coords);
+    }
+    let matrix: f64 = pairs.iter().map(|&(_, context)| f64::from(context)).sum();
+    let mut total = LeafMetrics::ZERO;
+    let mut slowest_alone = 0.0_f32;
+    for &(queries, context) in pairs {
+        let context = f64::from(context);
+        let requests = (matrix / context).min(REQUEST_AXIS[REQUEST_AXIS.len() - 1]);
+        let mut share = point(&Coords::new([f64::from(num_queries), context, requests]));
+        share.scale((f64::from(queries) / f64::from(num_queries)) as f32);
+        total.add(share);
+        let alone = point(&Coords::new([f64::from(queries), context, 1.0]));
+        total.coverage |= alone.coverage;
+        slowest_alone = slowest_alone.max(alone.m.time_ms);
+    }
+    total.m.time_ms = total.m.time_ms.max(slowest_alone);
+    total
+}
+
+const REQUEST_AXIS: [f64; 4] = [1.0, 4.0, 16.0, 64.0];
 
 pub(crate) fn canonical_pairs(
     num_queries: u32,
@@ -162,6 +206,15 @@ impl KernelSpec for DsaCompressedMqaLogitsPrefillSpec {
         CacheKind::Cache3DLinear(Extrapolation::Product)
     }
 
+    fn price(
+        config: &Self::Config,
+        input: &Self::Input,
+        coords: &Coords,
+        point: &mut impl FnMut(&Coords) -> LeafMetrics,
+    ) -> LeafMetrics {
+        price_batch(input, config.max_num_batched_tokens, coords, point)
+    }
+
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
         infeasible_mask(grid)
     }
@@ -227,6 +280,26 @@ mod tests {
             query_context_pairs: vec![(8192, 1_048_576)],
         };
         assert_eq!(&*input.coords(), &[8192.0, 1_048_576.0, 1.0]);
+    }
+
+    #[test]
+    fn a_mixed_batch_is_its_requests_shares_and_no_faster_than_the_slowest() {
+        // Defect caught: one mean context, which priced 2000 short rows as long as the one beside them.
+        let price = |pairs: &[(u32, u32)]| {
+            let input = DsaCompressedPrefillKernelInput { query_context_pairs: pairs.to_vec() };
+            // A table whose time is its rows times their context, over a start of 100 per 65536 tokens of context.
+            let mut table = |at: &Coords| {
+                let mut leaf = LeafMetrics::ZERO;
+                leaf.m.time_ms = (at[0] * at[1] / 65536.0 + at[1] / 655.36) as f32;
+                leaf
+            };
+            price_batch(&input, 8192, &input.coords(), &mut table).m.time_ms
+        };
+        let share = |queries: f32, total: f32, context: f32| queries / total * (total * context / 65536.0 + context / 655.36);
+        assert!((price(&[(1500, 32768), (548, 65536)]) - share(1500.0, 2048.0, 32768.0) - share(548.0, 2048.0, 65536.0)).abs() < 0.1);
+        assert!((price(&[(2000, 2048), (1, 65536)]) - 101.0).abs() < 0.1);
+        // Equal contexts read one point.
+        assert!((price(&[(1024, 65536); 2]) - 2148.0).abs() < 0.1);
     }
 
     #[test]
