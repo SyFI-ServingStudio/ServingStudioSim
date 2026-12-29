@@ -67,7 +67,7 @@ pools:
           model_config: model/config/llama3_8b.json
           tp_size: 1
         worker:
-          type: barebone
+          type: whole_prompt
 """
 
 _PD_1P32D_PRESET_TEMPLATE = """

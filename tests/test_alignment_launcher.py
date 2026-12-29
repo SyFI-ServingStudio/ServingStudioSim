@@ -94,7 +94,7 @@ def _phase_configs(tmp_path: Path, suffix: str = ".yaml") -> dict[str, Path]:
                                 "type": "llama3_dense",
                                 "model_config": "model/config/llama3_8b.json",
                             },
-                            "worker": {"type": "barebone"},
+                            "worker": {"type": "whole_prompt"},
                         }
                     ]
                 }
@@ -1642,7 +1642,7 @@ _SIMULATION_SCHEMA = {
     "deployments": {"unified": {"pools": {"main": "iter_wise"}}},
     "providers": {
         "arch": {"iter_wise": {"llama3_dense": {"params": []}}},
-        "worker": {"iter_wise": {"barebone": {"params": []}}},
+        "worker": {"iter_wise": {"whole_prompt": {"params": []}}},
     },
     "arch_common": [
         {"name": "model_config", "type": "string", "required": True, "description": ""},

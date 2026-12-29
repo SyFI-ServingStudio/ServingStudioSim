@@ -281,7 +281,7 @@ impl contract::FfnLayerwiseModel for FakeFfn {
 }
 
 /// Build a `SharedRequests` from `(id, prompt, decode)` tuples. Used by
-/// prefill / unified / hp_unified tests that drive prefill themselves.
+/// tests that drive prefill themselves.
 pub(crate) fn shared_with(reqs: &[(u32, u32, u32)]) -> SharedRequests {
     let store = Rc::new(RefCell::new(RequestStore::new()));
     for &(id, prompt, decode) in reqs {

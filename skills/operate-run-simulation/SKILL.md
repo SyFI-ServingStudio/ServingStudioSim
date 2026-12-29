@@ -214,7 +214,7 @@ pools:
           model_config: model/config/llama3_8b.json
           tp_size: ${tensor_parallel}  # typed-int injection from the sweep below
         worker:
-          type: barebone
+          type: whole_prompt
 
 sweep:
   tensor_parallel: [1, 2, 4, 8]

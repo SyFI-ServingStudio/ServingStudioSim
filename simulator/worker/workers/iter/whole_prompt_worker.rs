@@ -2,8 +2,8 @@
 //! computing each prompt whole in one iteration.
 //!
 //! The whole flow is here, one iteration at a time: settle the batch that
-//! ended, form the next, run it. `barebone` and `hp_unified` are this worker
-//! with one KV partition and with one per attention-DP group.
+//! ended, form the next, run it. It holds one KV
+//! partition per attention-DP group of the model.
 //!
 //! Requests wait in one queue and get a partition when they start. Running
 //! decodes always run; prompts start in queue order until the head does not

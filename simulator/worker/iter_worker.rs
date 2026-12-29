@@ -22,12 +22,12 @@ use crate::worker::types::{AttnWorkerEvent, AttnWorkerMsg, WorkerStatus};
 ///
 /// Each worker carries its own `Msg` / `Event` associated types — so adding a
 /// new worker with role-specific traffic never forces a change in existing
-/// workers. Barebone / HP use `WorkerMsgCommon` / `WorkerEventCommon`; PD and
+/// workers. The unified workers use `WorkerMsgCommon` / `WorkerEventCommon`; PD and
 /// AFD use their own flat, role-specific enums.
 ///
 /// The shared `GpuCluster` is not part of this trait — every worker takes a
 /// `SharedGpuCluster` at construction (used by PD workers for runtime
-/// transfers; ignored by barebone/hp after their one-shot `allocate`).
+/// transfers; ignored by the unified workers after their one-shot `allocate`).
 pub trait IterWorker {
     /// Role-specific message set this worker accepts. Always wraps
     /// `WorkerMsgCommon` (which carries the universal `Request`).

@@ -586,7 +586,7 @@
     "expert_popularity_file": "hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm52_fp8/vllm/ctx8k_out1k/capture/20260803/popularity.json",
     "model_config": "model/config/glm52_fp8.json"
    },
-   "presets": ["glm52_ep8_tracelab_preserving.yaml", "public/GLM-5.2-FP8/glm52_vllm_dsa_moe.yaml", "public_sim/GLM-5.2-FP8/glm52_vllm_dsa_moe_hp_unified.yaml"]
+   "presets": ["glm52_ep8_tracelab_preserving.yaml", "public/GLM-5.2-FP8/glm52_vllm_dsa_moe.yaml", "public_sim/GLM-5.2-FP8/glm52_vllm_dsa_moe_whole_prompt.yaml"]
   },
   "glm52_vllm_dsa_moe: routing=popularity expert_popularity_file=glm52_fp8/vllm/ctx8k_out1k/20260803/popularity model_config=glm52": {
    "gpu": "NVIDIA H200",
@@ -606,7 +606,7 @@
     "routing": "uniform",
     "model_config": "model/config/glm52_fp8.json"
    },
-   "presets": ["public/GLM-5.2-FP8/glm52_vllm_dsa_moe.yaml", "public_sim/GLM-5.2-FP8/glm52_vllm_dsa_moe_hp_unified.yaml"],
+   "presets": ["public/GLM-5.2-FP8/glm52_vllm_dsa_moe.yaml", "public_sim/GLM-5.2-FP8/glm52_vllm_dsa_moe_whole_prompt.yaml"],
    "worker_limits": {
     "max_batch_tokens": 8192
    }
@@ -4742,7 +4742,7 @@
     "model_config": "model/config/llama3_8b.json",
     "tp_size": 1
    },
-   "presets": ["pd_aime_1p32d.yaml", "pd_aime_1p32d_2ks.yaml", "pd_aime_perf.yaml", "pd_smoke.yaml", "pd_sweep_thread_probe.yaml", "pd_sweep_thread_probe_20ks.yaml", "public/Llama-3.1-8B/llama3_dense_tp.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_barebone.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_pd.yaml"]
+   "presets": ["pd_aime_1p32d.yaml", "pd_aime_1p32d_2ks.yaml", "pd_aime_perf.yaml", "pd_smoke.yaml", "pd_sweep_thread_probe.yaml", "pd_sweep_thread_probe_20ks.yaml", "public/Llama-3.1-8B/llama3_dense_tp.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_whole_prompt.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_pd.yaml"]
   },
   "llama3_dense_tp: tp_size=4": {
    "gpu": "NVIDIA H200",
@@ -4751,7 +4751,7 @@
     "tp_size": 4,
     "model_config": "model/config/llama3_8b.json"
    },
-   "presets": ["public/Llama-3.1-8B/llama3_dense_tp.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_barebone.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_pd.yaml"]
+   "presets": ["public/Llama-3.1-8B/llama3_dense_tp.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_whole_prompt.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_pd.yaml"]
   },
   "llama3_dense_tp: tp_size=8": {
    "gpu": "NVIDIA H200",
@@ -4760,7 +4760,7 @@
     "tp_size": 8,
     "model_config": "model/config/llama3_8b.json"
    },
-   "presets": ["public/Llama-3.1-8B/llama3_dense_tp.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_barebone.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_pd.yaml"]
+   "presets": ["public/Llama-3.1-8B/llama3_dense_tp.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_whole_prompt.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_pd.yaml"]
   },
   "llama3_dense_tp: only": {
    "gpu": "NVIDIA H200",
@@ -4768,7 +4768,7 @@
     "type": "llama3_dense_tp",
     "model_config": "model/config/llama3_8b.json"
    },
-   "presets": ["public/Llama-3.1-8B/llama3_dense_tp.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_barebone.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_pd.yaml"]
+   "presets": ["public/Llama-3.1-8B/llama3_dense_tp.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_whole_prompt.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_pd.yaml"]
   },
   "llama3_dp_attn_tp_ffn: only": {
    "gpu": "NVIDIA H200",
@@ -6059,7 +6059,7 @@
     "model_config": "model/config/qwen3_6_35b_a3b_fp8.json",
     "fp8": true
    },
-   "presets": ["predict_qwen36_local_iter.json", "public/Qwen3.6-35B-A3B-FP8/qwen36_local.yaml", "public_sim/Qwen3.6-35B-A3B-FP8/qwen36_local_barebone.yaml", "unified_qwen36_local_hybrid.yaml"]
+   "presets": ["predict_qwen36_local_iter.json", "public/Qwen3.6-35B-A3B-FP8/qwen36_local.yaml", "public_sim/Qwen3.6-35B-A3B-FP8/qwen36_local_whole_prompt.yaml", "unified_qwen36_local_hybrid.yaml"]
   },
   "qwen3_attn_tp: fp8=true attn_tp_size=2 model_config=qwen3_235b_fp8": {
    "gpu": "NVIDIA H200",
@@ -6184,7 +6184,7 @@
     "routing": "popularity",
     "expert_popularity_file": "hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/capture/20260803/popularity.json"
    },
-   "presets": ["public/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_hp_unified.yaml", "qwen3_235b_ep32_fp16torch.yaml", "unified_qwen3_235b_ep32.yaml"]
+   "presets": ["public/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_whole_prompt.yaml", "qwen3_235b_ep32_fp16torch.yaml", "unified_qwen3_235b_ep32.yaml"]
   },
   "qwen3_moe_dp_attn_ep_ffn: ep_size=32 routing=uniform": {
    "gpu": "NVIDIA H200",
@@ -6194,7 +6194,7 @@
     "routing": "uniform",
     "model_config": "model/config/qwen3_235b.json"
    },
-   "presets": ["public/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_hp_unified.yaml"]
+   "presets": ["public/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_whole_prompt.yaml"]
   },
   "qwen3_moe_dp_attn_ep_ffn: routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity": {
    "gpu": "NVIDIA H200",
@@ -6204,7 +6204,7 @@
     "routing": "popularity",
     "expert_popularity_file": "hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/capture/20260803/popularity.json"
    },
-   "presets": ["predict_pd_iter.yaml", "predict_qwen3_235b_iter.yaml", "public/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_hp_unified.yaml", "qwen3_235b_ep8_fp16torch.yaml", "unified_qwen3_235b_ep8.yaml"]
+   "presets": ["predict_pd_iter.yaml", "predict_qwen3_235b_iter.yaml", "public/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_whole_prompt.yaml", "qwen3_235b_ep8_fp16torch.yaml", "unified_qwen3_235b_ep8.yaml"]
   },
   "qwen3_moe_dp_attn_ep_ffn: routing=uniform": {
    "gpu": "NVIDIA H200",
@@ -6213,7 +6213,7 @@
     "routing": "uniform",
     "model_config": "model/config/qwen3_235b.json"
    },
-   "presets": ["public/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_hp_unified.yaml"]
+   "presets": ["public/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B/qwen3_moe_dp_attn_ep_ffn_whole_prompt.yaml"]
   },
   "qwen3_moe_fp8_dp_attn_ep_ffn: attn_tp_size=1 ep_size=4 nvl_num_gpu=4 routing=popularity expert_popularity_file=qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/20260803/popularity": {
    "gpu": "NVIDIA H200",
@@ -6299,7 +6299,7 @@
     "expert_popularity_file": "hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/capture/20260803/popularity.json",
     "model_config": "model/config/qwen3_235b_fp8.json"
    },
-   "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml", "public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_hp_unified.yaml", "public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_hp_unified.yaml"],
+   "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml", "public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_whole_prompt.yaml", "public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_whole_prompt.yaml"],
    "worker_limits": {
     "max_batch_tokens": 8192
    }
@@ -6314,7 +6314,7 @@
     "routing": "uniform",
     "model_config": "model/config/qwen3_235b_fp8.json"
    },
-   "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml", "public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_hp_unified.yaml", "public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_hp_unified.yaml"],
+   "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml", "public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_whole_prompt.yaml", "public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_moe_fp8_dp_attn_ep_ffn_whole_prompt.yaml"],
    "worker_limits": {
     "max_batch_tokens": 8192
    }
@@ -6351,7 +6351,7 @@
     "expert_popularity_file": "hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/capture/20260803/popularity.json",
     "model_config": "model/config/qwen3_235b_fp8.json"
    },
-   "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml", "public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_hp_unified.yaml", "public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_hp_unified.yaml"],
+   "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml", "public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_whole_prompt.yaml", "public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_whole_prompt.yaml"],
    "worker_limits": {
     "max_batch_tokens": 8192
    }
@@ -6366,7 +6366,7 @@
     "routing": "uniform",
     "model_config": "model/config/qwen3_235b_fp8.json"
    },
-   "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml", "public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_hp_unified.yaml", "public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_hp_unified.yaml"],
+   "presets": ["public/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml", "public/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn.yaml", "public_sim/Qwen3-235B-A22B-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_whole_prompt.yaml", "public_sim/Qwen3-235B-A22B-Thinking-2507-FP8/qwen3_vllm_moe_dp_attn_ep_ffn_whole_prompt.yaml"],
    "worker_limits": {
     "max_batch_tokens": 8192
    }

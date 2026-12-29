@@ -15,7 +15,7 @@ file; it never declares param data.
                        "pd": {"pools": {...}, "blocks": ["network"]}, ... },
       "providers": {
         "arch":   {"iter_wise": {"llama3_dense": {"params": [...]}, ...}, ...},
-        "worker": {"iter_wise": {"barebone": {"params": [...]}, ...}, ...}
+        "worker": {"iter_wise": {"whole_prompt": {"params": [...]}, ...}, ...}
       },
       "arch_common": [ ...ParamDef... ],   # fields every arch tag carries
       "group_common": [ ...ParamDef... ],  # flat fields every group carries (gpu/replicas)

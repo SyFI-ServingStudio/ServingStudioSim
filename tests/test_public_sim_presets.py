@@ -184,7 +184,7 @@ def _plan_run(bound, tmp_path, preset: str, params: dict, rows: str, tags: list[
 def test_a_request_past_the_checkpoints_positions_is_refused(bound, tmp_path):
     """Llama 3.1 8B has no max_model_len param: its config's
     max_position_embeddings (131072) bounds every pool."""
-    llama = ("Llama-3.1-8B/llama3_dense_tp_barebone", {"tp_size": 1, "replicas": 1})
+    llama = ("Llama-3.1-8B/llama3_dense_tp_whole_prompt", {"tp_size": 1, "replicas": 1})
     header = "id,arrival_time,input_len,output_len\n"
     fits = _plan_run(bound, tmp_path, *llama, header + "a,0.0,130872,200\n", [])
     assert [row["request_id"] for row in fits] == ["a"]

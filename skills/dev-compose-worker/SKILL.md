@@ -350,9 +350,10 @@ Expand the review radius according to the owner:
 For considerable worker work, explicitly cover all production kinds in the
 inventory:
 
-- barebone;
-- HP unified;
-- PD prefill;
+- whole prompt;
+- chunked prefill;
+- speculative;
+- pipeline head and stage;
 - PD decode;
 - AFD attention;
 - AFD FFN.

@@ -2,7 +2,7 @@
 //! workers they pick (L5 design).
 //!
 //! Each selector is a serde tagged enum (`#[serde(tag = "type")]`), the symmetric
-//! sibling of the arch selector. `barebone` / `hp_unified` are wired for
+//! sibling of the arch selector. `whole_prompt` is wired for
 //! `unified`; the AFD selectors are wired for `afd`. `chunked_prefill` is the
 //! hard-capped whole-iteration lifecycle used when long prompts must be split
 //! across iterations, and `speculative` is that same lifecycle driving a
@@ -1330,7 +1330,9 @@ const fn default_batch_policy() -> BatchPolicy {
 #[derive(Debug, Clone, Deserialize, ProviderSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IterWorkerSel {
-    Barebone {
+    /// Computes each prompt whole in one iteration, with one KV partition per
+    /// attention-DP group of the model.
+    WholePrompt {
         /// GPU memory for the worker (GB; primarily KV cache budget).
         #[param(default = 80.0)]
         attn_gpu_memory_gb: f64,
@@ -1342,7 +1344,7 @@ pub enum IterWorkerSel {
         #[serde(default = "default_gpu_time_multiplier")]
         #[param(default = 1.0)]
         gpu_time_multiplier: f64,
-        /// Optional per-iteration token budget. When set, admission reserves the
+        /// Optional per-iteration token budget of each partition. When set, admission reserves the
         /// budget for the live decodes (1 tok/req) first, then admits whole
         /// prefills (in `pending_order`) until the
         /// remaining budget is exhausted; a single over-long prefill is still
@@ -1372,57 +1374,6 @@ pub enum IterWorkerSel {
         prefix_cache_policy: PrefixCachePolicy,
         /// Optional ceiling (GB) for retained session KV inside the same
         /// attention budget. None uses all dynamically available slack.
-        #[serde(default)]
-        prefix_cache_max_gpu_memory_gb: Option<f64>,
-        /// Multiplier (≥ 1.0) for iterations that schedule any prefill tokens.
-        /// See [`IterWorkerSel::ChunkedPrefill`]'s field of the same name.
-        #[serde(default)]
-        prefill_gpu_time_multiplier: Option<f64>,
-    },
-    /// Multi-group HP/DP worker: maintains one KV partition state per attention
-    /// DP shard (count comes from the arch's `num_attn_dp_groups`). Pairs with a
-    /// DP-attention arch such as `llama3_dp_attn_tp_ffn`.
-    HpUnified {
-        /// GPU memory for the worker (GB; primarily KV cache budget). Sizes each
-        /// DP shard's KV pool.
-        #[param(default = 80.0)]
-        attn_gpu_memory_gb: f64,
-        /// How the arch's KV layout is charged; see [`KvAccountingSpec`].
-        #[serde(flatten)]
-        kv_accounting: KvAccountingSpec,
-        /// GPU wall/kernel time multiplier (≥ 1.0); models inter-kernel overhead
-        /// (see [`default_gpu_time_multiplier`]). cost_log stays pre-scale.
-        #[serde(default = "default_gpu_time_multiplier")]
-        #[param(default = 1.0)]
-        gpu_time_multiplier: f64,
-        /// Optional per-iteration token budget, applied PER DP group (each shard
-        /// reserves its own live decodes then fills its own remainder). See
-        /// `Barebone::max_batch_tokens`. None = unbounded (`u32::MAX`
-        /// internally).
-        #[serde(default)]
-        #[param(cache_key)]
-        max_batch_tokens: Option<u32>,
-        /// Maximum simultaneous running requests per attention DP rank, including
-        /// all in-flight microbatches. Required when sizing per-request engine buffers.
-        #[serde(default)]
-        #[param(cache_key)]
-        max_num_seqs: Option<u32>,
-        /// Order in which queued requests are offered to the admission gates.
-        /// `session-start` favours long-lived conversations (and so the largest
-        /// retained prefixes); `fifo` is plain request arrival order.
-        #[serde(default)]
-        #[param(string, default = "session-start", choices = PENDING_ORDER_CHOICES)]
-        pending_order: PendingOrderKind,
-        /// Whether completed-session KV may reuse each partition's idle KV.
-        #[serde(default)]
-        #[param(string, default = "opportunistic", choices = PREFIX_CACHE_MODE_CHOICES)]
-        prefix_cache_mode: PrefixCacheMode,
-        /// Victim policy used only when retained session KV is enabled.
-        #[serde(default)]
-        #[param(string, default = "lru", choices = PREFIX_CACHE_POLICY_CHOICES)]
-        prefix_cache_policy: PrefixCachePolicy,
-        /// Optional per-partition retained-prefix ceiling (GB). None uses all
-        /// dynamically available attention KV slack.
         #[serde(default)]
         prefix_cache_max_gpu_memory_gb: Option<f64>,
         /// Multiplier (≥ 1.0) for iterations that schedule any prefill tokens.
@@ -1846,8 +1797,7 @@ pub enum IterWorkerSel {
 impl IterWorkerSel {
     pub(crate) fn max_num_seqs(&self) -> Option<u32> {
         match self {
-            Self::Barebone { max_num_seqs, .. }
-            | Self::HpUnified { max_num_seqs, .. }
+            Self::WholePrompt { max_num_seqs, .. }
             | Self::ChunkedPrefill { max_num_seqs, .. }
             | Self::Speculative { max_num_seqs, .. }
             | Self::PipelineChunkedPrefill { max_num_seqs, .. } => *max_num_seqs,
@@ -1856,18 +1806,25 @@ impl IterWorkerSel {
 
     pub(crate) fn max_batch_tokens(&self) -> Option<u32> {
         match self {
-            Self::Barebone { max_batch_tokens, .. } | Self::HpUnified { max_batch_tokens, .. } => *max_batch_tokens,
-            Self::ChunkedPrefill { max_batch_tokens, .. }
-            | Self::Speculative { max_batch_tokens, .. }
-            | Self::PipelineChunkedPrefill { max_batch_tokens, .. } => Some(*max_batch_tokens),
+            Self::WholePrompt {
+                max_batch_tokens, ..
+            } => *max_batch_tokens,
+            Self::ChunkedPrefill {
+                max_batch_tokens, ..
+            }
+            | Self::Speculative {
+                max_batch_tokens, ..
+            }
+            | Self::PipelineChunkedPrefill {
+                max_batch_tokens, ..
+            } => Some(*max_batch_tokens),
         }
     }
 
     /// The selector's KV accounting knobs; every iteration-wise worker owns KV.
     pub(crate) fn kv_accounting(&self) -> KvAccountingSpec {
         match self {
-            Self::Barebone { kv_accounting, .. }
-            | Self::HpUnified { kv_accounting, .. }
+            Self::WholePrompt { kv_accounting, .. }
             | Self::ChunkedPrefill { kv_accounting, .. }
             | Self::Speculative { kv_accounting, .. }
             | Self::PipelineChunkedPrefill { kv_accounting, .. } => kv_accounting.clone(),
@@ -1880,9 +1837,7 @@ impl IterWorkerSel {
             Self::ChunkedPrefill { pd_decode, .. } | Self::Speculative { pd_decode, .. } => {
                 Some(pd_decode)
             }
-            Self::Barebone { .. }
-            | Self::HpUnified { .. }
-            | Self::PipelineChunkedPrefill { .. } => None,
+            Self::WholePrompt { .. } | Self::PipelineChunkedPrefill { .. } => None,
         }
     }
 
@@ -2322,13 +2277,13 @@ mod tests {
     #[test]
     fn selector_defaults_to_uncapped_opportunistic_prefix_reuse() {
         let worker: IterWorkerSel = serde_yaml::from_str(
-            "type: barebone\nattn_gpu_memory_gb: 80.0\ngpu_time_multiplier: 1.0\n",
+            "type: whole_prompt\nattn_gpu_memory_gb: 80.0\ngpu_time_multiplier: 1.0\n",
         )
-        .expect("parse barebone worker");
+        .expect("parse whole_prompt worker");
 
         assert!(matches!(
             worker,
-            IterWorkerSel::Barebone {
+            IterWorkerSel::WholePrompt {
                 prefix_cache_mode: PrefixCacheMode::Opportunistic,
                 prefix_cache_policy: PrefixCachePolicy::Lru,
                 prefix_cache_max_gpu_memory_gb: None,

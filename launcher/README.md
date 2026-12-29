@@ -290,7 +290,7 @@ pools:
           model_config: model/config/llama3_8b.json
           tp_size: ${tensor_parallel}   # injected (typed int) by the sweep below
         worker:                  # sibling provider tag + its own params
-          type: barebone
+          type: whole_prompt
 
 sweep:                           # optional: independent dims → cartesian product
   tensor_parallel: [1, 2, 4]

@@ -2,7 +2,7 @@
 //! queries and drives request lifecycle. See doc/detailed_design/L5.md.
 //!
 //! Production workers are statically composed under `workers/<cadence-family>/`:
-//! whole-iteration (barebone, chunked, speculative and their PD decodes), pipelined, slot-pipelined
+//! whole-iteration (whole-prompt, chunked, speculative and their PD decodes), pipelined, slot-pipelined
 //! AFD attention, and double-buffered AFD FFN. L6 sees their existing typed
 //! message/event traits; it does not see the components.
 

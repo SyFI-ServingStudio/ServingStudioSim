@@ -33,7 +33,7 @@ pools:
           expert_popularity_file: hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm52_nvfp4/vllm/diverse_100/capture/20260830/popularity.json
           mtp_mode: "off"
         worker:
-          type: hp_unified
+          type: whole_prompt
           # Measured KV capacity at this context limit and gpu_memory_utilization
           # 0.85, taken from alignment case 13, which runs the same deployment at
           # the same limit (`GPU KV cache size: C tokens` in the workload-only

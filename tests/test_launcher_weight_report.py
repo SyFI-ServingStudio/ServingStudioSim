@@ -16,7 +16,7 @@ from launcher.__main__ import parse_simulation_args
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _config(log_dir: str, *, worker: str = "barebone", arch_type: str = "llama3_dense") -> dict:
+def _config(log_dir: str, *, worker: str = "whole_prompt", arch_type: str = "llama3_dense") -> dict:
     return {
         "deployment": "unified",
         "workload": {"request_rate": 1.0},
@@ -90,7 +90,7 @@ def _runnable(log_dir: Path, gpu: str, arch: dict) -> dict:
         "pools": {
             "main": {
                 "groups": [
-                    {"gpu": gpu, "replicas": 1, "arch": arch, "worker": {"type": "barebone"}}
+                    {"gpu": gpu, "replicas": 1, "arch": arch, "worker": {"type": "whole_prompt"}}
                 ]
             }
         },

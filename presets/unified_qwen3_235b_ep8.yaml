@@ -20,7 +20,7 @@ pools:
           model_config: model/config/qwen3_235b.json
           # Single-node 8-GPU EP. attn_tp_size=4 saturates num_kv_heads=4 (the
           # hard upper bound from the GQA head split) → num_dp_groups=2:
-          # HpUnifiedWorker keeps 2 Batches, one per attn-DP shard.
+          # the worker keeps 2 Batches, one per attn-DP shard.
           # hp_size=1 → ReplicatedHeadParallel collapses to RoundRobin, so the
           # MoE combine bcast/fanout legs are zero. Closest match to ref's
           # standard_moe qwen3_235b baseline (no head-parallel replication).
@@ -35,5 +35,5 @@ pools:
           routing: popularity
           expert_popularity_file: hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/capture/20260803/popularity.json
         worker:
-          type: hp_unified
+          type: whole_prompt
           attn_gpu_memory_gb: 80.0

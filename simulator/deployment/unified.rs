@@ -2,20 +2,10 @@
 //! (co-located attention + FFN), in one homogeneous `main` pool.
 //!
 //! `build` reads the structured `UnifiedConfig`: a single pool (`main`) with one
-//! homogeneous group. The arch is selected by its explicit tag (NO `tp_size`
-//! dispatch; see the L4/L6 design). Wired arms are
-//! `llama3_dense` + `barebone`, `llama3_dense_tp` + `barebone`,
-//! `llama3_dp_attn_tp_ffn` + `hp_unified`, and `qwen3_moe_dp_attn_ep_ffn` +
-//! `hp_unified`, `glm52_vllm_dsa_moe` + `hp_unified`, and
-//! `glm52_vllm_nvfp4_dsa_moe` + either `hp_unified` or `chunked_prefill`,
-//! `glm52_vllm_nvfp4_dsa_moe_speculative` + `speculative`, and
-//! `glm52_sglang_nvfp4_tp_dsa_moe` + `chunked_prefill`, and `deepseek_v4_vllm`
-//! / `deepseek_v41_vllm` + either `hp_unified` or `chunked_prefill`. GLM's TP1 local
-//! attention uses one independent KV/input partition per EP rank; the worker
-//! shells and mutable request/KV lifecycle are unchanged. Each wired arm
-//! monomorphizes its concrete model/worker pair and
-//! erases to `Box<dyn Flow>` — the single `dyn` point (the cost path is
-//! `dyn`-free, L4 §4.1).
+//! homogeneous group. The arch and the worker are chosen independently: an arch
+//! that drafts runs on `speculative`, any other whole-iteration arch on
+//! `whole_prompt` or `chunked_prefill`. Each worker recipe is a concrete type,
+//! erased to `Box<dyn Flow>`.
 //!
 //! An arch that drafts is a `SpeculativeUnifiedModel`, not an `IterwiseUnifiedModel`, which is why neither
 //! `assemble_flow` nor `UnifiedWorkerFactory` names a contract on `M`: each worker recipe does.
@@ -130,118 +120,14 @@ fn ensure_worker(arch: &IterArchSel, worker: &IterWorkerSel) -> anyhow::Result<(
     if let Some(draft_tokens) = arch.draft_tokens() {
         return ensure_speculative(worker, draft_tokens);
     }
-    match arch {
-        IterArchSel::Llama3Dense { .. } | IterArchSel::Llama3DenseTp { .. } => {
-            ensure_barebone(worker)
-        }
-        IterArchSel::Llama3DpAttnTpFfn { .. }
-        | IterArchSel::Qwen3MoeDpAttnEpFfn { .. }
-        | IterArchSel::Qwen3MoeFp8DpAttnEpFfn { .. }
-        | IterArchSel::Qwen3VllmMoeDpAttnEpFfn { .. }
-        | IterArchSel::Glm52VllmDsaMoe { .. } => ensure_hp_unified(worker),
-        IterArchSel::Qwen36Local { .. } => {
-            ensure_barebone_or_chunked_worker("Qwen3.6 local", worker)
-        }
-        IterArchSel::Glm53FlashVllmFp8KdaDsaMoe { .. }
-        | IterArchSel::Glm53FlashVllmNvfp4KdaDsaMoe { .. } => {
-            ensure_barebone_or_chunked_worker("GLM-5.3-Flash vLLM", worker)
-        }
-        // Barebone holds one partition, not one per rank.
-        IterArchSel::Glm53FlashVllmFp8DpAttnEpMoe { .. }
-        | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoe { .. } => {
-            ensure_chunked_prefill_worker("GLM-5.3-Flash vLLM DP-attention/EP", worker)
-        }
-        IterArchSel::DeepseekV41VllmDpAttnEpMoe { .. } => {
-            ensure_chunked_prefill_worker("DeepSeek-V4.1 vLLM DP/EP", worker)
-        }
-        IterArchSel::ErgoVllmMxfp4TpAttnEpMoe { .. } => {
-            ensure_chunked_prefill_worker("Ergo MXFP4 vLLM TP/DP/EP", worker)
-        }
-        IterArchSel::MinimaxM4TpAttnEpMoeDspark { .. }
-        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { .. }
-        | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { .. }
-        | IterArchSel::MinimaxM4CpPrefillEpMoe { .. } => {
-            ensure_chunked_prefill_worker("MiniMax-M4 target", worker)
-        }
-        IterArchSel::DeepseekV4Vllm { .. } | IterArchSel::DeepseekV4VllmSerialStreams { .. } => {
-            ensure_hp_or_chunked_worker("DeepSeek-V4", worker)
-        }
-        IterArchSel::DeepseekV41Vllm { .. } | IterArchSel::DeepseekV41VllmSerialStreams { .. } => {
-            ensure_hp_or_chunked_worker("DeepSeek-V4.1", worker)
-        }
-        IterArchSel::Glm52VllmNvfp4DsaMoe { .. } => {
-            ensure_hp_or_chunked_worker("GLM-4.5 NVFP4", worker)
-        }
-        IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe { .. } => {
-            ensure_hp_or_chunked_worker("GLM-5.2 NVFP4 DP attention", worker)
-        }
-        IterArchSel::Glm52SglangNvfp4TpDsaMoe { .. } => {
-            ensure_hp_or_chunked_worker("GLM-5.2 SGLang NVFP4 pure TP", worker)
-        }
-        IterArchSel::InklingVllmNvfp4RelAttnMoe { .. } => {
-            ensure_hp_or_chunked_worker("Inkling NVFP4 vLLM", worker)
-        }
-        IterArchSel::MimoV2VllmFp8SwaMoe { .. } => {
-            ensure_hp_or_chunked_worker("MiMo-V2 FP8 vLLM", worker)
-        }
-        IterArchSel::Qwen35VllmNvfp4GdnDense { .. } => {
-            ensure_hp_or_chunked_worker("Qwen3.5 NVFP4 vLLM", worker)
-        }
-        // A pipeline stage is its own worker cadence, so the arch is not a
-        // unified worker's model.
-        IterArchSel::ErgoVllmMxfp4Pp { .. }
-        | IterArchSel::Glm52VllmNvfp4PpDsaMoe { .. }
-        | IterArchSel::DeepseekV41VllmPp { .. }
-        | IterArchSel::MinimaxM4Pp { .. }
-        | IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe { .. }
-        | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe { .. } => {
-            bail!("unified: a pipeline-parallel arch runs only under deployment `pp`: {arch:?}")
-        }
-        // These always draft, so they were checked above.
-        IterArchSel::DeepseekV41VllmDspark { .. }
-        | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. }
-        | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { .. }
-        | IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { .. }
-        | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. }
-        | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. }
-        | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { .. }
-        | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. }
-        | IterArchSel::MinimaxM4OfficialDcp8 { .. }
-        | IterArchSel::MinimaxM4OfficialTp7Batch { .. }
-        | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. }
-        | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. } => {
-            bail!("unified: this arch runs only as a speculative model, but gives no draft_tokens: {arch:?}")
-        }
-    }
-}
-
-/// The dense / dense_tp archs run on the single-group barebone worker.
-fn ensure_barebone(worker: &IterWorkerSel) -> anyhow::Result<()> {
     match worker {
-        IterWorkerSel::Barebone { .. } => Ok(()),
-        other => bail!("unified: this arch requires worker `barebone`, got {other:?}"),
-    }
-}
-
-/// Recurrent-state archs run under either lifecycle: barebone admission or
-/// hard-capped chunked prefill. Their KV layout, not the recipe, carries the
-/// state.
-fn ensure_barebone_or_chunked_worker(
-    arch_name: &str,
-    worker: &IterWorkerSel,
-) -> anyhow::Result<()> {
-    match worker {
-        IterWorkerSel::Barebone { .. } | IterWorkerSel::ChunkedPrefill { .. } => Ok(()),
-        other => bail!(
-            "unified: {arch_name} requires worker `barebone` or `chunked_prefill`, got {other:?}"
-        ),
-    }
-}
-
-fn ensure_chunked_prefill_worker(arch_name: &str, worker: &IterWorkerSel) -> anyhow::Result<()> {
-    match worker {
-        IterWorkerSel::ChunkedPrefill { .. } => Ok(()),
-        other => bail!("unified: {arch_name} requires worker `chunked_prefill`, got {other:?}"),
+        IterWorkerSel::WholePrompt { .. } | IterWorkerSel::ChunkedPrefill { .. } => Ok(()),
+        IterWorkerSel::Speculative { .. } => {
+            bail!("unified: worker `speculative` needs an arch with draft_tokens, got {arch:?}")
+        }
+        IterWorkerSel::PipelineChunkedPrefill { .. } => {
+            bail!("unified: worker `pipeline_chunked_prefill` belongs to deployment `pp`")
+        }
     }
 }
 
@@ -273,15 +159,13 @@ where
         };
     }
     match worker {
-        IterWorkerSel::Barebone { .. } | IterWorkerSel::HpUnified { .. } => {
-            assemble!(build_whole_prompt_worker)
-        }
+        IterWorkerSel::WholePrompt { .. } => assemble!(build_whole_prompt_worker),
         IterWorkerSel::ChunkedPrefill { .. } => assemble!(build_chunked_prefill_worker),
         other => bail!("unified: no iter-wise model runs on worker {other:?}"),
     }
 }
 
-/// The worker config of a co-located selector (`barebone`, `hp_unified`,
+/// The worker config of a co-located selector (`whole_prompt`,
 /// `chunked_prefill`, `speculative`) under `owner`'s name: the unified
 /// deployment's pool, or a PD decode pool.
 pub(super) fn colocated_worker_config(
@@ -304,7 +188,7 @@ pub(super) fn colocated_worker_config(
         batch_policy,
         kv_admission,
     ) = match worker {
-        IterWorkerSel::Barebone {
+        IterWorkerSel::WholePrompt {
             attn_gpu_memory_gb,
             gpu_time_multiplier,
             max_batch_tokens,
@@ -312,18 +196,7 @@ pub(super) fn colocated_worker_config(
             prefix_cache_mode,
             prefix_cache_policy,
             prefix_cache_max_gpu_memory_gb,
-            // Read by `prefill_gpu_time_multiplier` below, so the two arms
-            // keep the same bindings.
-            ..
-        }
-        | IterWorkerSel::HpUnified {
-            attn_gpu_memory_gb,
-            gpu_time_multiplier,
-            max_batch_tokens,
-            pending_order,
-            prefix_cache_mode,
-            prefix_cache_policy,
-            prefix_cache_max_gpu_memory_gb,
+            // Read by `prefill_gpu_time_multiplier` below.
             ..
         } => (
             *attn_gpu_memory_gb,
@@ -491,11 +364,7 @@ fn apply_rank_tiers(
 /// not carry it.
 fn prefill_gpu_time_multiplier(worker: &IterWorkerSel) -> anyhow::Result<Option<f64>> {
     let multiplier = match worker {
-        IterWorkerSel::Barebone {
-            prefill_gpu_time_multiplier,
-            ..
-        }
-        | IterWorkerSel::HpUnified {
+        IterWorkerSel::WholePrompt {
             prefill_gpu_time_multiplier,
             ..
         }
@@ -556,27 +425,6 @@ fn ensure_speculative(worker: &IterWorkerSel, arch_draft_tokens: u32) -> anyhow:
     }
 }
 
-/// DP-attention and MoE archs run on the multi-group hp_unified worker.
-fn ensure_hp_unified(worker: &IterWorkerSel) -> anyhow::Result<()> {
-    match worker {
-        IterWorkerSel::HpUnified { .. } => Ok(()),
-        other => {
-            bail!("unified: this DP-attention/MoE arch requires worker `hp_unified`, got {other:?}")
-        }
-    }
-}
-
-/// Whole-iteration arches with a captured chunked-prefill runtime may use the
-/// ordinary HP admission recipe or the dedicated hard-cap/chunking recipe.
-fn ensure_hp_or_chunked_worker(arch_name: &str, worker: &IterWorkerSel) -> anyhow::Result<()> {
-    match worker {
-        IterWorkerSel::HpUnified { .. } | IterWorkerSel::ChunkedPrefill { .. } => Ok(()),
-        other => bail!(
-            "unified: {arch_name} requires worker `hp_unified` or `chunked_prefill`, got {other:?}"
-        ),
-    }
-}
-
 /// Wrap a built iter-wise model in a `simple_dp` flow. Generic over the concrete
 /// model `M` and worker `W`; `build_fn` is the chosen worker's `new`. The returned
 /// `Box<dyn Flow>` is the only `dyn` erasure point.
@@ -631,23 +479,8 @@ mod tests {
     type IterwiseModel = Arc<dyn IterwiseUnifiedModel>;
     type SpeculativeModel = Arc<dyn SpeculativeUnifiedModel>;
 
-    fn hp_worker() -> IterWorkerSel {
-        IterWorkerSel::HpUnified {
-            attn_gpu_memory_gb: 80.0,
-            gpu_time_multiplier: 1.0,
-            max_batch_tokens: None,
-            max_num_seqs: None,
-            pending_order: crate::worker::PendingOrderKind::SessionStart,
-            prefix_cache_mode: crate::worker::PrefixCacheMode::Opportunistic,
-            prefix_cache_policy: crate::worker::PrefixCachePolicy::Lru,
-            prefix_cache_max_gpu_memory_gb: None,
-            prefill_gpu_time_multiplier: None,
-            kv_accounting: Default::default(),
-        }
-    }
-
-    fn barebone_worker() -> IterWorkerSel {
-        IterWorkerSel::Barebone {
+    fn whole_prompt_worker() -> IterWorkerSel {
+        IterWorkerSel::WholePrompt {
             attn_gpu_memory_gb: 80.0,
             gpu_time_multiplier: 1.0,
             max_batch_tokens: None,
@@ -698,49 +531,27 @@ mod tests {
     }
 
     #[test]
-    fn glm52_hp_unified_pair_satisfies_the_iter_worker_contract() {
-        assert_iter_worker_contract::<WholePromptWorker<IterwiseModel>>();
-        ensure_hp_unified(&hp_worker()).expect("GLM accepts hp_unified");
-    }
-
-    #[test]
-    fn glm52_nvfp4_chunked_prefill_pair_satisfies_the_iter_worker_contract() {
-        assert_iter_worker_contract::<ChunkedPrefillWorker<IterwiseModel>>();
-        ensure_hp_or_chunked_worker("GLM-4.5 NVFP4", &chunked_prefill_worker())
-            .expect("GLM NVFP4 accepts the dedicated chunked-prefill worker");
-    }
-
-    #[test]
-    fn qwen36_local_barebone_pair_satisfies_the_iter_worker_contract() {
-        assert_iter_worker_contract::<WholePromptWorker<IterwiseModel>>();
-        ensure_barebone(&barebone_worker()).expect("Qwen3.6 local accepts barebone");
-        let error = ensure_barebone(&hp_worker()).unwrap_err().to_string();
-        assert!(error.contains("requires worker `barebone`"));
-    }
-
-    /// Both recurrent-state archs run under either lifecycle.
-    #[test]
-    fn recurrent_state_archs_pair_with_barebone_or_chunked_prefill() {
+    fn both_whole_iteration_recipes_satisfy_the_iter_worker_contract() {
         assert_iter_worker_contract::<WholePromptWorker<IterwiseModel>>();
         assert_iter_worker_contract::<ChunkedPrefillWorker<IterwiseModel>>();
-        for worker in [barebone_worker(), chunked_prefill_worker()] {
-            ensure_barebone_or_chunked_worker("GLM-5.3-Flash", &worker).expect("hybrid lifecycle");
+    }
+
+    #[test]
+    fn a_whole_iteration_arch_takes_either_recipe_and_no_other() {
+        let arch: IterArchSel =
+            serde_yaml::from_str("{type: llama3_dense, model_config: m.json, fp8: false}").unwrap();
+        for worker in [whole_prompt_worker(), chunked_prefill_worker()] {
+            ensure_worker(&arch, &worker).expect("either recipe");
         }
-        let error = ensure_barebone_or_chunked_worker("GLM-5.3-Flash", &hp_worker())
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("requires worker `barebone` or `chunked_prefill`"));
+        let error = ensure_worker(&arch, &speculative_worker(3)).unwrap_err();
+        assert!(error.to_string().contains("draft_tokens"), "{error}");
     }
 
     #[test]
     fn every_co_located_selector_carries_a_prefill_multiplier_of_at_least_one() {
         let with = |mut worker: IterWorkerSel, multiplier: f64| {
             match &mut worker {
-                IterWorkerSel::Barebone {
-                    prefill_gpu_time_multiplier,
-                    ..
-                }
-                | IterWorkerSel::HpUnified {
+                IterWorkerSel::WholePrompt {
                     prefill_gpu_time_multiplier,
                     ..
                 }
@@ -757,8 +568,7 @@ mod tests {
             worker
         };
         for worker in [
-            barebone_worker(),
-            hp_worker(),
+            whole_prompt_worker(),
             chunked_prefill_worker(),
             speculative_worker(3),
         ] {
@@ -775,15 +585,6 @@ mod tests {
     }
 
     #[test]
-    fn glm52_rejects_non_hp_iter_workers_with_an_actionable_error() {
-        let error = ensure_hp_unified(&barebone_worker())
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("DP-attention/MoE arch requires worker `hp_unified`"));
-        assert!(error.contains("Barebone"));
-    }
-
-    #[test]
     fn least_work_ahead_placement_is_rejected_outside_pp() {
         let error = placement_into(PlacementPolicy::LeastWorkAhead).unwrap_err();
         assert!(
@@ -794,7 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn glm52_unified_config_preserves_ep8_hp_pairing() {
+    fn glm52_unified_config_parses_into_the_paired_arch_and_worker() {
         let yaml = r#"
 deployment: unified
 workload: { trace_files: ["trace/smoke.csv"], input_file_format: text-generation-independent, arrival_mode: trace_timed, duration_ms: 1000.0, run_to_end: true, request_rate: 1.0 }
@@ -814,12 +615,12 @@ pools:
           routing: uniform
           mtp_mode: off
         worker:
-          type: hp_unified
+          type: whole_prompt
           attn_gpu_memory_gb: 80.0
           gpu_time_multiplier: 1.0
 "#;
         let cfg: crate::deployment::RunConfig =
-            serde_yaml::from_str(yaml).expect("GLM hp_unified config parses");
+            serde_yaml::from_str(yaml).expect("GLM config parses");
         let crate::deployment::RunConfig::Unified(cfg) = cfg else {
             panic!("expected unified config")
         };
@@ -834,11 +635,8 @@ pools:
             panic!("expected GLM arch")
         };
         assert_eq!((*ep_size, *nvl_num_gpu), (8, 8));
-        assert_eq!(
-            *mtp_mode,
-            crate::models::glm52::config::Glm52MtpMode::Off
-        );
-        ensure_hp_unified(&group.worker).expect("GLM hp_unified pairing is accepted");
+        assert_eq!(*mtp_mode, crate::models::glm52::config::Glm52MtpMode::Off);
+        ensure_worker(&group.arch, &group.worker).expect("the pairing is accepted");
     }
 
     fn speculative_worker(draft_tokens: u32) -> IterWorkerSel {
@@ -987,7 +785,7 @@ pools:
         // would silently turn an ordinary recipe's assertion into a live width.
         assert_eq!(speculative_draft_tokens(&speculative_worker(5)), 5);
         assert_eq!(speculative_acceptance_seed(&speculative_worker(5)), Some(7));
-        for worker in [barebone_worker(), hp_worker(), chunked_prefill_worker()] {
+        for worker in [whole_prompt_worker(), chunked_prefill_worker()] {
             assert_eq!(speculative_draft_tokens(&worker), 0);
             assert_eq!(speculative_acceptance_seed(&worker), None);
         }

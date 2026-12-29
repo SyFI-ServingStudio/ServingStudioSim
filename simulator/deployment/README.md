@@ -76,8 +76,8 @@ so its model build inputs keep their existing names.
 
 1. Take the single homogeneous group of the `main` pool (heterogeneous `groups`
    is parse-only).
-2. Check the pairing: `ensure_worker` accepts only the worker recipes the arch
-   tag supports (`Barebone`, `HpUnified`, `ChunkedPrefill`). An arch with a
+2. Check the pairing (`ensure_worker`): an arch without a draft takes
+   `WholePrompt` or `ChunkedPrefill`. An arch with a
    draft (`draft_tokens`) requires the `Speculative` worker with the same draft
    depth. PD worker tags belong to the `pd` deployment, and pipeline tags to
    `pp` or to a `pd` prefill pool.
@@ -96,12 +96,9 @@ so its model build inputs keep their existing names.
 The model is picked at run time, so a worker makes one virtual call per iteration
 to price its batch. Worker recipes are concrete types.
 
-GLM-5.2 pairs with the existing `hp_unified` recipe. Its attention is TP1 local,
-so the L4 model reports one attention-DP group per EP rank; `KvCacheStore` creates
-one independent sticky KV partition for each group and `UnifiedIterExecution`
-emits one matching `ArchGroupInput`. The worker shell, admission and selection
-policy, request lifecycle, event ownership, and `SimpleDpFlow` remain the same as
-for the existing multi-partition DP-attention/MoE families.
+A model with several attention-DP groups needs no worker of its own: `KvCacheStore`
+keeps one independent KV partition per group and `UnifiedIterExecution` emits one
+matching `ArchGroupInput`.
 
 ## The build cascade (`PdDeployment`)
 

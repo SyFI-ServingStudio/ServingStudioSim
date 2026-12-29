@@ -182,7 +182,7 @@ impl<W: IterWorker> SimpleDpPoolController<W> {
     /// self-tagged events into the caller's sink. One sweep — no separate drain
     /// pass; the worker already stamps its id so the pool needs no per-worker
     /// attribution loop. The sink type is `Vec<W::Event>` so each pool gets its
-    /// own role-specific event stream (a barebone pool's sink takes
+    /// own role-specific event stream (a unified pool's sink takes
     /// `WorkerEventCommon`, a PD decode pool's sink takes `PdDecodeEvent`,
     /// etc.).
     pub fn tick_collect(&mut self, now: Time, events: &mut Vec<W::Event>) {
@@ -358,8 +358,8 @@ mod tests {
             .collect()
     }
 
-    /// No worker reports the session's prefix in HBM (a barebone worker
-    /// retains none, as a worker whose copy went to its host tiers): a sticky
+    /// No worker reports the session's prefix in HBM (one with
+    /// retention off, or whose copy went to its host tiers): a sticky
     /// pool sends the session's next round to its last worker although the
     /// other is idle; a non-sticky pool takes the load policy's pick.
     #[test]

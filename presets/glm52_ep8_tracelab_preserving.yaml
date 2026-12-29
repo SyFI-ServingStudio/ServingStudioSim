@@ -47,7 +47,7 @@ pools:
           model_config: model/config/glm52_fp8.json
           mtp_mode: "off"   # quoted: bare off is YAML false
         worker:
-          type: hp_unified
+          type: whole_prompt
           # The trace's longest round holds 1,006,146 tokens of context, and
           # GLM-5.2's compressed DSA state is 92,628 B/token, so a shard needs
           # ~93 GB to admit it at all. Anything smaller does not merely evict —

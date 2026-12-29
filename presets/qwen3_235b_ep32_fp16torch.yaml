@@ -35,6 +35,6 @@ pools:
           routing: popularity
           expert_popularity_file: hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/capture/20260803/popularity.json
         worker:
-          type: hp_unified
+          type: whole_prompt
           attn_gpu_memory_gb: 120.0
     placement: least-queued

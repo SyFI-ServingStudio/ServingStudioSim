@@ -363,7 +363,7 @@ impl RunConfig {
 
     /// The per-deployment stage vocabulary (`code → "category:detail"` names) written
     /// into `run_meta.json` so the analyzer can decode the `request_slo`
-    /// stage-transition codes. Barebone and HP unified share `UnifiedStage`.
+    /// stage-transition codes.
     pub fn stage_vocab(&self) -> common::StageVocab {
         match self {
             RunConfig::Unified(_) => common::UnifiedStage::VOCAB,
@@ -608,7 +608,7 @@ pools:
       - gpu: "NVIDIA H200"
         replicas: 1
         arch: { type: llama3_dense_tp, model_config: "model/config/llama3_8b.json", fp8: false, tp_size: 4 }
-        worker: { type: barebone, attn_gpu_memory_gb: 80.0 }
+        worker: { type: whole_prompt, attn_gpu_memory_gb: 80.0 }
 "#;
 
     #[test]
@@ -646,7 +646,7 @@ pools:
         }
         assert!(matches!(
             g.worker,
-            IterWorkerSel::Barebone { attn_gpu_memory_gb, .. } if attn_gpu_memory_gb == 80.0
+            IterWorkerSel::WholePrompt { attn_gpu_memory_gb, .. } if attn_gpu_memory_gb == 80.0
         ));
         assert_eq!(cfg.io().log_level, LogLevel::Info);
         assert!(cfg.io().log_stage_transitions);
@@ -683,7 +683,7 @@ pools:
             "pools": {"main": {"placement": "least-queued", "groups": [
                 {"gpu": "H200", "replicas": 1,
                  "arch": {"type": "llama3_dense", "model_config": "m.json", "fp8": false},
-                 "worker": {"type": "barebone", "attn_gpu_memory_gb": 80.0}}
+                 "worker": {"type": "whole_prompt", "attn_gpu_memory_gb": 80.0}}
             ]}}
         });
         let cfg: RunConfig = serde_json::from_value(json).expect("parse unified json");
@@ -793,11 +793,11 @@ pools:
   prefill:
     placement: least-queued
     groups:
-      - { gpu: "H200", replicas: 2, arch: {type: llama3_dense_tp, model_config: "m.json", fp8: false, tp_size: 8}, worker: {type: barebone, attn_gpu_memory_gb: 80.0} }
+      - { gpu: "H200", replicas: 2, arch: {type: llama3_dense_tp, model_config: "m.json", fp8: false, tp_size: 8}, worker: {type: whole_prompt, attn_gpu_memory_gb: 80.0} }
   decode:
     placement: least-queued
     groups:
-      - { gpu: "H200", replicas: 4, arch: {type: llama3_dense_tp, model_config: "m.json", fp8: false, tp_size: 2}, worker: {type: barebone, attn_gpu_memory_gb: 80.0} }
+      - { gpu: "H200", replicas: 4, arch: {type: llama3_dense_tp, model_config: "m.json", fp8: false, tp_size: 2}, worker: {type: whole_prompt, attn_gpu_memory_gb: 80.0} }
 "#;
         let cfg: RunConfig = serde_yaml::from_str(yaml).expect("parse pd");
         let RunConfig::Pd(p) = &cfg else {
@@ -851,8 +851,8 @@ pools:
     }
 
     #[test]
-    fn dp_attn_tp_ffn_with_hp_unified_parses() {
-        // DP-attention arch carries two TP degrees; pairs with the hp_unified worker.
+    fn dp_attn_tp_ffn_parses() {
+        // DP-attention arch carries two TP degrees.
         let yaml = r#"
 deployment: unified
 workload: { trace_files: ["t.csv"], input_file_format: text-generation-independent, arrival_mode: trace_timed, duration_ms: 5000.0, run_to_end: true, request_rate: 10.0 }
@@ -864,7 +864,7 @@ pools:
       - gpu: "NVIDIA H200"
         replicas: 1
         arch: { type: llama3_dp_attn_tp_ffn, model_config: "m.json", fp8: false, attn_tp_size: 4, ffn_tp_size: 8 }
-        worker: { type: hp_unified, attn_gpu_memory_gb: 80.0 }
+        worker: { type: whole_prompt, attn_gpu_memory_gb: 80.0 }
 "#;
         let cfg: RunConfig = serde_yaml::from_str(yaml).expect("parse dp-attn unified");
         let RunConfig::Unified(u) = &cfg else {
@@ -885,7 +885,7 @@ pools:
         }
         assert!(matches!(
             g.worker,
-            IterWorkerSel::HpUnified { attn_gpu_memory_gb, .. } if attn_gpu_memory_gb == 80.0
+            IterWorkerSel::WholePrompt { attn_gpu_memory_gb, .. } if attn_gpu_memory_gb == 80.0
         ));
     }
 

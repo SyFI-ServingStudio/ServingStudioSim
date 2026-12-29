@@ -54,7 +54,7 @@ pools:
         arch:
           preset: dense
           tp_size: ${tp_size}
-        worker: {type: barebone}
+        worker: {type: whole_prompt}
 sweep:
   tp_size: [1, 2]
   replicas: [1, 2]
@@ -161,7 +161,7 @@ def sims(tmp_path: Path, arch_presets: Path) -> SimIndex:
     """Three sim presets; the dense one's tp 2 x 2 replicas member lacks a row."""
     root = tmp_path / "public_sim"
     paths = [
-        _write(root, "Llama/dense_barebone", DENSE_SIM),
+        _write(root, "Llama/dense_whole_prompt", DENSE_SIM),
         _write(root, "Llama/dense_pd", PD_SIM),
         _write(root, "GLM/spec_speculative", SPEC_SIM),
     ]
@@ -342,7 +342,7 @@ def _post(client: TestClient, preset: str, params: dict, **workload):
     )
 
 
-DENSE = ("Llama/dense_barebone", {"tp_size": 1, "replicas": 1})
+DENSE = ("Llama/dense_whole_prompt", {"tp_size": 1, "replicas": 1})
 SPEC = ("GLM/spec_speculative", {})
 SMALL = {
     "type": "synthetic",
@@ -393,16 +393,16 @@ def test_presets_list_axes_captures_and_a_configuration_says_what_it_runs(
     assert answer["limits"]["max_requests"] == workloads.MAX_REQUESTS
     assert "accept_rate" in answer["workload"]["properties"]
     presets = {preset["id"]: preset for preset in answer["presets"]}
-    assert set(presets) == {"Llama/dense_barebone", "Llama/dense_pd", "GLM/spec_speculative"}
+    assert set(presets) == {"Llama/dense_whole_prompt", "Llama/dense_pd", "GLM/spec_speculative"}
 
-    dense = presets["Llama/dense_barebone"]
+    dense = presets["Llama/dense_whole_prompt"]
     # A dense arch routes nothing: it replays any published capture's trace.
     assert [c["name"] for c in dense["captures"]] == [DENSE_TRACE]
     assert dense["pools"]["main"] == {
         "arch_preset": "Llama/dense",
         "arch": "dense",
         "gpu": "NVIDIA H200",
-        "worker": "barebone",
+        "worker": "whole_prompt",
     }
     # The list describes a preset by its parameters, never member by member.
     assert "members" not in dense
@@ -419,17 +419,17 @@ def test_presets_list_axes_captures_and_a_configuration_says_what_it_runs(
         assert answer.status_code == 200, answer.text
         return answer.json()
 
-    lacking = configuration("Llama/dense_barebone", tp_size=2, replicas=2)
-    assert lacking["preset"] == "Llama/dense_barebone"
+    lacking = configuration("Llama/dense_whole_prompt", tp_size=2, replicas=2)
+    assert lacking["preset"] == "Llama/dense_whole_prompt"
     assert lacking["params"] == {"tp_size": 2, "replicas": 2}
     assert lacking["gpus"] == 4
     # `arch_params` leave the limit to the model; the pool still states it.
     assert "max_model_len" not in lacking["pools"]["main"]["arch_params"]
     assert lacking["pools"]["main"]["max_model_len"] == 131072
     assert lacking["unavailable"] == {DENSE_TRACE: {"missing": {"layer.qkv": 1}}}
-    assert configuration("Llama/dense_barebone", tp_size=1, replicas=1)["unavailable"] == {}
+    assert configuration("Llama/dense_whole_prompt", tp_size=1, replicas=1)["unavailable"] == {}
     bad = client.get(
-        f"{PREFIX}/simulations/presets/Llama/dense_barebone", params={"tp_size": 4, "replicas": 1}
+        f"{PREFIX}/simulations/presets/Llama/dense_whole_prompt", params={"tp_size": 4, "replicas": 1}
     )
     assert bad.status_code == 400
     assert bad.json()["detail"]["axes"] == dense["axes"]
@@ -570,8 +570,8 @@ def test_without_a_simulation_service_the_routes_answer_503(sims) -> None:
     ("preset", "params", "workload", "status", "message"),
     [
         ("Llama/nope", {}, {}, 404, None),
-        ("Llama/dense_barebone", {"tp_size": 4, "replicas": 1}, {}, 400, "has no member"),
-        ("Llama/dense_barebone", {"tp_size": 1}, {}, 400, "missing ['replicas']"),
+        ("Llama/dense_whole_prompt", {"tp_size": 4, "replicas": 1}, {}, 400, "has no member"),
+        ("Llama/dense_whole_prompt", {"tp_size": 1}, {}, 400, "missing ['replicas']"),
         (*DENSE, {"capture": "nope"}, 400, "has no capture 'nope'"),
         (*DENSE, {"run_to_end": False}, 400, "needs duration_ms"),
         (*DENSE, {"source": "generated"}, 400, "a generated workload needs workload.generator"),
@@ -580,7 +580,7 @@ def test_without_a_simulation_service_the_routes_answer_503(sims) -> None:
         (*DENSE, {"source": "upload", "upload": "abc"}, 400, "no upload 'abc'"),
         (*DENSE, {"accept_rate": 0.5}, 400, "only to a speculative worker"),
         (*SPEC, {}, 400, "needs workload.accept_rate"),
-        ("Llama/dense_barebone", {"tp_size": 2, "replicas": 2}, {}, 409, "lacks profile.db"),
+        ("Llama/dense_whole_prompt", {"tp_size": 2, "replicas": 2}, {}, 409, "lacks profile.db"),
         (*DENSE, {"num_requests": 2}, 422, None),
         (*DENSE, {"load": {}}, 422, None),
         (*DENSE, {"load": {"rate": 1, "concurrency": 8}}, 422, None),
@@ -667,7 +667,7 @@ def test_a_simulation_runs_reports_its_summary_and_is_deleted(client, tmp_path) 
             "gpu": "NVIDIA H200",
             "replicas": 1,
             "arch": {"type": "dense", "tp_size": 1, "model_config": str(tmp_path / "llama.json")},
-            "worker": {"type": "barebone"},
+            "worker": {"type": "whole_prompt"},
         }
     ]
     with (run / "workload.csv").open() as stream:
@@ -1087,11 +1087,11 @@ def test_a_generated_session_trace_runs_through_the_simulators_loader(binary_cli
         (DENSE_SIM.replace("worker:", "gpu: NVIDIA H200\n        worker:"), "its GPU is"),
         (
             DENSE_SIM.replace(
-                "        worker: {type: barebone}\n",
-                "        worker: {type: barebone}\n"
+                "        worker: {type: whole_prompt}\n",
+                "        worker: {type: whole_prompt}\n"
                 "      - replicas: 1\n"
                 "        arch: {preset: dense, tp_size: 1}\n"
-                "        worker: {type: barebone}\n",
+                "        worker: {type: whole_prompt}\n",
             ),
             "exactly one group",
         ),

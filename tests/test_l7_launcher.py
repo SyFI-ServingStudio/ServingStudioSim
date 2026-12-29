@@ -86,7 +86,7 @@ _FIXTURE = {
         },
         "worker": {
             "iter_wise": {
-                "barebone": {
+                "whole_prompt": {
                     "params": [
                         {
                             "name": "attn_gpu_memory_gb",
@@ -198,10 +198,10 @@ def schema():
 
 def _base(*, arch=None, worker=None, log_dir="logs/x", **extra):
     """A minimal valid `unified` config tree. `arch` / `worker` overlay the
-    default llama3_dense + barebone providers; `extra` merges into the root."""
+    default llama3_dense + whole_prompt providers; `extra` merges into the root."""
     arch_node = {"type": "llama3_dense", "model_config": "m.json"}
     arch_node.update(arch or {})
-    worker_node = {"type": "barebone"}
+    worker_node = {"type": "whole_prompt"}
     worker_node.update(worker or {})
     preset = {
         "deployment": "unified",
@@ -529,7 +529,7 @@ def test_validate_rejects_placeholder_arch_tag(schema):
 
 
 def test_validate_rejects_placeholder_worker_tag(schema):
-    errs = validate_params(_base(worker={"type": "${wk}"}, sweep={"wk": ["barebone"]}), schema)
+    errs = validate_params(_base(worker={"type": "${wk}"}, sweep={"wk": ["whole_prompt"]}), schema)
     assert any("worker.type='${wk}'" in e and "structure" in e for e in errs)
 
 
@@ -1432,7 +1432,7 @@ def test_readme_worked_example(schema):
                 "groups": [
                     grp(
                         ("${decode_tp}", "${decode_replicas}"),
-                        {"type": "barebone", "attn_gpu_memory_gb": 80.0},
+                        {"type": "whole_prompt", "attn_gpu_memory_gb": 80.0},
                     )
                 ]
             },
@@ -1847,7 +1847,7 @@ def test_logged_process_captures_stdout(tmp_path, debug_sim_bin):
                                     "model_config": "model/config/llama3_8b.json",
                                     "fp8": False,
                                 },
-                                "worker": {"type": "barebone", "attn_gpu_memory_gb": 80.0},
+                                "worker": {"type": "whole_prompt", "attn_gpu_memory_gb": 80.0},
                             }
                         ],
                     }
@@ -2177,7 +2177,7 @@ def test_real_schema_shape(debug_sim_bin):
     assert "unified" in real.deployments
     assert real.roles("unified") == {"main": "iter_wise"}
     assert "llama3_dense_tp" in real.arch_tags("iter_wise")
-    assert "barebone" in real.worker_tags("iter_wise")
+    assert "whole_prompt" in real.worker_tags("iter_wise")
     tp = next(p for p in real.arch_params("iter_wise", "llama3_dense_tp") if p["name"] == "tp_size")
     assert tp["affects_cache"] is True
 

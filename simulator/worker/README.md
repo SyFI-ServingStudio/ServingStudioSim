@@ -34,7 +34,7 @@ different timelines and should not be hidden behind one giant FSM abstraction.
 
 | Worker selector | KV | Admission | Execution | Shell |
 |---|---|---|---|---|
-| `barebone`, `hp_unified` | `KvCacheStore`, one partition per attention-DP group | own flow: one `PendingOrder` queue; a prompt takes its partition when it starts, its session's if one holds its context, else round-robin | `UnifiedIterExecution` | `WholePromptWorker` |
+| `whole_prompt` | `KvCacheStore`, one partition per attention-DP group | own flow: one `PendingOrder` queue; a prompt takes its partition when it starts, its session's if one holds its context, else round-robin | `UnifiedIterExecution` | `WholePromptWorker` |
 | `chunked_prefill` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | own flow: per-rank `Deadline<PendingOrder>` queues, started prompts and reads | `UnifiedIterExecution` | `ChunkedPrefillWorker` |
 | `speculative` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | own flow (`SpeculativeFlow`): per-rank queues, started prompts and reads, the verify and running caps | `SpeculativeIterExecution` | `SpeculativeWorker` |
 | `speculative` as a `pd` decode pool (`build_pd_speculative_decode_worker`) | as `speculative` | the same flow, and `Handoffs` for the requests it takes over | `SpeculativeIterExecution` | `PdSpeculativeDecodeWorker` |

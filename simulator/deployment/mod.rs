@@ -333,8 +333,8 @@ mod tests {
                 .expect("a speculative trace carries acceptance");
         }
         // Other workers read no acceptance.
-        let barebone = llama_config("", "{type: barebone, attn_gpu_memory_gb: 80.0}");
-        check_trace(&barebone, &standard).expect("not speculative");
+        let whole = llama_config("", "{type: whole_prompt, attn_gpu_memory_gb: 80.0}");
+        check_trace(&whole, &standard).expect("not speculative");
     }
 
     #[test]
@@ -345,7 +345,7 @@ mod tests {
             serde_json::json!([{"role": "main", "max_model_len": 131072, "draft_tokens": 3}])
         );
         assert_eq!(
-            bounds("{type: barebone, attn_gpu_memory_gb: 80.0}").unwrap(),
+            bounds("{type: whole_prompt, attn_gpu_memory_gb: 80.0}").unwrap(),
             serde_json::json!([{"role": "main", "max_model_len": 131072, "draft_tokens": null}])
         );
     }
@@ -353,16 +353,16 @@ mod tests {
     #[test]
     fn a_request_longer_than_the_pools_max_model_len_is_refused_before_the_run() {
         let dir = tempfile::tempdir().unwrap();
-        let barebone = llama_config("", "{type: barebone, attn_gpu_memory_gb: 80.0}");
+        let whole = llama_config("", "{type: whole_prompt, attn_gpu_memory_gb: 80.0}");
         let fits = trace(dir.path(), &[], "a,130872,200,0.0\n");
-        check_trace(&barebone, &fits).expect("131072 tokens is the limit itself");
+        check_trace(&whole, &fits).expect("131072 tokens is the limit itself");
 
         let long = trace(
             dir.path(),
             &[],
             "a,100,10,0.0\nb,131000,200,0.0\nc,131000,73,0.0\nd,131000,72,0.0\n",
         );
-        let error = check_trace(&barebone, &long).unwrap_err();
+        let error = check_trace(&whole, &long).unwrap_err();
         assert_eq!(
             error.to_string(),
             "2 of 4 requests exceed pool main's max_model_len 131072 \

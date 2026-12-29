@@ -3,9 +3,7 @@
 //! (`WholePromptWorker`, `ChunkedPrefillWorker`, `PdDecodeWorker`) and
 //! the [`IterWorker`](crate::worker::iter_worker::IterWorker) trait.
 //!
-//! These used to live in the former monolithic barebone worker file. They have a
-//! neutral home here so no concrete cadence shell owns the shared protocol
-//! vocabulary.
+//! They live here so that no worker owns the shared vocabulary.
 
 use std::rc::Rc;
 
@@ -97,7 +95,7 @@ impl IterBatchPlan {
 // Each worker carries its own `type Msg` / `type Event` (associated types on
 // `IterWorker`), so adding a new worker with role-specific messages or events
 // never forces a change to existing workers' files. Workers that have NO role-
-// specific traffic (barebone, HP) use `WorkerMsgCommon` / `WorkerEventCommon`
+// specific traffic (the unified ones) use `WorkerMsgCommon` / `WorkerEventCommon`
 // directly; PD prefill / PD decode each have their own flat enum that inlines
 // the universal `Request` / `RequestComplete` variant alongside the role-
 // specific ones. Flat (not nested) — a new universal message would touch each

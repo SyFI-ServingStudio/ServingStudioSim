@@ -2,7 +2,7 @@
 //! model_arch, plus the iter-wise query trait. See L4 design.md §3.1 / §4.1.
 //!
 //! The iter-wise contract ([`IterwiseUnifiedModel`]) is used by co-located
-//! attn+ffn workers: barebone/unified, HP unified, and the PD prefill/decode
+//! attn+ffn workers and by the PD prefill/decode
 //! worker pair. The layer-wise AFD contract ([`AttnLayerwiseModel`] /
 //! [`FfnLayerwiseModel`] with [`AttnArchInput`] / [`FfnArchInput`]) splits a model
 //! at the per-layer attn/ffn boundary so the two disaggregated worker pools can

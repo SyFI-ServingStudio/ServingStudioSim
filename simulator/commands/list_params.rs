@@ -111,8 +111,7 @@ pub fn list_params() -> Value {
                 "iter_wise":       providers_with_flattened(
                     IterWorkerSel::SCHEMA,
                     &[
-                        ("barebone", KvAccountingSpec::PARAMS),
-                        ("hp_unified", KvAccountingSpec::PARAMS),
+                        ("whole_prompt", KvAccountingSpec::PARAMS),
                         ("chunked_prefill", KvAccountingSpec::PARAMS),
                         ("chunked_prefill", KvAdmissionSpec::PARAMS),
                         ("chunked_prefill", MicrobatchBudgetSpec::PARAMS),
@@ -332,8 +331,7 @@ mod tests {
     fn attention_workers_expose_prefix_cache_mode_policy_and_optional_ceiling() {
         let schema = list_params();
         for params in [
-            &schema["providers"]["worker"]["iter_wise"]["barebone"]["params"],
-            &schema["providers"]["worker"]["iter_wise"]["hp_unified"]["params"],
+            &schema["providers"]["worker"]["iter_wise"]["whole_prompt"]["params"],
             &schema["providers"]["worker"]["layer_wise_attn"]["disagg_attn"]["params"],
         ] {
             let params = params.as_array().expect("worker params are an array");

@@ -64,7 +64,7 @@ pub struct StageVocab {
     pub names: &'static [&'static str],
 }
 
-/// Barebone / HP unified lifecycle: one pool runs prefill then decode.
+/// The `unified` deployment: one pool runs prefill then decode.
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnifiedStage {

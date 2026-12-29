@@ -635,7 +635,7 @@ and cannot override the preset. When adopting a recommendation, record its sourc
 and any cross-workload approximation in the experiment notes and set the value
 in the preset before running.
 
-A co-located worker (`barebone`, `hp_unified`, `chunked_prefill`,
+A co-located worker (`whole_prompt`, `chunked_prefill`,
 `speculative`) may also set `prefill_gpu_time_multiplier` (>= 1.0): iterations
 that carry prefill tokens use it instead of `gpu_time_multiplier`,
 which then applies to decode-only iterations. It is a calibration like the

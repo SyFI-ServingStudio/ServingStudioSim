@@ -1,5 +1,5 @@
-//! Builds the worker behind `barebone` and `hp_unified`: one KV partition per
-//! attention-DP group of the model.
+//! Builds the `whole_prompt` worker: one KV partition per attention-DP group of
+//! the model.
 
 use std::path::PathBuf;
 use std::sync::Arc;
