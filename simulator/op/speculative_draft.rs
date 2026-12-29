@@ -15,7 +15,7 @@ use crate::AttentionHeads;
 /// How long a KV one query block of the block attention sees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockQueryKv {
-    /// The mean context (rounded down) clipped to the sliding window, plus the whole block; the Input records this launch.
+    /// Each request's context clipped to the sliding window, then averaged (rounded down), plus the whole block; the Input records this launch.
     MeanContextAndBlock,
     /// Each request's context clipped to the sliding window, then averaged (rounded up); the block is already in the context or
     /// not counted. The Input records each request's rectangle.
@@ -90,9 +90,10 @@ fn request_contexts(batch: &IterationBatch) -> impl Iterator<Item = u32> + '_ {
 fn one_launch_input(batch: &IterationBatch, block_len: u32, sliding_window: u32, kv: BlockQueryKv) -> FlashinferAttnRectKernelInput {
     let num_requests = request_contexts(batch).count() as u32;
     let requests = u64::from(num_requests.max(1));
+    let context_in_window: u64 = request_contexts(batch).map(|context| u64::from(context.min(sliding_window))).sum();
     let kv_len = match kv {
-        BlockQueryKv::MeanContextAndBlock => ((request_contexts(batch).map(u64::from).sum::<u64>() / requests) as u32).min(sliding_window) + block_len,
-        BlockQueryKv::ContextPerRequest => request_contexts(batch).map(|context| u64::from(context.min(sliding_window))).sum::<u64>().div_ceil(requests) as u32,
+        BlockQueryKv::MeanContextAndBlock => (context_in_window / requests) as u32 + block_len,
+        BlockQueryKv::ContextPerRequest => context_in_window.div_ceil(requests) as u32,
     };
     FlashinferAttnRectKernelInput { num_requests, q_len: block_len, kv_len }
 }
@@ -179,16 +180,20 @@ mod tests {
 
     #[test]
     fn a_batch_of_blocks_is_priced_at_its_mean_window() {
-        let launch = |contexts: &[u32]| {
+        let launch_as = |contexts: &[u32], kv| {
             let batch = IterationBatch { decode_requests: contexts.iter().map(|&context| DecodeRequest::single(context)).collect(), ..Default::default() };
-            let input = one_launch_input(&batch, 8, 2_048, BlockQueryKv::ContextPerRequest);
+            let input = one_launch_input(&batch, 8, 2_048, kv);
             (input.num_requests, input.q_len, input.kv_len)
         };
+        let launch = |contexts: &[u32]| launch_as(contexts, BlockQueryKv::ContextPerRequest);
         assert_eq!(launch(&[100]), (1, 8, 100));
         // The mean 200.5, rounded up.
         assert_eq!(launch(&[100, 301]), (2, 8, 201));
         // 5000 is cut to the window before the mean: (100 + 2048) / 2.
         assert_eq!(launch(&[100, 5_000]), (2, 8, 1_074));
         assert_eq!(launch(&[]).0, 0);
+        // The same mean, rounded down, plus the block.
+        assert_eq!(launch_as(&[512, 4_096], BlockQueryKv::MeanContextAndBlock), (2, 8, 1_280 + 8));
+        assert_eq!(launch_as(&[100, 301], BlockQueryKv::MeanContextAndBlock), (2, 8, 200 + 8));
     }
 }

@@ -13,7 +13,7 @@
 use contract::{PrefixRedistribution, SpeculativeArchInput, UnifiedArchInput, split_short_appends};
 use crate::config::{AttentionPlacement, MinimaxM4Parallel};
 use language::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
-use model_shared::dspark_draft::with_draft_rows;
+use model_shared::dspark_draft::{context_in_window, with_draft_rows};
 
 // ───── Batch names ─────
 pub const EXPERT_RANKS: &str = "expert_ranks";
@@ -69,11 +69,11 @@ pub struct BatchRules {
     pub kv_in_host_memory: bool,
 }
 
-/// The rows of one projection group or one rank: the batch itself and the mean context the draft needs.
+/// The rows of one projection group or one rank: the batch itself and its requests' [`context_in_window`], which the draft reads.
 struct Step {
     batch: IterationBatch,
     logits_rows: u32,
-    mean_context: u32,
+    draft_context: u64,
 }
 
 impl BatchRules {
@@ -136,27 +136,24 @@ impl BatchRules {
     /// One attention DP group's own step: checks it, turns short appends into decode requests, pads to a capture size.
     fn attention_step(&self, batch: IterationBatch) -> Result<Step, String> {
         let max_model_len = self.parallel.max_model_len;
-        let mut context_sum = 0_u64;
         for &(prefix, append) in &batch.prefill_chunk_pairs {
             if append == 0 {
                 return Err("a prefill chunk appends no tokens".into());
             }
-            let context = prefix.checked_add(append).filter(|&context| context <= max_model_len)
+            prefix.checked_add(append).filter(|&context| context <= max_model_len)
                 .ok_or_else(|| format!("prefill context {prefix} + {append} exceeds max_model_len"))?;
-            context_sum += u64::from(context);
         }
         for request in &batch.decode_requests {
             if !(1..=max_model_len).contains(&request.kv_len) {
                 return Err(format!("decode context {} out of range", request.kv_len));
             }
-            context_sum += u64::from(request.kv_len);
         }
         let rows = batch.prefill_token_count() + batch.decode_row_count();
         if rows != batch.token_count {
             return Err(format!("batch_tokens {} != prefill+decode rows {rows}", batch.token_count));
         }
         let logits_rows = batch.decode_row_count() + batch.prefill_chunk_pairs.len() as u32;
-        let mean_context = if batch.request_count == 0 { 0 } else { (context_sum / u64::from(batch.request_count)) as u32 };
+        let draft_context = context_in_window(&batch, self.draft_window);
         // A short append runs as decode: it takes k + 1 row positions like a decode request, so its context is at least that long.
         let (prefills, short_appends) = split_short_appends(&batch.prefill_chunk_pairs);
         let decode_context_parallel = matches!(self.parallel.attention, AttentionPlacement::DecodeContextParallel { .. });
@@ -175,19 +172,19 @@ impl BatchRules {
             // The first capture size that fits, in the order given.
             batch.padded_token_count = self.parallel.cudagraph_capture_sizes.iter().copied().find(|&size| size >= rows).unwrap_or(rows);
         }
-        Ok(Step { batch, logits_rows, mean_context })
+        Ok(Step { batch, logits_rows, draft_context })
     }
 
     /// Gives a projection group the row counts and sub-batches the model refers to.
     fn finish_group(&self, step: Step) -> IterationBatch {
         let tensor_parallel_size = self.tensor_parallel_size();
-        let Step { batch, logits_rows, mean_context } = step;
+        let Step { batch, logits_rows, draft_context } = step;
         let shard_rows = match batch.rank_batches.iter().map(|rank_batch| rank_batch.padded_token_count).max() {
             Some(busiest) => busiest,
             None => batch.padded_token_count.div_ceil(tensor_parallel_size),
         };
         let sampled_requests = if logits_rows == 0 { 0 } else { batch.request_count.div_ceil(tensor_parallel_size).max(1) };
-        let batch = with_draft_rows(batch, mean_context, self.parallel.draft_tokens, self.draft_window)
+        let batch = with_draft_rows(batch, draft_context, self.parallel.draft_tokens)
             .with_row_count(name(SHARD_ROWS), shard_rows)
             .with_row_count(name(EVEN_GROUP_ROWS), shard_rows * tensor_parallel_size)
             .with_row_count(name(LOGITS_ROWS), logits_rows)
@@ -308,17 +305,15 @@ impl BatchRules {
                 }
             }
         }
-        ranks.into_iter().map(|batch| Step { logits_rows: batch.request_count, batch, mean_context: 0 }).collect()
+        ranks.into_iter().map(|batch| Step { logits_rows: batch.request_count, batch, draft_context: 0 }).collect()
     }
 }
 
 /// Merges the ranks' steps into one projection group: requests stay in the ranks' batches, group-level kernels see their union.
 fn merge_ranks(ranks: Vec<Step>) -> Step {
-    let requests: u32 = ranks.iter().map(|rank| rank.batch.request_count).sum();
-    let weighted_context: u64 = ranks.iter().map(|rank| u64::from(rank.mean_context) * u64::from(rank.batch.request_count)).sum();
     Step {
         logits_rows: ranks.iter().map(|rank| rank.logits_rows).sum(),
-        mean_context: if requests == 0 { 0 } else { (weighted_context / u64::from(requests)) as u32 },
+        draft_context: ranks.iter().map(|rank| rank.draft_context).sum(),
         batch: IterationBatch::from_rank_batches(ranks.into_iter().map(|rank| rank.batch).collect()),
     }
 }
@@ -387,6 +382,13 @@ mod tests {
             next = start + rows;
         }
         assert_eq!(next, 6 + 17);
+    }
+
+    /// 512 and 4096 tokens in a 2048-token window: (512 + 2048) / 2, plus the block.
+    #[test]
+    fn the_draft_reads_each_context_in_its_window() {
+        let step = rules(1, 7).attention_step(IterationBatch { decode_requests: decodes(&[512, 4096]), token_count: 2, request_count: 2, ..IterationBatch::default() }).unwrap();
+        assert_eq!(rules(1, 7).finish_group(step).resolve_row_count(RowCountSource::Named("draft_kv_len")), 1280 + 7);
     }
 
     /// The last rank's slice reaches the end of every chunk and takes the longest decode request of each round.

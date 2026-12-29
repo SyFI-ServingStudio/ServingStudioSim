@@ -21,10 +21,19 @@ pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
     DRAFT_QUERY_ROWS, DRAFT_KV_LEN,
 ];
 
-/// Adds a group's draft rows: draft_tokens per request, each reading the windowed context (the mean: L1 takes one length) plus the block.
-pub fn with_draft_rows(batch: IterationBatch, mean_context: u32, draft_tokens: u32, sliding_window: u32) -> IterationBatch {
+/// The context the draft reads for all requests together: each request's context after this step, clipped to the sliding window.
+pub fn context_in_window(batch: &IterationBatch, sliding_window: u32) -> u64 {
+    batch.prefill_chunk_pairs.iter().map(|&(prefix, append)| prefix + append)
+        .chain(batch.decode_requests.iter().map(|request| request.kv_len))
+        .map(|context| u64::from(context.min(sliding_window)))
+        .sum()
+}
+
+/// Adds a group's draft rows: draft_tokens per request, each reading its context in the window (the mean of [`context_in_window`]: L1
+/// takes one length) plus the block.
+pub fn with_draft_rows(batch: IterationBatch, context_in_window: u64, draft_tokens: u32) -> IterationBatch {
     let query_rows = batch.request_count * draft_tokens;
-    let kv_len = if query_rows == 0 { 0 } else { mean_context.min(sliding_window) + draft_tokens };
+    let kv_len = if query_rows == 0 { 0 } else { (context_in_window / u64::from(batch.request_count)) as u32 + draft_tokens };
     batch.with_row_count("draft_query_rows", query_rows).with_row_count("draft_kv_len", kv_len)
 }
 

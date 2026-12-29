@@ -12,7 +12,7 @@
 use contract::{SpeculativeArchInput, UnifiedArchInput, split_short_appends};
 use crate::config::{ErgoParallel, graph_padded};
 use language::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
-use model_shared::dspark_draft::with_draft_rows;
+use model_shared::dspark_draft::{context_in_window, with_draft_rows};
 
 // ───── Batch names ─────
 pub const EXPERT_RANK: &str = "expert_rank";
@@ -94,10 +94,10 @@ impl BatchRules {
     /// One projection group's step: check it, turn short appends into decode, pad, then add the row counts and sub-batches the model uses.
     fn group(&self, mut batch: IterationBatch) -> Result<IterationBatch, String> {
         let parallel = &self.parallel;
-        let context_sum = check_group(&batch, parallel.max_model_len)?;
+        check_group(&batch, parallel.max_model_len)?;
         let ranks = u32::from(parallel.tp_size);
         let logits_rows = batch.decode_row_count() + batch.prefill_chunk_pairs.len() as u32;
-        let mean_context = context_sum.checked_div(u64::from(batch.request_count)).unwrap_or(0) as u32;
+        let draft_context = context_in_window(&batch, self.draft_window);
 
         // Short appends run as decode and, like a decode request, take k + 1 rows of positions, so their context is at least that long.
         let (prefills, short_appends) = split_short_appends(&batch.prefill_chunk_pairs);
@@ -135,32 +135,29 @@ impl BatchRules {
             .with_named_batch(DECODE_MAIN, launch(main))
             .with_named_batch(DECODE_LONGEST, launch(longest))
             .with_named_batch(DECODE_LONG, launch(long));
-        Ok(with_draft_rows(batch, mean_context, parallel.draft_tokens, self.draft_window))
+        Ok(with_draft_rows(batch, draft_context, parallel.draft_tokens))
     }
 }
 
-/// Checks one group's input and returns the sum of all its requests' contexts.
-fn check_group(batch: &IterationBatch, max_model_len: u32) -> Result<u64, String> {
-    let mut context_sum = 0_u64;
+/// Checks one group's input.
+fn check_group(batch: &IterationBatch, max_model_len: u32) -> Result<(), String> {
     for &(prefix, append) in &batch.prefill_chunk_pairs {
         if append == 0 {
             return Err("a prefill chunk appends no tokens".into());
         }
-        let context = prefix.checked_add(append).filter(|&context| context <= max_model_len)
+        prefix.checked_add(append).filter(|&context| context <= max_model_len)
             .ok_or_else(|| format!("prefill context {prefix} + {append} exceeds max_model_len"))?;
-        context_sum += u64::from(context);
     }
     for request in &batch.decode_requests {
         if !(1..=max_model_len).contains(&request.kv_len) {
             return Err(format!("decode context {} out of range", request.kv_len));
         }
-        context_sum += u64::from(request.kv_len);
     }
     let rows = batch.prefill_token_count() + batch.decode_row_count();
     if rows != batch.token_count {
         return Err(format!("batch_tokens {} != prefill+decode rows {rows}", batch.token_count));
     }
-    Ok(context_sum)
+    Ok(())
 }
 
 /// vLLM `flashinfer.py` balanced-decode thresholds for global attention.
@@ -232,6 +229,14 @@ pub fn split_balanced_decode(kv_lens: &[u32]) -> (Vec<u32>, Vec<u32>, Vec<u32>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 512 and 4096 tokens in a 2048-token window: (512 + 2048) / 2, plus the block.
+    #[test]
+    fn the_draft_reads_each_context_in_its_window() {
+        let batch = IterationBatch { decode_requests: vec![DecodeRequest::single(512), DecodeRequest::single(4096)], request_count: 2, ..IterationBatch::default() };
+        let batch = with_draft_rows(batch.clone(), context_in_window(&batch, 2048), 7);
+        assert_eq!(batch.resolve_row_count(RowCountSource::Named("draft_kv_len")), 1280 + 7);
+    }
 
     #[test]
     fn balanced_decode_splits_skewed_global_batches_only() {
