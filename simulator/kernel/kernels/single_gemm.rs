@@ -103,7 +103,7 @@ impl KernelSpec for SingleGemmSpec {
         let grid = SweepGrid::new(vec![Axis::values(axis)]);
         let infeasible = Self::infeasible_mask(config, &grid);
         let rows = Self::enumerate(config, &grid, backend);
-        Some(BackendGrid::new(grid, &["m"], Self::cache_kind(backend), &infeasible, rows))
+        Some(BackendGrid::new(grid, &["m"], Self::cache_kind(backend), infeasible, rows))
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
@@ -220,6 +220,23 @@ mod tests {
         };
         assert_eq!(most_rows("flashinfer_cutedsl_bf16"), Some(32));
         assert!(most_rows("torch_linear_vllm") > Some(8192));
+    }
+
+    /// The build asks `backend_runs` about every cell, those too large to
+    /// profile included.
+    #[test]
+    fn a_tuned_backends_unmeasured_cells_keep_their_shape() {
+        let backend = "flashinfer_mxfp8";
+        let cfg = SingleGemmKernelConfig {
+            backends: vec![backend],
+            gpu_name: "NVIDIA B200".to_string(),
+            n: 65536.into(),
+            k: 65536.into(),
+            dtype: DType::Fp8E4m3,
+        };
+        let own = SingleGemmSpec::backend_grid(&cfg, backend).unwrap();
+        assert!(own.infeasible.contains(&true));
+        assert!(own.specs.iter().all(|args| SingleGemmSpec::backend_runs(&cfg, backend, args.as_ref().unwrap())));
     }
 
     #[test]

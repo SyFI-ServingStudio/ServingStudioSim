@@ -280,24 +280,28 @@ pub struct BackendGrid {
     pub cache_kind: CacheKind,
     /// The row of each cell, row-major; `None` for a cell that names no shape.
     pub specs: Vec<Option<ArgsPayload>>,
+    /// Cells left unmeasured though they name a shape: a
+    /// [`KernelSpec::infeasible_mask`], empty when every shape can be measured.
+    pub infeasible: Vec<bool>,
 }
 
 impl BackendGrid {
-    /// A grid whose cells are `rows`, without the `infeasible` ones: a
-    /// [`KernelSpec::infeasible_mask`], empty when every cell can be measured.
+    /// A grid whose cells are `rows`, every one of them a shape.
     pub fn new(
         grid: SweepGrid,
         axis_names: &'static [&'static str],
         cache_kind: CacheKind,
-        infeasible: &[bool],
+        infeasible: Vec<bool>,
         rows: Vec<ArgsPayload>,
     ) -> Self {
-        let specs = rows
-            .into_iter()
-            .enumerate()
-            .map(|(cell, row)| (infeasible.get(cell) != Some(&true)).then_some(row))
-            .collect();
-        Self { grid, axis_names, cache_kind, specs }
+        let specs = rows.into_iter().map(Some).collect();
+        Self { grid, axis_names, cache_kind, specs, infeasible }
+    }
+
+    /// Per cell, whether nothing is measured there.
+    fn unmeasured(&self) -> Vec<bool> {
+        let infeasible = |cell| self.infeasible.get(cell) == Some(&true);
+        self.specs.iter().enumerate().map(|(cell, row)| row.is_none() || infeasible(cell)).collect()
     }
 }
 
@@ -742,7 +746,14 @@ impl KernelCaches {
         // profiling, so the profiler is only ever asked about shapes that exist.
         let profiled = |backend: &'static str| -> Vec<ArgsPayload> {
             if let Some(own) = spec.backend_grid(backend) {
-                return own.specs.into_iter().flatten().filter(|args| spec.backend_runs(backend, args)).collect();
+                let unmeasured = own.unmeasured();
+                return own
+                    .specs
+                    .into_iter()
+                    .zip(unmeasured)
+                    .filter_map(|(args, unmeasured)| args.filter(|_| !unmeasured))
+                    .filter(|args| spec.backend_runs(backend, args))
+                    .collect();
             }
             let specs = plan.specs(spec, backend);
             assert!(
@@ -790,7 +801,7 @@ impl KernelCaches {
             let mut infeasible = plan.infeasible.clone();
             let mut sweep_grid = &plan.grid;
             if let Some(own) = &own {
-                infeasible = own.specs.iter().map(Option::is_none).collect();
+                infeasible = own.unmeasured();
                 specs = own
                     .specs
                     .iter()
@@ -799,10 +810,11 @@ impl KernelCaches {
                 sweep_grid = &own.grid;
             }
             // Cells this backend's code cannot run (`backend_runs`), on top of
-            // the cells no backend can: neither is profiled.
+            // the cells no backend can: neither is profiled. A cell that names no
+            // shape says nothing about the backend.
             let runs: Vec<bool> = specs
                 .iter()
-                .map(|args| spec.backend_runs(backend, args))
+                .map(|args| args.fields().is_empty() || spec.backend_runs(backend, args))
                 .collect();
             let limited = runs.iter().any(|&ok| !ok);
             let skipped: Vec<bool> = if limited {

@@ -250,6 +250,7 @@ pub(crate) fn split_ratio_grid(
         // At one ratio the time grows linearly with the rows.
         cache_kind: CacheKind::Cache2DLinear(Extrapolation::Product),
         specs,
+        infeasible: Vec::new(),
     })
 }
 

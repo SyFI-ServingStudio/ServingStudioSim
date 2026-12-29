@@ -126,7 +126,7 @@ pub(crate) fn one_launch_grid(
         Axis::wave_edges(ONE_LAUNCH_WAVE_TOKENS, ONE_LAUNCH_WAVES),
     ])]);
     let (infeasible, rows) = (infeasible(&grid), enumerate(&grid));
-    BackendGrid::new(grid, &["num_tokens"], CacheKind::Cache1DLinear, &infeasible, rows)
+    BackendGrid::new(grid, &["num_tokens"], CacheKind::Cache1DLinear, infeasible, rows)
 }
 
 pub struct MhcFusedPostPreRmsNormSpec;
