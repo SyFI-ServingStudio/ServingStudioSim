@@ -3,10 +3,11 @@
 //!
 //! Each selector is a serde tagged enum (`#[serde(tag = "type")]`), the symmetric
 //! sibling of the arch selector. `barebone` / `hp_unified` are wired for
-//! `unified`; `pd_prefill` / `pd_decode` are wired for `pd`; the AFD selectors
-//! are wired for `afd`. `chunked_prefill` is the hard-capped whole-iteration
-//! lifecycle used when long prompts must be split across iterations, and
-//! `speculative` is that same lifecycle driving a target-verify decode engine.
+//! `unified`; the AFD selectors are wired for `afd`. `chunked_prefill` is the
+//! hard-capped whole-iteration lifecycle used when long prompts must be split
+//! across iterations, and `speculative` is that same lifecycle driving a
+//! target-verify decode engine; either also runs the decode pool of a `pd`
+//! deployment, whose prefill pool runs `pipeline_chunked_prefill`.
 //!
 //! `#[derive(ProviderSchema)]` emits each selector's `SCHEMA` of `(tag, params)`
 //! rows for the launcher; `schema::dump::list_params` aggregates them.
@@ -1191,6 +1192,40 @@ impl DsaCpSpec {
     }
 }
 
+/// What a pool takes as the decode side of a `pd` deployment. Flattened into
+/// the selectors a decode pool runs; any other deployment refuses them.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, ParamStruct)]
+pub struct PdDecodeSpec {
+    /// The most requests a rank decodes or pulls at once; a hand-off placed
+    /// on a rank at the cap waits in its queue (its pull does not start) until
+    /// a request leaves. Unset: only KV capacity bounds it. A
+    /// `max_num_seqs`-like admission bound, not a vLLM knob.
+    #[serde(default)]
+    pub(crate) pd_decode_rank_cap: Option<u32>,
+    /// How hand-offs wait for a rank before their pull. `rank-fifo` (default):
+    /// placed on a rank on arrival, that rank's FIFO; `rank-backfill`: the
+    /// same, but any queued hand-off that fits starts; `node-fifo`: one queue
+    /// per decode worker, the head goes to the least-active rank it fits when
+    /// one opens; `node-backfill`: one queue, each in turn to the least-active
+    /// rank it fits.
+    #[serde(default)]
+    #[param(string, choices = crate::worker::admission::HANDOFF_QUEUE_CHOICES)]
+    pub(crate) pd_handoff_queue: Option<crate::worker::admission::HandoffQueue>,
+    /// Reserve each request's context on a decode rank before its prefill
+    /// ends (see [`PdEarlyHandoff`]): `arrival`, `formation` or
+    /// `after-stage:S`. Unset: at the prefill's end. Not vLLM.
+    #[serde(default)]
+    #[param(string)]
+    pub(crate) pd_early_handoff: Option<PdEarlyHandoff>,
+    /// With `pd_early_handoff`: when the decode worker is chosen.
+    /// `reserve` (default): at the reservation; `arrival`: when the
+    /// request arrives at the prefill pool (it then waits there for the
+    /// reservation).
+    #[serde(default)]
+    #[param(string, choices = PD_DECODE_SELECT_CHOICES)]
+    pub(crate) pd_decode_select: Option<PdDecodeSelect>,
+}
+
 /// Squared-lateness ranked prefill order (`prefill_rank.rs`). Flattened into
 /// both chunked selectors; `square_lambda_per_s > 0` turns it on and replaces
 /// `pending_order`, `srpt` and the force-schedule bound. Not vLLM.
@@ -1500,6 +1535,10 @@ pub enum IterWorkerSel {
         /// Per-rank squared-lateness order; see [`SquareCostSpec`].
         #[serde(flatten)]
         square_cost: SquareCostSpec,
+        /// What the pool takes as the decode side of a `pd` deployment; see
+        /// [`PdDecodeSpec`].
+        #[serde(flatten)]
+        pd_decode: PdDecodeSpec,
     },
     /// Chunked prefill with a speculating decode engine: one verify pass per
     /// iteration submits `draft_tokens + 1` rows per resident decode, fewer for a
@@ -1599,39 +1638,10 @@ pub enum IterWorkerSel {
         /// DSA context-parallel prefill; see [`DsaCpSpec`].
         #[serde(flatten)]
         dsa_cp: DsaCpSpec,
-        /// As the decode pool of a `pd` deployment: the most requests a rank
-        /// decodes or pulls at once; a hand-off placed on a rank at the cap
-        /// waits in its queue (its pull does not start) until a request
-        /// leaves. Unset: only KV capacity bounds it. A `max_num_seqs`-like
-        /// admission bound, not a vLLM knob. Only a `pd` deployment's decode
-        /// pool reads it.
-        #[serde(default)]
-        pd_decode_rank_cap: Option<u32>,
-        /// As the decode pool of a `pd` deployment: how hand-offs wait for a
-        /// rank before their pull. `rank-fifo` (default): placed on a rank on
-        /// arrival, that rank's FIFO; `rank-backfill`: the same, but any
-        /// queued hand-off that fits starts; `node-fifo`: one queue per decode
-        /// worker, the head goes to the least-active rank it fits when one
-        /// opens; `node-backfill`: one queue, each in turn to the
-        /// least-active rank it fits. Only a `pd` deployment's decode pool
-        /// reads it.
-        #[serde(default)]
-        #[param(string, choices = crate::worker::admission::HANDOFF_QUEUE_CHOICES)]
-        pd_handoff_queue: Option<crate::worker::admission::HandoffQueue>,
-        /// As the decode pool of a `pd` deployment with a pipeline prefill:
-        /// reserve each request's context on a decode rank before its prefill
-        /// ends (see [`PdEarlyHandoff`]): `arrival`, `formation` or
-        /// `after-stage:S`. Unset: at the prefill's end. Not vLLM.
-        #[serde(default)]
-        #[param(string)]
-        pd_early_handoff: Option<PdEarlyHandoff>,
-        /// With `pd_early_handoff`: when the decode worker is chosen.
-        /// `reserve` (default): at the reservation; `arrival`: when the
-        /// request arrives at the prefill pool (it then waits there for the
-        /// reservation).
-        #[serde(default)]
-        #[param(string, choices = PD_DECODE_SELECT_CHOICES)]
-        pd_decode_select: Option<PdDecodeSelect>,
+        /// What the pool takes as the decode side of a `pd` deployment; see
+        /// [`PdDecodeSpec`].
+        #[serde(flatten)]
+        pd_decode: PdDecodeSpec,
     },
     /// Pipeline-parallel stage worker for the `pp` deployment: stage 0 admits
     /// requests and owns the pipeline's KV, later stages pull activations and
@@ -1801,46 +1811,6 @@ pub enum IterWorkerSel {
         #[param(default = 1)]
         retained_copy_pieces_per_block: u32,
     },
-    /// PD prefill half: prefills then hands off to a decode pool (no local decode).
-    PdPrefill {
-        /// GPU memory for the worker (GB; primarily KV cache budget).
-        #[param(default = 80.0)]
-        attn_gpu_memory_gb: f64,
-        /// How the arch's KV layout is charged; see [`KvAccountingSpec`].
-        #[serde(flatten)]
-        kv_accounting: KvAccountingSpec,
-        /// GPU wall/kernel time multiplier (≥ 1.0); models inter-kernel overhead
-        /// (see [`default_gpu_time_multiplier`]). cost_log stays pre-scale.
-        #[serde(default = "default_gpu_time_multiplier")]
-        #[param(default = 1.0)]
-        gpu_time_multiplier: f64,
-        /// Whether completed-session KV may reuse idle prefill-worker KV.
-        #[serde(default)]
-        #[param(string, default = "opportunistic", choices = PREFIX_CACHE_MODE_CHOICES)]
-        prefix_cache_mode: PrefixCacheMode,
-        /// Victim policy used only when retained session KV is enabled.
-        #[serde(default)]
-        #[param(string, default = "lru", choices = PREFIX_CACHE_POLICY_CHOICES)]
-        prefix_cache_policy: PrefixCachePolicy,
-        /// Optional retained-prefix ceiling (GB). None uses all dynamically
-        /// available attention KV slack.
-        #[serde(default)]
-        prefix_cache_max_gpu_memory_gb: Option<f64>,
-    },
-    /// PD decode half: admits already-prefilled requests straight into decode.
-    PdDecode {
-        /// GPU memory for the worker (GB; primarily KV cache budget).
-        #[param(default = 80.0)]
-        attn_gpu_memory_gb: f64,
-        /// How the arch's KV layout is charged; see [`KvAccountingSpec`].
-        #[serde(flatten)]
-        kv_accounting: KvAccountingSpec,
-        /// GPU wall/kernel time multiplier (≥ 1.0); models inter-kernel overhead
-        /// (see [`default_gpu_time_multiplier`]). cost_log stays pre-scale.
-        #[serde(default = "default_gpu_time_multiplier")]
-        #[param(default = 1.0)]
-        gpu_time_multiplier: f64,
-    },
 }
 
 impl IterWorkerSel {
@@ -1851,9 +1821,19 @@ impl IterWorkerSel {
             | Self::HpUnified { kv_accounting, .. }
             | Self::ChunkedPrefill { kv_accounting, .. }
             | Self::Speculative { kv_accounting, .. }
-            | Self::PipelineChunkedPrefill { kv_accounting, .. }
-            | Self::PdPrefill { kv_accounting, .. }
-            | Self::PdDecode { kv_accounting, .. } => kv_accounting.clone(),
+            | Self::PipelineChunkedPrefill { kv_accounting, .. } => kv_accounting.clone(),
+        }
+    }
+
+    /// The selector's PD decode options, when a decode pool can run it.
+    pub(crate) fn pd_decode(&self) -> Option<&PdDecodeSpec> {
+        match self {
+            Self::ChunkedPrefill { pd_decode, .. } | Self::Speculative { pd_decode, .. } => {
+                Some(pd_decode)
+            }
+            Self::Barebone { .. }
+            | Self::HpUnified { .. }
+            | Self::PipelineChunkedPrefill { .. } => None,
         }
     }
 

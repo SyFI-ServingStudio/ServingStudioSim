@@ -32,8 +32,8 @@ use crate::worker::admission::fresh_reads::{FreshReads, FreshSource, HeadPass};
 use crate::worker::admission::handoffs::{Handoff, Handoffs};
 use crate::worker::admission::placement::SessionPlacement;
 use crate::worker::admission::request_steps::{
-    choose_rank, finish_prefill, make_decode_room, prefill_budgets, queue_new_request,
-    record_admission, record_chunk, refresh_queue, LifecycleStages, RankPrompts,
+    finish_prefill, make_decode_room, prefill_budgets, queue_new_request, record_admission,
+    record_chunk, refresh_queue, LifecycleStages, RankPrompts,
 };
 use crate::worker::admission::started_order::{Admitted, FillPrefillBudget, FreshGate};
 use crate::worker::admission::{
@@ -41,7 +41,7 @@ use crate::worker::admission::{
     Deadline, PendingOrder, PendingOrderPolicy, Queued, SpeculativeDecodeCompletion, StartedOrder,
 };
 use crate::worker::config::BatchPolicy;
-use crate::worker::execution::{IterModelExecution, SpeculativeIterExecution};
+use crate::worker::execution::SpeculativeIterExecution;
 use crate::worker::iter_worker::IterWorker;
 use crate::worker::kv::KvCacheStore;
 use crate::worker::shared::context::WorkerContext;
@@ -265,7 +265,7 @@ impl<M: SpeculativeUnifiedModel> SpeculativeFlow<M> {
 
     /// Run the batch just formed; returns when it ends.
     fn run_batch(&mut self, now: Time) -> Time {
-        self.execution.build_iteration_input(
+        self.execution.build_input(
             &self.kv_store,
             &self.context.requests,
             &self.batch_plan,
@@ -613,40 +613,14 @@ pub struct PdSpeculativeDecodeWorker<M: SpeculativeUnifiedModel> {
 }
 
 impl<M: SpeculativeUnifiedModel> PdSpeculativeDecodeWorker<M> {
-    /// Place a handed-off request now, as a new one would be: the rank whose
-    /// GPUs receive the pull.
     fn accept_handoff(&mut self, handoff: Handoff) {
-        let session = self.flow.context.requests.borrow()[handoff.request]
-            .request
-            .definition
-            .session;
-        let rank = choose_rank(
+        self.handoffs.accept(
+            handoff,
             &mut self.flow.placement,
             &self.flow.prompts.ranks,
             &self.flow.kv_store,
-            session,
-            |rank| self.handoffs.waiting_on(rank),
-        );
-        self.handoffs
-            .queue(rank as u16, handoff, &self.flow.context);
-    }
-
-    /// Take the landed pulls into decode, where FCFS retraction counts them
-    /// from now, and start the pulls that fit.
-    fn advance_handoffs(&mut self, events: &mut Vec<PdDecodeEvent>, now: Time) {
-        let mut entered_decode = Vec::new();
-        self.handoffs.advance(
-            &mut self.flow.kv_store,
             &self.flow.context,
-            events,
-            &mut entered_decode,
-            now,
         );
-        if let Some(bounded) = &mut self.flow.prompts.bounded {
-            for request in entered_decode {
-                bounded.enter(request);
-            }
-        }
     }
 
     /// The batch ended: emit its tokens, then release what finished.
@@ -690,28 +664,20 @@ impl<M: SpeculativeUnifiedModel> IterWorker for PdSpeculativeDecodeWorker<M> {
                 source,
                 tokens,
                 prefill_worker,
-            } => self.accept_handoff(Handoff {
-                request: req,
-                source: Some(source),
-                context_tokens: tokens,
-                prefill_worker,
-                early: false,
-                reservable: true,
-            }),
+            } => self.accept_handoff(Handoff::at_prefill_end(req, source, tokens, prefill_worker)),
             PdDecodeMsg::EarlyHandoff {
                 req,
                 source,
                 tokens,
                 prefill_worker,
                 reservable,
-            } => self.accept_handoff(Handoff {
-                request: req,
+            } => self.accept_handoff(Handoff::early(
+                req,
                 source,
-                context_tokens: tokens,
+                tokens,
                 prefill_worker,
-                early: true,
                 reservable,
-            }),
+            )),
             // The prefill holds the context again: free the one kept for it.
             PdDecodeMsg::WritebackLanded { req, at } => self.flow.kv_store.drop_handoff(req, at),
         }
@@ -726,7 +692,13 @@ impl<M: SpeculativeUnifiedModel> IterWorker for PdSpeculativeDecodeWorker<M> {
             self.settle(events, now);
         }
         self.flow.prompts.reads.land(&mut self.flow.kv_store, now);
-        self.advance_handoffs(events, now);
+        self.handoffs.advance_into_decode(
+            &mut self.flow.kv_store,
+            &self.flow.context,
+            self.flow.prompts.bounded.as_mut(),
+            events,
+            now,
+        );
         if self.flow.form_batch(now) {
             return Some(self.flow.run_batch(now));
         }

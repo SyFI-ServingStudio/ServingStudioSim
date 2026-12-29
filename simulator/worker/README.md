@@ -38,8 +38,7 @@ different timelines and should not be hidden behind one giant FSM abstraction.
 | `chunked_prefill` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | own flow: per-rank `Deadline<PendingOrder>` queues, started prompts and reads | `UnifiedIterExecution` | `ChunkedPrefillWorker` |
 | `speculative` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | own flow (`SpeculativeFlow`): per-rank queues, started prompts and reads, the verify and running caps | `SpeculativeIterExecution` | `SpeculativeWorker` |
 | `speculative` as a `pd` decode pool (`build_pd_speculative_decode_worker`) | as `speculative` | the same flow, and `Handoffs` for the requests it takes over | `SpeculativeIterExecution` | `PdSpeculativeDecodeWorker` |
-| `pd_prefill` | `KvCacheStore` with held-KV ledger | own flow: one `PendingOrder` queue, one prompt per iteration, held until the decode pulls it | `UnifiedIterExecution` | `PdPrefillWorker` |
-| `pd_decode` | `KvCacheStore` less the reserved pull budget, no prefix tier | thin inline landed-request ingress | `UnifiedIterExecution` | `PullDecodeWorker` |
+| `chunked_prefill` as a `pd` decode pool (`build_pd_decode_worker`) | as `chunked_prefill` | the same flow, and `Handoffs` for the requests it takes over | `UnifiedIterExecution` | `PdDecodeWorker` |
 | `disagg_attn` | `KvCacheStore` | own flow: one `SessionStartOrder` queue, each request that fits KV gets a slot | `AttentionLayerExecution` | `SlotAttentionWorker` + private `AttentionSlotPipeline` |
 | `disagg_ffn` | none | none; L6 sends complete tasks | `FfnTaskExecution` | `BufferedFfnWorker` |
 | `pipeline_chunked_prefill`, stage 0 | `KvCacheStore`, one partition per attention-DP rank, sized by the most constrained stage's `KvCacheLayout`, optional host DRAM/SSD tiers; as a `pd` prefill pool, the held-KV ledger | `PipelineAdmission`: `PipelineLifecycle` (as a `pd` prefill pool, with a `PdHandoff` completion rule) and a `MicrobatchPlanner`, `PerRankQueues` or `SharedQueue` | `UnifiedIterExecution` | `PipelineHeadWorker` |
@@ -99,7 +98,7 @@ which keeps within the room it is given. Together they own:
 - strict admission and KV sampling.
 
 Workers, admissions and input builders call it directly; there is no trait in
-front of it. A PD prefill (a `pd_prefill` worker or a pipeline head) moves a
+front of it. A PD prefill (a pipeline head) moves a
 finished prompt's context from running to held with `hold`, still counted in
 capacity; `complete_handoff` releases it into the retained prefix (and, for a
 tiered store, writes it as a finished round); `drop_handoff` frees it.
@@ -238,7 +237,7 @@ Admission owns lifecycle gates, not pending membership, KV arithmetic, or model
 input. A `PendingOrderPolicy` owns the pending set and exposes one stable head
 through `peek`/`pop`.
 
-`WholePromptWorker`, `PdPrefillWorker`, `ChunkedPrefillWorker` and
+`WholePromptWorker`, `ChunkedPrefillWorker` and
 `SlotAttentionWorker` compose no admission or shell: each file is a whole flow, from a request's arrival to its
 release. They call the same functions (`admission/request_steps.rs`, `placement.rs`, `bounded_future.rs`,
 `fresh_reads.rs`) on the same `KvCacheStore`.
@@ -330,12 +329,11 @@ settle the batch that ended → form the next → run it → repeat
 and writes that loop itself. They share functions, not an interface, so a change
 to one worker's order cannot reach another's.
 
-### 2. Pull plus decode: `workers/pd_decode/`
+### 2. PD decode: `admission/handoffs.rs`
 
-`PullDecodeWorker` coordinates two timelines:
-
-- one serialized KV pull with a bounded landed/in-transit backlog;
-- one whole-iteration decode FSM.
+`PdDecodeWorker` and `PdSpeculativeDecodeWorker` are a whole-iteration worker
+with `Handoffs` beside it: the hand-offs that wait for a rank and the KV pulls
+in flight. Pulls start and land at step boundaries.
 
 A request enters the decode partition only after its prompt KV lands. Pull
 completion acks the exact prefill worker that still holds the source capacity.
@@ -344,7 +342,7 @@ the decode (vLLM's disaggregated proxy discards the prefill's output; SGLang's
 decode streams the token the prefill handed over), so its time moves there
 (`record_decode_takeover`): TTFT includes the prefill-to-decode gap, TPOT does
 not, and the prefill end stays in the stage log as the start of
-`pending:kv_pull`. Any other PD decode worker calls it at its own takeover.
+`pending:kv_pull`.
 
 ### 3. Layer-slot attention: `workers/afd_attention/`
 
@@ -469,18 +467,16 @@ helpers every KV-owning recipe shares: `resolve_kv_accounting` (layout, attentio
 shard count and worker options to `KvAccounting`), `kv_cache_store`,
 `with_host_tiers` (the config's host tiers and loading area; it rejects a
 loading area on a layout whose tiers store no recurrent state), and
-`prefill_chunk_end_quantum`. PD decode sets its pull budget aside with
-`KvAccounting::reserving`; the pipeline head resolves the most constrained
+`prefill_chunk_end_quantum`. The pipeline head resolves the most constrained
 stage's layout (`pipeline_kv_cache_layout`).
 
 Deployments and pool controllers only call those recipes:
 
 - unified → `build_whole_prompt_worker` /
   `build_chunked_prefill_worker` / `build_speculative_worker`
-- PD → `build_pd_prefill_worker` / `build_pd_decode_worker` /
-  `build_pd_speculative_decode_worker` (decode of a pipeline prefill pool);
-  a pipeline prefill pool builds `build_pipeline_head_worker` /
-  `build_pipeline_stage_worker` with `pd_handoff` set
+- PD prefill → `build_pipeline_head_worker` / `build_pipeline_stage_worker`
+  with `pd_handoff` set
+- PD decode → `build_pd_decode_worker` / `build_pd_speculative_decode_worker`
 - AFD attention → `build_afd_attention_worker`
 - AFD FFN → `build_afd_ffn_worker`
 - PP → `build_pipeline_head_worker` / `build_pipeline_stage_worker`

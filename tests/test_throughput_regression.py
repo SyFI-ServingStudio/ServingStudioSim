@@ -87,7 +87,8 @@ pools:
           model_config: model/config/llama3_8b.json
           tp_size: 1
         worker:
-          type: pd_prefill
+          type: pipeline_chunked_prefill
+          max_batch_tokens: 8192
   decode:
     groups:
       - gpu: "NVIDIA H200"
@@ -97,7 +98,9 @@ pools:
           model_config: model/config/llama3_8b.json
           tp_size: 1
         worker:
-          type: pd_decode
+          type: chunked_prefill
+          max_batch_tokens: 8192
+          batch_policy: mix
 """
 
 # Only `gpu` is a hard gate: the launcher (invoked below) builds the release

@@ -74,12 +74,12 @@ pools:
     groups:
       - replicas: 1
         arch: {preset: dense, tp_size: 1}
-        worker: {type: pd_prefill}
+        worker: {type: pipeline_chunked_prefill, max_batch_tokens: 8192}
   decode:
     groups:
       - replicas: ${decode_replicas}
         arch: {preset: dense, tp_size: 2}
-        worker: {type: pd_decode}
+        worker: {type: chunked_prefill, max_batch_tokens: 8192, batch_policy: mix}
 sweep:
   decode_replicas: [1, 2]
 """

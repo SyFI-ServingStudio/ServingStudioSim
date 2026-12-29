@@ -304,7 +304,7 @@ mod tests {
         let unified = format!("deployment: unified\npools:\n{}", pool("main", SPECULATIVE));
         let pd = format!(
             "deployment: pd\npools:\n{}{}",
-            pool("prefill", "{type: pd_prefill, attn_gpu_memory_gb: 80.0}"),
+            pool("prefill", "{type: pipeline_chunked_prefill, attn_gpu_memory_gb: 80.0, max_batch_tokens: 8192}"),
             pool("decode", SPECULATIVE),
         );
         let standard = trace(dir.path(), &[], "a,8,4,0.0\n");

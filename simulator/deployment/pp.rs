@@ -166,8 +166,8 @@ pub(super) struct BuiltPipeline {
     pub(super) back_probe: Option<BackProbe>,
 }
 
-/// Build the pipeline-parallel stage models of `arch`. Fails for an arch with
-/// no pipeline-parallel stage model.
+/// Build the stage models of `arch`; one with no pipeline-parallel form is a
+/// single stage.
 pub(super) fn build_pipeline(
     arch: &IterArchSel,
     gpu_name: &str,

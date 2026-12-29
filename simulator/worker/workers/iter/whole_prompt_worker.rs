@@ -18,7 +18,7 @@ use crate::worker::admission::{
     advance_one_token, prefill_fits_budget, EnqueueSequence, LoadBalance, PendingOrder,
     PendingOrderPolicy,
 };
-use crate::worker::execution::{IterModelExecution, UnifiedIterExecution};
+use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::iter_worker::IterWorker;
 use crate::worker::kv::KvCacheStore;
 use crate::worker::shared::context::WorkerContext;
@@ -117,12 +117,8 @@ impl<M: IterwiseUnifiedModel> WholePromptWorker<M> {
 
     /// Run the batch just formed; returns when it ends.
     fn run_batch(&mut self, now: Time) -> Time {
-        self.execution.build_iteration_input(
-            &self.kv_store,
-            &self.context.requests,
-            &self.batch_plan,
-            &mut self.input,
-        );
+        self.execution
+            .build_input(&self.kv_store, &self.batch_plan, &mut self.input);
         now + self
             .execution
             .evaluate_iteration(&self.input, self.iterations, now)
@@ -617,12 +613,9 @@ mod tests {
         let mut batch_plan = IterBatchPlan::default();
         batch_plan.reset_decode_participation(3, true);
         let mut input = Default::default();
-        worker.execution.build_iteration_input(
-            &worker.kv_store,
-            &worker.context.requests,
-            &batch_plan,
-            &mut input,
-        );
+        worker
+            .execution
+            .build_input(&worker.kv_store, &batch_plan, &mut input);
         assert_eq!(input.groups.len(), 3);
     }
 

@@ -572,27 +572,6 @@ impl ActiveKv {
         self.ledger.take_prefill_context(request)
     }
 
-    /// [`Self::release`] of a request wherever it is, also when this
-    /// iteration scheduled its prefill; returns where it was placed (`None`:
-    /// nowhere) and its prefill context.
-    pub(super) fn release_placed(
-        &mut self,
-        request: RequestId,
-    ) -> (Option<PartitionId>, Option<ResolvedPrefillContext>) {
-        self.ledger.clear_cp_copy(request);
-        let placed = self.ledger.forget_placement(request);
-        if let Some(partition) = placed {
-            let state = &mut self.partitions[partition as usize];
-            state.release_decode(request);
-            state.remove_prefill_admit(request);
-            self.ledger.forget_promise(request);
-        } else {
-            self.ledger.take_held(request);
-        }
-        self.ledger.forget_chunked_prefill(request);
-        (placed, self.ledger.take_prefill_context(request))
-    }
-
     pub(super) fn request_kv_weight(&self, request: RequestId) -> u64 {
         self.ledger
             .promised_charge(request)

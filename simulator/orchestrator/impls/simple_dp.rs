@@ -174,7 +174,7 @@ impl<W: IterWorker> SimpleDpPoolController<W> {
     /// pass; the worker already stamps its id so the pool needs no per-worker
     /// attribution loop. The sink type is `Vec<W::Event>` so each pool gets its
     /// own role-specific event stream (a barebone pool's sink takes
-    /// `WorkerEventCommon`, a PD prefill pool's sink takes `PdPrefillEvent`,
+    /// `WorkerEventCommon`, a PD decode pool's sink takes `PdDecodeEvent`,
     /// etc.).
     pub fn tick_collect(&mut self, now: Time, events: &mut Vec<W::Event>) {
         debug_assert_eq!(self.worker_wakeup_times.len(), self.workers.len());

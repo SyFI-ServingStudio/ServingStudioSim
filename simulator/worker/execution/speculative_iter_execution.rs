@@ -31,7 +31,6 @@ use contract::{
 };
 use crate::worker::admission::speculative_accepted_length;
 use crate::worker::cost_buffers::CostBuffers;
-use crate::worker::execution::IterModelExecution;
 use crate::worker::types::IterBatchPlan;
 
 use super::dsa_cp_split::{contiguous_segments, water_fill_shares};
@@ -98,7 +97,7 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
         self
     }
 
-    fn build_input(
+    pub(crate) fn build_input(
         &self,
         kv_store: &KvCacheStore,
         requests: &SharedRequests,
@@ -310,27 +309,6 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
     ) -> Time {
         self.cost
             .run_speculative_iter(self.model.as_ref(), input, iteration, now)
-    }
-}
-
-impl<M> IterModelExecution for SpeculativeIterExecution<M>
-where
-    M: SpeculativeUnifiedModel,
-{
-    type Input = SpeculativeArchInput;
-
-    fn build_iteration_input(
-        &self,
-        kv_store: &KvCacheStore,
-        requests: &SharedRequests,
-        batch_plan: &IterBatchPlan,
-        out: &mut Self::Input,
-    ) {
-        self.build_input(kv_store, requests, batch_plan, out);
-    }
-
-    fn evaluate_iteration(&mut self, input: &Self::Input, iteration: u64, now: Time) -> Time {
-        SpeculativeIterExecution::evaluate_iteration(self, input, iteration, now)
     }
 }
 

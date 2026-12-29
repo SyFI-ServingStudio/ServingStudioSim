@@ -31,6 +31,9 @@
 use std::collections::{HashMap, VecDeque};
 
 use common::{PdStage, RequestId, Time, WorkerId};
+use crate::worker::admission::bounded_future::BoundedFuture;
+use crate::worker::admission::placement::SessionPlacement;
+use crate::worker::admission::request_steps::{choose_rank, RankPrompts};
 use crate::worker::gpu_cluster::{KvSource, SharedGpuCluster, TransferId};
 use crate::worker::kv::{KvCacheStore, KvFootprint, SharedKvAccounting};
 use crate::worker::shared::advance_scope::PartitionId;
@@ -56,6 +59,43 @@ pub struct Handoff {
     /// The reservation may be made (an early hand-off before its trigger
     /// waits in the queue without reserving).
     pub(in crate::worker) reservable: bool,
+}
+
+impl Handoff {
+    /// The hand-off at the prefill's end.
+    pub(in crate::worker) fn at_prefill_end(
+        request: RequestId,
+        source: KvSource,
+        context_tokens: u64,
+        prefill_worker: WorkerId,
+    ) -> Self {
+        Self {
+            request,
+            source: Some(source),
+            context_tokens,
+            prefill_worker,
+            early: false,
+            reservable: true,
+        }
+    }
+
+    /// A hand-off while the prefill still runs (`pd_early_handoff`).
+    pub(in crate::worker) fn early(
+        request: RequestId,
+        source: Option<KvSource>,
+        context_tokens: u64,
+        prefill_worker: WorkerId,
+        reservable: bool,
+    ) -> Self {
+        Self {
+            request,
+            source,
+            context_tokens,
+            prefill_worker,
+            early: true,
+            reservable,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -296,6 +336,45 @@ impl Handoffs {
         let context_tokens =
             u32::try_from(handoff.context_tokens).expect("handed-off context exceeds u32 tokens");
         kv_store.footprint(handoff.request, context_tokens, remaining)
+    }
+
+    /// Place a handed-off request now, as a new one would be: the rank whose
+    /// GPUs receive the pull.
+    pub(in crate::worker) fn accept(
+        &mut self,
+        handoff: Handoff,
+        placement: &mut SessionPlacement,
+        ranks: &[RankPrompts],
+        kv_store: &KvCacheStore,
+        context: &WorkerContext,
+    ) {
+        let session = context.requests.borrow()[handoff.request]
+            .request
+            .definition
+            .session;
+        let rank = choose_rank(placement, ranks, kv_store, session, |rank| {
+            self.waiting_on(rank)
+        });
+        self.queue(rank as u16, handoff, context);
+    }
+
+    /// [`Self::advance`], and FCFS retraction counts the requests that enter
+    /// decode from now.
+    pub(in crate::worker) fn advance_into_decode(
+        &mut self,
+        kv_store: &mut KvCacheStore,
+        context: &WorkerContext,
+        bounded: Option<&mut BoundedFuture>,
+        events: &mut Vec<PdDecodeEvent>,
+        now: Time,
+    ) {
+        let mut entered = Vec::new();
+        self.advance(kv_store, context, events, &mut entered, now);
+        if let Some(bounded) = bounded {
+            for request in entered {
+                bounded.enter(request);
+            }
+        }
     }
 
     /// Whether `partition` is below the rank cap (`pd_decode_rank_cap`).

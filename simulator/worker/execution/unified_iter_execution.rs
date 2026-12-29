@@ -7,12 +7,9 @@
 use crate::worker::kv::KvCacheStore;
 use std::sync::Arc;
 
-use common::{SharedRequests, Time};
-use contract::{
-    ArchGroupInput, IterwiseUnifiedModel, PrefixRedistribution, UnifiedArchInput,
-};
+use common::Time;
+use contract::{ArchGroupInput, IterwiseUnifiedModel, PrefixRedistribution, UnifiedArchInput};
 use crate::worker::cost_buffers::CostBuffers;
-use crate::worker::execution::IterModelExecution;
 use crate::worker::types::IterBatchPlan;
 
 pub struct UnifiedIterExecution<M: IterwiseUnifiedModel> {
@@ -25,10 +22,9 @@ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
         Self { model, cost }
     }
 
-    fn build_input(
+    pub(crate) fn build_input(
         &self,
         kv_store: &KvCacheStore,
-        _requests: &SharedRequests,
         batch_plan: &IterBatchPlan,
         out: &mut UnifiedArchInput,
     ) {
@@ -97,26 +93,5 @@ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
     /// the size the microbatch carries.
     pub(crate) fn stage_send_bytes(&self, input: &UnifiedArchInput) -> Option<u64> {
         self.model.pipeline_send_bytes(input)
-    }
-}
-
-impl<M> IterModelExecution for UnifiedIterExecution<M>
-where
-    M: IterwiseUnifiedModel,
-{
-    type Input = UnifiedArchInput;
-
-    fn build_iteration_input(
-        &self,
-        kv_store: &KvCacheStore,
-        requests: &SharedRequests,
-        batch_plan: &IterBatchPlan,
-        out: &mut Self::Input,
-    ) {
-        self.build_input(kv_store, requests, batch_plan, out);
-    }
-
-    fn evaluate_iteration(&mut self, input: &Self::Input, iteration: u64, now: Time) -> Time {
-        UnifiedIterExecution::evaluate_iteration(self, input, iteration, now)
     }
 }

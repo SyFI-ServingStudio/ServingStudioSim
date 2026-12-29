@@ -28,6 +28,7 @@ use crate::worker::admission::back_batching::BackBatching;
 use crate::worker::admission::bounded_future::{footprint_if_fits, BoundedFuture};
 use crate::worker::admission::external_decode::ExternalDecode;
 use crate::worker::admission::fresh_reads::{FreshReads, FreshSource, HeadPass};
+use crate::worker::admission::handoffs::{Handoff, Handoffs};
 use crate::worker::admission::placement::SessionPlacement;
 use crate::worker::admission::request_steps::{
     finish_prefill, make_decode_room, starts_left, prefill_budgets, queue_new_request,
@@ -39,13 +40,13 @@ use crate::worker::admission::{
     MicrobatchBudget, Deadline, PendingOrder, PendingOrderPolicy, Queued, StartedOrder,
 };
 use crate::worker::config::BatchPolicy;
-use crate::worker::execution::{IterModelExecution, UnifiedIterExecution};
+use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::iter_worker::IterWorker;
 use crate::worker::kv::KvCacheStore;
 use crate::worker::shared::context::WorkerContext;
-use crate::worker::types::{IterBatchPlan, WorkerEventCommon, WorkerMsgCommon, WorkerStatus};
-
-const STAGES: LifecycleStages = LifecycleStages::UNIFIED;
+use crate::worker::types::{
+    IterBatchPlan, PdDecodeEvent, PdDecodeMsg, WorkerEventCommon, WorkerMsgCommon, WorkerStatus,
+};
 
 /// Every prompt that waits or still prefills, and what decides its next chunk.
 pub(super) struct Prompts {
@@ -66,6 +67,7 @@ pub(super) struct Prompts {
     /// The most requests one rank runs at once
     /// (`IterwiseUnifiedModel::max_running_requests`).
     pub(super) max_running_requests: Option<u32>,
+    pub(super) stages: LifecycleStages,
     /// The admitted requests still prefilling, and whether each reprocesses a
     /// retracted one.
     pub(super) prefilling: IdMap<RequestId, bool>,
@@ -92,7 +94,8 @@ pub struct ChunkedPrefillWorker<M: IterwiseUnifiedModel> {
 
 impl<M: IterwiseUnifiedModel> ChunkedPrefillWorker<M> {
     /// Place a new request on a rank and let it wait there.
-    fn accept(&mut self, request: RequestId) {
+    /// `waiting_elsewhere`: a rank's requests that wait outside its queue.
+    fn accept(&mut self, request: RequestId, waiting_elsewhere: impl Fn(usize) -> u32) {
         if let Some(external_decode) = &mut self.external_decode {
             let record = &mut self.context.requests.borrow_mut()[request];
             external_decode.accept(request, &mut record.request.definition);
@@ -104,8 +107,8 @@ impl<M: IterwiseUnifiedModel> ChunkedPrefillWorker<M> {
             &self.kv_store,
             &self.context,
             request,
-            STAGES,
-            |_| 0,
+            self.prompts.stages,
+            waiting_elsewhere,
         );
     }
 
@@ -175,19 +178,15 @@ impl<M: IterwiseUnifiedModel> ChunkedPrefillWorker<M> {
             &mut self.kv_store,
             &self.context,
             1,
-            STAGES,
+            self.prompts.stages,
             now,
         )
     }
 
     /// Run the batch just formed; returns when it ends.
     fn run_batch(&mut self, now: Time) -> Time {
-        self.execution.build_iteration_input(
-            &self.kv_store,
-            &self.context.requests,
-            &self.batch_plan,
-            &mut self.input,
-        );
+        self.execution
+            .build_input(&self.kv_store, &self.batch_plan, &mut self.input);
         now + self
             .execution
             .evaluate_iteration(&self.input, self.iterations, now)
@@ -196,33 +195,13 @@ impl<M: IterwiseUnifiedModel> ChunkedPrefillWorker<M> {
     /// The batch ended: emit its tokens, then release what finished.
     pub(super) fn settle(&mut self, events: &mut Vec<WorkerEventCommon>, now: Time) {
         for rank in 0..self.kv_store.num_partitions() as u16 {
-            let mut finished = Vec::new();
-            if self.batch_plan.partition_runs_decode(rank) {
-                advance_one_token(
-                    &mut self.kv_store,
-                    rank,
-                    &self.context,
-                    &mut finished,
-                    STAGES.done,
-                    now,
-                );
-            }
-            for (request, reprocessed) in self.settle_chunks(rank) {
-                let complete = finish_prefill(
-                    &mut self.kv_store,
-                    &self.context,
-                    request,
-                    rank,
-                    reprocessed,
-                    STAGES,
-                    now,
-                );
-                if complete {
-                    finished.push(request);
+            for request in self.settle_rank(rank, now) {
+                match &mut self.external_decode {
+                    Some(external_decode) => {
+                        external_decode.release(&mut self.kv_store, request, rank, now)
+                    }
+                    None => self.kv_store.release_retaining_prefix(request, rank, now),
                 }
-            }
-            for request in finished {
-                self.release(request, rank, now);
                 events.push(WorkerEventCommon::RequestComplete {
                     worker: self.context.id,
                     req: request,
@@ -233,6 +212,43 @@ impl<M: IterwiseUnifiedModel> ChunkedPrefillWorker<M> {
                 external_decode.hand_back(&mut self.kv_store, rank, now);
             }
         }
+    }
+
+    /// Emit `rank`'s tokens of the batch that ended. Returns the requests that
+    /// finished, whose KV the caller releases.
+    fn settle_rank(&mut self, rank: u16, now: Time) -> Vec<RequestId> {
+        let stages = self.prompts.stages;
+        let mut finished = Vec::new();
+        if self.batch_plan.partition_runs_decode(rank) {
+            advance_one_token(
+                &mut self.kv_store,
+                rank,
+                &self.context,
+                &mut finished,
+                stages.done,
+                now,
+            );
+        }
+        for (request, reprocessed) in self.settle_chunks(rank) {
+            let complete = finish_prefill(
+                &mut self.kv_store,
+                &self.context,
+                request,
+                rank,
+                reprocessed,
+                stages,
+                now,
+            );
+            if complete {
+                finished.push(request);
+            }
+        }
+        if let Some(bounded) = &mut self.prompts.bounded {
+            for &request in &finished {
+                bounded.leave(request);
+            }
+        }
+        finished
     }
 
     /// Account `rank`'s chunks. Returns the prompts that emit their first
@@ -274,15 +290,26 @@ impl<M: IterwiseUnifiedModel> ChunkedPrefillWorker<M> {
         done
     }
 
-    fn release(&mut self, request: RequestId, rank: u16, now: Time) {
-        if let Some(bounded) = &mut self.prompts.bounded {
-            bounded.leave(request);
+    /// When to look again after nothing could run.
+    fn idle_until(&self, status: WorkerStatus, now: Time) -> Option<Time> {
+        // A request whose host-tier read runs can do nothing before it lands.
+        if status.active_requests > 0
+            || status.queued_requests > self.prompts.reads.reading() as u32
+        {
+            Some(now)
+        } else {
+            self.kv_store.next_tier_landing()
         }
-        match &mut self.external_decode {
-            Some(external_decode) => {
-                external_decode.release(&mut self.kv_store, request, rank, now)
-            }
-            None => self.kv_store.release_retaining_prefix(request, rank, now),
+    }
+
+    /// `waiting_elsewhere`: requests that wait outside the queues.
+    fn status_with(&self, waiting_elsewhere: u32) -> WorkerStatus {
+        let queued: usize = self.prompts.ranks.iter().map(|p| p.queue.len()).sum();
+        WorkerStatus {
+            queued_requests: (queued + self.prompts.reads.len()) as u32 + waiting_elsewhere,
+            active_requests: (0..self.kv_store.num_partitions() as u16)
+                .map(|rank| self.kv_store.status_active(rank))
+                .sum(),
         }
     }
 
@@ -300,7 +327,7 @@ impl<M: IterwiseUnifiedModel> IterWorker for ChunkedPrefillWorker<M> {
     }
 
     fn enqueue(&mut self, WorkerMsgCommon::Request(request): WorkerMsgCommon) {
-        self.accept(request);
+        self.accept(request, |_| 0);
     }
 
     fn tick(&mut self, now: Time, events: &mut Vec<WorkerEventCommon>) -> Option<Time> {
@@ -315,25 +342,11 @@ impl<M: IterwiseUnifiedModel> IterWorker for ChunkedPrefillWorker<M> {
             self.compute_end = Some(self.run_batch(now));
             return self.compute_end;
         }
-        // A request whose host-tier read runs can do nothing before it lands.
-        let status = self.status();
-        if status.active_requests > 0
-            || status.queued_requests > self.prompts.reads.reading() as u32
-        {
-            Some(now)
-        } else {
-            self.kv_store.next_tier_landing()
-        }
+        self.idle_until(self.status(), now)
     }
 
     fn status(&self) -> WorkerStatus {
-        let queued: usize = self.prompts.ranks.iter().map(|p| p.queue.len()).sum();
-        WorkerStatus {
-            queued_requests: (queued + self.prompts.reads.len()) as u32,
-            active_requests: (0..self.kv_store.num_partitions() as u16)
-                .map(|rank| self.kv_store.status_active(rank))
-                .sum(),
-        }
+        self.status_with(0)
     }
 
     fn retained_prefix_tokens(&self, session_input: SessionInput) -> u32 {
@@ -436,7 +449,7 @@ impl FillPrefillBudget for Prompts {
                 footprint,
                 now,
             );
-            record_admission(context, candidate, resolved, STAGES, now);
+            record_admission(context, candidate, resolved, self.stages, now);
             let before = self
                 .prefilling
                 .insert(candidate.request_id, candidate.retracted);
@@ -473,6 +486,118 @@ impl FillPrefillBudget for Prompts {
             kv_store.schedule_prefill_chunk(candidate.request_id, rank, tokens);
         }
         (tokens, tokens)
+    }
+}
+
+/// A PD decode instance of the same engine: a prefill instance hands it
+/// requests with their KV ([`Handoffs`]), each placed on a rank as a new
+/// request is, pulled into that rank and entered into decode. A request sent
+/// here directly, or retracted from decode, prefills here.
+pub struct PdDecodeWorker<M: IterwiseUnifiedModel> {
+    pub(super) engine: ChunkedPrefillWorker<M>,
+    pub(super) handoffs: Handoffs,
+}
+
+impl<M: IterwiseUnifiedModel> PdDecodeWorker<M> {
+    fn accept_handoff(&mut self, handoff: Handoff) {
+        self.handoffs.accept(
+            handoff,
+            &mut self.engine.placement,
+            &self.engine.prompts.ranks,
+            &self.engine.kv_store,
+            &self.engine.context,
+        );
+    }
+
+    /// The batch ended: emit its tokens, then release what finished.
+    fn settle(&mut self, events: &mut Vec<PdDecodeEvent>, now: Time) {
+        for rank in 0..self.engine.kv_store.num_partitions() as u16 {
+            for request in self.engine.settle_rank(rank, now) {
+                self.handoffs.release(
+                    &mut self.engine.kv_store,
+                    &self.engine.context,
+                    request,
+                    rank,
+                    events,
+                    now,
+                );
+                events.push(PdDecodeEvent::RequestComplete {
+                    worker: self.engine.context.id,
+                    req: request,
+                });
+            }
+            self.engine.kv_store.sample_submit(rank, now);
+        }
+    }
+}
+
+impl<M: IterwiseUnifiedModel> IterWorker for PdDecodeWorker<M> {
+    type Msg = PdDecodeMsg;
+    type Event = PdDecodeEvent;
+
+    fn id(&self) -> WorkerId {
+        self.engine.context.id
+    }
+
+    fn enqueue(&mut self, msg: PdDecodeMsg) {
+        match msg {
+            PdDecodeMsg::Request(request) => {
+                let handoffs = &self.handoffs;
+                self.engine
+                    .accept(request, |rank| handoffs.waiting_on(rank));
+            }
+            PdDecodeMsg::Handoff {
+                req,
+                source,
+                tokens,
+                prefill_worker,
+            } => self.accept_handoff(Handoff::at_prefill_end(req, source, tokens, prefill_worker)),
+            PdDecodeMsg::EarlyHandoff {
+                req,
+                source,
+                tokens,
+                prefill_worker,
+                reservable,
+            } => self.accept_handoff(Handoff::early(
+                req,
+                source,
+                tokens,
+                prefill_worker,
+                reservable,
+            )),
+            // The prefill holds the context again: free the one kept for it.
+            PdDecodeMsg::WritebackLanded { req, at } => self.engine.kv_store.drop_handoff(req, at),
+        }
+    }
+
+    fn tick(&mut self, now: Time, events: &mut Vec<PdDecodeEvent>) -> Option<Time> {
+        if let Some(end) = self.engine.compute_end {
+            if now < end {
+                return Some(end);
+            }
+            self.engine.compute_end = None;
+            self.settle(events, now);
+        }
+        self.handoffs.advance_into_decode(
+            &mut self.engine.kv_store,
+            &self.engine.context,
+            self.engine.prompts.bounded.as_mut(),
+            events,
+            now,
+        );
+        if self.engine.form_batch(now) {
+            self.engine.compute_end = Some(self.engine.run_batch(now));
+            return self.engine.compute_end;
+        }
+        self.engine.idle_until(self.status(), now)
+    }
+
+    fn status(&self) -> WorkerStatus {
+        self.engine.status_with(self.handoffs.waiting())
+    }
+
+    fn retained_prefix_tokens(&self, session_input: SessionInput) -> u32 {
+        self.engine.kv_store.retained_prefix_tokens(session_input)
     }
 }
 
@@ -542,12 +667,9 @@ mod tests {
 
         assert!(worker.form_batch(Time::ZERO));
         let mut first_input = Default::default();
-        worker.execution.build_iteration_input(
-            &worker.kv_store,
-            &worker.context.requests,
-            &worker.batch_plan,
-            &mut first_input,
-        );
+        worker
+            .execution
+            .build_input(&worker.kv_store, &worker.batch_plan, &mut first_input);
         assert_eq!(first_input.groups[0].prefill_chunk_pairs, [(0, 8_192)]);
         worker.settle(&mut Vec::new(), Time::from_ms(1.0));
         assert_eq!(
@@ -563,12 +685,9 @@ mod tests {
 
         assert!(worker.form_batch(Time::from_ms(1.0)));
         let mut second_input = Default::default();
-        worker.execution.build_iteration_input(
-            &worker.kv_store,
-            &worker.context.requests,
-            &worker.batch_plan,
-            &mut second_input,
-        );
+        worker
+            .execution
+            .build_input(&worker.kv_store, &worker.batch_plan, &mut second_input);
         assert_eq!(second_input.groups[0].prefill_chunk_pairs, [(8_192, 8_192)]);
         worker.settle(&mut Vec::new(), Time::from_ms(2.0));
         assert_eq!(
@@ -614,12 +733,9 @@ mod tests {
     ) -> Vec<Vec<(u32, u32)>> {
         assert!(worker.form_batch(now));
         let mut input: contract::UnifiedArchInput = Default::default();
-        worker.execution.build_iteration_input(
-            &worker.kv_store,
-            &worker.context.requests,
-            &worker.batch_plan,
-            &mut input,
-        );
+        worker
+            .execution
+            .build_input(&worker.kv_store, &worker.batch_plan, &mut input);
         input
             .groups
             .into_iter()
@@ -898,12 +1014,9 @@ mod tests {
         for step in 0..2 {
             assert!(worker.form_batch(Time::from_ms(step as f64)));
             let mut input = Default::default();
-            worker.execution.build_iteration_input(
-                &worker.kv_store,
-                &worker.context.requests,
-                &worker.batch_plan,
-                &mut input,
-            );
+            worker
+                .execution
+                .build_input(&worker.kv_store, &worker.batch_plan, &mut input);
             chunk_pairs.extend(input.groups[0].prefill_chunk_pairs.iter().copied());
             worker.settle(&mut Vec::new(), Time::from_ms(step as f64 + 1.0));
         }
@@ -975,12 +1088,9 @@ mod tests {
     ) -> Vec<(u32, u32)> {
         assert!(worker.form_batch(now));
         let mut input: contract::UnifiedArchInput = Default::default();
-        worker.execution.build_iteration_input(
-            &worker.kv_store,
-            &worker.context.requests,
-            &worker.batch_plan,
-            &mut input,
-        );
+        worker
+            .execution
+            .build_input(&worker.kv_store, &worker.batch_plan, &mut input);
         worker.settle(&mut Vec::new(), now);
         input.groups[0].prefill_chunk_pairs.clone()
     }
@@ -1101,12 +1211,9 @@ mod tests {
     ) -> contract::UnifiedArchInput {
         assert!(worker.form_batch(now));
         let mut input = Default::default();
-        worker.execution.build_iteration_input(
-            &worker.kv_store,
-            &worker.context.requests,
-            &worker.batch_plan,
-            &mut input,
-        );
+        worker
+            .execution
+            .build_input(&worker.kv_store, &worker.batch_plan, &mut input);
         input
     }
 

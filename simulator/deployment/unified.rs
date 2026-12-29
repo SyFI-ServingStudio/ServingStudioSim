@@ -36,7 +36,7 @@ use crate::orchestrator::{
 };
 use kernel::PerfApiBridge;
 use crate::arch_selector::programs;
-use crate::worker::config::PrefixTierSpec;
+use crate::worker::config::{PdDecodeSpec, PrefixTierSpec};
 use crate::worker::{
     build_chunked_prefill_worker, build_speculative_worker, build_whole_prompt_worker,
     resolve_prefix_cache_config, BatchPolicy, DpPlacement, IterWorker, IterWorkerSel,
@@ -290,6 +290,14 @@ pub(super) fn colocated_worker_config(
     max_model_len: Option<u32>,
     io: &crate::deployment::config::IoSpec,
 ) -> anyhow::Result<WorkerConfig> {
+    ensure!(
+        owner == "pd decode"
+            || worker
+                .pd_decode()
+                .is_none_or(|options| *options == PdDecodeSpec::default()),
+        "{owner}: pd_decode_rank_cap, pd_handoff_queue, pd_early_handoff and \
+         pd_decode_select apply to a pd deployment's decode pool"
+    );
     // L5 worker env: `attn_kv_bytes` sizes the worker's KV partitions, and
     // `log_output_token_times` controls request_slo detail logging. The
     // worker *type* is matched against the arch in the arms below.
@@ -304,23 +312,6 @@ pub(super) fn colocated_worker_config(
         batch_policy,
         kv_admission,
     ) = match worker {
-        IterWorkerSel::Speculative {
-            pd_decode_rank_cap,
-            pd_handoff_queue,
-            pd_early_handoff,
-            pd_decode_select,
-            ..
-        } if owner != "pd decode"
-            && (pd_decode_rank_cap.is_some()
-                || pd_handoff_queue.is_some()
-                || pd_early_handoff.is_some()
-                || pd_decode_select.is_some()) =>
-        {
-            bail!(
-                "{owner}: pd_decode_rank_cap, pd_handoff_queue, pd_early_handoff and \
-                 pd_decode_select apply to a pd deployment's decode pool"
-            )
-        }
         IterWorkerSel::Barebone {
             attn_gpu_memory_gb,
             gpu_time_multiplier,
@@ -394,9 +385,6 @@ pub(super) fn colocated_worker_config(
             *batch_policy,
             kv_admission.resolve()?,
         ),
-        IterWorkerSel::PdPrefill { .. } | IterWorkerSel::PdDecode { .. } => {
-            bail!("unified: pd_prefill / pd_decode workers belong to the `pd` deployment")
-        }
         IterWorkerSel::PipelineChunkedPrefill { .. } => {
             bail!("unified: the pipeline_chunked_prefill worker belongs to the `pp` deployment")
         }
@@ -502,9 +490,8 @@ fn apply_rank_tiers(
     Ok(())
 }
 
-/// Prefill-iteration multiplier of any co-located selector. The PD selectors do
-/// not carry it: every PD prefill iteration schedules prefill and no PD decode
-/// iteration does, so `gpu_time_multiplier` already expresses either stage.
+/// Prefill-iteration multiplier of any co-located selector. The pipeline one does
+/// not carry it.
 fn prefill_gpu_time_multiplier(worker: &IterWorkerSel) -> anyhow::Result<Option<f64>> {
     let multiplier = match worker {
         IterWorkerSel::Barebone {
@@ -523,9 +510,7 @@ fn prefill_gpu_time_multiplier(worker: &IterWorkerSel) -> anyhow::Result<Option<
             prefill_gpu_time_multiplier,
             ..
         } => *prefill_gpu_time_multiplier,
-        IterWorkerSel::PdPrefill { .. }
-        | IterWorkerSel::PdDecode { .. }
-        | IterWorkerSel::PipelineChunkedPrefill { .. } => None,
+        IterWorkerSel::PipelineChunkedPrefill { .. } => None,
     };
     if let Some(multiplier) = multiplier {
         ensure!(
@@ -700,6 +685,7 @@ mod tests {
             external_decode: false,
             state_retention: Default::default(),
             prefix_tiers: Default::default(),
+            pd_decode: Default::default(),
             square_cost: Default::default(),
         }
     }
@@ -795,18 +781,6 @@ mod tests {
             .to_string();
         assert!(error.contains("DP-attention/MoE arch requires worker `hp_unified`"));
         assert!(error.contains("Barebone"));
-
-        let pd_prefill = IterWorkerSel::PdPrefill {
-            attn_gpu_memory_gb: 80.0,
-            gpu_time_multiplier: 1.0,
-            prefix_cache_mode: crate::worker::PrefixCacheMode::Opportunistic,
-            prefix_cache_policy: crate::worker::PrefixCachePolicy::Lru,
-            prefix_cache_max_gpu_memory_gb: None,
-            kv_accounting: Default::default(),
-        };
-        let error = ensure_hp_unified(&pd_prefill).unwrap_err().to_string();
-        assert!(error.contains("worker `hp_unified`"));
-        assert!(error.contains("PdPrefill"));
     }
 
     #[test]
@@ -888,10 +862,7 @@ pools:
             prefix_tiers: Default::default(),
             square_cost: Default::default(),
             dsa_cp: Default::default(),
-            pd_decode_rank_cap: None,
-            pd_handoff_queue: None,
-            pd_early_handoff: None,
-            pd_decode_select: None,
+            pd_decode: Default::default(),
             external_decode: false,
         }
     }
@@ -977,13 +948,10 @@ pools:
     #[test]
     fn a_colocated_speculative_pool_refuses_the_pd_decode_rank_cap() {
         let mut worker = speculative_worker(3);
-        let IterWorkerSel::Speculative {
-            pd_decode_rank_cap, ..
-        } = &mut worker
-        else {
+        let IterWorkerSel::Speculative { pd_decode, .. } = &mut worker else {
             unreachable!()
         };
-        *pd_decode_rank_cap = Some(8);
+        pd_decode.pd_decode_rank_cap = Some(8);
         let io: crate::deployment::config::IoSpec = serde_yaml::from_str(
             "{ log_dir: logs, log_level: info, quiet: true, force_cache_build: false, \
                  log_output_token_times: false }",

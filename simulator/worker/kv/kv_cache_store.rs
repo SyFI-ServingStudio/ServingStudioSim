@@ -568,6 +568,7 @@ impl KvCacheStore {
 }
 
 impl KvCacheStore {
+    #[cfg(test)]
     pub(crate) fn without_prefix_cache(
         num_partitions: usize,
         accounting: SharedKvAccounting,
@@ -878,19 +879,6 @@ impl KvCacheStore {
         let decoded = self.active.partition(partition).decode_current_kv(request);
         let context = self.active.release(request, partition);
         self.retained.take_round(partition, context, decoded)
-    }
-
-    /// Cancellation keeps the `swap_remove` behavior for a request still in
-    /// `prefill_admits`. A resident decode releases the charge it holds, so
-    /// the caller's `current_kv` is not needed.
-    pub(crate) fn release_external(
-        &mut self,
-        request: RequestId,
-        _current_kv: u64,
-    ) -> Option<PartitionId> {
-        let (placed, context) = self.active.release_placed(request);
-        self.retained.drop_carried(placed?, context);
-        placed
     }
 
     /// Hold `request`'s `kv_tokens` of prefilled context for a decode pull.

@@ -23,14 +23,14 @@ use std::sync::Arc;
 use common::{IdMap, PoolId, SharedRequests, WorkerId};
 use contract::{IterwiseUnifiedModel, PrefixRedistribution, UnifiedArchInput};
 use crate::log::PrefixCacheLogger;
-use crate::worker::admission::request_steps::running_cap;
+use crate::worker::admission::request_steps::{running_cap, LifecycleStages};
 use crate::worker::admission::back_batching::BackBatching;
 use crate::worker::admission::external_decode::ExternalDecode;
 use crate::worker::admission::{BudgetTally, ChunkEndAlignment, EnqueueSequence};
 use crate::worker::config::BatchPolicy;
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
-use crate::worker::kv::{RetainedScale, TierBytes};
+use crate::worker::kv::{RetainedScale, SharedKvAccounting, TierBytes};
 use crate::worker::shared::back_stash::{back_window, model_probe, BackStash};
 use crate::worker::types::{IterBatchPlan, WorkerConfig};
 
@@ -53,14 +53,53 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
     gpu_name: &str,
     cluster: SharedGpuCluster,
 ) -> ChunkedPrefillWorker<M> {
+    chunked_prefill_parts(
+        id,
+        pool_tag,
+        model,
+        requests,
+        &config,
+        cost_log_dir,
+        pool,
+        gpu_name,
+        &cluster,
+        LifecycleStages::UNIFIED,
+    )
+    .engine
+}
+
+/// The engine, and what a PD decode worker needs to receive KV beside it.
+pub(super) struct ChunkedPrefillParts<M: IterwiseUnifiedModel> {
+    pub(super) engine: ChunkedPrefillWorker<M>,
+    /// The worker's first GPU; attention DP rank `r` spans
+    /// `allocation_base + r * num_attn_shards ..` the next `num_attn_shards`.
+    pub(super) allocation_base: u16,
+    pub(super) num_attn_shards: u16,
+    /// One rank's KV accounting, which also sizes a pulled context.
+    pub(super) kv_accounting: SharedKvAccounting,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn chunked_prefill_parts<M: IterwiseUnifiedModel>(
+    id: WorkerId,
+    pool_tag: &'static str,
+    model: Arc<M>,
+    requests: SharedRequests,
+    config: &WorkerConfig,
+    cost_log_dir: Option<PathBuf>,
+    pool: PoolId,
+    gpu_name: &str,
+    cluster: &SharedGpuCluster,
+    stages: LifecycleStages,
+) -> ChunkedPrefillParts<M> {
     let max_batch_tokens = config
         .max_batch_tokens
         .expect("chunked-prefill worker requires max_batch_tokens");
     let prefix_cache_logger = PrefixCacheLogger::open_opt(cost_log_dir.as_deref(), pool_tag, id);
     let num_partitions = model.num_attn_dp_groups().max(1) as usize;
     let kv_cache_layout = model.kv_cache_layout();
-    let kv_accounting = resolve_kv_accounting(&kv_cache_layout, model.num_attn_shards(), &config);
-    let chunk_end_quantum = prefill_chunk_end_quantum(&kv_accounting, &config);
+    let kv_accounting = resolve_kv_accounting(&kv_cache_layout, model.num_attn_shards(), config);
+    let chunk_end_quantum = prefill_chunk_end_quantum(&kv_accounting, config);
     tracing::info!(
         worker = id.0,
         pool_tag,
@@ -74,11 +113,11 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         id,
         pool_tag,
         requests,
-        &config,
+        config,
         cost_log_dir,
         pool,
         gpu_name,
-        &cluster,
+        cluster,
         model.gpus_per_replica(),
         model.cost_log_manifest(),
         &kv_accounting,
@@ -96,10 +135,10 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         TierBytes::of_layout(&kv_cache_layout)
     };
     let kv_store = kv_cache_store_with_retained_scale(
-        kv_accounting,
+        Arc::clone(&kv_accounting),
         num_partitions,
         model.num_attn_shards(),
-        &config,
+        config,
         essentials.sampler,
         prefix_cache_logger,
         retained_scale,
@@ -109,9 +148,9 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         partition_tier_bytes.per_gpu(model.num_attn_shards()),
         model.kv_host_offload(),
         model.num_attn_shards(),
-        &config,
+        config,
     );
-    let kv_store = with_host_tiers(kv_store, tier_bytes, &config, essentials.tiers_reports);
+    let kv_store = with_host_tiers(kv_store, tier_bytes, config, essentials.tiers_reports);
     assert!(max_batch_tokens > 0, "chunked prefill cap must be positive");
     let back = config.back_batching.map(|spec| {
         BackBatching::new(BackStash::new(
@@ -126,16 +165,17 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
 
     let max_running_requests = running_cap(model.max_running_requests());
 
-    ChunkedPrefillWorker {
+    let num_attn_shards = model.num_attn_shards();
+    let engine = ChunkedPrefillWorker {
         context: essentials.context,
         kv_store,
         execution: UnifiedIterExecution::new(model, essentials.cost),
         prompts: Prompts {
-            ranks: rank_prompts(&config, num_partitions),
-            started_order: started_order(&config),
-            reads: fresh_reads(&config, num_partitions),
-            bounded: bounded_future(&config, num_partitions),
-            budget: iteration_budget(&config),
+            ranks: rank_prompts(config, num_partitions),
+            started_order: started_order(config),
+            reads: fresh_reads(config, num_partitions),
+            bounded: bounded_future(config, num_partitions),
+            budget: iteration_budget(config),
             max_batch_tokens,
             chunk_end_alignment: chunk_end_quantum.map(ChunkEndAlignment::on_blocks),
             decode_rows: match config.batch_policy {
@@ -143,9 +183,10 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
                 BatchPolicy::SeparatePrefillPriority => 0,
             },
             max_running_requests,
+            stages,
             prefilling: IdMap::default(),
         },
-        placement: session_placement(&config, num_partitions),
+        placement: session_placement(config, num_partitions),
         enqueue_sequence: EnqueueSequence::default(),
         batch_policy: config.batch_policy,
         tally: config
@@ -158,6 +199,12 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         input: UnifiedArchInput::default(),
         iterations: 0,
         compute_end: None,
+    };
+    ChunkedPrefillParts {
+        engine,
+        allocation_base: essentials.allocation_base,
+        num_attn_shards,
+        kv_accounting,
     }
 }
 

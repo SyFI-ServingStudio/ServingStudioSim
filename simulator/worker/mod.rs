@@ -2,7 +2,7 @@
 //! queries and drives request lifecycle. See doc/detailed_design/L5.md.
 //!
 //! Production workers are statically composed under `workers/<cadence-family>/`:
-//! whole-iteration barebone/HP/PD-prefill, pull+decode PD-decode, slot-pipelined
+//! whole-iteration (barebone, chunked, speculative and their PD decodes), pipelined, slot-pipelined
 //! AFD attention, and double-buffered AFD FFN. L6 sees their existing typed
 //! message/event traits; it does not see the components.
 
@@ -34,26 +34,23 @@ pub use gpu_cluster::{
 pub use iter_worker::{AfdAttnWorker, IterWorker};
 pub use kv::{PrefixCacheConfig, PrefixCacheMode, PrefixCachePolicy};
 pub use types::{
-    AttnWorkerEvent, AttnWorkerMsg, BatchFsmState, DecodeWriteback, FfnPullSource, FfnTask,
-    FfnTaskKind, FfnWorkerEvent, FfnWorkerMsg, IterCursor, IterEndState, PdDecodeEvent,
-    PdDecodeMsg, PdPrefillEvent, PdPrefillMsg, PipelineHeadEvent, PipelineHeadMsg,
-    PipelineMicrobatch, PipelineStageEvent, PipelineStageMsg, TransferPlan, WorkerConfig,
-    WorkerEventCommon, WorkerFsmState, WorkerMsgCommon, WorkerStatus,
+    AttnWorkerEvent, AttnWorkerMsg, DecodeWriteback, FfnPullSource, FfnTask, FfnTaskKind,
+    FfnWorkerEvent, FfnWorkerMsg, IterEndState, PdDecodeEvent, PdDecodeMsg, PipelineHeadEvent,
+    PipelineHeadMsg, PipelineMicrobatch, PipelineStageEvent, PipelineStageMsg, TransferPlan,
+    WorkerConfig, WorkerEventCommon, WorkerMsgCommon, WorkerStatus,
 };
 pub(crate) use workers::afd_attention::build_afd_attention_worker;
 pub use workers::afd_attention::SlotAttentionWorker;
 pub(crate) use workers::afd_ffn::build_afd_ffn_worker;
 pub use workers::afd_ffn::BufferedFfnWorker;
 pub(crate) use workers::iter::{
-    build_chunked_prefill_worker, build_pd_prefill_worker, build_whole_prompt_worker,
-    build_speculative_worker,
+    build_chunked_prefill_worker, build_pd_decode_worker, build_pd_speculative_decode_worker,
+    build_whole_prompt_worker, build_speculative_worker,
 };
 pub use workers::iter::{
-    ChunkedPrefillWorker, PdPrefillWorker, WholePromptWorker, PdSpeculativeDecodeWorker,
+    ChunkedPrefillWorker, PdDecodeWorker, WholePromptWorker, PdSpeculativeDecodeWorker,
     SpeculativeWorker,
 };
-pub(crate) use workers::pd_decode::build_pd_decode_worker;
-pub use workers::pd_decode::PdDecodeWorker;
 pub(crate) use workers::pipeline::{build_pipeline_head_worker, build_pipeline_stage_worker};
 pub use workers::pipeline::{
     PipelineHeadWorker, PipelineLayout, PipelineSendGroup, PipelineStageWorker,

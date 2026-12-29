@@ -8,10 +8,10 @@
 
 use std::sync::Arc;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 
 use crate::arch_selector::config::{AttnArchSel, FfnArchSel, IterArchSel};
-use contract::{IterwiseUnifiedModel, SpeculativeUnifiedModel};
+use contract::{IterwiseUnifiedModel, PrefixRedistribution, SpeculativeUnifiedModel};
 use contract::kv_layout::{KvCacheLayout, PipelineKvShares};
 use kernel::PerfApiBridge;
 use crate::models::qwen3_moe::layerwise::{UnisonQwen3AttnLayerwiseModel, UnisonQwen3FfnLayerwiseModel};
@@ -119,7 +119,25 @@ pub fn pipeline(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge
         IterArchSel::DeepseekV41VllmPp(arch) => parts!(arch.build(name, gpu, bridge)?),
         IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe(arch) => parts!(arch.build(name, gpu, bridge)?),
         IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe(arch) => parts!(arch.build(name, gpu, bridge)?),
-        other => bail!(not_built(other, "pipeline-parallel stage model")),
+        whole => one_stage(iterwise(whole, gpu, &name, bridge)?)?,
+    })
+}
+
+/// A model with no pipeline-parallel form, as a pipeline of one stage. Fails for
+/// one whose cache the head of a pipeline does not keep: shared between its
+/// attention ranks, or split with host memory.
+fn one_stage(model: Arc<dyn IterwiseUnifiedModel>) -> Result<UnisonPipeline> {
+    ensure!(
+        model.prefix_redistribution() == PrefixRedistribution::None && model.kv_host_offload().is_none(),
+        "a pipeline worker keeps no prefix shared between attention ranks and no cache split with host memory"
+    );
+    let layout = model.kv_cache_layout();
+    Ok(UnisonPipeline {
+        kv_shares: PipelineKvShares::without_copies(vec![layout.clone()]),
+        kv_cache_layout: layout,
+        activation_bytes_per_token: 0,
+        whole: Some(Arc::clone(&model)),
+        stages: vec![model],
     })
 }
 

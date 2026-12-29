@@ -22,7 +22,8 @@ pools:
           model_config: model/config/llama3_8b.json
           tp_size: 1
         worker:
-          type: pd_prefill
+          type: pipeline_chunked_prefill
+          max_batch_tokens: 8192
   decode:
     groups:
       - gpu: "NVIDIA H200"
@@ -32,7 +33,9 @@ pools:
           model_config: model/config/llama3_8b.json
           tp_size: 1
         worker:
-          type: pd_decode
+          type: chunked_prefill
+          max_batch_tokens: 8192
+          batch_policy: mix
 
 sweep:
   prefill_replicas: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]

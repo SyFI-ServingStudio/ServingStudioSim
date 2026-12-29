@@ -21,7 +21,7 @@
 //! Activation pulls use the shared [`GpuCluster`] with the NVLink `p2p_intra`
 //! curve, since a replica's stages share one NVLink domain.
 //!
-//! As the prefill pool of a PD deployment ([`super::pp_pd::PpPdFlow`]) a head
+//! As the prefill pool of a PD deployment ([`super::pd::PdFlow`]) a head
 //! hands a request off at its first token (`PrefillDone`). The controller
 //! pairs each stage's slice of the context with that stage's send group (read
 //! once per stage at construction, [`PipelineSendGroup`]) and passes the

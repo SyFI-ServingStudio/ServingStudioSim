@@ -90,7 +90,7 @@ maps worker completion to `OrchAction::Complete`.
 
 ## PD (`pd.rs`)
 
-`PdFlow` composes two simple-DP controllers:
+`PdFlow` composes a pipeline controller (prefill) and a simple-DP one (decode):
 
 ```text
 prefill PrefillDone

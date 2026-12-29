@@ -55,7 +55,7 @@ use common::{RequestId, Time, WorkerId};
 use contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::worker::admission::pipeline::MicrobatchTicket;
 use crate::worker::admission::{EarlyHandoffNote, LandedWriteback, PipelineAdmission, PrefillHandoff};
-use crate::worker::execution::{IterModelExecution, UnifiedIterExecution};
+use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::iter_worker::IterWorker;
 use crate::worker::kv::{KvCacheStore, TierBytes};
 use crate::worker::shared::context::WorkerContext;
@@ -414,12 +414,8 @@ impl<M: IterwiseUnifiedModel> PipelineHeadWorker<M> {
     /// at `start`.
     fn launch_microbatch(&mut self, start: Time) -> ComputingMicrobatch {
         let mut input = UnifiedArchInput::default();
-        self.execution.build_iteration_input(
-            &self.kv_store,
-            &self.context.requests,
-            &self.batch_plan,
-            &mut input,
-        );
+        self.execution
+            .build_input(&self.kv_store, &self.batch_plan, &mut input);
         let id = self.next_microbatch;
         self.next_microbatch += 1;
         let mut ticket = self.admission.lifecycle.commit_microbatch(&mut self.kv_store, start);

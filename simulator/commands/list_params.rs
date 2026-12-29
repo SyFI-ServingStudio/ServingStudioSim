@@ -35,8 +35,9 @@ use crate::orchestrator::config::{GroupSpec, PoolSpec};
 use common::schema::ParamDef;
 use crate::commands::timing_predict::{PredictGroup, SpeculativePredictGroup};
 use crate::worker::config::{
-    AttnWorkerSel, FfnWorkerSel, ForceScheduleSpec, IterWorkerSel, KvAccountingSpec,
-    DsaCpSpec, KvAdmissionSpec, MicrobatchBudgetSpec, PrefixTierSpec, SquareCostSpec, StateRetentionSpec,
+    AttnWorkerSel, FfnWorkerSel, ForceScheduleSpec, IterWorkerSel, KvAccountingSpec, DsaCpSpec,
+    KvAdmissionSpec, MicrobatchBudgetSpec, PrefixTierSpec, PdDecodeSpec, SquareCostSpec,
+    StateRetentionSpec,
 };
 
 /// Serialize a `const PARAMS` slice to a JSON array of ParamDef objects.
@@ -100,6 +101,7 @@ pub fn list_params() -> Value {
                         ("chunked_prefill", StateRetentionSpec::PARAMS),
                         ("chunked_prefill", PrefixTierSpec::PARAMS),
                         ("chunked_prefill", SquareCostSpec::PARAMS),
+                        ("chunked_prefill", PdDecodeSpec::PARAMS),
                         ("speculative", KvAccountingSpec::PARAMS),
                         ("speculative", KvAdmissionSpec::PARAMS),
                         ("speculative", MicrobatchBudgetSpec::PARAMS),
@@ -107,6 +109,7 @@ pub fn list_params() -> Value {
                         ("speculative", StateRetentionSpec::PARAMS),
                         ("speculative", PrefixTierSpec::PARAMS),
                         ("speculative", SquareCostSpec::PARAMS),
+                        ("speculative", PdDecodeSpec::PARAMS),
                         ("speculative", DsaCpSpec::PARAMS),
                         ("pipeline_chunked_prefill", KvAccountingSpec::PARAMS),
                         ("pipeline_chunked_prefill", MicrobatchBudgetSpec::PARAMS),
@@ -114,8 +117,6 @@ pub fn list_params() -> Value {
                         ("pipeline_chunked_prefill", StateRetentionSpec::PARAMS),
                         ("pipeline_chunked_prefill", PrefixTierSpec::PARAMS),
                         ("pipeline_chunked_prefill", SquareCostSpec::PARAMS),
-                        ("pd_prefill", KvAccountingSpec::PARAMS),
-                        ("pd_decode", KvAccountingSpec::PARAMS),
                     ],
                 ),
                 "layer_wise_attn": providers_with_flattened(
@@ -314,7 +315,6 @@ mod tests {
         for params in [
             &schema["providers"]["worker"]["iter_wise"]["barebone"]["params"],
             &schema["providers"]["worker"]["iter_wise"]["hp_unified"]["params"],
-            &schema["providers"]["worker"]["iter_wise"]["pd_prefill"]["params"],
             &schema["providers"]["worker"]["layer_wise_attn"]["disagg_attn"]["params"],
         ] {
             let params = params.as_array().expect("worker params are an array");
@@ -338,14 +338,6 @@ mod tests {
             assert_eq!(ceiling["type"], "float");
             assert_eq!(ceiling["required"], false);
         }
-
-        let pd_decode = schema["providers"]["worker"]["iter_wise"]["pd_decode"]["params"]
-            .as_array()
-            .expect("pd_decode params are an array");
-        assert!(pd_decode.iter().all(|param| !param["name"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with("prefix_cache_")));
     }
 
     #[test]

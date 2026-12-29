@@ -1899,7 +1899,7 @@ mod tests {
     /// and one decode worker of 4 single-GPU ranks (GPUs 8..12, domain 1),
     /// inter at 1 GB/s and intra at `intra_gbps`. Returns the cluster, the
     /// stage groups and the decode rank groups.
-    fn pp_pd(intra_gbps: f64, pd_transfer: PdTransfer) -> (GpuCluster, Vec<u16>, Vec<u16>) {
+    fn pd(intra_gbps: f64, pd_transfer: PdTransfer) -> (GpuCluster, Vec<u16>, Vec<u16>) {
         let net =
             ClusterNetwork::by_domain(CostSource::analytic(intra_gbps), CostSource::analytic(1.0))
                 .with_pd_transfer(pd_transfer);
@@ -1926,7 +1926,7 @@ mod tests {
     fn rail_pull_spreads_stages_over_the_decode_nics() {
         // 4 × 1 MB slices into rank 2. Owner-only: 4 MB drain the owner's one
         // NIC at 1 GB/s = 4 ms.
-        let (mut c, stages, ranks) = pp_pd(10.0, PdTransfer::Owner);
+        let (mut c, stages, ranks) = pd(10.0, PdTransfer::Owner);
         let owner_only = pull(&mut c, &slices(&stages, 1_000_000), ranks[2]);
         assert!(
             (owner_only.as_ms() - 4.0).abs() < 1e-9,
@@ -1935,12 +1935,12 @@ mod tests {
         );
         // Rail-balanced with a near-free NVLink hop: every rank's NIC carries
         // one slice, 1 ms, a quarter of the owner-only pull.
-        let (mut c, stages, ranks) = pp_pd(1e9, PdTransfer::RailBalanced);
+        let (mut c, stages, ranks) = pd(1e9, PdTransfer::RailBalanced);
         let rail = pull(&mut c, &slices(&stages, 1_000_000), ranks[2]);
         assert!((rail.as_ms() - 1.0).abs() < 1e-6, "rail {}", rail.as_ms());
         // At 10 GB/s NVLink the three forwarded pieces start at 1 ms and share
         // the owner's NVLink receive: 1 + 3 × 0.1 ms.
-        let (mut c, stages, ranks) = pp_pd(10.0, PdTransfer::RailBalanced);
+        let (mut c, stages, ranks) = pd(10.0, PdTransfer::RailBalanced);
         let rail = pull(&mut c, &slices(&stages, 1_000_000), ranks[2]);
         assert!(
             (rail.as_ms() - 1.3).abs() < 1e-9,
@@ -1949,7 +1949,7 @@ mod tests {
         );
         // Two pulls into different ranks at once: every NIC carries two
         // slices, and the forwards of both start at 2 ms.
-        let (mut c, stages, ranks) = pp_pd(10.0, PdTransfer::RailBalanced);
+        let (mut c, stages, ranks) = pd(10.0, PdTransfer::RailBalanced);
         let source = slices(&stages, 1_000_000);
         let ids = [0, 2].map(|owner| {
             let owner = ranks[owner];
@@ -2037,7 +2037,7 @@ mod tests {
             stages.iter().map(|&s| (s, 1_000_000)).collect()
         };
         // Owner-only: the owner's NIC sends all 4 MB = 4 ms.
-        let (mut c, stages, ranks) = pp_pd(10.0, PdTransfer::Owner);
+        let (mut c, stages, ranks) = pd(10.0, PdTransfer::Owner);
         let owner_only = c.submit_kv_writeback(
             Time::ZERO,
             ranks[0],
@@ -2053,7 +2053,7 @@ mod tests {
         );
         // Rail: the owner scatters 3 MB over NVLink (0.3 ms), then each of the
         // other ranks sends its 1 MB (1 ms); the owner's own slice leaves at 0.
-        let (mut c, stages, ranks) = pp_pd(10.0, PdTransfer::RailBalanced);
+        let (mut c, stages, ranks) = pd(10.0, PdTransfer::RailBalanced);
         let rail = c.submit_kv_writeback(
             Time::ZERO,
             ranks[0],
@@ -2071,7 +2071,7 @@ mod tests {
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
         let dir = tempfile::tempdir().unwrap();
-        let (mut c, stages, ranks) = pp_pd(10.0, PdTransfer::RailBalanced);
+        let (mut c, stages, ranks) = pd(10.0, PdTransfer::RailBalanced);
         c.attach_logger(dir.path());
         pull(&mut c, &slices(&stages, 1_000_000), ranks[0]);
         drop(c);

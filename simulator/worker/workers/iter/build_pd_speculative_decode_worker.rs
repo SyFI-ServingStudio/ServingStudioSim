@@ -17,6 +17,7 @@ use contract::SpeculativeUnifiedModel;
 use crate::worker::admission::handoffs::Handoffs;
 use crate::worker::admission::request_steps::LifecycleStages;
 use crate::worker::gpu_cluster::SharedGpuCluster;
+use crate::worker::kv::SharedKvAccounting;
 use crate::worker::types::WorkerConfig;
 
 use super::build_speculative_worker::speculative_parts;
@@ -54,11 +55,43 @@ pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
         &cluster,
         LifecycleStages::PD,
     );
-    let receive_group_ids = (0..parts.flow.kv_store.num_partitions() as u16)
+    let handoffs = pd_handoffs(
+        id,
+        pool_tag,
+        &config,
+        cluster,
+        parts.flow.kv_store.num_partitions() as u16,
+        parts.allocation_base,
+        parts.num_attn_shards,
+        parts.kv_accounting,
+        parts.flow.max_running_requests,
+    );
+    PdSpeculativeDecodeWorker {
+        flow: parts.flow,
+        handoffs,
+    }
+}
+
+/// The receiving side of a PD decode worker whose first GPU is
+/// `allocation_base`: one comm group per attention DP rank, and the bounds and
+/// queue `config` sets on what the ranks take in.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pd_handoffs(
+    id: WorkerId,
+    pool_tag: &'static str,
+    config: &WorkerConfig,
+    cluster: SharedGpuCluster,
+    ranks: u16,
+    allocation_base: u16,
+    num_attn_shards: u16,
+    kv_accounting: SharedKvAccounting,
+    max_running_requests: Option<u32>,
+) -> Handoffs {
+    let receive_group_ids = (0..ranks)
         .map(|rank| {
             cluster.borrow_mut().register_comm_group(
-                parts.allocation_base + rank * parts.num_attn_shards,
-                parts.num_attn_shards,
+                allocation_base + rank * num_attn_shards,
+                num_attn_shards,
                 pool_tag,
                 id.0,
             )
@@ -67,17 +100,15 @@ pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
     let rank_cap = config
         .pd_decode_rank_cap
         .into_iter()
-        .chain(parts.flow.max_running_requests)
+        .chain(max_running_requests)
         .min();
-    let mut handoffs = Handoffs::new(cluster, receive_group_ids, parts.kv_accounting)
+    let handoffs = Handoffs::new(cluster, receive_group_ids, kv_accounting)
         .with_rank_cap(rank_cap)
         .with_handoff_queue(config.pd_handoff_queue);
     if config.pd_writeback {
-        handoffs = handoffs.with_writeback();
-    }
-    PdSpeculativeDecodeWorker {
-        flow: parts.flow,
-        handoffs,
+        handoffs.with_writeback()
+    } else {
+        handoffs
     }
 }
 

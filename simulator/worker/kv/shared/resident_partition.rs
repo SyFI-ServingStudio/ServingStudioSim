@@ -213,18 +213,6 @@ impl ResidentPartitionState {
         self.prefill_admits.clear();
     }
 
-    pub(crate) fn remove_prefill_admit(&mut self, request: RequestId) {
-        if let Some(position) = self
-            .prefill_admits
-            .iter()
-            .position(|&admit| admit == request)
-        {
-            // Preserve the original cancellation behavior: pending iteration
-            // order is irrelevant after the removed request is cancelled.
-            self.prefill_admits.swap_remove(position);
-        }
-    }
-
     /// Take back `request`'s scheduled chunk, keeping the other admits in
     /// their order.
     pub(crate) fn unschedule_prefill_admit(&mut self, request: RequestId) {

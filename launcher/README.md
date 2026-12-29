@@ -463,7 +463,8 @@ pools:
           fp8: true
           tp_size: ${prefill_tp}
         worker:
-          type: pd_prefill
+          type: pipeline_chunked_prefill
+          max_batch_tokens: 8192
           attn_gpu_memory_gb: ${prefill_mem_gb}   # from the `kv_budget` compound group
   decode:
     placement: round-robin
@@ -476,7 +477,9 @@ pools:
           fp8: true
           tp_size: ${decode_tp}
         worker:
-          type: pd_decode
+          type: chunked_prefill
+          max_batch_tokens: 8192
+          batch_policy: mix
           attn_gpu_memory_gb: ${decode_mem_gb}    # co-varies with prefill_mem_gb
 
 sweep:

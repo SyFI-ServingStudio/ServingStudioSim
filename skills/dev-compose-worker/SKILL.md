@@ -51,9 +51,9 @@ Write down which owner changes:
 Identify the cadence family separately:
 
 - whole iteration → a flow of its own in `workers/iter/` that shares functions
-  only (`whole_prompt_worker.rs`, `pd_prefill_worker.rs`,
-  `chunked_prefill_worker.rs`, `speculative_worker.rs`);
-- pull plus decode → `workers/pd_decode/PullDecodeWorker`;
+  only (`whole_prompt_worker.rs`, `chunked_prefill_worker.rs`, `speculative_worker.rs`);
+- PD decode → the whole-iteration worker with `Handoffs` (`admission/handoffs.rs`)
+  beside it;
 - layer-slot attention → `workers/afd_attention/SlotAttentionWorker` plus its
   private `AttentionSlotPipeline`;
 - buffered FFN → `workers/afd_ffn/BufferedFfnWorker`.
@@ -168,7 +168,7 @@ together for `push`, `pop`, `remove`, and cancellation.
 Do not confuse a selection queue with active cadence state:
 
 - fresh requests waiting to start → selection policy;
-- PD landed/in-transit work → `PullDecodeWorker`;
+- PD landed/in-transit work → `Handoffs`;
 - AFD slotted work → slot pipeline;
 - FFN tasks → `BufferedFfnWorker`.
 

@@ -1,6 +1,6 @@
-//! Shared L5 worker vocabulary — the iter-wise FSM scaffolding plus the L6-facing
+//! Shared L5 worker vocabulary — the batch plan plus the L6-facing
 //! message / event / status / config types reused by every iter-wise worker
-//! (`WholePromptWorker`, `PdPrefillWorker`, `PdDecodeWorker`) and
+//! (`WholePromptWorker`, `ChunkedPrefillWorker`, `PdDecodeWorker`) and
 //! the [`IterWorker`](crate::worker::iter_worker::IterWorker) trait.
 //!
 //! These used to live in the former monolithic barebone worker file. They have a
@@ -13,27 +13,6 @@ use common::{RequestId, Time, WorkerId};
 use contract::UnifiedArchInput;
 use crate::worker::admission::LoadBalance;
 use crate::worker::gpu_cluster::KvSource;
-
-// ── FSM types ────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorkerFsmState {
-    Idle,
-    Active,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IterCursor {
-    NotStarted,
-    Computing,
-    Done,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct BatchFsmState {
-    pub cursor: IterCursor,
-    pub compute_end: Time,
-}
 
 /// Shell-owned composition of one whole-model iteration.
 ///
@@ -140,45 +119,6 @@ pub enum WorkerEventCommon {
     RequestComplete { worker: WorkerId, req: RequestId },
 }
 
-/// PD prefill worker's full message set: the universal `Request` (inlined,
-/// single-level) plus the decode-side ack `ReleaseKv` that lets it drop a
-/// held KV reservation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PdPrefillMsg {
-    /// Admit a new request — same shape as the universal `Request` (kept
-    /// flat so call sites are single-level).
-    Request(RequestId),
-    /// Decode → prefill ack: a request's KV has fully landed at the decode
-    /// side, so this prefill worker can drop its held reservation. Routed by
-    /// L6 from a `PdDecodeEvent::PullComplete` to the originating prefill
-    /// worker by `WorkerId` (*not* placement-chosen) — only that worker
-    /// holds the request's KV slot.
-    ReleaseKv { req: RequestId, at: Time },
-}
-
-/// PD prefill worker's full event set: the universal `RequestComplete`
-/// (inlined; single-token requests finish on prefill) plus the handoff signal
-/// that L6 forwards to the decode pool.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PdPrefillEvent {
-    /// Universal completion (inlined). Single-token requests finish at the
-    /// prefill worker; multi-token requests emit `PrefillDone` instead and
-    /// hand off to decode.
-    RequestComplete { worker: WorkerId, req: RequestId },
-    /// A PD prefill worker finished a request's prefill; L6 hands it off to a
-    /// decode pool. `send_gid` is the sender's comm-group id (registered at
-    /// prefill worker construction); `kv_tokens` is the request's KV token
-    /// count produced by prefill (resident prefix plus recomputed prefix/fresh
-    /// prompt). Together they let L6 build the matching `PdDecodeMsg::Handoff`
-    /// without re-deriving it from the request definition.
-    PrefillDone {
-        worker: WorkerId,
-        req: RequestId,
-        send_gid: u16,
-        kv_tokens: u64,
-    },
-}
-
 /// PD decode worker's full message set: the universal `Request` (inlined) plus
 /// the prefill-side handoff that admits an already-prefilled request and
 /// triggers the KV pull from the sender's comm group.
@@ -208,7 +148,7 @@ pub enum PdDecodeMsg {
         /// The prefill worker that holds this request's KV until the pull
         /// completes. Carried through the decode worker's pending-pull → in-
         /// flight lifecycle so the worker can later ack the prefill side
-        /// (`PdPrefillMsg::ReleaseKv`) and let it free its held capacity.
+        /// (`PipelineHeadMsg::ReleaseKv`) and let it free its held capacity.
         prefill_worker: WorkerId,
     },
     /// Early hand-off (`pd_early_handoff`): `req`'s prefill is still
@@ -271,11 +211,6 @@ pub enum PdDecodeEvent {
 // without each call site naming the variant.
 
 impl From<RequestId> for WorkerMsgCommon {
-    fn from(req: RequestId) -> Self {
-        Self::Request(req)
-    }
-}
-impl From<RequestId> for PdPrefillMsg {
     fn from(req: RequestId) -> Self {
         Self::Request(req)
     }

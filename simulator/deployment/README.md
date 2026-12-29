@@ -90,21 +90,13 @@ for the existing multi-partition DP-attention/MoE families.
 ## The build cascade (`PdDeployment`)
 
 `pd` has two fixed pool roles, `prefill` and `decode`, each with one homogeneous
-group in the current implementation. The prefill pool must use the `pd_prefill`
-worker and the decode pool must use `pd_decode`; both pools must point at the
-same model config so the request/KV semantics line up across the handoff. Wired
-arch pairings are:
-
-- `llama3_dense_tp -> llama3_dense_tp`
-- `llama3_dense_tp -> llama3_dp_attn_tp_ffn`
-- `ergo_vllm_mxfp4_tp_attn_ep_moe -> ergo_vllm_mxfp4_tp_attn_ep_moe`
-
-Each side builds its own model (so TP/layout may differ), then
-`assemble_pd_flow` builds a `PdFlow` with one `UnifiedWorkerFactory` per pool.
-
-A pipeline prefill pool (a `*_pp` arch with `pipeline_chunked_prefill`) pairs
-with a `speculative` decode pool of the same model config and GPU, and becomes a
-`PpPdFlow`.
+group in the current implementation. The prefill pool runs
+`pipeline_chunked_prefill`: the stages of a `*_pp` arch, or any other arch whole,
+as a pipeline of one stage. The decode pool runs `speculative` on a speculating
+arch, or `chunked_prefill` on one that does not speculate. Both pools name the
+same model config and GPU, and the build checks that the decode's cache layout
+takes what the prefill sends (`check_handoff_layouts`), so TP and layout may
+differ. `build_pd` puts them in one `PdFlow`.
 
 The KV handoff is priced by one `p2p_inter` curve over infiniband for every
 prefill/decode pair (`build_transfer_cost`); PP stage hand-offs use one
@@ -117,7 +109,7 @@ and the inter curve otherwise. `.with_nics_per_domain(n)` caps inter-domain link
 per side, and `.with_placement(NvlPlacement::Explicit(..))` replaces the default
 packed GPU→domain placement (see `worker/gpu_cluster.rs`).
 
-A `pd` deployment with a pipeline prefill pool configures this through
+A `pd` deployment configures this through
 `network` (`NetworkSpec`): `inter_fabric`, `nics_per_domain`, `nvl_domains`
 (explicit GPU→domain list, prefill GPUs first) and `inter_profile_gpu`. That
 names the GPU whose measured `p2p_inter` rows price the inter-domain link: an
