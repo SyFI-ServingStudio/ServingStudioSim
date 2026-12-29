@@ -29,6 +29,16 @@ fn popularity(model: &MoeModelCfg, ep_size: u16) -> RoutingDistribution {
     resolve_routing_source(RoutingKind::Popularity, None, model.num_experts.get(), ep_size, model.num_layers, model.top_k, Some(&hub_file(POPULARITY))).unwrap()
 }
 
+/// Qwen3-Coder-480B's popularity is borrowed from a capture of 128 experts and fits its 160.
+#[test]
+fn the_borrowed_coder_popularity_fits_the_model() {
+    let model = MoeModelCfg::from_json(&config_file("qwen3_coder_480b.json")).unwrap();
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../model/expert_popularity/qwen3_coder_480b_borrowed_qwen3_235b_thinking.popularity.json");
+    let routing = resolve_routing_source(RoutingKind::Popularity, None, model.num_experts.get(), 8, model.num_layers, model.top_k, Some(file)).unwrap();
+    assert_eq!(routing.num_experts(), 160);
+    assert_ne!(routing.ppm(), uniform(&model).ppm());
+}
+
 // ───────────────────────── Whole iterations ─────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Debug)]

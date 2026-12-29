@@ -30,7 +30,9 @@ pools:
           max_model_len: 1048576
           max_batch_tokens: 8192
           draft_tokens: 7
-          routing: uniform
+          # Borrowed from DeepSeek-V4.1-Flash: no routing capture of MiniMax-M4 exists.
+          routing: popularity
+          expert_popularity_file: model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
         worker:
           type: speculative
           max_batch_tokens: 8192

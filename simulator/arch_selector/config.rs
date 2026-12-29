@@ -484,6 +484,21 @@ mod iter_tests {
         check_routing_is_required::<FfnArchSel>(FfnArchSel::SCHEMA);
     }
 
+    /// The FFN side of a split deployment routes as the whole model does, so one capture serves both.
+    #[test]
+    fn every_qwen3_moe_arch_takes_the_same_routing_params() {
+        let routing_params = |schema: &[(&str, &[ParamDef])], tag: &str| {
+            let (_, params) = schema.iter().find(|(name, _)| *name == tag).unwrap();
+            params.iter().filter(|param| ["routing", "routing_seed", "expert_popularity_file"].contains(&param.name))
+                .map(|param| (param.name, param.choices.to_vec())).collect::<Vec<_>>()
+        };
+        let whole_model = routing_params(IterArchSel::SCHEMA, "qwen3_moe_dp_attn_ep_ffn");
+        assert_eq!(whole_model.len(), 3);
+        for tag in ["qwen3_ffn_moe", "qwen3_fp8_ffn_moe"] {
+            assert_eq!(routing_params(FfnArchSel::SCHEMA, tag), whole_model, "{tag}");
+        }
+    }
+
     #[test]
     fn glm52_nvfp4_selector_defaults_to_tp4_ep4() {
         let parsed: IterArchSel = serde_json::from_str(
