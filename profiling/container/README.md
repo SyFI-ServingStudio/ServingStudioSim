@@ -11,6 +11,7 @@ names their tags:
 | `sglang` | `sglang_env` | the SGLang reference engine (`reference_engines/sglang`): SGLang's official image pinned by digest, with the patches applied to its checkout, plus `nvtx`. Also runs SGLang alignment captures |
 | `flashinfer-kda` | `flashinfer_kda_env` | FlashInfer's KDA nightly, Torch 2.11 cu130, TVM/TIRx (`requirements/flashinfer_kda.txt`) |
 | `msa2` | `msa2_env` | MiniMax's official MSA v2 kernels (github.com/MiniMax-AI/MSA `nv_dev` at a pinned commit, in `/opt/msa`), CUDA 13.4, Torch 2.10 cu130, CuTe DSL 4.9 (`requirements/msa2.txt`) |
+| `vllm-deepgemm` | `vllm_deepgemm_e1f418c2_env` | DeepGEMM built at the revision SSEngine pins (`vllm-project/DeepGEMM` e1f418c2), on vLLM's official v0.33.0 image (Torch cu130). For the `mega_mhc` form that SSEngine runs and vLLM does not |
 
 ```bash
 just profile-container-build              # every image

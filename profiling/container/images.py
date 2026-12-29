@@ -210,6 +210,12 @@ IMAGES = {
             ("msa2_env",),
             inputs=("profiling/container/requirements/msa2.txt",),
         ),
+        Image(
+            "vllm-deepgemm",
+            "profiling/container/vllm_deepgemm.Dockerfile",
+            ("vllm_deepgemm_e1f418c2_env",),
+            python="/usr/bin/python3",
+        ),
     )
 }
 
