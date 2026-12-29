@@ -285,7 +285,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     phases = options.phases.split(",")
     preset = resolve_hf_references(yaml.safe_load(options.preset.read_text(encoding="utf-8")))
-    config = kernel_listing.listing_config(preset, None)
+    config = kernel_listing.listing_config(preset, None, build_type=options.build_type)
     (arch,) = config["arch"].values()
     parsed = read_parsed(options.parsed)
     names = yaml.safe_load(NAMES.read_text(encoding="utf-8"))

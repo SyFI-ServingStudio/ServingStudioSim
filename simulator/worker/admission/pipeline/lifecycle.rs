@@ -93,7 +93,7 @@ pub(crate) struct PipelineLifecycle {
     /// Balanced retention: hits whose copy-engine pull has not landed.
     copies: Option<PrefixCopies>,
     /// The most requests one rank runs at once, over every microbatch
-    /// (`IterwiseUnifiedModel::max_running_requests`).
+    /// (`WorkerConfig::max_num_seqs`).
     max_running_requests: Option<u32>,
 }
 

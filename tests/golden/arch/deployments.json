@@ -27,7 +27,8 @@
    },
    "presets": ["public/DeepSeek-V4.1-Flash/deepseek_v41_vllm.yaml", "public_sim/DeepSeek-V4.1-Flash/deepseek_v41_vllm_chunked_prefill.yaml"],
    "worker_limits": {
-    "max_batch_tokens": 2048
+    "max_batch_tokens": 2048,
+    "max_num_seqs": 64
    }
   },
   "deepseek_v41_vllm: max_model_len=131072 token_corpus_file=deepseek_v41_flash/vllm/diverse_100/20260924/manifest": {
@@ -45,7 +46,8 @@
    },
    "presets": ["public/DeepSeek-V4.1-Flash/deepseek_v41_vllm.yaml", "public_sim/DeepSeek-V4.1-Flash/deepseek_v41_vllm_chunked_prefill.yaml"],
    "worker_limits": {
-    "max_batch_tokens": 2048
+    "max_batch_tokens": 2048,
+    "max_num_seqs": 64
    }
   },
   "deepseek_v41_vllm: max_model_len=131072 token_corpus_file=logs/20261106_0_dsv41_dspark_capture/profile_tp4ep4_corpus/token_corpus/manifest": {
@@ -63,7 +65,8 @@
    },
    "presets": ["deepseek_v41_flash_b200_vllm_tp4_ep4.yaml"],
    "worker_limits": {
-    "max_batch_tokens": 2048
+    "max_batch_tokens": 2048,
+    "max_num_seqs": 64
    }
   },
   "deepseek_v41_vllm_dp_attn_ep_moe: cudagraph_capture_sizes=up_to_2048_147_sizes max_model_len=131072 max_num_batched_tokens=2048 max_num_seqs=64 token_corpus_file=deepseek_v41_flash/vllm_dspark_k5/diverse_100/20261106/manifest": {
@@ -81,7 +84,8 @@
    },
    "presets": ["public/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe.yaml", "public_sim/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_chunked_prefill.yaml"],
    "worker_limits": {
-    "max_batch_tokens": 2048
+    "max_batch_tokens": 2048,
+    "max_num_seqs": 64
    }
   },
   "deepseek_v41_vllm_dp_attn_ep_moe: cudagraph_capture_sizes=up_to_2048_147_sizes max_model_len=131072 max_num_batched_tokens=2048 max_num_seqs=64 token_corpus_file=deepseek_v41_flash/vllm_dp4_ep4/diverse_100/20261120/manifest": {
@@ -99,7 +103,8 @@
    },
    "presets": ["alignment/dsv41_flash_b200_dp4_ep4"],
    "worker_limits": {
-    "max_batch_tokens": 2048
+    "max_batch_tokens": 2048,
+    "max_num_seqs": 64
    }
   },
   "deepseek_v41_vllm_dp_attn_ep_moe: cudagraph_capture_sizes=up_to_2048_147_sizes max_model_len=131072 max_num_batched_tokens=2048 max_num_seqs=64 token_corpus_file=logs/20261106_0_dsv41_dspark_capture/profile_dp4ep4_corpus/token_corpus/manifest": {
@@ -117,7 +122,8 @@
    },
    "presets": ["deepseek_v41_flash_b200_vllm_dp4_ep4.yaml"],
    "worker_limits": {
-    "max_batch_tokens": 2048
+    "max_batch_tokens": 2048,
+    "max_num_seqs": 64
    }
   },
   "deepseek_v41_vllm_dp_attn_ep_moe: cudagraph_capture_sizes=[] max_model_len=1048576 max_num_batched_tokens=16384 max_num_seqs=124 token_corpus_file=deepseek_v41_flash/vllm_dspark_k5/diverse_100/20261106/manifest engine=deepinfer num_redundant_experts=32 yoco_keep_tokens=140 engram_fetch=off": {
@@ -139,7 +145,8 @@
    },
    "presets": ["public/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe.yaml", "public_sim/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_chunked_prefill.yaml"],
    "worker_limits": {
-    "max_batch_tokens": 16384
+    "max_batch_tokens": 16384,
+    "max_num_seqs": 124
    }
   },
   "deepseek_v41_vllm_dp_attn_ep_moe_dspark: cudagraph_capture_sizes=up_to_8192_195_sizes max_num_batched_tokens=8192 max_num_seqs=128 max_model_len=131072": {
@@ -157,7 +164,8 @@
    },
    "presets": ["alignment/dsv41_flash_b200_dspark"],
    "worker_limits": {
-    "max_batch_tokens": 8192
+    "max_batch_tokens": 8192,
+    "max_num_seqs": 128
    }
   },
   "deepseek_v41_vllm_dp_attn_ep_moe_dspark: cudagraph_capture_sizes=up_to_4096_163_sizes max_num_batched_tokens=4096 max_num_seqs=32 max_model_len=131072": {
@@ -175,7 +183,8 @@
    },
    "presets": ["alignment/dsv41_flash_b200_dspark"],
    "worker_limits": {
-    "max_batch_tokens": 4096
+    "max_batch_tokens": 4096,
+    "max_num_seqs": 32
    }
   },
   "deepseek_v41_vllm_dp_attn_ep_moe_dspark: cudagraph_capture_sizes=up_to_2048_147_sizes max_num_batched_tokens=2048 max_num_seqs=64 max_model_len=131072": {
@@ -193,7 +202,8 @@
    },
    "presets": ["alignment/dsv41_flash_b200_dspark", "deepseek_v41_flash_b200_vllm_dp4_ep4_dspark.yaml", "public/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_dspark.yaml", "public_sim/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_dspark_speculative.yaml"],
    "worker_limits": {
-    "max_batch_tokens": 2048
+    "max_batch_tokens": 2048,
+    "max_num_seqs": 64
    }
   },
   "deepseek_v41_vllm_dp_attn_ep_moe_dspark: cudagraph_capture_sizes=[] max_num_batched_tokens=4096 max_num_seqs=64 max_model_len=1048576 engine=deepinfer num_redundant_experts=32 draft_num_redundant_experts=32 yoco_keep_tokens=140 engram_fetch=none deepinfer_graph_interval=32 force_load_balance=true sampler_top_p=true sampler_top_logprobs=5": {
@@ -220,7 +230,8 @@
    },
    "presets": ["public/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_dspark.yaml", "public_sim/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_dspark_speculative.yaml"],
    "worker_limits": {
-    "max_batch_tokens": 4096
+    "max_batch_tokens": 4096,
+    "max_num_seqs": 64
    }
   },
   "deepseek_v41_vllm_dspark: cudagraph_capture_sizes=up_to_8192_195_sizes max_num_batched_tokens=8192 max_num_seqs=128": {
@@ -238,7 +249,8 @@
    },
    "presets": ["alignment/dsv41_flash_b200_dspark"],
    "worker_limits": {
-    "max_batch_tokens": 8192
+    "max_batch_tokens": 8192,
+    "max_num_seqs": 128
    }
   },
   "deepseek_v41_vllm_dspark: cudagraph_capture_sizes=up_to_4096_163_sizes max_num_batched_tokens=4096 max_num_seqs=32": {
@@ -256,7 +268,8 @@
    },
    "presets": ["alignment/dsv41_flash_b200_dspark"],
    "worker_limits": {
-    "max_batch_tokens": 4096
+    "max_batch_tokens": 4096,
+    "max_num_seqs": 32
    }
   },
   "deepseek_v41_vllm_dspark: cudagraph_capture_sizes=up_to_2048_147_sizes max_num_batched_tokens=2048 max_num_seqs=64": {
@@ -274,7 +287,8 @@
    },
    "presets": ["alignment/dsv41_flash_b200_dspark", "deepseek_v41_flash_b200_vllm_tp4_ep4_dspark.yaml", "public/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dspark.yaml", "public_sim/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dspark_speculative.yaml"],
    "worker_limits": {
-    "max_batch_tokens": 2048
+    "max_batch_tokens": 2048,
+    "max_num_seqs": 64
    }
   },
   "deepseek_v41_vllm_serial_streams: max_model_len=1048576": {
@@ -292,7 +306,8 @@
    },
    "presets": ["public/DeepSeek-V4.1-Flash/deepseek_v41_vllm_serial_streams.yaml", "public_sim/DeepSeek-V4.1-Flash/deepseek_v41_vllm_serial_streams_chunked_prefill.yaml"],
    "worker_limits": {
-    "max_batch_tokens": 2048
+    "max_batch_tokens": 2048,
+    "max_num_seqs": 64
    }
   },
   "deepseek_v41_vllm_serial_streams: max_model_len=131072": {
@@ -310,7 +325,8 @@
    },
    "presets": ["public/DeepSeek-V4.1-Flash/deepseek_v41_vllm_serial_streams.yaml", "public_sim/DeepSeek-V4.1-Flash/deepseek_v41_vllm_serial_streams_chunked_prefill.yaml"],
    "worker_limits": {
-    "max_batch_tokens": 2048
+    "max_batch_tokens": 2048,
+    "max_num_seqs": 64
    }
   },
   "deepseek_v4_vllm: routing=popularity expert_popularity_file=deepseek_v4_flash/vllm/shape_grid_128/20260822/popularity": {
@@ -5179,7 +5195,8 @@
    },
    "presets": ["minimax_m4_study/decode_official/agentx_dcp8_k7.yaml", "minimax_m4_study/decode_official/v31_dcp8_k7.yaml"],
    "worker_limits": {
-    "max_batch_tokens": 1024
+    "max_batch_tokens": 1024,
+    "max_num_seqs": 1
    }
   },
   "minimax_m4_official_tp7_batch: only": {
@@ -5198,7 +5215,8 @@
    },
    "presets": ["minimax_m4_study/decode_official/agentx_tp7_batch_k7.yaml", "minimax_m4_study/decode_official/v31_tp7_batch_k7.yaml"],
    "worker_limits": {
-    "max_batch_tokens": 1024
+    "max_batch_tokens": 1024,
+    "max_num_seqs": 64
    }
   },
   "minimax_m4_owner_attn_ep_moe_dspark: attention_placement=dcp attention_prologue=separate": {

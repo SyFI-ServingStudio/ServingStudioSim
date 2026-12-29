@@ -112,17 +112,8 @@ impl Deployment for UnifiedDeployment {
 /// The model's dotted-leaf prefix for this deployment (e.g. `unified.embedding`).
 const MODEL_NAME: &str = "unified";
 
-/// The most tokens a step of `worker` runs; None when it runs each prompt whole.
-fn step_budget(worker: &IterWorkerSel) -> Option<u32> {
-    match worker {
-        IterWorkerSel::ChunkedPrefill { max_batch_tokens, .. } | IterWorkerSel::Speculative { max_batch_tokens, .. } => Some(*max_batch_tokens),
-        _ => None,
-    }
-}
-
 /// Check that `worker` is a recipe `arch` runs on.
 fn ensure_worker(arch: &IterArchSel, worker: &IterWorkerSel) -> anyhow::Result<()> {
-    super::ensure_step_budget(arch, step_budget(worker))?;
     if let Some(draft_tokens) = arch.draft_tokens() {
         return ensure_speculative(worker, draft_tokens);
     }
@@ -417,6 +408,7 @@ pub(super) fn colocated_worker_config(
         gpu_time_multiplier,
         prefill_gpu_time_multiplier: prefill_gpu_time_multiplier(worker)?,
         max_batch_tokens,
+        max_num_seqs: worker.max_num_seqs(),
         pending_order,
         batch_policy,
         kv_admission,
@@ -654,6 +646,7 @@ mod tests {
             attn_gpu_memory_gb: 80.0,
             gpu_time_multiplier: 1.0,
             max_batch_tokens: None,
+            max_num_seqs: None,
             pending_order: crate::worker::PendingOrderKind::SessionStart,
             prefix_cache_mode: crate::worker::PrefixCacheMode::Opportunistic,
             prefix_cache_policy: crate::worker::PrefixCachePolicy::Lru,
@@ -668,6 +661,7 @@ mod tests {
             attn_gpu_memory_gb: 80.0,
             gpu_time_multiplier: 1.0,
             max_batch_tokens: None,
+            max_num_seqs: None,
             pending_order: crate::worker::PendingOrderKind::SessionStart,
             prefix_cache_mode: crate::worker::PrefixCacheMode::Opportunistic,
             prefix_cache_policy: crate::worker::PrefixCachePolicy::Lru,
@@ -681,6 +675,7 @@ mod tests {
         IterWorkerSel::ChunkedPrefill {
             attn_gpu_memory_gb: 120.0,
             max_batch_tokens: 2048,
+            max_num_seqs: None,
             batch_policy: BatchPolicy::Mix,
             kv_admission: crate::worker::config::KvAdmissionSpec::default(),
             gpu_time_multiplier: 1.0,
@@ -871,6 +866,7 @@ pools:
         IterWorkerSel::Speculative {
             attn_gpu_memory_gb: 180.0,
             max_batch_tokens: 8192,
+            max_num_seqs: None,
             draft_tokens,
             acceptance_seed: Some(7),
             batch_policy: BatchPolicy::Mix,

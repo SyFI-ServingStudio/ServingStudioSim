@@ -38,7 +38,6 @@ pools:
         expert_popularity_file: model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
         force_load_balance: false
         fp8: true
-        max_batch_tokens: 1024
         max_model_len: 1048576
         model_config: model/config/minimax_m4.json
         num_redundant_experts: 0

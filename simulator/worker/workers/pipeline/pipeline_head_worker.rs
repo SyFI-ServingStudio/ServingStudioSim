@@ -648,11 +648,12 @@ mod tests {
     /// The running cap counts the requests of every microbatch in flight, not
     /// those of the one being formed.
     #[test]
-    fn the_models_running_cap_counts_requests_in_flight() {
+    fn the_workers_running_cap_counts_requests_in_flight() {
         let mut worker = head_of(
-            FakeModel::with_running_cap(1.0, 1),
+            FakeModel::for_ms(1.0),
             shared_with(&[(0, 4, 1), (1, 4, 1)]),
             WorkerConfig {
+                max_num_seqs: Some(1),
                 max_batch_tokens: Some(8),
                 attn_kv_bytes: 1_000,
                 ..WorkerConfig::default()
@@ -680,14 +681,12 @@ mod tests {
     /// request that a free rank could start.
     #[test]
     fn a_rank_at_the_running_cap_leaves_the_shared_queue_to_the_others() {
-        let model = FakeModel {
-            max_running_requests: Some(1),
-            ..FakeModel::with_dp_groups(1.0, 2)
-        };
+        let model = FakeModel::with_dp_groups(1.0, 2);
         let mut worker = head_of(
             model,
             shared_with(&[(0, 4, 1), (1, 4, 1)]),
             WorkerConfig {
+                max_num_seqs: Some(1),
                 max_batch_tokens: Some(16),
                 attn_kv_bytes: 1_000,
                 dp_placement: crate::worker::config::DpPlacement::LateBinding,

@@ -23,6 +23,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from alignment.load_generator.runner import TRACEGEN
+from launcher.schema.loader import schema_from_dict
 from public_api import preset as public_preset
 from public_api import sim_preset, simulate, workloads
 from public_api.app import PREFIX, create_app
@@ -315,7 +316,7 @@ def _client(
     sims: SimIndex, queue: simulate.Simulations, runs_dir: Path | None = None, **limits
 ) -> TestClient:
     uploads = workloads.Workloads(queue.runs_dir.parent / "uploads")
-    service = simulate.SimulationService(sims, None, queue, uploads)
+    service = simulate.SimulationService(sims, schema_from_dict({}), queue, uploads)
     kernels = KernelLibrary(Sources(db_path=Path("/nonexistent")), sims.index)
     return TestClient(create_app(kernels, runs_dir, None, service, **limits))
 

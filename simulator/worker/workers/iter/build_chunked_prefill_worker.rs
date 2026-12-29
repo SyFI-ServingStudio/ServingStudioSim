@@ -124,7 +124,7 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         ))
     });
 
-    let max_running_requests = running_cap(model.max_running_requests());
+    let max_running_requests = running_cap(config.max_num_seqs);
 
     ChunkedPrefillWorker {
         context: essentials.context,

@@ -70,11 +70,10 @@ variants:
         1328, 1344, 1360, 1376, 1392, 1408, 1424, 1440, 1456, 1472, 1488, 1504, 1520, 1536, 1552, 1568, 1584, 1600,
         1616, 1632, 1648, 1664, 1680, 1696, 1712, 1728, 1744, 1760, 1776, 1792, 1808, 1824, 1840, 1856, 1872, 1888,
         1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048]
-      max_num_batched_tokens: 2048
-      max_num_seqs: 64
     worker:
       type: speculative
       max_batch_tokens: 2048
+      max_num_seqs: 64
       batch_policy: mix
       draft_tokens: 5
       acceptance_seed: 73
@@ -154,11 +153,10 @@ variants:
         1616, 1632, 1648, 1664, 1680, 1696, 1712, 1728, 1744, 1760, 1776, 1792, 1808, 1824, 1840, 1856, 1872, 1888,
         1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048, 2176, 2304, 2432, 2560, 2688, 2816, 2944, 3072,
         3200, 3328, 3456, 3584, 3712, 3840, 3968, 4096]
-      max_num_batched_tokens: 4096
-      max_num_seqs: 32
     worker:
       type: speculative
       max_batch_tokens: 4096
+      max_num_seqs: 32
       batch_policy: mix
       draft_tokens: 5
       acceptance_seed: 73
@@ -242,11 +240,10 @@ variants:
         3200, 3328, 3456, 3584, 3712, 3840, 3968, 4096, 4224, 4352, 4480, 4608, 4736, 4864, 4992, 5120, 5248, 5376,
         5504, 5632, 5760, 5888, 6016, 6144, 6272, 6400, 6528, 6656, 6784, 6912, 7040, 7168, 7296, 7424, 7552, 7680,
         7808, 7936, 8064, 8192]
-      max_num_batched_tokens: 8192
-      max_num_seqs: 128
     worker:
       type: speculative
       max_batch_tokens: 8192
+      max_num_seqs: 128
       batch_policy: mix
       draft_tokens: 5
       acceptance_seed: 73
@@ -324,11 +321,10 @@ variants:
         1328, 1344, 1360, 1376, 1392, 1408, 1424, 1440, 1456, 1472, 1488, 1504, 1520, 1536, 1552, 1568, 1584, 1600,
         1616, 1632, 1648, 1664, 1680, 1696, 1712, 1728, 1744, 1760, 1776, 1792, 1808, 1824, 1840, 1856, 1872, 1888,
         1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048]
-      max_num_batched_tokens: 2048
-      max_num_seqs: 64
     worker:
       type: speculative
       max_batch_tokens: 2048
+      max_num_seqs: 64
       batch_policy: mix
       draft_tokens: 5
       acceptance_seed: 73
@@ -401,11 +397,10 @@ variants:
         1616, 1632, 1648, 1664, 1680, 1696, 1712, 1728, 1744, 1760, 1776, 1792, 1808, 1824, 1840, 1856, 1872, 1888,
         1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048, 2176, 2304, 2432, 2560, 2688, 2816, 2944, 3072,
         3200, 3328, 3456, 3584, 3712, 3840, 3968, 4096]
-      max_num_batched_tokens: 4096
-      max_num_seqs: 32
     worker:
       type: speculative
       max_batch_tokens: 4096
+      max_num_seqs: 32
       batch_policy: mix
       draft_tokens: 5
       acceptance_seed: 73
@@ -482,11 +477,10 @@ variants:
         3200, 3328, 3456, 3584, 3712, 3840, 3968, 4096, 4224, 4352, 4480, 4608, 4736, 4864, 4992, 5120, 5248, 5376,
         5504, 5632, 5760, 5888, 6016, 6144, 6272, 6400, 6528, 6656, 6784, 6912, 7040, 7168, 7296, 7424, 7552, 7680,
         7808, 7936, 8064, 8192]
-      max_num_batched_tokens: 8192
-      max_num_seqs: 128
     worker:
       type: speculative
       max_batch_tokens: 8192
+      max_num_seqs: 128
       batch_policy: mix
       draft_tokens: 5
       acceptance_seed: 73
@@ -555,11 +549,10 @@ variants:
         1312, 1328, 1344, 1360, 1376, 1392, 1408, 1424, 1440, 1456, 1472, 1488, 1504, 1520, 1536, 1552, 1568, 1584,
         1600, 1616, 1632, 1648, 1664, 1680, 1696, 1712, 1728, 1744, 1760, 1776, 1792, 1808, 1824, 1840, 1856, 1872,
         1888, 1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048]
-      max_num_batched_tokens: 2048
-      max_num_seqs: 64
     worker:
       type: speculative
       max_batch_tokens: 2048
+      max_num_seqs: 64
       batch_policy: mix
       draft_tokens: 5
       acceptance_seed: 73
@@ -626,11 +619,10 @@ variants:
       token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json
       draft_tokens: 5
       cudagraph_capture_sizes: *id002
-      max_num_batched_tokens: 2048
-      max_num_seqs: 64
     worker:
       type: speculative
       max_batch_tokens: 2048
+      max_num_seqs: 64
       batch_policy: mix
       draft_tokens: 5
       acceptance_seed: 73

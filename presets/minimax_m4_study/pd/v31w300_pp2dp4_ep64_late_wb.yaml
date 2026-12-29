@@ -30,7 +30,6 @@ pools:
           fp8: true
           pp_size: 2
           dp_size: 4
-          max_batch_tokens: 8192
           routing: popularity
           expert_popularity_file: model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
         worker:
@@ -73,7 +72,6 @@ pools:
           dp_size: 64
           num_redundant_experts: 64
           draft_tokens: 7
-          max_batch_tokens: 8192
           routing: popularity
           expert_popularity_file: model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
         worker:

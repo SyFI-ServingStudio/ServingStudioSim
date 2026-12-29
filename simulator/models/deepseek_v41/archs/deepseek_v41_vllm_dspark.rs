@@ -102,10 +102,6 @@ impl ArchParams for DeepseekV41VllmDspark {
         resolve_max_model_len(self.max_model_len, self.model.max_position_embeddings()?)
     }
 
-    fn max_batch_tokens(&self) -> Option<u32> {
-        Some(self.max_num_batched_tokens)
-    }
-
     fn draft_tokens(&self) -> Option<u32> {
         Some(self.draft_tokens)
     }

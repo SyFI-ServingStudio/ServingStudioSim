@@ -441,7 +441,4 @@ impl SpeculativeUnifiedModel for UnisonOfficialModel {
         RANKS as u16
     }
 
-    fn max_running_requests(&self) -> Option<u32> {
-        Some(self.rules.max_requests)
-    }
 }

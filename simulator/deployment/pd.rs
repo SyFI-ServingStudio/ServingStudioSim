@@ -313,7 +313,6 @@ fn build_pipeline_prefill(
     let decode_model = {
         let _scope =
             bridge.with_backend_overrides(DECODE_POOL_TAG, cfg.backends.get(DECODE_POOL_TAG));
-        super::ensure_step_budget(&dg.arch, decode_wc.max_batch_tokens)?;
         Arc::new(programs::speculative(&dg.arch, &dg.gpu, MODEL_NAME, bridge)?)
     };
     // What crosses the wire is the stages' own cache; the decode must keep the

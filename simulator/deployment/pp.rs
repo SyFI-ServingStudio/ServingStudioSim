@@ -175,7 +175,6 @@ pub(super) fn build_pipeline(
     bridge: &PerfApiBridge,
     worker_config: &WorkerConfig,
 ) -> anyhow::Result<BuiltPipeline> {
-    super::ensure_step_budget(arch, worker_config.max_batch_tokens)?;
     let pipeline = programs::pipeline(arch, gpu_name, model_name, bridge)?;
     let stages: Vec<Arc<StageModel>> = pipeline.stages.into_iter().map(Arc::new).collect();
     let stage_layouts: Vec<KvCacheLayout> =
@@ -271,6 +270,7 @@ pub(super) fn worker_config(
         cost_log: io.cost_log_policy()?,
         gpu_time_multiplier: *gpu_time_multiplier,
         max_batch_tokens: Some(*max_batch_tokens),
+        max_num_seqs: worker.max_num_seqs(),
         pending_order: *pending_order,
         prefix_cache,
         balance_decode_microbatches: *balance_decode_microbatches,

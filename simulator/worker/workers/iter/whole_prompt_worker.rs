@@ -37,7 +37,7 @@ pub struct WholePromptWorker<M: IterwiseUnifiedModel> {
     /// still run alone beside the decodes.
     pub(super) max_batch_tokens: u32,
     /// The most requests one partition runs at once
-    /// (`IterwiseUnifiedModel::max_running_requests`).
+    /// (`WorkerConfig::max_num_seqs`).
     pub(super) max_running_requests: Option<u32>,
     pub(super) batch_plan: IterBatchPlan,
     pub(super) input: UnifiedArchInput,
@@ -461,15 +461,15 @@ mod tests {
     }
 
     #[test]
-    fn the_models_running_cap_bounds_what_starts() {
+    fn the_workers_running_cap_bounds_what_starts() {
         let rows = [(0, 8, 3), (1, 8, 3), (2, 8, 3)];
         let store = shared_with(&rows);
         let mut worker = build_whole_prompt_worker(
             WorkerId(0),
             "main",
-            Arc::new(FakeModel::with_running_cap(1.0, 2)),
+            Arc::new(FakeModel::for_ms(1.0)),
             Rc::clone(&store),
-            WorkerConfig::default(),
+            WorkerConfig { max_num_seqs: Some(2), ..WorkerConfig::default() },
             None,
             PoolId(0),
             "test-gpu",

@@ -61,7 +61,7 @@ pub(crate) fn build_whole_prompt_worker<M: IterwiseUnifiedModel>(
         prefix_cache_logger,
     );
 
-    let max_running_requests = running_cap(model.max_running_requests());
+    let max_running_requests = running_cap(config.max_num_seqs);
     WholePromptWorker {
         context: essentials.context,
         kv_store,

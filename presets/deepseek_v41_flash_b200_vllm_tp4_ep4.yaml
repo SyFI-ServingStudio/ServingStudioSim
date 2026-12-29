@@ -35,8 +35,6 @@ pools:
             1856, 1872, 1888, 1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048]
           model_config: model/config/deepseek_v41_flash.json
           fp8: true
-          max_num_batched_tokens: 2048
-          max_num_seqs: 64
           # The capture's --max-model-len. Omitted, it defaults to the
           # checkpoint's 1048576; it is a timing input (the FlashMLA prefill
           # workspace, the indexer's padded logits rows), so this pin keeps the
@@ -52,6 +50,7 @@ pools:
           # first and spends the remaining budget on prefill chunks in the same
           # iteration (mixed batches).
           max_batch_tokens: 2048
+          max_num_seqs: 64
           batch_policy: mix
           # recommended_gpu_time_multiplier from the capture-2 kernel alignment
           # (Analyzer al_6e04cf7b..., sum of measured GPU cycle / sum of

@@ -30,7 +30,6 @@ pools:
         fp8: true
         kv_pool_pages: 5125
         max_model_len: 1048576
-        max_requests: 64
         model_config: model/config/minimax_m4.json
         request_block_popularity_file: model/expert_popularity/minimax_m4_official_tp7_batch.request_blocks.json
         router_bias_scale: 0.0
@@ -42,6 +41,7 @@ pools:
         type: speculative
         attn_gpu_memory_gb: 51.7
         max_batch_tokens: 1024
+        max_num_seqs: 64
         draft_tokens: 7
         acceptance_seed: 73
         batch_policy: mix

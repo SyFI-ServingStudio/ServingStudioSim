@@ -40,8 +40,6 @@ pools:
             1856, 1872, 1888, 1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048]
           model_config: model/config/deepseek_v41_flash.json
           fp8: true
-          max_num_batched_tokens: 2048
-          max_num_seqs: 64
           max_model_len: 131072
           # Recorded target routes of this deployment (TP4 EP4, DSpark k=5),
           # sampled in verify-width groups. The draft MoE routes uniformly.
@@ -52,6 +50,7 @@ pools:
           type: speculative
           # Decode spends the 2048-token budget in verify rows (6 per request).
           max_batch_tokens: 2048
+          max_num_seqs: 64
           draft_tokens: 5
           # vLLM KV pool per GPU in the capture: 566,723 blocks x 152,064 B
           # ("GPU KV cache size: 40,746,855 tokens").

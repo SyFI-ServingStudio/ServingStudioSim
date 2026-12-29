@@ -1316,7 +1316,13 @@ pub enum IterWorkerSel {
         /// `ChunkedPrefill::max_batch_tokens`, which is a hard cap that chunks
         /// prefills to fit; this budget is soft — one whole prefill may exceed it.)
         #[serde(default)]
+        #[param(cache_key)]
         max_batch_tokens: Option<u32>,
+        /// Maximum simultaneous running requests per attention DP rank, including
+        /// all in-flight microbatches. Required when sizing per-request engine buffers.
+        #[serde(default)]
+        #[param(cache_key)]
+        max_num_seqs: Option<u32>,
         /// Order in which queued requests are offered to the admission gates.
         #[serde(default)]
         #[param(string, default = "session-start", choices = PENDING_ORDER_CHOICES)]
@@ -1359,7 +1365,13 @@ pub enum IterWorkerSel {
         /// `Barebone::max_batch_tokens`. None = unbounded (`u32::MAX`
         /// internally).
         #[serde(default)]
+        #[param(cache_key)]
         max_batch_tokens: Option<u32>,
+        /// Maximum simultaneous running requests per attention DP rank, including
+        /// all in-flight microbatches. Required when sizing per-request engine buffers.
+        #[serde(default)]
+        #[param(cache_key)]
+        max_num_seqs: Option<u32>,
         /// Order in which queued requests are offered to the admission gates.
         /// `session-start` favours long-lived conversations (and so the largest
         /// retained prefixes); `fifo` is plain request arrival order.
@@ -1391,7 +1403,13 @@ pub enum IterWorkerSel {
         #[serde(flatten)]
         kv_accounting: KvAccountingSpec,
         /// Chunked-prefill cap: max tokens per batch.
+        #[param(cache_key)]
         max_batch_tokens: u32,
+        /// Maximum simultaneous running requests per attention DP rank, including
+        /// all in-flight microbatches. Required when sizing per-request engine buffers.
+        #[serde(default)]
+        #[param(cache_key)]
+        max_num_seqs: Option<u32>,
         /// How resident decode shares an iteration with chunked prefill.
         /// `mix` charges both to the same token budget. Under
         /// `separate-prefill-priority`, any runnable prefill makes that
@@ -1520,7 +1538,13 @@ pub enum IterWorkerSel {
         /// rows, so a resident decode costs the whole verify width here, and
         /// every scheduled request also costs the arch's drafting slots
         /// (DFlash: `draft_tokens`; MTP: none).
+        #[param(cache_key)]
         max_batch_tokens: u32,
+        /// Maximum simultaneous running requests per attention DP rank, including
+        /// all in-flight microbatches. Required when sizing per-request engine buffers.
+        #[serde(default)]
+        #[param(cache_key)]
+        max_num_seqs: Option<u32>,
         /// Candidate positions drafted per request per iteration. Must equal the
         /// arch selector's `draft_tokens`: it picks the profiled verify shape.
         #[param(default = 5, cache_key)]
@@ -1650,7 +1674,13 @@ pub enum IterWorkerSel {
         #[serde(flatten)]
         kv_accounting: KvAccountingSpec,
         /// Chunked-prefill cap: max tokens per microbatch.
+        #[param(cache_key)]
         max_batch_tokens: u32,
+        /// Maximum simultaneous running requests per attention DP rank, including
+        /// all in-flight microbatches. Required when sizing per-request engine buffers.
+        #[serde(default)]
+        #[param(cache_key)]
+        max_num_seqs: Option<u32>,
         /// GPU wall/kernel time multiplier (≥ 1.0); models inter-kernel overhead
         /// (see [`default_gpu_time_multiplier`]). cost_log stays pre-scale.
         #[serde(default = "default_gpu_time_multiplier")]
@@ -1844,6 +1874,27 @@ pub enum IterWorkerSel {
 }
 
 impl IterWorkerSel {
+    pub(crate) fn max_num_seqs(&self) -> Option<u32> {
+        match self {
+            Self::Barebone { max_num_seqs, .. }
+            | Self::HpUnified { max_num_seqs, .. }
+            | Self::ChunkedPrefill { max_num_seqs, .. }
+            | Self::Speculative { max_num_seqs, .. }
+            | Self::PipelineChunkedPrefill { max_num_seqs, .. } => *max_num_seqs,
+            Self::PdPrefill { .. } | Self::PdDecode { .. } => None,
+        }
+    }
+
+    pub(crate) fn max_batch_tokens(&self) -> Option<u32> {
+        match self {
+            Self::Barebone { max_batch_tokens, .. } | Self::HpUnified { max_batch_tokens, .. } => *max_batch_tokens,
+            Self::ChunkedPrefill { max_batch_tokens, .. }
+            | Self::Speculative { max_batch_tokens, .. }
+            | Self::PipelineChunkedPrefill { max_batch_tokens, .. } => Some(*max_batch_tokens),
+            Self::PdPrefill { .. } | Self::PdDecode { .. } => None,
+        }
+    }
+
     /// The selector's KV accounting knobs; every iteration-wise worker owns KV.
     pub(crate) fn kv_accounting(&self) -> KvAccountingSpec {
         match self {

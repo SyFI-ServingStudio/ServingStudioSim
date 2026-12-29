@@ -186,7 +186,7 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
         }
         None => kv_store,
     };
-    let max_running_requests = running_cap(model.max_running_requests());
+    let max_running_requests = running_cap(config.max_num_seqs);
 
     let flow = SpeculativeFlow {
         context: essentials.context,
@@ -710,7 +710,7 @@ mod tests {
     /// one-token outputs (which never become a resident decode) included, and
     /// a queued request takes a slot as soon as one frees.
     #[test]
-    fn a_model_cap_bounds_prefills_and_decodes_together() {
+    fn a_worker_cap_bounds_prefills_and_decodes_together() {
         use std::sync::atomic::{AtomicU32, Ordering};
         const CAP: u32 = 2;
         struct CappedModel {
@@ -736,9 +736,6 @@ mod tests {
             fn gpus_per_replica(&self) -> u16 {
                 1
             }
-            fn max_running_requests(&self) -> Option<u32> {
-                Some(CAP)
-            }
         }
         let outputs = [OUTPUT_TOKENS, 1, 1, 1, OUTPUT_TOKENS, OUTPUT_TOKENS];
         let rows: Vec<_> = (0u32..)
@@ -762,6 +759,7 @@ mod tests {
             });
             let mut config = config(KvAdmissionConfig::FullFootprint);
             config.max_batch_tokens = Some(max_batch_tokens);
+            config.max_num_seqs = Some(CAP);
             let mut worker = build_speculative_worker(
                 WorkerId(0),
                 "main",

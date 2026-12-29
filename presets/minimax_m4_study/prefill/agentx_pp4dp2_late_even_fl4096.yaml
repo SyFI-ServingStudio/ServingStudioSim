@@ -30,7 +30,6 @@ pools:
         dp_size: 2
         expert_popularity_file: model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
         fp8: true
-        max_batch_tokens: 8192
         model_config: model/config/minimax_m4.json
         pp_size: 4
         routing: popularity

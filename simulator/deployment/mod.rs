@@ -45,17 +45,6 @@ pub fn build_flow(
     }
 }
 
-/// The worker's step budget is the one its arch is built for: the arch sizes buffers and picks kernels by it.
-fn ensure_step_budget(arch: &IterArchSel, worker: Option<u32>) -> anyhow::Result<()> {
-    let Some(built_for) = arch.max_batch_tokens() else { return Ok(()) };
-    ensure!(
-        worker == Some(built_for),
-        "the arch is built for steps of at most {built_for} tokens, but its worker runs {}; give both the same budget",
-        worker.map_or("whole prompts, without a budget".to_string(), |tokens| format!("up to {tokens} (max_batch_tokens)"))
-    );
-    Ok(())
-}
-
 /// One pool group's bound on the requests it serves: the pool's role, its
 /// arch's longest request, and a speculative worker's draft width (`None` for
 /// any other worker). `simulator dry-run --report-json` writes these under
@@ -217,20 +206,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_worker_runs_the_step_budget_its_arch_is_built_for() {
-        let arch = |extra: &str| serde_yaml::from_str::<IterArchSel>(&format!("{{model_config: model/config/deepseek_v41_flash.json, fp8: true, {extra}}}"));
-        // An arch that sizes its buffers by the budget has no default for it.
-        for tag in ["type: deepseek_v41_vllm, routing: uniform, cudagraph_capture_sizes: [], max_num_seqs: 64", "type: deepseek_v4_vllm, routing: uniform"] {
-            assert!(arch(tag).unwrap_err().to_string().contains("max_num_batched_tokens"));
+    fn the_worker_supplies_model_build_limits() {
+        let parse = |extra: &str, limits: &str| serde_yaml::from_str::<config::UnifiedPools>(&format!(
+            "main:
+  placement: least-queued
+  groups:
+    - gpu: test
+      replicas: 1
+      arch: {{type: deepseek_v41_vllm, routing: uniform, cudagraph_capture_sizes: [], model_config: m.json, fp8: true{extra}}}
+      worker: {{type: chunked_prefill, batch_policy: mix, attn_gpu_memory_gb: 80, max_batch_tokens: 4096{limits}}}"
+        ));
+        let cap = ", max_num_seqs: 32";
+        let pool = parse("", cap).unwrap();
+        let group = &pool.main.groups[0];
+        assert_eq!(group.worker.max_num_seqs(), Some(32));
+        let IterArchSel::DeepseekV41Vllm(model) = &group.arch else { panic!("unexpected arch") };
+        assert_eq!(model.max_num_batched_tokens, 4096);
+        assert_eq!(model.max_num_seqs, 32);
+        assert!(parse("", "").unwrap_err().to_string().contains("worker.max_num_seqs"));
+        assert!(parse("", ", max_num_seqs: 0").unwrap_err().to_string().contains("positive"));
+        for extra in [", max_num_batched_tokens: 4096", ", max_num_seqs: 32"] {
+            assert!(parse(extra, cap).unwrap_err().to_string().contains("move arch."));
         }
-        for tag in ["type: deepseek_v41_vllm, routing: uniform, cudagraph_capture_sizes: [], max_num_seqs: 64", "type: deepseek_v4_vllm, routing: uniform"] {
-            let arch = arch(&format!("{tag}, max_num_batched_tokens: 4096")).unwrap();
-            assert!(ensure_step_budget(&arch, Some(4096)).is_ok());
-            assert!(ensure_step_budget(&arch, Some(8192)).is_err() && ensure_step_budget(&arch, None).is_err());
+    }
+
+    #[test]
+    fn official_dcp8_requires_a_single_request_per_worker() {
+        let yaml = "main:
+  placement: least-queued
+  groups:
+    - gpu: test
+      replicas: 1
+      arch: {type: minimax_m4_official_dcp8, routing: uniform, model_config: m.json, draft_config: d.json, fp8: true, draft_tokens: 7, max_model_len: 8192}
+      worker: {type: speculative, attn_gpu_memory_gb: 80, max_batch_tokens: 1024, draft_tokens: 7, max_num_seqs: 1}";
+        serde_yaml::from_str::<config::UnifiedPools>(yaml).unwrap();
+        for replacement in ["", ", max_num_seqs: 2"] {
+            let invalid = yaml.replace(", max_num_seqs: 1", replacement);
+            let error = serde_yaml::from_str::<config::UnifiedPools>(&invalid).unwrap_err();
+            assert!(error.to_string().contains("requires worker.max_num_seqs = 1"));
         }
-        // No budget of its own: any worker.
-        let arch = arch("type: llama3_dense").unwrap();
-        assert!(ensure_step_budget(&arch, None).is_ok());
     }
 
     const WORKLOAD: &str = "workload: { trace_files: [t.csv], input_file_format: \

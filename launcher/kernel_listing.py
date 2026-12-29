@@ -21,6 +21,7 @@ from typing import Any
 
 from . import memory_layout
 from .exec import REPO_ROOT, _build_subprocess_env, binary_path, cargo_build
+from .schema.loader import load_schema
 
 #: Pool whose arch is one half of an AFD split → the binary's selector.
 _AFD_POOLS = ("attn", "ffn")
@@ -30,7 +31,9 @@ class ListingError(Exception):
     """The preset, pool or batch cannot be listed; the message says why."""
 
 
-def listing_config(candidate: Mapping[str, Any], pool: str | None, group: int = 0) -> dict:
+def listing_config(
+    candidate: Mapping[str, Any], pool: str | None, group: int = 0, *, build_type: str = "release"
+) -> dict:
     """The binary's config for one pool of an expanded preset (without its batch)."""
     pools = candidate["pools"]
     if pool is None:
@@ -43,8 +46,9 @@ def listing_config(candidate: Mapping[str, Any], pool: str | None, group: int = 
     if "arch" not in chosen:
         raise ListingError(f"pool {pool!r} runs no model")
     selector = pool if candidate["deployment"] == "afd" and pool in _AFD_POOLS else "iter"
+    arch = load_schema(build_type).prediction_arch(chosen["arch"], chosen.get("worker", {}))
     return {
-        "arch": {selector: chosen["arch"]},
+        "arch": {selector: arch},
         "gpu": chosen["gpu"],
         "model_name": candidate["deployment"],
         "backends": {
@@ -410,7 +414,7 @@ def main(argv: list[str]) -> int:
 
     from .__main__ import _apply_overrides, _expand_preset
     from .corpus import CorpusError, resolve_hf_references
-    from .schema.loader import PresetError, _load_preset, load_schema
+    from .schema.loader import PresetError, _load_preset
 
     if not args.layout and (args.layers or args.size):
         parser.error("--layers and --size only apply with --layout")
@@ -425,7 +429,7 @@ def main(argv: list[str]) -> int:
             raise ListingError(f"the preset expands to {len(candidates)} runs; fix its sweep")
         rank = None if args.rank is None else [int(part) for part in args.rank.split("/")]
         listing = list_kernels(
-            listing_config(candidates[0], args.pool),
+            listing_config(candidates[0], args.pool, build_type=args.build_type),
             read_batch(args.batch),
             args.build_type,
             rank,
