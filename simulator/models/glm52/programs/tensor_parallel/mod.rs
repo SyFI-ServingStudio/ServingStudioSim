@@ -204,6 +204,7 @@ impl Target {
         let mut selected = (!self.layers[layers.start].attention.computes_index()).then(|| SelectedTokens {
             indices: dsl::input_port("selected_tokens", row(Dim::param("index_topk", self.index_top_k)), DType::Fp32, false),
             indexer_query: None,
+            missing_rows: None,
         });
         let last = layers.end == self.layers.len();
         let hidden = self.forward_layers(layers, hidden, &mut selected);
@@ -311,6 +312,7 @@ pub fn attention_path(parallel: &Glm52VllmNvfp4DsaMoeParallel, verify_width: u32
         kernels: AttentionKernels::TrtllmFp8,
         scoring_heads: None,
         prefill_rows_follow_decode: true,
+        host_latent: None,
     }
 }
 

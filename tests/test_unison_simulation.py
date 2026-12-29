@@ -99,6 +99,10 @@ DEEPSEEK_V41_DP_DSPARK = (
 )
 ERGO_DSPARK = "Ergo/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark_speculative"
 GLM52_DP = "GLM-5.2-NVFP4/glm52_vllm_nvfp4_dp_attn_dsa_moe_chunked_prefill"
+HISPARSE = {
+    "hisparse_buffer_tokens": 65536,
+    "hisparse_miss_table": "model/hisparse/glm53_swe_rebench_ring_warm.json",
+}
 GLM52_MTP = "GLM-5.2-NVFP4/glm52_vllm_nvfp4_dsa_moe_speculative"
 GLM53_DFLASH2 = "GLM-5.3-NVFP4/glm53_vllm_nvfp4_dsa_moe_dflash2_speculative"
 GLM53_FLASH_DESIGN = (
@@ -210,7 +214,7 @@ def _glm53_pd() -> dict:
     DP attention, on HiSparse: without it the draft's KV would grow with a context
     the prefill sends none of."""
     prefill = _public_pools("GLM-5.2-NVFP4/glm52_vllm_nvfp4_pp_dsa_moe_pipeline_chunked_prefill")
-    decode = _glm53_dp_dflash2(hisparse_buffer_tokens=65536)
+    decode = _glm53_dp_dflash2(**HISPARSE)
     (prefill_group,) = prefill["pools"]["stage"]["groups"]
     (decode_group,) = decode["pools"]["main"]["groups"]
     prefill_group["worker"]["pd_release"] = "retain"
@@ -220,35 +224,6 @@ def _glm53_pd() -> dict:
         "network": {"inter_fabric": "infiniband"},
         "pools": {"prefill": prefill["pools"]["stage"], "decode": decode["pools"]["main"]},
     }
-
-
-def _minimax_m4_hisparse(**arch_params) -> dict:
-    """The tracked MiniMax-M4 decode with its KV cache in host memory. The buffer is
-    shorter than most prompts and the misses are made up: the repository has no
-    table for this model."""
-    tree = _tracked("minimax_m4_study/decode/v31_owner_g8_k7.yaml")
-    pool = tree["pools"]["main"]
-    (group,) = pool["groups"]
-    group["arch"] |= {
-        "hisparse_buffer_tokens": 2048,
-        "hisparse_gpus_per_node": 8,
-        "hisparse_miss_table": {
-            "source": "synthetic, for tests",
-            "top_k": 2048,
-            "widths": [1, 8],
-            "ctx_points": [2048.0, 8192.0],
-            "buffers": [
-                {
-                    "buffer_tokens": 2048,
-                    "misses_per_layer": [[101.3, 307.9], [399.7, 1203.1]],
-                    "prefetchable_fraction": [[0.0, 0.0], [0.0, 0.0]],
-                }
-            ],
-        },
-        **arch_params,
-    }
-    group["arch"] = {key: value for key, value in group["arch"].items() if value is not None}
-    return {"deployment": tree["deployment"], "pools": {"main": pool}}
 
 
 def _llama_dp_decode() -> dict:
@@ -292,10 +267,13 @@ CASES = {
     "glm52_mtp_ep8": lambda: _public_variant(
         GLM52_MTP, {"ep_size": 8, "nvl_num_gpu": 8, "max_model_len": 131072}
     ),
-    "glm52_dp_hisparse": lambda: _public_variant(GLM52_DP, {"hisparse_buffer_tokens": 65536}),
+    "glm52_dp_hisparse": lambda: _public_variant(GLM52_DP, HISPARSE),
+    "glm52_dp_hisparse_load_once": lambda: _public_variant(
+        GLM52_DP, {**HISPARSE, "hisparse_prefill": "load_once"}
+    ),
     "glm53_dp_dflash2": _glm53_dp_dflash2,
     "glm53_dp_dflash2_mega_moe": lambda: _glm53_dp_dflash2(expert_exchange="mega_moe"),
-    "glm53_dp_dflash2_hisparse": lambda: _glm53_dp_dflash2(hisparse_buffer_tokens=65536),
+    "glm53_dp_dflash2_hisparse": lambda: _glm53_dp_dflash2(**HISPARSE),
     "glm53_flash_design_kda_tp8": lambda: _public_pools(GLM53_FLASH_DESIGN, kda_tp_gpus=8),
     "glm53_flash_design_mega_moe": lambda: _public_variant(
         GLM53_FLASH_DESIGN, {"expert_exchange": "mega_moe"}
@@ -319,14 +297,6 @@ CASES = {
         {"type": "pipeline_chunked_prefill", "max_batch_tokens": 4096},
         pp_size=1,
         max_batch_tokens=4096,
-    ),
-    "minimax_m4_owner_hisparse": _minimax_m4_hisparse,
-    "minimax_m4_dp8_hisparse_load_once": lambda: _minimax_m4_hisparse(
-        type="minimax_m4_dp_attn_ep_moe_dspark",
-        dp_size=8,
-        tp_size=None,
-        attention_prologue=None,
-        hisparse_prefill="load_once",
     ),
     "llama_dp_decode": _llama_dp_decode,
 }
@@ -362,12 +332,6 @@ def _config(deployment: dict, directory: Path) -> dict:
     if "network" in deployment:
         tree["network"] = deployment["network"]
     groups = [group for pool in tree["pools"].values() for group in pool["groups"]]
-    for group in groups:
-        # A miss table written out in the deployment becomes the file the param names.
-        if isinstance(table := group["arch"].get("hisparse_miss_table"), dict):
-            path = directory / "hisparse_miss_table.json"
-            path.write_text(json.dumps(table))
-            group["arch"]["hisparse_miss_table"] = str(path)
     speculative = any("speculative" in group["worker"]["type"] for group in groups)
     trace = directory / "trace.csv"
     # These graphs run no prefill chunk.
@@ -430,8 +394,7 @@ UNATTRIBUTED: dict[str, tuple[str, ...]] = {
             *(name for name in CASES if name.startswith(("glm53_dp_", "glm53_flash_design_"))),
             "ergo_tp8",
             "ergo_pp1",
-            "minimax_m4_owner_hisparse",
-            "minimax_m4_dp8_hisparse_load_once",
+            "glm52_dp_hisparse_load_once",
         ],
         (),
     ),

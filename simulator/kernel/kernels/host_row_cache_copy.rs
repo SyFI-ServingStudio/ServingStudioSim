@@ -1,10 +1,10 @@
 //! Copy of the rows an admission found missing ([`host_row_cache_admit`](super::host_row_cache_admit)) into another layer's GPU buffer,
-//! for a layer that reuses the selection. The axes are the admission's.
+//! for a layer that reuses the selection. The axes are the admission's, with other points.
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, Basis, KernelSpec, PastGrid};
-use crate::kernels::host_row_cache_admit::{check_row_bytes, MISSING_ROW_POINTS, REQUEST_POINTS};
+use crate::kernels::engine::{register_kernel, KernelSpec, PastGrid};
+use crate::kernels::host_row_cache_admit::{check_row_bytes, launches_of_most_requests, REQUEST_POINTS};
 use crate::sweep::SweepGrid;
 use crate::{KernelConfig, SweepCoords};
 
@@ -24,6 +24,13 @@ pub struct HostRowCacheCopyKernelInput {
 
 pub struct HostRowCacheCopySpec;
 
+/// One CTA works per 700 rows and copies 512 at a time, so until about five CTAs fill the link the time drops where another CTA starts
+/// and jumps where a CTA needs a second round: a point on each side of those steps.
+const MISSING_ROW_POINTS: [u32; 36] = [
+    0, 8, 64, 128, 256, 512, 520, 700, 704, 768, 1024, 1032, 1400, 1408, 1536, 1544, 2048, 2100, 2112, 2800, 2816, 3500, 3520, 4096, 6144, 8192,
+    12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072, 262144, 524288,
+];
+
 /// Rows one request can miss at most in the profiled plans: 8 query rows of 2048 selections.
 const MOST_ROWS_PER_REQUEST: f64 = 16384.0;
 
@@ -32,7 +39,9 @@ impl KernelSpec for HostRowCacheCopySpec {
     type Input = HostRowCacheCopyKernelInput;
 
     const KIND: KernelKind = "host_row_cache_copy";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(|_config, input, _backend| {
+        launches_of_most_requests(input.requests, input.missing_rows, |requests, missing_rows| HostRowCacheCopyKernelInput { requests, missing_rows })
+    });
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![REQUEST_POINTS.map(f64::from).to_vec(), MISSING_ROW_POINTS.map(f64::from).to_vec()])

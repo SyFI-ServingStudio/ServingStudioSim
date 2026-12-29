@@ -28,7 +28,7 @@ use contract::weight_layout::WeightLayout;
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{
-    AllReduceFusionSpec, AllReduceSpec, CompressStatePrefillSpec, CuteGemmRsSpec, DeepSelectTopkSpec, ElementwiseSpec, FixedCollectiveSpec,
+    AllReduceFusionSpec, AllReduceSpec, CompressStatePrefillSpec, CuteGemmRsSpec, DeepSelectTopkSpec, ElementwiseSpec, FixedCollectiveSpec, HostRowCacheAdmitSpec,
     FlashinferAttnRectSpec, FusedAgGemmSpec, FusedBlockIndexerPrefillSpec, FusedNormRopeCastSpec, MegaGateSpec, MegaMoeSpec, MoeEpReduceScatterSpec,
     QkNormRopeFp8KvWritePooledIndexSpec, QkNormRopeFp8KvWriteSpec, ResidualRmsNormSpec, RmsNormMxfp8Spec, RmsNormSpec, RowAllGatherSpec, SiluAndMulSpec,
     SingleGemmSpec,
@@ -52,6 +52,7 @@ fn backend_defaults(parallel: &MinimaxM4Parallel, samples: bool) -> BackendDefau
         .kind_with_dtype::<SingleGemmSpec>(DType::Mxfp8E4m3, &backends.mxfp8_gemm)
         .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &backends.bf16_gemm)
         .kind::<ElementwiseSpec>(&backends.elementwise)
+        .kind::<HostRowCacheAdmitSpec>(&["cuda_cluster_ring"])
         .kind::<ResidualRmsNormSpec>(&backends.attn_residual_norm)
         .kind::<SiluAndMulSpec>(&backends.act)
         .kind::<RowAllGatherSpec>(&backends.sp_collective)
@@ -125,7 +126,7 @@ pub(super) fn build_layers(name: String, model: &MinimaxM4ModelCfg, draft_config
     for part in kv_cache_layout.parts.iter_mut().filter(|part| part.model != ModelRole::Draft) {
         part.bytes_per_entry = part.bytes_per_entry / u64::from(model.num_hidden_layers) * u64::from(layers.end - layers.start);
     }
-    let host_kv = hisparse.map(|config| HostKv::new(model, parallel.attention, config, &kv_cache_layout)).transpose().map_err(invalid)?;
+    let host_kv = hisparse.map(|config| HostKv::new(model, parallel.attention, parallel.draft_tokens + 1, config, &kv_cache_layout)).transpose().map_err(invalid)?;
     let deployment = Deployment::new(model, &parallel, host_kv.clone());
     let (tensor_parallel_size, data_parallel_size) = (deployment.tensor_parallel_size, deployment.data_parallel_size);
     let redundant = parallel.expert_placement.num_slots(model.n_routed_experts as usize) as u32 - model.n_routed_experts;

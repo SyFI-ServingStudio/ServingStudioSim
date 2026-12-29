@@ -38,7 +38,7 @@ mod hyper_connection;
 mod identity;
 mod group_exchange;
 mod fused_all_reduce_limit;
-mod host_kv;
+mod host_row_cache;
 mod grouped_gemm;
 pub mod hisparse;
 mod kda;
@@ -101,7 +101,7 @@ pub use composition::{fastest, repeat, Candidate};
 pub use dense_latent_attention::{dense_attention, gather_latent_cache, merge_attention_states, DenseAttentionHeads};
 pub use engram::{engram_gate, engram_lookup, EngramTable};
 pub use fused_all_reduce_limit::{fused_all_reduce_refusal, FusedAllReduceLimit};
-pub use host_kv::host_kv_miss_copy;
+pub use host_row_cache::{host_row_cache_admit, host_row_cache_copy, HostRowCache};
 pub use moe_alltoall::{moe_alltoall_prepare, moe_alltoall_with_rows, ExpertAlltoall};
 pub use identity::{approximate_dtype, approximate_view, packed, quantized_by_consumer, quantized_by_producer, reshape};
 pub use gdn::{

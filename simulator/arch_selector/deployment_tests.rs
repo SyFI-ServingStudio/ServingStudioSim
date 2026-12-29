@@ -395,30 +395,3 @@ arch_types! {
     qwen3_vllm_moe_dp_attn_ep_ffn
     qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative
 }
-
-// ───────────────────────── MiniMax-M4 with HiSparse ─────────────────────────
-
-const MINIMAX_M4_POPULARITY: &str = "model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json";
-
-/// No preset turns it on. M4 has no measured miss curve; the GLM-5.3 one stands in.
-#[test]
-#[ignore = "needs profile.db, the Python perf_api and the presets' captures: just test-arch-golden deployment_tests"]
-fn minimax_m4_hisparse() {
-    let mut golden = Golden::open("deployments/minimax_m4_hisparse");
-    for (tag, draft_tokens) in ["minimax_m4_tp_attn_ep_moe_dspark", "minimax_m4_dp_attn_ep_moe_dspark", "minimax_m4_owner_attn_ep_moe_dspark"].into_iter().flat_map(|tag| [(tag, 7), (tag, 0)]) {
-        let mut deployment = Deployment { gpu: "NVIDIA B300".into(), arch: Map::new(), backends: None, presets: Vec::new() };
-        for (param, value) in [("type", json!(tag)), ("model_config", local_file(&json!("model/config/minimax_m4.json"))), ("fp8", json!(true)), ("draft_tokens", json!(draft_tokens)), ("routing", json!("popularity")),
-            ("expert_popularity_file", local_file(&json!(MINIMAX_M4_POPULARITY)))] {
-            deployment.arch.insert(param.into(), value);
-        }
-        for (prefill, exposed_io_fraction) in [("none", 1.0), ("load_once", 0.5)] {
-            for (param, value) in [("hisparse_buffer_tokens", json!(65536)), ("hisparse_gpus_per_node", json!(8)), ("hisparse_h2d_gb_per_s", json!(50.0)), ("hisparse_prefill", json!(prefill)),
-                ("hisparse_exposed_io_fraction", json!(exposed_io_fraction)), ("hisparse_miss_table", local_file(&json!("model/hisparse/glm53_swe_rebench_lru_warm.json")))] {
-                deployment.arch.insert(param.into(), value);
-            }
-            let name = format!("{tag} k={draft_tokens} prefill={prefill} exposed={exposed_io_fraction}");
-            compare(&mut golden, &name, &deployment);
-        }
-    }
-    golden.finish();
-}

@@ -1,18 +1,19 @@
 //! `type: glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2`
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Error, Result};
 use model_shared::dflash2_draft::checkpoint::GLM53_DFLASH2;
 use model_shared::dflash2_draft::{Dflash2DraftChain, DraftAttention, DraftTopk, DRAFT_ATTENTIONS, DRAFT_TOPKS};
 use model_shared::expert_exchange::{ExpertExchange, EXPERT_EXCHANGES};
 use model_shared::iterwise::sorted_capture_sizes;
 use model_shared::routing::ExpertDemandSource;
 use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
+use op::hisparse::HisparseConfig;
 use kernel::PerfApiBridge;
 use language::compile::LayerFolding;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
-use super::{num_sparse_layers, nvfp4_model_cfg, HisparseParams};
+use super::{num_sparse_layers, nvfp4_model_cfg};
 use crate::dflash2::Dflash2Deployment;
 use crate::programs::data_parallel::{self, DataParallelOptions, UnisonGlm52DpModel};
 use crate::programs::data_parallel::rules::{DsaTopkDecode, Glm52VllmNvfp4DpAttnParallel, DSA_TOPK_DECODES};
@@ -105,15 +106,11 @@ pub struct Glm53VllmNvfp4DpAttnEpMoeDflash2 {
     #[param(cache_key)]
     pub indexer_shard_candidates: Option<u32>,
     /// SGLang HiSparse KV offload (`op::hisparse`), enabled by setting
-    /// `hisparse_buffer_tokens` (the per-request LRU device buffer, latent
+    /// `hisparse_buffer_tokens` (the per-request device buffer, latent
     /// token slots per layer). Absent: the whole cache stays on the GPU.
     #[serde(default)]
     #[param(cache_key)]
     pub hisparse_buffer_tokens: Option<u32>,
-    /// Indexer selection per layer per query position (default 2048).
-    #[serde(default)]
-    #[param(cache_key)]
-    pub hisparse_top_k: Option<u32>,
     /// Host DRAM per node for the offloaded latent, GB (default 2000).
     #[serde(default)]
     #[param(cache_key)]
@@ -122,31 +119,11 @@ pub struct Glm53VllmNvfp4DpAttnEpMoeDflash2 {
     #[serde(default)]
     #[param(cache_key)]
     pub hisparse_gpus_per_node: Option<u16>,
-    /// Host -> device bandwidth per GPU, GB/s (default 50).
-    #[serde(default)]
-    #[param(cache_key)]
-    pub hisparse_h2d_gb_per_s: Option<f64>,
-    /// Share of the miss copy not hidden by the IndexShare prefetch
-    /// (default 0.5).
-    #[serde(default)]
-    #[param(cache_key)]
-    pub hisparse_exposed_io_fraction: Option<f64>,
-    /// Overlap of consecutive verify rows' top-k selections (default 0.5).
-    #[serde(default)]
-    #[param(cache_key)]
-    pub hisparse_intra_step_overlap: Option<f64>,
-    /// Replay-measured miss table (JSON, `tools/dsa-topk-capture/`); replaces
-    /// the analytic miss curve and `hisparse_intra_step_overlap`. Absent:
-    /// the analytic model.
+    /// Misses per step, replayed from real selections (JSON, `op::hisparse::MissTable`, made by
+    /// `tools/dsa-topk-capture/`). Required with HiSparse, with the deployment's buffer and top-k in it.
     #[serde(default)]
     #[param(cache_key)]
     pub hisparse_miss_table: Option<String>,
-    /// Measured decode kernel cost model (JSON, the HiSparse evaluator's
-    /// `costmodel_*.json`); replaces `exposed_io_fraction * bytes /
-    /// hisparse_h2d_gb_per_s` for decode misses. Absent: the bandwidth model.
-    #[serde(default)]
-    #[param(cache_key)]
-    pub hisparse_kernel_model: Option<String>,
     /// How a prefill chunk reads a host-resident prefix: `none` (default)
     /// or `load_once` (`op::hisparse::HisparsePrefill`).
     #[serde(default)]
@@ -214,18 +191,8 @@ impl Glm53VllmNvfp4DpAttnEpMoeDflash2 {
             indexer_shard_min_context: self.indexer_shard_min_context,
             indexer_shard_candidates: self.indexer_shard_candidates.unwrap_or(2_048),
         };
-        let hisparse = HisparseParams {
-            buffer_tokens: self.hisparse_buffer_tokens,
-            top_k: self.hisparse_top_k,
-            host_dram_gb_per_node: self.hisparse_host_dram_gb_per_node,
-            gpus_per_node: self.hisparse_gpus_per_node,
-            h2d_gb_per_s: self.hisparse_h2d_gb_per_s,
-            exposed_io_fraction: self.hisparse_exposed_io_fraction,
-            intra_step_overlap: self.hisparse_intra_step_overlap,
-            miss_table: self.hisparse_miss_table.as_deref(),
-            kernel_model: self.hisparse_kernel_model.as_deref(),
-            prefill: self.hisparse_prefill.as_deref(),
-        };
+        let hisparse = HisparseConfig::from_params(self.hisparse_buffer_tokens, self.hisparse_host_dram_gb_per_node, self.hisparse_gpus_per_node,
+            self.hisparse_miss_table.as_deref(), self.hisparse_prefill.as_deref()).map_err(Error::msg)?;
         let dflash2 = Dflash2Deployment {
             draft_tokens: self.draft_tokens,
             sliding_window: self.draft_sliding_window,
@@ -237,7 +204,7 @@ impl Glm53VllmNvfp4DpAttnEpMoeDflash2 {
                 conv_residual_norm: self.draft_conv_residual_norm,
             },
         };
-        let options = DataParallelOptions { hisparse: hisparse.config()?, dflash2: Some(dflash2) };
+        let options = DataParallelOptions { hisparse, dflash2: Some(dflash2) };
         data_parallel::build(name, &model, &parallel, &demand, &options, LayerFolding::AllIdentical, bridge).context(BUILD_CONTEXT)
     }
 }

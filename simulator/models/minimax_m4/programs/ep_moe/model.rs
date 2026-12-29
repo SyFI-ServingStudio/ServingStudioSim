@@ -217,17 +217,6 @@ impl MinimaxM4 {
         if let (Some(draft), Some(aux_hidden)) = (&self.draft, aux_hidden) {
             dsl::output_port("draft_tokens", self.per_group(|group| draft.forward(aux_hidden[group])));
         }
-        if let Some(host_kv) = &deployment.host_kv {
-            // The ranks of a head-parallel group copy the same blocks, each over its own link; an owner copies its own requests'.
-            let owners = if deployment.parallel.attention == AttentionPlacement::RequestOwned { deployment.tensor_parallel_size } else { 1 };
-            dsl::per_rank_with_local_batch(deployment.data_parallel_size, |_group| {
-                if owners == 1 {
-                    host_kv.price_copies(deployment.rows_per_request);
-                } else {
-                    dsl::per_rank_with_local_batch(owners, |_owner| host_kv.price_copies(deployment.rows_per_request));
-                }
-            });
-        }
     }
 
     /// The projection groups run at the same time and wall time is the slowest one's; a group with no rows writes zero.

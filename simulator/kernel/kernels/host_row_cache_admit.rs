@@ -13,19 +13,30 @@
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, Basis, KernelSpec, PastGrid};
+use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid, PastGrid};
 use crate::sweep::SweepGrid;
 use crate::{KernelConfig, SweepCoords};
 
 /// The kernels' own limit on requests in one launch.
-pub const HOST_ROW_CACHE_MAX_REQUESTS: u32 = 32;
+const MAX_REQUESTS: u32 = 32;
 
 pub(crate) const REQUEST_POINTS: [u32; 7] = [1, 2, 4, 8, 16, 24, 32];
 /// A launch runs even when nothing is missing, so the axis starts at 0. The last point is every selection of 32 requests with 8 query
 /// rows of 2048.
-pub(crate) const MISSING_ROW_POINTS: [u32; 22] = [
-    0, 128, 256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072, 262144, 524288,
+const MISSING_ROW_POINTS: [u32; 24] = [
+    0, 8, 64, 128, 256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072, 262144, 524288,
 ];
+
+/// More requests than one launch takes are launched in even groups. No other input is past the grid: a request cannot miss more rows than
+/// it selects.
+pub(crate) fn launches_of_most_requests<I>(requests: u32, missing_rows: u32, input: impl Fn(u32, u32) -> I) -> OffGrid<I> {
+    let launches = requests.div_ceil(MAX_REQUESTS);
+    if launches <= 1 {
+        return OffGrid::Trend;
+    }
+    let share = |total: u32, launch: u32| total / launches + u32::from(launch < total % launches);
+    OffGrid::Launches((0..launches).map(|launch| input(share(requests, launch), share(missing_rows, launch))).collect())
+}
 
 /// The row widths the kernels are compiled for: one layer's MLA latent and RoPE key in fp8, plain or with scales.
 pub(crate) fn check_row_bytes(row_bytes: u32) -> anyhow::Result<()> {
@@ -58,7 +69,9 @@ impl KernelSpec for HostRowCacheAdmitSpec {
     type Input = HostRowCacheAdmitKernelInput;
 
     const KIND: KernelKind = "host_row_cache_admit";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(|_config, input, _backend| {
+        launches_of_most_requests(input.requests, input.missing_rows, |requests, missing_rows| HostRowCacheAdmitKernelInput { requests, missing_rows })
+    });
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![REQUEST_POINTS.map(f64::from).to_vec(), MISSING_ROW_POINTS.map(f64::from).to_vec()])
@@ -131,6 +144,14 @@ mod tests {
         assert!(stripped((1, 3072)));
         assert!(!stripped((32, 65536)));
         assert!(stripped((32, 98304)));
+    }
+
+    /// Catches 33 requests priced as one launch, or rows lost in the split.
+    #[test]
+    fn more_requests_than_a_launch_takes_are_several_launches() {
+        assert!(matches!(launches_of_most_requests(32, 5000, |requests, rows| (requests, rows)), OffGrid::Trend));
+        let OffGrid::Launches(launches) = launches_of_most_requests(65, 5000, |requests, rows| (requests, rows)) else { panic!() };
+        assert_eq!(launches, [(22, 1667), (22, 1667), (21, 1666)]);
     }
 
     /// Catches a deployment priced from another kernel's rows: other widths take a different path in the source, or none.

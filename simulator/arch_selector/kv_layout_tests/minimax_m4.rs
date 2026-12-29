@@ -77,8 +77,7 @@ fn the_m4_tags_parse_their_hisparse_params() {
             "source": "unit test", "top_k": 2048, "widths": [1, 8],
             "ctx_points": [10000.0, 100000.0],
             "buffers": [{"buffer_tokens": 8192,
-                "misses_per_layer": [[160.0, 320.0], [800.0, 1600.0]],
-                "prefetchable_fraction": [[0.0, 0.0], [0.0, 0.0]]}]
+                "misses_per_layer": [[160.0, 320.0], [800.0, 1600.0]]}]
         })
         .to_string(),
     )
@@ -102,8 +101,6 @@ fn the_m4_tags_parse_their_hisparse_params() {
                 "routing": "uniform",
                 "hisparse_buffer_tokens": 8192,
                 "hisparse_gpus_per_node": 8,
-                "hisparse_h2d_gb_per_s": 64.0,
-                "hisparse_exposed_io_fraction": 1.0,
                 "hisparse_miss_table": path.to_string_lossy(),
                 "hisparse_prefill": "load_once",
             }))
@@ -111,13 +108,11 @@ fn the_m4_tags_parse_their_hisparse_params() {
         let c = hisparse(&sel).unwrap();
         assert_eq!(c.buffer_tokens, 8192);
         assert_eq!(c.gpus_per_node, Some(8));
-        assert_eq!(c.h2d_gb_per_s, 64.0);
-        assert_eq!(c.exposed_io_fraction, 1.0);
         assert_eq!(
             c.prefill,
             op::hisparse::HisparsePrefill::LoadOnce
         );
-        assert!(c.miss_table.is_some());
+        assert_eq!(c.miss_table.source, "unit test");
         let plain: IterArchSel =
             serde_json::from_value(serde_json::json!({
                 "type": tag,

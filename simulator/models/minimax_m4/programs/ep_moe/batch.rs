@@ -44,12 +44,10 @@ pub const OWN_CACHE_ROWS: RowCountSource = RowCountSource::Named("own_cache_rows
 pub const MERGED_CANDIDATES: RowCountSource = RowCountSource::Named("merged_candidates");
 /// In an EP rank's batch: the index keys this rank completes in the iteration.
 pub const INDEX_KEYS: RowCountSource = RowCountSource::Named("index_keys");
-/// The requests of [`HOST_KV_READERS`].
-pub const HOST_KV_REQUESTS: RowCountSource = RowCountSource::Named("host_kv_requests");
 /// Row counts the batches built here give (some only the named batch they are counted on).
 pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
     SHARD_ROWS, EVEN_GROUP_ROWS, LOGITS_ROWS, SAMPLED_ROWS, SAMPLED_REQUESTS, INDEXER_SLICE_ROWS, OWN_CACHE_ROWS, MERGED_CANDIDATES,
-    INDEX_KEYS, HOST_KV_REQUESTS,
+    INDEX_KEYS,
 ];
 
 /// The current batch has rows (a group with no requests writes zero throughout).
@@ -169,7 +167,7 @@ impl BatchRules {
         let mut batch = batch;
         if self.kv_in_host_memory {
             let readers = IterationBatch { decode_requests: batch.decode_requests.clone(), ..IterationBatch::default() };
-            batch = batch.with_row_count(name(HOST_KV_REQUESTS), readers.decode_request_count()).with_named_batch(HOST_KV_READERS, readers);
+            batch = batch.with_named_batch(HOST_KV_READERS, readers);
         }
         batch.prefill_chunk_pairs = prefills;
         batch.decode_requests.extend(short_appends.into_iter().map(|context| DecodeRequest::single(context.max(self.rows_per_request()))));

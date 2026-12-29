@@ -494,7 +494,7 @@ pub use hc_combine_norm::{HcCombineNormKernel, HcCombineNormSpec};
 pub use hc_gate_mix::{HcGateMixKernel, HcGateMixSpec};
 pub use host_row_cache_admit::{
     HostRowCacheAdmitKernel, HostRowCacheAdmitKernelConfig, HostRowCacheAdmitKernelInput,
-    HostRowCacheAdmitSpec, HOST_ROW_CACHE_MAX_REQUESTS,
+    HostRowCacheAdmitSpec,
 };
 pub use host_row_cache_copy::{
     HostRowCacheCopyKernel, HostRowCacheCopyKernelConfig, HostRowCacheCopyKernelInput,
