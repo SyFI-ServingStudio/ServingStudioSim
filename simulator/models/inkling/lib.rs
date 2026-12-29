@@ -16,8 +16,8 @@ use crate::config::{InklingExpertDemand, InklingVllmParallel, kv_cache_layout};
 use common::Fabric;
 use kernel::bridge::DType;
 use kernel::kernels::{
-    AllReduceSpec, Bf16FusedMoeSpec, ElementwiseSpec, GemmFp32OutputSpec, MoeSinkGateSelectSpec, Nvfp4FusedMoeSpec, Nvfp4QuantSpec, RelBiasAttentionSpec,
-    RsSconvAgResidualRmsNormSpec, SconvQkvrPrepSpec, SingleGemmSpec,
+    AllReduceSpec, Bf16FusedMoeSpec, ElementwiseSpec, ExpertWeightedSiluAndMulSpec, GemmFp32OutputSpec, MoeSinkGateSelectSpec, Nvfp4FusedMoeSpec, Nvfp4QuantSpec, RelBiasAttentionSpec,
+    RsSconvAgResidualRmsNormSpec, SconvQkvrPrepSpec, SiluAndMulSpec, SingleGemmSpec,
 };
 use kernel::{BackendDefaults, BuildError, Dim, PerfApiBridge};
 use language::batch::{fits_capture, BatchPredicate, IterationBatch, RowCountSource};
@@ -85,10 +85,11 @@ impl MlpBlock {
         }
     }
 
-    fn forward(&self, hidden: Tensor) -> Tensor {
+    /// `activate(name, gate_up)`: the kernel between the two GEMMs.
+    fn forward(&self, hidden: Tensor, activate: impl FnOnce(&str, Tensor) -> Tensor) -> Tensor {
         let name_prefix = self.name_prefix;
         let gate_up = op::gemm(&format!("{name_prefix}.gate_up"), hidden, self.gate_up.transposed(), GemmOutput::New);
-        let activated = op::clamped_swiglu_by_bytes(&format!("{name_prefix}.act_and_mul"), gate_up, self.intermediate.clone(), None);
+        let activated = activate(&format!("{name_prefix}.act_and_mul"), gate_up);
         op::gemm(&format!("{name_prefix}.down"), activated, self.down.transposed(), GemmOutput::New)
     }
 }
@@ -142,15 +143,19 @@ impl MoeBlock {
             [("moe.topk_weights_copy", weights), ("moe.topk_ids_copy", expert_ids)].map(|(name, tensor)| op::elementwise(name, &[tensor], vec![tensor.last_dim()], tensor.dtype()))
         });
         let overlapped = BatchPredicate::flag(SINKS_ON_AUX_STREAM);
+        // The sinks' weights are the last columns of the select kernel's own output, read in place.
+        let sinks = || self.sinks.forward(normed, |name, gate_up| {
+            op::expert_weighted_silu_and_mul(name, gate_up, weights, model.n_shared_experts.into(), self.sinks.intermediate.clone())
+        });
         dsl::own_rank("moe.ranks", dsl::per_rank(self.experts.len() as u32, |rank| {
             dsl::if_else(&overlapped, &format!("moe.rank{rank}"), || {
-                let (sinks_done, shared) = dsl::start_async(SINK_STREAM, || self.sinks.forward(normed));
+                let (sinks_done, shared) = dsl::start_async(SINK_STREAM, sinks);
                 let routed = self.routed_experts(rank, normed, selected[1]);
                 dsl::wait(sinks_done);
                 MoeOutputs { shared, routed }
             }, || {
                 let routed = self.routed_experts(rank, normed, selected[1]);
-                MoeOutputs { shared: self.sinks.forward(normed), routed }
+                MoeOutputs { shared: sinks(), routed }
             })
         }))
     }
@@ -273,7 +278,7 @@ impl<'a> Inkling<'a> {
         let (residual, normed) = self.cross_boundary("attn.rs_sconv_ag_norm", &layer.attention_boundary, attended, None, residual);
         let (partial, shared) = match &layer.ffn {
             Ffn::Dense { mlp, scales_output } => {
-                let output = mlp.forward(normed);
+                let output = mlp.forward(normed, |name, gate_up| op::silu_and_mul(name, gate_up, mlp.intermediate.clone()));
                 (if *scales_output { op::elementwise("ffn.global_scale", &[output], vec![self.hidden.clone()], ACTIVATION) } else { output }, None)
             }
             Ffn::Moe(moe) => {
@@ -312,6 +317,8 @@ impl<'a> Inkling<'a> {
     fn backend_defaults(&self) -> BackendDefaults {
         let mut defaults = BackendDefaults::new()
             .kind::<ElementwiseSpec>(&["triton"])
+            .kind::<SiluAndMulSpec>(&["vllm_triton"])
+            .kind::<ExpertWeightedSiluAndMulSpec>(&["vllm_triton"])
             .kind::<SingleGemmSpec>(&["torch_linear_vllm"])
             .kind::<SconvQkvrPrepSpec>(&["vllm_triton"])
             .kind::<RelBiasAttentionSpec>(&["tml_fa4"])

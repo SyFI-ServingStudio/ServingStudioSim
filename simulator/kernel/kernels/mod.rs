@@ -61,6 +61,7 @@ pub mod engine;
 pub mod engram_gate;
 pub mod engram_lookup;
 pub mod expand_swa_index;
+pub mod expert_weighted_silu_and_mul;
 pub mod fa4_varlen_attention;
 pub mod fa4_varlen_projection;
 pub mod flashinfer_attn_decode;
@@ -355,6 +356,10 @@ pub use engram_lookup::{
 };
 pub use expand_swa_index::{
     ExpandSwaIndexKernel, ExpandSwaIndexKernelConfig, ExpandSwaIndexKernelInput, ExpandSwaIndexSpec,
+};
+pub use expert_weighted_silu_and_mul::{
+    ExpertWeightedSiluAndMulKernel, ExpertWeightedSiluAndMulKernelConfig, ExpertWeightedSiluAndMulKernelInput,
+    ExpertWeightedSiluAndMulSpec,
 };
 pub use fa4_varlen_attention::{
     Fa4VarlenAttentionKernel, Fa4VarlenAttentionKernelConfig, Fa4VarlenAttentionKernelInput,

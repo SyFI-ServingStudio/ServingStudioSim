@@ -72,7 +72,7 @@ impl MlpBlock {
             WeightPrecision::Nvfp4 => op::nvfp4_quant(&format!("{name_prefix}.{suffix}"), input, 16, "swizzled_e4m3"),
         };
         let gate_up = op::gemm(&format!("{name_prefix}.gate_up"), quantize("gate_up_input_quant", hidden), self.gate_up.transposed(), GemmOutput::New);
-        let activated = op::clamped_swiglu_by_bytes(&format!("{name_prefix}.act_and_mul"), gate_up, self.intermediate.clone(), self.swiglu_limit);
+        let activated = op::clamped_swiglu(&format!("{name_prefix}.act_and_mul"), gate_up, self.intermediate.clone(), self.swiglu_limit);
         op::gemm(&format!("{name_prefix}.down"), quantize("down_input_quant", activated), self.down.transposed(), GemmOutput::New)
     }
 }

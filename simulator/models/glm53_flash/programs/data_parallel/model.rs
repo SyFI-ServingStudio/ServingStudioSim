@@ -20,6 +20,7 @@ use crate::config::{Glm53FlashModelCfg, Glm53FlashQuant, Glm53FlashVllmParallel}
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{
+    ClampedSwigluSpec,
     DsaMqaLogitsPrefillSpec, DsaPagedMqaLogitsDecodeSpec, DsaPersistentTopkDecodeSpec, DsaPooledIndexCacheUpdateSpec, DsaSparseIndexRemapSpec, DsaSparseMlaAttentionSpec,
     DsaTopkPrefillSpec, ElementwiseSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec, GemmFp32OutputSpec, HadamardFp8QuantSpec,
     KdaChunkPrefillSpec, KdaCpStateExchangeSpec, KdaRecurrentDecodeSpec, MhcFusedPostPreRmsNormSpec, MhcPostSpec, MhcPreRmsNormSpec, MlaCacheAppendSpec, MoeEpAllGatherSpec,
@@ -100,6 +101,7 @@ pub(super) fn shared_backends() -> BackendDefaults {
         .kind::<Nvfp4QuantSpec>(&["vllm_cuda"])
         .kind::<GemmFp32OutputSpec>(&["torch_cublas"])
         .kind::<ElementwiseSpec>(&["triton"])
+        .kind::<ClampedSwigluSpec>(&["vllm_inductor"])
         .kind::<RmsNormSpec>(&["vllm_cuda"])
         .kind::<GdnCausalConvDecodeSpec>(&["vllm_triton"])
         .kind::<KdaRecurrentDecodeSpec>(&["vllm_triton"])

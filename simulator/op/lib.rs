@@ -135,7 +135,7 @@ pub use rectangular_attention::rectangular_attention;
 pub use residual_norm::{
     residual_rms_norm, residual_rms_norm_cast, rms_norm_cast, sandwich_gated_residual_rms_norm, NormCast, NormCastOutputs, SandwichNormWeights,
 };
-pub use silu_and_mul::silu_and_mul;
+pub use silu_and_mul::{expert_weighted_silu_and_mul, silu_and_mul};
 pub use swa_kv::{
     candidate_compact_lens, candidate_index_restore, compress_state_prefill, expand_swa_index, fused_norm_rope_cast, kv_index_cat, paged_kv_cache_load,
     paged_kv_cache_store, q_pad_kv_rope_mxfp8_insert, CandidateBlocks, NormRopeCast,
@@ -145,7 +145,7 @@ pub use tensor_parallel::{
     tensor_parallel_all_reduce, AllReducePath, MessageRows, RowsPerRank,
 };
 pub use elementwise::{
-    add, clamped_swiglu_by_bytes, copy_layout, copy_request_state, copy_streams, mean_of_streams, cross_entropy, cross_entropy_backward, cross_entropy_chunk_backward, cross_entropy_chunk_forward, elementwise, elementwise_in_units,
+    add, copy_layout, copy_request_state, copy_streams, mean_of_streams, cross_entropy, cross_entropy_backward, cross_entropy_chunk_backward, cross_entropy_chunk_forward, elementwise, elementwise_in_units,
     elementwise_with_bytes, embedding, embedding_backward, embedding_backward_new_gradient, embedding_with_token_ids, rope_backward, row_reduction, row_stream, swiglu, StateCopy,
 };
 pub use flash_attention_train::{flash_attention_train_backward, flash_attention_train_forward};

@@ -247,14 +247,6 @@ pub fn mean_of_streams(name: &str, streams: Tensor) -> Tensor {
     elementwise_with_math(name, OpMath::MeanOfStreams { count: shape[1].fixed().get() }, &[streams], row, streams.dtype())
 }
 
-/// Clamped SwiGLU (vLLM `SiluAndMulWithClamp`): silu(clamp(gate, max = limit)) · clamp(up, −limit, limit). limit is the model config's
-/// `swiglu_limit` (None: not wired yet) and does not affect the price. gate_up is the packed input [rows, 2·intermediate] (gate first);
-/// output [rows, intermediate]. Priced as [`elementwise`].
-pub fn clamped_swiglu_by_bytes(name: &str, gate_up: Tensor, intermediate: Dim, limit: Option<f64>) -> Tensor {
-    assert_eq!(gate_up.last_dim().get(), 2 * intermediate.get(), "{name}: input width should be 2·intermediate");
-    elementwise_with_math(name, OpMath::ClampedSwiglu { limit }, &[gate_up], vec![intermediate], gate_up.dtype())
-}
-
 fn row_elements(dims: impl Iterator<Item = Dim>) -> Dim {
     dims.reduce(|product, dim| product * dim).expect("a row has at least one dimension")
 }

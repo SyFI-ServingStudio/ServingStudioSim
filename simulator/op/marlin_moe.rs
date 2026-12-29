@@ -117,7 +117,8 @@ impl SingleKernelOp for MarlinMoeGemm {
     }
 }
 
-/// Clamped SwiGLU: gate_up [rows, 2·intermediate] → [rows, intermediate].
+/// Clamped SwiGLU (vLLM `SiluAndMulWithClamp`): silu(clamp(gate, max = limit)) · clamp(up, −limit, limit); gate_up [rows, 2·intermediate],
+/// gate first → [rows, intermediate]. limit does not affect the price (None: the model config has none recorded).
 pub fn clamped_swiglu(name: &str, gate_up: Tensor, intermediate: Dim, limit: Option<f64>) -> Tensor {
     let info = dsl::tensor_info(gate_up);
     assert_eq!(info.last_fixed_dimension().get(), 2 * intermediate.get(), "{name}: {} must be 2·intermediate wide", info.name);

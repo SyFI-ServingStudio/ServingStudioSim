@@ -95,7 +95,7 @@ use crate::kernels::{
 };
 use crate::kernels::{
     GroupedRmsNormKernelInput, MultiAddRmsNormKernelInput, QkRmsNormRopeGateKernelInput,
-    ScaledSiluKernelInput, SiluAndMulKernelInput, SparseIndexExpandKernelInput,
+    ExpertWeightedSiluAndMulKernelInput, ScaledSiluKernelInput, SiluAndMulKernelInput, SparseIndexExpandKernelInput,
     SparseGqaPagedAttentionKernelInput, SparseIndexerLogitsDecodeKernelInput, SparseIndexerLogitsPrefillKernelInput,
     SparseIndexerPrepareKernelInput, StaticFp8QuantKernelInput,
 };
@@ -343,6 +343,7 @@ log_inputs! {
     LayeredKvNormRopeCacheWrite => LayeredKvNormRopeCacheWriteKernelInput,
     QkNormRopeFp8KvWrite => QkNormRopeFp8KvWriteKernelInput,
     QkNormRopeFp8KvWritePooledIndex => QkNormRopeFp8KvWritePooledIndexKernelInput,
+    ExpertWeightedSiluAndMul => ExpertWeightedSiluAndMulKernelInput,
     ScaledSilu => ScaledSiluKernelInput,
     StaticFp8Quant => StaticFp8QuantKernelInput,
     HostRowCacheAdmit => HostRowCacheAdmitKernelInput,

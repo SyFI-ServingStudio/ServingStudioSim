@@ -54,6 +54,7 @@ from profiling.kernels import (
     engram_gate,  # noqa: F401
     engram_lookup,  # noqa: F401
     expand_swa_index,  # noqa: F401
+    expert_weighted_silu_and_mul,  # noqa: F401
     fa4_varlen_attention,  # noqa: F401
     flash_attention_train_backward,  # noqa: F401
     flash_attention_train_forward,  # noqa: F401
