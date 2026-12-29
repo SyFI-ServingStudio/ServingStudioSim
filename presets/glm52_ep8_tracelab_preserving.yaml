@@ -39,11 +39,12 @@ pools:
         replicas: 1
         arch:
           type: glm52_vllm_dsa_moe
-          model_config: model/config/glm52_fp8.json
           fp8: true
           ep_size: 8
           nvl_num_gpu: 8
-          routing: uniform
+          routing: popularity
+          expert_popularity_file: hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm52_fp8/vllm/ctx8k_out1k/capture/20260803/popularity.json
+          model_config: model/config/glm52_fp8.json
           mtp_mode: "off"   # quoted: bare off is YAML false
         worker:
           type: hp_unified
