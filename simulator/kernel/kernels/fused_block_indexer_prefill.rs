@@ -39,9 +39,9 @@ impl KernelSpec for FusedBlockIndexerPrefillSpec {
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(c: &Self::Config) -> SweepGrid {
-        // Include both sides of enumeration and the deployment's normal prefill span.
+        let short = super::fused_block_indexer_decode::longest_enumerated_context(c.block_size, c.top_k);
         let mut contexts = context_points(c.max_context_len);
-        contexts.extend([1.0, 2048.0, 2049.0]);
+        contexts.extend([1, short, short + 1].map(f64::from));
         contexts.sort_by(f64::total_cmp);
         contexts.dedup();
         SweepGrid::new(vec![Axis::values(CHUNK_QUERY_POINTS), contexts])

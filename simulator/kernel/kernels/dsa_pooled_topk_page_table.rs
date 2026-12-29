@@ -10,7 +10,7 @@
 //! Physical coordinates are `(batch_size, context_len)`, `context_len` in
 //! pools of the longest row; `next_n` is config identity (as for
 //! `dsa_persistent_topk_decode`). The batch axis is a generic row axis
-//! (1..2048 rows, wave edges of 148 SMs) divided by `next_n`.
+//! (1..2048 rows) divided by `next_n`.
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
@@ -42,8 +42,9 @@ pub struct DsaPooledTopkPageTableKernelInput {
     pub context_len: u32,
 }
 
-/// Rows of one decode launch the grid brackets: powers of two, the 148-SM
-/// wave edges (1 and 2 CTAs per SM) and the decode/verify batches between.
+/// Rows of one decode launch the grid brackets: powers of two, 296
+/// and 592 (two and four rows per SM on B200's 148) and the decode/verify
+/// batches between.
 pub(crate) const ROW_AXIS: [u32; 24] = [
     1, 2, 4, 8, 16, 32, 64, 96, 128, 192, 256, 296, 320, 384, 448, 512, 592, 640, 768, 896, 1024,
     1280, 1536, 2048,
@@ -57,6 +58,17 @@ pub(crate) fn batch_axis(next_n: u32) -> Vec<f64> {
         .collect();
     batch.dedup();
     Axis::values(batch)
+}
+
+/// The runner staggers the requests of a batch by `b % 4` tokens, so a row is up
+/// to 3 tokens shorter than the longest context.
+const RUNNER_STAGGER_TOKENS: u32 = 3;
+
+/// The shortest longest row, in pools, that the runner accepts
+/// (`kpool * context_len >= next_n + 3`, `dsa_pooled_page_table.py`): every
+/// verify row of every request then has at least one token.
+pub(crate) fn min_pools(next_n: u32, kpool: u32) -> f64 {
+    f64::from((next_n + RUNNER_STAGGER_TOKENS).div_ceil(kpool.max(1)))
 }
 
 /// Pools of the longest row. The page-table build reads one block-table entry
@@ -83,7 +95,7 @@ impl KernelSpec for DsaPooledTopkPageTableSpec {
 
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
         let max_pools = f64::from(config.max_model_len.get() / config.kpool.max(1));
-        let min_pools = f64::from((config.next_n + 3).div_ceil(config.kpool.max(1)));
+        let min_pools = min_pools(config.next_n, config.kpool);
         grid.expand_2d(|_, context_len| context_len > max_pools || context_len < min_pools)
     }
 

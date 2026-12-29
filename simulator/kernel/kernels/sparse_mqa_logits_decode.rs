@@ -2,12 +2,13 @@
 //! (`deep_gemm.fp8_fp4_paged_sparse_mqa_logits`, one
 //! `sm100_paged_sparse_mqa_logits` launch per consumer layer).
 //!
-//! DeepInfer's decode candidate consumers (`v4_modules/index_attn.py`
+//! DeepInfer's decode candidate consumers (`index_attn.py`
 //! `_compute_decode_p_sum`, sparse branch) score each of `batch_size x next_n`
 //! rows against the keys of its `candidate_blocks` blocks, read through the
 //! row's block table. Coordinates: the requests and their index-key context.
 //! Once a row has `candidate_blocks` valid blocks its work stops growing with
-//! the context; past the grid the cache extrapolates on the product.
+//! the context. Past the grid the batch and the context both follow the trend
+//! (`PAST_GRID`), so a context past the axis reads high.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
@@ -19,8 +20,8 @@ use crate::{Dim, KernelConfig, SweepCoords};
 pub(crate) const DECODE_BATCH_POINTS: [u32; 13] =
     [1, 2, 4, 8, 16, 32, 64, 128, 148, 192, 256, 384, 512];
 
-/// Index keys per request. The candidate width (2048 x 8 = 16384 keys at the
-/// V4.1 geometry) is where the sparse work saturates.
+/// Index keys per request. The sparse work saturates at the candidate width
+/// (2048 blocks of 8 keys: 16384).
 const SPARSE_CONTEXT_POINTS: [u32; 12] = [
     8, 64, 512, 2048, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576,
 ];
@@ -43,6 +44,9 @@ pub(crate) fn paged_fp4_infeasible(grid: &SweepGrid, head_dim: u32) -> Vec<bool>
     })
 }
 
+/// DeepGEMM's own limits (`csrc/apis/attention.hpp`,
+/// `fp8_fp4_paged_sparse_mqa_logits`): `num_max_sparse_blocks` a multiple of 4
+/// up to 4096, `sparse_block_kv` 8 or 16, `page_kv % sparse_block_kv == 0`.
 pub(crate) fn validate_candidates(
     block_size: u32,
     candidate_blocks: u32,

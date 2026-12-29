@@ -23,13 +23,8 @@ pub struct FusedBlockIndexerDecodeKernelConfig {
     #[compute_dtype]
     pub dtype: DType,
     pub max_context_len: u32,
-    /// Largest request count to profile; older configurations covered 512.
-    #[serde(default = "default_max_batch_size")]
+    /// Largest request count to profile.
     pub max_batch_size: u32,
-}
-
-fn default_max_batch_size() -> u32 {
-    512
 }
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
@@ -38,7 +33,7 @@ pub struct FusedBlockIndexerDecodeKernelInput {
     pub context_len: u32,
 }
 
-/// MiniMax's official MSA v2 Q4KV4 indexer
+/// The official MSA v2 Q4KV4 indexer
 /// (`profiling/runners/attention/fused_block_indexer_msa2.py`).
 pub const MSA2_OFFICIAL: &str = "msa2_official_q4kv4";
 
@@ -70,6 +65,13 @@ pub(crate) fn validate_key(
     Ok(())
 }
 
+/// The longest context whose every block fits in the output: up to it the call
+/// only enumerates block IDs, past it it selects. The grids of both kinds hold
+/// both sides of that change in launch shape.
+pub(crate) fn longest_enumerated_context(block_size: u32, top_k: u32) -> u32 {
+    block_size * top_k
+}
+
 pub struct FusedBlockIndexerDecodeSpec;
 
 impl KernelSpec for FusedBlockIndexerDecodeSpec {
@@ -79,9 +81,7 @@ impl KernelSpec for FusedBlockIndexerDecodeSpec {
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(c: &Self::Config) -> SweepGrid {
-        // If every block fits in the output, selection only enumerates the
-        // block IDs. Measure both sides of that change in launch shape.
-        let short = c.block_size * c.top_k;
+        let short = longest_enumerated_context(c.block_size, c.top_k);
         let mut contexts = vec![1, short, short + 1];
         let upper = c.max_context_len.max(2).next_power_of_two();
         let mut n = (short + 1).next_power_of_two();

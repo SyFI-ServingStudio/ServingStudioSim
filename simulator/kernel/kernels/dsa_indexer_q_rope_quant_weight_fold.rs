@@ -33,6 +33,11 @@ pub struct DsaIndexerQRopeQuantWeightFoldKernelInput {
     pub num_tokens: u32,
 }
 
+/// The largest finite fp8_e4m3 value and the floor of a row's largest
+/// magnitude (`amax = Float32(1e-4)`, vLLM `fused_q_cutedsl.py`).
+const FP8_MAX: f64 = 448.0;
+const SCALE_EPSILON: f64 = 1.0e-4;
+
 pub struct DsaIndexerQRopeQuantWeightFoldSpec;
 
 impl KernelSpec for DsaIndexerQRopeQuantWeightFoldSpec {
@@ -60,6 +65,9 @@ impl KernelSpec for DsaIndexerQRopeQuantWeightFoldSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
+        // vLLM `deepseek_v32/attention.py`: `softmax_scale = head_dim**-0.5`, and the head scale is the same of the head count.
+        let softmax_scale = f64::from(config.head_dim.get()).powf(-0.5);
+        let head_scale = f64::from(config.num_heads.get()).powf(-0.5);
         grid.expand_1d(|num_tokens| {
             ArgsPayload::new()
                 .with("backend", backend)
@@ -69,10 +77,10 @@ impl KernelSpec for DsaIndexerQRopeQuantWeightFoldSpec {
                 .with("rope_dim", config.rope_dim.get())
                 .with("max_model_len", config.max_model_len)
                 .with("max_num_batched_tokens", config.max_num_batched_tokens)
-                .with("index_weights_softmax_scale", 0.088_388_347_648_318_45_f64)
-                .with("index_weights_head_scale", 0.125_f64)
-                .with("fp8_max", 448.0_f64)
-                .with("scale_epsilon", 1.0e-4_f64)
+                .with("index_weights_softmax_scale", softmax_scale)
+                .with("index_weights_head_scale", head_scale)
+                .with("fp8_max", FP8_MAX)
+                .with("scale_epsilon", SCALE_EPSILON)
                 .with("positions_dtype", config.positions_dtype.clone())
                 .with("q_dtype", config.q_dtype.as_str())
                 .with("rope_dtype", config.rope_dtype.as_str())
