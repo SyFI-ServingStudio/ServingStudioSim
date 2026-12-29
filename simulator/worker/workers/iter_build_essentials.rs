@@ -17,7 +17,14 @@ use contract::kv_layout::KvCacheLayout;
 use crate::log::KvSampler;
 use crate::log::PrefixCacheLogger;
 use kernel::{CostManifest, CostManifestDoc};
-use crate::worker::config::PrefillChunkAlignment;
+use crate::worker::admission::bounded_future::BoundedFuture;
+use crate::worker::admission::fresh_reads::FreshReads;
+use crate::worker::admission::placement::SessionPlacement;
+use crate::worker::admission::request_steps::RankPrompts;
+use crate::worker::admission::{
+    Deadline, LoadBalance, MicrobatchBudget, PendingOrder, PrefillSplit, StartedOrder,
+};
+use crate::worker::config::{KvAdmissionConfig, PrefillChunkAlignment};
 use crate::worker::cost_buffers::CostBuffers;
 use crate::worker::gpu_cluster::{KvPoolFacts, SharedGpuCluster};
 use crate::worker::kv::{
@@ -217,6 +224,82 @@ pub(crate) fn prefill_chunk_end_quantum(
     accounting
         .checkpoint_block_tokens()
         .filter(|_| aligns && config.prefix_cache.enabled())
+}
+
+/// One rank's queue, or the shared one: the pending order with the config's
+/// force-schedule bound and prefill rank.
+pub(crate) fn prompt_queue(config: &WorkerConfig) -> Deadline<PendingOrder> {
+    let mut queue = Deadline::new(PendingOrder::new(config.pending_order));
+    if let Some(schedule) = config.force_schedule {
+        queue = queue.with_force_schedule(schedule);
+    }
+    if let Some(rank) = config.prefill_rank {
+        queue = queue.with_rank(rank);
+    }
+    queue
+}
+
+pub(in crate::worker) fn rank_prompts(config: &WorkerConfig, ranks: usize) -> Vec<RankPrompts> {
+    (0..ranks)
+        .map(|_| RankPrompts {
+            queue: prompt_queue(config),
+            started: Vec::new(),
+        })
+        .collect()
+}
+
+/// A prefill rank orders started prompts too.
+pub(crate) fn started_order(config: &WorkerConfig) -> StartedOrder {
+    match config.prefill_rank {
+        Some(_) => StartedOrder::Ranked,
+        None => config.started_order,
+    }
+}
+
+pub(in crate::worker) fn fresh_reads(config: &WorkerConfig, ranks: usize) -> FreshReads {
+    let mut reads = FreshReads::new(ranks);
+    if let Some(read_wait) = config.prefix_tier_read_wait {
+        reads.set_read_wait(read_wait);
+    }
+    reads
+}
+
+pub(crate) fn session_placement(config: &WorkerConfig, ranks: usize) -> SessionPlacement {
+    let mut placement = SessionPlacement::new(LoadBalance::for_dp(ranks, config.dp_placement));
+    if config.sticky_sessions() {
+        placement.set_sticky_sessions();
+    }
+    if let Some(slack) = config.cross_prefix_affinity_slack {
+        placement.set_soft_cross_affinity(slack);
+    }
+    placement
+}
+
+/// `None`: each request reserves its whole footprint.
+pub(in crate::worker) fn bounded_future(
+    config: &WorkerConfig,
+    ranks: usize,
+) -> Option<BoundedFuture> {
+    match config.kv_admission {
+        KvAdmissionConfig::FullFootprint => None,
+        KvAdmissionConfig::BoundedFuture(bounded) => {
+            assert_eq!(
+                ranks, 1,
+                "bounded-future KV admission is validated only for one attention partition"
+            );
+            Some(BoundedFuture::new(bounded))
+        }
+    }
+}
+
+/// The prefill budget of a worker without a pipeline.
+pub(crate) fn iteration_budget(config: &WorkerConfig) -> MicrobatchBudget {
+    assert_eq!(
+        config.microbatch_budget.split,
+        PrefillSplit::Greedy,
+        "an even split needs a pipeline"
+    );
+    config.microbatch_budget
 }
 
 #[allow(clippy::too_many_arguments)]

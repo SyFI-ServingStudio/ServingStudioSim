@@ -10,10 +10,7 @@ use crate::log::PrefixCacheLogger;
 use crate::worker::admission::pipeline::{
     MicrobatchPlanner, MicrobatchSizing, PerRankQueues, PipelineLifecycle, SharedQueue,
 };
-use crate::worker::admission::{
-    ChunkEndAlignment, Deadline, LoadBalance, PendingOrder, PipelineAdmission, PrefillSplit,
-    StartedOrder,
-};
+use crate::worker::admission::{ChunkEndAlignment, LoadBalance, PipelineAdmission, PrefillSplit};
 use crate::worker::config::DpPlacement;
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
@@ -21,8 +18,8 @@ use crate::worker::kv::{BalancedRetention, RetainedScale, StageHandoffBytes};
 use crate::worker::shared::back_stash::{back_window, BackProbe, BackStash};
 use crate::worker::types::WorkerConfig;
 use crate::worker::workers::iter_build_essentials::{
-    kv_cache_store_with_retained_scale, prefill_chunk_end_quantum, prepare_iter_build_essentials,
-    resolve_kv_accounting, with_host_tiers,
+    prompt_queue, started_order, kv_cache_store_with_retained_scale, prefill_chunk_end_quantum,
+    prepare_iter_build_essentials, resolve_kv_accounting, with_host_tiers,
 };
 
 use super::pipeline_head_worker::{PipelineHeadWorker, PipelineLayout};
@@ -152,26 +149,14 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
     );
     sizing.balance_decodes = config.balance_decode_microbatches;
     sizing.chunk_end_alignment = chunk_end_quantum.map(ChunkEndAlignment::on_blocks);
-    let queue = || {
-        let mut queue = Deadline::new(PendingOrder::new(config.pending_order));
-        if let Some(schedule) = config.force_schedule {
-            queue = queue.with_force_schedule(schedule);
-        }
-        if let Some(rank) = config.prefill_rank {
-            queue = queue.with_rank(rank);
-        }
-        queue
-    };
-    let started_order = match config.prefill_rank {
-        Some(_) => StartedOrder::Ranked,
-        None => config.started_order,
-    };
+    let started_order = started_order(&config);
     let planner: Box<dyn MicrobatchPlanner> = if late_binding {
         assert!(
             config.back_batching.is_none() && balanced.is_none(),
             "late binding does not combine with back batching or balanced retention"
         );
-        let mut planner = SharedQueue::new(queue(), (), partitions, sizing, started_order);
+        let mut planner =
+            SharedQueue::new(prompt_queue(&config), (), partitions, sizing, started_order);
         if config.dp_even_rank_split {
             let PrefillSplit::Even { min_tokens } = config.microbatch_budget.split else {
                 panic!("the even rank split takes its floor from the even pipeline split");
@@ -181,7 +166,9 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
         Box::new(planner)
     } else {
         let mut planner = PerRankQueues::new(
-            (0..partitions).map(|_| (queue(), ())).collect(),
+            (0..partitions)
+                .map(|_| (prompt_queue(&config), ()))
+                .collect(),
             sizing,
             started_order,
             LoadBalance::for_dp(partitions, config.dp_placement),

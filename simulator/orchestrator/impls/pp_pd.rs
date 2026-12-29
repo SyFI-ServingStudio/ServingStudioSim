@@ -34,7 +34,7 @@
 //! reservation (or at arrival, `pd_decode_select: arrival`), and the final
 //! `Handoff` follows to it. The rank pulls what the pipeline holds once both
 //! the reservation and the formation came, and the rest at the prefill's end
-//! (`request_ingress.rs`).
+//! (`handoffs.rs`).
 //!
 //! Stage-to-stage activations and the KV pulls share the cluster, so one
 //! `ClusterNetwork` prices both: NVLink inside a domain, the inter fabric

@@ -79,14 +79,14 @@ impl DsaPlacement {
     }
 
     /// Classify the filled chunks, plan broadcasts and copies, and apply the
-    /// delay rule (module doc).
+    /// delay rule (module doc). Returns the prompts whose chunk that rule took
+    /// back, with their partitions: they have started.
     pub(crate) fn place(
         &mut self,
         kv_store: &mut KvCacheStore,
         batch_plan: &mut IterBatchPlan,
-        started_prefills: &mut [Vec<AdmissionCandidate>],
         now: Time,
-    ) {
+    ) -> Vec<(u16, AdmissionCandidate)> {
         let num_partitions = kv_store.num_partitions() as u16;
         let mut small = Vec::new();
         for partition in 0..num_partitions {
@@ -118,10 +118,10 @@ impl DsaPlacement {
             for (_, request) in &small {
                 self.deferred.remove(request);
             }
-            return;
+            return Vec::new();
         }
         if self.config.small_max_iterations == 0 || small.is_empty() {
-            return;
+            return Vec::new();
         }
         let limit = self.config.small_max_iterations;
         let (take_back, run): (Vec<_>, Vec<_>) = small
@@ -138,25 +138,20 @@ impl DsaPlacement {
             for (_, request) in &take_back {
                 self.deferred.remove(request);
             }
-            return;
+            return Vec::new();
         }
+        let mut taken_back = Vec::new();
         for (partition, request) in take_back {
             kv_store.unschedule_prefill_chunk(request, partition);
             *self.deferred.entry(request).or_insert(0) += 1;
-            let started = &mut started_prefills[usize::from(partition)];
-            if !started
+            let noted = self
+                .scheduled
                 .iter()
-                .any(|candidate| candidate.request_id == request)
-            {
-                let candidate = self
-                    .scheduled
-                    .iter()
-                    .find(|(p, candidate)| *p == partition && candidate.request_id == request)
-                    .map(|&(_, candidate)| candidate)
-                    .expect("a scheduled chunk noted its candidate");
-                started.push(candidate);
-            }
+                .find(|(p, candidate)| *p == partition && candidate.request_id == request)
+                .expect("a scheduled chunk noted its candidate");
+            taken_back.push(*noted);
         }
+        taken_back
     }
 
     /// `request`'s chunk completed; `finished` when its prefill did.
@@ -171,12 +166,6 @@ impl DsaPlacement {
             self.synced.remove(&request);
             self.deferred.remove(&request);
         }
-    }
-
-    /// `request` left before finishing its prefill.
-    pub(crate) fn forget(&mut self, request: RequestId) {
-        self.synced.remove(&request);
-        self.deferred.remove(&request);
     }
 }
 
@@ -284,7 +273,15 @@ mod tests {
         started: &mut [Vec<AdmissionCandidate>],
     ) {
         plan.dsa_cp.clear();
-        placement.place(kv_store, plan, started, Time::ZERO);
+        for (partition, candidate) in placement.place(kv_store, plan, Time::ZERO) {
+            let started = &mut started[usize::from(partition)];
+            if !started
+                .iter()
+                .any(|other| other.request_id == candidate.request_id)
+            {
+                started.push(candidate);
+            }
+        }
     }
 
     /// Catches a chunk at the threshold going context-parallel, a copy

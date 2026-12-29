@@ -40,8 +40,8 @@ different timelines and should not be hidden behind one giant FSM abstraction.
 | `barebone` | `KvCacheStore` | `LocalPrefillDecodeAdmission<SessionStartOrder>` | `UnifiedIterExecution` | `IterBatchWorker` |
 | `hp_unified` | `KvCacheStore` with N partitions | `LocalPrefillDecodeAdmission<SessionStartOrder>` with prefix affinity then RR misses | `UnifiedIterExecution` | `IterBatchWorker` |
 | `chunked_prefill` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | own flow: per-rank `Deadline<PendingOrder>` queues, started prompts and reads | `UnifiedIterExecution` | `ChunkedPrefillWorker` |
-| `speculative` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | `ChunkedPrefillAdmission<PendingOrder>` | `SpeculativeIterExecution` | `IterBatchWorker` |
-| `speculative` as a `pd` decode pool (`build_pd_speculative_decode_worker`) | as `speculative` | `ChunkedPrefillAdmission<PendingOrder, HandoffIngress>` | `SpeculativeIterExecution` | `IterBatchWorker` |
+| `speculative` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | own flow (`SpeculativeFlow`): per-rank queues, started prompts and reads, the verify and running caps | `SpeculativeIterExecution` | `SpeculativeWorker` |
+| `speculative` as a `pd` decode pool (`build_pd_speculative_decode_worker`) | as `speculative` | the same flow, and `Handoffs` for the requests it takes over | `SpeculativeIterExecution` | `PdSpeculativeDecodeWorker` |
 | `pd_prefill` | `KvCacheStore` with held-KV ledger | `PrefillHandoffAdmission<SessionStartOrder>` | `UnifiedIterExecution` | `IterBatchWorker` |
 | `pd_decode` | `KvCacheStore` less the reserved pull budget, no prefix tier | thin inline landed-request ingress | `UnifiedIterExecution` | `PullDecodeWorker` |
 | `disagg_attn` | `KvCacheStore` | `FreshRequestSlotAdmission<SessionStartOrder>` | `AttentionLayerExecutionAdapter` | `SlotAttentionWorker` + private `AttentionSlotPipeline` |
@@ -253,6 +253,19 @@ flow, from a request's arrival to its release. It calls the functions the other
 workers call (`admission/request_steps.rs`, `placement.rs`, `bounded_future.rs`,
 `fresh_reads.rs`) on the same `KvCacheStore`.
 
+The speculative workers are whole flows too, in one file
+(`workers/iter/speculative_worker.rs`). `SpeculativeFlow` forms, runs and
+settles an iteration; `SpeculativeWorker` and `PdSpeculativeDecodeWorker` each
+write their own `tick` around it, so a colocated worker and a PD decode pool
+decode alike. The PD worker also holds `Handoffs` (`admission/handoffs.rs`). A
+`PdDecodeMsg::Handoff` is placed on a rank as a new request is (`dp_placement`)
+when it arrives, waits in that rank's FIFO until its whole footprint fits,
+reserves it (`KvCacheStore::reserve`), and pulls its context
+(`KvAccounting::transfer_bytes`) into that rank's own receive comm group. At the
+first formation at or after the pull lands it is committed resident, enters
+decode with the prefill's first token already emitted, and
+`PdDecodeEvent::PullComplete` lets the prefill release its KV.
+
 `admission/decode_completion.rs` holds how far one resident decode moves per
 iteration: one token (`advance_one_token`), or a speculative verify.
 `SpeculativeDecodeCompletion` submits a `draft_tokens + 1` verify window per
@@ -263,21 +276,7 @@ composition stay with the lifecycle; the query width it publishes is what sizes
 the mixed-iteration token budget and what the execution adapter lowers into the
 L4 input.
 
-`RequestIngress` is the lifecycle's other sub-axis: where its requests come
-from. `LocalIngress` (the default) takes `WorkerMsgCommon` requests and
-prefills them here. `HandoffIngress` speaks the PD decode protocol: a
-`PdDecodeMsg::Handoff` is placed on a rank by the lifecycle's own placement
-(`dp_placement`) when it arrives, waits in that rank's FIFO until its whole
-footprint fits, reserves it (`KvCacheStore::reserve`), and pulls its context
-(`KvAccounting::transfer_bytes`) into that rank's own receive comm group. At
-the first formation at or after the pull lands it is committed resident,
-enters decode with the prefill's first token already emitted, and
-`PdDecodeEvent::PullComplete` lets the prefill release its KV. Queues,
-decode membership, retraction and completion stay the lifecycle's, so a
-colocated `speculative` worker and a PD speculative decode pool decode alike.
-The ingress also supplies the stage vocabulary (`UnifiedStage` or `PdStage`).
-
-Its acceptance draw is keyed by `(seed, request, tokens already emitted, draft
+`SpeculativeDecodeCompletion`'s acceptance draw is keyed by `(seed, request, tokens already emitted, draft
 position)` rather than drawn from one stream, so a request accepts the same
 chain no matter which requests it was batched with. Comparing two schedulers on
 one trace therefore measures the schedulers, not a reshuffled random stream.
@@ -340,11 +339,8 @@ form_batch → build/evaluate iteration → complete_iteration → repeat
 
 Barebone, HP, and PD-prefill differ only in their build recipe. HP changes the
 number of KV partitions and placement; PD-prefill changes admission and adds a
-send comm group. Formation is a step boundary, so `IterAdmission::form_batch`
-may also emit protocol events (a hand-off ingress lands pulls there and emits
-`PullComplete`). The PD speculative decode recipe is the `speculative` recipe
-(`speculative_parts`) with `HandoffIngress` and one receive comm group per
-attention DP rank.
+send comm group. `ChunkedPrefillWorker` and the speculative workers have the
+same cadence but write it themselves.
 
 ### 2. Pull plus decode: `workers/pd_decode/`
 

@@ -16,7 +16,7 @@
 //! a state-checkpoint boundary (vLLM's `_mamba_block_aligned_split`, which
 //! does not change under PP), via the same rule as unified chunked prefill.
 
-use crate::worker::admission::chunked_prefill_admission::ChunkEndAlignment;
+use crate::worker::admission::ChunkEndAlignment;
 use crate::worker::admission::microbatch_budget::{BudgetTally, MicrobatchBudget};
 use crate::worker::kv::{KvCacheStore, ResolvedPrefillContext};
 use crate::worker::shared::advance_scope::PartitionId;

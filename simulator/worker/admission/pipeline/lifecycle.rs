@@ -48,9 +48,7 @@ use crate::worker::admission::pd_handoff::{
     EarlyHandoffNote, LandedWriteback, PdHandoff, PrefillHandoff,
 };
 use crate::worker::admission::read_wait::ReadWait;
-use crate::worker::admission::request_ingress::{
-    HandoffIngress, LifecycleStages, LocalIngress, RequestIngress,
-};
+use crate::worker::admission::request_steps::LifecycleStages;
 use crate::worker::admission::AdmissionCandidate;
 use crate::worker::config::{PdRelease, WritebackPayload};
 use crate::worker::gpu_cluster::SharedGpuCluster;
@@ -219,7 +217,7 @@ impl PipelineLifecycle {
             reads: FreshReads::new(partitions),
             external_decode: None,
             pd_handoff: None,
-            stages: LocalIngress::STAGES,
+            stages: LifecycleStages::UNIFIED,
             back: None,
             copies: None,
         }
@@ -303,7 +301,7 @@ impl PipelineLifecycle {
         );
         self.pd_handoff = Some(PdHandoff::new(release, stage_bytes));
         // The vocabulary a PD decode pool's lifecycle stamps too.
-        self.stages = HandoffIngress::STAGES;
+        self.stages = LifecycleStages::PD;
         self
     }
 

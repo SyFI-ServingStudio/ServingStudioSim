@@ -1,35 +1,26 @@
-//! PD decode on a speculating model: the colocated `speculative` worker with a
-//! hand-off ingress.
-//!
-//! Every axis is the `speculative` recipe's (`speculative_parts`): the KV store
-//! with its prefix cache and host tiers, `ChunkedPrefillAdmission` with
-//! `SpeculativeDecodeCompletion` and the same scheduling options,
-//! `SpeculativeIterExecution`, and the whole-iteration shell. Only the
-//! lifecycle's ingress differs: `HandoffIngress` instead of `LocalIngress`, so
-//! the worker speaks the PD decode protocol (`PdDecodeMsg` / `PdDecodeEvent`)
-//! and a request handed off by a prefill instance is placed on a rank by the
-//! configured `dp_placement`, reserves its footprint there, pulls its prompt KV
-//! into that rank's GPUs and enters decode. A colocated run and a PD decode
-//! pool therefore decode alike.
+//! Builds the PD decode worker of a speculating model: the flow
+//! `build_speculative_worker` builds, with [`Handoffs`] beside it, so a
+//! colocated run and a PD decode pool decode alike.
 //!
 //! Each attention DP rank receives on its own comm group, over its own
 //! `num_attn_shards` GPUs (rank `r` holds GPUs `r * num_attn_shards ..` of the
 //! worker's block, the layout `num_attn_shards` derives from), so pulls to
 //! different ranks do not share a receive link. With `pd_writeback` the same
 //! group sends each finished session round's context back to its prefill
-//! (`HandoffIngress::with_writeback`).
+//! (`Handoffs::with_writeback`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use common::{PoolId, SharedRequests, WorkerId};
 use contract::SpeculativeUnifiedModel;
-use crate::worker::admission::HandoffIngress;
+use crate::worker::admission::handoffs::Handoffs;
+use crate::worker::admission::request_steps::LifecycleStages;
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::types::WorkerConfig;
 
 use super::build_speculative_worker::speculative_parts;
-use super::iter_batch_worker::{IterBatchWorker, PdSpeculativeDecodeWorker};
+use super::speculative_worker::PdSpeculativeDecodeWorker;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
@@ -47,6 +38,10 @@ pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
         config.dsa_cp.is_none(),
         "dsa_cp is a prefill placement; a pd decode pool runs none"
     );
+    assert!(
+        !config.external_decode,
+        "external_decode models a decode outside the simulation; a pd decode pool is the decode"
+    );
     let parts = speculative_parts(
         id,
         pool_tag,
@@ -57,8 +52,9 @@ pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
         pool,
         gpu_name,
         &cluster,
+        LifecycleStages::PD,
     );
-    let receive_group_ids = (0..parts.kv_store.num_partitions() as u16)
+    let receive_group_ids = (0..parts.flow.kv_store.num_partitions() as u16)
         .map(|rank| {
             cluster.borrow_mut().register_comm_group(
                 parts.allocation_base + rank * parts.num_attn_shards,
@@ -71,16 +67,18 @@ pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
     let rank_cap = config
         .pd_decode_rank_cap
         .into_iter()
-        .chain(parts.max_running_requests)
+        .chain(parts.flow.max_running_requests)
         .min();
-    let ingress = HandoffIngress::new(cluster, receive_group_ids, parts.kv_accounting)
+    let mut handoffs = Handoffs::new(cluster, receive_group_ids, parts.kv_accounting)
         .with_rank_cap(rank_cap)
         .with_handoff_queue(config.pd_handoff_queue);
-    let admission = parts.admission.with_ingress(match config.pd_writeback {
-        true => ingress.with_writeback(),
-        false => ingress,
-    });
-    IterBatchWorker::from_components(parts.context, parts.kv_store, admission, parts.execution)
+    if config.pd_writeback {
+        handoffs = handoffs.with_writeback();
+    }
+    PdSpeculativeDecodeWorker {
+        flow: parts.flow,
+        handoffs,
+    }
 }
 
 #[cfg(test)]

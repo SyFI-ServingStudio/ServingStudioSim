@@ -321,6 +321,7 @@ fn an_early_hand_offs_remainder_starts_at_the_first_token_and_shares_its_link() 
         AcceptanceProfile, DecodingStrategy, PdStage, PoolId, RequestId, WorkerId,
     };
     use crate::test_helpers::{prefilled_store, FakeSpeculativeModel};
+    use crate::worker::iter_worker::IterWorker;
     use crate::worker::types::{PdDecodeMsg, WorkerConfig};
     use crate::worker::workers::iter::build_pd_speculative_decode_worker;
     use crate::worker::{CostSource, GpuCluster, KvSource};

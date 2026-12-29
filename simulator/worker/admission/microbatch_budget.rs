@@ -25,7 +25,7 @@
 
 use crate::worker::kv::ResolvedPrefillContext;
 
-use super::chunked_prefill_admission::{next_chunk_tokens, ChunkEndAlignment};
+use super::chunk_end::{next_chunk_tokens, ChunkEndAlignment};
 
 /// How a batch's prefill budget follows the work waiting for it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

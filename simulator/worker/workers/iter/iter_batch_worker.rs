@@ -5,12 +5,9 @@
 
 use common::{RequestId, Time, WorkerId};
 use crate::worker::admission::{
-    ChunkedPrefillAdmission, HandoffIngress, IterAdmission, LocalPrefillDecodeAdmission,
-    PendingOrder, PrefillHandoffAdmission,
+    IterAdmission, LocalPrefillDecodeAdmission, PendingOrder, PrefillHandoffAdmission,
 };
-use crate::worker::execution::{
-    IterModelExecution, SpeculativeIterExecution, UnifiedIterExecution,
-};
+use crate::worker::execution::{IterModelExecution, UnifiedIterExecution};
 use crate::worker::iter_worker::IterWorker;
 use crate::worker::kv::KvCacheStore;
 use crate::worker::shared::context::WorkerContext;
@@ -61,18 +58,6 @@ pub type BareboneWorker<M> =
     IterBatchWorker<LocalPrefillDecodeAdmission<PendingOrder>, UnifiedIterExecution<M>>;
 /// Multi-partition HP/DP recipe uses the same whole-iteration shell.
 pub type HpUnifiedWorker<M> = BareboneWorker<M>;
-/// Chunked prefill with a speculating decode engine: the lifecycle retires an
-/// accepted chain per step and the execution submits the matching verify width.
-pub type SpeculativeWorker<M> =
-    IterBatchWorker<ChunkedPrefillAdmission<PendingOrder>, SpeculativeIterExecution<M>>;
-/// `SpeculativeWorker` as a PD decode instance: the same axes, its lifecycle
-/// taking hand-offs (`HandoffIngress`) instead of prefilling every request, so
-/// it speaks the PD decode protocol and decodes exactly as the colocated
-/// worker does.
-pub type PdSpeculativeDecodeWorker<M> = IterBatchWorker<
-    ChunkedPrefillAdmission<PendingOrder, HandoffIngress>,
-    SpeculativeIterExecution<M>,
->;
 pub type PdPrefillWorker<M> =
     IterBatchWorker<PrefillHandoffAdmission<PendingOrder>, UnifiedIterExecution<M>>;
 
@@ -110,7 +95,7 @@ where
         loop {
             match self.iteration_fsm.worker_state {
                 Idle => {
-                    if !self.form_batch(now, events) {
+                    if !self.form_batch(now) {
                         break;
                     }
                     self.iteration_fsm.worker_state = Active;
@@ -145,14 +130,11 @@ where
         self.next_wakeup(now)
     }
 
-    fn form_batch(&mut self, now: Time, events: &mut Vec<A::Event>) -> bool {
-        if !self.admission.form_batch(
-            &mut self.kv_store,
-            &self.context,
-            &mut self.batch_plan,
-            events,
-            now,
-        ) {
+    fn form_batch(&mut self, now: Time) -> bool {
+        if !self
+            .admission
+            .form_batch(&mut self.kv_store, &self.context, &mut self.batch_plan, now)
+        {
             return false;
         }
         self.iteration_fsm.iteration += 1;
@@ -177,16 +159,8 @@ where
     fn next_wakeup(&self, now: Time) -> Option<Time> {
         match self.iteration_fsm.worker_state {
             WorkerFsmState::Idle => {
-                // A request whose host-tier read runs can do nothing before
-                // its read lands.
                 let status = self.status();
-                if status.active_requests > 0
-                    || status.queued_requests > self.admission.reading_requests()
-                {
-                    Some(now)
-                } else {
-                    self.admission.next_read_landing(&self.kv_store)
-                }
+                (status.active_requests > 0 || status.queued_requests > 0).then_some(now)
             }
             WorkerFsmState::Active => match self.iteration_fsm.batch_state.cursor {
                 IterCursor::NotStarted | IterCursor::Done => Some(now),
@@ -519,7 +493,7 @@ mod tests {
             worker.enqueue(WorkerMsgCommon::Request(RequestId(request)));
         }
 
-        worker.form_batch(Time::ZERO, &mut Vec::new());
+        worker.form_batch(Time::ZERO);
         assert_eq!(worker.kv_store.prefill_admits(0).count(), 2);
         assert_eq!(worker.admission.queued_requests(), 2);
     }
@@ -532,7 +506,7 @@ mod tests {
             worker.enqueue(WorkerMsgCommon::Request(RequestId(request)));
         }
 
-        worker.form_batch(Time::ZERO, &mut Vec::new());
+        worker.form_batch(Time::ZERO);
         assert_eq!(worker.kv_store.prefill_admits(0).count(), 3);
         assert_eq!(worker.admission.queued_requests(), 0);
     }
@@ -545,7 +519,7 @@ mod tests {
             worker.enqueue(WorkerMsgCommon::Request(RequestId(request)));
         }
 
-        worker.form_batch(Time::ZERO, &mut Vec::new());
+        worker.form_batch(Time::ZERO);
         assert_eq!(worker.kv_store.prefill_admits(0).count(), 1);
         assert_eq!(worker.admission.queued_requests(), 1);
     }
@@ -625,7 +599,7 @@ mod tests {
             // The cold request advanced RR to partition 1. A cache-unaware
             // placement would therefore send this request away from its prefix.
             worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
-            assert!(worker.form_batch(Time::from_ms(100.0), &mut Vec::new()));
+            assert!(worker.form_batch(Time::from_ms(100.0)));
             assert_eq!(worker.kv_store.prefill_admits(0).count(), 1);
             assert_eq!(worker.kv_store.prefill_admits(1).count(), 0);
             assert_eq!(worker.kv_store.prefill_tokens_to_compute(RequestId(1)), 30);
@@ -687,7 +661,7 @@ mod tests {
             worker.enqueue(WorkerMsgCommon::Request(RequestId(request)));
         }
 
-        worker.form_batch(Time::ZERO, &mut Vec::new());
+        worker.form_batch(Time::ZERO);
         assert_eq!(worker.kv_store.prefill_admits(0).count(), 2);
         assert_eq!(worker.kv_store.prefill_admits(1).count(), 2);
         assert_eq!(worker.admission.queued_requests(), 2);

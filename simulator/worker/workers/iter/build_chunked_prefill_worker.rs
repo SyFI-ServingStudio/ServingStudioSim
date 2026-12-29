@@ -24,25 +24,20 @@ use common::{IdMap, PoolId, SharedRequests, WorkerId};
 use contract::{IterwiseUnifiedModel, PrefixRedistribution, UnifiedArchInput};
 use crate::log::PrefixCacheLogger;
 use crate::worker::admission::back_batching::BackBatching;
-use crate::worker::admission::bounded_future::BoundedFuture;
 use crate::worker::admission::external_decode::ExternalDecode;
-use crate::worker::admission::fresh_reads::FreshReads;
-use crate::worker::admission::placement::SessionPlacement;
-use crate::worker::admission::{
-    BudgetTally, ChunkEndAlignment, Deadline, EnqueueSequence, LoadBalance, PendingOrder,
-    PrefillSplit, StartedOrder,
-};
-use crate::worker::config::{BatchPolicy, KvAdmissionConfig};
+use crate::worker::admission::{BudgetTally, ChunkEndAlignment, EnqueueSequence};
+use crate::worker::config::BatchPolicy;
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::kv::{RetainedScale, TierBytes};
 use crate::worker::shared::back_stash::{back_window, model_probe, BackStash};
 use crate::worker::types::{IterBatchPlan, WorkerConfig};
 
-use super::chunked_prefill_worker::{ChunkedPrefillWorker, Prompts, RankPrompts};
+use super::chunked_prefill_worker::{ChunkedPrefillWorker, Prompts};
 use crate::worker::workers::iter_build_essentials::{
-    kv_cache_store_with_retained_scale, prefill_chunk_end_quantum, prepare_iter_build_essentials,
-    resolve_kv_accounting, with_hisparse_host_tier, with_host_tiers,
+    bounded_future, fresh_reads, iteration_budget, kv_cache_store_with_retained_scale,
+    prefill_chunk_end_quantum, prepare_iter_build_essentials, rank_prompts, resolve_kv_accounting,
+    session_placement, started_order, with_hisparse_host_tier, with_host_tiers,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -117,43 +112,6 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
     );
     let kv_store = with_host_tiers(kv_store, tier_bytes, &config, essentials.tiers_reports);
     assert!(max_batch_tokens > 0, "chunked prefill cap must be positive");
-    let bounded = match config.kv_admission {
-        KvAdmissionConfig::FullFootprint => None,
-        KvAdmissionConfig::BoundedFuture(bounded) => {
-            assert_eq!(
-                num_partitions, 1,
-                "bounded-future KV admission is validated only for one attention partition"
-            );
-            Some(BoundedFuture::new(bounded))
-        }
-    };
-    assert_eq!(
-        config.microbatch_budget.split,
-        PrefillSplit::Greedy,
-        "an even split needs a pipeline"
-    );
-    let queue = || {
-        let mut queue = Deadline::new(PendingOrder::new(config.pending_order));
-        if let Some(schedule) = config.force_schedule {
-            queue = queue.with_force_schedule(schedule);
-        }
-        if let Some(rank) = config.prefill_rank {
-            queue = queue.with_rank(rank);
-        }
-        queue
-    };
-    let mut reads = FreshReads::new(num_partitions);
-    if let Some(read_wait) = config.prefix_tier_read_wait {
-        reads.set_read_wait(read_wait);
-    }
-    let mut placement =
-        SessionPlacement::new(LoadBalance::for_dp(num_partitions, config.dp_placement));
-    if config.sticky_sessions() {
-        placement.set_sticky_sessions();
-    }
-    if let Some(slack) = config.cross_prefix_affinity_slack {
-        placement.set_soft_cross_affinity(slack);
-    }
     let back = config.back_batching.map(|spec| {
         BackBatching::new(BackStash::new(
             spec,
@@ -170,19 +128,11 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         kv_store,
         execution: UnifiedIterExecution::new(model, essentials.cost),
         prompts: Prompts {
-            ranks: (0..num_partitions)
-                .map(|_| RankPrompts {
-                    queue: queue(),
-                    started: Vec::new(),
-                })
-                .collect(),
-            started_order: match config.prefill_rank {
-                Some(_) => StartedOrder::Ranked,
-                None => config.started_order,
-            },
-            reads,
-            bounded,
-            budget: config.microbatch_budget,
+            ranks: rank_prompts(&config, num_partitions),
+            started_order: started_order(&config),
+            reads: fresh_reads(&config, num_partitions),
+            bounded: bounded_future(&config, num_partitions),
+            budget: iteration_budget(&config),
             max_batch_tokens,
             chunk_end_alignment: chunk_end_quantum.map(ChunkEndAlignment::on_blocks),
             decode_rows: match config.batch_policy {
@@ -191,7 +141,7 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
             },
             prefilling: IdMap::default(),
         },
-        placement,
+        placement: session_placement(&config, num_partitions),
         enqueue_sequence: EnqueueSequence::default(),
         batch_policy: config.batch_policy,
         tally: config

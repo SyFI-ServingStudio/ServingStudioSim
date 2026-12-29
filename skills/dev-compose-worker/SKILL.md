@@ -50,7 +50,8 @@ Write down which owner changes:
 
 Identify the cadence family separately:
 
-- whole iteration → `workers/iter/IterBatchWorker`;
+- whole iteration → `workers/iter/IterBatchWorker`, or a flow of its own that
+  shares functions only (`chunked_prefill_worker.rs`, `speculative_worker.rs`);
 - pull plus decode → `workers/pd_decode/PullDecodeWorker`;
 - layer-slot attention → `workers/afd_attention/SlotAttentionWorker` plus its
   private `AttentionSlotPipeline`;
@@ -265,7 +266,7 @@ An essentials helper must not select:
 - an admission lifecycle;
 - a selection policy;
 - an execution adapter;
-- a shell or ingress behavior.
+- a shell, or where its requests come from.
 
 If a helper makes one of those choices, move that choice back into the concrete
 recipe.

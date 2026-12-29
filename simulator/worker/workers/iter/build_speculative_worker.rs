@@ -1,44 +1,39 @@
-//! Speculating chunked-prefill worker recipe.
+//! Builds the speculative workers (`speculative_worker.rs`).
 //!
-//! It schedules prompts by the rules `ChunkedPrefillWorker` follows, with two
-//! differences: `SpeculativeDecodeCompletion` retires a verify instead of one
-//! token, and `SpeculativeIterExecution` lowers a verify batch.
-//! Both differences are the same underlying fact — a resident decode moves by a
-//! whole accepted chain per iteration rather than one token — split between
-//! what advances a request and what the model is given. Chunk-end
-//! alignment comes from the same `prefill_chunk_end_quantum`; the drafter adds
-//! whether the prompt's last checkpoint moves one block earlier
+//! [`speculative_parts`] builds the flow both run; `build_speculative_worker`
+//! makes it the colocated worker, `build_pd_speculative_decode_worker` the PD
+//! decode one. The scheduling options and the host tiers behind each rank's HBM
+//! are those of `build_chunked_prefill_worker`.
+//!
+//! Chunk-end alignment comes from the same `prefill_chunk_end_quantum`; the
+//! drafter adds whether the prompt's last checkpoint moves one block earlier
 //! (`SpeculativeUnifiedModel::prunes_last_prefix_block`). Only the chunk-end
 //! stop reads this; prefix-hit lengths do not yet drop the block. A layout
-//! without resumable recurrent state gets no alignment, so the hook is inert
-//! there.
-//!
-//! The rest matches `chunked_prefill` too: host tiers behind each rank's HBM
-//! (`with_host_tiers`) and the same per-rank scheduling options
-//! (`with_chunked_scheduling`). Every request is prefilled here; the PD decode
-//! recipe (`build_pd_speculative_decode_worker`) builds the same parts and
-//! only swaps the lifecycle's ingress for hand-offs.
+//! without resumable recurrent state gets no alignment.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use contract::SpeculativeUnifiedModel;
-use common::{PoolId, SharedRequests, WorkerId};
+use contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
+use common::{IdMap, PoolId, SharedRequests, WorkerId};
 use crate::log::PrefixCacheLogger;
+use crate::worker::admission::dsa_placement::DsaPlacement;
+use crate::worker::admission::external_decode::ExternalDecode;
+use crate::worker::admission::request_steps::LifecycleStages;
 use crate::worker::admission::{
-    ChunkEndAlignment, ChunkedPrefillAdmission, LoadBalance, PendingOrder,
-    SpeculativeDecodeCompletion,
+    BudgetTally, ChunkEndAlignment, EnqueueSequence, SpeculativeDecodeCompletion,
 };
+use crate::worker::config::BatchPolicy;
 use crate::worker::execution::SpeculativeIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
-use crate::worker::kv::{KvCacheStore, SharedKvAccounting, TierBytes};
-use crate::worker::shared::context::WorkerContext;
-use crate::worker::types::WorkerConfig;
+use crate::worker::kv::{SharedKvAccounting, TierBytes};
+use crate::worker::types::{IterBatchPlan, WorkerConfig};
 
-use super::iter_batch_worker::{IterBatchWorker, SpeculativeWorker};
+use super::speculative_worker::{Prompts, SpeculativeFlow, SpeculativeWorker};
 use crate::worker::workers::iter_build_essentials::{
-    kv_cache_store, prefill_chunk_end_quantum, prepare_iter_build_essentials,
-    resolve_kv_accounting, with_hisparse_host_tier, with_host_tiers,
+    bounded_future, fresh_reads, iteration_budget, kv_cache_store, prefill_chunk_end_quantum,
+    prepare_iter_build_essentials, rank_prompts, resolve_kv_accounting, session_placement,
+    started_order, with_hisparse_host_tier, with_host_tiers,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -63,32 +58,24 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
         pool,
         gpu_name,
         &cluster,
+        LifecycleStages::UNIFIED,
     );
-    IterBatchWorker::from_components(
-        parts.context,
-        parts.kv_store,
-        parts.admission,
-        parts.execution,
-    )
+    SpeculativeWorker {
+        flow: parts.flow,
+        external_decode: config.external_decode.then(ExternalDecode::default),
+    }
 }
 
-/// A speculating chunked-prefill worker's axes, its lifecycle still taking
-/// local requests. `build_pd_speculative_decode_worker` swaps in a hand-off
-/// ingress and keeps the rest, so a colocated and a PD decode instance decode
-/// alike.
+/// The flow both speculative workers run, and what a PD decode worker needs to
+/// receive KV beside it.
 pub(super) struct SpeculativeParts<M: SpeculativeUnifiedModel> {
-    pub(super) context: WorkerContext,
-    pub(super) kv_store: KvCacheStore,
-    pub(super) admission: ChunkedPrefillAdmission<PendingOrder>,
-    pub(super) execution: SpeculativeIterExecution<M>,
+    pub(super) flow: SpeculativeFlow<M>,
     /// The worker's first GPU; attention DP rank `r` spans
     /// `allocation_base + r * num_attn_shards ..` the next `num_attn_shards`.
     pub(super) allocation_base: u16,
     pub(super) num_attn_shards: u16,
     /// One rank's KV accounting, which also sizes a pulled context.
     pub(super) kv_accounting: SharedKvAccounting,
-    /// The model's own cap on requests one rank runs at once.
-    pub(super) max_running_requests: Option<u32>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -102,6 +89,7 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
     pool: PoolId,
     gpu_name: &str,
     cluster: &SharedGpuCluster,
+    stages: LifecycleStages,
 ) -> SpeculativeParts<M> {
     let max_batch_tokens = config
         .max_batch_tokens
@@ -170,29 +158,20 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
     );
     // Host tiers behind each rank's HBM, as on `chunked_prefill`.
     let kv_store = with_host_tiers(kv_store, tier_bytes, config, essentials.tiers_reports);
-    let balance = LoadBalance::for_dp(num_partitions, config.dp_placement);
     // One seed for the completion that retires each verify and the execution
     // that bills its commit.
     let acceptance_seed = config.speculative_acceptance_seed.unwrap_or(0);
-    let admission = ChunkedPrefillAdmission::new(
-        (0..num_partitions)
-            .map(|_| (PendingOrder::new(config.pending_order), ()))
-            .collect(),
-        max_batch_tokens,
-        config.batch_policy,
-        config.kv_admission,
-        balance,
-        SpeculativeDecodeCompletion::new(draft_tokens, model.max_model_len(), acceptance_seed),
-        drafting_slots,
+    let decode =
+        SpeculativeDecodeCompletion::new(draft_tokens, model.max_model_len(), acceptance_seed);
+    let mut execution = SpeculativeIterExecution::new(
+        Arc::clone(&model),
+        essentials.cost,
+        draft_tokens,
+        acceptance_seed,
     );
-    let max_running_requests = model.max_running_requests();
-    let admission = with_chunked_scheduling(admission, chunk_end_alignment, config, id)
-        .with_max_running_requests(max_running_requests);
-    let mut execution =
-        SpeculativeIterExecution::new(Arc::clone(&model), essentials.cost, draft_tokens, acceptance_seed);
-    // DSA context parallel: copies charged in KV, placement in admission, the
+    // DSA context parallel: copies charged in KV, placement in the flow, the
     // water-fill split in execution.
-    let (kv_store, admission) = match config.dsa_cp {
+    let kv_store = match config.dsa_cp {
         Some(dsa_cp) => {
             let facts = model
                 .dsa_context_parallel()
@@ -203,67 +182,57 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
                 "dsa_cp spans every attention DP rank"
             );
             execution = execution.with_dsa_cp(dsa_cp.scope);
-            (
-                kv_store.with_dsa_cp_copy(
-                    &facts.copy_layout,
-                    f64::from(dsa_cp.copy_reserve_ppm) / 1e6,
-                ),
-                admission.with_dsa_cp(dsa_cp),
-            )
+            kv_store.with_dsa_cp_copy(&facts.copy_layout, f64::from(dsa_cp.copy_reserve_ppm) / 1e6)
         }
-        None => (kv_store, admission),
+        None => kv_store,
     };
+    let max_running_requests = model.max_running_requests();
+    assert!(
+        max_running_requests != Some(0),
+        "a running-request cap must be positive"
+    );
 
-    SpeculativeParts {
+    let flow = SpeculativeFlow {
         context: essentials.context,
         kv_store,
-        admission,
         execution,
+        prompts: Prompts {
+            ranks: rank_prompts(config, num_partitions),
+            started_order: started_order(config),
+            reads: fresh_reads(config, num_partitions),
+            bounded: bounded_future(config, num_partitions),
+            budget: iteration_budget(config),
+            max_batch_tokens,
+            chunk_end_alignment,
+            decode_rows: match config.batch_policy {
+                BatchPolicy::Mix => decode.query_tokens_per_request(),
+                BatchPolicy::SeparatePrefillPriority => 0,
+            },
+            drafting_slots,
+            dsa_cp: config.dsa_cp.map(DsaPlacement::new),
+            stages,
+            prefilling: IdMap::default(),
+        },
+        placement: session_placement(config, num_partitions),
+        enqueue_sequence: EnqueueSequence::default(),
+        batch_policy: config.batch_policy,
+        decode,
+        max_running_requests,
+        tally: config
+            .microbatch_budget
+            .varies()
+            .then(|| BudgetTally::new(id.0)),
+        batch_plan: IterBatchPlan::default(),
+        input: SpeculativeArchInput::default(),
+        iterations: 0,
+        compute_end: None,
+    };
+    SpeculativeParts {
+        flow,
         allocation_base: essentials.allocation_base,
         num_attn_shards,
         kv_accounting,
-        max_running_requests,
     }
-}
-
-/// The config's per-rank scheduling options on a chunked lifecycle: chunk-end
-/// alignment, prefill budget, started order, force-schedule bound, ranked
-/// order, sticky sessions under host tiers or `external_decode`, the tier
-/// read-wait bound, and `external_decode`. The same rules as
-/// `build_chunked_prefill_worker`.
-fn with_chunked_scheduling(
-    admission: ChunkedPrefillAdmission<PendingOrder>,
-    chunk_end_alignment: Option<ChunkEndAlignment>,
-    config: &WorkerConfig,
-    id: WorkerId,
-) -> ChunkedPrefillAdmission<PendingOrder> {
-    let admission = match chunk_end_alignment {
-        Some(alignment) => admission.with_chunk_end_alignment(alignment),
-        None => admission,
-    }
-    .with_microbatch_budget(config.microbatch_budget)
-    .with_budget_tally(id.0)
-    .with_started_order(config.started_order);
-    let mut admission = match config.force_schedule {
-        Some(schedule) => admission.with_force_schedule(schedule),
-        None => admission,
-    };
-    if let Some(rank) = config.prefill_rank {
-        admission = admission.with_prefill_rank(rank);
-    }
-    if config.sticky_sessions() {
-        admission = admission.with_sticky_sessions();
-    }
-    if let Some(slack) = config.cross_prefix_affinity_slack {
-        admission = admission.with_soft_cross_affinity(slack);
-    }
-    if let Some(read_wait) = config.prefix_tier_read_wait {
-        admission = admission.with_read_wait(read_wait);
-    }
-    if config.external_decode {
-        admission = admission.with_external_decode();
-    }
-    admission
 }
 
 #[cfg(test)]

@@ -31,14 +31,13 @@ use crate::worker::admission::fresh_reads::{FreshReads, FreshSource, HeadPass, P
 use crate::worker::admission::placement::SessionPlacement;
 use crate::worker::admission::prefill_rank::Rank;
 use crate::worker::admission::request_steps::{
-    finish_prefill, prefill_backlog_tokens, record_admission, record_chunk, refresh_queue,
-    requeue_retracted,
+    finish_prefill, make_decode_room, prefill_budgets, queue_new_request, record_admission,
+    record_chunk, refresh_queue, LifecycleStages, RankPrompts,
 };
 use crate::worker::admission::started_order::{Admitted, FillPrefillBudget, FreshGate};
 use crate::worker::admission::{
-    advance_one_token, AdmissionCandidate, BudgetTally, ChunkEndAlignment, Deadline,
-    EnqueueSequence, LifecycleStages, MicrobatchBudget, PendingOrder, PendingOrderPolicy, Queued,
-    StartedOrder,
+    advance_one_token, AdmissionCandidate, BudgetTally, ChunkEndAlignment, EnqueueSequence,
+    MicrobatchBudget, PendingOrderPolicy, Queued, StartedOrder,
 };
 use crate::worker::config::BatchPolicy;
 use crate::worker::execution::{IterModelExecution, UnifiedIterExecution};
@@ -48,14 +47,6 @@ use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{IterBatchPlan, WorkerEventCommon, WorkerMsgCommon, WorkerStatus};
 
 const STAGES: LifecycleStages = LifecycleStages::UNIFIED;
-
-/// One rank's prompts.
-pub(super) struct RankPrompts {
-    pub(super) queue: Deadline<PendingOrder>,
-    /// Prompts that have started and still have prefill tokens to schedule, in
-    /// start order.
-    pub(super) started: Vec<AdmissionCandidate>,
-}
 
 /// Every prompt that waits or still prefills, and what decides its next chunk.
 pub(super) struct Prompts {
@@ -100,34 +91,20 @@ pub struct ChunkedPrefillWorker<M: IterwiseUnifiedModel> {
 impl<M: IterwiseUnifiedModel> ChunkedPrefillWorker<M> {
     /// Place a new request on a rank and let it wait there.
     fn accept(&mut self, request: RequestId) {
-        let mut store = self.context.requests.borrow_mut();
-        let record = &mut store[request];
-        let arrival_time = record.request.core.arrival_time;
-        self.context
-            .stamp_stage(record, arrival_time, STAGES.pending);
         if let Some(external_decode) = &mut self.external_decode {
+            let record = &mut self.context.requests.borrow_mut()[request];
             external_decode.accept(request, &mut record.request.definition);
         }
-        let definition = &record.request.definition;
-        let session = definition.session;
-        let (kv_store, ranks) = (&self.kv_store, &mut self.prompts.ranks);
-        let rank = self.placement.place(
-            kv_store,
-            session,
-            |rank| prefill_backlog_tokens(kv_store, &ranks[rank].queue, &ranks[rank].started),
-            |rank| u32::try_from(ranks[rank].queue.len()).expect("pending queue exceeds u32"),
-        );
-        let candidate = self.enqueue_sequence.freeze(
+        queue_new_request(
+            &mut self.placement,
+            &mut self.prompts.ranks,
+            &mut self.enqueue_sequence,
+            &self.kv_store,
+            &self.context,
             request,
-            definition.prompt_tokens,
-            definition.target_output_tokens,
-            session,
-            session.session_start_or(arrival_time),
-            kv_store.reusable_prefix_tokens(rank as u16, definition.prompt_tokens, session),
+            STAGES,
+            |_| 0,
         );
-        ranks[rank]
-            .queue
-            .push_arrived(candidate, arrival_time, &mut ());
     }
 
     /// Choose what the next iteration computes; `false`: nothing can run.
@@ -139,7 +116,16 @@ impl<M: IterwiseUnifiedModel> ChunkedPrefillWorker<M> {
         let mixes = self.batch_policy == BatchPolicy::Mix;
         let retracted = mixes && self.has_decode() && self.make_decode_room(now);
         let mut has_decode = self.has_decode();
-        for (rank, budget) in self.prefill_budgets(now).into_iter().enumerate() {
+        let budgets = prefill_budgets(
+            &self.kv_store,
+            &self.prompts.ranks,
+            self.prompts.budget,
+            self.prompts.max_batch_tokens,
+            self.prompts.decode_rows,
+            self.tally.as_mut(),
+            now,
+        );
+        for (rank, budget) in budgets.into_iter().enumerate() {
             self.prompts.fill_prefill(
                 self.prompts.started_order,
                 &mut self.kv_store,
@@ -177,66 +163,18 @@ impl<M: IterwiseUnifiedModel> ChunkedPrefillWorker<M> {
         runs
     }
 
-    /// Each rank's prefill budget: what its decodes leave of the batch cap
-    /// (all of it when prefill runs alone), less if the budget rules say so.
-    fn prefill_budgets(&mut self, now: Time) -> Vec<u32> {
-        let prompts = &self.prompts;
-        let cap = prompts.max_batch_tokens;
-        let mut budgets: Vec<u32> = (0..prompts.ranks.len() as u16)
-            .map(|rank| {
-                cap.saturating_sub(self.kv_store.live_decode_count(rank) * prompts.decode_rows)
-            })
-            .collect();
-        let rules = prompts.budget;
-        if !rules.varies() {
-            return budgets;
-        }
-        // Each rank follows its own late requests, or any rank's.
-        let any_late = rules.late.is_some_and(|rule| rule.any_rank)
-            && prompts.ranks.iter().any(|prompts| prompts.queue.has_late());
-        let backlogs = rules.round_backlogs(prompts.ranks.iter().map(|prompts| {
-            prefill_backlog_tokens(&self.kv_store, &prompts.queue, &prompts.started)
-        }));
-        for (rank, budget) in budgets.iter_mut().enumerate() {
-            let backlog = backlogs.get(rank).copied().unwrap_or(0);
-            let late = any_late || prompts.ranks[rank].queue.has_late();
-            let allowed = rules.rule_budget(backlog, 1, late, cap);
-            if let Some(tally) = &mut self.tally {
-                tally.record(now, allowed >= cap);
-            }
-            *budget = allowed.min(*budget);
-        }
-        budgets
-    }
-
     /// Retract decodes until the next decode step fits, each going back to its
-    /// rank's queue. `false`: nothing retracted; under whole footprints every
-    /// step fits.
+    /// rank's queue. `false`: nothing retracted.
     fn make_decode_room(&mut self, now: Time) -> bool {
-        let Prompts { ranks, bounded, .. } = &mut self.prompts;
-        let Some(bounded) = bounded else {
-            return false;
-        };
-        let (context, sequence) = (&self.context, &mut self.enqueue_sequence);
-        bounded.make_room(
+        make_decode_room(
+            self.prompts.bounded.as_mut(),
+            &mut self.prompts.ranks,
+            &mut self.enqueue_sequence,
             &mut self.kv_store,
-            context,
+            &self.context,
             1,
+            STAGES,
             now,
-            |kv_store, rank, request, policy| {
-                let queue = &mut ranks[usize::from(rank)].queue;
-                requeue_retracted(
-                    queue,
-                    &mut (),
-                    sequence,
-                    kv_store,
-                    context,
-                    request,
-                    policy,
-                    STAGES,
-                    now,
-                )
-            },
         )
     }
 
@@ -412,9 +350,7 @@ impl Prompts {
 
     /// Whether a prompt is queued or has chunks left to schedule.
     fn wait(&self) -> bool {
-        self.ranks
-            .iter()
-            .any(|prompts| prompts.queue.len() > 0 || !prompts.started.is_empty())
+        self.ranks.iter().any(|prompts| !prompts.is_empty())
     }
 }
 

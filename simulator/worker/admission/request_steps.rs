@@ -2,14 +2,189 @@
 //! admission, a chunk, the first token, retraction. Plain functions; the
 //! worker that calls them decides when.
 
-use common::{RequestId, RequestRecord, Time};
+use common::{PdStage, RequestId, RequestRecord, SessionInput, Time, UnifiedStage};
 use crate::worker::config::DecodeRetractionPolicy;
 use crate::worker::kv::{KvCacheStore, ResolvedPrefillContext};
 use crate::worker::shared::context::WorkerContext;
 
+use super::bounded_future::BoundedFuture;
 use super::fresh_reads::FreshReads;
-use super::request_ingress::LifecycleStages;
-use super::{AdmissionCandidate, Deadline, EnqueueSequence, PendingOrderPolicy};
+use super::placement::SessionPlacement;
+use super::{
+    AdmissionCandidate, BudgetTally, Deadline, EnqueueSequence, MicrobatchBudget, PendingOrder,
+    PendingOrderPolicy,
+};
+
+/// The stage codes a worker stamps, in its deployment's vocabulary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LifecycleStages {
+    pub pending: u16,
+    pub prefill: u16,
+    pub decode: u16,
+    pub done: u16,
+}
+
+impl LifecycleStages {
+    /// A worker that both prefills and decodes its requests.
+    pub(crate) const UNIFIED: Self = Self {
+        pending: UnifiedStage::Pending as u16,
+        prefill: UnifiedStage::Prefill as u16,
+        decode: UnifiedStage::Decode as u16,
+        done: UnifiedStage::Done as u16,
+    };
+    /// Either pool of a PD deployment.
+    pub(crate) const PD: Self = Self {
+        pending: PdStage::PendingPrefill as u16,
+        prefill: PdStage::Prefill as u16,
+        decode: PdStage::Decode as u16,
+        done: PdStage::Done as u16,
+    };
+}
+
+/// One rank's prompts.
+pub(in crate::worker) struct RankPrompts {
+    pub(in crate::worker) queue: Deadline<PendingOrder>,
+    /// Prompts that have started and still have prefill tokens to schedule, in
+    /// start order.
+    pub(in crate::worker) started: Vec<AdmissionCandidate>,
+}
+
+impl RankPrompts {
+    pub(in crate::worker) fn is_empty(&self) -> bool {
+        self.queue.len() == 0 && self.started.is_empty()
+    }
+}
+
+/// The rank a new request goes to ([`SessionPlacement::place`]).
+/// `waiting_elsewhere`: a rank's requests that wait outside its queue.
+pub(in crate::worker) fn choose_rank(
+    placement: &mut SessionPlacement,
+    ranks: &[RankPrompts],
+    kv_store: &KvCacheStore,
+    session: SessionInput,
+    waiting_elsewhere: impl Fn(usize) -> u32,
+) -> usize {
+    placement.place(
+        kv_store,
+        session,
+        |rank| prefill_backlog_tokens(kv_store, &ranks[rank].queue, &ranks[rank].started),
+        |rank| {
+            u32::try_from(ranks[rank].queue.len()).expect("pending queue exceeds u32")
+                + waiting_elsewhere(rank)
+        },
+    )
+}
+
+/// Place a new request on a rank and queue it there; it keeps that rank.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::worker) fn queue_new_request(
+    placement: &mut SessionPlacement,
+    ranks: &mut [RankPrompts],
+    enqueue_sequence: &mut EnqueueSequence,
+    kv_store: &KvCacheStore,
+    context: &WorkerContext,
+    request: RequestId,
+    stages: LifecycleStages,
+    waiting_elsewhere: impl Fn(usize) -> u32,
+) {
+    let record = &mut context.requests.borrow_mut()[request];
+    let arrival_time = record.request.core.arrival_time;
+    context.stamp_stage(record, arrival_time, stages.pending);
+    let definition = &record.request.definition;
+    let session = definition.session;
+    let rank = choose_rank(placement, ranks, kv_store, session, waiting_elsewhere);
+    let candidate = enqueue_sequence.freeze(
+        request,
+        definition.prompt_tokens,
+        definition.target_output_tokens,
+        session,
+        session.session_start_or(arrival_time),
+        kv_store.reusable_prefix_tokens(rank as u16, definition.prompt_tokens, session),
+    );
+    ranks[rank]
+        .queue
+        .push_arrived(candidate, arrival_time, &mut ());
+}
+
+/// Each rank's prefill budget: what its decodes, at `decode_tokens` each,
+/// leave of the batch cap, less if `rules` say so.
+pub(in crate::worker) fn prefill_budgets(
+    kv_store: &KvCacheStore,
+    ranks: &[RankPrompts],
+    rules: MicrobatchBudget,
+    cap: u32,
+    decode_tokens: u32,
+    mut tally: Option<&mut BudgetTally>,
+    now: Time,
+) -> Vec<u32> {
+    let mut budgets: Vec<u32> = (0..ranks.len() as u16)
+        .map(|rank| {
+            cap.saturating_sub(
+                kv_store
+                    .live_decode_count(rank)
+                    .saturating_mul(decode_tokens),
+            )
+        })
+        .collect();
+    if !rules.varies() {
+        return budgets;
+    }
+    // Each rank follows its own late requests, or any rank's.
+    let any_late = rules.late.is_some_and(|rule| rule.any_rank)
+        && ranks.iter().any(|prompts| prompts.queue.has_late());
+    let backlogs = rules.round_backlogs(
+        ranks
+            .iter()
+            .map(|prompts| prefill_backlog_tokens(kv_store, &prompts.queue, &prompts.started)),
+    );
+    for (rank, budget) in budgets.iter_mut().enumerate() {
+        let backlog = backlogs.get(rank).copied().unwrap_or(0);
+        let late = any_late || ranks[rank].queue.has_late();
+        let allowed = rules.rule_budget(backlog, 1, late, cap);
+        if let Some(tally) = &mut tally {
+            tally.record(now, allowed >= cap);
+        }
+        *budget = allowed.min(*budget);
+    }
+    budgets
+}
+
+/// Retract decodes until the next decode step fits ([`BoundedFuture::make_room`]),
+/// each going back to its rank's queue. `false`: nothing retracted; under whole
+/// footprints (`bounded` is `None`) every step fits.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::worker) fn make_decode_room(
+    bounded: Option<&mut BoundedFuture>,
+    ranks: &mut [RankPrompts],
+    enqueue_sequence: &mut EnqueueSequence,
+    kv_store: &mut KvCacheStore,
+    context: &WorkerContext,
+    step_tokens: u32,
+    stages: LifecycleStages,
+    now: Time,
+) -> bool {
+    let Some(bounded) = bounded else {
+        return false;
+    };
+    bounded.make_room(
+        kv_store,
+        context,
+        step_tokens,
+        now,
+        |kv_store, rank, request, policy| {
+            requeue_retracted(
+                &mut ranks[usize::from(rank)].queue,
+                enqueue_sequence,
+                kv_store,
+                context,
+                request,
+                policy,
+                stages,
+                now,
+            )
+        },
+    )
+}
 
 /// Bring `partition`'s queue up to `now`: requests past the force-schedule
 /// bound become overdue, and hits go first while held context is at risk. A
@@ -122,9 +297,8 @@ pub(in crate::worker) fn finish_prefill(
 /// Put a retracted request back in its partition's queue, its prompt now
 /// including the outputs it emitted.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::worker) fn requeue_retracted<P: PendingOrderPolicy>(
-    queue: &mut Deadline<P>,
-    queue_context: &mut P::Context,
+fn requeue_retracted(
+    queue: &mut Deadline<PendingOrder>,
     enqueue_sequence: &mut EnqueueSequence,
     kv_store: &KvCacheStore,
     context: &WorkerContext,
@@ -154,7 +328,7 @@ pub(in crate::worker) fn requeue_retracted<P: PendingOrderPolicy>(
         kv_store.resident_prefix_tokens(input_tokens, definition.session),
     );
     match retraction_policy {
-        DecodeRetractionPolicy::Length => queue.push(candidate, queue_context),
-        DecodeRetractionPolicy::Fcfs => queue.push_front(candidate, queue_context),
+        DecodeRetractionPolicy::Length => queue.push(candidate, &mut ()),
+        DecodeRetractionPolicy::Fcfs => queue.push_front(candidate, &mut ()),
     }
 }
