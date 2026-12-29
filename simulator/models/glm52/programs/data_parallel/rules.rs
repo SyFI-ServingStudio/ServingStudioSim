@@ -4,7 +4,7 @@ use language::batch::graph_padded_tokens;
 use contract::SpeculativeArchInput;
 use model_shared::expert_exchange::ExpertExchange;
 use crate::batch::NormalizedGroup;
-use crate::vllm_rules::{normalize_group, VerifyDecodeSplit};
+use crate::vllm_rules::{attention_input, normalize_group, VerifyDecodeSplit};
 
 /// One engine's scheduler budget (vLLM's default `max_num_batched_tokens`).
 /// It bounds the collective grids at `ep_size` times this many gathered
@@ -30,41 +30,22 @@ pub enum DsaTopkDecode {
     VllmCuda,
     /// The faster of DeepSelect and `persistent_topk` at each shape.
     BestOfDeepSelect,
-    /// `persistent_topk` priced on `uniform_measured` logits (seeded draws
-    /// from a measured live-indexer score CDF) instead of the `uniform`
-    /// linspace template, whose run lengths fall off cliffs at some context
-    /// lengths for both kernels (B200 2026-12-01: 100k rows 3-4x slower,
-    /// 64k/128k fast).
-    VllmCudaMeasured,
-    /// The faster of DeepSelect and `persistent_topk`, both on
-    /// `uniform_measured` logits.
-    BestOfDeepSelectMeasured,
 }
 
 /// The `dsa_topk_decode` choices the launcher schema advertises.
-pub const DSA_TOPK_DECODES: [&str; 4] = [
+pub const DSA_TOPK_DECODES: [&str; 2] = [
     "vllm_cuda",
     "best_of_deep_select",
-    "vllm_cuda_measured",
-    "best_of_deep_select_measured",
 ];
 
 impl DsaTopkDecode {
     /// The `dsa_persistent_topk_decode` backends this choice prices from.
     pub fn backends(self) -> Vec<&'static str> {
         match self {
-            Self::VllmCuda | Self::VllmCudaMeasured => vec!["vllm_cuda"],
-            Self::BestOfDeepSelect | Self::BestOfDeepSelectMeasured => {
+            Self::VllmCuda => vec!["vllm_cuda"],
+            Self::BestOfDeepSelect => {
                 vec!["deep_select", "vllm_cuda"]
             }
-        }
-    }
-
-    /// The top-k's `context_mode` override; `None` keeps the indexer's.
-    pub fn context_mode(self) -> Option<&'static str> {
-        match self {
-            Self::VllmCuda | Self::BestOfDeepSelect => None,
-            Self::VllmCudaMeasured | Self::BestOfDeepSelectMeasured => Some("uniform_measured"),
         }
     }
 }
@@ -96,16 +77,11 @@ pub struct Glm52VllmNvfp4DpAttnParallel {
 /// One iteration's attention groups, one per DP rank, and what the expert
 /// exchange sees of them.
 pub(crate) struct DpBatch {
+    /// A rank without requests holds vLLM's dummy batch while another rank has work ([`IterationBatch::dummy_decode`]).
     pub(crate) groups: Vec<NormalizedGroup>,
-    /// Rows each rank's kernels outside attention run on: the shared CUDA
-    /// graph size when the step replays graphs, else the rank's own batch
-    /// (zero on an idle rank, whose dummy compute is not billed).
+    /// Rows each rank runs outside attention, gives to the gather and gets from the scatter: the shared CUDA graph size when the step
+    /// replays graphs, else the rank's own batch.
     pub(crate) rows: Vec<u32>,
-    /// Tokens each rank contributes to the gather and receives from the
-    /// scatter: the shared graph size when padded, else its batch, or vLLM's
-    /// dummy batch when it has none: one decode request, with its verify rows
-    /// (`execute_dummy_batch` in `vllm/v1/worker/gpu_worker.py`).
-    pub(crate) collective_tokens: Vec<u32>,
     /// Every token the routed experts see on each rank; zero only when no
     /// rank has work.
     pub(crate) gathered_tokens: u32,
@@ -121,9 +97,9 @@ pub(crate) struct DpBatch {
 /// the busiest rank's graph. `None`: the step runs eager and ragged.
 pub(crate) fn dp_graph_rows(
     sorted_capture_sizes: &[u32],
-    collective_tokens: &[u32],
+    rank_rows: &[u32],
 ) -> Option<u32> {
-    let busiest = collective_tokens.iter().copied().max()?;
+    let busiest = rank_rows.iter().copied().max()?;
     let largest = sorted_capture_sizes.last().copied()?;
     (busiest > 0 && busiest <= largest).then(|| graph_padded_tokens(sorted_capture_sizes, busiest))
 }
@@ -143,7 +119,7 @@ pub(crate) fn normalize_input(
             input.groups.len()
         ));
     }
-    let groups = input
+    let mut groups = input
         .groups
         .iter()
         .enumerate()
@@ -159,30 +135,28 @@ pub(crate) fn normalize_input(
         }
     }
     let any_work = groups.iter().any(|group| group.batch_tokens > 0);
-    let mut collective_tokens: Vec<u32> = groups
-        .iter()
-        .map(|group| match (any_work, group.batch_tokens) {
-            (false, _) => 0,
-            (true, 0) => input.draft_tokens + 1,
-            (true, tokens) => tokens,
-        })
-        .collect();
-    let graph_rows = dp_graph_rows(sorted_capture_sizes, &collective_tokens);
-    let rows = match graph_rows {
-        Some(padded) => {
-            collective_tokens.fill(padded);
-            vec![padded; ranks]
+    if any_work {
+        let verify_width = input.draft_tokens + 1;
+        for idle in groups.iter_mut().filter(|group| group.batch_tokens == 0) {
+            *idle = NormalizedGroup {
+                batch_tokens: verify_width,
+                attention_input: attention_input(Vec::new(), vec![verify_width], Vec::new(), verify_width, VerifyDecodeSplit::ByQueryLength),
+                ..idle.clone()
+            };
         }
-        None => groups.iter().map(|group| group.batch_tokens).collect(),
-    };
-    let gathered_tokens = collective_tokens
+    }
+    let mut rows: Vec<u32> = groups.iter().map(|group| group.batch_tokens).collect();
+    let graph_rows = dp_graph_rows(sorted_capture_sizes, &rows);
+    if let Some(padded) = graph_rows {
+        rows.fill(padded);
+    }
+    let gathered_tokens = rows
         .iter()
         .try_fold(0_u32, |sum, &tokens| sum.checked_add(tokens))
         .ok_or_else(|| "gathered token sum overflows u32".to_string())?;
     Ok(DpBatch {
         groups,
         rows,
-        collective_tokens,
         gathered_tokens,
         replays_graph: graph_rows.is_some(),
     })
@@ -296,7 +270,7 @@ mod tests {
         assert_eq!(decode.context_len, 2_000);
         // Twelve rows replay the 16-token graph on every rank.
         assert_eq!(batch.rows, vec![16; 4]);
-        assert_eq!(batch.collective_tokens, vec![16; 4]);
+        assert_eq!(batch.rows, vec![16; 4]);
 
         let ragged = |group: SpeculativeArchGroupInput| {
             normalize_input(&input(3, vec![group; 4]), 4, 131_072, &sizes).is_err()
@@ -341,13 +315,13 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(busy.collective_tokens, vec![4_096, 1, 2_050, 1]);
-        assert_eq!(busy.rows, vec![4_096, 0, 2_050, 0]);
+        assert_eq!(busy.rows, vec![4_096, 1, 2_050, 1]);
+        assert_eq!((busy.groups[1].attention_input.num_new_tokens, busy.groups[1].logits_rows), (1, 0));
         assert_eq!(busy.gathered_tokens, 6_148);
         assert_eq!(busy.groups[2].batch_tokens, 2_050);
 
         let idle = normalize_input(&input(0, vec![group(&[], &[]); 4]), 4, 131_072, &[]).unwrap();
-        assert_eq!(idle.collective_tokens, vec![0; 4]);
+        assert_eq!(idle.rows, vec![0; 4]);
         assert_eq!(idle.gathered_tokens, 0);
     }
 
@@ -370,10 +344,9 @@ mod tests {
             group(&[], &[]),
         ]);
         assert_eq!(one.rows, vec![1_008; 4]);
-        assert_eq!(one.collective_tokens, vec![1_008; 4]);
         assert_eq!(one.gathered_tokens, 4_032);
         assert_eq!(one.groups[0].batch_tokens, 1_000);
-        assert_eq!(one.groups[1].batch_tokens, 0);
+        assert_eq!(one.groups[1].batch_tokens, 1);
 
         // Small decode batches pad to the busiest rank's bucket.
         let decode = step(vec![
@@ -392,7 +365,7 @@ mod tests {
             group(&[], &[]),
             group(&[], &[]),
         ]);
-        assert_eq!(edge.collective_tokens, vec![2_048; 4]);
+        assert_eq!(edge.rows, vec![2_048; 4]);
 
         // Past the largest graph the busy rank runs eager, so every rank does
         // and the counts stay ragged.
@@ -402,8 +375,7 @@ mod tests {
             group(&[], &[]),
             group(&[], &[]),
         ]);
-        assert_eq!(eager.rows, vec![2_049, 8, 0, 0]);
-        assert_eq!(eager.collective_tokens, vec![2_049, 8, 1, 1]);
+        assert_eq!(eager.rows, vec![2_049, 8, 1, 1]);
         assert_eq!(eager.gathered_tokens, 2_059);
 
         let idle = step(vec![group(&[], &[]); 4]);

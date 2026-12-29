@@ -156,6 +156,10 @@ pub struct ArgsPayload {
     fields: BTreeMap<String, Value>,
 }
 
+/// Elements a 32-bit unsigned index reaches: the size at which several kernels
+/// go wrong (their `backend_runs`).
+pub const INDEX_32BIT_ELEMENTS: u64 = 1 << 32;
+
 impl ArgsPayload {
     pub fn new() -> Self {
         Self::default()
@@ -176,6 +180,23 @@ impl ArgsPayload {
 
     pub fn fields(&self) -> &BTreeMap<String, Value> {
         &self.fields
+    }
+
+    /// The unsigned integer argument `name`, which every row of the kind has.
+    pub fn uint(&self, name: &str) -> u64 {
+        self.fields
+            .get(name)
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| panic!("no unsigned integer argument {name} in {:?}", self.fields))
+    }
+
+    /// The list of unsigned integers `name`, which every row of the kind has.
+    pub fn uints(&self, name: &str) -> Vec<u64> {
+        self.fields
+            .get(name)
+            .and_then(Value::as_array)
+            .and_then(|list| list.iter().map(Value::as_u64).collect())
+            .unwrap_or_else(|| panic!("no list of unsigned integers {name} in {:?}", self.fields))
     }
 
     pub fn backend(&self) -> Option<&str> {
@@ -199,8 +220,8 @@ pub struct KernelMetrics {
 impl KernelMetrics {
     /// A non-finite sentinel for a grid cell that is physically infeasible (no
     /// shape exists to profile). `Cache2DLinear::from_samples` treats this as a
-    /// dropped cell (`!is_finite()`), so lookups renormalize over the feasible
-    /// corners instead of trusting fabricated data. Used to slot placeholders
+    /// dropped cell (`!is_finite()`), so lookups read the feasible corners
+    /// instead of trusting fabricated data. Used to slot placeholders
     /// back into a sample vector after the infeasible cells were excluded from
     /// profiling — see `KernelSpec::infeasible_mask`.
     pub fn non_finite() -> Self {

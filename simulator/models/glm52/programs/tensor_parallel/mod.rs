@@ -13,6 +13,9 @@
 //!
 //! A step that replays a CUDA graph launches the graph's rows (`PaddedTokens`). In a step with prefill only the middle of attention runs on
 //! the real rows ([`crate::layers::attention`]); a uniform decode step has no such break. MTP's passes always have it.
+//!
+//! The experts run the graph's rows too: with one DP rank the kernel selects the experts itself and knows nothing of padding, in the
+//! captured forks (0b8edfb56, 3f667d7eb) and in vLLM 0.36.0 alike.
 
 #[cfg(test)]
 pub(crate) mod program_tests;
@@ -319,7 +322,6 @@ pub fn attention_path(parallel: &Glm52VllmNvfp4DsaMoeParallel, verify_width: u32
         max_model_len: parallel.max_model_len,
         verify_width,
         linear_dtype: DType::Bf16,
-        decode_topk_measured: false,
         kernels: AttentionKernels::TrtllmFp8,
         scoring_heads: None,
         prefill_rows_follow_decode: true,

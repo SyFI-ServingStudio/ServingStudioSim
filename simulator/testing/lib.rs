@@ -2,4 +2,5 @@
 
 pub mod golden;
 pub mod layerwise;
+pub mod limits;
 pub mod test_support;

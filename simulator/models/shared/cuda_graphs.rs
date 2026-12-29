@@ -7,10 +7,12 @@
 
 use language::dsl::Approximation;
 
-/// Marks the routed experts of a program whose kernel is only measured with every row routed. vLLM gives a graph's padding rows expert id
-/// -1 (`router/base_router.py`, `get_moe_padding_mask`), and the expert kernels skip them.
-pub const PADDING_PRICED_AS_ROUTED: Approximation = Approximation::PriceOnly(
-    "a graph's padding rows are priced as if they went to experts; the engine routes them nowhere, so a step that does not fill its graph is priced too high");
+/// Marks routed experts that are given expert ids: a graph's padding rows have id -1 (`router/base_router.py`, `get_moe_padding_mask`) and
+/// are not in the priced row count. The numbers are `nvfp4_fused_moe`, `flashinfer_trtllm_routed_sm100`, on B200 in vLLM's 0.36.0
+/// image: GLM-5.2, GLM-5.3-Flash and Kimi shapes, 1 to 33 real rows in graphs of 32, 64 and 128 (56 points).
+/// A kernel that selects the experts itself routes padding like any row, and needs no mark.
+pub const PADDING_PRICED_AS_FREE: Approximation = Approximation::PriceOnly(
+    "a graph's padding rows, which go to no expert, are priced as free; measured, the price is too low by 4.4% (median) and at most 28%: worst with one real row (15-19% in a graph of 32, 25-28% in 128), near zero from 9 real rows in 32");
 
 /// How vLLM's MRV2 runner launches a step (`v1/worker/gpu/cudagraph_utils.py`
 /// `CudaGraphManager.dispatch`).

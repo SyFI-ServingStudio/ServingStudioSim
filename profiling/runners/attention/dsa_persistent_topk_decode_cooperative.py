@@ -12,12 +12,10 @@ runner's operands and its reference check; only the op differs.
 from __future__ import annotations
 
 from profiling.db.args import DType
-from profiling.profilers.energy import Energy
-from profiling.profilers.timer import Timer
 from profiling.runners.attention.dsa_persistent_topk_decode import (
     build_native_operands,
     logical_bytes,
-    native_call,
+    native_time_and_energy,
     validate_args,
     validate_native_semantics,
 )
@@ -90,12 +88,14 @@ def profile_dsa_persistent_topk_decode_vllm_cuda_cooperative(
         )
         validate_native_semantics(torch, op, operands, top_k=top_k, max_seq_len=context_len)
 
-        def kernel() -> None:
-            return native_call(op, operands, top_k=top_k, max_seq_len=context_len)
-
-        torch.cuda.synchronize()
-        time_ms = Timer.cupti(kernel, warmup=5)
-        energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
+        time_ms, energy_j = native_time_and_energy(
+            torch,
+            op,
+            operands,
+            context_len=context_len,
+            top_k=top_k,
+            max_seq_len=context_len,
+        )
         num_bytes = logical_bytes(
             batch_size=batch_size,
             context_len=context_len,

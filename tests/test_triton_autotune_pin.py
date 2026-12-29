@@ -8,10 +8,14 @@ one shape). These tests guard the pieces of the fix that run on CPU.
 
 from __future__ import annotations
 
+import hashlib
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     KernelProfilerSpec,
     MetricFamily,
@@ -19,7 +23,6 @@ from profiling.db.registry import (
     _validate_registry,
     find_kernel_profiler_spec,
 )
-from profiling.db.outlier import BatchOutlierPolicy
 from profiling.exec import local as local_exec
 from profiling.exec import local_worker
 from profiling.exec.env import ContainerProfileEnv, ProfileEnv
@@ -193,3 +196,42 @@ def test_worker_appends_row_provenance_to_backend_version() -> None:
     assert stamped["backend_version"] == "0.1.dev1; anchor=A configs=7:16"
     assert local_worker._with_row_provenance(versions, note, {"num_heads": 16}, failed) is versions
     assert local_worker._with_row_provenance(versions, None, {}, ok) is versions
+
+
+def test_a_row_names_the_image_that_measured_it(monkeypatch, tmp_path) -> None:
+    # Defect: a backend that is not a package recorded no version, so its rows from
+    # two engine images, or from an image with and without our patches, looked alike.
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(version=SimpleNamespace(cuda="13.2")))
+    monkeypatch.setattr(local_worker.importlib.metadata, "version", _only_vllm_is_installed)
+    manifest = tmp_path / "image.json"
+    monkeypatch.setattr(local_worker, "IMAGE_MANIFEST", manifest)
+    assert local_worker._runtime_versions("vllm_cuda")["backend_version"] == "0.36.0"
+    assert local_worker._runtime_versions("deepgemm_mega")["backend_version"] is None
+
+    manifest.write_text('{"envs": ["vllm_env"], "inputs": "06bf"}')
+    assert (
+        local_worker._runtime_versions("vllm_cuda")["backend_version"] == "0.36.0; image vllm:06bf"
+    )
+    assert local_worker._runtime_versions("deepgemm_mega")["backend_version"] == "image vllm:06bf"
+
+    # A derived image keeps its base's manifest; the file it patched tells it apart.
+    patched = tmp_path / "mixed_comm.py"
+    variant = {
+        "image": "localhost/x:06bf-patched",
+        "base_inputs": "06bf",
+        "files": {str(patched): hashlib.sha256(b"patched").hexdigest()},
+    }
+    monkeypatch.setattr(local_worker, "DERIVED_IMAGES", {"vllm_patched_env": variant})
+    patched.write_bytes(b"original")
+    assert local_worker._runtime_versions("deepgemm_mega")["backend_version"] == "image vllm:06bf"
+    patched.write_bytes(b"patched")
+    assert (
+        local_worker._runtime_versions("deepgemm_mega")["backend_version"]
+        == "image vllm:06bf-patched"
+    )
+
+
+def _only_vllm_is_installed(package: str) -> str:
+    if package != "vllm":
+        raise local_worker.importlib.metadata.PackageNotFoundError(package)
+    return "0.36.0"

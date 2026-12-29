@@ -332,7 +332,7 @@ def profile_vllm_fused_moe_triton(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     elapsed = time_ms / 1000
     return ComputeMetrics(

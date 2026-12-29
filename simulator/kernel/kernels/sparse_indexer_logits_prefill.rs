@@ -73,6 +73,7 @@ impl SparseIndexerLogitsPrefillSpec {
     /// the tokens before it as prefix.
     fn off_grid(
         _config: &<Self as KernelSpec>::Config,
+        _grid: &SweepGrid,
         input: &<Self as KernelSpec>::Input,
         _backend: &'static str,
     ) -> OffGrid<<Self as KernelSpec>::Input> {
@@ -141,7 +142,7 @@ mod tests {
             num_queries: 20000,
             prefix_len: 100,
         };
-        match SparseIndexerLogitsPrefillSpec::off_grid(&config(), &input, "vllm_triton") {
+        match SparseIndexerLogitsPrefillSpec::off_grid(&config(), &SparseIndexerLogitsPrefillSpec::sweep_grid(&config()), &input, "vllm_triton") {
             OffGrid::Launches(pieces) => {
                 let got: Vec<_> = pieces
                     .iter()

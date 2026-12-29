@@ -41,7 +41,7 @@ const ROWS: [u32; 18] = [
     1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 1024, 2048, 4096, MAX_ROWS,
 ];
 
-/// MiniMax's official MSA v2 Q8KV8 attention (`msa2_env` profiler image). Its
+/// The official MSA v2 Q8KV8 attention (`msa2_env` profiler image). Its
 /// plan picks the decode or paged prefill kernel itself, so it serves decode,
 /// verify and prefill row keys alike.
 pub const MSA2_OFFICIAL: &str = "msa2_official_q8kv8";
@@ -134,7 +134,7 @@ impl KernelSpec for SparseSharedKvMqaAttentionSpec {
         Ok(())
     }
 
-    /// MiniMax's official MSA v2 wrapper is built for 128 heads, QK256/rope64/V192,
+    /// The official MSA v2 wrapper is built for 128 heads, QK256/rope64/V192,
     /// 16-token blocks and at most 128 selected blocks
     /// (`profiling/runners/attention/sparse_shared_kv_mqa_attention.py`); any other
     /// configuration leaves it without coverage, so best-of takes the others.
@@ -174,7 +174,7 @@ impl KernelSpec for SparseSharedKvMqaAttentionSpec {
 }
 
 impl SparseSharedKvMqaAttentionSpec {
-    fn off_grid(c: &<Self as KernelSpec>::Config, i: &<Self as KernelSpec>::Input, _: &'static str) -> OffGrid<<Self as KernelSpec>::Input> {
+    fn off_grid(c: &<Self as KernelSpec>::Config, _grid: &SweepGrid, i: &<Self as KernelSpec>::Input, _: &'static str) -> OffGrid<<Self as KernelSpec>::Input> {
         let prefill = c.rows_per_request == 0;
         let prefix = if prefill {
             i.context_len.saturating_sub(i.num_rows)
@@ -182,6 +182,8 @@ impl SparseSharedKvMqaAttentionSpec {
             i.context_len
         };
         if i.num_rows <= MAX_ROWS {
+            // A row reads its `top_k_blocks` blocks whatever the context: B200
+            // rows at 262144 and 1048576 tokens are within 6%.
             return if prefix > MAX_CONTEXT { OffGrid::Edge } else { OffGrid::Trend };
         }
         let mut pieces = Vec::new();
@@ -293,7 +295,7 @@ mod tests {
             context_len: MAX_ROWS + 42,
         };
         let OffGrid::Launches(pieces) =
-            SparseSharedKvMqaAttentionSpec::off_grid(&cfg(0), &x, "triton")
+            SparseSharedKvMqaAttentionSpec::off_grid(&cfg(0), &SparseSharedKvMqaAttentionSpec::sweep_grid(&cfg(0)), &x, "triton")
         else {
             panic!("expected split")
         };
@@ -312,7 +314,7 @@ mod tests {
     fn a_context_past_the_grid_is_not_taken_for_a_measured_one() {
         type Spec = SparseSharedKvMqaAttentionSpec;
         for group in [0, 1] {
-            let answer = |num_rows, context_len| Spec::off_grid(&cfg(group), &SparseSharedKvMqaAttentionKernelInput { num_rows, context_len }, "triton");
+            let answer = |num_rows, context_len| Spec::off_grid(&cfg(group), &Spec::sweep_grid(&cfg(group)), &SparseSharedKvMqaAttentionKernelInput { num_rows, context_len }, "triton");
             assert!(matches!(answer(8, MAX_CONTEXT + 9), OffGrid::Edge));
             let OffGrid::Launches(pieces) = answer(MAX_ROWS + 8, MAX_CONTEXT + MAX_ROWS + 9) else { panic!("the rows must split") };
             assert_eq!(pieces.iter().map(|piece| piece.num_rows).sum::<u32>(), MAX_ROWS + 8);

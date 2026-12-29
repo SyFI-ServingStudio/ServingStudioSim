@@ -1,4 +1,4 @@
-//! Grouped Gemma RMSNorm: each of `num_groups` contiguous `hidden_size`-wide
+//! Grouped RMSNorm: each of `num_groups` contiguous `hidden_size`-wide
 //! groups of a row gets its own RMS. The vLLM fork's (892da082)
 //! `grouped_gemma_rmsnorm` Triton op, one program per (token, group); gated
 //! hyper-connections run it on the stream-outer residual when an HC module has
@@ -41,6 +41,13 @@ impl KernelSpec for GroupedRmsNormSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    /// Input plus output of a launch.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(2 * config.hidden_size.get() * config.hidden_dtype.size_bytes())
+        })
     }
 
     fn enumerate(

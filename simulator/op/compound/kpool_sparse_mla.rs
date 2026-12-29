@@ -3,8 +3,8 @@
 //! One logical attention call is two launches in the vLLM fork: the
 //! request-local to global index remap, and ONE FlashInfer TRTLLM-gen token-sparse kernel over every query row of the
 //! iteration (the fork has no dense-MHA prefill backend for this model). That
-//! kernel takes at most `max_queries_per_launch` rows (32,768 on B200), so a
-//! larger call splits into several launches, filled in row order. The
+//! kernel takes at most `max_queries_per_launch` rows (65,535). The fork does not split
+//! a larger call, which fails there; here it is several launches, filled in row order. The
 //! compound op keeps three fixed leaves -- `index_remap`, `prefill`, `decode` -- and fills exactly one of the two attention leaves:
 //!
 //! * a decode-only iteration prices its rows on `decode`;
@@ -648,7 +648,7 @@ mod tests {
 
     #[test]
     fn prefill_past_the_launch_limit_splits_in_row_order() {
-        // A 64k prompt under a 32,768-row limit: two launches of rows
+        // A 64k prompt under a limit of 32,768 rows: two launches of rows
         // 1..=32768 and 32769..=65536. Each reads fewer slots than the
         // smallest 32,768-row ramp, so both encode at S = Q, as a lone 32k
         // prompt does.

@@ -54,19 +54,20 @@ class ElementwiseArgs(KernelArgs):
 
 DOC = KernelDoc(
     title="Elementwise byte pass",
-    summary=("Read a whole multiple of the output size, or nothing, and write the output."),
+    summary="Read the input bytes, if any, and write the output bytes.",
     description=(
         "The simulator prices small memory-bound steps by their bytes alone: a "
         "MoE activation reads 2N bytes and writes N, a reduction over k inputs "
         "reads kN, a copy reads N, and a zero fill reads nothing. The byte counts "
         "cover the whole batch. The triton and torch backends work on uint8 "
-        "buffers and round the input-to-output ratio to a whole fan-in; the "
+        "buffers and read exactly the input bytes: Triton takes any ratio, torch a "
+        "whole number of inputs or an output 2, 4 or 8 times the input; the "
         "torch_strided_copy, torch_cat, torch_cat_transposed and torch_masked_fill "
         "backends price passes that write as many bf16 bytes as they read."
     ),
     category="Other",
     formula=(
-        "fan-in = max(1, ⌊input_size_bytes / output_size_bytes + 0.5⌋), or 0 for zero-fill",
+        "fan-in = ⌈input_size_bytes / output_size_bytes⌉, or 0 for zero-fill",
         "GB/s = (input_size_bytes + output_size_bytes) / time",
     ),
     default_metric="memory_bandwidth_gbps",
@@ -77,19 +78,21 @@ DOC = KernelDoc(
     ),
     caveats=(
         "The backends match byte counts, not values: Triton sums each fan-in, "
-        "while torch uses bitwise_not for one input or amax for multiple inputs.",
-        "GB/s uses the requested input bytes, although the rounded fan-in can "
-        "make the buffer actually read larger or smaller.",
-        "The Triton kernel picks its block size by autotuning once in each "
-        "profiling process, so rows measured in different processes can use "
-        "different configurations.",
+        "while torch uses bitwise_not for one input, amax for multiple inputs or an "
+        "integer cast for a wider output.",
+        "When the ratio is not whole, the last Triton input ends part-way through "
+        "the output: the leading output bytes sum one more input than the rest.",
+        "The Triton kernel's block size follows the fan-in alone: 4 KiB up to 3 "
+        "inputs, 1 KiB up to 8, 512 bytes beyond. No engine launches this kernel, so "
+        "the choice follows no production setting; on B200 it is at most 18% slower "
+        "than the best block size at the shapes tried.",
     ),
-    # Neither backend uses a separate PyTorch reference implementation.
+    # No backend uses a separate PyTorch reference implementation.
     reference=None,
 )
 
 
-# Two realizations of the one byte contract, and the choice is load-bearing at
+# Two main realizations of the one byte contract, and the choice is load-bearing at
 # small sizes where both kernels are launch-bound: `triton` for a slot the
 # framework hands to a Triton kernel (including torch-compile output), `torch`
 # for a slot whose framework source is eager tensor arithmetic and so lands on
@@ -102,13 +105,14 @@ DOC = KernelDoc(
 # source is a non-contiguous view, which TensorIterator cannot vectorize and so
 # runs the legacy `elementwise_kernel` at about half the unary map's rate, and
 # `torch_cat` for `torch.cat`, which runs `CatArrayBatchedCopy`. Pricing a
-# vLLM Qwen3.8-27B strided core-output copy with the unary map under-predicted
+# vLLM strided core-output copy with the unary map under-predicted
 # it by 55% at 7.8k tokens, and its cat over-predicted by 54%.
 _SUMMARIES = {
     "triton": "Triton kernels: elementwise_fan_kernel sums the fan-in uint8 "
     "inputs, elementwise_zero_kernel fills zeros.",
     "torch": "Eager PyTorch: bitwise_not for fan-in 1, amax over the inputs for "
-    "more, zero_ for a fill.",
+    "more, copy_ into a wider integer dtype for an output 2, 4 or 8 times the "
+    "input, zero_ for a fill.",
     "torch_strided_copy": "Eager PyTorch copy_ from a non-contiguous bf16 view "
     "(two planes of 256-byte rows transposed): the legacy direct_copy "
     "elementwise_kernel. Copies only.",

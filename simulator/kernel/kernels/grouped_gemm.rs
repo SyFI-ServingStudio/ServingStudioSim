@@ -33,9 +33,8 @@ pub struct GroupedGemmKernelConfig {
     /// distinct kernels/caches. `len` == this GPU's local expert count.
     pub local_ppm: Vec<u32>,
     /// Training only: the (inclusive) bound the `global_expert_selections` sweep must reach. A training micro-batch has millions of
-    /// assignments per EP group (GLM-5.3-Flash 128k, CP8, EP16: 16384 tokens × top_k 8 × 16 = 2^21); the inference axis ends at 65536.
-    /// Extrapolating from there uses the slope of the last two points, where a rank has only a few thousand rows and noise dominates;
-    /// it can go negative (clamped to 0, treated as not covered). When set, the token axis continues with 2^17 .. the first power of
+    /// assignments per EP group (16384 tokens × top_k 8 × 16 ranks = 2^21); the inference axis ends at 65536, where a rank has only a
+    /// few thousand rows, too few to extrapolate 32x from. When set, the token axis continues with 2^17 .. the first power of
     /// two ≥ the bound. `None` (inference) leaves the grid and the serialized config identity unchanged, so existing rows stay valid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_global_expert_selections: Option<u32>,
@@ -201,14 +200,14 @@ mod tests {
     #[test]
     fn training_upper_bound_extends_axis_without_touching_inference_identity() {
         let inference_axis = GroupedGemmSpec::sweep_grid(&config()).axes()[0].clone();
-        assert_eq!(*inference_axis.last().unwrap(), 65536.0);
+        assert_eq!(*inference_axis.last().unwrap(), 1_048_576.0);
         assert!(config().identity().get("max_global_expert_selections").is_none());
 
         let mut training = config();
         training.max_global_expert_selections = Some(3_000_000);
         let training_axis = GroupedGemmSpec::sweep_grid(&training).axes()[0].clone();
         assert_eq!(training_axis[..inference_axis.len()], inference_axis[..]);
-        assert_eq!(training_axis[inference_axis.len()..], [131072.0, 262144.0, 524288.0, 1048576.0, 2097152.0, 4194304.0]);
+        assert_eq!(training_axis[inference_axis.len()..], [2097152.0, 4194304.0]);
         assert_eq!(training.identity()["max_global_expert_selections"], serde_json::json!(3_000_000));
     }
 

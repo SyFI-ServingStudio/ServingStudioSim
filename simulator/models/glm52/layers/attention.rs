@@ -50,8 +50,6 @@ pub struct AttentionPath {
     pub verify_width: u32,
     /// Dtype of the linear weights; with fp8 the activation is quantized before each gemm.
     pub linear_dtype: DType,
-    /// Price top-k from the curve measured point by point (otherwise from the uniform fit); both use the mean context.
-    pub decode_topk_measured: bool,
     pub kernels: AttentionKernels,
     /// Heads the indexer's scoring kernel is priced with; None means the model's head count.
     pub scoring_heads: Option<u32>,
@@ -384,7 +382,7 @@ impl SparseMlaBlock {
             rows_per_request: self.path.verify_width,
             tokens_per_key: 1,
             logits_context_mode: "uniform",
-            topk_context_mode: if self.path.decode_topk_measured { "uniform_measured" } else { "uniform" },
+            topk_context_mode: "uniform_random",
             page_mapping: "unique_scattered",
         };
         let logits = op::paged_index_logits_decode("indexer.decode_logits", query, head_weights, &self.scoring, &decode);

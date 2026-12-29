@@ -197,11 +197,10 @@ pub trait KernelSpec: 'static {
 
     /// Grid cells (row-major, aligned with `enumerate`) that are physically
     /// infeasible. Their profiled sample is forced non-finite at build so a
-    /// multilinear cache drops them and renormalizes over feasible corners,
-    /// instead of caching a fabricated value for a shape that can't occur.
-    /// Default: all feasible (empty mask). Used by re-axis variants whose
-    /// rectangular cache grid covers a non-rectangular feasible region (e.g. the
-    /// `(A,B)` attn variant's `A < B/2` corner).
+    /// multilinear cache leaves them out (one corner of four: the plane of the other
+    /// three) instead of caching a fabricated value for a shape that can't occur.
+    /// Default: all feasible (empty mask). Used where the rectangular grid covers
+    /// a non-rectangular feasible region (`num_queries <= num_keys`).
     fn infeasible_mask(_config: &Self::Config, _grid: &SweepGrid) -> Vec<bool> {
         Vec::new()
     }
@@ -224,15 +223,24 @@ pub trait KernelSpec: 'static {
     /// lack (a 16-bit row count, a minimum context). Default: every backend
     /// runs every cell.
     ///
-    /// A cell `backend` cannot run is never sent to the profiler for it. For an
-    /// input on the far side of such a cell the backend extrapolates from the
-    /// cells it runs (flagged `EXTRAPOLATED`, a `reach` lookup warning), and
-    /// best-of-N prefers a backend that reaches the input. Past the grid's own
-    /// edge, where the backend is unmeasured rather than unable, it answers as
-    /// [`Self::PAST_GRID`] says. A backend that runs no cell answers
-    /// `NO_COVERAGE`.
+    /// A cell `backend` cannot run is never sent to the profiler for it, and an
+    /// input it cannot run has no price: this is asked about the input's own
+    /// launch too, and the backend answers `NO_COVERAGE`, which aborts a run
+    /// unless another backend covers the input. An input it can run that lies
+    /// past its last runnable cell (100,000 rows under a limit of 131,071, with
+    /// points at 65,536 and 131,072) is extrapolated from the cells it runs
+    /// (flagged `EXTRAPOLATED`, a `reach` lookup warning), and best-of-N prefers
+    /// a backend that reaches it. A step the engine splits into launches the
+    /// kernel can run is [`OffGrid::Launches`], and each launch is asked about on
+    /// its own. Past the grid's own edge, where the backend is unmeasured rather
+    /// than unable, it answers as [`Self::PAST_GRID`] says.
     fn backend_runs(_config: &Self::Config, _backend: &'static str, _spec: &ArgsPayload) -> bool {
         true
+    }
+
+    /// The limit [`Self::backend_runs`] checks for `backend`, in words, for the error that names it.
+    fn backend_limit(_config: &Self::Config, _backend: &'static str) -> Option<String> {
+        None
     }
 
     fn enumerate(
@@ -277,6 +285,29 @@ pub struct BackendGrid {
     pub cache_kind: CacheKind,
     /// The row of each cell, row-major; `None` for a cell that names no shape.
     pub specs: Vec<Option<ArgsPayload>>,
+    /// Cells left unmeasured though they name a shape: a
+    /// [`KernelSpec::infeasible_mask`], empty when every shape can be measured.
+    pub infeasible: Vec<bool>,
+}
+
+impl BackendGrid {
+    /// A grid whose cells are `rows`, every one of them a shape.
+    pub fn new(
+        grid: SweepGrid,
+        axis_names: &'static [&'static str],
+        cache_kind: CacheKind,
+        infeasible: Vec<bool>,
+        rows: Vec<ArgsPayload>,
+    ) -> Self {
+        let specs = rows.into_iter().map(Some).collect();
+        Self { grid, axis_names, cache_kind, specs, infeasible }
+    }
+
+    /// Per cell, whether nothing is measured there.
+    fn unmeasured(&self) -> Vec<bool> {
+        let infeasible = |cell| self.infeasible.get(cell) == Some(&true);
+        self.specs.iter().enumerate().map(|(cell, row)| row.is_none() || infeasible(cell)).collect()
+    }
 }
 
 /// A kernel's rule for inputs past its measured range ([`KernelSpec::PAST_GRID`]).
@@ -284,14 +315,15 @@ pub enum PastGrid<C: 'static, I: 'static> {
     /// Every such input follows the table's trend ([`BackendCache::eval_past_grid`]).
     Trend(Basis),
     /// The kernel is known to behave otherwise for some inputs; the function's comment says how it is known.
-    ByInput(fn(&C, &I, &'static str) -> OffGrid<I>),
+    /// It is given the kind's grid ([`KernelSpec::sweep_grid`]) as built with the kernel, so that no price builds it again.
+    ByInput(fn(&C, &SweepGrid, &I, &'static str) -> OffGrid<I>),
 }
 
 impl<C, I> PastGrid<C, I> {
-    fn answer(&self, config: &C, input: &I, backend: &'static str) -> OffGrid<I> {
+    fn answer(&self, config: &C, grid: &SweepGrid, input: &I, backend: &'static str) -> OffGrid<I> {
         match self {
             PastGrid::Trend(_) => OffGrid::Trend,
-            PastGrid::ByInput(rule) => rule(config, input, backend),
+            PastGrid::ByInput(rule) => rule(config, grid, input, backend),
         }
     }
 }
@@ -367,6 +399,7 @@ trait ConfiguredSpec {
     fn cache_kind(&self, backend: &'static str) -> CacheKind;
     fn cache_coord_field_names(&self) -> &'static [&'static str];
     fn backend_runs(&self, backend: &'static str, spec: &ArgsPayload) -> bool;
+    fn backend_limit(&self, backend: &'static str) -> Option<String>;
     fn enumerate(&self, grid: &SweepGrid, backend: &'static str) -> Vec<ArgsPayload>;
     fn spec_type(&self) -> TypeId;
     fn config_hash(&self) -> u64;
@@ -428,6 +461,9 @@ impl<S: KernelSpec> ConfiguredSpec for Configured<'_, S> {
     fn backend_runs(&self, backend: &'static str, spec: &ArgsPayload) -> bool {
         S::backend_runs(self.0, backend, spec)
     }
+    fn backend_limit(&self, backend: &'static str) -> Option<String> {
+        S::backend_limit(self.0, backend)
+    }
     fn enumerate(&self, grid: &SweepGrid, backend: &'static str) -> Vec<ArgsPayload> {
         S::enumerate(self.0, grid, backend)
     }
@@ -474,6 +510,8 @@ pub struct Kernel<S: KernelSpec> {
 
 /// The fitted caches of one kernel, in the order of its config's backends.
 struct KernelCaches {
+    /// The kind's grid ([`KernelSpec::sweep_grid`]). `None` without a cache.
+    grid: Option<Arc<SweepGrid>>,
     backend_caches: Vec<BackendCache>,
     /// Per backend, the axis names and cache kind of its
     /// [`KernelSpec::backend_grid`] when its cache is fitted on it. Empty:
@@ -525,8 +563,7 @@ impl<S: KernelSpec> Kernel<S> {
             self.caches.best_of(|index, backend_cache| {
                 let mut beyond_backend = false;
                 let leaf = S::price(&self.config, input, &coords, &mut |point| {
-                    let point = self.coords_of(index, point);
-                    let (leaf, beyond) = self.eval_backend(index, backend_cache, input, &point);
+                    let (leaf, beyond) = self.eval_backend(index, backend_cache, input, point);
                     beyond_backend |= beyond;
                     leaf
                 });
@@ -557,7 +594,7 @@ impl<S: KernelSpec> Kernel<S> {
             &Configured::<S>(&self.config),
             coords,
             leaf,
-            &|backend| S::PAST_GRID.answer(&self.config, input, backend).without_inputs(),
+            &|backend| S::PAST_GRID.answer(&self.config, self.caches.grid(), input, backend).without_inputs(),
             basis::<S>(),
         );
     }
@@ -567,19 +604,29 @@ impl<S: KernelSpec> Kernel<S> {
         self.lookup.get()
     }
 
-    /// One backend's answer and whether the input lies beyond the cells its
-    /// code can run ([`KernelSpec::backend_runs`]). There it answers from the
-    /// cells it runs ([`BackendCache::runnable`]), flagged `EXTRAPOLATED`;
-    /// only a backend that runs no cell answers a `MISS`.
+    /// One backend's answer at the kind's cache coordinates `kind_coords`, and
+    /// whether the input lies beyond the cells its code can run
+    /// ([`KernelSpec::backend_runs`]). There an input the code can run is
+    /// answered from the cells it runs ([`BackendCache::runnable`]), flagged
+    /// `EXTRAPOLATED`; one it cannot run is a `MISS`.
     fn eval_backend(
         &self,
         index: usize,
         backend_cache: &BackendCache,
         input: &S::Input,
-        coords: &Coords,
+        kind_coords: &Coords,
     ) -> (LeafMetrics, bool) {
+        let coords = &self.coords_of(index, kind_coords);
         if backend_cache.reaches(coords) {
             return (self.eval_reached(index, backend_cache, input, coords), false);
+        }
+        let backend = self.config.backends()[index];
+        let split = matches!(
+            S::PAST_GRID.answer(&self.config, self.caches.grid(), input, backend),
+            OffGrid::Launches(_)
+        );
+        if !split && !runs_input(&Configured::<S>(&self.config), backend, kind_coords) {
+            return (LeafMetrics::MISS, true);
         }
         let Some((runnable, raised)) = backend_cache.runnable(coords) else {
             return (LeafMetrics::MISS, true);
@@ -599,15 +646,14 @@ impl<S: KernelSpec> Kernel<S> {
         if backend_cache.contains(coords) {
             return backend_cache.eval(coords);
         }
-        match S::PAST_GRID.answer(&self.config, input, self.config.backends()[index]) {
+        match S::PAST_GRID.answer(&self.config, self.caches.grid(), input, self.config.backends()[index]) {
             OffGrid::Trend => backend_cache.eval(coords),
             OffGrid::Edge => backend_cache.eval_at_edge(coords),
             OffGrid::Bandwidth(bytes) => backend_cache.eval_at_edge_bandwidth(coords, bytes),
             OffGrid::Launches(launches) => {
                 let mut total = LeafMetrics::ZERO;
                 for launch in &launches {
-                    let launch_coords =
-                        self.coords_of(index, &S::cache_coords(&self.config, launch));
+                    let launch_coords = S::cache_coords(&self.config, launch);
                     total.add(self.eval_backend(index, backend_cache, launch, &launch_coords).0);
                 }
                 total
@@ -624,6 +670,7 @@ impl<S: KernelSpec> Kernel<S> {
 impl KernelCaches {
     fn none(answers_misses: bool) -> Self {
         Self {
+            grid: None,
             backend_caches: Vec::new(),
             own: Vec::new(),
             answers_misses,
@@ -712,7 +759,14 @@ impl KernelCaches {
         // profiling, so the profiler is only ever asked about shapes that exist.
         let profiled = |backend: &'static str| -> Vec<ArgsPayload> {
             if let Some(own) = spec.backend_grid(backend) {
-                return own.specs.into_iter().flatten().filter(|args| spec.backend_runs(backend, args)).collect();
+                let unmeasured = own.unmeasured();
+                return own
+                    .specs
+                    .into_iter()
+                    .zip(unmeasured)
+                    .filter_map(|(args, unmeasured)| args.filter(|_| !unmeasured))
+                    .filter(|args| spec.backend_runs(backend, args))
+                    .collect();
             }
             let specs = plan.specs(spec, backend);
             assert!(
@@ -758,9 +812,9 @@ impl KernelCaches {
                 .map_or_else(|| spec.cache_kind(backend), |r| r.cache_kind);
             let mut specs = plan.specs(spec, backend).to_vec();
             let mut infeasible = plan.infeasible.clone();
-            let mut sweep_grid = &plan.grid;
+            let mut sweep_grid: &SweepGrid = &plan.grid;
             if let Some(own) = &own {
-                infeasible = own.specs.iter().map(Option::is_none).collect();
+                infeasible = own.unmeasured();
                 specs = own
                     .specs
                     .iter()
@@ -769,10 +823,11 @@ impl KernelCaches {
                 sweep_grid = &own.grid;
             }
             // Cells this backend's code cannot run (`backend_runs`), on top of
-            // the cells no backend can: neither is profiled.
+            // the cells no backend can: neither is profiled. A cell that names no
+            // shape says nothing about the backend.
             let runs: Vec<bool> = specs
                 .iter()
-                .map(|args| spec.backend_runs(backend, args))
+                .map(|args| args.fields().is_empty() || spec.backend_runs(backend, args))
                 .collect();
             let limited = runs.iter().any(|&ok| !ok);
             let skipped: Vec<bool> = if limited {
@@ -805,7 +860,7 @@ impl KernelCaches {
                 );
             }
             // Reassemble the row-major sample grid: a non-finite placeholder at
-            // each skipped cell (so `Cache2DLinear` drops + renormalizes),
+            // each skipped cell (which the cache leaves out),
             // profiled samples filling the others in order.
             let samples: Vec<KernelMetrics> = if skipped.is_empty() {
                 profiled
@@ -850,11 +905,16 @@ impl KernelCaches {
             );
         }
         let caches = Self {
+            grid: Some(plan.grid.clone()),
             backend_caches,
             own: own_fits,
             answers_misses: false,
         };
         Ok(caches)
+    }
+
+    fn grid(&self) -> &SweepGrid {
+        self.grid.as_ref().expect("a kernel with caches has the grid they were fitted on")
     }
 
     /// Axis names and cache kind of backend `index`'s own grid, if its
@@ -879,7 +939,7 @@ impl KernelCaches {
         lookup: &OnceLock<Arc<LookupSite>>,
         name: &str,
         spec: &dyn ConfiguredSpec,
-        coords: &Coords,
+        kind_coords: &Coords,
         leaf: &LeafMetrics,
         off_grid: &dyn Fn(&'static str) -> OffGrid<()>,
         basis: Option<Basis>,
@@ -922,12 +982,19 @@ impl KernelCaches {
         };
         let cache = &self.backend_caches[index];
         // The site counts in the first backend's coordinates, like its bounds.
-        let site_coords = self.coords_of(0, spec, coords);
-        let coords = &self.coords_of(index, spec, coords);
+        let site_coords = self.coords_of(0, spec, kind_coords);
+        let coords = &self.coords_of(index, spec, kind_coords);
         let beyond_reach = !cache.reaches(coords);
         site.note(&site_coords, leaf.coverage, beyond_reach, || {
             let backend = spec.backends()[index];
-            let (policy, edge_ms) = if let Some((runnable, _)) =
+            // An input with a price has a backend that runs it.
+            let priced = !leaf.coverage.contains(CoverageFlags::NO_COVERAGE);
+            let runs = priced || spec.backends().iter().any(|backend| runs_input(spec, backend, kind_coords));
+            let (policy, edge_ms) = if !runs {
+                (self.runnable_ranges(spec), None)
+            } else if !priced {
+                ("none: no backend has a row it can price this input from".to_string(), None)
+            } else if let Some((runnable, _)) =
                 cache.runnable(coords).filter(|_| beyond_reach)
             {
                 let runs = runnable
@@ -944,7 +1011,7 @@ impl KernelCaches {
                     None,
                 )
             } else if cache.contains(coords) {
-                ("in-grid lookup".to_string(), None)
+                ("inside the grid, but not read from the cells around the input".to_string(), None)
             } else {
                 let policy = match off_grid(backend) {
                     OffGrid::Trend => match basis {
@@ -969,11 +1036,22 @@ impl KernelCaches {
             };
             FireContext {
                 backend,
+                runs,
                 policy,
                 got_ms: leaf.m.time_ms,
                 edge_ms,
             }
         });
+    }
+
+    /// The grid points each candidate backend runs, for the error at an input none of them runs.
+    fn runnable_ranges(&self, spec: &dyn ConfiguredSpec) -> String {
+        let range = |(cache, name): (&BackendCache, &&'static str)| {
+            let bounds = cache.runnable_bounds().iter().map(|(lo, hi)| format!("[{lo}, {hi}]")).collect::<Vec<_>>();
+            let limit = spec.backend_limit(name).map(|limit| format!("at most {limit}; ")).unwrap_or_default();
+            format!("{name}: {limit}grid points it runs {}", if bounds.is_empty() { "none".to_string() } else { bounds.join(" x ") })
+        };
+        self.backend_caches.iter().zip(spec.backends()).map(range).collect::<Vec<_>>().join("; ")
     }
 
     fn eval_coords(
@@ -999,9 +1077,13 @@ impl KernelCaches {
 
     fn eval_cache_coords(&self, spec: &dyn ConfiguredSpec, coords: &Coords) -> LeafMetrics {
         self.best_of(|index, backend_cache| {
-            let coords = &self.coords_of(index, spec, coords);
+            let kind_coords = coords;
+            let coords = &self.coords_of(index, spec, kind_coords);
             if backend_cache.reaches(coords) {
                 return (backend_cache.eval(coords), false);
+            }
+            if !runs_input(spec, spec.backends()[index], kind_coords) {
+                return (LeafMetrics::MISS, true);
             }
             match backend_cache.runnable(coords) {
                 Some((runnable, raised)) => {
@@ -1230,6 +1312,15 @@ where
     args_of_cell(&spec, &S::cache_coords(&config, &input), backend)
 }
 
+/// Whether `backend`'s code can run the launch at the kind's cache coordinates
+/// `coords`, on a grid point or between them.
+fn runs_input(spec: &dyn ConfiguredSpec, backend: &'static str, coords: &Coords) -> bool {
+    let cell = SweepGrid::new(coords.as_slice().iter().map(|&x| vec![x]).collect());
+    spec.enumerate(&cell, backend)
+        .iter()
+        .all(|args| spec.backend_runs(backend, args))
+}
+
 fn args_of_cell(
     spec: &dyn ConfiguredSpec,
     coords: &Coords,
@@ -1327,10 +1418,11 @@ where
     S::Input: serde::de::DeserializeOwned,
 {
     let config = valid_config::<S>(config)?;
+    let grid = S::sweep_grid(&config);
     rows_of_config(&Configured::<S>(&config), backend, inputs, &|input, backend, in_grid| {
         let input: S::Input = from_json(input.clone(), "input", S::KIND, "Input")?;
         let coords = S::cache_coords(&config, &input);
-        let launches = match S::PAST_GRID.answer(&config, &input, backend) {
+        let launches = match S::PAST_GRID.answer(&config, &grid, &input, backend) {
             OffGrid::Launches(pieces) if !in_grid(&coords) => pieces.iter().map(|piece| vec![S::cache_coords(&config, piece)]).collect(),
             _ => {
                 let mut points: Vec<Coords> = Vec::new();
@@ -1611,11 +1703,11 @@ pub(crate) use register_kernel;
 /// alone, yet one process builds the same config many times: every layer is its
 /// own kernel, and `timing-predict` walks the whole model twice (the collect
 /// pass, then the real build). Some specs search per cell for the batch a grid
-/// point stands for; `compressed_sparse_mla_rope_cast` alone was most of a
-/// DeepSeek V4.1 predict. Kept per spec type, since two specs may share a config
+/// point stands for; `compressed_sparse_mla_rope_cast` alone was most of
+/// one model's predict. Kept per spec type, since two specs may share a config
 /// type and still enumerate differently.
 struct GridPlan {
-    grid: SweepGrid,
+    grid: Arc<SweepGrid>,
     infeasible: Vec<bool>,
     specs: Mutex<HashMap<&'static str, Arc<Vec<ArgsPayload>>>>,
 }
@@ -1642,7 +1734,7 @@ impl GridPlan {
         let grid = spec.sweep_grid();
         let infeasible = spec.infeasible_mask(&grid);
         let plan = Arc::new(Self {
-            grid,
+            grid: Arc::new(grid),
             infeasible,
             specs: Mutex::default(),
         });
@@ -1820,10 +1912,14 @@ mod tests {
 
         fn enumerate(
             _config: &Self::Config,
-            _grid: &SweepGrid,
+            grid: &SweepGrid,
             _backend: &'static str,
         ) -> Vec<ArgsPayload> {
-            Vec::new()
+            grid.expand(|coords| ArgsPayload::new().with("y", coords[1] as u32))
+        }
+
+        fn backend_runs(_config: &Self::Config, _backend: &'static str, spec: &ArgsPayload) -> bool {
+            spec.uint("y") >= 2
         }
     }
 
@@ -2009,6 +2105,7 @@ mod tests {
                 gpu_name: "test-gpu".to_string(),
             },
             caches: KernelCaches {
+                grid: Some(std::sync::Arc::new(SweepGrid::new(vec![vec![0.0]]))),
                 backend_caches,
                 own: Vec::new(),
                 answers_misses: false,
@@ -2094,6 +2191,7 @@ mod tests {
                 gpu_name: "test-gpu".to_string(),
             },
             caches: KernelCaches {
+                grid: Some(std::sync::Arc::new(SweepGrid::new(vec![vec![0.0]]))),
                 backend_caches,
                 own: Vec::new(),
                 answers_misses: false,
@@ -2125,6 +2223,26 @@ mod tests {
         assert!(!leaf.coverage.contains(CoverageFlags::NO_COVERAGE));
         assert!(leaf.coverage.contains(CoverageFlags::EXTRAPOLATED));
         assert_eq!(leaf.m.time_ms, 8.0, "the (2, 4) cell");
+    }
+
+    /// An input the code cannot run has no price: a real engine would fail or
+    /// compute garbage there, so the nearest cell it runs says nothing about it.
+    #[test]
+    fn an_input_the_backend_cannot_run_has_no_price() {
+        let kernel = kernel_of(vec![limited_backend(1.0)]);
+        let leaf = eval_at(&kernel, &Coords::new([2.0, 1.0]));
+        assert!(leaf.coverage.contains(CoverageFlags::NO_COVERAGE), "{:?}", leaf.coverage);
+        let ranges = kernel.caches.runnable_ranges(&Configured::<DefaultCoordsSpec>(&kernel.config));
+        assert_eq!(ranges, "test: grid points it runs [1, 2] x [4, 8]", "the error names the limit");
+    }
+
+    /// Another listed backend that runs the input answers it, however slow.
+    #[test]
+    fn an_input_one_backend_cannot_run_goes_to_another() {
+        let grid = SweepGrid::new(vec![vec![1.0, 2.0], vec![1.0, 4.0, 8.0]]);
+        let (other, _) = BackendCache::fit(CacheKind::Cache2DLinear(Extrapolation::Product), &grid, &vec![metrics(100.0); 6]);
+        let leaf = eval_at(&kernel_of(vec![limited_backend(1.0), other]), &Coords::new([2.0, 1.0]));
+        assert_eq!((leaf.backend_index, leaf.m.time_ms, leaf.coverage), (1, 100.0, CoverageFlags::EMPTY));
     }
 
     /// Beyond a backend's cut side, best-of-N takes a backend that reaches the

@@ -1,4 +1,4 @@
-//! Routed-expert clamped SwiGLU activation.
+//! Clamped SwiGLU activation of a gated MLP or of routed experts.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
@@ -36,6 +36,13 @@ impl KernelSpec for ClampedSwigluSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    /// Gate and up halves in, their product out.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(3 * config.hidden_dim.get() * config.dtype.size_bytes())
+        })
     }
 
     fn enumerate(

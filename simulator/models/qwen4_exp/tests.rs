@@ -12,7 +12,7 @@ use crate::config::{PleTableResidency, Qwen4ExpCacheDtype, Qwen4ExpModelCfg};
 use crate::config::{Qwen4ExpDemand, Qwen4ExpVllmParallel};
 use kernel::expert_demand::ExpertDemand;
 use kernel::routing::RoutingDistribution;
-use kernel::{CostNode, CoverageFlags, PerfApiBridge};
+use kernel::{CostNode, CostTree, CoverageFlags, PerfApiBridge};
 use language::batch::BatchStep;
 use model_testing::test_support::{call_configs, call_inputs, call_ran, config_file, contexts, hub_file, missing_profile_rows, Evaluated};
 
@@ -144,8 +144,8 @@ fn batches(deployment: &Deployment) -> Vec<(&'static str, SpeculativeArchInput)>
         ("decode 1 个请求", it(&[], verifies(1, 900))),
         ("decode 20 行补齐到 24", it(&[], verifies(5, 900))),
         ("decode 正好 24 行", it(&[], verifies(6, 900))),
-        ("decode 64 行，cooperative top-k 上限", it(&[], verifies(16, 5000))),
-        ("decode 68 行，补齐后换 top-k", it(&[], verifies(17, 5000))),
+        ("decode 64 行，16 个请求", it(&[], verifies(16, 5000))),
+        ("decode 68 行", it(&[], verifies(17, 5000))),
         ("decode 60 行补齐到 64", it(&[], verifies(15, 60_000))),
         ("decode 上下文跨过选择预算 2048", it(&[], verifies(9, 1000))),
         ("decode 最短上下文", it(&[], verifies(3, width))),
@@ -246,22 +246,14 @@ fn clipped_verifies_are_classed_per_mixer() {
     assert_eq!((endpoints.token_count, endpoints.request_count, endpoints.replays_full_graph), (4, 4, true));
 }
 
-/// The shared experts run beside the routed ones up to 256 rows and after them above. vLLM fork: envs.py:299
-/// `VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD` = 256, compared with the padded rows in runner/shared_experts.py:104-116.
-#[test]
-fn shared_experts_leave_the_aux_stream_past_256_rows() {
-    // Without captured graphs no step is padded.
-    let deployment = Deployment::variant("no CUDA graph", |deployment| deployment.parallel.cudagraph_capture_sizes.clear());
-    let model = deployment.build(false, &PerfApiBridge::structure_only().answering_misses());
-    let tree = model.forward_program().tree().clone();
-    // The shared-expert slots, on the aux stream (under a `Parallel` node) and off it.
+/// The slots with `part` in their name, on the aux stream (under a `Parallel` node) and off it.
+fn slots_by_stream(tree: &CostTree, part: &str) -> (BTreeSet<usize>, BTreeSet<usize>) {
     let (mut concurrent, mut serial) = (BTreeSet::new(), BTreeSet::new());
     let mut nodes = vec![(&tree.root, false)];
     while let Some((node, on_stream)) = nodes.pop() {
         match node {
             CostNode::Leaf(slot) => {
-                let name = &tree.slots[*slot].name;
-                if name.contains(".moe.shared.") {
+                if tree.slots[*slot].name.contains(part) {
                     if on_stream { &mut concurrent } else { &mut serial }.insert(*slot);
                 }
             }
@@ -270,6 +262,18 @@ fn shared_experts_leave_the_aux_stream_past_256_rows() {
             CostNode::Scale { child, .. } | CostNode::Labeled { child, .. } => nodes.push((child, on_stream)),
         }
     }
+    (concurrent, serial)
+}
+
+/// The shared experts run beside the routed ones up to 256 rows and after them above. vLLM fork: envs.py:299
+/// `VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD` = 256, compared with the padded rows in runner/shared_experts.py:104-116.
+#[test]
+fn shared_experts_leave_the_aux_stream_past_256_rows() {
+    // Without captured graphs no step is padded.
+    let deployment = Deployment::variant("no CUDA graph", |deployment| deployment.parallel.cudagraph_capture_sizes.clear());
+    let model = deployment.build(false, &PerfApiBridge::structure_only().answering_misses());
+    let tree = model.forward_program().tree().clone();
+    let (concurrent, serial) = slots_by_stream(&tree, ".moe.shared.");
     assert!(!concurrent.is_empty() && concurrent.len() == serial.len(), "{concurrent:?} {serial:?}");
     for rows in [1, 256, 257, 8192] {
         let batch = step(3, &[(0, rows)], vec![]);
@@ -291,6 +295,22 @@ fn shared_experts_leave_the_aux_stream_past_256_rows() {
     }
 }
 
+/// vLLM 0.36.0 `overlap_ba_proj` (layers/mamba/gdn/qwen_gdn_linear_attn.py): the beta/gate projection overlaps the larger projection
+/// only in a captured graph, and only up to 256 padded rows.
+#[test]
+fn beta_gate_projection_overlaps_only_in_small_captured_graphs() {
+    for (has_graphs, rows, overlaps) in [(true, 4, true), (true, 256, true), (true, 257, false), (false, 4, false)] {
+        let deployment = Deployment::variant("beta/gate overlap", |deployment| if !has_graphs { deployment.parallel.cudagraph_capture_sizes.clear() });
+        let model = deployment.build(false, &PerfApiBridge::structure_only().answering_misses());
+        let tree = model.forward_program().tree().clone();
+        let (concurrent, serial) = slots_by_stream(&tree, "gdn.ba_proj");
+        assert!(!concurrent.is_empty() && concurrent.len() == serial.len(), "{concurrent:?} {serial:?}");
+        let evaluated = Evaluated::new(tree, |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(&step(3, &[(0, rows)], vec![]), slots, scratch, inputs));
+        let ran = |slot: &usize| evaluated.slots[*slot].coverage.contains(CoverageFlags::NO_COVERAGE);
+        assert!(concurrent.iter().all(|slot| ran(slot) == overlaps) && serial.iter().all(|slot| ran(slot) != overlaps), "{rows} rows, graphs: {has_graphs}");
+    }
+}
+
 /// The kernel shapes the Qwen3.8-Flash-Next capture runs (they are the profiled rows).
 #[test]
 fn shapes_match_the_profiled_rows() {
@@ -298,8 +318,13 @@ fn shapes_match_the_profiled_rows() {
     let shapes = |call: &str, fields: &[&str]| call_configs(model.forward_program().tree(), call, fields);
     let sorted = |rows: Value| rows.as_array().unwrap().iter().map(Value::to_string).collect::<BTreeSet<_>>();
     // Hyper-connection mixers over four 2560-wide streams; the last one has no output gates.
-    assert_eq!(shapes("attn_hc.down", &["n", "k"]), json!([[336, 10240]]));
-    assert_eq!(shapes("mlp_hc.down", &["n", "k"]), json!([[336, 10240]]));
+    assert_eq!(shapes("attn_hc.down_silu", &["hidden_size", "hc_mult", "low_rank"]), json!([[2560, 4, 320]]));
+    assert_eq!(shapes("mlp_hc.up_gate_mix", &["hidden_size", "hc_mult", "low_rank"]), json!([[2560, 4, 320]]));
+    // Only the modules after an MoE block add the shared expert's gated output; the draft's first module follows the token embedding.
+    assert_eq!(shapes("attn_hc.combine_norm", &["hidden_size", "gated_addend"]), json!([[2560, true], [2560, false]]));
+    assert_eq!(shapes("mlp_hc.combine_norm", &["gated_addend"]), json!([[false]]));
+    assert_eq!(shapes("final_mixer.combine_norm", &["gated_addend"]), json!([[true]]));
+    assert_eq!(shapes("ple.combine", &["gated_addend"]), json!([[true]]));
     assert_eq!(shapes("final_mixer.down", &["n", "k"]), json!([[320, 10240]]));
     assert_eq!(shapes("hidden_repeat", &["output_bytes_per_token"]), json!([[20480]]));
     assert_eq!(shapes("head.lm_head", &["n", "k"]), json!([[248320, 2560]]));
@@ -309,18 +334,19 @@ fn shapes_match_the_profiled_rows() {
     assert_eq!(shapes("gdn.qkvz_proj", &["n", "k", "dtype"]), json!([[16384, 2560, "bf16"]]));
     assert_eq!(shapes("gdn.ba_proj", &["n", "k"]), json!([[96, 2560]]));
     assert_eq!(shapes("gdn.out_proj", &["n", "k"]), json!([[2560, 6144]]));
-    for (copy, elements) in [("verify_qkv_select", 10240), ("verify_beta_select", 48), ("verify_output_index_copy", 6144), ("state_gather", 786_432)] {
+    for (copy, elements) in [("verify_qkv_select", 10240), ("verify_beta_select", 48), ("verify_output_index_copy", 6144)] {
         assert_eq!(shapes(&format!("gdn.{copy}"), &["row_elements"]), json!([[elements]]), "{copy}");
     }
-    assert_eq!(shapes("gdn.output_gate_copy", &["input_bytes_per_token"]), json!([[12288]]));
+    assert_eq!(shapes("gdn.prefill.conv_prep", &["num_qk_heads", "num_value_heads", "head_dim"]), json!([[16, 48, 128]]));
+    assert_eq!(shapes("gdn.prefill.chunk_delta_rule", &["num_key_heads", "num_heads"]), json!([[16, 48]]));
     assert_eq!(shapes("gdn.fused_verify.recurrent_norm", &["tokens_per_request"]), json!([[4]]));
 
     // QSA. The target verifies four rows per request; the later draft passes decode one.
-    assert_eq!(shapes("qsa.qkv_proj", &["n", "k"]), json!([[13312, 2560]]));
-    assert_eq!(shapes("qsa.index_qk_proj", &["n", "k"]), json!([[640, 2560]]));
+    assert_eq!(shapes("qsa.qkv_index_proj", &["n", "k"]), json!([[13952, 2560]]));
     assert_eq!(shapes("qsa.o_proj", &["n", "k"]), json!([[2560, 6144]]));
-    assert_eq!(shapes("qsa.indexer.prepare", &["ring_size"]), json!([[8]]));
-    assert_eq!(shapes("qsa.attention.kv_append", &["block_size"]), json!([[3200]]));
+    assert_eq!(shapes("qsa.prepare", &["ring_size", "kv_dtype", "index_dtype"]), json!([[8, "fp8_e4m3", "fp8_e4m3"]]));
+    assert_eq!(shapes("qsa.indexer.topk_decode", &["logits_row_stride"]), json!([[32800]]));
+    assert_eq!(shapes("qsa.attention.attn_decode", &["q_dtype"]), json!([["fp8_e4m3"]]));
     assert_eq!(sorted(shapes("qsa.indexer.logits_decode", &["next_n"])), sorted(json!([[4], [1]])));
 
     // PLE: 16 FP8 lookups 160 wide, a convolution over the 10240 stream channels.
@@ -330,6 +356,54 @@ fn shapes_match_the_profiled_rows() {
     assert_eq!(shapes("ple.gate", &["hc_mult"]), json!([[4]]));
     assert_eq!(shapes("ple.finalize_copy", &["input_bytes_per_token"]), json!([[2560]]));
     assert_eq!(shapes("ple.dequant_cast", &["output_bytes_per_token"]), json!([[5120]]));
+}
+
+/// The launches of one layer's sparse attention, in the order vLLM v0.36.0 makes them (models/qwen4_exp/nvidia/qsa.py).
+#[test]
+fn qsa_launches_what_the_engine_does() {
+    let model = Deployment::public().build(false, &PerfApiBridge::structure_only().answering_misses());
+    let tree = model.forward_program().tree().clone();
+    let verify = SpeculativeDecodeInput { kv_len: 5000, query_len: 4, committed_rows: 4 };
+    let launches = |input: &SpeculativeArchInput| {
+        let evaluated = Evaluated::new(tree.clone(), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(input, slots, scratch, inputs));
+        let mut calls: Vec<(String, String)> = Vec::new();
+        for (slot, metrics) in evaluated.tree.slots.iter().zip(&evaluated.slots) {
+            // On this bridge a kernel that ran is a flagged miss.
+            if let (Some((_, call)), true) = (slot.name.split_once(".qsa."), metrics.coverage.contains(CoverageFlags::NO_COVERAGE)) {
+                let launch = (call.to_string(), slot.kind.to_string());
+                if calls.contains(&launch) { break }
+                calls.push(launch);
+            }
+        }
+        calls
+    };
+    let list = |calls: &[(&str, &str)]| calls.iter().map(|&(call, kind)| (call.to_string(), kind.to_string())).collect::<Vec<_>>();
+    let first = [("qkv_index_proj", "single_gemm"), ("prepare", "sparse_attention_prepare")];
+    let decode = [("indexer.logits_decode", "sparse_indexer_logits_decode"), ("indexer.topk_decode", "sparse_indexer_topk")];
+    let prefill = [("indexer.logits_prefill", "sparse_indexer_logits_prefill"), ("indexer.topk_prefill", "dsa_topk_prefill")];
+    let (attend_decode, attend_prefill, last) = ([("attention.attn_decode", "sparse_gqa_paged_attention")], [("attention.attn_prefill", "block_sparse_gqa_prefill")], [("o_proj", "single_gemm")]);
+    assert_eq!(launches(&step(3, &[], vec![verify; 5])), list(&[&first[..], &decode, &attend_decode, &last].concat()));
+    assert_eq!(launches(&step(3, &[(0, 500)], vec![])), list(&[&first[..], &prefill, &attend_prefill, &last].concat()));
+    assert_eq!(launches(&step(3, &[(0, 500)], vec![verify; 5])), list(&[&first[..], &decode, &prefill, &attend_decode, &attend_prefill, &last].concat()));
+}
+
+/// The prefill part of a GDN layer, as vLLM v0.36.0 launches it (layers/mamba/gdn/qwen_gdn_linear_attn.py): the output of a step with only
+/// prefill stays where the delta rule wrote it, beside verify rows it is scattered.
+#[test]
+fn gdn_prefill_launches_what_the_engine_does() {
+    let model = Deployment::public().build(false, &PerfApiBridge::structure_only().answering_misses());
+    let verify = SpeculativeDecodeInput { kv_len: 5000, query_len: 4, committed_rows: 4 };
+    let evaluate = |input: SpeculativeArchInput| Evaluated::new(model.forward_program().tree().clone(), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(&input, slots, scratch, inputs));
+    let (alone, mixed) = (evaluate(step(3, &[(0, 500), (0, 100)], vec![])), evaluate(step(3, &[(0, 500), (0, 100)], vec![verify; 5])));
+    for evaluated in [&alone, &mixed] {
+        for call in ["prefill.conv_prep", "prefill.no_state_row", "prefill.state_row_select", "prefill.chunk_delta_rule", "gated_norm"] {
+            assert!(call_ran(evaluated, &format!("gdn.{call}")), "{call}");
+        }
+        assert!(call_inputs(evaluated, "gdn.prefill.conv_prep", "num_sequences").iter().all(|sequences| sequences == 2));
+        assert!(call_inputs(evaluated, "gdn.prefill.chunk_delta_rule", "max_sequence_length").iter().all(|length| length == 500));
+        assert!(!call_ran(evaluated, "gdn.verify.beta_copy") && !call_ran(evaluated, "gdn.verify_output_copy"));
+    }
+    assert!(call_ran(&mixed, "gdn.prefill_output_index_copy") && !call_ran(&alone, "gdn.prefill_output_index_copy"));
 }
 
 /// 5 requests x 4 rows replay the 24-row graph: the fused kernel skips the padded rows, the attention launches over 24 / 4 requests.
@@ -395,7 +469,7 @@ fn qwen4_exp_eval_time() {
     let bridge = PerfApiBridge::new().unwrap();
     let deployment = Deployment::public();
     let model = deployment.build(true, &bridge);
-    let timed = ["decode 64 行，cooperative top-k 上限", "decode 2048 行，最大捕获", "prefill 2048 行，最大捕获", "混合", "混合加裁短"];
+    let timed = ["decode 64 行，16 个请求", "decode 2048 行，最大捕获", "prefill 2048 行，最大捕获", "混合", "混合加裁短"];
     for (name, batch) in batches(&deployment).iter().filter(|(name, _)| timed.contains(name)) {
         let (mut slots, mut scratch) = (Vec::new(), Vec::new());
         let eval_us = median_us(|| { std::hint::black_box(model.eval_speculative_iter(batch, &mut slots, &mut scratch)); });

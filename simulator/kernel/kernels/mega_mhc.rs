@@ -18,7 +18,7 @@ use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::mhc_fused_post_pre_rms_norm::{
     DEEPGEMM_MEGA_SPLIT_POINTS, DEEPGEMM_MEGA_WAVE_POINTS,
 };
-use crate::kernels::mhc_pre_rms_norm::sweep_grid as mhc_token_grid;
+use crate::kernels::mhc_pre_rms_norm::{infeasible_mask, sweep_grid as mhc_token_grid};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -76,6 +76,10 @@ impl KernelSpec for MegaMhcSpec {
             config.sf_layout
         );
         Ok(())
+    }
+
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        infeasible_mask(&config.hidden_size, config.hc_mult, config.hidden_dtype, grid)
     }
 
     fn enumerate(

@@ -1,5 +1,6 @@
 {
   "deepinfer_norm_nvfp4_env": {
+    "build": "profiling/container/deepinfer_norm_nvfp4",
     "image": "localhost/vibesim-profiler-deepinfer:2c7a71d2b5a109a7-norm-nvfp4-v7",
     "base_env": "deepinfer_env",
     "base_inputs": "2c7a71d2b5a109a7",
@@ -9,6 +10,7 @@
     }
   },
   "deepinfer_dg_upstream_nvfp4_gs_moe_env": {
+    "build": "profiling/container/dg_upstream_nvfp4_moe",
     "image": "localhost/vibesim-profiler-deepinfer:2c7a71d2b5a109a7-dgup09e7d8e-nvfp4-gs-bmr1",
     "base_env": "deepinfer_env",
     "base_inputs": "2c7a71d2b5a109a7",
@@ -18,6 +20,15 @@
       "/opt/deepinfer-venv/lib/python3.12/site-packages/deep_gemm/include/deep_gemm/layout/mega_moe_inference.cuh": "3ca107b7d5f289f05a0acf1f0e95293809b3c26aef9c6b559f40febe8addf9f9",
       "/opt/deepinfer-venv/lib/python3.12/site-packages/deep_gemm/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe_inference.hpp": "337c326267e4ccb1ff03ccad82632f280146b0d3471be819055ec17657f20506",
       "/opt/deepinfer-venv/lib/python3.12/site-packages/deep_gemm/csrc/apis/mega_moe_inference.hpp": "2009cb8deaa2eff23b35321f937dbc3f22c7d29007b81366cfc21ea7e0c21b15"
+    }
+  },
+  "vllm_mixed_comm_env": {
+    "build": "profiling/container/vllm_mixed_comm",
+    "image": "localhost/vibesim-profiler-vllm:06bfcd935548ec9e-mixed-comm-sm103",
+    "base_env": "vllm_env",
+    "base_inputs": "06bfcd935548ec9e",
+    "files": {
+      "/usr/local/lib/python3.14/dist-packages/flashinfer/comm/mixed_comm.py": "ba776e902534074a8be76676ae15c7e3ef54d46ac4a404e09d8ff050a536e583"
     }
   }
 }

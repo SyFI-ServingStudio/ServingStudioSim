@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from profiling.db.args import DType
 from profiling.runners.comm._batch import all_error, run_comm_batch
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import NvshmemLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
@@ -37,8 +38,6 @@ def _all_reduce_per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     """Runs inside each NVSHMEM rank (NVSHMEM + the torch.distributed group are
     already initialized by ``NvshmemLauncher``). Loops every size, allocating and
@@ -67,21 +66,12 @@ def _all_reduce_per_rank_batch(
             src = nc.tensor((num_elements,), dtype=torch_dtype)
             dst = nc.tensor((num_elements,), dtype=torch_dtype)
             src.fill_(1.0)
-            stream = torch.cuda.current_stream()
 
-            for _ in range(warmup):
+            def reduce(dst=dst, src=src) -> None:
+                stream = torch.cuda.current_stream()
                 nc.reduce(nc.Teams.TEAM_WORLD, dst, src, "sum", stream=stream)
-            torch.cuda.synchronize()
 
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            dist.barrier()
-            start.record()
-            for _ in range(rep):
-                nc.reduce(nc.Teams.TEAM_WORLD, dst, src, "sum", stream=stream)
-            end.record()
-            torch.cuda.synchronize()
-            time_ms = start.elapsed_time(end) / rep
+            time_ms = collective_time_ms(torch, reduce)
 
             # Drain the collective on every PE before freeing this size's buffers.
             dist.barrier()

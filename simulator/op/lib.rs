@@ -64,6 +64,9 @@ mod paged_attention;
 mod quant;
 mod rectangular_attention;
 mod residual_norm;
+mod paired_norm;
+mod recurrent_state_copy;
+mod speculative_sampling;
 mod rms_norm;
 mod silu_and_mul;
 mod short_conv_sublayer;
@@ -79,7 +82,7 @@ mod workspace_tests;
 pub use all_reduce_norm::{all_reduce_residual_rms_norm, all_reduce_then_norm, fused_all_reduce_norm_max_rows, AllReduceNormNames};
 pub use attention::{attention, AttentionHeads, PagedKvCache};
 pub use communication::{
-    all_gather, all_gather_as_all_reduce, all_gather_parameters, all_reduce, all_reduce_fixed_shape, all_reduce_gradients, all_reduce_scalars, copy_to_tensor_parallel_region,
+    all_gather, all_gather_as_all_reduce, all_gather_parameters, all_reduce, all_reduce_fixed_shape, all_reduce_gradients, all_reduce_scalars, all_to_all_as_all_reduce, copy_to_tensor_parallel_region,
     fusion_or_nccl_all_reduce, fusion_or_nccl_all_reduce_up_to, fusion_or_nccl_all_reduce_with_fused_limit, reduce_scatter, reduce_scatter_gradients, reshard_parameters, CommunicationGroup,
 };
 pub use communication_across_nodes::{
@@ -105,12 +108,15 @@ pub use host_row_cache::{host_row_cache_admit, host_row_cache_copy, HostRowCache
 pub use moe_alltoall::{moe_alltoall_prepare, moe_alltoall_with_rows, ExpertAlltoall};
 pub use identity::{approximate_dtype, approximate_view, packed, quantized_by_consumer, quantized_by_producer, reshape};
 pub use gdn::{
-    gdn_causal_conv_decode, gdn_gated_rms_norm, gdn_prefill, gdn_recurrent_decode, gdn_recurrent_decode_gated_norm, indexed_row_copy, GdnHeads, GdnState,
+    gdn_causal_conv_decode, gdn_chunk_delta_rule, gdn_gated_rms_norm, gdn_prefill, gdn_prefill_conv_prep, gdn_recurrent_decode, gdn_recurrent_decode_gated_norm, indexed_row_copy, GdnHeads, GdnState,
     GdnVerifyLaunch, RowCopyOutput,
 };
-pub use hyper_connection::{grouped_rms_norm, hc_combine, hc_combine_norm, hc_gate_mix, scaled_silu, PendingCombine};
+pub use paired_norm::paired_rms_norm;
+pub use recurrent_state_copy::{recurrent_state_copy, RecurrentStateBytes};
+pub use speculative_sampling::speculative_rejection_sample;
+pub use hyper_connection::{grouped_rms_norm, hc_combine, hc_combine_norm, hc_down_silu, hc_up_gate_mix, scaled_silu, GatedAddend, PendingCombine, SublayerOutput};
 pub use ngram_embedding::{embedding_row_gather, ple_gate, ple_ngram_ids, ple_short_conv, PleShortConvRequests, RowGatherTable};
-pub use sparse_gqa::{sparse_gqa_attention, sparse_gqa_indexer, SparseGqaDecode, SparseGqaIndexer};
+pub use sparse_gqa::{sparse_attention_prepare, sparse_gqa_attention, sparse_gqa_indexer, PreparedSparseAttention, SparseGqaDecode, SparseGqaIndexer};
 pub use grouped_gemm::{fp8_block_quant, fp8_blockscale_grouped_gemm, grouped_gemm, moe_finalize_routing, vllm_fused_moe, ExpertLoad, FusedMoeLaunch};
 pub use kda::{kda_beta_sigmoid, kda_chunk_prefill, kda_recurrent_decode, short_conv, KdaDecay, ShortConvWeight};
 pub use kda_spec_verify::{
@@ -135,17 +141,17 @@ pub use rectangular_attention::rectangular_attention;
 pub use residual_norm::{
     residual_rms_norm, residual_rms_norm_cast, rms_norm_cast, sandwich_gated_residual_rms_norm, NormCast, NormCastOutputs, SandwichNormWeights,
 };
-pub use silu_and_mul::silu_and_mul;
+pub use silu_and_mul::{expert_weighted_silu_and_mul, silu_and_mul};
 pub use swa_kv::{
     candidate_compact_lens, candidate_index_restore, compress_state_prefill, expand_swa_index, fused_norm_rope_cast, kv_index_cat, paged_kv_cache_load,
     paged_kv_cache_store, q_pad_kv_rope_mxfp8_insert, CandidateBlocks, NormRopeCast,
 };
 pub use tensor_parallel::{
-    all_gather_prefixes, broadcast_prefixes, direct_write_all_gather, fixed_collective, fused_all_gather_gemm, fused_gemm_reduce_scatter, row_all_gather, row_reduce_scatter,
+    all_gather_prefixes, broadcast_prefixes, direct_write_all_gather, fixed_collective, fused_all_gather_gemm, fused_gemm_reduce_scatter, partial_output_all_to_all, row_all_gather, row_reduce_scatter,
     tensor_parallel_all_reduce, AllReducePath, MessageRows, RowsPerRank,
 };
 pub use elementwise::{
-    add, clamped_swiglu_by_bytes, copy_layout, copy_request_state, copy_streams, mean_of_streams, cross_entropy, cross_entropy_backward, cross_entropy_chunk_backward, cross_entropy_chunk_forward, elementwise, elementwise_in_units,
+    add, copy_layout, copy_request_state, copy_streams, mean_of_streams, cross_entropy, cross_entropy_backward, cross_entropy_chunk_backward, cross_entropy_chunk_forward, elementwise, elementwise_in_units,
     elementwise_with_bytes, embedding, embedding_backward, embedding_backward_new_gradient, embedding_with_token_ids, rope_backward, row_reduction, row_stream, swiglu, StateCopy,
 };
 pub use flash_attention_train::{flash_attention_train_backward, flash_attention_train_forward};

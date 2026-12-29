@@ -4,14 +4,12 @@ use crate::config::Glm52ModelCfg;
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::Dim;
-use model_shared::cuda_graphs::PADDING_PRICED_AS_ROUTED;
 use language::batch::{BatchPredicate, RowCountSource};
-use language::dsl::{self, AsyncStream, Tensor};
+use language::dsl::{self, Approximation, AsyncStream, Tensor};
 use language::math::RoutingRule;
 use op::{self, ExpertRouting, ExpertWeights, GemmOutput};
 
 /// Why no call adds the shared experts to the routed ones.
-pub const SHARED_EXPERTS_NOT_ADDED: &str = "the engine adds the shared experts' output to the routed output; the addition is not recorded";
 /// Most rows for which the shared experts overlap the routed ones on the aux stream (vLLM `shared_experts.py`).
 const SHARED_EXPERTS_STREAM_MAX_ROWS: u32 = 256;
 /// Contention between the two streams is not modeled.
@@ -117,7 +115,9 @@ impl MoeWeights {
 
     /// Router scores. In vLLM every rank has the whole router, unquantized.
     pub fn router_logits(&self, input: Tensor) -> Tensor {
-        op::gemm("moe.router", input, self.router.transposed(), GemmOutput::New)
+        let logits = op::gemm("moe.router", input, self.router.transposed(), GemmOutput::New);
+        dsl::approximate_last_call(Approximation::PriceOnly("vLLM's GateLinear writes fp32 scores; it is priced as a bf16 gemm, about 1% of a TP decode step too high (an estimate from other shapes)"));
+        logits
     }
 
     /// Iterations in which the shared experts overlap the routed experts.
@@ -126,11 +126,11 @@ impl MoeWeights {
     }
 
     /// The experts of an EP rank that has all the rows: the shared experts (on the aux stream, overlapping the routed ones, when there
-    /// are few rows; otherwise after them) and its routed experts. Returns the routed output: the sum of the two is not recorded, and the
-    /// all-reduce reads this tensor.
+    /// are few rows; otherwise after them), its routed experts, and their sum (vLLM `fused_moe/runner/moe_runner.py`, one bf16 add per MoE
+    /// layer in the GLM-5.3 capture).
     pub fn shared_and_routed(&self, input: Tensor, router_logits: Tensor, rank: u32) -> Tensor {
         let overlap = Self::shared_experts_overlap(RowCountSource::PaddedTokens);
-        let (shared_done, _) = dsl::start_async(SHARED_EXPERTS_STREAM, || dsl::when(&overlap, || self.shared_experts.forward(input)));
+        let (shared_done, overlapped) = dsl::start_async(SHARED_EXPERTS_STREAM, || dsl::when(&overlap, || self.shared_experts.forward(input)));
         let experts = self.experts[rank as usize];
         let routed = if experts.down.dtype() == input.dtype() {
             op::bf16_fused_moe("moe.routed_experts", input, router_logits, experts, &self.routing, rank)
@@ -138,10 +138,8 @@ impl MoeWeights {
             let quantized = op::nvfp4_quant("moe.routed_input_quant", input, NVFP4_GROUP, "linear_e4m3");
             op::fused_moe("moe.routed_experts", input, quantized, NVFP4_GROUP, router_logits, experts, &self.routing, rank)
         };
-        dsl::approximate_last_call(PADDING_PRICED_AS_ROUTED);
         dsl::wait(shared_done);
-        dsl::when(&overlap.negated(), || self.shared_experts.forward(input));
-        dsl::omitted_launch("moe.add_shared", &[routed], SHARED_EXPERTS_NOT_ADDED);
-        routed
+        let serial = dsl::when(&overlap.negated(), || self.shared_experts.forward(input));
+        op::add("moe.add_shared", dsl::select(&overlap, overlapped, serial, "moe.shared_output"), routed)
     }
 }

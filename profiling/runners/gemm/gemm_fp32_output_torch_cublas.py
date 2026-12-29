@@ -114,7 +114,7 @@ def profile_gemm_fp32_output_torch_cublas(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     elapsed_seconds = time_ms / 1000.0
     flops = 2 * shape.m * shape.n * shape.k

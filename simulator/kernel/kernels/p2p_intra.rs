@@ -21,11 +21,12 @@
 //! (unlike `all_reduce`).
 //!
 //! Shape split: static config is `(fabric, dtype)`; per-pair `message_size_bytes`
-//! is the runtime sweep axis. The sweep is a `pow2(10, 28)` byte ladder
-//! (1 KB .. 256 MB), matching ref `P2P_MIN_BYTES`/`P2P_MAX_BYTES`, plus the
-//! caller's largest message when that is past the ladder (`max_message_bytes`):
-//! a pipeline's stage-to-stage hop reaches it at every full microbatch.
-//! `Cache1DLinear` interpolates between adjacent points.
+//! is the runtime sweep axis. The sweep is a byte ladder from 1 KiB to 1 GiB,
+//! the hop of a full 32,768-token microbatch between two pipeline stages at
+//! 32 KiB a token, which is the largest hop of the presets in this repository.
+//! `Cache1DLinear` interpolates between adjacent points. A longer message goes on
+//! along the line from the 1 KiB point through the 1 GiB point, and is flagged
+//! `EXTRAPOLATED`: on B300 that is 0.5 to 1.1% below `nccl` measured at 2.9 and 1.3 GiB.
 
 use common::Fabric;
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
@@ -40,14 +41,7 @@ pub struct P2pIntraKernelConfig {
     pub backends: Vec<&'static str>,
     pub gpu_name: String,
     pub fabric: Fabric,
-    /// The largest message the caller sends over one link, when it knows it.
-    /// Measured as one more point if it is past the ladder; no effect within.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_message_bytes: Option<u64>,
 }
-
-/// Top of the byte ladder, as a power of two (256 MB).
-const LADDER_TOP: u32 = 28;
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
 pub struct P2pIntraKernelInput {
@@ -66,16 +60,12 @@ impl KernelSpec for P2pIntraSpec {
     const KIND: KernelKind = "p2p_intra";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
-    fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        // 1 KB .. 256 MB byte ladder, then the caller's largest message.
-        let mut sizes = Axis::pow2(10, LADDER_TOP);
-        if let Some(max) = config
-            .max_message_bytes
-            .filter(|&max| max > 1 << LADDER_TOP)
-        {
-            sizes.push(max as f64);
-        }
-        SweepGrid::new(vec![sizes])
+    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
+        // 288 MiB: between 256 and 288 MiB `nccl` gets faster by 7% on B200.
+        SweepGrid::new(vec![Axis::chain([
+            Axis::pow2(10, 28),
+            Axis::values([288 << 20, 512 << 20, 1 << 30]),
+        ])])
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
@@ -115,7 +105,6 @@ mod tests {
             backends: vec!["nccl"],
             gpu_name: "H100".to_string(),
             fabric: Fabric::Nvlink,
-            max_message_bytes: None,
         }
     }
 
@@ -148,32 +137,14 @@ mod tests {
     fn sweep_grid_is_1d_message_size_ladder() {
         let grid = P2pIntraSpec::sweep_grid(&cfg());
         assert_eq!(grid.axes().len(), 1);
-        // 2^10 .. 2^28 inclusive = 19 points.
-        assert_eq!(grid.axes()[0].len(), 19);
+        // 2^10 .. 2^28 inclusive = 19 points, and three past them.
+        assert_eq!(grid.axes()[0].len(), 22);
         assert_eq!(grid.axes()[0].first().copied(), Some(1024.0));
-        assert_eq!(grid.axes()[0].last().copied(), Some((1u64 << 28) as f64));
+        assert_eq!(grid.axes()[0].last().copied(), Some((1u64 << 30) as f64));
         assert!(matches!(
             P2pIntraSpec::cache_kind("nccl"),
             CacheKind::Cache1DLinear
         ));
-    }
-
-    #[test]
-    fn a_message_past_the_ladder_adds_one_measured_point() {
-        let grid = |max_message_bytes| {
-            P2pIntraSpec::sweep_grid(&P2pIntraKernelConfig {
-                max_message_bytes,
-                ..cfg()
-            })
-        };
-        let ladder = grid(None).axes()[0].clone();
-        // Within the ladder (its top included) the grid is the ladder.
-        assert_eq!(grid(Some(50_000_000)).axes()[0], ladder);
-        assert_eq!(grid(Some(1 << 28)).axes()[0], ladder);
-        // Past it, the exact size, not a rounded one.
-        let past = grid(Some(352_321_536)).axes()[0].clone();
-        assert_eq!(past[..19], ladder[..]);
-        assert_eq!(past[19..], [352_321_536.0]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! SGLang deferred-MoE finalize with an optional fused shared-expert add.
 
-use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
+use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind, INDEX_32BIT_ELEMENTS};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
@@ -41,6 +41,20 @@ impl KernelSpec for MoeFinalizeFuseSharedSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    /// Input plus output of a launch.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from((config.top_k + 1 + u32::from(config.fuse_shared_output)) * config.hidden_dim.get() * config.dtype.size_bytes())
+        })
+    }
+
+    /// The kernel refuses selected rows past 32-bit offsets
+    /// (`moe_finalize_fuse_shared.cuh`: "gemm2_out too large"): 87,381 tokens of
+    /// 8 x 6144 run, 87,382 do not.
+    fn backend_runs(_config: &Self::Config, _backend: &'static str, spec: &ArgsPayload) -> bool {
+        spec.uint("num_tokens") * spec.uint("top_k") * spec.uint("hidden_dim") < INDEX_32BIT_ELEMENTS
     }
 
     fn enumerate(
@@ -90,9 +104,9 @@ mod tests {
         let config = config(true);
         let grid = MoeFinalizeFuseSharedSpec::sweep_grid(&config);
         let axis = &grid.axes()[0];
-        assert_eq!(axis.len(), 68);
+        assert_eq!(axis.len(), 72);
         assert_eq!(axis.first(), Some(&1.0));
-        assert_eq!(axis.last(), Some(&65_536.0));
+        assert_eq!(axis.last(), Some(&1_048_576.0));
         for anchor in [32.0, 48.0, 2_048.0, 8_192.0] {
             assert!(axis.contains(&anchor), "token grid is missing {anchor}");
         }
@@ -102,7 +116,7 @@ mod tests {
         ));
 
         let payloads = MoeFinalizeFuseSharedSpec::enumerate(&config, &grid, "sglang_cuda");
-        assert_eq!(payloads.last().unwrap().fields()["num_tokens"], 65_536);
+        assert_eq!(payloads.last().unwrap().fields()["num_tokens"], 1_048_576);
         let payload = &payloads[0];
         let fields = payload.fields();
         assert_eq!(fields.len(), 6);

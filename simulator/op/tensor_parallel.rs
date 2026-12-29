@@ -1,7 +1,8 @@
 //! Tensor parallelism that splits the residual stream by row (SP / MNNVL deployments): its rows are spread over the group's ranks,
 //! all-gathered by row before a projection and reduce-scattered as partial sums after it. → L1 `row_all_gather`, `moe_ep_reduce_scatter`,
 //! and `fused_ag_gemm` and `cute_gemm_rs`, which fuse the communication with the GEMM in one launch; NCCL communication with equal bytes
-//! → L1 `fixed_collective`; [`direct_write_all_gather`] is `row_all_gather` for rows of any width.
+//! → L1 `fixed_collective`; [`direct_write_all_gather`] is `row_all_gather` for rows of any width;
+//! [`partial_output_all_to_all`] sends each rank its own part of split attention outputs.
 
 use contract::kv_layout::KvCachePart;
 use kernel::bridge::DType;
@@ -10,7 +11,8 @@ use kernel::kernels::{
     AllReduceFusionKernel, AllReduceFusionKernelConfig, AllReduceFusionKernelInput, AllReduceFusionSpec, AllReduceKernel, AllReduceKernelConfig,
     AllReduceKernelInput, AllReduceSpec, CuteGemmRsKernelConfig, CuteGemmRsKernelInput, CuteGemmRsSpec, FixedCollectiveKernel,
     FixedCollectiveKernelConfig, FixedCollectiveKernelInput, FixedCollectiveOp, FixedCollectiveSpec, FusedAgGemmKernelConfig,
-    FusedAgGemmKernelInput, FusedAgGemmSpec, MoeEpReduceScatterKernel, MoeEpReduceScatterKernelConfig, MoeEpReduceScatterSpec, RowAllGatherKernel,
+    FusedAgGemmKernelInput, FusedAgGemmSpec, MoeEpReduceScatterKernel, MoeEpReduceScatterKernelConfig, MoeEpReduceScatterSpec,
+    PartialOutputAllToAllKernelConfig, PartialOutputAllToAllKernelInput, PartialOutputAllToAllSpec, RowAllGatherKernel,
     RowAllGatherKernelConfig, RowAllGatherSpec,
 };
 use kernel::LeafMetrics;
@@ -504,6 +506,49 @@ impl SingleKernelOp for DirectWriteAllGather {
     fn input(&self, batch: &IterationBatch) -> MoeEpCollectiveKernelInput {
         let rows = self.gathered_rows(batch.resolve_row_count(self.row_count_source));
         MoeEpCollectiveKernelInput { per_rank_tokens: vec![rows; self.config.num_gpus as usize] }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        batch.resolve_row_count(self.row_count_source) > 0
+    }
+}
+
+/// Every rank sends each rank the partial attention outputs of heads heads for all rows of sent: per row and head a bf16 output of
+/// value_dim elements and stats_elements fp32 softmax statistics. Returns what one rank receives from one peer, with sent's shape.
+pub fn partial_output_all_to_all(name: &str, sent: Tensor, heads: Dim, value_dim: Dim, stats_elements: u32, group: &ExpertParallelGroup) -> Tensor {
+    let sent_info = dsl::tensor_info(sent);
+    let description = PartialOutputAllToAll {
+        config: PartialOutputAllToAllKernelConfig {
+            backends: Vec::new(),
+            gpu_name: dsl::gpu_name(),
+            num_gpus: group.rank_count,
+            value_elements: value_dim,
+            stats_elements,
+            value_dtype: DType::Bf16,
+            fabric: group.fabric,
+            max_blocks_per_peer: group.max_total_tokens * heads.get(),
+        },
+        row_count_source: sent_info.row_count_source(),
+        heads: heads.get(),
+    };
+    let output = NewOutput { name: format!("{name}.output"), shape: sent_info.shape.clone(), dtype: sent_info.dtype };
+    dsl::record_op(name, Box::new(description), vec![sent], vec![output], vec![])[0]
+}
+
+#[derive(Clone, Debug)]
+struct PartialOutputAllToAll {
+    config: PartialOutputAllToAllKernelConfig,
+    row_count_source: RowCountSource,
+    heads: u32,
+}
+
+impl SingleKernelOp for PartialOutputAllToAll {
+    type Spec = PartialOutputAllToAllSpec;
+
+    fn config(&self) -> &PartialOutputAllToAllKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> PartialOutputAllToAllKernelInput {
+        PartialOutputAllToAllKernelInput { blocks_per_peer: batch.resolve_row_count(self.row_count_source) * self.heads }
     }
     fn launches(&self, batch: &IterationBatch) -> bool {
         batch.resolve_row_count(self.row_count_source) > 0

@@ -18,6 +18,7 @@ from profiling.kernels import (
     batched_gemm,  # noqa: F401
     batched_gemm_static_fp8_quant,  # noqa: F401
     bf16_fused_moe,  # noqa: F401
+    block_sparse_gqa_prefill,  # noqa: F401
     candidate_block_mask,  # noqa: F401
     candidate_block_max,  # noqa: F401
     candidate_block_topk,  # noqa: F401
@@ -54,10 +55,11 @@ from profiling.kernels import (
     engram_gate,  # noqa: F401
     engram_lookup,  # noqa: F401
     expand_swa_index,  # noqa: F401
+    expert_weighted_silu_and_mul,  # noqa: F401
     fa4_varlen_attention,  # noqa: F401
+    fixed_collective,  # noqa: F401
     flash_attention_train_backward,  # noqa: F401
     flash_attention_train_forward,  # noqa: F401
-    fixed_collective,  # noqa: F401
     flashinfer_attn_decode,  # noqa: F401
     flashinfer_attn_prefill,  # noqa: F401
     flashinfer_attn_rect,  # noqa: F401
@@ -74,6 +76,7 @@ from profiling.kernels import (
     gdn_causal_conv_prefill,  # noqa: F401
     gdn_chunk_delta_rule,  # noqa: F401
     gdn_gated_rms_norm,  # noqa: F401
+    gdn_prefill_conv_prep,  # noqa: F401
     gdn_prefill_post_conv,  # noqa: F401
     gdn_recurrent_decode,  # noqa: F401
     gdn_recurrent_decode_gated_norm,  # noqa: F401
@@ -89,7 +92,8 @@ from profiling.kernels import (
     hadamard_fp8_quant_weight_scale,  # noqa: F401
     hc_combine,  # noqa: F401
     hc_combine_norm,  # noqa: F401
-    hc_gate_mix,  # noqa: F401
+    hc_down_silu,  # noqa: F401
+    hc_up_gate_mix,  # noqa: F401
     host_row_cache_admit,  # noqa: F401
     host_row_cache_copy,  # noqa: F401
     indexed_row_copy,  # noqa: F401
@@ -103,8 +107,8 @@ from profiling.kernels import (
     kda_recurrent_decode,  # noqa: F401
     kv_cache_append,  # noqa: F401
     kv_compress_store,  # noqa: F401
-    layered_kv_norm_rope_cache_write,  # noqa: F401
     kv_index_cat,  # noqa: F401
+    layered_kv_norm_rope_cache_write,  # noqa: F401
     logits_topk,  # noqa: F401
     mega_gate,  # noqa: F401
     mega_mhc,  # noqa: F401
@@ -153,6 +157,8 @@ from profiling.kernels import (
     paged_kv_cache_load,  # noqa: F401
     paged_kv_cache_store,  # noqa: F401
     paged_mqa_logits_metadata,  # noqa: F401
+    paired_rms_norm,  # noqa: F401
+    partial_output_all_to_all,  # noqa: F401
     ple_gate,  # noqa: F401
     ple_ngram_ids,  # noqa: F401
     ple_short_conv,  # noqa: F401
@@ -162,6 +168,7 @@ from profiling.kernels import (
     qk_norm_rope_fp8_kv_write_pooled_index,  # noqa: F401
     qk_rms_norm_rope_gate,  # noqa: F401
     qnorm_rope_kv_insert,  # noqa: F401
+    recurrent_state_copy,  # noqa: F401
     reduce_scatter,  # noqa: F401
     rel_bias_attention,  # noqa: F401
     residual_rms_norm,  # noqa: F401
@@ -177,11 +184,10 @@ from profiling.kernels import (
     sigmoid_gated_rms_norm,  # noqa: F401
     silu_and_mul,  # noqa: F401
     single_gemm,  # noqa: F401
+    sparse_attention_prepare,  # noqa: F401
     sparse_gqa_paged_attention,  # noqa: F401
-    sparse_index_expand,  # noqa: F401
     sparse_indexer_logits_decode,  # noqa: F401
     sparse_indexer_logits_prefill,  # noqa: F401
-    sparse_indexer_prepare,  # noqa: F401
     sparse_mla_norm_rope_cast_prefill,  # noqa: F401
     sparse_mla_shard_q,  # noqa: F401
     sparse_mqa_logits_decode,  # noqa: F401
@@ -189,6 +195,7 @@ from profiling.kernels import (
     sparse_mqa_logits_metadata,  # noqa: F401
     sparse_mqa_logits_prefill,  # noqa: F401
     sparse_shared_kv_mqa_attention,  # noqa: F401
+    speculative_rejection_sample,  # noqa: F401
     static_fp8_quant,  # noqa: F401
     vllm_fused_moe,  # noqa: F401
     vllm_mla_rope,  # noqa: F401

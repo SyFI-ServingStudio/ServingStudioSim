@@ -47,7 +47,7 @@ class MegaGateArgs(KernelArgs):
         doc="Physical expert slots, redundant (EPLB) slots included, that choices map to.",
     )
     top_k: int = arg(unit="experts", doc="Experts selected per token.")
-    scoring_func: str = arg(doc="Router scoring function, e.g. sqrtsoftplus or sigmoid.")
+    scoring_func: str = arg(doc="Router scoring function. DeepGEMM accepts only sqrtsoftplus.")
     dtype: DType = arg(doc="Element type of the hidden states and gate weight (bf16).")
 
 

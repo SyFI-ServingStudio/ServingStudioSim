@@ -30,6 +30,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
 from profiling.runners.comm._multinode import local_rank_count
 
 KIND: str = "all_reduce"
@@ -78,12 +79,7 @@ DOC = KernelDoc(
         "Cost is keyed by bytes, not dtype: rows are measured at bf16, and the "
         "simulator reads an fp8 payload as fewer bytes on the same curve.",
     ),
-    method=(
-        "Wall time between two CUDA events around repeated calls. Each size runs 50 "
-        "warm-up all-reduces, a barrier, then 100 timed calls back to back in the "
-        "same live process group; the time is rank 0's mean per call. Energy is not "
-        "measured for collectives."
-    ),
+    method=COLLECTIVE_METHOD,
     reference=None,
 )
 

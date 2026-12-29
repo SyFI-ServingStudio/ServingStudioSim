@@ -9,7 +9,7 @@
 //! It is a distinct kind from `p2p_intra` because it is not a point-to-point
 //! send. Every rank sends and receives at once, the rows are gathered by index
 //! rather than streamed contiguously, and the achieved bandwidth sits well below
-//! the two-rank NCCL curve — pricing a measured 8k-token GLM-5.2 prefill layer
+//! the two-rank NCCL curve — pricing a measured 8k-token prefill layer
 //! off `p2p_intra` under-predicted it by ~1.4x even after the payload width was
 //! corrected.
 //!
@@ -52,8 +52,7 @@
 //! `max_recv >= total / ep_size`. The ratio between the two axes is bounded by
 //! `ep_size` in both directions, and the rectangular cache grid's far corners
 //! describe transfers that cannot exist. `infeasible_mask` strips them so the
-//! cache renormalizes over the feasible corners rather than storing a
-//! fabricated time.
+//! cache reads the feasible corners rather than storing a fabricated time.
 //!
 //! ## Shape split
 //!
@@ -150,7 +149,7 @@ pub struct MoeAlltoallKernelInput {
 /// * hidden_bytes / bandwidth`, and `max` has a KINK along `send == recv` that a
 /// bilinear patch cannot represent. Interpolating `max` itself over the
 /// 32768..65536 square gives 58031 rows at (43374, 54441) against a true 54441 —
-/// +6.6%, and +16.7% dead in the middle of that cell. The GLM-5.2 DP8 prefill
+/// +6.6%, and +16.7% dead in the middle of that cell. A DP8 prefill
 /// point lands there in BOTH axes at once, which is why 8k-token steps read
 /// +13.8% (dispatch) / +18.5% (combine) against vLLM while decode, whose cells
 /// are only ~1.1x wide, was already within a few percent.
@@ -204,12 +203,8 @@ impl KernelSpec for MoeAlltoallSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         // A rank is loaded from two sides at once and the loads ADD: rows it
-        // sends and rows it receives are separate traffic, not a product. The
-        // per-axis weights are fitted, not declared — in-grid the two slopes
-        // measure 1.02:1 while off-grid ground truth is ~8:1 (fan-in arrives
-        // from `ep_size` senders in parallel, egress leaves one GPU), and that
-        // ratio is not identifiable from the grid. Fitting under-predicts the
-        // far field; the bilinear cross term over-predicted it by 78x.
+        // sends and rows it receives are separate traffic, not a product (the
+        // product read 78x the measured time 16x past the grid).
         CacheKind::Cache2DLinear(Extrapolation::Sum)
     }
 
@@ -269,7 +264,7 @@ mod tests {
             ep_size: 8,
             top_k: 8,
             slot_count: 256,
-            // GLM-5.2's 6144 hidden in bf16.
+            // 6144 hidden in bf16.
             hidden_bytes: 12_288.into(),
             direction: MoeAlltoallDirection::Dispatch,
             fabric: Fabric::Nvlink,
@@ -366,7 +361,7 @@ mod tests {
     ///
     /// Interpolating `max` over a cell whose sides run `lo..hi` overshoots by
     /// `0.25 * (hi - lo)` at the centre. Doubling steps make that 16.7% of the
-    /// value, which is what the GLM-5.2 DP8 prefill point paid: the sim read
+    /// value, which is what a DP8 prefill point paid: the sim read
     /// +13.8% (dispatch) / +18.5% (combine) against vLLM at (43374, 54441),
     /// while a direct measurement of that exact shape was within +3.3%.
     ///

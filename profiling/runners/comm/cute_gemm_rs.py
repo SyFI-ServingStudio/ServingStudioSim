@@ -15,7 +15,7 @@ from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemen
 from profiling.runners.metrics import RunnerResult
 
 SUPPORTED_TP_SIZES = frozenset({2, 4, 8, 16})
-_WARMUP = 20
+_WARMUP = 50
 _ITERS = 50
 _SEED = 1234
 _SLEEP_CYCLES = 10_000_000
@@ -170,7 +170,7 @@ def _imports():
 
 
 def _per_rank_batch(
-    *, rank: int, world_size: int, specs: list[dict[str, Any]], warmup: int, rep: int
+    *, rank: int, world_size: int, specs: list[dict[str, Any]]
 ) -> list[dict[str, float]] | None:
     from profiling.profilers.cupti_kernel_profiler import (
         CuptiKernelProfiler,
@@ -190,8 +190,6 @@ def _per_rank_batch(
 
     profiler = CuptiKernelProfiler(device=device)
     ordered: list[dict[str, float] | None] = [None] * len(specs)
-    num_warmup = max(int(warmup), _WARMUP) if warmup else _WARMUP
-    num_iters = min(max(int(rep), _ITERS), _ITERS) if rep else _ITERS
 
     for n, indices in by_n.items():
         max_m = max(128, max(int(specs[i]["m"]) for i in indices))
@@ -234,7 +232,7 @@ def _per_rank_batch(
                 )
 
                 # Warmup (includes CuTe DSL compilation on first call for cta_group).
-                for _ in range(num_warmup):
+                for _ in range(_WARMUP):
                     launch()
                 torch.cuda.synchronize(device)
                 dist.barrier()
@@ -259,11 +257,11 @@ def _per_rank_batch(
 
                 # Synchronized per-launch CUPTI capture with L2 flush.
                 per_launch_ms: list[float] = []
-                for _ in range(num_iters):
+                for _ in range(_ITERS):
                     records = profiler.capture_once(timed_launch, clear_l2_before_run=True)
                     op_records = _records_after_sync_barrier(records)
                     if not op_records:
-                        raise KernelLaunchFailed("no CUPTI kernel records captured for cute_gemm_rs")
+                        raise KernelLaunchFailed("no CUPTI kernel records for cute_gemm_rs")
                     per_launch_ms.append(interval_union_duration_ns(op_records) / 1e6)
 
                 local = torch.tensor(per_launch_ms, device=device, dtype=torch.float64)

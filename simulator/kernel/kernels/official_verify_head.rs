@@ -2,6 +2,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::CacheKind;
+use crate::kernels::official_target_attention::TP7_BATCH_SEGMENTS;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
@@ -37,8 +38,7 @@ impl KernelSpec for OfficialVerifyHeadSpec {
 
     fn validate_config(c: &Self::Config) -> anyhow::Result<()> {
         let single = c.min_batch_size == 1 && c.max_batch_size == 1;
-        let bounds = [(1, 1), (2, 4), (5, 8), (9, 16), (17, 32), (33, 64)];
-        let segment_valid = bounds.iter().any(|&(lo, hi)| {
+        let segment_valid = TP7_BATCH_SEGMENTS.iter().any(|&(lo, hi)| {
             c.min_batch_size == lo
                 && lo <= c.max_batch_size
                 && c.max_batch_size == c.graph_capacity

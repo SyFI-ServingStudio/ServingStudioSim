@@ -1,4 +1,4 @@
-# L1 Timing — the Rust cost layer
+# L1 Kernel — the Rust cost layer
 
 This is where the simulator answers **"how long did this work take?"** It owns
 no event loop and no model semantics; it turns *kernel shapes* into *metrics*
@@ -13,13 +13,13 @@ disagrees with the code, the code wins — open an issue.
 
 ## What it exposes / what it requires
 
-**Exposed upward** (re-exported from `crate::timing`, see `mod.rs`) — higher
+**Exposed upward** (re-exported from the `kernel` crate, see `lib.rs`) — higher
 layers (L2 ops and the L4 compile, `simulator/language/compile/mod.rs`) consume these:
 
 - **Kernel surface:** the `KernelConfig` trait and the `Probe` / `CacheProbe`
   traits (`eval(&Input) -> LeafMetrics`, the per-leaf cost query). Note
   `Kernel<S>` and the per-kind `*KernelConfig` / `*KernelInput` are **not**
-  re-exported here — import them from `crate::kernel::kernels::*`.
+  re-exported here — import them from `kernel::kernels::*`.
 - **The cost tree:** `CostTree`, `CostNode`, `CostTreeBuilder`, `Evaluator`,
   `FlatCostNode`, `CostManifest`, `LeafDesc` — build a cost structure once, then
   stream per-iter metrics through it.
@@ -69,7 +69,7 @@ list / manifest), never on the hot path or in log rows (INV-5).
 ## Directory map
 
 ```
-mod.rs            Public re-exports for crate::timing (the upward surface above).
+lib.rs            Public re-exports of the `kernel` crate (the upward surface above).
 
 bridge/           The PyO3 boundary to Python profiling.perf_api.
   core.rs           PerfApiBridge: get_times / count_missing / JIT toggle /
@@ -102,7 +102,8 @@ cache/            Fit profiled samples → an interpolating cache; eval off-grid
   mod.rs            Cache trait, CacheKind enum, build_cache dispatch, OutlierWarning.
   interp.rs         Metrics4 (f32, SIMD-packed), LeafMetrics, CoverageFlags, the
                     branchless `locate` (the measured hot-path floor).
-  linear_1d.rs · linear_2d.rs · linear_3d.rs · direct_1d.rs · cliff_2d.rs · log_2d.rs · backend.rs
+  linear_1d.rs · linear_2d.rs · linear_3d.rs
+  backend.rs        BackendCache: one backend's cache, its reach, and off-grid pricing.
 
 sweep.rs          SweepGrid + Axis presets (e.g. token_axis, a profiler↔sim
                   contract curve) + Coords / SweepCoords (Input → coord projection).
@@ -184,12 +185,13 @@ Three optional `KernelSpec` hooks (default no-ops, but load-bearing when needed)
   corner that the mask strips.
 - **`backend_runs()`** — whether one backend's code can run a grid cell (a
   shape bound the other backends lack, such as a 16-bit row count). A cell a
-  backend cannot run is never profiled for it. Past the grid's own edge the
-  backend answers as `PAST_GRID` says; beyond a cell it cannot run it answers
-  from a cache refitted over the box of cells it runs (low edge held, off-grid
-  rule above), flagged `EXTRAPOLATED`, and best-of-N prefers any backend that
-  reaches the input (`BackendCache::limit_reach`). Only a backend that runs no
-  cell answers `NO_COVERAGE`.
+  backend cannot run is never profiled for it, and the hook is asked about an
+  input's own launch as well: one the backend cannot run answers `NO_COVERAGE`,
+  never an extrapolation. An input it can run past its last runnable cell is
+  answered from a cache refitted over the box of cells it runs (low edge held,
+  off-grid rule above), flagged `EXTRAPOLATED`, and best-of-N prefers any backend
+  that reaches the input (`BackendCache::limit_reach`). Past the grid's own edge
+  the backend answers as `PAST_GRID` says.
 
 A slot whose answer still carries `NO_COVERAGE` (no backend measured or may
 extrapolate to it) aborts the run or timing-predict, naming the slot, kind,
@@ -217,8 +219,7 @@ KernelSpec::KIND  ==  Python table_name  ==  Python facade stem
 A kernel's `ArgsPayload` field set (from `enumerate`) is the wire schema that the
 Python `*Args` dataclass validates — the two must match field-for-field. The
 sweep `Axis` presets are equally a contract: every grid point must be a profiled
-row, or build fails with `MissingEntry` (a `build-cache-only` run can
-`enable_jit_profiling` to fill them).
+row, or build fails with `MissingEntry` (a `build-cache-only` run fills them).
 
 ## Key types at a glance
 
@@ -238,7 +239,10 @@ The compose/aggregate machinery (`CostNode`, `FlatCostNode`, `CostTree`,
 
 `PerfApiBridge::new()` calls `disable_jit_profiling` so the default state is
 "sim-runtime-safe": a cache miss raises `MissingEntry` rather than launching a GPU
-profile mid-simulation. Only the `build-cache-only` entry point re-enables JIT.
+profile mid-simulation. `build-cache-only` and `timing-predict` do not turn JIT on:
+they walk the build in dry-run mode, measure every recorded miss in one batch,
+then build on a strict bridge (`fill_missing_profiles` in `bridge/core.rs`). Only
+the single-kernel `kernel-query` paths profile on demand.
 `enable_dry_run()` switches build to count-missing-only (no cache fit), feeding
 the launcher's `--cache-report`.
 

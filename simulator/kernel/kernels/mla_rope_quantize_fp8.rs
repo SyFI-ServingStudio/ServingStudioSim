@@ -99,9 +99,9 @@ mod tests {
         let config = config();
         let grid = MlaRopeQuantizeFp8Spec::sweep_grid(&config);
         let axis = &grid.axes()[0];
-        assert_eq!(axis.len(), 68);
+        assert_eq!(axis.len(), 72);
         assert_eq!(axis.first(), Some(&1.0));
-        assert_eq!(axis.last(), Some(&65_536.0));
+        assert_eq!(axis.last(), Some(&1_048_576.0));
         for anchor in [32.0, 48.0, 2_048.0, 8_192.0] {
             assert!(axis.contains(&anchor), "token grid is missing {anchor}");
         }
@@ -111,7 +111,7 @@ mod tests {
         ));
 
         let payloads = MlaRopeQuantizeFp8Spec::enumerate(&config, &grid, "flashinfer");
-        assert_eq!(payloads.last().unwrap().fields()["num_tokens"], 65_536);
+        assert_eq!(payloads.last().unwrap().fields()["num_tokens"], 1_048_576);
         let payload = &payloads[0];
         let fields = payload.fields();
         assert_eq!(fields.len(), 9);

@@ -108,7 +108,7 @@ class Nvfp4FusedMoeArgs(KernelArgs):
         doc=(
             "GEMM1's gated activation. Absent means swiglu (FlashInfer"
             " ActivationType.Swiglu, no alpha, beta or clamp), what every row measured"
-            " before the field existed. 'situ:beta=<b>,linear_beta=<lb>' is Kimi's"
+            " before the field existed. 'situ:beta=<b>,linear_beta=<lb>' is"
             " SiTU-GLU (ActivationType.Situ) with the model's activation_situ_beta and"
             " activation_situ_linear_beta, passed per expert as gemm1_alpha and"
             " gemm1_beta the way vLLM's TRT-LLM NVFP4 experts pass them; it runs the"

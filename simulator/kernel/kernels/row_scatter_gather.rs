@@ -183,6 +183,7 @@ impl RowScatterGatherSpec {
     /// profiler's own count, `sum(peer_tokens) · hidden · 2`.
     fn off_grid(
         config: &<Self as KernelSpec>::Config,
+        _grid: &SweepGrid,
         input: &<Self as KernelSpec>::Input,
         _backend: &'static str,
     ) -> OffGrid<<Self as KernelSpec>::Input> {
@@ -268,7 +269,7 @@ mod tests {
         let input = RowScatterGatherKernelInput {
             peer_tokens: vec![2000, 0, 3000, 1000, 2000, 2000, 2000],
         };
-        match RowScatterGatherSpec::off_grid(&cfg(), &input, "nccl") {
+        match RowScatterGatherSpec::off_grid(&cfg(), &RowScatterGatherSpec::sweep_grid(&cfg()), &input, "nccl") {
             OffGrid::Bandwidth(bytes) => assert_eq!(bytes, 12000.0 * 4096.0 * 2.0),
             _ => panic!("expected the edge-bandwidth policy"),
         }

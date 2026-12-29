@@ -2,7 +2,6 @@
 
 use kernel::bridge::DType;
 use kernel::Dim;
-use model_shared::cuda_graphs::PADDING_PRICED_AS_ROUTED;
 use language::batch::{BatchPredicate, RowCountSource};
 use language::dsl::{self, Tensor};
 use language::math::BlockScaleLayout;
@@ -19,6 +18,9 @@ pub struct RoutedExpertsBlock {
 }
 
 impl RoutedExpertsBlock {
+    /// Runs the graph's padded rows: with one DP rank the kernel selects the experts itself, in the captured fork (3f667d7) and in vLLM
+    /// 0.36.0 alike.
+    ///
     /// transpose_scale: see [`MoeKernelPath::input_copy`].
     fn forward(&self, hidden: Tensor, router_logits: Tensor, routing: &ExpertRouting, transpose_scale: bool) -> Tensor {
         let name_prefix = &self.name_prefix;
@@ -35,9 +37,7 @@ impl RoutedExpertsBlock {
             WeightPrecision::Nvfp4 => (op::nvfp4_quant(&format!("{name_prefix}.input_quant"), hidden, 16, "linear_e4m3"), 16),
             WeightPrecision::Bf16 => panic!("GLM-5.3-Flash's routed experts are FP8 block or NVFP4"),
         };
-        let output = op::fused_moe(&format!("{name_prefix}.fused_moe"), hidden, quantized, group_size, router_logits, self.weights, routing, self.rank_by_load);
-        dsl::approximate_last_call(PADDING_PRICED_AS_ROUTED);
-        output
+        op::fused_moe(&format!("{name_prefix}.fused_moe"), hidden, quantized, group_size, router_logits, self.weights, routing, self.rank_by_load)
     }
 }
 

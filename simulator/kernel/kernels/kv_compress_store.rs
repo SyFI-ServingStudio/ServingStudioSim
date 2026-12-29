@@ -77,12 +77,22 @@ impl SweepCoords for KvCompressStoreKernelInput {
     }
 }
 
+/// Requests a profiled batch spreads its rows over: a choice of what to
+/// measure, not a limit.
+const CANONICAL_REQUESTS: u32 = 64;
+
+/// Tokens per page of the compressor state at a compress ratio: 4 at 4:1, 8 at
+/// 128:1 (`_validate_args` of `kv_compress_store_cutedsl.py`).
+pub fn state_block_tokens(compress_ratio: u32) -> u32 {
+    if compress_ratio == 4 { 4 } else { 8 }
+}
+
 fn canonical_input(
     num_tokens: u32,
     num_active_tokens: u32,
     compress_ratio: u32,
 ) -> KvCompressStoreKernelInput {
-    let request_count = num_tokens.min(64);
+    let request_count = num_tokens.min(CANONICAL_REQUESTS);
     let row_request_ids = (0..num_tokens)
         .map(|row| row % request_count)
         .collect::<Vec<_>>();
@@ -96,9 +106,8 @@ fn canonical_input(
             }
         })
         .collect::<Vec<_>>();
-    let state_block_size = if compress_ratio == 4 { 4 } else { 8 };
     let state_block_table_width =
-        row_positions.iter().copied().max().unwrap_or(0) / state_block_size + 1;
+        row_positions.iter().copied().max().unwrap_or(0) / state_block_tokens(compress_ratio) + 1;
     KvCompressStoreKernelInput {
         row_positions,
         row_request_ids,
@@ -232,6 +241,7 @@ impl KvCompressStoreSpec {
     /// 87% off its TFLOPS.
     fn off_grid(
         config: &<Self as KernelSpec>::Config,
+        _grid: &SweepGrid,
         input: &<Self as KernelSpec>::Input,
         _backend: &'static str,
     ) -> OffGrid<<Self as KernelSpec>::Input> {

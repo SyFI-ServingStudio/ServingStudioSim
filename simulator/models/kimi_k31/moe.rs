@@ -3,7 +3,7 @@
 use crate::config::KimiK31ModelCfg;
 use kernel::bridge::DType;
 use kernel::Dim;
-use model_shared::cuda_graphs::PADDING_PRICED_AS_ROUTED;
+use model_shared::cuda_graphs::PADDING_PRICED_AS_FREE;
 use language::batch::RowCountSource;
 use language::dsl::{self, AsyncStream, Tensor};
 use op::{self, ExpertParallelGroup, ExpertRouting, ExpertWeights, GemmOutput, MoeOutputs};
@@ -123,9 +123,7 @@ impl LatentMoeBlock {
                 let (latent, quantized) = self.quantized_latent(input);
                 // The all-reduce below sums the ranks' partial outputs; wall time is the slowest rank's.
                 dsl::own_rank("moe.ranks", dsl::per_rank(rank_count, |rank| {
-                    let output = op::fused_moe(&format!("moe.routed_rank{rank}"), latent, quantized, NVFP4_GROUP, router_logits, self.experts[rank as usize], &self.routing, rank);
-                    dsl::approximate_last_call(PADDING_PRICED_AS_ROUTED);
-                    output
+                    op::fused_moe(&format!("moe.routed_rank{rank}"), latent, quantized, NVFP4_GROUP, router_logits, self.experts[rank as usize], &self.routing, rank)
                 }))
             }
             MoeExchange::ExpertParallel(group) => {
@@ -141,8 +139,8 @@ impl LatentMoeBlock {
                         &from_every_rank(dsl::part(selected, "weights")), &from_every_rank(dsl::part(selected, "ids")), group);
                     let partial_outputs = dsl::per_rank(rank_count, |rank| {
                         let output = op::gathered_fused_moe(&format!("moe.routed_rank{rank}"), gathered, latent.dtype(), NVFP4_GROUP, &[weights, ids],
-                            self.experts[rank as usize], &self.routing, rank, None);
-                        dsl::approximate_last_call(PADDING_PRICED_AS_ROUTED);
+                            self.experts[rank as usize], &self.routing, RowCountSource::Tokens, rank, None);
+                        dsl::approximate_last_call(PADDING_PRICED_AS_FREE);
                         output
                     });
                     op::moe_ep_reduce_scatter("moe.ep_reduce_scatter", &partial_outputs, RowCountSource::PaddedTokens, group)[0]

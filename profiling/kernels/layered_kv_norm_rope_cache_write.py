@@ -80,7 +80,7 @@ register(
         batch_outlier_policy=BatchOutlierPolicy(),
         subprocess_env="vllm_env",
         doc=BackendDoc(
-            summary="vLLM fork vllm.models.beam.nvidia.dflash2_context_ops.store_context_kv."
+            summary="vLLM fork vllm.models.common.ops.draft_context_kv.store_context_kv."
         ),
     )
 )

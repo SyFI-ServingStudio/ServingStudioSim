@@ -3,7 +3,7 @@
 Wire string: ``"paged_kv_cache_store"``.
 
 One ``_store_kv_cache_kernel`` launch encodes bf16 rows into the cache through
-a slot map, skipping ``-1`` slots. DeepSeek-V4.1 prefill stores the SWA rows
+a slot map, skipping ``-1`` slots. Prefill stores the SWA rows
 after the SWA load (``attn.py``): the slot map covers every new row but only
 each sequence's last ``swa_block_size`` rows have a slot
 (``prepare_tensor_input_v4.cpp`` ``slot_mapping_store_swa``). The runner uses

@@ -23,6 +23,7 @@ pub mod all_reduce_residual_rms_norm;
 pub mod batched_gemm;
 pub mod batched_gemm_static_fp8_quant;
 pub mod bf16_fused_moe;
+pub mod block_sparse_gqa_prefill;
 pub mod candidate_block_mask;
 pub mod candidate_block_max;
 pub mod candidate_block_topk;
@@ -61,6 +62,7 @@ pub mod engine;
 pub mod engram_gate;
 pub mod engram_lookup;
 pub mod expand_swa_index;
+pub mod expert_weighted_silu_and_mul;
 pub mod fa4_varlen_attention;
 pub mod fa4_varlen_projection;
 pub mod flashinfer_attn_decode;
@@ -80,6 +82,7 @@ pub mod gdn_causal_conv_decode;
 pub mod gdn_causal_conv_prefill;
 pub mod gdn_chunk_delta_rule;
 pub mod gdn_gated_rms_norm;
+pub mod gdn_prefill_conv_prep;
 pub mod gdn_prefill_post_conv;
 pub mod gdn_recurrent_decode;
 pub mod gdn_recurrent_decode_gated_norm;
@@ -92,7 +95,8 @@ pub mod hadamard_fp8_quant;
 pub mod hadamard_fp8_quant_weight_scale;
 pub mod hc_combine;
 pub mod hc_combine_norm;
-pub mod hc_gate_mix;
+pub mod hc_down_silu;
+pub mod hc_up_gate_mix;
 pub mod host_row_cache_admit;
 pub mod host_row_cache_copy;
 pub mod indexed_row_copy;
@@ -153,6 +157,10 @@ pub mod paged_attn_batch_prefill;
 pub mod paged_kv_cache_load;
 pub mod paged_kv_cache_store;
 pub mod paged_mqa_logits_metadata;
+pub mod paired_rms_norm;
+pub mod recurrent_state_copy;
+pub mod speculative_rejection_sample;
+pub mod partial_output_all_to_all;
 pub mod ple_gate;
 pub mod ple_ngram_ids;
 pub mod ple_short_conv;
@@ -176,11 +184,10 @@ pub mod sconv_qkvr_prep;
 pub mod sigmoid_gated_rms_norm;
 pub mod silu_and_mul;
 pub mod single_gemm;
+pub mod sparse_attention_prepare;
 pub mod sparse_gqa_paged_attention;
-pub mod sparse_index_expand;
 pub mod sparse_indexer_logits_decode;
 pub mod sparse_indexer_logits_prefill;
-pub mod sparse_indexer_prepare;
 pub mod sparse_mla_norm_rope_cast_prefill;
 pub mod sparse_indexer_topk;
 pub mod sparse_mqa_logits_decode;
@@ -356,6 +363,10 @@ pub use engram_lookup::{
 pub use expand_swa_index::{
     ExpandSwaIndexKernel, ExpandSwaIndexKernelConfig, ExpandSwaIndexKernelInput, ExpandSwaIndexSpec,
 };
+pub use expert_weighted_silu_and_mul::{
+    ExpertWeightedSiluAndMulKernel, ExpertWeightedSiluAndMulKernelConfig, ExpertWeightedSiluAndMulKernelInput,
+    ExpertWeightedSiluAndMulSpec,
+};
 pub use fa4_varlen_attention::{
     Fa4VarlenAttentionKernel, Fa4VarlenAttentionKernelConfig, Fa4VarlenAttentionKernelInput,
     Fa4VarlenAttentionSpec,
@@ -440,6 +451,10 @@ pub use gdn_gated_rms_norm::{
     GdnGatedRmsNormKernel, GdnGatedRmsNormKernelConfig, GdnGatedRmsNormKernelInput,
     GdnGatedRmsNormSpec,
 };
+pub use gdn_prefill_conv_prep::{
+    GdnPrefillConvPrepKernel, GdnPrefillConvPrepKernelConfig, GdnPrefillConvPrepKernelInput,
+    GdnPrefillConvPrepSpec,
+};
 pub use gdn_prefill_post_conv::{
     GdnPrefillPostConvKernel, GdnPrefillPostConvKernelConfig, GdnPrefillPostConvKernelInput,
     GdnPrefillPostConvSpec,
@@ -478,6 +493,11 @@ pub use qk_norm_rope_fp8_kv_write_pooled_index::{
     QkNormRopeFp8KvWritePooledIndexKernel, QkNormRopeFp8KvWritePooledIndexKernelConfig,
     QkNormRopeFp8KvWritePooledIndexKernelInput, QkNormRopeFp8KvWritePooledIndexSpec,
 };
+pub use recurrent_state_copy::{RecurrentStateCopyKernel, RecurrentStateCopyKernelConfig, RecurrentStateCopyKernelInput, RecurrentStateCopySpec};
+pub use speculative_rejection_sample::{
+    SpeculativeRejectionSampleKernel, SpeculativeRejectionSampleKernelConfig, SpeculativeRejectionSampleKernelInput, SpeculativeRejectionSampleSpec,
+};
+pub use paired_rms_norm::{PairedRmsNormKernel, PairedRmsNormKernelConfig, PairedRmsNormKernelInput, PairedRmsNormSpec};
 pub use grouped_rms_norm::{
     GroupedRmsNormKernel, GroupedRmsNormKernelConfig, GroupedRmsNormKernelInput, GroupedRmsNormSpec,
 };
@@ -489,9 +509,12 @@ pub use hadamard_fp8_quant_weight_scale::{
     HadamardFp8QuantWeightScaleKernel, HadamardFp8QuantWeightScaleKernelConfig,
     HadamardFp8QuantWeightScaleKernelInput, HadamardFp8QuantWeightScaleSpec,
 };
-pub use hc_combine::{HcCombineKernel, HcCombineSpec};
+pub use hc_combine::{HcCombineKernel, HcCombineKernelConfig, HcCombineSpec};
 pub use hc_combine_norm::{HcCombineNormKernel, HcCombineNormSpec};
-pub use hc_gate_mix::{HcGateMixKernel, HcGateMixSpec};
+pub use hc_down_silu::{
+    HcDownSiluKernel, HcDownSiluSpec, HcLowRankKernelConfig, HcLowRankKernelInput,
+};
+pub use hc_up_gate_mix::{HcUpGateMixKernel, HcUpGateMixSpec};
 pub use host_row_cache_admit::{
     HostRowCacheAdmitKernel, HostRowCacheAdmitKernelConfig, HostRowCacheAdmitKernelInput,
     HostRowCacheAdmitSpec,
@@ -635,7 +658,7 @@ pub use nccl_reduce::{
     NcclReduceKernel, NcclReduceKernelConfig, NcclReduceKernelInput, NcclReduceSpec,
 };
 pub use nvfp4_fused_moe::{
-    Nvfp4FusedMoeKernel, Nvfp4FusedMoeKernelConfig, Nvfp4FusedMoeKernelInput, Nvfp4FusedMoeSpec,
+    selects_experts_itself, Nvfp4FusedMoeKernel, Nvfp4FusedMoeKernelConfig, Nvfp4FusedMoeKernelInput, Nvfp4FusedMoeSpec,
 };
 pub use nvfp4_quant::{
     Nvfp4QuantKernel, Nvfp4QuantKernelConfig, Nvfp4QuantKernelInput, Nvfp4QuantSpec,
@@ -665,6 +688,10 @@ pub use paged_mqa_logits_metadata::{
 pub use paged_kv_cache_store::{
     PagedKvCacheStoreKernel, PagedKvCacheStoreKernelConfig, PagedKvCacheStoreKernelInput,
     PagedKvCacheStoreSpec,
+};
+pub use partial_output_all_to_all::{
+    PartialOutputAllToAllKernel, PartialOutputAllToAllKernelConfig,
+    PartialOutputAllToAllKernelInput, PartialOutputAllToAllSpec,
 };
 pub use ple_gate::{PleGateKernel, PleGateKernelConfig, PleGateKernelInput, PleGateSpec};
 pub use ple_ngram_ids::{
@@ -733,13 +760,17 @@ pub use silu_and_mul::{
 pub use single_gemm::{
     SingleGemmKernel, SingleGemmKernelConfig, SingleGemmKernelInput, SingleGemmSpec,
 };
+pub use block_sparse_gqa_prefill::{
+    BlockSparseGqaPrefillKernel, BlockSparseGqaPrefillKernelConfig,
+    BlockSparseGqaPrefillKernelInput, BlockSparseGqaPrefillSpec,
+};
+pub use sparse_attention_prepare::{
+    SparseAttentionPrepareKernel, SparseAttentionPrepareKernelConfig,
+    SparseAttentionPrepareKernelInput, SparseAttentionPrepareSpec,
+};
 pub use sparse_gqa_paged_attention::{
     SparseGqaPagedAttentionKernel, SparseGqaPagedAttentionKernelConfig,
     SparseGqaPagedAttentionKernelInput, SparseGqaPagedAttentionSpec,
-};
-pub use sparse_index_expand::{
-    SparseIndexExpandKernel, SparseIndexExpandKernelConfig, SparseIndexExpandKernelInput,
-    SparseIndexExpandSpec,
 };
 pub use sparse_mla_norm_rope_cast_prefill::{
     SparseMlaNormRopeCastPrefillKernel, SparseMlaNormRopeCastPrefillKernelConfig,
@@ -752,10 +783,6 @@ pub use sparse_indexer_logits_decode::{
 pub use sparse_indexer_logits_prefill::{
     SparseIndexerLogitsPrefillKernel, SparseIndexerLogitsPrefillKernelConfig,
     SparseIndexerLogitsPrefillKernelInput, SparseIndexerLogitsPrefillSpec,
-};
-pub use sparse_indexer_prepare::{
-    SparseIndexerPrepareKernel, SparseIndexerPrepareKernelConfig, SparseIndexerPrepareKernelInput,
-    SparseIndexerPrepareSpec,
 };
 pub use sparse_indexer_topk::{DsaPersistentTopkDecodeKernelInput, SparseIndexerTopkKernel, SparseIndexerTopkSpec, COOPERATIVE_BACKEND, COOPERATIVE_MAX_ROWS};
 pub use sparse_mqa_logits_decode::{

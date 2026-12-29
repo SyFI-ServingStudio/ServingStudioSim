@@ -8,11 +8,12 @@ use crate::config::{AttentionPlacement, MinimaxM4ModelCfg, MinimaxM4Parallel};
 use common::Fabric;
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
+use kernel::kernels::FixedCollectiveOp;
 use kernel::Dim;
 use language::batch::RowCountSource;
 use language::dsl::{self, Approximation, program, Extent, Tensor};
 use model_shared::dspark_draft::DsparkDraft;
-use op::{self, CommunicationGroup, ExpertGroup, GemmOutput, ExpertParallelGroup, RowsPerRank};
+use op::{self, CommunicationGroup, ExpertGroup, GemmOutput, ExpertParallelGroup, MessageRows, RowsPerRank};
 
 use super::attention::Msa2AttentionBlock;
 use super::batch::{has_rows, LOGITS_ROWS, REDISTRIBUTED_PREFIXES, SAMPLED_REQUESTS, SAMPLED_ROWS, SHARD_ROWS};
@@ -267,6 +268,16 @@ impl MinimaxM4 {
             Approximation::Undefined("stands for the rows of num_aux_layers different layers side by side; the recording gathers one layer that many times"))
     }
 
+    /// The all-to-all from vocabulary shards [L, V/tp] to requests [L/tp, V].
+    fn trade_logits(&self, logits: Tensor) -> Tensor {
+        // What a rank sends to one peer: that peer's rows of its own shard.
+        let to_one_peer = dsl::view_leading_rows(logits, SAMPLED_ROWS, "logits_to_one_peer");
+        let received = op::fixed_collective("batch_sharded_all_to_all", FixedCollectiveOp::AllToAll, &[to_one_peer], MessageRows::ThisBatch, self.deployment.group(), vec![])[0];
+        let vocabulary = logits.last_dim() * self.deployment.group().rank_count;
+        op::approximate_view("own_logits", received, vec![Extent::BatchRows(SAMPLED_ROWS), Extent::Fixed(vocabulary)], logits.dtype(),
+            Approximation::PriceOnly("the exchange before records what one rank sends; this is what it receives from all of them"))
+    }
+
     /// Final norm, LM head split by vocabulary, then batch-sharded sampling: an all-to-all turns [L, V/tp] into [L/tp, V], each rank
     /// samples, and the token ids are gathered.
     fn sample(&self, head: &OutputHead, stream: GroupStream) -> Tensor {
@@ -280,15 +291,7 @@ impl MinimaxM4 {
         };
         dsl::when(&has_rows(LOGITS_ROWS), || {
             let logits = op::gemm("lm_head", dsl::view_with_rows(rows, LOGITS_ROWS, "logits_input"), head.lm_head.transposed(), GemmOutput::New);
-            let sharded = if has_tensor_parallel { op::elementwise("batch_sharded_all_to_all", &[logits], vec![logits.last_dim()], DType::Bf16) } else { logits };
-            let vocab = Dim::param("vocab", deployment.model.vocab_size);
-            let own_shape = vec![Extent::BatchRows(SAMPLED_ROWS), Extent::Fixed(vocab)];
-            let own_logits = if has_tensor_parallel {
-                op::approximate_view("own_logits", sharded, own_shape, DType::Bf16,
-                    Approximation::Undefined("batch_sharded_all_to_all turns [logit rows, vocab / tp] into [logit rows / tp, vocab]; it is recorded as a copy of its own rows"))
-            } else {
-                op::reshape("own_logits", sharded, own_shape)
-            };
+            let own_logits = if has_tensor_parallel { self.trade_logits(logits) } else { logits };
             // One int64 token id: two 4-byte columns.
             let sampled = op::elementwise("batch_sharded_sample", &[own_logits], vec![Dim::lit(2)], DType::Fp32);
             if !has_tensor_parallel {

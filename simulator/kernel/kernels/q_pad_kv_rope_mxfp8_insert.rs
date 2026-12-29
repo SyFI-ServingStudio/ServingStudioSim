@@ -1,11 +1,11 @@
-//! DeepSeek V4.1 fused Q pad and MXFP8 sliding-window KV insert.
+//! Fused Q pad and MXFP8 sliding-window KV insert.
 //!
 //! One launch of the fork's `fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert`
 //! on the SM100 mega-attention path: the Q half copies the live heads and
 //! zero-pads them to `padded_heads` in the chunk-interleaved layout (no norm,
 //! no rotation; `padded_heads == 0` is the KV-only launch), and the KV half
 //! applies GPT-J RoPE, MXFP8-quantizes, and inserts each row into the 32-token
-//! SWA pages. Unlike `deepseek_v4_qnorm_rope_kv_insert`, whose rows mean Q
+//! SWA pages. Unlike `qnorm_rope_kv_insert`, whose rows mean Q
 //! RMSNorm plus Q RoPE, this kind carries no Q transform.
 //!
 //! The op picks its variant from `num_tokens`: the ReducedGrid kernel at
@@ -15,7 +15,7 @@
 //!
 //! `num_insert_tokens` (the slot-mapping length) equals `num_tokens` in
 //! production: the fork passes one slot per row (padding rows carry slot -1),
-//! and the V4 arch sets the two equal too. So it is derived in the payload
+//! and the op sets the two equal too. So it is derived in the payload
 //! rather than exposed as a cache axis.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
@@ -26,7 +26,7 @@ use crate::{KernelConfig, SweepCoords};
 
 /// The runner's supported live Q head counts per shard.
 const LIVE_HEADS: [u32; 5] = [8, 16, 32, 64, 128];
-/// Production SWA page (`DeepseekV4SWACache(block_size=32)`).
+/// Tokens per sliding-window page, the engine's only page size on this path.
 const BLOCK_SIZE: u32 = 32;
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]

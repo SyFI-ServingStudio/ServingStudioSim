@@ -14,6 +14,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
 from profiling.runners.comm._multinode import local_rank_count
 
 KIND = "sparse_mla_shard_q"
@@ -53,9 +54,9 @@ DOC = KernelDoc(
     ),
     default_metric="time_ms",
     method=(
-        "vLLM's own shard_q / unshard_out (barrier, push kernel, barrier) on a ShardQ workspace "
-        "in symmetric memory; N back-to-back calls timed with CUDA events on each GPU, the "
-        "slowest GPU kept."
+        "vLLM's own shard_q / unshard_out (barrier, push kernel, barrier) on a ShardQ workspace"
+        " in symmetric memory. "
+        + COLLECTIVE_METHOD
     ),
     caveats=(
         "The leading barrier also waits for the slowest peer to reach the exchange; measured "

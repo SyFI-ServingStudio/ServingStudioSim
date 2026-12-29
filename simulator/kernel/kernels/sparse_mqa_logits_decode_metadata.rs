@@ -16,7 +16,8 @@ use crate::kernels::sparse_mqa_logits_decode::{
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
-/// The check launch builds the 128-wide FP4 index-K cache.
+/// The runner's check launch builds an FP4 key cache of DeepGEMM's one head
+/// width for sparse logits (`kHeadDim`, 128); its size bounds the grid.
 const CHECK_HEAD_DIM: u32 = 128;
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]

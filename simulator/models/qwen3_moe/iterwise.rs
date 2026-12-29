@@ -16,7 +16,7 @@ use kernel::{BackendDefaults, BuildError, PerfApiBridge};
 use language::batch::RowCountSource;
 use language::compile::{CompiledProgram, LayerFolding};
 use language::dsl::{self, program, Approximation, Extent, Tensor};
-use model_shared::iterwise::{gqa_kv_cache_layout, one_batch_per_group, UnisonIterwiseModel};
+use model_shared::iterwise::{gqa_kv_cache_layout, one_batch_per_group, IdleRank, UnisonIterwiseModel};
 use model_shared::grouped_experts::ExpertKernels;
 use crate::experts::ExpertPlacement;
 use crate::model::{Deployment, Qwen3Moe};
@@ -64,6 +64,7 @@ pub fn build_fp8(model_name: String, model: &MoeModelCfg, parallel: &Qwen3MoeFp8
 }
 
 /// vLLM's fp8, without DP.
+/// Follows the vLLM fork at 4492fff9a, the commit pinned when it was written (2026-08-04).
 pub fn build_vllm_fp8(model_name: String, model: &MoeModelCfg, parallel: &Qwen3VllmMoeParallel, routing: &RoutingDistribution, bridge: &PerfApiBridge)
     -> Result<UnisonIterwiseModel, BuildError> {
     assert!(model.fp8, "the vLLM deployment needs fp8 weights");
@@ -179,7 +180,7 @@ fn build(model_name: String, model: &MoeModelCfg, parallel: &Parallel, routing: 
     Ok(UnisonIterwiseModel {
         name: model_name,
         forward,
-        batch_rule: Box::new(move |input| Ok(experts.with_expert_ranks(one_batch_per_group(input, attention_dp_groups)?))),
+        batch_rule: Box::new(move |input| Ok(experts.with_expert_ranks(one_batch_per_group(input, attention_dp_groups, IdleRank::DummyDecode)?))),
         kv_cache_layout: gqa_kv_cache_layout(model.num_layers, model.num_kv_heads.get(), model.head_dim.get(), model.kv_dtype, parallel.attn_tp_size),
         weight_layout: None,
         gpus_per_replica: parallel.ep_size,

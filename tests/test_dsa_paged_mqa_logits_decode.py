@@ -652,7 +652,7 @@ def test_deepgemm_adapter_and_callable_forwarding(next_n):
         metadata,
         128,
     )
-    assert kwargs == {"clean_logits": False}
+    assert kwargs == {}
 
 
 def test_spec5_public_runner_reaches_backend_loading(monkeypatch):

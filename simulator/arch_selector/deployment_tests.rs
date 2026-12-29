@@ -16,12 +16,14 @@ use crate::models::test_support::{
 };
 use crate::models::golden::Golden;
 use model_testing::layerwise::{compare_attention_side, compare_ffn_side};
+use model_testing::limits::StepLimits;
 use crate::arch_selector::build::{build_attn_model, build_ffn_model, build_iter_model, build_speculative_iter_model, builds_speculative_model};
 use crate::arch_selector::config::{AttnArchSel, FfnArchSel, IterArchSel};
 use contract::{
     ArchGroupInput, IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel, UnifiedArchInput,
 };
 use kernel::PerfApiBridge;
+use language::compile::trace::audit_launches;
 use crate::arch_selector::programs;
 
 #[derive(Deserialize)]
@@ -36,7 +38,17 @@ struct Deployment {
     arch: Map<String, Value>,
     /// Backend overrides by role, whose names start with the model's.
     backends: Option<HashMap<String, Vec<String>>>,
+    /// What the workers of its presets admit.
+    #[serde(default)]
+    worker_limits: WorkerLimits,
     presets: Vec<String>,
+}
+
+/// The largest value any run gives its worker; `None` when a run sets none.
+#[derive(Clone, Copy, Default, Deserialize)]
+struct WorkerLimits {
+    max_batch_tokens: Option<u32>,
+    pd_decode_rank_cap: Option<u32>,
 }
 
 fn listed() -> Listed {
@@ -98,17 +110,20 @@ impl Deployment {
 // ───────────────────────── batches ─────────────────────────
 
 /// One decode; several; decodes past the smallest captured graphs; prefills only; both, with a rank that has little to do and one that has
-/// nothing. Contexts stay below `longest`.
-fn batches(longest: u32) -> Vec<(&'static str, Vec<ArchGroupInput>)> {
-    let decodes = |count: u32, first: u32| contexts(count, first).into_iter().map(|context| context.min(longest - 1)).collect::<Vec<_>>();
-    let prefix = 3000.min(longest / 2);
-    vec![
-        ("one decode", vec![group(&[], &decodes(1, 4000))]),
-        ("decode", vec![group(&[], &decodes(8, 900))]),
-        ("many decodes", vec![group(&[], &decodes(100, 2000)), group(&[], &decodes(37, 700))]),
-        ("prefill", vec![group(&[(0, 1500), (prefix, 500)], &[])]),
-        ("mixed", vec![group(&[(prefix, 700), (0, 300)], &decodes(6, 1200)), group(&[], &decodes(3, 5000)), group(&[], &[])]),
-    ]
+/// nothing. Of each, what the deployment's `limits` admit.
+fn batches(limits: &StepLimits) -> Vec<(&'static str, Vec<ArchGroupInput>)> {
+    let wanted = [
+        ("one decode", vec![group(&[], &contexts(1, 4000))]),
+        ("decode", vec![group(&[], &contexts(8, 900))]),
+        ("many decodes", vec![group(&[], &contexts(100, 2000)), group(&[], &contexts(37, 700))]),
+        ("prefill", vec![group(&[(0, 1500), (3000, 500)], &[])]),
+        ("mixed", vec![group(&[(3000, 700), (0, 300)], &contexts(6, 1200)), group(&[], &contexts(3, 5000)), group(&[], &[])]),
+    ];
+    wanted.into_iter().map(|(batch, ranks)| {
+        let ranks: Vec<_> = ranks.iter().map(|rank| limits.fit(rank)).collect();
+        limits.assert_admit(batch, &ranks);
+        (batch, ranks)
+    }).collect()
 }
 
 /// The step of a deployment with one attention group names no source ranks.
@@ -143,20 +158,20 @@ fn check_steps<Step>(golden: &mut Golden, name: &str, steps: &[(&str, Step)], ac
     golden.check_answer(&format!("{name} check_input"), steps.iter().map(|(batch, step)| (batch.to_string(), Value::Bool(accepts(step)))).collect::<Map<_, _>>());
 }
 
-fn check_iterwise(golden: &mut Golden, name: &str, model: &dyn IterwiseUnifiedModel, longest: u32) {
+fn check_iterwise(golden: &mut Golden, name: &str, model: &dyn IterwiseUnifiedModel, limits: &StepLimits) {
     golden.check_answer(name, iterwise_answers(model));
     golden.check_no_other_kernels(name, &tree_from(model.cost_log_manifest()));
-    let steps: Vec<_> = batches(longest).into_iter().map(|(batch, groups)| (batch, step(model.num_attn_dp_groups(), &groups))).collect();
+    let steps: Vec<_> = batches(limits).into_iter().map(|(batch, groups)| (batch, step(model.num_attn_dp_groups(), &groups))).collect();
     check_steps(golden, name, &steps, |step| model.check_input(step).is_ok());
     for (batch, step) in steps.iter().filter(|(_, step)| model.check_input(step).is_ok()) {
         golden.check(&format!("{name} {batch}"), &Evaluated::iterwise(model, tree_from(model.cost_log_manifest()), step));
     }
 }
 
-fn check_speculative(golden: &mut Golden, name: &str, model: &dyn SpeculativeUnifiedModel, draft_tokens: u32) {
+fn check_speculative(golden: &mut Golden, name: &str, model: &dyn SpeculativeUnifiedModel, limits: &StepLimits) {
     golden.check_answer(name, speculative_answers(model));
     golden.check_no_other_kernels(name, &tree_from(model.cost_log_manifest()));
-    let steps: Vec<_> = batches(model.max_model_len()).into_iter().map(|(batch, groups)| (batch, speculative_step(model.num_attn_dp_groups(), &groups, draft_tokens + 1))).collect();
+    let steps: Vec<_> = batches(limits).into_iter().map(|(batch, groups)| (batch, speculative_step(model.num_attn_dp_groups(), &groups, limits.rows_per_decode))).collect();
     check_steps(golden, name, &steps, |step| model.check_input(step).is_ok());
     for (batch, step) in steps.iter().filter(|(_, step)| model.check_input(step).is_ok()) {
         let evaluated = Evaluated::new(tree_from(model.cost_log_manifest()), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(step, slots, scratch, inputs));
@@ -165,8 +180,8 @@ fn check_speculative(golden: &mut Golden, name: &str, model: &dyn SpeculativeUni
 }
 
 /// What a pipeline deployment asks beyond the iter-wise contract (`deployment::pp`).
-fn check_pipeline(golden: &mut Golden, name: &str, pipeline: &programs::UnisonPipeline, longest: u32) {
-    let steps: Vec<_> = batches(longest).into_iter().map(|(batch, groups)| (batch, step(pipeline.stages[0].num_attn_dp_groups(), &groups))).collect();
+fn check_pipeline(golden: &mut Golden, name: &str, pipeline: &programs::UnisonPipeline, limits: &StepLimits) {
+    let steps: Vec<_> = batches(limits).into_iter().map(|(batch, groups)| (batch, step(pipeline.stages[0].num_attn_dp_groups(), &groups))).collect();
     golden.check_answer(&format!("{name} pipeline"), json!({
         "kv_cache_layout": pipeline.kv_cache_layout,
         "kv_shares": format!("{:?}", pipeline.kv_shares),
@@ -183,20 +198,27 @@ fn visit(name: &str, listed: &Deployment, bridge: &PerfApiBridge, golden: Option
     let selector: IterArchSel = listed.selector();
     let (gpu, model_name) = (&listed.gpu, listed.model_name());
     let _overrides = bridge.with_backend_overrides("main", listed.backends.as_ref());
+    // An arch that is built for a budget runs on a worker with the same one (`deployment::ensure_step_budget`).
+    let budget = selector.max_batch_tokens().or(listed.worker_limits.max_batch_tokens);
     if builds_speculative_model(&selector) {
         let (model, draft_tokens) = build_speculative_iter_model(&selector, gpu, &model_name, bridge).unwrap_or_else(|error| panic!("{name}: {error:#}"));
         if let Some(golden) = golden {
-            check_speculative(golden, name, &*model, draft_tokens);
+            check_speculative(golden, name, &*model, &StepLimits::speculative(&*model, draft_tokens, budget, listed.worker_limits.pd_decode_rank_cap));
         }
         return;
     }
     let model = programs::iterwise(&selector, gpu, &model_name, bridge).unwrap_or_else(|error| panic!("{name}: {error:#}"));
     let Some(golden) = golden else { return };
-    let longest = selector.max_model_len().unwrap();
-    check_iterwise(golden, name, &*model, longest);
+    let limits = StepLimits { max_batch_tokens: budget, ..unbudgeted(selector.max_model_len().unwrap()) };
+    check_iterwise(golden, name, &*model, &limits);
     if is_pipeline(&selector) {
-        check_pipeline(golden, name, &programs::pipeline(&selector, gpu, &model_name, bridge).unwrap(), longest);
+        check_pipeline(golden, name, &programs::pipeline(&selector, gpu, &model_name, bridge).unwrap(), &limits);
     }
+}
+
+/// A worker that runs whole prompts and one row a decode.
+fn unbudgeted(max_model_len: u32) -> StepLimits {
+    StepLimits { max_batch_tokens: None, max_requests: None, max_model_len, rows_per_decode: 1, drafting_slots: 0 }
 }
 
 fn is_pipeline(selector: &IterArchSel) -> bool {
@@ -225,22 +247,31 @@ fn open_golden(tag: &str, name: &str) -> Golden {
     }
 }
 
+/// Holds the launches every slot states to its price, in what `run` evaluates of a deployment built with `bridge`.
+fn audited(name: &str, bridge: &PerfApiBridge, run: impl FnOnce()) {
+    let audit = audit_launches(bridge, run);
+    println!("AUDIT {name}: compared {}, by rule {}, without data {}", audit.compared, audit.by_rule, audit.without_data);
+    assert!(audit.mismatched.is_empty(), "{name}: the launches these slots state do not match their price: {:#?}", audit.mismatched);
+    assert!(audit.compared > 0, "{name}: no slot's launches were compared with its price");
+}
+
 /// Holds a deployment to the golden file.
 fn compare(golden: &mut Golden, name: &str, deployment: &Deployment) {
     match deployment.tag() {
         "qwen3_attn_tp" => {
             let build = |bridge: &PerfApiBridge| build_attn_model(&deployment.selector(), &deployment.gpu, "afd", bridge).unwrap();
             let bridge = bridge_for(golden, name, |bridge| drop(build(bridge)));
-            compare_attention_side(golden, name, &*build(&bridge));
+            let limits = unbudgeted(deployment.selector::<AttnArchSel>().max_model_len().unwrap());
+            audited(name, &bridge, || compare_attention_side(golden, name, &*build(&bridge), &limits));
         }
         "qwen3_ffn_moe" | "qwen3_fp8_ffn_moe" => {
             let build = |bridge: &PerfApiBridge| build_ffn_model(&deployment.selector(), &deployment.gpu, "afd", bridge).unwrap();
             let bridge = bridge_for(golden, name, |bridge| drop(build(bridge)));
-            compare_ffn_side(golden, name, &*build(&bridge));
+            audited(name, &bridge, || compare_ffn_side(golden, name, &*build(&bridge)));
         }
         _ => {
             let bridge = bridge_for(golden, name, |bridge| visit(name, deployment, bridge, None));
-            visit(name, deployment, &bridge, Some(golden));
+            audited(name, &bridge, || visit(name, deployment, &bridge, Some(golden)));
         }
     }
 }
@@ -251,21 +282,18 @@ fn compare_type(tag: &str) {
         if deployment.reads_an_unpublished_capture() {
             println!("note: {name}: not built, its capture is not published: {:?}", deployment.presets);
         } else {
-            let (_, audit) = language::compile::trace::audit_launches(|| compare(&mut golden, name, deployment));
-            println!("AUDIT {name}: compared {}, by rule {}, without data {}", audit.compared, audit.by_rule, audit.without_data);
-            assert!(audit.mismatched.is_empty(), "{name}: the launches these slots state do not match their price: {:#?}", audit.mismatched);
-            assert!(audit.compared > 0, "{name}: no slot's launches were compared with its price");
+            compare(&mut golden, name, deployment);
         }
     }
     golden.finish();
 }
 
-/// Archs no preset uses, with their model config. The Ergo one also runs the fused collectives, which no preset turns on.
+/// Archs no preset uses, with their model config and graph sizes that some batches fit and some do not. The Ergo one also runs the fused collectives, which no preset turns on.
 fn unlisted() -> [(&'static str, Value); 3] {
     [
-        ("model/config/deepseek_v41_flash.json", json!({ "type": "deepseek_v41_vllm_pp", "fp8": true, "max_model_len": 131072, "routing": "uniform", "pp_size": 4, "max_num_batched_tokens": 2048, "max_num_seqs": 64 })),
-        ("model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_pp", "routing": "uniform" })),
-        ("model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_tp_attn_ep_moe", "routing": "uniform", "fused_ag_min_rows": 0, "fused_rs_min_rows": 0 })),
+        ("model/config/deepseek_v41_flash.json", json!({ "type": "deepseek_v41_vllm_pp", "fp8": true, "max_model_len": 131072, "routing": "uniform", "pp_size": 4, "max_num_batched_tokens": 2048, "max_num_seqs": 64, "cudagraph_capture_sizes": [8, 64, 256] })),
+        ("model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_pp", "routing": "uniform", "prefill_cudagraph_capture_token_sizes": [512, 2048], "decode_cudagraph_capture_request_sizes": [8, 64] })),
+        ("model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_tp_attn_ep_moe", "routing": "uniform", "prefill_cudagraph_capture_token_sizes": [512, 2048], "decode_cudagraph_capture_request_sizes": [8, 64], "fused_ag_min_rows": 0, "fused_rs_min_rows": 0 })),
     ]
 }
 
@@ -275,7 +303,7 @@ fn without_a_preset() {
     for (model_config, params) in unlisted() {
         let mut arch = params.as_object().unwrap().clone();
         arch.insert("model_config".into(), local_file(&json!(model_config)));
-        let deployment = Deployment { gpu: "NVIDIA B200".into(), arch, backends: None, presets: Vec::new() };
+        let deployment = Deployment { gpu: "NVIDIA B200".into(), arch, backends: None, worker_limits: WorkerLimits::default(), presets: Vec::new() };
         let tag = deployment.tag();
         let mut golden = open_golden(tag, &format!("deployments/{tag}"));
         compare(&mut golden, tag, &deployment);
@@ -301,7 +329,7 @@ fn archs_refuse_options_they_do_not_model() {
         let mut arch = preset.arch.clone();
         arch.retain(|name, _| !["expert_popularity_file", "token_corpus_file"].contains(&name.as_str()));
         arch.insert("routing".into(), json!("uniform"));
-        let mut deployment = Deployment { gpu: preset.gpu.clone(), arch, backends: None, presets: Vec::new() };
+        let mut deployment = Deployment { gpu: preset.gpu.clone(), arch, backends: None, worker_limits: WorkerLimits::default(), presets: Vec::new() };
         let builds = |deployment: &Deployment| {
             let selector: IterArchSel = deployment.selector();
             if builds_speculative_model(&selector) {

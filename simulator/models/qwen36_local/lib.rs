@@ -1,5 +1,6 @@
 //! Qwen3.6-35B-A3B-FP8 on vLLM, one GPU: of every 4 layers, 3 are Gated DeltaNet (GDN) and 1 is output-gated GQA; every FFN is routed
 //! experts plus a shared expert with a sigmoid gate.
+//! Follows the vLLM fork at 0b8edfb56, the commit pinned when it was aligned (2026-08-19).
 //!
 //! Each norm and the residual addition before it are one kernel. Everything is eager, without padding.
 //!
@@ -11,7 +12,7 @@ pub mod config;
 use crate::config::{Qwen36LocalParallel, Qwen36ModelCfg, kv_cache_layout};
 use kernel::bridge::DType;
 use kernel::kernels::{
-    ElementwiseSpec, FlashinferAttnDecodeSpec, FlashinferAttnPrefillSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec,
+    EmbeddingRowGatherSpec, ElementwiseSpec, FlashinferAttnDecodeSpec, FlashinferAttnPrefillSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec,
     GdnChunkDeltaRuleSpec, GdnGatedRmsNormSpec, GdnPrefillPostConvSpec, GdnRecurrentDecodeSpec, KvCacheAppendSpec, MoeAlignBlockSizeSpec, MoeFinalizeRoutingSpec,
     MoeFusedTopkSpec, ResidualRmsNormSpec, RmsNormSpec, SingleGemmSpec, VllmFusedMoeSpec,
 };
@@ -22,7 +23,7 @@ use language::compile::{CompiledProgram, LayerFolding};
 use language::dsl::{self, program, Extent, Tensor};
 use model_shared::gqa_blocks::{paged_kv_cache, Linear};
 use model_shared::iterwise::{single_group, UnisonIterwiseModel};
-use op::{self, AttentionHeads, ExpertLoad, FusedMoeLaunch, GdnHeads, GdnState, ShortConvWeight};
+use op::{self, AttentionHeads, ExpertLoad, FusedMoeLaunch, GdnHeads, GdnState, RowGatherTable, ShortConvWeight};
 
 const ROWS: RowCountSource = RowCountSource::Tokens;
 /// The expert weights have one scale per 128×128 block.
@@ -68,6 +69,7 @@ fn backend_defaults() -> BackendDefaults {
         .kind::<FlashinferAttnPrefillSpec>(&["fa2", "fa3"])
         .kind::<FlashinferAttnDecodeSpec>(&["fa2", "fa3"])
         .kind::<KvCacheAppendSpec>(&["vllm_cuda"])
+        .kind::<EmbeddingRowGatherSpec>(&["torch"])
         .kind::<MoeFusedTopkSpec>(&["vllm_cuda"])
         .kind::<MoeAlignBlockSizeSpec>(&["vllm_cuda"])
         .kind::<VllmFusedMoeSpec>(&["vllm_triton"])
@@ -77,9 +79,7 @@ fn backend_defaults() -> BackendDefaults {
 }
 
 struct Qwen36 {
-    hidden: Dim,
-    activation: DType,
-    embedding: Tensor,
+    embedding: RowGatherTable,
     layers: Vec<Layer>,
     final_norm: Tensor,
     lm_head: Linear,
@@ -279,7 +279,9 @@ impl MoeBlock {
         let output = self.shared_down.forward("moe.shared.down", activated);
         let gate = self.shared_gate.forward("moe.shared_gate", normed);
         let gate = op::elementwise("moe.shared_gate_sigmoid", &[gate], vec![1.into()], dtype);
-        op::elementwise("moe.apply_shared_gate", &[output, gate], vec![normed.last_dim()], dtype)
+        // Priced by the one copy it writes.
+        let row_bytes = normed.last_dim() * dtype.size_bytes();
+        op::elementwise_with_bytes("moe.apply_shared_gate", &[output, gate], ROWS, row_bytes.clone(), row_bytes, normed.last_dim(), dtype)
     }
 }
 
@@ -287,9 +289,11 @@ impl Qwen36 {
     fn new(model: &Qwen36ModelCfg, expert_ppm: &[u32]) -> Self {
         let norm = |name: String| dsl::parameter(&name, vec![model.hidden.clone()], model.activation_dtype);
         Qwen36 {
-            hidden: model.hidden.clone(),
-            activation: model.activation_dtype,
-            embedding: dsl::parameter("embedding.weight", vec![model.vocab_size.clone(), model.hidden.clone()], model.activation_dtype),
+            embedding: RowGatherTable {
+                table: dsl::parameter("embedding.weight", vec![model.vocab_size.clone(), model.hidden.clone()], model.activation_dtype),
+                heads: 1,
+                residency: "device".to_string(),
+            },
             layers: (0..model.num_layers).map(|layer| Layer {
                 input_norm: norm(format!("layers.{layer}.input_norm.weight")),
                 mixer: if layer % 4 == 3 { Mixer::Gqa(GatedAttention::new(layer, model)) } else { Mixer::Gdn(GatedDeltaNet::new(layer, model)) },
@@ -303,10 +307,8 @@ impl Qwen36 {
 
     #[program("forward")]
     fn forward(&self) {
-        let hidden_bytes = self.hidden.clone() * self.activation.size_bytes();
-        // Token ids are int64, declared as two Fp32 columns; the embedding counts them as 8 bytes.
-        let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(ROWS), Extent::Fixed(Dim::lit(2))], DType::Fp32, false);
-        let embedded = op::elementwise_with_bytes("embedding", &[token_ids, self.embedding], ROWS, hidden_bytes.clone() + 8, hidden_bytes, self.hidden.clone(), self.activation);
+        let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(ROWS), Extent::Fixed(Dim::lit(1))], DType::Fp32, false);
+        let embedded = op::embedding_row_gather("embedding", token_ids, &self.embedding);
         // Each norm also adds a sublayer's output. The first layer has no previous sublayer but is modeled with the same kernel.
         let (mut residual, mut output) = (embedded, embedded);
         for (index, layer) in self.layers.iter().enumerate() {

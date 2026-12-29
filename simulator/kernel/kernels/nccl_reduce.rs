@@ -8,7 +8,7 @@
 //! Same shape as `nccl_broadcast`: size-keyed (bf16 profiling dtype, the sum
 //! in bf16), static config `(num_gpus, fabric)`, one runtime axis (the
 //! buffer's bytes) cached with `Cache1DLinear` over the same 1 KiB .. 8 GiB
-//! half-octave ladder; past 8 GiB the last segment extends linearly.
+//! half-octave ladder.
 
 use common::Fabric;
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};

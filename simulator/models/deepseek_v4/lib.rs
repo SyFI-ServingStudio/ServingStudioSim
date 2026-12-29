@@ -1,4 +1,5 @@
 //! DeepSeek-V4-Flash (vLLM, DP attention + EP experts).
+//! Follows the vLLM fork at 8288e1e49, the commit pinned when it was written (2026-08-25); its capture records none.
 //!
 //! It shares op signatures with V4.1 but not the model: V4's cache is fp8_ds_mla and each kernel does one thing (quantize, norm, RoPE,
 //! cache write and attention launch separately), and its experts run as separate Marlin MoE kernels. V4.1 runs other, fused kernels.

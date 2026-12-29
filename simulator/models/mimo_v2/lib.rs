@@ -1,4 +1,5 @@
 //! MiMo-V2's fp8 deployment on vLLM (TP = EP): global and sliding-window layers, with a dense MLP or an MoE that has only routed experts.
+//! Follows the vLLM fork of its captures, 892da082.
 //!
 //! Each sublayer's output is summed over the TP group, added to the residual and normalized for the next sublayer: one launch while the
 //! rows fit the fused kernel's limit, separate launches above it (vLLM's `allreduce_rms` pass). The embedding ends in the same boundary,
@@ -16,7 +17,7 @@ use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{
     AllReduceResidualRmsNormSpec, AllReduceSpec, ElementwiseSpec, Fa4VarlenAttentionSpec, Fp8PerTokenGroupQuantSpec, GemmFp32OutputSpec, KvCacheAppendSpec,
-    Nvfp4FusedMoeSpec, SingleGemmSpec,
+    Nvfp4FusedMoeSpec, SiluAndMulSpec, SingleGemmSpec,
 };
 use kernel::{BackendDefaults, BuildError, Dim, PerfApiBridge};
 use language::batch::RowCountSource;
@@ -33,6 +34,7 @@ const FUSED_ALL_REDUCE_NORM_BACKENDS: &[&str] = &["flashinfer_mnnvl"];
 fn backend_defaults() -> BackendDefaults {
     BackendDefaults::new()
         .kind::<ElementwiseSpec>(&["triton"])
+        .kind::<SiluAndMulSpec>(&["vllm_inductor"])
         .kind::<Fp8PerTokenGroupQuantSpec>(&["vllm_cuda"])
         .kind_with_dtype::<SingleGemmSpec>(DType::Fp8E4m3, &["deepgemm"])
         .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["torch_linear_vllm"])
@@ -89,7 +91,7 @@ impl MlpBlock {
     fn forward(&self, hidden: Tensor) -> Tensor {
         let quantize = |name: &str, input: Tensor| op::fp8_quant_with_scale_layout(name, input, 128, "ue8m0_packed_int32", BlockScaleLayout::PackedUe8m0);
         let gate_up = op::gemm("ffn.gate_up", quantize("ffn.gate_up_input_quant", hidden), self.gate_up.transposed(), GemmOutput::New);
-        let activated = op::clamped_swiglu_by_bytes("ffn.act_and_mul", gate_up, self.intermediate.clone(), None);
+        let activated = op::silu_and_mul("ffn.act_and_mul", gate_up, self.intermediate.clone());
         op::gemm("ffn.down", quantize("ffn.down_input_quant", activated), self.down.transposed(), GemmOutput::New)
     }
 }

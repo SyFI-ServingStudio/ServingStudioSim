@@ -1,16 +1,13 @@
 //! GEMM (BF16 or FP32 inputs) whose production callable materializes an FP32 output.
 //!
 //! Backends: `torch_cublas` is `torch.mm(..., out_dtype=fp32)` alone;
-//! `sglang_router_auto` and `vllm_ll_bf16_auto` time a framework's whole
-//! router dispatch, which switches kernels with `m` inside one call.
+//! `sglang_router_auto`, `vllm_ll_bf16_auto` and `vllm_gate_linear` time a
+//! framework's whole router dispatch, which switches kernels with `m` inside
+//! one call.
 //!
-//! Coverage gap: vLLM's `GateLinear` runs the cute-DSL `ll_bf16_gemm` tier for
-//! m <= 16 and falls through to `torch.mm(..., out_dtype=fp32)` only above it.
-//! No backend profiles that tier yet, so `torch_cublas` rows at m <= 16 are the
-//! cuBLAS/nvjet time, not the production one. (The alignment fork's
-//! `_linear_with_fp32_out` switches to cuBLAS at m > 64, while `GateLinear`
-//! switches at m > 16, so `vllm_ll_bf16_auto` rows do not stand in for
-//! `GateLinear`.)
+//! vLLM's `GateLinear` runs the cute-DSL `ll_bf16_gemm` for m <= 16 and
+//! `torch.mm(..., out_dtype=fp32)` above it: `vllm_gate_linear`. The alignment
+//! fork's `_linear_with_fp32_out` switches at m > 64: `vllm_ll_bf16_auto`.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
@@ -40,6 +37,9 @@ pub struct GemmFp32OutputSpec;
 /// `ll_bf16` at m <= 64, cuBLAS `torch.mm(out_dtype=fp32)` above.
 const VLLM_LL_BF16_AUTO: &str = "vllm_ll_bf16_auto";
 
+/// vLLM's `GateLinear`: cute-DSL `ll_bf16` at m <= 16, cuBLAS above.
+const VLLM_GATE_LINEAR: &str = "vllm_gate_linear";
+
 /// `m` points added for `vllm_ll_bf16_auto`. The call switches kernels at
 /// three points: m = 1 runs a separate `ll_bf16` instance that prefetches
 /// weights under PDL (`ll_bf16_gemm_c1_pdl_kernel`); `ll_bf16` runs dot-product
@@ -62,17 +62,30 @@ impl KernelSpec for GemmFp32OutputSpec {
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         let mut m = Axis::chain([Axis::pow2(0, 4), Axis::token_axis()]);
-        // Only the ll_bf16 dispatch has the in-call switches; keeping its extra
-        // points off the other backends avoids resampling their existing rows.
+        // `sglang_router_auto` switches inside the call too (B200: 2.8 us at
+        // m = 4, 5.5 at 8), but both sides of its switch are not measured, so
+        // m = 5..7 interpolate across it.
         if config.backends.contains(&VLLM_LL_BF16_AUTO) {
             m = Axis::chain([m, ll_bf16_m_points()]);
-            m.sort_by(f64::total_cmp);
         }
+        // The same `ll_bf16` switches (m = 3 and 5, see above), and the first
+        // m that cuBLAS runs.
+        if config.backends.contains(&VLLM_GATE_LINEAR) {
+            m = Axis::chain([m, Axis::values([3, 5, 17])]);
+        }
+        m.sort_by(f64::total_cmp);
         SweepGrid::new(vec![m])
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    /// Activation in and fp32 product out.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(config.k.get() * config.input_dtype.size_bytes() + config.n.get() * 4)
+        })
     }
 
     fn enumerate(

@@ -29,7 +29,8 @@ pools:
           # The trace's largest request is 131,071 tokens of context, which is
           # what this limit is sized to admit.
           max_model_len: 131072
-          routing: uniform
+          routing: popularity
+          expert_popularity_file: hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm52_nvfp4/vllm/diverse_100/capture/20260830/popularity.json
           mtp_mode: "off"
         worker:
           type: hp_unified

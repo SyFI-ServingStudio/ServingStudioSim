@@ -89,15 +89,17 @@ def test_importing_kernel_module_does_not_eager_import_runner():
     assert completed.stdout.strip() == "False"
 
 
-def test_wide_offset_selection_covers_boundaries_and_rounded_fan_spans():
+def test_wide_offset_selection_covers_boundaries_and_partial_chunk_spans():
     from profiling.runners.elementwise import triton as runner
 
     assert not runner._requires_int64_offsets(INT32_MAX, INT32_MAX)
     assert runner._requires_int64_offsets(INT32_MAX + 1, INT32_MAX + 1)
     assert not runner._requires_int64_offsets(1_800_000_000, 1_000_000_000)
-    # Both nominal sizes fit signed int32, but fan-in rounds 1.5 to two and
-    # launches a 2.4 GB input span.
-    assert runner._rounded_fan_in(1_800_000_000, 1_200_000_000) == 2
+    # Both sizes fit signed int32, but the offsets of the partial second chunk
+    # run to 2.4 GB.
+    assert runner._fan_in(1_800_000_000, 1_200_000_000) == 2
+    assert runner._fan_in(1000, 4000) == 1
+    assert runner._fan_in(0, 4000) == 0
     assert runner._requires_int64_offsets(1_800_000_000, 1_200_000_000)
     assert not runner._requires_int64_offsets(0, INT32_MAX)
     assert runner._requires_int64_offsets(0, INT32_MAX + 1)
@@ -155,7 +157,7 @@ def test_profile_passes_offset_width_to_triton_launch(
 
     metrics = runner.profile_elementwise(input_size, output_size)
 
-    assert len(allocations) == 2
+    assert [size for size, _ in allocations] == [output_size, input_size or 1]
     assert len(launches) == 2
     assert all(launch[2]["USE_INT64"] is expected_use_int64 for launch in launches)
     assert metrics.time_ms == 1.0

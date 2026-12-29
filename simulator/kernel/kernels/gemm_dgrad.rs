@@ -77,7 +77,7 @@ mod tests {
     fn sweep_grid_has_expected_points() {
         let grid = GemmDgradSpec::sweep_grid(&config());
         assert_eq!(grid.axes().len(), 1);
-        assert_eq!(grid.axes()[0].len(), 63);
+        assert_eq!(grid.axes()[0].len(), 67);
     }
 
     /// These payload fields are the contract with the Python `GemmDgradArgs`.

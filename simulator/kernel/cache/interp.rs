@@ -79,6 +79,13 @@ impl Metrics4 {
         }
     }
 
+    fn at_least(&mut self, floor: Metrics4) {
+        self.time_ms = self.time_ms.max(floor.time_ms);
+        self.flops = self.flops.max(floor.flops);
+        self.bytes = self.bytes.max(floor.bytes);
+        self.energy_j = self.energy_j.max(floor.energy_j);
+    }
+
     pub fn scale(&mut self, factor: f32) {
         self.time_ms *= factor;
         self.flops *= factor;
@@ -97,6 +104,59 @@ impl Metrics4 {
             energy_j: self.energy_j.max(0.0),
         }
     }
+}
+
+/// A cell that lacks corners, blended with each missing one taken from a face
+/// of the cell it is the only missing corner of: the sum of its two neighbours
+/// there less the corner facing it, which reads that face on the plane through
+/// its three measured points (the mean, when several faces will do). `corners`
+/// holds each corner's metrics and weight, the bits of its index telling the
+/// side it lies on along each axis. `None` when a missing corner has no such
+/// face. Also returns whether the query is nearer to a missing corner than the
+/// three points reach; the plane may fall under all measured corners there, so
+/// the answer is never below the smallest.
+pub(crate) fn blend_with_missing<const N: usize>(corners: &[(Option<Metrics4>, f32); N]) -> Option<(Metrics4, bool)> {
+    let read = |corner: usize| corners[corner].0.filter(|_| corners[corner].1 > f32::EPSILON);
+    let bits: Vec<usize> = (0..N.trailing_zeros()).map(|axis| 1 << axis).collect();
+    let mut blended = Metrics4::ZERO;
+    let mut past = false;
+    let mut floor: Option<Metrics4> = None;
+    for (corner, &(cell, weight)) in corners.iter().enumerate() {
+        if weight <= f32::EPSILON {
+            continue;
+        }
+        if let Some(cell) = cell {
+            blended.add_scaled(cell, weight);
+            floor = Some(floor.map_or(cell, |floor| Metrics4 {
+                time_ms: floor.time_ms.min(cell.time_ms),
+                flops: floor.flops.min(cell.flops),
+                bytes: floor.bytes.min(cell.bytes),
+                energy_j: floor.energy_j.min(cell.energy_j),
+            }));
+            continue;
+        }
+        let mut filled = Metrics4::ZERO;
+        let mut faces = 0.0;
+        for (index, &p) in bits.iter().enumerate() {
+            for &q in &bits[index + 1..] {
+                let facing = corner ^ p ^ q;
+                let (Some(along_p), Some(along_q), Some(opposite)) = (read(corner ^ p), read(corner ^ q), read(facing)) else {
+                    continue;
+                };
+                filled.add_scaled(along_p, 1.0);
+                filled.add_scaled(along_q, 1.0);
+                filled.add_scaled(opposite, -1.0);
+                faces += 1.0;
+                past |= weight > corners[facing].1 + 1e-5;
+            }
+        }
+        if faces == 0.0 {
+            return None;
+        }
+        blended.add_scaled(filled, weight / faces);
+    }
+    blended.at_least(floor?);
+    Some((blended, past))
 }
 
 /// The per-leaf coverage signal, packed into a `u8` — one bit per coverage

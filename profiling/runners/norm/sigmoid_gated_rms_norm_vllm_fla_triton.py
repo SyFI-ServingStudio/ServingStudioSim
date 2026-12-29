@@ -72,7 +72,7 @@ def profile_sigmoid_gated_rms_norm_vllm_fla_triton(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     seconds = time_ms / 1000.0
     flops = 6 * m * hidden + 2 * m

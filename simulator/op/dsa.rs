@@ -416,8 +416,6 @@ pub struct KpoolIndexer {
     /// Rows per decode request in this iteration: 1 in plain decode, 1 + draft tokens under verify. Set by the deployment, in the kernel
     /// config.
     pub verify_width: u32,
-    /// Which decode top-k rows are read: the scores they were measured on (`context_mode` of the L1 config).
-    pub topk_context_mode: &'static str,
     /// Set when the engine selects the rows of at most 64 with cooperative top-k: its candidate backends. It applies only when the
     /// long-row kernel is one on the engine's auto chain and the GPU supports it.
     pub cooperative_topk: Option<&'static [&'static str]>,
@@ -772,7 +770,7 @@ pub fn persistent_topk_decode(name: &str, logits: Tensor, indexer: &KpoolIndexer
             logits_row_stride: max_model_len,
             logits_dtype: dsl::tensor_info(logits).dtype,
             index_dtype: "int32".into(),
-            context_mode: indexer.topk_context_mode.into(),
+            context_mode: "uniform_random".into(),
         },
         tokens_per_pool: indexer.tokens_per_pool,
         index_topk: indexer.index_topk,
@@ -1344,7 +1342,7 @@ mod tests {
                     logits_row_stride: 8192.into(),
                     logits_dtype: DType::Fp32,
                     index_dtype: "int32".into(),
-                    context_mode: "uniform_measured".into(),
+                    context_mode: "uniform_random".into(),
                 },
                 tokens_per_pool: 4,
                 index_topk: 2048,

@@ -16,7 +16,7 @@ task-list launch, matches no existing reduction kind.
 Key: one request's causal-tail chunk (as ``mqa_logits_prefill_chunk``) and
 the block size: 8 or 16 keys (DeepInfer's wrapper), or 4 (the same TileLang
 kernel called directly: a 4:1-compressed index scored per 16-token block, the
-MiniMax-M4 MSA2 indexer's eq. 5 block score).
+block score of a sparse-attention indexer).
 """
 
 from __future__ import annotations
@@ -41,7 +41,8 @@ KIND = "candidate_block_max"
 class CandidateBlockMaxArgs(KernelArgs):
     num_queries: int = arg(unit="tokens", doc="Logits rows of the chunk.")
     context_len: int = arg(
-        unit="tokens", doc="Context of the request, the rows included; the rows are its last tokens."
+        unit="tokens",
+        doc="Context of the request, the rows included; the rows are its last tokens.",
     )
     compress_ratio: int = arg(unit="tokens", doc="Context tokens per compressed index key.")
     block_size: int = arg(unit="tokens", doc="Keys per scored block.")
@@ -60,7 +61,8 @@ DOC = KernelDoc(
     subcategory="DSA",
     formula=("bytes = 2 · P + 2 · P / block_size + 8 · num_queries, P = valid logits",),
     default_metric="time_ms",
-    method=CUPTI_METHOD + " Both launches count. Checked against DeepInfer's candidate_block_max_ref first.",
+    method=CUPTI_METHOD
+    + " Both launches count. Checked against DeepInfer's candidate_block_max_ref first.",
 )
 
 

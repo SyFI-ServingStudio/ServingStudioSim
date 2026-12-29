@@ -210,12 +210,18 @@ IMAGES = {
             ("msa2_env",),
             inputs=("profiling/container/requirements/msa2.txt",),
         ),
+        Image(
+            "vllm-deepgemm",
+            "profiling/container/vllm_deepgemm.Dockerfile",
+            ("vllm_deepgemm_e1f418c2_env",),
+            python="/usr/bin/python3",
+        ),
     )
 }
 
 
 # A derived image is a built image with a few installed files patched
-# (profiling/container/<name>/ holds its Dockerfile and patches). It serves an
+# (`build` is the directory with its Dockerfile, build.sh and patches). It serves an
 # env of its own, inherits the base image's manifest (envs, inputs) and is
 # identified by the digests of the files it replaces, which an in-image worker
 # checks before it runs (`exec/env.py`).
@@ -302,12 +308,12 @@ def _require_pinned_checkouts(image: Image, root: Path) -> None:
 
 
 def _image_exists(tag: str) -> bool:
-    return (
-        subprocess.run(
-            ["docker", "image", "inspect", tag], capture_output=True, check=False
-        ).returncode
-        == 0
+    found = subprocess.run(
+        ["docker", "image", "inspect", tag], capture_output=True, text=True, check=False
     )
+    if found.returncode and "no such image" not in found.stderr.lower():
+        raise RuntimeError(f"docker image inspect {tag} failed: {found.stderr.strip()}")
+    return found.returncode == 0
 
 
 def build_plan(name: str, root: Path = REPO_ROOT) -> tuple[str, dict[str, str]]:

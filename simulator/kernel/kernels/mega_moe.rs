@@ -20,15 +20,15 @@
 //! - `n_min`, the fewest rows any rank enters with. Each rank's launch is
 //!   its own template instance: the host picks `BLOCK_M` (and the
 //!   decode-shaped variant, evict-first weight loads, for `BLOCK_M <= 64`)
-//!   from that rank's entered rows (`get_block_m_for_nvfp4_mega_moe`; EP8
-//!   GLM: 16 up to 32 rows, 32 at 64, 64 at 128, 128 at 256, 192 at 768),
+//!   from that rank's entered rows (`get_block_m_for_nvfp4_mega_moe`; at
+//!   EP8: 16 up to 32 rows, 32 at 64, 64 at 128, 128 at 256, 192 at 768),
 //!   and the rank tiles every expert's *received* rows (about
 //!   `T x top_k / ep`, independent of its own count) in `BLOCK_M` blocks
 //!   (`sm100_nvfp4_mega_moe.cuh`: `ceil_div(..., BLOCK_M)` per expert). The
 //!   ranks meet at NVLink barriers before the pull and after the workspace
 //!   clean, and the combine needs every rank's expert outputs, so a lightly
 //!   loaded rank tiling a large `T` in 16-row blocks sets the launch time.
-//!   EP8 GLM, `n_max = 4096`, `T ~ 16.4k`: 0.57 ms spread; one rank at 0, 1
+//!   EP8, `n_max = 4096`, `T ~ 16.4k`: 0.57 ms spread; one rank at 0, 1
 //!   or 8 rows 1.23-1.27 ms; at 64 rows 0.75-0.80; at 256 or more within
 //!   10% of spread (Slurm 25827).
 //!
@@ -213,8 +213,7 @@ fn spread_share(ep_size: u32, num_tokens: u32, group_tokens: u32) -> u32 {
 ///
 /// - `n_min <= m`: `u = ln(1 + n_min) / ln(1 + m)`, so 0 is an idle rank and 1
 ///   the spread split. Log-scaled because a rank's `BLOCK_M` steps with its
-///   own row count (16 up to 32 rows, 32 at 64, 64 at 128, 128 at 256 on EP8
-///   GLM), not in proportion to the share;
+///   own row count (16 up to 32 rows, 32 at 64, 64 at 128, 128 at 256 at EP8), not in proportion to the share;
 /// - `n_min > m` (rows entered but not routed, a CUDA-graph step or an idle
 ///   rank's dummy batch): `u = 1 + (n_min - m) / (n_max - m)`, so 2 is every
 ///   rank entering `n_max` rows.
@@ -511,18 +510,14 @@ pub struct MegaMoeSpec;
 
 /// Small-batch head of the token axis, below `Axis::token_axis`'s 32.
 const SMALL_TOKENS: [u32; 5] = [1, 2, 4, 8, 16];
-/// Points past `Axis::token_axis`'s 65536, for deployments whose per-rank
-/// budget exceeds it.
-const LARGE_TOKENS: [u32; 2] = [98304, 131072];
 
 /// The generic per-rank token axis, cut after the first point at or above
 /// `max_tokens_per_rank` so the deployment's largest batch interpolates.
 pub(crate) fn token_points(max_tokens_per_rank: u32) -> Vec<f64> {
-    cut_at_capacity(
+    Axis::through(
         Axis::chain([
             Axis::values(SMALL_TOKENS),
             Axis::token_axis(),
-            Axis::values(LARGE_TOKENS),
         ]),
         max_tokens_per_rank,
     )
@@ -537,15 +532,7 @@ const MEGA_TOKENS: [u32; 25] = [
 ];
 
 fn mega_token_points(max_tokens_per_rank: u32) -> Vec<f64> {
-    cut_at_capacity(Axis::values(MEGA_TOKENS), max_tokens_per_rank)
-}
-
-fn cut_at_capacity(full: Vec<f64>, max_tokens_per_rank: u32) -> Vec<f64> {
-    let cut = full
-        .iter()
-        .position(|&tokens| tokens >= f64::from(max_tokens_per_rank))
-        .map_or(full.len(), |index| index + 1);
-    full[..cut].to_vec()
+    Axis::through(Axis::values(MEGA_TOKENS), max_tokens_per_rank)
 }
 
 impl KernelSpec for MegaMoeSpec {
@@ -754,7 +741,7 @@ mod tests {
     use super::*;
     use serde_json::Value;
 
-    fn dsv41_flash_ep4(max_tokens_per_rank: u32) -> MegaMoeKernelConfig {
+    fn ep4_config(max_tokens_per_rank: u32) -> MegaMoeKernelConfig {
         MegaMoeKernelConfig {
             backends: vec!["deepgemm_sm100"],
             gpu_name: "NVIDIA B200".to_string(),
@@ -782,7 +769,7 @@ mod tests {
     /// effect), and every Python arg must be emitted under its own name.
     #[test]
     fn enumerate_emits_python_args_without_capacity() {
-        let config = dsv41_flash_ep4(5760);
+        let config = ep4_config(5760);
         let payloads = MegaMoeSpec::enumerate(
             &config,
             &SweepGrid::new(vec![Axis::values([140]), Axis::values([1]), Axis::values([1])]),
@@ -829,7 +816,7 @@ mod tests {
         assert_eq!(points.last(), Some(&5888.0));
         assert!(points.iter().filter(|&&p| p >= 5760.0).count() == 1);
         assert_eq!(token_points(65536).last(), Some(&65536.0));
-        assert_eq!(token_points(1_000_000).last(), Some(&131072.0));
+        assert_eq!(token_points(1_000_000).last(), Some(&1_048_576.0));
         assert!(token_points(1_000_000).len() <= 500);
     }
 
@@ -838,7 +825,7 @@ mod tests {
     /// total from rank 0 at `n_max`.
     #[test]
     fn skewed_cells_carry_their_split_and_group_histogram() {
-        let config = dsv41_flash_ep4(5760);
+        let config = ep4_config(5760);
         let payloads = MegaMoeSpec::enumerate(
             &config,
             &SweepGrid::new(vec![Axis::values([1024]), vec![0.0, 0.25, 1.0], vec![1.0]]),
@@ -869,7 +856,7 @@ mod tests {
     #[test]
     fn skewed_cells_draw_from_the_skew_demand() {
         let grid = SweepGrid::new(vec![Axis::values([1024]), vec![0.0, 0.25, 1.0], vec![1.0]]);
-        let own = dsv41_flash_ep4(5760);
+        let own = ep4_config(5760);
         let mut hot = vec![1.0f32; 384];
         hot[..8].iter_mut().for_each(|ratio| *ratio = 50.0);
         let mut folded = own.clone();
@@ -896,7 +883,7 @@ mod tests {
     /// rounding to whole rows).
     #[test]
     fn rank_counts_project_onto_the_cell_axes() {
-        let config = dsv41_flash_ep4(5760);
+        let config = ep4_config(5760);
         let coords = |input: MegaMoeKernelInput| MegaMoeSpec::cache_coords(&config, &input).to_vec();
         assert_eq!(coords(MegaMoeKernelInput::from_ranks([64; 4])), [64.0, 1.0, 1.0]);
         assert_eq!(coords(MegaMoeKernelInput::uniform(64)), [64.0, 1.0, 1.0]);
@@ -944,7 +931,7 @@ mod tests {
     #[test]
     fn a_full_group_with_one_idle_rank_sits_on_a_grid_point() {
         for ep in [4u32, 8, 64] {
-            let mut config = dsv41_flash_ep4(5760);
+            let mut config = ep4_config(5760);
             config.ep_size = ep;
             let mut ranks = vec![512; ep as usize];
             ranks[1] = 0;
@@ -999,7 +986,7 @@ mod tests {
     #[test]
     fn grid_stays_under_the_design_ceiling() {
         for ep in [4, 8] {
-            let mut config = dsv41_flash_ep4(8192);
+            let mut config = ep4_config(8192);
             config.ep_size = ep;
             config.profiled_ep_size = ep;
             let grid = SweepGrid::new(vec![
@@ -1019,7 +1006,7 @@ mod tests {
     /// A one-GPU group has no peers: only its equal-split line is profiled.
     #[test]
     fn single_rank_groups_profile_only_the_equal_split() {
-        let mut config = dsv41_flash_ep4(4096);
+        let mut config = ep4_config(4096);
         config.ep_size = 1;
         config.profiled_ep_size = 1;
         config.num_experts = 416;
@@ -1030,7 +1017,7 @@ mod tests {
     }
 
     fn m4_ep64_r64(max_tokens_per_rank: u32) -> MegaMoeKernelConfig {
-        let mut config = dsv41_flash_ep4(max_tokens_per_rank);
+        let mut config = ep4_config(max_tokens_per_rank);
         config.ep_size = 64;
         config.profiled_ep_size = profiled_ep_size(64);
         config.hidden_size = 7168.into();
@@ -1184,7 +1171,7 @@ mod tests {
 
     #[test]
     fn config_rejects_slots_the_placement_does_not_make() {
-        let mut config = dsv41_flash_ep4(4096);
+        let mut config = ep4_config(4096);
         config.placement = SlotPlacement::Contiguous;
         assert!(MegaMoeSpec::validate_config(&config).is_err());
         config.num_experts = 384;
@@ -1193,7 +1180,7 @@ mod tests {
 
     #[test]
     fn config_rejects_experts_not_divisible_by_group() {
-        let mut config = dsv41_flash_ep4(4096);
+        let mut config = ep4_config(4096);
         config.num_experts = 414;
         assert!(MegaMoeSpec::validate_config(&config).is_err());
     }
@@ -1211,7 +1198,7 @@ mod tests {
         use crate::cache::BackendCache;
         use crate::cache::interp::CoverageFlags;
 
-        let config = dsv41_flash_ep4(8192);
+        let config = ep4_config(8192);
         let grid = MegaMoeSpec::sweep_grid(&config);
         assert_eq!(grid.axes()[0].last(), Some(&8192.0));
         let mask = MegaMoeSpec::infeasible_mask(&config, &grid);

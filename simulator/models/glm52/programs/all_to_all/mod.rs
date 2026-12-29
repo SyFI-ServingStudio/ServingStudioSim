@@ -146,8 +146,7 @@ impl Glm52AllToAll {
                 // The shared experts run after the routed ones.
                 self.each_rank(|rank| {
                     let shared = shared_experts.forward(normed[rank]);
-                    dsl::omitted_launch("moe.add_shared", &[combined, shared], crate::layers::ffn::SHARED_EXPERTS_NOT_ADDED);
-                    dsl::view_with_rows(combined, RowCountSource::Tokens, "moe.output_rows")
+                    op::add("moe.add_shared", shared, dsl::view_with_rows(combined, RowCountSource::Tokens, "moe.output_rows"))
                 })
             }
         };
@@ -252,7 +251,6 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmDsaMoePara
         max_model_len: model.max_context.get(),
         verify_width: 1,
         linear_dtype,
-        decode_topk_measured: false,
         kernels: AttentionKernels::FlashMlaBf16,
         // Scoring with 32 heads has not been measured; the 64-head rows are used.
         scoring_heads: Some(64),

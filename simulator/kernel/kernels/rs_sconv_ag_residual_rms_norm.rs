@@ -22,8 +22,9 @@ use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
 /// `lamport._MAX_TOKENS`: the Lamport symmetric buffers hold at most this many
-/// tokens; vLLM uses `min(16384, max_num_batched_tokens)` and falls back to
-/// NCCL above it. That NCCL fallback is not modelled; the grid ends here.
+/// tokens. A larger call takes another path in vLLM (`LamportRSConv.usable`):
+/// NCCL reduce-scatter, the short conv, NCCL all-gather, then add and RMSNorm.
+/// No row measures that path, so a larger call has no price here.
 const RS_SCONV_MAX_TOKENS: u32 = 16384;
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -86,6 +87,10 @@ impl KernelSpec for RsSconvAgResidualRmsNormSpec {
         CacheKind::Cache1DLinear
     }
 
+    fn backend_runs(_config: &Self::Config, _backend: &'static str, spec: &ArgsPayload) -> bool {
+        spec.uint("num_tokens") <= u64::from(RS_SCONV_MAX_TOKENS)
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,
@@ -137,6 +142,19 @@ mod tests {
             assert!(tokens.contains(&boundary), "missing warp switch {boundary}");
         }
         assert!(tokens.len() <= 500);
+    }
+
+    #[test]
+    fn a_call_past_the_symmetric_buffer_has_no_price() {
+        // Defect caught: the Lamport trend answering for the NCCL path.
+        let config = config(false);
+        let grid = SweepGrid::new(vec![Axis::values([RS_SCONV_MAX_TOKENS, RS_SCONV_MAX_TOKENS + 1])]);
+        let backend = config.backends[0];
+        let runs: Vec<bool> = RsSconvAgResidualRmsNormSpec::enumerate(&config, &grid, backend)
+            .iter()
+            .map(|args| RsSconvAgResidualRmsNormSpec::backend_runs(&config, backend, args))
+            .collect();
+        assert_eq!(runs, [true, false]);
     }
 
     #[test]

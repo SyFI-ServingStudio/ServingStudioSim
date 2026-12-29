@@ -9,8 +9,7 @@
 //!
 //! Consequently it sustains ~0.9 TB/s where a streaming pointwise kernel reaches
 //! ~4.3 TB/s on the same H200. Pricing the slot as an `elementwise` leaf over
-//! the rope bytes made it 74% too fast on GLM-5.2 prefill; this kernel lands
-//! within 5.3% of the measured 600.21 us at 8192 tokens.
+//! the rope bytes made it 74% too fast on a prefill step.
 //!
 //! `max_position` is a config axis rather than a value-only detail because the
 //! cos/sin table is gathered per token with an indirect index, so its row count
@@ -20,8 +19,8 @@
 //! Cost is linear in `num_tokens` at a fixed row width, so a 1-D linear cache on
 //! the token axis is the right shape. The curve saturates at ~945 GB/s from
 //! ~1k tokens up and stays there to 65k, so the prefill end needs no
-//! extrapolation. Folded against the GLM-5.2 capture it lands at -5.4% on the
-//! 8192-token prefill steps and -9.7% at decode.
+//! extrapolation. In a captured H200 serving run (64 heads) the leaf reads
+//! 568 us for a measured 600 at 8192 tokens (-5.4%), and -9.7% at decode.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
@@ -69,6 +68,15 @@ impl KernelSpec for VllmMlaRopeSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    /// Input plus output of a launch.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(2 * config.num_heads.get()
+                    * (config.qk_nope_head_dim.get() + config.rope_dim.get())
+                    * config.input_dtype.size_bytes())
+        })
     }
 
     fn enumerate(

@@ -275,7 +275,7 @@ impl PreparedDemand<'_> {
 ///
 /// Every MoE layer body of a model shares one demand source, and each body
 /// builds one kernel per `folded_rank_position`, so a build asks for the same
-/// histograms many times: GLM-5.3 DFlash2 builds 12 fused-MoE kernels (3 bodies
+/// histograms many times: one speculative-decoding model builds 12 fused-MoE kernels (3 bodies
 /// x 4 rank positions) over one corpus. The rank position only rotates the
 /// folded vector, so it stays out of the key.
 type FoldKey = (ExpertDemand, u32, usize);

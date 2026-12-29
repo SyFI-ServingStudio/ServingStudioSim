@@ -11,29 +11,28 @@ optional split-K reduce). GEMMs are told apart by their neighbours only.
 
 forward (one step, FULL graph for a pure verify step, breakable piecewise otherwise):
   prologue   input-id cast, embedding gather, hidden.repeat, PLE n-gram ids (+ the UVA lookup on a side stream)
-  HC module  entry norm (hc_combine_norm, or grouped Gemma RMSNorm for layer 0 / after PLE) -> down GEMM (+ reduce)
-             -> hc_silu -> up GEMM -> hc_gate_mix; two per layer plus the final mixer
-  GDN        qkvz GEMM -> ba GEMM (+ reduce) -> core_attn_out zeros ->
+  HC module  entry norm (hc_combine_norm, or grouped Gemma RMSNorm for layer 0 / after PLE) -> hc_down_silu
+             -> hc_up_gate_mix; two per layer plus the final mixer, whose down GEMM and hc_silu are separate
+  GDN        qkvz GEMM -> ba GEMM (+ reduce) ->
                pure verify: causal_conv1d_update -> fused post-conv MTP recurrence + gated norm
-               otherwise:   b / a contiguous copies, row index_selects (spec qkv/a/b, non-spec qkv/a/b),
-                            spec causal_conv1d_update, causal_conv1d_fwd, spec rearrange copies + cat, post-conv,
-                            sigmoid-gating recurrence (spec rows), state gather / zero / scatter around the FlashInfer
-                            chunked delta rule (with their int64 casts), cu_seqlens cast, exp(g), index_copy_ x2,
-                            output_gate copy, gated RMSNorm
+               otherwise:   (mixed: row index_selects of spec qkv/a/b and non-spec qkv/a/b, spec causal_conv1d_update)
+                            -> gdn_prefill_conv -> (mixed: spec rearrange copies + cat, sigmoid-gating recurrence) ->
+                            fill + where of the state rows -> FlashInfer chunked delta rule on the state pool ->
+                            (mixed: index_copy_ x2) -> gated RMSNorm
              -> out_proj GEMM
-  QSA        qkv GEMM -> q/k norm + RoPE + gate -> index_qk GEMM -> pre-indexer -> indexer logits (uniform / prefill)
-             -> top-k (cooperative / filtered) -> expand -> FP8 KV append -> out zero -> sparse split-K attention
-             (+ merge) -> o_proj GEMM
+  QSA        one q/k/v/gate/index GEMM -> prepare (norms, RoPE, both cache appends) -> indexer logits and top-k of the
+             decode rows, then of the prefill rows -> sparse split-K attention (+ merge) of the decode rows ->
+             block-sparse attention of the prefill rows -> o_proj GEMM
   PLE        (layer 1) hc_combine, finalize copy, fp8->bf16 cast, scale mul, kv_proj GEMM, ple_gate, ple_conv
              (+ writeback; twice in a mixed step)
   MoE        router GEMM (+ reduce) -> NVFP4 quant -> trtllm routing / FC1 / FC2 / finalize; BF16 shared expert
-             (gate_up, SiluAndMul, down, gate GEMM or gemv, sigmoid, mul; on the aux stream when T <= 256);
-             shared + routed add
+             (gate_up, SiluAndMul, down, gate GEMM or gemv; on the aux stream when T <= 256); the gate's sigmoid, its
+             product and the shared + routed sum are part of the next module's hc_combine_norm (or hc_combine)
 draft: MTP step 0 then 2 endpoint passes: input prep (unmodeled), embed, Gemma RMSNorm (native launches) -> fc_embedding,
   Gemma RMSNorm over the 4 streams -> fc_hidden, then an HC + QSA + HC + FP8-block MoE layer, the final mixer and the
   greedy head (row gather, lm_head, argmax). The MTP layer has its own `mtp.` slots and operations.
-sample: logits row gather, lm_head, logits stats, rejection / resample / insert / count kernels.
-preprocess: the input build (placeholder input_prep), the QSA metadata build and the Mamba align pre-copy.
+sample: logits row gather, lm_head, rejection sampler.
+preprocess: the PyTorch launches of the input build, the recurrent state copy, and small launches without a price.
 
 Run from the repo root:
   uv run python presets/alignment/qwen38_flash_next_nvfp4_b200_tp1/label_rules/gen_rules.py
@@ -42,25 +41,24 @@ import json
 from pathlib import Path
 
 SRC = "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+QSA_SRC = "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
 NONE = "<none>"
 rules: list[dict] = []
 bodies: dict[str, tuple] = {}
 
-GEMMS = ("nvjet_sm100_tst_", "cutlass_80_tensorop_s16816gemm_bf16")
+GEMMS = ("nvjet_sm100_tst_", "cutlass_80_tensorop_s16816gemm_bf16", "cute_dsl_skinny_gemm")
 SPLITK = "cublasLt::splitKreduce_kernel"
 GEMV = "dot_kernel<float, (int)128, (int)0, cublasDotParams<cublasGemvTensorStridedBatched<const __nv_bfloat16>"
 GEMV_REDUCE = "reduce_1Block_kernel<float, (int)128, (int)7, cublasGemvTensorStridedBatched<float>"
 COMBINE_NORM = "_hc_combine_norm_kernel"
 GROUPED_NORM = "_grouped_gemma_rmsnorm_kernel"
 HC_SILU = "_hc_silu_kernel"
-GATE_MIX = "_hc_gate_mix_kernel"
+DOWN_SILU = ("HcDownSiluFma", "HcDownSiluMma", "::hc_down_silu_kernel<")
+UP_GATE_MIX = ("HcUpGateMixSmallM", "::hc_up_gate_mix_kernel<")
 FP4_QUANT = "vllm::cvt_fp16_to_fp4"
-FP8_QUANT = "per_token_group_quant_8bit_kernel"
+FP8_QUANT = "per_token_group_quant_8bit_register_kernel"
 ACT_MUL = "vllm::act_and_mul_kernel"
-SIGMOID = "sigmoid_kernel_cuda"
 MUL_BF16 = "BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, at::native::binary_internal::MulFunctor"
-ADD_BF16 = "CUDAFunctor_add<c10::BFloat16>"
-FILL_BF16 = "FillFunctor<c10::BFloat16>"
 BF16_COPY = "at::native::elementwise_kernel<(int)128, (int)4, void at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda"
 LONG_COPY = "lambda() (instance 4)]::operator ()() const::[lambda(long) (instance 1)]"
 UNROLLED_COPY = "at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda"
@@ -68,18 +66,26 @@ SCALE_COPY = "at::native::elementwise_kernel<(int)128, (int)2, void at::native::
 GATHER = "vectorized_gather_kernel"
 ISEL = "indexSelectSmallIndex"
 CAT = "CatArrayBatchedCopy"
-QK_ROPE = "_fused_qk_rmsnorm_rope_gate_kernel"
-ATTN = "_qsa_sparse_paged_gqa_splitk_kernel"
+PREPARE = "_qsa_prepare_kernel"
+GVR2 = "gvr2_topk_decode"
+BLOCK_SPARSE_BITMAP = "QTokenKvBlockSparseBitmapMetadataKernel"
+BLOCK_SPARSE = "kernel_cutlass_decode_gen_kernel_"
+PHYSICAL_SLOTS = "_qsa_physical_slots_kernel"
+ZERO_TAIL = "_zero_partial_tail_kernel"
+GATE_MUL = "_sigmoid_gate_mul_kernel"
+ATTN = "_qsa_sparse_paged_decode_kernel"
 MERGE = "_qsa_merge_splitk_kernel"
 POST_CONV_MTP = "gdn_decode_post_conv_mtp_kernel"
 GATED_NORM = "layer_norm_fwd_kernel"
 ROUTING = "moe::dev::routing::"
 FINALIZE = "moe::dev::finalize::"
-ARGMAX = "ArgMaxOps"
+ARGMAX = "_argmax_partial"
+ARGMAX_FINISH = "_argmax_finish"
+PRE_FC_NORMS = "_fused_pre_fc_norms_split_kernel"
 
 
 def op(operation, type_, role, slots, phase="forward", exclude_mtp=True):
-    key = (type_, role, tuple(slots), phase)
+    key = (type_, role, tuple(slots))  # one operation may run in several phases
     assert bodies.setdefault(operation, key) == key, operation
 
     def rule(name, **evidence):
@@ -88,7 +94,7 @@ def op(operation, type_, role, slots, phase="forward", exclude_mtp=True):
         if exclude_mtp:
             r["excluded_slot_prefixes"] = ["unified.mtp."]
         r.update(evidence)
-        r["source_experiment"] = SRC
+        r["source_experiment"] = QSA_SRC if ".qsa." in f".{operation}" else SRC
         rules.append(r)
     return rule
 
@@ -123,53 +129,49 @@ def layer(phase):
     # HC module
     o("hc.combine_norm", "model", "hc_combine_norm: residual + injected block output, grouped norm",
       ["attn_hc.combine_norm", "mlp_hc.combine_norm", "final_mixer.combine_norm"])(COMBINE_NORM)
-    down = o("hc.down", "model", "HC mix down-projection BF16 GEMM (10240 -> 336, final mixer 320)",
-             ["attn_hc.down", "mlp_hc.down", "final_mixer.down"])
-    gemm(down, P + "hc.down", after_name=COMBINE_NORM)
-    if not draft:
-        for g in GEMMS:
-            down(g, after_name=GROUPED_NORM)
-    o("hc.silu", "model", "hc_silu (x/4 then SiLU)", ["attn_hc.silu", "mlp_hc.silu", "final_mixer.silu"])(HC_SILU)
-    up = o("hc.up", "model", "HC mix up-projection BF16 GEMM (320 -> 10240)",
-           ["attn_hc.up", "mlp_hc.up", "final_mixer.up"])
-    gemm(up, P + "hc.up", after_name=HC_SILU)
-    o("hc.gate_mix", "model", "hc_gate_mix: sigmoid-gated mean over the 4 streams",
-      ["attn_hc.gate_mix", "mlp_hc.gate_mix", "final_mixer.gate_mix"])(GATE_MIX)
+    down_silu = o("hc.down_silu", "model", "HC down projection (10240 -> 324) with SiLU, one launch",
+                  ["attn_hc.down_silu", "mlp_hc.down_silu"])
+    for kernel in DOWN_SILU:
+        down_silu(kernel)
+    down = o("hc.final_down", "model", "final mixer's down BF16 GEMM (10240 -> 320)", ["final_mixer.down"])
+    gemm(down, P + "hc.final_down", after_name=COMBINE_NORM)
+    gemm_before(down, P + "hc.final_down", before_name=HC_SILU)
+    o("hc.final_silu", "model", "final mixer's hc_silu (x/4 then SiLU)", ["final_mixer.silu"])(HC_SILU)
+    up_gate_mix = o("hc.up_gate_mix", "model", "HC up projection (320 -> 10240) with the gated mean over the 4 streams",
+                    ["attn_hc.up_gate_mix", "mlp_hc.up_gate_mix", "final_mixer.up_gate_mix"])
+    for kernel in UP_GATE_MIX:
+        up_gate_mix(kernel)
 
     # QSA
-    qkv = o("qsa.qkv_proj", "attention", "q/k/v + gate BF16 GEMM (2560 -> 13312)", ["qsa.qkv_proj"])
-    gemm_before(qkv, P + "qsa.qkv_proj", before_name=QK_ROPE)
-    o("qsa.qk_norm_rope_gate", "attention", "q/k RMSNorm + partial RoPE + gate split",
-      ["qsa.qk_norm_rope_gate"])(QK_ROPE)
-    idx = o("qsa.index_qk_proj", "attention", "indexer q/k BF16 GEMM (2560 -> 640)", ["qsa.index_qk_proj"])
-    gemm(idx, P + "qsa.index_qk_proj", after_name=QK_ROPE)
-    o("qsa.indexer.prepare", "attention", "qsa_pre_indexer: indexer q norm + RoPE, compressed key cache, ring",
-      ["qsa.indexer.prepare"])("_qsa_pre_indexer_kernel")
-    o("qsa.indexer.logits_decode", "attention", "indexer ReLU-sum logits over the paged compressed keys (uniform rows)",
+    qkv = o("qsa.qkv_index_proj", "attention", "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
+            ["qsa.qkv_index_proj"])
+    gemm_before(qkv, P + "qsa.qkv_index_proj", before_name=PREPARE)
+    o("qsa.prepare", "attention", "norms, partial RoPE, gate split, KV append and compressed index keys in one kernel",
+      ["qsa.prepare"])(PREPARE)
+    o("qsa.indexer.logits_decode", "attention", "indexer ReLU-sum logits of the decode / verify rows",
       ["qsa.indexer.logits_decode"])("_qsa_mqa_paged_uniform_kernel")
-    o("qsa.indexer.logits_prefill", "attention", "indexer logits of prefill rows (per chunk)",
+    o("qsa.indexer.logits_prefill", "attention", "indexer logits of the prefill rows",
       ["qsa.indexer.logits_prefill"])("_qsa_mqa_paged_prefill_kernel")
-    o("qsa.indexer.topk_cooperative", "attention", "cooperative top-512 (<= 64 rows)",
-      ["qsa.indexer.topk_cooperative"])("vllm::cooperative::cooperative_topk")
-    topk = o("qsa.indexer.topk_persistent", "attention", "filtered / persistent top-512",
-             ["qsa.indexer.topk_persistent"])
-    topk("vllm::filtered_topk::FilteredTopKUnifiedKernel")
-    topk("persistent_topk")
-    o("qsa.indexer.expand", "attention", "expand compressed block indices to token indices",
-      ["qsa.indexer.expand"])("_expand_qsa_indices_kernel")
-    o("qsa.attention.kv_append", "attention", "FP8 paged KV append (reshape_and_cache_flash)",
-      ["qsa.attention.kv_append"])("vllm::reshape_and_cache_flash_kernel")
-    o("qsa.attention.out_zero", "attention", "output.zero_() before the sparse attention",
-      ["qsa.attention.out_zero"])(FILL_BF16, after=P + "qsa.attention.kv_append")
-    attn = o("qsa.attention", "attention", "sparse GQA paged split-K attention with the sigmoid gate (+ split merge)",
-             ["qsa.attention.attn_uniform", "qsa.attention.attn_prefill_cfg"])
+    o("qsa.indexer.topk_decode", "attention", "top-512 of the decode / verify rows",
+      ["qsa.indexer.topk_decode"])(GVR2, after=P + "qsa.indexer.logits_decode")
+    o("qsa.indexer.topk_prefill", "attention", "top-512 of the prefill rows",
+      ["qsa.indexer.topk_prefill"])(GVR2, after=P + "qsa.indexer.logits_prefill")
+    attn = o("qsa.attention.decode", "attention", "sparse GQA paged split-K attention of the decode rows (+ split merge)",
+             ["qsa.attention.attn_decode"])
+    attn(PHYSICAL_SLOTS)
     attn(ATTN)
     attn(MERGE)
+    prefill_attn = o("qsa.attention.prefill", "attention",
+                     "prefill rows: clear the partial tail blocks, FlashInfer block-sparse attention, sigmoid gate",
+                     ["qsa.attention.attn_prefill"])
+    for kernel in (ZERO_TAIL, BLOCK_SPARSE_BITMAP, BLOCK_SPARSE, GATE_MUL):
+        prefill_attn(kernel)
     o_proj = o("qsa.o_proj", "attention", "o_proj BF16 GEMM (6144 -> 2560)", ["qsa.o_proj"])
     gemm(o_proj, P + "qsa.o_proj", after_name=MERGE)
     gemm(o_proj, P + "qsa.o_proj", after_name=ATTN)
+    gemm(o_proj, P + "qsa.o_proj", after_name=GATE_MUL)
 
-    # MoE: router, routed experts, BF16 gated shared expert, shared + routed add
+    # MoE: router, routed experts, BF16 gated shared expert
     quant = FP8_QUANT if draft else FP4_QUANT
     router = o("moe.router", "ffn", "router BF16 GEMM (2560 -> 512)", ["moe.router"])
     gemm_before(router, P + "moe.router", before_name=quant)
@@ -197,10 +199,6 @@ def layer(phase):
     gemm(sgate, P + "moe.shared.gate", after=P + "moe.shared.down")
     sgate(GEMV, after=P + "moe.shared.down")
     sgate(GEMV_REDUCE, after=P + "moe.shared.gate")
-    o("moe.shared.gate_sigmoid", "ffn", "sigmoid of the shared-expert gate", ["moe.shared.gate_sigmoid"])(SIGMOID)
-    o("moe.shared.gate_mul", "ffn", "sigmoid(gate) * shared output (broadcast mul)",
-      ["moe.shared.gate_mul"])(MUL_BF16, after_name=SIGMOID)
-    o("moe.shared_routed_add", "ffn", "shared + routed expert add", ["moe.add"])(ADD_BF16)
     return o
 
 
@@ -211,8 +209,11 @@ fw = layer("forward")
 emb = op("model.embedding", "model", "embed_tokens row gather (BF16 vocabulary)", ["embedding"])
 emb(GATHER, before_name=BF16_COPY)
 emb(ISEL, before_name=BF16_COPY)
+emb(UNROLLED_COPY, after_name=NONE, before_name=GATHER, note="the token ids, copied just before the gather")
+emb(GATHER, before_name=CAT)
 op("model.hidden_repeat", "model", "hidden.repeat(1, hc_count)", ["hidden_repeat"])(
     BF16_COPY, before_name="_ple_ngram_ids_kernel")
+op("model.hidden_repeat", "model", "hidden.repeat(1, hc_count)", ["hidden_repeat"])(CAT, before_name="_ple_ngram_ids_kernel")
 fw("hc.grouped_norm", "model", "grouped Gemma RMSNorm entry of layer 0 and of the layer after PLE",
    ["attn_hc.grouped_norm"])(GROUPED_NORM)
 
@@ -239,67 +240,64 @@ qkvz = op("gdn.qkvz", "attention", "in_proj_qkvz BF16 GEMM (2560 -> 16384)", ["g
 for g in GEMMS:
     for g2 in GEMMS:
         qkvz(g, before="gdn.ba", before_name=g2)
+        # In a CUDA graph it runs next to in_proj_ba, on the stream of the MoE before it, once per layer between two MoEs.
+        for before_it in (FINALIZE, "_hc_combine_kernel"):
+            qkvz(g, after_name=before_it, before_name=g2)
+        qkvz(g, after="gdn.qkvz", before_name=g2)
+        qkvz(g, after_name=NONE, before="moe.router", before_name=g2)
+        qkvz(g, after="hc.up_gate_mix", before_name=g2)
+    qkvz(g, after_name=NONE, before_name=NONE, stream_role="concurrent",
+         note="a lone GEMM of the MoE stream; with it a step has its 36")
 ba = op("gdn.ba", "attention", "in_proj_ba BF16 GEMM (2560 -> 96), with its split-K reduce", ["gdn.ba_proj"])
-gemm_before(ba, "gdn.ba", before_name=FILL_BF16)
-op("gdn.core_output_zero", "attention", "torch.zeros(core_attn_out)", ["gdn.core_output_zero"])(
-    FILL_BF16, after="gdn.ba")
-bac = op("gdn.ba_contiguous", "attention", "b.contiguous() and a.contiguous()",
-         ["gdn.ba_contiguous.beta", "gdn.ba_contiguous.gate"])
-bac(BF16_COPY, after="gdn.core_output_zero")
-bac(BF16_COPY, after="gdn.ba_contiguous")
+CONV_UPDATE = "_causal_conv1d_update_kernel"
+PREFILL_CONV = "gdn_prefill_conv_kernel"
+# Next comes a mixed step's first row select, a verify step's conv or a prefill step's conv.
+for follower in (GATHER, ISEL, CONV_UPDATE, PREFILL_CONV):
+    gemm_before(ba, "gdn.ba", before_name=follower)
+for g in GEMMS:  # the row selects behind it are the next folded body
+    ba(g, after="gdn.qkvz", before_name=NONE)
 sel = op("gdn.row_select", "attention",
          "index_select of the spec rows (qkv, a, b) and the non-spec rows (qkv, a, b) of a mixed step",
          [f"gdn.{rows}_{tensor}_select" for rows in ("verify", "prefill") for tensor in ("qkv", "beta", "gate")])
 for k in (GATHER, ISEL):
-    sel(k, after="gdn.ba_contiguous")
+    sel(k, after="gdn.ba")
     sel(k, after="gdn.row_select")
-    sel(k, after="gdn.spec_rearrange")
+    sel(k, after="gdn.spec_decode.causal_conv")
     sel(k, before="gdn.row_select")
-    sel(k, before_name="_causal_conv1d_update_kernel")
-    sel(k, before_name="_fused_post_conv_kernel")
+    sel(k, before_name=CONV_UPDATE)
+    sel(k, before_name=PREFILL_CONV)
     sel(k, after_name=NONE, before_name=NONE,
         note="a lone folded gather body in the forward is always a run of GDN row selects")
-cu = "_causal_conv1d_update_kernel"
 op("gdn.verify_conv", "attention", "causal_conv1d_update of a pure verify step (fused path)",
-   ["gdn.fused_verify.causal_conv"])(cu, before_name=POST_CONV_MTP)
-op("gdn.spec_decode.causal_conv", "attention", "causal_conv1d_update of a mixed step's spec rows",
-   ["gdn.verify.causal_conv"])(cu, before_name="_causal_conv1d_fwd_kernel")
+   ["gdn.fused_verify.causal_conv"])(CONV_UPDATE, before_name=POST_CONV_MTP)
+sc = op("gdn.spec_decode.causal_conv", "attention", "causal_conv1d_update of a mixed step's spec rows",
+        ["gdn.verify.causal_conv"])
+for k in (GATHER, ISEL, PREFILL_CONV):
+    sc(CONV_UPDATE, before_name=k)
 op("gdn.verify_recurrent_norm", "attention", "fused_gdn_decode_post_conv_mtp (recurrence + gated norm)",
    ["gdn.fused_verify.recurrent_norm"])(POST_CONV_MTP)
-op("gdn.prefill.causal_conv", "attention", "varlen causal_conv1d_fwd", ["gdn.prefill.causal_conv"])(
-    "_causal_conv1d_fwd_kernel")
+op("gdn.prefill.conv_prep", "attention", "prefill rows: varlen causal conv with its split and gating, one launch",
+   ["gdn.prefill.conv_prep"])(PREFILL_CONV)
 rea = op("gdn.spec_rearrange", "attention", "rearrange_mixed_qkv of the spec rows: q / k / v copies and their cat",
          ["gdn.verify.query_copy", "gdn.verify.key_copy", "gdn.verify.value_copy", "gdn.verify.qkv_cat"])
-rea(BF16_COPY, after_name="_causal_conv1d_")
+rea(BF16_COPY, after_name=PREFILL_CONV)
 rea(BF16_COPY, after="gdn.spec_rearrange")
 rea(BF16_COPY, after_name=NONE, before_name=NONE,
     note="a lone folded copy body in the forward is always the spec q/k/v rearrange")
-rea(CAT)
-op("gdn.prefill.post_conv", "attention", "post-conv split / gating of the prefill rows",
-   ["gdn.prefill.post_conv"])("_fused_post_conv_kernel")
+for k in (BF16_COPY, CAT):
+    rea(CAT, after_name=k)
+rea(CAT, before="gdn.spec_decode.recurrent")
 op("gdn.spec_decode.recurrent", "attention", "sigmoid-gating delta-rule update of the spec rows",
    ["gdn.verify.recurrent"])("fused_sigmoid_gating_delta_rule_update_kernel")
-sg = op("gdn.state_gather", "attention", "ssm_state[prefill indices] (int64 index cast + gather)", ["gdn.state_gather"])
-sg(UNROLLED_COPY, after_name="fused_sigmoid_gating_delta_rule_update_kernel")
-sg(UNROLLED_COPY, after_name="_fused_post_conv_kernel")
-sg("index_kernel_impl<at::native::OpaqueType<(int)4>>", after="gdn.state_gather")
-sg(GATHER, after="gdn.state_gather")
-sz = op("gdn.state_zero", "attention", "initial_state[~has_initial_state] = 0", ["gdn.state_zero"])
-sz("bitwise_not_kernel_cuda")
-sz("masked_fill_kernel")
-op("gdn.cu_seqlens_cast", "attention", "cu_seqlens.to(int64)", ["gdn.sequence_bounds_cast"])(
-    UNROLLED_COPY, before_name="exp_kernel_cuda")
-op("gdn.g_exp", "attention", "exp(g) of the prefill rows", ["gdn.g_exp"])("exp_kernel_cuda")
+state_rows = op("gdn.prefill.state_rows", "attention", "torch.where(has_initial_state, state row, -1): a fill and the select",
+                ["gdn.prefill.no_state_row", "gdn.prefill.state_row_select"])
+state_rows("at::native::FillFunctor<int>", before_name="where_kernel_impl")
+state_rows(SCALE_COPY, after="gdn.prefill.conv_prep")
+state_rows("where_kernel_impl", before_name="GatedDeltaNetChunkedKernel")
 op("gdn.prefill.chunk_delta_rule", "attention", "FlashInfer Blackwell chunked gated delta rule",
    ["gdn.prefill.chunk_delta_rule"])("GatedDeltaNetChunkedKernel")
-ss = op("gdn.state_scatter", "attention", "ssm_state[prefill indices] = last state (index cast + index_put)",
-        ["gdn.state_scatter"])
-ss(UNROLLED_COPY, before_name="index_put_kernel_impl")
-ss("index_put_kernel_impl")
 op("gdn.output_index_copy", "attention", "core_attn_out.index_copy_ of the spec and non-spec outputs",
    ["gdn.verify_output_index_copy", "gdn.prefill_output_index_copy"])("index_copy_kernel_impl")
-op("gdn.output_gate_copy", "attention", "output_gate reshape copy in the gated norm", ["gdn.output_gate_copy"])(
-    BF16_COPY, before_name=GATED_NORM)
 op("gdn.gated_norm", "attention", "gated RMSNorm (sigmoid gate)", ["gdn.gated_norm"])(GATED_NORM)
 outp = op("gdn.out_proj", "attention", "out_proj BF16 GEMM (6144 -> 2560)", ["gdn.out_proj"])
 gemm(outp, "gdn.out_proj", after_name=GATED_NORM)
@@ -309,22 +307,16 @@ gemm(outp, "gdn.out_proj", after_name=POST_CONV_MTP)
 dr = layer("draft")
 tok = op("mtp.prelude.token_embedding", "model", "MTP embed_tokens row gather", ["mtp.token_embedding"],
          phase="draft", exclude_mtp=False)
-tok(GATHER, before_name=UNROLLED_COPY)
-tok(ISEL, before_name=UNROLLED_COPY)
-en = op("mtp.prelude.embedding_norm", "model", "pre_fc_norm_embedding: Gemma RMSNorm as native torch launches",
-        ["mtp.embedding_norm"], phase="draft", exclude_mtp=False)
-en("at::native::", after="mtp.prelude.token_embedding")
-en("at::native::", after="mtp.prelude.embedding_norm")
+tok(GATHER, before_name=PRE_FC_NORMS)
+tok(ISEL, before_name=PRE_FC_NORMS)
+op("mtp.prelude.norms", "model", "pre_fc_norm_embedding and pre_fc_norm_hidden: one Triton launch for both Gemma RMSNorms",
+   ["mtp.input_norms"], phase="draft", exclude_mtp=False)(PRE_FC_NORMS)
 fce = op("mtp.prelude.fc_embedding", "model", "fc_embedding BF16 GEMM (2560 -> 2560)", ["mtp.embedding_proj"],
          phase="draft", exclude_mtp=False)
-gemm(fce, "mtp.prelude.fc_embedding", after="mtp.prelude.embedding_norm")
-hn = op("mtp.prelude.hidden_norm", "model", "pre_fc_norm_hidden over the 4 streams: native Gemma RMSNorm",
-        ["mtp.streams_norm"], phase="draft", exclude_mtp=False)
-hn("at::native::", after="mtp.prelude.fc_embedding")
-hn("at::native::", after="mtp.prelude.hidden_norm")
+gemm(fce, "mtp.prelude.fc_embedding", after_name=PRE_FC_NORMS)
 fch = op("mtp.prelude.fc_hidden", "model", "fc_hidden BF16 GEMM (2560 -> 2560 per stream)", ["mtp.streams_proj"],
          phase="draft", exclude_mtp=False)
-gemm(fch, "mtp.prelude.fc_hidden", after="mtp.prelude.hidden_norm")
+gemm(fch, "mtp.prelude.fc_hidden", after="mtp.prelude.fc_embedding")
 lg = op("mtp.head.logits_gather", "model", "endpoint row gather before the draft lm_head", ["mtp.head.logits_gather"],
         phase="draft", exclude_mtp=False)
 for g in GEMMS:
@@ -333,8 +325,10 @@ for g in GEMMS:
 dlm = op("mtp.head.lm_head", "model", "draft lm_head BF16 GEMM (2560 -> 248320)", ["mtp.head.lm_head"], phase="draft",
          exclude_mtp=False)
 gemm_before(dlm, "mtp.head.lm_head", before_name=ARGMAX)
-op("mtp.head.logits_reduce", "model", "greedy argmax over the draft logits", ["mtp.head.logits_reduce"],
-   phase="draft", exclude_mtp=False)(ARGMAX)
+reduce = op("mtp.head.logits_reduce", "model", "greedy argmax over the draft logits", ["mtp.head.logits_reduce"],
+            phase="draft", exclude_mtp=False)
+reduce(ARGMAX)
+reduce(ARGMAX_FINISH)
 
 # ---------------------------------------------------------------- sample (target head + rejection sampler)
 sel_rows = op("head.logits_gather", "model", "hidden[logits_indices] row gather", ["head.logits_gather"],
@@ -346,24 +340,52 @@ lm = op("head.lm_head", "model", "target lm_head BF16 GEMM (2560 -> 248320)", ["
 for g in GEMMS:
     lm(g)
 lm(SPLITK, after="head.lm_head")
-op("sample.logits_stats", "model", "per-vocab-block logits stats of the rejection sampler", ["sample.logits_stats"],
-   phase="sample")("_compute_local_logits_stats_kernel")
-rr = op("sample.rejection_resample", "model", "rejection, resample, insert and accepted-count kernels",
-        ["sample.rejection_resample"], phase="sample")
-for k in ("_rejection_kernel", "_resample_kernel", "_insert_resampled_kernel", "_get_num_sampled_and_rejected_kernel"):
+rr = op("sample.rejection", "model", "rejection sampler: logits stats, rejection, resample, insert and accepted-count kernels",
+        ["sample.rejection"], phase="sample")
+for k in ("_compute_local_logits_stats_kernel", "_gather_draft_sampled_kernel", "_rejection_kernel", "_resample_kernel",
+          "_insert_resampled_kernel", "_get_num_sampled_and_rejected_kernel"):
     rr(k)
+for k in ("_gumbel_sample_kernel", "_gumbel_combine_kernel", "CUDAFunctorOnSelf_"):
+    rr(k)
+rr("index_elementwise_kernel", after="head.lm_head")
+rr("index_elementwise_kernel", before_name="_gumbel_sample_kernel")
 
-# ---------------------------------------------------------------- preprocess (decision D8 placeholder group)
-op("prep.qsa_metadata", "model", "QSA sparse-attention metadata build", ["prep.qsa_metadata"],
-   phase="preprocess")("_build_qsa_metadata_kernel")
-op("prep.mamba_align_precopy", "model", "Mamba align-mode state pre-copy", ["prep.state_align_precopy"],
-   phase="preprocess")("precopy_mamba_align_fused_kernel")
-ip = op("prep.input_prep", "model", "Model Runner V2 input build (index / copy / fill / scan / sort and Triton prep)",
-        ["prep.input"], phase="preprocess")
-for k in ("at::native::", "at_cuda_detail::", "_prepare_", "_combine_sampled_and_draft_tokens_kernel",
-          "_gather_block_tables_kernel", "_compute_slot_mappings_kernel", "_zero_kv_blocks_kernel", "_apply_write_kernel",
-          "_expand_idx_mapping_kernel", "compute_cuda_kernel", "preprocess_mamba_align_fused_kernel"):
-    ip(k)
+# ---------------------------------------------------------------- input build, draft inputs and the update after a step
+op("prep.state_copy_before_step", "model", "recurrent states copied to the cache block a request enters",
+   ["prep.state_copy_before_step"], phase="preprocess")("precopy_mamba_align_fused_kernel")
+op("prep.state_copy_after_step", "model", "recurrent states checked for a block boundary after the step",
+   ["prep.state_copy_after_step"], phase="bookkeep")("postprocess_mamba_fused_kernel")
+
+# simulator/models/qwen4_exp/input_build.rs has one entry per launch; their order varies, so they are one operation.
+SPLIT = ("request_mask", "sorted_rows", "verify_states", "prefill_states", "verify_starts", "verify_lengths", "prefill_starts",
+         "prefill_lengths", "verify_accepted", "query_lengths", "computed_tokens", "has_state", "prefill_has_state")
+NGRAM = ("fill", "computed_tokens", "computed_tokens_int64", "positions", "is_valid", "clamp", "tokens", "select", "store")
+TORCH_SLOTS = [
+    "prep.is_padding", "prep.accepted_tokens", "prep.query_lengths", "prep.verify_rows", "prep.verify_states",
+    *(f"prep.{user}_split.{name}" for user in ("gdn", "ple_conv") for name in SPLIT),
+    *(f"prep.ngram.{name}" for name in NGRAM),
+    "prep.draft.fill", "prep.draft.token_ids", "prep.drafts.store", "prep.drafts.read",
+]
+
+
+def torch_launches(phase):
+    return op("prep.torch_launches", "model", "PyTorch fill, copy, index and arithmetic launches of the input build", TORCH_SLOTS,
+              phase=phase, exclude_mtp=False)
+
+
+for phase in ("preprocess", "bookkeep"):
+    for k in ("at::native::vectorized_elementwise_kernel", "at::native::unrolled_elementwise_kernel",
+              "at::native::index_elementwise_kernel", "at::native::elementwise_kernel<",
+              "elementwise_kernel_with_index", "vectorized_gather_kernel"):
+        torch_launches(phase)(k)
+# No rule, because no price: the small Triton kernels of the input build (`_prepare_*`, `_post_update_kernel`,
+# `_build_qsa_metadata_kernel`, block tables and slot mappings) and the scans and sorts (`at_cuda_detail::`).
+di = torch_launches("draft")
+for k in ("FillFunctor<long>", "CUDAFunctorOnSelf_", "index_elementwise_kernel"):
+    di(k)
+di(UNROLLED_COPY, before="mtp.prelude.token_embedding")
+di(SCALE_COPY, after="mtp.head.logits_reduce")
+di(GATHER, after_name=SCALE_COPY)
 
 out = Path(__file__).resolve().parent / "rules.json"
 out.write_text(json.dumps({

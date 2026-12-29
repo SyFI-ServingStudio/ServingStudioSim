@@ -29,11 +29,11 @@
 //! `cuda_one_launch` has a grid of its own ([`one_launch_grid`]): its waves are
 //! another length, and no other backend steps where it does.
 
-use crate::bridge::{ArgsPayload, KernelKind};
+use crate::bridge::{ArgsPayload, KernelKind, INDEX_32BIT_ELEMENTS};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, BackendGrid, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::mhc_pre_rms_norm::{
-    enumerate, sweep_grid, MhcRmsNormKernelConfig, MhcRmsNormKernelInput,
+    enumerate, infeasible_mask, sweep_grid, MhcRmsNormKernelConfig, MhcRmsNormKernelInput,
 };
 use crate::sweep::{Axis, SweepGrid};
 
@@ -118,19 +118,15 @@ const ONE_LAUNCH_WAVES: u32 = 9;
 /// The one-launch kernel's own grid, for both kinds it serves: the shared mHC
 /// token grid and both sides of its first wave edges.
 pub(crate) fn one_launch_grid(
+    infeasible: impl FnOnce(&SweepGrid) -> Vec<bool>,
     enumerate: impl FnOnce(&SweepGrid) -> Vec<ArgsPayload>,
 ) -> BackendGrid {
     let grid = SweepGrid::new(vec![Axis::sorted([
         sweep_grid().axes()[0].clone(),
         Axis::wave_edges(ONE_LAUNCH_WAVE_TOKENS, ONE_LAUNCH_WAVES),
     ])]);
-    let specs = enumerate(&grid).into_iter().map(Some).collect();
-    BackendGrid {
-        grid,
-        axis_names: &["num_tokens"],
-        cache_kind: CacheKind::Cache1DLinear,
-        specs,
-    }
+    let (infeasible, rows) = (infeasible(&grid), enumerate(&grid));
+    BackendGrid::new(grid, &["num_tokens"], CacheKind::Cache1DLinear, infeasible, rows)
 }
 
 pub struct MhcFusedPostPreRmsNormSpec;
@@ -152,7 +148,23 @@ impl KernelSpec for MhcFusedPostPreRmsNormSpec {
 
     fn backend_grid(config: &Self::Config, backend: &'static str) -> Option<BackendGrid> {
         (backend == CUDA_ONE_LAUNCH)
-            .then(|| one_launch_grid(|grid| enumerate(config, grid, backend)))
+            .then(|| {
+                one_launch_grid(
+                    |grid| Self::infeasible_mask(config, grid),
+                    |grid| enumerate(config, grid, backend),
+                )
+            })
+    }
+
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        infeasible_mask(&config.hidden_size, config.hc_mult, config.hidden_dtype, grid)
+    }
+
+    /// `deepgemm_mega` returns wrong rows at 524,288 x 5120 elements per stream,
+    /// past 2^31, and right ones at half of that (B200).
+    fn backend_runs(_config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        backend != "deepgemm_mega"
+            || spec.uint("num_tokens") * spec.uint("hidden_size") < INDEX_32BIT_ELEMENTS / 2
     }
 
     fn enumerate(
@@ -201,7 +213,7 @@ mod tests {
         ] {
             assert!(axis.contains(&t), "missing K-split or wave point {t}");
         }
-        assert_eq!(axis.len(), 91);
+        assert_eq!(axis.len(), 95);
         let payloads = MhcFusedPostPreRmsNormSpec::enumerate(&cfg, &grid, "deepgemm_mega");
         let p = &payloads[axis.iter().position(|&t| t == 192.0).unwrap()];
         let mut keys: Vec<_> = p.fields().keys().map(String::as_str).collect();
@@ -236,7 +248,7 @@ mod tests {
             assert!(axis.contains(&t), "missing K-split or wave point {t}");
         }
         assert!(!axis.contains(&193.0) && !axis.contains(&17.0));
-        assert_eq!(axis.len(), 88);
+        assert_eq!(axis.len(), 92);
     }
 
     /// Catches a one-launch grid that interpolates across a 224-token wave edge,

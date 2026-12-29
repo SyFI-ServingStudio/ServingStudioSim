@@ -1,5 +1,5 @@
-//! KDA RecoverSSM speculative-verify `kda_recoverssm_verify` call (vLLM fork,
-//! Kimi-K3 ops; the GLM-5.3-Flash KDA layer is the same op).
+//! KDA RecoverSSM speculative-verify `kda_recoverssm_verify` call (vLLM
+//! fork).
 //!
 //! One semantic call per layer: read each request's checkpoint once, run its
 //! full `spec_query_len` window through the KDA recurrence, write the outputs

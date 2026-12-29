@@ -14,7 +14,7 @@ The choice is not a tuning detail. `ChunkGatedDeltaRule._resolve_gdn_prefill_bac
 picks `flashinfer` for the default `auto` request on any SM90 part, and on
 SM100 when the head dim is 128 and CUDA is 13+, so a measured H200 or B200 vLLM
 run never launches the six Triton kernels at all. Costing the six-launch path
-against it over-predicted the operation by 110% on a Qwen3.6-35B-A3B-FP8
+against it over-predicted the operation by 110% on a served-run
 capture, because the split path
 round-trips h/w/u/A through HBM five extra times.
 
@@ -110,7 +110,8 @@ DOC = KernelDoc(
         "boundaries are allocated before the capture."
     ),
     caveats=(
-        "Each call starts from an all-zero state.",
+        "flashinfer starts each call from an all-zero state, flashinfer_state_pool from the "
+        "states the last call wrote.",
         "The 64-token width appears only in the FLOP estimate; bytes count "
         "minimum logical traffic, not physical traffic.",
     ),
@@ -142,6 +143,34 @@ register(
             summary=(
                 "FlashInfer's chunk_gated_delta_rule call computes output and "
                 "final state in one launch (CUTLASS on SM90, CuTe DSL on SM100)."
+            ),
+            url="https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/gdn_prefill.py",
+        ),
+        subprocess_env="vllm_env",
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_state_pool",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.gdn_chunk_delta_rule_flashinfer",
+            function_name="profile_gdn_chunk_delta_rule_flashinfer_state_pool",
+        ),
+        table_name=KIND,
+        args_schema=GdnChunkDeltaRuleArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        doc=BackendDoc(
+            summary=(
+                "The same call as vLLM v0.36.0 makes it: it reads and writes the states in "
+                "the state pool by index, and may split one sequence over the GPU only from "
+                "8,192 tokens on."
             ),
             url="https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/gdn_prefill.py",
         ),

@@ -47,6 +47,7 @@ impl KernelSpec for PagedMqaLogitsMetadataSpec {
     }
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // DeepGEMM `csrc/apis/attention.hpp`: `block_kv` is 32, 64 or 128 on arch 10.
         anyhow::ensure!(
             matches!(config.block_size, 32 | 64 | 128),
             "SM100 paged MQA logits pages hold 32, 64 or 128 keys"

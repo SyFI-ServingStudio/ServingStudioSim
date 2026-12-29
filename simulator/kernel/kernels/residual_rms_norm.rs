@@ -44,6 +44,13 @@ impl KernelSpec for ResidualRmsNormSpec {
         CacheKind::Cache1DLinear
     }
 
+    /// Two addends in, the sum and its norm out.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(4 * config.hidden.get() * config.dtype.size_bytes())
+        })
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,
@@ -119,9 +126,8 @@ mod tests {
 
         assert_eq!(grid.axes().len(), 1);
         assert_eq!(&grid.axes()[0][..6], &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0]);
-        assert_eq!(grid.axes()[0].last(), Some(&65536.0));
-        assert_eq!(grid.axes()[0].len(), 68);
-        assert!(ResidualRmsNormSpec::infeasible_mask(&cfg, &grid).is_empty());
+        assert_eq!(grid.axes()[0].last(), Some(&1_048_576.0));
+        assert_eq!(grid.axes()[0].len(), 72);
     }
 
     #[test]
@@ -143,7 +149,7 @@ mod tests {
 
         for backend in ["torch", "vllm_cuda"] {
             let payloads = ResidualRmsNormSpec::enumerate(&cfg, &grid, backend);
-            assert_eq!(payloads.len(), 68);
+            assert_eq!(payloads.len(), 72);
             let first = &payloads[0];
             let fields = first.fields();
             let field_names: Vec<&str> = fields.keys().map(String::as_str).collect();

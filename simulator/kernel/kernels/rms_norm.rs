@@ -9,7 +9,7 @@
 //! Shape split (L1 design §8.1): static config is `(hidden, dtype)`; the token
 //! count `m` is the runtime sweep axis (`Cache1DLinear`, single token axis).
 
-use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
+use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind, INDEX_32BIT_ELEMENTS};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
@@ -47,6 +47,26 @@ impl KernelSpec for RmsNormSpec {
         CacheKind::Cache1DLinear
     }
 
+    /// Input plus output of a launch.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(2 * config.hidden.get() * config.dtype.size_bytes())
+        })
+    }
+
+    /// `vllm_cuda` indexes elements in 32 bits: its output is wrong at 2^32
+    /// (4096 x 1,048,576) and right at 3.8e9 (3584 x 1,048,576), B200.
+    /// `flashinfer` runs 2^31 elements (4096 x 524,288, 2048 x 1,048,576) and
+    /// reads an illegal address at 3.2e9 (6144 x 524,288), B200.
+    fn backend_runs(_config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        let elements = spec.uint("m") * spec.uint("hidden");
+        match backend {
+            "vllm_cuda" => elements < INDEX_32BIT_ELEMENTS,
+            "flashinfer" => elements <= INDEX_32BIT_ELEMENTS / 2,
+            _ => true,
+        }
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,
@@ -67,10 +87,11 @@ impl RmsNormSpec {
     /// Above it the cache extrapolates.
     fn off_grid(
         _config: &<Self as KernelSpec>::Config,
+        grid: &SweepGrid,
         input: &<Self as KernelSpec>::Input,
         _backend: &'static str,
     ) -> OffGrid<<Self as KernelSpec>::Input> {
-        if f64::from(input.m) < Axis::token_axis()[0] {
+        if f64::from(input.m) < grid.axes()[0][0] {
             OffGrid::Edge
         } else {
             OffGrid::Trend
@@ -177,7 +198,7 @@ mod tests {
             hidden: 4096.into(),
             dtype: DType::Bf16,
         };
-        let off_grid = |m| RmsNormSpec::off_grid(&cfg, &RmsNormKernelInput { m }, "flashinfer");
+        let off_grid = |m| RmsNormSpec::off_grid(&cfg, &RmsNormSpec::sweep_grid(&cfg), &RmsNormKernelInput { m }, "flashinfer");
         assert!(matches!(off_grid(1), OffGrid::Edge));
         assert!(matches!(off_grid(1 << 20), OffGrid::Trend));
     }

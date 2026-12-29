@@ -242,7 +242,7 @@ impl BuiltOp for BuiltKdaStateScanOp {
 /// Sends a request's state point to point from one rank to another → L1 `p2p_intra`, one request at a time, sends times.
 pub fn send_request_state(name: &str, state: Tensor, sends: RowCountSource, fabric: Fabric) {
     let description = SendRequestStateOpDescription {
-        config: P2pIntraKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), fabric, max_message_bytes: None },
+        config: P2pIntraKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), fabric },
         bytes_per_request: dsl::bytes_per_request(state),
         sends,
     };

@@ -173,8 +173,8 @@ mod tests {
         assert_eq!(grid.axes().len(), 1);
         assert_eq!(&axis[..6], &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0]);
         assert!(axis.windows(2).any(|pair| pair == [264.0, 265.0]));
-        assert_eq!(axis.last(), Some(&65536.0));
-        assert_eq!(axis.len(), 70);
+        assert_eq!(axis.last(), Some(&1_048_576.0));
+        assert_eq!(axis.len(), 74);
         assert!(axis.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(DsaIndexCacheAppendSpec::infeasible_mask(&cfg, &grid).is_empty());
     }
@@ -198,7 +198,7 @@ mod tests {
 
         for backend in [TORCH_BACKEND, VLLM_BACKEND] {
             let payloads = DsaIndexCacheAppendSpec::enumerate(&cfg, &grid, backend);
-            assert_eq!(payloads.len(), 70);
+            assert_eq!(payloads.len(), 74);
 
             let first = &payloads[0];
             let fields = first.fields();

@@ -104,6 +104,10 @@ class ContainerProfileEnv:
             check=False,
             start_new_session=True,
         )
+        if inspect.returncode != 0 and "no such image" not in inspect.stderr.lower():
+            raise RuntimeError(
+                f"docker image inspect {self.image} failed: {inspect.stderr.strip()}"
+            )
         if inspect.returncode != 0:
             # Never pulled: the tag names this checkout's inputs, so a registry
             # copy under it would be some other build.
@@ -205,6 +209,14 @@ ENV_REGISTRY: dict[str, ProfileEnv] = {
         _VLLM_FORK_PYTHON,
         additional_python_paths=(_VLLM_FORK_CHECKOUT,),
         additional_library_paths=(_VLLM_FORK_TORCH_LIB,),
+        isolated_site_packages=True,
+    ),
+    # DeepGEMM at the revision SSEngine pins, for the kernel form vLLM does not run
+    # and its own DeepGEMM no longer has. It exists only in the `vllm-deepgemm` image,
+    # so, as for deepinfer_env, this entry names the image's interpreter.
+    "vllm_deepgemm_e1f418c2_env": ProfileEnv(
+        "vllm_deepgemm_e1f418c2_env",
+        Path("/usr/bin/python3"),
         isolated_site_packages=True,
     ),
     # The DeepInfer reference engine (reference_engines/deepinfer): its own venv with the

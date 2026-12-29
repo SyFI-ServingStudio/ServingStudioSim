@@ -1,4 +1,9 @@
-"""Multi-GPU runner for vLLM's fused all-gather + GEMM (`sp_all_gather_matmul`)."""
+"""Multi-GPU runner for torch's fused all-gather + GEMM over symmetric memory.
+
+The call is `fused_all_gather_matmul(..., return_A=False)`: no copy of the gathered
+input is kept. vLLM v0.36.0's own `sp_all_gather_matmul` leaves `return_A` on, which
+adds one copy, so the runner calls torch and not that helper.
+"""
 
 from __future__ import annotations
 
@@ -12,10 +17,12 @@ from profiling.runners.comm._multinode import MultiNodeVllmTpGroupLauncher, span
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
 
-_WARMUP = 20
+_WARMUP = 50
 _ITERS = 50
 _SEED = 2345
 _SLEEP_CYCLES = 10_000_000
+# `_should_use_multimem_all_gather_matmul` in torch/distributed/_symmetric_memory.
+_MULTIMEM_MAX_ROWS = 2048
 
 
 def _records_after_sync_barrier(records: list[Any]) -> list[Any]:
@@ -77,7 +84,10 @@ def spec_error(spec: dict[str, Any]) -> str | None:
     n = int(spec["n"])
     k = int(spec["k"])
     if m < num_gpus or m % num_gpus != 0:
-        return f"fused_ag_gemm requires m >= num_gpus and m % num_gpus == 0, got m={m}, num_gpus={num_gpus}"
+        return (
+            "fused_ag_gemm requires m >= num_gpus and m % num_gpus == 0, "
+            f"got m={m}, num_gpus={num_gpus}"
+        )
     if n < 1 or k < 1:
         return f"fused_ag_gemm requires positive n and k, got n={n}, k={k}"
     return None
@@ -144,54 +154,46 @@ def _imports():
     try:
         import torch
         import torch.distributed as dist
+        import torch.distributed._symmetric_memory as symm_mem
         from vllm.distributed import get_tp_group
-        from vllm.models.common.ops import sequence_parallel as common_sp
     except ImportError as exc:
         raise ProfilerNotImplemented(
-            "the alignment vLLM environment (vllm_env) with sequence_parallel ops is required"
+            "the alignment vLLM environment (vllm_env) with torch symmetric memory is required"
         ) from exc
-    return torch, dist, get_tp_group, common_sp
+    return torch, dist, get_tp_group, symm_mem
 
 
 def _per_rank_batch(
-    *, rank: int, world_size: int, specs: list[dict[str, Any]], warmup: int, rep: int
+    *, rank: int, world_size: int, specs: list[dict[str, Any]]
 ) -> list[dict[str, float]] | None:
     from profiling.profilers.cupti_kernel_profiler import (
         CuptiKernelProfiler,
         interval_union_duration_ns,
     )
 
-    torch, dist, get_tp_group, common_sp = _imports()
+    torch, dist, get_tp_group, symm_mem = _imports()
     group = get_tp_group()
     if group.world_size != world_size or group.rank_in_group != rank:
         raise KernelLaunchFailed("vLLM TP group does not match the spawned ranks")
-    if not common_sp._has_fused_all_gather_matmul():
+    if not hasattr(torch.ops.symm_mem, "fused_all_gather_matmul"):
         raise ProfilerNotImplemented("torch.ops.symm_mem.fused_all_gather_matmul is unavailable")
     device = torch.device("cuda", torch.cuda.current_device())
 
-    # Reserve the symmetric-memory workspace up front for the largest requirement
-    # across all specs in this chunk (covering both the multimem <=2048 path and
-    # the pipelined >2048 path, matching vLLM's init_all_gather_fusion).
-    elem_size = 2  # bf16
-    workspace_bytes = max(
-        max(
-            common_sp.all_gather_matmul_workspace_bytes(
-                rows // world_size, int(spec["k"]), elem_size, return_gathered=False
-            )
-            for rows in (
-                int(spec["m"]),
-                min(int(spec["m"]), common_sp.MULTIMEM_ALL_GATHER_MATMUL_MAX_ROWS),
-            )
-        )
-        for spec in specs
+    # The workspace cannot grow inside a CUDA graph capture. Up to _MULTIMEM_MAX_ROWS rows
+    # torch gathers all of them into it; above, each rank only stages its own shard.
+    group_name = group.device_group.group_name
+
+    def workspace_rows(m: int) -> int:
+        return max(m // world_size, min(m, _MULTIMEM_MAX_ROWS))
+
+    symm_mem.get_symm_mem_workspace(
+        group_name,
+        min_size=max(workspace_rows(int(s["m"])) * int(s["k"]) * 2 for s in specs),  # bf16
     )
-    common_sp.reserve_symm_mem_workspace(workspace_bytes)
 
     # include_memcpy=True captures copy-engine transfers overlapped with chunked GEMMs;
     # interval_union_duration_ns merges concurrent compute+copy streams without double-counting.
     profiler = CuptiKernelProfiler(device=device, include_memcpy=True)
-    num_warmup = max(int(warmup), _WARMUP) if warmup else _WARMUP
-    num_iters = min(max(int(rep), _ITERS), _ITERS) if rep else _ITERS
 
     ordered: list[dict[str, float] | None] = [None] * len(specs)
     for idx, spec in enumerate(specs):
@@ -208,8 +210,11 @@ def _per_rank_batch(
             / math.sqrt(k)
         ).to(torch.bfloat16)
 
-        def launch(x=x, w=w, common_sp=common_sp):
-            return common_sp.sp_all_gather_matmul(x, w, return_gathered=False)
+        def launch(x=x, w=w):
+            _, outputs = torch.ops.symm_mem.fused_all_gather_matmul(
+                x, [w.t()], gather_dim=0, group_name=group_name, return_A=False
+            )
+            return outputs[0]
 
         # Correctness check against FP32 PyTorch all-gather + matmul.
         actual = launch()
@@ -223,7 +228,7 @@ def _per_rank_batch(
             world_size=world_size,
         )
 
-        for _ in range(num_warmup):
+        for _ in range(_WARMUP):
             launch()
         torch.cuda.synchronize(device)
         dist.barrier()
@@ -250,7 +255,7 @@ def _per_rank_batch(
         # Time the entire fused call (barriers + chunked GEMMs + splitKreduce + copies)
         # as one synchronized CUPTI unit, keeping slowest rank median across launches.
         per_launch_ms: list[float] = []
-        for _ in range(num_iters):
+        for _ in range(_ITERS):
             records = profiler.capture_once(timed_launch, clear_l2_before_run=True)
             op_records = _records_after_sync_barrier(records)
             if not op_records:

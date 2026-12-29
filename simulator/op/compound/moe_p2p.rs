@@ -38,7 +38,6 @@ impl MoeNetConfig {
             backends: self.backends.clone(),
             gpu_name: self.gpu_name.clone(),
             fabric: self.intra_fabric,
-            max_message_bytes: None,
         }
     }
 

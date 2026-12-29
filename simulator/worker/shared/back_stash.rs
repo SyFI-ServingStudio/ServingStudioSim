@@ -50,6 +50,7 @@ use std::sync::Arc;
 use common::RequestId;
 use contract::kv_layout::{KvCacheLayout, KvGrowth};
 use contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
+use kernel::CoverageFlags;
 
 /// The rows a back pass keeps per request: the arch's sliding window in the
 /// shared pool (the bounded replay keeps `min(q, window)` rows).
@@ -75,7 +76,10 @@ pub fn model_probe<M: IterwiseUnifiedModel>(model: Arc<M>, groups: usize) -> Bac
             back_pass: Some(back.to_vec()),
         };
         let (mut slots, mut scratch) = (Vec::new(), Vec::new());
-        f64::from(model.eval_iter(&input, &mut slots, &mut scratch).m.time_ms)
+        let cost = model.eval_iter(&input, &mut slots, &mut scratch);
+        // Its 0 ms placeholder would make holding work back look free.
+        assert!(!cost.coverage.contains(CoverageFlags::NO_COVERAGE), "a back pass of {back:?} has a kernel with no measured price");
+        f64::from(cost.m.time_ms)
     })
 }
 

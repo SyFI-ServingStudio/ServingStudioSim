@@ -8,8 +8,8 @@ as fp8 into a paged FlashAttention-layout cache (``[pages, kv_heads, page,
 2 * head_dim]``, K then V) at each row's slot. It replaces q_norm, k_norm, RoPE,
 the query QuantFP8 and ``reshape_and_cache_flash``.
 
-Optional args select the shared-K/V MQA form (MiniMax-M4 MSA2 main branch,
-report §2.1 eq. 1): ``rope_dim`` rotates only the leading ``rope_dim``
+Optional args select the shared-K/V MQA form (one KV vector per head,
+used as both key and value): ``rope_dim`` rotates only the leading ``rope_dim``
 elements of each head (absent = the whole head), and ``shared_kv`` writes one
 vector per KV head (the normalized, partially rotated key, whose trailing
 ``head_dim - rope_dim`` elements are the value) into a ``[pages, kv_heads,

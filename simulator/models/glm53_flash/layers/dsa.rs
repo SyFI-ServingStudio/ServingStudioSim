@@ -73,8 +73,6 @@ pub enum PrefillQuerySharding {
 pub struct DsaKernelPath {
     /// Rows per decode request: 1 for plain decoding, 1 + draft tokens for speculative verify.
     pub verify_width: u32,
-    /// The scores decode top-k's rows were measured on (`context_mode` of the L1 config).
-    pub topk_context_mode: &'static str,
     /// The candidate backends of cooperative top-k, when the engine selects at most 64 decode rows with it.
     pub cooperative_topk: Option<&'static [&'static str]>,
     /// The five projections of hidden are one fp32-output gemm; one kernel splits and normalizes the decode rows and writes both caches.
@@ -95,7 +93,6 @@ impl Default for DsaKernelPath {
     fn default() -> Self {
         DsaKernelPath {
             verify_width: 1,
-            topk_context_mode: "uniform",
             cooperative_topk: None,
             fused_hidden_projection: false,
             fused_query_projection: false,
@@ -234,7 +231,6 @@ impl DsaAttentionBlock {
             cache_block_size: CACHE_BLOCK_SIZE,
             max_logits_bytes: u64::from(parallel.kernel_path.indexer_max_logits_mb) * 1024 * 1024,
             verify_width: path.verify_width,
-            topk_context_mode: path.topk_context_mode,
             cooperative_topk: path.cooperative_topk,
             scores_every_prefill: false,
         };
@@ -665,10 +661,11 @@ fn repacked(rows: RowCountSource, row_bytes: u32) -> RowwiseOpCost {
     launch_cost(RowwiseOpRowCount::Repacked { rows, row_bytes, priced_row_bytes: COPY_PRICED_ROW_BYTES }, COPY_PRICED_ROW_BYTES, COPY_PRICED_ROW_BYTES)
 }
 
-/// Mean of the four launches: the copy writes 4 bytes per element; the compare reads them, writes a 1-byte mask; the −1 fill reads that,
-/// writes the row.
+/// The four launches together read 5 bytes per element and write 9: the copy writes 4; the compare reads them, writes a 1-byte mask; the
+/// −1 fill reads that, writes the row. Each is priced as a copy of a quarter of those bytes, half read and half written.
 fn causal_fill_cost(rows: RowwiseOpRowCount) -> RowwiseOpCost {
-    RowwiseOpCost { launch_count: CAUSAL_FILL_LAUNCHES, ..launch_cost(rows, 5 * SELECTED_K / CAUSAL_FILL_LAUNCHES, 9 * SELECTED_K / CAUSAL_FILL_LAUNCHES) }
+    let copied_bytes = (5 + 9) * SELECTED_K / (2 * CAUSAL_FILL_LAUNCHES);
+    RowwiseOpCost { launch_count: CAUSAL_FILL_LAUNCHES, ..launch_cost(rows, copied_bytes, copied_bytes) }
 }
 
 fn integer_sqrt(value: u32) -> u32 {

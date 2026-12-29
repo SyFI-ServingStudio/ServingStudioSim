@@ -129,7 +129,8 @@ pub const MAX_RANK_TOKENS: u32 = RANK_TOKEN_POINTS[RANK_TOKEN_POINTS.len() - 1];
 const TOTAL_TOKEN_POINTS: [u32; 11] = [1, 4, 16, 64, 256, 1024, 4096, 8192, 16384, 32768, 65536];
 
 /// The (total tokens, ragged largest rank tokens) grid shared by the naive
-/// DP/EP MoE collectives. The total axis stops at `max_total_tokens`.
+/// DP/EP MoE collectives. The total axis ends at the first point at or past
+/// `max_total_tokens`.
 pub(crate) fn collective_grid(max_total_tokens: u32) -> SweepGrid {
     collective_grid_with_totals(max_total_tokens, &[])
 }
@@ -139,14 +140,17 @@ pub(crate) fn collective_grid(max_total_tokens: u32) -> SweepGrid {
 /// The extra totals are measured on the equal-split line only: see
 /// [`extra_total_off_the_zero_line`].
 pub(crate) fn collective_grid_with_totals(max_total_tokens: u32, extra_totals: &[u32]) -> SweepGrid {
-    let mut totals: Vec<u32> = TOTAL_TOKEN_POINTS
-        .into_iter()
-        .chain(extra_totals.iter().copied())
-        .filter(|&tokens| tokens <= max_total_tokens)
-        .collect();
-    totals.sort_unstable();
-    totals.dedup();
-    SweepGrid::new(vec![Axis::values(totals), Axis::values(RANK_TOKEN_POINTS)])
+    let totals = with_extra_totals(Axis::values(TOTAL_TOKEN_POINTS), max_total_tokens, extra_totals);
+    SweepGrid::new(vec![totals, Axis::values(RANK_TOKEN_POINTS)])
+}
+
+/// `points` through the first at or past `max_total_tokens`, plus the extra
+/// totals up to it.
+fn with_extra_totals(points: Vec<f64>, max_total_tokens: u32, extra_totals: &[u32]) -> Vec<f64> {
+    let extra = extra_totals.iter().copied().filter(|&total| total <= max_total_tokens);
+    let mut totals = Axis::chain([Axis::through(points, max_total_tokens), Axis::values(extra)]);
+    totals.sort_by(f64::total_cmp);
+    totals
 }
 
 /// Whether a grid cell is a ragged cell at an arch-added total. Those totals
@@ -190,18 +194,40 @@ pub(crate) fn canonical_tokens(
     (remaining == 0).then_some(tokens)
 }
 
+/// The fixed MNNVL exchange backends
+/// (`profiling/runners/comm/csrc/mnnvl_fixed_exchange.cuh`).
+const FIXED_EXCHANGE_BACKENDS: [&str; 2] = ["mnnvl_lamport", "mnnvl_pull"];
+
 /// max/mean lines of [`split_ratio_grid`] besides the even split (1) and all
 /// rows on one rank (the group size). The reduce-scatter turns from its send
 /// side to its busiest receiver between 1.25 and 2.
 const SPLIT_RATIOS: [f64; 3] = [1.25, 1.5, 2.0];
 
-/// The (total rows, max/mean rows) grid of the fixed MNNVL exchange kernels
-/// (`profiling/runners/comm/csrc/mnnvl_fixed_exchange.cuh`). They are one
+/// Backends of FlashInfer's MixedComm kernels, which take equal splits only.
+const EQUAL_SPLIT_BACKENDS: &str = "flashinfer_mixed_comm_";
+
+/// Whether `backend` runs the exchange `spec`: the MixedComm kernels run groups
+/// of 2, 4 or 8 with the same rows on every rank and rows of whole 16-byte
+/// vectors (`profiling/runners/comm/flashinfer_direct_exchange.py`); the other
+/// backends run every split.
+pub(crate) fn runs_split(backend: &str, hidden_size: u32, spec: &ArgsPayload) -> bool {
+    if !backend.starts_with(EQUAL_SPLIT_BACKENDS) {
+        return true;
+    }
+    let Some(ranks) = spec.fields().get("per_rank_tokens").and_then(|ranks| ranks.as_array()) else {
+        return false;
+    };
+    matches!(ranks.len(), 2 | 4 | 8) && ranks.iter().all(|rows| *rows == ranks[0]) && hidden_size % 8 == 0
+}
+
+/// The (total rows, max/mean rows) grid of [`FIXED_EXCHANGE_BACKENDS`]. They are one
 /// launch whose work follows the ranks' counts, with no separate path for equal
 /// ones (unlike vLLM's NCCL calls, see [`MoeEpCollectiveKernelInput`]), so the
 /// even split is the ratio-1 end of the axis and a nearly even one is priced
-/// next to it. `None` for other backends and for group sizes the totals do not
-/// divide by. A config's own equal-split totals join the total-row axis.
+/// next to it. FlashInfer's MixedComm kernels run only that even end
+/// ([`runs_split`]), measured from one row per rank. `None` for other backends
+/// and for group sizes the totals do not divide by. A config's own equal-split
+/// totals join the total-row axis.
 pub(crate) fn split_ratio_grid(
     backend: &'static str,
     num_gpus: u32,
@@ -209,7 +235,8 @@ pub(crate) fn split_ratio_grid(
     extra_total_tokens: &[u32],
     spec: impl Fn(Vec<u32>) -> ArgsPayload,
 ) -> Option<BackendGrid> {
-    if !backend.starts_with("mnnvl_") || num_gpus < 2 {
+    let equal_only = backend.starts_with(EQUAL_SPLIT_BACKENDS);
+    if !(equal_only || FIXED_EXCHANGE_BACKENDS.contains(&backend)) || num_gpus < 2 {
         return None;
     }
     if !num_gpus.is_power_of_two() {
@@ -222,18 +249,14 @@ pub(crate) fn split_ratio_grid(
         }
         return None;
     }
-    let mut totals: Vec<u32> = TOTAL_TOKEN_POINTS
-        .into_iter()
-        .chain([512, 2048])
-        .chain(extra_total_tokens.iter().copied())
-        .filter(|&total| total <= max_total_tokens)
-        .collect();
-    totals.sort_unstable();
-    totals.dedup();
+    let extra_points = equal_only.then_some(num_gpus);
+    let mut points = Axis::values(TOTAL_TOKEN_POINTS.into_iter().chain([512, 2048]).chain(extra_points));
+    points.sort_by(f64::total_cmp);
+    let totals = with_extra_totals(points, max_total_tokens, extra_total_tokens);
     let mut ratios = vec![1.0];
     ratios.extend(SPLIT_RATIOS.into_iter().filter(|&r| r < f64::from(num_gpus)));
     ratios.push(f64::from(num_gpus));
-    let grid = SweepGrid::new(vec![totals.into_iter().map(f64::from).collect(), ratios]);
+    let grid = SweepGrid::new(vec![totals, ratios]);
     let specs = grid.expand_2d(|total, ratio| {
         let largest = total * ratio / f64::from(num_gpus);
         if largest.fract() != 0.0 {
@@ -248,6 +271,7 @@ pub(crate) fn split_ratio_grid(
         // At one ratio the time grows linearly with the rows.
         cache_kind: CacheKind::Cache2DLinear(Extrapolation::Product),
         specs,
+        infeasible: Vec::new(),
     })
 }
 
@@ -359,6 +383,8 @@ mod tests {
     fn collective_grid_extends_totals_only_to_the_requested_bound() {
         let small = collective_grid(8192);
         assert_eq!(small.axes()[0].last(), Some(&8192.0));
+        // A budget between points keeps the point above it.
+        assert_eq!(collective_grid(3072).axes()[0].last(), Some(&4096.0));
         let large = collective_grid(65536);
         assert_eq!(large.axes()[0].last(), Some(&65536.0));
         assert_eq!(large.axes()[1].first(), Some(&0.0));
@@ -392,6 +418,34 @@ mod tests {
         // 16 rows over 8 ranks have no 1.25 split.
         let row = grid.grid.axes()[0].iter().position(|&t| t == 16.0).unwrap();
         assert!(grid.specs[row * 5].is_some() && grid.specs[row * 5 + 1].is_none());
+    }
+
+    /// FlashInfer's MixedComm kernels are measured on equal splits only, from one row per rank, and an uneven split is out of their
+    /// reach, so best-of-N takes a backend that runs it.
+    #[test]
+    fn an_equal_split_kernel_does_not_reach_an_uneven_split() {
+        use crate::kernels::{KernelSpec, RowAllGatherKernelConfig, RowAllGatherSpec};
+        let backend = "flashinfer_mixed_comm_multicast";
+        let config = |num_gpus| RowAllGatherKernelConfig {
+            backends: vec![backend],
+            gpu_name: "NVIDIA B200".into(),
+            num_gpus,
+            hidden_size: crate::Dim::lit(7168),
+            dtype: DType::Bf16,
+            fabric: "nvlink".into(),
+            max_total_tokens: 8192,
+            extra_total_tokens: Vec::new(),
+        };
+        let own = RowAllGatherSpec::backend_grid(&config(8), backend).unwrap();
+        let runs: Vec<u64> = own.specs.iter().flatten().filter(|spec| RowAllGatherSpec::backend_runs(&config(8), backend, spec))
+            .map(|spec| {
+                let ranks = spec.fields()["per_rank_tokens"].as_array().unwrap();
+                assert!(ranks.iter().all(|rows| *rows == ranks[0]));
+                ranks[0].as_u64().unwrap()
+            }).collect();
+        assert_eq!(runs, [1, 2, 8, 32, 64, 128, 256, 512, 1024]);
+        let grid = RowAllGatherSpec::sweep_grid(&config(6));
+        assert!(RowAllGatherSpec::enumerate(&config(6), &grid, backend).iter().all(|spec| !RowAllGatherSpec::backend_runs(&config(6), backend, spec)));
     }
 
     #[test]

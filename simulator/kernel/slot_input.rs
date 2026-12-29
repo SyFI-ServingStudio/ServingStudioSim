@@ -29,11 +29,11 @@ use crate::kernels::{
     FlashinferAttnRectKernelInput, Fp8BlockQuantKernelInput, Fp8BlockscaleGroupedGemmKernelInput,
     Fp8PerTokenGroupQuantKernelInput, GdnCausalConvDecodeKernelInput,
     GdnCausalConvPrefillKernelInput, GdnChunkDeltaRuleKernelInput, GdnGatedRmsNormKernelInput,
-    GdnPrefillPostConvKernelInput, GdnRecurrentDecodeGatedNormKernelInput,
+    GdnPrefillConvPrepKernelInput, GdnPrefillPostConvKernelInput, GdnRecurrentDecodeGatedNormKernelInput,
     GdnRecurrentDecodeKernelInput, GemmFp32OutputKernelInput, GroupedGemmKernelInput,
     InvRopeFp8QuantKernelInput, KdaChunkPrefillKernelInput, KdaRecurrentDecodeKernelInput,
     KvCacheAppendKernelInput, KvCompressStoreKernelInput, LogitsTopkKernelInput,
-    MhcRmsNormKernelInput, MlaCacheAppendKernelInput, MlaRopeQuantizeFp8KernelInput,
+    HcLowRankKernelInput, MhcRmsNormKernelInput, MlaCacheAppendKernelInput, MlaRopeQuantizeFp8KernelInput,
     MoeAlignBlockSizeKernelInput, MoeAlltoallKernelInput, MoeAlltoallPrepareKernelInput,
     MoeEpCollectiveKernelInput, MoeFinalizeFuseSharedKernelInput, MoeFinalizeRoutingKernelInput,
     MoeFusedTopkKernelInput, MoeSumKernelInput, MoeTopkSoftplusSqrtKernelInput,
@@ -94,10 +94,10 @@ use crate::kernels::{
     SparseSharedKvMqaAttentionKernelInput,
 };
 use crate::kernels::{
-    GroupedRmsNormKernelInput, MultiAddRmsNormKernelInput, QkRmsNormRopeGateKernelInput,
-    ScaledSiluKernelInput, SiluAndMulKernelInput, SparseIndexExpandKernelInput,
+    GroupedRmsNormKernelInput, PairedRmsNormKernelInput, RecurrentStateCopyKernelInput, SpeculativeRejectionSampleKernelInput,
+    MultiAddRmsNormKernelInput, QkRmsNormRopeGateKernelInput, ExpertWeightedSiluAndMulKernelInput, ScaledSiluKernelInput, SiluAndMulKernelInput,
     SparseGqaPagedAttentionKernelInput, SparseIndexerLogitsDecodeKernelInput, SparseIndexerLogitsPrefillKernelInput,
-    SparseIndexerPrepareKernelInput, StaticFp8QuantKernelInput,
+    BlockSparseGqaPrefillKernelInput, SparseAttentionPrepareKernelInput, StaticFp8QuantKernelInput,
 };
 use crate::kernels::{
     KdaRecoverSSMCommitKernelInput, KdaRecoverSSMConvVerifyKernelInput,
@@ -110,6 +110,7 @@ use crate::kernels::{
     FusedSampleKernelInput, GemmFp32AccumulateKernelInput,
 };
 use crate::kernels::{PleGateKernelInput, PleNgramIdsKernelInput, PleShortConvKernelInput};
+use crate::kernels::PartialOutputAllToAllKernelInput;
 use crate::kernels::{CuteGemmRsKernelInput, FusedAgGemmKernelInput};
 use crate::kernels::{
     OfficialDsparkKernelInput, OfficialTargetAttentionKernelInput, OfficialTargetMoeKernelInput,
@@ -143,21 +144,6 @@ pub struct Dflash2DraftAttnLog {
     pub rectangles: Vec<(u32, u32)>,
 }
 
-/// Gated DeltaNet causal-convolution prefill fan-in: every request-local
-/// sequence length whose metrics were accumulated into the one fixed leaf.
-#[derive(Clone, Serialize)]
-pub struct GdnCausalConvPrefillLog {
-    pub sequence_lengths: Vec<u32>,
-    /// Single-token decode rows the same varlen launch convolves ahead of the
-    /// prefills (a mixed step); absent when there are none.
-    #[serde(skip_serializing_if = "is_zero")]
-    pub decode_rows: u32,
-}
-
-fn is_zero(value: &u32) -> bool {
-    *value == 0
-}
-
 /// Sparse-MLA prefill aggregating leaf input: every request-local `(Q, S)` cell
 /// whose metrics were summed into the one fixed prefill slot.
 #[derive(Clone, Serialize)]
@@ -175,24 +161,13 @@ pub struct DsaSparseMlaDecodeLog {
     pub projected_context: u32,
 }
 
-/// Sparse GQA paged attention as the op prices it: one launch over `num_rows`
-/// rows, the row-weighted mean of its two context groups' times, each
-/// evaluated at `num_rows`. `context_groups` is `(rows, mean context)` of the
-/// rows below the selection budget, then of the rows at or above it.
+/// Sparse GQA attention as the op prices it: one launch over `num_rows` rows,
+/// the row-weighted mean of its context groups' times, each evaluated at
+/// `num_rows`. `context_groups` is `(rows, context)` of each group.
 #[derive(Clone, Serialize)]
 pub struct SparseGqaAttentionLog {
     pub num_rows: u32,
-    pub context_groups: [(u32, u32); 2],
-}
-
-/// Sparse-indexer top-k leaf: the cells of the decode call and of the prefill
-/// call that chose this leaf's backend, each `(rows, context)`. A call that ran
-/// on the other backend is absent.
-#[derive(Clone, Serialize)]
-pub struct SparseIndexerTopkLog {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub decode: Option<(u32, u32)>,
-    pub prefill: Vec<(u32, u32)>,
+    pub context_groups: Vec<(u32, u32)>,
 }
 
 /// DSA indexer prefill fan-in: every request-local `(Q, N)` cell aggregated by
@@ -261,6 +236,7 @@ log_inputs! {
     CandidateBlockMax => CandidateBlockMaxKernelInput,
     DeepSelectTopk => DeepSelectTopkKernelInput,
     FixedCollective => FixedCollectiveKernelInput,
+    PartialOutputAllToAll => PartialOutputAllToAllKernelInput,
     FusedBlockIndexerDecode => FusedBlockIndexerDecodeKernelInput,
     FusedBlockIndexerPrefill => FusedBlockIndexerPrefillKernelInput,
     SparseSharedKvMqaAttention => SparseSharedKvMqaAttentionKernelInput,
@@ -269,11 +245,11 @@ log_inputs! {
     SparseMlaShardQ => SparseMlaShardQKernelInput,
     GdnCausalConvDecode => GdnCausalConvDecodeKernelInput,
     GdnCausalConvPrefill => GdnCausalConvPrefillKernelInput,
-    GdnCausalConvPrefillFanIn => GdnCausalConvPrefillLog,
     GdnChunkDeltaRule => GdnChunkDeltaRuleKernelInput,
     GdnGatedRmsNorm => GdnGatedRmsNormKernelInput,
     SigmoidGatedRmsNorm => SigmoidGatedRmsNormKernelInput,
     GdnPrefillPostConv => GdnPrefillPostConvKernelInput,
+    GdnPrefillConvPrep => GdnPrefillConvPrepKernelInput,
     GdnRecurrentDecode => GdnRecurrentDecodeKernelInput,
     GdnRecurrentDecodeGatedNorm => GdnRecurrentDecodeGatedNormKernelInput,
     KdaChunkPrefill => KdaChunkPrefillKernelInput,
@@ -326,6 +302,7 @@ log_inputs! {
     MlaRopeQuantizeFp8 => MlaRopeQuantizeFp8KernelInput,
     MoeFinalizeFuseShared => MoeFinalizeFuseSharedKernelInput,
     MhcRmsNorm => MhcRmsNormKernelInput,
+    HcLowRank => HcLowRankKernelInput,
     MoeAlltoall => MoeAlltoallKernelInput,
     MoeAlltoallPrepare => MoeAlltoallPrepareKernelInput,
     AttnPrefill => AttnPrefillLog,
@@ -342,7 +319,7 @@ log_inputs! {
     DsaMqaLogitsPrefill => DsaMqaLogitsPrefillKernelInput,
     DsaPagedMqaLogitsDecode => DsaPagedMqaLogitsDecodeKernelInput,
     DsaPersistentTopkDecode => DsaPersistentTopkDecodeRequests,
-    SparseIndexerTopkLaunch => DsaPersistentTopkDecodeKernelInput,
+    SparseIndexerTopk => DsaPersistentTopkDecodeKernelInput,
     DsaPooledIndexCacheUpdate => DsaPooledIndexCacheUpdateKernelInput,
     DsaPooledTopkPageTable => DsaPooledTopkPageTableKernelInput,
     DsaPooledLogitsPageTable => DsaPooledLogitsPageTableKernelInput,
@@ -355,10 +332,14 @@ log_inputs! {
     MultiAddRmsNorm => MultiAddRmsNormKernelInput,
     SiluAndMul => SiluAndMulKernelInput,
     GroupedRmsNorm => GroupedRmsNormKernelInput,
+    PairedRmsNorm => PairedRmsNormKernelInput,
+    RecurrentStateCopy => RecurrentStateCopyKernelInput,
+    SpeculativeRejectionSample => SpeculativeRejectionSampleKernelInput,
     GroupedConvResidualRmsNorm => GroupedConvResidualRmsNormKernelInput,
     LayeredKvNormRopeCacheWrite => LayeredKvNormRopeCacheWriteKernelInput,
     QkNormRopeFp8KvWrite => QkNormRopeFp8KvWriteKernelInput,
     QkNormRopeFp8KvWritePooledIndex => QkNormRopeFp8KvWritePooledIndexKernelInput,
+    ExpertWeightedSiluAndMul => ExpertWeightedSiluAndMulKernelInput,
     ScaledSilu => ScaledSiluKernelInput,
     StaticFp8Quant => StaticFp8QuantKernelInput,
     HostRowCacheAdmit => HostRowCacheAdmitKernelInput,
@@ -367,11 +348,10 @@ log_inputs! {
     QkRmsNormRopeGate => QkRmsNormRopeGateKernelInput,
     SparseGqaPagedAttention => SparseGqaAttentionLog,
     SparseGqaPagedAttentionLaunch => SparseGqaPagedAttentionKernelInput,
-    SparseIndexerTopk => SparseIndexerTopkLog,
-    SparseIndexExpand => SparseIndexExpandKernelInput,
     SparseIndexerLogitsDecode => SparseIndexerLogitsDecodeKernelInput,
     SparseIndexerLogitsPrefill => SparseIndexerLogitsPrefillKernelInput,
-    SparseIndexerPrepare => SparseIndexerPrepareKernelInput,
+    SparseAttentionPrepare => SparseAttentionPrepareKernelInput,
+    BlockSparseGqaPrefillLaunch => BlockSparseGqaPrefillKernelInput,
     AllReduce   => AllReduceKernelInput,
     AllGather => AllGatherKernelInput,
     ReduceScatter => ReduceScatterKernelInput,

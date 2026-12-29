@@ -269,6 +269,7 @@ impl CompressedSparseMlaPrefillSpec {
     /// up to 39% off its TFLOPS.
     fn off_grid(
         config: &<Self as KernelSpec>::Config,
+        _grid: &SweepGrid,
         input: &<Self as KernelSpec>::Input,
         _backend: &'static str,
     ) -> OffGrid<<Self as KernelSpec>::Input> {
@@ -352,7 +353,7 @@ mod tests {
             query_context_pairs: vec![(16, 4096); 130],
         };
         let OffGrid::Launches(launches) =
-            CompressedSparseMlaPrefillSpec::off_grid(&config, &input, "vllm_flashmla_bf16")
+            CompressedSparseMlaPrefillSpec::off_grid(&config, &CompressedSparseMlaPrefillSpec::sweep_grid(&config), &input, "vllm_flashmla_bf16")
         else {
             panic!("130 requests must split into launches");
         };

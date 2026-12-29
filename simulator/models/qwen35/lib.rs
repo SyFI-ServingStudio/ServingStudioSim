@@ -1,4 +1,5 @@
 //! Qwen3.8-27B-NVFP4 on vLLM, one GPU: Gated DeltaNet (GDN) layers alternate with output-gated GQA layers; every FFN is a dense MLP.
+//! Follows the vLLM fork of its captures, 892da082.
 //!
 //! Each norm kernel also adds up the pending terms (residual, attention output, MLP output), so layers pass on the terms not yet added.
 //! The GDN recurrence takes one of three paths: a pure decode batch is one packed launch; prefill runs the chunk delta rule; in a mixed
@@ -334,8 +335,7 @@ impl Qwen35 {
         }
         let stores = MultiAddNormStores { sum: false, normed: true, fp8: false };
         let normed = op::multi_add_rms_norm("final_norm", &addends, self.final_norm, stores).normed.expect("the bf16 output was requested");
-        let hidden_bytes = self.hidden.clone() * ACTIVATION.size_bytes();
-        let last_tokens = op::elementwise_with_bytes("logits_select", &[normed], RowCountSource::Requests, hidden_bytes.clone() + INDEX_BYTES, hidden_bytes, self.hidden.clone(), ACTIVATION);
+        let last_tokens = op::indexed_row_copy("logits_select", normed, RowCountSource::Requests, "index_select", RowCopyOutput::New);
         dsl::output_port("logits", vec![nvfp4_linear("lm_head", last_tokens, self.lm_head)]);
     }
 }

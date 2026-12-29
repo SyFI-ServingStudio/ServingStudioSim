@@ -16,8 +16,8 @@
 //! uniform batch gets its own measured time back.
 //!
 //! Against mixed batches measured on B200 (longest request 8192 to 524288, 10%
-//! to 75% of the keys a uniform batch would have; `context_mode`
-//! `ragged_measured_*`), batches past one wave are off by 4 to 5% on average on
+//! to 75% of the keys a uniform batch would have; scores drawn from one served
+//! indexer's), batches past one wave are off by 4 to 5% on average on
 //! `vllm_cuda` and `deep_select` and 9% on `vllm_cuda_graph`. The longest
 //! context alone is 90 to 123% off, the mean context 13 to 16%.
 //!
@@ -323,7 +323,7 @@ mod tests {
             logits_row_stride: Dim::param("logits_row_stride", FULL_MAX_MODEL_LEN),
             logits_dtype: DType::Fp32,
             index_dtype: "int32".to_string(),
-            context_mode: "uniform".to_string(),
+            context_mode: "uniform_random".to_string(),
         }
     }
 
@@ -348,7 +348,7 @@ mod tests {
             assert_eq!(cfg.logits_row_stride, FULL_MAX_MODEL_LEN);
             assert_eq!(cfg.logits_dtype, DType::Fp32);
             assert_eq!(cfg.index_dtype, "int32");
-            assert_eq!(cfg.context_mode, "uniform");
+            assert_eq!(cfg.context_mode, "uniform_random");
         }
     }
 
@@ -373,7 +373,7 @@ mod tests {
                 },
                 "logits_dtype": "fp32",
                 "index_dtype": "int32",
-                "context_mode": "uniform",
+                "context_mode": "uniform_random",
             })
         );
     }
@@ -623,7 +623,7 @@ mod tests {
         );
         assert_eq!(fields.get("logits_dtype"), Some(&Value::from("fp32")));
         assert_eq!(fields.get("index_dtype"), Some(&Value::from("int32")));
-        assert_eq!(fields.get("context_mode"), Some(&Value::from("uniform")));
+        assert_eq!(fields.get("context_mode"), Some(&Value::from("uniform_random")));
         assert_eq!(payload.backend(), Some(VLLM_BACKEND));
     }
 

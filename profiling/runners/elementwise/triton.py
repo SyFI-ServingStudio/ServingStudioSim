@@ -39,19 +39,11 @@ try:
     import triton
     import triton.language as tl
 
-    _TRITON_CONFIGS = [
-        triton.Config({"BLOCK_SIZE": 512}, num_warps=4),
-        triton.Config({"BLOCK_SIZE": 1024}, num_warps=4),
-        triton.Config({"BLOCK_SIZE": 2048}, num_warps=4),
-        triton.Config({"BLOCK_SIZE": 4096}, num_warps=8),
-        triton.Config({"BLOCK_SIZE": 8192}, num_warps=8),
-    ]
-
-    @triton.autotune(configs=_TRITON_CONFIGS, key=["OUTPUT_SIZE", "FAN_IN"])
     @triton.jit
     def _elementwise_fan_kernel(
         input_ptr,
         output_ptr,
+        INPUT_SIZE: tl.constexpr,
         OUTPUT_SIZE: tl.constexpr,
         FAN_IN: tl.constexpr,
         USE_INT64: tl.constexpr,
@@ -64,9 +56,11 @@ try:
             pid = pid.to(tl.int64)
             block_size = tl.full((), BLOCK_SIZE, tl.int64)
             output_size = tl.full((), OUTPUT_SIZE, tl.int64)
+            input_size = tl.full((), INPUT_SIZE, tl.int64)
             offsets = pid * block_size + tl.arange(0, BLOCK_SIZE).to(tl.int64)
             mask = offsets < output_size
         else:
+            input_size = INPUT_SIZE
             offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
             mask = offsets < OUTPUT_SIZE
         acc = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
@@ -75,15 +69,18 @@ try:
                 fan_offset = fan_idx.to(tl.int64) * output_size
             else:
                 fan_offset = fan_idx * OUTPUT_SIZE
+            load_mask = mask
+            if INPUT_SIZE % OUTPUT_SIZE:
+                # The last chunk ends inside the output: read no byte past the input.
+                load_mask = mask & (fan_offset + offsets < input_size)
             values = tl.load(
                 input_ptr + fan_offset + offsets,
-                mask=mask,
+                mask=load_mask,
                 other=0,
             ).to(tl.int32)
             acc += values
         tl.store(output_ptr + offsets, acc.to(tl.uint8), mask=mask)
 
-    @triton.autotune(configs=_TRITON_CONFIGS, key=["OUTPUT_SIZE"])
     @triton.jit
     def _elementwise_zero_kernel(
         output_ptr,
@@ -109,27 +106,43 @@ except ImportError as exc:  # pragma: no cover - exercised only without triton
     _TRITON_IMPORT_ERROR = exc
 
 
-def _rounded_fan_in(input_size_bytes: int, output_size_bytes: int) -> int:
-    return max(1, int(input_size_bytes / output_size_bytes + 0.5))
+def _tile(fan_in: int) -> tuple[int, int]:
+    """Output bytes and warps of a program, by its inputs per output byte.
+
+    No engine launches this kernel, so there is no production choice to follow,
+    and autotune's own choice differs between processes: on B200, 3.25 MiB copied
+    took 2.79 or 3.53 us by the tile picked. The more inputs, the more bytes a
+    program reads one after another, so the smaller its share of the output; the
+    size of the buffers does not matter, and a curve over sizes runs one tile.
+    Of tiles of 256 to 8192 bytes, on B200, for 1 to 32 inputs and outputs of
+    8 KiB to 256 MiB, this one is at most 18% slower than the fastest.
+    """
+    if fan_in <= 3:
+        return 4096, 8
+    return (1024, 4) if fan_in <= 8 else (512, 4)
+
+
+def _fan_in(input_size_bytes: int, output_size_bytes: int) -> int:
+    """Output-sized chunks the input spans; the last may be partial."""
+    return -(-input_size_bytes // output_size_bytes)
 
 
 def _requires_int64_offsets(input_size_bytes: int, output_size_bytes: int) -> bool:
     """Whether the launched buffers cross Triton's signed-int32 index range."""
-    effective_input = (
-        _rounded_fan_in(input_size_bytes, output_size_bytes) * output_size_bytes
-        if input_size_bytes > 0
-        else 0
-    )
-    return max(effective_input, output_size_bytes) > _INT32_MAX
+    # The offsets run over whole chunks, also where the last one is masked.
+    spanned = _fan_in(input_size_bytes, output_size_bytes) * output_size_bytes
+    return max(spanned, output_size_bytes) > _INT32_MAX
 
 
 @dataclass(frozen=True)
 class ElementwiseLaunch:
-    """One byte-level launch: ``fan_in`` chunks of ``input_tensor`` into
-    ``output_tensor`` (both uint8), or a zero fill when ``fan_in`` is 0."""
+    """One byte-level launch: ``input_tensor``, read as ``fan_in`` output-sized
+    chunks, into ``output_tensor`` (both uint8), or a zero fill when ``fan_in``
+    is 0. It reads and writes exactly the bytes asked for."""
 
     input_tensor: Any
     output_tensor: Any
+    input_size_bytes: int
     output_size_bytes: int
     fan_in: int
     use_int64: bool
@@ -141,22 +154,26 @@ class ElementwiseLaunch:
     def run(self) -> None:
         output_size_bytes = self.output_size_bytes
 
-        def grid(meta):
-            return (triton.cdiv(output_size_bytes, meta["BLOCK_SIZE"]),)
-
+        block_size, num_warps = _tile(self.fan_in)
+        grid = (triton.cdiv(output_size_bytes, block_size),)
         if self.fan_in == 0:
             _elementwise_zero_kernel[grid](
                 self.output_tensor,
                 OUTPUT_SIZE=output_size_bytes,
                 USE_INT64=self.use_int64,
+                BLOCK_SIZE=block_size,
+                num_warps=num_warps,
             )
         else:
             _elementwise_fan_kernel[grid](
                 self.input_tensor,
                 self.output_tensor,
+                INPUT_SIZE=self.input_size_bytes,
                 OUTPUT_SIZE=output_size_bytes,
                 FAN_IN=self.fan_in,
                 USE_INT64=self.use_int64,
+                BLOCK_SIZE=block_size,
+                num_warps=num_warps,
             )
 
 
@@ -167,14 +184,14 @@ def prepare_elementwise(
         raise ProfilerNotImplemented(
             "triton is required for the triton elementwise runner"
         ) from _TRITON_IMPORT_ERROR
-    fan_in = _rounded_fan_in(input_size_bytes, output_size_bytes) if input_size_bytes else 0
     output_tensor = torch.empty(output_size_bytes, dtype=torch.uint8, device="cuda")
-    input_tensor = torch.empty(fan_in * output_size_bytes or 1, dtype=torch.uint8, device="cuda")
+    input_tensor = torch.empty(input_size_bytes or 1, dtype=torch.uint8, device="cuda")
     return ElementwiseLaunch(
         input_tensor,
         output_tensor,
+        input_size_bytes,
         output_size_bytes,
-        fan_in,
+        _fan_in(input_size_bytes, output_size_bytes),
         _requires_int64_offsets(input_size_bytes, output_size_bytes),
     )
 
@@ -199,15 +216,7 @@ def profile_elementwise(
         launch = prepare_elementwise(torch, input_size_bytes, output_size_bytes)
         run_once = launch.run
 
-        # The @autotune'd Triton kernel benchmarks every config on its FIRST
-        # launch for a new (OUTPUT_SIZE, FAN_IN) key. Those trial launches would
-        # otherwise fall inside the CUPTI capture window and be summed into the
-        # measured kernel time (~17x inflation: a shape is profiled once in a
-        # fresh subprocess, so every DB row was the polluted first call). Warm up
-        # so autotune resolves OUTSIDE the window — mirrors ref's warmup=100
-        # before its capture. Autotune caches after one launch; a few warmups are
-        # cheap insurance. (Other runners skip warmup safely because flashinfer /
-        # deepgemm kernels aren't Triton-autotuned.)
+        # The first launch compiles the kernel.
         time_ms = Timer.cupti(run_once, warmup=5, kernel_name=launch.kernel_name)
         energy_j = Energy.perf(
             run_once,

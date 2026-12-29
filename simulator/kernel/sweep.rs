@@ -54,6 +54,13 @@ impl SweepGrid {
         out
     }
 
+    /// Cells whose tensors, `bytes` for the cell at the given coordinates, pass
+    /// [`MAX_PROFILE_ALLOCATION_BYTES`]: an `infeasible_mask`, empty when all fit.
+    pub fn too_large_to_profile(&self, bytes: impl Fn(&[f64]) -> f64) -> Vec<bool> {
+        let mask = self.expand(|cell| bytes(cell) > MAX_PROFILE_ALLOCATION_BYTES);
+        if mask.contains(&true) { mask } else { Vec::new() }
+    }
+
     /// N-D escape hatch. Calls `f` with a slice of length `axes.len()` for every
     /// point in the cartesian product, row-major over the axes.
     pub fn expand<T>(&self, mut f: impl FnMut(&[f64]) -> T) -> Vec<T> {
@@ -200,6 +207,14 @@ impl Axis {
         out
     }
 
+    /// The increasing `points` through the first at or past `limit`, so the
+    /// largest input the limit admits lies between points.
+    pub fn through(mut points: Vec<f64>, limit: u32) -> Vec<f64> {
+        let last = points.iter().position(|&point| point >= f64::from(limit));
+        points.truncate(last.map_or(points.len(), |index| index + 1));
+        points
+    }
+
     /// Hand-picked values; preserves declaration order.
     pub fn values(vs: impl IntoIterator<Item = u32>) -> Vec<f64> {
         vs.into_iter().map(|v| v as f64).collect()
@@ -238,19 +253,21 @@ impl Axis {
     /// Shared "token-axis" curve. Used by GEMM-M, RmsNorm-M, AllReduce
     /// message_size, attention seq_len, etc.
     ///
-    /// Curve shape (63 strictly-increasing points, dedupe-on-seam):
+    /// Curve shape (67 strictly-increasing points, dedupe-on-seam):
     ///   - `[32, 64, 128, 256]`             pow2 doublings
     ///   - `256..=4096` step 128            dense mid-range
     ///   - `4096..=8192` step 256
     ///   - `8192..=16384` step 1024
     ///   - `16384..=32768` step 4096
-    ///   - `[65536]`                        long-context cap
+    ///   - `65536..=1048576`                pow2 doublings, to the longest context
+    ///
+    /// A kernel whose rows are too wide for the last points drops them in its
+    /// `infeasible_mask`, and one that cannot launch them says so in `backend_runs`.
     ///
     /// Profiler-side contract: every value in this curve must be a row in the
     /// corresponding Python `perf_api` table. Adding or removing points here
     /// requires the Python profiler to resample, otherwise `Kernel::build` will
-    /// fail with `BuildError::MissingEntry`. Build-cache-only paths can
-    /// `enable_jit_profiling()` to fill missing rows on demand.
+    /// fail with `BuildError::MissingEntry`. A `build-cache-only` run fills the missing rows.
     pub fn token_axis() -> Vec<f64> {
         Self::chain([
             Self::pow2(5, 8),
@@ -258,7 +275,7 @@ impl Axis {
             Self::arithmetic(4096, 8192, 256),
             Self::arithmetic(8192, 16384, 1024),
             Self::arithmetic(16384, 32768, 4096),
-            Self::values([65536]),
+            Self::pow2(16, 20),
         ])
     }
 }
@@ -290,7 +307,7 @@ mod tests {
         let curve = Axis::token_axis();
         // Endpoints.
         assert_eq!(curve.first().copied(), Some(32.0));
-        assert_eq!(curve.last().copied(), Some(65536.0));
+        assert_eq!(curve.last().copied(), Some(1_048_576.0));
         // Strictly increasing — segments are sorted ascending and Axis::chain
         // dedupes seam values, so no equal-adjacent pairs survive.
         for window in curve.windows(2) {
@@ -309,8 +326,8 @@ mod tests {
                 "seam value {seam} must appear exactly once",
             );
         }
-        // 4 + 31 + 17 + 9 + 5 + 1 = 67 raw points, minus 4 seam dedupes = 63.
-        assert_eq!(curve.len(), 63);
+        // 4 + 31 + 17 + 9 + 5 + 5 = 71 raw points, minus 4 seam dedupes = 67.
+        assert_eq!(curve.len(), 67);
     }
 
     #[test]

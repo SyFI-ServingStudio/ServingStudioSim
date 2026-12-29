@@ -5,14 +5,15 @@
 //! never exposes an unfinalized intermediate.
 //!
 //! This is the unquantized sibling of `nvfp4_fused_moe`: same routing identity,
-//! same per-rank expert histogram, same sweep coordinate. It exists because the
-//! GLM-5.2 MTP draft layer runs BF16 weights while the target layers run NVFP4,
-//! so costing the draft through the NVFP4 table would price the wrong weights.
+//! same per-rank expert histogram, same sweep coordinate. It exists because
+//! a draft layer can run BF16 weights beside NVFP4 target layers, and the NVFP4
+//! table would price the wrong weights.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
 use crate::expert_demand::ExpertDemand;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
+use crate::kernels::nvfp4_fused_moe::routed_rows_per_call;
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -74,6 +75,15 @@ impl KernelSpec for Bf16FusedMoeSpec {
     /// report that it moved.
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         config.expert_demand.prepare().map(|_| ())
+    }
+
+    /// The runner's rows per call ([`routed_rows_per_call`]).
+    fn backend_runs(config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        routed_rows_per_call(backend, DType::Bf16).is_none_or(|most| spec.uint("num_tokens") * u64::from(config.top_k) <= most)
+    }
+
+    fn backend_limit(_config: &Self::Config, backend: &'static str) -> Option<String> {
+        routed_rows_per_call(backend, DType::Bf16).map(|most| format!("{most} rows (tokens x top_k) per call"))
     }
 
     fn enumerate(
@@ -235,7 +245,7 @@ mod tests {
 
         assert_eq!(bf16.axes(), nvfp4_axis.axes());
         assert_eq!(bf16.axes()[0].first(), Some(&1.0));
-        assert_eq!(bf16.axes()[0].last(), Some(&65536.0));
+        assert_eq!(bf16.axes()[0].last(), Some(&1_048_576.0));
         assert!(bf16.axes()[0].windows(2).all(|pair| pair[0] < pair[1]));
     }
 

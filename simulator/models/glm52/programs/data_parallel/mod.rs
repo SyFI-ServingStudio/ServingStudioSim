@@ -10,6 +10,9 @@
 //! ```
 //! There is no all-reduce across ranks. The ranks replay CUDA graphs together, padded to one size; which
 //! part of attention keeps the rank's own rows is in [`crate::layers::attention`].
+//!
+//! No capture of this deployment exists. Padding follows vLLM 0.36.0: the grouped top-k marks it -1 and the experts skip it. (Fork
+//! 3f667d7eb, of the DFlash2 capture, had no such mark in this top-k and sent padding to experts.)
 
 pub mod rules;
 #[cfg(test)]
@@ -18,7 +21,7 @@ mod program_tests;
 mod tests;
 
 use contract::{IterwiseUnifiedModel, KvHostOffload, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
-use model_shared::cuda_graphs::PADDING_PRICED_AS_ROUTED;
+use model_shared::cuda_graphs::PADDING_PRICED_AS_FREE;
 use model_shared::expert_exchange::ExpertExchange;
 use crate::config::{Glm52ModelCfg, Glm52MtpMode};
 use crate::programs::data_parallel::rules::{
@@ -52,10 +55,11 @@ use crate::dflash2::{check_dflash2, Dflash2Deployment};
 use crate::layers::decoder::{DecoderLayer, FeedForward, Hidden};
 use crate::vllm_backends::common_backends;
 
-/// Rows a rank launches outside attention: if the busiest rank fits in a CUDA graph, every rank pads to that capture size; otherwise the
-/// rank's own rows, 0 with no requests. The batch's `PaddedTokens` are the rows it brings to the EP exchange: the same, but an empty rank
-/// brings its dummy batch.
+/// Rows a rank launches outside attention, the batch's `PaddedTokens`: if the busiest rank fits in a CUDA graph, every rank pads to that
+/// capture size; otherwise the rank's own rows. A rank without requests has the rows of its dummy batch.
 const GRAPH_ROWS: RowCountSource = RowCountSource::Named("graph_rows");
+/// The rows that go to experts: a rank's own, without the graph's padding or an idle rank's dummy batch, which the engine marks as padding.
+const SCHEDULED_ROWS: RowCountSource = RowCountSource::Named("scheduled_rows");
 /// Iterations where the indexer is sharded by context for the prefill requests.
 const INDEXER_SHARDED: &str = "indexer_sharded";
 /// The query shards a rank sends and the candidates it gets back, counted in 8 KiB rows.
@@ -70,6 +74,8 @@ const HOST_COPY_STREAM: AsyncStream = AsyncStream::new("host_copy");
 struct ExpertInputs {
     /// Normalized activation [GRAPH_ROWS, hidden], read by the shared experts.
     normed: Tensor,
+    /// The shared experts' output in steps with many rows; None when MegaMoE holds them.
+    serial_shared: Option<Tensor>,
     quantized: Tensor,
     topk_weights: Tensor,
     topk_ids: Tensor,
@@ -203,17 +209,15 @@ impl Glm52DataParallel {
             let logits = moe.router_logits(normed);
             let logits = op::approximate_dtype("moe.router_scores", logits, DType::Fp32, Approximation::PriceOnly("the router scores in fp32; it is priced as a bf16 gemm"));
             let (topk_weights, topk_ids) = op::grouped_topk_select("moe.router_select", logits, self.score_bias, &moe.routing);
-            if !self.mega_moe {
-                dsl::when(&shared_experts_overlap().negated(), || moe.shared_experts.forward(normed));
-            }
-            ExpertInputs { normed, quantized: op::nvfp4_quant("moe.routed_input_quant", normed, NVFP4_GROUP, "linear_e4m3"), topk_weights, topk_ids }
+            let serial_shared = (!self.mega_moe).then(|| dsl::when(&shared_experts_overlap().negated(), || moe.shared_experts.forward(normed)));
+            ExpertInputs { normed, serial_shared, quantized: op::nvfp4_quant("moe.routed_input_quant", normed, NVFP4_GROUP, "linear_e4m3"), topk_weights, topk_ids }
         })
     }
 
-    /// Gather → routed experts of each EP rank → reduce-scatter, with each rank's shared experts beside it on the aux stream. Returns
-    /// each rank's routed output; adding the shared experts' output is not priced.
+    /// Gather → routed experts of each EP rank → reduce-scatter, with each rank's shared experts beside it on the aux stream; then each
+    /// rank adds the two.
     fn exchange_and_combine(&self, moe: &MoeWeights, inputs: &[ExpertInputs]) -> Vec<Tensor> {
-        let (shared_done, _) = dsl::start_async(SHARED_EXPERTS_STREAM, || self.each_rank(|rank| {
+        let (shared_done, overlapped) = dsl::start_async(SHARED_EXPERTS_STREAM, || self.each_rank(|rank| {
             dsl::when(&has_rows(GRAPH_ROWS), || dsl::when(&shared_experts_overlap(), || moe.shared_experts.forward(inputs[rank as usize].normed)))
         }));
         let entered = |name: &str, value: fn(&ExpertInputs) -> Tensor| -> Vec<Tensor> {
@@ -224,13 +228,18 @@ impl Glm52DataParallel {
         let (gathered, gathered_weights, gathered_ids) = op::moe_ep_quantized_all_gather("moe.dispatch", &quantized, &weights, &ids, &self.group);
         // EP ranks are ordered by load; each is priced on all the gathered rows.
         let partial = dsl::per_rank(self.rank_count(), |rank| {
-            let output = op::gathered_fused_moe("moe.routed_experts", gathered, DType::Bf16, NVFP4_GROUP, &[gathered_weights, gathered_ids], moe.experts[rank as usize], &moe.routing, rank, None);
-            dsl::approximate_last_call(PADDING_PRICED_AS_ROUTED);
+            let output = op::gathered_fused_moe("moe.routed_experts", gathered, DType::Bf16, NVFP4_GROUP, &[gathered_weights, gathered_ids], moe.experts[rank as usize], &moe.routing, SCHEDULED_ROWS, rank, None);
+            dsl::approximate_last_call(PADDING_PRICED_AS_FREE);
             output
         });
         let routed = op::moe_ep_reduce_scatter("moe.combine", &partial, RowCountSource::PaddedTokens, &self.group);
         dsl::wait(shared_done);
-        routed
+        self.each_rank(|rank| dsl::when(&has_rows(GRAPH_ROWS), || {
+            let rank = rank as usize;
+            let serial = inputs[rank].serial_shared.expect("the shared experts run on their own");
+            let shared = dsl::select(&shared_experts_overlap(), overlapped[rank], serial, "moe.shared_output");
+            op::add("moe.add_shared", shared, with_rows(routed[rank], GRAPH_ROWS, "moe.routed_rows"))
+        }))
     }
 
     /// The exchange, the routed experts and the shared experts in one launch.
@@ -253,7 +262,7 @@ impl Glm52DataParallel {
             max_rows_per_rank: MAX_RANK_BATCH_TOKENS,
         };
         let shared = FusedSharedExperts { count: moe.shared_expert_count, weights: moe.shared_experts.weights().to_vec() };
-        op::mega_moe("moe.mega_moe", &ranks, RowCountSource::Tokens, Some(shared), DType::Bf16, &experts, false)
+        op::mega_moe("moe.mega_moe", &ranks, SCHEDULED_ROWS, Some(shared), DType::Bf16, &experts, false)
     }
 }
 
@@ -305,7 +314,6 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DpAtt
         max_model_len: parallel.max_model_len,
         verify_width: draft_tokens + 1,
         linear_dtype: DType::Bf16,
-        decode_topk_measured: parallel.dsa_topk_decode.context_mode().is_some(),
         kernels: AttentionKernels::TrtllmFp8,
         scoring_heads: None,
         prefill_rows_follow_decode: parallel.indexer_shard_min_context.is_none(),
@@ -323,7 +331,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DpAtt
     let mut layout = target_kv_layout(host_offload);
     let recording = dsl::record(&parallel.gpu_name, || {
         dsl::provide_row_counts(crate::batch::PROVIDED_ROW_COUNTS);
-        dsl::provide_row_counts(&[GRAPH_ROWS, SHARD_QUERY_ROWS, SHARD_CANDIDATE_ROWS]);
+        dsl::provide_row_counts(&[GRAPH_ROWS, SCHEDULED_ROWS, SHARD_QUERY_ROWS, SHARD_CANDIDATE_ROWS]);
         let hidden = model.hidden_dim.clone();
         let draft = options.dflash2.as_ref().map(|dflash2| {
             let single = CommunicationGroup { rank_count: 1, fabric: Fabric::Nvlink };
@@ -422,9 +430,10 @@ impl UnisonGlm52DpModel {
             };
             let mut rank_batch = rank_batch
                 .with_row_count("graph_rows", batch.rows[rank])
+                .with_row_count("scheduled_rows", input.groups[rank].batch_tokens)
                 .with_row_count("indexer_shard_query_rows", eight_kib_rows(shard_rows[rank], INDEXER_SHARD_QUERY_BYTES))
                 .with_row_count("indexer_shard_candidate_rows", eight_kib_rows(shard_rows[rank], INDEXER_SHARD_CANDIDATE_BYTES * self.parallel.indexer_shard_candidates));
-            rank_batch.padded_token_count = batch.collective_tokens[rank];
+            rank_batch.padded_token_count = batch.rows[rank];
             rank_batch.decode_requests = decode_kv_lens.into_iter().map(DecodeRequest::single).collect();
             rank_batch
         }).collect();
@@ -435,7 +444,8 @@ impl UnisonGlm52DpModel {
 
     fn iteration_batch(&self, rank_batches: Vec<IterationBatch>) -> IterationBatch {
         let sharded = rank_batches.iter().any(|rank_batch| rank_batch.resolve_row_count(SHARD_QUERY_ROWS) > 0);
-        IterationBatch::from_rank_batches(rank_batches).with_flag(INDEXER_SHARDED, sharded)
+        let scheduled = rank_batches.iter().map(|rank_batch| rank_batch.resolve_row_count(SCHEDULED_ROWS)).sum();
+        IterationBatch::from_rank_batches(rank_batches).with_flag(INDEXER_SHARDED, sharded).with_row_count("scheduled_rows", scheduled)
     }
 
     fn unified_batch(&self, input: &UnifiedArchInput) -> IterationBatch {

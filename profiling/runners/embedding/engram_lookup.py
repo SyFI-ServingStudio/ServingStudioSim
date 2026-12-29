@@ -214,6 +214,7 @@ def _lookup_module(
         vocab_end_idx=rows,
         dim=_HEAD_DIM,
         block_size=_QUANT_BLOCK,
+        packed_fp4=False,
         _num_sms=torch.cuda.get_device_properties(device).multi_processor_count,
         _storage=lambda: views,
         _uses_small_host_pages=host,

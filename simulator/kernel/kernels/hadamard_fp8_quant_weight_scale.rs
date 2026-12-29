@@ -6,7 +6,7 @@
 //! GEMM (`[q_b | wq_b]`), this kind replaces `hadamard_fp8_quant` on the
 //! contiguous projection output and the separate weight-scale launch.
 
-use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
+use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind, INDEX_32BIT_ELEMENTS};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
@@ -49,6 +49,22 @@ impl KernelSpec for HadamardFp8QuantWeightScaleSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    /// The whole GEMM row in and the FP8 query heads out.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from((config.lead_cols.get() + config.num_heads.get() * config.head_dim.get())
+                    * config.input_dtype.size_bytes()
+                    + config.num_heads.get() * config.head_dim.get())
+        })
+    }
+
+    /// The Triton kernel offsets into the wide input row with int32
+    /// (`hadamard_fp8_quant_weight_scale_triton.py` refuses the rest).
+    fn backend_runs(_config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        let row = spec.uint("lead_cols") + spec.uint("num_heads") * spec.uint("head_dim");
+        backend != "triton" || spec.uint("num_tokens") * row < INDEX_32BIT_ELEMENTS / 2
     }
 
     fn enumerate(
@@ -103,12 +119,12 @@ mod tests {
         assert_eq!(cfg.compute_dtype(), Some(DType::Bf16));
         let grid = HadamardFp8QuantWeightScaleSpec::sweep_grid(&cfg);
         let payloads = HadamardFp8QuantWeightScaleSpec::enumerate(&cfg, &grid, "triton");
-        assert_eq!(payloads.len(), 68);
+        assert_eq!(payloads.len(), 72);
         assert_eq!(
             serde_json::to_value(payloads.last().unwrap().fields()).unwrap(),
             serde_json::json!({
                 "backend": "triton",
-                "num_tokens": 65536,
+                "num_tokens": 1048576,
                 "num_heads": 32,
                 "head_dim": 128,
                 "lead_cols": 16384,

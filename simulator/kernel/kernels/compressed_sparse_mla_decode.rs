@@ -59,13 +59,17 @@ impl SweepCoords for CompressedSparseMlaDecodeKernelInput {
     }
 }
 
+/// Valid keys per row: parts of the window, then the full window plus
+/// compressed keys.
 fn valid_axis(config: &CompressedSparseMlaDecodeKernelConfig) -> Vec<f64> {
+    let window = config.swa_window;
+    let with_extra = [0, 32, 64, 128, 256, 384, 512].map(|extra| window + extra);
     match config.compress_ratio {
-        1 => Axis::values([1, 32, 64, 96, 128]),
-        4 => Axis::values([128, 160, 192, 256, 384, 512, 640]),
-        128 => Axis::values([1, 64, 128, 160, 192, 256, 384, 512, 640])
+        1 => Axis::values([1, window / 4, window / 2, window / 4 * 3, window]),
+        4 => Axis::values(with_extra),
+        128 => Axis::chain([Axis::values([1, window / 2]), Axis::values(with_extra)])
             .into_iter()
-            .filter(|&valid| valid <= f64::from(128 + config.extra_index_capacity))
+            .filter(|&valid| valid <= f64::from(window + config.extra_index_capacity))
             .collect(),
         ratio => unreachable!("validate_config admits compress_ratio 1, 4 and 128, not {ratio}"),
     }
@@ -74,10 +78,10 @@ fn valid_axis(config: &CompressedSparseMlaDecodeKernelConfig) -> Vec<f64> {
 fn canonical_counts(
     batch_size: u32,
     total_valid_per_row: u32,
-    compress_ratio: u32,
+    config: &CompressedSparseMlaDecodeKernelConfig,
 ) -> (Vec<u32>, Vec<u32>) {
-    let swa = total_valid_per_row.min(128);
-    let extra = if compress_ratio == 1 {
+    let swa = total_valid_per_row.min(config.swa_window);
+    let extra = if config.compress_ratio == 1 {
         0
     } else {
         total_valid_per_row - swa
@@ -164,7 +168,7 @@ impl KernelSpec for CompressedSparseMlaDecodeSpec {
             let (swa_valid_counts, extra_valid_counts) = canonical_counts(
                 batch_size as u32,
                 total_valid_per_row as u32,
-                config.compress_ratio,
+                config,
             );
             ArgsPayload::new()
                 .with("backend", backend)
@@ -191,6 +195,7 @@ impl CompressedSparseMlaDecodeSpec {
     /// bandwidth and up to 29% off its TFLOPS; along batch the two agree.
     fn off_grid(
         config: &<Self as KernelSpec>::Config,
+        _grid: &SweepGrid,
         input: &<Self as KernelSpec>::Input,
         _backend: &'static str,
     ) -> OffGrid<<Self as KernelSpec>::Input> {

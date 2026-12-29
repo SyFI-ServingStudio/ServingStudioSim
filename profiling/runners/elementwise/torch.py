@@ -38,21 +38,32 @@ from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
-
-def _rounded_fan_in(input_size_bytes: int, output_size_bytes: int) -> int:
-    """Fan-in the triton runner would use, so both backends key the same shape."""
-    return max(1, int(input_size_bytes / output_size_bytes + 0.5))
+# Element widening of the same count of elements, by how many times wider the output is.
+_WIDER_DTYPES = {2: "int16", 4: "int32", 8: "int64"}
 
 
 def prepare_elementwise(torch, input_size_bytes: int, output_size_bytes: int):
-    """One launch of the byte contract, as a callable."""
+    """One launch of the byte contract, as a callable: it reads and writes exactly those bytes."""
+    widening = output_size_bytes // input_size_bytes if input_size_bytes else 0
+    widens = widening in _WIDER_DTYPES and widening * input_size_bytes == output_size_bytes
+    if input_size_bytes % output_size_bytes and not widens:
+        raise ValueError(
+            "the eager torch op reads a multiple of the output bytes, or 1/2, 1/4 or 1/8 of them; "
+            f"got {input_size_bytes} -> {output_size_bytes}"
+        )
+    input_tensor = torch.empty(max(input_size_bytes, 1), dtype=torch.uint8, device="cuda")
+    if widens:
+        # One output element per input element, in a wider dtype: the eager cast.
+        dtype = getattr(torch, _WIDER_DTYPES[widening])
+        wide_tensor = torch.empty(input_size_bytes, dtype=dtype, device="cuda")
+
+        def run_once():
+            wide_tensor.copy_(input_tensor)
+
+        return run_once
+
     output_tensor = torch.empty(output_size_bytes, dtype=torch.uint8, device="cuda")
-    fan_in = (
-        0 if input_size_bytes == 0 else _rounded_fan_in(input_size_bytes, output_size_bytes)
-    )
-    input_tensor = torch.empty(
-        max(fan_in, 1) * output_size_bytes, dtype=torch.uint8, device="cuda"
-    )
+    fan_in = input_size_bytes // output_size_bytes
 
     if fan_in == 0:
         # Zero-fill: TensorIterator's FillFunctor, one write pass.
@@ -123,15 +134,15 @@ def _copy_elements(input_size_bytes: int, output_size_bytes: int, realization: s
     input_size_bytes = int(input_size_bytes)
     output_size_bytes = int(output_size_bytes)
     if output_size_bytes <= 0 or input_size_bytes != output_size_bytes:
-        raise ValueError(f"{realization} is a copy: input_size_bytes must equal output_size_bytes > 0")
+        raise ValueError(
+            f"{realization} is a copy: input_size_bytes must equal output_size_bytes > 0"
+        )
     if output_size_bytes % 2:
         raise ValueError(f"{realization} copies bf16 elements: output_size_bytes must be even")
     return output_size_bytes // 2
 
 
-def _time_copy(
-    run_once, output_size_bytes: int, *, include_memcpy: bool = False
-) -> ComputeMetrics:
+def _time_copy(run_once, output_size_bytes: int, *, include_memcpy: bool = False) -> ComputeMetrics:
     time_ms = Timer.cupti(run_once, warmup=5, kernel_name=None, include_memcpy=include_memcpy)
     energy_j = Energy.perf(run_once, warmup=5, per_iter_time_ms=time_ms)
     bytes_accessed = 2 * output_size_bytes
@@ -174,13 +185,16 @@ def profile_elementwise_strided_copy(
     try:
         run_elements = _STRIDED_RUN_ELEMENTS
         rows = elements // run_elements
-        if elements % run_elements == 0 and rows % 2 == 0:
+        if elements % run_elements == 0 and rows % 2 == 0 and rows > 2:
             source = torch.empty(2, rows // 2, run_elements, dtype=torch.bfloat16, device="cuda")
             source.normal_()
             source = source.transpose(0, 1)
-            destination = torch.empty(rows // 2, 2, run_elements, dtype=torch.bfloat16, device="cuda")
+            destination = torch.empty(
+                rows // 2, 2, run_elements, dtype=torch.bfloat16, device="cuda"
+            )
         else:
             # Every other element of a buffer twice the size: same kernel, any count.
+            # Two runs come here too: transposed, they lie one after the other.
             pitched = torch.empty(elements, 2, dtype=torch.bfloat16, device="cuda")
             pitched.normal_()
             source = pitched[:, 0]
@@ -208,7 +222,9 @@ def profile_elementwise_cat(
 
     Eager ``cat`` lands on ``CatArrayBatchedCopy`` (vectorized when aligned), a
     different kernel from the unary map, and noticeably faster per byte at large
-    sizes. The bytes split into two near-equal bf16 inputs.
+    sizes. Past 2^31 elements ``cat`` copies each input on its own instead, with
+    ``cudaMemcpyAsync``, so the memory copies are timed too. The bytes split into
+    two near-equal bf16 inputs.
     """
     elements = _copy_elements(input_size_bytes, output_size_bytes, "cat")
     try:
@@ -230,7 +246,7 @@ def profile_elementwise_cat(
         torch.cuda.synchronize()
         if not torch.equal(destination[:first_elements], first):
             raise AssertionError("cat wrote the wrong values")
-        return _time_copy(run_once, int(output_size_bytes))
+        return _time_copy(run_once, int(output_size_bytes), include_memcpy=True)
     except RuntimeError as exc:
         raise KernelLaunchFailed(str(exc)) from exc
 
@@ -240,15 +256,21 @@ _QUERY_HEADS = 16
 _QUERY_LATENT = 512
 
 
-def _query_tokens(input_size_bytes: int, output_size_bytes: int, realization: str) -> int:
-    """Tokens of [tokens, heads, latent] these bytes hold."""
+def _query_shape(
+    input_size_bytes: int, output_size_bytes: int, realization: str
+) -> tuple[int, int, int]:
+    """The ``[tokens, heads, latent]`` tensor of these bytes.
+
+    Less than one token of all heads is one token on a rank that holds fewer.
+    """
     elements = _copy_elements(input_size_bytes, output_size_bytes, realization)
-    tokens, rest = divmod(elements, _QUERY_HEADS * _QUERY_LATENT)
-    if rest or tokens < 2:
+    heads, rest = divmod(elements, _QUERY_LATENT)
+    tokens = max(heads // _QUERY_HEADS, 1)
+    if rest or (heads > _QUERY_HEADS and heads % _QUERY_HEADS):
         raise ValueError(
-            f"{realization} needs at least two whole rows of {2 * _QUERY_HEADS * _QUERY_LATENT} bytes"
+            f"{realization} needs whole rows of {_QUERY_HEADS} heads x {_QUERY_LATENT} bf16"
         )
-    return tokens
+    return tokens, heads // tokens, _QUERY_LATENT
 
 
 def profile_elementwise_cat_transposed(
@@ -258,26 +280,22 @@ def profile_elementwise_cat_transposed(
     """``torch.cat((x.transpose(0, 1), empty), dim=-1)``: a head-major
     ``[heads, tokens, latent]`` tensor joined with a zero-width one.
 
-    The transposed input is not contiguous, so ``cat`` launches the strided
+    The transposed input of two tokens or more is not contiguous, so ``cat`` launches the strided
     ``CatArrayBatchedCopy`` rather than the contiguous variant the ``torch_cat``
     backend times; it computes an address per element and is several times slower
     than a stream.
     """
-    tokens = _query_tokens(input_size_bytes, output_size_bytes, "transposed cat")
+    tokens, heads, latent = _query_shape(input_size_bytes, output_size_bytes, "transposed cat")
     try:
         import torch
     except ImportError as exc:
         raise ProfilerNotImplemented("torch is required for the transposed cat runner") from exc
     try:
-        source = torch.empty(
-            _QUERY_HEADS, tokens, _QUERY_LATENT, dtype=torch.bfloat16, device="cuda"
-        )
+        source = torch.empty(heads, tokens, latent, dtype=torch.bfloat16, device="cuda")
         source.normal_()
         source = source.transpose(0, 1)
-        empty = torch.empty(tokens, _QUERY_HEADS, 0, dtype=torch.bfloat16, device="cuda")
-        destination = torch.empty(
-            tokens, _QUERY_HEADS, _QUERY_LATENT, dtype=torch.bfloat16, device="cuda"
-        )
+        empty = torch.empty(tokens, heads, 0, dtype=torch.bfloat16, device="cuda")
+        destination = torch.empty(tokens, heads, latent, dtype=torch.bfloat16, device="cuda")
 
         def run_once():
             torch.cat((source, empty), dim=-1, out=destination)
@@ -298,15 +316,13 @@ def profile_elementwise_masked_fill(
     """``x.masked_fill_(mask[:, None, None], 0)`` over ``[tokens, heads, latent]``
     with no row masked: every element is read and written back.
     """
-    tokens = _query_tokens(input_size_bytes, output_size_bytes, "masked fill")
+    tokens, heads, latent = _query_shape(input_size_bytes, output_size_bytes, "masked fill")
     try:
         import torch
     except ImportError as exc:
         raise ProfilerNotImplemented("torch is required for the masked fill runner") from exc
     try:
-        values = torch.empty(
-            tokens, _QUERY_HEADS, _QUERY_LATENT, dtype=torch.bfloat16, device="cuda"
-        )
+        values = torch.empty(tokens, heads, latent, dtype=torch.bfloat16, device="cuda")
         values.normal_()
         mask = torch.zeros(tokens, dtype=torch.bool, device="cuda")[:, None, None]
 

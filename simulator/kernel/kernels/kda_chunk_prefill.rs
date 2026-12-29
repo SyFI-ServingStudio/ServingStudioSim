@@ -1,12 +1,11 @@
-//! GLM-5.3-Flash Kimi Delta Attention (KDA) chunked prefill as ONE callable.
+//! Kimi Delta Attention (KDA) chunked prefill as ONE callable.
 //!
 //! Times one `chunk_kda_with_fused_gate` call exactly as the vLLM fork's
 //! prefill branch issues it: the vendored FLA Triton chain of 15 launches
 //! (q/k/v contiguous copies, qk l2norm, fused safe gate + chunk cumsum, K.Kt,
 //! triangular solve, w/u recompute, inter-chunk state scan, output). It is a
 //! separate kind from `gdn_chunk_delta_rule` (FlashInfer's single CUTLASS
-//! kernel with a scalar per-head gate) and from the six per-stage `gdn_chunk_*`
-//! kinds: KDA's gate is per channel and produced inside the callable from
+//! kernel with a scalar per-head gate): KDA's gate is per channel and produced inside the callable from
 //! `raw_g`, `A_log` and `dt_bias`.
 //!
 //! The physical input is `(T, L, D)`: total tokens, longest prefill sequence
@@ -38,9 +37,8 @@ use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Coords, Dim, KernelConfig, SweepCoords};
 
-/// Ceiling on prefill tokens `P = L*R`. Twice the 16,384-token step budget
-/// the pipeline-parallel runs schedule, so cells covering `P <= 16384` keep
-/// their upper corners profiled.
+/// Ceiling on prefill tokens `P = L*R`, a choice of what to measure: twice
+/// 16,384, so cells covering `P <= 16384` have their upper corners profiled.
 const MAX_PREFILL_TOKENS: u64 = 32_768;
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]

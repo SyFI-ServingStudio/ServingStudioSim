@@ -1,14 +1,15 @@
 use crate::bridge::KernelMetrics;
 use crate::cache::interp::{
-    locate, CoverageFlags, LeafMetrics, Metrics4, MONOTONICITY_TOLERANCE,
+    blend_with_missing, locate, CoverageFlags, LeafMetrics, Metrics4, MONOTONICITY_TOLERANCE,
 };
 use crate::cache::{peak_over_cells, Cache, OutlierKind, OutlierWarning, PeakRates};
 use crate::sweep::SweepGrid;
 
 /// Trilinear interpolation over an exactly three-dimensional rectangular grid.
 /// Samples are dense row-major over `(x0, x1, x2)`, with axis 2 varying fastest.
-/// Non-finite samples follow the same safe convex-renormalization policy as
-/// [`super::Cache2DLinear`].
+/// Cells with missing corners are read as [`super::Cache2DLinear`] reads them,
+/// a missing corner on the plane of a face's other three; one that no face can
+/// give leaves an average flagged `EXTRAPOLATED`.
 #[derive(Clone, Debug)]
 pub struct Cache3DLinear {
     axes: [Vec<f32>; 3],
@@ -164,6 +165,13 @@ impl Cache3DLinear {
                 }
             }
             return Some((acc, outside));
+        }
+
+        // As `Cache2DLinear` reads a cell that lacks one corner, on each face.
+        if let Some((metrics, past)) =
+            blend_with_missing(&corners.map(|(_, index, weight)| (self.valid[index].then(|| self.cells[index]), weight)))
+        {
+            return Some((metrics, outside || past));
         }
 
         let mut acc = Metrics4::ZERO;
@@ -371,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn dropped_corner_zero_weight_and_convex_renormalization_match_safe_policy() {
+    fn a_missing_corner_counts_only_where_it_has_weight() {
         let grid = SweepGrid::new(vec![vec![0.0, 1.0]; 3]);
         let mut samples = (0..8).map(|index| sample(index as f64)).collect::<Vec<_>>();
         samples[7] = nan_sample();
@@ -380,11 +388,45 @@ mod tests {
         assert_eq!(exact.coverage, CoverageFlags::EMPTY);
         assert_eq!(exact.m.time_ms, 0.0);
         let center = cache.eval(&[0.5; 3]);
-        assert_eq!(center.coverage, CoverageFlags::EXTRAPOLATED);
-        assert!((center.m.time_ms - 3.0).abs() < 1e-5);
+        // 0..=7 is linear in the corners, and every face through the missing one gives 7.
+        assert_eq!(center.coverage, CoverageFlags::EMPTY);
+        assert!((center.m.time_ms - 3.5).abs() < 1e-5);
         assert!(warnings
             .iter()
             .any(|warning| warning.kind == OutlierKind::NonFinite));
+    }
+
+    #[test]
+    fn a_face_missing_one_corner_reads_the_plane_of_the_other_three() {
+        // time = 1 + x + 2y + 4z; on the face z = 1 the corner (1, 0, 1) is missing.
+        let grid = SweepGrid::new(vec![vec![0.0, 1.0]; 3]);
+        let mut samples = (0..8)
+            .map(|index: i32| sample(1.0 + f64::from(index >> 2) + 2.0 * f64::from(index >> 1 & 1) + 4.0 * f64::from(index & 1)))
+            .collect::<Vec<_>>();
+        samples[0b101] = nan_sample();
+        let (cache, _) = Cache3DLinear::from_samples(&grid, &samples);
+        for (x, y, past) in [(0.5, 0.5, false), (0.25, 0.5, false), (0.75, 0.25, true)] {
+            let read = cache.eval(&[x, y, 1.0]);
+            assert!((f64::from(read.m.time_ms) - (5.0 + x + 2.0 * y)).abs() < 1e-5, "{}", read.m.time_ms);
+            assert_eq!(read.coverage.contains(CoverageFlags::EXTRAPOLATED), past);
+        }
+    }
+
+    #[test]
+    fn an_edge_of_missing_corners_reads_the_plane_of_each_face() {
+        // As above, without either corner of the edge y = 1, z = 1: the shapes end there at both x.
+        let grid = SweepGrid::new(vec![vec![0.0, 1.0]; 3]);
+        let mut samples = (0..8)
+            .map(|index: i32| sample(1.0 + f64::from(index >> 2) + 2.0 * f64::from(index >> 1 & 1) + 4.0 * f64::from(index & 1)))
+            .collect::<Vec<_>>();
+        samples[0b011] = nan_sample();
+        samples[0b111] = nan_sample();
+        let (cache, _) = Cache3DLinear::from_samples(&grid, &samples);
+        for (y, z, past) in [(0.25, 0.5, false), (0.75, 0.5, true)] {
+            let read = cache.eval(&[0.3, y, z]);
+            assert!((f64::from(read.m.time_ms) - (1.3 + 2.0 * y + 4.0 * z)).abs() < 1e-5, "{}", read.m.time_ms);
+            assert_eq!(read.coverage.contains(CoverageFlags::EXTRAPOLATED), past);
+        }
     }
 
     #[test]

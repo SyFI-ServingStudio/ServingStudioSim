@@ -47,6 +47,14 @@ impl KernelSpec for SandwichGatedResidualRmsNormSpec {
         CacheKind::Cache1DLinear
     }
 
+    /// Branch, shared branch and residual in; the new residual and its norm out.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(config.hidden.get()
+                    * ((2 + u32::from(config.has_shared)) * config.dtype.size_bytes() + 2 * config.residual_dtype.size_bytes()))
+        })
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,
@@ -131,7 +139,6 @@ mod tests {
             assert!(axis.contains(&m), "missing m={m}");
         }
         assert!(axis.len() <= 500);
-        assert!(SandwichGatedResidualRmsNormSpec::infeasible_mask(&cfg, &grid).is_empty());
         assert_eq!(
             SandwichGatedResidualRmsNormSpec::cache_kind("vllm_triton"),
             CacheKind::Cache1DLinear

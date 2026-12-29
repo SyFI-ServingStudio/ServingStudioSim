@@ -14,7 +14,7 @@ use kernel::bridge::DType;
 use kernel::kernels::{
     ElementwiseKernelConfig, ElementwiseKernelInput, MoeEpAllGatherKernelConfig,
     MoeEpCollectiveKernelInput, MoeEpQuantizedAllGatherKernelConfig,
-    MoeEpReduceScatterKernelConfig, Nvfp4FusedMoeKernelConfig, Nvfp4FusedMoeKernelInput,
+    MoeEpReduceScatterKernelConfig, selects_experts_itself, Nvfp4FusedMoeKernelConfig, Nvfp4FusedMoeKernelInput,
 };
 use kernel::kernels::{ElementwiseSpec, MoeEpAllGatherSpec, MoeEpQuantizedAllGatherSpec, Nvfp4FusedMoeSpec};
 use kernel::kernels::Nvfp4FusedMoeKernel;
@@ -217,16 +217,18 @@ pub fn moe_ep_reduce_scatter(name: &str, partial_outputs: &[Tensor], rank_row_co
 /// routing: router logits [GatheredTokens, experts] for FP8 (the kernel routes), or the selected top-k weights and IDs, each
 /// [GatheredTokens, top_k], for NVFP4 (the `*_routed_*` backends, which take finished routing). Output [GatheredTokens, hidden].
 ///
+/// routed_rows: the rows whose ids name experts, on the batch the call runs on; a CUDA graph's padding rows and an idle rank's dummy rows
+/// have id -1. The backend decides whether the kernel runs these or all gathered rows
+/// ([`selects_experts_itself`]): only a kernel that is given the ids can skip a row.
+///
 /// max_rows_per_launch is the engine's rule: more rows run as several launches one after another, each of that many rows and the last
 /// of the rest; None when the engine always launches once.
 ///
 /// The same L1 kind as [`fused_moe`](crate::fused_moe), but on gathered rows and with an explicit input_dtype.
 #[allow(clippy::too_many_arguments)]
 pub fn gathered_fused_moe(name: &str, quantized: Tensor, activation_dtype: DType, group_size: u32, routing_inputs: &[Tensor],
-    weights: ExpertWeights, routing: &ExpertRouting, rank_by_load: u32, max_rows_per_launch: Option<u32>) -> Tensor {
+    weights: ExpertWeights, routing: &ExpertRouting, routed_rows: RowCountSource, rank_by_load: u32, max_rows_per_launch: Option<u32>) -> Tensor {
     let quantized_info = dsl::tensor_info(quantized);
-    // When only some gathered rows are really routed (padding rows have ID −1), the caller switches to that row count with
-    // `dsl::view_with_rows`.
     let row_count_source = quantized_info.row_count_source();
     let hidden = quantized_info.last_fixed_dimension().clone();
     let gate_up_info = dsl::tensor_info(weights.gate_up);
@@ -265,6 +267,7 @@ pub fn gathered_fused_moe(name: &str, quantized: Tensor, activation_dtype: DType
             folded_rank_position: rank_by_load,
         },
         row_count_source,
+        routed_rows,
         max_rows_per_launch,
     };
     let output = NewOutput {
@@ -281,18 +284,24 @@ pub fn gathered_fused_moe(name: &str, quantized: Tensor, activation_dtype: DType
 struct GatheredFusedMoe {
     config: Nvfp4FusedMoeKernelConfig,
     row_count_source: RowCountSource,
+    routed_rows: RowCountSource,
     max_rows_per_launch: Option<u32>,
 }
 
 impl OpDescription for GatheredFusedMoe {
     fn fold_key(&self) -> String {
-        format!("gathered_fused_moe {:?} row_count_source={:?} per_launch={:?}", self.config, self.row_count_source, self.max_rows_per_launch)
+        format!("gathered_fused_moe {:?} row_count_source={:?} routed_rows={:?} per_launch={:?}", self.config, self.row_count_source, self.routed_rows, self.max_rows_per_launch)
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<Nvfp4FusedMoeSpec>(call_name, config.compute_dtype())?;
+        let row_count_source = match selects_experts_itself(&config.backends) {
+            Some(true) => self.row_count_source,
+            Some(false) => self.routed_rows,
+            None => return Err(BuildError::InvalidProgram { program: name, reason: format!("{:?} mixes backends that select the experts with backends that are given them: they run different rows", config.backends) }),
+        };
         let kernel = Nvfp4FusedMoeKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltGatheredFusedMoe { name, kernel, row_count_source: self.row_count_source, max_rows_per_launch: self.max_rows_per_launch }))
+        Ok(Box::new(BuiltGatheredFusedMoe { name, kernel, row_count_source, max_rows_per_launch: self.max_rows_per_launch }))
     }
 }
 

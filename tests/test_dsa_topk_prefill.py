@@ -93,7 +93,13 @@ def test_registration_support_and_facades() -> None:
     spec = find_kernel_profiler_spec(KIND, _BACKEND)
 
     assert KIND == "dsa_topk_prefill"
-    assert known_backends(KIND) == [_BACKEND, _VLLM_BACKEND, _DEEP_SELECT_BACKEND, _SGLANG_BACKEND]
+    assert known_backends(KIND) == [
+        _BACKEND,
+        _VLLM_BACKEND,
+        _DEEP_SELECT_BACKEND,
+        "flashinfer_gvr2",
+        _SGLANG_BACKEND,
+    ]
     assert spec.kernel_kind == spec.table_name == KIND
     assert spec.args_schema is DsaTopkPrefillArgs
     assert spec.metric_family is MetricFamily.COMPUTE
@@ -133,15 +139,16 @@ def test_vllm_registration_reuses_schema_table_family_support_and_facades() -> N
     assert hasattr(perf_api, "count_missing_dsa_topk_prefill")
 
 
-def test_deep_select_runs_in_the_vllm_env_on_sm10x_only() -> None:
-    spec = find_kernel_profiler_spec(KIND, _DEEP_SELECT_BACKEND)
+@pytest.mark.parametrize("backend", [_DEEP_SELECT_BACKEND, "flashinfer_gvr2"])
+def test_sm10x_backends_run_in_the_vllm_env(backend) -> None:
+    spec = find_kernel_profiler_spec(KIND, backend)
 
     assert spec.args_schema is DsaTopkPrefillArgs
     assert spec.subprocess_env == "vllm_env"
     assert spec.supports.allows(DType.FP32, gpu="NVIDIA B200")
     assert not spec.supports.allows(DType.FP32, gpu="NVIDIA H200")
     assert not spec.supports.allows(DType.BF16, gpu="NVIDIA B200")
-    assert spec.runner_ref.function_name == "profile_dsa_topk_prefill_deep_select"
+    assert spec.runner_ref.function_name == f"profile_dsa_topk_prefill_{backend}"
 
 
 def test_deep_select_rejects_out_of_contract_shapes_before_loading(monkeypatch) -> None:

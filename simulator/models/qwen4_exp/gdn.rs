@@ -11,17 +11,17 @@ use language::dsl::{self, Extent, Stash, Tensor};
 use op::{self, GdnHeads, GdnState, GdnVerifyLaunch, GemmOutput, RowCopyOutput, ShortConvWeight};
 
 use super::batch::{
-    fused_verify, has_prefill_rows, only_unfused_verify, unfused_verify, verify_beside_prefill, PREFILL_BOUNDARIES, PREFILL_REQUESTS, PREFILL_ROWS, UNFUSED_VERIFY_REQUESTS,
+    beta_gate_overlaps, fused_verify, has_prefill_rows, only_unfused_verify, unfused_verify, verify_beside_prefill, PREFILL_REQUESTS, PREFILL_ROWS, UNFUSED_VERIFY_REQUESTS,
     VERIFY_REQUESTS, VERIFY_ROWS,
 };
-use super::{linear_weight, ACTIVATION};
+use super::{linear_weight, ACTIVATION, AUX_STREAM};
 
 /// vLLM `MAX_FUSED_GDN_MTP_TOKENS`: the most rows per request the fused kernel takes.
 const LONGEST_FUSED_VERIFY: u32 = 8;
 /// The value heads / key heads ratios the fused kernel is instantiated for.
 const FUSED_VERIFY_HEAD_RATIOS: [u32; 5] = [1, 2, 3, 4, 8];
-/// Sequence boundaries are int64.
-const INDEX_BYTES: u32 = 8;
+/// State rows are int32.
+const INDEX_BYTES: u32 = 4;
 
 /// Whether a step with only verify requests can use the fused kernel.
 pub fn supports_fused_verify(model: &Qwen4ExpModelCfg, verify_width: u32) -> bool {
@@ -81,20 +81,22 @@ impl GatedDeltaNet {
 
     pub fn forward(&self, input: Tensor) -> Tensor {
         let value_width = self.heads.value_width();
-        let value_bytes = value_width.clone() * ACTIVATION.size_bytes();
+        let project_beta_gate = || op::gemm("gdn.ba_proj", input, self.beta_gate_proj.transposed(), GemmOutput::New);
+        let (beta_gate_done, concurrent_beta_gate) = dsl::start_async(AUX_STREAM, || dsl::when(&beta_gate_overlaps(), project_beta_gate));
         let qkvz = op::gemm("gdn.qkvz_proj", input, self.qkvz_proj.transposed(), GemmOutput::New);
-        dsl::define_parts(qkvz, &[("qkv", self.heads.conv_channels()), ("output_gate", value_width.clone())]);
-        let beta_gate = op::gemm("gdn.ba_proj", input, self.beta_gate_proj.transposed(), GemmOutput::New);
-        let core_output = op::elementwise_with_bytes("gdn.core_output_zero", &[], RowCountSource::PaddedTokens, 0.into(), value_bytes, value_width, ACTIVATION);
+        dsl::define_parts(qkvz, &[("qkv", self.heads.conv_channels()), ("output_gate", value_width)]);
+        dsl::wait(beta_gate_done);
+        let serial_beta_gate = dsl::when(&beta_gate_overlaps().negated(), project_beta_gate);
+        let beta_gate = dsl::select(&beta_gate_overlaps(), concurrent_beta_gate, serial_beta_gate, "gdn.beta_gate");
 
         // The projections run in the graph on the padded rows; this middle part runs outside it on the real rows.
         let real_rows = |tensor: Tensor, name: &str| dsl::view_with_rows(tensor, RowCountSource::Tokens, &format!("gdn.real_{name}"));
         let (qkv, output_gate) = (real_rows(dsl::part(qkvz, "qkv"), "qkv"), real_rows(dsl::part(qkvz, "output_gate"), "output_gate"));
-        let (beta_gate, core_output) = (real_rows(beta_gate, "beta_gate"), real_rows(core_output, "core_output"));
+        let beta_gate = real_rows(beta_gate, "beta_gate");
         dsl::define_parts(beta_gate, &[("beta", self.heads.value_heads.clone()), ("gate", self.heads.value_heads.clone())]);
         let gated = dsl::if_else(&fused_verify(), "gdn.gated_output",
-            || self.fused_verify(qkv, beta_gate, output_gate), || self.separate_core(qkv, beta_gate, output_gate, core_output));
-        // Padded rows stay 0 in the zeroed core_output.
+            || self.fused_verify(qkv, beta_gate, output_gate), || self.separate_core(qkv, beta_gate, output_gate));
+        // The padded rows are never written; what the projection makes of them is not read.
         op::gemm("gdn.out_proj", dsl::view_with_rows(gated, RowCountSource::PaddedTokens, "gdn.padded_output"), self.out_proj.transposed(), GemmOutput::New)
     }
 
@@ -109,25 +111,24 @@ impl GatedDeltaNet {
     }
 
     /// Verify and prefill each compute their core, then go through the gated norm together.
-    fn separate_core(&self, qkv: Tensor, beta_gate: Tensor, output_gate: Tensor, core_output: Tensor) -> Tensor {
-        let value_heads = self.heads.value_heads.clone();
-        for name in ["beta", "gate"] {
-            op::elementwise(&format!("gdn.ba_contiguous.{name}"), &[dsl::part(beta_gate, name)], vec![value_heads.clone()], ACTIVATION);
-        }
+    fn separate_core(&self, qkv: Tensor, beta_gate: Tensor, output_gate: Tensor) -> Tensor {
         let verify_rows = self.rows_of_class("verify", VERIFY_ROWS, qkv, beta_gate);
         let prefill_rows = self.rows_of_class("prefill", PREFILL_ROWS, qkv, beta_gate);
         let verified = dsl::when(&unfused_verify(), || self.verify(verify_rows.qkv, verify_rows.beta_gate));
-        // Without prefill its three slots write zero on their own.
-        let prefilled = op::gdn_prefill("gdn.prefill", prefill_rows.qkv, &self.conv, prefill_rows.beta_gate, self.state, &self.heads, self.conv_kernel_size.clone(), false);
-        dsl::when(&has_prefill_rows(), || self.prefill_glue(prefill_rows.beta_gate));
+        let prefilled = dsl::when(&has_prefill_rows(), || self.prefill(prefill_rows.qkv, prefill_rows.beta_gate));
 
-        dsl::when(&verify_beside_prefill(), || {
+        let core_output = dsl::if_else(&verify_beside_prefill(), "gdn.core_output", || {
+            let core_output = dsl::uninitialized_activation("gdn.scattered_output", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(self.heads.value_width())], ACTIVATION, false);
             for (name, output, rows) in [("verify", verified, VERIFY_ROWS), ("prefill", prefilled, PREFILL_ROWS)] {
                 op::indexed_row_copy(&format!("gdn.{name}_output_index_copy"), output, rows, "index_copy", RowCopyOutput::Into(core_output));
             }
+            core_output
+        }, || {
+            let all_rows = |output: Tensor, name: &str| dsl::view_with_rows(output, RowCountSource::Tokens, &format!("gdn.all_{name}_output"));
+            // The delta rule of a step with only prefill writes where the norm reads.
+            dsl::if_else(&only_unfused_verify(), "gdn.one_class_output",
+                || op::elementwise("gdn.verify_output_copy", &[all_rows(verified, "verify")], vec![self.heads.value_width()], ACTIVATION), || all_rows(prefilled, "prefill"))
         });
-        dsl::when(&only_unfused_verify(), || op::elementwise("gdn.verify_output_copy", &[verified], vec![self.heads.value_width()], ACTIVATION));
-        let output_gate = op::copy_layout("gdn.output_gate_copy", output_gate);
         op::gdn_gated_rms_norm("gdn.gated_norm", core_output, output_gate, self.output_norm)
     }
 
@@ -146,7 +147,8 @@ impl GatedDeltaNet {
         class_rows
     }
 
-    /// Causal conv; query, key and value each copied to be contiguous and joined; recurrence.
+    /// Causal conv; query, key and value each copied to be contiguous and joined; recurrence. Beta and gate are copied too, unless they
+    /// were selected.
     fn verify(&self, qkv: Tensor, beta_gate: Tensor) -> Tensor {
         let launch = self.verify_launch(UNFUSED_VERIFY_REQUESTS);
         let convolved = op::gdn_causal_conv_decode("gdn.verify.causal_conv", qkv, &self.conv, self.state.conv, self.conv_kernel_size.clone(), Some(&launch));
@@ -156,18 +158,22 @@ impl GatedDeltaNet {
             op::elementwise(&format!("gdn.verify.{name}_copy"), &[part], vec![part.last_dim()], ACTIVATION)
         });
         let packed = op::elementwise("gdn.verify.qkv_cat", &parts, vec![self.heads.conv_channels()], ACTIVATION);
+        dsl::when(&only_unfused_verify(), || {
+            for name in ["beta", "gate"] {
+                op::elementwise(&format!("gdn.verify.{name}_copy"), &[dsl::part(beta_gate, name)], vec![self.heads.value_heads.clone()], ACTIVATION);
+            }
+        });
         op::gdn_recurrent_decode("gdn.verify.recurrent", packed, beta_gate, self.state.recurrent, &self.heads, Some(&launch))
     }
 
-    /// The small kernels around the chunk delta rule: gather the recurrent state, zero the new requests' state, scatter it back, cast the
-    /// sequence boundaries, exponentiate the gate.
-    fn prefill_glue(&self, beta_gate: Tensor) {
-        for (name, operation) in [("state_gather", "gather"), ("state_zero", "masked_zero"), ("state_scatter", "scatter")] {
-            op::indexed_row_copy(&format!("gdn.{name}"), self.state.recurrent, PREFILL_REQUESTS, operation, RowCopyOutput::Into(self.state.recurrent));
-        }
-        op::elementwise_with_bytes("gdn.sequence_bounds_cast", &[], PREFILL_BOUNDARIES, INDEX_BYTES.into(), INDEX_BYTES.into(), 2.into(), DType::Fp32);
-        let value_heads = self.heads.value_heads.clone();
-        let gate_bytes = value_heads.clone() * DType::Fp32.size_bytes();
-        op::elementwise_with_bytes("gdn.g_exp", &[dsl::part(beta_gate, "gate")], PREFILL_ROWS, gate_bytes.clone(), gate_bytes, value_heads, DType::Fp32);
+    /// Causal conv with its output prepared, then the chunk delta rule. Between them two launches pick the state row each request reads: its
+    /// own, or none when it is new. (Above 8,191 tokens in at most three requests vLLM instead zeroes a new request's state, which takes two
+    /// more such launches.)
+    fn prefill(&self, qkv: Tensor, beta_gate: Tensor) -> Tensor {
+        let (prepared, beta_decay) = op::gdn_prefill_conv_prep("gdn.prefill.conv_prep", qkv, &self.conv, beta_gate, self.state.conv, &self.heads, self.conv_kernel_size.clone());
+        let index_rows = |name: &str, read_bytes: u32| op::elementwise_with_bytes(name, &[], PREFILL_REQUESTS, read_bytes.into(), INDEX_BYTES.into(), 1.into(), DType::Fp32);
+        index_rows("gdn.prefill.no_state_row", 0);
+        index_rows("gdn.prefill.state_row_select", INDEX_BYTES);
+        op::gdn_chunk_delta_rule("gdn.prefill.chunk_delta_rule", prepared, beta_decay, self.state.recurrent, &self.heads)
     }
 }

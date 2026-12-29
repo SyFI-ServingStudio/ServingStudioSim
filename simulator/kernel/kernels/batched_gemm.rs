@@ -2,13 +2,13 @@
 //! `(num_batches, n, k, dtype)` config.
 //!
 //! MLA Q absorption and V-up use separate kernel instances with singleton
-//! backend lists and different static `(n, k)` dimensions. DeepSeek-V4.1 `wo_a`
-//! (`deepgemm_mxfp8_einsum_grouped_o_proj`) is one DeepGEMM MXFP8 grouped einsum
-//! with `num_batches` = local `wo_a` groups, `(n, k) = (1024, 4096)` and
-//! `dtype = mxfp8_e4m3` (both operands). This kind owns its Python profile
+//! backend lists and different static `(n, k)` dimensions. A grouped output
+//! projection (`deepgemm_mxfp8_einsum_grouped_o_proj`) is one DeepGEMM MXFP8
+//! einsum with `num_batches` = the rank's groups and `dtype = mxfp8_e4m3`
+//! (both operands). This kind owns its Python profile
 //! table and does not reuse `single_gemm` through `profile_kind()`.
 
-use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
+use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind, INDEX_32BIT_ELEMENTS};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
@@ -46,6 +46,20 @@ impl KernelSpec for BatchedGemmSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    /// Activation in and bf16 product out.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(config.num_batches.get() * (config.k.get() * config.dtype.size_bytes() + config.n.get() * 2))
+        })
+    }
+
+    /// These two layouts return a wrong product at 2^33 output elements and a right
+    /// one at 2^32 (B200, 64 heads); the other MLA layouts are right at both.
+    fn backend_runs(_config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        !matches!(backend, "torch_mla_q_absorb_no_rope" | "torch_mla_v_up_unpadded")
+            || spec.uint("num_batches") * spec.uint("m") * spec.uint("n") <= INDEX_32BIT_ELEMENTS
     }
 
     fn enumerate(
@@ -106,7 +120,7 @@ mod tests {
         }
     }
 
-    /// DeepSeek-V4.1 `wo_a` at TP4: 8 groups / 4 ranks = 2 local groups.
+    /// A grouped output projection at TP4: 8 groups / 4 ranks = 2 local groups.
     fn wo_a_config() -> BatchedGemmKernelConfig {
         BatchedGemmKernelConfig {
             backends: vec![WO_A_BACKEND],
@@ -118,7 +132,7 @@ mod tests {
         }
     }
 
-    /// Catches a DSV4.1 wo_a payload that drifts from the Python
+    /// Catches a grouped-projection payload that drifts from the Python
     /// `BatchedGemmArgs` wire form (mxfp8 dtype string, local group count),
     /// which would read as missing rows and silently JIT/extrapolate.
     #[test]
@@ -132,11 +146,11 @@ mod tests {
         );
 
         let grid = BatchedGemmSpec::sweep_grid(&cfg);
-        assert_eq!(grid.axes()[0].len(), 68);
+        assert_eq!(grid.axes()[0].len(), 72);
         assert!(BatchedGemmSpec::infeasible_mask(&cfg, &grid).is_empty());
 
         let payloads = BatchedGemmSpec::enumerate(&cfg, &grid, WO_A_BACKEND);
-        assert_eq!(payloads.len(), 68);
+        assert_eq!(payloads.len(), 72);
         let last = payloads.last().unwrap();
         assert_eq!(last.backend(), Some(WO_A_BACKEND));
         assert_eq!(
@@ -144,7 +158,7 @@ mod tests {
             serde_json::json!({
                 "backend": WO_A_BACKEND,
                 "num_batches": 2,
-                "m": 65536,
+                "m": 1048576,
                 "n": 1024,
                 "k": 4096,
                 "dtype": "mxfp8_e4m3",
@@ -246,9 +260,8 @@ mod tests {
 
             assert_eq!(grid.axes().len(), 1);
             assert_eq!(&grid.axes()[0][..6], &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0]);
-            assert_eq!(grid.axes()[0].last(), Some(&65536.0));
-            assert_eq!(grid.axes()[0].len(), 68);
-            assert!(BatchedGemmSpec::infeasible_mask(&cfg, &grid).is_empty());
+            assert_eq!(grid.axes()[0].last(), Some(&1_048_576.0));
+            assert_eq!(grid.axes()[0].len(), 72);
         }
     }
 
@@ -272,7 +285,7 @@ mod tests {
     ) {
         let grid = BatchedGemmSpec::sweep_grid(config);
         let payloads = BatchedGemmSpec::enumerate(config, &grid, backend);
-        assert_eq!(payloads.len(), 68);
+        assert_eq!(payloads.len(), 72);
 
         let first = &payloads[0];
         let fields = first.fields();

@@ -183,6 +183,23 @@ fn rejects_invalid_inputs_and_deployments() {
     }
 }
 
+/// The names of the slots a run prices.
+fn slot_names(tree: &kernel::CostTree) -> Vec<&str> {
+    tree.slots.iter().map(|slot| slot.name.as_str()).collect()
+}
+
+/// The launches the capture shows beside the GEMMs: Mega-MoE's input preparation, the draft's exchange of logits and its fused norms.
+#[test]
+fn the_draft_and_mega_moe_run_their_exchanges_and_preparation() {
+    let (target, draft) = (load_target(), load_draft());
+    let bridge = PerfApiBridge::structure_only();
+    let model = build("ergo".into(), &target, Some(&draft), parallel(8, 1, 8), &uniform_demand(&target), LayerFolding::AllIdentical, &bridge).unwrap();
+    let names = slot_names(model.forward_program().tree());
+    for launch in ["moe_input_mxfp8", "draft.logits_all_to_all", "draft.first_input_norm", "draft.layers.post_norm", "draft.layers.next_input_norm"] {
+        assert!(names.iter().any(|name| name.ends_with(launch)), "{launch} is not in {names:?}");
+    }
+}
+
 /// Time of one evaluation: the two alternate and each takes its median. Run with release.
 #[test]
 #[ignore = "timing; needs profile_db and --release"]

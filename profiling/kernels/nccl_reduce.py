@@ -25,6 +25,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND: str = "nccl_reduce"
 
@@ -68,11 +69,9 @@ DOC = KernelDoc(
         "The fabric label keys the result but does not select links.",
     ),
     method=(
-        "Every size is first checked: rank 0 must hold the exact sum of small "
-        "integer-valued buffers (exact in bf16). Then 20 eager warm-up calls, 4 to 100 "
-        "calls captured in one CUDA graph and replayed 20 times back to back; CUDA-event "
-        "time per call on each GPU, the slowest GPU kept. Replay keeps host launch cost "
-        "out of small sizes. Energy is not measured for collectives."
+        "Every size is first checked: rank 0 must hold the exact sum of small integer-valued "
+        "buffers (exact in bf16). "
+        + COLLECTIVE_METHOD
     ),
     reference=None,
 )

@@ -23,6 +23,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND: str = "all_reduce_residual_rms_norm"
 
@@ -71,18 +72,14 @@ DOC = KernelDoc(
     ),
     default_metric="time_ms",
     method=(
-        "Wall-clock time of CUDA graph replays, since vLLM runs this call "
-        "inside a graph. Each graph holds ten fused calls. After 50 direct "
-        "calls and 5 replays, the timed replays run from a barrier to a device "
-        "synchronize, and the slowest rank's mean per call is kept. "
-        "flashinfer_trtllm times 100 calls; flashinfer_mnnvl times 1000, after "
-        "checking the residual and normalized outputs against an FP32 reference."
+        "flashinfer_mnnvl first checks the residual and normalized outputs against an FP32 "
+        "reference. "
+        + COLLECTIVE_METHOD
     ),
     caveats=(
         "algbw and busbw divide the all-reduce input size by the time of the "
         "whole fused call, so they do not isolate link traffic from the add and"
         " the norm.",
-        "Host time around graph replays includes the replay launch cost, not only kernel time.",
         "The fabric argument labels the row; the run uses whatever links "
         "connect the reserved GPUs.",
         "flashinfer_mnnvl is measured only where vLLM routes to it: fabric "

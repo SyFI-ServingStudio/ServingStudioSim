@@ -13,6 +13,7 @@ use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::mqa_logits_prefill_chunk::{
     context_points, tail_infeasible, CHUNK_QUERY_POINTS,
 };
+use crate::kernels::sparse_mqa_logits_decode::validate_candidates;
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
@@ -54,6 +55,13 @@ impl KernelSpec for SparseMqaLogitsMetadataSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache2DLinear(Extrapolation::Sum)
+    }
+
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(config.compress_ratio >= 1, "compress_ratio must be positive");
+        anyhow::ensure!(config.max_context_len >= 1, "max_context_len must be positive");
+        // Contiguous keys have no page; one candidate block is always whole.
+        validate_candidates(config.candidate_block_size, config.candidate_blocks, config.candidate_block_size)
     }
 
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {

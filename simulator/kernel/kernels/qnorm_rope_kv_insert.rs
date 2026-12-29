@@ -3,7 +3,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
-use crate::sweep::{Axis, Coords, SweepGrid};
+use crate::sweep::{Axis, Coords, MAX_PROFILE_ALLOCATION_BYTES, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -67,6 +67,8 @@ impl KernelSpec for QnormRopeKvInsertSpec {
     }
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
+        // From 1024 rows on the op launches its reduced-grid kernel
+        // (`NUM_TOKEN_CUTOFF` in fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu).
         let mut tokens = Axis::chain([
             Axis::pow2(0, 9),
             Axis::values([1023, 1024, 1025]),
@@ -81,8 +83,16 @@ impl KernelSpec for QnormRopeKvInsertSpec {
         CacheKind::Cache2DLinear(Extrapolation::Sum)
     }
 
-    fn infeasible_mask(_: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
-        grid.expand_2d(|tokens, fraction| (tokens * fraction).fract() != 0.0)
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        // An input of (512 + 64) bf16 per head and as many bytes of normalized
+        // and roped query out, for 64 heads.
+        let row_bytes = f64::from(config.num_heads * (config.head_dim.get() + config.rope_dim.get()))
+            * 2.0
+            * f64::from(config.input_dtype.size_bytes());
+        grid.expand_2d(|tokens, fraction| {
+            (tokens * fraction).fract() != 0.0
+                || tokens * row_bytes > MAX_PROFILE_ALLOCATION_BYTES
+        })
     }
 
     fn enumerate(

@@ -23,9 +23,6 @@ pub use qwen3_vllm_moe_dp_attn_ep_ffn::Qwen3VllmMoeDpAttnEpFfn;
 
 use crate::config::MoeModelCfg;
 
-/// The `routing` choices of an FFN side, which takes no measured popularity.
-const SYNTHETIC_ROUTING_KINDS: [&str; 2] = ["uniform", "random"];
-
 /// The checkpoint's config with the layer count that `num_layers` asks for (the layers' shapes stay the same, so it is no cache key), and the precision that `fp8` selects.
 fn model_cfg(spec: &ModelSpec) -> Result<MoeModelCfg> {
     // Qwen3-Coder-480B is priced in FP8 from the unquantized release's config: its FP8 release has the same structure and its config is
