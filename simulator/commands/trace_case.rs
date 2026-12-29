@@ -89,6 +89,29 @@ pub fn generate(case: &TraceCase) -> Result<Value, String> {
     }
 }
 
+/// Whether the slot's launches are measured, whatever rule then prices them: the same split as the streams' `measured_ms`.
+fn is_measured(source: DurationSource) -> bool {
+    matches!(source, DurationSource::Measured | DurationSource::ByRule)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SlotCounts {
+    measured: usize,
+    placeholder: usize,
+    not_executed: usize,
+}
+
+impl SlotCounts {
+    fn of(sources: &[DurationSource]) -> Self {
+        let count = |keep: fn(DurationSource) -> bool| sources.iter().filter(|source| keep(**source)).count();
+        SlotCounts {
+            measured: count(is_measured),
+            placeholder: count(|source| source == DurationSource::Placeholder),
+            not_executed: count(|source| source == DurationSource::NotExecuted),
+        }
+    }
+}
+
 fn generate_glm53_flash_train(case: &TraceCase) -> Result<Value, String> {
     let model_config = glm53_flash::train::repository_model_cfg()?;
     let mut deployment = Glm53FlashTrainDeployment::b200_64_gpus(case.expert_fsdp_size, case.expert_parallel_size, case.sequence_length);
@@ -121,12 +144,10 @@ fn generate_glm53_flash_train(case: &TraceCase) -> Result<Value, String> {
     let activation_memory = report::scheduled_memory(recording, program_index, &batch, &schedule);
     let [parameter_bytes, gradient_bytes, optimizer_state_bytes] = report::resident_bytes(recording, &[program_index]);
 
-    let measured_slot_count = durations.sources.iter().filter(|source| **source == DurationSource::Measured).count();
-    let placeholder_slot_count = durations.sources.iter().filter(|source| **source == DurationSource::Placeholder).count();
-    let not_executed_slot_count = durations.sources.len() - measured_slot_count - placeholder_slot_count;
+    let SlotCounts { measured: measured_slot_count, placeholder: placeholder_slot_count, not_executed: not_executed_slot_count } = SlotCounts::of(&durations.sources);
     let mut measured_slots_by_kind: BTreeMap<String, usize> = BTreeMap::new();
     for (slot, source) in compiled.tree().slots.iter().zip(&durations.sources) {
-        if *source == DurationSource::Measured {
+        if is_measured(*source) {
             *measured_slots_by_kind.entry(slot.kind.clone()).or_insert(0) += 1;
         }
     }
@@ -167,4 +188,18 @@ fn generate_glm53_flash_train(case: &TraceCase) -> Result<Value, String> {
             "kind": kind, "reason": reason, "slot_count": slot_count,
         })).collect::<Vec<_>>(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slot_priced_by_a_rule_counts_as_measured() {
+        use DurationSource::{ByRule, Measured, NotExecuted, Placeholder};
+        assert_eq!(
+            SlotCounts::of(&[Measured, ByRule, Placeholder, NotExecuted, ByRule]),
+            SlotCounts { measured: 3, placeholder: 1, not_executed: 1 }
+        );
+    }
 }
