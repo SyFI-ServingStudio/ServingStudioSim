@@ -235,6 +235,90 @@ def profile_elementwise_cat(
         raise KernelLaunchFailed(str(exc)) from exc
 
 
+# The attention query the two layout copies below move: heads x latent bf16 elements per token.
+_QUERY_HEADS = 16
+_QUERY_LATENT = 512
+
+
+def _query_tokens(input_size_bytes: int, output_size_bytes: int, realization: str) -> int:
+    """Tokens of [tokens, heads, latent] these bytes hold."""
+    elements = _copy_elements(input_size_bytes, output_size_bytes, realization)
+    tokens, rest = divmod(elements, _QUERY_HEADS * _QUERY_LATENT)
+    if rest or tokens < 2:
+        raise ValueError(
+            f"{realization} needs a whole number of {2 * _QUERY_HEADS * _QUERY_LATENT}-byte rows, at least two"
+        )
+    return tokens
+
+
+def profile_elementwise_cat_transposed(
+    input_size_bytes: int,
+    output_size_bytes: int,
+) -> ComputeMetrics:
+    """``torch.cat((x.transpose(0, 1), empty), dim=-1)``: a head-major
+    ``[heads, tokens, latent]`` tensor joined with a zero-width one.
+
+    The transposed input is not contiguous, so ``cat`` launches the strided
+    ``CatArrayBatchedCopy`` rather than the contiguous variant the ``torch_cat``
+    backend times; it computes an address per element and is several times slower
+    than a stream.
+    """
+    tokens = _query_tokens(input_size_bytes, output_size_bytes, "transposed cat")
+    try:
+        import torch
+    except ImportError as exc:
+        raise ProfilerNotImplemented("torch is required for the transposed cat runner") from exc
+    try:
+        source = torch.empty(
+            _QUERY_HEADS, tokens, _QUERY_LATENT, dtype=torch.bfloat16, device="cuda"
+        )
+        source.normal_()
+        source = source.transpose(0, 1)
+        empty = torch.empty(tokens, _QUERY_HEADS, 0, dtype=torch.bfloat16, device="cuda")
+        destination = torch.empty(
+            tokens, _QUERY_HEADS, _QUERY_LATENT, dtype=torch.bfloat16, device="cuda"
+        )
+
+        def run_once():
+            torch.cat((source, empty), dim=-1, out=destination)
+
+        run_once()
+        torch.cuda.synchronize()
+        if not torch.equal(destination, source):
+            raise AssertionError("transposed cat wrote the wrong values")
+        return _time_copy(run_once, int(output_size_bytes))
+    except RuntimeError as exc:
+        raise KernelLaunchFailed(str(exc)) from exc
+
+
+def profile_elementwise_masked_fill(
+    input_size_bytes: int,
+    output_size_bytes: int,
+) -> ComputeMetrics:
+    """``x.masked_fill_(mask[:, None, None], 0)`` over ``[tokens, heads, latent]``
+    with no row masked: every element is read and written back.
+    """
+    tokens = _query_tokens(input_size_bytes, output_size_bytes, "masked fill")
+    try:
+        import torch
+    except ImportError as exc:
+        raise ProfilerNotImplemented("torch is required for the masked fill runner") from exc
+    try:
+        values = torch.empty(
+            tokens, _QUERY_HEADS, _QUERY_LATENT, dtype=torch.bfloat16, device="cuda"
+        )
+        values.normal_()
+        mask = torch.zeros(tokens, dtype=torch.bool, device="cuda")[:, None, None]
+
+        def run_once():
+            values.masked_fill_(mask, 0.0)
+
+        run_once()
+        return _time_copy(run_once, int(output_size_bytes))
+    except RuntimeError as exc:
+        raise KernelLaunchFailed(str(exc)) from exc
+
+
 def profile_elementwise_memcpy(
     input_size_bytes: int,
     output_size_bytes: int,

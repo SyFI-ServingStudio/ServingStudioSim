@@ -61,7 +61,8 @@ DOC = KernelDoc(
         "reads kN, a copy reads N, and a zero fill reads nothing. The byte counts "
         "cover the whole batch. The triton and torch backends work on uint8 "
         "buffers and round the input-to-output ratio to a whole fan-in; the "
-        "torch_strided_copy and torch_cat backends price one-input bf16 copies only."
+        "torch_strided_copy, torch_cat, torch_cat_transposed and torch_masked_fill "
+        "backends price passes that write as many bf16 bytes as they read."
     ),
     category="Other",
     formula=(
@@ -112,6 +113,10 @@ _SUMMARIES = {
     "(two planes of 256-byte rows transposed): the legacy direct_copy "
     "elementwise_kernel. Copies only.",
     "torch_cat": "Eager torch.cat of two bf16 halves: CatArrayBatchedCopy. Copies only.",
+    "torch_cat_transposed": "Eager torch.cat of a transposed head-major bf16 tensor and a zero-width "
+    "one: the strided CatArrayBatchedCopy. Copies of whole 16 KiB rows only.",
+    "torch_masked_fill": "Eager masked_fill_ of bf16 rows with one mask value per row: the legacy "
+    "elementwise_kernel, reading and writing every element. Whole 16 KiB rows only.",
     "torch_memcpy": "Eager contiguous bf16 copy_: one cudaMemcpyAsync device-to-device "
     "(a copy-engine memcpy record, captured with CUPTI's memcpy activity). Copies only.",
 }
@@ -128,6 +133,20 @@ _EAGER = (
     ),
     ("torch_cat", "profiling.runners.elementwise.torch", "profile_elementwise_cat"),
 )
+# The two layout copies around vLLM's MLA attention: the concat of the head-major query, and the zeroing
+# of the rows that selected no token.
+_VLLM = (
+    (
+        "torch_cat_transposed",
+        "profiling.runners.elementwise.torch",
+        "profile_elementwise_cat_transposed",
+    ),
+    (
+        "torch_masked_fill",
+        "profiling.runners.elementwise.torch",
+        "profile_elementwise_masked_fill",
+    ),
+)
 # The contiguous copy DeepInfer issues (``kv_swa_cur.copy_(kv_swa)`` in
 # v4_modules/attn.py) runs in DeepInfer's own environment.
 _DEEPINFER = (
@@ -137,7 +156,7 @@ for _backend, _runner_module, _function, _env in (
     ("triton", "profiling.runners.elementwise.triton", "profile_elementwise", None),
     ("triton_vllm", "profiling.runners.elementwise.triton", "profile_elementwise", "vllm_env"),
     *((b, m, f, None) for b, m, f in _EAGER),
-    *((f"{b}_vllm", m, f, "vllm_env") for b, m, f in _EAGER),
+    *((f"{b}_vllm", m, f, "vllm_env") for b, m, f in _EAGER + _VLLM),
     *((f"{b}_deepinfer", m, f, "deepinfer_env") for b, m, f in _DEEPINFER),
 ):
     _summary = _SUMMARIES[_backend.removesuffix("_vllm").removesuffix("_deepinfer")]

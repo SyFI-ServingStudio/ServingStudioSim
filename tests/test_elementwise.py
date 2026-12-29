@@ -163,7 +163,13 @@ def test_profile_passes_offset_width_to_triton_launch(
 
 
 @pytest.mark.parametrize(
-    "function_name", ["profile_elementwise_strided_copy", "profile_elementwise_cat"]
+    "function_name",
+    [
+        "profile_elementwise_strided_copy",
+        "profile_elementwise_cat",
+        "profile_elementwise_cat_transposed",
+        "profile_elementwise_masked_fill",
+    ],
 )
 @pytest.mark.parametrize("input_size, output_size", [(2048, 1024), (0, 1024), (1023, 1023)])
 def test_copy_only_realizations_refuse_other_byte_contracts(function_name, input_size, output_size):
@@ -180,6 +186,8 @@ def test_copy_realizations_are_registered_backends():
     for backend, function_name in (
         ("torch_strided_copy", "profile_elementwise_strided_copy"),
         ("torch_cat", "profile_elementwise_cat"),
+        ("torch_cat_transposed_vllm", "profile_elementwise_cat_transposed"),
+        ("torch_masked_fill_vllm", "profile_elementwise_masked_fill"),
     ):
         spec = find_kernel_profiler_spec("elementwise", backend)
         assert spec.runner_ref.function_name == function_name
