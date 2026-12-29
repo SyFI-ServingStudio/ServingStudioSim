@@ -167,7 +167,7 @@ impl GatedDeltaNet {
         // A non-empty batch always takes one of the two branches; in a mixed batch the prefill branch also handles the decode requests.
         let decode_only = BatchPredicate::has_prefill().negated();
         let recurrent = dsl::if_else(&decode_only, "gdn.recurrent_output", || self.packed_decode(qkv, beta_gate), || self.prefill_and_decode(qkv, beta_gate));
-        op::elementwise("gdn.core_output_copy", &[recurrent], vec![value_width], ACTIVATION);
+        op::copy_layout("gdn.core_output_copy", recurrent);
         // The copy above fills the zeroed core_output; padded rows stay 0.
         let gated = op::gdn_gated_rms_norm("gdn.gated_norm", core_output, z, self.output_norm);
         let output = op::static_fp8_quant("gdn.out_quant", &[gated], None);

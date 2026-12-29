@@ -145,7 +145,7 @@ pub use tensor_parallel::{
     tensor_parallel_all_reduce, AllReducePath, MessageRows, RowsPerRank,
 };
 pub use elementwise::{
-    add, clamped_swiglu_by_bytes, copy_request_state, copy_streams, mean_of_streams, cross_entropy, cross_entropy_backward, cross_entropy_chunk_backward, cross_entropy_chunk_forward, elementwise, elementwise_in_units,
+    add, clamped_swiglu_by_bytes, copy_layout, copy_request_state, copy_streams, mean_of_streams, cross_entropy, cross_entropy_backward, cross_entropy_chunk_backward, cross_entropy_chunk_forward, elementwise, elementwise_in_units,
     elementwise_with_bytes, embedding, embedding_backward, embedding_backward_new_gradient, embedding_with_token_ids, rope_backward, row_reduction, row_stream, swiglu, StateCopy,
 };
 pub use flash_attention_train::{flash_attention_train_backward, flash_attention_train_forward};

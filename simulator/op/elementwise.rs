@@ -10,7 +10,7 @@ use kernel::Dim;
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::{OpMath, GATHER_STATE_KERNEL, SCATTER_STATE_KERNEL};
-use crate::SingleKernelOp;
+use crate::{OperandNames, SingleKernelOp};
 
 /// Largest input:output byte ratio a byte placeholder keeps as written.
 const MAX_PLACEHOLDER_FAN_IN: u32 = 8;
@@ -193,6 +193,37 @@ fn describe_elementwise(name: &str, reads: &[Tensor], output_row: Vec<Dim>, outp
     };
     let output = NewOutput { name: format!("{name}.output"), shape: output_shape, dtype: output_dtype };
     (op_description, output)
+}
+
+/// Rewrites every row in another memory layout, values unchanged: a new tensor of the input's shape and dtype. The time is that of the
+/// copy's own kernel, an `elementwise` backend the deployment names for this call. No launch without rows.
+pub fn copy_layout(name: &str, input: Tensor) -> Tensor {
+    let row = input.shape()[1..].iter().map(|extent| extent.fixed().clone()).collect();
+    let (ElementwiseOp { config, row_count_source }, output) = describe_elementwise(name, &[input], row, input.dtype());
+    dsl::record_op_with_math(name, Box::new(CopyLayout { config, row_count_source }), OpMath::CopyRows, vec![input], vec![output], vec![])[0]
+}
+
+#[derive(Clone, Debug)]
+struct CopyLayout {
+    config: ElementwiseKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for CopyLayout {
+    type Spec = ElementwiseSpec;
+
+    fn config(&self) -> &ElementwiseKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> ElementwiseKernelInput {
+        ElementwiseKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        self.input(batch).num_tokens > 0
+    }
+    fn operand_names(&self) -> OperandNames {
+        OperandNames { reads: &["input"], writes: &["output"] }
+    }
 }
 
 /// Elementwise sum of two tensors of the same shape and dtype; the result [rows, …] keeps the dtype. Priced by bytes as [`elementwise`].

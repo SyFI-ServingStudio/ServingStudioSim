@@ -41,7 +41,7 @@ use crate::layers::decoder::{declare_layer_mhc, MHC_STREAM_UPDATE};
 use crate::layers::dsa::{DsaAttentionBlock, DsaKernelPath, PrefillQuerySharding, ShortPrefillAttention, COPY_PRICED_ROW_BYTES};
 use crate::layers::ffn::{MlpBlock, WeightPrecision};
 use crate::layers::kda::KdaAttentionBlock;
-use crate::vllm_backends::{with_strided_copy_backends, LOGITS_LAYOUT_COPY_CALL};
+use crate::vllm_backends::{with_eager_torch_backends, LOGITS_LAYOUT_COPY_CALL};
 use super::moe::{MoeBlock, MoeKernelPath, MoePartition};
 
 /// Deployment: each kernel's default candidate backends.
@@ -415,7 +415,7 @@ pub fn build_with_paths(model_name: String, model: &Glm53FlashModelCfg, parallel
         (kda_state_bytes, kda_state_precision) = network.kda_state();
         network.forward();
     });
-    let forward = CompiledProgram::build(&recording, "forward", &model_name, folding, &with_strided_copy_backends(backend_defaults_for(model.quant, Some(&paths.dsa)), &recording), bridge)?;
+    let forward = CompiledProgram::build(&recording, "forward", &model_name, folding, &with_eager_torch_backends(backend_defaults_for(model.quant, Some(&paths.dsa)), &recording), bridge)?;
     // The KV cache is not a DSL tensor yet: a function gives the layout, with KDA's state bytes per request from the DSL state tensors.
     let dsa_layers = model.num_dsa_layers();
     let kda_layers = model.kda_layers.len() as u32;
@@ -444,7 +444,7 @@ pub fn build_layer_range(model: &Glm53FlashModelCfg, parallel: &Glm53FlashVllmPa
         dsl::provide_row_counts(query_shard::PROVIDED_ROW_COUNTS);
         Glm53Flash::new(model, parallel, demand, constants, paths).layer_range(layers.start as usize..layers.end as usize)
     });
-    let mut backends = with_strided_copy_backends(backend_defaults_for(model.quant, layers.clone().any(|layer| !model.is_kda(layer)).then_some(&paths.dsa)), &recording);
+    let mut backends = with_eager_torch_backends(backend_defaults_for(model.quant, layers.clone().any(|layer| !model.is_kda(layer)).then_some(&paths.dsa)), &recording);
     for &(call, backend) in call_backends {
         backends = backends.call(call, &[backend]);
     }

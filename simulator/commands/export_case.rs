@@ -439,7 +439,7 @@ mod tests {
             .inspect(|mark| assert!(!mark["reason"].as_str().unwrap().is_empty()))
             .map(|mark| mark["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         assert_eq!(kind("moe.shared_expert.act_and_mul"), ["price_only"]);
-        assert_eq!(kind("dsa.q_concat"), ["undefined"]);
+        assert!(kind("dsa.q_concat").is_empty());
         assert!(kind("dsa.o_proj").is_empty());
     }
 

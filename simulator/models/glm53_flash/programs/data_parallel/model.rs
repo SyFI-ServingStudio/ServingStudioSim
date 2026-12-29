@@ -35,7 +35,7 @@ use crate::layers::dsa::{DsaAttentionBlock, DsaKernelPath};
 use crate::layers::ffn::{MlpBlock, WeightPrecision};
 use crate::layers::kda::{kda_verify_batch, KdaAttentionBlock, KdaVerify};
 use crate::layers::decoder::{declare_layer_mhc, MHC_STREAM_UPDATE};
-use crate::vllm_backends::with_strided_copy_backends;
+use crate::vllm_backends::with_eager_torch_backends;
 
 use super::context_parallel::{self, ContextParallelExchange, KdaGroup, RankWork};
 use super::moe::{ExpertParallelMoeBlock, FeedForwardOutput, MoeExchange, MoeKernelPath, MoeRankInputs, SCHEDULED_ROWS};
@@ -537,7 +537,7 @@ pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53Fla
         kv_cache_layout = Some(network.kv_cache_layout(model));
         network.forward();
     });
-    let forward = CompiledProgram::build(&recording, "forward", &model_name, folding, &with_strided_copy_backends(path.backends.clone(), &recording), bridge)?;
+    let forward = CompiledProgram::build(&recording, "forward", &model_name, folding, &with_eager_torch_backends(path.backends.clone(), &recording), bridge)?;
     Ok(UnisonGlm53FlashDpEpModel {
         name: model_name,
         dp_size: parallel.dp_size,

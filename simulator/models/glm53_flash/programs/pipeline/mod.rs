@@ -23,7 +23,7 @@ use model_shared::pipeline::{Pipeline, PipelineBatches};
 
 use crate::layers::dsa::DsaKernelPath;
 use crate::programs::tensor_parallel::{backend_defaults_for, graph_batch, Glm53Flash, KernelPaths};
-use crate::vllm_backends::with_strided_copy_backends;
+use crate::vllm_backends::with_eager_torch_backends;
 use model_shared::pipeline::pp_indices;
 use crate::config;
 
@@ -66,7 +66,7 @@ pub fn build(name: String, model: &Glm53FlashModelCfg, parallel: &Glm53FlashVllm
             network.stage(start as usize..end as usize);
         });
         let has_dsa = (start..end).any(|layer| !model.is_kda(layer));
-        programs.push(CompiledProgram::build(&recording, "stage", &format!("{name}.stage{index}"), folding, &with_strided_copy_backends(backend_defaults_for(model.quant, has_dsa.then_some(&DsaKernelPath::default())), &recording), bridge)?);
+        programs.push(CompiledProgram::build(&recording, "stage", &format!("{name}.stage{index}"), folding, &with_eager_torch_backends(backend_defaults_for(model.quant, has_dsa.then_some(&DsaKernelPath::default())), &recording), bridge)?);
     }
     let (state_bytes, state_precision) = kda_state.expect("at least one stage");
     let block_tokens = hybrid_block_tokens(state_bytes, u64::from(model.kv_lora_rank));

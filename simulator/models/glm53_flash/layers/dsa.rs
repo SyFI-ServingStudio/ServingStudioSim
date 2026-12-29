@@ -2,7 +2,7 @@
 //! rank: MLA heads are split by TP, indexer heads are replicated.
 //!
 //! Modeling decisions (not DSL rules):
-//! - The small kernels between the indexer and MLA (k norm, weights × scale, pool write, pool expansion, layout copy) have no L1 kind of
+//! - The small kernels between the indexer and MLA (k norm, weights × scale, pool write, pool expansion) have no L1 kind of
 //!   their own and are priced by their bytes as elementwise.
 //! - The small eager torch launches around them (`dsa.glue.*`, `dsa.prefill_glue.*`) are listed one by one, with counts and bytes per row
 //!   as in vLLM 5629b2614's `glm5next/nvidia/sparse_indexer.py`, and are also priced as elementwise.
@@ -23,11 +23,10 @@ use super::kda::{self, PREFILL_BATCH};
 
 const ACTIVATION_DTYPE: DType = DType::Bf16;
 
-// Scale a slow copy's bytes to its measured time at T = 2048 (capture 20260924_0, iteration 886), below streaming bandwidth.
-/// MLA layout copies. q_concat: 64 MiB in 98.4 us, ~1/10 of streaming bandwidth; output_copy: 64 MiB in 32.2 us, ~1/3.5 (7/2).
-const Q_CONCAT_EFFECTIVE_FACTOR: u32 = 10;
-const OUTPUT_COPY_EFFECTIVE_NUM: u32 = 7;
-const OUTPUT_COPY_EFFECTIVE_DEN: u32 = 2;
+/// Strided cat of the head-major absorbed query into token-major rows.
+pub(crate) const QUERY_CONCAT_CALL: &str = "dsa.q_concat";
+/// `masked_fill_` over the attention output, which zeroes the rows that selected no token.
+pub(crate) const OUTPUT_FILL_CALL: &str = "dsa.output_copy";
 /// Prefill gathers over tokens_per_pool in two launches.
 const PREFILL_GATHER_LAUNCHES: u32 = 2;
 
@@ -396,7 +395,7 @@ impl DsaAttentionBlock {
     /// Returns [rows, heads·latent], before v up.
     fn sparse_latents(&self, query_nope: Tensor, token_indices: Tensor, decode_page_table: Option<Tensor>) -> Tensor {
         let attention = dsa::kpool_sparse_mla("dsa.sparse_mla", self.quantized_latent_query(query_nope), token_indices, decode_page_table, self.mla_cache, ACTIVATION_DTYPE, &self.sparse_attention);
-        self.layout_copy("dsa.output_copy", attention, self.latent_query_bytes() * OUTPUT_COPY_EFFECTIVE_NUM / OUTPUT_COPY_EFFECTIVE_DEN)
+        self.layout_copy(OUTPUT_FILL_CALL, attention)
     }
 
     /// Absorbs q into the latent and quantizes it to fp8: [rows, heads·latent].
@@ -644,15 +643,12 @@ impl DsaAttentionBlock {
 
     fn absorb_query(&self, query_nope: Tensor) -> Tensor {
         let query_latent = dsa::batched_gemm("dsa.q_absorb", query_nope, self.q_absorb);
-        self.layout_copy("dsa.q_concat", query_latent, Q_CONCAT_EFFECTIVE_FACTOR * self.latent_query_bytes())
+        self.layout_copy(QUERY_CONCAT_CALL, query_latent)
     }
 
-    /// One layout copy before MLA and one after; they write zero when the deployment's kernel path does not have them.
-    fn layout_copy(&self, name: &str, input: Tensor, bytes_per_row: u32) -> Tensor {
-        let decode_only = dsl::tensor_info(input).row_count_source() == RowCountSource::DecodeRequests;
-        let rows = if decode_only { RowwiseOpRowCount::DecodeRows } else { RowwiseOpRowCount::Tokens };
-        dsa::glue(name, &[input], self.heads.clone() * self.kv_lora_rank.clone(), ACTIVATION_DTYPE,
-            RowwiseOpCost { kernel_runs: self.mla_layout_copies, ..launch_cost(rows, bytes_per_row, bytes_per_row) })
+    /// One layout copy before MLA and one after, on the kernel paths that have them.
+    fn layout_copy(&self, name: &str, input: Tensor) -> Tensor {
+        if self.mla_layout_copies { op::copy_layout(name, input) } else { input }
     }
 }
 

@@ -127,7 +127,7 @@ impl GatedDeltaNet {
             }
         });
         dsl::when(&only_unfused_verify(), || op::elementwise("gdn.verify_output_copy", &[verified], vec![self.heads.value_width()], ACTIVATION));
-        let output_gate = op::elementwise("gdn.output_gate_copy", &[output_gate], vec![self.heads.value_width()], ACTIVATION);
+        let output_gate = op::copy_layout("gdn.output_gate_copy", output_gate);
         op::gdn_gated_rms_norm("gdn.gated_norm", core_output, output_gate, self.output_norm)
     }
 
