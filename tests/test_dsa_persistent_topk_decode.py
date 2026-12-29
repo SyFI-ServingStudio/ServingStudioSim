@@ -85,6 +85,7 @@ def test_registration_support_policy_and_facades() -> None:
         _COOPERATIVE_BACKEND,
         "deep_select",
         "vllm_cuda_graph",
+        "flashinfer_gvr2",
     ]
     deep_select = find_kernel_profiler_spec(KIND, "deep_select")
     assert deep_select.supports.allows(DType.FP32, gpu="NVIDIA B200")

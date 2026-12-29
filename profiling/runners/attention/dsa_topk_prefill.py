@@ -38,6 +38,8 @@ _VLLM_KERNEL_NAME = "topKPerRowPrefill"
 # indexer_topk.py, `is_deep_select_supported`).
 _DEEP_SELECT_MAX_TOP_K = 4096
 _DEEP_SELECT_MAX_ROW = 1 << 23
+# Columns vLLM pads a prefill logits row to (`qsa_prefill_logits_width`).
+_GVR2_ROW_ALIGN = 64
 _SGLANG_KERNEL_NAME = "topk_transform_prefill_kernel"
 # Fixed seed of the synthetic scores, so every backend and every re-run of a
 # shape selects over the same values.
@@ -395,6 +397,105 @@ def profile_dsa_topk_prefill_deep_select(
         energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
     except torch.OutOfMemoryError as exc:
         raise OOMError("dsa_topk_prefill:deep_select ran out of CUDA memory") from exc
+    except (RuntimeError, OSError) as exc:
+        raise KernelLaunchFailed(str(exc)) from exc
+
+    logical_bytes = _logical_bytes(
+        num_queries=num_queries,
+        num_keys=num_keys,
+        top_k=top_k,
+        queries_per_key=queries_per_key or 1,
+    )
+    bandwidth_gbps = logical_bytes / (time_ms / 1000.0) / 1e9 if time_ms > 0 else 0.0
+    return ComputeMetrics(
+        time_ms=float(time_ms),
+        tflops=0.0,
+        memory_bandwidth_gbps=float(bandwidth_gbps),
+        energy_j=float(energy_j),
+    )
+
+
+def profile_dsa_topk_prefill_flashinfer_gvr2(
+    num_queries: int,
+    num_keys: int,
+    num_sequences: int,
+    top_k: int,
+    logits_row_stride: int,
+    logits_dtype: DType | str,
+    index_dtype: str,
+    span_mode: str,
+    queries_per_key: int | None = None,
+) -> ComputeMetrics:
+    """Profile FlashInfer's gvr2 top-k over the causal-tail score rows.
+
+    vLLM v0.36.0's QSA prefill indexer passes a window start per row, all zero, and
+    the logits width as the longest window; the width is the keys rounded up to
+    64 (``ops/qsa_indexer.py`` ``qsa_prefill_logits_width``), and the kernel is
+    compiled for its power-of-two bucket.
+    """
+    (
+        num_queries,
+        num_keys,
+        _num_sequences,
+        top_k,
+        logits_row_stride,
+        _logits_dtype,
+        _index_dtype,
+        _span_mode,
+    ) = _validate_args(
+        num_queries,
+        num_keys,
+        num_sequences,
+        top_k,
+        logits_row_stride,
+        logits_dtype,
+        index_dtype,
+        span_mode,
+        queries_per_key=queries_per_key,
+    )
+    width = -(-num_keys // _GVR2_ROW_ALIGN) * _GVR2_ROW_ALIGN
+    if logits_row_stride < width:
+        raise ValueError(f"flashinfer_gvr2 needs a logits row stride of at least {width}")
+    try:
+        import torch
+        from flashinfer.topk_varlen.kernels.gvr2_topk_host import run_varlen
+    except ImportError as exc:
+        raise ProfilerNotImplemented(
+            "dsa_topk_prefill:flashinfer_gvr2 requires FlashInfer's gvr2 top-k"
+        ) from exc
+    try:
+        operands = _build_operands(
+            torch,
+            num_queries=num_queries,
+            num_keys=num_keys,
+            top_k=top_k,
+            logits_row_stride=logits_row_stride,
+            device="cuda",
+            queries_per_key=queries_per_key or 1,
+        )
+        logits = operands.logits_backing[:, :width]
+
+        def kernel() -> None:
+            run_varlen(
+                logits,
+                None,
+                operands.row_ends,
+                operands.out,
+                next_n=1,
+                compress_ratio=1,
+                max_seq_len=width,
+                top_k=top_k,
+                row_starts=operands.row_starts,
+            )
+
+        kernel()
+        torch.cuda.synchronize()
+        _check_selection(torch, operands, top_k=top_k)
+        # One logical call; count every launch it makes.
+        time_ms = Timer.cupti(kernel, kernel_name=None)
+        energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
+    except torch.OutOfMemoryError as exc:
+        raise OOMError("dsa_topk_prefill:flashinfer_gvr2 ran out of CUDA memory") from exc
     except (RuntimeError, OSError) as exc:
         raise KernelLaunchFailed(str(exc)) from exc
 
