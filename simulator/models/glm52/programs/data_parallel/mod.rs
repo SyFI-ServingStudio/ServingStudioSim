@@ -12,7 +12,7 @@
 //! part of attention keeps the rank's own rows is in [`crate::layers::attention`].
 //!
 //! No capture of this deployment exists. Padding follows vLLM 0.36.0: the grouped top-k marks it -1 and the experts skip it. (Fork
-//! 79838a5a18, of the DFlash2 capture, had no such mark in this top-k and sent padding to experts.)
+//! 3f667d7eb, of the DFlash2 capture, had no such mark in this top-k and sent padding to experts.)
 
 pub mod rules;
 #[cfg(test)]
