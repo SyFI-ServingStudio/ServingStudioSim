@@ -652,7 +652,6 @@ def _prepare_deepgemm_call(
             operands.block_table,
             schedule_metadata,
             max_model_len,
-            clean_logits=False,
         )
 
     return runnable_context_lens, schedule_metadata, kernel
