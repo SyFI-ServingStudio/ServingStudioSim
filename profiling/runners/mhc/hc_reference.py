@@ -26,6 +26,11 @@ def hc_combine_reference(
     return (streams + coeff * block.float()[:, None, :]).flatten(-2).to(residual.dtype)
 
 
+def gated_sum_reference(first: Any, second: Any, gate: Any) -> Any:
+    """``first + sigmoid(gate) * second`` in FP32, one gate logit per row."""
+    return first.float() + gate.float().sigmoid() * second.float()
+
+
 def hc_combine_norm_reference(
     torch: Any, residual: Any, block: Any, injection: Any, weight: Any, eps: float, hc_mult: int
 ) -> tuple[Any, Any]:
@@ -53,6 +58,7 @@ def scaled_silu_reference(torch: Any, x: Any, divisor: float) -> Any:
 
 
 __all__ = [
+    "gated_sum_reference",
     "hc_combine_norm_reference",
     "hc_combine_reference",
     "hc_down_silu_reference",

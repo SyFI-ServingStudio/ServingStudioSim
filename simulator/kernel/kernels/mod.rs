@@ -496,7 +496,7 @@ pub use hadamard_fp8_quant_weight_scale::{
     HadamardFp8QuantWeightScaleKernel, HadamardFp8QuantWeightScaleKernelConfig,
     HadamardFp8QuantWeightScaleKernelInput, HadamardFp8QuantWeightScaleSpec,
 };
-pub use hc_combine::{HcCombineKernel, HcCombineSpec};
+pub use hc_combine::{HcCombineKernel, HcCombineKernelConfig, HcCombineSpec};
 pub use hc_combine_norm::{HcCombineNormKernel, HcCombineNormSpec};
 pub use hc_down_silu::{
     HcDownSiluKernel, HcDownSiluSpec, HcLowRankKernelConfig, HcLowRankKernelInput,

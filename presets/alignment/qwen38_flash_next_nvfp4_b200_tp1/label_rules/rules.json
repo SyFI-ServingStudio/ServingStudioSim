@@ -913,49 +913,6 @@
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {
-   "operation": "moe.shared.gate_sigmoid",
-   "name": "sigmoid_kernel_cuda",
-   "type": "ffn",
-   "role": "sigmoid of the shared-expert gate",
-   "slot_suffixes": [
-    "moe.shared.gate_sigmoid"
-   ],
-   "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "moe.shared.gate_mul",
-   "name": "BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, at::native::binary_internal::MulFunctor",
-   "type": "ffn",
-   "role": "sigmoid(gate) * shared output (broadcast mul)",
-   "slot_suffixes": [
-    "moe.shared.gate_mul"
-   ],
-   "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "after_name": "sigmoid_kernel_cuda",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "moe.shared_routed_add",
-   "name": "CUDAFunctor_add<c10::BFloat16>",
-   "type": "ffn",
-   "role": "shared + routed expert add",
-   "slot_suffixes": [
-    "moe.add"
-   ],
-   "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.mtp."
-   ],
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
    "operation": "model.embedding",
    "name": "vectorized_gather_kernel",
    "type": "model",
@@ -2967,40 +2924,6 @@
    ],
    "phase": "draft",
    "after": "mtp.moe.shared.gate",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "mtp.moe.shared.gate_sigmoid",
-   "name": "sigmoid_kernel_cuda",
-   "type": "ffn",
-   "role": "sigmoid of the shared-expert gate",
-   "slot_suffixes": [
-    "mtp.moe.shared.gate_sigmoid"
-   ],
-   "phase": "draft",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "mtp.moe.shared.gate_mul",
-   "name": "BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, at::native::binary_internal::MulFunctor",
-   "type": "ffn",
-   "role": "sigmoid(gate) * shared output (broadcast mul)",
-   "slot_suffixes": [
-    "mtp.moe.shared.gate_mul"
-   ],
-   "phase": "draft",
-   "after_name": "sigmoid_kernel_cuda",
-   "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
-  },
-  {
-   "operation": "mtp.moe.shared_routed_add",
-   "name": "CUDAFunctor_add<c10::BFloat16>",
-   "type": "ffn",
-   "role": "shared + routed expert add",
-   "slot_suffixes": [
-    "mtp.moe.add"
-   ],
-   "phase": "draft",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
   },
   {

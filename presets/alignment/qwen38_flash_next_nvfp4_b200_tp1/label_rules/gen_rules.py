@@ -26,8 +26,8 @@ forward (one step, FULL graph for a pure verify step, breakable piecewise otherw
   PLE        (layer 1) hc_combine, finalize copy, fp8->bf16 cast, scale mul, kv_proj GEMM, ple_gate, ple_conv
              (+ writeback; twice in a mixed step)
   MoE        router GEMM (+ reduce) -> NVFP4 quant -> trtllm routing / FC1 / FC2 / finalize; BF16 shared expert
-             (gate_up, SiluAndMul, down, gate GEMM or gemv, sigmoid, mul; on the aux stream when T <= 256);
-             shared + routed add
+             (gate_up, SiluAndMul, down, gate GEMM or gemv; on the aux stream when T <= 256); the gate's sigmoid, its
+             product and the shared + routed sum are part of the next module's hc_combine_norm (or hc_combine)
 draft: MTP step 0 then 2 endpoint passes: input prep (unmodeled), embed, Gemma RMSNorm (native launches) -> fc_embedding,
   Gemma RMSNorm over the 4 streams -> fc_hidden, then an HC + QSA + HC + FP8-block MoE layer, the final mixer and the
   greedy head (row gather, lm_head, argmax). The MTP layer has its own `mtp.` slots and operations.
@@ -58,9 +58,7 @@ UP_GATE_MIX = ("HcUpGateMixSmallM", "::hc_up_gate_mix_kernel<")
 FP4_QUANT = "vllm::cvt_fp16_to_fp4"
 FP8_QUANT = "per_token_group_quant_8bit_kernel"
 ACT_MUL = "vllm::act_and_mul_kernel"
-SIGMOID = "sigmoid_kernel_cuda"
 MUL_BF16 = "BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, at::native::binary_internal::MulFunctor"
-ADD_BF16 = "CUDAFunctor_add<c10::BFloat16>"
 BF16_COPY = "at::native::elementwise_kernel<(int)128, (int)4, void at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda"
 LONG_COPY = "lambda() (instance 4)]::operator ()() const::[lambda(long) (instance 1)]"
 UNROLLED_COPY = "at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda"
@@ -170,7 +168,7 @@ def layer(phase):
     gemm(o_proj, P + "qsa.o_proj", after_name=ATTN)
     gemm(o_proj, P + "qsa.o_proj", after_name=GATE_MUL)
 
-    # MoE: router, routed experts, BF16 gated shared expert, shared + routed add
+    # MoE: router, routed experts, BF16 gated shared expert
     quant = FP8_QUANT if draft else FP4_QUANT
     router = o("moe.router", "ffn", "router BF16 GEMM (2560 -> 512)", ["moe.router"])
     gemm_before(router, P + "moe.router", before_name=quant)
@@ -198,10 +196,6 @@ def layer(phase):
     gemm(sgate, P + "moe.shared.gate", after=P + "moe.shared.down")
     sgate(GEMV, after=P + "moe.shared.down")
     sgate(GEMV_REDUCE, after=P + "moe.shared.gate")
-    o("moe.shared.gate_sigmoid", "ffn", "sigmoid of the shared-expert gate", ["moe.shared.gate_sigmoid"])(SIGMOID)
-    o("moe.shared.gate_mul", "ffn", "sigmoid(gate) * shared output (broadcast mul)",
-      ["moe.shared.gate_mul"])(MUL_BF16, after_name=SIGMOID)
-    o("moe.shared_routed_add", "ffn", "shared + routed expert add", ["moe.add"])(ADD_BF16)
     return o
 
 

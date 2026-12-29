@@ -49,6 +49,16 @@ def test_combine_norm_matches_a_per_stream_loop() -> None:
         )
 
 
+def test_gated_sum_scales_each_row_of_the_second_output() -> None:
+    gen = torch.Generator().manual_seed(2)
+    first, second = torch.randn(2, TOKENS, HIDDEN, generator=gen).bfloat16()
+    gate = torch.randn(TOKENS, 1, generator=gen).bfloat16()
+    total = ref.gated_sum_reference(first, second, gate)
+    for row in range(TOKENS):
+        scale = 1.0 / (1.0 + torch.exp(-gate[row].float()))
+        torch.testing.assert_close(total[row], first[row].float() + scale * second[row].float())
+
+
 def test_down_silu_activates_only_the_low_rank_columns() -> None:
     gen = torch.Generator().manual_seed(1)
     rank = 6

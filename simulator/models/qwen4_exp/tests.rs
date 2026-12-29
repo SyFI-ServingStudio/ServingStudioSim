@@ -300,6 +300,11 @@ fn shapes_match_the_profiled_rows() {
     // Hyper-connection mixers over four 2560-wide streams; the last one has no output gates.
     assert_eq!(shapes("attn_hc.down_silu", &["hidden_size", "hc_mult", "low_rank"]), json!([[2560, 4, 320]]));
     assert_eq!(shapes("mlp_hc.up_gate_mix", &["hidden_size", "hc_mult", "low_rank"]), json!([[2560, 4, 320]]));
+    // Only the modules after an MoE block add the shared expert's gated output; the draft's first module follows the token embedding.
+    assert_eq!(shapes("attn_hc.combine_norm", &["hidden_size", "gated_addend"]), json!([[2560, true], [2560, false]]));
+    assert_eq!(shapes("mlp_hc.combine_norm", &["gated_addend"]), json!([[false]]));
+    assert_eq!(shapes("final_mixer.combine_norm", &["gated_addend"]), json!([[true]]));
+    assert_eq!(shapes("ple.combine", &["gated_addend"]), json!([[true]]));
     assert_eq!(shapes("final_mixer.down", &["n", "k"]), json!([[320, 10240]]));
     assert_eq!(shapes("hidden_repeat", &["output_bytes_per_token"]), json!([[20480]]));
     assert_eq!(shapes("head.lm_head", &["n", "k"]), json!([[248320, 2560]]));

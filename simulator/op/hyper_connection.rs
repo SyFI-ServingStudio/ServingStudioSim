@@ -2,34 +2,53 @@
 //! `hc_down_silu`, `hc_up_gate_mix`.
 //!
 //! The residual stream is [rows, stream_count·hidden], one stream per `hidden` columns. A sublayer output stays a [`PendingCombine`] until
-//! the next HC module's first kernel writes it back and also applies each stream's RMSNorm. The two combining kernels share
-//! config and Input with mHC.
+//! the next HC module's first kernel writes it back and also applies each stream's RMSNorm.
 
 use std::marker::PhantomData;
 
 use kernel::kernels::engine::{Kernel, KernelSpec};
 use kernel::kernels::{
-    GroupedRmsNormKernelConfig, GroupedRmsNormKernelInput, GroupedRmsNormSpec, HcCombineNormSpec, HcCombineSpec,
+    GroupedRmsNormKernelConfig, GroupedRmsNormKernelInput, GroupedRmsNormSpec, HcCombineKernelConfig, HcCombineNormSpec, HcCombineSpec,
     HcDownSiluSpec, HcLowRankKernelConfig, HcLowRankKernelInput, HcUpGateMixSpec,
-    MhcRmsNormKernelConfig, MhcRmsNormKernelInput, ScaledSiluKernelConfig, ScaledSiluKernelInput, ScaledSiluSpec,
+    MhcRmsNormKernelInput, ScaledSiluKernelConfig, ScaledSiluKernelInput, ScaledSiluSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
-use language::dsl::{self, Extent, NewOutput, Tensor};
+use language::dsl::{self, Extent, NewOutput, Stash, Tensor};
 use crate::{eval_atomic_op, BuiltOp, OpDescription, SingleKernelOp};
+
+/// What a sublayer returns: [rows, hidden], or a sum the kernel that writes it back still has to make.
+#[derive(Clone, Copy, Debug)]
+pub struct SublayerOutput {
+    pub output: Tensor,
+    pub gated_addend: Option<GatedAddend>,
+}
+
+/// A second output [rows, hidden], to be added after multiplying it by the sigmoid of its gate logit [rows, 1].
+#[derive(Clone, Copy, Debug, Stash)]
+pub struct GatedAddend {
+    pub output: Tensor,
+    pub gate: Tensor,
+}
+
+impl From<Tensor> for SublayerOutput {
+    fn from(output: Tensor) -> Self {
+        SublayerOutput { output, gated_addend: None }
+    }
+}
 
 /// A sublayer output not yet written back to the residual stream.
 #[derive(Clone, Copy, Debug)]
 pub struct PendingCombine {
-    /// [rows, hidden].
-    pub sublayer_output: Tensor,
+    pub sublayer_output: SublayerOutput,
     /// Write-back logits per stream [rows, stream_count]; None means every stream's coefficient is 1.
     pub injection: Option<Tensor>,
 }
 
 impl PendingCombine {
     fn reads(self) -> impl Iterator<Item = Tensor> {
-        [Some(self.sublayer_output), self.injection].into_iter().flatten()
+        let SublayerOutput { output, gated_addend } = self.sublayer_output;
+        [Some(output), self.injection, gated_addend.map(|addend| addend.output), gated_addend.map(|addend| addend.gate)].into_iter().flatten()
     }
 }
 
@@ -39,13 +58,13 @@ pub fn hc_combine_norm(name: &str, pending: PendingCombine, streams: Tensor, wei
     let output = NewOutput { name: format!("{name}.output"), shape: info.shape.clone(), dtype: info.dtype };
     let reads = pending.reads().chain([streams, weight]).collect();
     let stream_count = dsl::tensor_info(weight).shape[0].fixed().get();
-    dsl::record_op(name, Box::new(StreamOpDescription::<HcCombineNormSpec>::new(name, streams, stream_count)), reads, vec![output], vec![streams])[0]
+    dsl::record_op(name, Box::new(StreamOpDescription::<HcCombineNormSpec>::new(name, pending, streams, stream_count)), reads, vec![output], vec![streams])[0]
 }
 
 /// Only writes `pending` back to the streams (in place), for when the next reader of the streams is not an HC module.
 pub fn hc_combine(name: &str, pending: PendingCombine, streams: Tensor, stream_count: u32) {
     let reads = pending.reads().chain([streams]).collect();
-    dsl::record_op(name, Box::new(StreamOpDescription::<HcCombineSpec>::new(name, streams, stream_count)), reads, vec![], vec![streams]);
+    dsl::record_op(name, Box::new(StreamOpDescription::<HcCombineSpec>::new(name, pending, streams, stream_count)), reads, vec![], vec![streams]);
 }
 
 /// Projects the normalized streams to low_rank columns and applies SiLU to them; the same launch computes the logits that write the next
@@ -104,18 +123,25 @@ fn weight_groups(weight: Tensor) -> (u32, Dim) {
 
 /// The two combining kernels: the config is the stream shape and the Input is the row count; only the L1 kind differs.
 struct StreamOpDescription<Spec> {
-    config: MhcRmsNormKernelConfig,
+    config: HcCombineKernelConfig,
     row_count_source: RowCountSource,
     spec: PhantomData<fn() -> Spec>,
 }
 
 impl<Spec> StreamOpDescription<Spec> {
-    fn new(name: &str, streams: Tensor, stream_count: u32) -> Self {
+    fn new(name: &str, pending: PendingCombine, streams: Tensor, stream_count: u32) -> Self {
         let info = dsl::tensor_info(streams);
         let width = info.last_fixed_dimension().clone();
         assert_eq!(width.get() % stream_count, 0, "{name}: stream width {} is not a multiple of the stream count {stream_count}", width.get());
         StreamOpDescription {
-            config: MhcRmsNormKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), hidden_size: width / stream_count, hc_mult: stream_count, hidden_dtype: info.dtype },
+            config: HcCombineKernelConfig {
+                backends: Vec::new(),
+                gpu_name: dsl::gpu_name(),
+                hidden_size: width / stream_count,
+                hc_mult: stream_count,
+                gated_addend: pending.sublayer_output.gated_addend.is_some(),
+                hidden_dtype: info.dtype,
+            },
             row_count_source: info.row_count_source(),
             spec: PhantomData,
         }
@@ -124,7 +150,7 @@ impl<Spec> StreamOpDescription<Spec> {
 
 impl<Spec> OpDescription for StreamOpDescription<Spec>
 where
-    Spec: KernelSpec<Config = MhcRmsNormKernelConfig, Input = MhcRmsNormKernelInput>,
+    Spec: KernelSpec<Config = HcCombineKernelConfig, Input = MhcRmsNormKernelInput>,
 {
     fn fold_key(&self) -> String {
         format!("{} {:?} num_tokens={:?}", Spec::KIND, self.config, self.row_count_source)
@@ -145,7 +171,7 @@ struct BuiltStreamOp<Spec: KernelSpec> {
 
 impl<Spec> BuiltOp for BuiltStreamOp<Spec>
 where
-    Spec: KernelSpec<Config = MhcRmsNormKernelConfig, Input = MhcRmsNormKernelInput>,
+    Spec: KernelSpec<Config = HcCombineKernelConfig, Input = MhcRmsNormKernelInput>,
 {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())

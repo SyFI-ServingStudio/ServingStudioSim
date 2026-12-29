@@ -4,7 +4,7 @@ use crate::config::{PleTableResidency, Qwen4ExpModelCfg};
 use kernel::Dim;
 use language::batch::RowCountSource;
 use language::dsl::{self, Extent, Tensor};
-use op::{self, GemmOutput, PendingCombine, PleShortConvRequests, RowGatherTable};
+use op::{self, GemmOutput, PendingCombine, PleShortConvRequests, RowGatherTable, SublayerOutput};
 
 use super::batch::{EAGER_ROWS, NGRAM_REQUESTS, SHORT_CONV_CLASSES};
 use super::{linear_weight, ACTIVATION};
@@ -67,7 +67,7 @@ impl HyperConnection {
     }
 
     /// Mixes the input and runs the sublayer; its output is left for the next HC module to write back.
-    pub fn around(&self, residual: ResidualStreams, sublayer: impl FnOnce(Tensor) -> Tensor) -> ResidualStreams {
+    pub fn around(&self, residual: ResidualStreams, sublayer: impl FnOnce(Tensor) -> SublayerOutput) -> ResidualStreams {
         let (input, injection) = self.mix(residual);
         ResidualStreams { streams: residual.streams, pending: Some(PendingCombine { sublayer_output: sublayer(input), injection }) }
     }
