@@ -1,7 +1,6 @@
 //! Turns one iteration's input into the batch `forward` runs on. The `normalize_*` functions in the deployment rules have already checked
 //! the input and decided which side short appends and shortened verify requests go to; this file only builds the [`IterationBatch`].
 
-use contract::{ArchGroupInput, SpeculativeArchInput, UnifiedArchInput};
 use language::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 
 #[derive(Clone, Debug)]
@@ -78,19 +77,6 @@ pub(crate) fn request_endpoint_batch(group: &NormalizedGroup, context_advance: u
     rows(group.request_count, group.request_count)
         .with_row_count("logits_rows", group.request_count)
         .with_named_batch(ATTENTION, attention.with_row_count("padded_decode_rows", 0).with_named_batch(INDEXER_PREFILL, IterationBatch::default()))
-}
-
-/// The verify pass as the target sees it: one decode entry per request, at its final KV length.
-pub(super) fn verify_batch(input: &SpeculativeArchInput) -> UnifiedArchInput {
-    let groups = input.groups.iter().map(|group| ArchGroupInput {
-        batch_tokens: group.batch_tokens,
-        prefill_tokens: group.prefill_tokens,
-        decode_tokens: group.decode_tokens,
-        prefill_chunk_pairs: group.prefill_chunk_pairs.clone(),
-        decode_kv_lens: group.decode_requests.iter().map(|request| request.kv_len).collect(),
-        total_kv_len: group.total_kv_len,
-    }).collect();
-    UnifiedArchInput { redistributed_prefix_tokens: Vec::new(), groups, tokens_per_source_rank: input.tokens_per_source_rank.clone(), back_pass: None }
 }
 
 #[derive(Clone, Debug)]

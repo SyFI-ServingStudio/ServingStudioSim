@@ -69,6 +69,29 @@ fn padded_rows(ranks: &[IterationBatch]) -> Vec<u32> {
     ranks.iter().map(|rank| rank.padded_token_count).collect()
 }
 
+#[test]
+fn a_verify_clipped_at_the_model_limit_keeps_its_rows_outside_attention() {
+    let limit = 131_072;
+    for rows in 1..=3 {
+        let mut input = verify_input(4, [(vec![], vec![5_000, limit - 1]), (vec![], vec![]), (vec![], vec![7_000]), (vec![], vec![limit - 1])]);
+        for (rank, request) in [(0, 1), (3, 0)] {
+            let group = &mut input.groups[rank];
+            group.decode_requests[request].query_len = rows;
+            group.decode_tokens -= 4 - rows;
+            group.batch_tokens -= 4 - rows;
+        }
+        let ranks = verify_rank_batches(&input, 4, &[], false);
+        // The idle rank runs one dummy request at the verify width; attention runs every request at that width.
+        assert_eq!(padded_rows(&ranks), [4 + rows, 4, 4, rows]);
+        let counts = |source| ranks.iter().map(|rank| rank.resolve_row_count(source)).collect::<Vec<_>>();
+        assert_eq!(counts(RowCountSource::Named(SCHEDULED_ROWS)), [4 + rows, 0, 4, rows]);
+        assert_eq!(counts(RowCountSource::Named(LOGITS_ROWS)), [4 + rows, 0, 4, rows]);
+        let attention: Vec<_> = ranks.iter().map(|rank| rank.step(BatchStep::Named(ATTENTION_BATCH))).collect();
+        assert_eq!(attention.iter().map(|batch| batch.decode_row_count()).collect::<Vec<_>>(), [8, 4, 4, 4]);
+        assert_eq!(attention[3].decode_kv_lens(), [limit - 1]);
+    }
+}
+
 /// vLLM's DP engine cores step together: an idle rank runs one dummy token, and either every rank pads to the busiest rank's CUDA
 /// graph or every rank runs its own rows eagerly. Padding and dummy rows are not routed to experts.
 #[test]

@@ -2,7 +2,6 @@
 
 use cost_tree::StreamContention;
 
-use contract::{ArchGroupInput, SpeculativeArchInput, UnifiedArchInput};
 use crate::config;
 use crate::config::{SHARED_EXPERTS_CONTENTION_DP_EP8, SHARED_EXPERTS_CONTENTION_DP_EP8_CAPPED};
 use crate::config::SSENGINE_PREFILL_KERNELS;
@@ -92,29 +91,6 @@ pub const VLLM_FORK_KERNELS: Glm53FlashDflash2Kernels = Glm53FlashDflash2Kernels
     shared_experts_contention: &SHARED_EXPERTS_CONTENTION_DP_EP8,
 };
 
-/// The verify batch as the target sees it: prefill chunks unchanged, and each
-/// decode request as one entry at its final KV length that presents the
-/// target's verify width of query rows.
-pub(crate) fn verify_batch(input: &SpeculativeArchInput) -> UnifiedArchInput {
-    UnifiedArchInput {
-        redistributed_prefix_tokens: Vec::new(),
-        groups: input
-            .groups
-            .iter()
-            .map(|group| ArchGroupInput {
-                batch_tokens: group.batch_tokens,
-                prefill_tokens: group.prefill_tokens,
-                decode_tokens: group.decode_tokens,
-                prefill_chunk_pairs: group.prefill_chunk_pairs.clone(),
-                decode_kv_lens: group.decode_requests.iter().map(|d| d.kv_len).collect(),
-                total_kv_len: group.total_kv_len,
-            })
-            .collect(),
-        tokens_per_source_rank: input.tokens_per_source_rank.clone(),
-        back_pass: None,
-    }
-}
-
 /// The design's kernels where the blocks take a choice (module doc).
 pub const DESIGN_KERNELS: Glm53FlashDflash2Kernels = Glm53FlashDflash2Kernels {
     router_gate: &["vllm_gate_linear"],
@@ -171,46 +147,6 @@ pub fn design_kernels(draft_tokens: u32) -> Glm53FlashDflash2Kernels {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
-
-    #[test]
-    fn each_verify_request_reaches_the_target_once_at_its_final_context() {
-        // Two decodes at width 4 beside one prefill chunk: the target sees two
-        // decode requests at their final KV lengths, and eight decode tokens.
-        let input = SpeculativeArchInput {
-            draft_tokens: 3,
-            groups: vec![SpeculativeArchGroupInput {
-                batch_tokens: 16 + 8,
-                prefill_tokens: 16,
-                decode_tokens: 8,
-                prefill_chunk_pairs: vec![(100, 16)],
-                decode_requests: vec![
-                    SpeculativeDecodeInput {
-                        kv_len: 10,
-                        query_len: 4,
-                        committed_rows: 2,
-                    },
-                    SpeculativeDecodeInput {
-                        kv_len: 50,
-                        query_len: 4,
-                        committed_rows: 4,
-                    },
-                ],
-                total_kv_len: 6 + 46,
-            }],
-            tokens_per_source_rank: vec![24],
-            dsa_cp: Vec::new(),
-        };
-        let target = verify_batch(&input);
-        let group = &target.groups[0];
-        assert_eq!(group.decode_kv_lens, vec![10, 50]);
-        assert_eq!(group.decode_tokens, 8);
-        assert_eq!(group.prefill_tokens, 16);
-        assert_eq!(group.batch_tokens, 24);
-        assert_eq!(group.prefill_chunk_pairs, vec![(100, 16)]);
-        assert_eq!(group.total_kv_len, 52);
-        assert_eq!(target.tokens_per_source_rank, vec![24]);
-    }
 
     /// Catches a draft depth priced on the vendored conv + verify at a
     /// window it has no build for.

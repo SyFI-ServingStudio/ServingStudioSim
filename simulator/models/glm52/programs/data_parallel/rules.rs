@@ -1,9 +1,9 @@
 //! vLLM's GLM-5.2 with DP attention: the deployment parameters and how an iteration is read.
 
-use contract::UnifiedArchInput;
+use contract::SpeculativeArchInput;
 use model_shared::expert_exchange::ExpertExchange;
 use crate::batch::NormalizedGroup;
-use crate::vllm_rules::normalize_group;
+use crate::vllm_rules::{normalize_group, VerifyDecodeSplit};
 
 /// One engine's scheduler budget (vLLM's default `max_num_batched_tokens`).
 /// It bounds the collective grids at `ep_size` times this many gathered
@@ -124,10 +124,11 @@ pub(crate) fn dp_graph_rows(
     (busiest > 0 && busiest <= largest).then(|| graph_padded_tokens(sorted_capture_sizes, busiest))
 }
 
+/// The step's ranks. Each decode request brings its verify rows; a plain decode batch has one per request and no drafts
+/// ([`contract::UnifiedArchInput::without_drafts`]). The indexer splits by query length, as the GLM-5.3 NVFP4 DFlash2 fork's does.
 pub(crate) fn normalize_input(
-    input: &UnifiedArchInput,
+    input: &SpeculativeArchInput,
     ep_size: u16,
-    verify_width: u32,
     max_model_len: u32,
     sorted_capture_sizes: &[u32],
 ) -> Result<DpBatch, String> {
@@ -142,7 +143,7 @@ pub(crate) fn normalize_input(
         .groups
         .iter()
         .enumerate()
-        .map(|(index, group)| normalize_group(index, group, verify_width, max_model_len))
+        .map(|(index, group)| normalize_group(index, group, input.draft_tokens, max_model_len, VerifyDecodeSplit::ByQueryLength))
         .collect::<Result<Vec<_>, _>>()?;
     if !input.tokens_per_source_rank.is_empty() {
         let expected: Vec<u32> = groups.iter().map(|group| group.batch_tokens).collect();
@@ -242,7 +243,8 @@ fn graph_padded_tokens(sorted_sizes: &[u32], tokens: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contract::ArchGroupInput;
+    use crate::tests::speculative_group;
+    use contract::SpeculativeArchGroupInput;
 
     /// vLLM's default capture grid up to `max`
     /// (`vllm/config/vllm.py` `_set_cudagraph_sizes`).
@@ -255,38 +257,18 @@ mod tests {
             .collect()
     }
 
-    fn group(prefill: &[(u32, u32)], decode: &[u32]) -> ArchGroupInput {
-        let prefill_tokens = prefill.iter().map(|&(_, append)| append).sum();
-        ArchGroupInput {
-            batch_tokens: prefill_tokens + decode.len() as u32,
-            prefill_tokens,
-            decode_tokens: decode.len() as u32,
-            prefill_chunk_pairs: prefill.to_vec(),
-            decode_kv_lens: decode.to_vec(),
-            total_kv_len: decode.iter().sum(),
-        }
+    /// Decode requests of one row each.
+    fn group(prefill: &[(u32, u32)], decode: &[u32]) -> SpeculativeArchGroupInput {
+        speculative_group(prefill, &decode.iter().map(|&kv_len| (kv_len, 1)).collect::<Vec<_>>())
     }
 
-    fn input(groups: Vec<ArchGroupInput>) -> UnifiedArchInput {
-        UnifiedArchInput {
-            redistributed_prefix_tokens: Vec::new(),
-            tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(),
-            groups,
-            back_pass: None,
-        }
+    fn input(draft_tokens: u32, groups: Vec<SpeculativeArchGroupInput>) -> SpeculativeArchInput {
+        crate::tests::speculative_iteration(draft_tokens, groups)
     }
 
     /// A verify group: each decode request presents `width` rows.
-    fn verify_group(decode: &[u32], width: u32) -> ArchGroupInput {
-        let decode_tokens = decode.len() as u32 * width;
-        ArchGroupInput {
-            batch_tokens: decode_tokens,
-            prefill_tokens: 0,
-            decode_tokens,
-            prefill_chunk_pairs: Vec::new(),
-            decode_kv_lens: decode.to_vec(),
-            total_kv_len: decode.iter().map(|&kv| kv.saturating_sub(width)).sum(),
-        }
+    fn verify_group(decode: &[u32], width: u32) -> SpeculativeArchGroupInput {
+        speculative_group(&[], &decode.iter().map(|&kv_len| (kv_len, width)).collect::<Vec<_>>())
     }
 
     /// Catches a verify target that bills a request's `k + 1` rows as `k + 1`
@@ -296,13 +278,12 @@ mod tests {
     fn a_verify_step_lowers_each_request_once_with_its_rows() {
         let sizes = vllm_capture_sizes(2_048);
         let batch = normalize_input(
-            &input(vec![
+            &input(3, vec![
                 verify_group(&[100, 2_000, 300], 4),
                 verify_group(&[50], 4),
                 group(&[], &[]),
                 verify_group(&[], 4),
             ]),
-            4,
             4,
             131_072,
             &sizes,
@@ -320,26 +301,45 @@ mod tests {
         assert_eq!(batch.rows, vec![16; 4]);
         assert_eq!(batch.collective_tokens, vec![16; 4]);
 
-        let ragged = |group: ArchGroupInput| {
-            normalize_input(&input(vec![group; 4]), 4, 4, 131_072, &sizes).is_err()
+        let ragged = |group: SpeculativeArchGroupInput| {
+            normalize_input(&input(3, vec![group; 4]), 4, 131_072, &sizes).is_err()
         };
-        // A decode request must present exactly the verify width ...
+        // Away from the model limit a decode request presents exactly the verify width ...
         assert!(ragged(group(&[], &[100, 200])));
         // ... at a context that holds it.
         assert!(ragged(verify_group(&[3], 4)));
     }
 
+    /// A verify clipped at the model limit keeps its real rows everywhere but in attention, whose decode launch is uniform.
+    #[test]
+    fn a_rank_takes_a_verify_clipped_at_the_model_limit() {
+        let limit = 131_072;
+        let step = |rows: u32| {
+            let groups = vec![speculative_group(&[], &[(5_000, 4), (limit - 1, rows)]), verify_group(&[50], 4), verify_group(&[], 4), verify_group(&[], 4)];
+            normalize_input(&input(3, groups), 4, limit, &[]).unwrap()
+        };
+        for rows in 1..=3 {
+            let batch = step(rows);
+            let group = &batch.groups[0];
+            assert_eq!((group.batch_tokens, group.request_count, group.logits_rows), (4 + rows, 2, 4 + rows));
+            assert_eq!(batch.gathered_tokens, 4 + rows + 4 + 2);
+            let decode = group.attention_input.decode.as_ref().unwrap();
+            assert_eq!(decode.context_lens.as_deref(), Some(&[5_000, limit - 1][..]));
+            assert_eq!(group.attention_input.num_new_tokens, 8);
+            assert!(group.attention_input.prefill_query_cache_pairs.is_empty());
+        }
+    }
+
     #[test]
     fn idle_ranks_join_the_exchange_with_one_dummy_token() {
         let busy = normalize_input(
-            &input(vec![
+            &input(0, vec![
                 group(&[(0, 4_096)], &[]),
                 group(&[], &[]),
                 group(&[(1_024, 2_048)], &[512, 900]),
                 group(&[], &[]),
             ]),
             4,
-            1,
             131_072,
             &[],
         )
@@ -349,7 +349,7 @@ mod tests {
         assert_eq!(busy.gathered_tokens, 6_148);
         assert_eq!(busy.groups[2].batch_tokens, 2_050);
 
-        let idle = normalize_input(&input(vec![group(&[], &[]); 4]), 4, 1, 131_072, &[]).unwrap();
+        let idle = normalize_input(&input(0, vec![group(&[], &[]); 4]), 4, 131_072, &[]).unwrap();
         assert_eq!(idle.collective_tokens, vec![0; 4]);
         assert_eq!(idle.gathered_tokens, 0);
     }
@@ -360,8 +360,8 @@ mod tests {
         assert_eq!(sizes.len(), 147);
         assert_eq!(sizes[..5], [1, 2, 4, 8, 16]);
         assert_eq!(sizes.last(), Some(&2_048));
-        let step = |groups: Vec<ArchGroupInput>| {
-            normalize_input(&input(groups), 4, 1, 131_072, &sizes).unwrap()
+        let step = |groups: Vec<SpeculativeArchGroupInput>| {
+            normalize_input(&input(0, groups), 4, 131_072, &sizes).unwrap()
         };
 
         // One 1000-token prompt: the busy rank's graph is 1008, and the three
@@ -421,8 +421,8 @@ mod tests {
         let mut groups = vec![group(&[], &[]); 8];
         groups[1] = group(&[(100_000, 2_048), (0, 4_000)], &[]);
         groups[2] = group(&[(30_000, 4_096)], &[]);
-        let batch = input(groups);
-        let mut normalized = normalize_input(&batch, 8, 1, 131_072, &[]).unwrap();
+        let batch = input(0, groups);
+        let mut normalized = normalize_input(&batch, 8, 131_072, &[]).unwrap();
         let rows = shard_indexer(&mut normalized.groups, 32_768, 2_048);
         // Only the 100k-prefix chunk qualifies (the 30k one is below the
         // threshold and under 7x its append).

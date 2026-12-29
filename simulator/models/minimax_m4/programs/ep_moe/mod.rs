@@ -18,8 +18,7 @@ mod tests;
 use std::ops::Range;
 
 use contract::{
-    IterwiseUnifiedModel, KvHostOffload, PrefixRedistribution, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput,
-    SpeculativeUnifiedModel, UnifiedArchInput,
+    IterwiseUnifiedModel, KvHostOffload, PrefixRedistribution, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput,
 };
 use op::hisparse::HisparseConfig;
 use contract::kv_layout::{KvCacheLayout, KvGrowth, ModelRole};
@@ -215,21 +214,6 @@ fn check_deployment(model: &MinimaxM4ModelCfg, draft: &DsparkConfig, parallel: &
     check_draft(draft, parallel.draft_tokens, tp)
 }
 
-/// Plain decoding as a speculative input with draft_tokens = 0: one row per decode request.
-fn without_drafts(input: &UnifiedArchInput) -> SpeculativeArchInput {
-    let groups = input.groups.iter()
-        .map(|group| SpeculativeArchGroupInput {
-            batch_tokens: group.batch_tokens,
-            prefill_tokens: group.prefill_tokens,
-            decode_tokens: group.decode_tokens,
-            prefill_chunk_pairs: group.prefill_chunk_pairs.clone(),
-            decode_requests: group.decode_kv_lens.iter().map(|&kv_len| SpeculativeDecodeInput { kv_len, query_len: 1, committed_rows: 1 }).collect(),
-            total_kv_len: group.total_kv_len,
-        })
-        .collect();
-    SpeculativeArchInput { draft_tokens: 0, groups, tokens_per_source_rank: input.tokens_per_source_rank.clone(), dsa_cp: Vec::new() }
-}
-
 impl UnisonMinimaxM4Model {
     pub fn forward_program(&self) -> &CompiledProgram {
         &self.forward
@@ -242,7 +226,7 @@ impl UnisonMinimaxM4Model {
         if self.rules.parallel.attention == AttentionPlacement::ContextParallel {
             return self.rules.context_parallel(input);
         }
-        self.rules.with_tier_reads(&without_drafts(input), &input.redistributed_prefix_tokens)
+        self.rules.with_tier_reads(&input.without_drafts(), &input.redistributed_prefix_tokens)
     }
 }
 

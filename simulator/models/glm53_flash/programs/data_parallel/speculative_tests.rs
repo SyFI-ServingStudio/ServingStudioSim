@@ -196,6 +196,16 @@ fn refuses_bad_steps() {
     }
 }
 
+/// Rank 1's first request verifies one row less, ending at `kv_len`.
+fn shorten_verify(batch: &mut SpeculativeArchInput, kv_len: u32) {
+    let group = &mut batch.groups[1];
+    let query_len = group.decode_requests[0].query_len - 1;
+    group.decode_requests[0] = SpeculativeDecodeInput { kv_len, query_len, committed_rows: 1 };
+    group.decode_tokens -= 1;
+    group.batch_tokens -= 1;
+    batch.tokens_per_source_rank[1] -= 1;
+}
+
 fn check_interface(case: &Case, model: &UnisonGlm53FlashDflash2Model) {
     let (name, width) = (&case.name, case.deployment.draft_tokens + 1);
     let valid = iteration(width, &[rank(width, vec![(0, 100)], decodes(width, 3, 500, 7))]);
@@ -206,14 +216,9 @@ fn check_interface(case: &Case, model: &UnisonGlm53FlashDflash2Model) {
     };
     let cases = [
         ("valid", valid.clone(), true),
-        // Near the maximum context the verify window is shortened, which is rejected.
-        ("shortened verify rows", changed(&|batch| {
-            batch.groups[1].decode_requests[0].query_len = width - 1;
-            batch.groups[1].decode_requests[0].committed_rows = 1;
-            batch.groups[1].decode_tokens -= 1;
-            batch.groups[1].batch_tokens -= 1;
-            batch.tokens_per_source_rank[1] -= 1;
-        }), false),
+        // vLLM shortens the verify window only where it reaches the maximum context.
+        ("shortened verify rows at the model limit", changed(&|batch| shorten_verify(batch, MAX_MODEL_LEN - 1)), true),
+        ("shortened verify rows elsewhere", changed(&|batch| shorten_verify(batch, 500)), false),
         ("context shorter than the verify rows", changed(&|batch| batch.groups[0].decode_requests[1].kv_len = width - 1), false),
         ("no accepted rows", changed(&|batch| batch.groups[0].decode_requests[1].committed_rows = 0), false),
         ("too many accepted rows", changed(&|batch| batch.groups[0].decode_requests[1].committed_rows = width + 1), false),

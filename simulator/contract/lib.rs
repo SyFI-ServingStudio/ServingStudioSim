@@ -168,6 +168,39 @@ pub struct UnifiedArchInput {
     pub back_pass: Option<Vec<Vec<(u32, u32)>>>,
 }
 
+impl UnifiedArchInput {
+    /// This step as a verify that drafted nothing: one row per decode request.
+    /// The tier reads and the back pass have no speculative counterpart.
+    pub fn without_drafts(&self) -> SpeculativeArchInput {
+        let groups = self
+            .groups
+            .iter()
+            .map(|group| SpeculativeArchGroupInput {
+                batch_tokens: group.batch_tokens,
+                prefill_tokens: group.prefill_tokens,
+                decode_tokens: group.decode_tokens,
+                prefill_chunk_pairs: group.prefill_chunk_pairs.clone(),
+                decode_requests: group
+                    .decode_kv_lens
+                    .iter()
+                    .map(|&kv_len| SpeculativeDecodeInput {
+                        kv_len,
+                        query_len: 1,
+                        committed_rows: 1,
+                    })
+                    .collect(),
+                total_kv_len: group.total_kv_len,
+            })
+            .collect();
+        SpeculativeArchInput {
+            draft_tokens: 0,
+            groups,
+            tokens_per_source_rank: self.tokens_per_source_rank.clone(),
+            dsa_cp: Vec::new(),
+        }
+    }
+}
+
 /// What an arch whose attention ranks replicate an active request's KV does
 /// with a prefix the ranks hold once between them. It decides what the host
 /// tiers store: once per partition, every rank holding and reading an equal
@@ -453,7 +486,8 @@ impl SpeculativeDecodeInput {
         u64::from(draft_tokens + 1).min(room) as u32
     }
 
-    /// Validate this row against the verify width and the model limit, and
+    /// Validate this row against the verify width and the model limit, and its
+    /// committed rows against the rows it runs, and
     /// return whether it is a clipped boundary row (fewer than
     /// `draft_tokens + 1` queries). A clipped row must end exactly at
     /// `max_model_len - 1`, the only place [`Self::verify_query_len`] produces
@@ -472,6 +506,12 @@ impl SpeculativeDecodeInput {
             return Err(format!(
                 "kv_len {} must be in {}..={max_model_len}",
                 self.kv_len, self.query_len
+            ));
+        }
+        if !(1..=self.query_len).contains(&self.committed_rows) {
+            return Err(format!(
+                "committed_rows {} must be in 1..={} (query_len)",
+                self.committed_rows, self.query_len
             ));
         }
         let clipped = self.query_len < width;

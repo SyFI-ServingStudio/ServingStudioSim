@@ -312,8 +312,8 @@ enum RankFeedForwardResult {
 
 // ───────────────────────── Model ─────────────────────────
 
-/// Attention's batch inside a rank's batch under speculative verify: one-token appends also get verify_width rows, so it can exceed the
-/// scheduled rows.
+/// Attention's batch inside a rank's batch under speculative verify: one-token appends and clipped verifies also get verify_width rows,
+/// so it can exceed the scheduled rows.
 pub(super) const ATTENTION_BATCH: &str = "attention";
 /// Rows that need logits under speculative verify: one per prefill request, all verify rows of each decode request.
 pub(super) const LOGITS_ROWS: &str = "logits";
@@ -572,8 +572,8 @@ pub(super) fn sorted_capture_sizes(parallel: &Glm53FlashDpAttnEpParallel) -> Vec
     sizes
 }
 
-/// Checks one iteration's input.
-pub(super) fn check(input: &UnifiedArchInput, dp_size: u16, max_model_len: u32, verify_width: u32) -> Result<(), String> {
+/// Checks one iteration's input. Each decode request presents draft_tokens + 1 rows, or fewer at max_model_len.
+pub(super) fn check(input: &SpeculativeArchInput, dp_size: u16, max_model_len: u32, draft_tokens: u32) -> Result<(), String> {
     let data_parallel_size = usize::from(dp_size);
     if input.groups.len() != data_parallel_size {
         return Err(format!("expected {data_parallel_size} attention-DP groups, got {}", input.groups.len()));
@@ -598,14 +598,12 @@ pub(super) fn check(input: &UnifiedArchInput, dp_size: u16, max_model_len: u32, 
         if group.prefill_tokens != prefill_tokens {
             return Err(format!("rank {rank} prefill_tokens {} must equal append sum {prefill_tokens}", group.prefill_tokens));
         }
-        for (request, &context) in group.decode_kv_lens.iter().enumerate() {
-            if !(verify_width..=max_model_len).contains(&context) {
-                return Err(format!("rank {rank} decode request {request} context {context} must be in {verify_width}..={max_model_len}"));
-            }
+        for (request, decode) in group.decode_requests.iter().enumerate() {
+            decode.check_verify_row(draft_tokens, max_model_len).map_err(|reason| format!("rank {rank} decode request {request}: {reason}"))?;
         }
-        let decode_tokens = group.decode_kv_lens.len() as u32 * verify_width;
+        let decode_tokens: u32 = group.decode_requests.iter().map(|decode| decode.query_len).sum();
         if group.decode_tokens != decode_tokens {
-            return Err(format!("rank {rank} decode_tokens {} must equal decode_kv_lens length x verify width {verify_width}", group.decode_tokens));
+            return Err(format!("rank {rank} decode_tokens {} must equal query_len sum {decode_tokens}", group.decode_tokens));
         }
         let total = prefill_tokens + decode_tokens;
         if group.batch_tokens != total || source_rank_tokens[rank] != total {
@@ -627,7 +625,7 @@ impl UnisonGlm53FlashDpEpModel {
     /// The ranks' batches. A rank without requests gets a dummy batch (one decode token at KV length 1, no request to sample); when the
     /// busiest rank fits the largest capture size all ranks pad to the same graph size, otherwise they run eager with their real rows.
     pub(super) fn iteration_batch(&self, input: &UnifiedArchInput) -> IterationBatch {
-        check(input, self.dp_size, self.max_model_len, 1).unwrap_or_else(|reason| panic!("invalid GLM-5.3 DP input: {reason}"));
+        check(&input.without_drafts(), self.dp_size, self.max_model_len, 0).unwrap_or_else(|reason| panic!("invalid GLM-5.3 DP input: {reason}"));
         let rank_batches = input.groups.iter()
             .map(|group| match group.batch_tokens {
                 0 => IterationBatch { token_count: 1, padded_token_count: 1, request_count: 0, decode_requests: vec![DecodeRequest::single(1)], ..IterationBatch::default() },
@@ -653,15 +651,15 @@ fn coordinate_graphs(mut rank_batches: Vec<IterationBatch>, capture_sizes: &[u32
     rank_batches
 }
 
-/// The ranks' batches for speculative verify, verify_width rows per decode request. A rank's rows are the scheduled ones (an empty rank
-/// runs a dummy request); attention's rows are separate, in [`ATTENTION_BATCH`]. context_parallel: split chunks are compiled.
+/// The ranks' batches for speculative verify. A rank's rows are the scheduled ones (an empty rank runs a dummy request of verify_width
+/// rows); attention's rows are separate, in [`ATTENTION_BATCH`]. context_parallel: split chunks are compiled.
 pub(super) fn verify_rank_batches(input: &SpeculativeArchInput, verify_width: u32, capture_sizes: &[u32], context_parallel: bool) -> Vec<IterationBatch> {
     let work: Vec<RankWork> = (0..input.groups.len()).map(|rank| RankWork::new(input, rank)).collect();
     let rank_batches = input.groups.iter().zip(&work)
         .map(|(group, work)| {
             let mut rank_batch = own_attention_batch(work, group.decode_requests.iter().map(|request| request.kv_len), verify_width);
             let scheduled = work.prefill_chunk_pairs.iter().map(|&(_, appended)| appended).chain(work.segment_tokens.iter().copied()).sum::<u32>() + group.decode_tokens;
-            rank_batch.token_count = scheduled.max(verify_width);
+            rank_batch.token_count = if scheduled == 0 { verify_width } else { scheduled };
             rank_batch.padded_token_count = rank_batch.token_count;
             rank_batch.request_count = group.request_count();
             rank_batch.with_row_count(SCHEDULED_ROWS, scheduled)
@@ -679,7 +677,7 @@ pub(super) fn verify_rank_batches(input: &SpeculativeArchInput, verify_width: u3
             }
             rank_batch
                 .with_named_batch(ATTENTION_BATCH, attention)
-                .with_row_count(LOGITS_ROWS, group.prefill_chunk_pairs.len() as u32 + group.decode_requests.len() as u32 * verify_width)
+                .with_row_count(LOGITS_ROWS, group.prefill_chunk_pairs.len() as u32 + group.decode_tokens)
         })
         .collect()
 }
@@ -694,7 +692,8 @@ fn own_attention_batch(work: &RankWork, decode_kv_lens: impl Iterator<Item = u32
     verify_attention_batch(prefill_chunk_pairs, contexts.into_iter(), verify_width)
 }
 
-/// verify_width rows per decode request; a context shorter than verify_width counts as verify_width.
+/// The attention kernels run one width per step, so every decode request takes verify_width rows: also a one-token append and a verify
+/// clipped at the model limit, which the fork's split counts as decodes by their query length. A shorter context counts as verify_width.
 pub(super) fn verify_attention_batch(prefill_chunk_pairs: Vec<(u32, u32)>, decode_kv_lens: impl Iterator<Item = u32>, verify_width: u32) -> IterationBatch {
     let decode_requests: Vec<DecodeRequest> = decode_kv_lens
         .map(|context| DecodeRequest { kv_len: context.max(verify_width), query_len: verify_width, committed_rows: 1 })
@@ -707,7 +706,7 @@ pub(super) fn verify_attention_batch(prefill_chunk_pairs: Vec<(u32, u32)>, decod
 
 impl IterwiseUnifiedModel for UnisonGlm53FlashDpEpModel {
     fn check_input(&self, batch: &UnifiedArchInput) -> Result<(), String> {
-        check(batch, self.dp_size, self.max_model_len, 1)
+        check(&batch.without_drafts(), self.dp_size, self.max_model_len, 0)
     }
 
     /// One request's cache on its DP rank: the KV of the DSA layers and the state of the KDA layers' 64 heads.

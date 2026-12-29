@@ -44,7 +44,7 @@ use op::{self, CommunicationGroup, ExpertGroup, ExpertParallelGroup, FusedShared
 use model_shared::dflash2_draft::checkpoint::GLM53_DFLASH2;
 
 use crate::layers::attention::{AttentionKernels, AttentionPath, SelectedTokens};
-use crate::batch::{group_batch, has_rows, verify_batch, ATTENTION, LOGITS_ROWS};
+use crate::batch::{group_batch, has_rows, ATTENTION, LOGITS_ROWS};
 use crate::layers::ffn::{MoeWeights, NVFP4_GROUP, SHARED_EXPERTS_STREAM};
 use crate::dflash2::{check_dflash2, Dflash2Deployment};
 use crate::layers::decoder::{DecoderLayer, FeedForward, Hidden};
@@ -370,13 +370,13 @@ pub struct UnisonGlm52DpModel {
 }
 
 impl UnisonGlm52DpModel {
-    fn normalize(&self, input: &UnifiedArchInput) -> Result<DpBatch, String> {
-        let batch = normalize_input(input, self.parallel.ep_size, self.draft_tokens + 1, self.parallel.max_model_len, &self.parallel.cudagraph_capture_sizes)?;
+    fn normalize(&self, input: &SpeculativeArchInput) -> Result<DpBatch, String> {
+        let batch = normalize_input(input, self.parallel.ep_size, self.parallel.max_model_len, &self.parallel.cudagraph_capture_sizes)?;
         if batch.gathered_tokens == 0 { Err("an iteration needs at least one token".to_string()) } else { Ok(batch) }
     }
 
     /// Each rank's batch. Padding, dummy tokens and shards come from the deployment rules.
-    fn rank_batches(&self, input: &UnifiedArchInput) -> Result<Vec<IterationBatch>, String> {
+    fn rank_batches(&self, input: &SpeculativeArchInput) -> Result<Vec<IterationBatch>, String> {
         let mut batch = self.normalize(input)?;
         let shard_rows = match self.parallel.indexer_shard_min_context {
             Some(min_context) => shard_indexer(&mut batch.groups, min_context, self.parallel.indexer_shard_candidates),
@@ -389,7 +389,7 @@ impl UnisonGlm52DpModel {
                 .with_row_count("indexer_shard_query_rows", eight_kib_rows(shard_rows[rank], INDEXER_SHARD_QUERY_BYTES))
                 .with_row_count("indexer_shard_candidate_rows", eight_kib_rows(shard_rows[rank], INDEXER_SHARD_CANDIDATE_BYTES * self.parallel.indexer_shard_candidates));
             rank_batch.padded_token_count = batch.collective_tokens[rank];
-            rank_batch.decode_requests = input.groups[rank].decode_kv_lens.iter().map(|&kv_len| DecodeRequest::single(kv_len)).collect();
+            rank_batch.decode_requests = input.groups[rank].decode_requests.iter().map(|request| DecodeRequest::single(request.kv_len)).collect();
             rank_batch
         }).collect())
     }
@@ -400,19 +400,19 @@ impl UnisonGlm52DpModel {
     }
 
     fn unified_batch(&self, input: &UnifiedArchInput) -> IterationBatch {
-        self.iteration_batch(self.rank_batches(input).unwrap_or_else(|reason| panic!("{}: {reason}", self.name)))
+        self.iteration_batch(self.rank_batches(&input.without_drafts()).unwrap_or_else(|reason| panic!("{}: {reason}", self.name)))
     }
 
     fn speculative_batch(&self, input: &SpeculativeArchInput) -> IterationBatch {
         SpeculativeUnifiedModel::check_input(self, input).unwrap_or_else(|reason| panic!("{}: {reason}", self.name));
-        let rank_batches = self.rank_batches(&verify_batch(input)).expect("check_input has checked it");
+        let rank_batches = self.rank_batches(input).expect("check_input has checked it");
         self.iteration_batch(rank_batches.into_iter().zip(&input.groups).map(|(rank_batch, group)| draft_batches(rank_batch, group, self.draft_tokens)).collect())
     }
 }
 
 impl IterwiseUnifiedModel for UnisonGlm52DpModel {
     fn check_input(&self, input: &UnifiedArchInput) -> Result<(), String> {
-        self.normalize(input).map(drop)
+        self.normalize(&input.without_drafts()).map(drop)
     }
     fn eval_iter(&self, input: &UnifiedArchInput, slots: &mut Vec<LeafMetrics>, scratch: &mut Vec<LeafMetrics>) -> LeafMetrics {
         self.forward.eval(&self.unified_batch(input), slots, scratch)
@@ -446,12 +446,7 @@ impl SpeculativeUnifiedModel for UnisonGlm52DpModel {
         if input.draft_tokens != self.draft_tokens {
             return Err(format!("draft_tokens {} differs from the deployment's {}", input.draft_tokens, self.draft_tokens));
         }
-        let width = self.draft_tokens + 1;
-        let bad = |decode: &&contract::SpeculativeDecodeInput| decode.query_len != width || decode.kv_len < width || !(1..=width).contains(&decode.committed_rows);
-        if let Some(decode) = input.groups.iter().flat_map(|group| &group.decode_requests).find(bad) {
-            return Err(format!("verify request {decode:?} must have {width} rows, a context at least that long, and commit 1..={width} rows"));
-        }
-        self.normalize(&verify_batch(input)).map(drop)
+        self.normalize(input).map(drop)
     }
     fn eval_speculative_iter(&self, input: &SpeculativeArchInput, slots: &mut Vec<LeafMetrics>, scratch: &mut Vec<LeafMetrics>) -> LeafMetrics {
         self.forward.eval(&self.speculative_batch(input), slots, scratch)

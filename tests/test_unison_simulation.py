@@ -475,3 +475,24 @@ def test_a_small_simulation_runs_and_is_attributed(name, sim_bin, analyzer, tmp_
                 for kernel in ladder["kernels"]
             )
             assert attributed == covered, (mode, ladder["key"])
+
+
+@pytest.mark.parametrize("name", ["glm53_dp_dflash2", GLM53_FLASH_FORK])
+def test_a_speculative_decode_runs_up_to_the_context_limit(name, sim_bin, tmp_path):
+    """Requests that fill their context: their last verifies are clipped at max_model_len."""
+    config = _config(CASES[name](), tmp_path)
+    ((group,),) = (pool["groups"] for pool in config["pools"].values())
+    (trace,) = config["workload"]["trace_files"]
+    with Path(trace).open(newline="") as stream:
+        rows = list(csv.DictReader(stream))[:8]
+    for row in rows:
+        row["input_len"] = str(group["arch"]["max_model_len"] - int(row["output_len"]))
+    with Path(trace).open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    result = _simulator(config, tmp_path, "run")
+
+    assert result.returncode == 0, result.stderr[-4000:]
+    summary = json.loads((Path(config["io"]["log_dir"]) / "summary.json").read_text())
+    assert summary["requests_finished"] == len(rows)

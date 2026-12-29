@@ -12,7 +12,7 @@ use contract::{DsaCpFacts, DsaCpScope, SpeculativeArchInput, SpeculativeUnifiedM
 use super::rules::design_kernels;
 use super::rules::Glm53FlashDpAttnEpParallel;
 use crate::config::kda_cache_group_layers;
-use super::rules::{Glm53FlashDflash2Kernels, VLLM_FORK_KERNELS, verify_batch};
+use super::rules::{Glm53FlashDflash2Kernels, VLLM_FORK_KERNELS};
 use contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
 use contract::weight_layout::WeightLayout;
 use crate::config::Glm53FlashModelCfg;
@@ -360,22 +360,11 @@ impl SpeculativeUnifiedModel for UnisonGlm53FlashDflash2Model {
         self.weight_layout.clone()
     }
 
-    /// Each decode request needs exactly draft_tokens + 1 rows: the verify kernels are compiled at this width. Shortened requests are
-    /// rejected.
     fn check_input(&self, batch: &SpeculativeArchInput) -> Result<(), String> {
-        let width = self.draft_tokens + 1;
         if batch.draft_tokens != self.draft_tokens {
             return Err(format!("draft_tokens {} must equal the compiled {}", batch.draft_tokens, self.draft_tokens));
         }
-        for (rank, group) in batch.groups.iter().enumerate() {
-            for request in &group.decode_requests {
-                if request.query_len != width || request.kv_len < width || !(1..=width).contains(&request.committed_rows) {
-                    return Err(format!("rank {rank} decode request (kv_len {}, query_len {}, committed_rows {}) needs query_len {width}, kv_len >= it and 1..={width} committed rows",
-                        request.kv_len, request.query_len, request.committed_rows));
-                }
-            }
-        }
-        check(&verify_batch(batch), self.dp_size, self.max_model_len, width)?;
+        check(batch, self.dp_size, self.max_model_len, self.draft_tokens)?;
         check_chunks(batch, self.context_parallel_scope())
     }
 
