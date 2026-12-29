@@ -1,7 +1,7 @@
 //! DeepInfer's fused RMSNorm + RoPE + cast + optional paged store
 //! (`fused_norm_rope_hadamard_cast_store_kvcache`), one launch per call.
 //!
-//! DeepSeek-V4.1 prefill: SWA KV (`mxfp8`, `cast_back`), main compressed KV
+//! Its forms are the prefill calls of compressed sparse attention: SWA KV (`mxfp8`, `cast_back`), main compressed KV
 //! store (`nvfp4`, `cache_and_norm`), index Q (`mxfp4`, `quantized`) and index
 //! K store (`mxfp4`, `cache`). The query is the call's row count.
 

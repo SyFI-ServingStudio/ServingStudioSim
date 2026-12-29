@@ -13,7 +13,7 @@
 //! a fixed two. `ValidCountsPattern::SpeculativeGroups` carries it, and derives
 //! its axes from the group-of-two anchors by request count.
 //!
-//! GLM-5.3-Flash's pooled indexer (kpool) selects `index_topk` pools plus the
+//! A pooled indexer (kpool) selects `index_topk` pools plus the
 //! trailing partial pool, so a row's active count is
 //! `min(n, index_topk + n mod index_kpool) <= index_topk + index_kpool - 1`
 //! (2051), inside a page table `round_up(2051, 128) = 2176` wide
@@ -26,8 +26,8 @@
 //! `i` of a chunk sees `min(prefix + 1 + i, k)` slots, so the gathered count
 //! bends where the ramp saturates at `prefix = k - 1` for every query count,
 //! and every cell is a real chunk. On the physical `(q, s)` grid that bend
-//! slides along `s = q + k - 1` and the `q > s` half is empty: B200 GLM-5.3 PP4
-//! chunks between grid rows read 6-14% fast against fresh measurements
+//! slides along `s = q + k - 1` and the `q > s` half is empty: prefill
+//! chunks on B200 between grid rows read 6-14% fast against fresh measurements
 //! (`(4096, 5254)` 0.774 vs 0.866 ms, `(4585, 5683)` 0.837 vs 0.973 ms).
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
@@ -803,7 +803,7 @@ mod tests {
 
     const TRTLLM_BACKEND: &str = "flashinfer_trtllm_fp8";
 
-    /// GLM-5.3-Flash TP4 decode on B200, the exact values of b2-dsa 5.1.
+    /// A TP4 decode step on B200.
     fn pooled_config() -> DsaSparseMlaAttentionKernelConfig {
         DsaSparseMlaAttentionKernelConfig {
             backends: vec![TRTLLM_BACKEND],

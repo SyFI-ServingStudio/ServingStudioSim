@@ -67,6 +67,8 @@ impl KernelSpec for QnormRopeKvInsertSpec {
     }
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
+        // From 1024 rows on the op launches its reduced-grid kernel
+        // (`NUM_TOKEN_CUTOFF` in fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu).
         let mut tokens = Axis::chain([
             Axis::pow2(0, 9),
             Axis::values([1023, 1024, 1025]),

@@ -33,9 +33,8 @@ pub struct GroupedGemmKernelConfig {
     /// distinct kernels/caches. `len` == this GPU's local expert count.
     pub local_ppm: Vec<u32>,
     /// Training only: the (inclusive) bound the `global_expert_selections` sweep must reach. A training micro-batch has millions of
-    /// assignments per EP group (GLM-5.3-Flash 128k, CP8, EP16: 16384 tokens × top_k 8 × 16 = 2^21); the inference axis ends at 65536.
-    /// Extrapolating from there uses the slope of the last two points, where a rank has only a few thousand rows and noise dominates;
-    /// it can go negative (clamped to 0, treated as not covered). When set, the token axis continues with 2^17 .. the first power of
+    /// assignments per EP group (16384 tokens × top_k 8 × 16 ranks = 2^21); the inference axis ends at 65536, where a rank has only a
+    /// few thousand rows, too few to extrapolate 32x from. When set, the token axis continues with 2^17 .. the first power of
     /// two ≥ the bound. `None` (inference) leaves the grid and the serialized config identity unchanged, so existing rows stay valid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_global_expert_selections: Option<u32>,

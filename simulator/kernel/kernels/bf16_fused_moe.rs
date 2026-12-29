@@ -5,9 +5,9 @@
 //! never exposes an unfinalized intermediate.
 //!
 //! This is the unquantized sibling of `nvfp4_fused_moe`: same routing identity,
-//! same per-rank expert histogram, same sweep coordinate. It exists because the
-//! GLM-5.2 MTP draft layer runs BF16 weights while the target layers run NVFP4,
-//! so costing the draft through the NVFP4 table would price the wrong weights.
+//! same per-rank expert histogram, same sweep coordinate. It exists because
+//! a draft layer can run BF16 weights beside NVFP4 target layers, and the NVFP4
+//! table would price the wrong weights.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;

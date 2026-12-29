@@ -46,8 +46,7 @@ fn token_axis(sms: u32) -> Vec<u32> {
     rows.extend([4096, 8192, 16384, 32768, 65536, 131072]);
     rows
 }
-/// Context tokens per request. 1048576 is DeepSeek-V4.1's
-/// `max_position_embeddings`, the runner's ceiling.
+/// Context tokens per request, up to the runner's ceiling.
 const CONTEXTS: [u32; 8] = [1024, 4096, 16384, 65536, 131072, 262144, 524288, 1_048_576];
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]

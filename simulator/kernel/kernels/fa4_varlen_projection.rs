@@ -49,7 +49,9 @@
 
 /// The work unit: one KV tile of 128 keys.
 const TILE_N: f64 = 128.0;
-/// Per-CTA prologue/epilogue cost in KV-tile units.
+/// Per-CTA prologue/epilogue cost in KV-tile units. Chosen, not fitted: like
+/// [`SHARED_WORK_WEIGHT`] it only steers which uniform batch stands for a mixed
+/// one, and no measured set separates the two yet.
 const CTA_OVERHEAD_TILES: f64 = 1.0;
 /// Weight of the per-SM share of all work on top of the critical path: CTAs
 /// share HBM and L2, so work off the critical path still slows it. It also

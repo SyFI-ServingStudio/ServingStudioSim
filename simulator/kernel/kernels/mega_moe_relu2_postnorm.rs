@@ -101,6 +101,8 @@ impl KernelSpec for MegaMoeRelu2PostnormSpec {
             config.max_tokens_per_rank >= 1,
             "max_tokens_per_rank must be positive"
         );
+        // DeepGEMM's symmetric buffer and scale layouts tile both widths by 128
+        // (the runner's `mega_moe_relu2_postnorm.py`).
         anyhow::ensure!(
             config.hidden_size.get() > 0 && config.hidden_size.get() % 128 == 0,
             "hidden_size {} must be a positive multiple of 128",

@@ -2,7 +2,7 @@
 //!
 //! The number of routed tokens is the sole runtime interpolation axis. Expert
 //! count, top-k, and activation dtype identify the fixed production CUDA
-//! specialization; the initial Qwen contract is E256/K8/BF16 on H200.
+//! specialization.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;

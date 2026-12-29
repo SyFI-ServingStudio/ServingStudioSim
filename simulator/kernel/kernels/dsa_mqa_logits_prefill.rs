@@ -6,7 +6,7 @@
 //! 363 boundary below targets both the masked diagonal and interior M=363 miss
 //! without changing the public query contract or cache algorithm.
 //!
-//! B200 GLM-5.3 PP4 prefill chunks then read up to 22% off between the
+//! Prefill chunks on B200 then read up to 22% off between the
 //! power-of-two rows. DeepGEMM's time steps up between 512 and 1024 queries
 //! (`(736, 40212)` measured 0.160 ms, interpolated 0.125), and a fresh chunk's
 //! diagonal cell interpolates across a factor-of-two query gap (`(10991,

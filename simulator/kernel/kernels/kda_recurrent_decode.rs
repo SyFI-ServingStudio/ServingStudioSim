@@ -54,7 +54,7 @@ impl KernelSpec for KdaRecurrentDecodeSpec {
     const KIND: KernelKind = "kda_recurrent_decode";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
-    /// Batch 1..512 in powers of two. Batch 1 stays a measured point because
+    /// Batch 1..512 in powers of two, plus 12 and 24. Batch 1 stays a measured point because
     /// it has no copy launches and so sits off the batch >= 2 line. A verify
     /// takes the verify axis (1..8, then pow2 to 256).
     fn sweep_grid(config: &Self::Config) -> SweepGrid {

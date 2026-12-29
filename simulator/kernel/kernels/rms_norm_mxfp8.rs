@@ -1,8 +1,7 @@
 //! DeepInfer's RMSNorm with the fused MXFP8 cast (`norm` with
 //! `get_fp8_cast_params()`), one `_norm_kernel` launch: `q_a_norm` and the
 //! attention layer norm after a shifted mHC pre. With `residual` the same
-//! launch first adds the residual stream and writes the sum back (MiniMax-M4's
-//! attention input norm). The query is the row count.
+//! launch first adds the residual stream and writes the sum back. The query is the row count.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
@@ -124,7 +123,7 @@ mod tests {
 
     #[test]
     fn residual_key_sent_only_when_set() {
-        // A plain norm must not send `residual` (DSv4.1 rows were keyed without it);
+        // A plain norm must not send `residual` (its rows were keyed without it);
         // a residual norm must, or it would be priced from the plain row.
         let mut config = config();
         let grid = RmsNormMxfp8Spec::sweep_grid(&config);

@@ -1,7 +1,7 @@
 //! vLLM MoE token-to-expert block alignment.
 //!
-//! `block_size` is a runtime coordinate: Qwen uses 16, while Marlin selects
-//! 8/16/32/48/64 from the current routed-token shape.
+//! `block_size` is a runtime coordinate: a fixed-block GEMM uses one, while
+//! Marlin selects 8/16/32/48/64 from the current routed-token shape.
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};

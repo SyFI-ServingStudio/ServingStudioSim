@@ -1,4 +1,4 @@
-//! DeepSeek V4.1 FlashMLA mega attention: one layer's decode or prefill segment.
+//! FlashMLA mega attention (RoPE, cast and sparse MLA fused): one layer's decode or prefill segment.
 //!
 //! One Python kind covers both segment methods of the fork's
 //! `DeepseekV4MegaAttnAttention`. `mode` picks one and is static Config
@@ -80,13 +80,12 @@ pub const MXFP8_RECORD_BYTES: u32 = 528;
 pub const NVFP4_RECORD_BYTES: u32 = 288;
 /// The profiler's request ceiling per call.
 const MAX_REQUESTS: u32 = 256;
-/// The longest context the profiler builds: DeepSeek-V4.1's
-/// `max_position_embeddings`, which bounds every deployment's `max_model_len`.
+/// The longest context the profiler builds; the checkpoints run on this kernel
+/// have no more positions.
 const MAX_CONTEXT: u32 = 1_048_576;
 /// Decode rows the profiler accepts.
 const MAX_DECODE_ROWS: u32 = 2048;
-/// The largest step budget (`max_num_batched_tokens`) the V4.1 deployments
-/// run, and the fork's `PREFILL_CHUNK_SIZE`: with [`MAX_CONTEXT`] they set the
+/// The largest step budget (`max_num_batched_tokens`) measured, and the fork's `PREFILL_CHUNK_SIZE`: with [`MAX_CONTEXT`] they set the
 /// largest chunk the planner can form. The prefill grid only profiles chunks
 /// that this plan keeps whole.
 const MAX_STEP_TOKENS: u32 = 65_536;
@@ -432,7 +431,7 @@ fn checked_uniform_split(tokens: u32, count: u32, context: u32) -> (u32, u32, u3
 /// [`mean_keys`] of `uniform_pairs(tokens, count, context)`, without building
 /// it. The canonical searches evaluate this at every probe of a binary search
 /// over the context, for every request count, so the per-request sum dominated
-/// a DeepSeek V4 build. The batch has two query lengths at one context, so its
+/// a model's build. The batch has two query lengths at one context, so its
 /// key total is two prefix differences: the same integer total, hence the same
 /// mean to the bit.
 fn uniform_mean_keys(tokens: u32, count: u32, context: u32, ratio: u32) -> f64 {
@@ -674,8 +673,8 @@ fn token_axis(config: &CompressedSparseMlaRopeCastKernelConfig) -> Vec<f64> {
         return Axis::values(axis);
     }
     // One chunk holds at most one step's tokens, and the planner fits one
-    // request of the whole step at any context: 65536 is the largest step
-    // budget the V4.1 deployments run. Larger chunks hold the edge bandwidth.
+    // request of the whole step at any context: `MAX_STEP_TOKENS` is the largest
+    // step measured. Larger chunks hold the edge bandwidth.
     Axis::values(PREFILL_TOKENS)
 }
 

@@ -20,15 +20,15 @@
 //! - `n_min`, the fewest rows any rank enters with. Each rank's launch is
 //!   its own template instance: the host picks `BLOCK_M` (and the
 //!   decode-shaped variant, evict-first weight loads, for `BLOCK_M <= 64`)
-//!   from that rank's entered rows (`get_block_m_for_nvfp4_mega_moe`; EP8
-//!   GLM: 16 up to 32 rows, 32 at 64, 64 at 128, 128 at 256, 192 at 768),
+//!   from that rank's entered rows (`get_block_m_for_nvfp4_mega_moe`; at
+//!   EP8: 16 up to 32 rows, 32 at 64, 64 at 128, 128 at 256, 192 at 768),
 //!   and the rank tiles every expert's *received* rows (about
 //!   `T x top_k / ep`, independent of its own count) in `BLOCK_M` blocks
 //!   (`sm100_nvfp4_mega_moe.cuh`: `ceil_div(..., BLOCK_M)` per expert). The
 //!   ranks meet at NVLink barriers before the pull and after the workspace
 //!   clean, and the combine needs every rank's expert outputs, so a lightly
 //!   loaded rank tiling a large `T` in 16-row blocks sets the launch time.
-//!   EP8 GLM, `n_max = 4096`, `T ~ 16.4k`: 0.57 ms spread; one rank at 0, 1
+//!   EP8, `n_max = 4096`, `T ~ 16.4k`: 0.57 ms spread; one rank at 0, 1
 //!   or 8 rows 1.23-1.27 ms; at 64 rows 0.75-0.80; at 256 or more within
 //!   10% of spread (Slurm 25827).
 //!
@@ -213,8 +213,7 @@ fn spread_share(ep_size: u32, num_tokens: u32, group_tokens: u32) -> u32 {
 ///
 /// - `n_min <= m`: `u = ln(1 + n_min) / ln(1 + m)`, so 0 is an idle rank and 1
 ///   the spread split. Log-scaled because a rank's `BLOCK_M` steps with its
-///   own row count (16 up to 32 rows, 32 at 64, 64 at 128, 128 at 256 on EP8
-///   GLM), not in proportion to the share;
+///   own row count (16 up to 32 rows, 32 at 64, 64 at 128, 128 at 256 at EP8), not in proportion to the share;
 /// - `n_min > m` (rows entered but not routed, a CUDA-graph step or an idle
 ///   rank's dummy batch): `u = 1 + (n_min - m) / (n_max - m)`, so 2 is every
 ///   rank entering `n_max` rows.

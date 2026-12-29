@@ -2,10 +2,10 @@
 //! `(num_batches, n, k, dtype)` config.
 //!
 //! MLA Q absorption and V-up use separate kernel instances with singleton
-//! backend lists and different static `(n, k)` dimensions. DeepSeek-V4.1 `wo_a`
-//! (`deepgemm_mxfp8_einsum_grouped_o_proj`) is one DeepGEMM MXFP8 grouped einsum
-//! with `num_batches` = local `wo_a` groups, `(n, k) = (1024, 4096)` and
-//! `dtype = mxfp8_e4m3` (both operands). This kind owns its Python profile
+//! backend lists and different static `(n, k)` dimensions. A grouped output
+//! projection (`deepgemm_mxfp8_einsum_grouped_o_proj`) is one DeepGEMM MXFP8
+//! einsum with `num_batches` = the rank's groups and `dtype = mxfp8_e4m3`
+//! (both operands). This kind owns its Python profile
 //! table and does not reuse `single_gemm` through `profile_kind()`.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
@@ -106,7 +106,7 @@ mod tests {
         }
     }
 
-    /// DeepSeek-V4.1 `wo_a` at TP4: 8 groups / 4 ranks = 2 local groups.
+    /// A grouped output projection at TP4: 8 groups / 4 ranks = 2 local groups.
     fn wo_a_config() -> BatchedGemmKernelConfig {
         BatchedGemmKernelConfig {
             backends: vec![WO_A_BACKEND],
@@ -118,7 +118,7 @@ mod tests {
         }
     }
 
-    /// Catches a DSV4.1 wo_a payload that drifts from the Python
+    /// Catches a grouped-projection payload that drifts from the Python
     /// `BatchedGemmArgs` wire form (mxfp8 dtype string, local group count),
     /// which would read as missing rows and silently JIT/extrapolate.
     #[test]

@@ -1,4 +1,4 @@
-//! Sink-renormalized MoE gate select: one `inkling_gate_select` call per MoE layer.
+//! Sink-renormalized MoE gate select: one gate-select call (vLLM's `inkling_gate_select`) per MoE layer.
 //!
 //! On the router GEMM's fp32 logits (`num_routed_experts` routed columns, then
 //! `num_shared_experts` sink columns, then GEMM padding up to

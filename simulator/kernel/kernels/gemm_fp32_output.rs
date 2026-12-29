@@ -62,8 +62,9 @@ impl KernelSpec for GemmFp32OutputSpec {
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         let mut m = Axis::chain([Axis::pow2(0, 4), Axis::token_axis()]);
-        // Only the ll_bf16 dispatch has the in-call switches; keeping its extra
-        // points off the other backends avoids resampling their existing rows.
+        // `sglang_router_auto` switches inside the call too (B200: 2.8 us at
+        // m = 4, 5.5 at 8), but both sides of its switch are not measured, so
+        // m = 5..7 interpolate across it.
         if config.backends.contains(&VLLM_LL_BF16_AUTO) {
             m = Axis::chain([m, ll_bf16_m_points()]);
             m.sort_by(f64::total_cmp);

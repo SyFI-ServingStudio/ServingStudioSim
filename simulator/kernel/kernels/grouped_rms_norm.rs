@@ -1,4 +1,4 @@
-//! Grouped Gemma RMSNorm: each of `num_groups` contiguous `hidden_size`-wide
+//! Grouped RMSNorm: each of `num_groups` contiguous `hidden_size`-wide
 //! groups of a row gets its own RMS. The vLLM fork's (892da082)
 //! `grouped_gemma_rmsnorm` Triton op, one program per (token, group); gated
 //! hyper-connections run it on the stream-outer residual when an HC module has

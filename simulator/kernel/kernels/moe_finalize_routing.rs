@@ -236,8 +236,7 @@ mod tests {
     #[test]
     fn raising_the_bound_left_every_previously_profiled_point_in_place() {
         // The bound used to be a flat 8192 tokens. Widening it must only ADD
-        // points past that mark: every existing caller (the Qwen vLLM arch, the
-        // recorded goldens) looks up below it, and a changed point there would
+        // points past that mark: every existing caller looks up below it, and a changed point there would
         // move an interpolated cost that nothing asked to change.
         let grid = MoeFinalizeRoutingSpec::sweep_grid(&config());
         let previous = Axis::chain([
@@ -253,11 +252,9 @@ mod tests {
 
     #[test]
     fn every_deployed_shape_keeps_its_whole_pre_widening_axis() {
-        // The symmetric-regression point for widening the bound: only two archs
-        // build this config — `qwen3_vllm_moe_dp_attn_ep_ffn` (Qwen3-235B, hidden
-        // 4096, 128 experts, top-8) and `glm52_vllm_dsa_moe` (hidden 6144, 256
-        // experts, top-8). Qwen is the one that must not move: it was already
-        // recorded against the flat 8192 bound. A byte budget CAN cut a grid
+        // The symmetric-regression point for widening the bound: two shapes
+        // are deployed, hidden 4096 with 128 experts and hidden 6144 with 256,
+        // both top-8. The first was recorded against the flat 8192 bound. A byte budget CAN cut a grid
         // shorter than a token bound would — that is the failure this pins shut,
         // across both models and every EP split they are run at.
         let previous_bound = Axis::token_axis()
@@ -265,7 +262,7 @@ mod tests {
             .filter(|&token_count| token_count <= 8192.0)
             .collect::<Vec<_>>();
         for (label, hidden_size, expert_count) in
-            [("qwen3_235b", 4096, 128_u32), ("glm52", 6144, 256)]
+            [("h4096_e128", 4096, 128_u32), ("h6144_e256", 6144, 256)]
         {
             for ep_size in [1_u32, 2, 4, 8, 16, 32] {
                 let experts_per_rank = expert_count / ep_size;

@@ -37,7 +37,7 @@ class GdnCausalConvPrefillArgs(KernelArgs):
     weight_dtype: DType | None = optional_arg(
         same_as="dtype",
         doc=(
-            "Element type of the filter. GLM-5.3-Flash and Kimi-K3.1 keep it in fp32 beside bf16 "
+            "Element type of the filter. Some checkpoints keep it in fp32 beside bf16 "
             "activations. Absent when equal to dtype."
         ),
     )

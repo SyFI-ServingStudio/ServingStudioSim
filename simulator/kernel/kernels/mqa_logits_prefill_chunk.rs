@@ -1,7 +1,7 @@
 //! DeepGEMM's FP4 dense prefill indexer logits over one query chunk
 //! (`deep_gemm.fp8_fp4_mqa_logits`, one `sm100_mqa_logits` launch).
 //!
-//! DeepInfer's prefill indexer (`v4_modules/index_attn.py`
+//! DeepInfer's prefill indexer (`index_attn.py`
 //! `_compute_prefill_p_sum`, dense branch) scores its query rows in chunks of
 //! at most `compute_chunk_size` rows (8192), batched across requests. One
 //! profile row is one request's causal-tail chunk: `num_queries` rows ending a
@@ -29,9 +29,10 @@ const CONTEXT_POINTS: [u32; 15] = [
     786432, 1048576,
 ];
 
-/// The context axis up to `max_context_len`, plus one point past it: a packed
-/// chunk's [`equivalent_tail_context`] exceeds the real context by up to half
-/// a chunk.
+/// The context axis up to `max_context_len`, plus the next point where there is
+/// one: a packed chunk's [`equivalent_tail_context`] exceeds the real context by
+/// up to half a chunk. At the largest `max_context_len` there is none, and such
+/// a chunk follows the trend past the grid.
 pub(crate) fn context_points(max_context_len: u32) -> Vec<f64> {
     let cut = CONTEXT_POINTS
         .iter()

@@ -85,10 +85,10 @@ impl KernelSpec for EmbeddingRowGatherSpec {
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // PyTorch's `F.embedding` (index_select) takes a slower small-index
-        // path for at most 16 ids, i.e. num_tokens * num_heads <= 16. The
-        // power-of-two points bracket that switch for power-of-two head
-        // counts; 17 brackets it for a single head (the MTP token embedding),
-        // where 16 -> 32 would smear a ~5x step.
+        // path for at most 16 ids, i.e. num_tokens * num_heads <= 16. The grid
+        // has both sides of that switch at one head (16, 17: a ~5x step) and
+        // at 16 heads (1, 2). At 2, 4 and 8 heads it has none past the switch,
+        // so the cell above it (8-16, 4-8, 2-4 tokens) smears the step.
         SweepGrid::new(vec![Axis::values([
             1, 2, 4, 8, 16, 17, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048,
             3072, 4096, 6144, 8192, 12288, 16384, 32768,
