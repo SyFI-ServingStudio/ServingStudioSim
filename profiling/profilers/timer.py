@@ -80,11 +80,11 @@ _CUPTI_DRIFT_MIN_SAMPLES = 8
 # launches (a kernel over 15 ms) the tenth is one launch.
 _CUPTI_DRIFT_HEAD = 10
 _CUPTI_DRIFT_TAIL = 4
-# A window is too fast when its kernels, back to back, would draw over 1.05 times the
+# A window is too fast when its kernels, back to back, would draw over 1.07 times the
 # board's limit: the host launched too slowly to load the GPU as a step does. On an H200
-# (700 W) kernels that hold full clock came to 642-687 W at busy shares of 0.21-0.95, ones
-# read 5-11% fast to 805-908 W, and ones the cap already held to 709-713 W, hence the 5%.
-_CUPTI_FULL_QUEUE_TOLERANCE = 1.05
+# (700 W) kernels that hold full clock came to 640-690 W at busy shares of 0.20-0.95 and
+# ones the cap held to 709-734 W; ones read 2% fast to 757-778 W, 5-11% fast to 805-911 W.
+_CUPTI_FULL_QUEUE_TOLERANCE = 1.07
 _CUPTI_TRIES = 3
 
 # Pins every adaptive capture to one fixed budget, exactly as if each runner had
@@ -474,6 +474,8 @@ class Timer:
 
 def _starved(summary: Any) -> bool:
     """Whether the GPU idled so much that the kernel missed the power cap a full queue meets."""
+    if summary.full_queue_w is None:
+        return False
     return summary.full_queue_w > _CUPTI_FULL_QUEUE_TOLERANCE * summary.power_limit_w
 
 

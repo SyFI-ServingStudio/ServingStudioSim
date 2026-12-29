@@ -83,11 +83,12 @@ def test_a_limit_that_stays_is_an_error(monkeypatch: pytest.MonkeyPatch):
         _wait(monkeypatch, (1, 1050, _POWER))
 
 
+@pytest.mark.parametrize(("seconds", "watts"), [(1.03, 680.0), (0.05, None)])
 def test_a_window_reads_the_limit_while_the_gpu_works_and_its_power_after(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, seconds: float, watts: float | None
 ):
     """1 s at 400 W with the GPU busy half of it: 680 W back to back over 120 W idle. The
-    counter refreshes every 100 ms and the window starts and ends between refreshes."""
+    counter refreshes every 100 ms and the window ends between refreshes."""
     gpu = _Board([(_FULL, _POWER)])
     gpu.install(monkeypatch)
     pynvml, _ = board._nvml_device(0)
@@ -105,15 +106,16 @@ def test_a_window_reads_the_limit_while_the_gpu_works_and_its_power_after(
     monkeypatch.setattr(board, "_idle_watts", lambda device: 120.0)
     window = board.BoardWindow(0)
     window.start()
+    window._refresh.result()
     start = gpu.now
-    gpu.now += 1.03
+    gpu.now += seconds
     window.issued()
     end = gpu.now
     gpu.states = [(_FULL, 0x1)]
     window.drained()
     assert window.power_limited
     assert window.limit_w == 700.0
-    assert window.full_queue_w(0.5) == pytest.approx(680.0, rel=0.01)
+    assert window.full_queue_w(0.5) == (None if watts is None else pytest.approx(watts, rel=0.01))
 
 
 def test_the_idle_power_is_read_once_per_board(monkeypatch: pytest.MonkeyPatch):

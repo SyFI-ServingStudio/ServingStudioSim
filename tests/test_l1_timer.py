@@ -278,7 +278,7 @@ def test_timer_cupti_spends_the_full_budget_under_a_power_limit(monkeypatch: pyt
     assert [c.get("launch_count") for c in calls] == [None, 667]
 
 
-@pytest.mark.parametrize(("watts", "windows"), [((734.0,), 1), ((800.0, 650.0), 2)])
+@pytest.mark.parametrize(("watts", "windows"), [((740.0,), 1), ((760.0, 650.0), 2)])
 def test_timer_cupti_measures_a_starved_gpu_again(
     monkeypatch: pytest.MonkeyPatch, watts: tuple[float, ...], windows: int
 ):

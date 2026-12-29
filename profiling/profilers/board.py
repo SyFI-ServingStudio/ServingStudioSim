@@ -14,6 +14,7 @@ cap in a full queue stays under it when the GPU idles between launches, and read
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import Any
 
@@ -32,6 +33,10 @@ _SETTLED_S = 0.15
 # Several times the longest recovery seen (273 ms of 100 on a B200, 488 ms of 14 on an H200).
 _TIMEOUT_S = 2.0
 _IDLE_S = 0.2
+# The poll of the energy counter, slow enough to leave the interpreter to the launches.
+_ENERGY_POLL_S = 0.002
+# Less of the window than this after the first refresh is too little to divide by.
+_MIN_POWER_S = 0.1
 
 
 def wait_for_full_clock(device: int | None = None) -> float:
@@ -77,16 +82,20 @@ class BoardWindow:
     """The board during one window of launches: ``start`` before the first, ``issued``
     after the last while the GPU still works them off, ``drained`` once it is done.
 
-    The energy counter refreshes every 100 ms, so ``start`` and ``drained`` each wait for a
-    refresh, and the idle time up to the second one is taken out."""
+    The energy counter refreshes every 100 ms. The mean power runs from the first refresh
+    inside the window, which a thread waits for: a pause before the window would let a
+    held clock recover (up to 1% off over 2 s on an H200). It ends at the first refresh
+    after ``drained``, less the idle time in between."""
 
     def __init__(self, device: int) -> None:
         self._pynvml, self._handle = _nvml_device(device)
         self._idle_w = _idle_watts(device)
+        self._mean_w: float | None = None
         self.limit_w = self._pynvml.nvmlDeviceGetEnforcedPowerLimit(self._handle) / 1e3
 
     def start(self) -> None:
-        self._start_j, self._start_s = _energy_refresh(self._pynvml, self._handle)
+        self._first = ThreadPoolExecutor(1)
+        self._refresh = self._first.submit(_energy_refresh, self._pynvml, self._handle)
 
     def issued(self) -> None:
         # Not after the GPU is drained: NVML drops the limit within milliseconds.
@@ -95,12 +104,19 @@ class BoardWindow:
 
     def drained(self) -> None:
         drained_s = time.perf_counter()
+        start_j, start_s = self._refresh.result()
+        self._first.shutdown()
+        if drained_s - start_s < _MIN_POWER_S:
+            return
         end_j, end_s = _energy_refresh(self._pynvml, self._handle)
-        worked_j = end_j - self._start_j - self._idle_w * (end_s - drained_s)
-        self._mean_w = worked_j / (drained_s - self._start_s)
+        worked_j = end_j - start_j - self._idle_w * (end_s - drained_s)
+        self._mean_w = worked_j / (drained_s - start_s)
 
-    def full_queue_w(self, busy_share: float) -> float:
-        """The power the window's kernels would draw back to back."""
+    def full_queue_w(self, busy_share: float) -> float | None:
+        """The power the window's kernels would draw back to back, ``None`` when the window
+        was too short to measure: only a caller that caps the launches has one."""
+        if self._mean_w is None:
+            return None
         return self._idle_w + (self._mean_w - self._idle_w) / busy_share
 
 
@@ -122,6 +138,7 @@ def _energy_refresh(pynvml: Any, handle: object) -> tuple[float, float]:
     while (now := pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)) == before:
         if time.perf_counter() - started > _TIMEOUT_S:
             raise RuntimeError(f"NVML's energy counter did not move in {_TIMEOUT_S:.0f} s")
+        time.sleep(_ENERGY_POLL_S)
     return now / 1e3, time.perf_counter()
 
 
