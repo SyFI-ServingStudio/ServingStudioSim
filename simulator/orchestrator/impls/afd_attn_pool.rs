@@ -236,17 +236,9 @@ where
     /// its whole life) and admit it there with a pure `Admit`. The worker reserves
     /// the KV, picks a local slot, and announces the iteration itself via `IterStart`.
     pub fn admit(&mut self, req: RequestId) {
-        self.admit_msg(req, AttnWorkerMsg::Admit { req }.into());
-    }
-
-    /// Pin a request using the normal KV-local placement, but deliver a
-    /// variant-specific message. PD-for-AFD uses this to send a handoff instead
-    /// of the fresh-request `Admit` message.
-    pub fn admit_msg(&mut self, req: RequestId, msg: W::Msg) {
         let idx = self.least_kv_loaded_worker();
         self.req_worker.insert(req, WorkerId(idx as u16));
-        self.workers[idx].enqueue(msg);
-        self.wake(idx);
+        self.deliver(idx, AttnWorkerMsg::Admit { req });
     }
 
     /// The shard with the least estimated peak KV. KV is the binding resource on the
@@ -329,16 +321,15 @@ where
         let n = self.workers.len();
         let per_worker = split_by_token_share(out_bytes, &self.slots[slot].scatter_weights, n);
         for (worker_index, bytes) in per_worker.into_iter().enumerate() {
-            self.workers[worker_index].enqueue(
+            self.deliver(
+                worker_index,
                 AttnWorkerMsg::ReadyNotification {
                     slot: slot as u8,
                     layer,
                     send_gid,
                     bytes,
-                }
-                .into(),
+                },
             );
-            self.wake(worker_index);
         }
     }
 
@@ -360,8 +351,7 @@ where
         for &req in done {
             if let Some(w) = self.req_worker.remove(&req) {
                 let idx = w.0 as usize;
-                self.workers[idx].enqueue(AttnWorkerMsg::Release { req, at: now }.into());
-                self.wake(idx);
+                self.deliver(idx, AttnWorkerMsg::Release { req, at: now });
                 // No controller-side load counter to decrement: the worker drops the
                 // request's KV on `Release`, and the pool reads `estimated_peak_kv`
                 // straight from the worker at the next placement.
@@ -376,14 +366,13 @@ where
         // requests, so a worker emptied by it wraps to a dormant layer-0 slot.
         let last = self.num_layers - 1;
         for idx in 0..self.workers.len() {
-            self.workers[idx].enqueue(
+            self.deliver(
+                idx,
                 AttnWorkerMsg::SlotFlushed {
                     slot: slot as u8,
                     layer: last,
-                }
-                .into(),
+                },
             );
-            self.wake(idx);
         }
     }
 
@@ -564,14 +553,13 @@ where
     /// completes, so this fans `SlotFlushed` to all of them.
     fn flush_slot_layer(&mut self, slot: usize, layer: u16) {
         for idx in 0..self.workers.len() {
-            self.workers[idx].enqueue(
+            self.deliver(
+                idx,
                 AttnWorkerMsg::SlotFlushed {
                     slot: slot as u8,
                     layer,
-                }
-                .into(),
+                },
             );
-            self.wake(idx);
         }
     }
 
@@ -606,10 +594,12 @@ where
         });
     }
 
-    fn wake(&mut self, idx: usize) {
-        if self.worker_wakeup_times[idx] == NO_WAKEUP_TIME {
-            self.worker_wakeup_times[idx] = Time::ZERO;
-        }
+    /// Hand `msg` to a worker and make it due, even when it has a wakeup: that
+    /// one may be another slot's compute or pull, and this slot's pull runs
+    /// beside it.
+    fn deliver(&mut self, idx: usize, msg: AttnWorkerMsg) {
+        self.workers[idx].enqueue(msg.into());
+        self.worker_wakeup_times[idx] = Time::ZERO;
     }
 }
 

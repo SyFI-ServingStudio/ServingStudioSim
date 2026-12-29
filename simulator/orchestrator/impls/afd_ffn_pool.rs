@@ -91,16 +91,13 @@ impl<W: AfdFfnWorker> AfdFfnPoolController<W> {
 
     // ── Outward API (called by the flow) ──────────────────────────────────────
 
-    /// Route one aggregated task to a worker (round-robin) and wake it. A queued
-    /// task makes an idle worker due immediately; a busy worker keeps its existing
-    /// `compute_end` / `pull_end` wakeup (don't force an early poll).
+    /// Route one aggregated task to a worker (round-robin) and make it
+    /// due, busy or not: it pulls one task's input while it computes another.
     pub fn submit(&mut self, task: FfnTask) {
         let idx = self.rr_next;
         self.rr_next = (self.rr_next + 1) % self.workers.len();
         self.workers[idx].enqueue(FfnWorkerMsg::Task(task));
-        if self.worker_wakeup_times[idx] == NO_WAKEUP_TIME {
-            self.worker_wakeup_times[idx] = Time::ZERO;
-        }
+        self.worker_wakeup_times[idx] = Time::ZERO;
     }
 
     /// Sweep wakeup times and tick only due workers, each pushing its self-tagged
@@ -123,6 +120,7 @@ mod tests {
     use super::*;
     use common::{PoolId, RequestId};
     use crate::test_helpers::{shared_with, test_cluster, FakeFfn};
+    use crate::worker::types::FfnPullSource;
     use crate::worker::{FfnTaskKind, FfnWorkerEvent};
     use std::sync::Arc;
 
@@ -165,6 +163,48 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A task that reaches a computing worker starts its pull at once, so it
+    /// computes right after the running one.
+    #[test]
+    fn a_task_for_a_computing_worker_pulls_meanwhile() {
+        let store = shared_with(&[(0, 8, 4), (1, 8, 4)]);
+        let cluster = test_cluster();
+        cluster.borrow_mut().allocate(0, 0, 1, "test-gpu", "attn");
+        let send_gid = cluster.borrow_mut().register_comm_group(0, 1, "attn", 0);
+        let mut p = AfdFfnPoolController::new(
+            1,
+            Arc::new(FakeFfn { ms: 5.0, layers: 2 }),
+            store,
+            WorkerConfig::default(),
+            PoolId(1),
+            "test-gpu",
+            &cluster,
+            None,
+        );
+        let task = |kind, slot, pull_sources| FfnTask {
+            kind,
+            slot,
+            reqs: vec![RequestId(u32::from(slot))],
+            pull_sources,
+            tokens: 8,
+        };
+        let mut ready = Vec::new();
+        p.submit(task(FfnTaskKind::Bridge { upstream: 0 }, 0, Vec::new()));
+        for ms in 0..20 {
+            let mut events = Vec::new();
+            p.tick_collect(Time::from_ms(f64::from(ms)), &mut events);
+            ready.extend(events.iter().map(|_| ms));
+            if ms == 1 {
+                let pull = vec![FfnPullSource {
+                    send_gid,
+                    bytes: 4096,
+                }];
+                p.submit(task(FfnTaskKind::Bridge { upstream: 0 }, 1, pull));
+            }
+        }
+        assert_eq!(ready, [5, 10]);
     }
 
     /// With >1 worker, independent tasks round-robin: two submits land on worker 0
