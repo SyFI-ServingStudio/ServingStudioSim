@@ -130,14 +130,14 @@ fn only_the_first_draft_pass_is_as_wide_as_the_verify() {
     }
 }
 
-/// The indexer scores every request against its own KV: four requests holding 404 tokens cost 101 each, not the longest 190.
+/// The indexer scores every request against its own KV: four requests holding 404 tokens cost 101 each, not the longest 190. Top-k is one
+/// launch over each request's own keys.
 #[test]
 fn decode_contexts_are_billed_by_what_the_batch_holds() {
     let model = unison(&parallel(4, 8_192)).unwrap();
     let evaluated = Evaluated::iterwise(&model, model.forward.tree().clone(), &iteration(1, &[group(&[], &[12, 190, 12, 190])]));
-    for call in ["indexer.decode_logits", "indexer.decode_topk"] {
-        assert_eq!(call_inputs(&evaluated, call), [json!({"batch_size": 4, "context_len": 101})], "{call}");
-    }
+    assert_eq!(call_inputs(&evaluated, "indexer.decode_logits"), [json!({"batch_size": 4, "context_len": 101})]);
+    assert_eq!(call_inputs(&evaluated, "indexer.decode_topk"), [json!({"context_lens": [12, 190, 12, 190]})]);
     // The sparse attention adds the mean absolute deviation: 101 + 89.
     assert_eq!(call_inputs(&evaluated, "attention.sparse_decode"), [json!({"context_lens": [12, 190, 12, 190], "decode_next_n": 1, "projected_context": 190})]);
     assert_eq!(call_inputs(&evaluated, "attention.index_remap"), [json!({"num_queries": 4, "total_valid_count": 404, "workspace_query_rows": 0})]);

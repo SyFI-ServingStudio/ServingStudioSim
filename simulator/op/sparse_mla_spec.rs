@@ -25,7 +25,7 @@ use kernel::kernels::dsa_sparse_mla_attention::ValidCountsPattern;
 use kernel::slot_input::{DsaIndexerPrefillLog, DsaSparseMlaDecodeLog, DsaSparseMlaPrefillLog};
 use kernel::kernels::{
     DsaSparseIndexRemapKernel, DsaSparseIndexRemapKernelConfig, DsaSparseIndexRemapKernelInput, DsaSparseIndexRemapSpec, ElementwiseKernel, ElementwiseKernelConfig,
-    ElementwiseKernelInput, ElementwiseSpec, DsaIndexCacheAppendKernelConfig, DsaIndexCacheAppendKernelInput, DsaIndexCacheAppendSpec, MlaCacheAppendKernelConfig, MlaCacheAppendKernelInput, MlaCacheAppendSpec, DsaMqaLogitsPrefillKernel, DsaMqaLogitsPrefillKernelConfig, DsaMqaLogitsPrefillKernelInput, DsaMqaLogitsPrefillSpec, DsaTopkPrefillKernel, DsaTopkPrefillKernelConfig, DsaTopkPrefillKernelInput, DsaTopkPrefillSpec, DsaPagedMqaLogitsDecodeKernel, DsaPagedMqaLogitsDecodeKernelConfig, DsaPagedMqaLogitsDecodeKernelInput, DsaPagedMqaLogitsDecodeSpec, DsaPersistentTopkDecodeKernel, DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeKernelInput, DsaPersistentTopkDecodeSpec, DsaSparseMlaPrefillKernel, DsaSparseMlaPrefillKernelConfig, DsaSparseMlaPrefillKernelInput, DsaSparseMlaPrefillSpec, DsaSparseMlaAttentionKernel, DsaSparseMlaAttentionKernelConfig, DsaSparseMlaAttentionKernelInput, DsaSparseMlaAttentionSpec, SparseMlaShardQKernelConfig, SparseMlaShardQKernelInput, SparseMlaShardQSpec,
+    ElementwiseKernelInput, ElementwiseSpec, DsaIndexCacheAppendKernelConfig, DsaIndexCacheAppendKernelInput, DsaIndexCacheAppendSpec, MlaCacheAppendKernelConfig, MlaCacheAppendKernelInput, MlaCacheAppendSpec, DsaMqaLogitsPrefillKernel, DsaMqaLogitsPrefillKernelConfig, DsaMqaLogitsPrefillKernelInput, DsaMqaLogitsPrefillSpec, DsaTopkPrefillKernel, DsaTopkPrefillKernelConfig, DsaTopkPrefillKernelInput, DsaTopkPrefillSpec, DsaPagedMqaLogitsDecodeKernel, DsaPagedMqaLogitsDecodeKernelConfig, DsaPagedMqaLogitsDecodeKernelInput, DsaPagedMqaLogitsDecodeSpec, DsaPersistentTopkDecodeKernel, DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeRequests, DsaPersistentTopkDecodeSpec, DsaSparseMlaPrefillKernel, DsaSparseMlaPrefillKernelConfig, DsaSparseMlaPrefillKernelInput, DsaSparseMlaPrefillSpec, DsaSparseMlaAttentionKernel, DsaSparseMlaAttentionKernelConfig, DsaSparseMlaAttentionKernelInput, DsaSparseMlaAttentionSpec, SparseMlaShardQKernelConfig, SparseMlaShardQKernelInput, SparseMlaShardQSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
@@ -62,30 +62,10 @@ pub struct DecodeIndexing {
     pub rows_per_request: u32,
     /// Tokens pooled into one key in the cache; a key exists only once its pool is full, so the key count rounds down.
     pub tokens_per_key: u32,
-    /// Which context scoring and top-k are each priced by.
-    pub logits_context: DecodeContext,
-    pub topk_context: DecodeContext,
     /// Which group of L1 rows each kernel uses, and how the cache pages are placed.
     pub logits_context_mode: &'static str,
     pub topk_context_mode: &'static str,
     pub page_mapping: &'static str,
-}
-
-/// Reduces decode contexts of different lengths to one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DecodeContext {
-    /// The mean, rounded up.
-    Mean,
-    Longest,
-}
-
-impl DecodeContext {
-    fn of(self, batch: &IterationBatch) -> u32 {
-        match self {
-            DecodeContext::Mean => mean_context(batch),
-            DecodeContext::Longest => batch.longest_decode_context().unwrap_or(0),
-        }
-    }
 }
 
 /// Sparse MLA's geometry: per token, the KV is one fp8 latent (latent_dim) plus a rope key (rope_dim); each row reads selected_k tokens.
@@ -471,8 +451,8 @@ fn logits_output(name: &str, query: Tensor, indexer: &TokenIndexer, tokens_per_k
 
 // ───────────────────────── Decode indexer (speculative verify) ─────────────────────────
 
-/// The decode requests' indexer scoring in one launch: rows_per_request rows (next_n) per request, contexts of different lengths
-/// reduced to one by decode.logits_context. Does not launch without decode.
+/// The decode requests' indexer scoring in one launch: rows_per_request rows (next_n) per request, priced at the mean
+/// context: DeepGEMM splits all requests' keys evenly over the SMs (`get_paged_mqa_logits_metadata`). Does not launch without decode.
 pub fn paged_index_logits_decode(name: &str, query: Tensor, weights: Tensor, indexer: &TokenIndexer, decode: &DecodeIndexing) -> Tensor {
     let op_description = PagedIndexLogitsDecodeOpDescription {
         config: DsaPagedMqaLogitsDecodeKernelConfig {
@@ -494,7 +474,6 @@ pub fn paged_index_logits_decode(name: &str, query: Tensor, weights: Tensor, ind
             clean_logits: false,
         },
         tokens_per_key: decode.tokens_per_key,
-        context: decode.logits_context,
     };
     dsl::record_op(name, Box::new(op_description), vec![query, weights], vec![logits_output(name, query, indexer, decode.tokens_per_key)], vec![])[0]
 }
@@ -502,18 +481,17 @@ pub fn paged_index_logits_decode(name: &str, query: Tensor, weights: Tensor, ind
 struct PagedIndexLogitsDecodeOpDescription {
     config: DsaPagedMqaLogitsDecodeKernelConfig,
     tokens_per_key: u32,
-    context: DecodeContext,
 }
 
 impl OpDescription for PagedIndexLogitsDecodeOpDescription {
     fn fold_key(&self) -> String {
-        format!("dsa_paged_mqa_logits_decode {:?} tokens_per_key={} context={:?}", self.config, self.tokens_per_key, self.context)
+        format!("dsa_paged_mqa_logits_decode {:?} tokens_per_key={}", self.config, self.tokens_per_key)
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<DsaPagedMqaLogitsDecodeSpec>(call_name, config.compute_dtype())?;
         let kernel = DsaPagedMqaLogitsDecodeKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltPagedIndexLogitsDecodeOp { name, kernel, tokens_per_key: self.tokens_per_key, context: self.context }))
+        Ok(Box::new(BuiltPagedIndexLogitsDecodeOp { name, kernel, tokens_per_key: self.tokens_per_key }))
     }
 }
 
@@ -521,7 +499,6 @@ struct BuiltPagedIndexLogitsDecodeOp {
     name: String,
     kernel: DsaPagedMqaLogitsDecodeKernel,
     tokens_per_key: u32,
-    context: DecodeContext,
 }
 
 impl BuiltOp for BuiltPagedIndexLogitsDecodeOp {
@@ -530,7 +507,7 @@ impl BuiltOp for BuiltPagedIndexLogitsDecodeOp {
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let batch_size = batch.decode_request_count();
-        let context_len = self.context.of(batch) / self.tokens_per_key;
+        let context_len = mean_context(batch) / self.tokens_per_key;
         eval_atomic_op(&self.kernel, DsaPagedMqaLogitsDecodeKernelInput { batch_size, context_len }, active && batch_size > 0, evaluator);
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
@@ -538,7 +515,7 @@ impl BuiltOp for BuiltPagedIndexLogitsDecodeOp {
     }
 }
 
-/// The decode requests' top-k in one launch, rows_per_request rows per request. The engine switches kernels by row count and
+/// The decode requests' top-k in one launch, rows_per_request rows per request, each over its own keys. The engine switches kernels by row count and
 /// graph mode; each kernel has its own call in its own `dsl::when`, and the deployment sets the backend by call name. Writes the
 /// decode rows of indices, the buffer [`causal_tail_topk`] also writes.
 pub fn paged_index_topk_decode(name: &str, logits: Tensor, indices: Tensor, indexer: &TokenIndexer, decode: &DecodeIndexing) {
@@ -555,7 +532,6 @@ pub fn paged_index_topk_decode(name: &str, logits: Tensor, indices: Tensor, inde
             context_mode: decode.topk_context_mode.into(),
         },
         tokens_per_key: decode.tokens_per_key,
-        context: decode.topk_context,
     };
     dsl::record_op(name, Box::new(op_description), vec![logits], vec![], vec![indices]);
 }
@@ -563,18 +539,17 @@ pub fn paged_index_topk_decode(name: &str, logits: Tensor, indices: Tensor, inde
 struct PagedIndexTopkDecodeOpDescription {
     config: DsaPersistentTopkDecodeKernelConfig,
     tokens_per_key: u32,
-    context: DecodeContext,
 }
 
 impl OpDescription for PagedIndexTopkDecodeOpDescription {
     fn fold_key(&self) -> String {
-        format!("dsa_persistent_topk_decode {:?} tokens_per_key={} context={:?}", self.config, self.tokens_per_key, self.context)
+        format!("dsa_persistent_topk_decode {:?} tokens_per_key={}", self.config, self.tokens_per_key)
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<DsaPersistentTopkDecodeSpec>(call_name, config.compute_dtype())?;
         let kernel = DsaPersistentTopkDecodeKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltPagedIndexTopkDecodeOp { name, kernel, tokens_per_key: self.tokens_per_key, context: self.context }))
+        Ok(Box::new(BuiltPagedIndexTopkDecodeOp { name, kernel, tokens_per_key: self.tokens_per_key }))
     }
 }
 
@@ -582,7 +557,6 @@ struct BuiltPagedIndexTopkDecodeOp {
     name: String,
     kernel: DsaPersistentTopkDecodeKernel,
     tokens_per_key: u32,
-    context: DecodeContext,
 }
 
 impl BuiltOp for BuiltPagedIndexTopkDecodeOp {
@@ -590,9 +564,8 @@ impl BuiltOp for BuiltPagedIndexTopkDecodeOp {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let batch_size = batch.decode_request_count();
-        let context_len = self.context.of(batch) / self.tokens_per_key;
-        eval_atomic_op(&self.kernel, DsaPersistentTopkDecodeKernelInput { batch_size, context_len }, active && batch_size > 0, evaluator);
+        let requests = DsaPersistentTopkDecodeRequests { context_lens: batch.decode_requests.iter().map(|request| request.kv_len / self.tokens_per_key).collect() };
+        eval_atomic_op(&self.kernel, requests, active && batch.decode_request_count() > 0, evaluator);
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         batch.decode_request_count() > 0

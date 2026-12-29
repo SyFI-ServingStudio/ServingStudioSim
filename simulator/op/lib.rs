@@ -160,7 +160,7 @@ pub use rms_norm::{per_head_rms_norm, rms_norm, rms_norm_backward, rms_norm_back
 pub use sparse_mla_spec::{
     causal_tail_mqa_logits, causal_tail_mqa_logits_with, causal_tail_topk, causal_tail_topk_with, dsa_index_cache_append, gather_prefill_index_keys, mla_cache_append,
     sparse_index_remap, sparse_mla_prefill, sparse_mla_shard_exchange, sparse_mla_spec_verify, sparse_mla_causal_tail_prefill, sparse_mla_spec_verify_with,
-    paged_index_logits_decode, paged_index_topk_decode, DecodeContext, DecodeIndexing, LaunchLog, PagedIndexCache, SparseDecodeContext, SparseLatentAttention, TokenIndexer,
+    paged_index_logits_decode, paged_index_topk_decode, DecodeIndexing, LaunchLog, PagedIndexCache, SparseDecodeContext, SparseLatentAttention, TokenIndexer,
 };
 pub use speculative_draft::{dspark_markov_steps, sliding_window_block_attention, BlockQueryKv};
 

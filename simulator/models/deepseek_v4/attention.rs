@@ -5,7 +5,7 @@ use kernel::bridge::DType;
 use kernel::Dim;
 use language::batch::RowCountSource;
 use language::dsl::{self, Approximation, AsyncStream, Extent, Tensor};
-use op::{self, CompressedEntry, CompressedIndexer, DecodeContext, DecodeIndexing, GemmOutput, PagedIndexCache, StepLimits, TokenIndexer, WindowedLatentAttention};
+use op::{self, CompressedEntry, CompressedIndexer, DecodeIndexing, GemmOutput, PagedIndexCache, StepLimits, TokenIndexer, WindowedLatentAttention};
 
 pub const ROWS: RowCountSource = RowCountSource::Tokens;
 /// The output projection runs in groups: each row becomes o_groups rows.
@@ -193,12 +193,9 @@ impl AttentionBlock {
             },
             prefill_budget: None,
         };
-        // Both kernels are priced at the longest context.
         let decode = DecodeIndexing {
             rows_per_request: 1,
             tokens_per_key: indexer.compress_ratio,
-            logits_context: DecodeContext::Longest,
-            topk_context: DecodeContext::Longest,
             logits_context_mode: "max_ragged",
             topk_context_mode: "max_ragged",
             page_mapping: "request_contiguous",

@@ -14,7 +14,7 @@ use kernel::Dim;
 use language::batch::{BatchPredicate, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::query_shard::{shard_q, QueryShardRule, DECODE_AND_SHARED_ROWS, DEFAULT_MIN_PREFILL_TOKENS, PREFILL_SHARE, SHARED_PREFILL_ROWS};
-use op::dsa::{self, DecodeIndexerPricing, RowwiseOpCost, RowwiseOpRowCount, IndexPools, KpoolIndexer, KpoolSparseMla};
+use op::dsa::{self, RowwiseOpCost, RowwiseOpRowCount, IndexPools, KpoolIndexer, KpoolSparseMla};
 use op::dsa_fused::{self, SplitRowColumns, SplitRows};
 use language::math::{DenseAttentionKeys, OpMath, RowGroup};
 use op::{self, DenseAttentionHeads, GemmOutput, OperandNames, QueryShardExchange};
@@ -69,12 +69,15 @@ pub enum PrefillQuerySharding {
     ByTokens,
 }
 
-/// How the deployment runs DSA: rows per request, indexer pricing, fused launches. `Default`: plain decoding, launched one by one.
+/// How the deployment runs DSA: rows per request, decode top-k kernels, fused launches. `Default`: plain decoding, launched one by one.
 #[derive(Clone, Copy, Debug)]
 pub struct DsaKernelPath {
     /// Rows per decode request: 1 for plain decoding, 1 + draft tokens for speculative verify.
     pub verify_width: u32,
-    pub decode_pricing: DecodeIndexerPricing,
+    /// The scores decode top-k's rows were measured on (`context_mode` of the L1 config).
+    pub topk_context_mode: &'static str,
+    /// The candidate backends of cooperative top-k, when the engine selects at most 64 decode rows with it.
+    pub cooperative_topk: Option<&'static [&'static str]>,
     /// The five projections of hidden are one fp32-output gemm; one kernel splits and normalizes the decode rows and writes both caches.
     pub fused_hidden_projection: bool,
     /// q_b and the indexer's wq_b are one gemm; Hadamard, quantization and weight scaling are one launch.
@@ -93,7 +96,8 @@ impl Default for DsaKernelPath {
     fn default() -> Self {
         DsaKernelPath {
             verify_width: 1,
-            decode_pricing: DecodeIndexerPricing::LongestContext,
+            topk_context_mode: "uniform",
+            cooperative_topk: None,
             fused_hidden_projection: false,
             fused_query_projection: false,
             absorb_quantizes: false,
@@ -231,7 +235,8 @@ impl DsaAttentionBlock {
             cache_block_size: CACHE_BLOCK_SIZE,
             max_logits_bytes: u64::from(parallel.kernel_path.indexer_max_logits_mb) * 1024 * 1024,
             verify_width: path.verify_width,
-            decode_pricing: path.decode_pricing,
+            topk_context_mode: path.topk_context_mode,
+            cooperative_topk: path.cooperative_topk,
             scores_every_prefill: false,
         };
         let sparse_attention = KpoolSparseMla {

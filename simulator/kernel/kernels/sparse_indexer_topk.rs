@@ -33,11 +33,11 @@
 use crate::bridge::{ArgsPayload, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::dsa_persistent_topk_decode::{
-    DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeKernelInput,
-    DsaPersistentTopkDecodeSpec,
+    DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeSpec,
 };
 use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
+use crate::SweepCoords;
 
 /// The cooperative backend and its row ceiling (`cooperative_topk.cu:63`).
 pub const COOPERATIVE_BACKEND: &str = "vllm_cuda_cooperative";
@@ -82,6 +82,13 @@ pub(crate) fn validate_next_n(next_n: u32) -> anyhow::Result<()> {
         "next_n ({next_n}) must be in 1..={MAX_ROWS}: it is the rows of one request"
     );
     Ok(())
+}
+
+/// `batch_size` requests of `context_len` keys each.
+#[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
+pub struct DsaPersistentTopkDecodeKernelInput {
+    pub batch_size: u32,
+    pub context_len: u32,
 }
 
 pub struct SparseIndexerTopkSpec;

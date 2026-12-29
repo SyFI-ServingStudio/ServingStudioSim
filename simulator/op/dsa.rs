@@ -27,16 +27,16 @@ use kernel::kernels::{
     BatchedGemmKernelConfig, BatchedGemmKernelInput, DsaMqaLogitsPrefillKernel,
     DsaMqaLogitsPrefillKernelConfig, DsaPagedMqaLogitsDecodeKernel,
     DsaPagedMqaLogitsDecodeKernelConfig, DsaPagedMqaLogitsDecodeKernelInput, DsaPersistentTopkDecodeKernel,
-    DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeKernelInput, DsaPooledIndexCacheUpdateKernel,
+    DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeRequests, DsaPooledIndexCacheUpdateKernel,
     DsaPooledIndexCacheUpdateKernelConfig, DsaPooledIndexCacheUpdateKernelInput, DsaTopkPrefillKernel,
     DsaTopkPrefillKernelConfig, ElementwiseKernel, ElementwiseKernelConfig,
     ElementwiseKernelInput, GemmFp32OutputKernelConfig, GemmFp32OutputKernelInput,
     MlaCacheAppendKernel, MlaCacheAppendKernelConfig, MlaCacheAppendKernelInput, QKvRmsNormKernelConfig, QKvRmsNormKernelInput,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use kernel::kernels::{DsaMqaLogitsPrefillSpec, DsaSparseIndexRemapSpec, DsaSparseMlaAttentionSpec, DsaTopkPrefillSpec, MlaCacheAppendSpec, BatchedGemmSpec, DsaPagedMqaLogitsDecodeSpec, DsaPersistentTopkDecodeSpec, DsaPooledIndexCacheUpdateSpec, ElementwiseSpec, GemmFp32OutputSpec, QKvRmsNormSpec};
-use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, CoverageFlags, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe};
+use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::{OpMath, PoolCompressionMath, ReductionKernel, RowGroup, SparseMlaRows, INDEX_FP8_QUANT, INDEX_KEY_LAYER_NORM_EPS};
@@ -416,23 +416,14 @@ pub struct KpoolIndexer {
     /// Rows per decode request in this iteration: 1 in plain decode, 1 + draft tokens under verify. Set by the deployment, in the kernel
     /// config.
     pub verify_width: u32,
-    /// How a decode batch with unequal contexts is priced.
-    pub decode_pricing: DecodeIndexerPricing,
+    /// Which decode top-k rows are read: the scores they were measured on (`context_mode` of the L1 config).
+    pub topk_context_mode: &'static str,
+    /// Set when the engine selects the rows of at most 64 with cooperative top-k: its candidate backends. It applies only when the
+    /// long-row kernel is one on the engine's auto chain and the GPU supports it.
+    pub cooperative_topk: Option<&'static [&'static str]>,
     /// Scores whenever there is prefill, ignoring context lengths in the batch. For ShardQ's own batch, whose contexts are converted; the
     /// whole batch already decided whether to score.
     pub scores_every_prefill: bool,
-}
-
-/// How the indexer's logits and top-k are priced for a decode batch with unequal contexts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DecodeIndexerPricing {
-    /// Both kernels at the longest context, top-k on the grid with uniform random scores.
-    LongestContext,
-    /// Each kernel by how it spreads unequal requests: logits at the mean pool count; top-k has one CTA per row, priced at the longest row
-    /// when one wave holds them all, otherwise by assigning rows in order to the first free SM. cooperative: the engine uses cooperative
-    /// top-k (these are its candidate backends) for batches of at most 64 rows. It applies only when the long-row kernel is one on the
-    /// engine's auto chain and the GPU supports it.
-    PerRequest { cooperative: Option<&'static [&'static str]> },
 }
 
 /// What chunking the prefill indexer needs (vLLM's `_split_indexer_prefill_chunks`).
@@ -653,7 +644,9 @@ impl BuiltOp for BuiltPooledIndexCacheUpdateOp {
     }
 }
 
-/// Pool logits for decode requests: priced at the longest context's pool count. Writes zero without decode. query is the fp8-quantized
+/// Pool logits for decode requests: priced at the mean pool count, since DeepGEMM splits all requests' keys evenly over the SMs
+/// (`get_paged_mqa_logits_metadata`). On B200 a batch with a quarter of the longest context's keys takes a quarter of its time (rows of
+/// `context_mode` `ragged_*`). Writes zero without decode. query is the fp8-quantized
 /// indexer query, weights the per-head fp32 weights, pool keys come from pool_cache. One row per decode request; output logits [Tokens,
 /// max_model_len / tokens_per_pool].
 pub fn paged_mqa_logits_decode(name: &str, query: Tensor, weights: Tensor, pool_cache: Tensor, indexer: &KpoolIndexer) -> Tensor {
@@ -679,7 +672,6 @@ pub fn paged_mqa_logits_decode(name: &str, query: Tensor, weights: Tensor, pool_
         },
         tokens_per_pool: indexer.tokens_per_pool,
         index_topk: indexer.index_topk,
-        pricing: indexer.decode_pricing,
     };
     // One column per pool; the config's max_model_len is a key of the L1 profile and stays as measured.
     let pools = max_model_len / Dim::param("index_kpool", indexer.tokens_per_pool);
@@ -708,22 +700,20 @@ fn mean_decode_pools(batch: &IterationBatch, tokens_per_pool: u32) -> u32 {
     total.div_ceil(u64::from(batch.decode_request_count().max(1))) as u32
 }
 
-/// Decode kernels are priced at (decode requests, pools of the longest context).
-fn decode_shape(batch: &IterationBatch, tokens_per_pool: u32) -> (u32, u32) {
-    let longest = batch.longest_decode_context().unwrap_or(0);
-    (batch.decode_request_count(), decode_pool_count(longest, tokens_per_pool))
+/// Each decode request's pools.
+fn decode_topk_requests(batch: &IterationBatch, tokens_per_pool: u32) -> DsaPersistentTopkDecodeRequests {
+    DsaPersistentTopkDecodeRequests { context_lens: batch.decode_requests.iter().map(|request| decode_pool_count(request.kv_len, tokens_per_pool)).collect() }
 }
 
 struct PagedMqaLogitsDecodeOpDescription {
     config: DsaPagedMqaLogitsDecodeKernelConfig,
     tokens_per_pool: u32,
     index_topk: u32,
-    pricing: DecodeIndexerPricing,
 }
 
 impl OpDescription for PagedMqaLogitsDecodeOpDescription {
     fn fold_key(&self) -> String {
-        format!("dsa_paged_mqa_logits_decode {:?} kpool={} topk={} {:?}", self.config, self.tokens_per_pool, self.index_topk, self.pricing)
+        format!("dsa_paged_mqa_logits_decode {:?} kpool={} topk={}", self.config, self.tokens_per_pool, self.index_topk)
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["query", "weights", "pool_cache"], writes: &["logits"] }
@@ -732,7 +722,7 @@ impl OpDescription for PagedMqaLogitsDecodeOpDescription {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<DsaPagedMqaLogitsDecodeSpec>(call_name, config.compute_dtype())?;
         let kernel = DsaPagedMqaLogitsDecodeKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltPagedMqaLogitsDecodeOp { name, kernel, max_model_len: self.config.max_model_len.get(), tokens_per_pool: self.tokens_per_pool, index_topk: self.index_topk, pricing: self.pricing }))
+        Ok(Box::new(BuiltPagedMqaLogitsDecodeOp { name, kernel, max_model_len: self.config.max_model_len.get(), tokens_per_pool: self.tokens_per_pool, index_topk: self.index_topk }))
     }
 }
 
@@ -742,7 +732,6 @@ struct BuiltPagedMqaLogitsDecodeOp {
     tokens_per_pool: u32,
     max_model_len: u32,
     index_topk: u32,
-    pricing: DecodeIndexerPricing,
 }
 
 impl BuiltOp for BuiltPagedMqaLogitsDecodeOp {
@@ -750,12 +739,8 @@ impl BuiltOp for BuiltPagedMqaLogitsDecodeOp {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let (batch_size, longest_pools) = decode_shape(batch, self.tokens_per_pool);
-        let context_len = match self.pricing {
-            DecodeIndexerPricing::LongestContext => longest_pools,
-            DecodeIndexerPricing::PerRequest { .. } => mean_decode_pools(batch, self.tokens_per_pool),
-        };
-        eval_atomic_op(&self.kernel, DsaPagedMqaLogitsDecodeKernelInput { batch_size, context_len }, active && decode_indexer_runs(batch, self.index_topk), evaluator);
+        let input = DsaPagedMqaLogitsDecodeKernelInput { batch_size: batch.decode_request_count(), context_len: mean_decode_pools(batch, self.tokens_per_pool) };
+        eval_atomic_op(&self.kernel, input, active && decode_indexer_runs(batch, self.index_topk), evaluator);
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         decode_indexer_runs(batch, self.index_topk)
@@ -773,7 +758,7 @@ impl BuiltOp for BuiltPagedMqaLogitsDecodeOp {
     }
 }
 
-/// Pool top-k for decode requests (index_topk / tokens_per_pool pools), priced as [`DecodeIndexerPricing`] says. Writes zero without
+/// Pool top-k for decode requests (index_topk / tokens_per_pool pools), one launch over each request's own pools. Writes zero without
 /// decode. Outputs pool indices.
 pub fn persistent_topk_decode(name: &str, logits: Tensor, indexer: &KpoolIndexer) -> Tensor {
     let max_model_len = Dim::param("max_model_len", indexer.max_model_len);
@@ -787,14 +772,11 @@ pub fn persistent_topk_decode(name: &str, logits: Tensor, indexer: &KpoolIndexer
             logits_row_stride: max_model_len,
             logits_dtype: dsl::tensor_info(logits).dtype,
             index_dtype: "int32".into(),
-            context_mode: match indexer.decode_pricing {
-                DecodeIndexerPricing::LongestContext => "uniform",
-                DecodeIndexerPricing::PerRequest { .. } => "uniform_measured",
-            }.into(),
+            context_mode: indexer.topk_context_mode.into(),
         },
         tokens_per_pool: indexer.tokens_per_pool,
         index_topk: indexer.index_topk,
-        pricing: indexer.decode_pricing,
+        cooperative_backends: indexer.cooperative_topk,
     };
     let output = NewOutput {
         name: format!("{name}.output"),
@@ -809,12 +791,12 @@ struct PersistentTopkDecodeOpDescription {
     config: DsaPersistentTopkDecodeKernelConfig,
     tokens_per_pool: u32,
     index_topk: u32,
-    pricing: DecodeIndexerPricing,
+    cooperative_backends: Option<&'static [&'static str]>,
 }
 
 impl OpDescription for PersistentTopkDecodeOpDescription {
     fn fold_key(&self) -> String {
-        format!("dsa_persistent_topk_decode {:?} kpool={} topk={} {:?}", self.config, self.tokens_per_pool, self.index_topk, self.pricing)
+        format!("dsa_persistent_topk_decode {:?} kpool={} topk={} cooperative={:?}", self.config, self.tokens_per_pool, self.index_topk, self.cooperative_backends)
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["logits"], writes: &["indices"] }
@@ -823,15 +805,11 @@ impl OpDescription for PersistentTopkDecodeOpDescription {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<DsaPersistentTopkDecodeSpec>(call_name, config.compute_dtype())?;
         let kernel = DsaPersistentTopkDecodeKernel::build(name.clone(), config, bridge)?;
-        let (parallel_rows, cooperative_backends) = match self.pricing {
-            DecodeIndexerPricing::LongestContext => (None, None),
-            DecodeIndexerPricing::PerRequest { cooperative } => (sm_count(&kernel.config.gpu_name), cooperative),
-        };
         // The engine's auto chain: cooperative up to 64 rows, the long-row kernel beyond. Decided on the backends after overrides; GPUs
         // before SM90 and SM12x do not take it.
         let gpu_supports = compute_capability(&kernel.config.gpu_name).is_some_and(|(major, _)| major >= 9 && major != 12);
         let on_auto_chain = kernel.config.backends.iter().all(|backend| LONG_ROW_BACKENDS.contains(backend));
-        let cooperative_kernel = cooperative_backends.filter(|_| gpu_supports && on_auto_chain)
+        let cooperative_kernel = self.cooperative_backends.filter(|_| gpu_supports && on_auto_chain)
             .map(|backends| {
                 let config = DsaPersistentTopkDecodeKernelConfig { backends: backends.to_vec(), ..self.config.clone() };
                 DsaPersistentTopkDecodeKernel::build(format!("{name}.cooperative"), config, bridge)
@@ -841,8 +819,6 @@ impl OpDescription for PersistentTopkDecodeOpDescription {
             name,
             kernel,
             cooperative_kernel,
-            parallel_rows,
-            row_time_ms: Mutex::new(Vec::new()),
             tokens_per_pool: self.tokens_per_pool,
             index_topk: self.index_topk,
         }))
@@ -854,56 +830,14 @@ struct BuiltPersistentTopkDecodeOp {
     kernel: DsaPersistentTopkDecodeKernel,
     /// Used for at most `COOPERATIVE_MAX_ROWS` rows; its time goes into the same slot.
     cooperative_kernel: Option<DsaPersistentTopkDecodeKernel>,
-    /// Rows that run at once (the GPU's SM count). None: the whole batch is priced as one wave.
-    parallel_rows: Option<u32>,
-    /// Cache of per-row times, indexed by pool count (NaN: not computed yet); they depend only on the kernel and the pool count. Only
-    /// values inside the measured grid are stored, so an off-grid one is looked up, and flagged, every time. A `Mutex` only because a built
-    /// model must be `Sync`.
-    row_time_ms: Mutex<Vec<f64>>,
     tokens_per_pool: u32,
     index_topk: u32,
 }
 
 impl BuiltPersistentTopkDecodeOp {
-    /// For more rows than one wave (parallel_rows): a launch's fixed time + the finish time of assigning rows in order to the first free
-    /// SM.
-    fn many_waves(&self, batch: &IterationBatch, parallel_rows: u32) -> LeafMetrics {
-        let verify_width = self.kernel.config.next_n;
-        let input = |batch_size, context_len| DsaPersistentTopkDecodeKernelInput { batch_size, context_len };
-        // Per-row time comes from a wave filled with TOPK_WAVE_ROWS rows.
-        let wave_requests = (TOPK_WAVE_ROWS / verify_width).max(1);
-        let fixed = self.kernel.eval(&input(wave_requests, self.index_topk / self.tokens_per_pool));
-        let fixed_ms = f64::from(fixed.m.time_ms);
-        // Every price the schedule reads counts: a row without data must not hide behind the mean's coverage below.
-        let mut coverage = fixed.coverage;
-        let mut cache = self.row_time_ms.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let row_ms = |pools: u32| {
-            let index = pools as usize;
-            if let Some(&cached) = cache.get(index).filter(|cached| !cached.is_nan()) {
-                return cached;
-            }
-            let one_wave = self.kernel.eval(&input(wave_requests, pools));
-            let row_ms = (f64::from(one_wave.m.time_ms) - fixed_ms).max(0.0);
-            coverage |= one_wave.coverage;
-            if one_wave.coverage == CoverageFlags::EMPTY && fixed.coverage == CoverageFlags::EMPTY {
-                if cache.len() <= index {
-                    cache.resize(index + 1, f64::NAN);
-                }
-                cache[index] = row_ms;
-            }
-            row_ms
-        };
-        let pools = batch.decode_requests.iter().map(|request| decode_pool_count(request.kv_len, self.tokens_per_pool));
-        let time_ms = fixed_ms + list_schedule_ms(pools, verify_width, parallel_rows, row_ms);
-        // flops and bytes follow the total pool count; energy scales with time.
-        let mut metrics = self.kernel.eval(&input(batch.decode_request_count(), mean_decode_pools(batch, self.tokens_per_pool)));
-        let scale = time_ms as f32 / metrics.m.time_ms;
-        metrics.m.time_ms = time_ms as f32;
-        if scale.is_finite() {
-            metrics.m.energy_j *= scale;
-        }
-        metrics.coverage |= coverage;
-        metrics
+    /// The cooperative kernel when this batch's rows run on it.
+    fn cooperative_kernel_for(&self, batch: &IterationBatch) -> Option<&DsaPersistentTopkDecodeKernel> {
+        self.cooperative_kernel.as_ref().filter(|kernel| batch.decode_request_count() * kernel.config.next_n <= COOPERATIVE_MAX_ROWS)
     }
 }
 
@@ -912,39 +846,24 @@ impl BuiltOp for BuiltPersistentTopkDecodeOp {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let (batch_size, context_len) = decode_shape(batch, self.tokens_per_pool);
-        let longest = DsaPersistentTopkDecodeKernelInput { batch_size, context_len };
-        // The config's next_n is rows per request; the launched rows follow from it.
-        let rows = batch_size * self.kernel.config.next_n;
         let metrics = if !active || !decode_indexer_runs(batch, self.index_topk) {
             LeafMetrics::ZERO
-        } else if let Some(cooperative_kernel) = self.cooperative_kernel.as_ref().filter(|_| rows <= COOPERATIVE_MAX_ROWS) {
-            // The chosen backend is not in this slot's candidate list.
-            LeafMetrics { backend_index: LeafMetrics::NO_BACKEND, ..cooperative_kernel.eval(&longest) }
         } else {
-            match self.parallel_rows {
-                Some(parallel_rows) if rows > parallel_rows => self.many_waves(batch, parallel_rows),
-                _ => self.kernel.eval(&longest),
+            let requests = decode_topk_requests(batch, self.tokens_per_pool);
+            match self.cooperative_kernel_for(batch) {
+                // The chosen backend is not in this slot's candidate list.
+                Some(cooperative_kernel) => LeafMetrics { backend_index: LeafMetrics::NO_BACKEND, ..cooperative_kernel.eval(&requests) },
+                None => self.kernel.eval(&requests),
             }
         };
-        evaluator.push(metrics, || longest.into());
+        evaluator.push(metrics, || decode_topk_requests(batch, self.tokens_per_pool).into());
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
         decode_indexer_runs(batch, self.index_topk)
     }
     fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
-        let (batch_size, context_len) = decode_shape(batch, self.tokens_per_pool);
-        let launch = DsaPersistentTopkDecodeKernelInput { batch_size, context_len }.into();
-        let rows = batch_size * self.kernel.config.next_n;
-        if let Some(cooperative_kernel) = self.cooperative_kernel.as_ref().filter(|_| rows <= COOPERATIVE_MAX_ROWS) {
-            return Some(OpLaunches::on_kernels([(launch, Some(cooperative_kernel.describe_config()))]));
-        }
-        let launches = OpLaunches::of([launch]);
-        Some(if self.parallel_rows.is_some_and(|parallel_rows| rows > parallel_rows) {
-            launches.priced_by("the rows of one launch scheduled onto the GPU's SMs, each at its own context's measured time")
-        } else {
-            launches
-        })
+        let launch = decode_topk_requests(batch, self.tokens_per_pool).into();
+        Some(OpLaunches::on_kernels([(launch, self.cooperative_kernel_for(batch).map(|kernel| kernel.describe_config()))]))
     }
     /// vLLM `model_executor/layers/indexer_topk.py`, `RADIX_TOPK_WORKSPACE_SIZE`, in the scratch the worker shares.
     fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
@@ -1360,163 +1279,10 @@ impl BuiltKpoolSparseMlaOp {
 /// batch on DeepSelect. Any other backend runs every batch on itself.
 pub(crate) const LONG_ROW_BACKENDS: [&str; 2] = ["vllm_cuda", "deep_select"];
 
-/// Rows of the one-wave uniform launch `eval_decode_topk` prices each row
-/// from: below the SM count, so the measured batch axis does not straddle a
-/// wave edge (next_n 4 at 32 requests, next_n 8 at 16, both grid knots).
-pub(crate) const TOPK_WAVE_ROWS: u32 = 128;
-
-/// Greedy in-order dispatch of each request's `next_n` rows onto `slots`
-/// parallel slots, a row costing `row_ms(pools)`; the makespan.
-pub(crate) fn list_schedule_ms(
-    pools: impl Iterator<Item = u32>,
-    next_n: u32,
-    slots: u32,
-    mut row_ms: impl FnMut(u32) -> f64,
-) -> f64 {
-    // Each row goes to an earliest-free slot. Which of two equally free
-    // slots takes it cannot change the multiset of free times, so the
-    // makespan is the same for any such pick. A winner tree over the slots
-    // keeps, in each node, the earliest free time below it and its slot, so
-    // the pick is the root and a row replays one leaf-to-root path, each
-    // step comparing two adjacent siblings. Free times start at +0.0 and
-    // only grow by non-negative costs, so their bits order them as
-    // `total_cmp` does.
-    let slots = slots as usize;
-    let leaves = slots.next_power_of_two();
-    // Node `i` has children `2i` and `2i + 1`; leaf `slot` is node `leaves + slot`.
-    let mut time = vec![u64::MAX; 2 * leaves];
-    let mut slot_of = vec![0u32; 2 * leaves];
-    for slot in 0..leaves {
-        slot_of[leaves + slot] = slot as u32;
-    }
-    // The first wave: while a slot is still untouched at +0.0, it is an
-    // earliest-free one, so row `i` of the first `slots` rows takes slot `i`
-    // (0.0 + cost is the cost) and the tree is built once after it.
-    let mut pools = pools;
-    let mut pending = (0u32, 0.0f64);
-    let mut filled = 0;
-    'wave: while filled < slots {
-        let Some(pools) = pools.next() else { break };
-        let cost = row_ms(pools);
-        for row in 0..next_n {
-            if filled == slots {
-                pending = (next_n - row, cost);
-                break 'wave;
-            }
-            time[leaves + filled] = (0.0f64 + cost).to_bits();
-            filled += 1;
-        }
-    }
-    for slot in filled..slots {
-        time[leaves + slot] = 0.0f64.to_bits();
-    }
-    let settle = |time: &mut [u64], slot_of: &mut [u32], node: usize| {
-        let left = 2 * node;
-        let pick = if time[left + 1] < time[left] {
-            left + 1
-        } else {
-            left
-        };
-        time[node] = time[pick];
-        slot_of[node] = slot_of[pick];
-    };
-    for node in (1..leaves).rev() {
-        settle(&mut time, &mut slot_of, node);
-    }
-    let (left_over, left_over_cost) = pending;
-    let rows = std::iter::once((left_over, left_over_cost))
-        .chain(pools.map(|pools| (next_n, row_ms(pools))));
-    for (count, cost) in rows {
-        for _ in 0..count {
-            let slot = if leaves == 1 { 0 } else { slot_of[1] as usize };
-            let mut node = leaves + slot;
-            time[node] = (f64::from_bits(time[node]) + cost).to_bits();
-            node /= 2;
-            while node >= 1 {
-                settle(&mut time, &mut slot_of, node);
-                node /= 2;
-            }
-        }
-    }
-    time[leaves..leaves + slots]
-        .iter()
-        .map(|&bits| f64::from_bits(bits))
-        .fold(0.0, f64::max)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use language::batch::DecodeRequest;
-
-    /// Catches a decode top-k that prices a batch past one wave at its longest
-    /// row (each slot then holds one row) or at the total work over the slots
-    /// (ignoring that one long row bounds the makespan).
-    #[test]
-    fn decode_topk_list_schedules_rows_onto_slots() {
-        let row_ms = |pools: u32| f64::from(pools);
-        // Two slots, two rows per request: each slot takes 10, 1, 1.
-        assert_eq!(list_schedule_ms([10, 1, 1].into_iter(), 2, 2, row_ms), 12.0);
-        // One long request on its own slot bounds the makespan.
-        assert_eq!(
-            list_schedule_ms([1, 1, 1, 20].into_iter(), 1, 2, row_ms),
-            21.0
-        );
-        assert_eq!(list_schedule_ms(std::iter::empty(), 4, 148, row_ms), 0.0);
-    }
-
-    /// The winner tree matches a heap of f64 slots (the previous
-    /// implementation) bit for bit, ties and one slot included.
-    #[test]
-    fn decode_topk_list_schedule_matches_a_heap() {
-        use std::collections::BinaryHeap;
-        struct Free(f64);
-        impl Ord for Free {
-            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                other.0.total_cmp(&self.0)
-            }
-        }
-        impl PartialOrd for Free {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-        impl PartialEq for Free {
-            fn eq(&self, other: &Self) -> bool {
-                self.cmp(other).is_eq()
-            }
-        }
-        impl Eq for Free {}
-        let heap_ms = |pools: &[u32], next_n: u32, slots: u32, row_ms: &dyn Fn(u32) -> f64| {
-            let mut heap: BinaryHeap<Free> = (0..slots).map(|_| Free(0.0)).collect();
-            for &pools in pools {
-                let cost = row_ms(pools);
-                for _ in 0..next_n {
-                    heap.peek_mut().unwrap().0 += cost;
-                }
-            }
-            heap.into_iter().map(|free| free.0).fold(0.0, f64::max)
-        };
-        let row_ms = |pools: u32| (f64::from(pools) * 0.0137 + 0.001).max(0.0);
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        for case in 0..400u32 {
-            let slots = [1, 2, 3, 7, 64, 148, 170][case as usize % 7];
-            let next_n = 1 + case % 8;
-            let len = (case * 37) % 900;
-            let pools: Vec<u32> = (0..len)
-                .map(|_| {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    // Few distinct values, so slots tie often.
-                    (state % 40) as u32 * if case % 3 == 0 { 1 } else { 97 }
-                })
-                .collect();
-            let tree = list_schedule_ms(pools.iter().copied(), next_n, slots, row_ms);
-            let heap = heap_ms(&pools, next_n, slots, &row_ms);
-            assert_eq!(tree.to_bits(), heap.to_bits(), "case {case}");
-        }
-    }
 
     /// vLLM's 512 MiB logits budget for GLM-5.3-Flash (index_topk 2048, one key per 4 tokens): (rows, keys, one request, gathered pools).
     #[test]
@@ -1556,7 +1322,7 @@ mod tests {
         };
         let verify = batch([1000, 4001], 8);
         assert_eq!(verify.decode_row_count(), 16);
-        assert_eq!(decode_shape(&verify, 4), (2, 1000));
+        assert_eq!(decode_topk_requests(&verify, 4).context_lens, [250, 1000]);
         // (250 + 1000) / 2: the partial pool of 4001 is not scored.
         assert_eq!(mean_decode_pools(&verify, 4), 625);
         assert_eq!(decode_row_contexts(&batch([10, 50], 4)), [7, 8, 9, 10, 47, 48, 49, 50]);
@@ -1582,7 +1348,7 @@ mod tests {
                 },
                 tokens_per_pool: 4,
                 index_topk: 2048,
-                pricing: DecodeIndexerPricing::PerRequest { cooperative },
+                cooperative_backends: cooperative,
             };
             let defaults = BackendDefaults::new().kind::<DsaPersistentTopkDecodeSpec>(long_row);
             let built = description.build("topk".into(), "topk", &defaults, &bridge).unwrap();

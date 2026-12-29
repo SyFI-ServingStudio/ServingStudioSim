@@ -5,7 +5,7 @@ use kernel::bridge::DType;
 use kernel::Dim;
 use language::batch::RowCountSource;
 use language::dsl::{self, Approximation, Extent, Tensor};
-use op::{self, dsa::batched_gemm, DecodeContext, DecodeIndexing, GemmOutput, PagedIndexCache, QueryShardExchange, SparseLatentAttention, TokenIndexer};
+use op::{self, dsa::batched_gemm, DecodeIndexing, GemmOutput, PagedIndexCache, QueryShardExchange, SparseLatentAttention, TokenIndexer};
 
 use super::batch::{cooperative_topk, graph_topk, persistent_topk, shard_q, PREFILL_SHARE, PREFILL_TOKENS};
 use language::query_shard::SHARED_PREFILL_ROWS;
@@ -155,8 +155,6 @@ impl MlaAttentionBlock {
         DecodeIndexing {
             rows_per_request: self.verify_width,
             tokens_per_key: 1,
-            logits_context: DecodeContext::Mean,
-            topk_context: DecodeContext::Longest,
             logits_context_mode: "uniform",
             topk_context_mode: "uniform_measured",
             page_mapping: "unique_scattered",

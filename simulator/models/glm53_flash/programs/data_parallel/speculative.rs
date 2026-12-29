@@ -34,7 +34,6 @@ use model_shared::dflash2_draft::{draft_batches, Dflash2Draft, Dflash2DraftChain
 use language::query_shard::DEFAULT_MIN_PREFILL_TOKENS;
 use crate::layers::dsa::{DsaKernelPath, PrefillQuerySharding, ShortPrefillAttention};
 use crate::layers::kda::{KdaAttentionBlock, KdaVerify, KdaVerifyMethod};
-use op::dsa::DecodeIndexerPricing;
 use model_shared::dflash2_draft::checkpoint::GLM53_FLASH_DFLASH2;
 use crate::config::cute_recoverssm_serves;
 use crate::config::Glm53DsaFront;
@@ -137,7 +136,8 @@ impl Dflash2Deployment {
         let front = &self.dsa_front;
         DsaKernelPath {
             verify_width: self.verify_width(),
-            decode_pricing: DecodeIndexerPricing::PerRequest { cooperative: Some(COOPERATIVE_TOPK) },
+            topk_context_mode: "uniform_measured",
+            cooperative_topk: Some(COOPERATIVE_TOPK),
             fused_hidden_projection: front.hidden_split_state_writer.is_some(),
             fused_query_projection: front.q_lora_hadamard_epilogue.is_some(),
             absorb_quantizes: front.q_absorb_fp8.is_some(),

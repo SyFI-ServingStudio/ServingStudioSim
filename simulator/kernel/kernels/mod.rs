@@ -303,7 +303,7 @@ pub use dsa_paged_mqa_logits_decode::{
 };
 pub use dsa_persistent_topk_decode::{
     DsaPersistentTopkDecodeKernel, DsaPersistentTopkDecodeKernelConfig,
-    DsaPersistentTopkDecodeKernelInput, DsaPersistentTopkDecodeSpec,
+    DsaPersistentTopkDecodeRequests, DsaPersistentTopkDecodeSpec,
 };
 pub use dsa_pooled_index_cache_update::{
     DsaPooledIndexCacheUpdateKernel, DsaPooledIndexCacheUpdateKernelConfig,
@@ -740,7 +740,7 @@ pub use sparse_indexer_prepare::{
     SparseIndexerPrepareKernel, SparseIndexerPrepareKernelConfig, SparseIndexerPrepareKernelInput,
     SparseIndexerPrepareSpec,
 };
-pub use sparse_indexer_topk::{SparseIndexerTopkKernel, SparseIndexerTopkSpec, COOPERATIVE_BACKEND, COOPERATIVE_MAX_ROWS};
+pub use sparse_indexer_topk::{DsaPersistentTopkDecodeKernelInput, SparseIndexerTopkKernel, SparseIndexerTopkSpec, COOPERATIVE_BACKEND, COOPERATIVE_MAX_ROWS};
 pub use sparse_mqa_logits_decode::{
     SparseMqaLogitsDecodeKernel, SparseMqaLogitsDecodeKernelConfig,
     SparseMqaLogitsDecodeKernelInput, SparseMqaLogitsDecodeSpec,

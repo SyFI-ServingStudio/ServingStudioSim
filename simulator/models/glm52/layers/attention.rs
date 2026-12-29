@@ -6,7 +6,7 @@ use kernel::bridge::DType;
 use kernel::Dim;
 use language::batch::RowCountSource;
 use language::dsl::{self, Approximation, Stash, Tensor};
-use op::{self, dsa::batched_gemm, DecodeContext, DecodeIndexing, GemmOutput, LaunchLog, PagedIndexCache, SparseDecodeContext, SparseLatentAttention, TokenIndexer};
+use op::{self, dsa::batched_gemm, DecodeIndexing, GemmOutput, LaunchLog, PagedIndexCache, SparseDecodeContext, SparseLatentAttention, TokenIndexer};
 
 use crate::batch::{has_rows, INDEXER_PREFILL, PADDED_DECODE_ROWS};
 
@@ -347,8 +347,6 @@ impl SparseMlaBlock {
         let decode = DecodeIndexing {
             rows_per_request: self.path.verify_width,
             tokens_per_key: 1,
-            logits_context: DecodeContext::Mean,
-            topk_context: DecodeContext::Mean,
             logits_context_mode: "uniform",
             topk_context_mode: if self.path.decode_topk_measured { "uniform_measured" } else { "uniform" },
             page_mapping: "unique_scattered",

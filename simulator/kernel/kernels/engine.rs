@@ -179,6 +179,22 @@ pub trait KernelSpec: 'static {
         input.coords()
     }
 
+    /// What one launch of `input` costs on one backend, from that backend's
+    /// table: `point` reads the table at one place in the kind's cache
+    /// coordinates. By default the launch is one point, `coords`
+    /// ([`KernelSpec::cache_coords`] of `input`). A kernel whose launch does
+    /// unlike work side by side, which no single point stands for, reads a
+    /// point per piece and combines them here as its scheduler does. Past the
+    /// grid, [`KernelSpec::PAST_GRID`] is asked about the whole `input`.
+    fn price(
+        _config: &Self::Config,
+        _input: &Self::Input,
+        coords: &Coords,
+        point: &mut impl FnMut(&Coords) -> LeafMetrics,
+    ) -> LeafMetrics {
+        point(coords)
+    }
+
     /// Grid cells (row-major, aligned with `enumerate`) that are physically
     /// infeasible. Their profiled sample is forced non-finite at build so a
     /// multilinear cache drops them and renormalizes over feasible corners,
@@ -507,8 +523,14 @@ impl<S: KernelSpec> Kernel<S> {
         let coords = S::cache_coords(&self.config, input);
         let leaf =
             self.caches.best_of(|index, backend_cache| {
-                let coords = self.coords_of(index, &coords);
-                self.eval_backend(index, backend_cache, input, &coords)
+                let mut beyond_backend = false;
+                let leaf = S::price(&self.config, input, &coords, &mut |point| {
+                    let point = self.coords_of(index, point);
+                    let (leaf, beyond) = self.eval_backend(index, backend_cache, input, &point);
+                    beyond_backend |= beyond;
+                    leaf
+                });
+                (leaf, beyond_backend)
             });
         // Hot path: one compare. Only a lookup that left measured data takes
         // the cold warning path.
@@ -1282,10 +1304,12 @@ where
 ///   A backend that runs only part of the grid ([`KernelSpec::backend_runs`])
 ///   answers from that part, as in [`Kernel::eval`].
 ///
-/// `profilable`: the backend runs the input as given, in one launch. It is false
-/// for an input priced as several smaller ones (100 requests on a backend that
-/// takes 64) and for one outside the range the config names (a context longer
-/// than its `max_model_len`): neither can be replayed with the input's args.
+/// `profilable`: the backend runs the input as given, in one launch that one row
+/// describes. It is false for an input priced as several smaller ones (100
+/// requests on a backend that takes 64), for one whose launch is priced from
+/// several points ([`KernelSpec::price`]) and for one outside the range the
+/// config names (a context longer than its `max_model_len`): none can be
+/// replayed with the input's args.
 ///
 /// The grid is the kind's. A backend with a [`KernelSpec::backend_grid`]
 /// is fitted on that instead once its rows are measured, which takes the DB to
@@ -1307,15 +1331,24 @@ where
         let input: S::Input = from_json(input.clone(), "input", S::KIND, "Input")?;
         let coords = S::cache_coords(&config, &input);
         let launches = match S::PAST_GRID.answer(&config, &input, backend) {
-            OffGrid::Launches(pieces) if !in_grid(&coords) => pieces.iter().map(|piece| S::cache_coords(&config, piece)).collect(),
-            _ => vec![coords],
+            OffGrid::Launches(pieces) if !in_grid(&coords) => pieces.iter().map(|piece| vec![S::cache_coords(&config, piece)]).collect(),
+            _ => {
+                let mut points: Vec<Coords> = Vec::new();
+                S::price(&config, &input, &coords, &mut |point| {
+                    if !points.iter().any(|seen| seen.as_slice() == point.as_slice()) {
+                        points.push(*point);
+                    }
+                    LeafMetrics::ZERO
+                });
+                vec![points]
+            }
         };
         Ok((coords, launches))
     })
 }
 
-/// An input's coordinates and those of the launches `backend` runs it as.
-type LaunchCoords<'a> = dyn Fn(&serde_json::Value, &'static str, &dyn Fn(&Coords) -> bool) -> anyhow::Result<(Coords, Vec<Coords>)> + 'a;
+/// An input's coordinates and, for each launch `backend` runs it as, the points its price reads.
+type LaunchCoords<'a> = dyn Fn(&serde_json::Value, &'static str, &dyn Fn(&Coords) -> bool) -> anyhow::Result<(Coords, Vec<Vec<Coords>>)> + 'a;
 
 fn rows_of_config(
     spec: &dyn ConfiguredSpec,
@@ -1425,11 +1458,11 @@ fn rows_of_config(
         let (coords, launches) = launch_coords(input, backend, &|coords| !cells_around(coords).1)?;
         let mut extrapolated = !within_reach(&coords);
         let cell = SweepGrid::new(coords.as_slice().iter().map(|&x| vec![x]).collect());
-        let profilable = launches.len() == 1 && !spec.infeasible_mask(&cell).contains(&true) && spec.enumerate(&cell, backend).iter().all(|args| spec.backend_runs(backend, args));
+        let profilable = launches.len() == 1 && launches[0].len() == 1 && !spec.infeasible_mask(&cell).contains(&true) && spec.enumerate(&cell, backend).iter().all(|args| spec.backend_runs(backend, args));
         let mut indices = Vec::new();
-        for launch in &launches {
-            let (around, beyond) = cells_around(launch);
-            extrapolated |= beyond || !within_reach(launch);
+        for point in launches.iter().flatten() {
+            let (around, beyond) = cells_around(point);
+            extrapolated |= beyond || !within_reach(point);
             indices.extend(around.into_iter().filter(|&cell| feasible[cell]));
         }
         indices.sort_unstable();

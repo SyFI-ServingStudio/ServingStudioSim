@@ -1,7 +1,25 @@
 //! DSA persistent decode top-k kernel.
 //!
-//! The cache stays on physical `(batch_size, context_len)` coordinates. The
-//! context points follow the config's `top_k` ([`context_points`]).
+//! The cache is on `(batch_size, context_len)`: batches whose requests all have
+//! one length. The context points follow the config's `top_k`
+//! ([`context_points`]).
+//!
+//! A batch of unequal requests is one launch priced from several of those
+//! points. Each row is one block, and the kernel's shared memory (128 KiB in
+//! `persistent_topk`) lets an SM hold one block, so blocks go in row order to
+//! the first free SM (vLLM `csrc/libtorch_stable/topk.cu`: a grid of
+//! `num_rows`; `cooperative_topk.cu` gives a row a cluster of SMs and takes at
+//! most 64 rows, always one wave). A uniform launch of the same row count runs
+//! `W = ceil(rows / SMs)` such waves, so a row of context `c` holds its SM for
+//! `time(batch, c) / W`, and the launch ends with its last SM
+//! ([`KernelSpec::price`]). One wave lasts as long as its slowest row, and a
+//! uniform batch gets its own measured time back.
+//!
+//! Against mixed batches measured on B200 (longest request 8192 to 524288, 10%
+//! to 75% of the keys a uniform batch would have; `context_mode`
+//! `ragged_measured_*`), batches past one wave are off by 4 to 5% on average on
+//! `vllm_cuda` and `deep_select` and 9% on `vllm_cuda_graph`. The longest
+//! context alone is 90 to 123% off, the mean context 13 to 16%.
 //!
 //! `next_n` is a config identity valid at every positive verify width, not a
 //! sweep axis: it raises the minimum measurable context to the group's first row
@@ -15,10 +33,10 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel, sm_count};
 use crate::kernels::sparse_indexer_topk::{runs_rows, validate_next_n};
-use crate::sweep::{Axis, SweepGrid, MAX_PROFILE_ALLOCATION_BYTES};
-use crate::{Dim, KernelConfig, SweepCoords};
+use crate::sweep::{Axis, Coords, SweepGrid, MAX_PROFILE_ALLOCATION_BYTES};
+use crate::{Dim, KernelConfig, LeafMetrics, SweepCoords};
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DsaPersistentTopkDecodeKernelConfig {
@@ -35,10 +53,22 @@ pub struct DsaPersistentTopkDecodeKernelConfig {
     pub context_mode: String,
 }
 
-#[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
-pub struct DsaPersistentTopkDecodeKernelInput {
-    pub batch_size: u32,
-    pub context_len: u32,
+/// The requests of one launch: how many keys each one's rows select from.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct DsaPersistentTopkDecodeRequests {
+    pub context_lens: Vec<u32>,
+}
+
+impl SweepCoords for DsaPersistentTopkDecodeRequests {
+    /// The uniform batch at the longest context.
+    fn coords(&self) -> Coords {
+        let longest = self.context_lens.iter().copied().max().unwrap_or(0);
+        Coords::new([self.context_lens.len() as f64, f64::from(longest)])
+    }
+
+    fn coord_field_names() -> &'static [&'static str] {
+        &["batch_size", "context_len"]
+    }
 }
 
 /// The context points of a selection of `top_k`. A row of at most `top_k` logits
@@ -68,7 +98,7 @@ pub struct DsaPersistentTopkDecodeSpec;
 
 impl KernelSpec for DsaPersistentTopkDecodeSpec {
     type Config = DsaPersistentTopkDecodeKernelConfig;
-    type Input = DsaPersistentTopkDecodeKernelInput;
+    type Input = DsaPersistentTopkDecodeRequests;
 
     const KIND: KernelKind = "dsa_persistent_topk_decode";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
@@ -95,6 +125,33 @@ impl KernelSpec for DsaPersistentTopkDecodeSpec {
         CacheKind::Cache2DLinear(Extrapolation::Product)
     }
 
+    fn price(
+        config: &Self::Config,
+        input: &Self::Input,
+        _coords: &Coords,
+        point: &mut impl FnMut(&Coords) -> LeafMetrics,
+    ) -> LeafMetrics {
+        let sms = sm_count(&config.gpu_name).expect("validate_config checks the SM count");
+        let batch_size = input.context_lens.len() as f64;
+        let waves = f64::from((input.context_lens.len() as u32 * config.next_n).div_ceil(sms));
+        let mut total = LeafMetrics::ZERO;
+        let mut last: Option<(u32, LeafMetrics)> = None;
+        let request_row_ms = input.context_lens.iter().map(|&context_len| {
+            let uniform = match last {
+                Some((seen, uniform)) if seen == context_len => uniform,
+                _ => point(&Coords::new([batch_size, f64::from(context_len)])),
+            };
+            last = Some((context_len, uniform));
+            total.add(uniform);
+            f64::from(uniform.m.time_ms) / waves
+        });
+        let time_ms = list_schedule_ms(request_row_ms, config.next_n, sms);
+        // Each request does its share of the uniform batch's work.
+        total.m.scale((1.0 / batch_size) as f32);
+        total.m.time_ms = time_ms as f32;
+        total
+    }
+
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
         let min_context_len = f64::from(config.next_n.saturating_sub(1));
         let max_model_len = f64::from(config.max_model_len.get());
@@ -118,7 +175,9 @@ impl KernelSpec for DsaPersistentTopkDecodeSpec {
             "the context points bracket a top_k between 128 and 8191 (the next path switch), not {}",
             config.top_k
         );
-        validate_next_n(config.next_n)
+        validate_next_n(config.next_n)?;
+        sm_count(&config.gpu_name)?;
+        Ok(())
     }
 
     fn backend_runs(config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
@@ -146,19 +205,96 @@ impl KernelSpec for DsaPersistentTopkDecodeSpec {
     }
 }
 
+/// When the last of `sms` SMs is free, each request's `next_n` rows going in
+/// order to the first free one. `request_row_ms` is one row's time per request.
+fn list_schedule_ms(
+    mut request_row_ms: impl Iterator<Item = f64>,
+    next_n: u32,
+    sms: u32,
+) -> f64 {
+    // Each row goes to an earliest-free slot. Which of two equally free
+    // slots takes it cannot change the multiset of free times, so the
+    // makespan is the same for any such pick. A winner tree over the slots
+    // keeps, in each node, the earliest free time below it and its slot, so
+    // the pick is the root and a row replays one leaf-to-root path, each
+    // step comparing two adjacent siblings. Free times start at +0.0 and
+    // only grow by non-negative costs, so their bits order them as
+    // `total_cmp` does.
+    let slots = sms as usize;
+    let leaves = slots.next_power_of_two();
+    // Node `i` has children `2i` and `2i + 1`; leaf `slot` is node `leaves + slot`.
+    let mut time = vec![u64::MAX; 2 * leaves];
+    let mut slot_of = vec![0u32; 2 * leaves];
+    for slot in 0..leaves {
+        slot_of[leaves + slot] = slot as u32;
+    }
+    // The first wave: while a slot is still untouched at +0.0, it is an
+    // earliest-free one, so row `i` of the first `slots` rows takes slot `i`
+    // (0.0 + cost is the cost) and the tree is built once after it.
+    let mut pending = (0u32, 0.0f64);
+    let mut filled = 0;
+    'wave: while filled < slots {
+        let Some(cost) = request_row_ms.next() else { break };
+        for row in 0..next_n {
+            if filled == slots {
+                pending = (next_n - row, cost);
+                break 'wave;
+            }
+            time[leaves + filled] = (0.0f64 + cost).to_bits();
+            filled += 1;
+        }
+    }
+    for slot in filled..slots {
+        time[leaves + slot] = 0.0f64.to_bits();
+    }
+    let settle = |time: &mut [u64], slot_of: &mut [u32], node: usize| {
+        let left = 2 * node;
+        let pick = if time[left + 1] < time[left] {
+            left + 1
+        } else {
+            left
+        };
+        time[node] = time[pick];
+        slot_of[node] = slot_of[pick];
+    };
+    for node in (1..leaves).rev() {
+        settle(&mut time, &mut slot_of, node);
+    }
+    let (left_over, left_over_cost) = pending;
+    let rows = std::iter::once((left_over, left_over_cost))
+        .chain(request_row_ms.map(|cost| (next_n, cost)));
+    for (count, cost) in rows {
+        for _ in 0..count {
+            let slot = if leaves == 1 { 0 } else { slot_of[1] as usize };
+            let mut node = leaves + slot;
+            time[node] = (f64::from_bits(time[node]) + cost).to_bits();
+            node /= 2;
+            while node >= 1 {
+                settle(&mut time, &mut slot_of, node);
+                node /= 2;
+            }
+        }
+    }
+    time[leaves..leaves + slots]
+        .iter()
+        .map(|&bits| f64::from_bits(bits))
+        .fold(0.0, f64::max)
+}
+
 register_kernel!(DsaPersistentTopkDecodeKernel, DsaPersistentTopkDecodeSpec);
 
 #[cfg(test)]
 mod tests {
     use super::{
-        DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeKernelInput,
+        list_schedule_ms, DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeRequests,
         DsaPersistentTopkDecodeSpec,
     };
     use crate::bridge::DType;
     use crate::cache::{CacheKind, Extrapolation};
+    use crate::sweep::Coords;
     use crate::kernels::engine::{KernelConfig, KernelSpec};
     use crate::kernels::sparse_indexer_topk::COOPERATIVE_BACKEND;
-    use crate::{Dim, SlotInput, SweepCoords};
+    use crate::{Dim, LeafMetrics, SlotInput, SweepCoords};
     use serde_json::Value;
 
     const TORCH_BACKEND: &str = "torch";
@@ -243,27 +379,13 @@ mod tests {
     }
 
     #[test]
-    fn inputs_are_physical_batch_context_coordinates_and_slot_payloads() {
-        for json in [
-            r#"{"batch_size":16,"context_len":8192}"#,
-            r#"{"batch_size":1,"context_len":0}"#,
-        ] {
-            let input: DsaPersistentTopkDecodeKernelInput = serde_json::from_str(json).unwrap();
-            assert_eq!(
-                DsaPersistentTopkDecodeKernelInput::coord_field_names(),
-                &["batch_size", "context_len"]
-            );
-
-            let expected = serde_json::from_str::<Value>(json).unwrap();
-            let expected_coords = [
-                expected["batch_size"].as_f64().unwrap(),
-                expected["context_len"].as_f64().unwrap(),
-            ];
-            assert_eq!(&*input.coords(), &expected_coords);
-
-            let slot: SlotInput = input.into();
-            assert_eq!(serde_json::to_value(slot).unwrap(), expected);
-        }
+    fn an_input_lies_at_its_batch_and_longest_context() {
+        let json = serde_json::json!({"context_lens": [8192, 600, 16384]});
+        let input: DsaPersistentTopkDecodeRequests = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(DsaPersistentTopkDecodeRequests::coord_field_names(), &["batch_size", "context_len"]);
+        assert_eq!(&*input.coords(), &[3.0, 16384.0]);
+        let slot: SlotInput = input.into();
+        assert_eq!(serde_json::to_value(slot).unwrap(), json);
     }
 
     #[test]
@@ -594,5 +716,107 @@ mod tests {
 
         assert_eq!(cfg.compute_dtype(), Some(DType::Fp32));
         assert_eq!(cfg.kv_dtype(), None);
+    }
+
+    /// Catches a decode top-k that prices a batch past one wave at its longest
+    /// row (each slot then holds one row) or at the total work over the slots
+    /// (ignoring that one long row bounds the makespan).
+    #[test]
+    fn list_schedule_gives_each_row_the_first_free_sm() {
+        let schedule = |row_ms: &[f64], next_n, sms| list_schedule_ms(row_ms.iter().copied(), next_n, sms);
+        // Two slots, two rows per request: each slot takes 10, 1, 1.
+        assert_eq!(schedule(&[10.0, 1.0, 1.0], 2, 2), 12.0);
+        // One long request on its own slot bounds the makespan.
+        assert_eq!(schedule(&[1.0, 1.0, 1.0, 20.0], 1, 2), 21.0);
+        assert_eq!(schedule(&[], 4, 148), 0.0);
+    }
+
+    /// The winner tree matches a heap of f64 slots bit for bit, ties and one
+    /// slot included.
+    #[test]
+    fn list_schedule_matches_a_heap() {
+        use std::collections::BinaryHeap;
+        struct Free(f64);
+        impl Ord for Free {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                other.0.total_cmp(&self.0)
+            }
+        }
+        impl PartialOrd for Free {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl PartialEq for Free {
+            fn eq(&self, other: &Self) -> bool {
+                self.cmp(other).is_eq()
+            }
+        }
+        impl Eq for Free {}
+        let heap_ms = |pools: &[u32], next_n: u32, slots: u32, row_ms: &dyn Fn(u32) -> f64| {
+            let mut heap: BinaryHeap<Free> = (0..slots).map(|_| Free(0.0)).collect();
+            for &pools in pools {
+                let cost = row_ms(pools);
+                for _ in 0..next_n {
+                    heap.peek_mut().unwrap().0 += cost;
+                }
+            }
+            heap.into_iter().map(|free| free.0).fold(0.0, f64::max)
+        };
+        let row_ms = |pools: u32| (f64::from(pools) * 0.0137 + 0.001).max(0.0);
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for case in 0..400u32 {
+            let slots = [1, 2, 3, 7, 64, 148, 170][case as usize % 7];
+            let next_n = 1 + case % 8;
+            let len = (case * 37) % 900;
+            let pools: Vec<u32> = (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    // Few distinct values, so slots tie often.
+                    (state % 40) as u32 * if case % 3 == 0 { 1 } else { 97 }
+                })
+                .collect();
+            let tree = list_schedule_ms(pools.iter().map(|&pools| row_ms(pools)), next_n, slots);
+            let heap = heap_ms(&pools, next_n, slots, &row_ms);
+            assert_eq!(tree.to_bits(), heap.to_bits(), "case {case}");
+        }
+    }
+
+    /// A uniform batch costs its own row whatever the wave count; one long
+    /// request among short ones ends one wave late, not after every wave.
+    #[test]
+    fn a_batch_is_priced_from_each_requests_own_context() {
+        let mut cfg = config(4);
+        cfg.gpu_name = "NVIDIA B200".into();
+        // 148 SMs. Every wave takes 1 ms per 1000 keys; 1 flop per row key.
+        let price = |context_lens: Vec<u32>| {
+            let waves = (context_lens.len() * 4).div_ceil(148) as f32;
+            let mut point = |coords: &Coords| {
+                let mut leaf = LeafMetrics::ZERO;
+                leaf.m.time_ms = waves * coords[1] as f32 / 1000.0;
+                leaf.m.flops = (coords[0] * 4.0 * coords[1]) as f32;
+                leaf
+            };
+            let input = DsaPersistentTopkDecodeRequests { context_lens };
+            let leaf = DsaPersistentTopkDecodeSpec::price(&cfg, &input, &input.coords(), &mut point);
+            (leaf.m.time_ms, leaf.m.flops)
+        };
+        assert_eq!(price(vec![2000; 37]), (2.0, 296_000.0));
+        assert_eq!(price(vec![2000; 74]), (4.0, 592_000.0));
+        // One wave: its longest row.
+        assert_eq!(price([vec![1000; 36], vec![9000]].concat()).0, 9.0);
+        // Two waves, the long request in the first: the short rows finish on the other SMs.
+        assert_eq!(price([vec![9000], vec![1000; 73]].concat()), (9.0, 4.0 * (9000.0 + 73_000.0)));
+    }
+
+    #[test]
+    fn a_gpu_without_a_recorded_sm_count_is_refused() {
+        let mut cfg = config(1);
+        assert!(DsaPersistentTopkDecodeSpec::validate_config(&cfg).is_ok());
+        cfg.gpu_name = "NVIDIA B300".into();
+        let error = DsaPersistentTopkDecodeSpec::validate_config(&cfg).unwrap_err();
+        assert!(error.to_string().contains("sm_count"), "{error}");
     }
 }
