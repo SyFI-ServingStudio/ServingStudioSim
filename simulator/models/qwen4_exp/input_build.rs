@@ -88,7 +88,8 @@ pub fn build_draft_input() {
     launch("prep.draft.token_ids", RowCountSource::Requests, Map { read: INT64, written: INT32 });
 }
 
-/// After the draft passes: the drafts go into the table of all requests and are read back for the CPU.
+/// After the draft passes: the drafts go into the table of all requests and are read back for the CPU. A step that proposes none stores
+/// rows of -1 all the same; the two small fills that write those are not priced.
 pub fn store_drafts(draft_tokens: u32) {
     launch("prep.drafts.store", RowCountSource::Requests, Put { elements: draft_tokens });
     launch("prep.drafts.read", RowCountSource::Requests, Take { elements: draft_tokens });

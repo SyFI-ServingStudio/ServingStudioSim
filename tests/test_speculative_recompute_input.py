@@ -94,3 +94,54 @@ def test_short_query_without_truncation_evidence_still_fails():
     with pytest.raises(ValueError) as error:
         _validated_shape(metric, "test", 5)
     assert not isinstance(error.value, TruncatedDraft)
+
+
+def step(iteration, chunks, decodes=()):
+    """One captured step: prompt chunks, and decodes as (request, kv_len)."""
+    return {
+        "iteration": iteration,
+        "ranges": [{"phase": "forward", "kernel_count": 10}],
+        "metrics": {
+            "input_adapter": "vllm_text", "schema_version": 5,
+            "prefill_chunk_pairs": [list(chunk) for chunk in chunks],
+            "prefill_tokens": sum(append for _, append in chunks),
+            "decode_requests": len(decodes), "decode_tokens_scheduled": 4 * len(decodes),
+            "decode_kv_lens": [kv for _, kv in decodes],
+            "decode_query_lens": [4] * len(decodes),
+            "decode_request_progress": [
+                {"engine_request_id": request, "kv_len": kv, "query_len": 4,
+                 "drafted_tokens": 3, "accepted_draft_tokens": 0}
+                for request, kv in decodes
+            ],
+        },
+    }
+
+
+def drafts_unused(steps):
+    cases, _, _ = build_cases({"iteration_details": steps}, "forward", draft_tokens=3)
+    return [case["drafts_unused"] for case in cases]
+
+
+def test_drafts_go_unused_until_a_prompt_ends():
+    assert drafts_unused([
+        step(1, [(0, 2048)]),
+        step(2, [(2048, 1152), (0, 896)]),
+        step(3, [(3200, 896)]),  # a's prompt ends at 4096
+        step(4, [(896, 2000)], [("a", 4096)]),  # beside a decode
+        step(5, [(2896, 1200)]),  # b's prompt ends at 4096 too
+        step(6, [], [("b", 4096)]),
+        step(7, [(0, 2048)]),  # the window ends before the next chunk
+    ]) == [True, True, False, False, False, False, False]
+
+
+def test_drafts_count_as_used_without_request_names():
+    """Decode rows that do not name their request cannot show which chunk ended a prompt."""
+    steps = [step(1, [(0, 2048)]), step(2, [(2048, 100)]), step(3, [], [("a", 2148)])]
+    assert drafts_unused(steps) == [True, False, False]
+    steps[2]["metrics"]["decode_request_progress"] = None
+    assert drafts_unused(steps) == [False, False, False]
+
+
+def test_only_speculative_cases_carry_the_field():
+    cases, _, _ = build_cases({"iteration_details": [step(1, [(0, 64)])]}, "forward")
+    assert cases == [{"groups": [{"prefill_chunk_pairs": [[0, 64]], "decode_kv_lens": []}]}]
