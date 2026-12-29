@@ -148,7 +148,7 @@ mod tests {
             &[1.0, 4.0, 8.0, 16.0, 32.0, 48.0, 64.0]
         );
         assert!(grid.axes()[0].contains(&2048.0));
-        assert_eq!(grid.axes()[0].last().copied(), Some(65536.0));
+        assert_eq!(grid.axes()[0].last().copied(), Some(1_048_576.0));
         assert_eq!(
             Fp8BlockQuantSpec::cache_kind("flashinfer_trtllm"),
             CacheKind::Cache1DLinear

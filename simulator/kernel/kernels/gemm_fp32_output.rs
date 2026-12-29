@@ -75,6 +75,13 @@ impl KernelSpec for GemmFp32OutputSpec {
         CacheKind::Cache1DLinear
     }
 
+    /// Activation in and fp32 product out.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(config.k.get() * config.input_dtype.size_bytes() + config.n.get() * 4)
+        })
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,

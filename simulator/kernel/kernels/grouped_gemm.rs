@@ -201,14 +201,14 @@ mod tests {
     #[test]
     fn training_upper_bound_extends_axis_without_touching_inference_identity() {
         let inference_axis = GroupedGemmSpec::sweep_grid(&config()).axes()[0].clone();
-        assert_eq!(*inference_axis.last().unwrap(), 65536.0);
+        assert_eq!(*inference_axis.last().unwrap(), 1_048_576.0);
         assert!(config().identity().get("max_global_expert_selections").is_none());
 
         let mut training = config();
         training.max_global_expert_selections = Some(3_000_000);
         let training_axis = GroupedGemmSpec::sweep_grid(&training).axes()[0].clone();
         assert_eq!(training_axis[..inference_axis.len()], inference_axis[..]);
-        assert_eq!(training_axis[inference_axis.len()..], [131072.0, 262144.0, 524288.0, 1048576.0, 2097152.0, 4194304.0]);
+        assert_eq!(training_axis[inference_axis.len()..], [2097152.0, 4194304.0]);
         assert_eq!(training.identity()["max_global_expert_selections"], serde_json::json!(3_000_000));
     }
 

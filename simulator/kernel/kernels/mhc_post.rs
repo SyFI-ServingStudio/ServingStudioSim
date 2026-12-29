@@ -6,7 +6,7 @@
 use crate::bridge::{ArgsPayload, KernelKind};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
-use crate::kernels::mhc_pre_rms_norm::{
+use crate::kernels::mhc_pre_rms_norm::{infeasible_mask, 
     enumerate, sweep_grid, MhcRmsNormKernelConfig, MhcRmsNormKernelInput,
 };
 use crate::sweep::SweepGrid;
@@ -26,6 +26,10 @@ impl KernelSpec for MhcPostSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        infeasible_mask(&config.hidden_size, config.hc_mult, config.hidden_dtype, grid)
     }
 
     fn enumerate(

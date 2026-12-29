@@ -43,6 +43,13 @@ impl KernelSpec for MoeFinalizeFuseSharedSpec {
         CacheKind::Cache1DLinear
     }
 
+    /// Input plus output of a launch.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from((config.top_k + 1 + u32::from(config.fuse_shared_output)) * config.hidden_dim.get() * config.dtype.size_bytes())
+        })
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,
@@ -90,9 +97,9 @@ mod tests {
         let config = config(true);
         let grid = MoeFinalizeFuseSharedSpec::sweep_grid(&config);
         let axis = &grid.axes()[0];
-        assert_eq!(axis.len(), 68);
+        assert_eq!(axis.len(), 72);
         assert_eq!(axis.first(), Some(&1.0));
-        assert_eq!(axis.last(), Some(&65_536.0));
+        assert_eq!(axis.last(), Some(&1_048_576.0));
         for anchor in [32.0, 48.0, 2_048.0, 8_192.0] {
             assert!(axis.contains(&anchor), "token grid is missing {anchor}");
         }
@@ -102,7 +109,7 @@ mod tests {
         ));
 
         let payloads = MoeFinalizeFuseSharedSpec::enumerate(&config, &grid, "sglang_cuda");
-        assert_eq!(payloads.last().unwrap().fields()["num_tokens"], 65_536);
+        assert_eq!(payloads.last().unwrap().fields()["num_tokens"], 1_048_576);
         let payload = &payloads[0];
         let fields = payload.fields();
         assert_eq!(fields.len(), 6);

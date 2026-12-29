@@ -40,6 +40,13 @@ impl KernelSpec for SiluAndMulSpec {
         CacheKind::Cache1DLinear
     }
 
+    /// Gate and up halves in, their product out.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(3 * config.hidden_dim.get() * config.dtype.size_bytes())
+        })
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,

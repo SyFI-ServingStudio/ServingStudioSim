@@ -39,6 +39,13 @@ impl KernelSpec for MoeSumSpec {
         CacheKind::Cache1DLinear
     }
 
+    /// Input plus output of a launch.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from((config.top_k + 1) * config.hidden_dim.get() * config.dtype.size_bytes())
+        })
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,
@@ -75,7 +82,7 @@ mod tests {
         let payloads =
             MoeSumSpec::enumerate(&config, &MoeSumSpec::sweep_grid(&config), "vllm_cuda");
         assert_eq!(payloads.first().unwrap().fields()["num_tokens"], 1);
-        assert_eq!(payloads.last().unwrap().fields()["num_tokens"], 65_536);
+        assert_eq!(payloads.last().unwrap().fields()["num_tokens"], 1_048_576);
         assert_eq!(payloads[0].fields()["top_k"], 6);
         assert_eq!(payloads[0].fields()["hidden_dim"], 4096);
     }

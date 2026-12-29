@@ -156,6 +156,10 @@ pub struct ArgsPayload {
     fields: BTreeMap<String, Value>,
 }
 
+/// Elements a 32-bit unsigned index reaches: the size at which several kernels
+/// go wrong (their `backend_runs`).
+pub const INDEX_32BIT_ELEMENTS: u64 = 1 << 32;
+
 impl ArgsPayload {
     pub fn new() -> Self {
         Self::default()
@@ -176,6 +180,14 @@ impl ArgsPayload {
 
     pub fn fields(&self) -> &BTreeMap<String, Value> {
         &self.fields
+    }
+
+    /// The unsigned integer argument `name`, which every row of the kind has.
+    pub fn uint(&self, name: &str) -> u64 {
+        self.fields
+            .get(name)
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| panic!("no unsigned integer argument {name} in {:?}", self.fields))
     }
 
     pub fn backend(&self) -> Option<&str> {

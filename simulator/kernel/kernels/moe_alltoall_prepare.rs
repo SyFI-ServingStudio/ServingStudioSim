@@ -160,7 +160,7 @@ mod tests {
         let grid = MoeAlltoallPrepareSpec::sweep_grid(&config());
         assert_eq!(grid.axes().len(), 1);
         assert_eq!(&grid.axes()[0][..5], &[1.0, 4.0, 8.0, 16.0, 32.0]);
-        assert_eq!(grid.axes()[0].last().copied(), Some(65_536.0));
+        assert_eq!(grid.axes()[0].last().copied(), Some(1_048_576.0));
         assert_eq!(
             MoeAlltoallPrepareSpec::cache_kind("flashinfer_mnnvl"),
             CacheKind::Cache1DLinear

@@ -7,7 +7,7 @@ use crate::bridge::{ArgsPayload, KernelKind};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::mhc_fused_sum_post_pre_rms_norm::{enumerate, MhcFusedSumKernelConfig};
-use crate::kernels::mhc_pre_rms_norm::{sweep_grid, MhcRmsNormKernelInput};
+use crate::kernels::mhc_pre_rms_norm::{infeasible_mask, sweep_grid, MhcRmsNormKernelInput};
 use crate::sweep::SweepGrid;
 
 pub struct MhcSumPostSpec;
@@ -25,6 +25,10 @@ impl KernelSpec for MhcSumPostSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        infeasible_mask(&config.hidden_size, config.hc_mult, config.hidden_dtype, grid)
     }
 
     fn enumerate(

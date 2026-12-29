@@ -184,12 +184,13 @@ Three optional `KernelSpec` hooks (default no-ops, but load-bearing when needed)
   corner that the mask strips.
 - **`backend_runs()`** — whether one backend's code can run a grid cell (a
   shape bound the other backends lack, such as a 16-bit row count). A cell a
-  backend cannot run is never profiled for it. Past the grid's own edge the
-  backend answers as `PAST_GRID` says; beyond a cell it cannot run it answers
-  from a cache refitted over the box of cells it runs (low edge held, off-grid
-  rule above), flagged `EXTRAPOLATED`, and best-of-N prefers any backend that
-  reaches the input (`BackendCache::limit_reach`). Only a backend that runs no
-  cell answers `NO_COVERAGE`.
+  backend cannot run is never profiled for it, and the hook is asked about an
+  input's own launch as well: one the backend cannot run answers `NO_COVERAGE`,
+  never an extrapolation. An input it can run past its last runnable cell is
+  answered from a cache refitted over the box of cells it runs (low edge held,
+  off-grid rule above), flagged `EXTRAPOLATED`, and best-of-N prefers any backend
+  that reaches the input (`BackendCache::limit_reach`). Past the grid's own edge
+  the backend answers as `PAST_GRID` says.
 
 A slot whose answer still carries `NO_COVERAGE` (no backend measured or may
 extrapolate to it) aborts the run or timing-predict, naming the slot, kind,

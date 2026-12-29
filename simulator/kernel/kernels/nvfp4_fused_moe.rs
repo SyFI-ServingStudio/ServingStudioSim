@@ -44,7 +44,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
 use crate::expert_demand::ExpertDemand;
-use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -119,7 +119,7 @@ impl KernelSpec for Nvfp4FusedMoeSpec {
     type Input = Nvfp4FusedMoeKernelInput;
 
     const KIND: KernelKind = "nvfp4_fused_moe";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::chain([
@@ -157,6 +157,12 @@ impl KernelSpec for Nvfp4FusedMoeSpec {
             );
         }
         config.expert_demand.prepare().map(|_| ())
+    }
+
+    /// One launch of an MXFP4 backend holds at most [`mxfp4_tokens_per_call`].
+    fn backend_runs(config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        mxfp4_tokens_per_call(config, backend)
+            .is_none_or(|most| spec.uint("num_tokens") <= u64::from(most))
     }
 
     fn enumerate(
@@ -209,6 +215,34 @@ impl KernelSpec for Nvfp4FusedMoeSpec {
                 None => payload,
             }
         })
+    }
+}
+
+/// Most tokens vLLM passes an MXFP4 backend in one call; it runs a longer step as
+/// several (`TrtLlmMxfp4ExpertsModular._max_supported_tokens`): 300,000, or fewer
+/// where the tile rows of every expert, 8 routed tokens to a row at worst, would
+/// pass CUDA's 65,535-row launch grid. `None` for the other backends.
+fn mxfp4_tokens_per_call(config: &Nvfp4FusedMoeKernelConfig, backend: &str) -> Option<u32> {
+    backend.contains("_mxfp4").then(|| {
+        ((65_535 - config.num_experts.get()) * 8 / config.top_k).clamp(1, 300_000)
+    })
+}
+
+impl Nvfp4FusedMoeSpec {
+    fn off_grid(
+        config: &<Self as KernelSpec>::Config,
+        input: &<Self as KernelSpec>::Input,
+        backend: &'static str,
+    ) -> OffGrid<<Self as KernelSpec>::Input> {
+        match mxfp4_tokens_per_call(config, backend) {
+            Some(most) if input.num_tokens > most => {
+                let rest = input.num_tokens % most;
+                let mut launches = vec![Nvfp4FusedMoeKernelInput { num_tokens: most }; (input.num_tokens / most) as usize];
+                launches.extend((rest > 0).then_some(Nvfp4FusedMoeKernelInput { num_tokens: rest }));
+                OffGrid::Launches(launches)
+            }
+            _ => OffGrid::Trend,
+        }
     }
 }
 
@@ -719,5 +753,26 @@ mod tests {
 
         situ.gated_activation = Some("swiglu".to_string());
         assert!(Nvfp4FusedMoeSpec::validate_config(&situ).is_err());
+    }
+
+    /// vLLM runs a step past an MXFP4 backend's row limit as several calls;
+    /// pricing it as one launch would read a shape the kernel refuses.
+    #[test]
+    fn a_step_past_the_mxfp4_row_limit_is_several_launches() {
+        let mut config = config();
+        config.num_experts = 256.into();
+        config.top_k = 8;
+        let input = Nvfp4FusedMoeKernelInput { num_tokens: 140_000 };
+        let OffGrid::Launches(launches) =
+            Nvfp4FusedMoeSpec::off_grid(&config, &input, "flashinfer_trtllm_sm100_mxfp4_bf16")
+        else {
+            panic!("one launch cannot hold 140,000 tokens");
+        };
+        let tokens: Vec<u32> = launches.iter().map(|launch| launch.num_tokens).collect();
+        assert_eq!(tokens, [65_279, 65_279, 9_442]);
+        assert!(matches!(
+            Nvfp4FusedMoeSpec::off_grid(&config, &input, "flashinfer_trtllm_sm100"),
+            OffGrid::Trend
+        ));
     }
 }

@@ -9,7 +9,7 @@
 //! Shape split (L1 design §8.1): static config is `(hidden, dtype)`; the token
 //! count `m` is the runtime sweep axis (`Cache1DLinear`, single token axis).
 
-use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
+use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind, INDEX_32BIT_ELEMENTS};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
@@ -45,6 +45,19 @@ impl KernelSpec for RmsNormSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    /// Input plus output of a launch.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(2 * config.hidden.get() * config.dtype.size_bytes())
+        })
+    }
+
+    /// `vllm_cuda` indexes elements in 32 bits: its output is wrong at 2^32
+    /// (4096 x 1,048,576) and right at 3.8e9 (3584 x 1,048,576), B200.
+    fn backend_runs(_config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        backend != "vllm_cuda" || spec.uint("m") * spec.uint("hidden") < INDEX_32BIT_ELEMENTS
     }
 
     fn enumerate(

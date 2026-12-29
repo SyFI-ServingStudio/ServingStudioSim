@@ -48,6 +48,15 @@ impl KernelSpec for QkRmsNormRopeGateSpec {
         CacheKind::Cache1DLinear
     }
 
+    /// Input plus output of a launch.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(2 * (config.num_q_heads.get() + config.num_kv_heads.get())
+                    * config.head_dim.get()
+                    * config.dtype.size_bytes())
+        })
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,

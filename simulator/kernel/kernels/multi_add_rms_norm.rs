@@ -9,7 +9,7 @@
 //! full `num_tokens x hidden_dim` store, so they are config fields, not a
 //! post-hoc byte scale.
 
-use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
+use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind, INDEX_32BIT_ELEMENTS};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
@@ -53,6 +53,23 @@ impl KernelSpec for MultiAddRmsNormSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    /// Every addend in and every stored plane out.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(config.hidden_dim.get()
+                    * ((config.num_addends + u32::from(config.store_sum) + u32::from(config.store_normed)) * config.dtype.size_bytes()
+                        + u32::from(config.store_fp8)))
+        })
+    }
+
+    /// With three addends `vllm_inductor` returns wrong rows past 2^32 elements
+    /// (B200: 5120 x 1,048,576); with one or two it is right there.
+    fn backend_runs(config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        backend != "vllm_inductor"
+            || config.num_addends < 3
+            || spec.uint("num_tokens") * spec.uint("hidden_dim") <= INDEX_32BIT_ELEMENTS
     }
 
     fn enumerate(

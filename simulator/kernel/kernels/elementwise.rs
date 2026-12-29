@@ -42,13 +42,6 @@ pub struct ElementwiseSpec;
 /// First point of `Axis::token_axis()`, the grid's lower edge.
 const MIN_GRID_TOKENS: u32 = 32;
 
-/// Largest input plus output one GPU holds while profiling: 128 GiB, the most
-/// that fits an H200 (141 GB) in powers of two. The two buffers are all this
-/// kernel allocates, so it needs no room beside them, and rows are measured up
-/// to this size on H200 and B200; the 32 GiB of
-/// [`crate::sweep::MAX_PROFILE_ALLOCATION_BYTES`] would drop measured cells.
-const MAX_PROFILED_BYTES: u64 = 128 << 30;
-
 /// Bytes the profiler counts for `tokens`: input plus output.
 fn total_bytes(config: &ElementwiseKernelConfig, tokens: u32) -> u64 {
     (config.input_bytes_per_token.get() as u64 + config.output_bytes_per_token.get() as u64)
@@ -70,10 +63,9 @@ impl KernelSpec for ElementwiseSpec {
         CacheKind::Cache1DLinear
     }
 
-    /// Cells whose input plus output exceed one GPU's memory (128 GiB) cannot
-    /// be profiled; the cache drops them and extrapolates there.
+    /// Input plus output, all this kernel allocates.
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
-        grid.expand_1d(|num_tokens| total_bytes(config, num_tokens as u32) > MAX_PROFILED_BYTES)
+        grid.too_large_to_profile(|cell| total_bytes(config, cell[0] as u32) as f64)
     }
 
     fn enumerate(
@@ -231,9 +223,10 @@ mod tests {
         huge.input_bytes_per_token = (2u32 << 20).into();
         let grid = ElementwiseSpec::sweep_grid(&huge);
         let mask = ElementwiseSpec::infeasible_mask(&huge, &grid);
-        // 2 MiB + 4 KiB per token: 32768 tokens fit in 128 GiB, 65536 do not.
-        assert_eq!(mask.last(), Some(&true));
-        assert!(!mask[..mask.len() - 1].iter().any(|&m| m));
+        // 2 MiB + 4 KiB per token: 16,000 tokens fit in 32 GiB, 16,384 do not.
+        for (tokens, too_large) in grid.axes()[0].iter().zip(mask) {
+            assert_eq!(too_large, *tokens > 16_000.0, "{tokens} tokens");
+        }
         assert!(ElementwiseSpec::infeasible_mask(
             &config(),
             &ElementwiseSpec::sweep_grid(&config())

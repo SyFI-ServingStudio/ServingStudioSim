@@ -43,6 +43,13 @@ impl KernelSpec for GroupedRmsNormSpec {
         CacheKind::Cache1DLinear
     }
 
+    /// Input plus output of a launch.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(2 * config.hidden_size.get() * config.hidden_dtype.size_bytes())
+        })
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,

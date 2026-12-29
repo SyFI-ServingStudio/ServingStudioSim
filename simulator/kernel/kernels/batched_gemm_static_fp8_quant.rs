@@ -53,6 +53,13 @@ impl KernelSpec for BatchedGemmStaticFp8QuantSpec {
         CacheKind::Cache1DLinear
     }
 
+    /// Activation in and FP8 product out.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(config.num_batches.get() * (config.k.get() * config.dtype.size_bytes() + config.n.get()))
+        })
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,
@@ -105,7 +112,7 @@ mod tests {
         assert_eq!(cfg.compute_dtype(), Some(DType::Bf16));
         let grid = BatchedGemmStaticFp8QuantSpec::sweep_grid(&cfg);
         let payloads = BatchedGemmStaticFp8QuantSpec::enumerate(&cfg, &grid, "cuda_tcgen05");
-        assert_eq!(payloads.len(), 68);
+        assert_eq!(payloads.len(), 72);
         assert_eq!(
             serde_json::to_value(payloads[0].fields()).unwrap(),
             serde_json::json!({

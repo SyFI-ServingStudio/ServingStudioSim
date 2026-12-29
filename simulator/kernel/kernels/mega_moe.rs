@@ -511,9 +511,6 @@ pub struct MegaMoeSpec;
 
 /// Small-batch head of the token axis, below `Axis::token_axis`'s 32.
 const SMALL_TOKENS: [u32; 5] = [1, 2, 4, 8, 16];
-/// Points past `Axis::token_axis`'s 65536, for deployments whose per-rank
-/// budget exceeds it.
-const LARGE_TOKENS: [u32; 2] = [98304, 131072];
 
 /// The generic per-rank token axis, cut after the first point at or above
 /// `max_tokens_per_rank` so the deployment's largest batch interpolates.
@@ -522,7 +519,6 @@ pub(crate) fn token_points(max_tokens_per_rank: u32) -> Vec<f64> {
         Axis::chain([
             Axis::values(SMALL_TOKENS),
             Axis::token_axis(),
-            Axis::values(LARGE_TOKENS),
         ]),
         max_tokens_per_rank,
     )
@@ -829,7 +825,7 @@ mod tests {
         assert_eq!(points.last(), Some(&5888.0));
         assert!(points.iter().filter(|&&p| p >= 5760.0).count() == 1);
         assert_eq!(token_points(65536).last(), Some(&65536.0));
-        assert_eq!(token_points(1_000_000).last(), Some(&131072.0));
+        assert_eq!(token_points(1_000_000).last(), Some(&1_048_576.0));
         assert!(token_points(1_000_000).len() <= 500);
     }
 

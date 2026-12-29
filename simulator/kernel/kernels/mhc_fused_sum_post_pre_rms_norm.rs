@@ -10,7 +10,7 @@ use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, BackendGrid, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::mhc_fused_post_pre_rms_norm::{one_launch_grid, CUDA_ONE_LAUNCH};
-use crate::kernels::mhc_pre_rms_norm::{sweep_grid, MhcRmsNormKernelInput};
+use crate::kernels::mhc_pre_rms_norm::{infeasible_mask, sweep_grid, MhcRmsNormKernelInput};
 use crate::sweep::SweepGrid;
 use crate::{Dim, KernelConfig};
 
@@ -63,7 +63,16 @@ impl KernelSpec for MhcFusedSumPostPreRmsNormSpec {
 
     fn backend_grid(config: &Self::Config, backend: &'static str) -> Option<BackendGrid> {
         (backend == CUDA_ONE_LAUNCH)
-            .then(|| one_launch_grid(|grid| enumerate(config, grid, backend)))
+            .then(|| {
+                one_launch_grid(
+                    |grid| Self::infeasible_mask(config, grid),
+                    |grid| enumerate(config, grid, backend),
+                )
+            })
+    }
+
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        infeasible_mask(&config.hidden_size, config.hc_mult, config.hidden_dtype, grid)
     }
 
     fn enumerate(

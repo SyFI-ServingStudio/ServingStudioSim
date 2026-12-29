@@ -26,6 +26,19 @@ pub(crate) fn sweep_grid() -> SweepGrid {
     SweepGrid::new(vec![Axis::chain([Axis::pow2(0, 4), Axis::token_axis()])])
 }
 
+/// Cells too large to profile. The streams and one plain row, read or written,
+/// bound every launch of the family: a pre reads the `hc_mult` streams and
+/// writes a row, a post the reverse, and a fused post + pre does both.
+pub(crate) fn infeasible_mask(
+    hidden_size: &Dim,
+    hc_mult: u32,
+    dtype: DType,
+    grid: &SweepGrid,
+) -> Vec<bool> {
+    let row = hidden_size.get() * dtype.size_bytes();
+    grid.too_large_to_profile(|cell| cell[0] * f64::from(2 * (hc_mult + 1) * row))
+}
+
 pub(crate) fn enumerate(
     config: &MhcRmsNormKernelConfig,
     grid: &SweepGrid,
@@ -56,6 +69,10 @@ impl KernelSpec for MhcPreRmsNormSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        infeasible_mask(&config.hidden_size, config.hc_mult, config.hidden_dtype, grid)
     }
 
     fn enumerate(

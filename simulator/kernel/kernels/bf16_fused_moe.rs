@@ -76,6 +76,12 @@ impl KernelSpec for Bf16FusedMoeSpec {
         config.expert_demand.prepare().map(|_| ())
     }
 
+    /// TRT-LLM's batched GEMM runner refuses the launch at 524,288 tokens and runs
+    /// 262,144 (B200); where between them it stops was not located.
+    fn backend_runs(_config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        backend != "flashinfer_trtllm_sm100" || spec.uint("num_tokens") < 524_288
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,
@@ -235,7 +241,7 @@ mod tests {
 
         assert_eq!(bf16.axes(), nvfp4_axis.axes());
         assert_eq!(bf16.axes()[0].first(), Some(&1.0));
-        assert_eq!(bf16.axes()[0].last(), Some(&65536.0));
+        assert_eq!(bf16.axes()[0].last(), Some(&1_048_576.0));
         assert!(bf16.axes()[0].windows(2).all(|pair| pair[0] < pair[1]));
     }
 

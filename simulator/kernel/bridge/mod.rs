@@ -13,4 +13,6 @@ pub use core::{
 pub use error::{BuildError, PerfApiError};
 pub(crate) use payload::de_backends;
 pub use payload::intern_backend;
-pub use payload::{ArgsPayload, DType, DbMetadata, KernelKind, KernelMetrics, ProfilerVersion};
+pub use payload::{
+    ArgsPayload, DType, DbMetadata, INDEX_32BIT_ELEMENTS, KernelKind, KernelMetrics, ProfilerVersion,
+};

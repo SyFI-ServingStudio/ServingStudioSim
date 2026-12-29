@@ -224,13 +224,17 @@ pub trait KernelSpec: 'static {
     /// lack (a 16-bit row count, a minimum context). Default: every backend
     /// runs every cell.
     ///
-    /// A cell `backend` cannot run is never sent to the profiler for it. For an
-    /// input on the far side of such a cell the backend extrapolates from the
-    /// cells it runs (flagged `EXTRAPOLATED`, a `reach` lookup warning), and
-    /// best-of-N prefers a backend that reaches the input. Past the grid's own
-    /// edge, where the backend is unmeasured rather than unable, it answers as
-    /// [`Self::PAST_GRID`] says. A backend that runs no cell answers
-    /// `NO_COVERAGE`.
+    /// A cell `backend` cannot run is never sent to the profiler for it, and an
+    /// input it cannot run has no price: this is asked about the input's own
+    /// launch too, and the backend answers `NO_COVERAGE`, which aborts a run
+    /// unless another backend covers the input. An input it can run that lies
+    /// past its last runnable cell (100,000 rows under a limit of 131,071, with
+    /// points at 65,536 and 131,072) is extrapolated from the cells it runs
+    /// (flagged `EXTRAPOLATED`, a `reach` lookup warning), and best-of-N prefers
+    /// a backend that reaches it. A step the engine splits into launches the
+    /// kernel can run is [`OffGrid::Launches`], and each launch is asked about on
+    /// its own. Past the grid's own edge, where the backend is unmeasured rather
+    /// than unable, it answers as [`Self::PAST_GRID`] says.
     fn backend_runs(_config: &Self::Config, _backend: &'static str, _spec: &ArgsPayload) -> bool {
         true
     }
@@ -525,8 +529,7 @@ impl<S: KernelSpec> Kernel<S> {
             self.caches.best_of(|index, backend_cache| {
                 let mut beyond_backend = false;
                 let leaf = S::price(&self.config, input, &coords, &mut |point| {
-                    let point = self.coords_of(index, point);
-                    let (leaf, beyond) = self.eval_backend(index, backend_cache, input, &point);
+                    let (leaf, beyond) = self.eval_backend(index, backend_cache, input, point);
                     beyond_backend |= beyond;
                     leaf
                 });
@@ -567,19 +570,29 @@ impl<S: KernelSpec> Kernel<S> {
         self.lookup.get()
     }
 
-    /// One backend's answer and whether the input lies beyond the cells its
-    /// code can run ([`KernelSpec::backend_runs`]). There it answers from the
-    /// cells it runs ([`BackendCache::runnable`]), flagged `EXTRAPOLATED`;
-    /// only a backend that runs no cell answers a `MISS`.
+    /// One backend's answer at the kind's cache coordinates `kind_coords`, and
+    /// whether the input lies beyond the cells its code can run
+    /// ([`KernelSpec::backend_runs`]). There an input the code can run is
+    /// answered from the cells it runs ([`BackendCache::runnable`]), flagged
+    /// `EXTRAPOLATED`; one it cannot run is a `MISS`.
     fn eval_backend(
         &self,
         index: usize,
         backend_cache: &BackendCache,
         input: &S::Input,
-        coords: &Coords,
+        kind_coords: &Coords,
     ) -> (LeafMetrics, bool) {
+        let coords = &self.coords_of(index, kind_coords);
         if backend_cache.reaches(coords) {
             return (self.eval_reached(index, backend_cache, input, coords), false);
+        }
+        let backend = self.config.backends()[index];
+        let split = matches!(
+            S::PAST_GRID.answer(&self.config, input, backend),
+            OffGrid::Launches(_)
+        );
+        if !split && !runs_input(&Configured::<S>(&self.config), backend, kind_coords) {
+            return (LeafMetrics::MISS, true);
         }
         let Some((runnable, raised)) = backend_cache.runnable(coords) else {
             return (LeafMetrics::MISS, true);
@@ -606,8 +619,7 @@ impl<S: KernelSpec> Kernel<S> {
             OffGrid::Launches(launches) => {
                 let mut total = LeafMetrics::ZERO;
                 for launch in &launches {
-                    let launch_coords =
-                        self.coords_of(index, &S::cache_coords(&self.config, launch));
+                    let launch_coords = S::cache_coords(&self.config, launch);
                     total.add(self.eval_backend(index, backend_cache, launch, &launch_coords).0);
                 }
                 total
@@ -927,7 +939,9 @@ impl KernelCaches {
         let beyond_reach = !cache.reaches(coords);
         site.note(&site_coords, leaf.coverage, beyond_reach, || {
             let backend = spec.backends()[index];
-            let (policy, edge_ms) = if let Some((runnable, _)) =
+            let (policy, edge_ms) = if leaf.coverage.contains(CoverageFlags::NO_COVERAGE) {
+                ("none: no backend has a row it can price this input from, or runs it".to_string(), None)
+            } else if let Some((runnable, _)) =
                 cache.runnable(coords).filter(|_| beyond_reach)
             {
                 let runs = runnable
@@ -999,9 +1013,13 @@ impl KernelCaches {
 
     fn eval_cache_coords(&self, spec: &dyn ConfiguredSpec, coords: &Coords) -> LeafMetrics {
         self.best_of(|index, backend_cache| {
-            let coords = &self.coords_of(index, spec, coords);
+            let kind_coords = coords;
+            let coords = &self.coords_of(index, spec, kind_coords);
             if backend_cache.reaches(coords) {
                 return (backend_cache.eval(coords), false);
+            }
+            if !runs_input(spec, spec.backends()[index], kind_coords) {
+                return (LeafMetrics::MISS, true);
             }
             match backend_cache.runnable(coords) {
                 Some((runnable, raised)) => {
@@ -1228,6 +1246,15 @@ where
     let spec = Configured::<S>(&config);
     let backend = candidate(&spec, backend)?;
     args_of_cell(&spec, &S::cache_coords(&config, &input), backend)
+}
+
+/// Whether `backend`'s code can run the launch at the kind's cache coordinates
+/// `coords`, on a grid point or between them.
+fn runs_input(spec: &dyn ConfiguredSpec, backend: &'static str, coords: &Coords) -> bool {
+    let cell = SweepGrid::new(coords.as_slice().iter().map(|&x| vec![x]).collect());
+    spec.enumerate(&cell, backend)
+        .iter()
+        .all(|args| spec.backend_runs(backend, args))
 }
 
 fn args_of_cell(
@@ -1820,10 +1847,14 @@ mod tests {
 
         fn enumerate(
             _config: &Self::Config,
-            _grid: &SweepGrid,
+            grid: &SweepGrid,
             _backend: &'static str,
         ) -> Vec<ArgsPayload> {
-            Vec::new()
+            grid.expand(|coords| ArgsPayload::new().with("y", coords[1] as u32))
+        }
+
+        fn backend_runs(_config: &Self::Config, _backend: &'static str, spec: &ArgsPayload) -> bool {
+            spec.uint("y") >= 2
         }
     }
 
@@ -2125,6 +2156,15 @@ mod tests {
         assert!(!leaf.coverage.contains(CoverageFlags::NO_COVERAGE));
         assert!(leaf.coverage.contains(CoverageFlags::EXTRAPOLATED));
         assert_eq!(leaf.m.time_ms, 8.0, "the (2, 4) cell");
+    }
+
+    /// An input the code cannot run has no price: a real engine would fail or
+    /// compute garbage there, so the nearest cell it runs says nothing about it.
+    #[test]
+    fn an_input_the_backend_cannot_run_has_no_price() {
+        let kernel = kernel_of(vec![limited_backend(1.0)]);
+        let leaf = eval_at(&kernel, &Coords::new([2.0, 1.0]));
+        assert!(leaf.coverage.contains(CoverageFlags::NO_COVERAGE), "{:?}", leaf.coverage);
     }
 
     /// Beyond a backend's cut side, best-of-N takes a backend that reaches the

@@ -3,7 +3,7 @@
 //! front of the projection fuses into the same kernel and adds a full read of
 //! the gate rows, so it is a config field.
 
-use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
+use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind, INDEX_32BIT_ELEMENTS};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
@@ -41,6 +41,20 @@ impl KernelSpec for StaticFp8QuantSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    /// The rows, and the gate rows when gated, in; FP8 rows out.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(config.hidden_dim.get() * ((1 + u32::from(config.gated)) * config.dtype.size_bytes() + 1))
+        })
+    }
+
+    /// Past 2^32 elements `vllm_cuda`, and `vllm_inductor` with a gate, return
+    /// wrong rows (B200: 6912 and 6144 columns x 1,048,576); 2^32 itself is right.
+    fn backend_runs(config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        let wide_ok = backend == "vllm_inductor" && !config.gated;
+        wide_ok || spec.uint("num_tokens") * spec.uint("hidden_dim") <= INDEX_32BIT_ELEMENTS
     }
 
     fn enumerate(

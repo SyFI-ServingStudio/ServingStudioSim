@@ -118,6 +118,13 @@ impl KernelSpec for SingleGemmSpec {
         CacheKind::Cache1DLinear
     }
 
+    /// Activation in and bf16 product out.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(config.k.get() * config.dtype.size_bytes() + config.n.get() * 2)
+        })
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,
@@ -245,7 +252,7 @@ mod tests {
         let grid = SingleGemmSpec::sweep_grid(&cfg);
 
         assert_eq!(&grid.axes()[0][..6], &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0]);
-        assert_eq!(grid.axes()[0].len(), 68);
+        assert_eq!(grid.axes()[0].len(), 72);
     }
 
     fn mxfp8_cfg() -> SingleGemmKernelConfig {
@@ -311,7 +318,7 @@ mod tests {
     }
 
     /// DeepInfer's DeepGEMM MXFP8 linear has no tuning buckets and runs
-    /// prefill steps of up to 65536 rows per rank; capping it at the FlashInfer
+    /// prefill steps of far more than 8192 rows per rank; capping it at the FlashInfer
     /// bucket axis' 8192 would extrapolate every long prefill.
     #[test]
     fn deepgemm_mxfp8_axis_spans_prefill_rows_and_ignores_flashinfer_buckets() {
@@ -325,7 +332,7 @@ mod tests {
         });
         let deepgemm = SingleGemmSpec::sweep_grid(&cfg(vec!["deepgemm_mxfp8"]));
         assert_eq!(deepgemm.axes(), generic.axes());
-        assert_eq!(deepgemm.axes()[0].last(), Some(&65536.0));
+        assert_eq!(deepgemm.axes()[0].last(), Some(&1_048_576.0));
         let mixed = SingleGemmSpec::sweep_grid(&cfg(vec!["flashinfer_mxfp8", "deepgemm_mxfp8"]));
         assert_eq!(mixed.axes(), generic.axes());
         let flashinfer = SingleGemmSpec::sweep_grid(&cfg(vec![

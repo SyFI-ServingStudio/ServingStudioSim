@@ -71,6 +71,15 @@ impl KernelSpec for VllmMlaRopeSpec {
         CacheKind::Cache1DLinear
     }
 
+    /// Input plus output of a launch.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(2 * config.num_heads.get()
+                    * (config.qk_nope_head_dim.get() + config.rope_dim.get())
+                    * config.input_dtype.size_bytes())
+        })
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,

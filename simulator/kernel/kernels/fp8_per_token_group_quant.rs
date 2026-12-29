@@ -43,6 +43,13 @@ impl KernelSpec for Fp8PerTokenGroupQuantSpec {
         CacheKind::Cache1DLinear
     }
 
+    /// Input plus output of a launch.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| {
+            cell[0] * f64::from(config.hidden_size.get() * (config.input_dtype.size_bytes() + 1))
+        })
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,
