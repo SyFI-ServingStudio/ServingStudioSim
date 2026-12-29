@@ -354,6 +354,14 @@ mod tests {
             Nvfp4FusedMoeSpec::backend_runs(&config(), "cutedsl_routed_fused_fc1_fc2_sm100", &spec)
         };
         assert!(cute(32_768) && !cute(32_769));
+        // On the rows the demand gives the hottest expert, not on the token count.
+        let drawn = |backend, num_tokens: u32| {
+            let grid = SweepGrid::new(vec![vec![f64::from(num_tokens)]]);
+            let specs = Nvfp4FusedMoeSpec::enumerate(&config(), &grid, backend);
+            Nvfp4FusedMoeSpec::backend_runs(&config(), backend, &specs[0])
+        };
+        assert!(drawn("cutedsl_routed_fused_fc1_fc2_sm100", 4_096) && !drawn("cutedsl_routed_fused_fc1_fc2_sm100", 262_144));
+        assert!(drawn("flashinfer_trtllm_routed_sm100", 262_144));
     }
 
     #[test]

@@ -220,6 +220,14 @@ impl BackendCache {
         &self.bounds
     }
 
+    /// The first and last grid point of each axis that this backend's code runs; empty when it runs none.
+    pub(crate) fn runnable_bounds(&self) -> &[(f64, f64)] {
+        match &self.reach {
+            Some(reach) => reach.runnable.as_deref().map_or(&[], BackendCache::bounds),
+            None => &self.bounds,
+        }
+    }
+
     /// Whether `sweep` lies within every axis's profiled range.
     pub(crate) fn contains(&self, sweep: &[f64]) -> bool {
         sweep

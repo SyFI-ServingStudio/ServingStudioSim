@@ -978,8 +978,11 @@ impl KernelCaches {
         let beyond_reach = !cache.reaches(coords);
         site.note(&site_coords, leaf.coverage, beyond_reach, || {
             let backend = spec.backends()[index];
-            let (policy, edge_ms) = if leaf.coverage.contains(CoverageFlags::NO_COVERAGE) {
-                ("none: no backend has a row it can price this input from, or runs it".to_string(), None)
+            let runs = spec.backends().iter().any(|backend| runs_input(spec, backend, kind_coords));
+            let (policy, edge_ms) = if leaf.coverage.contains(CoverageFlags::NO_COVERAGE) && !runs {
+                (self.runnable_ranges(spec), None)
+            } else if leaf.coverage.contains(CoverageFlags::NO_COVERAGE) {
+                ("none: no backend has a row it can price this input from".to_string(), None)
             } else if let Some((runnable, _)) =
                 cache.runnable(coords).filter(|_| beyond_reach)
             {
@@ -1022,12 +1025,21 @@ impl KernelCaches {
             };
             FireContext {
                 backend,
-                runs: spec.backends().iter().any(|backend| runs_input(spec, backend, kind_coords)),
+                runs,
                 policy,
                 got_ms: leaf.m.time_ms,
                 edge_ms,
             }
         });
+    }
+
+    /// The grid points each candidate backend runs, for the error at an input none of them runs.
+    fn runnable_ranges(&self, spec: &dyn ConfiguredSpec) -> String {
+        let range = |(cache, name): (&BackendCache, &&'static str)| {
+            let bounds = cache.runnable_bounds().iter().map(|(lo, hi)| format!("[{lo}, {hi}]")).collect::<Vec<_>>();
+            format!("{name} runs grid points {}", if bounds.is_empty() { "nowhere".to_string() } else { bounds.join(" x ") })
+        };
+        self.backend_caches.iter().zip(spec.backends()).map(range).collect::<Vec<_>>().join("; ")
     }
 
     fn eval_coords(
@@ -2208,6 +2220,17 @@ mod tests {
         let kernel = kernel_of(vec![limited_backend(1.0)]);
         let leaf = eval_at(&kernel, &Coords::new([2.0, 1.0]));
         assert!(leaf.coverage.contains(CoverageFlags::NO_COVERAGE), "{:?}", leaf.coverage);
+        let ranges = kernel.caches.runnable_ranges(&Configured::<DefaultCoordsSpec>(&kernel.config));
+        assert_eq!(ranges, "test runs grid points [1, 2] x [4, 8]", "the error names the limit");
+    }
+
+    /// Another listed backend that runs the input answers it, however slow.
+    #[test]
+    fn an_input_one_backend_cannot_run_goes_to_another() {
+        let grid = SweepGrid::new(vec![vec![1.0, 2.0], vec![1.0, 4.0, 8.0]]);
+        let (other, _) = BackendCache::fit(CacheKind::Cache2DLinear(Extrapolation::Product), &grid, &vec![metrics(100.0); 6]);
+        let leaf = eval_at(&kernel_of(vec![limited_backend(1.0), other]), &Coords::new([2.0, 1.0]));
+        assert_eq!((leaf.backend_index, leaf.m.time_ms, leaf.coverage), (1, 100.0, CoverageFlags::EMPTY));
     }
 
     /// Beyond a backend's cut side, best-of-N takes a backend that reaches the

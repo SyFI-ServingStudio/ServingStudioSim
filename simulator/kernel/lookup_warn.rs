@@ -231,8 +231,8 @@ impl LookupSite {
             } else {
                 format!(
                     "no listed backend can run ({at}), priced 0 ms (grid {grid}): the size is past \
-                     the kernel's own limit, no row is missing; list a `{}` backend that runs it",
-                    info.profile_kind
+                     the kernel's own limit, no row is missing ({}); list a `{}` backend that runs it",
+                    ctx.policy, info.profile_kind
                 )
             };
             (LookupKind::NoCoverage, format!("{head}: {remedy}"))
