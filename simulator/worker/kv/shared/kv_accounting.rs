@@ -246,6 +246,7 @@ pub type SharedKvAccounting = Arc<KvAccounting>;
 
 impl KvAccounting {
     /// Plain token accounting: one unit per token, `capacity_tokens` of them.
+    #[cfg(test)]
     pub fn tokens_for_test(capacity_tokens: u64) -> SharedKvAccounting {
         let layout = KvCacheLayout::new().with_part(contract::kv_layout::KvCachePart::per_token(
             "kv",

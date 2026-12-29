@@ -7,15 +7,12 @@
 //! message/event traits; it does not see the components.
 
 pub(crate) mod admission;
-pub mod cache;
 pub mod config;
 pub mod cost_buffers;
 pub(crate) mod execution;
 pub mod gpu_cluster;
 pub mod iter_worker;
 pub(crate) mod kv;
-pub mod runtime;
-pub mod schedule;
 pub(crate) mod shared;
 pub mod types;
 pub(crate) mod workers;
