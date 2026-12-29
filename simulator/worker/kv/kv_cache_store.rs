@@ -875,7 +875,9 @@ impl KvCacheStore {
         partition: PartitionId,
         now: Time,
     ) -> Option<HandBack> {
-        let round = self.release_retaining_round(request, partition, now)?;
+        let released = self.release_round(request, partition)?;
+        let reason = PrefixCacheRetentionReason::RequestComplete;
+        let round = self.retain_round(request, partition, released, now, reason);
         Some(HandBack {
             request,
             session_id: round.session_id,
@@ -980,6 +982,14 @@ struct FinishedRound {
     prompt_end: u64,
     tokens: u64,
     shared: u64,
+}
+
+/// What a released session request leaves: its round, and what its admission
+/// took from the session's entry, which goes back with its context.
+struct ReleasedRound {
+    round: FinishedRound,
+    carried: Carried,
+    return_metadata: Option<PrefixCacheReturnMetadata>,
 }
 
 /// What the layer-wise AFD attention pipeline reads.
@@ -1491,52 +1501,48 @@ impl KvCacheStore {
         partition: PartitionId,
         now: Time,
     ) {
-        if let Some(round) = self.release_retaining_round(request, partition, now) {
+        if let Some(released) = self.release_round(request, partition) {
+            let reason = PrefixCacheRetentionReason::RequestComplete;
+            let round = self.retain_round(request, partition, released, now, reason);
             self.store_round(partition, request, round, now);
         }
     }
 
-    /// Release `request`, retaining a session request's context in HBM;
-    /// returns its round for the host tiers.
-    fn release_retaining_round(
+    /// Release `request`; what a session request leaves is for
+    /// [`Self::retain_round`].
+    fn release_round(
         &mut self,
         request: RequestId,
         partition: PartitionId,
-        now: Time,
-    ) -> Option<FinishedRound> {
-        let resolved_prefill = self.ledger.prefill_context(request);
-        let prompt_tokens =
-            resolved_prefill.map_or(0, |value| u64::from(value.post_prefill_context_tokens()));
-        let retained_tokens = self.partitions[partition as usize]
-            .decode_current_kv(request)
-            .unwrap_or(prompt_tokens);
-        let session_id = resolved_prefill.and_then(ResolvedPrefillContext::session_id);
-        let shared_tokens =
-            resolved_prefill.map_or(0, |value| u64::from(value.own_prefix_tokens()));
-        let cache_return_metadata =
-            resolved_prefill.and_then(ResolvedPrefillContext::cache_return_metadata);
-        let carried = session_id
-            .map(|session_id| self.prefix_caches[partition as usize].take_carried(session_id))
-            .unwrap_or_default();
+    ) -> Option<ReleasedRound> {
+        let context = self.ledger.prefill_context(request);
+        let decoded = self.partitions[partition as usize].decode_current_kv(request);
+        let released = self.take_round(partition, context, decoded);
         self.release(request, partition);
-        let session_id = session_id?;
-        self.retain_prefix(
-            request,
-            partition,
-            session_id,
-            prompt_tokens,
-            retained_tokens,
-            shared_tokens,
-            carried,
-            cache_return_metadata,
-            now,
-            PrefixCacheRetentionReason::RequestComplete,
-        );
-        Some(FinishedRound {
-            session_id,
-            prompt_end: prompt_tokens,
-            tokens: retained_tokens,
-            shared: shared_tokens,
+        released
+    }
+
+    /// The round of a request admitted with `context` that leaves `tokens` of
+    /// context (`None`: its prompt's), with the states it carried; `None` for
+    /// a standalone request.
+    fn take_round(
+        &mut self,
+        partition: PartitionId,
+        context: Option<ResolvedPrefillContext>,
+        tokens: Option<u64>,
+    ) -> Option<ReleasedRound> {
+        let context = context?;
+        let session_id = context.session_id()?;
+        let prompt_end = u64::from(context.post_prefill_context_tokens());
+        Some(ReleasedRound {
+            round: FinishedRound {
+                session_id,
+                prompt_end,
+                tokens: tokens.unwrap_or(prompt_end),
+                shared: u64::from(context.own_prefix_tokens()),
+            },
+            carried: self.prefix_caches[partition as usize].take_carried(session_id),
+            return_metadata: context.cache_return_metadata(),
         })
     }
 
@@ -1607,40 +1613,11 @@ impl KvCacheStore {
         let Some((partition, kv_tokens)) = self.ledger.take_held(request) else {
             return;
         };
-        let resolved_prefill = self.ledger.take_prefill_context(request);
-        let session_id = resolved_prefill.and_then(ResolvedPrefillContext::session_id);
-        let cache_return_metadata =
-            resolved_prefill.and_then(ResolvedPrefillContext::cache_return_metadata);
-        let prompt_tokens = resolved_prefill.map_or(kv_tokens, |value| {
-            u64::from(value.post_prefill_context_tokens())
-        });
-        let shared_tokens =
-            resolved_prefill.map_or(0, |value| u64::from(value.own_prefix_tokens()));
-        if let Some(session_id) = session_id {
-            let carried = self.prefix_caches[partition as usize].take_carried(session_id);
-            self.retain_prefix(
-                request,
-                partition,
-                session_id,
-                prompt_tokens,
-                kv_tokens,
-                shared_tokens,
-                carried,
-                cache_return_metadata,
-                now,
-                PrefixCacheRetentionReason::HandoffComplete,
-            );
-            self.store_round(
-                partition,
-                request,
-                FinishedRound {
-                    session_id,
-                    prompt_end: prompt_tokens,
-                    tokens: kv_tokens,
-                    shared: shared_tokens,
-                },
-                now,
-            );
+        let context = self.ledger.take_prefill_context(request);
+        if let Some(released) = self.take_round(partition, context, Some(kv_tokens)) {
+            let reason = PrefixCacheRetentionReason::HandoffComplete;
+            let round = self.retain_round(request, partition, released, now, reason);
+            self.store_round(partition, request, round, now);
         }
         // A pull acknowledgement can be the prefill worker's final activity.
         // Submit here so `kv_snapshot` observes both the held-KV release and any
@@ -1978,39 +1955,37 @@ impl KvCacheStore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn retain_prefix(
+    /// Retain what a released request left in HBM, in the room active KV
+    /// leaves; returns the round, for the host tiers.
+    fn retain_round(
         &mut self,
         request: RequestId,
         partition: PartitionId,
-        session_id: u32,
-        prompt_tokens: u64,
-        tokens: u64,
-        shared_tokens: u64,
-        carried: Carried,
-        cache_return_metadata: Option<PrefixCacheReturnMetadata>,
+        released: ReleasedRound,
         now: Time,
-        retain_reason: PrefixCacheRetentionReason,
-    ) {
+        reason: PrefixCacheRetentionReason,
+    ) -> FinishedRound {
+        let round = released.round;
         let physical_limit = self.prefix_cache_physical_limit(partition);
         let insert_result = self.prefix_caches[partition as usize].insert_sharing(
-            session_id,
-            prompt_tokens,
-            tokens,
-            shared_tokens,
-            carried,
+            round.session_id,
+            round.prompt_end,
+            round.tokens,
+            round.shared,
+            released.carried,
             physical_limit,
-            cache_return_metadata,
+            released.return_metadata,
         );
         self.record_retention(
             request,
             partition,
-            session_id,
-            tokens,
+            round.session_id,
+            round.tokens,
             insert_result,
             now,
-            retain_reason,
+            reason,
         );
+        round
     }
 }
 
@@ -2216,19 +2191,28 @@ mod tests {
         assert_eq!(plan.hit_tokens, 300);
     }
 
+    /// What a session's first request leaves, ending at its prompt.
+    fn released(session_id: u32, tokens: u64) -> ReleasedRound {
+        ReleasedRound {
+            round: FinishedRound {
+                session_id,
+                prompt_end: tokens,
+                tokens,
+                shared: 0,
+            },
+            carried: Carried::default(),
+            return_metadata: None,
+        }
+    }
+
     #[test]
     fn a_victim_tier_receives_what_hbm_evicts_or_cannot_keep() {
         let mut kv_store = tiered_store(100, &[("dram", 1.0, 1.0, TierWrites::Evictions)]);
         let retain = |kv_store: &mut KvCacheStore, session_id: u32, tokens: u64| {
-            kv_store.retain_prefix(
+            kv_store.retain_round(
                 RequestId(session_id),
                 0,
-                session_id,
-                tokens,
-                tokens,
-                0,
-                Carried::default(),
-                None,
+                released(session_id, tokens),
                 Time::ZERO,
                 PrefixCacheRetentionReason::RequestComplete,
             );
@@ -3845,15 +3829,10 @@ mod tests {
             None,
         );
         // HBM keeps only the first 1,000 tokens of session 1's 3,000.
-        kv_store.retain_prefix(
+        kv_store.retain_round(
             RequestId(1),
             0,
-            1,
-            3_000,
-            3_000,
-            0,
-            Carried::default(),
-            None,
+            released(1, 3_000),
             Time::ZERO,
             PrefixCacheRetentionReason::RequestComplete,
         );
