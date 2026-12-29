@@ -280,6 +280,17 @@ fn mixed_and_decode_steps_pass_the_input_check() {
     assert_eq!(rows, [2080, 5, 1, 1]);
 }
 
+/// vLLM splits the MXFP4 experts' rows past (65535 − 384) · 8 / 6 = 86,868 into calls of that many.
+#[test]
+fn the_experts_launch_again_past_the_engines_row_limit() {
+    for (rows_per_rank, launches, first) in [(21_717, 1, 86_868), (21_718, 2, 86_868), (50_000, 3, 86_868)] {
+        let (_, run) = launched_step(data(false, None, EngramFetch::Uva), vec![group(&[(0, rows_per_rank)], &[]); 4]);
+        let experts: Vec<_> = run.iter().filter(|launch| launch.name == "v41.ffn.routed.experts").collect();
+        assert_eq!(experts.iter().map(|launch| launch.count).sum::<u64>(), launches * 40, "{rows_per_rank} rows per rank");
+        assert!(experts.iter().all(|launch| launch.input["num_tokens"] == first), "{rows_per_rank} rows per rank");
+    }
+}
+
 #[test]
 fn an_empty_step_passes_only_for_a_back_batching_caller() {
     // The stash's knee probe prices `probe(∅)`: no front, no back entries.

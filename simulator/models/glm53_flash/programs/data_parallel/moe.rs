@@ -224,7 +224,7 @@ impl ExpertParallelMoeBlock {
                 op::transpose_block_scale(SCALE_TRANSPOSE_CALL, gathered, group_size);
             }
             op::gathered_fused_moe(&format!("moe.routed_rank{rank}.fused_moe"), gathered, activation_dtype, group_size,
-                &gathered_routing, self.experts[rank as usize], &self.routing, rank)
+                &gathered_routing, self.experts[rank as usize], &self.routing, rank, None)
         });
         let routed_outputs = op::moe_ep_reduce_scatter("moe.combine_reduce_scatter", &partial_outputs, RowCountSource::PaddedTokens, &self.group);
         dsl::wait(shared_done);

@@ -111,6 +111,15 @@ pub(crate) const ELEMENTWISE_BACKENDS: &[&str] = &["triton"];
 
 pub(crate) const MOE_BACKENDS: &[&str] = &["flashinfer_trtllm_sm100_mxfp4"];
 
+/// The most rows vLLM hands one launch of the MXFP4 experts (`layers/fused_moe/experts/trtllm_mxfp4_moe.py`,
+/// `TrtLlmMxfp4ExpertsModularBase._max_supported_tokens`): with more, the expert GEMM's grid could pass CUDA's 65535. Only these
+/// experts split; vLLM's FP8, NVFP4 and bf16 TRT-LLM experts and the MXFP4 ones that route inside the call always launch once.
+pub(crate) fn moe_rows_per_launch(top_k: u32, num_experts: u32) -> u32 {
+    const MAX_GRID_Y: u32 = 65535;
+    const MIN_TILE_ROWS: u32 = 8;
+    ((MAX_GRID_Y - num_experts) * MIN_TILE_ROWS / top_k).clamp(1, 300_000)
+}
+
 pub(crate) const ENGRAM_LOOKUP_BACKENDS: &[&str] = &["vllm_triton"];
 
 pub(crate) const LM_HEAD_BACKENDS: &[&str] = &["torch_linear"];

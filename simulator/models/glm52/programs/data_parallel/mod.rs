@@ -204,7 +204,7 @@ impl Glm52DataParallel {
         let (gathered, gathered_weights, gathered_ids) = op::moe_ep_quantized_all_gather("moe.dispatch", &quantized, &weights, &ids, &self.group);
         // EP ranks are ordered by load; each is priced on all the gathered rows.
         let partial = dsl::per_rank(self.rank_count(), |rank| {
-            op::gathered_fused_moe("moe.routed_experts", gathered, DType::Bf16, NVFP4_GROUP, &[gathered_weights, gathered_ids], moe.experts[rank as usize], &moe.routing, rank)
+            op::gathered_fused_moe("moe.routed_experts", gathered, DType::Bf16, NVFP4_GROUP, &[gathered_weights, gathered_ids], moe.experts[rank as usize], &moe.routing, rank, None)
         });
         let routed = op::moe_ep_reduce_scatter("moe.combine", &partial, RowCountSource::PaddedTokens, &self.group);
         dsl::wait(shared_done);

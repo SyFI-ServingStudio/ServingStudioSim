@@ -138,7 +138,7 @@ impl LatentMoeBlock {
                         &from_every_rank(dsl::part(selected, "weights")), &from_every_rank(dsl::part(selected, "ids")), group);
                     let partial_outputs = dsl::per_rank(rank_count, |rank| {
                         op::gathered_fused_moe(&format!("moe.routed_rank{rank}"), gathered, latent.dtype(), NVFP4_GROUP, &[weights, ids],
-                            self.experts[rank as usize], &self.routing, rank)
+                            self.experts[rank as usize], &self.routing, rank, None)
                     });
                     op::moe_ep_reduce_scatter("moe.ep_reduce_scatter", &partial_outputs, RowCountSource::PaddedTokens, group)[0]
                 })

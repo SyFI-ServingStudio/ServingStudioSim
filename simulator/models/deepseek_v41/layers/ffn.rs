@@ -13,7 +13,7 @@ use language::dsl::{self, AsyncStream, Tensor};
 use op::{self, ExpertGroup, ExpertParallelGroup, ExpertRouting, ExpertWeights, FusedSharedExperts, GemmOutput, MegaMoeRankInputs, MhcBoundary};
 use crate::layers::attention::{Geometry, ResidualStream, SublayerInput, beside, MHC_STREAM, ROWS, SERIAL};
 use crate::rules::batch::{has_rows, RUNS};
-use crate::rules::vllm::SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD;
+use crate::rules::vllm::{moe_rows_per_launch, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD};
 
 
 const SHARED_EXPERTS_STREAM: AsyncStream = AsyncStream::new("shared_experts");
@@ -138,7 +138,9 @@ impl MoeBlock {
     fn busiest_experts(&self, quantized: Tensor, selected: [Tensor; 2], demand: &ExpertDemand) -> Tensor {
         let scheduled = |value: Tensor| dsl::view_with_rows(value, RowCountSource::Tokens, "ffn.routed.scheduled");
         dsl::when(&has_rows(RowCountSource::Tokens), || {
-            op::gathered_fused_moe("ffn.routed.experts", scheduled(quantized), DType::Bf16, MX_GROUP, &selected.map(scheduled), self.experts, &self.routing(demand), 0)
+            let model = &self.geometry.model;
+            op::gathered_fused_moe("ffn.routed.experts", scheduled(quantized), DType::Bf16, MX_GROUP, &selected.map(scheduled), self.experts, &self.routing(demand), 0,
+                Some(moe_rows_per_launch(model.top_k, model.num_experts)))
         })
     }
 

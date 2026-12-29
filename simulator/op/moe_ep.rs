@@ -17,15 +17,15 @@ use kernel::kernels::{
     MoeEpReduceScatterKernelConfig, Nvfp4FusedMoeKernelConfig, Nvfp4FusedMoeKernelInput,
 };
 use kernel::kernels::{ElementwiseSpec, MoeEpAllGatherSpec, MoeEpQuantizedAllGatherSpec, Nvfp4FusedMoeSpec};
-use kernel::Dim;
+use kernel::kernels::Nvfp4FusedMoeKernel;
+use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use crate::tensor_parallel::{RowReduceScatterOpDescription, RowsPerRank};
 use language::math::OpMath;
 use crate::quant::record_scale;
 use crate::moe::trtllm_moe_workspace;
-use crate::{ExpertRouting, ExpertWeights, SingleKernelOp};
-use crate::OperandNames;
+use crate::{sum_launches, BuiltOp, ExpertRouting, ExpertWeights, OpDescription, OpLaunches, OperandNames, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceQuery};
 
 /// Ranks that hold different rows (EP's DP ranks, or TP ranks that split the residual stream by row): rank count, fabric, and the
@@ -217,9 +217,13 @@ pub fn moe_ep_reduce_scatter(name: &str, partial_outputs: &[Tensor], rank_row_co
 /// routing: router logits [GatheredTokens, experts] for FP8 (the kernel routes), or the selected top-k weights and IDs, each
 /// [GatheredTokens, top_k], for NVFP4 (the `*_routed_*` backends, which take finished routing). Output [GatheredTokens, hidden].
 ///
+/// max_rows_per_launch is the engine's rule: more rows run as several launches one after another, each of that many rows and the last
+/// of the rest; None when the engine always launches once.
+///
 /// The same L1 kind as [`fused_moe`](crate::fused_moe), but on gathered rows and with an explicit input_dtype.
+#[allow(clippy::too_many_arguments)]
 pub fn gathered_fused_moe(name: &str, quantized: Tensor, activation_dtype: DType, group_size: u32, routing_inputs: &[Tensor],
-    weights: ExpertWeights, routing: &ExpertRouting, rank_by_load: u32) -> Tensor {
+    weights: ExpertWeights, routing: &ExpertRouting, rank_by_load: u32, max_rows_per_launch: Option<u32>) -> Tensor {
     let quantized_info = dsl::tensor_info(quantized);
     // When only some gathered rows are really routed (padding rows have ID −1), the caller switches to that row count with
     // `dsl::view_with_rows`.
@@ -261,6 +265,7 @@ pub fn gathered_fused_moe(name: &str, quantized: Tensor, activation_dtype: DType
             folded_rank_position: rank_by_load,
         },
         row_count_source,
+        max_rows_per_launch,
     };
     let output = NewOutput {
         name: format!("{name}.output"),
@@ -273,24 +278,55 @@ pub fn gathered_fused_moe(name: &str, quantized: Tensor, activation_dtype: DType
     dsl::record_op_with_math(name, Box::new(op_description), routing.math(), reads, vec![output], vec![])[0]
 }
 
-#[derive(Clone, Debug)]
 struct GatheredFusedMoe {
     config: Nvfp4FusedMoeKernelConfig,
     row_count_source: RowCountSource,
+    max_rows_per_launch: Option<u32>,
 }
 
-impl SingleKernelOp for GatheredFusedMoe {
-    type Spec = Nvfp4FusedMoeSpec;
-
-    fn config(&self) -> &Nvfp4FusedMoeKernelConfig {
-        &self.config
+impl OpDescription for GatheredFusedMoe {
+    fn fold_key(&self) -> String {
+        format!("gathered_fused_moe {:?} row_count_source={:?} per_launch={:?}", self.config, self.row_count_source, self.max_rows_per_launch)
     }
-    fn input(&self, batch: &IterationBatch) -> Nvfp4FusedMoeKernelInput {
-        Nvfp4FusedMoeKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
+    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
+        let mut config = self.config.clone();
+        config.backends = backend_defaults.backends_for::<Nvfp4FusedMoeSpec>(call_name, config.compute_dtype())?;
+        let kernel = Nvfp4FusedMoeKernel::build(name.clone(), config, bridge)?;
+        Ok(Box::new(BuiltGatheredFusedMoe { name, kernel, row_count_source: self.row_count_source, max_rows_per_launch: self.max_rows_per_launch }))
+    }
+}
+
+struct BuiltGatheredFusedMoe {
+    name: String,
+    kernel: Nvfp4FusedMoeKernel,
+    row_count_source: RowCountSource,
+    max_rows_per_launch: Option<u32>,
+}
+
+impl BuiltGatheredFusedMoe {
+    fn launches(&self, batch: &IterationBatch) -> impl Iterator<Item = Nvfp4FusedMoeKernelInput> {
+        let rows = batch.resolve_row_count(self.row_count_source);
+        let limit = self.max_rows_per_launch.unwrap_or(rows).max(1);
+        (0..rows.div_ceil(limit).max(1)).map(move |index| Nvfp4FusedMoeKernelInput { num_tokens: limit.min(rows - index * limit) })
+    }
+}
+
+impl BuiltOp for BuiltGatheredFusedMoe {
+    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
+        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    }
+    /// The Input records the rows before splitting.
+    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+        let metrics = if active { sum_launches(&self.kernel, self.launches(batch)) } else { LeafMetrics::ZERO };
+        evaluator.push(metrics, || Nvfp4FusedMoeKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }.into());
+    }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of(self.launches(batch)))
     }
     /// See [`trtllm_moe_workspace`].
     fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
-        trtllm_moe_workspace(&self.config, query, query.batch.resolve_row_count(self.row_count_source))
+        let largest = self.launches(query.batch).next().expect("at least one launch");
+        trtllm_moe_workspace(&self.kernel.config, query, largest.num_tokens)
     }
 }
 
