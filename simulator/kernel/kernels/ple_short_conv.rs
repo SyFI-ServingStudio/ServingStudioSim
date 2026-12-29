@@ -55,16 +55,14 @@ impl KernelSpec for PleShortConvSpec {
     const KIND: KernelKind = "ple_short_conv";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(MODES.contains(&config.mode.as_str()), "mode must be one of {MODES:?}, got {}", config.mode);
+        // With one tap the conv keeps no state, and the timed call reads and writes one.
+        anyhow::ensure!(config.kernel_size >= 2, "ple_short_conv needs kernel_size >= 2, got {}", config.kernel_size);
+        Ok(())
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        assert!(
-            MODES.contains(&config.mode.as_str()),
-            "mode must be one of {MODES:?}, got {}",
-            config.mode
-        );
-        assert!(
-            config.kernel_size >= 2,
-            "ple_short_conv needs kernel_size >= 2"
-        );
         let batch = || {
             Axis::values([
                 1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 1024,
@@ -166,8 +164,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "mode")]
     fn rejects_unknown_mode() {
-        PleShortConvSpec::sweep_grid(&config("mixed"));
+        let error = PleShortConvSpec::validate_config(&config("mixed")).unwrap_err();
+        assert!(error.to_string().contains("mode"), "{error}");
     }
 }

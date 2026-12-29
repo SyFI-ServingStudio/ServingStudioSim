@@ -155,6 +155,18 @@ pub trait SweepCoords {
         Self: Sized;
 }
 
+/// Most bytes one grid cell may make the profiler allocate for the tensor that
+/// grows with both axes (32 GiB). A cell past it is not measured: the kernel's
+/// `infeasible_mask` drops it and the cache answers from the cells around it.
+///
+/// It is a budget, not the memory of a card: it leaves room for what a runner
+/// holds beside that tensor. No record says why it is 32 and not another value.
+/// The masks need some bound, because at a 1,048,576-token context the far
+/// corner of a `queries x context` grid of fp32 scores asks for 256 GiB.
+/// It decides which rows a grid requires: raising it asks every config of the
+/// kernels that use it for new rows.
+pub const MAX_PROFILE_ALLOCATION_BYTES: f64 = 32.0 * 1024.0 * 1024.0 * 1024.0;
+
 /// Axis builders. Use named domain presets (`Axis::token_axis()`) for curves
 /// shared across kernels; compose primitives (`pow2 / arithmetic / values /
 /// chain`) for custom shapes; pass raw `Vec<f64>` to `SweepGrid::new` for the

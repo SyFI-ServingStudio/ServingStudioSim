@@ -12,7 +12,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
-use crate::sweep::{Axis, SweepGrid};
+use crate::sweep::{Axis, SweepGrid, MAX_PROFILE_ALLOCATION_BYTES};
 use crate::{Dim, KernelConfig, SweepCoords};
 
 /// Requests per decode step on one rank; 148 is B200's SM count.
@@ -24,10 +24,6 @@ pub(crate) const DECODE_BATCH_POINTS: [u32; 13] =
 const SPARSE_CONTEXT_POINTS: [u32; 12] = [
     8, 64, 512, 2048, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576,
 ];
-
-/// Largest single profiling allocation (the scattered paged cache), as
-/// `dsa_paged_mqa_logits_decode`.
-const MAX_PROFILE_ALLOCATION_BYTES: f64 = 32.0 * 1024.0 * 1024.0 * 1024.0;
 
 /// The context axis up to the first point at or past `max_context_len`.
 pub(crate) fn sparse_context_points(max_context_len: u32) -> Vec<f64> {

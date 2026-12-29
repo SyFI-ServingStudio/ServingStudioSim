@@ -156,6 +156,20 @@ input past the profiled grid, and what that rests on.
 
 A missing grid point is never a reason to reject a shape the production kernel runs.
 
+### Limits
+
+Every limit in `kernels/` is one of three kinds, and its message or comment says
+which and names the source:
+
+| Kind | Where it is written | What happens past it |
+| --- | --- | --- |
+| The real kernel does not support it (kernel source, or the runner that checks for it) | config: `validate_config`. One backend's shape bound: `backend_runs`. A shape no launch has: `infeasible_mask` | a config returns `BuildError::InvalidConfig`; a shape is never profiled |
+| It was not measured | config: `validate_config`, worded "measured at". Shape: the last point of a `sweep_grid` axis | a config returns the same error; a shape is priced as `PAST_GRID` says |
+| The measurement does not fit | `infeasible_mask`, against `sweep::MAX_PROFILE_ALLOCATION_BYTES` or a constant that says why it differs | the cell is not profiled and the cache answers from the cells around it |
+
+A config check never panics. What still asserts in a kernel file is an invariant
+of the file's own code or a run-time `Input` an op built wrongly.
+
 Three optional `KernelSpec` hooks (default no-ops, but load-bearing when needed):
 
 - **`profile_kind()`** — the profiler facade / `profile.db` table the specs are

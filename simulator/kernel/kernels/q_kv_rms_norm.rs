@@ -31,15 +31,16 @@ impl KernelSpec for QKvRmsNormSpec {
     const KIND: KernelKind = "q_kv_rms_norm";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
-    fn sweep_grid(config: &Self::Config) -> SweepGrid {
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         // vLLM's fused_q_kv_rmsnorm turns the row widths into constexpr block
         // sizes, so any widths launch; eps is a runtime scalar.
-        assert!(config.q_dim.get() > 0 && config.kv_dim.get() > 0);
+        anyhow::ensure!(config.q_dim.get() > 0 && config.kv_dim.get() > 0, "q_dim and kv_dim must be positive");
         let eps = f64::from_bits(config.rms_eps_bits);
-        assert!(
-            eps.is_finite() && eps > 0.0,
-            "rms_eps must be positive and finite, got {eps}"
-        );
+        anyhow::ensure!(eps.is_finite() && eps > 0.0, "rms_eps must be positive and finite, got {eps}");
+        Ok(())
+    }
+
+    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         let mut tokens = Axis::chain([Axis::pow2(0, 4), Axis::token_axis()]);
         tokens.sort_by(f64::total_cmp);
         tokens.dedup();

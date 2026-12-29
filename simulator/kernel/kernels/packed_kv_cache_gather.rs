@@ -136,19 +136,30 @@ impl KernelSpec for PackedKvCacheGatherSpec {
     const KIND: KernelKind = "packed_kv_cache_gather";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
-    fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        assert!(matches!(config.block_size, 2 | 64));
-        assert!(config.max_gather_rows + config.offset <= config.workspace_rows);
-        let covered_rows = config.block_table_width * config.block_size;
-        match config.mode {
-            PackedKvCacheGatherMode::Full => {
-                assert!(config.max_gather_rows <= covered_rows);
-            }
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // Not a kernel limit: the kernel compiles per page size. 64 and 2 are vLLM's pages of 4:1 and 128:1 layers.
+        anyhow::ensure!(matches!(config.block_size, 2 | 64), "block_size is measured at 2 and 64 rows only, got {}", config.block_size);
+        let (gathered, offset) = (u64::from(config.max_gather_rows), u64::from(config.offset));
+        anyhow::ensure!(
+            gathered + offset <= u64::from(config.workspace_rows),
+            "workspace_rows {} does not hold {gathered} gathered rows after offset {offset}",
+            config.workspace_rows
+        );
+        // The rows a request's block table reaches, and those the gather reads up to.
+        let covered = u64::from(config.block_table_width) * u64::from(config.block_size);
+        let read = match config.mode {
+            PackedKvCacheGatherMode::Full => gathered,
             PackedKvCacheGatherMode::Suffix => {
-                assert!(config.max_gather_rows <= config.suffix_sequence_len);
-                assert!(config.suffix_sequence_len <= covered_rows);
+                let sequence = u64::from(config.suffix_sequence_len);
+                anyhow::ensure!(gathered <= sequence, "a suffix of {gathered} rows is longer than its {sequence}-row sequence");
+                sequence
             }
-        }
+        };
+        anyhow::ensure!(read <= covered, "{} blocks of {} rows do not cover {read} rows", config.block_table_width, config.block_size);
+        Ok(())
+    }
+
+    fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![
             Axis::values([1, 2, 3, 4]),
             selected_axis(config.max_gather_rows),

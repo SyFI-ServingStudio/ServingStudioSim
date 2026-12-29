@@ -52,40 +52,33 @@ pub struct MoeSinkGateSelectKernelInput {
 
 pub struct MoeSinkGateSelectSpec;
 
-fn validate_config(config: &MoeSinkGateSelectKernelConfig) {
-    assert!(
-        config.top_k >= 1 && config.top_k <= config.num_routed_experts,
-        "top_k must be in [1, num_routed_experts], got {}/{}",
-        config.top_k,
-        config.num_routed_experts
-    );
-    // The kernel spans the selected set with tl.arange(0, K + S).
-    assert!(
-        (config.top_k + config.num_shared_experts).is_power_of_two(),
-        "top_k + num_shared_experts must be a power of two, got {}",
-        config.top_k + config.num_shared_experts
-    );
-    assert!(
-        config.logits_row_stride >= config.num_routed_experts + config.num_shared_experts,
-        "logits_row_stride {} does not cover the routed and sink columns",
-        config.logits_row_stride
-    );
-    // inkling_gate_select asserts fp32 logits.
-    assert_eq!(
-        config.logits_dtype,
-        DType::Fp32,
-        "gate select needs fp32 logits"
-    );
-}
-
 impl KernelSpec for MoeSinkGateSelectSpec {
     type Config = MoeSinkGateSelectKernelConfig;
     type Input = MoeSinkGateSelectKernelInput;
     const KIND: KernelKind = "moe_sink_gate_select";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
-    fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        validate_config(config);
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            config.top_k >= 1 && config.top_k <= config.num_routed_experts,
+            "top_k must be in [1, num_routed_experts], got {}/{}",
+            config.top_k,
+            config.num_routed_experts
+        );
+        // The kernel spans the selected set with tl.arange(0, K + S).
+        let selected = u64::from(config.top_k) + u64::from(config.num_shared_experts);
+        anyhow::ensure!(selected.is_power_of_two(), "top_k + num_shared_experts must be a power of two, got {selected}");
+        anyhow::ensure!(
+            u64::from(config.logits_row_stride) >= u64::from(config.num_routed_experts) + u64::from(config.num_shared_experts),
+            "logits_row_stride {} does not cover the routed and sink columns",
+            config.logits_row_stride
+        );
+        // inkling_gate_select asserts fp32 logits.
+        anyhow::ensure!(config.logits_dtype == DType::Fp32, "gate select needs fp32 logits, not {}", config.logits_dtype.as_str());
+        Ok(())
+    }
+
+    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::chain([
             Axis::values([1, 2, 4]),
             Axis::arithmetic(8, 256, 8),
@@ -186,10 +179,10 @@ mod tests {
     /// The kernel cannot compile a selected set that is not a power of two; a
     /// config that slipped past would JIT-profile a shape vLLM never runs.
     #[test]
-    #[should_panic(expected = "power of two")]
     fn rejects_a_selected_set_the_kernel_cannot_span() {
         let mut cfg = routed256_sink2_top6();
         cfg.top_k = 5;
-        MoeSinkGateSelectSpec::sweep_grid(&cfg);
+        let error = MoeSinkGateSelectSpec::validate_config(&cfg).unwrap_err();
+        assert!(error.to_string().contains("power of two"), "{error}");
     }
 }

@@ -455,15 +455,18 @@ impl KernelSpec for Fa4VarlenAttentionSpec {
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
-        sm_count(&config.gpu_name).map(drop)
+        sm_count(&config.gpu_name)?;
+        anyhow::ensure!(config.max_model_len > 0, "max_model_len must be positive");
+        anyhow::ensure!(
+            config.num_kv_heads.get() > 0 && config.num_qo_heads.get() % config.num_kv_heads.get() == 0,
+            "num_qo_heads must be a multiple of num_kv_heads, got {}/{}",
+            config.num_qo_heads.get(),
+            config.num_kv_heads.get()
+        );
+        Ok(())
     }
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        assert!(config.max_model_len > 0, "max_model_len must be positive");
-        assert!(
-            config.num_qo_heads.get() % config.num_kv_heads.get() == 0,
-            "num_qo_heads must be a multiple of num_kv_heads"
-        );
         SweepGrid::new(vec![
             Axis::values(config.decode_axis()),
             prefill_axis(config),

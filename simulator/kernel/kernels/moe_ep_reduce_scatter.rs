@@ -56,6 +56,15 @@ impl KernelSpec for MoeEpReduceScatterSpec {
     const KIND: KernelKind = "moe_ep_reduce_scatter";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // PyNcclCommunicator accepts any world size but disables itself at one rank, where no collective runs.
+        anyhow::ensure!(config.num_gpus >= 2, "EP reduce-scatter needs >= 2 ranks, got {}", config.num_gpus);
+        anyhow::ensure!(config.dtype == DType::Bf16, "the EP reduce-scatter is measured for bf16 only, not {}", config.dtype.as_str());
+        // One node over NVLink, or the job's nodes over InfiniBand (vllm_pynccl).
+        anyhow::ensure!(matches!(config.fabric.as_str(), "nvlink" | "infiniband"), "fabric must be nvlink or infiniband, got {:?}", config.fabric);
+        Ok(())
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         collective_grid_with_totals(config.max_total_tokens, &config.extra_total_tokens)
     }
@@ -90,12 +99,6 @@ impl KernelSpec for MoeEpReduceScatterSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        // PyNcclCommunicator accepts any world size but disables itself at
-        // one rank, where no collective runs.
-        assert!(config.num_gpus >= 2, "EP reduce-scatter needs >= 2 ranks");
-        assert_eq!(config.dtype, DType::Bf16);
-        // One node over NVLink, or the job's nodes over InfiniBand (vllm_pynccl).
-        assert!(matches!(config.fabric.as_str(), "nvlink" | "infiniband"));
         grid.expand_2d(|total, ragged_max| {
             let per_rank_tokens =
                 canonical_tokens(config.num_gpus, total as u32, ragged_max as u32)

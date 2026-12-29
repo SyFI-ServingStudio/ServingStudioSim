@@ -35,6 +35,18 @@ impl KernelSpec for MoeEpQuantizeAndAllGatherSpec {
     const KIND: KernelKind = "moe_ep_quantize_and_all_gather";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // The fixed exchange's limits (runner `moe_ep_mnnvl_lamport.py`, `spec_error`): 2 to 8 ranks on MNNVL memory, NVFP4 rows.
+        anyhow::ensure!((2..=8).contains(&config.num_gpus), "the fixed exchange runs 2 to 8 ranks, not {}", config.num_gpus);
+        anyhow::ensure!(
+            config.activation_dtype == DType::Nvfp4E2m1,
+            "the fixed exchange gathers nvfp4_e2m1 activations, not {}",
+            config.activation_dtype.as_str()
+        );
+        anyhow::ensure!(config.fabric == "nvlink", "the fixed exchange needs NVLink-mapped memory, not {:?}", config.fabric);
+        Ok(())
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         collective_grid(config.max_total_tokens)
     }
@@ -54,9 +66,6 @@ impl KernelSpec for MoeEpQuantizeAndAllGatherSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        assert!((2..=8).contains(&config.num_gpus));
-        assert_eq!(config.activation_dtype, DType::Nvfp4E2m1);
-        assert_eq!(config.fabric, "nvlink");
         grid.expand_2d(|total, ragged_max| {
             let per_rank_tokens =
                 canonical_tokens(config.num_gpus, total as u32, ragged_max as u32)

@@ -40,6 +40,15 @@ impl KernelSpec for SparseMlaShardQSpec {
     const KIND: KernelKind = "sparse_mla_shard_q";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            matches!(config.direction.as_str(), "shard_q" | "unshard_out"),
+            "direction must be shard_q or unshard_out, got {:?}",
+            config.direction
+        );
+        Ok(())
+    }
+
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::chain([
             Axis::pow2(5, 10),
@@ -61,7 +70,6 @@ impl KernelSpec for SparseMlaShardQSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        assert!(matches!(config.direction.as_str(), "shard_q" | "unshard_out"));
         grid.expand_1d(|num_tokens| {
             ArgsPayload::new()
                 .with("backend", backend)

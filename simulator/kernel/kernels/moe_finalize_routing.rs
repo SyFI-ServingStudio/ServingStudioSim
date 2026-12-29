@@ -9,7 +9,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
-use crate::routing::RoutingDistribution;
+use crate::routing::{check_selections_fit, RoutingDistribution};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -41,7 +41,7 @@ pub struct MoeFinalizeRoutingKernelInput {
 fn local_routed_token_count(token_count: u32, config: &MoeFinalizeRoutingKernelConfig) -> u32 {
     let global_expert_selections = token_count
         .checked_mul(config.top_k)
-        .expect("token_count * top_k must fit u32");
+        .expect("validate_config keeps the grid's selections in u32");
     RoutingDistribution::to_per_expert_counts(global_expert_selections, &config.local_ppm)
         .into_iter()
         .sum()
@@ -56,6 +56,17 @@ impl KernelSpec for MoeFinalizeRoutingSpec {
     const KIND: KernelKind = "moe_finalize_routing";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            config.local_ppm.len() == config.num_experts_per_rank as usize,
+            "local_ppm must contain one entry per local expert: {} entries for {} experts",
+            config.local_ppm.len(),
+            config.num_experts_per_rank
+        );
+        check_selections_fit(config.top_k)?;
+        Ok(())
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         // Decode needs points below the shared token curve. The upper end is
         // bounded by the runner, which allocates the expanded routed rows plus
@@ -64,6 +75,12 @@ impl KernelSpec for MoeFinalizeRoutingSpec {
         // single-replica prefill; a DP8 replica schedules eight 8k prefills in
         // ONE step, which asks this leaf for 65,520 tokens and would otherwise
         // extrapolate the curve 8x past its last profiled point.
+        //
+        // The bound is where the measurements stop, not what a GPU holds: 2 GiB
+        // reaches 65,536 tokens on an EP8 rank (1.5 GiB at hidden 6144). A rank
+        // with a larger share stops earlier, a lone replica at hidden 2048 at
+        // 32,768 tokens, although the 4 GiB of its 65,536-token cell would fit.
+        // Raising it asks such configs for rows profile.db does not have.
         const EXPANDED_ROW_BUDGET_BYTES: f64 = 2.0 * 1024.0 * 1024.0 * 1024.0;
         let row_bytes = f64::from(config.hidden_size.get())
             * f64::from(config.dtype.size_bytes())
@@ -88,11 +105,6 @@ impl KernelSpec for MoeFinalizeRoutingSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        assert_eq!(
-            config.local_ppm.len(),
-            config.num_experts_per_rank as usize,
-            "local_ppm must contain one entry per local expert"
-        );
         grid.expand_1d(|token_count| {
             let token_count = token_count as u32;
             let local_routed_token_count = local_routed_token_count(token_count, config);
@@ -328,5 +340,14 @@ mod tests {
             payloads[1].fields().get("local_routed_token_count"),
             Some(&Value::from(16_384_u32))
         );
+    }
+
+    #[test]
+    fn a_config_the_grid_cannot_count_is_an_error() {
+        assert!(MoeFinalizeRoutingSpec::validate_config(&config()).is_ok());
+        let short = MoeFinalizeRoutingKernelConfig { num_experts_per_rank: 33, ..config() };
+        assert!(MoeFinalizeRoutingSpec::validate_config(&short).is_err());
+        let overflow = MoeFinalizeRoutingKernelConfig { top_k: 1 << 16, ..config() };
+        assert!(MoeFinalizeRoutingSpec::validate_config(&overflow).is_err());
     }
 }

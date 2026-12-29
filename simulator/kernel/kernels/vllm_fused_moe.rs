@@ -17,7 +17,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
-use crate::routing::RoutingDistribution;
+use crate::routing::{check_selections_fit, RoutingDistribution};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -61,6 +61,11 @@ impl KernelSpec for VllmFusedMoeSpec {
     const KIND: KernelKind = "vllm_fused_moe";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        check_selections_fit(config.experts_per_token)?;
+        Ok(())
+    }
+
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // Same low-count prefix as the grouped-GEMM leaf: a routed decode batch
         // sits far below the shared token axis's first point, and that regime is
@@ -85,7 +90,7 @@ impl KernelSpec for VllmFusedMoeSpec {
             let num_tokens = num_tokens as u32;
             let global_expert_selections = num_tokens
                 .checked_mul(config.experts_per_token)
-                .expect("num_tokens * experts_per_token must fit u32");
+                .expect("validate_config keeps the grid's selections in u32");
             let per_group_batches = RoutingDistribution::to_per_expert_counts(
                 global_expert_selections,
                 &config.local_ppm,

@@ -45,6 +45,8 @@ impl KernelSpec for InvRopeFp8QuantSpec {
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // The production Triton kernel switches from one to four tokens per
         // program at 512, so retain both adjacent sides of that boundary.
+        // 8192 is where the measurements stop, not a kernel limit: tokens ride
+        // on grid.x, so the kernel and the runner take any positive count.
         let mut tokens = Axis::chain([
             Axis::pow2(0, 8),
             Axis::values([511, 512, 513]),

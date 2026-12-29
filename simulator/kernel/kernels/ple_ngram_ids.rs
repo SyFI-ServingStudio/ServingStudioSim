@@ -33,11 +33,12 @@ impl KernelSpec for PleNgramIdsSpec {
     const KIND: KernelKind = "ple_ngram_ids";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
-    fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        assert!(
-            config.ngram_context_len > 0 && config.heads_per_ngram > 0,
-            "ple_ngram_ids needs a positive n-gram geometry"
-        );
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(config.ngram_context_len > 0 && config.heads_per_ngram > 0, "ple_ngram_ids needs a positive n-gram geometry");
+        Ok(())
+    }
+
+    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![
             Axis::values([1, 16, 64, 256, 1024, 2048, 4096, 8192, 16384, 32768]),
             Axis::values([1, 16, 64, 256, 1024]),

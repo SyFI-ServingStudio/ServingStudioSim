@@ -75,6 +75,17 @@ pub fn ranks_per_nvl_domain(ep_size: u32, nvl_num_gpu: u32) -> Vec<u32> {
     counts
 }
 
+/// A kernel config's `experts_per_token` must keep the expert selections of
+/// its grid's largest step ([`crate::sweep::Axis::token_axis`]) in u32.
+pub fn check_selections_fit(experts_per_token: u32) -> anyhow::Result<()> {
+    const MAX_GRID_TOKENS: u32 = 65536;
+    anyhow::ensure!(
+        experts_per_token.checked_mul(MAX_GRID_TOKENS).is_some(),
+        "{experts_per_token} experts per token over {MAX_GRID_TOKENS} tokens do not fit u32"
+    );
+    Ok(())
+}
+
 impl RoutingDistribution {
     pub const TOTAL_PPM: u32 = 1_000_000;
 

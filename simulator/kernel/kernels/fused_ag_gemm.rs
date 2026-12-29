@@ -40,6 +40,21 @@ impl KernelSpec for FusedAgGemmSpec {
     const KIND: KernelKind = "fused_ag_gemm";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(config.num_gpus >= 2, "fused_ag_gemm requires num_gpus >= 2, got {}", config.num_gpus);
+        // The runner's only dtype (`fused_ag_gemm.py`).
+        anyhow::ensure!(config.dtype == DType::Bf16, "fused_ag_gemm is measured for bf16 only, not {}", config.dtype.as_str());
+        anyhow::ensure!(config.fabric == Fabric::Nvlink, "fused_ag_gemm requires nvlink fabric: it gathers through NVLink symmetric memory");
+        // Each rank holds an equal shard of the rows.
+        let grid = Self::sweep_grid(config);
+        anyhow::ensure!(
+            grid.axes()[0].iter().all(|&m| m as u32 % config.num_gpus == 0),
+            "fused_ag_gemm is measured at row counts that num_gpus={} does not divide",
+            config.num_gpus
+        );
+        Ok(())
+    }
+
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // 27 points spanning [256..16384]. Brackets the m=2048 -> m=2112 regime
         // transition where torch.ops.symm_mem.fused_all_gather_matmul switches
@@ -62,24 +77,8 @@ impl KernelSpec for FusedAgGemmSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        assert!(
-            config.num_gpus >= 2,
-            "fused_ag_gemm requires num_gpus >= 2, got {}",
-            config.num_gpus
-        );
-        assert_eq!(config.dtype, DType::Bf16, "fused_ag_gemm supports bf16");
-        assert_eq!(
-            config.fabric,
-            Fabric::Nvlink,
-            "fused_ag_gemm requires nvlink fabric"
-        );
         grid.expand_1d(|m| {
             let m_u32 = m as u32;
-            assert!(
-                m_u32 % config.num_gpus == 0,
-                "fused_ag_gemm grid point m={m_u32} must be divisible by num_gpus={}",
-                config.num_gpus
-            );
             ArgsPayload::new()
                 .with("backend", backend)
                 .with("num_gpus", config.num_gpus)
@@ -153,11 +152,13 @@ mod tests {
 
     /// Catches accepting num_gpus < 2 which symmetric-memory all-gather cannot run.
     #[test]
-    #[should_panic(expected = "fused_ag_gemm requires num_gpus >= 2")]
     fn rejects_single_gpu() {
         let mut cfg = sample_config();
         cfg.num_gpus = 1;
-        let grid = FusedAgGemmSpec::sweep_grid(&cfg);
-        let _ = FusedAgGemmSpec::enumerate(&cfg, &grid, "vllm_symm_mem");
+        let error = FusedAgGemmSpec::validate_config(&cfg).unwrap_err();
+        assert!(error.to_string().contains("fused_ag_gemm requires num_gpus >= 2"), "{error}");
+        cfg.num_gpus = 6;
+        let error = FusedAgGemmSpec::validate_config(&cfg).unwrap_err();
+        assert!(error.to_string().contains("num_gpus=6 does not divide"), "{error}");
     }
 }

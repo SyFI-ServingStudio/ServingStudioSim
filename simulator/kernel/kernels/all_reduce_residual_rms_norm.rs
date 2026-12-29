@@ -52,6 +52,11 @@ impl KernelSpec for AllReduceResidualRmsNormSpec {
     const KIND: KernelKind = "all_reduce_residual_rms_norm";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(config.num_gpus >= 2 && config.hidden_dim > 0, "a fused all-reduce needs at least 2 GPUs and a positive hidden_dim");
+        Ok(())
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         let max_fused_tokens = f64::from(config.fused_token_limit);
         let mut tokens = Axis::chain([Axis::pow2(0, 4), Axis::token_axis()]);

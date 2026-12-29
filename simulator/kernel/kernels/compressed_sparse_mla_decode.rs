@@ -67,21 +67,8 @@ fn valid_axis(config: &CompressedSparseMlaDecodeKernelConfig) -> Vec<f64> {
             .into_iter()
             .filter(|&valid| valid <= f64::from(128 + config.extra_index_capacity))
             .collect(),
-        ratio => panic!("unsupported compress_ratio {ratio}"),
+        ratio => unreachable!("validate_config admits compress_ratio 1, 4 and 128, not {ratio}"),
     }
-}
-
-fn validate_config(config: &CompressedSparseMlaDecodeKernelConfig) {
-    match config.compress_ratio {
-        1 => assert_eq!(config.extra_index_capacity, 0),
-        4 => assert_eq!(config.extra_index_capacity, 512),
-        128 => assert!(
-            (128..=8192).contains(&config.extra_index_capacity)
-                && config.extra_index_capacity % 128 == 0
-        ),
-        ratio => panic!("unsupported compress_ratio {ratio}"),
-    }
-    assert!(matches!(config.planner_mode.as_str(), "planned" | "reused"));
 }
 
 fn canonical_counts(
@@ -135,8 +122,29 @@ impl KernelSpec for CompressedSparseMlaDecodeSpec {
     const KIND: KernelKind = "compressed_sparse_mla_decode";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        let extra = config.extra_index_capacity;
+        match config.compress_ratio {
+            1 => anyhow::ensure!(extra == 0, "compress_ratio 1 (window only) has no compressed cache, so extra_index_capacity must be 0, got {extra}"),
+            // The one width the C4 rows were measured at; the kernel takes any multiple of 64.
+            4 => anyhow::ensure!(extra == 512, "compress_ratio 4 is measured at extra_index_capacity 512 only, got {extra}"),
+            // FlashMLA tiles the index by 64 (`csrc/api/sparse_decode.h`); 128 to 8192 is the range the axis covers.
+            128 => anyhow::ensure!(
+                (128..=8192).contains(&extra) && extra % 128 == 0,
+                "compress_ratio 128 is measured at multiples of 128 in 128..=8192 for extra_index_capacity, got {extra}"
+            ),
+            // The runner's paged layouts (`compressed_sparse_mla_decode_flashmla.py`, `_PAGE_SIZE`).
+            ratio => anyhow::bail!("compress_ratio is measured at 1, 4 and 128, not {ratio}"),
+        }
+        anyhow::ensure!(
+            matches!(config.planner_mode.as_str(), "planned" | "reused"),
+            "planner_mode must be planned or reused, got {:?}",
+            config.planner_mode
+        );
+        Ok(())
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        validate_config(config);
         SweepGrid::new(vec![
             Axis::values([1, 2, 4, 8, 16, 32, 64, 128, 256]),
             valid_axis(config),

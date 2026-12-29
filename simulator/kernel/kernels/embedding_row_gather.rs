@@ -53,40 +53,37 @@ pub struct EmbeddingRowGatherKernelInput {
 
 pub struct EmbeddingRowGatherSpec;
 
-fn validate_config(config: &EmbeddingRowGatherKernelConfig) {
-    assert!(config.num_heads >= 1, "num_heads must be positive");
-    assert!(config.head_dim >= 1, "head_dim must be positive");
-    assert!(
-        config.table_rows >= u64::from(config.num_heads),
-        "table_rows must be at least num_heads, got {}",
-        config.table_rows
-    );
-    assert!(
-        RESIDENCIES.contains(&config.residency.as_str()),
-        "residency must be one of {RESIDENCIES:?}, got {}",
-        config.residency
-    );
-    for backend in &config.backends {
-        let residency = BACKEND_RESIDENCY
-            .iter()
-            .find(|(name, _)| name == backend)
-            .map(|(_, residency)| *residency);
-        assert!(
-            residency == Some(config.residency.as_str()),
-            "embedding_row_gather backend {backend} does not run with residency {}",
-            config.residency
-        );
-    }
-}
-
 impl KernelSpec for EmbeddingRowGatherSpec {
     type Config = EmbeddingRowGatherKernelConfig;
     type Input = EmbeddingRowGatherKernelInput;
     const KIND: KernelKind = "embedding_row_gather";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
-    fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        validate_config(config);
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(config.num_heads >= 1, "num_heads must be positive");
+        anyhow::ensure!(config.head_dim >= 1, "head_dim must be positive");
+        anyhow::ensure!(
+            config.table_rows >= u64::from(config.num_heads),
+            "table_rows must be at least num_heads, got {}",
+            config.table_rows
+        );
+        anyhow::ensure!(
+            RESIDENCIES.contains(&config.residency.as_str()),
+            "residency must be one of {RESIDENCIES:?}, got {}",
+            config.residency
+        );
+        for backend in &config.backends {
+            let runs_on = BACKEND_RESIDENCY.iter().find(|(name, _)| name == backend).map(|(_, residency)| *residency);
+            anyhow::ensure!(
+                runs_on == Some(config.residency.as_str()),
+                "embedding_row_gather backend {backend} does not run with residency {}",
+                config.residency
+            );
+        }
+        Ok(())
+    }
+
+    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // PyTorch's `F.embedding` (index_select) takes a slower small-index
         // path for at most 16 ids, i.e. num_tokens * num_heads <= 16. The
         // power-of-two points bracket that switch for power-of-two head
@@ -165,16 +162,16 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "residency")]
     fn rejects_unknown_residency() {
-        EmbeddingRowGatherSpec::sweep_grid(&config("managed"));
+        let error = EmbeddingRowGatherSpec::validate_config(&config("managed")).unwrap_err();
+        assert!(error.to_string().contains("residency"), "{error}");
     }
 
     /// Catches a deployment pairing the pinned-host lookup with an HBM table
     /// (or `F.embedding` with a host one): the profiler has no such row.
     #[test]
-    #[should_panic(expected = "does not run with residency device")]
     fn rejects_a_backend_on_the_other_residency() {
-        EmbeddingRowGatherSpec::sweep_grid(&config("device"));
+        let error = EmbeddingRowGatherSpec::validate_config(&config("device")).unwrap_err();
+        assert!(error.to_string().contains("does not run with residency device"), "{error}");
     }
 }

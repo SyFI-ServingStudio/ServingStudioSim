@@ -137,12 +137,20 @@ impl KernelSpec for CompressedSparseMlaPrefillSpec {
     const KIND: KernelKind = "compressed_sparse_mla_prefill";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
-    fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        assert_eq!(config.prefill_chunk_size, 4);
-        assert_eq!(
-            config.selected_k,
-            if config.compress_ratio == 1 { 0 } else { 512 }
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // Neither is a kernel limit: the runner takes any chunk and any positive top-k (`compressed_sparse_mla_prefill_flashmla.py`).
+        anyhow::ensure!(config.prefill_chunk_size == 4, "prefill_chunk_size is measured at 4 requests only, got {}", config.prefill_chunk_size);
+        let selected_k = if config.compress_ratio == 1 { 0 } else { 512 };
+        anyhow::ensure!(
+            config.selected_k == selected_k,
+            "compress_ratio {} is measured at selected_k {selected_k} only, got {}",
+            config.compress_ratio,
+            config.selected_k
         );
+        Ok(())
+    }
+
+    fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![
             causal_rows::query_axis(&causal_rows::PREFILL_QUERIES, config.max_num_batched_tokens),
             Axis::values([1, 32, 128, 512, 2048, 8192, 32768, 65536, 262144, 1048576])

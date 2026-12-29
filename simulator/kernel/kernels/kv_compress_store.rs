@@ -127,31 +127,6 @@ fn logical_bytes(config: &KvCompressStoreKernelConfig, input: &KvCompressStoreKe
 
 pub struct KvCompressStoreSpec;
 
-fn validate_config(config: &KvCompressStoreKernelConfig) {
-    assert_eq!(config.num_kv_heads, 1);
-    assert_eq!(config.rope_head_dim.get(), 64);
-    assert_eq!(config.logical_block_size, 256);
-    assert_eq!(config.state_dtype, DType::Fp32);
-    assert_eq!(config.norm_dtype, DType::Bf16);
-    assert_eq!(config.kv_dtype, DType::Fp8E4m3);
-    assert_eq!(config.cache_layout, "block_segregated_data_then_scales");
-    match config.head_dim.get() {
-        512 => {
-            assert!(matches!(config.compress_ratio, 4 | 128));
-            assert_eq!(config.backends, ["vllm_cutedsl"]);
-            assert_eq!(config.cache_dtype, "fp8_ds_mla");
-            assert_eq!(config.scale_format, "ue8m0");
-        }
-        128 => {
-            assert_eq!(config.compress_ratio, 4);
-            assert_eq!(config.backends, ["vllm_triton"]);
-            assert_eq!(config.cache_dtype, "fp8_indexer");
-            assert_eq!(config.scale_format, "fp32_per_token");
-        }
-        head_dim => panic!("unsupported compressor head_dim {head_dim}"),
-    }
-}
-
 impl KernelSpec for KvCompressStoreSpec {
     type Config = KvCompressStoreKernelConfig;
     type Input = KvCompressStoreKernelInput;
@@ -159,8 +134,42 @@ impl KernelSpec for KvCompressStoreSpec {
     const KIND: KernelKind = "kv_compress_store";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
-    fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        validate_config(config);
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // The two cache rows the stores write (`_CACHE_IDENTITY`, `_STORAGE_IDENTITY` of `kv_compress_store_cutedsl.py`, `_IDENTITY` of
+        // `kv_compress_store_triton.py`): the head width names the row, and the row fixes everything else.
+        anyhow::ensure!(config.num_kv_heads == 1, "the store writes one KV head, not {}", config.num_kv_heads);
+        anyhow::ensure!(config.rope_head_dim.get() == 64, "the store's cache row has a 64-wide RoPE tail, not {}", config.rope_head_dim.get());
+        let dtypes = [config.state_dtype, config.norm_dtype, config.kv_dtype];
+        anyhow::ensure!(
+            dtypes == [DType::Fp32, DType::Bf16, DType::Fp8E4m3],
+            "the store takes fp32 state, a bf16 norm and fp8_e4m3 KV, not {:?}",
+            dtypes.map(|dtype| dtype.as_str())
+        );
+        anyhow::ensure!(
+            config.cache_layout == "block_segregated_data_then_scales",
+            "the store writes cache_layout block_segregated_data_then_scales, not {:?}",
+            config.cache_layout
+        );
+        let (ratios, backend, cache_dtype, scale_format): (&[u32], _, _, _) = match config.head_dim.get() {
+            512 => (&[4, 128], "vllm_cutedsl", "fp8_ds_mla", "ue8m0"),
+            128 => (&[4], "vllm_triton", "fp8_indexer", "fp32_per_token"),
+            head_dim => anyhow::bail!("the store writes head_dim 512 (KV) or 128 (indexer), not {head_dim}"),
+        };
+        let head_dim = config.head_dim.get();
+        anyhow::ensure!(ratios.contains(&config.compress_ratio), "head_dim {head_dim} is stored at compress_ratio {ratios:?}, not {}", config.compress_ratio);
+        anyhow::ensure!(config.backends == [backend], "head_dim {head_dim} is stored by {backend}, not {:?}", config.backends);
+        anyhow::ensure!(
+            config.cache_dtype == cache_dtype && config.scale_format == scale_format,
+            "head_dim {head_dim} is stored as {cache_dtype} with {scale_format} scales, not {} with {}",
+            config.cache_dtype,
+            config.scale_format
+        );
+        // Not a kernel limit: the store reads the tokens per page from the cache's shape.
+        anyhow::ensure!(config.logical_block_size == 256, "logical_block_size is measured at 256 only, got {}", config.logical_block_size);
+        Ok(())
+    }
+
+    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // This compound has two smooth work terms: save-partial-state scales
         // with all rows, while compress/store scales with boundary-active rows.
         // Crossing the dense shared token axis with itself would profile 1,595
@@ -276,6 +285,29 @@ mod tests {
         ] {
             let config: KvCompressStoreKernelConfig = serde_json::from_value(config).unwrap();
             assert_eq!(logical_bytes(&config, &input), expected);
+        }
+    }
+
+    /// A pairing the runner refuses must be an error at build, not a panic while
+    /// the grid is laid out.
+    #[test]
+    fn each_head_width_admits_only_its_own_cache_row() {
+        let base = serde_json::json!({"gpu_name": "NVIDIA H200", "compress_ratio": 128, "num_kv_heads": 1, "head_dim": 512, "rope_head_dim": 64, "logical_block_size": 256, "state_dtype": "fp32", "norm_dtype": "bf16", "cache_dtype": "fp8_ds_mla", "cache_layout": "block_segregated_data_then_scales", "scale_format": "ue8m0", "backends": ["vllm_cutedsl"], "kv_dtype": "fp8_e4m3"});
+        let refusal = |field: &str, value: serde_json::Value| {
+            let mut config = base.clone();
+            config[field] = value;
+            let config: KvCompressStoreKernelConfig = serde_json::from_value(config).unwrap();
+            KvCompressStoreSpec::validate_config(&config).err().map(|error| error.to_string())
+        };
+        assert_eq!(refusal("head_dim", 512.into()), None);
+        for (field, value, expected) in [
+            ("backends", serde_json::json!(["vllm_triton"]), "stored by vllm_cutedsl"),
+            ("compress_ratio", 2.into(), "compress_ratio [4, 128]"),
+            ("head_dim", 256.into(), "not 256"),
+            ("logical_block_size", 128.into(), "measured at 256 only"),
+        ] {
+            let reason = refusal(field, value).expect(field);
+            assert!(reason.contains(expected), "{reason}");
         }
     }
 }

@@ -62,6 +62,11 @@ impl KernelSpec for NcclBroadcastSpec {
     const KIND: KernelKind = "nccl_broadcast";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(config.num_gpus >= 2, "broadcast needs >= 2 GPUs, got {}", config.num_gpus);
+        Ok(())
+    }
+
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![byte_ladder()])
     }
@@ -75,7 +80,6 @@ impl KernelSpec for NcclBroadcastSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        assert!(config.num_gpus >= 2, "broadcast needs >= 2 GPUs");
         grid.expand_1d(|message_size| {
             ArgsPayload::new()
                 .with("backend", backend)

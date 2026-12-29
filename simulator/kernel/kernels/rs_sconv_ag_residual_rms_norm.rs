@@ -50,14 +50,6 @@ pub struct RsSconvAgResidualRmsNormKernelInput {
 
 pub struct RsSconvAgResidualRmsNormSpec;
 
-fn validate_config(config: &RsSconvAgResidualRmsNormKernelConfig) {
-    // The conv kernel static_asserts WINDOW == 4 (lamport.py).
-    assert_eq!(
-        config.conv_kernel_size, 4,
-        "rs_sconv_ag_add_norm needs conv_kernel_size 4"
-    );
-}
-
 impl KernelSpec for RsSconvAgResidualRmsNormSpec {
     type Config = RsSconvAgResidualRmsNormKernelConfig;
     type Input = RsSconvAgResidualRmsNormKernelInput;
@@ -65,8 +57,13 @@ impl KernelSpec for RsSconvAgResidualRmsNormSpec {
     const KIND: KernelKind = "rs_sconv_ag_residual_rms_norm";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
-    fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        validate_config(config);
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // The conv kernel static_asserts WINDOW == 4 (lamport.py).
+        anyhow::ensure!(config.conv_kernel_size == 4, "rs_sconv_ag_add_norm needs conv_kernel_size 4, got {}", config.conv_kernel_size);
+        Ok(())
+    }
+
+    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // T=1 is its own 8-way-split launch shape; 2..8 are latency-bound
         // single-CTA-per-token grids. Above that the cost grows with the CTA
         // count, with warp-count switches at 128, 256 and 2048 tokens. The
@@ -143,11 +140,11 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "conv_kernel_size 4")]
     fn rejects_a_conv_window_the_kernel_asserts_away() {
         let mut cfg = config(false);
         cfg.conv_kernel_size = 3;
-        RsSconvAgResidualRmsNormSpec::sweep_grid(&cfg);
+        let error = RsSconvAgResidualRmsNormSpec::validate_config(&cfg).unwrap_err();
+        assert!(error.to_string().contains("conv_kernel_size 4"), "{error}");
     }
 
     #[test]

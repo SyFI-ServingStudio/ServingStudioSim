@@ -26,6 +26,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel, sm_count};
+use crate::kernels::paged_attn_batch_decode::MAX_KV_BYTES;
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Coords, Dim, KernelConfig, SweepCoords};
 
@@ -41,8 +42,6 @@ const SEQ_KNOTS: [u32; 10] = [1, 2, 3, 4, 6, 8, 12, 16, 32, 64];
 /// Cached-prefix knots; the time is linear in the prefix between them, and the
 /// cache extends that line past the last one.
 const PREFIX_KNOTS: [u32; 6] = [0, 512, 2048, 8192, 32768, 131072];
-/// Profiling cap on one batch's KV bytes (the runner's `_MAX_KV_BYTES`).
-const MAX_KV_BYTES: f64 = (32u64 << 30) as f64;
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PagedAttnBatchPrefillKernelConfig {
@@ -157,6 +156,12 @@ impl KernelSpec for PagedAttnBatchPrefillSpec {
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         sm_count(&config.gpu_name)?;
+        anyhow::ensure!(
+            config.num_kv_heads.get() > 0 && config.num_qo_heads.get() % config.num_kv_heads.get() == 0,
+            "num_qo_heads must be a multiple of num_kv_heads, got {}/{}",
+            config.num_qo_heads.get(),
+            config.num_kv_heads.get()
+        );
         if let Some(window) = config.sliding_window {
             anyhow::ensure!(
                 window > 0,
@@ -167,10 +172,6 @@ impl KernelSpec for PagedAttnBatchPrefillSpec {
     }
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        assert!(
-            config.num_qo_heads.get() % config.num_kv_heads.get() == 0,
-            "num_qo_heads must be a multiple of num_kv_heads"
-        );
         SweepGrid::new(vec![
             Axis::values(SEQ_KNOTS),
             config.tile_axis(),

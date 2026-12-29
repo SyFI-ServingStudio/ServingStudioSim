@@ -9,7 +9,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
-use crate::sweep::{Axis, SweepGrid};
+use crate::sweep::{Axis, SweepGrid, MAX_PROFILE_ALLOCATION_BYTES};
 use crate::{Dim, KernelConfig, SweepCoords};
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -40,15 +40,6 @@ pub struct DsaPagedMqaLogitsDecodeKernelInput {
     pub batch_size: u32,
     pub context_len: u32,
 }
-
-/// Largest single profiling allocation this kernel may ask a GPU for, in bytes.
-///
-/// Raising the DSA context domain to 1,048,576 tokens makes the grid's far
-/// corner physically unprofilable — not because the shape is invalid, but
-/// because its operand would not fit on any card. Cells this drops are stored
-/// non-finite and `Cache2DLinear` renormalizes over the surviving corners, so
-/// the grid stays rectangular.
-const MAX_PROFILE_ALLOCATION_BYTES: f64 = 32.0 * 1024.0 * 1024.0 * 1024.0;
 
 /// Each cached index token carries 4 scale bytes beside its key bytes (one fp32
 /// scale, or four packed UE8M0 scales for FP4 keys).

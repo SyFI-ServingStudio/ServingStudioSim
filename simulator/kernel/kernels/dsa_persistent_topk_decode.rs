@@ -1,10 +1,7 @@
 //! DSA persistent decode top-k kernel.
 //!
-//! The cache stays on physical `(batch_size, context_len)` coordinates. Measured
-//! next_n=2 R.4 failures added B23/B24/B39 and C256/C2050/C2897/C5792 to repair
-//! speculative interpolation while retaining all prior next_n=1 and production-
-//! boundary samples. This changes neither the cache algorithm nor the public
-//! physical query contract.
+//! The cache stays on physical `(batch_size, context_len)` coordinates. The
+//! context points follow the config's `top_k` ([`context_points`]).
 //!
 //! `next_n` is a config identity valid at every positive verify width, not a
 //! sweep axis: it raises the minimum measurable context to the group's first row
@@ -13,14 +10,14 @@
 //!
 //! The `max_ragged` workload (request b holds `context_len - b` logits, top-512)
 //! was measured on its own grid, which brackets the top-k and radix cliffs of
-//! that selection width; `sweep_grid` keeps each workload on the grid its rows
-//! were measured on.
+//! that selection width. The other workloads share one rule for the context
+//! points, from the selection width ([`context_points`]).
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::sparse_indexer_topk::{runs_rows, validate_next_n};
-use crate::sweep::{Axis, SweepGrid};
+use crate::sweep::{Axis, SweepGrid, MAX_PROFILE_ALLOCATION_BYTES};
 use crate::{Dim, KernelConfig, SweepCoords};
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -44,14 +41,20 @@ pub struct DsaPersistentTopkDecodeKernelInput {
     pub context_len: u32,
 }
 
-/// Largest single profiling allocation this kernel may ask a GPU for, in bytes.
-///
-/// Raising the DSA context domain to 1,048,576 tokens makes the grid's far
-/// corner physically unprofilable — not because the shape is invalid, but
-/// because its operand would not fit on any card. Cells this drops are stored
-/// non-finite and `Cache2DLinear` renormalizes over the surviving corners, so
-/// the grid stays rectangular.
-const MAX_PROFILE_ALLOCATION_BYTES: f64 = 32.0 * 1024.0 * 1024.0 * 1024.0;
+/// The context points of a selection of `top_k`. A row of at most `top_k` logits
+/// is taken whole and one logit more starts the selection; rows past 8192 and
+/// past 32768 logits run another path. The time steps at each of these, so each
+/// has its neighbors on the axis (B200: 3.0 to 7.1 us from 2048 to 2049 at top
+/// 2048, 15.5 to 24.0 us from 8192 to 8193). The points between them avoid the
+/// powers of two, where the time dips by 13-15% (B200 job 1134).
+fn context_points(top_k: u32) -> Vec<f64> {
+    let mut points = vec![0, 128, top_k - 1, top_k, top_k + 1];
+    points.extend([600, 1100, 1700, 2500, 3300, 3800, 4800, 6500].into_iter().filter(|&n| n > top_k + 1));
+    points.extend([
+        8191, 8192, 8193, 16384, 32767, 32768, 32769, 65536, 131072, 262144, 524288, 1048576,
+    ]);
+    Axis::values(points)
+}
 
 /// Context mode whose request b holds `context_len - b` valid logits.
 const MAX_RAGGED_CONTEXT_MODE: &str = "max_ragged";
@@ -82,22 +85,7 @@ impl KernelSpec for DsaPersistentTopkDecodeSpec {
                 1, 2, 4, 8, 12, 15, 16, 17, 23, 24, 31, 32, 33, 39, 46, 48, 64, 65, 66, 67, 92, 96,
                 127, 128, 129, 130, 131, 132, 133, 197, 198, 199, 255, 256,
             ]),
-            if config.top_k == 512 {
-                // GLM-5.3-Flash kpool: 512 pools selected, `context_len` in pools.
-                // Long-row time dips 13-15% at powers of two and sits on a lower
-                // plateau at 3600..5000 pools (B200 job 1134), so the axis skips
-                // powers of two past the short-row bracket and brackets the plateau.
-                Axis::values([
-                    0, 128, 511, 512, 513, 600, 1100, 1700, 2500, 3300, 3800, 4800, 6500, 8192,
-                    16384, 32767, 32768, 32769, 65536, 131072, 262144, 524288, 1048576,
-                ])
-            } else {
-                Axis::values([
-                    0, 1, 2, 128, 256, 512, 1024, 2046, 2047, 2048, 2049, 2050, 2897, 4096, 5792,
-                    8191, 8192, 8193, 16384, 32767, 32768, 32769, 65536, 131072, 262144, 524288,
-                    1048576,
-                ])
-            },
+            context_points(config.top_k),
         ])
     }
 
@@ -125,6 +113,11 @@ impl KernelSpec for DsaPersistentTopkDecodeSpec {
     }
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (130..=8189).contains(&config.top_k),
+            "the context points bracket a top_k between 128 and 8191 (the next path switch), not {}",
+            config.top_k
+        );
         validate_next_n(config.next_n)
     }
 
@@ -176,9 +169,8 @@ mod tests {
         198.0, 199.0, 255.0, 256.0,
     ];
     const CONTEXT_AXIS: &[f64] = &[
-        0.0, 1.0, 2.0, 128.0, 256.0, 512.0, 1024.0, 2046.0, 2047.0, 2048.0, 2049.0, 2050.0, 2897.0,
-        4096.0, 5792.0, 8191.0, 8192.0, 8193.0, 16384.0, 32767.0, 32768.0, 32769.0, 65536.0,
-        131072.0, 262144.0, 524288.0, 1048576.0,
+        0.0, 128.0, 2047.0, 2048.0, 2049.0, 2500.0, 3300.0, 3800.0, 4800.0, 6500.0, 8191.0, 8192.0,
+        8193.0, 16384.0, 32767.0, 32768.0, 32769.0, 65536.0, 131072.0, 262144.0, 524288.0, 1048576.0,
     ];
 
     /// The arch's full DSA timing domain, which is also the padded logits row
@@ -283,7 +275,7 @@ mod tests {
         assert_eq!(axes[0], BATCH_AXIS);
         assert_eq!(axes[1], CONTEXT_AXIS);
         assert_eq!(axes[0].len(), 34);
-        assert_eq!(axes[1].len(), 27);
+        assert_eq!(axes[1].len(), 22);
         assert!(axes[0].windows(2).all(|pair| pair[0] < pair[1]));
         assert!(axes[1].windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(&axes[0][3..6], &[8.0, 12.0, 15.0]);
@@ -298,18 +290,11 @@ mod tests {
         assert_eq!(&axes[0][24..27], &[129.0, 130.0, 131.0]);
         assert_eq!(&axes[0][26..29], &[131.0, 132.0, 133.0]);
         assert_eq!(&axes[0][29..32], &[197.0, 198.0, 199.0]);
-        assert_eq!(&axes[1][3..6], &[128.0, 256.0, 512.0]);
-        assert_eq!(&axes[1][6..11], &[1024.0, 2046.0, 2047.0, 2048.0, 2049.0]);
-        assert_eq!(&axes[1][8..11], &[2047.0, 2048.0, 2049.0]);
-        assert_eq!(&axes[1][9..14], &[2048.0, 2049.0, 2050.0, 2897.0, 4096.0]);
-        assert_eq!(&axes[1][13..16], &[4096.0, 5792.0, 8191.0]);
-        assert_eq!(&axes[1][15..18], &[8191.0, 8192.0, 8193.0]);
-        assert_eq!(&axes[1][19..22], &[32767.0, 32768.0, 32769.0]);
         assert_eq!(axes[0].first(), Some(&1.0));
         assert_eq!(axes[0].last(), Some(&256.0));
         assert_eq!(axes[1].first(), Some(&0.0));
         assert_eq!(axes[1].last(), Some(&1_048_576.0));
-        assert_eq!(axes[0].len() * axes[1].len(), 918);
+        assert_eq!(axes[0].len() * axes[1].len(), 748);
     }
 
     #[test]
@@ -317,18 +302,18 @@ mod tests {
         let next_one = config(1);
         let grid = DsaPersistentTopkDecodeSpec::sweep_grid(&next_one);
         let next_one_mask = DsaPersistentTopkDecodeSpec::infeasible_mask(&next_one, &grid);
-        assert_eq!(next_one_mask.len(), 918);
+        assert_eq!(next_one_mask.len(), 748);
         assert_eq!(next_one_mask.iter().filter(|&&masked| masked).count(), 0);
         let next_one_feasible = next_one_mask.iter().filter(|&&masked| !masked).count();
-        assert_eq!(next_one_feasible, 918);
+        assert_eq!(next_one_feasible, 748);
 
         let next_two = config(2);
         let next_two_mask = DsaPersistentTopkDecodeSpec::infeasible_mask(&next_two, &grid);
-        assert_eq!(next_two_mask.len(), 918);
+        assert_eq!(next_two_mask.len(), 748);
         assert_eq!(next_two_mask.iter().filter(|&&masked| masked).count(), 34);
         let next_two_feasible = next_two_mask.iter().filter(|&&masked| !masked).count();
-        assert_eq!(next_two_feasible, 884);
-        assert_eq!(next_one_feasible + next_two_feasible, 1802);
+        assert_eq!(next_two_feasible, 714);
+        assert_eq!(next_one_feasible + next_two_feasible, 1462);
 
         let context_count = grid.axes()[1].len();
         let masked = |batch_size: f64, context_len: f64| {
@@ -344,7 +329,7 @@ mod tests {
         };
         for batch_size in BATCH_AXIS {
             assert!(masked(*batch_size, 0.0));
-            assert!(!masked(*batch_size, 1.0));
+            assert!(!masked(*batch_size, 128.0));
             assert!(!masked(*batch_size, 131072.0));
             // The padded logits block is `batch x logits_row_stride`, so even a
             // 1M stride at the largest batch on this axis stays under the
@@ -353,7 +338,7 @@ mod tests {
         }
         for batch_size in [12.0, 23.0, 24.0, 39.0, 46.0, 48.0, 92.0, 96.0, 130.0] {
             assert!(masked(batch_size, 0.0));
-            assert!(!masked(batch_size, 1.0));
+            assert!(!masked(batch_size, 128.0));
             assert!(!masked(batch_size, 131072.0));
         }
     }
@@ -366,12 +351,12 @@ mod tests {
     fn wider_verify_groups_only_move_the_context_floor_and_allocation() {
         let cfg = config(6);
         let grid = DsaPersistentTopkDecodeSpec::sweep_grid(&cfg);
-        assert_eq!(grid.axes()[0].len() * grid.axes()[1].len(), 918);
+        assert_eq!(grid.axes()[0].len() * grid.axes()[1].len(), 748);
 
         let mask = DsaPersistentTopkDecodeSpec::infeasible_mask(&cfg, &grid);
-        // Contexts 0, 1 and 2 sit below the group's first row; nothing else goes.
-        assert_eq!(mask.iter().filter(|&&masked| masked).count(), 102);
-        assert_eq!(mask.iter().filter(|&&masked| !masked).count(), 816);
+        // Context 0 sits below the group's first row; nothing else goes.
+        assert_eq!(mask.iter().filter(|&&masked| masked).count(), 34);
+        assert_eq!(mask.iter().filter(|&&masked| !masked).count(), 714);
         for (index, &context_len) in CONTEXT_AXIS.iter().enumerate() {
             assert_eq!(mask[index], context_len < 5.0, "context {context_len}");
         }
@@ -380,7 +365,7 @@ mod tests {
         assert!(!mask[mask.len() - 1]);
 
         let payloads = DsaPersistentTopkDecodeSpec::enumerate(&cfg, &grid, VLLM_BACKEND);
-        assert_eq!(payloads.len(), 918);
+        assert_eq!(payloads.len(), 748);
         assert_payload(&payloads[0], 1, 0, 6);
         assert_payload(payload_for(&payloads, &grid, 16, 8192), 16, 8192, 6);
         assert_payload(payloads.last().unwrap(), 256, 1_048_576, 6);
@@ -405,7 +390,7 @@ mod tests {
             let grid = DsaPersistentTopkDecodeSpec::sweep_grid(&cfg);
             let payloads = DsaPersistentTopkDecodeSpec::enumerate(&cfg, &grid, VLLM_BACKEND);
 
-            assert_eq!(payloads.len(), 918);
+            assert_eq!(payloads.len(), 748);
             let expected_names = [
                 "backend",
                 "batch_size",
@@ -442,22 +427,22 @@ mod tests {
             );
             for batch_size in [12, 23, 24, 39, 46, 48, 92, 96, 130] {
                 assert_payload(
-                    payload_for(&payloads, &grid, batch_size, 2046),
+                    payload_for(&payloads, &grid, batch_size, 2047),
                     batch_size,
-                    2046,
+                    2047,
                     next_n,
                 );
             }
             for (batch_size, context_len) in [
-                (23, 4096),
+                (23, 3800),
                 (24, 131072),
-                (32, 2897),
-                (39, 5792),
+                (32, 2500),
+                (39, 4800),
                 (39, 65536),
-                (64, 2050),
-                (66, 256),
-                (128, 2050),
-                (256, 2050),
+                (64, 2049),
+                (66, 128),
+                (128, 2049),
+                (256, 2049),
             ] {
                 assert_payload(
                     payload_for(&payloads, &grid, batch_size, context_len),
@@ -520,21 +505,20 @@ mod tests {
         assert_eq!(payload.backend(), Some(VLLM_BACKEND));
     }
 
-    /// GLM-5.3-Flash kpool decode (512 pools, token-wide 8192 logits rows) gets
-    /// its own context axis with the 511/512/513 short-row bracket.
+    /// Every selection width has its own step on the axis, and all share the rest.
     #[test]
-    fn kpool_top_k_512_uses_the_pooled_context_axis() {
-        let mut cfg = config(1);
-        cfg.top_k = 512;
-        cfg.max_model_len = Dim::param("max_model_len", 8192);
-        cfg.logits_row_stride = Dim::param("max_model_len", 8192);
-        let grid = DsaPersistentTopkDecodeSpec::sweep_grid(&cfg);
-        assert!(grid.axes()[1].windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(grid.axes()[1]
-            .windows(3)
-            .any(|w| w == [511.0, 512.0, 513.0]));
-        let mask = DsaPersistentTopkDecodeSpec::infeasible_mask(&cfg, &grid);
-        assert_eq!(mask.iter().filter(|&&masked| !masked).count(), 34 * 14);
+    fn the_context_points_follow_the_selection_width() {
+        for top_k in [512, 1000, 2048] {
+            let cfg = DsaPersistentTopkDecodeKernelConfig { top_k, ..config(1) };
+            let grid = DsaPersistentTopkDecodeSpec::sweep_grid(&cfg);
+            let points = &grid.axes()[1];
+            assert!(points.windows(2).all(|pair| pair[0] < pair[1]), "{points:?}");
+            for step in [top_k, 8192, 32768] {
+                let around = [-1.0, 0.0, 1.0].map(|d| f64::from(step) + d);
+                assert!(points.windows(3).any(|w| w == around), "{step}: {points:?}");
+            }
+            assert!(DsaPersistentTopkDecodeSpec::validate_config(&cfg).is_ok());
+        }
     }
 
     /// `cooperative_topk` refuses a call of more than 64 rows, so a config that

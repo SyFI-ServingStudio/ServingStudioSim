@@ -142,9 +142,19 @@ impl KernelSpec for DsaCompressedMqaLogitsPrefillSpec {
     const KIND: KernelKind = "dsa_compressed_mqa_logits_prefill";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // Not a kernel limit: it splits the step into launches, and every row was measured under this budget.
+        anyhow::ensure!(
+            config.max_logits_bytes == 512 * 1024 * 1024,
+            "max_logits_bytes is measured at 512 MiB only, got {}",
+            config.max_logits_bytes
+        );
+        // The compressed indexer exists only on 4:1 layers (runner `dsa_compressed_prefill_workload.py`).
+        anyhow::ensure!(config.compress_ratio == 4, "the compressed indexer runs at compress_ratio 4 only, got {}", config.compress_ratio);
+        Ok(())
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        assert_eq!(config.max_logits_bytes, 512 * 1024 * 1024);
-        assert_eq!(config.compress_ratio, 4);
         sweep_grid(config.max_model_len, config.max_num_batched_tokens)
     }
 

@@ -65,6 +65,25 @@ impl KernelSpec for MoeEpAllGatherSpec {
     const KIND: KernelKind = "moe_ep_all_gather";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // PyNcclCommunicator accepts any world size but disables itself at one rank, where no collective runs.
+        anyhow::ensure!(config.num_gpus >= 2, "EP all-gather needs >= 2 ranks, got {}", config.num_gpus);
+        // The dtypes the runner packs (`moe_ep_collectives_vllm_pynccl.py`).
+        anyhow::ensure!(
+            matches!(config.hidden_dtype, DType::Bf16 | DType::Fp8E4m3),
+            "the grouped EP all-gather is measured for bf16 and fp8_e4m3 rows, not {}",
+            config.hidden_dtype.as_str()
+        );
+        anyhow::ensure!(
+            config.router_dtype == DType::Fp32,
+            "the grouped EP all-gather is measured with fp32 router logits, not {}",
+            config.router_dtype.as_str()
+        );
+        // One node over NVLink, or the job's nodes over InfiniBand (vllm_pynccl).
+        anyhow::ensure!(matches!(config.fabric.as_str(), "nvlink" | "infiniband"), "fabric must be nvlink or infiniband, got {:?}", config.fabric);
+        Ok(())
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         collective_grid(config.max_total_tokens)
     }
@@ -84,7 +103,6 @@ impl KernelSpec for MoeEpAllGatherSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        validate_config(config);
         grid.expand_2d(|total, ragged_max| {
             let per_rank_tokens =
                 canonical_tokens(config.num_gpus, total as u32, ragged_max as u32)
@@ -243,16 +261,6 @@ pub(crate) fn split_ratio_coords(num_gpus: u32, kind_coords: &Coords) -> Coords 
         (ragged_max * ranks / total).clamp(1.0, ranks)
     };
     Coords::new([total, ratio])
-}
-
-fn validate_config(config: &MoeEpAllGatherKernelConfig) {
-    // PyNcclCommunicator accepts any world size but disables itself at one
-    // rank, where no collective runs.
-    assert!(config.num_gpus >= 2, "EP all-gather needs >= 2 ranks");
-    assert!(matches!(config.hidden_dtype, DType::Bf16 | DType::Fp8E4m3));
-    assert_eq!(config.router_dtype, DType::Fp32);
-    // One node over NVLink, or the job's nodes over InfiniBand (vllm_pynccl).
-        assert!(matches!(config.fabric.as_str(), "nvlink" | "infiniband"));
 }
 
 register_kernel!(MoeEpAllGatherKernel, MoeEpAllGatherSpec);

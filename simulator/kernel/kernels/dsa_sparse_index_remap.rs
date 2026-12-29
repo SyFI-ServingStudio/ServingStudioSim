@@ -127,7 +127,7 @@ fn canonical_input(
 }
 
 fn encode_vector(values: &[u32], allow_clipped: bool, selected_k: u32) -> String {
-    assert!(!values.is_empty());
+    assert!(!values.is_empty(), "a grid cell has at least one query");
     if values.iter().all(|&value| value == values[0]) {
         return format!("u:{}x{}", values[0], values.len());
     }
@@ -192,21 +192,22 @@ impl KernelSpec for DsaSparseIndexRemapSpec {
     const KIND: KernelKind = "dsa_sparse_index_remap";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
-    fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        assert!(
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(
             config.selected_k > 0 && config.selected_k % SELECTED_K_TILE == 0,
             "selected_k must be a positive multiple of {SELECTED_K_TILE}, got {}",
             config.selected_k
         );
-        assert!(config.block_size > 0, "block_size must be positive");
-        assert!(
-            config.max_blocks_per_request > 0,
-            "max_blocks_per_request must be positive"
-        );
-        assert!(
+        anyhow::ensure!(config.block_size > 0, "block_size must be positive");
+        anyhow::ensure!(config.max_blocks_per_request > 0, "max_blocks_per_request must be positive");
+        anyhow::ensure!(
             u64::from(config.block_size) * u64::from(config.max_blocks_per_request) <= MAX_SLOT_ID,
             "one request's block table must fit int32 slot ids"
         );
+        Ok(())
+    }
+
+    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // Query rows and workspace rows reach 16,384: a pipeline-parallel
         // microbatch carries that many prefill tokens in one step.
         SweepGrid::new(vec![
@@ -411,11 +412,11 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "positive multiple of 128")]
     fn width_off_the_128_tile_is_rejected() {
         let mut config = config();
         config.selected_k = 2000;
-        DsaSparseIndexRemapSpec::sweep_grid(&config);
+        let error = DsaSparseIndexRemapSpec::validate_config(&config).unwrap_err();
+        assert!(error.to_string().contains("positive multiple of 128"), "{error}");
     }
 
     #[test]

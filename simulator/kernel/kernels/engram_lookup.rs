@@ -65,38 +65,41 @@ pub struct EngramLookupKernelInput {
 
 pub struct EngramLookupSpec;
 
-fn validate_config(config: &EngramLookupKernelConfig) {
-    assert!(
-        (1..=MAX_LOCAL_HEADS).contains(&config.local_heads),
-        "local_heads must be in [1, {MAX_LOCAL_HEADS}], got {}",
-        config.local_heads
-    );
-    assert_eq!(config.head_dim, HEAD_DIM, "only head_dim {HEAD_DIM}");
-    assert_eq!(
-        config.quant_block_size, QUANT_BLOCK_SIZE,
-        "only quant_block_size {QUANT_BLOCK_SIZE}"
-    );
-    assert!(
-        (u64::from(config.local_heads)..=MAX_TABLE_ROWS).contains(&config.table_rows),
-        "table_rows must be in [local_heads, {MAX_TABLE_ROWS}], got {}",
-        config.table_rows
-    );
-    assert!(
-        RESIDENCIES.contains(&config.residency.as_str()),
-        "residency must be one of {RESIDENCIES:?}, got {}",
-        config.residency
-    );
-    assert_eq!(config.weight_dtype, DType::Fp8E4m3, "only fp8_e4m3 tables");
-}
-
 impl KernelSpec for EngramLookupSpec {
     type Config = EngramLookupKernelConfig;
     type Input = EngramLookupKernelInput;
     const KIND: KernelKind = "engram_lookup";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
-    fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        validate_config(config);
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // The measured domain, not the kernel's: each constant above names the model or table it comes from.
+        anyhow::ensure!(
+            (1..=MAX_LOCAL_HEADS).contains(&config.local_heads),
+            "local_heads is measured in 1..={MAX_LOCAL_HEADS}, got {}",
+            config.local_heads
+        );
+        anyhow::ensure!(config.head_dim == HEAD_DIM, "head_dim is measured at {HEAD_DIM} only, got {}", config.head_dim);
+        anyhow::ensure!(
+            config.quant_block_size == QUANT_BLOCK_SIZE,
+            "quant_block_size is measured at {QUANT_BLOCK_SIZE} only, got {}",
+            config.quant_block_size
+        );
+        anyhow::ensure!(
+            (u64::from(config.local_heads)..=MAX_TABLE_ROWS).contains(&config.table_rows),
+            "table_rows must be at least local_heads and is measured up to {MAX_TABLE_ROWS}, got {}",
+            config.table_rows
+        );
+        anyhow::ensure!(
+            RESIDENCIES.contains(&config.residency.as_str()),
+            "residency must be one of {RESIDENCIES:?}, got {}",
+            config.residency
+        );
+        // The kernel dequantizes fp8 rows with UE8M0 scales.
+        anyhow::ensure!(config.weight_dtype == DType::Fp8E4m3, "engram_lookup reads fp8_e4m3 tables, not {}", config.weight_dtype.as_str());
+        Ok(())
+    }
+
+    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::values([
             1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072,
             4096, 6144, 8192, 12288, 16384,
@@ -175,8 +178,8 @@ mod tests {
 
     /// The runner only places tables in pinned host memory or HBM.
     #[test]
-    #[should_panic(expected = "residency")]
     fn rejects_unknown_residency() {
-        EngramLookupSpec::sweep_grid(&config("managed"));
+        let error = EngramLookupSpec::validate_config(&config("managed")).unwrap_err();
+        assert!(error.to_string().contains("residency"), "{error}");
     }
 }

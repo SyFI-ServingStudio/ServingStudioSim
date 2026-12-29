@@ -17,7 +17,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
-use crate::sweep::{Axis, SweepGrid};
+use crate::sweep::{Axis, SweepGrid, MAX_PROFILE_ALLOCATION_BYTES};
 use crate::{Dim, KernelConfig, SweepCoords};
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -49,18 +49,6 @@ pub struct DsaMqaLogitsPrefillKernelInput {
     pub num_queries: u32,
     pub num_keys: u32,
 }
-
-/// Largest single profiling allocation this kernel may ask a GPU for, in bytes.
-///
-/// Raising the DSA context domain to 1,048,576 tokens makes the grid's far
-/// corner physically unprofilable — not because the shape is invalid, but
-/// because its operand would not fit on any card. The bound is a staircase
-/// rather than a per-axis cap: a large query count is fine against a short
-/// context and vice versa, which is exactly how the real workload is shaped
-/// (a session's big fresh input lands on round 0, when its context is still
-/// empty). Cells it drops are stored non-finite and `Cache2DLinear`
-/// renormalizes over the surviving corners, so the grid stays rectangular.
-const MAX_PROFILE_ALLOCATION_BYTES: f64 = 32.0 * 1024.0 * 1024.0 * 1024.0;
 
 /// One fp32 logit plus one bool validity flag per (query, key) pair.
 const DENSE_PAIR_BYTES_PER_ELEMENT: f64 = 5.0;
@@ -130,7 +118,8 @@ impl KernelSpec for DsaMqaLogitsPrefillSpec {
         // physically invalid M>N corner.
         grid.expand_2d(|num_queries, num_keys| {
             // The runner materializes a dense [queries, keys] validity mask
-            // alongside the fp32 logits, so the operand grows with the product.
+            // alongside the fp32 logits, so the operand grows with the product:
+            // many queries fit against a short context and the reverse.
             let dense_pair_bytes = num_queries * num_keys * DENSE_PAIR_BYTES_PER_ELEMENT;
             exceeds_span(num_queries, num_keys, config.queries_per_key)
                 || dense_pair_bytes > MAX_PROFILE_ALLOCATION_BYTES

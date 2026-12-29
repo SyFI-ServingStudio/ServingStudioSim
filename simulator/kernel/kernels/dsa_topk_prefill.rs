@@ -14,7 +14,7 @@ use crate::kernels::dsa_mqa_logits_prefill::{
     exceeds_span, pooled_span, pooled_sweep_grid,
 };
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
-use crate::sweep::{Axis, SweepGrid};
+use crate::sweep::{Axis, SweepGrid, MAX_PROFILE_ALLOCATION_BYTES};
 use crate::{KernelConfig, SweepCoords};
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -115,18 +115,6 @@ impl KernelSpec for DsaTopkPrefillSpec {
         })
     }
 }
-
-/// Largest single profiling allocation this kernel may ask a GPU for, in bytes.
-///
-/// Raising the DSA context domain to 1,048,576 tokens makes the grid's far
-/// corner physically unprofilable — not because the shape is invalid, but
-/// because its operand would not fit on any card. The bound is a staircase
-/// rather than a per-axis cap: a large query count is fine against a short
-/// context and vice versa, which is exactly how the real workload is shaped
-/// (a session's big fresh input lands on round 0, when its context is still
-/// empty). Cells it drops are stored non-finite and `Cache2DLinear`
-/// renormalizes over the surviving corners, so the grid stays rectangular.
-const MAX_PROFILE_ALLOCATION_BYTES: f64 = 32.0 * 1024.0 * 1024.0 * 1024.0;
 
 /// DeepGEMM logits pad N to 256 and retain one additional 256-column tile.
 fn logits_row_stride(num_keys: u32) -> u32 {

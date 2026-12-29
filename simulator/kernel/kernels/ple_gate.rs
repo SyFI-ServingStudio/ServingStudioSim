@@ -42,11 +42,12 @@ impl KernelSpec for PleGateSpec {
     const KIND: KernelKind = "ple_gate";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
-    fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        assert!(
-            config.hidden_size > 0 && config.hc_mult > 0,
-            "ple_gate needs a positive shape"
-        );
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(config.hidden_size > 0 && config.hc_mult > 0, "ple_gate needs a positive shape");
+        Ok(())
+    }
+
+    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::values(TOKEN_AXIS)])
     }
 

@@ -38,6 +38,18 @@ impl KernelSpec for CuteGemmRsSpec {
     const KIND: KernelKind = "cute_gemm_rs";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // Every rank gets an equal share of the 128-row tile, up to 16 ranks (runner `cute_gemm_rs.py`, `SUPPORTED_TP_SIZES`).
+        anyhow::ensure!(matches!(config.num_gpus, 2 | 4 | 8 | 16), "cute_gemm_rs requires num_gpus in {{2, 4, 8, 16}}, got {}", config.num_gpus);
+        // Not a kernel limit: `Sm100GemmRsAr` also takes mxfp8.
+        anyhow::ensure!(config.dtype == DType::Bf16, "cute_gemm_rs is measured for bf16 only, not {}", config.dtype.as_str());
+        anyhow::ensure!(config.fabric == Fabric::Nvlink, "cute_gemm_rs requires nvlink fabric: it reduces over NVLink multicast");
+        // `Sm100GemmRsAr` tiles n by BN = 128 and bf16 k by BK = 64 (vLLM `kernels/linear/cute_dsl/gemm_rs_ar.py`).
+        anyhow::ensure!(config.n.get() >= 128 && config.n.get() % 128 == 0, "cute_gemm_rs requires n % 128 == 0, got {}", config.n.get());
+        anyhow::ensure!(config.k.get() >= 64 && config.k.get() % 64 == 0, "cute_gemm_rs requires k % 64 == 0, got {}", config.k.get());
+        Ok(())
+    }
+
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // 30 points spanning [128..16384], aligned to the 2-CTA 256-row wave
         // across [1024..4096] and multiples of 128 everywhere (divisible by
@@ -59,31 +71,6 @@ impl KernelSpec for CuteGemmRsSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        assert!(
-            matches!(config.num_gpus, 2 | 4 | 8 | 16),
-            "cute_gemm_rs requires num_gpus in {{2, 4, 8, 16}}, got {}",
-            config.num_gpus
-        );
-        assert_eq!(
-            config.dtype,
-            DType::Bf16,
-            "cute_gemm_rs currently supports bf16"
-        );
-        assert_eq!(
-            config.fabric,
-            Fabric::Nvlink,
-            "cute_gemm_rs requires nvlink fabric"
-        );
-        assert!(
-            config.n.get() >= 128 && config.n.get() % 128 == 0,
-            "cute_gemm_rs requires n % 128 == 0, got {}",
-            config.n.get()
-        );
-        assert!(
-            config.k.get() >= 64 && config.k.get() % 64 == 0,
-            "cute_gemm_rs requires k % 64 == 0, got {}",
-            config.k.get()
-        );
         grid.expand_1d(|m| {
             ArgsPayload::new()
                 .with("backend", backend)
@@ -154,11 +141,10 @@ mod tests {
 
     /// Catches accepting an invalid TP size that `Sm100GemmRsAr` rejects at runtime.
     #[test]
-    #[should_panic(expected = "cute_gemm_rs requires num_gpus")]
     fn rejects_invalid_tp_size() {
         let mut cfg = sample_config();
         cfg.num_gpus = 3;
-        let grid = CuteGemmRsSpec::sweep_grid(&cfg);
-        let _ = CuteGemmRsSpec::enumerate(&cfg, &grid, "vllm_cutedsl");
+        let error = CuteGemmRsSpec::validate_config(&cfg).unwrap_err();
+        assert!(error.to_string().contains("cute_gemm_rs requires num_gpus"), "{error}");
     }
 }

@@ -74,7 +74,7 @@ use common::Fabric;
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
-use crate::sweep::{Axis, SweepGrid};
+use crate::sweep::{Axis, SweepGrid, MAX_PROFILE_ALLOCATION_BYTES};
 use crate::{Dim, KernelConfig, SweepCoords};
 
 /// Which leg of the round trip a row is on.
@@ -192,6 +192,12 @@ impl KernelSpec for MoeAlltoallSpec {
     const KIND: KernelKind = "moe_alltoall";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // A token picks distinct expert slots.
+        anyhow::ensure!(config.top_k <= config.slot_count, "top_k {} cannot exceed slot_count {}", config.top_k, config.slot_count);
+        Ok(())
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![row_axis(config.max_rows), row_axis(config.max_rows)])
     }
@@ -211,7 +217,6 @@ impl KernelSpec for MoeAlltoallSpec {
         // Conservation (`sum(send) == sum(recv)`) bounds the ratio between the
         // axes by `ep_size`, and the runner also has to hold both buffers in
         // device memory at once.
-        const BUFFER_BUDGET_BYTES: f64 = 32.0 * 1024.0 * 1024.0 * 1024.0;
         let ratio_bound = f64::from(config.ep_size);
         let row_bytes = f64::from(config.hidden_bytes.get());
         grid.expand_2d(|send_rows, recv_rows| {
@@ -220,7 +225,7 @@ impl KernelSpec for MoeAlltoallSpec {
             } else {
                 recv_rows / send_rows
             };
-            ratio > ratio_bound || (send_rows + recv_rows) * row_bytes > BUFFER_BUDGET_BYTES
+            ratio > ratio_bound || (send_rows + recv_rows) * row_bytes > MAX_PROFILE_ALLOCATION_BYTES
         })
     }
 
@@ -229,12 +234,6 @@ impl KernelSpec for MoeAlltoallSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        assert!(
-            config.top_k <= config.slot_count,
-            "top_k {} cannot exceed slot_count {}",
-            config.top_k,
-            config.slot_count
-        );
         grid.expand_2d(|max_send_rows, max_recv_rows| {
             ArgsPayload::new()
                 .with("backend", backend)

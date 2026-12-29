@@ -47,12 +47,13 @@ impl KernelSpec for GdnRecurrentDecodeGatedNormSpec {
     const KIND: KernelKind = "gdn_recurrent_decode_gated_norm";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
-    fn sweep_grid(config: &Self::Config) -> SweepGrid {
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         let q = config.tokens_per_request.get();
-        assert!(
-            (1..=MAX_MTP_TOKENS).contains(&q),
-            "tokens_per_request must be in 1..={MAX_MTP_TOKENS}, got {q}"
-        );
+        anyhow::ensure!((1..=MAX_MTP_TOKENS).contains(&q), "tokens_per_request must be in 1..={MAX_MTP_TOKENS}, got {q}");
+        Ok(())
+    }
+
+    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // One CTA per (request, value head) at every q, so dense over 1..8 even at q = 1.
         SweepGrid::new(vec![verify_batch_axis()])
     }
@@ -111,15 +112,15 @@ mod tests {
     /// Catches a verify width the kernel rejects (`1 <= S <= 8`) reaching the
     /// profiler as rows that can never be measured.
     #[test]
-    #[should_panic(expected = "tokens_per_request")]
     fn rejects_more_tokens_per_request_than_the_kernel_takes() {
-        GdnRecurrentDecodeGatedNormSpec::sweep_grid(&config(9));
+        let error = GdnRecurrentDecodeGatedNormSpec::validate_config(&config(9)).unwrap_err();
+        assert!(error.to_string().contains("tokens_per_request"), "{error}");
     }
 
     #[test]
-    #[should_panic(expected = "tokens_per_request")]
     fn rejects_zero_tokens_per_request() {
-        GdnRecurrentDecodeGatedNormSpec::sweep_grid(&config(0));
+        let error = GdnRecurrentDecodeGatedNormSpec::validate_config(&config(0)).unwrap_err();
+        assert!(error.to_string().contains("tokens_per_request"), "{error}");
     }
 
     /// The payload must carry exactly the Python args (num_tokens = q · batch).

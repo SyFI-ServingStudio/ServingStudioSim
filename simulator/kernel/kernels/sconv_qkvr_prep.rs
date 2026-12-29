@@ -73,32 +73,28 @@ fn rel_proj_switch_tokens(config: &SconvQkvrPrepKernelConfig) -> [u32; 2] {
     REL_PROJ_THROUGHPUT_ROWS.map(|rows| rows.div_ceil(config.num_q_heads))
 }
 
-fn validate_config(config: &SconvQkvrPrepKernelConfig) {
-    // fused_qkvr_prep asserts both (qkvr_prep.py:820-821).
-    assert_eq!(config.head_dim, 128, "fused_qkvr_prep needs head_dim 128");
-    assert_eq!(config.d_rel, 16, "fused_qkvr_prep needs d_rel 16");
-    assert!(
-        config.num_kv_heads > 0 && config.num_q_heads % config.num_kv_heads == 0,
-        "num_q_heads must be a multiple of num_kv_heads, got {}/{}",
-        config.num_q_heads,
-        config.num_kv_heads
-    );
-    assert!(config.rel_extent > 0, "rel_extent must be positive");
-    assert_eq!(
-        config.dtype,
-        DType::Bf16,
-        "the conv-state cache is bf16 only"
-    );
-}
-
 impl KernelSpec for SconvQkvrPrepSpec {
     type Config = SconvQkvrPrepKernelConfig;
     type Input = SconvQkvrPrepKernelInput;
     const KIND: KernelKind = "sconv_qkvr_prep";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // fused_qkvr_prep asserts both (qkvr_prep.py:820-821).
+        anyhow::ensure!(config.head_dim == 128, "fused_qkvr_prep needs head_dim 128, got {}", config.head_dim);
+        anyhow::ensure!(config.d_rel == 16, "fused_qkvr_prep needs d_rel 16, got {}", config.d_rel);
+        anyhow::ensure!(
+            config.num_kv_heads > 0 && config.num_q_heads > 0 && config.num_q_heads % config.num_kv_heads == 0,
+            "num_q_heads must be a multiple of num_kv_heads, got {}/{}",
+            config.num_q_heads,
+            config.num_kv_heads
+        );
+        anyhow::ensure!(config.rel_extent > 0, "rel_extent must be positive");
+        anyhow::ensure!(config.dtype == DType::Bf16, "the conv-state cache is bf16 only, not {}", config.dtype.as_str());
+        Ok(())
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        validate_config(config);
         let mut tokens = vec![
             1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 80, 96, 112, 120, 127,
             128, 136, 152, 176, 192, 224, 256, 288, 320, 384, 448, 512, 640, 768, 896, 1024, 1088,
@@ -235,10 +231,10 @@ mod tests {
     /// The production call asserts head_dim 128; a config that slipped past
     /// would profile a shape vLLM never runs.
     #[test]
-    #[should_panic(expected = "head_dim 128")]
     fn rejects_a_head_dim_the_call_asserts_away() {
         let mut cfg = config(512, false);
         cfg.head_dim = 64;
-        SconvQkvrPrepSpec::sweep_grid(&cfg);
+        let error = SconvQkvrPrepSpec::validate_config(&cfg).unwrap_err();
+        assert!(error.to_string().contains("head_dim 128"), "{error}");
     }
 }

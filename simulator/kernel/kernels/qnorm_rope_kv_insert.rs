@@ -53,18 +53,20 @@ impl KernelSpec for QnormRopeKvInsertSpec {
     const KIND: KernelKind = "qnorm_rope_kv_insert";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
-    fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        assert_eq!(
-            (
-                config.num_heads,
-                config.padded_heads,
-                config.head_dim.get(),
-                config.rope_dim.get(),
-                config.block_size
-            ),
-            (64, 64, 512, 64, 256)
-        );
-        assert_eq!(f64::from_bits(config.rms_eps_bits), 1.0e-6);
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // head_dim and rope_dim are the kernel's own (kHeadDim, kRopeDim in vLLM's
+        // fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu). It also runs other head counts and pages; no row was measured at them.
+        let dims = (config.head_dim.get(), config.rope_dim.get());
+        anyhow::ensure!(dims == (512, 64), "the kernel is compiled for (head_dim, rope_dim) (512, 64), got {dims:?}");
+        let launch = (config.num_heads, config.padded_heads, config.block_size);
+        anyhow::ensure!(launch == (64, 64, 256), "(num_heads, padded_heads, block_size) is measured at (64, 64, 256) only, got {launch:?}");
+        // A runtime scalar that does not change the launch, but part of the rows' key.
+        let eps = f64::from_bits(config.rms_eps_bits);
+        anyhow::ensure!(eps == 1.0e-6, "rms_eps is measured at 1e-6 only, got {eps}");
+        Ok(())
+    }
+
+    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         let mut tokens = Axis::chain([
             Axis::pow2(0, 9),
             Axis::values([1023, 1024, 1025]),

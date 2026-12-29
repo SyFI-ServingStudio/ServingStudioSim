@@ -10,7 +10,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
-use crate::routing::RoutingDistribution;
+use crate::routing::{check_selections_fit, RoutingDistribution};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -44,6 +44,11 @@ impl KernelSpec for Fp8BlockscaleGroupedGemmSpec {
     const KIND: KernelKind = "fp8_blockscale_grouped_gemm";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        check_selections_fit(config.experts_per_token)?;
+        Ok(())
+    }
+
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::chain([
             Axis::values([1, 4, 8, 16, 32, 48]),
@@ -65,7 +70,7 @@ impl KernelSpec for Fp8BlockscaleGroupedGemmSpec {
             let num_input_tokens = num_input_tokens as u32;
             let global_expert_selections = num_input_tokens
                 .checked_mul(config.experts_per_token)
-                .expect("num_input_tokens * experts_per_token must fit u32");
+                .expect("validate_config keeps the grid's selections in u32");
             let per_group_batches = RoutingDistribution::to_per_expert_counts(
                 global_expert_selections,
                 &config.local_ppm,

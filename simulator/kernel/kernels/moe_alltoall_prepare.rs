@@ -53,6 +53,12 @@ impl KernelSpec for MoeAlltoallPrepareSpec {
     const KIND: KernelKind = "moe_alltoall_prepare";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // A token picks distinct expert slots.
+        anyhow::ensure!(config.top_k <= config.slot_count, "top_k {} cannot exceed slot_count {}", config.top_k, config.slot_count);
+        Ok(())
+    }
+
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // The full token ladder, unbounded by memory: the only token-sized
         // allocations here are the `tokens x top_k` index and scale tables,
@@ -72,12 +78,6 @@ impl KernelSpec for MoeAlltoallPrepareSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        assert!(
-            config.top_k <= config.slot_count,
-            "top_k {} cannot exceed slot_count {}",
-            config.top_k,
-            config.slot_count
-        );
         grid.expand_1d(|tokens_per_rank| {
             ArgsPayload::new()
                 .with("backend", backend)

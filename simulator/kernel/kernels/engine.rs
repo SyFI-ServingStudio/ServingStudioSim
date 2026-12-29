@@ -225,15 +225,16 @@ pub trait KernelSpec: 'static {
         backend: &'static str,
     ) -> Vec<ArgsPayload>;
 
-    /// Reject a config whose external inputs cannot be read, before anything
-    /// builds on them.
+    /// Refuse a config this kind cannot price: one the real kernel does not
+    /// run, one that contradicts itself, one outside the values its rows were
+    /// measured at, or one whose external inputs cannot be read. The message
+    /// says which; a comment names the source (`simulator/kernel/README.md`,
+    /// "Limits").
     ///
-    /// `enumerate` has no error channel -- it fills a grid, and a kernel with
-    /// nothing to say about a cell has no way to say so -- which is right for
-    /// the arithmetic every kernel does there, but not for a config that names
-    /// a file. An arch builder proves such a file readable when it constructs
-    /// the config; a config deserialized straight from JSON never went through
-    /// one, so this runs at that boundary, and before any price grid is built.
+    /// Every check on the config belongs here, not in `sweep_grid` or
+    /// `enumerate`: they have no error channel. This runs before either, both
+    /// for a config an arch builds and for one deserialized from JSON, so they
+    /// may rely on what it admits.
     ///
     /// Default: nothing to check.
     fn validate_config(_config: &Self::Config) -> anyhow::Result<()> {

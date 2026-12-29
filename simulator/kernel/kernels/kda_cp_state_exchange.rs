@@ -44,6 +44,11 @@ impl KernelSpec for KdaCpStateExchangeSpec {
     const KIND: KernelKind = "kda_cp_state_exchange";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(config.num_gpus >= 2, "the state scan needs >= 2 ranks, got {}", config.num_gpus);
+        Ok(())
+    }
+
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::values([8, 16, 32, 64])])
     }
@@ -57,7 +62,6 @@ impl KernelSpec for KdaCpStateExchangeSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        assert!(config.num_gpus >= 2, "the state scan needs >= 2 ranks");
         grid.expand_1d(|heads| {
             ArgsPayload::new()
                 .with("backend", backend)

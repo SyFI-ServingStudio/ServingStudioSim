@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
-use crate::routing::RoutingDistribution;
+use crate::routing::{check_selections_fit, RoutingDistribution};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -37,29 +37,9 @@ pub struct Mxfp4MarlinMoeGemmKernelInput {
     pub num_input_tokens: u32,
 }
 
-/// Returns the number of local experts (`E = w1.size(0)` in vLLM's
-/// `fused_marlin_moe`), one per `local_ppm` entry.
-fn validate_config(config: &Mxfp4MarlinMoeGemmKernelConfig) -> u32 {
-    assert_eq!(
-        config.dtype,
-        DType::Bf16,
-        "Marlin activation dtype must be bf16"
-    );
-    assert!(config.routing_top_k > 0, "routing_top_k must be positive");
-    assert!(
-        config.n.get() > 0 && config.k.get() > 0,
-        "Marlin n and k must be positive"
-    );
-    assert!(
-        !config.local_ppm.is_empty(),
-        "local_ppm must hold one entry per local expert"
-    );
-    let total_ppm: u64 = config.local_ppm.iter().map(|&value| u64::from(value)).sum();
-    assert!(
-        (1..=1_000_000).contains(&total_ppm),
-        "local ppm mass must be valid"
-    );
-    u32::try_from(config.local_ppm.len()).expect("local expert count must fit u32")
+/// `E = w1.size(0)` in vLLM's `fused_marlin_moe`: one local expert per `local_ppm` entry.
+fn num_local_experts(config: &Mxfp4MarlinMoeGemmKernelConfig) -> u32 {
+    config.local_ppm.len() as u32
 }
 
 pub fn marlin_block_size_m(
@@ -98,9 +78,20 @@ impl KernelSpec for Mxfp4MarlinMoeGemmSpec {
     const KIND: KernelKind = "mxfp4_marlin_moe_gemm";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // The dtype the runner launches (`mxfp4_marlin_moe_gemm_vllm_marlin.py`).
+        anyhow::ensure!(config.dtype == DType::Bf16, "Marlin activation dtype must be bf16, not {}", config.dtype.as_str());
+        anyhow::ensure!(config.routing_top_k > 0, "routing_top_k must be positive");
+        check_selections_fit(config.routing_top_k)?;
+        anyhow::ensure!(config.n.get() > 0 && config.k.get() > 0, "Marlin n and k must be positive");
+        anyhow::ensure!(!config.local_ppm.is_empty(), "local_ppm must hold one entry per local expert");
+        let total_ppm: u64 = config.local_ppm.iter().map(|&value| u64::from(value)).sum();
+        anyhow::ensure!((1..=1_000_000).contains(&total_ppm), "local ppm mass must be in 1..=1000000, got {total_ppm}");
+        Ok(())
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        let num_local_experts = validate_config(config);
-        SweepGrid::new(vec![token_axis(config.routing_top_k, num_local_experts)])
+        SweepGrid::new(vec![token_axis(config.routing_top_k, num_local_experts(config))])
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
@@ -112,12 +103,12 @@ impl KernelSpec for Mxfp4MarlinMoeGemmSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        let num_local_experts = validate_config(config);
+        let num_local_experts = num_local_experts(config);
         grid.expand_1d(|num_input_tokens| {
             let num_input_tokens = num_input_tokens as u32;
             let global_expert_selections = num_input_tokens
                 .checked_mul(config.routing_top_k)
-                .expect("num_input_tokens * routing_top_k must fit u32");
+                .expect("validate_config keeps the grid's selections in u32");
             let per_group_batches = RoutingDistribution::to_per_expert_counts(
                 global_expert_selections,
                 &config.local_ppm,

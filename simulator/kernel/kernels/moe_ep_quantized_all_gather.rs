@@ -43,6 +43,20 @@ impl KernelSpec for MoeEpQuantizedAllGatherSpec {
     const KIND: KernelKind = "moe_ep_quantized_all_gather";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // PyNcclCommunicator accepts any world size but disables itself at one rank, where no collective runs.
+        anyhow::ensure!(config.num_gpus >= 2, "EP all-gather needs >= 2 ranks, got {}", config.num_gpus);
+        // The formats the runner packs (`_QUANTIZED_SCALE_GROUP` of `moe_ep_collectives_vllm_pynccl.py`).
+        anyhow::ensure!(
+            matches!(config.activation_dtype, DType::Nvfp4E2m1 | DType::Mxfp8E4m3),
+            "the quantized EP all-gather is measured for nvfp4_e2m1 and mxfp8_e4m3, not {}",
+            config.activation_dtype.as_str()
+        );
+        // One node over NVLink, or the job's nodes over InfiniBand (vllm_pynccl).
+        anyhow::ensure!(matches!(config.fabric.as_str(), "nvlink" | "infiniband"), "fabric must be nvlink or infiniband, got {:?}", config.fabric);
+        Ok(())
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         collective_grid_with_totals(config.max_total_tokens, &config.extra_total_tokens)
     }
@@ -63,13 +77,6 @@ impl KernelSpec for MoeEpQuantizedAllGatherSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        assert!(config.num_gpus >= 2, "EP all-gather needs >= 2 ranks");
-        assert!(matches!(
-            config.activation_dtype,
-            DType::Nvfp4E2m1 | DType::Mxfp8E4m3
-        ));
-        // One node over NVLink, or the job's nodes over InfiniBand (vllm_pynccl).
-        assert!(matches!(config.fabric.as_str(), "nvlink" | "infiniband"));
         grid.expand_2d(|total, ragged_max| {
             let per_rank_tokens =
                 canonical_tokens(config.num_gpus, total as u32, ragged_max as u32)

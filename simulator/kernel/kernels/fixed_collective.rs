@@ -54,6 +54,14 @@ impl KernelSpec for FixedCollectiveSpec {
     const KIND: KernelKind = "fixed_collective";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(config.num_gpus >= 2, "a collective needs at least 2 GPUs, got {}", config.num_gpus);
+        // The runner launches one node's rank group (`fixed_collective.py`).
+        anyhow::ensure!(config.fabric == Fabric::Nvlink, "fixed_collective is measured over nvlink only, not {}", config.fabric.as_str());
+        anyhow::ensure!(!config.extra_bytes_per_peer.contains(&0), "a collective grid payload must be positive");
+        Ok(())
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         // Whole-cache broadcasts can exceed 4 GiB. The other operations'
         // inputs are activation or cache shards from a single step.
@@ -67,10 +75,7 @@ impl KernelSpec for FixedCollectiveSpec {
             sizes.extend([size as f64, (size + size / 2) as f64]);
         }
         sizes.push((1u64 << last) as f64);
-        sizes.extend(config.extra_bytes_per_peer.iter().map(|&bytes| {
-            assert!(bytes > 0, "a collective grid payload must be positive");
-            bytes as f64
-        }));
+        sizes.extend(config.extra_bytes_per_peer.iter().map(|&bytes| bytes as f64));
         sizes.sort_unstable_by(f64::total_cmp);
         sizes.dedup();
         SweepGrid::new(vec![sizes])
@@ -85,8 +90,6 @@ impl KernelSpec for FixedCollectiveSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        assert!(config.num_gpus >= 2);
-        assert_eq!(config.fabric, Fabric::Nvlink);
         grid.expand_1d(|size| {
             ArgsPayload::new()
                 .with("backend", backend)

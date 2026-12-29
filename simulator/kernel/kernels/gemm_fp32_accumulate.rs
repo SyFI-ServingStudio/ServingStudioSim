@@ -41,7 +41,9 @@ impl KernelSpec for GemmFp32AccumulateSpec {
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        // The GEMM token axis through 8192 rows (requests per step).
+        // The GEMM token axis through 8192 rows (requests per step). That is
+        // where the measurements stop, not a kernel limit: cuBLASLt takes any
+        // row count, and the runner any positive one.
         let m: Vec<f64> = Axis::chain([Axis::pow2(0, 4), Axis::token_axis()])
             .into_iter()
             .filter(|&m| m <= 8192.0)

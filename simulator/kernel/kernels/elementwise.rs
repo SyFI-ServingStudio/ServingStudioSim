@@ -42,7 +42,11 @@ pub struct ElementwiseSpec;
 /// First point of `Axis::token_axis()`, the grid's lower edge.
 const MIN_GRID_TOKENS: u32 = 32;
 
-/// Largest input plus output one GPU can hold while profiling (128 GiB).
+/// Largest input plus output one GPU holds while profiling: 128 GiB, the most
+/// that fits an H200 (141 GB) in powers of two. The two buffers are all this
+/// kernel allocates, so it needs no room beside them, and rows are measured up
+/// to this size on H200 and B200; the 32 GiB of
+/// [`crate::sweep::MAX_PROFILE_ALLOCATION_BYTES`] would drop measured cells.
 const MAX_PROFILED_BYTES: u64 = 128 << 30;
 
 /// Bytes the profiler counts for `tokens`: input plus output.

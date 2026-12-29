@@ -35,8 +35,10 @@ const BATCH_TAIL: [u32; 9] = [16, 24, 32, 48, 64, 96, 128, 192, 256];
 /// and the cache extends that line past the last one.
 const CONTEXT_KNOTS: [u32; 8] = [1, 256, 1024, 4096, 16384, 32768, 65536, 131072];
 const FILL_KNOTS: [f64; 4] = [0.0, 0.25, 0.5, 1.0];
-/// Profiling cap on one batch's KV bytes (the runner's `_MAX_KV_BYTES`).
-const MAX_KV_BYTES: f64 = (32u64 << 30) as f64;
+/// Most KV bytes the runner of both paged attention kinds builds a batch with
+/// (`_MAX_KV_BYTES` in `profiling/runners/attention/paged_attn_batch_trtllm_gen.py`).
+/// It refuses a larger one, so the two values must stay equal.
+pub(crate) const MAX_KV_BYTES: f64 = (32u64 << 30) as f64;
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PagedAttnBatchDecodeKernelConfig {
@@ -177,6 +179,12 @@ impl KernelSpec for PagedAttnBatchDecodeSpec {
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         sm_count(&config.gpu_name)?;
+        anyhow::ensure!(
+            config.num_kv_heads.get() > 0 && config.num_qo_heads.get() % config.num_kv_heads.get() == 0,
+            "num_qo_heads must be a multiple of num_kv_heads, got {}/{}",
+            config.num_qo_heads.get(),
+            config.num_kv_heads.get()
+        );
         if let Some(window) = config.sliding_window {
             anyhow::ensure!(
                 window > 0,
@@ -193,10 +201,6 @@ impl KernelSpec for PagedAttnBatchDecodeSpec {
     }
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        assert!(
-            config.num_qo_heads.get() % config.num_kv_heads.get() == 0,
-            "num_qo_heads must be a multiple of num_kv_heads"
-        );
         SweepGrid::new(vec![
             config.batch_axis(),
             config.context_axis(),

@@ -181,9 +181,13 @@ impl KernelSpec for DsaSparseMlaPrefillSpec {
     const KIND: KernelKind = "dsa_sparse_mla_prefill";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(config.max_model_len > 0, "max_model_len must be positive");
+        anyhow::ensure!(config.softmax_scale_denominator > 0, "softmax_scale_denominator must be positive");
+        Ok(())
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        assert!(config.max_model_len > 0);
-        assert!(config.softmax_scale_denominator > 0);
         SweepGrid::new(vec![
             Axis::values([1, 8, 24, 64, 128, 256, 512, 1024, 1536, 2048, 8192]),
             Axis::values([1, 2, 4, 8, 16, 64]),

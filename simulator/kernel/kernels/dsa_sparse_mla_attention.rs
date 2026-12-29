@@ -125,27 +125,14 @@ impl ValidCountsPattern {
     ///
     /// Unpooled patterns clip at the `selected_k` page-table width. The pooled
     /// pattern keeps `index_topk` whole pools plus up to `index_kpool - 1`
-    /// trailing tokens (vLLM `_expand_pools_and_append_tail`), which must fit
-    /// the page table.
+    /// trailing tokens (vLLM `_expand_pools_and_append_tail`), which
+    /// `validate_config` holds to the page table.
     fn valid_count_cap(self, selected_k: u32) -> u32 {
         match self {
             Self::PooledUniformFull {
                 index_topk,
                 index_kpool,
-            } => {
-                assert!(
-                    index_topk > 0 && index_kpool > 0,
-                    "pooled index_topk and index_kpool must be positive"
-                );
-                let cap = index_topk
-                    .checked_add(index_kpool - 1)
-                    .expect("pooled valid-count cap overflows u32");
-                assert!(
-                    cap <= selected_k,
-                    "pooled valid-count cap {cap} exceeds selected_k {selected_k}"
-                );
-                cap
-            }
+            } => index_topk + index_kpool - 1,
             Self::UniformFull | Self::CausalTail | Self::SpeculativeGroups { .. } => selected_k,
         }
     }
@@ -202,6 +189,28 @@ impl KernelSpec for DsaSparseMlaAttentionSpec {
 
     const KIND: KernelKind = "dsa_sparse_mla_attention";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
+
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(config.softmax_scale_denominator > 0, "softmax_scale_denominator must be positive");
+        match config.valid_counts_pattern {
+            ValidCountsPattern::UniformFull | ValidCountsPattern::CausalTail => {}
+            ValidCountsPattern::SpeculativeGroups { group_size } => {
+                // The largest grid values, which must stay u32: the last query point and the context where every row is full.
+                let largest = u64::from(SPECULATIVE_QUERY_AXIS[SPECULATIVE_QUERY_AXIS.len() - 1] / 2) * u64::from(group_size);
+                let saturated = u64::from(config.selected_k) + u64::from(group_size);
+                anyhow::ensure!(
+                    group_size > 0 && largest.max(saturated) <= u64::from(u32::MAX),
+                    "speculative group_size must be positive and keep the grid in u32, got {group_size}"
+                );
+            }
+            ValidCountsPattern::PooledUniformFull { index_topk, index_kpool } => {
+                anyhow::ensure!(index_topk > 0 && index_kpool > 0, "pooled index_topk and index_kpool must be positive");
+                let cap = u64::from(index_topk) + u64::from(index_kpool) - 1;
+                anyhow::ensure!(cap <= u64::from(config.selected_k), "pooled valid-count cap {cap} exceeds selected_k {}", config.selected_k);
+            }
+        }
+        Ok(())
+    }
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         let (query_axis, cache_axis): (Vec<u32>, Vec<u32>) = match config.valid_counts_pattern {
@@ -278,10 +287,6 @@ impl KernelSpec for DsaSparseMlaAttentionSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        assert!(
-            config.softmax_scale_denominator > 0,
-            "softmax_scale_denominator must be positive"
-        );
         grid.expand_2d(|num_queries, second| {
             let num_queries = num_queries as u32;
             // The causal-tail grid's second axis is the prefix before the chunk.
@@ -410,7 +415,6 @@ fn canonical_pooled_counts(q: u32, s: u32, index_topk: u32, index_kpool: u32) ->
 /// count fixed keeps the measured batch sizes — and the odd-Q holes the R.4 gate
 /// removed — aligned across group sizes.
 fn speculative_query_axis(group_size: u32) -> Vec<u32> {
-    assert!(group_size > 0, "speculative group_size must be positive");
     if group_size == 2 {
         return SPECULATIVE_QUERY_AXIS.to_vec();
     }
@@ -419,7 +423,7 @@ fn speculative_query_axis(group_size: u32) -> Vec<u32> {
         .map(|num_queries| {
             (num_queries / 2)
                 .checked_mul(group_size)
-                .expect("speculative query axis overflows u32")
+                .expect("validate_config keeps the query axis in u32")
         })
         .collect()
 }
@@ -437,7 +441,7 @@ fn speculative_cache_axis(group_size: u32, selected_k: u32) -> Vec<u32> {
     }
     let saturated_context = selected_k
         .checked_add(group_size - 1)
-        .expect("speculative saturation boundary overflows u32");
+        .expect("validate_config keeps the saturation boundary in u32");
     let mut axis = SPECULATIVE_CACHE_AXIS.to_vec();
     axis.extend(
         [
@@ -451,7 +455,7 @@ fn speculative_cache_axis(group_size: u32, selected_k: u32) -> Vec<u32> {
             saturated_context,
             saturated_context
                 .checked_add(1)
-                .expect("speculative saturation guard overflows u32"),
+                .expect("validate_config keeps the saturation guard in u32"),
         ]
         .into_iter()
         .filter(|value| *value > 0),
@@ -898,11 +902,11 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "exceeds selected_k")]
     fn pooled_cap_must_fit_the_page_table() {
         let mut cfg = pooled_config();
         cfg.selected_k = 2048;
-        DsaSparseMlaAttentionSpec::sweep_grid(&cfg);
+        let error = DsaSparseMlaAttentionSpec::validate_config(&cfg).unwrap_err();
+        assert!(error.to_string().contains("exceeds selected_k"), "{error}");
     }
 
     /// Catches the pooled pattern escaping the TRTLLM >32,768-query guard.

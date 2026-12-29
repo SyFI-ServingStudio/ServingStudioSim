@@ -51,34 +51,30 @@ pub struct QPadKvRopeMxfp8InsertKernelInput {
 
 pub struct QPadKvRopeMxfp8InsertSpec;
 
-fn validate_config(config: &QPadKvRopeMxfp8InsertKernelConfig) {
-    assert!(
-        LIVE_HEADS.contains(&config.num_heads),
-        "num_heads must be one of {LIVE_HEADS:?}, got {}",
-        config.num_heads
-    );
-    let padded = if config.num_heads <= 64 { 64 } else { 128 };
-    assert!(
-        config.padded_heads == padded
-            || (config.padded_heads == 0 && config.num_heads == padded),
-        "padded_heads must be {padded} for {} live heads, or 0 (KV-only) when \
-         the shard is already that wide; got {}",
-        config.num_heads,
-        config.padded_heads
-    );
-    assert_eq!(config.block_size, BLOCK_SIZE, "only the 32-token SWA page");
-    assert_eq!(config.input_dtype, DType::Bf16, "only bf16 input");
-    assert_eq!(config.swa_cache_format, "mxfp8", "only the mxfp8 SWA record");
-}
-
 impl KernelSpec for QPadKvRopeMxfp8InsertSpec {
     type Config = QPadKvRopeMxfp8InsertKernelConfig;
     type Input = QPadKvRopeMxfp8InsertKernelInput;
     const KIND: KernelKind = "q_pad_kv_rope_mxfp8_insert";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
-    fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        validate_config(config);
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(LIVE_HEADS.contains(&config.num_heads), "num_heads must be one of {LIVE_HEADS:?}, got {}", config.num_heads);
+        let padded = if config.num_heads <= 64 { 64 } else { 128 };
+        anyhow::ensure!(
+            config.padded_heads == padded || (config.padded_heads == 0 && config.num_heads == padded),
+            "padded_heads must be {padded} for {} live heads, or 0 (KV-only) when \
+             the shard is already that wide; got {}",
+            config.num_heads,
+            config.padded_heads
+        );
+        // What the runner builds (`q_pad_kv_rope_mxfp8_insert_vllm_cuda.py`): this kind is one variant of the op, named by its format.
+        anyhow::ensure!(config.block_size == BLOCK_SIZE, "block_size is measured at the {BLOCK_SIZE}-token window page only, got {}", config.block_size);
+        anyhow::ensure!(config.input_dtype == DType::Bf16, "q_pad_kv_rope_mxfp8_insert is measured for bf16 input only, not {}", config.input_dtype.as_str());
+        anyhow::ensure!(config.swa_cache_format == "mxfp8", "q_pad_kv_rope_mxfp8_insert writes the mxfp8 record, not {:?}", config.swa_cache_format);
+        Ok(())
+    }
+
+    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::values([
             1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1023, 1024, 1536, 2048,
             3072, 4096, 6144, 8192, 12288, 16384, 32768,
@@ -169,8 +165,8 @@ mod tests {
 
     /// KV-only launches exist only when the shard is already padded wide.
     #[test]
-    #[should_panic(expected = "padded_heads")]
     fn rejects_kv_only_for_a_narrow_shard() {
-        QPadKvRopeMxfp8InsertSpec::sweep_grid(&config(16, 0));
+        let error = QPadKvRopeMxfp8InsertSpec::validate_config(&config(16, 0)).unwrap_err();
+        assert!(error.to_string().contains("padded_heads"), "{error}");
     }
 }

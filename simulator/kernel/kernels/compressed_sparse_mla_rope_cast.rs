@@ -242,41 +242,6 @@ fn wave_keys(pairs: &[(u32, u32)], ratio: u32, per_wave: usize) -> (u32, f64) {
     (rows, total / maxima.len() as f64)
 }
 
-fn validate_config(config: &CompressedSparseMlaRopeCastKernelConfig) {
-    assert!(
-        matches!(config.mode.as_str(), "decode" | "prefill"),
-        "mode must be decode or prefill, got {:?}",
-        config.mode
-    );
-    assert!(
-        config.compress_ratio <= 2,
-        "compress_ratio must be 0, 1 or 2"
-    );
-    assert_eq!(
-        (
-            config.window_size,
-            config.index_topk,
-            config.head_dim.get(),
-            config.rope_dim.get(),
-        ),
-        (WINDOW, INDEX_TOPK, 512, 64),
-        "unsupported (window, index_topk, head_dim, rope_dim)"
-    );
-    match config.num_heads.get() {
-        64 | 128 => {}
-        16 | 32 => assert!(
-            is_decode(config) && config.compress_ratio > 0,
-            "16 or 32 heads (swap-AB) is decode on a compressed layer only"
-        ),
-        other => panic!("num_heads must be 64 or 128 (padded) or 16 or 32 (live), got {other}"),
-    }
-    assert_eq!(
-        config.compressed_cache_format == "none",
-        config.compress_ratio == 0,
-        "compressed_cache_format is 'none' iff compress_ratio == 0"
-    );
-}
-
 fn is_decode(config: &CompressedSparseMlaRopeCastKernelConfig) -> bool {
     config.mode == "decode"
 }
@@ -366,7 +331,7 @@ fn record_bytes(format: &str) -> f64 {
     match format {
         "mxfp8" => f64::from(MXFP8_RECORD_BYTES),
         "nvfp4" => f64::from(NVFP4_RECORD_BYTES),
-        other => panic!("unknown cache format {other:?}"),
+        other => unreachable!("validate_config admits nvfp4 and mxfp8, not {other:?}"),
     }
 }
 
@@ -770,11 +735,33 @@ impl KernelSpec for CompressedSparseMlaRopeCastSpec {
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
-        sm_count(&config.gpu_name).map(drop)
+        sm_count(&config.gpu_name)?;
+        anyhow::ensure!(matches!(config.mode.as_str(), "decode" | "prefill"), "mode must be decode or prefill, got {:?}", config.mode);
+        // The runner's own domain (`_validate_args` of `compressed_sparse_mla_rope_cast.py`), for this and the next two checks.
+        anyhow::ensure!(config.compress_ratio <= 2, "compress_ratio is measured at 0, 1 and 2, not {}", config.compress_ratio);
+        let geometry = (config.window_size, config.index_topk, config.head_dim.get(), config.rope_dim.get());
+        anyhow::ensure!(
+            geometry == (WINDOW, INDEX_TOPK, 512, 64),
+            "(window, index_topk, head_dim, rope_dim) is measured at ({WINDOW}, {INDEX_TOPK}, 512, 64) only, got {geometry:?}"
+        );
+        match config.num_heads.get() {
+            64 | 128 => {}
+            16 | 32 => anyhow::ensure!(
+                is_decode(config) && config.compress_ratio > 0,
+                "16 or 32 heads (swap-AB) is decode on a compressed layer only"
+            ),
+            other => anyhow::bail!("num_heads must be 64 or 128 (padded) or 16 or 32 (live), got {other}"),
+        }
+        let format = config.compressed_cache_format.as_str();
+        anyhow::ensure!(
+            (format == "none") == (config.compress_ratio == 0),
+            "compressed_cache_format is 'none' iff compress_ratio == 0"
+        );
+        anyhow::ensure!(matches!(format, "none" | "nvfp4" | "mxfp8"), "compressed_cache_format must be nvfp4 or mxfp8, got {format:?}");
+        Ok(())
     }
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        validate_config(config);
         SweepGrid::new(vec![
             token_axis(config),
             key_axis(config),
@@ -1117,17 +1104,17 @@ mod tests {
 
     /// Catches swap-AB heads configured for a step the mega kernel serves.
     #[test]
-    #[should_panic(expected = "swap-AB")]
     fn live_heads_are_decode_on_compressed_layers_only() {
-        CompressedSparseMlaRopeCastSpec::sweep_grid(&config_with_heads("prefill", 2, 16));
+        let error = CompressedSparseMlaRopeCastSpec::validate_config(&config_with_heads("prefill", 2, 16)).unwrap_err();
+        assert!(error.to_string().contains("swap-AB"), "{error}");
     }
 
     /// Catches a ratio-0 layer configured with a compressed cache.
     #[test]
-    #[should_panic(expected = "compressed_cache_format")]
     fn swa_only_layer_rejects_compressed_cache() {
         let mut config = config("decode", 0);
         config.compressed_cache_format = "nvfp4".into();
-        CompressedSparseMlaRopeCastSpec::sweep_grid(&config);
+        let error = CompressedSparseMlaRopeCastSpec::validate_config(&config).unwrap_err();
+        assert!(error.to_string().contains("compressed_cache_format"), "{error}");
     }
 }

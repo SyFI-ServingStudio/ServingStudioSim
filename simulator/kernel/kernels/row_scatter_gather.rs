@@ -112,7 +112,7 @@ fn grid(peers: u32, max_total_tokens: u32) -> SweepGrid {
 /// everything) and the rest is spread as evenly as it fits. With fewer rows
 /// than peers the trailing peers carry zero.
 pub fn canonical_peer_tokens(peers: u32, total: u32, imbalance: f64) -> Vec<u32> {
-    assert!(peers >= 1);
+    assert!(peers >= 1, "a split over no peers");
     let equal_share = total.div_ceil(peers);
     let maximum = ((imbalance * f64::from(total) / f64::from(peers)).round() as u32)
         .clamp(equal_share, total);
@@ -138,6 +138,13 @@ impl KernelSpec for RowScatterGatherSpec {
     const KIND: KernelKind = "row_scatter_gather";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(config.num_gpus >= 2, "scatter/gather needs a root and a peer, got {} GPUs", config.num_gpus);
+        // The byte counts, the profiler's and `off_grid`'s, are of 2-byte rows.
+        anyhow::ensure!(config.dtype == DType::Bf16, "row_scatter_gather is measured for bf16 only, not {}", config.dtype.as_str());
+        Ok(())
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         grid(config.num_gpus - 1, config.max_total_tokens)
     }
@@ -151,11 +158,6 @@ impl KernelSpec for RowScatterGatherSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        assert!(
-            config.num_gpus >= 2,
-            "scatter/gather needs a root and a peer"
-        );
-        assert_eq!(config.dtype, DType::Bf16);
         let peers = config.num_gpus - 1;
         grid.expand_2d(|total, imbalance| {
             ArgsPayload::new()
