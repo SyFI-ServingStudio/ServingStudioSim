@@ -17,9 +17,9 @@ use kernel::LeafMetrics;
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Approximation, Extent, NewOutput, Tensor};
-use crate::communication::{mnnvl_all_reduce_workspace, CommunicationGroup};
+use crate::communication::{all_reduce_fusion_config, vllm_mnnvl_all_reduce_workspace, CommunicationGroup};
 use crate::moe_ep::ExpertParallelGroup;
-use crate::{eval_atomic_op, sum_launches, BuiltOp, OpDescription, OpLaunches, SingleKernelOp};
+use crate::{eval_atomic_op, sum_launches, BuiltOp, FusedAllReduceLimit, OpDescription, OpLaunches, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceQuery};
 
 /// How many rows each rank contributes to a communication.
@@ -559,22 +559,12 @@ pub enum AllReducePath {
 /// it can go inside [`repeat`](crate::repeat) and does not create slots that are never used.
 pub fn tensor_parallel_all_reduce(name: &str, input: Tensor, path: AllReducePath, group: CommunicationGroup) -> Tensor {
     let input_info = dsl::tensor_info(input);
-    let fused = AllReduceFusionKernelConfig {
-        backends: Vec::new(),
-        gpu_name: dsl::gpu_name(),
-        num_gpus: group.rank_count,
-        hidden_dim: input_info.last_fixed_dimension().get(),
-        dtype: input_info.dtype,
-        fabric: group.fabric,
-        fused_token_limit: None,
-    };
-    let max_fused_rows = match path {
-        AllReducePath::FusionThenNccl { .. } => AllReduceFusionSpec::max_fused_tokens(&fused),
-        AllReducePath::Nccl => 0,
-    };
+    let fused = (path != AllReducePath::Nccl)
+        .then(|| all_reduce_fusion_config(input_info.last_fixed_dimension().get(), input_info.dtype, group, FusedAllReduceLimit::VllmMessageSize));
+    let max_fused_rows = fused.as_ref().map_or(0, |config| config.fused_token_limit);
     let needs_nccl = !matches!(path, AllReducePath::FusionThenNccl { max_rows } if max_rows <= max_fused_rows);
     let description = TensorParallelAllReduceOpDescription {
-        fused: (path != AllReducePath::Nccl).then_some(fused),
+        fused,
         nccl: needs_nccl.then(|| AllReduceKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric }),
         max_fused_rows,
         bytes_per_row: input_info.bytes_per_row(),
@@ -649,9 +639,9 @@ impl BuiltOp for BuiltTensorParallelAllReduceOp {
         let is_fused_slot = self.fused.is_some() && slot == 0;
         rows > 0 && is_fused_slot == self.uses_fused(rows)
     }
-    /// The fused kernel's, see [`mnnvl_all_reduce_workspace`]; NCCL's own buffers are not known.
+    /// The fused kernel's, see [`vllm_mnnvl_all_reduce_workspace`]; NCCL's own buffers are not known.
     fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
-        self.fused.as_ref().filter(|_| query.slot == 0).and_then(|kernel| mnnvl_all_reduce_workspace(&kernel.config, query.backend))
+        self.fused.as_ref().filter(|_| query.slot == 0).and_then(|kernel| vllm_mnnvl_all_reduce_workspace(&kernel.config, query.backend))
     }
 }
 

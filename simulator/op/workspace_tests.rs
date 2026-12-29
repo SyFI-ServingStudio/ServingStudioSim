@@ -6,7 +6,7 @@ use common::Fabric;
 use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{AllReduceFusionKernelConfig, MhcRmsNormKernelConfig, Nvfp4FusedMoeKernelConfig};
 use kernel::DType;
-use crate::{communication::mnnvl_all_reduce_workspace, mhc::split_k_workspace, moe::trtllm_moe_workspace};
+use crate::{communication::vllm_mnnvl_all_reduce_workspace, mhc::split_k_workspace, moe::trtllm_moe_workspace};
 
 const GPU: &str = "NVIDIA B200";
 
@@ -56,8 +56,8 @@ fn split_k_follows_the_sm_count() {
 #[test]
 fn all_reduce_buffers_are_known_for_the_default_limit_only() {
     let bytes = |num_gpus, backend: &str| {
-        let config = AllReduceFusionKernelConfig { backends: Vec::new(), gpu_name: GPU.into(), num_gpus, hidden_dim: 4096, dtype: DType::Bf16, fabric: Fabric::Nvlink, fused_token_limit: None };
-        mnnvl_all_reduce_workspace(&config, backend).map(|workspaces| workspaces[0].bytes)
+        let config = AllReduceFusionKernelConfig { backends: Vec::new(), gpu_name: GPU.into(), num_gpus, hidden_dim: 4096, dtype: DType::Bf16, fabric: Fabric::Nvlink, fused_token_limit: 4096 };
+        vllm_mnnvl_all_reduce_workspace(&config, backend).map(|workspaces| workspaces[0].bytes)
     };
     assert_eq!(bytes(4, "flashinfer_mnnvl"), Some(3 * 2 * (32 << 20)));
     assert_eq!(bytes(8, "flashinfer_mnnvl"), None);

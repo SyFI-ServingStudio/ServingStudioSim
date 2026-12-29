@@ -14,7 +14,6 @@ use crate::config::{MimoV2VllmParallel, kv_cache_layout, kv_heads_per_rank, kv_p
 use common::Fabric;
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
-use kernel::kernels::all_reduce_fusion::fused_all_reduce_refusal;
 use kernel::kernels::{
     AllReduceResidualRmsNormSpec, AllReduceSpec, ElementwiseSpec, Fa4VarlenAttentionSpec, Fp8PerTokenGroupQuantSpec, GemmFp32OutputSpec, KvCacheAppendSpec,
     Nvfp4FusedMoeSpec, SingleGemmSpec,
@@ -25,7 +24,7 @@ use language::compile::{CompiledProgram, LayerFolding};
 use language::dsl::{self, program, Extent, Tensor};
 use model_shared::iterwise::{single_group, sorted_capture_sizes, with_uniform_decode_rows, UnisonIterwiseModel, UNIFORM_DECODE_ROWS};
 use language::math::{BlockScaleLayout, RoutingRule};
-use op::{self, AllReduceNormNames, CommunicationGroup, ExpertRouting, ExpertWeights, GemmOutput, PagedKvCache, VarlenAttentionHeads, VarlenKvCache};
+use op::{self, AllReduceNormNames, CommunicationGroup, ExpertRouting, ExpertWeights, FusedAllReduceLimit, GemmOutput, PagedKvCache, VarlenAttentionHeads, VarlenKvCache};
 
 const ACTIVATION: DType = DType::Bf16;
 const FUSED_ALL_REDUCE_NORM_BACKENDS: &[&str] = &["flashinfer_mnnvl"];
@@ -177,7 +176,7 @@ impl<'a> MimoV2<'a> {
             model,
             hidden: hidden.clone(),
             tensor_parallel: CommunicationGroup { rank_count: tp.get(), fabric: Fabric::Nvlink },
-            fuses_all_reduce_norm: fused_all_reduce_refusal(FUSED_ALL_REDUCE_NORM_BACKENDS, &parallel.gpu_name, tp.get()).is_none(),
+            fuses_all_reduce_norm: op::fused_all_reduce_refusal(FUSED_ALL_REDUCE_NORM_BACKENDS, &parallel.gpu_name, tp.get()).is_none(),
             routing: ExpertRouting {
                 num_experts: model.n_routed_experts.into(),
                 top_k: model.num_experts_per_tok,
@@ -210,7 +209,7 @@ impl<'a> MimoV2<'a> {
     fn reduce_and_normalize(&self, boundary: &str, partial: Tensor, residual: Tensor, norm_weight: Tensor, separate_norm_tensors: u32) -> (Tensor, Tensor) {
         let fused = format!("{boundary}.ar_norm.fused");
         let names = AllReduceNormNames { all_reduce: &format!("{boundary}.ar_norm.all_reduce"), fused: self.fuses_all_reduce_norm.then_some(fused.as_str()) };
-        op::all_reduce_then_norm(&names, partial, residual, norm_weight, self.tensor_parallel, None, |summed| {
+        op::all_reduce_then_norm(&names, partial, residual, norm_weight, self.tensor_parallel, FusedAllReduceLimit::VllmMessageSize, |summed| {
             let row_bytes = self.hidden.clone() * (separate_norm_tensors * ACTIVATION.size_bytes());
             op::elementwise_with_bytes(&format!("{boundary}.ar_norm.norm"), &[summed, residual, norm_weight], RowCountSource::PaddedTokens, row_bytes.clone(), row_bytes, self.hidden.clone(), ACTIVATION)
         })

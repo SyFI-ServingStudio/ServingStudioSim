@@ -23,7 +23,6 @@ use contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
 use common::Fabric;
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
-use kernel::kernels::all_reduce_fusion::fused_all_reduce_refusal;
 use kernel::kernels::{
     AllReduceFusionSpec, AllReduceResidualRmsNormSpec, AllReduceSpec, Bf16FusedMoeSpec, DsaPersistentTopkDecodeSpec, Nvfp4FusedMoeSpec,
 };
@@ -32,7 +31,7 @@ use language::batch::{IterationBatch, RowCountSource};
 use language::compile::{CompiledProgram, LayerFolding};
 use language::dsl::{self, program, Extent, Tensor};
 use model_shared::dflash2_draft::{draft_batches, Dflash2Draft};
-use op::{self, AllReduceNormNames, CommunicationGroup, GemmOutput};
+use op::{self, AllReduceNormNames, CommunicationGroup, FusedAllReduceLimit, GemmOutput};
 use model_shared::dflash2_draft::checkpoint::GLM53_DFLASH2;
 
 use crate::dflash2::{check_dflash2, Dflash2Deployment};
@@ -98,7 +97,7 @@ impl TensorParallel {
         // Attention launches at the full verify width; from here on only the real rows.
         let partial = dsl::view_with_rows(partial, RowCountSource::Tokens, "attention.output_rows");
         let names = AllReduceNormNames { all_reduce: "attention.all_reduce", fused: Some("attention.all_reduce_residual_norm") };
-        let (residual, normed) = op::all_reduce_then_norm(&names, partial, hidden.residual, layer.post_attention_norm, self.group, None,
+        let (residual, normed) = op::all_reduce_then_norm(&names, partial, hidden.residual, layer.post_attention_norm, self.group, FusedAllReduceLimit::VllmMessageSize,
             |summed| self.each_rank(|_| op::residual_rms_norm("post_attention_norm", summed, hidden.residual, layer.post_attention_norm)));
         let partial = match &layer.feed_forward {
             FeedForward::Dense(mlp) => self.each_rank(|_| mlp.forward(normed)),
@@ -328,7 +327,7 @@ fn check_partition(name: &str, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4D
         None if gpus_per_node == 0 || rank_count % gpus_per_node != 0 => format!("nvl_num_gpu {gpus_per_node} must be a positive divisor of ep_size {rank_count}"),
         None if demanded_experts.is_some() => format!("the expert demand covers {} experts, but the model has {}", demanded_experts.unwrap_or_default(), model.num_experts.get()),
         // The fused all-reduce has been measured at a few TP sizes only; the others have no row in profile.db.
-        None => match fused_all_reduce_refusal(FUSED_ALL_REDUCE_BACKENDS, &parallel.gpu_name, rank_count) {
+        None => match op::fused_all_reduce_refusal(FUSED_ALL_REDUCE_BACKENDS, &parallel.gpu_name, rank_count) {
             Some(reason) => reason,
             None => return Ok(()),
         },

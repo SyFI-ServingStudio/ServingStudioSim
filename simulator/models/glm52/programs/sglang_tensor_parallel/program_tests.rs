@@ -6,7 +6,7 @@ use kernel::{BuildError, Dim, PerfApiBridge};
 use language::compile::LayerFolding;
 use language::dsl;
 use model_shared::iterwise::UnisonIterwiseModel;
-use op::{self, CommunicationGroup};
+use op::{self, CommunicationGroup, FusedAllReduceLimit};
 
 use crate::config::Glm52MtpMode;
 use crate::programs::sglang_tensor_parallel::rules::Glm52SglangNvfp4TpDsaMoeParallel;
@@ -64,7 +64,7 @@ fn every_fused_all_reduce_is_limited_by_sglang_tokens() {
         assert_eq!(launches(model.forward.tree(), |slot_kind, config| slot_kind == kind && config["fused_token_limit"] == 2_048), times, "{kind}");
     }
     dsl::record(GPU, || {
-        let max_rows = |fused_token_limit| op::fused_all_reduce_norm_max_rows(&Dim::lit(6144), DType::Bf16, CommunicationGroup { rank_count: 8, fabric: Fabric::Nvlink }, fused_token_limit);
-        assert_eq!((max_rows(Some(2_048)), max_rows(None)), (2_048, 85));
+        let max_rows = |limit| op::fused_all_reduce_norm_max_rows(&Dim::lit(6144), DType::Bf16, CommunicationGroup { rank_count: 8, fabric: Fabric::Nvlink }, limit);
+        assert_eq!((max_rows(FusedAllReduceLimit::Rows(2_048)), max_rows(FusedAllReduceLimit::VllmMessageSize)), (2_048, 85));
     });
 }

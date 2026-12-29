@@ -2,7 +2,6 @@
 use contract::kv_layout::KvCacheLayout;
 use contract::UnifiedArchInput;
 use kernel::expert_demand::ExpertDemand;
-use kernel::kernels::all_reduce_fusion::fused_all_reduce_refusal;
 use kernel::BuildError;
 use anyhow::{ensure, Result};
 use crate::config::{DeepseekV41AttentionEntry, DeepseekV41ModelCfg, ARCH_KIND};
@@ -255,7 +254,7 @@ pub(crate) fn engine_rules(
     }
     // The GPU is not pinned: a GPU without rows is a profile.db gap the
     // cache reports. Only the fused all-reduce needs vLLM's FlashInfer budget.
-    if let Some(reason) = fused_all_reduce_refusal(ALL_REDUCE_BACKENDS, &parallel.gpu_name, TP_SIZE)
+    if let Some(reason) = op::fused_all_reduce_refusal(ALL_REDUCE_BACKENDS, &parallel.gpu_name, TP_SIZE)
     {
         return Err(fit_failed(reason));
     }

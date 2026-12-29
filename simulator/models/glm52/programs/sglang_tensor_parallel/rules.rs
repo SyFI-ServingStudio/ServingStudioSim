@@ -11,10 +11,10 @@ use crate::kv_layout::mla_dsa_kv_cache_layout;
 pub(crate) const NUM_LAYERS: u32 = 78;
 
 /// SGLang runs the FlashInfer fused all-reduce for any batch of at most this
-/// many tokens, with no byte limit (`FUSE_ALLREDUCE_MAX_BATCH_SIZE`,
-/// `layers/communicator.py:162-179`); the workspace is pre-sized for it
-/// (`model_executor/runner/base_runner.py:265-276`). vLLM's byte cap (1 MiB =
-/// 85 tokens at TP8) does not apply to SGLang.
+/// many tokens, with no byte limit (`FUSE_ALLREDUCE_MAX_BATCH_SIZE`, SGLang
+/// 9d547e19, `layers/layer_boundary/residual/add_norm.py:142-158`); the
+/// workspace is pre-sized for it (`model_executor/runner/base_runner.py:329`).
+/// vLLM's byte cap (1 MiB = 85 tokens at TP8) does not apply to SGLang.
 pub(crate) const SGLANG_MAX_FUSED_TOKENS: u32 = 2_048;
 
 #[derive(Clone, Debug)]

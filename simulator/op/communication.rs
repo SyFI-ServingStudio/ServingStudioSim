@@ -19,7 +19,7 @@ use kernel::Dim;
 use language::batch::{BatchPredicate, IterationBatch, RowCountSource};
 use language::dsl::{self, Approximation, CallKind, Extent, NewOutput, Tensor};
 use language::math::OpMath;
-use crate::{OperandNames, SingleKernelOp};
+use crate::{FusedAllReduceLimit, OperandNames, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceKind, WorkspaceQuery};
 
 /// A communication group: how many ranks, over which interconnect. Set by the deployment.
@@ -128,36 +128,29 @@ pub fn fusion_or_nccl_all_reduce(name: &str, input: Tensor, group: Communication
 /// Like [`fusion_or_nccl_all_reduce`], for deployments that guarantee at most max_rows rows per iteration: when max_rows fits the
 /// workspace, the other path is unreachable, so its slot is not created and its profile rows are not required.
 pub fn fusion_or_nccl_all_reduce_up_to(name: &str, input: Tensor, group: CommunicationGroup, max_rows: u32) -> Tensor {
-    fusion_or_nccl(name, input, group, max_rows, None)
+    fusion_or_nccl(name, input, group, max_rows, FusedAllReduceLimit::VllmMessageSize)
 }
 
 /// Like [`fusion_or_nccl_all_reduce`], with the engine's own row limit per fused launch (SGLang sizes its workspace by rows, not bytes).
 pub fn fusion_or_nccl_all_reduce_with_fused_limit(name: &str, input: Tensor, group: CommunicationGroup, fused_row_limit: u32) -> Tensor {
-    fusion_or_nccl(name, input, group, u32::MAX, Some(fused_row_limit))
+    fusion_or_nccl(name, input, group, u32::MAX, FusedAllReduceLimit::Rows(fused_row_limit))
 }
 
-fn fusion_or_nccl(name: &str, input: Tensor, group: CommunicationGroup, max_rows: u32, fused_token_limit: Option<u32>) -> Tensor {
+fn fusion_or_nccl(name: &str, input: Tensor, group: CommunicationGroup, max_rows: u32, limit: FusedAllReduceLimit) -> Tensor {
     let input_info = dsl::tensor_info(input);
     assert_eq!(input_info.shape.len(), 2, "{name}: the fused all-reduce takes [rows, hidden]");
     let row_count_source = input_info.row_count_source();
-    let fused = AllReduceFusionKernelConfig {
-        backends: Vec::new(),
-        gpu_name: dsl::gpu_name(),
-        num_gpus: group.rank_count,
-        hidden_dim: input_info.last_fixed_dimension().get(),
-        dtype: input_info.dtype,
-        fabric: group.fabric,
-        fused_token_limit,
-    };
-    let max_fused_tokens = AllReduceFusionSpec::max_fused_tokens(&fused);
+    let config = all_reduce_fusion_config(input_info.last_fixed_dimension().get(), input_info.dtype, group, limit);
+    let max_fused_tokens = config.fused_token_limit;
+    let fused = AllReduceFusion { config, limit, row_count_source };
     if max_rows <= max_fused_tokens {
         let output = NewOutput { name: format!("{name}.output"), shape: input_info.shape.clone(), dtype: input_info.dtype };
-        return dsl::record_op(name, Box::new(AllReduceFusion { config: fused, row_count_source }), vec![input], vec![output], vec![])[0];
+        return dsl::record_op(name, Box::new(fused), vec![input], vec![output], vec![])[0];
     }
     let fits = BatchPredicate::row_count_at_most(row_count_source, max_fused_tokens);
     dsl::if_else(&fits, &format!("{name}.reduced"), || {
         let output = NewOutput { name: format!("{name}.output"), shape: input_info.shape.clone(), dtype: input_info.dtype };
-        dsl::record_op(name, Box::new(AllReduceFusion { config: fused, row_count_source }), vec![input], vec![output], vec![])[0]
+        dsl::record_op(name, Box::new(fused), vec![input], vec![output], vec![])[0]
     }, || {
         let large_name = format!("{name}_large");
         let op_description = AllReduce {
@@ -176,9 +169,16 @@ fn fusion_or_nccl(name: &str, input: Tensor, group: CommunicationGroup, max_rows
     })
 }
 
+pub(super) fn all_reduce_fusion_config(hidden: u32, dtype: DType, group: CommunicationGroup, limit: FusedAllReduceLimit) -> AllReduceFusionKernelConfig {
+    let gpu_name = dsl::gpu_name();
+    let fused_token_limit = limit.rows(&gpu_name, group.rank_count, hidden, dtype);
+    AllReduceFusionKernelConfig { backends: Vec::new(), gpu_name, num_gpus: group.rank_count, hidden_dim: hidden, dtype, fabric: group.fabric, fused_token_limit }
+}
+
 #[derive(Clone, Debug)]
 struct AllReduceFusion {
     config: AllReduceFusionKernelConfig,
+    limit: FusedAllReduceLimit,
     row_count_source: RowCountSource,
 }
 
@@ -194,9 +194,9 @@ impl SingleKernelOp for AllReduceFusion {
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["input"], writes: &["output"] }
     }
-    /// See [`mnnvl_all_reduce_workspace`].
+    /// See [`vllm_mnnvl_all_reduce_workspace`]; SGLang's is not modeled.
     fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
-        mnnvl_all_reduce_workspace(&self.config, query.backend)
+        (self.limit == FusedAllReduceLimit::VllmMessageSize).then(|| vllm_mnnvl_all_reduce_workspace(&self.config, query.backend)).flatten()
     }
 }
 
@@ -204,14 +204,14 @@ impl SingleKernelOp for AllReduceFusion {
 /// the most tokens vLLM reduces through FlashInfer. vLLM sizes them once per process from the hidden width
 /// (`distributed/device_communicators/flashinfer_all_reduce.py`). The allocation is rounded up to the GPU's own
 /// granularity, which is not counted.
-pub(super) fn mnnvl_all_reduce_workspace(config: &AllReduceFusionKernelConfig, backend: &str) -> Option<Vec<Workspace>> {
+pub(super) fn vllm_mnnvl_all_reduce_workspace(config: &AllReduceFusionKernelConfig, backend: &str) -> Option<Vec<Workspace>> {
     // `FI_MNNVL_ALLREDUCE_MAX_SIZE_MB` has its own limit for these, larger than the one the kernel config knows.
     let has_tuned_limit = matches!((compute_capability(&config.gpu_name)?, config.num_gpus), ((10, 0) | (10, 3), 8) | ((10, 3), 4 | 16));
-    if backend != "flashinfer_mnnvl" || has_tuned_limit || config.fused_token_limit.is_some() {
+    if backend != "flashinfer_mnnvl" || has_tuned_limit {
         return None;
     }
     let ranks = u64::from(config.num_gpus);
-    let tokens = u64::from(AllReduceFusionSpec::max_fused_tokens(config));
+    let tokens = u64::from(config.fused_token_limit);
     let buffer = 2 * tokens.next_multiple_of(ranks) * u64::from(config.hidden_dim) * u64::from(config.dtype.size_bytes());
     Some(vec![Workspace::shared("fi_allreduce", 3 * buffer.next_multiple_of(32), WorkspaceKind::Persistent)])
 }

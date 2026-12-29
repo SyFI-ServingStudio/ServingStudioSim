@@ -21,7 +21,6 @@ use common::Fabric;
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{AttentionStateMergeSpec, ContiguousVarlenAttentionSpec, MlaCacheGatherDequantSpec};
-use kernel::kernels::all_reduce_fusion::fused_all_reduce_refusal;
 use kernel::kernels::{
     AllReduceFusionSpec, AllReduceSpec, DsaMqaLogitsPrefillSpec, DsaPagedMqaLogitsDecodeSpec, DsaPersistentTopkDecodeSpec, DsaPooledIndexCacheUpdateSpec, DsaSparseIndexRemapSpec,
     DsaSparseMlaAttentionSpec, DsaTopkPrefillSpec, ElementwiseSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec,
@@ -405,7 +404,7 @@ pub fn build_with_paths(model_name: String, model: &Glm53FlashModelCfg, parallel
     folding: LayerFolding, bridge: &PerfApiBridge)
     -> Result<UnisonGlm53FlashTpModel, BuildError> {
     let tensor_parallel_size = u32::from(parallel.tp_size);
-    if let Some(reason) = fused_all_reduce_refusal(&["flashinfer_mnnvl"], &parallel.gpu_name, tensor_parallel_size) {
+    if let Some(reason) = op::fused_all_reduce_refusal(&["flashinfer_mnnvl"], &parallel.gpu_name, tensor_parallel_size) {
         return Err(BuildError::InvalidProgram { program: model_name, reason: format!("tp_size {tensor_parallel_size}: {reason}") });
     }
     let (mut kda_state_bytes, mut kda_state_precision) = (0, KvPrecision::FP32);

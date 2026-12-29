@@ -37,6 +37,7 @@ mod gemm;
 mod hyper_connection;
 mod identity;
 mod group_exchange;
+mod fused_all_reduce_limit;
 mod host_kv;
 mod grouped_gemm;
 pub mod hisparse;
@@ -99,6 +100,7 @@ pub use compressed_token_indexer::{chunked_token_indexer, paged_token_indexer, C
 pub use composition::{fastest, repeat, Candidate};
 pub use dense_latent_attention::{dense_attention, gather_latent_cache, merge_attention_states, DenseAttentionHeads};
 pub use engram::{engram_gate, engram_lookup, EngramTable};
+pub use fused_all_reduce_limit::{fused_all_reduce_refusal, FusedAllReduceLimit};
 pub use host_kv::host_kv_miss_copy;
 pub use moe_alltoall::{moe_alltoall_prepare, moe_alltoall_with_rows, ExpertAlltoall};
 pub use identity::{approximate_dtype, approximate_view, packed, quantized_by_consumer, quantized_by_producer, reshape};

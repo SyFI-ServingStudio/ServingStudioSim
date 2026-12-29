@@ -13,7 +13,7 @@ use language::dsl::{self, Extent, Tensor};
 use model_shared::gqa_blocks::{paged_kv_cache, GqaAttentionBlock, GqaShape, Linear, QueryKeyValue, RESIDUAL_NOT_ADDED};
 use model_shared::grouped_experts::Experts;
 use crate::experts::{ExpertPlacement, EXPERT_RANKS};
-use op::{self, AllReduceNormNames, CommunicationGroup, PointToPointExchange};
+use op::{self, AllReduceNormNames, CommunicationGroup, FusedAllReduceLimit, PointToPointExchange};
 
 /// Deployment facts the model uses.
 pub struct Deployment {
@@ -116,7 +116,7 @@ impl<'a> Qwen3Moe<'a> {
     pub fn attention_with_fused_norm(&self, layer: &Qwen3MoeLayer, hidden: NormedHidden) -> NormedHidden {
         let partial = layer.attention.forward_normed("attn_block", hidden.normed);
         let names = AllReduceNormNames { all_reduce: "attn_block.tp_allreduce", fused: Some("attn_block.tp_allreduce_residual_norm") };
-        let (residual, normed) = op::all_reduce_then_norm(&names, partial, hidden.residual, layer.post_attention_norm, self.deployment.attention_parallel, None,
+        let (residual, normed) = op::all_reduce_then_norm(&names, partial, hidden.residual, layer.post_attention_norm, self.deployment.attention_parallel, FusedAllReduceLimit::VllmMessageSize,
             |summed| op::rms_norm("attn_block.tp_allreduce_fallback_norm", summed, layer.post_attention_norm, None));
         NormedHidden { residual, normed }
     }
@@ -175,7 +175,7 @@ impl<'a> Qwen3Moe<'a> {
         });
         let group = CommunicationGroup { rank_count: self.deployment.experts.rank_count(), fabric: self.deployment.exchange.config.intra_fabric };
         let names = AllReduceNormNames { all_reduce: "moe_combine_allreduce", fused: Some("moe_combine_allreduce_residual_norm") };
-        let (residual, normed) = op::all_reduce_then_norm(&names, dsl::own_rank("moe_ranks", partials), residual, next_norm, group, None,
+        let (residual, normed) = op::all_reduce_then_norm(&names, dsl::own_rank("moe_ranks", partials), residual, next_norm, group, FusedAllReduceLimit::VllmMessageSize,
             |summed| op::rms_norm("moe_combine_fallback_norm", summed, next_norm, None));
         NormedHidden { residual, normed }
     }

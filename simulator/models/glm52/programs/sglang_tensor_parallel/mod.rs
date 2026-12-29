@@ -20,7 +20,6 @@ use crate::programs::sglang_tensor_parallel::rules::{Glm52SglangNvfp4TpDsaMoePar
 use common::Fabric;
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
-use kernel::kernels::all_reduce_fusion::fused_all_reduce_refusal;
 use kernel::kernels::{
     AllReduceFusionSpec, AllReduceResidualRmsNormSpec, AllReduceSpec, DsaIndexCacheAppendSpec, DsaIndexerQRopeQuantSpec, DsaMqaLogitsPrefillSpec, DsaPagedMqaLogitsDecodeSpec,
     DsaPersistentTopkDecodeSpec, DsaSparseMlaAttentionSpec, DsaSparseMlaPrefillSpec, DsaTopkPrefillSpec, ElementwiseSpec, GemmFp32OutputSpec, MlaCacheAppendSpec,
@@ -31,7 +30,7 @@ use language::batch::{BatchPredicate, IterationBatch, RowCountSource};
 use language::compile::{CompiledProgram, LayerFolding};
 use language::dsl::{self, program, Extent, Tensor};
 use model_shared::iterwise::UnisonIterwiseModel;
-use op::{self, AllReduceNormNames, CommunicationGroup, GemmOutput};
+use op::{self, AllReduceNormNames, CommunicationGroup, FusedAllReduceLimit, GemmOutput};
 
 use crate::layers::attention::{AttentionKernels, AttentionPath, SelectedTokens, SparseMlaBlock};
 use crate::batch::{attention_batch, has_rows, rows, ATTENTION};
@@ -104,14 +103,14 @@ impl Glm52Sglang {
     }
 
     fn fused_max_rows(&self, hidden: Tensor) -> u32 {
-        op::fused_all_reduce_norm_max_rows(&hidden.last_dim(), hidden.dtype(), self.group, Some(SGLANG_MAX_FUSED_TOKENS))
+        op::fused_all_reduce_norm_max_rows(&hidden.last_dim(), hidden.dtype(), self.group, FusedAllReduceLimit::Rows(SGLANG_MAX_FUSED_TOKENS))
     }
 
     /// Sums over the ranks, adds the residual, applies next_norm (separate_norm when split). Returns (new residual, normed activation).
     fn all_reduce_and_norm(&self, sublayer: &str, partial: Tensor, residual: Tensor, next_norm: Tensor, separate_norm: impl Fn(Tensor) -> Tensor) -> (Tensor, Tensor) {
         let (all_reduce, fused) = (format!("{sublayer}.all_reduce"), format!("{sublayer}.all_reduce_residual_norm"));
         let names = AllReduceNormNames { all_reduce: &all_reduce, fused: Some(&fused) };
-        op::all_reduce_then_norm(&names, partial, residual, next_norm, self.group, Some(SGLANG_MAX_FUSED_TOKENS), separate_norm)
+        op::all_reduce_then_norm(&names, partial, residual, next_norm, self.group, FusedAllReduceLimit::Rows(SGLANG_MAX_FUSED_TOKENS), separate_norm)
     }
 
     /// Attention (with its sum and norm) and the FFN. Returns the FFN output, not summed over the ranks, and the residual stream.
@@ -169,7 +168,7 @@ fn backend_defaults() -> BackendDefaults {
 fn check_partition(model: &Glm52ModelCfg, parallel: &Glm52SglangNvfp4TpDsaMoeParallel) -> Result<(), String> {
     let tp_size = u32::from(parallel.tp_size);
     // The fused all-reduce has been measured at a few TP sizes only; the others have no row in profile.db.
-    if let Some(reason) = fused_all_reduce_refusal(FUSED_ALL_REDUCE_BACKENDS, &parallel.gpu_name, tp_size) {
+    if let Some(reason) = op::fused_all_reduce_refusal(FUSED_ALL_REDUCE_BACKENDS, &parallel.gpu_name, tp_size) {
         return Err(format!("tp_size {tp_size}: {reason}"));
     }
     if model.moe_intermediate_dim.get() % tp_size != 0 || model.num_attention_heads.get() % tp_size != 0 {
