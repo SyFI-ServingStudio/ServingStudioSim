@@ -65,25 +65,13 @@ const NUM_SLOTS: usize = 3;
 /// Sentinel for a quiescent worker (mirrors `simple_dp`).
 const NO_WAKEUP_TIME: Time = Time::from_ns(u64::MAX);
 
-/// Split `total` ffn→attn bytes across `n` workers by their token share `weights`
-/// (indexed by worker; a shorter/empty slice reads missing entries as 0). Worker `i`
-/// gets `total * weights[i] / sum` — the fraction of the batch's query tokens it owns,
-/// which (QKV bytes being uniform per token) is exactly its share of the transfer; an
-/// empty shard gets 0. Integer-truncated per shard, so the parts can sum to `< total`
-/// by at most `n - 1` bytes — negligible against a multi-KB transfer and below cache
-/// resolution. `sum == 0` (only before a slot's first barrier has produced weights)
-/// falls back to an even split.
-fn split_by_token_share(total: u64, weights: &[u64], n: usize) -> Vec<u64> {
-    let sum: u64 = weights.iter().sum();
-    (0..n)
-        .map(|i| {
-            if sum == 0 {
-                total / n as u64
-            } else {
-                total * weights.get(i).copied().unwrap_or(0) / sum
-            }
-        })
-        .collect()
+/// Split `total` ffn→attn bytes across the workers by their share of the batch's query
+/// tokens (`tokens`, by worker): QKV bytes are uniform per token. Integer-truncated per
+/// worker, so the parts can sum to less than `total` by at most one byte each. An
+/// all-empty no-op iteration moves nothing.
+fn split_by_token_share(total: u64, tokens: &[u64]) -> Vec<u64> {
+    let sum = tokens.iter().sum::<u64>().max(1);
+    tokens.iter().map(|share| total * share / sum).collect()
 }
 
 /// The flush barrier for one in-flight layer of one slot: which participants have
@@ -93,8 +81,7 @@ struct LayerBarrier {
     /// The layer being collected (set from the first report; lockstep ⇒ all match).
     layer: u16,
     /// Workers that reported this layer, each with its query-token count (barrier
-    /// completes at `workers.len()`). The token counts become the slot's next
-    /// `scatter_weights` — the split key for the ffn→attn QKV fan-out.
+    /// completes at `workers.len()`).
     reported: Vec<(WorkerId, u64)>,
     /// Union of reported request sets — the fused ffn batch for this layer.
     reqs: Vec<RequestId>,
@@ -127,15 +114,9 @@ struct SlotSched {
     start: StartBarrier,
     /// The current layer's flush barrier (completes once ALL workers reported it).
     barrier: LayerBarrier,
-    /// Per-worker query-token count (indexed by worker), refreshed from each completed
-    /// barrier's reports. It is the split key for the ffn→attn `scatter`: worker `w` owns
-    /// `weights[w]` of the batch's query tokens, so it receives that fraction of each
-    /// layer's QKV bytes (an empty worker gets 0). Token share is fixed across a forward
-    /// pass, so the value from layer `L-1`'s barrier splits layer `L`'s scatter exactly;
-    /// it is carried across the `Bootstrap` (not reset) so even layer 0's scatter — which
-    /// precedes this iteration's first barrier — splits by the last known share (exact
-    /// for a steady decode loop). Empty only before the very first barrier ⇒ even split.
-    scatter_weights: Vec<u64>,
+    /// Each worker's query tokens this iteration, from its `IterStart`: the split key of
+    /// every ffn→attn `scatter`. Membership is locked there, so it holds for every layer.
+    worker_tokens: Vec<u64>,
 }
 
 impl SlotSched {
@@ -144,7 +125,7 @@ impl SlotSched {
             in_flight: false,
             start: StartBarrier::default(),
             barrier: LayerBarrier::default(),
-            scatter_weights: Vec::new(),
+            worker_tokens: Vec::new(),
         }
     }
 }
@@ -289,8 +270,8 @@ impl<W: AfdAttnWorker> AfdAttnPoolController<W> {
     /// `Bridge{u} → u+1`). Every worker is notified (even one whose slot is empty this
     /// iteration) so it runs the layer as a 0-token no-op and stays a barrier member —
     /// the lockstep the all-workers barrier needs. `out_bytes` is split by each worker's
-    /// **token share** (`scatter_weights`, fixed for the iteration): worker `w` owns
-    /// `weights[w]` of the batch's query tokens, and the QKV bytes are uniform per token,
+    /// **token share** (`worker_tokens`, fixed for the iteration): worker `w` owns
+    /// `worker_tokens[w]` of the batch's query tokens, and the QKV bytes are uniform per token,
     /// so it receives exactly that fraction — an empty shard gets 0 bytes (a 0-byte pull,
     /// but still the notification, so it advances its no-op layer). This is the exact
     /// dual of the attn→ffn pull, which is summed exactly. `total == 0` is the normal
@@ -304,8 +285,7 @@ impl<W: AfdAttnWorker> AfdAttnPoolController<W> {
                 return;
             }
         };
-        let n = self.workers.len();
-        let per_worker = split_by_token_share(out_bytes, &self.slots[slot].scatter_weights, n);
+        let per_worker = split_by_token_share(out_bytes, &self.slots[slot].worker_tokens);
         for (worker_index, bytes) in per_worker.into_iter().enumerate() {
             self.deliver(
                 worker_index,
@@ -447,8 +427,12 @@ impl<W: AfdAttnWorker> AfdAttnPoolController<W> {
         }
 
         let reqs = std::mem::take(&mut s.start.reqs);
-        let total_tokens = s.start.reported.iter().map(|&(_, tokens)| tokens).sum();
-        s.start.reported.clear();
+        s.worker_tokens.clear();
+        s.worker_tokens.resize(n, 0);
+        for (worker, tokens) in s.start.reported.drain(..) {
+            s.worker_tokens[usize::from(worker.0)] = tokens;
+        }
+        let total_tokens = s.worker_tokens.iter().sum();
         self.fire_bootstrap(slot, reqs, total_tokens, tasks);
         true
     }
@@ -492,6 +476,11 @@ impl<W: AfdAttnWorker> AfdAttnPoolController<W> {
             !s.barrier.reported.iter().any(|&(w, _)| w == worker),
             "worker {worker:?} reported slot {slot} twice in one layer"
         );
+        debug_assert_eq!(
+            s.worker_tokens[usize::from(worker.0)],
+            tokens,
+            "worker {worker:?}'s tokens changed within slot {slot}'s iteration"
+        );
         s.barrier.reported.push((worker, tokens));
         s.barrier.reqs.extend_from_slice(reqs);
         s.barrier
@@ -507,16 +496,7 @@ impl<W: AfdAttnWorker> AfdAttnPoolController<W> {
             FfnTaskKind::Bridge { upstream: layer }
         };
         let b = std::mem::take(&mut s.barrier);
-        // Refresh the ffn→attn scatter split from this layer's per-worker token counts,
-        // reusing the slot's `scatter_weights` allocation (fully overwritten each
-        // completed barrier) instead of allocating a fresh `vec![0; n]` per layer.
-        s.scatter_weights.clear();
-        s.scatter_weights.resize(n, 0);
-        for &(w, t) in &b.reported {
-            s.scatter_weights[w.0 as usize] = t;
-        }
-        // Sum the per-shard query-token counts the workers already reported (the same
-        // numbers feeding `scatter_weights`). The shards partition `reqs`, so this
+        // Sum the per-shard query-token counts the workers already reported. The shards partition `reqs`, so this
         // equals a fresh `workload_tokens(reqs)` scan on the ffn side — hand it over
         // so the ffn worker never re-walks the store per layer.
         let total_tokens: u64 = b.reported.iter().map(|&(_, t)| t).sum();
@@ -565,9 +545,6 @@ impl<W: AfdAttnWorker> AfdAttnPoolController<W> {
         self.slots[slot].in_flight = true;
         self.slots[slot].start = StartBarrier::default();
         self.slots[slot].barrier = LayerBarrier::default();
-        // Note: `scatter_weights` is NOT reset here — it carries over from the previous
-        // iteration's last barrier, so layer 0's scatter (which precedes this iteration's
-        // first barrier) still splits by a token share, exact for a steady decode loop.
         tasks.push(FfnTask {
             kind: FfnTaskKind::Bootstrap,
             slot: slot as u8,
@@ -907,18 +884,27 @@ mod tests {
         );
     }
 
-    /// The ffn→attn scatter splits by each worker's token share, NOT evenly: a shard
-    /// owning more query tokens pulls proportionally more of the QKV; an empty shard
-    /// pulls 0. Before any barrier (no weights yet) it falls back to an even split.
+    /// Catches layer 0's QKV split by the previous iteration's tokens: a prefill that
+    /// joins one worker changes the shares, and its `IterStart` already says so.
+    #[test]
+    fn an_iteration_scatters_by_the_tokens_its_start_reported() {
+        let mut p = pool(2, crate::test_helpers::shared_with(&[]));
+        let mut tasks = Vec::new();
+        for (w0, w1) in [(8, 2), (1, 9)] {
+            for (worker, tokens) in [(0, w0), (1, w1)] {
+                p.on_iter_start(0, WorkerId(worker), &[], tokens, &mut tasks);
+            }
+            assert_eq!(p.slots[0].worker_tokens, [w0, w1]);
+            p.slots[0].in_flight = false;
+        }
+    }
+
     #[test]
     fn scatter_splits_bytes_by_token_share() {
-        // 3 shards holding 8 / 2 / 0 tokens → 100 bytes split 80 / 20 / 0.
-        assert_eq!(split_by_token_share(100, &[8, 2, 0], 3), vec![80, 20, 0]);
-        // Single busy shard owns all the bytes (the old members-split result).
-        assert_eq!(split_by_token_share(100, &[5, 0], 2), vec![100, 0]);
-        // No weights yet (before the first barrier) ⇒ even split.
-        assert_eq!(split_by_token_share(9, &[], 3), vec![3, 3, 3]);
-        // Integer truncation loses at most n-1 bytes (7/3 each = 2, sum 6 ≤ 7).
-        assert_eq!(split_by_token_share(7, &[1, 1, 1], 3), vec![2, 2, 2]);
+        assert_eq!(split_by_token_share(100, &[8, 2, 0]), vec![80, 20, 0]);
+        assert_eq!(split_by_token_share(100, &[5, 0]), vec![100, 0]);
+        // Truncation loses at most a byte per worker.
+        assert_eq!(split_by_token_share(7, &[1, 1, 1]), vec![2, 2, 2]);
+        assert_eq!(split_by_token_share(0, &[0, 0]), vec![0, 0]);
     }
 }
