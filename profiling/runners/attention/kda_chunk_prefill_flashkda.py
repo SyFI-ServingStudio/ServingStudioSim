@@ -6,10 +6,9 @@ metrics. DB writes, subprocess selection and registry routing live in L1b.
 Upstream vLLM runs this prefill with FlashKDA by default on SM90/SM10x/SM12x
 (``vllm/models/glm5next/common/kda.py``: ``_resolve_kda_prefill_backend`` and
 ``Glm5NextLinearAttention._flashkda_prefill``). vLLM vendors the kernel from
-vllm-project/FlashKDA (``cmake/external_projects/flashkda.cmake``, ``b59532f`` at
-the alignment fork's upstream base) and registers it as
-``torch.ops._flashkda_C.fwd``; ``vllm_env`` runs that build. The runner calls the
-op positionally, exactly as ``_flashkda_prefill`` does:
+vllm-project/FlashKDA (``cmake/external_projects/flashkda.cmake``, ``a32181e`` in
+v0.36.0) and registers it as ``torch.ops._flashkda_C.fwd``; ``vllm_env`` runs that
+build. The runner calls the op exactly as ``_flashkda_prefill`` does:
 
 - q/k/v are row-strided ``[1,T,H,K]`` views into one ``[T, 3*H*K]`` short-conv
   output, as in the vllm_triton runner. By default they go through
@@ -22,8 +21,9 @@ op positionally, exactly as ``_flashkda_prefill`` does:
   ``[H,T]`` (one copy launch inside ``fwd``) and applies the sigmoid in-kernel.
   The vllm_triton path instead takes an fp32 sigmoid that runs outside its call.
 - ``A_log`` is ``[H]`` and ``dt_bias`` is ``[H,K]``, both fp32 views.
-- ``initial_state`` is fp32 ``[N,H,V,K]`` as ``gather_initial_states`` returns
-  it (random rows for decodes, zero rows for fresh prefills); ``final_state``,
+- ``initial_state`` is fp32 ``[N,H,V,K]``, vLLM's state dtype unless
+  ``--mamba-ssm-cache-dtype bfloat16`` is given, as ``gather_initial_states``
+  returns it (random rows for decodes, zero rows for fresh prefills); ``final_state``,
   ``out`` and the uint8 workspace are preallocated, as vLLM's workspace
   manager hands them over. No checkpoint state is passed.
 - ``cu_seqlens`` is int32, scale is ``head_dim**-0.5``, lower bound ``-5.0``.
@@ -184,7 +184,7 @@ def build_operands(
 
 
 def invoke(fwd: Any, operands: _Operands, head_dim: int, *, strided_qkv: bool = False) -> None:
-    """The positional call ``_flashkda_prefill`` makes, checkpointing off."""
+    """The call ``_flashkda_prefill`` makes, checkpointing off."""
     qkv = (operands.q, operands.k, operands.v)
     fwd(
         *(qkv if strided_qkv else (part.contiguous() for part in qkv)),
@@ -196,11 +196,11 @@ def invoke(fwd: Any, operands: _Operands, head_dim: int, *, strided_qkv: bool = 
         operands.a_log,
         operands.dt_bias,
         LOWER_BOUND,
-        operands.initial_state.contiguous(),
-        operands.final_state,
-        operands.cu_seqlens.contiguous(),
-        None,
-        None,
+        cu_seqlens=operands.cu_seqlens.contiguous(),
+        initial_state=operands.initial_state.contiguous(),
+        final_state=operands.final_state,
+        checkpoint_state=None,
+        checkpoint_offsets=None,
     )
 
 

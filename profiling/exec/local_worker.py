@@ -17,9 +17,11 @@ import sys
 import time
 from pathlib import Path
 
+from profiling.container.images import IMAGES
 from profiling.db.batch import args_to_spec, coerce_args
 from profiling.db.kind import KernelKind
 from profiling.db.registry import find_kernel_profiler_spec
+from profiling.exec.env import IMAGE_MANIFEST
 from profiling.exec.payload import metrics_to_payload, resolve_chunk_backend
 from profiling.instrument import emit, span
 from profiling.profilers.energy import set_energy_enabled
@@ -226,6 +228,13 @@ def _runtime_versions(backend: str) -> dict[str, str | None]:
         backend_version = importlib.metadata.version(package)
     except importlib.metadata.PackageNotFoundError:
         backend_version = None
+    # Most backends are not a package of their own, and a package version does not
+    # say which patches the image carries; the image's input hash covers both.
+    if IMAGE_MANIFEST.is_file():
+        manifest = json.loads(IMAGE_MANIFEST.read_text())
+        name = next(i.name for i in IMAGES.values() if manifest["envs"][0] in i.envs)
+        image = f"image {name}:{manifest['inputs']}"
+        backend_version = f"{backend_version}; {image}" if backend_version else image
     return {
         "cuda_version": str(torch.version.cuda) if torch.version.cuda else None,
         "backend_version": backend_version,

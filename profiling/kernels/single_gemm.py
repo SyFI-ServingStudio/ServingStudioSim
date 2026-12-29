@@ -360,8 +360,8 @@ register(
                 "vLLM's unquantized BF16 linear with --linear-backend=flashinfer_cutedsl: "
                 "flashinfer mm_bf16(backend='cute-dsl') on the [n, k] weight, tactic "
                 "autotuned once per hybrid token bucket and loaded from the persisted "
-                "tactic file (single_gemm.flashinfer_cutedsl_bf16). SM10x only; k must be "
-                "a multiple of 128, otherwise vLLM runs F.linear."
+                "tactic file (single_gemm.flashinfer_cutedsl_bf16). SM10x only; m must be "
+                "at most 32 and k a multiple of 128, otherwise vLLM runs F.linear."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/utils.py",
         ),

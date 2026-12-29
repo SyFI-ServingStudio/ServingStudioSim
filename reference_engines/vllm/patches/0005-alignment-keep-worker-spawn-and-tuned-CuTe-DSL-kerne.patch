@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kan Zhu <kanzhu@cs.washington.edu>
+Date: Tue, 29 Dec 2026 00:08:49 -0800
+Subject: [PATCH] alignment: keep worker spawn and tuned CuTe-DSL kernels
+ deterministic
+
+Workers of one node start from a thread pool, and the NUMA wrapper swaps
+multiprocessing's process-wide spawn executable: hold a lock over the swap, or
+two workers can start with each other's binding.
+
+A multi-rank start that loads a warm FlashInfer autotune file skips the
+tuning passes, which also compiled the CuTe-DSL MXFP8 GEMMs. Compile the
+cached tactic of every M bucket at startup instead of at the first request
+that reaches it (~0.5 s, with every other DP rank waiting).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ vllm/model_executor/warmup/kernel_warmup.py | 92 +++++++++++++++++----
+ vllm/utils/numa_utils.py                    | 18 ++--
+ 2 files changed, 89 insertions(+), 21 deletions(-)
+
+diff --git a/vllm/model_executor/warmup/kernel_warmup.py b/vllm/model_executor/warmup/kernel_warmup.py
+index d94c100496179f89a1e6b0813ebfee813f2fc6bf..a17c13a62cb53ef979db235207b78b566ec8811f 100644
+--- a/vllm/model_executor/warmup/kernel_warmup.py
++++ b/vllm/model_executor/warmup/kernel_warmup.py
+@@ -526,6 +526,80 @@ def _run_flashinfer_autotune_mm_encoder(runner: "GPUModelRunner") -> None:
+         del outputs
+ 
+ 
++def _flashinfer_max_tuning_tokens(runner: "GPUModelRunner", num_tokens: int) -> int:
++    """The largest M a dummy run of ``num_tokens`` tokens tunes for.
++
++    The drafter may use more tokens than the target in the same dummy run, so
++    its max M is included when building the autotune buckets.
++    """
++    max_tuning_tokens = num_tokens
++    speculator = getattr(runner, "speculator", None)
++    if speculator is not None:
++        num_query_per_req = speculator.num_query_per_req
++        num_draft_reqs = min(
++            num_tokens,
++            runner.max_num_reqs,
++            runner.max_num_tokens // num_query_per_req,
++        )
++        max_tuning_tokens = max(max_tuning_tokens, num_draft_reqs * num_query_per_req)
++    return max_tuning_tokens
++
++
++def _warmup_cached_cute_dsl_mxfp8_gemm(runner: "GPUModelRunner") -> None:
++    """Compile the tactic a loaded autotune cache picks for every M bucket of
++    every CuTe-DSL MXFP8 linear shape, target and drafter.
++
++    Tuning compiles every candidate tactic as it profiles it, but a cache hit
++    skips the tuning dummy runs, and FlashInfer keeps compiled CuTe-DSL GEMMs
++    only in process memory. Without this, each bucket's tactic compiles
++    (~0.5 s) the first time serving reaches it, and every other DP rank waits
++    for it in the next collective.
++    """
++    import vllm.utils.flashinfer as fi_utils
++    from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
++        FlashInferCutedslMxfp8LinearKernel,
++    )
++
++    models = [runner.get_model()]
++    get_draft_model = getattr(runner, "get_draft_model", None)
++    draft = get_draft_model() if get_draft_model is not None else None
++    if draft is not None:
++        models.append(draft)
++
++    # One layer per (K, N, dtype): the tactic is keyed on the shape, not the
++    # layer.
++    layers: dict[tuple[int, int, torch.dtype], tuple] = {}
++    for model in models:
++        for module in model.modules():
++            method = getattr(module, "scheme", getattr(module, "quant_method", None))
++            kernel = getattr(method, "kernel", None)
++            if type(kernel) is FlashInferCutedslMxfp8LinearKernel:
++                k, n = module.weight.shape  # column-major [K, N]
++                layers.setdefault((k, n, module.params_dtype), (module, kernel))
++    if not layers:
++        return
++
++    max_tokens = max(
++        _flashinfer_max_tuning_tokens(runner, num_tokens)
++        for num_tokens in _flashinfer_autotune_token_counts(runner)
++    )
++    buckets = fi_utils.flashinfer_get_hybrid_num_tokens_buckets(max_tokens)
++    start = time.perf_counter()
++    with torch.inference_mode():
++        for (k, _n, dtype), (layer, kernel) in layers.items():
++            for m in buckets:
++                x = torch.zeros(m, k, dtype=dtype, device=layer.weight.device)
++                kernel.apply_weights(layer, x)
++    torch.accelerator.synchronize()
++    logger.info(
++        "Compiled cached CuTe-DSL MXFP8 GEMM tactics for %d shapes x %d M buckets "
++        "in %.2fs.",
++        len(layers),
++        len(buckets),
++        time.perf_counter() - start,
++    )
++
++
+ def _run_flashinfer_autotune_dummy_runs(
+     runner: "GPUModelRunner", *, skip_attn: bool = False
+ ) -> None:
+@@ -534,21 +608,7 @@ def _run_flashinfer_autotune_dummy_runs(
+ 
+     dummy_run_kwargs = {"skip_attn": True} if skip_attn else {}
+     for num_tokens in _flashinfer_autotune_token_counts(runner):
+-        # The drafter may use more tokens than this pass in the same dummy run.
+-        # Include its max M when building the autotune buckets.
+-        max_tuning_tokens = num_tokens
+-        speculator = runner.speculator
+-        if speculator is not None:
+-            num_query_per_req = speculator.num_query_per_req
+-            num_draft_reqs = min(
+-                num_tokens,
+-                runner.max_num_reqs,
+-                runner.max_num_tokens // num_query_per_req,
+-            )
+-            max_tuning_tokens = max(
+-                max_tuning_tokens, num_draft_reqs * num_query_per_req
+-            )
+-
++        max_tuning_tokens = _flashinfer_max_tuning_tokens(runner, num_tokens)
+         tuning_buckets = fi_utils.flashinfer_get_hybrid_num_tokens_buckets(
+             max_tuning_tokens
+         )
+@@ -716,3 +776,5 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
+             world.barrier()
+     elif tuner._dirty:
+         tuner.save_configs(str(cache_path))
++    if cache_hit:
++        _warmup_cached_cute_dsl_mxfp8_gemm(runner)
+diff --git a/vllm/utils/numa_utils.py b/vllm/utils/numa_utils.py
+index 695f468eff94916543b6d13c790b0c5c9ffd23a9..843f5926e8cb14018bd547eebe280dfb112539b4 100644
+--- a/vllm/utils/numa_utils.py
++++ b/vllm/utils/numa_utils.py
+@@ -11,6 +11,7 @@ import logging
+ import multiprocessing
+ import os
+ import subprocess
++import threading
+ from contextlib import contextmanager
+ from functools import cache
+ from pathlib import Path
+@@ -27,6 +28,10 @@ logger = logging.getLogger(__name__)
+ _NUMACTL_ARGS_ENV = "_VLLM_INTERNAL_NUMACTL_ARGS"
+ _NUMACTL_PYTHON_EXECUTABLE_ENV = "_VLLM_INTERNAL_NUMACTL_PYTHON_EXECUTABLE"
+ _MPOL_DEFAULT = 0
++# The NUMA wrapper is installed by swapping multiprocessing.spawn's process-wide
++# executable; MultiprocExecutor starts a node's workers from a thread pool, so
++# the swap must be held by one spawn at a time.
++_SPAWN_EXECUTABLE_LOCK = threading.Lock()
+ 
+ 
+ @cache
+@@ -624,12 +629,13 @@ def configure_subprocess(
+             dp_local_rank,
+             numactl_args,
+         )
+-    python_executable = os.fsdecode(multiprocessing.spawn.get_executable())
+-    with (
+-        _set_numa_wrapper_env(numactl_args, python_executable),
+-        _mp_set_executable(executable, debug_str),
+-    ):
+-        yield
++    with _SPAWN_EXECUTABLE_LOCK:
++        python_executable = os.fsdecode(multiprocessing.spawn.get_executable())
++        with (
++            _set_numa_wrapper_env(numactl_args, python_executable),
++            _mp_set_executable(executable, debug_str),
++        ):
++            yield
+ 
+ 
+ def _get_numactl_executable() -> tuple[str, str]:

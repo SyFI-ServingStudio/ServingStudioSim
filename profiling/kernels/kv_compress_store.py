@@ -116,7 +116,7 @@ register(
         doc=BackendDoc(
             summary=(
                 "vLLM's save_partial_states, then the CuTe DSL "
-                "compress_norm_rope_store_cutedsl, writing the 512-element FP8 "
+                "SparseAttnCompressorCuteDSL, writing the 512-element FP8 "
                 "attention cache."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/models/deepseek_v4/nvidia/ops/sparse_attn_compress_cutedsl.py",

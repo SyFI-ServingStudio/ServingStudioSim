@@ -1,5 +1,6 @@
 """Profile the public DeepGEMM MQA-logits calls for one V4 prefill operation."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -129,28 +130,39 @@ def _build_operands(
     return _Operands(
         q,
         k,
-        0.5 + torch.arange(chunk.num_keys, dtype=torch.float32, device=device).remainder(11) / 16.0,
+        # Powers of two, which vLLM's indexer cache stores and UE8M0 holds exactly.
+        torch.exp2(-torch.arange(chunk.num_keys, device=device).remainder(3).float()),
         weights,
         torch.tensor(chunk.row_starts, dtype=torch.int32, device=device),
         torch.tensor(chunk.row_ends, dtype=torch.int32, device=device),
     )
 
 
-def _launch(public_op: Any, operands: _Operands) -> Any:
-    return public_op(
-        (operands.q, None),
-        (operands.k, operands.k_scale),
-        operands.weights,
+def _prepare_call(torch: Any, deep_gemm: Any, operands: _Operands) -> Callable[[], Any]:
+    """The logits call with its scales in the form this GPU's kernel takes."""
+    # Imported here: that module imports this one.
+    from profiling.runners.attention.dsa_mqa_logits_prefill import ue8m0_x4
+
+    q_scale, weights, k_scale = None, operands.weights, operands.k_scale
+    if deep_gemm.mqa_logits_use_mx_scales():
+        q_scale, weights = deep_gemm.mqa_logits_mx_inputs(operands.q, None, weights, torch.float32)
+        k_scale = ue8m0_x4(torch, k_scale)
+    widest = int((operands.row_ends - operands.row_starts).max())
+    return lambda: deep_gemm.fp8_fp4_mqa_logits(
+        (operands.q, q_scale),
+        (operands.k, k_scale),
+        weights,
         operands.row_starts,
         operands.row_ends,
-        clean_logits=False,
+        widest,
     )
 
 
-def _check_output(torch: Any, public_op: Any, operands: _Operands) -> None:
-    actual = _launch(public_op, operands)
+def _check_output(torch: Any, launch: Callable[[], Any], operands: _Operands) -> None:
+    actual = launch()
     torch.cuda.synchronize(operands.q.device)
-    if actual.shape[:2] != (operands.q.shape[0], operands.k.shape[0]):
+    widest = int((operands.row_ends - operands.row_starts).max())
+    if actual.shape != (operands.q.shape[0], widest):
         raise KernelLaunchFailed(f"{_BACKEND} returned the wrong logits shape")
     sampled_rows = sorted({0, operands.q.shape[0] // 2, operands.q.shape[0] - 1})
     for row_index in sampled_rows:
@@ -165,7 +177,7 @@ def _check_output(torch: Any, public_op: Any, operands: _Operands) -> None:
         per_head = operands.q[row_index].float() @ dequantized_k.T
         expected = (per_head.relu() * operands.weights[row_index, :, None]).sum(dim=0)
         torch.testing.assert_close(
-            actual[row_index].index_select(0, column_tensor), expected, atol=2e-4, rtol=2e-4
+            actual[row_index].index_select(0, column_tensor - start), expected, atol=2e-4, rtol=2e-4
         )
 
 
@@ -201,7 +213,7 @@ def profile_dsa_compressed_mqa_logits_prefill_deepgemm(
     )
     try:
         import torch
-        from vllm.utils.deep_gemm import fp8_fp4_mqa_logits
+        from vllm.utils import deep_gemm
     except ImportError as exc:
         raise ProfilerNotImplemented(f"{_BACKEND} requires pinned vLLM DeepGEMM") from exc
     try:
@@ -210,11 +222,12 @@ def profile_dsa_compressed_mqa_logits_prefill_deepgemm(
         operands = tuple(
             _build_operands(torch, chunk, device, num_heads, head_dim) for chunk in chunks
         )
-        for chunk_operands in operands:
-            _check_output(torch, fp8_fp4_mqa_logits, chunk_operands)
+        launches = tuple(_prepare_call(torch, deep_gemm, chunk) for chunk in operands)
+        for launch, chunk_operands in zip(launches, operands, strict=True):
+            _check_output(torch, launch, chunk_operands)
 
         def run() -> tuple[Any, ...]:
-            return tuple(_launch(fp8_fp4_mqa_logits, chunk_operands) for chunk_operands in operands)
+            return tuple(launch() for launch in launches)
 
         time_ms = Timer.cupti(run, kernel_name=None)
         energy_j = Energy.perf(run, per_iter_time_ms=time_ms)

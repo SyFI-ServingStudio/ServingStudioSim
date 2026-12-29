@@ -1,7 +1,7 @@
 """Profile the raw embedding row gather (``embedding_row_gather``).
 
-``vllm_triton`` times the fork's ``Qwen4ExpPLEPinnedHostEmbedding._lookup``
-(``models/qwen4_exp/nvidia/ngram_embedding.py``), bound to a minimal stand-in
+``vllm_triton`` times vLLM's ``Qwen4ExpPLEPinnedHostEmbedding._lookup``
+(``models/qwen4_exp/common/ngram_embedding.py``), bound to a minimal stand-in
 for the module so its own launch (``_lookup_ple_embedding_from_pinned_kernel``,
 one program per id, ``BLOCK_D = next_power_of_2(head_dim)``) runs unchanged.
 The table is allocated like production (``torch.empty(..., pin_memory=True)``)
@@ -159,15 +159,18 @@ def _get_table(
 
 def _pinned_lookup(torch: Any, table: dict, head_dim: int):
     """``Qwen4ExpPLEPinnedHostEmbedding._lookup`` bound to a TP1 stand-in."""
-    from vllm.models.qwen4_exp.nvidia.ngram_embedding import Qwen4ExpPLEPinnedHostEmbedding
-    from vllm.triton_utils import triton
+    from vllm.models.qwen4_exp.common.ngram_embedding import (
+        Qwen4ExpPLEFp8EmbeddingMethod,
+        Qwen4ExpPLEPinnedHostEmbedding,
+    )
 
     rows = table["table"].shape[0]
     module = SimpleNamespace(
         embedding_dim=head_dim,
         weight=table["table"],
         _uva_weight=table["view"],
-        _block_d=triton.next_power_of_2(head_dim),
+        # The row copy reads no state of the method, whose constructor needs a quant config.
+        embedding_method=object.__new__(Qwen4ExpPLEFp8EmbeddingMethod),
         shard_indices=SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=rows),
     )
 
