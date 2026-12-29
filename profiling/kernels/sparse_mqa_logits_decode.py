@@ -39,6 +39,9 @@ from profiling.db.registry import (
 )
 
 KIND = "sparse_mqa_logits_decode"
+MOVED_BYTES = RunnerRef(
+    "profiling.runners.attention.sparse_mqa_logits_decode_deepgemm", "moved_bytes"
+)
 
 
 @dataclass(frozen=True)
@@ -74,6 +77,8 @@ DOC = KernelDoc(
     method=CUPTI_METHOD + " Rows of the first and last request are checked against fp32 math"
     " on the dequantized operands first.",
     caveats=(
+        "A key that several queries read is counted once per launch in GB/s: after its first "
+        "read it stays in L2.",
         "Real candidate sets come from the source layer's scores; the measured rows "
         "share a per-request block ranking perturbed per row.",
         "Every request holds context_len keys in unique, scattered pages.",

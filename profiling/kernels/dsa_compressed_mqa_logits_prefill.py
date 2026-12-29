@@ -16,6 +16,9 @@ from profiling.db.registry import (
 )
 
 KIND = "dsa_compressed_mqa_logits_prefill"
+MOVED_BYTES = RunnerRef(
+    "profiling.runners.attention.dsa_compressed_mqa_logits_prefill_deepgemm", "moved_bytes"
+)
 
 
 @dataclass(frozen=True)
@@ -61,7 +64,8 @@ DOC = KernelDoc(
         "logit(i, j) = Σ_heads weight(i, h) · ReLU(q(i, h) · (k(j) · key_scale(j)))",
         "valid_key_pairs = Σ_i (row_end(i) − row_start(i)), over all chunks",
         "TFLOPS = 2 · valid_key_pairs · 64 · 128 / time",
-        "GB/s = (total_queries · 64 · 128 + valid_key_pairs · (128 + 4 + 4) + "
+        "keys_read = keys at least one query of a chunk scores, summed over the chunks",
+        "GB/s = (total_queries · 64 · 128 + keys_read · (128 + 4) + valid_key_pairs · 4 + "
         "total_queries · (64 · 4 + 8)) / time",
     ),
     default_metric="tflops",
@@ -73,8 +77,8 @@ DOC = KernelDoc(
     caveats=(
         "Queries and keys are deterministic FP8 values; projection, "
         "quantization and key gathering are not included.",
-        "GB/s counts logical bytes for the valid query-key pairs, not physical "
-        "memory transactions.",
+        "A key that several queries read is counted once per launch in GB/s: after its first "
+        "read it stays in L2.",
     ),
     reference=None,
 )

@@ -16,6 +16,7 @@ from profiling.db.registry import (
 )
 
 KIND = "dsa_sparse_mla_prefill"
+MOVED_BYTES = RunnerRef("profiling.runners.attention.dsa_sparse_mla_prefill", "moved_bytes")
 
 
 @dataclass(frozen=True)
@@ -61,7 +62,8 @@ DOC = KernelDoc(
         "O = softmax(softmax_scale · q · K_selectedᵀ) · V_selected",
         "Q = Σ request query counts; H = num_heads; K = selected_k; D = latent_dim + rope_dim",
         "TFLOPS = 2·H·Σvalid_counts·(D + value_dim) / time",
-        "logical bytes = Q·H·D + 4·Q·K + Σvalid_counts·D + 2·Q·H·value_dim + 8·Q·H",
+        "logical bytes = Q·H·D + 4·Q·K + R·D + 2·Q·H·value_dim + 8·Q·H",
+        "R = distinct cache tokens the selected indices name",
         "GB/s = logical bytes / time",
     ),
     default_metric="memory_bandwidth_gbps",
@@ -85,6 +87,8 @@ DOC = KernelDoc(
         "smaller workspace (5 x up to 256k) and so more chunks. Its query is BF16, "
         "not FP8, and its fp8_ds_mla cache row is 656 bytes, not 576; neither the query-quant slot "
         "nor KV capacity changes with the backend.",
+        "A key that several queries read is counted once per launch in GB/s: after its first "
+        "read it stays in L2.",
         "TFLOPS counts only valid slots; masked selected_k slots take time but do "
         "no attention work. GB/s includes 8 bytes per query head for outputs this "
         "call does not return. For vllm_flashmla_upconvert_bf16 the bytes use BF16"

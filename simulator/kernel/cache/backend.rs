@@ -28,6 +28,9 @@ pub(crate) struct BackendCache {
     /// Answers the inputs whose surrounding cells all name no shape: see
     /// [`Self::fill_gaps`].
     filled: Option<Box<dyn Cache>>,
+    /// The same samples with each cell's work in place of its bytes: see
+    /// [`Self::count_work`].
+    work: Option<Box<dyn Cache>>,
 }
 
 /// One prediction of [`BackendCache::held_out`].
@@ -85,6 +88,7 @@ impl BackendCache {
                 network_ratios: network_ratios(samples),
                 reach: None,
                 filled: None,
+                work: None,
             },
             warnings,
         )
@@ -125,6 +129,28 @@ impl BackendCache {
             }
         }
         self.filled = Some(build_cache(cache_kind, sweep_grid, &filled).0);
+    }
+
+    /// Keep each cell's `work` beside its metrics, for
+    /// [`Self::eval_at_edge_rate`]. `samples` and `work` are row-major over
+    /// `sweep_grid`. The work is fitted as the bytes are, so the edge an input
+    /// is scaled from has the work of the point its time is read at.
+    pub(crate) fn count_work(
+        &mut self,
+        cache_kind: CacheKind,
+        sweep_grid: &SweepGrid,
+        samples: &[KernelMetrics],
+        work: &[f64],
+    ) {
+        let samples: Vec<KernelMetrics> = samples
+            .iter()
+            .zip(work)
+            .map(|(sample, work)| KernelMetrics {
+                memory_bandwidth_gbps: Some(work / (sample.time_ms / 1000.0) / 1e9),
+                ..sample.clone()
+            })
+            .collect();
+        self.work = Some(build_cache(cache_kind, sweep_grid, &samples).0);
     }
 
     /// Restrict this backend to the grid cells its code can run. `runs` and
@@ -252,15 +278,38 @@ impl BackendCache {
     /// [`Self::eval_past_grid`] when the edge or the input has no bytes: a launch
     /// is never free.
     pub(crate) fn eval_at_edge_bandwidth(&self, sweep: &[f64], bytes: f64) -> LeafMetrics {
-        let mut edge = self.eval_at_edge(sweep);
-        let edge_bytes = f64::from(edge.m.bytes);
-        if !(edge_bytes > 0.0 && edge_bytes.is_finite() && bytes.is_finite() && bytes > 0.0) {
-            return self.eval(sweep);
+        let edge = self.eval_at_edge(sweep);
+        self.scale_edge(sweep, edge, f64::from(edge.m.bytes), bytes)
+            .unwrap_or_else(|| self.eval(sweep))
+    }
+
+    /// As [`Self::eval_at_edge_bandwidth`], holding the nearest grid point's
+    /// rate of `work` ([`Self::count_work`]) instead; the input moves `bytes`.
+    pub(crate) fn eval_at_edge_rate(&self, sweep: &[f64], work: f64, bytes: f64) -> LeafMetrics {
+        let cells = self
+            .work
+            .as_ref()
+            .expect("OffGrid::Rate needs the work of the grid's cells: KernelSpec::cell_input");
+        let edge_work = f64::from(cells.eval(&self.clamp(sweep)).m.bytes);
+        match self.scale_edge(sweep, self.eval_at_edge(sweep), edge_work, work) {
+            Some(mut leaf) => {
+                leaf.m.bytes = bytes as f32;
+                leaf
+            }
+            None => self.eval(sweep),
         }
-        let scale = (bytes / edge_bytes) as f32;
+    }
+
+    /// `edge` for an input that moves `amount` where the edge moves
+    /// `edge_amount`; `None` when either is not a positive number.
+    fn scale_edge(&self, sweep: &[f64], mut edge: LeafMetrics, edge_amount: f64, amount: f64) -> Option<LeafMetrics> {
+        if !(edge_amount > 0.0 && edge_amount.is_finite() && amount.is_finite() && amount > 0.0) {
+            return None;
+        }
+        let scale = (amount / edge_amount) as f32;
         let below = sweep.iter().zip(&self.bounds).any(|(&x, &(lo, _))| x < lo);
         edge.m.scale(if below { scale } else { scale.max(1.0) });
-        edge
+        Some(edge)
     }
 
     /// Metrics fast path for CostTree eval — the caller (`Kernel::eval`)
@@ -580,6 +629,19 @@ mod tests {
         // Fewer bytes than the edge above the grid, and none at all below it.
         assert_eq!(cache.eval_at_edge_bandwidth(&[10.0], 1.0).m.time_ms, 3.0);
         assert!(cache.eval_at_edge_bandwidth(&[0.5], 0.0).m.time_ms > 0.0);
+    }
+
+    #[test]
+    fn past_the_grid_holds_the_edge_rate_of_work() {
+        // Defect caught: a time that follows the bytes when only the work grew.
+        let grid = SweepGrid::new(vec![vec![1.0, 2.0]]);
+        let samples = [sample(1.0), sample(3.0)];
+        let (mut cache, _warnings) = BackendCache::fit(CacheKind::Cache1DLinear, &grid, &samples);
+        cache.count_work(CacheKind::Cache1DLinear, &grid, &samples, &[5e5, 1e6]);
+        let leaf = cache.eval_at_edge_rate(&[10.0], 4e6, 7e6);
+        assert!((leaf.m.time_ms - 12.0).abs() < 1e-4);
+        assert_eq!(leaf.m.bytes, 7e6);
+        assert!(leaf.coverage.contains(CoverageFlags::EXTRAPOLATED));
     }
 
     fn time(cache: &BackendCache, at: &[f64]) -> f32 {

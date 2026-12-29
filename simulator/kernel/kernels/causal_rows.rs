@@ -3,6 +3,7 @@
 //! request reads, for kernels whose logical work counts them. Row `x` of a
 //! `(queries, context)` request runs over `context - queries + 1 ..= context`.
 
+use crate::bridge::ArgsPayload;
 use crate::sweep::Axis;
 
 /// Queries in one step: a kernel's measured points `base`, cut at the most
@@ -64,6 +65,18 @@ pub(crate) fn compressed(queries: u32, context: u32, ratio: u32, cap: Option<u32
     (prefix(u64::from(context)) - prefix(u64::from(context - queries))) as f64
 }
 
+/// Rows at least one query reads when each reads the last `cap` rows up to its
+/// own. Neighbouring queries share all but one of them.
+pub(crate) fn recent_rows(queries: u32, context: u32, cap: u32) -> f64 {
+    f64::from(context).min(f64::from(queries) + f64::from(cap) - 1.0)
+}
+
+/// The requests of a measured cell.
+pub(crate) fn cell_pairs(cell: &ArgsPayload) -> Vec<(u32, u32)> {
+    let pairs = cell.fields().get("query_context_pairs").expect("a prefill row has its requests");
+    serde_json::from_value(pairs.clone()).expect("requests are (queries, context) pairs")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +99,15 @@ mod tests {
             query_axis(&PREFILL_QUERIES, 1_048_576),
             Axis::values(PREFILL_QUERIES)
         );
+    }
+
+    #[test]
+    fn a_row_that_many_queries_read_is_one_row() {
+        for (queries, context, cap) in [(1, 1, 128), (3, 3, 2), (100, 2100, 2048), (4000, 9000, 128), (50, 60, 2048)] {
+            let read: std::collections::BTreeSet<u32> =
+                (context - queries + 1..=context).flat_map(|x| x - x.min(cap)..x).collect();
+            assert_eq!(recent_rows(queries, context, cap), read.len() as f64);
+        }
     }
 
     #[test]

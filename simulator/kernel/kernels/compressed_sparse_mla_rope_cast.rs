@@ -66,6 +66,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
+use crate::kernels::causal_rows;
 use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel, sm_count};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
@@ -334,14 +335,53 @@ fn record_bytes(format: &str) -> f64 {
     }
 }
 
-/// The batch's logical bytes as the profiler counts them: Q in BF16 and the
-/// FP8 output with one scale byte per 32, plus, in decode, the index words of
-/// every row's window and top-k slots and the selected records; in prefill,
-/// each gathered record read and written back as BF16, then one BF16 row and
-/// one index word per selected key.
+/// Window and compressed keys of a batch.
+#[derive(Clone, Copy)]
+struct Keys {
+    window: f64,
+    compressed: f64,
+}
+
+/// The keys each query row attends to, summed over the query rows.
+fn key_reads(pairs: &[(u32, u32)], ratio: u32) -> Keys {
+    let (mut window, mut compressed) = (0_u64, 0_u64);
+    for &(query, context) in pairs {
+        let (n, before) = (u64::from(context), u64::from(context - query));
+        window += sum_min(n, u64::from(WINDOW)) - sum_min(before, u64::from(WINDOW));
+        if ratio > 0 {
+            let (ratio, topk) = (u64::from(ratio), u64::from(INDEX_TOPK));
+            compressed += sum_min_div(n, ratio, topk) - sum_min_div(before, ratio, topk);
+        }
+    }
+    Keys { window: window as f64, compressed: compressed as f64 }
+}
+
+/// The different keys among them. The simulator does not know which compressed
+/// keys an indexer selects: it assumes, as the profiler draws them, that every
+/// query row picks its own at random over the request's context, independently
+/// of the other rows, and takes the expected count.
+fn keys_read(pairs: &[(u32, u32)], ratio: u32) -> Keys {
+    let mut keys = Keys { window: 0.0, compressed: 0.0 };
+    for &(query, context) in pairs {
+        keys.window += causal_rows::recent_rows(query, context, WINDOW);
+        if ratio > 0 {
+            let visible = f64::from(context / ratio);
+            let missed = (1.0 - f64::from(INDEX_TOPK) / visible.max(1.0)).max(0.0);
+            keys.compressed += visible * (1.0 - missed.powf(f64::from(query)));
+        }
+    }
+    keys
+}
+
+/// The batch's bytes as the profiler counts them, when it fetches `keys`: Q in
+/// BF16 and the FP8 output with one scale byte per 32, plus, in decode, the
+/// index words of every row's window and top-k slots and the fetched records;
+/// in prefill, each gathered record read and written back as BF16, then the
+/// fetched BF16 rows and one index word per key a query row attends to.
 fn logical_bytes(
     config: &CompressedSparseMlaRopeCastKernelConfig,
     input: &CompressedSparseMlaRopeCastKernelInput,
+    keys: Keys,
 ) -> f64 {
     let ratio = config.compress_ratio;
     let heads = f64::from(config.num_heads.get());
@@ -352,30 +392,21 @@ fn logical_bytes(
     } else {
         record_bytes(&config.compressed_cache_format)
     };
-    let (mut rows, mut swa_keys, mut extra_keys) = (0.0, 0_u64, 0_u64);
-    let (mut gathered_swa, mut gathered_extra) = (0_u64, 0_u64);
-    for &(query, context) in &input.query_context_pairs {
-        let (n, before) = (u64::from(context), u64::from(context - query));
-        rows += f64::from(query);
-        swa_keys += sum_min(n, u64::from(WINDOW)) - sum_min(before, u64::from(WINDOW));
-        gathered_swa += u64::from(query + (context - query).min(WINDOW - 1));
-        if ratio > 0 {
-            let (ratio, topk) = (u64::from(ratio), u64::from(INDEX_TOPK));
-            extra_keys += sum_min_div(n, ratio, topk) - sum_min_div(before, ratio, topk);
-            gathered_extra += n / ratio;
-        }
-    }
-    let (swa_keys, extra_keys) = (swa_keys as f64, extra_keys as f64);
+    let pairs = &input.query_context_pairs;
+    let rows: f64 = pairs.iter().map(|&(query, _)| f64::from(query)).sum();
     let q_and_out = rows * heads * (2.0 * head_dim + head_dim + head_dim / 32.0);
     if is_decode(config) {
         let slots = f64::from(WINDOW + if ratio == 0 { 0 } else { INDEX_TOPK });
-        return q_and_out + rows * 4.0 * slots + swa_keys * swa_record + extra_keys * extra_record;
+        return q_and_out + rows * 4.0 * slots + keys.window * swa_record + keys.compressed * extra_record;
     }
     let bf16_row = 2.0 * head_dim;
+    let gathered_swa: f64 = pairs.iter().map(|&(query, context)| causal_rows::recent_rows(query, context, WINDOW)).sum();
+    let reads = key_reads(pairs, ratio);
     q_and_out
-        + gathered_swa as f64 * (swa_record + bf16_row)
-        + gathered_extra as f64 * (extra_record + bf16_row)
-        + (swa_keys + extra_keys) * (bf16_row + 4.0)
+        + gathered_swa * (swa_record + bf16_row)
+        + gathered_rows(pairs, ratio) as f64 * (extra_record + bf16_row)
+        + (keys.window + keys.compressed) * bf16_row
+        + (reads.window + reads.compressed) * 4.0
 }
 
 /// The gathered rows every (tokens, keys) point reaches without extra context.
@@ -807,21 +838,29 @@ impl KernelSpec for CompressedSparseMlaRopeCastSpec {
                 .with("output_dtype", config.output_dtype.as_str())
         })
     }
+
+    fn cell_input(cell: &ArgsPayload) -> Option<Self::Input> {
+        Some(CompressedSparseMlaRopeCastKernelInput { query_context_pairs: causal_rows::cell_pairs(cell) })
+    }
 }
 
 impl CompressedSparseMlaRopeCastSpec {
     /// Past the grid (more query rows than the step budget, or more gather
-    /// area than two longest requests) the launch holds its bandwidth, as
-    /// compressed_sparse_mla_decode and _prefill do: on B200 the last two
-    /// measured points along the query axis sit within 2% of each other's
-    /// bandwidth in decode and within 13% in prefill.
+    /// area than two longest requests) the launch keeps its rate over the bytes
+    /// its query rows read, a key counted for every row that attends to it: on
+    /// B200 the last two measured points along the query axis sit within 2% of
+    /// each other's rate in decode and within 13% in prefill.
     fn off_grid(
         config: &<Self as KernelSpec>::Config,
         _grid: &SweepGrid,
         input: &<Self as KernelSpec>::Input,
         _backend: &'static str,
     ) -> OffGrid<<Self as KernelSpec>::Input> {
-        OffGrid::Bandwidth(logical_bytes(config, input))
+        let pairs = &input.query_context_pairs;
+        OffGrid::Rate {
+            work: logical_bytes(config, input, key_reads(pairs, config.compress_ratio)),
+            bytes: logical_bytes(config, input, keys_read(pairs, config.compress_ratio)),
+        }
     }
 }
 
@@ -888,25 +927,34 @@ mod tests {
     }
 
     #[test]
-    fn logical_bytes_match_measured_rows() {
-        // Profiled B200 rows' logged bandwidth x time.
+    fn logical_bytes_match_the_profiler() {
+        // compressed_sparse_mla_rope_cast.py `moved_bytes`.
         let bytes = |mode: &str, ratio: u32, pairs: Vec<(u32, u32)>| {
+            let keys = keys_read(&pairs, ratio);
             logical_bytes(
                 &config(mode, ratio),
                 &CompressedSparseMlaRopeCastKernelInput {
                     query_context_pairs: pairs,
                 },
+                keys,
             )
         };
         assert_eq!(bytes("decode", 0, vec![(1, 128)]), 167_424.0);
         assert_eq!(bytes("decode", 1, vec![(1, 32)]), 128_000.0);
         assert_eq!(bytes("decode", 2, vec![(1, 704), (1, 704)]), 541_696.0);
-        assert_eq!(bytes("prefill", 0, vec![(64, 64)]), 8_594_560.0);
-        assert_eq!(bytes("prefill", 1, vec![(64, 66112)]), 135_499_248.0);
-        assert_eq!(
-            bytes("prefill", 2, vec![(1023, 1237), (1, 5120)]),
-            612_957_244.0
-        );
+        assert_eq!(bytes("prefill", 0, vec![(64, 64)]), 6_530_176.0);
+        // Where rows pick at random, the profiler counts one draw of them and
+        // this side the expected count.
+        for (ratio, pairs, drawn) in [
+            (1, vec![(64, 66112)], 120_333_808.0),
+            (2, vec![(1023, 1237), (1, 5120)], 112_295_996.0),
+            (1, vec![(4096, 4096)], 436_889_856.0),
+            (1, vec![(4096, 131072)], 734_145_008.0),
+            (2, vec![(16384, 65536)], 1_788_380_656.0),
+        ] {
+            let expected = bytes("prefill", ratio, pairs);
+            assert!((expected / drawn - 1.0).abs() < 0.01, "{expected} {drawn}");
+        }
     }
 
     fn coords(mode: &str, ratio: u32, pairs: &[(u32, u32)]) -> Coords {

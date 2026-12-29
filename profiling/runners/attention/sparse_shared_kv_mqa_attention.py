@@ -1,5 +1,7 @@
 """Time a paged, block-selected FP8 MQA call, including any split merge."""
 
+from functools import lru_cache
+
 from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
@@ -19,6 +21,38 @@ def make_umma_launch(args, page):
     from profiling.runners.attention.sparse_shared_kv_ping import make_launch
 
     return make_launch(args, page, normal=True)
+
+
+def _logical_bytes(tokens, num_rows, num_q_heads, qk_dim, v_dim):
+    """Each selected FP8 KV token once, however many rows select it, plus the
+    FP8 queries and bf16 outputs."""
+    return tokens * qk_dim + num_rows * num_q_heads * (qk_dim + 2 * v_dim)
+
+
+def moved_bytes(*, backend, num_rows, num_q_heads, qk_dim, v_dim, **args):
+    """The bytes a stored row's call moves, from its args alone."""
+    tokens = _tokens(
+        num_rows,
+        args["context_len"],
+        qk_dim,
+        args["block_size"],
+        args["top_k_blocks"],
+        args["rows_per_request"],
+    )
+    return _logical_bytes(tokens, num_rows, num_q_heads, qk_dim, v_dim)
+
+
+@lru_cache(maxsize=64)
+def _tokens(num_rows, context_len, qk_dim, block_size, top_k_blocks, rows_per_request):
+    """Distinct selected tokens, which the backend and head count do not change."""
+    import torch
+
+    from profiling.runners.attention.sparse_shared_kv_inputs import select_blocks, tokens_read
+
+    selection = select_blocks(
+        num_rows, context_len, qk_dim, block_size, top_k_blocks, rows_per_request
+    )
+    return tokens_read(*map(torch.from_numpy, selection), block_size)[1]
 
 
 def _profile(
@@ -56,7 +90,7 @@ def _profile(
         )
     import torch
 
-    from profiling.runners.attention.sparse_shared_kv_inputs import make_inputs
+    from profiling.runners.attention.sparse_shared_kv_inputs import make_inputs, tokens_read
     from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
 
     try:
@@ -124,18 +158,14 @@ def _profile(
             interval_union=backend == "msa2_official_q8kv8",
         )
         energy = Energy.perf(launch, warmup=3, per_iter_time_ms=time_ms)
-        valid = (
-            ((pos[:, None] - blocks * block_size + 1).clamp(0, block_size) * (blocks >= 0))
-            .sum()
-            .item()
-        )
+        pairs, tokens = tokens_read(blocks, table, req, pos, block_size)
     except torch.OutOfMemoryError as exc:
         raise OOMError("sparse shared-vector attention ran out of CUDA memory") from exc
     except Exception as exc:
         raise KernelLaunchFailed(f"sparse shared-vector attention: {exc}") from exc
 
-    flops = 2 * valid * num_q_heads * (qk_dim + v_dim)
-    nbytes = valid * qk_dim + num_rows * num_q_heads * (qk_dim + 2 * v_dim)
+    flops = 2 * pairs * num_q_heads * (qk_dim + v_dim)
+    nbytes = _logical_bytes(tokens, num_rows, num_q_heads, qk_dim, v_dim)
     return ComputeMetrics(
         time_ms=time_ms,
         tflops=flops / (1e9 * time_ms),

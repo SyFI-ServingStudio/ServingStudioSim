@@ -164,25 +164,74 @@ pub struct DsaCompressedMqaLogitsPrefillKernelConfig {
     pub clean_logits: bool,
 }
 
-/// The profiler's logical bytes: q, each (query, compressed key) pair's key,
-/// key scale and logit, and each query's head weights and row bounds.
+/// (query, compressed key) pairs of the batch: a query scores every key before it.
+fn key_pairs(config: &DsaCompressedMqaLogitsPrefillKernelConfig, input: &DsaCompressedPrefillKernelInput) -> f64 {
+    input
+        .query_context_pairs
+        .iter()
+        .map(|&(queries, context)| causal_rows::compressed(queries, context, config.compress_ratio, None))
+        .sum()
+}
+
+/// Keys the batch's launches read, each key once per launch. The launches are
+/// those of vLLM's splitter, as the runner makes them
+/// (`dsa_compressed_prefill_workload.py`): requests are taken together while
+/// their logits and keys fit the buffers, and a request too large for the
+/// logits buffer runs its queries in slices. In a launch the last query of each
+/// request scores every key the request's other queries score.
+fn keys_read(config: &DsaCompressedMqaLogitsPrefillKernelConfig, input: &DsaCompressedPrefillKernelInput) -> f64 {
+    let ratio = u64::from(config.compress_ratio);
+    let most_logits = config.max_logits_bytes / u64::from(config.output_dtype.size_bytes());
+    let most_keys = 40 * u64::from(config.max_model_len) / ratio;
+    let requests: Vec<(u64, u64)> =
+        input.query_context_pairs.iter().map(|&(queries, context)| (queries.into(), context.into())).collect();
+    let mut read = 0;
+    let mut rest = requests.as_slice();
+    while !rest.is_empty() {
+        let (mut taken, mut queries, mut keys) = (0, 0, 0);
+        for &(more, context) in rest {
+            let (all_queries, all_keys) = (queries + more, keys + context / ratio);
+            if taken > 0 && (all_keys > most_keys || all_queries * all_keys > most_logits) {
+                break;
+            }
+            (taken, queries, keys) = (taken + 1, all_queries, all_keys);
+        }
+        let (launch, later) = rest.split_at(taken);
+        rest = later;
+        if keys == 0 {
+            continue;
+        }
+        let slice = (most_logits / keys).max(1);
+        for start in (0..queries).step_by(slice as usize) {
+            let mut before = 0;
+            for &(own, context) in launch {
+                // The request's queries `before..before + own` that this slice runs.
+                let last = (start + slice).min(before + own);
+                if last > start.max(before) {
+                    read += (context - own + last - before) / ratio;
+                }
+                before += own;
+            }
+        }
+    }
+    read as f64
+}
+
+/// The bytes of the batch as the profiler counts them, when it fetches `keys`
+/// keys with their scales: q, those keys, one logit per (query, key) pair, and
+/// each query's head weights and row bounds.
 fn logical_bytes(
     config: &DsaCompressedMqaLogitsPrefillKernelConfig,
     input: &DsaCompressedPrefillKernelInput,
+    keys: f64,
 ) -> f64 {
     let heads = f64::from(config.num_heads.get());
     let head_dim = f64::from(config.head_dim.get());
-    let (mut queries, mut pairs) = (0.0, 0.0);
-    for &(request_queries, context) in &input.query_context_pairs {
-        queries += f64::from(request_queries);
-        pairs += causal_rows::compressed(request_queries, context, config.compress_ratio, None);
-    }
+    let queries: f64 = input.query_context_pairs.iter().map(|&(queries, _)| f64::from(queries)).sum();
     let size = |dtype: DType| f64::from(dtype.size_bytes());
     queries * (size(config.q_dtype) * heads * head_dim + size(config.weight_dtype) * heads + 8.0)
-        + pairs
-            * (size(config.k_dtype) * head_dim
-                + size(config.k_scale_dtype)
-                + size(config.output_dtype))
+        + keys * (size(config.k_dtype) * head_dim + size(config.k_scale_dtype))
+        + key_pairs(config, input) * size(config.output_dtype)
 }
 
 pub struct DsaCompressedMqaLogitsPrefillSpec;
@@ -256,20 +305,28 @@ impl KernelSpec for DsaCompressedMqaLogitsPrefillSpec {
                 .with("clean_logits", config.clean_logits)
         })
     }
+
+    fn cell_input(cell: &ArgsPayload) -> Option<Self::Input> {
+        Some(DsaCompressedPrefillKernelInput { query_context_pairs: causal_rows::cell_pairs(cell) })
+    }
 }
 
 impl DsaCompressedMqaLogitsPrefillSpec {
-    /// Past the grid the launches hold their bandwidth. On H200 the largest
-    /// measured points sit closer to their neighbor's bandwidth than to its
-    /// TFLOPS, and the 64-request edge already runs in the chunked regime
-    /// that more requests stay in.
+    /// Past the grid the launches keep their rate over the bytes their queries
+    /// read, a key counted for every query that scores it. On H200 the largest
+    /// measured points sit closer to their neighbor's rate than to its TFLOPS,
+    /// and the 64-request edge already runs in the chunked regime that more
+    /// requests stay in.
     fn off_grid(
         config: &<Self as KernelSpec>::Config,
         _grid: &SweepGrid,
         input: &<Self as KernelSpec>::Input,
         _backend: &'static str,
     ) -> OffGrid<<Self as KernelSpec>::Input> {
-        OffGrid::Bandwidth(logical_bytes(config, input))
+        OffGrid::Rate {
+            work: logical_bytes(config, input, key_pairs(config, input)),
+            bytes: logical_bytes(config, input, keys_read(config, input)),
+        }
     }
 }
 
@@ -312,14 +369,19 @@ mod tests {
     }
 
     #[test]
-    fn logical_bytes_match_a_measured_row() {
-        // A profiled H200 row's logged bandwidth x time.
+    fn logical_bytes_match_the_profiler() {
+        // dsa_compressed_mqa_logits_prefill_deepgemm.py `moved_bytes`: one
+        // launch, launches split by query slices, and requests split by keys.
         let config: DsaCompressedMqaLogitsPrefillKernelConfig =
             serde_json::from_value(serde_json::json!({"gpu_name": "NVIDIA H200", "max_model_len": 1048576, "max_num_batched_tokens": 8192, "max_logits_bytes": 536870912, "compress_ratio": 4, "num_heads": 64, "head_dim": 128, "q_dtype": "fp8_e4m3", "k_dtype": "fp8_e4m3", "k_scale_dtype": "fp32", "weight_dtype": "fp32", "output_dtype": "fp32", "clean_logits": false, "backends": ["vllm_deepgemm_fp8"]}))
             .unwrap();
-        let input = DsaCompressedPrefillKernelInput {
-            query_context_pairs: vec![(4, 512); 4],
-        };
-        assert_eq!(logical_bytes(&config, &input), 412_192.0);
+        for (pairs, expected) in [
+            (vec![(4, 512); 4], 211_024.0),
+            (vec![(2000, 2048), (1, 100000), (3000, 1048576), (6, 6)], 3_396_502_408.0),
+            (vec![(8192, 65536); 3], 1_724_227_584.0),
+        ] {
+            let input = DsaCompressedPrefillKernelInput { query_context_pairs: pairs };
+            assert_eq!(logical_bytes(&config, &input, keys_read(&config, &input)), expected);
+        }
     }
 }

@@ -51,6 +51,7 @@ from typing import Any
 from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
+from profiling.runners.attention.distinct_rows import distinct_rows
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
@@ -143,7 +144,9 @@ class Workload:
     positions: Any  # [T] int32
     cos_sin: Any  # [P, 64] fp32
     sink: Any  # [H] fp32
+    #: Selected (query, key) pairs, and the distinct KV rows they name.
     valid_keys: int
+    kv_rows: int
 
 
 def cos_sin_cache(torch: Any, max_pos: int, device: Any) -> Any:
@@ -210,14 +213,18 @@ def topk_indices(torch: Any, shape: Shape, positions: Any, generator: Any) -> An
     )
 
 
-def build(torch: Any, shape: Shape, device: Any) -> Workload:
+def select(torch: Any, shape: Shape, device: Any) -> tuple[Any, Any]:
+    """The index operand ``[T, W]`` and token positions ``[T]``, the same every time."""
     generator = torch.Generator().manual_seed(0)
-    swa, positions = swa_indices(torch, shape, device)
+    indices, positions = swa_indices(torch, shape, device)
     if shape.index_topk:
         extra = topk_indices(torch, shape, positions, generator).to(device)
-        indices = torch.cat((swa, extra), dim=1).contiguous()
-    else:
-        indices = swa
+        indices = torch.cat((indices, extra), dim=1).contiguous()
+    return indices, positions
+
+
+def build(torch: Any, shape: Shape, device: Any) -> Workload:
+    indices, positions = select(torch, shape, device)
     n_seq = len(shape.pairs)
     compressed = (
         sum(max(1, c // shape.compress_ratio) for _, c in shape.pairs)
@@ -238,6 +245,7 @@ def build(torch: Any, shape: Shape, device: Any) -> Workload:
         cos_sin=cos_sin_cache(torch, max_pos, device),
         sink=sink,
         valid_keys=int((indices >= 0).sum().item()),
+        kv_rows=distinct_rows(torch, indices),
     )
 
 
@@ -340,16 +348,25 @@ def prepare(torch: Any, shape: Shape, device: Any) -> tuple[Workload, Any, dict]
     return work, run, report
 
 
-def logical_work(shape: Shape, work: Workload) -> tuple[float, float]:
-    """FLOPs and bytes: scores and values each ``2 * H * 512`` FLOPs per valid key;
-    bytes are Q (bf16), one bf16 KV row and one index word per valid key, the
+def logical_work(shape: Shape, valid_keys: int, kv_rows: int) -> tuple[float, float]:
+    """FLOPs and bytes: scores and values each ``2 * H * 512`` FLOPs per valid
+    (query, key) pair; bytes are Q (bf16), each selected bf16 KV row once, the
     index rows, and the FP8 output with its UE8M0 scales."""
     t, h = shape.num_tokens, shape.num_heads
-    flops = 4.0 * h * _HEAD_DIM * work.valid_keys
+    flops = 4.0 * h * _HEAD_DIM * valid_keys
     q_bytes = t * h * _HEAD_DIM * 2
     out_bytes = t * h * (_HEAD_DIM + _HEAD_DIM // 32)
-    bytes_ = q_bytes + out_bytes + 4 * t * shape.width + work.valid_keys * _HEAD_DIM * 2
+    bytes_ = q_bytes + out_bytes + 4 * t * shape.width + kv_rows * _HEAD_DIM * 2
     return flops, float(bytes_)
+
+
+def moved_bytes(*, backend: str, **args: Any) -> float:
+    """The bytes a stored row's call moves, from its args alone."""
+    import torch
+
+    shape = validate(**args)
+    indices, _ = select(torch, shape, "cpu")
+    return logical_work(shape, 0, distinct_rows(torch, indices))[1]
 
 
 def profile_sparse_mla_norm_rope_cast_prefill_flashmla(**kwargs: Any) -> ComputeMetrics:
@@ -375,7 +392,7 @@ def profile_sparse_mla_norm_rope_cast_prefill_flashmla(**kwargs: Any) -> Compute
         raise
     except Exception as exc:
         raise KernelLaunchFailed(f"{KIND}:{BACKEND} failed: {exc}") from exc
-    flops, bytes_ = logical_work(shape, work)
+    flops, bytes_ = logical_work(shape, work.valid_keys, work.kv_rows)
     seconds = time_ms / 1000.0
     return ComputeMetrics(
         time_ms=float(time_ms),

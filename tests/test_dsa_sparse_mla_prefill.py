@@ -260,13 +260,13 @@ def test_flashmla_logical_bytes_count_the_gather_of_every_context_token():
         2 * 2 * 16 * 576
         + 4 * 2 * 2048
         + 4 * 2
-        + 2 * 5 * 576
+        + 2 * 3 * 576  # the rows read 2 + 3 tokens, 3 different ones
         + 2 * 2 * 16 * 512
         + 8 * 2 * 16
         + 4 * 2 * 16 * 512
         + 3 * (656 + 2 * 576)
     )
-    assert runner._logical_bytes(shape) == expected
+    assert runner._logical_bytes(shape, workspace_rows=3) == expected
 
 
 def test_flashmla_chunks_follow_vllms_prefill_workspace():

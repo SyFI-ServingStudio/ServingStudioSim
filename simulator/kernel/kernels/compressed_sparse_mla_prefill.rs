@@ -71,9 +71,10 @@ impl SweepCoords for CompressedSparseMlaPrefillKernelInput {
     }
 }
 
-/// Cache rows the batch reads: each query row reads its window and, on a
-/// compressed layer, the compressed rows before it up to `selected_k`.
-fn rows_read(config: &CompressedSparseMlaPrefillKernelConfig, pairs: &[(u32, u32)]) -> f64 {
+/// Cache rows the batch's query rows read, summed over the query rows: each
+/// reads its window and, on a compressed layer, the compressed rows before it
+/// up to `selected_k`.
+fn row_reads(config: &CompressedSparseMlaPrefillKernelConfig, pairs: &[(u32, u32)]) -> f64 {
     pairs
         .iter()
         .map(|&(queries, context)| {
@@ -84,6 +85,49 @@ fn rows_read(config: &CompressedSparseMlaPrefillKernelConfig, pairs: &[(u32, u32
                 0.0
             };
             window + selected
+        })
+        .sum()
+}
+
+/// Different cache rows among those the batch reads. The simulator does not know
+/// which compressed rows an indexer selects: it assumes, as the profiler does,
+/// that each query row spreads its `selected_k` evenly over the ones it can see.
+fn rows_read(config: &CompressedSparseMlaPrefillKernelConfig, pairs: &[(u32, u32)]) -> f64 {
+    pairs
+        .iter()
+        .map(|&(queries, context)| {
+            let window = causal_rows::recent_rows(queries, context, config.window_size);
+            let selected = if config.compress_ratio > 1 {
+                spread_rows(
+                    ((context - queries + 1) / config.compress_ratio).into(),
+                    (context / config.compress_ratio).into(),
+                    config.selected_k.into(),
+                )
+            } else {
+                0
+            };
+            window + selected as f64
+        })
+        .sum()
+}
+
+/// Different rows among those selected when each query row that can see
+/// `n` rows, for every `n` in `first..=last`, takes all of them up to `k` and
+/// past that the rows `j * (n - 1) / (k - 1)`, `j < k`. One more visible row
+/// moves a pick by at most one, so pick `j` covers every row between its first
+/// and its last place, and both grow with `j`.
+fn spread_rows(first: u64, last: u64, k: u64) -> u64 {
+    if last <= k {
+        return last;
+    }
+    let first = first.max(k);
+    let place = |j: u64, n: u64| j * (n - 1) / (k - 1).max(1);
+    let mut covered = 0; // rows below this are counted or not selected
+    (0..k)
+        .map(|j| {
+            let (from, to) = (place(j, first).max(covered), place(j, last) + 1);
+            covered = covered.max(to);
+            to.saturating_sub(from)
         })
         .sum()
 }
@@ -100,9 +144,9 @@ fn equivalent_context(
     input: &CompressedSparseMlaPrefillKernelInput,
 ) -> f64 {
     let (num_queries, mean_context, launches) = input.work();
-    let reads = rows_read(config, &input.query_context_pairs);
+    let reads = row_reads(config, &input.query_context_pairs);
     let canonical = |context: u32| {
-        canonical_pairs(num_queries, context, launches).map(|pairs| rows_read(config, &pairs))
+        canonical_pairs(num_queries, context, launches).map(|pairs| row_reads(config, &pairs))
     };
     if canonical(mean_context.round() as u32) == Some(reads) {
         return mean_context;
@@ -147,23 +191,23 @@ fn canonical_pairs(
 /// The most requests a profiled batch holds: 16 launches of four.
 const PROFILED_REQUESTS: usize = 64;
 
-/// The profiler's logical bytes: q, the padded top-k plus window indices and
-/// their lengths, the selected cache rows (compressed top-k and window), the
-/// output, and the max/lse rows.
+/// The bytes of the batch as the profiler counts them, when it fetches
+/// `cache_rows` rows of the cache: q, the padded top-k plus window indices and
+/// their lengths, those cache rows, the output, and the max/lse rows.
 fn logical_bytes(
     config: &CompressedSparseMlaPrefillKernelConfig,
     input: &CompressedSparseMlaPrefillKernelInput,
+    cache_rows: f64,
 ) -> f64 {
     let heads = f64::from(config.num_heads.get());
     let head_dim = f64::from(config.head_dim.get());
     let queries: f64 = input.query_context_pairs.iter().map(|&(queries, _)| f64::from(queries)).sum();
-    let valid = rows_read(config, &input.query_context_pairs);
     let per_query = f64::from(config.q_dtype.size_bytes()) * heads * head_dim
         + 4.0 * f64::from(config.window_size + config.selected_k)
         + 4.0
         + f64::from(config.output_dtype.size_bytes()) * heads * f64::from(config.value_dim.get())
         + 8.0 * heads;
-    queries * per_query + f64::from(config.cache_dtype.size_bytes()) * valid * head_dim
+    queries * per_query + f64::from(config.cache_dtype.size_bytes()) * cache_rows * head_dim
 }
 
 pub struct CompressedSparseMlaPrefillSpec;
@@ -259,14 +303,19 @@ impl KernelSpec for CompressedSparseMlaPrefillSpec {
                 .with("cache_layout", config.cache_layout.clone())
         })
     }
+
+    fn cell_input(cell: &ArgsPayload) -> Option<Self::Input> {
+        Some(CompressedSparseMlaPrefillKernelInput { query_context_pairs: causal_rows::cell_pairs(cell) })
+    }
 }
 
 impl CompressedSparseMlaPrefillSpec {
     /// Requests run four to a launch, one launch after another, so a batch
     /// past the profiled 16 launches is the sum of 64-request batches. Past
-    /// the query and context axes the launch holds its bandwidth: on H200 the
-    /// largest measured points sit within 9% of their neighbor's bandwidth and
-    /// up to 39% off its TFLOPS.
+    /// the query and context axes the launch keeps its rate over the bytes its
+    /// query rows read, a cache row counted for every one that reads it: on H200
+    /// the largest measured points sit within 9% of their neighbor's rate and up
+    /// to 39% off its TFLOPS.
     fn off_grid(
         config: &<Self as KernelSpec>::Config,
         _grid: &SweepGrid,
@@ -284,7 +333,11 @@ impl CompressedSparseMlaPrefillSpec {
                     .collect(),
             );
         }
-        OffGrid::Bandwidth(logical_bytes(config, input))
+        let pairs = &input.query_context_pairs;
+        OffGrid::Rate {
+            work: logical_bytes(config, input, row_reads(config, pairs)),
+            bytes: logical_bytes(config, input, rows_read(config, pairs)),
+        }
     }
 }
 
@@ -312,13 +365,28 @@ mod tests {
     }
 
     #[test]
-    fn logical_bytes_match_a_measured_row() {
-        // A profiled H200 row's logged bandwidth x time.
-        let config = config();
-        let input = CompressedSparseMlaPrefillKernelInput {
-            query_context_pairs: vec![(1, 8192); 4],
-        };
-        assert_eq!(logical_bytes(&config, &input), 3_158_032.0);
+    fn logical_bytes_match_the_profiler() {
+        // compressed_sparse_mla_prefill_flashmla.py `moved_bytes`.
+        for (ratio, pairs, expected) in [
+            (4, vec![(1, 8192); 4], 3_158_032.0),
+            (4, vec![(3000, 8192), (500, 500), (2048, 1048576)], 887_421_616.0),
+            (128, vec![(3000, 3000), (700, 70000)], 500_849_104.0),
+        ] {
+            let config = CompressedSparseMlaPrefillKernelConfig { compress_ratio: ratio, ..config() };
+            let read = rows_read(&config, &pairs);
+            let input = CompressedSparseMlaPrefillKernelInput { query_context_pairs: pairs };
+            assert_eq!(logical_bytes(&config, &input, read), expected);
+        }
+    }
+
+    #[test]
+    fn spread_rows_counts_the_rows_that_are_picked() {
+        for (first, last, k) in [(0, 0, 4), (1, 3, 4), (2, 9, 4), (4, 4, 4), (50, 50, 7), (50, 61, 7), (3, 400, 16), (300, 400, 1)] {
+            let picked: std::collections::BTreeSet<u64> = (first..=last)
+                .flat_map(|n| (0..k.min(n)).map(move |j| if n <= k { j } else { j * (n - 1) / (k - 1).max(1) }))
+                .collect();
+            assert_eq!(spread_rows(first, last, k), picked.len() as u64, "{first} {last} {k}");
+        }
     }
 
     #[test]
@@ -332,10 +400,10 @@ mod tests {
                 vec![(2048, 2048)],
             ] {
                 let input = CompressedSparseMlaPrefillKernelInput { query_context_pairs: pairs };
-                let reads = rows_read(&config, &input.query_context_pairs);
+                let reads = row_reads(&config, &input.query_context_pairs);
                 let (queries, _, launches) = input.work();
                 let context = equivalent_context(&config, &input).round() as u32;
-                let equal = rows_read(&config, &canonical_pairs(queries, context, launches).unwrap());
+                let equal = row_reads(&config, &canonical_pairs(queries, context, launches).unwrap());
                 assert!((equal / reads - 1.0).abs() < 0.01, "ratio {compress_ratio} {input:?} reads {reads}, equal requests of {context} read {equal}");
             }
             // A measured batch keeps its own point.

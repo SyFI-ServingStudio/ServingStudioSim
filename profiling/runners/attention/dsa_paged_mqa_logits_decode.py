@@ -539,6 +539,28 @@ def _logical_scheduled_bytes(
     )
 
 
+def moved_bytes(*, backend: str, **args: Any) -> int:
+    """The bytes a stored row's call moves, from its args alone; the cache
+    layout names the runner that builds it."""
+    if args["cache_format"] == _CONTIGUOUS_CACHE_FORMAT:
+        from profiling.runners.attention import dsa_paged_mqa_logits_decode_contiguous as contiguous
+
+        return contiguous.moved_bytes(**args)
+    if args["cache_format"] != _CACHE_FORMAT:
+        from profiling.runners.attention import dsa_paged_mqa_logits_decode_deepinfer as fp4
+
+        return fp4.moved_bytes(**args)
+    return _logical_scheduled_bytes(
+        batch_size=args["batch_size"],
+        context_len=args["context_len"],
+        next_n=args["next_n"],
+        num_heads=args["num_heads"],
+        head_dim=args["head_dim"],
+        block_size=args["block_size"],
+        context_mode=args["context_mode"],
+    )
+
+
 def _prepare_varlen_mx_call(
     deep_gemm: Any,
     entry_point: Any,

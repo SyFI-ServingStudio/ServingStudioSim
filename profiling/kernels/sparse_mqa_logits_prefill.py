@@ -36,13 +36,17 @@ from profiling.db.registry import (
 )
 
 KIND = "sparse_mqa_logits_prefill"
+MOVED_BYTES = RunnerRef(
+    "profiling.runners.attention.sparse_mqa_logits_prefill_deepgemm", "moved_bytes"
+)
 
 
 @dataclass(frozen=True)
 class SparseMqaLogitsPrefillArgs(KernelArgs):
     num_queries: int = arg(unit="tokens", doc="Query rows scored in the call.")
     context_len: int = arg(
-        unit="tokens", doc="Context of the request, the rows included; the rows are its last tokens."
+        unit="tokens",
+        doc="Context of the request, the rows included; the rows are its last tokens.",
     )
     compress_ratio: int = arg(unit="tokens", doc="Context tokens per compressed index key.")
     candidate_blocks: int = arg(unit="blocks", doc="Candidate key blocks per row.")
@@ -67,8 +71,11 @@ DOC = KernelDoc(
         "FLOPs = 2 · T · num_heads · head_dim",
     ),
     default_metric="time_ms",
-    method=CUPTI_METHOD + " Four rows are checked against fp32 math on the dequantized operands first.",
+    method=CUPTI_METHOD
+    + " Four rows are checked against fp32 math on the dequantized operands first.",
     caveats=(
+        "A key that several queries read is counted once per launch in GB/s: after its first "
+        "read it stays in L2.",
         "Real candidate sets come from the source layer's scores; the measured rows "
         "share a per-request block ranking perturbed per row.",
     ),

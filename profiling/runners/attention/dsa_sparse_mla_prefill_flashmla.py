@@ -27,20 +27,25 @@ from __future__ import annotations
 
 import importlib
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import Any
 
 from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
+from profiling.runners.attention.distinct_rows import distinct_rows
 from profiling.runners.attention.dsa_sparse_mla_attention import (
     _LATENT_DIM,
     _ROPE_DIM,
     _SCORE_DIM,
     _VALUE_DIM,
     _logical_flops,
-    _row_indices,
 )
-from profiling.runners.attention.dsa_sparse_mla_prefill import _Shape, _validate_args
+from profiling.runners.attention.dsa_sparse_mla_prefill import (
+    _query_indices,
+    _Shape,
+    _validate_args,
+)
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
@@ -175,6 +180,12 @@ def _chunks(shape: _Shape) -> tuple[_Shape, ...]:
     return tuple(chunks)
 
 
+def _workspace_starts(shape: _Shape) -> list[int]:
+    """Each request's first row in the gathered workspace: contexts back to back."""
+    contexts = [context for _, context in shape.pairs]
+    return [0, *accumulate(contexts[:-1])]
+
+
 def _build_operands(
     torch: Any,
     shape: _Shape,
@@ -199,16 +210,12 @@ def _build_operands(
     # Request-contiguous physical pages, as the arch's page_table_mapping.
     block_table = torch.zeros((len(blocks), max(blocks)), dtype=torch.int32, device=device)
     block_offset = 0
-    workspace_starts_list = []
-    workspace_offset = 0
-    for request, (count, context) in enumerate(zip(blocks, contexts, strict=True)):
+    for request, count in enumerate(blocks):
         block_table[request, :count] = torch.arange(
             block_offset, block_offset + count, dtype=torch.int32, device=device
         )
         block_offset += count
-        workspace_starts_list.append(workspace_offset)
-        workspace_offset += context
-    workspace_starts = torch.tensor(workspace_starts_list, dtype=torch.int32, device=device)
+    workspace_starts = torch.tensor(_workspace_starts(shape), dtype=torch.int32, device=device)
     if workspace_buffer is None:
         workspace = torch.empty((total_context, _SCORE_DIM), dtype=torch.bfloat16, device=device)
     else:
@@ -230,37 +237,7 @@ def _build_operands(
             + heads[None, :, None] / 2048.0
         ).to(torch.bfloat16)
 
-    indices = torch.full(
-        (shape.num_queries, 1, shape.selected_k), -1, dtype=torch.int32, device=device
-    )
-    query_row = 0
-    for (num_queries, context), workspace_start in zip(
-        shape.pairs, workspace_starts_list, strict=True
-    ):
-        first_position = context - num_queries
-        if shape.index_distribution == "recent_contiguous":
-            # Row at position p selects the min(p + 1, K) most recent tokens.
-            positions = torch.arange(first_position, context, dtype=torch.int64, device=device)
-            counts = torch.clamp(positions + 1, max=shape.selected_k)
-            columns = torch.arange(shape.selected_k, dtype=torch.int64, device=device)
-            values = positions[:, None] - counts[:, None] + 1 + columns[None, :]
-            block = torch.where(columns[None, :] < counts[:, None], values + workspace_start, -1)
-            indices[query_row : query_row + num_queries, 0] = block.to(torch.int32)
-            query_row += num_queries
-            continue
-        for position in range(first_position, context):
-            count = shape.valid_counts[query_row]
-            selected = _row_indices(
-                torch,
-                row=query_row,
-                count=count,
-                num_cache_tokens=position + 1,
-                distribution=shape.index_distribution,
-                device=device,
-            )
-            indices[query_row, 0, :count] = (selected + workspace_start).to(torch.int32)
-            query_row += 1
-
+    indices = _query_indices(torch, shape, _workspace_starts(shape), device=device).unsqueeze(1)
     topk_length = torch.tensor(shape.valid_counts, dtype=torch.int32, device=device)
     kernel_out = torch.empty(
         (shape.num_queries, shape.num_heads, _VALUE_DIM), dtype=torch.bfloat16, device=device
@@ -385,24 +362,36 @@ def _check_output(
     torch.testing.assert_close(actual, torch.stack(expected), atol=_ATOL, rtol=_RTOL)
 
 
-def _logical_bytes(shape: _Shape) -> int:
+def _logical_bytes(shape: _Shape, workspace_rows: int) -> int:
     """Gather (fp8_ds_mla read + BF16 write over every context token), the
-    sparse kernel's BF16 traffic, and the compact output copy."""
+    sparse kernel's BF16 traffic, and the compact output copy.
+    ``workspace_rows`` sums each launch's distinct selected workspace rows."""
     queries = shape.num_queries
     heads = shape.num_heads
-    valid = sum(shape.valid_counts)
     context = sum(context for _, context in shape.pairs)
     gather = context * (_ROW_BYTES + 2 * _SCORE_DIM)
     attention = (
         2 * queries * heads * _SCORE_DIM
         + 4 * queries * shape.selected_k
         + 4 * queries
-        + 2 * valid * _SCORE_DIM
+        + 2 * workspace_rows * _SCORE_DIM
         + 2 * queries * heads * _VALUE_DIM
         + 8 * queries * heads
     )
     copy = 2 * 2 * queries * heads * _VALUE_DIM
     return gather + attention + copy
+
+
+def moved_bytes(**args: Any) -> int:
+    """The bytes a stored row's call moves, from its args alone."""
+    import torch
+
+    shape = _validate(**args)
+    rows = sum(
+        distinct_rows(torch, _query_indices(torch, chunk, _workspace_starts(chunk), device="cpu"))
+        for chunk in _chunks(shape)
+    )
+    return _logical_bytes(shape, rows)
 
 
 def profile_dsa_sparse_mla_prefill_vllm_flashmla_upconvert_bf16(

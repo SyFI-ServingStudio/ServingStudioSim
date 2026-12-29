@@ -16,6 +16,9 @@ from profiling.db.registry import (
 )
 
 KIND = "compressed_sparse_mla_prefill"
+MOVED_BYTES = RunnerRef(
+    "profiling.runners.attention.compressed_sparse_mla_prefill_flashmla", "moved_bytes"
+)
 
 
 @dataclass(frozen=True)
@@ -62,8 +65,9 @@ DOC = KernelDoc(
     formula=(
         "O = softmax(q · K_selectedᵀ · softmax_scale) · V_selected, per query head",
         "Q = total query tokens; V = sum of valid index lengths; P = total padded index entries",
+        "R = distinct cache rows the indices of a launch name, summed over the launches",
         "TFLOPS = 2·64·V·(512 + 512) / time",
-        "GB/s = [2·Q·64·512 + 4·P + 4·Q + 2·V·512 + 2·Q·64·512 + 8·Q·64] / time",
+        "GB/s = [2·Q·64·512 + 4·P + 4·Q + 2·R·512 + 2·Q·64·512 + 8·Q·64] / time",
     ),
     default_metric="tflops",
     method=(
@@ -72,6 +76,8 @@ DOC = KernelDoc(
         "output checks and cache construction are excluded."
     ),
     caveats=(
+        "A key that several queries read is counted once per launch in GB/s: after its first "
+        "read it stays in L2.",
         "Selected keys are spread evenly rather than chosen by an indexer.",
         "Gathering the cache and combining the indices are separate kinds and are not included.",
     ),

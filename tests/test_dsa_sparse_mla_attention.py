@@ -444,6 +444,7 @@ def test_flashmla_layout_validator_accepts_production_aligned_views() -> None:
         q=q_backing[..., 8:584],
         cache=cache_backing[..., 8:584],
         selected_indices=indices_backing[..., 3:2051],
+        cache_rows=2048,
     )
     assert operands.q.data_ptr() % 16 == operands.cache.data_ptr() % 16 == 0
     assert operands.selected_indices.data_ptr() % 16 == 12
@@ -458,6 +459,7 @@ def test_flashmla_layout_validator_accepts_production_aligned_views() -> None:
         q=torch.empty((2, 64, 576), dtype=torch.bfloat16),
         cache=torch.empty((2049, 1, 576), dtype=torch.bfloat16),
         selected_indices=torch.empty((2, 1, 2048), dtype=torch.int32),
+        cache_rows=2048,
     )
     runner._validate_flashmla_layouts(contiguous)
 
@@ -474,6 +476,7 @@ def test_flashmla_layout_validator_rejects_misaligned_base(operand_name) -> None
             cache if operand_name == "cache" else torch.empty((2049, 1, 576), dtype=torch.bfloat16)
         ),
         selected_indices=torch.empty((2, 1, 2048), dtype=torch.int32),
+        cache_rows=2048,
     )
     with pytest.raises(KernelLaunchFailed, match=rf"{operand_name} base address"):
         runner._validate_flashmla_layouts(operands)
@@ -495,6 +498,7 @@ def test_flashmla_layout_validator_rejects_non_tma_outer_stride(operand_name) ->
             else torch.empty((2049, 1, 576), dtype=torch.bfloat16)
         ),
         selected_indices=torch.empty((2, 1, 2048), dtype=torch.int32),
+        cache_rows=2048,
     )
     with pytest.raises(KernelLaunchFailed, match=rf"{operand_name} outer byte stride"):
         runner._validate_flashmla_layouts(operands)
@@ -507,6 +511,7 @@ def test_flashmla_layout_validator_rejects_noncontiguous_indices_inner_stride() 
         q=torch.empty((2, 64, 576), dtype=torch.bfloat16),
         cache=torch.empty((2049, 1, 576), dtype=torch.bfloat16),
         selected_indices=torch.empty((2, 1, 4096), dtype=torch.int32)[..., ::2],
+        cache_rows=2048,
     )
     with pytest.raises(KernelLaunchFailed, match="selected_indices final stride"):
         runner._validate_flashmla_layouts(operands)
@@ -523,7 +528,7 @@ def test_flashmla_correctness_checks_tuple_diagnostics_and_exact_forwarding(
         [[[-1, -2, 5, 99]], [[0, -1, -1, -1]], [[0, 1, 2, 3]]],
         dtype=torch.int32,
     )
-    operands = runner._Operands(q=q, cache=cache, selected_indices=indices)
+    operands = runner._Operands(q=q, cache=cache, selected_indices=indices, cache_rows=2048)
     calls: list[tuple] = []
 
     def fake_flash(*args):
@@ -548,7 +553,7 @@ def test_flashmla_correctness_rejects_bad_all_invalid_diagnostics(monkeypatch) -
     q = torch.zeros((1, 1, 576), dtype=torch.bfloat16)
     cache = torch.zeros((1, 1, 576), dtype=torch.bfloat16)
     indices = torch.full((1, 1, 4), -1, dtype=torch.int32)
-    operands = runner._Operands(q=q, cache=cache, selected_indices=indices)
+    operands = runner._Operands(q=q, cache=cache, selected_indices=indices, cache_rows=2048)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
 
     def bad_diagnostics(*_args):
@@ -569,7 +574,7 @@ def test_flashmla_correctness_rejects_output_input_alias(monkeypatch) -> None:
     q = torch.zeros((1, 1, 576), dtype=torch.bfloat16)
     cache = torch.zeros((1, 1, 576), dtype=torch.bfloat16)
     indices = torch.zeros((1, 1, 4), dtype=torch.int32)
-    operands = runner._Operands(q=q, cache=cache, selected_indices=indices)
+    operands = runner._Operands(q=q, cache=cache, selected_indices=indices, cache_rows=2048)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(
         reference,
@@ -714,6 +719,7 @@ def test_trtllm_fp8_launch_matches_vllm_flashinfer_call() -> None:
         block_tables=object(),
         seq_lens=object(),
         workspace=object(),
+        cache_rows=2048,
     )
     calls = []
 
@@ -810,14 +816,16 @@ def test_logical_accounting_matches_contract() -> None:
         num_queries=2,
         num_heads=64,
         selected_k=2048,
-        valid_counts=(0, 2),
+        cache_rows=2,
     ) == (2 * 2 * 64 * 576 + 4 * 2 * 2048 + 2 * 2 * 576 + 2 * 2 * 64 * 512 + 8 * 2 * 64)
 
 
 def test_profile_times_complete_composite_and_returns_compute_metrics(monkeypatch) -> None:
     from profiling.runners.attention import dsa_sparse_mla_attention as runner
 
-    operands = runner._Operands(q=object(), cache=object(), selected_indices=object())
+    operands = runner._Operands(
+        q=object(), cache=object(), selected_indices=object(), cache_rows=2048
+    )
     calls: list[str] = []
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(runner, "_build_operands", lambda *_args, **_kwargs: operands)
@@ -877,7 +885,9 @@ def test_flashmla_profile_times_only_native_callable_and_reuses_accounting(
 ) -> None:
     from profiling.runners.attention import dsa_sparse_mla_attention as runner
 
-    operands = runner._Operands(q=object(), cache=object(), selected_indices=object())
+    operands = runner._Operands(
+        q=object(), cache=object(), selected_indices=object(), cache_rows=2048
+    )
     returned = (object(), object(), object())
     calls: list[object] = []
 
@@ -921,8 +931,7 @@ def test_flashmla_profile_times_only_native_callable_and_reuses_accounting(
     assert metrics.time_ms == 2.0
     assert metrics.energy_j == 0.25
     assert (
-        metrics.tflops
-        == runner._logical_flops(num_heads=64, valid_counts=(2048,)) / 0.002 / 1e12
+        metrics.tflops == runner._logical_flops(num_heads=64, valid_counts=(2048,)) / 0.002 / 1e12
     )
     assert (
         metrics.memory_bandwidth_gbps
@@ -930,7 +939,7 @@ def test_flashmla_profile_times_only_native_callable_and_reuses_accounting(
             num_queries=1,
             num_heads=64,
             selected_k=2048,
-            valid_counts=(2048,),
+            cache_rows=2048,
         )
         / 0.002
         / 1e9
@@ -979,7 +988,7 @@ def test_flashmla_profile_typed_failures(monkeypatch) -> None:
         runner,
         "_build_operands",
         lambda *_args, **_kwargs: runner._Operands(
-            q=object(), cache=object(), selected_indices=object()
+            q=object(), cache=object(), selected_indices=object(), cache_rows=2048
         ),
     )
 

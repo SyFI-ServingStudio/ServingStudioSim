@@ -257,6 +257,40 @@ def _check_output(torch: Any, actual: Any, operands: _Operands, max_model_len: i
             raise KernelLaunchFailed(f"{_BACKEND} is off by {worst:.1e} of the summed terms")
 
 
+def _logical_bytes(
+    context_lengths: tuple[int, ...],
+    context_len: int,
+    next_n: int,
+    num_heads: int,
+    head_dim: int,
+    block_size: int,
+) -> int:
+    """Queries, weights, whole key pages once per pass over them, the block
+    table, context lengths and logits."""
+    rows = len(context_lengths) * next_n
+    keys = sum(_round_up(length, block_size) for length in context_lengths)
+    return (
+        rows * num_heads * head_dim
+        + rows * num_heads * 4
+        + keys * (head_dim + 4) * _key_passes(next_n, num_heads)
+        + len(context_lengths) * ((context_len + block_size - 1) // block_size) * 4
+        + rows * 4
+        + next_n * keys * 4
+    )
+
+
+def moved_bytes(**args: Any) -> int:
+    """The bytes a stored row's call moves, from its args alone."""
+    return _logical_bytes(
+        _validate_args(**args),
+        args["context_len"],
+        args["next_n"],
+        args["num_heads"],
+        args["head_dim"],
+        args["block_size"],
+    )
+
+
 def profile_contiguous_deepgemm_fp8(
     batch_size: int,
     context_len: int,
@@ -334,13 +368,8 @@ def profile_contiguous_deepgemm_fp8(
         # presenting only mathematically valid rows as the hardware workload.
         scheduled_tokens = next_n * sum(_round_up(length, block_size) for length in context_lengths)
         nominal_flops = 2 * scheduled_tokens * num_heads * head_dim
-        logical_bytes = (
-            batch_size * next_n * num_heads * head_dim
-            + batch_size * next_n * num_heads * 4
-            + (scheduled_tokens // next_n) * (head_dim + 4) * _key_passes(next_n, num_heads)
-            + batch_size * ((context_len + block_size - 1) // block_size) * 4
-            + batch_size * next_n * 4
-            + scheduled_tokens * 4
+        logical_bytes = _logical_bytes(
+            context_lengths, context_len, next_n, num_heads, head_dim, block_size
         )
         elapsed_seconds = time_ms / 1000.0
         return ComputeMetrics(
