@@ -7,8 +7,8 @@ use crate::config::{Qwen4ExpDemand, Qwen4ExpVllmParallel, kv_cache_layout};
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{
-    BlockSparseGqaPrefillSpec, DsaTopkPrefillSpec, ElementwiseSpec, EmbeddingRowGatherSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec,
-    GdnChunkDeltaRuleSpec, GdnGatedRmsNormSpec, GdnPrefillPostConvSpec, GdnRecurrentDecodeGatedNormSpec, GdnRecurrentDecodeSpec, GroupedRmsNormSpec, HcCombineNormSpec,
+    BlockSparseGqaPrefillSpec, DsaTopkPrefillSpec, ElementwiseSpec, EmbeddingRowGatherSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec,
+    GdnChunkDeltaRuleSpec, GdnGatedRmsNormSpec, GdnPrefillConvPrepSpec, GdnRecurrentDecodeGatedNormSpec, GdnRecurrentDecodeSpec, GroupedRmsNormSpec, HcCombineNormSpec,
     HcCombineSpec, HcDownSiluSpec, HcUpGateMixSpec, IndexedRowCopySpec, Nvfp4FusedMoeSpec, Nvfp4QuantSpec, PleGateSpec, PleNgramIdsSpec, PleShortConvSpec, RmsNormSpec, ScaledSiluSpec,
     SiluAndMulSpec, SingleGemmSpec, SparseAttentionPrepareSpec, SparseGqaPagedAttentionSpec, SparseIndexerLogitsDecodeSpec, SparseIndexerLogitsPrefillSpec,
     SparseIndexerTopkSpec,
@@ -49,9 +49,8 @@ fn backend_defaults(model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmParallel) -
         .kind::<PleNgramIdsSpec>(TRITON)
         .kind::<PleGateSpec>(TRITON)
         .kind::<PleShortConvSpec>(TRITON)
-        .kind::<GdnCausalConvPrefillSpec>(TRITON)
-        .kind::<GdnPrefillPostConvSpec>(TRITON)
-        .kind::<GdnChunkDeltaRuleSpec>(&["flashinfer"])
+        .kind::<GdnPrefillConvPrepSpec>(CUDA)
+        .kind::<GdnChunkDeltaRuleSpec>(&["flashinfer_state_pool"])
         .kind::<GdnCausalConvDecodeSpec>(TRITON)
         .kind::<GdnRecurrentDecodeSpec>(&["vllm_triton_sigmoid_gating"])
         .kind::<GdnRecurrentDecodeGatedNormSpec>(CUDA)
@@ -73,7 +72,7 @@ fn backend_defaults(model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmParallel) -
     // Copies from a non-contiguous source.
     let mut strided_copies = vec!["hidden_repeat", "moe.shared.gate_mul", "moe.scale_transpose"];
     if model.mixers.contains(&Qwen4ExpMixer::Gdn) {
-        strided_copies.extend(["gdn.ba_contiguous.beta", "gdn.ba_contiguous.gate", "gdn.verify.query_copy", "gdn.verify.key_copy", "gdn.verify.value_copy", "gdn.output_gate_copy"]);
+        strided_copies.extend(["gdn.verify.query_copy", "gdn.verify.key_copy", "gdn.verify.value_copy", "gdn.verify.beta_copy", "gdn.verify.gate_copy"]);
         defaults = defaults.call("gdn.verify.qkv_cat", &["torch_cat_vllm"]);
     }
     for call in strided_copies {

@@ -309,10 +309,11 @@ fn shapes_match_the_profiled_rows() {
     assert_eq!(shapes("gdn.qkvz_proj", &["n", "k", "dtype"]), json!([[16384, 2560, "bf16"]]));
     assert_eq!(shapes("gdn.ba_proj", &["n", "k"]), json!([[96, 2560]]));
     assert_eq!(shapes("gdn.out_proj", &["n", "k"]), json!([[2560, 6144]]));
-    for (copy, elements) in [("verify_qkv_select", 10240), ("verify_beta_select", 48), ("verify_output_index_copy", 6144), ("state_gather", 786_432)] {
+    for (copy, elements) in [("verify_qkv_select", 10240), ("verify_beta_select", 48), ("verify_output_index_copy", 6144)] {
         assert_eq!(shapes(&format!("gdn.{copy}"), &["row_elements"]), json!([[elements]]), "{copy}");
     }
-    assert_eq!(shapes("gdn.output_gate_copy", &["input_bytes_per_token"]), json!([[12288]]));
+    assert_eq!(shapes("gdn.prefill.conv_prep", &["num_qk_heads", "num_value_heads", "head_dim"]), json!([[16, 48, 128]]));
+    assert_eq!(shapes("gdn.prefill.chunk_delta_rule", &["num_key_heads", "num_heads"]), json!([[16, 48]]));
     assert_eq!(shapes("gdn.fused_verify.recurrent_norm", &["tokens_per_request"]), json!([[4]]));
 
     // QSA. The target verifies four rows per request; the later draft passes decode one.
@@ -359,6 +360,25 @@ fn qsa_launches_what_the_engine_does() {
     assert_eq!(launches(&step(3, &[], vec![verify; 5])), list(&[&first[..], &decode, &attend_decode, &last].concat()));
     assert_eq!(launches(&step(3, &[(0, 500)], vec![])), list(&[&first[..], &prefill, &attend_prefill, &last].concat()));
     assert_eq!(launches(&step(3, &[(0, 500)], vec![verify; 5])), list(&[&first[..], &decode, &prefill, &attend_decode, &attend_prefill, &last].concat()));
+}
+
+/// The prefill part of a GDN layer, as vLLM v0.36.0 launches it (layers/mamba/gdn/qwen_gdn_linear_attn.py): the output of a step with only
+/// prefill stays where the delta rule wrote it, beside verify rows it is scattered.
+#[test]
+fn gdn_prefill_launches_what_the_engine_does() {
+    let model = Deployment::public().build(false, &PerfApiBridge::structure_only().answering_misses());
+    let verify = SpeculativeDecodeInput { kv_len: 5000, query_len: 4, committed_rows: 4 };
+    let evaluate = |input: SpeculativeArchInput| Evaluated::new(model.forward_program().tree().clone(), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(&input, slots, scratch, inputs));
+    let (alone, mixed) = (evaluate(step(3, &[(0, 500), (0, 100)], vec![])), evaluate(step(3, &[(0, 500), (0, 100)], vec![verify; 5])));
+    for evaluated in [&alone, &mixed] {
+        for call in ["prefill.conv_prep", "prefill.no_state_row", "prefill.state_row_select", "prefill.chunk_delta_rule", "gated_norm"] {
+            assert!(call_ran(evaluated, &format!("gdn.{call}")), "{call}");
+        }
+        assert!(call_inputs(evaluated, "gdn.prefill.conv_prep", "num_sequences").iter().all(|sequences| sequences == 2));
+        assert!(call_inputs(evaluated, "gdn.prefill.chunk_delta_rule", "max_sequence_length").iter().all(|length| length == 500));
+        assert!(!call_ran(evaluated, "gdn.verify.beta_copy") && !call_ran(evaluated, "gdn.verify_output_copy"));
+    }
+    assert!(call_ran(&mixed, "gdn.prefill_output_index_copy") && !call_ran(&alone, "gdn.prefill_output_index_copy"));
 }
 
 /// 5 requests x 4 rows replay the 24-row graph: the fused kernel skips the padded rows, the attention launches over 24 / 4 requests.

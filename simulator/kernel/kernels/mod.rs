@@ -81,6 +81,7 @@ pub mod gdn_causal_conv_decode;
 pub mod gdn_causal_conv_prefill;
 pub mod gdn_chunk_delta_rule;
 pub mod gdn_gated_rms_norm;
+pub mod gdn_prefill_conv_prep;
 pub mod gdn_prefill_post_conv;
 pub mod gdn_recurrent_decode;
 pub mod gdn_recurrent_decode_gated_norm;
@@ -441,6 +442,10 @@ pub use gdn_chunk_delta_rule::{
 pub use gdn_gated_rms_norm::{
     GdnGatedRmsNormKernel, GdnGatedRmsNormKernelConfig, GdnGatedRmsNormKernelInput,
     GdnGatedRmsNormSpec,
+};
+pub use gdn_prefill_conv_prep::{
+    GdnPrefillConvPrepKernel, GdnPrefillConvPrepKernelConfig, GdnPrefillConvPrepKernelInput,
+    GdnPrefillConvPrepSpec,
 };
 pub use gdn_prefill_post_conv::{
     GdnPrefillPostConvKernel, GdnPrefillPostConvKernelConfig, GdnPrefillPostConvKernelInput,

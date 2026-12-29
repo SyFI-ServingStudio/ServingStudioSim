@@ -105,7 +105,7 @@ pub use host_row_cache::{host_row_cache_admit, host_row_cache_copy, HostRowCache
 pub use moe_alltoall::{moe_alltoall_prepare, moe_alltoall_with_rows, ExpertAlltoall};
 pub use identity::{approximate_dtype, approximate_view, packed, quantized_by_consumer, quantized_by_producer, reshape};
 pub use gdn::{
-    gdn_causal_conv_decode, gdn_gated_rms_norm, gdn_prefill, gdn_recurrent_decode, gdn_recurrent_decode_gated_norm, indexed_row_copy, GdnHeads, GdnState,
+    gdn_causal_conv_decode, gdn_chunk_delta_rule, gdn_gated_rms_norm, gdn_prefill, gdn_prefill_conv_prep, gdn_recurrent_decode, gdn_recurrent_decode_gated_norm, indexed_row_copy, GdnHeads, GdnState,
     GdnVerifyLaunch, RowCopyOutput,
 };
 pub use hyper_connection::{grouped_rms_norm, hc_combine, hc_combine_norm, hc_down_silu, hc_up_gate_mix, scaled_silu, PendingCombine};

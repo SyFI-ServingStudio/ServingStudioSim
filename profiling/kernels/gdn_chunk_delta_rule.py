@@ -110,7 +110,8 @@ DOC = KernelDoc(
         "boundaries are allocated before the capture."
     ),
     caveats=(
-        "Each call starts from an all-zero state.",
+        "flashinfer starts each call from an all-zero state, flashinfer_state_pool from the "
+        "states the last call wrote.",
         "The 64-token width appears only in the FLOP estimate; bytes count "
         "minimum logical traffic, not physical traffic.",
     ),
@@ -142,6 +143,34 @@ register(
             summary=(
                 "FlashInfer's chunk_gated_delta_rule call computes output and "
                 "final state in one launch (CUTLASS on SM90, CuTe DSL on SM100)."
+            ),
+            url="https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/gdn_prefill.py",
+        ),
+        subprocess_env="vllm_env",
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_state_pool",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.gdn_chunk_delta_rule_flashinfer",
+            function_name="profile_gdn_chunk_delta_rule_flashinfer_state_pool",
+        ),
+        table_name=KIND,
+        args_schema=GdnChunkDeltaRuleArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        doc=BackendDoc(
+            summary=(
+                "The same call as vLLM v0.36.0 makes it: it reads and writes the states in "
+                "the state pool by index, and may split one sequence over the GPU only from "
+                "8,192 tokens on."
             ),
             url="https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/gdn_prefill.py",
         ),

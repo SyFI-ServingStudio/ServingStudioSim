@@ -75,6 +75,7 @@ from profiling.kernels import (
     gdn_causal_conv_prefill,  # noqa: F401
     gdn_chunk_delta_rule,  # noqa: F401
     gdn_gated_rms_norm,  # noqa: F401
+    gdn_prefill_conv_prep,  # noqa: F401
     gdn_prefill_post_conv,  # noqa: F401
     gdn_recurrent_decode,  # noqa: F401
     gdn_recurrent_decode_gated_norm,  # noqa: F401
