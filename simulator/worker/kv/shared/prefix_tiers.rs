@@ -2,7 +2,7 @@
 //!
 //! Each partition has its own [`TierChain`]; the reads in flight and what
 //! admissions found are tracked over all of them ([`TierReads`]). Under late
-//! binding the partitions share the tiers' space ([`StageTierSpace`]).
+//! binding the partitions share the tiers' space ([`stage_tier_space`]).
 //!
 //! This type knows nothing of HBM. The store asks where a context is
 //! ([`Self::find`]), holds HBM room for a read and starts it
@@ -15,10 +15,10 @@ use crate::worker::shared::advance_scope::PartitionId;
 use super::kv_accounting::KvAccounting;
 use super::loading_area::{LoadingQueue, StagedCharge};
 use super::prefix_cache_journal::PrefixCacheJournal;
+use super::stage_tier_space;
 use super::state_retention::StateRetention;
-use super::tier_chain::{
-    RoundContext, StageTierSpace, TierBytes, TierChain, TierHit, TierSpec, TierStateOptions,
-};
+use super::tier_chain::{RoundContext, TierChain, TierHit};
+use super::tier_spec::{TierBytes, TierSpec, TierStateOptions};
 use super::tier_reads::{ReadPhase, ReadRecord, SharedTiersReports, TierReads, TiersReport};
 
 /// Where a session request's prefix is in a partition's tiers.
@@ -57,7 +57,7 @@ pub(crate) struct ReadyHop {
 pub(crate) struct PrefixTiers {
     chains: Vec<TierChain>,
     /// Late binding: the chains' space as one ([`Self::share_space`]).
-    stage: Option<StageTierSpace>,
+    shares_space: bool,
     reads: TierReads,
     warm_start: bool,
     /// Where the end-of-run report goes when the store is dropped.
@@ -85,7 +85,7 @@ impl PrefixTiers {
         };
         Self {
             chains: (0..num_partitions).map(|_| chain()).collect(),
-            stage: None,
+            shares_space: false,
             reads: TierReads::new(num_partitions, specs.len()),
             warm_start: false,
             reports: None,
@@ -109,12 +109,13 @@ impl PrefixTiers {
     /// Late binding: the partitions (a pipeline stage's attention-DP ranks)
     /// share their tiers' space. Call before anything is stored.
     pub(crate) fn share_space(&mut self) {
-        self.stage = Some(StageTierSpace::share(&mut self.chains));
+        stage_tier_space::share(&mut self.chains);
+        self.shares_space = true;
     }
 
     /// Whether a session may have copies on any partition, not only its own.
     pub(crate) fn shares_space(&self) -> bool {
-        self.stage.is_some()
+        self.shares_space
     }
 
     pub(crate) fn chain(&self, partition: PartitionId) -> &TierChain {
@@ -336,9 +337,7 @@ impl PrefixTiers {
         now: Time,
         journal: &mut PrefixCacheJournal,
     ) {
-        let took = self.stage.as_ref().map_or_else(Vec::new, |space| {
-            space.spill(&mut self.chains, usize::from(partition))
-        });
+        let took = stage_tier_space::spill(&mut self.chains, usize::from(partition));
         for rank in std::iter::once(usize::from(partition)).chain(took) {
             let chain = &mut self.chains[rank];
             for event in chain.take_events() {

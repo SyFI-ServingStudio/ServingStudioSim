@@ -1271,9 +1271,8 @@ mod tests {
     #[test]
     fn an_inside_round_carries_the_same_states_from_hbm_and_from_a_tier() {
         use common::Time;
-        use crate::worker::kv::shared::tier_chain::{
-            TierBytes, TierChain, TierSpec, TierStateOptions, TierWrites,
-        };
+        use crate::worker::kv::shared::tier_chain::TierChain;
+        use crate::worker::kv::shared::tier_spec::{TierBytes, TierSpec, TierStateOptions, TierWrites};
         // (states kept, the states the inside round carries)
         for (k, expected) in [(2, vec![]), (3, vec![2_000])] {
             let mut hbm = round_end_cache(1_000_000, k);

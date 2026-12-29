@@ -25,8 +25,13 @@
 //! - [`prefix_tiers`] — the host DRAM/SSD tiers behind every partition's
 //!   prefix cache, and the reads from them.
 //! - [`loading_area`] — the room staged reads land in.
-//! - [`tier_chain`] — the host DRAM/SSD tiers behind one partition's prefix
-//!   cache: writes, victim merges, cuts and read channels.
+//! - [`tier_spec`] — a host tier's size, bandwidth and writes, and the bytes
+//!   one GPU stores in it.
+//! - [`tier_contents`] — one tier's entries, the room they take and the order
+//!   they leave in.
+//! - [`tier_chain`] — how contexts move between HBM and one partition's tiers:
+//!   writes, victim merges, cuts and reads.
+//! - [`stage_tier_space`] — one pipeline stage's ranks sharing their tiers.
 //! - [`tier_reads`] — reads from those tiers in flight, and what admissions
 //!   found where.
 
@@ -43,5 +48,8 @@ pub(crate) mod prefix_tiers;
 pub(crate) mod request_ledger;
 pub(crate) mod resident_partition;
 pub(crate) use ledger::state_retention;
+mod stage_tier_space;
 pub(crate) mod tier_chain;
+mod tier_contents;
 pub(crate) mod tier_reads;
+pub(crate) mod tier_spec;

@@ -225,7 +225,7 @@ tier writes only what its copy lacks). With `external_decode` the store's
 `release_handing_back` / `hand_back_context` split a request's release from its
 decode's hand-back, which extends the prompt's HBM context and writes the
 round through. Under late binding a stage's ranks share their tiers' space
-(`StageTierSpace`, owned by the store above the partitions' chains): one LRU
+(`kv/shared/stage_tier_space.rs`): one
 clock per tier across the ranks, and what a rank's last tier evicts moves to
 the sibling with the most room, the stage's older entries leaving first; a
 session's context moves between partitions at no cost

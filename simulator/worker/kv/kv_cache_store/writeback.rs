@@ -22,7 +22,7 @@
 //! the session now ([`KvCacheStore::session_rank`]), and then supersedes the
 //! shorter copies on every partition. That takes no transfer: the write-back
 //! is scattered to the stage's GPUs as a whole, whose ranks share the host's
-//! DRAM (`StageTierSpace`), and a landing never writes HBM. The session's next
+//! DRAM (`kv/shared/stage_tier_space.rs`), and a landing never writes HBM. The session's next
 //! round reads it into its rank's HBM on that rank's tier channel, as any tier
 //! read.
 //!
@@ -279,7 +279,7 @@ mod tests {
     use crate::worker::kv::shared::balanced_retention::RetainedScale;
     use crate::worker::kv::shared::kv_accounting::KvAccounting;
     use crate::worker::kv::shared::prefix_cache::PrefixCacheBudget;
-    use crate::worker::kv::shared::tier_chain::{TierStateOptions, TierWrites};
+    use crate::worker::kv::shared::tier_spec::{TierStateOptions, TierWrites};
     use crate::worker::kv::{PrefixCachePolicy, TierBytes, TierSpec};
 
     fn t(ms: f64) -> Time {

@@ -46,9 +46,8 @@ use crate::worker::kv::shared::request_ledger::RequestLedger;
 use crate::worker::kv::shared::resident_partition::ResidentPartitionState;
 use crate::worker::kv::shared::state_retention::{Carried, RoundState, StateTag};
 use crate::worker::kv::shared::prefix_tiers::{NewRead, PrefixTiers, TierFind};
-use crate::worker::kv::shared::tier_chain::{
-    LeavingContext, RoundContext, TierBytes, TierSpec, TierStateOptions,
-};
+use crate::worker::kv::shared::tier_chain::{LeavingContext, RoundContext};
+use crate::worker::kv::shared::tier_spec::{TierBytes, TierSpec, TierStateOptions};
 use crate::worker::kv::shared::tier_reads::{ReadPhase, SharedTiersReports};
 use crate::worker::kv::{HandBack, ResolvedPrefillContext, TierReadPlan};
 use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
@@ -454,7 +453,7 @@ impl KvCacheStore {
 
     /// Sessions whose context `horizon` more tokens written into
     /// `partition`'s tiers would evict from every tier holding it, the next
-    /// victims first (an LRU tier's stack distance to eviction). Empty
+    /// victims first (an estimate from what the tiers hold now). Empty
     /// without tiers.
     pub(crate) fn tier_sessions_at_risk(&self, partition: PartitionId, horizon: u64) -> Vec<u32> {
         self.tiers.as_ref().map_or_else(Vec::new, |tiers| {
@@ -1179,16 +1178,16 @@ impl KvCacheStore {
             capacity_gb: 1e-3,
             read_gb_per_s: 1e-3,
             writes: if ssd {
-                crate::worker::kv::shared::tier_chain::TierWrites::Evictions
+                crate::worker::kv::shared::tier_spec::TierWrites::Evictions
             } else {
-                crate::worker::kv::shared::tier_chain::TierWrites::EveryContext
+                crate::worker::kv::shared::tier_spec::TierWrites::EveryContext
             },
         };
         let ssd_tier = TierSpec {
             name: "ssd",
             capacity_gb: 1e-2,
             read_gb_per_s: 1e-4,
-            writes: crate::worker::kv::shared::tier_chain::TierWrites::EveryContext,
+            writes: crate::worker::kv::shared::tier_spec::TierWrites::EveryContext,
         };
         let specs = if ssd {
             vec![dram, ssd_tier]
@@ -2003,7 +2002,8 @@ mod tests {
 
     use crate::worker::kv::shared::kv_accounting::KvAccounting;
     use crate::worker::kv::shared::state_retention::StateTag;
-    use crate::worker::kv::shared::tier_chain::{LeavingContext, TierWrites};
+    use crate::worker::kv::shared::tier_chain::LeavingContext;
+    use crate::worker::kv::shared::tier_spec::TierWrites;
     use crate::worker::kv::PrefixCachePolicy;
 
     fn capped_prefix_cache(

@@ -38,7 +38,7 @@
 //! formation ends ([`LateBinding::return_unadmitted`]). A request reading or
 //! admitted on a rank stays there for its KV lifetime; only retained session
 //! context, a soft-tier fact, moves between rounds. The ranks' host tiers
-//! share one space (`StageTierSpace`), so a context a rank's tiers let go of
+//! share one space (`kv/shared/stage_tier_space.rs`), so a context a rank's tiers let go of
 //! lands on a sibling's before it leaves the stage.
 //!
 //! A PD write-back lands on the rank that has the session when it arrives

@@ -22,7 +22,7 @@ pub use shared::kv_cache_report::KvCacheReport;
 pub use shared::loading_area::{LoadingQueue, StagedCharge};
 pub use shared::prefix_cache::{PrefixCacheConfig, PrefixCacheMode, PrefixCachePolicy};
 pub use shared::state_retention::StateRetention;
-pub use shared::tier_chain::{TierBytes, TierSpec, TierStateOptions, TierWrites, DRAM_TIER};
+pub use shared::tier_spec::{TierBytes, TierSpec, TierStateOptions, TierWrites, DRAM_TIER};
 pub use shared::tier_reads::{SharedTiersReports, TiersReport};
 
 /// KV-owned runtime facts for one request's prefill on one partition.

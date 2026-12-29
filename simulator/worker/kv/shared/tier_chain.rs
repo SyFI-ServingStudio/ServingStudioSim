@@ -77,181 +77,25 @@
 //! back.
 //!
 //! The chains of one pipeline stage's attention-DP ranks may share their
-//! space ([`StageTierSpace`], late binding): one clock per tier across
+//! space ([`super::stage_tier_space`], late binding): one clock per tier across
 //! the ranks, and what a rank's last tier evicts moves to a sibling's same
 //! tier with room before it would leave. A chain alone keeps its own clock
 //! and lets its evictions go.
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use serde::Serialize;
 
-use common::{IdMap, Time};
-use contract::kv_layout::{KvCacheLayout, KvGrowth};
+use common::Time;
 
-use super::eviction_order::{EvictionKey, PrefixCachePolicy, Residency};
+use super::eviction_order::PrefixCachePolicy;
 use super::kv_accounting::ResumePositions;
 use super::loading_area::{LoadingAreas, LoadingQueue, StagedCharge};
 use super::state_retention::{normalize, RoundState, StateRetention, StateTag};
-
-/// What a tier is written.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TierWrites {
-    /// Every finished context, as it finishes (write-through).
-    #[default]
-    EveryContext,
-    /// Only what the tier above evicts or cannot hold (a victim tier).
-    Evictions,
-    /// A victim tier whose read moves the entry into HBM and releases it, so
-    /// it holds only what HBM lacks.
-    EvictionsExclusive,
-}
-
-impl TierWrites {
-    /// Whether the tier is the victim tier of the one above it.
-    pub fn is_victim(self) -> bool {
-        self != Self::EveryContext
-    }
-}
-
-/// One tier's size and read bandwidth per GPU, and what it is written.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TierSpec {
-    pub name: &'static str,
-    pub capacity_gb: f64,
-    pub read_gb_per_s: f64,
-    pub writes: TierWrites,
-}
-
-/// The host DRAM tier's name: its channel is the host-to-GPU copy, which
-/// moves a state decoded.
-pub const DRAM_TIER: &str = "dram";
-
-/// How tiers move recurrent states, beside the retention that picks them.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TierStateOptions {
-    /// Tiers store a state over this ratio, rounded up; `1`: as HBM holds it.
-    pub compression_ratio: f64,
-    /// Each anchor stays in the tier it first lands in; needs
-    /// [`StateRetention::Anchors`].
-    pub anchors_in_place: bool,
-    /// A PD write-back landing keeps the session's shorter tier copies (they
-    /// are prefixes of the landed round), so a victim tier later replaces
-    /// its entry with only the tokens it lacks instead of writing the whole
-    /// context again. `false`: the landing drops them
-    /// ([`TierChain::invalidate_older`]).
-    pub keep_prefix_copies: bool,
-}
-
-impl Default for TierStateOptions {
-    fn default() -> Self {
-        Self {
-            compression_ratio: 1.0,
-            anchors_in_place: false,
-            keep_prefix_copies: false,
-        }
-    }
-}
-
-impl TierStateOptions {
-    /// A state of `bytes` as the tiers store it.
-    pub fn stored_state_bytes(self, bytes: u64) -> u64 {
-        if self.compression_ratio == 1.0 {
-            bytes
-        } else {
-            (bytes as f64 / self.compression_ratio).ceil() as u64
-        }
-    }
-}
-
-/// One GPU's bytes a tier stores per context token and per recurrent state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct TierBytes {
-    pub per_token: u64,
-    pub state: u64,
-}
-
-impl TierBytes {
-    /// One state in tier tokens, rounded up.
-    pub fn state_tokens(self) -> u64 {
-        self.tokens_of(self.state)
-    }
-
-    /// `bytes` in tier tokens, rounded up.
-    fn tokens_of(self, bytes: u64) -> u64 {
-        bytes.div_ceil(self.per_token.max(1))
-    }
-
-    /// A one-GPU layout's bytes: its shared-pool per-token parts, and the
-    /// model's own bytes (no padding) of its prefix-reusable per-request pool
-    /// parts. A part outside the shared pool is never tiered.
-    pub fn of_layout(layout: &KvCacheLayout) -> Self {
-        Self {
-            per_token: layout.per_token_bytes(),
-            state: layout
-                .pool_parts()
-                .filter(|part| part.prefix_reusable && part.growth == KvGrowth::PerRequest)
-                .map(|part| part.bytes_per_entry)
-                .sum(),
-        }
-    }
-
-    /// [`Self::of_layout`] with each part's replicas stored once.
-    pub fn of_layout_once(layout: &KvCacheLayout) -> Self {
-        let mut once = layout.clone();
-        for part in &mut once.parts {
-            part.bytes_per_entry = part.one_copy_bytes_per_entry();
-        }
-        Self::of_layout(&once)
-    }
-
-    /// What one of the `ranks` GPUs a partition's bytes are spread over
-    /// stores, each rounded up: an attention DP rank's TP group.
-    pub fn per_gpu(self, ranks: u16) -> Self {
-        let ranks = u64::from(ranks.max(1));
-        Self {
-            per_token: self.per_token.div_ceil(ranks),
-            state: self.state.div_ceil(ranks),
-        }
-    }
-
-    /// What one GPU of a pipeline stores and reads, from each stage's layout
-    /// in order ([`Self::of_layout`] folded by [`Self::of_stages`]).
-    pub fn of_pipeline<'a>(
-        stages: impl IntoIterator<Item = &'a KvCacheLayout>,
-        balanced: bool,
-    ) -> Self {
-        let stages: Vec<TierBytes> = stages.into_iter().map(Self::of_layout).collect();
-        Self::of_stages(&stages, balanced)
-    }
-
-    /// What one GPU of a pipeline reads, given each stage's bytes: the first
-    /// stage with the most bytes per token, or with `balanced` the stages'
-    /// means, each rounded up.
-    pub fn of_stages(stages: &[TierBytes], balanced: bool) -> Self {
-        if balanced {
-            let depth = stages.len().max(1) as u64;
-            return Self {
-                per_token: stages
-                    .iter()
-                    .map(|s| s.per_token)
-                    .sum::<u64>()
-                    .div_ceil(depth),
-                state: stages.iter().map(|s| s.state).sum::<u64>().div_ceil(depth),
-            };
-        }
-        stages
-            .iter()
-            .fold(None::<TierBytes>, |best, &stage| match best {
-                Some(best) if best.per_token >= stage.per_token => Some(best),
-                _ => Some(stage),
-            })
-            .unwrap_or_default()
-    }
-}
+use super::tier_contents::{TierContents, TierEntry};
+use super::tier_spec::{TierBytes, TierSpec, TierStateOptions, TierWrites, DRAM_TIER};
 
 /// A finished request's context, as a write-through tier stores it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,65 +232,6 @@ pub(crate) struct TierEvent {
     pub(crate) ready: Option<Time>,
 }
 
-#[derive(Clone, Debug)]
-struct TierEntry {
-    positions: ResumePositions,
-    /// The state at `positions.end()`.
-    end: StateTag,
-    /// Earlier round-end states, ascending, each below the end.
-    earlier: Vec<RoundState>,
-    residency: Residency,
-    /// Tier tokens it occupies, set as it is inserted.
-    charge: u64,
-    /// Anchors in place: what an exclusive tier keeps of an entry a read
-    /// moved into HBM, every state an anchor.
-    anchors_only: bool,
-}
-
-impl TierEntry {
-    fn key(&self, policy: PrefixCachePolicy, session_id: u32) -> EvictionKey {
-        policy.key(session_id, self.residency, self.charge)
-    }
-
-    fn tokens(&self) -> u64 {
-        self.positions.end()
-    }
-
-    /// Its states, the end's last.
-    fn states(&self) -> impl Iterator<Item = RoundState> + '_ {
-        self.earlier
-            .iter()
-            .copied()
-            .chain(std::iter::once(RoundState {
-                at: self.tokens(),
-                tag: self.end,
-            }))
-    }
-
-    /// The state a prompt sharing `declared` tokens resumes from: the largest
-    /// position at or below it, else the latest earlier state there.
-    fn resume_state(&self, declared: u64) -> Option<RoundState> {
-        let at = self.positions.floor(declared);
-        if at > 0 {
-            return Some(RoundState { at, tag: self.end });
-        }
-        self.earlier
-            .iter()
-            .rev()
-            .copied()
-            .find(|state| state.at <= declared)
-    }
-
-    /// Its positions cut at `last`, an earlier state or one of its positions.
-    fn positions_cut_at(&self, last: u64) -> ResumePositions {
-        if self.positions.floor(last) == last {
-            self.positions.truncated(last)
-        } else {
-            ResumePositions::at_state(last)
-        }
-    }
-}
-
 /// A tier's read channel: reads queue on it first in, first out.
 #[derive(Clone, Copy, Debug)]
 struct ReadChannel {
@@ -481,104 +266,9 @@ struct Before {
 
 struct Tier {
     spec: TierSpec,
-    /// Tier tokens.
-    capacity: u64,
-    used: u64,
-    used_tokens: u64,
-    entries: IdMap<u32, TierEntry>,
-    policy: PrefixCachePolicy,
-    /// `entries` by the policy's key: the first leaves first.
-    eviction_order: BTreeSet<EvictionKey>,
-    earlier_states: u64,
-    /// The counter residencies read: the tier's own, or under a stage's shared
-    /// space ([`StageTierSpace`]) one per tier across the stage's ranks, so
-    /// keys order entries across ranks too.
-    clock: Rc<Cell<u64>>,
+    contents: TierContents,
     channel: ReadChannel,
     counters: TierCounters,
-}
-
-impl Tier {
-    fn charge(&self, tokens: u64, states: usize, state_tokens: u64) -> u64 {
-        tokens + states as u64 * state_tokens
-    }
-
-    fn touch(&mut self, session_id: u32) {
-        let now = self.next_time();
-        let policy = self.policy;
-        if let Some(entry) = self.entries.get_mut(&session_id) {
-            self.eviction_order.remove(&entry.key(policy, session_id));
-            entry.residency.last_used = now;
-            self.eviction_order.insert(entry.key(policy, session_id));
-        }
-    }
-
-    fn insert(&mut self, session_id: u32, mut entry: TierEntry, state_tokens: u64) {
-        entry.charge = self.charge(entry.tokens(), 1 + entry.earlier.len(), state_tokens);
-        self.used += entry.charge;
-        self.used_tokens += entry.tokens();
-        self.earlier_states += entry.earlier.len() as u64;
-        self.eviction_order
-            .insert(entry.key(self.policy, session_id));
-        self.entries.insert(session_id, entry);
-    }
-
-    fn remove(&mut self, session_id: u32) -> Option<TierEntry> {
-        let entry = self.entries.remove(&session_id)?;
-        self.eviction_order
-            .remove(&entry.key(self.policy, session_id));
-        self.earlier_states -= entry.earlier.len() as u64;
-        self.used -= entry.charge;
-        self.used_tokens -= entry.tokens();
-        Some(entry)
-    }
-
-    /// Keep the session's entry, `entry` as it was, as `states` (ascending,
-    /// the last its end): its context cut there, with only these states (all
-    /// anchors when `anchors_only`). Writes nothing; the entry becomes the
-    /// most recently used.
-    fn keep_only(
-        &mut self,
-        session_id: u32,
-        entry: &TierEntry,
-        mut states: Vec<RoundState>,
-        anchors_only: bool,
-        state_tokens: u64,
-    ) {
-        self.remove(session_id);
-        let Some(end) = states.pop() else {
-            return;
-        };
-        let residency = Residency::starting(self.next_time());
-        self.insert(
-            session_id,
-            TierEntry {
-                positions: entry.positions_cut_at(end.at),
-                end: end.tag,
-                earlier: states,
-                residency,
-                charge: 0,
-                anchors_only,
-            },
-            state_tokens,
-        );
-    }
-
-    fn next_time(&self) -> u64 {
-        let time = self.clock.get();
-        self.clock.set(time + 1);
-        time
-    }
-
-    /// Context tokens of the session's entry, 0 without one.
-    fn entry_tokens(&self, session_id: u32) -> u64 {
-        self.entries.get(&session_id).map_or(0, TierEntry::tokens)
-    }
-
-    /// Room left, in tier tokens.
-    fn room(&self) -> u64 {
-        self.capacity.saturating_sub(self.used)
-    }
 }
 
 /// One partition's DRAM/SSD tiers, fastest first.
@@ -600,7 +290,7 @@ pub(crate) struct TierChain {
     pub(crate) loading: Option<LoadingAreas>,
     /// Entry changes since the last [`Self::take_events`], when recorded.
     events: Option<Vec<TierEvent>>,
-    /// In a stage's shared space ([`StageTierSpace`]): entries the last tier
+    /// In a stage's shared space ([`super::stage_tier_space`]): entries the last tier
     /// evicted, which the space places on a sibling instead of letting go.
     overflow: Option<Vec<(usize, u32, TierEntry)>>,
 }
@@ -626,6 +316,7 @@ impl TierChain {
             "anchors in place need anchor retention"
         );
         let per_token = bytes.per_token.max(1) as f64;
+        let state_tokens = bytes.tokens_of(options.stored_state_bytes(bytes.state));
         let tiers = specs
             .iter()
             .map(|&spec| {
@@ -636,14 +327,11 @@ impl TierChain {
                 );
                 Tier {
                     spec,
-                    capacity: (spec.capacity_gb * 1e9 / per_token) as u64,
-                    used: 0,
-                    used_tokens: 0,
-                    entries: IdMap::default(),
-                    policy: PrefixCachePolicy::Lru,
-                    eviction_order: BTreeSet::new(),
-                    earlier_states: 0,
-                    clock: Rc::new(Cell::new(0)),
+                    contents: TierContents::new(
+                        (spec.capacity_gb * 1e9 / per_token) as u64,
+                        state_tokens,
+                        PrefixCachePolicy::Lru,
+                    ),
                     channel: ReadChannel {
                         bytes_per_s: spec.read_gb_per_s * 1e9,
                         free: Time::ZERO,
@@ -655,7 +343,7 @@ impl TierChain {
         Self {
             tiers,
             bytes,
-            state_tokens: bytes.tokens_of(options.stored_state_bytes(bytes.state)),
+            state_tokens,
             decoded_state_tokens: bytes.state_tokens(),
             retention,
             added_per_round,
@@ -675,8 +363,8 @@ impl TierChain {
             "a loading area is a fraction in (0, 0.5)"
         );
         let dram = if self.tiers.len() == 2 {
-            let size = (self.tiers[0].capacity as f64 * fraction) as u64;
-            self.tiers[0].capacity -= size;
+            let size = (self.tiers[0].contents.capacity() as f64 * fraction) as u64;
+            self.tiers[0].contents.carve_out(size);
             size
         } else {
             0
@@ -755,12 +443,12 @@ impl TierChain {
 
     #[cfg(test)]
     pub(crate) fn used_units(&self, tier: usize) -> u64 {
-        self.tiers[tier].used
+        self.tiers[tier].contents.used()
     }
 
     #[cfg(test)]
     pub(crate) fn earlier_states(&self, tier: usize) -> u64 {
-        self.tiers[tier].earlier_states
+        self.tiers[tier].contents.earlier_states()
     }
 
     /// `tier` now, given what admission counted reading from it.
@@ -771,10 +459,10 @@ impl TierChain {
             writes: state.spec.writes,
             capacity_gb: state.spec.capacity_gb,
             read_gb_per_s: state.spec.read_gb_per_s,
-            capacity_units: state.capacity,
-            used_units: state.used,
-            used_tokens: state.used_tokens,
-            earlier_states: state.earlier_states,
+            capacity_units: state.contents.capacity(),
+            used_units: state.contents.used(),
+            used_tokens: state.contents.used_tokens(),
+            earlier_states: state.contents.earlier_states(),
             hit_requests,
             hit_tokens,
             counters: state.counters,
@@ -786,9 +474,9 @@ impl TierChain {
         Before {
             tier,
             session_id,
-            entry_tokens: state.entry_tokens(session_id),
-            used_tokens: state.used_tokens,
-            used_units: state.used,
+            entry_tokens: state.contents.entry_tokens(session_id),
+            used_tokens: state.contents.used_tokens(),
+            used_units: state.contents.used(),
         }
     }
 
@@ -818,21 +506,53 @@ impl TierChain {
             kind,
             session_id: before.session_id,
             entry_tokens_before: before.entry_tokens,
-            entry_tokens_after: state.entry_tokens(before.session_id),
+            entry_tokens_after: state.contents.entry_tokens(before.session_id),
             used_tokens_before: before.used_tokens,
-            used_tokens_after: state.used_tokens,
+            used_tokens_after: state.contents.used_tokens(),
             used_units_before: before.used_units,
-            used_units_after: state.used,
+            used_units_after: state.contents.used(),
             hit_tokens,
             ready,
         });
     }
 
+    /// In a stage's shared space, whose tiers read `clocks`.
+    pub(super) fn share_space(&mut self, clocks: &[Rc<Cell<u64>>]) {
+        assert_eq!(
+            self.len(),
+            clocks.len(),
+            "a stage's ranks have the same tiers"
+        );
+        for (tier, clock) in self.tiers.iter_mut().zip(clocks) {
+            tier.contents.share_clock(clock);
+        }
+        self.overflow = Some(Vec::new());
+    }
+
+    /// What the last tier evicted since the last call, by tier and session.
+    pub(super) fn take_overflow(&mut self) -> Vec<(usize, u32, TierEntry)> {
+        self.overflow
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn contents(&self, tier: usize) -> &TierContents {
+        &self.tiers[tier].contents
+    }
+
+    /// Take in an entry a sibling's `tier` evicted; there is room for it.
+    pub(super) fn take_in(&mut self, tier: usize, session_id: u32, entry: TierEntry) {
+        let before = self.before(tier, session_id);
+        self.tiers[tier].contents.put(session_id, entry);
+        self.log(before, TierEventKind::Migrated);
+    }
+
     /// Evict `session_id`'s entry from `tier`.
-    fn evict(&mut self, tier: usize, session_id: u32) -> TierEntry {
+    pub(super) fn evict(&mut self, tier: usize, session_id: u32) -> TierEntry {
         let before = self.before(tier, session_id);
         let state = &mut self.tiers[tier];
-        let entry = state.remove(session_id).expect("indexed entry");
+        let entry = state.contents.remove(session_id).expect("indexed entry");
         state.counters.evicted_entries += 1;
         state.counters.evicted_tokens += entry.tokens();
         self.log(before, TierEventKind::Evict);
@@ -861,8 +581,8 @@ impl TierChain {
         end: RoundState,
     ) -> Vec<RoundState> {
         let states: Vec<RoundState> = self.tiers[tier]
-            .entries
-            .get(&session_id)
+            .contents
+            .entry(session_id)
             .into_iter()
             .flat_map(TierEntry::states)
             .chain(extra)
@@ -883,13 +603,12 @@ impl TierChain {
         end: StateTag,
         earlier: Vec<RoundState>,
     ) {
-        let state_tokens = self.state_tokens;
         let mut before = self.before(tier, session_id);
-        let previous = self.tiers[tier].remove(session_id);
+        let previous = self.tiers[tier].contents.remove(session_id);
         let previous_tokens = previous.as_ref().map_or(0, TierEntry::tokens);
         let tokens = positions.end();
-        let charge = self.tiers[tier].charge(tokens, 1 + earlier.len(), state_tokens);
-        if charge > self.tiers[tier].capacity {
+        let charge = self.tiers[tier].contents.charge(tokens, earlier.len());
+        if charge > self.tiers[tier].contents.capacity() {
             self.log(before, TierEventKind::TooLarge);
             self.pass_down(
                 tier,
@@ -903,10 +622,10 @@ impl TierChain {
             return;
         }
         let mut left = Vec::new();
-        while self.tiers[tier].used + charge > self.tiers[tier].capacity {
+        while charge > self.tiers[tier].contents.room() {
             let victim = self.tiers[tier]
-                .eviction_order
-                .first()
+                .contents
+                .first_out()
                 .expect("a full tier has an entry to evict")
                 .session_id;
             let entry = self.evict(tier, victim);
@@ -936,22 +655,14 @@ impl TierChain {
             .count() as u64;
         // The write replaces the session's previous entry: its row counts
         // that entry as still held before.
-        let previous_units = previous.as_ref().map_or(0, |entry| entry.charge);
-        before.used_tokens = self.tiers[tier].used_tokens + previous_tokens;
-        before.used_units = self.tiers[tier].used + previous_units;
-        let residency = Residency::starting(self.tiers[tier].next_time());
-        self.tiers[tier].insert(
-            session_id,
-            TierEntry {
-                positions,
-                end,
-                earlier,
-                residency,
-                charge: 0,
-                anchors_only: false,
-            },
-            state_tokens,
-        );
+        let previous_units = previous
+            .as_ref()
+            .map_or(0, |entry| self.tiers[tier].contents.charge_of(entry));
+        before.used_tokens = self.tiers[tier].contents.used_tokens() + previous_tokens;
+        before.used_units = self.tiers[tier].contents.used() + previous_units;
+        self.tiers[tier]
+            .contents
+            .store(session_id, positions, end, earlier, false);
         let counters = &mut self.tiers[tier].counters;
         counters.stored_entries += 1;
         counters.written_tokens += tokens.saturating_sub(previous_tokens);
@@ -1017,13 +728,13 @@ impl TierChain {
                     && tiers.iter().enumerate().any(|(other, held)| {
                         other != tier
                             && held
-                                .entries
-                                .get(&session_id)
+                                .contents
+                                .entry(session_id)
                                 .is_some_and(|entry| entry.states().any(|s| s.at == state.at))
                     }))
             });
         }
-        let held = self.tiers[tier].entries.get(&session_id);
+        let held = self.tiers[tier].contents.entry(session_id);
         let tokens = leaving.positions.end();
         let (positions, end) = match held {
             Some(entry) if entry.tokens() > tokens => (entry.positions, entry.end),
@@ -1047,11 +758,11 @@ impl TierChain {
                 tag: end,
             },
         );
-        let held = self.tiers[tier].entries.get(&session_id);
+        let held = self.tiers[tier].contents.entry(session_id);
         if held.is_some_and(|entry| {
             entry.positions == positions && entry.end == end && entry.earlier == earlier
         }) {
-            self.tiers[tier].touch(session_id);
+            self.tiers[tier].contents.touch(session_id);
         } else {
             self.store_in(
                 tier,
@@ -1078,36 +789,16 @@ impl TierChain {
     /// victim tier may be written more than `horizon`: the tier above evicts
     /// whole entries into it.
     pub(crate) fn sessions_at_risk(&self, horizon: u64) -> Vec<u32> {
-        // Per tier: the first entry that stays; `None`: every entry leaves.
-        let first_kept: Vec<Option<EvictionKey>> = self
-            .tiers
-            .iter()
-            .map(|tier| {
-                let mut slack = tier.room();
-                tier.eviction_order.iter().copied().find(|key| {
-                    let stays = slack >= horizon;
-                    slack += tier.entries[&key.session_id].charge;
-                    stays
-                })
-            })
-            .collect();
-        let leaves = |key: EvictionKey, first: Option<EvictionKey>| first.is_none_or(|f| key < f);
+        let tiers = || self.tiers.iter().map(|tier| &tier.contents);
+        let kept: Vec<_> = tiers().map(|tier| tier.first_kept(horizon)).collect();
         let mut sessions = Vec::new();
         let mut seen = HashSet::new();
-        for (tier, &first) in self.tiers.iter().zip(&first_kept) {
-            for key in tier
-                .eviction_order
-                .iter()
-                .take_while(|&&key| leaves(key, first))
-            {
-                let session_id = key.session_id;
-                let safe_elsewhere = self.tiers.iter().zip(&first_kept).any(|(other, &first)| {
-                    other
-                        .entries
-                        .get(&session_id)
-                        .is_some_and(|entry| !leaves(entry.key(other.policy, session_id), first))
-                });
-                if !safe_elsewhere && seen.insert(session_id) {
+        for (tier, &first) in tiers().zip(&kept) {
+            for session_id in tier.leaving_before(first) {
+                let safe = tiers()
+                    .zip(&kept)
+                    .any(|(tier, &first)| tier.keeps(session_id, first));
+                if !safe && seen.insert(session_id) {
                     sessions.push(session_id);
                 }
             }
@@ -1149,8 +840,8 @@ impl TierChain {
         let prompt_end = (round.prompt_end < tokens).then_some(round.prompt_end);
         let limit = round.shared.min(tokens.saturating_sub(1));
         let mut states: Vec<RoundState> = self.tiers[tier]
-            .entries
-            .get(&session_id)
+            .contents
+            .entry(session_id)
             .into_iter()
             .flat_map(TierEntry::states)
             .chain(lineage.iter().copied())
@@ -1212,8 +903,8 @@ impl TierChain {
     /// Whether a tier's entry for the session has at least `tokens`.
     pub(crate) fn holds(&self, session_id: u32, tokens: u64) -> bool {
         self.tiers.iter().any(|tier| {
-            tier.entries
-                .get(&session_id)
+            tier.contents
+                .entry(session_id)
                 .is_some_and(|entry| entry.tokens() >= tokens)
         })
     }
@@ -1225,7 +916,7 @@ impl TierChain {
         let mut states: Vec<RoundState> = self
             .tiers
             .iter()
-            .filter_map(|tier| tier.entries.get(&session_id))
+            .filter_map(|tier| tier.contents.entry(session_id))
             .flat_map(TierEntry::states)
             .filter(|state| state.at > 0 && state.at <= limit)
             .collect();
@@ -1254,7 +945,7 @@ impl TierChain {
     pub(crate) fn extract_session(&mut self, session_id: u32) -> Vec<(usize, LeavingContext)> {
         (0..self.tiers.len())
             .filter_map(|tier| {
-                let entry = self.tiers[tier].remove(session_id)?;
+                let entry = self.tiers[tier].contents.remove(session_id)?;
                 Some((tier, Self::leaving(session_id, entry)))
             })
             .collect()
@@ -1265,7 +956,7 @@ impl TierChain {
     pub(crate) fn copy_session(&self, session_id: u32) -> Vec<(usize, LeavingContext)> {
         (0..self.tiers.len())
             .filter_map(|tier| {
-                let entry = self.tiers[tier].entries.get(&session_id)?.clone();
+                let entry = self.tiers[tier].contents.entry(session_id)?.clone();
                 Some((tier, Self::leaving(session_id, entry)))
             })
             .collect()
@@ -1286,7 +977,7 @@ impl TierChain {
     /// store's would.
     pub(crate) fn implant_session(&mut self, moved: Vec<(usize, LeavingContext)>) {
         for (tier, context) in moved {
-            let held = self.tiers[tier].entry_tokens(context.session_id);
+            let held = self.tiers[tier].contents.entry_tokens(context.session_id);
             if held >= context.positions.end() {
                 continue;
             }
@@ -1306,7 +997,7 @@ impl TierChain {
     pub(crate) fn lookup(&self, session_id: u32, declared: u64) -> Option<TierHit> {
         let mut best: Option<TierHit> = None;
         for (tier, state) in self.tiers.iter().enumerate() {
-            let Some(entry) = state.entries.get(&session_id) else {
+            let Some(entry) = state.contents.entry(session_id) else {
                 continue;
             };
             let tokens = entry.resume_state(declared).map_or(0, |state| state.at);
@@ -1335,7 +1026,7 @@ impl TierChain {
     /// Of the entry's states below `hit`, those that survive the round it
     /// serves, ascending.
     fn surviving_states(&self, session_id: u32, hit: TierHit) -> Vec<RoundState> {
-        let Some(entry) = self.tiers[hit.tier].entries.get(&session_id) else {
+        let Some(entry) = self.tiers[hit.tier].contents.entry(session_id) else {
             return Vec::new();
         };
         let resume = entry
@@ -1415,11 +1106,13 @@ impl TierChain {
         now: Time,
         shared: bool,
     ) -> TierRead {
-        let state_tokens = self.state_tokens;
         let earlier = self.read_states(session_id, hit);
         let units = self.read_units(session_id, hit, resident);
         let (positions, end) = {
-            let entry = &self.tiers[hit.tier].entries[&session_id];
+            let entry = self.tiers[hit.tier]
+                .contents
+                .entry(session_id)
+                .expect("a hit has an entry");
             let resume = entry
                 .resume_state(hit.tokens)
                 .expect("a hit resumes from a state");
@@ -1429,7 +1122,7 @@ impl TierChain {
         // the surviving anchors and the hit's state when it is an anchor.
         let in_place = self.options.anchors_in_place.then(|| {
             let mut kept = self.surviving_states(session_id, hit);
-            if hit.tokens < self.tiers[hit.tier].entries[&session_id].tokens() {
+            if hit.tokens < self.tiers[hit.tier].contents.entry_tokens(session_id) {
                 kept.push(RoundState {
                     at: hit.tokens,
                     tag: end,
@@ -1444,26 +1137,28 @@ impl TierChain {
         tier.counters.loads += 1;
         tier.counters.loaded_tokens += hit.tokens.saturating_sub(resident);
         tier.counters.loaded_states += 1 + earlier.len() as u64;
-        tier.touch(session_id);
+        tier.contents.touch(session_id);
         if shared {
             // A copy for another session: the entry stays as it is.
         } else if tier.spec.writes == TierWrites::EvictionsExclusive {
-            let entry = tier.remove(session_id).expect("a hit has an entry");
             tier.counters.released_entries += 1;
             if let Some(kept) = in_place.filter(|kept| !kept.is_empty()) {
                 // Exclusivity does not apply to anchors: the entry stays,
                 // cut to its latest surviving anchor.
-                tier.keep_only(session_id, &entry, kept, true, state_tokens);
+                tier.contents.keep_only(session_id, kept, true);
+            } else {
+                tier.contents.remove(session_id);
             }
         } else if let Some(kept) = in_place {
             // States below the hit that no longer survive leave the entry.
-            let entry = tier.entries[&session_id].clone();
+            let entry = tier.contents.entry(session_id).expect("a hit has an entry");
+            let anchors_only = entry.anchors_only;
             let states: Vec<RoundState> = entry
                 .states()
                 .filter(|state| state.at >= hit.tokens || kept.contains(state))
                 .collect();
             if states.len() < 1 + entry.earlier.len() {
-                tier.keep_only(session_id, &entry, states, entry.anchors_only, state_tokens);
+                tier.contents.keep_only(session_id, states, anchors_only);
             }
         }
         self.log_read(before, TierEventKind::Read, hit.tokens, ready);
@@ -1509,14 +1204,14 @@ impl TierChain {
         }
         for tier in 0..self.tiers.len() {
             if !self.tiers[tier]
-                .entries
-                .get(&session_id)
+                .contents
+                .entry(session_id)
                 .is_some_and(|entry| entry.tokens() < tokens)
             {
                 continue;
             }
             let before = self.before(tier, session_id);
-            self.tiers[tier].remove(session_id);
+            self.tiers[tier].contents.remove(session_id);
             self.log(before, TierEventKind::Invalidate);
         }
     }
@@ -1524,12 +1219,11 @@ impl TierChain {
     /// The session's next request shares `declared` tokens with its previous
     /// context: cut each victim entry to what that request can resume from.
     pub(crate) fn cut(&mut self, session_id: u32, declared: u64) {
-        let state_tokens = self.state_tokens;
         for tier in 0..self.tiers.len() {
             if !self.tiers[tier].spec.writes.is_victim() {
                 continue;
             }
-            let Some(entry) = self.tiers[tier].entries.get(&session_id) else {
+            let Some(entry) = self.tiers[tier].contents.entry(session_id) else {
                 continue;
             };
             let kept = entry.resume_state(declared).map_or(0, |state| state.at);
@@ -1537,7 +1231,10 @@ impl TierChain {
                 continue;
             }
             let before = self.before(tier, session_id);
-            let mut entry = self.tiers[tier].remove(session_id).expect("checked above");
+            let mut entry = self.tiers[tier]
+                .contents
+                .remove(session_id)
+                .expect("checked above");
             if kept > 0 {
                 // States past the cut go; one at the cut becomes the end.
                 if let Some(cut) = entry.earlier.iter().find(|state| state.at == kept) {
@@ -1545,120 +1242,17 @@ impl TierChain {
                 }
                 entry.earlier.retain(|state| state.at < kept);
                 entry.positions = entry.positions_cut_at(kept);
-                self.tiers[tier].insert(session_id, entry, state_tokens);
+                self.tiers[tier].contents.put(session_id, entry);
             }
             self.log(before, TierEventKind::Cut);
         }
     }
 }
 
-/// The host tiers of one pipeline stage's attention-DP ranks as one space
-/// (late binding, not vLLM: any rank may read any session's context, so a
-/// context belongs to the stage, not to a rank). It owns the ranks' chains'
-/// shared clocks, one per tier, and places what a rank's last tier evicts
-/// on a sibling ([`Self::spill`]); each chain keeps its own entries, channels
-/// and counters.
-#[derive(Debug)]
-pub(crate) struct StageTierSpace {
-    clocks: Vec<Rc<Cell<u64>>>,
-}
-
-impl StageTierSpace {
-    /// Share `chains`' space. Call before anything is stored.
-    pub(crate) fn share(chains: &mut [TierChain]) -> Self {
-        let tiers = chains.first().map_or(0, TierChain::len);
-        let clocks: Vec<Rc<Cell<u64>>> = (0..tiers).map(|_| Rc::new(Cell::new(0))).collect();
-        for chain in chains.iter_mut() {
-            assert_eq!(chain.len(), tiers, "a stage's ranks have the same tiers");
-            for (tier, clock) in chain.tiers.iter_mut().zip(&clocks) {
-                assert!(tier.entries.is_empty(), "space is shared before any store");
-                tier.clock = Rc::clone(clock);
-            }
-            chain.overflow = Some(Vec::new());
-        }
-        Self { clocks }
-    }
-
-    /// Place what `chains[from]`'s last tier evicted on the sibling whose
-    /// same tier has the most room. With no room anywhere, the stage's
-    /// entries the policy evicts before it leave first (the last tier then
-    /// holds what one shared tier would keep); the evicted entry itself leaves
-    /// only when it is the first. It keeps its [`Residency`] (the clock is
-    /// shared), so it stands there where it stood here.
-    /// Returns the siblings whose entries changed (their events to log).
-    pub(crate) fn spill(&self, chains: &mut [TierChain], from: usize) -> Vec<usize> {
-        debug_assert!(chains.iter().all(|chain| chain
-            .tiers
-            .iter()
-            .zip(&self.clocks)
-            .all(|(tier, clock)| Rc::ptr_eq(&tier.clock, clock))));
-        let Some(overflow) = chains[from].overflow.as_mut().map(std::mem::take) else {
-            return Vec::new();
-        };
-        let mut took = Vec::new();
-        for (tier, session_id, entry) in overflow {
-            let key = entry.key(chains[from].tiers[tier].policy, session_id);
-            let charge_on = |chain: &TierChain| {
-                chain.tiers[tier].charge(
-                    entry.tokens(),
-                    1 + entry.earlier.len(),
-                    chain.state_tokens,
-                )
-            };
-            let others: Vec<usize> = (0..chains.len())
-                .filter(|&rank| {
-                    rank != from && !chains[rank].tiers[tier].entries.contains_key(&session_id)
-                })
-                .collect();
-            // The sibling with the most room, making room there by dropping
-            // the stage's first entries to leave while they go before this one.
-            let target = loop {
-                let roomiest = others
-                    .iter()
-                    .map(|&rank| (rank, chains[rank].tiers[tier].room()))
-                    .max_by_key(|&(rank, room)| (room, std::cmp::Reverse(rank)));
-                if let Some((rank, room)) = roomiest {
-                    if charge_on(&chains[rank]) <= room {
-                        break Some(rank);
-                    }
-                }
-                let next_out = others
-                    .iter()
-                    .filter_map(|&rank| {
-                        let key = *chains[rank].tiers[tier].eviction_order.first()?;
-                        Some((key, rank))
-                    })
-                    .min()
-                    .filter(|&(first, _)| first < key);
-                let Some((first, rank)) = next_out else {
-                    break None;
-                };
-                chains[rank].evict(tier, first.session_id);
-                if !took.contains(&rank) {
-                    took.push(rank);
-                }
-                if charge_on(&chains[rank]) > chains[rank].tiers[tier].capacity {
-                    break None;
-                }
-            };
-            let Some(rank) = target else {
-                continue;
-            };
-            let chain = &mut chains[rank];
-            let before = chain.before(tier, session_id);
-            chain.tiers[tier].insert(session_id, entry, chain.state_tokens);
-            chain.log(before, TierEventKind::Migrated);
-            if !took.contains(&rank) {
-                took.push(rank);
-            }
-        }
-        took
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::kv::shared::stage_tier_space::{share, spill};
 
     const DRAM: &str = "dram";
     const SSD: &str = "ssd";
@@ -1773,19 +1367,29 @@ mod tests {
     #[test]
     fn a_sibling_takes_a_last_tier_eviction_with_its_residency() {
         let mut ranks = two_ssd_ranks();
-        let space = StageTierSpace::share(&mut ranks);
+        share(&mut ranks);
         ranks[1].record_events();
         ranks[0].store_round(1, round(6_000, 0));
         ranks[0].store_round(2, round(6_000, 0));
         // Rank 0's SSD pushed session 1 out; rank 1's empty one takes it.
-        assert_eq!(space.spill(&mut ranks, 0), vec![1]);
+        assert_eq!(spill(&mut ranks, 0), vec![1]);
         assert_eq!(hit(&ranks[0], 1, 6_000), None);
         assert_eq!(hit(&ranks[0], 2, 6_000), Some((0, 6_000)));
         assert_eq!(hit(&ranks[1], 1, 6_000), Some((0, 6_000)));
         // It keeps its residency from the shared clock: still older than session 2.
         assert!(
-            ranks[1].tiers[0].entries[&1].residency.last_used
-                < ranks[0].tiers[0].entries[&2].residency.last_used
+            ranks[1].tiers[0]
+                .contents
+                .entry(1)
+                .unwrap()
+                .residency
+                .last_used
+                < ranks[0].tiers[0]
+                    .contents
+                    .entry(2)
+                    .unwrap()
+                    .residency
+                    .last_used
         );
         let events = ranks[1].take_events();
         assert_eq!(events.len(), 1);
@@ -1800,21 +1404,21 @@ mod tests {
     #[test]
     fn the_stage_drops_its_least_recent_entries_first() {
         let mut ranks = two_ssd_ranks();
-        let space = StageTierSpace::share(&mut ranks);
+        share(&mut ranks);
         ranks[1].store_round(1, round(6_000, 0));
         ranks[0].store_round(2, round(6_000, 0));
         ranks[1].store_round(3, round(4_000, 0));
         // Rank 0 pushes session 2 out; rank 1 is full, and its session 1 is
         // the stage's least recent entry: it leaves, and session 2 moves in.
         ranks[0].store_round(4, round(6_000, 0));
-        assert_eq!(space.spill(&mut ranks, 0), vec![1]);
+        assert_eq!(spill(&mut ranks, 0), vec![1]);
         assert_eq!(hit(&ranks[1], 1, 6_000), None);
         assert_eq!(hit(&ranks[1], 2, 6_000), Some((0, 6_000)));
         assert_eq!(hit(&ranks[1], 3, 4_000), Some((0, 4_000)));
         // Rank 1 now pushes session 2 out again (rank 1 holds 3 and 5):
         // rank 0's only entry, session 4, is newer, so session 2 leaves.
         ranks[1].store_round(5, round(6_000, 0));
-        assert!(space.spill(&mut ranks, 1).is_empty());
+        assert!(spill(&mut ranks, 1).is_empty());
         assert_eq!(hit(&ranks[0], 2, 6_000), None);
         assert_eq!(hit(&ranks[0], 4, 6_000), Some((0, 6_000)));
     }
@@ -1829,7 +1433,15 @@ mod tests {
         assert!(alone[0].overflow.is_none());
         // Its own clock: each chain counts from zero.
         alone[1].store_round(3, round(1_000, 0));
-        assert_eq!(alone[1].tiers[0].entries[&3].residency.last_used, 0);
+        assert_eq!(
+            alone[1].tiers[0]
+                .contents
+                .entry(3)
+                .unwrap()
+                .residency
+                .last_used,
+            0
+        );
     }
 
     #[test]
@@ -1838,7 +1450,10 @@ mod tests {
         ranks[0].store_round(1, round(3_000, 0));
         let moved = ranks[0].extract_session(1);
         assert_eq!(
-            (ranks[0].tiers[0].used_tokens, ranks[0].tiers[0].used),
+            (
+                ranks[0].tiers[0].contents.used_tokens(),
+                ranks[0].tiers[0].contents.used()
+            ),
             (0, 0)
         );
         assert_eq!(
@@ -1867,8 +1482,8 @@ mod tests {
 
     fn entry_states(chain: &TierChain, tier: usize, session_id: u32) -> Vec<u64> {
         chain.tiers[tier]
-            .entries
-            .get(&session_id)
+            .contents
+            .entry(session_id)
             .map(|entry| entry.states().map(|state| state.at).collect())
             .unwrap_or_default()
     }
@@ -2154,7 +1769,7 @@ mod tests {
         // A round sharing only 250 tokens keeps the states at or below them.
         chain.store_round(1, round(500, 250));
         assert_eq!(entry_states(&chain, 0, 1), [200, 500]);
-        assert_eq!(chain.tiers[0].entries[&1].end, pass(2));
+        assert_eq!(chain.tiers[0].contents.entry(1).unwrap().end, pass(2));
         assert_eq!(chain.earlier_states(0), 1);
     }
 
@@ -2204,7 +1819,7 @@ mod tests {
         assert_eq!(chain.used_units(0), 1_010 + 2 * 50);
         assert_eq!(chain.counters(0).written_states, 2);
         assert_eq!(
-            chain.tiers[0].entries[&1].end,
+            chain.tiers[0].contents.entry(1).unwrap().end,
             StateTag {
                 round: 0,
                 handback: true
@@ -2475,7 +2090,7 @@ mod tests {
         chain.take_hbm_eviction(entry);
         chain.cut(1, 250);
         assert_eq!(entry_states(&chain, 0, 1), [100, 200]);
-        assert_eq!(chain.tiers[0].entries[&1].end, pass(1));
+        assert_eq!(chain.tiers[0].contents.entry(1).unwrap().end, pass(1));
         assert_eq!(chain.used_units(0), 200 + 2 * 10);
         assert_eq!(hit(&chain, 1, 250), Some((0, 200)));
     }
@@ -2548,133 +2163,6 @@ mod tests {
         assert!(chain.take_events().is_empty());
     }
 
-    /// Replicas stored once leave each rank an equal share; a part the ranks
-    /// already split, and a one-GPU layout, are unchanged.
-    #[test]
-    fn tier_bytes_stored_once_drop_the_replicas_only() {
-        use contract::kv_layout::{KvCachePart, KvPrecision};
-        let part = |bytes| KvCachePart::per_token("kv", bytes, KvPrecision::FP8_E4M3);
-        let per_gpu = |layout: &KvCacheLayout, ranks| {
-            (
-                TierBytes::of_layout(layout).per_gpu(ranks).per_token,
-                TierBytes::of_layout_once(layout).per_gpu(ranks).per_token,
-            )
-        };
-        let layout = |part| KvCacheLayout::new().with_part(part);
-        assert_eq!(per_gpu(&layout(part(800).replicated(8)), 8), (800, 100));
-        assert_eq!(per_gpu(&layout(part(800).sharded(8)), 8), (100, 100));
-        assert_eq!(per_gpu(&layout(part(800)), 1), (800, 800));
-    }
-
-    #[test]
-    fn tier_bytes_follow_the_most_loaded_stage_unless_balanced() {
-        // PP8 of GLM-5.3-Flash: 11 DSA layers of 545 B, at most 2 per stage.
-        let stages: Vec<TierBytes> = [1, 2, 2, 1, 1, 2, 1, 1]
-            .into_iter()
-            .map(|layers| TierBytes {
-                per_token: layers * 545,
-                state: 0,
-            })
-            .collect();
-        assert_eq!(TierBytes::of_stages(&stages, false).per_token, 1_090);
-        assert_eq!(
-            TierBytes::of_stages(&stages, true).per_token,
-            750,
-            "5995 B over 8 stages, rounded up"
-        );
-    }
-
-    #[test]
-    fn a_layout_stores_its_per_token_parts_and_its_reusable_states_unpadded() {
-        use contract::kv_layout::KvCachePart;
-        let layout = KvCacheLayout::new()
-            .with_part(KvCachePart::per_token(
-                "mla",
-                512,
-                contract::kv_layout::KvPrecision::FP8_E4M3,
-            ))
-            .with_part(KvCachePart::compressed(
-                "indexer",
-                4,
-                132,
-                contract::kv_layout::KvPrecision::FP8_E4M3,
-            ))
-            .with_part(
-                KvCachePart::per_request("kda", 1_000, contract::kv_layout::KvPrecision::FP8_E4M3)
-                    .padded_to(4_096),
-            )
-            .with_part(
-                KvCachePart::per_request("tail", 64, contract::kv_layout::KvPrecision::FP8_E4M3)
-                    .not_prefix_reusable(),
-            );
-        assert_eq!(
-            TierBytes::of_layout(&layout),
-            TierBytes {
-                per_token: 545,
-                state: 1_000
-            }
-        );
-    }
-
-    #[test]
-    fn a_pipeline_folds_its_stage_layouts() {
-        use contract::kv_layout::KvCachePart;
-        // A 1-DSA stage with a 30 B state, then a 2-DSA one with 20 B.
-        let stages = [(1, 30), (2, 20)].map(|(layers, state)| {
-            KvCacheLayout::new()
-                .with_part(KvCachePart::per_token(
-                    "mla",
-                    layers * 545,
-                    contract::kv_layout::KvPrecision::FP8_E4M3,
-                ))
-                .with_part(KvCachePart::per_request(
-                    "kda",
-                    state,
-                    contract::kv_layout::KvPrecision::FP8_E4M3,
-                ))
-        });
-        assert_eq!(
-            TierBytes::of_pipeline(&stages, false),
-            TierBytes {
-                per_token: 1_090,
-                state: 20
-            }
-        );
-        assert_eq!(
-            TierBytes::of_pipeline(&stages, true),
-            TierBytes {
-                per_token: 818,
-                state: 25
-            },
-            "1635 B and 50 B over 2 stages, rounded up"
-        );
-    }
-
-    #[test]
-    fn tiers_read_one_state_per_context_on_the_same_gpu_as_the_kv() {
-        let stages = [(545, 30), (1_090, 20), (1_090, 50), (0, 7)]
-            .map(|(per_token, state)| TierBytes { per_token, state });
-        assert_eq!(
-            TierBytes::of_stages(&stages, false).state,
-            20,
-            "the first stage with the most KV bytes per token"
-        );
-        assert_eq!(
-            TierBytes::of_stages(&stages, true).state,
-            27,
-            "107 B over 4 stages, rounded up"
-        );
-        assert_eq!(TierBytes::of_stages(&[], false), TierBytes::default());
-        assert_eq!(
-            TierBytes {
-                per_token: 1_635,
-                state: 39_081_984
-            }
-            .state_tokens(),
-            23_904
-        );
-    }
-
     #[test]
     fn a_loading_area_shrinks_the_tier_and_hops_queue_on_its_channel() {
         // DRAM holds 1M tokens and reads 10,000 tokens per ms.
@@ -2686,11 +2174,11 @@ mod tests {
             0,
             1,
         );
-        let capacity = chain.tiers[0].capacity;
+        let capacity = chain.tiers[0].contents.capacity();
         chain.set_loading_area(0.05, 100_000_500);
         let report = chain.loading.unwrap().report();
         assert_eq!(report.dram_area, capacity / 20);
-        assert_eq!(chain.tiers[0].capacity, capacity - capacity / 20);
+        assert_eq!(chain.tiers[0].contents.capacity(), capacity - capacity / 20);
         assert_eq!(report.hbm_area, 100_000, "whole tier tokens");
         // 1M tokens take 100 ms, back to back, and a DRAM read queues behind.
         let charge = StagedCharge {

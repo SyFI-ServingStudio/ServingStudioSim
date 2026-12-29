@@ -19,7 +19,8 @@ use common::{IdMap, RequestId, Time};
 use crate::worker::shared::advance_scope::PartitionId;
 
 use super::loading_area::{LoadingReport, StagedCharge};
-use super::tier_chain::{TierBytes, TierHit, TierRead, TierReport};
+use super::tier_chain::{TierHit, TierRead, TierReport};
+use super::tier_spec::TierBytes;
 
 /// Where a read is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
