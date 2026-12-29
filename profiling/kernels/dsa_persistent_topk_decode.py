@@ -93,7 +93,7 @@ DOC = KernelDoc(
         "row length. On B200 the difference measured within 2% at 37,500 and 75,000. "
         "Under a full CUDA graph the bound is the capture-time max_model_len; "
         "vllm_cuda_graph passes that.",
-        "Off SM90 the check before timing accepts a long row that differs from "
+        "The check before timing accepts a long row that differs from "
         "the reference only when the kernel's known threshold-bin buffer "
         "overflow explains the difference; such a row's timing is the "
         "production kernel's, but its selection is wrong.",
@@ -143,10 +143,7 @@ register(
         batch_outlier_policy=BatchOutlierPolicy(),
         subprocess_env="vllm_env",
         doc=BackendDoc(
-            summary=(
-                "vLLM's persistent_topk: a corrected build of the vLLM v0.23 kernel "
-                "on SM90, and the vLLM build's op on every other GPU."
-            ),
+            summary=("vLLM's persistent_topk, called with the batch's row length as max_seq_len."),
         ),
     )
 )
