@@ -248,7 +248,7 @@ def moved_bytes(*, backend: str, **args: Any) -> int:
 
     shape = _validate_args(**args)
     return _logical_bytes(
-        num_queries=shape.num_queries,
+        valid_counts=shape.valid_counts,
         num_heads=shape.num_heads,
         selected_k=shape.selected_k,
         cache_rows=distinct_rows(torch, _trtllm_indices(torch, shape, device="cpu")),
@@ -329,7 +329,7 @@ def profile_dsa_sparse_mla_prefill_flashinfer_trtllm_fp8(
 
     flops = _logical_flops(num_heads=shape.num_heads, valid_counts=shape.valid_counts)
     logical_bytes = _logical_bytes(
-        num_queries=shape.num_queries,
+        valid_counts=shape.valid_counts,
         num_heads=shape.num_heads,
         selected_k=shape.selected_k,
         cache_rows=operands.cache_rows,

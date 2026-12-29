@@ -717,7 +717,7 @@ def _logical_flops(
 
 def _logical_bytes(
     *,
-    num_queries: int,
+    valid_counts: Sequence[int],
     num_heads: int,
     selected_k: int,
     cache_rows: int,
@@ -726,8 +726,13 @@ def _logical_bytes(
     output_bytes: int = 2,
     score_dim: int = _SCORE_DIM,
 ) -> int:
-    """HBM bytes of the call; ``cache_rows`` is the distinct cache rows it selects."""
-    q_read = q_bytes * num_queries * num_heads * score_dim
+    """HBM bytes of the call; ``cache_rows`` is the distinct cache rows it selects.
+
+    A query that selects nothing gets a zero output without a read of its q: with q
+    counted, 32,768 queries of which one in eight selects a row would move 10.3 TB/s,
+    over the 8 TB/s of a B200."""
+    num_queries = len(valid_counts)
+    q_read = q_bytes * sum(count > 0 for count in valid_counts) * num_heads * score_dim
     index_read = 4 * num_queries * selected_k
     cache_read = cache_bytes * cache_rows * score_dim
     output_write = output_bytes * num_queries * num_heads * _VALUE_DIM
@@ -751,7 +756,12 @@ def moved_bytes(
 ) -> int:
     """The bytes a stored row's call moves, from its args alone."""
     return _logical_bytes(
-        num_queries=num_queries,
+        valid_counts=_decode_valid_counts(
+            valid_counts,
+            num_queries=num_queries,
+            selected_k=selected_k,
+            num_cache_tokens=num_cache_tokens,
+        ),
         num_heads=num_heads,
         selected_k=selected_k,
         cache_rows=_cache_rows(
@@ -866,7 +876,7 @@ def profile_dsa_sparse_mla_attention_torch(
         num_heads=num_heads, valid_counts=validated.valid_counts, score_dim=score_dim
     )
     logical_bytes = _logical_bytes(
-        num_queries=num_queries,
+        valid_counts=validated.valid_counts,
         num_heads=num_heads,
         selected_k=selected_k,
         cache_rows=operands.cache_rows,
@@ -1077,7 +1087,7 @@ def profile_dsa_sparse_mla_attention_flashinfer_trtllm_fp8(
         score_dim=_LATENT_DIM + rope_dim,
     )
     logical_bytes = _logical_bytes(
-        num_queries=num_queries,
+        valid_counts=validated.valid_counts,
         num_heads=num_heads,
         selected_k=selected_k,
         cache_rows=operands.cache_rows,
@@ -1200,7 +1210,7 @@ def profile_dsa_sparse_mla_attention_vllm_flashmla_bf16(
         num_heads=num_heads, valid_counts=validated.valid_counts, score_dim=score_dim
     )
     logical_bytes = _logical_bytes(
-        num_queries=num_queries,
+        valid_counts=validated.valid_counts,
         num_heads=num_heads,
         selected_k=selected_k,
         cache_rows=operands.cache_rows,

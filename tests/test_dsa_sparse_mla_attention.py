@@ -812,12 +812,13 @@ def test_logical_accounting_matches_contract() -> None:
     assert _logical_flops(num_heads=64, valid_counts=(2048, 2048)) == (
         2 * 2 * 64 * 2048 * (576 + 512)
     )
+    # The query that selects nothing reads no q.
     assert _logical_bytes(
-        num_queries=2,
+        valid_counts=(0, 2),
         num_heads=64,
         selected_k=2048,
         cache_rows=2,
-    ) == (2 * 2 * 64 * 576 + 4 * 2 * 2048 + 2 * 2 * 576 + 2 * 2 * 64 * 512 + 8 * 2 * 64)
+    ) == (2 * 64 * 576 + 4 * 2 * 2048 + 2 * 2 * 576 + 2 * 2 * 64 * 512 + 8 * 2 * 64)
 
 
 def test_profile_times_complete_composite_and_returns_compute_metrics(monkeypatch) -> None:
@@ -936,7 +937,7 @@ def test_flashmla_profile_times_only_native_callable_and_reuses_accounting(
     assert (
         metrics.memory_bandwidth_gbps
         == runner._logical_bytes(
-            num_queries=1,
+            valid_counts=(2048,),
             num_heads=64,
             selected_k=2048,
             cache_rows=2048,
