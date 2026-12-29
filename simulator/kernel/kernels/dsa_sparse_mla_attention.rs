@@ -32,6 +32,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
+use crate::kernels::dsa_sparse_mla_prefill::MAX_LAUNCH_QUERY_ROWS;
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Coords, Dim, KernelConfig, SweepCoords};
@@ -67,8 +68,7 @@ const SPECULATIVE_CACHE_AXIS: [u32; 31] = [
     1, 2, 3, 4, 8, 16, 23, 32, 45, 63, 64, 65, 127, 128, 129, 182, 256, 512, 1024, 2047, 2048,
     2049, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576,
 ];
-/// Pooled decode queries stop at the TRTLLM 32,768-query launch guard, so the
-/// grid carries no cell the backend must mask. 96 splits the 64..127 decode
+/// Pooled decode queries, one a request; measured to 32,768. 96 splits the 64..127 decode
 /// batch gap, where the saturated time bends (B200 b3 fidelity).
 const POOLED_QUERY_AXIS: [u32; 21] = [
     1, 2, 4, 8, 16, 32, 64, 96, 127, 128, 129, 255, 256, 257, 512, 1024, 2048, 4096, 8192, 16384,
@@ -161,17 +161,17 @@ pub struct DsaSparseMlaAttentionKernelConfig {
     pub cache_layout: String,
 }
 
-/// Most query rows one TRTLLM-gen sparse launch takes on B200: it rejects the
-/// 65,536-query launch, and 32,768 is the largest measured row.
-pub const TRTLLM_MAX_QUERIES_PER_LAUNCH: u32 = 32_768;
+/// Most query rows one launch of `backend` takes; FlashMLA has no such bound
+/// (measured to 65,536 rows).
+fn backend_query_limit(backend: &str) -> Option<u32> {
+    (backend == "flashinfer_trtllm_fp8").then_some(MAX_LAUNCH_QUERY_ROWS)
+}
 
 impl DsaSparseMlaAttentionKernelConfig {
-    /// Most query rows one launch may carry, when a backend caps it. A caller
+    /// Most query rows every candidate backend takes in one launch. A caller
     /// with more rows splits them into several launches.
     pub fn max_queries_per_launch(&self) -> Option<u32> {
-        self.backends
-            .contains(&"flashinfer_trtllm_fp8")
-            .then_some(TRTLLM_MAX_QUERIES_PER_LAUNCH)
+        self.backends.iter().filter_map(|backend| backend_query_limit(backend)).min()
     }
 }
 
@@ -260,26 +260,16 @@ impl KernelSpec for DsaSparseMlaAttentionSpec {
     }
 
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
-        // TRTLLM-gen rejects the 65,536-query launch on B200; callers split
-        // larger calls at `max_queries_per_launch`.
-        let trtllm_query_too_large = |num_queries: f64| {
-            config
-                .max_queries_per_launch()
-                .is_some_and(|max| num_queries > f64::from(max))
+        let group_size = match config.valid_counts_pattern {
+            ValidCountsPattern::SpeculativeGroups { group_size } => group_size,
+            _ => 1,
         };
-        match config.valid_counts_pattern {
-            ValidCountsPattern::UniformFull | ValidCountsPattern::PooledUniformFull { .. } => {
-                grid.expand_2d(|num_queries, _| trtllm_query_too_large(num_queries))
-            }
-            ValidCountsPattern::CausalTail => {
-                grid.expand_2d(|num_queries, _| trtllm_query_too_large(num_queries))
-            }
-            ValidCountsPattern::SpeculativeGroups { group_size } => {
-                grid.expand_2d(|num_queries, _| {
-                    num_queries as u32 % group_size != 0 || trtllm_query_too_large(num_queries)
-                })
-            }
-        }
+        grid.expand_2d(|num_queries, _| num_queries as u32 % group_size != 0)
+    }
+
+    fn backend_runs(_config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        let num_queries = spec.fields()["num_queries"].as_u64().expect("num_queries is a u32");
+        backend_query_limit(backend).is_none_or(|limit| num_queries <= u64::from(limit))
     }
 
     fn enumerate(
@@ -760,16 +750,19 @@ mod tests {
     }
 
     #[test]
-    fn trtllm_fp8_masks_only_the_rejected_65536_query_row() {
+    fn only_trtllm_is_bounded_at_65535_query_rows() {
+        // Defect caught: one backend's bound taking the others' measured cells.
         let mut cfg = config(ValidCountsPattern::CausalTail);
-        cfg.backends = vec!["flashinfer_trtllm_fp8"];
-        let grid = DsaSparseMlaAttentionSpec::sweep_grid(&cfg);
-        let mask = DsaSparseMlaAttentionSpec::infeasible_mask(&cfg, &grid);
-
-        // The causal grid's second axis is the prefix.
-        assert!(!masked(&mask, &grid, 32768, 983_040));
-        assert!(masked(&mask, &grid, 65536, 983_040));
-        assert!(masked(&mask, &grid, 65536, 0));
+        assert_eq!(cfg.max_queries_per_launch(), None);
+        cfg.backends.push(TRTLLM_BACKEND);
+        assert_eq!(cfg.max_queries_per_launch(), Some(65_535));
+        let grid = crate::sweep::SweepGrid::new(vec![crate::sweep::Axis::values([32768, 65535, 65536]), crate::sweep::Axis::values([0])]);
+        let runs = |backend: &'static str| {
+            let cells = DsaSparseMlaAttentionSpec::enumerate(&cfg, &grid, backend);
+            cells.iter().map(|cell| DsaSparseMlaAttentionSpec::backend_runs(&cfg, backend, cell)).collect::<Vec<_>>()
+        };
+        assert_eq!(runs(TRTLLM_BACKEND), [true, true, false]);
+        assert_eq!(runs(FLASHMLA_BACKEND), [true, true, true]);
     }
 
     #[test]
@@ -907,20 +900,6 @@ mod tests {
         cfg.selected_k = 2048;
         let error = DsaSparseMlaAttentionSpec::validate_config(&cfg).unwrap_err();
         assert!(error.to_string().contains("exceeds selected_k"), "{error}");
-    }
-
-    /// Catches the pooled pattern escaping the TRTLLM >32,768-query guard.
-    #[test]
-    fn pooled_pattern_keeps_the_trtllm_query_guard() {
-        let pooled = pooled_config();
-        let synthetic = crate::sweep::SweepGrid::new(vec![
-            crate::sweep::Axis::values([32768, 65536]),
-            crate::sweep::Axis::values([2051]),
-        ]);
-        assert_eq!(
-            DsaSparseMlaAttentionSpec::infeasible_mask(&pooled, &synthetic),
-            vec![false, true]
-        );
     }
 
     #[test]

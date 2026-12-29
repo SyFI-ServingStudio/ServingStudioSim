@@ -29,9 +29,10 @@ use crate::{Dim, KernelConfig, SweepCoords};
 /// only the grid; past it the launch holds the edge's bandwidth (`off_grid`).
 const MAX_REQUESTS: usize = 64;
 
-/// The most query rows one launch takes: the kernel puts one CTA row per query
-/// row on the grid's z dimension, which CUDA caps at 65535. More rows fail the
-/// launch.
+/// The most query rows one TRTLLM-gen launch takes: each row is a batch entry,
+/// the batch is the launch grid's z extent (FlashInfer
+/// `trtllm/fmha/fmhaKernels.cuh`, `numCtasZ = params.mBatchSize`), and CUDA caps
+/// z at 65535. More rows fail the launch.
 pub const MAX_LAUNCH_QUERY_ROWS: u32 = 65_535;
 
 /// vLLM FLASHMLA_SPARSE prefill backend (gather + upconvert + FlashMLA).
