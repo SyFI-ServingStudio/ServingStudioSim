@@ -218,8 +218,12 @@ def _launch(public_op: Any, operands: _Operands, schedule_metadata: Any, max_mod
     )
 
 
-def _expected_logits_row(torch: Any, operands: _Operands, request_index: int) -> Any:
-    """Torch logits of the request's first next_n row."""
+# Largest error of a sampled logit, relative to the sum of its terms' sizes.
+_CHECK_TOLERANCE = 2e-4
+
+
+def _expected_logits_row(torch: Any, operands: _Operands, request_index: int) -> tuple[Any, Any]:
+    """Torch logits of the request's first next_n row, and the sum of their terms' sizes."""
     _batch, next_n, _heads, head_dim = operands.q.shape
     block_size = operands.key_view.shape[1]
     context_len = int(operands.context_lens[request_index, 0].item())
@@ -229,7 +233,8 @@ def _expected_logits_row(torch: Any, operands: _Operands, request_index: int) ->
     scales = operands.scale_view.index_select(0, blocks).reshape(-1)[:context_len]
     per_head = operands.q[request_index, 0].float() @ keys.T
     weights = operands.weights[request_index * next_n, :, None]
-    return (per_head.relu() * weights).sum(dim=0) * scales
+    terms = per_head.relu() * weights
+    return terms.sum(dim=0) * scales, terms.abs().sum(dim=0) * scales
 
 
 def _check_output(torch: Any, actual: Any, operands: _Operands, max_model_len: int) -> None:
@@ -238,16 +243,18 @@ def _check_output(torch: Any, actual: Any, operands: _Operands, max_model_len: i
         raise KernelLaunchFailed(f"{_BACKEND} returned the wrong output shape or dtype")
     sampled_requests = sorted({0, batch_size // 2, batch_size - 1})
     for request_index in sampled_requests:
-        expected = _expected_logits_row(torch, operands, request_index)
+        expected, term_sizes = _expected_logits_row(torch, operands, request_index)
         context_len = expected.numel()
         sampled_columns = sorted({0, context_len // 2, context_len - 1})
         columns = torch.tensor(sampled_columns, dtype=torch.int64, device=actual.device)
-        torch.testing.assert_close(
-            actual[request_index * next_n].index_select(0, columns),
-            expected.index_select(0, columns),
-            atol=2e-4,
-            rtol=2e-4,
-        )
+        # The head weights have both signs, so a logit can be far smaller than the
+        # terms it sums; the rounding error follows the terms.
+        got = actual[request_index * next_n].index_select(0, columns)
+        error = (got - expected.index_select(0, columns)).abs()
+        error /= term_sizes.index_select(0, columns).clamp_min(1e-30)
+        if not bool((error <= _CHECK_TOLERANCE).all()):
+            worst = error.max().item()
+            raise KernelLaunchFailed(f"{_BACKEND} is off by {worst:.1e} of the summed terms")
 
 
 def profile_contiguous_deepgemm_fp8(
