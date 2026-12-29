@@ -5,7 +5,7 @@ use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, BackendGrid, register_kernel};
 use crate::kernels::moe_ep_all_gather::{
     canonical_tokens, collective_grid_with_totals, extra_total_off_the_zero_line,
-    split_ratio_coords, split_ratio_grid, MoeEpCollectiveKernelInput,
+    runs_split, split_ratio_coords, split_ratio_grid, MoeEpCollectiveKernelInput,
 };
 use crate::sweep::{Coords, SweepGrid};
 use crate::{Dim, KernelConfig};
@@ -92,6 +92,10 @@ impl KernelSpec for MoeEpReduceScatterSpec {
 
     fn backend_coords(config: &Self::Config, kind_coords: &Coords) -> Coords {
         split_ratio_coords(config.num_gpus, kind_coords)
+    }
+
+    fn backend_runs(config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        runs_split(backend, config.hidden_size.get(), spec)
     }
 
     fn enumerate(

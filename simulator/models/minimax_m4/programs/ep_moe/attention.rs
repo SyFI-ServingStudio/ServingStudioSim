@@ -362,8 +362,9 @@ impl Msa2AttentionBlock {
         let partial_bytes = (heads.clone() * (self.cache.value_dim.clone() * 2_u32 + DType::Fp32.size_bytes())).get();
         let partial = self.with_width(attended, "partial_output", RowCountSource::PaddedTokens, partial_bytes, DType::Fp8E4m3,
             Approximation::Undefined("stands for one rank's heads of the partial output, bf16, and their fp32 log-sum-exp; the attention records only its FP8 output"));
-        // NCCL: no all-to-all by direct writes is measured, and the measured reduce-scatter also sums.
-        let received = op::fixed_collective("partial_all_to_all", FixedCollectiveOp::AllToAll, &[partial], MessageRows::ThisBatch, self.group(), vec![])[0];
+        let received = self.direct_write_all_gather("partial_all_to_all", partial);
+        dsl::approximate_last_call(Approximation::PriceOnly(
+            "priced as an all-gather of the same bytes per peer: that kernel also writes to each peer in turn, so the links carry the same bytes; here each peer gets different ones"));
         let received = self.with_width(received, "partials_of_all_ranks", RowCountSource::PaddedTokens, ranks * partial_bytes, DType::Fp8E4m3,
             Approximation::PriceOnly("the exchange before records what one rank sends; this is what it receives from all of them"));
         // L1 has no config this wide for the combine kernel: it is priced in units the size of one index-key state read or write.

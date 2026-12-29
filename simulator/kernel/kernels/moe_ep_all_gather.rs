@@ -195,13 +195,32 @@ pub(crate) fn canonical_tokens(
 /// side to its busiest receiver between 1.25 and 2.
 const SPLIT_RATIOS: [f64; 3] = [1.25, 1.5, 2.0];
 
+/// Backends of FlashInfer's MixedComm kernels, which take equal splits only.
+const EQUAL_SPLIT_BACKENDS: &str = "flashinfer_mixed_comm_";
+
+/// Whether `backend` runs the exchange `spec`: the MixedComm kernels run groups
+/// of 2, 4 or 8 with the same rows on every rank and rows of whole 16-byte
+/// vectors (`profiling/runners/comm/flashinfer_direct_exchange.py`); the other
+/// backends run every split.
+pub(crate) fn runs_split(backend: &str, hidden_size: u32, spec: &ArgsPayload) -> bool {
+    if !backend.starts_with(EQUAL_SPLIT_BACKENDS) {
+        return true;
+    }
+    let Some(ranks) = spec.fields().get("per_rank_tokens").and_then(|ranks| ranks.as_array()) else {
+        return false;
+    };
+    matches!(ranks.len(), 2 | 4 | 8) && ranks.iter().all(|rows| *rows == ranks[0]) && hidden_size % 8 == 0
+}
+
 /// The (total rows, max/mean rows) grid of the fixed MNNVL exchange kernels
 /// (`profiling/runners/comm/csrc/mnnvl_fixed_exchange.cuh`). They are one
 /// launch whose work follows the ranks' counts, with no separate path for equal
 /// ones (unlike vLLM's NCCL calls, see [`MoeEpCollectiveKernelInput`]), so the
 /// even split is the ratio-1 end of the axis and a nearly even one is priced
-/// next to it. `None` for other backends and for group sizes the totals do not
-/// divide by. A config's own equal-split totals join the total-row axis.
+/// next to it. FlashInfer's MixedComm kernels run only that even end
+/// ([`runs_split`]), measured from one row per rank. `None` for other backends
+/// and for group sizes the totals do not divide by. A config's own equal-split
+/// totals join the total-row axis.
 pub(crate) fn split_ratio_grid(
     backend: &'static str,
     num_gpus: u32,
@@ -209,7 +228,8 @@ pub(crate) fn split_ratio_grid(
     extra_total_tokens: &[u32],
     spec: impl Fn(Vec<u32>) -> ArgsPayload,
 ) -> Option<BackendGrid> {
-    if !backend.starts_with("mnnvl_") || num_gpus < 2 {
+    let equal_only = backend.starts_with(EQUAL_SPLIT_BACKENDS);
+    if !(equal_only || backend.starts_with("mnnvl_")) || num_gpus < 2 {
         return None;
     }
     if !num_gpus.is_power_of_two() {
@@ -226,6 +246,7 @@ pub(crate) fn split_ratio_grid(
         .into_iter()
         .chain([512, 2048])
         .chain(extra_total_tokens.iter().copied())
+        .chain(equal_only.then_some(num_gpus))
         .filter(|&total| total <= max_total_tokens)
         .collect();
     totals.sort_unstable();
@@ -392,6 +413,34 @@ mod tests {
         // 16 rows over 8 ranks have no 1.25 split.
         let row = grid.grid.axes()[0].iter().position(|&t| t == 16.0).unwrap();
         assert!(grid.specs[row * 5].is_some() && grid.specs[row * 5 + 1].is_none());
+    }
+
+    /// FlashInfer's MixedComm kernels are measured on equal splits only, from one row per rank, and an uneven split is out of their
+    /// reach, so best-of-N takes a backend that runs it.
+    #[test]
+    fn an_equal_split_kernel_does_not_reach_an_uneven_split() {
+        use crate::kernels::{KernelSpec, RowAllGatherKernelConfig, RowAllGatherSpec};
+        let backend = "flashinfer_mixed_comm_multicast";
+        let config = |num_gpus| RowAllGatherKernelConfig {
+            backends: vec![backend],
+            gpu_name: "NVIDIA B200".into(),
+            num_gpus,
+            hidden_size: crate::Dim::lit(7168),
+            dtype: DType::Bf16,
+            fabric: "nvlink".into(),
+            max_total_tokens: 8192,
+            extra_total_tokens: Vec::new(),
+        };
+        let own = RowAllGatherSpec::backend_grid(&config(8), backend).unwrap();
+        let runs: Vec<u64> = own.specs.iter().flatten().filter(|spec| RowAllGatherSpec::backend_runs(&config(8), backend, spec))
+            .map(|spec| {
+                let ranks = spec.fields()["per_rank_tokens"].as_array().unwrap();
+                assert!(ranks.iter().all(|rows| *rows == ranks[0]));
+                ranks[0].as_u64().unwrap()
+            }).collect();
+        assert_eq!(runs, [1, 2, 8, 32, 64, 128, 256, 512, 1024]);
+        let grid = RowAllGatherSpec::sweep_grid(&config(6));
+        assert!(RowAllGatherSpec::enumerate(&config(6), &grid, backend).iter().all(|spec| !RowAllGatherSpec::backend_runs(&config(6), backend, spec)));
     }
 
     #[test]
