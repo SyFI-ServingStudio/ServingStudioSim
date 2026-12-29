@@ -88,6 +88,7 @@ def _fake_cupti_module(
     per_iter_ms: list[float] | None = None,
     power_limited: bool = False,
     busy_share: float = 0.5,
+    idle_us: float = 50.0,
     full_queue_w: tuple[float | None, ...] = (650.0,),
 ):
     """Every window reads the same launches; ``full_queue_w`` goes window by window, and its
@@ -102,6 +103,7 @@ def _fake_cupti_module(
             per_iter_ms=launches,
             launch_spans_ns=[],
             busy_share=busy_share,
+            idle_us_per_kernel=idle_us,
             power_limited=power_limited,
             full_queue_w=full_queue_w[min(len(calls), len(full_queue_w)) - 1],
             power_limit_w=_POWER_LIMIT_W,
@@ -190,20 +192,25 @@ def test_timer_cupti_spends_the_full_budget_under_a_power_limit(monkeypatch: pyt
 
 
 @pytest.mark.parametrize(
-    ("busy_share", "watts", "windows"),
+    ("busy_share", "idle_us", "watts", "windows"),
     [
-        (0.5, (690.0,), 1),
-        (0.5, (710.0, 650.0), 2),
-        (0.5, (710.0, 710.0, 650.0), 3),
-        (0.97, (710.0,), 2),
+        (0.5, 50.0, (690.0,), 1),
+        (0.5, 50.0, (710.0, 650.0), 2),
+        (0.5, 50.0, (710.0, 710.0, 650.0), 3),
+        (0.97, 50.0, (710.0,), 2),
+        (0.94, 2.5, (710.0,), 2),
     ],
 )
 def test_timer_cupti_measures_a_starved_gpu_again(
-    monkeypatch: pytest.MonkeyPatch, busy_share: float, watts: tuple[float, ...], windows: int
+    monkeypatch: pytest.MonkeyPatch,
+    busy_share: float,
+    idle_us: float,
+    watts: tuple[float, ...],
+    windows: int,
 ):
     """A kernel over the limit takes the full budget, and that again while the GPU idles."""
     calls: list[dict[str, object]] = []
-    module = _fake_cupti_module(calls, busy_share=busy_share, full_queue_w=watts)
+    module = _fake_cupti_module(calls, busy_share=busy_share, idle_us=idle_us, full_queue_w=watts)
     monkeypatch.setitem(sys.modules, "profiling.profilers.cupti_kernel_profiler", module)
 
     assert Timer.cupti(lambda: None) == 3.0
@@ -218,7 +225,7 @@ def test_timer_cupti_rejects_a_gpu_that_stays_starved(
     module = _fake_cupti_module(calls, full_queue_w=(800.0,))
     monkeypatch.setitem(sys.modules, "profiling.profilers.cupti_kernel_profiler", module)
 
-    with pytest.raises(RuntimeError, match=r"busy 50% .*in each of 3 tries.* 800 W of 700"):
+    with pytest.raises(RuntimeError, match=r"busy 50% .*3 tries, idle 50.0 us .* 800 W of 700"):
         Timer.cupti(lambda: None, **budget)
     assert len(calls) == windows
 
@@ -532,7 +539,7 @@ def test_cupti_duration_path_estimates_count_then_uses_one_formal_window(
         launches.append((launches_per_run, clear_l2_before_run, clear_l2_between_launches))
         value_ms = 100.0 if launches_per_run == 10 else 110.0
         return cupti._LaunchUnit(
-            [value_ms] * launches_per_run, {"gemm"}, [1] * launches_per_run, [(0, 1)], 0.8
+            [value_ms] * launches_per_run, {"gemm"}, [1] * launches_per_run, [(0, 1)], 0.8, 2.5
         )
 
     monkeypatch.setattr(cupti, "_capture_launch_unit", capture_unit)
@@ -572,7 +579,7 @@ def test_cupti_duration_path_caps_the_count_at_whole_rounds(
         del args, kwargs
         launch_counts.append(launches_per_run)
         return cupti._LaunchUnit(
-            [0.1] * launches_per_run, {"gemm"}, [1] * launches_per_run, [(0, 1)], 1.0
+            [0.1] * launches_per_run, {"gemm"}, [1] * launches_per_run, [(0, 1)], 1.0, 2.5
         )
 
     monkeypatch.setattr(cupti, "_capture_launch_unit", capture_unit)

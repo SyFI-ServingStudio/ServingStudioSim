@@ -83,6 +83,10 @@ _CUPTI_DRIFT_TAIL = 4
 # most 690 W and 926 W. The share alone does not tell: the L2 clears between the launches
 # leave a 5 us kernel 0.93.
 _CUPTI_LOADED_SHARE = 0.95
+# Nor does it for a kernel of 30 to 60 us, which has that share with the queue full: between
+# two kernels, the L2 clear being one, a GPU always idles 2.5 us on an H200 and 1.7 us on a B200.
+# With a host held back until that was 4 us, readings came up to 1.7% low, at 10 us 5%.
+_CUPTI_QUEUED_IDLE_US = 3.0
 _CUPTI_TRIES = 3
 
 # Pins every adaptive capture to one fixed budget, exactly as if each runner had
@@ -111,8 +115,8 @@ class Timer:
     probe runs first and is the answer unless the launches drift, NVML names a power or
     thermal limit, or the kernels would draw over the limit back to back. Any of
     them pays the full 2000 ms, sized from the probe's closing rate, so that path costs
-    one estimate, not two. Such a window in which the GPU idled for over 5% is taken again,
-    and after three the call raises. Pass ``min_duration_ms`` to fix the
+    one estimate, not two. Such a window in which the GPU idled for over 5%, and longer
+    between kernels than with a full queue, is taken again, and after three the call raises. Pass ``min_duration_ms`` to fix the
     budget instead. By default each launch is preceded by a read-only 64 MiB
     L2-displacement reduction; pass ``clear_l2=False`` only for an explicit
     warm-cache probe.
@@ -255,7 +259,7 @@ class Timer:
                 raise RuntimeError("the window was too short to measure the GPU's power")
             raise RuntimeError(
                 f"the GPU was busy {summary.busy_share:.0%} of the window in each of"
-                f" {_CUPTI_TRIES} tries; back to back these kernels would draw"
+                f" {_CUPTI_TRIES} tries, idle {summary.idle_us_per_kernel:.1f} us a kernel; back to back these kernels would draw"
                 f" {summary.full_queue_w:.0f} W of {summary.power_limit_w:.0f} and run slower"
                 " than the time read"
             )
@@ -331,13 +335,16 @@ def _over_limit(summary: Any) -> bool:
 def _starved(summary: Any) -> bool:
     """Whether the GPU idled so much that the kernel missed the power cap a full queue meets."""
     return _over_limit(summary) and (
-        summary.full_queue_w is None or summary.busy_share < _CUPTI_LOADED_SHARE
+        summary.full_queue_w is None
+        or summary.busy_share < _CUPTI_LOADED_SHARE
+        and summary.idle_us_per_kernel > _CUPTI_QUEUED_IDLE_US
     )
 
 
 def _window_trace(summary: Any) -> dict[str, Any]:
     return {
         "busy_share": summary.busy_share,
+        "idle_us_per_kernel": summary.idle_us_per_kernel,
         "power_limited": summary.power_limited,
         "full_queue_w": summary.full_queue_w,
         "spans_ns": summary.launch_spans_ns,
