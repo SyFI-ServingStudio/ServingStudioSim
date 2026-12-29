@@ -827,6 +827,11 @@ def _timing_predict(session: Session, argv: list[str]) -> int:
     return exit_code
 
 
+def _display_path(path: Path) -> Path:
+    """`path` below the repository when it lies there; VIBESIM_PROFILE_DB may point elsewhere."""
+    return path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path
+
+
 def _merge_profile_db(job_db: Path, report: Path) -> str:
     """Fold a remote job's profile DB into this checkout's, under its write lease."""
 
@@ -854,7 +859,7 @@ def _merge_profile_db(job_db: Path, report: Path) -> str:
         for group in result.mixed_versions
         if group.mixed_by_merge
     ]
-    message = f"{inserted} new row(s) merged into {target.relative_to(REPO_ROOT)}"
+    message = f"{inserted} new row(s) merged into {_display_path(target)}"
     if mixed:
         message += f"; now of more than one version: {', '.join(mixed)} (see {report})"
     return message
