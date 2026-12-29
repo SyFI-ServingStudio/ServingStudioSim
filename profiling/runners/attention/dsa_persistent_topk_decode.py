@@ -13,9 +13,7 @@ times vLLM's ``cooperative_topk`` on the same operands.
 The Torch backend times the complete vectorized semantic composite. The
 production backend is the image vLLM's own ``persistent_topk``, on every GPU: its
 workspace memset and one persistent kernel write all ``top_k`` slots. The
-indexer's separate outer global index-buffer fill is excluded. The previous
-image's build (3f667d7eb) had a tie-overflow bug in its buffered selection paths
-(``_overflow_buffer``), which the correctness check still allows for.
+indexer's separate outer global index-buffer fill is excluded.
 """
 
 from __future__ import annotations
@@ -474,59 +472,6 @@ def native_call(
     )
 
 
-def _fp16_key_bin(torch: Any, values: Any, shift: int) -> Any:
-    """The kernel's fp16 sign-magnitude key, keeping its top ``16 - shift`` bits."""
-    bits = values.to(torch.float16).view(torch.int16).to(torch.int32) & 0xFFFF
-    key = torch.where((bits & 0x8000) != 0, (~bits) & 0xFFFF, bits | 0x8000)
-    return key >> shift
-
-
-def _overflow_buffer(num_rows: int, length: int, top_k: int) -> tuple[int, int] | None:
-    """``(bin shift, buffered items)`` of the image vLLM kernel path a row takes, if it buffers.
-
-    Each buffered path keeps at most that many threshold-bin candidates and
-    silently drops the rest, so its top-k is wrong when the bin overflows
-    (captures 20260925_0 and _4). The timing is still the production kernel's.
-    """
-    if num_rows > 32:
-        # FilteredTopK: >32K rows bin by 8 bits into FILTERED_TOPK_SMEM_INPUT_SIZE;
-        # the <=32K short path bins by 12 bits and keeps top_k ties.
-        return (8, 16384) if length > 32768 else (4, top_k)
-    if length <= 8192:
-        return 5, 3708  # decode path: 11-bit bins, DBUF items
-    if length <= 32768:
-        return 8, 4096  # medium histogram_256_topk: MAX_BUFFERED_ITEMS
-    return None  # cooperative radix path buffers nothing
-
-
-def _medium_overflow_explains(
-    torch: Any,
-    row_logits: Any,
-    actual_indices: Any,
-    expected_values: Any,
-    num_rows: int = 1,
-) -> bool:
-    """Return whether a threshold-bin buffer overflow accounts for one bad row.
-
-    The row must take a buffering path, its threshold bin (the bin of the
-    reference k-th value) must hold more candidates than that path buffers, and
-    the kernel must still have selected every element strictly above that bin
-    and nothing below it -- only the threshold-bin tie-break may differ.
-    """
-    path = _overflow_buffer(num_rows, int(row_logits.numel()), int(actual_indices.numel()))
-    if path is None:
-        return False
-    shift, buffered_items = path
-    bins = _fp16_key_bin(torch, row_logits, shift)
-    threshold = int(_fp16_key_bin(torch, expected_values.min().reshape(1), shift)[0])
-    if int((bins == threshold).sum()) <= buffered_items:
-        return False
-    selected_bins = bins.index_select(0, actual_indices)
-    if bool((selected_bins < threshold).any()):
-        return False
-    return int((selected_bins > threshold).sum()) == int((bins > threshold).sum())
-
-
 def validate_native_semantics(
     torch: Any,
     op: Any,
@@ -534,13 +479,8 @@ def validate_native_semantics(
     *,
     top_k: int,
     max_seq_len: int,
-    overflow_allowed: bool = False,
 ) -> None:
-    """Compare native output with the committed semantic reference.
-
-    ``overflow_allowed`` accepts a mismatching long row only when a buffer
-    overflow fully explains it (``_medium_overflow_explains``).
-    """
+    """Compare native output with the committed semantic reference."""
     from profiling.runners.attention.dsa_persistent_topk_decode_reference import (
         dsa_persistent_topk_decode_reference,
     )
@@ -592,19 +532,8 @@ def validate_native_semantics(
         # scores tie in FP32 (uniform_measured rows; the op itself breaks ties
         # differently from call to call). Only a different value multiset fails.
         value_rows = (actual_values.sort(1).values != expected_values.sort(1).values).any(1)
-        for position in torch.nonzero(value_rows).flatten().tolist():
-            length = int(operands.flat_lengths[long_rows[position]])
-            if not (
-                overflow_allowed
-                and _medium_overflow_explains(
-                    torch,
-                    long_logits[position, :length],
-                    actual_long[position],
-                    expected_values[position],
-                    num_rows=int(operands.flat_lengths.numel()),
-                )
-            ):
-                raise RuntimeError("pinned CUDA disagrees with long-row reference values")
+        if bool(value_rows.any()):
+            raise RuntimeError("persistent CUDA disagrees with long-row reference values")
 
     if returned is not None:
         raise RuntimeError("pinned persistent_topk must return None")
@@ -870,7 +799,6 @@ def _profile_vllm_cuda(
             operands,
             top_k=top_k,
             max_seq_len=max_seq_len,
-            overflow_allowed=True,
         )
 
         def kernel() -> None:
