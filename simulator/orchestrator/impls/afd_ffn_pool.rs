@@ -53,7 +53,6 @@ impl<M: FfnLayerwiseModel> AfdFfnPoolController<BufferedFfnWorker<M>> {
         cluster: &SharedGpuCluster,
         cost_log_dir: Option<std::path::PathBuf>,
     ) -> Self {
-        assert!(num_workers > 0, "afd ffn pool needs at least one worker");
         let workers: Vec<BufferedFfnWorker<M>> = (0..num_workers)
             .map(|i| {
                 build_afd_ffn_worker(
@@ -69,15 +68,24 @@ impl<M: FfnLayerwiseModel> AfdFfnPoolController<BufferedFfnWorker<M>> {
                 )
             })
             .collect();
+        Self::from_workers(workers)
+    }
+}
+
+impl<W: IterWorker<Msg = FfnWorkerMsg, Event = FfnWorkerEvent>> AfdFfnPoolController<W> {
+    /// The pool over `workers`, whichever kind they are.
+    pub(crate) fn from_workers(workers: Vec<W>) -> Self {
+        assert!(
+            !workers.is_empty(),
+            "afd ffn pool needs at least one worker"
+        );
         Self {
             worker_wakeup_times: vec![NO_WAKEUP_TIME; workers.len()],
             workers,
             rr_next: 0,
         }
     }
-}
 
-impl<W: IterWorker<Msg = FfnWorkerMsg, Event = FfnWorkerEvent>> AfdFfnPoolController<W> {
     // ── Outward API (called by the flow) ──────────────────────────────────────
 
     /// Route one aggregated task to a worker (round-robin) and make it

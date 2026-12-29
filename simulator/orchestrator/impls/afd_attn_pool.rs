@@ -176,9 +176,7 @@ impl<M: AttnLayerwiseModel> AfdAttnPoolController<SlotAttentionWorker<M>> {
         cluster: &SharedGpuCluster,
         cost_log_dir: Option<std::path::PathBuf>,
     ) -> Self {
-        assert!(num_workers > 0, "afd attn pool needs at least one worker");
         let num_layers = model.num_layers() as u16;
-        assert!(num_layers > 0, "afd attn pool needs at least one layer");
         let workers: Vec<SlotAttentionWorker<M>> = (0..num_workers)
             .map(|i| {
                 build_afd_attention_worker(
@@ -194,6 +192,18 @@ impl<M: AttnLayerwiseModel> AfdAttnPoolController<SlotAttentionWorker<M>> {
                 )
             })
             .collect();
+        Self::from_workers(num_layers, workers)
+    }
+}
+
+impl<W: AfdAttnWorker> AfdAttnPoolController<W> {
+    /// The pool over `workers`, whichever kind they are.
+    pub(crate) fn from_workers(num_layers: u16, workers: Vec<W>) -> Self {
+        assert!(
+            !workers.is_empty(),
+            "afd attn pool needs at least one worker"
+        );
+        assert!(num_layers > 0, "afd attn pool needs at least one layer");
         Self {
             // Start due once so every worker can publish its layer-(-1) boundary for
             // every slot. After that, wakeups are driven by admits, ffn scatters, and
@@ -205,9 +215,7 @@ impl<M: AttnLayerwiseModel> AfdAttnPoolController<SlotAttentionWorker<M>> {
             req_worker: IdMap::default(),
         }
     }
-}
 
-impl<W: AfdAttnWorker> AfdAttnPoolController<W> {
     // ── Placement (called by the flow on arrival) ─────────────────────────────
 
     /// Pin a fresh request to the least-KV-loaded attn worker (KV locality, sticky for
