@@ -1,5 +1,6 @@
 {
   "deepinfer_norm_nvfp4_env": {
+    "build": "profiling/container/deepinfer_norm_nvfp4",
     "image": "localhost/vibesim-profiler-deepinfer:2c7a71d2b5a109a7-norm-nvfp4-v7",
     "base_env": "deepinfer_env",
     "base_inputs": "2c7a71d2b5a109a7",
@@ -9,6 +10,7 @@
     }
   },
   "deepinfer_dg_upstream_nvfp4_gs_moe_env": {
+    "build": "profiling/container/dg_upstream_nvfp4_moe",
     "image": "localhost/vibesim-profiler-deepinfer:2c7a71d2b5a109a7-dgup09e7d8e-nvfp4-gs-bmr1",
     "base_env": "deepinfer_env",
     "base_inputs": "2c7a71d2b5a109a7",
@@ -21,6 +23,7 @@
     }
   },
   "vllm_mixed_comm_env": {
+    "build": "profiling/container/vllm_mixed_comm",
     "image": "localhost/vibesim-profiler-vllm:06bfcd935548ec9e-mixed-comm-sm103",
     "base_env": "vllm_env",
     "base_inputs": "06bfcd935548ec9e",

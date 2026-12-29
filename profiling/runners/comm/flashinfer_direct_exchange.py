@@ -8,8 +8,8 @@
 * ``partial_output_all_to_all``: ``flashinfer.comm.dcp_alltoall``, the all-to-all
   of partial attention outputs with their fp32 softmax statistics.
 
-Every shape is first compared with a Torch reference, then timed by the shared
-CUDA-graph replay (``_graph.py``), slowest rank, as the ``mnnvl_lamport`` rows are.
+Every shape is first compared with a Torch reference, then timed as every
+multi-GPU kernel (``_graph.py``), and compared again.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from __future__ import annotations
 from functools import partial
 
 from profiling.runners.comm._batch import all_error, run_comm_batch
-from profiling.runners.comm._graph import graph_time_ms
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
@@ -120,7 +120,7 @@ def _expect_same_words(torch, name: str, got, want) -> None:
 
 
 # ---------------------------------------------------------------- all-gather, reduce-scatter
-def _mixed_comm_per_rank(*, rank, world_size, specs, warmup, rep, leg, mode) -> list[dict] | None:
+def _mixed_comm_per_rank(*, rank, world_size, specs, leg, mode) -> list[dict] | None:
     torch = _flashinfer()
     from flashinfer.comm.mixed_comm import MixedCommHandler, MixedCommMode
 
@@ -163,7 +163,7 @@ def _time_gather(torch, handler, mode, rows, hidden, rank, world) -> dict:
     words = want.view(torch.int32)
     words[words == _NEGATIVE_ZERO_PAIR] = 0
     _expect_same_words(torch, "all-gather", out, want)
-    time_ms = graph_time_ms(torch, call, rows * world * hidden * 2)
+    time_ms = collective_time_ms(torch, call)
     _expect_same_words(torch, "all-gather after replay", out, want)
     return _metrics(time_ms, (world - 1) * rows * hidden * 2)
 
@@ -220,13 +220,13 @@ def _time_reduce_scatter(torch, handler, mode, rows, hidden, rank, world) -> dic
         call()
         torch.cuda.synchronize()
         check(inputs, allowed_steps)
-    time_ms = graph_time_ms(torch, call, rows * world * hidden * 2)
+    time_ms = collective_time_ms(torch, call)
     check(_exactly_summable, rounding_steps)
     return _metrics(time_ms, (world - 1) * rows * hidden * 2)
 
 
 # ------------------------------------------------------- partial outputs with softmax statistics
-def _all_to_all_per_rank(*, rank, world_size, specs, warmup, rep) -> list[dict] | None:
+def _all_to_all_per_rank(*, rank, world_size, specs) -> list[dict] | None:
     import gc
 
     torch = _flashinfer()
@@ -287,7 +287,7 @@ def _time_all_to_all(torch, dcp_alltoall, workspace, spec, rank, world) -> dict:
     for name, got, ref in zip(("values", "stats"), received, want):
         _expect_same_words(torch, f"all-to-all {name}", got, ref)
     block_bytes = 2 * values + 4 * stats
-    time_ms = graph_time_ms(torch, call, blocks * world * block_bytes)
+    time_ms = collective_time_ms(torch, call)
     for name, got, ref in zip(("values", "stats"), received, want):
         _expect_same_words(torch, f"all-to-all {name} after replay", got, ref)
     return _metrics(time_ms, (world - 1) * blocks * block_bytes)

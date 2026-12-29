@@ -78,7 +78,8 @@ _BACKEND_DOCS = {
     "nvshmem": BackendDoc(
         summary=(
             "nvshmem4py put from rank 0 into rank 1's symmetric memory, then quiet "
-            "to wait for completion."
+            "to wait for completion. Small puts read 4-5 us higher in a CUDA graph than "
+            "in the eager loop used before; the cause is not established."
         )
     ),
 }
