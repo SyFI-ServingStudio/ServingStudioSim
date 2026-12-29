@@ -11,7 +11,6 @@ mod late_binding;
 use crate::worker::kv::KvCacheStore;
 use crate::worker::admission::fresh_reads::{AtHead, FreshQueue, FreshReads, FreshSource};
 use crate::worker::admission::policy::Queued;
-use crate::worker::admission::prefill_rank::Rank;
 use crate::worker::admission::started_order::{
     Admitted, FillPrefillBudget, FreshGate, StartedOrder, WorkAhead,
 };
@@ -19,7 +18,7 @@ use crate::worker::admission::{
     AdmissionCandidate, Deadline, EnqueueSequence, PendingOrder, PendingOrderPolicy,
 };
 use crate::worker::shared::context::WorkerContext;
-use common::{RequestId, Time};
+use common::Time;
 
 use self::late_binding::{most_reusable_prefix_tokens, LateBinding};
 use super::{remaining_tokens, Arrival, MicrobatchPlanner, MicrobatchSizing, PipelineLifecycle};
@@ -212,20 +211,8 @@ impl MicrobatchPlanner for SharedQueue {
 impl FillPrefillBudget for SharedQueue {
     type Step = PipelineLifecycle;
 
-    fn is_overdue(&self, _rank: u16, arrival: Time, now: Time) -> bool {
-        self.late.queue.is_overdue(arrival, now)
-    }
-
-    fn splits_by_class(&self, _rank: u16) -> bool {
-        self.late.queue.splits_by_class()
-    }
-
-    fn rank_of(&self, _: u16, _: RequestId, _: u32, _: Time) -> Option<Rank> {
-        None
-    }
-
-    fn pads(&self, _rank: u16) -> bool {
-        false
+    fn queue(&self, _rank: u16) -> &Deadline<PendingOrder> {
+        &self.late.queue
     }
 
     fn started_prefills_mut(&mut self, rank: u16) -> &mut Vec<AdmissionCandidate> {

@@ -19,10 +19,8 @@
 //! the controllers each tick.
 
 use common::{PoolId, Request, RequestId, SharedRequests, Time};
-use crate::worker::{
-    AfdAttnWorker, AfdFfnWorker, AttnWorkerEvent, AttnWorkerMsg, FfnTask, FfnWorkerEvent,
-    SharedGpuCluster,
-};
+use contract::{AttnLayerwiseModel, FfnLayerwiseModel};
+use crate::worker::{AttnWorkerEvent, FfnTask, FfnWorkerEvent, SharedGpuCluster};
 
 use super::super::{Flow, OrchAction};
 use super::afd_attn_pool::AfdAttnPoolController;
@@ -33,15 +31,14 @@ pub const AFD_ATTN_POOL: PoolId = PoolId(0);
 /// The ffn pool's GPU/pool id.
 pub const AFD_FFN_POOL: PoolId = PoolId(1);
 
-pub struct AfdFlow<WA, WF>
+pub struct AfdFlow<A, F>
 where
-    WA: AfdAttnWorker,
-    WA::Msg: From<AttnWorkerMsg>,
-    WF: AfdFfnWorker,
+    A: AttnLayerwiseModel,
+    F: FfnLayerwiseModel,
 {
     requests: SharedRequests,
-    attn: AfdAttnPoolController<WA>,
-    ffn: AfdFfnPoolController<WF>,
+    attn: AfdAttnPoolController<A>,
+    ffn: AfdFfnPoolController<F>,
     /// Shared GPU registry + attn↔ffn transfer oracle (both pools' workers
     /// self-registered into it at construction; L7 serializes its `gpus`).
     cluster: SharedGpuCluster,
@@ -52,11 +49,10 @@ where
     completed: Vec<RequestId>,
 }
 
-impl<WA, WF> AfdFlow<WA, WF>
+impl<A, F> AfdFlow<A, F>
 where
-    WA: AfdAttnWorker,
-    WA::Msg: From<AttnWorkerMsg>,
-    WF: AfdFfnWorker,
+    A: AttnLayerwiseModel,
+    F: FfnLayerwiseModel,
 {
     /// Assemble the flow from the two already-built controllers and the shared
     /// cluster they were built into. The caller (the deployment) creates the cluster
@@ -64,8 +60,8 @@ where
     /// across pools), and hands all three here.
     pub fn new(
         requests: SharedRequests,
-        attn: AfdAttnPoolController<WA>,
-        ffn: AfdFfnPoolController<WF>,
+        attn: AfdAttnPoolController<A>,
+        ffn: AfdFfnPoolController<F>,
         cluster: SharedGpuCluster,
     ) -> Self {
         Self {
@@ -81,11 +77,10 @@ where
     }
 }
 
-impl<WA, WF> Flow for AfdFlow<WA, WF>
+impl<A, F> Flow for AfdFlow<A, F>
 where
-    WA: AfdAttnWorker,
-    WA::Msg: From<AttnWorkerMsg>,
-    WF: AfdFfnWorker,
+    A: AttnLayerwiseModel,
+    F: FfnLayerwiseModel,
 {
     fn on_arrival(&mut self, req: Request) {
         let rid = req.core.id;
@@ -140,7 +135,7 @@ mod tests {
     use super::*;
     use common::{RequestId, RequestStore, SessionInput};
     use crate::test_helpers::{test_cluster, text_request, FakeAttn, FakeFfn};
-    use crate::worker::{SlotAttentionWorker, WorkerConfig};
+    use crate::worker::WorkerConfig;
     use std::cell::RefCell;
     use std::sync::Arc;
 
@@ -152,10 +147,7 @@ mod tests {
 
     /// Build an AFD flow with `attn_workers` attn shards + 1 ffn replica over a
     /// shared test cluster, all on the 2-layer fakes.
-    fn flow(
-        attn_workers: u16,
-        store: SharedRequests,
-    ) -> AfdFlow<SlotAttentionWorker<FakeAttn>, crate::worker::BufferedFfnWorker<FakeFfn>> {
+    fn flow(attn_workers: u16, store: SharedRequests) -> AfdFlow<FakeAttn, FakeFfn> {
         flow_with_attn_config(attn_workers, store, WorkerConfig::default())
     }
 
@@ -163,7 +155,7 @@ mod tests {
         attn_workers: u16,
         store: SharedRequests,
         attn_config: WorkerConfig,
-    ) -> AfdFlow<SlotAttentionWorker<FakeAttn>, crate::worker::BufferedFfnWorker<FakeFfn>> {
+    ) -> AfdFlow<FakeAttn, FakeFfn> {
         let cluster = test_cluster();
         let attn = AfdAttnPoolController::new(
             attn_workers,
@@ -188,11 +180,10 @@ mod tests {
         AfdFlow::new(store, attn, ffn, cluster)
     }
 
-    fn drive<WA, WF>(flow: &mut AfdFlow<WA, WF>, steps: u64) -> Vec<RequestId>
+    fn drive<A, F>(flow: &mut AfdFlow<A, F>, steps: u64) -> Vec<RequestId>
     where
-        WA: AfdAttnWorker,
-        WA::Msg: From<AttnWorkerMsg>,
-        WF: AfdFfnWorker,
+        A: AttnLayerwiseModel,
+        F: FfnLayerwiseModel,
     {
         let mut completed = Vec::new();
         for step in 0..steps {

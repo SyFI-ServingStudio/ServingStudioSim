@@ -98,7 +98,9 @@ pub(in crate::worker) fn new_candidate(
     enqueue_sequence.freeze(
         request,
         definition.prompt_tokens,
-        definition.target_output_tokens,
+        definition
+            .target_output_tokens
+            .saturating_sub(record.progress.output_tokens_emitted),
         session,
         session.session_start_or(arrival_time),
         kv_store.resident_prefix_tokens(definition.prompt_tokens, session),

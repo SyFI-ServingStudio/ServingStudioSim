@@ -31,7 +31,6 @@ use crate::worker::admission::external_decode::ExternalDecode;
 use crate::worker::admission::fresh_reads::{FreshReads, FreshSource, HeadPass};
 use crate::worker::admission::handoffs::{Handoff, Handoffs};
 use crate::worker::admission::placement::SessionPlacement;
-use crate::worker::admission::prefill_rank::Rank;
 use crate::worker::admission::request_steps::{
     choose_rank, finish_prefill, make_decode_room, prefill_budgets, queue_new_request,
     record_admission, record_chunk, refresh_queue, LifecycleStages, RankPrompts,
@@ -39,7 +38,7 @@ use crate::worker::admission::request_steps::{
 use crate::worker::admission::started_order::{Admitted, FillPrefillBudget, FreshGate};
 use crate::worker::admission::{
     AdmissionCandidate, BudgetTally, ChunkEndAlignment, EnqueueSequence, MicrobatchBudget,
-    PendingOrderPolicy, Queued, SpeculativeDecodeCompletion, StartedOrder,
+    Deadline, PendingOrder, PendingOrderPolicy, Queued, SpeculativeDecodeCompletion, StartedOrder,
 };
 use crate::worker::config::BatchPolicy;
 use crate::worker::execution::{IterModelExecution, SpeculativeIterExecution};
@@ -405,22 +404,8 @@ impl Prompts {
 impl FillPrefillBudget for Prompts {
     type Step = StartSlots;
 
-    fn is_overdue(&self, rank: u16, arrival: Time, now: Time) -> bool {
-        self.ranks[usize::from(rank)].queue.is_overdue(arrival, now)
-    }
-
-    fn splits_by_class(&self, rank: u16) -> bool {
-        self.ranks[usize::from(rank)].queue.splits_by_class()
-    }
-
-    fn rank_of(&self, rank: u16, request: RequestId, remaining: u32, now: Time) -> Option<Rank> {
-        self.ranks[usize::from(rank)]
-            .queue
-            .rank_of(request, remaining, now)
-    }
-
-    fn pads(&self, rank: u16) -> bool {
-        self.ranks[usize::from(rank)].queue.pads()
+    fn queue(&self, rank: u16) -> &Deadline<PendingOrder> {
+        &self.ranks[usize::from(rank)].queue
     }
 
     fn started_prefills_mut(&mut self, rank: u16) -> &mut Vec<AdmissionCandidate> {

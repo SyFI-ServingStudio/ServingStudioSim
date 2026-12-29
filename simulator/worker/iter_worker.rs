@@ -10,7 +10,6 @@
 
 use common::{SessionInput, Time, WorkerId};
 use crate::worker::types::WorkerStatus;
-use crate::worker::types::{AttnWorkerEvent, AttnWorkerMsg, FfnWorkerEvent, FfnWorkerMsg};
 
 /// The surface L6 drives an iter-wise worker through each tick: read its id (for
 /// GPU inventory + placement), hand it work (`enqueue`), advance its FSM while
@@ -48,23 +47,3 @@ pub trait IterWorker {
         0
     }
 }
-
-/// Extra L6-facing capability required by the AFD attention pool.
-///
-/// The pool constructs the common slot/barrier messages through `From` and
-/// balances new requests by the worker-owned projected KV peak. A PD-for-AFD
-/// variant may use a wider message enum (for example, adding a prefill handoff)
-/// while still accepting the common AFD control protocol.
-pub trait AfdAttnWorker: IterWorker<Event = AttnWorkerEvent>
-where
-    Self::Msg: From<AttnWorkerMsg>,
-{
-    fn estimated_peak_kv(&self) -> u64;
-}
-
-/// L6-facing capability for an AFD FFN executor.  Unlike attention there is no
-/// placement metric: a FFN worker consumes independent aggregated tasks, so its
-/// complete contract is the typed `IterWorker` message/event surface.
-pub trait AfdFfnWorker: IterWorker<Msg = FfnWorkerMsg, Event = FfnWorkerEvent> {}
-
-impl<T> AfdFfnWorker for T where T: IterWorker<Msg = FfnWorkerMsg, Event = FfnWorkerEvent> {}

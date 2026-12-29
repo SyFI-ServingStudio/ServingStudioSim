@@ -32,7 +32,7 @@ use crate::worker::shared::context::WorkerContext;
 
 use super::policy::QueueAccess;
 use super::prefill_rank::Rank;
-use super::AdmissionCandidate;
+use super::{AdmissionCandidate, Deadline, PendingOrder};
 
 /// Started-prompt order of a chunked-prefill lifecycle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -361,25 +361,9 @@ pub(in crate::worker) trait FillPrefillBudget {
     /// fresh-prompt pass (whatever gates admission beyond budget and KV).
     type Step;
 
-    /// Whether a request that arrived at `arrival` is past `partition`'s
-    /// force-schedule bound at `now`.
-    fn is_overdue(&self, partition: u16, arrival: Time, now: Time) -> bool;
-
-    /// Whether `partition`'s queue now takes requests in two cost classes
-    /// (`Deadline::splits_by_class`).
-    fn splits_by_class(&self, partition: u16) -> bool;
-
-    /// Ranked mode: the rank of `request` with `remaining` prefill tokens at `now`.
-    fn rank_of(
-        &self,
-        partition: u16,
-        request: common::RequestId,
-        remaining: u32,
-        now: Time,
-    ) -> Option<Rank>;
-
-    /// Ranked mode with the pad rule on.
-    fn pads(&self, partition: u16) -> bool;
+    /// The queue `partition` draws from: its bound, cost classes and rank
+    /// order its started prompts too.
+    fn queue(&self, partition: u16) -> &Deadline<PendingOrder>;
 
     /// `partition`'s started prompts, in start order.
     fn started_prefills_mut(&mut self, partition: u16) -> &mut Vec<AdmissionCandidate>;
@@ -420,6 +404,7 @@ pub(in crate::worker) trait FillPrefillBudget {
         now: Time,
     ) -> Vec<FillStep> {
         let requests = context.requests.borrow();
+        let queue = self.queue(partition);
         let started = started
             .iter()
             .map(|&candidate| {
@@ -431,17 +416,17 @@ pub(in crate::worker) trait FillPrefillBudget {
                     candidate,
                     remaining,
                     arrival,
-                    overdue: self.is_overdue(partition, arrival, now),
+                    overdue: queue.is_overdue(arrival, now),
                     hit: resolved.resident_prefix_tokens() > 0,
-                    rank: self.rank_of(partition, request, remaining, now),
+                    rank: queue.rank_of(request, remaining, now),
                 }
             })
             .collect();
-        let queue = QueueRules {
-            splits_by_class: self.splits_by_class(partition),
-            pads: self.pads(partition),
+        let rules = QueueRules {
+            splits_by_class: queue.splits_by_class(),
+            pads: queue.pads(),
         };
-        fill_steps(order, queue, started)
+        fill_steps(order, rules, started)
     }
 
     /// Fill `partition`'s prefill `budget` in `order`.
@@ -488,7 +473,7 @@ pub(in crate::worker) trait FillPrefillBudget {
                 }) => {
                     // The chunk is bounded by the budget; whether it finishes
                     // is judged on the remaining tokens.
-                    let pads_out = self.pads(partition)
+                    let pads_out = self.queue(partition).pads()
                         && FreshGate::ranked(u64::MAX, Some(finished)).pads_out(
                             0,
                             remaining.min(budget),
