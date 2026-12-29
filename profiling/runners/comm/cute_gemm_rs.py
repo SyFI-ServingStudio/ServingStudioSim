@@ -172,6 +172,7 @@ def _imports():
 def _per_rank_batch(
     *, rank: int, world_size: int, specs: list[dict[str, Any]]
 ) -> list[dict[str, float]] | None:
+    from profiling.profilers.board import wait_for_full_clock
     from profiling.profilers.cupti_kernel_profiler import (
         CuptiKernelProfiler,
         interval_union_duration_ns,
@@ -252,7 +253,7 @@ def _per_rank_batch(
                     exec_fn()
 
                 timed_launch()
-                torch.cuda.synchronize(device)
+                wait_for_full_clock()
                 dist.barrier()
 
                 # Synchronized per-launch CUPTI capture with L2 flush.

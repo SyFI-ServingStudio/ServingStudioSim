@@ -50,6 +50,10 @@ class _Cuda:
         yield
         self.capture = None
 
+    def meet(self):
+        """The other rank launched its graph this much later."""
+        self.clock += 40.0
+
     def call(self):
         def node():
             self.clock += self.replay_ms(self.replays)
@@ -63,24 +67,37 @@ class _Tensor(list):
 
 
 def _time(monkeypatch, replay_ms, other_rank=None, joins=True):
-    cuda, barriers = _Cuda(replay_ms), []
+    cuda, barriers, meetings = _Cuda(replay_ms), [], []
+    _graph._nccl_group.cache_clear()
 
-    def all_reduce(values, op, group):
-        if other_rank is not None:
+    def all_reduce(values, op=None, group=None):
+        if group == "nccl g":  # the meeting: the ranks leave it together, after the last one
+            assert values == [1.0]
+            meetings.append(cuda.capture is not None)
+            if cuda.capture is not None:
+                cuda.capture.append(cuda.meet)
+        elif other_rank is not None:
             values[:] = [max(value, other_rank) for value in values]
 
     dist = types.SimpleNamespace(
         barrier=lambda group: barriers.append(group),
         all_reduce=all_reduce,
+        get_process_group_ranks=lambda group: [0, 1],
+        new_group=lambda ranks, backend, **_: f"{backend} g",
         ReduceOp=types.SimpleNamespace(MAX="max"),
     )
     torch = types.ModuleType("torch")
     torch.cuda, torch.float64, torch.distributed = cuda, None, dist
+    torch.ones = lambda count, device: _Tensor([1.0] * count)
     torch.tensor = lambda values, dtype, device: _Tensor(values)
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "torch.distributed", dist)
+    rests = []
+    monkeypatch.setattr(_graph, "wait_for_full_clock", lambda: rests.append(len(barriers)))
     time_ms = _graph.collective_time_ms(torch, cuda.call if joins else None, group="g")
     assert barriers == ["g"] * _graph._REPLAYS
+    assert meetings == [False, True]  # once to connect, once in the graph, on every rank
+    assert rests == [0]  # every rank waits for its own GPU before the ranks first meet
     return time_ms
 
 

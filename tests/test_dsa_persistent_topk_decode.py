@@ -762,8 +762,8 @@ def test_native_profile_times_only_complete_op_and_returns_metrics(monkeypatch, 
     monkeypatch.setattr(runner, "validate_native_semantics", lambda *args, **kwargs: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append(("sync",)))
 
-    def fake_cupti(kernel, *, warmup, min_rep, max_rep):
-        assert min_rep == max_rep == runner.SCORE_SETS
+    def fake_cupti(kernel, *, warmup, cycle):
+        assert cycle == runner.SCORE_SETS
         events.append(("timer", warmup))
         assert kernel() is None
         return 0.25
@@ -787,7 +787,7 @@ def test_native_profile_times_only_complete_op_and_returns_metrics(monkeypatch, 
     assert metrics.memory_bandwidth_gbps > 0
 
 
-def test_drawn_scores_are_timed_once_per_score_set(monkeypatch) -> None:
+def test_every_drawn_score_set_is_timed(monkeypatch) -> None:
     from profiling.runners.attention import dsa_persistent_topk_decode as runner
 
     operands = runner.build_native_operands(
@@ -810,13 +810,12 @@ def test_drawn_scores_are_timed_once_per_score_set(monkeypatch) -> None:
         assert torch.isinf(logits[:, 7:]).all()
         seen.append(logits[:, :7].clone())
 
-    def fake_cupti(kernel, *, warmup, min_rep, max_rep):
-        assert min_rep == max_rep
+    def fake_cupti(kernel, *, warmup, cycle):
         seen.clear()
-        for _ in range(max_rep):
+        for _ in range(cycle):
             kernel()
         captures.append(torch.stack(seen))
-        return float(max_rep)
+        return float(cycle)
 
     captures = []
     monkeypatch.setattr(runner.Timer, "cupti", fake_cupti)

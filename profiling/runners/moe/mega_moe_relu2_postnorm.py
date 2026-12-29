@@ -29,6 +29,7 @@ from collections import OrderedDict
 from typing import Any
 
 from profiling.db.args import DType
+from profiling.profilers.board import wait_for_full_clock
 from profiling.runners.comm._batch import all_error
 from profiling.runners.comm._launcher import TorchMpLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
@@ -499,6 +500,7 @@ class _Layer:
             self._write_inputs(inputs, num_tokens)
             launch()
             torch.cuda.synchronize()
+        wait_for_full_clock()
         dist.barrier()
 
         profiler = CuptiKernelProfiler(device=torch.device("cuda", torch.cuda.current_device()))

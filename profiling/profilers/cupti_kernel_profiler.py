@@ -17,7 +17,9 @@ from dataclasses import dataclass
 from math import ceil, sqrt
 from pathlib import Path
 from statistics import fmean, median, stdev
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
+
+from profiling.profilers.board import BoardWindow
 
 try:
     import torch
@@ -81,6 +83,15 @@ class KernelProfileSummary:
     clear_l2_between_launches: bool
     per_iter_ms: list[float]
     matched_kernel_count_per_run: list[int]
+    # Start and end of each launch's kernels, from the first launch's start, and the share of
+    # the window in which the GPU ran something, the L2 clears included. One-window captures only.
+    launch_spans_ns: list[tuple[int, int]] | None = None
+    busy_share: float | None = None
+    # Whether NVML named a power or thermal limit at the window's last launch, the power the
+    # kernels would draw back to back, and the board's limit. One-window captures only.
+    power_limited: bool | None = None
+    full_queue_w: float | None = None
+    power_limit_w: float | None = None
 
 
 @dataclass(frozen=True)
@@ -275,6 +286,10 @@ def _duration_ms(records: list[KernelRecord], *, interval_union: bool) -> float:
     return duration_ns / 1e6
 
 
+def _device_index(device: Any) -> int:
+    return _require_torch().cuda.current_device() if device.index is None else device.index
+
+
 def _prepare_launch_pattern(
     profiler: CuptiKernelProfiler,
     fn: Callable[[], object],
@@ -337,6 +352,36 @@ def _prepare_launch_pattern(
     )
 
 
+class _LaunchUnit(NamedTuple):
+    per_launch_ms: list[float]
+    kernel_names: set[str]
+    kernel_counts: list[int]
+    spans_ns: list[tuple[int, int]]
+    busy_share: float
+
+
+def _launch_unit(
+    records: list[KernelRecord],
+    launches: list[list[KernelRecord]],
+    *,
+    interval_union: bool,
+) -> _LaunchUnit:
+    """``launches`` holds each launch's own kernels, ``records`` everything in the window."""
+
+    first = records[0].start_ns
+    window = max(record.end_ns for record in records) - first
+    return _LaunchUnit(
+        [_duration_ms(launch, interval_union=interval_union) for launch in launches],
+        {record.name for launch in launches for record in launch},
+        [len(launch) for launch in launches],
+        [
+            (launch[0].start_ns - first, max(record.end_ns for record in launch) - first)
+            for launch in launches
+        ],
+        interval_union_duration_ns(records) / window if window else 1.0,
+    )
+
+
 def _capture_launch_unit(
     profiler: CuptiKernelProfiler,
     fn: Callable[[], object],
@@ -347,8 +392,9 @@ def _capture_launch_unit(
     kernel_name_contains: str | None,
     launch_pattern: _LaunchPattern | None,
     interval_union: bool = False,
-) -> tuple[list[float], set[str], list[int]]:
-    """Capture one unit and return one duration/count per logical callable run."""
+    board: BoardWindow | None = None,
+) -> _LaunchUnit:
+    """Capture one unit and return one duration, count and span per logical callable run."""
 
     records = _ordered_records(
         profiler.capture_once(
@@ -356,6 +402,7 @@ def _capture_launch_unit(
             launches_per_run=launches_per_run,
             clear_l2_before_run=clear_l2_before_run,
             clear_l2_between_launches=clear_l2_between_launches,
+            board=board,
         )
     )
     if launches_per_run == 1:
@@ -363,11 +410,7 @@ def _capture_launch_unit(
             records,
             kernel_name_contains=kernel_name_contains,
         )
-        return (
-            [_duration_ms(matched, interval_union=interval_union)],
-            {record.name for record in matched},
-            [len(matched)],
-        )
+        return _launch_unit(records, [matched], interval_union=interval_union)
 
     if launch_pattern is None:
         raise RuntimeError("multi-launch CUPTI capture requires a launch pattern")
@@ -392,9 +435,7 @@ def _capture_launch_unit(
 
     expected_signature = launch_signature(launch_pattern.callable_kernel_names)
     cursor = 0
-    per_launch_ms: list[float] = []
-    matched_kernel_names: set[str] = set()
-    matched_kernel_counts: list[int] = []
+    launches: list[list[KernelRecord]] = []
     for launch_index in range(launches_per_run):
         callable_records = records[cursor : cursor + callable_count]
         cursor += callable_count
@@ -408,9 +449,7 @@ def _capture_launch_unit(
             callable_records,
             kernel_name_contains=kernel_name_contains,
         )
-        per_launch_ms.append(_duration_ms(matched, interval_union=interval_union))
-        matched_kernel_names.update(record.name for record in matched)
-        matched_kernel_counts.append(len(matched))
+        launches.append(matched)
 
         if clear_l2_between_launches and launch_index + 1 < launches_per_run:
             clear_records = records[cursor : cursor + clear_count]
@@ -422,7 +461,7 @@ def _capture_launch_unit(
                     f"capture after logical launch {launch_index}"
                 )
 
-    return per_launch_ms, matched_kernel_names, matched_kernel_counts
+    return _launch_unit(records, launches, interval_union=interval_union)
 
 
 def split_launch_series(
@@ -550,6 +589,7 @@ class CuptiKernelProfiler:
         launches_per_run: int = 1,
         clear_l2_before_run: bool = True,
         clear_l2_between_launches: bool = True,
+        board: BoardWindow | None = None,
     ) -> list[KernelRecord]:
         if launches_per_run <= 0:
             raise ValueError("launches_per_run must be positive")
@@ -558,12 +598,18 @@ class CuptiKernelProfiler:
             self.clear_l2_cache()
 
         self._profiler.start(include_memcpy=self.include_memcpy)
+        if board is not None:
+            board.start()
         self._run_launch_burst(
             fn,
             launches_per_run=launches_per_run,
             clear_l2_between_launches=clear_l2_between_launches,
         )
+        if board is not None:
+            board.issued()
         _require_torch().cuda.synchronize(self.device)
+        if board is not None:
+            board.drained()
         return _records_from_dicts(self._profiler.stop())
 
     def profile(
@@ -694,11 +740,7 @@ class CuptiKernelProfiler:
             for _ in range(batch):
                 if len(per_iter_ms) + launches_per_run > max_iter:
                     break
-                (
-                    unit_per_launch_ms,
-                    unit_kernel_names,
-                    unit_kernel_counts,
-                ) = _capture_launch_unit(
+                unit = _capture_launch_unit(
                     self,
                     fn,
                     launches_per_run=launches_per_run,
@@ -708,10 +750,10 @@ class CuptiKernelProfiler:
                     launch_pattern=launch_pattern,
                     interval_union=interval_union,
                 )
-                per_iter_ms.extend(unit_per_launch_ms)
-                accumulated_kernel_ms += sum(unit_per_launch_ms)
-                matched_kernel_names.update(unit_kernel_names)
-                matched_kernel_count_per_run.extend(unit_kernel_counts)
+                per_iter_ms.extend(unit.per_launch_ms)
+                accumulated_kernel_ms += sum(unit.per_launch_ms)
+                matched_kernel_names.update(unit.kernel_names)
+                matched_kernel_count_per_run.extend(unit.kernel_counts)
             duration_reached = accumulated_kernel_ms >= min_duration_ms
             converged = len(per_iter_ms) >= min_iter and relative_sem(per_iter_ms) < tol
             if duration_reached and converged:
@@ -752,6 +794,7 @@ class CuptiKernelProfiler:
         min_duration_ms: int = 2_000,
         min_iter: int = 20,
         max_iter: int = 50_000,
+        cycle: int = 1,
         launch_count: int | None = None,
         clear_l2_before_run: bool = True,
         clear_l2_between_launches: bool = True,
@@ -773,6 +816,9 @@ class CuptiKernelProfiler:
         ``num_iter=N`` opens N separate CUPTI windows, and the idle gaps between
         them let the board recover, which reads a power-capped kernel as much as
         13% faster than it sustains.
+
+        ``cycle`` is how many different inputs ``fn`` goes round: the count is rounded up
+        to whole rounds.
 
         By default every logical launch starts after a read-only reduction over
         the L2-displacement buffer. The clear kernels are captured for ordering
@@ -813,7 +859,7 @@ class CuptiKernelProfiler:
         if launch_count is not None:
             formal_iter = launch_count
         else:
-            estimate_ms, _, _ = _capture_launch_unit(
+            estimate = _capture_launch_unit(
                 self,
                 fn,
                 launches_per_run=estimate_iter,
@@ -823,7 +869,7 @@ class CuptiKernelProfiler:
                 launch_pattern=launch_pattern,
                 interval_union=interval_union,
             )
-            estimate_mean_ms = fmean(estimate_ms)
+            estimate_mean_ms = fmean(estimate.per_launch_ms)
             if estimate_mean_ms <= 0:
                 raise RuntimeError(
                     f"CUPTI duration estimate must be positive, got {estimate_mean_ms}"
@@ -836,8 +882,10 @@ class CuptiKernelProfiler:
             # still a valid per-launch mean; it simply stops before exhausting the
             # requested active-time budget.
             formal_iter = min(estimated_iter, max_iter)
+        formal_iter = ceil(formal_iter / cycle) * cycle
 
-        per_iter_ms, matched_kernel_names, matched_kernel_count_per_run = _capture_launch_unit(
+        board = BoardWindow(_device_index(self.device))
+        unit = _capture_launch_unit(
             self,
             fn,
             launches_per_run=formal_iter,
@@ -846,20 +894,26 @@ class CuptiKernelProfiler:
             kernel_name_contains=kernel_name_contains,
             launch_pattern=launch_pattern,
             interval_union=interval_union,
+            board=board,
         )
         return KernelProfileSummary(
-            matched_kernel_names=sorted(matched_kernel_names),
-            mean_ms=fmean(per_iter_ms),
-            median_ms=median(per_iter_ms),
-            min_ms=min(per_iter_ms),
-            max_ms=max(per_iter_ms),
+            matched_kernel_names=sorted(unit.kernel_names),
+            mean_ms=fmean(unit.per_launch_ms),
+            median_ms=median(unit.per_launch_ms),
+            min_ms=min(unit.per_launch_ms),
+            max_ms=max(unit.per_launch_ms),
             num_warmup=num_warmup,
-            num_iter=len(per_iter_ms),
+            num_iter=formal_iter,
             launches_per_run=formal_iter,
             clear_l2_bytes=self.clear_l2_bytes,
             clear_l2_between_launches=clear_l2_between_launches,
-            per_iter_ms=per_iter_ms,
-            matched_kernel_count_per_run=matched_kernel_count_per_run,
+            per_iter_ms=unit.per_launch_ms,
+            matched_kernel_count_per_run=unit.kernel_counts,
+            launch_spans_ns=unit.spans_ns,
+            busy_share=unit.busy_share,
+            power_limited=board.power_limited,
+            full_queue_w=board.full_queue_w(unit.busy_share),
+            power_limit_w=board.limit_w,
         )
 
     def profile_series_for_duration(
@@ -902,7 +956,7 @@ class CuptiKernelProfiler:
             clear_l2_between_launches=clear_l2_between_launches,
             kernel_name_contains=kernel_name_contains,
         )
-        estimate_ms, _, _ = _capture_launch_unit(
+        estimate = _capture_launch_unit(
             self,
             fn,
             launches_per_run=estimate_iter,
@@ -911,7 +965,7 @@ class CuptiKernelProfiler:
             kernel_name_contains=kernel_name_contains,
             launch_pattern=launch_pattern,
         )
-        estimate_mean_ms = fmean(estimate_ms)
+        estimate_mean_ms = fmean(estimate.per_launch_ms)
         if estimate_mean_ms <= 0:
             raise RuntimeError(f"CUPTI duration estimate must be positive, got {estimate_mean_ms}")
 
@@ -1036,6 +1090,7 @@ def profile_kernel_for_duration(
     min_duration_ms: int = 2_000,
     min_iter: int = 20,
     max_iter: int = 50_000,
+    cycle: int = 1,
     launch_count: int | None = None,
     clear_l2_bytes: int | None = None,
     clear_l2_before_run: bool = True,
@@ -1054,6 +1109,7 @@ def profile_kernel_for_duration(
         min_duration_ms=min_duration_ms,
         min_iter=min_iter,
         max_iter=max_iter,
+        cycle=cycle,
         launch_count=launch_count,
         clear_l2_before_run=clear_l2_before_run,
         clear_l2_between_launches=clear_l2_between_launches,

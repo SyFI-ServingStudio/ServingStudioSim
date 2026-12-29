@@ -120,8 +120,9 @@ Rows record `causal-conv1d <version>` as `backend_version`.
 first records 10 real callable launches, computes
 `ceil(min_duration_ms / estimate_mean_ms)`, then records exactly that many
 launches in one uninterrupted CUPTI activity window. The default budget is
-2000 ms; `min_rep` floors the formal launch count and `max_rep` caps it when the
-active-time estimate requests more launches. The default cap is 50,000 launches.
+300 ms, and 2000 ms more when the kernel ran into the power cap or the GPU was too
+idle to tell; 10,000 launches at most. `cycle` rounds the count up to whole rounds of
+a callable that goes round several inputs.
 By default, both passes run a
 read-only reduction over a 64 MiB (or
 `2 × reported L2`, whichever is larger) FP32 tensor before every logical
