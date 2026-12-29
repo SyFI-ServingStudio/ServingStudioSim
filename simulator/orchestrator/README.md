@@ -77,7 +77,8 @@ same controller without teaching L6 a new L5 composition.
 
 `SimpleDpPoolController` owns one pool's workers. `admit` selects by
 `DpPlacementPolicy` (`LeastQueued` or `RoundRobin`), while `tick_collect` enters
-only workers whose stored wakeup is due. `admit_session` places a session's
+only workers whose stored wakeup is due. Delivering a message always makes its
+worker due: its wakeup may be for a read or a pull. `admit_session` places a session's
 request on the worker whose HBM retains the most of its prefix, else, when the
 workers have host tiers or `external_decode` (`WorkerConfig::sticky_sessions`,
 `SimpleDpPoolConfig::sticky_sessions`), on the worker its last request went to,
