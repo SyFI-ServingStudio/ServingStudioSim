@@ -177,6 +177,9 @@ def prepared_weights(
     if cached is not None and (not keep_checkpoint or "w13" in cached):
         return cached
     _PREPARED_WEIGHT_CACHE.clear()
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
+        TrtLlmMxfp4ExpertsBase,
+    )
 
     g = torch.Generator(device="cuda").manual_seed(seed)
     # Every byte is a valid pair of E2M1 codes (E2M1 has no NaN/Inf).
@@ -204,6 +207,7 @@ def prepared_weights(
     )
     gemm1, gemm2, gemm1_scale, gemm2_scale, _b1, _b2 = convert(
         mxfp4_backend=backend,
+        experts_cls=TrtLlmMxfp4ExpertsBase,
         layer=None,
         w13_weight=w13,
         w2_weight=w2,
@@ -211,7 +215,6 @@ def prepared_weights(
         w2_weight_scale=w2_scale,
         w13_bias=None,
         w2_bias=None,
-        _cache_permute_indices={},
     )
     prepared = {
         "gemm1_weights": gemm1,
