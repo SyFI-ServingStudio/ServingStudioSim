@@ -82,6 +82,8 @@ DOC = KernelDoc(
     caveats=(
         "GB/s counts only the weights of experts that have tokens.",
         "For deepgemm, GB/s counts the padded rows and TFLOPS only the real ones.",
+        "The time follows where the input buffer lies: small shapes read up to about 10% "
+        "apart on H200, within 3% on B200. Every row is measured with an empty allocator.",
     ),
     # Neither measured backend has a separate PyTorch reference module.
     reference=None,
