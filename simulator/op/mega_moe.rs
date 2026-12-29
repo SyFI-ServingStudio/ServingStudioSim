@@ -244,8 +244,12 @@ pub struct Relu2SharedExperts {
 /// One ReLU² MegaMoE launch for the whole EP group, all ranks entering with equally many rows: dispatch, experts, each expert output's
 /// RMSNorm, the fused shared experts and combine. activations are quantized; shared_activations are the same rows unquantized, for the
 /// shared experts. selected comes from [`moe_fused_topk`]. The output has shared_activations' dtype.
+///
+/// It is priced at routed_rows, the rows that go to experts: L1 measured it only with every row routed. B300 capture of Ergo, launches of 6,
+/// 7 and 8 requests on graphs of 6, 8 and 8: 175.6, 184.4 and 190.4 us, so a padding row costs next to nothing.
+#[allow(clippy::too_many_arguments)]
 pub fn mega_moe_relu2_postnorm(name: &str, activations: Tensor, shared_activations: Tensor, selected: Tensor, experts_weight: Tensor, output_norm: Tensor,
-    shared: &Relu2SharedExperts, experts: &ExpertGroup) -> Tensor {
+    routed_rows: RowCountSource, shared: &Relu2SharedExperts, experts: &ExpertGroup) -> Tensor {
     let (activation_info, shared_info) = (dsl::tensor_info(activations), dsl::tensor_info(shared_activations));
     dsl::expect_shape(name, shared_activations, &activation_info.shape);
     let description = MegaMoeRelu2Postnorm {
@@ -266,7 +270,7 @@ pub fn mega_moe_relu2_postnorm(name: &str, activations: Tensor, shared_activatio
             expert_demand: experts.demand.clone(),
             placement: experts.placement,
         },
-        row_count_source: activation_info.row_count_source(),
+        routed_rows,
     };
     let output = NewOutput { name: format!("{name}.output"), shape: activation_info.shape.clone(), dtype: shared_info.dtype };
     let reads = vec![activations, shared_activations, selected, experts_weight, output_norm, shared.weight];
@@ -276,7 +280,7 @@ pub fn mega_moe_relu2_postnorm(name: &str, activations: Tensor, shared_activatio
 #[derive(Clone, Debug)]
 struct MegaMoeRelu2Postnorm {
     config: MegaMoeRelu2PostnormKernelConfig,
-    row_count_source: RowCountSource,
+    routed_rows: RowCountSource,
 }
 
 impl SingleKernelOp for MegaMoeRelu2Postnorm {
@@ -286,7 +290,7 @@ impl SingleKernelOp for MegaMoeRelu2Postnorm {
         &self.config
     }
     fn input(&self, batch: &IterationBatch) -> MegaMoeRelu2PostnormKernelInput {
-        MegaMoeRelu2PostnormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
+        MegaMoeRelu2PostnormKernelInput { num_tokens: batch.resolve_row_count(self.routed_rows) }
     }
 }
 

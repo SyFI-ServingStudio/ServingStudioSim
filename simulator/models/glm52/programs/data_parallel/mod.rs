@@ -18,6 +18,7 @@ mod program_tests;
 mod tests;
 
 use contract::{IterwiseUnifiedModel, KvHostOffload, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
+use model_shared::cuda_graphs::PADDING_PRICED_AS_ROUTED;
 use model_shared::expert_exchange::ExpertExchange;
 use crate::config::{Glm52ModelCfg, Glm52MtpMode};
 use crate::programs::data_parallel::rules::{
@@ -223,7 +224,9 @@ impl Glm52DataParallel {
         let (gathered, gathered_weights, gathered_ids) = op::moe_ep_quantized_all_gather("moe.dispatch", &quantized, &weights, &ids, &self.group);
         // EP ranks are ordered by load; each is priced on all the gathered rows.
         let partial = dsl::per_rank(self.rank_count(), |rank| {
-            op::gathered_fused_moe("moe.routed_experts", gathered, DType::Bf16, NVFP4_GROUP, &[gathered_weights, gathered_ids], moe.experts[rank as usize], &moe.routing, rank, None)
+            let output = op::gathered_fused_moe("moe.routed_experts", gathered, DType::Bf16, NVFP4_GROUP, &[gathered_weights, gathered_ids], moe.experts[rank as usize], &moe.routing, rank, None);
+            dsl::approximate_last_call(PADDING_PRICED_AS_ROUTED);
+            output
         });
         let routed = op::moe_ep_reduce_scatter("moe.combine", &partial, RowCountSource::PaddedTokens, &self.group);
         dsl::wait(shared_done);

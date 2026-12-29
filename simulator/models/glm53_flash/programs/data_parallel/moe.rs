@@ -19,6 +19,7 @@ use common::Fabric;
 use kernel::bridge::DType;
 use kernel::expert_placement::SlotPlacement;
 use kernel::Dim;
+use model_shared::cuda_graphs::PADDING_PRICED_AS_ROUTED;
 use language::batch::{BatchPredicate, RowCountSource};
 use language::dsl::{self, Stash, Tensor};
 use op::{self, ExpertGroup, ExpertParallelGroup, ExpertRouting, ExpertWeights, FusedSharedExperts, MegaMoeRankInputs};
@@ -223,8 +224,10 @@ impl ExpertParallelMoeBlock {
             if self.path.input_copy && self.precision == WeightPrecision::Fp8Block {
                 op::transpose_block_scale(SCALE_TRANSPOSE_CALL, gathered, group_size);
             }
-            op::gathered_fused_moe(&format!("moe.routed_rank{rank}.fused_moe"), gathered, activation_dtype, group_size,
-                &gathered_routing, self.experts[rank as usize], &self.routing, rank, None)
+            let output = op::gathered_fused_moe(&format!("moe.routed_rank{rank}.fused_moe"), gathered, activation_dtype, group_size,
+                &gathered_routing, self.experts[rank as usize], &self.routing, rank, None);
+            dsl::approximate_last_call(PADDING_PRICED_AS_ROUTED);
+            output
         });
         let routed_outputs = op::moe_ep_reduce_scatter("moe.combine_reduce_scatter", &partial_outputs, RowCountSource::PaddedTokens, &self.group);
         dsl::wait(shared_done);

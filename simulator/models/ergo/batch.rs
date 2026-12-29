@@ -6,7 +6,8 @@
 //! whole iteration
 //! ├─ rank_batches[g]      projection group g (an attention DP group): Tokens are real rows, PaddedTokens the padded rows
 //! │  └─ DECODE_*          the group's decode requests split over three launches by the balancing rule (global attention layers)
-//! └─ EXPERT_RANK          the batch the MoE sees: equal rows on every EP rank, padded to the busiest group
+//! └─ EXPERT_RANK          the batch the MoE sees, equal on every EP rank: PaddedTokens of the busiest group enter, Tokens go to experts
+//!                         (vLLM marks padding rows `is_padding`, and the router gives them expert id -1)
 //! ```
 
 use contract::{SpeculativeArchInput, UnifiedArchInput, split_short_appends};
@@ -93,9 +94,10 @@ impl BatchRules {
         }).collect();
         let (mode, padded_rows) = self.parallel.graphs.data_parallel_step(&query_lens, verify_width);
         let busiest = padded_rows.iter().copied().max().unwrap_or(0);
+        let busiest_routed = groups.iter().map(|group| group.token_count).max().unwrap_or(0);
         let groups = groups.into_iter().zip(padded_rows).map(|(group, rows)| self.group(group, rows, mode)).collect();
-        let expert_rows = busiest.div_ceil(u32::from(self.parallel.tp_size));
-        let expert_rank = IterationBatch { token_count: expert_rows, padded_token_count: expert_rows, ..IterationBatch::default() };
+        let per_rank = |rows: u32| rows.div_ceil(u32::from(self.parallel.tp_size));
+        let expert_rank = IterationBatch { token_count: per_rank(busiest_routed), padded_token_count: per_rank(busiest), ..IterationBatch::default() };
         Ok(IterationBatch::from_rank_batches(groups).with_named_batch(EXPERT_RANK, expert_rank))
     }
 

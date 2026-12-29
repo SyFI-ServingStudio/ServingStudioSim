@@ -5,6 +5,13 @@
 //! (`decode_cudagraph_capture_request_sizes`); any other step takes one by its token count (`prefill_cudagraph_capture_token_sizes`).
 //! One list cannot say both: 7 requests of 9 rows run as 8 requests, 72 rows, even if there is a 64-token graph.
 
+use language::dsl::Approximation;
+
+/// Marks the routed experts of a program whose kernel is only measured with every row routed. vLLM gives a graph's padding rows expert id
+/// -1 (`router/base_router.py`, `get_moe_padding_mask`), and the expert kernels skip them.
+pub const PADDING_PRICED_AS_ROUTED: Approximation = Approximation::PriceOnly(
+    "a graph's padding rows are priced as if they went to experts; the engine routes them nowhere, so a step that does not fill its graph is priced too high");
+
 /// How vLLM's MRV2 runner launches a step (`v1/worker/gpu/cudagraph_utils.py`
 /// `CudaGraphManager.dispatch`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

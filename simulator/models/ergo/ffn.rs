@@ -109,7 +109,8 @@ impl MegaMoeBlock {
         dsl::approximate_last_call(Approximation::PriceOnly("the logits are fp32; the top-k is only measured on bf16"));
         // The shared expert reads the unquantized copy.
         let quantized = op::approximate_dtype("moe_input_mxfp8", stream.hidden, DType::Mxfp8E4m3, Approximation::PriceOnly("the quantization to MXFP8 is not priced"));
-        let output = op::mega_moe_relu2_postnorm("mega_moe", quantized, stream.hidden, selected, self.experts_weight, self.output_norm, &self.shared, &self.experts);
+        let output = op::mega_moe_relu2_postnorm("mega_moe", quantized, stream.hidden, selected, self.experts_weight, self.output_norm,
+            RowCountSource::Tokens, &self.shared, &self.experts);
         self.norm.forward("post_ffn_norm", GroupStream { hidden: output, ..stream })
     }
 }

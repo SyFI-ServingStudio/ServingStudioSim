@@ -2,6 +2,7 @@
 
 use kernel::bridge::DType;
 use kernel::Dim;
+use model_shared::cuda_graphs::PADDING_PRICED_AS_ROUTED;
 use language::batch::{BatchPredicate, RowCountSource};
 use language::dsl::{self, Tensor};
 use language::math::BlockScaleLayout;
@@ -34,7 +35,9 @@ impl RoutedExpertsBlock {
             WeightPrecision::Nvfp4 => (op::nvfp4_quant(&format!("{name_prefix}.input_quant"), hidden, 16, "linear_e4m3"), 16),
             WeightPrecision::Bf16 => panic!("GLM-5.3-Flash's routed experts are FP8 block or NVFP4"),
         };
-        op::fused_moe(&format!("{name_prefix}.fused_moe"), hidden, quantized, group_size, router_logits, self.weights, routing, self.rank_by_load)
+        let output = op::fused_moe(&format!("{name_prefix}.fused_moe"), hidden, quantized, group_size, router_logits, self.weights, routing, self.rank_by_load);
+        dsl::approximate_last_call(PADDING_PRICED_AS_ROUTED);
+        output
     }
 }
 

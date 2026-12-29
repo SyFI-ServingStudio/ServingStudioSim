@@ -121,16 +121,19 @@ fn pp8_layer_split_and_kv_layout() {
 }
 
 /// The engine keys decode graphs by requests and the others by tokens (7fd7b0f93, `CudaGraphManager.dispatch`): 7 requests of 9 rows run
-/// as 8, not in the 64-token graph. The experts see the padded rows, an eighth per rank.
+/// as 8, not in the 64-token graph, and attention runs all 8. An eighth of the padded rows enters the MoE of each rank; only the real rows go to
+/// experts.
 #[test]
 fn a_decode_step_pads_its_requests_and_a_mixed_one_its_tokens() {
     let graphs = CudaGraphs::from_split_sizes(&[64, 80, 1024], &[6, 8], 9);
     let rules = BatchRules { parallel: ErgoParallel { graphs, ..parallel(8, 1, 8) }, draft_window: 0 };
     let rows = |prefills, decodes| {
         let batch = rules.speculative(&step(prefills, decodes)).unwrap();
-        (batch.step(BatchStep::Rank(0)).padded_token_count, batch.step(BatchStep::Named(batch::EXPERT_RANK)).token_count)
+        let expert_rank = batch.step(BatchStep::Named(batch::EXPERT_RANK));
+        let attention_requests = batch.step(BatchStep::Rank(0)).step(BatchStep::Named(batch::DECODE_MAIN)).decode_requests.len();
+        (batch.step(BatchStep::Rank(0)).padded_token_count, attention_requests, expert_rank.padded_token_count, expert_rank.token_count)
     };
-    assert_eq!(rows(vec![], vec![500; 7]), (72, 9));
-    assert_eq!(rows(vec![(0, 10)], vec![500; 7]), (80, 10));
-    assert_eq!(rows(vec![(0, 1100)], vec![]), (1100, 138));
+    assert_eq!(rows(vec![], vec![500; 7]), (72, 8, 9, 8));
+    assert_eq!(rows(vec![(0, 10)], vec![500; 7]), (80, 7, 10, 10));
+    assert_eq!(rows(vec![(0, 1100)], vec![]), (1100, 0, 138, 138));
 }
