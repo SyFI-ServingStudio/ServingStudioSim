@@ -16,14 +16,21 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use arrow_array::RecordBatch;
 use common::WorkerId;
 
 use crate::log::parquet_writer::StreamingParquetWriter;
+use crate::log::schemas::ALL_STREAMS;
+use crate::sim::RunSummary;
 
 /// The streams of this process that failed: parquet path and error.
 static FAILURES: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+/// `raw/<this>/` holds each worker's cost manifest.
+pub(crate) const COST_MANIFEST_DIR: &str = "cost_manifest";
+/// What the name of every per-worker file starts with.
+const WORKER_FILE_PREFIX: &str = "worker_";
 
 /// Rows a [`RowStream`] buffers before it hands them to its writer thread.
 pub(crate) const ROWS_PER_CHUNK: usize = 8_192;
@@ -122,11 +129,8 @@ impl<C> BackgroundWriter<C> {
         if let Err(error) = written {
             let mut error = format!("{error:#}");
             // The partial file has no footer, or holds only some of the rows.
-            if let Err(e) = remove_if_present(&self.parquet_path, |path| std::fs::remove_file(path))
-            {
-                error.push_str(&format!(
-                    " (and the partial file could not be removed: {e})"
-                ));
+            if let Err(e) = remove_file_if_present(&self.parquet_path) {
+                error.push_str(&format!(" (and the partial file stays: {e:#})"));
             }
             tracing::error!("log {} failed: {error}", self.parquet_path.display());
             FAILURES
@@ -208,42 +212,72 @@ pub(crate) fn worker_stem(pool_tag: &str, worker_id: WorkerId) -> String {
         !pool_tag.contains(['/', '\\']),
         "pool_tag must be path-segment safe"
     );
-    format!("worker_{}_{}", pool_tag, worker_id.0)
+    format!("{WORKER_FILE_PREFIX}{}_{}", pool_tag, worker_id.0)
 }
 
-fn remove_if_present(
-    path: &Path,
-    remove: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    match remove(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
-}
-
-/// Remove the logs an earlier run left in `log_dir`: every parquet under `raw/`
-/// and the cost manifests. A run calls it before it opens a stream; otherwise the
-/// files of a worker or stream it does not have would be read as its own.
-pub fn clear_logs(log_dir: &Path) -> Result<()> {
+/// Remove what an earlier run left in `log_dir`: its summary, each stream's
+/// parquet or per-worker parquets, and the cost manifests. A run calls it before
+/// it opens a stream; otherwise the files of a worker or stream it does not have
+/// would be read as its own. Any other file stays. A linked directory is refused
+/// before anything is removed, since what it holds may belong to something else.
+pub fn clear_previous_run(log_dir: &Path) -> Result<()> {
     let raw = log_dir.join("raw");
-    remove_if_present(&raw.join("cost_manifest"), |path| {
-        std::fs::remove_dir_all(path)
-    })?;
-    let mut dirs = vec![raw];
-    while let Some(dir) = dirs.pop() {
-        if !dir.is_dir() {
-            continue;
+    // The summary says the logs are complete, so it goes before them.
+    let mut files = vec![RunSummary::path(log_dir)];
+    if is_own_dir(&raw)? {
+        for stream in ALL_STREAMS {
+            files.push(raw.join(format!("{stream}.parquet")));
+            files.extend(worker_files(&raw.join(stream), "parquet")?);
         }
-        for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else if path.extension().is_some_and(|e| e == "parquet") {
-                std::fs::remove_file(path)?;
-            }
+        files.extend(worker_files(&raw.join(COST_MANIFEST_DIR), "json")?);
+    }
+    files
+        .iter()
+        .try_for_each(|path| remove_file_if_present(path))
+}
+
+/// The `worker_*.<extension>` files of `dir`; none if it does not exist.
+fn worker_files(dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    if !is_own_dir(dir)? {
+        return Ok(files);
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let of_a_worker = path
+            .file_stem()
+            .is_some_and(|stem| stem.to_string_lossy().starts_with(WORKER_FILE_PREFIX));
+        if of_a_worker && path.extension().is_some_and(|e| e == extension) {
+            files.push(path);
         }
     }
-    Ok(())
+    Ok(files)
+}
+
+/// Whether `path` is a directory; an error if it is a link.
+fn is_own_dir(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| path.display().to_string()),
+        Ok(meta) => {
+            ensure!(
+                !meta.is_symlink(),
+                "{} is a link: an earlier run's logs in it are not cleared; use another log_dir",
+                path.display()
+            );
+            Ok(meta.is_dir())
+        }
+    }
+}
+
+/// Remove the file (or link) at `path`. A directory there stays.
+fn remove_file_if_present(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        _ => {}
+    }
+    std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))
 }
 
 /// The log streams of the run in `log_dir` that failed, as
@@ -334,26 +368,69 @@ mod tests {
         assert!(take_log_failures(dir.path()).is_empty());
     }
 
+    fn write(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"stale").unwrap();
+        path
+    }
+
     #[test]
     fn clearing_removes_logs_and_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
-        clear_logs(dir.path()).unwrap();
-        let write = |name: &str| {
-            let path = dir.path().join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, b"stale").unwrap();
-            path
-        };
+        clear_previous_run(dir.path()).unwrap();
         let logs = [
+            "summary.json",
             "raw/request_slo.parquet",
             "raw/cost_log/worker_main_7.parquet",
             "raw/cost_manifest/worker_main_7.json",
         ]
-        .map(write);
-        let kept = ["raw/params.json", "raw/command.txt", "table.parquet"].map(write);
+        .map(|name| write(dir.path(), name));
+        let kept = [
+            "table.parquet",
+            "raw/params.json",
+            "raw/table.parquet",
+            "raw/cost_log/table.parquet",
+            "raw/cost_manifest/table.json",
+            "raw/other/worker_main_7.parquet",
+        ]
+        .map(|name| write(dir.path(), name));
 
-        clear_logs(dir.path()).unwrap();
+        clear_previous_run(dir.path()).unwrap();
         assert!(logs.iter().all(|path| !path.exists()));
         assert!(kept.iter().all(|path| path.exists()));
+    }
+
+    #[test]
+    fn clearing_never_follows_a_link() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let outside = [
+            "request_slo.parquet",
+            "cost_log/worker_main_7.parquet",
+            "cost_manifest/worker_main_7.json",
+        ]
+        .map(|name| write(elsewhere.path(), name));
+        let link = |to: &Path, at: PathBuf| {
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(to, at).unwrap();
+        };
+
+        for name in ["raw", "raw/cost_log", "raw/cost_manifest"] {
+            let dir = tempfile::tempdir().unwrap();
+            let to = elsewhere
+                .path()
+                .join(name.trim_start_matches("raw").trim_start_matches('/'));
+            link(&to, dir.path().join(name));
+            let summary = write(dir.path(), "summary.json");
+            let error = clear_previous_run(dir.path()).unwrap_err().to_string();
+            assert!(error.contains("is a link"), "{error}");
+            assert!(summary.exists());
+        }
+        // A linked file is only unlinked.
+        let dir = tempfile::tempdir().unwrap();
+        link(&outside[0], dir.path().join("raw/request_slo.parquet"));
+        clear_previous_run(dir.path()).unwrap();
+        assert!(!dir.path().join("raw/request_slo.parquet").exists());
+        assert!(outside.iter().all(|path| path.exists()));
     }
 }

@@ -36,4 +36,4 @@ pub use schemas::{
     ALL_STREAMS,
 };
 pub use session::LoggerSession;
-pub use stream::{clear_logs, take_log_failures};
+pub use stream::{clear_previous_run, take_log_failures};

@@ -45,9 +45,10 @@ A failed write never stops the sim, but a run can't succeed with incomplete logs
 the stream deletes its partial parquet and keeps the error in memory;
 `main` and timing-predict close every stream, ask for the errors
 (`take_log_failures`) and exit with them. A run publishes `summary.json` only after
-that check. Before it opens a stream it deletes the logs an earlier run left in that
-`log_dir` (`clear_logs`); a `log_dir` that cannot be written panics when a stream
-opens.
+that check. Before a run opens a stream it deletes the summary and logs an earlier
+run left in that `log_dir` (`clear_previous_run`): only the files the streams write,
+and never through a linked directory, which is an error. A `log_dir` that cannot be
+written panics when a stream opens.
 
 ## Directory map
 
