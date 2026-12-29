@@ -39,15 +39,6 @@ try:
     import triton
     import triton.language as tl
 
-    # One tile for every size. No engine launches this kernel, so there is no
-    # production choice to follow, and autotune's own choice differs between
-    # processes: on B200, 3.25 MiB copied took 2.79 or 3.53 us by the tile picked.
-    # Of 512 to 8192 bytes, this one is the fastest for equal input and output
-    # from 3 MiB up, and within 20% of the fastest at every other shape tried
-    # (128 KiB to 2 GiB out, 0 to 8 times that in).
-    _BLOCK_SIZE = 8192
-    _NUM_WARPS = 8
-
     @triton.jit
     def _elementwise_fan_kernel(
         input_ptr,
@@ -115,6 +106,22 @@ except ImportError as exc:  # pragma: no cover - exercised only without triton
     _TRITON_IMPORT_ERROR = exc
 
 
+def _tile(fan_in: int) -> tuple[int, int]:
+    """Output bytes and warps of a program, by its inputs per output byte.
+
+    No engine launches this kernel, so there is no production choice to follow,
+    and autotune's own choice differs between processes: on B200, 3.25 MiB copied
+    took 2.79 or 3.53 us by the tile picked. The more inputs, the more bytes a
+    program reads one after another, so the smaller its share of the output; the
+    size of the buffers does not matter, and a curve over sizes runs one tile.
+    Of tiles of 256 to 8192 bytes, on B200, for 1 to 32 inputs and outputs of
+    8 KiB to 256 MiB, this one is at most 18% slower than the fastest.
+    """
+    if fan_in <= 3:
+        return 4096, 8
+    return (1024, 4) if fan_in <= 8 else (512, 4)
+
+
 def _fan_in(input_size_bytes: int, output_size_bytes: int) -> int:
     """Output-sized chunks the input spans; the last may be partial."""
     return -(-input_size_bytes // output_size_bytes)
@@ -147,14 +154,15 @@ class ElementwiseLaunch:
     def run(self) -> None:
         output_size_bytes = self.output_size_bytes
 
-        grid = (triton.cdiv(output_size_bytes, _BLOCK_SIZE),)
+        block_size, num_warps = _tile(self.fan_in)
+        grid = (triton.cdiv(output_size_bytes, block_size),)
         if self.fan_in == 0:
             _elementwise_zero_kernel[grid](
                 self.output_tensor,
                 OUTPUT_SIZE=output_size_bytes,
                 USE_INT64=self.use_int64,
-                BLOCK_SIZE=_BLOCK_SIZE,
-                num_warps=_NUM_WARPS,
+                BLOCK_SIZE=block_size,
+                num_warps=num_warps,
             )
         else:
             _elementwise_fan_kernel[grid](
@@ -164,8 +172,8 @@ class ElementwiseLaunch:
                 OUTPUT_SIZE=output_size_bytes,
                 FAN_IN=self.fan_in,
                 USE_INT64=self.use_int64,
-                BLOCK_SIZE=_BLOCK_SIZE,
-                num_warps=_NUM_WARPS,
+                BLOCK_SIZE=block_size,
+                num_warps=num_warps,
             )
 
 

@@ -82,9 +82,10 @@ DOC = KernelDoc(
         "integer cast for a wider output.",
         "When the ratio is not whole, the last Triton input ends part-way through "
         "the output: the leading output bytes sum one more input than the rest.",
-        "The Triton kernel runs one block size, 8 KiB, at every shape. No engine "
-        "launches this kernel, so the choice follows no production setting; at the "
-        "15 shapes tried on B200 it is at most 20% slower than the best block size.",
+        "The Triton kernel's block size follows the fan-in alone: 4 KiB up to 3 "
+        "inputs, 1 KiB up to 8, 512 bytes beyond. No engine launches this kernel, so "
+        "the choice follows no production setting; on B200 it is at most 18% slower "
+        "than the best block size at the shapes tried.",
     ),
     # No backend uses a separate PyTorch reference implementation.
     reference=None,
