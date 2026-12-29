@@ -77,7 +77,12 @@ DOC = KernelDoc(
     ),
     caveats=(
         "Selected positions follow index_distribution within each row's causal "
-        "range; they are not recorded indexer selections.",
+        "range; they are not recorded indexer selections. Those spread wider than "
+        "recent_contiguous, which changes GB/s but not the time while the rows a launch "
+        "reads fit L2: on B200 fully scattered rows took within 4% of it over 262,144 "
+        "different cache rows, and 1.7 to 1.9 times as long over 524,288. Recorded "
+        "selections of one model at 65,000 to 230,000 tokens of context named 24,000 "
+        "to 60,000 different rows for 512 to 2,048 queries and up to 117,000 for 8,192 (medians).",
         "flashinfer_trtllm_fp8's output check covers shape and finiteness only. "
         "vllm_flashmla_upconvert_bf16 checks sampled workspace rows against a Torch"
         " dequantization and sampled query rows against Torch softmax attention.",
