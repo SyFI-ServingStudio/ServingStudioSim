@@ -197,11 +197,10 @@ pub trait KernelSpec: 'static {
 
     /// Grid cells (row-major, aligned with `enumerate`) that are physically
     /// infeasible. Their profiled sample is forced non-finite at build so a
-    /// multilinear cache drops them and renormalizes over feasible corners,
-    /// instead of caching a fabricated value for a shape that can't occur.
-    /// Default: all feasible (empty mask). Used by re-axis variants whose
-    /// rectangular cache grid covers a non-rectangular feasible region (e.g. the
-    /// `(A,B)` attn variant's `A < B/2` corner).
+    /// multilinear cache leaves them out (one corner of four: the plane of the other
+    /// three) instead of caching a fabricated value for a shape that can't occur.
+    /// Default: all feasible (empty mask). Used where the rectangular grid covers
+    /// a non-rectangular feasible region (`num_queries <= num_keys`).
     fn infeasible_mask(_config: &Self::Config, _grid: &SweepGrid) -> Vec<bool> {
         Vec::new()
     }
@@ -836,7 +835,7 @@ impl KernelCaches {
                 );
             }
             // Reassemble the row-major sample grid: a non-finite placeholder at
-            // each skipped cell (so `Cache2DLinear` drops + renormalizes),
+            // each skipped cell (which the cache leaves out),
             // profiled samples filling the others in order.
             let samples: Vec<KernelMetrics> = if skipped.is_empty() {
                 profiled

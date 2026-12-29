@@ -30,10 +30,10 @@ pub enum LookupKind {
     /// Off the grid, answered with a value carried past the data (a line, a
     /// slope, a held bandwidth or a launch split).
     Extrapolate,
-    /// Inside the grid, but a bracketing cell was masked or dropped: a
-    /// renormalized blend of the surviving neighbours.
+    /// Inside the grid, but a bracketing cell was masked or dropped: read past
+    /// the plane of the surviving neighbours, or their average.
     MaskedCell,
-    /// No backend had data: priced at zero.
+    /// No backend had data: a placeholder zero, which ends a run.
     NoCoverage,
     /// The selected backend's code cannot run the grid cells around the input
     /// (`KernelSpec::backend_runs`), and no backend that can reached it: an
