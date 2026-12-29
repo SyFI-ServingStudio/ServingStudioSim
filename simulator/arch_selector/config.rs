@@ -7,18 +7,11 @@
 //! consumes them), so every arch variant flattens [`ModelSpec`]. arch and worker
 //! are symmetric sibling providers (not nested).
 //!
-//! Iter-wise Llama selectors, three Qwen3-MoE execution graphs (native BF16,
-//! native FP8, vLLM-aligned FP8), and two GLM-5.2 DSA/MoE graphs (native and
-//! vLLM-aligned) build today. Each has a distinct selector and L4
-//! implementation; precision/backend selection is therefore not hidden behind an
-//! in-arch recipe branch, and a `_vllm_` variant differs from its sibling only in
-//! how finely it cuts the same work into leaves, so a measured nsys timeline can
-//! be reconciled leaf by leaf. They pair with the same `hp_unified` worker as the
-//! DP-attn dense variant (one KV partition state per attn-DP shard).
+//! Each tag is one program: precision, parallel layout and the engine whose
+//! launches it follows are in the tag, not behind a branch in a shared arch.
 //!
-//! NOTE (serde): `#[serde(deny_unknown_fields)]` is silently ignored on
-//! internally-tagged enum variants, so a typo inside an arch payload is NOT
-//! caught here — the launcher's schema walk is the authoritative typo guard.
+//! Serde ignores `deny_unknown_fields` on internally tagged variants, so
+//! [`check_params`] refuses a param the arch does not have.
 //!
 //! Launcher schema is *derived*: `#[derive(ParamStruct)]` on [`ModelSpec`] emits
 //! its `PARAMS` (the model fields every arch tag carries), and
@@ -41,12 +34,16 @@ use crate::models::{
     qwen4_exp,
 };
 
-/// Refuse an arch that leaves out a param its schema requires, and say what may be written there. Serde alone names the
-/// field and not its choices.
-fn check_required(schema: &[(&str, &[ParamDef])], arch: &Value) -> Result<(), String> {
+/// Refuse an arch that has a param its schema does not, or leaves out one it requires, and say what may be written there. Serde
+/// ignores the first, and alone names the field of the second and not its choices.
+fn check_params(schema: &[(&str, &[ParamDef])], arch: &Value) -> Result<(), String> {
     let Some((tag, params)) = schema.iter().find(|(tag, _)| arch["type"] == *tag) else {
         return Ok(());
     };
+    let known = |name: &str| name == "type" || ModelSpec::PARAMS.iter().chain(*params).any(|param| param.name == name);
+    if let Some(unknown) = arch.as_object().into_iter().flat_map(|arch| arch.keys()).find(|name| !known(name)) {
+        return Err(format!("arch `{tag}` has no param `{unknown}`"));
+    }
     for param in params.iter().filter(|param| param.is_required() && arch[param.name].is_null()) {
         let choices = if param.choices.is_empty() { String::new() } else { format!(", one of {}", param.choices.join(", ")) };
         return Err(format!("arch `{tag}` requires `{}`{choices}. {}", param.name, param.description));
@@ -54,13 +51,13 @@ fn check_required(schema: &[(&str, &[ParamDef])], arch: &Value) -> Result<(), St
     Ok(())
 }
 
-/// Parse a selector whose derive is `remote = "Self"`: [`check_required`] first.
+/// Parse a selector whose derive is `remote = "Self"`: [`check_params`] first.
 macro_rules! deserialize_checked {
     ($($selector:ty),*) => {$(
         impl<'de> Deserialize<'de> for $selector {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
                 let arch = Value::deserialize(deserializer)?;
-                check_required(Self::SCHEMA, &arch).map_err(D::Error::custom)?;
+                check_params(Self::SCHEMA, &arch).map_err(D::Error::custom)?;
                 Self::deserialize(arch).map_err(D::Error::custom)
             }
         }
@@ -469,6 +466,14 @@ mod iter_tests {
             assert!(missing.starts_with(&expected) && missing.len() > expected.len(), "{missing}");
             assert_eq!(null, missing);
         }
+    }
+
+    #[test]
+    fn a_param_the_arch_does_not_have_is_refused() {
+        let error = parse_glm52(r#","routing":"uniform","ep_sizes":8"#).unwrap_err().to_string();
+        assert_eq!(error, "arch `glm52_vllm_dsa_moe` has no param `ep_sizes`");
+        let error = serde_json::from_str::<AttnArchSel>(r#"{"type":"qwen3_attn_tp","model_config":"unread","fp8":false,"routing":"uniform"}"#).unwrap_err().to_string();
+        assert_eq!(error, "arch `qwen3_attn_tp` has no param `routing`");
     }
 
     #[test]

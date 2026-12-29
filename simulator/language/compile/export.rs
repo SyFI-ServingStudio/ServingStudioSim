@@ -140,7 +140,8 @@ pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, 
     }))
 }
 
-/// A slot that runs: backend and arguments of each launch, and the prediction. `backend` is the one all launches share, or null. The time
+/// A slot that runs: backend and arguments of each launch, and the prediction. A launch without a prediction gets its first candidate
+/// backend. `backend` is the one all launches share, or null. The time
 /// comes from `priced`; it is null when no row covers a launch, and when the simulation prices the slot by a rule (`price_rule`) that the
 /// launches do not add up to.
 fn launches_of(index: usize, kind: &str, config: &Value, launches: &SlotLaunches, durations: &MixedDurations, priced: &MixedDurations) -> Result<Value, String> {
