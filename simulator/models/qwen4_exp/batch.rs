@@ -60,13 +60,11 @@ pub const VERIFY_REQUESTS: RowCountSource = RowCountSource::Named("verify_reques
 pub const UNFUSED_VERIFY_REQUESTS: RowCountSource = RowCountSource::Named("unfused_verify_requests");
 pub const VERIFY_ROWS: RowCountSource = RowCountSource::Named("verify_rows");
 pub const PREFILL_REQUESTS: RowCountSource = RowCountSource::Named("prefill_requests");
-/// Boundaries of the packed sequences: requests + 1.
-pub const PREFILL_BOUNDARIES: RowCountSource = RowCountSource::Named("prefill_boundaries");
 pub const PREFILL_ROWS: RowCountSource = RowCountSource::Named("prefill_rows");
 /// Row counts the batches built here give (some only the named batch they are counted on).
 pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
     EAGER_ROWS, LAUNCHED_DECODES, STREAM_ROWS, LOGITS_ROWS, NGRAM_REQUESTS, VERIFY_REQUESTS, UNFUSED_VERIFY_REQUESTS, VERIFY_ROWS,
-    PREFILL_REQUESTS, PREFILL_BOUNDARIES, PREFILL_ROWS,
+    PREFILL_REQUESTS, PREFILL_ROWS,
 ];
 
 const FUSED_VERIFY: &str = "fused_verify";
@@ -264,7 +262,6 @@ impl BatchRules {
             .with_row_count("unfused_verify_requests", if unfused { verify.requests } else { 0 })
             .with_row_count("verify_rows", verify.rows)
             .with_row_count("prefill_requests", prefill_requests)
-            .with_row_count("prefill_boundaries", prefill_requests + 1)
             .with_row_count("prefill_rows", prefill_rows)
             .with_flag(FUSED_VERIFY, fused)
             .with_flag(UNFUSED_VERIFY, unfused)

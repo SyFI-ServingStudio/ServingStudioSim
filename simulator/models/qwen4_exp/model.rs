@@ -7,9 +7,9 @@ use crate::config::{Qwen4ExpDemand, Qwen4ExpVllmParallel, kv_cache_layout};
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{
-    BlockSparseGqaPrefillSpec, DsaTopkPrefillSpec, ElementwiseSpec, EmbeddingRowGatherSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec,
-    GdnChunkDeltaRuleSpec, GdnGatedRmsNormSpec, GdnPrefillPostConvSpec, GdnRecurrentDecodeGatedNormSpec, GdnRecurrentDecodeSpec, GroupedRmsNormSpec, HcCombineNormSpec,
-    HcCombineSpec, HcGateMixSpec, IndexedRowCopySpec, Nvfp4FusedMoeSpec, Nvfp4QuantSpec, PleGateSpec, PleNgramIdsSpec, PleShortConvSpec, RmsNormSpec, ScaledSiluSpec,
+    BlockSparseGqaPrefillSpec, DsaTopkPrefillSpec, ElementwiseSpec, EmbeddingRowGatherSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec,
+    GdnChunkDeltaRuleSpec, GdnGatedRmsNormSpec, GdnPrefillConvPrepSpec, GdnRecurrentDecodeGatedNormSpec, GdnRecurrentDecodeSpec, GroupedRmsNormSpec, HcCombineNormSpec,
+    HcCombineSpec, HcDownSiluSpec, HcUpGateMixSpec, IndexedRowCopySpec, Nvfp4FusedMoeSpec, Nvfp4QuantSpec, PleGateSpec, PleNgramIdsSpec, PleShortConvSpec, RmsNormSpec, ScaledSiluSpec,
     SiluAndMulSpec, SingleGemmSpec, SparseAttentionPrepareSpec, SparseGqaPagedAttentionSpec, SparseIndexerLogitsDecodeSpec, SparseIndexerLogitsPrefillSpec,
     SparseIndexerTopkSpec,
 };
@@ -41,16 +41,16 @@ fn backend_defaults(model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmParallel) -
         .kind::<RmsNormSpec>(&["vllm_gemma_native"])
         .kind::<HcCombineNormSpec>(TRITON)
         .kind::<HcCombineSpec>(TRITON)
-        .kind::<HcGateMixSpec>(TRITON)
+        .kind::<HcDownSiluSpec>(&["vllm_auto"])
+        .kind::<HcUpGateMixSpec>(&["vllm_auto"])
         .kind::<GroupedRmsNormSpec>(TRITON)
         .kind::<ScaledSiluSpec>(TRITON)
         .kind::<EmbeddingRowGatherSpec>(&["torch"])
         .kind::<PleNgramIdsSpec>(TRITON)
         .kind::<PleGateSpec>(TRITON)
         .kind::<PleShortConvSpec>(TRITON)
-        .kind::<GdnCausalConvPrefillSpec>(TRITON)
-        .kind::<GdnPrefillPostConvSpec>(TRITON)
-        .kind::<GdnChunkDeltaRuleSpec>(&["flashinfer"])
+        .kind::<GdnPrefillConvPrepSpec>(CUDA)
+        .kind::<GdnChunkDeltaRuleSpec>(&["flashinfer_state_pool"])
         .kind::<GdnCausalConvDecodeSpec>(TRITON)
         .kind::<GdnRecurrentDecodeSpec>(&["vllm_triton_sigmoid_gating"])
         .kind::<GdnRecurrentDecodeGatedNormSpec>(CUDA)
@@ -70,9 +70,9 @@ fn backend_defaults(model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmParallel) -
         .kind_with_dtype::<Nvfp4FusedMoeSpec>(DType::Fp8E4m3, &["flashinfer_trtllm_fp8_block_sm100"])
         .kind::<ElementwiseSpec>(EAGER_TORCH);
     // Copies from a non-contiguous source.
-    let mut strided_copies = vec!["hidden_repeat", "moe.shared.gate_mul", "moe.scale_transpose"];
+    let mut strided_copies = vec!["hidden_repeat", "moe.scale_transpose"];
     if model.mixers.contains(&Qwen4ExpMixer::Gdn) {
-        strided_copies.extend(["gdn.ba_contiguous.beta", "gdn.ba_contiguous.gate", "gdn.verify.query_copy", "gdn.verify.key_copy", "gdn.verify.value_copy", "gdn.output_gate_copy"]);
+        strided_copies.extend(["gdn.verify.query_copy", "gdn.verify.key_copy", "gdn.verify.value_copy", "gdn.verify.beta_copy", "gdn.verify.gate_copy"]);
         defaults = defaults.call("gdn.verify.qkv_cat", &["torch_cat_vllm"]);
     }
     for call in strided_copies {
@@ -197,8 +197,8 @@ impl<'a> Qwen4Exp<'a> {
             residual = ngram_embedding.add_to(residual, token_ids);
         }
         let residual = layer.attention_input.around(residual, |input| match &layer.mixer {
-            Mixer::Gdn(gdn) => dsl::on_batch(GDN, || gdn.forward(input)),
-            Mixer::Qsa(attention) => attention.forward(input, self.draft_tokens + 1),
+            Mixer::Gdn(gdn) => dsl::on_batch(GDN, || gdn.forward(input)).into(),
+            Mixer::Qsa(attention) => attention.forward(input, self.draft_tokens + 1).into(),
         });
         layer.mlp_input.around(residual, |input| layer.moe.forward(input, &self.demand.body))
     }
@@ -248,9 +248,9 @@ impl<'a> Qwen4Exp<'a> {
         let projected = op::gemm("mtp.streams_proj", per_stream, mtp.streams_proj.transposed(), GemmOutput::New);
         let streams = op::reshape("mtp.streams", projected, streams_shape);
         // The embedding is added to every stream with factor 1.
-        let residual = ResidualStreams { streams, pending: Some(PendingCombine { sublayer_output: embedded, injection: None }) };
+        let residual = ResidualStreams { streams, pending: Some(PendingCombine { sublayer_output: embedded.into(), injection: None }) };
         let (residual, merged) = dsl::call_prefix("mtp", || {
-            let residual = mtp.attention_input.around(residual, |input| mtp.attention.forward(input, query_len));
+            let residual = mtp.attention_input.around(residual, |input| mtp.attention.forward(input, query_len).into());
             let residual = mtp.mlp_input.around(residual, |input| mtp.moe.forward(input, demand));
             (residual, mtp.final_mixer.merge(residual))
         });

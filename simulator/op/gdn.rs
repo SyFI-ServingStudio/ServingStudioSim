@@ -1,11 +1,12 @@
 //! The core of Gated DeltaNet → prefill is the composite L2 op `GdnPrefillOp` (three slots: causal conv, rearranging its output, chunk
-//! delta rule); decode's causal conv and single-step recurrence → L1 `gdn_causal_conv_decode`, `gdn_recurrent_decode`; per-head gated
+//! delta rule), or L1 `gdn_prefill_conv_prep` and `gdn_chunk_delta_rule` where the first two are one launch; decode's causal conv and single-step recurrence → L1 `gdn_causal_conv_decode`, `gdn_recurrent_decode`; per-head gated
 //! output norm → `gdn_gated_rms_norm`; for verify, recurrence and output norm in one launch → `gdn_recurrent_decode_gated_norm`; taking
 //! out, zeroing and writing back per-request recurrent state, and selecting and writing back token rows → `indexed_row_copy`.
 
 use kernel::kernels::{
     GdnCausalConvDecodeKernelConfig, GdnCausalConvDecodeKernelInput, GdnCausalConvDecodeSpec, GdnGatedRmsNormKernelConfig, GdnGatedRmsNormKernelInput, GdnGatedRmsNormSpec, GdnRecurrentDecodeKernelConfig, GdnRecurrentDecodeKernelInput, GdnRecurrentDecodeSpec, IndexedRowCopyKernelConfig, IndexedRowCopyKernelInput, IndexedRowCopySpec,
 };
+use kernel::bridge::DType;
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
@@ -14,6 +15,7 @@ use language::math::OpMath;
 use crate::{BuiltOp, OpDescription, OperandNames, OpLaunches, SingleKernelOp};
 use crate::compound::gdn_prefill::{causal_conv_inputs, GdnPrefillOp, GdnPrefillOpConfig, GdnPrefillOpInput};
 use kernel::kernels::{GdnCausalConvPrefillKernelConfig, GdnCausalConvPrefillSpec, GdnChunkDeltaRuleKernelConfig, GdnChunkDeltaRuleKernelInput, GdnChunkDeltaRuleSpec};
+use kernel::kernels::{GdnPrefillConvPrepKernelConfig, GdnPrefillConvPrepKernelInput, GdnPrefillConvPrepSpec};
 use kernel::kernels::{GdnPrefillPostConvKernelConfig, GdnPrefillPostConvKernelInput, GdnPrefillPostConvSpec};
 use kernel::kernels::{
     GdnRecurrentDecodeGatedNormKernelConfig, GdnRecurrentDecodeGatedNormKernelInput, GdnRecurrentDecodeGatedNormSpec,
@@ -112,6 +114,52 @@ pub fn gdn_prefill(name: &str, qkv: Tensor, conv: &ShortConvWeight, beta_gate: T
     };
     let output = NewOutput { name: format!("{name}.output"), shape: vec![qkv_info.shape[0].clone(), Extent::Fixed(heads.value_width())], dtype };
     dsl::record_op(name, Box::new(op_description), vec![qkv, conv.weight, beta_gate, state.conv, state.recurrent], vec![output], vec![state.conv, state.recurrent])[0]
+}
+
+/// Prefill's causal conv and the preparation of its output in one launch, updating the conv history in place. qkv is [rows,
+/// conv_channels]; returns the normalized query, key and value, packed like qkv, and [rows, 2·value_heads] beta and decay in FP32.
+pub fn gdn_prefill_conv_prep(name: &str, qkv: Tensor, conv: &ShortConvWeight, beta_gate: Tensor, conv_state: Tensor, heads: &GdnHeads, kernel_size: Dim) -> (Tensor, Tensor) {
+    let info = dsl::tensor_info(qkv);
+    assert_eq!(info.last_fixed_dimension().get(), heads.conv_channels().get(), "{name}: input width should be 2·key + value");
+    assert_eq!(heads.key_head_dim.get(), heads.value_head_dim.get(), "{name}: the kernel has one head dim");
+    assert_eq!(kernel_size.get(), 4, "{name}: the kernel's filter is 4 wide");
+    conv.check(name, &heads.conv_channels(), &kernel_size);
+    let op_description = GdnPrefillConvPrep {
+        config: GdnPrefillConvPrepKernelConfig {
+            backends: Vec::new(),
+            gpu_name: dsl::gpu_name(),
+            num_qk_heads: heads.key_heads.clone(),
+            num_value_heads: heads.value_heads.clone(),
+            head_dim: heads.key_head_dim.clone(),
+            dtype: info.dtype,
+        },
+    };
+    let outputs = vec![
+        NewOutput { name: format!("{name}.qkv"), shape: info.shape.clone(), dtype: info.dtype },
+        NewOutput { name: format!("{name}.beta_decay"), shape: vec![info.shape[0].clone(), Extent::Fixed(2 * heads.value_heads.clone())], dtype: DType::Fp32 },
+    ];
+    let outputs = dsl::record_op(name, Box::new(op_description), vec![qkv, conv.weight, beta_gate, conv_state], outputs, vec![conv_state]);
+    (outputs[0], outputs[1])
+}
+
+/// Prefill's chunk delta rule over what [`gdn_prefill_conv_prep`] returns, updating the recurrent state in place. Returns [rows,
+/// value_width].
+pub fn gdn_chunk_delta_rule(name: &str, qkv: Tensor, beta_decay: Tensor, recurrent_state: Tensor, heads: &GdnHeads) -> Tensor {
+    let info = dsl::tensor_info(qkv);
+    assert_eq!(info.last_fixed_dimension().get(), heads.conv_channels().get(), "{name}: input width should be 2·key + value");
+    let op_description = GdnChunkDeltaRule {
+        config: GdnChunkDeltaRuleKernelConfig {
+            backends: Vec::new(),
+            gpu_name: dsl::gpu_name(),
+            num_key_heads: heads.key_heads.clone(),
+            num_heads: heads.value_heads.clone(),
+            key_head_dim: heads.key_head_dim.clone(),
+            value_head_dim: heads.value_head_dim.clone(),
+            dtype: info.dtype,
+        },
+    };
+    let output = NewOutput { name: format!("{name}.output"), shape: vec![info.shape[0].clone(), Extent::Fixed(heads.value_width())], dtype: info.dtype };
+    dsl::record_op(name, Box::new(op_description), vec![qkv, beta_decay, recurrent_state], vec![output], vec![recurrent_state])[0]
 }
 
 /// Decode's causal conv: one token per request (for verify see [`GdnVerifyLaunch`]), updating the conv history in place. Returns a qkv of
@@ -291,6 +339,51 @@ impl BuiltOp for BuiltGdnPrefillOp {
     fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<OpLaunches> {
         let input = self.input(batch);
         (slot == 0).then(|| OpLaunches::of(causal_conv_inputs(&input.sequence_lengths, input.decode_rows)))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GdnPrefillConvPrep {
+    config: GdnPrefillConvPrepKernelConfig,
+}
+
+impl SingleKernelOp for GdnPrefillConvPrep {
+    type Spec = GdnPrefillConvPrepSpec;
+
+    fn config(&self) -> &GdnPrefillConvPrepKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> GdnPrefillConvPrepKernelInput {
+        GdnPrefillConvPrepKernelInput { num_tokens: batch.prefill_token_count(), num_sequences: batch.prefill_chunk_pairs.len() as u32 }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        batch.prefill_token_count() > 0
+    }
+    fn operand_names(&self) -> OperandNames {
+        OperandNames { reads: &["qkv", "weight", "beta_gate", "conv_state"], writes: &["qkv", "beta_decay", "conv_state"] }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GdnChunkDeltaRule {
+    config: GdnChunkDeltaRuleKernelConfig,
+}
+
+impl SingleKernelOp for GdnChunkDeltaRule {
+    type Spec = GdnChunkDeltaRuleSpec;
+
+    fn config(&self) -> &GdnChunkDeltaRuleKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> GdnChunkDeltaRuleKernelInput {
+        let max_sequence_length = batch.prefill_chunk_pairs.iter().map(|&(_, appended_tokens)| appended_tokens).max().unwrap_or(0);
+        GdnChunkDeltaRuleKernelInput { num_tokens: batch.prefill_token_count(), max_sequence_length }
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        batch.prefill_token_count() > 0
+    }
+    fn operand_names(&self) -> OperandNames {
+        OperandNames { reads: &["qkv", "beta_decay", "recurrent_state"], writes: &["output", "recurrent_state"] }
     }
 }
 

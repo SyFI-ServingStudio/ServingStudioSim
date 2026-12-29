@@ -81,6 +81,7 @@ pub mod gdn_causal_conv_decode;
 pub mod gdn_causal_conv_prefill;
 pub mod gdn_chunk_delta_rule;
 pub mod gdn_gated_rms_norm;
+pub mod gdn_prefill_conv_prep;
 pub mod gdn_prefill_post_conv;
 pub mod gdn_recurrent_decode;
 pub mod gdn_recurrent_decode_gated_norm;
@@ -93,7 +94,8 @@ pub mod hadamard_fp8_quant;
 pub mod hadamard_fp8_quant_weight_scale;
 pub mod hc_combine;
 pub mod hc_combine_norm;
-pub mod hc_gate_mix;
+pub mod hc_down_silu;
+pub mod hc_up_gate_mix;
 pub mod host_row_cache_admit;
 pub mod host_row_cache_copy;
 pub mod indexed_row_copy;
@@ -441,6 +443,10 @@ pub use gdn_gated_rms_norm::{
     GdnGatedRmsNormKernel, GdnGatedRmsNormKernelConfig, GdnGatedRmsNormKernelInput,
     GdnGatedRmsNormSpec,
 };
+pub use gdn_prefill_conv_prep::{
+    GdnPrefillConvPrepKernel, GdnPrefillConvPrepKernelConfig, GdnPrefillConvPrepKernelInput,
+    GdnPrefillConvPrepSpec,
+};
 pub use gdn_prefill_post_conv::{
     GdnPrefillPostConvKernel, GdnPrefillPostConvKernelConfig, GdnPrefillPostConvKernelInput,
     GdnPrefillPostConvSpec,
@@ -490,9 +496,12 @@ pub use hadamard_fp8_quant_weight_scale::{
     HadamardFp8QuantWeightScaleKernel, HadamardFp8QuantWeightScaleKernelConfig,
     HadamardFp8QuantWeightScaleKernelInput, HadamardFp8QuantWeightScaleSpec,
 };
-pub use hc_combine::{HcCombineKernel, HcCombineSpec};
+pub use hc_combine::{HcCombineKernel, HcCombineKernelConfig, HcCombineSpec};
 pub use hc_combine_norm::{HcCombineNormKernel, HcCombineNormSpec};
-pub use hc_gate_mix::{HcGateMixKernel, HcGateMixSpec};
+pub use hc_down_silu::{
+    HcDownSiluKernel, HcDownSiluSpec, HcLowRankKernelConfig, HcLowRankKernelInput,
+};
+pub use hc_up_gate_mix::{HcUpGateMixKernel, HcUpGateMixSpec};
 pub use host_row_cache_admit::{
     HostRowCacheAdmitKernel, HostRowCacheAdmitKernelConfig, HostRowCacheAdmitKernelInput,
     HostRowCacheAdmitSpec,

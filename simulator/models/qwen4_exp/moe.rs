@@ -6,11 +6,11 @@ use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::Dim;
 use language::batch::{BatchPredicate, RowCountSource};
-use language::dsl::{self, AsyncStream, Tensor};
+use language::dsl::{self, AsyncStream, Stash, Tensor};
 use language::math::RoutingRule;
-use op::{self, ExpertRouting, ExpertWeights, GemmOutput};
+use op::{self, ExpertRouting, ExpertWeights, GatedAddend, GemmOutput, SublayerOutput};
 
-use super::{linear_weight, ACTIVATION};
+use super::linear_weight;
 
 const SHARED_EXPERTS_STREAM: AsyncStream = AsyncStream::new("shared_experts");
 /// vLLM's default: the shared experts overlap the routed ones up to this many rows.
@@ -72,16 +72,15 @@ impl MoeBlock {
     }
 
     /// demand is the expert load of this forward pass (the MTP layer has one distribution for its first pass, another for later ones).
-    pub fn forward(&self, input: Tensor, demand: &ExpertDemand) -> Tensor {
+    /// The shared expert's gate and the sum of both outputs are left to the kernel that writes the result back to the streams.
+    pub fn forward(&self, input: Tensor, demand: &ExpertDemand) -> SublayerOutput {
         let on_aux_stream = BatchPredicate::row_count_at_most(RowCountSource::PaddedTokens, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD);
         let (shared_done, concurrent_shared) = dsl::start_async(SHARED_EXPERTS_STREAM, || dsl::when(&on_aux_stream, || self.shared.forward(input)));
         let routed = self.routed(input, demand);
         dsl::wait(shared_done);
         let serial_shared = dsl::when(&on_aux_stream.negated(), || self.shared.forward(input));
-        let shared = dsl::select(&on_aux_stream, concurrent_shared, serial_shared, "moe.shared_output");
-        // Priced by the one copy it writes.
-        let row_bytes = input.last_dim() * ACTIVATION.size_bytes();
-        op::elementwise_with_bytes("moe.add", &[shared, routed], RowCountSource::PaddedTokens, row_bytes.clone(), row_bytes, input.last_dim(), ACTIVATION)
+        let shared = GatedAddend::select(&on_aux_stream, concurrent_shared, serial_shared, "moe.shared_expert");
+        SublayerOutput { output: routed, gated_addend: Some(shared) }
     }
 
     fn routed(&self, input: Tensor, demand: &ExpertDemand) -> Tensor {
@@ -115,7 +114,7 @@ impl MoeBlock {
     }
 }
 
-/// bf16 SwiGLU whose output is multiplied by a sigmoid gate, one number per token.
+/// bf16 SwiGLU, and the logit of the gate its output is multiplied by, one number per token.
 struct GatedSharedExpert {
     gate_up: Tensor,
     down: Tensor,
@@ -135,15 +134,11 @@ impl GatedSharedExpert {
         }
     }
 
-    fn forward(&self, input: Tensor) -> Tensor {
-        let hidden = input.last_dim();
+    fn forward(&self, input: Tensor) -> GatedAddend {
         let gate_up = op::gemm("moe.shared.gate_up", input, self.gate_up.transposed(), GemmOutput::New);
         let activated = op::silu_and_mul("moe.shared.silu_and_mul", gate_up, self.intermediate.clone());
         let output = op::gemm("moe.shared.down", activated, self.down.transposed(), GemmOutput::New);
         let gate = op::gemm("moe.shared.gate", input, self.output_gate.transposed(), GemmOutput::New);
-        let gate = op::elementwise("moe.shared.gate_sigmoid", &[gate], vec![1.into()], ACTIVATION);
-        // Priced by the one copy it writes.
-        let row_bytes = hidden.clone() * ACTIVATION.size_bytes();
-        op::elementwise_with_bytes("moe.shared.gate_mul", &[output, gate], RowCountSource::PaddedTokens, row_bytes.clone(), row_bytes, hidden, ACTIVATION)
+        GatedAddend { output, gate }
     }
 }
