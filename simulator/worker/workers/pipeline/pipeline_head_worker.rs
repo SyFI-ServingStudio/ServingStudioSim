@@ -28,7 +28,7 @@
 //!   a new request or a PD release can unblock it, and L6 ticks it on every
 //!   message.
 //!
-//! As a PD prefill (the admission's `with_pd_handoff`), a request whose prompt
+//! As a PD prefill (the lifecycle's `with_pd_handoff`), a request whose prompt
 //! exits with outputs left is handed off rather than completed: the head emits
 //! `PrefillDone` with each stage's slice of the context after the exit's
 //! completions, and holds the context until L6 routes the decode side's pull
@@ -36,7 +36,7 @@
 //! the time the pull landed, so the KV they free is sampled in time order and
 //! the next formation may start from that time.
 //!
-//! With a write-back (the admission's `with_pd_writeback`) L6 routes a
+//! With a write-back (the lifecycle's `with_pd_writeback`) L6 routes a
 //! decode's `Writeback` of a finished round here. Each tick, after releases,
 //! exits and tier reads, and before any formation (which may then hit the
 //! landed rounds), the admission puts the write-backs landed by now into the
@@ -525,27 +525,25 @@ mod tests {
     use super::*;
     use common::{PoolId, SessionInput, SharedRequests, UnifiedStage};
     use crate::test_helpers::{shared_with, test_cluster, FakeModel};
+    use crate::worker::admission::pipeline::prefill_first::PrefillFirst;
+    use crate::worker::admission::pipeline::{
+        MicrobatchPlanner, MicrobatchSizing, PerRankQueues, SharedQueue,
+    };
     use crate::worker::admission::{
-        FifoOrder, ForceSchedule, HitsFirst, LoadBudget, MicrobatchBudget, PendingOrderKind,
-        PipelinedChunkedPrefillAdmission, PrefillSplit, ReadWait, ReadWaitPolicy, StartedOrder,
+        Deadline, FifoOrder, ForceSchedule, HitsFirst, LoadBalance, LoadBudget, MicrobatchBudget,
+        PendingOrderKind, PrefillSplit, ReadWait, ReadWaitPolicy, StartedOrder,
     };
     use crate::worker::config::PdRelease;
-    use crate::worker::execution::UnifiedIterExecution;
     use crate::worker::kv::{KvCacheStore, PrefixKv, TieredPrefixKv};
     use crate::worker::types::WorkerConfig;
     use crate::worker::workers::pipeline::{build_pipeline_head_worker, PipelineHead};
 
-    fn assert_iter_worker<W: IterWorker>() {}
+    fn assert_planner<P: MicrobatchPlanner<KvCacheStore>>() {}
 
     #[test]
-    fn pending_policy_is_a_composition_axis_for_the_pipeline_head() {
-        assert_iter_worker::<
-            PipelineHeadWorker<
-                KvCacheStore,
-                PipelinedChunkedPrefillAdmission<FifoOrder>,
-                UnifiedIterExecution<FakeModel>,
-            >,
-        >();
+    fn the_pending_order_is_a_type_axis_of_both_planners() {
+        assert_planner::<PerRankQueues<FifoOrder>>();
+        assert_planner::<SharedQueue<FifoOrder>>();
     }
 
     const LAYOUT: PipelineLayout = PipelineLayout {
@@ -1082,6 +1080,45 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A third way of scheduling is one planner file: the head, the books and
+    /// the KV store do not change (`admission/pipeline/prefill_first.rs`).
+    #[test]
+    fn a_planner_alone_changes_what_each_microbatch_carries() {
+        // Request 1 arrives when request 0 can take its decode step.
+        let rows = |prefill_first: bool| {
+            let store = shared_with(&[(0, 4, 2), (1, 8, 1)]);
+            let mut worker = head(Rc::clone(&store), 8, 1_000);
+            if prefill_first {
+                let queues = PerRankQueues::new(
+                    vec![(Deadline::new(FifoOrder::default()), ())],
+                    MicrobatchSizing::new(8, MicrobatchBudget::default(), LAYOUT.depth, 0),
+                    StartedOrder::default(),
+                    LoadBalance::Single,
+                );
+                worker
+                    .admission
+                    .replace_planner(Box::new(PrefillFirst(queues)));
+            }
+            let mut events = Vec::new();
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(0)));
+            worker.tick(Time::ZERO, &mut events);
+            worker.tick(Time::from_ms(1.0), &mut events);
+            let at = Time::from_ms(2.0);
+            store.borrow_mut()[RequestId(1)].request.core.arrival_time = at;
+            worker.enqueue(PipelineHeadMsg::MicrobatchExit { microbatch: 1, at });
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(1)));
+            run_until(&mut worker, at, Time::from_ms(10.0), &mut events);
+            assert_eq!(completed(&events).len(), 2);
+            launched(&events)
+                .iter()
+                .zip(launched_decode_kv(&events))
+                .map(|(&(_, prefill, _), (_, decodes))| (prefill, decodes.len()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(false), vec![(4, 0), (7, 1), (1, 0)]);
+        assert_eq!(rows(true), vec![(4, 0), (8, 0), (0, 1)]);
     }
 
     #[test]

@@ -31,7 +31,7 @@
 //! over keep their places.
 //!
 //! Offers live only within one formation: each rank's fill
-//! ([`super::started_order::FillPrefillBudget::fill_prefill`]) draws from its
+//! (`started_order::FillPrefillBudget::fill_prefill`) draws from its
 //! [`RankOffers`] as it would from its own queue, a request's session context
 //! moves to the rank right before it is admitted there, and whatever the fill
 //! did not take returns to the shared queue, in walk order, when the
@@ -52,12 +52,12 @@ use common::{RequestId, SessionInput, SharedRequests, Time};
 use crate::worker::kv::{SessionMigrationKv, TierReadPlan, TieredPrefixKv};
 use crate::worker::shared::advance_scope::PartitionId;
 
-use super::fresh_reads::{FreshQueue, FreshReads};
-use super::policy::{ForceSchedule, QueueAccess, Queued};
-use super::prefill_rank::Rank;
-use super::read_wait::ReadWaitPolicy;
-use super::started_order::{StartedOrder, WorkAhead};
-use super::{AdmissionCandidate, Deadline, PendingOrderPolicy};
+use crate::worker::admission::fresh_reads::{FreshQueue, FreshReads};
+use crate::worker::admission::policy::{QueueAccess, Queued};
+use crate::worker::admission::prefill_rank::Rank;
+use crate::worker::admission::read_wait::ReadWaitPolicy;
+use crate::worker::admission::started_order::{StartedOrder, WorkAhead};
+use crate::worker::admission::{AdmissionCandidate, Deadline, PendingOrderPolicy};
 
 /// The shared queue, this formation's offers, and the walk's bookkeeping.
 pub(super) struct LateBinding<P: PendingOrderPolicy> {
@@ -84,12 +84,6 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
             kept: Vec::new(),
             pinned: HashMap::new(),
         }
-    }
-
-    /// Serve requests past `schedule`'s bound first.
-    pub(super) fn with_force_schedule(mut self, schedule: ForceSchedule) -> Self {
-        self.queue = self.queue.with_force_schedule(schedule);
-        self
     }
 
     /// Requests waiting in the shared queue.

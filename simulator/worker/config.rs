@@ -51,7 +51,7 @@ pub enum DpPlacement {
     /// arrival. Fresh requests wait in one shared queue; each formation
     /// offers them to the ranks in that queue's order, and a session's
     /// retained context (HBM and host tiers) moves to the rank that reads or
-    /// admits its request at no cost (`admission/late_binding.rs`).
+    /// admits its request at no cost (`admission/pipeline/shared_queue.rs`).
     LateBinding,
 }
 

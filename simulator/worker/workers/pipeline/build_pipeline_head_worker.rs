@@ -7,13 +7,17 @@ use common::{PoolId, SharedRequests, WorkerId};
 use contract::kv_layout::{KvCacheLayout, PipelineKvShares};
 use contract::IterwiseUnifiedModel;
 use crate::log::PrefixCacheLogger;
+use crate::worker::admission::pipeline::{
+    MicrobatchPlanner, MicrobatchSizing, PerRankQueues, PipelineLifecycle, SharedQueue,
+};
 use crate::worker::admission::{
-    ChunkEndAlignment, LoadBalance, PendingOrder, PipelinedChunkedPrefillAdmission,
+    ChunkEndAlignment, Deadline, LoadBalance, PendingOrder, PipelineAdmission, PrefillSplit,
+    StartedOrder,
 };
 use crate::worker::config::DpPlacement;
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
-use crate::worker::kv::{BalancedRetention, RetainedScale, StageHandoffBytes};
+use crate::worker::kv::{BalancedRetention, KvCacheStore, RetainedScale, StageHandoffBytes};
 use crate::worker::shared::back_stash::{back_window, BackProbe, BackStash};
 use crate::worker::types::WorkerConfig;
 use crate::worker::workers::iter_build_essentials::{
@@ -30,7 +34,7 @@ use super::{register_rank_send_groups, PipelineHead};
 /// `num_attn_shards` GPUs, and places requests by `dp_placement`, sessions
 /// sticky to their rank under host tiers or an external decode; under late
 /// binding (`dp_placement: late-binding`) one shared queue serves every rank
-/// and the ranks share their host tiers' space. KV capacity comes from
+/// (`admission/pipeline/`) and the ranks share their host tiers' space. KV capacity comes from
 /// `kv_cache_layout`, not the stage model: every stage holds the same
 /// requests, so the stage with the most KV per token bounds the pipeline. With
 /// prefix caching on and a resumable recurrent state in the layout (vLLM's
@@ -140,48 +144,60 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
     if late_binding {
         kv_store.share_tier_space();
     }
-    let balance = match late_binding {
-        true => LoadBalance::Single,
-        false => LoadBalance::for_dp(partitions, config.dp_placement),
-    };
-    let admission = PipelinedChunkedPrefillAdmission::new(
-        (0..partitions)
-            .map(|_| (PendingOrder::new(config.pending_order), ()))
-            .collect(),
+    let mut sizing = MicrobatchSizing::new(
         max_batch_tokens,
-        balance,
+        config.microbatch_budget,
+        layout.depth,
+        id.0,
     );
-    let admission = match late_binding {
-        true => admission.with_late_binding(PendingOrder::new(config.pending_order), ()),
-        false => admission,
+    sizing.balance_decodes = config.balance_decode_microbatches;
+    sizing.chunk_end_alignment = chunk_end_quantum.map(ChunkEndAlignment::on_blocks);
+    let queue = || {
+        let mut queue = Deadline::new(PendingOrder::new(config.pending_order));
+        if let Some(schedule) = config.force_schedule {
+            queue = queue.with_force_schedule(schedule);
+        }
+        if let Some(rank) = config.prefill_rank {
+            queue = queue.with_rank(rank);
+        }
+        queue
     };
-    let mut admission = match chunk_end_quantum {
-        Some(quantum) => admission.with_chunk_end_alignment(ChunkEndAlignment::on_blocks(quantum)),
-        None => admission,
-    }
-    .with_microbatch_budget(config.microbatch_budget, layout.depth)
-    .with_budget_tally(id.0)
-    .with_started_order(config.started_order);
-    if config.balance_decode_microbatches {
-        admission = admission.with_balanced_decodes(layout.depth);
-    }
-    if let Some(schedule) = config.force_schedule {
-        admission = admission.with_force_schedule(schedule);
-    }
-    if let Some(rank) = config.prefill_rank {
-        admission = admission.with_prefill_rank(rank);
-    }
+    let started_order = match config.prefill_rank {
+        Some(_) => StartedOrder::Ranked,
+        None => config.started_order,
+    };
+    let planner: Box<dyn MicrobatchPlanner<KvCacheStore>> = if late_binding {
+        assert!(
+            config.back_batching.is_none() && balanced.is_none(),
+            "late binding does not combine with back batching or balanced retention"
+        );
+        let mut planner = SharedQueue::new(queue(), (), partitions, sizing, started_order);
+        if config.dp_even_rank_split {
+            let PrefillSplit::Even { min_tokens } = config.microbatch_budget.split else {
+                panic!("the even rank split takes its floor from the even pipeline split");
+            };
+            planner = planner.with_even_rank_split(min_tokens);
+        }
+        Box::new(planner)
+    } else {
+        let mut planner = PerRankQueues::new(
+            (0..partitions).map(|_| (queue(), ())).collect(),
+            sizing,
+            started_order,
+            LoadBalance::for_dp(partitions, config.dp_placement),
+        );
+        if config.sticky_sessions() {
+            planner = planner.with_sticky_sessions();
+        }
+        Box::new(planner)
+    };
+
+    let mut lifecycle = PipelineLifecycle::new(partitions);
     if let Some(read_wait) = config.prefix_tier_read_wait {
-        admission = admission.with_read_wait(read_wait);
+        lifecycle = lifecycle.with_read_wait(read_wait);
     }
     if config.external_decode {
-        admission = admission.with_external_decode();
-    }
-    if late_binding && config.dp_even_rank_split {
-        admission = admission.with_even_rank_split();
-    }
-    if config.sticky_sessions() && !late_binding {
-        admission = admission.with_sticky_sessions();
+        lifecycle = lifecycle.with_external_decode();
     }
     if let Some(release) = config.pd_handoff {
         assert!(
@@ -195,12 +211,12 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
             usize::from(layout.depth),
             "a PD prefill head needs every stage's KV layout"
         );
-        admission = admission.with_pd_handoff(release, stage_bytes);
+        lifecycle = lifecycle.with_pd_handoff(release, stage_bytes);
         if config.pd_early_handoff {
-            admission = admission.with_pd_early_handoff();
+            lifecycle = lifecycle.with_pd_early_handoff();
         }
         if config.pd_writeback {
-            admission = admission.with_pd_writeback(cluster.clone(), config.pd_writeback_payload);
+            lifecycle = lifecycle.with_pd_writeback(cluster.clone(), config.pd_writeback_payload);
         }
     } else {
         assert!(
@@ -210,7 +226,7 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
     }
     if let Some(spec) = config.back_batching {
         let probe = back_probe.expect("back batching on a pipeline needs the pipeline's probe");
-        admission = admission.with_back_stash(BackStash::new(
+        lifecycle = lifecycle.with_back_stash(BackStash::new(
             spec,
             stage_model
                 .back_pass_window()
@@ -220,13 +236,13 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
         ));
     }
     if let Some(balanced) = balanced {
-        admission = admission.with_balanced_retention(balanced, id.0);
+        lifecycle = lifecycle.with_balanced_retention(balanced, id.0);
     }
 
     let head = PipelineHeadWorker::from_components(
         essentials.context,
         kv_store,
-        admission,
+        PipelineAdmission::new(lifecycle, planner),
         UnifiedIterExecution::new(stage_model, essentials.cost),
         // The head's in-flight window; `depth` itself stays the stage count.
         PipelineLayout {

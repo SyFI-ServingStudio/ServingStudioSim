@@ -46,7 +46,7 @@ different timelines and should not be hidden behind one giant FSM abstraction.
 | `pd_decode` | `KvCacheStore` less the reserved pull budget, no prefix tier | thin inline landed-request ingress | `UnifiedIterExecution` | `PullDecodeWorker` |
 | `disagg_attn` | `KvCacheStore` | `FreshRequestSlotAdmission<SessionStartOrder>` | `AttentionLayerExecutionAdapter` | `SlotAttentionWorker` + private `AttentionSlotPipeline` |
 | `disagg_ffn` | none | none; L6 sends complete tasks | `FfnSectionExecutionAdapter` | `BufferedFfnWorker` |
-| `pipeline_chunked_prefill`, stage 0 | `KvCacheStore`, one partition, sized by the most constrained stage's `KvCacheLayout`, optional host DRAM/SSD tiers; as a `pd` prefill pool, the held-KV ledger | `PipelinedChunkedPrefillAdmission<PendingOrder>` (as a `pd` prefill pool, with a `PdHandoff` completion rule) | `UnifiedIterExecution` | `PipelineHeadWorker` |
+| `pipeline_chunked_prefill`, stage 0 | `KvCacheStore`, one partition, sized by the most constrained stage's `KvCacheLayout`, optional host DRAM/SSD tiers; as a `pd` prefill pool, the held-KV ledger | `PipelineAdmission`: `PipelineLifecycle` (as a `pd` prefill pool, with a `PdHandoff` completion rule) and a `MicrobatchPlanner`, `PerRankQueues<PendingOrder>` or `SharedQueue<PendingOrder>` | `UnifiedIterExecution` | `PipelineHeadWorker` |
 | `pipeline_chunked_prefill`, stages 1..N-1 | none | none; L6 hands over microbatches | `UnifiedIterExecution` (as `PipelineStageExecution`) | `PipelineStageWorker` |
 
 Hybrid models (sliding-window, recurrent, or compressed state: Inkling,
@@ -394,7 +394,7 @@ stage model's `gpus_per_replica` GPUs. A stage with several attention-DP ranks
 (`num_attn_dp_groups`) gets one KV partition, queue and microbatch budget per
 rank in the head, each spread over the rank's `num_attn_shards` GPUs.
 Requests go to a rank at arrival (`dp_placement`), or, with
-`dp_placement: late-binding` (not vLLM, `admission/late_binding.rs`), wait in
+`dp_placement: late-binding` (not vLLM, `admission/pipeline/shared_queue.rs`), wait in
 one shared queue whose requests each formation offers to the ranks whose fill
 reaches them (`WorkAhead`), the session's home rank first, a host-tier read
 starting after the fill on the least-loaded rank; `dp_even_rank_split` then
@@ -414,7 +414,13 @@ form_microbatch → build input → commit_microbatch → stage-0 compute
   → MicrobatchLaunched … MicrobatchExit → complete_microbatch
 ```
 
-`PipelinedChunkedPrefillAdmission` commits a chunk's prefill progress when it is
+Admission is two parts (`admission/pipeline/`). `PipelineLifecycle` keeps the
+books: requests in flight, tickets, completion, PD, reads and copies. A
+`MicrobatchPlanner` holds the waiting and started prompts and forms each
+microbatch: `PerRankQueues` (vLLM) or `SharedQueue` (late binding), chosen when
+the head is built. Another way of scheduling is another planner file.
+
+The lifecycle commits a chunk's prefill progress when it is
 scheduled (vLLM V1), so the next microbatch can carry the same prompt's next
 chunk while the previous one is on a later stage. Token emission, decode KV
 advance, `Done`, and KV release wait for the exit, stamped with the exact exit

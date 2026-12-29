@@ -347,7 +347,7 @@ pub(super) fn worker_config(
     Ok(config)
 }
 
-/// Late binding's limits (`admission/late_binding.rs`): one shared queue
+/// Late binding's limits (`admission/pipeline/shared_queue.rs`): one shared queue
 /// ordered by start order or shortest-remaining (no rank key, no cost-class
 /// split), host-tier reads unstaged, and of the PD options the hand-off itself
 /// (`pd_release`) and the write-back, which lands on the rank that has the

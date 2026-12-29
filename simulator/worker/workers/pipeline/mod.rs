@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use common::WorkerId;
 use crate::worker::admission::MicrobatchAdmission;
-use crate::worker::admission::{PendingOrder, PipelinedChunkedPrefillAdmission};
+use crate::worker::admission::PipelineAdmission;
 use crate::worker::execution::{IterModelExecution, PipelineStageExecution};
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::kv::IterWorkerKv;
@@ -85,12 +85,9 @@ use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::kv::KvCacheStore;
 
 /// Production pipeline head: KV sized for the stage with the most KV per
-/// token, pipelined chunked prefill and decode admission, and stage-0
-/// execution.
-pub type PipelineHead<M> = PipelineHeadWorker<
-    KvCacheStore,
-    PipelinedChunkedPrefillAdmission<PendingOrder>,
-    UnifiedIterExecution<M>,
->;
+/// token, the pipeline admission with the planner the config chose, and
+/// stage-0 execution.
+pub type PipelineHead<M> =
+    PipelineHeadWorker<KvCacheStore, PipelineAdmission<KvCacheStore>, UnifiedIterExecution<M>>;
 /// Production follower stage.
 pub type PipelineStage<M> = PipelineStageWorker<UnifiedIterExecution<M>>;
