@@ -465,12 +465,7 @@ class Timer:
         # away from it.
         reps = _reps_from_probe(probe_launches, iter_floor, iter_cap)
         full_started_at = time.perf_counter()
-        if reps is None:
-            # The probe reported no usable per-launch series, so there is
-            # nothing to size from; fall back to estimating the count again.
-            full = capture_loaded(lambda: capture_for_duration(_CUPTI_MIN_DURATION_MS, iter_cap))
-        else:
-            full = capture_loaded(lambda: capture_for_count(reps))
+        full = capture_loaded(lambda: capture_for_count(reps))
         mean_ms = float(full.mean_ms)
         trace |= _window_trace(full)
         _emit_trace(trace, reps, mean_ms, time.perf_counter() - full_started_at)
@@ -491,7 +486,7 @@ def _window_trace(summary: Any) -> dict[str, Any]:
     }
 
 
-def _drifted(per_iter_ms: Sequence[float] | None) -> bool:
+def _drifted(per_iter_ms: Sequence[float]) -> bool:
     """Did the kernel slow down inside the probe window?
 
     ``True`` also covers "cannot tell", so the caller spends the full budget
@@ -502,7 +497,7 @@ def _drifted(per_iter_ms: Sequence[float] | None) -> bool:
     return ratio is None or ratio > _CUPTI_DRIFT_TOLERANCE
 
 
-def _drift_ratio(per_iter_ms: Sequence[float] | None) -> float | None:
+def _drift_ratio(per_iter_ms: Sequence[float]) -> float | None:
     """Relative gap between the probe's first tenth and last quarter of launches.
 
     A kernel that stays under the board's power cap holds full clock and reads
@@ -511,19 +506,17 @@ def _drift_ratio(per_iter_ms: Sequence[float] | None) -> float | None:
     separated by more than an order of magnitude and the threshold sits in the
     gap rather than on either side of it.
 
-    ``None`` means the probe cannot answer -- too few launches to split, or a
-    nonsensical head -- which is not the same as a measured zero drift. Keep
+    ``None`` means the probe cannot answer -- too few launches to split --
+    which is not the same as a measured zero drift. Keep
     that floor as low as the launch floor allows: a refusal costs the full
     budget, so a verdict this test declines to give is the most expensive
     answer it can produce.
     """
 
-    if per_iter_ms is None or len(per_iter_ms) < _CUPTI_DRIFT_MIN_SAMPLES:
+    if len(per_iter_ms) < _CUPTI_DRIFT_MIN_SAMPLES:
         return None
     head = median(per_iter_ms[: max(1, len(per_iter_ms) // _CUPTI_DRIFT_HEAD)])
     tail = median(per_iter_ms[-(len(per_iter_ms) // _CUPTI_DRIFT_TAIL) :])
-    if head <= 0:
-        return None
     return abs(tail - head) / head
 
 
@@ -580,24 +573,19 @@ def _budget_override() -> int | None:
 
 
 def _reps_from_probe(
-    per_iter_ms: Sequence[float] | None,
+    per_iter_ms: Sequence[float],
     iter_floor: int,
     iter_cap: int,
-) -> int | None:
+) -> int:
     """Launch count covering the full budget at the probe's closing rate.
 
     Replaces the second ten-launch estimate a duration-sized capture would run:
     the probe already measured this kernel, and its last quarter measured it in
-    the throttled state the full capture will hold. ``None`` means the probe
-    carried no usable series and the caller must size the capture some other way.
+    the throttled state the full capture will hold.
     """
 
-    if not per_iter_ms:
-        return None
     tail = per_iter_ms[-max(len(per_iter_ms) // 4, 1) :]
     rate_ms = median(tail)
-    if rate_ms <= 0:
-        return None
     return min(iter_cap, max(iter_floor, iters_for_duration(_CUPTI_MIN_DURATION_MS, rate_ms)))
 
 

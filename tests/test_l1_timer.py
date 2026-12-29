@@ -393,24 +393,6 @@ def test_timer_cupti_pays_the_full_budget_when_drift_clears_the_tolerance(
     assert [c["_kind"] for c in calls] == ["duration", "duration"]
 
 
-def test_timer_cupti_re_estimates_when_the_probe_reports_no_launches(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """Without a per-launch series there is nothing to size the capture from, so
-    the full budget falls back to the duration-sized path and its own estimate."""
-
-    calls: list[dict[str, object]] = []
-    monkeypatch.setitem(
-        sys.modules,
-        "profiling.profilers.cupti_kernel_profiler",
-        _fake_cupti_module(calls, per_iter_ms=[]),
-    )
-
-    assert Timer.cupti(lambda: None) == 3.0
-    assert [c["_kind"] for c in calls] == ["duration", "duration"]
-    assert [c["min_duration_ms"] for c in calls] == [300, 2_000]
-
-
 def test_timer_cupti_explicit_budget_skips_the_probe(monkeypatch: pytest.MonkeyPatch):
     calls: list[dict[str, object]] = []
     monkeypatch.setitem(
