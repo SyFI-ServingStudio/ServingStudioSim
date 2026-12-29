@@ -95,9 +95,9 @@ use crate::kernels::{
 };
 use crate::kernels::{
     GroupedRmsNormKernelInput, MultiAddRmsNormKernelInput, QkRmsNormRopeGateKernelInput,
-    ScaledSiluKernelInput, SiluAndMulKernelInput, SparseIndexExpandKernelInput,
+    ScaledSiluKernelInput, SiluAndMulKernelInput,
     SparseGqaPagedAttentionKernelInput, SparseIndexerLogitsDecodeKernelInput, SparseIndexerLogitsPrefillKernelInput,
-    SparseIndexerPrepareKernelInput, StaticFp8QuantKernelInput,
+    BlockSparseGqaPrefillKernelInput, SparseAttentionPrepareKernelInput, StaticFp8QuantKernelInput,
 };
 use crate::kernels::{
     KdaRecoverSSMCommitKernelInput, KdaRecoverSSMConvVerifyKernelInput,
@@ -176,24 +176,13 @@ pub struct DsaSparseMlaDecodeLog {
     pub projected_context: u32,
 }
 
-/// Sparse GQA paged attention as the op prices it: one launch over `num_rows`
-/// rows, the row-weighted mean of its two context groups' times, each
-/// evaluated at `num_rows`. `context_groups` is `(rows, mean context)` of the
-/// rows below the selection budget, then of the rows at or above it.
+/// Sparse GQA attention as the op prices it: one launch over `num_rows` rows,
+/// the row-weighted mean of its context groups' times, each evaluated at
+/// `num_rows`. `context_groups` is `(rows, context)` of each group.
 #[derive(Clone, Serialize)]
 pub struct SparseGqaAttentionLog {
     pub num_rows: u32,
-    pub context_groups: [(u32, u32); 2],
-}
-
-/// Sparse-indexer top-k leaf: the cells of the decode call and of the prefill
-/// call that chose this leaf's backend, each `(rows, context)`. A call that ran
-/// on the other backend is absent.
-#[derive(Clone, Serialize)]
-pub struct SparseIndexerTopkLog {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub decode: Option<(u32, u32)>,
-    pub prefill: Vec<(u32, u32)>,
+    pub context_groups: Vec<(u32, u32)>,
 }
 
 /// DSA indexer prefill fan-in: every request-local `(Q, N)` cell aggregated by
@@ -344,7 +333,7 @@ log_inputs! {
     DsaMqaLogitsPrefill => DsaMqaLogitsPrefillKernelInput,
     DsaPagedMqaLogitsDecode => DsaPagedMqaLogitsDecodeKernelInput,
     DsaPersistentTopkDecode => DsaPersistentTopkDecodeRequests,
-    SparseIndexerTopkLaunch => DsaPersistentTopkDecodeKernelInput,
+    SparseIndexerTopk => DsaPersistentTopkDecodeKernelInput,
     DsaPooledIndexCacheUpdate => DsaPooledIndexCacheUpdateKernelInput,
     DsaPooledTopkPageTable => DsaPooledTopkPageTableKernelInput,
     DsaPooledLogitsPageTable => DsaPooledLogitsPageTableKernelInput,
@@ -369,11 +358,10 @@ log_inputs! {
     QkRmsNormRopeGate => QkRmsNormRopeGateKernelInput,
     SparseGqaPagedAttention => SparseGqaAttentionLog,
     SparseGqaPagedAttentionLaunch => SparseGqaPagedAttentionKernelInput,
-    SparseIndexerTopk => SparseIndexerTopkLog,
-    SparseIndexExpand => SparseIndexExpandKernelInput,
     SparseIndexerLogitsDecode => SparseIndexerLogitsDecodeKernelInput,
     SparseIndexerLogitsPrefill => SparseIndexerLogitsPrefillKernelInput,
-    SparseIndexerPrepare => SparseIndexerPrepareKernelInput,
+    SparseAttentionPrepare => SparseAttentionPrepareKernelInput,
+    BlockSparseGqaPrefillLaunch => BlockSparseGqaPrefillKernelInput,
     AllReduce   => AllReduceKernelInput,
     AllGather => AllGatherKernelInput,
     ReduceScatter => ReduceScatterKernelInput,

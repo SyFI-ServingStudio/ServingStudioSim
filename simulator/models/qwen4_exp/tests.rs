@@ -144,8 +144,8 @@ fn batches(deployment: &Deployment) -> Vec<(&'static str, SpeculativeArchInput)>
         ("decode 1 个请求", it(&[], verifies(1, 900))),
         ("decode 20 行补齐到 24", it(&[], verifies(5, 900))),
         ("decode 正好 24 行", it(&[], verifies(6, 900))),
-        ("decode 64 行，cooperative top-k 上限", it(&[], verifies(16, 5000))),
-        ("decode 68 行，补齐后换 top-k", it(&[], verifies(17, 5000))),
+        ("decode 64 行，16 个请求", it(&[], verifies(16, 5000))),
+        ("decode 68 行", it(&[], verifies(17, 5000))),
         ("decode 60 行补齐到 64", it(&[], verifies(15, 60_000))),
         ("decode 上下文跨过选择预算 2048", it(&[], verifies(9, 1000))),
         ("decode 最短上下文", it(&[], verifies(3, width))),
@@ -316,11 +316,11 @@ fn shapes_match_the_profiled_rows() {
     assert_eq!(shapes("gdn.fused_verify.recurrent_norm", &["tokens_per_request"]), json!([[4]]));
 
     // QSA. The target verifies four rows per request; the later draft passes decode one.
-    assert_eq!(shapes("qsa.qkv_proj", &["n", "k"]), json!([[13312, 2560]]));
-    assert_eq!(shapes("qsa.index_qk_proj", &["n", "k"]), json!([[640, 2560]]));
+    assert_eq!(shapes("qsa.qkv_index_proj", &["n", "k"]), json!([[13952, 2560]]));
     assert_eq!(shapes("qsa.o_proj", &["n", "k"]), json!([[2560, 6144]]));
-    assert_eq!(shapes("qsa.indexer.prepare", &["ring_size"]), json!([[8]]));
-    assert_eq!(shapes("qsa.attention.kv_append", &["block_size"]), json!([[3200]]));
+    assert_eq!(shapes("qsa.prepare", &["ring_size", "kv_dtype", "index_dtype"]), json!([[8, "fp8_e4m3", "fp8_e4m3"]]));
+    assert_eq!(shapes("qsa.indexer.topk_decode", &["logits_row_stride"]), json!([[32800]]));
+    assert_eq!(shapes("qsa.attention.attn_decode", &["q_dtype"]), json!([["fp8_e4m3"]]));
     assert_eq!(sorted(shapes("qsa.indexer.logits_decode", &["next_n"])), sorted(json!([[4], [1]])));
 
     // PLE: 16 FP8 lookups 160 wide, a convolution over the 10240 stream channels.
@@ -330,6 +330,35 @@ fn shapes_match_the_profiled_rows() {
     assert_eq!(shapes("ple.gate", &["hc_mult"]), json!([[4]]));
     assert_eq!(shapes("ple.finalize_copy", &["input_bytes_per_token"]), json!([[2560]]));
     assert_eq!(shapes("ple.dequant_cast", &["output_bytes_per_token"]), json!([[5120]]));
+}
+
+/// The launches of one layer's sparse attention, in the order vLLM v0.36.0 makes them (models/qwen4_exp/nvidia/qsa.py).
+#[test]
+fn qsa_launches_what_the_engine_does() {
+    let model = Deployment::public().build(false, &PerfApiBridge::structure_only().answering_misses());
+    let tree = model.forward_program().tree().clone();
+    let verify = SpeculativeDecodeInput { kv_len: 5000, query_len: 4, committed_rows: 4 };
+    let launches = |input: &SpeculativeArchInput| {
+        let evaluated = Evaluated::new(tree.clone(), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(input, slots, scratch, inputs));
+        let mut calls: Vec<(String, String)> = Vec::new();
+        for (slot, metrics) in evaluated.tree.slots.iter().zip(&evaluated.slots) {
+            // On this bridge a kernel that ran is a flagged miss.
+            if let (Some((_, call)), true) = (slot.name.split_once(".qsa."), metrics.coverage.contains(CoverageFlags::NO_COVERAGE)) {
+                let launch = (call.to_string(), slot.kind.to_string());
+                if calls.contains(&launch) { break }
+                calls.push(launch);
+            }
+        }
+        calls
+    };
+    let list = |calls: &[(&str, &str)]| calls.iter().map(|&(call, kind)| (call.to_string(), kind.to_string())).collect::<Vec<_>>();
+    let first = [("qkv_index_proj", "single_gemm"), ("prepare", "sparse_attention_prepare")];
+    let decode = [("indexer.logits_decode", "sparse_indexer_logits_decode"), ("indexer.topk_decode", "sparse_indexer_topk")];
+    let prefill = [("indexer.logits_prefill", "sparse_indexer_logits_prefill"), ("indexer.topk_prefill", "dsa_topk_prefill")];
+    let (attend_decode, attend_prefill, last) = ([("attention.attn_decode", "sparse_gqa_paged_attention")], [("attention.attn_prefill", "block_sparse_gqa_prefill")], [("o_proj", "single_gemm")]);
+    assert_eq!(launches(&step(3, &[], vec![verify; 5])), list(&[&first[..], &decode, &attend_decode, &last].concat()));
+    assert_eq!(launches(&step(3, &[(0, 500)], vec![])), list(&[&first[..], &prefill, &attend_prefill, &last].concat()));
+    assert_eq!(launches(&step(3, &[(0, 500)], vec![verify; 5])), list(&[&first[..], &decode, &prefill, &attend_decode, &attend_prefill, &last].concat()));
 }
 
 /// 5 requests x 4 rows replay the 24-row graph: the fused kernel skips the padded rows, the attention launches over 24 / 4 requests.
@@ -395,7 +424,7 @@ fn qwen4_exp_eval_time() {
     let bridge = PerfApiBridge::new().unwrap();
     let deployment = Deployment::public();
     let model = deployment.build(true, &bridge);
-    let timed = ["decode 64 行，cooperative top-k 上限", "decode 2048 行，最大捕获", "prefill 2048 行，最大捕获", "混合", "混合加裁短"];
+    let timed = ["decode 64 行，16 个请求", "decode 2048 行，最大捕获", "prefill 2048 行，最大捕获", "混合", "混合加裁短"];
     for (name, batch) in batches(&deployment).iter().filter(|(name, _)| timed.contains(name)) {
         let (mut slots, mut scratch) = (Vec::new(), Vec::new());
         let eval_us = median_us(|| { std::hint::black_box(model.eval_speculative_iter(batch, &mut slots, &mut scratch)); });

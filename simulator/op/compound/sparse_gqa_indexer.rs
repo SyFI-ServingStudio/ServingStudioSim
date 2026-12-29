@@ -1,59 +1,44 @@
 //! Sparse-GQA indexer compound op: one step's token selection for a sparse
 //! GQA attention layer whose indexer scores compressed keys (one pooled key per
 //! `compress_ratio` tokens) and keeps the top `token_topk / compress_ratio`
-//! groups per query row.
+//! groups per query row. The queries come normalized and rotated.
 //!
-//! Six fixed leaves, in launch order:
+//! Four fixed leaves, in launch order:
 //!
 //! ```text
-//! prepare           sparse_indexer_prepare   all rows: q norm + RoPE, raw-key ring, pooling
 //! logits_decode     sparse_indexer_logits_decode   the uniform decode/verify batch, one launch
+//! topk_decode       sparse_indexer_topk            the same rows
 //! logits_prefill    sparse_indexer_logits_prefill  aggregating: one cell per prefill chunk
-//! topk_cooperative  sparse_indexer_topk      aggregating: calls of at most 64 rows
-//! topk_persistent   sparse_indexer_topk      aggregating: every other call
-//! expand            sparse_index_expand      all rows: groups to token indices + tail
+//! topk_prefill      dsa_topk_prefill               the prefill rows, one launch
 //! ```
 //!
 //! The decode rows lead the batch and share one query length; the prefill rows
-//! follow (`indexer_qsa.py` `forward`). Each selection call picks its top-k
-//! backend by its own row count, as the framework does: the cooperative kernel
-//! for at most 64 rows when the platform has it and the logits row stride is a
-//! multiple of 4, the persistent kernel otherwise
-//! (`model_executor/layers/indexer_topk.py:215-254`, mirrored by
-//! `models/qwen4_exp/nvidia/ops/qsa_indexer.py` `_topk`). The backend is never
-//! the faster of the two.
+//! follow (vLLM v0.36.0 `models/qwen4_exp/nvidia/qsa_indexer.py:409-443`). The
+//! attention reads the selected groups directly, so nothing expands them.
 //!
 //! A row at 0-based position `p` sees `(p + 1) / compress_ratio` complete
 //! groups (`common/qsa_cache.py` `visible_blocks`). The decode logits launch
 //! scores every request over the padded page-table row, `logits_width` columns:
 //! `ceil(max_model_len / kv_block_size) · kv_block_size / compress_ratio`
-//! (32800 at 131072 tokens and 3200-token blocks). Its key count is the mean
-//! complete-group count of the requests. The decode selection is priced at that
-//! mean on the persistent kernel and at the longest request on the cooperative
-//! kernel, which runs all rows in one wave and finishes with its longest row.
-//! The prefill selection is one call over all prefill rows; its rows split at
-//! `block_topk` visible groups: a row with no more candidates than it keeps
-//! selects trivially, so the short rows are priced as one cell at their own
-//! mean context and the rest as another (geometry only, no new profiled rows).
-//! The framework further cuts a prefill call at `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`
-//! (at least 4096 rows at the widest row); the persistent kernel is linear in
-//! rows there, so that cut is not modeled.
+//! (32800 at 131072 tokens and 3200-token blocks); the top-k picks its engine by
+//! that width. Both are priced at the mean complete-group count of the requests.
+//! The prefill selection is one launch over all prefill rows, each scoring from
+//! key 0; it is priced as one chunk of that many rows whose mean row sees as
+//! many keys as theirs. The framework cuts a prefill step whose logits pass
+//! `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` (at least 4096 rows at the widest row)
+//! into several launches; that cut is not modeled.
 
 use std::sync::Arc;
 
 use crate::OpLaunches;
 use kernel::bridge::DType;
-use kernel::kernels::sparse_indexer_topk::COOPERATIVE_MAX_ROWS;
 use kernel::kernels::{
-    DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeKernelInput,
-    SparseIndexExpandKernel, SparseIndexExpandKernelConfig, SparseIndexExpandKernelInput,
-    SparseIndexerLogitsDecodeKernel, SparseIndexerLogitsDecodeKernelConfig,
-    SparseIndexerLogitsDecodeKernelInput, SparseIndexerLogitsPrefillKernel,
-    SparseIndexerLogitsPrefillKernelConfig, SparseIndexerLogitsPrefillKernelInput,
-    SparseIndexerPrepareKernel, SparseIndexerPrepareKernelConfig, SparseIndexerPrepareKernelInput,
-    SparseIndexerTopkKernel,
+    DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeKernelInput, DsaTopkPrefillKernel,
+    DsaTopkPrefillKernelConfig, DsaTopkPrefillKernelInput, SparseIndexerLogitsDecodeKernel,
+    SparseIndexerLogitsDecodeKernelConfig, SparseIndexerLogitsDecodeKernelInput,
+    SparseIndexerLogitsPrefillKernel, SparseIndexerLogitsPrefillKernelConfig,
+    SparseIndexerLogitsPrefillKernelInput, SparseIndexerTopkKernel,
 };
-use kernel::slot_input::SparseIndexerTopkLog;
 use kernel::{
     AttnPrefillLog, BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge,
     Probe,
@@ -61,12 +46,10 @@ use kernel::{
 
 /// The top-k selection scores and indices, as the framework allocates them.
 const LOGITS_DTYPE: DType = DType::Fp32;
-/// The prefill logits row is padded to 64 columns
-/// (`models/qwen4_exp/nvidia/ops/qsa_indexer.py:607-610`).
-const PREFILL_LOGITS_ROW_ALIGN: u32 = 64;
 const INDEX_DTYPE: &str = "int32";
 /// Independent normal scores, like a live indexer's (see `sparse_indexer_topk`).
 const TOPK_CONTEXT_MODE: &str = "uniform_random";
+const PREFILL_SPAN: &str = "single_causal_tail";
 
 #[derive(Clone, Debug)]
 pub struct SparseGqaIndexerOpConfig {
@@ -79,33 +62,23 @@ pub struct SparseGqaIndexerOpConfig {
     /// Tokens selected per row (`indexer_budget`); `token_topk / compress_ratio`
     /// groups are kept.
     pub token_topk: u32,
-    /// Raw keys each request keeps between steps.
-    pub ring_size: u32,
     /// Query rows of every decode request (1 + draft tokens for a verify step).
     pub decode_query_len: u32,
-    /// The model's position range; its compressed range spaces the top-k rows.
-    pub max_position_embeddings: u32,
     /// The deployment's `max_model_len` and KV page size: they set the padded
     /// decode logits row.
     pub max_model_len: u32,
     pub kv_block_size: u32,
-    pub input_dtype: DType,
     /// Compressed-key cache dtype; the queries and logits operands share it.
     pub cache_dtype: DType,
-    pub prepare_backends: Vec<&'static str>,
     pub logits_decode_backends: Vec<&'static str>,
     pub logits_prefill_backends: Vec<&'static str>,
-    pub topk_backends: Vec<&'static str>,
-    /// Empty when the platform has no cooperative top-k (below SM90, or SM12x).
-    pub cooperative_topk_backends: Vec<&'static str>,
-    pub expand_backends: Vec<&'static str>,
+    pub topk_decode_backends: Vec<&'static str>,
+    pub topk_prefill_backends: Vec<&'static str>,
 }
 
 /// One step as the indexer sees it.
 #[derive(Clone, Debug, Default)]
 pub struct SparseGqaIndexerOpInput {
-    /// Rows the indexer launches over (graph-padded under a FULL graph).
-    pub num_rows: u32,
     /// Decode requests the decode launch covers (graph-padded under a FULL
     /// graph); each owns `decode_query_len` rows.
     pub decode_requests: u32,
@@ -117,54 +90,31 @@ pub struct SparseGqaIndexerOpInput {
 
 #[derive(Clone, Debug)]
 pub struct SparseGqaIndexerOpResolved {
-    pub prepare: SparseIndexerPrepareKernelConfig,
     pub logits_decode: SparseIndexerLogitsDecodeKernelConfig,
-    pub logits_prefill: SparseIndexerLogitsPrefillKernelConfig,
     pub topk_decode: DsaPersistentTopkDecodeKernelConfig,
-    pub topk_prefill: DsaPersistentTopkDecodeKernelConfig,
-    pub cooperative_topk_decode: Option<DsaPersistentTopkDecodeKernelConfig>,
-    pub cooperative_topk_prefill: Option<DsaPersistentTopkDecodeKernelConfig>,
-    pub expand: SparseIndexExpandKernelConfig,
+    pub logits_prefill: SparseIndexerLogitsPrefillKernelConfig,
+    pub topk_prefill: DsaTopkPrefillKernelConfig,
     pub decode_query_len: u32,
     pub compress_ratio: u32,
-    pub block_topk: u32,
     pub logits_width: u32,
-}
-
-/// Which top-k kernel a selection call runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TopkBackend {
-    Cooperative,
-    Persistent,
-}
-
-/// One top-k cell: `batch` requests of the kernel's `next_n` rows at
-/// `context` visible groups.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TopkCell {
-    pub batch: u32,
-    pub context: u32,
 }
 
 /// The leaf inputs of one step; `None` is a launch that does not happen.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SparseGqaIndexerPlan {
-    pub rows: u32,
-    pub logits_decode: Option<(u32, u32)>,
+    /// Requests and the mean of their complete groups.
+    pub decode: Option<(u32, u32)>,
     pub prefill_chunks: Vec<(u32, u32)>,
-    pub decode_topk: Option<(TopkBackend, TopkCell)>,
-    pub prefill_topk: Option<(TopkBackend, Vec<TopkCell>)>,
+    /// `(rows, keys of the last row)` of the chunk that stands for them all.
+    pub prefill_topk: Option<(u32, u32)>,
 }
 
 pub struct SparseGqaIndexerOp {
     pub name: String,
-    prepare: Arc<SparseIndexerPrepareKernel>,
     logits_decode: Arc<SparseIndexerLogitsDecodeKernel>,
-    logits_prefill: Arc<SparseIndexerLogitsPrefillKernel>,
-    cooperative_topk: Option<(Arc<SparseIndexerTopkKernel>, Arc<SparseIndexerTopkKernel>)>,
     topk_decode: Arc<SparseIndexerTopkKernel>,
-    topk_prefill: Arc<SparseIndexerTopkKernel>,
-    expand: Arc<SparseIndexExpandKernel>,
+    logits_prefill: Arc<SparseIndexerLogitsPrefillKernel>,
+    topk_prefill: Arc<DsaTopkPrefillKernel>,
     resolved: SparseGqaIndexerOpResolved,
 }
 
@@ -191,31 +141,10 @@ impl SparseGqaIndexerOp {
             "decode_query_len must be positive"
         );
         let gpu = &cfg.gpu_name;
-        let compressed_range = cfg.max_position_embeddings / cfg.compress_ratio;
-        let topk = |backends: &[&'static str], next_n: u32| DsaPersistentTopkDecodeKernelConfig {
-            backends: backends.to_vec(),
-            gpu_name: gpu.clone(),
-            next_n,
-            max_model_len: compressed_range.into(),
-            top_k: cfg.token_topk / cfg.compress_ratio,
-            logits_row_stride: compressed_range.into(),
-            logits_dtype: LOGITS_DTYPE,
-            index_dtype: INDEX_DTYPE.into(),
-            context_mode: TOPK_CONTEXT_MODE.into(),
-        };
-        let cooperative = (!cfg.cooperative_topk_backends.is_empty())
-            .then_some(cfg.cooperative_topk_backends.as_slice());
+        let logits_width =
+            decode_logits_width(cfg.max_model_len, cfg.kv_block_size, cfg.compress_ratio);
+        let block_topk = cfg.token_topk / cfg.compress_ratio;
         SparseGqaIndexerOpResolved {
-            prepare: SparseIndexerPrepareKernelConfig {
-                backends: cfg.prepare_backends.clone(),
-                gpu_name: gpu.clone(),
-                num_heads: cfg.num_heads.into(),
-                head_dim: cfg.head_dim.into(),
-                compress_ratio: cfg.compress_ratio,
-                ring_size: cfg.ring_size,
-                input_dtype: cfg.input_dtype,
-                cache_dtype: cfg.cache_dtype,
-            },
             logits_decode: SparseIndexerLogitsDecodeKernelConfig {
                 backends: cfg.logits_decode_backends.clone(),
                 gpu_name: gpu.clone(),
@@ -223,6 +152,17 @@ impl SparseGqaIndexerOp {
                 num_heads: cfg.num_heads.into(),
                 head_dim: cfg.head_dim.into(),
                 dtype: cfg.cache_dtype,
+            },
+            topk_decode: DsaPersistentTopkDecodeKernelConfig {
+                backends: cfg.topk_decode_backends.clone(),
+                gpu_name: gpu.clone(),
+                next_n: cfg.decode_query_len,
+                max_model_len: logits_width.into(),
+                top_k: block_topk,
+                logits_row_stride: logits_width.into(),
+                logits_dtype: LOGITS_DTYPE,
+                index_dtype: INDEX_DTYPE.into(),
+                context_mode: TOPK_CONTEXT_MODE.into(),
             },
             logits_prefill: SparseIndexerLogitsPrefillKernelConfig {
                 backends: cfg.logits_prefill_backends.clone(),
@@ -232,24 +172,19 @@ impl SparseGqaIndexerOp {
                 compress_ratio: cfg.compress_ratio,
                 dtype: cfg.cache_dtype,
             },
-            topk_decode: topk(&cfg.topk_backends, cfg.decode_query_len),
-            topk_prefill: topk(&cfg.topk_backends, 1),
-            cooperative_topk_decode: cooperative.map(|b| topk(b, cfg.decode_query_len)),
-            cooperative_topk_prefill: cooperative.map(|b| topk(b, 1)),
-            expand: SparseIndexExpandKernelConfig {
-                backends: cfg.expand_backends.clone(),
+            topk_prefill: DsaTopkPrefillKernelConfig {
+                backends: cfg.topk_prefill_backends.clone(),
                 gpu_name: gpu.clone(),
-                token_topk: cfg.token_topk,
-                compress_ratio: cfg.compress_ratio,
+                num_sequences: 1,
+                top_k: block_topk,
+                logits_dtype: LOGITS_DTYPE,
+                index_dtype: INDEX_DTYPE.into(),
+                span_mode: PREFILL_SPAN.into(),
+                queries_per_key: Some(cfg.compress_ratio),
             },
             decode_query_len: cfg.decode_query_len,
             compress_ratio: cfg.compress_ratio,
-            block_topk: cfg.token_topk / cfg.compress_ratio,
-            logits_width: decode_logits_width(
-                cfg.max_model_len,
-                cfg.kv_block_size,
-                cfg.compress_ratio,
-            ),
+            logits_width,
         }
     }
 
@@ -259,30 +194,15 @@ impl SparseGqaIndexerOp {
         bridge: &PerfApiBridge,
     ) -> Result<Self, BuildError> {
         let r = resolved.clone();
-        let cooperative = match (r.cooperative_topk_decode, r.cooperative_topk_prefill) {
-            (Some(decode), Some(prefill)) => Some((
-                Arc::new(SparseIndexerTopkKernel::build(
-                    format!("{name}.topk_cooperative.decode"),
-                    decode,
-                    bridge,
-                )?),
-                Arc::new(SparseIndexerTopkKernel::build(
-                    format!("{name}.topk_cooperative.prefill"),
-                    prefill,
-                    bridge,
-                )?),
-            )),
-            _ => None,
-        };
         Ok(Self {
-            prepare: Arc::new(SparseIndexerPrepareKernel::build(
-                format!("{name}.prepare"),
-                r.prepare,
-                bridge,
-            )?),
             logits_decode: Arc::new(SparseIndexerLogitsDecodeKernel::build(
                 format!("{name}.logits_decode"),
                 r.logits_decode,
+                bridge,
+            )?),
+            topk_decode: Arc::new(SparseIndexerTopkKernel::build(
+                format!("{name}.topk_decode"),
+                r.topk_decode,
                 bridge,
             )?),
             logits_prefill: Arc::new(SparseIndexerLogitsPrefillKernel::build(
@@ -290,20 +210,9 @@ impl SparseGqaIndexerOp {
                 r.logits_prefill,
                 bridge,
             )?),
-            cooperative_topk: cooperative,
-            topk_decode: Arc::new(SparseIndexerTopkKernel::build(
-                format!("{name}.topk_persistent.decode"),
-                r.topk_decode,
-                bridge,
-            )?),
-            topk_prefill: Arc::new(SparseIndexerTopkKernel::build(
-                format!("{name}.topk_persistent.prefill"),
+            topk_prefill: Arc::new(DsaTopkPrefillKernel::build(
+                format!("{name}.topk_prefill"),
                 r.topk_prefill,
-                bridge,
-            )?),
-            expand: Arc::new(SparseIndexExpandKernel::build(
-                format!("{name}.expand"),
-                r.expand,
                 bridge,
             )?),
             name,
@@ -311,151 +220,82 @@ impl SparseGqaIndexerOp {
         })
     }
 
-    /// Fixed leaves; the cooperative leaf exists only where the platform has
-    /// the kernel.
     pub fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        let mut slots = vec![
-            leaf(builder, &self.name, "prepare", &*self.prepare),
+        CostNode::Sum(vec![
             leaf(builder, &self.name, "logits_decode", &*self.logits_decode),
+            leaf(builder, &self.name, "topk_decode", &*self.topk_decode),
             leaf(builder, &self.name, "logits_prefill", &*self.logits_prefill),
-        ];
-        if let Some((decode, _)) = &self.cooperative_topk {
-            slots.push(leaf(builder, &self.name, "topk_cooperative", &**decode));
-        }
-        slots.push(leaf(
-            builder,
-            &self.name,
-            "topk_persistent",
-            &*self.topk_decode,
-        ));
-        slots.push(leaf(builder, &self.name, "expand", &*self.expand));
-        CostNode::Sum(slots)
+            leaf(builder, &self.name, "topk_prefill", &*self.topk_prefill),
+        ])
     }
 
     pub fn eval(&self, input: &SparseGqaIndexerOpInput, ev: &mut Evaluator) {
-        let plan = plan(&self.resolved, input, self.cooperative_topk.is_some());
-
-        let prepare = SparseIndexerPrepareKernelInput {
-            num_tokens: plan.rows,
-        };
-        let metrics = if plan.rows == 0 {
-            LeafMetrics::ZERO
-        } else {
-            self.prepare.eval(&prepare)
-        };
-        ev.push(metrics, || prepare.clone().into());
-
-        let logits_decode =
-            plan.logits_decode.map(
-                |(batch_size, num_keys)| SparseIndexerLogitsDecodeKernelInput {
-                    batch_size,
-                    num_keys,
-                    logits_width: self.resolved.logits_width,
-                },
-            );
-        let metrics = logits_decode
-            .as_ref()
-            .map_or(LeafMetrics::ZERO, |shape| self.logits_decode.eval(shape));
-        ev.push(metrics, || {
-            logits_decode
-                .clone()
-                .unwrap_or(SparseIndexerLogitsDecodeKernelInput {
-                    batch_size: 0,
-                    num_keys: 0,
-                    logits_width: self.resolved.logits_width,
-                })
-                .into()
-        });
-
-        let metrics = crate::sum_launches(&*self.logits_prefill, prefill_logits_inputs(&plan));
-        ev.push(metrics, || {
-            AttnPrefillLog {
-                prefill_chunk_pairs: plan.prefill_chunks.clone(),
-            }
-            .into()
-        });
-
-        if let Some((coop_decode, coop_prefill)) = &self.cooperative_topk {
-            self.push_topk(
-                &plan,
-                TopkBackend::Cooperative,
-                coop_decode,
-                coop_prefill,
-                ev,
-            );
+        let r = &self.resolved;
+        let plan = plan(r, input);
+        let (mut logits, mut topk) = (LeafMetrics::ZERO, LeafMetrics::ZERO);
+        if plan.decode.is_some() {
+            logits = self.logits_decode.eval(&plan.logits_decode_input(r));
+            topk = self.topk_decode.eval(&plan.topk_decode_input(r));
         }
-        self.push_topk(
-            &plan,
-            TopkBackend::Persistent,
-            &self.topk_decode,
-            &self.topk_prefill,
-            ev,
-        );
-
-        let expand = SparseIndexExpandKernelInput {
-            num_rows: plan.rows,
+        ev.push(logits, || plan.logits_decode_input(r).into());
+        ev.push(topk, || plan.topk_decode_input(r).into());
+        let logits = crate::sum_launches(&*self.logits_prefill, prefill_logits_inputs(&plan));
+        ev.push(logits, || plan.prefill_log().into());
+        let topk = match plan.prefill_topk {
+            Some(_) => self.topk_prefill.eval(&plan.topk_prefill_input()),
+            None => LeafMetrics::ZERO,
         };
-        let metrics = if plan.rows == 0 {
-            LeafMetrics::ZERO
-        } else {
-            self.expand.eval(&expand)
-        };
-        ev.push(metrics, || expand.clone().into());
+        ev.push(topk, || plan.topk_prefill_input().into());
     }
 
-    /// The launches of the slots that sum several calls.
+    /// The launches of the slot that sums several calls.
     pub(crate) fn slot_launches(
         &self,
         plan: &SparseGqaIndexerPlan,
         slot: usize,
     ) -> Option<OpLaunches> {
-        let (backend, slot_kernel, decode, prefill) = match (slot, &self.cooperative_topk) {
-            (2, _) => return Some(OpLaunches::of(prefill_logits_inputs(plan))),
-            (3, Some((decode, prefill))) => (TopkBackend::Cooperative, decode, decode, prefill),
-            (3, None) | (4, Some(_)) => {
-                let decode = &self.topk_decode;
-                (TopkBackend::Persistent, decode, decode, &self.topk_prefill)
-            }
-            _ => return None,
-        };
-        let own_config = |kernel: &Arc<SparseIndexerTopkKernel>| {
-            (!Arc::ptr_eq(kernel, slot_kernel)).then(|| kernel.describe_config())
-        };
-        Some(OpLaunches::on_kernels(
-            topk_calls(plan, backend, decode, prefill)
-                .map(|(kernel, cell)| (topk_input(cell).into(), own_config(kernel))),
-        ))
+        (slot == 2).then(|| OpLaunches::of(prefill_logits_inputs(plan)))
+    }
+}
+
+/// The input of each slot, whether it launches or not.
+impl SparseGqaIndexerPlan {
+    pub(crate) fn logits_decode_input(
+        &self,
+        r: &SparseGqaIndexerOpResolved,
+    ) -> SparseIndexerLogitsDecodeKernelInput {
+        let (batch_size, num_keys) = self.decode.unwrap_or((0, 0));
+        SparseIndexerLogitsDecodeKernelInput {
+            batch_size,
+            num_keys,
+            logits_width: r.logits_width,
+        }
     }
 
-    /// One top-k leaf: the decode call and the prefill call that chose
-    /// `backend`, each through the kernel of its own `next_n`.
-    fn push_topk(
+    pub(crate) fn topk_decode_input(
         &self,
-        plan: &SparseGqaIndexerPlan,
-        backend: TopkBackend,
-        decode: &Arc<SparseIndexerTopkKernel>,
-        prefill: &Arc<SparseIndexerTopkKernel>,
-        ev: &mut Evaluator,
-    ) {
-        let mut metrics = LeafMetrics::ZERO;
-        for (kernel, cell) in topk_calls(plan, backend, decode, prefill) {
-            metrics.add_fanin(kernel.eval(&topk_input(cell)));
+        r: &SparseGqaIndexerOpResolved,
+    ) -> DsaPersistentTopkDecodeKernelInput {
+        let (batch_size, groups) = self.decode.unwrap_or((0, 0));
+        DsaPersistentTopkDecodeKernelInput {
+            batch_size,
+            // The top-k rows need every row of a request non-negative.
+            context_len: groups.max(r.decode_query_len - 1),
         }
-        ev.push(metrics, || {
-            let cells = |calls: &[TopkCell]| calls.iter().map(|c| (c.batch, c.context)).collect();
-            SparseIndexerTopkLog {
-                decode: plan
-                    .decode_topk
-                    .filter(|(chosen, _)| *chosen == backend)
-                    .map(|(_, cell)| (cell.batch, cell.context)),
-                prefill: plan
-                    .prefill_topk
-                    .as_ref()
-                    .filter(|(chosen, _)| *chosen == backend)
-                    .map_or_else(Vec::new, |(_, calls)| cells(calls)),
-            }
-            .into()
-        });
+    }
+
+    pub(crate) fn prefill_log(&self) -> AttnPrefillLog {
+        AttnPrefillLog {
+            prefill_chunk_pairs: self.prefill_chunks.clone(),
+        }
+    }
+
+    pub(crate) fn topk_prefill_input(&self) -> DsaTopkPrefillKernelInput {
+        let (num_queries, num_keys) = self.prefill_topk.unwrap_or((0, 0));
+        DsaTopkPrefillKernelInput {
+            num_queries,
+            num_keys,
+        }
     }
 }
 
@@ -468,28 +308,6 @@ fn prefill_logits_inputs(
             prefix_len,
         }
     })
-}
-
-/// The top-k calls that chose `backend`: decode's, then prefill's, each on the kernel of its own `next_n`.
-fn topk_calls<'a, K>(
-    plan: &'a SparseGqaIndexerPlan,
-    backend: TopkBackend,
-    decode: &'a K,
-    prefill: &'a K,
-) -> impl Iterator<Item = (&'a K, TopkCell)> + 'a {
-    let decode_call = plan.decode_topk.filter(|(chosen, _)| *chosen == backend);
-    let prefill_calls = plan.prefill_topk.iter().filter(move |(chosen, _)| *chosen == backend);
-    decode_call
-        .map(|(_, cell)| (decode, cell))
-        .into_iter()
-        .chain(prefill_calls.flat_map(move |(_, cells)| cells.iter().map(move |&cell| (prefill, cell))))
-}
-
-fn topk_input(cell: TopkCell) -> DsaPersistentTopkDecodeKernelInput {
-    DsaPersistentTopkDecodeKernelInput {
-        batch_size: cell.batch,
-        context_len: cell.context,
-    }
 }
 
 fn leaf<K: Probe>(builder: &mut CostTreeBuilder, name: &str, slot: &str, kernel: &K) -> CostNode {
@@ -525,41 +343,24 @@ fn rounded_mean(sum: u64, count: u64) -> u32 {
     ((sum + count / 2) / count) as u32
 }
 
-/// The prefill selection call's cells: rows with at most `block_topk` visible
-/// groups, then the rest, each at its own mean visible-group count.
-pub fn prefill_topk_cells(
-    chunks: &[(u32, u32)],
-    compress_ratio: u32,
-    block_topk: u32,
-) -> Vec<TopkCell> {
+/// `(rows, keys of the last row)` of one chunk with as many rows as all of
+/// `chunks` and the same mean of keys per row, as far as a chunk that long can
+/// have so few. One chunk stands for itself.
+fn prefill_topk(chunks: &[(u32, u32)], compress_ratio: u32) -> Option<(u32, u32)> {
     let r = u64::from(compress_ratio);
-    // A row is short while its context stays below (block_topk + 1) groups.
-    let short_max_context = (u64::from(block_topk) + 1) * r - 1;
-    let (mut short_rows, mut short_sum, mut long_rows, mut long_sum) = (0u64, 0u64, 0u64, 0u64);
+    let (mut rows, mut keys) = (0u64, 0u64);
     for &(prefix, new) in chunks {
-        if new == 0 {
-            continue;
-        }
-        let (lo, hi) = (u64::from(prefix) + 1, u64::from(prefix) + u64::from(new));
-        let short_hi = hi.min(short_max_context);
-        if short_hi >= lo {
-            short_rows += short_hi - lo + 1;
-            short_sum += groups_sum(lo, short_hi, r);
-        }
-        let long_lo = lo.max(short_max_context + 1);
-        if hi >= long_lo {
-            long_rows += hi - long_lo + 1;
-            long_sum += groups_sum(long_lo, hi, r);
-        }
+        let (prefix, new) = (u64::from(prefix), u64::from(new));
+        rows += new;
+        keys += groups_sum(prefix + 1, prefix + new, r);
     }
-    [(short_rows, short_sum), (long_rows, long_sum)]
-        .into_iter()
-        .filter(|&(rows, _)| rows > 0)
-        .map(|(rows, sum)| TopkCell {
-            batch: rows as u32,
-            context: rounded_mean(sum, rows),
-        })
-        .collect()
+    let spread = u64::from(rounded_mean(groups_sum(1, rows, r), rows.max(1)));
+    (rows > 0).then(|| {
+        // Within a chunk of `rows` rows the last sees `rows / r` keys more than
+        // the one before the first; the mean lies `rows / r - spread` below it.
+        let last = u64::from(rounded_mean(keys, rows)) + rows / r - spread;
+        (rows as u32, last.max(rows / r) as u32)
+    })
 }
 
 /// Raw keys each request's ring keeps between steps: the open group plus every
@@ -569,22 +370,8 @@ pub fn ring_tokens(compress_ratio: u32, num_speculative_tokens: u32) -> u32 {
     compress_ratio * (compress_ratio + num_speculative_tokens).div_ceil(compress_ratio)
 }
 
-/// The framework's top-k dispatch for one call of `rows` rows.
-pub fn topk_backend(rows: u32, row_stride: u32, cooperative_available: bool) -> TopkBackend {
-    if cooperative_available && rows <= COOPERATIVE_MAX_ROWS && row_stride.is_multiple_of(4) {
-        TopkBackend::Cooperative
-    } else {
-        TopkBackend::Persistent
-    }
-}
-
 /// Every leaf input of one step. Pure.
-pub fn plan(
-    r: &SparseGqaIndexerOpResolved,
-    input: &SparseGqaIndexerOpInput,
-    cooperative_available: bool,
-) -> SparseGqaIndexerPlan {
-    let q = r.decode_query_len;
+pub fn plan(r: &SparseGqaIndexerOpResolved, input: &SparseGqaIndexerOpInput) -> SparseGqaIndexerPlan {
     let real_decodes = input.decode_kv_lens.len() as u32;
     assert!(
         input.decode_requests >= real_decodes,
@@ -592,109 +379,60 @@ pub fn plan(
         input.decode_requests,
         real_decodes
     );
-    let (logits_decode, decode_topk) = if input.decode_requests == 0 {
-        (None, None)
-    } else {
-        let request_groups = input.decode_kv_lens.iter().map(|&kv| kv / r.compress_ratio);
-        let groups: u64 = request_groups.clone().map(u64::from).sum();
-        let keys = if real_decodes == 0 {
-            0
-        } else {
-            rounded_mean(groups, u64::from(real_decodes))
-        };
-        let backend = topk_backend(
-            input.decode_requests * q,
-            r.logits_width,
-            cooperative_available,
-        );
-        // The cooperative kernel runs every row in one wave of CTA clusters
-        // (`cooperative_topk.cu`), so the call lasts as long as its longest row;
-        // the persistent kernel streams rows, so it follows the mean.
-        let selected = match backend {
-            TopkBackend::Cooperative => request_groups.max().unwrap_or(0),
-            TopkBackend::Persistent => keys,
-        };
-        // The top-k template needs every row of a request non-negative.
-        let context = selected.max(q - 1);
+    let decode = (input.decode_requests > 0).then(|| {
+        let groups: u64 = input
+            .decode_kv_lens
+            .iter()
+            .map(|&kv| u64::from(kv / r.compress_ratio))
+            .sum();
         (
-            Some((input.decode_requests, keys)),
-            Some((
-                backend,
-                TopkCell {
-                    batch: input.decode_requests,
-                    context,
-                },
-            )),
+            input.decode_requests,
+            rounded_mean(groups, u64::from(real_decodes.max(1))),
         )
-    };
+    });
     let prefill_chunks: Vec<(u32, u32)> = input
         .prefill_chunks
         .iter()
         .copied()
         .filter(|&(_, new)| new > 0)
         .collect();
-    let prefill_rows: u32 = prefill_chunks.iter().map(|&(_, new)| new).sum();
-    let prefill_topk = (prefill_rows > 0).then(|| {
-        // The padded row always admits the cooperative kernel's stride.
-        (
-            topk_backend(
-                prefill_rows,
-                PREFILL_LOGITS_ROW_ALIGN,
-                cooperative_available,
-            ),
-            prefill_topk_cells(&prefill_chunks, r.compress_ratio, r.block_topk),
-        )
-    });
     SparseGqaIndexerPlan {
-        rows: input.num_rows,
-        logits_decode,
+        decode,
+        prefill_topk: prefill_topk(&prefill_chunks, r.compress_ratio),
         prefill_chunks,
-        decode_topk,
-        prefill_topk,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use kernel::kernels::sparse_indexer_topk::COOPERATIVE_BACKEND;
     use crate::compound::sparse_gqa_indexer::*;
 
-    fn config() -> SparseGqaIndexerOpConfig {
-        SparseGqaIndexerOpConfig {
+    fn resolved() -> SparseGqaIndexerOpResolved {
+        SparseGqaIndexerOp::resolve_config(&SparseGqaIndexerOpConfig {
             gpu_name: "NVIDIA B200".into(),
             num_heads: 4,
             head_dim: 128,
             compress_ratio: 4,
             token_topk: 2048,
-            ring_size: 8,
             decode_query_len: 4,
-            max_position_embeddings: 262144,
             max_model_len: 131072,
             kv_block_size: 3200,
-            input_dtype: DType::Bf16,
             cache_dtype: DType::Fp8E4m3,
-            prepare_backends: vec!["vllm_triton"],
             logits_decode_backends: vec!["vllm_triton"],
             logits_prefill_backends: vec!["vllm_triton"],
-            topk_backends: vec!["vllm_cuda"],
-            cooperative_topk_backends: vec![COOPERATIVE_BACKEND],
-            expand_backends: vec!["vllm_triton"],
-        }
+            topk_decode_backends: vec!["flashinfer_gvr2"],
+            topk_prefill_backends: vec!["flashinfer_gvr2"],
+        })
     }
 
     #[test]
     fn configs_key_the_profiled_rows() {
-        let r = SparseGqaIndexerOp::resolve_config(&config());
+        let r = resolved();
         assert_eq!(r.logits_width, 32800);
-        assert_eq!(r.block_topk, 512);
-        assert_eq!(r.topk_decode.next_n, 4);
-        assert_eq!(r.topk_prefill.next_n, 1);
-        assert_eq!(r.topk_decode.top_k, 512);
-        assert_eq!(r.topk_decode.max_model_len.get(), 65536);
-        assert_eq!(r.topk_decode.logits_row_stride.get(), 65536);
+        assert_eq!((r.topk_decode.next_n, r.topk_decode.top_k), (4, 512));
+        assert_eq!(r.topk_decode.logits_row_stride.get(), 32800);
         assert_eq!(r.topk_decode.context_mode, "uniform_random");
-        let coop = r.cooperative_topk_prefill.as_ref().unwrap();
-        assert_eq!(coop.backends, vec![COOPERATIVE_BACKEND]);
+        assert_eq!(r.topk_prefill.queries_per_key, Some(4));
         assert_eq!(r.logits_decode.next_n, 4);
     }
 
@@ -710,124 +448,55 @@ mod tests {
         }
     }
 
-    /// Verify steps: the cooperative kernel up to 64 rows (16 requests of 4),
-    /// the persistent one past it; the backend is never a min.
     #[test]
-    fn decode_topk_switches_backend_at_64_rows() {
-        let r = SparseGqaIndexerOp::resolve_config(&config());
-        let verify = |requests: u32| SparseGqaIndexerOpInput {
-            num_rows: 4 * requests,
-            decode_requests: requests,
-            decode_kv_lens: vec![8192; requests as usize],
-            prefill_chunks: vec![],
-        };
-        let at16 = plan(&r, &verify(16), true);
-        assert_eq!(
-            at16.decode_topk,
-            Some((
-                TopkBackend::Cooperative,
-                TopkCell {
-                    batch: 16,
-                    context: 2048
-                }
-            ))
-        );
-        assert_eq!(at16.logits_decode, Some((16, 2048)));
-        assert!(at16.prefill_topk.is_none());
-        let at17 = plan(&r, &verify(17), true);
-        assert_eq!(at17.decode_topk.unwrap().0, TopkBackend::Persistent);
-        // No cooperative kernel on the platform: always persistent.
-        assert_eq!(
-            plan(&r, &verify(1), false).decode_topk.unwrap().0,
-            TopkBackend::Persistent
-        );
-    }
-
-    /// One cooperative wave lasts as long as its longest row; the persistent
-    /// kernel and the logits launch follow the mean.
-    #[test]
-    fn cooperative_decode_topk_is_priced_at_the_longest_request() {
-        let r = SparseGqaIndexerOp::resolve_config(&config());
-        let mixed = |requests: u32| SparseGqaIndexerOpInput {
-            num_rows: 4 * requests,
-            decode_requests: requests,
-            decode_kv_lens: (0..requests)
-                .map(|i| if i == 0 { 32768 } else { 4096 })
-                .collect(),
-            prefill_chunks: vec![],
-        };
-        let coop = plan(&r, &mixed(4), true);
-        assert_eq!(coop.decode_topk.unwrap().1.context, 8192);
-        assert_eq!(coop.logits_decode, Some((4, 2816)));
-        let persistent = plan(&r, &mixed(20), true);
-        assert_eq!(persistent.decode_topk.unwrap().0, TopkBackend::Persistent);
-        assert_eq!(persistent.decode_topk.unwrap().1.context, 1382);
-    }
-
-    #[test]
-    fn prefill_topk_switches_backend_at_64_rows() {
-        let r = SparseGqaIndexerOp::resolve_config(&config());
-        let prefill = |chunks: Vec<(u32, u32)>| SparseGqaIndexerOpInput {
-            num_rows: chunks.iter().map(|c| c.1).sum(),
-            decode_requests: 0,
-            decode_kv_lens: vec![],
-            prefill_chunks: chunks,
-        };
-        let small = plan(&r, &prefill(vec![(0, 40), (100, 24)]), true);
-        assert_eq!(small.prefill_topk.unwrap().0, TopkBackend::Cooperative);
-        // Two chunks of one call: the call's rows decide, not each chunk's.
-        let split = plan(&r, &prefill(vec![(0, 40), (100, 25)]), true);
-        assert_eq!(split.prefill_topk.unwrap().0, TopkBackend::Persistent);
-        assert!(split.logits_decode.is_none() && split.decode_topk.is_none());
-    }
-
-    /// Rows with at most 512 visible groups form their own cell (geometry
-    /// only: a row with no more candidates than it keeps selects trivially).
-    #[test]
-    fn prefill_rows_split_at_block_topk() {
-        // 2048@0: every row sees at most 512 groups.
-        let cells = prefill_topk_cells(&[(0, 2048)], 4, 512);
-        assert_eq!(cells.len(), 1);
-        assert_eq!(cells[0].batch, 2048);
-        assert!(cells[0].context <= 512);
-        // 8192@0: rows at contexts 1..=2051 are short, 2052..=8192 long.
-        let cells = prefill_topk_cells(&[(0, 8192)], 4, 512);
-        assert_eq!(
-            cells.iter().map(|c| c.batch).collect::<Vec<_>>(),
-            [2051, 6141]
-        );
-        assert!(cells[0].context <= 512 && cells[1].context > 512);
-        let direct: u64 = (2052..=8192u64).map(|x| x / 4).sum();
-        assert_eq!(cells[1].context, rounded_mean(direct, 6141));
-        // A long prefix: one long cell at the mean visible groups.
-        let cells = prefill_topk_cells(&[(126976, 2048)], 4, 512);
-        assert_eq!(
-            cells,
-            [TopkCell {
-                batch: 2048,
-                context: (126976 + 1024) / 4
-            }]
-        );
-    }
-
-    /// A mixed step runs both the decode and the prefill selection.
-    #[test]
-    fn mixed_step_runs_both_branches() {
-        let r = SparseGqaIndexerOp::resolve_config(&config());
+    fn a_verify_step_runs_the_decode_half_at_the_mean_context() {
+        let r = resolved();
         let p = plan(
             &r,
             &SparseGqaIndexerOpInput {
-                num_rows: 1536 + 4 * 128,
+                decode_requests: 4,
+                decode_kv_lens: vec![32768, 4096, 4096, 4096],
+                prefill_chunks: vec![],
+            },
+        );
+        assert_eq!(p.decode, Some((4, 2816)));
+        assert_eq!(p.prefill_topk, None);
+        assert_eq!(p.topk_decode_input(&r).context_len, 2816);
+    }
+
+    #[test]
+    fn a_single_chunk_is_its_own_prefill_selection() {
+        for (prefix, new) in [(0, 2048), (126976, 2048), (100, 25), (0, 1), (7, 4)] {
+            let (rows, keys) = prefill_topk(&[(prefix, new)], 4).unwrap();
+            assert_eq!(rows, new);
+            assert!(keys.abs_diff((prefix + new) / 4) <= 1, "{prefix}+{new}: {keys}");
+        }
+    }
+
+    #[test]
+    fn several_chunks_keep_their_mean_keys_per_row() {
+        let (rows, keys) = prefill_topk(&[(8192, 512), (16384, 512)], 4).unwrap();
+        assert_eq!(rows, 1024);
+        // Means 2112 and 4160; the last row of a 1024-row chunk is 128 above its mean.
+        assert!(keys.abs_diff(3136 + 128) <= 1, "{keys}");
+        let (rows, keys) = prefill_topk(&[(0, 100); 20], 4).unwrap();
+        assert_eq!(rows, 2000);
+        assert_eq!(keys, 500, "a chunk of 2000 rows completes 500 keys itself");
+    }
+
+    /// A mixed step runs both halves.
+    #[test]
+    fn mixed_step_runs_both_branches() {
+        let p = plan(
+            &resolved(),
+            &SparseGqaIndexerOpInput {
                 decode_requests: 128,
                 decode_kv_lens: vec![4096; 128],
-                prefill_chunks: vec![(0, 1536)],
+                prefill_chunks: vec![(0, 1536), (50, 0)],
             },
-            true,
         );
-        assert_eq!(p.rows, 2048);
-        assert_eq!(p.logits_decode, Some((128, 1024)));
-        assert_eq!(p.decode_topk.unwrap().0, TopkBackend::Persistent);
+        assert_eq!(p.decode, Some((128, 1024)));
         assert_eq!(p.prefill_chunks, [(0, 1536)]);
-        assert_eq!(p.prefill_topk.unwrap().0, TopkBackend::Persistent);
+        assert_eq!(p.prefill_topk.unwrap().0, 1536);
     }
 }

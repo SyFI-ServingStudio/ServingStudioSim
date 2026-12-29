@@ -1,16 +1,15 @@
 //! Sparse GQA paged attention with a sigmoid output gate: each query row attends
 //! the tokens an indexer selected (complete compressed groups plus its own open
-//! causal tail) through the block table. One public call: split-K partials and,
-//! when it splits, the merge.
+//! causal tail) through the block table. One public call: the page-table lookup
+//! of all rows (fused into the attention for a few), split-K partials and, when
+//! it splits, the merge.
 //!
 //! The physical coordinates are `(num_rows, context_len)`. The context matters
 //! past the selection budget too: selected groups scatter over the whole
 //! context, which measured +12% from 2048 to 8192 tokens and +3% more to 131072
-//! on B200 (fp8 cache, 24/2/256). `prefill_config` is the framework's launch
-//! table switch for steps that hold a prefill row; it changes time only above
-//! 1024 rows (bp = 2·rows > 2048 for two K/V heads), where it measured 1.65x.
-//! The rows axis brackets each split-K table boundary (bp = rows·kv_heads at
-//! 24, 32, 64, 128, 256, 512, 2048), and the context axis holds the selection
+//! on B200 (fp8 cache, 24/2/256). The rows are decode rows, each request its own
+//! few. The rows axis brackets each split-K table boundary (bp = rows·kv_heads
+//! at 8, 16, 32, 64, 160, 320, 640), and the context axis holds the selection
 //! width `token_topk + compress_ratio - 1` where the selection saturates; both
 //! come from the config.
 
@@ -34,7 +33,6 @@ pub struct SparseGqaPagedAttentionKernelConfig {
     pub q_dtype: DType,
     #[kv_dtype]
     pub kv_dtype: DType,
-    pub prefill_config: bool,
 }
 
 #[derive(Clone, Debug, SweepCoords, serde::Serialize, serde::Deserialize)]
@@ -45,18 +43,17 @@ pub struct SparseGqaPagedAttentionKernelInput {
 }
 
 /// Base rows: powers of two and their 1.5x midpoints up to the edge.
-const BASE_ROWS: [u32; 23] = [
-    1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 4096, 6144,
-    8192, 16384,
+const BASE_ROWS: [u32; 19] = [
+    1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048,
 ];
-/// Upper bounds of the default (SM100) split-K table rows, in base programs
-/// `num_rows * num_kv_heads` (fork `ops/qsa.py` `_select_config`).
-const SPLIT_K_BOUNDARIES: [u32; 7] = [24, 32, 64, 128, 256, 512, 2048];
-const BASE_CONTEXT: [u32; 13] = [
-    1, 4, 16, 64, 256, 512, 1024, 2048, 4096, 8192, 32768, 131072, 262144,
+/// Upper bounds of the split-K table rows, in base programs `num_rows *
+/// num_kv_heads` (vLLM v0.36.0 `ops/qsa_fp8.py` `_DECODE_CONFIG_TABLE`).
+const SPLIT_K_BOUNDARIES: [u32; 7] = [8, 16, 32, 64, 160, 320, 640];
+const BASE_CONTEXT: [u32; 12] = [
+    1, 4, 16, 64, 256, 512, 1024, 2048, 4096, 8192, 32768, 131072,
 ];
-const MAX_ROWS: u32 = 16384;
-const MAX_CONTEXT: u32 = 262144;
+const MAX_ROWS: u32 = 2048;
+const MAX_CONTEXT: u32 = 131072;
 
 /// Base rows plus, per split-K boundary, the last and first row count on
 /// either side of it for this config's K/V heads.
@@ -126,14 +123,13 @@ impl KernelSpec for SparseGqaPagedAttentionSpec {
                 .with("compress_ratio", config.compress_ratio)
                 .with("q_dtype", config.q_dtype.as_str())
                 .with("kv_dtype", config.kv_dtype.as_str())
-                .with("prefill_config", config.prefill_config)
         })
     }
 }
 
 impl SparseGqaPagedAttentionSpec {
     /// Past the last profiled context the selection is saturated and the scatter
-    /// flat (under 3% from 8192 to 262144), so the edge holds; rows past the
+    /// flat (under 3% from 8192 to 131072), so the edge holds; rows past the
     /// edge run as consecutive full-edge pieces.
     fn off_grid(
         _config: &<Self as KernelSpec>::Config,
@@ -174,9 +170,8 @@ mod tests {
             head_dim: Dim::param("head_dim", 256),
             token_topk: 2048,
             compress_ratio: 4,
-            q_dtype: DType::Bf16,
+            q_dtype: DType::Fp8E4m3,
             kv_dtype: DType::Fp8E4m3,
-            prefill_config: false,
         }
     }
 
@@ -203,35 +198,33 @@ mod tests {
                 "num_kv_heads",
                 "num_q_heads",
                 "num_rows",
-                "prefill_config",
                 "q_dtype",
                 "token_topk"
             ]
         );
     }
 
-    /// The config-derived axes must reproduce the grid the B200 rows were
-    /// profiled on (24/2/256, top-2048 over ratio 4), or every lookup misses.
+    /// The grid of the profiled B200 rows (24/2/256, top-2048 over ratio 4).
     #[test]
     fn derived_axes_match_the_profiled_grid() {
         let cfg = config();
         assert_eq!(
             rows_axis(&cfg),
             [
-                1, 2, 4, 8, 12, 13, 16, 17, 24, 32, 33, 48, 64, 65, 96, 128, 129, 192, 256, 257,
-                384, 512, 768, 1024, 1025, 1536, 2048, 4096, 6144, 8192, 16384,
+                1, 2, 4, 5, 8, 9, 16, 17, 24, 32, 33, 48, 64, 80, 81, 96, 128, 160, 161, 192, 256,
+                320, 321, 384, 512, 768, 1024, 1536, 2048,
             ]
         );
         assert_eq!(
             context_axis(&cfg),
-            [1, 4, 16, 64, 256, 512, 1024, 2048, 2051, 4096, 8192, 32768, 131072, 262144]
+            [1, 4, 16, 64, 256, 512, 1024, 2048, 2051, 4096, 8192, 32768, 131072]
         );
     }
 
     /// Catches boundaries placed for two K/V heads on another head count: each
     /// split-K switch must have a profiled row count on both sides. Odd head
-    /// counts such as 3 and 5 share no switch with the base rows and reach 504
-    /// cells, which is more to measure but no reason to refuse the config.
+    /// counts such as 3 and 5 share no switch with the base rows,
+    /// which is more to measure but no reason to refuse the config.
     #[test]
     fn rows_bracket_every_split_k_switch_for_any_kv_heads() {
         for kv_heads in [1, 3, 4, 5, 6, 8, 16] {
@@ -240,7 +233,8 @@ mod tests {
                 ..config()
             };
             let rows = rows_axis(&cfg);
-            for boundary in SPLIT_K_BOUNDARIES {
+            // One row is already past a boundary below the K/V head count.
+            for boundary in SPLIT_K_BOUNDARIES.into_iter().filter(|&boundary| boundary >= kv_heads) {
                 let inside = rows.iter().filter(|&&r| r * kv_heads <= boundary).max();
                 let outside = rows.iter().filter(|&&r| r * kv_heads > boundary).min();
                 let (Some(&inside), Some(&outside)) = (inside, outside) else {
@@ -256,14 +250,14 @@ mod tests {
     #[test]
     fn off_grid_splits_rows_and_holds_the_context_edge() {
         let input = SparseGqaPagedAttentionKernelInput {
-            num_rows: 20000,
+            num_rows: 5000,
             context_len: 1 << 20,
         };
         match SparseGqaPagedAttentionSpec::off_grid(&config(), &input, "vllm_triton") {
             OffGrid::Launches(pieces) => {
                 assert_eq!(
                     pieces.iter().map(|p| p.num_rows).collect::<Vec<_>>(),
-                    [16384, 3616]
+                    [2048, 2048, 904]
                 );
                 assert!(pieces.iter().all(|piece| matches!(
                     SparseGqaPagedAttentionSpec::off_grid(&config(), piece, "vllm_triton"),
