@@ -87,9 +87,8 @@ pub struct KimiK31VllmNvfp4TpAttnEpMoeDspark {
     #[serde(default)]
     #[param(cache_key)]
     pub token_corpus_file: Option<String>,
-    /// Graph token sizes (piecewise prefill and FULL verify): rows pad up
-    /// to the next one. Empty: eager.
-    #[serde(default)]
+    /// Graph token sizes (piecewise prefill and FULL verify): rows pad up to the next one. `[]`: eager. Required, so that leaving it out
+    /// cannot choose a price.
     pub cudagraph_capture_sizes: Vec<u32>,
 }
 

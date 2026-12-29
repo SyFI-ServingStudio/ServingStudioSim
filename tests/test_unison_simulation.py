@@ -155,7 +155,10 @@ def _ergo(arch_type: str, deployment: str, role: str, worker: dict, **arch_param
     capture's routes are measured only for the verify batches."""
     (pool,) = _public_pools(ERGO_DSPARK)["pools"].values()
     (group,) = pool["groups"]
-    kept = ("model_config", "max_model_len")
+    kept = (
+        "model_config", "max_model_len",
+        "prefill_cudagraph_capture_token_sizes", "decode_cudagraph_capture_request_sizes",
+    )  # fmt: skip
     arch = {
         "type": arch_type,
         "routing": "uniform",
@@ -185,7 +188,7 @@ def _deepseek_v41_pp(arch_params: dict | None = None, **worker) -> dict:
     (group,) = tree["pools"]["main"]["groups"]
     kept = (
         "model_config", "fp8", "routing", "token_corpus_file", "max_model_len",
-        "max_num_batched_tokens", "max_num_seqs",
+        "max_num_batched_tokens", "max_num_seqs", "cudagraph_capture_sizes",
     )  # fmt: skip
     arch = {key: group["arch"][key] for key in kept if key in group["arch"]}
     group["arch"] = {"type": "deepseek_v41_vllm_pp", "pp_size": 4, **arch, **(arch_params or {})}

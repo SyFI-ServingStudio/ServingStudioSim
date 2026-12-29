@@ -120,9 +120,10 @@ fn verify_graphs_hold_whole_requests() {
     assert_eq!(verify_capture_sizes(&base, 6)[..4], [6, 12, 18, 24]);
 }
 
-/// Outside attention every pass launches the rows of its graph; attention launches the real ones.
+/// A uniform decode step replays one graph, so all of attention runs the graph's rows. A draft pass and a step with prefill break the graph
+/// inside attention: the search, the sparse attention and V-up run the step's own rows, the projections around them the graph's.
 #[test]
-fn a_step_launches_the_graph_rows_outside_attention() {
+fn attention_launches_the_rows_its_graph_replays() {
     let bridge = PerfApiBridge::structure_only().answering_misses();
     let build = |capture_sizes: &[u32]| {
         let (model, demand) = (model_cfg(), |layers, group_size| Routing::Uniform.demand(layers, group_size, 4));
@@ -141,17 +142,25 @@ fn a_step_launches_the_graph_rows_outside_attention() {
     assert_eq!(rows(&build(&[])), (42, 7));
     assert_eq!(rows(&build(&[8, 16, 32, 48, 64])), (48, 12));
     let model = build(&[8, 48, 64]);
-    let evaluated = evaluate_speculative(&model, model.forward.tree().clone(), &batch);
-    let launched = |call: &str, field: &str| {
+    let launched_in = |batch: &SpeculativeArchInput, call: &str, field: &str| {
+        let evaluated = evaluate_speculative(&model, model.forward.tree().clone(), batch);
         let mut rows: Vec<u64> = call_inputs(&evaluated, call, field).iter().map(|rows| rows.as_u64().unwrap()).collect();
         rows.sort_unstable();
         rows.dedup();
         rows
     };
+    let launched = |call: &str, field: &str| launched_in(&batch, call, field);
     // The verify and the first draft pass, then the four recurrent ones.
     assert_eq!(launched("moe.router", "m"), [12, 48]);
     assert_eq!(launched("mtp.concat", "num_tokens"), [12, 48]);
-    assert_eq!(launched("attention.o_proj", "m"), [7, 42]);
+    assert_eq!(launched("attention.o_proj", "m"), [12, 48]);
+    assert_eq!(launched("indexer.q_proj", "m"), [12, 48]);
+    // The target's 48 rows are eight requests; the draft passes score the seven real ones.
+    assert_eq!(launched("indexer.decode_logits", "batch_size"), [7, 8]);
+    // Seven rows of prefill and 30 of decode, in the graph of 48.
+    let mixed = speculative_iteration(5, vec![speculative_group(&[(100, 7)], &[(3_000, 6); 5])]);
+    assert_eq!(launched_in(&mixed, "attention.o_proj", "m"), [12, 48]);
+    assert_eq!(launched_in(&mixed, "indexer.decode_logits", "batch_size"), [5, 6]);
 }
 
 /// One group's speculative input. decodes is (context, verify rows).

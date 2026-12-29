@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 use language::batch::{IterationBatch, RowCountSource};
 use language::compile::export::export;
-use language::compile::trace::MixedDurations;
+use language::compile::trace::SlotDurations;
 use kernel::bridge::DType;
 use kernel::kernels::SingleGemmSpec;
 use kernel::{BackendDefaults, Dim, PerfApiBridge};
@@ -35,7 +35,7 @@ fn tokens(count: u32) -> IterationBatch {
 fn exported(recording: &Recording, batch: &IterationBatch) -> Result<Value, String> {
     let defaults = BackendDefaults::new().kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["transformer_engine"]);
     let compiled = CompiledProgram::build(recording, "forward", "test", LayerFolding::AllIdentical, &defaults, &PerfApiBridge::structure_only()).unwrap();
-    export(recording, "forward", &compiled, batch, |batch| MixedDurations::placeholder_only(&compiled, batch, |_| 1.0), 0)
+    export(recording, "forward", &compiled, batch, |batch| SlotDurations::without_data(&compiled, batch), 0)
 }
 
 fn shape(ir: &Value, name: &str) -> Value {

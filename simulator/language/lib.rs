@@ -12,7 +12,7 @@
 //!   GPU.
 //! - [`listing`]: what a program launches in one iteration, call by call (`simulator unison-kernels`).
 //! - [`report`]: consistency checks on a recording (gradient writes and stash in training) and the memory account.
-//! - [`trace`]: every call's start and end as a Chrome trace (Perfetto, lanes as in nsys), with measured and placeholder durations.
+//! - [`trace`]: every call's start and end as a Chrome trace (Perfetto, lanes as in nsys), with measured durations.
 
 // The derive macros emit `::language::...` paths; this makes them resolve inside this crate too.
 extern crate self as language;

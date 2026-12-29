@@ -67,12 +67,9 @@ pub struct InklingVllmNvfp4RelAttnMoe {
     #[serde(default)]
     #[param(cache_key)]
     pub token_corpus_file: Option<String>,
-    /// vLLM `--cudagraph-capture-sizes`. Every kernel but attention runs
-    /// on the token count padded up to the next captured size; attention
-    /// on a uniform-decode step runs at the padded request count. The
-    /// sizes also decide whether the sink experts overlap the routed call
-    /// (FULL-graph decode or eager steps only). Empty: no padding (eager).
-    #[serde(default)]
+    /// vLLM `--cudagraph-capture-sizes`. Every kernel but attention runs on the token count padded up to the next captured size; attention
+    /// on a uniform-decode step runs at the padded request count. The sizes also decide whether the sink experts overlap the routed call
+    /// (FULL-graph decode or eager steps only). `[]`: no padding (eager). Required, so that leaving it out cannot choose a price.
     pub cudagraph_capture_sizes: Vec<u32>,
 }
 

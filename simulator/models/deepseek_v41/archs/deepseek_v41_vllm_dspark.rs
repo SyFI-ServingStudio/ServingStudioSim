@@ -8,7 +8,7 @@ use schema_derive::ParamStruct;
 use serde::Deserialize;
 
 use super::{
-    constants, dspark_draft, model_cfg, default_decoder_swa_bounded_replay, default_deepseek_v41_cudagraph_capture_sizes, default_dspark_draft_tokens,
+    constants, dspark_draft, model_cfg, default_decoder_swa_bounded_replay, default_dspark_draft_tokens,
 };
 use crate::programs::whole_model::{DeepseekV41SpeculativeModel, Deployment};
 use crate::rules::vllm::{resolve_max_model_len, DeepseekV41VllmParallel, EP_SIZE, TP_SIZE};
@@ -55,10 +55,8 @@ pub struct DeepseekV41VllmDspark {
     /// The engine's `max_num_seqs`, as for `deepseek_v41_vllm`.
     #[param(cache_key)]
     pub max_num_seqs: u32,
-    /// vLLM `--cudagraph-capture-sizes`, as for `deepseek_v41_vllm`; the
-    /// FULL verify and draft graphs' request counts derive from it at the
-    /// verify width. Omitted: vLLM's default list up to 2048. Empty: eager.
-    #[serde(default = "default_deepseek_v41_cudagraph_capture_sizes")]
+    /// vLLM `--cudagraph-capture-sizes`, as for `deepseek_v41_vllm`; the FULL verify and draft graphs' request counts derive from it at the
+    /// verify width. `[]`: eager. Required, so that leaving it out cannot choose a price.
     pub cudagraph_capture_sizes: Vec<u32>,
 }
 

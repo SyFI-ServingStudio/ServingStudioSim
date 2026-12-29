@@ -31,14 +31,14 @@ use crate::compile::report;
 use crate::query_shard;
 use crate::math::OpMath;
 use crate::compile::SlotLaunches;
-use crate::compile::trace::{DurationSource, MixedDurations};
+use crate::compile::trace::{DurationSource, SlotDurations};
 
 /// Version of the IR; the executor accepts only its own.
 pub const IR_VERSION: u32 = 5;
 
-/// The execution IR of rank `rank` of program `program` on `batch`. `predict` predicts every slot on a batch ([`trace::mixed_durations`],
-/// or [`MixedDurations::placeholder_only`] in tests).
-pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, batch: &IterationBatch, predict: impl Fn(&IterationBatch) -> MixedDurations, rank: u32)
+/// The execution IR of rank `rank` of program `program` on `batch`. `predict` predicts every slot on a batch ([`trace::measured_durations`],
+/// or [`SlotDurations::without_data`] in tests).
+pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, batch: &IterationBatch, predict: impl Fn(&IterationBatch) -> SlotDurations, rank: u32)
     -> Result<Value, String> {
     if !batch.rank_batches.is_empty() {
         return Err("the execution IR only supports programs with the same batch on every rank".to_string());
@@ -144,7 +144,7 @@ pub fn export(recording: &Recording, program: &str, compiled: &CompiledProgram, 
 /// backend. `backend` is the one all launches share, or null. The time
 /// comes from `priced`; it is null when no row covers a launch, and when the simulation prices the slot by a rule (`price_rule`) that the
 /// launches do not add up to.
-fn launches_of(index: usize, kind: &str, config: &Value, launches: &SlotLaunches, durations: &MixedDurations, priced: &MixedDurations) -> Result<Value, String> {
+fn launches_of(index: usize, kind: &str, config: &Value, launches: &SlotLaunches, durations: &SlotDurations, priced: &SlotDurations) -> Result<Value, String> {
     let entry = inventory::iter::<KernelQueryEntry>.into_iter().find(|entry| entry.kind == kind).ok_or_else(|| format!("the kernel registry has no kind {kind}"))?;
     let first_candidate = config["backends"][0].as_str().ok_or("the config has no candidate backend")?;
     let config_of = |launch: usize| launches.own_config(launch).unwrap_or(config);

@@ -58,12 +58,9 @@ pub struct MimoV2VllmFp8SwaMoe {
     #[serde(default)]
     #[param(cache_key)]
     pub token_corpus_file: Option<String>,
-    /// vLLM `--cudagraph-capture-sizes` (FULL_AND_PIECEWISE). Every kernel
-    /// but attention runs on the token count padded up to the next
-    /// captured size; attention on a uniform-decode step runs at the
-    /// padded request count from a FULL graph. Empty: no padding, no graphs
-    /// (eager).
-    #[serde(default)]
+    /// vLLM `--cudagraph-capture-sizes` (FULL_AND_PIECEWISE). Every kernel but attention runs on the token count padded up to the next
+    /// captured size; attention on a uniform-decode step runs at the padded request count from a FULL graph. `[]`: no padding, no graphs
+    /// (eager). Required, so that leaving it out cannot choose a price.
     pub cudagraph_capture_sizes: Vec<u32>,
 }
 

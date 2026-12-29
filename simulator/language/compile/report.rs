@@ -251,14 +251,44 @@ pub enum MemoryAccuracy {
     /// Sequential: recording order is execution order, and the peak is reliable.
     Reliable,
     /// The program has structures the timeline does not model. Each reason names one and how it is off.
-    Approximate { reasons: Vec<String> },
+    Approximate { reasons: Vec<Inaccuracy> },
+}
+
+/// Something the timeline does not model, or cannot size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Inaccuracy {
+    /// `dsl::when`.
+    ExclusiveBranches,
+    /// `dsl::select`.
+    Select,
+    /// `dsl::per_rank`.
+    PerRank,
+    /// `dsl::start_async`; only in recording order.
+    AsyncStreams,
+    /// Tensors without a row count on this batch.
+    UnknownSizes(Vec<String>),
+}
+
+impl fmt::Display for Inaccuracy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Inaccuracy::ExclusiveBranches => formatter.write_str("uses dsl::when: the calls of exclusive branches are all on the timeline, so the tensors of both branches count"),
+            Inaccuracy::Select => formatter.write_str("uses dsl::select: the join's storage is looked up only on the when_true side, so the when_false tensors do not count after it"),
+            Inaccuracy::PerRank => formatter.write_str("uses dsl::per_rank: all ranks' calls share one timeline, which is not the memory of one GPU"),
+            Inaccuracy::AsyncStreams => formatter.write_str("uses dsl::start_async: calls on async streams sit between compute calls in recording order, and tensors alive at the same time as compute are not added up; use scheduled_memory"),
+            Inaccuracy::UnknownSizes(tensors) => write!(formatter, "{} tensors have no row count on this batch and are not counted: {}", tensors.len(), tensors.join(", ")),
+        }
+    }
 }
 
 impl fmt::Display for MemoryAccuracy {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             MemoryAccuracy::Reliable => write!(formatter, "reliable (a sequential program, or scheduled by stream)"),
-            MemoryAccuracy::Approximate { reasons } => write!(formatter, "approximate: {}", reasons.join("; ")),
+            MemoryAccuracy::Approximate { reasons } => {
+                let reasons: Vec<String> = reasons.iter().map(Inaccuracy::to_string).collect();
+                write!(formatter, "approximate: {}", reasons.join("; "))
+            }
         }
     }
 }
@@ -272,19 +302,9 @@ pub fn memory_accuracy(recording: &Recording, program: usize) -> MemoryAccuracy 
         .any(|value| passes_through_select(recording, *value));
     let has_per_rank = calls.iter().any(|call| call.scopes.iter().any(|scope| matches!(scope, Scope::Rank { .. })));
     let has_async = calls.iter().any(|call| async_scope_of(call).is_some());
-    let mut reasons = Vec::new();
-    if has_when {
-        reasons.push("uses dsl::when: the calls of exclusive branches are all on the timeline, so the tensors of both branches count".to_string());
-    }
-    if has_select {
-        reasons.push("uses dsl::select: the join's storage is looked up only on the when_true side, so the when_false tensors do not count after it".to_string());
-    }
-    if has_per_rank {
-        reasons.push("uses dsl::per_rank: all ranks' calls share one timeline, which is not the memory of one GPU".to_string());
-    }
-    if has_async {
-        reasons.push("uses dsl::start_async: calls on async streams sit between compute calls in recording order, and tensors alive at the same time as compute are not added up; use scheduled_memory".to_string());
-    }
+    let reasons: Vec<Inaccuracy> = [
+        (has_when, Inaccuracy::ExclusiveBranches), (has_select, Inaccuracy::Select), (has_per_rank, Inaccuracy::PerRank), (has_async, Inaccuracy::AsyncStreams),
+    ].into_iter().filter(|(used, _)| *used).map(|(_, reason)| reason).collect();
     if reasons.is_empty() { MemoryAccuracy::Reliable } else { MemoryAccuracy::Approximate { reasons } }
 }
 
@@ -294,9 +314,7 @@ fn scheduled_memory_accuracy(recording: &Recording, program: usize) -> MemoryAcc
     match memory_accuracy(recording, program) {
         MemoryAccuracy::Reliable => MemoryAccuracy::Reliable,
         MemoryAccuracy::Approximate { reasons } => {
-            let kept: Vec<String> = reasons.into_iter()
-                .filter(|reason| !reason.starts_with("uses dsl::start_async"))
-                .collect();
+            let kept: Vec<Inaccuracy> = reasons.into_iter().filter(|reason| *reason != Inaccuracy::AsyncStreams).collect();
             if kept.is_empty() { MemoryAccuracy::Reliable } else { MemoryAccuracy::Approximate { reasons: kept } }
         }
     }
@@ -311,7 +329,7 @@ impl MemoryAccuracy {
             MemoryAccuracy::Reliable => Vec::new(),
             MemoryAccuracy::Approximate { reasons } => reasons,
         };
-        reasons.push(format!("{} tensors have no row count on this batch and are not counted: {}", unknown.len(), unknown.join(", ")));
+        reasons.push(Inaccuracy::UnknownSizes(unknown.to_vec()));
         MemoryAccuracy::Approximate { reasons }
     }
 }

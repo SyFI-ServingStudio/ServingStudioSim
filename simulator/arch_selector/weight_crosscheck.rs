@@ -6,7 +6,7 @@
 use crate::arch_selector::build::{
     build_iter_model, build_speculative_iter_model, builds_speculative_model,
 };
-use crate::arch_selector::config::IterArchSel;
+use crate::arch_selector::test_selector::test_selector;
 use contract::weight_layout::WeightFormat;
 use contract::{
     ArchGroupInput, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput,
@@ -49,34 +49,6 @@ fn prefill_step(groups: u32, rows: u32) -> UnifiedArchInput {
             .collect(),
         ..Default::default()
     }
-}
-
-/// The DSL program of `block`, with every param it leaves out at its schema
-/// default, as `cost-trees` builds it. The weights do not depend on the experts'
-/// load, so an MoE block that names no routing gets the synthetic even one.
-fn selector(block: serde_json::Value) -> IterArchSel {
-    let schema = crate::commands::list_params::list_params();
-    let tag = block["type"].as_str().unwrap();
-    let mut arch = serde_json::Map::new();
-    let common = schema["arch_common"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let own = schema["providers"]["arch"]["iter_wise"][tag]["params"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    for param in common.iter().chain(&own) {
-        if let Some(default) = param.get("default") {
-            arch.insert(param["name"].as_str().unwrap().into(), default.clone());
-        }
-    }
-    if own.iter().any(|param| param["name"] == "routing") {
-        arch.insert("routing".into(), "uniform".into());
-    }
-    arch.extend(block.as_object().unwrap().clone());
-    let selector: IterArchSel = serde_json::from_value(serde_json::Value::Object(arch)).unwrap();
-    selector
 }
 
 fn number(config: &Value, key: &str) -> Option<u64> {
@@ -326,7 +298,7 @@ fn report_sides(label: String, tree: f64, by_leaf: &[(String, f64)], layout: f64
 fn check(block: Value, gpu: &str, tokens: u32) -> Sides {
     let label = block.to_string();
     let bridge = PerfApiBridge::structure_only().answering_misses();
-    let model = build_iter_model(&selector(block), gpu, "unified", &bridge).unwrap();
+    let model = build_iter_model(&test_selector(&block), gpu, "unified", &bridge).unwrap();
     // One group per attention DP group, `tokens` decode rows between them.
     let groups = u32::from(model.num_attn_dp_groups().max(1));
     let requests = tokens.div_ceil(groups);
@@ -404,7 +376,7 @@ fn lm_head_per_gpu(report: &Value) -> f64 {
 fn check_speculative(block: Value, gpu: &str, requests: u32, reread: u64) -> [Sides; 2] {
     let label = block.to_string();
     let bridge = PerfApiBridge::structure_only().answering_misses();
-    let selector = selector(block);
+    let selector = test_selector(&block);
     assert!(builds_speculative_model(&selector));
     let (model, draft_tokens) =
         build_speculative_iter_model(&selector, gpu, "unified", &bridge).unwrap();
@@ -732,7 +704,7 @@ fn minimax_m4_official_graphs_read_their_layout() {
         let label = format!("{block} at {requests} requests");
         let bridge = PerfApiBridge::structure_only().answering_misses();
         let (model, k) =
-            build_speculative_iter_model(&selector(block), "B300-SXM-288GB", "unified", &bridge)
+            build_speculative_iter_model(&test_selector(&block), "B300-SXM-288GB", "unified", &bridge)
                 .unwrap();
         let batch = verify_step(k, 1, requests);
         model.check_input(&batch).unwrap();

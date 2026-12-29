@@ -68,10 +68,8 @@ pub struct Glm53FlashVllmNvfp4DpAttnEpMoe {
     #[serde(default)]
     #[param(cache_key)]
     pub token_corpus_file: Option<String>,
-    /// vLLM `--cudagraph-capture-sizes`. When every rank's batch fits a
-    /// captured size, all ranks pad to the busiest rank's graph; otherwise
-    /// they run eager on their own rows. Empty: always eager.
-    #[serde(default)]
+    /// vLLM `--cudagraph-capture-sizes`. When every rank's batch fits a captured size, all ranks pad to the busiest rank's graph; otherwise
+    /// they run eager on their own rows. `[]`: always eager. Required, so that leaving it out cannot choose a price.
     pub cudagraph_capture_sizes: Vec<u32>,
     /// The two sparse-MLA layout copies of vLLM fork 3f667d7: the
     /// `q_concat` transpose copy of the absorbed query and the `masked_fill_`

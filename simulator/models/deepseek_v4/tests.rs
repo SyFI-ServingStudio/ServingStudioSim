@@ -12,7 +12,7 @@ use kernel::PerfApiBridge;
 use language::batch::IterationBatch;
 use language::compile::CompiledProgram;
 use model_testing::test_support::{config_file, exact_totals, missing_profile_rows, tree_from, Evaluated};
-use language::compile::trace::mixed_durations;
+use language::compile::trace::measured_durations;
 
 fn model_cfg() -> DeepseekV4ModelCfg {
     let config = config_file("deepseek_v4_flash_0731.json");
@@ -85,7 +85,7 @@ fn evaluate(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInput) -> Evalu
 fn check_launches(context: &str, compiled: &CompiledProgram, batch: &IterationBatch, evaluated: &Evaluated, bridge: Option<&PerfApiBridge>) {
     const ELEMENTWISE_GRID_EDGE: u64 = 65_536;
     let launches = compiled.slot_launches(batch);
-    let summed = bridge.map(|bridge| mixed_durations(compiled, batch, bridge, |_| 0.0));
+    let summed = bridge.map(|bridge| measured_durations(compiled, batch, bridge));
     for (index, slot) in compiled.tree().slots.iter().enumerate() {
         let time = evaluated.slots[index].m.time_ms;
         assert_eq!(launches[index].is_some(), time > 0.0, "{context} {}: launched {}, time {time}", slot.name, launches[index].is_some());

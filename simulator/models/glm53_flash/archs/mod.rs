@@ -76,7 +76,7 @@ mod tests {
         // Kernel backends are not arch params (the run config's
         // `backends` override picks them); only the layout params are.
         let path = |extra: serde_json::Value| {
-            let mut params = json!({ "model_config": "", "fp8": false, "pp_size": 8, "routing": "uniform" });
+            let mut params = json!({ "model_config": "", "fp8": false, "pp_size": 8, "routing": "uniform", "cudagraph_capture_sizes": [] });
             params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             let arch: Glm53FlashVllmNvfp4PpKdaDsaMoe = serde_json::from_value(params).unwrap();
             checked_kernel_path(Glm53FlashKernelPath {
@@ -99,7 +99,7 @@ mod tests {
     #[test]
     fn glm53_flash_tags_reject_the_other_checkpoint() {
         let bridge = PerfApiBridge::structure_only();
-        let params = |config: &str, fp8: bool| json!({ "model_config": config_file(config), "fp8": fp8, "routing": "uniform" });
+        let params = |config: &str, fp8: bool| json!({ "model_config": config_file(config), "fp8": fp8, "routing": "uniform", "cudagraph_capture_sizes": [] });
         let nvfp4 = |config: &str, fp8: bool| {
             let arch: Glm53FlashVllmNvfp4KdaDsaMoe = serde_json::from_value(params(config, fp8)).unwrap();
             arch.build("test".into(), "NVIDIA B200", &bridge).map(|_| ())

@@ -109,7 +109,7 @@ fn reading_unstashed_forward_value_is_reported() {
 
 // ───── Async streams: missing waits and memory by time ─────
 
-use language::compile::report::{program_memory, scheduled_memory, MemoryAccuracy};
+use language::compile::report::{program_memory, scheduled_memory, Inaccuracy, MemoryAccuracy};
 use kernel::kernels::{ElementwiseSpec, SingleGemmSpec};
 use kernel::{BackendDefaults, LeafMetrics, PerfApiBridge};
 use language::batch::IterationBatch;
@@ -177,7 +177,7 @@ fn scheduled_memory_stacks_concurrent_values() {
     // compute.first + compute.second = 3·2048.
     let sequential = program_memory(&recording, 0, &batch);
     assert_eq!(sequential.peak, 3 * 2048 * tokens);
-    assert!(matches!(&sequential.accuracy, MemoryAccuracy::Approximate { reasons } if reasons.iter().any(|reason| reason.contains("start_async"))));
+    assert!(matches!(&sequential.accuracy, MemoryAccuracy::Approximate { reasons } if reasons.contains(&Inaccuracy::AsyncStreams)));
     // By time (1 ms a step): at t = 1 both streams' first outputs (each read by its second until t = 2) and both second outputs are
     // alive, one async first more than in recording order: 4·2048.
     let scheduled = scheduled_memory(&recording, 0, &batch, &schedule);

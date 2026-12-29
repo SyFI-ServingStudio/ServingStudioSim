@@ -144,7 +144,7 @@ impl MegaMoeBlock {
     /// activations are those of the rank with the most rows; all rows go to the experts.
     fn routed(&self, name: &str, activations: Tensor, selected: Tensor, shared: Option<FusedSharedExperts>) -> Tensor {
         let busiest = MegaMoeRankInputs { activations, selected: &[selected], experts: &[self.experts_weight] };
-        op::mega_moe(name, &[busiest], RowCountSource::PaddedTokens, shared, DType::Mxfp8E4m3, &self.experts, true)[0]
+        op::mega_moe(name, &[busiest], RowCountSource::Tokens, shared, DType::Mxfp8E4m3, &self.experts, true)[0]
     }
 
     fn moe(&self, attention_output: Tensor, residual: Tensor) -> Tensor {

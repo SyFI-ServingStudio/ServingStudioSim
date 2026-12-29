@@ -33,7 +33,8 @@ use super::floors::{self, SemanticWork};
 use super::fold;
 use super::grid_peaks;
 use super::location::{validate_semantics, LocationMap};
-use super::prepare::{self, is_communication_kind, SectionFoldPlan};
+use cost_tree::is_communication_kind;
+use super::prepare::{self, SectionFoldPlan};
 use super::spec::{load_gpu_spec, GpuSpec};
 use super::{
     FLOORS_TARGET_SAMPLED_ITERS, FLOORS_TARGET_SAMPLED_PREFILL_ITERS, FOLD_RUNGS,

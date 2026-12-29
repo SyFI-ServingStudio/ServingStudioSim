@@ -1513,7 +1513,7 @@ mod tests {
         assert!(matches!(attn, PredictArchSel::Attn(_)));
 
         let spec: PredictArchSel = serde_json::from_str(
-            r#"{"speculative_iter": {"type": "glm52_vllm_nvfp4_dsa_moe_speculative", "model_config": "model/config/glm52_nvfp4.json", "ep_size": 4, "nvl_num_gpu": 4, "max_model_len": 8192, "fp8": false, "draft_tokens": 5, "routing": "uniform"}}"#,
+            r#"{"speculative_iter": {"type": "glm52_vllm_nvfp4_dsa_moe_speculative", "model_config": "model/config/glm52_nvfp4.json", "ep_size": 4, "nvl_num_gpu": 4, "max_model_len": 8192, "fp8": false, "draft_tokens": 5, "routing": "uniform", "cudagraph_capture_sizes": []}}"#,
         ).unwrap();
         assert!(matches!(spec, PredictArchSel::SpeculativeIter(_)));
 

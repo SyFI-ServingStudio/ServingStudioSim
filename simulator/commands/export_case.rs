@@ -196,7 +196,7 @@ pub fn generate(case: &ExportCase) -> Result<Value, String> {
         .map_err(|error| format!("cannot build the program: {error}"));
     let (recording, compiled) = build()?;
     let bridge = PerfApiBridge::new().map_err(|error| format!("the Python perf_api bridge does not start (check PYO3_PYTHON / LD_LIBRARY_PATH / PYTHONPATH): {error}"))?;
-    let predict = |batch: &IterationBatch| trace::mixed_durations(&compiled, batch, &bridge, |_| 0.0);
+    let predict = |batch: &IterationBatch| trace::measured_durations(&compiled, batch, &bridge);
     let mut ir = export::export(&recording, tensor_parallel::LAYER_RANGE_PROGRAM, &compiled, &batch, predict, case.rank)?;
     let durations = predict(&batch);
     ir["query_sharding"] = case.query_sharding(&batch, &model);
@@ -215,7 +215,7 @@ pub fn generate(case: &ExportCase) -> Result<Value, String> {
         "slots": ir["slots"].as_array().unwrap().iter().filter(|slot| slot["executed"] == true).map(|slot| json!({
             "name": slot["name"], "kind": slot["kind"], "backend": slot["backend"], "prediction": slot["prediction"],
         })).collect::<Vec<_>>(),
-        "no_prediction": durations.placeholder_reasons.iter().map(|((kind, reason), slots)| json!({ "kind": kind, "reason": reason, "slots": slots })).collect::<Vec<_>>(),
+        "no_prediction": durations.no_data_reasons.iter().map(|((kind, reason), slots)| json!({ "kind": kind, "reason": reason, "slots": slots })).collect::<Vec<_>>(),
     }))
 }
 
@@ -241,7 +241,7 @@ mod tests {
     use super::*;
     use kernel::kernels::engine::KernelQueryEntry;
     use language::dsl::DEFAULT_STREAM;
-    use language::compile::trace::MixedDurations;
+    use language::compile::trace::SlotDurations;
     use kernel::routing::RoutingDistribution;
 
     fn layer_ir(layer: u32, requests: u32) -> Value {
@@ -278,7 +278,7 @@ mod tests {
         let (recording, compiled) = tensor_parallel::build_layer_range(&model, &parallel, &demand, &constants, case.kernel_paths(), case.layer..case.layer + case.layer_count, call_backends,
             &PerfApiBridge::structure_only()).unwrap();
         let batch = case.with_query_shard(iteration_batch(&case, &capture_sizes()).unwrap(), &model);
-        let predict = |batch: &IterationBatch| MixedDurations::placeholder_only(&compiled, batch, |_| 1.0);
+        let predict = |batch: &IterationBatch| SlotDurations::without_data(&compiled, batch);
         let mut ir = export::export(&recording, tensor_parallel::LAYER_RANGE_PROGRAM, &compiled, &batch, predict, case.rank).unwrap();
         ir["query_sharding"] = case.query_sharding(&batch, &model);
         ir

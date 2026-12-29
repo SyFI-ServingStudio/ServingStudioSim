@@ -34,7 +34,7 @@ use std::sync::Arc;
 use kernel::{BackendDefaults, BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode, LeafMetrics, PerfApiBridge, SlotInput, SlotOrigin};
 #[cfg(debug_assertions)]
 use kernel::kernels::engine::kernel_evals;
-use crate::batch::{BatchPath, BatchPredicate, IterationBatch, RowCountSource};
+use crate::batch::{self, BatchCondition, BatchPath, BatchPredicate, IterationBatch, RowCountSource};
 use crate::compile::blocks::{BlockPlan, ProgramBlocks, TreeScope};
 pub use crate::compile::blocks::{ScheduleResult, ScheduledCall, StreamSummary};
 use crate::dsl::{self, async_scope_of, CallKind, Extent, Recording, Scope};
@@ -154,10 +154,11 @@ impl CompiledProgram {
         let program_index = recording.program_index(program);
         reject_unknown_backend_calls(recording, backend_defaults, program)?;
         // A key prints a whole kernel config, an expert demand table included: once per call.
-        let op_fold_keys: Vec<String> = recording.calls.iter()
-            .map(|call| call.op_description.as_ref().filter(|_| call.program_index == program_index).map_or_else(String::new, |description| description.fold_key()))
-            .collect();
-        reject_undeclared_row_counts(recording, program_index, program, &op_fold_keys)?;
+        let (op_fold_keys, op_row_names): (Vec<String>, Vec<BTreeSet<&str>>) = recording.calls.iter()
+            .map(|call| batch::names_printed_by(|| call.op_description.as_ref().filter(|_| call.program_index == program_index)
+                .map_or_else(String::new, |description| description.fold_key())))
+            .unzip();
+        reject_undeclared_row_counts(recording, program_index, program, &op_row_names)?;
         let block_plan = BlockPlan::new(recording, program_index)
             .map_err(|reason| BuildError::InvalidProgram { program: program.to_string(), reason })?;
         let (tree_scopes, needs_blocks) = match block_plan.tree_scopes(recording) {
@@ -300,7 +301,7 @@ impl CompiledProgram {
     /// Each slot's Input in this iteration and whether it runs (every enclosing `dsl::when` holds and the op itself launches it), in slot
     /// order. Times no kernel: every op is evaluated as inactive (`BuiltOp::eval` with active = false writes zeros but still records the
     /// Input), so programs compiled with `PerfApiBridge::structure_only()` work too. The timeline looks up durations by slot with it (see
-    /// `language::compile::trace::mixed_durations`).
+    /// `language::compile::trace::measured_durations`).
     pub fn slot_inputs(&self, batch: &IterationBatch) -> (Vec<SlotInput>, Vec<bool>) {
         self.visit_slots(batch, |_, _, _| {})
     }
@@ -690,24 +691,27 @@ fn check_launches(name: &str, built_op: &dyn BuiltOp, batch: &IterationBatch, ac
 
 /// Fails when a call counts rows by a name the deployment did not declare with [`dsl::provide_row_counts`]: evaluation would only
 /// panic once a batch comes in.
-fn reject_undeclared_row_counts(recording: &Recording, program_index: usize, program: &str, op_fold_keys: &[String]) -> Result<(), BuildError> {
+fn reject_undeclared_row_counts(recording: &Recording, program_index: usize, program: &str, op_row_names: &[BTreeSet<&'static str>]) -> Result<(), BuildError> {
     let named_rows = |extents: &[Extent]| extents.iter().filter_map(|extent| match extent {
-        Extent::BatchRows(RowCountSource::Named(name)) | Extent::BatchRowsOn(RowCountSource::Named(name), _) => Some(name.to_string()),
+        Extent::BatchRows(RowCountSource::Named(name)) | Extent::BatchRowsOn(RowCountSource::Named(name), _) => Some(*name),
         _ => None,
     }).collect::<Vec<_>>();
-    let mut undeclared: BTreeMap<String, String> = BTreeMap::new();
-    let mut check = |names: Vec<String>, user: &str| for name in names {
-        if !recording.provided_row_counts.contains(name.as_str()) {
+    let mut undeclared: BTreeMap<&str, String> = BTreeMap::new();
+    let mut check = |names: Vec<&'static str>, user: &str| for name in names {
+        if !recording.provided_row_counts.contains(name) {
             undeclared.entry(name).or_insert_with(|| user.to_string());
         }
     };
-    for (call, op_fold_key) in recording.calls.iter().zip(op_fold_keys).filter(|(call, _)| call.program_index == program_index) {
+    for (call, op_names) in recording.calls.iter().zip(op_row_names).filter(|(call, _)| call.program_index == program_index) {
         for &tensor in call.reads.iter().chain(&call.writes) {
             check(named_rows(&recording.tensor_info(tensor).shape), &call.name);
         }
-        // Predicates and fold keys print every row count that evaluating them looks up.
-        call.predicates.iter().for_each(|(predicate, _)| check(named_row_counts_in(&format!("{predicate:?}")), &call.name));
-        check(named_row_counts_in(op_fold_key), &call.name);
+        for (predicate, _) in &call.predicates {
+            if let BatchCondition::RowCountAtMost { row_count_source: RowCountSource::Named(name), .. } = predicate.condition {
+                check(vec![name], &call.name);
+            }
+        }
+        check(op_names.iter().copied().collect(), &call.name);
     }
     for element_counts in recording.element_count_checks.iter().filter(|check| check.program_index == program_index) {
         element_counts.shapes.iter().for_each(|shape| check(named_rows(shape), &element_counts.name));
@@ -721,16 +725,6 @@ fn reject_undeclared_row_counts(recording: &Recording, program_index: usize, pro
         reason: format!("no batch promises the row counts {}: list them in the deployment's dsl::provide_row_counts (declared: {:?})",
             undeclared.join(", "), recording.provided_row_counts),
     })
-}
-
-/// Every `x` in a debug print's `Named("x")`; fold keys nested in a composite op's print have their quotes escaped.
-fn named_row_counts_in(text: &str) -> Vec<String> {
-    text.split("Named(").skip(1)
-        .filter_map(|rest| {
-            let rest = rest.trim_start_matches('\\').strip_prefix('"')?;
-            Some(rest[..rest.find(['"', '\\'])?].to_string())
-        })
-        .collect()
 }
 
 /// An [`ElementCountCheck`](dsl::ElementCountCheck) with its batch paths looked up.

@@ -1,4 +1,9 @@
 //! Sparse MLA + DSA indexer, for one rank's heads (every rank has the whole indexer and the whole latent KV).
+//!
+//! vLLM breaks the CUDA graph inside attention. The projections, norms, RoPE and the indexer's quantization before the break and o_proj after
+//! it launch the graph's rows (the attention batch's `PaddedTokens`); from the cache writes through V-up the step runs on its own rows
+//! (`Tokens`). A uniform decode step replays one graph without the break, and then `Tokens` are the graph's rows as well
+//! ([`crate::batch::with_graph_rows`]). In an eager step the two counts are equal.
 
 use crate::config::Glm52ModelCfg;
 use op::compound::vllm_prefill_chunks::{VLLM_INDEXER_MAX_LOGITS_MB, VllmPrefillBudget};
@@ -193,24 +198,30 @@ impl SparseMlaBlock {
         op::gemm(name, input, weight.transposed(), GemmOutput::New)
     }
 
-    /// Call on the attention batch. Adds the previous sublayer's output to the residual stream, normalizes, then runs attention. selected
-    /// holds the indices from the latest layer with an indexer; a layer that computes its own replaces it. Returns [Tokens, hidden], not
-    /// yet summed over the ranks that split the heads. A rank with no rows writes zero (except for the indexer's shards, see
-    /// [`INDEXER_PREFILL`]).
+    /// Call on the attention batch, with inputs [rows, hidden]. Adds the previous sublayer's output to the residual stream,
+    /// normalizes, then runs attention. selected holds the indices from the latest layer with an indexer; a layer that computes its own
+    /// replaces it. Returns [PaddedTokens, hidden], not yet summed over the ranks that split the heads. A rank with no rows writes zero
+    /// (except for the indexer's shards, see [`INDEXER_PREFILL`]).
     pub fn forward(&self, sublayer_output: Tensor, residual: Tensor, selected: &mut Option<SelectedTokens>) -> Tensor {
-        let input = dsl::when(&has_rows(RowCountSource::Tokens), || op::residual_rms_norm("attention.input_add_rms_norm", sublayer_output, residual, self.input_norm));
+        let graph_rows = |value: Tensor, name: &str| dsl::view_with_rows(value, RowCountSource::PaddedTokens, name);
+        let (sublayer_output, residual) = (graph_rows(sublayer_output, "attention.input_rows"), graph_rows(residual, "attention.residual_rows"));
+        let input = dsl::when(&has_rows(RowCountSource::PaddedTokens), || op::residual_rms_norm("attention.input_add_rms_norm", sublayer_output, residual, self.input_norm));
         self.forward_normed(input, selected)
     }
 
     /// [`forward`](Self::forward) for an input that is already normalized (as part of the previous sublayer's all-reduce).
     pub fn forward_normed(&self, input: Tensor, selected: &mut Option<SelectedTokens>) -> Tensor {
-        let projected = dsl::when(&has_rows(RowCountSource::Tokens), || self.project(input));
+        let input = dsl::view_with_rows(input, RowCountSource::PaddedTokens, "attention.normed_rows");
+        let has_graph_rows = has_rows(RowCountSource::PaddedTokens);
+        let projected = dsl::when(&has_graph_rows, || self.project(input));
         if let Some(weights) = &self.indexer_weights {
             let computed = self.select_tokens(weights, projected.input, projected.q_a);
             *selected = Some(SelectedTokens { missing_rows: self.admit_missing_rows(computed.indices), ..computed });
         }
         let indices = selected.expect("the first layer computes its own top-k").indices;
-        dsl::when(&has_rows(RowCountSource::Tokens), || self.attend(&projected, indices))
+        let value = dsl::when(&has_rows(RowCountSource::Tokens), || self.attend(&projected, indices));
+        let value = dsl::view_with_rows(value, RowCountSource::PaddedTokens, "attention.output_rows");
+        dsl::when(&has_graph_rows, || self.linear("attention.o_proj", value, self.o_proj))
     }
 
     /// Loads the selected rows the requests' buffers miss from host memory, when the latent is there. The attention kernels do not name the
@@ -242,19 +253,21 @@ impl SparseMlaBlock {
         Projected { input, q_a, query, latent, rope_key }
     }
 
+    /// The part outside a broken graph: q_absorb, cache write, sparse attention, V-up. Returns [Tokens, heads·v_head].
     fn attend(&self, projected: &Projected, indices: Tensor) -> Tensor {
-        let Projected { query, latent, rope_key, .. } = *projected;
-        let absorbed = batched_gemm("attention.q_absorb", dsl::part(query, "nope"), self.q_absorb);
+        let own_rows = |value: Tensor, name: &str| dsl::view_with_rows(value, RowCountSource::Tokens, &format!("attention.own_{name}"));
+        let (query_nope, query_rope) = (own_rows(dsl::part(projected.query, "nope"), "query_nope"), own_rows(dsl::part(projected.query, "rope"), "query_rope"));
+        let (latent, rope_key) = (own_rows(projected.latent, "latent"), own_rows(projected.rope_key, "rope_key"));
+        let absorbed = batched_gemm("attention.q_absorb", query_nope, self.q_absorb);
         let (query, slots, attended) = if self.path.kernels == AttentionKernels::SglangFp8 {
-            let quantized = op::mla_rope_quantize("attention.rope_quantize", absorbed, dsl::part(query, "rope"), latent, rope_key, self.heads.clone(), self.max_position.clone());
+            let quantized = op::mla_rope_quantize("attention.rope_quantize", absorbed, query_rope, latent, rope_key, self.heads.clone(), self.max_position.clone());
             op::mla_cache_append("attention.mla_cache_append", quantized.latent, quantized.rope_key, DType::Fp8E4m3, CACHE_BLOCK_SIZE, "plain");
             (quantized.query, indices, op::sparse_mla_prefill("attention.sparse_prefill", quantized.query, indices, self.heads.clone(), &self.sparse))
         } else {
-            self.append_and_prefill(absorbed, dsl::part(query, "rope"), latent, rope_key, indices)
+            self.append_and_prefill(absorbed, query_rope, latent, rope_key, indices)
         };
         op::sparse_mla_spec_verify_with("attention.sparse_decode", query, slots, attended, self.heads.clone(), &self.sparse, self.path.verify_width, SparseDecodeContext::MeanPlusDeviation);
-        let value = batched_gemm("attention.v_up", attended, self.v_up);
-        self.linear("attention.o_proj", value, self.o_proj)
+        batched_gemm("attention.v_up", attended, self.v_up)
     }
 
     /// vLLM: concat the query, write the latent to the cache, remap indices to slots, then sparse attention for the prefill requests.
@@ -290,7 +303,10 @@ impl SparseMlaBlock {
     /// DSA indexer: selects index_topk tokens for each row.
     fn select_tokens(&self, weights: &IndexerWeights, input: Tensor, q_a: Tensor) -> SelectedTokens {
         let has_rows_here = has_rows(RowCountSource::Tokens);
-        let (query, head_weights, indices) = dsl::when(&has_rows_here, || self.project_index_query(weights, input, q_a));
+        let (key, query, head_weights) = dsl::when(&has_rows(RowCountSource::PaddedTokens), || self.project_index_query(weights, input, q_a));
+        let own_rows = |value: Tensor, name: &str| dsl::view_with_rows(value, RowCountSource::Tokens, &format!("indexer.own_{name}"));
+        let (key, query, head_weights) = (own_rows(key, "key"), own_rows(query, "query"), own_rows(head_weights, "head_weights"));
+        let indices = dsl::when(&has_rows_here, || self.append_index_key(key));
         let indexer = &self.indexer;
         let prefill_query = self.prefill_rows(query, "indexer.prefill_query");
         let prefill_weights = self.prefill_rows(head_weights, "indexer.prefill_weights");
@@ -313,7 +329,7 @@ impl SparseMlaBlock {
         dsl::on_batch(INDEXER_PREFILL, || dsl::view_leading_rows(after_decode, RowCountSource::Tokens, name))
     }
 
-    /// Projection, RoPE, quantization, index cache write, clearing the index buffer. Returns (query, head weights, index buffer).
+    /// Projection, RoPE, quantization. Returns (key, query, head weights).
     fn project_index_query(&self, weights: &IndexerWeights, input: Tensor, q_a: Tensor) -> (Tensor, Tensor, Tensor) {
         let indexer = &self.indexer;
         let (heads, head_dim) = (indexer.heads.clone(), indexer.head_dim.clone());
@@ -321,17 +337,21 @@ impl SparseMlaBlock {
         // One projection gives the key and a weight per indexer head.
         let packed = op::gemm("indexer.key_and_weights", input, weights.key_and_weights.transposed(), GemmOutput::New);
         dsl::define_parts(packed, &[("key", head_dim.clone()), ("weights", heads.clone())]);
-        let (key, query, head_weights) = match self.path.kernels {
+        match self.path.kernels {
             AttentionKernels::SglangFp8 => {
                 let (query, head_weights) = op::dsa_index_query_rope_quant("indexer.query_rope_quant", query, dsl::part(packed, "weights"), self.rope.clone());
                 (dsl::part(packed, "key"), query, head_weights)
             }
             _ => self.rotate_and_quantize(weights, query, packed),
-        };
+        }
+    }
+
+    /// Writes the index cache and clears the index buffer, which it returns.
+    fn append_index_key(&self, key: Tensor) -> Tensor {
+        let indexer = &self.indexer;
         op::dsa_index_cache_append("indexer.cache_append", key, indexer.cache);
         let index_bytes = Dim::param("index_topk", indexer.top_k) * 4;
-        let indices = op::elementwise_with_bytes("indexer.topk_buffer_fill", &[], RowCountSource::Tokens, Dim::lit(0), index_bytes, Dim::param("index_topk", indexer.top_k), DType::Fp32);
-        (query, head_weights, indices)
+        op::elementwise_with_bytes("indexer.topk_buffer_fill", &[], RowCountSource::Tokens, Dim::lit(0), index_bytes, Dim::param("index_topk", indexer.top_k), DType::Fp32)
     }
 
     /// vLLM's indexer preprocessing, one torch.compile kernel per step: key norm, RoPE of q and k, quantization of q, scales multiplied
@@ -340,13 +360,13 @@ impl SparseMlaBlock {
         let (heads, head_dim) = (self.indexer.heads.clone(), self.indexer.head_dim.clone());
         let bf16 = DType::Bf16.size_bytes();
         let key_bytes = head_dim.clone() * bf16;
-        let key = op::elementwise_with_bytes("indexer.key_layer_norm", &[dsl::part(packed, "key"), weights.key_norm], RowCountSource::Tokens, key_bytes.clone(), key_bytes,
+        let key = op::elementwise_with_bytes("indexer.key_layer_norm", &[dsl::part(packed, "key"), weights.key_norm], RowCountSource::PaddedTokens, key_bytes.clone(), key_bytes,
             head_dim.clone(), DType::Bf16);
         // torch.compile also fuses the cat after RoPE: q and k are read and written whole, plus one cos/sin pair per rope element.
         let query_width = heads.clone() * head_dim.clone();
         let rotated_width = query_width.clone() + head_dim.clone();
         let rotated_bytes = rotated_width.clone() * bf16;
-        let rotated = op::elementwise_with_bytes("indexer.rope", &[query, key], RowCountSource::Tokens, rotated_bytes.clone() + self.rope.clone() * 2 * bf16, rotated_bytes,
+        let rotated = op::elementwise_with_bytes("indexer.rope", &[query, key], RowCountSource::PaddedTokens, rotated_bytes.clone() + self.rope.clone() * 2 * bf16, rotated_bytes,
             rotated_width, DType::Bf16);
         dsl::define_parts(rotated, &[("query", query_width.clone()), ("key", head_dim)]);
         // One fp32 scale per head, after the fp8 values.

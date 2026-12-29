@@ -935,6 +935,7 @@ pools:
         replicas: 1
         arch:
           type: glm52_vllm_nvfp4_dsa_moe_speculative
+          cudagraph_capture_sizes: []
           routing: uniform
           model_config: model/config/glm52.json
           fp8: false

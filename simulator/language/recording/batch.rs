@@ -13,11 +13,15 @@
 //! which batch to use. How to compute it is up to the deployment, so model code has no engine rules. Row counts and conditions can also
 //! refer to values the deployment names ([`RowCountSource::Named`], [`BatchPredicate::flag`]).
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::fmt;
+
 use contract::{ArchGroupInput, SpeculativeArchGroupInput, split_short_appends};
 use crate::query_shard::QueryShardRule;
 
 /// A row count that changes per iteration.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RowCountSource {
     /// Real tokens (`ArchGroupInput::batch_tokens`). Row order as in vLLM: the decode requests' rows, then the prefill requests'.
     Tokens,
@@ -40,6 +44,39 @@ pub enum RowCountSource {
     TokenChunk { chunk_tokens: u32 },
     /// A row count the deployment gives ([`IterationBatch::with_row_count`]), such as the rows that need logits.
     Named(&'static str),
+}
+
+thread_local! {
+    static PRINTED_NAMES: RefCell<Option<BTreeSet<&'static str>>> = const { RefCell::new(None) };
+}
+
+/// Prints like a derived `Debug`, and tells [`names_printed_by`] about a name.
+impl fmt::Debug for RowCountSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RowCountSource::Tokens => formatter.write_str("Tokens"),
+            RowCountSource::PaddedTokens => formatter.write_str("PaddedTokens"),
+            RowCountSource::Requests => formatter.write_str("Requests"),
+            RowCountSource::DecodeRequests => formatter.write_str("DecodeRequests"),
+            RowCountSource::DecodeRows => formatter.write_str("DecodeRows"),
+            RowCountSource::PrefillTokens => formatter.write_str("PrefillTokens"),
+            RowCountSource::PrefillPrefixTokens => formatter.write_str("PrefillPrefixTokens"),
+            RowCountSource::GatheredTokens => formatter.write_str("GatheredTokens"),
+            RowCountSource::TokenChunk { chunk_tokens } => formatter.debug_struct("TokenChunk").field("chunk_tokens", chunk_tokens).finish(),
+            RowCountSource::Named(name) => {
+                PRINTED_NAMES.with_borrow_mut(|names| if let Some(names) = names { names.insert(name); });
+                formatter.debug_tuple("Named").field(name).finish()
+            }
+        }
+    }
+}
+
+/// Runs `print` and returns the names of the row counts it printed. An op's fold key prints all its fields, nested ops included, so this
+/// lists every named row count the op can look up without each op listing its own.
+pub(crate) fn names_printed_by<Out>(print: impl FnOnce() -> Out) -> (Out, BTreeSet<&'static str>) {
+    PRINTED_NAMES.set(Some(BTreeSet::new()));
+    let out = print();
+    (out, PRINTED_NAMES.take().unwrap())
 }
 
 /// A set of requests, per iteration.
@@ -232,6 +269,21 @@ impl IterationBatch {
         self
     }
 
+    /// A uniform decode step that replays one whole graph. The engine pads such a step with requests, and a replayed launch keeps the size
+    /// it was captured at, so attention runs the padding requests too: `token_count` and the decode requests grow to `padded_token_count`,
+    /// request_count stays. The padding requests have an empty context in the engine; here the shortest that holds their rows.
+    ///
+    /// Source: vLLM `compilation/breakable_cudagraph.py` (a FULL graph is captured without the eager break in attention) and the B200
+    /// captures of GLM-5.2 and GLM-5.3-Flash, where a decode step's whole forward is one graph launch.
+    pub fn with_whole_graph_replay(mut self, rows_per_request: u32) -> Self {
+        let requests = (self.padded_token_count / rows_per_request) as usize;
+        assert!(self.is_pure_decode() && requests >= self.decode_requests.len(), "a whole graph holds {requests} requests, not {self:?}");
+        self.token_count = self.padded_token_count;
+        self.replays_full_graph = true;
+        self.decode_requests.resize(requests, DecodeRequest { kv_len: rows_per_request, query_len: rows_per_request, committed_rows: 0 });
+        self
+    }
+
     pub fn resolve_row_count(&self, source: RowCountSource) -> u32 {
         self.find_row_count(source).unwrap_or_else(|| match source {
             RowCountSource::Named(name) => not_given(&self.named_row_counts, name, "row count"),
@@ -363,6 +415,14 @@ mod tests {
         let padded = [1, 3, 5, 16, 17, 24, 25].map(|tokens| graph_padded_tokens(&sizes, tokens));
         assert_eq!(padded, [1, 4, 8, 16, 24, 24, 25]);
         assert_eq!(graph_padded_tokens(&[], 7), 7);
+    }
+
+    #[test]
+    fn a_whole_graph_pads_with_requests() {
+        let batch = IterationBatch { token_count: 12, request_count: 2, decode_requests: vec![DecodeRequest { kv_len: 900, query_len: 6, committed_rows: 1 }; 2], ..Default::default() };
+        let padded = batch.with_graph_padding(&[6, 24]).with_whole_graph_replay(6);
+        assert_eq!((padded.token_count, padded.request_count, padded.decode_request_count(), padded.decode_row_count()), (24, 2, 4, 24));
+        assert_eq!(padded.decode_kv_lens(), [900, 900, 6, 6]);
     }
 
     /// Speculative verify counts rows and requests apart; a short append becomes a one-row decode and changes neither count.

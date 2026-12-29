@@ -409,6 +409,7 @@ mod iter_tests {
                 full[param["name"].as_str().unwrap()] = match (param["choices"].get(0), param["type"].as_str().unwrap()) {
                     (Some(choice), _) => choice.clone(),
                     (None, "int") => 1.into(),
+                    (None, "int_list") => Value::Array(Vec::new()),
                     (None, _) => "unread".into(),
                 };
             }
@@ -486,7 +487,7 @@ mod iter_tests {
     #[test]
     fn glm52_nvfp4_selector_defaults_to_tp4_ep4() {
         let parsed: IterArchSel = serde_json::from_str(
-            r#"{"type":"glm52_vllm_nvfp4_dsa_moe","model_config":"model/config/glm52_nvfp4.json","fp8":false,"routing":"uniform"}"#,
+            r#"{"type":"glm52_vllm_nvfp4_dsa_moe","model_config":"model/config/glm52_nvfp4.json","fp8":false,"routing":"uniform","cudagraph_capture_sizes":[]}"#,
         )
         .expect("B200 NVFP4 GLM selector parses");
         let IterArchSel::Glm52VllmNvfp4DsaMoe(glm52::archs::Glm52VllmNvfp4DsaMoe {
@@ -709,25 +710,26 @@ mod iter_tests {
                 .unwrap()
         };
         let routed = r#","routing":"uniform""#;
+        let captured = r#","routing":"uniform","cudagraph_capture_sizes":[]"#;
         assert_eq!(
             limit("llama3_dense_tp", "llama3_8b", r#","tp_size":2"#),
             131_072
         );
         assert_eq!(limit("qwen36_local", "qwen3_6_35b_a3b_fp8", routed), 262_144);
         assert_eq!(
-            limit("glm52_vllm_nvfp4_dsa_moe", "glm52_nvfp4", routed),
+            limit("glm52_vllm_nvfp4_dsa_moe", "glm52_nvfp4", captured),
             1_048_576
         );
         assert_eq!(
             limit(
                 "glm52_vllm_nvfp4_dsa_moe",
                 "glm52_nvfp4",
-                r#","max_model_len":8192,"routing":"uniform""#
+                r#","max_model_len":8192,"routing":"uniform","cudagraph_capture_sizes":[]"#
             ),
             8192
         );
         assert_eq!(
-            limit("glm53_flash_vllm_fp8_kda_dsa_moe", "glm53_flash", routed),
+            limit("glm53_flash_vllm_fp8_kda_dsa_moe", "glm53_flash", captured),
             8192
         );
         // DeepSeek-V4.1 defaults to the checkpoint's 1M positions; the
@@ -737,7 +739,7 @@ mod iter_tests {
             "deepseek_v41_vllm_serial_streams",
             "deepseek_v41_vllm_dp_attn_ep_moe",
         ] {
-            let budget = r#","max_num_batched_tokens":2048,"max_num_seqs":64,"routing":"uniform""#;
+            let budget = r#","max_num_batched_tokens":2048,"max_num_seqs":64,"routing":"uniform","cudagraph_capture_sizes":[]"#;
             assert_eq!(limit(arch, "deepseek_v41_flash", budget), 1_048_576);
             assert_eq!(
                 limit(arch, "deepseek_v41_flash", &format!(r#"{budget},"max_model_len":131072"#)),
@@ -757,7 +759,7 @@ mod iter_tests {
     #[test]
     fn deepseek_v41_refuses_a_max_model_len_past_its_positions() {
         let raw = format!(
-            r#"{{"type":"deepseek_v41_vllm","model_config":"{}","fp8":true,"max_num_batched_tokens":2048,"max_num_seqs":64,"max_model_len":1048577,"routing":"uniform"}}"#,
+            r#"{{"type":"deepseek_v41_vllm","model_config":"{}","fp8":true,"max_num_batched_tokens":2048,"max_num_seqs":64,"max_model_len":1048577,"routing":"uniform","cudagraph_capture_sizes":[]}}"#,
             checked_in("deepseek_v41_flash")
         );
         let error = serde_json::from_str::<IterArchSel>(&raw)

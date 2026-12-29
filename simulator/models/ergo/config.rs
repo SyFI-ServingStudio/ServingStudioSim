@@ -3,6 +3,7 @@
 use contract::kv_layout::{
     EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole, PartStorage,
 };
+use model_shared::cuda_graphs::CudaGraphs;
 use model_shared::dspark_draft::DsparkConfig;
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
@@ -186,7 +187,7 @@ pub struct ErgoParallel {
     pub gpu_name: String,
     pub max_model_len: u32,
     pub max_batch_tokens: u32,
-    pub cudagraph_capture_sizes: Vec<u32>,
+    pub graphs: CudaGraphs,
     pub draft_tokens: u32,
     pub fused_ag_min_rows: u32,
     pub fused_rs_min_rows: u32,
@@ -199,12 +200,7 @@ impl ErgoParallel {
     }
 
     pub fn max_step_rows(&self) -> u32 {
-        self.cudagraph_capture_sizes
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(self.max_batch_tokens)
-            .max(self.max_batch_tokens)
+        self.graphs.max_rows().max(self.max_batch_tokens)
     }
 }
 

@@ -4,6 +4,7 @@ use crate::config::Glm52ModelCfg;
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::Dim;
+use model_shared::cuda_graphs::PADDING_PRICED_AS_ROUTED;
 use language::batch::{BatchPredicate, RowCountSource};
 use language::dsl::{self, AsyncStream, Tensor};
 use language::math::RoutingRule;
@@ -137,6 +138,7 @@ impl MoeWeights {
             let quantized = op::nvfp4_quant("moe.routed_input_quant", input, NVFP4_GROUP, "linear_e4m3");
             op::fused_moe("moe.routed_experts", input, quantized, NVFP4_GROUP, router_logits, experts, &self.routing, rank)
         };
+        dsl::approximate_last_call(PADDING_PRICED_AS_ROUTED);
         dsl::wait(shared_done);
         dsl::when(&overlap.negated(), || self.shared_experts.forward(input));
         dsl::omitted_launch("moe.add_shared", &[routed], SHARED_EXPERTS_NOT_ADDED);

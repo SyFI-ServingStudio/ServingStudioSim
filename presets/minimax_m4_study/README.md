@@ -246,6 +246,8 @@ Colocated runs of the overview comparison: EP64 + EPLB and the 8-GPU layouts, re
 - `pending_order: shortest-prefill-first` is written out in the colocated presets; `srpt: true` used to imply it.
 - The official DCP8 and TP7-batch graphs run on the `speculative` worker, which computes the first token in a graph step
   of its own.
+- Every step is priced eager (`cudagraph_capture_sizes: []`). The study prices a deployment no engine runs, so nothing says which
+  CUDA graphs it would have. This is an assumption: an engine with graphs pads small decode batches, so they look cheaper here.
 - Keys whose rejected values were dropped (`moe_path`, `nvfp4_shared_expert`, `index_format`, ...) do not exist; every source
   run used the only remaining value.
 

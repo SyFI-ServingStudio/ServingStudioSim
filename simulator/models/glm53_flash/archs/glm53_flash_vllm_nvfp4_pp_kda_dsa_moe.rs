@@ -62,9 +62,8 @@ pub struct Glm53FlashVllmNvfp4PpKdaDsaMoe {
     #[serde(default)]
     #[param(cache_key)]
     pub token_corpus_file: Option<String>,
-    /// vLLM `--cudagraph-capture-sizes`, as for the TP = EP graph. Empty:
-    /// no padding (eager).
-    #[serde(default)]
+    /// vLLM `--cudagraph-capture-sizes`, as for the TP = EP graph. `[]`: no padding (eager). Required, so that leaving it out cannot choose
+    /// a price.
     pub cudagraph_capture_sizes: Vec<u32>,
     /// vLLM `VLLM_PP_LAYER_PARTITION`: layers per stage, `pp_size` counts
     /// summing to 45. Empty: vLLM's default `get_pp_indices` split.

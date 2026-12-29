@@ -5,8 +5,9 @@
 //! - Every sublayer ends in a TP all-reduce (fused when it fits FlashInfer's workspace, otherwise NCCL).
 //! - The residual stream is 4-wide mHC: mhc_pre before layer 0's attention, then one fused post + pre at every sublayer boundary; the last
 //!   post runs alone, followed by the hc_contract mean and the final RMSNorm.
-//! - Kernels inside the CUDA graph launch with the padded rows (`RowCountSource::PaddedTokens`); attention is outside it and reads the real
-//!   rows.
+//! - Kernels inside the CUDA graph launch with the padded rows (`RowCountSource::PaddedTokens`). A uniform decode step replays one graph, so
+//!   attention runs those rows too; a step with prefill breaks the graph at attention, which reads the real rows. Approximation: in such a
+//!   step the engine still launches the projections and o_proj on the padded rows (B200 capture: they are in the graph segments).
 //! - lm_head computes only each request's last token, with the vocab split by TP; if split, an all-gather gives the full logits. The few
 //!   small kernels that build attention's metadata at the start of each engine step are not priced.
 
@@ -174,7 +175,7 @@ impl DecoderLayerBlock {
             }
             Some(PendingPost { output, mix }) => op::mhc_fused_post_pre_rms_norm("attn_mhc_post_pre", output, residual_stream, mix, &self.attention_mhc),
         };
-        // Attention is outside the CUDA graph and reads the real rows; its output returns to the padded rows.
+        // `Tokens`: the graph's rows when it replays the whole step, otherwise the real ones.
         let unpadded_attention_input = dsl::view_with_rows(attention_input, RowCountSource::Tokens, "attention_input");
         let attended = match &self.attention {
             Attention::Kda(attention) => attention.forward(unpadded_attention_input),
@@ -469,9 +470,9 @@ impl UnisonGlm53FlashTpModel {
 /// One rank's batch (input already checked): one-token appends become decodes, rows pad to a capture size, and a pure decode batch that
 /// fits replays the full graph.
 pub(crate) fn graph_batch(batch: &UnifiedArchInput, cudagraph_capture_sizes: &[u32]) -> IterationBatch {
-    let mut iteration = IterationBatch::from_group(&batch.groups[0]).with_short_appends_as_decodes().with_graph_padding(cudagraph_capture_sizes);
-    iteration.replays_full_graph = iteration.is_pure_decode() && fits_capture(cudagraph_capture_sizes, iteration.token_count);
-    iteration
+    let iteration = IterationBatch::from_group(&batch.groups[0]).with_short_appends_as_decodes().with_graph_padding(cudagraph_capture_sizes);
+    let replays_whole_graph = iteration.is_pure_decode() && fits_capture(cudagraph_capture_sizes, iteration.token_count);
+    if replays_whole_graph { iteration.with_whole_graph_replay(1) } else { iteration }
 }
 
 impl IterwiseUnifiedModel for UnisonGlm53FlashTpModel {
@@ -757,7 +758,7 @@ mod tests {
         let memory = report::program_memory(&recording, recording.program_index("forward"), &batch);
         let report::MemoryAccuracy::Approximate { reasons } = &memory.accuracy else { panic!("the GLM TP memory timeline should be marked approximate") };
         for structure in ["dsl::when", "dsl::select", "dsl::start_async", "dsl::per_rank"] {
-            assert!(reasons.iter().any(|reason| reason.contains(structure)), "the reasons should have {structure}: {reasons:?}");
+            assert!(reasons.iter().any(|reason| reason.to_string().contains(structure)), "the reasons should have {structure}: {reasons:?}");
         }
         println!("GLM TP forward peak {:.0} MiB, {}", report::mib(memory.peak), memory.accuracy);
     }

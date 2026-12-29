@@ -6,17 +6,18 @@
 //! - a lane per stream (tid = 1 + stream index): the default stream is "compute", the others have their `dsl::start_async` name. tid 0 is
 //!   the layer lane: consecutive calls of one layer (and micro-batch) on the default stream form a range, like an NVTX range;
 //! - an "X" event per call that launches kernels, named after the call (with micro-batch and layer number); args has kind, backend,
-//!   layer, micro-batch, bytes read and written, and duration source. A call not fully measured gets the prefix "~ " (Perfetto colors by
-//!   name, so the prefix also separates the colors);
+//!   layer, micro-batch, bytes read and written, and duration source. A call some of whose slots have no data lasts as long as its measured slots
+//!   and gets the prefix "~ " (Perfetto colors by name, so the prefix also separates the colors);
+//! - an "i" (instant) event "no data: <call>" per call without any measured slot: it takes no time in the schedule;
 //! - idle time in a wait on the default stream (exposed communication) is its own "X" event, "wait <stream>: <awaited call>"; a wait
 //!   without idle time is not drawn;
 //! - memory: two "C" (counter) curves, "activation GiB" (activations by time, `report::scheduled_memory_curve`) and "resident GiB"
 //!   (parameters, gradient buffers, optimizer state; constant).
 //!
-//! Duration sources ([`mixed_durations`]): most training kernels have no rows in profile.db yet. Each slot is looked up on its own: its
-//! kind and config (`LeafDesc.kernel_config` in the cost tree) build a kernel on the real bridge through the kernel registry that
-//! `kernel-query` uses. If it builds (profile.db has all rows of the config) and the point is covered, the time is measured; otherwise it
-//! comes from the placeholder table ([`placeholder_kind_time_ms`]). `PerfApiBridge::new()` has JIT profiling off, so with a missing row
+//! Duration sources ([`measured_durations`]): each slot is looked up on its own. Its kind and config (`LeafDesc.kernel_config` in the cost
+//! tree) build a kernel on the real bridge through the kernel registry that `kernel-query` uses. If it builds (profile.db has all rows of
+//! the config) and the point is covered, the time is measured; otherwise the slot has no data and counts as zero, so a timeline with such
+//! slots is a lower bound ([`TraceSummary::calls_without_data`]). `PerfApiBridge::new()` has JIT profiling off, so with a missing row
 //! `get_times` reports MissingEntry and `Kernel::build` returns an error instead of profiling (see `disable_jit_profiling` in
 //! `kernel/bridge/core.rs`).
 
@@ -33,28 +34,6 @@ use crate::compile::{CompiledProgram, ScheduleResult};
 use crate::dsl::{async_scope_of, CallKind, Recording};
 use crate::compile::report;
 
-/// Placeholder durations (milliseconds, one per L1 kind), not from profile.db. They only check the structure and direction of the
-/// schedule and the memory account, and give kernels without profile rows a magnitude. Rough estimates for a 131072 sequence on B200
-/// (16384 tokens per rank): a layer computes for over ten milliseconds, an FSDP all-gather takes a few, fp32 reduce-scatter and
-/// all-reduce across nodes take longer. `p2p_inter` is one step of the ring (an op across nodes multiplies by the steps).
-pub fn placeholder_kind_time_ms(kind: &str) -> f32 {
-    match kind {
-        "all_gather" => 3.0,
-        "reduce_scatter" => 6.0,
-        "all_reduce" => 8.0,
-        "p2p_inter" => 1.0,
-        "moe_alltoall" => 1.5,
-        "grouped_gemm" | "grouped_gemm_wgrad" => 4.0,
-        "single_gemm" | "gemm_dgrad" | "gemm_wgrad" => 0.8,
-        "kda_chunk_prefill" | "dsa_sparse_mla_attention" => 3.0,
-        "kda_chunk_train_backward" | "dsa_sparse_mla_train_backward" => 6.0,
-        "multi_tensor_adam" => 2.0,
-        "multi_tensor_l2norm" => 0.5,
-        "elementwise" => 0.2,
-        _ => 0.3,
-    }
-}
-
 /// Where a slot's duration comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DurationSource {
@@ -62,18 +41,29 @@ pub enum DurationSource {
     Measured,
     /// Its launches are measured, but the simulation prices it by a rule instead of their sum ([`SlotLaunches::price_rule`]); the duration here
     /// is their sum. A choice by price that involves such a slot is made with that sum too, which can differ from the simulation's:
-    /// [`MixedDurations::uncertain_choice`] marks it.
+    /// [`SlotDurations::uncertain_choice`] marks it.
     ///
     /// [`SlotLaunches::price_rule`]: crate::compile::SlotLaunches::price_rule
     ByRule,
-    /// The placeholder table.
-    Placeholder,
+    /// profile.db has no rows for it: zero.
+    NoData,
     /// Does not run in this iteration (its `dsl::when` fails, or another candidate is faster): zero.
     NotExecuted,
 }
 
+impl DurationSource {
+    fn name(self) -> &'static str {
+        match self {
+            DurationSource::Measured => "measured",
+            DurationSource::ByRule => "by_rule",
+            DurationSource::NoData => "no_data",
+            DurationSource::NotExecuted => "not_executed",
+        }
+    }
+}
+
 /// Each slot's duration and source, in slot order.
-pub struct MixedDurations {
+pub struct SlotDurations {
     pub slots: Vec<LeafMetrics>,
     pub sources: Vec<DurationSource>,
     /// The fastest backend of each launch of a measured slot. Launches of one slot can differ; empty when not measured.
@@ -81,11 +71,11 @@ pub struct MixedDurations {
     /// Slots of candidates whose choice depends on a [`DurationSource::ByRule`] slot's price, which is not known here: the simulation may
     /// keep another candidate.
     pub uncertain_choice: Vec<bool>,
-    /// (kind, reason) → slots with placeholders. The reason is the first line of the build error, or that the point is not covered.
-    pub placeholder_reasons: BTreeMap<(String, String), usize>,
+    /// (kind, reason) → slots without data. The reason is the first line of the build error, or that the point is not covered.
+    pub no_data_reasons: BTreeMap<(String, String), usize>,
 }
 
-impl MixedDurations {
+impl SlotDurations {
     /// Of the candidates an op chooses from by price, keeps the one it would take.
     fn drop_losers(&mut self, compiled: &CompiledProgram, batch: &IterationBatch) {
         let by_rule: Vec<bool> = self.sources.iter().map(|source| *source == DurationSource::ByRule).collect();
@@ -96,22 +86,22 @@ impl MixedDurations {
             self.measured_backends[index].clear();
         }
     }
-    /// Only placeholder durations, without profile.db.
-    pub fn placeholder_only(compiled: &CompiledProgram, batch: &IterationBatch, placeholder_time_ms: impl Fn(&str) -> f32) -> Self {
+
+    /// No slot has data: what a program launches, without profile.db.
+    pub fn without_data(compiled: &CompiledProgram, batch: &IterationBatch) -> Self {
         let (_, executed) = compiled.slot_inputs(batch);
-        let mut durations = MixedDurations {
+        let mut durations = SlotDurations {
             slots: Vec::with_capacity(compiled.n_slots()),
             sources: Vec::with_capacity(compiled.n_slots()),
             measured_backends: vec![Vec::new(); compiled.n_slots()],
             uncertain_choice: Vec::new(),
-            placeholder_reasons: BTreeMap::new(),
+            no_data_reasons: BTreeMap::new(),
         };
-        for (slot, slot_executed) in compiled.tree().slots.iter().zip(executed) {
+        for slot_executed in executed {
             let mut metrics = LeafMetrics::ZERO;
             if slot_executed {
                 metrics.coverage = CoverageFlags::NO_COVERAGE;
-                metrics.m.time_ms = placeholder_time_ms(&slot.kind);
-                durations.sources.push(DurationSource::Placeholder);
+                durations.sources.push(DurationSource::NoData);
             } else {
                 durations.sources.push(DurationSource::NotExecuted);
             }
@@ -122,19 +112,18 @@ impl MixedDurations {
     }
 }
 
-/// Each slot's duration, measured if profile.db has it and a placeholder otherwise (rules in the module comment). compiled may be built
+/// Each slot's duration, measured if profile.db has it (rules in the module comment). compiled may be built
 /// with structure_only, since [`CompiledProgram::slot_inputs`] gives the Inputs without timing a kernel; bridge is the real
 /// `PerfApiBridge::new()`. A kernel is built once per (kind, config).
-pub fn mixed_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridge: &PerfApiBridge, placeholder_time_ms: impl Fn(&str) -> f32)
-    -> MixedDurations {
+pub fn measured_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridge: &PerfApiBridge) -> SlotDurations {
     let launches = compiled.slot_launches(batch);
     let mut kernels: HashMap<String, Result<Box<dyn CacheProbe>, String>> = HashMap::new();
-    let mut durations = MixedDurations {
+    let mut durations = SlotDurations {
         slots: Vec::with_capacity(compiled.n_slots()),
         sources: Vec::with_capacity(compiled.n_slots()),
         measured_backends: Vec::with_capacity(compiled.n_slots()),
         uncertain_choice: Vec::new(),
-        placeholder_reasons: BTreeMap::new(),
+        no_data_reasons: BTreeMap::new(),
     };
     let mut reasons = Vec::with_capacity(compiled.n_slots());
     for (slot, launches) in compiled.tree().slots.iter().zip(launches) {
@@ -177,10 +166,8 @@ pub fn mixed_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridg
                 durations.measured_backends.push(backends);
             }
             Err(reason) => {
-                let mut metrics = LeafMetrics { coverage: CoverageFlags::NO_COVERAGE, ..LeafMetrics::ZERO };
-                metrics.m.time_ms = placeholder_time_ms(&slot.kind);
-                durations.slots.push(metrics);
-                durations.sources.push(DurationSource::Placeholder);
+                durations.slots.push(LeafMetrics { coverage: CoverageFlags::NO_COVERAGE, ..LeafMetrics::ZERO });
+                durations.sources.push(DurationSource::NoData);
                 durations.measured_backends.push(Vec::new());
                 *reasons.last_mut().unwrap() = Some((slot.kind.clone(), reason));
             }
@@ -188,8 +175,8 @@ pub fn mixed_durations(compiled: &CompiledProgram, batch: &IterationBatch, bridg
     }
     durations.drop_losers(compiled, batch);
     for (reason, source) in reasons.into_iter().zip(&durations.sources) {
-        if let (Some(reason), DurationSource::Placeholder) = (reason, source) {
-            *durations.placeholder_reasons.entry(reason).or_insert(0) += 1;
+        if let (Some(reason), DurationSource::NoData) = (reason, source) {
+            *durations.no_data_reasons.entry(reason).or_insert(0) += 1;
         }
     }
     durations
@@ -227,7 +214,7 @@ pub(crate) fn is_auditing() -> bool {
 pub(crate) fn audit(compiled: &CompiledProgram, batch: &IterationBatch, priced: &[LeafMetrics]) {
     const ROUNDING: f32 = 1e-4;
     let bridge = PerfApiBridge::new().expect("a bridge to audit with");
-    let relisted = mixed_durations(compiled, batch, &bridge, |_| 0.0);
+    let relisted = measured_durations(compiled, batch, &bridge);
     let launches = compiled.slot_launches(batch);
     AUDIT.with_borrow_mut(|audit| {
         let audit = audit.as_mut().unwrap();
@@ -252,7 +239,7 @@ pub(crate) fn audit(compiled: &CompiledProgram, batch: &IterationBatch, priced: 
             };
             if !same_time || !same_backend {
                 audit.mismatched.entry(format!("{} [{}]", leaf.name, leaf.kind)).or_insert_with(|| {
-                    let reasons: Vec<&String> = relisted.placeholder_reasons.keys().filter(|(kind, _)| *kind == leaf.kind).map(|(_, reason)| reason).collect();
+                    let reasons: Vec<&String> = relisted.no_data_reasons.keys().filter(|(kind, _)| *kind == leaf.kind).map(|(_, reason)| reason).collect();
                     format!("priced {own_ms} ms on {own_backend:?}, its launches {listed_ms} ms on {:?} ({source:?} {reasons:?})", relisted.measured_backends[index])
                 });
             }
@@ -260,13 +247,11 @@ pub(crate) fn audit(compiled: &CompiledProgram, batch: &IterationBatch, priced: 
     });
 }
 
-/// A stream's busy time, split by duration source.
+/// A stream's busy time: measured, without the calls that have no data.
 #[derive(Clone, Debug)]
-pub struct StreamTimeSplit {
+pub struct StreamTime {
     pub name: String,
     pub busy_ms: f64,
-    pub measured_ms: f64,
-    pub placeholder_ms: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -274,8 +259,10 @@ pub struct TraceSummary {
     pub total_ms: f64,
     /// Idle time of the default stream in waits (exposed communication).
     pub exposed_wait_ms: f64,
+    /// Calls that launch and have a slot without data: the times above lack them.
+    pub calls_without_data: usize,
     /// The first is the default (compute) stream.
-    pub streams: Vec<StreamTimeSplit>,
+    pub streams: Vec<StreamTime>,
 }
 
 /// The default stream's name in the timeline (nsys usually calls it the compute stream).
@@ -289,16 +276,10 @@ fn microseconds(time_ms: f64) -> f64 {
 
 /// Schedules and exports the timeline: (Chrome trace JSON, schedule, summary). program names a program of `recording`; title goes into
 /// the process name.
-pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledProgram, batch: &IterationBatch, durations: &MixedDurations, title: &str)
+pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledProgram, batch: &IterationBatch, durations: &SlotDurations, title: &str)
     -> Result<(Value, ScheduleResult, TraceSummary), BuildError> {
     let program_index = recording.program_index(program);
     let schedule = compiled.schedule_from_slots(&durations.slots);
-    // A second schedule with only the measured slots: a call's duration in it (end − start, which delays of async calls do not change) is
-    // its measured part. The calls are in the same order.
-    let measured_only: Vec<LeafMetrics> = durations.slots.iter().zip(&durations.sources)
-        .map(|(metrics, source)| if matches!(source, DurationSource::Measured | DurationSource::ByRule) { *metrics } else { LeafMetrics::ZERO })
-        .collect();
-    let measured_schedule = compiled.schedule_from_slots(&measured_only);
     let call_slots = compiled.call_slot_indices();
     let tree = compiled.tree();
 
@@ -321,17 +302,15 @@ pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledPro
         events.push(json!({"name": "thread_sort_index", "ph": "M", "pid": PROCESS_ID, "tid": tid, "args": {"sort_index": tid}}));
     }
 
-    let mut streams: Vec<StreamTimeSplit> = schedule.streams.iter().enumerate()
-        .map(|(stream_index, stream)| StreamTimeSplit {
+    let streams: Vec<StreamTime> = schedule.streams.iter().enumerate()
+        .map(|(stream_index, stream)| StreamTime {
             name: if stream_index == 0 { COMPUTE_STREAM.to_string() } else { stream.name.clone() },
             busy_ms: stream.busy_ms,
-            measured_ms: 0.0,
-            placeholder_ms: 0.0,
         })
         .collect();
 
-    for (scheduled, measured) in schedule.calls.iter().zip(&measured_schedule.calls) {
-        assert_eq!(scheduled.call_index, measured.call_index, "both schedules have the calls in the same order");
+    let mut calls_without_data = 0;
+    for scheduled in &schedule.calls {
         let call = &recording.calls[scheduled.call_index];
         let duration_ms = scheduled.end_ms - scheduled.start_ms;
         let tid = 1 + scheduled.stream_index as u32;
@@ -350,38 +329,35 @@ pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledPro
                 }
             }
             CallKind::Op => {
-                let measured_ms = measured.end_ms - measured.start_ms;
-                let placeholder_ms = (duration_ms - measured_ms).max(0.0);
-                streams[scheduled.stream_index].measured_ms += measured_ms;
-                streams[scheduled.stream_index].placeholder_ms += placeholder_ms;
-                if duration_ms <= 0.0 {
-                    continue;
-                }
-                let slot_indices = &call_slots[&scheduled.call_index];
-                let slot_sources: Vec<DurationSource> = slot_indices.iter().map(|slot| durations.sources[*slot]).collect();
-                let duration_source = if slot_sources.iter().all(|source| *source != DurationSource::Placeholder) {
-                    "measured"
-                } else if slot_sources.iter().any(|source| matches!(source, DurationSource::Measured | DurationSource::ByRule)) {
-                    "mixed"
-                } else {
-                    "placeholder"
+                let slot_indices = call_slots.get(&scheduled.call_index).map_or(&[][..], Vec::as_slice);
+                let any = |wanted: &[DurationSource]| slot_indices.iter().any(|slot| wanted.contains(&durations.sources[*slot]));
+                let (has_measured, lacks_data) = (any(&[DurationSource::Measured, DurationSource::ByRule]), any(&[DurationSource::NoData]));
+                calls_without_data += usize::from(lacks_data);
+                let duration_source = match (has_measured, lacks_data) {
+                    (true, false) => "measured",
+                    (true, true) => "partly_measured",
+                    (false, true) => "no_data",
+                    (false, false) => continue,
                 };
                 let call_name = report::describe_call_name(call);
-                let name = if duration_source == "measured" { call_name.clone() } else { format!("~ {call_name}") };
+                let name = match duration_source {
+                    "measured" => call_name.clone(),
+                    "partly_measured" => format!("~ {call_name}"),
+                    _ => format!("no data: {call_name}"),
+                };
                 let slots: Vec<Value> = slot_indices.iter().map(|slot| json!({
                     "name": tree.slots[*slot].name,
                     "kind": tree.slots[*slot].kind,
                     "backends": tree.slots[*slot].kernel_config["backends"],
                     "measured_backends": durations.measured_backends[*slot].iter().collect::<BTreeSet<_>>(),
-                    "duration_source": format!("{:?}", durations.sources[*slot]).to_lowercase(),
+                    "duration_source": durations.sources[*slot].name(),
                     "uncertain_choice": durations.uncertain_choice[*slot],
                     "time_ms": durations.slots[*slot].m.time_ms,
                 })).collect();
                 let kinds: Vec<&str> = slot_indices.iter().map(|slot| tree.slots[*slot].kind.as_str()).collect();
-                events.push(json!({
-                    "name": name, "cat": duration_source, "ph": "X", "pid": PROCESS_ID, "tid": tid,
-                    "ts": microseconds(scheduled.start_ms), "dur": microseconds(duration_ms),
-                    "cname": match duration_source { "measured" => "good", "mixed" => "yellow", _ => "grey" },
+                let mut event = json!({
+                    "name": name, "cat": duration_source, "pid": PROCESS_ID, "tid": tid, "ts": microseconds(scheduled.start_ms),
+                    "cname": match duration_source { "measured" => "good", "partly_measured" => "yellow", _ => "grey" },
                     "args": {
                         "call": call_name,
                         "kind": kinds.join(" + "),
@@ -391,11 +367,18 @@ pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledPro
                         "write_bytes": report::storage_bytes(recording, &call.writes, batch),
                         "duration_source": duration_source,
                         "duration_ms": duration_ms,
-                        "measured_ms": measured_ms,
-                        "placeholder_ms": placeholder_ms,
                         "slots": slots,
                     },
-                }));
+                });
+                if has_measured {
+                    event["ph"] = json!("X");
+                    event["dur"] = json!(microseconds(duration_ms));
+                } else {
+                    // An instant event, drawn on its lane.
+                    event["ph"] = json!("i");
+                    event["s"] = json!("t");
+                }
+                events.push(event);
             }
         }
     }
@@ -441,7 +424,7 @@ pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledPro
         events.push(json!({"name": "resident GiB", "ph": "C", "pid": PROCESS_ID, "ts": microseconds(time_ms), "args": {"resident": report::gib(resident)}}));
     }
 
-    let summary = TraceSummary { total_ms: schedule.total_ms, exposed_wait_ms: schedule.exposed_wait_ms, streams };
+    let summary = TraceSummary { total_ms: schedule.total_ms, exposed_wait_ms: schedule.exposed_wait_ms, calls_without_data, streams };
     let trace = json!({
         "traceEvents": events,
         "displayTimeUnit": "ms",
@@ -451,9 +434,9 @@ pub fn chrome_trace(recording: &Recording, program: &str, compiled: &CompiledPro
             "total_ms": summary.total_ms,
             "exposed_wait_ms": summary.exposed_wait_ms,
             "resident_gib": report::gib(resident),
-            "streams": summary.streams.iter().map(|stream| json!({"name": stream.name, "busy_ms": stream.busy_ms,
-                "measured_ms": stream.measured_ms, "placeholder_ms": stream.placeholder_ms})).collect::<Vec<_>>(),
-            "duration_note": "a call whose name starts with \"~ \" has at least one slot with a placeholder duration (language::compile::trace::placeholder_kind_time_ms); see args.duration_source",
+            "streams": summary.streams.iter().map(|stream| json!({"name": stream.name, "busy_ms": stream.busy_ms})).collect::<Vec<_>>(),
+            "calls_without_data": summary.calls_without_data,
+            "duration_note": "times are measured. A call named \"no data: ...\" takes no time here, and one named \"~ ...\" lacks some of its slots: with either, the times are lower bounds; see args.duration_source",
         },
     });
     Ok((trace, schedule, summary))
