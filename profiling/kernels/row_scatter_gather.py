@@ -30,6 +30,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND: str = "row_scatter_gather"
 
@@ -90,9 +91,8 @@ DOC = KernelDoc(
     method=(
         "One torch.distributed.batch_isend_irecv per call (isend/irecv for every peer with "
         "rows, grouped into one NCCL launch on each rank), waited on. Each shape is first "
-        "checked bit for bit against the root's Torch row blocks, then 20 eager warm-up "
-        "calls, 4 to 100 calls captured in one CUDA graph and replayed 20 times; "
-        "CUDA-event time per call on each GPU, the slowest GPU kept."
+        "checked bit for bit against the root's Torch row blocks. "
+        + COLLECTIVE_METHOD
     ),
     caveats=(
         "Graph replay excludes the host cost of issuing the grouped call (about 5 us per "

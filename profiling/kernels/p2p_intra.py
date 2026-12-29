@@ -27,6 +27,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND: str = "p2p_intra"
 
@@ -58,10 +59,9 @@ DOC = KernelDoc(
     ),
     default_metric="busbw_gbps",
     method=(
-        "CUDA-event time around 100 repeated transfers after 50 warm-up "
-        "transfers and a barrier. Rank 0's mean per-transfer time is kept. "
-        "NCCL times dist.send to rank 1; NVSHMEM times put followed by quiet "
-        "on the sender's stream."
+        "NCCL times dist.send to rank 1 and its receive; NVSHMEM times put followed by quiet on"
+        " the sender's stream. "
+        + COLLECTIVE_METHOD
     ),
     caveats=(
         "The runner rounds the requested byte count down to whole dtype elements, "

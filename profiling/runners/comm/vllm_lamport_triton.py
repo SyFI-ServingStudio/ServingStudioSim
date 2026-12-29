@@ -23,23 +23,18 @@ a random position, its three prior taps pre-populated in scattered physical
 blocks. ``PREFILL_LAYOUT`` (one request, consecutive positions, taps from the
 same call) exists for the sensitivity check only.
 
-Timing follows the other graph-captured PDL collectives (``flashinfer_trtllm``):
-one CUDA graph holds ``_CALLS_PER_GRAPH`` back-to-back calls (a multiple of the
-three Lamport buffer generations). After a host barrier aligns the ranks, each
-rank times the graph replays on the host and divides by the call count; the
-slowest rank is kept.
+``_graph`` times the call.
 """
 
 from __future__ import annotations
 
 import functools
-import math
 import sys
-import time
 from collections import defaultdict
 
 from profiling.db.args import DType
 from profiling.runners.comm._batch import all_error, run_comm_batch
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import VllmTpGroupLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
@@ -62,7 +57,6 @@ RMS_NORM_EPS = 1e-6
 DECODE_LAYOUT = "decode"
 PREFILL_LAYOUT = "prefill"
 
-_CALLS_PER_GRAPH = 30
 # Decode positions are drawn from [K-1, _MAX_DECODE_POSITION).
 _MAX_DECODE_POSITION = 4096
 # The prefill layout's first token position: a chunk continuing a cached prefix.
@@ -140,8 +134,6 @@ def _per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
     layout: str,
 ) -> list[dict] | None:
     torch, dist, get_tp_group, lamport_cls = _imports()
@@ -165,8 +157,6 @@ def _per_rank_batch(
                 state=state,
                 spec=spec,
                 layout=layout,
-                warmup=warmup,
-                rep=rep,
             )
         del state
         torch.cuda.synchronize()
@@ -177,7 +167,7 @@ def _per_rank_batch(
     return list(results)  # type: ignore[arg-type]
 
 
-def _profile_one(*, torch, dist, tp_group, state, spec, layout, warmup, rep) -> dict:
+def _profile_one(*, torch, dist, tp_group, state, spec, layout) -> dict:
     rank, world = tp_group.rank_in_group, tp_group.world_size
     tokens = int(spec["num_tokens"])
     hidden = int(spec["hidden_dim"])
@@ -230,15 +220,7 @@ def _profile_one(*, torch, dist, tp_group, state, spec, layout, warmup, rep) -> 
             flush=True,
         )
 
-    time_ms = _time_cuda_graph(
-        torch=torch,
-        dist=dist,
-        tp_group=tp_group,
-        launch=launch,
-        device=case["residual"].device,
-        warmup=warmup,
-        rep=rep,
-    )
+    time_ms = collective_time_ms(torch, launch, group=tp_group.device_group)
     message_bytes = tokens * hidden * case["residual"].element_size()
     latency_s = time_ms / 1000.0
     algbw = message_bytes / latency_s / 1e9 if latency_s > 0 else 0.0
@@ -419,33 +401,3 @@ def validate_case(torch, case: dict, launch, *, rank: int, world_size: int) -> d
     out["rest_of_cache_unchanged"] = rest_ok
     out["ok"] = ok
     return out
-
-
-def _time_cuda_graph(*, torch, dist, tp_group, launch, device, warmup: int, rep: int) -> float:
-    for _ in range(warmup):
-        launch()
-    torch.cuda.synchronize()
-
-    # Production replays the call inside a CUDA graph. Time back-to-back calls
-    # in one graph by replay throughput, as flashinfer_trtllm times its PDL
-    # collectives, and keep the slowest rank.
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for _ in range(_CALLS_PER_GRAPH):
-            launch()
-    torch.cuda.synchronize()
-
-    for _ in range(max(1, warmup // _CALLS_PER_GRAPH)):
-        graph.replay()
-    # Every rank must replay the same number of calls, or a spin-wait never ends.
-    replays = max(1, math.ceil(rep / _CALLS_PER_GRAPH))
-    torch.cuda.synchronize()
-    tp_group.barrier()
-    start_time = time.perf_counter()
-    for _ in range(replays):
-        graph.replay()
-    torch.cuda.synchronize()
-    local_ms = (time.perf_counter() - start_time) / (replays * _CALLS_PER_GRAPH) * 1000.0
-    slowest_ms = torch.tensor(local_ms, dtype=torch.float32, device=device)
-    dist.all_reduce(slowest_ms, op=dist.ReduceOp.MAX, group=tp_group.device_group)
-    return float(slowest_ms.item())

@@ -208,7 +208,7 @@ impl Ergo {
         let group = &self.deployment.row_group;
         let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(Dim::lit(2))], DType::Fp32, false);
         let embedded = op::embedding_with_token_ids("embed_lookup", token_ids, prologue.embedding);
-        let priced_as_bf16 = Approximation::PriceOnly("no conversion happens: embed_rs and l0_in_norm work on fp32 rows, but only bf16 is measured");
+        let priced_as_bf16 = Approximation::PriceOnly("no conversion happens: embed_rs and l0_in_norm work on fp32 rows, but only bf16 is measured; under 0.1% of a decode step");
         let embedded = op::approximate_dtype("embedded", embedded, DType::Bf16, priced_as_bf16);
         let shard = if group.rank_count == 1 {
             dsl::view_with_rows(embedded, SHARD_ROWS, "embedded_shard")
@@ -224,7 +224,7 @@ impl Ergo {
     /// The residual streams of the layers the draft reads, rounded to bf16 and gathered on every rank: [Tokens, num_aux_layers·hidden].
     fn gather_aux_hidden(&self, stream: GroupStream) -> Tensor {
         let group = &self.deployment.row_group;
-        let rounded = op::approximate_dtype("aux_residual", stream.residual, DType::Bf16, Approximation::PriceOnly("the rounding to bf16 is not priced"));
+        let rounded = op::approximate_dtype("aux_residual", stream.residual, DType::Bf16, Approximation::PriceOnly("the rounding to bf16 is not priced; 7 us, 0.04% of a decode step (B300 capture)"));
         let gathered = if group.rank_count == 1 {
             rounded
         } else {
@@ -248,15 +248,7 @@ impl Ergo {
         };
         dsl::when(&has_rows(LOGITS_ROWS), || {
             let logits = op::gemm("lm_head", dsl::view_with_rows(rows, LOGITS_ROWS, "logits_input"), lm_head.transposed(), GemmOutput::New);
-            let sharded = if has_tensor_parallel { op::elementwise("batch_sharded_all_to_all", &[logits], vec![logits.last_dim()], DType::Bf16) } else { logits };
-            let vocab = Dim::param("vocab", deployment.model.vocab_size);
-            let own_shape = vec![Extent::BatchRows(SAMPLED_ROWS), Extent::Fixed(vocab)];
-            let own_logits = if has_tensor_parallel {
-                op::approximate_view("own_logits", sharded, own_shape, DType::Bf16,
-                    Approximation::Undefined("batch_sharded_all_to_all turns [logit rows, vocab / tp] into [logit rows / tp, vocab]; it is recorded as a copy of its own rows"))
-            } else {
-                op::reshape("own_logits", sharded, own_shape)
-            };
+            let own_logits = op::all_to_all_as_all_reduce("batch_sharded_all_to_all", logits, SAMPLED_ROWS, deployment.group());
             // One int64 token id: two 4-byte columns.
             let sampled = op::elementwise("batch_sharded_sample", &[own_logits], vec![Dim::lit(2)], DType::Fp32);
             if !has_tensor_parallel {

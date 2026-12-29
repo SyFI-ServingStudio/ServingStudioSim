@@ -100,7 +100,9 @@ pub(super) fn shared_backends() -> BackendDefaults {
         .kind_with_dtype::<SingleGemmSpec>(DType::Nvfp4E2m1, &["flashinfer_cutedsl"])
         .kind::<Fp8PerTokenGroupQuantSpec>(&["vllm_cuda"])
         .kind::<Nvfp4QuantSpec>(&["vllm_cuda"])
-        .kind::<GemmFp32OutputSpec>(&["torch_cublas"])
+        // The router: vLLM's `GateLinear`, a low-latency kernel up to 16 rows (`cute_dsl_ll_bf16` in the FP8 capture) and cuBLAS above.
+        .kind_with_dtype::<GemmFp32OutputSpec>(DType::Bf16, &["vllm_gate_linear"])
+        .kind_with_dtype::<GemmFp32OutputSpec>(DType::Fp32, &["torch_cublas"])
         .kind::<ElementwiseSpec>(&["triton"])
         .kind::<ClampedSwigluSpec>(&["vllm_inductor"])
         .kind::<RmsNormSpec>(&["vllm_cuda"])
@@ -624,7 +626,7 @@ impl UnisonGlm53FlashDpEpModel {
         check(&input.without_drafts(), self.dp_size, self.max_model_len, 0).unwrap_or_else(|reason| panic!("invalid GLM-5.3 DP input: {reason}"));
         let rank_batches = input.groups.iter()
             .map(|group| match group.batch_tokens {
-                0 => IterationBatch { token_count: 1, padded_token_count: 1, request_count: 0, decode_requests: vec![DecodeRequest::single(1)], ..IterationBatch::default() },
+                0 => IterationBatch::dummy_decode(1),
                 _ => IterationBatch::from_group(group).with_short_appends_as_decodes(),
             }.with_row_count(SCHEDULED_ROWS, group.batch_tokens))
             .collect();

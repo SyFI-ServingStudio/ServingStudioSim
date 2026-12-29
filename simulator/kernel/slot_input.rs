@@ -110,6 +110,7 @@ use crate::kernels::{
     FusedSampleKernelInput, GemmFp32AccumulateKernelInput,
 };
 use crate::kernels::{PleGateKernelInput, PleNgramIdsKernelInput, PleShortConvKernelInput};
+use crate::kernels::PartialOutputAllToAllKernelInput;
 use crate::kernels::{CuteGemmRsKernelInput, FusedAgGemmKernelInput};
 use crate::kernels::{
     OfficialDsparkKernelInput, OfficialTargetAttentionKernelInput, OfficialTargetMoeKernelInput,
@@ -246,6 +247,7 @@ log_inputs! {
     CandidateBlockMax => CandidateBlockMaxKernelInput,
     DeepSelectTopk => DeepSelectTopkKernelInput,
     FixedCollective => FixedCollectiveKernelInput,
+    PartialOutputAllToAll => PartialOutputAllToAllKernelInput,
     FusedBlockIndexerDecode => FusedBlockIndexerDecodeKernelInput,
     FusedBlockIndexerPrefill => FusedBlockIndexerPrefillKernelInput,
     SparseSharedKvMqaAttention => SparseSharedKvMqaAttentionKernelInput,

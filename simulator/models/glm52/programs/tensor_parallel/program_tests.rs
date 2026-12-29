@@ -186,6 +186,9 @@ fn dflash2_splits_heads_and_widths_but_not_replicated_projections() {
             ("mlp_conv_projection", (1_536, 6144)),
             ("hidden_projection", (256, 6144)),
         ];
+        for gather in ["dflash2.candidate_scores_all_gather", "dflash2.candidate_ids_all_gather"] {
+            assert!(tree.slots.iter().any(|slot| slot.name.ends_with(gather)), "tp{ranks} {gather}");
+        }
         for (call, shape) in shapes {
             assert_eq!(gemm_shape(tree, &format!("dflash2.{call}")), shape, "tp{ranks} {call}");
         }

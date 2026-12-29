@@ -8,6 +8,7 @@ one shape). These tests guard the pieces of the fix that run on CPU.
 
 from __future__ import annotations
 
+import hashlib
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -212,6 +213,22 @@ def test_a_row_names_the_image_that_measured_it(monkeypatch, tmp_path) -> None:
         local_worker._runtime_versions("vllm_cuda")["backend_version"] == "0.36.0; image vllm:06bf"
     )
     assert local_worker._runtime_versions("deepgemm_mega")["backend_version"] == "image vllm:06bf"
+
+    # A derived image keeps its base's manifest; the file it patched tells it apart.
+    patched = tmp_path / "mixed_comm.py"
+    variant = {
+        "image": "localhost/x:06bf-patched",
+        "base_inputs": "06bf",
+        "files": {str(patched): hashlib.sha256(b"patched").hexdigest()},
+    }
+    monkeypatch.setattr(local_worker, "DERIVED_IMAGES", {"vllm_patched_env": variant})
+    patched.write_bytes(b"original")
+    assert local_worker._runtime_versions("deepgemm_mega")["backend_version"] == "image vllm:06bf"
+    patched.write_bytes(b"patched")
+    assert (
+        local_worker._runtime_versions("deepgemm_mega")["backend_version"]
+        == "image vllm:06bf-patched"
+    )
 
 
 def _only_vllm_is_installed(package: str) -> str:

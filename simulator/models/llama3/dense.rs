@@ -9,7 +9,7 @@ use crate::config::ModelCfg;
 use kernel::{BuildError, Dim, PerfApiBridge};
 use language::compile::{CompiledProgram, LayerFolding};
 use language::dsl;
-use model_shared::iterwise::{gqa_kv_cache_layout, one_batch_per_group, UnisonIterwiseModel};
+use model_shared::iterwise::{gqa_kv_cache_layout, one_batch_per_group, IdleRank, UnisonIterwiseModel};
 use crate::dense_tp::{backend_defaults, Llama3Dense};
 
 pub fn build_local(model_name: String, model: &ModelCfg, parallel: &DenseParallel, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel, BuildError> {
@@ -28,7 +28,7 @@ fn build(model_name: String, model: &ModelCfg, attention_tp: u16, ffn_tp: u16, g
     Ok(UnisonIterwiseModel {
         name: model_name,
         forward,
-        batch_rule: Box::new(move |input| one_batch_per_group(input, attention_dp_groups)),
+        batch_rule: Box::new(move |input| one_batch_per_group(input, attention_dp_groups, IdleRank::NoTokens)),
         kv_cache_layout: gqa_kv_cache_layout(model.num_layers, model.num_kv_heads.get(), model.head_dim.get(), model.kv_dtype, attention_tp),
         weight_layout: None,
         gpus_per_replica: ffn_tp,
@@ -60,6 +60,35 @@ mod tests {
             deployments.push((format!("attn_tp={attn_tp_size} ffn_tp={ffn_tp_size}"), model));
         }
         deployments
+    }
+
+    /// With several DP groups one all-reduce over the FFN's ranks sums attention's shards and brings the groups' rows together.
+    #[test]
+    fn dp_groups_meet_in_one_all_reduce() {
+        for (deployment, model) in deployments(&PerfApiBridge::structure_only()) {
+            let tree = model.forward.tree();
+            let has = |call: &str| tree.slots.iter().any(|slot| slot.name.ends_with(call));
+            let groups = model.attention_dp_groups;
+            assert_eq!(has("attn_block.gather_allreduce"), groups > 1, "{deployment}");
+            assert!(groups == 1 || !has("attn_block.tp_allreduce"), "{deployment}");
+        }
+    }
+
+    /// SGLang gives a group without requests no tokens: it launches no attention and takes part in the all-reduce of all the rows.
+    #[test]
+    fn an_idle_group_only_joins_the_all_reduce() {
+        let parallel = DpAttnTpFfnParallel { attn_tp_size: 4, ffn_tp_size: 8, gpu_name: GPU.to_string() };
+        let model = build_dp_attention_tp_ffn("llama".to_string(), &model(), &parallel, &PerfApiBridge::structure_only().answering_misses()).unwrap();
+        let messages = |groups: &[contract::ArchGroupInput]| -> Vec<serde_json::Value> {
+            let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
+            model.eval_iter_with_inputs(&iteration(2, groups), &mut slots, &mut scratch, &mut inputs);
+            let manifest = model.forward.manifest();
+            manifest.slots.iter().zip(&inputs).filter(|(slot, _)| slot.name.contains("gather_allreduce")).map(|(_, input)| serde_json::to_value(input).unwrap()).collect()
+        };
+        let one_idle = [group(&[], &[500; 16]), group(&[], &[])];
+        let batch = (model.batch_rule)(&iteration(2, &one_idle)).unwrap();
+        assert_eq!((batch.batch_for_rank(1).token_count, batch.batch_for_rank(1).decode_request_count()), (0, 0));
+        assert_eq!(messages(&one_idle), messages(&[group(&[], &[500; 8]), group(&[], &[500; 8])]));
     }
 
     #[test]

@@ -82,8 +82,8 @@ def test_vllm_launcher_takes_no_gpu_model():
     assert not hasattr(launcher, "required_gpu_name")
 
 
-def test_metrics_use_the_slowest_rank_and_physical_wire_bytes():
-    metrics = runner._metric_payload([0.08, 0.12, 0.10, 0.09], 1_200_000, 3_600_000)
+def test_metrics_use_physical_wire_bytes():
+    metrics = runner._metric_payload(0.12, 1_200_000, 3_600_000)
     assert metrics["time_ms"] == 0.12
     assert metrics["algbw_gbps"] == pytest.approx(10.0)
     assert metrics["busbw_gbps"] == pytest.approx(30.0)

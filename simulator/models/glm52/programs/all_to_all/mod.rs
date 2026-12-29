@@ -146,8 +146,7 @@ impl Glm52AllToAll {
                 // The shared experts run after the routed ones.
                 self.each_rank(|rank| {
                     let shared = shared_experts.forward(normed[rank]);
-                    dsl::omitted_launch("moe.add_shared", &[combined, shared], crate::layers::ffn::SHARED_EXPERTS_NOT_ADDED);
-                    dsl::view_with_rows(combined, RowCountSource::Tokens, "moe.output_rows")
+                    op::add("moe.add_shared", shared, dsl::view_with_rows(combined, RowCountSource::Tokens, "moe.output_rows"))
                 })
             }
         };
