@@ -7,6 +7,7 @@
 //! own entries, channels and counters.
 
 use std::cell::Cell;
+use std::cmp::Reverse;
 use std::rc::Rc;
 
 use super::tier_chain::TierChain;
@@ -20,52 +21,37 @@ pub(super) fn share(chains: &mut [TierChain]) {
     }
 }
 
-/// Place what `chains[from]`'s last tier evicted on the sibling whose same
-/// tier has the most room. With no room anywhere, the stage's entries the
-/// policy evicts before it leave first (the last tier then holds what one
-/// shared tier would keep); the evicted entry itself leaves only when it is
-/// the first. Its stay goes on (the clock is shared), so it stands there where
+/// Place what `chains[from]`'s last tier evicted on a sibling whose same tier
+/// has room, the roomiest. With no room anywhere, the sibling that gets there
+/// by dropping the least kept of the entries the policy evicts before it does
+/// so; where none gets there the evicted entry leaves, and nothing else
+/// changes. Its stay goes on (the clock is shared), so it stands there where
 /// it stood here. Returns the siblings whose entries changed (their events to
 /// log).
 pub(super) fn spill(chains: &mut [TierChain], from: usize) -> Vec<usize> {
     let mut took = Vec::new();
     for (tier, session_id, entry) in chains[from].take_overflow() {
         let key = chains[from].contents(tier).key(session_id, &entry);
-        let others: Vec<usize> = (0..chains.len())
-            .filter(|&rank| rank != from && chains[rank].contents(tier).entry(session_id).is_none())
-            .collect();
-        // The sibling with the most room, making room there by dropping the
-        // stage's first entries to leave while they go before this one.
-        let target = loop {
-            let roomiest = others
-                .iter()
-                .map(|&rank| (rank, chains[rank].contents(tier).room()))
-                .max_by_key(|&(rank, room)| (room, std::cmp::Reverse(rank)));
-            if let Some((rank, room)) = roomiest {
-                if chains[rank].contents(tier).charge_of(&entry) <= room {
-                    break Some(rank);
+        let charge = chains[from].contents(tier).charge_of(&entry);
+        let target = (0..chains.len())
+            .filter(|&rank| rank != from)
+            .filter_map(|rank| {
+                let contents = chains[rank].contents(tier);
+                if contents.entry(session_id).is_some() {
+                    return None;
                 }
-            }
-            let next_out = others
-                .iter()
-                .filter_map(|&rank| Some((chains[rank].contents(tier).first_out()?, rank)))
-                .min()
-                .filter(|&(first, _)| first < key);
-            let Some((first, rank)) = next_out else {
-                break None;
-            };
-            chains[rank].evict(tier, first.session_id);
-            if !took.contains(&rank) {
-                took.push(rank);
-            }
-            let contents = chains[rank].contents(tier);
-            if contents.charge_of(&entry) > contents.capacity() {
-                break None;
-            }
-        };
-        let Some(rank) = target else {
+                let last_out = contents.last_out_for(charge, key)?;
+                Some((last_out, Reverse(contents.room()), rank))
+            })
+            .min();
+        let Some((_, _, rank)) = target else {
             continue;
         };
+        while charge > chains[rank].contents(tier).room() {
+            let first = chains[rank].contents(tier).first_out();
+            let first = first.expect("checked to make room");
+            chains[rank].evict(tier, first.session_id);
+        }
         chains[rank].take_in(tier, session_id, entry);
         if !took.contains(&rank) {
             took.push(rank);

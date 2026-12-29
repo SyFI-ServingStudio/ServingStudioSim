@@ -232,7 +232,8 @@ decode's hand-back, which extends the prompt's HBM context and writes the
 round through. Under late binding a stage's ranks share their tiers' space
 (`kv/shared/stage_tier_space.rs`): one
 clock per tier across the ranks, and what a rank's last tier evicts moves to
-the sibling with the most room, the stage's older entries leaving first; a
+the sibling with the most room, older entries there leaving first when that
+makes it fit and none leaving when it does not; a
 session's context moves between partitions at no cost
 (`KvCacheStore::migrate_session`, rows with reason `migrated`). A lone chain keeps its own
 clock. Tier entry changes are `prefix_cache_event` rows with `tier` set; the tiers'

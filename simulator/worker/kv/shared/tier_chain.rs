@@ -1417,6 +1417,46 @@ mod tests {
         }
     }
 
+    /// Catches a spill dropping a sibling's entries and then placing nothing.
+    #[test]
+    fn an_entry_no_sibling_can_hold_changes_no_sibling() {
+        let mut ranks = two_ssd_ranks();
+        share(&mut ranks);
+        ranks[1].record_events();
+        ranks[1].store_round(1, round(3_000, 0));
+        ranks[0].store_round(2, round(8_000, 0));
+        ranks[1].store_round(3, round(6_000, 0));
+        ranks[1].take_events();
+        // Session 2 leaves rank 0. Rank 1 has 1,000 free, and only session 1
+        // leaves before it there: 4,000 would not hold it.
+        ranks[0].store_round(4, round(9_000, 0));
+        assert_eq!(spill(&mut ranks, 0), Vec::<usize>::new());
+        assert_eq!(hit(&ranks[1], 1, 3_000), Some((0, 3_000)));
+        assert_eq!(hit(&ranks[1], 3, 6_000), Some((0, 6_000)));
+        assert_eq!(ranks[1].counters(0).evicted_entries, 0);
+        assert!(ranks[1].take_events().is_empty());
+    }
+
+    /// Catches a spill dropping entries of a sibling that does not take it.
+    #[test]
+    fn a_spill_makes_room_only_where_it_lands() {
+        let ssd = || chain(&[spec(SSD, 1e-2, 0.1, TierWrites::EveryContext)], 0, 1);
+        let mut ranks = vec![ssd(), ssd(), ssd()];
+        share(&mut ranks);
+        // The first to leave is rank 1's session 1, too small to help; rank
+        // 2's session 2 frees enough.
+        ranks[1].store_round(1, round(1_000, 0));
+        ranks[2].store_round(2, round(7_000, 0));
+        ranks[0].store_round(3, round(6_000, 0));
+        ranks[1].store_round(4, round(9_000, 0));
+        ranks[2].store_round(5, round(3_000, 0));
+        ranks[0].store_round(6, round(9_000, 0));
+        assert_eq!(spill(&mut ranks, 0), vec![2]);
+        assert_eq!(hit(&ranks[1], 1, 1_000), Some((0, 1_000)));
+        assert_eq!(hit(&ranks[2], 2, 7_000), None);
+        assert_eq!(hit(&ranks[2], 3, 6_000), Some((0, 6_000)));
+    }
+
     /// Catches a move between ranks making the oldest entry the newest.
     #[test]
     fn a_moved_entry_keeps_its_age_and_a_copy_starts_anew() {

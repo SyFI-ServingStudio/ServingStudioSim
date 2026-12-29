@@ -165,6 +165,25 @@ impl TierContents {
         self.eviction_order.first().copied()
     }
 
+    /// What has to leave for `charge` more to fit when only entries before
+    /// `limit` may: the last of them, `Some(None)` when it fits as is, `None`
+    /// when they do not free enough.
+    pub(super) fn last_out_for(
+        &self,
+        charge: u64,
+        limit: EvictionKey,
+    ) -> Option<Option<EvictionKey>> {
+        let mut room = self.room();
+        let mut last_out = None;
+        let mut leaving = self.eviction_order.iter().take_while(|&&key| key < limit);
+        while room < charge {
+            let &key = leaving.next()?;
+            room += self.charge_of(&self.entries[&key.session_id]);
+            last_out = Some(key);
+        }
+        Some(last_out)
+    }
+
     /// The first entry that stays once `units` more are written, of the
     /// entries held now; `None` when all leave.
     pub(super) fn first_kept(&self, units: u64) -> Option<EvictionKey> {
