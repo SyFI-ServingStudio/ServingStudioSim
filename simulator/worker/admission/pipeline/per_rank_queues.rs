@@ -364,8 +364,7 @@ where
                 break;
             }
             lifecycle.reads.take(rank, &mut queue, source, candidate);
-            lifecycle.admit(kv_store, context, rank, candidate, resolved, footprint, now);
-            if lifecycle.pull_copies(candidate, resolved, now) {
+            if !lifecycle.admit(kv_store, context, rank, candidate, resolved, footprint, now) {
                 // Its copies come back first; it takes no budget now.
                 continue;
             }

@@ -366,6 +366,9 @@ impl PipelineLifecycle {
     /// Admit `candidate` on `partition` with the prefix `resolved` found:
     /// reserve its KV and stamp its records. Its chunks are the planner's to
     /// schedule.
+    /// `false` when its copies are being pulled first: it can run once
+    /// [`Self::land_copies`] returns it, and until then has no chunk to schedule.
+    #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn admit<K: ChunkedPrefillKv>(
         &mut self,
@@ -376,7 +379,7 @@ impl PipelineLifecycle {
         resolved: ResolvedPrefillContext,
         footprint: K::Footprint,
         now: Time,
-    ) {
+    ) -> bool {
         kv_store.reserve_chunked_prefill_context(
             candidate.request_id,
             partition,
@@ -389,12 +392,13 @@ impl PipelineLifecycle {
         let record = &mut store[candidate.request_id];
         record.record_prefix_cache_hit_tokens(resolved.resident_prefix_tokens());
         context.stamp_stage(record, now, self.stages.prefill);
+        !self.pull_copies(candidate, resolved, now)
     }
 
     /// Balanced retention: start pulling the copies an admitted hit
     /// (`resolved`) needs; `false` when it needs none and can run now. It
     /// comes back from [`Self::land_copies`].
-    pub(super) fn pull_copies(
+    fn pull_copies(
         &mut self,
         candidate: AdmissionCandidate,
         resolved: ResolvedPrefillContext,

@@ -359,7 +359,9 @@ where
                 }
             }
             offers.take_fresh(from);
-            lifecycle.admit(kv_store, context, rank, candidate, resolved, footprint, now);
+            let runs_now =
+                lifecycle.admit(kv_store, context, rank, candidate, resolved, footprint, now);
+            assert!(runs_now, "balanced retention does not combine with late binding");
             kv_store.schedule_prefill_chunk(candidate.request_id, rank, chunk_tokens);
             remaining_budget -= chunk_tokens;
             if chunk_tokens < resolved.remaining_prefill_tokens() {

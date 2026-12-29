@@ -304,14 +304,7 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
                         continue;
                     };
                     let compute = compute_after_read(&candidate, plan.hit_tokens);
-                    kv_store.start_tier_read(
-                        rank,
-                        candidate.request_id,
-                        candidate.session_input,
-                        plan,
-                        now,
-                    );
-                    reads.start_reading(rank, candidate, compute);
+                    reads.start_shared_read(rank, candidate, compute, plan, kv_store, now);
                     load[usize::from(rank)] += u64::from(compute);
                     kept.pop();
                 }

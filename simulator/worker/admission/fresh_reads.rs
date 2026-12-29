@@ -37,7 +37,7 @@
 use std::collections::VecDeque;
 
 use common::{IdMap, RequestId, Time};
-use crate::worker::kv::{LoadingQueue, TieredPrefixKv};
+use crate::worker::kv::{LoadingQueue, TierReadPlan, TieredPrefixKv};
 use crate::worker::shared::advance_scope::PartitionId;
 
 use super::policy::{QueueAccess, Queued};
@@ -185,16 +185,39 @@ impl FreshReads {
         self.read_wait
     }
 
-    /// Late binding: `candidate`'s read started on `partition` from the
-    /// shared queue; it computes `compute_tokens` once admitted there.
-    pub(super) fn start_reading(
+    /// Start `read` for `candidate` on `partition` and hold the request, which
+    /// its caller takes out of its queue, until the read lands.
+    fn start_read<K: TieredPrefixKv>(
+        &mut self,
+        partition: PartitionId,
+        candidate: AdmissionCandidate,
+        read: TierReadPlan<K::Footprint>,
+        kv_store: &mut K,
+        now: Time,
+    ) {
+        kv_store.start_tier_read(
+            partition,
+            candidate.request_id,
+            candidate.session_input,
+            read,
+            now,
+        );
+        self.reading
+            .insert(candidate.request_id, (partition, candidate));
+    }
+
+    /// Late binding: [`Self::start_read`] from the shared queue, for a request
+    /// that computes `compute_tokens` once admitted on `partition`.
+    pub(super) fn start_shared_read<K: TieredPrefixKv>(
         &mut self,
         partition: PartitionId,
         candidate: AdmissionCandidate,
         compute_tokens: u32,
+        read: TierReadPlan<K::Footprint>,
+        kv_store: &mut K,
+        now: Time,
     ) {
-        self.reading
-            .insert(candidate.request_id, (partition, candidate));
+        self.start_read(partition, candidate, read, kv_store, now);
         self.compute_tokens
             .insert(candidate.request_id, compute_tokens);
     }
@@ -382,15 +405,7 @@ impl FreshReads {
                 kept.push((source, candidate));
                 continue;
             }
-            kv_store.start_tier_read(
-                partition,
-                candidate.request_id,
-                candidate.session_input,
-                read,
-                now,
-            );
-            self.reading
-                .insert(candidate.request_id, (partition, candidate));
+            self.start_read(partition, candidate, read, kv_store, now);
         }
         Self::return_passed_over(&mut PolicyQueue::new(policy, policy_context), kept);
     }
@@ -430,13 +445,7 @@ impl FreshReads {
                 // No room stops DRAM's queue, which ends the pass.
                 LoadingQueue::Dram if !kv_store.has_loading_room(partition, &read) => false,
                 LoadingQueue::Dram => {
-                    kv_store.start_tier_read(
-                        partition,
-                        candidate.request_id,
-                        candidate.session_input,
-                        read,
-                        now,
-                    );
+                    self.start_read(partition, candidate, read, kv_store, now);
                     started.push(candidate);
                     true
                 }
@@ -445,8 +454,6 @@ impl FreshReads {
         for candidate in started {
             let taken = PendingOrderPolicy::remove(policy, candidate.request_id);
             debug_assert_eq!(taken, Some(candidate));
-            self.reading
-                .insert(candidate.request_id, (partition, candidate));
         }
         walked
     }
@@ -535,16 +542,8 @@ impl FreshReads {
             }
             return AtHead::Stop;
         }
-        kv_store.start_tier_read(
-            partition,
-            candidate.request_id,
-            candidate.session_input,
-            read,
-            now,
-        );
+        self.start_read(partition, candidate, read, kv_store, now);
         self.take(partition, queue, source, candidate);
-        self.reading
-            .insert(candidate.request_id, (partition, candidate));
         AtHead::Moved
     }
 
