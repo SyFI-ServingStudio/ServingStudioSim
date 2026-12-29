@@ -153,7 +153,7 @@ impl AttentionBlock {
         };
 
         let output = self.attend(query, indices);
-        let rotated = op::inverse_rope_fp8_quant("attn.inverse_rope_quant", output);
+        let rotated = op::inverse_rope_fp8_quant("attn.inverse_rope_quant", output, model.head_dim.clone());
         let grouped = vec![Extent::BatchRows(PROJECTION_GROUP_ROWS), Extent::Fixed(model.num_attention_heads.clone() * model.head_dim.clone() / model.o_groups.clone())];
         let latent = op::gemm("attn.o_a", op::reshape("attn.output_groups", rotated, grouped), self.output_down.transposed(), GemmOutput::New);
         let joined = vec![Extent::BatchRows(ROWS), Extent::Fixed(model.o_groups.clone() * model.o_lora_rank.clone())];

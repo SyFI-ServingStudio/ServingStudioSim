@@ -417,11 +417,11 @@ impl SingleKernelOp for CompressedSparseMlaDecode {
     }
 }
 
-/// Inverse RoPE on the attention output, and fp8 quantization for the next GEMM.
-pub fn inverse_rope_fp8_quant(name: &str, attention_output: Tensor) -> Tensor {
+/// Inverse RoPE on the attention output [rows, heads·head_dim], and fp8 quantization for the next GEMM.
+pub fn inverse_rope_fp8_quant(name: &str, attention_output: Tensor, head_dim: Dim) -> Tensor {
     let info = dsl::tensor_info(attention_output);
     let description = InvRopeFp8Quant {
-        config: InvRopeFp8QuantKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name() },
+        config: InvRopeFp8QuantKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_heads: attention_output.last_dim() / head_dim.clone(), head_dim },
         row_count_source: info.row_count_source(),
     };
     dsl::record_op(name, Box::new(description), vec![attention_output], vec![NewOutput { name: format!("{name}.output"), shape: info.shape, dtype: DType::Fp8E4m3 }], vec![])[0]
