@@ -1,7 +1,7 @@
 """Fused all-gather + GEMM kernel kind (PyTorch symmetric memory / vLLM).
 
-Wraps vLLM's ``common_sp.sp_all_gather_matmul(..., return_gathered=False)``
-(``torch.ops.symm_mem.fused_all_gather_matmul``), which all-gathers sharded
+Wraps ``torch.ops.symm_mem.fused_all_gather_matmul(..., return_A=False)``,
+which all-gathers sharded
 BF16 activations ``[m / num_gpus, k]`` across a tensor-parallel group and
 multiplies them by a column-parallel weight ``[n, k]^T`` to produce ``[m, n]``
 while overlapping communication and compute (or running a multimem all-gather +
@@ -74,7 +74,7 @@ DOC = KernelDoc(
     ),
     default_metric="time_ms",
     method=(
-        "vLLM's common_sp.sp_all_gather_matmul(..., return_gathered=False) over "
+        "torch.ops.symm_mem.fused_all_gather_matmul(..., return_A=False) over "
         "a pre-reserved torch symmetric-memory workspace. Each shape is verified "
         "against an FP32 PyTorch all-gather + matmul reference, then timed as one "
         "synchronized unit with CUPTI (including memcpy records and interval-union "
@@ -84,8 +84,10 @@ DOC = KernelDoc(
     caveats=(
         "Requires CUDA symmetric-memory NVLink fabric (fabric='nvlink'), BF16 "
         "tensors, num_gpus >= 2, and m divisible by num_gpus.",
-        "TORCH_SYMM_MEM_ENABLE_NATIVE_ASYNC_TP is left unset to match vLLM's "
-        "default dispatch.",
+        "TORCH_SYMM_MEM_ENABLE_NATIVE_ASYNC_TP is left unset: torch then never takes "
+        "its native path.",
+        "vLLM v0.36.0's sp_all_gather_matmul keeps the gathered input (return_A=True), "
+        "which adds one copy to what is measured here.",
     ),
     reference=None,
     fuses_communication=True,
@@ -104,8 +106,7 @@ def work(args: FusedAgGemmArgs) -> KernelWork:
 
 
 # Source evidence for BackendSupport:
-# vllm/models/common/ops/sequence_parallel.py (`sp_all_gather_matmul`,
-# `reserve_symm_mem_workspace`):
+# torch/distributed/_symmetric_memory/__init__.py (`_fused_all_gather_matmul`):
 # requires CUDA with torch symmetric memory and BF16 dtype.
 register(
     KernelProfilerSpec(
@@ -130,10 +131,10 @@ register(
         list_native=True,
         doc=BackendDoc(
             summary=(
-                "vLLM's sp_all_gather_matmul calling torch.ops.symm_mem.fused_all_gather_matmul "
+                "torch.ops.symm_mem.fused_all_gather_matmul in the vLLM image "
                 "(return_A=False) over a reserved symmetric-memory workspace."
             ),
-            url="https://github.com/vllm-project/vllm/blob/main/vllm/models/common/ops/sequence_parallel.py",
+            url="https://github.com/pytorch/pytorch/blob/main/torch/distributed/_symmetric_memory/__init__.py",
         ),
     )
 )
