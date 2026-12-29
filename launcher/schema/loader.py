@@ -288,6 +288,24 @@ class Registry:
     def arch_params(self, contract: str, arch_type: str | None) -> list[dict]:
         return self.arch_providers.get(contract, {}).get(arch_type or "", {}).get("params", [])
 
+    def _worker_inputs(self, arch: dict) -> list[dict]:
+        spec = self.arch_providers.get("iter_wise", {}).get(arch.get("type"), {})
+        return spec.get("worker_inputs", [])
+
+    def run_arch(self, arch: dict) -> dict:
+        """Drop a prediction preset's sizing fields when binding it to a worker."""
+        inputs = {p["name"] for p in self._worker_inputs(arch)}
+        return {k: v for k, v in arch.items() if k not in inputs}
+
+    def prediction_arch(self, arch: dict, worker: dict) -> dict:
+        """Supply the worker's build limits when projecting a run into a standalone model."""
+        limits = {
+            p["name"]: worker[p["worker_key"]]
+            for p in self._worker_inputs(arch)
+            if worker.get(p["worker_key"]) is not None
+        }
+        return {**arch, **limits}
+
     def worker_params(self, contract: str, worker_type: str | None) -> list[dict]:
         return self.worker_providers.get(contract, {}).get(worker_type or "", {}).get("params", [])
 

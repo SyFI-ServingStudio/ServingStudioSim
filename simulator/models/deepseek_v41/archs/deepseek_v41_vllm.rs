@@ -53,7 +53,7 @@ pub struct DeepseekV41Vllm {
     pub decoder_swa_bounded_replay: bool,
     /// vLLM `--max-num-batched-tokens` (the chunk size): the most tokens of
     /// a step, for which the engine sizes its buffers and the mega
-    /// attention's prefill workspace. The worker's budget must be the same.
+    /// attention's prefill workspace. A run uses the worker's token budget.
     #[param(cache_key)]
     pub max_num_batched_tokens: u32,
     /// The engine's `max_num_seqs` (per rank under data parallelism): the most requests running at once, and the largest request count
@@ -105,9 +105,5 @@ impl ArchParams for DeepseekV41Vllm {
 
     fn max_model_len(&self) -> Result<u32> {
         resolve_max_model_len(self.max_model_len, self.model.max_position_embeddings()?)
-    }
-
-    fn max_batch_tokens(&self) -> Option<u32> {
-        Some(self.max_num_batched_tokens)
     }
 }

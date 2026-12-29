@@ -28,7 +28,6 @@ pools:
           fp8: true
           dp_size: 8
           max_model_len: 1048576
-          max_batch_tokens: 8192
           draft_tokens: 7
           # Borrowed from DeepSeek-V4.1-Flash: no routing capture of MiniMax-M4 exists.
           routing: popularity

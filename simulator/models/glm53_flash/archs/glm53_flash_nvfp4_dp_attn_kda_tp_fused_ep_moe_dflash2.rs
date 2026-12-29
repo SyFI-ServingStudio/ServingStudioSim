@@ -73,8 +73,8 @@ pub struct Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 {
     pub kda_tp_gpus: u16,
     /// Most tokens one DP rank runs in a step (the worker's
     /// `max_batch_tokens`): the top of the per-rank token grids the MoE
-    /// exchange, the mega MoE and the KDA group gather are priced on. The
-    /// worker's budget must be the same. Default 8192 (vLLM's
+    /// exchange, the mega MoE and the KDA group gather are priced on.
+    /// Standalone default 8192 (vLLM's
     /// `max_num_batched_tokens`).
     #[serde(default = "default_rank_token_budget")]
     #[param(default = 8192, cache_key)]
@@ -185,10 +185,6 @@ impl ArchParams for Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 {
 
     fn max_model_len(&self) -> Result<u32> {
         Ok(self.max_model_len)
-    }
-
-    fn max_batch_tokens(&self) -> Option<u32> {
-        Some(self.rank_token_budget)
     }
 
     fn draft_tokens(&self) -> Option<u32> {

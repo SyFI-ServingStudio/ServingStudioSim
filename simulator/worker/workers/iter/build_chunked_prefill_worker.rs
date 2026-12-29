@@ -161,7 +161,7 @@ pub(super) fn chunked_prefill_parts<M: IterwiseUnifiedModel>(
         ))
     });
 
-    let max_running_requests = running_cap(model.max_running_requests());
+    let max_running_requests = running_cap(config.max_num_seqs);
 
     let num_attn_shards = model.num_attn_shards();
     let engine = ChunkedPrefillWorker {

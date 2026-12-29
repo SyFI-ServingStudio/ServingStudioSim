@@ -50,6 +50,25 @@ fn providers(schema: &[(&str, &[ParamDef])]) -> Value {
     providers_with_flattened(schema, &[])
 }
 
+/// The model builder takes some of its inputs from the worker in a run.
+/// Keep their original names and types available to standalone predictions.
+fn iter_arch_providers() -> Value {
+    let mut providers = providers(IterArchSel::SCHEMA);
+    for (tag, fields) in IterArchSel::SCHEMA {
+        let (inputs, own): (Vec<_>, Vec<_>) = fields.iter().copied()
+            .partition(|p| crate::deployment::config::worker_limit(p.name).is_some());
+        if !inputs.is_empty() {
+            providers[*tag]["params"] = params(&own);
+            providers[*tag]["worker_inputs"] = Value::Array(inputs.iter().map(|input| {
+                let mut param = json!(input);
+                param["worker_key"] = json!(crate::deployment::config::worker_limit(input.name));
+                param
+            }).collect());
+        }
+    }
+    providers
+}
+
 /// Add params from selector components flattened into provider tags; a tag
 /// may take several components.
 fn providers_with_flattened(
@@ -84,7 +103,7 @@ pub fn list_params() -> Value {
         },
         "providers": {
             "arch": {
-                "iter_wise":       providers(IterArchSel::SCHEMA),
+                "iter_wise":       iter_arch_providers(),
                 "layer_wise_attn": providers(AttnArchSel::SCHEMA),
                 "layer_wise_ffn":  providers(FfnArchSel::SCHEMA),
             },

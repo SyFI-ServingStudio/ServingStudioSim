@@ -1531,6 +1531,23 @@ def test_cache_key_distinguishes_arch_type(schema):
     assert cache_key(a, schema) != cache_key(b, schema)
 
 
+def test_worker_limits_key_model_builds(debug_sim_bin):
+    registry = load_schema("debug")
+    cfg = _base(
+        arch={"type": "deepseek_v41_vllm", "model_config": "m.json"},
+        worker={"type": "chunked_prefill", "max_batch_tokens": 2048, "max_num_seqs": 64},
+    )
+    arch = {p["name"] for p in registry.arch_params("iter_wise", "deepseek_v41_vllm")}
+    assert arch.isdisjoint({"max_num_seqs", "max_num_batched_tokens"})
+    keys = dict(cache_key(cfg, registry))
+    assert keys["pools.main.groups.0.worker.max_num_seqs"] == 64
+    assert keys["pools.main.groups.0.worker.max_batch_tokens"] == 2048
+    group = cfg["pools"]["main"]["groups"][0]
+    predictor = registry.prediction_arch(group["arch"], group["worker"])
+    assert predictor == {**group["arch"], "max_num_batched_tokens": 2048, "max_num_seqs": 64}
+    assert registry.run_arch(predictor) == group["arch"]
+
+
 def test_cache_key_from_real_schema(debug_sim_bin):
     real = load_schema("debug")
     cfg = normalize_params(

@@ -142,7 +142,7 @@ def _public_pools(preset_id: str, **swept) -> dict:
                 {
                     "gpu": arch["gpu"],
                     "replicas": pool["replicas"],
-                    "arch": arch["arch"],
+                    "arch": _schema().run_arch(arch["arch"]),
                     "worker": pool["worker"],
                 }
             ]
@@ -188,13 +188,14 @@ def _deepseek_v41_pp(arch_params: dict | None = None, **worker) -> dict:
     (group,) = tree["pools"]["main"]["groups"]
     kept = (
         "model_config", "fp8", "routing", "token_corpus_file", "max_model_len",
-        "max_num_batched_tokens", "max_num_seqs", "cudagraph_capture_sizes",
+        "cudagraph_capture_sizes",
     )  # fmt: skip
     arch = {key: group["arch"][key] for key in kept if key in group["arch"]}
     group["arch"] = {"type": "deepseek_v41_vllm_pp", "pp_size": 4, **arch, **(arch_params or {})}
     group["worker"] = {
         "type": "pipeline_chunked_prefill",
         "max_batch_tokens": 2048,
+        "max_num_seqs": group["worker"]["max_num_seqs"],
         "attn_gpu_memory_gb": group["worker"]["attn_gpu_memory_gb"],
         **worker,
     }
@@ -298,7 +299,6 @@ CASES = {
         "stage",
         {"type": "pipeline_chunked_prefill", "max_batch_tokens": 4096},
         pp_size=1,
-        max_batch_tokens=4096,
     ),
     "llama_dp_decode": _llama_dp_decode,
 }

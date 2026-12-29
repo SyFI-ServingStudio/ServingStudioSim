@@ -65,7 +65,7 @@ pub(super) struct Prompts {
     /// Rows every running decode adds to an iteration that prefills.
     pub(super) decode_rows: u32,
     /// The most requests one rank runs at once
-    /// (`IterwiseUnifiedModel::max_running_requests`).
+    /// (`WorkerConfig::max_num_seqs`).
     pub(super) max_running_requests: Option<u32>,
     pub(super) stages: LifecycleStages,
     /// The admitted requests still prefilling, and whether each reprocesses a
@@ -620,13 +620,14 @@ mod tests {
     use crate::worker::{BatchPolicy, DecodeRetractionPolicy, KvAdmissionConfig};
 
     #[test]
-    fn the_models_running_cap_bounds_what_starts() {
+    fn the_workers_running_cap_bounds_what_starts() {
         let rows = [(0, 20, 3), (1, 20, 3), (2, 20, 3), (3, 20, 1)];
         let store = shared_with(&rows);
         let mut worker = chunked_worker_with(
             Rc::clone(&store),
-            FakeModel::with_running_cap(1.0, 2),
+            FakeModel::for_ms(1.0),
             WorkerConfig {
+                max_num_seqs: Some(2),
                 max_batch_tokens: Some(48),
                 ..WorkerConfig::default()
             },

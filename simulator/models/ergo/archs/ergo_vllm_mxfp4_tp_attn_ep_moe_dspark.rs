@@ -147,10 +147,6 @@ impl ArchParams for ErgoVllmMxfp4TpAttnEpMoeDspark {
         Ok(self.max_model_len)
     }
 
-    fn max_batch_tokens(&self) -> Option<u32> {
-        Some(self.max_batch_tokens)
-    }
-
     fn draft_tokens(&self) -> Option<u32> {
         Some(self.draft_tokens)
     }

@@ -65,8 +65,4 @@ impl ArchParams for DeepseekV4Vllm {
     fn max_model_len(&self) -> Result<u32> {
         self.model.max_position_embeddings()
     }
-
-    fn max_batch_tokens(&self) -> Option<u32> {
-        Some(self.max_num_batched_tokens)
-    }
 }

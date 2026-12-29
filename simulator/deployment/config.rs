@@ -28,7 +28,7 @@ use schema_derive::ParamStruct;
 
 use crate::arch_selector::config::{AttnArchSel, FfnArchSel, IterArchSel};
 use crate::log::CostLogPolicy;
-use crate::orchestrator::PoolSpec;
+use crate::orchestrator::{GroupSpec, PoolSpec};
 use crate::worker::{AttnWorkerSel, FfnWorkerSel, IterWorkerSel};
 
 /// User-configurable per-kernel backend overrides, `pool → role → backends`.
@@ -266,6 +266,55 @@ impl CostLogMode {
     }
 }
 
+/// Standalone prediction supplies these build inputs directly. In a simulation
+/// the worker supplies them, including for models with engine-specific names.
+pub(crate) fn worker_limit(name: &str) -> Option<&'static str> {
+    match name {
+        "max_num_batched_tokens" | "max_batch_tokens" | "rank_token_budget" => Some("max_batch_tokens"),
+        "max_num_seqs" | "max_requests" => Some("max_num_seqs"),
+        _ => None,
+    }
+}
+
+/// Bind the worker's limits before constructing a selector. This also covers
+/// commands that inspect weights or KV without building a running worker.
+fn iter_pool<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PoolSpec<IterArchSel, IterWorkerSel>, D::Error> {
+    use serde::de::Error;
+    let pool = PoolSpec::<serde_json::Value, IterWorkerSel>::deserialize(deserializer)?;
+    let mut groups = Vec::with_capacity(pool.groups.len());
+    for GroupSpec { gpu, replicas, mut arch, worker } in pool.groups {
+        if worker.max_num_seqs() == Some(0) {
+            return Err(D::Error::custom("worker.max_num_seqs must be positive"));
+        }
+        if let Some((tag, params)) = IterArchSel::SCHEMA.iter().find(|(tag, _)| arch["type"] == *tag) {
+            for param in *params {
+                let Some(key) = worker_limit(param.name) else { continue };
+                if arch.get(param.name).is_some() {
+                    return Err(D::Error::custom(format!("move arch.{} to worker.{key}", param.name)));
+                }
+                let value = match key {
+                    "max_batch_tokens" => worker.max_batch_tokens(),
+                    _ => worker.max_num_seqs(),
+                };
+                if let Some(limit) = value {
+                    arch[param.name] = limit.into();
+                } else if param.is_required() {
+                    return Err(D::Error::custom(format!("{tag} requires worker.{key}")));
+                }
+            }
+        }
+        let arch = serde_json::from_value(arch).map_err(D::Error::custom)?;
+        // The official DCP8 graph has exactly one request slot.
+        if matches!(arch, IterArchSel::MinimaxM4OfficialDcp8(_)) && worker.max_num_seqs() != Some(1) {
+            return Err(D::Error::custom("minimax_m4_official_dcp8 requires worker.max_num_seqs = 1"));
+        }
+        groups.push(GroupSpec { gpu, replicas, arch, worker });
+    }
+    Ok(PoolSpec { placement: pool.placement, groups })
+}
+
 /// Top-level config, dispatched on the `deployment` tag.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "deployment", rename_all = "snake_case")]
@@ -346,6 +395,7 @@ pub struct UnifiedConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnifiedPools {
+    #[serde(deserialize_with = "iter_pool")]
     pub main: PoolSpec<IterArchSel, IterWorkerSel>,
 }
 
@@ -493,7 +543,9 @@ impl NetworkSpec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PdPools {
+    #[serde(deserialize_with = "iter_pool")]
     pub prefill: PoolSpec<IterArchSel, IterWorkerSel>,
+    #[serde(deserialize_with = "iter_pool")]
     pub decode: PoolSpec<IterArchSel, IterWorkerSel>,
 }
 
@@ -511,6 +563,7 @@ pub struct PpConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PpPools {
+    #[serde(deserialize_with = "iter_pool")]
     pub stage: PoolSpec<IterArchSel, IterWorkerSel>,
 }
 

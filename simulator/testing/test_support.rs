@@ -84,7 +84,7 @@ pub fn iterwise_answers(model: &dyn IterwiseUnifiedModel) -> Value {
 }
 
 /// [`iterwise_answers`] of the speculative contract.
-pub fn speculative_answers(model: &dyn SpeculativeUnifiedModel) -> Value {
+pub fn speculative_answers(model: &dyn SpeculativeUnifiedModel, max_num_seqs: Option<u32>) -> Value {
     let context_parallel = model.dsa_context_parallel().map(|facts| json!({ "copy_layout": facts.copy_layout, "ranks": facts.ranks, "layer_scope": facts.layer_scope }));
     json!({
         "kv_cache_layout": model.kv_cache_layout(),
@@ -96,7 +96,7 @@ pub fn speculative_answers(model: &dyn SpeculativeUnifiedModel) -> Value {
         "num_attn_dp_groups": model.num_attn_dp_groups(),
         "num_attn_shards": model.num_attn_shards(),
         "drafting_slots_per_request": model.drafting_slots_per_request(),
-        "max_running_requests": model.max_running_requests(),
+        "max_running_requests": max_num_seqs,
         "dsa_context_parallel": context_parallel,
         "prunes_last_prefix_block": model.prunes_last_prefix_block(),
     })

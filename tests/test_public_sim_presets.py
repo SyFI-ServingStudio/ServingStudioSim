@@ -174,7 +174,7 @@ def _plan_run(bound, tmp_path, preset: str, params: dict, rows: str, tags: list[
         "request_rate": 1.0,
         "run_to_end": True,
     }
-    tree = simulate.run_tree(sims.index, member, member.captures[0], block, tmp_path)
+    tree = simulate.run_tree(registry, sims.index, member, member.captures[0], block, tmp_path)
     return workloads.plan_run(simulate.concrete(tree, registry))
 
 

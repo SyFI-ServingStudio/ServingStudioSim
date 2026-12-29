@@ -184,7 +184,6 @@ fn build_pd(
         // The stages' host-tier bytes follow the prefill config's tier options.
         super::pp::build_pipeline(&pg.arch, &pg.gpu, MODEL_NAME, bridge, &prefill_wc)?
     };
-    super::ensure_step_budget(&dg.arch, decode_wc.max_batch_tokens)?;
     let pools = Pools {
         cfg,
         pg,

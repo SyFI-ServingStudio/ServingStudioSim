@@ -634,6 +634,8 @@ def _build_timing_predict_inputs(
     # so it needs the gpu / arch / backends but never a finished simulation.
     preset = _normalize_simulation_preset(config.simulation_preset, build_type=build_type)
     gpu, arch = _simulation_target(preset)
+    worker = preset["pools"]["main"]["groups"][0].get("worker", {})
+    arch = load_schema(build_type).prediction_arch(arch, worker)
     profile_result = _load_profile_result(config.profile_log_dir)
     # No profile/simulation parallelism pre-check here: every arch spells its
     # sharding differently, so a launcher-side guess is brittle. A genuine

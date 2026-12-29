@@ -136,12 +136,6 @@ pub trait ArchParams {
     /// The longest request it serves, in tokens (prompt, output and any tokens a verify reads ahead).
     fn max_model_len(&self) -> Result<u32>;
 
-    /// The most tokens of a step the arch's buffers and kernels are sized for, when it is one of its parameters; the worker's budget
-    /// must be the same.
-    fn max_batch_tokens(&self) -> Option<u32> {
-        None
-    }
-
     /// The verify width less one, for an arch that drafts; it runs on the `speculative` worker.
     fn draft_tokens(&self) -> Option<u32> {
         None

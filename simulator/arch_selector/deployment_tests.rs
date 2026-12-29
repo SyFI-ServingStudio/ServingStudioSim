@@ -48,6 +48,7 @@ struct Deployment {
 #[derive(Clone, Copy, Default, Deserialize)]
 struct WorkerLimits {
     max_batch_tokens: Option<u32>,
+    max_num_seqs: Option<u32>,
     pd_decode_rank_cap: Option<u32>,
 }
 
@@ -87,7 +88,10 @@ impl Deployment {
         let schema = crate::commands::list_params::list_params();
         let own = ["iter_wise", "layer_wise_attn", "layer_wise_ffn"].iter().find_map(|contract| schema["providers"]["arch"][*contract].get(self.tag())).unwrap();
         let mut arch = Map::new();
-        for param in schema["arch_common"].as_array().unwrap().iter().chain(own["params"].as_array().unwrap()) {
+        for param in schema["arch_common"].as_array().unwrap().iter()
+            .chain(own["params"].as_array().unwrap())
+            .chain(own["worker_inputs"].as_array().into_iter().flatten())
+        {
             if let Some(default) = param.get("default") {
                 arch.insert(param["name"].as_str().unwrap().to_string(), default.clone());
             }
@@ -168,8 +172,8 @@ fn check_iterwise(golden: &mut Golden, name: &str, model: &dyn IterwiseUnifiedMo
     }
 }
 
-fn check_speculative(golden: &mut Golden, name: &str, model: &dyn SpeculativeUnifiedModel, limits: &StepLimits) {
-    golden.check_answer(name, speculative_answers(model));
+fn check_speculative(golden: &mut Golden, name: &str, model: &dyn SpeculativeUnifiedModel, limits: &StepLimits, max_num_seqs: Option<u32>) {
+    golden.check_answer(name, speculative_answers(model, max_num_seqs));
     golden.check_no_other_kernels(name, &tree_from(model.cost_log_manifest()));
     let steps: Vec<_> = batches(limits).into_iter().map(|(batch, groups)| (batch, speculative_step(model.num_attn_dp_groups(), &groups, limits.rows_per_decode))).collect();
     check_steps(golden, name, &steps, |step| model.check_input(step).is_ok());
@@ -198,12 +202,13 @@ fn visit(name: &str, listed: &Deployment, bridge: &PerfApiBridge, golden: Option
     let selector: IterArchSel = listed.selector();
     let (gpu, model_name) = (&listed.gpu, listed.model_name());
     let _overrides = bridge.with_backend_overrides("main", listed.backends.as_ref());
-    // An arch that is built for a budget runs on a worker with the same one (`deployment::ensure_step_budget`).
-    let budget = selector.max_batch_tokens().or(listed.worker_limits.max_batch_tokens);
+    let budget = listed.worker_limits.max_batch_tokens;
     if builds_speculative_model(&selector) {
         let (model, draft_tokens) = build_speculative_iter_model(&selector, gpu, &model_name, bridge).unwrap_or_else(|error| panic!("{name}: {error:#}"));
         if let Some(golden) = golden {
-            check_speculative(golden, name, &*model, &StepLimits::speculative(&*model, draft_tokens, budget, listed.worker_limits.pd_decode_rank_cap));
+            let cap = listed.worker_limits.max_num_seqs;
+            let limit = cap.into_iter().chain(listed.worker_limits.pd_decode_rank_cap).min();
+            check_speculative(golden, name, &*model, &StepLimits::speculative(&*model, draft_tokens, budget, limit), cap);
         }
         return;
     }

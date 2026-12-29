@@ -98,8 +98,6 @@ def variant() -> dict:
         "model_config": "model/config/deepseek_v41_flash.json",
         "fp8": True,
         "cudagraph_capture_sizes": sizes,
-        "max_num_batched_tokens": CHUNK,
-        "max_num_seqs": MAX_NUM_SEQS,
     }
     if CORPUS is None:
         arch["routing"] = "uniform"
@@ -109,6 +107,7 @@ def variant() -> dict:
     worker = {
         "type": "chunked_prefill",
         "max_batch_tokens": CHUNK,
+        "max_num_seqs": MAX_NUM_SEQS,
         "batch_policy": "mix",
         "dp_placement": "vllm-least-loaded",
     }

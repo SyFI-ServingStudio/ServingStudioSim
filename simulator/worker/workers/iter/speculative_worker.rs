@@ -19,7 +19,7 @@
 //!   every scheduled request also takes the drafter's slots;
 //! - a prompt starts only if its first verify, one iteration later, will fit
 //!   the cap beside those of the requests already running;
-//! - the model may cap the requests running at once;
+//! - the worker may cap the requests running at once;
 //! - with DSA context parallelism long chunks run across the ranks
 //!   (`dsa_placement.rs`).
 
@@ -83,7 +83,7 @@ pub(super) struct StartSlots {
     admits: bool,
     /// Requests whose first verify, next iteration, still fits the batch cap.
     verifies: u32,
-    /// Requests under the model's running cap (`None`: no cap).
+    /// Requests under the worker's running cap (`None`: no cap).
     running: Option<u32>,
 }
 
@@ -97,7 +97,7 @@ pub(super) struct SpeculativeFlow<M: SpeculativeUnifiedModel> {
     pub(super) batch_policy: BatchPolicy,
     pub(super) decode: SpeculativeDecodeCompletion,
     /// The most requests one rank runs at once, started prompts included
-    /// (`SpeculativeUnifiedModel::max_running_requests`).
+    /// (`WorkerConfig::max_num_seqs`).
     pub(super) max_running_requests: Option<u32>,
     /// Per-minute share of full-cap budgets, kept when the budget varies.
     pub(super) tally: Option<BudgetTally>,

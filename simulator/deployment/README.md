@@ -54,6 +54,22 @@ embeds the run-global specs and fixes which **pool roles** exist:
   the Rust binary only ever reads a complete config. `#[derive(ParamStruct)]`
   emits the flat fields for the launcher's `list-params` schema.
 
+### Worker limits
+
+Set `worker.max_batch_tokens` for the token budget of a step and
+`worker.max_num_seqs` for the number of running requests per attention DP
+rank, including in-flight pipeline microbatches. The latter is optional unless
+the model sizes its buffers or captured graphs by request count. The workload's
+`max_concurrency` independently limits the number of outstanding requests or
+sessions, including those waiting for admission.
+
+When reading a group, deployment passes the worker limits to models that need
+them for graph selection, workspace or KV capacity. Remove the old arch fields
+from simulation presets. Use `worker.max_batch_tokens` for `max_num_batched_tokens`,
+`rank_token_budget` and `max_batch_tokens`, and `worker.max_num_seqs` for
+`max_requests` and `max_num_seqs`. Standalone `timing-predict` has no worker,
+so its model build inputs keep their existing names.
+
 ## The build cascade (`UnifiedDeployment`)
 
 `build` reads a `UnifiedConfig` and runs the lower layers in order:

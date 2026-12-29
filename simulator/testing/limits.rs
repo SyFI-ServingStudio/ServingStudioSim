@@ -22,7 +22,7 @@ impl StepLimits {
     pub fn speculative(model: &dyn SpeculativeUnifiedModel, draft_tokens: u32, max_batch_tokens: Option<u32>, max_requests: Option<u32>) -> Self {
         Self {
             max_batch_tokens,
-            max_requests: max_requests.into_iter().chain(model.max_running_requests()).min(),
+            max_requests,
             max_model_len: model.max_model_len(),
             rows_per_decode: draft_tokens + 1,
             drafting_slots: model.drafting_slots_per_request(),

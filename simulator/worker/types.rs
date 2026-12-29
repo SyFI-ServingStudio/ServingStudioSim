@@ -586,6 +586,8 @@ pub struct WorkerConfig {
     /// budget is applied per DP group. See
     /// [`crate::worker::admission::prefill_fits_budget`].
     pub max_batch_tokens: Option<u32>,
+    /// Requests running concurrently per attention rank, across all microbatches.
+    pub max_num_seqs: Option<u32>,
     /// Queue discipline the admission lifecycle uses to pick the head it gates
     /// (from the worker selector). The iter-wise lifecycles and the pipeline
     /// head read it.
@@ -749,6 +751,7 @@ impl Default for WorkerConfig {
             gpu_time_multiplier: 1.0,
             prefill_gpu_time_multiplier: None,
             max_batch_tokens: None,
+            max_num_seqs: None,
             pending_order: crate::worker::admission::PendingOrderKind::default(),
             batch_policy: crate::worker::config::BatchPolicy::Mix,
             kv_admission: crate::worker::config::KvAdmissionConfig::FullFootprint,

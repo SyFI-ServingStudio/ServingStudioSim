@@ -39,6 +39,7 @@ pools:
         type: speculative
         attn_gpu_memory_gb: 16.3
         max_batch_tokens: 1024
+        max_num_seqs: 1
         draft_tokens: 7
         acceptance_seed: 73
         batch_policy: mix

@@ -40,7 +40,7 @@ LISTED = Path(__file__).with_name("deployments.json")
 CACHED = re.compile(r".*/datasets--UW-SyFI--servingstudio-workload/snapshots/(\w+)/(.+)")
 
 # What a worker's params limit a rank's share of a step to.
-WORKER_LIMITS = ("max_batch_tokens", "pd_decode_rank_cap")
+WORKER_LIMITS = ("max_batch_tokens", "max_num_seqs", "pd_decode_rank_cap")
 
 
 def portable(value):
@@ -58,7 +58,11 @@ class Deployments:
         self.registry = schema_from_dict(document)
         providers = document["providers"]["arch"]
         self.defaults = {
-            tag: {param["name"]: param["default"] for param in document["arch_common"] + spec["params"] if "default" in param}
+            tag: {
+                p["name"]: p["default"]
+                for p in document["arch_common"] + spec["params"] + spec.get("worker_inputs", [])
+                if "default" in p
+            }
             for contract in providers.values()
             for tag, spec in contract.items()
         }
@@ -66,6 +70,22 @@ class Deployments:
 
     def add(self, source: str, gpu: str, arch: dict, backends: dict | None = None, worker: dict | None = None) -> None:
         arch = {name: portable(value) for name, value in arch.items()}
+        # Goldens build standalone selectors for the same limits as each run.
+        if worker:
+            # Field order also determines the names of the existing golden cases.
+            # Keep the sizing inputs beside the other shape parameters.
+            bound = self.registry.prediction_arch(arch, worker)
+            added = {k: v for k, v in bound.items() if k not in arch}
+            if added and "model_config" in arch:
+                keys = list(arch)
+                at = keys.index("model_config")
+                if "max_num_batched_tokens" in added:
+                    before = ("fp8", "cudagraph_capture_sizes")
+                    at = max((i + 1 for i, k in enumerate(keys) if k in before), default=at)
+                keys[at:at] = added
+                arch = {k: bound[k] for k in keys}
+            else:
+                arch = bound
         defaults = self.defaults[arch["type"]]
         kept = {name: value for name, value in arch.items() if defaults.get(name) != value}
         deployment = {"gpu": gpu, "arch": kept}

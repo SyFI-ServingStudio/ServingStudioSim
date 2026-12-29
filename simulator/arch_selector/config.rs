@@ -179,11 +179,6 @@ impl IterArchSel {
         self.arch().draft_tokens()
     }
 
-    /// The step budget the arch is built for, when it is one of its parameters.
-    pub fn max_batch_tokens(&self) -> Option<u32> {
-        self.arch().max_batch_tokens()
-    }
-
     /// The model identity/dims this arch operates on.
     pub fn model(&self) -> &ModelSpec {
         self.arch().model()

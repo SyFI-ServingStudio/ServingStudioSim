@@ -180,7 +180,7 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
     };
 
     let mut lifecycle = PipelineLifecycle::new(partitions)
-        .with_max_running_requests(running_cap(stage_model.max_running_requests()));
+        .with_max_running_requests(running_cap(config.max_num_seqs));
     if let Some(read_wait) = config.prefix_tier_read_wait {
         lifecycle = lifecycle.with_read_wait(read_wait);
     }
