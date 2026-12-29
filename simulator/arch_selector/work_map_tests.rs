@@ -13,18 +13,9 @@ use serde_json::{json, Value};
 use crate::arch_selector::build::builds_speculative_model;
 use crate::arch_selector::config::IterArchSel;
 use crate::arch_selector::test_selector::test_selector;
+use cost_tree::is_communication_kind;
 use kernel::PerfApiBridge;
 use crate::arch_selector::programs;
-
-/// What the analyzer counts as communication (`is_communication_kind` in `optimality/prepare.rs`): no map lists it.
-fn is_communication(kind: &str) -> bool {
-    const KINDS: [&str; 20] = [
-        "all_reduce", "all_reduce_fusion", "all_reduce_residual_rms_norm", "all_gather", "reduce_scatter", "all_to_all", "fixed_collective", "moe_alltoall", "moe_ep_all_gather",
-        "moe_ep_quantized_all_gather", "row_all_gather", "row_scatter_gather", "kda_cp_state_exchange", "moe_ep_reduce_scatter", "broadcast", "gather", "scatter", "send", "recv",
-        "sparse_mla_shard_q",
-    ];
-    KINDS.contains(&kind) || ["p2p", "nccl", "comm"].iter().any(|prefix| kind.starts_with(prefix))
-}
 
 #[derive(Deserialize)]
 struct LocationMap {
@@ -64,7 +55,7 @@ fn assert_covers(map: &str, tag: &str, gpu: &str, model_config: &str, absent: &[
 
     // Each call as the slot spells it: `<call>[.<leaf>]`.
     let calls: BTreeSet<&str> = manifest.slots.iter().zip(&manifest.slot_origins)
-        .filter(|(slot, _)| !is_communication(&slot.kind))
+        .filter(|(slot, _)| !is_communication_kind(&slot.kind))
         .map(|(slot, origin)| {
             let start = slot.name.find(&format!(".{}", origin.call)).unwrap_or_else(|| panic!("{context}: slot {} is not named by its call", slot.name));
             &slot.name[start + 1..]
