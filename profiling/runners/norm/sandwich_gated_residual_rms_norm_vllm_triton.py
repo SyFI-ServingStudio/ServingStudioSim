@@ -83,8 +83,9 @@ def profile_sandwich_gated_residual_rms_norm_vllm_triton(
     )
     try:
         import torch
+
         # Importing the module registers torch.ops.vllm.ergo_residual_norm.
-        import vllm.models.ergo.ops as _vllm_ops  # noqa: F401
+        import vllm.models.ergo.nvidia.ops.norm as _vllm_ops  # noqa: F401
     except ImportError as exc:
         raise ProfilerNotImplemented(
             f"{_BACKEND} requires the vLLM runtime environment with _residual_norm_kernel"

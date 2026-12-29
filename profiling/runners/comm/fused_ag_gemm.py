@@ -1,4 +1,9 @@
-"""Multi-GPU runner for vLLM's fused all-gather + GEMM (`sp_all_gather_matmul`)."""
+"""Multi-GPU runner for torch's fused all-gather + GEMM over symmetric memory.
+
+The call is `fused_all_gather_matmul(..., return_A=False)`: no copy of the gathered
+input is kept. vLLM v0.36.0's own `sp_all_gather_matmul` leaves `return_A` on, which
+adds one copy, so the runner calls torch and not that helper.
+"""
 
 from __future__ import annotations
 
@@ -16,6 +21,8 @@ _WARMUP = 20
 _ITERS = 50
 _SEED = 2345
 _SLEEP_CYCLES = 10_000_000
+# `_should_use_multimem_all_gather_matmul` in torch/distributed/_symmetric_memory.
+_MULTIMEM_MAX_ROWS = 2048
 
 
 def _records_after_sync_barrier(records: list[Any]) -> list[Any]:
@@ -144,13 +151,13 @@ def _imports():
     try:
         import torch
         import torch.distributed as dist
+        import torch.distributed._symmetric_memory as symm_mem
         from vllm.distributed import get_tp_group
-        from vllm.models.common.ops import sequence_parallel as common_sp
     except ImportError as exc:
         raise ProfilerNotImplemented(
-            "the alignment vLLM environment (vllm_env) with sequence_parallel ops is required"
+            "the alignment vLLM environment (vllm_env) with torch symmetric memory is required"
         ) from exc
-    return torch, dist, get_tp_group, common_sp
+    return torch, dist, get_tp_group, symm_mem
 
 
 def _per_rank_batch(
@@ -161,31 +168,25 @@ def _per_rank_batch(
         interval_union_duration_ns,
     )
 
-    torch, dist, get_tp_group, common_sp = _imports()
+    torch, dist, get_tp_group, symm_mem = _imports()
     group = get_tp_group()
     if group.world_size != world_size or group.rank_in_group != rank:
         raise KernelLaunchFailed("vLLM TP group does not match the spawned ranks")
-    if not common_sp._has_fused_all_gather_matmul():
+    if not hasattr(torch.ops.symm_mem, "fused_all_gather_matmul"):
         raise ProfilerNotImplemented("torch.ops.symm_mem.fused_all_gather_matmul is unavailable")
     device = torch.device("cuda", torch.cuda.current_device())
 
-    # Reserve the symmetric-memory workspace up front for the largest requirement
-    # across all specs in this chunk (covering both the multimem <=2048 path and
-    # the pipelined >2048 path, matching vLLM's init_all_gather_fusion).
-    elem_size = 2  # bf16
-    workspace_bytes = max(
-        max(
-            common_sp.all_gather_matmul_workspace_bytes(
-                rows // world_size, int(spec["k"]), elem_size, return_gathered=False
-            )
-            for rows in (
-                int(spec["m"]),
-                min(int(spec["m"]), common_sp.MULTIMEM_ALL_GATHER_MATMUL_MAX_ROWS),
-            )
-        )
-        for spec in specs
+    # The workspace cannot grow inside a CUDA graph capture. Up to _MULTIMEM_MAX_ROWS rows
+    # torch gathers all of them into it; above, each rank only stages its own shard.
+    group_name = group.device_group.group_name
+
+    def workspace_rows(m: int) -> int:
+        return max(m // world_size, min(m, _MULTIMEM_MAX_ROWS))
+
+    symm_mem.get_symm_mem_workspace(
+        group_name,
+        min_size=max(workspace_rows(int(s["m"])) * int(s["k"]) * 2 for s in specs),  # bf16
     )
-    common_sp.reserve_symm_mem_workspace(workspace_bytes)
 
     # include_memcpy=True captures copy-engine transfers overlapped with chunked GEMMs;
     # interval_union_duration_ns merges concurrent compute+copy streams without double-counting.
@@ -208,8 +209,11 @@ def _per_rank_batch(
             / math.sqrt(k)
         ).to(torch.bfloat16)
 
-        def launch(x=x, w=w, common_sp=common_sp):
-            return common_sp.sp_all_gather_matmul(x, w, return_gathered=False)
+        def launch(x=x, w=w):
+            _, outputs = torch.ops.symm_mem.fused_all_gather_matmul(
+                x, [w.t()], gather_dim=0, group_name=group_name, return_A=False
+            )
+            return outputs[0]
 
         # Correctness check against FP32 PyTorch all-gather + matmul.
         actual = launch()

@@ -9,10 +9,9 @@ and storing every column and selecting ``tl.where(col >= qk_nope, roped, orig)``
 
 Reproducing that requires two things the obvious transcription gets wrong:
 
-1. ``rotary_emb.forward_native``, not ``rotary_emb(...)``. RotaryEmbedding is a
-   CustomOp; when enabled it dispatches to an opaque CUDA op that inductor
-   cannot fuse. The traced kernel is a triton fusion, so the served run took
-   the native path.
+1. The rope's native PyTorch body, not ``rotary_emb(...)``, which dispatches
+   to an opaque op that inductor cannot fuse. The traced kernel is a triton
+   fusion, so the served run took the native path.
 2. The block must RETURN a full-width q. vLLM writes ``q[..., nope:] = q_pe``
    and then feeds ``q`` to ``self.attn``, so functionalization materialises a
    new full q. Transcribing it as an in-place slice assignment whose result is
@@ -35,9 +34,6 @@ from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemen
 from profiling.runners.metrics import ComputeMetrics
 from profiling.runners.row_slices import row_slices
 
-# Substring, not an exact name: inductor suffixes the fusion with a per-graph
-# counter (`..._view_4`, `..._view_7`), so the digits are not stable.
-_KERNEL_NAME = "triton_poi_fused"
 # Only scales the cos/sin values, never the shape or the access pattern, so it
 # stays out of the cache identity. GLM-5.2's value keeps the reference
 # comparison against the served model exact.
@@ -116,10 +112,24 @@ def _build_rotary_embedding(
 
 
 def _build_block(torch: Any, rotary_emb: Any, qk_nope_head_dim: int) -> Any:
+    from vllm import ir
+
+    # ``forward_native`` calls a vLLM IR op, which Inductor alone runs as one
+    # opaque op, unfused. vLLM's lowering pass puts the body of the provider
+    # its Inductor default selects (``native``) into the graph instead.
+    native_rope = ir.ops.rotary_embedding.impls["native"].func_impl_fn
+
     def block(positions: Any, query: Any, key_pe: Any) -> Any:
         query_nope = query[..., :qk_nope_head_dim]
         query_pe = query[..., qk_nope_head_dim:]
-        query_pe, _ = rotary_emb.forward_native(positions, query_pe, key_pe)
+        query_pe, _ = native_rope(
+            positions,
+            query_pe,
+            key_pe,
+            rotary_emb.head_size,
+            rotary_emb._match_cos_sin_cache_dtype(query_pe),
+            rotary_emb.is_neox_style,
+        )
         return torch.cat([query_nope, query_pe], dim=-1)
 
     return block
@@ -272,16 +282,9 @@ def profile_vllm_mla_rope_vllm_inductor(
         except RuntimeError as exc:
             raise KernelLaunchFailed(f"compiled vLLM MLA rope failed: {exc}") from exc
 
-    try:
-        time_ms = Timer.cupti(kernel, kernel_name=_KERNEL_NAME)
-    except RuntimeError:
-        # Some TP-sharded shapes (observed: num_heads=8 per rank at TP8/EP8)
-        # make inductor decline the pointwise fusion; the same compiled block
-        # then runs the native aten elementwise path and no triton_poi_fused*
-        # kernel exists to match. The timed callable executes nothing but this
-        # op, so the GPU-active union of everything captured IS the op's cost
-        # for those shapes.
-        time_ms = Timer.cupti(kernel, kernel_name=None, interval_union=True)
+    # Every kernel of the call, not the fusion's name: for some shapes (8 heads
+    # per rank) Inductor declines the fusion and the block runs as several.
+    time_ms = Timer.cupti(kernel, kernel_name=None, interval_union=True)
     energy_j = Energy.perf(kernel, warmup=10, per_iter_time_ms=time_ms)
     logical_bytes = _logical_bytes(
         num_tokens=num_tokens,

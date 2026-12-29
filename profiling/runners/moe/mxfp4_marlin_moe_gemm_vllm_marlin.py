@@ -129,7 +129,7 @@ def _make_weights(torch: Any, shape: _Shape, dependencies: dict[str, Any]) -> tu
     permuted_scales = dependencies["permute_scales"](
         raw_scales.T.to(torch.bfloat16), shape.k, shape.n, 32
     )
-    processed_scales = dependencies["process_scales"](permuted_scales, input_dtype=torch.bfloat16)
+    processed_scales = dependencies["process_scales"](permuted_scales)
     weight_scales = processed_scales.unsqueeze(0).repeat(shape.num_local_experts, 1, 1).cuda()
 
     high = ((raw_fp4 & 0x80) | ((raw_fp4 & 0x70) >> 2)).view(torch.float8_e4m3fn)

@@ -244,7 +244,7 @@ def profile_layered_kv_norm_rope_cache_write_vllm_triton(
         from vllm import _custom_ops as ops
 
         try:
-            from vllm.models.beam.nvidia.dflash2_context_ops import store_context_kv
+            from vllm.models.common.ops.draft_context_kv import store_context_kv
         except ImportError as exc:
             raise ProfilerNotImplemented(
                 "needs the vLLM fork's Beam DFlash2 ops (vllm_env)"

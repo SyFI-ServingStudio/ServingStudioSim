@@ -211,6 +211,9 @@ def profile_sparse_indexer_logits_prefill_vllm_triton(
             (num_queries, _TOKEN_TOPK // compress_ratio), dtype=torch.int32, device=device
         )
 
+        # The engine allocates the top-k's window starts once, at model init.
+        ops.init_gvr2(num_queries)
+
         def launch() -> None:
             ops.qsa_select_paged_prefill(
                 q,

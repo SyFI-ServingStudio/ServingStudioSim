@@ -398,7 +398,8 @@ pub struct MinimaxM4Parallel {
     /// 0 = target-only decoding; 1..=block_size = DSpark verifying k tokens.
     pub draft_tokens: u32,
     /// Padded rows from which TP sections compare the fused BF16 all-gather +
-    /// GEMM / GEMM + reduce-scatter with the MXFP8 GEMM paths.
+    /// GEMM / GEMM + reduce-scatter with the MXFP8 GEMM paths. Taking the cheaper path at each
+    /// step is this program's choice: no engine runs this deployment and none sets a threshold.
     pub fused_ag_min_rows: u32,
     pub fused_rs_min_rows: u32,
     pub attention_prologue: AttentionPrologue,

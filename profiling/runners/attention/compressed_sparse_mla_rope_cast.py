@@ -584,6 +584,7 @@ def build_flashmla_mega(
         # A KV-source layer gathers its compressed columns every step; the
         # layers after it may reuse them from the retained workspace span.
         is_kv_source=True,
+        always_gathers_compressed_kv=True,
         compressed_cache_prefix=f"{KIND}.profile",
     )
     layer._prefill_index_workspace_specs = types.MethodType(

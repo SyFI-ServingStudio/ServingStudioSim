@@ -176,6 +176,7 @@ def _profile(
         layer = torch.nn.Module()
         # apply_weights casts a bf16 activation's output to the layer dtype.
         layer.params_dtype = torch.bfloat16
+        layer.input_size_per_partition, layer.output_size_per_partition = k, n
         layer.weight = torch.nn.Parameter(weight_q.clone(), requires_grad=False)
         layer.weight_scale = torch.nn.Parameter(weight_scale_2d.clone(), requires_grad=False)
         kernel.process_weights_after_loading(layer)

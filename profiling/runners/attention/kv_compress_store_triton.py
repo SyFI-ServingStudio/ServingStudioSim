@@ -144,7 +144,19 @@ def _launch(save_op: Any, compress_op: Any, operands: Any, shape: _Shape) -> Non
     )
 
 
+def _key_scale(torch: Any, stored: Any, packed_ue8m0: bool) -> Any:
+    """The fp32 key scale of a cache row: stored as it is, or, for the SM100 logits
+    kernels, as four equal UE8M0 bytes."""
+    if not packed_ue8m0:
+        return stored.view(torch.float32)
+    if not bool((stored == stored[0]).all()):
+        raise KernelLaunchFailed(f"{_BACKEND} stored unequal UE8M0 scale bytes {stored.tolist()}")
+    return torch.exp2(stored[:1].float() - 127.0)
+
+
 def _check_output(torch: Any, save_op: Any, compress_op: Any, operands: Any, shape: _Shape) -> None:
+    from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
+
     _launch(save_op, compress_op, operands, shape)
     torch.cuda.synchronize(operands.kv_cache.device)
     for row, (position, request) in enumerate(zip(shape.positions, shape.request_ids, strict=True)):
@@ -166,7 +178,7 @@ def _check_output(torch: Any, save_op: Any, compress_op: Any, operands: Any, sha
         if slot < 3:
             expected_nope, expected_rope = _reference(torch, operands, shape, row)
             expected = torch.cat((expected_nope, expected_rope.float()))
-            scale = packed[128:].view(torch.float32)
+            scale = _key_scale(torch, packed[128:], mqa_logits_use_mx_scales())
             actual = packed[:128].view(torch.float8_e4m3fn).float() * scale
             torch.testing.assert_close(actual, expected, rtol=0.20, atol=0.20)
     if not torch.equal(_cache_row(torch, operands, shape, len(operands.active_rows)), poison):
@@ -218,14 +230,16 @@ def profile_kv_compress_store_triton(
             compress_norm_rope_store_triton,
         )
         from vllm.models.deepseek_v4.common.ops.save_partial_states import (
-            _SAVE_PARTIAL_STATES_KERNEL as save_op,
+            _SAVE_PARTIAL_STATES_KERNEL,
         )
 
         operands = _build_operands(torch, shape, torch.device("cuda", torch.cuda.current_device()))
-        _check_output(torch, save_op, compress_norm_rope_store_triton, operands, shape)
+        _check_output(
+            torch, _SAVE_PARTIAL_STATES_KERNEL, compress_norm_rope_store_triton, operands, shape
+        )
 
         def run() -> None:
-            _launch(save_op, compress_norm_rope_store_triton, operands, shape)
+            _launch(_SAVE_PARTIAL_STATES_KERNEL, compress_norm_rope_store_triton, operands, shape)
 
         time_ms = Timer.cupti(run, kernel_name=None)
         energy_j = Energy.perf(run, per_iter_time_ms=time_ms)

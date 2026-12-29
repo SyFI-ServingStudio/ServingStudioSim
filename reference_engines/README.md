@@ -13,13 +13,13 @@ kept as an official base plus our patches. One directory per engine:
 
 | Engine | Upstream base | Official image |
 | --- | --- | --- |
-| `vllm` | main `c5db9bd` (2026-11-19) | `public.ecr.aws/q9t5s3a7/vllm-ci-postmerge-repo:c5db9bd…` (vLLM's post-merge CI image); arm64: `…:c5db9bd…-arm64` |
+| `vllm` | release v0.36.0, `770a0d5` (2026-12-24) | `docker.io/vllm/vllm-openai:v0.36.0` |
 | `sglang` | main `9d547e19` (2026-11-08) | `lmsysorg/sglang:nightly-dev-cu13-20261108-9d547e19` |
 | `deepinfer` | main `a679bb8` | none; built from source on `nvidia/cuda:13.3.1-devel-ubuntu24.04` |
 
-vLLM's CI publishes an arm64 image of `c5db9bd` under the `-arm64` tag
-(BASE.yaml: `platforms.linux/arm64` has its own `image`). SGLang's tag is a
-multi-platform index; BASE.yaml pins both platforms' manifests. The vLLM arm64 image is run on GB200; the SGLang arm64 image is build-verified only.
+Both tags are multi-platform indexes; BASE.yaml pins both platforms' manifests.
+The vLLM arm64 image is not built or run yet on this base; the SGLang arm64
+image is build-verified only.
 
 DeepInfer publishes no image (its README builds from source with
 `scripts/build.sh`), so its BASE.yaml pins the CUDA devel image its Dockerfile
@@ -34,9 +34,10 @@ and serves no profile env yet; it runs DeepInfer's own `examples/benchmark.py`
 cores a Slurm job grants). `materialize` checks the pins but does
 not fetch the submodules. Only the amd64 image has been built.
 
-Both vLLM and SGLang bases are main/nightly builds, not releases: vLLM is on main because
-DeepSeek-V4.1 needs SwapAB and other paths v0.33.0 does not have. The next bump
-should move both to a stable release and its official image.
+vLLM is pinned to a release because a registry keeps release tags; CI and
+nightly images are deleted after some weeks, and the engine image can then not
+be built again. SGLang is still on a nightly; its next bump should move to a
+release too.
 
 ## Commands
 
@@ -152,7 +153,7 @@ directory per tag.
 least to most:
 
 1. system tools: Nsight Systems 2025.5.2 (the hosts' version, at
-   `/opt/nvidia/nsight-systems/2025.5.2`), gdb, procps;
+   `/opt/nvidia/nsight-systems/2025.5.2`), gdb, git, procps;
 2. the capture runner's venv (`/opt/vibesim-capture/.venv`) with py-spy;
 3. what the engine's interpreter lacks (SGLang: `nvtx`, and FlashInfer's
    `tinygemm2` in the sm100a/sm103a jit-cache providers: the 0.7.3 wheel does
@@ -164,24 +165,20 @@ least to most:
    that installs it at interpreter start;
 5. the req-frontend `session_runner`, built in a stage on the same base;
 6. the patches, applied to the engine as the official image installed it:
-   vLLM's wheel in the system Python's dist-packages (`/usr/local/lib/python3.14/dist-packages` since c5db9bd) (only `vllm/`
-   paths), SGLang's editable checkout at `/sgl-workspace/sglang`. A patch that
+   vLLM's wheel in the system Python's dist-packages
+   (`/usr/local/lib/python3.14/dist-packages`; only `vllm/` paths), SGLang's editable checkout at `/sgl-workspace/sglang`. A patch that
    does not apply means the image is not BASE.yaml's commit, and the build fails;
 7. this checkout's `profiling/`, `launcher/`, `gpu/` and the guard for the build's self-check
    (workers and captures overlay the checkout's own at run time);
 8. the manifest (`/etc/vibesim-profiler-image.json`) and labels.
 
 A patch-only or Sim-only change rebuilds only the last layers. FlashInfer's
-cubins and AOT JIT cache come with the official images. The vLLM image is vLLM's
-CI image, which sets `VLLM_GPU_SYNC_CHECK=error` for its tests; the image drops
-it at interpreter start (a `.pth`), since a Dockerfile cannot unset an inherited
-variable and a measurement must not run vLLM's sync checker.
+cubins and AOT JIT cache come with the official images.
 
 The image has no entrypoint. An L1 worker runs `python -m
 profiling.exec.local_worker` on the engine's interpreter (`/usr/bin/python3`,
 `/opt/sglang/bin/python`); a capture runs `python -m launcher alignment profile`
 on the capture interpreter (`alignment/image_runtime.py`).
 
-Pull the official image before a build on a new host; keep it (the vLLM CI
-repository deletes old tags). The digest is what the build uses, so a re-pushed
+Pull the official image before a build on a new host. The digest is what the build uses, so a re-pushed
 tag cannot change the image.

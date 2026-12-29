@@ -30,6 +30,11 @@ pub struct SingleGemmKernelInput {
 
 pub struct SingleGemmSpec;
 
+/// The most rows `flashinfer_cutedsl_bf16` takes: vLLM sends a larger product to
+/// `F.linear`, and FlashInfer rejects it. `profiling/runners/gemm/flashinfer_bf16.py`
+/// holds the same bound (`MAX_M`); `tests/test_l1_single_gemm.py` compares the two.
+const CUTEDSL_BF16_M_MAX: u32 = 32;
+
 /// `m` axis of the backends FlashInfer tunes per hybrid token bucket
 /// (`flashinfer_mxfp8*`'s `mm_mxfp8`, `flashinfer_fp8_tensor`'s `bmm_fp8`).
 ///
@@ -112,6 +117,11 @@ impl KernelSpec for SingleGemmSpec {
         })
     }
 
+    fn backend_runs(_config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        let m = spec.fields()["m"].as_u64().expect("m is a u32");
+        backend != "flashinfer_cutedsl_bf16" || m <= u64::from(CUTEDSL_BF16_M_MAX)
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,
@@ -188,6 +198,28 @@ mod tests {
                 "dtype": "bf16",
             })
         );
+    }
+
+    /// Defect caught: the low-row GEMM offered at prefill sizes its engine sends elsewhere.
+    #[test]
+    fn only_the_cutedsl_bf16_backend_stops_at_32_rows() {
+        let cfg = SingleGemmKernelConfig {
+            backends: vec!["flashinfer_cutedsl_bf16", "torch_linear_vllm"],
+            gpu_name: "NVIDIA B200".to_string(),
+            n: 160.into(),
+            k: 6144.into(),
+            dtype: DType::Bf16,
+        };
+        let grid = SingleGemmSpec::sweep_grid(&cfg);
+        let most_rows = |backend: &'static str| {
+            SingleGemmSpec::enumerate(&cfg, &grid, backend)
+                .iter()
+                .filter(|cell| SingleGemmSpec::backend_runs(&cfg, backend, cell))
+                .map(|cell| cell.fields()["m"].as_u64().unwrap())
+                .max()
+        };
+        assert_eq!(most_rows("flashinfer_cutedsl_bf16"), Some(32));
+        assert!(most_rows("torch_linear_vllm") > Some(8192));
     }
 
     #[test]

@@ -425,19 +425,27 @@ def profile_kv_compress_store_cutedsl(
         raise ProfilerNotImplemented(f"{_BACKEND} requires PyTorch") from exc
     try:
         from vllm.models.deepseek_v4.common.ops.save_partial_states import (
-            _SAVE_PARTIAL_STATES_KERNEL as save_op,
+            _SAVE_PARTIAL_STATES_KERNEL,
         )
         from vllm.models.deepseek_v4.nvidia.ops.sparse_attn_compress_cutedsl import (
-            _SPARSE_ATTN_COMPRESSOR_CUTEDSL_KERNEL as compress_op,
+            _SPARSE_ATTN_COMPRESSOR_CUTEDSL_KERNEL,
         )
 
         require_cutedsl(_BACKEND)
         device = torch.device("cuda", torch.cuda.current_device())
         operands = _build_operands(torch, shape, device)
-        _check_output(torch, save_op, compress_op, operands, shape)
+        _check_output(
+            torch,
+            _SAVE_PARTIAL_STATES_KERNEL,
+            _SPARSE_ATTN_COMPRESSOR_CUTEDSL_KERNEL,
+            operands,
+            shape,
+        )
 
         def run() -> None:
-            _launch(save_op, compress_op, operands, shape)
+            _launch(
+                _SAVE_PARTIAL_STATES_KERNEL, _SPARSE_ATTN_COMPRESSOR_CUTEDSL_KERNEL, operands, shape
+            )
 
         # The semantic tail includes the partial-state store followed by the
         # compressor/store launcher: two launches for C4, three for C128.
