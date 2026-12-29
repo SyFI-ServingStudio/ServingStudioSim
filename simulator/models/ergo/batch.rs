@@ -10,8 +10,8 @@
 //! ```
 
 use contract::{SpeculativeArchInput, UnifiedArchInput, split_short_appends};
-use crate::config::{ErgoParallel, graph_padded};
-use language::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
+use crate::config::ErgoParallel;
+use language::batch::{graph_padded_tokens, BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use model_shared::dspark_draft::{context_in_window, with_draft_rows};
 
 // ───── Batch names ─────
@@ -88,7 +88,8 @@ impl BatchRules {
     }
 
     fn padded(&self, rows: u32) -> u32 {
-        graph_padded(&self.parallel.cudagraph_capture_sizes, rows)
+        // A group with no rows runs nothing.
+        if rows == 0 { 0 } else { graph_padded_tokens(&self.parallel.cudagraph_capture_sizes, rows) }
     }
 
     /// One projection group's step: check it, turn short appends into decode, pad, then add the row counts and sub-batches the model uses.

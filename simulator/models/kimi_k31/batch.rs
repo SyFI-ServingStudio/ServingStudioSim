@@ -1,6 +1,7 @@
 //! Builds the batches `forward` runs on from one iteration's input. The engine rules are all here: graph padding, the even split over TP
 //! ranks, which top-k kernel runs, whether ShardQ applies, the draft's batch.
 
+use model_shared::iterwise::sorted_capture_sizes;
 use contract::{SpeculativeArchGroupInput, SpeculativeArchInput};
 use crate::config::{KimiDsparkCfg, KimiK31ModelCfg, KimiK31Parallel, SHARED_STREAM_TOKENS};
 use kernel::kernels::sparse_indexer_topk::COOPERATIVE_MAX_ROWS;
@@ -74,15 +75,12 @@ pub struct BatchRules {
 
 impl BatchRules {
     pub fn new(model: &KimiK31ModelCfg, draft: &KimiDsparkCfg, parallel: &KimiK31Parallel) -> Self {
-        let mut capture_sizes = parallel.cudagraph_capture_sizes.clone();
-        capture_sizes.sort_unstable();
-        capture_sizes.dedup();
         BatchRules {
             tp_size: u32::from(parallel.tp_size),
             dp_size: u32::from(parallel.dp_size),
             draft_tokens: parallel.draft_tokens,
             max_model_len: parallel.max_model_len,
-            capture_sizes,
+            capture_sizes: sorted_capture_sizes(&parallel.cudagraph_capture_sizes),
             index_topk: model.index_topk,
             shard_q_min_tokens: parallel.shard_q_min_tokens,
             draft_block: draft.block_size,

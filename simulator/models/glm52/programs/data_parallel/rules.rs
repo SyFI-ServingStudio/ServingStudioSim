@@ -1,5 +1,6 @@
 //! vLLM's GLM-5.2 with DP attention: the deployment parameters and how an iteration is read.
 
+use language::batch::graph_padded_tokens;
 use contract::SpeculativeArchInput;
 use model_shared::expert_exchange::ExpertExchange;
 use crate::batch::NormalizedGroup;
@@ -229,15 +230,6 @@ pub(crate) fn shard_indexer(
         attention.indexer_logits_pairs = Some(pairs);
     }
     rows
-}
-
-/// The row count vLLM runs a CUDA-graph replay on: the smallest captured size
-/// that holds `tokens`, or `tokens` itself above the largest (eager).
-fn graph_padded_tokens(sorted_sizes: &[u32], tokens: u32) -> u32 {
-    match sorted_sizes.binary_search(&tokens) {
-        Ok(_) => tokens,
-        Err(index) => sorted_sizes.get(index).copied().unwrap_or(tokens),
-    }
 }
 
 #[cfg(test)]

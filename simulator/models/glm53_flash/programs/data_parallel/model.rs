@@ -11,9 +11,10 @@
 //!   can complete, and is priced that way.
 //! - lm_head is inside a `dsl::when` on "this rank has requests": a dummy rank writes zero metrics and its Input has m=0.
 
+use model_shared::iterwise::sorted_capture_sizes;
 use contract::{DsaCpScope, IterwiseUnifiedModel, SpeculativeArchInput, UnifiedArchInput, split_short_appends};
 use super::rules::{DSA_COPY_PARTS, Glm53FlashDpAttnEpParallel};
-use crate::config::{EAGER_TORCH_BACKENDS, graph_padded_tokens, hybrid_block_tokens, hybrid_kv_cache_layout};
+use crate::config::{EAGER_TORCH_BACKENDS, hybrid_block_tokens, hybrid_kv_cache_layout};
 use contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision};
 use contract::weight_layout::WeightLayout;
 use crate::config::{Glm53FlashModelCfg, Glm53FlashQuant, Glm53FlashVllmParallel};
@@ -26,7 +27,7 @@ use kernel::kernels::{
     MoeEpQuantizedAllGatherSpec, MoeEpReduceScatterSpec, Nvfp4FusedMoeSpec, NcclBroadcastSpec, NcclReduceSpec, Nvfp4QuantSpec, P2pIntraSpec, QKvRmsNormSpec, RmsNormSpec, RowAllGatherSpec, RowScatterGatherSpec, SigmoidGatedRmsNormSpec, SingleGemmSpec, StaticFp8QuantSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics, PerfApiBridge, SlotInput};
-use language::batch::{fits_capture, BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
+use language::batch::{fits_capture, graph_padded_tokens, BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use language::compile::{CompiledProgram, LayerFolding};
 use language::config_constants::ConfigConstants;
 use language::dsl::{self, program, Extent, Stash, Tensor};
@@ -542,7 +543,7 @@ pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53Fla
         name: model_name,
         dp_size: parallel.dp_size,
         max_model_len: parallel.max_model_len,
-        cudagraph_capture_sizes: sorted_capture_sizes(parallel),
+        cudagraph_capture_sizes: sorted_capture_sizes(&parallel.cudagraph_capture_sizes),
         kv_cache_layout: kv_cache_layout.expect("computed while recording"),
         weight_layout: None,
         forward,
@@ -563,13 +564,6 @@ pub(super) fn check_deployment(model_name: &str, model: &Glm53FlashModelCfg, par
         return Ok(());
     };
     Err(BuildError::InvalidProgram { program: model_name.to_string(), reason })
-}
-
-pub(super) fn sorted_capture_sizes(parallel: &Glm53FlashDpAttnEpParallel) -> Vec<u32> {
-    let mut sizes = parallel.cudagraph_capture_sizes.clone();
-    sizes.sort_unstable();
-    sizes.dedup();
-    sizes
 }
 
 /// Checks one iteration's input. Each decode request presents draft_tokens + 1 rows, or fewer at max_model_len.

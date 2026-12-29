@@ -1,6 +1,7 @@
 //! `type: minimax_m4_owner_attn_ep_moe_dspark`
 
 use anyhow::{Context, Error, Result};
+use model_shared::iterwise::sorted_capture_sizes;
 use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, MARGINAL_ROUTING_KINDS};
 use op::hisparse::HisparseConfig;
 use kernel::PerfApiBridge;
@@ -150,7 +151,7 @@ impl MinimaxM4OwnerAttnEpMoeDspark {
             gpu_name: gpu.to_string(),
             max_model_len: self.max_model_len,
             max_batch_tokens: self.max_batch_tokens,
-            cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),
+            cudagraph_capture_sizes: sorted_capture_sizes(&self.cudagraph_capture_sizes),
             draft_tokens: self.draft_tokens,
             fused_ag_min_rows: u32::MAX,
             fused_rs_min_rows: u32::MAX,

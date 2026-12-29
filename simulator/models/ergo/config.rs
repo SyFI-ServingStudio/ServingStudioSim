@@ -208,17 +208,6 @@ impl ErgoParallel {
     }
 }
 
-pub(crate) fn graph_padded(sizes: &[u32], tokens: u32) -> u32 {
-    if tokens == 0 || sizes.is_empty() {
-        return tokens;
-    }
-    sizes
-        .iter()
-        .copied()
-        .find(|&s| s >= tokens)
-        .unwrap_or(tokens)
-}
-
 /// Pool 0 KV cache layout matching live `8×B200` capture (`c8192_pw`):
 /// - `target_global`: 16 layers × 2 × 8 KV heads × 128 × 1B FP8, sharded(TP)
 /// - `target_swa`: 48 layers × 2 × 8 KV heads × 128 × 2B BF16, window 512, sharded(TP)
