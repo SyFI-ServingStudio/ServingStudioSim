@@ -365,7 +365,6 @@
     "type": "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark",
     "model_config": "model/config/ergo_mxfp4.json",
     "draft_config": "model/config/ergo_dspark.json",
-    "ep_fabric": "nvlink",
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@e4bdbd1ecbea4b5b962b3a2b9f5a5da6e235de2b/ergo_mxfp4/vllm_dspark_k8/diverse_100/capture/20261202/manifest.json"
    },
@@ -375,7 +374,6 @@
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark",
-    "ep_fabric": "nvlink",
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@e4bdbd1ecbea4b5b962b3a2b9f5a5da6e235de2b/ergo_mxfp4/vllm_dspark_k8/diverse_100/capture/20261202/manifest.json",
     "model_config": "model/config/ergo_mxfp4.json"

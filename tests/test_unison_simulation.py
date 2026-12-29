@@ -288,7 +288,6 @@ CASES = {
         {"type": "chunked_prefill", "max_batch_tokens": 8192},
         tp_size=8,
         dp_size=1,
-        ep_fabric="nvlink",
     ),
     "ergo_pp1": lambda: _ergo(
         "ergo_vllm_mxfp4_pp",

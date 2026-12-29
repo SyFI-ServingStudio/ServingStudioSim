@@ -5,7 +5,6 @@ use super::*;
 use contract::{ArchGroupInput, SpeculativeArchGroupInput, SpeculativeDecodeInput};
 use crate::pipeline::ErgoPpParallel;
 use crate::config::{DEFAULT_FUSED_AG_MIN_ROWS, DEFAULT_FUSED_RS_MIN_ROWS, ErgoBackends};
-use common::Fabric;
 use kernel::routing::RoutingDistribution;
 use kernel::CostNode;
 use model_testing::test_support::{config_file, median_eval_us, median_us};
@@ -32,7 +31,6 @@ fn parallel(tp: u16, dp: u16, draft_tokens: u32) -> ErgoParallel {
         tp_size: tp,
         dp_size: dp,
         gpu_name: "NVIDIA B200".to_string(),
-        ep_fabric: Fabric::Nvlink,
         max_model_len: MAX_MODEL_LEN,
         max_batch_tokens: 8192,
         cudagraph_capture_sizes: vec![],

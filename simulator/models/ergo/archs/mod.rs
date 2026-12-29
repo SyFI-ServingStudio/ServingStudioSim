@@ -7,8 +7,7 @@ mod ergo_vllm_mxfp4_tp_attn_ep_moe_dspark;
 
 use std::path::Path;
 
-use anyhow::{bail, Result};
-use common::Fabric;
+use anyhow::Result;
 use model_shared::spec::{CheckpointFormat, ModelSpec};
 
 pub use ergo_vllm_mxfp4_pp::ErgoVllmMxfp4Pp;
@@ -24,11 +23,3 @@ fn model_cfg(spec: &ModelSpec) -> Result<ErgoModelCfg> {
     ErgoModelCfg::from_json(Path::new(&spec.model_config))
 }
 
-/// The `ep_fabric` param.
-fn ep_fabric(name: Option<&str>) -> Result<Fabric> {
-    Ok(match name.unwrap_or("nvlink") {
-        "nvlink" => Fabric::Nvlink,
-        "infiniband" => Fabric::Infiniband,
-        other => bail!("ep_fabric must be nvlink or infiniband, got {other:?}"),
-    })
-}

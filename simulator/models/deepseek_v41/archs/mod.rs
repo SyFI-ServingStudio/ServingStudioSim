@@ -10,9 +10,9 @@ mod deepseek_v41_vllm_serial_streams;
 
 use std::path::Path;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use model_shared::routing::ExpertDemandSource;
-use model_shared::spec::{ModelSpec, RoutingKind};
+use model_shared::spec::{refuse_unread, ModelSpec, RoutingKind};
 use kernel::expert_demand::ExpertDemand;
 use language::config_constants::ConfigConstants;
 use serde::Deserialize;
@@ -44,6 +44,18 @@ pub enum DeepseekV41Engine {
 
 fn default_decoder_swa_bounded_replay() -> bool {
     true
+}
+
+/// `decoder_swa_bounded_replay` of an arch that either engine can run: vLLM's option, on by default. DeepInfer cuts the prefill with
+/// `yoco_keep_tokens`.
+fn vllm_bounded_replay(engine: DeepseekV41Engine, param: Option<bool>) -> Result<bool> {
+    match engine {
+        DeepseekV41Engine::Vllm => Ok(param.unwrap_or_else(default_decoder_swa_bounded_replay)),
+        DeepseekV41Engine::Deepinfer => {
+            refuse_unread("DeepInfer's prefill cut is yoco_keep_tokens", &[("decoder_swa_bounded_replay", param.is_some())])?;
+            Ok(false)
+        }
+    }
 }
 
 fn default_deepseek_v41_cudagraph_capture_sizes() -> Vec<u32> {
@@ -81,6 +93,8 @@ fn dspark_draft(spec: &ModelSpec, ep_size: u16) -> Result<(DsparkCfg, ExpertDema
     Ok((cfg, demand))
 }
 
+const DEEPINFER_ONLY: &str = "it is a DeepInfer option; set engine: deepinfer";
+
 /// The DeepInfer options of an arch, `None` under vLLM; DeepInfer-only fields set under vLLM are an error.
 fn deepinfer_engine(
     engine: DeepseekV41Engine,
@@ -93,11 +107,15 @@ fn deepinfer_engine(
 ) -> Result<Option<DeepInferEngine>> {
     match engine {
         DeepseekV41Engine::Vllm => {
-            ensure!(
-                num_redundant_experts == 0 && yoco_keep_tokens == 0 && !force_load_balance && prefill_chunk_tokens == 0,
-                "num_redundant_experts, yoco_keep_tokens, force_load_balance and \
-                 prefill_chunk_tokens are DeepInfer options; set engine: deepinfer"
-            );
+            refuse_unread(
+                DEEPINFER_ONLY,
+                &[
+                    ("num_redundant_experts", num_redundant_experts != 0),
+                    ("yoco_keep_tokens", yoco_keep_tokens != 0),
+                    ("force_load_balance", force_load_balance),
+                    ("prefill_chunk_tokens", prefill_chunk_tokens != 0),
+                ],
+            )?;
             Ok(None)
         }
         DeepseekV41Engine::Deepinfer => Ok(Some(DeepInferEngine {
@@ -108,5 +126,32 @@ fn deepinfer_engine(
             prefill_chunk_tokens: (prefill_chunk_tokens > 0).then_some(prefill_chunk_tokens),
             max_num_seqs,
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kernel::PerfApiBridge;
+    use model_testing::test_support::config_file;
+    use serde_json::{json, Value};
+
+    /// The error of the DP + DSpark arch with one param added.
+    fn refusal(engine: &str, param: &str, value: Value) -> String {
+        let mut arch = json!({ "model_config": config_file("deepseek_v41_flash.json"), "fp8": true, "routing": "uniform", "engine": engine,
+            "max_num_batched_tokens": 4096, "max_num_seqs": 64 });
+        arch[param] = value;
+        let arch: DeepseekV41VllmDpAttnEpMoeDspark = serde_json::from_value(arch).unwrap();
+        arch.build("test".into(), "NVIDIA B200", &PerfApiBridge::structure_only()).map(|_| ()).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn an_option_of_the_other_engine_is_refused_by_name() {
+        for param in ["deepinfer_graph_interval", "deepinfer_draft_graph_interval", "yoco_keep_tokens", "num_redundant_experts"] {
+            assert!(refusal("vllm", param, json!(32)).starts_with(&format!("{param} would do nothing")), "{param}");
+        }
+        assert!(refusal("deepinfer", "decoder_swa_bounded_replay", json!(false)).starts_with("decoder_swa_bounded_replay would do nothing"));
+        assert!(refusal("deepinfer", "cudagraph_capture_sizes", json!([64])).starts_with("cudagraph_capture_sizes would do nothing"));
+        assert!(refusal("vllm", "routing_seed", json!(1)).contains("routing_seed"));
     }
 }

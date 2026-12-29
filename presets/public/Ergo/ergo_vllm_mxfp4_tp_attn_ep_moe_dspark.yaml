@@ -10,7 +10,6 @@ arch:
   draft_tokens: 8
   tp_size: 8
   dp_size: 1
-  ep_fabric: nvlink
   max_model_len: ${max_model_len}
   routing: ${routing}
   token_corpus_file: ${token_corpus_file}

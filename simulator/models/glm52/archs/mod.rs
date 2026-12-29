@@ -13,7 +13,7 @@ mod glm53_vllm_nvfp4_dsa_moe_dflash2;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use model_shared::spec::{CheckpointFormat, ModelSpec};
+use model_shared::spec::{refuse_unread, CheckpointFormat, ModelSpec};
 
 pub use glm52_sglang_nvfp4_tp_dsa_moe::Glm52SglangNvfp4TpDsaMoe;
 pub use glm52_vllm_dsa_moe::Glm52VllmDsaMoe;
@@ -42,6 +42,14 @@ pub fn num_sparse_layers(model: &Glm52ModelCfg) -> u32 {
     model.mlp_layer_types.iter().filter(|kind| kind.as_str() == "sparse").count() as u32
 }
 
+/// `indexer_shard_candidates`: 2048 is the exact merge of the shards' top-2048.
+fn indexer_shard_candidates(min_context: Option<u32>, candidates: Option<u32>) -> Result<u32> {
+    if min_context.is_none() {
+        refuse_unread("the indexer is not sharded without indexer_shard_min_context", &[("indexer_shard_candidates", candidates.is_some())])?;
+    }
+    Ok(candidates.unwrap_or(2_048))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,5 +76,11 @@ mod tests {
         assert!(error.to_string().contains("rejects num_layers"));
         let error = model_cfg(&spec(), CheckpointFormat::Nvfp4).unwrap_err();
         assert!(error.to_string().contains("declares Unquantized weights"), "{error}");
+    }
+
+    #[test]
+    fn an_option_that_nothing_reads_is_refused_by_name() {
+        assert_eq!(indexer_shard_candidates(Some(131_072), None).unwrap(), 2_048);
+        assert!(indexer_shard_candidates(None, Some(1_024)).unwrap_err().to_string().starts_with("indexer_shard_candidates"));
     }
 }

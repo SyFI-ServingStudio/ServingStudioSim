@@ -42,7 +42,6 @@ impl Deployment {
             hidden: Dim::param("hidden", model.hidden_size),
             row_group: ExpertParallelGroup {
                 rank_count: tensor_parallel_size,
-                // Collectives inside the group always use NVLink; `parallel.ep_fabric` is not read.
                 fabric: Fabric::Nvlink,
                 max_total_tokens: parallel.max_step_rows().next_multiple_of(tensor_parallel_size),
                 extra_total_tokens: Vec::new(),

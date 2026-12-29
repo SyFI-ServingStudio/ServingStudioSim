@@ -11,7 +11,7 @@ use language::compile::LayerFolding;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
-use super::{ep_fabric, model_cfg};
+use super::model_cfg;
 use crate::config::ErgoParallel;
 use crate::UnisonErgoModel;
 
@@ -62,10 +62,6 @@ pub struct ErgoVllmMxfp4TpAttnEpMoeDspark {
     #[serde(default = "default_dp_size")]
     #[param(default = 1, cache_key)]
     pub dp_size: u16,
-    /// Fabric of the EP MegaMoE exchange (`nvlink` or `infiniband`). Default `nvlink`.
-    #[serde(default)]
-    #[param(cache_key)]
-    pub ep_fabric: Option<String>,
     #[serde(default = "default_max_model_len")]
     #[param(default = 131072, cache_key)]
     pub max_model_len: u32,
@@ -111,7 +107,6 @@ impl ErgoVllmMxfp4TpAttnEpMoeDspark {
             draft.block_size,
             self.draft_tokens
         );
-        let ep_fabric = ep_fabric(self.ep_fabric.as_deref())?;
         let source = ExpertDemandSource {
             kind: self.routing,
             seed: self.routing_seed,
@@ -127,7 +122,6 @@ impl ErgoVllmMxfp4TpAttnEpMoeDspark {
             tp_size: self.tp_size,
             dp_size: self.dp_size,
             gpu_name: gpu.to_string(),
-            ep_fabric,
             max_model_len: self.max_model_len,
             max_batch_tokens: self.max_batch_tokens,
             cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),

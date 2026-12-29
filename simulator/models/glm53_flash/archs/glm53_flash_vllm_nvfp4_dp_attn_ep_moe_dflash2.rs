@@ -7,7 +7,7 @@ use model_shared::dflash2_draft::checkpoint::GLM53_FLASH_DFLASH2;
 use model_shared::dflash2_draft::{Dflash2DraftChain, DraftAttention, DraftTopk, DRAFT_ATTENTIONS, DRAFT_TOPKS};
 use model_shared::expert_exchange::{ExpertExchange, EXPERT_EXCHANGES};
 use model_shared::routing::ExpertDemandSource;
-use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
+use model_shared::spec::{refuse_unread, ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
 use op::compound::vllm_prefill_chunks::VLLM_INDEXER_MAX_LOGITS_MB;
 use kernel::bridge::{intern_backend, DType};
 use kernel::PerfApiBridge;
@@ -236,12 +236,6 @@ pub struct Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 {
     #[serde(default = "default_router_gate_once")]
     #[param(default = true, cache_key)]
     pub router_gate_once: bool,
-    /// Price the FP8 scale transpose ahead of each EP rank's fused MoE
-    /// (`moe.routed_scale_transpose`; vLLM 3f667d7eb, the 2026-09
-    /// capture). Later versions and the NVFP4 path do not launch it.
-    #[serde(default)]
-    #[param(default = false, cache_key)]
-    pub moe_input_copy: bool,
     /// Fold the MoE block's shared + routed add into the next mHC post
     /// (`mhc_fused_sum_post_pre_rms_norm` `vllm_tilelang_post_addend`);
     /// the add is not billed.
@@ -315,7 +309,10 @@ impl Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 {
         };
         let exchange = match self.expert_exchange {
             ExpertExchange::MeasuredAllgather | ExpertExchange::FixedPattern => MoeExchange::GatherScatter,
-            ExpertExchange::MegaMoe => MoeExchange::MegaMoe,
+            ExpertExchange::MegaMoe => {
+                refuse_unread("mega MoE returns routed + shared already summed", &[("moe_combine_add_in_mhc_post", self.moe_combine_add_in_mhc_post)])?;
+                MoeExchange::MegaMoe
+            }
         };
         let deployment = Dflash2Deployment {
             draft_tokens: self.draft_tokens,
@@ -325,11 +322,10 @@ impl Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 {
             dsa_front,
             moe: MoeKernelPath {
                 router_gate_once: self.router_gate_once,
-                input_copy: self.moe_input_copy,
+                input_copy: false,
                 rank_token_budget: self.rank_token_budget,
                 exchange,
-                // MegaMoe outputs routed + shared already summed, so there is no add to merge.
-                sum_in_next_post: self.moe_combine_add_in_mhc_post && exchange == MoeExchange::GatherScatter,
+                sum_in_next_post: self.moe_combine_add_in_mhc_post,
                 ..MoeKernelPath::default()
             },
             fixed_expert_exchange: self.expert_exchange == ExpertExchange::FixedPattern,

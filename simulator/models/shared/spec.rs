@@ -56,6 +56,13 @@ impl ModelSpec {
     }
 }
 
+/// Refuse the options that `set` marks as given but that nothing reads in this combination; `why` says what they need.
+pub fn refuse_unread(why: &str, set: &[(&str, bool)]) -> Result<()> {
+    let given: Vec<&str> = set.iter().filter(|(_, given)| *given).map(|(name, _)| *name).collect();
+    ensure!(given.is_empty(), "{} would do nothing: {why}", given.join(", "));
+    Ok(())
+}
+
 /// A checkpoint's weight quantization, as its `quantization_config` declares it. Which modules it covers and its block sizes are the
 /// model config's to check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

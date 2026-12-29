@@ -11,7 +11,7 @@ use language::compile::LayerFolding;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
-use super::{model_cfg, num_sparse_layers};
+use super::{indexer_shard_candidates, model_cfg, num_sparse_layers};
 use crate::programs::data_parallel::{self, DataParallelOptions, UnisonGlm52DpModel};
 use crate::programs::data_parallel::rules::{DsaTopkDecode, Glm52VllmNvfp4DpAttnParallel, DSA_TOPK_DECODES};
 
@@ -144,7 +144,7 @@ impl Glm52VllmNvfp4DpAttnDsaMoe {
             expert_exchange: self.expert_exchange,
             dsa_topk_decode: self.dsa_topk_decode,
             indexer_shard_min_context: self.indexer_shard_min_context,
-            indexer_shard_candidates: self.indexer_shard_candidates.unwrap_or(2_048),
+            indexer_shard_candidates: indexer_shard_candidates(self.indexer_shard_min_context, self.indexer_shard_candidates)?,
         };
         let hisparse = HisparseConfig::from_params(self.hisparse_buffer_tokens, self.hisparse_host_dram_gb_per_node, self.hisparse_gpus_per_node,
             self.hisparse_miss_table.as_deref(), self.hisparse_prefill.as_deref()).map_err(Error::msg)?;

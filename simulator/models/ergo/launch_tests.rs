@@ -2,7 +2,6 @@
 
 use super::*;
 use super::config::{ErgoBackends, DEFAULT_FUSED_AG_MIN_ROWS, DEFAULT_FUSED_RS_MIN_ROWS};
-use common::Fabric;
 use contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
 use kernel::routing::RoutingDistribution;
 use language::batch::BatchStep;
@@ -25,7 +24,6 @@ fn parallel(tp: u16, dp: u16, draft_tokens: u32) -> ErgoParallel {
         tp_size: tp,
         dp_size: dp,
         gpu_name: "NVIDIA B200".to_string(),
-        ep_fabric: Fabric::Nvlink,
         max_model_len: 1 << 20,
         max_batch_tokens: 8192,
         cudagraph_capture_sizes: vec![],

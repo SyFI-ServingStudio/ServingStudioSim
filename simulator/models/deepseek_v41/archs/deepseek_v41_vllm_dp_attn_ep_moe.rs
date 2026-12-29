@@ -8,7 +8,7 @@ use schema_derive::ParamStruct;
 use serde::Deserialize;
 
 use super::{
-    constants, deepinfer_engine, model_cfg, DeepseekV41Engine, ENGINES, default_decoder_swa_bounded_replay,
+    constants, deepinfer_engine, model_cfg, DeepseekV41Engine, ENGINES, vllm_bounded_replay,
     default_deepseek_v41_cudagraph_capture_sizes,
 };
 use crate::programs::whole_model::{DeepseekV41Model, Deployment};
@@ -50,9 +50,10 @@ pub struct DeepseekV41VllmDpAttnEpMoe {
     pub max_model_len: Option<u32>,
     /// vLLM's decoder SWA bounded replay, as for `deepseek_v41_vllm`;
     /// the DP ranks replay together.
-    #[serde(default = "default_decoder_swa_bounded_replay")]
-    #[param(default = true, cache_key)]
-    pub decoder_swa_bounded_replay: bool,
+    /// vLLM only; default true.
+    #[serde(default)]
+    #[param(cache_key)]
+    pub decoder_swa_bounded_replay: Option<bool>,
     /// vLLM `--max-num-batched-tokens` per rank, as for `deepseek_v41_vllm`.
     #[param(cache_key)]
     pub max_num_batched_tokens: u32,
@@ -76,7 +77,7 @@ pub struct DeepseekV41VllmDpAttnEpMoe {
     pub num_redundant_experts: u32,
     /// DeepInfer only: YoCo prefill truncation keeps this many rows per
     /// request past the cut layer (`DEEPINFER_YOCO_PREFILL_KEEP_TOKENS`);
-    /// 0 = off. `decoder_swa_bounded_replay` is vLLM's and is ignored.
+    /// 0 = off.
     #[serde(default)]
     #[param(default = 0, cache_key)]
     pub yoco_keep_tokens: u32,
@@ -116,7 +117,7 @@ impl DeepseekV41VllmDpAttnEpMoe {
         let parallel = DeepseekV41VllmDpParallel {
             gpu_name: gpu.to_string(),
             max_model_len: resolve_max_model_len(self.max_model_len, model.max_position_embeddings)?,
-            decoder_swa_bounded_replay: self.decoder_swa_bounded_replay,
+            decoder_swa_bounded_replay: vllm_bounded_replay(self.engine, self.decoder_swa_bounded_replay)?,
             max_num_batched_tokens: self.max_num_batched_tokens,
             max_num_seqs: self.max_num_seqs,
             cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),

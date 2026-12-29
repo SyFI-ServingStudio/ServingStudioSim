@@ -171,7 +171,14 @@ impl HisparseConfig {
     /// From an arch's `hisparse_*` params; `None` unless `hisparse_buffer_tokens` is set.
     pub fn from_params(buffer_tokens: Option<u32>, host_dram_gb_per_node: Option<f64>, gpus_per_node: Option<u16>, miss_table: Option<&str>,
         prefill: Option<&str>) -> Result<Option<Self>, String> {
-        let Some(buffer_tokens) = buffer_tokens else { return Ok(None) };
+        let Some(buffer_tokens) = buffer_tokens else {
+            let unread = [("hisparse_host_dram_gb_per_node", host_dram_gb_per_node.is_some()), ("hisparse_gpus_per_node", gpus_per_node.is_some()),
+                ("hisparse_miss_table", miss_table.is_some()), ("hisparse_prefill", prefill.is_some())];
+            return match unread.iter().find(|(_, given)| *given) {
+                Some((name, _)) => Err(format!("{name} would do nothing: KV offload is off without hisparse_buffer_tokens")),
+                None => Ok(None),
+            };
+        };
         let miss_table = miss_table.ok_or("hisparse_buffer_tokens needs hisparse_miss_table: how many rows a step misses is only known from a replay")?;
         Ok(Some(HisparseConfig {
             buffer_tokens,
@@ -241,6 +248,13 @@ impl HisparseConfig {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn an_offload_option_without_a_buffer_is_refused() {
+        assert!(HisparseConfig::from_params(None, None, None, None, None).unwrap().is_none());
+        let error = HisparseConfig::from_params(None, None, Some(8), None, None).unwrap_err();
+        assert!(error.starts_with("hisparse_gpus_per_node would do nothing"), "{error}");
+    }
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() <= 1e-9 * b.abs().max(1.0)
