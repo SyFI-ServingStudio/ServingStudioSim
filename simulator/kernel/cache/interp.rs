@@ -82,12 +82,19 @@ impl Metrics4 {
     /// A 2D cell that lacks one corner, read on the plane through the other
     /// three: `opposite` faces the missing corner, `along0` and `along1` are its
     /// neighbours, and `s`, `t` in `[0, 1]` the query's distance from it on each
-    /// axis. Also returns whether the query lies past the three points' triangle.
+    /// axis. Also returns whether the query lies past the three points' triangle;
+    /// there the plane can fall under all three (missing the cheapest corner), so
+    /// the answer is never below the smallest.
     pub(crate) fn on_three_corners(opposite: Metrics4, along0: Metrics4, along1: Metrics4, s: f32, t: f32) -> (Metrics4, bool) {
         let mut plane = Metrics4::ZERO;
         plane.add_scaled(opposite, 1.0 - s - t);
         plane.add_scaled(along0, s);
         plane.add_scaled(along1, t);
+        let least = |field: fn(&Metrics4) -> f32| field(&opposite).min(field(&along0)).min(field(&along1));
+        plane.time_ms = plane.time_ms.max(least(|m| m.time_ms));
+        plane.flops = plane.flops.max(least(|m| m.flops));
+        plane.bytes = plane.bytes.max(least(|m| m.bytes));
+        plane.energy_j = plane.energy_j.max(least(|m| m.energy_j));
         (plane, s + t > 1.0 + 1e-5)
     }
 
