@@ -1,5 +1,5 @@
 use crate::bridge::KernelMetrics;
-use crate::cache::interp::{
+use crate::cache::interp::{blend_with_missing, 
     locate, CoverageFlags, LeafMetrics, Metrics4, MONOTONICITY_TOLERANCE,
 };
 use crate::cache::{peak_over_cells, Cache, OutlierKind, OutlierWarning, PeakRates};
@@ -7,9 +7,9 @@ use crate::sweep::SweepGrid;
 
 /// Trilinear interpolation over an exactly three-dimensional rectangular grid.
 /// Samples are dense row-major over `(x0, x1, x2)`, with axis 2 varying fastest.
-/// Cells with missing corners are read as [`super::Cache2DLinear`] reads them:
-/// the plane of three corners when the query lies between points on two axes and
-/// one of the four is missing, else an average flagged `EXTRAPOLATED`.
+/// Cells with missing corners are read as [`super::Cache2DLinear`] reads them,
+/// a missing corner on the plane of a face's other three; one that no face can
+/// give leaves an average flagged `EXTRAPOLATED`.
 #[derive(Clone, Debug)]
 pub struct Cache3DLinear {
     axes: [Vec<f32>; 3],
@@ -167,24 +167,11 @@ impl Cache3DLinear {
             return Some((acc, outside));
         }
 
-        // Between points on two axes only, the cell is a 2D one; if it lacks one
-        // corner it is read as `Cache2DLinear` reads it.
-        let mut between = (0..3).filter(|&axis| located[axis].2 > f32::EPSILON && located[axis].2 < 1.0 - f32::EPSILON);
-        if let (Some(p), Some(q), None) = (between.next(), between.next(), between.next()) {
-            let on_point = (0..3).filter(|&axis| axis != p && axis != q && located[axis].2 >= 0.5).fold(0, |mask, axis| mask | 1 << axis);
-            let cell = |mask: usize| {
-                let index = corners[on_point | mask].1;
-                self.valid[index].then(|| self.cells[index])
-            };
-            let (bit0, bit1) = (1 << p, 1 << q);
-            if let Some(gone) = [0, bit0, bit1, bit0 | bit1].into_iter().find(|&mask| cell(mask).is_none()) {
-                let facing = gone ^ (bit0 | bit1);
-                if let (Some(facing_cell), Some(along0), Some(along1)) = (cell(facing), cell(facing ^ bit0), cell(facing ^ bit1)) {
-                    let from = |axis: usize| if facing & (1 << axis) == 0 { located[axis].2 } else { 1.0 - located[axis].2 };
-                    let (plane, past) = Metrics4::on_three_corners(facing_cell, along0, along1, from(p), from(q));
-                    return Some((plane, outside || past));
-                }
-            }
+        // As `Cache2DLinear` reads a cell that lacks one corner, on each face.
+        if let Some((metrics, past)) =
+            blend_with_missing(&corners.map(|(_, index, weight)| (self.valid[index].then(|| self.cells[index]), weight)))
+        {
+            return Some((metrics, outside || past));
         }
 
         let mut acc = Metrics4::ZERO;
@@ -392,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn dropped_corner_zero_weight_and_convex_renormalization_match_safe_policy() {
+    fn a_missing_corner_counts_only_where_it_has_weight() {
         let grid = SweepGrid::new(vec![vec![0.0, 1.0]; 3]);
         let mut samples = (0..8).map(|index| sample(index as f64)).collect::<Vec<_>>();
         samples[7] = nan_sample();
@@ -401,8 +388,9 @@ mod tests {
         assert_eq!(exact.coverage, CoverageFlags::EMPTY);
         assert_eq!(exact.m.time_ms, 0.0);
         let center = cache.eval(&[0.5; 3]);
-        assert_eq!(center.coverage, CoverageFlags::EXTRAPOLATED);
-        assert!((center.m.time_ms - 3.0).abs() < 1e-5);
+        // 0..=7 is linear in the corners, and every face through the missing one gives 7.
+        assert_eq!(center.coverage, CoverageFlags::EMPTY);
+        assert!((center.m.time_ms - 3.5).abs() < 1e-5);
         assert!(warnings
             .iter()
             .any(|warning| warning.kind == OutlierKind::NonFinite));
@@ -420,6 +408,23 @@ mod tests {
         for (x, y, past) in [(0.5, 0.5, false), (0.25, 0.5, false), (0.75, 0.25, true)] {
             let read = cache.eval(&[x, y, 1.0]);
             assert!((f64::from(read.m.time_ms) - (5.0 + x + 2.0 * y)).abs() < 1e-5, "{}", read.m.time_ms);
+            assert_eq!(read.coverage.contains(CoverageFlags::EXTRAPOLATED), past);
+        }
+    }
+
+    #[test]
+    fn an_edge_of_missing_corners_reads_the_plane_of_each_face() {
+        // As above, without either corner of the edge y = 1, z = 1: the shapes end there at both x.
+        let grid = SweepGrid::new(vec![vec![0.0, 1.0]; 3]);
+        let mut samples = (0..8)
+            .map(|index: i32| sample(1.0 + f64::from(index >> 2) + 2.0 * f64::from(index >> 1 & 1) + 4.0 * f64::from(index & 1)))
+            .collect::<Vec<_>>();
+        samples[0b011] = nan_sample();
+        samples[0b111] = nan_sample();
+        let (cache, _) = Cache3DLinear::from_samples(&grid, &samples);
+        for (y, z, past) in [(0.25, 0.5, false), (0.75, 0.5, true)] {
+            let read = cache.eval(&[0.3, y, z]);
+            assert!((f64::from(read.m.time_ms) - (1.3 + 2.0 * y + 4.0 * z)).abs() < 1e-5, "{}", read.m.time_ms);
             assert_eq!(read.coverage.contains(CoverageFlags::EXTRAPOLATED), past);
         }
     }

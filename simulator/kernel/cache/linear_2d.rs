@@ -1,5 +1,5 @@
 use crate::bridge::KernelMetrics;
-use crate::cache::interp::{
+use crate::cache::interp::{blend_with_missing, 
     locate, CoverageFlags, LeafMetrics, Metrics4, MONOTONICITY_TOLERANCE,
 };
 use crate::cache::{
@@ -238,16 +238,8 @@ impl Cache2DLinear {
 
         // One of four corners missing: the edge of the shapes that exist (a
         // fresh prefill has as many queries as keys) cuts through this cell.
-        let inside = |t: f32| t > f32::EPSILON && t < 1.0 - f32::EPSILON;
-        let missing = |corner: &usize| corners[*corner].2.is_none();
-        if let (Some(gone), true, true) = ((0..4).find(missing), inside(t0), inside(t1)) {
-            let facing = 3 - gone;
-            if let (Some(facing_cell), Some(along0), Some(along1)) = (corners[facing].2, corners[facing ^ 2].2, corners[facing ^ 1].2) {
-                let s = if facing & 2 == 0 { t0 } else { 1.0 - t0 };
-                let t = if facing & 1 == 0 { t1 } else { 1.0 - t1 };
-                let (plane, past) = Metrics4::on_three_corners(facing_cell, along0, along1, s, t);
-                return Some((plane, outside || past));
-            }
+        if let Some((metrics, past)) = blend_with_missing(&corners.map(|(_, _, cell, weight)| (cell, weight))) {
+            return Some((metrics, outside || past));
         }
 
         // More corners were dropped. Blend the surviving
@@ -656,6 +648,16 @@ mod tests {
         assert!(cache.eval(&[2.5, 25.0]).m.time_ms > 0.0);
     }
 
+    /// 1, 1 and 10 ms around a missing corner: the plane alone would say -5.75.
+    #[test]
+    fn the_plane_never_answers_below_its_cheapest_corner() {
+        let grid = SweepGrid::new(vec![vec![0.0, 1.0], vec![0.0, 1.0]]);
+        let (cache, _) = Cache2DLinear::from_samples(&grid, &[nan_sample(), sample(1.0), sample(1.0), sample(10.0)]);
+        let read = cache.eval(&[0.125, 0.125]);
+        assert_eq!(read.m.time_ms, 1.0);
+        assert!(read.coverage.contains(CoverageFlags::EXTRAPOLATED));
+    }
+
     #[test]
     fn a_cell_missing_one_corner_reads_the_plane_of_the_other_three() {
         // time = 1 + 2 * x0 + 3 * x1, a plane, whichever corner is missing.
@@ -667,7 +669,9 @@ mod tests {
             let (cache, _) = Cache2DLinear::from_samples(&grid, &samples);
             for (x0, x1) in [(0.5, 0.5), (0.25, 0.25), (0.75, 0.75), (0.25, 0.75), (0.75, 0.25)] {
                 let read = cache.eval(&[x0, x1]);
-                assert!((f64::from(read.m.time_ms) - (1.0 + 2.0 * x0 + 3.0 * x1)).abs() < 1e-5, "{gone} ({x0},{x1}) {}", read.m.time_ms);
+                // Without the cheapest corner (0, 0), the least answer is the next one's 3 ms.
+                let plane = (1.0 + 2.0 * x0 + 3.0 * x1).max(if gone == 0 { 3.0 } else { 1.0 });
+                assert!((f64::from(read.m.time_ms) - plane).abs() < 1e-5, "{gone} ({x0},{x1}) {}", read.m.time_ms);
                 // Nearer to the missing corner than the triangle of the three reaches.
                 let from_gone = (x0 - f64::from(gone >> 1)).abs() + (x1 - f64::from(gone & 1)).abs();
                 assert_eq!(read.coverage.contains(CoverageFlags::EXTRAPOLATED), from_gone < 1.0 - 1e-9, "{gone} ({x0},{x1})");
