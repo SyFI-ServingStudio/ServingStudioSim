@@ -6,6 +6,8 @@ description: >-
   with EP8 MoE (deep_gemm_mega_moe), FlashInfer + TRT-LLM attention, FP8 KV cache on global
   layers (BF16 on sliding-window layers), DSpark proposer (k=8, FLASH_ATTN, draft KV pool),
   vLLM amazon-fmr-ergo (7fd7b0f938). Alignment phase 1 on tracked diverse_100 trace.
+  The raw B200 capture behind the evidence paths was not found on 2026-12-29; what is left
+  is the report in doc/pr/ergo-mxfp4/README.md.
 recorded_on:
   host: b200_nvl8
   gpu: NVIDIA B200

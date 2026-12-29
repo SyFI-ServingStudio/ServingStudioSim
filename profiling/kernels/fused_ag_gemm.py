@@ -1,11 +1,10 @@
 """Fused all-gather + GEMM kernel kind (PyTorch symmetric memory / vLLM).
 
 Wraps ``torch.ops.symm_mem.fused_all_gather_matmul(..., return_A=False)``,
-which all-gathers sharded
-BF16 activations ``[m / num_gpus, k]`` across a tensor-parallel group and
-multiplies them by a column-parallel weight ``[n, k]^T`` to produce ``[m, n]``
-while overlapping communication and compute (or running a multimem all-gather +
-single GEMM for ``m <= 2048``).
+which all-gathers sharded BF16 activations ``[m / num_gpus, k]`` across a
+tensor-parallel group and multiplies them by a column-parallel weight
+``[n, k]^T`` to produce ``[m, n]`` while overlapping communication and compute
+(or running a multimem all-gather + single GEMM for ``m <= 2048``).
 """
 
 from __future__ import annotations
