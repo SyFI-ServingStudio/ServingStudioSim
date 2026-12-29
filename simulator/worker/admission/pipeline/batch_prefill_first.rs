@@ -70,7 +70,7 @@ where
         let queue = &mut self.0;
         queue.refresh(kv_store, now);
         let whole = vec![queue.sizing.max_batch_tokens; kv_store.num_partitions()];
-        queue.schedule_prefill(lifecycle, kv_store, context, &whole, now);
+        queue.schedule_prefill(lifecycle, kv_store, context, whole, now);
         if !any_prefill(kv_store) {
             queue.sizing.schedule_decodes(lifecycle, kv_store);
         }

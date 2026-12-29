@@ -141,21 +141,20 @@ impl<P: PendingOrderPolicy> SharedQueue<P> {
         });
     }
 
-    /// Schedule every rank's prefill out of the tokens its budget has `left`:
-    /// offer the queue's requests to the ranks, fill each rank, take back what
-    /// no rank admitted, and start the reads the waiting requests need.
+    /// Schedule every rank's prefill out of the tokens its budget has left
+    /// (`budgets`): offer the queue's requests to the ranks, fill each rank, take
+    /// back what no rank admitted, and start the reads the waiting requests need.
     pub(super) fn schedule_prefill<K: SessionMigrationKv>(
         &mut self,
         lifecycle: &mut PipelineLifecycle,
         kv_store: &mut K,
         context: &WorkerContext,
-        left: &[u32],
+        mut budgets: Vec<u32>,
         now: Time,
     ) {
         let ranks = self.started.len();
         let has_late = self.late.queue.has_late();
-        let mut budgets = Vec::with_capacity(ranks);
-        for (rank, &left) in left.iter().enumerate() {
+        for (rank, budget) in budgets.iter_mut().enumerate() {
             // What the rank holds in the pipeline, with its share of the
             // queue, which serves every rank.
             let round = || {
@@ -167,7 +166,7 @@ impl<P: PendingOrderPolicy> SharedQueue<P> {
                         .div_ceil(ranks as u64)
                     + lifecycle.in_flight_prefill_tokens(rank as u16)
             };
-            budgets.push(self.sizing.prefill_budget(left, round, has_late, now));
+            *budget = self.sizing.prefill_budget(*budget, round, has_late, now);
         }
         self.offer(lifecycle, kv_store, context, &mut budgets, now);
         for (rank, &budget) in budgets.iter().enumerate() {
@@ -225,7 +224,7 @@ where
     ) {
         self.refresh(kv_store, now);
         let left = self.sizing.schedule_decodes(lifecycle, kv_store);
-        self.schedule_prefill(lifecycle, kv_store, context, &left, now);
+        self.schedule_prefill(lifecycle, kv_store, context, left, now);
     }
 
     fn queued(&self) -> usize {
