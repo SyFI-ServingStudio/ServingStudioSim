@@ -1,7 +1,7 @@
 //! DSA indexer-prefill MQA logits over compressed keys, for one complete request batch.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
-use crate::cache::interp::LeafMetrics;
+use crate::cache::interp::{CoverageFlags, LeafMetrics};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::causal_rows;
 use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
@@ -68,7 +68,8 @@ pub(crate) fn sweep_grid(max_model_len: u32, max_num_batched_tokens: u32) -> Swe
 /// Measured for the top-k on H200, 2048 rows each: 1024 at 1024 tokens beside
 /// 1024 at 65536 take 62 us (59 here), 1900 at 8192 beside 148 at 65536 57 (72),
 /// 2000 at 2048 beside one at 100000 31 (26). The mean context gives 92, 105
-/// and 156. The logits have no measured mixed batch.
+/// and 156. So this is an approximation, off by -5%, +26% and -17% there, and
+/// the price is flagged `EXTRAPOLATED`. The logits have no measured mixed batch.
 pub(crate) fn price_batch(
     input: &DsaCompressedPrefillKernelInput,
     max_num_batched_tokens: u32,
@@ -85,6 +86,7 @@ pub(crate) fn price_batch(
     }
     let matrix: f64 = pairs.iter().map(|&(_, context)| f64::from(context)).sum();
     let mut total = LeafMetrics::ZERO;
+    total.coverage |= CoverageFlags::EXTRAPOLATED;
     let mut slowest_alone = 0.0_f32;
     for &(queries, context) in pairs {
         let context = f64::from(context);
