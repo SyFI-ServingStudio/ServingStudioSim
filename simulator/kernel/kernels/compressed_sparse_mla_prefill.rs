@@ -57,6 +57,7 @@ impl CompressedSparseMlaPrefillKernelInput {
 
 impl SweepCoords for CompressedSparseMlaPrefillKernelInput {
     fn coords(&self) -> Coords {
+        // What a row reads is in the Config; `cache_coords` owns the real projection.
         let (num_queries, mean_context, physical_launches) = self.work();
         Coords::new([
             f64::from(num_queries),
@@ -66,8 +67,56 @@ impl SweepCoords for CompressedSparseMlaPrefillKernelInput {
     }
 
     fn coord_field_names() -> &'static [&'static str] {
-        &["num_queries", "mean_context", "physical_launches"]
+        &["num_queries", "equivalent_context", "physical_launches"]
     }
+}
+
+/// Cache rows the batch reads: each query row reads its window and, on a
+/// compressed layer, the compressed rows before it up to `selected_k`.
+fn rows_read(config: &CompressedSparseMlaPrefillKernelConfig, pairs: &[(u32, u32)]) -> f64 {
+    pairs
+        .iter()
+        .map(|&(queries, context)| {
+            let window = causal_rows::capped(queries, context, config.window_size);
+            let selected = if config.compress_ratio > 1 {
+                causal_rows::compressed(queries, context, config.compress_ratio, Some(config.selected_k))
+            } else {
+                0.0
+            };
+            window + selected
+        })
+        .sum()
+}
+
+/// The context at which the canonical batch of the same queries and launches
+/// reads as many cache rows as this one. The caps apply to each request, so
+/// the mean context is wrong for short and long requests together (H200,
+/// ratio 4: 1024 rows at 1024 tokens and 1024 at 65536 take 262 us, two
+/// requests of the mean 33280 take 327), and for one request priced from a
+/// four-request row. It is the answer when it reads the same rows, as in a
+/// canonical batch and where every row reads its cap.
+fn equivalent_context(
+    config: &CompressedSparseMlaPrefillKernelConfig,
+    input: &CompressedSparseMlaPrefillKernelInput,
+) -> f64 {
+    let (num_queries, mean_context, launches) = input.work();
+    let reads = rows_read(config, &input.query_context_pairs);
+    let canonical = |context: u32| {
+        canonical_pairs(num_queries, context, launches).map(|pairs| rows_read(config, &pairs))
+    };
+    if canonical(mean_context.round() as u32) == Some(reads) {
+        return mean_context;
+    }
+    let (mut low, mut high) = (0, config.max_model_len);
+    while low + 1 < high {
+        let middle = low + (high - low) / 2;
+        if canonical(middle).is_some_and(|rows| rows >= reads) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    f64::from(high)
 }
 
 fn request_count(num_queries: u32, physical_launches: u32) -> Option<u32> {
@@ -107,19 +156,8 @@ fn logical_bytes(
 ) -> f64 {
     let heads = f64::from(config.num_heads.get());
     let head_dim = f64::from(config.head_dim.get());
-    let (mut queries, mut valid) = (0.0, 0.0);
-    for &(request_queries, context) in &input.query_context_pairs {
-        queries += f64::from(request_queries);
-        valid += causal_rows::capped(request_queries, context, config.window_size);
-        if config.compress_ratio > 1 {
-            valid += causal_rows::compressed(
-                request_queries,
-                context,
-                config.compress_ratio,
-                Some(config.selected_k),
-            );
-        }
-    }
+    let queries: f64 = input.query_context_pairs.iter().map(|&(queries, _)| f64::from(queries)).sum();
+    let valid = rows_read(config, &input.query_context_pairs);
     let per_query = f64::from(config.q_dtype.size_bytes()) * heads * head_dim
         + 4.0 * f64::from(config.window_size + config.selected_k)
         + 4.0
@@ -163,6 +201,11 @@ impl KernelSpec for CompressedSparseMlaPrefillSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache3DLinear(Extrapolation::Sum)
+    }
+
+    fn cache_coords(config: &Self::Config, input: &Self::Input) -> Coords {
+        let (num_queries, _, launches) = input.work();
+        Coords::new([f64::from(num_queries), equivalent_context(config, input), f64::from(launches)])
     }
 
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
@@ -254,6 +297,10 @@ mod tests {
     use super::*;
     use crate::SweepCoords;
 
+    fn config() -> CompressedSparseMlaPrefillKernelConfig {
+        serde_json::from_value(serde_json::json!({"gpu_name": "NVIDIA H200", "max_model_len": 1048576, "max_num_batched_tokens": 8192, "prefill_chunk_size": 4, "compress_ratio": 4, "window_size": 128, "selected_k": 512, "selected_index_pattern": "request_local_topk_plus_swa", "num_heads": 64, "num_kv_heads": 1, "head_dim": 512, "value_dim": 512, "q_dtype": "bf16", "cache_dtype": "bf16", "index_dtype": "int32", "output_dtype": "bf16", "cache_layout": "request_slot_major_flat_mqa_bf16_d512", "backends": ["vllm_flashmla_bf16"]})).unwrap()
+    }
+
     #[test]
     fn five_requests_remain_one_input_with_two_physical_launches() {
         let input = CompressedSparseMlaPrefillKernelInput {
@@ -266,9 +313,7 @@ mod tests {
     #[test]
     fn logical_bytes_match_a_measured_row() {
         // A profiled H200 row's logged bandwidth x time.
-        let config: CompressedSparseMlaPrefillKernelConfig =
-            serde_json::from_value(serde_json::json!({"gpu_name": "NVIDIA H200", "max_model_len": 1048576, "max_num_batched_tokens": 8192, "prefill_chunk_size": 4, "compress_ratio": 4, "window_size": 128, "selected_k": 512, "selected_index_pattern": "request_local_topk_plus_swa", "num_heads": 64, "num_kv_heads": 1, "head_dim": 512, "value_dim": 512, "q_dtype": "bf16", "cache_dtype": "bf16", "index_dtype": "int32", "output_dtype": "bf16", "cache_layout": "request_slot_major_flat_mqa_bf16_d512", "backends": ["vllm_flashmla_bf16"]}))
-            .unwrap();
+        let config = config();
         let input = CompressedSparseMlaPrefillKernelInput {
             query_context_pairs: vec![(1, 8192); 4],
         };
@@ -276,10 +321,33 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_is_priced_at_the_context_that_reads_as_many_rows() {
+        // Defect caught: the mean context, which lets a long request's rows past its cap make up for a short one's.
+        for (compress_ratio, selected_k) in [(1, 0), (4, 512), (128, 512)] {
+            let config = CompressedSparseMlaPrefillKernelConfig { compress_ratio, selected_k, ..config() };
+            for pairs in [
+                vec![(1024, 1024), (1024, 65536)],
+                vec![(2000, 2048), (1, 100_000)],
+                vec![(2048, 2048)],
+            ] {
+                let input = CompressedSparseMlaPrefillKernelInput { query_context_pairs: pairs };
+                let reads = rows_read(&config, &input.query_context_pairs);
+                let (queries, _, launches) = input.work();
+                let context = equivalent_context(&config, &input).round() as u32;
+                let equal = rows_read(&config, &canonical_pairs(queries, context, launches).unwrap());
+                assert!((equal / reads - 1.0).abs() < 0.01, "ratio {compress_ratio} {input:?} reads {reads}, equal requests of {context} read {equal}");
+            }
+            // A measured batch keeps its own point.
+            for context in [512, 2048, 8192, 65536, 1_048_576] {
+                let input = CompressedSparseMlaPrefillKernelInput { query_context_pairs: canonical_pairs(2048, context, 1).unwrap() };
+                assert_eq!(equivalent_context(&config, &input), f64::from(context));
+            }
+        }
+    }
+
+    #[test]
     fn more_than_sixteen_launches_split_into_profiled_batches() {
-        let config: CompressedSparseMlaPrefillKernelConfig =
-            serde_json::from_value(serde_json::json!({"gpu_name": "NVIDIA H200", "max_model_len": 1048576, "max_num_batched_tokens": 8192, "prefill_chunk_size": 4, "compress_ratio": 4, "window_size": 128, "selected_k": 512, "selected_index_pattern": "request_local_topk_plus_swa", "num_heads": 64, "num_kv_heads": 1, "head_dim": 512, "value_dim": 512, "q_dtype": "bf16", "cache_dtype": "bf16", "index_dtype": "int32", "output_dtype": "bf16", "cache_layout": "request_slot_major_flat_mqa_bf16_d512", "backends": ["vllm_flashmla_bf16"]}))
-            .unwrap();
+        let config = config();
         let input = CompressedSparseMlaPrefillKernelInput {
             query_context_pairs: vec![(16, 4096); 130],
         };

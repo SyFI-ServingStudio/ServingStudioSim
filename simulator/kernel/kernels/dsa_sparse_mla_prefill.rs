@@ -10,10 +10,12 @@
 //! Keep every request's `(query_rows, context_len)` pair in `Input` and in the
 //! profiler payload: merging requests changes the per-row causal valid counts.
 //! The cache projects that topology to total query rows, request count, and the
-//! endpoint context of an equal-chunk canonical batch with the same mean causal
-//! context per query row. This preserves every canonical and one-request row,
-//! while accounting for the fact that a request's rows span
+//! endpoint context of an equal-chunk canonical batch that reads as many cache
+//! rows per query row. This preserves every canonical and one-request row, while
+//! accounting for the fact that a request's rows span
 //! `context - queries + 1 ..= context` rather than all seeing the endpoint.
+//! `vllm_flashmla_upconvert_bf16` also gathers every request's whole context,
+//! which this endpoint does not carry in a batch of short and long requests.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
@@ -67,36 +69,50 @@ pub struct DsaSparseMlaPrefillKernelInput {
 }
 
 impl DsaSparseMlaPrefillKernelInput {
-    fn work(&self) -> (u32, u32, f64) {
+    /// Query rows, requests, and the endpoint context at which an equal split
+    /// of those rows reads as many cache rows as this batch. A query row reads
+    /// the rows before it, at most `selected_k`, so the cap applies to each
+    /// request before the batch is averaged: half the rows at 1024 tokens and
+    /// half at 65536 read a mean of 1280 rows, not 2048 (B200: 293 us, and
+    /// 407 us for two requests of 65536). When every row reads `selected_k`,
+    /// the endpoint is that of the mean context.
+    fn work(&self, selected_k: u32) -> (u32, u32, f64) {
         assert!(!self.query_context_pairs.is_empty());
 
-        let mut num_queries = 0_u32;
-        let mut causal_context_sum = 0_f64;
+        let (mut num_queries, mut context_sum, mut read_sum) = (0_u32, 0_f64, 0_f64);
         for &(queries, context) in &self.query_context_pairs {
             assert!(queries > 0 && queries <= context);
             num_queries = num_queries
                 .checked_add(queries)
                 .expect("total query rows must fit u32");
-            let mean_causal_context = f64::from(context) - f64::from(queries - 1) / 2.0;
-            causal_context_sum += f64::from(queries) * mean_causal_context;
+            context_sum += causal_rows::capped(queries, context, u32::MAX);
+            read_sum += causal_rows::capped(queries, context, selected_k);
         }
 
         let num_requests = self.query_context_pairs.len() as u32;
-        let mean_causal_context = causal_context_sum / f64::from(num_queries);
-        let canonical_queries_per_request = f64::from(num_queries) / f64::from(num_requests);
-        let canonical_endpoint = mean_causal_context + (canonical_queries_per_request - 1.0) / 2.0;
-        (num_queries, num_requests, canonical_endpoint)
+        let rows = f64::from(num_queries) / f64::from(num_requests);
+        let cap = f64::from(selected_k);
+        // What one request of the equal split reads less than `rows * cap`.
+        let short = rows * cap - read_sum / f64::from(num_requests);
+        let endpoint = if short <= 0.0 {
+            context_sum / f64::from(num_queries) + (rows - 1.0) / 2.0
+        } else if short >= rows * (rows - 1.0) / 2.0 {
+            // Every row is below the cap.
+            cap + (rows - 1.0) / 2.0 - short / rows
+        } else {
+            // The first `ramp` rows are below it, by 1, 2, ..., `ramp`.
+            let ramp = ((8.0 * short + 1.0).sqrt() - 1.0) / 2.0;
+            cap - ramp + rows - 1.0
+        };
+        (num_queries, num_requests, endpoint)
     }
 }
 
 impl SweepCoords for DsaSparseMlaPrefillKernelInput {
     fn coords(&self) -> Coords {
-        let (num_queries, num_requests, upper_context) = self.work();
-        Coords::new([
-            f64::from(num_queries),
-            f64::from(num_requests),
-            upper_context,
-        ])
+        // The cap is in the Config; `cache_coords` owns the real projection.
+        let (num_queries, num_requests, context) = self.work(u32::MAX);
+        Coords::new([f64::from(num_queries), f64::from(num_requests), context])
     }
 
     fn coord_field_names() -> &'static [&'static str] {
@@ -204,6 +220,11 @@ impl KernelSpec for DsaSparseMlaPrefillSpec {
         CacheKind::Cache3DLinear(Extrapolation::Sum)
     }
 
+    fn cache_coords(config: &Self::Config, input: &Self::Input) -> Coords {
+        let (num_queries, num_requests, context) = input.work(config.selected_k);
+        Coords::new([f64::from(num_queries), f64::from(num_requests), context])
+    }
+
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
         grid.expand_3d(|num_queries, num_requests, context| {
             canonical_pairs(num_queries as u32, num_requests as u32, context as u32).is_none()
@@ -290,7 +311,28 @@ mod tests {
         };
         assert_eq!(input.coords()[0], 24.0);
         assert_eq!(input.coords()[1], 2.0);
-        assert!((input.coords()[2] - 212.666_666_666_666_66).abs() < 1e-12);
+        assert!((input.coords()[2] - 212.666_666_666_666_66).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_cap_applies_to_each_request_before_the_batch_is_averaged() {
+        // Defect caught: a long request's context past `selected_k` making up for a short one's.
+        let config = config();
+        let endpoint = |pairs: &[(u32, u32)]| {
+            DsaSparseMlaPrefillSpec::cache_coords(&config, &DsaSparseMlaPrefillKernelInput { query_context_pairs: pairs.to_vec() })[2]
+        };
+        for (long, short) in [(65536, 1024), (100_000, 2048), (8192, 1500)] {
+            let mixed = [(1024, short), (1024, long)];
+            let reads: f64 = mixed.iter().map(|&(q, c)| causal_rows::capped(q, c, 2048)).sum();
+            let context = endpoint(&mixed).round() as u32;
+            let equal = 2.0 * causal_rows::capped(1024, context, 2048);
+            assert!((equal / reads - 1.0).abs() < 1e-3, "{mixed:?} reads {reads}, two requests of {context} read {equal}");
+        }
+        // A batch of one shape is its own equal split.
+        for (queries, context) in [(1024, 1024), (1024, 2048), (1024, 2500), (1024, 3071), (1024, 65536), (1, 1)] {
+            let point = endpoint(&[(queries, context), (queries, context)]);
+            assert!((point - f64::from(context)).abs() < 1e-6, "{context} -> {point}");
+        }
     }
 
     #[test]
