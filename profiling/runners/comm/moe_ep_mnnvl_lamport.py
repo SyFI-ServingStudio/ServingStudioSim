@@ -1,4 +1,4 @@
-"""Fixed-pattern MNNVL exchange runners (list-native, one spawn per chunk).
+"""Fixed-pattern MNNVL exchange runners (list-native, one spawn per row format).
 
 Times the repo's fixed-pattern exchange kernels (``mnnvl_fixed_exchange``):
 
@@ -18,13 +18,11 @@ Times the repo's fixed-pattern exchange kernels (``mnnvl_fixed_exchange``):
   mapped region (the producer wrote them there) and every rank copies all of
   them out after the ready flags.
 
-One spawn per chunk maps the workspace once, sized for the chunk's largest
-per-rank count, and loops every shape inside it. Every shape is first checked
+One spawn per row format (hidden_size, top_k) maps the workspace once, sized for
+the format's largest per-rank count, and loops every shape inside it. Every shape is first checked
 bit for bit against a Torch reference (the fused quantization against vLLM's
-own NVFP4 quantization), then timed exactly like the MNNVL
-all-to-all runner (``runners/moe/flashinfer_mnnvl_alltoall.py``): N calls
-captured in one CUDA graph, replayed back to back, CUDA-event time per call; the
-slowest rank is kept (as the PyNCCL and MNNVL all-reduce runners do).
+own NVFP4 quantization), then timed as every multi-GPU
+kernel (``_graph.py``).
 """
 
 from __future__ import annotations
@@ -81,7 +79,22 @@ def _run(kwargs_list: list[dict], leg: str) -> list[RunnerResult]:
         if error:
             return all_error(len(kwargs_list), error)
     launcher = TorchMpLauncher(int(kwargs_list[0]["num_gpus"]), backend=_LAUNCH_BACKEND)
-    return run_comm_batch(launcher, partial(_per_rank, leg=leg), kwargs_list)
+    # The workspace is laid out for one row format, so each format gets its own launch.
+    by_format: dict[tuple[int, int], list[int]] = {}
+    for index, spec in enumerate(kwargs_list):
+        by_format.setdefault(_row_format(spec), []).append(index)
+    results: dict[int, RunnerResult] = {}
+    for indices in by_format.values():
+        specs = [kwargs_list[index] for index in indices]
+        results.update(
+            zip(indices, run_comm_batch(launcher, partial(_per_rank, leg=leg), specs), strict=True)
+        )
+    return [results[index] for index in range(len(kwargs_list))]
+
+
+def _row_format(spec: dict) -> tuple[int, int]:
+    """(hidden_size, top_k); rows without expert ids use the workspace's default top_k."""
+    return int(spec["hidden_size"]), int(spec.get("top_k", 8))
 
 
 def spec_error(spec: dict, leg: str) -> str | None:
@@ -116,10 +129,7 @@ def _session(rank: int, world: int, specs: list[dict], bf16_rows: bool):
     except ImportError as exc:
         raise ProfilerNotImplemented(f"fixed exchange needs torch and flashinfer: {exc}") from exc
     max_rows = max(int(t) for spec in specs for t in spec["per_rank_tokens"])
-    hidden = int(specs[0]["hidden_size"])
-    top_k = int(specs[0].get("top_k", 8))
-    if any(int(s["hidden_size"]) != hidden or int(s.get("top_k", top_k)) != top_k for s in specs):
-        raise KernelLaunchFailed("one chunk must share hidden_size and top_k")
+    hidden, top_k = _row_format(specs[0])
     try:
         row = DispatchRow.bf16(hidden) if bf16_rows else None
         exchange = FixedExchange(rank, world, max_rows, hidden, top_k, row=row)
