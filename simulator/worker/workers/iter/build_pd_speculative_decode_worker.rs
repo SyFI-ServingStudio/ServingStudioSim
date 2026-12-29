@@ -1,5 +1,5 @@
 //! Builds the PD decode worker of a speculating model: the flow
-//! `build_speculative_worker` builds, with [`Handoffs`] beside it, so a
+//! `build_speculative_worker` builds, with `Handoffs` beside it, so a
 //! colocated run and a PD decode pool decode alike.
 //!
 //! Each attention DP rank receives on its own comm group, over its own
@@ -14,10 +14,10 @@ use std::sync::Arc;
 
 use common::{PoolId, SharedRequests, WorkerId};
 use contract::SpeculativeUnifiedModel;
-use crate::worker::admission::handoffs::Handoffs;
 use crate::worker::admission::request_steps::LifecycleStages;
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::types::WorkerConfig;
+use crate::worker::workers::iter_build_essentials::{pd_handoffs, pd_rank_cap};
 
 use super::build_speculative_worker::speculative_parts;
 use super::speculative_worker::PdSpeculativeDecodeWorker;
@@ -54,62 +54,20 @@ pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
         &cluster,
         LifecycleStages::PD,
     );
+    let mut flow = parts.flow;
+    let rank_cap = pd_rank_cap(&config, flow.verifies_per_step(), flow.max_running_requests);
+    flow.max_running_requests = Some(rank_cap);
     let handoffs = pd_handoffs(
         id,
         pool_tag,
         &config,
         cluster,
-        parts.flow.kv_store.num_partitions() as u16,
+        flow.kv_store.num_partitions() as u16,
         parts.allocation_base,
         parts.num_attn_shards,
-        parts.flow.verifies_per_step(),
-        parts.flow.max_running_requests,
+        rank_cap,
     );
-    PdSpeculativeDecodeWorker {
-        flow: parts.flow,
-        handoffs,
-    }
-}
-
-/// The receiving side of a PD decode worker whose first GPU is
-/// `allocation_base`: one comm group per attention DP rank, and the bounds and
-/// queue `config` sets on what the ranks take in.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn pd_handoffs(
-    id: WorkerId,
-    pool_tag: &'static str,
-    config: &WorkerConfig,
-    cluster: SharedGpuCluster,
-    ranks: u16,
-    allocation_base: u16,
-    num_attn_shards: u16,
-    decodes_per_step: u32,
-    max_running_requests: Option<u32>,
-) -> Handoffs {
-    let receive_group_ids = (0..ranks)
-        .map(|rank| {
-            cluster.borrow_mut().register_comm_group(
-                allocation_base + rank * num_attn_shards,
-                num_attn_shards,
-                pool_tag,
-                id.0,
-            )
-        })
-        .collect();
-    // A rank takes in no more than it runs: every resident decode is in every
-    // step, so one past the step's token budget would exceed it.
-    let rank_cap = [config.pd_decode_rank_cap, max_running_requests]
-        .into_iter()
-        .flatten()
-        .fold(decodes_per_step, u32::min);
-    let handoffs = Handoffs::new(cluster, receive_group_ids)
-        .with_rank_cap(rank_cap)
-        .with_handoff_queue(config.pd_handoff_queue);
-    if config.pd_writeback {
-        handoffs.with_writeback()
-    } else {
-        handoffs
-    }
+    PdSpeculativeDecodeWorker { flow, handoffs }
 }
 
 #[cfg(test)]
@@ -119,7 +77,7 @@ mod tests {
 
     use super::*;
     use common::{AcceptanceProfile, DecodingStrategy, RequestId, Time};
-    use crate::test_helpers::{prefilled_store, FakeSpeculativeModel};
+    use crate::test_helpers::{reset_to_unprefilled, prefilled_store, FakeSpeculativeModel};
     use crate::worker::admission::HandoffQueue;
     use crate::worker::config::DpPlacement;
     use crate::worker::gpu_cluster::{CostSource, GpuCluster};
@@ -406,5 +364,40 @@ mod tests {
         }
         let free = run_with(None, 256);
         assert!(pulled_at(&free, 4) < completed_at(&free, 0));
+    }
+
+    /// Catches a local prefill that takes the place of a request still pulling:
+    /// once the pull lands, both would verify in one step.
+    #[test]
+    fn a_pull_in_flight_holds_its_place_against_a_local_prefill() {
+        let cluster = slow_cluster();
+        // 0 and 1 fill the two ranks with 80 ms pulls; 2 arrives unprefilled.
+        let store = handed_off(&[(0, 8_000, 5), (1, 8_000, 5), (2, 10, 5)]);
+        reset_to_unprefilled(&store, RequestId(2));
+        let mut worker = build(
+            Rc::clone(&store),
+            WorkerConfig {
+                max_batch_tokens: Some(DRAFT_TOKENS + 1),
+                ..config(DpPlacement::RoundRobin, 1_000_000)
+            },
+            &cluster,
+        );
+        for req in 0..2 {
+            let sender = send_group(&cluster);
+            worker.enqueue(handoff(req, sender, 8_000));
+        }
+        let mut log = Vec::new();
+        run(&mut worker, 0.0, 10.0, &mut log);
+        worker.enqueue(PdDecodeMsg::Request(RequestId(2)));
+        run(&mut worker, 10.0, 70.0, &mut log);
+        let prefilled = |store: &SharedRequests| {
+            store.borrow()[RequestId(2)]
+                .progress
+                .prefill_tokens_processed
+        };
+        assert_eq!(prefilled(&store), 0, "both ranks are full of pulls");
+        run(&mut worker, 70.0, 400.0, &mut log);
+        assert!(store.borrow()[RequestId(2)].lifecycle.completed);
+        assert!(completed_at(&log, 2) > completed_at(&log, 0).min(completed_at(&log, 1)));
     }
 }

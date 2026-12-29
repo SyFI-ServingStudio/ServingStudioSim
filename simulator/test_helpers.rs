@@ -309,3 +309,12 @@ pub(crate) fn prefilled_store(reqs: &[(u32, u32, u32)]) -> SharedRequests {
     }
     store
 }
+
+/// Undo `prefilled_store` for one request: it arrives with nothing computed.
+pub(crate) fn reset_to_unprefilled(store: &SharedRequests, request: RequestId) {
+    let rec = &mut store.borrow_mut()[request];
+    rec.progress.prefill_tokens_processed = 0;
+    rec.progress.output_tokens_emitted = 0;
+    rec.telemetry.first_output_time = None;
+    rec.telemetry.last_output_time = None;
+}

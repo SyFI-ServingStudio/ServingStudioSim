@@ -10,9 +10,9 @@ use contract::IterwiseUnifiedModel;
 use crate::worker::admission::request_steps::LifecycleStages;
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::types::WorkerConfig;
+use crate::worker::workers::iter_build_essentials::{pd_handoffs, pd_rank_cap};
 
 use super::build_chunked_prefill_worker::chunked_prefill_parts;
-use super::build_pd_speculative_decode_worker::pd_handoffs;
 use super::chunked_prefill_worker::PdDecodeWorker;
 
 #[allow(clippy::too_many_arguments)]
@@ -43,28 +43,31 @@ pub(crate) fn build_pd_decode_worker<M: IterwiseUnifiedModel>(
         &cluster,
         LifecycleStages::PD,
     );
+    let mut engine = parts.engine;
+    // One token per decode.
+    let rank_cap = pd_rank_cap(
+        &config,
+        engine.prompts.max_batch_tokens,
+        engine.prompts.max_running_requests,
+    );
+    engine.prompts.max_running_requests = Some(rank_cap);
     let handoffs = pd_handoffs(
         id,
         pool_tag,
         &config,
         cluster,
-        parts.engine.kv_store.num_partitions() as u16,
+        engine.kv_store.num_partitions() as u16,
         parts.allocation_base,
         parts.num_attn_shards,
-        // One token per decode.
-        parts.engine.prompts.max_batch_tokens,
-        parts.engine.prompts.max_running_requests,
+        rank_cap,
     );
-    PdDecodeWorker {
-        engine: parts.engine,
-        handoffs,
-    }
+    PdDecodeWorker { engine, handoffs }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_helpers::{prefilled_store, FakeModel};
+    use crate::test_helpers::{prefilled_store, reset_to_unprefilled, FakeModel};
     use crate::worker::{CostSource, GpuCluster, IterWorker, PdDecodeEvent, PdDecodeMsg};
     use common::{RequestId, Time};
     use std::cell::RefCell;
@@ -112,5 +115,55 @@ mod tests {
         );
         let first_done = position(&|e| matches!(e, PdDecodeEvent::RequestComplete { .. }));
         assert!(first_done < third_pulled);
+    }
+
+    /// Catches a local prefill that takes the place of a request still pulling:
+    /// once the pull lands, the rank would decode more than its cap.
+    #[test]
+    fn a_pull_in_flight_holds_its_place_against_a_local_prefill() {
+        // 100 bytes per ms: request 0's pull takes 100 ms.
+        let cluster = Rc::new(RefCell::new(GpuCluster::new(CostSource::analytic(1e-4))));
+        let store = prefilled_store(&[(0, 10_000, 5), (1, 10, 5)]);
+        reset_to_unprefilled(&store, RequestId(1));
+        let mut worker = build_pd_decode_worker(
+            WorkerId(0),
+            "decode",
+            Arc::new(FakeModel::for_ms(1.0)),
+            Rc::clone(&store),
+            WorkerConfig {
+                pd_decode_rank_cap: Some(1),
+                max_batch_tokens: Some(256),
+                ..WorkerConfig::default()
+            },
+            None,
+            PoolId(1),
+            "test-gpu",
+            Rc::clone(&cluster),
+        );
+        let sender = cluster
+            .borrow_mut()
+            .register_comm_group(1_000, 1, "prefill", 9);
+        worker.enqueue(PdDecodeMsg::Handoff {
+            req: RequestId(0),
+            source: [(sender, 10_000)].into(),
+            tokens: 10_000,
+            prefill_worker: WorkerId(9),
+        });
+        let mut events = Vec::new();
+        worker.tick(Time::ZERO, &mut events);
+        worker.enqueue(PdDecodeMsg::Request(RequestId(1)));
+        for step in 1..90 {
+            worker.tick(Time::from_ms(f64::from(step)), &mut events);
+        }
+        let prefilled = |store: &common::SharedRequests| {
+            store.borrow()[RequestId(1)]
+                .progress
+                .prefill_tokens_processed
+        };
+        assert_eq!(prefilled(&store), 0, "the pull holds the only place");
+        for step in 90..200 {
+            worker.tick(Time::from_ms(f64::from(step)), &mut events);
+        }
+        assert!(store.borrow()[RequestId(1)].lifecycle.completed);
     }
 }

@@ -19,6 +19,7 @@ use crate::log::PrefixCacheLogger;
 use kernel::{CostManifest, CostManifestDoc};
 use crate::worker::admission::bounded_future::BoundedFuture;
 use crate::worker::admission::fresh_reads::FreshReads;
+use crate::worker::admission::handoffs::Handoffs;
 use crate::worker::admission::placement::SessionPlacement;
 use crate::worker::admission::request_steps::RankPrompts;
 use crate::worker::admission::{
@@ -365,6 +366,54 @@ pub(super) fn prepare_iter_build_essentials(
         sampler,
         cost,
         tiers_reports,
+    }
+}
+
+/// The most requests a PD decode rank decodes, pulls or prefills again at once:
+/// every one of them is in every step once it decodes, so no more than one
+/// step's token budget holds (`decodes_per_step`).
+pub(super) fn pd_rank_cap(
+    config: &WorkerConfig,
+    decodes_per_step: u32,
+    max_running_requests: Option<u32>,
+) -> u32 {
+    [config.pd_decode_rank_cap, max_running_requests]
+        .into_iter()
+        .flatten()
+        .fold(decodes_per_step, u32::min)
+}
+
+/// The receiving side of a PD decode worker whose first GPU is
+/// `allocation_base`: one comm group per attention DP rank, and the queue
+/// `config` sets.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pd_handoffs(
+    id: WorkerId,
+    pool_tag: &'static str,
+    config: &WorkerConfig,
+    cluster: SharedGpuCluster,
+    ranks: u16,
+    allocation_base: u16,
+    num_attn_shards: u16,
+    rank_cap: u32,
+) -> Handoffs {
+    let receive_group_ids = (0..ranks)
+        .map(|rank| {
+            cluster.borrow_mut().register_comm_group(
+                allocation_base + rank * num_attn_shards,
+                num_attn_shards,
+                pool_tag,
+                id.0,
+            )
+        })
+        .collect();
+    let handoffs = Handoffs::new(cluster, receive_group_ids)
+        .with_rank_cap(rank_cap)
+        .with_handoff_queue(config.pd_handoff_queue);
+    if config.pd_writeback {
+        handoffs.with_writeback()
+    } else {
+        handoffs
     }
 }
 

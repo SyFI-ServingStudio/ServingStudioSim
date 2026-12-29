@@ -130,6 +130,11 @@ fn build_pd(
         "pd: a prefill pipeline hands its requests to the decode pool; external_decode \
          models a decode outside the simulation"
     );
+    ensure!(
+        prefill_wc.back_batching.is_none(),
+        "pd: a prefill pipeline hands each request off at its prompt's exit, which \
+         back batching defers"
+    );
     prefill_wc.pd_handoff = Some(pd_release.unwrap_or_default());
     prefill_wc.pd_writeback = writeback;
     prefill_wc.pd_writeback_payload = writeback_payload.unwrap_or_default();
@@ -184,6 +189,14 @@ fn build_pd(
         // The stages' host-tier bytes follow the prefill config's tier options.
         super::pp::build_pipeline(&pg.arch, &pg.gpu, MODEL_NAME, bridge, &prefill_wc)?
     };
+    if let Some((PdEarlyHandoff::AfterStage(stage), _)) = early {
+        let depth = pipeline.layout.depth;
+        ensure!(
+            stage < depth.saturating_sub(1),
+            "pd: pd_early_handoff after-stage:{stage} must name a stage before the \
+             pipeline's last (depth {depth})"
+        );
+    }
     let pools = Pools {
         cfg,
         pg,
@@ -354,14 +367,6 @@ impl Pools<'_> {
             network,
         );
         if let Some((trigger, select)) = early {
-            if let PdEarlyHandoff::AfterStage(stage) = trigger {
-                ensure!(
-                    stage + 1 < layout.depth,
-                    "pd: pd_early_handoff after-stage:{stage} must name a stage before the \
-                     pipeline's last (depth {})",
-                    layout.depth
-                );
-            }
             flow = flow.with_early_handoff(trigger, select);
         }
         // Stage activations and KV pulls both go to `raw/gpu_cluster.parquet`.

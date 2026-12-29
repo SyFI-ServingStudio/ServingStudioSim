@@ -215,10 +215,9 @@ impl<M: SpeculativeUnifiedModel> SpeculativeFlow<M> {
                 .verifies_per_step()
                 .saturating_sub(decoding)
                 .saturating_sub(will_verify),
-            running: self.max_running_requests.map(|most| {
-                most.saturating_sub(decoding)
-                    .saturating_sub(started.len() as u32)
-            }),
+            running: self
+                .max_running_requests
+                .map(|most| most.saturating_sub(self.kv_store.status_active(rank))),
         }
     }
 
