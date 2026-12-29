@@ -1,10 +1,9 @@
-"""Measure one fixed-count NCCL operation per cold-cache CUDA graph replay."""
+"""Fixed-count NCCL operations, checked byte for byte and timed by ``_graph``."""
 
 from __future__ import annotations
 
-import math
-
 from profiling.runners.comm._batch import all_error, run_comm_batch
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
 
 
@@ -28,7 +27,7 @@ def _block(torch, count, source, destination):
     return torch.randint(0, 256, (count,), device="cuda", dtype=torch.uint8, generator=generator)
 
 
-def _measure(torch, dist, rank, world, spec, flush, first_rank=0):
+def _measure(torch, dist, rank, world, spec, first_rank=0):
     count = int(spec["bytes_per_peer"])
     operation = spec["operation"]
     if operation == "all_to_all":
@@ -49,7 +48,7 @@ def _measure(torch, dist, rank, world, spec, flush, first_rank=0):
         if not torch.equal(received, _block(torch, count, first_rank + peer, destination)):
             raise ValueError(f"rank {rank} received a wrong block from {peer}: {spec}")
 
-    ms = cold_collective_ms(torch, dist, run, flush)
+    ms = collective_time_ms(torch, run)
     if operation == "broadcast":
         logical_bytes = wire_bytes = count
     else:
@@ -58,48 +57,9 @@ def _measure(torch, dist, rank, world, spec, flush, first_rank=0):
     return dict(time_ms=ms, algbw_gbps=logical_bytes / ms / 1e6, busbw_gbps=wire_bytes / ms / 1e6)
 
 
-def cold_collective_ms(torch, dist, run, flush):
-    # External event nodes survive capture and exclude both host launch latency
-    # and the eviction kernel. The synchronous dist call joins its NCCL stream.
-    start = torch.cuda.Event(enable_timing=True, external=True)
-    end = torch.cuda.Event(enable_timing=True, external=True)
-    graph = torch.cuda.CUDAGraph()
-    fence = torch.ones(1, device="cuda", dtype=torch.int32)
-    dist.all_reduce(fence)  # Initialize the NCCL stream before capture.
-    world = dist.get_world_size()
-    if fence.item() != world:
-        raise ValueError("CUDA rank fence did not see the whole group")
-    joined = torch.zeros_like(fence)
-    dist.barrier()
-    with torch.cuda.graph(graph):
-        flush.add_(1)
-        # Align the ranks after eviction so its cross-rank skew is outside timing.
-        fence.fill_(1)
-        dist.all_reduce(fence)
-        start.record()
-        run()
-        end.record()
-        joined.add_(fence)
-
-    samples = []
-    for _ in range(13):
-        graph.replay()
-        torch.cuda.current_stream().synchronize()
-        samples.append(start.elapsed_time(end))
-    if joined.item() != world * len(samples) or not all(math.isfinite(s) and s > 0 for s in samples):
-        raise ValueError(f"invalid captured rank fence or local CUDA event interval: {samples}")
-    times = torch.tensor(samples[2:], device="cuda", dtype=torch.float64)
-    dist.all_reduce(times, op=dist.ReduceOp.MAX)
-    return times.median().item()
-
-
-def _per_rank(*, rank, world_size, specs, warmup, rep):
+def _per_rank(*, rank, world_size, specs):
     import torch
     import torch.distributed as dist
 
-    from profiling.profilers.cupti_kernel_profiler import default_l2_flush_bytes
-
-    size = max(256 << 20, default_l2_flush_bytes(rank))
-    flush = torch.randint(0, 256, (size,), device="cuda", dtype=torch.uint8)
-    results = [_measure(torch, dist, rank, world_size, spec, flush) for spec in specs]
+    results = [_measure(torch, dist, rank, world_size, spec) for spec in specs]
     return results if rank == 0 else None

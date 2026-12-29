@@ -27,14 +27,9 @@ from collections.abc import Callable
 from profiling.runners.comm._launcher import MultiGpuLauncher
 from profiling.runners.metrics import CommMetrics, RunnerResult
 
-# A per-rank batch fn: ``(*, rank, world_size, specs, warmup, rep) -> list[dict] | None``.
+# A per-rank batch fn: ``(*, rank, world_size, specs) -> list[dict] | None``.
 # Rank 0 returns one timing dict per spec (in order); other ranks return None.
 PerRankBatchFn = Callable[..., "list[dict] | None"]
-
-# Framework loop counts. Not part of the coerced spec kwargs (``args_to_spec``
-# emits only schema fields), so they're supplied here uniformly for every size.
-_WARMUP = 50
-_REP = 100
 
 
 def run_comm_batch(
@@ -49,9 +44,7 @@ def run_comm_batch(
     if not kwargs_list:
         return []
     try:
-        payloads = launcher.run(
-            per_rank_batch_fn, specs=kwargs_list, warmup=_WARMUP, rep=_REP
-        )
+        payloads = launcher.run(per_rank_batch_fn, specs=kwargs_list)
     except Exception as exc:  # noqa: BLE001 — the whole rank group tore down; fail the chunk
         return all_error(len(kwargs_list), str(exc))
     if payloads is None or len(payloads) != len(kwargs_list):

@@ -15,6 +15,7 @@ from profiling.db.registry import (
     register,
 )
 from profiling.db.work import KernelWork
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND = "moe_ep_quantize_and_all_gather"
 
@@ -57,10 +58,9 @@ DOC = KernelDoc(
     ),
     default_metric="time_ms",
     method=(
-        "N calls captured in one CUDA graph and replayed 20 times after 20 warm-up "
-        "calls; CUDA-event time per call; the slowest rank is kept. Every shape is "
-        "first checked bit for bit against vLLM's own NVFP4 quantization "
-        "(moe_kernel_quantize_input) of the same inputs."
+        "Every shape is first checked bit for bit against vLLM's own NVFP4 quantization "
+        "(moe_kernel_quantize_input) of the same inputs. "
+        + COLLECTIVE_METHOD
     ),
     caveats=(
         "The scales are produced in the linear layout; the swizzle the grouped GEMM "

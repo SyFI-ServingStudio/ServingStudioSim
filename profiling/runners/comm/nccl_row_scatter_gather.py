@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from profiling.kernels.row_scatter_gather import spec_error
 from profiling.runners.comm._batch import all_error, run_comm_batch
-from profiling.runners.comm._graph import graph_time_ms
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
@@ -76,10 +76,8 @@ def _per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
-    del world_size, warmup, rep
+    del world_size
     try:
         import torch
         import torch.distributed as dist
@@ -128,7 +126,7 @@ def _per_rank_batch(
 
             moved = total * hidden * 2
             run_once = (lambda ops=ops: _call(dist, ops)) if ops else None
-            time_ms = graph_time_ms(torch, run_once, moved)
+            time_ms = collective_time_ms(torch, run_once)
             del ops, root_buf, own_buf
             torch.cuda.empty_cache()
 

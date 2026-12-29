@@ -7,7 +7,14 @@ from dataclasses import dataclass
 from profiling.db.args import KernelArgs
 from profiling.db.doc import BackendDoc, KernelDoc, arg
 from profiling.db.outlier import BatchOutlierPolicy
-from profiling.db.registry import BackendSupport, KernelProfilerSpec, MetricFamily, RunnerRef, register
+from profiling.db.registry import (
+    BackendSupport,
+    KernelProfilerSpec,
+    MetricFamily,
+    RunnerRef,
+    register,
+)
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND = "fixed_collective"
 
@@ -33,9 +40,8 @@ DOC = KernelDoc(
         "busbw = bytes_per_peer / time for a broadcast",
     ),
     method=(
-        "Check all output bytes against independently generated source blocks. Capture one "
-        "NCCL operation in a CUDA graph. Each replay displaces at least 256 MiB from L2 "
-        "before the start event. Take the median of the slowest-rank time per replay."
+        "All output bytes are first checked against independently generated source blocks. "
+        + COLLECTIVE_METHOD
     ),
     default_metric="time_ms",
     caveats=("All ranks send the same block size. Padding contributes to the payload.",),

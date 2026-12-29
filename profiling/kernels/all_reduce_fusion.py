@@ -24,6 +24,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
 from profiling.runners.comm._multinode import local_rank_count
 
 KIND: str = "all_reduce_fusion"
@@ -68,18 +69,12 @@ DOC = KernelDoc(
     ),
     default_metric="busbw_gbps",
     method=(
-        "Wall-clock time of CUDA graph replays, since vLLM runs this collective"
-        " inside a graph. After 50 direct calls and 50 more all-reduces in "
-        "graph replays, the timed replays run from a barrier to a device "
-        "synchronize, and the slowest rank's mean per all-reduce is kept. "
-        "flashinfer_trtllm puts one all-reduce in each graph and times 100; "
-        "flashinfer_mnnvl puts ten in each graph and times 1000, after checking"
-        " one output against the FP32 sum of every rank's input."
+        "flashinfer_mnnvl first checks one output against the FP32 sum of every rank's input. "
+        + COLLECTIVE_METHOD
     ),
     caveats=(
         "PDL is on, and completion is signaled at kernel end only above 16 "
         "tokens, as vLLM launches it.",
-        "Host time around graph replays includes the replay launch cost, not only kernel time.",
         "The fabric argument labels the row; the run uses whatever links "
         "connect the reserved GPUs.",
         "flashinfer_mnnvl is measured only where vLLM routes to it: fabric "
