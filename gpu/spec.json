@@ -314,6 +314,7 @@
       "vendor": "NVIDIA",
       "architecture": "Blackwell",
       "compute_capability": "10.0",
+      "sm_count": 152,
       "year": 2024,
       "mem_size_gb": 186,
       "mem_type": "HBM3e",
@@ -329,7 +330,7 @@
       "interconnect_bandwidth_gbps": 1800,
       "nvl_domain_size": 72,
       "dollar_per_hour": 17.85,
-      "notes": "One Blackwell GPU of a GB200 superchip (what nvidia-smi and torch call 'NVIDIA GB200'), per GPU: half of the GB200-Superchip datasheet row (NVIDIA GB200 NVL72 page: superchip 20 PF FP8 sparse, 10 PF FP16/BF16 sparse, NVFP4 20 PF dense, 372 GB HBM3E at 16 TB/s, NVLink 3.6 TB/s). Dense tensor peaks. fp32 halves the superchip row. dollar_per_hour is the superchip row's per-GPU rate. tdp_watts is the per-GPU board-level share, an estimate."
+      "notes": "One Blackwell GPU of a GB200 superchip (what nvidia-smi and torch call 'NVIDIA GB200'), per GPU: half of the GB200-Superchip datasheet row (NVIDIA GB200 NVL72 page: superchip 20 PF FP8 sparse, 10 PF FP16/BF16 sparse, NVFP4 20 PF dense, 372 GB HBM3E at 16 TB/s, NVLink 3.6 TB/s). Dense tensor peaks. fp32 halves the superchip row. dollar_per_hour is the superchip row's per-GPU rate. tdp_watts is the per-GPU board-level share, an estimate. sm_count is read from the measured one-row-per-SM waves of dsa_persistent_topk_decode (NVIDIA GB200, next_n 8, 131072 keys): no step from 1016 to 1064 rows (7 waves, so at least 152 SMs) and a step between 736 and 768 (5 to 6 waves, so fewer than 154)."
     },
     {
       "name": "H800-SXM5-80GB",
