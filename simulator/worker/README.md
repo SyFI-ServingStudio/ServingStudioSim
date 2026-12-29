@@ -545,14 +545,14 @@ pipeline head) take the same scheduling options, all off by default (vLLM):
   queued request's tier context at risk from the overdue misses' compute tokens
   (`KvCacheStore::tier_sessions_at_risk`); without tiers it never splits.
 
-On the pipeline head and on each `chunked_prefill` rank with host tiers (one
+On the pipeline head and on each `chunked_prefill` or `speculative` rank with host tiers (one
 shared lifecycle, `FreshReads` in `admission/fresh_reads.rs`), a fresh request whose context a tier
 holds beyond HBM goes pending -> reading -> landed -> started; landed requests
 are offered first. `prefix_tier_max_read_wait_ms` with
 `prefix_tier_read_wait_policy` (`ReadWait`, `admission/read_wait.rs`) passes
 over or stops at a request whose read would wait too long for its channel. The
-shell wakes at each landing (`KvCacheStore::next_tier_landing`;
-`IterAdmission::next_read_landing` when every queued request is reading). A
+worker wakes at each landing (`KvCacheStore::next_tier_landing`; when every
+queued request is reading, only then). A
 `chunked_prefill` rank with tiers or `external_decode` keeps sessions sticky:
 the rank retaining the session in HBM, else the session's last rank, else load. With
 staged loading, `start_staged_reads` runs at the start of each fresh pass
