@@ -3,12 +3,14 @@
 
 use common::{RequestId, SessionInput, Time};
 use ledger::kv_accounting::KvAccounting;
-use ledger::{Arrival, Batch, Blocked, Draft, Ledger, Progress, RankView, Reserve, StepPlan};
+use ledger::{
+    Arrival, Batch, Blocked, Draft, Ledger, Order, Progress, RankView, Reserve, StepPlan,
+};
 
 use crate::worker::cache::least_recent;
 use crate::worker::schedule::{
     coalesce, fewest_outputs, mixed, newest, prefill_first, run_fresh, BoundedFuture, Budget, Fifo,
-    LongestPrefix, Order, QueueTime, Rules, Schedule, ShortestWithDeadline, Victim, WholeOutput,
+    LongestPrefix, QueueTime, Rules, Schedule, ShortestWithDeadline, Victim, WholeOutput,
 };
 
 const NO_LIMIT: u64 = u64::MAX;
@@ -22,9 +24,8 @@ struct Bench {
     now: Time,
 }
 
-fn rules(order: impl Order + 'static, victim: Victim) -> Rules {
+fn rules(victim: Victim) -> Rules {
     Rules {
-        order: Box::new(order),
         budget: Budget { cut_every: None },
         victim,
     }
@@ -34,12 +35,36 @@ impl Bench {
     fn new(ranks: usize, capacity: u64, rows: u32, schedule: Schedule) -> Self {
         let accounting = KvAccounting::tokens_for_test(capacity);
         Self {
-            ledger: Ledger::new(ranks, rows, accounting, NO_LIMIT, least_recent),
+            ledger: Ledger::new(
+                ranks,
+                rows,
+                accounting,
+                Box::new(Fifo),
+                NO_LIMIT,
+                least_recent,
+            ),
             reserve: Box::new(WholeOutput),
-            rules: rules(Fifo, newest),
+            rules: rules(newest),
             schedule,
             now: Time::ZERO,
         }
+    }
+
+    /// Before anything arrives: wait in this order.
+    fn ordered(mut self, order: impl Order + 'static) -> Self {
+        let rank = self.ledger.ranks().next().unwrap();
+        let (capacity, rows) = (rank.capacity_units(), rank.rows_per_rank());
+        let ranks = self.ledger.ranks().count();
+        let accounting = KvAccounting::tokens_for_test(capacity);
+        self.ledger = Ledger::new(
+            ranks,
+            rows,
+            accounting,
+            Box::new(order),
+            NO_LIMIT,
+            least_recent,
+        );
+        self
     }
 
     /// SGLang's reservation, counting at most 4 output tokens.
@@ -148,8 +173,9 @@ fn prefill_first_lets_each_rank_choose() {
 /// would then not decode, and the retraction would have been for nothing.
 #[test]
 fn prefill_first_decodes_in_the_step_that_retracts() {
-    let mut bench = Bench::new(1, 31, 100, prefill_first).bounded();
-    bench.rules.order = Box::new(QueueTime);
+    let mut bench = Bench::new(1, 31, 100, prefill_first)
+        .ordered(QueueTime)
+        .bounded();
     // The longer one gives way, after it has already joined the step.
     bench.arrive(0, 0, 11, 20);
     bench.arrive(1, 0, 9, 20);
@@ -186,9 +212,9 @@ fn decode_rows_stay_within_the_budget() {
 
 #[test]
 fn a_deadline_overrides_the_shortest_prompt() {
-    let mut bench = Bench::new(1, 10_000, 1_000, mixed);
     let max_wait = Time::from_ms_u64(5);
-    bench.rules = rules(ShortestWithDeadline { max_wait }, newest);
+    let order = ShortestWithDeadline { max_wait };
+    let mut bench = Bench::new(1, 10_000, 1_000, mixed).ordered(order);
     for (id, at, prompt) in [(0, 0, 100), (1, 6, 10), (2, 7, 1)] {
         bench.now = Time::from_ms_u64(at);
         bench.arrive(id, 0, prompt, 1);
@@ -200,7 +226,7 @@ fn a_deadline_overrides_the_shortest_prompt() {
 /// A prefix can grow while a request waits, so the order reads it anew.
 #[test]
 fn longest_prefix_sees_a_prefix_that_grew() {
-    let mut bench = Bench::new(1, 10_000, 1_000, mixed);
+    let mut bench = Bench::new(1, 10_000, 1_000, mixed).ordered(LongestPrefix);
     bench.arrive_with(0, Some(0), 60, 4, session(7, 0));
     bench.arrive_with(1, Some(0), 90, 6, session(8, 0));
     while bench.ledger.active() + bench.ledger.waiting() > 0 {
@@ -208,7 +234,6 @@ fn longest_prefix_sees_a_prefix_that_grew() {
     }
     bench.arrive_with(2, Some(0), 5, 1, session(7, 300));
     bench.arrive_with(3, Some(0), 5, 1, session(8, 300));
-    bench.rules.order = Box::new(LongestPrefix);
     let first = |bench: &Bench| bench.plan().prefill[0].request.0;
     assert_eq!(first(&bench), 3);
     // Session 7 runs once more and leaves 127 tokens, against 95.
@@ -241,7 +266,7 @@ fn a_start_counts_the_starts_before_it() {
 /// Request and rank chosen together, for the smallest batch on the fullest
 /// rank: no shared code needs to know that such a schedule exists.
 fn even_ranks(draft: &mut Draft, _rules: &Rules) {
-    let mut open: Vec<_> = draft.unplaced().to_vec();
+    let mut open: Vec<_> = draft.unplaced().collect();
     loop {
         let rows = |draft: &Draft, rank| draft.rows_per_rank() - draft.rows_left(rank);
         let mut pairs: Vec<_> = open
@@ -346,12 +371,11 @@ fn retracting_a_request_of_this_step_decides_the_step_again() {
 /// A's start drops B's prefix, so C now has the longer one.
 #[test]
 fn longest_prefix_sees_what_this_step_evicted() {
-    let mut bench = Bench::new(1, 100, 1_000, mixed);
+    let mut bench = Bench::new(1, 100, 1_000, mixed).ordered(LongestPrefix);
     for (id, prompt) in [(1, 30), (2, 20)] {
         bench.arrive_with(id, Some(0), prompt, 1, session(id, 0));
         bench.step();
     }
-    bench.rules.order = Box::new(LongestPrefix);
     let pinned = SessionInput::PinnedPrefix { prefix_tokens: 40 };
     bench.arrive_with(10, Some(0), 14, 1, pinned);
     bench.arrive_with(11, Some(0), 1, 1, session(1, 30));

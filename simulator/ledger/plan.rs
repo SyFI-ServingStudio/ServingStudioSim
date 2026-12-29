@@ -32,6 +32,8 @@ pub struct DecodeRow {
     pub rank: Rank,
     /// Context tokens already in KV.
     pub context: u32,
+    /// Units its context will hold with this row.
+    pub(crate) held: u64,
 }
 
 /// A retained prefix dropped for room.

@@ -2,7 +2,7 @@
 
 use common::{RequestId, SessionInput, Time};
 
-use crate::{Draft, Rank};
+use crate::{Draft, Key, Rank};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
@@ -37,8 +37,8 @@ pub(crate) struct Request {
     pub(crate) recomputed_output: u32,
     /// Part of a batch that has not settled.
     pub(crate) in_flight: bool,
-    /// Place in its rank's waiting set.
-    pub(crate) waiting_slot: usize,
+    /// Its best key in the queue it waits in.
+    pub(crate) queued_by: Key,
     /// Of the cache entry it took: when it was first stored, and its hits.
     pub(crate) taken_entry: Option<(u64, u64)>,
     // While decoding: context in KV, and the units that context holds.
@@ -58,21 +58,15 @@ impl Request {
     }
 }
 
-/// What a policy may know of a request on one rank. The remaining output
-/// length is deliberately absent: an engine does not know it.
+/// What a policy may know of a request that stays the same while it waits.
+/// The remaining output length is deliberately absent: an engine does not
+/// know it.
 #[derive(Clone, Copy)]
-pub struct ReqView<'a> {
-    pub(crate) draft: &'a Draft<'a>,
+pub struct Facts<'a> {
     pub(crate) request: &'a Request,
-    pub(crate) id: RequestId,
-    pub(crate) rank: Rank,
 }
 
-impl ReqView<'_> {
-    pub fn id(&self) -> RequestId {
-        self.id
-    }
-
+impl Facts<'_> {
     pub fn arrived(&self) -> Time {
         self.request.arrived
     }
@@ -108,6 +102,40 @@ impl ReqView<'_> {
 
     pub fn emitted(&self) -> u32 {
         self.request.emitted
+    }
+
+    /// Context tokens when its prompt is done.
+    pub fn prompt_end(&self) -> u32 {
+        self.request.prompt_end()
+    }
+
+    /// The most context tokens it could ever find in memory.
+    pub fn most_cached(&self) -> u32 {
+        let declared = self.request.session.declared_prefix_tokens();
+        declared.min(self.request.prompt_end() - 1)
+    }
+}
+
+/// [`Facts`], and how the request stands on one rank now.
+#[derive(Clone, Copy)]
+pub struct ReqView<'a> {
+    pub(crate) facts: Facts<'a>,
+    pub(crate) draft: &'a Draft<'a>,
+    pub(crate) id: RequestId,
+    pub(crate) rank: Rank,
+}
+
+impl<'a> std::ops::Deref for ReqView<'a> {
+    type Target = Facts<'a>;
+
+    fn deref(&self) -> &Facts<'a> {
+        &self.facts
+    }
+}
+
+impl ReqView<'_> {
+    pub fn id(&self) -> RequestId {
+        self.id
     }
 
     /// Context tokens it would not compute if it ran on this rank now.

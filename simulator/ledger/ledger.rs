@@ -1,15 +1,17 @@
 //! The ledger itself: arrivals, commits and settlements.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use common::{IdMap, RequestId, SessionInput, Time};
 
 use crate::draft::{Draft, RankDraft};
 use crate::kv_accounting::KvAccounting;
-use crate::plan::{Batch, StepPlan};
+use crate::plan::{Batch, DecodeRow, StepPlan};
 use crate::prefix::{PrefixCache, Score};
+use crate::queue::{Order, Queue};
 use crate::rank::{RankState, RankView, Reserve};
-use crate::request::{Phase, Request};
+use crate::request::{Facts, Phase, Request};
 use crate::Rank;
 
 /// A request as it enters a worker.
@@ -44,7 +46,8 @@ pub struct Ledger {
     pub(crate) rows_per_rank: u32,
     pub(crate) requests: IdMap<RequestId, Request>,
     pub(crate) ranks: Vec<RankState>,
-    pub(crate) unplaced: Vec<RequestId>,
+    pub(crate) order: Box<dyn Order>,
+    pub(crate) unplaced: Queue,
     pub(crate) revision: u64,
     next_seq: u64,
     no_draft: RankDraft,
@@ -57,6 +60,7 @@ impl Ledger {
         ranks: usize,
         rows_per_rank: u32,
         accounting: Arc<KvAccounting>,
+        order: Box<dyn Order>,
         cache_units: u64,
         evict_first: Score,
     ) -> Self {
@@ -68,7 +72,8 @@ impl Ledger {
             ranks: (0..ranks)
                 .map(|_| RankState::new(PrefixCache::new(cache_units, evict_first)))
                 .collect(),
-            unplaced: Vec::new(),
+            order,
+            unplaced: Queue::default(),
             revision: 0,
             next_seq: 0,
             no_draft: RankDraft::default(),
@@ -135,7 +140,7 @@ impl Ledger {
             emitted: 0,
             recomputed_output: 0,
             in_flight: false,
-            waiting_slot: 0,
+            queued_by: (0, 0, 0),
             taken_entry: None,
             context: 0,
             held: 0,
@@ -177,6 +182,8 @@ impl Ledger {
         for &id in &plan.retract {
             let rank = self.retract(id);
             decided[rank].retracted.push(id);
+            // They have left already.
+            decided[rank].future = self.ranks[rank].future.clone().into();
         }
         for evicted in &plan.evict {
             let removed = self.ranks[evicted.rank].cache.remove(evicted.session);
@@ -214,15 +221,18 @@ impl Ledger {
         let mut progress = Vec::with_capacity(batch.decode.len() + batch.prefill.len());
         for rank in 0..self.ranks.len() {
             let first = progress.len();
-            let mut advanced = 0;
-            for row in batch.decode.iter().filter(|row| row.rank == rank) {
-                advanced += 1;
-                progress.push(self.settle_decode(row.request, rank));
-            }
-            let state = &mut self.ranks[rank];
-            if advanced > 0 && advanced < state.decoding.len() {
-                // The others now leave later relative to these.
-                state.peak.set(None);
+            let rows: Vec<_> = batch.decode.iter().filter(|row| row.rank == rank).collect();
+            if !rows.is_empty() {
+                // The others leave later relative to these.
+                let stalled = self.stalled(rank, &rows);
+                for &id in &stalled {
+                    self.leave_future(id, rank);
+                }
+                progress.extend(rows.iter().map(|row| self.settle_decode(row)));
+                self.ranks[rank].future.advance();
+                for &id in &stalled {
+                    self.join_future(id, rank);
+                }
             }
             for chunk in batch.prefill.iter().filter(|chunk| chunk.rank == rank) {
                 progress.push(self.settle_prefill(chunk.request, rank, chunk.rows));
@@ -243,28 +253,21 @@ impl Ledger {
 
     fn join_waiting(&mut self, id: RequestId) {
         let request = self.requests.get_mut(&id).expect("known request");
-        let waiting = match request.rank {
+        request.queued_by = self.order.best(&Facts { request });
+        let queue = match request.rank {
             Some(rank) => &mut self.ranks[rank].waiting,
             None => &mut self.unplaced,
         };
-        request.waiting_slot = waiting.len();
-        waiting.push(id);
+        queue.insert((request.queued_by, request.queued_seq, id));
     }
 
     fn leave_waiting(&mut self, id: RequestId) {
         let request = &self.requests[&id];
-        let slot = request.waiting_slot;
-        let waiting = match request.rank {
+        let queue = match request.rank {
             Some(rank) => &mut self.ranks[rank].waiting,
             None => &mut self.unplaced,
         };
-        assert_eq!(waiting.swap_remove(slot), id);
-        if let Some(moved) = waiting.get(slot) {
-            self.requests
-                .get_mut(moved)
-                .expect("known request")
-                .waiting_slot = slot;
-        }
+        queue.remove(&(request.queued_by, request.queued_seq, id));
     }
 
     fn start(&mut self, id: RequestId, rank: Rank, cached: u32, units: u64) {
@@ -286,8 +289,8 @@ impl Ledger {
         };
     }
 
-    fn settle_decode(&mut self, id: RequestId, rank: Rank) -> Progress {
-        let accounting = &self.accounting;
+    fn settle_decode(&mut self, row: &DecodeRow) -> Progress {
+        let (id, rank) = (row.request, row.rank);
         let request = self.requests.get_mut(&id).expect("known request");
         assert!(request.in_flight && request.phase == Phase::Decoding);
         request.in_flight = false;
@@ -296,7 +299,8 @@ impl Ledger {
         let state = &mut self.ranks[rank];
         state.resident -= request.held;
         state.checkpoints -= request.checkpoints;
-        measure(accounting, request);
+        request.held = row.held;
+        request.checkpoints = checkpoints(&self.accounting, request);
         state.resident += request.held;
         state.checkpoints += request.checkpoints;
         Progress {
@@ -343,17 +347,41 @@ impl Ledger {
         request.context = request.prompt_end();
         request.decoding_seq = seq;
         request.emitted += 1;
-        measure(&self.accounting, request);
+        request.held = (self.accounting).held_while_running(u64::from(request.context), 1);
+        request.checkpoints = checkpoints(&self.accounting, request);
         let state = &mut self.ranks[rank];
         state.started.retain(|&other| other != id);
         state.decoding.push(id);
         state.promised -= units;
         state.resident += request.held;
         state.checkpoints += request.checkpoints;
-        state.peak.set(None);
         progress.emitted = true;
         progress.finished = request.output_left() == 0;
+        self.join_future(id, rank);
         progress
+    }
+
+    /// Decoding requests of `rank` without a row in this batch.
+    fn stalled(&self, rank: Rank, rows: &[&DecodeRow]) -> Vec<RequestId> {
+        let decoding = &self.ranks[rank].decoding;
+        if rows.len() == decoding.len() {
+            return Vec::new();
+        }
+        let advance: HashSet<RequestId> = rows.iter().map(|row| row.request).collect();
+        let stalled = decoding.iter().filter(|id| !advance.contains(id));
+        stalled.copied().collect()
+    }
+
+    fn join_future(&mut self, id: RequestId, rank: Rank) {
+        let request = &self.requests[&id];
+        let future = &mut self.ranks[rank].future;
+        future.join(request.context, request.output_left(), &self.accounting);
+    }
+
+    fn leave_future(&mut self, id: RequestId, rank: Rank) {
+        let request = &self.requests[&id];
+        let future = &mut self.ranks[rank].future;
+        future.drop_out(request.context, request.output_left(), &self.accounting);
     }
 
     /// Give up a decoding request's memory.
@@ -363,13 +391,13 @@ impl Ledger {
         state.resident -= request.held;
         state.checkpoints -= request.checkpoints;
         state.decoding.retain(|&other| other != id);
-        state.peak.set(None);
     }
 
     fn retract(&mut self, id: RequestId) -> Rank {
         let rank = self.requests[&id]
             .rank
             .expect("a decoding request has a rank");
+        self.leave_future(id, rank);
         self.release(id, rank);
         let seq = self.next_seq();
         let request = self.requests.get_mut(&id).expect("known request");
@@ -390,7 +418,7 @@ impl Ledger {
         };
         let state = &self.ranks[rank];
         let view = self.rank_view(rank, &self.no_draft);
-        let needed = state.resident.max(view.peak_units()) + state.promised;
+        let needed = view.peak_units() + state.promised;
         let room = (self.accounting.capacity_units()).saturating_sub(needed + state.checkpoints);
         self.ranks[rank].cache.store(
             &self.accounting,
@@ -403,9 +431,7 @@ impl Ledger {
     }
 }
 
-/// What `request`'s context holds now.
-fn measure(accounting: &KvAccounting, request: &mut Request) {
-    let context = u64::from(request.context);
-    request.held = accounting.held_while_running(context, 1);
-    request.checkpoints = accounting.checkpoint_units(u64::from(request.prompt_end()), context);
+/// Units of the resume points `request`'s context has now.
+fn checkpoints(accounting: &KvAccounting, request: &Request) -> u64 {
+    accounting.checkpoint_units(u64::from(request.prompt_end()), u64::from(request.context))
 }

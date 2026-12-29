@@ -16,10 +16,12 @@ pub mod kv_accounting;
 pub mod state_retention;
 
 mod draft;
+mod future;
 #[allow(clippy::module_inception)]
 mod ledger;
 mod plan;
 mod prefix;
+mod queue;
 mod rank;
 mod request;
 
@@ -27,8 +29,9 @@ pub use draft::{Blocked, Draft};
 pub use ledger::{Arrival, Ledger, Progress};
 pub use plan::{Batch, Chunk, DecodeRow, Evicted, Start, StepPlan};
 pub use prefix::{Prefix, Score};
+pub use queue::{InOrder, Order};
 pub use rank::{RankView, Reserve, Running};
-pub use request::ReqView;
+pub use request::{Facts, ReqView};
 
 /// One attention data-parallel rank: its own KV memory and row budget.
 pub type Rank = usize;

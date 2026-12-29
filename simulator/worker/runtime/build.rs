@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::ensure;
 use common::{PoolId, SharedRequests, WorkerId};
 use contract::{IterwiseUnifiedModel, PrefixRedistribution};
-use ledger::{Ledger, Reserve, Score};
+use ledger::{Ledger, Order, Reserve, Score};
 
 use crate::worker::admission::{MicrobatchBudget, PendingOrderKind, StartedOrder};
 use crate::worker::cache;
@@ -16,7 +16,7 @@ use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::kv::{PrefixCachePolicy, StateRetention};
 use crate::worker::schedule::{
     fewest_outputs, mixed, newest, prefill_first, BoundedFuture, Budget, ConversationStart, Fifo,
-    LongestPrefix, Order, QueueTime, Rules, Schedule, ShortestPrefill, Victim, WholeOutput,
+    LongestPrefix, QueueTime, Rules, Schedule, ShortestPrefill, Victim, WholeOutput,
 };
 use crate::worker::types::WorkerConfig;
 use crate::worker::workers::iter_build_essentials::{
@@ -30,6 +30,7 @@ use super::place::Place;
 /// charge of a sliding window depends on it, so it comes from the config.
 pub struct Policy {
     pub schedule: Schedule,
+    pub order: Box<dyn Order>,
     pub rules: Rules,
     pub reserve: Box<dyn Reserve>,
     pub place: Place,
@@ -78,8 +79,8 @@ impl Policy {
                 BatchPolicy::Mix => mixed,
                 BatchPolicy::SeparatePrefillPriority => prefill_first,
             },
+            order,
             rules: Rules {
-                order,
                 budget: Budget { cut_every },
                 victim,
             },
@@ -267,6 +268,7 @@ pub fn build_local_worker<M: IterwiseUnifiedModel>(
             ranks,
             rows_per_rank,
             accounting,
+            policy.order,
             retained.max_retained_units,
             policy.evict_first,
         ),

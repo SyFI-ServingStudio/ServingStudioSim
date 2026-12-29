@@ -3,9 +3,7 @@
 mod shortest;
 
 use common::Time;
-use ledger::{Key, ReqView};
-
-use super::Order;
+use ledger::{Facts, Key, Order, ReqView};
 
 pub use shortest::{ShortestPrefill, ShortestWithDeadline};
 
@@ -14,7 +12,7 @@ pub use shortest::{ShortestPrefill, ShortestWithDeadline};
 pub struct Fifo;
 
 impl Order for Fifo {
-    fn key(&self, r: &ReqView, _now: Time) -> Key {
+    fn best(&self, r: &Facts) -> Key {
         (r.arrived_seq(), 0, 0)
     }
 }
@@ -24,7 +22,7 @@ impl Order for Fifo {
 pub struct QueueTime;
 
 impl Order for QueueTime {
-    fn key(&self, r: &ReqView, _now: Time) -> Key {
+    fn best(&self, r: &Facts) -> Key {
         (r.queued_seq(), 0, 0)
     }
 }
@@ -33,7 +31,7 @@ impl Order for QueueTime {
 pub struct ConversationStart;
 
 impl Order for ConversationStart {
-    fn key(&self, r: &ReqView, _now: Time) -> Key {
+    fn best(&self, r: &Facts) -> Key {
         (r.conversation_start().as_ns(), 0, 0)
     }
 }
@@ -42,6 +40,10 @@ impl Order for ConversationStart {
 pub struct LongestPrefix;
 
 impl Order for LongestPrefix {
+    fn best(&self, r: &Facts) -> Key {
+        (u64::MAX - u64::from(r.most_cached()), 0, 0)
+    }
+
     fn key(&self, r: &ReqView, _now: Time) -> Key {
         (u64::MAX - u64::from(r.resume_at()), 0, 0)
     }

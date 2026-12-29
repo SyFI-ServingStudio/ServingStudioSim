@@ -5,9 +5,10 @@
 //! try an idea, write a new function. The draft checks every action against
 //! memory and budget, so a schedule cannot overcommit.
 //!
-//! Choices that combine with any schedule are values in [`Rules`]: which
-//! request goes first ([`Order`]), how much of it runs ([`Budget`]), and who
-//! gives way when memory runs out ([`Victim`]).
+//! Choices that combine with any schedule are values. The ledger keeps the
+//! waiting requests by an [`Order`](ledger::Order); [`Rules`] say how much of
+//! a prompt runs ([`Budget`]) and who gives way when memory runs out
+//! ([`Victim`]).
 
 mod budget;
 mod coalesce;
@@ -33,18 +34,10 @@ pub use victim::{fewest_outputs, newest};
 /// One way to form a step.
 pub type Schedule = fn(&mut Draft, &Rules);
 
-/// Which waiting request goes first: the smallest key. Equal keys keep the
-/// queue's order. A shorter prefix in memory must not make the key smaller,
-/// because [`run_fresh`] reads a key again only when its request comes up.
-pub trait Order {
-    fn key(&self, request: &ReqView, now: common::Time) -> Key;
-}
-
 /// Which decoding request gives way first: the smallest key.
 pub type Victim = fn(&ReqView) -> Key;
 
 pub struct Rules {
-    pub order: Box<dyn Order>,
     pub budget: Budget,
     pub victim: Victim,
 }
@@ -59,31 +52,14 @@ pub fn run_started(draft: &mut Draft, rank: Rank, rules: &Rules) -> usize {
     ran
 }
 
-/// Start waiting requests of `rank` in the rules' order, until the first that
-/// cannot start: a later one does not overtake it (vLLM's waiting loop).
-/// Returns how many start.
+/// Start waiting requests of `rank` in order, until the first that cannot
+/// start: a later one does not overtake it (vLLM's waiting loop). Returns how
+/// many start.
 pub fn run_fresh(draft: &mut Draft, rank: Rank, rules: &Rules) -> usize {
-    use std::cmp::Reverse;
-    if draft.rows_left(rank) == 0 || draft.waiting(rank).is_empty() {
-        return 0;
-    }
-    let place = |draft: &Draft, id| {
-        let request = draft.view(id, rank);
-        let key = rules.order.key(&request, draft.now());
-        Reverse((key, request.queued_seq(), id))
-    };
-    let waiting = draft.waiting(rank).iter();
-    let mut queue: std::collections::BinaryHeap<_> = waiting.map(|&id| place(draft, id)).collect();
+    let mut waiting = draft.waiting(rank);
     let mut ran = 0;
-    while let Some(first) = queue.pop() {
-        let Reverse((_, _, id)) = first;
-        // A start may have evicted this one's prefix. Within a step a prefix
-        // is only lost, so a request can only move back.
-        let now = place(draft, id);
-        if now < first {
-            queue.push(now);
-            continue;
-        }
+    while draft.rows_left(rank) > 0 {
+        let Some(id) = waiting.next(draft) else { break };
         if run_chunk(draft, id, rank, rules).is_err() {
             break;
         }
@@ -108,7 +84,7 @@ fn run_chunk(draft: &mut Draft, id: RequestId, rank: Rank, rules: &Rules) -> Res
 pub fn run_decodes(draft: &mut Draft, rank: Rank, rules: &Rules) {
     for id in draft.decoding(rank) {
         while draft.run(id, rank, 1) == Err(Blocked::Memory) {
-            let decoding = draft.decoding(rank);
+            let decoding: Vec<_> = draft.decoding(rank).collect();
             assert!(
                 decoding.len() > 1,
                 "request {} cannot grow and no other can give way: its context does not fit",

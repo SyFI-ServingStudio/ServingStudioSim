@@ -1,18 +1,17 @@
 //! One rank's KV memory, and what a reservation rule may read of it.
 
-use std::cell::Cell;
-
 use common::{IdMap, RequestId};
 
 use crate::draft::RankDraft;
+use crate::future::Future;
 use crate::kv_accounting::KvAccounting;
 use crate::prefix::PrefixCache;
+use crate::queue::Queue;
 use crate::request::{Phase, Request};
 
 #[derive(Clone, Debug)]
 pub(crate) struct RankState {
-    /// Unordered; an order sorts it.
-    pub(crate) waiting: Vec<RequestId>,
+    pub(crate) waiting: Queue,
     /// In start order.
     pub(crate) started: Vec<RequestId>,
     /// In the order they entered decode.
@@ -25,21 +24,21 @@ pub(crate) struct RankState {
     /// everything but retained prefixes.
     pub(crate) checkpoints: u64,
     pub(crate) cache: PrefixCache,
-    /// [`RankView::peak_units`] of the decoding set; cleared when it changes.
-    pub(crate) peak: Cell<Option<u64>>,
+    /// Of the decoding requests.
+    pub(crate) future: Future,
 }
 
 impl RankState {
     pub(crate) fn new(cache: PrefixCache) -> Self {
         Self {
-            waiting: Vec::new(),
+            waiting: Queue::default(),
             started: Vec::new(),
             decoding: Vec::new(),
             resident: 0,
             promised: 0,
             checkpoints: 0,
             cache,
-            peak: Cell::new(None),
+            future: Future::default(),
         }
     }
 }
@@ -158,107 +157,22 @@ impl<'a> RankView<'a> {
     }
 
     /// The most units the running requests will hold at once if each emits
-    /// all its output and leaves. Growth only turns down when one leaves, so
-    /// the maximum is at one of those moments.
+    /// all its output and leaves.
     pub fn peak_units(&self) -> u64 {
-        if !self.draft.retracted.is_empty() {
-            return self.compute_peak();
-        }
-        if let Some(peak) = self.state.peak.get() {
-            return peak;
-        }
-        let peak = self.compute_peak();
-        self.state.peak.set(Some(peak));
-        peak
-    }
-
-    fn compute_peak(&self) -> u64 {
-        let mut running: Vec<Running> = self.running().collect();
-        running.sort_by_key(|request| request.output_left);
-        peak_of(&running, self.accounting)
-    }
-}
-
-/// [`RankView::peak_units`] of `running`, sorted by output left.
-///
-/// Summing over everyone at every exit is quadratic. But nobody shrinks, so
-/// between two exits no moment holds more than all that are there at the first
-/// would hold at the last: a stretch that cannot beat the best so far is
-/// skipped whole.
-fn peak_of(running: &[Running], accounting: &KvAccounting) -> u64 {
-    // What `running[first..]` hold when `running[last]` emits its last token.
-    let held = |first: usize, last: usize| -> u64 {
-        let steps = u64::from(running[last].output_left);
-        running[first..]
-            .iter()
-            .map(|r| r.units + accounting.growth_over(u64::from(r.context), steps))
-            .sum()
-    };
-    let mut peak = running.iter().map(|request| request.units).sum();
-    let mut stretches = vec![(0, running.len())];
-    while let Some((first, end)) = stretches.pop() {
-        if first == end || held(first, end - 1) <= peak {
-            continue;
-        }
-        let middle = first + (end - first) / 2;
-        peak = peak.max(held(middle, middle));
-        stretches.push((first, middle));
-        stretches.push((middle + 1, end));
-    }
-    peak
-}
-
-#[cfg(test)]
-mod tests {
-    use contract::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision};
-
-    use super::*;
-    use crate::kv_accounting::KvAccountingOptions;
-
-    #[test]
-    fn the_peak_is_the_largest_sum_at_any_exit() {
-        let bytes = KvPrecision::FP8_E4M3;
-        let plain = KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 3, bytes.clone()));
-        let blocks = plain
-            .clone()
-            .with_part(KvCachePart::sliding_window("window", 7, 40, bytes))
-            .with_engine(EngineOverhead {
-                block_tokens: Some(64),
-                fixed_device_bytes: 0,
-            });
-        let mut seed = 1_u64;
-        let mut below = |limit: u64| {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            (seed >> 33) % limit
+        let future = if self.draft.retracted.is_empty() {
+            &self.state.future
+        } else {
+            self.draft.future.get_or_init(|| self.without_retracted())
         };
-        for layout in [plain, blocks] {
-            let options = KvAccountingOptions::default();
-            let accounting = KvAccounting::resolve(&layout, options, 1 << 30).unwrap();
-            for count in 0..200 {
-                let mut running: Vec<Running> = (0..count % 40)
-                    .map(|_| {
-                        let context = 1 + below(500) as u32;
-                        Running {
-                            context,
-                            emitted: 0,
-                            output_left: 1 + below(300) as u32,
-                            units: accounting.held_while_running(u64::from(context), 1),
-                        }
-                    })
-                    .collect();
-                running.sort_by_key(|request| request.output_left);
-                let now: u64 = running.iter().map(|r| r.units).sum();
-                let every_step = (1..=300).map(|steps| {
-                    let there = running.iter().filter(|r| r.output_left >= steps);
-                    there
-                        .map(|r| accounting.held_while_running(u64::from(r.context + steps), 1))
-                        .sum()
-                });
-                assert_eq!(
-                    peak_of(&running, &accounting),
-                    every_step.fold(now, u64::max)
-                );
-            }
+        self.resident_units().max(future.peak())
+    }
+
+    fn without_retracted(&self) -> Future {
+        let mut future = self.state.future.clone();
+        for id in &self.draft.retracted {
+            let request = &self.requests[id];
+            future.drop_out(request.context, request.output_left(), self.accounting);
         }
+        future
     }
 }
