@@ -141,7 +141,7 @@ pub use swa_kv::{
     paged_kv_cache_store, q_pad_kv_rope_mxfp8_insert, CandidateBlocks, NormRopeCast,
 };
 pub use tensor_parallel::{
-    all_gather_prefixes, broadcast_prefixes, direct_write_all_gather, fixed_collective, fused_all_gather_gemm, fused_gemm_reduce_scatter, row_all_gather, row_reduce_scatter,
+    all_gather_prefixes, broadcast_prefixes, direct_write_all_gather, fixed_collective, fused_all_gather_gemm, fused_gemm_reduce_scatter, partial_output_all_to_all, row_all_gather, row_reduce_scatter,
     tensor_parallel_all_reduce, AllReducePath, MessageRows, RowsPerRank,
 };
 pub use elementwise::{

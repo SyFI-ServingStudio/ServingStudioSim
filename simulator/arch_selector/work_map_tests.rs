@@ -17,10 +17,10 @@ use crate::arch_selector::programs;
 
 /// What the analyzer counts as communication (`is_communication_kind` in `optimality/prepare.rs`): no map lists it.
 fn is_communication(kind: &str) -> bool {
-    const KINDS: [&str; 20] = [
+    const KINDS: [&str; 21] = [
         "all_reduce", "all_reduce_fusion", "all_reduce_residual_rms_norm", "all_gather", "reduce_scatter", "all_to_all", "fixed_collective", "moe_alltoall", "moe_ep_all_gather",
         "moe_ep_quantized_all_gather", "row_all_gather", "row_scatter_gather", "kda_cp_state_exchange", "moe_ep_reduce_scatter", "broadcast", "gather", "scatter", "send", "recv",
-        "sparse_mla_shard_q",
+        "sparse_mla_shard_q", "partial_output_all_to_all",
     ];
     KINDS.contains(&kind) || ["p2p", "nccl", "comm"].iter().any(|prefix| kind.starts_with(prefix))
 }

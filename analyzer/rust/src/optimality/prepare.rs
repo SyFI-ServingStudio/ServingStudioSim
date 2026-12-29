@@ -364,6 +364,7 @@ pub(super) fn is_communication_kind(kind: &str) -> bool {
             | "moe_ep_quantized_all_gather"
             | "row_all_gather"
             | "row_scatter_gather"
+            | "partial_output_all_to_all"
             | "kda_cp_state_exchange"
             | "moe_ep_reduce_scatter"
             | "broadcast"
@@ -534,6 +535,7 @@ mod tests {
             "moe_ep_reduce_scatter",
             "row_all_gather",
             "row_scatter_gather",
+            "partial_output_all_to_all",
         ] {
             assert!(is_communication_kind(kind), "{kind}");
         }

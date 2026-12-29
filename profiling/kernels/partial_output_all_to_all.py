@@ -1,7 +1,4 @@
-"""All-to-all of partial attention outputs with their softmax statistics.
-
-Profiled only: no Rust kernel reads these rows yet.
-"""
+"""All-to-all of partial attention outputs with their softmax statistics."""
 
 from __future__ import annotations
 
