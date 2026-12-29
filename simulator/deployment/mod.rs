@@ -250,8 +250,8 @@ mod tests {
     const WORKLOAD: &str = "workload: { trace_files: [t.csv], input_file_format: \
         text-generation-independent, arrival_mode: trace_timed, duration_ms: 1000.0, run_to_end: true, request_rate: 1.0, \
         input_file_tags: [TAGS] }\n";
-    const IO: &str = "io: { log_dir: logs, log_level: info, quiet: true, \
-        force_cache_build: false, log_output_token_times: false }\n";
+    const IO: &str = "io: { log_dir: logs, log_level: info, \
+        log_output_token_times: false }\n";
     /// A Llama 3 8B arch (`max_position_embeddings` 131072).
     const ARCH: &str = concat!(
         "{type: llama3_dense_tp, model_config: ",

@@ -174,10 +174,6 @@ pub struct IoSpec {
     /// Log verbosity.
     #[param(string, default = "info", choices = LOG_LEVEL_CHOICES)]
     pub log_level: LogLevel,
-    /// Suppress per-tick progress chatter on stdout.
-    pub quiet: bool,
-    /// Force-refresh perf_api rows while building startup caches.
-    pub force_cache_build: bool,
     /// Record + persist the full per-token `output_token_times` array on each
     /// `request_slo` row (enables the analyzer's `slo-detailed` ITL metric). OFF
     /// by default: building that per-token array on the sim hot path is the
@@ -604,7 +600,7 @@ mod tests {
     const UNIFIED_YAML: &str = r#"
 deployment: unified
 workload: { trace_files: ["trace/smoke.csv"], input_file_format: text-generation-independent, arrival_mode: trace_timed, duration_ms: 5000.0, run_to_end: true, request_rate: 10.0 }
-io: { log_dir: "logs/smoke", log_level: info, quiet: false, force_cache_build: false, log_output_token_times: false }
+io: { log_dir: "logs/smoke", log_level: info, log_output_token_times: false }
 pools:
   main:
     placement: least-queued
@@ -683,7 +679,7 @@ pools:
         let json = serde_json::json!({
             "deployment": "unified",
             "workload": {"trace_files": ["t.csv"], "input_file_format": "text-generation-independent", "arrival_mode": "trace_timed", "duration_ms": 5000.0, "run_to_end": true, "request_rate": 10.0},
-            "io": {"log_dir": "logs", "log_level": "info", "quiet": false, "force_cache_build": false, "log_output_token_times": false},
+            "io": {"log_dir": "logs", "log_level": "info", "log_output_token_times": false},
             "pools": {"main": {"placement": "least-queued", "groups": [
                 {"gpu": "H200", "replicas": 1,
                  "arch": {"type": "llama3_dense", "model_config": "m.json", "fp8": false},
@@ -792,7 +788,7 @@ pools:
         let yaml = r#"
 deployment: pd
 workload: { trace_files: ["t.csv"], input_file_format: text-generation-independent, arrival_mode: trace_timed, duration_ms: 5000.0, run_to_end: false, request_rate: 10.0 }
-io: { log_dir: "logs", log_level: info, quiet: false, force_cache_build: false, log_output_token_times: false }
+io: { log_dir: "logs", log_level: info, log_output_token_times: false }
 pools:
   prefill:
     placement: least-queued
@@ -818,7 +814,7 @@ pools:
         let yaml = r#"
 deployment: afd
 workload: { trace_files: ["t.csv"], input_file_format: text-generation-independent, arrival_mode: trace_timed, duration_ms: 5000.0, run_to_end: false, request_rate: 10.0 }
-io: { log_dir: "logs", log_level: info, quiet: false, force_cache_build: false, log_output_token_times: false }
+io: { log_dir: "logs", log_level: info, log_output_token_times: false }
 pools:
   attn:
     placement: least-queued
@@ -860,7 +856,7 @@ pools:
         let yaml = r#"
 deployment: unified
 workload: { trace_files: ["t.csv"], input_file_format: text-generation-independent, arrival_mode: trace_timed, duration_ms: 5000.0, run_to_end: true, request_rate: 10.0 }
-io: { log_dir: "logs", log_level: info, quiet: false, force_cache_build: false, log_output_token_times: false }
+io: { log_dir: "logs", log_level: info, log_output_token_times: false }
 pools:
   main:
     placement: least-queued

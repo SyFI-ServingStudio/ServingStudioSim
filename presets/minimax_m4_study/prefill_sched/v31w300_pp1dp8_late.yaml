@@ -16,12 +16,10 @@ workload:
 io:
   log_dir: logs/minimax_m4_study/prefill_sched/v31w300_pp1dp8_late/c{concurrency}
   cost_log_mode: full
-  force_cache_build: false
   kv_log_stride: 256
   log_level: warn
   log_output_token_times: true
   log_stage_transitions: false
-  quiet: false
 pools:
   stage:
     groups:

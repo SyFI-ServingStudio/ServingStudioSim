@@ -448,8 +448,6 @@ workload:
 io:
   log_dir: "logs/pd_{prefill_tp}_d{decode_tp}tp_r{decode_replicas}_{kv_budget}"   # {prefill_tp}/{kv_budget} = labels; the rest stringify their values
   log_level: info
-  quiet: false
-  force_cache_build: false
 
 pools:
   prefill:

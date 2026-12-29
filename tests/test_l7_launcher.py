@@ -186,8 +186,6 @@ _FIXTURE = {
                 "choices": ["trace", "debug", "info", "warn", "error"],
                 "description": "",
             },
-            {"name": "quiet", "type": "bool", "default": False, "description": ""},
-            {"name": "force_cache_build", "type": "bool", "default": False, "description": ""},
         ],
     },
 }
@@ -1467,7 +1465,6 @@ def test_normalize_fills_defaults(schema):
     assert out["workload"]["duration_ms"] == 5000.0
     assert out["workload"]["request_rate"] == 10.0
     assert out["io"]["log_level"] == "info"
-    assert out["io"]["quiet"] is False
 
 
 def test_normalize_coerces_types(schema):
@@ -1837,8 +1834,6 @@ def test_logged_process_captures_stdout(tmp_path, debug_sim_bin):
                 "io": {
                     "log_dir": str(tmp_path),
                     "log_level": "info",
-                    "quiet": False,
-                    "force_cache_build": False,
                 },
                 "pools": {
                     "main": {

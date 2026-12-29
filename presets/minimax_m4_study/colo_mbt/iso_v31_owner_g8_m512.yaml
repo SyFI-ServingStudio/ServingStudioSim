@@ -19,12 +19,10 @@ io:
   log_dir: logs/minimax_m4_study/colo_mbt/iso_v31_owner_g8_m512/c{concurrency}
   cost_log_mode: stride
   cost_log_stride_iterations: 17
-  force_cache_build: false
   kv_log_stride: 1024
   log_level: warn
   log_output_token_times: true
   log_stage_transitions: false
-  quiet: false
 pools:
   main:
     groups:

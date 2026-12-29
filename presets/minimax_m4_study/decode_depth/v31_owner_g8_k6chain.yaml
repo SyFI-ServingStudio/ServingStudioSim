@@ -15,12 +15,10 @@ io:
   log_dir: logs/minimax_m4_study/decode_depth/v31_owner_g8_k6chain/c{concurrency}
   cost_log_mode: stride
   cost_log_stride_iterations: 71
-  force_cache_build: false
   kv_log_stride: 1024
   log_level: info
   log_output_token_times: true
   log_stage_transitions: false
-  quiet: false
 pools:
   main:
     groups:

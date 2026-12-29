@@ -192,7 +192,7 @@ def run_tree(
     return {
         "deployment": member.deployment,
         "workload": workload,
-        "io": {"log_dir": str(log_dir), "quiet": True},
+        "io": {"log_dir": str(log_dir)},
         "pools": pools,
     }
 

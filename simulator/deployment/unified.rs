@@ -798,7 +798,7 @@ mod tests {
         let yaml = r#"
 deployment: unified
 workload: { trace_files: ["trace/smoke.csv"], input_file_format: text-generation-independent, arrival_mode: trace_timed, duration_ms: 1000.0, run_to_end: true, request_rate: 1.0 }
-io: { log_dir: "logs/test", log_level: info, quiet: true, force_cache_build: false, log_output_token_times: false }
+io: { log_dir: "logs/test", log_level: info, log_output_token_times: false }
 pools:
   main:
     placement: least-queued
@@ -899,7 +899,7 @@ pools:
         let yaml = r#"
 deployment: unified
 workload: { trace_files: ["trace/smoke.csv"], input_file_format: text-generation-independent, arrival_mode: trace_timed, duration_ms: 1000.0, run_to_end: true, request_rate: 1.0 }
-io: { log_dir: "logs/test", log_level: info, quiet: true, force_cache_build: false, log_output_token_times: false }
+io: { log_dir: "logs/test", log_level: info, log_output_token_times: false }
 pools:
   main:
     placement: least-queued
@@ -963,7 +963,7 @@ pools:
     #[test]
     fn a_speculative_worker_carries_external_decode() {
         let io: crate::deployment::config::IoSpec = serde_yaml::from_str(
-            "{ log_dir: logs, log_level: info, quiet: true, force_cache_build: false, \
+            "{ log_dir: logs, log_level: info, \
                  log_output_token_times: false }",
         )
         .expect("io parses");

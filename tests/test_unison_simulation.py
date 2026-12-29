@@ -349,7 +349,7 @@ def _config(deployment: dict, directory: Path) -> dict:
         "arrival_mode": "trace_timed",
         "run_to_end": True,
     }
-    tree["io"] = {"log_dir": str(directory / "run"), "log_output_token_times": True, "quiet": True}
+    tree["io"] = {"log_dir": str(directory / "run"), "log_output_token_times": True}
     (config,) = expand_preset(tree, _schema(), "the simulation")
     return config
 
