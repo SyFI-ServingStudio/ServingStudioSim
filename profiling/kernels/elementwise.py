@@ -54,7 +54,7 @@ class ElementwiseArgs(KernelArgs):
 
 DOC = KernelDoc(
     title="Elementwise byte pass",
-    summary=("Read a whole multiple of the output size, or nothing, and write the output."),
+    summary="Read the input bytes, if any, and write the output bytes.",
     description=(
         "The simulator prices small memory-bound steps by their bytes alone: a "
         "MoE activation reads 2N bytes and writes N, a reduction over k inputs "
@@ -82,16 +82,16 @@ DOC = KernelDoc(
         "integer cast for a wider output.",
         "When the ratio is not whole, the last Triton input ends part-way through "
         "the output: the leading output bytes sum one more input than the rest.",
-        "The Triton kernel picks its block size by autotuning once in each "
-        "profiling process, so rows measured in different processes can use "
-        "different configurations.",
+        "The Triton kernel runs one block size, 8 KiB, at every shape. No engine "
+        "launches this kernel, so the choice follows no production setting; at the "
+        "15 shapes tried on B200 it is at most 20% slower than the best block size.",
     ),
-    # Neither backend uses a separate PyTorch reference implementation.
+    # No backend uses a separate PyTorch reference implementation.
     reference=None,
 )
 
 
-# Two realizations of the one byte contract, and the choice is load-bearing at
+# Two main realizations of the one byte contract, and the choice is load-bearing at
 # small sizes where both kernels are launch-bound: `triton` for a slot the
 # framework hands to a Triton kernel (including torch-compile output), `torch`
 # for a slot whose framework source is eager tensor arithmetic and so lands on
