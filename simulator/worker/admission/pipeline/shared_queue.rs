@@ -66,36 +66,6 @@ impl<P: PendingOrderPolicy> SharedQueue<P> {
         self
     }
 
-    /// Each rank's work its fill schedules ahead of a fresh request
-    /// ([`WorkAhead`]): its started prompts, split by the force-schedule
-    /// bound. Landed reads are back in the shared queue by now.
-    fn work_ahead(
-        &self,
-        kv_store: &KvCacheStore,
-        context: &WorkerContext,
-        now: Time,
-    ) -> Vec<WorkAhead> {
-        let requests = context.requests.borrow();
-        self.started
-            .iter()
-            .map(|started| {
-                let mut work = WorkAhead::default();
-                for candidate in started {
-                    let remaining = kv_store
-                        .resolved_prefill_context(candidate.request_id)
-                        .remaining_prefill_tokens();
-                    let arrival = requests[candidate.request_id].request.core.arrival_time;
-                    if self.late.queue.is_overdue(arrival, now) {
-                        work.overdue_started += u64::from(remaining);
-                    } else {
-                        work.started.push(remaining);
-                    }
-                }
-                work
-            })
-            .collect()
-    }
-
     /// Offer the queue's requests to the ranks within `budgets`, then, with
     /// the even rank split, cut every rank's budget to the least work a rank
     /// with work holds.
@@ -109,9 +79,15 @@ impl<P: PendingOrderPolicy> SharedQueue<P> {
     ) {
         self.late
             .absorb_landed(&mut lifecycle.reads, &context.requests, now);
-        let mut ranks = self.work_ahead(kv_store, context, now);
-        self.late
-            .offer(kv_store, &mut ranks, budgets, self.started_order, now);
+        // Landed reads are back in the shared queue by now.
+        let mut ranks: Vec<WorkAhead> = (0u16..)
+            .zip(&self.started)
+            .map(|(rank, started)| {
+                let order = self.started_order;
+                WorkAhead::new(self.steps_of(order, kv_store, context, rank, started, now))
+            })
+            .collect();
+        self.late.offer(kv_store, &mut ranks, budgets, now);
         let Some(min_tokens) = self.even_rank_split else {
             return;
         };

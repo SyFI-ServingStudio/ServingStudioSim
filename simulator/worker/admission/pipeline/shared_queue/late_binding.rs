@@ -55,7 +55,7 @@ use crate::worker::shared::advance_scope::PartitionId;
 use crate::worker::admission::fresh_reads::{FreshQueue, FreshReads};
 use crate::worker::admission::policy::{QueueAccess, Queued};
 use crate::worker::admission::read_wait::ReadWaitPolicy;
-use crate::worker::admission::started_order::{StartedOrder, WorkAhead};
+use crate::worker::admission::started_order::WorkAhead;
 use crate::worker::admission::{AdmissionCandidate, Deadline, PendingOrderPolicy};
 
 /// The shared queue, this formation's offers, and the walk's bookkeeping.
@@ -102,7 +102,7 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
     }
 
     /// Walk the shared queue in its order and offer each request to a rank
-    /// (module docs). `ranks` holds each rank's work ahead in `order`'s fill
+    /// (module docs). `ranks` holds each rank's work ahead in its fill
     /// and gains what is offered; `budgets` are the ranks' prefill budgets
     /// this step.
     pub(super) fn offer(
@@ -110,7 +110,6 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
         kv_store: &mut KvCacheStore,
         ranks: &mut [WorkAhead],
         budgets: &[u32],
-        order: StartedOrder,
         now: Time,
     ) {
         let num_ranks = budgets.len();
@@ -119,7 +118,7 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
             offers.after = after;
         }
         let reaches = |ranks: &[WorkAhead], rank: usize, overdue: bool, compute: u32| {
-            ranks[rank].before(order, overdue, compute) < u64::from(budgets[rank])
+            ranks[rank].before(overdue, compute) < u64::from(budgets[rank])
         };
         let mut blocked = false;
         loop {
@@ -167,7 +166,7 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
                     .min_by_key(|&rank| {
                         (
                             Some(rank as PartitionId) != holder,
-                            ranks[rank].before(order, overdue, compute),
+                            ranks[rank].before(overdue, compute),
                             rank,
                         )
                     });
@@ -178,11 +177,7 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
                 self.kept.push((from, candidate));
                 continue;
             };
-            if overdue {
-                ranks[rank].offered_overdue += u64::from(compute);
-            } else {
-                ranks[rank].offered_pending += u64::from(compute);
-            }
+            ranks[rank].offer(overdue, compute);
             self.offers[rank].entries.push_back((from, candidate));
         }
     }

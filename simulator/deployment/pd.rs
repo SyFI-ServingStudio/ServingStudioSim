@@ -258,6 +258,7 @@ fn build_pipeline_prefill(
         dg.arch.max_model_len().ok(),
         &cfg.io,
     )?;
+    validate_speculative_decode(&decode_wc)?;
     decode_wc.pd_writeback = writeback;
     let mut early = None;
     if let IterWorkerSel::Speculative {
@@ -443,6 +444,19 @@ fn ensure_pd_decode(worker: &IterWorkerSel) -> anyhow::Result<()> {
         IterWorkerSel::PdDecode { .. } => Ok(()),
         other => bail!("pd: decode pool requires worker `pd_decode`, got {other:?}"),
     }
+}
+
+/// Colocated options a speculative decode pool cannot take.
+fn validate_speculative_decode(config: &WorkerConfig) -> anyhow::Result<()> {
+    ensure!(
+        !config.external_decode,
+        "pd: the decode pool is the decode; external_decode models one outside the simulation"
+    );
+    ensure!(
+        config.dsa_cp.is_none(),
+        "pd: dsa_cp places prefill chunks; set it on a pool that prefills"
+    );
+    Ok(())
 }
 
 fn worker_config(
@@ -636,6 +650,33 @@ fn placement_into(p: PlacementPolicy) -> anyhow::Result<DpPlacementPolicy> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Catches a decode pool that takes an option only a prefilling worker
+    /// has, which would stop the run while its workers are built.
+    #[test]
+    fn a_speculative_decode_pool_refuses_prefill_options() {
+        let refusal = |config: WorkerConfig| {
+            validate_speculative_decode(&config)
+                .err()
+                .map(|error| error.to_string())
+        };
+        assert_eq!(refusal(WorkerConfig::default()), None);
+        let external = refusal(WorkerConfig {
+            external_decode: true,
+            ..WorkerConfig::default()
+        });
+        assert!(external.unwrap().contains("external_decode"));
+        let context_parallel = refusal(WorkerConfig {
+            dsa_cp: Some(crate::worker::admission::DsaCpConfig {
+                threshold_append: 512,
+                small_max_iterations: 0,
+                copy_reserve_ppm: 0,
+                scope: contract::DsaCpScope::Dsa,
+            }),
+            ..WorkerConfig::default()
+        });
+        assert!(context_parallel.unwrap().contains("dsa_cp"));
+    }
 
     /// Catches a stage of several GPUs (attention DP or TP) counted as one,
     /// which refuses the deployment's own `nvl_domains` list.

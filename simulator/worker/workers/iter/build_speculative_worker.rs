@@ -619,6 +619,97 @@ mod tests {
         }
     }
 
+    /// DSA context parallelism delays short chunks one step beside a running
+    /// decode. Catches a delayed prompt lost (its whole prompt was scheduled,
+    /// so it was not among the started ones) or started twice (its chunk was
+    /// partial, so it already was).
+    #[test]
+    fn delayed_short_chunks_run_once_each_in_the_next_step() {
+        use std::sync::Mutex;
+        struct ContextParallelModel {
+            prefill_tokens: Mutex<Vec<u32>>,
+        }
+        impl SpeculativeUnifiedModel for ContextParallelModel {
+            fn eval_speculative_iter(
+                &self,
+                batch: &SpeculativeArchInput,
+                slots: &mut Vec<LeafMetrics>,
+                scratch: &mut Vec<LeafMetrics>,
+            ) -> LeafMetrics {
+                let tokens = batch.groups.iter().map(|group| group.prefill_tokens).sum();
+                self.prefill_tokens.lock().unwrap().push(tokens);
+                FakeSpeculativeModel.eval_speculative_iter(batch, slots, scratch)
+            }
+            fn kv_cache_layout(&self) -> contract::kv_layout::KvCacheLayout {
+                FakeSpeculativeModel.kv_cache_layout()
+            }
+            fn max_model_len(&self) -> u32 {
+                8192
+            }
+            fn gpus_per_replica(&self) -> u16 {
+                1
+            }
+            fn dsa_context_parallel(&self) -> Option<contract::DsaCpFacts> {
+                Some(contract::DsaCpFacts {
+                    copy_layout: self.kv_cache_layout(),
+                    ranks: 1,
+                    layer_scope: false,
+                })
+            }
+        }
+        let requests = shared_with(&[(0, 1, 40), (1, 10, 1), (2, 60, 1)]);
+        for id in 0..3 {
+            requests.borrow_mut()[RequestId(id)]
+                .request
+                .definition
+                .decoding = DecodingStrategy::Speculative {
+                accept_rate: AcceptanceProfile::Uniform(0.0),
+            };
+        }
+        let model = Arc::new(ContextParallelModel {
+            prefill_tokens: Mutex::new(Vec::new()),
+        });
+        let mut config = config(KvAdmissionConfig::FullFootprint);
+        // 50 tokens beside the decode's verify.
+        config.max_batch_tokens = Some(50 + DRAFT_TOKENS + 1);
+        config.dsa_cp = Some(crate::worker::admission::DsaCpConfig {
+            threshold_append: 512,
+            small_max_iterations: 1,
+            copy_reserve_ppm: 0,
+            scope: contract::DsaCpScope::Dsa,
+        });
+        let mut worker = build_speculative_worker(
+            WorkerId(0),
+            "test",
+            model.clone(),
+            requests.clone(),
+            config,
+            None,
+            PoolId(0),
+            "test-gpu",
+            test_cluster(),
+        );
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        worker.tick(Time::ZERO, &mut Vec::new());
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+        for tick in 1..6 {
+            worker.tick(Time::from_ms(tick as f64), &mut Vec::new());
+        }
+        // Request 0's prompt; the step that delays 10 and 40 tokens; request 2's
+        // 50; request 1's 10, request 2's last 10 being a new short chunk that
+        // waits one step; those 10.
+        assert_eq!(
+            *model.prefill_tokens.lock().unwrap(),
+            vec![1, 0, 50, 10, 10, 0]
+        );
+        for (id, prompt) in [(1, 10), (2, 60)] {
+            let record = &requests.borrow()[RequestId(id)];
+            assert!(record.lifecycle.completed);
+            assert_eq!(record.progress.prefill_tokens_processed, prompt);
+        }
+    }
+
     /// A model whose captured graph holds `CAP` requests never sees more,
     /// one-token outputs (which never become a resident decode) included, and
     /// a queued request takes a slot as soon as one frees.

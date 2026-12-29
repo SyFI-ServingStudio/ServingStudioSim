@@ -11,10 +11,15 @@
 //! Requests past the force-schedule bound (`Deadline`) go before all: queued
 //! ones, then started ones by arrival. While the queue splits by cost class
 //! (`HitsFirst`), srpt runs that order once per class, hits (a context held in
-//! HBM or a tier) before misses ([`FillPrefillBudget::fill_prefill_by_class`]).
+//! HBM or a tier) before misses.
 //! Under [`StartedOrder::Ranked`] one time-varying key (`prefill_rank.rs`)
 //! orders started and queued prompts alike, optionally with the pad rule on
 //! chunks that do not finish their request.
+//!
+//! [`fill_steps`] is the one place that writes an order down: the started
+//! prompts and, between them, which queued prompts may go. A fill runs the
+//! steps; late binding counts the work ahead of a request on the same steps
+//! ([`WorkAhead`]), so the two cannot disagree on who goes first.
 //!
 //! One partition at a time. The pipeline head (one partition) and the
 //! whole-iteration chunked-prefill lifecycle (one per attention DP rank, each
@@ -41,9 +46,6 @@ pub enum StartedOrder {
     /// queue must be in ranked mode (`Deadline::with_rank`).
     Ranked,
 }
-
-/// Started prompts with their sort key.
-type Keyed = Vec<(u64, AdmissionCandidate)>;
 
 /// Which queued prompts one fresh-admission pass may take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +108,18 @@ impl FreshGate {
         }
     }
 
+    /// The gate once `finished` prompts have finished in this step, for the pad
+    /// rule.
+    fn after_finishing(self, finished: u32) -> Self {
+        Self {
+            ranked: self.ranked.map(|ranked| RankedGate {
+                finished: ranked.finished.map(|_| finished),
+                ..ranked
+            }),
+            ..self
+        }
+    }
+
     /// Whether the pass may take a queued head with `remaining` prefill
     /// tokens; `pending`: it comes from the pending order. `head` is the
     /// queued head's rank in ranked mode.
@@ -160,77 +174,181 @@ impl FreshGate {
     }
 }
 
-/// The prefill work one partition's fill ([`FillPrefillBudget::fill_prefill`])
-/// schedules ahead of a fresh request, for late binding: a request offered to
-/// the partition is admitted this step exactly when the work ahead of it is
-/// under the partition's budget (each admitted prompt takes the rest of the
-/// budget up to its remaining tokens). Every amount is prefill tokens to
-/// compute. It follows `fill_prefill`'s order and must change with it. A
-/// landed read is in the shared queue under late binding, so among the
-/// offers.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// A started prompt, as the orders see it.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::worker) struct StartedPrompt {
+    pub(in crate::worker) candidate: AdmissionCandidate,
+    /// Prefill tokens left.
+    pub(in crate::worker) remaining: u32,
+    pub(in crate::worker) arrival: Time,
+    /// Past the force-schedule bound.
+    pub(in crate::worker) overdue: bool,
+    /// It found its session's context held (HBM or a tier) and computes only
+    /// its new tokens; a miss computes its context (a new session, an evicted
+    /// one, a prompt ending inside it).
+    pub(in crate::worker) hit: bool,
+    /// Its rank, in ranked mode.
+    pub(in crate::worker) rank: Option<Rank>,
+}
+
+/// One step of a fill.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::worker) enum FillStep {
+    /// Admit queued prompts, best first, while the gate takes the head.
+    Queued(FreshGate),
+    /// Run this started prompt's next chunk.
+    Started(StartedPrompt),
+}
+
+/// How the queue orders requests beyond its one head.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::worker) struct QueueRules {
+    /// It takes requests in two cost classes (`Deadline::splits_by_class`).
+    pub(in crate::worker) splits_by_class: bool,
+    /// Ranked mode with the pad rule on.
+    pub(in crate::worker) pads: bool,
+}
+
+/// The order in which a fill goes through `started` (in start order) and the
+/// queue.
+pub(in crate::worker) fn fill_steps(
+    order: StartedOrder,
+    queue: QueueRules,
+    mut started: Vec<StartedPrompt>,
+) -> Vec<FillStep> {
+    let mut steps = Vec::with_capacity(2 * started.len() + 4);
+    match order {
+        StartedOrder::StartOrder => {
+            steps.extend(started.into_iter().map(FillStep::Started));
+            steps.push(FillStep::Queued(FreshGate::ANY));
+        }
+        StartedOrder::ShortestRemaining if queue.splits_by_class => {
+            let (hits, misses) = started.into_iter().partition(|prompt| prompt.hit);
+            for (class, overdue, pending) in [
+                (hits, QueueAccess::OverdueHits, QueueAccess::PendingHits),
+                (misses, QueueAccess::Overdue, QueueAccess::Pending),
+            ] {
+                shortest_first(
+                    &mut steps,
+                    class,
+                    FreshGate::of(overdue),
+                    FreshGate::of(pending),
+                );
+            }
+        }
+        StartedOrder::ShortestRemaining => {
+            shortest_first(&mut steps, started, FreshGate::OVERDUE, FreshGate::ANY);
+        }
+        StartedOrder::Ranked => {
+            let gate = |bound| FreshGate::ranked(bound, queue.pads.then_some(0));
+            for prompt in &mut started {
+                prompt.rank.get_or_insert(Rank {
+                    key: u64::from(prompt.remaining),
+                    weight: 1.0,
+                });
+            }
+            let key = |prompt: &StartedPrompt| prompt.rank.map_or(0, |rank| rank.key);
+            started.sort_by_key(key);
+            for prompt in started {
+                steps.push(FillStep::Queued(gate(key(&prompt))));
+                steps.push(FillStep::Started(prompt));
+            }
+            steps.push(FillStep::Queued(gate(u64::MAX)));
+        }
+    }
+    steps
+}
+
+/// Overdue queued prompts, overdue started ones (oldest first), then the
+/// shortest remaining first, a queued prompt before a started one as long.
+fn shortest_first(
+    steps: &mut Vec<FillStep>,
+    started: Vec<StartedPrompt>,
+    overdue: FreshGate,
+    pending: FreshGate,
+) {
+    let (mut late, mut rest): (Vec<_>, Vec<_>) =
+        started.into_iter().partition(|prompt| prompt.overdue);
+    late.sort_by_key(|prompt| prompt.arrival);
+    rest.sort_by_key(|prompt| prompt.remaining);
+    steps.push(FillStep::Queued(overdue));
+    steps.extend(late.into_iter().map(FillStep::Started));
+    for prompt in rest {
+        steps.push(FillStep::Queued(pending.no_longer_than(prompt.remaining)));
+        steps.push(FillStep::Started(prompt));
+    }
+    steps.push(FillStep::Queued(pending));
+}
+
+/// The prefill work a fill schedules ahead of a queued request, for late
+/// binding: a request offered to the partition is admitted this step exactly
+/// when the work ahead of it is under the partition's budget (each admitted
+/// prompt takes the rest of the budget up to its remaining tokens). Every
+/// amount is prefill tokens to compute. A landed read is in the shared queue
+/// under late binding, so among the offers.
+#[derive(Clone, Debug)]
 pub(in crate::worker) struct WorkAhead {
-    /// Started prompts past the force-schedule bound.
-    pub(in crate::worker) overdue_started: u64,
-    /// The other started prompts' remaining tokens.
-    pub(in crate::worker) started: Vec<u32>,
+    /// The partition's fill, offers aside. Not ranked, and not by class: late
+    /// binding combines with neither.
+    steps: Vec<FillStep>,
     /// Requests offered so far this step, overdue and pending.
-    pub(in crate::worker) offered_overdue: u64,
-    pub(in crate::worker) offered_pending: u64,
+    offered_overdue: u64,
+    offered_pending: u64,
 }
 
 impl WorkAhead {
-    /// The work `order`'s fill schedules before a fresh request that is
-    /// `overdue` (or pending with `remaining` prefill tokens) and comes after
-    /// every request offered so far.
-    pub(in crate::worker) fn before(
-        &self,
-        order: StartedOrder,
-        overdue: bool,
-        remaining: u32,
-    ) -> u64 {
-        match order {
-            // Started chunks, then the queue (overdue first).
-            StartedOrder::StartOrder => {
-                let pending = if overdue { 0 } else { self.offered_pending };
-                self.started
-                    .iter()
-                    .map(|&tokens| u64::from(tokens))
-                    .sum::<u64>()
-                    + self.overdue_started
-                    + self.offered_overdue
-                    + pending
-            }
-            // The overdue-only pass first, then overdue started prompts, then
-            // each started prompt after the queued ones no longer than it.
-            StartedOrder::ShortestRemaining => {
-                if overdue {
-                    return self.offered_overdue;
+    pub(in crate::worker) fn new(steps: Vec<FillStep>) -> Self {
+        Self {
+            steps,
+            offered_overdue: 0,
+            offered_pending: 0,
+        }
+    }
+
+    /// The work the fill schedules before a queued request that is `overdue`
+    /// (or pending) with `remaining` prefill tokens and comes after every
+    /// request offered so far: the started prompts before the first step that
+    /// takes it, and the offers.
+    pub(in crate::worker) fn before(&self, overdue: bool, remaining: u32) -> u64 {
+        let started: u64 = self
+            .steps
+            .iter()
+            .take_while(|step| match step {
+                FillStep::Queued(gate) => {
+                    !((overdue || gate.queues.takes_pending())
+                        && gate.admits(!overdue, remaining, None))
                 }
-                let shorter_started: u64 = self
-                    .started
-                    .iter()
-                    .filter(|&&tokens| tokens < remaining)
-                    .map(|&tokens| u64::from(tokens))
-                    .sum();
-                self.offered_overdue + self.overdue_started + shorter_started + self.offered_pending
-            }
-            StartedOrder::Ranked => {
-                unreachable!("late binding does not support a ranked started order")
-            }
+                FillStep::Started(_) => true,
+            })
+            .map(FillStep::started_tokens)
+            .sum();
+        let pending = if overdue { 0 } else { self.offered_pending };
+        started + self.offered_overdue + pending
+    }
+
+    /// The partition was offered a request that computes `tokens`.
+    pub(in crate::worker) fn offer(&mut self, overdue: bool, tokens: u32) {
+        if overdue {
+            self.offered_overdue += u64::from(tokens);
+        } else {
+            self.offered_pending += u64::from(tokens);
         }
     }
 
     /// All the work the partition holds this step.
     pub(in crate::worker) fn total(&self) -> u64 {
-        self.overdue_started
-            + self
-                .started
-                .iter()
-                .map(|&tokens| u64::from(tokens))
-                .sum::<u64>()
+        self.steps.iter().map(FillStep::started_tokens).sum::<u64>()
             + self.offered_overdue
             + self.offered_pending
+    }
+}
+
+impl FillStep {
+    fn started_tokens(&self) -> u64 {
+        match self {
+            Self::Started(prompt) => u64::from(prompt.remaining),
+            Self::Queued(_) => 0,
+        }
     }
 }
 
@@ -287,6 +405,42 @@ pub(in crate::worker) trait FillPrefillBudget {
         budget: u32,
     ) -> (u32, u32);
 
+    /// The steps of `partition`'s fill in `order`, with `started` its started
+    /// prompts.
+    fn steps_of(
+        &self,
+        order: StartedOrder,
+        kv_store: &KvCacheStore,
+        context: &WorkerContext,
+        partition: u16,
+        started: &[AdmissionCandidate],
+        now: Time,
+    ) -> Vec<FillStep> {
+        let requests = context.requests.borrow();
+        let started = started
+            .iter()
+            .map(|&candidate| {
+                let request = candidate.request_id;
+                let arrival = requests[request].request.core.arrival_time;
+                let resolved = kv_store.resolved_prefill_context(request);
+                let remaining = resolved.remaining_prefill_tokens();
+                StartedPrompt {
+                    candidate,
+                    remaining,
+                    arrival,
+                    overdue: self.is_overdue(partition, arrival, now),
+                    hit: resolved.resident_prefix_tokens() > 0,
+                    rank: self.rank_of(partition, request, remaining, now),
+                }
+            })
+            .collect();
+        let queue = QueueRules {
+            splits_by_class: self.splits_by_class(partition),
+            pads: self.pads(partition),
+        };
+        fill_steps(order, queue, started)
+    }
+
     /// Fill `partition`'s prefill `budget` in `order`.
     #[allow(clippy::too_many_arguments)]
     fn fill_prefill(
@@ -299,61 +453,17 @@ pub(in crate::worker) trait FillPrefillBudget {
         mut budget: u32,
         now: Time,
     ) {
-        let remaining_of = |kv_store: &KvCacheStore, candidate: &AdmissionCandidate| {
-            kv_store
-                .resolved_prefill_context(candidate.request_id)
-                .remaining_prefill_tokens()
-        };
         let started = std::mem::take(self.started_prefills_mut(partition));
+        let steps = self.steps_of(order, kv_store, context, partition, &started, now);
         let mut still_started = Vec::with_capacity(started.len());
-        match order {
-            StartedOrder::StartOrder => {
-                // One that cannot run keeps its place.
-                for candidate in started {
-                    let remaining = remaining_of(kv_store, &candidate);
-                    let (chunk_tokens, charged) =
-                        self.schedule_started_chunk(kv_store, partition, candidate, budget);
-                    budget -= charged;
-                    if chunk_tokens < remaining {
-                        still_started.push(candidate);
-                    }
-                }
-                *self.started_prefills_mut(partition) = still_started;
-                self.admit_fresh_prompts(
-                    kv_store,
-                    context,
-                    partition,
-                    step,
-                    budget,
-                    now,
-                    FreshGate::ANY,
-                );
-            }
-            StartedOrder::ShortestRemaining if self.splits_by_class(partition) => {
-                *self.started_prefills_mut(partition) = started;
-                self.fill_prefill_by_class(kv_store, context, partition, step, budget, now);
-            }
-            StartedOrder::Ranked => {
-                let pads = self.pads(partition);
-                let gate = |bound, finished| FreshGate::ranked(bound, pads.then_some(finished));
-                let mut keyed: Vec<(Rank, AdmissionCandidate)> = started
-                    .into_iter()
-                    .map(|candidate| {
-                        let remaining = remaining_of(kv_store, &candidate);
-                        let rank = self
-                            .rank_of(partition, candidate.request_id, remaining, now)
-                            .unwrap_or(Rank {
-                                key: u64::from(remaining),
-                                weight: 1.0,
-                            });
-                        (rank, candidate)
-                    })
-                    .collect();
-                keyed.sort_by_key(|(rank, _)| rank.key);
-                let mut finished = 0;
-                for (rank, candidate) in keyed {
-                    let remaining = remaining_of(kv_store, &candidate);
-                    if budget > 0 {
+        // Requests this step finishes, for the pad rule.
+        let mut finished = 0;
+        for fill_step in steps {
+            match fill_step {
+                // vLLM's order goes through the queue even with no budget
+                // left, which is when staged reads start.
+                FillStep::Queued(gate) => {
+                    if budget > 0 || order == StartedOrder::StartOrder {
                         let admitted = self.admit_fresh_prompts(
                             kv_store,
                             context,
@@ -361,19 +471,28 @@ pub(in crate::worker) trait FillPrefillBudget {
                             step,
                             budget,
                             now,
-                            gate(rank.key, finished),
+                            gate.after_finishing(finished),
                         );
                         budget -= admitted.taken;
                         finished += admitted.finished;
                     }
-                    // The started chunk is bounded by the budget; whether it
-                    // finishes is judged on the remaining tokens.
-                    if gate(rank.key, finished).pads_out(
-                        0,
-                        remaining.min(budget),
-                        remaining,
-                        Some(rank),
-                    ) {
+                }
+                FillStep::Started(StartedPrompt {
+                    candidate,
+                    remaining,
+                    rank,
+                    ..
+                }) => {
+                    // The chunk is bounded by the budget; whether it finishes
+                    // is judged on the remaining tokens.
+                    let pads_out = self.pads(partition)
+                        && FreshGate::ranked(u64::MAX, Some(finished)).pads_out(
+                            0,
+                            remaining.min(budget),
+                            remaining,
+                            rank,
+                        );
+                    if pads_out {
                         still_started.push(candidate);
                         continue;
                     }
@@ -386,205 +505,10 @@ pub(in crate::worker) trait FillPrefillBudget {
                         finished += 1;
                     }
                 }
-                if budget > 0 {
-                    self.admit_fresh_prompts(
-                        kv_store,
-                        context,
-                        partition,
-                        step,
-                        budget,
-                        now,
-                        gate(u64::MAX, finished),
-                    );
-                }
-                let admitted_now = self.started_prefills_mut(partition);
-                still_started.append(admitted_now);
-                *admitted_now = still_started;
-            }
-            StartedOrder::ShortestRemaining => {
-                let mut keyed: Vec<(bool, u64, AdmissionCandidate)> = {
-                    let store = context.requests.borrow();
-                    started
-                        .into_iter()
-                        .map(|candidate| {
-                            let arrival = store[candidate.request_id].request.core.arrival_time;
-                            if self.is_overdue(partition, arrival, now) {
-                                (false, arrival.0, candidate)
-                            } else {
-                                (
-                                    true,
-                                    u64::from(remaining_of(kv_store, &candidate)),
-                                    candidate,
-                                )
-                            }
-                        })
-                        .collect()
-                };
-                keyed.sort_by_key(|&(not_overdue, key, _)| (not_overdue, key));
-                if budget > 0 {
-                    budget -= self
-                        .admit_fresh_prompts(
-                            kv_store,
-                            context,
-                            partition,
-                            step,
-                            budget,
-                            now,
-                            FreshGate::OVERDUE,
-                        )
-                        .taken;
-                }
-                for (not_overdue, _, candidate) in keyed {
-                    let remaining = remaining_of(kv_store, &candidate);
-                    if not_overdue && budget > 0 {
-                        budget -= self
-                            .admit_fresh_prompts(
-                                kv_store,
-                                context,
-                                partition,
-                                step,
-                                budget,
-                                now,
-                                FreshGate::ANY.no_longer_than(remaining),
-                            )
-                            .taken;
-                    }
-                    let (chunk_tokens, charged) =
-                        self.schedule_started_chunk(kv_store, partition, candidate, budget);
-                    budget -= charged;
-                    if chunk_tokens < remaining {
-                        still_started.push(candidate);
-                    }
-                }
-                if budget > 0 {
-                    self.admit_fresh_prompts(
-                        kv_store,
-                        context,
-                        partition,
-                        step,
-                        budget,
-                        now,
-                        FreshGate::ANY,
-                    );
-                }
-                // Prompts admitted now and not finished join after the ones
-                // already started.
-                let admitted_now = self.started_prefills_mut(partition);
-                still_started.append(admitted_now);
-                *admitted_now = still_started;
             }
         }
-    }
-
-    /// [`StartedOrder::ShortestRemaining`] in two cost classes (`HitsFirst`).
-    /// A hit finds its session's context held (HBM or a tier) and computes
-    /// only its new tokens; a miss computes its context (a new session, an
-    /// evicted one, a prompt ending inside it). Hits go first, then misses,
-    /// each class in the unsplit order: overdue queued, overdue started
-    /// (oldest first), then shortest remaining first. A started prompt's class
-    /// is whether it found its context held.
-    fn fill_prefill_by_class(
-        &mut self,
-        kv_store: &mut KvCacheStore,
-        context: &WorkerContext,
-        partition: u16,
-        step: &mut Self::Step,
-        mut budget: u32,
-        now: Time,
-    ) {
-        let remaining_of = |kv_store: &KvCacheStore, candidate: &AdmissionCandidate| {
-            kv_store
-                .resolved_prefill_context(candidate.request_id)
-                .remaining_prefill_tokens()
-        };
-        // Per class (hits, misses): overdue started by arrival, the rest by
-        // remaining tokens.
-        let mut classes: [(Keyed, Keyed); 2] = Default::default();
-        let started = std::mem::take(self.started_prefills_mut(partition));
-        {
-            let store = context.requests.borrow();
-            for candidate in started {
-                let arrival = store[candidate.request_id].request.core.arrival_time;
-                let hit = kv_store
-                    .resolved_prefill_context(candidate.request_id)
-                    .resident_prefix_tokens()
-                    > 0;
-                let class = &mut classes[usize::from(!hit)];
-                if self.is_overdue(partition, arrival, now) {
-                    class.0.push((arrival.0, candidate));
-                } else {
-                    class
-                        .1
-                        .push((u64::from(remaining_of(kv_store, &candidate)), candidate));
-                }
-            }
-        }
-        let mut still_started = Vec::new();
-        for (class_index, (mut overdue, mut started)) in classes.into_iter().enumerate() {
-            let hits = class_index == 0;
-            overdue.sort_by_key(|&(arrival, _)| arrival);
-            started.sort_by_key(|&(remaining, _)| remaining);
-            let (overdue_gate, pending_gate) = if hits {
-                (
-                    FreshGate::of(QueueAccess::OverdueHits),
-                    FreshGate::of(QueueAccess::PendingHits),
-                )
-            } else {
-                (FreshGate::OVERDUE, FreshGate::of(QueueAccess::Pending))
-            };
-            if budget > 0 {
-                budget -= self
-                    .admit_fresh_prompts(
-                        kv_store,
-                        context,
-                        partition,
-                        step,
-                        budget,
-                        now,
-                        overdue_gate,
-                    )
-                    .taken;
-            }
-            for (is_overdue, (_, candidate)) in overdue
-                .into_iter()
-                .map(|entry| (true, entry))
-                .chain(started.into_iter().map(|entry| (false, entry)))
-            {
-                let remaining = remaining_of(kv_store, &candidate);
-                if !is_overdue && budget > 0 {
-                    budget -= self
-                        .admit_fresh_prompts(
-                            kv_store,
-                            context,
-                            partition,
-                            step,
-                            budget,
-                            now,
-                            pending_gate.no_longer_than(remaining),
-                        )
-                        .taken;
-                }
-                let (chunk_tokens, charged) =
-                    self.schedule_started_chunk(kv_store, partition, candidate, budget);
-                budget -= charged;
-                if chunk_tokens < remaining {
-                    still_started.push(candidate);
-                }
-            }
-            if budget > 0 {
-                budget -= self
-                    .admit_fresh_prompts(
-                        kv_store,
-                        context,
-                        partition,
-                        step,
-                        budget,
-                        now,
-                        pending_gate,
-                    )
-                    .taken;
-            }
-        }
+        // Prompts admitted now and not finished join after the ones already
+        // started.
         let admitted_now = self.started_prefills_mut(partition);
         still_started.append(admitted_now);
         *admitted_now = still_started;
@@ -594,42 +518,63 @@ pub(in crate::worker) trait FillPrefillBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use common::{RequestId, SessionInput};
 
-    fn ahead() -> WorkAhead {
-        WorkAhead {
-            overdue_started: 100,
-            started: vec![1000, 3000],
-            offered_overdue: 10_000,
-            offered_pending: 100_000,
+    fn prompt(request: u32, remaining: u32, overdue: bool) -> StartedPrompt {
+        StartedPrompt {
+            candidate: AdmissionCandidate {
+                request_id: RequestId(request),
+                enqueue_sequence: u64::from(request),
+                fresh_prompt_tokens: remaining,
+                remaining_output_tokens: 8,
+                session_input: SessionInput::Standalone,
+                conversation_start_time: Time::ZERO,
+                resident_prefix_tokens: 0,
+                retracted: false,
+            },
+            remaining,
+            arrival: Time::ZERO,
+            overdue,
+            hit: false,
+            rank: None,
         }
+    }
+
+    /// Started prompts of 3000 and 1000 tokens and an overdue one of 100, and
+    /// offers of 10 000 overdue and 100 000 pending tokens.
+    fn ahead(order: StartedOrder) -> WorkAhead {
+        let started = vec![
+            prompt(0, 3000, false),
+            prompt(1, 1000, false),
+            prompt(2, 100, true),
+        ];
+        let mut ahead = WorkAhead::new(fill_steps(order, QueueRules::default(), started));
+        ahead.offer(true, 10_000);
+        ahead.offer(false, 100_000);
+        ahead
     }
 
     #[test]
     fn start_order_puts_all_held_work_before_a_fresh_request() {
-        let ahead = ahead();
+        let ahead = ahead(StartedOrder::StartOrder);
         // Overdue: everything but the pending offers.
-        assert_eq!(ahead.before(StartedOrder::StartOrder, true, 0), 14_100);
-        assert_eq!(ahead.before(StartedOrder::StartOrder, false, 0), 114_100);
+        assert_eq!(ahead.before(true, 0), 14_100);
+        assert_eq!(ahead.before(false, 0), 114_100);
         assert_eq!(ahead.total(), 114_100);
     }
 
     #[test]
     fn shortest_remaining_counts_only_work_its_fill_takes_first() {
-        let ahead = ahead();
+        let ahead = ahead(StartedOrder::ShortestRemaining);
         // An overdue request waits only for the overdue offers.
-        assert_eq!(
-            ahead.before(StartedOrder::ShortestRemaining, true, 0),
-            10_000
-        );
+        assert_eq!(ahead.before(true, 5000), 10_000);
         // A pending one also waits for overdue started prompts, started
         // prompts shorter than it, and the pending offers.
-        assert_eq!(
-            ahead.before(StartedOrder::ShortestRemaining, false, 2000),
-            10_000 + 100 + 1000 + 100_000
-        );
-        assert_eq!(
-            ahead.before(StartedOrder::ShortestRemaining, false, 500),
-            10_000 + 100 + 100_000
-        );
+        assert_eq!(ahead.before(false, 500), 110_100);
+        assert_eq!(ahead.before(false, 2000), 111_100);
+        assert_eq!(ahead.before(false, 5000), 114_100);
+        // As long as a started prompt: before it.
+        assert_eq!(ahead.before(false, 1000), 110_100);
+        assert_eq!(ahead.before(false, 1001), 111_100);
     }
 }
