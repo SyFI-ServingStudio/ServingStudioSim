@@ -17,7 +17,7 @@ use crate::tests::{evaluate_speculative, model_cfg, speculative_group, speculati
 use crate::vllm_rules::Glm52VllmNvfp4DsaMoeParallel;
 
 fn parallel(rank_count: u16, max_model_len: u32) -> Glm52VllmNvfp4DsaMoeParallel {
-    Glm52VllmNvfp4DsaMoeParallel { ep_size: rank_count, nvl_num_gpu: rank_count, max_model_len, gpu_name: GPU.to_string() }
+    Glm52VllmNvfp4DsaMoeParallel { ep_size: rank_count, nvl_num_gpu: rank_count, max_model_len, gpu_name: GPU.to_string(), cudagraph_capture_sizes: Vec::new() }
 }
 
 /// Launches per iteration of the slots that `matches(kind, config)` accepts.

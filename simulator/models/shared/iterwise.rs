@@ -120,6 +120,15 @@ pub fn sorted_capture_sizes(capture_sizes: &[u32]) -> Vec<u32> {
     sizes
 }
 
+/// The sizes vLLM's MRV1 runner captures when a decode request presents `verify_width` rows (`CompilationConfig.
+/// adjust_cudagraph_sizes_for_spec_decode`): each size rounded up to whole requests, without those above the largest one asked for.
+/// Ascending, no duplicates.
+pub fn verify_capture_sizes(capture_sizes: &[u32], verify_width: u32) -> Vec<u32> {
+    let largest = capture_sizes.iter().copied().max().unwrap_or(0);
+    let whole_requests: Vec<u32> = capture_sizes.iter().map(|size| size.next_multiple_of(verify_width)).filter(|&size| size <= largest).collect();
+    sorted_capture_sizes(&whole_requests)
+}
+
 /// Layout where every layer is GQA and the KV grows only with tokens: bytes per token, over all layers and one attention TP group.
 pub fn gqa_kv_cache_layout(num_layers: u32, kv_heads: u32, head_dim: u32, kv_dtype: DType, attention_tp: u16) -> KvCacheLayout {
     let bytes_per_token = gqa_kv_bytes_per_token(u64::from(num_layers), u64::from(kv_heads), u64::from(head_dim), u64::from(head_dim), u64::from(kv_dtype.size_bytes()));

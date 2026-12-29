@@ -1,6 +1,6 @@
 //! The DeepSeek-V4 checkpoint config, the engine's kernels, what it can deploy, and how it reads an iteration.
 
-use model_shared::spec::ModelSpec;
+use model_shared::spec::{CheckpointFormat, ModelSpec};
 use contract::kv_layout::{
     ElementType, EngineOverhead, KvCacheLayout, KvCachePart, KvElements, KvPrecision,
 };
@@ -102,11 +102,8 @@ pub(crate) struct JsonDeepseekV4Config {
 
 impl DeepseekV4ModelCfg {
     pub fn from_json(path: &Path, spec: &ModelSpec) -> Result<Self> {
-        ensure!(spec.fp8, "{ARCH_KIND} requires fp8=true");
-        ensure!(
-            spec.num_layers.is_none() && spec.sim_num_layers.is_none(),
-            "{ARCH_KIND} requires the exact heterogeneous 43-layer schedule"
-        );
+        spec.require_full_depth()?;
+        spec.require_weights(CheckpointFormat::Fp8)?;
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading DeepSeek V4 config {}", path.display()))?;
         let raw: JsonDeepseekV4Config = serde_json::from_str(&text).context("parsing JSON")?;

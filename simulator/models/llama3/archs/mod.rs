@@ -7,7 +7,7 @@ mod llama3_dp_attn_tp_ffn;
 use std::path::Path;
 
 use anyhow::Result;
-use model_shared::spec::ModelSpec;
+use model_shared::spec::{CheckpointFormat, ModelSpec};
 
 pub use llama3_dense::Llama3Dense;
 pub use llama3_dense_tp::Llama3DenseTp;
@@ -15,11 +15,11 @@ pub use llama3_dp_attn_tp_ffn::Llama3DpAttnTpFfn;
 
 use crate::config::ModelCfg;
 
-/// The checkpoint's config with the layer count that `sim_num_layers` or `num_layers` asks for (the layers' shapes stay the same, so
-/// neither is a cache key).
+/// The checkpoint's config with the layer count that `num_layers` asks for (the layers' shapes stay the same, so it is no cache key).
 fn model_cfg(spec: &ModelSpec) -> Result<ModelCfg> {
+    spec.require_weights(CheckpointFormat::Unquantized)?;
     let mut cfg = ModelCfg::from_json(Path::new(&spec.model_config))?;
-    if let Some(n) = spec.sim_num_layers.or(spec.num_layers) {
+    if let Some(n) = spec.num_layers {
         cfg.num_layers = n;
     }
     Ok(cfg)

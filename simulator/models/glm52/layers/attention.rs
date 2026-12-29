@@ -8,7 +8,7 @@ use language::batch::RowCountSource;
 use language::dsl::{self, Approximation, Stash, Tensor};
 use op::{self, dsa::batched_gemm, DecodeIndexing, GemmOutput, HostRowCache, LaunchLog, PagedIndexCache, SparseDecodeContext, SparseLatentAttention, TokenIndexer};
 
-use crate::batch::{has_rows, INDEXER_PREFILL, PADDED_DECODE_ROWS};
+use crate::batch::{has_rows, INDEXER_PREFILL};
 
 const CACHE_BLOCK_SIZE: u32 = 64;
 const QUANT_GROUP: u32 = 128;
@@ -360,12 +360,6 @@ impl SparseMlaBlock {
     /// Scores and top-k of the decode requests, written to their rows of indices.
     fn select_for_decode(&self, query: Tensor, head_weights: Tensor, indices: Tensor) {
         let indexer = &self.indexer;
-        let index_bytes = Dim::param("index_topk", indexer.top_k) * 4;
-        // Only decode requests with unequal rows are padded and later split again; no current deployment has them, so the row count is 0.
-        let packs = has_rows(PADDED_DECODE_ROWS);
-        // Per head: head_dim fp8 values and one fp32 scale.
-        let packed_bytes = indexer.heads.clone() * (indexer.head_dim.clone() + DType::Fp32.size_bytes());
-        dsl::when(&packs, || op::elementwise_with_bytes("indexer.decode_pack", &[query], PADDED_DECODE_ROWS, packed_bytes.clone(), packed_bytes.clone(), packed_bytes, DType::Fp8E4m3));
         let decode = DecodeIndexing {
             rows_per_request: self.path.verify_width,
             tokens_per_key: 1,
@@ -375,7 +369,6 @@ impl SparseMlaBlock {
         };
         let logits = op::paged_index_logits_decode("indexer.decode_logits", query, head_weights, &self.scoring, &decode);
         op::paged_index_topk_decode("indexer.decode_topk", logits, indices, indexer, &decode);
-        dsl::when(&packs, || op::elementwise_with_bytes("indexer.decode_unpack", &[indices], PADDED_DECODE_ROWS, index_bytes.clone(), index_bytes, indices.last_dim(), DType::Fp32));
     }
 }
 

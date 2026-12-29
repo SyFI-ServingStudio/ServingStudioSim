@@ -43,7 +43,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4PpPar
     if parallel.max_model_len == 0 || parallel.max_model_len > model.max_context.get() {
         return invalid(format!("max_model_len {} is outside the checkpoint's range", parallel.max_model_len));
     }
-    let single_gpu = Glm52VllmNvfp4DsaMoeParallel { ep_size: 1, nvl_num_gpu: 1, max_model_len: parallel.max_model_len, gpu_name: parallel.gpu_name.clone() };
+    let single_gpu = Glm52VllmNvfp4DsaMoeParallel { ep_size: 1, nvl_num_gpu: 1, max_model_len: parallel.max_model_len, gpu_name: parallel.gpu_name.clone(), cudagraph_capture_sizes: Vec::new() };
     let stages = pp_indices(model.num_layers, parallel.pp_size).into_iter().enumerate().map(|(index, (start, end))| {
         let recording = dsl::record(&parallel.gpu_name, || {
             dsl::provide_row_counts(crate::batch::PROVIDED_ROW_COUNTS);

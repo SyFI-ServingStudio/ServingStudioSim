@@ -12,7 +12,7 @@
 
 use contract::{PrefixRedistribution, SpeculativeArchInput, UnifiedArchInput, split_short_appends};
 use crate::config::{AttentionPlacement, MinimaxM4Parallel};
-use language::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
+use language::batch::{graph_padded_tokens, BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use model_shared::dspark_draft::{context_in_window, with_draft_rows};
 
 // ───── Batch names ─────
@@ -173,8 +173,7 @@ impl BatchRules {
         batch.decode_requests.extend(short_appends.into_iter().map(|context| DecodeRequest::single(context.max(self.rows_per_request()))));
         // A group with no rows is not padded: it runs nothing.
         if rows > 0 {
-            // The first capture size that fits, in the order given.
-            batch.padded_token_count = self.parallel.cudagraph_capture_sizes.iter().copied().find(|&size| size >= rows).unwrap_or(rows);
+            batch.padded_token_count = graph_padded_tokens(&self.parallel.cudagraph_capture_sizes, rows);
         }
         Ok(Step { batch, logits_rows, draft_context })
     }

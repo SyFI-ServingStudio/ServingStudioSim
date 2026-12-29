@@ -1,5 +1,5 @@
 //! The DeepSeek-V4.1-Flash checkpoint config and what each layer is.
-use model_shared::spec::ModelSpec;
+use model_shared::spec::{CheckpointFormat, ModelSpec};
 use op::compound::paged_token_indexer::CandidateRole;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
@@ -158,14 +158,8 @@ pub(crate) struct JsonDeepseekV41Config {
 
 impl DeepseekV41ModelCfg {
     pub fn from_json(path: &Path, spec: &ModelSpec) -> Result<Self> {
-        ensure!(
-            spec.fp8,
-            "{ARCH_KIND} requires fp8=true (MXFP8 dense GEMMs, FP8 KV)"
-        );
-        ensure!(
-            spec.num_layers.is_none() && spec.sim_num_layers.is_none(),
-            "{ARCH_KIND} requires the exact heterogeneous 40-layer schedule"
-        );
+        spec.require_full_depth()?;
+        spec.require_weights(CheckpointFormat::Fp8)?;
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading DeepSeek V4.1 config {}", path.display()))?;
         let raw: JsonDeepseekV41Config = serde_json::from_str(&text).context("parsing JSON")?;
@@ -381,7 +375,6 @@ mod tests {
         ModelSpec {
             model_config: config_file(CONFIG).display().to_string(),
             num_layers: None,
-            sim_num_layers: None,
             fp8: true,
         }
     }

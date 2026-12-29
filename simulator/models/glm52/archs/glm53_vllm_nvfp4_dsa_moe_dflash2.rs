@@ -3,13 +3,13 @@
 use anyhow::{Context, Result};
 use model_shared::dflash2_draft::Dflash2DraftChain;
 use model_shared::routing::ExpertDemandSource;
-use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
+use model_shared::spec::{ArchParams, CheckpointFormat, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
 use kernel::PerfApiBridge;
 use language::compile::LayerFolding;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
-use super::{num_sparse_layers, nvfp4_model_cfg};
+use super::{num_sparse_layers, model_cfg};
 use crate::dflash2::Dflash2Deployment;
 use crate::programs::tensor_parallel::{self, UnisonGlm52TpModel};
 use crate::vllm_rules::Glm52VllmNvfp4DsaMoeParallel;
@@ -83,11 +83,15 @@ pub struct Glm53VllmNvfp4DsaMoeDflash2 {
     #[serde(default)]
     #[param(cache_key)]
     pub token_corpus_file: Option<String>,
+    /// vLLM `--cudagraph-capture-sizes`: rows outside attention launch at the
+    /// next captured size. Empty: eager (no padding).
+    #[serde(default)]
+    pub cudagraph_capture_sizes: Vec<u32>,
 }
 
 impl Glm53VllmNvfp4DsaMoeDflash2 {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonGlm52TpModel> {
-        let model = nvfp4_model_cfg(&self.model)?;
+        let model = model_cfg(&self.model, CheckpointFormat::Nvfp4)?;
         let source = ExpertDemandSource {
             kind: self.routing,
             seed: self.routing_seed,
@@ -112,6 +116,7 @@ impl Glm53VllmNvfp4DsaMoeDflash2 {
             nvl_num_gpu: self.nvl_num_gpu,
             max_model_len: self.max_model_len,
             gpu_name: gpu.to_string(),
+            cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),
         };
         tensor_parallel::build_dflash2(name, &model, &parallel, &demand, &dflash2, LayerFolding::AllIdentical, bridge).context(BUILD_CONTEXT)
     }

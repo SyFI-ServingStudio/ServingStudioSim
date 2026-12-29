@@ -1,6 +1,5 @@
 //! The Ergo model config, the deployment parameters and the KV cache layout.
 
-use common::Fabric;
 use contract::kv_layout::{
     EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole, PartStorage,
 };
@@ -185,7 +184,6 @@ pub struct ErgoParallel {
     pub tp_size: u16,
     pub dp_size: u16,
     pub gpu_name: String,
-    pub ep_fabric: Fabric,
     pub max_model_len: u32,
     pub max_batch_tokens: u32,
     pub cudagraph_capture_sizes: Vec<u32>,
@@ -208,17 +206,6 @@ impl ErgoParallel {
             .unwrap_or(self.max_batch_tokens)
             .max(self.max_batch_tokens)
     }
-}
-
-pub(crate) fn graph_padded(sizes: &[u32], tokens: u32) -> u32 {
-    if tokens == 0 || sizes.is_empty() {
-        return tokens;
-    }
-    sizes
-        .iter()
-        .copied()
-        .find(|&s| s >= tokens)
-        .unwrap_or(tokens)
 }
 
 /// Pool 0 KV cache layout matching live `8×B200` capture (`c8192_pw`):

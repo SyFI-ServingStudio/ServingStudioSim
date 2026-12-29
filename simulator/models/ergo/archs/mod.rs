@@ -7,9 +7,8 @@ mod ergo_vllm_mxfp4_tp_attn_ep_moe_dspark;
 
 use std::path::Path;
 
-use anyhow::{bail, ensure, Result};
-use common::Fabric;
-use model_shared::spec::ModelSpec;
+use anyhow::Result;
+use model_shared::spec::{CheckpointFormat, ModelSpec};
 
 pub use ergo_vllm_mxfp4_pp::ErgoVllmMxfp4Pp;
 pub use ergo_vllm_mxfp4_tp_attn_ep_moe::ErgoVllmMxfp4TpAttnEpMoe;
@@ -19,18 +18,8 @@ use crate::config::ErgoModelCfg;
 
 /// The checkpoint's config. Layers cannot be cut or scaled: which layers are dense, sliding-window or global is fixed.
 fn model_cfg(spec: &ModelSpec) -> Result<ErgoModelCfg> {
-    ensure!(
-        spec.num_layers.is_none() && spec.sim_num_layers.is_none(),
-        "Ergo rejects num_layers/sim_num_layers overrides: the hybrid schedule is fixed"
-    );
+    spec.require_full_depth()?;
+    spec.require_weights(CheckpointFormat::Mxfp4)?;
     ErgoModelCfg::from_json(Path::new(&spec.model_config))
 }
 
-/// The `ep_fabric` param.
-fn ep_fabric(name: Option<&str>) -> Result<Fabric> {
-    Ok(match name.unwrap_or("nvlink") {
-        "nvlink" => Fabric::Nvlink,
-        "infiniband" => Fabric::Infiniband,
-        other => bail!("ep_fabric must be nvlink or infiniband, got {other:?}"),
-    })
-}

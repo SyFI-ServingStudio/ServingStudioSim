@@ -22,12 +22,8 @@ pub(crate) struct NormalizedGroup {
 pub const ATTENTION: &str = "attention";
 /// Rows that need logits: every verify row, plus one per prefill request.
 pub const LOGITS_ROWS: RowCountSource = RowCountSource::Named("logits_rows");
-/// In the attention batch: rows of decode requests that must be padded to equal length before scoring; 0 if they already match.
-pub const PADDED_DECODE_ROWS: RowCountSource = RowCountSource::Named("padded_decode_rows");
-/// Row counts the batches built here give (some only the named batch they are counted on).
-pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
-    LOGITS_ROWS, PADDED_DECODE_ROWS,
-];
+/// Row counts the batches built here give.
+pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[LOGITS_ROWS];
 
 /// In the attention batch: the (prefix, rows) that the indexer's prefill steps (read keys, score, top-k) run on. With the indexer sharded
 /// by context they differ from the rank's own prefill requests, and a rank with no requests still has work.
@@ -47,12 +43,9 @@ pub(super) fn rows(token_count: u32, request_count: u32) -> IterationBatch {
 
 /// The [`ATTENTION`] batch. If only the longest context is given, every decode request is priced at it. verify_width: rows per request.
 pub(super) fn attention_batch(input: &Glm52DsaAttnLocalInput, request_count: u32, verify_width: u32) -> IterationBatch {
-    let (contexts, padded_rows) = match &input.decode {
-        None => (Vec::new(), 0),
-        Some(decode) => (
-            decode.context_lens.clone().unwrap_or_else(|| vec![decode.context_len; decode.batch_size as usize]),
-            if decode.requires_padding { decode.batch_size * verify_width } else { 0 },
-        ),
+    let contexts = match &input.decode {
+        None => Vec::new(),
+        Some(decode) => decode.context_lens.clone().unwrap_or_else(|| vec![decode.context_len; decode.batch_size as usize]),
     };
     let chunk_pairs = |query_cache_pairs: &[(u32, u32)]| -> Vec<(u32, u32)> { query_cache_pairs.iter().map(|&(queries, context)| (context - queries, queries)).collect() };
     let indexer_pairs = input.indexer_logits_pairs.as_ref().unwrap_or(&input.prefill_query_cache_pairs);
@@ -61,7 +54,7 @@ pub(super) fn attention_batch(input: &Glm52DsaAttnLocalInput, request_count: u32
         prefill_chunk_pairs: chunk_pairs(&input.prefill_query_cache_pairs),
         decode_requests: contexts.into_iter().map(|kv_len| DecodeRequest { kv_len, query_len: verify_width, committed_rows: 0 }).collect(),
         ..rows(input.num_new_tokens, request_count)
-    }.with_row_count("padded_decode_rows", padded_rows).with_named_batch(INDEXER_PREFILL, indexer_prefill)
+    }.with_named_batch(INDEXER_PREFILL, indexer_prefill)
 }
 
 /// The batch of one attention group.
@@ -88,7 +81,7 @@ pub(crate) fn request_endpoint_batch(group: &NormalizedGroup, context_advance: u
     let attention = IterationBatch { decode_requests, ..rows(group.request_count, group.request_count) };
     rows(group.request_count, group.request_count)
         .with_row_count("logits_rows", group.request_count)
-        .with_named_batch(ATTENTION, attention.with_row_count("padded_decode_rows", 0).with_named_batch(INDEXER_PREFILL, IterationBatch::default()))
+        .with_named_batch(ATTENTION, attention.with_named_batch(INDEXER_PREFILL, IterationBatch::default()))
 }
 
 #[derive(Clone, Debug)]
@@ -97,7 +90,6 @@ pub struct Glm52DsaAttnLocalDecodeInput {
     pub context_len: u32,
     /// Exact per-request KV lengths when production metadata is available.
     pub context_lens: Option<Vec<u32>>,
-    pub requires_padding: bool,
 }
 
 #[derive(Clone, Debug, Default)]

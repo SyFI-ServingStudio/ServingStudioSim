@@ -3,13 +3,13 @@
 use anyhow::{Context, Result};
 use model_shared::iterwise::UnisonIterwiseModel;
 use model_shared::routing::ExpertDemandSource;
-use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
+use model_shared::spec::{ArchParams, CheckpointFormat, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
 use kernel::PerfApiBridge;
 use language::compile::LayerFolding;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
-use super::{num_sparse_layers, nvfp4_model_cfg, MTP_MODES};
+use super::{num_sparse_layers, model_cfg, MTP_MODES};
 use crate::config::Glm52MtpMode;
 use crate::programs::sglang_tensor_parallel::rules::Glm52SglangNvfp4TpDsaMoeParallel;
 use crate::programs::sglang_tensor_parallel;
@@ -50,7 +50,7 @@ pub struct Glm52SglangNvfp4TpDsaMoe {
 
 impl Glm52SglangNvfp4TpDsaMoe {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel> {
-        let model = nvfp4_model_cfg(&self.model)?;
+        let model = model_cfg(&self.model, CheckpointFormat::Nvfp4)?;
         // Every TP rank owns every expert, so routing is resolved at one expert-parallel rank.
         let source = ExpertDemandSource {
             kind: self.routing,

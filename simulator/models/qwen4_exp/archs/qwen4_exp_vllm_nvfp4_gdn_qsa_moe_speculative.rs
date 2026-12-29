@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use model_shared::routing::ExpertDemandSource;
-use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
+use model_shared::spec::{ArchParams, CheckpointFormat, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
 use kernel::PerfApiBridge;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
@@ -87,10 +87,8 @@ pub struct Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative {
 
 impl Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonQwen4ExpModel> {
-        ensure!(
-            self.model.num_layers.is_none() && self.model.sim_num_layers.is_none(),
-            "Qwen4Exp architecture rejects num_layers/sim_num_layers overrides; the exact GDN/QSA layer schedule is required"
-        );
+        self.model.require_full_depth()?;
+        self.model.require_weights(CheckpointFormat::ModelOptMixed)?;
         let model = Qwen4ExpModelCfg::from_json(Path::new(&self.model.model_config)).context("loading Qwen4Exp config")?;
         // The body's MoE layers. A corpus captured with MTP on records the MTP layer as one more.
         let num_routed_layers = model.num_layers();

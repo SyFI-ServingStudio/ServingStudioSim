@@ -10,6 +10,9 @@
 //! ```
 //! All ranks do the same work, except the routed experts, which are ordered by load. Wall time is the slowest rank's, so each part is a
 //! `dsl::per_rank` region.
+//!
+//! A step that replays a CUDA graph launches the graph's rows (`PaddedTokens`) outside attention. Attention is priced on the real rows; in
+//! the engine only the indexer's search, the sparse attention and V-up run on those, and the projections around them on the graph's.
 
 #[cfg(test)]
 pub(crate) mod program_tests;
@@ -31,6 +34,7 @@ use language::batch::{IterationBatch, RowCountSource};
 use language::compile::{CompiledProgram, LayerFolding};
 use language::dsl::{self, program, Extent, Tensor};
 use model_shared::dflash2_draft::{draft_batches, Dflash2Draft};
+use model_shared::iterwise::verify_capture_sizes;
 use op::{self, AllReduceNormNames, CommunicationGroup, FusedAllReduceLimit, GemmOutput};
 use model_shared::dflash2_draft::checkpoint::GLM53_DFLASH2;
 
@@ -43,7 +47,7 @@ use crate::layers::ffn::{routing, ExpertSplit, MoeWeights};
 use crate::layers::mtp::MtpEnds;
 
 /// The recurrent MTP passes: one row per request.
-const RECURRENT_DRAFT: &str = "recurrent_draft";
+pub(crate) const RECURRENT_DRAFT: &str = "recurrent_draft";
 
 const FUSED_ALL_REDUCE_BACKENDS: &[&str] = &["flashinfer_trtllm"];
 
@@ -89,13 +93,14 @@ impl TensorParallel {
 
     fn layer(&self, layer: &DecoderLayer, hidden: Hidden, selected: &mut Option<SelectedTokens>) -> Hidden {
         let shared_index = *selected;
+        // Attention reads the real rows, at the full verify width; everything else launches with the CUDA graph's rows.
         let (partial, layer_index) = dsl::on_batch(ATTENTION, || self.each_rank(|_| {
             let mut rank_selected = shared_index;
-            (layer.attention.forward(hidden.sublayer_output, hidden.residual, &mut rank_selected), rank_selected)
+            let input = |value: Tensor, name: &str| dsl::view_with_rows(value, RowCountSource::Tokens, name);
+            (layer.attention.forward(input(hidden.sublayer_output, "attention.input_rows"), input(hidden.residual, "attention.residual_rows"), &mut rank_selected), rank_selected)
         }));
         *selected = layer_index;
-        // Attention launches at the full verify width; from here on only the real rows.
-        let partial = dsl::view_with_rows(partial, RowCountSource::Tokens, "attention.output_rows");
+        let partial = dsl::view_with_rows(partial, RowCountSource::PaddedTokens, "attention.output_rows");
         let names = AllReduceNormNames { all_reduce: "attention.all_reduce", fused: Some("attention.all_reduce_residual_norm") };
         let (residual, normed) = op::all_reduce_then_norm(&names, partial, hidden.residual, layer.post_attention_norm, self.group, FusedAllReduceLimit::VllmMessageSize,
             |summed| self.each_rank(|_| op::residual_rms_norm("post_attention_norm", summed, hidden.residual, layer.post_attention_norm)));
@@ -183,7 +188,7 @@ impl Target {
         }
     }
 
-    /// Returns the hidden after the final norm [Tokens, hidden] and the logits.
+    /// Returns the hidden after the final norm [PaddedTokens, hidden] and the logits.
     pub fn forward(&self) -> (Tensor, Tensor) {
         let hidden = self.forward_layers(0..self.layers.len(), self.embed(), &mut None);
         self.output_head(hidden)
@@ -193,16 +198,16 @@ impl Target {
     /// indices if its first layer shares top-k.
     #[program("stage")]
     pub fn stage(&self, layers: Range<usize>) {
-        let row = |width: Dim| vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(width)];
+        let row = |rows: RowCountSource, width: Dim| vec![Extent::BatchRows(rows), Extent::Fixed(width)];
         let hidden_width = self.final_norm.last_dim();
         let hidden = if layers.start == 0 { self.embed() } else {
             Hidden {
-                sublayer_output: dsl::input_port("sublayer_output", row(hidden_width.clone()), DType::Bf16, false),
-                residual: dsl::input_port("residual", row(hidden_width), DType::Bf16, false),
+                sublayer_output: dsl::input_port("sublayer_output", row(RowCountSource::PaddedTokens, hidden_width.clone()), DType::Bf16, false),
+                residual: dsl::input_port("residual", row(RowCountSource::PaddedTokens, hidden_width), DType::Bf16, false),
             }
         };
         let mut selected = (!self.layers[layers.start].attention.computes_index()).then(|| SelectedTokens {
-            indices: dsl::input_port("selected_tokens", row(Dim::param("index_topk", self.index_top_k)), DType::Fp32, false),
+            indices: dsl::input_port("selected_tokens", row(RowCountSource::Tokens, Dim::param("index_topk", self.index_top_k)), DType::Fp32, false),
             indexer_query: None,
             missing_rows: None,
         });
@@ -217,7 +222,7 @@ impl Target {
 
     fn embed(&self) -> Hidden {
         let tensor_parallel = self.tensor_parallel;
-        let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::lit(2))], DType::Fp32, false);
+        let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(Dim::lit(2))], DType::Fp32, false);
         let embedded = tensor_parallel.each_rank(|_| op::embedding_with_token_ids("embedding", token_ids, self.embedding));
         let embedded = tensor_parallel.all_reduce("embedding_all_reduce", embedded);
         Hidden { sublayer_output: embedded, residual: embedded }
@@ -255,17 +260,19 @@ impl Glm52 {
         let draft = match &self.draft {
             Draft::None => return,
             Draft::Mtp(draft) => draft,
-            Draft::Dflash2(draft) => return dsl::output_port("draft_scores", vec![draft.forward(hidden)]),
+            Draft::Dflash2(draft) => {
+                let hidden = dsl::view_with_rows(hidden, RowCountSource::Tokens, "draft_hidden");
+                return dsl::output_port("draft_scores", vec![draft.forward(hidden)]);
+            }
         };
         let (tensor_parallel, first_layer) = (self.target.tensor_parallel, self.target.layers.len());
         let mut selected = None;
         let hidden = dsl::in_layer(first_layer, || draft.first.forward(&tensor_parallel, hidden, &mut selected));
         dsl::on_batch(RECURRENT_DRAFT, || {
             // Only each request's last row goes on; the shared indices are taken at that row too.
-            let last_rows = |value: Tensor, name: &str| dsl::view_with_rows(value, RowCountSource::Tokens, name);
-            let hidden = last_rows(hidden, "mtp.last_hidden");
+            let hidden = dsl::view_with_rows(hidden, RowCountSource::PaddedTokens, "mtp.last_hidden");
             let first = selected.expect("the first MTP pass computes its own top-k");
-            let mut selected = Some(SelectedTokens { indices: dsl::on_batch(ATTENTION, || last_rows(first.indices, "mtp.last_selected_tokens")), ..first });
+            let mut selected = Some(SelectedTokens { indices: dsl::on_batch(ATTENTION, || dsl::view_with_rows(first.indices, RowCountSource::Tokens, "mtp.last_selected_tokens")), ..first });
             (1..draft.draft_tokens as usize).fold(hidden, |hidden, step| {
                 dsl::in_layer(first_layer + step, || draft.recurrent.forward(&tensor_parallel, hidden, &mut selected))
             })
@@ -399,6 +406,7 @@ fn build_program(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4D
         block_draft: matches!(proposer, Proposer::Dflash2(_)),
         max_model_len: parallel.max_model_len,
         rank_count: parallel.ep_size,
+        capture_sizes: verify_capture_sizes(&parallel.cudagraph_capture_sizes, draft_tokens + 1),
         kv_cache_layout: layout,
     })
 }
@@ -414,6 +422,8 @@ pub struct UnisonGlm52TpModel {
     block_draft: bool,
     max_model_len: u32,
     rank_count: u16,
+    /// The graphs the engine captured, ascending; empty when it runs eager.
+    capture_sizes: Vec<u32>,
     kv_cache_layout: KvCacheLayout,
 }
 
@@ -425,14 +435,14 @@ fn only_group(batch: NormalizedBatch) -> Result<NormalizedGroup, String> {
 
 impl UnisonGlm52TpModel {
     fn iteration_batch(&self, input: &UnifiedArchInput) -> Result<IterationBatch, String> {
-        Ok(group_batch(&only_group(normalize_input(input, self.rank_count, self.max_model_len)?)?, 1))
+        Ok(group_batch(&only_group(normalize_input(input, self.rank_count, self.max_model_len)?)?, 1).with_graph_padding(&self.capture_sizes))
     }
 
-    fn speculative_batch(&self, input: &SpeculativeArchInput) -> Result<IterationBatch, String> {
+    pub(crate) fn speculative_batch(&self, input: &SpeculativeArchInput) -> Result<IterationBatch, String> {
         // With MTP a group's verify requests all have full width or all go to the prefill side; with DFlash2 only shortened ones do.
         let split = if self.block_draft { VerifyDecodeSplit::ByQueryLength } else { VerifyDecodeSplit::UniformQueryLength };
         let group = only_group(normalize_speculative_input(input, self.draft_tokens, self.max_model_len, split)?)?;
-        let batch = group_batch(&group, self.draft_tokens + 1);
+        let batch = group_batch(&group, self.draft_tokens + 1).with_graph_padding(&self.capture_sizes);
         if self.block_draft {
             return Ok(draft_batches(batch, &input.groups[0], self.draft_tokens));
         }
@@ -440,7 +450,8 @@ impl UnisonGlm52TpModel {
             return Ok(batch);
         }
         // At recurrent pass i each request is i tokens longer; the fold is priced once, at the mean of 1..=draft_tokens − 1, rounded up.
-        Ok(batch.with_named_batch(RECURRENT_DRAFT, request_endpoint_batch(&group, self.draft_tokens.div_ceil(2), self.max_model_len)))
+        let recurrent = request_endpoint_batch(&group, self.draft_tokens.div_ceil(2), self.max_model_len).with_graph_padding(&self.capture_sizes);
+        Ok(batch.with_named_batch(RECURRENT_DRAFT, recurrent))
     }
 }
 

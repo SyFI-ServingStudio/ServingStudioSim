@@ -208,14 +208,6 @@ impl Glm53FlashQuant {
         }
         Ok(())
     }
-
-    /// The arch-tag word for this scheme.
-    pub fn tag(self) -> &'static str {
-        match self {
-            Self::Fp8Block => "fp8",
-            Self::Nvfp4 => "nvfp4",
-        }
-    }
 }
 
 impl Glm53FlashModelCfg {
@@ -548,15 +540,6 @@ pub(crate) fn hybrid_block_tokens(kda_state_page_bytes: u64, mla_bytes_per_token
         kda_state_page_bytes,
         mla_bytes_per_token,
     )
-}
-
-/// The row count vLLM runs a CUDA-graph replay on: the smallest captured size
-/// that holds `tokens`, or `tokens` itself above the largest (eager).
-pub(crate) fn graph_padded_tokens(sorted_sizes: &[u32], tokens: u32) -> u32 {
-    match sorted_sizes.binary_search(&tokens) {
-        Ok(_) => tokens,
-        Err(index) => sorted_sizes.get(index).copied().unwrap_or(tokens),
-    }
 }
 
 /// What one iteration of a deployment without attention DP must satisfy.
@@ -987,17 +970,6 @@ mod tests {
                 assert_eq!(row, want, "{suffix}");
             }
         }
-    }
-
-    #[test]
-    fn graph_padding_rounds_up_to_the_next_captured_size() {
-        let sizes = [1, 2, 4, 8, 16, 24];
-        let padded: Vec<u32> = [1, 3, 5, 16, 17, 24, 25]
-            .iter()
-            .map(|&t| graph_padded_tokens(&sizes, t))
-            .collect();
-        assert_eq!(padded, [1, 4, 8, 16, 24, 24, 25]);
-        assert_eq!(graph_padded_tokens(&[], 7), 7);
     }
 
     #[test]

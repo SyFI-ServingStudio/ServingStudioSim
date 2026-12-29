@@ -2,13 +2,13 @@
 
 use anyhow::{ensure, Context, Result};
 use model_shared::routing::ExpertDemandSource;
-use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
+use model_shared::spec::{ArchParams, CheckpointFormat, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
 use kernel::PerfApiBridge;
 use language::compile::LayerFolding;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
-use super::{num_sparse_layers, nvfp4_model_cfg, MTP_MODES};
+use super::{num_sparse_layers, model_cfg, MTP_MODES};
 use crate::config::Glm52MtpMode;
 use crate::programs::tensor_parallel::{self, MtpDeployment, UnisonGlm52TpModel};
 use crate::vllm_rules::Glm52VllmNvfp4DsaMoeParallel;
@@ -82,6 +82,10 @@ pub struct Glm52VllmNvfp4DsaMoeSpeculative {
     #[serde(default)]
     #[param(cache_key)]
     pub token_corpus_file: Option<String>,
+    /// vLLM `--cudagraph-capture-sizes`: rows outside attention launch at the
+    /// next captured size. Empty: eager (no padding).
+    #[serde(default)]
+    pub cudagraph_capture_sizes: Vec<u32>,
 }
 
 impl Glm52VllmNvfp4DsaMoeSpeculative {
@@ -90,7 +94,7 @@ impl Glm52VllmNvfp4DsaMoeSpeculative {
             self.mtp_mode != Glm52MtpMode::Off,
             "a speculative GLM must run its MTP layer; mtp_mode=off leaves it with nothing to draft with"
         );
-        let model = nvfp4_model_cfg(&self.model)?;
+        let model = model_cfg(&self.model, CheckpointFormat::Nvfp4)?;
         let source = ExpertDemandSource {
             kind: self.routing,
             seed: self.routing_seed,
@@ -116,6 +120,7 @@ impl Glm52VllmNvfp4DsaMoeSpeculative {
             nvl_num_gpu: self.nvl_num_gpu,
             max_model_len: self.max_model_len,
             gpu_name: gpu.to_string(),
+            cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),
         };
         tensor_parallel::build_speculative(name, &model, &parallel, &demand, &mtp, LayerFolding::AllIdentical, bridge).context(BUILD_CONTEXT)
     }

@@ -23,7 +23,7 @@ pub(crate) const GPU: &str = "NVIDIA B200";
 
 pub(crate) fn model_cfg() -> DeepseekV41ModelCfg {
     let config = config_file("deepseek_v41_flash.json");
-    let spec = ModelSpec { model_config: config.to_str().unwrap().into(), num_layers: None, sim_num_layers: None, fp8: true };
+    let spec = ModelSpec { model_config: config.to_str().unwrap().into(), num_layers: None, fp8: true };
     DeepseekV41ModelCfg::from_json(&config, &spec).unwrap()
 }
 

@@ -16,7 +16,7 @@ use anyhow::{bail, ensure, Context, Result};
 use contract::weight_layout::WeightLayout;
 use contract::DsaCpScope;
 use model_shared::dflash2_draft::checkpoint::GLM53_FLASH_DFLASH2;
-use model_shared::spec::ModelSpec;
+use model_shared::spec::{CheckpointFormat, ModelSpec};
 use kernel::bridge::DType;
 
 pub use glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2;
@@ -32,25 +32,12 @@ use crate::config::{dflash2_draft_weights, Glm53FlashKernelPath, Glm53FlashModel
 
 /// The exact config, which must declare the arch's quantization (`fp8: true` exactly for the FP8 block checkpoint).
 fn checkpoint_config(spec: &ModelSpec, quant: Glm53FlashQuant) -> Result<Glm53FlashModelCfg> {
-    ensure!(
-        spec.num_layers.is_none() && spec.sim_num_layers.is_none(),
-        "GLM-5.3-Flash architecture rejects num_layers/sim_num_layers overrides; the exact hybrid 45-layer schedule is required"
-    );
-    let model = Glm53FlashModelCfg::from_json(Path::new(&spec.model_config)).context("loading GLM-5.3-Flash config")?;
-    ensure!(
-        model.quant == quant,
-        "{} declares a {} checkpoint, but the arch is the {} one",
-        spec.model_config,
-        model.quant.tag(),
-        quant.tag()
-    );
-    ensure!(
-        spec.fp8 == (quant == Glm53FlashQuant::Fp8Block),
-        "GLM-5.3-Flash {}: set fp8: {}",
-        quant.tag(),
-        quant == Glm53FlashQuant::Fp8Block
-    );
-    Ok(model)
+    spec.require_full_depth()?;
+    spec.require_weights(match quant {
+        Glm53FlashQuant::Fp8Block => CheckpointFormat::Fp8,
+        Glm53FlashQuant::Nvfp4 => CheckpointFormat::Nvfp4,
+    })?;
+    Glm53FlashModelCfg::from_json(Path::new(&spec.model_config)).context("loading GLM-5.3-Flash config")
 }
 
 fn checked_kernel_path(path: Glm53FlashKernelPath) -> Result<Glm53FlashKernelPath> {
@@ -124,7 +111,7 @@ mod tests {
         nvfp4("glm53_flash_nvfp4.json", false).unwrap();
         fp8("glm53_flash.json", true).unwrap();
         let wrong = nvfp4("glm53_flash.json", false).unwrap_err().to_string();
-        assert!(wrong.contains("declares a fp8 checkpoint"), "{wrong}");
+        assert!(wrong.contains("declares Fp8 weights"), "{wrong}");
         assert!(fp8("glm53_flash_nvfp4.json", true).is_err());
         assert!(nvfp4("glm53_flash_nvfp4.json", true).is_err());
     }

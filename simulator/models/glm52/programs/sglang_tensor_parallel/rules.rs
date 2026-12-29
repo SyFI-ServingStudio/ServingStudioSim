@@ -59,7 +59,6 @@ impl NormalizedBatch {
                         batch_size: self.group.decode_tokens,
                         context_len,
                         context_lens,
-                        requires_padding: false,
                     }
                 }),
                 indexer_logits_pairs: None,
@@ -149,7 +148,6 @@ pub(crate) fn normalize_input(
                     batch_size: decode_tokens,
                     context_len,
                     context_lens: Some(source.decode_kv_lens.clone()),
-                    requires_padding: false,
                 }),
                 indexer_logits_pairs: None,
             },
@@ -226,7 +224,6 @@ mod tests {
         assert_eq!(decode.batch_size, 2);
         assert_eq!(decode.context_len, 91);
         assert_eq!(decode.context_lens.as_deref(), Some(&[64, 91][..]));
-        assert!(!decode.requires_padding);
         assert_eq!(normalized.group.request_count, 4);
 
         let mtp = normalized.decode_only();

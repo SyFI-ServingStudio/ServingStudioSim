@@ -182,7 +182,7 @@ def _assert_merged(output: Path, report) -> None:
     ]
     assert _select(layout.kind_file(output, "gamma"), rows.format("gamma")) == [(3, 0.5, "bbb")]
     payload = report.to_dict()
-    assert payload["report_schema_version"] == 2
+    assert payload["report_schema_version"] == 3
     assert sorted(payload["output"]["files"]) == ["alpha", "beta", "gamma"]
     assert payload["summary"]["table_count"] == 3
     assert payload["summary"]["inserted_rows"] == 2

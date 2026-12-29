@@ -43,7 +43,7 @@ derived:
   engram_fetch: "'none' if engine == 'deepinfer' else 'uva'"
   max_model_len: "1048576 if engine == 'deepinfer' else 131072"
   max_num_batched_tokens: "4096 if engine == 'deepinfer' else 2048"
-  deepinfer_graph_interval: "32 if engine == 'deepinfer' else 8"
+  deepinfer_graph_interval: "32 if engine == 'deepinfer' else None"
   sampler_top_logprobs: "5 if engine == 'deepinfer' else 0"
 compound:
   workload:

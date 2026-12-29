@@ -8,6 +8,7 @@
 #[cfg(test)]
 mod program_tests;
 
+use model_shared::iterwise::sorted_capture_sizes;
 use contract::UnifiedArchInput;
 use crate::config::{hybrid_block_tokens, hybrid_kv_cache_layout, check_input};
 use crate::config::Glm53FlashWeightPlacement;
@@ -78,9 +79,7 @@ pub fn build(name: String, model: &Glm53FlashModelCfg, parallel: &Glm53FlashVllm
     }).collect();
     let whole_layout = layout(model.num_dsa_layers(), model.kda_layers.len() as u32).sharded(u32::from(parallel.pp_size));
     let activation_bytes = u64::from(model.hc_mult) * u64::from(model.hidden) * u64::from(DType::Bf16.size_bytes());
-    let mut cudagraph_capture_sizes = parallel.cudagraph_capture_sizes.clone();
-    cudagraph_capture_sizes.sort_unstable();
-    cudagraph_capture_sizes.dedup();
+    let cudagraph_capture_sizes = sorted_capture_sizes(&parallel.cudagraph_capture_sizes);
     let mut pipeline = Pipeline::new(name, Batches { max_model_len: parallel.max_model_len, cudagraph_capture_sizes }, stages, whole_layout, activation_bytes);
     let layer_stages = ranges.iter().enumerate().flat_map(|(stage, &(start, end))| (start..end).map(move |_| stage as u32)).collect();
     pipeline.weights = Some(model.weight_layout(&Glm53FlashWeightPlacement::pipeline(layer_stages)));

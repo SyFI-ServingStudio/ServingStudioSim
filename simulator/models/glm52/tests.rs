@@ -1,6 +1,7 @@
 //! What the TP deployments refuse, the row limits their launches switch at, and the builders the other glm52 tests share. The numbers are
 //! in `tests/golden/arch/deployments/glm52_*` and `glm53_vllm_*`.
 
+use model_shared::iterwise::verify_capture_sizes;
 use model_shared::routing::resolve_routing_source;
 use model_shared::spec::RoutingKind;
 use contract::{ArchGroupInput, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
@@ -47,7 +48,7 @@ impl Routing {
 }
 
 fn parallel(rank_count: u16, max_model_len: u32) -> Glm52VllmNvfp4DsaMoeParallel {
-    Glm52VllmNvfp4DsaMoeParallel { ep_size: rank_count, nvl_num_gpu: rank_count, max_model_len, gpu_name: GPU.to_string() }
+    Glm52VllmNvfp4DsaMoeParallel { ep_size: rank_count, nvl_num_gpu: rank_count, max_model_len, gpu_name: GPU.to_string(), cudagraph_capture_sizes: Vec::new() }
 }
 
 // ───────────────────────── Without speculation ─────────────────────────
@@ -108,6 +109,49 @@ fn build_speculative(rank_count: u16, max_model_len: u32, draft_tokens: u32, mod
         recurrent_demand: demand(BODY_LAYERS..BODY_LAYERS + 1, 1),
     };
     tensor_parallel::build_speculative("glm".to_string(), &model, &parallel, &body, &mtp, LayerFolding::AllIdentical, bridge).unwrap()
+}
+
+/// The sizes of the fork's TP4 server log: 145 graphs of whole 6-row requests with five MTP drafts, 144 of 8 rows with seven DFlash2 ones.
+#[test]
+fn verify_graphs_hold_whole_requests() {
+    let base: Vec<u32> = [1, 2, 4].into_iter().chain((8..256).step_by(8)).chain((256..=2048).step_by(16)).collect();
+    let with_largest = |largest| base.iter().copied().chain([largest]).collect::<Vec<_>>();
+    assert_eq!([(1, 2048), (6, 2052), (8, 2048)].map(|(width, largest)| verify_capture_sizes(&with_largest(largest), width).len()), [147, 145, 144]);
+    assert_eq!(verify_capture_sizes(&base, 6)[..4], [6, 12, 18, 24]);
+}
+
+/// Outside attention every pass launches the rows of its graph; attention launches the real ones.
+#[test]
+fn a_step_launches_the_graph_rows_outside_attention() {
+    let bridge = PerfApiBridge::structure_only().answering_misses();
+    let build = |capture_sizes: &[u32]| {
+        let (model, demand) = (model_cfg(), |layers, group_size| Routing::Uniform.demand(layers, group_size, 4));
+        let parallel = Glm52VllmNvfp4DsaMoeParallel { cudagraph_capture_sizes: capture_sizes.to_vec(), ..parallel(4, 8_192) };
+        let mtp = MtpDeployment { draft_tokens: 5, mode: Glm52MtpMode::FullIndex, first_demand: demand(75..76, 6), recurrent_demand: demand(75..76, 1) };
+        tensor_parallel::build_speculative("glm".to_string(), &model, &parallel, &demand(0..75, 6), &mtp, LayerFolding::AllIdentical, &bridge).unwrap()
+    };
+    // Seven requests of six rows: 42 rows, and 7 rows in a recurrent draft pass.
+    let batch = speculative_iteration(5, vec![speculative_group(&[], &[(3_000, 6); 7])]);
+    let rows = |model: &UnisonGlm52TpModel| {
+        let batch = model.speculative_batch(&batch).unwrap();
+        let (_, recurrent) = batch.named_batches.iter().find(|(name, _)| *name == tensor_parallel::RECURRENT_DRAFT).unwrap();
+        assert_eq!((batch.token_count, recurrent.token_count), (42, 7));
+        (batch.padded_token_count, recurrent.padded_token_count)
+    };
+    assert_eq!(rows(&build(&[])), (42, 7));
+    assert_eq!(rows(&build(&[8, 16, 32, 48, 64])), (48, 12));
+    let model = build(&[8, 48, 64]);
+    let evaluated = evaluate_speculative(&model, model.forward.tree().clone(), &batch);
+    let launched = |call: &str, field: &str| {
+        let mut rows: Vec<u64> = call_inputs(&evaluated, call, field).iter().map(|rows| rows.as_u64().unwrap()).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    };
+    // The verify and the first draft pass, then the four recurrent ones.
+    assert_eq!(launched("moe.router", "m"), [12, 48]);
+    assert_eq!(launched("mtp.concat", "num_tokens"), [12, 48]);
+    assert_eq!(launched("attention.o_proj", "m"), [7, 42]);
 }
 
 /// One group's speculative input. decodes is (context, verify rows).

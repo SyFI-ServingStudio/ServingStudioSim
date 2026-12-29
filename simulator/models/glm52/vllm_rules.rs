@@ -21,6 +21,9 @@ pub struct Glm52VllmNvfp4DsaMoeParallel {
     pub nvl_num_gpu: u16,
     pub max_model_len: u32,
     pub gpu_name: String,
+    /// vLLM `--cudagraph-capture-sizes`; empty runs eager (no padding). A speculative deployment captures them at whole requests
+    /// ([`verify_capture_sizes`](model_shared::iterwise::verify_capture_sizes)).
+    pub cudagraph_capture_sizes: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -182,7 +185,6 @@ pub(crate) fn attention_input(
             batch_size: decode_requests,
             context_len,
             context_lens: Some(decode_context_lens),
-            requires_padding: false,
         });
     Glm52DsaAttnLocalInput {
         num_new_tokens: prefill_rows + decode_requests * verify_width,
@@ -335,7 +337,6 @@ mod tests {
         assert_eq!(decode.batch_size, 2);
         assert_eq!(decode.context_len, 91);
         assert_eq!(decode.context_lens.as_deref(), Some(&[64, 91][..]));
-        assert!(!decode.requires_padding);
         assert_eq!(normalized.groups[0].request_count, 4);
         // Without speculation the sampler scores one row per request.
         assert_eq!(normalized.groups[0].logits_rows, 4);

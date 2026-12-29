@@ -85,7 +85,6 @@ variants:
       draft_tokens: 8
       tp_size: 8
       dp_size: 1
-      ep_fabric: nvlink
       routing: corpus
       token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@e4bdbd1ecbea4b5b962b3a2b9f5a5da6e235de2b/ergo_mxfp4/vllm_dspark_k8/diverse_100/capture/20261202/manifest.json
     worker:

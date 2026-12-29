@@ -24,7 +24,7 @@
 //!                                     (`placement`, `log_level`, `batch_policy`).
 //!
 //! `#[serde(flatten)]` fields are skipped automatically (the flattened struct
-//! contributes its own `PARAMS` block). A `bool` with no explicit default gets an
+//! contributes its own `PARAMS` block). A plain `bool` with no explicit default gets an
 //! implicit `false` (absent flag = off); an `Option<T>` with no default is marked
 //! `.optional()`. A `Vec<T>` is a list param that is required UNLESS the field
 //! also carries `#[serde(default)]` — in that case (and for any other type
@@ -235,6 +235,8 @@ fn classify(ty: &Type) -> syn::Result<Classified> {
     if let Some(inner) = generic_inner(ty, "Option") {
         let mut c = classify_scalar(inner)?;
         c.optional = true;
+        // An absent `Option<bool>` is `None`, not `false`.
+        c.is_bool = false;
         return Ok(c);
     }
     if let Some(inner) = generic_inner(ty, "Vec") {

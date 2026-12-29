@@ -226,12 +226,9 @@ impl IterationBatch {
         self
     }
 
-    /// Pads tokens to the smallest capture size that fits; above the largest, none (eager). `sorted_sizes` ascends, no duplicates.
+    /// Pads the tokens to their CUDA graph ([`graph_padded_tokens`]).
     pub fn with_graph_padding(mut self, sorted_sizes: &[u32]) -> Self {
-        self.padded_token_count = match sorted_sizes.binary_search(&self.token_count) {
-            Ok(_) => self.token_count,
-            Err(index) => sorted_sizes.get(index).copied().unwrap_or(self.token_count),
-        };
+        self.padded_token_count = graph_padded_tokens(sorted_sizes, self.token_count);
         self
     }
 
@@ -279,6 +276,12 @@ fn named<'a, Value>(table: &'a [(&'static str, Value)], name: &str, kind: &str) 
 fn not_given<Value>(table: &[(&'static str, Value)], name: &str, kind: &str) -> ! {
     let given: Vec<&str> = table.iter().map(|(existing, _)| *existing).collect();
     panic!("the deployment did not give {kind} {name} (gave {given:?})")
+}
+
+/// The rows a step of `token_count` tokens launches: the smallest captured graph that holds them, or the tokens themselves above the
+/// largest graph (the step runs eager). `sorted_sizes` ascends.
+pub fn graph_padded_tokens(sorted_sizes: &[u32], token_count: u32) -> u32 {
+    sorted_sizes.get(sorted_sizes.partition_point(|&size| size < token_count)).copied().unwrap_or(token_count)
 }
 
 /// Whether the token count fits the largest capture size (`sorted_sizes` ascends).
@@ -353,6 +356,14 @@ impl BatchPredicate {
 mod tests {
     use super::*;
     use contract::SpeculativeDecodeInput;
+
+    #[test]
+    fn graph_padding_rounds_up_to_the_next_captured_size() {
+        let sizes = [1, 2, 4, 8, 16, 24];
+        let padded = [1, 3, 5, 16, 17, 24, 25].map(|tokens| graph_padded_tokens(&sizes, tokens));
+        assert_eq!(padded, [1, 4, 8, 16, 24, 24, 25]);
+        assert_eq!(graph_padded_tokens(&[], 7), 7);
+    }
 
     /// Speculative verify counts rows and requests apart; a short append becomes a one-row decode and changes neither count.
     #[test]

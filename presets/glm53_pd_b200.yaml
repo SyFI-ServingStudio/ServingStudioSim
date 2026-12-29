@@ -132,10 +132,8 @@ backends:
   prefill/pd.stage0.indexer.prefill_key_gather: [triton]
   prefill/pd.stage0.indexer.prefill_logits: [deepgemm_fp8]
   prefill/pd.stage0.indexer.prefill_topk: &prefill_topk [deep_select, vllm_cuda]
-  prefill/pd.stage0.indexer.decode_pack: [triton]
   prefill/pd.stage0.indexer.decode_logits: [deepgemm_fp8]
   prefill/pd.stage0.indexer.decode_topk: [vllm_cuda]
-  prefill/pd.stage0.indexer.decode_unpack: [triton]
   prefill/pd.stage0.attention.q_absorb: [torch_mla_q_absorb]
   prefill/pd.stage0.attention.query_concat: [triton]
   prefill/pd.stage0.attention.mla_cache_append: [vllm_cuda]
@@ -186,10 +184,8 @@ backends:
   prefill/pd.stage1.indexer.prefill_key_gather: [triton]
   prefill/pd.stage1.indexer.prefill_logits: [deepgemm_fp8]
   prefill/pd.stage1.indexer.prefill_topk: *prefill_topk
-  prefill/pd.stage1.indexer.decode_pack: [triton]
   prefill/pd.stage1.indexer.decode_logits: [deepgemm_fp8]
   prefill/pd.stage1.indexer.decode_topk: [vllm_cuda]
-  prefill/pd.stage1.indexer.decode_unpack: [triton]
   prefill/pd.stage2.attention.input_add_rms_norm: [vllm_cuda]
   prefill/pd.stage2.attention.fused_qkv_a: *dense_gemm
   prefill/pd.stage2.attention.q_a_norm: [flashinfer]
@@ -222,10 +218,8 @@ backends:
   prefill/pd.stage2.indexer.prefill_key_gather: [triton]
   prefill/pd.stage2.indexer.prefill_logits: [deepgemm_fp8]
   prefill/pd.stage2.indexer.prefill_topk: *prefill_topk
-  prefill/pd.stage2.indexer.decode_pack: [triton]
   prefill/pd.stage2.indexer.decode_logits: [deepgemm_fp8]
   prefill/pd.stage2.indexer.decode_topk: [vllm_cuda]
-  prefill/pd.stage2.indexer.decode_unpack: [triton]
   prefill/pd.stage3.attention.input_add_rms_norm: [vllm_cuda]
   prefill/pd.stage3.attention.fused_qkv_a: *dense_gemm
   prefill/pd.stage3.attention.q_a_norm: [flashinfer]
@@ -258,10 +252,8 @@ backends:
   prefill/pd.stage3.indexer.prefill_key_gather: [triton]
   prefill/pd.stage3.indexer.prefill_logits: [deepgemm_fp8]
   prefill/pd.stage3.indexer.prefill_topk: *prefill_topk
-  prefill/pd.stage3.indexer.decode_pack: [triton]
   prefill/pd.stage3.indexer.decode_logits: [deepgemm_fp8]
   prefill/pd.stage3.indexer.decode_topk: [vllm_cuda]
-  prefill/pd.stage3.indexer.decode_unpack: [triton]
   prefill/pd.stage4.attention.input_add_rms_norm: [vllm_cuda]
   prefill/pd.stage4.attention.fused_qkv_a: *dense_gemm
   prefill/pd.stage4.attention.q_a_norm: [flashinfer]
@@ -294,10 +286,8 @@ backends:
   prefill/pd.stage4.indexer.prefill_key_gather: [triton]
   prefill/pd.stage4.indexer.prefill_logits: [deepgemm_fp8]
   prefill/pd.stage4.indexer.prefill_topk: *prefill_topk
-  prefill/pd.stage4.indexer.decode_pack: [triton]
   prefill/pd.stage4.indexer.decode_logits: [deepgemm_fp8]
   prefill/pd.stage4.indexer.decode_topk: [vllm_cuda]
-  prefill/pd.stage4.indexer.decode_unpack: [triton]
   prefill/pd.stage5.attention.input_add_rms_norm: [vllm_cuda]
   prefill/pd.stage5.attention.fused_qkv_a: *dense_gemm
   prefill/pd.stage5.attention.q_a_norm: [flashinfer]
@@ -330,10 +320,8 @@ backends:
   prefill/pd.stage5.indexer.prefill_key_gather: [triton]
   prefill/pd.stage5.indexer.prefill_logits: [deepgemm_fp8]
   prefill/pd.stage5.indexer.prefill_topk: *prefill_topk
-  prefill/pd.stage5.indexer.decode_pack: [triton]
   prefill/pd.stage5.indexer.decode_logits: [deepgemm_fp8]
   prefill/pd.stage5.indexer.decode_topk: [vllm_cuda]
-  prefill/pd.stage5.indexer.decode_unpack: [triton]
   prefill/pd.stage6.attention.input_add_rms_norm: [vllm_cuda]
   prefill/pd.stage6.attention.fused_qkv_a: *dense_gemm
   prefill/pd.stage6.attention.q_a_norm: [flashinfer]
@@ -366,10 +354,8 @@ backends:
   prefill/pd.stage6.indexer.prefill_key_gather: [triton]
   prefill/pd.stage6.indexer.prefill_logits: [deepgemm_fp8]
   prefill/pd.stage6.indexer.prefill_topk: *prefill_topk
-  prefill/pd.stage6.indexer.decode_pack: [triton]
   prefill/pd.stage6.indexer.decode_logits: [deepgemm_fp8]
   prefill/pd.stage6.indexer.decode_topk: [vllm_cuda]
-  prefill/pd.stage6.indexer.decode_unpack: [triton]
   prefill/pd.stage7.attention.input_add_rms_norm: [vllm_cuda]
   prefill/pd.stage7.attention.fused_qkv_a: *dense_gemm
   prefill/pd.stage7.attention.q_a_norm: [flashinfer]
@@ -402,9 +388,7 @@ backends:
   prefill/pd.stage7.indexer.prefill_key_gather: [triton]
   prefill/pd.stage7.indexer.prefill_logits: [deepgemm_fp8]
   prefill/pd.stage7.indexer.prefill_topk: *prefill_topk
-  prefill/pd.stage7.indexer.decode_pack: [triton]
   prefill/pd.stage7.indexer.decode_logits: [deepgemm_fp8]
   prefill/pd.stage7.indexer.decode_topk: [vllm_cuda]
-  prefill/pd.stage7.indexer.decode_unpack: [triton]
   prefill/pd.stage7.final_norm: [vllm_cuda]
   prefill/pd.stage7.lm_head: *dense_gemm

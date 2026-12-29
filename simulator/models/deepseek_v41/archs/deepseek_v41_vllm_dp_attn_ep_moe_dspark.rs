@@ -2,13 +2,13 @@
 
 use anyhow::{ensure, Context, Result};
 use model_shared::routing::ExpertDemandSource;
-use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
+use model_shared::spec::{refuse_unread, ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
 use kernel::PerfApiBridge;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
 use super::{
-    constants, deepinfer_engine, dspark_draft, model_cfg, DeepseekV41Engine, ENGINES, default_decoder_swa_bounded_replay,
+    constants, deepinfer_engine, DEEPINFER_ONLY, dspark_draft, model_cfg, DeepseekV41Engine, ENGINES, vllm_bounded_replay,
     default_deepseek_v41_cudagraph_capture_sizes,
     default_dspark_draft_tokens,
 };
@@ -18,9 +18,8 @@ use crate::rules::deepinfer_dflash::{DeepInferSampling, DflashDeepInfer};
 use crate::rules::engram_fetch::{EngramFetch, ENGRAM_FETCH_CHOICES};
 use crate::rules::vllm::resolve_max_model_len;
 
-const fn default_deepinfer_graph_interval() -> u32 {
-    8
-}
+/// DeepInfer's default for both CUDA graph intervals.
+const DEEPINFER_GRAPH_INTERVAL: u32 = 8;
 
 /// [`DeepseekV41VllmDspark`](super::DeepseekV41VllmDspark) over the DP4 target
 /// (`deepseek_v41_vllm_dp_attn_ep_moe`): rank-local sampler and proposer
@@ -54,9 +53,10 @@ pub struct DeepseekV41VllmDpAttnEpMoeDspark {
     #[param(default = 5, cache_key)]
     pub draft_tokens: u32,
     /// Decoder SWA bounded replay of the target, as for `deepseek_v41_vllm`.
-    #[serde(default = "default_decoder_swa_bounded_replay")]
-    #[param(default = true, cache_key)]
-    pub decoder_swa_bounded_replay: bool,
+    /// vLLM only; default true.
+    #[serde(default)]
+    #[param(cache_key)]
+    pub decoder_swa_bounded_replay: Option<bool>,
     /// vLLM `--max-num-batched-tokens`, as for `deepseek_v41_vllm`.
     #[param(cache_key)]
     pub max_num_batched_tokens: u32,
@@ -96,14 +96,14 @@ pub struct DeepseekV41VllmDpAttnEpMoeDspark {
     pub engram_fetch: EngramFetch,
     /// DeepInfer only: `DEEPINFER_CUDAGRAPH_BATCH_SIZE_INTERVAL` (default
     /// 8; DeepInfer's benchmark sets 32): the target graphs' row sizes.
-    #[serde(default = "default_deepinfer_graph_interval")]
-    #[param(default = 8, cache_key)]
-    pub deepinfer_graph_interval: u32,
+    #[serde(default)]
+    #[param(cache_key)]
+    pub deepinfer_graph_interval: Option<u32>,
     /// DeepInfer only: `DEEPINFER_DFLASH_CUDAGRAPH_BATCH_SIZE_INTERVAL`
     /// (default 8): the draft graphs' request sizes.
-    #[serde(default = "default_deepinfer_graph_interval")]
-    #[param(default = 8, cache_key)]
-    pub deepinfer_draft_graph_interval: u32,
+    #[serde(default)]
+    #[param(cache_key)]
+    pub deepinfer_draft_graph_interval: Option<u32>,
     /// DeepInfer only: forced load balance on the target MoE, as for
     /// `deepseek_v41_vllm_dp_attn_ep_moe`; the draft MoE always routes.
     #[serde(default)]
@@ -132,7 +132,7 @@ impl DeepseekV41VllmDpAttnEpMoeDspark {
         let parallel = DeepseekV41VllmDpParallel {
             gpu_name: gpu.to_string(),
             max_model_len: resolve_max_model_len(self.max_model_len, model.max_position_embeddings)?,
-            decoder_swa_bounded_replay: self.decoder_swa_bounded_replay,
+            decoder_swa_bounded_replay: vllm_bounded_replay(self.engine, self.decoder_swa_bounded_replay)?,
             max_num_batched_tokens: self.max_num_batched_tokens,
             max_num_seqs: self.max_num_seqs,
             cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),
@@ -165,11 +165,24 @@ impl DeepseekV41VllmDpAttnEpMoeDspark {
             top_k: self.sampler_top_k,
             top_logprobs: self.sampler_top_logprobs,
         };
-        if self.engine == DeepseekV41Engine::Vllm {
-            ensure!(self.draft_num_redundant_experts == 0, "draft_num_redundant_experts is a DeepInfer option; set engine: deepinfer");
-            ensure!(sampling == Default::default(), "sampler_* are DeepInfer options; set engine: deepinfer");
+        match self.engine {
+            DeepseekV41Engine::Vllm => refuse_unread(
+                DEEPINFER_ONLY,
+                &[
+                    ("draft_num_redundant_experts", self.draft_num_redundant_experts != 0),
+                    ("sampler_*", sampling != Default::default()),
+                    ("deepinfer_graph_interval", self.deepinfer_graph_interval.is_some()),
+                    ("deepinfer_draft_graph_interval", self.deepinfer_draft_graph_interval.is_some()),
+                ],
+            )?,
+            DeepseekV41Engine::Deepinfer => refuse_unread(
+                "DeepInfer sizes its graphs from max_num_seqs and the deepinfer_*graph_interval options",
+                &[("cudagraph_capture_sizes", self.cudagraph_capture_sizes != default_deepseek_v41_cudagraph_capture_sizes())],
+            )?,
         }
-        ensure!(self.deepinfer_graph_interval > 0 && self.deepinfer_draft_graph_interval > 0, "DeepInfer graph intervals must be positive");
+        let graph_interval = self.deepinfer_graph_interval.unwrap_or(DEEPINFER_GRAPH_INTERVAL);
+        let draft_graph_interval = self.deepinfer_draft_graph_interval.unwrap_or(DEEPINFER_GRAPH_INTERVAL);
+        ensure!(graph_interval > 0 && draft_graph_interval > 0, "DeepInfer graph intervals must be positive");
         let engine = deepinfer_engine(
             self.engine,
             self.num_redundant_experts,
@@ -181,8 +194,8 @@ impl DeepseekV41VllmDpAttnEpMoeDspark {
         )?;
         let dflash = DflashDeepInfer {
             draft_num_redundant_experts: self.draft_num_redundant_experts,
-            graph_interval: self.deepinfer_graph_interval,
-            draft_graph_interval: self.deepinfer_draft_graph_interval,
+            graph_interval,
+            draft_graph_interval,
             sampling,
         };
         Ok(engine.map(|engine| (engine, dflash)))

@@ -12,7 +12,7 @@ mod qwen3_vllm_moe_dp_attn_ep_ffn;
 use std::path::Path;
 
 use anyhow::Result;
-use model_shared::spec::ModelSpec;
+use model_shared::spec::{CheckpointFormat, ModelSpec};
 
 pub use qwen3_attn_tp::Qwen3AttnTp;
 pub use qwen3_ffn_moe::Qwen3FfnMoe;
@@ -26,11 +26,15 @@ use crate::config::MoeModelCfg;
 /// The `routing` choices of an FFN side, which takes no measured popularity.
 const SYNTHETIC_ROUTING_KINDS: [&str; 2] = ["uniform", "random"];
 
-/// The checkpoint's config with the layer count that `sim_num_layers` or `num_layers` asks for (the layers' shapes stay the same, so
-/// neither is a cache key), and the precision that `fp8` selects.
+/// The checkpoint's config with the layer count that `num_layers` asks for (the layers' shapes stay the same, so it is no cache key), and the precision that `fp8` selects.
 fn model_cfg(spec: &ModelSpec) -> Result<MoeModelCfg> {
+    // Qwen3-Coder-480B is priced in FP8 from the unquantized release's config: its FP8 release has the same structure and its config is
+    // not in model/config.
+    if !(spec.fp8 && CheckpointFormat::of_checkpoint(Path::new(&spec.model_config))? == CheckpointFormat::Unquantized) {
+        spec.require_weights(if spec.fp8 { CheckpointFormat::Fp8 } else { CheckpointFormat::Unquantized })?;
+    }
     let mut cfg = MoeModelCfg::from_json(Path::new(&spec.model_config))?;
-    if let Some(n) = spec.sim_num_layers.or(spec.num_layers) {
+    if let Some(n) = spec.num_layers {
         cfg.num_layers = n;
     }
     Ok(cfg.with_fp8(spec.fp8))

@@ -9,7 +9,6 @@ use std::sync::Arc;
 use super::*;
 use crate::config::{DEFAULT_FUSED_AG_MIN_ROWS, DEFAULT_FUSED_RS_MIN_ROWS};
 use contract::kv_layout::PipelineKvShares;
-use common::Fabric;
 use kernel::{CostNode, CostTree, FlatCostNode};
 use model_shared::pipeline::{pp_indices, with_slot_offset};
 use crate::config::{ErgoBackends, ErgoModelCfg, KV_BLOCK_TOKENS, POOL0_NULL_BLOCK_BYTES_PER_GPU};
@@ -52,7 +51,6 @@ impl Pipeline {
             tp_size: 1,
             dp_size: 1,
             gpu_name: pipeline.gpu_name,
-            ep_fabric: Fabric::Nvlink,
             max_model_len: pipeline.max_model_len,
             max_batch_tokens: pipeline.max_batch_tokens,
             cudagraph_capture_sizes: pipeline.cudagraph_capture_sizes,

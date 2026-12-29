@@ -6,14 +6,14 @@ use model_shared::dflash2_draft::{Dflash2DraftChain, DraftAttention, DraftTopk, 
 use model_shared::expert_exchange::{ExpertExchange, EXPERT_EXCHANGES};
 use model_shared::iterwise::sorted_capture_sizes;
 use model_shared::routing::ExpertDemandSource;
-use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
+use model_shared::spec::{ArchParams, CheckpointFormat, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
 use op::hisparse::HisparseConfig;
 use kernel::PerfApiBridge;
 use language::compile::LayerFolding;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
-use super::{num_sparse_layers, nvfp4_model_cfg};
+use super::{indexer_shard_candidates, model_cfg, num_sparse_layers};
 use crate::dflash2::Dflash2Deployment;
 use crate::programs::data_parallel::{self, DataParallelOptions, UnisonGlm52DpModel};
 use crate::programs::data_parallel::rules::{DsaTopkDecode, Glm52VllmNvfp4DpAttnParallel, DSA_TOPK_DECODES};
@@ -167,7 +167,7 @@ pub struct Glm53VllmNvfp4DpAttnEpMoeDflash2 {
 impl Glm53VllmNvfp4DpAttnEpMoeDflash2 {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonGlm52DpModel> {
         GLM53_DFLASH2.ensure_drafts(self.draft_tokens)?;
-        let model = nvfp4_model_cfg(&self.model)?;
+        let model = model_cfg(&self.model, CheckpointFormat::Nvfp4)?;
         let source = ExpertDemandSource {
             kind: self.routing,
             seed: self.routing_seed,
@@ -189,7 +189,7 @@ impl Glm53VllmNvfp4DpAttnEpMoeDflash2 {
             expert_exchange: self.expert_exchange,
             dsa_topk_decode: self.dsa_topk_decode,
             indexer_shard_min_context: self.indexer_shard_min_context,
-            indexer_shard_candidates: self.indexer_shard_candidates.unwrap_or(2_048),
+            indexer_shard_candidates: indexer_shard_candidates(self.indexer_shard_min_context, self.indexer_shard_candidates)?,
         };
         let hisparse = HisparseConfig::from_params(self.hisparse_buffer_tokens, self.hisparse_host_dram_gb_per_node, self.hisparse_gpus_per_node,
             self.hisparse_miss_table.as_deref(), self.hisparse_prefill.as_deref()).map_err(Error::msg)?;

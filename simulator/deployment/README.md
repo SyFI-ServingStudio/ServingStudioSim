@@ -71,7 +71,7 @@ embeds the run-global specs and fixes which **pool roles** exist:
    `programs::iterwise` returns an `Arc<dyn IterwiseUnifiedModel>`,
    `programs::speculative` an `Arc<dyn SpeculativeUnifiedModel>`
    (`simulator/arch_selector/programs.rs`). The model config JSON is loaded there,
-   with any `sim_num_layers` / `num_layers` truncation applied before the program
+   with any `num_layers` truncation applied before the program
    is recorded. From tag to model: `doc/detailed_design/L4.md`.
 5. `assemble_flow` wraps the model in a `UnifiedWorkerFactory` (threading
    `gpu_name` + `model.gpus_per_replica()` for the GPU inventory) and a

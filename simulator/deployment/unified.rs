@@ -65,11 +65,6 @@ impl Deployment for UnifiedDeployment {
         );
         let g = &pool.groups[0];
 
-        // Model dims load from JSON (arch-independent, §4); `sim_num_layers` /
-        // `num_layers` truncation must apply BEFORE build_configs. Loaded per-arm
-        // because dense and MoE archs deserialize different field sets — dense
-        // archs read `ModelCfg`, the MoE arch reads `MoeModelCfg`.
-
         let worker_config =
             colocated_worker_config("unified", &g.worker, g.arch.max_model_len().ok(), &cfg.io)?;
 

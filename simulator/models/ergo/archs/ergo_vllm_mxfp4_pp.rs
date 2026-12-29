@@ -1,5 +1,6 @@
 //! `type: ergo_vllm_mxfp4_pp`
 
+use model_shared::iterwise::sorted_capture_sizes;
 use anyhow::{Context, Result};
 use model_shared::routing::ExpertDemandSource;
 use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
@@ -76,7 +77,7 @@ impl ErgoVllmMxfp4Pp {
             gpu_name: gpu.to_string(),
             max_model_len: self.max_model_len,
             max_batch_tokens: self.max_batch_tokens,
-            cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),
+            cudagraph_capture_sizes: sorted_capture_sizes(&self.cudagraph_capture_sizes),
             backends: Default::default(),
         };
         Pipeline::build(name, &model, parallel, &demand, LayerFolding::AllIdentical, bridge).context(BUILD_CONTEXT)

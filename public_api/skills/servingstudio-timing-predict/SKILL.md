@@ -178,7 +178,7 @@ from the tree rather than deriving them from parallel sizes.
 | `selector` | Case | Each group |
 | --- | --- | --- |
 | `iter` | `{"groups": [...]}` | `prefill_chunk_pairs` `[[prefix_len, append_len], ...]`, plus either `decode_kv_lens` `[kv_len, ...]` or `decode_count` with `average_decode_length` |
-| `speculative_iter` | `{"groups": [...]}` | `prefill_chunk_pairs`, plus either `decode_requests` `[[kv_len, query_width], ...]` or `decode_count` with `average_decode_length` (each request `[average_decode_length, query_width]`) |
+| `speculative_iter` | `{"groups": [...]}` | `prefill_chunk_pairs`, plus either `decode_requests` `[[kv_len, query_width], ...]` or `decode_count` with `average_decode_length` (each request `[average_decode_length, query_width]`); optionally `committed_rows` `[rows, ...]`, the rows each decode request accepts (default: every draft) |
 | `attn` | `{"groups": [...]}` | as for `iter` |
 | `ffn` | `{"tokens_per_group": [n, ...]}` | one token count per group |
 

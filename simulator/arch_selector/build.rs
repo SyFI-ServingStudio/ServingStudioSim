@@ -489,11 +489,10 @@ mod tests {
     fn glm52_model_spec() -> ModelSpec {
         ModelSpec {
             model_config: Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("model/config/glm52.json")
+                .join("model/config/glm52_nvfp4.json")
                 .to_string_lossy()
                 .into_owned(),
             num_layers: None,
-            sim_num_layers: None,
             fp8: false,
         }
     }
@@ -512,6 +511,7 @@ mod tests {
             draft_tokens: 5,
             expert_popularity_file: None,
             token_corpus_file: None,
+            cudagraph_capture_sizes: Vec::new(),
         });
         let (built, drafts) =
             build_speculative_iter_model(&selector, "NVIDIA B200", "test", &bridge)
@@ -534,6 +534,7 @@ mod tests {
             mtp_mode: Glm52MtpMode::Off,
             expert_popularity_file: None,
             token_corpus_file: None,
+            cudagraph_capture_sizes: Vec::new(),
         });
         let target = build_iter_model(&target, "NVIDIA B200", "test", &bridge).unwrap();
         assert!(built.cost_log_manifest().slots.len() > target.cost_log_manifest().slots.len());

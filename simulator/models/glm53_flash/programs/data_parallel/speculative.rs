@@ -8,6 +8,7 @@
 //! [`UnisonGlm53FlashDflash2Model::iteration_batch`] applies the engine's rules: attention's rows, the requests to commit and the rows of
 //! the draft's three sections are each a named batch.
 
+use model_shared::iterwise::sorted_capture_sizes;
 use contract::{DsaCpFacts, DsaCpScope, SpeculativeArchInput, SpeculativeUnifiedModel};
 use super::rules::design_kernels;
 use super::rules::Glm53FlashDpAttnEpParallel;
@@ -40,7 +41,7 @@ use crate::config::Glm53DsaFront;
 use crate::config::KdaSpecVerify;
 
 use super::context_parallel::{self, check_chunks};
-use super::model::{check, check_deployment, shared_backends, sorted_capture_sizes, verify_rank_batches, Glm53FlashDpEp, ServingPath, LOGITS_ROWS, Q_ABSORB_BACKENDS};
+use super::model::{check, check_deployment, shared_backends, verify_rank_batches, Glm53FlashDpEp, ServingPath, LOGITS_ROWS, Q_ABSORB_BACKENDS};
 use super::moe::{MoeExchange, MoeKernelPath, SCHEDULED_ROWS};
 
 /// The scheduled decode requests and their accepted rows, which price the RecoverSSM commit (attention's batch adds the one-token appends).
@@ -325,7 +326,7 @@ pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53Fla
         dp_size: parallel.dp_size,
         max_model_len: parallel.max_model_len,
         draft_tokens,
-        cudagraph_capture_sizes: sorted_capture_sizes(parallel),
+        cudagraph_capture_sizes: sorted_capture_sizes(&parallel.cudagraph_capture_sizes),
         kda_group_size: deployment.kda_group_size,
         kv_cache_layout: kv_cache_layout.expect("computed while recording"),
         weight_layout: None,

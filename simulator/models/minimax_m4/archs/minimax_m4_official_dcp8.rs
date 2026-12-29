@@ -8,7 +8,7 @@ use kernel::PerfApiBridge;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
-use super::{ensure_full_depth, OfficialRouting, OFFICIAL_ROUTING_KINDS};
+use super::{check_spec, OfficialRouting, OFFICIAL_ROUTING_KINDS};
 use crate::programs::official::{self, UnisonOfficialModel};
 use crate::programs::official::config::{OfficialStack, Plan};
 
@@ -35,7 +35,7 @@ pub struct MinimaxM4OfficialDcp8 {
 
 impl MinimaxM4OfficialDcp8 {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonOfficialModel> {
-        ensure_full_depth(&self.model)?;
+        check_spec(&self.model)?;
         let plan = Plan {
             stack: OfficialStack::Dcp8,
             max_context: self.max_model_len,

@@ -1,5 +1,6 @@
 //! `type: ergo_vllm_mxfp4_tp_attn_ep_moe`
 
+use model_shared::iterwise::sorted_capture_sizes;
 use anyhow::{Context, Result};
 use model_shared::routing::ExpertDemandSource;
 use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
@@ -8,7 +9,7 @@ use language::compile::LayerFolding;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
-use super::{ep_fabric, model_cfg};
+use super::model_cfg;
 use crate::config::ErgoParallel;
 use crate::UnisonErgoModel;
 
@@ -51,10 +52,6 @@ pub struct ErgoVllmMxfp4TpAttnEpMoe {
     #[serde(default = "default_dp_size")]
     #[param(default = 1, cache_key)]
     pub dp_size: u16,
-    /// Fabric of the EP MegaMoE exchange (`nvlink` or `infiniband`). Default `nvlink`.
-    #[serde(default)]
-    #[param(cache_key)]
-    pub ep_fabric: Option<String>,
     #[serde(default = "default_max_model_len")]
     #[param(default = 131072, cache_key)]
     pub max_model_len: u32,
@@ -89,7 +86,6 @@ pub struct ErgoVllmMxfp4TpAttnEpMoe {
 impl ErgoVllmMxfp4TpAttnEpMoe {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonErgoModel> {
         let model = model_cfg(&self.model)?;
-        let ep_fabric = ep_fabric(self.ep_fabric.as_deref())?;
         let source = ExpertDemandSource {
             kind: self.routing,
             seed: self.routing_seed,
@@ -105,10 +101,9 @@ impl ErgoVllmMxfp4TpAttnEpMoe {
             tp_size: self.tp_size,
             dp_size: self.dp_size,
             gpu_name: gpu.to_string(),
-            ep_fabric,
             max_model_len: self.max_model_len,
             max_batch_tokens: self.max_batch_tokens,
-            cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),
+            cudagraph_capture_sizes: sorted_capture_sizes(&self.cudagraph_capture_sizes),
             draft_tokens: 0,
             fused_ag_min_rows: self.fused_ag_min_rows,
             fused_rs_min_rows: self.fused_rs_min_rows,

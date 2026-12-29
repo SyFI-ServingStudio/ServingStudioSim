@@ -14,7 +14,6 @@ fn model_cfg() -> DeepseekV41ModelCfg {
     let spec = ModelSpec {
         model_config: config_file(CONFIG).display().to_string(),
         num_layers: None,
-        sim_num_layers: None,
         fp8: true,
     };
     DeepseekV41ModelCfg::from_json(&config_file(CONFIG), &spec).unwrap()

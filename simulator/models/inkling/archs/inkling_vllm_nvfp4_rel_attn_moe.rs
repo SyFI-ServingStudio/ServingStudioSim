@@ -78,11 +78,8 @@ pub struct InklingVllmNvfp4RelAttnMoe {
 
 impl InklingVllmNvfp4RelAttnMoe {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel> {
-        ensure!(
-            self.model.num_layers.is_none() && self.model.sim_num_layers.is_none(),
-            "Inkling architecture rejects num_layers/sim_num_layers overrides; the exact local/global and dense/MoE layer schedule is required"
-        );
-        ensure!(!self.model.fp8, "Inkling NVFP4: set fp8: false (the checkpoint is ModelOpt NVFP4)");
+        self.model.require_full_depth()?;
+        self.model.require_fp8_flag(false)?;
         let model = InklingModelCfg::from_json(Path::new(&self.model.model_config)).context("loading Inkling config")?;
         let source = ExpertDemandSource {
             kind: self.routing,

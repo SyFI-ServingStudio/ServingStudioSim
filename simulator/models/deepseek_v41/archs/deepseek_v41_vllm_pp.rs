@@ -2,13 +2,13 @@
 
 use anyhow::{Context, Result};
 use model_shared::routing::ExpertDemandSource;
-use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
+use model_shared::spec::{refuse_unread, ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
 use kernel::PerfApiBridge;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
 use super::{
-    constants, deepinfer_engine, model_cfg, DeepseekV41Engine, ENGINES, default_decoder_swa_bounded_replay,
+    constants, deepinfer_engine, model_cfg, DeepseekV41Engine, ENGINES, vllm_bounded_replay,
     default_deepseek_v41_cudagraph_capture_sizes,
 };
 use crate::programs::pipeline::Pipeline;
@@ -55,9 +55,10 @@ pub struct DeepseekV41VllmPp {
     #[param(cache_key)]
     pub max_model_len: Option<u32>,
     /// vLLM's decoder SWA bounded replay, as for `deepseek_v41_vllm`.
-    #[serde(default = "default_decoder_swa_bounded_replay")]
-    #[param(default = true, cache_key)]
-    pub decoder_swa_bounded_replay: bool,
+    /// vLLM only; default true.
+    #[serde(default)]
+    #[param(cache_key)]
+    pub decoder_swa_bounded_replay: Option<bool>,
     /// vLLM `--max-num-batched-tokens`, as for `deepseek_v41_vllm`.
     #[param(cache_key)]
     pub max_num_batched_tokens: u32,
@@ -70,7 +71,7 @@ pub struct DeepseekV41VllmPp {
     pub cudagraph_capture_sizes: Vec<u32>,
     /// Per stage, its layer ranges as `start-end` (end exclusive), stages
     /// separated by `;` (a folded split: `0-10,20-30;10-20,30-40`).
-    /// Overrides `layer_partition`; a fold needs a worker back pass
+    /// Takes the place of `layer_partition`; a fold needs a worker back pass
     /// (`back_flush`). Empty: `layer_partition`.
     #[serde(default)]
     #[param(string, cache_key)]
@@ -101,12 +102,15 @@ pub struct DeepseekV41VllmPp {
 impl DeepseekV41VllmPp {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<Pipeline> {
         let model = model_cfg(&self.model)?;
+        if !self.stage_layers.is_empty() {
+            refuse_unread("stage_layers gives every stage's layers", &[("layer_partition", !self.layer_partition.is_empty())])?;
+        }
         let parallel = DeepseekV41VllmPpParallel {
             pp_size: self.pp_size,
             layer_partition: self.layer_partition.clone(),
             gpu_name: gpu.to_string(),
             max_model_len: resolve_max_model_len(self.max_model_len, model.max_position_embeddings)?,
-            decoder_swa_bounded_replay: self.decoder_swa_bounded_replay,
+            decoder_swa_bounded_replay: vllm_bounded_replay(self.engine, self.decoder_swa_bounded_replay)?,
             max_num_batched_tokens: self.max_num_batched_tokens,
             max_num_seqs: self.max_num_seqs,
             cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),

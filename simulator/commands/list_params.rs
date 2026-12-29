@@ -179,6 +179,7 @@ mod tests {
                 pair("decode_requests", "int_pair_list"),
                 pair("decode_count", "int"),
                 pair("average_decode_length", "int"),
+                pair("committed_rows", "int_list"),
             ]
         );
         assert_eq!(

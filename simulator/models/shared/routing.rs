@@ -8,16 +8,17 @@ use serde::Deserialize;
 
 /// Resolve the synthetic MoE routing distribution the L2 MoE op samples against from the
 /// selector's [`RoutingKind`]: `uniform` spreads load evenly over `num_experts`;
-/// `random` draws a `seed`-seeded deterministic skew (0 when unset). Profile-backed
+/// `random` draws a deterministic skew from `seed`. Profile-backed
 /// Qwen builds use [`resolve_routing_source`] below.
 pub fn resolve_routing(
     kind: RoutingKind,
     seed: Option<u64>,
     num_experts: u32,
 ) -> Result<RoutingDistribution> {
+    check_seed(kind, seed)?;
     Ok(match kind {
         RoutingKind::Uniform => RoutingDistribution::uniform(num_experts),
-        RoutingKind::Random => RoutingDistribution::random(num_experts, seed.unwrap_or(0)),
+        RoutingKind::Random => RoutingDistribution::random(num_experts, seed.context("routing=random requires routing_seed")?),
         RoutingKind::Popularity => anyhow::bail!(
             "routing=popularity requires expert_popularity_file on an arch that supports it"
         ),
@@ -25,6 +26,12 @@ pub fn resolve_routing(
             anyhow::bail!("routing=corpus requires token_corpus_file on an arch that supports it")
         }
     })
+}
+
+/// Only `routing=random` draws from a seed.
+fn check_seed(kind: RoutingKind, seed: Option<u64>) -> Result<()> {
+    anyhow::ensure!(kind == RoutingKind::Random || seed.is_none(), "routing_seed cannot be combined with routing={kind:?}; omit it or use routing=random");
+    Ok(())
 }
 
 /// Legacy schema-v1 subset. Keep this permissive reader only so existing
@@ -553,6 +560,7 @@ impl ExpertDemandSource<'_> {
         layers: std::ops::Range<usize>,
         group_size: u32,
     ) -> Result<ExpertDemand> {
+        check_seed(self.kind, self.seed)?;
         if self.kind == RoutingKind::Corpus {
             // A preset migrated from `popularity` keeps costing the same
             // whichever field it left behind, so a leftover is rejected rather
@@ -628,6 +636,7 @@ pub fn resolve_routing_source(
     experts_per_token: u32,
     expert_popularity_file: Option<&str>,
 ) -> Result<RoutingDistribution> {
+    check_seed(kind, seed)?;
     if let Some(path) = expert_popularity_file {
         anyhow::ensure!(
             kind == RoutingKind::Popularity,
@@ -848,10 +857,13 @@ mod tests {
 
     #[test]
     fn routing_source_requires_explicit_custom_and_never_falls_back() {
-        for kind in [RoutingKind::Uniform, RoutingKind::Random] {
-            assert!(resolve_routing_source(kind, None, 4, 2, 2, 2, None).is_ok());
+        for (kind, seed) in [(RoutingKind::Uniform, None), (RoutingKind::Random, Some(1))] {
+            assert!(resolve_routing_source(kind, seed, 4, 2, 2, 2, None).is_ok());
+            // The seed is required exactly where it is read.
+            let error = resolve_routing_source(kind, seed.xor(Some(1)), 4, 2, 2, 2, None).unwrap_err();
+            assert!(error.to_string().contains("routing_seed"), "{error}");
             let error =
-                resolve_routing_source(kind, None, 4, 2, 2, 2, Some("unused.json")).unwrap_err();
+                resolve_routing_source(kind, seed, 4, 2, 2, 2, Some("unused.json")).unwrap_err();
             assert!(error.to_string().contains("use routing=popularity"));
         }
         let error =

@@ -141,6 +141,7 @@ CASES = [
             "model_config": "model/config/minimax_m4.json",
             "dp_size": 8,
             "draft_tokens": 0,
+            "fp8": True,
         },
         "minimax_m4",
         False,

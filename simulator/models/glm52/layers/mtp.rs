@@ -38,9 +38,9 @@ impl MtpEnds {
         }
     }
 
-    /// Returns the decoder layer's input [Tokens, hidden].
+    /// Returns the decoder layer's input, a row per row of previous_hidden.
     pub fn combine_inputs(&self, previous_hidden: Tensor) -> Tensor {
-        let row = |width: Dim| vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(width)];
+        let row = |width: Dim| vec![previous_hidden.shape()[0].clone(), Extent::Fixed(width)];
         // Token ids and positions are 8 bytes each, written here as two 4-byte Fp32 values. vLLM's speculator writes both in one launch
         // before each pass; the previous pass's sampled tokens that it reads are not recorded.
         let token_ids = dsl::omitted_writer("mtp.prepare_token_ids", &[], row(Dim::lit(2)), DType::Fp32, "writes this pass's input ids: the tokens the target or the previous pass sampled");

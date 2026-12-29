@@ -10,6 +10,7 @@
 //! - lm_head computes only each request's last token, with the vocab split by TP; if split, an all-gather gives the full logits. The few
 //!   small kernels that build attention's metadata at the start of each engine step are not priced.
 
+use model_shared::iterwise::sorted_capture_sizes;
 use std::ops::Range;
 
 use contract::{IterwiseUnifiedModel, UnifiedArchInput};
@@ -423,9 +424,7 @@ pub fn build_with_paths(model_name: String, model: &Glm53FlashModelCfg, parallel
     let kda_layers = model.kda_layers.len() as u32;
     let kv_cache_layout = hybrid_kv_cache_layout(model, kda_state_bytes, kda_state_precision, dsa_layers, kda_layers, kda_layers.div_ceil(dsa_layers.max(1)), 1,
         hybrid_block_tokens(kda_state_bytes, u64::from(model.kv_lora_rank)), parallel.tp_size);
-    let mut cudagraph_capture_sizes = parallel.cudagraph_capture_sizes.clone();
-    cudagraph_capture_sizes.sort_unstable();
-    cudagraph_capture_sizes.dedup();
+    let cudagraph_capture_sizes = sorted_capture_sizes(&parallel.cudagraph_capture_sizes);
     Ok(UnisonGlm53FlashTpModel { name: model_name, tp_size: parallel.tp_size, max_model_len: parallel.max_model_len, cudagraph_capture_sizes,
         query_shard_rule: paths.dsa.query_shard_rule(model, tensor_parallel_size), kv_cache_layout, weight_layout: None, forward })
 }

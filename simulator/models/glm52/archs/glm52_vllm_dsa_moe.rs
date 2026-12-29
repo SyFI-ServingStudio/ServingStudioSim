@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use model_shared::iterwise::UnisonIterwiseModel;
 use model_shared::routing::resolve_routing_source;
-use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, MARGINAL_ROUTING_KINDS};
+use model_shared::spec::{ArchParams, CheckpointFormat, ModelSpec, RoutingKind, BUILD_CONTEXT, MARGINAL_ROUTING_KINDS};
 use kernel::PerfApiBridge;
 use language::compile::LayerFolding;
 use schema_derive::ParamStruct;
@@ -53,7 +53,7 @@ pub struct Glm52VllmDsaMoe {
 
 impl Glm52VllmDsaMoe {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel> {
-        let model = model_cfg(&self.model).context("loading exact GLM-5.2 model config")?;
+        let model = model_cfg(&self.model, if self.model.fp8 { CheckpointFormat::Fp8 } else { CheckpointFormat::Unquantized })?;
         let routing = resolve_routing_source(
             self.routing,
             self.routing_seed,
