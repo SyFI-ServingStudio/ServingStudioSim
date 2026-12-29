@@ -115,15 +115,8 @@ impl RunSummary {
         Ok(())
     }
 
-    /// Remove the summary an earlier run left in `log_dir`.
-    pub fn remove(log_dir: &std::path::Path) -> anyhow::Result<()> {
-        match std::fs::remove_file(Self::path(log_dir)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
-        }
-    }
-
-    fn path(log_dir: &std::path::Path) -> std::path::PathBuf {
+    /// Where a simulation's summary goes; there only once the run is complete.
+    pub fn path(log_dir: &std::path::Path) -> std::path::PathBuf {
         log_dir.join("summary.json")
     }
 }

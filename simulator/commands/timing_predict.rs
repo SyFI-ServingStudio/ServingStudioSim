@@ -46,6 +46,7 @@ use schema_derive::ParamStruct;
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::sim::RunSummary;
 use crate::arch_selector::build::{
     build_attn_model, build_ffn_model, build_iter_model, build_speculative_iter_model,
     AFD_MODEL_NAME, UNIFIED_MODEL_NAME,
@@ -515,11 +516,16 @@ pub fn run_timing_predict(
         return Ok(());
     }
 
+    ensure!(
+        !RunSummary::path(&cfg.log_dir).exists(),
+        "{} holds a simulation's results; use another log_dir",
+        cfg.log_dir.display()
+    );
     fill_missing_profiles(|collect_bridge| {
         predict_cases(&cfg, config_path, collect_bridge, CaseRun::Check).map(|_| ())
     })?;
     let bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
-    crate::log::clear_logs(&cfg.log_dir)?;
+    crate::log::clear_previous_run(&cfg.log_dir)?;
     let (num_cases, gpu_count) =
         predict_cases(&cfg, config_path, &bridge, CaseRun::Log(&cfg.log_dir))?;
     write_prediction_provenance(&cfg.log_dir, &cfg.gpu, gpu_count)?;

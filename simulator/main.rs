@@ -31,7 +31,7 @@ use simulator::log::LoggerSession;
 use simulator::commands::list_params::list_params;
 use simulator::sim::{
     run_sim, trace_formats, ArrivalSchedule, CapacityLimit, IdleCaps, InputFileFormat,
-    InputFileSchema, LoadedTrace, RunSummary, TickCfg, TraceFrontend, TraceRepeat, TraceTag,
+    InputFileSchema, LoadedTrace, TickCfg, TraceFrontend, TraceRepeat, TraceTag,
 };
 use kernel::bridge::{
     dry_run_document, fill_missing_profiles, print_dry_run, write_dry_run_report,
@@ -471,8 +471,7 @@ fn cmd_run(config: &Path) -> anyhow::Result<()> {
 
     let bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
     let log_dir = &cfg.io().log_dir;
-    RunSummary::remove(log_dir)?;
-    simulator::log::clear_logs(log_dir)?;
+    simulator::log::clear_previous_run(log_dir)?;
     let mut flow = build_flow(&cfg, &bridge, Rc::clone(&store))?;
 
     let mut logger = LoggerSession::open(

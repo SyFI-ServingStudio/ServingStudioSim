@@ -19,7 +19,7 @@ use common::WorkerId;
 use crate::log::parquet_writer::{EncodeThreads, StreamingParquetWriter};
 use crate::log::rows::{cost_to_record_batches, CostLogChunk, CostLogEntry, GroupInputLog};
 use crate::log::schemas::cost_log_schema;
-use crate::log::stream::{worker_parquet, worker_stem, BackgroundWriter};
+use crate::log::stream::{worker_parquet, worker_stem, BackgroundWriter, COST_MANIFEST_DIR};
 use kernel::{CostManifestDoc, LeafMetrics, SlotInput};
 use parquet::schema::types::ColumnPath;
 
@@ -198,7 +198,7 @@ fn cost_manifest_path(log_dir: &Path, pool_tag: &str, worker_id: WorkerId) -> Pa
     let stem = worker_stem(pool_tag, worker_id);
     log_dir
         .join("raw")
-        .join("cost_manifest")
+        .join(COST_MANIFEST_DIR)
         .join(format!("{stem}.json"))
 }
 
