@@ -2,7 +2,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{Basis, KernelSpec, PastGrid, RefinedGrid, register_kernel};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, BackendGrid, register_kernel};
 use crate::kernels::moe_ep_all_gather::{
     canonical_tokens, collective_grid_with_totals, extra_total_off_the_zero_line,
     split_ratio_coords, split_ratio_grid, MoeEpCollectiveKernelInput,
@@ -71,7 +71,7 @@ impl KernelSpec for MoeEpReduceScatterSpec {
         })
     }
 
-    fn refined_grid(config: &Self::Config, backend: &'static str) -> Option<RefinedGrid> {
+    fn backend_grid(config: &Self::Config, backend: &'static str) -> Option<BackendGrid> {
         split_ratio_grid(
             backend,
             config.num_gpus,
@@ -81,8 +81,8 @@ impl KernelSpec for MoeEpReduceScatterSpec {
         )
     }
 
-    fn refined_coords(config: &Self::Config, shipped: &Coords) -> Coords {
-        split_ratio_coords(config.num_gpus, shipped)
+    fn backend_coords(config: &Self::Config, kind_coords: &Coords) -> Coords {
+        split_ratio_coords(config.num_gpus, kind_coords)
     }
 
     fn enumerate(

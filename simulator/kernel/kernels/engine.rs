@@ -8,7 +8,7 @@
 
 use std::any::{Any, TypeId};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -190,29 +190,17 @@ pub trait KernelSpec: 'static {
         Vec::new()
     }
 
-    /// One interior plane of the grid, `(axis, coordinate)`, a backend may lack
-    /// in profile.db: a point added to a shipped axis, which existing configs
-    /// were not profiled at. A backend missing any row of the plane is fitted
-    /// without it, i.e. on the grid that shipped before the point was added,
-    /// with a `WARN` at build; it neither fails nor profiles the rows. They
-    /// join the profiling work list only under [`OPTIONAL_GRID_ENV`]. Default:
-    /// every cell is required.
-    fn optional_plane(_config: &Self::Config) -> Option<(usize, f64)> {
+    /// `backend`'s own grid, in coordinates of its own, for a backend whose time
+    /// does not follow the kind's coordinates: one that runs another path than
+    /// the other backends. Every row of it is required, as of any grid. `None`
+    /// (the default): the backend uses [`Self::sweep_grid`].
+    fn backend_grid(_config: &Self::Config, _backend: &'static str) -> Option<BackendGrid> {
         None
     }
 
-    /// A finer grid of `backend` in coordinates of its own, for a backend whose
-    /// time the shipped coordinates describe badly. It is used when profile.db
-    /// holds every row of it; a backend missing any keeps the shipped grid and
-    /// its prices, with a `WARN` at build. Its rows join the profiling work list
-    /// only under [`OPTIONAL_GRID_ENV`]. Default: none.
-    fn refined_grid(_config: &Self::Config, _backend: &'static str) -> Option<RefinedGrid> {
-        None
-    }
-
-    /// The coordinates of [`Self::refined_grid`] for shipped cache coordinates.
-    fn refined_coords(_config: &Self::Config, shipped: &Coords) -> Coords {
-        *shipped
+    /// The coordinates on [`Self::backend_grid`] of the kind's cache coordinates.
+    fn backend_coords(_config: &Self::Config, kind_coords: &Coords) -> Coords {
+        *kind_coords
     }
 
     /// Whether `backend`'s code can run the grid cell `spec` (one `enumerate`
@@ -264,8 +252,8 @@ pub(crate) fn sm_count(gpu_name: &str) -> anyhow::Result<u32> {
     })
 }
 
-/// One backend's [`KernelSpec::refined_grid`].
-pub struct RefinedGrid {
+/// One backend's [`KernelSpec::backend_grid`].
+pub struct BackendGrid {
     pub grid: SweepGrid,
     /// Names of the grid's axes, for lookup warnings.
     pub axis_names: &'static [&'static str],
@@ -273,11 +261,6 @@ pub struct RefinedGrid {
     /// The row of each cell, row-major; `None` for a cell that names no shape.
     pub specs: Vec<Option<ArgsPayload>>,
 }
-
-/// Set to `1` to count, export and profile the rows of
-/// [`KernelSpec::optional_plane`] and [`KernelSpec::refined_grid`] like any
-/// other missing row.
-pub const OPTIONAL_GRID_ENV: &str = "SERVINGSTUDIO_OPTIONAL_GRID";
 
 /// A kernel's rule for inputs past its measured range ([`KernelSpec::PAST_GRID`]).
 pub enum PastGrid<C: 'static, I: 'static> {
@@ -362,12 +345,10 @@ trait ConfiguredSpec {
     fn identity(&self) -> serde_json::Value;
     fn sweep_grid(&self) -> SweepGrid;
     fn infeasible_mask(&self, grid: &SweepGrid) -> Vec<bool>;
-    fn optional_plane(&self) -> Option<(usize, f64)>;
-    fn refined_grid(&self, backend: &'static str) -> Option<RefinedGrid>;
-    fn refined_coords(&self, shipped: &Coords) -> Coords;
+    fn backend_grid(&self, backend: &'static str) -> Option<BackendGrid>;
+    fn backend_coords(&self, kind_coords: &Coords) -> Coords;
     fn cache_kind(&self, backend: &'static str) -> CacheKind;
     fn cache_coord_field_names(&self) -> &'static [&'static str];
-    fn input_coord_field_names(&self) -> &'static [&'static str];
     fn backend_runs(&self, backend: &'static str, spec: &ArgsPayload) -> bool;
     fn enumerate(&self, grid: &SweepGrid, backend: &'static str) -> Vec<ArgsPayload>;
     fn spec_type(&self) -> TypeId;
@@ -415,23 +396,17 @@ impl<S: KernelSpec> ConfiguredSpec for Configured<'_, S> {
     fn infeasible_mask(&self, grid: &SweepGrid) -> Vec<bool> {
         S::infeasible_mask(self.0, grid)
     }
-    fn optional_plane(&self) -> Option<(usize, f64)> {
-        S::optional_plane(self.0)
+    fn backend_grid(&self, backend: &'static str) -> Option<BackendGrid> {
+        S::backend_grid(self.0, backend)
     }
-    fn refined_grid(&self, backend: &'static str) -> Option<RefinedGrid> {
-        S::refined_grid(self.0, backend)
-    }
-    fn refined_coords(&self, shipped: &Coords) -> Coords {
-        S::refined_coords(self.0, shipped)
+    fn backend_coords(&self, kind_coords: &Coords) -> Coords {
+        S::backend_coords(self.0, kind_coords)
     }
     fn cache_kind(&self, backend: &'static str) -> CacheKind {
         S::cache_kind_for_config(self.0, backend)
     }
     fn cache_coord_field_names(&self) -> &'static [&'static str] {
         S::cache_coord_field_names(self.0)
-    }
-    fn input_coord_field_names(&self) -> &'static [&'static str] {
-        S::Input::coord_field_names()
     }
     fn backend_runs(&self, backend: &'static str, spec: &ArgsPayload) -> bool {
         S::backend_runs(self.0, backend, spec)
@@ -484,9 +459,9 @@ pub struct Kernel<S: KernelSpec> {
 struct KernelCaches {
     backend_caches: Vec<BackendCache>,
     /// Per backend, the axis names and cache kind of its
-    /// [`KernelSpec::refined_grid`] when its cache is fitted on it. Empty:
-    /// every cache is on the shipped grid.
-    refined: Vec<Option<(&'static [&'static str], CacheKind)>>,
+    /// [`KernelSpec::backend_grid`] when its cache is fitted on it. Empty:
+    /// every cache is on the kind's grid.
+    own: Vec<Option<(&'static [&'static str], CacheKind)>>,
     /// Without a cache: answer a miss when evaluated, instead of panicking.
     answers_misses: bool,
 }
@@ -543,10 +518,10 @@ impl<S: KernelSpec> Kernel<S> {
     }
 
     /// Shipped cache coordinates in the coordinates backend `index` is fitted in.
-    fn coords_of(&self, index: usize, shipped: &Coords) -> Coords {
-        match self.caches.refined_fit(index) {
-            None => *shipped,
-            Some(_) => S::refined_coords(&self.config, shipped),
+    fn coords_of(&self, index: usize, kind_coords: &Coords) -> Coords {
+        match self.caches.own_fit(index) {
+            None => *kind_coords,
+            Some(_) => S::backend_coords(&self.config, kind_coords),
         }
     }
 
@@ -627,7 +602,7 @@ impl KernelCaches {
     fn none(answers_misses: bool) -> Self {
         Self {
             backend_caches: Vec::new(),
-            refined: Vec::new(),
+            own: Vec::new(),
             answers_misses,
         }
     }
@@ -712,8 +687,10 @@ impl KernelCaches {
         // Physically-infeasible grid cells (row-major). We never send these to
         // the profiler — `profiled` strips them from a spec list before
         // profiling, so the profiler is only ever asked about shapes that exist.
-        // `on_plane` picks the optional plane's cells or all the others.
-        let profiled = |backend: &'static str, on_plane: bool| -> Vec<ArgsPayload> {
+        let profiled = |backend: &'static str| -> Vec<ArgsPayload> {
+            if let Some(own) = spec.backend_grid(backend) {
+                return own.specs.into_iter().flatten().filter(|args| spec.backend_runs(backend, args)).collect();
+            }
             let specs = plan.specs(spec, backend);
             assert!(
                 plan.infeasible.is_empty() || plan.infeasible.len() == specs.len(),
@@ -723,7 +700,6 @@ impl KernelCaches {
                 .iter()
                 .enumerate()
                 .filter(|&(i, _)| !plan.infeasible.get(i).copied().unwrap_or(false))
-                .filter(|&(i, _)| plan.on_optional_plane(i) == on_plane)
                 .map(|(_, spec)| spec.clone())
                 .filter(|args| spec.backend_runs(backend, args))
                 .collect()
@@ -737,12 +713,7 @@ impl KernelCaches {
             let mut missing = 0;
             let mut total = 0;
             for &backend in backends {
-                let mut specs = profiled(backend, false);
-                if std::env::var(OPTIONAL_GRID_ENV).is_ok_and(|v| v == "1") {
-                    specs.extend(profiled(backend, true));
-                    let refined = spec.refined_grid(backend);
-                    specs.extend(refined.into_iter().flat_map(|r| r.specs).flatten());
-                }
+                let specs = profiled(backend);
                 let specs =
                     bridge.unique_dry_run_specs(spec.profile_kind(), spec.gpu_name(), specs);
                 total += specs.len();
@@ -755,70 +726,24 @@ impl KernelCaches {
         }
 
         let mut backend_caches = Vec::with_capacity(backends.len());
-        let mut refined_fits = Vec::with_capacity(backends.len());
+        let mut own_fits = Vec::with_capacity(backends.len());
         for &backend in backends {
-            let refined = match spec.refined_grid(backend) {
-                Some(refined) => {
-                    let rows: Vec<ArgsPayload> = refined.specs.iter().flatten().cloned().collect();
-                    let missing = bridge
-                        .count_missing(rows, spec.profile_kind(), backend, spec.gpu_name())
-                        .map_err(|err| BuildError::from_perf_api(spec.kind(), backend, err))?;
-                    if missing > 0 && plan.first_refined_warning(backend) {
-                        tracing::warn!(
-                            "[build]   kernel {name} ({}) backend={backend} gpu={}: {missing} rows \
-                             of the {} grid are not in profile.db; fitted on the {} grid",
-                            spec.kind(),
-                            spec.gpu_name(),
-                            refined.axis_names.join(" x "),
-                            spec.cache_coord_field_names().join(" x "),
-                        );
-                    }
-                    (missing == 0).then_some(refined)
-                }
-                None => None,
-            };
-            refined_fits.push(refined.as_ref().map(|r| (r.axis_names, r.cache_kind)));
-            let cache_kind = refined
+            let own = spec.backend_grid(backend);
+            own_fits.push(own.as_ref().map(|r| (r.axis_names, r.cache_kind)));
+            let cache_kind = own
                 .as_ref()
                 .map_or_else(|| spec.cache_kind(backend), |r| r.cache_kind);
             let mut specs = plan.specs(spec, backend).to_vec();
             let mut infeasible = plan.infeasible.clone();
             let mut sweep_grid = &plan.grid;
-            if let Some(refined) = &refined {
-                infeasible = refined.specs.iter().map(Option::is_none).collect();
-                specs = refined
+            if let Some(own) = &own {
+                infeasible = own.specs.iter().map(Option::is_none).collect();
+                specs = own
                     .specs
                     .iter()
                     .map(|spec| spec.clone().unwrap_or_else(ArgsPayload::new))
                     .collect();
-                sweep_grid = &refined.grid;
-            } else if let Some(optional) = &plan.optional {
-                let missing = bridge
-                    .count_missing(
-                        profiled(backend, true),
-                        spec.profile_kind(),
-                        backend,
-                        spec.gpu_name(),
-                    )
-                    .map_err(|err| BuildError::from_perf_api(spec.kind(), backend, err))?;
-                if missing > 0 && optional.first_warning(backend) {
-                    tracing::warn!(
-                        "[build]   kernel {name} ({}) backend={backend} gpu={}: {missing} rows at \
-                         {}={:.4} are not in profile.db; fitted without that grid plane",
-                        spec.kind(),
-                        spec.gpu_name(),
-                        spec.input_coord_field_names()
-                            .get(optional.axis)
-                            .copied()
-                            .unwrap_or("axis"),
-                        optional.value,
-                    );
-                }
-                if missing > 0 {
-                    specs = optional.without(specs);
-                    infeasible = optional.without(infeasible);
-                    sweep_grid = &optional.grid;
-                }
+                sweep_grid = &own.grid;
             }
             // Cells this backend's code cannot run (`backend_runs`), on top of
             // the cells no backend can: neither is profiled.
@@ -880,7 +805,7 @@ impl KernelCaches {
                 sweep_grid,
                 &samples,
             );
-            if refined.is_some() && skipped.iter().any(|&drop| drop) {
+            if own.is_some() && skipped.iter().any(|&drop| drop) {
                 cache.fill_gaps(cache_kind, sweep_grid, &samples);
             }
             if limited {
@@ -903,24 +828,24 @@ impl KernelCaches {
         }
         let caches = Self {
             backend_caches,
-            refined: refined_fits,
+            own: own_fits,
             answers_misses: false,
         };
         Ok(caches)
     }
 
-    /// Axis names and cache kind of backend `index`'s refined grid, if its
+    /// Axis names and cache kind of backend `index`'s own grid, if its
     /// cache is fitted on one.
     #[inline]
-    fn refined_fit(&self, index: usize) -> Option<(&'static [&'static str], CacheKind)> {
-        self.refined.get(index).copied().flatten()
+    fn own_fit(&self, index: usize) -> Option<(&'static [&'static str], CacheKind)> {
+        self.own.get(index).copied().flatten()
     }
 
     /// Shipped cache coordinates in the coordinates backend `index` is fitted in.
-    fn coords_of(&self, index: usize, spec: &dyn ConfiguredSpec, shipped: &Coords) -> Coords {
-        match self.refined_fit(index) {
-            None => *shipped,
-            Some(_) => spec.refined_coords(shipped),
+    fn coords_of(&self, index: usize, spec: &dyn ConfiguredSpec, kind_coords: &Coords) -> Coords {
+        match self.own_fit(index) {
+            None => *kind_coords,
+            Some(_) => spec.backend_coords(kind_coords),
         }
     }
 
@@ -950,7 +875,7 @@ impl KernelCaches {
             lookup_warn::site(key, || {
                 let bounds = first_cache.bounds().to_vec();
                 let names = self
-                    .refined_fit(0)
+                    .own_fit(0)
                     .map_or_else(|| spec.cache_coord_field_names(), |fit| fit.0);
                 SiteInfo {
                     kernel: spec.kind(),
@@ -1361,7 +1286,7 @@ where
 /// takes 64) and for one outside the range the config names (a context longer
 /// than its `max_model_len`): neither can be replayed with the input's args.
 ///
-/// The grid is the shipped one. A backend with a [`KernelSpec::refined_grid`]
+/// The grid is the kind's. A backend with a [`KernelSpec::backend_grid`]
 /// is fitted on that instead once its rows are measured, which takes the DB to
 /// know.
 ///
@@ -1658,55 +1583,7 @@ pub(crate) use register_kernel;
 struct GridPlan {
     grid: SweepGrid,
     infeasible: Vec<bool>,
-    optional: Option<OptionalPlane>,
-    /// Backends whose missing refined-grid rows were already reported.
-    refined_warned: Mutex<HashSet<&'static str>>,
     specs: Mutex<HashMap<&'static str, Arc<Vec<ArgsPayload>>>>,
-}
-
-/// A config's [`KernelSpec::optional_plane`] and the grid without it.
-pub(crate) struct OptionalPlane {
-    axis: usize,
-    value: f64,
-    pub(crate) grid: SweepGrid,
-    /// Per cell of the full grid (row-major), whether it lies on the plane.
-    cells: Vec<bool>,
-    /// Backends whose missing rows were already reported for this config.
-    warned: Mutex<HashSet<&'static str>>,
-}
-
-impl OptionalPlane {
-    pub(crate) fn new(full: &SweepGrid, axis: usize, value: f64) -> Self {
-        let mut axes = full.axes().to_vec();
-        axes[axis].retain(|&x| x != value);
-        assert!(
-            axes[axis].len() + 1 == full.axes()[axis].len(),
-            "the optional plane is one point of its axis"
-        );
-        Self {
-            axis,
-            value,
-            grid: SweepGrid::new(axes),
-            cells: full.expand(|coords| coords[axis] == value),
-            warned: Mutex::default(),
-        }
-    }
-
-    /// Whether this is the config's first report for `backend`: many layers
-    /// build one config, and one warning is enough.
-    fn first_warning(&self, backend: &'static str) -> bool {
-        self.warned.lock().expect("optional plane").insert(backend)
-    }
-
-    /// The per-cell list `values` of the full grid, without the plane's cells
-    /// (an empty list, "nothing masked", stays empty).
-    pub(crate) fn without<T>(&self, values: Vec<T>) -> Vec<T> {
-        values
-            .into_iter()
-            .zip(&self.cells)
-            .filter_map(|(value, &on_plane)| (!on_plane).then_some(value))
-            .collect()
-    }
 }
 
 /// The plans of the configs that share a spec type and a config hash, each
@@ -1730,14 +1607,9 @@ impl GridPlan {
         }
         let grid = spec.sweep_grid();
         let infeasible = spec.infeasible_mask(&grid);
-        let optional = spec
-            .optional_plane()
-            .map(|(axis, value)| OptionalPlane::new(&grid, axis, value));
         let plan = Arc::new(Self {
             grid,
             infeasible,
-            optional,
-            refined_warned: Mutex::default(),
             specs: Mutex::default(),
         });
         let mut plans = plans.lock().expect("grid plans");
@@ -1746,15 +1618,6 @@ impl GridPlan {
         }
         plans.entry(key).or_default().push((spec.boxed_config(), plan.clone()));
         plan
-    }
-
-    /// Whether this is the config's first refined-grid report for `backend`.
-    fn first_refined_warning(&self, backend: &'static str) -> bool {
-        self.refined_warned.lock().expect("refined grid").insert(backend)
-    }
-
-    fn on_optional_plane(&self, cell: usize) -> bool {
-        self.optional.as_ref().is_some_and(|plane| plane.cells[cell])
     }
 
     /// `spec`'s `enumerate` of this plan's grid for `backend`, computed on first use.
@@ -1972,21 +1835,6 @@ mod tests {
         }
     }
 
-    /// Catches a fallback grid whose cells no longer line up with its samples.
-    #[test]
-    fn dropping_an_optional_plane_leaves_the_other_cells_in_grid_order() {
-        let full = SweepGrid::new(vec![vec![1.0, 2.0], vec![0.0, 0.5, 1.0], vec![7.0, 8.0]]);
-        let plane = super::OptionalPlane::new(&full, 1, 0.5);
-        assert_eq!(plane.grid.axes()[1], [0.0, 1.0]);
-        assert_eq!(
-            plane.without(full.expand(|c| c.to_vec())),
-            plane.grid.expand(|c| c.to_vec())
-        );
-        assert!(plane.without(Vec::<bool>::new()).is_empty());
-        assert!(plane.first_warning("a") && plane.first_warning("b"));
-        assert!(!plane.first_warning("a"));
-    }
-
     #[test]
     fn config_grid_records_args_without_backend_and_infeasible_cells() {
         let config = DefaultCoordsConfig {
@@ -2128,7 +1976,7 @@ mod tests {
             },
             caches: KernelCaches {
                 backend_caches,
-                refined: Vec::new(),
+                own: Vec::new(),
                 answers_misses: false,
             },
             name: "test.role".to_string(),
@@ -2160,17 +2008,17 @@ mod tests {
         assert_eq!(leaf.m.time_ms, 0.0);
     }
 
-    /// A backend fitted on its refined grid is read in that grid's coordinates,
-    /// one on the shipped grid in the shipped ones; both see the same input.
+    /// A backend fitted on its own grid is read in that grid's coordinates,
+    /// one on the kind's grid in the kind's; both see the same input.
     #[test]
     fn each_backend_is_read_in_the_coordinates_it_is_fitted_in() {
         let mut kernel = kernel_with_backends(&[2.0, 3.0]);
         let coords = Coords::new([1.5, 1.5]);
         assert_eq!(&*kernel.coords_of(0, &coords), &[1.5, 1.5]);
-        assert!(kernel.caches.refined_fit(0).is_none());
-        kernel.caches.refined = vec![Some((&["a", "b"], CacheKind::Cache1DLinear)), None];
-        assert_eq!(kernel.caches.refined_fit(0).unwrap().0, ["a", "b"]);
-        assert!(kernel.caches.refined_fit(1).is_none());
+        assert!(kernel.caches.own_fit(0).is_none());
+        kernel.caches.own = vec![Some((&["a", "b"], CacheKind::Cache1DLinear)), None];
+        assert_eq!(kernel.caches.own_fit(0).unwrap().0, ["a", "b"]);
+        assert!(kernel.caches.own_fit(1).is_none());
     }
 
     /// A lookup past the grid gets a warning site whose entry names the axis
@@ -2213,7 +2061,7 @@ mod tests {
             },
             caches: KernelCaches {
                 backend_caches,
-                refined: Vec::new(),
+                own: Vec::new(),
                 answers_misses: false,
             },
             name: "test.limited".to_string(),

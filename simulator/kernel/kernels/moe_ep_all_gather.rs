@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{Basis, KernelSpec, PastGrid, RefinedGrid, register_kernel};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, BackendGrid, register_kernel};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -190,7 +190,7 @@ pub(crate) fn split_ratio_grid(
     max_total_tokens: u32,
     extra_total_tokens: &[u32],
     spec: impl Fn(Vec<u32>) -> ArgsPayload,
-) -> Option<RefinedGrid> {
+) -> Option<BackendGrid> {
     if !backend.starts_with("mnnvl_") || num_gpus < 2 {
         return None;
     }
@@ -224,7 +224,7 @@ pub(crate) fn split_ratio_grid(
         let ragged_max = if ratio == 1.0 { 0 } else { largest as u32 };
         canonical_tokens(num_gpus, total as u32, ragged_max).map(&spec)
     });
-    Some(RefinedGrid {
+    Some(BackendGrid {
         grid,
         axis_names: &["total_tokens", "max_over_mean_rank_tokens"],
         // At one ratio the time grows linearly with the rows.
@@ -234,8 +234,8 @@ pub(crate) fn split_ratio_grid(
 }
 
 /// [`MoeEpCollectiveKernelInput`]'s coordinates on [`split_ratio_grid`]'s axes.
-pub(crate) fn split_ratio_coords(num_gpus: u32, shipped: &Coords) -> Coords {
-    let (total, ragged_max) = (shipped[0], shipped[1]);
+pub(crate) fn split_ratio_coords(num_gpus: u32, kind_coords: &Coords) -> Coords {
+    let (total, ragged_max) = (kind_coords[0], kind_coords[1]);
     let ranks = f64::from(num_gpus);
     let ratio = if ragged_max == 0.0 {
         1.0
@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(large.axes()[1].last(), Some(&8192.0));
     }
 
-    fn split_grid(backend: &'static str, num_gpus: u32, extra: &[u32]) -> Option<RefinedGrid> {
+    fn split_grid(backend: &'static str, num_gpus: u32, extra: &[u32]) -> Option<BackendGrid> {
         split_ratio_grid(backend, num_gpus, 8192, extra, |tokens| {
             ArgsPayload::new().with("per_rank_tokens", tokens)
         })
@@ -390,8 +390,8 @@ mod tests {
     fn a_split_one_row_short_of_even_sits_next_to_the_even_line() {
         let ratio = |per_rank_tokens: Vec<u32>| {
             let ranks = per_rank_tokens.len() as u32;
-            let shipped = MoeEpCollectiveKernelInput { per_rank_tokens }.coords();
-            split_ratio_coords(ranks, &shipped).as_slice().to_vec()
+            let kind_coords = MoeEpCollectiveKernelInput { per_rank_tokens }.coords();
+            split_ratio_coords(ranks, &kind_coords).as_slice().to_vec()
         };
         assert_eq!(ratio(vec![512; 8]), [4096.0, 1.0]);
         let short = ratio(vec![512, 512, 512, 512, 512, 512, 512, 511]);
@@ -410,8 +410,8 @@ mod tests {
         use crate::cache::interp::CoverageFlags;
         use crate::cache::BackendCache;
         for ranks in [2u32, 4, 8] {
-            let refined = split_grid("mnnvl_lamport", ranks, &[]).unwrap();
-            let samples: Vec<KernelMetrics> = refined
+            let own = split_grid("mnnvl_lamport", ranks, &[]).unwrap();
+            let samples: Vec<KernelMetrics> = own
                 .specs
                 .iter()
                 .map(|spec| {
@@ -429,18 +429,18 @@ mod tests {
                 })
                 .collect();
             let fit = || {
-                BackendCache::fit(refined.cache_kind, &refined.grid, &samples)
+                BackendCache::fit(own.cache_kind, &own.grid, &samples)
                     .0
             };
             let (measured, mut filled) = (fit(), fit());
             filled
-                .fill_gaps(refined.cache_kind, &refined.grid, &samples);
+                .fill_gaps(own.cache_kind, &own.grid, &samples);
             let mut gaps = Vec::new();
             for total in 1..=32u32 {
                 for largest in total.div_ceil(ranks)..=total {
                     let ragged_max = if largest * ranks == total { 0 } else { largest };
-                    let shipped = Coords::new([f64::from(total), f64::from(ragged_max)]);
-                    let coords = split_ratio_coords(ranks, &shipped);
+                    let kind_coords = Coords::new([f64::from(total), f64::from(ragged_max)]);
+                    let coords = split_ratio_coords(ranks, &kind_coords);
                     let (before, after) = (measured.eval(&coords), filled.eval(&coords));
                     assert!(
                         !after.coverage.contains(CoverageFlags::NO_COVERAGE)
