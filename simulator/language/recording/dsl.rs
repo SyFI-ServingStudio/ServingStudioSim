@@ -609,8 +609,17 @@ pub fn optimizer_state(name: &str, elements: Dim) -> Tensor {
     new_tensor(name, vec![Extent::Fixed(elements)], DType::Fp32, TensorKind::OptimizerState)
 }
 
-/// Names the parts of a packed tensor's last dimension, so that `part` can take them by name.
+/// Names the parts of a packed tensor's last dimension, so that `part` can take them by name. The names differ, the widths fit in the
+/// dimension, and a tensor has one split: defining it again is allowed only with the same parts.
 pub fn define_parts(id: Tensor, parts: &[(&str, Dim)]) {
+    let info = tensor_info(id);
+    let defined: Vec<(&str, Dim)> = info.parts.iter().map(|(name, width)| (name.as_str(), width.clone())).collect();
+    assert!(defined.is_empty() || defined == parts, "{} is already split into other parts", info.name);
+    for (index, (name, _)) in parts.iter().enumerate() {
+        assert!(parts[..index].iter().all(|(earlier, _)| earlier != name), "{} has two parts named {name}", info.name);
+    }
+    let (total, width) = (parts.iter().map(|(_, width)| u64::from(width.get())).sum::<u64>(), info.last_fixed_dimension().get());
+    assert!(total <= u64::from(width), "the parts of {} take {total} of its {width} columns", info.name);
     with_recording(|recording| recording.tensors[id.0].parts = parts.iter().map(|(name, width)| (name.to_string(), width.clone())).collect());
 }
 
@@ -1241,6 +1250,26 @@ mod tests {
         let failed = std::panic::catch_unwind(|| record("NVIDIA H200", || panic!("deliberate")));
         assert!(failed.is_err());
         assert!(record("NVIDIA H200", || {}).calls.is_empty());
+    }
+
+    /// The names differ, the parts fit in the tensor, and the split does not change.
+    #[test]
+    fn define_parts_refuses_parts_that_are_not_one_split() {
+        let dim = |width| Dim::lit(width);
+        let panics = |region: fn(Tensor, &dyn Fn(u32) -> Dim)| std::panic::catch_unwind(|| in_program(|[packed, _]| region(packed, &|width| Dim::lit(width)))).is_err();
+        in_program(|[packed, _]| {
+            for _ in 0..2 {
+                define_parts(packed, &[("key", dim(6)), ("weights", dim(2))]);
+            }
+            assert_eq!(part(packed, "key").last_dim(), dim(6));
+        });
+        assert!(panics(|packed, dim| define_parts(packed, &[("key", dim(4)), ("key", dim(4))])), "one name twice");
+        assert!(panics(|packed, dim| define_parts(packed, &[("key", dim(6)), ("weights", dim(3))])), "wider than the tensor");
+        assert!(panics(|packed, dim| {
+            define_parts(packed, &[("key", dim(6))]);
+            part(packed, "key");
+            define_parts(packed, &[("key", dim(4))]);
+        }), "split again, another way");
     }
 
     #[derive(Stash)]

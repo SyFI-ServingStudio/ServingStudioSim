@@ -237,12 +237,12 @@ impl KdaAttentionBlock {
     /// extra_chunk_passes: more passes at the same shape after the chunk prefill.
     fn forward_with(&self, hidden: Tensor, extra_chunk_passes: &[&str]) -> Tensor {
         let projected = op::gemm("kda.in_proj", hidden, self.in_proj.transposed(), GemmOutput::New);
-        dsl::define_parts(projected, &[
-            ("qkv", 3 * self.value_width.clone()),
-            ("beta", self.num_heads.clone()),
-            ("f_a", self.gate_rank.clone()),
-            ("g_a", self.gate_rank.clone()),
-        ]);
+        // f_a and g_a are adjacent, so one batched gemm can expand both low-rank inputs.
+        let gate_inputs = match self.gate_up_proj {
+            Some(_) => vec![("gate_a", 2 * self.gate_rank.clone())],
+            None => vec![("f_a", self.gate_rank.clone()), ("g_a", self.gate_rank.clone())],
+        };
+        dsl::define_parts(projected, &[vec![("qkv", 3 * self.value_width.clone()), ("beta", self.num_heads.clone())], gate_inputs].concat());
         if let Some(verify) = self.verify {
             return self.verify_forward(projected, verify, extra_chunk_passes);
         }
@@ -276,8 +276,6 @@ impl KdaAttentionBlock {
     fn verify_forward(&self, projected: Tensor, verify: KdaVerify, extra_chunk_passes: &[&str]) -> Tensor {
         let (forget_gate, output_gate) = match self.gate_up_proj {
             Some(weight) => {
-                // f_a and g_a are adjacent in in_proj's output, so one batched gemm expands both low-rank inputs.
-                dsl::define_parts(projected, &[("qkv", 3 * self.value_width.clone()), ("beta", self.num_heads.clone()), ("gate_a", 2 * self.gate_rank.clone())]);
                 let gates = op::dsa::batched_gemm("kda.gate_b_proj", dsl::part(projected, "gate_a"), weight);
                 dsl::define_parts(gates, &[("forget", self.value_width.clone()), ("output", self.value_width.clone())]);
                 (dsl::part(gates, "forget"), dsl::part(gates, "output"))
