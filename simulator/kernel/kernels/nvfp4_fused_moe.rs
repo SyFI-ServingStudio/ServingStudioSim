@@ -244,6 +244,7 @@ fn mxfp4_tokens_per_call(config: &Nvfp4FusedMoeKernelConfig, backend: &str) -> O
 impl Nvfp4FusedMoeSpec {
     fn off_grid(
         config: &<Self as KernelSpec>::Config,
+        _grid: &SweepGrid,
         input: &<Self as KernelSpec>::Input,
         backend: &'static str,
     ) -> OffGrid<<Self as KernelSpec>::Input> {
@@ -784,14 +785,14 @@ mod tests {
         config.top_k = 8;
         let input = Nvfp4FusedMoeKernelInput { num_tokens: 140_000 };
         let OffGrid::Launches(launches) =
-            Nvfp4FusedMoeSpec::off_grid(&config, &input, "flashinfer_trtllm_sm100_mxfp4_bf16")
+            Nvfp4FusedMoeSpec::off_grid(&config, &Nvfp4FusedMoeSpec::sweep_grid(&config), &input, "flashinfer_trtllm_sm100_mxfp4_bf16")
         else {
             panic!("one launch cannot hold 140,000 tokens");
         };
         let tokens: Vec<u32> = launches.iter().map(|launch| launch.num_tokens).collect();
         assert_eq!(tokens, [65_279, 65_279, 9_442]);
         assert!(matches!(
-            Nvfp4FusedMoeSpec::off_grid(&config, &input, "flashinfer_trtllm_sm100"),
+            Nvfp4FusedMoeSpec::off_grid(&config, &Nvfp4FusedMoeSpec::sweep_grid(&config), &input, "flashinfer_trtllm_sm100"),
             OffGrid::Trend
         ));
     }

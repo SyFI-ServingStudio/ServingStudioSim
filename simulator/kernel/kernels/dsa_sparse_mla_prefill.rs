@@ -270,6 +270,7 @@ impl DsaSparseMlaPrefillSpec {
     /// of the edge's logical bandwidth while its TFLOPS moves by 30%.
     fn off_grid(
         config: &<Self as KernelSpec>::Config,
+        _grid: &SweepGrid,
         input: &<Self as KernelSpec>::Input,
         backend: &'static str,
     ) -> OffGrid<<Self as KernelSpec>::Input> {

@@ -144,6 +144,7 @@ impl SparseIndexerTopkSpec {
     /// backend).
     fn off_grid(
         config: &<Self as KernelSpec>::Config,
+        _grid: &SweepGrid,
         input: &<Self as KernelSpec>::Input,
         backend: &'static str,
     ) -> OffGrid<<Self as KernelSpec>::Input> {
@@ -267,7 +268,7 @@ mod tests {
                 context_len: 4096,
             };
             let OffGrid::Launches(pieces) =
-                SparseIndexerTopkSpec::off_grid(&cfg, &input, COOPERATIVE_BACKEND)
+                SparseIndexerTopkSpec::off_grid(&cfg, &SparseIndexerTopkSpec::sweep_grid(&cfg), &input, COOPERATIVE_BACKEND)
             else {
                 panic!("next_n {next_n}: 100 requests must split");
             };
@@ -306,7 +307,7 @@ mod tests {
         let cfg = config(COOPERATIVE_BACKEND, 65);
         assert!(feasible(&cfg).is_empty());
         let input = DsaPersistentTopkDecodeKernelInput { batch_size: 300, context_len: 4096 };
-        let OffGrid::Launches(pieces) = SparseIndexerTopkSpec::off_grid(&cfg, &input, COOPERATIVE_BACKEND) else {
+        let OffGrid::Launches(pieces) = SparseIndexerTopkSpec::off_grid(&cfg, &SparseIndexerTopkSpec::sweep_grid(&cfg), &input, COOPERATIVE_BACKEND) else {
             panic!("300 requests must split");
         };
         assert_eq!(pieces.len(), 300);

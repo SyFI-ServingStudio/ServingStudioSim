@@ -137,6 +137,7 @@ impl SparseGqaPagedAttentionSpec {
     /// edge run as consecutive full-edge pieces.
     fn off_grid(
         _config: &<Self as KernelSpec>::Config,
+        _grid: &SweepGrid,
         input: &<Self as KernelSpec>::Input,
         _backend: &'static str,
     ) -> OffGrid<<Self as KernelSpec>::Input> {
@@ -259,14 +260,14 @@ mod tests {
             num_rows: 20000,
             context_len: 1 << 20,
         };
-        match SparseGqaPagedAttentionSpec::off_grid(&config(), &input, "vllm_triton") {
+        match SparseGqaPagedAttentionSpec::off_grid(&config(), &SparseGqaPagedAttentionSpec::sweep_grid(&config()), &input, "vllm_triton") {
             OffGrid::Launches(pieces) => {
                 assert_eq!(
                     pieces.iter().map(|p| p.num_rows).collect::<Vec<_>>(),
                     [16384, 3616]
                 );
                 assert!(pieces.iter().all(|piece| matches!(
-                    SparseGqaPagedAttentionSpec::off_grid(&config(), piece, "vllm_triton"),
+                    SparseGqaPagedAttentionSpec::off_grid(&config(), &SparseGqaPagedAttentionSpec::sweep_grid(&config()), piece, "vllm_triton"),
                     OffGrid::Edge
                 )));
             }

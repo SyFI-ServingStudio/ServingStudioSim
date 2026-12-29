@@ -87,10 +87,11 @@ impl RmsNormSpec {
     /// Above it the cache extrapolates.
     fn off_grid(
         _config: &<Self as KernelSpec>::Config,
+        grid: &SweepGrid,
         input: &<Self as KernelSpec>::Input,
         _backend: &'static str,
     ) -> OffGrid<<Self as KernelSpec>::Input> {
-        if f64::from(input.m) < Axis::token_axis()[0] {
+        if f64::from(input.m) < grid.axes()[0][0] {
             OffGrid::Edge
         } else {
             OffGrid::Trend
@@ -197,7 +198,7 @@ mod tests {
             hidden: 4096.into(),
             dtype: DType::Bf16,
         };
-        let off_grid = |m| RmsNormSpec::off_grid(&cfg, &RmsNormKernelInput { m }, "flashinfer");
+        let off_grid = |m| RmsNormSpec::off_grid(&cfg, &RmsNormSpec::sweep_grid(&cfg), &RmsNormKernelInput { m }, "flashinfer");
         assert!(matches!(off_grid(1), OffGrid::Edge));
         assert!(matches!(off_grid(1 << 20), OffGrid::Trend));
     }

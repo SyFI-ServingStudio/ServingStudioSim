@@ -39,7 +39,7 @@ impl KernelSpec for HostRowCacheCopySpec {
     type Input = HostRowCacheCopyKernelInput;
 
     const KIND: KernelKind = "host_row_cache_copy";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(|_config, input, _backend| {
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(|_config, _grid, input, _backend| {
         launches_of_most_requests(input.requests, input.missing_rows, |requests, missing_rows| HostRowCacheCopyKernelInput { requests, missing_rows })
     });
 

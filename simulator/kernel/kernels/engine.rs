@@ -310,14 +310,15 @@ pub enum PastGrid<C: 'static, I: 'static> {
     /// Every such input follows the table's trend ([`BackendCache::eval_past_grid`]).
     Trend(Basis),
     /// The kernel is known to behave otherwise for some inputs; the function's comment says how it is known.
-    ByInput(fn(&C, &I, &'static str) -> OffGrid<I>),
+    /// It is given the kind's grid ([`KernelSpec::sweep_grid`]) as built with the kernel, so that no price builds it again.
+    ByInput(fn(&C, &SweepGrid, &I, &'static str) -> OffGrid<I>),
 }
 
 impl<C, I> PastGrid<C, I> {
-    fn answer(&self, config: &C, input: &I, backend: &'static str) -> OffGrid<I> {
+    fn answer(&self, config: &C, grid: &SweepGrid, input: &I, backend: &'static str) -> OffGrid<I> {
         match self {
             PastGrid::Trend(_) => OffGrid::Trend,
-            PastGrid::ByInput(rule) => rule(config, input, backend),
+            PastGrid::ByInput(rule) => rule(config, grid, input, backend),
         }
     }
 }
@@ -500,6 +501,8 @@ pub struct Kernel<S: KernelSpec> {
 
 /// The fitted caches of one kernel, in the order of its config's backends.
 struct KernelCaches {
+    /// The kind's grid ([`KernelSpec::sweep_grid`]). `None` without a cache.
+    grid: Option<Arc<SweepGrid>>,
     backend_caches: Vec<BackendCache>,
     /// Per backend, the axis names and cache kind of its
     /// [`KernelSpec::backend_grid`] when its cache is fitted on it. Empty:
@@ -582,7 +585,7 @@ impl<S: KernelSpec> Kernel<S> {
             &Configured::<S>(&self.config),
             coords,
             leaf,
-            &|backend| S::PAST_GRID.answer(&self.config, input, backend).without_inputs(),
+            &|backend| S::PAST_GRID.answer(&self.config, self.caches.grid(), input, backend).without_inputs(),
             basis::<S>(),
         );
     }
@@ -610,7 +613,7 @@ impl<S: KernelSpec> Kernel<S> {
         }
         let backend = self.config.backends()[index];
         let split = matches!(
-            S::PAST_GRID.answer(&self.config, input, backend),
+            S::PAST_GRID.answer(&self.config, self.caches.grid(), input, backend),
             OffGrid::Launches(_)
         );
         if !split && !runs_input(&Configured::<S>(&self.config), backend, kind_coords) {
@@ -634,7 +637,7 @@ impl<S: KernelSpec> Kernel<S> {
         if backend_cache.contains(coords) {
             return backend_cache.eval(coords);
         }
-        match S::PAST_GRID.answer(&self.config, input, self.config.backends()[index]) {
+        match S::PAST_GRID.answer(&self.config, self.caches.grid(), input, self.config.backends()[index]) {
             OffGrid::Trend => backend_cache.eval(coords),
             OffGrid::Edge => backend_cache.eval_at_edge(coords),
             OffGrid::Bandwidth(bytes) => backend_cache.eval_at_edge_bandwidth(coords, bytes),
@@ -658,6 +661,7 @@ impl<S: KernelSpec> Kernel<S> {
 impl KernelCaches {
     fn none(answers_misses: bool) -> Self {
         Self {
+            grid: None,
             backend_caches: Vec::new(),
             own: Vec::new(),
             answers_misses,
@@ -799,7 +803,7 @@ impl KernelCaches {
                 .map_or_else(|| spec.cache_kind(backend), |r| r.cache_kind);
             let mut specs = plan.specs(spec, backend).to_vec();
             let mut infeasible = plan.infeasible.clone();
-            let mut sweep_grid = &plan.grid;
+            let mut sweep_grid: &SweepGrid = &plan.grid;
             if let Some(own) = &own {
                 infeasible = own.unmeasured();
                 specs = own
@@ -892,11 +896,16 @@ impl KernelCaches {
             );
         }
         let caches = Self {
+            grid: Some(plan.grid.clone()),
             backend_caches,
             own: own_fits,
             answers_misses: false,
         };
         Ok(caches)
+    }
+
+    fn grid(&self) -> &SweepGrid {
+        self.grid.as_ref().expect("a kernel with caches has the grid they were fitted on")
     }
 
     /// Axis names and cache kind of backend `index`'s own grid, if its
@@ -1384,10 +1393,11 @@ where
     S::Input: serde::de::DeserializeOwned,
 {
     let config = valid_config::<S>(config)?;
+    let grid = S::sweep_grid(&config);
     rows_of_config(&Configured::<S>(&config), backend, inputs, &|input, backend, in_grid| {
         let input: S::Input = from_json(input.clone(), "input", S::KIND, "Input")?;
         let coords = S::cache_coords(&config, &input);
-        let launches = match S::PAST_GRID.answer(&config, &input, backend) {
+        let launches = match S::PAST_GRID.answer(&config, &grid, &input, backend) {
             OffGrid::Launches(pieces) if !in_grid(&coords) => pieces.iter().map(|piece| vec![S::cache_coords(&config, piece)]).collect(),
             _ => {
                 let mut points: Vec<Coords> = Vec::new();
@@ -1672,7 +1682,7 @@ pub(crate) use register_kernel;
 /// one model's predict. Kept per spec type, since two specs may share a config
 /// type and still enumerate differently.
 struct GridPlan {
-    grid: SweepGrid,
+    grid: Arc<SweepGrid>,
     infeasible: Vec<bool>,
     specs: Mutex<HashMap<&'static str, Arc<Vec<ArgsPayload>>>>,
 }
@@ -1699,7 +1709,7 @@ impl GridPlan {
         let grid = spec.sweep_grid();
         let infeasible = spec.infeasible_mask(&grid);
         let plan = Arc::new(Self {
-            grid,
+            grid: Arc::new(grid),
             infeasible,
             specs: Mutex::default(),
         });
@@ -2070,6 +2080,7 @@ mod tests {
                 gpu_name: "test-gpu".to_string(),
             },
             caches: KernelCaches {
+                grid: Some(std::sync::Arc::new(SweepGrid::new(vec![vec![0.0]]))),
                 backend_caches,
                 own: Vec::new(),
                 answers_misses: false,
@@ -2155,6 +2166,7 @@ mod tests {
                 gpu_name: "test-gpu".to_string(),
             },
             caches: KernelCaches {
+                grid: Some(std::sync::Arc::new(SweepGrid::new(vec![vec![0.0]]))),
                 backend_caches,
                 own: Vec::new(),
                 answers_misses: false,
