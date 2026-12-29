@@ -137,7 +137,7 @@ fn captured_launch_counts_and_shapes() {
     let (_, run) = launched_step(tensor(false, false, 131_072), vec![mixed()]);
     let of_kind = |kind: &str| run.iter().filter(|launch| launch.kind == kind).map(|launch| launch.count).sum::<u64>();
     for (kind, times) in [
-        ("mhc_fused_post_pre_rms_norm", 77), ("all_reduce_fusion", 81), ("all_reduce", 3), ("dsa_paged_mqa_logits_decode", 8), ("dsa_mqa_logits_prefill", 8),
+        ("mhc_fused_post_pre_rms_norm", 77), ("mhc_post", 3), ("all_reduce_fusion", 81), ("all_reduce", 3), ("dsa_paged_mqa_logits_decode", 8), ("dsa_mqa_logits_prefill", 8),
         ("engram_lookup", 2), ("q_pad_kv_rope_mxfp8_insert", 40), ("nvfp4_fused_moe", 40), ("batched_gemm", 40),
     ] {
         assert_eq!(of_kind(kind), times, "{kind}");
@@ -178,7 +178,7 @@ fn captured_launch_counts_and_shapes() {
     assert_eq!(config("attn.fused_wqa_wkv")["backends"], serde_json::json!(["flashinfer_mxfp8"]));
     for (name, bytes) in [
         ("attn.global_topk_remap", [4096, 2052]), ("ffn.routed.input_quant", [10_240, 5280]), ("engram.gather_copy", [12_288, 12_288]),
-        ("engram.mhc_post", [51_200, 40_960]), ("head.hc_collapse", [40_976, 10_240]),
+        ("head.hc_collapse", [40_976, 10_240]),
     ] {
         assert_eq!(fields(name, &["input_bytes_per_token", "output_bytes_per_token"]), bytes, "{name}");
     }

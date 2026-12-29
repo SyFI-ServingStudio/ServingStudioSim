@@ -120,8 +120,8 @@ pub use logits_sampling::{fused_sample, select_logits_topk, SamplingFilters};
 pub use marlin_moe::{clamped_swiglu, marlin_expert_fc1, marlin_expert_fc2, sqrt_softplus_topk, sum_expert_outputs, LocalExperts};
 pub use mega_moe::{mega_gate, mega_moe, mega_moe_relu2_postnorm, moe_fused_topk, ExpertGroup, FusedSharedExperts, MegaMoeRankInputs, Relu2SharedExperts};
 pub use mhc::{
-    mega_mhc, mhc_fused_post_pre_rms_norm, mhc_fused_sum_post_pre_rms_norm, mhc_post, mhc_pre_rms_norm, mhc_pre_rms_norm_without_weights, mhc_shifted_pre, mhc_terminal_head, mhc_terminal_post,
-    mhc_terminal_sum_post, residual_stream_shape, MhcBoundary, MhcHeadWeights, MhcMix, StreamUpdate,
+    mega_mhc, mhc_fused_post_pre_rms_norm, mhc_fused_sum_post_pre_rms_norm, mhc_post, mhc_pre_rms_norm, mhc_pre_rms_norm_without_weights, mhc_shifted_pre, mhc_sum_post, mhc_terminal_head,
+    residual_stream_shape, MhcBoundary, MhcHeadWeights, MhcMix, StreamUpdate,
 };
 pub use mla_rope::{dsa_index_query_rope_quant, mla_query_rope, mla_rope_quantize, QuantizedMla};
 pub use moe_finalize_shared::moe_finalize_fuse_shared;

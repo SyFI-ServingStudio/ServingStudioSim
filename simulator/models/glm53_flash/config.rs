@@ -405,7 +405,7 @@ pub struct Glm53FlashPrefillKernels {
     /// KDA short causal conv over prefill tokens (`kda.short_conv_prefill`).
     pub kda_conv_prefill: &'static [&'static str],
     /// Every fused mHC post + pre boundary (`*_mhc_post_pre`); the first pre
-    /// and the terminal post stay TileLang.
+    /// and the last layer's post stay TileLang.
     pub mhc_post_pre: &'static [&'static str],
     /// The DSA indexer's prefill top-k (`dsa.indexer.topk_prefill`).
     pub dsa_topk_prefill: &'static [&'static str],

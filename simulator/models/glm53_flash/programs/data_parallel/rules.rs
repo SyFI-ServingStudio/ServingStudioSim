@@ -48,8 +48,7 @@ pub struct Glm53FlashDflash2Kernels {
     /// `mhc_fused_post_pre_rms_norm`).
     pub mhc_post_pre: &'static [&'static str],
     /// The after-MoE boundary that also sums the shared + routed outputs
-    /// (`attn_mhc_sum_post_pre` and the terminal post after an MoE layer,
-    /// `mhc_fused_sum_post_pre_rms_norm`), under `moe_combine_add_in_mhc_post`.
+    /// (`attn_mhc_sum_post_pre`, `mhc_fused_sum_post_pre_rms_norm`), under `moe_combine_add_in_mhc_post`.
     pub mhc_sum_post_pre: &'static [&'static str],
     /// The DSA glue launches of the fork's launch list (`dsa.glue.*`).
     pub dsa_fork_glue: &'static [&'static str],

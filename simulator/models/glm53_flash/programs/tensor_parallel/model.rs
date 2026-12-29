@@ -24,7 +24,7 @@ use kernel::kernels::{AttentionStateMergeSpec, ContiguousVarlenAttentionSpec, Ml
 use kernel::kernels::{
     AllReduceFusionSpec, AllReduceSpec, DsaMqaLogitsPrefillSpec, DsaPagedMqaLogitsDecodeSpec, DsaPersistentTopkDecodeSpec, DsaPooledIndexCacheUpdateSpec, DsaSparseIndexRemapSpec,
     DsaSparseMlaAttentionSpec, DsaTopkPrefillSpec, ElementwiseSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec,
-    GemmFp32OutputSpec, HadamardFp8QuantSpec, KdaChunkPrefillSpec, KdaRecurrentDecodeSpec, MhcFusedPostPreRmsNormSpec, MhcPreRmsNormSpec, MlaCacheAppendSpec,
+    GemmFp32OutputSpec, HadamardFp8QuantSpec, KdaChunkPrefillSpec, KdaRecurrentDecodeSpec, MhcFusedPostPreRmsNormSpec, MhcPostSpec, MhcPreRmsNormSpec, MlaCacheAppendSpec,
     Nvfp4FusedMoeSpec, Nvfp4QuantSpec, QKvRmsNormSpec, RmsNormSpec, SigmoidGatedRmsNormSpec, SingleGemmSpec, SparseMlaShardQSpec, StaticFp8QuantSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics, PerfApiBridge, SlotInput};
@@ -103,6 +103,7 @@ fn backend_defaults_by_kind(quant: Glm53FlashQuant) -> BackendDefaults {
         .kind::<Nvfp4FusedMoeSpec>(fused_moe)
         .kind::<MhcPreRmsNormSpec>(&["vllm_tilelang"])
         .kind::<MhcFusedPostPreRmsNormSpec>(&["vllm_tilelang"])
+        .kind::<MhcPostSpec>(&["vllm_tilelang"])
         .kind::<AllReduceFusionSpec>(&["flashinfer_mnnvl"])
         .kind::<AllReduceSpec>(&["nccl"])
         // The DSA sublayer.
@@ -349,7 +350,7 @@ impl Glm53Flash {
     }
 
     fn output_head(&self, residual_stream: Tensor, PendingPost { output, mix }: PendingPost) {
-        let residual_stream = op::mhc_terminal_post("final_mhc_post", output, residual_stream, mix, MHC_STREAM_UPDATE);
+        let residual_stream = op::mhc_post("final_mhc_post", output, residual_stream, mix, MHC_STREAM_UPDATE);
         let contracted = op::mean_of_streams("hc_contract_mean", residual_stream);
         let normed = op::rms_norm("final_norm", contracted, self.final_norm, self.rms_norm_eps);
         let last_tokens = dsl::view_with_rows(normed, RowCountSource::Requests, "last_tokens");
@@ -692,7 +693,7 @@ mod tests {
         })
     }
 
-    /// The whole forward (with the composite ops kpool sparse MLA, prefill indexer and mHC terminal post) inside a `dsl::when`.
+    /// The whole forward (with the composite ops kpool sparse MLA and prefill indexer) inside a `dsl::when`.
     #[program("forward")]
     fn forward_under(network: &Glm53Flash, predicate: &BatchPredicate) {
         dsl::when(predicate, || network.forward_calls());
@@ -713,7 +714,7 @@ mod tests {
         let taken = compile(&record_network(Some(&never.negated())));
         let manifest = plain.manifest();
         assert_eq!(skipped.manifest().slots, manifest.slots, "wrapping in when does not change the slots");
-        for compound_slot in ["dsa.sparse_mla.prefill", "dsa.indexer.topk_prefill", "final_mhc_post"] {
+        for compound_slot in ["dsa.sparse_mla.prefill", "dsa.indexer.topk_prefill"] {
             assert!(manifest.slots.iter().any(|slot| slot.name.ends_with(compound_slot)), "the program should have {compound_slot}");
         }
         for (batch_name, batch) in batches() {

@@ -328,6 +328,7 @@ impl Deployment {
             .kind::<BatchedGemmSpec>(vllm::WO_A_BACKENDS)
             .kind::<MhcFusedPostPreRmsNormSpec>(vllm::MHC_BACKENDS)
             .kind::<MhcPreRmsNormSpec>(vllm::MHC_TILELANG_BACKENDS)
+            .kind::<MhcPostSpec>(vllm::MHC_TILELANG_BACKENDS)
             .kind::<QPadKvRopeMxfp8InsertSpec>(vllm::KV_INSERT_BACKENDS)
             .kind::<DsaMqaLogitsPrefillSpec>(vllm::INDEX_LOGITS_BACKENDS)
             .kind::<DsaPagedMqaLogitsDecodeSpec>(vllm::INDEX_LOGITS_BACKENDS)
@@ -339,8 +340,6 @@ impl Deployment {
             ("attn.wq_b", vllm::MXFP8_PREQUANTIZED_GEMM_BACKENDS),
             ("attn.indexer.wq_b", vllm::MXFP8_PREQUANTIZED_GEMM_BACKENDS),
             ("attn.wo_b", vllm::MXFP8_PREQUANTIZED_GEMM_BACKENDS),
-            ("attn.mhc_overlap.post", vllm::MHC_TILELANG_BACKENDS),
-            ("ffn.mhc_overlap.post", vllm::MHC_TILELANG_BACKENDS),
             ("attn.decode_swapab", vllm::SWAPAB_ATTN_BACKENDS),
         ].into_iter().fold(defaults, |defaults, (name, backends)| call(defaults, name, backends))
     }

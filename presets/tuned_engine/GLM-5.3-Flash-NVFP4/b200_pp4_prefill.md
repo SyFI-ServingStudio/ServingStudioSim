@@ -80,7 +80,7 @@ presets/tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.yaml --no-gpu --emit-b
 | `dsa.indexer.topk_prefill` | `vllm_cuda` | `[deep_select, vllm_cuda]` (the faster per launch) |
 
 The other roles are at their defaults, among them the boundaries without a fused post and pre: the first `attn_mhc_pre`
-and `final_mhc_post`, whose price is the fused kernel's minus the pre kernel's, both `vllm_tilelang`.
+and `final_mhc_post`, both `vllm_tilelang`.
 
 The results in this file predate four default changes that the backends file now follows: `kda.gated_norm`
 (`vllm_fla_triton`), `dsa.q_fp8_quant` (`vllm_cuda`), `dsa.indexer.q_fwht_quant` (`vllm_triton`) and

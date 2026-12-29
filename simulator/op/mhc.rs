@@ -1,22 +1,19 @@
 //! mHC (several residual streams) → L1 `mhc_pre_rms_norm`, `mhc_fused_post_pre_rms_norm`, `mhc_fused_sum_post_pre_rms_norm`, `mhc_post`,
-//! `mhc_shifted_pre`, `mhc_terminal_head`, `mega_mhc`, and the composite L2 op `MhcTerminalPostOp`.
+//! `mhc_sum_post`, `mhc_shifted_pre`, `mhc_terminal_head`, `mega_mhc`.
 //!
 //! The residual stream is [rows, hc_mult, hidden]. pre mixes the sublayer input from the streams and applies RMSNorm. fused first
 //! writes the previous sublayer's output back to the streams (post), then mixes the next sublayer's input (pre).
 
 use common::gpu::sm_count;
-use crate::compound::mhc_terminal_post::SPLIT_POST_MIN_TOKENS;
-use crate::compound::mhc_terminal_post::{MhcTerminalPostConfig, MhcTerminalPostInput, MhcTerminalPostOp};
 use kernel::bridge::DType;
 use kernel::kernels::{MhcFusedSumKernelConfig, MhcFusedSumPostPreRmsNormSpec, MhcRmsNormKernelConfig, MhcRmsNormKernelInput};
-use kernel::kernels::{MegaMhcKernelConfig, MegaMhcKernelInput, MegaMhcSpec, MhcFusedPostPreRmsNormSpec, MhcPostSpec, MhcPreRmsNormSpec, MhcShiftedPreSpec, MhcTerminalHeadSpec};
-use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge};
+use kernel::kernels::{MegaMhcKernelConfig, MegaMhcKernelInput, MegaMhcSpec, MhcFusedPostPreRmsNormSpec, MhcPostSpec, MhcPreRmsNormSpec, MhcShiftedPreSpec, MhcSumPostSpec, MhcTerminalHeadSpec};
 use kernel::Dim;
 use language::batch::{IterationBatch, RowCountSource};
 use language::config_constants::ConfigConstants;
-use language::dsl::{self, Approximation, Extent, NewOutput, Stash, Tensor};
+use language::dsl::{self, Extent, NewOutput, Stash, Tensor};
 use language::math::{MhcMath, OpMath, MHC_POST_MULTIPLIER};
-use crate::{BuiltOp, OpDescription, OperandNames, OpLaunches, SingleKernelOp};
+use crate::{OpDescription, OperandNames, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceQuery};
 
 /// Where post writes the new streams when it adds the sublayer output to the residual stream.
@@ -198,33 +195,24 @@ fn sum_config(name: &str, mhc: MhcRmsNormKernelConfig, partials: &[Tensor], shar
     }
 }
 
-/// After the last sublayer: post only (writes back to the streams). Priced by `MhcTerminalPostOp`: fused minus pre, with at least 17 rows.
-pub fn mhc_terminal_post(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mix: MhcMix, stream_update: StreamUpdate) -> Tensor {
+/// post as its own launch, where no pre follows directly: writes sublayer_output back to the streams with the last pre's
+/// coefficients → L1 `mhc_post`. It launches with the residual stream's rows. Returns the streams.
+pub fn mhc_post(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mix: MhcMix, stream_update: StreamUpdate) -> Tensor {
     let (config, row_count_source) = config(residual_stream);
-    let op_description = MhcTerminalPostOpDescription {
-        config: MhcTerminalPostConfig { mhc: config, pre_backends: Vec::new(), fused_backends: Vec::new() },
-        sum: None,
-        row_count_source,
-    };
-    record_terminal_post(name, op_description, vec![sublayer_output, residual_stream, mix.post, mix.comb], residual_stream, stream_update)
+    record_post(name, Box::new(MhcPost { config, row_count_source }), vec![sublayer_output, residual_stream, mix.post, mix.comb], residual_stream, stream_update)
 }
 
-/// [`mhc_terminal_post`] that also sums the addends of the sublayer output (see [`mhc_fused_sum_post_pre_rms_norm`]).
-pub fn mhc_terminal_sum_post(name: &str, partials: &[Tensor], shared: Tensor, residual_stream: Tensor, mix: MhcMix, stream_update: StreamUpdate) -> Tensor {
+/// [`mhc_post`] that also sums the addends of the sublayer output (see [`mhc_fused_sum_post_pre_rms_norm`]) → L1 `mhc_sum_post`.
+pub fn mhc_sum_post(name: &str, partials: &[Tensor], shared: Tensor, residual_stream: Tensor, mix: MhcMix, stream_update: StreamUpdate) -> Tensor {
     let (config, row_count_source) = config(residual_stream);
-    let op_description = MhcTerminalPostOpDescription {
-        sum: Some(sum_config(name, config.clone(), partials, shared, residual_stream)),
-        config: MhcTerminalPostConfig { mhc: config, pre_backends: Vec::new(), fused_backends: Vec::new() },
-        row_count_source,
-    };
+    let op_description = MhcSumPost { config: sum_config(name, config, partials, shared, residual_stream), row_count_source };
     let reads = partials.iter().copied().chain([shared, residual_stream, mix.post, mix.comb]).collect();
-    record_terminal_post(name, op_description, reads, residual_stream, stream_update)
+    record_post(name, Box::new(op_description), reads, residual_stream, stream_update)
 }
 
-fn record_terminal_post(name: &str, op_description: MhcTerminalPostOpDescription, reads: Vec<Tensor>, residual_stream: Tensor, stream_update: StreamUpdate) -> Tensor {
+fn record_post(name: &str, op_description: Box<dyn OpDescription>, reads: Vec<Tensor>, residual_stream: Tensor, stream_update: StreamUpdate) -> Tensor {
     let (new_stream, in_place) = stream_update.outputs(name, residual_stream);
-    let outputs = dsl::record_op_with_math(name, Box::new(op_description), OpMath::MhcPost, reads, new_stream, in_place);
-    dsl::approximate_last_call(Approximation::PriceOnly("the engine launches one post kernel; its price is the fused post+pre kernel minus the pre kernel"));
+    let outputs = dsl::record_op_with_math(name, op_description, OpMath::MhcPost, reads, new_stream, in_place);
     outputs.first().copied().unwrap_or(residual_stream)
 }
 
@@ -366,90 +354,13 @@ impl SingleKernelOp for MhcFusedSumPostPreRmsNorm {
     }
 }
 
-struct MhcTerminalPostOpDescription {
-    config: MhcTerminalPostConfig,
-    /// Replaces the fused kernel when post sums the addends of the sublayer output.
-    sum: Option<MhcFusedSumKernelConfig>,
-    row_count_source: RowCountSource,
-}
-
-impl OpDescription for MhcTerminalPostOpDescription {
-    fn fold_key(&self) -> String {
-        format!("mhc_terminal_post {:?} sum={:?} num_tokens={:?}", self.config, self.sum, self.row_count_source)
-    }
-    fn operand_names(&self) -> OperandNames {
-        match &self.sum {
-            None => OperandNames { reads: &["sublayer_output", "residual_stream", "post_mix", "comb_mix"], writes: &["residual_stream"] },
-            Some(sum) if sum.num_partials == 1 => {
-                OperandNames { reads: &["routed_output", "shared_output", "residual_stream", "post_mix", "comb_mix"], writes: &["residual_stream"] }
-            }
-            Some(_) => OperandNames::default(),
-        }
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        // The fused and pre kernels each look up their backends; mhc.backends is unused (MhcTerminalPostOp builds one kernel per
-        // backend list).
-        let mut config = self.config.clone();
-        config.pre_backends = backend_defaults.backends_for::<MhcPreRmsNormSpec>(call_name, config.mhc.compute_dtype())?;
-        let op = match self.sum.clone() {
-            None => {
-                config.fused_backends = backend_defaults.backends_for::<MhcFusedPostPreRmsNormSpec>(call_name, config.mhc.compute_dtype())?;
-                MhcTerminalPostOp::build(name, config, bridge)?
-            }
-            Some(mut sum) => {
-                sum.backends = backend_defaults.backends_for::<MhcFusedSumPostPreRmsNormSpec>(call_name, sum.compute_dtype())?;
-                MhcTerminalPostOp::build_after_moe_sum(name, config, sum, bridge)?
-            }
-        };
-        Ok(Box::new(BuiltMhcTerminalPostOp { op, row_count_source: self.row_count_source }))
-    }
-}
-
-struct BuiltMhcTerminalPostOp {
-    op: MhcTerminalPostOp,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltMhcTerminalPostOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        self.op.compile(builder)
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let num_tokens = batch.resolve_row_count(self.row_count_source);
-        if !active {
-            // One slot, as in MhcTerminalPostOp::eval: the Input is the row count used for pricing, max(rows, 17). fused / pre
-            // are not timed.
-            evaluator.push(LeafMetrics::ZERO, || MhcRmsNormKernelInput { num_tokens: num_tokens.max(SPLIT_POST_MIN_TOKENS) }.into());
-            return;
-        }
-        self.op.eval(&MhcTerminalPostInput { num_tokens }, evaluator);
-    }
-    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
-        batch.resolve_row_count(self.row_count_source) > 0
-    }
-    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
-        let num_tokens = batch.resolve_row_count(self.row_count_source).max(SPLIT_POST_MIN_TOKENS);
-        Some(OpLaunches::of([MhcRmsNormKernelInput { num_tokens }]).priced_by("the fused post + pre launch's time minus the pre's alone"))
-    }
-}
-
-// ───────────────────────── Separate post / pre, and the fused kernel with quantized output ─────────────────────────
-
-/// post as its own launch: writes sublayer_output back to the streams → L1 `mhc_post`, which is measured directly
-/// ([`mhc_terminal_post`] is priced by a difference). It launches with the residual stream's rows. mixes are the last pre's
-/// coefficients, of which it reads post and res.
-pub fn mhc_post(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mixes: Tensor) {
-    let (config, row_count_source) = config(residual_stream);
-    dsl::record_op(name, Box::new(MhcPostOp { config, row_count_source }), vec![sublayer_output, residual_stream, mixes], vec![], vec![residual_stream]);
-}
-
 #[derive(Clone, Debug)]
-struct MhcPostOp {
+struct MhcPost {
     config: MhcRmsNormKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl SingleKernelOp for MhcPostOp {
+impl SingleKernelOp for MhcPost {
     type Spec = MhcPostSpec;
 
     fn config(&self) -> &MhcRmsNormKernelConfig {
@@ -458,7 +369,36 @@ impl SingleKernelOp for MhcPostOp {
     fn input(&self, batch: &IterationBatch) -> MhcRmsNormKernelInput {
         MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
+    fn operand_names(&self) -> OperandNames {
+        OperandNames { reads: &["sublayer_output", "residual_stream", "post_mix", "comb_mix"], writes: &["residual_stream"] }
+    }
 }
+
+#[derive(Clone, Debug)]
+struct MhcSumPost {
+    config: MhcFusedSumKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for MhcSumPost {
+    type Spec = MhcSumPostSpec;
+
+    fn config(&self) -> &MhcFusedSumKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MhcRmsNormKernelInput {
+        MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
+    }
+    fn operand_names(&self) -> OperandNames {
+        // As for [`MhcFusedSumPostPreRmsNorm`]: names only when there is one partial.
+        if self.config.num_partials != 1 {
+            return OperandNames::default();
+        }
+        OperandNames { reads: &["routed_output", "shared_output", "residual_stream", "post_mix", "comb_mix"], writes: &["residual_stream"] }
+    }
+}
+
+// ───────────────────────── pre without the norm, and the fused kernel with quantized output ─────────────────────────
 
 /// pre as its own launch, without the norm: mixes the sublayer input [rows, hidden] from the streams → L1 `mhc_shifted_pre`. It
 /// mixes with the previous pre coefficients in mixes, then writes this launch's coefficients there in place.

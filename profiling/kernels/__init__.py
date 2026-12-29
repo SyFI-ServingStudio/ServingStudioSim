@@ -111,6 +111,7 @@ from profiling.kernels import (
     mhc_post,  # noqa: F401
     mhc_pre_rms_norm,  # noqa: F401
     mhc_shifted_pre,  # noqa: F401
+    mhc_sum_post,  # noqa: F401
     mhc_terminal_head,  # noqa: F401
     mla_cache_append,  # noqa: F401
     mla_rope_quantize_fp8,  # noqa: F401

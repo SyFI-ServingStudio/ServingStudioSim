@@ -113,6 +113,7 @@ pub mod mhc_fused_sum_post_pre_rms_norm;
 pub mod mhc_post;
 pub mod mhc_pre_rms_norm;
 pub mod mhc_shifted_pre;
+pub mod mhc_sum_post;
 pub mod mhc_terminal_head;
 pub mod mla_cache_append;
 pub mod mla_rope_quantize_fp8;
@@ -540,6 +541,7 @@ pub use mhc_fused_sum_post_pre_rms_norm::{
 };
 pub use mhc_post::{MhcPostKernel, MhcPostSpec};
 pub use mhc_shifted_pre::{MhcShiftedPreKernel, MhcShiftedPreSpec};
+pub use mhc_sum_post::{MhcSumPostKernel, MhcSumPostSpec};
 pub use mhc_pre_rms_norm::{
     MhcPreRmsNormKernel, MhcPreRmsNormSpec, MhcRmsNormKernelConfig, MhcRmsNormKernelInput,
 };

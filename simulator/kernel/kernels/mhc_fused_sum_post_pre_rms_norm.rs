@@ -26,6 +26,23 @@ pub struct MhcFusedSumKernelConfig {
     pub shared_addend: bool,
 }
 
+pub(crate) fn enumerate(
+    config: &MhcFusedSumKernelConfig,
+    grid: &SweepGrid,
+    backend: &'static str,
+) -> Vec<ArgsPayload> {
+    grid.expand_1d(|num_tokens| {
+        ArgsPayload::new()
+            .with("backend", backend)
+            .with("num_tokens", num_tokens as u32)
+            .with("hidden_size", config.hidden_size.get())
+            .with("hc_mult", config.hc_mult)
+            .with("hidden_dtype", config.hidden_dtype.as_str())
+            .with("num_partials", config.num_partials)
+            .with("shared_addend", config.shared_addend)
+    })
+}
+
 pub struct MhcFusedSumPostPreRmsNormSpec;
 
 impl KernelSpec for MhcFusedSumPostPreRmsNormSpec {
@@ -48,16 +65,7 @@ impl KernelSpec for MhcFusedSumPostPreRmsNormSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        grid.expand_1d(|num_tokens| {
-            ArgsPayload::new()
-                .with("backend", backend)
-                .with("num_tokens", num_tokens as u32)
-                .with("hidden_size", config.hidden_size.get())
-                .with("hc_mult", config.hc_mult)
-                .with("hidden_dtype", config.hidden_dtype.as_str())
-                .with("num_partials", config.num_partials)
-                .with("shared_addend", config.shared_addend)
-        })
+        enumerate(config, grid, backend)
     }
 }
 

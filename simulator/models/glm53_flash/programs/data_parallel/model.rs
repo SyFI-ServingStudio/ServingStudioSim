@@ -22,7 +22,7 @@ use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{
     DsaMqaLogitsPrefillSpec, DsaPagedMqaLogitsDecodeSpec, DsaPersistentTopkDecodeSpec, DsaPooledIndexCacheUpdateSpec, DsaSparseIndexRemapSpec, DsaSparseMlaAttentionSpec,
     DsaTopkPrefillSpec, ElementwiseSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec, GemmFp32OutputSpec, HadamardFp8QuantSpec,
-    KdaChunkPrefillSpec, KdaCpStateExchangeSpec, KdaRecurrentDecodeSpec, MhcFusedPostPreRmsNormSpec, MhcPreRmsNormSpec, MlaCacheAppendSpec, MoeEpAllGatherSpec,
+    KdaChunkPrefillSpec, KdaCpStateExchangeSpec, KdaRecurrentDecodeSpec, MhcFusedPostPreRmsNormSpec, MhcPostSpec, MhcPreRmsNormSpec, MlaCacheAppendSpec, MoeEpAllGatherSpec,
     MoeEpQuantizedAllGatherSpec, MoeEpReduceScatterSpec, Nvfp4FusedMoeSpec, NcclBroadcastSpec, NcclReduceSpec, Nvfp4QuantSpec, P2pIntraSpec, QKvRmsNormSpec, RmsNormSpec, RowAllGatherSpec, RowScatterGatherSpec, SigmoidGatedRmsNormSpec, SingleGemmSpec, StaticFp8QuantSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics, PerfApiBridge, SlotInput};
@@ -104,6 +104,7 @@ pub(super) fn shared_backends() -> BackendDefaults {
         .kind::<GdnCausalConvDecodeSpec>(&["vllm_triton"])
         .kind::<KdaRecurrentDecodeSpec>(&["vllm_triton"])
         .kind::<MhcPreRmsNormSpec>(&["vllm_tilelang"])
+        .kind::<MhcPostSpec>(&["vllm_tilelang"])
         .kind::<MoeEpAllGatherSpec>(&["vllm_pynccl"])
         .kind::<MoeEpQuantizedAllGatherSpec>(&["vllm_pynccl"])
         .kind::<MoeEpReduceScatterSpec>(&["vllm_pynccl"])
@@ -500,8 +501,8 @@ impl Glm53FlashDpEp {
             let index = rank as usize;
             let residual = residual_streams[index];
             let residual_stream = match previous_outputs[index] {
-                FeedForwardOutput::Whole(output) => op::mhc_terminal_post("final_mhc_post", output, residual.stream, residual.mix(), MHC_STREAM_UPDATE),
-                FeedForwardOutput::Addends { routed, shared } => op::mhc_terminal_sum_post("final_mhc_post", &[routed], shared, residual.stream, residual.mix(), MHC_STREAM_UPDATE),
+                FeedForwardOutput::Whole(output) => op::mhc_post("final_mhc_post", output, residual.stream, residual.mix(), MHC_STREAM_UPDATE),
+                FeedForwardOutput::Addends { routed, shared } => op::mhc_sum_post("final_mhc_post", &[routed], shared, residual.stream, residual.mix(), MHC_STREAM_UPDATE),
             };
             let contracted = op::mean_of_streams("hc_contract_mean", residual_stream);
             let normed = op::rms_norm("final_norm", contracted, self.final_norm, self.rms_norm_eps);

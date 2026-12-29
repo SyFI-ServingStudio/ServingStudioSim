@@ -200,14 +200,14 @@ impl Geometry {
 
     /// Unfused post: writes pending back to the streams and returns them.
     pub fn standalone_post(&self, name: &str, rows: RowCountSource, stream: &ResidualStream) -> Tensor {
-        match self.engine {
-            EngineLayout::Vllm(_) => op::row_stream(name, rows, &[stream.streams, stream.pending], &[("streams", self.stream_row(), stream.streams.dtype())])[0],
-            EngineLayout::DeepInfer(_) => {
-                let streams = dsl::view_with_rows(stream.streams, rows, &format!("{name}.streams"));
-                op::mhc_post(name, stream.pending, streams, dsl::view_with_rows(stream.mixes, rows, &format!("{name}.mixes")));
-                streams
-            }
-        }
+        let mix_part = |part: &str| dsl::view_with_rows(dsl::part(stream.mixes, part), rows, &format!("{name}.{part}"));
+        let mix = MhcMix { post: mix_part("post"), comb: mix_part("res") };
+        let streams = dsl::view_with_rows(stream.streams, rows, &format!("{name}.streams"));
+        let stream_update = match self.engine {
+            EngineLayout::Vllm(_) => StreamUpdate::NewTensor,
+            EngineLayout::DeepInfer(_) => StreamUpdate::InPlace,
+        };
+        op::mhc_post(name, stream.pending, streams, mix, stream_update)
     }
 
     /// Unfused pre: mixes the sublayer input from the streams, norm included.
@@ -240,7 +240,7 @@ impl Geometry {
         let mix = MhcMix { post: dsl::part(stream.mixes, "post"), comb: dsl::part(stream.mixes, "res") };
         let fused = || op::mhc_fused_post_pre_rms_norm(&format!("{prefix}.entry.mhc_fused"), stream.pending, stream.streams, mix, boundary).1;
         let bf16 = dsl::if_else(&overlap.negated(), &format!("{prefix}.input"), fused, || {
-            op::mhc_terminal_post(&format!("{prefix}.mhc_overlap.post"), stream.pending, stream.streams, mix, StreamUpdate::InPlace);
+            op::mhc_post(&format!("{prefix}.mhc_overlap.post"), stream.pending, stream.streams, mix, StreamUpdate::InPlace);
             op::row_stream(&format!("{prefix}.mhc_overlap.pre_input"), ROWS, &[stream.streams, stream.mixes], &[("output", vec![self.hidden.clone()], DType::Bf16)])[0]
         });
         SublayerInput::quantized_downstream(prefix, bf16)

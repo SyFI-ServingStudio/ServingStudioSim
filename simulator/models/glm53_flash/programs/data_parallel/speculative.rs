@@ -21,7 +21,7 @@ use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{
     BatchedGemmStaticFp8QuantSpec, DsaFp32SplitStateUpdateSpec, DsaPersistentTopkDecodeSpec, DsaPooledTopkPageTableSpec, DsaTopkPrefillSpec,
     Fp32RowSplitLayerNormSpec, GdnCausalConvPrefillSpec, HadamardFp8QuantWeightScaleSpec, KdaChunkPrefillSpec, KdaRecoverSSMCommitSpec,
-    KdaRecoverSSMConvVerifySpec, KdaRecoverSSMVerifySpec, MegaMoeSpec, MhcFusedPostPreRmsNormSpec, MhcFusedSumPostPreRmsNormSpec, Nvfp4FusedMoeSpec,
+    KdaRecoverSSMConvVerifySpec, KdaRecoverSSMVerifySpec, MegaMoeSpec, MhcFusedPostPreRmsNormSpec, MhcFusedSumPostPreRmsNormSpec, MhcSumPostSpec, Nvfp4FusedMoeSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostManifest, LeafMetrics, PerfApiBridge, SlotInput};
 use language::batch::{IterationBatch, RowCountSource};
@@ -181,6 +181,7 @@ impl Dflash2Deployment {
             .kind::<MegaMoeSpec>(&["deepgemm_nvfp4_sm100"])
             .kind::<MhcFusedPostPreRmsNormSpec>(kernels.mhc_post_pre)
             .kind::<MhcFusedSumPostPreRmsNormSpec>(kernels.mhc_sum_post_pre)
+            .kind::<MhcSumPostSpec>(&["vllm_tilelang_post_addend"])
             .kind::<DsaPersistentTopkDecodeSpec>(kernels.dsa_topk_decode)
             .kind::<DsaTopkPrefillSpec>(kernels.dsa_topk_prefill)
             .call("moe.router.gate", kernels.router_gate)
@@ -195,10 +196,6 @@ impl Dflash2Deployment {
         }
         if self.fixed_expert_exchange {
             backends = backends.call("moe.dispatch_all_gather", &["mnnvl_lamport"]).call("moe.combine_reduce_scatter", &["mnnvl_lamport"]);
-        }
-        if !self.moe.sum_in_next_post {
-            // The lone post after the last layer is priced as fused − pre, both on pre's backend, not mhc_post_pre's candidates.
-            backends = backends.call("final_mhc_post", &["vllm_tilelang"]);
         }
         if let Some(writer) = front.hidden_split_state_writer {
             backends = backends.kind::<Fp32RowSplitLayerNormSpec>(&[writer]).kind::<DsaFp32SplitStateUpdateSpec>(&[writer]);

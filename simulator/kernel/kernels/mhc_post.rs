@@ -1,6 +1,5 @@
-//! DeepInfer's standalone mHC post (TileKernels `mhc_post_fwd`): the
-//! sub-layer output mixed into the residual streams where the next pre cannot
-//! fuse with it (before an Engram hook, after the last layer).
+//! The mHC post alone: the sub-layer output mixed into the residual streams
+//! where no next pre fuses with it (before an Engram hook, after the last layer).
 //!
 //! Same args and token grid as the other mHC kinds; one launch.
 

@@ -9,7 +9,6 @@ pub mod flashinfer_attention;
 pub mod gdn_prefill;
 pub mod kpool_sparse_mla;
 pub mod mega_moe_balanced;
-pub mod mhc_terminal_post;
 pub mod moe_p2p;
 pub mod moe_p2p_sim;
 pub mod sparse_gqa;
